@@ -192,4 +192,39 @@ final class MedicalMinigamesTest {
 		assertEquals(2, sent.size(), "reverse smooth 60 Hz sweep must complete bandage wrap");
 		assertFalse(ctrl.isActive());
 	}
+
+	@Test
+	void wound_anchored_bandage_wrap_requires_wrapping_around_wound_and_rejects_distant_swipes() {
+		List<ClientMessage> sent = new ArrayList<>();
+		LimbMinigameController ctrl = new LimbMinigameController(sent::add);
+		ctrl.startSession(
+			44, MinigameMode.BANDAGE_WRAP, MedicalClientState.TARGET_SELF, 1,
+			BodyZone.LEFT_ARM, 5, 1, MedicalAssetRegistry.ID_ASEPTIC_BANDAGE, 2
+		);
+		ctrl.setWoundAnchor(320.0, 180.0, 40.0);
+
+		// Waving cursor far away from the wound must NOT advance wrapping progress.
+		for (int i = 0; i < 12; i++) {
+			ctrl.tick(0.05f);
+			ctrl.onPointerDrag(40.0 + i * 10.0, 40.0, 50.0 + i * 10.0, 40.0, 0.05f);
+		}
+		assertEquals(0, sent.size(), "off-wound swipes must not advance bandage wrap");
+		assertEquals(0.0f, ctrl.stepProgress01(), 1e-4f);
+
+		// Circling around the wound (320, 180) at radius 44 px smoothly advances wrapAngleRad and completes 2 wraps.
+		double prevX = 320.0 + 44.0;
+		double prevY = 180.0;
+		for (int i = 1; i <= 40 && ctrl.isActive(); i++) {
+			double a = i * 0.28;
+			double cx = 320.0 + Math.cos(a) * 44.0;
+			double cy = 180.0 + Math.sin(a) * 44.0;
+			ctrl.tick(0.04f);
+			ctrl.onPointerDrag(prevX, prevY, cx, cy, 0.04f);
+			prevX = cx;
+			prevY = cy;
+		}
+		assertEquals(2, sent.size(), "circling around wound must complete 2 wrap commits");
+		assertTrue(Math.abs(ctrl.visualWrapAngleRad()) > 1.0f, "wrap angle must drive 3D bandage roll orbit");
+		assertFalse(ctrl.isActive());
+	}
 }

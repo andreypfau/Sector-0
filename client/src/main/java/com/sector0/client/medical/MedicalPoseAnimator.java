@@ -215,6 +215,171 @@ public final class MedicalPoseAnimator {
 	private MedicalPoseAnimator() {
 	}
 
+	/**
+	 * Lightweight client-side 1st-person active medical usage animation controller
+	 * (syringe injection into left forearm, blister pill swallow, quick bandage wrap finish).
+	 */
+	public static final class FirstPersonUseAnimController {
+		public enum Kind {
+			NONE,
+			SYRINGE_INJECT,
+			PILL_SWALLOW,
+			BANDAGE_FINISH
+		}
+
+		private static final float INJECT_DURATION_S = 1.25f;
+		private static final float PILLS_DURATION_S = 0.95f;
+		private static final float BANDAGE_DURATION_S = 0.85f;
+
+		private Kind kind = Kind.NONE;
+		private String itemId = "";
+		private float elapsedS;
+		private float durationS;
+		private long lastFrameNs;
+
+		public void triggerInject(String syringeItemId) {
+			if (syringeItemId == null || syringeItemId.isBlank()) {
+				return;
+			}
+			this.kind = Kind.SYRINGE_INJECT;
+			this.itemId = syringeItemId;
+			this.elapsedS = 0.0f;
+			this.durationS = INJECT_DURATION_S;
+			this.lastFrameNs = System.nanoTime();
+		}
+
+		public void triggerPills(String blisterItemId) {
+			if (blisterItemId == null || blisterItemId.isBlank()) {
+				return;
+			}
+			this.kind = Kind.PILL_SWALLOW;
+			this.itemId = blisterItemId;
+			this.elapsedS = 0.0f;
+			this.durationS = PILLS_DURATION_S;
+			this.lastFrameNs = System.nanoTime();
+		}
+
+		public void triggerBandage(String traumaItemId) {
+			if (traumaItemId == null || traumaItemId.isBlank()) {
+				return;
+			}
+			this.kind = Kind.BANDAGE_FINISH;
+			this.itemId = traumaItemId;
+			this.elapsedS = 0.0f;
+			this.durationS = BANDAGE_DURATION_S;
+			this.lastFrameNs = System.nanoTime();
+		}
+
+		public void clear() {
+			this.kind = Kind.NONE;
+			this.itemId = "";
+			this.elapsedS = 0.0f;
+			this.durationS = 0.0f;
+			this.lastFrameNs = 0L;
+		}
+
+		public void stepFrame() {
+			if (kind == Kind.NONE) {
+				return;
+			}
+			long now = System.nanoTime();
+			float dt = lastFrameNs == 0L ? 0.016f : Math.clamp((now - lastFrameNs) * 1e-9f, 0.0f, 0.05f);
+			lastFrameNs = now;
+			step(dt);
+		}
+
+		public void step(float dtSec) {
+			if (kind == Kind.NONE || !Float.isFinite(dtSec) || dtSec <= 0.0f) {
+				return;
+			}
+			elapsedS += dtSec;
+			if (elapsedS >= durationS) {
+				clear();
+			}
+		}
+
+		public boolean isActive() {
+			return kind != Kind.NONE && durationS > 0.0f;
+		}
+
+		public Kind kind() {
+			return kind;
+		}
+
+		public String itemId() {
+			return itemId;
+		}
+
+		public float elapsedS() {
+			return elapsedS;
+		}
+
+		public float progress01() {
+			if (!isActive()) {
+				return 0.0f;
+			}
+			return Math.clamp(elapsedS / durationS, 0.0f, 1.0f);
+		}
+
+		public String activeClipName() {
+			return switch (kind) {
+				case SYRINGE_INJECT -> "uncap_inject";
+				case PILL_SWALLOW -> "pop";
+				case BANDAGE_FINISH -> "use";
+				default -> "idle";
+			};
+		}
+	}
+
+	public static FirstPersonHandOffset computeFirstPersonUseOffset(
+		FirstPersonUseAnimController.Kind kind,
+		float progress01
+	) {
+		float p = Math.clamp(Float.isFinite(progress01) ? progress01 : 0.0f, 0.0f, 1.0f);
+		return switch (kind) {
+			case SYRINGE_INJECT -> {
+				// 0.00..0.32 bring syringe across toward left forearm; 0.32..0.78 plunge & hold; 0.78..1.00 retract cleanly.
+				float approach = p < 0.32f ? (p / 0.32f) : (p > 0.78f ? (1.0f - (p - 0.78f) / 0.22f) : 1.0f);
+				float smooth = approach * approach * (3.0f - 2.0f * approach);
+				float plunge = (p >= 0.32f && p <= 0.78f)
+					? (float) Math.sin(((p - 0.32f) / 0.46f) * Math.PI)
+					: 0.0f;
+				yield new FirstPersonHandOffset(
+					-0.24f * smooth - 0.05f * plunge,
+					0.10f * smooth - 0.06f * plunge,
+					0.08f * smooth - 0.05f * plunge,
+					-28.0f * smooth - 14.0f * plunge,
+					32.0f * smooth,
+					-38.0f * smooth - 10.0f * plunge
+				);
+			}
+			case PILL_SWALLOW -> {
+				float arc = (float) Math.sin(p * Math.PI);
+				yield new FirstPersonHandOffset(
+					-0.22f * arc,
+					0.24f * arc,
+					0.14f * arc,
+					-46.0f * arc,
+					22.0f * arc,
+					-18.0f * arc
+				);
+			}
+			case BANDAGE_FINISH -> {
+				float wave = (float) Math.sin(p * Math.PI * 3.0);
+				float env = (float) Math.sin(p * Math.PI);
+				yield new FirstPersonHandOffset(
+					-0.14f * env + 0.05f * wave * env,
+					0.08f * env,
+					0.05f * env,
+					-14.0f * env,
+					18.0f * env,
+					-12.0f * wave * env
+				);
+			}
+			default -> FirstPersonHandOffset.ZERO;
+		};
+	}
+
 	public static FirstPersonHandOffset computeFirstPersonProvisionOffset(
 		ProvisionLoopController.Phase phase,
 		float phaseTimeS,

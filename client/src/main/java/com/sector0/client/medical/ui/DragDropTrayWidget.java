@@ -1,5 +1,6 @@
 package com.sector0.client.medical.ui;
 
+import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.medical.MedicalAssetRegistry;
 import com.sector0.client.medical.MedicalClientState;
 import com.sector0.client.protocol.Sector0Messages.BodyZone;
@@ -7,22 +8,24 @@ import com.sector0.client.protocol.Sector0Messages.WoundWireEntry;
 import com.sector0.client.radio.EquipmentAssetRegistry;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.GuiPipeline;
+import net.minecraft.resources.Identifier;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.ItemStack;
 
 /**
- * Reusable 3-tab medical & provision side tray ({@code Травмы | Препараты | Еда}) supporting
- * drag-and-drop onto limbs/wounds, click-to-arm, per-zone wound compatibility highlighting,
- * and enclosed-vehicle cab restrictions.
+ * Compact radio-style translucent icon-only right-side medical tray with {@code <} / {@code >}
+ * section switchers ({@code Травмы} / {@code Препараты}, no food/provisions), 2-column real item
+ * icons, hover-only tactical tooltips, and LMB drag-out into 3D cursor carry (drop back over tray to cancel).
  */
 public final class DragDropTrayWidget {
 	public enum TrayTab {
 		TRAUMA("Травмы"),
-		PHARMA("Препараты"),
-		PROVISIONS("Еда");
+		PHARMA("Препараты");
 
 		private final String labelRu;
 
@@ -55,10 +58,17 @@ public final class DragDropTrayWidget {
 	) {
 	}
 
+	private static final int HEADER_H = 20;
+	private static final int COLS = 2;
+	private static final int CELL_SIZE = 34;
+	private static final int CELL_GAP = 4;
+	private static final int PAD_X = 6;
+	private static final int PAD_TOP = 6;
+
 	private TrayTab activeTab = TrayTab.TRAUMA;
 	private InventoryEntry armedItem;
 	private InventoryEntry draggingItem;
-	private int scrollOffset;
+	private int scrollRow;
 	private int panelX;
 	private int panelY;
 	private int panelW;
@@ -70,7 +80,13 @@ public final class DragDropTrayWidget {
 
 	public void setActiveTab(TrayTab tab) {
 		this.activeTab = Objects.requireNonNull(tab, "tab");
-		this.scrollOffset = 0;
+		this.scrollRow = 0;
+	}
+
+	public void cycleTab(int dir) {
+		TrayTab[] tabs = TrayTab.values();
+		int next = Math.floorMod(activeTab.ordinal() + dir, tabs.length);
+		setActiveTab(tabs[next]);
 	}
 
 	public InventoryEntry armedItem() {
@@ -90,8 +106,8 @@ public final class DragDropTrayWidget {
 	}
 
 	public static TrayTab tabForItem(String itemId) {
-		if (MedicalAssetRegistry.isProvisionItem(itemId)) {
-			return TrayTab.PROVISIONS;
+		if (itemId == null || !MedicalAssetRegistry.isMedicalItem(itemId)) {
+			return null;
 		}
 		if (MedicalAssetRegistry.isBlisterItem(itemId) || MedicalAssetRegistry.isSyringeItem(itemId)) {
 			return TrayTab.PHARMA;
@@ -110,7 +126,8 @@ public final class DragDropTrayWidget {
 				continue;
 			}
 			String itemId = EquipmentAssetRegistry.resolveHeldItemId(stack).orElse(null);
-			if (itemId == null || !MedicalAssetRegistry.isMedicalOrProvision(itemId)) {
+			// Medical screen includes strictly trauma supplies & pharmaceuticals — no food/provisions.
+			if (itemId == null || !MedicalAssetRegistry.isMedicalItem(itemId)) {
 				continue;
 			}
 			int maxCharges = Math.max(1, MedicalAssetRegistry.readMaxCharges(stack));
@@ -132,7 +149,7 @@ public final class DragDropTrayWidget {
 	}
 
 	public static List<InventoryEntry> filterForTab(List<InventoryEntry> all, TrayTab tab) {
-		if (all == null || all.isEmpty()) {
+		if (all == null || all.isEmpty() || tab == null) {
 			return List.of();
 		}
 		List<InventoryEntry> out = new ArrayList<>();
@@ -144,10 +161,6 @@ public final class DragDropTrayWidget {
 		return out;
 	}
 
-	/**
-	 * Evaluates each tray item against the currently inspected zone's wounds, zone HP/blackout,
-	 * downed ally flag, and enclosed-cab movement rules.
-	 */
 	public static List<TrayItemCard> evaluateCompatibility(
 		List<InventoryEntry> entries,
 		BodyZone selectedZone,
@@ -190,10 +203,6 @@ public final class DragDropTrayWidget {
 				} else if (MedicalAssetRegistry.ID_ALU_SPLINT.equals(id) && (selectedZone == null || isLeg)) {
 					disabled = true;
 					reason = "Тесно в кабине — шина на ногу недоступна";
-				} else if (vehicleMoving && (MedicalAssetRegistry.ID_MRE_RATION.equals(id)
-					|| MedicalAssetRegistry.ID_TUSHONKA_CAN.equals(id))) {
-					disabled = true;
-					reason = "Остановите технику чтобы открыть паёк";
 				}
 			}
 			boolean compat = !disabled && isItemCompatible(
@@ -218,10 +227,7 @@ public final class DragDropTrayWidget {
 		boolean zoneBlackedOut,
 		boolean targetDowned
 	) {
-		if (MedicalAssetRegistry.isBlisterItem(id) || MedicalAssetRegistry.isProvisionItem(id)) {
-			return true;
-		}
-		if (MedicalAssetRegistry.isSyringeItem(id)) {
+		if (MedicalAssetRegistry.isBlisterItem(id) || MedicalAssetRegistry.isSyringeItem(id)) {
 			return true;
 		}
 		if (targetDowned && MedicalAssetRegistry.ID_IFAK_MEDKIT.equals(id)) {
@@ -241,6 +247,10 @@ public final class DragDropTrayWidget {
 		};
 	}
 
+	public static int preferredPanelWidth() {
+		return PAD_X * 2 + COLS * CELL_SIZE + (COLS - 1) * CELL_GAP;
+	}
+
 	public void layout(int x, int y, int width, int height) {
 		this.panelX = x;
 		this.panelY = y;
@@ -248,7 +258,27 @@ public final class DragDropTrayWidget {
 		this.panelH = height;
 	}
 
-	public void render(
+	public int panelX() {
+		return panelX;
+	}
+
+	public int panelY() {
+		return panelY;
+	}
+
+	public int panelW() {
+		return panelW;
+	}
+
+	public int panelH() {
+		return panelH;
+	}
+
+	/**
+	 * Renders the translucent radio-style right-side tray frame, {@code < / >} section arrows,
+	 * and 2-column icon-only grid (zero card text; hover tooltips rendered separately in foreground stratum).
+	 */
+	public void renderFrameAndIcons(
 		GuiGraphicsExtractor gfx,
 		Font font,
 		List<TrayItemCard> cards,
@@ -259,139 +289,194 @@ public final class DragDropTrayWidget {
 		int y0 = panelY;
 		int x1 = panelX + panelW;
 		int y1 = panelY + panelH;
-		// Dark glass tray card matching Sector-0 military UI
-		gfx.fill(x0, y0, x1, y1, 0xC40B1014);
-		gfx.horizontalLine(x0, x1 - 1, y0, 0xFF3E4A52);
-		gfx.horizontalLine(x0, x1 - 1, y1 - 1, 0xFF3E4A52);
-		gfx.verticalLine(x0, y0, y1 - 1, 0xFF3E4A52);
-		gfx.verticalLine(x1 - 1, y0, y1 - 1, 0xFF3E4A52);
 
-		// 3 tabs across top
-		TrayTab[] tabs = TrayTab.values();
-		int tabW = panelW / tabs.length;
-		for (int i = 0; i < tabs.length; i++) {
-			int tx0 = x0 + i * tabW;
-			int tx1 = (i == tabs.length - 1) ? x1 : tx0 + tabW;
-			boolean sel = tabs[i] == activeTab;
-			gfx.fill(tx0 + 1, y0 + 1, tx1 - 1, y0 + 20, sel ? 0xFF1F2D27 : 0xFF10161B);
-			if (sel) {
-				gfx.horizontalLine(tx0 + 1, tx1 - 2, y0 + 19, MedicalCalloutRenderer.ACCENT_TACTICAL);
-			}
-			gfx.centeredText(font, tabs[i].labelRu(), (tx0 + tx1) / 2, y0 + 6, sel ? 0xFFEBF5EE : 0xFF8C9AA3);
-		}
+		boolean dropBackHover = draggingItem != null && isInside(mouseX, mouseY);
+		int bgCol = dropBackHover ? 0x8013221A : 0x62080D11;
+		int borderCol = dropBackHover ? 0xCC6ED892 : 0x7A7A909E;
 
-		int listTop = y0 + 24;
-		int cardH = 30;
-		int cardGap = 4;
-		int maxVisible = Math.max(1, (panelH - 30) / (cardH + cardGap));
-		int startIdx = Math.clamp(scrollOffset, 0, Math.max(0, cards.size() - maxVisible));
-		scrollOffset = startIdx;
+		gfx.fill(x0, y0, x1, y1, bgCol);
+		gfx.outline(x0, y0, panelW, panelH, borderCol);
+		gfx.horizontalLine(x0 + 1, x1 - 2, y0 + HEADER_H, 0x557A909E);
+
+		// Compact < and > section switcher buttons at top
+		int arrowW = 15;
+		boolean prevHover = mouseX >= x0 + 2 && mouseX < x0 + 2 + arrowW && mouseY >= y0 + 2 && mouseY < y0 + HEADER_H - 1;
+		boolean nextHover = mouseX >= x1 - 2 - arrowW && mouseX < x1 - 2 && mouseY >= y0 + 2 && mouseY < y0 + HEADER_H - 1;
+		gfx.fill(x0 + 2, y0 + 2, x0 + 2 + arrowW, y0 + HEADER_H - 2, prevHover ? 0x88304452 : 0x44121A20);
+		gfx.fill(x1 - 2 - arrowW, y0 + 2, x1 - 2, y0 + HEADER_H - 2, nextHover ? 0x88304452 : 0x44121A20);
+		gfx.centeredText(font, "<", x0 + 2 + arrowW / 2, y0 + 6, prevHover ? 0xFFEBF6FA : 0xFF9EB2BE);
+		gfx.centeredText(font, ">", x1 - 2 - arrowW / 2, y0 + 6, nextHover ? 0xFFEBF6FA : 0xFF9EB2BE);
+		String shortTitle = activeTab == TrayTab.TRAUMA ? "Травм." : "Преп.";
+		gfx.centeredText(font, shortTitle, (x0 + x1) / 2, y0 + 6, 0xFFDCE8EE);
+
+		int gridTop = y0 + HEADER_H + PAD_TOP;
+		int maxRows = Math.max(1, (panelH - HEADER_H - PAD_TOP - 14) / (CELL_SIZE + CELL_GAP));
+		int totalRows = (cards.size() + COLS - 1) / COLS;
+		scrollRow = Math.clamp(scrollRow, 0, Math.max(0, totalRows - maxRows));
 
 		if (cards.isEmpty()) {
-			gfx.centeredText(font, "Нет предметов", x0 + panelW / 2, listTop + 24, 0xFF738088);
-		}
+			gfx.centeredText(font, "—", (x0 + x1) / 2, gridTop + 18, 0xFF607078);
+		} else {
+			int startIdx = scrollRow * COLS;
+			int endIdx = Math.min(cards.size(), startIdx + maxRows * COLS);
+			for (int i = startIdx; i < endIdx; i++) {
+				TrayItemCard card = cards.get(i);
+				int local = i - startIdx;
+				int col = local % COLS;
+				int row = local / COLS;
+				int cx0 = x0 + PAD_X + col * (CELL_SIZE + CELL_GAP);
+				int cy0 = gridTop + row * (CELL_SIZE + CELL_GAP);
+				int cx1 = cx0 + CELL_SIZE;
+				int cy1 = cy0 + CELL_SIZE;
 
-		TrayItemCard hoveredDisabled = null;
-		for (int i = startIdx; i < Math.min(cards.size(), startIdx + maxVisible); i++) {
-			TrayItemCard card = cards.get(i);
-			int cy0 = listTop + (i - startIdx) * (cardH + cardGap);
-			int cy1 = cy0 + cardH;
-			boolean hover = mouseX >= x0 + 6 && mouseX <= x1 - 6 && mouseY >= cy0 && mouseY <= cy1;
-			boolean armed = armedItem != null && armedItem.slot() == card.entry().slot()
-				&& armedItem.itemId().equals(card.entry().itemId());
+				boolean hover = draggingItem == null && mouseX >= cx0 && mouseX < cx1 && mouseY >= cy0 && mouseY < cy1;
+				boolean beingDragged = draggingItem != null
+					&& draggingItem.slot() == card.entry().slot()
+					&& draggingItem.itemId().equals(card.entry().itemId());
+				boolean armed = armedItem != null
+					&& armedItem.slot() == card.entry().slot()
+					&& armedItem.itemId().equals(card.entry().itemId());
 
-			int bg = card.disabledByEnclosedCab()
-				? 0xAA1C1214
-				: (armed ? 0xDD1F3B2B : (hover ? 0xCC1A242B : 0xAA12191F));
-			int border = card.disabledByEnclosedCab()
-				? 0xFF8C3535
-				: (armed ? MedicalCalloutRenderer.ACCENT_TACTICAL
-					: (card.compatible() ? MedicalCalloutRenderer.ACCENT_AMBER : 0xFF2B353C));
+				int cellBg = card.disabledByEnclosedCab()
+					? 0x70241214
+					: (beingDragged ? 0x4410161B : (armed ? 0x9920442F : (hover ? 0x9924343E : 0x6610171D)));
+				int cellRim = card.disabledByEnclosedCab()
+					? 0xAA9E3C3C
+					: (armed ? MedicalCalloutRenderer.ACCENT_TACTICAL
+						: (card.compatible() ? 0xCC70E096 : (hover ? 0xBB8FA8B8 : 0x55526470)));
 
-			gfx.fill(x0 + 6, cy0, x1 - 6, cy1, bg);
-			gfx.horizontalLine(x0 + 6, x1 - 7, cy0, border);
-			gfx.horizontalLine(x0 + 6, x1 - 7, cy1 - 1, border);
-			gfx.verticalLine(x0 + 6, cy0, cy1 - 1, border);
-			gfx.verticalLine(x1 - 7, cy0, cy1 - 1, border);
+				gfx.fill(cx0, cy0, cx1, cy1, cellBg);
+				gfx.outline(cx0, cy0, CELL_SIZE, CELL_SIZE, cellRim);
 
-			// Left accent strip for compatible highlight
-			if (card.compatible() && !card.disabledByEnclosedCab()) {
-				gfx.fill(x0 + 7, cy0 + 1, x0 + 10, cy1 - 1, MedicalCalloutRenderer.ACCENT_TACTICAL);
+				// Real item icon PNG (dimmed cleanly while being carried on 3D cursor or disabled in cab)
+				Identifier iconTex = Identifier.fromNamespaceAndPath(
+					Sector0ClientMod.MOD_ID, "textures/item/" + card.entry().itemId() + ".png"
+				);
+				int iconTint = beingDragged ? 0x44FFFFFF : (card.disabledByEnclosedCab() ? 0x888A7A7C : 0xFFFFFFFF);
+				int iconSize = hover ? 22 : 20;
+				int ix = cx0 + (CELL_SIZE - iconSize) / 2;
+				int iy = cy0 + (CELL_SIZE - iconSize) / 2 - 1;
+				gfx.blit(
+					GuiPipeline.TEXTURED, iconTex,
+					ix, iy, 0.0f, 0.0f,
+					iconSize, iconSize, 16, 16, 16, 16, iconTint
+				);
+
+				// Tiny unobtrusive corner charge badge (no text names inside cards!)
+				String badge = formatCompactBadge(card.entry());
+				if (!badge.isEmpty()) {
+					int bw = font.width(badge);
+					gfx.text(font, badge, cx1 - bw - 2, cy1 - 9, card.disabledByEnclosedCab() ? 0xFFB86060 : 0xFFD8E6EE, true);
+				}
 			}
-
-			String name = itemDisplayNameRu(card.entry().itemId());
-			int textCol = card.disabledByEnclosedCab() ? 0xFF8A7A7C : (card.compatible() ? 0xFFF3F8F5 : 0xFFC2CCD2);
-			gfx.text(font, name, x0 + 14, cy0 + 5, textCol, false);
-
-			String chargeText = formatCharges(card.entry());
-			gfx.text(font, chargeText, x0 + 14, cy0 + 17, card.disabledByEnclosedCab() ? 0xFFB85A5A : 0xFF8FA3AE, false);
-
-			if (hover && card.disabledByEnclosedCab() && card.disabledReason() != null) {
-				hoveredDisabled = card;
-			}
 		}
 
-		// Drag ghost following cursor
-		if (draggingItem != null) {
-			String label = itemDisplayNameRu(draggingItem.itemId());
-			int gw = font.width(label) + 12;
-			int gx = mouseX - gw / 2;
-			int gy = mouseY - 9;
-			gfx.fill(gx, gy, gx + gw, gy + 18, 0xDD1B2E24);
-			gfx.horizontalLine(gx, gx + gw - 1, gy, MedicalCalloutRenderer.ACCENT_TACTICAL);
-			gfx.horizontalLine(gx, gx + gw - 1, gy + 17, MedicalCalloutRenderer.ACCENT_TACTICAL);
-			gfx.centeredText(font, label, mouseX, gy + 5, 0xFFEFF9F1);
-		}
-
-		if (hoveredDisabled != null) {
-			MedicalCalloutRenderer.renderAnchoredBubble(
-				gfx, font, mouseX, mouseY - 4,
-				"Ограничение кабины",
-				List.of(hoveredDisabled.disabledReason()),
-				MedicalCalloutRenderer.ACCENT_CRIMSON,
-				Math.max(panelX + panelW + 8, mouseX + 120),
-				Math.max(panelY + panelH + 8, mouseY + 60)
-			);
+		if (dropBackHover) {
+			gfx.centeredText(font, "Вернуть", (x0 + x1) / 2, y1 - 12, 0xFF8BE8A8);
 		}
 	}
 
-	public TrayItemCard handleMouseClick(double mouseX, double mouseY, List<TrayItemCard> cards) {
-		if (mouseX < panelX || mouseX > panelX + panelW || mouseY < panelY || mouseY > panelY + panelH) {
+	/**
+	 * Renders hover-only tactical tooltip cleanly to the left of the tray (call in top foreground stratum).
+	 */
+	public void renderHoverTooltip(
+		GuiGraphicsExtractor gfx,
+		Font font,
+		List<TrayItemCard> cards,
+		int mouseX,
+		int mouseY,
+		int screenW,
+		int screenH
+	) {
+		if (draggingItem != null) {
+			return;
+		}
+		TrayItemCard hovered = findCardAt(mouseX, mouseY, cards);
+		if (hovered == null) {
+			return;
+		}
+		List<String> lines = new ArrayList<>(3);
+		lines.add(formatChargesLong(hovered.entry()));
+		if (hovered.disabledByEnclosedCab() && hovered.disabledReason() != null) {
+			lines.add(hovered.disabledReason());
+		} else if (hovered.compatible()) {
+			lines.add("Подходит • ЛКМ перетащить");
+		} else {
+			lines.add("ЛКМ — взять в руку");
+		}
+		int accent = hovered.disabledByEnclosedCab()
+			? MedicalCalloutRenderer.ACCENT_CRIMSON
+			: (hovered.compatible() ? MedicalCalloutRenderer.ACCENT_TACTICAL : MedicalCalloutRenderer.ACCENT_AMBER);
+		String title = itemDisplayNameRu(hovered.entry().itemId());
+		int maxTextW = font.width(title);
+		for (String line : lines) {
+			maxTextW = Math.max(maxTextW, font.width(line));
+		}
+		int tipW = maxTextW + 14;
+		int tipH = 14 + lines.size() * 10 + 4;
+		int tx = Math.max(6, panelX - tipW - 8);
+		int ty = Math.clamp(mouseY - tipH / 2, 6, Math.max(6, screenH - tipH - 6));
+		gfx.fill(tx, ty, tx + tipW, ty + tipH, 0xDF090F14);
+		gfx.outline(tx, ty, tipW, tipH, accent);
+		gfx.text(font, title, tx + 6, ty + 4, 0xFFF0FAF4, false);
+		for (int i = 0; i < lines.size(); i++) {
+			gfx.text(font, lines.get(i), tx + 6, ty + 16 + i * 10, 0xFFB8C8D2, false);
+		}
+	}
+
+	public TrayItemCard findCardAt(double mouseX, double mouseY, List<TrayItemCard> cards) {
+		if (!isInside(mouseX, mouseY) || cards == null || cards.isEmpty()) {
 			return null;
 		}
-		// Tab click
-		if (mouseY <= panelY + 21) {
-			TrayTab[] tabs = TrayTab.values();
-			int idx = Math.clamp((int) ((mouseX - panelX) / Math.max(1, panelW / tabs.length)), 0, tabs.length - 1);
-			setActiveTab(tabs[idx]);
-			return null;
-		}
-		int listTop = panelY + 24;
-		int cardH = 30;
-		int cardGap = 4;
-		int maxVisible = Math.max(1, (panelH - 30) / (cardH + cardGap));
-		for (int i = scrollOffset; i < Math.min(cards.size(), scrollOffset + maxVisible); i++) {
-			int cy0 = listTop + (i - scrollOffset) * (cardH + cardGap);
-			int cy1 = cy0 + cardH;
-			if (mouseX >= panelX + 6 && mouseX <= panelX + panelW - 6 && mouseY >= cy0 && mouseY <= cy1) {
-				TrayItemCard card = cards.get(i);
-				if (!card.disabledByEnclosedCab()) {
-					this.armedItem = card.entry();
-					this.draggingItem = card.entry();
-				}
-				return card;
+		int gridTop = panelY + HEADER_H + PAD_TOP;
+		int maxRows = Math.max(1, (panelH - HEADER_H - PAD_TOP - 14) / (CELL_SIZE + CELL_GAP));
+		int startIdx = scrollRow * COLS;
+		int endIdx = Math.min(cards.size(), startIdx + maxRows * COLS);
+		for (int i = startIdx; i < endIdx; i++) {
+			int local = i - startIdx;
+			int col = local % COLS;
+			int row = local / COLS;
+			int cx0 = panelX + PAD_X + col * (CELL_SIZE + CELL_GAP);
+			int cy0 = gridTop + row * (CELL_SIZE + CELL_GAP);
+			if (mouseX >= cx0 && mouseX < cx0 + CELL_SIZE && mouseY >= cy0 && mouseY < cy0 + CELL_SIZE) {
+				return cards.get(i);
 			}
 		}
 		return null;
 	}
 
+	public TrayItemCard handleMouseClick(double mouseX, double mouseY, List<TrayItemCard> cards) {
+		if (!isInside(mouseX, mouseY)) {
+			return null;
+		}
+		// Header < / > arrow click
+		if (mouseY <= panelY + HEADER_H) {
+			int arrowW = 16;
+			if (mouseX <= panelX + 2 + arrowW) {
+				cycleTab(-1);
+			} else if (mouseX >= panelX + panelW - 2 - arrowW) {
+				cycleTab(1);
+			} else {
+				cycleTab(1);
+			}
+			return null;
+		}
+		TrayItemCard card = findCardAt(mouseX, mouseY, cards);
+		if (card != null && !card.disabledByEnclosedCab()) {
+			this.armedItem = card.entry();
+			this.draggingItem = card.entry();
+		}
+		return card;
+	}
+
 	public boolean handleScroll(double mouseX, double mouseY, double deltaY, int cardCount) {
-		if (mouseX < panelX || mouseX > panelX + panelW || mouseY < panelY || mouseY > panelY + panelH) {
+		if (!isInside(mouseX, mouseY)) {
 			return false;
 		}
-		int maxVisible = Math.max(1, (panelH - 30) / 34);
-		int maxScroll = Math.max(0, cardCount - maxVisible);
-		scrollOffset = Math.clamp(scrollOffset - (deltaY > 0 ? 1 : -1), 0, maxScroll);
+		int maxRows = Math.max(1, (panelH - HEADER_H - PAD_TOP - 14) / (CELL_SIZE + CELL_GAP));
+		int totalRows = (cardCount + COLS - 1) / COLS;
+		int maxScroll = Math.max(0, totalRows - maxRows);
+		scrollRow = Math.clamp(scrollRow - (deltaY > 0 ? 1 : -1), 0, maxScroll);
 		return true;
 	}
 
@@ -399,16 +484,29 @@ public final class DragDropTrayWidget {
 		return mouseX >= panelX && mouseX <= panelX + panelW && mouseY >= panelY && mouseY <= panelY + panelH;
 	}
 
-	private static String formatCharges(InventoryEntry e) {
+	private static String formatCompactBadge(InventoryEntry e) {
 		if (MedicalAssetRegistry.isSyringeItem(e.itemId())) {
-			return String.format(java.util.Locale.ROOT, "%.2f / 1.00 мл", e.charges() / 100.0f);
+			return String.format(Locale.ROOT, "%.1f", e.charges() / 100.0f);
 		}
 		if (MedicalAssetRegistry.ID_IFAK_MEDKIT.equals(e.itemId())) {
-			return e.charges() + " / " + e.maxCharges() + " HP";
+			return Integer.toString(e.charges());
+		}
+		if (e.maxCharges() <= 1) {
+			return e.stackCount() > 1 ? ("×" + e.stackCount()) : "";
+		}
+		return Integer.toString(e.charges());
+	}
+
+	private static String formatChargesLong(InventoryEntry e) {
+		if (MedicalAssetRegistry.isSyringeItem(e.itemId())) {
+			return String.format(Locale.ROOT, "Объём: %.2f / 1.00 мл", e.charges() / 100.0f);
+		}
+		if (MedicalAssetRegistry.ID_IFAK_MEDKIT.equals(e.itemId())) {
+			return "Ресурс: " + e.charges() + " / " + e.maxCharges() + " HP";
 		}
 		if (e.maxCharges() <= 1 && e.stackCount() > 1) {
-			return "×" + e.stackCount();
+			return "В наличии: ×" + e.stackCount();
 		}
-		return e.charges() + " / " + e.maxCharges();
+		return "Зарядов: " + e.charges() + " / " + e.maxCharges();
 	}
 }

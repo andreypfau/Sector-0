@@ -63,7 +63,7 @@ final class UavWorkbenchAndDeckTest {
 
 		double startX = warheadCard.cardX() + warheadCard.cardW() * 0.5;
 		double startY = warheadCard.cardY() + warheadCard.cardH() * 0.5;
-		assertTrue(ctrl.onMouseClicked(1, startX, startY, false), "RMB click on tray card must start pull-out");
+		assertTrue(ctrl.onMouseClicked(0, startX, startY, false), "LMB click on tray card must start pull-out");
 		assertTrue(ctrl.isDraggingModule());
 		assertEquals(0.32f, ctrl.draggedScale(), 1e-3f, "pull-out must start from tray miniature scale 0.32");
 
@@ -85,7 +85,7 @@ final class UavWorkbenchAndDeckTest {
 		float peakRoll = 0.0f;
 		for (int i = 0; i < 8; i++) {
 			curX -= 18.0;
-			ctrl.onMouseDragged(1, curX, curY, -18.0, 0.0);
+			ctrl.onMouseDragged(0, curX, curY, -18.0, 0.0);
 			ctrl.step(0.016f, curX, curY);
 			peakRoll = Math.max(peakRoll, Math.abs(ctrl.pendulumRollDeg()));
 		}
@@ -94,7 +94,7 @@ final class UavWorkbenchAndDeckTest {
 		float peakPitch = 0.0f;
 		for (int i = 0; i < 8; i++) {
 			curY += 18.0;
-			ctrl.onMouseDragged(1, curX, curY, 0.0, 18.0);
+			ctrl.onMouseDragged(0, curX, curY, 0.0, 18.0);
 			ctrl.step(0.016f, curX, curY);
 			peakPitch = Math.max(peakPitch, Math.abs(ctrl.pendulumPitchDeg()));
 		}
@@ -137,32 +137,29 @@ final class UavWorkbenchAndDeckTest {
 			ctrl.step(0.02f, 320.0, 180.0);
 		}
 
-		// Upright (pitch = 0 deg): battery accessible, underside mounts blocked.
+		// Verify RMB drag orbits naturally without inversion (dx>0 -> yaw+, dy>0 -> pitch+).
+		ctrl.setRotation(0.0f, 10.0f);
+		ctrl.onMouseClicked(1, 200.0, 180.0, false);
+		ctrl.onMouseDragged(1, 240.0, 200.0, 40.0, 20.0);
+		ctrl.onMouseReleased(1, 240.0, 200.0);
+		assertTrue(ctrl.yawDeg() > 5.0f, "RMB drag right must increase yaw, got " + ctrl.yawDeg());
+		assertTrue(ctrl.pitchDeg() > 14.0f, "RMB drag down must increase pitch without inversion, got " + ctrl.pitchDeg());
+
+		// Upright (pitch = 0 deg): battery accessible, underside mounts initially hidden.
 		ctrl.setRotation(-24.0f, 0.0f);
 		assertTrue(ctrl.isSlotAccessible(SlotId.BATTERY), "battery top slot must be accessible at pitch=0");
-		assertFalse(ctrl.isSlotAccessible(SlotId.PAYLOAD_MOUNT), "payload_mount must stay locked upright at pitch=0");
-		assertFalse(ctrl.isSlotAccessible(SlotId.SPOOL_MOUNT), "spool_mount must stay locked upright at pitch=0");
+		assertFalse(ctrl.isSlotAccessible(SlotId.PAYLOAD_MOUNT), "payload_mount starts hidden at pitch=0");
+		assertFalse(ctrl.isSlotAccessible(SlotId.SPOOL_MOUNT), "spool_mount starts hidden at pitch=0");
 
 		ProjectedSlotHit batteryHit = ctrl.projectSlotHit(SlotId.BATTERY);
 		assertNotNull(batteryHit);
 		assertTrue(batteryHit.accessible());
 
-		// Attempting to snap PG-7VL while upright must NOT mount it.
-		TraySlotEntry pgCard = findCard(ctrl, OrdnanceAssetRegistry.ID_PG7VL_WARHEAD);
-		ProjectedSlotHit rawPayloadHit = ctrl.projectSlotHit(SlotId.PAYLOAD_MOUNT);
-		assertNotNull(rawPayloadHit);
-		assertFalse(rawPayloadHit.accessible());
-		ctrl.onMouseClicked(1, pgCard.cardX() + 10.0, pgCard.cardY() + 10.0, false);
-		ctrl.step(0.25f, rawPayloadHit.centerX(), rawPayloadHit.centerY());
-		ctrl.onMouseReleased(1, rawPayloadHit.centerX(), rawPayloadHit.centerY());
-		assertEquals("", ctrl.payloadId(), "upright drone must refuse underside payload snap");
-		assertTrue(sent.isEmpty(), "failed snap must emit zero packets");
-
-		// Snap battery on top while upright.
+		// Snap battery on top while upright via LMB drag.
 		TraySlotEntry batCard = findCard(ctrl, EquipmentAssetRegistry.ID_UAV_BATTERY);
-		ctrl.onMouseClicked(1, batCard.cardX() + 10.0, batCard.cardY() + 10.0, false);
+		ctrl.onMouseClicked(0, batCard.cardX() + 10.0, batCard.cardY() + 10.0, false);
 		ctrl.step(0.25f, batteryHit.centerX(), batteryHit.centerY());
-		ctrl.onMouseReleased(1, batteryHit.centerX(), batteryHit.centerY());
+		ctrl.onMouseReleased(0, batteryHit.centerX(), batteryHit.centerY());
 		assertTrue(ctrl.batteryInstalled());
 		UavEquipmentAction batAction = (UavEquipmentAction) sent.getLast();
 		assertEquals(5, batAction.action());
@@ -171,23 +168,23 @@ final class UavWorkbenchAndDeckTest {
 		assertEquals("", batAction.payloadId());
 		assertFalse(batAction.fiberSpool());
 
-		// Flip upside down (pitch = 180 deg): underside payload_mount & spool_mount unlock, battery locks.
-		ctrl.setRotation(-24.0f, 180.0f);
-		assertFalse(ctrl.isSlotAccessible(SlotId.BATTERY), "battery slot must hide when drone flipped 180 deg");
-		assertTrue(ctrl.isSlotAccessible(SlotId.PAYLOAD_MOUNT), "payload_mount must unlock when flipped 180 deg");
-		assertTrue(ctrl.isSlotAccessible(SlotId.SPOOL_MOUNT), "spool_mount must unlock when flipped 180 deg");
-
+		// LMB grabbing PG-7VL while upright automatically flips drone belly-up (no manual FLIP button needed!).
+		TraySlotEntry pgCard = findCard(ctrl, OrdnanceAssetRegistry.ID_PG7VL_WARHEAD);
+		ctrl.onMouseClicked(0, pgCard.cardX() + 10.0, pgCard.cardY() + 10.0, false);
+		for (int i = 0; i < 24; i++) {
+			ctrl.step(0.02f, 320.0, 180.0);
+		}
+		assertTrue(ctrl.isSlotAccessible(SlotId.PAYLOAD_MOUNT), "LMB pulling underside warhead must auto-flip drone belly-up");
 		ProjectedSlotHit flippedPayloadHit = ctrl.projectSlotHit(SlotId.PAYLOAD_MOUNT);
 		assertNotNull(flippedPayloadHit);
 		assertTrue(flippedPayloadHit.accessible());
-		ctrl.onMouseClicked(1, pgCard.cardX() + 10.0, pgCard.cardY() + 10.0, false);
-		for (int i = 0; i < 16; i++) {
+		for (int i = 0; i < 12; i++) {
 			ctrl.step(0.016f, flippedPayloadHit.centerX(), flippedPayloadHit.centerY());
 		}
 		assertEquals(SlotId.PAYLOAD_MOUNT, ctrl.hoveredTargetSlot(), "hovering over flipped payload_mount must magnet-target it");
-		ctrl.onMouseReleased(1, flippedPayloadHit.centerX(), flippedPayloadHit.centerY());
+		ctrl.onMouseReleased(0, flippedPayloadHit.centerX(), flippedPayloadHit.centerY());
 		assertEquals(OrdnanceAssetRegistry.ID_PG7VL_WARHEAD, ctrl.payloadId());
-		assertTrue(ctrl.isSnapAnimating(), "releasing RMB on slot must trigger 0.20 s snap-seat slide-in");
+		assertTrue(ctrl.isSnapAnimating(), "releasing LMB on slot must trigger 0.20 s snap-seat slide-in");
 
 		UavEquipmentAction payAction = (UavEquipmentAction) sent.getLast();
 		assertEquals(5, payAction.action());
@@ -196,14 +193,14 @@ final class UavWorkbenchAndDeckTest {
 		assertEquals(OrdnanceAssetRegistry.ID_PG7VL_WARHEAD, payAction.payloadId());
 		assertFalse(payAction.fiberSpool());
 
-		// Snap fiber_spool_module onto spool_mount -> emits fiberSpool=true AND hides vtx_antenna!
+		// Snap fiber_spool_module onto spool_mount via LMB -> emits fiberSpool=true AND hides vtx_antenna!
 		TraySlotEntry spoolCard = findCard(ctrl, OrdnanceAssetRegistry.ID_FIBER_SPOOL_MODULE);
 		ProjectedSlotHit spoolHit = ctrl.projectSlotHit(SlotId.SPOOL_MOUNT);
 		assertNotNull(spoolHit);
 		assertTrue(spoolHit.accessible());
-		ctrl.onMouseClicked(1, spoolCard.cardX() + 10.0, spoolCard.cardY() + 10.0, false);
+		ctrl.onMouseClicked(0, spoolCard.cardX() + 10.0, spoolCard.cardY() + 10.0, false);
 		ctrl.step(0.25f, spoolHit.centerX(), spoolHit.centerY());
-		ctrl.onMouseReleased(1, spoolHit.centerX(), spoolHit.centerY());
+		ctrl.onMouseReleased(0, spoolHit.centerX(), spoolHit.centerY());
 		assertTrue(ctrl.fiberSpool());
 
 		UavEquipmentAction spoolAction = (UavEquipmentAction) sent.getLast();
@@ -245,9 +242,9 @@ final class UavWorkbenchAndDeckTest {
 		ProjectedSlotHit dropHit = mavicCtrl.projectSlotHit(SlotId.DROP_MOUNT);
 		assertNotNull(dropHit);
 		TraySlotEntry vogCard = findCard(mavicCtrl, OrdnanceAssetRegistry.ID_VOG_17_DROP);
-		mavicCtrl.onMouseClicked(1, vogCard.cardX() + 10.0, vogCard.cardY() + 10.0, false);
+		mavicCtrl.onMouseClicked(0, vogCard.cardX() + 10.0, vogCard.cardY() + 10.0, false);
 		mavicCtrl.step(0.25f, dropHit.centerX(), dropHit.centerY());
-		mavicCtrl.onMouseReleased(1, dropHit.centerX(), dropHit.centerY());
+		mavicCtrl.onMouseReleased(0, dropHit.centerX(), dropHit.centerY());
 		assertEquals(OrdnanceAssetRegistry.ID_VOG_17_DROP, mavicCtrl.payloadId());
 
 		// Verify FLIP 180 button smoothly barrel-rolls fpv_quad_10 upside down & back upright.
@@ -432,8 +429,10 @@ final class UavWorkbenchAndDeckTest {
 		ProjectedSlotHit batHit = ctrl.projectSlotHit(SlotId.BATTERY);
 		assertNotNull(batHit);
 		assertTrue(ctrl.onMouseClicked(1, batHit.centerX(), batHit.centerY(), false));
+		assertTrue(ctrl.onMouseReleased(1, batHit.centerX(), batHit.centerY()));
 		assertFalse(ctrl.isClosing(), "RMB on empty accessible slot must not close workbench");
 		assertTrue(ctrl.onMouseClicked(1, hullCenterX, hullCenterY, false));
+		assertTrue(ctrl.onMouseReleased(1, hullCenterX, hullCenterY));
 		assertFalse(ctrl.isClosing(), "RMB on drone hull frame must not close workbench");
 
 		// Flip upside down -> RMB on empty payload_mount slot also must NOT close.
@@ -441,12 +440,14 @@ final class UavWorkbenchAndDeckTest {
 		ProjectedSlotHit payloadHit = ctrl.projectSlotHit(SlotId.PAYLOAD_MOUNT);
 		assertNotNull(payloadHit);
 		assertTrue(ctrl.onMouseClicked(1, payloadHit.centerX(), payloadHit.centerY(), false));
+		assertTrue(ctrl.onMouseReleased(1, payloadHit.centerX(), payloadHit.centerY()));
 		assertFalse(ctrl.isClosing(), "RMB on flipped empty payload_mount must not close workbench");
 
-		// RMB on empty far-left backdrop strictly outside drone bounds & tray MUST close.
+		// Quick RMB click+release on empty far-left backdrop strictly outside drone bounds & tray MUST close.
 		assertTrue(hullCenterX > 60.0 && bounds[0] > 24.0);
 		assertTrue(ctrl.onMouseClicked(1, 8.0, 8.0, false));
-		assertTrue(ctrl.isClosing(), "RMB on empty backdrop outside drone bounds and tray must close workbench");
+		assertTrue(ctrl.onMouseReleased(1, 8.0, 8.0));
+		assertTrue(ctrl.isClosing(), "RMB click on empty backdrop outside drone bounds and tray must close workbench");
 	}
 
 	@Test
@@ -526,10 +527,10 @@ final class UavWorkbenchAndDeckTest {
 			assertNotNull(dropHit);
 			TraySlotEntry vogCard = findCard(mavic, OrdnanceAssetRegistry.ID_VOG_17_DROP);
 
-			// First drag with 1 VOG-17 in inventory -> mounts count 1.
-			mavic.onMouseClicked(1, vogCard.cardX() + 10.0, vogCard.cardY() + 10.0, false);
+			// First drag with 1 VOG-17 in inventory -> mounts count 1 via LMB.
+			mavic.onMouseClicked(0, vogCard.cardX() + 10.0, vogCard.cardY() + 10.0, false);
 			mavic.step(0.25f, dropHit.centerX(), dropHit.centerY());
-			mavic.onMouseReleased(1, dropHit.centerX(), dropHit.centerY());
+			mavic.onMouseReleased(0, dropHit.centerX(), dropHit.centerY());
 			assertEquals(OrdnanceAssetRegistry.ID_VOG_17_DROP, mavic.payloadId());
 			assertEquals(1, mavic.mountedPayloadCount());
 			assertEquals(1, Sector0ClientMod.localPreppedPayloadCount());
@@ -537,9 +538,9 @@ final class UavWorkbenchAndDeckTest {
 
 			// Pick up a second VOG-17 -> drag onto drop_mount upgrades 1 -> 2 and emits ConfigureDroneLoadout.
 			inv.put(OrdnanceAssetRegistry.ID_VOG_17_DROP, 1);
-			mavic.onMouseClicked(1, vogCard.cardX() + 10.0, vogCard.cardY() + 10.0, false);
+			mavic.onMouseClicked(0, vogCard.cardX() + 10.0, vogCard.cardY() + 10.0, false);
 			mavic.step(0.25f, dropHit.centerX(), dropHit.centerY());
-			mavic.onMouseReleased(1, dropHit.centerX(), dropHit.centerY());
+			mavic.onMouseReleased(0, dropHit.centerX(), dropHit.centerY());
 			assertEquals(2, mavic.mountedPayloadCount(), "second VOG-17 drag must upgrade 1 -> 2");
 			assertEquals(2, Sector0ClientMod.localPreppedPayloadCount());
 			assertEquals(2, sent.size());
@@ -583,8 +584,8 @@ final class UavWorkbenchAndDeckTest {
 			ProjectedSlotHit fpvBatHit = fullInvCtrl.projectSlotHit(SlotId.BATTERY);
 			assertNotNull(fpvBatHit);
 
-			assertTrue(fullInvCtrl.onMouseClicked(1, fpvBatHit.centerX(), fpvBatHit.centerY(), false));
-			assertTrue(fullInvCtrl.batteryInstalled(), "RMB unmount with full inventory must stay installed");
+			assertTrue(fullInvCtrl.onMouseClicked(0, fpvBatHit.centerX(), fpvBatHit.centerY(), false));
+			assertTrue(fullInvCtrl.batteryInstalled(), "LMB unmount with full inventory must stay installed");
 			assertFalse(fullInvCtrl.isDraggingModule());
 			assertFalse(fullInvCtrl.unmountSlot(SlotId.BATTERY));
 			assertTrue(guardSent.isEmpty(), "blocked full-inventory unmount must emit zero packets");

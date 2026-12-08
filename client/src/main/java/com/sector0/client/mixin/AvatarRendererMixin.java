@@ -68,8 +68,9 @@ public abstract class AvatarRendererMixin {
 		WeaponClientState weaponState = Sector0ClientMod.weaponClientState();
 		PlayerStance stance = weaponState.getEffectiveStance(avatar.getId(), localPlayerId);
 		boolean crawling = weaponState.isEntityCrawling(avatar.getId(), localPlayerId);
-		if (stance == PlayerStance.PRONE) {
-			// Override vanilla swim flailing with authentic horizontal tactical prone posture.
+		boolean downed = sector0$isEntityDowned(avatar.getId(), localPlayerId);
+		if (stance == PlayerStance.PRONE || downed) {
+			// Override vanilla swim flailing with authentic horizontal prone / collapsed downed posture.
 			state.swimAmount = 0.0f;
 			state.isVisuallySwimming = false;
 			state.isCrouching = false;
@@ -286,19 +287,35 @@ public abstract class AvatarRendererMixin {
 		Minecraft mc = Minecraft.getInstance();
 		int localId = mc != null && mc.player != null ? mc.player.getId() : Integer.MIN_VALUE;
 		WeaponClientState ws = Sector0ClientMod.weaponClientState();
-		float proneT = (state.id == localId)
-			? ws.physics().proneProgress01()
-			: (ws.getEffectiveStance(state.id, localId) == PlayerStance.PRONE ? 1.0f : 0.0f);
+		boolean downed = sector0$isEntityDowned(state.id, localId);
+		float proneT = downed
+			? 1.0f
+			: ((state.id == localId)
+				? ws.physics().proneProgress01()
+				: (ws.getEffectiveStance(state.id, localId) == PlayerStance.PRONE ? 1.0f : 0.0f));
 		if (proneT <= 0.001f) {
 			return;
 		}
 		// Lay body horizontally face-down onto elbows without vanilla swim flailing.
 		poseStack.rotateDegrees(Axis.XP, -90.0f * proneT);
 		poseStack.translate(0.0f, -1.0f * proneT, 0.30f * proneT);
-		if (ws.isEntityCrawling(state.id, localId)) {
-			float phase = (System.currentTimeMillis() & 0xFFFFFL) * 0.001f * 11.3f;
-			poseStack.rotateDegrees(Axis.ZP, (float) Math.sin(phase) * 6.0f * proneT);
+		if (ws.isEntityCrawling(state.id, localId) || downed) {
+			float phase = (System.currentTimeMillis() & 0xFFFFFL) * 0.001f * (downed ? 3.5f : 11.3f);
+			poseStack.rotateDegrees(Axis.ZP, (float) Math.sin(phase) * (downed ? 2.5f : 6.0f) * proneT);
 		}
+	}
+
+	@Unique
+	private static boolean sector0$isEntityDowned(int entityId, int localId) {
+		var ws = Sector0ClientMod.worldState();
+		if (entityId == localId) {
+			if (ws.localDetailedMedical().map(d -> d.lifeState() == com.sector0.client.protocol.Sector0Messages.LifeStateKind.DOWNED).orElse(false)) {
+				return true;
+			}
+		}
+		return ws.localMedical(entityId)
+			.map(m -> m.lifeState() == com.sector0.client.protocol.Sector0Messages.LifeStateKind.DOWNED)
+			.orElse(false);
 	}
 
 	@Unique

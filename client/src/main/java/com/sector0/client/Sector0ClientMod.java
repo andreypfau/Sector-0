@@ -12,6 +12,7 @@ import com.sector0.client.map.SatelliteTileCache;
 import com.sector0.client.medical.MedicalAssetRegistry;
 import com.sector0.client.medical.MedicalClientState;
 import com.sector0.client.medical.MedicalHintProfile;
+import com.sector0.client.medical.MedicalPoseAnimator;
 import com.sector0.client.medical.MedicalPoseAnimator.ProvisionLoopController;
 import com.sector0.client.medical.ui.MedicalDeathOverlay;
 import com.sector0.client.medical.ui.MedicalInspectionPipRenderer;
@@ -146,6 +147,8 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	private static final MedicalHintProfile MEDICAL_HINT_PROFILE = MedicalHintProfile.loadDefault();
 	private static final ProvisionLoopController PROVISION_LOOP_CONTROLLER =
 		new ProvisionLoopController(Sector0Network::send);
+	private static final MedicalPoseAnimator.FirstPersonUseAnimController MEDICAL_USE_ANIM_CONTROLLER =
+		new MedicalPoseAnimator.FirstPersonUseAnimController();
 	private static final WeaponAssetRegistry WEAPON_ASSET_REGISTRY = new WeaponAssetRegistry();
 
 	@FunctionalInterface
@@ -228,6 +231,10 @@ public final class Sector0ClientMod implements ClientModInitializer {
 
 	public static ProvisionLoopController provisionLoopController() {
 		return PROVISION_LOOP_CONTROLLER;
+	}
+
+	public static MedicalPoseAnimator.FirstPersonUseAnimController medicalUseAnimController() {
+		return MEDICAL_USE_ANIM_CONTROLLER;
 	}
 
 	public static MuzzleBlastPool muzzleBlastPool() {

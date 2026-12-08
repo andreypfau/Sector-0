@@ -112,23 +112,23 @@ final class HumanoidRagdollSolverTest {
 
 	@Test
 	void limpCameraOffsetAsymmetricSingleLegVsSymmetricBothLegs() {
-		// Single left leg injured: stride phase pi/2 (injured half-cycle) dips ~-0.14 m, roll ~3.8 deg, pitch ~+2.4 deg;
+		// Single left leg injured: stride phase pi/2 dips ~-0.075 m, roll ~2.2 deg, pitch ~+1.35 deg;
 		// healthy half-cycle (3*pi/2) stays near 0.
 		LimpCameraOffset injuredHalf = HumanoidRagdollSolver.computeLimpCameraOffset(1, 0.25f, false);
 		LimpCameraOffset healthyHalf = HumanoidRagdollSolver.computeLimpCameraOffset(1, 0.75f, false);
-		assertEquals(-0.14f, injuredHalf.eyeDyM(), 0.01f);
-		assertEquals(3.8f, Math.abs(injuredHalf.rollDeg()), 0.2f);
-		assertEquals(2.4f, injuredHalf.pitchDeg(), 0.2f);
+		assertEquals(-0.075f, injuredHalf.eyeDyM(), 0.01f);
+		assertEquals(2.2f, Math.abs(injuredHalf.rollDeg()), 0.2f);
+		assertEquals(1.35f, injuredHalf.pitchDeg(), 0.2f);
 		assertTrue(Math.abs(healthyHalf.eyeDyM()) < 0.02f, "healthy half-stride should not dip: " + healthyHalf);
 		assertTrue(Math.abs(healthyHalf.rollDeg()) < 0.2f);
 
-		// Both legs injured: BOTH half-cycles dip ~-0.18 m with alternating roll +-4.5 deg!
+		// Both legs injured: BOTH half-cycles dip ~-0.10 m with alternating roll +-2.6 deg!
 		LimpCameraOffset bothA = HumanoidRagdollSolver.computeLimpCameraOffset(3, 0.25f, false);
 		LimpCameraOffset bothB = HumanoidRagdollSolver.computeLimpCameraOffset(3, 0.75f, false);
-		assertEquals(-0.18f, bothA.eyeDyM(), 0.01f);
-		assertEquals(-0.18f, bothB.eyeDyM(), 0.01f);
-		assertEquals(4.5f, Math.abs(bothA.rollDeg()), 0.2f);
-		assertEquals(4.5f, Math.abs(bothB.rollDeg()), 0.2f);
+		assertEquals(-0.10f, bothA.eyeDyM(), 0.01f);
+		assertEquals(-0.10f, bothB.eyeDyM(), 0.01f);
+		assertEquals(2.6f, Math.abs(bothA.rollDeg()), 0.2f);
+		assertEquals(2.6f, Math.abs(bothB.rollDeg()), 0.2f);
 		assertTrue(bothA.rollDeg() * bothB.rollDeg() < 0.0f, "both-legs roll must alternate left/right");
 
 		// Strong painkiller suppresses mechanical limp roll/dip.

@@ -5,6 +5,7 @@ import com.mojang.blaze3d.platform.cursor.CursorTypes;
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.audio.Sector0AudioEngine;
 import com.sector0.client.input.Sector0Keybinds;
+import com.sector0.client.medical.ui.MedicalCalloutRenderer;
 import com.sector0.client.model.OrdnanceAssetRegistry;
 import com.sector0.client.net.Sector0Network;
 import com.sector0.client.protocol.Sector0Messages.ClientMessage;
@@ -54,7 +55,7 @@ public final class UavWorkbenchScreen extends Screen {
 	private static final float HAND_YAW_DEG = -32.0f;
 	private static final float HAND_PITCH_DEG = 18.0f;
 
-	private static final float CENTER_OFFSET_X = -0.11f;
+	private static final float CENTER_OFFSET_X = -0.04f;
 	private static final float CENTER_OFFSET_Y = 0.0f;
 	private static final float CENTER_SCALE = 1.0f;
 	private static final float CENTER_YAW_DEG = -28.0f;
@@ -63,10 +64,10 @@ public final class UavWorkbenchScreen extends Screen {
 
 	private static final float MIN_ZOOM = 0.68f;
 	private static final float MAX_ZOOM = 1.60f;
-	private static final int TRAY_BG_ARGB = 0xB8141A17;
-	private static final int TRAY_CARD_BG_ARGB = 0xAA1B231F;
-	private static final int TRAY_CARD_HOVER_ARGB = 0xCC26322B;
-	private static final int TRAY_RIM_ARGB = 0xAA4E5D52;
+	private static final int TRAY_BG_ARGB = 0x62080D11;
+	private static final int TRAY_CARD_BG_ARGB = 0x6610171D;
+	private static final int TRAY_CARD_HOVER_ARGB = 0x9924343E;
+	private static final int TRAY_RIM_ARGB = 0x7A7A909E;
 
 	@FunctionalInterface
 	public interface ConfigSyncCallback {
@@ -140,7 +141,10 @@ public final class UavWorkbenchScreen extends Screen {
 		private int mountedPayloadCount;
 		private boolean fiberSpool;
 
-		private boolean orbitingLmb;
+		private boolean orbitingRmb;
+		private boolean rmbOrbitDragged;
+		private double orbitDownX;
+		private double orbitDownY;
 		private double lastDragX;
 		private double lastDragY;
 
@@ -260,7 +264,8 @@ public final class UavWorkbenchScreen extends Screen {
 
 		public void startClosing() {
 			closing = true;
-			orbitingLmb = false;
+			orbitingRmb = false;
+			rmbOrbitDragged = false;
 			dragItemId = null;
 		}
 
@@ -340,9 +345,13 @@ public final class UavWorkbenchScreen extends Screen {
 		}
 
 		public void toggleFlip180() {
-			flipStartPitchDeg = userPitchDeg;
 			boolean currentlyUpsideDown = Math.abs(UavWorkbenchPipRenderer.wrapDeg180(userPitchDeg)) > 90.0f;
-			flipTargetPitchDeg = currentlyUpsideDown ? CENTER_PITCH_DEG : (CENTER_PITCH_DEG - 180.0f);
+			flipToSide(currentlyUpsideDown);
+		}
+
+		public void flipToSide(boolean topSide) {
+			flipStartPitchDeg = userPitchDeg;
+			flipTargetPitchDeg = topSide ? CENTER_PITCH_DEG : (CENTER_PITCH_DEG - 180.0f);
 			flipProgress = 0.0f;
 			hasCustomOrbit = true;
 		}
@@ -374,19 +383,24 @@ public final class UavWorkbenchScreen extends Screen {
 
 		public int trayPanelX() {
 			int trayW = trayPanelW();
-			return width - trayW - 10;
+			return width - trayW - 12;
 		}
 
 		public int trayPanelY() {
-			return 18;
+			int th = trayPanelH();
+			return Math.max(18, (height - th) / 2);
 		}
 
 		public int trayPanelW() {
-			return Math.clamp(Math.round(width * 0.27f), 124, 166);
+			return 64;
 		}
 
 		public int trayPanelH() {
-			return Math.max(96, height - 42);
+			int count = Math.max(1, catalogModules.size());
+			int cardSz = 48;
+			int gap = 5;
+			int needed = 20 + count * cardSz + Math.max(0, count - 1) * gap + 8;
+			return Math.min(Math.max(88, height - 42), needed);
 		}
 
 		public int[] flipButtonRect() {
@@ -400,11 +414,11 @@ public final class UavWorkbenchScreen extends Screen {
 			int ty = trayPanelY();
 			int tw = trayPanelW();
 			int th = trayPanelH();
-			int listTop = ty + 36;
-			int availH = Math.max(40, th - 42);
+			int listTop = ty + 20;
+			int availH = Math.max(40, th - 26);
 			int count = catalogModules.size();
-			int gap = 4;
-			int cardH = Math.clamp((availH - Math.max(0, count - 1) * gap) / Math.max(1, count), 28, 42);
+			int gap = 5;
+			int cardH = Math.clamp((availH - Math.max(0, count - 1) * gap) / Math.max(1, count), 34, 48);
 			List<TraySlotEntry> out = new ArrayList<>(count);
 			boolean creative = creativeSupplier.getAsBoolean();
 			for (int i = 0; i < count; i++) {
@@ -415,7 +429,7 @@ public final class UavWorkbenchScreen extends Screen {
 				out.add(new TraySlotEntry(
 					mod.itemId(), mod.label(), mod.slotTag(),
 					invCount, installed,
-					tx + 6, cy, tw - 12, cardH
+					tx + 8, cy, tw - 16, cardH
 				));
 			}
 			return out;
@@ -492,7 +506,7 @@ public final class UavWorkbenchScreen extends Screen {
 			float openT = currentOpenEased();
 			float normX = Math.clamp((float) ((mouseX - width * 0.5f) / Math.max(1.0f, width * 0.5f)), -1.0f, 1.0f);
 			float normY = Math.clamp((float) ((mouseY - height * 0.5f) / Math.max(1.0f, height * 0.5f)), -1.0f, 1.0f);
-			float parGain = orbitingLmb ? 0.25f : 1.0f;
+			float parGain = orbitingRmb ? 0.25f : 1.0f;
 			float parAlpha = safeDt > 0.0f ? (1.0f - (float) Math.exp(-safeDt / 0.08f)) : 1.0f;
 			parallaxYawDeg += (normX * 3.5f * openT * parGain - parallaxYawDeg) * parAlpha;
 			parallaxPitchDeg += (-normY * 2.0f * openT * parGain - parallaxPitchDeg) * parAlpha;
@@ -509,21 +523,17 @@ public final class UavWorkbenchScreen extends Screen {
 			if (closing) {
 				return true;
 			}
-			// [FLIP 180°] button
+			// LMB (button 0) picks up / drags items from the right tray or detaches mounted slots!
 			if (button == 0) {
-				int[] fb = flipButtonRect();
-				if (mx >= fb[0] && mx < fb[0] + fb[2] && my >= fb[1] && my < fb[1] + fb[3]) {
-					toggleFlip180();
-					return true;
-				}
-			}
-
-			// RMB press on tray card initiates pull-out carry (or detaches if mounted with 0 spare in inventory).
-			if (button == 1) {
 				for (TraySlotEntry entry : trayEntries()) {
 					if (entry.contains(mx, my)) {
 						if (entry.inventoryCount() > 0) {
 							startPullOut(entry.itemId(), mx, my, false, 0);
+							// Auto-flip drone smoothly to expose the dragged module's target side (no manual flip button needed!).
+							SlotId targetSlot = slotForItem(entry.itemId());
+							if (targetSlot != null && !isSlotAccessible(targetSlot)) {
+								flipToSide(targetSlot.topSide());
+							}
 							return true;
 						}
 						if (entry.installed()) {
@@ -541,7 +551,7 @@ public final class UavWorkbenchScreen extends Screen {
 						return true;
 					}
 				}
-				// RMB press on an already mounted drone slot detaches it into hand carry!
+				// LMB press on an already mounted drone slot detaches it into hand carry!
 				ProjectedSlotHit slotHit = hitTestAccessibleSlot(mx, my, 12.0f);
 				if (slotHit != null && slotHit.occupied()) {
 					String pulledItem = mountedItemForSlot(slotHit.slot());
@@ -556,18 +566,11 @@ public final class UavWorkbenchScreen extends Screen {
 						return true;
 					}
 				}
-				// RMB on empty viewport outside tray & projected drone bounds smoothly closes workbench.
-				if (mx < trayPanelX()) {
-					if (isInsideProjectedDrone(mx, my)) {
-						return true;
-					}
-					startClosing();
-					return true;
-				}
+				return false;
 			}
 
-			// LMB double click resets orbit + zoom; LMB drag orbits 360 deg.
-			if (button == 0 && mx < trayPanelX()) {
+			// RMB (button 1) orbits 360 deg (double-click resets view; quick click on empty background closes).
+			if (button == 1 && mx < trayPanelX()) {
 				if (isDoubleClick) {
 					userYawDeg = CENTER_YAW_DEG;
 					userPitchDeg = CENTER_PITCH_DEG;
@@ -576,7 +579,10 @@ public final class UavWorkbenchScreen extends Screen {
 					hasCustomOrbit = false;
 					return true;
 				}
-				orbitingLmb = true;
+				orbitingRmb = true;
+				rmbOrbitDragged = false;
+				orbitDownX = mx;
+				orbitDownY = my;
 				lastDragX = mx;
 				lastDragY = my;
 				return true;
@@ -590,34 +596,47 @@ public final class UavWorkbenchScreen extends Screen {
 			}
 			dragMouseX = mx;
 			dragMouseY = my;
-			if (button == 0 && orbitingLmb) {
+			if (button == 1 && orbitingRmb) {
 				double dx = mx - lastDragX;
 				double dy = my - lastDragY;
 				lastDragX = mx;
 				lastDragY = my;
-				userYawDeg = UavWorkbenchPipRenderer.wrapDeg180(userYawDeg + (float) dx * 0.45f);
-				userPitchDeg = UavWorkbenchPipRenderer.wrapDeg180(userPitchDeg - (float) dy * 0.45f);
+				if (!rmbOrbitDragged && Math.hypot(mx - orbitDownX, my - orbitDownY) >= 4.0) {
+					rmbOrbitDragged = true;
+				}
+				// Natural non-inverted grab-and-spin rotation (matches TacticalRadioScreen & MedicalInspectionScreen).
+				float pitchCosSign = Math.cos(Math.toRadians(userPitchDeg)) >= 0.0 ? 1.0f : -1.0f;
+				userYawDeg = UavWorkbenchPipRenderer.wrapDeg180(userYawDeg + (float) dx * 0.45f * pitchCosSign);
+				userPitchDeg = UavWorkbenchPipRenderer.wrapDeg180(userPitchDeg + (float) dy * 0.45f);
 				flipProgress = 1.0f;
 				hasCustomOrbit = true;
 				return true;
 			}
-			return button == 1 && dragItemId != null;
+			return button == 0 && dragItemId != null;
 		}
 
 		public boolean onMouseReleased(int button, double mx, double my) {
 			boolean handled = false;
-			if (button == 0 && orbitingLmb) {
-				orbitingLmb = false;
+			if (button == 1 && orbitingRmb) {
+				boolean wasDragged = rmbOrbitDragged;
+				orbitingRmb = false;
+				rmbOrbitDragged = false;
+				if (!wasDragged && mx < trayPanelX() && !isInsideProjectedDrone(mx, my)) {
+					startClosing();
+				}
 				handled = true;
 			}
-			if (button == 1 && dragItemId != null) {
+			if (button == 0 && dragItemId != null) {
 				dragMouseX = mx;
 				dragMouseY = my;
-				updateHoveredAndMagneticTarget(mx, my, 0.016f);
-				if (snapTargetSlot != null
-					&& isSlotAccessible(snapTargetSlot)
-					&& UavWorkbenchPipRenderer.isItemCompatibleWithSlot(droneId, dragItemId, snapTargetSlot)) {
-					attachModuleToSlot(dragItemId, snapTargetSlot);
+				boolean releasedBackInTray = mx >= trayPanelX();
+				if (!releasedBackInTray) {
+					updateHoveredAndMagneticTarget(mx, my, 0.016f);
+					if (snapTargetSlot != null
+						&& isSlotAccessible(snapTargetSlot)
+						&& UavWorkbenchPipRenderer.isItemCompatibleWithSlot(droneId, dragItemId, snapTargetSlot)) {
+						attachModuleToSlot(dragItemId, snapTargetSlot);
+					}
 				}
 				dragItemId = null;
 				dragFromMounted = false;
@@ -690,10 +709,10 @@ public final class UavWorkbenchScreen extends Screen {
 			for (TraySlotEntry e : entries) {
 				boolean hovered = e.contains(mouseX, mouseY);
 				boolean enabled = e.inventoryCount() > 0 || e.installed();
-				float cardSize = Math.min(26.0f, e.cardH() - 6.0f);
+				float cardSize = Math.min(36.0f, Math.min(e.cardW(), e.cardH()) - 6.0f);
 				out.add(new TrayCardRender(
 					e.itemId(),
-					e.cardX() + cardSize * 0.5f + 4.0f,
+					e.cardX() + e.cardW() * 0.5f,
 					e.cardY() + e.cardH() * 0.5f,
 					cardSize,
 					hovered ? traySpinPhaseDeg * 1.8f : (-26.0f + (float) Math.sin(Math.toRadians(traySpinPhaseDeg)) * 10.0f),
@@ -1075,20 +1094,17 @@ public final class UavWorkbenchScreen extends Screen {
 		int tw = controller.trayPanelW();
 		int th = controller.trayPanelH();
 
-		gfx.fill(tx, ty, tx + tw, ty + th, TRAY_BG_ARGB);
-		gfx.outline(tx, ty, tw, th, TRAY_RIM_ARGB);
-		gfx.horizontalLine(tx + 1, tx + tw - 2, ty + 30, TRAY_RIM_ARGB);
-
-		// Top corner olive military brackets
-		gfx.fill(tx - 1, ty - 1, tx + 8, ty + 1, PanelTheme.EW_OLIVE_ARMOR.secondaryAccentArgb());
-		gfx.fill(tx + tw - 8, ty + th - 1, tx + tw + 1, ty + th + 1, PanelTheme.EW_OLIVE_ARMOR.secondaryAccentArgb());
+		boolean dropBack = controller.isDraggingModule() && gfx.mouseX() >= tx;
+		gfx.fill(tx, ty, tx + tw, ty + th, dropBack ? 0x8013221A : TRAY_BG_ARGB);
+		gfx.outline(tx, ty, tw, th, dropBack ? 0xCC6ED892 : TRAY_RIM_ARGB);
+		gfx.horizontalLine(tx + 1, tx + tw - 2, ty + 16, 0x557A909E);
 
 		double mx = gfx.mouseX();
 		double my = gfx.mouseY();
 		for (TraySlotEntry e : controller.trayEntries()) {
-			boolean hov = e.contains(mx, my);
+			boolean hov = !controller.isDraggingModule() && e.contains(mx, my);
 			int bg = hov && (e.inventoryCount() > 0 || e.installed()) ? TRAY_CARD_HOVER_ARGB : TRAY_CARD_BG_ARGB;
-			int rim = e.installed() ? 0xCC56F08A : (hov ? 0xCCFFCA58 : TRAY_RIM_ARGB);
+			int rim = e.installed() ? 0xCC56F08A : (hov ? 0xCCFFCA58 : 0x55526470);
 			gfx.fill(e.cardX(), e.cardY(), e.cardX() + e.cardW(), e.cardY() + e.cardH(), bg);
 			gfx.outline(e.cardX(), e.cardY(), e.cardW(), e.cardH(), rim);
 		}
@@ -1100,42 +1116,52 @@ public final class UavWorkbenchScreen extends Screen {
 		}
 		int tx = controller.trayPanelX();
 		int ty = controller.trayPanelY();
-		String title = switch (controller.droneId()) {
-			case UavAssetRegistry.ID_MAVIC_3T -> "MAVIC 3T";
-			case UavAssetRegistry.ID_RQ20_PUMA -> "RQ-20 PUMA";
-			default -> "FPV-10 QUAD";
-		};
-		gfx.text(this.font, title, tx + 8, ty + 7, 0xFFEBF2ED, false);
+		int tw = controller.trayPanelW();
 		boolean inverted = Math.abs(UavWorkbenchPipRenderer.wrapDeg180(controller.pitchDeg())) > 85.0f;
 		String sideTag = inverted ? "НИЗ" : "ВЕРХ";
 		int sideCol = inverted ? 0xFF56F08A : 0xFFFFCA58;
-		gfx.text(this.font, sideTag, tx + controller.trayPanelW() - this.font.width(sideTag) - 8, ty + 7, sideCol, false);
+		gfx.centeredText(this.font, sideTag, tx + tw / 2, ty + 4, sideCol);
 
-		String hint = controller.batteryInstalled() ? "ПКМ: перетащить модуль" : "Установите АКБ (ВЕРХ)";
-		int hintCol = controller.batteryInstalled() ? 0xFF8CA698 : 0xFFFFB242;
-		gfx.text(this.font, hint, tx + 8, ty + 19, hintCol, false);
-
+		// Compact icon-only corner badges (NO cluttered text inside cards — tooltip appears strictly on hover!)
+		double mx = gfx.mouseX();
+		double my = gfx.mouseY();
+		TraySlotEntry hoveredEntry = null;
 		for (TraySlotEntry e : controller.trayEntries()) {
-			int textX = e.cardX() + 34;
-			int textCol = (e.inventoryCount() > 0 || e.installed()) ? 0xFFE6EFEA : 0xFF6A746E;
-			gfx.text(this.font, e.label(), textX, e.cardY() + 6, textCol, false);
-			String tag = e.slotTag() + (e.installed() ? " [OK]" : (" ×" + (e.inventoryCount() >= 99 ? "∞" : e.inventoryCount())));
-			int tagCol = e.installed() ? 0xFF56F08A : (e.inventoryCount() > 0 ? 0xFF98B0A2 : 0xFF5A625E);
-			gfx.text(this.font, tag, textX, e.cardY() + 18, tagCol, false);
+			if (!controller.isDraggingModule() && e.contains(mx, my)) {
+				hoveredEntry = e;
+			}
+			String badge = e.installed()
+				? "✓"
+				: (e.inventoryCount() > 0 ? ("×" + (e.inventoryCount() >= 99 ? "∞" : e.inventoryCount())) : "0");
+			int badgeCol = e.installed() ? 0xFF56F08A : (e.inventoryCount() > 0 ? 0xFFD8E6EE : 0xFF5A646C);
+			int bw = this.font.width(badge);
+			gfx.text(this.font, badge, e.cardX() + e.cardW() - bw - 2, e.cardY() + e.cardH() - 9, badgeCol, true);
 		}
 
-		// [FLIP 180°] tactile pill button bottom-left
-		int[] fb = controller.flipButtonRect();
-		boolean flipHov = gfx.mouseX() >= fb[0] && gfx.mouseX() < fb[0] + fb[2]
-			&& gfx.mouseY() >= fb[1] && gfx.mouseY() < fb[1] + fb[3];
-		gfx.fill(fb[0], fb[1], fb[0] + fb[2], fb[1] + fb[3], flipHov ? 0xD025322C : 0xB8141A17);
-		gfx.outline(fb[0], fb[1], fb[2], fb[3], flipHov ? 0xCCFFCA58 : TRAY_RIM_ARGB);
-		String flipLabel = "FLIP 180°";
-		gfx.text(this.font, flipLabel, fb[0] + (fb[2] - this.font.width(flipLabel)) / 2, fb[1] + 6, flipHov ? 0xFFFFCA58 : 0xFFD8E4DC, false);
+		if (hoveredEntry != null) {
+			String slotLabel = "TOP".equals(hoveredEntry.slotTag()) ? "Крепление: верх" : "Крепление: низ";
+			String status = hoveredEntry.installed()
+				? "Установлен • ЛКМ снять"
+				: (hoveredEntry.inventoryCount() > 0 ? "ЛКМ — перетащить на дрон" : "Нет в инвентаре");
+			int accent = hoveredEntry.installed()
+				? MedicalCalloutRenderer.ACCENT_TACTICAL
+				: (hoveredEntry.inventoryCount() > 0 ? MedicalCalloutRenderer.ACCENT_AMBER : 0xFF6B7680);
+			int maxW = Math.max(this.font.width(hoveredEntry.label()),
+				Math.max(this.font.width(slotLabel), this.font.width(status)));
+			int tipW = maxW + 14;
+			int tipH = 38;
+			int tipX = Math.max(6, tx - tipW - 8);
+			int tipY = Math.clamp(hoveredEntry.cardY() + hoveredEntry.cardH() / 2 - tipH / 2, 6, Math.max(6, this.height - tipH - 6));
+			gfx.fill(tipX, tipY, tipX + tipW, tipY + tipH, 0xDF090F14);
+			gfx.outline(tipX, tipY, tipW, tipH, accent);
+			gfx.text(this.font, hoveredEntry.label(), tipX + 6, tipY + 4, 0xFFF0FAF4, false);
+			gfx.text(this.font, slotLabel, tipX + 6, tipY + 16, 0xFFB0C4CE, false);
+			gfx.text(this.font, status, tipX + 6, tipY + 26, 0xFF9AC8AE, false);
+		}
 
-		// Unobtrusive single-line workbench hint beside flip button
-		String controls = String.format(java.util.Locale.ROOT, "ЛКМ: обзор (%.0f°)  |  Колесо: зум  |  ПКМ: тянуть", controller.pitchDeg());
-		gfx.text(this.font, controls, fb[0] + fb[2] + 10, fb[1] + 6, 0xFF8E9E95, false);
+		// Clean subtle bottom hint (no forced bottom-left FLIP button!)
+		String controls = "ПКМ — вращать  •  ЛКМ — тянуть модуль  •  Колесо — зум";
+		gfx.centeredText(this.font, controls, this.width / 2, this.height - 16, 0x889EB2BE);
 	}
 
 	private void updateCursor(GuiGraphicsExtractor gfx) {
@@ -1148,11 +1174,6 @@ public final class UavWorkbenchScreen extends Screen {
 		}
 		double mx = gfx.mouseX();
 		double my = gfx.mouseY();
-		int[] fb = controller.flipButtonRect();
-		if (mx >= fb[0] && mx < fb[0] + fb[2] && my >= fb[1] && my < fb[1] + fb[3]) {
-			gfx.requestCursor(CursorTypes.POINTING_HAND);
-			return;
-		}
 		for (TraySlotEntry e : controller.trayEntries()) {
 			if (e.contains(mx, my)) {
 				gfx.requestCursor(CursorTypes.POINTING_HAND);

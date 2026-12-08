@@ -336,8 +336,9 @@ public final class BlisterPackScreen extends Screen {
 			if (model.commitSwallowOnFaceClick()) {
 				MedicalAudioController.playTactileFx(MedicalAudioController.FX_PILL_SWALLOW, 0.78f, 1.0f);
 				Sector0ClientMod.medicalHintProfile().recordProcedureCompleted("blister");
+				Sector0ClientMod.medicalUseAnimController().triggerPills(itemId);
 				if (this.minecraft != null) {
-					this.minecraft.gui.setScreen(returnScreen);
+					this.minecraft.gui.setScreen(null);
 				}
 				return true;
 			}

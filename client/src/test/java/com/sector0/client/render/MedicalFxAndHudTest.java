@@ -27,6 +27,9 @@ final class MedicalFxAndHudTest {
 		MedicalDetailedState healthy = makeDetailedState(440.0f, 100.0f, 100.0f, 0.0f, 0.0f, 0.0f, 0.0f);
 		MedicalFxUniforms u = MedicalShaderBridge.computeFxUniforms(healthy, false, 1.0f);
 		assertFalse(u.isActive(), "healthy 440 HP player must disable medical post-pass (zero FBO overhead)");
+		assertFalse(com.sector0.client.hud.Sector0HudRenderer.hasAnyBodyInjury(healthy), "healthy player must hide top-left X-Ray body HUD");
+		MedicalDetailedState injured = makeDetailedState(360.0f, 100.0f, 100.0f, 0.2f, 0.0f, 0.0f, 0.0f);
+		assertTrue(com.sector0.client.hud.Sector0HudRenderer.hasAnyBodyInjury(injured), "injured player must show top-left X-Ray body HUD");
 		assertEquals(32, MedicalShaderBridge.UBO_SIZE_BYTES);
 		assertEquals("MedicalFxData", MedicalShaderBridge.UNIFORM_BLOCK_NAME);
 	}

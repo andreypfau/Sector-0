@@ -300,11 +300,7 @@ public final class SyringeDoseScreen extends Screen {
 		gfx.centeredText(this.font, "ВКОЛОТЬ", injectBtnX + injectBtnW / 2, injectBtnY + 9, canInject ? 0xFFF0FFF5 : 0xFF6B7780);
 
 		if (Sector0ClientMod.medicalHintProfile().shouldShowProcedureHint("syringe")) {
-			MedicalCalloutRenderer.renderAnchoredBubble(
-				gfx, this.font, cx, railY - 22,
-				"Дозировка", List.of(MedicalHintProfile.procedureStepHintRu("syringe")),
-				MedicalCalloutRenderer.ACCENT_AMBER, this.width, this.height
-			);
+			gfx.centeredText(this.font, MedicalHintProfile.procedureStepHintRu("syringe"), cx, this.height - 16, MedicalCalloutRenderer.ACCENT_AMBER);
 		}
 		super.extractRenderState(gfx);
 	}
@@ -326,8 +322,12 @@ public final class SyringeDoseScreen extends Screen {
 			if (animTimeS >= 0.28f && model.commitInject()) {
 				MedicalAudioController.playTactileFx(MedicalAudioController.FX_SYRINGE_INJECT, 0.80f, 1.0f);
 				Sector0ClientMod.medicalHintProfile().recordProcedureCompleted("syringe");
+				if (targetKind == MedicalClientState.TARGET_SELF) {
+					Sector0ClientMod.medicalUseAnimController().triggerInject(itemId);
+				}
 				if (this.minecraft != null) {
-					this.minecraft.gui.setScreen(returnScreen);
+					// Return straight to 1P view on self-inject so the player immediately sees the syringe plunge animation.
+					this.minecraft.gui.setScreen(targetKind == MedicalClientState.TARGET_SELF ? null : returnScreen);
 				}
 				return true;
 			}

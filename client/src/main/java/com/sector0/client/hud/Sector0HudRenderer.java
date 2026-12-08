@@ -27,7 +27,14 @@ import com.sector0.client.map.ArtilleryStrategicCamera;
 import com.sector0.client.medical.MedicalAssetRegistry;
 import com.sector0.client.medical.MedicalClientState;
 import com.sector0.client.medical.MedicalHintProfile;
+import com.sector0.client.medical.ui.BlisterPackScreen;
 import com.sector0.client.medical.ui.MedicalCalloutRenderer;
+import com.sector0.client.medical.ui.MedicalInspectionPipRenderer;
+import com.sector0.client.medical.ui.MedicalInspectionPipRenderer.BodyViewPose;
+import com.sector0.client.medical.ui.MedicalInspectionPipRenderer.MedicalPipState;
+import com.sector0.client.medical.ui.MedicalInspectionScreen;
+import com.sector0.client.medical.ui.SyringeDoseScreen;
+import net.minecraft.world.entity.player.PlayerModelType;
 import com.sector0.client.protocol.Sector0Messages.DetailedZoneEntry;
 import com.sector0.client.protocol.Sector0Messages.MedicalDetailedState;
 import com.sector0.client.protocol.Sector0Messages.WoundWireEntry;
@@ -79,6 +86,7 @@ import com.sector0.client.state.ClientWorldState.SeatBinding;
 import com.sector0.client.state.VehicleClientEntity;
 import com.sector0.client.uav.UavCameraState;
 import com.sector0.client.uav.UavHudOverlay;
+import com.sector0.client.uav.UavWorkbenchScreen;
 import com.sector0.client.vfx.OpticPostEffectController;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -660,12 +668,18 @@ public final class Sector0HudRenderer {
 		boolean activeVehicleSeated = seat != null && vehicle != null && !vehicle.isKnockedOut();
 
 		boolean uavCamActive = UavCameraState.shared().isActive();
+		var activeScreen = client.gui.screen();
+		boolean medicalScreenOpen = activeScreen instanceof MedicalInspectionScreen
+			|| activeScreen instanceof BlisterPackScreen
+			|| activeScreen instanceof SyringeDoseScreen
+			|| activeScreen instanceof UavWorkbenchScreen;
 		MedicalState med = worldState.localMedical(player.getId()).orElse(null);
 		MedicalDetailedState detMed = worldState.localDetailedMedical().orElse(null);
-		boolean medicalVisible = !uavCamActive && (
-			(!activeVehicleSeated && (detMed != null || med != null))
-				|| (detMed != null && isDetailedMedicalAlert(detMed))
-				|| (med != null && shouldShowMedical(med))
+		// Top-left X-Ray body hologram appears ONLY when any body part is damaged/wounded/dressed or downed,
+		// and always hides while a medical inspection/dosage screen is open so it never overlaps the header.
+		boolean medicalVisible = !uavCamActive && !medicalScreenOpen && (
+			(detMed != null && hasAnyBodyInjury(detMed))
+				|| (detMed == null && med != null && shouldShowMedical(med))
 		);
 
 		ActiveXRayHit activeXRay = worldState.activeXRay().orElse(null);
@@ -791,10 +805,14 @@ public final class Sector0HudRenderer {
 		}
 		if (medicalVisible && layout.medical() != null) {
 			if (detMed != null) {
-				renderDetailedMedicalHud(gfx, font, detMed, layout.medical(), screenW, screenH);
+				boolean slim = player.getSkin() != null && player.getSkin().model() == PlayerModelType.SLIM;
+				renderDetailedMedicalHud(gfx, font, detMed, slim, layout.medical(), screenW, screenH);
 			} else if (med != null) {
 				renderMedicalHud(gfx, font, med, layout.medical(), screenW, screenH);
 			}
+		}
+		if (!activeVehicleSeated && !uavCamActive && !medicalScreenOpen && detMed != null && !player.isSpectator()) {
+			renderHotbarMedicalBars(gfx, font, detMed, screenW, screenH);
 		}
 		if (!uavCamActive) {
 			renderEquipmentPromptsAndRadioBadge(
@@ -3324,14 +3342,15 @@ public final class Sector0HudRenderer {
 	private static final Identifier MED_ICONS_TEXTURE =
 		Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "textures/hud/med_icons.png");
 
-	private static boolean isDetailedMedicalAlert(MedicalDetailedState det) {
-		if (det.lifeState() != LifeStateKind.ALIVE
-			|| det.effectivePain01() > 0.05f
-			|| det.painkillerS() > 0.0f
-			|| det.adrenalineS() > 0.0f
-			|| det.nausea01() > 0.05f
-			|| det.hydration() < 85.0f
-			|| det.energy() < 85.0f) {
+	/**
+	 * Returns true ONLY when any body part has lost HP, carries a wound/dressing, or the player is downed/dead.
+	 * Keeps the top-left corner completely clean while healthy.
+	 */
+	public static boolean hasAnyBodyInjury(MedicalDetailedState det) {
+		if (det == null) {
+			return false;
+		}
+		if (det.lifeState() != LifeStateKind.ALIVE) {
 			return true;
 		}
 		for (DetailedZoneEntry z : det.zones()) {
@@ -3342,34 +3361,115 @@ public final class Sector0HudRenderer {
 		return false;
 	}
 
+	/**
+	 * Renders Health (left, vanilla hearts slot) and Water + Energy (right, vanilla food slot)
+	 * directly above the bottom hotbar in Sector-0 minimalist tactical style.
+	 */
+	private static void renderHotbarMedicalBars(
+		GuiGraphicsExtractor gfx,
+		Font font,
+		MedicalDetailedState det,
+		int screenW,
+		int screenH
+	) {
+		int cx = screenW / 2;
+		int barY = screenH - 39;
+		int barH = 9;
+		int leftX = cx - 91;
+		int leftW = 81;
+		int rightX = cx + 10;
+		int halfW = 39;
+		int gap = 3;
+		recordQaHudRect(new HudRect("medical_hotbar_bars", leftX, barY, 182, barH));
+
+		// Left: Total Health bar (440/440) with CMS surgical cap hatching on the right end.
+		float totalHp = MedicalClientState.totalHp(det.zones());
+		float baseMaxHp = Math.max(1.0f, MedicalClientState.totalMaxHp(det.zones()));
+		float capMaxHp = Math.clamp(MedicalClientState.totalMaxHpCap(det.zones()), 0.0f, baseMaxHp);
+		float hpRatio = Math.clamp(totalHp / baseMaxHp, 0.0f, 1.0f);
+		float capRatio = Math.clamp(capMaxHp / baseMaxHp, 0.0f, 1.0f);
+
+		int hpFillCol = hpRatio < 0.30f ? COLOR_ALERT : (hpRatio < 0.65f ? COLOR_WARN : COLOR_READY);
+		drawHotbarStatBar(
+			gfx, font, leftX, barY, leftW, barH,
+			hpRatio, capRatio, hpFillCol,
+			Math.round(totalHp) + "/" + Math.round(capMaxHp),
+			det.lifeState() == LifeStateKind.DOWNED ? COLOR_ALERT : 0x88586B78
+		);
+
+		// Right-left: Water (cyan)
+		int waterPct = Math.round(Math.clamp(det.hydration(), 0.0f, 100.0f));
+		int waterCol = waterPct < 20 ? COLOR_ALERT : 0xFF3CAEE0;
+		drawHotbarStatBar(
+			gfx, font, rightX, barY, halfW, barH,
+			waterPct / 100.0f, 1.0f, waterCol,
+			"В " + waterPct,
+			waterPct < 20 ? COLOR_ALERT : 0x88486B78
+		);
+
+		// Right-right: Energy / Food (amber)
+		int energyPct = Math.round(Math.clamp(det.energy(), 0.0f, 100.0f));
+		int energyCol = energyPct < 20 ? COLOR_ALERT : 0xFFE0A43B;
+		drawHotbarStatBar(
+			gfx, font, rightX + halfW + gap, barY, halfW, barH,
+			energyPct / 100.0f, 1.0f, energyCol,
+			"Э " + energyPct,
+			energyPct < 20 ? COLOR_ALERT : 0x886B5E42
+		);
+	}
+
+	private static void drawHotbarStatBar(
+		GuiGraphicsExtractor gfx,
+		Font font,
+		int x, int y, int w, int h,
+		float fillRatio,
+		float capRatio,
+		int fillCol,
+		String label,
+		int borderCol
+	) {
+		gfx.fill(x, y, x + w, y + h, 0xB80A0F14);
+		int innerW = Math.max(1, w - 2);
+		int fw = Math.round(innerW * Math.clamp(fillRatio, 0.0f, 1.0f));
+		if (fw > 0) {
+			gfx.fill(x + 1, y + 1, x + 1 + fw, y + h - 1, withAlpha(fillCol, 0.78f));
+			gfx.horizontalLine(x + 1, x + fw, y + 1, withAlpha(fillCol, 1.0f));
+		}
+		if (capRatio < 0.995f) {
+			int capX = x + 1 + Math.round(innerW * Math.clamp(capRatio, 0.0f, 1.0f));
+			if (capX < x + w - 1) {
+				gfx.fill(capX, y + 1, x + w - 1, y + h - 1, 0xCC1E1216);
+				for (int sx = capX; sx < x + w - 1; sx += 3) {
+					gfx.verticalLine(sx, y + 1, y + h - 2, 0x887C4448);
+				}
+			}
+		}
+		gfx.outline(x, y, w, h, borderCol);
+		gfx.centeredText(font, label, x + w / 2, y + 1, TEXT_BRIGHT);
+	}
+
+	/**
+	 * Renders a frameless War Thunder Tank-XRay-style 3D translucent humanoid hologram top-left
+	 * whenever any body part is wounded/damaged/dressed, plus compact wound badges & speed indicator.
+	 */
 	private static void renderDetailedMedicalHud(
 		GuiGraphicsExtractor gfx,
 		Font font,
 		MedicalDetailedState det,
+		boolean slimArms,
 		HudRect baseRect,
 		int screenW,
 		int screenH
 	) {
-		boolean alert = isDetailedMedicalAlert(det);
-		float alpha = alert ? 1.0f : 0.38f;
-		int panelW = 118;
-		int panelH = 100;
+		int holoW = 62;
+		int holoH = 88;
 		int x0 = Math.max(6, baseRect.x());
-		int y0 = Math.clamp(baseRect.y(), 6, Math.max(6, screenH - panelH - 8));
-		recordQaHudRect(new HudRect("medical_hud", x0, y0, panelW, panelH));
+		int y0 = Math.clamp(baseRect.y(), 6, Math.max(6, screenH - holoH - 28));
+		recordQaHudRect(new HudRect("medical_hud", x0, y0, holoW + 26, holoH + 14));
 
 		boolean downed = det.lifeState() == LifeStateKind.DOWNED;
-		boolean dead = det.lifeState() == LifeStateKind.DEAD;
-		int bgCol = withAlpha(0xFF0A0F14, 0.72f * alpha);
-		int topLine = withAlpha(downed || dead ? COLOR_ALERT : 0xFF475762, alpha);
-		gfx.fill(x0, y0, x0 + panelW, y0 + panelH, bgCol);
-		gfx.horizontalLine(x0, x0 + panelW - 1, y0, topLine);
-		gfx.horizontalLine(x0, x0 + panelW - 1, y0 + panelH - 1, withAlpha(0xFF28323A, alpha));
-
-		EnumMap<BodyZone, DetailedZoneEntry> zones = new EnumMap<>(BodyZone.class);
 		boolean hasLight = false, hasHeavy = false, hasFrac = false, hasShrap = false, hasBurn = false, hasDress = false;
 		for (DetailedZoneEntry z : det.zones()) {
-			zones.put(z.zone(), z);
 			if (z.dressingsMask() != 0) {
 				hasDress = true;
 			}
@@ -3385,36 +3485,26 @@ public final class Sector0HudRenderer {
 			}
 		}
 
-		// Sleek 52x96 anatomical silhouette doll on left half (x0 + 4 .. x0 + 52)
-		drawDetailedZoneBox(gfx, zones.get(BodyZone.HEAD), x0 + 20, y0 + 6, 11, 11, alpha);
-		drawDetailedZoneBox(gfx, zones.get(BodyZone.THORAX), x0 + 16, y0 + 19, 19, 17, alpha);
-		drawDetailedZoneBox(gfx, zones.get(BodyZone.STOMACH), x0 + 17, y0 + 38, 17, 13, alpha);
-		drawDetailedZoneBox(gfx, zones.get(BodyZone.RIGHT_ARM), x0 + 7, y0 + 19, 7, 26, alpha);
-		drawDetailedZoneBox(gfx, zones.get(BodyZone.LEFT_ARM), x0 + 37, y0 + 19, 7, 26, alpha);
-		drawDetailedZoneBox(gfx, zones.get(BodyZone.RIGHT_LEG), x0 + 16, y0 + 53, 8, 30, alpha);
-		drawDetailedZoneBox(gfx, zones.get(BodyZone.LEFT_LEG), x0 + 27, y0 + 53, 8, 30, alpha);
+		// Frameless Tank-XRay-style 3D translucent Fresnel hologram with glowing damaged internal parts!
+		float animS = (System.currentTimeMillis() & 0xFFFFFL) * 0.001f;
+		float subtleYaw = -16.0f + (float) Math.sin(animS * 0.7f) * 5.0f;
+		BodyViewPose xrayPose = new BodyViewPose(
+			subtleYaw, 6.0f, null, 0.0f, slimArms, det.limpMode(), downed, true
+		);
+		float pipScale = MedicalInspectionPipRenderer.computeXRayHudPipScale(holoH);
+		gfx.guiRenderState.addPicturesInPictureState(new MedicalPipState(
+			xrayPose, null, det.zones(), null, 0,
+			null, 0.0f, 0, 0.0f, null,
+			null, Map.of(), animS,
+			x0, y0, x0 + holoW, y0 + holoH,
+			pipScale, null
+		));
 
-		// Right half: total HP, Water & Energy bars, 10x10 status icon strip, [~] hint
-		int rx = x0 + 52;
-		int rw = panelW - 56;
-		float totalHp = MedicalClientState.totalHp(det.zones());
-		float maxHp = MedicalClientState.totalMaxHp(det.zones());
-		String hpStr = Math.round(totalHp) + "/" + Math.round(maxHp);
-		int hpCol = withAlpha(totalHp < maxHp * 0.35f ? COLOR_ALERT : (totalHp < maxHp * 0.70f ? COLOR_WARN : TEXT_BRIGHT), alpha);
-		gfx.text(font, hpStr, rx, y0 + 6, hpCol, false);
-
-		// Water bar (cyan)
-		int hydPct = Math.round(Math.clamp(det.hydration(), 0.0f, 100.0f));
-		drawMetabolismMiniBar(gfx, font, rx, y0 + 19, rw, hydPct, 0xFF44B8E8, "В", alpha);
-		// Energy bar (amber)
-		int engPct = Math.round(Math.clamp(det.energy(), 0.0f, 100.0f));
-		drawMetabolismMiniBar(gfx, font, rx, y0 + 34, rw, engPct, 0xFFE8B044, "Э", alpha);
-
-		// 10x10 pixel-art status icon badges from med_icons.png (indices 0..9)
+		// Compact 10x10 pixel-art wound & drug status icons neatly beside the hologram
 		int[] activeIcons = new int[10];
 		int iconCount = 0;
-		if (hasLight) activeIcons[iconCount++] = 0;
 		if (hasHeavy) activeIcons[iconCount++] = 1;
+		if (hasLight) activeIcons[iconCount++] = 0;
 		if (hasFrac) activeIcons[iconCount++] = 2;
 		if (hasShrap) activeIcons[iconCount++] = 3;
 		if (hasBurn) activeIcons[iconCount++] = 4;
@@ -3424,23 +3514,23 @@ public final class Sector0HudRenderer {
 		if (det.nausea01() >= 0.15f) activeIcons[iconCount++] = 8;
 		if (hasDress) activeIcons[iconCount++] = 9;
 
-		int tint = withAlpha(0xFFFFFFFF, alpha);
+		int ixBase = x0 + holoW + 2;
 		for (int i = 0; i < iconCount && i < 8; i++) {
-			int col = i % 4;
-			int row = i / 4;
-			int ix = rx + col * 12;
-			int iy = y0 + 51 + row * 12;
+			int col = i % 2;
+			int row = i / 2;
+			int ix = ixBase + col * 12;
+			int iy = y0 + 6 + row * 12;
 			gfx.blit(
 				GuiPipeline.TEXTURED, MED_ICONS_TEXTURE,
 				ix, iy, activeIcons[i] * 10.0f, 0.0f,
-				10, 10, 10, 10, 100, 10, tint
+				10, 10, 10, 10, 100, 10, 0xFFFFFFFF
 			);
 		}
 
-		// Compact bottom hint & speed percentage
+		// Subtle speed & [~] inspection cue directly below the hologram
 		int spdPct = Math.round(Math.clamp(det.movementSpeedMult(), 0.0f, 1.5f) * 100.0f);
 		String foot = spdPct < 95 ? (spdPct + "% [~]") : "[~] ОСМОТР";
-		gfx.text(font, foot, rx, y0 + 86, withAlpha(spdPct < 70 ? COLOR_WARN : TEXT_MUTED, alpha), false);
+		gfx.text(font, foot, x0 + 4, y0 + holoH + 2, spdPct < 70 ? COLOR_WARN : TEXT_MUTED, true);
 
 		if (downed) {
 			int bx = screenW / 2 - 84;
@@ -3453,67 +3543,6 @@ public final class Sector0HudRenderer {
 				String.format(Locale.ROOT, "КРОВОПОТЕРЯ: %.1f с", Math.max(0.0f, det.bleedoutS())),
 				screenW / 2, by + 14, COLOR_WARN
 			);
-		}
-	}
-
-	private static void drawDetailedZoneBox(
-		GuiGraphicsExtractor gfx,
-		DetailedZoneEntry entry,
-		int x, int y, int w, int h,
-		float alpha
-	) {
-		float baseMax = (entry != null && entry.baseMaxHp() > 1e-3f) ? entry.baseMaxHp() : 100.0f;
-		float cap = entry != null ? Math.clamp(entry.maxHpCap(), 0.0f, baseMax) : baseMax;
-		float hp = entry != null ? Math.clamp(entry.hp(), 0.0f, cap) : baseMax;
-		boolean destroyed = entry != null && hp <= 0.01f;
-		float ratio = hp / baseMax;
-
-		int fillCol = destroyed ? 0xFF281014 : XRayProjection.moduleColorArgb(ratio, false);
-		gfx.fill(x, y, x + w, y + h, withAlpha(fillCol, alpha));
-
-		// Diagonal surgical hatching for lost max_hp_cap (from CMS field surgery)
-		if (entry != null && cap < baseMax - 0.5f) {
-			int lostH = Math.clamp(Math.round(((baseMax - cap) / baseMax) * h), 1, h);
-			int hatchCol = withAlpha(0xFF14181E, alpha);
-			gfx.fill(x, y, x + w, y + lostH, hatchCol);
-			int stripeCol = withAlpha(0xFF6B7680, alpha);
-			for (int dy = 0; dy < lostH; dy++) {
-				for (int dx = 0; dx < w; dx++) {
-					if (((dx + dy) & 3) == 0) {
-						gfx.fill(x + dx, y + dy, x + dx + 1, y + dy + 1, stripeCol);
-					}
-				}
-			}
-		}
-
-		boolean hasBleed = entry != null && entry.wounds().stream().anyMatch(
-			wd -> wd.kind() == MedicalClientState.WOUND_LIGHT_BLEED || wd.kind() == MedicalClientState.WOUND_HEAVY_BLEED
-		);
-		boolean hasFrac = entry != null && entry.wounds().stream().anyMatch(
-			wd -> wd.kind() == MedicalClientState.WOUND_FRACTURE
-		);
-		int border = hasBleed ? COLOR_ALERT : (hasFrac ? COLOR_WARN : 0xFF1D262C);
-		gfx.outline(x, y, w, h, withAlpha(border, alpha));
-		if (entry != null && entry.dressingsMask() != 0) {
-			gfx.fill(x + w - 3, y + 1, x + w - 1, y + 3, withAlpha(0xFFEAF6EE, alpha));
-		}
-	}
-
-	private static void drawMetabolismMiniBar(
-		GuiGraphicsExtractor gfx,
-		Font font,
-		int x, int y, int w,
-		int pct,
-		int barColor,
-		String tag,
-		float alpha
-	) {
-		gfx.text(font, tag + " " + pct, x, y, withAlpha(pct < 25 ? COLOR_ALERT : 0xFFD0DBE0, alpha), false);
-		int by = y + 9;
-		gfx.fill(x, by, x + w, by + 3, withAlpha(0xFF131A20, alpha));
-		int fw = Math.round(w * (Math.clamp(pct, 0, 100) / 100.0f));
-		if (fw > 0) {
-			gfx.fill(x, by, x + fw, by + 3, withAlpha(pct < 25 ? COLOR_ALERT : barColor, alpha));
 		}
 	}
 

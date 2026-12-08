@@ -215,6 +215,17 @@ public final class MedicalClientState {
 		return Math.max(1.0f, sum);
 	}
 
+	public static float totalMaxHpCap(List<DetailedZoneEntry> zones) {
+		if (zones == null) {
+			return 440.0f;
+		}
+		float sum = 0.0f;
+		for (DetailedZoneEntry z : zones) {
+			sum += Math.max(0.0f, z.maxHpCap());
+		}
+		return Math.max(1.0f, sum);
+	}
+
 	public static DetailedZoneEntry findZone(List<DetailedZoneEntry> zones, BodyZone zone) {
 		if (zones == null || zone == null) {
 			return null;

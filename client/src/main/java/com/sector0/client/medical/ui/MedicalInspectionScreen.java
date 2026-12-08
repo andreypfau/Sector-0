@@ -1,14 +1,16 @@
 package com.sector0.client.medical.ui;
 
+import com.mojang.blaze3d.platform.cursor.CursorTypes;
 import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.hud.Sector0HudRenderer;
 import com.sector0.client.medical.MedicalAssetRegistry;
 import com.sector0.client.medical.MedicalClientState;
 import com.sector0.client.medical.MedicalHintProfile;
 import com.sector0.client.medical.ui.DragDropTrayWidget.InventoryEntry;
 import com.sector0.client.medical.ui.DragDropTrayWidget.TrayItemCard;
-import com.sector0.client.medical.ui.DragDropTrayWidget.TrayTab;
 import com.sector0.client.medical.ui.LimbMinigameController.MinigameMode;
 import com.sector0.client.medical.ui.MedicalInspectionPipRenderer.BodyViewPose;
+import com.sector0.client.medical.ui.MedicalInspectionPipRenderer.DraggedMedicalPose;
 import com.sector0.client.medical.ui.MedicalInspectionPipRenderer.MedicalPipState;
 import com.sector0.client.medical.ui.MedicalInspectionPipRenderer.ProjectedWoundHit;
 import com.sector0.client.medical.ui.MedicalInspectionPipRenderer.ProjectedZoneHit;
@@ -17,13 +19,12 @@ import com.sector0.client.protocol.Sector0Messages.BodyZone;
 import com.sector0.client.protocol.Sector0Messages.DetailedZoneEntry;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.MedicalDetailedState;
-import com.sector0.client.protocol.Sector0Messages.MedicalInspectQuery;
 import com.sector0.client.protocol.Sector0Messages.MedicalInspectSnapshot;
 import com.sector0.client.protocol.Sector0Messages.MedicalSessionAck;
 import com.sector0.client.protocol.Sector0Messages.MedicalSessionRequest;
-import com.sector0.client.protocol.Sector0Messages.ProvisionConsumeAction;
 import com.sector0.client.protocol.Sector0Messages.WoundWireEntry;
-import com.sector0.client.vfx.ConcussionController;
+import com.sector0.client.radio.ui.Pseudo3DUiToolkit;
+import com.sector0.client.uav.UavWorkbenchScreen;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -43,12 +44,17 @@ import net.minecraft.world.entity.player.PlayerModelType;
 import net.minecraft.world.entity.player.PlayerSkin;
 
 /**
- * Primary Tarkov-style 3D armor-less medical inspection &amp; tactile treatment screen.
- * Supports self inspection ({@code ~} or RMB holding a med item) and ally/NPC inspection
- * ({@code [F]} within {@code <= 2.5 m}), smooth limb focus zoom, 3-tab drag-and-drop side tray,
- * MLRS-style anchored diagnosis callouts, and all limb/torso minigames.
+ * Interactive armor-less 3D medical inspection &amp; wound-treatment screen:
+ * single-layer dark radio-style backdrop, larger centered front-facing opaque character,
+ * smooth isolated single-limb zoom, narrow translucent icon-only right-side tray ({@code Травмы} / {@code Препараты}),
+ * LMB drag-out into 3D physics-swinging item on cursor (drop back over tray to cancel),
+ * and live wound-anchored 3D wrapping minigames.
  */
 public final class MedicalInspectionScreen extends Screen {
+	private static final float BG_DIM_MAX_ALPHA = 0.56f;
+	private static final float OPEN_DURATION_S = 0.24f;
+	private static final float PULL_OUT_DURATION_S = 0.22f;
+
 	private final int targetKind;
 	private final int targetId;
 	private final String targetTitle;
@@ -56,52 +62,54 @@ public final class MedicalInspectionScreen extends Screen {
 	private final LimbMinigameController minigame = new LimbMinigameController(Sector0Network::send);
 
 	private BodyZone focusedZone;
+	private BodyZone animatingZone;
 	private float zoomProgress01;
-	private float orbitYawDeg = -10.0f;
+	private float openProgress01;
+	private float orbitYawDeg = 0.0f;
 	private float orbitPitchDeg = 4.0f;
+	private float animTimeS;
 	private boolean rmbOrbiting;
 	private double lastMouseX;
 	private double lastMouseY;
+	private long lastFrameNs;
 	private long lastDragNs;
-	private float animTimeS;
-	private int inspectPollTicks;
 
+	// 2-axis damped spring-pendulum physics for 3D dragged medical item on cursor
+	private float dragPullProgress01;
+	private double dragStartX;
+	private double dragStartY;
+	private double dragMouseX;
+	private double dragMouseY;
+	private double prevStepMouseX;
+	private double prevStepMouseY;
+	private boolean hasPrevStepMouse;
+	private float pendulumRollDeg;
+	private float pendulumPitchDeg;
+	private float pendulumRollVelDeg;
+	private float pendulumPitchVelDeg;
+	private boolean dragLeftTray;
+
+	private boolean inspectPacketSent;
 	private PendingStart pendingStart;
-	private int bodyX0, bodyY0, bodyW, bodyH;
-	private int backBtnX, backBtnY, backBtnW, backBtnH;
-	private int closeBtnX, closeBtnY, closeBtnW, closeBtnH;
 	private List<ProjectedZoneHit> lastZoneHits = List.of();
 	private List<ProjectedWoundHit> lastWoundHits = List.of();
 	private List<TrayItemCard> lastTrayCards = List.of();
+	private int closeBtnX, closeBtnY, closeBtnW, closeBtnH;
+	private int backBtnX, backBtnY, backBtnW, backBtnH;
 
-	private record PendingStart(
-		InventoryEntry entry,
-		BodyZone zone,
-		int woundId,
-		MinigameMode mode
-	) {
+	private record PendingStart(InventoryEntry entry, BodyZone zone, int woundId, MinigameMode mode) {
 	}
 
-	public MedicalInspectionScreen(int targetKind, int targetId, String targetTitle, InventoryEntry preArmed) {
-		super(Component.literal("Медицинский осмотр"));
+	public MedicalInspectionScreen(int targetKind, int targetId, String targetTitle, InventoryEntry initialArmed) {
+		super(Component.literal(targetTitle != null ? targetTitle : "Осмотр"));
 		this.targetKind = targetKind;
 		this.targetId = targetId;
-		this.targetTitle = targetTitle == null || targetTitle.isBlank() ? "Состояние бойца" : targetTitle;
-		if (preArmed != null) {
-			this.tray.setActiveTab(DragDropTrayWidget.tabForItem(preArmed.itemId()));
-			this.tray.setArmedItem(preArmed);
-		}
-	}
-
-	public boolean isComplexMinigameActive() {
-		return minigame.isComplexActive();
-	}
-
-	public void cancelComplexProcedureFromMovement() {
-		if (minigame.cancelIfMovementInterrupt(true, false)) {
-			pendingStart = null;
-			if (this.minecraft != null) {
-				this.minecraft.gui.setScreen(null);
+		this.targetTitle = targetTitle != null ? targetTitle : "Состояние";
+		if (initialArmed != null && MedicalAssetRegistry.isMedicalItem(initialArmed.itemId())) {
+			tray.setArmedItem(initialArmed);
+			var tab = DragDropTrayWidget.tabForItem(initialArmed.itemId());
+			if (tab != null) {
+				tray.setActiveTab(tab);
 			}
 		}
 	}
@@ -111,42 +119,39 @@ public final class MedicalInspectionScreen extends Screen {
 		return false;
 	}
 
+	public boolean isComplexMinigameActive() {
+		return minigame.isComplexActive();
+	}
+
+	public void cancelComplexProcedureFromMovement() {
+		minigame.cancelIfMovementInterrupt(true, false);
+	}
+
 	@Override
 	protected void init() {
-		Sector0ClientMod.medicalClientState().setPendingInspectTarget(targetKind, targetId);
-		Sector0Network.send(new MedicalSessionRequest(
-			MedicalClientState.REQ_OPEN_INSPECT, targetKind, targetId, BodyZone.THORAX, 0, 0, ""
-		));
-		if (targetKind != MedicalClientState.TARGET_SELF) {
-			Sector0Network.send(new MedicalInspectQuery(targetKind, targetId));
+		if (!inspectPacketSent) {
+			inspectPacketSent = true;
+			Sector0ClientMod.medicalClientState().clearActiveSession();
+			Sector0Network.send(new MedicalSessionRequest(
+				MedicalClientState.REQ_OPEN_INSPECT, targetKind, targetId, BodyZone.THORAX, 0, 0, ""
+			));
 		}
 	}
 
 	@Override
 	public void tick() {
 		super.tick();
-		animTimeS += 0.05f;
-		float targetZoom = focusedZone != null ? 1.0f : 0.0f;
-		zoomProgress01 += (targetZoom - zoomProgress01) * 0.28f;
-		if (Math.abs(zoomProgress01 - targetZoom) < 0.01f) {
-			zoomProgress01 = targetZoom;
-		}
-		minigame.tick(0.05f);
-
-		// Poll ally/NPC snapshot every 0.5 s while inspecting them so live wounds/bleedout stay fresh.
-		if (targetKind != MedicalClientState.TARGET_SELF && (++inspectPollTicks % 10 == 0)) {
-			Sector0Network.send(new MedicalInspectQuery(targetKind, targetId));
-		}
-
-		// Reconcile server MedicalSessionAck
 		MedicalClientState medState = Sector0ClientMod.medicalClientState();
-		int completedSid = medState.consumeCompletedSessionId();
-		if (completedSid > 0 && completedSid == minigame.sessionId()) {
-			Sector0ClientMod.medicalHintProfile().recordProcedureCompleted(minigame.currentHintKey());
+		MedicalSessionAck ack = medState.activeSessionAck().orElse(null);
+		int completedId = medState.consumeCompletedSessionId();
+		if (completedId > 0 && minigame.isActive() && minigame.sessionId() == completedId) {
+			String completedHint = minigame.currentHintKey();
+			if (!completedHint.isEmpty()) {
+				Sector0ClientMod.medicalHintProfile().recordProcedureCompleted(completedHint);
+			}
 			minigame.syncServerProgress(minigame.requiredSteps(), minigame.requiredSteps());
 		}
-		MedicalSessionAck ack = medState.activeSessionAck().orElse(null);
-		if (pendingStart != null && ack != null && ack.sessionId() > 0 && ack.status() == MedicalClientState.ACK_ACCEPTED) {
+		if (pendingStart != null && ack != null && ack.sessionId() > 0) {
 			minigame.startSession(
 				ack.sessionId(),
 				pendingStart.mode(),
@@ -156,11 +161,10 @@ public final class MedicalInspectionScreen extends Screen {
 				pendingStart.woundId(),
 				pendingStart.entry().slot(),
 				pendingStart.entry().itemId(),
-				Math.max(1, ack.requiredSteps())
+				ack.requiredSteps()
 			);
 			pendingStart = null;
 		} else if (minigame.isActive() && ack == null) {
-			// Server cancelled or rejected the session cleanly (completion handled above via ACK_COMPLETED).
 			minigame.syncServerProgress(minigame.requiredSteps(), minigame.requiredSteps());
 		} else if (minigame.isActive() && ack != null && ack.sessionId() == minigame.sessionId()) {
 			minigame.syncServerProgress(ack.completedSteps(), ack.requiredSteps());
@@ -169,19 +173,41 @@ public final class MedicalInspectionScreen extends Screen {
 
 	@Override
 	public void extractBackground(GuiGraphicsExtractor gfx) {
-		gfx.fill(0, 0, this.width, this.height, 0x72060A0F);
+		// Rendered smoothly as a single radio-style dark layer inside extractRenderState.
 	}
 
 	@Override
 	public void extractRenderState(GuiGraphicsExtractor gfx) {
-		int trayW = Math.min(184, Math.max(146, this.width / 4));
-		int pad = 12;
-		bodyX0 = pad;
-		bodyY0 = 36;
-		bodyW = Math.max(160, this.width - trayW - pad * 3);
-		bodyH = Math.max(160, this.height - 64);
+		long nowNs = System.nanoTime();
+		float dtSec = lastFrameNs == 0L ? 0.016f : Math.clamp((nowNs - lastFrameNs) * 1e-9f, 0.0f, 0.05f);
+		lastFrameNs = nowNs;
+		animTimeS += dtSec;
 
-		tray.layout(this.width - trayW - pad, 36, trayW, Math.max(140, this.height - 54));
+		if (openProgress01 < 1.0f) {
+			openProgress01 = Math.min(1.0f, openProgress01 + dtSec / OPEN_DURATION_S);
+		}
+		// Smooth isolated single-limb transition (0 -> 1 hides full body & enlarges chosen part dead-center)
+		if (focusedZone != null) {
+			animatingZone = focusedZone;
+			zoomProgress01 = Math.min(1.0f, zoomProgress01 + dtSec * 3.4f);
+		} else {
+			zoomProgress01 = Math.max(0.0f, zoomProgress01 - dtSec * 3.8f);
+			if (zoomProgress01 <= 0.001f) {
+				animatingZone = null;
+			}
+		}
+		minigame.tick(dtSec);
+
+		int mx = gfx.mouseX();
+		int my = gfx.mouseY();
+		stepDragPendulum(dtSec, mx, my);
+
+		// Compact radio-style narrow translucent right-side icon tray
+		int trayW = DragDropTrayWidget.preferredPanelWidth();
+		int trayH = Math.min(Math.max(150, this.height - 82), 260);
+		int trayX = this.width - trayW - 12;
+		int trayY = (this.height - trayH) / 2;
+		tray.layout(trayX, trayY, trayW, trayH);
 
 		List<DetailedZoneEntry> zones = currentZones();
 		LifeStateKind lifeState = currentLifeState();
@@ -190,156 +216,207 @@ public final class MedicalInspectionScreen extends Screen {
 		boolean slimArms = resolveTargetSlim();
 		Identifier skinTex = resolveTargetSkin();
 
-		BodyViewPose bodyPose = new BodyViewPose(
-			orbitYawDeg, orbitPitchDeg, focusedZone, zoomProgress01, slimArms, limpMode, lifeState == LifeStateKind.DOWNED
+		// Build tray items strictly from medical supplies & pharma (no food!)
+		List<InventoryEntry> inv = this.minecraft != null && this.minecraft.player != null
+			? DragDropTrayWidget.scanPlayerInventory(this.minecraft.player.getInventory())
+			: List.of();
+		List<InventoryEntry> tabItems = DragDropTrayWidget.filterForTab(inv, tray.activeTab());
+		DetailedZoneEntry focusEntry = focusedZone != null ? MedicalClientState.findZone(zones, focusedZone) : null;
+		boolean zoneDamaged = focusEntry != null && focusEntry.hp() < focusEntry.maxHpCap() - 0.5f;
+		boolean zoneBlacked = focusEntry != null && focusEntry.hp() <= 0.01f;
+		boolean enclosedCab = Sector0ClientMod.worldState().localSeat().isPresent();
+		boolean vehMoving = isSeatedVehicleMoving();
+		lastTrayCards = DragDropTrayWidget.evaluateCompatibility(
+			tabItems, focusedZone, focusEntry != null ? focusEntry.wounds() : List.of(),
+			zoneDamaged, zoneBlacked, enclosedCab, vehMoving, lifeState == LifeStateKind.DOWNED
 		);
-		lastZoneHits = MedicalInspectionPipRenderer.projectZoneHitboxes(bodyPose, bodyX0, bodyY0, bodyW, bodyH);
-		lastWoundHits = MedicalInspectionPipRenderer.projectWoundHitboxes(zones, bodyPose, bodyX0, bodyY0, bodyW, bodyH);
 
-		int mx = gfx.mouseX();
-		int my = gfx.mouseY();
-		ProjectedWoundHit hoveredWound = MedicalInspectionPipRenderer.pickWoundAt(lastWoundHits, mx, my).orElse(null);
-		ProjectedZoneHit hoveredZone = hoveredWound != null
-			? lastZoneHits.stream().filter(z -> z.zone() == hoveredWound.zone()).findFirst().orElse(null)
-			: MedicalInspectionPipRenderer.pickZoneAt(lastZoneHits, mx, my).orElse(null);
+		// Fullscreen centered 3D projection (matches TacticalRadioScreen & UavWorkbenchScreen!)
+		BodyViewPose bodyPose = new BodyViewPose(
+			orbitYawDeg, orbitPitchDeg, animatingZone, zoomProgress01, slimArms, limpMode, lifeState == LifeStateKind.DOWNED, false
+		);
+		lastZoneHits = MedicalInspectionPipRenderer.projectZoneHitboxes(bodyPose, 0, 0, this.width, this.height);
+		lastWoundHits = MedicalInspectionPipRenderer.projectWoundHitboxes(zones, bodyPose, 0, 0, this.width, this.height);
 
-		// Subtle tactical frame behind 3D armor-less character viewport
-		gfx.fill(bodyX0, bodyY0, bodyX0 + bodyW, bodyY0 + bodyH, 0x600B1117);
-		gfx.horizontalLine(bodyX0, bodyX0 + bodyW - 1, bodyY0, 0xFF2E3A42);
-		gfx.horizontalLine(bodyX0, bodyX0 + bodyW - 1, bodyY0 + bodyH - 1, 0xFF2E3A42);
-		gfx.verticalLine(bodyX0, bodyY0, bodyY0 + bodyH - 1, 0xFF2E3A42);
-		gfx.verticalLine(bodyX0 + bodyW - 1, bodyY0, bodyY0 + bodyH - 1, 0xFF2E3A42);
+		ProjectedWoundHit hoveredWound = tray.draggingItem() == null && !tray.isInside(mx, my)
+			? MedicalInspectionPipRenderer.pickWoundAt(lastWoundHits, mx, my).orElse(null)
+			: null;
+		ProjectedZoneHit hoveredZone = tray.draggingItem() == null && !tray.isInside(mx, my)
+			? (hoveredWound != null
+				? lastZoneHits.stream().filter(z -> z.zone() == hoveredWound.zone()).findFirst().orElse(null)
+				: MedicalInspectionPipRenderer.pickZoneAt(lastZoneHits, mx, my).orElse(null))
+			: null;
 
-		float pipScale = MedicalInspectionPipRenderer.computeBodyPipScale(bodyH);
+		// Anchor active wrapping minigame to exact live projected wound position on the isolated limb!
+		ProjectedWoundHit activeWoundHit = resolveActiveWoundHit();
+		if (minigame.isActive()) {
+			if (activeWoundHit != null) {
+				double limbR = 46.0;
+				for (ProjectedZoneHit zh : lastZoneHits) {
+					if (zh.zone() == minigame.zone()) {
+						limbR = Math.max(28.0, (zh.maxX() - zh.minX()) * 0.55);
+						break;
+					}
+				}
+				minigame.setWoundAnchor(activeWoundHit.centerX(), activeWoundHit.centerY(), limbR);
+			} else {
+				minigame.setWoundAnchor(this.width * 0.5, this.height * 0.5, 48.0);
+			}
+		} else {
+			minigame.clearWoundAnchor();
+		}
+
+		// Stratum 0: Single-layer dark radio-style dim backdrop + narrow translucent icon tray (NO inner gray box!)
+		float openT = Pseudo3DUiToolkit.easeOutCubic(openProgress01);
+		gfx.fill(0, 0, this.width, this.height, Pseudo3DUiToolkit.applyAlpha(0xFF000000, BG_DIM_MAX_ALPHA * openT));
+		tray.renderFrameAndIcons(gfx, this.font, lastTrayCards, mx, my);
+		updateCursor(gfx, mx, my, hoveredZone, hoveredWound);
+
+		// Stratum 1: Fullscreen 3D RenderPearl PiP (opaque centered body / big isolated limb + 3D wrap + 3D dragged cursor item!)
+		gfx.nextStratum();
+		DraggedMedicalPose draggedPose = buildDraggedPose();
+		float pipScale = MedicalInspectionPipRenderer.computeBodyPipScale(this.height);
 		gfx.guiRenderState.addPicturesInPictureState(new MedicalPipState(
 			bodyPose,
 			skinTex,
 			zones,
 			hoveredZone != null ? hoveredZone.zone() : null,
 			hoveredWound != null ? hoveredWound.wound().woundId() : 0,
-			minigame.isActive() ? minigame.itemId() : (tray.armedItem() != null ? tray.armedItem().itemId() : null),
+			minigame.isActive() ? minigame.itemId() : null,
 			minigame.isActive() ? minigame.totalProgress01() : 0.0f,
+			minigame.isActive() ? minigame.woundId() : 0,
+			minigame.visualWrapAngleRad(),
+			draggedPose,
 			null,
 			Map.of(),
 			animTimeS,
-			bodyX0, bodyY0, bodyX0 + bodyW, bodyY0 + bodyH,
+			0, 0, this.width, this.height,
 			pipScale,
 			null
 		));
 
-		// Top status bar
+		// Stratum 2: Minimalist foreground HUD, wound wrap ring, hover-only tooltips
+		gfx.nextStratum();
+		renderForegroundHud(gfx, zones, lifeState, bleedoutS, mx, my, hoveredZone, hoveredWound, activeWoundHit);
+		super.extractRenderState(gfx);
+	}
+
+	private void renderForegroundHud(
+		GuiGraphicsExtractor gfx,
+		List<DetailedZoneEntry> zones,
+		LifeStateKind lifeState,
+		float bleedoutS,
+		int mx,
+		int my,
+		ProjectedZoneHit hoveredZone,
+		ProjectedWoundHit hoveredWound,
+		ProjectedWoundHit activeWoundHit
+	) {
+		// Minimal top-left title + HP (zero overlap with top-left HUD because HUD hides while screen open!)
 		float totalHp = MedicalClientState.totalHp(zones);
 		float maxHp = MedicalClientState.totalMaxHp(zones);
-		String header = targetTitle + String.format(Locale.ROOT, "  •  %.0f / %.0f HP", totalHp, maxHp);
-		gfx.text(this.font, header, bodyX0 + 4, 14, 0xFFEAF3F0, false);
+		String header = (focusedZone != null ? (MedicalClientState.zoneNameRu(focusedZone) + "  •  ") : (targetTitle + "  •  "))
+			+ String.format(Locale.ROOT, "%.0f / %.0f HP", totalHp, maxHp);
+		gfx.text(this.font, header, 14, 12, 0xFFEAF3F0, true);
+
 		if (lifeState == LifeStateKind.DOWNED) {
 			String bleedTxt = String.format(Locale.ROOT, "НОКАУТ • %.1f с", Math.max(0.0f, bleedoutS));
-			gfx.text(this.font, bleedTxt, bodyX0 + bodyW - this.font.width(bleedTxt) - 6, 14, MedicalCalloutRenderer.ACCENT_CRIMSON, false);
-		} else {
-			String hint = "ПКМ — вращение • ЛКМ — выбор зоны";
-			gfx.text(this.font, hint, bodyX0 + bodyW - this.font.width(hint) - 6, 14, 0xFF7D909C, false);
+			gfx.centeredText(this.font, bleedTxt, this.width / 2, 12, MedicalCalloutRenderer.ACCENT_CRIMSON);
 		}
 
-		// Back to full body button when zoomed into a limb
-		backBtnW = 108;
+		// Compact Back button when zoomed into an isolated limb
+		backBtnW = 94;
 		backBtnH = 18;
-		backBtnX = bodyX0 + 8;
-		backBtnY = bodyY0 + 8;
+		backBtnX = 14;
+		backBtnY = 28;
 		if (focusedZone != null) {
-			boolean bHov = mx >= backBtnX && mx <= backBtnX + backBtnW && my >= backBtnY && my <= backBtnY + backBtnH;
-			gfx.fill(backBtnX, backBtnY, backBtnX + backBtnW, backBtnY + backBtnH, bHov ? 0xDD1E313B : 0xCC11191F);
-			gfx.horizontalLine(backBtnX, backBtnX + backBtnW - 1, backBtnY, MedicalCalloutRenderer.ACCENT_ICE);
-			gfx.horizontalLine(backBtnX, backBtnX + backBtnW - 1, backBtnY + backBtnH - 1, MedicalCalloutRenderer.ACCENT_ICE);
-			gfx.centeredText(this.font, "← Всё тело", backBtnX + backBtnW / 2, backBtnY + 5, 0xFFE4F4FF);
+			boolean bh = mx >= backBtnX && mx <= backBtnX + backBtnW && my >= backBtnY && my <= backBtnY + backBtnH;
+			gfx.fill(backBtnX, backBtnY, backBtnX + backBtnW, backBtnY + backBtnH, bh ? 0x9922323D : 0x660E151B);
+			gfx.outline(backBtnX, backBtnY, backBtnW, backBtnH, bh ? 0xCC7CA4B8 : 0x66566A78);
+			gfx.centeredText(this.font, "← Всё тело", backBtnX + backBtnW / 2, backBtnY + 5, 0xFFE3EEF2);
 		}
 
-		// Close button
-		closeBtnW = 68;
+		// Compact Close button top-right
+		closeBtnW = 22;
 		closeBtnH = 18;
-		closeBtnX = this.width - closeBtnW - pad;
-		closeBtnY = 12;
-		boolean cHov = mx >= closeBtnX && mx <= closeBtnX + closeBtnW && my >= closeBtnY && my <= closeBtnY + closeBtnH;
-		gfx.fill(closeBtnX, closeBtnY, closeBtnX + closeBtnW, closeBtnY + closeBtnH, cHov ? 0xDD3D1B1F : 0xCC161C22);
-		gfx.horizontalLine(closeBtnX, closeBtnX + closeBtnW - 1, closeBtnY, 0xFF566570);
-		gfx.horizontalLine(closeBtnX, closeBtnX + closeBtnW - 1, closeBtnY + closeBtnH - 1, 0xFF566570);
-		gfx.centeredText(this.font, "Закрыть", closeBtnX + closeBtnW / 2, closeBtnY + 5, 0xFFD9E3E8);
+		closeBtnX = this.width - closeBtnW - 12;
+		closeBtnY = 10;
+		boolean ch = mx >= closeBtnX && mx <= closeBtnX + closeBtnW && my >= closeBtnY && my <= closeBtnY + closeBtnH;
+		gfx.fill(closeBtnX, closeBtnY, closeBtnX + closeBtnW, closeBtnY + closeBtnH, ch ? 0xBB541E22 : 0x6610161B);
+		gfx.outline(closeBtnX, closeBtnY, closeBtnW, closeBtnH, ch ? MedicalCalloutRenderer.ACCENT_CRIMSON : 0x66566A78);
+		gfx.centeredText(this.font, "×", closeBtnX + closeBtnW / 2, closeBtnY + 5, 0xFFE8EEF0);
 
-		// Side drag-and-drop tray (3 tabs: Травмы | Препараты | Еда)
-		List<InventoryEntry> inv = this.minecraft != null && this.minecraft.player != null
-			? DragDropTrayWidget.scanPlayerInventory(this.minecraft.player.getInventory())
-			: List.of();
-		List<InventoryEntry> tabEntries = DragDropTrayWidget.filterForTab(inv, tray.activeTab());
-		DetailedZoneEntry selZoneEntry = focusedZone != null ? MedicalClientState.findZone(zones, focusedZone) : null;
-		boolean enclosed = ConcussionController.isLocalPlayerEnclosed(
-			Sector0ClientMod.worldState(), Sector0ClientMod.assetRegistry()
-		);
-		boolean vehMoving = isSeatedVehicleMoving();
-		boolean zoneDamaged = selZoneEntry != null && selZoneEntry.hp() < selZoneEntry.maxHpCap() - 0.5f && selZoneEntry.hp() > 0.0f;
-		boolean zoneBlacked = selZoneEntry != null && selZoneEntry.hp() <= 0.01f;
-		lastTrayCards = DragDropTrayWidget.evaluateCompatibility(
-			tabEntries,
-			focusedZone,
-			selZoneEntry != null ? selZoneEntry.wounds() : List.of(),
-			zoneDamaged,
-			zoneBlacked,
-			enclosed,
-			vehMoving,
-			lifeState == LifeStateKind.DOWNED
-		);
-		tray.render(gfx, this.font, lastTrayCards, mx, my);
-
-		// Active minigame progress strip & tactile instruction at bottom of body viewport
+		// Subtle wound-anchored circular guide ring + compact progress bar during active treatment
 		if (minigame.isActive()) {
-			int barW = Math.min(260, bodyW - 24);
-			int bx = bodyX0 + (bodyW - barW) / 2;
-			int by = bodyY0 + bodyH - 36;
-			gfx.fill(bx - 6, by - 16, bx + barW + 6, by + 26, 0xD80B1014);
+			int wx = activeWoundHit != null ? Math.round(activeWoundHit.centerX()) : this.width / 2;
+			int wy = activeWoundHit != null ? Math.round(activeWoundHit.centerY()) : this.height / 2;
+			float guideR = minigame.mode() == MinigameMode.PLASTER ? 24.0f : 44.0f;
+			List<int[]> ringPts = Sector0HudRenderer.sampleArcPixels(wx, wy, guideR, 0.0f, 360.0f);
+			for (int[] pt : ringPts) {
+				gfx.fill(pt[0], pt[1], pt[0] + 1, pt[1] + 1, 0x66B8D4E0);
+			}
+			float prog = minigame.totalProgress01();
+			if (prog > 0.01f) {
+				List<int[]> progPts = Sector0HudRenderer.sampleArcPixels(wx, wy, guideR, -90.0f, -90.0f + 360.0f * prog);
+				for (int[] pt : progPts) {
+					gfx.fill(pt[0] - 1, pt[1] - 1, pt[0] + 1, pt[1] + 1, MedicalCalloutRenderer.ACCENT_TACTICAL);
+				}
+			}
+
+			int barW = 220;
+			int barH = 22;
+			int bx = this.width / 2 - barW / 2;
+			int by = this.height - 34;
 			int accent = minigame.slipWarningText() != null
 				? MedicalCalloutRenderer.ACCENT_CRIMSON
 				: MedicalCalloutRenderer.ACCENT_TACTICAL;
-			gfx.horizontalLine(bx - 6, bx + barW + 5, by - 16, accent);
-			gfx.centeredText(this.font, minigame.instructionRu(), bx + barW / 2, by - 11, 0xFFEAF4F0);
-			gfx.fill(bx, by + 4, bx + barW, by + 16, 0xFF151E24);
-			int fillW = Math.round(barW * minigame.totalProgress01());
-			gfx.fill(bx + 1, by + 5, bx + Math.max(1, fillW) - 1, by + 15, accent);
-			String pct = Math.round(minigame.totalProgress01() * 100.0f) + "%";
-			gfx.centeredText(this.font, pct, bx + barW / 2, by + 6, 0xFFFFFFFF);
-			if (Sector0ClientMod.medicalHintProfile().shouldShowProcedureHint(minigame.currentHintKey())) {
-				String stepTip = MedicalHintProfile.procedureStepHintRu(minigame.currentHintKey());
-				if (!stepTip.isEmpty()) {
-					MedicalCalloutRenderer.renderAnchoredBubble(
-						gfx, this.font, bx + barW / 2, by - 18,
-						"Обучение", List.of(stepTip),
-						MedicalCalloutRenderer.ACCENT_AMBER, this.width, this.height
-					);
-				}
+			gfx.fill(bx, by, bx + barW, by + barH, 0xAA0A1015);
+			gfx.outline(bx, by, barW, barH, accent);
+			int fillW = Math.round((barW - 4) * prog);
+			if (fillW > 0) {
+				gfx.fill(bx + 2, by + barH - 4, bx + 2 + fillW, by + barH - 2, accent);
 			}
+			gfx.centeredText(this.font, minigame.instructionRu(), bx + barW / 2, by + 5, 0xFFECF7F0);
+		} else {
+			String subtleHint = focusedZone == null
+				? "ПКМ — вращение  •  ЛКМ — выбрать часть тела или перетащить предмет"
+				: "ПКМ — вращение  •  Перетащите предмет из панели справа на рану";
+			gfx.centeredText(this.font, subtleHint, this.width / 2, this.height - 16, 0x889EB2BE);
 		}
 
-		// Server status banner (e.g. CabCramped, OutOfRange, Completed)
-		Sector0ClientMod.medicalClientState().activeBanner().ifPresent(banner ->
-			gfx.centeredText(this.font, banner, bodyX0 + bodyW / 2, bodyY0 + bodyH + 8, MedicalCalloutRenderer.ACCENT_AMBER)
-		);
+		// Hover-only tooltips (tray items OR body wounds/zones)
+		tray.renderHoverTooltip(gfx, this.font, lastTrayCards, mx, my, this.width, this.height);
 
-		// MLRS-style anchored callout tooltip on hovered wound or body zone (when not dragging)
-		if (tray.draggingItem() == null && !tray.isInside(mx, my)) {
+		if (tray.draggingItem() == null && !tray.isInside(mx, my) && !minigame.isActive()) {
 			if (hoveredWound != null) {
 				WoundWireEntry w = hoveredWound.wound();
+				String sev = String.format(Locale.ROOT, "Тяжесть: %d%%", Math.round(w.severity01() * 100.0f));
+				String tip = switch (w.kind()) {
+					case MedicalClientState.WOUND_LIGHT_BLEED -> "Лечение: пластырь / бинт / IFAK";
+					case MedicalClientState.WOUND_HEAVY_BLEED -> MedicalClientState.isLimb(hoveredWound.zone())
+						? "Лечение: жгут CAT (затем бинт)"
+						: "Лечение: бинт / IFAK (тампонада)";
+					case MedicalClientState.WOUND_FRACTURE -> "Лечение: складная шина";
+					case MedicalClientState.WOUND_LODGED_SHRAPNEL -> "Лечение: набор CMS (извлечь осколок)";
+					default -> "Лечение: IFAK";
+				};
 				MedicalCalloutRenderer.renderAnchoredBubble(
 					gfx, this.font,
 					Math.round(hoveredWound.centerX()), Math.round(hoveredWound.minY()),
-					MedicalClientState.zoneNameRu(hoveredWound.zone()) + " • " + MedicalClientState.woundNameRu(w.kind()),
-					List.of(MedicalClientState.woundTreatmentHintRu(hoveredWound.zone(), w.kind())),
+					MedicalClientState.woundNameRu(w.kind()),
+					List.of(MedicalClientState.zoneNameRu(hoveredWound.zone()) + " • " + sev, tip),
 					MedicalClientState.woundColorArgb(w.kind()),
 					this.width, this.height
 				);
-			} else if (hoveredZone != null) {
+			} else if (hoveredZone != null && focusedZone == null) {
 				DetailedZoneEntry ze = MedicalClientState.findZone(zones, hoveredZone.zone());
 				List<String> lines = new ArrayList<>();
 				if (ze != null) {
-					lines.add(String.format(Locale.ROOT, "HP: %.0f / %.0f (макс %.0f)", ze.hp(), ze.maxHpCap(), ze.baseMaxHp()));
-					if (ze.wounds().isEmpty()) {
-						lines.add(ze.hp() <= 0.01f ? "Конечность выбита — требуется CMS" : "Травм не обнаружено");
+					lines.add(String.format(Locale.ROOT, "HP: %.0f / %.0f (макс. %.0f)", ze.hp(), ze.maxHpCap(), ze.baseMaxHp()));
+					if (ze.hp() <= 0.01f) {
+						lines.add("ВЫБИТА — требуется CMS");
+					} else if (ze.wounds().isEmpty()) {
+						lines.add("Без повреждений");
 					} else {
 						for (WoundWireEntry w : ze.wounds()) {
 							lines.add("• " + MedicalClientState.woundNameRu(w.kind()));
@@ -358,8 +435,101 @@ public final class MedicalInspectionScreen extends Screen {
 				);
 			}
 		}
+	}
 
-		super.extractRenderState(gfx);
+	private void stepDragPendulum(float dtSec, double mx, double my) {
+		double vx = 0.0;
+		double vy = 0.0;
+		if (hasPrevStepMouse && dtSec > 1e-4f) {
+			vx = (mx - prevStepMouseX) / dtSec;
+			vy = (my - prevStepMouseY) / dtSec;
+		}
+		prevStepMouseX = mx;
+		prevStepMouseY = my;
+		hasPrevStepMouse = true;
+		dragMouseX = mx;
+		dragMouseY = my;
+
+		if (tray.draggingItem() == null) {
+			pendulumRollDeg = 0.0f;
+			pendulumPitchDeg = 0.0f;
+			pendulumRollVelDeg = 0.0f;
+			pendulumPitchVelDeg = 0.0f;
+			dragPullProgress01 = 0.0f;
+			return;
+		}
+		if (!tray.isInside(mx, my)) {
+			dragLeftTray = true;
+		}
+		if (dragPullProgress01 < 1.0f) {
+			dragPullProgress01 = Math.min(1.0f, dragPullProgress01 + dtSec / PULL_OUT_DURATION_S);
+		}
+		float rem = dtSec;
+		while (rem > 1e-5f) {
+			float sub = Math.min(0.01f, rem);
+			rem -= sub;
+			float driveRoll = (float) Math.clamp(-vx * 3.8, -4200.0, 4200.0);
+			float drivePitch = (float) Math.clamp(vy * 3.8, -4200.0, 4200.0);
+			float rollAccel = -160.0f * pendulumRollDeg - 7.5f * pendulumRollVelDeg + driveRoll;
+			float pitchAccel = -160.0f * pendulumPitchDeg - 7.5f * pendulumPitchVelDeg + drivePitch;
+			pendulumRollVelDeg += rollAccel * sub;
+			pendulumPitchVelDeg += pitchAccel * sub;
+			pendulumRollDeg = Math.clamp(pendulumRollDeg + pendulumRollVelDeg * sub, -38.0f, 38.0f);
+			pendulumPitchDeg = Math.clamp(pendulumPitchDeg + pendulumPitchVelDeg * sub, -38.0f, 38.0f);
+		}
+	}
+
+	private DraggedMedicalPose buildDraggedPose() {
+		InventoryEntry drag = tray.draggingItem();
+		if (drag == null) {
+			return null;
+		}
+		float eased = UavWorkbenchScreen.easeOutBack(dragPullProgress01);
+		float scale = 0.36f + (1.0f - 0.36f) * eased;
+		return new DraggedMedicalPose(
+			drag.itemId(),
+			(float) dragMouseX,
+			(float) dragMouseY,
+			scale,
+			pendulumRollDeg,
+			pendulumPitchDeg
+		);
+	}
+
+	private void updateCursor(
+		GuiGraphicsExtractor gfx,
+		int mx,
+		int my,
+		ProjectedZoneHit hoveredZone,
+		ProjectedWoundHit hoveredWound
+	) {
+		if (rmbOrbiting) {
+			gfx.requestCursor(CursorTypes.RESIZE_ALL);
+			return;
+		}
+		if (tray.draggingItem() != null || tray.findCardAt(mx, my, lastTrayCards) != null
+			|| hoveredWound != null || hoveredZone != null) {
+			gfx.requestCursor(CursorTypes.POINTING_HAND);
+			return;
+		}
+		gfx.requestCursor(CursorTypes.ARROW);
+	}
+
+	private ProjectedWoundHit resolveActiveWoundHit() {
+		if (!minigame.isActive() || lastWoundHits.isEmpty()) {
+			return null;
+		}
+		for (ProjectedWoundHit h : lastWoundHits) {
+			if (h.zone() == minigame.zone() && (minigame.woundId() <= 0 || h.wound().woundId() == minigame.woundId())) {
+				return h;
+			}
+		}
+		for (ProjectedWoundHit h : lastWoundHits) {
+			if (h.zone() == minigame.zone()) {
+				return h;
+			}
+		}
+		return null;
 	}
 
 	@Override
@@ -369,6 +539,9 @@ public final class MedicalInspectionScreen extends Screen {
 
 		if (event.isRightMouse()) {
 			if (focusedZone != null && isDoubleClick) {
+				if (minigame.isActive()) {
+					minigame.cancelSession();
+				}
 				focusedZone = null;
 				return true;
 			}
@@ -395,14 +568,24 @@ public final class MedicalInspectionScreen extends Screen {
 			return true;
 		}
 
-		// Side tray click / drag start (allow syringes to be dragged onto any limb before releasing!)
+		// LMB on right-side icon tray: pull out 3D physics item with subtle initial wobble kick!
 		if (tray.isInside(mx, my)) {
 			TrayItemCard clicked = tray.handleMouseClick(mx, my, lastTrayCards);
 			if (clicked != null && !clicked.disabledByEnclosedCab()) {
-				String id = clicked.entry().itemId();
-				if (MedicalAssetRegistry.isProvisionItem(id) || MedicalAssetRegistry.isBlisterItem(id)) {
-					handleTrayCardActivation(clicked.entry());
-				}
+				dragPullProgress01 = 0.0f;
+				dragStartX = mx;
+				dragStartY = my;
+				dragMouseX = mx;
+				dragMouseY = my;
+				prevStepMouseX = mx;
+				prevStepMouseY = my;
+				hasPrevStepMouse = true;
+				dragLeftTray = false;
+				// Subtle crisp initial swing kick so item pops out gently wobbling!
+				pendulumRollDeg = -6.0f;
+				pendulumPitchDeg = 4.0f;
+				pendulumRollVelDeg = 185.0f;
+				pendulumPitchVelDeg = -75.0f;
 			}
 			return true;
 		}
@@ -417,7 +600,7 @@ public final class MedicalInspectionScreen extends Screen {
 			return true;
 		}
 
-		// Click on wound or body zone
+		// LMB click on wound or body zone -> smoothly isolate that single limb dead-center!
 		ProjectedWoundHit wHit = MedicalInspectionPipRenderer.pickWoundAt(lastWoundHits, mx, my).orElse(null);
 		ProjectedZoneHit zHit = wHit != null ? null : MedicalInspectionPipRenderer.pickZoneAt(lastZoneHits, mx, my).orElse(null);
 		BodyZone clickedZone = wHit != null ? wHit.zone() : (zHit != null ? zHit.zone() : null);
@@ -442,14 +625,20 @@ public final class MedicalInspectionScreen extends Screen {
 	public boolean mouseDragged(MouseButtonEvent event, double dragX, double dragY) {
 		double mx = event.x();
 		double my = event.y();
+		dragMouseX = mx;
+		dragMouseY = my;
 		if (rmbOrbiting) {
+			// Natural non-inverted 360-deg orbit matching TacticalRadioScreen
 			orbitYawDeg += (float) ((mx - lastMouseX) * 0.55);
-			orbitPitchDeg = Math.clamp(orbitPitchDeg + (float) ((my - lastMouseY) * 0.35), -35.0f, 35.0f);
+			orbitPitchDeg = Math.clamp(orbitPitchDeg + (float) ((my - lastMouseY) * 0.35), -45.0f, 45.0f);
 			lastMouseX = mx;
 			lastMouseY = my;
 			return true;
 		}
-		if (minigame.isActive() && tray.draggingItem() == null) {
+		if (tray.draggingItem() != null) {
+			return true;
+		}
+		if (minigame.isActive()) {
 			long nowNs = System.nanoTime();
 			float dt = lastDragNs == 0L ? 0.016f : Math.clamp((nowNs - lastDragNs) * 1e-9f, 0.002f, 0.1f);
 			minigame.onPointerDrag(lastMouseX, lastMouseY, mx, my, dt);
@@ -463,13 +652,39 @@ public final class MedicalInspectionScreen extends Screen {
 
 	@Override
 	public boolean mouseReleased(MouseButtonEvent event) {
-		rmbOrbiting = false;
+		if (event.isRightMouse()) {
+			rmbOrbiting = false;
+			return true;
+		}
 		minigame.setPointerHeld(false);
 		InventoryEntry dropped = tray.draggingItem();
 		tray.clearDrag();
-		if (dropped != null && !tray.isInside(event.x(), event.y())) {
-			ProjectedWoundHit wHit = MedicalInspectionPipRenderer.pickWoundAt(lastWoundHits, event.x(), event.y()).orElse(null);
-			ProjectedZoneHit zHit = wHit != null ? null : MedicalInspectionPipRenderer.pickZoneAt(lastZoneHits, event.x(), event.y()).orElse(null);
+		if (dropped != null) {
+			double mx = event.x();
+			double my = event.y();
+			boolean insideTray = tray.isInside(mx, my);
+			double movedPx = Math.hypot(mx - dragStartX, my - dragStartY);
+			if (insideTray) {
+				// Releasing back over the right tray cleanly returns/cancels any pulled-out item!
+				if (dragLeftTray || movedPx >= 6.0) {
+					tray.setArmedItem(null);
+					return true;
+				}
+				// Stationary click directly on blister or syringe inside tray opens its dosage UI.
+				if (MedicalAssetRegistry.isBlisterItem(dropped.itemId())
+					|| MedicalAssetRegistry.isSyringeItem(dropped.itemId())) {
+					handleTrayCardActivation(dropped);
+					return true;
+				}
+				return true;
+			}
+			// Dropped outside tray: apply to hovered wound/zone (or currently isolated zone)!
+			if (MedicalAssetRegistry.isBlisterItem(dropped.itemId())) {
+				handleTrayCardActivation(dropped);
+				return true;
+			}
+			ProjectedWoundHit wHit = MedicalInspectionPipRenderer.pickWoundAt(lastWoundHits, mx, my).orElse(null);
+			ProjectedZoneHit zHit = wHit != null ? null : MedicalInspectionPipRenderer.pickZoneAt(lastZoneHits, mx, my).orElse(null);
 			BodyZone dropZone = wHit != null ? wHit.zone() : (zHit != null ? zHit.zone() : focusedZone);
 			if (dropZone != null) {
 				focusedZone = dropZone;
@@ -477,10 +692,6 @@ public final class MedicalInspectionScreen extends Screen {
 				tryStartLimbProcedure(dropped, dropZone, woundId);
 				return true;
 			}
-		} else if (dropped != null && MedicalAssetRegistry.isSyringeItem(dropped.itemId())) {
-			// Click-without-drag inside tray opens syringe dose screen targeting focused zone (or left arm).
-			handleTrayCardActivation(dropped);
-			return true;
 		}
 		return super.mouseReleased(event);
 	}
@@ -496,6 +707,13 @@ public final class MedicalInspectionScreen extends Screen {
 	@Override
 	public boolean keyPressed(KeyEvent event) {
 		if (event.isEscape()) {
+			if (focusedZone != null) {
+				if (minigame.isActive()) {
+					minigame.cancelSession();
+				}
+				focusedZone = null;
+				return true;
+			}
 			closeScreenCleanly();
 			return true;
 		}
@@ -521,13 +739,6 @@ public final class MedicalInspectionScreen extends Screen {
 
 	private void handleTrayCardActivation(InventoryEntry entry) {
 		String id = entry.itemId();
-		if (MedicalAssetRegistry.isProvisionItem(id)) {
-			// Provisions can be consumed straight from the Еда tab (including inside tank cabs!).
-			Sector0Network.send(new ProvisionConsumeAction(MedicalClientState.PROV_START, entry.slot(), id));
-			Sector0Network.send(new ProvisionConsumeAction(MedicalClientState.PROV_COMMIT_PORTION, entry.slot(), id));
-			tray.clearDrag();
-			return;
-		}
 		if (MedicalAssetRegistry.isBlisterItem(id) && targetKind == MedicalClientState.TARGET_SELF) {
 			int mask = 0b0011_1111;
 			if (this.minecraft != null && this.minecraft.player != null) {
@@ -562,7 +773,7 @@ public final class MedicalInspectionScreen extends Screen {
 			}
 			return;
 		}
-		if (MedicalAssetRegistry.isBlisterItem(entry.itemId()) || MedicalAssetRegistry.isProvisionItem(entry.itemId())) {
+		if (MedicalAssetRegistry.isBlisterItem(entry.itemId())) {
 			handleTrayCardActivation(entry);
 			return;
 		}

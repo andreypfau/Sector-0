@@ -696,7 +696,13 @@ fn clamp_impaired_player_movement(mut players: ImpairedPlayerQuery<'_, '_>) {
             last_pos.0 = Some(transform.translation);
             continue;
         }
-        let max_horiz_step = BASE_WALK_SPEED_MPS * mult * dt;
+        // Allow 18% tick-jitter / acceleration headroom so honest client-slowed walking never rubber-bands.
+        let headroom = if matches!(med.0.life_state, LifeState::Downed { .. }) {
+            1.28
+        } else {
+            1.18
+        };
+        let max_horiz_step = BASE_WALK_SPEED_MPS * mult * headroom * dt;
         let dx = transform.translation.x - prev.x;
         let dz = transform.translation.z - prev.z;
         let horiz_dist = (dx * dx + dz * dz).sqrt();
@@ -706,8 +712,10 @@ fn clamp_impaired_player_movement(mut players: ImpairedPlayerQuery<'_, '_>) {
             } else {
                 0.0
             };
-            let clamped_y = if med.0.limp_mode == LimpMode::BothLegs {
-                transform.translation.y.min(prev.y + 0.1)
+            let clamped_y = if med.0.limp_mode == LimpMode::BothLegs
+                || matches!(med.0.life_state, LifeState::Downed { .. })
+            {
+                transform.translation.y.min(prev.y + 0.08)
             } else {
                 transform.translation.y
             };

@@ -1,7 +1,11 @@
 package com.sector0.client.mixin;
 
 import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.medical.ui.BlisterPackScreen;
+import com.sector0.client.medical.ui.MedicalInspectionScreen;
+import com.sector0.client.medical.ui.SyringeDoseScreen;
 import com.sector0.client.uav.UavCameraState;
+import com.sector0.client.uav.UavWorkbenchScreen;
 import com.sector0.client.weapon.WeaponAssetRegistry;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
@@ -40,9 +44,16 @@ public abstract class HudMixin {
 		cancellable = true
 	)
 	private void sector0$hideVanillaHotbarAndBarsWhileSeated(GuiGraphicsExtractor graphics, CallbackInfo ci) {
+		Minecraft mc = Minecraft.getInstance();
+		var curScreen = mc != null ? mc.gui.screen() : null;
+		boolean hideForOverlayScreen = curScreen instanceof MedicalInspectionScreen
+			|| curScreen instanceof BlisterPackScreen
+			|| curScreen instanceof SyringeDoseScreen
+			|| curScreen instanceof UavWorkbenchScreen;
 		if (Sector0ClientMod.worldState().localSeat().isPresent()
 			|| UavCameraState.shared().shouldSuppressVanillaControls()
-			|| Sector0ClientMod.isUavMissionScreenOpen()) {
+			|| Sector0ClientMod.isUavMissionScreenOpen()
+			|| hideForOverlayScreen) {
 			ci.cancel();
 		}
 	}

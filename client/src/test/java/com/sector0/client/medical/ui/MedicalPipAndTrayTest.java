@@ -77,7 +77,9 @@ final class MedicalPipAndTrayTest {
 
 		assertEquals(5, DragDropTrayWidget.filterForTab(inv, TrayTab.TRAUMA).size());
 		assertEquals(2, DragDropTrayWidget.filterForTab(inv, TrayTab.PHARMA).size());
-		assertEquals(1, DragDropTrayWidget.filterForTab(inv, TrayTab.PROVISIONS).size());
+		// Medical screen strictly excludes food/provisions (only Травмы & Препараты tabs exist).
+		assertEquals(2, TrayTab.values().length);
+		assertEquals(null, DragDropTrayWidget.tabForItem(MedicalAssetRegistry.ID_WATER_BOTTLE));
 
 		// HeavyBleed on LeftLeg highlights tourniquet_cat
 		List<WoundWireEntry> legHeavy = List.of(new WoundWireEntry(1, MedicalClientState.WOUND_HEAVY_BLEED, 0.8f, 0, 0.5f, 0.5f));

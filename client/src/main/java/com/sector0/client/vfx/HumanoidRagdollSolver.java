@@ -79,10 +79,11 @@ public final class HumanoidRagdollSolver {
 	}
 
 	/**
-	 * Pure Tarkov-style procedural limp camera solver:
-	 * {@code limpMode == 1} (left leg) or {@code 2} (right leg) dips {@code -0.14 m}, rolls
-	 * {@code +-3.8 deg}, and pitches {@code +2.4 deg} asymmetrically only on the injured stride half-cycle;
-	 * {@code limpMode == 3} (both legs) dips {@code -0.18 m} and rolls {@code +-4.5 deg} symmetrically every stride.
+	 * Pure Tarkov-style procedural limp camera solver (smooth raised-power stride pulse so broken legs
+	 * hobble authentically without harsh camera shaking):
+	 * {@code limpMode == 1} (left leg) or {@code 2} (right leg) dips {@code -0.075 m}, rolls
+	 * {@code +-2.2 deg}, and pitches {@code +1.35 deg} asymmetrically only on the injured stride half-cycle;
+	 * {@code limpMode == 3} (both legs) dips {@code -0.10 m} and rolls {@code +-2.6 deg} symmetrically every stride.
 	 */
 	public static LimpCameraOffset computeLimpCameraOffset(
 		int limpMode,
@@ -99,18 +100,19 @@ public final class HumanoidRagdollSolver {
 			if (injuredWave <= 1e-4f) {
 				return LimpCameraOffset.ZERO;
 			}
+			float smooth = injuredWave * injuredWave;
 			float sign = limpMode == 1 ? -1.0f : 1.0f;
 			return new LimpCameraOffset(
-				-0.14f * injuredWave,
-				2.4f * injuredWave,
-				sign * 3.8f * injuredWave
+				-0.075f * smooth,
+				1.35f * smooth,
+				sign * 2.2f * smooth
 			);
 		}
 		float absSin = Math.abs(sinP);
 		return new LimpCameraOffset(
-			-0.18f * absSin,
-			2.0f * absSin,
-			4.5f * sinP
+			-0.10f * absSin,
+			1.2f * absSin,
+			2.6f * sinP
 		);
 	}
 

@@ -54,7 +54,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 @Mixin(Camera.class)
 public abstract class CameraMixin {
-	private static final float DOWNED_EYE_HEIGHT_M = 0.55f;
+	private static final float DOWNED_EYE_HEIGHT_M = 0.38f;
 	private static final float PIVOT_DAMPING_HZ = 16.0f;
 	private static final float MIN_CLEAR_ORBIT_ZOOM_M = 4.6f;
 	private static final float CAMERA_OBB_MARGIN_M = 0.28f;
@@ -146,6 +146,18 @@ public abstract class CameraMixin {
 	@Unique
 	private float sector0$vomitElapsedS = HumanoidRagdollSolver.VOMIT_DURATION_S;
 
+	@Unique
+	private float sector0$smoothLimpDy;
+
+	@Unique
+	private float sector0$smoothLimpPitch;
+
+	@Unique
+	private float sector0$smoothLimpRoll;
+
+	@Unique
+	private float sector0$smoothDownedRoll;
+
 	@Inject(method = "tick()V", at = @At("TAIL"))
 	private void sector0$applyDownedCrawlEyeHeight(CallbackInfo ci) {
 		if (minecraft == null || entity == null || entity != minecraft.player) {
@@ -156,13 +168,13 @@ public abstract class CameraMixin {
 			return;
 		}
 		boolean downed = worldState.localDetailedMedical()
-			.filter(d -> d.entityId() == entity.getId() && d.lifeState() == LifeStateKind.DOWNED)
-			.isPresent()
+			.map(d -> d.lifeState() == LifeStateKind.DOWNED)
+			.orElse(false)
 			|| worldState.localMedical(entity.getId())
 				.map(m -> m.lifeState() == LifeStateKind.DOWNED)
 				.orElse(false);
 		if (downed) {
-			this.eyeHeight = this.eyeHeightOld + (DOWNED_EYE_HEIGHT_M - this.eyeHeightOld) * 0.5f;
+			this.eyeHeight = this.eyeHeightOld + (DOWNED_EYE_HEIGHT_M - this.eyeHeightOld) * 0.60f;
 			return;
 		}
 		WeaponClientState ws = Sector0ClientMod.weaponClientState();
@@ -214,9 +226,7 @@ public abstract class CameraMixin {
 			}
 		}
 
-		MedicalDetailedState det = worldState.localDetailedMedical()
-			.filter(d -> d.entityId() == entity.getId())
-			.orElse(null);
+		MedicalDetailedState det = worldState.localDetailedMedical().orElse(null);
 		float aimSwayMult = det != null
 			? det.weaponMods().aimSwayMult()
 			: worldState.localMedical(entity.getId()).map(MedicalState::aimSwayMult).orElse(1.0f);
@@ -275,16 +285,27 @@ public abstract class CameraMixin {
 				this.detached = false;
 				return;
 			}
-			LimpCameraOffset limp = LimpCameraOffset.ZERO;
-			if (det != null && det.limpMode() > 0 && entity instanceof LivingEntity living) {
+			boolean downedNow = (det != null && det.lifeState() == LifeStateKind.DOWNED)
+				|| worldState.localMedical(entity.getId()).map(m -> m.lifeState() == LifeStateKind.DOWNED).orElse(false);
+			LimpCameraOffset rawLimp = LimpCameraOffset.ZERO;
+			if (!downedNow && det != null && det.limpMode() > 0 && entity instanceof LivingEntity living) {
 				boolean pkSuppressed = det.painkillerStrength() >= 0.70f || det.adrenalineS() > 0.0f;
 				float walkSpeed = Math.clamp(living.walkAnimation.speed(partialTick), 0.0f, 1.0f);
 				if (walkSpeed > 0.02f) {
 					float cycles = living.walkAnimation.position(partialTick) / (float) (Math.PI * 2.0);
-					LimpCameraOffset raw = HumanoidRagdollSolver.computeLimpCameraOffset(det.limpMode(), cycles, pkSuppressed);
-					limp = new LimpCameraOffset(raw.eyeDyM() * walkSpeed, raw.pitchDeg() * walkSpeed, raw.rollDeg() * walkSpeed);
+					LimpCameraOffset r = HumanoidRagdollSolver.computeLimpCameraOffset(det.limpMode(), cycles, pkSuppressed);
+					rawLimp = new LimpCameraOffset(r.eyeDyM() * walkSpeed, r.pitchDeg() * walkSpeed, r.rollDeg() * walkSpeed);
 				}
 			}
+			float limpAlpha = dtS > 0.0f ? (1.0f - (float) Math.exp(-dtS / 0.065f)) : 1.0f;
+			sector0$smoothLimpDy += (rawLimp.eyeDyM() - sector0$smoothLimpDy) * limpAlpha;
+			sector0$smoothLimpPitch += (rawLimp.pitchDeg() - sector0$smoothLimpPitch) * limpAlpha;
+			sector0$smoothLimpRoll += (rawLimp.rollDeg() - sector0$smoothLimpRoll) * limpAlpha;
+			LimpCameraOffset limp = new LimpCameraOffset(sector0$smoothLimpDy, sector0$smoothLimpPitch, sector0$smoothLimpRoll);
+
+			float targetDownedRoll = downedNow ? -9.5f : 0.0f;
+			float downedAlpha = dtS > 0.0f ? (1.0f - (float) Math.exp(-dtS / 0.14f)) : 1.0f;
+			sector0$smoothDownedRoll += (targetDownedRoll - sector0$smoothDownedRoll) * downedAlpha;
 			float vomitPitch = HumanoidRagdollSolver.computeVomitPitchDeg(sector0$vomitElapsedS);
 			WeaponClientState ws = Sector0ClientMod.weaponClientState();
 			WeaponProceduralPhysics wPhys = ws.physics();
@@ -292,7 +313,7 @@ public abstract class CameraMixin {
 			float recoilYawDelta = wPhys.consumePendingApplyYawDeltaDeg();
 			if (Math.abs(recoilPitchDelta) > 1e-4f || Math.abs(recoilYawDelta) > 1e-4f) {
 				float nextXRot = WeaponProceduralPhysics.clampMinecraftXRotDeg(
-					this.entity.getXRot() - recoilPitchDelta, ws.getLocalStance()
+					this.entity.getXRot() - recoilPitchDelta, downedNow ? PlayerStance.PRONE : ws.getLocalStance()
 				);
 				this.entity.setXRot(nextXRot);
 				this.entity.xRotO = nextXRot;
@@ -300,7 +321,7 @@ public abstract class CameraMixin {
 				this.entity.yRotO += recoilYawDelta;
 			}
 			// Enforce prone camera pitch clamp [-30 deg down .. +55 deg up] -> MC xRot [-55 .. +30]
-			if (ws.getLocalStance() == PlayerStance.PRONE) {
+			if (ws.getLocalStance() == PlayerStance.PRONE || downedNow) {
 				float clampedX = WeaponProceduralPhysics.clampMinecraftXRotDeg(this.entity.getXRot(), PlayerStance.PRONE);
 				if (Math.abs(this.entity.getXRot() - clampedX) > 1e-3f) {
 					this.entity.setXRot(clampedX);
@@ -319,7 +340,7 @@ public abstract class CameraMixin {
 			}
 			float totalPitch = onFootShake.pitchDeg() + limp.pitchDeg() + vomitPitch + diveNodPitch + adsSwayPitch;
 			float totalYaw = onFootShake.yawDeg() + adsSwayYaw;
-			float totalRoll = onFootShake.rollDeg() + limp.rollDeg();
+			float totalRoll = onFootShake.rollDeg() + limp.rollDeg() + sector0$smoothDownedRoll;
 			if (!onFootShake.isZero() || Math.abs(totalPitch) > 1e-4f || Math.abs(totalYaw) > 1e-4f || Math.abs(totalRoll) > 1e-4f) {
 				float viewYaw = this.entity.getViewYRot(partialTick);
 				float viewPitch = this.entity.getViewXRot(partialTick);

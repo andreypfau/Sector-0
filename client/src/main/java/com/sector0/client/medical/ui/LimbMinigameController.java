@@ -11,9 +11,9 @@ import java.util.Objects;
 import java.util.function.Consumer;
 
 /**
- * Pure stateful tactile gesture & progress solver for all limb and torso medical minigames
- * (plaster peel/stick, bandage spiral wrap, torso tamponade, CAT tourniquet windlass + lock,
- * splint straps, IFAK heal/revive, and CMS forceps extraction + stapler).
+ * Pure stateful tactile gesture &amp; progress solver for all limb and torso medical minigames
+ * (plaster peel/stick, wound-anchored circular/cross-limb bandage wrapping, torso tamponade,
+ * CAT tourniquet windlass + lock, splint straps, IFAK heal/revive, and CMS extraction + stapler).
  */
 public final class LimbMinigameController {
 	public enum MinigameMode {
@@ -68,6 +68,11 @@ public final class LimbMinigameController {
 	private int lastSweepSign;
 	private double sweepAccumPx;
 	private double angleAccumRad;
+	private float visualWrapAngleRad;
+	private boolean hasWoundAnchor;
+	private double anchorX;
+	private double anchorY;
+	private double anchorRadiusPx = 42.0;
 	private boolean hadJerkSlip;
 	private String slipWarningText;
 	private float slipWarningTimerS;
@@ -145,10 +150,29 @@ public final class LimbMinigameController {
 		this.lastSweepSign = 0;
 		this.sweepAccumPx = 0.0;
 		this.angleAccumRad = 0.0;
+		this.visualWrapAngleRad = 0.0f;
 		this.hadJerkSlip = false;
 		this.slipWarningText = null;
 		this.slipWarningTimerS = 0.0f;
 		this.holdingPointer = false;
+	}
+
+	/**
+	 * Anchors wrapping gestures to the live projected screen position of the wound on the isolated limb
+	 * so players physically wrap around the wound instead of waving randomly anywhere on screen.
+	 */
+	public void setWoundAnchor(double x, double y, double limbRadiusPx) {
+		if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(limbRadiusPx)) {
+			return;
+		}
+		this.hasWoundAnchor = true;
+		this.anchorX = x;
+		this.anchorY = y;
+		this.anchorRadiusPx = Math.clamp(limbRadiusPx, 24.0, 140.0);
+	}
+
+	public void clearWoundAnchor() {
+		this.hasWoundAnchor = false;
 	}
 
 	public void syncServerProgress(int completedSteps, int requiredSteps) {
@@ -207,7 +231,6 @@ public final class LimbMinigameController {
 				emitNextStep(MedicalClientState.STEP_CMS_STAPLE, 0);
 			}
 		} else if (mode == MinigameMode.TOURNIQUET && completedSteps == requiredSteps - 1) {
-			// Final click snaps windlass retention clip
 			if (stepDwellS >= MIN_DWELL_WRAP_S) {
 				emitNextStep(MedicalClientState.STEP_TOURNIQUET_LOCK, 0);
 			}
@@ -226,26 +249,57 @@ public final class LimbMinigameController {
 		}
 		switch (mode) {
 			case BANDAGE_WRAP, SPLINT_STRAPS -> {
+				int stepKind = mode == MinigameMode.BANDAGE_WRAP
+					? MedicalClientState.STEP_BANDAGE_WRAP
+					: MedicalClientState.STEP_SPLINT_STRAP;
+				if (hasWoundAnchor) {
+					double dToWound = Math.hypot(currX - anchorX, currY - anchorY);
+					double maxWrapR = Math.max(92.0, anchorRadiusPx * 2.5);
+					if (dToWound > maxWrapR) {
+						return;
+					}
+					// Support both circular orbiting around the wound AND tight wrap strokes across the wound band!
+					double prevA = Math.atan2(prevY - anchorY, prevX - anchorX);
+					double currA = Math.atan2(currY - anchorY, currX - anchorX);
+					double dA = currA - prevA;
+					while (dA > Math.PI) dA -= Math.PI * 2.0;
+					while (dA < -Math.PI) dA += Math.PI * 2.0;
+
+					double angularContrib = Math.abs(dA) * Math.max(36.0, anchorRadiusPx * 0.85);
+					double crossContrib = Math.abs(currY - anchorY) <= Math.max(54.0, anchorRadiusPx * 1.45)
+						? Math.abs(dx) * 0.85
+						: 0.0;
+					double effectiveWrap = Math.max(angularContrib, crossContrib);
+					sweepAccumPx += effectiveWrap;
+					visualWrapAngleRad += (float) (Math.abs(dA) > 0.02 ? dA : (dx / Math.max(24.0, anchorRadiusPx)));
+					stepProgress01 = Math.min(1.0f, (float) (sweepAccumPx / 108.0));
+					if (stepProgress01 >= 0.90f && stepDwellS >= MIN_DWELL_WRAP_S) {
+						sweepAccumPx = 0.0;
+						emitNextStep(stepKind, 0);
+					}
+					return;
+				}
+				// Anchorless fallback (unit tests without screen projection)
 				int sign = dx >= 0.0 ? 1 : -1;
-				// Accumulate continuous drag travel across frames (60-144 Hz mice emit 3-15 px per event).
 				if (Math.abs(dx) >= 1.0) {
 					if (lastSweepSign != 0 && sign == lastSweepSign && sweepAccumPx < 18.0) {
 						sweepAccumPx += Math.abs(dx) * 0.45;
 					} else {
 						sweepAccumPx += Math.abs(dx);
 					}
+					visualWrapAngleRad += (float) (dx * 0.045);
 					stepProgress01 = Math.min(1.0f, (float) (sweepAccumPx / 95.0));
 					if (stepProgress01 >= 0.85f && stepDwellS >= MIN_DWELL_WRAP_S) {
 						lastSweepSign = sign;
 						sweepAccumPx = 0.0;
-						int kind = mode == MinigameMode.BANDAGE_WRAP
-							? MedicalClientState.STEP_BANDAGE_WRAP
-							: MedicalClientState.STEP_SPLINT_STRAP;
-						emitNextStep(kind, 0);
+						emitNextStep(stepKind, 0);
 					}
 				}
 			}
 			case TORSO_TAMPONADE -> {
+				if (hasWoundAnchor && Math.hypot(currX - anchorX, currY - anchorY) > Math.max(96.0, anchorRadiusPx * 2.5)) {
+					return;
+				}
 				stepProgress01 = Math.min(1.0f, stepProgress01 + (float) (dist / 130.0));
 				if (stepProgress01 >= 1.0f && stepDwellS >= MIN_DWELL_WRAP_S) {
 					emitNextStep(MedicalClientState.STEP_TAMPONADE_STEP, 0);
@@ -254,6 +308,7 @@ public final class LimbMinigameController {
 			case TOURNIQUET -> {
 				if (completedSteps < requiredSteps - 1) {
 					angleAccumRad += dist / 75.0;
+					visualWrapAngleRad += (float) (dist / 45.0);
 					stepProgress01 = Math.min(1.0f, (float) (angleAccumRad / Math.PI));
 					if (angleAccumRad >= Math.PI && stepDwellS >= MIN_DWELL_WRAP_S) {
 						angleAccumRad = 0.0;
@@ -271,7 +326,6 @@ public final class LimbMinigameController {
 						slipWarningTimerS = 1.6f;
 						return;
 					}
-					// Pulling gently outward (up or right) advances smooth extraction
 					double outward = Math.max(0.0, -dy) + Math.abs(dx) * 0.45;
 					stepProgress01 = Math.min(1.0f, stepProgress01 + (float) (outward / 140.0));
 					if (stepProgress01 >= 1.0f && stepDwellS >= MIN_DWELL_WRAP_S) {
@@ -374,6 +428,10 @@ public final class LimbMinigameController {
 		return zone;
 	}
 
+	public int woundId() {
+		return woundId;
+	}
+
 	public String itemId() {
 		return itemId;
 	}
@@ -388,6 +446,10 @@ public final class LimbMinigameController {
 
 	public float stepProgress01() {
 		return stepProgress01;
+	}
+
+	public float visualWrapAngleRad() {
+		return visualWrapAngleRad;
 	}
 
 	public float totalProgress01() {
@@ -416,17 +478,17 @@ public final class LimbMinigameController {
 			return "Нажимайте ЛКМ по ране — наложите скобы (" + completedSteps + "/" + requiredSteps + ")";
 		}
 		return switch (mode) {
-			case PLASTER -> "Удерживайте ЛКМ — отклейте и прижмите пластырь";
-			case BANDAGE_WRAP -> "Водите мышью влево-вправо поперёк конечности (" + completedSteps + "/" + requiredSteps + ")";
-			case TORSO_TAMPONADE -> "Водите мышью по ране для тампонады (" + completedSteps + "/" + requiredSteps + ")";
-			case TOURNIQUET -> completedSteps < requiredSteps - 1
-				? "Крутите вороток жгута движениями мыши (" + completedSteps + "/" + (requiredSteps - 1) + ")"
-				: "Нажмите ЛКМ чтобы защёлкнуть фиксатор жгута";
-			case SPLINT_STRAPS -> "Проведите ЛКМ поперёк конечности чтобы затянуть ремни (" + completedSteps + "/" + requiredSteps + ")";
-			case IFAK_HEAL -> "Удерживайте ЛКМ на зоне для лечения IFAK (" + completedSteps + "/" + requiredSteps + ")";
-			case IFAK_REVIVE -> "Удерживайте ЛКМ — стабилизация бойца IFAK (" + completedSteps + "/" + requiredSteps + ")";
-			case CMS_EXTRACT_ONLY, CMS_EXTRACT_AND_STAPLE -> "Тяните пинцетом плавно вверх (без резких рывков!)";
-			case CMS_STAPLE_ONLY -> "Нажимайте ЛКМ для наложения хирургических скоб";
+			case PLASTER -> "Удерживайте ЛКМ по ране — наклейте пластырь";
+			case BANDAGE_WRAP -> "Обматывайте бинт вокруг раны (" + completedSteps + "/" + requiredSteps + ")";
+			case TORSO_TAMPONADE -> "Прижимайте и тампонируйте рану (" + completedSteps + "/" + requiredSteps + ")";
+			case TOURNIQUET -> completedSteps == requiredSteps - 1
+				? "Нажмите ЛКМ — зафиксируйте вороток жгута"
+				: "Закручивайте вороток жгута (" + completedSteps + "/" + (requiredSteps - 1) + ")";
+			case SPLINT_STRAPS -> "Затяните ремни шины вокруг перелома (" + completedSteps + "/" + requiredSteps + ")";
+			case IFAK_HEAL -> "Удерживайте ЛКМ — перевязка и обработка (" + completedSteps + "/" + requiredSteps + ")";
+			case IFAK_REVIVE -> "Удерживайте ЛКМ — стабилизация бойца (" + completedSteps + "/" + requiredSteps + ")";
+			case CMS_EXTRACT_ONLY, CMS_EXTRACT_AND_STAPLE -> "Плавно тяните осколок пинцетом вверх/в сторону";
+			case CMS_STAPLE_ONLY -> "Нажимайте ЛКМ по ране — наложите скобы (" + completedSteps + "/" + requiredSteps + ")";
 		};
 	}
 }
