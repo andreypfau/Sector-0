@@ -262,6 +262,10 @@ impl AmmoDef {
     }
 }
 
+fn default_ads_eye_relief_z_m() -> f32 {
+    0.22
+}
+
 /// Modular attachment or magazine specification.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AttachmentDef {
@@ -271,6 +275,10 @@ pub struct AttachmentDef {
     pub mount_interface: String,
     pub magnification: f32,
     pub ads_fov_mult: f32,
+    #[serde(default)]
+    pub ocular_lens_radius_u: f32,
+    #[serde(default = "default_ads_eye_relief_z_m")]
+    pub ads_eye_relief_z_m: f32,
     pub has_backup_irons: bool,
     #[serde(default)]
     pub reticle_texture: Option<String>,
@@ -600,6 +608,13 @@ fn validate_attachment(att: &AttachmentDef) -> Result<(), WeaponError> {
     }
     require_pos_finite(att.magnification, "attachment.magnification")?;
     require_pos_finite(att.ads_fov_mult, "attachment.ads_fov_mult")?;
+    require_non_neg_finite(att.ocular_lens_radius_u, "attachment.ocular_lens_radius_u")?;
+    require_range_finite(
+        att.ads_eye_relief_z_m,
+        0.05,
+        0.60,
+        "attachment.ads_eye_relief_z_m",
+    )?;
     if !att.delta_length_m.is_finite() {
         return Err(WeaponError::Validation(format!(
             "attachment `{}` has non-finite delta_length_m",

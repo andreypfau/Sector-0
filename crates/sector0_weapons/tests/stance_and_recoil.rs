@@ -331,3 +331,39 @@ fn crouching_and_prone_crawling_behave_per_spec() {
     ctrl.step(0.15, 0.0);
     assert!(ctrl.can_fire());
 }
+
+#[test]
+fn catalog_optics_expose_non_fullscreen_zoom_and_ocular_metadata() {
+    let raw = include_str!("../../../assets/weapons/weapons_catalog.json");
+    let cat = sector0_weapons::WeaponCatalog::load_from_json(raw).expect("valid catalog");
+
+    let kashtan = cat.attachment("optic_1p78_kashtan").expect("1p78");
+    assert!((kashtan.ads_fov_mult - 0.42).abs() < 1e-4);
+    assert!((kashtan.ocular_lens_radius_u - 0.72).abs() < 1e-4);
+    assert!((kashtan.ads_eye_relief_z_m - 0.145).abs() < 1e-4);
+
+    let acog = cat.attachment("optic_acog_ta31").expect("acog");
+    assert!((acog.ads_fov_mult - 0.30).abs() < 1e-4);
+    assert!((acog.ocular_lens_radius_u - 0.68).abs() < 1e-4);
+    assert!((acog.ads_eye_relief_z_m - 0.140).abs() < 1e-4);
+
+    let valday = cat.attachment("optic_1p87").expect("1p87");
+    assert!((valday.ads_fov_mult - 0.85).abs() < 1e-4);
+    assert!((valday.ocular_lens_radius_u - 0.52).abs() < 1e-4);
+    assert!((valday.ads_eye_relief_z_m - 0.215).abs() < 1e-4);
+
+    let eotech = cat.attachment("optic_eotech_exps3").expect("eotech");
+    assert!((eotech.ads_fov_mult - 0.85).abs() < 1e-4);
+    assert!((eotech.ocular_lens_radius_u - 0.58).abs() < 1e-4);
+    assert!((eotech.ads_eye_relief_z_m - 0.215).abs() < 1e-4);
+}
+
+#[test]
+fn negative_ocular_lens_radius_and_invalid_eye_relief_fail_validation() {
+    let raw = include_str!("../../../assets/weapons/weapons_catalog.json");
+    let neg_radius = raw.replace("\"ocular_lens_radius_u\": 0.72", "\"ocular_lens_radius_u\": -0.5");
+    assert!(sector0_weapons::WeaponCatalog::load_from_json(&neg_radius).is_err());
+
+    let bad_relief = raw.replace("\"ads_eye_relief_z_m\": 0.145", "\"ads_eye_relief_z_m\": 0.01");
+    assert!(sector0_weapons::WeaponCatalog::load_from_json(&bad_relief).is_err());
+}

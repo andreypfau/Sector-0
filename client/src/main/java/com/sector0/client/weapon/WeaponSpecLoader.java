@@ -362,6 +362,8 @@ public final class WeaponSpecLoader {
 		}
 	}
 
+	public static final float DEFAULT_ADS_EYE_RELIEF_Z_M = 0.22f;
+
 	public record AttachmentDef(
 		String id,
 		String displayName,
@@ -369,6 +371,8 @@ public final class WeaponSpecLoader {
 		String mountInterface,
 		float magnification,
 		float adsFovMult,
+		float ocularLensRadiusU,
+		float adsEyeReliefZM,
 		boolean hasBackupIrons,
 		String reticleTexture,
 		float deltaLengthM,
@@ -394,6 +398,12 @@ public final class WeaponSpecLoader {
 			id = Objects.requireNonNull(id, "id");
 			displayName = Objects.requireNonNull(displayName, "displayName");
 			slot = Objects.requireNonNull(slot, "slot");
+			ocularLensRadiusU = (Float.isFinite(ocularLensRadiusU) && ocularLensRadiusU >= 0.0f)
+				? ocularLensRadiusU
+				: 0.0f;
+			adsEyeReliefZM = Float.isFinite(adsEyeReliefZM)
+				? Math.clamp(adsEyeReliefZM, 0.05f, 0.60f)
+				: DEFAULT_ADS_EYE_RELIEF_Z_M;
 			tacticalModes = List.copyOf(tacticalModes);
 			laserVisRgb = laserVisRgb == null ? null : laserVisRgb.clone();
 		}
@@ -837,6 +847,8 @@ public final class WeaponSpecLoader {
 			optString(o, "mount_interface", ""),
 			optFloat(o, "magnification", 1.0f),
 			optFloat(o, "ads_fov_mult", 1.0f),
+			Math.max(0.0f, optFloat(o, "ocular_lens_radius_u", 0.0f)),
+			Math.clamp(optFloat(o, "ads_eye_relief_z_m", DEFAULT_ADS_EYE_RELIEF_Z_M), 0.05f, 0.60f),
 			optBool(o, "has_backup_irons", false),
 			optNullableString(o, "reticle_texture"),
 			optFloat(o, "delta_length_m", 0.0f),
