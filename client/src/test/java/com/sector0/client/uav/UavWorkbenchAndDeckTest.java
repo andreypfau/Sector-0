@@ -6,12 +6,14 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.model.OrdnanceAssetRegistry;
 import com.sector0.client.protocol.Sector0Messages.ClientMessage;
 import com.sector0.client.protocol.Sector0Messages.UavEquipmentAction;
 import com.sector0.client.protocol.Sector0Messages.UavLaunchOrder;
 import com.sector0.client.protocol.Sector0Messages.UavLauncherInteract;
 import com.sector0.client.protocol.Sector0Messages.UavLauncherState;
+import com.sector0.client.protocol.Sector0Messages.UavSpawn;
 import com.sector0.client.radio.EquipmentAssetRegistry;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.UavLauncherClientState;
@@ -358,6 +360,29 @@ final class UavWorkbenchAndDeckTest {
 		assertEquals(42, reloadMsg.launcherId());
 		assertEquals(2, reloadMsg.action());
 
+		// Empty launcher at reserveDrones == 0 (team supply zone) must still allow RELOAD!
+		worldState.apply(new UavLauncherState(
+			88, 1, UavAssetRegistry.ID_SHAHED_LAUNCHER_RAIL,
+			new double[] {10.0, 64.0, 20.0}, 0.0f,
+			UavLauncherClientState.STATE_EMPTY, 0.0f, 0
+		), 2_500L, 2_500_000_000L);
+		LauncherDeckController supplyDeck = new LauncherDeckController(
+			88, worldState, sent::add, id -> {}, () -> {}, () -> false
+		);
+		assertTrue(supplyDeck.canReload(), "supply-zone reload must be enabled when STATE_EMPTY and reserveDrones == 0");
+		sent.clear();
+		supplyDeck.requestReload();
+		UavLauncherInteract supplyReload = (UavLauncherInteract) sent.getLast();
+		assertEquals(88, supplyReload.launcherId());
+		assertEquals(2, supplyReload.action());
+
+		worldState.apply(new UavLauncherState(
+			88, 1, UavAssetRegistry.ID_SHAHED_LAUNCHER_RAIL,
+			new double[] {10.0, 64.0, 20.0}, 0.0f,
+			UavLauncherClientState.STATE_RELOADING, 0.4f, 0
+		), 2_700L, 2_700_000_000L);
+		assertFalse(supplyDeck.canReload(), "reload must stay disabled while launcher is already reloading");
+
 		// Also verify lancet_3_catapult deck (180 m default range, 80-160 m alt).
 		worldState.apply(new UavLauncherState(
 			77, 1, UavAssetRegistry.ID_LANCET_3_CATAPULT,
@@ -375,6 +400,233 @@ final class UavWorkbenchAndDeckTest {
 		assertEquals(UavAssetRegistry.ID_LANCET_3, lancetOrder.uavSpecId());
 		assertEquals(0.0, lancetOrder.targetPos()[0], 1e-2);
 		assertEquals(-180.0, lancetOrder.targetPos()[2], 1e-2);
+	}
+
+	@Test
+	void rmbOnDroneFrameOrEmptySlotDoesNotCloseWhileBackdropRmbCloses() {
+		WorkbenchController ctrl = new WorkbenchController(
+			UavAssetRegistry.ID_FPV_QUAD_10,
+			UavAssetRegistry.shared(),
+			OrdnanceAssetRegistry.shared(),
+			(id, def) -> 0,
+			() -> false,
+			msg -> {},
+			null,
+			() -> {}
+		);
+		ctrl.resize(640, 360);
+		for (int i = 0; i < 20; i++) {
+			ctrl.step(0.02f, 320.0, 180.0);
+		}
+		ctrl.setRotation(-24.0f, 0.0f);
+
+		UavAssets fpvAssets = UavAssetRegistry.shared().get(UavAssetRegistry.ID_FPV_QUAD_10);
+		float[] bounds = UavWorkbenchPipRenderer.projectDroneBounds(
+			fpvAssets.geo(), ctrl.buildPose(), 0, 0, 640, 360
+		);
+		assertNotNull(bounds);
+		double hullCenterX = (bounds[0] + bounds[2]) * 0.5;
+		double hullCenterY = (bounds[1] + bounds[3]) * 0.5;
+
+		// RMB on empty upright battery slot or drone hull center must NOT close the workbench.
+		ProjectedSlotHit batHit = ctrl.projectSlotHit(SlotId.BATTERY);
+		assertNotNull(batHit);
+		assertTrue(ctrl.onMouseClicked(1, batHit.centerX(), batHit.centerY(), false));
+		assertFalse(ctrl.isClosing(), "RMB on empty accessible slot must not close workbench");
+		assertTrue(ctrl.onMouseClicked(1, hullCenterX, hullCenterY, false));
+		assertFalse(ctrl.isClosing(), "RMB on drone hull frame must not close workbench");
+
+		// Flip upside down -> RMB on empty payload_mount slot also must NOT close.
+		ctrl.setRotation(-24.0f, 180.0f);
+		ProjectedSlotHit payloadHit = ctrl.projectSlotHit(SlotId.PAYLOAD_MOUNT);
+		assertNotNull(payloadHit);
+		assertTrue(ctrl.onMouseClicked(1, payloadHit.centerX(), payloadHit.centerY(), false));
+		assertFalse(ctrl.isClosing(), "RMB on flipped empty payload_mount must not close workbench");
+
+		// RMB on empty far-left backdrop strictly outside drone bounds & tray MUST close.
+		assertTrue(hullCenterX > 60.0 && bounds[0] > 24.0);
+		assertTrue(ctrl.onMouseClicked(1, 8.0, 8.0, false));
+		assertTrue(ctrl.isClosing(), "RMB on empty backdrop outside drone bounds and tray must close workbench");
+	}
+
+	@Test
+	void pumaBatteryInitVogMountUpgradeAndFullInventoryUnmountSyncSafely() {
+		Sector0ClientMod.clearLocalPreppedDroneConfig();
+		try {
+			// 1. Fresh rq20_puma initializes with batteryInstalled = true without touching inventory.
+			WorkbenchController freshPuma = new WorkbenchController(
+				UavAssetRegistry.ID_RQ20_PUMA,
+				UavAssetRegistry.shared(),
+				OrdnanceAssetRegistry.shared(),
+				(id, def) -> 0,
+				() -> false,
+				() -> true,
+				msg -> {},
+				Sector0ClientMod::setLocalPreppedDroneConfig,
+				() -> {}
+			);
+			freshPuma.applyInitialLocalState(
+				Sector0ClientMod.localPreppedDroneId(),
+				Sector0ClientMod.localPreppedBatteryInstalled(),
+				Sector0ClientMod.localPreppedPayloadId(),
+				Sector0ClientMod.localPreppedPayloadCount(),
+				Sector0ClientMod.localPreppedFiberSpool(),
+				Sector0ClientMod.isLocalPumaDepletedOfBattery()
+			);
+			assertTrue(freshPuma.batteryInstalled(), "fresh rq20_puma must initialize with batteryInstalled = true");
+
+			// Depleted rq20_puma initializes with batteryInstalled = false.
+			Sector0ClientMod.setLocalPreppedDroneConfig(UavAssetRegistry.ID_RQ20_PUMA, false);
+			assertTrue(Sector0ClientMod.isLocalPumaDepletedOfBattery());
+			WorkbenchController depletedPuma = new WorkbenchController(
+				UavAssetRegistry.ID_RQ20_PUMA,
+				UavAssetRegistry.shared(),
+				OrdnanceAssetRegistry.shared(),
+				(id, def) -> 1,
+				() -> false,
+				() -> true,
+				msg -> {},
+				Sector0ClientMod::setLocalPreppedDroneConfig,
+				() -> {}
+			);
+			depletedPuma.applyInitialLocalState(
+				Sector0ClientMod.localPreppedDroneId(),
+				Sector0ClientMod.localPreppedBatteryInstalled(),
+				Sector0ClientMod.localPreppedPayloadId(),
+				Sector0ClientMod.localPreppedPayloadCount(),
+				Sector0ClientMod.localPreppedFiberSpool(),
+				Sector0ClientMod.isLocalPumaDepletedOfBattery()
+			);
+			assertFalse(depletedPuma.batteryInstalled(), "depleted rq20_puma must keep batteryInstalled = false");
+
+			// 2. vog_17_drop 1 -> 2 mount upgrade and exact 1 vs 2 loadout restore.
+			Sector0ClientMod.clearLocalPreppedDroneConfig();
+			Map<String, Integer> inv = new HashMap<>(Map.of(
+				EquipmentAssetRegistry.ID_UAV_BATTERY, 1,
+				OrdnanceAssetRegistry.ID_VOG_17_DROP, 1
+			));
+			List<ClientMessage> sent = new ArrayList<>();
+			WorkbenchController mavic = new WorkbenchController(
+				UavAssetRegistry.ID_MAVIC_3T,
+				UavAssetRegistry.shared(),
+				OrdnanceAssetRegistry.shared(),
+				inv::getOrDefault,
+				() -> false,
+				() -> true,
+				sent::add,
+				Sector0ClientMod::setLocalPreppedDroneConfig,
+				() -> {}
+			);
+			mavic.resize(640, 360);
+			for (int i = 0; i < 20; i++) {
+				mavic.step(0.02f, 320.0, 180.0);
+			}
+			mavic.setRotation(0.0f, 180.0f);
+			ProjectedSlotHit dropHit = mavic.projectSlotHit(SlotId.DROP_MOUNT);
+			assertNotNull(dropHit);
+			TraySlotEntry vogCard = findCard(mavic, OrdnanceAssetRegistry.ID_VOG_17_DROP);
+
+			// First drag with 1 VOG-17 in inventory -> mounts count 1.
+			mavic.onMouseClicked(1, vogCard.cardX() + 10.0, vogCard.cardY() + 10.0, false);
+			mavic.step(0.25f, dropHit.centerX(), dropHit.centerY());
+			mavic.onMouseReleased(1, dropHit.centerX(), dropHit.centerY());
+			assertEquals(OrdnanceAssetRegistry.ID_VOG_17_DROP, mavic.payloadId());
+			assertEquals(1, mavic.mountedPayloadCount());
+			assertEquals(1, Sector0ClientMod.localPreppedPayloadCount());
+			assertEquals(1, sent.size());
+
+			// Pick up a second VOG-17 -> drag onto drop_mount upgrades 1 -> 2 and emits ConfigureDroneLoadout.
+			inv.put(OrdnanceAssetRegistry.ID_VOG_17_DROP, 1);
+			mavic.onMouseClicked(1, vogCard.cardX() + 10.0, vogCard.cardY() + 10.0, false);
+			mavic.step(0.25f, dropHit.centerX(), dropHit.centerY());
+			mavic.onMouseReleased(1, dropHit.centerX(), dropHit.centerY());
+			assertEquals(2, mavic.mountedPayloadCount(), "second VOG-17 drag must upgrade 1 -> 2");
+			assertEquals(2, Sector0ClientMod.localPreppedPayloadCount());
+			assertEquals(2, sent.size());
+			UavEquipmentAction upgradeMsg = (UavEquipmentAction) sent.getLast();
+			assertEquals(5, upgradeMsg.action());
+			assertEquals(OrdnanceAssetRegistry.ID_VOG_17_DROP, upgradeMsg.payloadId());
+
+			// Exact count restore preserves 1 vs 2 cleanly.
+			WorkbenchController restoredOne = new WorkbenchController(
+				UavAssetRegistry.ID_MAVIC_3T, UavAssetRegistry.shared(), OrdnanceAssetRegistry.shared(),
+				(id, def) -> 0, () -> false, msg -> {}, null, () -> {}
+			);
+			restoredOne.restoreLocalLoadout(true, OrdnanceAssetRegistry.ID_VOG_17_DROP, 1, false);
+			assertEquals(1, restoredOne.mountedPayloadCount());
+
+			WorkbenchController restoredTwo = new WorkbenchController(
+				UavAssetRegistry.ID_MAVIC_3T, UavAssetRegistry.shared(), OrdnanceAssetRegistry.shared(),
+				(id, def) -> 0, () -> false, msg -> {}, null, () -> {}
+			);
+			restoredTwo.restoreLocalLoadout(true, OrdnanceAssetRegistry.ID_VOG_17_DROP, 2, false);
+			assertEquals(2, restoredTwo.mountedPayloadCount());
+
+			// 3. Full inventory blocks local unmount so client does not desync when server refuses refund.
+			boolean[] freeSlot = {false};
+			List<ClientMessage> guardSent = new ArrayList<>();
+			WorkbenchController fullInvCtrl = new WorkbenchController(
+				UavAssetRegistry.ID_FPV_QUAD_10,
+				UavAssetRegistry.shared(),
+				OrdnanceAssetRegistry.shared(),
+				(id, def) -> 0,
+				() -> false,
+				() -> freeSlot[0],
+				guardSent::add,
+				null,
+				() -> {}
+			);
+			fullInvCtrl.resize(640, 360);
+			fullInvCtrl.step(0.4f, 320.0, 180.0);
+			fullInvCtrl.setRotation(-24.0f, 0.0f);
+			fullInvCtrl.restoreLocalLoadout(true, OrdnanceAssetRegistry.ID_PG7VL_WARHEAD, 1, true);
+			ProjectedSlotHit fpvBatHit = fullInvCtrl.projectSlotHit(SlotId.BATTERY);
+			assertNotNull(fpvBatHit);
+
+			assertTrue(fullInvCtrl.onMouseClicked(1, fpvBatHit.centerX(), fpvBatHit.centerY(), false));
+			assertTrue(fullInvCtrl.batteryInstalled(), "RMB unmount with full inventory must stay installed");
+			assertFalse(fullInvCtrl.isDraggingModule());
+			assertFalse(fullInvCtrl.unmountSlot(SlotId.BATTERY));
+			assertTrue(guardSent.isEmpty(), "blocked full-inventory unmount must emit zero packets");
+
+			freeSlot[0] = true;
+			assertTrue(fullInvCtrl.unmountSlot(SlotId.BATTERY));
+			assertFalse(fullInvCtrl.batteryInstalled());
+			assertEquals(1, guardSent.size());
+
+			// 4. localPreppedDroneConfig stays intact across UavSpawn for other owner/spec, and clears only on local matching UavSpawn.
+			Sector0ClientMod.setLocalPreppedDroneConfig(
+				UavAssetRegistry.ID_FPV_QUAD_10, true, OrdnanceAssetRegistry.ID_PG7VL_WARHEAD, 1, true
+			);
+			ClientWorldState ws = new ClientWorldState();
+			ws.setLocalPlayerEntityId(55);
+			double[] p = {10.0, 65.0, 10.0};
+			float[] v = {0.0f, 0.0f, 0.0f};
+
+			Sector0ClientMod.onServerMessageUav(new UavSpawn(
+				101, 0, 99, 1, UavAssetRegistry.ID_FPV_QUAD_10, OrdnanceAssetRegistry.ID_PG7VL_WARHEAD,
+				0, p, v, 0.0f, 0.0f, 0.0f, 0, 0.0f, List.of(), p
+			), ws);
+			assertTrue(Sector0ClientMod.isLocalDronePrepped(UavAssetRegistry.ID_FPV_QUAD_10),
+				"other player's UavSpawn must NOT clear localPreppedDroneConfig");
+
+			Sector0ClientMod.onServerMessageUav(new UavSpawn(
+				102, 5, 55, 1, UavAssetRegistry.ID_SHAHED_136, "",
+				0, p, v, 0.0f, 0.0f, 0.0f, 0, 0.0f, List.of(), p
+			), ws);
+			assertTrue(Sector0ClientMod.isLocalDronePrepped(UavAssetRegistry.ID_FPV_QUAD_10),
+				"launcher UavSpawn must NOT clear localPreppedDroneConfig");
+
+			Sector0ClientMod.onServerMessageUav(new UavSpawn(
+				103, 0, 55, 1, UavAssetRegistry.ID_FPV_QUAD_10, OrdnanceAssetRegistry.ID_PG7VL_WARHEAD,
+				0, p, v, 0.0f, 0.0f, 0.0f, 0, 0.0f, List.of(), p
+			), ws);
+			assertFalse(Sector0ClientMod.isLocalDronePrepped(UavAssetRegistry.ID_FPV_QUAD_10),
+				"matching local player quad UavSpawn must clear localPreppedDroneConfig");
+			assertNull(Sector0ClientMod.localPreppedDroneId());
+		} finally {
+			Sector0ClientMod.clearLocalPreppedDroneConfig();
+		}
 	}
 
 	private static TraySlotEntry findCard(WorkbenchController ctrl, String itemId) {

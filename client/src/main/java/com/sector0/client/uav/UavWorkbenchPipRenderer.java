@@ -179,7 +179,18 @@ public final class UavWorkbenchPipRenderer extends PictureInPictureRenderer<UavW
 		}
 	}
 
-	private record ModelMetrics(float centerX, float centerY, float centerZ, float boundDiameterM) {
+	private record ModelMetrics(
+		float centerX,
+		float centerY,
+		float centerZ,
+		float aabbMinX,
+		float aabbMaxX,
+		float aabbMinY,
+		float aabbMaxY,
+		float aabbMinZ,
+		float aabbMaxZ,
+		float boundDiameterM
+	) {
 		float boundRadiusM() {
 			return boundDiameterM * 0.5f;
 		}
@@ -525,6 +536,66 @@ public final class UavWorkbenchPipRenderer extends PictureInPictureRenderer<UavW
 		return List.copyOf(out);
 	}
 
+	/**
+	 * Projects the posed 3D drone AABB corners and compatible slot bounds into GUI screen coordinates
+	 * {@code [minX, minY, maxX, maxY]} with a small hover margin so RMB clicks on the frame or empty slots
+	 * do not close the workbench.
+	 */
+	public static float[] projectDroneBounds(
+		GeoModel geo,
+		UavPose pose,
+		int viewportX0,
+		int viewportY0,
+		int viewportW,
+		int viewportH
+	) {
+		if (geo == null || pose == null) {
+			return null;
+		}
+		float uPerM = UavAssetRegistry.UAV_UNITS_PER_METER;
+		ModelMetrics metrics = computeModelMetrics(pose.droneId(), geo, uPerM);
+		float basePipScale = computePipScale(geo, viewportW, viewportH);
+		Matrix4f sceneMat = buildSceneMatrix(pose, metrics, basePipScale, viewportW, viewportH);
+		float cxScreen = viewportX0 + viewportW * 0.5f;
+		float cyScreen = viewportY0 + viewportH * 0.5f;
+
+		float[] xs = {metrics.aabbMinX(), metrics.aabbMaxX()};
+		float[] ys = {metrics.aabbMinY(), metrics.aabbMaxY()};
+		float[] zs = {metrics.aabbMinZ(), metrics.aabbMaxZ()};
+
+		float minSx = Float.POSITIVE_INFINITY;
+		float minSy = Float.POSITIVE_INFINITY;
+		float maxSx = Float.NEGATIVE_INFINITY;
+		float maxSy = Float.NEGATIVE_INFINITY;
+		Vector3f tmp = new Vector3f();
+		for (float x : xs) {
+			for (float y : ys) {
+				for (float z : zs) {
+					tmp.set(x, y, z).mulPosition(sceneMat);
+					float sx = cxScreen + basePipScale * tmp.x;
+					float sy = cyScreen + basePipScale * tmp.y;
+					minSx = Math.min(minSx, sx);
+					minSy = Math.min(minSy, sy);
+					maxSx = Math.max(maxSx, sx);
+					maxSy = Math.max(maxSy, sy);
+				}
+			}
+		}
+
+		for (ProjectedSlotHit hit : projectSlotHits(geo, pose, viewportX0, viewportY0, viewportW, viewportH)) {
+			minSx = Math.min(minSx, hit.centerX() - hit.radiusPx());
+			minSy = Math.min(minSy, hit.centerY() - hit.radiusPx());
+			maxSx = Math.max(maxSx, hit.centerX() + hit.radiusPx());
+			maxSy = Math.max(maxSy, hit.centerY() + hit.radiusPx());
+		}
+
+		if (!Float.isFinite(minSx)) {
+			return null;
+		}
+		float marginPx = 12.0f;
+		return new float[] {minSx - marginPx, minSy - marginPx, maxSx + marginPx, maxSy + marginPx};
+	}
+
 	// ---- Private Geometry, Lighting & Slot Anchor Helpers ----
 
 	private record SlotAnchor(Vector3f posM, Vector3f normal, float radiusM, float halfW, float halfL) {
@@ -552,7 +623,7 @@ public final class UavWorkbenchPipRenderer extends PictureInPictureRenderer<UavW
 					return new SlotAnchor(p, new Vector3f(0.0f, 1.0f, 0.0f), 0.14f, 0.08f, 0.11f);
 				}
 				if (UavAssetRegistry.ID_RQ20_PUMA.equals(droneId)) {
-					Vector3f p = new Vector3f(0.0f, 3.85f, -1.5f);
+					Vector3f p = new Vector3f(0.0f, 1.95f, -1.5f);
 					transformGeoOrBody(boneMats.get("fuselage"), uPerM, p);
 					return new SlotAnchor(p, new Vector3f(0.0f, 1.0f, 0.0f), 0.20f, 0.09f, 0.14f);
 				}
@@ -652,7 +723,9 @@ public final class UavWorkbenchPipRenderer extends PictureInPictureRenderer<UavW
 				poseStack.pushPose();
 				poseStack.translate(offsetX, hangShiftY - slideGapM, 0.0f);
 				poseStack.scale(DROP_ATTACHED_SCALE, DROP_ATTACHED_SCALE, DROP_ATTACHED_SCALE);
-				submitShadedOrdnance(poseStack, collector, lightingNormalMat, ord, 0xFFFFFFFF);
+				submitShadedOrdnance(
+					poseStack, collector, lightingNormalMat, ord, 0xFFFFFFFF, UavWorldRenderer.GRENADE_LIVE_HIDDEN_BONES
+				);
 				poseStack.popPose();
 			}
 			poseStack.popPose();
@@ -913,10 +986,22 @@ public final class UavWorkbenchPipRenderer extends PictureInPictureRenderer<UavW
 		OrdnanceAssets ord,
 		int tintArgb
 	) {
+		submitShadedOrdnance(poseStack, collector, lightingNormalMat, ord, tintArgb, Set.of());
+	}
+
+	private static void submitShadedOrdnance(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		Matrix3f lightingNormalMat,
+		OrdnanceAssets ord,
+		int tintArgb,
+		Set<String> hiddenBones
+	) {
 		float uPerM = ord.meta().unitsPerMeter();
 		Map<String, Matrix4f> ordBones = EquipmentWorldRenderer.resolveEquipmentBones(ord.geo(), uPerM, Map.of());
+		Set<String> hidden = hiddenBones != null ? hiddenBones : Set.of();
 		collector.order(0).submitCustomGeometry(poseStack, workbenchSolidType(ord.textureId()), (p, vc) ->
-			emitGeoBody(p, vc, ord.geo(), ordBones, Set.of(), uPerM, lightingNormalMat, tintArgb, null)
+			emitGeoBody(p, vc, ord.geo(), ordBones, hidden, uPerM, lightingNormalMat, tintArgb, null)
 		);
 	}
 
@@ -1148,7 +1233,37 @@ public final class UavWorkbenchPipRenderer extends PictureInPictureRenderer<UavW
 			}
 		}
 		if (!Float.isFinite(minX)) {
-			return new ModelMetrics(0.0f, 0.1f, 0.0f, 1.0f);
+			return new ModelMetrics(0.0f, 0.1f, 0.0f, -0.2f, 0.2f, -0.1f, 0.2f, -0.2f, 0.2f, 1.0f);
+		}
+		Map<String, Matrix4f> boneMats = EquipmentWorldRenderer.resolveEquipmentBones(geo, unitsPerMeter, Map.of());
+		float aMinX = Float.POSITIVE_INFINITY, aMaxX = Float.NEGATIVE_INFINITY;
+		float aMinY = Float.POSITIVE_INFINITY, aMaxY = Float.NEGATIVE_INFINITY;
+		float aMinZ = Float.POSITIVE_INFINITY, aMaxZ = Float.NEGATIVE_INFINITY;
+		Vector3f posed = new Vector3f();
+		for (GeoBone bone : geo.bones()) {
+			Matrix4f bm = boneMats.get(bone.name());
+			if (bm == null || bone.quads().isEmpty()) {
+				continue;
+			}
+			for (BakedQuad q : bone.quads()) {
+				for (BakedVertex v : q.vertices()) {
+					bm.transformPosition(posed.set(v.x(), v.y(), v.z()));
+					aMinX = Math.min(aMinX, posed.x);
+					aMaxX = Math.max(aMaxX, posed.x);
+					aMinY = Math.min(aMinY, posed.y);
+					aMaxY = Math.max(aMaxY, posed.y);
+					aMinZ = Math.min(aMinZ, posed.z);
+					aMaxZ = Math.max(aMaxZ, posed.z);
+				}
+			}
+		}
+		if (!Float.isFinite(aMinX)) {
+			aMinX = minX;
+			aMaxX = maxX;
+			aMinY = minY;
+			aMaxY = maxY;
+			aMinZ = minZ;
+			aMaxZ = maxZ;
 		}
 		float dx = maxX - minX;
 		float dy = maxY - minY;
@@ -1157,6 +1272,7 @@ public final class UavWorkbenchPipRenderer extends PictureInPictureRenderer<UavW
 			(minX + maxX) * 0.5f,
 			(minY + maxY) * 0.5f,
 			(minZ + maxZ) * 0.5f,
+			aMinX, aMaxX, aMinY, aMaxY, aMinZ, aMaxZ,
 			Math.max(0.25f, (float) Math.sqrt(dx * dx + dy * dy + dz * dz))
 		);
 	}

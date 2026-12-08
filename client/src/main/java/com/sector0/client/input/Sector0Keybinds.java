@@ -334,6 +334,16 @@ public final class Sector0Keybinds {
 		Sector0ClientMod.setLocalPreppedDroneConfig(droneId, batteryInstalled, payloadId, fiberSpool);
 	}
 
+	public static void setLocalPreppedDroneConfig(
+		String droneId,
+		boolean batteryInstalled,
+		String payloadId,
+		int payloadCount,
+		boolean fiberSpool
+	) {
+		Sector0ClientMod.setLocalPreppedDroneConfig(droneId, batteryInstalled, payloadId, payloadCount, fiberSpool);
+	}
+
 	public static void syncExternalPttState(boolean wantPtt) {
 		RadioClientState radioState = Sector0ClientMod.radioClientState();
 		Minecraft mc = Minecraft.getInstance();
@@ -1795,7 +1805,6 @@ public final class Sector0Keybinds {
 					Sector0ClientMod.openUavWorkbenchScreen(EquipmentAssetRegistry.ID_RQ20_PUMA);
 				} else {
 					Sector0Network.send(new UavEquipmentAction(2, 0, eyeArr, lookArr, EquipmentAssetRegistry.ID_RQ20_PUMA, true, "", false));
-					Sector0ClientMod.clearLocalPreppedDroneConfig();
 				}
 				return true;
 			}
@@ -1807,7 +1816,6 @@ public final class Sector0Keybinds {
 						3, 0, eyeArr, lookArr, heldItemId, true,
 						Sector0ClientMod.localPreppedPayloadId(), Sector0ClientMod.localPreppedFiberSpool()
 					));
-					Sector0ClientMod.clearLocalPreppedDroneConfig();
 				}
 				return true;
 			}
@@ -1825,7 +1833,6 @@ public final class Sector0Keybinds {
 						3, 0, eyeArr, lookArr, droneSpec, true,
 						Sector0ClientMod.localPreppedPayloadId(), Sector0ClientMod.localPreppedFiberSpool()
 					));
-					Sector0ClientMod.clearLocalPreppedDroneConfig();
 					return true;
 				}
 				if (player.isCreative() || hasItemInInventory(player, droneSpec)) {

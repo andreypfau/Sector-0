@@ -220,7 +220,7 @@ public final class UavLauncherControlScreen extends Screen {
 
 		public boolean canReload() {
 			UavLauncherClientState l = resolveLauncher();
-			return l != null && l.state() == UavLauncherClientState.STATE_EMPTY && l.reserveDrones() > 0;
+			return l != null && l.state() == UavLauncherClientState.STATE_EMPTY;
 		}
 
 		public void requestReload() {

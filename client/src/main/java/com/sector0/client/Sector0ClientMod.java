@@ -21,6 +21,7 @@ import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
 import com.sector0.client.protocol.Sector0Messages.RadioUdpSession;
 import com.sector0.client.protocol.Sector0Messages.ServerMessage;
 import com.sector0.client.protocol.Sector0Messages.TurretDetach;
+import com.sector0.client.protocol.Sector0Messages.UavSpawn;
 import com.sector0.client.protocol.Sector0Messages.VehicleCue;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.qa.QaBridgeServer;
@@ -136,6 +137,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	private static String localPreppedDroneId;
 	private static boolean localPreppedBatteryInstalled;
 	private static String localPreppedPayloadId = "";
+	private static int localPreppedPayloadCount;
 	private static boolean localPreppedFiberSpool;
 
 	private static int lastTrackedBumpVehicleId = Integer.MIN_VALUE;
@@ -299,7 +301,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	}
 
 	public static void setLocalPreppedDroneConfig(String droneId, boolean batteryInstalled) {
-		setLocalPreppedDroneConfig(droneId, batteryInstalled, "", false);
+		setLocalPreppedDroneConfig(droneId, batteryInstalled, "", 0, false);
 	}
 
 	public static void setLocalPreppedDroneConfig(
@@ -308,9 +310,21 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		String payloadId,
 		boolean fiberSpool
 	) {
+		int count = (payloadId != null && !payloadId.isEmpty()) ? 1 : 0;
+		setLocalPreppedDroneConfig(droneId, batteryInstalled, payloadId, count, fiberSpool);
+	}
+
+	public static void setLocalPreppedDroneConfig(
+		String droneId,
+		boolean batteryInstalled,
+		String payloadId,
+		int payloadCount,
+		boolean fiberSpool
+	) {
 		localPreppedDroneId = droneId;
 		localPreppedBatteryInstalled = batteryInstalled;
 		localPreppedPayloadId = payloadId != null ? payloadId : "";
+		localPreppedPayloadCount = localPreppedPayloadId.isEmpty() ? 0 : Math.clamp(payloadCount, 1, 2);
 		localPreppedFiberSpool = fiberSpool;
 	}
 
@@ -318,6 +332,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		localPreppedDroneId = null;
 		localPreppedBatteryInstalled = false;
 		localPreppedPayloadId = "";
+		localPreppedPayloadCount = 0;
 		localPreppedFiberSpool = false;
 	}
 
@@ -331,6 +346,10 @@ public final class Sector0ClientMod implements ClientModInitializer {
 
 	public static String localPreppedPayloadId() {
 		return localPreppedPayloadId;
+	}
+
+	public static int localPreppedPayloadCount() {
+		return localPreppedPayloadCount;
 	}
 
 	public static boolean localPreppedFiberSpool() {
@@ -474,6 +493,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		WORLD_STATE.addApplyListener(Sector0ClientMod::onServerMessageCameraShake);
 		WORLD_STATE.addApplyListener(AUDIO_ENGINE::onServerMessage);
 		WORLD_STATE.addApplyListener(Sector0ClientMod::onServerMessageRadio);
+		WORLD_STATE.addApplyListener(Sector0ClientMod::onServerMessageUav);
 		WORLD_STATE.addApplyListener(EquipmentWorldRenderer::onServerMessage);
 		WORLD_STATE.addApplyListener(msg -> UavCameraState.shared().onServerMessage(msg, WORLD_STATE));
 		ClientTickEvents.END_CLIENT_TICK.register(client -> {
@@ -528,6 +548,22 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		});
 		QaBridgeServer.startIfEnabled();
 		LOGGER.info("Sector-0 Fabric client initialized");
+	}
+
+	public static void onServerMessageUav(ServerMessage msg) {
+		onServerMessageUav(msg, WORLD_STATE);
+	}
+
+	public static void onServerMessageUav(ServerMessage msg, ClientWorldState worldState) {
+		if (msg instanceof UavSpawn spawn
+			&& worldState != null
+			&& localPreppedDroneId != null
+			&& worldState.localPlayerEntityId() != Integer.MIN_VALUE
+			&& spawn.ownerLauncherId() == 0
+			&& spawn.ownerEntityId() == worldState.localPlayerEntityId()
+			&& Objects.equals(spawn.specId(), localPreppedDroneId)) {
+			clearLocalPreppedDroneConfig();
+		}
 	}
 
 	private static void onServerMessageRadio(ServerMessage msg) {

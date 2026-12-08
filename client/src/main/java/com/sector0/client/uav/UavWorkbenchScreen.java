@@ -74,6 +74,11 @@ public final class UavWorkbenchScreen extends Screen {
 	}
 
 	@FunctionalInterface
+	public interface LoadoutSyncCallback {
+		void sync(String droneId, boolean batteryInstalled, String payloadId, int payloadCount, boolean fiberSpool);
+	}
+
+	@FunctionalInterface
 	public interface ItemCounter {
 		int apply(String itemId, int defaultValue);
 	}
@@ -106,8 +111,9 @@ public final class UavWorkbenchScreen extends Screen {
 		private final OrdnanceAssetRegistry ordRegistry;
 		private final ItemCounter itemCounter;
 		private final BooleanSupplier creativeSupplier;
+		private final BooleanSupplier hasFreeInventorySlot;
 		private final Consumer<ClientMessage> packetSender;
-		private final ConfigSyncCallback localConfigSync;
+		private final LoadoutSyncCallback localConfigSync;
 		private final Runnable soundClickSnap;
 		private final List<CatalogModule> catalogModules;
 
@@ -140,6 +146,7 @@ public final class UavWorkbenchScreen extends Screen {
 
 		private String dragItemId;
 		private boolean dragFromMounted;
+		private int dragFromMountedCount;
 		private float pullProgress01;
 		private double dragMouseX;
 		private double dragMouseY;
@@ -173,25 +180,64 @@ public final class UavWorkbenchScreen extends Screen {
 			ConfigSyncCallback localConfigSync,
 			Runnable soundClickSnap
 		) {
+			this(
+				droneId, uavRegistry, ordRegistry, itemCounter, creativeSupplier, () -> true, packetSender,
+				localConfigSync == null ? null : (d, b, p, c, f) -> localConfigSync.sync(d, b, p, f),
+				soundClickSnap
+			);
+		}
+
+		public WorkbenchController(
+			String droneId,
+			UavAssetRegistry uavRegistry,
+			OrdnanceAssetRegistry ordRegistry,
+			ItemCounter itemCounter,
+			BooleanSupplier creativeSupplier,
+			BooleanSupplier hasFreeInventorySlot,
+			Consumer<ClientMessage> packetSender,
+			LoadoutSyncCallback localConfigSync,
+			Runnable soundClickSnap
+		) {
 			this.droneId = normalizeDroneId(droneId);
 			UavAssetRegistry reg = uavRegistry != null ? uavRegistry : UavAssetRegistry.shared();
 			this.uavAssets = reg.tryGet(this.droneId).orElse(null);
 			this.ordRegistry = ordRegistry != null ? ordRegistry : OrdnanceAssetRegistry.shared();
 			this.itemCounter = itemCounter != null ? itemCounter : (id, def) -> def;
 			this.creativeSupplier = creativeSupplier != null ? creativeSupplier : () -> false;
+			this.hasFreeInventorySlot = hasFreeInventorySlot != null ? hasFreeInventorySlot : () -> true;
 			this.packetSender = packetSender != null ? packetSender : msg -> {};
-			this.localConfigSync = localConfigSync != null ? localConfigSync : (d, b, p, f) -> {};
+			this.localConfigSync = localConfigSync != null ? localConfigSync : (d, b, p, c, f) -> {};
 			this.soundClickSnap = soundClickSnap != null ? soundClickSnap : () -> {};
 			this.catalogModules = modulesForDrone(this.droneId);
 		}
 
+		public void applyInitialLocalState(
+			String savedDroneId,
+			boolean savedBattery,
+			String savedPayload,
+			int savedPayloadCount,
+			boolean savedFiberSpool,
+			boolean localPumaDepleted
+		) {
+			if (droneId.equals(savedDroneId)) {
+				restoreLocalLoadout(savedBattery, savedPayload, savedPayloadCount, savedFiberSpool);
+			} else if (UavAssetRegistry.ID_RQ20_PUMA.equals(droneId)) {
+				restoreLocalLoadout(!localPumaDepleted, "", 0, false);
+			}
+		}
+
 		public void restoreLocalLoadout(boolean battery, String payload, boolean spool) {
+			int count = (payload != null && OrdnanceAssetRegistry.ID_VOG_17_DROP.equals(payload)) ? 2 : 1;
+			restoreLocalLoadout(battery, payload, count, spool);
+		}
+
+		public void restoreLocalLoadout(boolean battery, String payload, int payloadCount, boolean spool) {
 			this.batteryInstalled = battery;
 			this.payloadId = (payload != null && !UavAssetRegistry.ID_RQ20_PUMA.equals(droneId)) ? payload : "";
 			if (this.payloadId.isEmpty()) {
 				this.mountedPayloadCount = 0;
-			} else if (EquipmentAssetRegistry.ID_VOG_17_DROP.equals(this.payloadId)) {
-				this.mountedPayloadCount = 2;
+			} else if (OrdnanceAssetRegistry.ID_VOG_17_DROP.equals(this.payloadId)) {
+				this.mountedPayloadCount = Math.clamp(payloadCount, 1, 2);
 			} else {
 				this.mountedPayloadCount = 1;
 			}
@@ -236,6 +282,10 @@ public final class UavWorkbenchScreen extends Screen {
 
 		public String payloadId() {
 			return payloadId;
+		}
+
+		public int mountedPayloadCount() {
+			return mountedPayloadCount;
 		}
 
 		public boolean fiberSpool() {
@@ -473,14 +523,18 @@ public final class UavWorkbenchScreen extends Screen {
 				for (TraySlotEntry entry : trayEntries()) {
 					if (entry.contains(mx, my)) {
 						if (entry.inventoryCount() > 0) {
-							startPullOut(entry.itemId(), mx, my, false);
+							startPullOut(entry.itemId(), mx, my, false, 0);
 							return true;
 						}
 						if (entry.installed()) {
+							if (!creativeSupplier.getAsBoolean() && !hasFreeInventorySlot.getAsBoolean()) {
+								return true;
+							}
 							SlotId curSlot = slotForItem(entry.itemId());
 							if (curSlot != null) {
+								int pulledQty = pulledCountForSlot(curSlot);
 								unmountSlot(curSlot);
-								startPullOut(entry.itemId(), mx, my, true);
+								startPullOut(entry.itemId(), mx, my, true, pulledQty);
 							}
 							return true;
 						}
@@ -492,14 +546,21 @@ public final class UavWorkbenchScreen extends Screen {
 				if (slotHit != null && slotHit.occupied()) {
 					String pulledItem = mountedItemForSlot(slotHit.slot());
 					if (pulledItem != null) {
+						if (!creativeSupplier.getAsBoolean() && !hasFreeInventorySlot.getAsBoolean()) {
+							return true;
+						}
+						int pulledQty = pulledCountForSlot(slotHit.slot());
 						unmountSlot(slotHit.slot());
-						startPullOut(pulledItem, mx, my, true);
+						startPullOut(pulledItem, mx, my, true, pulledQty);
 						pullProgress01 = 1.0f;
 						return true;
 					}
 				}
-				// RMB on empty viewport outside tray & drone smoothly closes workbench.
+				// RMB on empty viewport outside tray & projected drone bounds smoothly closes workbench.
 				if (mx < trayPanelX()) {
+					if (isInsideProjectedDrone(mx, my)) {
+						return true;
+					}
 					startClosing();
 					return true;
 				}
@@ -560,6 +621,7 @@ public final class UavWorkbenchScreen extends Screen {
 				}
 				dragItemId = null;
 				dragFromMounted = false;
+				dragFromMountedCount = 0;
 				snapTargetSlot = null;
 				snapBlend01 = 0.0f;
 				handled = true;
@@ -647,9 +709,10 @@ public final class UavWorkbenchScreen extends Screen {
 			return BG_DIM_MAX_ALPHA * currentOpenEased();
 		}
 
-		private void startPullOut(String itemId, double mx, double my, boolean fromMounted) {
+		private void startPullOut(String itemId, double mx, double my, boolean fromMounted, int pulledQty) {
 			this.dragItemId = itemId;
 			this.dragFromMounted = fromMounted;
+			this.dragFromMountedCount = fromMounted ? Math.max(1, pulledQty) : 0;
 			this.pullProgress01 = 0.0f;
 			this.dragMouseX = mx;
 			this.dragMouseY = my;
@@ -702,6 +765,19 @@ public final class UavWorkbenchScreen extends Screen {
 			snapBlend01 += (targetBlend - snapBlend01) * alpha;
 		}
 
+		public boolean isInsideProjectedDrone(double mx, double my) {
+			if (hitTestAccessibleSlot(mx, my, 12.0f) != null) {
+				return true;
+			}
+			if (uavAssets == null) {
+				return false;
+			}
+			float[] bounds = UavWorkbenchPipRenderer.projectDroneBounds(
+				uavAssets.geo(), buildPose(), 0, 0, width, height
+			);
+			return bounds != null && mx >= bounds[0] && mx <= bounds[2] && my >= bounds[1] && my <= bounds[3];
+		}
+
 		private ProjectedSlotHit hitTestAccessibleSlot(double mx, double my, float padPx) {
 			ProjectedSlotHit best = null;
 			double bestDist = Double.MAX_VALUE;
@@ -728,8 +804,11 @@ public final class UavWorkbenchScreen extends Screen {
 					}
 				}
 				case PAYLOAD_MOUNT, DROP_MOUNT -> {
+					int existingSame = itemId.equals(payloadId) ? mountedPayloadCount : 0;
+					int invCount = Math.max(0, itemCounter.apply(itemId, 0));
+					int baseCount = dragFromMounted ? dragFromMountedCount : existingSame;
 					int nextCount = EquipmentAssetRegistry.ID_VOG_17_DROP.equals(itemId)
-						? (creativeSupplier.getAsBoolean() ? 2 : Math.max(1, Math.min(2, itemCounter.apply(itemId, 1))))
+						? (creativeSupplier.getAsBoolean() ? 2 : Math.clamp((long) baseCount + invCount, 1, 2))
 						: 1;
 					if (!itemId.equals(payloadId) || mountedPayloadCount != nextCount) {
 						payloadId = itemId;
@@ -753,7 +832,10 @@ public final class UavWorkbenchScreen extends Screen {
 			}
 		}
 
-		private void unmountSlot(SlotId slot) {
+		public boolean unmountSlot(SlotId slot) {
+			if (slot == null || (!creativeSupplier.getAsBoolean() && !hasFreeInventorySlot.getAsBoolean())) {
+				return false;
+			}
 			boolean changed = false;
 			switch (slot) {
 				case BATTERY -> {
@@ -779,6 +861,14 @@ public final class UavWorkbenchScreen extends Screen {
 			if (changed) {
 				emitSync();
 			}
+			return changed;
+		}
+
+		private int pulledCountForSlot(SlotId slot) {
+			if (slot == SlotId.PAYLOAD_MOUNT || slot == SlotId.DROP_MOUNT) {
+				return Math.max(1, mountedPayloadCount);
+			}
+			return 1;
 		}
 
 		private SlotId slotForItem(String itemId) {
@@ -791,7 +881,7 @@ public final class UavWorkbenchScreen extends Screen {
 		}
 
 		private void emitSync() {
-			localConfigSync.sync(droneId, batteryInstalled, payloadId, fiberSpool);
+			localConfigSync.sync(droneId, batteryInstalled, payloadId, mountedPayloadCount, fiberSpool);
 			packetSender.accept(new UavEquipmentAction(
 				5, 0,
 				eyePos.clone(),
@@ -888,6 +978,7 @@ public final class UavWorkbenchScreen extends Screen {
 				Minecraft mc = Minecraft.getInstance();
 				return mc != null && mc.player != null && mc.player.isCreative();
 			},
+			UavWorkbenchScreen::hasFreePlayerInventorySlot,
 			Sector0Network::send,
 			Sector0Keybinds::setLocalPreppedDroneConfig,
 			() -> {
@@ -895,13 +986,14 @@ public final class UavWorkbenchScreen extends Screen {
 				Sector0AudioEngine.playRadioUiSound(Sector0AudioEngine.RADIO_TOGGLE_CLUNK, 0.65f, 1.10f);
 			}
 		);
-		if (cleanId.equals(Sector0ClientMod.localPreppedDroneId())) {
-			this.controller.restoreLocalLoadout(
-				Sector0ClientMod.localPreppedBatteryInstalled(),
-				Sector0ClientMod.localPreppedPayloadId(),
-				Sector0ClientMod.localPreppedFiberSpool()
-			);
-		}
+		this.controller.applyInitialLocalState(
+			Sector0ClientMod.localPreppedDroneId(),
+			Sector0ClientMod.localPreppedBatteryInstalled(),
+			Sector0ClientMod.localPreppedPayloadId(),
+			Sector0ClientMod.localPreppedPayloadCount(),
+			Sector0ClientMod.localPreppedFiberSpool(),
+			Sector0ClientMod.isLocalPumaDepletedOfBattery()
+		);
 	}
 
 	@Override
@@ -1145,5 +1237,24 @@ public final class UavWorkbenchScreen extends Screen {
 			}
 		}
 		return count;
+	}
+
+	private static boolean hasFreePlayerInventorySlot() {
+		Minecraft mc = Minecraft.getInstance();
+		LocalPlayer player = mc != null ? mc.player : null;
+		if (player == null) {
+			return false;
+		}
+		if (player.isCreative()) {
+			return true;
+		}
+		var inv = player.getInventory();
+		int limit = Math.min(36, inv.getContainerSize());
+		for (int i = 0; i < limit; i++) {
+			if (inv.getItem(i).isEmpty()) {
+				return true;
+			}
+		}
+		return false;
 	}
 }

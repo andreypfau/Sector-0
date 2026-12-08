@@ -64,7 +64,7 @@ public final class UavWorldRenderer {
 	private static final float PROP_BLUR_RPM_THRESHOLD = 1500.0f;
 	private static final int PROP_BLUR_ARGB = (0x38 << 24) | 0xD8DCE0;
 	private static final int PROP_BLUR_FLIR_ARGB = (0x26 << 24) | 0x909090;
-	private static final Set<String> GRENADE_LIVE_HIDDEN_BONES = Set.of("pin_ring", "safety_spoon");
+	public static final Set<String> GRENADE_LIVE_HIDDEN_BONES = Set.of("pin_ring", "safety_spoon");
 	private static final float FPV_REST_CAM_TILT_RAD = (float) Math.toRadians(22.0);
 	private static final double LIVE_LAUNCH_DEDUP_NS = 1.0e9;
 
