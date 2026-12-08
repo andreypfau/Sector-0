@@ -8,6 +8,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 import net.minecraft.core.component.DataComponents;
@@ -17,13 +18,74 @@ import net.minecraft.world.item.component.CustomData;
 
 /**
  * Lazy thread-safe classpath cache for 3D equipment {@code .geo.json} models and textures
- * ({@code tactical_radio}, {@code ew_jammer_dome}), plus NBT custom-data tag resolution.
+ * ({@code tactical_radio}, {@code ew_jammer_dome}, {@code uav_tablet}, {@code fpv_controller},
+ * {@code fpv_goggles}, {@code mavic_rc}), plus NBT custom-data tag resolution for all 19 Sector-0 items.
  */
 public final class EquipmentAssetRegistry {
 	public static final String ITEM_TAG_KEY = "sector0_item_id";
 	public static final String ID_TACTICAL_RADIO = "tactical_radio";
 	public static final String ID_EW_JAMMER_DOME = "ew_jammer_dome";
+	public static final String ID_UAV_TABLET = "uav_tablet";
+	public static final String ID_FPV_CONTROLLER = "fpv_controller";
+	public static final String ID_FPV_GOGGLES = "fpv_goggles";
+	public static final String ID_MAVIC_RC = "mavic_rc";
+	public static final String ID_M67_GRENADE = "m67_frag_grenade";
+	public static final String ID_F1_GRENADE = "f1_frag_grenade";
+	public static final String ID_RQ20_PUMA = "rq20_puma";
+	public static final String ID_FPV_QUAD_10 = "fpv_quad_10";
+	public static final String ID_MAVIC_3T = "mavic_3t";
+	public static final String ID_SHAHED_LAUNCHER_RAIL = "shahed_launcher_rail";
+	public static final String ID_LANCET_3_CATAPULT = "lancet_3_catapult";
+	public static final String ID_PG7VL_WARHEAD = "pg7vl_warhead";
+	public static final String ID_OG7V_WARHEAD = "og7v_warhead";
+	public static final String ID_FIBER_SPOOL_MODULE = "fiber_spool_module";
+	public static final String ID_VOG_17_DROP = "vog_17_drop";
+	public static final String ID_HEDP_DROP_MUN = "hedp_drop_mun";
+	public static final String ID_UAV_BATTERY = "uav_battery";
 	public static final float EQUIPMENT_UNITS_PER_METER = 16.0f;
+
+	private static final Set<String> EQUIPMENT_MODEL_IDS = Set.of(
+		ID_TACTICAL_RADIO,
+		ID_EW_JAMMER_DOME,
+		ID_UAV_TABLET,
+		ID_FPV_CONTROLLER,
+		ID_FPV_GOGGLES,
+		ID_MAVIC_RC
+	);
+
+	private static final Set<String> TWO_HANDED_ITEM_IDS = Set.of(
+		ID_EW_JAMMER_DOME,
+		ID_UAV_TABLET,
+		ID_FPV_CONTROLLER,
+		ID_MAVIC_RC,
+		ID_RQ20_PUMA,
+		ID_FPV_QUAD_10,
+		ID_MAVIC_3T,
+		ID_SHAHED_LAUNCHER_RAIL,
+		ID_LANCET_3_CATAPULT
+	);
+
+	private static final Set<String> ALL_SECTOR0_ITEM_IDS = Set.of(
+		ID_TACTICAL_RADIO,
+		ID_EW_JAMMER_DOME,
+		ID_UAV_TABLET,
+		ID_FPV_CONTROLLER,
+		ID_FPV_GOGGLES,
+		ID_MAVIC_RC,
+		ID_M67_GRENADE,
+		ID_F1_GRENADE,
+		ID_RQ20_PUMA,
+		ID_FPV_QUAD_10,
+		ID_MAVIC_3T,
+		ID_SHAHED_LAUNCHER_RAIL,
+		ID_LANCET_3_CATAPULT,
+		ID_PG7VL_WARHEAD,
+		ID_OG7V_WARHEAD,
+		ID_FIBER_SPOOL_MODULE,
+		ID_VOG_17_DROP,
+		ID_HEDP_DROP_MUN,
+		ID_UAV_BATTERY
+	);
 
 	private static final Pattern SAFE_ID = Pattern.compile("[a-z0-9_.-]+");
 
@@ -63,6 +125,26 @@ public final class EquipmentAssetRegistry {
 		} catch (RuntimeException ex) {
 			return Optional.empty();
 		}
+	}
+
+	public static boolean isSupportedEquipmentModelId(String itemId) {
+		return itemId != null && EQUIPMENT_MODEL_IDS.contains(itemId);
+	}
+
+	public static boolean isSector0ItemId(String itemId) {
+		return itemId != null && ALL_SECTOR0_ITEM_IDS.contains(itemId);
+	}
+
+	public static boolean isTwoHandedItemId(String itemId) {
+		return itemId != null && TWO_HANDED_ITEM_IDS.contains(itemId);
+	}
+
+	public static boolean isLauncherItemId(String itemId) {
+		return ID_SHAHED_LAUNCHER_RAIL.equals(itemId) || ID_LANCET_3_CATAPULT.equals(itemId);
+	}
+
+	public static boolean isGrenadeItemId(String itemId) {
+		return ID_M67_GRENADE.equals(itemId) || ID_F1_GRENADE.equals(itemId);
 	}
 
 	/**

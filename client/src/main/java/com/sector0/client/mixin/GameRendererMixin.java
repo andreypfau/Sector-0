@@ -96,7 +96,7 @@ public abstract class GameRendererMixin {
 		GpuTextureView depthTexture,
 		CallbackInfo ci
 	) {
-		if (Sector0ClientMod.worldState().localSeat().isPresent() || Sector0ClientMod.isTacticalRadioScreenOpen()) {
+		if (EquipmentWorldRenderer.shouldHideFirstPersonHands()) {
 			ci.cancel();
 		}
 	}

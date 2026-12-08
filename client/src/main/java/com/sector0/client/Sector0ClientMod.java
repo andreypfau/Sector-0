@@ -114,6 +114,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	private static Runnable tacticalRadioScreenOpener;
 	private static EwJammerScreenOpener ewJammerScreenOpener;
 	private static BooleanSupplier tacticalRadioScreenOpenSupplier = () -> false;
+	private static BooleanSupplier uavCameraOrMissionActiveSupplier = () -> false;
 
 	private static int lastTrackedBumpVehicleId = Integer.MIN_VALUE;
 	private static float lastTrackedVelX;
@@ -213,6 +214,14 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		return tacticalRadioScreenOpenSupplier.getAsBoolean();
 	}
 
+	public static void setUavCameraOrMissionActiveSupplier(BooleanSupplier supplier) {
+		uavCameraOrMissionActiveSupplier = Objects.requireNonNull(supplier, "supplier");
+	}
+
+	public static boolean isUavCameraOrMissionActive() {
+		return uavCameraOrMissionActiveSupplier.getAsBoolean();
+	}
+
 	public static void openVehicleRadioScreen(int vehicleId, CabRadioStyle style, ScreenAnchor anchor) {
 		if (vehicleRadioScreenOpener != null) {
 			vehicleRadioScreenOpener.open(vehicleId, style, anchor);
@@ -299,6 +308,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		WORLD_STATE.addApplyListener(Sector0ClientMod::onServerMessageCameraShake);
 		WORLD_STATE.addApplyListener(AUDIO_ENGINE::onServerMessage);
 		WORLD_STATE.addApplyListener(Sector0ClientMod::onServerMessageRadio);
+		WORLD_STATE.addApplyListener(EquipmentWorldRenderer::onServerMessage);
 		ClientTickEvents.END_CLIENT_TICK.register(client -> {
 			if (client.player != null) {
 				int entityId = client.player.getId();
@@ -308,6 +318,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			if (client.level != null && !client.isPaused()) {
 				LevelSolidBlockQuery solidQuery = new LevelSolidBlockQuery(client.level);
 				WORLD_STATE.tick(0.05f, solidQuery, ASSET_REGISTRY);
+				EquipmentWorldRenderer.tickEffects(0.05f, solidQuery);
 				RAGDOLL_NPC_MANAGER.tick(0.05f, WORLD_STATE, solidQuery, MUZZLE_BLAST_POOL);
 				PARTICLE_EMITTER.tick(client.level);
 

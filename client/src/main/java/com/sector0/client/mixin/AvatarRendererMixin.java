@@ -4,6 +4,7 @@ import com.mojang.blaze3d.vertex.PoseStack;
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.input.VehicleCollisionHelper;
 import com.sector0.client.protocol.Sector0Messages.PeerRadioVisual;
+import com.sector0.client.protocol.Sector0Messages.PeerUavVisualEntry;
 import com.sector0.client.radio.EquipmentAssetRegistry;
 import com.sector0.client.radio.EquipmentWorldRenderer;
 import com.sector0.client.radio.RadioClientState;
@@ -56,9 +57,20 @@ public abstract class AvatarRendererMixin {
 		}
 		RadioClientState radioState = Sector0ClientMod.radioClientState();
 		PeerRadioVisual peer = radioState.peerVisual(avatar.getId()).orElse(null);
+		PeerUavVisualEntry peerUav = Sector0ClientMod.worldState().peerUavVisual(avatar.getId()).orElse(null);
 
-		String rightId = EquipmentAssetRegistry.resolveHeldItemId(state.rightHandItemStack).orElse(null);
-		String leftId = EquipmentAssetRegistry.resolveHeldItemId(state.leftHandItemStack).orElse(null);
+		String headId = EquipmentAssetRegistry.resolveHeldItemId(state.headEquipment).orElse(null);
+		if (EquipmentAssetRegistry.ID_FPV_GOGGLES.equals(headId)) {
+			// Clear vanilla proxy item (carved_pumpkin) so only the 3D fpv_goggles layer renders.
+			state.headItem.clear();
+		}
+
+		String rightId = EquipmentAssetRegistry.resolveHeldItemId(state.rightHandItemStack)
+			.filter(EquipmentAssetRegistry::isSector0ItemId)
+			.orElse(null);
+		String leftId = EquipmentAssetRegistry.resolveHeldItemId(state.leftHandItemStack)
+			.filter(EquipmentAssetRegistry::isSector0ItemId)
+			.orElse(null);
 		boolean hasJammer = EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(rightId)
 			|| EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(leftId)
 			|| (peer != null && peer.jammerHeld());
@@ -71,32 +83,79 @@ public abstract class AvatarRendererMixin {
 			return;
 		}
 
-		boolean rightRadio = EquipmentAssetRegistry.ID_TACTICAL_RADIO.equals(rightId);
-		boolean leftRadio = EquipmentAssetRegistry.ID_TACTICAL_RADIO.equals(leftId);
-		if (!rightRadio && !leftRadio && peer != null && peer.radioHeld()) {
-			if (state.mainArm == HumanoidArm.RIGHT) {
-				rightRadio = true;
-			} else {
-				leftRadio = true;
+		if (rightId == null && leftId == null) {
+			if (peerUav != null && EquipmentAssetRegistry.isSector0ItemId(peerUav.heldItemId())) {
+				if (state.mainArm == HumanoidArm.RIGHT) {
+					rightId = peerUav.heldItemId();
+				} else {
+					leftId = peerUav.heldItemId();
+				}
+			} else if (peer != null && peer.radioHeld()) {
+				if (state.mainArm == HumanoidArm.RIGHT) {
+					rightId = EquipmentAssetRegistry.ID_TACTICAL_RADIO;
+				} else {
+					leftId = EquipmentAssetRegistry.ID_TACTICAL_RADIO;
+				}
 			}
 		}
-		if (!rightRadio && !leftRadio) {
+
+		boolean twoHandedRight = EquipmentAssetRegistry.isTwoHandedItemId(rightId);
+		boolean twoHandedLeft = EquipmentAssetRegistry.isTwoHandedItemId(leftId);
+		if (twoHandedRight || (rightId == null && twoHandedLeft)) {
+			state.rightHandItemState.clear();
+			state.leftHandItemState.clear();
+			state.rightArmPose = HumanoidModel.ArmPose.CROSSBOW_HOLD;
+			state.leftArmPose = HumanoidModel.ArmPose.CROSSBOW_HOLD;
 			return;
 		}
+
+		if (rightId == null && leftId == null) {
+			return;
+		}
+
 		Minecraft mc = Minecraft.getInstance();
 		int localId = mc != null && mc.player != null ? mc.player.getId() : Integer.MIN_VALUE;
-		boolean tx = avatar.getId() == localId
-			? radioState.handheldTx()
-			: (peer != null && peer.txActive());
-		HumanoidModel.ArmPose radioPose = tx ? HumanoidModel.ArmPose.TOOT_HORN : HumanoidModel.ArmPose.ITEM;
-		if (rightRadio) {
+		boolean isLocal = avatar.getId() == localId;
+		boolean tx = isLocal ? radioState.handheldTx() : (peer != null && peer.txActive());
+
+		if (rightId != null) {
 			state.rightHandItemState.clear();
-			state.rightArmPose = radioPose;
+			state.rightArmPose = sector0$resolveSingleHandArmPose(rightId, avatar.getId(), isLocal, tx, peerUav);
 		}
-		if (leftRadio) {
+		if (leftId != null) {
 			state.leftHandItemState.clear();
-			state.leftArmPose = radioPose;
+			state.leftArmPose = sector0$resolveSingleHandArmPose(leftId, avatar.getId(), isLocal, tx, peerUav);
 		}
+		if (leftId == null && rightId != null && state.rightArmPose == HumanoidModel.ArmPose.CROSSBOW_HOLD) {
+			state.leftArmPose = HumanoidModel.ArmPose.CROSSBOW_HOLD;
+		} else if (rightId == null && leftId != null && state.leftArmPose == HumanoidModel.ArmPose.CROSSBOW_HOLD) {
+			state.rightArmPose = HumanoidModel.ArmPose.CROSSBOW_HOLD;
+		}
+	}
+
+	@Unique
+	private static HumanoidModel.ArmPose sector0$resolveSingleHandArmPose(
+		String itemId,
+		int entityId,
+		boolean isLocal,
+		boolean radioTx,
+		PeerUavVisualEntry peerUav
+	) {
+		if (EquipmentAssetRegistry.ID_TACTICAL_RADIO.equals(itemId)) {
+			return radioTx ? HumanoidModel.ArmPose.TOOT_HORN : HumanoidModel.ArmPose.ITEM;
+		}
+		if (EquipmentAssetRegistry.isGrenadeItemId(itemId)) {
+			EquipmentWorldRenderer.GrenadeHandPose gPose = EquipmentWorldRenderer.resolveEntityGrenadeHandPose(
+				entityId, isLocal, peerUav, System.currentTimeMillis()
+			);
+			if (gPose.spoonPopped()) {
+				return HumanoidModel.ArmPose.THROW_TRIDENT;
+			}
+			if (gPose.pinPulled()) {
+				return HumanoidModel.ArmPose.CROSSBOW_HOLD;
+			}
+		}
+		return HumanoidModel.ArmPose.ITEM;
 	}
 
 	@Inject(

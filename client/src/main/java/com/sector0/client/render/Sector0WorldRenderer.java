@@ -480,7 +480,7 @@ public final class Sector0WorldRenderer {
 		}
 		if (!strategicViewActive) {
 			EquipmentWorldRenderer.renderWorldEws(
-				poseStack, collector, translucentOrder, worldState, assets, cam, frameNs, flirActive, level
+				poseStack, collector, translucentOrder, worldState, assets, cam, frameNs, flirActive, level, partialTick
 			);
 		}
 		submitPreVehicleGuardWorldEntities(
