@@ -572,13 +572,67 @@ final class UavLauncherRaycastAndUiTest {
 		assertTrue(deckText.startsWith("ЗАРЯЖАНИЕ ") && deckText.contains("%") && deckText.contains("с"),
 			"deck reloadStatusText must include live % and seconds, got: " + deckText);
 
+		// Delayed server sync arriving slightly behind client-extrapolated progress (~0.45) must stay monotonic.
+		float progressBeforeDelayedSync = launcher.reloadProgress();
+		long tDelayed = t0 + 1_200_000_000L;
+		world.apply(new UavLauncherState(
+			71, 1, UavAssetRegistry.ID_SHAHED_LAUNCHER_RAIL,
+			new double[] {0.0, 64.0, -3.0}, 0.0f,
+			UavLauncherClientState.STATE_RELOADING, 0.42f, 1
+		), 2200L, tDelayed);
+		assertTrue(
+			launcher.reloadProgress() >= progressBeforeDelayedSync - 1e-6f,
+			"delayed server sync behind extrapolated progress must not jump reloadProgress backward: "
+				+ launcher.reloadProgress() + " < " + progressBeforeDelayedSync
+		);
+		assertEquals(0.42f, launcher.lastSyncProgress(), 1e-4f);
+
+		// Alternating packet arrival jitter (0.10 s compressed, then 0.30 s delayed for 0.0333 progress steps on 6 s reload)
+		// must smooth estimatedDurationS via EMA rather than oscillating wildly between 3.0 s and 9.0 s.
+		float durBeforeJitter = launcher.estimatedDurationS();
+		long tJitter1 = tDelayed + 100_000_000L;
+		world.apply(new UavLauncherState(
+			71, 1, UavAssetRegistry.ID_SHAHED_LAUNCHER_RAIL,
+			new double[] {0.0, 64.0, -3.0}, 0.0f,
+			UavLauncherClientState.STATE_RELOADING, 0.4533f, 1
+		), 2300L, tJitter1);
+		float durAfterFastPacket = launcher.estimatedDurationS();
+		assertTrue(
+			durAfterFastPacket > 5.0f && durAfterFastPacket < durBeforeJitter,
+			"EMA should damp compressed-packet jitter smoothly without collapsing to 3.0 s, got " + durAfterFastPacket
+		);
+		long tJitter2 = tJitter1 + 300_000_000L;
+		world.apply(new UavLauncherState(
+			71, 1, UavAssetRegistry.ID_SHAHED_LAUNCHER_RAIL,
+			new double[] {0.0, 64.0, -3.0}, 0.0f,
+			UavLauncherClientState.STATE_RELOADING, 0.4866f, 1
+		), 2600L, tJitter2);
+		float durAfterSlowPacket = launcher.estimatedDurationS();
+		assertTrue(
+			durAfterSlowPacket > 5.5f && durAfterSlowPacket < 7.0f,
+			"EMA should damp delayed-packet jitter smoothly without spiking to 9.0 s, got " + durAfterSlowPacket
+		);
+		assertTrue(
+			Math.abs(durAfterSlowPacket - durAfterFastPacket) < 1.5f,
+			"ETA duration must remain smooth under jitter (delta=" + Math.abs(durAfterSlowPacket - durAfterFastPacket) + ")"
+		);
+
 		// Sync at 1.0 (or completing extrapolation) formats cleanly as 100% with zero remaining seconds.
 		world.apply(new UavLauncherState(
 			71, 1, UavAssetRegistry.ID_SHAHED_LAUNCHER_RAIL,
 			new double[] {0.0, 64.0, -3.0}, 0.0f,
 			UavLauncherClientState.STATE_RELOADING, 1.0f, 1
-		), 2000L, t0 + 1_000_000_000L);
+		), 3600L, tJitter2 + 1_000_000_000L);
 		assertEquals(0.0f, launcher.estimatedRemainingSeconds(6.0f), 1e-4f);
 		assertEquals("100%", launcher.formatReloadProgressText(6.0f));
+
+		// Starting a fresh reload cycle (incoming + 0.05 < lastSyncProgress) resets progress cleanly.
+		world.apply(new UavLauncherState(
+			71, 1, UavAssetRegistry.ID_SHAHED_LAUNCHER_RAIL,
+			new double[] {0.0, 64.0, -3.0}, 0.0f,
+			UavLauncherClientState.STATE_RELOADING, 0.05f, 0
+		), 4000L, tJitter2 + 1_400_000_000L);
+		assertEquals(0.05f, launcher.reloadProgress(), 1e-4f);
+		assertEquals(UavLauncherClientState.DEFAULT_SHAHED_RELOAD_DURATION_S, launcher.estimatedDurationS(), 1e-4f);
 	}
 }

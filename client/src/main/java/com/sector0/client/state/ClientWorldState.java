@@ -661,7 +661,6 @@ public final class ClientWorldState {
 
 		public static final float DEFAULT_SHAHED_RELOAD_DURATION_S = 6.0f;
 		public static final float DEFAULT_LANCET_RELOAD_DURATION_S = 4.0f;
-		public static final float DEFAULT_LANCET_DEPLOY_DURATION_S = 3.0f;
 
 		private final int launcherId;
 		private int teamId;
@@ -716,24 +715,36 @@ public final class ClientWorldState {
 			}
 			float incoming = Float.isFinite(msg.reloadProgress()) ? Math.clamp(msg.reloadProgress(), 0.0f, 1.0f) : 0.0f;
 			if (msg.state() == STATE_RELOADING) {
-				if (this.state == STATE_RELOADING && incoming > this.lastSyncProgress + 0.005f) {
-					double dtSyncS = (nowNs - this.lastReloadSyncNs) * 1e-9;
-					if (dtSyncS >= 0.04 && dtSyncS <= 3.0) {
-						float observedDur = (float) (dtSyncS / (incoming - this.lastSyncProgress));
-						if (Float.isFinite(observedDur)) {
-							this.estimatedDurationS = Math.clamp(observedDur, 0.5f, 30.0f);
-						}
-					}
-				} else if (this.state != STATE_RELOADING) {
+				boolean newCycle = this.state != STATE_RELOADING || incoming + 0.05f < this.lastSyncProgress;
+				if (newCycle) {
 					this.estimatedDurationS = defaultReloadDurationS(msg.specId());
+					this.reloadProgress = incoming;
+					this.lastSyncProgress = incoming;
+					this.lastReloadSyncNs = nowNs;
+				} else {
+					float deltaP = incoming - this.lastSyncProgress;
+					double dtSyncS = (nowNs - this.lastReloadSyncNs) * 1e-9;
+					if (deltaP >= 0.02f && dtSyncS >= 0.05 && dtSyncS <= 3.0) {
+						float observedDur = (float) (dtSyncS / deltaP);
+						if (Float.isFinite(observedDur)) {
+							float clampedObserved = Math.clamp(observedDur, 0.5f, 30.0f);
+							this.estimatedDurationS += (clampedObserved - this.estimatedDurationS) * 0.25f;
+						}
+						this.lastSyncProgress = incoming;
+						this.lastReloadSyncNs = nowNs;
+					} else if (dtSyncS > 3.0 || dtSyncS < 0.0) {
+						this.lastSyncProgress = incoming;
+						this.lastReloadSyncNs = nowNs;
+					}
+					this.reloadProgress = Math.max(this.reloadProgress, incoming);
 				}
 			} else {
 				this.estimatedDurationS = defaultReloadDurationS(msg.specId());
+				this.reloadProgress = incoming;
+				this.lastSyncProgress = incoming;
+				this.lastReloadSyncNs = nowNs;
 			}
 			this.state = msg.state();
-			this.lastSyncProgress = incoming;
-			this.reloadProgress = incoming;
-			this.lastReloadSyncNs = nowNs;
 			this.reserveDrones = msg.reserveDrones();
 			this.prevTimeNs = this.currTimeNs;
 			this.currTimeNs = nowNs;

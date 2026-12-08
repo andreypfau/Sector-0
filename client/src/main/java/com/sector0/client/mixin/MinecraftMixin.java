@@ -111,8 +111,9 @@ public abstract class MinecraftMixin {
 			pauseOnly, screenOpen, this.isWindowActive(), escapeDown, uavCam
 		)) {
 			int activeId = uavCam.activeUavId();
+			boolean wasImpactHold = uavCam.isImpactStaticHoldActive();
 			uavCam.detach();
-			if (activeId > 0) {
+			if (!wasImpactHold && activeId > 0) {
 				Sector0Network.send(new UavCameraSwitch(UavCameraState.SWITCH_EXIT_FEED, activeId));
 			}
 			EquipmentWorldRenderer.setControllerStickInput(0.0f, 0.0f, 0.0f, 0.0f);

@@ -81,7 +81,7 @@ use mcrs_minecraft_vanilla_inventory::{VanillaInventoryPlugin, VanillaInventoryR
 use mcrs_voxel::{BlockPos, BlockStateId, LocalPos, SectionPos};
 use sector0_protocol::messages::{
     ClientMessage, FPV_INPUT_FLAG_DETONATE_MANUAL, FPV_INPUT_FLAG_MOTORS_ARMED, FpvControlInputMsg,
-    ServerMessage, UAV_FLAG_OPERATOR_LIVE, UavCameraSwitchMsg, UavCommandMsg,
+    ImpactKind, ServerMessage, UAV_FLAG_OPERATOR_LIVE, UavCameraSwitchMsg, UavCommandMsg,
     UavEquipmentActionMsg, UavFlightPhase, UavLaunchOrderMsg, UavLauncherInteractMsg,
     UavPayloadDropMsg, UavStateEntry, UavWaypointEntry,
 };
@@ -2706,6 +2706,129 @@ fn manual_fpv_detonation_and_mavic_drops_emit_xray_hit_on_vehicle() {
             .iter()
             .any(|m| matches!(m, ServerMessage::XRayHit(x) if x.target_vehicle_id == tank4_id)),
         "HEDP dropped from Mavic onto Abrams OBB edge must emit ServerMessage::XRayHit for vehicle {tank4_id}"
+    );
+}
+
+#[test]
+fn manual_fpv_heat_airburst_at_standoff_does_not_penetrate_heavy_tank_armor() {
+    let mut s = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_, op_sess) = s.join_player_facing(
+        OP_UUID,
+        "StandoffHeatOp",
+        DVec3::new(0.0, ground_y, 0.0),
+        0.0,
+        0.0,
+    );
+    let op = s.player_entity(op_sess);
+    assert!(s.give_item(op, ITEM_ID_FPV_QUAD_10, 1, None));
+    assert!(s.give_item(op, ITEM_ID_UAV_BATTERY, 1, None));
+    assert!(s.give_item(op, ITEM_ID_PG7VL_WARHEAD, 1, None));
+    assert!(s.give_item(op, ITEM_ID_FPV_CONTROLLER, 1, None));
+    assert!(s.give_item(op, ITEM_ID_FPV_GOGGLES, 1, None));
+
+    let tank_pos = GlamDVec3::new(0.0, ground_y, -28.0);
+    let tank_id = s.spawn_vehicle("m1a2_sepv3_abrams", tank_pos, 0.0, 2);
+    s.ticks_all(2);
+
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 5,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, 0.0, -1.0],
+            drone_id: ITEM_ID_FPV_QUAD_10.to_owned(),
+            battery_installed: true,
+            payload_id: ITEM_ID_PG7VL_WARHEAD.to_owned(),
+            fiber_spool: false,
+        }),
+    );
+    s.ticks_all(1);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 3,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, 0.0, -1.0],
+            drone_id: ITEM_ID_FPV_QUAD_10.to_owned(),
+            battery_installed: true,
+            payload_id: ITEM_ID_PG7VL_WARHEAD.to_owned(),
+            fiber_spool: false,
+        }),
+    );
+    let fpv_id = decode_all_packets(&s.ticks_all(2))
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavSpawn(sp) => Some(sp.uav_id),
+            _ => None,
+        })
+        .expect("fpv spawned");
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavCameraSwitch(UavCameraSwitchMsg {
+            action: 0,
+            uav_id: fpv_id,
+        }),
+    );
+    s.ticks_all(1);
+
+    // Position armed PG-7VL FPV 3.5 m off the Abrams non-ERA rear-side hull (hull half-width 1.8 m -> +5.3 m X),
+    // where a 500 mm HEAT jet would penetrate the ~200 mm spaced+side RHA, but standoff HE blast/frag must not.
+    {
+        let world = s.dim_world();
+        let mut reg = world.resource_mut::<UavRegistry>();
+        let u = reg.find_uav_mut(fpv_id).expect("fpv active");
+        if let UavFlightDynamics::Quad(q) = &mut u.dynamics {
+            q.flight_time_s = 2.0;
+            q.warhead_armed = true;
+            q.pos = GlamDVec3::new(tank_pos.x + 5.3, ground_y + 1.15, tank_pos.z + 2.0);
+            q.prev_pos = q.pos;
+            q.vel = GlamDVec3::ZERO;
+        }
+    }
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::FpvControlInput(FpvControlInputMsg {
+            uav_id: fpv_id,
+            seq: 10,
+            flight_mode: 0,
+            throttle: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+            yaw: 0.0,
+            cam_tilt_deg: 25.0,
+            flags: FPV_INPUT_FLAG_MOTORS_ARMED | FPV_INPUT_FLAG_DETONATE_MANUAL,
+        }),
+    );
+    let msgs = decode_all_packets(&s.ticks_all(3));
+    let xray = msgs
+        .iter()
+        .find_map(|m| match m {
+            ServerMessage::XRayHit(x) if x.target_vehicle_id == tank_id => Some(x),
+            _ => None,
+        })
+        .expect("manual PG-7VL airburst 3.5 m from Abrams must emit XRayHit");
+    assert_eq!(
+        xray.impact_kind,
+        ImpactKind::NonPenetration,
+        "standoff PG-7VL airburst 3.5 m from Abrams must NOT penetrate heavy side armor like a direct 500 mm HEAT jet, got {:?}",
+        xray.impact_kind
+    );
+    assert!(
+        xray.penetration_mm <= 18.5,
+        "standoff PG-7VL airburst must resolve with capped HE blast/frag penetration (<= 18 mm), got {} mm",
+        xray.penetration_mm
+    );
+    assert!(
+        xray.spall_rays.is_empty(),
+        "standoff PG-7VL airburst must not spawn internal HEAT spall rays, got {}",
+        xray.spall_rays.len()
+    );
+    assert!(
+        !xray.target_knocked_out,
+        "standoff PG-7VL airburst 3.5 m away must not knock out Abrams"
     );
 }
 

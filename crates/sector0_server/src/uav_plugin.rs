@@ -1354,6 +1354,10 @@ fn queue_ordnance_detonation(
         OrdnanceKind::DropMunition if ord.id == ITEM_ID_VOG_17_DROP => BLAST_SOURCE_GRENADE_BLAST,
         _ => BLAST_SOURCE_EXPLOSION,
     };
+    let overpressure_plate_max_mm = match ord.shell_kind {
+        Some(ShellKind::He) => ord.pen_0deg_mm.clamp(6.0, 20.0),
+        _ => (ord.blast_power * 4.5).clamp(6.0, 20.0),
+    };
     explosions.write(ExplosionRequest {
         center: pos,
         in_dir,
@@ -1364,11 +1368,7 @@ fn queue_ordnance_detonation(
         exclude_player: None,
         tnt_eq_kg_override: Some(tnt_blast),
         blast_source_kind: source_kind,
-        overpressure_plate_max_mm: ord.pen_0deg_mm.max(if ord.blast_power >= 2.0 {
-            10.0
-        } else {
-            6.0
-        }),
+        overpressure_plate_max_mm,
         overpressure_reach_m: (ord.blast_radius_m * 0.85).clamp(1.8, 5.0),
         spawn_fuel_fire_count: 0,
         max_crater_depth_override: Some(crater_depth),
@@ -1440,7 +1440,11 @@ fn apply_vehicle_ordnance_hit(
         } else {
             DVec3::NEG_Y
         };
-        let probe_origin = entry_world - probe_dir * 0.45;
+        let inv_u = 1.0 / vspec.units_per_meter.max(1.0);
+        let hull_half = Vec3::from_array(vspec.mobility.hull_half_extents_u) * inv_u;
+        // Back the probe outside the hull/turret/ERA bounding sphere so it always strikes the facing exterior plate.
+        let outer_radius = f64::from(hull_half.max_element() + 2.5).max(5.5);
+        let probe_origin = aim_center - probe_dir * outer_radius;
         let probe_speed = speed_mps.max(40.0);
         if let Some(out) = resolve_vehicle_hit(
             vspec,
@@ -1669,7 +1673,7 @@ fn apply_proximity_vehicle_ordnance_hits(
             best = Some((alive, dist_m, v_ent, v_ro.id, v_ro.chassis.pos));
         }
     }
-    let (_, _, v_ent, veh_id, veh_pos) = best?;
+    let (_, hull_dist_m, v_ent, veh_id, veh_pos) = best?;
     let aim_center = veh_pos + DVec3::Y * 1.15;
     let to_center = aim_center - detonation_pos;
     let seg_dir = if to_center.length_squared() > 1e-6 {
@@ -1679,6 +1683,21 @@ fn apply_proximity_vehicle_ordnance_hits(
     };
     let prev = detonation_pos - seg_dir * 0.35;
     let norm = (-seg_dir).as_vec3().normalize_or(Vec3::Y);
+    let standoff_he_shell;
+    let effective_shell = if shell.kind == ShellKind::Heat && hull_dist_m > 0.65 {
+        // Shaped-charge jets disperse rapidly in air; beyond 0.65 m standoff resolve as HE blast/frag only.
+        let standoff_pen_0 = shell.pen_0deg_mm.min(18.0);
+        standoff_he_shell = ShellDef {
+            kind: ShellKind::He,
+            pen_0deg_mm: standoff_pen_0,
+            pen_60deg_mm: shell.pen_60deg_mm.min(10.0).min(standoff_pen_0 * 0.5),
+            spall_rays: 0,
+            ..shell.clone()
+        };
+        &standoff_he_shell
+    } else {
+        shell
+    };
     if apply_vehicle_ordnance_hit(
         source_id,
         owner_entity,
@@ -1688,7 +1707,7 @@ fn apply_proximity_vehicle_ordnance_hits(
         seg_dir,
         norm,
         impact_speed_mps.max(40.0),
-        shell,
+        effective_shell,
         blast_radius_m,
         vehicles,
         veh_catalog,
