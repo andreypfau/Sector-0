@@ -134,6 +134,7 @@ fn build_corpse_ragdoll_msg(
             (ProtoDismember::ZoneDestroyed, Some(to_proto_zone(z)))
         }
         DismembermentKind::FullBlastScatter => (ProtoDismember::FullBlastScatter, None),
+        DismembermentKind::Crushed => (ProtoDismember::Crushed, None),
     };
     CorpseRagdollMsg {
         entity_id,

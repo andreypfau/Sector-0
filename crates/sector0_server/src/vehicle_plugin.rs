@@ -3451,7 +3451,12 @@ pub(crate) fn process_vehicle_client_packets(
             | sector0_protocol::ClientMessage::RadioPttState(_)
             | sector0_protocol::ClientMessage::EwJammerConfig(_)
             | sector0_protocol::ClientMessage::EwJammerMountAction(_)
-            | sector0_protocol::ClientMessage::RadioUdpAuthRequest(_) => {}
+            | sector0_protocol::ClientMessage::RadioUdpAuthRequest(_)
+            | sector0_protocol::ClientMessage::MedicalSessionRequest(_)
+            | sector0_protocol::ClientMessage::MedicalActionCommit(_)
+            | sector0_protocol::ClientMessage::ProvisionConsumeAction(_)
+            | sector0_protocol::ClientMessage::MedicalInspectQuery(_)
+            | sector0_protocol::ClientMessage::MedicalRespawnRequest => {}
             sector0_protocol::ClientMessage::StrategicViewCenter(msg) => {
                 let Ok((_, _, _, _, _, med)) = players.get(pkt.entity) else {
                     continue;

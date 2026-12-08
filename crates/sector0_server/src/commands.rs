@@ -44,6 +44,7 @@ use crate::equipment_items::{
 };
 use crate::ew_jammer_plugin::EwJammerRegistry;
 use crate::intel_plugin::{TEAM_ENEMY, TEAM_FRIENDLY};
+use crate::medical_items::give_full_medkit;
 use crate::medical_plugin::{PlayerMedical, PlayerMedicalDamageEvent, build_medical_state_msg};
 use crate::net_bridge::broadcast_sector0;
 use crate::npc_plugin::{
@@ -140,6 +141,7 @@ enum S0Branch {
     RadioTestTxStop,
     RadioTestTxStopAll,
     RadioStatus,
+    GiveMedkit,
 }
 
 #[derive(Clone, Copy)]
@@ -273,6 +275,10 @@ fn build_s0_command(
     let _ = r
         .literal(radio, "status")
         .runs(S0Branch::RadioStatus)
+        .id()?;
+    let _ = r
+        .literal(root, "give_medkit")
+        .runs(S0Branch::GiveMedkit)
         .id()?;
     Ok(S0Command {
         spawn_id,
@@ -944,6 +950,41 @@ fn run_s0_command(
                 Feedback::Source,
             );
             Ok(1)
+        }
+        S0Branch::GiveMedkit => {
+            let Some(session) = caller_session else {
+                return Err(CommandFailure::failed());
+            };
+            let Some((p_entity, _, _, _, _, slots, game_mode)) = world
+                .players
+                .iter()
+                .find(|(_, o, _, _, _, _, _)| o.0 == session)
+            else {
+                return Err(CommandFailure::failed());
+            };
+            let Some(slots) = slots else {
+                return Err(CommandFailure(Text::text("Инвентарь игрока недоступен")));
+            };
+            let granted = give_full_medkit(
+                p_entity,
+                slots,
+                game_mode,
+                radio.table.as_deref(),
+                radio.vanilla_requests.is_some(),
+                radio.fallback_source.as_deref().map(|r| r.0),
+                &mut commands,
+            );
+            if granted == 0 {
+                return Err(CommandFailure(Text::text(
+                    "Нет свободных слотов в инвентаре для меднабора",
+                )));
+            }
+            output.success(
+                &call.invocation,
+                format!("Выдан полевой меднабор и пайки ({granted}/16 предметов)").into_text(),
+                Feedback::Source,
+            );
+            Ok(granted as i32)
         }
         S0Branch::RadioTestTx => {
             let Some(radio_state) = radio.radio_state.as_deref_mut() else {
