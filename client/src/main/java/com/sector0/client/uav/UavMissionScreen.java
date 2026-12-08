@@ -426,6 +426,7 @@ public final class UavMissionScreen extends Screen {
 
 		private String mode;
 		private int selectedLauncherId;
+		private int lastStrikeLauncherId = -1;
 		private int selectedActiveUavId;
 		private UavMissionPlan plan;
 		private int selectedWaypointIndex = -1;
@@ -454,8 +455,21 @@ public final class UavMissionScreen extends Screen {
 			this.packetSender = Objects.requireNonNull(packetSender, "packetSender");
 			this.strategicCamera = Objects.requireNonNull(strategicCamera, "strategicCamera");
 			this.mode = MODE_RECON_ORBIT.equals(initialMode) ? MODE_RECON_ORBIT : MODE_UAV_STRIKE;
-			this.selectedLauncherId = resolveInitialLauncherId(initialLauncherId);
-			this.selectedActiveUavId = resolveInitialActiveUavId();
+			if (MODE_RECON_ORBIT.equals(this.mode)) {
+				if (initialLauncherId > 0) {
+					this.lastStrikeLauncherId = initialLauncherId;
+				}
+				this.selectedLauncherId = -1;
+				this.selectedActiveUavId = resolveInitialActiveUavId();
+			} else {
+				this.selectedLauncherId = resolveInitialLauncherId(initialLauncherId);
+				if (this.selectedLauncherId > 0) {
+					this.lastStrikeLauncherId = this.selectedLauncherId;
+					this.selectedActiveUavId = -1;
+				} else {
+					this.selectedActiveUavId = resolveInitialActiveUavId();
+				}
+			}
 			rebuildPlanForContext();
 		}
 
@@ -523,9 +537,22 @@ public final class UavMissionScreen extends Screen {
 			persistActiveLauncherPlan();
 			this.mode = normalized;
 			if (MODE_RECON_ORBIT.equals(normalized)) {
-				this.selectedActiveUavId = findFirstFriendlyUavId(UavAssetRegistry.ID_RQ20_PUMA);
-			} else if (this.selectedLauncherId <= 0) {
-				this.selectedLauncherId = resolveInitialLauncherId(-1);
+				if (this.selectedLauncherId > 0) {
+					this.lastStrikeLauncherId = this.selectedLauncherId;
+				}
+				this.selectedLauncherId = -1;
+				this.selectedActiveUavId = findFirstFriendlyReconUavId();
+			} else {
+				int restored = isUsableFriendlyLauncher(this.lastStrikeLauncherId)
+					? this.lastStrikeLauncherId
+					: resolveInitialLauncherId(-1);
+				this.selectedLauncherId = restored;
+				if (this.selectedLauncherId > 0) {
+					this.lastStrikeLauncherId = this.selectedLauncherId;
+					this.selectedActiveUavId = -1;
+				} else {
+					this.selectedActiveUavId = findFirstFriendlyStrikeUavId();
+				}
 			}
 			rebuildPlanForContext();
 			syncStrategicOverlay();
@@ -537,11 +564,12 @@ public final class UavMissionScreen extends Screen {
 
 		public boolean selectLauncher(int launcherId) {
 			Optional<UavLauncherClientState> opt = worldState.uavLauncher(launcherId);
-			if (opt.isEmpty() || opt.get().teamId() != 1) {
+			if (opt.isEmpty() || opt.get().teamId() != 1 || opt.get().state() == UavLauncherClientState.STATE_DESPAWNED) {
 				return false;
 			}
 			persistActiveLauncherPlan();
 			this.selectedLauncherId = launcherId;
+			this.lastStrikeLauncherId = launcherId;
 			this.selectedActiveUavId = -1;
 			this.mode = MODE_UAV_STRIKE;
 			rebuildPlanForContext();
@@ -551,10 +579,15 @@ public final class UavMissionScreen extends Screen {
 
 		public boolean selectActiveUav(int uavId) {
 			Optional<UavClientEntity> opt = worldState.activeUav(uavId);
-			if (opt.isEmpty() || opt.get().teamId() != 1) {
+			if (opt.isEmpty()
+				|| opt.get().teamId() != 1
+				|| !isStrategicMissionUavSpec(opt.get().specId())) {
 				return false;
 			}
 			persistActiveLauncherPlan();
+			if (this.selectedLauncherId > 0) {
+				this.lastStrikeLauncherId = this.selectedLauncherId;
+			}
 			UavClientEntity uav = opt.get();
 			this.selectedActiveUavId = uavId;
 			this.selectedLauncherId = -1;
@@ -582,17 +615,15 @@ public final class UavMissionScreen extends Screen {
 		}
 
 		public double[] currentOriginPos() {
-			if (selectedLauncherId > 0) {
+			if (MODE_UAV_STRIKE.equals(mode) && selectedLauncherId > 0) {
 				UavLauncherClientState launcher = worldState.uavLauncher(selectedLauncherId).orElse(null);
 				if (launcher != null) {
 					return launcher.pos();
 				}
 			}
-			if (selectedActiveUavId > 0) {
-				UavClientEntity uav = worldState.activeUav(selectedActiveUavId).orElse(null);
-				if (uav != null) {
-					return ArtilleryWorldOverlayRenderer.resolveUavPosAtFrameNs(uav, System.nanoTime());
-				}
+			UavClientEntity uav = activeSelectedUav();
+			if (uav != null) {
+				return ArtilleryWorldOverlayRenderer.resolveUavPosAtFrameNs(uav, System.nanoTime());
 			}
 			return operatorOriginPos != null ? operatorOriginPos.clone() : null;
 		}
@@ -892,7 +923,7 @@ public final class UavMissionScreen extends Screen {
 		}
 
 		public UavLauncherClientState activeArmedLauncher() {
-			if (selectedLauncherId <= 0) {
+			if (!MODE_UAV_STRIKE.equals(mode) || selectedLauncherId <= 0) {
 				return null;
 			}
 			UavLauncherClientState launcher = worldState.uavLauncher(selectedLauncherId).orElse(null);
@@ -907,7 +938,48 @@ public final class UavMissionScreen extends Screen {
 				return null;
 			}
 			UavClientEntity uav = worldState.activeUav(selectedActiveUavId).orElse(null);
-			return (uav != null && uav.teamId() == 1) ? uav : null;
+			if (uav == null || uav.teamId() != 1 || !isStrategicMissionUavSpec(uav.specId())) {
+				return null;
+			}
+			boolean expectedRecon = MODE_RECON_ORBIT.equals(mode);
+			boolean isRecon = UavAssetRegistry.ID_RQ20_PUMA.equals(uav.specId());
+			return expectedRecon == isRecon ? uav : null;
+		}
+
+		public List<UavClientEntity> modeSelectableActiveUavs() {
+			boolean reconMode = MODE_RECON_ORBIT.equals(mode);
+			List<UavClientEntity> out = new ArrayList<>();
+			for (UavClientEntity uav : worldState.activeUavs()) {
+				if (uav.teamId() != 1 || !isStrategicMissionUavSpec(uav.specId())) {
+					continue;
+				}
+				boolean match = reconMode
+					? UavAssetRegistry.ID_RQ20_PUMA.equals(uav.specId())
+					: isStrikeMissionUavSpec(uav.specId());
+				if (match) {
+					out.add(uav);
+				}
+			}
+			return out;
+		}
+
+		public List<UavClientEntity> strategicWorldUavs() {
+			List<UavClientEntity> out = new ArrayList<>();
+			for (UavClientEntity uav : worldState.activeUavs()) {
+				if (uav.teamId() == 1 && isStrategicMissionUavSpec(uav.specId())) {
+					out.add(uav);
+				}
+			}
+			return out;
+		}
+
+		private boolean isUsableFriendlyLauncher(int launcherId) {
+			if (launcherId <= 0) {
+				return false;
+			}
+			Optional<UavLauncherClientState> opt = worldState.uavLauncher(launcherId);
+			return opt.isEmpty()
+				|| (opt.get().teamId() == 1 && opt.get().state() != UavLauncherClientState.STATE_DESPAWNED);
 		}
 
 		public void persistActiveLauncherPlan() {
@@ -917,11 +989,11 @@ public final class UavMissionScreen extends Screen {
 		}
 
 		private int resolveInitialLauncherId(int requestedId) {
-			if (requestedId > 0) {
-				return requestedId;
-			}
 			if (!MODE_UAV_STRIKE.equals(mode)) {
 				return -1;
+			}
+			if (requestedId > 0) {
+				return requestedId;
 			}
 			for (UavLauncherClientState l : worldState.uavLaunchers()) {
 				if (l.teamId() == 1 && l.state() == UavLauncherClientState.STATE_ARMED) {
@@ -938,19 +1010,31 @@ public final class UavMissionScreen extends Screen {
 
 		private int resolveInitialActiveUavId() {
 			if (MODE_RECON_ORBIT.equals(mode)) {
-				int pumaId = findFirstFriendlyUavId(UavAssetRegistry.ID_RQ20_PUMA);
-				return pumaId > 0 ? pumaId : findFirstFriendlyUavId(null);
+				return findFirstFriendlyReconUavId();
 			}
 			if (selectedLauncherId <= 0) {
-				int lancetId = findFirstFriendlyUavId(UavAssetRegistry.ID_LANCET_3);
-				return lancetId > 0 ? lancetId : findFirstFriendlyUavId(null);
+				return findFirstFriendlyStrikeUavId();
 			}
 			return -1;
 		}
 
+		private int findFirstFriendlyReconUavId() {
+			return findFirstFriendlyUavId(UavAssetRegistry.ID_RQ20_PUMA);
+		}
+
+		private int findFirstFriendlyStrikeUavId() {
+			int lancetId = findFirstFriendlyUavId(UavAssetRegistry.ID_LANCET_3);
+			if (lancetId > 0) {
+				return lancetId;
+			}
+			return findFirstFriendlyUavId(UavAssetRegistry.ID_SHAHED_136);
+		}
+
 		private int findFirstFriendlyUavId(String specFilter) {
 			for (UavClientEntity uav : worldState.activeUavs()) {
-				if (uav.teamId() == 1 && (specFilter == null || specFilter.equals(uav.specId()))) {
+				if (uav.teamId() == 1
+					&& isStrategicMissionUavSpec(uav.specId())
+					&& (specFilter == null || specFilter.equals(uav.specId()))) {
 					return uav.uavId();
 				}
 			}
@@ -1087,6 +1171,24 @@ public final class UavMissionScreen extends Screen {
 	}
 
 	// ---- Public Static Helpers & Plan Persistence (Shared with Task 12 UavLauncherControlScreen) ----
+
+	public static boolean isStrategicMissionUavSpec(String specId) {
+		return UavAssetRegistry.ID_SHAHED_136.equals(specId)
+			|| UavAssetRegistry.ID_LANCET_3.equals(specId)
+			|| UavAssetRegistry.ID_RQ20_PUMA.equals(specId);
+	}
+
+	public static boolean isStrikeMissionUavSpec(String specId) {
+		return UavAssetRegistry.ID_SHAHED_136.equals(specId)
+			|| UavAssetRegistry.ID_LANCET_3.equals(specId);
+	}
+
+	public static String strategicChipLabel(UavClientEntity uav) {
+		if (uav == null || !isStrategicMissionUavSpec(uav.specId())) {
+			return null;
+		}
+		return profileForSpec(uav.specId()).displayName() + " #" + uav.uavId();
+	}
 
 	public static String uavSpecForLauncherSpec(String launcherSpecId) {
 		if (UavAssetRegistry.ID_LANCET_3_CATAPULT.equals(launcherSpecId)) {
@@ -1388,10 +1490,11 @@ public final class UavMissionScreen extends Screen {
 			}
 		}
 
-		// 4. Active friendly airborne UAVs.
+		// 4. Active friendly strategic airborne UAVs (never misclassify/control quadrotors fpv_quad_10 / mavic_3t!).
 		long frameNs = System.nanoTime();
-		for (UavClientEntity uav : controller.worldState().activeUavs()) {
-			if (uav.teamId() != 1) {
+		for (UavClientEntity uav : controller.strategicWorldUavs()) {
+			String lbl = strategicChipLabel(uav);
+			if (lbl == null) {
 				continue;
 			}
 			double[] pos = ArtilleryWorldOverlayRenderer.resolveUavPosAtFrameNs(uav, frameNs);
@@ -1407,7 +1510,6 @@ public final class UavMissionScreen extends Screen {
 			int bx = Math.round(sc[0]);
 			int by = Math.round(sc[1]);
 			ArtilleryMapScreen.drawTacticalBlipIcon(gfx, bx, by, kind, col);
-			String lbl = profileForSpec(uav.specId()).displayName() + " #" + uav.uavId();
 			gfx.text(this.font, lbl, bx + 6, by - 4, col, true);
 		}
 
@@ -1548,29 +1650,31 @@ public final class UavMissionScreen extends Screen {
 	private void renderSelectorChips(GuiGraphicsExtractor gfx) {
 		int curY = 24;
 		int curX = 6;
-		for (UavLauncherClientState launcher : controller.worldState().uavLaunchers()) {
-			if (launcher.teamId() != 1 || launcher.state() == UavLauncherClientState.STATE_DESPAWNED) {
-				continue;
+		if (MODE_UAV_STRIKE.equals(controller.mode())) {
+			for (UavLauncherClientState launcher : controller.worldState().uavLaunchers()) {
+				if (launcher.teamId() != 1 || launcher.state() == UavLauncherClientState.STATE_DESPAWNED) {
+					continue;
+				}
+				boolean sel = launcher.launcherId() == controller.selectedLauncherId();
+				String lbl = "ПУ #" + launcher.launcherId() + " (" + profileForSpec(uavSpecForLauncherSpec(launcher.specId())).displayName() + ")";
+				int w = Math.min(148, this.font.width(lbl) + 10);
+				if (curY + 16 > this.height - BOTTOM_BAR_HEIGHT_PX - 16) {
+					break;
+				}
+				int accent = launcher.state() == UavLauncherClientState.STATE_ARMED ? COL_READY : COL_WARN;
+				panelButtons.add(new PanelButton(
+					"l_" + launcher.launcherId(), curX, curY, w, 15, lbl, sel, true, accent,
+					() -> controller.selectLauncher(launcher.launcherId())
+				));
+				curY += 18;
 			}
-			boolean sel = launcher.launcherId() == controller.selectedLauncherId();
-			String lbl = "ПУ #" + launcher.launcherId() + " (" + profileForSpec(uavSpecForLauncherSpec(launcher.specId())).displayName() + ")";
-			int w = Math.min(148, this.font.width(lbl) + 10);
-			if (curY + 16 > this.height - BOTTOM_BAR_HEIGHT_PX - 16) {
-				break;
-			}
-			int accent = launcher.state() == UavLauncherClientState.STATE_ARMED ? COL_READY : COL_WARN;
-			panelButtons.add(new PanelButton(
-				"l_" + launcher.launcherId(), curX, curY, w, 15, lbl, sel, true, accent,
-				() -> controller.selectLauncher(launcher.launcherId())
-			));
-			curY += 18;
 		}
-		for (UavClientEntity uav : controller.worldState().activeUavs()) {
-			if (uav.teamId() != 1) {
+		for (UavClientEntity uav : controller.modeSelectableActiveUavs()) {
+			String lbl = strategicChipLabel(uav);
+			if (lbl == null) {
 				continue;
 			}
 			boolean sel = uav.uavId() == controller.selectedActiveUavId();
-			String lbl = profileForSpec(uav.specId()).displayName() + " #" + uav.uavId();
 			int w = Math.min(148, this.font.width(lbl) + 10);
 			if (curY + 16 > this.height - BOTTOM_BAR_HEIGHT_PX - 16) {
 				break;

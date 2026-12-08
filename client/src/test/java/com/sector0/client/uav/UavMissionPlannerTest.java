@@ -33,6 +33,7 @@ import com.sector0.client.uav.UavMissionScreen.SharpTurnWarning;
 import com.sector0.client.uav.UavMissionScreen.UavMissionPlan;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import org.joml.Matrix4f;
 import org.joml.Quaternionf;
 import org.junit.jupiter.api.Test;
@@ -142,6 +143,8 @@ class UavMissionPlannerTest {
 		assertEquals(UavMissionScreen.TERMINAL_DIRECT_DIVE, directOrder.terminalMode());
 		assertEquals(80.0f, directOrder.defaultCruiseAltM(), 1e-4f);
 		assertEquals(2, directOrder.waypoints().size());
+		assertEquals(70.0f, directOrder.waypoints().get(0).cruiseAltM(), 1e-4f);
+		assertEquals(80.0f, directOrder.waypoints().get(1).cruiseAltM(), 1e-4f);
 		assertArrayEquals(new double[] {220.0, -60.0, -580.0}, directOrder.targetPos(), 1e-6);
 		assertEquals(directOrder, Sector0Codec.decodeClient(Sector0Codec.encodeClient(directOrder)));
 
@@ -342,6 +345,157 @@ class UavMissionPlannerTest {
 		assertEquals(UavAssetRegistry.ID_LANCET_3, controller.plan().uavSpecId());
 
 		UavMissionScreen.clearAllSavedPlans();
+	}
+
+	@Test
+	void modeSwitchingIsolatesLauncherAndReconActiveUavWithoutCrossLeak() {
+		UavMissionScreen.clearAllSavedPlans();
+
+		ClientWorldState world = new ClientWorldState();
+		world.apply(new UavLauncherState(
+			17, 1, UavAssetRegistry.ID_SHAHED_LAUNCHER_RAIL, new double[] {10.0, -60.0, 20.0}, 0.0f,
+			UavLauncherClientState.STATE_ARMED, 1.0f, 2
+		), 100L);
+		world.apply(new UavSpawn(
+			51, 0, 101, 1, UavAssetRegistry.ID_RQ20_PUMA, "", 0,
+			new double[] {180.0, 105.0, -240.0}, new float[] {0.0f, 0.0f, -18.0f},
+			0.0f, 0.0f, 0.0f, UavMissionScreen.TERMINAL_LOITER_ORBIT, 170.0f,
+			List.of(), new double[] {220.0, -60.0, -400.0}
+		), 100L, 100_000_000L);
+
+		List<ClientMessage> sent = new ArrayList<>();
+		SatelliteTileCache tileCache = new SatelliteTileCache();
+		ArtilleryStrategicCamera stratCam = new ArtilleryStrategicCamera();
+		MissionController controller = new MissionController(
+			world, tileCache, sent::add, stratCam, 17, UavMissionScreen.MODE_UAV_STRIKE
+		);
+		controller.activateStrategicCamera(0.0, -60.0, 0.0);
+
+		// Initially in UAV_STRIKE: launcher #17 selected, no active UAV leaked, origin matches launcher #17.
+		assertEquals(17, controller.selectedLauncherId());
+		assertEquals(-1, controller.selectedActiveUavId());
+		assertArrayEquals(new double[] {10.0, -60.0, 20.0}, controller.currentOriginPos(), 1e-6);
+		assertFalse(controller.canTakeControlOfActiveUav());
+		controller.plan().addWaypoint(90.0, -250.0);
+		controller.plan().setTarget(150.0, -60.0, -350.0);
+		controller.syncStrategicOverlay();
+
+		// Switch to RECON_ORBIT: launcher MUST clear to -1, Puma #51 selected, Space sends RETARGET (NOT UavLaunchOrder).
+		controller.toggleMode();
+		assertEquals(UavMissionScreen.MODE_RECON_ORBIT, controller.mode());
+		assertEquals(-1, controller.selectedLauncherId());
+		assertEquals(51, controller.selectedActiveUavId());
+		assertTrue(controller.canTakeControlOfActiveUav());
+		assertNull(controller.activeArmedLauncher());
+		double[] reconOrigin = controller.currentOriginPos();
+		assertEquals(180.0, reconOrigin[0], 1e-4);
+		assertEquals(-240.0, reconOrigin[2], 1e-4);
+
+		controller.plan().setTarget(260.0, -60.0, -480.0);
+		assertTrue(controller.executePrimaryAction());
+		assertEquals(new UavCommand(51, UavMissionScreen.UAV_CMD_RETARGET, Optional.of(new double[] {260.0, -60.0, -480.0})), sent.getLast());
+
+		// Switch back to UAV_STRIKE: launcher #17 restored, active UAV cleared to -1, Space sends UavLaunchOrder(17).
+		controller.toggleMode();
+		assertEquals(UavMissionScreen.MODE_UAV_STRIKE, controller.mode());
+		assertEquals(17, controller.selectedLauncherId());
+		assertEquals(-1, controller.selectedActiveUavId());
+		assertFalse(controller.canTakeControlOfActiveUav());
+		assertArrayEquals(new double[] {10.0, -60.0, 20.0}, controller.currentOriginPos(), 1e-6);
+		assertTrue(controller.executePrimaryAction());
+		assertTrue(sent.getLast() instanceof UavLaunchOrder);
+		assertEquals(17, ((UavLaunchOrder) sent.getLast()).launcherId());
+
+		// With NO launchers at all, switching RECON_ORBIT -> UAV_STRIKE must NOT retain rq20_puma #51!
+		ClientWorldState reconOnlyWorld = new ClientWorldState();
+		reconOnlyWorld.apply(new UavSpawn(
+			51, 0, 101, 1, UavAssetRegistry.ID_RQ20_PUMA, "", 0,
+			new double[] {180.0, 105.0, -240.0}, new float[] {0.0f, 0.0f, -18.0f},
+			0.0f, 0.0f, 0.0f, UavMissionScreen.TERMINAL_LOITER_ORBIT, 170.0f,
+			List.of(), new double[] {220.0, -60.0, -400.0}
+		), 100L, 100_000_000L);
+		List<ClientMessage> noLeakSent = new ArrayList<>();
+		MissionController reconOnlyCtrl = new MissionController(
+			reconOnlyWorld, tileCache, noLeakSent::add, new ArtilleryStrategicCamera(), -1, UavMissionScreen.MODE_RECON_ORBIT
+		);
+		assertEquals(51, reconOnlyCtrl.selectedActiveUavId());
+		reconOnlyCtrl.toggleMode();
+		assertEquals(UavMissionScreen.MODE_UAV_STRIKE, reconOnlyCtrl.mode());
+		assertEquals(-1, reconOnlyCtrl.selectedLauncherId());
+		assertEquals(-1, reconOnlyCtrl.selectedActiveUavId());
+		assertNull(reconOnlyCtrl.activeSelectedUav());
+		assertFalse(reconOnlyCtrl.executePrimaryAction());
+		assertTrue(noLeakSent.isEmpty(), "Puma must never receive UAV_CMD_DIVE_NOW when toggling into UAV_STRIKE");
+
+		UavMissionScreen.clearAllSavedPlans();
+	}
+
+	@Test
+	void quadrotorsNeverSelectedMisclassifiedAsShahedOrCommandedToDive() {
+		assertTrue(UavMissionScreen.isStrategicMissionUavSpec(UavAssetRegistry.ID_SHAHED_136));
+		assertTrue(UavMissionScreen.isStrategicMissionUavSpec(UavAssetRegistry.ID_LANCET_3));
+		assertTrue(UavMissionScreen.isStrategicMissionUavSpec(UavAssetRegistry.ID_RQ20_PUMA));
+		assertFalse(UavMissionScreen.isStrategicMissionUavSpec(UavAssetRegistry.ID_FPV_QUAD_10));
+		assertFalse(UavMissionScreen.isStrategicMissionUavSpec(UavAssetRegistry.ID_MAVIC_3T));
+
+		ClientWorldState world = new ClientWorldState();
+		world.apply(new UavSpawn(
+			81, 0, 101, 1, UavAssetRegistry.ID_FPV_QUAD_10, "pg7vl_fpv", 0,
+			new double[] {20.0, -45.0, -60.0}, new float[] {0.0f, 0.0f, -12.0f},
+			0.0f, 0.0f, 0.0f, 0, 0.0f, List.of(), new double[] {0.0, -60.0, 0.0}
+		), 100L, 100_000_000L);
+		world.apply(new UavSpawn(
+			82, 0, 101, 1, UavAssetRegistry.ID_MAVIC_3T, "vog_17_drop", 0,
+			new double[] {-30.0, -30.0, -90.0}, new float[] {0.0f, 0.0f, -8.0f},
+			0.0f, 0.0f, 0.0f, 0, 0.0f, List.of(), new double[] {0.0, -60.0, 0.0}
+		), 100L, 100_000_000L);
+
+		List<ClientMessage> sent = new ArrayList<>();
+		MissionController strikeCtrl = new MissionController(
+			world, new SatelliteTileCache(), sent::add, new ArtilleryStrategicCamera(),
+			-1, UavMissionScreen.MODE_UAV_STRIKE
+		);
+		assertEquals(-1, strikeCtrl.selectedActiveUavId());
+		assertTrue(strikeCtrl.modeSelectableActiveUavs().isEmpty());
+		assertTrue(strikeCtrl.strategicWorldUavs().isEmpty());
+		assertFalse(strikeCtrl.selectActiveUav(81));
+		assertFalse(strikeCtrl.selectActiveUav(82));
+		assertFalse(strikeCtrl.onKeyPressed(InputConstants.KEY_SPACE));
+		assertTrue(sent.isEmpty(), "fpv_quad_10 and mavic_3t must never receive UAV_CMD_DIVE_NOW");
+
+		// Even in RECON_ORBIT, quadrotors are never auto-selected or shown.
+		MissionController reconCtrl = new MissionController(
+			world, new SatelliteTileCache(), sent::add, new ArtilleryStrategicCamera(),
+			-1, UavMissionScreen.MODE_RECON_ORBIT
+		);
+		assertEquals(-1, reconCtrl.selectedActiveUavId());
+		assertTrue(reconCtrl.modeSelectableActiveUavs().isEmpty());
+
+		// Labels for quadrotors must return null (never fallback to "Shahed-136").
+		for (ClientWorldState.UavClientEntity uav : world.activeUavs()) {
+			String lbl = UavMissionScreen.strategicChipLabel(uav);
+			assertNull(lbl);
+		}
+
+		// Add Lancet-3 (#84) and RQ-20 Puma (#85) and verify strict mode + strategic filtering.
+		world.apply(new UavSpawn(
+			84, 29, 101, 1, UavAssetRegistry.ID_LANCET_3, "lancet_3_kz6", 0,
+			new double[] {50.0, 45.0, -210.0}, new float[] {0.0f, 0.0f, -28.0f},
+			0.0f, 0.0f, 0.0f, UavMissionScreen.TERMINAL_LOITER_ORBIT, 95.0f,
+			List.of(), new double[] {90.0, -60.0, -350.0}
+		), 150L, 150_000_000L);
+		world.apply(new UavSpawn(
+			85, 0, 101, 1, UavAssetRegistry.ID_RQ20_PUMA, "", 0,
+			new double[] {120.0, 110.0, -300.0}, new float[] {0.0f, 0.0f, -18.0f},
+			0.0f, 0.0f, 0.0f, UavMissionScreen.TERMINAL_LOITER_ORBIT, 170.0f,
+			List.of(), new double[] {160.0, -60.0, -420.0}
+		), 150L, 150_000_000L);
+
+		assertEquals(List.of(84), strikeCtrl.modeSelectableActiveUavs().stream().map(u -> u.uavId()).toList());
+		assertEquals(List.of(85), reconCtrl.modeSelectableActiveUavs().stream().map(u -> u.uavId()).toList());
+		assertEquals(List.of(84, 85), strikeCtrl.strategicWorldUavs().stream().map(u -> u.uavId()).toList());
+		assertEquals("Lancet-3 #84", UavMissionScreen.strategicChipLabel(world.activeUav(84).orElseThrow()));
+		assertEquals("RQ-20 Puma #85", UavMissionScreen.strategicChipLabel(world.activeUav(85).orElseThrow()));
 	}
 
 	private static Matrix4f buildReverseZViewRotProj(float yawDeg, float pitchDeg, int w, int h) {
