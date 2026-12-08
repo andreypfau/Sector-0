@@ -257,6 +257,19 @@ public final class WeaponShaderBridge {
 	}
 
 	/**
+	 * True only when the local camera is actively rendering first-person hands with a live projected
+	 * magnified 3D ocular lens, preventing stale 1P scope DoF/chromatic rings in F5 or menu views.
+	 */
+	public static boolean shouldApplyOcularScopePostFx(
+		boolean firstPersonView,
+		boolean handsHidden,
+		boolean lensVisible,
+		boolean magnifiedOcularActive
+	) {
+		return firstPersonView && !handsHidden && lensVisible && magnifiedOcularActive;
+	}
+
+	/**
 	 * Updates live frame inputs from world rendering (flashlight glare, barrel heat shimmer, 3D ocular lens
 	 * screen projection + peripheral DoF, and primary NVG/flashlight spotlight in camera view space).
 	 */

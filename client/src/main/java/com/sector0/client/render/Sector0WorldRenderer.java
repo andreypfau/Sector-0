@@ -4750,14 +4750,21 @@ public final class Sector0WorldRenderer {
 		float lensV = 0.5f;
 		float lensRadiusY = 0.0f;
 		float chrom = 0.0f;
+		boolean firstPersonView = mc != null && mc.options != null && mc.options.getCameraType().isFirstPerson();
+		boolean handsHidden = com.sector0.client.radio.EquipmentWorldRenderer.shouldHideFirstPersonHands();
+		if (!firstPersonView || handsHidden) {
+			ws.clearProjectedOcularLens();
+		}
 		if (!UavCameraState.shared().isActive()
 			&& ws.isHoldingFirearm()
 			&& !ws.isCustomizeMode()
-			&& worldState.localSeat().isEmpty()
-			&& ws.isLensProjectedVisible()) {
+			&& worldState.localSeat().isEmpty()) {
 			String opticId = ws.equippedAttachment(AttachSlotKind.OPTIC);
-			if (WeaponOpticReticleRenderer.isMagnifiedOcular3DActive(
+			boolean ocularActive = WeaponOpticReticleRenderer.isMagnifiedOcular3DActive(
 				opticId, ws.isBackupIronsActive(), ws.adsProgress01(), ws.isCustomizeMode()
+			);
+			if (WeaponShaderBridge.shouldApplyOcularScopePostFx(
+				firstPersonView, handsHidden, ws.isLensProjectedVisible(), ocularActive
 			)) {
 				lensU = ws.lensScreenU();
 				lensV = ws.lensScreenV();

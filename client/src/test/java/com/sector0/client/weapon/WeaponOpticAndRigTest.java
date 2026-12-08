@@ -4,12 +4,15 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import com.sector0.client.model.GeoModel;
 import com.sector0.client.model.GeoModel.GeoBone;
+import com.sector0.client.protocol.Sector0Messages.WeaponStateSync;
 import com.sector0.client.weapon.WeaponAssetRegistry.WeaponModelAssets;
 import com.sector0.client.weapon.WeaponOpticReticleRenderer.EyeReliefShadowParams;
+import com.sector0.client.weapon.WeaponOpticReticleRenderer.OcularPlaneBasis;
 import com.sector0.client.weapon.WeaponSpecLoader.AttachmentDef;
 import com.sector0.client.weapon.WeaponSpecLoader.WeaponCatalog;
 import java.util.List;
 import net.minecraft.resources.Identifier;
+import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.junit.jupiter.api.Test;
 
@@ -126,6 +129,48 @@ final class WeaponOpticAndRigTest {
 
 		assertTrue(ironsOnly.isFinite() && ironsOnly.y < -0.05f && ironsOnly.z < -0.10f);
 		assertTrue(missingBones.isFinite() && missingBones.y < -0.05f && missingBones.z < -0.10f);
+	}
+
+	@Test
+	void ocularBasisStaysRightHandedAndFrontFacingUnderMirrorScale() {
+		// Exact mirrorScale transform (det < 0: X mirrored) placed 0.15 m in front of eye along -Z
+		Matrix4f mirroredViewFromLens = new Matrix4f()
+			.translation(0.0f, 0.0f, -0.15f)
+			.scale(-0.035f, 0.035f, 0.035f);
+		OcularPlaneBasis basis = WeaponOpticReticleRenderer.resolveViewFacingOcularBasis(mirroredViewFromLens);
+		assertNotNull(basis);
+		// rightV MUST point screen-RIGHT (+X), never mirrored to -X!
+		assertTrue(basis.rightV().x > 0.99f, "rightV must point screen-right (+X) under mirrorScale, got " + basis.rightV());
+		assertTrue(basis.upV().y > 0.99f, "upV must point screen-up (+Y), got " + basis.upV());
+		assertTrue(basis.backV().z > 0.99f, "backV must face camera (+Z), got " + basis.backV());
+		// Cross product rightV x upV must point toward camera (+backV) so CCW quads are NEVER back-face culled!
+		Vector3f windingNormal = new Vector3f(basis.rightV()).cross(basis.upV());
+		assertTrue(windingNormal.dot(basis.backV()) > 0.99f,
+			"reticle & eye-relief winding must be CCW front-facing toward eye, dot=" + windingNormal.dot(basis.backV()));
+	}
+
+	@Test
+	void swappingOpticResetsBackupIronsAndNonBackupScopeIgnoresFlag() {
+		// 1P78 has no backup irons, so even a stale backupIronsActive=true must NEVER disable its 3D ocular scope
+		assertTrue(WeaponOpticReticleRenderer.isMagnifiedOcular3DActive("optic_1p78_kashtan", true, 0.90f, false));
+		assertFalse(WeaponOpticReticleRenderer.isMagnifiedOcular3DActive("optic_acog_ta31", true, 0.90f, false));
+
+		WeaponClientState ws = new WeaponClientState();
+		WeaponStateSync acogSync = new WeaponStateSync(
+			"ak12_2023", 1, "mag_ak12_30", 30, 30, 0, 0, false, 0, 0, 0,
+			List.of("optic_acog_ta31", "", "", "", "mag_ak12_30"), 0
+		);
+		ws.onWeaponStateSync(acogSync, 1000L);
+		ws.toggleBackupIrons();
+		assertTrue(ws.isBackupIronsActive());
+
+		// Swapping optic slot from ACOG -> 1P78 via C customize sync must reset backupIronsActive!
+		WeaponStateSync kashtanSync = new WeaponStateSync(
+			"ak12_2023", 1, "mag_ak12_30", 30, 30, 0, 0, false, 0, 0, 0,
+			List.of("optic_1p78_kashtan", "", "", "", "mag_ak12_30"), 0
+		);
+		ws.onWeaponStateSync(kashtanSync, 1200L);
+		assertFalse(ws.isBackupIronsActive(), "swapping optic in customize mode must clear backupIronsActive");
 	}
 
 	private static GeoBone dummyBone(String name, String parent, float px, float py, float pz) {

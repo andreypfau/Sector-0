@@ -308,11 +308,16 @@ public final class WeaponClientState {
 		List<String> incoming = sync.equippedAttachments();
 		for (int i = 0; i < 5; i++) {
 			String nextAtt = i < incoming.size() ? incoming.get(i) : "";
-			if (prev != null && !Objects.equals(activeAttachments[i], nextAtt)) {
+			String normNext = nextAtt == null ? "" : nextAtt;
+			boolean changed = !Objects.equals(activeAttachments[i], normNext);
+			if (changed && i == AttachSlotKind.OPTIC.index()) {
+				this.backupIronsActive = false;
+			}
+			if (prev != null && changed) {
 				lastSwappedSlot = AttachSlotKind.fromWireTag(i);
 				attachSwapAnimS = 0.42f;
 			}
-			activeAttachments[i] = nextAtt == null ? "" : nextAtt;
+			activeAttachments[i] = normNext;
 		}
 		if (activeAttachments[AttachSlotKind.MAG.index()].isEmpty() && !sync.magId().isEmpty()) {
 			activeAttachments[AttachSlotKind.MAG.index()] = sync.magId();

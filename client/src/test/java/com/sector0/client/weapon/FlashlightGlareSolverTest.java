@@ -213,6 +213,14 @@ final class FlashlightGlareSolverTest {
 		assertTrue(highDof > 0.20f && highDof <= 0.45f, "HIGH peripheral DoF must be gentle (0.20..0.45), got " + highDof);
 		assertTrue(medDof > 0.15f && medDof <= highDof, "MEDIUM DoF must scale cleanly <= HIGH, got " + medDof);
 		assertTrue(lowDof > 0.05f && lowDof <= medDof, "LOW DoF must scale cleanly <= MEDIUM, got " + lowDof);
+
+		// F5 third-person or hidden-hand screens must NEVER apply stale 1P ocular scope post-FX!
+		assertTrue(WeaponShaderBridge.shouldApplyOcularScopePostFx(true, false, true, true));
+		assertFalse(WeaponShaderBridge.shouldApplyOcularScopePostFx(false, false, true, true),
+			"F5 third-person camera must suppress stale 1P ocular scope FX");
+		assertFalse(WeaponShaderBridge.shouldApplyOcularScopePostFx(true, true, true, true),
+			"hidden 1P hands must suppress stale 1P ocular scope FX");
+		assertFalse(WeaponShaderBridge.shouldApplyOcularScopePostFx(true, false, false, true));
 	}
 
 	private static byte[] readResourceBytes(String path) throws IOException {

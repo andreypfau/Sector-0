@@ -79,6 +79,56 @@ public final class WeaponOpticReticleRenderer {
 	}
 
 	/**
+	 * Right-handed camera-facing orthonormal basis of an optic glass/reticle plane in view space,
+	 * immune to negative-determinant X-mirroring ({@code mirrorScale}) so reticles and shadows are
+	 * never horizontally mirrored or back-face culled.
+	 */
+	public record OcularPlaneBasis(
+		Vector3f centerV,
+		Vector3f rightV,
+		Vector3f upV,
+		Vector3f backV
+	) {
+	}
+
+	/**
+	 * Computes an orthonormal right-handed view-space basis {@code (rightV, upV, backV)} facing the camera
+	 * from {@code viewFromPlane}, returning {@code null} if degenerate or behind the near plane.
+	 */
+	public static OcularPlaneBasis resolveViewFacingOcularBasis(Matrix4f viewFromPlane) {
+		if (viewFromPlane == null) {
+			return null;
+		}
+		Vector3f centerV = viewFromPlane.transformPosition(new Vector3f(0.0f, 0.0f, 0.0f));
+		if (!centerV.isFinite() || centerV.z >= -0.02f) {
+			return null;
+		}
+		Vector3f backV = viewFromPlane.transformDirection(new Vector3f(0.0f, 0.0f, 1.0f));
+		Vector3f rawUpV = viewFromPlane.transformDirection(new Vector3f(0.0f, 1.0f, 0.0f));
+		if (!backV.isFinite() || !rawUpV.isFinite()
+			|| backV.lengthSquared() < 1e-6f || rawUpV.lengthSquared() < 1e-6f) {
+			return null;
+		}
+		backV.normalize();
+		// Ensure +backV always points toward the camera at the origin (-centerV)
+		if (backV.dot(-centerV.x, -centerV.y, -centerV.z) < 0.0f) {
+			backV.negate();
+		}
+		rawUpV.normalize();
+		Vector3f rightV = rawUpV.cross(backV, new Vector3f());
+		if (rightV.lengthSquared() < 1e-6f) {
+			return null;
+		}
+		rightV.normalize();
+		Vector3f upV = backV.cross(rightV, new Vector3f()).normalize();
+		return new OcularPlaneBasis(centerV, rightV, upV, backV);
+	}
+
+	public static boolean opticHasBackupIrons(String opticId) {
+		return "optic_acog_ta31".equals(opticId);
+	}
+
+	/**
 	 * True when a magnified optic ({@code 1P78} / {@code ACOG}) should render its 3D circularly clipped
 	 * reticle and dynamic eye-relief shadow directly inside its hollow 3D scope tube.
 	 */
@@ -88,9 +138,10 @@ public final class WeaponOpticReticleRenderer {
 		float adsProgress01,
 		boolean customizeMode
 	) {
+		boolean effectiveBackup = backupIronsActive && opticHasBackupIrons(opticId);
 		return !customizeMode
 			&& isMagnifiedScope(opticId)
-			&& !backupIronsActive
+			&& !effectiveBackup
 			&& Float.isFinite(adsProgress01)
 			&& adsProgress01 > MAGNIFIED_OCULAR_3D_ADS_THRESHOLD;
 	}
@@ -198,20 +249,13 @@ public final class WeaponOpticReticleRenderer {
 			Sector0VfxRenderer.additiveEmissiveNoDepthWriteQuads(tex),
 			(pose, vc) -> {
 				Matrix4f viewFromLens = new Matrix4f(pose.pose()).mul(lensLocal);
-				// Transform lens origin and local basis into camera view space (camera at origin, bore = -Z).
-				Vector3f centerV = viewFromLens.transformPosition(new Vector3f(0.0f, 0.0f, 0.0f));
-				if (!centerV.isFinite() || centerV.z >= -0.02f) {
+				OcularPlaneBasis basis = resolveViewFacingOcularBasis(viewFromLens);
+				if (basis == null) {
 					return;
 				}
-				Vector3f rightV = viewFromLens.transformDirection(new Vector3f(1.0f, 0.0f, 0.0f));
-				Vector3f upV = viewFromLens.transformDirection(new Vector3f(0.0f, 1.0f, 0.0f));
-				Vector3f fwdV = viewFromLens.transformDirection(new Vector3f(0.0f, 0.0f, -1.0f));
-				if (rightV.lengthSquared() < 1e-6f || upV.lengthSquared() < 1e-6f || fwdV.lengthSquared() < 1e-6f) {
-					return;
-				}
-				rightV.normalize();
-				upV.normalize();
-				fwdV.normalize();
+				Vector3f centerV = basis.centerV();
+				Vector3f rightV = basis.rightV();
+				Vector3f upV = basis.upV();
 
 				// Parallax-free ray: intersect line from eye along rifle bore (-Z_lens) through eye onto glass plane.
 				// The eye offset relative to lens center projected onto (rightV, upV) shifts the reticle so it stays
@@ -298,17 +342,13 @@ public final class WeaponOpticReticleRenderer {
 				Sector0VfxRenderer.translucentNoDepthWriteQuads(reticleTex),
 				(pose, vc) -> {
 					Matrix4f viewFromRet = new Matrix4f(pose.pose()).mul(reticleLocal);
-					Vector3f centerV = viewFromRet.transformPosition(new Vector3f(0.0f, 0.0f, 0.0f));
-					if (!centerV.isFinite() || centerV.z >= -0.02f) {
+					OcularPlaneBasis basis = resolveViewFacingOcularBasis(viewFromRet);
+					if (basis == null) {
 						return;
 					}
-					Vector3f rightV = viewFromRet.transformDirection(new Vector3f(1.0f, 0.0f, 0.0f));
-					Vector3f upV = viewFromRet.transformDirection(new Vector3f(0.0f, 1.0f, 0.0f));
-					if (rightV.lengthSquared() < 1e-6f || upV.lengthSquared() < 1e-6f) {
-						return;
-					}
-					rightV.normalize();
-					upV.normalize();
+					Vector3f centerV = basis.centerV();
+					Vector3f rightV = basis.rightV();
+					Vector3f upV = basis.upV();
 
 					// Gentle parallax lock to bore clamped strictly inside safe UV margin (zero texture tiling!)
 					float clipR = radiusM * 0.97f;
@@ -362,20 +402,13 @@ public final class WeaponOpticReticleRenderer {
 			Sector0VfxRenderer.translucentNoDepthWriteQuads(whiteTex),
 			(pose, vc) -> {
 				Matrix4f viewFromLens = new Matrix4f(pose.pose()).mul(lensLocal);
-				Vector3f centerV = viewFromLens.transformPosition(new Vector3f(0.0f, 0.0f, 0.0f));
-				if (!centerV.isFinite() || centerV.z >= -0.02f) {
+				OcularPlaneBasis basis = resolveViewFacingOcularBasis(viewFromLens);
+				if (basis == null) {
 					return;
 				}
-				Vector3f rightV = viewFromLens.transformDirection(new Vector3f(1.0f, 0.0f, 0.0f));
-				Vector3f upV = viewFromLens.transformDirection(new Vector3f(0.0f, 1.0f, 0.0f));
-				Vector3f backV = viewFromLens.transformDirection(new Vector3f(0.0f, 0.0f, 1.0f));
-				if (rightV.lengthSquared() < 1e-6f || upV.lengthSquared() < 1e-6f || backV.lengthSquared() < 1e-6f) {
-					return;
-				}
-				rightV.normalize();
-				upV.normalize();
-				backV.normalize();
-				centerV.fma(0.0012f, backV);
+				Vector3f centerV = new Vector3f(basis.centerV()).fma(0.0012f, basis.backV());
+				Vector3f rightV = basis.rightV();
+				Vector3f upV = basis.upV();
 
 				float outerR = radiusM * 1.02f;
 				float innerR = Math.min(safeShadow.innerClearRadiusM(), outerR * 0.99f);
