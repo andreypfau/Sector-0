@@ -386,7 +386,7 @@ class UavCameraAndInputTest {
 		world.apply(spawnUav(40, UavAssetRegistry.ID_LANCET_3, 0, 180, 0, 0, -0.8f, 0, Sector0Flags.UAV_FLAG_OPERATOR_LIVE), 100L);
 		cam.onServerMessage(telemetryFor(40, 3), world);
 
-		world.apply(new UavStateBatch(List.of(new UavStateEntry(
+		world.apply(new UavStateBatch(1, List.of(new UavStateEntry(
 			40, new double[] {0, 178, -2}, new float[] {0, -5, -28}, 0f, -0.2f, 0f,
 			0f, 0f, 0f, -0.2f, 3600f, UavFlightPhase.CRUISE, Sector0Flags.UAV_FLAG_OPERATOR_LIVE, 150f, 0
 		))), 150L, 150_000_000L);
@@ -394,7 +394,7 @@ class UavCameraAndInputTest {
 		float cruiseBuffet = cam.diveBuffetIntensity();
 		assertEquals(0.0f, cruiseBuffet, 1e-4f);
 
-		world.apply(new UavStateBatch(List.of(new UavStateEntry(
+		world.apply(new UavStateBatch(2, List.of(new UavStateEntry(
 			40, new double[] {0, 130, -20}, new float[] {0, -68, -38}, 0f, -1.05f, 0f,
 			0f, 0f, 0f, -1.05f, 5200f, UavFlightPhase.MANUAL_FPV_FLIGHT, Sector0Flags.UAV_FLAG_OPERATOR_LIVE, 145f, 0
 		))), 200L, 200_000_000L);
@@ -440,7 +440,7 @@ class UavCameraAndInputTest {
 		assertTrue(manualLancet.yaw() > 0.0f);
 		assertEquals(1.0f, manualLancet.throttle(), 1e-4f);
 
-		world.apply(new UavStateBatch(List.of(new UavStateEntry(
+		world.apply(new UavStateBatch(1, List.of(new UavStateEntry(
 			51, new double[] {0, 120, -20}, new float[] {0, -25, -45}, 0f, -0.5f, 0f,
 			0f, 0f, 0f, -0.5f, 4800f, UavFlightPhase.OPTICAL_TERMINAL_LOCK,
 			Sector0Flags.UAV_FLAG_OPERATOR_LIVE | Sector0Flags.UAV_FLAG_OPTICAL_LOCK, 140f, 0
@@ -481,7 +481,7 @@ class UavCameraAndInputTest {
 		float mavicBatchPitch = (float) Math.toRadians(-48.0);
 		float pumaBatchYaw = 0.75f;
 		float pumaBatchPitch = (float) Math.toRadians(-35.0);
-		world.apply(new UavStateBatch(List.of(
+		world.apply(new UavStateBatch(1, List.of(
 			new UavStateEntry(60, new double[] {0, 120, 0}, new float[] {0, 0, 0}, 0.5f, 0.0f, 0.0f, 0f, 0f, 0.5f, mavicBatchPitch, 3200f, UavFlightPhase.CRUISE, Sector0Flags.UAV_FLAG_OPERATOR_LIVE, 150f, 0),
 			new UavStateEntry(61, new double[] {20, 180, -30}, new float[] {0, 0, -18}, 1.0f, 0.1f, 0.0f, 0f, 0f, pumaBatchYaw, pumaBatchPitch, 2800f, UavFlightPhase.CRUISE, Sector0Flags.UAV_FLAG_OPERATOR_LIVE, 1400f, 0)
 		)), 150L, 150_000_000L);

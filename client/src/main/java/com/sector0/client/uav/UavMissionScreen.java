@@ -57,6 +57,7 @@ public final class UavMissionScreen extends Screen {
 	public static final int UAV_CMD_DIVE_NOW = 0;
 	public static final int UAV_CMD_RETARGET = 1;
 	public static final int UAV_CMD_ABORT_SELF_DESTRUCT = 2;
+	public static final int UAV_CMD_RTH = 3;
 
 	public static final float SHARP_TURN_MIN_INTERIOR_DEG = 45.0f;
 	public static final float ALTITUDE_STEP_M = 10.0f;

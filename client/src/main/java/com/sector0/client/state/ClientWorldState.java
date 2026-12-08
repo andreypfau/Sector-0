@@ -765,6 +765,7 @@ public final class ClientWorldState {
 		private int remainingDrops;
 		private String loadedPayloadId;
 		private boolean hasStateBatch;
+		private int lastServerTick;
 
 		UavClientEntity(UavSpawn spawn, long nowNs) {
 			this.uavId = spawn.uavId();
@@ -820,9 +821,10 @@ public final class ClientWorldState {
 			};
 		}
 
-		boolean applyState(UavStateEntry next, long nowNs) {
+		boolean applyState(UavStateEntry next, int serverTick, long nowNs) {
 			Objects.requireNonNull(next, "next");
 			this.hasStateBatch = true;
+			this.lastServerTick = serverTick;
 			boolean ratoJettisoned = (prevFlags & Sector0Flags.UAV_FLAG_RATO_ATTACHED) != 0
 				&& (next.flags() & Sector0Flags.UAV_FLAG_RATO_ATTACHED) == 0;
 			this.prevFlags = next.flags();
@@ -908,6 +910,7 @@ public final class ClientWorldState {
 		public UavStateEntry prevEntry() { return prevEntry; }
 		public UavStateEntry currEntry() { return currEntry; }
 		public boolean hasStateBatch() { return hasStateBatch; }
+		public int lastServerTick() { return lastServerTick; }
 
 		private TimedUavSnapshot getRing(int index) {
 			return ring[(ringHead + index) % SNAPSHOT_CAPACITY];
@@ -1480,7 +1483,7 @@ public final class ClientWorldState {
 			case UavStateBatch m -> {
 				for (UavStateEntry entry : m.entries()) {
 					UavClientEntity uav = activeUavs.get(entry.uavId());
-					if (uav != null && uav.applyState(entry, nowNs)) {
+					if (uav != null && uav.applyState(entry, m.serverTick(), nowNs)) {
 						pushBounded(ratoDebris, new RatoJettisonDebris(entry), MAX_RATO_DEBRIS);
 					}
 				}

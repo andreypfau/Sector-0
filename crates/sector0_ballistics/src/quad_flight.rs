@@ -63,6 +63,7 @@ pub struct QuadFlightParams {
     pub supports_rth: bool,
     pub rpm_cruise: f32,
     pub rpm_dive: f32,
+    pub total_mass_kg: f32,
 }
 
 impl QuadFlightParams {
@@ -84,6 +85,18 @@ impl QuadFlightParams {
             Some(qd) if fiber_optic && qd.fiber_max_speed_mps > 0.0 => qd.fiber_max_speed_mps,
             Some(qd) => qd.max_speed_mps.max(1.0),
             None => spec.flight.cruise_speed_mps.max(1.0),
+        };
+        let supports_hover_hold = q.is_some_and(|qd| qd.supports_hover_hold);
+        let default_tilt_deg = if supports_hover_hold { 28.0 } else { 50.0 };
+        let base_mass_kg = if spec.flight.mass_kg.is_finite() && spec.flight.mass_kg > 0.0 {
+            spec.flight.mass_kg
+        } else {
+            1.05
+        };
+        let fiber_mass_kg = if fiber_optic {
+            q.map_or(0.0, |qd| qd.fiber_mass_kg.max(0.0))
+        } else {
+            0.0
         };
         Self {
             max_thrust_accel_mps2,
@@ -108,7 +121,7 @@ impl QuadFlightParams {
             stabilized_max_tilt_deg: q
                 .map(|qd| qd.stabilized_max_tilt_deg)
                 .filter(|v| *v > 0.0)
-                .unwrap_or(55.0),
+                .unwrap_or(default_tilt_deg),
             acro_yaw_rate_deg_per_s: q
                 .map(|qd| qd.acro_yaw_rate_deg_per_s)
                 .filter(|v| *v > 0.0)
@@ -127,15 +140,38 @@ impl QuadFlightParams {
             arming_min_time_s: q.map_or(0.0, |qd| qd.arming_min_time_s.max(0.0)),
             impact_detonate_min_speed_mps: q.map_or(0.0, |qd| qd.impact_detonate_min_speed_mps),
             supports_acro: q.is_some_and(|qd| qd.supports_acro),
-            supports_hover_hold: q.is_some_and(|qd| qd.supports_hover_hold),
+            supports_hover_hold,
             supports_rth: q.is_some_and(|qd| qd.supports_rth),
             rpm_cruise: spec.model.propeller_rpm_cruise.max(1200.0),
             rpm_dive: spec
                 .model
                 .propeller_rpm_dive
                 .max(spec.model.propeller_rpm_cruise),
+            total_mass_kg: (base_mass_kg + fiber_mass_kg).max(0.25),
         }
     }
+}
+
+/// Betaflight angular rate curve (`deg/s`) matching `FPVtoMinecraft`.
+pub fn bf_rate(input: f32, rc_rate: f32, super_rate: f32, expo: f32) -> f32 {
+    if !input.is_finite() || !rc_rate.is_finite() || !super_rate.is_finite() || !expo.is_finite() {
+        return 0.0;
+    }
+    let abs_in = input.abs();
+    let mut rc = rc_rate;
+    if rc > 2.0 {
+        rc += 14.54 * (rc - 2.0);
+    }
+    let mut x = input;
+    if expo != 0.0 {
+        x = x * abs_in * abs_in * abs_in * expo + x * (1.0 - expo);
+    }
+    let mut angle_rate = 200.0 * rc * x;
+    if super_rate != 0.0 {
+        let super_factor = 1.0 / (1.0 - abs_in * super_rate).clamp(0.01, 1.0);
+        angle_rate *= super_factor;
+    }
+    angle_rate
 }
 
 /// Persistent kinematic, battery, arming, and tether state for one quadrotor UAV.
@@ -166,6 +202,11 @@ pub struct QuadUavState {
     pub fiber_tension_timer_s: f32,
     pub fiber_tension_01: f32,
     pub rth_altitude_target_y: Option<f64>,
+    pub grounded_idle: bool,
+    pub detached_hover: bool,
+    pub smooth_yaw_rate: f32,
+    pub smooth_pitch_rate: f32,
+    pub smooth_roll_rate: f32,
 }
 
 /// Pilot control and environmental inputs consumed by [`step_quad_uav`].
@@ -184,6 +225,7 @@ pub struct QuadPilotInput {
     pub link_lost: bool,
     pub rth_requested: bool,
     pub manual_detonate: bool,
+    pub motors_armed: bool,
     /// Optional tether snag bend angle (`deg`, `0..=180`) around a solid voxel corner.
     pub fiber_snag_bend_deg: Option<f32>,
 }
@@ -262,7 +304,31 @@ impl QuadUavState {
             fiber_tension_timer_s: 0.0,
             fiber_tension_01: 0.0,
             rth_altitude_target_y: None,
+            grounded_idle: false,
+            detached_hover: false,
+            smooth_yaw_rate: 0.0,
+            smooth_pitch_rate: 0.0,
+            smooth_roll_rate: 0.0,
         }
+    }
+
+    /// Creates a parked ground-placed quadrotor starting in [`UavFlightPhase::GroundedIdle`].
+    pub fn from_spec_grounded(
+        spec: &UavSpec,
+        pos: DVec3,
+        yaw_rad: f32,
+        has_battery: bool,
+        fiber_optic: bool,
+    ) -> Self {
+        let mut state = Self::from_spec(spec, pos, yaw_rad, fiber_optic);
+        state.grounded_idle = true;
+        state.phase = UavFlightPhase::GroundedIdle;
+        state.rotor_rpm = 0.0;
+        state.vel = DVec3::ZERO;
+        if !has_battery {
+            state.remaining_battery_s = 0.0;
+        }
+        state
     }
 
     /// Cuts the fiber-optic tether externally (e.g., nearby explosion or tank track crush).
@@ -278,6 +344,8 @@ impl QuadUavState {
     /// Permanently kills motors, battery/power, and flight control after lethal frame/motor AA fire.
     pub fn kill_motors(&mut self) {
         self.engine_damaged = true;
+        self.grounded_idle = false;
+        self.detached_hover = false;
         self.remaining_battery_s = 0.0;
         self.rotor_rpm = 0.0;
         self.rth_altitude_target_y = None;
@@ -290,8 +358,9 @@ impl QuadUavState {
     }
 }
 
-/// Integrates one 6-DoF quadrotor step of `dt_s` seconds, handling `Stabilized`, `Acro`,
-/// `HoverRecon`, `FailsafeRthOrHover`, arming gate, fiber-optic spool length, and bend snap.
+/// Integrates one 6-DoF quadrotor step of `dt_s` seconds, handling `GroundedIdle`,
+/// `Stabilized`, `Acro`, `HoverRecon`, `FailsafeRthOrHover`, arming gate, fiber-optic spool length,
+/// and bend snap.
 pub fn step_quad_uav(state: &mut QuadUavState, input: QuadPilotInput, dt_s: f32) -> QuadStepEvents {
     let mut events = QuadStepEvents::default();
     if !dt_s.is_finite() || dt_s <= 0.0 || !state.pos.is_finite() || !state.vel.is_finite() {
@@ -306,17 +375,52 @@ pub fn step_quad_uav(state: &mut QuadUavState, input: QuadPilotInput, dt_s: f32)
             cam_deg.clamp(state.params.cam_tilt_min_deg, state.params.cam_tilt_max_deg);
     }
 
+    let effective_link_lost = input.link_lost || state.fiber_snapped;
+    if state.grounded_idle {
+        let wake = !state.engine_damaged
+            && !effective_link_lost
+            && state.remaining_battery_s > 0.0
+            && input.motors_armed
+            && input.throttle.is_finite()
+            && input.throttle > 0.10;
+        if wake {
+            state.grounded_idle = false;
+            state.rotor_rpm = state.params.rpm_cruise;
+        } else {
+            state.phase = if state.engine_damaged {
+                UavFlightPhase::BurningSpiral
+            } else {
+                UavFlightPhase::GroundedIdle
+            };
+            state.vel = DVec3::ZERO;
+            state.rotor_rpm = 0.0;
+            state.smooth_yaw_rate = 0.0;
+            state.smooth_pitch_rate = 0.0;
+            state.smooth_roll_rate = 0.0;
+            let k_level = (12.0 * dt_s).min(1.0);
+            state.pitch_rad += (0.0 - state.pitch_rad) * k_level;
+            state.roll_rad += (0.0 - state.roll_rad) * k_level;
+            state.rot = Quat::from_euler(
+                EulerRot::YXZ,
+                state.yaw_rad,
+                state.pitch_rad,
+                state.roll_rad,
+            );
+            return events;
+        }
+    }
+
     state.remaining_battery_s = (state.remaining_battery_s - dt_s).max(0.0);
     if state.remaining_battery_s <= 0.0 {
         events.battery_exhausted = true;
     }
 
-    let effective_link_lost = input.link_lost || state.fiber_snapped;
     let want_failsafe = effective_link_lost
         || events.battery_exhausted
         || state.engine_damaged
         || input.mode == QuadFlightMode::FailsafeRthOrHover
         || (input.rth_requested && state.params.supports_rth);
+    let active_detached_hover = state.detached_hover && !want_failsafe;
 
     if state.engine_damaged {
         state.mode = QuadFlightMode::FailsafeRthOrHover;
@@ -324,6 +428,9 @@ pub fn step_quad_uav(state: &mut QuadUavState, input: QuadPilotInput, dt_s: f32)
     } else if want_failsafe {
         state.mode = QuadFlightMode::FailsafeRthOrHover;
         state.phase = UavFlightPhase::FailsafeRthOrHover;
+    } else if active_detached_hover {
+        state.mode = QuadFlightMode::HoverRecon;
+        state.phase = UavFlightPhase::ManualHoverRecon;
     } else {
         let requested = match input.mode {
             QuadFlightMode::Acro if state.params.supports_acro => QuadFlightMode::Acro,
@@ -357,157 +464,164 @@ pub fn step_quad_uav(state: &mut QuadUavState, input: QuadPilotInput, dt_s: f32)
     let a_max = state.params.max_thrust_accel_mps2.max(GRAVITY_MPS2 + 1.0);
     let v_max = state.params.max_speed_mps.max(1.0);
 
-    let new_vel = match state.mode {
-        QuadFlightMode::Stabilized | QuadFlightMode::HoverRecon => {
-            state.rth_altitude_target_y = None;
-            let yaw_rate_rad = state.params.acro_yaw_rate_deg_per_s.to_radians() * 0.55;
-            let yaw_in = sanitize_unit_stick(input.yaw);
-            state.yaw_rad = wrap_angle_rad(state.yaw_rad - yaw_in * yaw_rate_rad * dt_s);
-
-            let pitch_in = sanitize_unit_stick(input.pitch);
-            let roll_in = sanitize_unit_stick(input.roll);
-            let stick_xz = Vec2::new(pitch_in, roll_in);
-            let stick_xz = if stick_xz.length() > 1.0 {
-                stick_xz.normalize()
-            } else {
-                stick_xz
-            };
-
-            let fwd = Vec3::new(-state.yaw_rad.sin(), 0.0, -state.yaw_rad.cos());
-            let right = Vec3::new(state.yaw_rad.cos(), 0.0, -state.yaw_rad.sin());
-            let v_des_xz = (fwd * stick_xz.x + right * stick_xz.y) * v_max;
-            let climb_max = if state.params.supports_hover_hold {
-                6.0
-            } else {
-                12.0
-            };
-            let v_des_y = sanitize_unit_stick(input.throttle) * climb_max;
-            let v_des = Vec3::new(v_des_xz.x, v_des_y, v_des_xz.z);
-
-            let drag_cancel = prev_vel * (k_d * speed);
-            let mut a_req =
-                (v_des - prev_vel) * 3.0 + drag_cancel + Vec3::new(0.0, GRAVITY_MPS2, 0.0);
-
-            // Preserve vertical lift within total thrust budget so horizontal acceleration never drops altitude.
-            let ay_clamped = a_req.y.clamp(-a_max * 0.5, a_max * 0.95);
-            let horiz_budget = (a_max * a_max - ay_clamped * ay_clamped).max(0.0).sqrt();
-            let a_horiz = Vec2::new(a_req.x, a_req.z);
-            let a_horiz_clamped = if a_horiz.length() > horiz_budget {
-                a_horiz.normalize_or_zero() * horiz_budget
-            } else {
-                a_horiz
-            };
-            a_req = Vec3::new(a_horiz_clamped.x, ay_clamped, a_horiz_clamped.y);
-
-            let a_net = a_req - drag_cancel - Vec3::new(0.0, GRAVITY_MPS2, 0.0);
-            let next_v = prev_vel + a_net * dt_s;
-            let clamped_v = if next_v.length() > v_max && v_des_y.abs() < 0.5 {
-                let vh = Vec2::new(next_v.x, next_v.z);
-                let vh_len = vh.length();
-                if vh_len > v_max {
-                    let s = vh.normalize_or_zero() * v_max;
-                    Vec3::new(s.x, next_v.y, s.y)
+    let new_vel = if active_detached_hover {
+        step_stabilized_or_hover(
+            state,
+            prev_vel,
+            k_d,
+            a_max,
+            v_max,
+            Vec3::ZERO,
+            0.0,
+            25.0_f32.to_radians(),
+            0.14,
+            dt_s,
+        )
+    } else {
+        match state.mode {
+            QuadFlightMode::Stabilized | QuadFlightMode::HoverRecon => {
+                let yaw_rate_rad = state.params.acro_yaw_rate_deg_per_s.to_radians() * 0.55;
+                let yaw_in = sanitize_unit_stick(input.yaw);
+                let pitch_in = sanitize_unit_stick(input.pitch);
+                let roll_in = sanitize_unit_stick(input.roll);
+                let stick_xz = Vec2::new(pitch_in, roll_in);
+                let stick_xz = if stick_xz.length() > 1.0 {
+                    stick_xz.normalize()
                 } else {
-                    next_v
-                }
-            } else {
-                next_v
-            };
+                    stick_xz
+                };
 
-            // Derive body orientation from thrust vector and yaw.
-            let thrust_dir = a_req.normalize_or_zero();
-            if thrust_dir.length_squared() > 1e-6 {
-                let forward_proj = thrust_dir.dot(fwd);
-                let right_proj = thrust_dir.dot(right);
-                state.pitch_rad = (-forward_proj).asin().clamp(-1.35, 1.35);
-                state.roll_rad = (-right_proj).asin().clamp(-1.35, 1.35);
-                state.rot = Quat::from_euler(
-                    EulerRot::YXZ,
-                    state.yaw_rad,
-                    state.pitch_rad,
-                    state.roll_rad,
-                );
+                let fwd = Vec3::new(-state.yaw_rad.sin(), 0.0, -state.yaw_rad.cos());
+                let right = Vec3::new(state.yaw_rad.cos(), 0.0, -state.yaw_rad.sin());
+                let v_des_xz = (fwd * stick_xz.x + right * stick_xz.y) * v_max;
+                let climb_max = if state.params.supports_hover_hold {
+                    6.0
+                } else {
+                    12.0
+                };
+                let v_des_y = sanitize_unit_stick(input.throttle) * climb_max;
+                let v_des = Vec3::new(v_des_xz.x, v_des_y, v_des_xz.z);
+                let is_hover_recon =
+                    state.mode == QuadFlightMode::HoverRecon || state.params.supports_hover_hold;
+                let max_tilt_rad = if is_hover_recon {
+                    state.params.stabilized_max_tilt_deg.min(30.0).to_radians()
+                } else {
+                    state.params.stabilized_max_tilt_deg.min(55.0).to_radians()
+                };
+                let tau_tilt = if is_hover_recon { 0.14 } else { 0.07 };
+
+                step_stabilized_or_hover(
+                    state,
+                    prev_vel,
+                    k_d,
+                    a_max,
+                    v_max,
+                    v_des,
+                    -yaw_in * yaw_rate_rad,
+                    max_tilt_rad,
+                    tau_tilt,
+                    dt_s,
+                )
             }
-            let thr_frac = (a_req.length() / a_max).clamp(0.0, 1.0);
-            state.rotor_rpm = state.params.rpm_cruise
-                + (state.params.rpm_dive - state.params.rpm_cruise) * thr_frac;
-            clamped_v
-        }
-        QuadFlightMode::Acro => {
-            state.rth_altitude_target_y = None;
-            let d_yaw = -sanitize_unit_stick(input.yaw)
-                * state.params.acro_yaw_rate_deg_per_s.to_radians()
-                * dt_s;
-            let d_pitch = -sanitize_unit_stick(input.pitch)
-                * state.params.acro_pitch_rate_deg_per_s.to_radians()
-                * dt_s;
-            let d_roll = -sanitize_unit_stick(input.roll)
-                * state.params.acro_roll_rate_deg_per_s.to_radians()
-                * dt_s;
-            let dq = Quat::from_euler(EulerRot::YXZ, d_yaw, d_pitch, d_roll);
-            state.rot = (state.rot * dq).normalize();
-            let (ey, ep, er) = state.rot.to_euler(EulerRot::YXZ);
-            state.yaw_rad = wrap_angle_rad(ey);
-            state.pitch_rad = ep;
-            state.roll_rad = er;
+            QuadFlightMode::Acro => {
+                state.rth_altitude_target_y = None;
+                let mass_scale = (1.05 / state.params.total_mass_kg.max(0.25)).sqrt();
+                let target_yaw_rate = -bf_rate(sanitize_unit_stick(input.yaw), 1.15, 0.67, 0.0)
+                    .to_radians()
+                    * mass_scale;
+                let target_pitch_rate = -bf_rate(sanitize_unit_stick(input.pitch), 1.15, 0.67, 0.0)
+                    .to_radians()
+                    * mass_scale;
+                let target_roll_rate = -bf_rate(sanitize_unit_stick(input.roll), 1.15, 0.67, 0.0)
+                    .to_radians()
+                    * mass_scale;
+                let alpha = dt_s / (dt_s + 0.04);
+                state.smooth_yaw_rate += alpha * (target_yaw_rate - state.smooth_yaw_rate);
+                state.smooth_pitch_rate += alpha * (target_pitch_rate - state.smooth_pitch_rate);
+                state.smooth_roll_rate += alpha * (target_roll_rate - state.smooth_roll_rate);
 
-            let u_thr = if input.throttle.is_finite() {
-                input.throttle.clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let thrust_vec = (state.rot * Vec3::Y) * (a_max * u_thr);
-            let drag_vec = prev_vel * (-k_d * speed);
-            let overspeed = (speed - v_max).max(0.0);
-            let extra_drag = if overspeed > 0.0 && speed > 1e-3 {
-                prev_vel * (-2.5 * overspeed / speed)
-            } else {
-                Vec3::ZERO
-            };
-            let a_net = thrust_vec + drag_vec + extra_drag - Vec3::new(0.0, GRAVITY_MPS2, 0.0);
-            state.rotor_rpm = state.params.rpm_cruise * (0.35 + 0.65 * u_thr)
-                + (state.params.rpm_dive - state.params.rpm_cruise) * u_thr;
-            prev_vel + a_net * dt_s
-        }
-        QuadFlightMode::FailsafeRthOrHover => {
-            if state.params.supports_rth
-                && !state.fiber_snapped
-                && !events.battery_exhausted
-                && !state.engine_damaged
-            {
-                let target_y = *state
-                    .rth_altitude_target_y
-                    .get_or_insert_with(|| state.pos.y.max(state.home_pos.y) + 40.0);
-                let to_home_xz = DVec3::new(
-                    state.home_pos.x - state.pos.x,
-                    0.0,
-                    state.home_pos.z - state.pos.z,
-                );
-                let dist_xz = to_home_xz.length();
-                let rth_speed = (v_max * 0.72).min(14.0);
-                let v_des_xz = if dist_xz > 2.0 {
-                    (to_home_xz / dist_xz).as_vec3() * rth_speed.min(dist_xz as f32 * 0.8)
+                let delta_axis = Vec3::new(
+                    state.smooth_pitch_rate,
+                    state.smooth_yaw_rate,
+                    state.smooth_roll_rate,
+                ) * dt_s;
+                state.rot = (state.rot * Quat::from_scaled_axis(delta_axis)).normalize();
+
+                // Extract YXZ Euler cleanly without gimbal-lock jumps near +-90 deg pitch.
+                let fwd = state.rot * Vec3::NEG_Z;
+                let right = state.rot * Vec3::X;
+                let pitch = fwd.y.clamp(-1.0, 1.0).asin();
+                let yaw = if fwd.y.abs() < 0.9995 {
+                    wrap_angle_rad((-fwd.x).atan2(-fwd.z))
+                } else {
+                    state.yaw_rad
+                };
+                let q_yp = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
+                let x_yp = q_yp * Vec3::X;
+                let y_yp = q_yp * Vec3::Y;
+                state.yaw_rad = yaw;
+                state.pitch_rad = pitch;
+                state.roll_rad = wrap_angle_rad(right.dot(y_yp).atan2(right.dot(x_yp)));
+
+                let u_thr = if input.throttle.is_finite() {
+                    input.throttle.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let thrust_vec = (state.rot * Vec3::Y) * (a_max * u_thr);
+                let drag_vec = prev_vel * (-k_d * speed);
+                let overspeed = (speed - v_max).max(0.0);
+                let extra_drag = if overspeed > 0.0 && speed > 1e-3 {
+                    prev_vel * (-2.5 * overspeed / speed)
                 } else {
                     Vec3::ZERO
                 };
-                let v_des_y = ((target_y - state.pos.y) as f32 * 0.8).clamp(-4.0, 5.0);
-                let v_des = Vec3::new(v_des_xz.x, v_des_y, v_des_xz.z);
-                if dist_xz > 3.0 {
-                    state.yaw_rad = (-to_home_xz.x).atan2(-to_home_xz.z) as f32;
+                let a_net = thrust_vec + drag_vec + extra_drag - Vec3::new(0.0, GRAVITY_MPS2, 0.0);
+                state.rotor_rpm = state.params.rpm_cruise * (0.35 + 0.65 * u_thr)
+                    + (state.params.rpm_dive - state.params.rpm_cruise) * u_thr;
+                prev_vel + a_net * dt_s
+            }
+            QuadFlightMode::FailsafeRthOrHover => {
+                if state.params.supports_rth
+                    && !state.fiber_snapped
+                    && !events.battery_exhausted
+                    && !state.engine_damaged
+                {
+                    let target_y = *state
+                        .rth_altitude_target_y
+                        .get_or_insert_with(|| state.pos.y.max(state.home_pos.y) + 40.0);
+                    let to_home_xz = DVec3::new(
+                        state.home_pos.x - state.pos.x,
+                        0.0,
+                        state.home_pos.z - state.pos.z,
+                    );
+                    let dist_xz = to_home_xz.length();
+                    let rth_speed = (v_max * 0.72).min(14.0);
+                    let v_des_xz = if dist_xz > 2.0 {
+                        (to_home_xz / dist_xz).as_vec3() * rth_speed.min(dist_xz as f32 * 0.8)
+                    } else {
+                        Vec3::ZERO
+                    };
+                    let v_des_y = ((target_y - state.pos.y) as f32 * 0.8).clamp(-4.0, 5.0);
+                    let v_des = Vec3::new(v_des_xz.x, v_des_y, v_des_xz.z);
+                    if dist_xz > 3.0 {
+                        state.yaw_rad = (-to_home_xz.x).atan2(-to_home_xz.z) as f32;
+                    }
+                    let drag_cancel = prev_vel * (k_d * speed);
+                    let a_req = ((v_des - prev_vel) * 2.5
+                        + drag_cancel
+                        + Vec3::new(0.0, GRAVITY_MPS2, 0.0))
+                    .clamp_length_max(a_max);
+                    let a_net = a_req - drag_cancel - Vec3::new(0.0, GRAVITY_MPS2, 0.0);
+                    state.rotor_rpm = state.params.rpm_cruise;
+                    prev_vel + a_net * dt_s
+                } else {
+                    // Uncontrolled ballistic tumble after fiber snap, radio link loss, or dead battery.
+                    state.rotor_rpm = 0.0;
+                    let drag_vec = prev_vel * (-k_d * speed);
+                    let a_net = drag_vec - Vec3::new(0.0, GRAVITY_MPS2, 0.0);
+                    prev_vel + a_net * dt_s
                 }
-                let drag_cancel = prev_vel * (k_d * speed);
-                let a_req =
-                    ((v_des - prev_vel) * 2.5 + drag_cancel + Vec3::new(0.0, GRAVITY_MPS2, 0.0))
-                        .clamp_length_max(a_max);
-                let a_net = a_req - drag_cancel - Vec3::new(0.0, GRAVITY_MPS2, 0.0);
-                state.rotor_rpm = state.params.rpm_cruise;
-                prev_vel + a_net * dt_s
-            } else {
-                // Uncontrolled ballistic tumble after fiber snap, radio link loss, or dead battery.
-                state.rotor_rpm = 0.0;
-                let drag_vec = prev_vel * (-k_d * speed);
-                let a_net = drag_vec - Vec3::new(0.0, GRAVITY_MPS2, 0.0);
-                prev_vel + a_net * dt_s
             }
         }
     };
@@ -569,6 +683,81 @@ pub fn step_quad_uav(state: &mut QuadUavState, input: QuadPilotInput, dt_s: f32)
     events
 }
 
+#[allow(clippy::too_many_arguments)]
+fn step_stabilized_or_hover(
+    state: &mut QuadUavState,
+    prev_vel: Vec3,
+    k_d: f32,
+    a_max: f32,
+    v_max: f32,
+    v_des: Vec3,
+    yaw_target_rate: f32,
+    max_tilt_rad: f32,
+    tau_tilt: f32,
+    dt_s: f32,
+) -> Vec3 {
+    state.rth_altitude_target_y = None;
+    let alpha_yaw = dt_s / (dt_s + 0.08);
+    state.smooth_yaw_rate += alpha_yaw * (yaw_target_rate - state.smooth_yaw_rate);
+    state.smooth_pitch_rate = 0.0;
+    state.smooth_roll_rate = 0.0;
+    state.yaw_rad = wrap_angle_rad(state.yaw_rad + state.smooth_yaw_rate * dt_s);
+
+    let speed = prev_vel.length();
+    let drag_cancel = prev_vel * (k_d * speed);
+    let mut a_req = (v_des - prev_vel) * 3.0 + drag_cancel + Vec3::new(0.0, GRAVITY_MPS2, 0.0);
+
+    // Preserve vertical lift within total thrust budget so horizontal acceleration never drops altitude.
+    let ay_clamped = a_req.y.clamp(-a_max * 0.5, a_max * 0.95);
+    let horiz_budget = (a_max * a_max - ay_clamped * ay_clamped).max(0.0).sqrt();
+    let a_horiz = Vec2::new(a_req.x, a_req.z);
+    let a_horiz_clamped = if a_horiz.length() > horiz_budget {
+        a_horiz.normalize_or_zero() * horiz_budget
+    } else {
+        a_horiz
+    };
+    a_req = Vec3::new(a_horiz_clamped.x, ay_clamped, a_horiz_clamped.y);
+
+    let a_net = a_req - drag_cancel - Vec3::new(0.0, GRAVITY_MPS2, 0.0);
+    let next_v = prev_vel + a_net * dt_s;
+    let clamped_v = if next_v.length() > v_max && v_des.y.abs() < 0.5 {
+        let vh = Vec2::new(next_v.x, next_v.z);
+        let vh_len = vh.length();
+        if vh_len > v_max {
+            let s = vh.normalize_or_zero() * v_max;
+            Vec3::new(s.x, next_v.y, s.y)
+        } else {
+            next_v
+        }
+    } else {
+        next_v
+    };
+
+    // Smoothly slew body orientation toward thrust direction without instantaneous tilt snaps.
+    let thrust_dir = a_req.normalize_or_zero();
+    if thrust_dir.length_squared() > 1e-6 {
+        let fwd = Vec3::new(-state.yaw_rad.sin(), 0.0, -state.yaw_rad.cos());
+        let right = Vec3::new(state.yaw_rad.cos(), 0.0, -state.yaw_rad.sin());
+        let forward_proj = thrust_dir.dot(fwd);
+        let right_proj = thrust_dir.dot(right);
+        let target_pitch = (-forward_proj).asin().clamp(-max_tilt_rad, max_tilt_rad);
+        let target_roll = (-right_proj).asin().clamp(-max_tilt_rad, max_tilt_rad);
+        let alpha_tilt = dt_s / (dt_s + tau_tilt.max(0.01));
+        state.pitch_rad += alpha_tilt * (target_pitch - state.pitch_rad);
+        state.roll_rad += alpha_tilt * (target_roll - state.roll_rad);
+        state.rot = Quat::from_euler(
+            EulerRot::YXZ,
+            state.yaw_rad,
+            state.pitch_rad,
+            state.roll_rad,
+        );
+    }
+    let thr_frac = (a_req.length() / a_max).clamp(0.0, 1.0);
+    state.rotor_rpm =
+        state.params.rpm_cruise + (state.params.rpm_dive - state.params.rpm_cruise) * thr_frac;
+    clamped_v
+}
+
 fn sanitize_unit_stick(v: f32) -> f32 {
     if v.is_finite() {
         v.clamp(-1.0, 1.0)
@@ -586,4 +775,208 @@ fn wrap_angle_rad(a: f32) -> f32 {
         x += TAU;
     }
     x
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sector0_data::uav::parse_uav_spec;
+
+    const FPV_UAV_JSON: &str = include_str!("../../../assets/uav/fpv_quad_10/fpv_quad_10.uav.json");
+    const MAVIC_UAV_JSON: &str = include_str!("../../../assets/uav/mavic_3t/mavic_3t.uav.json");
+
+    #[test]
+    fn bf_rate_matches_betaflight_curve() {
+        assert_eq!(bf_rate(0.0, 1.15, 0.67, 0.0), 0.0);
+        let r25 = bf_rate(0.25, 1.15, 0.67, 0.0);
+        assert!(
+            (68.5..=69.6).contains(&r25),
+            "bf_rate(0.25) expected ~69.07 deg/s, got {r25}"
+        );
+        let r100 = bf_rate(1.0, 1.15, 0.67, 0.0);
+        assert!(
+            (696.0..=698.0).contains(&r100),
+            "bf_rate(1.0) expected ~696.97 deg/s, got {r100}"
+        );
+        assert!((bf_rate(-1.0, 1.15, 0.67, 0.0) + r100).abs() < 1e-4);
+    }
+
+    #[test]
+    fn acro_angular_lpf_smooths_step_input() {
+        let fpv = parse_uav_spec(FPV_UAV_JSON).expect("fpv spec");
+        let mut state = QuadUavState::from_spec(&fpv, DVec3::new(0.0, 40.0, 0.0), 0.0, false);
+        let mass_scale = (1.05 / state.params.total_mass_kg.max(0.25)).sqrt();
+        let target_roll_rate = -bf_rate(1.0, 1.15, 0.67, 0.0).to_radians() * mass_scale;
+
+        let _ = step_quad_uav(
+            &mut state,
+            QuadPilotInput {
+                mode: QuadFlightMode::Acro,
+                throttle: 0.5,
+                roll: 1.0,
+                ..QuadPilotInput::default()
+            },
+            0.05,
+        );
+
+        let frac = state.smooth_roll_rate.abs() / target_roll_rate.abs();
+        assert!(
+            (0.50..0.65).contains(&frac),
+            "40 ms LPF after 1 tick (0.05 s) must reach ~55.6% (<65%), got {:.3}",
+            frac
+        );
+    }
+
+    #[test]
+    fn stabilized_and_hover_respect_max_tilt_without_snap() {
+        let fpv = parse_uav_spec(FPV_UAV_JSON).expect("fpv spec");
+        let mavic = parse_uav_spec(MAVIC_UAV_JSON).expect("mavic spec");
+
+        let mut fpv_state = QuadUavState::from_spec(&fpv, DVec3::new(0.0, 40.0, 0.0), 0.0, false);
+        let _ = step_quad_uav(
+            &mut fpv_state,
+            QuadPilotInput {
+                mode: QuadFlightMode::Stabilized,
+                pitch: 1.0,
+                ..QuadPilotInput::default()
+            },
+            0.05,
+        );
+        assert!(
+            fpv_state.pitch_rad.abs() > 0.05 && fpv_state.pitch_rad.abs() < 0.65,
+            "FPV Stabilized tick 1 pitch must slew smoothly without 1.35 snap, got {}",
+            fpv_state.pitch_rad
+        );
+        for _ in 0..30 {
+            let _ = step_quad_uav(
+                &mut fpv_state,
+                QuadPilotInput {
+                    mode: QuadFlightMode::Stabilized,
+                    pitch: 1.0,
+                    ..QuadPilotInput::default()
+                },
+                0.05,
+            );
+            assert!(
+                fpv_state.pitch_rad.abs() <= 55.0_f32.to_radians() + 1e-4,
+                "FPV Stabilized must respect <= 55 deg tilt, got {} deg",
+                fpv_state.pitch_rad.to_degrees()
+            );
+        }
+
+        let mut mav_state = QuadUavState::from_spec(&mavic, DVec3::new(0.0, 40.0, 0.0), 0.0, false);
+        let _ = step_quad_uav(
+            &mut mav_state,
+            QuadPilotInput {
+                mode: QuadFlightMode::HoverRecon,
+                pitch: 1.0,
+                ..QuadPilotInput::default()
+            },
+            0.05,
+        );
+        assert!(
+            mav_state.pitch_rad.abs() > 0.02 && mav_state.pitch_rad.abs() < 0.30,
+            "Mavic HoverRecon tick 1 pitch must slew gently, got {}",
+            mav_state.pitch_rad
+        );
+        for _ in 0..30 {
+            let _ = step_quad_uav(
+                &mut mav_state,
+                QuadPilotInput {
+                    mode: QuadFlightMode::HoverRecon,
+                    pitch: 1.0,
+                    ..QuadPilotInput::default()
+                },
+                0.05,
+            );
+            assert!(
+                mav_state.pitch_rad.abs() <= 30.0_f32.to_radians() + 1e-4,
+                "Mavic HoverRecon must cap tilt <= 30 deg, got {} deg",
+                mav_state.pitch_rad.to_degrees()
+            );
+        }
+    }
+
+    #[test]
+    fn grounded_idle_stays_parked_and_lifts_off_on_arm_throttle() {
+        let fpv = parse_uav_spec(FPV_UAV_JSON).expect("fpv spec");
+        let mut parked =
+            QuadUavState::from_spec_grounded(&fpv, DVec3::new(0.0, 64.0, 0.0), 0.25, true, false);
+        assert!(parked.grounded_idle);
+        assert_eq!(parked.phase, UavFlightPhase::GroundedIdle);
+        assert_eq!(parked.rotor_rpm, 0.0);
+        assert_eq!(parked.vel, DVec3::ZERO);
+
+        let initial_batt = parked.remaining_battery_s;
+        for _ in 0..20 {
+            let ev = step_quad_uav(
+                &mut parked,
+                QuadPilotInput {
+                    mode: QuadFlightMode::Stabilized,
+                    throttle: 0.9,
+                    motors_armed: false,
+                    ..QuadPilotInput::default()
+                },
+                0.05,
+            );
+            assert!(!ev.battery_exhausted);
+            assert!(parked.grounded_idle);
+            assert_eq!(parked.phase, UavFlightPhase::GroundedIdle);
+            assert_eq!(parked.rotor_rpm, 0.0);
+            assert_eq!(parked.vel, DVec3::ZERO);
+            assert_eq!(parked.remaining_battery_s, initial_batt);
+        }
+
+        // Armed + high throttle wakes from GroundedIdle and begins climbing.
+        let _ = step_quad_uav(
+            &mut parked,
+            QuadPilotInput {
+                mode: QuadFlightMode::Stabilized,
+                throttle: 0.5,
+                motors_armed: true,
+                ..QuadPilotInput::default()
+            },
+            0.05,
+        );
+        assert!(!parked.grounded_idle);
+        assert_eq!(parked.phase, UavFlightPhase::ManualFpvFlight);
+        assert!(parked.rotor_rpm > 0.0);
+        assert!(parked.vel.y > 0.0);
+    }
+
+    #[test]
+    fn detached_hover_holds_altitude_for_fpv() {
+        let fpv = parse_uav_spec(FPV_UAV_JSON).expect("fpv spec");
+        let mut fpv_state = QuadUavState::from_spec(&fpv, DVec3::new(0.0, 50.0, 0.0), 0.0, false);
+        fpv_state.vel = DVec3::new(3.0, -1.5, -2.5);
+        fpv_state.detached_hover = true;
+
+        for _ in 0..60 {
+            let ev = step_quad_uav(&mut fpv_state, QuadPilotInput::default(), 0.05);
+            assert!(!ev.failsafe_entered);
+            assert_ne!(fpv_state.phase, UavFlightPhase::FailsafeRthOrHover);
+        }
+        assert!(
+            (fpv_state.pos.y - 50.0).abs() <= 2.0,
+            "Detached hover FPV must hold altitude within 2 m over 3 s, got y={}",
+            fpv_state.pos.y
+        );
+        assert!(
+            fpv_state.vel.y.abs() < 1.5,
+            "Detached hover FPV vertical speed must settle near 0, got vy={}",
+            fpv_state.vel.y
+        );
+
+        // True link loss still forces failsafe even when detached_hover is set.
+        let ev = step_quad_uav(
+            &mut fpv_state,
+            QuadPilotInput {
+                link_lost: true,
+                ..QuadPilotInput::default()
+            },
+            0.05,
+        );
+        assert!(ev.failsafe_entered);
+        assert_eq!(fpv_state.phase, UavFlightPhase::FailsafeRthOrHover);
+    }
 }

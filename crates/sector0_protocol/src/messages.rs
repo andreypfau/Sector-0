@@ -59,6 +59,7 @@ pub const UAV_FLAG_ACRO_MODE: u16 = 1 << 14;
 /// Pilot input flags carried in `FpvControlInputMsg::flags`.
 pub const FPV_INPUT_FLAG_DETONATE_MANUAL: u8 = 1 << 0;
 pub const FPV_INPUT_FLAG_RTH_REQUEST: u8 = 1 << 1;
+pub const FPV_INPUT_FLAG_MOTORS_ARMED: u8 = 1 << 2;
 
 /// Armor decal shell style tags carried in `VehicleHitDecalMsg::shell_style`.
 pub const SHELL_STYLE_KINETIC_AP: u8 = 0;
@@ -361,7 +362,7 @@ pub enum VehicleCueKind {
     CrewVoice(CrewVoiceKind),
 }
 
-/// Authoritative UAV flight phase over the wire (`0..=10`).
+/// Authoritative UAV flight phase over the wire (`0..=11`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UavFlightPhase {
@@ -376,10 +377,11 @@ pub enum UavFlightPhase {
     OpticalTerminalLock = 8,
     FailsafeRthOrHover = 9,
     HandLaunchClimb = 10,
+    GroundedIdle = 11,
 }
 
 impl UavFlightPhase {
-    /// Returns the wire discriminant byte (`0..=10`).
+    /// Returns the wire discriminant byte (`0..=11`).
     pub const fn as_u8(self) -> u8 {
         self as u8
     }
@@ -401,6 +403,7 @@ impl TryFrom<u8> for UavFlightPhase {
             8 => Ok(Self::OpticalTerminalLock),
             9 => Ok(Self::FailsafeRthOrHover),
             10 => Ok(Self::HandLaunchClimb),
+            11 => Ok(Self::GroundedIdle),
             _ => Err(ProtocolError::InvalidTag {
                 field: "flight_phase",
                 value,
@@ -1189,7 +1192,7 @@ pub struct UavLaunchOrderMsg {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct UavCommandMsg {
     pub uav_id: u32,
-    /// `0 = DiveNow`, `1 = Retarget`, `2 = AbortSelfDestruct`.
+    /// `0 = DiveNow`, `1 = Retarget`, `2 = AbortSelfDestruct`, `3 = ReturnToHome`.
     pub action: u8,
     pub new_target_pos: Option<[f64; 3]>,
 }
@@ -1207,7 +1210,7 @@ pub struct ThrowGrenadeMsg {
 /// On-foot UAV, launcher, thrown EW jammer, recovery, and 3D workbench loadout action (`0x10`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct UavEquipmentActionMsg {
-    /// `0 = ThrowEwJammer`, `1 = PlaceLauncher`, `2 = HandLaunchPuma`, `3 = LaunchQuad`, `4 = RecoverUav`, `5 = ConfigureDroneLoadout`.
+    /// `0 = ThrowEwJammer`, `1 = PlaceLauncher`, `2 = HandLaunchPuma`, `3 = LaunchQuad`, `4 = RecoverUav`, `5 = ConfigureDroneLoadout`, `6 = PlaceQuadGround`.
     pub action: u8,
     pub target_uav_id: u32,
     pub eye_pos: [f64; 3],
@@ -1230,7 +1233,7 @@ pub struct FpvControlInputMsg {
     pub roll: f32,
     pub yaw: f32,
     pub cam_tilt_deg: f32,
-    /// `bit 0 = detonate_manual`, `bit 1 = rth_request`.
+    /// `bit 0 = detonate_manual`, `bit 1 = rth_request`, `bit 2 (0x04) = motors_armed`.
     pub flags: u8,
 }
 
@@ -1323,6 +1326,7 @@ pub struct UavStateEntry {
 /// Batched UAV state telemetry snapshot (`0x19`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct UavStateBatchMsg {
+    pub server_tick: u32,
     pub entries: Vec<UavStateEntry>,
 }
 

@@ -6,7 +6,7 @@ use bevy_ecs::component::Component;
 use bevy_ecs::entity::Entity;
 use bevy_ecs::message::{MessageReader, MessageWriter};
 use bevy_ecs::prelude::{
-    Commands, IntoScheduleConfigs, Query, Res, ResMut, Resource, Single, With,
+    Commands, IntoScheduleConfigs, Local, Query, Res, ResMut, Resource, Single, With,
 };
 use bevy_ecs::system::SystemParam;
 use glam::{DVec3, Quat, Vec3};
@@ -44,17 +44,17 @@ use sector0_protocol::limits::{MAX_FIBER_NODES, MAX_PEER_UAV_VISUALS, MAX_UAV_ST
 use sector0_protocol::messages::{
     BLAST_SOURCE_EXPLOSION, BLAST_SOURCE_GRENADE_BLAST, BLAST_SOURCE_RATO_LAUNCH,
     BLAST_SOURCE_SHAHED_DETONATION, ClientMessage, CrewVoiceKind, FPV_INPUT_FLAG_DETONATE_MANUAL,
-    FPV_INPUT_FLAG_RTH_REQUEST, FiberFilamentSyncMsg, FpvControlInputMsg, FpvLinkTelemetryMsg,
-    ImpactKind, PeerUavVisualEntry, PeerUavVisualSyncMsg, ProjectileImpactMsg, ServerMessage,
-    UAV_FLAG_ACRO_MODE, UAV_FLAG_ENGINE_DAMAGED, UAV_FLAG_EW_DEGRADED, UAV_FLAG_EW_LOST_LINK,
-    UAV_FLAG_FIBER_OPTIC, UAV_FLAG_FLIR_FEED, UAV_FLAG_FUEL_LEAK, UAV_FLAG_ON_FIRE,
-    UAV_FLAG_OPERATOR_LIVE, UAV_FLAG_OPTICAL_LOCK, UAV_FLAG_PAYLOAD_ATTACHED,
-    UAV_FLAG_RATO_ATTACHED, UAV_FLAG_WARHEAD_ARMED, UAV_FLAG_WING_LEFT_DESTROYED,
-    UAV_FLAG_WING_RIGHT_DESTROYED, UavCameraSwitchMsg, UavCommandMsg, UavDespawnMsg,
-    UavDropProjectileMsg, UavEquipmentActionMsg, UavFlightPhase, UavGimbalControlMsg,
-    UavLaunchOrderMsg, UavLauncherInteractMsg, UavLauncherStateMsg, UavPayloadDropMsg, UavSpawnMsg,
-    UavStateBatchMsg, UavStateEntry, UavWaypointEntry, VehicleCueKind, VehicleCueMsg,
-    VehicleHitDecalMsg,
+    FPV_INPUT_FLAG_MOTORS_ARMED, FPV_INPUT_FLAG_RTH_REQUEST, FiberFilamentSyncMsg,
+    FpvControlInputMsg, FpvLinkTelemetryMsg, ImpactKind, PeerUavVisualEntry, PeerUavVisualSyncMsg,
+    ProjectileImpactMsg, ServerMessage, UAV_FLAG_ACRO_MODE, UAV_FLAG_ENGINE_DAMAGED,
+    UAV_FLAG_EW_DEGRADED, UAV_FLAG_EW_LOST_LINK, UAV_FLAG_FIBER_OPTIC, UAV_FLAG_FLIR_FEED,
+    UAV_FLAG_FUEL_LEAK, UAV_FLAG_ON_FIRE, UAV_FLAG_OPERATOR_LIVE, UAV_FLAG_OPTICAL_LOCK,
+    UAV_FLAG_PAYLOAD_ATTACHED, UAV_FLAG_RATO_ATTACHED, UAV_FLAG_WARHEAD_ARMED,
+    UAV_FLAG_WING_LEFT_DESTROYED, UAV_FLAG_WING_RIGHT_DESTROYED, UavCameraSwitchMsg, UavCommandMsg,
+    UavDespawnMsg, UavDropProjectileMsg, UavEquipmentActionMsg, UavFlightPhase,
+    UavGimbalControlMsg, UavLaunchOrderMsg, UavLauncherInteractMsg, UavLauncherStateMsg,
+    UavPayloadDropMsg, UavSpawnMsg, UavStateBatchMsg, UavStateEntry, UavWaypointEntry,
+    VehicleCueKind, VehicleCueMsg, VehicleHitDecalMsg,
 };
 
 use crate::add_dimension_scoped_plugin;
@@ -4417,6 +4417,7 @@ fn step_launchers_and_uavs(
                 let fiber_snapped = uav.fiber_track.as_ref().is_some_and(|f| f.snapped);
                 let mut link_lost = uav.link_q < 0.05 || fiber_snapped || q.engine_damaged;
                 let mut manual_det = false;
+                let mut motors_armed = false;
                 let (mut mode, mut throttle, mut pitch, mut roll, mut yaw, cam_tilt_deg) =
                     if q.engine_damaged || (uav.rth_latched && q.params.supports_rth) {
                         (QuadFlightMode::FailsafeRthOrHover, 0.0, 0.0, 0.0, 0.0, None)
@@ -4433,6 +4434,7 @@ fn step_launchers_and_uavs(
                                 (m, 0.0, 0.0, 0.0, 0.0, None)
                             } else {
                                 manual_det = (fpv_in.flags & FPV_INPUT_FLAG_DETONATE_MANUAL) != 0;
+                                motors_armed = (fpv_in.flags & FPV_INPUT_FLAG_MOTORS_ARMED) != 0;
                                 fpv_in.flags &= !FPV_INPUT_FLAG_DETONATE_MANUAL;
                                 let req_mode = match QuadFlightMode::from(fpv_in.flight_mode) {
                                     QuadFlightMode::Acro if q.params.supports_acro => {
@@ -4549,6 +4551,7 @@ fn step_launchers_and_uavs(
                         link_lost,
                         rth_requested: uav.rth_latched && q.params.supports_rth,
                         manual_detonate: manual_det,
+                        motors_armed,
                         fiber_snag_bend_deg: bend_deg,
                     },
                     dt,
@@ -5292,6 +5295,7 @@ struct UavPostSyncContext<'w, 's> {
     vehicles: Query<'w, 's, &'static Vehicle>,
     custom_data: Query<'w, 's, &'static CustomData>,
     hands: Option<Res<'w, PlayerGrenadeHands>>,
+    intel: Option<Res<'w, TacticalIntelState>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5300,6 +5304,7 @@ fn uav_post_tick_sync(
     mut registry: ResMut<UavRegistry>,
     mut prev_hps: ResMut<PlayerPrevHpSnapshot>,
     mut telemetry_timer: ResMut<TelemetryCadenceTimer>,
+    mut fallback_tick: Local<u32>,
     players: UavPlayerQuery<'_, '_>,
     mut med_dmg_reader: MessageReader<PlayerMedicalDamageEvent>,
     mut blast_reader: MessageReader<BlastWaveNotification>,
@@ -5315,6 +5320,11 @@ fn uav_post_tick_sync(
     let vehicles = &sync_ctx.vehicles;
     let custom_data = &sync_ctx.custom_data;
     let hands = &sync_ctx.hands;
+    *fallback_tick = fallback_tick.wrapping_add(1);
+    let server_tick = sync_ctx
+        .intel
+        .as_deref()
+        .map_or(*fallback_tick, TacticalIntelState::server_tick);
     let sessions: Vec<PlayerSession> = players
         .iter()
         .map(|(_, o, _, _, _, _, _, _, _)| o.0)
@@ -5573,7 +5583,10 @@ fn uav_post_tick_sync(
         broadcast_sector0(
             &mut packets,
             sessions.iter().copied(),
-            &ServerMessage::UavStateBatch(UavStateBatchMsg { entries }),
+            &ServerMessage::UavStateBatch(UavStateBatchMsg {
+                server_tick,
+                entries,
+            }),
         );
     }
 

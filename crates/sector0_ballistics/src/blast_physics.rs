@@ -3,6 +3,8 @@
 
 /// Standard speed of sound in air at 20 deg C, 1 atm (`m/s`).
 pub const SPEED_OF_SOUND_MPS: f32 = 343.0;
+/// Minimum peak overpressure (`kPa`) that triggers first-stage mild concussion / tinnitus onset.
+pub const CONCUSSION_MILD_ONSET_MIN_KPA: f32 = 0.85;
 /// Minimum peak overpressure (`kPa`, ~163 dB SPL) that triggers sensory concussion.
 pub const CONCUSSION_MIN_OVERPRESSURE_KPA: f32 = 2.8;
 /// Peak overpressure (`kPa`, ~188 dB SPL) at which concussion intensity saturates at `1.0`.
@@ -96,6 +98,19 @@ pub fn shockwave_arrival_time_s(dist_m: f32) -> f32 {
     if t.is_finite() && t > 0.0 { t } else { 0.0 }
 }
 
+/// Maps peak blast overpressure (`kPa`) across the mild onset band `[0.85, 2.8] kPa` into `[0.0, 1.0]`.
+pub fn concussion_mild_onset_01(overpressure_kpa: f32) -> f32 {
+    if !overpressure_kpa.is_finite() || overpressure_kpa <= CONCUSSION_MILD_ONSET_MIN_KPA {
+        return 0.0;
+    }
+    if overpressure_kpa >= CONCUSSION_MIN_OVERPRESSURE_KPA {
+        return 1.0;
+    }
+    ((overpressure_kpa - CONCUSSION_MILD_ONSET_MIN_KPA)
+        / (CONCUSSION_MIN_OVERPRESSURE_KPA - CONCUSSION_MILD_ONSET_MIN_KPA))
+        .clamp(0.0, 1.0)
+}
+
 /// Maps peak blast overpressure (`kPa`) to normalized shell-shock concussion intensity in `[0, 1]`
 /// via Weber-Fechner logarithmic scaling (`0.0` at `<= 2.8 kPa`, `1.0` at `>= 52.0 kPa`).
 pub fn concussion_intensity_01(overpressure_kpa: f32) -> f32 {
@@ -133,4 +148,24 @@ fn normalize3(v: [f32; 3]) -> Option<[f32; 3]> {
     }
     let inv = 1.0 / len_sq.sqrt();
     Some([v[0] * inv, v[1] * inv, v[2] * inv])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concussion_mild_onset_band_maps_0_85_to_2_8_kpa() {
+        assert!((CONCUSSION_MILD_ONSET_MIN_KPA - 0.85).abs() < 1e-6);
+        assert_eq!(concussion_mild_onset_01(f32::NAN), 0.0);
+        assert_eq!(concussion_mild_onset_01(0.84), 0.0);
+        assert_eq!(concussion_mild_onset_01(0.85), 0.0);
+        let mid = concussion_mild_onset_01(1.825);
+        assert!(
+            (0.45..=0.55).contains(&mid),
+            "1.825 kPa midpoint must map near 0.5, got {mid}"
+        );
+        assert_eq!(concussion_mild_onset_01(2.8), 1.0);
+        assert_eq!(concussion_mild_onset_01(12.0), 1.0);
+    }
 }

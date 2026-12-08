@@ -152,7 +152,7 @@ pub fn encode_client(msg: &ClientMessage) -> Result<Vec<u8>, ProtocolError> {
         ClientMessage::UavCommand(m) => {
             w.write_u8(0x0E);
             w.write_u32(m.uav_id);
-            w.write_u8(validate_tag_max("action", m.action, 2)?);
+            w.write_u8(validate_tag_max("action", m.action, 3)?);
             w.write_opt(m.new_target_pos, |w, pos| {
                 w.write_vec3_f64("new_target_pos", pos)
             })?;
@@ -166,7 +166,7 @@ pub fn encode_client(msg: &ClientMessage) -> Result<Vec<u8>, ProtocolError> {
         }
         ClientMessage::UavEquipmentAction(m) => {
             w.write_u8(0x10);
-            w.write_u8(validate_tag_max("action", m.action, 5)?);
+            w.write_u8(validate_tag_max("action", m.action, 6)?);
             w.write_u32(m.target_uav_id);
             w.write_vec3_f64("eye_pos", m.eye_pos)?;
             w.write_vec3_f32("look_dir", m.look_dir)?;
@@ -451,7 +451,7 @@ pub fn decode_client(bytes: &[u8]) -> Result<ClientMessage, ProtocolError> {
         0x0D => ClientMessage::UavLaunchOrder(decode_uav_launch_order(&mut r)?),
         0x0E => ClientMessage::UavCommand(UavCommandMsg {
             uav_id: r.read_u32()?,
-            action: validate_tag_max("action", r.read_u8()?, 2)?,
+            action: validate_tag_max("action", r.read_u8()?, 3)?,
             new_target_pos: r.read_opt("new_target_pos", |r| r.read_vec3_f64("new_target_pos"))?,
         }),
         0x0F => ClientMessage::ThrowGrenade(ThrowGrenadeMsg {
@@ -461,7 +461,7 @@ pub fn decode_client(bytes: &[u8]) -> Result<ClientMessage, ProtocolError> {
             throw_dir: r.read_vec3_f32("throw_dir")?,
         }),
         0x10 => ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
-            action: validate_tag_max("action", r.read_u8()?, 5)?,
+            action: validate_tag_max("action", r.read_u8()?, 6)?,
             target_uav_id: r.read_u32()?,
             eye_pos: r.read_vec3_f64("eye_pos")?,
             look_dir: r.read_vec3_f32("look_dir")?,
@@ -2224,6 +2224,7 @@ fn decode_uav_spawn(r: &mut Reader<'_>) -> Result<UavSpawnMsg, ProtocolError> {
 }
 
 fn encode_uav_state_batch(w: &mut Writer, m: &UavStateBatchMsg) -> Result<(), ProtocolError> {
+    w.write_u32(m.server_tick);
     w.write_slice_u8("entries", &m.entries, MAX_UAV_STATES, |w, e| {
         w.write_u32(e.uav_id);
         w.write_vec3_f64("pos", e.pos)?;
@@ -2249,6 +2250,7 @@ fn encode_uav_state_batch(w: &mut Writer, m: &UavStateBatchMsg) -> Result<(), Pr
 
 fn decode_uav_state_batch(r: &mut Reader<'_>) -> Result<UavStateBatchMsg, ProtocolError> {
     Ok(UavStateBatchMsg {
+        server_tick: r.read_u32()?,
         entries: r.read_vec_u8("entries", MAX_UAV_STATES, |r| {
             Ok(UavStateEntry {
                 uav_id: r.read_u32()?,
@@ -3260,5 +3262,61 @@ mod tests {
         for len in 0..bytes.len() {
             assert!(decode_client(&bytes[..len]).is_err());
         }
+    }
+
+    #[test]
+    fn uav_state_batch_server_tick_and_grounded_idle_roundtrip() {
+        assert_eq!(FPV_INPUT_FLAG_MOTORS_ARMED, 0x04);
+        assert_eq!(
+            UavFlightPhase::try_from(11),
+            Ok(UavFlightPhase::GroundedIdle)
+        );
+        assert_eq!(UavFlightPhase::GroundedIdle.as_u8(), 11);
+        assert!(UavFlightPhase::try_from(12).is_err());
+
+        let batch = ServerMessage::UavStateBatch(UavStateBatchMsg {
+            server_tick: 4242,
+            entries: vec![UavStateEntry {
+                uav_id: 7,
+                pos: [12.0, 64.08, -18.5],
+                vel: [0.0, 0.0, 0.0],
+                yaw_rad: 0.75,
+                pitch_rad: 0.0,
+                roll_rad: 0.0,
+                elevon_left_rad: 0.0,
+                elevon_right_rad: 0.0,
+                gimbal_yaw_rad: 0.75,
+                gimbal_pitch_rad: -0.4,
+                prop_rpm: 0.0,
+                flight_phase: UavFlightPhase::GroundedIdle,
+                flags: UAV_FLAG_FIBER_OPTIC,
+                remaining_fuel_s: 105.0,
+                active_waypoint_idx: 0,
+            }],
+        });
+        let bytes = encode_server(&batch).expect("encode UavStateBatch with server_tick");
+        assert_eq!(&bytes[3..7], &4242_u32.to_be_bytes());
+        assert_eq!(decode_server(&bytes).expect("decode UavStateBatch"), batch);
+
+        let rth_cmd = ClientMessage::UavCommand(UavCommandMsg {
+            uav_id: 7,
+            action: 3,
+            new_target_pos: None,
+        });
+        let cmd_bytes = encode_client(&rth_cmd).expect("encode UavCommand RTH");
+        assert_eq!(decode_client(&cmd_bytes), Ok(rth_cmd));
+
+        let place_cmd = ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 6,
+            target_uav_id: 0,
+            eye_pos: [1.0, 65.62, -2.0],
+            look_dir: [0.0, -0.5, -0.866],
+            drone_id: "fpv_quad_10".into(),
+            battery_installed: true,
+            payload_id: "pg7vl_warhead".into(),
+            fiber_spool: false,
+        });
+        let place_bytes = encode_client(&place_cmd).expect("encode PlaceQuadGround");
+        assert_eq!(decode_client(&place_bytes), Ok(place_cmd));
     }
 }

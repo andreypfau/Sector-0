@@ -71,7 +71,6 @@ pub struct FixedWingUavState {
     /// Remaining fuel threshold (`s`) that triggers automatic dive from `LoiterOrbit` (`<= 0` disables).
     pub auto_dive_remaining_fuel_s: f32,
     dive_aligned: bool,
-    dive_turn_committed: bool,
 }
 
 /// Discrete transitions and events emitted by [`step_fixed_wing_uav`].
@@ -194,7 +193,6 @@ impl FixedWingUavState {
             warhead_armed: spec.warhead.is_some(),
             auto_dive_remaining_fuel_s: auto_dive_fuel,
             dive_aligned: false,
-            dive_turn_committed: false,
         }
     }
 
@@ -210,7 +208,6 @@ impl FixedWingUavState {
             self.phase = UavFlightPhase::TerminalDive;
             self.phase_time_s = 0.0;
             self.dive_aligned = false;
-            self.dive_turn_committed = false;
         }
     }
 
@@ -225,7 +222,6 @@ impl FixedWingUavState {
         self.phase = UavFlightPhase::OpticalTerminalLock;
         self.phase_time_s = 0.0;
         self.dive_aligned = true;
-        self.dive_turn_committed = true;
     }
 
     /// Releases optical lock and falls back to `TerminalDive` or `Cruise`.
@@ -360,7 +356,10 @@ pub fn step_fixed_wing_uav(
         }
         UavFlightPhase::HandLaunchClimb => {
             let target_alt = desired_altitude_m(state, spec, safe_ground);
-            let (aim_pt, _) = current_nav_point(state, spec);
+            let (aim_pt, reached_wp) = current_nav_point(state, spec);
+            if let Some(wp_idx) = reached_wp {
+                events.waypoint_reached = Some(wp_idx);
+            }
             let (lat_acc, target_roll) =
                 compute_l1_point_guidance(state, spec, aim_pt, spec.flight.cruise_speed_mps);
             roll_target_rad = target_roll;
@@ -412,6 +411,19 @@ pub fn step_fixed_wing_uav(
             if state.pos.y >= target_alt - 4.0 {
                 state.phase = UavFlightPhase::Cruise;
                 state.phase_time_s = 0.0;
+            } else if state.active_waypoint_idx >= state.waypoints.len()
+                && state.terminal_mode == FixedWingTerminalMode::LoiterOrbit
+            {
+                let eff_tgt = effective_gps_target(state, spec);
+                let d_horiz = (eff_tgt.x - state.pos.x).hypot(eff_tgt.z - state.pos.z);
+                let r_orbit = f64::from(state.orbit_radius_m.max(40.0));
+                let min_clear_alt =
+                    safe_ground + f64::from(spec.flight.terrain_clearance_min_m.min(18.0));
+                if d_horiz <= (r_orbit * 1.35).max(r_orbit + 35.0) && state.pos.y >= min_clear_alt {
+                    state.phase = UavFlightPhase::LoiterOrbit;
+                    state.phase_time_s = 0.0;
+                    events.entered_orbit = true;
+                }
             }
         }
         UavFlightPhase::Cruise => {
@@ -847,23 +859,15 @@ fn step_dive_pn_kinematics(
             1.0
         };
 
-        // When entering dive sideways from a tight LoiterOrbit, open slightly to standoff if too
-        // close to turn cleanly, then commit monotonically onto the target bearing before diving.
+        // Execute a tight banked descending turn directly toward the target bearing without any
+        // flat outward standoff loop; engage full 3D PN dive guidance once aligned (`cos >= 0.60`).
         if !state.dive_aligned {
-            if cos_horiz >= 0.82
+            if cos_horiz >= 0.60
                 || (state.pos.y - sub_target.y) <= 35.0
                 || state.phase == UavFlightPhase::OpticalTerminalLock
             {
                 state.dive_aligned = true;
             } else {
-                let r_turn = (v_horiz * v_horiz) / lat_max.max(1.0);
-                let min_standoff = (r_turn * 2.15).max(145.0);
-                if r_horiz >= min_standoff || cos_horiz >= 0.65 {
-                    state.dive_turn_committed = true;
-                } else if r_horiz < r_turn * 1.45 && cos_horiz < 0.72 {
-                    // Break out of any tight capture circle inside 1.45 * R_turn before re-entering dive.
-                    state.dive_turn_committed = false;
-                }
                 let aim_h = DVec3::new(r.x / r_horiz.max(1.0), 0.0, r.z / r_horiz.max(1.0));
                 let fwd_h = DVec3::new(
                     -f64::from(state.yaw_rad.sin()),
@@ -871,21 +875,12 @@ fn step_dive_pn_kinematics(
                     -f64::from(state.yaw_rad.cos()),
                 );
                 let left_h = DVec3::new(fwd_h.z, 0.0, -fwd_h.x);
-                let steer_h = if state.dive_turn_committed {
-                    aim_h
+                let dot_fwd = aim_h.dot(fwd_h);
+                let dot_left = aim_h.dot(left_h);
+                let sin_turn = if dot_fwd < 0.35 {
+                    if dot_left >= 0.0 { 1.0 } else { -1.0 }
                 } else {
-                    let tang = DVec3::new(-aim_h.z, 0.0, aim_h.x);
-                    let tang_sign = if tang.dot(fwd_h) >= 0.0 { 1.0 } else { -1.0 };
-                    (-aim_h * 0.78 + tang * (0.625 * tang_sign)).normalize()
-                };
-                let sin_turn = if steer_h.dot(fwd_h) < 0.0 {
-                    if steer_h.dot(left_h) >= 0.0 {
-                        1.0
-                    } else {
-                        -1.0
-                    }
-                } else {
-                    steer_h.dot(left_h)
+                    (dot_left * 2.0).clamp(-1.0, 1.0)
                 };
                 let lat_a = (sin_turn * lat_max).clamp(-lat_max, lat_max);
                 let yaw_rate = lat_a / v_horiz.max(12.0);
@@ -895,20 +890,28 @@ fn step_dive_pn_kinematics(
                 } else {
                     spec.flight.cruise_speed_mps * 0.82
                 });
-                let next_speed = speed + (hold_speed - speed) * 1.5 * sub_dt;
-                let vy = (prev_vel.y + (0.0 - prev_vel.y) * 2.0 * sub_dt).clamp(-4.0, 4.0);
-                let vh = (next_speed * next_speed - vy * vy).max(1.0).sqrt();
-                let new_vel = DVec3::new(
-                    -f64::from(next_yaw.sin()) * vh,
-                    vy,
-                    -f64::from(next_yaw.cos()) * vh,
-                );
+                let next_speed =
+                    (speed + (hold_speed - speed) * 1.5 * sub_dt).clamp(12.0, v_dive_max);
+
+                let los_pitch = (r.y / dist).clamp(-0.98, 0.0).asin();
+                let turn_pitch = (los_pitch * 0.45).clamp(-0.55, -0.25);
+                let desired_pitch = if cos_horiz >= 0.25 {
+                    let blend = ((cos_horiz - 0.25) / 0.35).clamp(0.0, 1.0);
+                    (turn_pitch + (los_pitch - turn_pitch) * blend).min(-0.20)
+                } else {
+                    turn_pitch
+                };
+                let cur_pitch = (prev_vel.y / speed).clamp(-1.0, 1.0).asin();
+                let pitch_alpha = sub_dt / (sub_dt + 0.30);
+                let next_pitch = cur_pitch + (desired_pitch - cur_pitch) * pitch_alpha;
+
+                let new_vel = dir_from_yaw_pitch(next_yaw, next_pitch as f32) * next_speed;
                 state.yaw_rad = next_yaw;
-                state.pitch_rad = (vy / next_speed.max(1.0)).clamp(-1.0, 1.0).asin() as f32;
+                state.pitch_rad = next_pitch as f32;
                 state.vel = new_vel;
                 state.pos += (prev_vel + new_vel) * 0.5 * sub_dt;
                 last_roll_cmd = (lat_a as f32).atan2(GRAVITY_MPS2 as f32);
-                last_pitch_cmd = 0.0;
+                last_pitch_cmd = desired_pitch as f32;
                 continue;
             }
         }
@@ -1136,6 +1139,126 @@ mod tests {
 
     const SHAHED_UAV_JSON: &str =
         include_str!("../../../assets/uav/shahed_136/shahed_136.uav.json");
+    const LANCET_UAV_JSON: &str = include_str!("../../../assets/uav/lancet_3/lancet_3.uav.json");
+    const PUMA_UAV_JSON: &str = include_str!("../../../assets/uav/rq20_puma/rq20_puma.uav.json");
+
+    #[test]
+    fn terminal_dive_descends_immediately_without_outward_standoff_loop() {
+        let shahed = parse_uav_spec(SHAHED_UAV_JSON).expect("shahed spec");
+        let target = DVec3::ZERO;
+        let mut s_state = FixedWingUavState::from_launch(
+            &shahed,
+            DVec3::new(120.0, 100.0, 0.0),
+            0.0,
+            0.0,
+            FixedWingTerminalMode::LoiterOrbit,
+            Vec::new(),
+            target,
+            120.0,
+            100.0,
+            48.0,
+            1,
+        );
+        s_state.phase = UavFlightPhase::LoiterOrbit;
+        s_state.rato_attached = false;
+        s_state.vel = DVec3::new(0.0, 0.0, -42.0);
+        s_state.command_dive_now(&shahed);
+
+        let mut max_r = 0.0_f64;
+        for _ in 0..50 {
+            let _ = step_fixed_wing_uav(&mut s_state, &shahed, None, 0.0, 0.05);
+            max_r = max_r.max(s_state.pos.x.hypot(s_state.pos.z));
+        }
+        assert!(
+            max_r <= 122.0,
+            "Shahed dive must NOT loop outward past orbit radius (got max_r={max_r:.2} m)"
+        );
+        assert!(
+            s_state.pos.y <= 85.0,
+            "Shahed dive must drop >= 15 m in 2.5 s (got y={:.2} m)",
+            s_state.pos.y
+        );
+        assert!(
+            s_state.pos.x.hypot(s_state.pos.z) < 110.0,
+            "Shahed dive must close horizontal range to target (got r={:.2} m)",
+            s_state.pos.x.hypot(s_state.pos.z)
+        );
+
+        let lancet = parse_uav_spec(LANCET_UAV_JSON).expect("lancet spec");
+        let mut l_state = FixedWingUavState::from_launch(
+            &lancet,
+            DVec3::new(95.0, 80.0, 0.0),
+            0.0,
+            0.0,
+            FixedWingTerminalMode::LoiterOrbit,
+            Vec::new(),
+            target,
+            95.0,
+            80.0,
+            55.0,
+            1,
+        );
+        l_state.phase = UavFlightPhase::LoiterOrbit;
+        l_state.vel = DVec3::new(0.0, 0.0, -27.0);
+        l_state.command_dive_now(&lancet);
+
+        let mut max_l_r = 0.0_f64;
+        for _ in 0..50 {
+            let _ = step_fixed_wing_uav(&mut l_state, &lancet, None, 0.0, 0.05);
+            max_l_r = max_l_r.max(l_state.pos.x.hypot(l_state.pos.z));
+        }
+        assert!(
+            max_l_r <= 97.0,
+            "Lancet dive must NOT loop outward past orbit radius (got max_r={max_l_r:.2} m)"
+        );
+        assert!(
+            l_state.pos.y <= 65.0,
+            "Lancet dive must drop >= 15 m in 2.5 s (got y={:.2} m)",
+            l_state.pos.y
+        );
+        assert!(
+            l_state.pos.x.hypot(l_state.pos.z) < 85.0,
+            "Lancet dive must close horizontal range to target (got r={:.2} m)",
+            l_state.pos.x.hypot(l_state.pos.z)
+        );
+    }
+
+    #[test]
+    fn rq20_climb_steers_toward_orbit_and_enters_loiter_quickly() {
+        let puma = parse_uav_spec(PUMA_UAV_JSON).expect("puma spec");
+        let target = DVec3::new(0.0, 0.0, -120.0);
+        let mut state = FixedWingUavState::from_launch(
+            &puma,
+            DVec3::new(0.0, 2.0, 0.0),
+            0.45,
+            22.0,
+            FixedWingTerminalMode::LoiterOrbit,
+            Vec::new(),
+            target,
+            90.0,
+            75.0,
+            0.0,
+            7,
+        );
+
+        let mut entered_loiter_at_s = None;
+        let mut max_dist_from_tgt = 0.0_f64;
+        for tick in 1..=320 {
+            let _ = step_fixed_wing_uav(&mut state, &puma, None, 0.0, 0.05);
+            let d = (state.pos.x - target.x).hypot(state.pos.z - target.z);
+            max_dist_from_tgt = max_dist_from_tgt.max(d);
+            if state.phase == UavFlightPhase::LoiterOrbit && entered_loiter_at_s.is_none() {
+                entered_loiter_at_s = Some(tick as f32 * 0.05);
+                break;
+            }
+        }
+        let loiter_s = entered_loiter_at_s.expect("RQ-20 must enter LoiterOrbit within 16 s");
+        assert!(loiter_s <= 16.0);
+        assert!(
+            max_dist_from_tgt < 250.0,
+            "RQ-20 must steer into orbit without flying 580 m past target (max_d={max_dist_from_tgt:.1})"
+        );
+    }
 
     #[test]
     fn wing_break_spiral_rolls_and_turns_toward_broken_wing_under_yxz() {

@@ -18,8 +18,9 @@ pub use armor_trace::{
     trace_deco_cubes,
 };
 pub use blast_physics::{
-    CONCUSSION_MAX_OVERPRESSURE_KPA, CONCUSSION_MIN_OVERPRESSURE_KPA, SPEED_OF_SOUND_MPS,
-    compute_overpressure_kpa, concussion_intensity_01, directional_factor,
+    CONCUSSION_MAX_OVERPRESSURE_KPA, CONCUSSION_MILD_ONSET_MIN_KPA,
+    CONCUSSION_MIN_OVERPRESSURE_KPA, SPEED_OF_SOUND_MPS, compute_overpressure_kpa,
+    concussion_intensity_01, concussion_mild_onset_01, directional_factor,
     explosion_blast_max_radius_m, muzzle_blast_tnt_eq_kg, shockwave_arrival_time_s,
 };
 pub use damage::{
@@ -46,7 +47,7 @@ pub use projectile::{
 };
 pub use quad_flight::{
     FiberSnapReason, QuadFlightMode, QuadFlightParams, QuadPilotInput, QuadStepEvents,
-    QuadUavState, step_quad_uav,
+    QuadUavState, bf_rate, step_quad_uav,
 };
 pub use uav_flight::{
     FixedWingStepEvents, FixedWingTerminalMode, FixedWingUavState, compute_gps_cep_radius_m,

@@ -286,12 +286,12 @@ class UavAssetAndPoseTest {
 		assertEquals(1, world.drainPendingUavSpawns().size());
 		assertTrue(world.drainPendingUavSpawns().isEmpty());
 
-		world.apply(new UavStateBatch(List.of(new UavStateEntry(
+		world.apply(new UavStateBatch(1, List.of(new UavStateEntry(
 			101, new double[] {-14.0, 68.0, 2.0}, new float[] {0.0f, 4.0f, -40.0f},
 			3.10f, 0.25f, 0.0f, 0.1f, -0.1f, 0.0f, 0.0f, 4200.0f,
 			UavFlightPhase.RATO_BOOST, Sector0Flags.UAV_FLAG_RATO_ATTACHED, 179.0f, 0
 		))), 1050L, 1_050_000_000L);
-		world.apply(new UavStateBatch(List.of(new UavStateEntry(
+		world.apply(new UavStateBatch(2, List.of(new UavStateEntry(
 			101, new double[] {-14.0, 70.0, -2.0}, new float[] {0.0f, 4.0f, -42.0f},
 			-3.10f, 0.22f, 0.0f, 0.05f, -0.05f, 0.0f, 0.0f, 4200.0f,
 			UavFlightPhase.CLIMB, 0, 178.5f, 0

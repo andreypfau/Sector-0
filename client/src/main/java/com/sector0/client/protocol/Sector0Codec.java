@@ -257,7 +257,7 @@ public final class Sector0Codec {
 			case UavCommand m -> {
 				w.writeU8(0x0E);
 				w.writeU32(m.uavId());
-				w.writeU8(validateTagMax("action", m.action(), 2));
+				w.writeU8(validateTagMax("action", m.action(), 3));
 				w.writeOpt(m.newTargetPos(), (writer, pos) -> writer.writeVec3d("new_target_pos", pos));
 			}
 			case ThrowGrenade m -> {
@@ -269,7 +269,7 @@ public final class Sector0Codec {
 			}
 			case UavEquipmentAction m -> {
 				w.writeU8(0x10);
-				w.writeU8(validateTagMax("action", m.action(), 5));
+				w.writeU8(validateTagMax("action", m.action(), 6));
 				w.writeU32(m.targetUavId());
 				w.writeVec3d("eye_pos", m.eyePos());
 				w.writeVec3f("look_dir", m.lookDir());
@@ -488,7 +488,7 @@ public final class Sector0Codec {
 			case 0x0D -> decodeUavLaunchOrder(r);
 			case 0x0E -> new UavCommand(
 				r.readU32(),
-				validateTagMax("action", r.readU8(), 2),
+				validateTagMax("action", r.readU8(), 3),
 				r.readOpt("new_target_pos", reader -> reader.readVec3d("new_target_pos"))
 			);
 			case 0x0F -> new ThrowGrenade(
@@ -498,7 +498,7 @@ public final class Sector0Codec {
 				r.readVec3f("throw_dir")
 			);
 			case 0x10 -> new UavEquipmentAction(
-				validateTagMax("action", r.readU8(), 5),
+				validateTagMax("action", r.readU8(), 6),
 				r.readU32(),
 				r.readVec3d("eye_pos"),
 				r.readVec3f("look_dir"),
@@ -2072,6 +2072,7 @@ public final class Sector0Codec {
 	}
 
 	private static void encodeUavStateBatch(Writer w, UavStateBatch m) throws Sector0ProtocolException {
+		w.writeU32(m.serverTick());
 		w.writeListU8("entries", m.entries(), Sector0Limits.MAX_UAV_STATES, (writer, e) -> {
 			writer.writeU32(e.uavId());
 			writer.writeVec3d("pos", e.pos());
@@ -2092,7 +2093,9 @@ public final class Sector0Codec {
 	}
 
 	private static UavStateBatch decodeUavStateBatch(Reader r) throws Sector0ProtocolException {
-		return new UavStateBatch(r.readListU8("entries", Sector0Limits.MAX_UAV_STATES, reader -> new UavStateEntry(
+		return new UavStateBatch(
+			r.readU32(),
+			r.readListU8("entries", Sector0Limits.MAX_UAV_STATES, reader -> new UavStateEntry(
 			reader.readU32(),
 			reader.readVec3d("pos"),
 			reader.readVec3f("vel"),

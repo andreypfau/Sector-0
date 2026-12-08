@@ -4140,9 +4140,13 @@ fn uav_ecosystem_constants_flags_and_roundtrips() {
     );
     assert_eq!(
         UavFlightPhase::try_from(11),
+        Ok(UavFlightPhase::GroundedIdle)
+    );
+    assert_eq!(
+        UavFlightPhase::try_from(12),
         Err(ProtocolError::InvalidTag {
             field: "flight_phase",
-            value: 11,
+            value: 12,
         })
     );
 
@@ -4293,6 +4297,7 @@ fn uav_ecosystem_constants_flags_and_roundtrips() {
             target_pos: [400.0, 64.0, -600.0],
         }),
         ServerMessage::UavStateBatch(UavStateBatchMsg {
+            server_tick: 4242,
             entries: vec![UavStateEntry {
                 uav_id: 42,
                 pos: [100.5, 64.0, -250.25],
@@ -4312,6 +4317,7 @@ fn uav_ecosystem_constants_flags_and_roundtrips() {
             }],
         }),
         ServerMessage::UavStateBatch(UavStateBatchMsg {
+            server_tick: 0,
             entries: Vec::new(),
         }),
         ServerMessage::UavDespawn(UavDespawnMsg {
@@ -4665,6 +4671,7 @@ fn uav_ecosystem_bounds_and_golden_hex_fixtures() {
     };
     assert!(matches!(
         encode_server(&ServerMessage::UavStateBatch(UavStateBatchMsg {
+            server_tick: 1,
             entries: vec![sample_entry; MAX_UAV_STATES + 1],
         })),
         Err(ProtocolError::LimitExceeded {
@@ -4673,24 +4680,25 @@ fn uav_ecosystem_bounds_and_golden_hex_fixtures() {
         })
     ));
     assert!(matches!(
-        decode_server(&[0x00, 0x02, 0x19, (MAX_UAV_STATES as u8) + 1]),
+        decode_server(&[0x00, 0x02, 0x19, 0, 0, 0, 1, (MAX_UAV_STATES as u8) + 1]),
         Err(ProtocolError::LimitExceeded {
             field: "entries",
             ..
         })
     ));
     let mut batch_bytes = encode_server(&ServerMessage::UavStateBatch(UavStateBatchMsg {
+        server_tick: 1,
         entries: vec![sample_entry],
     }))
     .unwrap();
     // flight_phase offset: len - 1(active_wp) - 4(fuel) - 2(flags) - 1(flight_phase) = len - 8
     let phase_off = batch_bytes.len() - 8;
-    batch_bytes[phase_off] = 11;
+    batch_bytes[phase_off] = 12;
     assert_eq!(
         decode_server(&batch_bytes),
         Err(ProtocolError::InvalidTag {
             field: "flight_phase",
-            value: 11,
+            value: 12,
         })
     );
 
@@ -4853,6 +4861,7 @@ fn uav_ecosystem_bounds_and_golden_hex_fixtures() {
 
     // 7. Cross-language golden byte fixtures for UavStateBatch (0x19) and FpvLinkTelemetry (0x1E)
     let golden_uav_batch = ServerMessage::UavStateBatch(UavStateBatchMsg {
+        server_tick: 4242,
         entries: vec![UavStateEntry {
             uav_id: 42,
             pos: [100.5, 64.0, -250.25],
@@ -4871,7 +4880,7 @@ fn uav_ecosystem_bounds_and_golden_hex_fixtures() {
             active_waypoint_idx: 3,
         }],
     });
-    let golden_uav_batch_hex = "000219010000002a40592000000000004050000000000000c06f4800000000004108000000000000c14400003f000000be8000003e0000003e800000be8000003fa00000bf0000004561000002208042f0000003";
+    let golden_uav_batch_hex = "00021900001092010000002a40592000000000004050000000000000c06f4800000000004108000000000000c14400003f000000be8000003e0000003e800000be8000003fa00000bf0000004561000002208042f0000003";
     let golden_uav_batch_bytes = encode_server(&golden_uav_batch).unwrap();
     assert_eq!(to_lower_hex(&golden_uav_batch_bytes), golden_uav_batch_hex);
     assert_eq!(

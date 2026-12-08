@@ -70,7 +70,53 @@ class UavProtocolRoundtripTest {
 
 		assertEquals(UavFlightPhase.RATO_BOOST, UavFlightPhase.fromWire(0));
 		assertEquals(UavFlightPhase.HAND_LAUNCH_CLIMB, UavFlightPhase.fromWire(10));
-		assertThrows(Sector0ProtocolException.class, () -> UavFlightPhase.fromWire(11));
+		assertEquals(UavFlightPhase.GROUNDED_IDLE, UavFlightPhase.fromWire(11));
+		assertThrows(Sector0ProtocolException.class, () -> UavFlightPhase.fromWire(12));
+		assertEquals(11, Sector0Flags.UAV_PHASE_GROUNDED_IDLE);
+		assertEquals(6, Sector0Flags.UAV_ACTION_PLACE_QUAD_GROUND);
+		assertEquals(3, Sector0Flags.UAV_CMD_RTH);
+		assertEquals(0x04, Sector0Flags.FPV_FLAG_MOTORS_ARMED);
+	}
+
+	@Test
+	void roundtripsUavStateBatchWithServerTickAndGroundedIdle() throws Exception {
+		UavStateBatch batch = new UavStateBatch(
+			4242,
+			List.of(new UavStateEntry(
+				7,
+				new double[] {12.0, 64.08, -18.5},
+				new float[] {0.0f, 0.0f, 0.0f},
+				0.75f,
+				0.0f,
+				0.0f,
+				0.0f,
+				0.0f,
+				0.75f,
+				-0.4f,
+				0.0f,
+				UavFlightPhase.GROUNDED_IDLE,
+				Sector0Flags.UAV_FLAG_FIBER_OPTIC,
+				105.0f,
+				0
+			))
+		);
+		byte[] encoded = Sector0Codec.encodeServer(batch);
+		assertEquals(batch, Sector0Codec.decodeServer(encoded));
+
+		UavCommand rth = new UavCommand(7, Sector0Flags.UAV_CMD_RTH, Optional.empty());
+		assertEquals(rth, Sector0Codec.decodeClient(Sector0Codec.encodeClient(rth)));
+
+		UavEquipmentAction place = new UavEquipmentAction(
+			Sector0Flags.UAV_ACTION_PLACE_QUAD_GROUND,
+			0,
+			new double[] {1.0, 65.62, -2.0},
+			new float[] {0.0f, -0.5f, -0.866f},
+			"fpv_quad_10",
+			true,
+			"pg7vl_warhead",
+			false
+		);
+		assertEquals(place, Sector0Codec.decodeClient(Sector0Codec.encodeClient(place)));
 	}
 
 	@Test
@@ -157,7 +203,7 @@ class UavProtocolRoundtripTest {
 				List.of(new UavWaypointEntry(200.0, -300.0, 165.0f)),
 				new double[] {400.0, 64.0, -600.0}
 			),
-			new UavStateBatch(List.of(new UavStateEntry(
+			new UavStateBatch(4242, List.of(new UavStateEntry(
 				42,
 				new double[] {100.5, 64.0, -250.25},
 				new float[] {8.5f, 0.0f, -12.25f},
@@ -174,7 +220,7 @@ class UavProtocolRoundtripTest {
 				120.0f,
 				3
 			))),
-			new UavStateBatch(List.of()),
+			new UavStateBatch(0, List.of()),
 			new UavDespawn(42, 1, new double[] {600.0, 110.0, -800.0}, new float[] {0.0f, 1.0f, 0.0f}, Optional.of(7), true),
 			new BlastWaveEvent(
 				new double[] {10.0, 64.0, -20.0},
@@ -352,7 +398,7 @@ class UavProtocolRoundtripTest {
 
 		// Collection caps & range rejections for UavStateBatch, FuelFirePatchSync, PeerUavVisualSync, FpvControlInput, UavEquipmentAction
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(new byte[] {
-			0x00, 0x02, 0x19, (byte) (Sector0Limits.MAX_UAV_STATES + 1)
+			0x00, 0x02, 0x19, 0, 0, 0, 1, (byte) (Sector0Limits.MAX_UAV_STATES + 1)
 		}));
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(new byte[] {
 			0x00, 0x02, 0x1F, (byte) (Sector0Limits.MAX_FUEL_FIRE_PATCHES + 1)
@@ -400,7 +446,7 @@ class UavProtocolRoundtripTest {
 		// Cross-language golden byte fixtures for UavStateBatch (0x19) and FpvLinkTelemetry (0x1E)
 		HexFormat hex = HexFormat.of();
 
-		UavStateBatch goldenBatch = new UavStateBatch(List.of(new UavStateEntry(
+		UavStateBatch goldenBatch = new UavStateBatch(4242, List.of(new UavStateEntry(
 			42,
 			new double[] {100.5, 64.0, -250.25},
 			new float[] {8.5f, 0.0f, -12.25f},
@@ -417,7 +463,7 @@ class UavProtocolRoundtripTest {
 			120.0f,
 			3
 		)));
-		String goldenBatchHex = "000219010000002a40592000000000004050000000000000c06f4800000000004108000000000000c14400003f000000be8000003e0000003e800000be8000003fa00000bf0000004561000002208042f0000003";
+		String goldenBatchHex = "00021900001092010000002a40592000000000004050000000000000c06f4800000000004108000000000000c14400003f000000be8000003e0000003e800000be8000003fa00000bf0000004561000002208042f0000003";
 		assertEquals(goldenBatchHex, hex.formatHex(Sector0Codec.encodeServer(goldenBatch)));
 		assertEquals(goldenBatch, Sector0Codec.decodeServer(hex.parseHex(goldenBatchHex)));
 

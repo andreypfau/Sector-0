@@ -279,7 +279,8 @@ public final class Sector0Messages {
 		MANUAL_HOVER_RECON(7),
 		OPTICAL_TERMINAL_LOCK(8),
 		FAILSAFE_RTH_OR_HOVER(9),
-		HAND_LAUNCH_CLIMB(10);
+		HAND_LAUNCH_CLIMB(10),
+		GROUNDED_IDLE(11);
 
 		private final int wireTag;
 
@@ -2641,7 +2642,7 @@ public final class Sector0Messages {
 		}
 	}
 
-	public record UavStateBatch(List<UavStateEntry> entries) implements ServerMessage {
+	public record UavStateBatch(int serverTick, List<UavStateEntry> entries) implements ServerMessage {
 		public UavStateBatch {
 			entries = List.copyOf(Objects.requireNonNull(entries, "entries"));
 		}
