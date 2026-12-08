@@ -27,8 +27,9 @@ public final class MuzzleBlastPool {
 	public static final int MAX_SHOCKWAVES = 64;
 	public static final int MAX_SPARKS = 800;
 	public static final int MAX_INSTANT_TRACERS = 64;
-	public static final int MAX_VAPOR_TRAILS = 96;
-	public static final float SMALL_ARMS_VAPOR_TRAIL_LIFETIME_S = 0.14f;
+	public static final int MAX_VAPOR_TRAILS = 144;
+	public static final float SMALL_ARMS_VAPOR_TRAIL_LIFETIME_S = 0.24f;
+	public static final float SMALL_ARMS_TRACER_TRAIL_LIFETIME_S = 0.30f;
 	public static final int MAX_TRACK_MARKS = 480;
 	public static final int MAX_BLOOD_DECALS = 320;
 	public static final int MAX_BULLET_HOLES = 256;
@@ -987,6 +988,21 @@ public final class MuzzleBlastPool {
 			false, style, nextUnitFloat() * (float) (Math.PI * 2.0), lifeS
 		), MAX_MUZZLE_FLASHES);
 
+		// Warm translucent powder-gas bloom right in front of an unsuppressed muzzle (MCSP/SBW night/day punch!)
+		if (!isSupp) {
+			spawnBillboard(
+				ox + dir.x * 0.22, oy + dir.y * 0.22, oz + dir.z * 0.22,
+				dir.x * 4.5f, dir.y * 4.5f + 0.25f, dir.z * 4.5f,
+				6.5f, 0.20f,
+				0.18f, 0.56f,
+				(nextUnitFloat() - 0.5f) * 2.2f,
+				0xFF9C38, 0xD84A14,
+				0.52f, true, true,
+				SpriteKind.FLASH,
+				0.075f
+			);
+		}
+
 		// Cordite muzzle / suppressed gas wisp
 		float wispSpeed = isSupp ? 1.4f : 2.6f;
 		spawnBillboard(
@@ -1067,9 +1083,10 @@ public final class MuzzleBlastPool {
 		double sz = z0 + dz * invDist * leadOffset;
 		int rgb = isTracer
 			? (ammoId == 3 ? 0x42FF68 : (ammoId == 7 ? 0xFF4828 : 0xFFE680))
-			: 0xE4ECF2;
+			: 0xE8F1F8;
+		float life = isTracer ? SMALL_ARMS_TRACER_TRAIL_LIFETIME_S : SMALL_ARMS_VAPOR_TRAIL_LIFETIME_S;
 		pushBounded(smallArmsVaporTrails, new SmallArmsVaporTrail(
-			sx, sy, sz, x1, y1, z1, isTracer, rgb, SMALL_ARMS_VAPOR_TRAIL_LIFETIME_S
+			sx, sy, sz, x1, y1, z1, isTracer, rgb, life
 		), MAX_VAPOR_TRAILS);
 	}
 

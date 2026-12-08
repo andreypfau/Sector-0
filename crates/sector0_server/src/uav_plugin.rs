@@ -7339,8 +7339,45 @@ pub(crate) fn resolve_projectile_against_uavs(
     packets: &mut MessageWriter<OutboundPlayerPacket>,
     sessions: &[PlayerSession],
 ) -> bool {
+    resolve_projectile_against_uavs_detailed(
+        registry,
+        catalog,
+        next_ids,
+        prev_pos,
+        seg_dir,
+        max_dist,
+        caliber_mm,
+        projectile_id,
+        seed,
+        spawned_fragments,
+        explosions,
+        map_atlas,
+        packets,
+        sessions,
+    )
+    .is_some()
+}
+
+/// Detailed UAV projectile hit result `(impact_world_pos, surface_normal, zone_destroyed)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_projectile_against_uavs_detailed(
+    registry: &mut UavRegistry,
+    catalog: &UavCatalog,
+    next_ids: &mut NextIds,
+    prev_pos: DVec3,
+    seg_dir: DVec3,
+    max_dist: f64,
+    caliber_mm: f32,
+    projectile_id: u32,
+    seed: u64,
+    spawned_fragments: &mut Vec<crate::ballistics_plugin::ActiveProjectile>,
+    explosions: &mut MessageWriter<ExplosionRequest>,
+    map_atlas: Option<&mut MapSurfaceAtlas>,
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    sessions: &[PlayerSession],
+) -> Option<(DVec3, Vec3, bool)> {
     if registry.active_uavs.is_empty() || !max_dist.is_finite() || max_dist <= 0.0 {
-        return false;
+        return None;
     }
     let mut best: Option<(usize, usize, f64, Vec3)> = None;
     for (u_idx, uav) in registry.active_uavs.iter().enumerate() {
@@ -7373,9 +7410,7 @@ pub(crate) fn resolve_projectile_against_uavs(
         }
     }
 
-    let Some((u_idx, z_idx, t_hit, norm)) = best else {
-        return false;
-    };
+    let (u_idx, z_idx, t_hit, norm) = best?;
 
     let hit_pos = prev_pos + seg_dir * t_hit;
     broadcast_sector0(
@@ -7395,7 +7430,7 @@ pub(crate) fn resolve_projectile_against_uavs(
 
     let spec_id = registry.active_uavs[u_idx].spec_id.clone();
     let Some(spec) = catalog.get_uav(&spec_id) else {
-        return true;
+        return Some((hit_pos, norm, false));
     };
 
     let (action, zone_id, destroyed_now, below_half) = {
@@ -7418,7 +7453,7 @@ pub(crate) fn resolve_projectile_against_uavs(
     }
 
     if !destroyed_now {
-        return true;
+        return Some((hit_pos, norm, false));
     }
 
     match action {
@@ -7557,7 +7592,7 @@ pub(crate) fn resolve_projectile_against_uavs(
             uav.optical_lock_point = None;
         }
     }
-    true
+    Some((hit_pos, norm, true))
 }
 
 #[allow(clippy::too_many_arguments)]

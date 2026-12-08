@@ -18,6 +18,12 @@ layout(std140) uniform WeaponFxData {
     vec4 SpotDirC;    // xyz=spotDirViewSpace, w=spotCosOuter
     vec4 SpotColI;    // rgb=spotColor, w=spotIntensity
     vec4 ScopeParams; // x=eyeOffsetX, y=eyeOffsetY, z=scopeRadius, w=chromaticEdge
+    vec4 HeatPlume0;  // x=screenU, y=screenV, z=viewZ_m, w=intensity01
+    vec4 HeatPlume1;
+    vec4 HeatPlume2;
+    vec4 HeatPlume3;
+    vec4 HeatPlume4;
+    vec4 HeatPlume5;
 };
 
 layout(location = 0) out vec4 fragColor;
@@ -41,6 +47,39 @@ float linearizeViewZ(float rawDepth) {
     #endif
 }
 
+vec2 evalHeatPlume(vec4 plume, vec2 tc, float aspect, float sceneViewZ, float timeSec, float phaseSeed) {
+    float intensity = clamp(plume.w, 0.0, 1.5);
+    if (intensity <= 0.005) {
+        return vec2(0.0);
+    }
+    float plumeZ = max(plume.z, 0.45);
+    // Depth-aware guard: never warp foreground blocks/weapons strictly in front of a distant fire!
+    if (sceneViewZ < plumeZ - 0.65) {
+        return vec2(0.0);
+    }
+    float halfW = clamp(0.50 / plumeZ, 0.020, 0.20);
+    float height = clamp(2.10 / plumeZ, 0.06, 0.55);
+    float dy = tc.y - plume.y;
+    if (dy < 0.0 || dy > height) {
+        return vec2(0.0);
+    }
+    float riseT = clamp(dy / height, 0.0, 1.0);
+    // Smooth rising thermal convection widens gently and sways upward strictly above the flames
+    float swayX = sin(riseT * 6.5 - timeSec * 4.4 + phaseSeed) * (halfW * 0.16 * riseT);
+    float dx = ((tc.x - plume.x) * aspect - swayX) / max(halfW * (0.68 + 0.95 * riseT), 0.01);
+    float horizMask = exp(-dx * dx * 2.4);
+    float vertMask = smoothstep(0.0, 0.22, riseT) * (1.0 - smoothstep(0.45, 1.0, riseT));
+    float mask = horizMask * vertMask;
+    if (mask <= 0.002) {
+        return vec2(0.0);
+    }
+    float w1 = sin(tc.y * 56.0 - timeSec * 14.5 + tc.x * 20.0 + phaseSeed);
+    float w2 = cos(tc.y * 92.0 - timeSec * 21.0 - tc.x * 32.0 + phaseSeed * 1.7);
+    float w3 = sin(tc.x * 48.0 + tc.y * 30.0 - timeSec * 12.0 + phaseSeed * 2.3);
+    float distScale = clamp(1.20 / sqrt(plumeZ), 0.35, 1.10);
+    return vec2(w1 * 0.65 + w2 * 0.35, w3 * 0.40) * (0.0038 * intensity * mask * distScale);
+}
+
 void main() {
     float glare = clamp(Glare0.x, 0.0, 1.0);
     float nvgActive = clamp(Glare0.w, 0.0, 1.0);
@@ -49,8 +88,13 @@ void main() {
     float scopeVig = clamp(Glare1.z, 0.0, 1.0);
     float timeSec = Glare1.w;
     float spotIntensity = max(SpotColI.w, 0.0);
+    float maxPlume = max(
+        max(max(HeatPlume0.w, HeatPlume1.w), max(HeatPlume2.w, HeatPlume3.w)),
+        max(HeatPlume4.w, HeatPlume5.w)
+    );
 
-    if (glare <= 0.002 && suppression <= 0.002 && heatShimmer <= 0.002 && scopeVig <= 0.002 && spotIntensity <= 0.002) {
+    if (glare <= 0.002 && suppression <= 0.002 && heatShimmer <= 0.002 && scopeVig <= 0.002
+        && spotIntensity <= 0.002 && maxPlume <= 0.005) {
         fragColor = texture(InSampler, texCoord);
         return;
     }
@@ -58,14 +102,34 @@ void main() {
     float aspect = OutSize.x / max(OutSize.y, 1.0);
     vec2 uv = texCoord;
 
-    // 1) Barrel heat shimmer distortion above barrel center when hot in ADS.
+    // 1a) World fire / campfire / lava / burning-wreck thermal convection air refraction plumes.
+    if (maxPlume > 0.005) {
+        float rawPlumeD = texture(MainDepthSampler, texCoord).r;
+        float sceneZ = isSkyDepth(rawPlumeD) ? 256.0 : linearizeViewZ(rawPlumeD);
+        vec2 heatOff = vec2(0.0);
+        heatOff += evalHeatPlume(HeatPlume0, texCoord, aspect, sceneZ, timeSec, 0.7);
+        heatOff += evalHeatPlume(HeatPlume1, texCoord, aspect, sceneZ, timeSec, 2.3);
+        heatOff += evalHeatPlume(HeatPlume2, texCoord, aspect, sceneZ, timeSec, 4.1);
+        heatOff += evalHeatPlume(HeatPlume3, texCoord, aspect, sceneZ, timeSec, 5.9);
+        heatOff += evalHeatPlume(HeatPlume4, texCoord, aspect, sceneZ, timeSec, 7.4);
+        heatOff += evalHeatPlume(HeatPlume5, texCoord, aspect, sceneZ, timeSec, 9.2);
+        vec2 candUv = clamp(uv + clamp(heatOff, vec2(-0.0055), vec2(0.0055)), 0.002, 0.998);
+        // Post-sample depth rejection: never pull foreground gun/blocks into the refracted background!
+        float candRawD = texture(MainDepthSampler, candUv).r;
+        float candZ = isSkyDepth(candRawD) ? 256.0 : linearizeViewZ(candRawD);
+        if (candZ >= sceneZ - 0.85) {
+            uv = candUv;
+        }
+    }
+
+    // 1b) Barrel heat shimmer distortion above barrel center when hot in ADS.
     if (heatShimmer > 0.002) {
         vec2 fromBarrel = (texCoord - vec2(0.5, 0.44)) * vec2(aspect, 1.0);
         float plumeMask = exp(-dot(fromBarrel * vec2(2.6, 1.6), fromBarrel * vec2(2.6, 1.6)));
         vec2 shimmerOff = vec2(
             sin(texCoord.y * 54.0 - timeSec * 14.0) * 0.65 + cos(texCoord.x * 38.0 + timeSec * 10.5) * 0.35,
             cos(texCoord.x * 46.0 - timeSec * 12.0) * 0.50
-        ) * (0.0032 * heatShimmer * plumeMask);
+        ) * (0.0038 * heatShimmer * plumeMask);
         uv = clamp(uv + shimmerOff, 0.002, 0.998);
     }
 

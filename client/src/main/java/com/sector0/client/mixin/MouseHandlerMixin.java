@@ -56,8 +56,18 @@ public abstract class MouseHandlerMixin {
 			return;
 		}
 		if (Sector0ClientMod.worldState().localSeat().isEmpty()) {
-			// ACOG TA31 backup 1x top irons toggle via mouse wheel in ADS on foot
 			WeaponClientState ws = Sector0ClientMod.weaponClientState();
+			// C-key attachment customization: mouse wheel cycles the modification on the looked-at slot
+			// (blocking vanilla hotbar slot scrolling).
+			if (ws.isHoldingFirearm() && ws.isCustomizeMode()) {
+				double delta = vertical != 0.0 ? vertical : -horizontal;
+				if (Double.isFinite(delta) && delta != 0.0) {
+					ws.queueCustomizeScrollDelta(delta > 0.0 ? 1 : -1);
+				}
+				ci.cancel();
+				return;
+			}
+			// ACOG TA31 backup 1x top irons toggle via mouse wheel in ADS on foot
 			if (ws.isHoldingFirearm()
 				&& !ws.isCustomizeMode()
 				&& ws.adsProgress01() > 0.5f
@@ -102,6 +112,23 @@ public abstract class MouseHandlerMixin {
 			return;
 		}
 		if (Sector0ClientMod.worldState().localSeat().isEmpty()) {
+			// In C-key customization mode, looking around shifts the inspection gaze across the raised rifle's
+			// 3D attachment points without spinning the player away from cover.
+			WeaponClientState ws = Sector0ClientMod.weaponClientState();
+			if (ws.isHoldingFirearm() && ws.isCustomizeMode()) {
+				if (this.minecraft != null && this.minecraft.options != null) {
+					double sens = this.minecraft.options.sensitivity().get() * 0.6 + 0.2;
+					double degPerPx = sens * sens * sens * 8.0 * 0.15;
+					double dxDeg = this.accumulatedDX * degPerPx
+						* (this.minecraft.options.invertMouseX().get() ? -1.0 : 1.0);
+					double dyDeg = this.accumulatedDY * degPerPx
+						* (this.minecraft.options.invertMouseY().get() ? -1.0 : 1.0);
+					ws.addCustomizeLookDelta((float) dxDeg, (float) dyDeg);
+				}
+				this.accumulatedDX = 0.0;
+				this.accumulatedDY = 0.0;
+				ci.cancel();
+			}
 			return;
 		}
 		OpticsState optics = Sector0ClientMod.opticsState();

@@ -146,12 +146,16 @@ public abstract class GameRendererMixin {
 		at = @At("HEAD"),
 		cancellable = true
 	)
-	private void sector0$suppressVanillaBobWhileHoldingFirearm(
+	private void sector0$suppressVanillaBobOnFoot(
 		CameraRenderState cameraState,
 		PoseStack poseStack,
 		CallbackInfo ci
 	) {
-		if (Sector0ClientMod.weaponClientState().isHoldingFirearm()) {
+		// Replace choppy vanilla Minecraft view bob with Sector-0 smooth tactical camera stride/landing/roll
+		// for ALL on-foot play (both armed and unarmed).
+		if (Sector0ClientMod.worldState().localSeat().isEmpty()
+			&& !UavCameraState.shared().isActive()
+			&& !ArtilleryStrategicCamera.shared().isActive()) {
 			ci.cancel();
 		}
 	}

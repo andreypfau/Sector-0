@@ -141,6 +141,33 @@ class WeaponProceduralPhysicsTest {
 		assertTrue(ws.hasRoundToFire(), "1 chambered round should allow firing");
 		ws.onLocalShotFired(ak12, 1.0f, 1.0f, 1.0f, 0.0f, 1000L);
 		assertFalse(ws.hasRoundToFire(), "0 chambered and 0 mag rounds must immediately block local air-shots");
+
+		// CapsLock tactical combat roll works both standing and prone, locks firing mid-roll, and enforces cooldown
+		WeaponProceduralPhysics rollPhys = new WeaponProceduralPhysics();
+		assertTrue(rollPhys.tryStartCombatRoll(false, 0.0f, 1.0f, 0.0f, -1.0f));
+		assertTrue(rollPhys.isRolling());
+		assertFalse(rollPhys.canFireFromStance(), "cannot fire mid-roll");
+		assertFalse(rollPhys.tryStartCombatRoll(false, 1.0f, 0.0f, 1.0f, 0.0f), "double-roll rejected during active roll");
+		rollPhys.stepMovementKinematics(0.28f, false, false, 0.0f, 0.0f, 0.0f, true);
+		assertTrue(rollPhys.rollCameraEyeDyM() < -0.5f, "standing roll dips camera low");
+		assertTrue(rollPhys.rollCameraPitchDeg() > 20.0f, "forward roll pitches camera into shoulder tuck");
+		rollPhys.stepMovementKinematics(0.35f, false, false, 0.0f, 0.0f, 0.0f, true);
+		assertFalse(rollPhys.isRolling(), "roll completes after ROLL_DURATION_S");
+		assertTrue(rollPhys.rollCooldownRemainingS() > 0.1f, "cooldown remains active briefly after roll");
+		rollPhys.stepMovementKinematics(0.60f, false, false, 0.0f, 0.0f, 0.0f, true);
+		assertTrue(rollPhys.tryStartCombatRoll(true, -1.0f, 0.0f, -1.0f, 0.0f), "prone lateral roll starts after cooldown");
+		rollPhys.stepMovementKinematics(0.28f, false, true, 0.0f, 0.0f, 0.0f, true);
+		assertTrue(rollPhys.rollCameraRollDeg() < -120.0f, "prone left roll performs smooth -360 deg barrel roll");
+
+		// Smooth prone crawling advances crawlPhaseRad continuously with zero erratic camera spike
+		WeaponProceduralPhysics crawlPhys = new WeaponProceduralPhysics();
+		crawlPhys.beginStanceTransition(PlayerStance.STANDING, PlayerStance.PRONE, 0.2f, false);
+		for (int i = 0; i < 30; i++) {
+			crawlPhys.stepMovementKinematics(0.02f, false, true, 0.0f, 1.1f, 0.0f, true);
+			crawlPhys.step(0.02f, false, false, PlayerStance.PRONE, false, 1.1f, false, false);
+		}
+		assertTrue(crawlPhys.crawlPhaseRad() > 1.0f);
+		assertTrue(Math.abs(crawlPhys.cameraBobRollDeg()) <= 2.0f, "crawl camera roll must stay calm and smooth");
 	}
 
 	@Test
@@ -421,7 +448,9 @@ class WeaponProceduralPhysicsTest {
 
 		pool.spawnSmallArmsVaporTrail(0.0, 1.5, 0.0, 0.0, 1.5, -18.0, false, 1);
 		assertEquals(1, pool.smallArmsVaporTrails().size());
-		pool.step(0.20f);
-		assertTrue(pool.smallArmsVaporTrails().isEmpty(), "vapor trail should expire cleanly after ~0.14 s");
+		pool.step(0.16f);
+		assertEquals(1, pool.smallArmsVaporTrails().size(), "vapor trail must remain visible past 0.16 s");
+		pool.step(0.12f);
+		assertTrue(pool.smallArmsVaporTrails().isEmpty(), "vapor trail should expire cleanly after ~0.24 s");
 	}
 }

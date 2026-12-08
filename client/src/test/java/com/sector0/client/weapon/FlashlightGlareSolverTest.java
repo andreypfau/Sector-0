@@ -90,9 +90,9 @@ final class FlashlightGlareSolverTest {
 
 	@Test
 	void weaponFxActiveEvenAtShaderTierOffAndIrisUsesHudGlareFallback() throws IOException {
-		// Standalone UBO invariants: WeaponFxData is strictly 6 vec4 = 96 bytes; existing UBOs untouched!
-		assertEquals(96, WeaponShaderBridge.UBO_SIZE_BYTES);
-		assertEquals(6, WeaponShaderBridge.UBO_VEC4_COUNT);
+		// Standalone UBO invariants: WeaponFxData is strictly 12 vec4 = 192 bytes (6 core + 6 heat plumes); existing UBOs untouched!
+		assertEquals(192, WeaponShaderBridge.UBO_SIZE_BYTES);
+		assertEquals(12, WeaponShaderBridge.UBO_VEC4_COUNT);
 		assertEquals("WeaponFxData", WeaponShaderBridge.UNIFORM_BLOCK_NAME);
 		assertEquals(57, Sector0ShaderBridge.UBO_VEC4_COUNT);
 		assertEquals(32, MedicalShaderBridge.UBO_SIZE_BYTES);
@@ -138,12 +138,30 @@ final class FlashlightGlareSolverTest {
 		JsonObject firstPass = passes.get(0).getAsJsonObject();
 		JsonArray uboFields = firstPass.getAsJsonObject("uniforms").getAsJsonArray("WeaponFxData");
 		assertNotNull(uboFields, "weapon_fx.json must declare WeaponFxData uniform block");
-		assertEquals(6, uboFields.size(), "WeaponFxData must contain exactly 6 vec4 uniforms (96 bytes)");
-		List<String> expectedNames = List.of("Glare0", "Glare1", "SpotPosR", "SpotDirC", "SpotColI", "ScopeParams");
+		assertEquals(12, uboFields.size(), "WeaponFxData must contain exactly 12 vec4 uniforms (192 bytes)");
+		List<String> expectedNames = List.of(
+			"Glare0", "Glare1", "SpotPosR", "SpotDirC", "SpotColI", "ScopeParams",
+			"HeatPlume0", "HeatPlume1", "HeatPlume2", "HeatPlume3", "HeatPlume4", "HeatPlume5"
+		);
 		for (int i = 0; i < expectedNames.size(); i++) {
 			assertEquals(expectedNames.get(i), uboFields.get(i).getAsJsonObject().get("name").getAsString());
 			assertEquals("vec4", uboFields.get(i).getAsJsonObject().get("type").getAsString());
 		}
+
+		// Fire / campfire heat refraction plumes activate weapon_fx even at ShaderTier.OFF and cap at 6 strongest!
+		WeaponShaderBridge.reset();
+		for (int i = 0; i < 8; i++) {
+			WeaponShaderBridge.addHeatPlumeScreen(0.2f + i * 0.08f, 0.45f, 3.0f + i, 1.0f);
+		}
+		assertEquals(WeaponShaderBridge.MAX_HEAT_PLUMES, WeaponShaderBridge.activeHeatPlumeCount());
+		WeaponFxUniforms heatSnap = WeaponShaderBridge.snapshotCurrentUniforms(2.0f);
+		assertTrue(heatSnap.hasActiveHeatPlume());
+		assertTrue(heatSnap.isActive());
+		assertEquals(
+			WeaponShaderBridge.WEAPON_FX_POST_EFFECT_ID,
+			WeaponShaderBridge.resolveActivePostEffect(ShaderTier.OFF, false, heatSnap),
+			"fire heat refraction must run even at ShaderTier.OFF"
+		);
 
 		byte[] fshBytes = readResourceBytes("/assets/sector0/shaders/post/s0_weapon_fx.fsh");
 		assertNoUtf8Bom(fshBytes, "s0_weapon_fx.fsh");

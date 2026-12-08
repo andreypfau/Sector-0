@@ -25,7 +25,7 @@ use mcrs_minecraft_engine_world::session::{Owner, PlayerSession};
 use mcrs_minecraft_engine_world::tick::TickSet;
 use mcrs_minecraft_engine_world::world::dimension::Dimension;
 use mcrs_minecraft_engine_world::world::storage::view::{DimensionView, WorldView};
-use mcrs_minecraft_game_mode::PlayerGameMode;
+use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
 use mcrs_minecraft_item_component::CustomData;
 use mcrs_minecraft_item_table::ItemTable;
 use mcrs_minecraft_pose::Pose;
@@ -49,7 +49,7 @@ use sector0_protocol::messages::{
 };
 use sector0_weapons::{
     ActiveMagPackSession, AmmoDef, AttachSlotKind, BulletFlightState, FireReject, MAX_MAG_CAPACITY,
-    MaterialImpactOutcome, PackReject, PlayerStance, StanceControllerState,
+    MagazineStack, MaterialImpactOutcome, PackReject, PlayerStance, StanceControllerState,
     StanceTransitionOutcome, TacticalMode, VoxelMaterialClass, WeaponCatalog, WeaponInstanceState,
     compute_rear_wall_pushback_xz, cool_barrel_heat, is_muzzle_shot_blocked,
     resolve_anatomical_hit_for_stance, resolve_voxel_impact, to_medical_hit_input,
@@ -57,18 +57,23 @@ use sector0_weapons::{
 
 use crate::add_dimension_scoped_plugin;
 use crate::ballistics_plugin::{
+    ActiveProjectile, ActiveProjectiles, MAX_ACTIVE_FRAGMENTS, enforce_fragment_pool_cap,
     is_unloaded_ground_column, next_unit_f32, ray_segment_capsule_hit, segment_hits_vehicle_sphere,
     splitmix64, unloaded_ground_hit,
 };
-use crate::destruct_plugin::{SectorRestoreJournalRes, TickBrokenBlocks};
+use crate::destruct_plugin::{ExplosionRequest, SectorRestoreJournalRes, TickBrokenBlocks};
 use crate::equipment_items::{EquipmentRequestSource, replace_slot_stack};
+use crate::map_atlas::MapSurfaceAtlas;
 use crate::medical_plugin::{
     PlayerCorpseEntity, PlayerMedical, PlayerMedicalDamageEvent, PlayerPostureState,
     apply_corpse_kinetic_impulse, apply_postmortem_corpse_damage, is_invulnerable_gamemode,
 };
 use crate::net_bridge::{Sector0ClientPacket, broadcast_sector0, send_sector0_to_player};
 use crate::npc_plugin::{RagdollNpc, angle_of_xz};
-use crate::vehicle_plugin::{Vehicle, VehicleCatalog, VehicleOccupant, compute_vehicle_bones};
+use crate::uav_plugin::{UavCatalog, UavRegistry, resolve_projectile_against_uavs_detailed};
+use crate::vehicle_plugin::{
+    NextIds, Vehicle, VehicleCatalog, VehicleOccupant, compute_vehicle_bones,
+};
 use crate::weapon_items::{
     ITEM_ID_AK12_2023, ITEM_ID_AMMO_BOX_545, ITEM_ID_AMMO_BOX_556, ITEM_ID_M4A1_BLOCK2,
     ITEM_ID_MUZZLE_AK12_BRAKE, ITEM_ID_MUZZLE_AK12_SUPPRESSOR, ITEM_ID_MUZZLE_M4_SF3P,
@@ -218,6 +223,7 @@ pub struct PendingReload {
     pub mag_nonce: u64,
     pub dry: bool,
     pub remaining_s: f32,
+    pub creative_infinite: bool,
 }
 
 /// Per-player server-authoritative weapon runtime state.
@@ -1854,18 +1860,33 @@ fn handle_weapon_action_request(
                 best.map(|(_, s, mn, mult)| (s, mn, mult))
             };
 
-            let Some((mag_slot, mag_nonce, mag_reload_mult)) = chosen else {
-                send_sector0_to_player(
-                    packets,
-                    sender_session,
-                    &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
-                        &weapon,
-                        &runtime,
-                        REJECT_NO_COMPATIBLE_MAG,
-                    )),
-                );
-                return;
-            };
+            let is_creative = matches!(gm, Some(PlayerGameMode(GameMode::Creative)));
+            let (mag_slot, mag_nonce, mag_reload_mult, creative_infinite) =
+                if let Some((ms, mn, mult)) = chosen {
+                    (ms, mn, mult, false)
+                } else if is_creative {
+                    let fallback_mag_id = weapon
+                        .mag
+                        .as_ref()
+                        .map(|m| m.mag_id.as_str())
+                        .or(weapon_def.default_attachments.mag.as_deref())
+                        .unwrap_or("mag_ak12_30");
+                    let mult = catalog
+                        .attachment(fallback_mag_id)
+                        .map_or(1.0, |a| a.reload_time_mult);
+                    (u8::MAX, 0, mult, true)
+                } else {
+                    send_sector0_to_player(
+                        packets,
+                        sender_session,
+                        &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                            &weapon,
+                            &runtime,
+                            REJECT_NO_COMPATIBLE_MAG,
+                        )),
+                    );
+                    return;
+                };
             let dry = weapon.chamber_ammo.is_none();
             let base_s = if dry {
                 weapon_def.reload_dry_s
@@ -1904,6 +1925,7 @@ fn handle_weapon_action_request(
                 mag_nonce,
                 dry,
                 remaining_s,
+                creative_infinite,
             });
             send_sector0_to_player(
                 packets,
@@ -3219,15 +3241,19 @@ pub(crate) fn tick_weapon_runtimes(
         // 3) Advance pending reload timer & commit swap cleanly on completion.
         if let Some(mut rel) = runtime.reload {
             let held_slot = selected.map_or(0, |s| s.0);
+            let is_creative = matches!(gm, Some(PlayerGameMode(GameMode::Creative)));
             let still_valid = able
                 && held_slot == rel.weapon_slot
                 && slots.is_some_and(|s| {
                     let w_ok =
                         read_slot_weapon(s, u16::from(rel.weapon_slot), &inv.custom_data, catalog)
                             .is_some_and(|(_, wn)| wn == rel.weapon_nonce);
-                    let m_ok =
+                    let m_ok = if rel.creative_infinite {
+                        is_creative
+                    } else {
                         read_slot_magazine(s, u16::from(rel.mag_slot), &inv.custom_data, catalog)
-                            .is_some_and(|(m, mn)| mn == rel.mag_nonce && !m.is_empty());
+                            .is_some_and(|(m, mn)| mn == rel.mag_nonce && !m.is_empty())
+                    };
                     w_ok && m_ok
                 });
             if !still_valid {
@@ -3257,62 +3283,96 @@ pub(crate) fn tick_weapon_runtimes(
                             &inv.custom_data,
                             catalog,
                         )
-                        && let Some((new_mag, _)) = read_slot_magazine(
-                            s,
-                            u16::from(rel.mag_slot),
-                            &inv.custom_data,
-                            catalog,
-                        )
                         && let Some(weapon_def) = catalog.weapon(&weapon.weapon_id)
                     {
-                        let old_mag =
-                            weapon.apply_reload(new_mag, rel.dry, weapon_def.has_bolt_hold_open);
-                        let old_mag_replacement = old_mag.and_then(|m| {
-                            build_magazine_stack(&m, next_item_nonce(), table_ref).map(|st| (st, 1))
-                        });
-                        if let Some(w_stack) = build_weapon_stack(&weapon, w_nonce, table_ref) {
-                            let _ = replace_slot_stack(
-                                entity,
-                                u16::from(rel.weapon_slot),
-                                Some((w_stack, 1)),
-                                gm,
-                                true,
-                                vanilla_present,
-                                fallback_src,
-                                &mut commands,
-                            );
-                            let _ = replace_slot_stack(
-                                entity,
+                        let next_mag = if rel.creative_infinite {
+                            let mag_id = weapon
+                                .mag
+                                .as_ref()
+                                .map(|m| m.mag_id.clone())
+                                .or_else(|| weapon_def.default_attachments.mag.clone())
+                                .unwrap_or_else(|| "mag_ak12_30".to_owned());
+                            let cap = catalog
+                                .attachment(&mag_id)
+                                .map_or(30u8, |a| a.capacity.clamp(1, MAX_MAG_CAPACITY as u8));
+                            let ammo_id = weapon
+                                .mag
+                                .as_ref()
+                                .and_then(|m| m.peek_top())
+                                .or(weapon.chamber_ammo)
+                                .unwrap_or_else(|| {
+                                    catalog
+                                        .ammo
+                                        .iter()
+                                        .find(|a| a.caliber == weapon_def.caliber)
+                                        .map_or(1, |a| a.ammo_id)
+                                });
+                            Some(MagazineStack::new_filled(mag_id, cap, ammo_id))
+                        } else {
+                            read_slot_magazine(
+                                s,
                                 u16::from(rel.mag_slot),
-                                old_mag_replacement,
-                                gm,
-                                true,
-                                vanilla_present,
-                                fallback_src,
-                                &mut commands,
+                                &inv.custom_data,
+                                catalog,
+                            )
+                            .map(|(m, _)| m)
+                        };
+                        if let Some(new_mag) = next_mag {
+                            let old_mag = weapon.apply_reload(
+                                new_mag,
+                                rel.dry,
+                                weapon_def.has_bolt_hold_open,
+                            );
+                            if let Some(w_stack) = build_weapon_stack(&weapon, w_nonce, table_ref) {
+                                let _ = replace_slot_stack(
+                                    entity,
+                                    u16::from(rel.weapon_slot),
+                                    Some((w_stack, 1)),
+                                    gm,
+                                    true,
+                                    vanilla_present,
+                                    fallback_src,
+                                    &mut commands,
+                                );
+                                if !rel.creative_infinite {
+                                    let old_mag_replacement = old_mag.and_then(|m| {
+                                        build_magazine_stack(&m, next_item_nonce(), table_ref)
+                                            .map(|st| (st, 1))
+                                    });
+                                    let _ = replace_slot_stack(
+                                        entity,
+                                        u16::from(rel.mag_slot),
+                                        old_mag_replacement,
+                                        gm,
+                                        true,
+                                        vanilla_present,
+                                        fallback_src,
+                                        &mut commands,
+                                    );
+                                }
+                            }
+                            send_sector0_to_player(
+                                &mut packets,
+                                owner.0,
+                                &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                                    &weapon,
+                                    &runtime,
+                                    REJECT_NONE,
+                                )),
+                            );
+                            let vis = ServerMessage::PlayerWeaponVisualSync(build_visual_sync_msg(
+                                net_id,
+                                Some(&weapon),
+                                &runtime,
+                            ));
+                            broadcast_within_range(
+                                &mut packets,
+                                actor_pos,
+                                VISUAL_BROADCAST_RANGE_M,
+                                &peer_positions,
+                                &vis,
                             );
                         }
-                        send_sector0_to_player(
-                            &mut packets,
-                            owner.0,
-                            &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
-                                &weapon,
-                                &runtime,
-                                REJECT_NONE,
-                            )),
-                        );
-                        let vis = ServerMessage::PlayerWeaponVisualSync(build_visual_sync_msg(
-                            net_id,
-                            Some(&weapon),
-                            &runtime,
-                        ));
-                        broadcast_within_range(
-                            &mut packets,
-                            actor_pos,
-                            VISUAL_BROADCAST_RANGE_M,
-                            &peer_positions,
-                            &vis,
-                        );
                     }
                 } else {
                     runtime.reload = Some(rel);
@@ -3550,18 +3610,29 @@ pub(crate) struct SmallArmsWorldAccess<'w, 's> {
     sets: MessageWriter<'w, BlockSetRequest>,
 }
 
+#[derive(SystemParam)]
+pub(crate) struct SmallArmsUavAccess<'w> {
+    uavs: Option<ResMut<'w, UavRegistry>>,
+    uav_catalog: Option<Res<'w, UavCatalog>>,
+    next_ids: Option<ResMut<'w, NextIds>>,
+    active_projectiles: Option<ResMut<'w, ActiveProjectiles>>,
+    map_atlas: Option<ResMut<'w, MapSurfaceAtlas>>,
+    explosions: MessageWriter<'w, ExplosionRequest>,
+}
+
 type SeatedPlayerPeerQuery<'w, 's> =
     Query<'w, 's, (&'static Owner, &'static Transform), (With<Player>, With<VehicleOccupant>)>;
 
 /// 20 Hz continuous segment small-arms ballistics system:
-/// sorts intersections by `t ∈ [0, 1]` across voxels, vehicles, players (including Prone horizontal
+/// sorts intersections by `t ∈ [0, 1]` across UAVs, voxels, vehicles, players (including Prone horizontal
 /// OBB!), and 7-zone `RagdollNpc`s, handling wood penetration, glass shatter, concrete/armor ricochets,
-/// and anatomical damage routing.
+/// UAV shootdowns, and anatomical damage routing.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn step_small_arms_bullets(
     weapon_registry: Res<WeaponServerRegistry>,
     vehicle_catalog: Option<Res<VehicleCatalog>>,
     mut world_access: SmallArmsWorldAccess<'_, '_>,
+    mut uav_access: SmallArmsUavAccess<'_>,
     mut bullets: Query<(Entity, &mut ActiveSmallArmsBullet)>,
     mut vehicles: Query<(Entity, &mut Vehicle)>,
     mut ragdoll_npcs: Query<(Entity, &mut RagdollNpc)>,
@@ -3611,6 +3682,8 @@ pub(crate) fn step_small_arms_bullets(
         None => Vec::new(),
     };
 
+    let peer_sessions: Vec<PlayerSession> = peer_positions.iter().map(|(s, _)| *s).collect();
+    let mut spawned_uav_fragments: Vec<ActiveProjectile> = Vec::new();
     let mut broken_glass_blocks: Vec<[i32; 3]> = Vec::new();
     let dim_view = dim_entity.and_then(|dim| world_access.world.get(dim));
     let mut local_broken: HashSet<[i32; 3]> = world_access
@@ -3795,12 +3868,66 @@ pub(crate) fn step_small_arms_bullets(
                 }
             }
 
-            // Resolve strictly nearest event by t ∈ [0, seg_len].
+            // Resolve strictly nearest event by t ∈ [0, seg_len], testing airborne UAV OBBs before terrain/vehicles.
             let tv = best_veh.map_or(f64::INFINITY, |(_, t)| t);
             let tw = best_voxel.map_or(f64::INFINITY, |h| h.dist);
             let tp = best_player.map_or(f64::INFINITY, |(_, t)| t);
             let tn = best_npc.map_or(f64::INFINITY, |(_, t)| t);
             let tc = best_corpse.map_or(f64::INFINITY, |(_, t)| t);
+            let uav_stop = tv.min(tw).min(tp).min(tn).min(tc).min(seg_len);
+            if uav_stop > 0.0
+                && let (Some(uav_reg), Some(uav_cat), Some(next_ids)) = (
+                    uav_access.uavs.as_deref_mut(),
+                    uav_access.uav_catalog.as_deref(),
+                    uav_access.next_ids.as_deref_mut(),
+                )
+                && let Some((uav_hit_pos, uav_norm, uav_destroyed)) =
+                    resolve_projectile_against_uavs_detailed(
+                        uav_reg,
+                        uav_cat,
+                        next_ids,
+                        seg_start,
+                        seg_dir,
+                        uav_stop,
+                        ammo.caliber_mm(),
+                        0,
+                        bullet.seed,
+                        &mut spawned_uav_fragments,
+                        &mut uav_access.explosions,
+                        uav_access.map_atlas.as_deref_mut(),
+                        &mut packets,
+                        &peer_sessions,
+                    )
+            {
+                let imp_msg = ServerMessage::WeaponBulletImpact(WeaponBulletImpactMsg {
+                    pos: uav_hit_pos.to_array(),
+                    normal: uav_norm.to_array(),
+                    material_class: VoxelMaterialClass::MetalArmor.wire_tag(),
+                    ammo_id: ammo.ammo_id,
+                    penetrated: false,
+                    exit_pos: None,
+                    break_block: false,
+                });
+                broadcast_within_range(
+                    &mut packets,
+                    uav_hit_pos,
+                    IMPACT_BROADCAST_RANGE_M,
+                    &peer_positions,
+                    &imp_msg,
+                );
+                send_sector0_to_player(
+                    &mut packets,
+                    bullet.shooter_session,
+                    &ServerMessage::WeaponHitFeedback(WeaponHitFeedbackMsg {
+                        target_entity_id: 0,
+                        body_zone: 0,
+                        penetrated_armor: true,
+                        target_downed: uav_destroyed,
+                    }),
+                );
+                bullet.state.proj.alive = false;
+                break;
+            }
             let nearest = tv.min(tw).min(tp).min(tn).min(tc);
             if !nearest.is_finite() {
                 break;
@@ -4208,6 +4335,15 @@ pub(crate) fn step_small_arms_bullets(
         }
     }
 
+    if !spawned_uav_fragments.is_empty()
+        && let Some(active_projs) = uav_access.active_projectiles.as_deref_mut()
+    {
+        enforce_fragment_pool_cap(&mut active_projs.0, spawned_uav_fragments.len());
+        active_projs
+            .0
+            .extend(spawned_uav_fragments.into_iter().take(MAX_ACTIVE_FRAGMENTS));
+    }
+
     // Flush shattered glass blocks through BlockSetRequest + restore journal.
     if !broken_glass_blocks.is_empty()
         && let Some(dim) = dim_entity
@@ -4317,6 +4453,7 @@ mod tests {
         app.add_message::<OutboundPlayerPacket>();
         app.add_message::<PlayerMedicalDamageEvent>();
         app.add_message::<BlockSetRequest>();
+        app.add_message::<ExplosionRequest>();
         app.finish();
         app.cleanup();
 
@@ -5580,6 +5717,193 @@ mod tests {
                 .unwrap()
                 .event_seq,
             2
+        );
+    }
+
+    #[test]
+    fn small_arms_bullet_shoots_down_active_uav() {
+        use crate::equipment_items::ITEM_ID_FPV_QUAD_10;
+        use crate::uav_plugin::{ActiveUav, UavFlightDynamics, UavHitZoneRuntime};
+        use sector0_ballistics::QuadUavState;
+        use sector0_data::uav::UavHitZoneDestroyAction;
+        use sector0_protocol::messages::UavFlightPhase;
+
+        let (mut app, shooter, shooter_session) = setup_inventory_test_app();
+        let uav_cat = UavCatalog::load_default();
+        let spec = uav_cat.get_uav(ITEM_ID_FPV_QUAD_10).expect("fpv_quad_10");
+        let uav_pos = DVec3::new(0.5, 10.0, 12.0);
+        let mut q = QuadUavState::from_spec(spec, uav_pos, 0.0, false);
+        q.flight_time_s = 1.5;
+        let uav = ActiveUav {
+            uav_id: 42,
+            owner_launcher_id: 0,
+            owner_entity: None,
+            owner_entity_id: 0,
+            team_id: 2,
+            spec_id: spec.id.clone(),
+            payload_id: String::new(),
+            dynamics: UavFlightDynamics::Quad(q),
+            launch_origin: DVec3::ZERO,
+            gimbal_yaw_rad: 0.0,
+            gimbal_pitch_rad: 0.0,
+            zoom_index: 0,
+            sensor_mode: 0,
+            ground_lock_pos: None,
+            nadir_mode: false,
+            optical_lock_vehicle_id: 0,
+            optical_lock_point: None,
+            gimbal_destroyed: false,
+            fire_timer_s: None,
+            remaining_drops: 0,
+            operator_live: None,
+            link_q: 1.0,
+            jammer_intensity: 0.0,
+            last_sent_link_q: 1.0,
+            last_fpv_input: None,
+            hit_zones: vec![UavHitZoneRuntime {
+                id: "frame".to_owned(),
+                bone: "frame".to_owned(),
+                center_u: [0.0, 1.4, 0.0],
+                half_extents_u: [5.2, 2.24, 5.2],
+                hp: 12.0,
+                max_hp: 12.0,
+                on_destroy: UavHitZoneDestroyAction::EngineKillSpiral,
+            }],
+            fiber_track: None,
+            rth_latched: false,
+            fiber_sync_dirty: false,
+            flight_tick: 5,
+            cached_occ_op: 0,
+            cached_occ_tick: u32::MAX,
+        };
+        let mut uav_reg = UavRegistry::default();
+        uav_reg.active_uavs.push(uav);
+        app.insert_resource(uav_cat);
+        app.insert_resource(uav_reg);
+        app.insert_resource(NextIds::default());
+
+        let w_cat = app
+            .world()
+            .resource::<WeaponServerRegistry>()
+            .catalog()
+            .clone();
+        let ammo_pp = w_cat.ammo(AMMO_ID_545_PP).unwrap();
+        app.world_mut().spawn(ActiveSmallArmsBullet {
+            shooter,
+            shooter_session,
+            shooter_net_id: player_network_id(shooter_session) as u32,
+            state: BulletFlightState::spawn(DVec3::new(0.5, 10.08, 2.0), DVec3::Z, ammo_pp, 1.0),
+            seed: 4242,
+            age_s: 0.0,
+            max_age_s: BULLET_MAX_AGE_S,
+            last_penetrated_voxel: None,
+        });
+        app.world_mut()
+            .run_system_cached(step_small_arms_bullets)
+            .unwrap();
+        let msgs = decode_outbound_sector0(&mut app);
+        let reg_after = app.world().resource::<UavRegistry>();
+        assert_eq!(
+            reg_after.active_uavs[0].hit_zones[0].hp, 0.0,
+            "5.45 rifle round must destroy fpv_quad_10 12 HP frame"
+        );
+        assert!(
+            matches!(
+                &reg_after.active_uavs[0].dynamics,
+                UavFlightDynamics::Quad(q) if q.engine_damaged && q.phase == UavFlightPhase::BurningSpiral
+            ),
+            "destroyed quadrotor frame must kill motors into crash spiral"
+        );
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, ServerMessage::WeaponHitFeedback(f) if f.target_downed)),
+            "shooting down a UAV must send WeaponHitFeedback(target_downed=true), got {msgs:?}"
+        );
+    }
+
+    #[test]
+    fn creative_mode_reloads_infinitely_without_spare_magazines() {
+        use crate::weapon_items::AMMO_ID_545_T;
+
+        let (mut app, player, session) = setup_inventory_test_app();
+        app.world_mut()
+            .entity_mut(player)
+            .insert(PlayerGameMode(GameMode::Creative));
+        let catalog = app
+            .world()
+            .resource::<WeaponServerRegistry>()
+            .catalog()
+            .clone();
+
+        // Equip an AK-12 loaded with only 3 tracer rounds (AMMO_ID_545_T) and ZERO spare magazines anywhere!
+        app.world_mut()
+            .run_system_once(
+                move |mut commands: Commands,
+                      players: Query<Option<&PlayerGameMode>>,
+                      table: Res<ItemTable>,
+                      eq_src: Res<EquipmentRequestSource>| {
+                    let gm = players.get(player).expect("player");
+                    let mut ak12 = WeaponInstanceState::from_catalog_default(
+                        &catalog,
+                        ITEM_ID_AK12_2023,
+                        Some(AMMO_ID_545_T),
+                    )
+                    .expect("ak12");
+                    ak12.chamber_ammo = None;
+                    ak12.mag.as_mut().unwrap().rounds.truncate(3);
+                    let stack = build_weapon_stack(&ak12, next_item_nonce(), &table).unwrap();
+                    assert!(replace_slot_stack(
+                        player,
+                        0,
+                        Some((stack, 1)),
+                        gm,
+                        true,
+                        false,
+                        Some(eq_src.0),
+                        &mut commands
+                    ));
+                },
+            )
+            .unwrap();
+        app.update();
+
+        app.world_mut()
+            .resource_mut::<Messages<Sector0ClientPacket>>()
+            .write(Sector0ClientPacket {
+                entity: player,
+                session,
+                message: ClientMessage::WeaponActionRequest(WeaponActionRequestMsg {
+                    action: ACTION_RELOAD_START,
+                    preferred_mag_slot: -1,
+                }),
+            });
+        app.world_mut()
+            .run_system_cached(process_weapon_client_packets)
+            .unwrap();
+        let start_msgs = decode_outbound_sector0(&mut app);
+        assert!(
+            start_msgs.iter().any(|m| matches!(
+                m,
+                ServerMessage::WeaponStateSync(s) if s.reload_state == 2 && s.reject_reason == REJECT_NONE
+            )),
+            "creative dry reload with zero spare mags must start cleanly, got {start_msgs:?}"
+        );
+
+        for _ in 0..65 {
+            app.world_mut().resource_mut::<WeaponSimClock>().now_ms += 50;
+            app.world_mut()
+                .run_system_cached(tick_weapon_runtimes)
+                .unwrap();
+        }
+        app.update();
+        let done_msgs = decode_outbound_sector0(&mut app);
+        assert!(
+            done_msgs.iter().any(|m| matches!(
+                m,
+                ServerMessage::WeaponStateSync(s)
+                    if s.reload_state == 0 && s.mag_count == 29 && s.chamber_ammo_id == AMMO_ID_545_T
+            )),
+            "creative reload must chamber 1 + keep 29 tracer rounds (30 total) without spare mags, got {done_msgs:?}"
         );
     }
 }

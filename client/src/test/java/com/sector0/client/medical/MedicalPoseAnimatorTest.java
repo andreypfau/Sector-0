@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sector0.client.medical.MedicalAssetRegistry.MedicalModelAssets;
+import com.sector0.client.medical.MedicalPoseAnimator.FirstPersonHandOffset;
 import com.sector0.client.medical.MedicalPoseAnimator.FirstPersonUseAnimController;
 import com.sector0.client.medical.MedicalPoseAnimator.ProvisionLoopController;
 import com.sector0.client.medical.MedicalPoseAnimator.ThirdPersonPose;
@@ -22,13 +23,13 @@ final class MedicalPoseAnimatorTest {
 		List<ClientMessage> sent = new ArrayList<>();
 		ProvisionLoopController ctrl = new ProvisionLoopController(sent::add);
 
-		// Single click RMB: Start -> open (0.45 s) -> portion 1 (1.15 s) -> auto-close cleanly!
+		// Single click RMB: Start -> open (0.50 s) -> portion 1 (1.05 s) -> close (0.45 s) cleanly!
 		assertTrue(ctrl.beginOrContinue(2, MedicalAssetRegistry.ID_WATER_BOTTLE, true, false, false));
 		assertEquals(1, sent.size());
 		assertEquals(MedicalClientState.PROV_START, ((ProvisionConsumeAction) sent.get(0)).action());
 
 		// Release RMB immediately -> commits exactly 1 portion then finishes cleanly.
-		for (int i = 0; i < 40; i++) {
+		for (int i = 0; i < 42; i++) {
 			ctrl.tick(0.05f, false, false, false, false);
 		}
 		assertFalse(ctrl.isActive(), "single RMB click must stop after 1 portion");
@@ -42,7 +43,7 @@ final class MedicalPoseAnimatorTest {
 		// Holding RMB loops multiple portions, then sprinting cancels cleanly after current portion.
 		sent.clear();
 		assertTrue(ctrl.beginOrContinue(3, MedicalAssetRegistry.ID_MRE_RATION, true, false, false));
-		for (int i = 0; i < 55; i++) {
+		for (int i = 0; i < 76; i++) {
 			ctrl.tick(0.05f, true, false, false, false);
 		}
 		long holdCommits = sent.stream()
@@ -134,6 +135,168 @@ final class MedicalPoseAnimatorTest {
 		assertTrue(analgin.animations().findClip(ctrl.activeClipName()).isPresent(), "blister must expose pop_cells clip");
 		BoneMotion domeCrushed = analgin.animations().sampleBone("pop_cells", "dome_1", 0.1667f);
 		assertEquals(0.45f, domeCrushed.scaleY(), 0.02f, "BoneTrack must parse scale keyframes from animation JSON");
+	}
+
+	@Test
+	void all_six_provisions_resolve_real_animation_clips_and_continuous_hand_offsets() {
+		MedicalAssetRegistry reg = new MedicalAssetRegistry();
+		assertTrue(MedicalAssetRegistry.isTranslucentMedicalBone("bottle_glass"), "water_bottle glass must be translucent");
+
+		Map<String, String[]> expected = Map.of(
+			MedicalAssetRegistry.ID_CANTEEN_WATER, new String[] {"open_cap", "drink_sip_loop", "close_cap"},
+			MedicalAssetRegistry.ID_WATER_BOTTLE, new String[] {"open_cap", "drink_sip_loop", "close_cap"},
+			MedicalAssetRegistry.ID_ENERGY_DRINK, new String[] {"crack_tab", "drink_sip_loop", "idle"},
+			MedicalAssetRegistry.ID_MRE_RATION, new String[] {"tear_open", "eat_spoon_loop", "fold_close"},
+			MedicalAssetRegistry.ID_TUSHONKA_CAN, new String[] {"pop_can", "eat_spoon_loop", "idle"},
+			MedicalAssetRegistry.ID_RATION_BAR, new String[] {"unwrap_quick", "bite_loop", "idle"}
+		);
+
+		for (var entry : expected.entrySet()) {
+			String id = entry.getKey();
+			String[] clips = entry.getValue();
+			MedicalModelAssets assets = reg.getProvision(id);
+
+			assertEquals(clips[0], ProvisionLoopController.clipNameFor(id, ProvisionLoopController.Phase.OPENING));
+			assertEquals(clips[1], ProvisionLoopController.clipNameFor(id, ProvisionLoopController.Phase.CONSUMING));
+			assertEquals(clips[2], ProvisionLoopController.clipNameFor(id, ProvisionLoopController.Phase.CLOSING));
+
+			assertTrue(assets.animations().findClip(clips[0]).isPresent(), id + " missing opening clip " + clips[0]);
+			assertTrue(assets.animations().findClip(clips[1]).isPresent(), id + " missing consuming clip " + clips[1]);
+			if (!"idle".equals(clips[2])) {
+				assertTrue(assets.animations().findClip(clips[2]).isPresent(), id + " missing closing clip " + clips[2]);
+			}
+
+			// Verify smooth boundary continuity: IDLE == OPENING(0), OPENING(end) == CONSUMING(0) == CONSUMING(end) == CLOSING(0), CLOSING(end) == IDLE.
+			float openDur = ProvisionLoopController.phaseDurationS(id, ProvisionLoopController.Phase.OPENING);
+			float consumeDur = ProvisionLoopController.phaseDurationS(id, ProvisionLoopController.Phase.CONSUMING);
+			float closeDur = ProvisionLoopController.phaseDurationS(id, ProvisionLoopController.Phase.CLOSING);
+
+			assertOffsetEquals(FirstPersonHandOffset.ZERO,
+				MedicalPoseAnimator.computeFirstPersonProvisionOffset(id, ProvisionLoopController.Phase.OPENING, 0.0f));
+			FirstPersonHandOffset openEnd = MedicalPoseAnimator.computeFirstPersonProvisionOffset(id, ProvisionLoopController.Phase.OPENING, openDur);
+			FirstPersonHandOffset consumeStart = MedicalPoseAnimator.computeFirstPersonProvisionOffset(id, ProvisionLoopController.Phase.CONSUMING, 0.0f);
+			FirstPersonHandOffset consumeEnd = MedicalPoseAnimator.computeFirstPersonProvisionOffset(id, ProvisionLoopController.Phase.CONSUMING, consumeDur);
+			FirstPersonHandOffset closeStart = MedicalPoseAnimator.computeFirstPersonProvisionOffset(id, ProvisionLoopController.Phase.CLOSING, 0.0f);
+			FirstPersonHandOffset closeEnd = MedicalPoseAnimator.computeFirstPersonProvisionOffset(id, ProvisionLoopController.Phase.CLOSING, closeDur);
+
+			assertOffsetEquals(openEnd, consumeStart);
+			assertOffsetEquals(openEnd, consumeEnd);
+			assertOffsetEquals(openEnd, closeStart);
+			assertOffsetEquals(FirstPersonHandOffset.ZERO, closeEnd);
+		}
+	}
+
+	@Test
+	void provision_render_frame_is_monotonic_and_last_charge_auto_closes_while_holding_rmb() {
+		List<ClientMessage> sent = new ArrayList<>();
+		ProvisionLoopController ctrl = new ProvisionLoopController(sent::add);
+
+		assertFalse(ctrl.beginOrContinue(1, MedicalAssetRegistry.ID_ENERGY_DRINK, true, true, false, 0),
+			"zero-charge provision must not start");
+		assertTrue(ctrl.beginOrContinue(1, MedicalAssetRegistry.ID_ENERGY_DRINK, true, true, false, 2));
+		assertEquals("crack_tab", ctrl.activeClipName());
+
+		// Interleave 120 FPS render frames with 20 Hz ticks during OPENING: renderPhaseTimeS must be monotonic & bounded.
+		long nowNs = 1_000_000_000L;
+		float openDur = ProvisionLoopController.phaseDurationS(MedicalAssetRegistry.ID_ENERGY_DRINK, ProvisionLoopController.Phase.OPENING);
+		float prevRender = ctrl.stepRenderFrame(nowNs);
+		boolean sawSubTickProgress = false;
+		for (int tick = 0; tick < 8; tick++) {
+			for (int f = 0; f < 6; f++) {
+				nowNs += 8_333_333L;
+				float cur = ctrl.stepRenderFrame(nowNs);
+				assertTrue(cur >= prevRender - 1e-6f, "renderPhaseTimeS must never step backward");
+				assertTrue(cur <= openDur + 1e-6f, "renderPhaseTimeS must never overshoot phase duration");
+				if (cur > ctrl.phaseTimeS() + 1e-4f) {
+					sawSubTickProgress = true;
+				}
+				prevRender = cur;
+			}
+			ctrl.tick(0.05f, true, false, false, false);
+		}
+		assertTrue(sawSubTickProgress, "stepRenderFrame must interpolate smoothly between 20 Hz ticks");
+
+		// Keep holding RMB through both charges: after 2nd portion commits, must IMMEDIATELY enter CLOSING (no phantom 3rd cycle).
+		for (int i = 0; i < 45 && ctrl.phase() != ProvisionLoopController.Phase.CLOSING; i++) {
+			ctrl.tick(0.05f, true, false, false, false);
+		}
+		assertEquals(ProvisionLoopController.Phase.CLOSING, ctrl.phase(), "last charge must transition immediately to CLOSING");
+		assertEquals(0, ctrl.localRemainingCharges());
+		assertEquals(2, ctrl.portionsCommitted());
+
+		long commits = sent.stream()
+			.filter(ProvisionConsumeAction.class::isInstance)
+			.map(ProvisionConsumeAction.class::cast)
+			.filter(m -> m.action() == MedicalClientState.PROV_COMMIT_PORTION)
+			.count();
+		assertEquals(2L, commits, "2-charge energy_drink must commit exactly 2 portions while holding RMB");
+
+		for (int i = 0; i < 12; i++) {
+			ctrl.tick(0.05f, true, false, false, false);
+		}
+		assertFalse(ctrl.isActive(), "CLOSING must complete cleanly back to IDLE");
+	}
+
+	@Test
+	void blister_state_bone_motions_hides_consumed_cells_and_pop_anim_targets_exact_cells() {
+		// Analgin (6 cells): mask 0b101010 -> cells 1, 3, 5 consumed (bits 0, 2, 4), cells 2, 4, 6 intact.
+		Map<String, BoneMotion> state = MedicalAssetRegistry.buildBlisterStateBoneMotions(
+			MedicalAssetRegistry.ID_ANALGIN_BLISTER, 0b101010
+		);
+		for (int consumed : new int[] {1, 3, 5}) {
+			BoneMotion pill = state.get("pill_" + consumed);
+			BoneMotion dome = state.get("dome_" + consumed);
+			BoneMotion foil = state.get("foil_tear_" + consumed);
+			assertTrue(pill != null && pill.scaleX() == 0.0f && pill.scaleY() == 0.0f && pill.scaleZ() == 0.0f,
+				"consumed pill_" + consumed + " must be hidden");
+			assertEquals(0.42f, dome.scaleY(), 1e-4f, "consumed dome_" + consumed + " must be crushed to 0.42");
+			assertEquals((float) Math.toRadians(120.0f), foil.rotXRad(), 1e-4f, "consumed foil_tear_" + consumed + " must peel 120 deg");
+		}
+		for (int intact : new int[] {2, 4, 6}) {
+			assertFalse(state.containsKey("pill_" + intact), "intact pill_" + intact + " must remain visible");
+		}
+
+		// Charcoal (4 cells): mask 0b0101 -> cells 2, 4 consumed; cells 5, 6 never emitted.
+		Map<String, BoneMotion> charcoal = MedicalAssetRegistry.buildBlisterStateBoneMotions(
+			MedicalAssetRegistry.ID_CHARCOAL_BLISTER, 0b0101
+		);
+		assertEquals(0.0f, charcoal.get("pill_2").scaleX(), 1e-6f);
+		assertEquals(0.0f, charcoal.get("pill_4").scaleX(), 1e-6f);
+		assertFalse(charcoal.containsKey("pill_1"));
+		assertFalse(charcoal.containsKey("pill_3"));
+		assertFalse(charcoal.containsKey("pill_5"));
+
+		// FirstPersonUseAnimController 3-arg triggerPills stores masks & animates ONLY exact popped cells.
+		FirstPersonUseAnimController useCtrl = new FirstPersonUseAnimController();
+		int poppedMask = 0b001000; // cell 4 popped now
+		int remMask = 0b110110;    // cell 1 already consumed earlier; cells 2, 3, 5, 6 still intact
+		useCtrl.triggerPills(MedicalAssetRegistry.ID_ANALGIN_BLISTER, poppedMask, remMask);
+		assertEquals(poppedMask, useCtrl.poppedBlisterMask());
+		assertEquals(remMask, useCtrl.remainingBlisterMask());
+
+		Map<String, BoneMotion> midPop = MedicalPoseAnimator.computeBlisterPopBoneMotions(
+			MedicalAssetRegistry.ID_ANALGIN_BLISTER, poppedMask, remMask, 0.25f
+		);
+		assertEquals(0.0f, midPop.get("pill_1").scaleX(), 1e-6f, "previously consumed pill_1 must stay hidden");
+		assertTrue(midPop.get("pill_4").dy() < -0.1f && midPop.get("pill_4").scaleX() > 0.9f, "popped pill_4 must animate downward");
+		assertFalse(midPop.containsKey("pill_2"), "intact pill_2 must not animate");
+
+		Map<String, BoneMotion> postPop = MedicalPoseAnimator.computeBlisterPopBoneMotions(
+			MedicalAssetRegistry.ID_ANALGIN_BLISTER, poppedMask, remMask, 0.85f
+		);
+		assertEquals(0.0f, postPop.get("pill_1").scaleX(), 1e-6f);
+		assertEquals(0.0f, postPop.get("pill_4").scaleX(), 1e-6f, "popped pill_4 must hide after swallow");
+		assertEquals(0.42f, postPop.get("dome_4").scaleY(), 1e-4f);
+		assertEquals((float) Math.toRadians(120.0f), postPop.get("foil_tear_4").rotXRad(), 1e-4f);
+	}
+
+	private static void assertOffsetEquals(FirstPersonHandOffset expected, FirstPersonHandOffset actual) {
+		assertEquals(expected.dx(), actual.dx(), 1e-4f, "dx mismatch");
+		assertEquals(expected.dy(), actual.dy(), 1e-4f, "dy mismatch");
+		assertEquals(expected.dz(), actual.dz(), 1e-4f, "dz mismatch");
+		assertEquals(expected.pitchDeg(), actual.pitchDeg(), 1e-3f, "pitchDeg mismatch");
+		assertEquals(expected.yawDeg(), actual.yawDeg(), 1e-3f, "yawDeg mismatch");
+		assertEquals(expected.rollDeg(), actual.rollDeg(), 1e-3f, "rollDeg mismatch");
 	}
 
 	private static void assertFinitePose(ThirdPersonPose p) {

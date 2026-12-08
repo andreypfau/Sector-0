@@ -12,6 +12,7 @@ import com.sector0.client.state.ClientWorldState;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import net.minecraft.world.item.ItemStack;
 
 /**
  * Client-side mirror of authoritative medical state, wire tags, localized Russian diagnosis labels,
@@ -91,6 +92,11 @@ public final class MedicalClientState {
 	private long statusBannerExpiresMs;
 	private int pendingInspectTargetKind = TARGET_SELF;
 	private int pendingInspectTargetId;
+	private int optBlisterSlot = -1;
+	private String optBlisterItemId;
+	private int optBlisterMask = -1;
+	private int optBlisterStackCount;
+	private long optBlisterExpiresMs;
 
 	public void syncFromWorld(ClientWorldState worldState, long nowMs) {
 		if (worldState == null) {
@@ -203,6 +209,53 @@ public final class MedicalClientState {
 		return pendingInspectTargetId;
 	}
 
+	/** Caches predicted remaining blister mask for up to 2 s while awaiting server slot sync. */
+	public void recordOptimisticBlisterMask(
+		int slot,
+		String itemId,
+		int remainingMask,
+		int stackCount,
+		long nowMs
+	) {
+		this.optBlisterSlot = slot;
+		this.optBlisterItemId = itemId;
+		this.optBlisterMask = remainingMask & 0x3F;
+		this.optBlisterStackCount = Math.max(1, stackCount);
+		this.optBlisterExpiresMs = nowMs + 2000L;
+	}
+
+	/** Resolves authoritative blister mask, using the short-lived optimistic mask during server RTT. */
+	public int resolveBlisterMask(int slot, ItemStack stack, long nowMs) {
+		int liveMask = MedicalAssetRegistry.readBlisterMask(stack);
+		String liveId = com.sector0.client.radio.EquipmentAssetRegistry.resolveHeldItemId(stack).orElse(null);
+		int count = stack != null ? stack.getCount() : 0;
+		return resolveBlisterMaskRaw(slot, liveId, liveMask, count, nowMs);
+	}
+
+	/** Pure testable helper for optimistic blister mask resolution without requiring Minecraft ItemStack bootstrap. */
+	public int resolveBlisterMaskRaw(int slot, String liveItemId, int liveMask, int stackCount, long nowMs) {
+		if (optBlisterSlot < 0 || optBlisterItemId == null || nowMs >= optBlisterExpiresMs) {
+			clearOptimisticBlisterMask();
+			return liveMask;
+		}
+		if (slot != optBlisterSlot || !optBlisterItemId.equals(liveItemId)) {
+			return liveMask;
+		}
+		if (liveMask == optBlisterMask || stackCount != optBlisterStackCount) {
+			clearOptimisticBlisterMask();
+			return liveMask;
+		}
+		return liveMask & optBlisterMask;
+	}
+
+	private void clearOptimisticBlisterMask() {
+		optBlisterSlot = -1;
+		optBlisterItemId = null;
+		optBlisterMask = -1;
+		optBlisterStackCount = 0;
+		optBlisterExpiresMs = 0L;
+	}
+
 	public void clear() {
 		activeSessionAck = null;
 		lastCompletedSessionId = 0;
@@ -212,6 +265,7 @@ public final class MedicalClientState {
 		statusBannerExpiresMs = 0L;
 		pendingInspectTargetKind = TARGET_SELF;
 		pendingInspectTargetId = 0;
+		clearOptimisticBlisterMask();
 	}
 
 	public static Optional<MedicalDetailedState> localDetailed(ClientWorldState worldState) {

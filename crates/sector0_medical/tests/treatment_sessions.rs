@@ -610,3 +610,44 @@ fn target_dying_mid_session_cancels_active_session() {
         Err(SessionRejectReason::InvalidItemOrTarget)
     );
 }
+
+#[test]
+fn blister_fast_commit_within_100ms_succeeds_and_consumes_exact_pills() {
+    let mut ledger = TreatmentLedger::new();
+    let medic = PlayerMedicalState::default();
+    let mut target = PlayerMedicalState::default();
+
+    let s = ledger
+        .start_session(
+            1,
+            &medic,
+            TargetRef::SelfPlayer(1),
+            &target,
+            BodyZone::Head,
+            0,
+            MedItemKind::AnalginBlister,
+            0,
+            CabContext::OnFoot,
+            10.0,
+        )
+        .expect("blister start");
+
+    // Fast click+confirm (100 ms after opening screen) must NOT be rejected by dwell guard.
+    let outcome = ledger
+        .commit_step(
+            s.session_id,
+            1,
+            &mut target,
+            StepCommitKind::BlisterTake,
+            1,
+            0x80 | 0b0000_0101,
+            10.10,
+        )
+        .expect("fast blister take must succeed");
+    assert_eq!(
+        outcome,
+        SessionCommitOutcome::Completed { consume_charges: 2 }
+    );
+    assert!(target.meta.painkiller_s > 60.0);
+    assert!((target.meta.painkiller_strength - 0.78).abs() < 1e-3);
+}

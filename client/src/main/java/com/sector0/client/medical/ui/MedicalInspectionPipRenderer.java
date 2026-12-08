@@ -172,8 +172,19 @@ public final class MedicalInspectionPipRenderer
 		float screenY,
 		float scale,
 		float pendulumRollDeg,
-		float pendulumPitchDeg
+		float pendulumPitchDeg,
+		int blisterMask
 	) {
+		public DraggedMedicalPose(
+			String itemId,
+			float screenX,
+			float screenY,
+			float scale,
+			float pendulumRollDeg,
+			float pendulumPitchDeg
+		) {
+			this(itemId, screenX, screenY, scale, pendulumRollDeg, pendulumPitchDeg, -1);
+		}
 	}
 
 	public record MedicalPipState(
@@ -935,8 +946,11 @@ public final class MedicalInspectionPipRenderer
 			.rotationX((float) (-Math.PI))
 			.mul(new Matrix3f().rotation(dragRot));
 
+		Map<String, BoneMotion> motions = (dragged.blisterMask() >= 0 && MedicalAssetRegistry.isBlisterItem(dragged.itemId()))
+			? BlisterPackScreen.buildConsumedBlisterBoneMotions(dragged.itemId(), dragged.blisterMask())
+			: Map.of();
 		Map<String, Matrix4f> boneMats = EquipmentWorldRenderer.resolveEquipmentBones(
-			assets.geo(), assets.unitsPerMeter(), Map.of()
+			assets.geo(), assets.unitsPerMeter(), motions
 		);
 		Matrix4f centerOffset = new Matrix4f().translation(-metrics[0], -metrics[1], -metrics[2]);
 
