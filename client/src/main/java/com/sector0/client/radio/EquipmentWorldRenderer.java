@@ -125,6 +125,71 @@ public final class EquipmentWorldRenderer {
 		public static final GrenadeHandPose IDLE = new GrenadeHandPose(false, 0.0f, false);
 	}
 
+	/**
+	 * Explicit 1st-person 2-hand grenade animation phases for Option-1 RMB controls.
+	 */
+	public enum GrenadeAnimPhase {
+		IDLE,
+		PIN_PULLING,
+		PIN_HELD,
+		PIN_REINSERTING,
+		THROW_WINDUP,
+		THROW_FOLLOW_THROUGH
+	}
+
+	/**
+	 * Pure-math 1st-person 2-hand grenade pose (view space, camera at origin looking along {@code -Z})
+	 * driving both 2-point IK arms, the grenade body, and the independently tracked {@code pin_ring}.
+	 */
+	public record GrenadeFirstPersonPose(
+		GrenadeAnimPhase phase,
+		Vector3f grenadePos,
+		float grenadePitchDeg,
+		float grenadeYawDeg,
+		float grenadeRollDeg,
+		float grenadeScale,
+		boolean grenadeVisible,
+		boolean spoonVisible,
+		Vector3f fuzeHeadViewPos,
+		Vector3f pinRingViewPos,
+		float pinRingPitchDeg,
+		float pinRingYawDeg,
+		float pinRingRollDeg,
+		boolean pinRingVisible,
+		Vector3f mainHandShoulder,
+		Vector3f mainHandWrist,
+		float mainHandTwistDeg,
+		Vector3f offHandShoulder,
+		Vector3f offHandWrist,
+		float offHandTwistDeg,
+		boolean offHandVisible,
+		Vector3f mainHandTremor,
+		Vector3f offHandTremor
+	) {
+		public GrenadeFirstPersonPose {
+			phase = phase != null ? phase : GrenadeAnimPhase.IDLE;
+			grenadePos = grenadePos != null ? new Vector3f(grenadePos) : new Vector3f();
+			fuzeHeadViewPos = fuzeHeadViewPos != null ? new Vector3f(fuzeHeadViewPos) : new Vector3f();
+			pinRingViewPos = pinRingViewPos != null ? new Vector3f(pinRingViewPos) : new Vector3f();
+			mainHandShoulder = mainHandShoulder != null ? new Vector3f(mainHandShoulder) : new Vector3f();
+			mainHandWrist = mainHandWrist != null ? new Vector3f(mainHandWrist) : new Vector3f();
+			offHandShoulder = offHandShoulder != null ? new Vector3f(offHandShoulder) : new Vector3f();
+			offHandWrist = offHandWrist != null ? new Vector3f(offHandWrist) : new Vector3f();
+			mainHandTremor = mainHandTremor != null ? new Vector3f(mainHandTremor) : new Vector3f();
+			offHandTremor = offHandTremor != null ? new Vector3f(offHandTremor) : new Vector3f();
+		}
+
+		@Override public Vector3f grenadePos() { return new Vector3f(grenadePos); }
+		@Override public Vector3f fuzeHeadViewPos() { return new Vector3f(fuzeHeadViewPos); }
+		@Override public Vector3f pinRingViewPos() { return new Vector3f(pinRingViewPos); }
+		@Override public Vector3f mainHandShoulder() { return new Vector3f(mainHandShoulder); }
+		@Override public Vector3f mainHandWrist() { return new Vector3f(mainHandWrist); }
+		@Override public Vector3f offHandShoulder() { return new Vector3f(offHandShoulder); }
+		@Override public Vector3f offHandWrist() { return new Vector3f(offHandWrist); }
+		@Override public Vector3f mainHandTremor() { return new Vector3f(mainHandTremor); }
+		@Override public Vector3f offHandTremor() { return new Vector3f(offHandTremor); }
+	}
+
 	public record GeoBounds(
 		float minX,
 		float minY,
@@ -350,10 +415,17 @@ public final class EquipmentWorldRenderer {
 	private static float localStickRightX;
 	private static float localStickRightY;
 	private static String localGrenadeId;
+	private static GrenadeAnimPhase localGrenadePhase = GrenadeAnimPhase.IDLE;
+	private static float localGrenadePhaseElapsedS;
+	private static float localGrenadePhaseDurationS = 0.38f;
 	private static float localGrenadePinPullProgress01;
 	private static boolean localGrenadeSpoonPopped;
 	private static boolean localGrenadeSpoonDebrisSpawned;
 	private static long localGrenadeCookStartMs;
+	private static boolean localGrenadeUnderhand;
+	private static float localGrenadeReinsertStartPull01 = 1.0f;
+	private static boolean localGrenadeReinsertStow;
+	private static long localGrenadeTickSyncNs;
 	private static boolean localFpvGogglesLowered;
 	private static BooleanSupplier localFpvGogglesLoweredSupplier = () -> false;
 
@@ -371,10 +443,17 @@ public final class EquipmentWorldRenderer {
 		localStickRightX = 0.0f;
 		localStickRightY = 0.0f;
 		localGrenadeId = null;
+		localGrenadePhase = GrenadeAnimPhase.IDLE;
+		localGrenadePhaseElapsedS = 0.0f;
+		localGrenadePhaseDurationS = 0.38f;
 		localGrenadePinPullProgress01 = 0.0f;
 		localGrenadeSpoonPopped = false;
 		localGrenadeSpoonDebrisSpawned = false;
 		localGrenadeCookStartMs = 0L;
+		localGrenadeUnderhand = false;
+		localGrenadeReinsertStartPull01 = 1.0f;
+		localGrenadeReinsertStow = false;
+		localGrenadeTickSyncNs = 0L;
 		localFpvGogglesLowered = false;
 	}
 
@@ -392,14 +471,45 @@ public final class EquipmentWorldRenderer {
 	public static void setLocalGrenadeHandState(String grenadeId, float pinPullProgress01, boolean spoonPopped) {
 		String cleanId = EquipmentAssetRegistry.isGrenadeItemId(grenadeId) ? grenadeId : null;
 		float clamped = Float.isFinite(pinPullProgress01) ? Math.clamp(pinPullProgress01, 0.0f, 1.0f) : 0.0f;
-		boolean triggerDebris = spoonPopped && !localGrenadeSpoonDebrisSpawned;
+		GrenadeAnimPhase mappedPhase = cleanId == null
+			? GrenadeAnimPhase.IDLE
+			: ((clamped >= 0.999f || spoonPopped) ? GrenadeAnimPhase.PIN_HELD : GrenadeAnimPhase.PIN_PULLING);
+		setLocalGrenadeAnimState(
+			cleanId, mappedPhase, clamped * 0.38f, 0.38f, clamped, spoonPopped, false, 1.0f, false
+		);
+	}
+
+	public static void setLocalGrenadeAnimState(
+		String grenadeId,
+		GrenadeAnimPhase phase,
+		float phaseElapsedS,
+		float phaseDurationS,
+		float pinPullProgress01,
+		boolean spoonPopped,
+		boolean underhand,
+		float reinsertStartPull01,
+		boolean reinsertStow
+	) {
+		String cleanId = EquipmentAssetRegistry.isGrenadeItemId(grenadeId) ? grenadeId : null;
+		GrenadeAnimPhase cleanPhase = (cleanId == null || phase == null) ? GrenadeAnimPhase.IDLE : phase;
+		float clampedPull = Float.isFinite(pinPullProgress01) ? Math.clamp(pinPullProgress01, 0.0f, 1.0f) : 0.0f;
+		boolean triggerDebris = cleanId != null && spoonPopped && !localGrenadeSpoonDebrisSpawned;
 		boolean wasCooked = localGrenadeSpoonPopped;
-		localGrenadeId = cleanId;
-		localGrenadePinPullProgress01 = clamped;
-		localGrenadeSpoonPopped = spoonPopped;
-		if (!spoonPopped || cleanId == null) {
-			localGrenadeSpoonDebrisSpawned = false;
-			localGrenadeCookStartMs = 0L;
+		localGrenadeId = cleanPhase == GrenadeAnimPhase.IDLE ? null : cleanId;
+		localGrenadePhase = cleanPhase;
+		localGrenadePhaseElapsedS = Float.isFinite(phaseElapsedS) ? Math.max(0.0f, phaseElapsedS) : 0.0f;
+		localGrenadePhaseDurationS = (Float.isFinite(phaseDurationS) && phaseDurationS > 1e-4f) ? phaseDurationS : 0.38f;
+		localGrenadePinPullProgress01 = cleanPhase == GrenadeAnimPhase.IDLE ? 0.0f : clampedPull;
+		localGrenadeSpoonPopped = cleanPhase != GrenadeAnimPhase.IDLE && spoonPopped;
+		localGrenadeUnderhand = underhand;
+		localGrenadeReinsertStartPull01 = Float.isFinite(reinsertStartPull01) ? Math.clamp(reinsertStartPull01, 0.0f, 1.0f) : 1.0f;
+		localGrenadeReinsertStow = reinsertStow;
+		localGrenadeTickSyncNs = System.nanoTime();
+		if (cleanPhase == GrenadeAnimPhase.IDLE || !spoonPopped || cleanId == null) {
+			if (cleanPhase == GrenadeAnimPhase.IDLE || !spoonPopped) {
+				localGrenadeSpoonDebrisSpawned = false;
+				localGrenadeCookStartMs = 0L;
+			}
 			return;
 		}
 		if (!wasCooked) {
@@ -411,16 +521,38 @@ public final class EquipmentWorldRenderer {
 		}
 	}
 
+	public static void triggerLocalGrenadeSpoonDebris(String grenadeId) {
+		String cleanId = EquipmentAssetRegistry.isGrenadeItemId(grenadeId) ? grenadeId : null;
+		if (cleanId != null && !localGrenadeSpoonDebrisSpawned) {
+			localGrenadeSpoonDebrisSpawned = true;
+			spawnLocalGrenadeSpoonDebris(cleanId);
+		}
+	}
+
 	public static String localGrenadeId() {
 		return localGrenadeId;
 	}
 
+	public static GrenadeAnimPhase localGrenadeAnimPhase() {
+		return localGrenadePhase;
+	}
+
+	public static float localGrenadePhaseProgress01() {
+		if (localGrenadePhase == GrenadeAnimPhase.IDLE) {
+			return 0.0f;
+		}
+		return Math.clamp(localGrenadePhaseElapsedS / Math.max(1e-4f, localGrenadePhaseDurationS), 0.0f, 1.0f);
+	}
+
 	public static boolean isLocalGrenadePinPulled() {
-		return localGrenadeId != null;
+		return localGrenadeId != null
+			&& (localGrenadePhase == GrenadeAnimPhase.PIN_PULLING
+				|| localGrenadePhase == GrenadeAnimPhase.PIN_HELD
+				|| localGrenadePhase == GrenadeAnimPhase.THROW_WINDUP);
 	}
 
 	public static boolean isLocalGrenadeCooked() {
-		return localGrenadeId != null && localGrenadeSpoonPopped;
+		return isLocalGrenadePinPulled() && localGrenadeSpoonPopped;
 	}
 
 	public static float localGrenadePinPullProgress01() {
@@ -658,7 +790,7 @@ public final class EquipmentWorldRenderer {
 		PeerUavVisualEntry peerUav,
 		long nowMs
 	) {
-		if (isLocal && (localGrenadePinPullProgress01 > 0.0f || localGrenadeSpoonPopped)) {
+		if (isLocal && isLocalGrenadePinPulled()) {
 			return new GrenadeHandPose(true, localGrenadePinPullProgress01, localGrenadeSpoonPopped);
 		}
 		EntityGrenadeAnimState tracked = ENTITY_GRENADE_STATES.get(entityId);
@@ -955,7 +1087,12 @@ public final class EquipmentWorldRenderer {
 		String offId = EquipmentAssetRegistry.isSector0ItemId(rawOffId) ? rawOffId : null;
 		boolean hasMedMain = MedicalAssetRegistry.isMedicalOrProvision(rawMainId);
 		boolean hasMedOff = MedicalAssetRegistry.isMedicalOrProvision(rawOffId);
-		if (mainId == null && offId == null && !hasMedMain && !hasMedOff && !activeMedUseAnim) {
+		boolean activeGrenadeAnim = localGrenadePhase != GrenadeAnimPhase.IDLE
+			&& EquipmentAssetRegistry.isGrenadeItemId(localGrenadeId)
+			&& (!localGrenadeReinsertStow
+				|| mainStack.isEmpty()
+				|| EquipmentAssetRegistry.isGrenadeItemId(mainId));
+		if (mainId == null && offId == null && !hasMedMain && !hasMedOff && !activeMedUseAnim && !activeGrenadeAnim) {
 			if (mainStack.isEmpty() && offStack.isEmpty()
 				&& trySubmitUnarmedProneCrawlHands(partialTicks, poseStack, collector, playerState, fph)) {
 				return;
@@ -998,6 +1135,18 @@ public final class EquipmentWorldRenderer {
 			submitFirstPersonMedicalHand(
 				poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
 				avatarState.mainArm, useAnim.itemId(), 0.0f, 0.0f, nowMs
+			);
+			poseStack.popPose();
+			return;
+		}
+
+		if (activeGrenadeAnim) {
+			boolean grenadeInOffHand = !EquipmentAssetRegistry.isGrenadeItemId(mainId)
+				&& EquipmentAssetRegistry.isGrenadeItemId(offId);
+			HumanoidArm grenadeArm = grenadeInOffHand ? avatarState.mainArm.getOpposite() : avatarState.mainArm;
+			submitFirstPersonGrenadeHand(
+				localGrenadeId, poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
+				grenadeArm, 0.0f, 0.0f, nowMs, true
 			);
 			poseStack.popPose();
 			return;
@@ -1509,38 +1658,11 @@ public final class EquipmentWorldRenderer {
 		float swingSin = Mth.sin(swingProgress * (float) Math.PI);
 		float swingSqrtSin = Mth.sin(swingSqrt * (float) Math.PI);
 
-		// Grenades retain their dedicated hand path until Task 5 overhauls their 2-hand pull-pin/throw animation.
 		if (EquipmentAssetRegistry.isGrenadeItemId(itemId)) {
-			int localId = resolveLocalPlayerId();
-			PeerUavVisualEntry localPeer = Sector0ClientMod.worldState().peerUavVisual(localId).orElse(null);
-			GrenadeHandPose grenadePose = resolveEntityGrenadeHandPose(localId, true, localPeer, nowMs);
-			float readyLift = grenadePose.spoonPopped() ? 0.06f : (grenadePose.pinPulled() ? 0.03f : 0.0f);
-			submitSingleFirstPersonArm(
-				poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight, arm,
-				equipProgress, swingProgress, swingSin, swingSqrtSin, readyLift, grenadePose.pinPulled() ? 0.04f : 0.0f
+			submitFirstPersonGrenadeHand(
+				itemId, poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
+				arm, equipProgress, swingProgress, nowMs, false
 			);
-			OrdnanceAssets ord = OrdnanceAssetRegistry.shared().tryGet(itemId).orElse(null);
-			if (ord == null) {
-				return;
-			}
-			Map<String, BoneMotion> motions = buildGrenadeHandMotions(grenadePose.pinPullProgress01());
-			Map<String, Matrix4f> boneMats = resolveEquipmentBones(ord.geo(), ord.meta().unitsPerMeter(), motions);
-			Set<String> hidden = computeHiddenGrenadeHandBones(grenadePose.spoonPopped());
-			poseStack.pushPose();
-			poseStack.translate(
-				sideSign * 0.34f - sideSign * (swingSqrtSin * 0.14f + (grenadePose.pinPulled() ? 0.05f : 0.0f)),
-				-0.44f - equipProgress * 0.6f + swingSin * 0.10f + readyLift,
-				-0.60f - swingSqrtSin * 0.16f
-			);
-			poseStack.rotateDegrees(Axis.YP, sideSign * -18.0f + 180.0f);
-			poseStack.rotateDegrees(Axis.XP, grenadePose.spoonPopped() ? -12.0f : 8.0f);
-			poseStack.rotateDegrees(Axis.ZP, sideSign * -6.0f);
-			poseStack.scale(0.35f, 0.35f, 0.35f);
-			submitGeoEquipmentModel(
-				poseStack, collector, ord.geo(), ord.textureId(), ord.meta().unitsPerMeter(),
-				boneMats, hidden, packedLight, 0xFFFFFFFF, null, 0, null, 0, false
-			);
-			poseStack.popPose();
 			return;
 		}
 
@@ -1607,6 +1729,507 @@ public final class EquipmentWorldRenderer {
 				boneMats, Set.of(), packedLight, 0xFFFFFFFF, null, 0, null, 0, false
 			);
 		}
+		poseStack.popPose();
+	}
+
+	private static float grenadeScaleFor(String grenadeId) {
+		return EquipmentAssetRegistry.ID_F1_GRENADE.equals(grenadeId) ? 0.39f : 0.44f;
+	}
+
+	private static Vector3f grenadeCentroidModelM(String grenadeId) {
+		return EquipmentAssetRegistry.ID_F1_GRENADE.equals(grenadeId)
+			? new Vector3f(0.0f, 0.26f, 0.0f)
+			: new Vector3f(0.0f, 0.22f, 0.0f);
+	}
+
+	private static Vector3f grenadePinSocketModelM(String grenadeId) {
+		// Rest pivot of pin_ring in local X-mirrored meters (-pivotX/16, pivotY/16, pivotZ/16).
+		return EquipmentAssetRegistry.ID_F1_GRENADE.equals(grenadeId)
+			? new Vector3f(0.050f, 0.5125f, 0.0f)
+			: new Vector3f(0.05625f, 0.41875f, 0.0f);
+	}
+
+	private static Vector3f grenadeBodyGripModelM(String grenadeId) {
+		// Side of grenade body opposite pin_ring (spoon/palm side, -X_model).
+		return EquipmentAssetRegistry.ID_F1_GRENADE.equals(grenadeId)
+			? new Vector3f(-0.068f, 0.215f, 0.0f)
+			: new Vector3f(-0.075f, 0.185f, 0.0f);
+	}
+
+	private static float grenadeYawDeg(float relYawDeg, float sideSign) {
+		return sideSign > 0.0f ? (180.0f + relYawDeg) : (-relYawDeg);
+	}
+
+	private static Matrix4f buildGrenadeViewMatrix(
+		Vector3f pos,
+		float pitchDeg,
+		float yawDeg,
+		float rollDeg,
+		float scale,
+		Vector3f centroid
+	) {
+		return new Matrix4f()
+			.translate(pos.x, pos.y, pos.z)
+			.rotateX((float) Math.toRadians(pitchDeg))
+			.rotateY((float) Math.toRadians(yawDeg))
+			.rotateZ((float) Math.toRadians(rollDeg))
+			.scale(scale, scale, scale)
+			.translate(-centroid.x, -centroid.y, -centroid.z);
+	}
+
+	private static float easeInOutCubic(float u) {
+		float c = Math.clamp(u, 0.0f, 1.0f);
+		return c < 0.5f ? 4.0f * c * c * c : 1.0f - (float) Math.pow(-2.0f * c + 2.0f, 3.0) * 0.5f;
+	}
+
+	private static float easeOutCubic(float u) {
+		float c = 1.0f - Math.clamp(u, 0.0f, 1.0f);
+		return 1.0f - c * c * c;
+	}
+
+	private static float easeInCubic(float u) {
+		float c = Math.clamp(u, 0.0f, 1.0f);
+		return c * c * c;
+	}
+
+	private static float smoothstepRange(float edge0, float edge1, float x) {
+		float u = Math.clamp((x - edge0) / Math.max(1e-5f, edge1 - edge0), 0.0f, 1.0f);
+		return u * u * (3.0f - 2.0f * u);
+	}
+
+	private static float lerpf(float a, float b, float t) {
+		return a + (b - a) * t;
+	}
+
+	private static Vector3f lerpVec(Vector3f a, Vector3f b, float t) {
+		return new Vector3f(lerpf(a.x, b.x, t), lerpf(a.y, b.y, t), lerpf(a.z, b.z, t));
+	}
+
+	private static Vector3f quadBezier(Vector3f p0, Vector3f p1, Vector3f p2, float u) {
+		float omt = 1.0f - u;
+		float a = omt * omt;
+		float b = 2.0f * omt * u;
+		float c = u * u;
+		return new Vector3f(
+			a * p0.x + b * p1.x + c * p2.x,
+			a * p0.y + b * p1.y + c * p2.y,
+			a * p0.z + b * p1.z + c * p2.z
+		);
+	}
+
+	private static Vector3f computeGrenadeAdrenalineTremor(float timeS, boolean cooked, float phaseOffset, float weight) {
+		if (weight <= 1e-5f || !Float.isFinite(timeS)) {
+			return new Vector3f();
+		}
+		// Bounded multi-frequency continuous tremor (max 3D norm <= 0.0096m when cooked, <= 0.0066m uncooked).
+		float ampXY = (cooked ? 0.0064f : 0.0044f) * weight;
+		float ampZ = (cooked ? 0.0032f : 0.0022f) * weight;
+		float sx = (float) (Math.sin(timeS * 13.7 + phaseOffset) * 0.55
+			+ Math.sin(timeS * 21.3 + 1.1 + phaseOffset * 1.3) * 0.30
+			+ Math.cos(timeS * 7.9 + 2.4 + phaseOffset * 0.7) * 0.15);
+		float sy = (float) (Math.cos(timeS * 15.1 + 0.6 + phaseOffset) * 0.55
+			+ Math.sin(timeS * 23.7 + 2.0 + phaseOffset * 1.1) * 0.30
+			+ Math.sin(timeS * 8.3 + 1.4 + phaseOffset * 0.9) * 0.15);
+		float sz = (float) (Math.sin(timeS * 11.3 + 1.9 + phaseOffset) * 0.50
+			+ Math.cos(timeS * 19.1 + 0.5 + phaseOffset * 1.2) * 0.35
+			+ Math.sin(timeS * 6.7 + 2.8 + phaseOffset * 0.6) * 0.15);
+		return new Vector3f(sx * ampXY, sy * ampXY, sz * ampZ);
+	}
+
+	/**
+	 * Computes the pure-math 1st-person 2-hand grenade pose across all 6 Option-1 animation phases
+	 * for both {@code m67_frag_grenade} and {@code f1_frag_grenade} (supporting right- and left-handed arms).
+	 */
+	public static GrenadeFirstPersonPose computeGrenadePose(
+		String grenadeId,
+		GrenadeAnimPhase phase,
+		float phaseT,
+		float timeS,
+		boolean cooked,
+		boolean underhand,
+		float sideSign
+	) {
+		return computeGrenadePose(grenadeId, phase, phaseT, timeS, cooked, underhand, sideSign, 1.0f, false);
+	}
+
+	public static GrenadeFirstPersonPose computeGrenadePose(
+		String grenadeId,
+		GrenadeAnimPhase phase,
+		float phaseT,
+		float timeS,
+		boolean cooked,
+		boolean underhand,
+		float sideSign,
+		float reinsertStartPull01,
+		boolean reinsertStow
+	) {
+		GrenadeAnimPhase p = phase != null ? phase : GrenadeAnimPhase.IDLE;
+		float s = sideSign < 0.0f ? -1.0f : 1.0f;
+		float t = Float.isFinite(phaseT) ? Math.clamp(phaseT, 0.0f, 1.0f) : 0.0f;
+		float safeTime = Float.isFinite(timeS) ? timeS : 0.0f;
+		float startPull = Float.isFinite(reinsertStartPull01) ? Math.clamp(reinsertStartPull01, 0.0f, 1.0f) : 1.0f;
+
+		float scale = grenadeScaleFor(grenadeId);
+		Vector3f centroid = grenadeCentroidModelM(grenadeId);
+		Vector3f pinSocket = grenadePinSocketModelM(grenadeId);
+		Vector3f bodyGrip = grenadeBodyGripModelM(grenadeId);
+
+		// Canonical anchor poses in view space (mirrored cleanly by sideSign s).
+		float idleBreatheY = (float) Math.sin(safeTime * 2.1) * 0.004f;
+		Vector3f idlePos = new Vector3f(0.30f * s, -0.26f + (p == GrenadeAnimPhase.IDLE ? idleBreatheY : 0.0f), -0.58f);
+		float idlePitch = 8.0f;
+		float idleRelYaw = 14.0f;
+		float idleRoll = -6.0f * s;
+
+		Vector3f armedPos = new Vector3f(0.15f * s, -0.16f, -0.52f);
+		float armedPitch = cooked ? -8.0f : 6.0f;
+		float armedRelYaw = 20.0f;
+		float armedRoll = 10.0f * s;
+
+		Vector3f offRestWrist = new Vector3f(-0.38f * s, -0.62f, -0.40f);
+		Vector3f offHeldPinPos = new Vector3f(-0.14f * s, -0.17f, -0.50f);
+		Vector3f offWristFromPin = new Vector3f(-0.018f * s, -0.006f, 0.005f);
+		float offHeldPinPitch = 14.0f;
+		float offHeldPinYaw = grenadeYawDeg(28.0f, s);
+		float offHeldPinRoll = -24.0f * s;
+
+		Vector3f overApexPos = new Vector3f(0.48f * s, 0.02f, -0.44f);
+		float overApexPitch = -34.0f;
+		float overApexRelYaw = -12.0f;
+		float overApexRoll = -26.0f * s;
+
+		Vector3f underApexPos = new Vector3f(0.32f * s, -0.40f, -0.46f);
+		float underApexPitch = 30.0f;
+		float underApexRelYaw = 6.0f;
+		float underApexRoll = -8.0f * s;
+
+		Vector3f mainShoulder = new Vector3f(0.42f * s, -0.54f, -0.16f);
+		Vector3f offShoulder = new Vector3f(-0.42f * s, -0.54f, -0.16f);
+		float mainTwist = 16.0f * s;
+		float offTwist = -18.0f * s;
+
+		// Tremor weight per phase (continuous across every boundary).
+		float tremorWeight = switch (p) {
+			case PIN_PULLING -> smoothstepRange(0.65f, 1.0f, t);
+			case PIN_HELD -> 1.0f;
+			case PIN_REINSERTING -> 1.0f - smoothstepRange(0.0f, 0.25f, t);
+			case THROW_WINDUP -> 1.0f - smoothstepRange(0.0f, 0.30f, t);
+			case IDLE, THROW_FOLLOW_THROUGH -> 0.0f;
+		};
+		Vector3f mainTremor = computeGrenadeAdrenalineTremor(safeTime, cooked, 0.0f, tremorWeight);
+		Vector3f offTremor = computeGrenadeAdrenalineTremor(safeTime, cooked, 1.85f, tremorWeight);
+
+		Vector3f gPos = new Vector3f(idlePos);
+		float gPitch = idlePitch;
+		float gYaw = grenadeYawDeg(idleRelYaw, s);
+		float gRoll = idleRoll;
+		boolean grenadeVisible = true;
+		boolean spoonVisible = !cooked;
+
+		switch (p) {
+			case IDLE -> {
+				// Base idle pose already set.
+			}
+			case PIN_PULLING -> {
+				float raiseU = easeInOutCubic(Math.clamp(t / 0.55f, 0.0f, 1.0f));
+				float popKick = (float) Math.sin(smoothstepRange(0.54f, 0.76f, t) * Math.PI) * 0.014f * s;
+				gPos = lerpVec(idlePos, armedPos, raiseU).add(popKick, 0.0f, 0.0f).add(mainTremor);
+				gPitch = lerpf(idlePitch, armedPitch, raiseU);
+				gYaw = grenadeYawDeg(lerpf(idleRelYaw, armedRelYaw, raiseU), s);
+				gRoll = lerpf(idleRoll, armedRoll, raiseU);
+			}
+			case PIN_HELD -> {
+				gPos = new Vector3f(armedPos).add(mainTremor);
+				gPitch = armedPitch;
+				gYaw = grenadeYawDeg(armedRelYaw, s);
+				gRoll = armedRoll;
+			}
+			case PIN_REINSERTING -> {
+				float returnU = t <= 0.70f ? 0.0f : easeInOutCubic((t - 0.70f) / 0.30f);
+				float stowY = reinsertStow ? (-0.34f * easeInCubic(returnU)) : 0.0f;
+				gPos = lerpVec(armedPos, idlePos, returnU).add(0.0f, stowY, 0.0f).add(mainTremor);
+				gPitch = lerpf(armedPitch, idlePitch, returnU);
+				gYaw = grenadeYawDeg(lerpf(armedRelYaw, idleRelYaw, returnU), s);
+				gRoll = lerpf(armedRoll, idleRoll, returnU);
+			}
+			case THROW_WINDUP -> {
+				float u = easeInOutCubic(t);
+				Vector3f targetPos = underhand ? underApexPos : overApexPos;
+				float targetPitch = underhand ? underApexPitch : overApexPitch;
+				float targetRelYaw = underhand ? underApexRelYaw : overApexRelYaw;
+				float targetRoll = underhand ? underApexRoll : overApexRoll;
+				gPos = lerpVec(armedPos, targetPos, u).add(mainTremor);
+				gPitch = lerpf(armedPitch, targetPitch, u);
+				gYaw = grenadeYawDeg(lerpf(armedRelYaw, targetRelYaw, u), s);
+				gRoll = lerpf(armedRoll, targetRoll, u);
+				if (!underhand) {
+					mainShoulder.set(lerpf(0.42f * s, 0.56f * s, u), lerpf(-0.54f, -0.26f, u), lerpf(-0.16f, -0.12f, u));
+					mainTwist = lerpf(16.0f * s, 28.0f * s, u);
+				} else {
+					mainTwist = lerpf(16.0f * s, 6.0f * s, u);
+				}
+			}
+			case THROW_FOLLOW_THROUGH -> {
+				grenadeVisible = false;
+				spoonVisible = false;
+				gPos = underhand ? new Vector3f(underApexPos) : new Vector3f(overApexPos);
+				gPitch = underhand ? underApexPitch : overApexPitch;
+				gYaw = grenadeYawDeg(underhand ? underApexRelYaw : overApexRelYaw, s);
+				gRoll = underhand ? underApexRoll : overApexRoll;
+			}
+		}
+
+		Matrix4f grenadeMat = buildGrenadeViewMatrix(gPos, gPitch, gYaw, gRoll, scale, centroid);
+		Vector3f fuzeHeadViewPos = grenadeMat.transformPosition(new Vector3f(pinSocket));
+		Vector3f mainWrist = grenadeMat.transformPosition(new Vector3f(bodyGrip));
+
+		if (p == GrenadeAnimPhase.THROW_FOLLOW_THROUGH) {
+			float u = easeOutCubic(t);
+			Vector3f startWrist = new Vector3f(mainWrist);
+			if (!underhand) {
+				Vector3f midCtrl = new Vector3f(0.14f * s, -0.14f, -0.96f);
+				Vector3f endWrist = new Vector3f(-0.04f * s, -0.48f, -0.58f);
+				mainWrist = quadBezier(startWrist, midCtrl, endWrist, u);
+				mainShoulder.set(lerpf(0.56f * s, 0.42f * s, u), lerpf(-0.26f, -0.54f, u), lerpf(-0.12f, -0.16f, u));
+				mainTwist = lerpf(28.0f * s, -14.0f * s, u);
+			} else {
+				Vector3f midCtrl = new Vector3f(0.24f * s, -0.12f, -0.84f);
+				Vector3f endWrist = new Vector3f(0.18f * s, -0.34f, -0.64f);
+				mainWrist = quadBezier(startWrist, midCtrl, endWrist, u);
+				mainTwist = lerpf(6.0f * s, 18.0f * s, u);
+			}
+		}
+
+		// Off-hand and independently tracked pin_ring choreography.
+		Vector3f pinPos = new Vector3f(fuzeHeadViewPos);
+		float pinPitch = gPitch;
+		float pinYaw = gYaw;
+		float pinRoll = gRoll;
+		boolean pinVisible = true;
+		Vector3f offWrist = new Vector3f(offRestWrist);
+		boolean offHandVisible = false;
+
+		switch (p) {
+			case IDLE -> {
+				offHandVisible = false;
+				pinVisible = true;
+			}
+			case PIN_PULLING -> {
+				offHandVisible = true;
+				pinVisible = true;
+				Vector3f seatedGripWrist = new Vector3f(fuzeHeadViewPos).add(offWristFromPin);
+				Vector3f heldPinWithTremor = new Vector3f(offHeldPinPos).add(offTremor);
+				if (t < 0.40f) {
+					float u = easeOutCubic(t / 0.40f);
+					offWrist = lerpVec(offRestWrist, seatedGripWrist, u);
+				} else if (t < 0.55f) {
+					float pullFrac = 0.06f * smoothstepRange(0.40f, 0.55f, t);
+					pinPos = lerpVec(fuzeHeadViewPos, heldPinWithTremor, pullFrac);
+					pinPitch = lerpf(gPitch, offHeldPinPitch, pullFrac);
+					pinYaw = lerpf(gYaw, offHeldPinYaw, pullFrac);
+					pinRoll = lerpf(gRoll, offHeldPinRoll, pullFrac);
+					offWrist = new Vector3f(pinPos).add(offWristFromPin);
+				} else {
+					float pullFrac = lerpf(0.06f, 1.0f, easeInOutCubic((t - 0.55f) / 0.45f));
+					pinPos = lerpVec(fuzeHeadViewPos, heldPinWithTremor, pullFrac);
+					pinPitch = lerpf(gPitch, offHeldPinPitch, pullFrac);
+					pinYaw = lerpf(gYaw, offHeldPinYaw, pullFrac);
+					pinRoll = lerpf(gRoll, offHeldPinRoll, pullFrac);
+					offWrist = new Vector3f(pinPos).add(offWristFromPin);
+				}
+			}
+			case PIN_HELD -> {
+				offHandVisible = true;
+				pinVisible = true;
+				pinPos = new Vector3f(offHeldPinPos).add(offTremor);
+				pinPitch = offHeldPinPitch;
+				pinYaw = offHeldPinYaw;
+				pinRoll = offHeldPinRoll;
+				offWrist = new Vector3f(pinPos).add(offWristFromPin);
+			}
+			case PIN_REINSERTING -> {
+				offHandVisible = true;
+				pinVisible = true;
+				Vector3f heldPinWithTremor = new Vector3f(offHeldPinPos).add(offTremor);
+				if (t <= 0.70f) {
+					float u = easeInOutCubic(t / 0.70f);
+					float pullFrac = startPull * (1.0f - u);
+					pinPos = lerpVec(fuzeHeadViewPos, heldPinWithTremor, pullFrac);
+					pinPitch = lerpf(gPitch, offHeldPinPitch, pullFrac);
+					pinYaw = lerpf(gYaw, offHeldPinYaw, pullFrac);
+					pinRoll = lerpf(gRoll, offHeldPinRoll, pullFrac);
+					offWrist = new Vector3f(pinPos).add(offWristFromPin);
+				} else {
+					float u = easeInOutCubic((t - 0.70f) / 0.30f);
+					Vector3f seatedGripWrist = new Vector3f(fuzeHeadViewPos).add(offWristFromPin);
+					offWrist = lerpVec(seatedGripWrist, offRestWrist, u);
+				}
+			}
+			case THROW_WINDUP -> {
+				if (t <= 0.65f) {
+					float uOff = easeInCubic(t / 0.65f);
+					Vector3f startPin = new Vector3f(offHeldPinPos).add(offTremor);
+					Vector3f startWrist = new Vector3f(startPin).add(offWristFromPin);
+					offHandVisible = true;
+					offWrist = lerpVec(startWrist, new Vector3f(-0.36f * s, -0.58f, -0.44f), uOff);
+					float dropU = Math.clamp((t - 0.08f) / 0.57f, 0.0f, 1.0f);
+					pinVisible = true;
+					pinPos = new Vector3f(
+						lerpf(startPin.x, -0.34f * s, dropU),
+						startPin.y - 0.14f * dropU - 0.38f * dropU * dropU,
+						lerpf(startPin.z, -0.46f, dropU)
+					);
+					pinPitch = offHeldPinPitch + 110.0f * dropU;
+					pinYaw = offHeldPinYaw - 45.0f * s * dropU;
+					pinRoll = offHeldPinRoll - 150.0f * s * dropU;
+				} else {
+					offHandVisible = false;
+					pinVisible = false;
+					pinPos = new Vector3f(-0.34f * s, -0.69f, -0.46f);
+				}
+			}
+			case THROW_FOLLOW_THROUGH -> {
+				offHandVisible = false;
+				pinVisible = false;
+				pinPos = new Vector3f(-0.34f * s, -0.69f, -0.46f);
+			}
+		}
+
+		return new GrenadeFirstPersonPose(
+			p,
+			gPos, gPitch, gYaw, gRoll, scale,
+			grenadeVisible, spoonVisible,
+			fuzeHeadViewPos,
+			pinPos, pinPitch, pinYaw, pinRoll, pinVisible,
+			mainShoulder, mainWrist, mainTwist,
+			offShoulder, offWrist, offTwist, offHandVisible,
+			mainTremor, offTremor
+		);
+	}
+
+	private static void submitFirstPersonGrenadeHand(
+		String grenadeId,
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		AvatarRenderer<?> avatarRenderer,
+		AvatarRenderState avatarState,
+		Identifier skinTex,
+		int packedLight,
+		HumanoidArm arm,
+		float equipProgress,
+		float swingProgress,
+		long nowMs,
+		boolean activeAnim
+	) {
+		OrdnanceAssets ord = OrdnanceAssetRegistry.shared().tryGet(grenadeId).orElse(null);
+		if (ord == null) {
+			return;
+		}
+		float sideSign = arm == HumanoidArm.RIGHT ? 1.0f : -1.0f;
+		GrenadeAnimPhase phase = activeAnim ? localGrenadePhase : GrenadeAnimPhase.IDLE;
+		float phaseT = 0.0f;
+		if (activeAnim && phase != GrenadeAnimPhase.IDLE) {
+			float subTickDtS = localGrenadeTickSyncNs > 0L
+				? Math.clamp((System.nanoTime() - localGrenadeTickSyncNs) * 1e-9f, 0.0f, 0.05f)
+				: 0.0f;
+			float smoothElapsed = localGrenadePhaseElapsedS + subTickDtS;
+			phaseT = Math.clamp(smoothElapsed / Math.max(1e-4f, localGrenadePhaseDurationS), 0.0f, 1.0f);
+		}
+		float timeS = (float) ((nowMs & 0xFFFFFL) * 0.001);
+		GrenadeFirstPersonPose pose = computeGrenadePose(
+			grenadeId, phase, phaseT, timeS,
+			activeAnim && localGrenadeSpoonPopped,
+			activeAnim && localGrenadeUnderhand,
+			sideSign,
+			localGrenadeReinsertStartPull01,
+			activeAnim && localGrenadeReinsertStow
+		);
+
+		float drawOffsetY = (!activeAnim && phase == GrenadeAnimPhase.IDLE) ? (-equipProgress * 0.55f) : 0.0f;
+		float shoulderDrawY = (!activeAnim && phase == GrenadeAnimPhase.IDLE) ? (-equipProgress * 0.25f) : 0.0f;
+		Vector3f mainShoulder = pose.mainHandShoulder().add(0.0f, shoulderDrawY, 0.0f);
+		Vector3f mainWrist = pose.mainHandWrist().add(0.0f, drawOffsetY, 0.0f);
+
+		submitFirstPersonArmBetween(
+			poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
+			mainShoulder, mainWrist, pose.mainHandTwistDeg(), 0.62f, arm == HumanoidArm.RIGHT
+		);
+		if (pose.offHandVisible()) {
+			submitFirstPersonArmBetween(
+				poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
+				pose.offHandShoulder(), pose.offHandWrist(), pose.offHandTwistDeg(), 0.60f, arm != HumanoidArm.RIGHT
+			);
+		}
+
+		Map<String, Matrix4f> restMats = resolveEquipmentBones(ord.geo(), ord.meta().unitsPerMeter(), Map.of());
+		Vector3f centroid = grenadeCentroidModelM(grenadeId);
+
+		if (pose.grenadeVisible()) {
+			Set<String> hiddenBodyBones = pose.spoonVisible()
+				? Set.of("pin_ring")
+				: Set.of("pin_ring", "safety_spoon");
+			Vector3f gPos = pose.grenadePos().add(0.0f, drawOffsetY, 0.0f);
+			poseStack.pushPose();
+			poseStack.translate(gPos.x, gPos.y, gPos.z);
+			poseStack.rotateDegrees(Axis.XP, pose.grenadePitchDeg());
+			poseStack.rotateDegrees(Axis.YP, pose.grenadeYawDeg());
+			poseStack.rotateDegrees(Axis.ZP, pose.grenadeRollDeg());
+			poseStack.scale(pose.grenadeScale(), pose.grenadeScale(), pose.grenadeScale());
+			poseStack.translate(-centroid.x, -centroid.y, -centroid.z);
+			submitGeoEquipmentModel(
+				poseStack, collector, ord.geo(), ord.textureId(), ord.meta().unitsPerMeter(),
+				restMats, hiddenBodyBones, packedLight, 0xFFFFFFFF, null, 0, null, 0, false
+			);
+			poseStack.popPose();
+		}
+
+		if (pose.pinRingVisible()) {
+			Vector3f pinPos = pose.pinRingViewPos().add(0.0f, drawOffsetY, 0.0f);
+			submitGrenadePinRingOnly(
+				poseStack, collector, ord, restMats, grenadePinSocketModelM(grenadeId),
+				pinPos, pose.pinRingPitchDeg(), pose.pinRingYawDeg(), pose.pinRingRollDeg(),
+				pose.grenadeScale(), packedLight
+			);
+		}
+	}
+
+	private static void submitGrenadePinRingOnly(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		OrdnanceAssets ord,
+		Map<String, Matrix4f> restMats,
+		Vector3f pinSocketModelM,
+		Vector3f viewPos,
+		float pitchDeg,
+		float yawDeg,
+		float rollDeg,
+		float scale,
+		int packedLight
+	) {
+		GeoBone pinBone = ord.geo().findBone("pin_ring").orElse(null);
+		Matrix4f pinRestMat = restMats.get("pin_ring");
+		if (pinBone == null || pinRestMat == null || pinBone.quads().isEmpty()) {
+			return;
+		}
+		final float unitsPerMeter = ord.meta().unitsPerMeter();
+		poseStack.pushPose();
+		poseStack.translate(viewPos.x, viewPos.y, viewPos.z);
+		poseStack.rotateDegrees(Axis.XP, pitchDeg);
+		poseStack.rotateDegrees(Axis.YP, yawDeg);
+		poseStack.rotateDegrees(Axis.ZP, rollDeg);
+		poseStack.scale(scale, scale, scale);
+		poseStack.translate(-pinSocketModelM.x, -pinSocketModelM.y, -pinSocketModelM.z);
+		collector.submitCustomGeometry(
+			poseStack,
+			RenderTypes.entityCutoutCull(ord.textureId()),
+			(p, vc) -> {
+				Matrix4f worldMat = new Matrix4f(p.pose()).mul(pinRestMat);
+				Matrix3f normalMat = new Matrix3f(p.normal()).mul(new Matrix3f(pinRestMat)).scale(unitsPerMeter);
+				Sector0WorldRenderer.emitQuads(
+					vc, pinBone.quads(), worldMat, normalMat, packedLight, 0xFFFFFFFF, new Vector3f(), new Vector3f()
+				);
+			}
+		);
 		poseStack.popPose();
 	}
 

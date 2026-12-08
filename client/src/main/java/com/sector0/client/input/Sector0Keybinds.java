@@ -44,6 +44,7 @@ import com.sector0.client.qa.QaBridgeServer;
 import com.sector0.client.qa.QaControlState;
 import com.sector0.client.radio.EquipmentAssetRegistry;
 import com.sector0.client.radio.EquipmentWorldRenderer;
+import com.sector0.client.radio.EquipmentWorldRenderer.GrenadeAnimPhase;
 import com.sector0.client.radio.RadioClientState;
 import com.sector0.client.radio.RadioInteractionResolver;
 import com.sector0.client.radio.RadioInteractionResolver.InteractFAction;
@@ -302,11 +303,7 @@ public final class Sector0Keybinds {
 	private static VehicleMountHit cachedEwMountHit;
 	private static double[] cachedEwGroundHitPos;
 	private static int cachedTargetWorldJammerId = -1;
-	private static boolean grenadePinActive;
-	private static String activeGrenadeId;
-	private static float grenadePinElapsedS;
-	private static boolean grenadeCooked;
-	private static boolean grenadePendingCook;
+	private static final GrenadeInputController GRENADE_CONTROLLER = new GrenadeInputController();
 	private static EwJammerEntry cachedAimedWorldJammer;
 	private static AimedLauncherTarget cachedAimedLauncher;
 	private static AimedUavTarget cachedAimedRecoverableUav;
@@ -347,6 +344,274 @@ public final class Sector0Keybinds {
 		resetEdges(false);
 	}
 
+	/**
+	 * Pure-Java Option-1 RMB grenade state machine (unit-testable headlessly):
+	 * Hold RMB pulls & holds pin in off-hand; tap LMB while holding RMB pops safety spoon (cooks);
+	 * hotbar slot switch or R while uncooked sends {@code CancelPin (4)} and plays {@code PIN_REINSERTING};
+	 * releasing RMB plays {@code THROW_WINDUP (0.15 s)} and fires {@code ThrowHigh (2)} / {@code ThrowUnderhand (3)}
+	 * at the over-shoulder apex before {@code THROW_FOLLOW_THROUGH (0.15 s)}.
+	 */
+	public static final class GrenadeInputController {
+		public static final float PIN_PULL_DURATION_S = 0.38f;
+		public static final float COOK_MIN_ELAPSED_S = 0.30f;
+		public static final float PIN_REINSERT_DURATION_S = 0.22f;
+		public static final float THROW_WINDUP_DURATION_S = 0.15f;
+		public static final float THROW_FOLLOW_THROUGH_DURATION_S = 0.15f;
+		public static final float DEFAULT_TICK_DT_S = 0.05f;
+		private static final float TIME_EPS_S = 1e-4f;
+
+		private GrenadeAnimPhase phase = GrenadeAnimPhase.IDLE;
+		private String activeGrenadeId;
+		private int activeHotbarSlot = -1;
+		private float phaseElapsedS;
+		private float totalPullElapsedS;
+		private float reinsertStartPull01 = 1.0f;
+		private boolean reinsertStow;
+		private boolean cooked;
+		private boolean pendingCook;
+		private boolean underhand;
+		private boolean throwPacketSent;
+		private boolean lastStepReleasedUncookedThrow;
+
+		public GrenadeAnimPhase phase() {
+			return phase;
+		}
+
+		public String activeGrenadeId() {
+			return activeGrenadeId;
+		}
+
+		public float phaseElapsedS() {
+			return phaseElapsedS;
+		}
+
+		public float phaseDurationS() {
+			return switch (phase) {
+				case PIN_PULLING -> PIN_PULL_DURATION_S;
+				case PIN_REINSERTING -> PIN_REINSERT_DURATION_S;
+				case THROW_WINDUP -> THROW_WINDUP_DURATION_S;
+				case THROW_FOLLOW_THROUGH -> THROW_FOLLOW_THROUGH_DURATION_S;
+				case IDLE, PIN_HELD -> PIN_PULL_DURATION_S;
+			};
+		}
+
+		public float pinPullProgress01() {
+			return switch (phase) {
+				case IDLE -> 0.0f;
+				case PIN_PULLING -> Math.clamp(phaseElapsedS / PIN_PULL_DURATION_S, 0.0f, 1.0f);
+				case PIN_HELD, THROW_WINDUP, THROW_FOLLOW_THROUGH -> 1.0f;
+				case PIN_REINSERTING -> reinsertStartPull01 * Math.clamp(1.0f - (phaseElapsedS / PIN_REINSERT_DURATION_S), 0.0f, 1.0f);
+			};
+		}
+
+		public boolean isPinActive() {
+			return phase == GrenadeAnimPhase.PIN_PULLING
+				|| phase == GrenadeAnimPhase.PIN_HELD
+				|| (phase == GrenadeAnimPhase.THROW_WINDUP && !throwPacketSent);
+		}
+
+		public boolean isBlockingVanillaControls() {
+			return switch (phase) {
+				case PIN_PULLING, PIN_HELD, THROW_WINDUP, THROW_FOLLOW_THROUGH -> true;
+				case PIN_REINSERTING -> !reinsertStow;
+				case IDLE -> false;
+			};
+		}
+
+		public boolean isCooked() {
+			return isPinActive() && cooked;
+		}
+
+		public boolean isUnderhand() {
+			return underhand;
+		}
+
+		public float reinsertStartPull01() {
+			return reinsertStartPull01;
+		}
+
+		public boolean isReinsertStowing() {
+			return phase == GrenadeAnimPhase.PIN_REINSERTING && reinsertStow;
+		}
+
+		public boolean consumeReleasedUncookedThrowFlag() {
+			boolean out = lastStepReleasedUncookedThrow;
+			lastStepReleasedUncookedThrow = false;
+			return out;
+		}
+
+		public void clear() {
+			phase = GrenadeAnimPhase.IDLE;
+			activeGrenadeId = null;
+			activeHotbarSlot = -1;
+			phaseElapsedS = 0.0f;
+			totalPullElapsedS = 0.0f;
+			reinsertStartPull01 = 1.0f;
+			reinsertStow = false;
+			cooked = false;
+			pendingCook = false;
+			underhand = false;
+			throwPacketSent = false;
+			lastStepReleasedUncookedThrow = false;
+		}
+
+		public void cancelOnTransition(
+			double eyeX,
+			double eyeY,
+			double eyeZ,
+			float lookX,
+			float lookY,
+			float lookZ,
+			Consumer<ThrowGrenade> sender
+		) {
+			if (isPinActive() && !cooked && activeGrenadeId != null && sender != null) {
+				sender.accept(new ThrowGrenade(
+					activeGrenadeId,
+					4,
+					new double[] {eyeX, eyeY, eyeZ},
+					new float[] {lookX, lookY, lookZ}
+				));
+			}
+			clear();
+		}
+
+		public void step(
+			String heldItemId,
+			int selectedSlot,
+			double eyeX,
+			double eyeY,
+			double eyeZ,
+			float lookX,
+			float lookY,
+			float lookZ,
+			boolean useDown,
+			boolean useRising,
+			boolean attackDown,
+			boolean attackRising,
+			boolean shiftDown,
+			boolean cancelRepairClicked,
+			float dtSeconds,
+			Consumer<ThrowGrenade> sender
+		) {
+			lastStepReleasedUncookedThrow = false;
+			float dt = Float.isFinite(dtSeconds) && dtSeconds > 0.0f ? dtSeconds : DEFAULT_TICK_DT_S;
+			String heldGrenade = EquipmentAssetRegistry.isGrenadeItemId(heldItemId) ? heldItemId : null;
+			double[] eyeArr = {eyeX, eyeY, eyeZ};
+			float[] dirArr = {lookX, lookY, lookZ};
+
+			switch (phase) {
+				case IDLE -> {
+					if (heldGrenade != null && useDown && useRising) {
+						phase = GrenadeAnimPhase.PIN_PULLING;
+						activeGrenadeId = heldGrenade;
+						activeHotbarSlot = selectedSlot;
+						phaseElapsedS = 0.0f;
+						totalPullElapsedS = 0.0f;
+						reinsertStartPull01 = 1.0f;
+						reinsertStow = false;
+						cooked = false;
+						pendingCook = attackRising;
+						underhand = false;
+						throwPacketSent = false;
+						if (sender != null) {
+							sender.accept(new ThrowGrenade(heldGrenade, 0, eyeArr, dirArr));
+						}
+					}
+				}
+				case PIN_PULLING, PIN_HELD -> {
+					boolean slotKnown = activeHotbarSlot >= 0 && selectedSlot >= 0;
+					boolean slotChanged = slotKnown && selectedSlot != activeHotbarSlot;
+					boolean itemChanged = !Objects.equals(activeGrenadeId, heldGrenade);
+					// When cooked, the server consumes the 1 grenade immediately from the active slot,
+					// so an empty same slot is NOT a slot switch.
+					boolean switchedAway = cooked
+						? (slotKnown
+							? (slotChanged || (heldItemId != null && !Objects.equals(activeGrenadeId, heldItemId)))
+							: itemChanged)
+						: (slotChanged || itemChanged);
+
+					if (switchedAway || (!cooked && cancelRepairClicked)) {
+						if (!cooked) {
+							if (activeGrenadeId != null && sender != null) {
+								sender.accept(new ThrowGrenade(activeGrenadeId, 4, eyeArr, dirArr));
+							}
+							reinsertStartPull01 = (phase == GrenadeAnimPhase.PIN_HELD)
+								? 1.0f
+								: Math.clamp(phaseElapsedS / PIN_PULL_DURATION_S, 0.0f, 1.0f);
+							reinsertStow = switchedAway;
+							phase = GrenadeAnimPhase.PIN_REINSERTING;
+							phaseElapsedS = 0.0f;
+							pendingCook = false;
+						} else {
+							// Already cooked: server keeps ticking the live grenade; never emit CancelPin.
+							clear();
+						}
+						return;
+					}
+
+					if (!useDown) {
+						phase = GrenadeAnimPhase.THROW_WINDUP;
+						phaseElapsedS = 0.0f;
+						underhand = shiftDown;
+						throwPacketSent = false;
+						pendingCook = false;
+						return;
+					}
+
+					phaseElapsedS += dt;
+					totalPullElapsedS += dt;
+					if (attackRising && !cooked) {
+						pendingCook = true;
+					}
+					if (pendingCook && !cooked && totalPullElapsedS + TIME_EPS_S >= COOK_MIN_ELAPSED_S) {
+						cooked = true;
+						pendingCook = false;
+						if (activeGrenadeId != null && sender != null) {
+							sender.accept(new ThrowGrenade(activeGrenadeId, 1, eyeArr, dirArr));
+						}
+					}
+					if (phase == GrenadeAnimPhase.PIN_PULLING && phaseElapsedS + TIME_EPS_S >= PIN_PULL_DURATION_S) {
+						phase = GrenadeAnimPhase.PIN_HELD;
+						phaseElapsedS = 0.0f;
+					}
+				}
+				case PIN_REINSERTING -> {
+					phaseElapsedS += dt;
+					if (phaseElapsedS + TIME_EPS_S >= PIN_REINSERT_DURATION_S) {
+						clear();
+					}
+				}
+				case THROW_WINDUP -> {
+					phaseElapsedS += dt;
+					if (phaseElapsedS + TIME_EPS_S >= THROW_WINDUP_DURATION_S) {
+						if (!throwPacketSent && activeGrenadeId != null) {
+							throwPacketSent = true;
+							int throwAction = underhand ? 3 : 2;
+							if (sender != null) {
+								sender.accept(new ThrowGrenade(activeGrenadeId, throwAction, eyeArr, dirArr));
+							}
+							if (!cooked) {
+								lastStepReleasedUncookedThrow = true;
+							}
+						}
+						phase = GrenadeAnimPhase.THROW_FOLLOW_THROUGH;
+						phaseElapsedS = 0.0f;
+					}
+				}
+				case THROW_FOLLOW_THROUGH -> {
+					phaseElapsedS += dt;
+					if (phaseElapsedS + TIME_EPS_S >= THROW_FOLLOW_THROUGH_DURATION_S) {
+						clear();
+					}
+				}
+			}
+		}
+	}
+
+	public static GrenadeInputController grenadeController() {
+		return GRENADE_CONTROLLER;
+	}
+
 	public static void cancelUncookedGrenadeOnTransition(
 		double eyeX,
 		double eyeY,
@@ -356,27 +621,33 @@ public final class Sector0Keybinds {
 		float lookZ,
 		Consumer<ThrowGrenade> sender
 	) {
-		if (!grenadePinActive) {
-			return;
-		}
-		if (!grenadeCooked && activeGrenadeId != null && sender != null) {
-			sender.accept(new ThrowGrenade(
-				activeGrenadeId,
-				4,
-				new double[] {eyeX, eyeY, eyeZ},
-				new float[] {lookX, lookY, lookZ}
-			));
-		}
-		clearGrenadeLocalState();
+		GRENADE_CONTROLLER.cancelOnTransition(eyeX, eyeY, eyeZ, lookX, lookY, lookZ, sender);
+		syncGrenadeRendererFromController(null);
 	}
 
 	public static void clearGrenadeLocalState() {
-		grenadePinActive = false;
-		activeGrenadeId = null;
-		grenadePinElapsedS = 0.0f;
-		grenadeCooked = false;
-		grenadePendingCook = false;
-		EquipmentWorldRenderer.setLocalGrenadeHandState(null, 0.0f, false);
+		GRENADE_CONTROLLER.clear();
+		EquipmentWorldRenderer.setLocalGrenadeAnimState(
+			null, GrenadeAnimPhase.IDLE, 0.0f, GrenadeInputController.PIN_PULL_DURATION_S,
+			0.0f, false, false, 1.0f, false
+		);
+	}
+
+	private static void syncGrenadeRendererFromController(String uncookedThrowDebrisId) {
+		if (uncookedThrowDebrisId != null) {
+			EquipmentWorldRenderer.triggerLocalGrenadeSpoonDebris(uncookedThrowDebrisId);
+		}
+		EquipmentWorldRenderer.setLocalGrenadeAnimState(
+			GRENADE_CONTROLLER.activeGrenadeId(),
+			GRENADE_CONTROLLER.phase(),
+			GRENADE_CONTROLLER.phaseElapsedS(),
+			GRENADE_CONTROLLER.phaseDurationS(),
+			GRENADE_CONTROLLER.pinPullProgress01(),
+			GRENADE_CONTROLLER.isCooked(),
+			GRENADE_CONTROLLER.isUnderhand(),
+			GRENADE_CONTROLLER.reinsertStartPull01(),
+			GRENADE_CONTROLLER.isReinsertStowing()
+		);
 	}
 
 	public static boolean shouldBlockVanillaAttack() {
@@ -390,7 +661,7 @@ public final class Sector0Keybinds {
 			).orElse(null);
 			mainId = EquipmentAssetRegistry.resolveHeldItemId(mc.player.getMainHandItem()).orElse(null);
 		}
-		return shouldBlockVanillaAttack(seated, UavCameraState.shared(), heldId, grenadePinActive)
+		return shouldBlockVanillaAttack(seated, UavCameraState.shared(), heldId, GRENADE_CONTROLLER.isBlockingVanillaControls())
 			|| WeaponAssetRegistry.isWeaponId(mainId);
 	}
 
@@ -408,11 +679,15 @@ public final class Sector0Keybinds {
 	}
 
 	public static boolean isGrenadePinActive() {
-		return grenadePinActive;
+		return GRENADE_CONTROLLER.isPinActive();
 	}
 
 	public static boolean isGrenadeCooked() {
-		return grenadePinActive && grenadeCooked;
+		return GRENADE_CONTROLLER.isCooked();
+	}
+
+	public static boolean isGrenadeBlockingVanillaControls() {
+		return GRENADE_CONTROLLER.isBlockingVanillaControls();
 	}
 
 	public static boolean isAimingCabRadio(int vehicleId) {
@@ -486,7 +761,7 @@ public final class Sector0Keybinds {
 	public static boolean shouldBlockVanillaUseItem() {
 		boolean seated = Sector0ClientMod.worldState().localSeat().isPresent();
 		UavCameraState uavCam = UavCameraState.shared();
-		if (seated || uavCam.shouldSuppressVanillaControls()) {
+		if (seated || uavCam.shouldSuppressVanillaControls() || GRENADE_CONTROLLER.isBlockingVanillaControls()) {
 			return true;
 		}
 		if (cachedTargetWorldJammerId > 0) {
@@ -694,7 +969,7 @@ public final class Sector0Keybinds {
 			Sector0ClientMod.audioEngine().playCabDoorClank(client);
 		}
 		if (client.gui.screen() != null || client.isPaused()) {
-			if (grenadePinActive && !grenadeCooked) {
+			if (GRENADE_CONTROLLER.phase() != GrenadeAnimPhase.IDLE) {
 				Vec3 eye = player.getEyePosition(1.0f);
 				Vec3 look = player.getViewVector(1.0f);
 				cancelUncookedGrenadeOnTransition(
@@ -702,8 +977,6 @@ public final class Sector0Keybinds {
 					(float) look.x, (float) look.y, (float) look.z,
 					Sector0Network::send
 				);
-			} else if (grenadePinActive && RadioInteractionResolver.isIncapacitated(worldState, player.getId())) {
-				clearGrenadeLocalState();
 			}
 			drainAllClicks();
 			boolean forceClearPtt = client.isPaused() || !Sector0ClientMod.isTacticalRadioScreenOpen();
@@ -768,7 +1041,7 @@ public final class Sector0Keybinds {
 				EquipmentWorldRenderer.setControllerStickInput(0.0f, 0.0f, 0.0f, 0.0f);
 				onExternalUavCameraExit(client);
 			}
-			if (grenadePinActive) {
+			if (GRENADE_CONTROLLER.phase() != GrenadeAnimPhase.IDLE) {
 				Vec3 gEye = player.getEyePosition(1.0f);
 				Vec3 gLook = player.getViewVector(1.0f);
 				cancelUncookedGrenadeOnTransition(
@@ -789,7 +1062,7 @@ public final class Sector0Keybinds {
 			if (ws.isCustomizeMode()) {
 				ws.setCustomizeMode(false, -1);
 			}
-			if (grenadePinActive) {
+			if (GRENADE_CONTROLLER.phase() != GrenadeAnimPhase.IDLE) {
 				Vec3 gEye = player.getEyePosition(1.0f);
 				Vec3 gLook = player.getViewVector(1.0f);
 				cancelUncookedGrenadeOnTransition(
@@ -1113,21 +1386,25 @@ public final class Sector0Keybinds {
 
 		boolean suppressRepairKey = false;
 		if (!seatedBefore && !incapacitated) {
-			boolean cancelRepairClicked = grenadePinActive && !grenadeCooked && fieldRepair != null && fieldRepair.consumeClick();
+			boolean cancelRepairClicked = isGrenadePinActive() && !isGrenadeCooked()
+				&& ((fieldRepair != null && fieldRepair.consumeClick())
+					|| (weaponReload != null && weaponReload.consumeClick()));
 			suppressRepairKey = cancelRepairClicked;
+			int selectedSlot = player.getInventory().getSelectedSlot();
 			stepOnFootGrenade(
 				heldItemId,
+				selectedSlot,
 				eyePos.x, eyePos.y, eyePos.z,
 				(float) lookVec.x, (float) lookVec.y, (float) lookVec.z,
-				attackDown, attackRising, useRising, shiftDown, cancelRepairClicked,
+				useDown, useRising, attackDown, attackRising, shiftDown, cancelRepairClicked,
 				Sector0Network::send
 			);
-			if (grenadePinActive) {
+			if (EquipmentAssetRegistry.isGrenadeItemId(heldItemId) || GRENADE_CONTROLLER.isBlockingVanillaControls()) {
 				while (client.options.keyAttack.consumeClick()) {}
 				while (client.options.keyUse.consumeClick()) {}
 			}
 		} else {
-			if (grenadePinActive && !grenadeCooked && seatedBefore) {
+			if (GRENADE_CONTROLLER.phase() != GrenadeAnimPhase.IDLE && seatedBefore) {
 				cancelUncookedGrenadeOnTransition(
 					eyePos.x, eyePos.y, eyePos.z,
 					(float) lookVec.x, (float) lookVec.y, (float) lookVec.z,
@@ -1200,8 +1477,10 @@ public final class Sector0Keybinds {
 			heldItemId,
 			targetWorldJammerId
 		);
+		boolean grenadeOwnsRmb = GRENADE_CONTROLLER.isBlockingVanillaControls()
+			|| (!seatedBefore && !incapacitated && EquipmentAssetRegistry.isGrenadeItemId(heldItemId));
 		boolean rmbHandledByEquipment = false;
-		if (!grenadePinActive && rmbRes.action() != RightClickAction.FALLBACK_VANILLA_OR_VEHICLE && rmbRes.action() != RightClickAction.NONE) {
+		if (!grenadeOwnsRmb && rmbRes.action() != RightClickAction.FALLBACK_VANILLA_OR_VEHICLE && rmbRes.action() != RightClickAction.NONE) {
 			boolean useClicked = false;
 			while (client.options.keyUse.consumeClick()) {
 				useClicked = true;
@@ -1243,7 +1522,7 @@ public final class Sector0Keybinds {
 					default -> {}
 				}
 			}
-		} else if (!seatedBefore && !incapacitated && !grenadePinActive && isOnFootUavRightClickItem(heldItemId)) {
+		} else if (!seatedBefore && !incapacitated && !grenadeOwnsRmb && isOnFootUavRightClickItem(heldItemId)) {
 			boolean useClicked = false;
 			while (client.options.keyUse.consumeClick()) {
 				useClicked = true;
@@ -2731,67 +3010,34 @@ public final class Sector0Keybinds {
 
 	public static void stepOnFootGrenade(
 		String heldItemId,
+		int selectedSlot,
 		double eyeX,
 		double eyeY,
 		double eyeZ,
 		float lookX,
 		float lookY,
 		float lookZ,
+		boolean useDown,
+		boolean useRising,
 		boolean attackDown,
 		boolean attackRising,
-		boolean useRising,
 		boolean shiftDown,
 		boolean cancelRepairClicked,
 		Consumer<ThrowGrenade> sender
 	) {
-		String heldGrenade = EquipmentAssetRegistry.isGrenadeItemId(heldItemId) ? heldItemId : null;
-		double[] eyeArr = {eyeX, eyeY, eyeZ};
-		float[] dirArr = {lookX, lookY, lookZ};
 		Consumer<ThrowGrenade> netSend = sender != null ? sender : Sector0Network::send;
-
-		if (!grenadePinActive) {
-			if (heldGrenade != null && attackDown && attackRising) {
-				grenadePinActive = true;
-				activeGrenadeId = heldGrenade;
-				grenadePinElapsedS = 0.0f;
-				grenadeCooked = false;
-				grenadePendingCook = false;
-				netSend.accept(new ThrowGrenade(heldGrenade, 0, eyeArr, dirArr));
-				EquipmentWorldRenderer.setLocalGrenadeHandState(heldGrenade, 0.0f, false);
-			} else {
-				EquipmentWorldRenderer.setLocalGrenadeHandState(null, 0.0f, false);
-			}
-			return;
-		}
-
-		if (!Objects.equals(activeGrenadeId, heldGrenade) || cancelRepairClicked) {
-			if (!grenadeCooked) {
-				netSend.accept(new ThrowGrenade(activeGrenadeId, 4, eyeArr, dirArr));
-			}
-			clearGrenadeLocalState();
-			return;
-		}
-
-		if (!attackDown) {
-			int throwAction = shiftDown ? 3 : 2;
-			netSend.accept(new ThrowGrenade(activeGrenadeId, throwAction, eyeArr, dirArr));
-			// Trigger local spoon debris if released directly from PinPulled, then clear immediately to avoid a 1-tick ghost grenade.
-			EquipmentWorldRenderer.setLocalGrenadeHandState(activeGrenadeId, 1.0f, true);
-			clearGrenadeLocalState();
-			return;
-		}
-
-		grenadePinElapsedS = Math.min(EquipmentWorldRenderer.GRENADE_PIN_PULL_DURATION_S, grenadePinElapsedS + 0.05f);
-		float progress01 = EquipmentWorldRenderer.computeGrenadePinPullProgress(grenadePinElapsedS);
-		if (useRising && !grenadeCooked) {
-			grenadePendingCook = true;
-		}
-		if (grenadePendingCook && !grenadeCooked && grenadePinElapsedS >= 0.35f) {
-			grenadeCooked = true;
-			grenadePendingCook = false;
-			netSend.accept(new ThrowGrenade(activeGrenadeId, 1, eyeArr, dirArr));
-		}
-		EquipmentWorldRenderer.setLocalGrenadeHandState(activeGrenadeId, progress01, grenadeCooked);
+		String prevId = GRENADE_CONTROLLER.activeGrenadeId();
+		GRENADE_CONTROLLER.step(
+			heldItemId,
+			selectedSlot,
+			eyeX, eyeY, eyeZ,
+			lookX, lookY, lookZ,
+			useDown, useRising, attackDown, attackRising, shiftDown, cancelRepairClicked,
+			GrenadeInputController.DEFAULT_TICK_DT_S,
+			netSend
+		);
+		String debrisId = GRENADE_CONTROLLER.consumeReleasedUncookedThrowFlag() ? prevId : null;
+		syncGrenadeRendererFromController(debrisId);
 	}
 
 	private static boolean canOpenUavMissionScreen(LocalPlayer player, ClientWorldState worldState) {

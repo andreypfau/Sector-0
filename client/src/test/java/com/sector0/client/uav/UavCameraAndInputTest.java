@@ -533,10 +533,10 @@ class UavCameraAndInputTest {
 			Sector0Keybinds.clearGrenadeLocalState();
 			EquipmentWorldRenderer.clearEphemeralState();
 
-			// (a) Pull pin (uncooked), then transition into UAV feed -> emits CancelPin (4) and clears local state.
+			// (a) Hold RMB to pull pin (uncooked), then transition into UAV feed -> emits CancelPin (4) and clears local state.
 			Sector0Keybinds.stepOnFootGrenade(
-				EquipmentAssetRegistry.ID_M67_GRENADE, 1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
-				true, true, false, false, false, sent::add
+				EquipmentAssetRegistry.ID_M67_GRENADE, 0, 1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+				true, true, false, false, false, false, sent::add
 			);
 			assertTrue(Sector0Keybinds.isGrenadePinActive());
 			assertFalse(Sector0Keybinds.isGrenadeCooked());
@@ -549,32 +549,47 @@ class UavCameraAndInputTest {
 			assertFalse(Sector0Keybinds.isGrenadePinActive());
 			assertEquals(GrenadeHandPose.IDLE, EquipmentWorldRenderer.resolveEntityGrenadeHandPose(LOCAL_PLAYER_ID, true, null, 0L));
 
-			// (b) Pull pin and throw immediately without cooking -> spawns spoon debris and clears hand pose cleanly (no 1-tick ghost).
+			// (b) Hold RMB to pull pin, release RMB -> winds up 0.15s -> emits ThrowHigh (2) at apex, spawns spoon debris, clears pose cleanly.
 			sent.clear();
 			Sector0Keybinds.stepOnFootGrenade(
-				EquipmentAssetRegistry.ID_F1_GRENADE, 1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
-				true, true, false, false, false, sent::add
+				EquipmentAssetRegistry.ID_F1_GRENADE, 0, 1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+				true, true, false, false, false, false, sent::add
 			);
 			Sector0Keybinds.stepOnFootGrenade(
-				EquipmentAssetRegistry.ID_F1_GRENADE, 1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
-				false, false, false, false, false, sent::add
+				EquipmentAssetRegistry.ID_F1_GRENADE, 0, 1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+				false, false, false, false, false, false, sent::add
 			);
+			for (int tick = 0; tick < 3; tick++) {
+				Sector0Keybinds.stepOnFootGrenade(
+					EquipmentAssetRegistry.ID_F1_GRENADE, 0, 1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+					false, false, false, false, false, false, sent::add
+				);
+			}
 			assertEquals(2, sent.size());
 			assertEquals(2, sent.get(1).action());
 			assertFalse(Sector0Keybinds.isGrenadePinActive());
 			assertEquals(1, EquipmentWorldRenderer.activeGrenadeSpoonDebris().size());
 			assertEquals(GrenadeHandPose.IDLE, EquipmentWorldRenderer.resolveEntityGrenadeHandPose(LOCAL_PLAYER_ID, true, null, 0L));
 
-			// (c) Cooked grenade transition never sends CancelPin (action 4) while clearing local viewmodel pose.
+			// Finish follow-through cleanly before next case.
+			for (int tick = 0; tick < 3; tick++) {
+				Sector0Keybinds.stepOnFootGrenade(
+					EquipmentAssetRegistry.ID_F1_GRENADE, 0, 1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+					false, false, false, false, false, false, sent::add
+				);
+			}
+
+			// (c) Cooked grenade (hold RMB + tap LMB) transition never sends CancelPin (action 4) while clearing local viewmodel pose.
 			sent.clear();
 			Sector0Keybinds.stepOnFootGrenade(
-				EquipmentAssetRegistry.ID_M67_GRENADE, 1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
-				true, true, false, false, false, sent::add
+				EquipmentAssetRegistry.ID_M67_GRENADE, 0, 1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+				true, true, false, false, false, false, sent::add
 			);
-			for (int tick = 0; tick < 8; tick++) {
+			for (int tick = 0; tick < 7; tick++) {
+				boolean tapLmb = (tick == 2);
 				Sector0Keybinds.stepOnFootGrenade(
-					EquipmentAssetRegistry.ID_M67_GRENADE, 1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
-					true, false, tick == 2, false, false, sent::add
+					EquipmentAssetRegistry.ID_M67_GRENADE, 0, 1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+					true, false, tapLmb, tapLmb, false, false, sent::add
 				);
 			}
 			assertTrue(Sector0Keybinds.isGrenadeCooked());

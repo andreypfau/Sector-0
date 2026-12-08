@@ -348,6 +348,27 @@ public final class UavHudOverlay {
 		return cooked ? tag + " COOKING!" : tag + " PIN PULLED";
 	}
 
+	/**
+	 * Resolves the localized Option-1 grenade HUD hint for active pin-pull / hold / cook / reinsert phases,
+	 * returning an empty string during {@code IDLE}, {@code THROW_WINDUP}, and {@code THROW_FOLLOW_THROUGH}.
+	 */
+	public static String resolveInfantryGrenadeHint(
+		String grenadeId,
+		EquipmentWorldRenderer.GrenadeAnimPhase phase,
+		boolean cooked
+	) {
+		if (phase == null || !EquipmentAssetRegistry.isGrenadeItemId(grenadeId)) {
+			return "";
+		}
+		return switch (phase) {
+			case PIN_PULLING, PIN_HELD -> cooked
+				? "\u0421\u041a\u041e\u0411\u0410 \u041e\u0422\u041f\u0423\u0429\u0415\u041d\u0410 \u2014 \u0411\u0420\u041e\u0421\u0410\u0419! [\u041e\u0422\u041f\u0423\u0421\u0422\u0418 \u041f\u041a\u041c]"
+				: "\u0427\u0415\u041a\u0410 \u0412 \u0420\u0423\u041a\u0415 \u00b7 \u041e\u0422\u041f\u0423\u0421\u0422\u0418 [\u041f\u041a\u041c] \u0411\u0420\u041e\u0421\u041e\u041a \u00b7 [\u041b\u041a\u041c] \u0421\u041a\u041e\u0411\u0410 \u00b7 [\u0421\u041c\u0415\u041d\u0410 \u0421\u041b\u041e\u0422\u0410 / R] \u041e\u0422\u041c\u0415\u041d\u0410";
+			case PIN_REINSERTING -> "\u0427\u0415\u041a\u0410 \u0412\u0421\u0422\u0410\u0412\u041b\u042f\u0415\u0422\u0421\u042f...";
+			case IDLE, THROW_WINDUP, THROW_FOLLOW_THROUGH -> "";
+		};
+	}
+
 	public static String resolveCarriedEwBadgeText(EwJammerEntry jammer) {
 		if (jammer == null || !jammer.active() || jammer.justDestroyed() || jammer.hpRatio() <= 0.0f) {
 			return "";
@@ -552,22 +573,28 @@ public final class UavHudOverlay {
 		if (client == null || client.player == null || font == null) {
 			return;
 		}
-		// 1) Grenade pin-pulled / cooking pill near bottom-center above hotbar.
-		if (EquipmentWorldRenderer.isLocalGrenadePinPulled()) {
+		// 1) Grenade pin-pulled / cooking / reinserting pill near bottom-center above hotbar.
+		EquipmentWorldRenderer.GrenadeAnimPhase gPhase = EquipmentWorldRenderer.localGrenadeAnimPhase();
+		if (gPhase == EquipmentWorldRenderer.GrenadeAnimPhase.PIN_PULLING
+			|| gPhase == EquipmentWorldRenderer.GrenadeAnimPhase.PIN_HELD
+			|| gPhase == EquipmentWorldRenderer.GrenadeAnimPhase.PIN_REINSERTING) {
 			String gId = EquipmentWorldRenderer.localGrenadeId();
 			boolean cooked = EquipmentWorldRenderer.isLocalGrenadeCooked();
-			String label = resolveInfantryGrenadeLabel(gId, true, cooked);
+			String label = resolveInfantryGrenadeHint(gId, gPhase, cooked);
 			if (!label.isEmpty()) {
-				int pillW = Math.max(76, font.width(label) + 14);
+				int pillW = Math.min(Math.max(76, screenW - 16), Math.max(76, font.width(label) + 14));
 				int pillH = 15;
 				int px = screenW / 2 - pillW / 2;
 				int py = screenH - 56;
-				boolean pulse = cooked && ((nowMs / 160L) & 1L) == 0L;
-				int accent = cooked ? (pulse ? COLOR_ALERT : COLOR_WARN) : COLOR_WARN;
-				gfx.fill(px, py, px + pillW, py + pillH, cooked ? PILL_WARN_BG : PILL_BG);
-				float barFrac = cooked
-					? Math.clamp(EquipmentWorldRenderer.localGrenadeCookElapsedS(nowMs) / 3.8f, 0.05f, 1.0f)
-					: Math.clamp(EquipmentWorldRenderer.localGrenadePinPullProgress01(), 0.05f, 1.0f);
+				boolean reinserting = gPhase == EquipmentWorldRenderer.GrenadeAnimPhase.PIN_REINSERTING;
+				boolean pulse = cooked && !reinserting && ((nowMs / 160L) & 1L) == 0L;
+				int accent = reinserting ? COLOR_CYAN : (cooked ? (pulse ? COLOR_ALERT : COLOR_WARN) : COLOR_WARN);
+				gfx.fill(px, py, px + pillW, py + pillH, (cooked && !reinserting) ? PILL_WARN_BG : PILL_BG);
+				float barFrac = reinserting
+					? Math.clamp(1.0f - EquipmentWorldRenderer.localGrenadePhaseProgress01(), 0.05f, 1.0f)
+					: (cooked
+						? Math.clamp(EquipmentWorldRenderer.localGrenadeCookElapsedS(nowMs) / 3.8f, 0.05f, 1.0f)
+						: Math.clamp(EquipmentWorldRenderer.localGrenadePinPullProgress01(), 0.05f, 1.0f));
 				int barW = Math.max(2, Math.round((pillW - 2) * barFrac));
 				gfx.fill(px + 1, py + pillH - 2, px + 1 + barW, py + pillH, accent);
 				gfx.centeredText(font, label, px + pillW / 2, py + 3, accent);
