@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use bevy_ecs::component::Component;
@@ -367,8 +368,12 @@ pub fn player_has_equipment_by_data(
     player_has_item_anywhere(slots, custom_data, item_id)
 }
 
+fn is_valid_equipment_slot_for(idx: usize, canonical: &str) -> bool {
+    !(ARMOR_SLOTS.contains(&idx) && (idx != HEAD_ARMOR_SLOT || canonical != ITEM_ID_FPV_GOGGLES))
+}
+
 /// Returns `true` if `item_id` is present anywhere in hotbar (`0..9`), main inventory (`9..36`),
-/// armor slots (`36..40`, notably head slot `39` for `fpv_goggles`), or offhand (`40`).
+/// head armor slot (`39` exclusively for `fpv_goggles`), or offhand (`40`).
 pub fn player_has_item_anywhere(
     slots: &Slots,
     custom_data: &Query<&CustomData>,
@@ -379,8 +384,7 @@ pub fn player_has_item_anywhere(
     };
     let limit = slots.len().min(usize::from(PLAYER_TOTAL_SLOTS));
     (0..limit).any(|idx| {
-        if ARMOR_SLOTS.contains(&idx) && idx != HEAD_ARMOR_SLOT && canonical != ITEM_ID_FPV_GOGGLES
-        {
+        if !is_valid_equipment_slot_for(idx, canonical) {
             return false;
         }
         slots.get(idx).is_some_and(|stack| {
@@ -393,12 +397,14 @@ pub fn player_has_item_anywhere(
     })
 }
 
-/// Returns total count of `item_id` across hotbar, main inventory, armor/head slot, and offhand.
-pub fn player_count_item_anywhere(
+/// Returns total count of `item_id` across valid slots, honoring per-stack pre-flush remaining
+/// counts in `stack_remaining` so multiple same-tick consumptions stay consistent.
+pub fn player_count_item_with_overlay(
     slots: &Slots,
     custom_data: &Query<&CustomData>,
     counts: &Query<&Count>,
     item_id: &str,
+    stack_remaining: &HashMap<Entity, u8>,
 ) -> u32 {
     let Some(canonical) = canonical_equipment_id(item_id) else {
         return 0;
@@ -406,8 +412,7 @@ pub fn player_count_item_anywhere(
     let limit = slots.len().min(usize::from(PLAYER_TOTAL_SLOTS));
     let mut total = 0_u32;
     for idx in 0..limit {
-        if ARMOR_SLOTS.contains(&idx) && idx != HEAD_ARMOR_SLOT && canonical != ITEM_ID_FPV_GOGGLES
-        {
+        if !is_valid_equipment_slot_for(idx, canonical) {
             continue;
         }
         let Some(stack) = slots.get(idx) else {
@@ -419,11 +424,26 @@ pub fn player_count_item_anywhere(
             .and_then(stack_equipment_id_from_custom_data)
             == Some(canonical);
         if is_match {
-            let stack_count = counts.get(stack).map_or(1, |c| u32::from(c.get()));
-            total = total.saturating_add(stack_count);
+            let stack_count = stack_remaining
+                .get(&stack)
+                .copied()
+                .unwrap_or_else(|| counts.get(stack).map_or(1, |c| c.get()));
+            total = total.saturating_add(u32::from(stack_count));
         }
     }
     total
+}
+
+/// Returns total count of `item_id` across hotbar, main inventory, head armor slot (`39` for
+/// `fpv_goggles`), and offhand.
+pub fn player_count_item_anywhere(
+    slots: &Slots,
+    custom_data: &Query<&CustomData>,
+    counts: &Query<&Count>,
+    item_id: &str,
+) -> u32 {
+    let empty = HashMap::new();
+    player_count_item_with_overlay(slots, custom_data, counts, item_id, &empty)
 }
 
 /// Returns `true` if `fpv_goggles` is actively equipped in the player's helmet slot (`39`).
@@ -716,6 +736,33 @@ pub fn give_equipment_item_with_count(
 /// than `count` items exist.
 #[allow(clippy::too_many_arguments)]
 pub fn consume_equipment_item(
+    player: Entity,
+    item_id: &str,
+    count: u8,
+    preferred_slot: Option<u16>,
+    slots: &Slots,
+    custom_data: &Query<&CustomData>,
+    counts: &Query<&Count>,
+    commands: &mut Commands,
+) -> bool {
+    let mut empty = HashMap::new();
+    consume_equipment_item_with_overlay(
+        player,
+        item_id,
+        count,
+        preferred_slot,
+        slots,
+        custom_data,
+        counts,
+        &mut empty,
+        commands,
+    )
+}
+
+/// Variant of [`consume_equipment_item`] tracking per-stack pre-flush remaining counts in
+/// `stack_remaining`, allowing repeated consumptions across split stacks within the same tick.
+#[allow(clippy::too_many_arguments)]
+pub fn consume_equipment_item_with_overlay(
     _player: Entity,
     item_id: &str,
     count: u8,
@@ -723,6 +770,7 @@ pub fn consume_equipment_item(
     slots: &Slots,
     custom_data: &Query<&CustomData>,
     counts: &Query<&Count>,
+    stack_remaining: &mut HashMap<Entity, u8>,
     commands: &mut Commands,
 ) -> bool {
     let Some(canonical) = canonical_equipment_id(item_id) else {
@@ -736,12 +784,7 @@ pub fn consume_equipment_item(
     let mut search_order: Vec<usize> = Vec::with_capacity(limit);
     let mut seen = [false; PLAYER_TOTAL_SLOTS as usize];
     let mut push_slot = |idx: usize| {
-        if idx < limit && !seen[idx] {
-            if ARMOR_SLOTS.contains(&idx)
-                && (idx != HEAD_ARMOR_SLOT || canonical != ITEM_ID_FPV_GOGGLES)
-            {
-                return;
-            }
+        if idx < limit && !seen[idx] && is_valid_equipment_slot_for(idx, canonical) {
             seen[idx] = true;
             search_order.push(idx);
         }
@@ -773,7 +816,13 @@ pub fn consume_equipment_item(
         if !is_match {
             continue;
         }
-        let stack_count = counts.get(stack).map_or(1, |c| c.get());
+        let stack_count = stack_remaining
+            .get(&stack)
+            .copied()
+            .unwrap_or_else(|| counts.get(stack).map_or(1, |c| c.get()));
+        if stack_count == 0 {
+            continue;
+        }
         matched.push((stack, stack_count));
         available = available.saturating_add(u32::from(stack_count));
         if available >= u32::from(count) {
@@ -791,6 +840,7 @@ pub fn consume_equipment_item(
             break;
         }
         let take = rem.min(stack_count);
+        stack_remaining.insert(stack, stack_count - take);
         commands.entity(stack).consume(take);
         rem -= take;
     }

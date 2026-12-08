@@ -1240,6 +1240,7 @@ fn take_carried_jammer_state(
         .position(|j| j.placement == PlacementMode::Carried && j.owner_entity == player)
     {
         let rec = registry.jammers.remove(pos);
+        registry.dirty = true;
         registry.carried_configs.insert(
             player,
             CarriedConfig {

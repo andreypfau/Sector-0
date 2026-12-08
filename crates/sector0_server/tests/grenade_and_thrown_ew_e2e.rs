@@ -29,7 +29,7 @@ use mcrs_minecraft_engine_edge::{
 use mcrs_minecraft_engine_host::{
     DimCells, DimCellsPlugin, DimSubAppHandle, JoinPlaced, JoinRequested, ToDim,
 };
-use mcrs_minecraft_engine_item::{ItemPlugin, Slots};
+use mcrs_minecraft_engine_item::{ItemPlugin, SlotRef, Slots};
 use mcrs_minecraft_engine_player::{PersistedSnapshotExt, PlayerPersistencePlugin};
 use mcrs_minecraft_engine_registries::{
     install_item_table, install_registries, test_corpus, test_item_table,
@@ -83,9 +83,9 @@ use mcrs_minecraft_vanilla_inventory::{
 use mcrs_voxel::{BlockPos, BlockStateId, LocalPos, SectionPos};
 use sector0_medical::{BodyZone, LifeState, PlayerMedicalState};
 use sector0_protocol::messages::{
-    BLAST_SOURCE_GRENADE_BLAST, ClientMessage, EXT_FLAG_EW_JAMMER_MOUNTED, EwJammerRadioSyncMsg,
-    GrenadeEventMsg, SeatActionKind, SeatActionMsg, ServerMessage, ThrowGrenadeMsg,
-    UavEquipmentActionMsg, VehicleStateMsg,
+    BLAST_SOURCE_GRENADE_BLAST, ClientMessage, EXT_FLAG_EW_JAMMER_MOUNTED, EwJammerMountActionMsg,
+    EwJammerRadioSyncMsg, GrenadeEventMsg, SeatActionKind, SeatActionMsg, ServerMessage,
+    ThrowGrenadeMsg, UavEquipmentActionMsg, VehicleStateMsg,
 };
 use sector0_protocol::{decode_server, encode_client};
 use sector0_radio::PlacementMode;
@@ -97,8 +97,9 @@ use sector0_server::equipment_items::{
     ITEM_ID_HEDP_DROP_MUN, ITEM_ID_LANCET_3_CATAPULT, ITEM_ID_M67_FRAG_GRENADE, ITEM_ID_MAVIC_3T,
     ITEM_ID_MAVIC_RC, ITEM_ID_OG7V_WARHEAD, ITEM_ID_PG7VL_WARHEAD, ITEM_ID_RQ20_PUMA,
     ITEM_ID_SHAHED_LAUNCHER_RAIL, ITEM_ID_TACTICAL_RADIO, ITEM_ID_UAV_BATTERY, ITEM_ID_UAV_TABLET,
-    ITEM_ID_VOG_17_DROP, OFFHAND_SLOT, consume_equipment_item, give_equipment_item_with_count,
-    place_equipment_in_slot, player_count_item_anywhere, player_has_item_anywhere,
+    ITEM_ID_VOG_17_DROP, OFFHAND_SLOT, build_equipment_stack_for_table_with_count,
+    consume_equipment_item, give_equipment_item_with_count, place_equipment_in_slot,
+    player_count_item_anywhere, player_has_item_anywhere,
 };
 use sector0_server::ew_jammer_plugin::ActiveThrownEwJammers;
 use sector0_server::grenade_plugin::{
@@ -666,6 +667,47 @@ impl TestServer {
             )
             .expect("player_count_item_anywhere runs")
     }
+
+    fn force_creative_slot(&mut self, player: Entity, item_id: Option<&str>, slot: u16) {
+        let item_owned = item_id.map(str::to_owned);
+        let prev_mode = self
+            .dim_world()
+            .get::<PlayerGameMode>(player)
+            .map(|gm| gm.0)
+            .unwrap_or(GameMode::Survival);
+        self.dim_world()
+            .get_mut::<PlayerGameMode>(player)
+            .unwrap()
+            .0 = GameMode::Creative;
+        let world = self.dim_world();
+        world
+            .run_system_once(
+                move |mut commands: bevy_ecs::prelude::Commands,
+                      table: Option<bevy_ecs::prelude::Res<ItemTable>>| {
+                    let slot_ref = SlotRef {
+                        holder: player,
+                        index: slot,
+                    };
+                    match item_owned.as_deref() {
+                        Some(id) => {
+                            let table = table.expect("ItemTable present");
+                            let stack = build_equipment_stack_for_table_with_count(id, 1, &table);
+                            commands.entity(player).creative_set(slot_ref, Some(stack));
+                        }
+                        None => {
+                            commands.entity(player).creative_set(slot_ref, None);
+                        }
+                    }
+                },
+            )
+            .expect("creative_set runs");
+        self.ticks_all(1);
+        self.dim_world()
+            .get_mut::<PlayerGameMode>(player)
+            .unwrap()
+            .0 = prev_mode;
+        self.ticks_all(1);
+    }
 }
 
 fn decode_sector0_packets(packets: &[OutboundPlayerPacket]) -> Vec<ServerMessage> {
@@ -785,6 +827,129 @@ fn equipment_items_all_ids_counts_consumption_head_slot_and_s0_uav_give() {
         server.count_item_anywhere(player, ITEM_ID_FIBER_SPOOL_MODULE),
         2
     );
+}
+
+#[test]
+fn armor_slot_filtering_only_counts_fpv_goggles_in_head_slot_39() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_anchor, session) = server.join_player_facing(
+        OPERATOR_UUID,
+        "Operator",
+        DVec3::new(0.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
+    let player = server.player_entity(session);
+
+    // 1) fpv_goggles in HEAD_ARMOR_SLOT (39) -> detected (true, count == 1).
+    assert!(server.place_in_slot(player, ITEM_ID_FPV_GOGGLES, HEAD_ARMOR_SLOT as u16));
+    assert!(server.has_item_anywhere(player, ITEM_ID_FPV_GOGGLES));
+    assert_eq!(server.count_item_anywhere(player, ITEM_ID_FPV_GOGGLES), 1);
+    server.force_creative_slot(player, None, HEAD_ARMOR_SLOT as u16);
+
+    // 2) fpv_goggles in wrong armor slot (feet slot 36) -> ignored (false, count == 0, unconsumable).
+    server.force_creative_slot(player, Some(ITEM_ID_FPV_GOGGLES), 36);
+    assert!(
+        server
+            .dim_world()
+            .get::<Slots>(player)
+            .unwrap()
+            .get(36)
+            .is_some(),
+        "test precondition: slot 36 populated"
+    );
+    assert!(
+        !server.has_item_anywhere(player, ITEM_ID_FPV_GOGGLES),
+        "fpv_goggles in feet armor slot 36 must return false"
+    );
+    assert_eq!(server.count_item_anywhere(player, ITEM_ID_FPV_GOGGLES), 0);
+    assert!(!server.consume_item(player, ITEM_ID_FPV_GOGGLES, 1, None));
+    server.force_creative_slot(player, None, 36);
+
+    // 3) non-goggle item (uav_tablet) in HEAD_ARMOR_SLOT (39) -> ignored (false, count == 0, unconsumable).
+    server.force_creative_slot(player, Some(ITEM_ID_UAV_TABLET), HEAD_ARMOR_SLOT as u16);
+    assert!(
+        server
+            .dim_world()
+            .get::<Slots>(player)
+            .unwrap()
+            .get(HEAD_ARMOR_SLOT)
+            .is_some(),
+        "test precondition: slot 39 populated with uav_tablet"
+    );
+    assert!(
+        !server.has_item_anywhere(player, ITEM_ID_UAV_TABLET),
+        "non-goggle uav_tablet in helmet slot 39 must return false"
+    );
+    assert_eq!(server.count_item_anywhere(player, ITEM_ID_UAV_TABLET), 0);
+    assert!(!server.consume_item(player, ITEM_ID_UAV_TABLET, 1, None));
+}
+
+#[test]
+fn same_tick_split_stack_grenade_throws_consume_both_slots_and_reject_third() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_anchor, session) = server.join_player_facing(
+        OPERATOR_UUID,
+        "Operator",
+        DVec3::new(0.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
+    let player = server.player_entity(session);
+
+    // Split stack: 1 M67 in hotbar slot 1 + 1 M67 in hotbar slot 2.
+    assert!(server.place_in_slot(player, ITEM_ID_M67_FRAG_GRENADE, 1));
+    assert!(server.place_in_slot(player, ITEM_ID_M67_FRAG_GRENADE, 2));
+    server.select_slot(player, 1);
+    assert_eq!(
+        server.count_item_anywhere(player, ITEM_ID_M67_FRAG_GRENADE),
+        2
+    );
+
+    let eye = DVec3::new(0.0, ground_y + 1.62, 12.0);
+    // Queue 3 full StartPinPull -> ThrowHigh sequences inside a single tick.
+    for dir_x in [-0.25_f32, 0.25, 0.0] {
+        server.send_sector0(
+            session,
+            &ClientMessage::ThrowGrenade(ThrowGrenadeMsg {
+                grenade_id: ITEM_ID_M67_FRAG_GRENADE.into(),
+                action: GRENADE_ACTION_START_PIN_PULL,
+                eye_pos: eye.to_array(),
+                throw_dir: [dir_x, 0.1, -1.0],
+            }),
+        );
+        server.send_sector0(
+            session,
+            &ClientMessage::ThrowGrenade(ThrowGrenadeMsg {
+                grenade_id: ITEM_ID_M67_FRAG_GRENADE.into(),
+                action: GRENADE_ACTION_THROW_HIGH,
+                eye_pos: eye.to_array(),
+                throw_dir: [dir_x, 0.1, -1.0],
+            }),
+        );
+    }
+
+    let pkts = server.ticks_all(1);
+    let spawn_count = grenade_events(&pkts)
+        .into_iter()
+        .filter(|e| e.event_kind == GRENADE_EVENT_SPAWN_THROWN)
+        .count();
+    assert_eq!(
+        spawn_count, 2,
+        "only 2 grenades existed across slots 1 and 2; 3rd same-tick throw must be rejected"
+    );
+    assert_eq!(server.dim_world().resource::<ActiveGrenades>().0.len(), 2);
+    assert_eq!(
+        server.count_item_anywhere(player, ITEM_ID_M67_FRAG_GRENADE),
+        0,
+        "BOTH split-stack slots 1 and 2 must be consumed in the same tick"
+    );
+    let world = server.dim_world();
+    let slots = world.get::<Slots>(player).unwrap();
+    assert!(slots.get(1).is_none(), "slot 1 must be vacated");
+    assert!(slots.get(2).is_none(), "slot 2 must be vacated");
 }
 
 #[test]
@@ -1485,6 +1650,13 @@ fn thrown_ew_jammer_sticks_magnetically_to_abrams_and_deploys_on_ground() {
         }),
     );
     let pkts_launch = server.ticks_all(1);
+    let sync_launch_first = latest_ew_sync(&pkts_launch).expect(
+        "throwing the only carried jammer must broadcast empty EwJammerRadioSync immediately",
+    );
+    assert!(
+        sync_launch_first.jammers.is_empty(),
+        "launched jammer must clear Carried entry on launch tick while in flight"
+    );
     assert_eq!(
         server.count_item_anywhere(player, ITEM_ID_EW_JAMMER_DOME),
         0,
@@ -1553,7 +1725,8 @@ fn thrown_ew_jammer_sticks_magnetically_to_abrams_and_deploys_on_ground() {
         "thrown magnetically mounted jammer must track rotated Abrams turret bone"
     );
 
-    // 2) ThrowEwJammer onto open ground (far from Abrams) -> GroundDeployed (55.0 m)
+    // 2) Toggle Carried EW jammer active first, then ThrowEwJammer onto open ground ->
+    // carried entry disappears immediately on launch tick sync, then deploys GroundDeployed (55.0 m).
     {
         let world = server.dim_world();
         world.get_mut::<Transform>(player).unwrap().translation = DVec3::new(15.0, ground_y, 12.0);
@@ -1562,6 +1735,26 @@ fn thrown_ew_jammer_sticks_magnetically_to_abrams_and_deploys_on_ground() {
     server.select_slot(player, 1);
 
     let eye_ground = DVec3::new(15.0, ground_y + 1.62, 12.0);
+    server.send_sector0(
+        session,
+        &ClientMessage::EwJammerMountAction(EwJammerMountActionMsg {
+            action: 3, // ToggleCarried
+            target_jammer_id: 0,
+            vehicle_id: 0,
+            eye_pos: eye_ground.to_array(),
+            look_dir: [0.0, 0.0, 1.0],
+        }),
+    );
+    let pkts_carried = server.ticks_all(1);
+    let sync_carried = latest_ew_sync(&pkts_carried).expect("carried EW sync emitted");
+    assert!(
+        sync_carried
+            .jammers
+            .iter()
+            .any(|j| j.placement_mode == PlacementMode::Carried as u8 && j.active),
+        "carried dome should be active before throwing"
+    );
+
     server.send_sector0(
         session,
         &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
@@ -1575,7 +1768,17 @@ fn thrown_ew_jammer_sticks_magnetically_to_abrams_and_deploys_on_ground() {
             fiber_spool: false,
         }),
     );
-    let pkts_ground = server.ticks_all(30);
+    let pkts_launch_ground = server.ticks_all(1);
+    let sync_launch_ground = latest_ew_sync(&pkts_launch_ground)
+        .expect("throwing active carried dome must immediately broadcast EwJammerRadioSync");
+    assert!(
+        !sync_launch_ground
+            .jammers
+            .iter()
+            .any(|j| j.placement_mode == PlacementMode::Carried as u8),
+        "carried dome must be removed on launch tick sync while projectile is in flight"
+    );
+    let pkts_ground = server.ticks_all(29);
     assert!(
         server
             .dim_world()

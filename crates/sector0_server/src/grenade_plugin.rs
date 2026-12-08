@@ -33,8 +33,9 @@ use crate::add_dimension_scoped_plugin;
 use crate::ballistics_plugin::{CustomFragmentBurst, PendingFragmentBursts};
 use crate::destruct_plugin::{ExplosionRequest, TickBrokenBlocks, raycast_voxels};
 use crate::equipment_items::{
-    ITEM_ID_F1_FRAG_GRENADE, ITEM_ID_M67_FRAG_GRENADE, OFFHAND_SLOT, consume_equipment_item,
-    player_count_item_anywhere, stack_equipment_id_from_custom_data,
+    ITEM_ID_F1_FRAG_GRENADE, ITEM_ID_M67_FRAG_GRENADE, OFFHAND_SLOT,
+    consume_equipment_item_with_overlay, player_count_item_with_overlay,
+    stack_equipment_id_from_custom_data,
 };
 use crate::intel_plugin::TEAM_FRIENDLY;
 use crate::medical_plugin::PlayerMedical;
@@ -346,17 +347,11 @@ fn consume_one_grenade_in_tick(
     selected: Option<&Selected>,
     custom_data: &Query<&CustomData>,
     counts: &Query<&Count>,
-    tick_counts: &mut HashMap<(Entity, &'static str), u32>,
+    stack_remaining: &mut HashMap<Entity, u8>,
     commands: &mut bevy_ecs::prelude::Commands,
 ) -> bool {
-    let available = *tick_counts
-        .entry((player, grenade_id))
-        .or_insert_with(|| player_count_item_anywhere(slots, custom_data, counts, grenade_id));
-    if available == 0 {
-        return false;
-    }
     let pref = preferred_slot_for_grenade(slots, selected, custom_data, grenade_id);
-    if !consume_equipment_item(
+    consume_equipment_item_with_overlay(
         player,
         grenade_id,
         1,
@@ -364,12 +359,9 @@ fn consume_one_grenade_in_tick(
         slots,
         custom_data,
         counts,
+        stack_remaining,
         commands,
-    ) {
-        return false;
-    }
-    tick_counts.insert((player, grenade_id), available - 1);
-    true
+    )
 }
 
 fn process_grenade_packets(
@@ -381,7 +373,7 @@ fn process_grenade_packets(
     mut commands: bevy_ecs::prelude::Commands,
 ) {
     let sessions: Vec<PlayerSession> = players.iter().map(|(_, o, _, _, _, _, _)| o.0).collect();
-    let mut tick_counts: HashMap<(Entity, &'static str), u32> = HashMap::new();
+    let mut stack_remaining: HashMap<Entity, u8> = HashMap::new();
 
     for pkt in reader.read() {
         let ClientMessage::ThrowGrenade(msg) = &pkt.message else {
@@ -395,7 +387,7 @@ fn process_grenade_packets(
             &mut active,
             &players,
             &mut ctx,
-            &mut tick_counts,
+            &mut stack_remaining,
             &mut commands,
         );
     }
@@ -410,7 +402,7 @@ fn handle_throw_grenade_packet(
     active: &mut ActiveGrenades,
     players: &GrenadePlayerQuery<'_, '_>,
     ctx: &mut GrenadePacketContext<'_, '_>,
-    tick_counts: &mut HashMap<(Entity, &'static str), u32>,
+    stack_remaining: &mut HashMap<Entity, u8>,
     commands: &mut bevy_ecs::prelude::Commands,
 ) {
     let Some(canonical) = canonical_grenade_id(&msg.grenade_id) else {
@@ -467,9 +459,13 @@ fn handle_throw_grenade_packet(
             if hands.0.contains_key(&player) {
                 return;
             }
-            let available = *tick_counts.entry((player, canonical)).or_insert_with(|| {
-                player_count_item_anywhere(slots, &ctx.custom_data, &ctx.counts, canonical)
-            });
+            let available = player_count_item_with_overlay(
+                slots,
+                &ctx.custom_data,
+                &ctx.counts,
+                canonical,
+                stack_remaining,
+            );
             if available == 0 {
                 return;
             }
@@ -533,7 +529,7 @@ fn handle_throw_grenade_packet(
                 selected,
                 &ctx.custom_data,
                 &ctx.counts,
-                tick_counts,
+                stack_remaining,
                 commands,
             ) {
                 hands.0.remove(&player);
@@ -577,7 +573,7 @@ fn handle_throw_grenade_packet(
                         selected,
                         &ctx.custom_data,
                         &ctx.counts,
-                        tick_counts,
+                        stack_remaining,
                         commands,
                     ) {
                         hands.0.remove(&player);
