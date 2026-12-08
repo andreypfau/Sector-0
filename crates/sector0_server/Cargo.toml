@@ -24,6 +24,7 @@ sector0_ballistics.workspace = true
 sector0_medical.workspace = true
 sector0_destruct.workspace = true
 sector0_radio.workspace = true
+sector0_weapons.workspace = true
 mcrs_command.workspace = true
 mcrs_minecraft_server.workspace = true
 mcrs_minecraft_engine_item.workspace = true

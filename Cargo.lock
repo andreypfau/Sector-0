@@ -5878,6 +5878,7 @@ dependencies = [
  "sector0_protocol",
  "sector0_radio",
  "sector0_vehicle_physics",
+ "sector0_weapons",
  "serde_json",
  "symphonia",
  "tokio",
@@ -5890,6 +5891,19 @@ version = "0.1.0"
 dependencies = [
  "glam 0.30.10",
  "sector0_data",
+]
+
+[[package]]
+name = "sector0_weapons"
+version = "0.1.0"
+dependencies = [
+ "glam 0.30.10",
+ "sector0_ballistics",
+ "sector0_data",
+ "sector0_medical",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

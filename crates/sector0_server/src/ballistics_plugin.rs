@@ -925,7 +925,7 @@ pub(crate) fn detach_vehicle_turret(
     );
 }
 
-fn ray_segment_capsule_hit(
+pub(crate) fn ray_segment_capsule_hit(
     origin: glam::DVec3,
     dir: glam::DVec3,
     seg_len: f64,
@@ -985,7 +985,7 @@ struct CachedVehiclePose {
     bones: BoneWorldTransforms,
 }
 
-fn splitmix64(state: &mut u64) -> u64 {
+pub(crate) fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut z = *state;
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -993,7 +993,7 @@ fn splitmix64(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
-fn next_unit_f32(state: &mut u64) -> f32 {
+pub(crate) fn next_unit_f32(state: &mut u64) -> f32 {
     let bits = (splitmix64(state) >> 40) as u32;
     bits as f32 / ((1_u32 << 24) as f32)
 }
@@ -1013,7 +1013,7 @@ fn normal_to_mc_face(n: glam::Vec3) -> u8 {
     }
 }
 
-fn segment_hits_vehicle_sphere(
+pub(crate) fn segment_hits_vehicle_sphere(
     p0: glam::DVec3,
     seg_dir: glam::DVec3,
     seg_len: f64,
@@ -1225,7 +1225,7 @@ fn spawn_smoke_shell_cloud(
     );
 }
 
-fn is_unloaded_ground_column(view: Option<&DimensionView<'_>>, x: i32, z: i32) -> bool {
+pub(crate) fn is_unloaded_ground_column(view: Option<&DimensionView<'_>>, x: i32, z: i32) -> bool {
     let Some(dim_view) = view else {
         return true;
     };
@@ -1234,7 +1234,7 @@ fn is_unloaded_ground_column(view: Option<&DimensionView<'_>>, x: i32, z: i32) -
         .is_err()
 }
 
-fn unloaded_ground_hit(
+pub(crate) fn unloaded_ground_hit(
     prev_pos: glam::DVec3,
     pos: glam::DVec3,
     seg_len: f64,

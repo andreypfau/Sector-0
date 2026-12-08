@@ -1,0 +1,4599 @@
+use std::collections::HashSet;
+use std::path::Path;
+
+use bevy_app::{App, FixedUpdate, Plugin};
+use bevy_ecs::component::Component;
+use bevy_ecs::entity::Entity;
+use bevy_ecs::message::{MessageReader, MessageWriter};
+use bevy_ecs::prelude::{
+    Commands, DetectChangesMut, IntoScheduleConfigs, Query, Res, ResMut, Resource, Single, With,
+    Without,
+};
+use bevy_ecs::system::SystemParam;
+use bevy_math::DVec3 as BevyDVec3;
+use glam::{DVec3, Vec3};
+use mcrs_minecraft_block::definition::Blocks;
+use mcrs_minecraft_engine_item::{RequestSource, Selected, Slots};
+use mcrs_minecraft_engine_player::{
+    PoseSystems, TeleportState, player_network_id, process_movement,
+};
+use mcrs_minecraft_engine_shared::OutboundPlayerPacket;
+use mcrs_minecraft_engine_world::block_update::BlockSetRequest;
+use mcrs_minecraft_engine_world::entity::physics::Transform;
+use mcrs_minecraft_engine_world::entity::player::Player;
+use mcrs_minecraft_engine_world::session::{Owner, PlayerSession};
+use mcrs_minecraft_engine_world::tick::TickSet;
+use mcrs_minecraft_engine_world::world::dimension::Dimension;
+use mcrs_minecraft_engine_world::world::storage::view::{DimensionView, WorldView};
+use mcrs_minecraft_game_mode::PlayerGameMode;
+use mcrs_minecraft_item_component::CustomData;
+use mcrs_minecraft_item_table::ItemTable;
+use mcrs_minecraft_pose::Pose;
+use mcrs_minecraft_simulation::BlockUpdateFlags;
+use mcrs_minecraft_vanilla_inventory::VanillaInventoryRequests;
+use mcrs_minecraft_volume::BlockVolume;
+use mcrs_voxel::{BlockPos, BlockStateId};
+use sector0_ballistics::{BoneWorldTransforms, trace_armor_layers, trace_deco_cubes};
+use sector0_data::armor::ModuleKind;
+use sector0_data::vehicle::VehicleSpec;
+use sector0_medical::armor_hook::{ArmorLoadout, BallisticHitInput, resolve_armored_hit};
+use sector0_medical::{BodyZone, DamageCause, LifeState};
+use sector0_protocol::messages::{
+    ClientMessage, MagPackActionMsg, MagPackSessionSyncMsg, NpcPosture, PlayerStanceRequestMsg,
+    PlayerStanceSyncMsg, PlayerWeaponVisualSyncMsg, ServerMessage, WeaponActionRequestMsg,
+    WeaponAttachSwapRequestMsg, WeaponBulletBounceMsg, WeaponBulletImpactMsg, WeaponFireRequestMsg,
+    WeaponHitFeedbackMsg, WeaponObstructionSyncMsg, WeaponShotBroadcastMsg, WeaponStateSyncMsg,
+};
+use sector0_weapons::{
+    ActiveMagPackSession, AmmoDef, AttachSlotKind, BulletFlightState, FireReject, MAX_MAG_CAPACITY,
+    MaterialImpactOutcome, PackReject, PlayerStance, StanceControllerState,
+    StanceTransitionOutcome, TacticalMode, VoxelMaterialClass, WeaponCatalog, WeaponInstanceState,
+    compute_rear_wall_pushback_xz, cool_barrel_heat, is_muzzle_shot_blocked,
+    is_obstruction_fire_blocked, resolve_anatomical_hit_for_stance, resolve_voxel_impact,
+    to_medical_hit_input,
+};
+
+use crate::add_dimension_scoped_plugin;
+use crate::ballistics_plugin::{
+    is_unloaded_ground_column, next_unit_f32, ray_segment_capsule_hit, segment_hits_vehicle_sphere,
+    splitmix64, unloaded_ground_hit,
+};
+use crate::destruct_plugin::{SectorRestoreJournalRes, TickBrokenBlocks};
+use crate::equipment_items::{EquipmentRequestSource, replace_slot_stack};
+use crate::medical_plugin::{
+    PlayerMedical, PlayerMedicalDamageEvent, PlayerPostureState, is_invulnerable_gamemode,
+};
+use crate::net_bridge::{Sector0ClientPacket, broadcast_sector0, send_sector0_to_player};
+use crate::npc_plugin::{RagdollNpc, angle_of_xz};
+use crate::vehicle_plugin::{Vehicle, VehicleCatalog, VehicleOccupant, compute_vehicle_bones};
+use crate::weapon_items::{
+    ITEM_ID_AK12_2023, ITEM_ID_M4A1_BLOCK2, ITEM_ID_MUZZLE_AK12_BRAKE,
+    ITEM_ID_MUZZLE_AK12_SUPPRESSOR, ITEM_ID_MUZZLE_M4_SF3P, ITEM_ID_MUZZLE_SOCOM556_RC2,
+    build_ammo_box_stack, build_attachment_stack, build_magazine_stack, build_weapon_stack,
+    next_item_nonce, read_item_nonce, read_slot_ammo_box, read_slot_attachment, read_slot_magazine,
+    read_slot_weapon,
+};
+
+const EMBEDDED_WEAPONS_CATALOG: &str = include_str!("../../../assets/weapons/weapons_catalog.json");
+
+const FIXED_TICK_DT_S: f32 = 0.05;
+const FIXED_TICK_DT_MS: u64 = 50;
+const MAIN_INVENTORY_SLOTS: u16 = 36;
+const HOTBAR_SLOTS: usize = 9;
+const MAX_MUZZLE_EYE_DIST_M: f64 = 2.2;
+const SHOT_BROADCAST_RANGE_M: f64 = 450.0;
+const IMPACT_BROADCAST_RANGE_M: f64 = 96.0;
+const STANCE_BROADCAST_RANGE_M: f64 = 96.0;
+const VISUAL_BROADCAST_RANGE_M: f64 = 96.0;
+const BULLET_MAX_AGE_S: f32 = 4.5;
+const MAX_BULLET_SUBSTEPS_PER_TICK: usize = 4;
+const TANK_HEAVY_ARMOR_MIN_RHA_MM: f32 = 12.0;
+const ENCLOSURE_PROBE_DIST_M: f64 = 8.0;
+const TACTICAL_FLAG_NVG_BIT: u8 = 1 << 3;
+
+// Wire reject reasons for `WeaponStateSync (0x30)`.
+pub const REJECT_NONE: u8 = 0;
+pub const REJECT_RATE_LIMITED: u8 = 1;
+pub const REJECT_EMPTY_CHAMBER: u8 = 2;
+pub const REJECT_WALL_OBSTRUCTED: u8 = 3;
+pub const REJECT_DIVE_OR_CRAWL_LOCKOUT: u8 = 4;
+pub const REJECT_RELOADING: u8 = 5;
+pub const REJECT_INVALID_WEAPON: u8 = 6;
+pub const REJECT_INCOMPATIBLE_ATTACH: u8 = 7;
+pub const REJECT_INVENTORY_FULL: u8 = 8;
+pub const REJECT_INVALID_SLOT: u8 = 9;
+pub const REJECT_NO_COMPATIBLE_MAG: u8 = 10;
+
+// Wire reload states for `WeaponStateSync (0x30)`.
+pub const RELOAD_STATE_IDLE: u8 = 0;
+pub const RELOAD_STATE_TACTICAL: u8 = 1;
+pub const RELOAD_STATE_DRY: u8 = 2;
+
+// Wire action opcodes for `WeaponActionRequest (0x31)`.
+pub const ACTION_RELOAD_START: u8 = 0;
+pub const ACTION_RELOAD_CANCEL: u8 = 1;
+pub const ACTION_CYCLE_FIRE_MODE: u8 = 2;
+pub const ACTION_TOGGLE_TACTICAL: u8 = 3;
+pub const ACTION_CYCLE_TACTICAL_MODE: u8 = 4;
+pub const ACTION_MAG_CHECK: u8 = 5;
+pub const ACTION_TOGGLE_CUSTOMIZE_MODE: u8 = 6;
+
+// Wire mag-pack opcodes for `MagPackAction (0x33)`.
+pub const MAG_PACK_OPEN: u8 = 0;
+pub const MAG_PACK_CLOSE: u8 = 1;
+pub const MAG_PACK_SWITCH_BOX: u8 = 2;
+pub const MAG_PACK_LOAD_ONE: u8 = 3;
+pub const MAG_PACK_UNLOAD_ONE: u8 = 4;
+
+// Wire reject reasons for `MagPackSessionSync (0x34)`.
+pub const PACK_REJECT_NONE: u8 = 0;
+pub const PACK_REJECT_SESSION_CLOSED: u8 = 1;
+pub const PACK_REJECT_TOO_FAST: u8 = 2;
+pub const PACK_REJECT_SLOT_TAMPERED: u8 = 3;
+pub const PACK_REJECT_INCOMPATIBLE_CALIBER: u8 = 4;
+pub const PACK_REJECT_MAG_FULL: u8 = 5;
+pub const PACK_REJECT_BOX_EMPTY: u8 = 6;
+pub const PACK_REJECT_MAG_EMPTY: u8 = 7;
+pub const PACK_REJECT_BOX_FULL: u8 = 8;
+pub const PACK_REJECT_AMMO_MISMATCH: u8 = 9;
+pub const PACK_REJECT_INVALID_SLOT: u8 = 10;
+
+/// Server-wide firearms catalog loaded from `assets/weapons/weapons_catalog.json` (with embedded fallback).
+#[derive(Resource, Debug, Clone)]
+pub struct WeaponServerRegistry {
+    catalog: WeaponCatalog,
+}
+
+impl Default for WeaponServerRegistry {
+    fn default() -> Self {
+        Self::load_default()
+    }
+}
+
+impl WeaponServerRegistry {
+    pub fn load_default() -> Self {
+        for candidate in [
+            "assets/weapons/weapons_catalog.json",
+            "../assets/weapons/weapons_catalog.json",
+            "../../assets/weapons/weapons_catalog.json",
+        ] {
+            let path = Path::new(candidate);
+            if let Ok(raw) = std::fs::read_to_string(path)
+                && let Ok(catalog) = WeaponCatalog::load_from_json(&raw)
+            {
+                return Self { catalog };
+            }
+        }
+        match WeaponCatalog::load_from_json(EMBEDDED_WEAPONS_CATALOG) {
+            Ok(catalog) => Self { catalog },
+            Err(err) => {
+                bevy_log::error!(%err, "failed to load embedded weapons_catalog.json");
+                Self {
+                    catalog: WeaponCatalog {
+                        schema_version: 1,
+                        units_per_meter: 32.0,
+                        weapons: Vec::new(),
+                        ammo: Vec::new(),
+                        attachments: Vec::new(),
+                        ammo_boxes: Vec::new(),
+                        material_ballistics: Vec::new(),
+                    },
+                }
+            }
+        }
+    }
+
+    pub fn catalog(&self) -> &WeaponCatalog {
+        &self.catalog
+    }
+}
+
+/// Monotonic 20 Hz simulation clock & PRNG state for firearms timing and ricochet rolls.
+#[derive(Resource, Debug, Clone)]
+pub struct WeaponSimClock {
+    pub now_ms: u64,
+    pub tick: u32,
+    pub rng_state: u64,
+}
+
+impl Default for WeaponSimClock {
+    fn default() -> Self {
+        Self {
+            now_ms: 1_000,
+            tick: 0,
+            rng_state: 0x5EED_C0DE_5450_5560,
+        }
+    }
+}
+
+/// Pending timed reload bound to exact `(weapon_slot, weapon_nonce)` and `(mag_slot, mag_nonce)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PendingReload {
+    pub weapon_slot: u8,
+    pub weapon_nonce: u64,
+    pub mag_slot: u8,
+    pub mag_nonce: u64,
+    pub dry: bool,
+    pub remaining_s: f32,
+}
+
+/// Per-player server-authoritative weapon runtime state.
+#[derive(Component, Debug, Clone, Default)]
+pub struct PlayerWeaponRuntime {
+    pub active_weapon_nonce: u64,
+    pub heat_01: f32,
+    pub last_shot_ms: u64,
+    pub reload: Option<PendingReload>,
+    pub mag_pack: Option<ActiveMagPackSession>,
+    pub last_obstruction_q: u8,
+    pub last_ads_01_q: u8,
+    pub last_tactical_flags: u8,
+    pub last_held_weapon_id: String,
+    pub last_visual_broadcast_tick: u32,
+}
+
+/// Per-player server-authoritative tactical posture (`Standing`, `Crouching`, `Prone`) state.
+#[derive(Component, Debug, Clone, Default)]
+pub struct PlayerStanceServerState {
+    pub controller: StanceControllerState,
+    pub prev_pos: Option<BevyDVec3>,
+    pub last_broadcast_stance: PlayerStance,
+    pub last_broadcast_crawling: bool,
+}
+
+/// Per-player wearable armor plates evaluated via `sector0_medical::armor_hook::resolve_armored_hit`.
+#[derive(Component, Debug, Clone, Default)]
+pub struct PlayerArmorLoadout(pub ArmorLoadout);
+
+/// Live small-arms bullet entity stepped continuously at 20 Hz.
+#[derive(Component, Debug, Clone)]
+pub struct ActiveSmallArmsBullet {
+    pub shooter: Entity,
+    pub shooter_session: PlayerSession,
+    pub shooter_net_id: u32,
+    pub state: BulletFlightState,
+    pub seed: u64,
+    pub age_s: f32,
+    pub max_age_s: f32,
+    pub last_penetrated_voxel: Option<[i32; 3]>,
+}
+
+#[derive(Clone, Default)]
+pub struct Sector0WeaponPlugin;
+
+impl Plugin for Sector0WeaponPlugin {
+    fn build(&self, app: &mut App) {
+        add_dimension_scoped_plugin(app, self.clone(), |sub_app| {
+            let _ = sub_app.try_register_required_components::<Player, PlayerWeaponRuntime>();
+            let _ = sub_app.try_register_required_components::<Player, PlayerStanceServerState>();
+            let _ = sub_app.try_register_required_components::<Player, PlayerArmorLoadout>();
+            sub_app.insert_resource(WeaponServerRegistry::load_default());
+            sub_app.init_resource::<WeaponSimClock>();
+            sub_app.add_systems(
+                FixedUpdate,
+                step_prone_movement_and_pushback
+                    .in_set(TickSet::ClientInput)
+                    .after(process_movement),
+            );
+            sub_app.add_systems(
+                FixedUpdate,
+                (
+                    process_weapon_client_packets,
+                    tick_weapon_runtimes,
+                    step_small_arms_bullets,
+                )
+                    .chain()
+                    .in_set(TickSet::Simulate)
+                    .after(crate::vehicle_plugin::step_vehicles)
+                    .before(crate::destruct_plugin::process_explosions),
+            );
+            sub_app.add_systems(
+                FixedUpdate,
+                apply_weapon_stance_pose
+                    .after(PoseSystems::Select)
+                    .before(PoseSystems::Publish),
+            );
+        });
+    }
+}
+
+/// Converts Minecraft player yaw degrees (`0° = +Z`, `180° = -Z`) to Sector-0 yaw radians (`0 = -Z`).
+#[inline]
+pub fn s0_yaw_from_mc_yaw_deg(mc_yaw_deg: f32) -> f32 {
+    if !mc_yaw_deg.is_finite() {
+        return 0.0;
+    }
+    std::f32::consts::PI - mc_yaw_deg.to_radians()
+}
+
+/// Quantizes `[0.0, 1.0]` into `0..=255`.
+#[inline]
+fn quantize_01(v: f32) -> u8 {
+    if !v.is_finite() {
+        return 0;
+    }
+    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// Maps Minecraft block identifier path to Spec §4.2 `VoxelMaterialClass` and thin-block chord scale.
+pub fn classify_block_name_ballistics(
+    bare_name: &str,
+    has_collision: bool,
+) -> Option<(VoxelMaterialClass, f32)> {
+    let name = bare_name.rsplit_once(':').map_or(bare_name, |(_, p)| p);
+    if matches!(name, "" | "air" | "void_air" | "cave_air" | "lava") {
+        return None;
+    }
+    if name == "water" {
+        return Some((VoxelMaterialClass::Water, 1.0));
+    }
+    if name.contains("leaves")
+        || name.contains("tall_grass")
+        || name.contains("short_grass")
+        || name == "grass"
+        || name.contains("fern")
+        || name.contains("bush")
+        || name.contains("vine")
+        || name.contains("azalea")
+        || name.contains("sapling")
+        || name == "cobweb"
+    {
+        return Some((VoxelMaterialClass::Foliage, 0.45));
+    }
+    if name.contains("glass") {
+        let thickness = if name.contains("pane") { 0.12 } else { 1.0 };
+        return Some((VoxelMaterialClass::Glass, thickness));
+    }
+    if !has_collision {
+        return None;
+    }
+    if name.contains("iron_bars")
+        || name.contains("iron_door")
+        || name.contains("iron_trapdoor")
+        || name.contains("chain")
+    {
+        return Some((VoxelMaterialClass::MetalArmor, 0.15));
+    }
+    if name.contains("iron_block")
+        || name.contains("raw_iron")
+        || name.contains("gold_block")
+        || name.contains("copper_block")
+        || name.contains("cut_copper")
+        || name.contains("netherite_block")
+        || name.contains("anvil")
+        || name.contains("cauldron")
+        || name.contains("hopper")
+        || name.contains("heavy_weighted")
+        || name.contains("light_weighted")
+        || name.contains("blast_furnace")
+        || name.contains("lodestone")
+        || name == "bell"
+    {
+        return Some((VoxelMaterialClass::MetalArmor, 1.0));
+    }
+    if name.contains("plank")
+        || name.contains("log")
+        || name.contains("wood")
+        || name.contains("stem")
+        || name.contains("hyphae")
+        || name.contains("fence")
+        || name.contains("door")
+        || name.contains("trapdoor")
+        || name.contains("bookshelf")
+        || name.contains("barrel")
+        || name.contains("chest")
+        || name.contains("crafting_table")
+        || name.contains("composter")
+        || name.contains("lectern")
+        || name.contains("loom")
+        || name.contains("note_block")
+        || name.contains("jukebox")
+        || name.contains("beehive")
+        || name.contains("bee_nest")
+        || name.contains("bamboo_block")
+    {
+        let thin = name.contains("fence")
+            || name.contains("door")
+            || name.contains("trapdoor")
+            || name.contains("slab");
+        return Some((VoxelMaterialClass::Wood, if thin { 0.25 } else { 1.0 }));
+    }
+    if matches!(
+        name,
+        "dirt"
+            | "grass_block"
+            | "coarse_dirt"
+            | "rooted_dirt"
+            | "podzol"
+            | "mycelium"
+            | "mud"
+            | "sand"
+            | "red_sand"
+            | "gravel"
+            | "clay"
+            | "snow"
+            | "snow_block"
+            | "soul_sand"
+            | "soul_soil"
+            | "farmland"
+            | "dirt_path"
+            | "hay_block"
+            | "moss_block"
+    ) || name.contains("wool")
+    {
+        return Some((VoxelMaterialClass::DirtSand, 1.0));
+    }
+    if (name.contains("brick") && !name.contains("stone_brick"))
+        || name.contains("terracotta")
+        || name.contains("concrete_powder")
+        || name.contains("sandstone")
+        || name.contains("calcite")
+        || name.contains("tuff")
+    {
+        return Some((VoxelMaterialClass::BrickPlaster, 1.0));
+    }
+    Some((VoxelMaterialClass::StoneConcrete, 1.0))
+}
+
+/// Abstract voxel sampler shared between live `DimensionView` world queries and deterministic tests.
+pub trait SmallArmsVoxelQuery {
+    /// Returns ballistic material class & thickness scale (`0.0..=1.0`) for a voxel if bullets interact with it.
+    fn sample_ballistic(&self, pos: [i32; 3]) -> Option<(VoxelMaterialClass, f32)>;
+
+    /// Returns `true` if `pos` is a solid physical collider (blocking player standing/legs/muzzle).
+    fn is_solid_collider(&self, pos: [i32; 3]) -> bool {
+        self.sample_ballistic(pos).is_some_and(|(mat, _)| {
+            !matches!(mat, VoxelMaterialClass::Water | VoxelMaterialClass::Foliage)
+        })
+    }
+}
+
+pub struct McrsSmallArmsVoxelQuery<'a> {
+    pub view: &'a DimensionView<'a>,
+    pub blocks: &'a Blocks,
+    pub tick_broken: Option<&'a HashSet<[i32; 3]>>,
+}
+
+impl SmallArmsVoxelQuery for McrsSmallArmsVoxelQuery<'_> {
+    fn sample_ballistic(&self, pos: [i32; 3]) -> Option<(VoxelMaterialClass, f32)> {
+        if self
+            .tick_broken
+            .is_some_and(|set| !set.is_empty() && set.contains(&pos))
+        {
+            return None;
+        }
+        let state_id = self
+            .view
+            .block(BlockPos::new(pos[0], pos[1], pos[2]))
+            .ok()?;
+        if state_id == BlockStateId::AIR {
+            return None;
+        }
+        let state = self.blocks.0.state(state_id);
+        let has_collision = !self.blocks.0.shape(state.collision_shape).is_empty();
+        let name = self
+            .blocks
+            .0
+            .owner(state_id)
+            .map_or("stone", |entry| entry.identifier.path());
+        classify_block_name_ballistics(name, has_collision)
+    }
+
+    fn is_solid_collider(&self, pos: [i32; 3]) -> bool {
+        if self
+            .tick_broken
+            .is_some_and(|set| !set.is_empty() && set.contains(&pos))
+        {
+            return false;
+        }
+        let Ok(state_id) = self.view.block(BlockPos::new(pos[0], pos[1], pos[2])) else {
+            return false;
+        };
+        if state_id == BlockStateId::AIR {
+            return false;
+        }
+        let state = self.blocks.0.state(state_id);
+        !self.blocks.0.shape(state.collision_shape).is_empty()
+    }
+}
+
+/// Voxel hit produced by small-arms 3D Amanatides-Woo DDA.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SmallArmsVoxelHit {
+    pub dist: f64,
+    pub pos: DVec3,
+    pub voxel: [i32; 3],
+    pub normal: Vec3,
+    pub material: VoxelMaterialClass,
+    pub thickness_scale: f32,
+}
+
+/// Exact 3D DDA raycast for small-arms bullets (or solid-only obstruction checks).
+pub fn raycast_small_arms_voxels(
+    query: &dyn SmallArmsVoxelQuery,
+    origin: DVec3,
+    dir: DVec3,
+    max_dist: f64,
+    solid_only: bool,
+    ignore_voxel: Option<[i32; 3]>,
+) -> Option<SmallArmsVoxelHit> {
+    if !origin.is_finite() || !dir.is_finite() || !max_dist.is_finite() || max_dist <= 0.0 {
+        return None;
+    }
+    let dir_len_sq = dir.length_squared();
+    if dir_len_sq <= 1e-12 {
+        return None;
+    }
+    let d = dir / dir_len_sq.sqrt();
+
+    let mut vx = origin.x.floor() as i32;
+    let mut vy = origin.y.floor() as i32;
+    let mut vz = origin.z.floor() as i32;
+
+    let sample_at = |x: i32, y: i32, z: i32| -> Option<(VoxelMaterialClass, f32)> {
+        let p = [x, y, z];
+        if ignore_voxel == Some(p) {
+            return None;
+        }
+        if solid_only {
+            query
+                .is_solid_collider(p)
+                .then_some((VoxelMaterialClass::StoneConcrete, 1.0))
+        } else {
+            query.sample_ballistic(p)
+        }
+    };
+
+    if let Some((material, thickness_scale)) = sample_at(vx, vy, vz) {
+        return Some(SmallArmsVoxelHit {
+            dist: 0.0,
+            pos: origin,
+            voxel: [vx, vy, vz],
+            normal: (-d).as_vec3().normalize_or_zero(),
+            material,
+            thickness_scale,
+        });
+    }
+
+    let axis_setup = |o: f64, comp: f64, v: i32| -> (i32, f64, f64) {
+        if comp.abs() < 1e-12 {
+            (0, f64::INFINITY, f64::INFINITY)
+        } else if comp > 0.0 {
+            let next_boundary = f64::from(v) + 1.0;
+            (1, (next_boundary - o) / comp, 1.0 / comp)
+        } else {
+            let next_boundary = f64::from(v);
+            (-1, (next_boundary - o) / comp, -1.0 / comp)
+        }
+    };
+
+    let (sx, mut t_max_x, t_dx) = axis_setup(origin.x, d.x, vx);
+    let (sy, mut t_max_y, t_dy) = axis_setup(origin.y, d.y, vy);
+    let (sz, mut t_max_z, t_dz) = axis_setup(origin.z, d.z, vz);
+
+    let max_iters = ((max_dist * 3.0) as usize).saturating_add(64).min(8_192);
+    for _ in 0..max_iters {
+        let (t, nx, ny, nz) = if t_max_x <= t_max_y && t_max_x <= t_max_z {
+            let t = t_max_x;
+            vx = vx.saturating_add(sx);
+            t_max_x += t_dx;
+            (t, -sx as f32, 0.0, 0.0)
+        } else if t_max_y <= t_max_z {
+            let t = t_max_y;
+            vy = vy.saturating_add(sy);
+            t_max_y += t_dy;
+            (t, 0.0, -sy as f32, 0.0)
+        } else {
+            let t = t_max_z;
+            vz = vz.saturating_add(sz);
+            t_max_z += t_dz;
+            (t, 0.0, 0.0, -sz as f32)
+        };
+        if t > max_dist {
+            break;
+        }
+        if let Some((material, thickness_scale)) = sample_at(vx, vy, vz) {
+            let hit_dist = t.max(0.0);
+            return Some(SmallArmsVoxelHit {
+                dist: hit_dist,
+                pos: origin + d * hit_dist,
+                voxel: [vx, vy, vz],
+                normal: Vec3::new(nx, ny, nz),
+                material,
+                thickness_scale,
+            });
+        }
+    }
+    None
+}
+
+/// Computes exact ray chord distance through voxel `[vx, vy, vz]` starting from `entry` along unit `dir`.
+pub fn compute_voxel_chord_m(
+    voxel: [i32; 3],
+    entry: DVec3,
+    dir: DVec3,
+    thickness_scale: f32,
+) -> f32 {
+    let mut t_exit = f64::INFINITY;
+    for axis in 0..3 {
+        let d = dir[axis];
+        if d.abs() < 1e-12 {
+            continue;
+        }
+        let plane = if d > 0.0 {
+            f64::from(voxel[axis]) + 1.0
+        } else {
+            f64::from(voxel[axis])
+        };
+        let t = (plane - entry[axis]) / d;
+        if t > 1e-6 && t < t_exit {
+            t_exit = t;
+        }
+    }
+    let scale = if thickness_scale.is_finite() {
+        thickness_scale.clamp(0.05, 1.0)
+    } else {
+        1.0
+    };
+    let raw = if t_exit.is_finite() {
+        t_exit as f32
+    } else {
+        0.5
+    };
+    (raw * scale).clamp(0.05, 1.74)
+}
+
+/// Checks whether the `eye_pos -> muzzle_world` segment is blocked by any solid wall or out of bounds.
+pub fn validate_muzzle_not_wall_clipped(
+    query: Option<&dyn SmallArmsVoxelQuery>,
+    eye_pos: DVec3,
+    muzzle_world: DVec3,
+) -> bool {
+    if !eye_pos.is_finite() || !muzzle_world.is_finite() {
+        return false;
+    }
+    let delta = muzzle_world - eye_pos;
+    let dist = delta.length();
+    if !dist.is_finite() || dist > MAX_MUZZLE_EYE_DIST_M {
+        return false;
+    }
+    let Some(q) = query else {
+        return true;
+    };
+    let muzzle_voxel = [
+        muzzle_world.x.floor() as i32,
+        muzzle_world.y.floor() as i32,
+        muzzle_world.z.floor() as i32,
+    ];
+    if q.is_solid_collider(muzzle_voxel) {
+        return !is_muzzle_shot_blocked(Some(0.99));
+    }
+    if dist <= 1e-5 {
+        return true;
+    }
+    let dir = delta / dist;
+    let hit_t = raycast_small_arms_voxels(q, eye_pos, dir, dist, true, None)
+        .map(|hit| (hit.dist / dist) as f32);
+    !is_muzzle_shot_blocked(hit_t)
+}
+
+/// 6-ray acoustic enclosure probe around `muzzle_world` (`0..=255`).
+pub fn compute_enclosure_q(query: Option<&dyn SmallArmsVoxelQuery>, muzzle_world: DVec3) -> u8 {
+    let Some(q) = query else {
+        return 0;
+    };
+    if !muzzle_world.is_finite() {
+        return 0;
+    }
+    let diag_up = DVec3::new(0.5, 1.0, 0.5).normalize();
+    let dirs = [
+        DVec3::Y,
+        DVec3::X,
+        DVec3::NEG_X,
+        DVec3::Z,
+        DVec3::NEG_Z,
+        diag_up,
+    ];
+    let mut hits = 0u32;
+    for dir in dirs {
+        if raycast_small_arms_voxels(q, muzzle_world, dir, ENCLOSURE_PROBE_DIST_M, true, None)
+            .is_some()
+        {
+            hits += 1;
+        }
+    }
+    quantize_01(hits as f32 / dirs.len() as f32)
+}
+
+/// Measures vertical headroom above `foot_pos` across a player's `0.6 × 0.6 m` footprint.
+pub fn measure_ceiling_clearance_m(query: &dyn SmallArmsVoxelQuery, foot_pos: DVec3) -> f32 {
+    if !foot_pos.is_finite() {
+        return 0.0;
+    }
+    let offsets = [
+        (0.0, 0.0),
+        (0.24, 0.24),
+        (-0.24, 0.24),
+        (0.24, -0.24),
+        (-0.24, -0.24),
+    ];
+    let base_y = foot_pos.y;
+    let start_by = (base_y + 0.05).floor() as i32;
+    let max_by = (base_y + 2.5).ceil() as i32;
+    let mut min_clearance = 2.5_f32;
+
+    for (ox, oz) in offsets {
+        let bx = (foot_pos.x + ox).floor() as i32;
+        let bz = (foot_pos.z + oz).floor() as i32;
+        for by in start_by..=max_by {
+            if query.is_solid_collider([bx, by, bz]) {
+                let block_bottom = f64::from(by);
+                let clearance = (block_bottom - base_y).max(0.0) as f32;
+                min_clearance = min_clearance.min(clearance);
+                break;
+            }
+        }
+    }
+    min_clearance
+}
+
+/// Measures horizontal clearance directly behind a prone player (`-forward_xz` up to `0.95 m`).
+pub fn measure_rear_wall_clearance_m(
+    query: &dyn SmallArmsVoxelQuery,
+    foot_pos: DVec3,
+    s0_yaw_rad: f32,
+) -> f32 {
+    if !foot_pos.is_finite() || !s0_yaw_rad.is_finite() {
+        return sector0_weapons::PRONE_REAR_BODY_LEN_M;
+    }
+    let (sin_y, cos_y) = f64::from(s0_yaw_rad).sin_cos();
+    // Forward is (-sin_y, 0, -cos_y); rear leg direction is (+sin_y, 0, +cos_y).
+    let rear_dir = DVec3::new(sin_y, 0.0, cos_y);
+    let probe_origin = DVec3::new(foot_pos.x, foot_pos.y + 0.25, foot_pos.z);
+    let max_d = f64::from(sector0_weapons::PRONE_REAR_BODY_LEN_M);
+    raycast_small_arms_voxels(query, probe_origin, rear_dir, max_d, true, None)
+        .map_or(sector0_weapons::PRONE_REAR_BODY_LEN_M, |h| h.dist as f32)
+}
+
+/// Ray-segment intersection against a yaw-aligned horizontal prone player OBB
+/// (`local_x ∈ [-0.36, +0.36]`, `local_y ∈ [0.0, 0.56]`, `local_fwd ∈ [-0.95, +0.75]`).
+pub fn ray_segment_prone_obb_hit(
+    origin: DVec3,
+    dir: DVec3,
+    seg_len: f64,
+    foot_pos: DVec3,
+    s0_yaw_rad: f32,
+) -> Option<f64> {
+    if !origin.is_finite()
+        || !dir.is_finite()
+        || !seg_len.is_finite()
+        || seg_len <= 0.0
+        || !foot_pos.is_finite()
+        || !s0_yaw_rad.is_finite()
+    {
+        return None;
+    }
+    let (sin_y, cos_y) = f64::from(s0_yaw_rad).sin_cos();
+    let rel = origin - foot_pos;
+    let o_local = [
+        rel.x * cos_y - rel.z * sin_y,
+        rel.y,
+        -rel.x * sin_y - rel.z * cos_y,
+    ];
+    let d_local = [
+        dir.x * cos_y - dir.z * sin_y,
+        dir.y,
+        -dir.x * sin_y - dir.z * cos_y,
+    ];
+    let b_min = [-0.36_f64, 0.0_f64, -0.95_f64];
+    let b_max = [0.36_f64, 0.56_f64, 0.75_f64];
+
+    let mut tmin = 0.0_f64;
+    let mut tmax = seg_len;
+    for axis in 0..3 {
+        let d = d_local[axis];
+        let o = o_local[axis];
+        if d.abs() < 1e-12 {
+            if o < b_min[axis] || o > b_max[axis] {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d;
+            let mut t1 = (b_min[axis] - o) * inv;
+            let mut t2 = (b_max[axis] - o) * inv;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return None;
+            }
+        }
+    }
+    Some(tmin)
+}
+
+/// Evaluates small-arms hit against a player's wearable `ArmorLoadout`, mutating plate durability
+/// and returning `(effective_damage, effective_cause, effective_caliber_mm, penetrated_armor)`.
+pub fn evaluate_player_armor_for_event(
+    armor: &mut ArmorLoadout,
+    hit: BallisticHitInput,
+) -> (f32, DamageCause, f32, bool) {
+    let plate = if hit.zone == BodyZone::Head {
+        armor.helmet.as_mut().filter(|p| p.covers(hit.zone))
+    } else {
+        match hit.surface_side {
+            0 => armor
+                .front_plate
+                .as_mut()
+                .filter(|p| p.covers(hit.zone) && p.durability > 0.0)
+                .or_else(|| {
+                    armor
+                        .soft_aramid
+                        .as_mut()
+                        .filter(|p| p.covers(hit.zone) && p.durability > 0.0)
+                }),
+            1 => armor
+                .back_plate
+                .as_mut()
+                .filter(|p| p.covers(hit.zone) && p.durability > 0.0)
+                .or_else(|| {
+                    armor
+                        .soft_aramid
+                        .as_mut()
+                        .filter(|p| p.covers(hit.zone) && p.durability > 0.0)
+                }),
+            _ => armor
+                .soft_aramid
+                .as_mut()
+                .filter(|p| p.covers(hit.zone) && p.durability > 0.0),
+        }
+    };
+
+    if let Some(plate) = plate {
+        let stop_threshold = plate.effective_stop_threshold();
+        let pen = if hit.pen_power.is_finite() {
+            hit.pen_power.max(0.0)
+        } else {
+            0.0
+        };
+        let armor_dmg = if hit.armor_damage.is_finite() {
+            hit.armor_damage.max(0.0)
+        } else {
+            0.0
+        };
+        plate.durability = (plate.durability - armor_dmg).max(0.0);
+        if pen < stop_threshold {
+            let blunt = (hit.flesh_damage * plate.blunt_throughput.clamp(0.05, 0.35)).max(0.0);
+            return (blunt, DamageCause::BluntImpact, 0.0, false);
+        }
+        let atten = (1.0 - 0.15 * (stop_threshold / pen.max(1.0))).clamp(0.70, 1.0);
+        return (hit.flesh_damage * atten, hit.cause, hit.caliber_mm, true);
+    }
+
+    (hit.flesh_damage, hit.cause, hit.caliber_mm, false)
+}
+
+/// Outcome of resolving a small-arms bullet hit on a vehicle (`deco`, `heavy armor`, or `soft skin`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum SmallArmsVehicleOutcome {
+    DecoDestroyed {
+        bit: u8,
+        pos: DVec3,
+        normal: Vec3,
+    },
+    ArmorRicochet {
+        pos: DVec3,
+        normal: Vec3,
+        new_vel: DVec3,
+        bounce_index: u8,
+    },
+    ArmorStopped {
+        pos: DVec3,
+        normal: Vec3,
+        damaged_module: Option<String>,
+    },
+}
+
+/// Resolves a small-arms (`5.45 / 5.56`) bullet interaction against a vehicle's deco cubes, armor
+/// plates, and exposed fragile modules (`Optics`, `WheelTire`). Heavy armor (`>= 12 mm RHA`)
+/// NEVER takes hull/internal damage and triggers ricochets at grazing angles (`<= 28°`).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_small_arms_vehicle_hit(
+    spec: &VehicleSpec,
+    deco_cubes: Option<&[sector0_data::geo::DestructibleDecoCube]>,
+    vehicle: &mut Vehicle,
+    bones: &BoneWorldTransforms,
+    bullet: &mut BulletFlightState,
+    ammo: &AmmoDef,
+    seg_origin: DVec3,
+    seg_dir: DVec3,
+    seg_len: f64,
+    rng_u01: f32,
+    rng_cone_xy: [f32; 2],
+) -> Option<SmallArmsVehicleOutcome> {
+    let deco_hit = deco_cubes.and_then(|cubes| {
+        trace_deco_cubes(
+            cubes,
+            vehicle.destroyed_deco_mask,
+            bones,
+            seg_origin,
+            seg_dir,
+            seg_len as f32,
+        )
+        .into_iter()
+        .next()
+    });
+
+    let plate_hits = trace_armor_layers(spec, bones, seg_origin, seg_dir);
+    let first_plate = plate_hits
+        .into_iter()
+        .find(|p| f64::from(p.t_enter) <= seg_len);
+
+    // Deco cube struck before armor plate: snap deco piece and stop bullet.
+    if let Some(dc) = deco_hit
+        && first_plate.is_none_or(|p| dc.t_enter < p.t_enter)
+    {
+        vehicle.destroyed_deco_mask |= 1_u64 << dc.bit;
+        bullet.proj.alive = false;
+        bullet.proj.vel = DVec3::ZERO;
+        return Some(SmallArmsVehicleOutcome::DecoDestroyed {
+            bit: dc.bit,
+            pos: dc.entry_world,
+            normal: dc.normal_world,
+        });
+    }
+
+    let plate_hit = first_plate?;
+    let plate = spec.armor_plates.get(plate_hit.plate_index)?;
+    let eff_rha_mm = (plate.thickness_mm * plate.ke_mult.max(0.1)).max(0.0);
+
+    // Heavy armor (>= 12 mm RHA): zero hull or internal module damage; bounce at grazing angle!
+    if eff_rha_mm >= TANK_HEAVY_ARMOR_MIN_RHA_MM {
+        let outcome = resolve_voxel_impact(
+            bullet,
+            ammo,
+            VoxelMaterialClass::MetalArmor,
+            plate_hit.normal_world.as_dvec3(),
+            1.0,
+            rng_u01,
+            rng_cone_xy,
+        );
+        return match outcome {
+            MaterialImpactOutcome::Ricochet { new_vel, .. } => {
+                Some(SmallArmsVehicleOutcome::ArmorRicochet {
+                    pos: plate_hit.entry_world,
+                    normal: plate_hit.normal_world,
+                    new_vel,
+                    bounce_index: bullet.bounces_used,
+                })
+            }
+            MaterialImpactOutcome::Stopped | MaterialImpactOutcome::Penetrated { .. } => {
+                bullet.proj.alive = false;
+                bullet.proj.vel = DVec3::ZERO;
+                Some(SmallArmsVehicleOutcome::ArmorStopped {
+                    pos: plate_hit.entry_world,
+                    normal: plate_hit.normal_world,
+                    damaged_module: None,
+                })
+            }
+        };
+    }
+
+    // Soft/thin vehicle skin (< 12 mm RHA, e.g. truck cab/tires/exposed optics): apply light module wear.
+    let mut damaged_module = None;
+    for (idx, mdef) in spec.modules.iter().enumerate() {
+        if !matches!(mdef.kind, ModuleKind::Optics | ModuleKind::WheelTire) {
+            continue;
+        }
+        let Some(bone_mat) = bones.get(&mdef.parent_bone) else {
+            continue;
+        };
+        let center_world = bone_mat
+            .transform_point3(Vec3::from_array(mdef.center))
+            .as_dvec3();
+        let approx_r = f64::from(
+            (mdef.half_extents[0]
+                .max(mdef.half_extents[1])
+                .max(mdef.half_extents[2])
+                / spec.units_per_meter.max(1.0))
+            .max(0.25),
+        );
+        if (center_world - plate_hit.entry_world).length() <= approx_r + 0.55
+            && let Some(mstate) = vehicle.damage.modules.get_mut(idx)
+            && !mstate.destroyed
+        {
+            let dmg = if mdef.kind == ModuleKind::Optics {
+                6.0
+            } else {
+                10.0
+            };
+            mstate.hp = (mstate.hp - dmg).max(0.0);
+            if mstate.hp <= 0.0 {
+                mstate.destroyed = true;
+            }
+            damaged_module = Some(mstate.id.clone());
+            break;
+        }
+    }
+
+    bullet.proj.alive = false;
+    bullet.proj.vel = DVec3::ZERO;
+    Some(SmallArmsVehicleOutcome::ArmorStopped {
+        pos: plate_hit.entry_world,
+        normal: plate_hit.normal_world,
+        damaged_module,
+    })
+}
+
+fn weapon_kind_wire(weapon_id: &str) -> u8 {
+    match weapon_id {
+        ITEM_ID_AK12_2023 => 0,
+        ITEM_ID_M4A1_BLOCK2 => 1,
+        _ => 0,
+    }
+}
+
+fn muzzle_kind_wire(muzzle_id: Option<&str>) -> u8 {
+    match muzzle_id {
+        None | Some("") => 0,
+        Some(ITEM_ID_MUZZLE_AK12_BRAKE) => 1,
+        Some(ITEM_ID_MUZZLE_M4_SF3P) => 2,
+        Some(ITEM_ID_MUZZLE_AK12_SUPPRESSOR | ITEM_ID_MUZZLE_SOCOM556_RC2) => 3,
+        _ => 1,
+    }
+}
+
+fn equipped_attachments_wire(state: &WeaponInstanceState) -> [String; 5] {
+    [
+        state.attachments[0].clone().unwrap_or_default(),
+        state.attachments[1].clone().unwrap_or_default(),
+        state.attachments[2].clone().unwrap_or_default(),
+        state.attachments[3].clone().unwrap_or_default(),
+        state.attachments[4].clone().unwrap_or_default(),
+    ]
+}
+
+fn build_weapon_state_sync_msg(
+    state: &WeaponInstanceState,
+    runtime: &PlayerWeaponRuntime,
+    reject_reason: u8,
+) -> WeaponStateSyncMsg {
+    let (mag_id, mag_count, mag_cap) = match &state.mag {
+        Some(mag) => (
+            mag.mag_id.clone(),
+            mag.len().min(MAX_MAG_CAPACITY) as u8,
+            mag.effective_capacity() as u8,
+        ),
+        None => (String::new(), 0, 0),
+    };
+    let (reload_state, reload_remaining_ms) = match runtime.reload {
+        Some(rel) => (
+            if rel.dry {
+                RELOAD_STATE_DRY
+            } else {
+                RELOAD_STATE_TACTICAL
+            },
+            (rel.remaining_s.max(0.0) * 1000.0).round().min(60_000.0) as u16,
+        ),
+        None => (RELOAD_STATE_IDLE, 0),
+    };
+    WeaponStateSyncMsg {
+        weapon_id: state.weapon_id.clone(),
+        chamber_ammo_id: state.chamber_ammo.unwrap_or(0),
+        mag_id,
+        mag_count,
+        mag_cap,
+        fire_mode: state.fire_mode.wire_tag(),
+        tactical_mode: state.tactical_mode.wire_tag(),
+        bolt_locked_open: state.bolt_locked_open,
+        heat_q: quantize_01(runtime.heat_01),
+        reload_state,
+        reload_remaining_ms,
+        equipped_attachments: equipped_attachments_wire(state),
+        reject_reason,
+    }
+}
+
+fn build_empty_weapon_state_sync_msg(reject_reason: u8) -> WeaponStateSyncMsg {
+    WeaponStateSyncMsg {
+        weapon_id: String::new(),
+        chamber_ammo_id: 0,
+        mag_id: String::new(),
+        mag_count: 0,
+        mag_cap: 0,
+        fire_mode: 0,
+        tactical_mode: 0,
+        bolt_locked_open: false,
+        heat_q: 0,
+        reload_state: RELOAD_STATE_IDLE,
+        reload_remaining_ms: 0,
+        equipped_attachments: Default::default(),
+        reject_reason,
+    }
+}
+
+fn build_visual_sync_msg(
+    entity_id: u32,
+    state: Option<&WeaponInstanceState>,
+    runtime: &PlayerWeaponRuntime,
+) -> PlayerWeaponVisualSyncMsg {
+    match state {
+        Some(w) => {
+            let tactical_flags = (w.tactical_mode.wire_tag() & 0x07)
+                | (runtime.last_tactical_flags & TACTICAL_FLAG_NVG_BIT);
+            PlayerWeaponVisualSyncMsg {
+                entity_id,
+                weapon_id: w.weapon_id.clone(),
+                equipped_attachments: equipped_attachments_wire(w),
+                tactical_flags,
+                obstruction_q: runtime.last_obstruction_q,
+                ads_01_q: runtime.last_ads_01_q,
+                heat_q: quantize_01(runtime.heat_01),
+                bolt_locked_open: w.bolt_locked_open,
+            }
+        }
+        None => PlayerWeaponVisualSyncMsg {
+            entity_id,
+            weapon_id: String::new(),
+            equipped_attachments: Default::default(),
+            tactical_flags: runtime.last_tactical_flags & TACTICAL_FLAG_NVG_BIT,
+            obstruction_q: 0,
+            ads_01_q: 0,
+            heat_q: 0,
+            bolt_locked_open: false,
+        },
+    }
+}
+
+fn pack_reject_to_wire(r: PackReject) -> u8 {
+    match r {
+        PackReject::SessionClosed => PACK_REJECT_SESSION_CLOSED,
+        PackReject::TooFast => PACK_REJECT_TOO_FAST,
+        PackReject::SlotTampered => PACK_REJECT_SLOT_TAMPERED,
+        PackReject::IncompatibleCaliber => PACK_REJECT_INCOMPATIBLE_CALIBER,
+        PackReject::MagFull => PACK_REJECT_MAG_FULL,
+        PackReject::BoxEmpty => PACK_REJECT_BOX_EMPTY,
+        PackReject::MagEmpty => PACK_REJECT_MAG_EMPTY,
+        PackReject::BoxFull => PACK_REJECT_BOX_FULL,
+        PackReject::AmmoMismatch => PACK_REJECT_AMMO_MISMATCH,
+        PackReject::InvalidAmmo => PACK_REJECT_INVALID_SLOT,
+    }
+}
+
+fn send_mag_pack_closed(
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    session: PlayerSession,
+    mag_slot: u8,
+    box_slot: u8,
+    reject_reason: u8,
+) {
+    send_sector0_to_player(
+        packets,
+        session,
+        &ServerMessage::MagPackSessionSync(MagPackSessionSyncMsg {
+            active: false,
+            mag_slot,
+            box_slot,
+            mag_id: String::new(),
+            mag_cap: 0,
+            mag_rounds: Vec::new(),
+            box_ammo_id: 0,
+            box_count: 0,
+            box_cap: 0,
+            reject_reason,
+        }),
+    );
+}
+
+fn broadcast_within_range(
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    origin: DVec3,
+    range_m: f64,
+    peers: &[(PlayerSession, DVec3)],
+    msg: &ServerMessage,
+) {
+    let range_sq = range_m * range_m;
+    let recipients = peers
+        .iter()
+        .filter(|(_, pos)| (*pos - origin).length_squared() <= range_sq)
+        .map(|(s, _)| *s);
+    broadcast_sector0(packets, recipients, msg);
+}
+
+#[derive(SystemParam)]
+pub(crate) struct WeaponInventoryParams<'w, 's> {
+    custom_data: Query<'w, 's, &'static CustomData>,
+    table: Option<Res<'w, ItemTable>>,
+    vanilla_requests: Option<Res<'w, VanillaInventoryRequests>>,
+    fallback_source: Option<Res<'w, EquipmentRequestSource>>,
+}
+
+type WeaponPacketPlayerQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Owner,
+        Option<&'static PlayerGameMode>,
+        &'static mut Transform,
+        Option<&'static mut TeleportState>,
+        &'static PlayerMedical,
+        &'static PlayerPostureState,
+        Option<&'static VehicleOccupant>,
+        Option<&'static Slots>,
+        Option<&'static Selected>,
+        &'static mut PlayerWeaponRuntime,
+        &'static mut PlayerStanceServerState,
+    ),
+    With<Player>,
+>;
+
+/// Handles client packets `0x30..0x35` (fire, actions, atomic attach swap, mag-pack, stance, obstruction).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn process_weapon_client_packets(
+    dimension: Option<Single<Entity, With<Dimension>>>,
+    world: WorldView,
+    blocks: Option<Res<Blocks>>,
+    tick_broken: Option<Res<TickBrokenBlocks>>,
+    registry: Res<WeaponServerRegistry>,
+    mut clock: ResMut<WeaponSimClock>,
+    mut inbound: MessageReader<Sector0ClientPacket>,
+    mut players: WeaponPacketPlayerQuery<'_, '_>,
+    inv: WeaponInventoryParams<'_, '_>,
+    mut commands: Commands,
+    mut packets: MessageWriter<OutboundPlayerPacket>,
+) {
+    let catalog = registry.catalog();
+    let view = dimension.as_deref().and_then(|dim| world.get(*dim));
+    let voxel_query = match (view.as_ref(), blocks.as_deref()) {
+        (Some(dim_view), Some(blocks_ref)) => Some(McrsSmallArmsVoxelQuery {
+            view: dim_view,
+            blocks: blocks_ref,
+            tick_broken: tick_broken.as_deref().map(|tb| &tb.0),
+        }),
+        _ => None,
+    };
+    let voxel_ref: Option<&dyn SmallArmsVoxelQuery> =
+        voxel_query.as_ref().map(|q| q as &dyn SmallArmsVoxelQuery);
+
+    let peer_positions: Vec<(PlayerSession, DVec3)> = players
+        .iter()
+        .map(|(_, o, _, tf, _, _, _, _, _, _, _, _)| {
+            (
+                o.0,
+                DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z),
+            )
+        })
+        .collect();
+    let vanilla_present = inv.vanilla_requests.is_some();
+    let fallback_src = inv.fallback_source.as_deref().map(|s| s.0);
+    let now_ms = clock.now_ms;
+
+    for pkt in inbound.read() {
+        let sender_entity = pkt.entity;
+        let sender_session = pkt.session;
+        let sender_net_id = player_network_id(sender_session) as u32;
+
+        match &pkt.message {
+            ClientMessage::WeaponFireRequest(req) => {
+                handle_weapon_fire_request(
+                    sender_entity,
+                    sender_session,
+                    sender_net_id,
+                    *req,
+                    now_ms,
+                    &mut clock.rng_state,
+                    catalog,
+                    voxel_ref,
+                    &mut players,
+                    &inv.custom_data,
+                    inv.table.as_deref(),
+                    vanilla_present,
+                    fallback_src,
+                    &peer_positions,
+                    &mut commands,
+                    &mut packets,
+                );
+            }
+            ClientMessage::WeaponActionRequest(req) => {
+                handle_weapon_action_request(
+                    sender_entity,
+                    sender_session,
+                    sender_net_id,
+                    *req,
+                    catalog,
+                    &mut players,
+                    &inv.custom_data,
+                    inv.table.as_deref(),
+                    vanilla_present,
+                    fallback_src,
+                    &peer_positions,
+                    &mut commands,
+                    &mut packets,
+                );
+            }
+            ClientMessage::WeaponAttachSwapRequest(req) => {
+                handle_weapon_attach_swap_request(
+                    sender_entity,
+                    sender_session,
+                    sender_net_id,
+                    *req,
+                    catalog,
+                    &mut players,
+                    &inv.custom_data,
+                    inv.table.as_deref(),
+                    vanilla_present,
+                    fallback_src,
+                    &peer_positions,
+                    &mut commands,
+                    &mut packets,
+                );
+            }
+            ClientMessage::MagPackAction(req) => {
+                handle_mag_pack_action(
+                    sender_entity,
+                    sender_session,
+                    *req,
+                    now_ms,
+                    catalog,
+                    &mut players,
+                    &inv.custom_data,
+                    inv.table.as_deref(),
+                    vanilla_present,
+                    fallback_src,
+                    &mut commands,
+                    &mut packets,
+                );
+            }
+            ClientMessage::PlayerStanceRequest(req) => {
+                handle_player_stance_request(
+                    sender_entity,
+                    sender_net_id,
+                    *req,
+                    voxel_ref,
+                    &mut players,
+                    &peer_positions,
+                    &mut packets,
+                );
+            }
+            ClientMessage::WeaponObstructionSync(req) => {
+                handle_weapon_obstruction_sync(
+                    sender_entity,
+                    sender_net_id,
+                    *req,
+                    catalog,
+                    &mut players,
+                    &inv.custom_data,
+                    &peer_positions,
+                    &mut packets,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_weapon_fire_request(
+    sender_entity: Entity,
+    sender_session: PlayerSession,
+    sender_net_id: u32,
+    req: WeaponFireRequestMsg,
+    now_ms: u64,
+    rng_state: &mut u64,
+    catalog: &WeaponCatalog,
+    voxel_query: Option<&dyn SmallArmsVoxelQuery>,
+    players: &mut WeaponPacketPlayerQuery<'_, '_>,
+    custom_data: &Query<&CustomData>,
+    table: Option<&ItemTable>,
+    vanilla_present: bool,
+    fallback_src: Option<RequestSource>,
+    peer_positions: &[(PlayerSession, DVec3)],
+    commands: &mut Commands,
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+) {
+    let Ok((_, _, gm, tf, _, med, posture, occ, slots, selected, mut runtime, stance)) =
+        players.get_mut(sender_entity)
+    else {
+        return;
+    };
+
+    if med.0.life_state != LifeState::Alive || posture.is_immobilized() || occ.is_some() {
+        return;
+    }
+
+    let held_slot = selected.map_or(0, |s| s.0);
+    if usize::from(held_slot) >= HOTBAR_SLOTS {
+        return;
+    }
+    let Some(slots) = slots else {
+        return;
+    };
+    let Some((mut weapon, nonce)) =
+        read_slot_weapon(slots, u16::from(held_slot), custom_data, catalog)
+    else {
+        send_sector0_to_player(
+            packets,
+            sender_session,
+            &ServerMessage::WeaponStateSync(build_empty_weapon_state_sync_msg(
+                REJECT_INVALID_WEAPON,
+            )),
+        );
+        return;
+    };
+
+    if runtime.active_weapon_nonce == nonce && nonce != 0 {
+        weapon.heat_01 = runtime.heat_01;
+        weapon.last_shot_ms = runtime.last_shot_ms;
+    } else {
+        runtime.active_weapon_nonce = nonce;
+        runtime.heat_01 = 0.0;
+        runtime.last_shot_ms = 0;
+    }
+
+    if runtime.reload.is_some() {
+        send_sector0_to_player(
+            packets,
+            sender_session,
+            &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                &weapon,
+                &runtime,
+                REJECT_RELOADING,
+            )),
+        );
+        return;
+    }
+
+    if !stance.controller.can_fire() {
+        send_sector0_to_player(
+            packets,
+            sender_session,
+            &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                &weapon,
+                &runtime,
+                REJECT_DIVE_OR_CRAWL_LOCKOUT,
+            )),
+        );
+        return;
+    }
+
+    let obs_01 = f32::from(req.obstruction_q) / 255.0;
+    if is_obstruction_fire_blocked(obs_01) {
+        send_sector0_to_player(
+            packets,
+            sender_session,
+            &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                &weapon,
+                &runtime,
+                REJECT_WALL_OBSTRUCTED,
+            )),
+        );
+        return;
+    }
+
+    let muzzle = DVec3::from_array(req.muzzle_world);
+    let aim = DVec3::new(
+        f64::from(req.aim_dir[0]),
+        f64::from(req.aim_dir[1]),
+        f64::from(req.aim_dir[2]),
+    );
+    if !muzzle.is_finite() || !aim.is_finite() || aim.length_squared() <= 1e-10 {
+        send_sector0_to_player(
+            packets,
+            sender_session,
+            &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                &weapon,
+                &runtime,
+                REJECT_WALL_OBSTRUCTED,
+            )),
+        );
+        return;
+    }
+
+    let eye_pos = DVec3::new(
+        tf.translation.x,
+        tf.translation.y + f64::from(stance.controller.current_eye_height_m()),
+        tf.translation.z,
+    );
+    if !validate_muzzle_not_wall_clipped(voxel_query, eye_pos, muzzle) {
+        send_sector0_to_player(
+            packets,
+            sender_session,
+            &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                &weapon,
+                &runtime,
+                REJECT_WALL_OBSTRUCTED,
+            )),
+        );
+        return;
+    }
+
+    let fired = match weapon.cycle_fire_shot(catalog, now_ms) {
+        Ok(f) => f,
+        Err(err) => {
+            let reason = match err {
+                FireReject::RateLimited => REJECT_RATE_LIMITED,
+                FireReject::EmptyChamber => REJECT_EMPTY_CHAMBER,
+                FireReject::UnknownWeapon => REJECT_INVALID_WEAPON,
+            };
+            send_sector0_to_player(
+                packets,
+                sender_session,
+                &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                    &weapon, &runtime, reason,
+                )),
+            );
+            return;
+        }
+    };
+
+    let Some(ammo_def) = catalog.ammo(fired.ammo_id) else {
+        return;
+    };
+    let stats = weapon.effective_stats(catalog);
+    let persist_nonce = if nonce == 0 { next_item_nonce() } else { nonce };
+    runtime.active_weapon_nonce = persist_nonce;
+    runtime.heat_01 = fired.heat_01;
+    runtime.last_shot_ms = now_ms;
+    runtime.last_held_weapon_id = weapon.weapon_id.clone();
+
+    if let Some(table_ref) = table
+        && let Some(updated_stack) = build_weapon_stack(&weapon, persist_nonce, table_ref)
+    {
+        let _ = replace_slot_stack(
+            sender_entity,
+            u16::from(held_slot),
+            Some((updated_stack, 1)),
+            gm,
+            true,
+            vanilla_present,
+            fallback_src,
+            commands,
+        );
+    }
+
+    let aim_dir = aim.normalize();
+    let bullet_state = BulletFlightState::spawn(muzzle, aim_dir, ammo_def, stats.vel_mult);
+    let vel_f32 = bullet_state.proj.vel.as_vec3().to_array();
+    let bullet_seed = splitmix64(rng_state) ^ u64::from(req.shot_seq);
+    commands.spawn(ActiveSmallArmsBullet {
+        shooter: sender_entity,
+        shooter_session: sender_session,
+        shooter_net_id: sender_net_id,
+        state: bullet_state,
+        seed: bullet_seed,
+        age_s: 0.0,
+        max_age_s: BULLET_MAX_AGE_S,
+        last_penetrated_voxel: None,
+    });
+
+    let enclosure_q = compute_enclosure_q(voxel_query, muzzle);
+    let shot_msg = ServerMessage::WeaponShotBroadcast(WeaponShotBroadcastMsg {
+        shooter_entity_id: sender_net_id,
+        weapon_kind: weapon_kind_wire(&weapon.weapon_id),
+        muzzle_kind: muzzle_kind_wire(weapon.attachment_id(AttachSlotKind::Muzzle)),
+        ammo_id: fired.ammo_id,
+        suppressed: stats.suppressed,
+        muzzle_world: muzzle.to_array(),
+        velocity: vel_f32,
+        enclosure_q,
+    });
+    broadcast_within_range(
+        packets,
+        muzzle,
+        SHOT_BROADCAST_RANGE_M,
+        peer_positions,
+        &shot_msg,
+    );
+
+    send_sector0_to_player(
+        packets,
+        sender_session,
+        &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+            &weapon,
+            &runtime,
+            REJECT_NONE,
+        )),
+    );
+
+    if fired.bolt_locked_open {
+        let vis = ServerMessage::PlayerWeaponVisualSync(build_visual_sync_msg(
+            sender_net_id,
+            Some(&weapon),
+            &runtime,
+        ));
+        broadcast_within_range(
+            packets,
+            eye_pos,
+            VISUAL_BROADCAST_RANGE_M,
+            peer_positions,
+            &vis,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_weapon_action_request(
+    sender_entity: Entity,
+    sender_session: PlayerSession,
+    sender_net_id: u32,
+    req: WeaponActionRequestMsg,
+    catalog: &WeaponCatalog,
+    players: &mut WeaponPacketPlayerQuery<'_, '_>,
+    custom_data: &Query<&CustomData>,
+    table: Option<&ItemTable>,
+    vanilla_present: bool,
+    fallback_src: Option<RequestSource>,
+    peer_positions: &[(PlayerSession, DVec3)],
+    commands: &mut Commands,
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+) {
+    let Ok((_, _, gm, tf, _, med, posture, occ, slots, selected, mut runtime, _)) =
+        players.get_mut(sender_entity)
+    else {
+        return;
+    };
+    if med.0.life_state != LifeState::Alive || posture.is_immobilized() || occ.is_some() {
+        return;
+    }
+    let held_slot = selected.map_or(0, |s| s.0);
+    if usize::from(held_slot) >= HOTBAR_SLOTS {
+        return;
+    }
+    let Some(slots) = slots else {
+        return;
+    };
+    let Some((mut weapon, nonce)) =
+        read_slot_weapon(slots, u16::from(held_slot), custom_data, catalog)
+    else {
+        return;
+    };
+    let Some(weapon_def) = catalog.weapon(&weapon.weapon_id) else {
+        return;
+    };
+    let actor_pos = DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z);
+
+    match req.action {
+        ACTION_RELOAD_START => {
+            if runtime.reload.is_some() {
+                send_sector0_to_player(
+                    packets,
+                    sender_session,
+                    &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                        &weapon,
+                        &runtime,
+                        REJECT_RELOADING,
+                    )),
+                );
+                return;
+            }
+            let mag_iface = weapon_def.slot_interfaces.mag.as_str();
+            let chosen = if req.preferred_mag_slot >= 0 {
+                let s = req.preferred_mag_slot as u16;
+                if s < MAIN_INVENTORY_SLOTS && s != u16::from(held_slot) {
+                    read_slot_magazine(slots, s, custom_data, catalog).and_then(|(m, mn)| {
+                        let att = catalog.attachment(&m.mag_id)?;
+                        (att.slot == AttachSlotKind::Mag
+                            && att.mount_interface == mag_iface
+                            && !m.is_empty())
+                        .then_some((s as u8, mn, att.reload_time_mult))
+                    })
+                } else {
+                    None
+                }
+            } else {
+                let mut best: Option<(usize, u8, u64, f32)> = None;
+                for s in 0..MAIN_INVENTORY_SLOTS {
+                    if s == u16::from(held_slot) {
+                        continue;
+                    }
+                    let Some((m, mn)) = read_slot_magazine(slots, s, custom_data, catalog) else {
+                        continue;
+                    };
+                    let Some(att) = catalog.attachment(&m.mag_id) else {
+                        continue;
+                    };
+                    if att.slot != AttachSlotKind::Mag
+                        || att.mount_interface != mag_iface
+                        || m.is_empty()
+                    {
+                        continue;
+                    }
+                    if best.is_none_or(|(best_len, _, _, _)| m.len() > best_len) {
+                        best = Some((m.len(), s as u8, mn, att.reload_time_mult));
+                    }
+                }
+                best.map(|(_, s, mn, mult)| (s, mn, mult))
+            };
+
+            let Some((mag_slot, mag_nonce, mag_reload_mult)) = chosen else {
+                send_sector0_to_player(
+                    packets,
+                    sender_session,
+                    &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                        &weapon,
+                        &runtime,
+                        REJECT_NO_COMPATIBLE_MAG,
+                    )),
+                );
+                return;
+            };
+            let dry = weapon.chamber_ammo.is_none();
+            let base_s = if dry {
+                weapon_def.reload_dry_s
+            } else {
+                weapon_def.reload_tactical_s
+            };
+            let med_reload_speed = med.0.weapon_mods.reload_speed_mult.clamp(0.35, 2.0);
+            let remaining_s = (base_s * mag_reload_mult / med_reload_speed).clamp(0.4, 8.0);
+            runtime.reload = Some(PendingReload {
+                weapon_slot: held_slot,
+                weapon_nonce: nonce,
+                mag_slot,
+                mag_nonce,
+                dry,
+                remaining_s,
+            });
+            send_sector0_to_player(
+                packets,
+                sender_session,
+                &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                    &weapon,
+                    &runtime,
+                    REJECT_NONE,
+                )),
+            );
+        }
+        ACTION_RELOAD_CANCEL => {
+            runtime.reload = None;
+            send_sector0_to_player(
+                packets,
+                sender_session,
+                &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                    &weapon,
+                    &runtime,
+                    REJECT_NONE,
+                )),
+            );
+        }
+        ACTION_CYCLE_FIRE_MODE => {
+            if weapon_def.fire_modes.len() > 1 {
+                let cur_idx = weapon_def
+                    .fire_modes
+                    .iter()
+                    .position(|&m| m == weapon.fire_mode)
+                    .unwrap_or(0);
+                weapon.fire_mode =
+                    weapon_def.fire_modes[(cur_idx + 1) % weapon_def.fire_modes.len()];
+                if let Some(table_ref) = table
+                    && let Some(stack) = build_weapon_stack(&weapon, nonce, table_ref)
+                {
+                    let _ = replace_slot_stack(
+                        sender_entity,
+                        u16::from(held_slot),
+                        Some((stack, 1)),
+                        gm,
+                        true,
+                        vanilla_present,
+                        fallback_src,
+                        commands,
+                    );
+                }
+            }
+            send_sector0_to_player(
+                packets,
+                sender_session,
+                &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                    &weapon,
+                    &runtime,
+                    REJECT_NONE,
+                )),
+            );
+        }
+        ACTION_TOGGLE_TACTICAL | ACTION_CYCLE_TACTICAL_MODE => {
+            let modes: Vec<TacticalMode> = weapon
+                .attachment_id(AttachSlotKind::TacticalSide)
+                .and_then(|id| catalog.attachment(id))
+                .map(|att| att.tactical_modes.clone())
+                .unwrap_or_default();
+            if !modes.is_empty() {
+                weapon.tactical_mode = if req.action == ACTION_TOGGLE_TACTICAL {
+                    if weapon.tactical_mode.is_active() {
+                        TacticalMode::Off
+                    } else {
+                        modes
+                            .iter()
+                            .copied()
+                            .find(|m| m.is_active())
+                            .unwrap_or(TacticalMode::Off)
+                    }
+                } else {
+                    let cur = modes
+                        .iter()
+                        .position(|&m| m == weapon.tactical_mode)
+                        .unwrap_or(modes.len().saturating_sub(1));
+                    modes[(cur + 1) % modes.len()]
+                };
+                runtime.last_tactical_flags = (weapon.tactical_mode.wire_tag() & 0x07)
+                    | (runtime.last_tactical_flags & TACTICAL_FLAG_NVG_BIT);
+                if let Some(table_ref) = table
+                    && let Some(stack) = build_weapon_stack(&weapon, nonce, table_ref)
+                {
+                    let _ = replace_slot_stack(
+                        sender_entity,
+                        u16::from(held_slot),
+                        Some((stack, 1)),
+                        gm,
+                        true,
+                        vanilla_present,
+                        fallback_src,
+                        commands,
+                    );
+                }
+                let vis = ServerMessage::PlayerWeaponVisualSync(build_visual_sync_msg(
+                    sender_net_id,
+                    Some(&weapon),
+                    &runtime,
+                ));
+                broadcast_within_range(
+                    packets,
+                    actor_pos,
+                    VISUAL_BROADCAST_RANGE_M,
+                    peer_positions,
+                    &vis,
+                );
+            }
+            send_sector0_to_player(
+                packets,
+                sender_session,
+                &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                    &weapon,
+                    &runtime,
+                    REJECT_NONE,
+                )),
+            );
+        }
+        ACTION_MAG_CHECK => {
+            send_sector0_to_player(
+                packets,
+                sender_session,
+                &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                    &weapon,
+                    &runtime,
+                    REJECT_NONE,
+                )),
+            );
+        }
+        ACTION_TOGGLE_CUSTOMIZE_MODE => {
+            runtime.reload = None;
+            send_sector0_to_player(
+                packets,
+                sender_session,
+                &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                    &weapon,
+                    &runtime,
+                    REJECT_NONE,
+                )),
+            );
+        }
+        _ => {}
+    }
+}
+
+/// Atomic attachment/magazine swap or detach (`0x32`). Works in-place even when all 36 slots are full!
+#[allow(clippy::too_many_arguments)]
+fn handle_weapon_attach_swap_request(
+    sender_entity: Entity,
+    sender_session: PlayerSession,
+    sender_net_id: u32,
+    req: WeaponAttachSwapRequestMsg,
+    catalog: &WeaponCatalog,
+    players: &mut WeaponPacketPlayerQuery<'_, '_>,
+    custom_data: &Query<&CustomData>,
+    table: Option<&ItemTable>,
+    vanilla_present: bool,
+    fallback_src: Option<RequestSource>,
+    peer_positions: &[(PlayerSession, DVec3)],
+    commands: &mut Commands,
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+) {
+    let Ok((_, _, gm, tf, _, med, posture, occ, slots, _, mut runtime, _)) =
+        players.get_mut(sender_entity)
+    else {
+        return;
+    };
+    if med.0.life_state != LifeState::Alive || posture.is_immobilized() || occ.is_some() {
+        return;
+    }
+    let Some(table_ref) = table else {
+        return;
+    };
+    let Some(slots) = slots else {
+        return;
+    };
+    let Some(slot_kind) = AttachSlotKind::from_wire_tag(req.slot_kind) else {
+        return;
+    };
+    let weapon_slot = u16::from(req.weapon_slot);
+    if weapon_slot >= MAIN_INVENTORY_SLOTS {
+        return;
+    }
+    let Some((mut weapon, weapon_nonce)) =
+        read_slot_weapon(slots, weapon_slot, custom_data, catalog)
+    else {
+        send_sector0_to_player(
+            packets,
+            sender_session,
+            &ServerMessage::WeaponStateSync(build_empty_weapon_state_sync_msg(
+                REJECT_INVALID_WEAPON,
+            )),
+        );
+        return;
+    };
+
+    // Cancel pending reload on the modified firearm.
+    if runtime
+        .reload
+        .is_some_and(|r| r.weapon_slot == req.weapon_slot)
+    {
+        runtime.reload = None;
+    }
+
+    let actor_pos = DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z);
+
+    if req.target_inv_slot < 0 {
+        // DETACH: requires an empty slot in 0..36.
+        let free_slot = (0..MAIN_INVENTORY_SLOTS)
+            .find(|&idx| idx != weapon_slot && slots.get(usize::from(idx)).is_none());
+        let Some(dest_slot) = free_slot else {
+            send_sector0_to_player(
+                packets,
+                sender_session,
+                &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                    &weapon,
+                    &runtime,
+                    REJECT_INVENTORY_FULL,
+                )),
+            );
+            return;
+        };
+
+        let detached_stack = if slot_kind == AttachSlotKind::Mag {
+            let Some(old_mag) = weapon.mag.take() else {
+                send_sector0_to_player(
+                    packets,
+                    sender_session,
+                    &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                        &weapon,
+                        &runtime,
+                        REJECT_INVALID_SLOT,
+                    )),
+                );
+                return;
+            };
+            weapon.attachments[AttachSlotKind::Mag.index()] = None;
+            build_magazine_stack(&old_mag, next_item_nonce(), table_ref)
+        } else {
+            match weapon.apply_attach_swap(catalog, slot_kind, None) {
+                Ok(Some(old_id)) => build_attachment_stack(&old_id, next_item_nonce(), table_ref),
+                Ok(None) => {
+                    send_sector0_to_player(
+                        packets,
+                        sender_session,
+                        &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                            &weapon,
+                            &runtime,
+                            REJECT_INVALID_SLOT,
+                        )),
+                    );
+                    return;
+                }
+                Err(_) => {
+                    send_sector0_to_player(
+                        packets,
+                        sender_session,
+                        &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                            &weapon,
+                            &runtime,
+                            REJECT_INCOMPATIBLE_ATTACH,
+                        )),
+                    );
+                    return;
+                }
+            }
+        };
+
+        let Some(detached_stack) = detached_stack else {
+            return;
+        };
+        let Some(weapon_stack) = build_weapon_stack(&weapon, weapon_nonce, table_ref) else {
+            return;
+        };
+
+        let ok_w = replace_slot_stack(
+            sender_entity,
+            weapon_slot,
+            Some((weapon_stack, 1)),
+            gm,
+            true,
+            vanilla_present,
+            fallback_src,
+            commands,
+        );
+        let ok_d = replace_slot_stack(
+            sender_entity,
+            dest_slot,
+            Some((detached_stack, 1)),
+            gm,
+            true,
+            vanilla_present,
+            fallback_src,
+            commands,
+        );
+        if !ok_w || !ok_d {
+            return;
+        }
+    } else {
+        // EQUIP / IN-PLACE SWAP: works even when all 36 slots are full!
+        let inv_slot = req.target_inv_slot as u16;
+        if inv_slot >= MAIN_INVENTORY_SLOTS || inv_slot == weapon_slot {
+            send_sector0_to_player(
+                packets,
+                sender_session,
+                &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                    &weapon,
+                    &runtime,
+                    REJECT_INVALID_SLOT,
+                )),
+            );
+            return;
+        }
+
+        // If a mag-pack session locks `inv_slot`, cleanly cancel it before mutating slots.
+        if let Some(sess) = runtime.mag_pack
+            && (u16::from(sess.mag_slot) == inv_slot || u16::from(sess.box_slot) == inv_slot)
+        {
+            runtime.mag_pack = None;
+            send_mag_pack_closed(
+                packets,
+                sender_session,
+                sess.mag_slot,
+                sess.box_slot,
+                PACK_REJECT_SLOT_TAMPERED,
+            );
+        }
+
+        let inv_replacement = if slot_kind == AttachSlotKind::Mag {
+            let Some((new_mag, _)) = read_slot_magazine(slots, inv_slot, custom_data, catalog)
+            else {
+                send_sector0_to_player(
+                    packets,
+                    sender_session,
+                    &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                        &weapon,
+                        &runtime,
+                        REJECT_INCOMPATIBLE_ATTACH,
+                    )),
+                );
+                return;
+            };
+            if weapon
+                .validate_attach_swap(catalog, AttachSlotKind::Mag, Some(&new_mag.mag_id))
+                .is_err()
+            {
+                send_sector0_to_player(
+                    packets,
+                    sender_session,
+                    &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                        &weapon,
+                        &runtime,
+                        REJECT_INCOMPATIBLE_ATTACH,
+                    )),
+                );
+                return;
+            }
+            let new_mag_id = new_mag.mag_id.clone();
+            let old_mag = weapon.mag.replace(new_mag);
+            weapon.attachments[AttachSlotKind::Mag.index()] = Some(new_mag_id);
+            match old_mag {
+                Some(old) => {
+                    let Some(old_stack) = build_magazine_stack(&old, next_item_nonce(), table_ref)
+                    else {
+                        return;
+                    };
+                    Some((old_stack, 1))
+                }
+                None => None,
+            }
+        } else {
+            let Some((new_att_id, _)) = read_slot_attachment(slots, inv_slot, custom_data, catalog)
+            else {
+                send_sector0_to_player(
+                    packets,
+                    sender_session,
+                    &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                        &weapon,
+                        &runtime,
+                        REJECT_INCOMPATIBLE_ATTACH,
+                    )),
+                );
+                return;
+            };
+            let old_att =
+                match weapon.apply_attach_swap(catalog, slot_kind, Some(new_att_id.to_owned())) {
+                    Ok(old) => old,
+                    Err(_) => {
+                        send_sector0_to_player(
+                            packets,
+                            sender_session,
+                            &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                                &weapon,
+                                &runtime,
+                                REJECT_INCOMPATIBLE_ATTACH,
+                            )),
+                        );
+                        return;
+                    }
+                };
+            match old_att {
+                Some(old_id) => {
+                    let Some(old_stack) =
+                        build_attachment_stack(&old_id, next_item_nonce(), table_ref)
+                    else {
+                        return;
+                    };
+                    Some((old_stack, 1))
+                }
+                None => None,
+            }
+        };
+
+        let Some(weapon_stack) = build_weapon_stack(&weapon, weapon_nonce, table_ref) else {
+            return;
+        };
+        let ok_w = replace_slot_stack(
+            sender_entity,
+            weapon_slot,
+            Some((weapon_stack, 1)),
+            gm,
+            true,
+            vanilla_present,
+            fallback_src,
+            commands,
+        );
+        let ok_i = replace_slot_stack(
+            sender_entity,
+            inv_slot,
+            inv_replacement,
+            gm,
+            true,
+            vanilla_present,
+            fallback_src,
+            commands,
+        );
+        if !ok_w || !ok_i {
+            return;
+        }
+    }
+
+    runtime.last_tactical_flags = (weapon.tactical_mode.wire_tag() & 0x07)
+        | (runtime.last_tactical_flags & TACTICAL_FLAG_NVG_BIT);
+    send_sector0_to_player(
+        packets,
+        sender_session,
+        &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+            &weapon,
+            &runtime,
+            REJECT_NONE,
+        )),
+    );
+    let vis = ServerMessage::PlayerWeaponVisualSync(build_visual_sync_msg(
+        sender_net_id,
+        Some(&weapon),
+        &runtime,
+    ));
+    broadcast_within_range(
+        packets,
+        actor_pos,
+        VISUAL_BROADCAST_RANGE_M,
+        peer_positions,
+        &vis,
+    );
+}
+
+/// Zero-dupe server slot-locked magazine packing session handler (`0x33`).
+#[allow(clippy::too_many_arguments)]
+fn handle_mag_pack_action(
+    sender_entity: Entity,
+    sender_session: PlayerSession,
+    req: MagPackActionMsg,
+    now_ms: u64,
+    catalog: &WeaponCatalog,
+    players: &mut WeaponPacketPlayerQuery<'_, '_>,
+    custom_data: &Query<&CustomData>,
+    table: Option<&ItemTable>,
+    vanilla_present: bool,
+    fallback_src: Option<RequestSource>,
+    commands: &mut Commands,
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+) {
+    let Ok((_, _, gm, _, _, med, posture, occ, slots, _, mut runtime, _)) =
+        players.get_mut(sender_entity)
+    else {
+        return;
+    };
+    if med.0.life_state != LifeState::Alive || posture.is_immobilized() || occ.is_some() {
+        if let Some(sess) = runtime.mag_pack.take() {
+            send_mag_pack_closed(
+                packets,
+                sender_session,
+                sess.mag_slot,
+                sess.box_slot,
+                PACK_REJECT_SESSION_CLOSED,
+            );
+        }
+        return;
+    }
+    let Some(slots) = slots else {
+        return;
+    };
+
+    match req.op {
+        MAG_PACK_OPEN => {
+            let mag_slot = u16::from(req.mag_slot);
+            let box_slot = u16::from(req.box_slot);
+            if mag_slot >= MAIN_INVENTORY_SLOTS
+                || box_slot >= MAIN_INVENTORY_SLOTS
+                || mag_slot == box_slot
+            {
+                send_mag_pack_closed(
+                    packets,
+                    sender_session,
+                    req.mag_slot,
+                    req.box_slot,
+                    PACK_REJECT_INVALID_SLOT,
+                );
+                return;
+            }
+            let Some((mag, mag_nonce)) = read_slot_magazine(slots, mag_slot, custom_data, catalog)
+            else {
+                send_mag_pack_closed(
+                    packets,
+                    sender_session,
+                    req.mag_slot,
+                    req.box_slot,
+                    PACK_REJECT_INVALID_SLOT,
+                );
+                return;
+            };
+            let Some((box_item_id, box_stack, box_nonce)) =
+                read_slot_ammo_box(slots, box_slot, custom_data, catalog)
+            else {
+                send_mag_pack_closed(
+                    packets,
+                    sender_session,
+                    req.mag_slot,
+                    req.box_slot,
+                    PACK_REJECT_INVALID_SLOT,
+                );
+                return;
+            };
+            let compatible = if box_stack.ammo_id != 0 {
+                catalog.mag_accepts_ammo(&mag.mag_id, box_stack.ammo_id)
+            } else {
+                catalog.ammo_box(box_item_id).is_some_and(|def| {
+                    def.supported_ammo_ids
+                        .iter()
+                        .any(|&aid| catalog.mag_accepts_ammo(&mag.mag_id, aid))
+                })
+            };
+            if mag_nonce == 0 || box_nonce == 0 || !compatible {
+                send_mag_pack_closed(
+                    packets,
+                    sender_session,
+                    req.mag_slot,
+                    req.box_slot,
+                    PACK_REJECT_INCOMPATIBLE_CALIBER,
+                );
+                return;
+            }
+
+            let session = ActiveMagPackSession::open(
+                req.mag_slot,
+                req.box_slot,
+                mag_nonce,
+                box_nonce,
+                now_ms,
+            );
+            runtime.mag_pack = Some(session);
+            let mag_cap = mag.effective_capacity() as u8;
+            send_sector0_to_player(
+                packets,
+                sender_session,
+                &ServerMessage::MagPackSessionSync(MagPackSessionSyncMsg {
+                    active: true,
+                    mag_slot: req.mag_slot,
+                    box_slot: req.box_slot,
+                    mag_id: mag.mag_id,
+                    mag_cap,
+                    mag_rounds: mag.rounds,
+                    box_ammo_id: box_stack.ammo_id,
+                    box_count: box_stack.count,
+                    box_cap: box_stack.capacity,
+                    reject_reason: PACK_REJECT_NONE,
+                }),
+            );
+        }
+        MAG_PACK_CLOSE => {
+            let (ms, bs) = runtime
+                .mag_pack
+                .take()
+                .map_or((req.mag_slot, req.box_slot), |s| (s.mag_slot, s.box_slot));
+            send_mag_pack_closed(packets, sender_session, ms, bs, PACK_REJECT_NONE);
+        }
+        MAG_PACK_SWITCH_BOX => {
+            let Some(mut sess) = runtime.mag_pack else {
+                send_mag_pack_closed(
+                    packets,
+                    sender_session,
+                    req.mag_slot,
+                    req.box_slot,
+                    PACK_REJECT_SESSION_CLOSED,
+                );
+                return;
+            };
+            let new_box_slot = u16::from(req.box_slot);
+            if new_box_slot >= MAIN_INVENTORY_SLOTS || req.box_slot == sess.mag_slot {
+                send_mag_pack_closed(
+                    packets,
+                    sender_session,
+                    sess.mag_slot,
+                    req.box_slot,
+                    PACK_REJECT_INVALID_SLOT,
+                );
+                return;
+            }
+            let Some((mag, cur_mag_nonce)) =
+                read_slot_magazine(slots, u16::from(sess.mag_slot), custom_data, catalog)
+            else {
+                runtime.mag_pack = None;
+                send_mag_pack_closed(
+                    packets,
+                    sender_session,
+                    sess.mag_slot,
+                    sess.box_slot,
+                    PACK_REJECT_SLOT_TAMPERED,
+                );
+                return;
+            };
+            if cur_mag_nonce != sess.mag_nonce {
+                runtime.mag_pack = None;
+                send_mag_pack_closed(
+                    packets,
+                    sender_session,
+                    sess.mag_slot,
+                    sess.box_slot,
+                    PACK_REJECT_SLOT_TAMPERED,
+                );
+                return;
+            }
+            let Some((box_item_id, box_stack, new_box_nonce)) =
+                read_slot_ammo_box(slots, new_box_slot, custom_data, catalog)
+            else {
+                let mag_cap = mag.effective_capacity() as u8;
+                send_sector0_to_player(
+                    packets,
+                    sender_session,
+                    &ServerMessage::MagPackSessionSync(MagPackSessionSyncMsg {
+                        active: true,
+                        mag_slot: sess.mag_slot,
+                        box_slot: sess.box_slot,
+                        mag_id: mag.mag_id,
+                        mag_cap,
+                        mag_rounds: mag.rounds,
+                        box_ammo_id: 0,
+                        box_count: 0,
+                        box_cap: 0,
+                        reject_reason: PACK_REJECT_INVALID_SLOT,
+                    }),
+                );
+                return;
+            };
+            let compat = if box_stack.ammo_id != 0 {
+                catalog.mag_accepts_ammo(&mag.mag_id, box_stack.ammo_id)
+            } else {
+                catalog.ammo_box(box_item_id).is_some_and(|def| {
+                    def.supported_ammo_ids
+                        .iter()
+                        .any(|&aid| catalog.mag_accepts_ammo(&mag.mag_id, aid))
+                })
+            };
+            if new_box_nonce == 0 || !compat {
+                let mag_cap = mag.effective_capacity() as u8;
+                send_sector0_to_player(
+                    packets,
+                    sender_session,
+                    &ServerMessage::MagPackSessionSync(MagPackSessionSyncMsg {
+                        active: true,
+                        mag_slot: sess.mag_slot,
+                        box_slot: sess.box_slot,
+                        mag_id: mag.mag_id,
+                        mag_cap,
+                        mag_rounds: mag.rounds,
+                        box_ammo_id: box_stack.ammo_id,
+                        box_count: box_stack.count,
+                        box_cap: box_stack.capacity,
+                        reject_reason: PACK_REJECT_INCOMPATIBLE_CALIBER,
+                    }),
+                );
+                return;
+            }
+            sess.box_slot = req.box_slot;
+            sess.box_nonce = new_box_nonce;
+            runtime.mag_pack = Some(sess);
+            let mag_cap = mag.effective_capacity() as u8;
+            send_sector0_to_player(
+                packets,
+                sender_session,
+                &ServerMessage::MagPackSessionSync(MagPackSessionSyncMsg {
+                    active: true,
+                    mag_slot: sess.mag_slot,
+                    box_slot: sess.box_slot,
+                    mag_id: mag.mag_id,
+                    mag_cap,
+                    mag_rounds: mag.rounds,
+                    box_ammo_id: box_stack.ammo_id,
+                    box_count: box_stack.count,
+                    box_cap: box_stack.capacity,
+                    reject_reason: PACK_REJECT_NONE,
+                }),
+            );
+        }
+        MAG_PACK_LOAD_ONE | MAG_PACK_UNLOAD_ONE => {
+            let Some(mut sess) = runtime.mag_pack else {
+                send_mag_pack_closed(
+                    packets,
+                    sender_session,
+                    req.mag_slot,
+                    req.box_slot,
+                    PACK_REJECT_SESSION_CLOSED,
+                );
+                return;
+            };
+            let Some(table_ref) = table else {
+                return;
+            };
+
+            // Re-read LIVE inventory slots & nonces every single step (zero-dupe lock!).
+            let live_mag =
+                read_slot_magazine(slots, u16::from(sess.mag_slot), custom_data, catalog);
+            let live_box =
+                read_slot_ammo_box(slots, u16::from(sess.box_slot), custom_data, catalog);
+            let (Some((mut mag, cur_mag_nonce)), Some((box_item_id, mut box_stack, cur_box_nonce))) =
+                (live_mag, live_box)
+            else {
+                runtime.mag_pack = None;
+                send_mag_pack_closed(
+                    packets,
+                    sender_session,
+                    sess.mag_slot,
+                    sess.box_slot,
+                    PACK_REJECT_SLOT_TAMPERED,
+                );
+                return;
+            };
+
+            let step_res = if req.op == MAG_PACK_LOAD_ONE {
+                sess.try_load_one(
+                    catalog,
+                    now_ms,
+                    cur_mag_nonce,
+                    cur_box_nonce,
+                    &mut mag,
+                    &mut box_stack,
+                )
+            } else {
+                sess.try_unload_one(
+                    catalog,
+                    now_ms,
+                    cur_mag_nonce,
+                    cur_box_nonce,
+                    &mut mag,
+                    &mut box_stack,
+                )
+            };
+
+            match step_res {
+                Ok(_) => {
+                    let Some(new_mag_stack) = build_magazine_stack(&mag, sess.mag_nonce, table_ref)
+                    else {
+                        return;
+                    };
+                    let box_depleted = box_stack.count == 0;
+                    let box_replacement = if box_depleted {
+                        None
+                    } else {
+                        let Some(bs) =
+                            build_ammo_box_stack(box_item_id, box_stack, sess.box_nonce, table_ref)
+                        else {
+                            return;
+                        };
+                        Some((bs, 1))
+                    };
+                    let ok_m = replace_slot_stack(
+                        sender_entity,
+                        u16::from(sess.mag_slot),
+                        Some((new_mag_stack, 1)),
+                        gm,
+                        true,
+                        vanilla_present,
+                        fallback_src,
+                        commands,
+                    );
+                    let ok_b = replace_slot_stack(
+                        sender_entity,
+                        u16::from(sess.box_slot),
+                        box_replacement,
+                        gm,
+                        true,
+                        vanilla_present,
+                        fallback_src,
+                        commands,
+                    );
+                    if !ok_m || !ok_b {
+                        return;
+                    }
+                    let still_active = !box_depleted;
+                    runtime.mag_pack = still_active.then_some(sess);
+                    let mag_cap = mag.effective_capacity() as u8;
+                    send_sector0_to_player(
+                        packets,
+                        sender_session,
+                        &ServerMessage::MagPackSessionSync(MagPackSessionSyncMsg {
+                            active: still_active,
+                            mag_slot: sess.mag_slot,
+                            box_slot: sess.box_slot,
+                            mag_id: mag.mag_id,
+                            mag_cap,
+                            mag_rounds: mag.rounds,
+                            box_ammo_id: box_stack.ammo_id,
+                            box_count: box_stack.count,
+                            box_cap: box_stack.capacity,
+                            reject_reason: PACK_REJECT_NONE,
+                        }),
+                    );
+                }
+                Err(reject) => {
+                    let still_active = sess.is_active();
+                    runtime.mag_pack = still_active.then_some(sess);
+                    let mag_cap = mag.effective_capacity() as u8;
+                    send_sector0_to_player(
+                        packets,
+                        sender_session,
+                        &ServerMessage::MagPackSessionSync(MagPackSessionSyncMsg {
+                            active: still_active,
+                            mag_slot: sess.mag_slot,
+                            box_slot: sess.box_slot,
+                            mag_id: mag.mag_id,
+                            mag_cap,
+                            mag_rounds: mag.rounds,
+                            box_ammo_id: box_stack.ammo_id,
+                            box_count: box_stack.count,
+                            box_cap: box_stack.capacity,
+                            reject_reason: pack_reject_to_wire(reject),
+                        }),
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Validates and applies `0x34 PlayerStanceRequest` (`Standing`, `Crouching`, `Prone`) with
+/// real voxel ceiling clearance (`1.50 / 1.80 m`) and rear-wall `0.95 m` pushback.
+fn handle_player_stance_request(
+    sender_entity: Entity,
+    sender_net_id: u32,
+    req: PlayerStanceRequestMsg,
+    voxel_query: Option<&dyn SmallArmsVoxelQuery>,
+    players: &mut WeaponPacketPlayerQuery<'_, '_>,
+    peer_positions: &[(PlayerSession, DVec3)],
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+) {
+    let Some(target) = PlayerStance::from_wire_tag(req.target_stance) else {
+        return;
+    };
+    let Ok((_, _, _, mut tf, mut tp_state, med, posture, occ, _, _, _, mut stance)) =
+        players.get_mut(sender_entity)
+    else {
+        return;
+    };
+    if med.0.life_state != LifeState::Alive || posture.is_immobilized() || occ.is_some() {
+        return;
+    }
+
+    let foot_pos = DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z);
+    let clearance = voxel_query.map_or(2.5, |q| measure_ceiling_clearance_m(q, foot_pos));
+    let outcome = stance.controller.request_transition(
+        target,
+        req.from_sprint,
+        clearance,
+        med.0.movement_speed_mult,
+    );
+
+    let transition_ms = match outcome {
+        StanceTransitionOutcome::Started { to, duration_s, .. } => {
+            if to == PlayerStance::Prone
+                && let Some(q) = voxel_query
+            {
+                let s0_yaw = s0_yaw_from_mc_yaw_deg(tf.rotation.yaw());
+                let rear_clear = measure_rear_wall_clearance_m(q, foot_pos, s0_yaw);
+                let [dx, dz] = compute_rear_wall_pushback_xz(s0_yaw, rear_clear);
+                if dx.abs() > 1e-4 || dz.abs() > 1e-4 {
+                    let pushed = BevyDVec3::new(
+                        tf.translation.x + dx,
+                        tf.translation.y,
+                        tf.translation.z + dz,
+                    );
+                    let dest_voxel = [
+                        pushed.x.floor() as i32,
+                        (pushed.y + 0.25).floor() as i32,
+                        pushed.z.floor() as i32,
+                    ];
+                    if !q.is_solid_collider(dest_voxel) {
+                        tf.set_if_neq(tf.with_translation(pushed));
+                        if let Some(tp) = tp_state.as_deref_mut() {
+                            tp.sync(*tf);
+                        }
+                    }
+                }
+            }
+            (duration_s.max(0.0) * 1000.0).round().min(5_000.0) as u16
+        }
+        StanceTransitionOutcome::BlockedLowCeiling { .. } | StanceTransitionOutcome::Unchanged => 0,
+    };
+
+    stance.last_broadcast_stance = stance.controller.current;
+    stance.last_broadcast_crawling = stance.controller.crawling;
+
+    let sync = ServerMessage::PlayerStanceSync(PlayerStanceSyncMsg {
+        entity_id: sender_net_id,
+        stance: stance.controller.current.wire_tag(),
+        transition_ms,
+        crawling: stance.controller.crawling,
+    });
+    broadcast_within_range(
+        packets,
+        foot_pos,
+        STANCE_BROADCAST_RANGE_M,
+        peer_positions,
+        &sync,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_weapon_obstruction_sync(
+    sender_entity: Entity,
+    sender_net_id: u32,
+    req: WeaponObstructionSyncMsg,
+    catalog: &WeaponCatalog,
+    players: &mut WeaponPacketPlayerQuery<'_, '_>,
+    custom_data: &Query<&CustomData>,
+    peer_positions: &[(PlayerSession, DVec3)],
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+) {
+    let Ok((_, _, _, tf, _, _, _, _, slots, selected, mut runtime, _)) =
+        players.get_mut(sender_entity)
+    else {
+        return;
+    };
+    let held_weapon = slots.and_then(|s| {
+        let slot = selected.map_or(0, |sel| sel.0);
+        if usize::from(slot) < HOTBAR_SLOTS {
+            read_slot_weapon(s, u16::from(slot), custom_data, catalog).map(|(w, _)| w)
+        } else {
+            None
+        }
+    });
+    let auth_tac_mode = held_weapon
+        .as_ref()
+        .map_or(0, |w| w.tactical_mode.wire_tag() & 0x07);
+    let nvg_bit = req.tactical_flags & TACTICAL_FLAG_NVG_BIT;
+    runtime.last_obstruction_q = req.obstruction_q;
+    runtime.last_ads_01_q = req.ads_01_q;
+    runtime.last_tactical_flags = auth_tac_mode | nvg_bit;
+
+    let actor_pos = DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z);
+    let vis = ServerMessage::PlayerWeaponVisualSync(build_visual_sync_msg(
+        sender_net_id,
+        held_weapon.as_ref(),
+        &runtime,
+    ));
+    broadcast_within_range(
+        packets,
+        actor_pos,
+        VISUAL_BROADCAST_RANGE_M,
+        peer_positions,
+        &vis,
+    );
+}
+
+type ProneMovementQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static mut Transform,
+        Option<&'static mut TeleportState>,
+        &'static PlayerMedical,
+        &'static PlayerPostureState,
+        Option<&'static VehicleOccupant>,
+        &'static mut PlayerStanceServerState,
+    ),
+    With<Player>,
+>;
+
+/// Advances stance transition / dive-lockout / crawl timers and prevents prone rear legs (`0.95 m`)
+/// from poking through solid walls behind the player.
+fn step_prone_movement_and_pushback(
+    dimension: Option<Single<Entity, With<Dimension>>>,
+    world: WorldView,
+    blocks: Option<Res<Blocks>>,
+    tick_broken: Option<Res<TickBrokenBlocks>>,
+    mut players: ProneMovementQuery<'_, '_>,
+) {
+    let view = dimension.as_deref().and_then(|dim| world.get(*dim));
+    let voxel_query = match (view.as_ref(), blocks.as_deref()) {
+        (Some(dim_view), Some(blocks_ref)) => Some(McrsSmallArmsVoxelQuery {
+            view: dim_view,
+            blocks: blocks_ref,
+            tick_broken: tick_broken.as_deref().map(|tb| &tb.0),
+        }),
+        _ => None,
+    };
+
+    for (mut tf, mut tp_state, med, posture, occ, mut stance) in &mut players {
+        if occ.is_some() || med.0.life_state != LifeState::Alive || posture.is_immobilized() {
+            if stance.controller.current != PlayerStance::Standing {
+                stance.controller.current = PlayerStance::Standing;
+                stance.controller.crawling = false;
+            }
+            stance.prev_pos = Some(tf.translation);
+            continue;
+        }
+
+        let horiz_speed_mps = stance.prev_pos.map_or(0.0, |prev| {
+            let dx = tf.translation.x - prev.x;
+            let dz = tf.translation.z - prev.z;
+            ((dx * dx + dz * dz).sqrt() / f64::from(FIXED_TICK_DT_S)) as f32
+        });
+        stance.controller.step(FIXED_TICK_DT_S, horiz_speed_mps);
+
+        if stance.controller.current == PlayerStance::Prone
+            && let Some(q) = voxel_query.as_ref()
+        {
+            let foot_pos = DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z);
+            let s0_yaw = s0_yaw_from_mc_yaw_deg(tf.rotation.yaw());
+            let rear_clear = measure_rear_wall_clearance_m(q, foot_pos, s0_yaw);
+            let [dx, dz] = compute_rear_wall_pushback_xz(s0_yaw, rear_clear);
+            if dx.abs() > 1e-3 || dz.abs() > 1e-3 {
+                let pushed = BevyDVec3::new(
+                    tf.translation.x + dx,
+                    tf.translation.y,
+                    tf.translation.z + dz,
+                );
+                let dest_voxel = [
+                    pushed.x.floor() as i32,
+                    (pushed.y + 0.25).floor() as i32,
+                    pushed.z.floor() as i32,
+                ];
+                if !q.is_solid_collider(dest_voxel) {
+                    tf.set_if_neq(tf.with_translation(pushed));
+                    if let Some(tp) = tp_state.as_deref_mut() {
+                        tp.sync(*tf);
+                    }
+                }
+            }
+        }
+        stance.prev_pos = Some(tf.translation);
+    }
+}
+
+type StancePoseQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static PlayerStanceServerState,
+        &'static PlayerMedical,
+        &'static PlayerPostureState,
+        Option<&'static PlayerGameMode>,
+        Option<&'static VehicleOccupant>,
+        &'static mut Pose,
+    ),
+    With<Player>,
+>;
+
+/// Applies `Pose::Swimming` (0.6-block prone hitbox), `Pose::Crouching`, or `Pose::Standing`
+/// via `mcrs_minecraft_pose::Pose` without forking `mcrs`.
+pub(crate) fn apply_weapon_stance_pose(mut players: StancePoseQuery<'_, '_>) {
+    for (stance, med, posture, gm, occ, mut pose) in &mut players {
+        if occ.is_some() {
+            continue;
+        }
+        if !is_invulnerable_gamemode(gm)
+            && (med.0.life_state != LifeState::Alive || posture.is_immobilized())
+        {
+            continue;
+        }
+        match stance.controller.current {
+            PlayerStance::Prone => {
+                pose.set_if_neq(Pose::Swimming);
+            }
+            PlayerStance::Crouching => {
+                pose.set_if_neq(Pose::Crouching);
+            }
+            PlayerStance::Standing => {
+                if *pose == Pose::Swimming {
+                    pose.set_if_neq(Pose::Standing);
+                }
+            }
+        }
+    }
+}
+
+/// Steps per-player barrel heat cooling, reload completion, mag-pack anti-dupe watchdog,
+/// hotbar weapon switch sync, and crawl state broadcasts at 20 Hz.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tick_weapon_runtimes(
+    registry: Res<WeaponServerRegistry>,
+    mut clock: ResMut<WeaponSimClock>,
+    mut players: WeaponPacketPlayerQuery<'_, '_>,
+    inv: WeaponInventoryParams<'_, '_>,
+    mut commands: Commands,
+    mut packets: MessageWriter<OutboundPlayerPacket>,
+) {
+    clock.now_ms = clock.now_ms.saturating_add(FIXED_TICK_DT_MS);
+    clock.tick = clock.tick.wrapping_add(1);
+    let catalog = registry.catalog();
+    let vanilla_present = inv.vanilla_requests.is_some();
+    let fallback_src = inv.fallback_source.as_deref().map(|s| s.0);
+    let peer_positions: Vec<(PlayerSession, DVec3)> = players
+        .iter()
+        .map(|(_, o, _, tf, _, _, _, _, _, _, _, _)| {
+            (
+                o.0,
+                DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z),
+            )
+        })
+        .collect();
+
+    for (entity, owner, gm, tf, _, med, posture, occ, slots, selected, mut runtime, mut stance) in
+        &mut players
+    {
+        let net_id = player_network_id(owner.0) as u32;
+        let actor_pos = DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z);
+        let able =
+            med.0.life_state == LifeState::Alive && !posture.is_immobilized() && occ.is_none();
+
+        // 1) Passive barrel heat cooling.
+        if runtime.heat_01 > 0.0 {
+            runtime.heat_01 = cool_barrel_heat(runtime.heat_01, FIXED_TICK_DT_S, false, false);
+        }
+
+        // 2) Mag-pack anti-dupe watchdog: close immediately on death/downed/vehicle/slot tamper.
+        if let Some(sess) = runtime.mag_pack {
+            let valid = able
+                && slots.is_some_and(|s| {
+                    let mag_ok = s
+                        .get(usize::from(sess.mag_slot))
+                        .and_then(|ent| inv.custom_data.get(ent).ok())
+                        .is_some_and(|cd| read_item_nonce(cd) == sess.mag_nonce);
+                    let box_ok = s
+                        .get(usize::from(sess.box_slot))
+                        .and_then(|ent| inv.custom_data.get(ent).ok())
+                        .is_some_and(|cd| read_item_nonce(cd) == sess.box_nonce);
+                    mag_ok && box_ok
+                });
+            if !valid {
+                runtime.mag_pack = None;
+                send_mag_pack_closed(
+                    &mut packets,
+                    owner.0,
+                    sess.mag_slot,
+                    sess.box_slot,
+                    PACK_REJECT_SLOT_TAMPERED,
+                );
+            }
+        }
+
+        // 3) Advance pending reload timer & commit swap cleanly on completion.
+        if let Some(mut rel) = runtime.reload {
+            let held_slot = selected.map_or(0, |s| s.0);
+            let still_valid = able
+                && held_slot == rel.weapon_slot
+                && slots.is_some_and(|s| {
+                    let w_ok =
+                        read_slot_weapon(s, u16::from(rel.weapon_slot), &inv.custom_data, catalog)
+                            .is_some_and(|(_, wn)| wn == rel.weapon_nonce);
+                    let m_ok =
+                        read_slot_magazine(s, u16::from(rel.mag_slot), &inv.custom_data, catalog)
+                            .is_some_and(|(m, mn)| mn == rel.mag_nonce && !m.is_empty());
+                    w_ok && m_ok
+                });
+            if !still_valid {
+                runtime.reload = None;
+                if let Some(s) = slots
+                    && let Some((w, _)) =
+                        read_slot_weapon(s, u16::from(held_slot), &inv.custom_data, catalog)
+                {
+                    send_sector0_to_player(
+                        &mut packets,
+                        owner.0,
+                        &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                            &w,
+                            &runtime,
+                            REJECT_NONE,
+                        )),
+                    );
+                }
+            } else {
+                rel.remaining_s -= FIXED_TICK_DT_S;
+                if rel.remaining_s <= 0.0 {
+                    runtime.reload = None;
+                    if let (Some(s), Some(table_ref)) = (slots, inv.table.as_deref())
+                        && let Some((mut weapon, w_nonce)) = read_slot_weapon(
+                            s,
+                            u16::from(rel.weapon_slot),
+                            &inv.custom_data,
+                            catalog,
+                        )
+                        && let Some((new_mag, _)) = read_slot_magazine(
+                            s,
+                            u16::from(rel.mag_slot),
+                            &inv.custom_data,
+                            catalog,
+                        )
+                        && let Some(weapon_def) = catalog.weapon(&weapon.weapon_id)
+                    {
+                        let old_mag =
+                            weapon.apply_reload(new_mag, rel.dry, weapon_def.has_bolt_hold_open);
+                        let old_mag_replacement = old_mag.and_then(|m| {
+                            build_magazine_stack(&m, next_item_nonce(), table_ref).map(|st| (st, 1))
+                        });
+                        if let Some(w_stack) = build_weapon_stack(&weapon, w_nonce, table_ref) {
+                            let _ = replace_slot_stack(
+                                entity,
+                                u16::from(rel.weapon_slot),
+                                Some((w_stack, 1)),
+                                gm,
+                                true,
+                                vanilla_present,
+                                fallback_src,
+                                &mut commands,
+                            );
+                            let _ = replace_slot_stack(
+                                entity,
+                                u16::from(rel.mag_slot),
+                                old_mag_replacement,
+                                gm,
+                                true,
+                                vanilla_present,
+                                fallback_src,
+                                &mut commands,
+                            );
+                        }
+                        send_sector0_to_player(
+                            &mut packets,
+                            owner.0,
+                            &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                                &weapon,
+                                &runtime,
+                                REJECT_NONE,
+                            )),
+                        );
+                        let vis = ServerMessage::PlayerWeaponVisualSync(build_visual_sync_msg(
+                            net_id,
+                            Some(&weapon),
+                            &runtime,
+                        ));
+                        broadcast_within_range(
+                            &mut packets,
+                            actor_pos,
+                            VISUAL_BROADCAST_RANGE_M,
+                            &peer_positions,
+                            &vis,
+                        );
+                    }
+                } else {
+                    runtime.reload = Some(rel);
+                }
+            }
+        }
+
+        // 4) Sync hotbar switch to/from firearms so owner & nearby peers update 1P/3P models.
+        let held_weapon = slots.and_then(|s| {
+            let slot = selected.map_or(0, |sel| sel.0);
+            if usize::from(slot) < HOTBAR_SLOTS {
+                read_slot_weapon(s, u16::from(slot), &inv.custom_data, catalog)
+            } else {
+                None
+            }
+        });
+        let held_id = held_weapon
+            .as_ref()
+            .map_or("", |(w, _)| w.weapon_id.as_str());
+        if held_id != runtime.last_held_weapon_id {
+            runtime.last_held_weapon_id = held_id.to_owned();
+            if let Some((ref w, wn)) = held_weapon {
+                if wn != 0 && wn != runtime.active_weapon_nonce {
+                    runtime.active_weapon_nonce = wn;
+                    runtime.heat_01 = 0.0;
+                    runtime.last_shot_ms = 0;
+                }
+                send_sector0_to_player(
+                    &mut packets,
+                    owner.0,
+                    &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                        w,
+                        &runtime,
+                        REJECT_NONE,
+                    )),
+                );
+            } else {
+                send_sector0_to_player(
+                    &mut packets,
+                    owner.0,
+                    &ServerMessage::WeaponStateSync(build_empty_weapon_state_sync_msg(REJECT_NONE)),
+                );
+            }
+            let vis = ServerMessage::PlayerWeaponVisualSync(build_visual_sync_msg(
+                net_id,
+                held_weapon.as_ref().map(|(w, _)| w),
+                &runtime,
+            ));
+            broadcast_within_range(
+                &mut packets,
+                actor_pos,
+                VISUAL_BROADCAST_RANGE_M,
+                &peer_positions,
+                &vis,
+            );
+            runtime.last_visual_broadcast_tick = clock.tick;
+        }
+
+        // 5) Broadcast crawl/stance changes when moving or transitioning in prone.
+        if stance.controller.current != stance.last_broadcast_stance
+            || stance.controller.crawling != stance.last_broadcast_crawling
+        {
+            stance.last_broadcast_stance = stance.controller.current;
+            stance.last_broadcast_crawling = stance.controller.crawling;
+            let sync = ServerMessage::PlayerStanceSync(PlayerStanceSyncMsg {
+                entity_id: net_id,
+                stance: stance.controller.current.wire_tag(),
+                transition_ms: 0,
+                crawling: stance.controller.crawling,
+            });
+            broadcast_within_range(
+                &mut packets,
+                actor_pos,
+                STANCE_BROADCAST_RANGE_M,
+                &peer_positions,
+                &sync,
+            );
+        }
+    }
+}
+
+/// Output events produced when stepping one small-arms bullet across a continuous segment.
+#[derive(Debug, Default)]
+pub struct BulletStepEvents {
+    pub impacts: Vec<WeaponBulletImpactMsg>,
+    pub bounces: Vec<WeaponBulletBounceMsg>,
+    pub glass_breaks: Vec<[i32; 3]>,
+}
+
+/// Pure continuous DDA step helper for voxel penetration & ricochets (used by both live server and unit tests).
+pub fn step_bullet_against_voxels_segment(
+    bullet: &mut BulletFlightState,
+    ammo: &AmmoDef,
+    query: &dyn SmallArmsVoxelQuery,
+    seed: &mut u64,
+    dt: f32,
+    last_penetrated_voxel: &mut Option<[i32; 3]>,
+) -> BulletStepEvents {
+    let mut events = BulletStepEvents::default();
+    if !bullet.proj.alive {
+        return events;
+    }
+
+    let (mut seg_start, mut seg_end) = bullet.step(dt);
+    let mut remaining_dt = dt;
+
+    for _ in 0..MAX_BULLET_SUBSTEPS_PER_TICK {
+        if !bullet.proj.alive || remaining_dt <= 1e-4 {
+            break;
+        }
+        let seg = seg_end - seg_start;
+        let seg_len = seg.length();
+        if !seg_len.is_finite() || seg_len <= 1e-6 {
+            break;
+        }
+        let seg_dir = seg / seg_len;
+        let Some(vhit) = raycast_small_arms_voxels(
+            query,
+            seg_start,
+            seg_dir,
+            seg_len,
+            false,
+            *last_penetrated_voxel,
+        ) else {
+            break;
+        };
+
+        let chord_m = compute_voxel_chord_m(vhit.voxel, vhit.pos, seg_dir, vhit.thickness_scale);
+        let rng_u01 = next_unit_f32(seed);
+        let rng_cone = [
+            next_unit_f32(seed) * 2.0 - 1.0,
+            next_unit_f32(seed) * 2.0 - 1.0,
+        ];
+        let outcome = resolve_voxel_impact(
+            bullet,
+            ammo,
+            vhit.material,
+            vhit.normal.as_dvec3(),
+            chord_m,
+            rng_u01,
+            rng_cone,
+        );
+
+        let frac_used = (vhit.dist / seg_len).clamp(0.0, 1.0) as f32;
+        remaining_dt = (remaining_dt * (1.0 - frac_used)).max(0.0);
+
+        match outcome {
+            MaterialImpactOutcome::Stopped => {
+                events.impacts.push(WeaponBulletImpactMsg {
+                    pos: vhit.pos.to_array(),
+                    normal: vhit.normal.to_array(),
+                    material_class: vhit.material.wire_tag(),
+                    ammo_id: ammo.ammo_id,
+                    penetrated: false,
+                    exit_pos: None,
+                    break_block: false,
+                });
+                break;
+            }
+            MaterialImpactOutcome::Penetrated {
+                exit_vel,
+                break_block,
+                ..
+            } => {
+                let exit_pos = vhit.pos + seg_dir * f64::from(chord_m);
+                if break_block {
+                    events.glass_breaks.push(vhit.voxel);
+                }
+                events.impacts.push(WeaponBulletImpactMsg {
+                    pos: vhit.pos.to_array(),
+                    normal: vhit.normal.to_array(),
+                    material_class: vhit.material.wire_tag(),
+                    ammo_id: ammo.ammo_id,
+                    penetrated: true,
+                    exit_pos: Some(exit_pos.to_array()),
+                    break_block,
+                });
+                let exit_dir = exit_vel.normalize_or_zero();
+                *last_penetrated_voxel = Some(vhit.voxel);
+                seg_start = exit_pos + exit_dir * 0.01;
+                bullet.proj.pos = seg_start + exit_vel * f64::from(remaining_dt);
+                bullet.proj.prev_pos = seg_start;
+                seg_end = bullet.proj.pos;
+            }
+            MaterialImpactOutcome::Ricochet { new_vel, .. } => {
+                events.bounces.push(WeaponBulletBounceMsg {
+                    pos: vhit.pos.to_array(),
+                    normal: vhit.normal.to_array(),
+                    new_vel: new_vel.as_vec3().to_array(),
+                    material_class: vhit.material.wire_tag(),
+                    ammo_id: ammo.ammo_id,
+                    bounce_index: bullet.bounces_used,
+                });
+                *last_penetrated_voxel = None;
+                seg_start = vhit.pos + vhit.normal.as_dvec3() * 0.03;
+                bullet.proj.pos = seg_start + new_vel * f64::from(remaining_dt);
+                bullet.proj.prev_pos = seg_start;
+                seg_end = bullet.proj.pos;
+            }
+        }
+    }
+
+    events
+}
+
+type SmallArmsPlayerTargetQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Owner,
+        &'static Transform,
+        &'static PlayerMedical,
+        &'static PlayerStanceServerState,
+        &'static mut PlayerArmorLoadout,
+    ),
+    (With<Player>, Without<VehicleOccupant>),
+>;
+
+struct CachedSmallArmsVehicle {
+    entity: Entity,
+    spec_id: String,
+    center: DVec3,
+    bones: BoneWorldTransforms,
+}
+
+#[derive(SystemParam)]
+pub(crate) struct SmallArmsWorldAccess<'w, 's> {
+    dimension: Option<Single<'w, 's, Entity, With<Dimension>>>,
+    world: WorldView<'w, 's>,
+    blocks: Option<Res<'w, Blocks>>,
+    tick_broken: Option<ResMut<'w, TickBrokenBlocks>>,
+    journal: Option<ResMut<'w, SectorRestoreJournalRes>>,
+    sets: MessageWriter<'w, BlockSetRequest>,
+}
+
+type SeatedPlayerPeerQuery<'w, 's> =
+    Query<'w, 's, (&'static Owner, &'static Transform), (With<Player>, With<VehicleOccupant>)>;
+
+/// 20 Hz continuous segment small-arms ballistics system:
+/// sorts intersections by `t ∈ [0, 1]` across voxels, vehicles, players (including Prone horizontal
+/// OBB!), and 7-zone `RagdollNpc`s, handling wood penetration, glass shatter, concrete/armor ricochets,
+/// and anatomical damage routing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn step_small_arms_bullets(
+    weapon_registry: Res<WeaponServerRegistry>,
+    vehicle_catalog: Option<Res<VehicleCatalog>>,
+    mut world_access: SmallArmsWorldAccess<'_, '_>,
+    mut bullets: Query<(Entity, &mut ActiveSmallArmsBullet)>,
+    mut vehicles: Query<(Entity, &mut Vehicle)>,
+    mut ragdoll_npcs: Query<(Entity, &mut RagdollNpc)>,
+    mut unseated_players: SmallArmsPlayerTargetQuery<'_, '_>,
+    seated_players: SeatedPlayerPeerQuery<'_, '_>,
+    mut med_damage: MessageWriter<PlayerMedicalDamageEvent>,
+    mut packets: MessageWriter<OutboundPlayerPacket>,
+    mut commands: Commands,
+) {
+    if bullets.is_empty() {
+        return;
+    }
+
+    let catalog = weapon_registry.catalog();
+    let dim_entity = world_access.dimension.as_deref().copied();
+    let peer_positions: Vec<(PlayerSession, DVec3)> = unseated_players
+        .iter()
+        .map(|(_, o, tf, _, _, _)| {
+            (
+                o.0,
+                DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z),
+            )
+        })
+        .chain(seated_players.iter().map(|(o, tf)| {
+            (
+                o.0,
+                DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z),
+            )
+        }))
+        .collect();
+
+    let cached_vehicles: Vec<CachedSmallArmsVehicle> = match vehicle_catalog.as_deref() {
+        Some(vcat) => vehicles
+            .iter()
+            .filter_map(|(veh_entity, v)| {
+                let (spec, geo) = (vcat.get(&v.spec_id)?, vcat.geo(&v.spec_id)?);
+                let bones = compute_vehicle_bones(geo, spec, v);
+                Some(CachedSmallArmsVehicle {
+                    entity: veh_entity,
+                    spec_id: v.spec_id.clone(),
+                    center: v.chassis.pos + DVec3::new(0.0, 1.5, 0.0),
+                    bones,
+                })
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+
+    let mut broken_glass_blocks: Vec<[i32; 3]> = Vec::new();
+    let dim_view = dim_entity.and_then(|dim| world_access.world.get(dim));
+    let mut local_broken: HashSet<[i32; 3]> = world_access
+        .tick_broken
+        .as_deref()
+        .map(|tb| tb.0.clone())
+        .unwrap_or_default();
+
+    for (bullet_entity, mut bullet) in &mut bullets {
+        if !bullet.state.proj.alive {
+            commands.entity(bullet_entity).despawn();
+            continue;
+        }
+        let Some(ammo) = catalog.ammo(bullet.state.ammo_id) else {
+            commands.entity(bullet_entity).despawn();
+            continue;
+        };
+
+        bullet.age_s += FIXED_TICK_DT_S;
+        let (mut seg_start, mut seg_end) = bullet.state.step(FIXED_TICK_DT_S);
+        let mut remaining_dt = FIXED_TICK_DT_S;
+
+        for _ in 0..MAX_BULLET_SUBSTEPS_PER_TICK {
+            if !bullet.state.proj.alive || remaining_dt <= 1e-4 {
+                break;
+            }
+            let seg = seg_end - seg_start;
+            let seg_len = seg.length();
+            if !seg_len.is_finite() || seg_len <= 1e-6 {
+                break;
+            }
+            let seg_dir = seg / seg_len;
+
+            // 1) Nearest voxel hit (or unloaded superflat ground fallback).
+            let loaded_voxel = match (dim_view.as_ref(), world_access.blocks.as_deref()) {
+                (Some(dv), Some(blocks_ref)) => {
+                    let vq = McrsSmallArmsVoxelQuery {
+                        view: dv,
+                        blocks: blocks_ref,
+                        tick_broken: Some(&local_broken),
+                    };
+                    raycast_small_arms_voxels(
+                        &vq,
+                        seg_start,
+                        seg_dir,
+                        seg_len,
+                        false,
+                        bullet.last_penetrated_voxel,
+                    )
+                }
+                _ => None,
+            };
+            let fallback_ground = unloaded_ground_hit(seg_start, seg_end, seg_len, |bx, bz| {
+                is_unloaded_ground_column(dim_view.as_ref(), bx, bz)
+            })
+            .map(|h| SmallArmsVoxelHit {
+                dist: h.dist,
+                pos: h.pos,
+                voxel: h.voxel,
+                normal: h.normal,
+                material: VoxelMaterialClass::DirtSand,
+                thickness_scale: 1.0,
+            });
+            let best_voxel = match (loaded_voxel, fallback_ground) {
+                (Some(a), Some(b)) => Some(if a.dist <= b.dist { a } else { b }),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+
+            // 2) Nearest vehicle broadphase + OBB hit.
+            let mut best_veh: Option<(usize, f64)> = None;
+            if let Some(vcat) = vehicle_catalog.as_deref() {
+                for (veh_idx, veh) in cached_vehicles.iter().enumerate() {
+                    if segment_hits_vehicle_sphere(seg_start, seg_dir, seg_len, veh.center)
+                        .is_none()
+                    {
+                        continue;
+                    }
+                    let Some(spec) = vcat.get(&veh.spec_id) else {
+                        continue;
+                    };
+                    let mut min_t = f64::INFINITY;
+                    if let Some(p) = trace_armor_layers(spec, &veh.bones, seg_start, seg_dir)
+                        .into_iter()
+                        .next()
+                        && f64::from(p.t_enter) <= seg_len
+                    {
+                        min_t = min_t.min(f64::from(p.t_enter));
+                    }
+                    if let Some(deco) = vcat.deco_cubes(&veh.spec_id)
+                        && let Ok((_, v_ro)) = vehicles.get(veh.entity)
+                        && let Some(d) = trace_deco_cubes(
+                            deco,
+                            v_ro.destroyed_deco_mask,
+                            &veh.bones,
+                            seg_start,
+                            seg_dir,
+                            seg_len as f32,
+                        )
+                        .into_iter()
+                        .next()
+                    {
+                        min_t = min_t.min(f64::from(d.t_enter));
+                    }
+                    if min_t.is_finite() && best_veh.is_none_or(|(_, bt)| min_t < bt) {
+                        best_veh = Some((veh_idx, min_t));
+                    }
+                }
+            }
+
+            // 3) Nearest unseated player hit (honoring Prone horizontal OBB!).
+            let mut best_player: Option<(Entity, f64)> = None;
+            for (p_entity, _, tf, med, stance, _) in &unseated_players {
+                if p_entity == bullet.shooter || med.0.life_state == LifeState::Dead {
+                    continue;
+                }
+                let foot = DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z);
+                let hit_t = if stance.controller.current == PlayerStance::Prone {
+                    let s0_yaw = s0_yaw_from_mc_yaw_deg(tf.rotation.yaw());
+                    ray_segment_prone_obb_hit(seg_start, seg_dir, seg_len, foot, s0_yaw)
+                } else {
+                    let h = if matches!(med.0.life_state, LifeState::Downed { .. }) {
+                        0.60
+                    } else {
+                        f64::from(stance.controller.current.hitbox_height_m())
+                    };
+                    ray_segment_capsule_hit(seg_start, seg_dir, seg_len, tf.translation, h, 0.36)
+                };
+                if let Some(t) = hit_t
+                    && best_player.is_none_or(|(_, bt)| t < bt)
+                {
+                    best_player = Some((p_entity, t));
+                }
+            }
+
+            // 4) Nearest living RagdollNpc hit.
+            let mut best_npc: Option<(Entity, f64)> = None;
+            for (n_entity, npc) in &ragdoll_npcs {
+                if npc.is_dead() {
+                    continue;
+                }
+                let (h, r) = npc.capsule_dimensions();
+                let foot = BevyDVec3::new(npc.pos.x, npc.pos.y, npc.pos.z);
+                if let Some(t) = ray_segment_capsule_hit(seg_start, seg_dir, seg_len, foot, h, r)
+                    && best_npc.is_none_or(|(_, bt)| t < bt)
+                {
+                    best_npc = Some((n_entity, t));
+                }
+            }
+
+            // Resolve strictly nearest event by t ∈ [0, seg_len].
+            let tv = best_veh.map_or(f64::INFINITY, |(_, t)| t);
+            let tw = best_voxel.map_or(f64::INFINITY, |h| h.dist);
+            let tp = best_player.map_or(f64::INFINITY, |(_, t)| t);
+            let tn = best_npc.map_or(f64::INFINITY, |(_, t)| t);
+            let nearest = tv.min(tw).min(tp).min(tn);
+            if !nearest.is_finite() {
+                break;
+            }
+
+            if tv <= tw && tv <= tp && tv <= tn {
+                if let Some((veh_idx, t_hit)) = best_veh
+                    && let Some(vcat) = vehicle_catalog.as_deref()
+                    && let Some(spec) = vcat.get(&cached_vehicles[veh_idx].spec_id)
+                    && let Ok((_, mut vehicle)) = vehicles.get_mut(cached_vehicles[veh_idx].entity)
+                {
+                    let rng_u01 = next_unit_f32(&mut bullet.seed);
+                    let rng_cone = [
+                        next_unit_f32(&mut bullet.seed) * 2.0 - 1.0,
+                        next_unit_f32(&mut bullet.seed) * 2.0 - 1.0,
+                    ];
+                    let outcome = resolve_small_arms_vehicle_hit(
+                        spec,
+                        vcat.deco_cubes(&cached_vehicles[veh_idx].spec_id),
+                        &mut vehicle,
+                        &cached_vehicles[veh_idx].bones,
+                        &mut bullet.state,
+                        ammo,
+                        seg_start,
+                        seg_dir,
+                        seg_len,
+                        rng_u01,
+                        rng_cone,
+                    );
+                    let frac_used = (t_hit / seg_len).clamp(0.0, 1.0) as f32;
+                    remaining_dt = (remaining_dt * (1.0 - frac_used)).max(0.0);
+
+                    match outcome {
+                        Some(SmallArmsVehicleOutcome::DecoDestroyed { pos, normal, .. })
+                        | Some(SmallArmsVehicleOutcome::ArmorStopped { pos, normal, .. }) => {
+                            let msg = ServerMessage::WeaponBulletImpact(WeaponBulletImpactMsg {
+                                pos: pos.to_array(),
+                                normal: normal.to_array(),
+                                material_class: VoxelMaterialClass::MetalArmor.wire_tag(),
+                                ammo_id: ammo.ammo_id,
+                                penetrated: false,
+                                exit_pos: None,
+                                break_block: false,
+                            });
+                            broadcast_within_range(
+                                &mut packets,
+                                pos,
+                                IMPACT_BROADCAST_RANGE_M,
+                                &peer_positions,
+                                &msg,
+                            );
+                            break;
+                        }
+                        Some(SmallArmsVehicleOutcome::ArmorRicochet {
+                            pos,
+                            normal,
+                            new_vel,
+                            bounce_index,
+                        }) => {
+                            let msg = ServerMessage::WeaponBulletBounce(WeaponBulletBounceMsg {
+                                pos: pos.to_array(),
+                                normal: normal.to_array(),
+                                new_vel: new_vel.as_vec3().to_array(),
+                                material_class: VoxelMaterialClass::MetalArmor.wire_tag(),
+                                ammo_id: ammo.ammo_id,
+                                bounce_index,
+                            });
+                            broadcast_within_range(
+                                &mut packets,
+                                pos,
+                                IMPACT_BROADCAST_RANGE_M,
+                                &peer_positions,
+                                &msg,
+                            );
+                            bullet.last_penetrated_voxel = None;
+                            seg_start = pos + normal.as_dvec3() * 0.04;
+                            bullet.state.proj.pos = seg_start + new_vel * f64::from(remaining_dt);
+                            bullet.state.proj.prev_pos = seg_start;
+                            seg_end = bullet.state.proj.pos;
+                        }
+                        None => break,
+                    }
+                } else {
+                    break;
+                }
+            } else if tp <= tw && tp <= tn {
+                if let Some((p_entity, t_hit)) = best_player
+                    && let Ok((_, target_owner, tf, med, stance, mut armor)) =
+                        unseated_players.get_mut(p_entity)
+                {
+                    let hit_pos = seg_start + seg_dir * t_hit;
+                    let foot = [tf.translation.x, tf.translation.y, tf.translation.z];
+                    let s0_yaw = s0_yaw_from_mc_yaw_deg(tf.rotation.yaw());
+                    let anat = resolve_anatomical_hit_for_stance(
+                        foot,
+                        s0_yaw,
+                        stance.controller.current,
+                        hit_pos.to_array(),
+                        seg_dir.as_vec3().to_array(),
+                    );
+                    let ball_input = to_medical_hit_input(
+                        &bullet.state,
+                        ammo,
+                        anat.zone,
+                        anat.surface_side,
+                        anat.surface_u,
+                        anat.surface_v,
+                    );
+                    let (eff_dmg, eff_cause, eff_cal, penetrated_armor) =
+                        evaluate_player_armor_for_event(&mut armor.0, ball_input);
+                    let zone_hp_before = med.0.zone(anat.zone).hp;
+                    let target_downed = anat.zone.is_vital() && eff_dmg >= zone_hp_before;
+
+                    med_damage.write(PlayerMedicalDamageEvent {
+                        player: p_entity,
+                        hit: anat,
+                        damage: eff_dmg,
+                        cause: eff_cause,
+                        caliber_mm: eff_cal,
+                        overpressure_kpa: 0.0,
+                        blast_dist_m: 100.0,
+                        impulse: (seg_dir.as_vec3() * 2.0 + Vec3::Y * 0.35).to_array(),
+                    });
+
+                    let target_net_id = player_network_id(target_owner.0) as u32;
+                    send_sector0_to_player(
+                        &mut packets,
+                        bullet.shooter_session,
+                        &ServerMessage::WeaponHitFeedback(WeaponHitFeedbackMsg {
+                            target_entity_id: target_net_id,
+                            body_zone: anat.zone.wire_index(),
+                            penetrated_armor,
+                            target_downed,
+                        }),
+                    );
+                    bullet.state.proj.alive = false;
+                    break;
+                }
+            } else if tn <= tw {
+                if let Some((n_entity, t_hit)) = best_npc
+                    && let Ok((_, mut npc)) = ragdoll_npcs.get_mut(n_entity)
+                {
+                    let hit_pos = seg_start + seg_dir * t_hit;
+                    let npc_stance =
+                        if matches!(npc.posture, NpcPosture::Standing | NpcPosture::Leaning) {
+                            PlayerStance::Standing
+                        } else {
+                            PlayerStance::Prone
+                        };
+                    let anat = resolve_anatomical_hit_for_stance(
+                        npc.pos.to_array(),
+                        npc.yaw_rad,
+                        npc_stance,
+                        hit_pos.to_array(),
+                        seg_dir.as_vec3().to_array(),
+                    );
+                    let ball_input = to_medical_hit_input(
+                        &bullet.state,
+                        ammo,
+                        anat.zone,
+                        anat.surface_side,
+                        anat.surface_u,
+                        anat.surface_v,
+                    );
+                    let rng_u01 = next_unit_f32(&mut bullet.seed);
+                    let mut npc_armor = ArmorLoadout::default();
+                    let outcome =
+                        resolve_armored_hit(&mut npc.medical, &mut npc_armor, ball_input, rng_u01);
+                    let horiz =
+                        Vec3::new(seg_dir.x as f32, 0.0, seg_dir.z as f32).normalize_or_zero();
+                    let imp = horiz * 1.9 + Vec3::Y * 0.45;
+                    npc.impulse = imp;
+                    npc.vel = (npc.vel + imp).clamp_length_max(3.5);
+                    if outcome.life_state != LifeState::Alive {
+                        npc.lean_dir_rad = angle_of_xz(horiz);
+                    }
+                    npc.sync_posture_from_medical();
+                    npc.bump_event();
+
+                    send_sector0_to_player(
+                        &mut packets,
+                        bullet.shooter_session,
+                        &ServerMessage::WeaponHitFeedback(WeaponHitFeedbackMsg {
+                            target_entity_id: npc.npc_id,
+                            body_zone: anat.zone.wire_index(),
+                            penetrated_armor: false,
+                            target_downed: outcome.life_state != LifeState::Alive,
+                        }),
+                    );
+                    bullet.state.proj.alive = false;
+                    break;
+                }
+            } else if let Some(vhit) = best_voxel {
+                let chord_m =
+                    compute_voxel_chord_m(vhit.voxel, vhit.pos, seg_dir, vhit.thickness_scale);
+                let rng_u01 = next_unit_f32(&mut bullet.seed);
+                let rng_cone = [
+                    next_unit_f32(&mut bullet.seed) * 2.0 - 1.0,
+                    next_unit_f32(&mut bullet.seed) * 2.0 - 1.0,
+                ];
+                let outcome = resolve_voxel_impact(
+                    &mut bullet.state,
+                    ammo,
+                    vhit.material,
+                    vhit.normal.as_dvec3(),
+                    chord_m,
+                    rng_u01,
+                    rng_cone,
+                );
+                let frac_used = (vhit.dist / seg_len).clamp(0.0, 1.0) as f32;
+                remaining_dt = (remaining_dt * (1.0 - frac_used)).max(0.0);
+
+                match outcome {
+                    MaterialImpactOutcome::Stopped => {
+                        let msg = ServerMessage::WeaponBulletImpact(WeaponBulletImpactMsg {
+                            pos: vhit.pos.to_array(),
+                            normal: vhit.normal.to_array(),
+                            material_class: vhit.material.wire_tag(),
+                            ammo_id: ammo.ammo_id,
+                            penetrated: false,
+                            exit_pos: None,
+                            break_block: false,
+                        });
+                        broadcast_within_range(
+                            &mut packets,
+                            vhit.pos,
+                            IMPACT_BROADCAST_RANGE_M,
+                            &peer_positions,
+                            &msg,
+                        );
+                        break;
+                    }
+                    MaterialImpactOutcome::Penetrated {
+                        exit_vel,
+                        break_block,
+                        ..
+                    } => {
+                        let exit_pos = vhit.pos + seg_dir * f64::from(chord_m);
+                        if break_block {
+                            local_broken.insert(vhit.voxel);
+                            broken_glass_blocks.push(vhit.voxel);
+                        }
+                        let msg = ServerMessage::WeaponBulletImpact(WeaponBulletImpactMsg {
+                            pos: vhit.pos.to_array(),
+                            normal: vhit.normal.to_array(),
+                            material_class: vhit.material.wire_tag(),
+                            ammo_id: ammo.ammo_id,
+                            penetrated: true,
+                            exit_pos: Some(exit_pos.to_array()),
+                            break_block,
+                        });
+                        broadcast_within_range(
+                            &mut packets,
+                            vhit.pos,
+                            IMPACT_BROADCAST_RANGE_M,
+                            &peer_positions,
+                            &msg,
+                        );
+                        let exit_dir = exit_vel.normalize_or_zero();
+                        bullet.last_penetrated_voxel = Some(vhit.voxel);
+                        seg_start = exit_pos + exit_dir * 0.01;
+                        bullet.state.proj.pos = seg_start + exit_vel * f64::from(remaining_dt);
+                        bullet.state.proj.prev_pos = seg_start;
+                        seg_end = bullet.state.proj.pos;
+                    }
+                    MaterialImpactOutcome::Ricochet { new_vel, .. } => {
+                        let msg = ServerMessage::WeaponBulletBounce(WeaponBulletBounceMsg {
+                            pos: vhit.pos.to_array(),
+                            normal: vhit.normal.to_array(),
+                            new_vel: new_vel.as_vec3().to_array(),
+                            material_class: vhit.material.wire_tag(),
+                            ammo_id: ammo.ammo_id,
+                            bounce_index: bullet.state.bounces_used,
+                        });
+                        broadcast_within_range(
+                            &mut packets,
+                            vhit.pos,
+                            IMPACT_BROADCAST_RANGE_M,
+                            &peer_positions,
+                            &msg,
+                        );
+                        bullet.last_penetrated_voxel = None;
+                        seg_start = vhit.pos + vhit.normal.as_dvec3() * 0.03;
+                        bullet.state.proj.pos = seg_start + new_vel * f64::from(remaining_dt);
+                        bullet.state.proj.prev_pos = seg_start;
+                        seg_end = bullet.state.proj.pos;
+                    }
+                }
+            }
+        }
+
+        if !bullet.state.proj.alive || bullet.age_s >= bullet.max_age_s {
+            commands.entity(bullet_entity).despawn();
+        }
+    }
+
+    // Flush shattered glass blocks through BlockSetRequest + restore journal.
+    if !broken_glass_blocks.is_empty()
+        && let Some(dim) = dim_entity
+    {
+        for pos in broken_glass_blocks {
+            if let (Some(dv), Some(j)) = (dim_view.as_ref(), world_access.journal.as_deref_mut())
+                && let Ok(old_state) = dv.block(BlockPos::new(pos[0], pos[1], pos[2]))
+            {
+                j.0.record_block(pos, u32::from(old_state.number()));
+            }
+            if let Some(tb) = world_access.tick_broken.as_deref_mut() {
+                tb.0.insert(pos);
+            }
+            world_access.sets.write(BlockSetRequest {
+                dimension: dim,
+                pos: BlockPos::new(pos[0], pos[1], pos[2]),
+                new_state: BlockStateId::AIR,
+                flags: BlockUpdateFlags::CLIENTS,
+                recursion_left: 0,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use bevy_app::Update;
+    use bevy_ecs::message::Messages;
+    use bevy_ecs::system::RunSystemOnce;
+    use mcrs_minecraft_engine_item::{ItemAppExt, ItemPlugin};
+    use mcrs_minecraft_engine_registries::test_item_table;
+    use mcrs_minecraft_engine_world::entity::physics::Rotation;
+    use mcrs_minecraft_game_mode::GameMode;
+    use mcrs_minecraft_protocol::packets::common;
+    use mcrs_minecraft_protocol::packets::table::row_of;
+    use mcrs_minecraft_protocol::{Decode, VarInt};
+    use mcrs_minecraft_protocol_game::table::game_clientbound;
+    use mcrs_minecraft_resource::rl;
+    use sector0_protocol::decode_server;
+    use sector0_weapons::{AmmoBoxStack, MagazineStack};
+
+    use crate::weapon_items::{
+        AMMO_ID_545_BS, AMMO_ID_545_PP, ITEM_ID_AMMO_BOX_545, ITEM_ID_GRIP_RK1_VERT,
+        ITEM_ID_MAG_AK12_30, ITEM_ID_OPTIC_1P87, ITEM_ID_OPTIC_EOTECH_EXPS3,
+    };
+
+    struct MapVoxelQuery {
+        voxels: HashMap<[i32; 3], VoxelMaterialClass>,
+    }
+
+    impl MapVoxelQuery {
+        fn new() -> Self {
+            Self {
+                voxels: HashMap::new(),
+            }
+        }
+
+        fn set(&mut self, pos: [i32; 3], mat: VoxelMaterialClass) {
+            self.voxels.insert(pos, mat);
+        }
+    }
+
+    impl SmallArmsVoxelQuery for MapVoxelQuery {
+        fn sample_ballistic(&self, pos: [i32; 3]) -> Option<(VoxelMaterialClass, f32)> {
+            self.voxels.get(&pos).copied().map(|m| (m, 1.0))
+        }
+    }
+
+    fn decode_outbound_sector0(app: &mut App) -> Vec<ServerMessage> {
+        let custom_payload_id = row_of(game_clientbound::NAMES, "custom_payload").unwrap();
+        let mut msgs = app
+            .world_mut()
+            .resource_mut::<Messages<OutboundPlayerPacket>>();
+        let mut out = Vec::new();
+        for pkt in msgs.drain() {
+            if let mcrs_minecraft_engine_shared::PacketPayload::OwnEntityState(bytes) = &pkt.data {
+                let mut slice: &[u8] = bytes.as_ref();
+                if let Ok(id) = VarInt::decode(&mut slice)
+                    && id.0 == custom_payload_id
+                    && let Ok(common::clientbound::Payload::Raw(raw)) =
+                        common::clientbound::Payload::decode(&mut slice)
+                    && raw.channel == rl!("sector0:v1")
+                    && let Ok(s0) = decode_server(raw.data.0.0)
+                {
+                    out.push(s0);
+                }
+            }
+        }
+        out
+    }
+
+    fn setup_inventory_test_app() -> (App, Entity, PlayerSession) {
+        let mut app = App::new();
+        app.add_plugins(ItemPlugin::default().in_schedule(Update));
+        let source = app
+            .allocate_request_source()
+            .expect("allocate request source");
+        app.insert_resource(EquipmentRequestSource(source));
+        app.insert_resource(test_item_table());
+        app.insert_resource(WeaponServerRegistry::load_default());
+        app.init_resource::<WeaponSimClock>();
+        app.add_message::<Sector0ClientPacket>();
+        app.add_message::<OutboundPlayerPacket>();
+        app.add_message::<PlayerMedicalDamageEvent>();
+        app.add_message::<BlockSetRequest>();
+        app.finish();
+        app.cleanup();
+
+        let session = PlayerSession(10);
+        let player = app
+            .world_mut()
+            .spawn((
+                Player,
+                Owner(session),
+                Transform {
+                    translation: BevyDVec3::new(0.5, 0.0, 0.5),
+                    rotation: Rotation::new(180.0, 0.0), // Facing -Z
+                },
+                Slots::new(36),
+                Selected(0),
+                PlayerGameMode(GameMode::Survival),
+                PlayerMedical::default(),
+                PlayerPostureState::default(),
+                PlayerWeaponRuntime::default(),
+                PlayerStanceServerState::default(),
+                PlayerArmorLoadout::default(),
+                Pose::Standing,
+            ))
+            .id();
+        (app, player, session)
+    }
+
+    #[test]
+    fn attach_swap_succeeds_at_full_inventory_by_swapping_into_vacated_slot() {
+        let (mut app, player, session) = setup_inventory_test_app();
+        let catalog = app
+            .world()
+            .resource::<WeaponServerRegistry>()
+            .catalog()
+            .clone();
+
+        // Fill ALL 36 inventory slots (0 = AK-12 with 1P87, 1 = EOTech EXPS3, 2..36 = filler grips).
+        app.world_mut()
+            .run_system_once(
+                move |mut commands: Commands,
+                      players: Query<Option<&PlayerGameMode>>,
+                      table: Res<ItemTable>,
+                      eq_src: Res<EquipmentRequestSource>| {
+                    let gm = players.get(player).expect("player");
+                    let mut ak12 = WeaponInstanceState::from_catalog_default(
+                        &catalog,
+                        ITEM_ID_AK12_2023,
+                        Some(AMMO_ID_545_PP),
+                    )
+                    .expect("ak12");
+                    ak12.attachments[AttachSlotKind::Optic.index()] =
+                        Some(ITEM_ID_OPTIC_1P87.to_owned());
+                    let ak_stack = build_weapon_stack(&ak12, next_item_nonce(), &table).unwrap();
+                    assert!(replace_slot_stack(
+                        player,
+                        0,
+                        Some((ak_stack, 1)),
+                        gm,
+                        true,
+                        false,
+                        Some(eq_src.0),
+                        &mut commands
+                    ));
+
+                    let eotech = build_attachment_stack(
+                        ITEM_ID_OPTIC_EOTECH_EXPS3,
+                        next_item_nonce(),
+                        &table,
+                    )
+                    .unwrap();
+                    assert!(replace_slot_stack(
+                        player,
+                        1,
+                        Some((eotech, 1)),
+                        gm,
+                        true,
+                        false,
+                        Some(eq_src.0),
+                        &mut commands
+                    ));
+
+                    for slot in 2..36u16 {
+                        let filler = build_attachment_stack(
+                            ITEM_ID_GRIP_RK1_VERT,
+                            next_item_nonce(),
+                            &table,
+                        )
+                        .unwrap();
+                        assert!(replace_slot_stack(
+                            player,
+                            slot,
+                            Some((filler, 1)),
+                            gm,
+                            true,
+                            false,
+                            Some(eq_src.0),
+                            &mut commands
+                        ));
+                    }
+                },
+            )
+            .unwrap();
+        app.update();
+
+        // Confirm all 36 slots are occupied.
+        let occupied_count = app
+            .world()
+            .get::<Slots>(player)
+            .expect("slots")
+            .occupied()
+            .count();
+        assert_eq!(occupied_count, 36);
+
+        // 1) Detaching (-1) at full 36/36 inventory MUST fail with REJECT_INVENTORY_FULL.
+        app.world_mut()
+            .resource_mut::<Messages<Sector0ClientPacket>>()
+            .write(Sector0ClientPacket {
+                entity: player,
+                session,
+                message: ClientMessage::WeaponAttachSwapRequest(WeaponAttachSwapRequestMsg {
+                    weapon_slot: 0,
+                    slot_kind: AttachSlotKind::Optic.wire_tag(),
+                    target_inv_slot: -1,
+                }),
+            });
+        app.world_mut()
+            .run_system_cached(process_weapon_client_packets)
+            .unwrap();
+        app.update();
+
+        let detach_msgs = decode_outbound_sector0(&mut app);
+        assert!(
+            detach_msgs.iter().any(|m| matches!(
+                m,
+                ServerMessage::WeaponStateSync(s) if s.reject_reason == REJECT_INVENTORY_FULL
+            )),
+            "expected REJECT_INVENTORY_FULL on detach with full inventory"
+        );
+
+        // 2) Swapping slot 0's 1P87 with slot 1's EOTech MUST succeed atomically at 36/36 full inventory!
+        app.world_mut()
+            .resource_mut::<Messages<Sector0ClientPacket>>()
+            .write(Sector0ClientPacket {
+                entity: player,
+                session,
+                message: ClientMessage::WeaponAttachSwapRequest(WeaponAttachSwapRequestMsg {
+                    weapon_slot: 0,
+                    slot_kind: AttachSlotKind::Optic.wire_tag(),
+                    target_inv_slot: 1,
+                }),
+            });
+        app.world_mut()
+            .run_system_cached(process_weapon_client_packets)
+            .unwrap();
+        app.update();
+
+        let swap_msgs = decode_outbound_sector0(&mut app);
+        assert!(
+            swap_msgs.iter().any(|m| matches!(
+                m,
+                ServerMessage::WeaponStateSync(s)
+                    if s.reject_reason == REJECT_NONE
+                    && s.equipped_attachments[AttachSlotKind::Optic.index()] == ITEM_ID_OPTIC_EOTECH_EXPS3
+            )),
+            "expected WeaponStateSync confirming EOTech equipped"
+        );
+
+        // Verify slot 0 weapon has EOTech and slot 1 received the vacated 1P87.
+        let (rifle_optic, slot1_att) = app
+            .world_mut()
+            .run_system_once(
+                move |players: Query<&Slots>,
+                      cd: Query<&CustomData>,
+                      reg: Res<WeaponServerRegistry>| {
+                    let slots = players.get(player).unwrap();
+                    let (w, _) = read_slot_weapon(slots, 0, &cd, reg.catalog()).unwrap();
+                    let (att, _) = read_slot_attachment(slots, 1, &cd, reg.catalog()).unwrap();
+                    (
+                        w.attachment_id(AttachSlotKind::Optic).map(str::to_owned),
+                        att,
+                    )
+                },
+            )
+            .unwrap();
+        assert_eq!(rifle_optic.as_deref(), Some(ITEM_ID_OPTIC_EOTECH_EXPS3));
+        assert_eq!(slot1_att, ITEM_ID_OPTIC_1P87);
+    }
+
+    #[test]
+    fn mag_pack_session_cancels_on_slot_drop_or_move_preserving_exact_round_count() {
+        let (mut app, player, session) = setup_inventory_test_app();
+
+        // Give empty AK-12 30rd mag in slot 2 and full 30rd 5.45 BS box in slot 3 (total = 30 rounds).
+        app.world_mut()
+            .run_system_once(
+                move |mut commands: Commands,
+                      players: Query<Option<&PlayerGameMode>>,
+                      table: Res<ItemTable>,
+                      eq_src: Res<EquipmentRequestSource>| {
+                    let gm = players.get(player).unwrap();
+                    let empty_mag = MagazineStack::new(ITEM_ID_MAG_AK12_30, 30);
+                    let mag_stack =
+                        build_magazine_stack(&empty_mag, next_item_nonce(), &table).unwrap();
+                    let box_stack = build_ammo_box_stack(
+                        ITEM_ID_AMMO_BOX_545,
+                        AmmoBoxStack {
+                            ammo_id: AMMO_ID_545_BS,
+                            count: 30,
+                            capacity: 30,
+                        },
+                        next_item_nonce(),
+                        &table,
+                    )
+                    .unwrap();
+                    assert!(replace_slot_stack(
+                        player,
+                        2,
+                        Some((mag_stack, 1)),
+                        gm,
+                        true,
+                        false,
+                        Some(eq_src.0),
+                        &mut commands
+                    ));
+                    assert!(replace_slot_stack(
+                        player,
+                        3,
+                        Some((box_stack, 1)),
+                        gm,
+                        true,
+                        false,
+                        Some(eq_src.0),
+                        &mut commands
+                    ));
+                },
+            )
+            .unwrap();
+        app.update();
+
+        // Open session at t = 1000 ms.
+        app.world_mut()
+            .resource_mut::<Messages<Sector0ClientPacket>>()
+            .write(Sector0ClientPacket {
+                entity: player,
+                session,
+                message: ClientMessage::MagPackAction(MagPackActionMsg {
+                    op: MAG_PACK_OPEN,
+                    mag_slot: 2,
+                    box_slot: 3,
+                }),
+            });
+        app.world_mut()
+            .run_system_cached(process_weapon_client_packets)
+            .unwrap();
+        let _ = decode_outbound_sector0(&mut app);
+
+        // Advance >= 320 ms and load 1 round (mag = 1, box = 29, total = 30).
+        app.world_mut().resource_mut::<WeaponSimClock>().now_ms += 350;
+        app.world_mut()
+            .resource_mut::<Messages<Sector0ClientPacket>>()
+            .write(Sector0ClientPacket {
+                entity: player,
+                session,
+                message: ClientMessage::MagPackAction(MagPackActionMsg {
+                    op: MAG_PACK_LOAD_ONE,
+                    mag_slot: 2,
+                    box_slot: 3,
+                }),
+            });
+        app.world_mut()
+            .run_system_cached(process_weapon_client_packets)
+            .unwrap();
+        app.update();
+        let _ = decode_outbound_sector0(&mut app);
+
+        // Simulate mid-session tamper: player moves ammo box from slot 3 to slot 10 (leaving slot 3 empty).
+        app.world_mut()
+            .run_system_once(
+                move |mut commands: Commands,
+                      players: Query<(&Slots, Option<&PlayerGameMode>)>,
+                      cd: Query<&CustomData>,
+                      table: Res<ItemTable>,
+                      reg: Res<WeaponServerRegistry>,
+                      eq_src: Res<EquipmentRequestSource>| {
+                    let (slots, gm) = players.get(player).unwrap();
+                    let (box_id, box_st, nonce) =
+                        read_slot_ammo_box(slots, 3, &cd, reg.catalog()).unwrap();
+                    let moved = build_ammo_box_stack(box_id, box_st, nonce, &table).unwrap();
+                    let _ = replace_slot_stack(
+                        player,
+                        3,
+                        None,
+                        gm,
+                        true,
+                        false,
+                        Some(eq_src.0),
+                        &mut commands,
+                    );
+                    let _ = replace_slot_stack(
+                        player,
+                        10,
+                        Some((moved, 1)),
+                        gm,
+                        true,
+                        false,
+                        Some(eq_src.0),
+                        &mut commands,
+                    );
+                },
+            )
+            .unwrap();
+        app.update();
+
+        // Attempt another LoadOne after moving slot 3: server MUST reject & close with zero dupes!
+        app.world_mut().resource_mut::<WeaponSimClock>().now_ms += 400;
+        app.world_mut()
+            .resource_mut::<Messages<Sector0ClientPacket>>()
+            .write(Sector0ClientPacket {
+                entity: player,
+                session,
+                message: ClientMessage::MagPackAction(MagPackActionMsg {
+                    op: MAG_PACK_LOAD_ONE,
+                    mag_slot: 2,
+                    box_slot: 3,
+                }),
+            });
+        app.world_mut()
+            .run_system_cached(process_weapon_client_packets)
+            .unwrap();
+        app.update();
+
+        let msgs = decode_outbound_sector0(&mut app);
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                ServerMessage::MagPackSessionSync(s)
+                    if !s.active && s.reject_reason == PACK_REJECT_SLOT_TAMPERED
+            )),
+            "expected session cancellation with PACK_REJECT_SLOT_TAMPERED"
+        );
+        assert!(
+            app.world()
+                .get::<PlayerWeaponRuntime>(player)
+                .unwrap()
+                .mag_pack
+                .is_none()
+        );
+
+        // Verify strict total-round invariant: 1 in mag (slot 2) + 29 in moved box (slot 10) == 30!
+        let (mag_rounds, box_count) = app
+            .world_mut()
+            .run_system_once(
+                move |players: Query<&Slots>,
+                      cd: Query<&CustomData>,
+                      reg: Res<WeaponServerRegistry>| {
+                    let slots = players.get(player).unwrap();
+                    let (mag, _) = read_slot_magazine(slots, 2, &cd, reg.catalog()).unwrap();
+                    let (_, bx, _) = read_slot_ammo_box(slots, 10, &cd, reg.catalog()).unwrap();
+                    (mag.len(), usize::from(bx.count))
+                },
+            )
+            .unwrap();
+        assert_eq!(mag_rounds, 1);
+        assert_eq!(box_count, 29);
+        assert_eq!(mag_rounds + box_count, 30);
+    }
+
+    #[test]
+    fn forged_muzzle_past_concrete_wall_is_rejected_by_server() {
+        let mut wall = MapVoxelQuery::new();
+        wall.set([0, 1, -1], VoxelMaterialClass::StoneConcrete);
+
+        // Eye at (0.5, 1.62, 0.5), concrete wall occupies z in [-1.0, 0.0], forged muzzle at z = -1.35.
+        let eye_pos = DVec3::new(0.5, 1.62, 0.5);
+        let forged_muzzle = DVec3::new(0.5, 1.62, -1.35);
+        assert!(
+            !validate_muzzle_not_wall_clipped(Some(&wall), eye_pos, forged_muzzle),
+            "forged muzzle across concrete wall must be rejected"
+        );
+
+        // Muzzle inside solid wall is also rejected.
+        assert!(!validate_muzzle_not_wall_clipped(
+            Some(&wall),
+            eye_pos,
+            DVec3::new(0.5, 1.62, -0.5)
+        ));
+
+        // Unobstructed muzzle in front of eye (before wall) is allowed.
+        assert!(validate_muzzle_not_wall_clipped(
+            Some(&wall),
+            eye_pos,
+            DVec3::new(0.5, 1.62, 0.1)
+        ));
+
+        // End-to-end ECS fire-request rejection when muzzle is > 2.2 m or obstructed (zero ammo consumed, zero bullet spawned).
+        let (mut app, player, session) = setup_inventory_test_app();
+        let catalog = app
+            .world()
+            .resource::<WeaponServerRegistry>()
+            .catalog()
+            .clone();
+        app.world_mut()
+            .run_system_once(
+                move |mut commands: Commands,
+                      players: Query<Option<&PlayerGameMode>>,
+                      table: Res<ItemTable>,
+                      eq_src: Res<EquipmentRequestSource>| {
+                    let gm = players.get(player).unwrap();
+                    let ak12 = WeaponInstanceState::from_catalog_default(
+                        &catalog,
+                        ITEM_ID_AK12_2023,
+                        Some(AMMO_ID_545_PP),
+                    )
+                    .unwrap();
+                    let stack = build_weapon_stack(&ak12, next_item_nonce(), &table).unwrap();
+                    let _ = replace_slot_stack(
+                        player,
+                        0,
+                        Some((stack, 1)),
+                        gm,
+                        true,
+                        false,
+                        Some(eq_src.0),
+                        &mut commands,
+                    );
+                },
+            )
+            .unwrap();
+        app.update();
+
+        app.world_mut()
+            .resource_mut::<Messages<Sector0ClientPacket>>()
+            .write(Sector0ClientPacket {
+                entity: player,
+                session,
+                message: ClientMessage::WeaponFireRequest(WeaponFireRequestMsg {
+                    shot_seq: 1,
+                    muzzle_world: [0.5, 1.62, -3.5], // Forged past max reach / wall
+                    aim_dir: [0.0, 0.0, -1.0],
+                    ads_active: false,
+                    mounted: false,
+                    obstruction_q: 0,
+                }),
+            });
+        app.world_mut()
+            .run_system_cached(process_weapon_client_packets)
+            .unwrap();
+        app.update();
+
+        let msgs = decode_outbound_sector0(&mut app);
+        assert!(msgs.iter().any(|m| matches!(
+            m,
+            ServerMessage::WeaponStateSync(s) if s.reject_reason == REJECT_WALL_OBSTRUCTED
+        )));
+        let bullet_count = app
+            .world_mut()
+            .query::<&ActiveSmallArmsBullet>()
+            .iter(app.world())
+            .count();
+        assert_eq!(
+            bullet_count, 0,
+            "rejected wall-clip shot must not spawn a bullet"
+        );
+        let shots_total = app
+            .world_mut()
+            .run_system_once(
+                move |players: Query<&Slots>,
+                      cd: Query<&CustomData>,
+                      reg: Res<WeaponServerRegistry>| {
+                    let slots = players.get(player).unwrap();
+                    let (w, _) = read_slot_weapon(slots, 0, &cd, reg.catalog()).unwrap();
+                    (w.wear.shots_fired_total, w.mag.unwrap().len())
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            shots_total,
+            (0, 30),
+            "rejected shot must consume 0 rounds and 0 wear"
+        );
+    }
+
+    #[test]
+    fn small_arms_bullet_penetrates_wood_exits_and_ricochets_off_concrete_angle() {
+        let catalog = WeaponServerRegistry::load_default().catalog().clone();
+        let ammo_bs = catalog.ammo(AMMO_ID_545_BS).expect("5.45 BS ammo");
+
+        // Build a wood wall at x=0..3, y=1, z=-4 and a long concrete corridor wall along x=1 (z=-5..-25)
+        // plus a glass pane at z=-2.
+        let mut world = MapVoxelQuery::new();
+        world.set([0, 1, -2], VoxelMaterialClass::Glass);
+        for x in -1..=2 {
+            world.set([x, 1, -4], VoxelMaterialClass::Wood);
+        }
+        for z in -25..=-6 {
+            world.set([1, 1, z], VoxelMaterialClass::StoneConcrete);
+        }
+
+        // Fire from (0.15, 1.5, 0.0) slightly angled (+X at ~9° grazing angle to the x=1 concrete wall).
+        let angle_rad = 9.0_f64.to_radians();
+        let dir = DVec3::new(angle_rad.sin(), 0.0, -angle_rad.cos()).normalize();
+        let mut bullet = BulletFlightState::spawn(DVec3::new(0.15, 1.5, 0.0), dir, ammo_bs, 1.0);
+
+        // Pick a deterministic seed whose third RNG roll (for concrete ricochet) is < 0.25.
+        let mut chosen_seed = 1u64;
+        for candidate in 1..200u64 {
+            let mut probe = candidate;
+            // Glass consumes 3 rolls, Wood consumes 3 rolls, Concrete checks roll #7!
+            for _ in 0..6 {
+                let _ = next_unit_f32(&mut probe);
+            }
+            if next_unit_f32(&mut probe) < 0.20 {
+                chosen_seed = candidate;
+                break;
+            }
+        }
+
+        let mut last_pen = None;
+        let events = step_bullet_against_voxels_segment(
+            &mut bullet,
+            ammo_bs,
+            &world,
+            &mut chosen_seed,
+            FIXED_TICK_DT_S,
+            &mut last_pen,
+        );
+
+        assert!(
+            events.glass_breaks.contains(&[0, 1, -2]),
+            "glass pane must shatter on bullet penetration"
+        );
+        assert!(
+            events.impacts.iter().any(|i| {
+                i.material_class == VoxelMaterialClass::Wood.wire_tag()
+                    && i.penetrated
+                    && i.exit_pos.is_some()
+            }),
+            "5.45 BS must penetrate wood wall and report exit_pos: {:?}",
+            events.impacts
+        );
+        assert!(
+            events.bounces.iter().any(|b| {
+                b.material_class == VoxelMaterialClass::StoneConcrete.wire_tag()
+                    && b.bounce_index == 1
+                    && b.new_vel.iter().all(|v| v.is_finite())
+            }),
+            "grazing hit on concrete wall after wood penetration must ricochet: {:?}",
+            events.bounces
+        );
+        assert!(bullet.proj.alive, "bullet remains alive after 1st ricochet");
+        assert_eq!(bullet.bounces_used, 1);
+    }
+
+    #[test]
+    fn prone_player_blocked_from_standing_under_1block_ceiling_and_front_shot_hits_head() {
+        let mut tunnel = MapVoxelQuery::new();
+        // Solid ceiling block directly 1 block above feet at y = 1 (feet at y = 0.0 -> 1.0 m headroom).
+        for x in -1..=1 {
+            for z in -1..=1 {
+                tunnel.set([x, 1, z], VoxelMaterialClass::StoneConcrete);
+            }
+        }
+
+        let foot_pos = DVec3::new(0.5, 0.0, 0.5);
+        let clearance = measure_ceiling_clearance_m(&tunnel, foot_pos);
+        assert!(
+            (clearance - 1.0).abs() < 0.05,
+            "expected ~1.0 m headroom under 1-block ceiling, got {clearance}"
+        );
+
+        let mut stance = StanceControllerState::new();
+        assert!(matches!(
+            stance.request_transition(PlayerStance::Prone, false, clearance, 1.0),
+            StanceTransitionOutcome::Started {
+                to: PlayerStance::Prone,
+                ..
+            }
+        ));
+        assert!(matches!(
+            stance.request_transition(PlayerStance::Crouching, false, clearance, 1.0),
+            StanceTransitionOutcome::BlockedLowCeiling { .. }
+        ));
+        assert!(matches!(
+            stance.request_transition(PlayerStance::Standing, false, clearance, 1.0),
+            StanceTransitionOutcome::BlockedLowCeiling { .. }
+        ));
+        assert_eq!(stance.current, PlayerStance::Prone);
+
+        // Verify Pose::Swimming is applied in ECS for Prone player.
+        let (mut app, target_player, target_session) = setup_inventory_test_app();
+        app.world_mut()
+            .get_mut::<PlayerStanceServerState>(target_player)
+            .unwrap()
+            .controller = stance;
+        app.world_mut()
+            .run_system_cached(apply_weapon_stance_pose)
+            .unwrap();
+        assert_eq!(
+            *app.world().get::<Pose>(target_player).unwrap(),
+            Pose::Swimming
+        );
+
+        // Spawn shooter standing in front (-Z) firing directly toward the prone player's front (+Z).
+        let shooter_session = PlayerSession(20);
+        let shooter = app
+            .world_mut()
+            .spawn((
+                Player,
+                Owner(shooter_session),
+                Transform::from_xyz(0.5, 0.0, -5.0),
+                PlayerMedical::default(),
+                PlayerPostureState::default(),
+                PlayerStanceServerState::default(),
+                PlayerArmorLoadout::default(),
+            ))
+            .id();
+
+        let catalog = app
+            .world()
+            .resource::<WeaponServerRegistry>()
+            .catalog()
+            .clone();
+        let ammo_pp = catalog.ammo(AMMO_ID_545_PP).unwrap();
+        let bullet_state =
+            BulletFlightState::spawn(DVec3::new(0.5, 0.28, -4.0), DVec3::Z, ammo_pp, 1.0);
+        app.world_mut().spawn(ActiveSmallArmsBullet {
+            shooter,
+            shooter_session,
+            shooter_net_id: player_network_id(shooter_session) as u32,
+            state: bullet_state,
+            seed: 42,
+            age_s: 0.0,
+            max_age_s: BULLET_MAX_AGE_S,
+            last_penetrated_voxel: None,
+        });
+
+        app.world_mut()
+            .run_system_cached(step_small_arms_bullets)
+            .unwrap();
+
+        let dmg_events: Vec<PlayerMedicalDamageEvent> = app
+            .world_mut()
+            .resource_mut::<Messages<PlayerMedicalDamageEvent>>()
+            .drain()
+            .collect();
+        assert_eq!(
+            dmg_events.len(),
+            1,
+            "prone player must be hit by front shot"
+        );
+        assert_eq!(dmg_events[0].player, target_player);
+        assert_eq!(
+            dmg_events[0].hit.zone,
+            BodyZone::Head,
+            "front shot at prone player must strike Head first"
+        );
+
+        let out_msgs = decode_outbound_sector0(&mut app);
+        let target_net = player_network_id(target_session) as u32;
+        assert!(out_msgs.iter().any(|m| matches!(
+            m,
+            ServerMessage::WeaponHitFeedback(fb)
+                if fb.target_entity_id == target_net
+                && fb.body_zone == BodyZone::Head.wire_index()
+                && fb.target_downed
+        )));
+    }
+
+    #[test]
+    fn small_arms_non_pen_on_tank_armor_triggers_ricochet_without_hull_damage() {
+        let vcat = VehicleCatalog::load_default();
+        let spec = vcat.get("m1a2_sepv3_abrams").expect("Abrams spec");
+        let geo = vcat.geo("m1a2_sepv3_abrams").expect("Abrams geo");
+        let wcat = WeaponServerRegistry::load_default().catalog().clone();
+        let ammo_bs = wcat.ammo(AMMO_ID_545_BS).expect("5.45 BS ammo");
+
+        let mut tank = Vehicle::new(1, spec, DVec3::new(0.0, 0.0, 0.0), 0.0);
+        let initial_module_hps: Vec<f32> = tank.damage.modules.iter().map(|m| m.hp).collect();
+        let bones = compute_vehicle_bones(geo, spec, &tank);
+
+        // Locate a heavy hull armor plate (>= 12 mm RHA) and aim a grazing 10° ray onto its surface.
+        let probe_hit = trace_armor_layers(spec, &bones, DVec3::new(0.0, 1.0, -10.0), DVec3::Z)
+            .into_iter()
+            .find(|h| {
+                spec.armor_plates
+                    .get(h.plate_index)
+                    .is_some_and(|p| p.thickness_mm * p.ke_mult >= TANK_HEAVY_ARMOR_MIN_RHA_MM)
+            })
+            .expect("Abrams has heavy front armor plate");
+
+        let n = probe_hit.normal_world.as_dvec3().normalize();
+        let ref_axis = if n.y.abs() < 0.9 { DVec3::Y } else { DVec3::X };
+        let tangent = n.cross(ref_axis).normalize();
+        let graze_rad = 10.0_f64.to_radians();
+        // Incoming ray traveling at 10° grazing angle into the armor surface normal.
+        let dir = (tangent * graze_rad.cos() - n * graze_rad.sin()).normalize();
+        let origin = probe_hit.entry_world - dir * 3.0;
+
+        let mut bullet = BulletFlightState::spawn(origin, dir, ammo_bs, 1.0);
+        let outcome = resolve_small_arms_vehicle_hit(
+            spec,
+            None,
+            &mut tank,
+            &bones,
+            &mut bullet,
+            ammo_bs,
+            origin,
+            dir,
+            8.0,
+            0.05, // Guaranteed ricochet roll at 10° (< 28° MetalArmor limit)
+            [0.0, 0.0],
+        )
+        .expect("bullet hits tank armor");
+
+        assert!(
+            matches!(
+                outcome,
+                SmallArmsVehicleOutcome::ArmorRicochet {
+                    bounce_index: 1,
+                    ..
+                }
+            ),
+            "expected grazing small-arms hit on Abrams armor to ricochet, got {outcome:?}"
+        );
+        assert!(bullet.proj.alive, "ricocheted bullet stays alive");
+        assert_eq!(bullet.bounces_used, 1);
+
+        // ZERO internal hull/module damage and NOT knocked out!
+        let after_module_hps: Vec<f32> = tank.damage.modules.iter().map(|m| m.hp).collect();
+        assert_eq!(
+            after_module_hps, initial_module_hps,
+            "small-arms non-pen on tank armor must deal zero internal/hull module damage"
+        );
+        assert!(!tank.damage.knocked_out);
+    }
+}

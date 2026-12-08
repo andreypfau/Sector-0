@@ -20,6 +20,8 @@ pub mod proving_ground;
 pub mod radio_plugin;
 pub mod radio_udp;
 pub mod vehicle_plugin;
+pub mod weapon_items;
+pub mod weapon_plugin;
 
 use bevy_app::{App, Plugin};
 use mcrs_minecraft_engine_world::world::sub_app::{AddDimensionPlugins, DimensionLabel};
@@ -36,6 +38,7 @@ use npc_plugin::Sector0NpcPlugin;
 use proving_ground::Sector0ProvingGroundPlugin;
 use radio_plugin::Sector0RadioPlugin;
 use vehicle_plugin::Sector0VehiclePlugin;
+use weapon_plugin::Sector0WeaponPlugin;
 
 pub(crate) fn add_dimension_scoped_plugin<P: Plugin + Clone>(
     app: &mut App,
@@ -61,6 +64,7 @@ impl Plugin for Sector0ServerPlugin {
             Sector0BallisticsPlugin,
             Sector0DestructPlugin,
             Sector0MedicalPlugin,
+            Sector0WeaponPlugin,
             Sector0EwJammerPlugin,
             Sector0RadioPlugin,
             Sector0NpcPlugin,

@@ -64,6 +64,8 @@ use crate::vehicle_plugin::{
     McrsWorldVoxelQuery, NextIds, Vehicle, VehicleCatalog, VehicleIndex, VehicleOccupant,
     spawn_vehicle_with_team,
 };
+use crate::weapon_items::give_weapons_loadout;
+use crate::weapon_plugin::WeaponServerRegistry;
 
 const HIT_DAMAGE_ARG: FloatArgument = FloatArgument {
     min: 0.0,
@@ -174,6 +176,7 @@ enum S0Branch {
     RadioTestTxStopAll,
     RadioStatus,
     GiveMedkit,
+    GiveWeapons,
     MedPreset {
         target_npc: bool,
         effect: &'static str,
@@ -318,6 +321,10 @@ fn build_s0_command(
         .literal(root, "give_medkit")
         .runs(S0Branch::GiveMedkit)
         .id()?;
+    let _ = r
+        .literal(root, "give_weapons")
+        .runs(S0Branch::GiveWeapons)
+        .id()?;
     let med = r.literal(root, "med").id()?;
     for (target_lit, target_npc) in [("self", false), ("npc", true)] {
         let t_node = r.literal(med, target_lit).id()?;
@@ -393,6 +400,7 @@ type S0PlayerQuery<'w, 's> = Query<
 struct S0RadioWorld<'w, 's> {
     radio_state: Option<ResMut<'w, RadioServerState>>,
     jammer_registry: Option<Res<'w, EwJammerRegistry>>,
+    weapon_registry: Option<Res<'w, WeaponServerRegistry>>,
     custom_data: Query<'w, 's, &'static CustomData>,
     table: Option<Res<'w, ItemTable>>,
     vanilla_requests: Option<Res<'w, VanillaInventoryRequests>>,
@@ -1213,6 +1221,51 @@ fn run_s0_command(
             );
             Ok(granted as i32)
         }
+        S0Branch::GiveWeapons => {
+            let Some(session) = caller_session else {
+                return Err(CommandFailure::failed());
+            };
+            let Some((p_entity, _, _, _, _, slots, game_mode)) = world
+                .players
+                .iter()
+                .find(|(_, o, _, _, _, _, _)| o.0 == session)
+            else {
+                return Err(CommandFailure::failed());
+            };
+            let Some(slots) = slots else {
+                return Err(CommandFailure(Text::text("Инвентарь игрока недоступен")));
+            };
+            let fallback_registry;
+            let catalog = match radio.weapon_registry.as_deref() {
+                Some(reg) => reg.catalog(),
+                None => {
+                    fallback_registry = WeaponServerRegistry::load_default();
+                    fallback_registry.catalog()
+                }
+            };
+            let granted = give_weapons_loadout(
+                p_entity,
+                slots,
+                game_mode,
+                catalog,
+                radio.table.as_deref(),
+                radio.vanilla_requests.is_some(),
+                radio.fallback_source.as_deref().map(|r| r.0),
+                &mut commands,
+            );
+            if granted == 0 {
+                return Err(CommandFailure(Text::text(
+                    "Нет свободных слотов в инвентаре для комплекта вооружения",
+                )));
+            }
+            output.success(
+                &call.invocation,
+                format!("Выдан комплект стрелкового оружия и обвесов ({granted}/24 предметов)")
+                    .into_text(),
+                Feedback::Source,
+            );
+            Ok(granted as i32)
+        }
         S0Branch::MedPreset {
             target_npc,
             effect,
@@ -1701,6 +1754,7 @@ mod tests {
         let mut scratch = ParseScratch::default();
         for cmd in [
             "s0 give_medkit",
+            "s0 give_weapons",
             "s0 med self tox",
             "s0 med self tox 0.9",
             "s0 med self light_bleed right_arm 0.4",
