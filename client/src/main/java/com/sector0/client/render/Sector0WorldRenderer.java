@@ -4773,7 +4773,8 @@ public final class Sector0WorldRenderer {
 				scopeDof = WeaponShaderBridge.computeScopePeripheralDof01(
 					ws.adsProgress01(), shaderTier, Sector0ShaderConfig.scopePeripheralDofEnabled()
 				);
-				chrom = shaderTier != Sector0ShaderConfig.ShaderTier.OFF ? 0.0045f : 0.0f;
+				float chromFade = Math.clamp((ws.adsProgress01() - 0.78f) / 0.17f, 0.0f, 1.0f);
+				chrom = shaderTier != Sector0ShaderConfig.ShaderTier.OFF ? (0.0045f * chromFade) : 0.0f;
 			}
 		}
 

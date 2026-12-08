@@ -490,13 +490,13 @@ public final class WeaponOpticReticleRenderer {
 		boolean holding = ws.isHoldingFirearm()
 			&& !ws.isCustomizeMode()
 			&& Sector0ClientMod.worldState().localSeat().isEmpty();
-		if (holding) {
+		if (holding && mc.options != null && mc.options.getCameraType().isFirstPerson()) {
 			String opticId = ws.equippedAttachment(AttachSlotKind.OPTIC);
 			if ("optic_acog_ta31".equals(opticId)
 				&& isMagnifiedOcular3DActive(opticId, ws.isBackupIronsActive(), ws.adsProgress01(), ws.isCustomizeMode())
 				&& ws.adsProgress01() >= MAGNIFIED_SCOPE_ADS_THRESHOLD) {
 				String hint = "4×  [Колесо / LCtrl+ПКМ: 1×]";
-				gfx.centeredText(mc.font, hint, screenW / 2, screenH - 22, 0x99CBD6E2);
+				gfx.centeredText(mc.font, hint, screenW / 2, screenH - 38, 0x99CBD6E2);
 			}
 		}
 

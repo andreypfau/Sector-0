@@ -288,6 +288,8 @@ public final class Sector0Keybinds {
 	private static boolean prevJumpDown;
 	private static boolean prevArrowLeftOnFoot;
 	private static boolean prevArrowRightOnFoot;
+	private static float prevCustomizeGazeX = Float.NaN;
+	private static float prevCustomizeGazeY = Float.NaN;
 	private static boolean prevMountedCover;
 	private static float lastPlayerYawDeg;
 	private static float lastPlayerPitchDeg;
@@ -2572,6 +2574,8 @@ public final class Sector0Keybinds {
 		if ((weaponCustomize != null && weaponCustomize.consumeClick()) || qa.hunterKiller()) {
 			boolean nextCust = !ws.isCustomizeMode();
 			ws.setCustomizeMode(nextCust, selectedHotbar);
+			prevCustomizeGazeX = Float.NaN;
+			prevCustomizeGazeY = Float.NaN;
 			Sector0Network.send(new WeaponActionRequest(WeaponClientState.ACTION_TOGGLE_CUSTOMIZE, (byte) -1));
 		}
 
@@ -2581,12 +2585,19 @@ public final class Sector0Keybinds {
 				ws.setCustomizeMode(false, -1);
 				Sector0Network.send(new WeaponActionRequest(WeaponClientState.ACTION_TOGGLE_CUSTOMIZE, (byte) -1));
 			} else {
-				// Look-driven slot selection: wherever you look across the one-handed raised rifle selects that 3D slot!
+				// Look-driven slot selection: update only when gaze actually moves so arrow/QA slot cycling sticks!
 				int sw = client.getWindow().getGuiScaledWidth();
 				int sh = client.getWindow().getGuiScaledHeight();
 				float gazeX = WeaponClientState.customizeGazeScreenX(sw, ws.customizeGazeX());
 				float gazeY = WeaponClientState.customizeGazeScreenY(sh, ws.customizeGazeY());
-				ws.pickNearestSlotAtScreen(gazeX, gazeY, 260.0f).ifPresent(ws::setSelectedSlotKind);
+				if (!Float.isFinite(prevCustomizeGazeX) || !Float.isFinite(prevCustomizeGazeY)) {
+					prevCustomizeGazeX = gazeX;
+					prevCustomizeGazeY = gazeY;
+				} else if (Math.hypot(gazeX - prevCustomizeGazeX, gazeY - prevCustomizeGazeY) > 1.5f) {
+					ws.pickNearestSlotAtScreen(gazeX, gazeY, 260.0f).ifPresent(ws::setSelectedSlotKind);
+					prevCustomizeGazeX = gazeX;
+					prevCustomizeGazeY = gazeY;
+				}
 
 				boolean leftArr = InputConstants.isKeyDown(InputConstants.KEY_LEFT);
 				boolean rightArr = InputConstants.isKeyDown(InputConstants.KEY_RIGHT);
@@ -3635,6 +3646,8 @@ public final class Sector0Keybinds {
 		prevJumpDown = false;
 		prevArrowLeftOnFoot = false;
 		prevArrowRightOnFoot = false;
+		prevCustomizeGazeX = Float.NaN;
+		prevCustomizeGazeY = Float.NaN;
 		prevMountedCover = false;
 		hasLastPlayerLook = false;
 		prevMmbDown = false;
