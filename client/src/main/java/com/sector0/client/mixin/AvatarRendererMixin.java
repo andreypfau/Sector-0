@@ -71,17 +71,6 @@ public abstract class AvatarRendererMixin {
 		String leftId = EquipmentAssetRegistry.resolveHeldItemId(state.leftHandItemStack)
 			.filter(EquipmentAssetRegistry::isSector0ItemId)
 			.orElse(null);
-		boolean hasJammer = EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(rightId)
-			|| EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(leftId)
-			|| (peer != null && peer.jammerHeld());
-		if (hasJammer) {
-			// Clear vanilla proxy items (heavy_weighted_pressure_plate) and enforce two-handed carry pose.
-			state.rightHandItemState.clear();
-			state.leftHandItemState.clear();
-			state.rightArmPose = HumanoidModel.ArmPose.CROSSBOW_HOLD;
-			state.leftArmPose = HumanoidModel.ArmPose.CROSSBOW_HOLD;
-			return;
-		}
 
 		if (rightId == null && leftId == null) {
 			if (peerUav != null && EquipmentAssetRegistry.isSector0ItemId(peerUav.heldItemId())) {
@@ -99,9 +88,11 @@ public abstract class AvatarRendererMixin {
 			}
 		}
 
-		boolean twoHandedRight = EquipmentAssetRegistry.isTwoHandedItemId(rightId);
-		boolean twoHandedLeft = EquipmentAssetRegistry.isTwoHandedItemId(leftId);
-		if (twoHandedRight || (rightId == null && twoHandedLeft)) {
+		String twoHandedId = EquipmentWorldRenderer.resolveDominantTwoHandedItem(
+			rightId, leftId, state.mainArm == HumanoidArm.RIGHT
+		);
+		if (twoHandedId != null || (peer != null && peer.jammerHeld())) {
+			// Clear vanilla proxy items and enforce two-handed carry pose for any 2H Sector-0 item.
 			state.rightHandItemState.clear();
 			state.leftHandItemState.clear();
 			state.rightArmPose = HumanoidModel.ArmPose.CROSSBOW_HOLD;

@@ -305,8 +305,8 @@ public final class EquipmentWorldRenderer {
 
 	/**
 	 * Builds live {@code stick_left} and {@code stick_right} rotations in Bedrock geo coordinates.
-	 * {@code axisY > 0} tilts stick upward ({@code +rotXRad}); {@code axisX > 0} tilts stick right
-	 * in 1st-person view ({@code -rotYRad} after geo X-mirror + 180-deg Y view turn).
+	 * Geo X-mirror + 1P YP 180° places {@code stick_right} (-X_geo) on screen-left and
+	 * {@code stick_left} (+X_geo) on screen-right, so viewer left/right inputs map accordingly.
 	 */
 	public static Map<String, BoneMotion> buildControllerMotions(
 		float leftX,
@@ -315,9 +315,28 @@ public final class EquipmentWorldRenderer {
 		float rightY
 	) {
 		return Map.of(
-			"stick_left", new BoneMotion(0.0f, 0.0f, 0.0f, computeStickTiltRad(leftY), -computeStickTiltRad(leftX), 0.0f),
-			"stick_right", new BoneMotion(0.0f, 0.0f, 0.0f, computeStickTiltRad(rightY), -computeStickTiltRad(rightX), 0.0f)
+			"stick_right", new BoneMotion(0.0f, 0.0f, 0.0f, computeStickTiltRad(leftY), -computeStickTiltRad(leftX), 0.0f),
+			"stick_left", new BoneMotion(0.0f, 0.0f, 0.0f, computeStickTiltRad(rightY), -computeStickTiltRad(rightX), 0.0f)
 		);
+	}
+
+	/**
+	 * Resolves the dominant held two-handed Sector-0 item ID across left and right hands,
+	 * preferring the player's main arm when both hands hold two-handed items.
+	 */
+	public static String resolveDominantTwoHandedItem(String rightId, String leftId, boolean rightHanded) {
+		boolean right2h = EquipmentAssetRegistry.isTwoHandedItemId(rightId);
+		boolean left2h = EquipmentAssetRegistry.isTwoHandedItemId(leftId);
+		if (right2h && left2h) {
+			return rightHanded ? rightId : leftId;
+		}
+		if (right2h) {
+			return rightId;
+		}
+		if (left2h) {
+			return leftId;
+		}
+		return null;
 	}
 
 	public static float computeFpvGogglesVisorPitchDeg(boolean lowered) {
@@ -765,19 +784,13 @@ public final class EquipmentWorldRenderer {
 		poseStack.rotateDegrees(Axis.XP, (fph.viewXRot - fph.xBob) * 0.1f);
 		poseStack.rotateDegrees(Axis.YP, (fph.viewYRot - fph.yBob) * 0.1f);
 
-		String twoHandedId = null;
-		boolean mainTwoHanded = false;
-		if (EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(mainId) || EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(offId)) {
-			twoHandedId = EquipmentAssetRegistry.ID_EW_JAMMER_DOME;
-			mainTwoHanded = EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(mainId);
-		} else if (EquipmentAssetRegistry.isTwoHandedItemId(mainId)) {
-			twoHandedId = mainId;
-			mainTwoHanded = true;
-		} else if (mainId == null && EquipmentAssetRegistry.isTwoHandedItemId(offId)) {
-			twoHandedId = offId;
-		}
+		boolean rightHanded = avatarState.mainArm == HumanoidArm.RIGHT;
+		String rightId = rightHanded ? mainId : offId;
+		String leftId = rightHanded ? offId : mainId;
+		String twoHandedId = resolveDominantTwoHandedItem(rightId, leftId, rightHanded);
 
 		if (twoHandedId != null) {
+			boolean mainTwoHanded = twoHandedId.equals(mainId);
 			float equipProgress = mainTwoHanded
 				? (1.0f - Mth.lerp(partialTicks, fph.oldMainHandHeight, fph.mainHandHeight))
 				: (1.0f - Mth.lerp(partialTicks, fph.oldOffHandHeight, fph.offHandHeight));
@@ -1222,43 +1235,35 @@ public final class EquipmentWorldRenderer {
 			submitThirdPersonHeadGoggles(model, poseStack, collector, packedLight, state.id, gogglesLowered);
 		}
 
-		String mainId = EquipmentAssetRegistry.resolveHeldItemId(state.rightHandItemStack)
+		String rightId = EquipmentAssetRegistry.resolveHeldItemId(state.rightHandItemStack)
 			.filter(EquipmentAssetRegistry::isSector0ItemId)
 			.orElse(null);
-		String offId = EquipmentAssetRegistry.resolveHeldItemId(state.leftHandItemStack)
+		String leftId = EquipmentAssetRegistry.resolveHeldItemId(state.leftHandItemStack)
 			.filter(EquipmentAssetRegistry::isSector0ItemId)
 			.orElse(null);
 		PeerRadioVisual peerRadio = radioState != null ? radioState.peerVisual(state.id).orElse(null) : null;
 
-		boolean hasJammer = EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(mainId)
-			|| EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(offId)
-			|| (peerRadio != null && peerRadio.jammerHeld());
-		if (hasJammer) {
-			submitThirdPersonJammer(model, poseStack, collector, packedLight, state.id, radioState, nowMs);
-			return;
-		}
-
-		if (mainId == null && offId == null) {
+		if (rightId == null && leftId == null) {
 			if (peerUav != null && EquipmentAssetRegistry.isSector0ItemId(peerUav.heldItemId())) {
 				if (state.mainArm == HumanoidArm.RIGHT) {
-					mainId = peerUav.heldItemId();
+					rightId = peerUav.heldItemId();
 				} else {
-					offId = peerUav.heldItemId();
+					leftId = peerUav.heldItemId();
 				}
 			} else if (peerRadio != null && peerRadio.radioHeld()) {
 				if (state.mainArm == HumanoidArm.RIGHT) {
-					mainId = EquipmentAssetRegistry.ID_TACTICAL_RADIO;
+					rightId = EquipmentAssetRegistry.ID_TACTICAL_RADIO;
 				} else {
-					offId = EquipmentAssetRegistry.ID_TACTICAL_RADIO;
+					leftId = EquipmentAssetRegistry.ID_TACTICAL_RADIO;
 				}
 			}
 		}
 
-		String twoHandedId = null;
-		if (EquipmentAssetRegistry.isTwoHandedItemId(mainId)) {
-			twoHandedId = mainId;
-		} else if (mainId == null && EquipmentAssetRegistry.isTwoHandedItemId(offId)) {
-			twoHandedId = offId;
+		String twoHandedId = resolveDominantTwoHandedItem(rightId, leftId, state.mainArm == HumanoidArm.RIGHT);
+		if (EquipmentAssetRegistry.ID_EW_JAMMER_DOME.equals(twoHandedId)
+			|| (twoHandedId == null && peerRadio != null && peerRadio.jammerHeld())) {
+			submitThirdPersonJammer(model, poseStack, collector, packedLight, state.id, radioState, nowMs);
+			return;
 		}
 		if (twoHandedId != null) {
 			submitThirdPersonTwoHandedItem(
@@ -1267,15 +1272,15 @@ public final class EquipmentWorldRenderer {
 			return;
 		}
 
-		if (mainId != null) {
+		if (rightId != null) {
 			submitThirdPersonSingleHandItem(
-				mainId, HumanoidArm.RIGHT, model, poseStack, collector, packedLight, state,
+				rightId, HumanoidArm.RIGHT, model, poseStack, collector, packedLight, state,
 				radioState, peerRadio, peerUav, isLocal, nowMs
 			);
 		}
-		if (offId != null) {
+		if (leftId != null) {
 			submitThirdPersonSingleHandItem(
-				offId, HumanoidArm.LEFT, model, poseStack, collector, packedLight, state,
+				leftId, HumanoidArm.LEFT, model, poseStack, collector, packedLight, state,
 				radioState, peerRadio, peerUav, isLocal, nowMs
 			);
 		}

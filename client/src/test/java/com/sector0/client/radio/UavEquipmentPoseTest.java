@@ -2,6 +2,7 @@ package com.sector0.client.radio;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.mojang.blaze3d.vertex.PoseStack;
@@ -111,30 +112,54 @@ class UavEquipmentPoseTest {
 		assertEquals(0.0f, EquipmentWorldRenderer.computeStickTiltRad(Float.NaN), 1e-5f);
 
 		EquipmentAssetRegistry registry = new EquipmentAssetRegistry();
+		Matrix4f firstPersonViewYaw = new Matrix4f().rotateY((float) Math.PI);
 		for (String ctrlId : List.of(EquipmentAssetRegistry.ID_FPV_CONTROLLER, EquipmentAssetRegistry.ID_MAVIC_RC)) {
 			EquipmentAssets assets = registry.get(ctrlId);
-			float[] leftPivot = assets.geo().findBone("stick_left").orElseThrow().pivot();
-			float[] rightPivot = assets.geo().findBone("stick_right").orElseThrow().pivot();
-			Vector3f leftTipGeo = new Vector3f(leftPivot[0], leftPivot[1], leftPivot[2] - 1.5f);
-			Vector3f rightTipGeo = new Vector3f(rightPivot[0], rightPivot[1], rightPivot[2] - 1.5f);
+			float[] stickRightPivot = assets.geo().findBone("stick_right").orElseThrow().pivot();
+			float[] stickLeftPivot = assets.geo().findBone("stick_left").orElseThrow().pivot();
+			// Both sticks protrude along -Z_geo; 1P view (Axis.YP 180°) maps geo -X ("stick_right") to screen-left (x < 0)
+			// and geo +X ("stick_left") to screen-right (x > 0).
+			Vector3f screenLeftTipGeo = new Vector3f(stickRightPivot[0], stickRightPivot[1], stickRightPivot[2] - 1.5f);
+			Vector3f screenRightTipGeo = new Vector3f(stickLeftPivot[0], stickLeftPivot[1], stickLeftPivot[2] - 1.5f);
 
 			Map<String, Matrix4f> neutralMats = EquipmentWorldRenderer.resolveEquipmentBones(
 				assets.geo(), assets.unitsPerMeter(), EquipmentWorldRenderer.buildControllerMotions(0.0f, 0.0f, 0.0f, 0.0f)
 			);
-			Map<String, Matrix4f> tiltedMats = EquipmentWorldRenderer.resolveEquipmentBones(
-				assets.geo(), assets.unitsPerMeter(), EquipmentWorldRenderer.buildControllerMotions(-1.0f, 1.0f, 1.0f, -1.0f)
+			Map<String, Matrix4f> leftOnlyMats = EquipmentWorldRenderer.resolveEquipmentBones(
+				assets.geo(), assets.unitsPerMeter(), EquipmentWorldRenderer.buildControllerMotions(-1.0f, 1.0f, 0.0f, 0.0f)
+			);
+			Map<String, Matrix4f> rightOnlyMats = EquipmentWorldRenderer.resolveEquipmentBones(
+				assets.geo(), assets.unitsPerMeter(), EquipmentWorldRenderer.buildControllerMotions(0.0f, 0.0f, 1.0f, -1.0f)
 			);
 
-			Vector3f leftTipNeutral = neutralMats.get("stick_left").transformPosition(new Vector3f(leftTipGeo));
-			Vector3f leftTipTilted = tiltedMats.get("stick_left").transformPosition(new Vector3f(leftTipGeo));
-			Vector3f rightTipNeutral = neutralMats.get("stick_right").transformPosition(new Vector3f(rightTipGeo));
-			Vector3f rightTipTilted = tiltedMats.get("stick_right").transformPosition(new Vector3f(rightTipGeo));
+			Vector3f leftStickNeutral1P = firstPersonViewYaw.transformPosition(
+				neutralMats.get("stick_right").transformPosition(new Vector3f(screenLeftTipGeo))
+			);
+			Vector3f rightStickNeutral1P = firstPersonViewYaw.transformPosition(
+				neutralMats.get("stick_left").transformPosition(new Vector3f(screenRightTipGeo))
+			);
+			assertTrue(leftStickNeutral1P.x < -0.05f, ctrlId + " screen-left stick must sit at x < 0 in 1P view");
+			assertTrue(rightStickNeutral1P.x > 0.05f, ctrlId + " screen-right stick must sit at x > 0 in 1P view");
 
-			assertTrue(leftTipTilted.y > leftTipNeutral.y + 0.01f, ctrlId + " stick_left +Y input must tilt tip upward");
-			assertTrue(rightTipTilted.y < rightTipNeutral.y - 0.01f, ctrlId + " stick_right -Y input must tilt tip downward");
-			// After YP 180° in 1P view, viewX = -modelX: left input (-1) -> +modelX -> -viewX (left); right input (+1) -> -modelX -> +viewX (right).
-			assertTrue(leftTipTilted.x > leftTipNeutral.x + 0.01f, ctrlId + " stick_left -X input must tilt toward left side of screen");
-			assertTrue(rightTipTilted.x < rightTipNeutral.x - 0.01f, ctrlId + " stick_right +X input must tilt toward right side of screen");
+			Vector3f leftDriven1P = firstPersonViewYaw.transformPosition(
+				leftOnlyMats.get("stick_right").transformPosition(new Vector3f(screenLeftTipGeo))
+			);
+			Vector3f rightStationary1P = firstPersonViewYaw.transformPosition(
+				leftOnlyMats.get("stick_left").transformPosition(new Vector3f(screenRightTipGeo))
+			);
+			assertTrue(leftDriven1P.x < leftStickNeutral1P.x - 0.01f, ctrlId + " left input -1 must tilt screen-left stick left (more negative x)");
+			assertTrue(leftDriven1P.y > leftStickNeutral1P.y + 0.01f, ctrlId + " left input +1 must tilt screen-left stick upward");
+			assertEquals(0.0f, rightStationary1P.distance(rightStickNeutral1P), 1e-5f, ctrlId + " left input must not move screen-right stick");
+
+			Vector3f rightDriven1P = firstPersonViewYaw.transformPosition(
+				rightOnlyMats.get("stick_left").transformPosition(new Vector3f(screenRightTipGeo))
+			);
+			Vector3f leftStationary1P = firstPersonViewYaw.transformPosition(
+				rightOnlyMats.get("stick_right").transformPosition(new Vector3f(screenLeftTipGeo))
+			);
+			assertTrue(rightDriven1P.x > rightStickNeutral1P.x + 0.01f, ctrlId + " right input +1 must tilt screen-right stick right (more positive x)");
+			assertTrue(rightDriven1P.y < rightStickNeutral1P.y - 0.01f, ctrlId + " right input -1 must tilt screen-right stick downward");
+			assertEquals(0.0f, leftStationary1P.distance(leftStickNeutral1P), 1e-5f, ctrlId + " right input must not move screen-left stick");
 		}
 
 		EquipmentWorldRenderer.setControllerStickInput(0.5f, -0.5f, -0.25f, 0.75f);
@@ -265,5 +290,58 @@ class UavEquipmentPoseTest {
 		), "ground beyond interact range must reject launcher silhouette");
 		assertTrue(UavAssetRegistry.shared().tryGet(EquipmentAssetRegistry.ID_SHAHED_LAUNCHER_RAIL).isPresent());
 		assertTrue(UavAssetRegistry.shared().tryGet(EquipmentAssetRegistry.ID_LANCET_3_CATAPULT).isPresent());
+	}
+
+	@Test
+	void resolvesDominantTwoHandedItemAcrossMainArmOffhandAndDualHandCases() {
+		// Right-handed main hand 2H (alone or with 1H offhand).
+		assertEquals(
+			EquipmentAssetRegistry.ID_FPV_CONTROLLER,
+			EquipmentWorldRenderer.resolveDominantTwoHandedItem(EquipmentAssetRegistry.ID_FPV_CONTROLLER, null, true)
+		);
+		assertEquals(
+			EquipmentAssetRegistry.ID_UAV_TABLET,
+			EquipmentWorldRenderer.resolveDominantTwoHandedItem(
+				EquipmentAssetRegistry.ID_UAV_TABLET, EquipmentAssetRegistry.ID_TACTICAL_RADIO, true
+			)
+		);
+
+		// Left-handed player (rightHanded=false): 2H in left main hand + 1H grenade in right offhand.
+		assertEquals(
+			EquipmentAssetRegistry.ID_UAV_TABLET,
+			EquipmentWorldRenderer.resolveDominantTwoHandedItem(
+				EquipmentAssetRegistry.ID_M67_GRENADE, EquipmentAssetRegistry.ID_UAV_TABLET, false
+			)
+		);
+
+		// Right-handed 1H main + 2H offhand: 2H offhand must dominate rather than vanishing.
+		assertEquals(
+			EquipmentAssetRegistry.ID_MAVIC_RC,
+			EquipmentWorldRenderer.resolveDominantTwoHandedItem(
+				EquipmentAssetRegistry.ID_TACTICAL_RADIO, EquipmentAssetRegistry.ID_MAVIC_RC, true
+			)
+		);
+
+		// Dual 2H items: prefer the player's main arm.
+		assertEquals(
+			EquipmentAssetRegistry.ID_UAV_TABLET,
+			EquipmentWorldRenderer.resolveDominantTwoHandedItem(
+				EquipmentAssetRegistry.ID_UAV_TABLET, EquipmentAssetRegistry.ID_FPV_CONTROLLER, true
+			)
+		);
+		assertEquals(
+			EquipmentAssetRegistry.ID_FPV_CONTROLLER,
+			EquipmentWorldRenderer.resolveDominantTwoHandedItem(
+				EquipmentAssetRegistry.ID_UAV_TABLET, EquipmentAssetRegistry.ID_FPV_CONTROLLER, false
+			)
+		);
+
+		// Dual 1H items yield null so single-hand renderers handle both hands.
+		assertNull(
+			EquipmentWorldRenderer.resolveDominantTwoHandedItem(
+				EquipmentAssetRegistry.ID_TACTICAL_RADIO, EquipmentAssetRegistry.ID_M67_GRENADE, true
+			)
+		);
+		assertNull(EquipmentWorldRenderer.resolveDominantTwoHandedItem(null, null, false));
 	}
 }
