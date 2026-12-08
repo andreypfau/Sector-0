@@ -6,7 +6,7 @@ use bevy_app::{App, SubApp, TaskPoolOptions, TaskPoolPlugin};
 use bevy_asset::AssetPlugin;
 use bevy_ecs::entity::Entity;
 use bevy_ecs::message::Messages;
-use bevy_ecs::prelude::With;
+use bevy_ecs::prelude::{DetectChanges, With};
 use bevy_ecs::system::RunSystemOnce;
 use bevy_ecs::world::World;
 use bevy_math::{DVec3, Vec2};
@@ -1592,6 +1592,11 @@ fn rq20_mission_launch_retarget_rth_and_tablet_feed() {
                     fw.waypoints.is_empty(),
                     "RTH must clear remaining outbound waypoints"
                 );
+                assert_eq!(
+                    fw.phase,
+                    UavFlightPhase::HandLaunchClimb,
+                    "RTH during hand-launch climb must preserve HandLaunchClimb phase"
+                );
                 assert!(
                     fw.target_pos.x.abs() < 5.0 && fw.target_pos.z.abs() < 5.0,
                     "RTH must retarget RQ-20 back to operator/home, got {:?}",
@@ -1600,6 +1605,126 @@ fn rq20_mission_launch_retarget_rth_and_tablet_feed() {
             }
             _ => panic!("expected fixed wing"),
         }
+    }
+
+    // Also verify RTH clears optical lock on fixed-wing.
+    {
+        let world = s.dim_world();
+        let mut reg = world.resource_mut::<UavRegistry>();
+        let u = reg.find_uav_mut(spawn.uav_id).unwrap();
+        u.optical_lock_vehicle_id = 42;
+        u.optical_lock_point = Some(GlamDVec3::new(100.0, ground_y + 1.0, -100.0));
+        if let UavFlightDynamics::FixedWing(fw) = &mut u.dynamics {
+            fw.phase = UavFlightPhase::OpticalTerminalLock;
+        }
+    }
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavCommand(UavCommandMsg {
+            uav_id: spawn.uav_id,
+            action: 3, // ReturnToHome
+            new_target_pos: None,
+        }),
+    );
+    s.ticks_all(1);
+    {
+        let world = s.dim_world();
+        let u = world
+            .resource::<UavRegistry>()
+            .find_uav(spawn.uav_id)
+            .unwrap();
+        assert_eq!(
+            u.optical_lock_vehicle_id, 0,
+            "RTH must clear optical_lock_vehicle_id"
+        );
+        assert_eq!(
+            u.optical_lock_point, None,
+            "RTH must clear optical_lock_point"
+        );
+        let UavFlightDynamics::FixedWing(fw) = &u.dynamics else {
+            panic!("expected fixed wing");
+        };
+        assert_ne!(
+            fw.phase,
+            UavFlightPhase::OpticalTerminalLock,
+            "RTH must exit OpticalTerminalLock"
+        );
+    }
+
+    // Verify RQ-20 launch order honors cruise_alt_max_m = 260.0 (not clamped to 220.0).
+    assert!(s.give_item(op, ITEM_ID_RQ20_PUMA, 2, Some(2)));
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLaunchOrder(UavLaunchOrderMsg {
+            launcher_id: 0,
+            uav_spec_id: ITEM_ID_RQ20_PUMA.to_owned(),
+            terminal_mode: 1,
+            default_cruise_alt_m: 250.0,
+            dive_angle_deg: 45.0,
+            orbit_radius_m: 110.0,
+            waypoints: Vec::new(),
+            target_pos: [80.0, ground_y, -140.0],
+        }),
+    );
+    let pkts = s.ticks_all(2);
+    let high_spawn = decode_all_packets(&pkts)
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavSpawn(sp) => Some(sp),
+            _ => None,
+        })
+        .expect("RQ-20 at 250 m cruise altitude must spawn");
+    {
+        let world = s.dim_world();
+        let u = world
+            .resource::<UavRegistry>()
+            .find_uav(high_spawn.uav_id)
+            .unwrap();
+        let UavFlightDynamics::FixedWing(fw) = &u.dynamics else {
+            panic!("expected fixed wing");
+        };
+        assert!(
+            (fw.default_cruise_alt_m - 250.0).abs() < 0.1,
+            "RQ-20 cruise_alt must clamp to spec max 260.0 (not 220.0), got {}",
+            fw.default_cruise_alt_m
+        );
+    }
+
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavLaunchOrder(UavLaunchOrderMsg {
+            launcher_id: 0,
+            uav_spec_id: ITEM_ID_RQ20_PUMA.to_owned(),
+            terminal_mode: 1,
+            default_cruise_alt_m: 295.0,
+            dive_angle_deg: 45.0,
+            orbit_radius_m: 90.0,
+            waypoints: Vec::new(),
+            target_pos: [90.0, ground_y, -160.0],
+        }),
+    );
+    let pkts = s.ticks_all(2);
+    let clamped_spawn = decode_all_packets(&pkts)
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavSpawn(sp) => Some(sp),
+            _ => None,
+        })
+        .expect("RQ-20 at 295 m cruise altitude must clamp to 260 m");
+    {
+        let world = s.dim_world();
+        let u = world
+            .resource::<UavRegistry>()
+            .find_uav(clamped_spawn.uav_id)
+            .unwrap();
+        let UavFlightDynamics::FixedWing(fw) = &u.dynamics else {
+            panic!("expected fixed wing");
+        };
+        assert!(
+            (fw.default_cruise_alt_m - 260.0).abs() < 0.1,
+            "RQ-20 cruise_alt above 260.0 must clamp to spec max 260.0, got {}",
+            fw.default_cruise_alt_m
+        );
     }
 }
 
@@ -1650,12 +1775,13 @@ fn strategic_camera_view_hysteresis_skips_redundant_inserts() {
         })
         .expect("mavic spawned");
 
-    let init_view = {
+    let (init_view, init_change_tick) = {
         let world = s.dim_world();
-        *world
+        let view_ref = world
             .entity(op)
-            .get::<StrategicCameraView>()
-            .expect("StrategicCameraView attached")
+            .get_ref::<StrategicCameraView>()
+            .expect("StrategicCameraView attached");
+        (*view_ref, view_ref.last_changed())
     };
     assert_eq!(init_view.radius, 8);
     assert_eq!((init_view.center.x, init_view.center.z), (0, -1));
@@ -1668,15 +1794,20 @@ fn strategic_camera_view_hysteresis_skips_redundant_inserts() {
             q.prev_pos = q.pos;
         }
     }
-    s.ticks_all(2);
-    let after_1_chunk = {
+    s.ticks_all(4);
+    let (after_1_chunk, after_1_tick) = {
         let world = s.dim_world();
-        *world.entity(op).get::<StrategicCameraView>().unwrap()
+        let view_ref = world.entity(op).get_ref::<StrategicCameraView>().unwrap();
+        (*view_ref, view_ref.last_changed())
     };
     assert_eq!(
         (after_1_chunk.center.x, after_1_chunk.center.z),
         (0, -1),
         "1-chunk UAV shift must stay inside hysteresis deadband without shifting StrategicCameraView"
+    );
+    assert_eq!(
+        after_1_tick, init_change_tick,
+        "1-chunk UAV shift must NOT redundantly re-insert / trigger Changed<StrategicCameraView>"
     );
 
     {
@@ -1688,13 +1819,278 @@ fn strategic_camera_view_hysteresis_skips_redundant_inserts() {
         }
     }
     s.ticks_all(2);
-    let after_2_chunks = {
+    let (after_2_chunks, after_2_tick) = {
         let world = s.dim_world();
-        *world.entity(op).get::<StrategicCameraView>().unwrap()
+        let view_ref = world.entity(op).get_ref::<StrategicCameraView>().unwrap();
+        (*view_ref, view_ref.last_changed())
     };
     assert_eq!(
         (after_2_chunks.center.x, after_2_chunks.center.z),
         (2, -1),
         "2-chunk UAV shift must update StrategicCameraView center"
+    );
+    assert_ne!(
+        after_2_tick, init_change_tick,
+        "2-chunk UAV shift must update StrategicCameraView and advance its change tick"
+    );
+}
+
+#[test]
+fn soft_landed_mavic_persists_and_angled_ground_fpv_takes_off_cleanly() {
+    let mut s = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_, op_sess) = s.join_player_facing(
+        OP_UUID,
+        "TakeoffOp",
+        DVec3::new(0.0, ground_y, 0.0),
+        0.0,
+        0.0,
+    );
+    let op = s.player_entity(op_sess);
+    assert!(s.give_item(op, ITEM_ID_MAVIC_3T, 1, Some(1)));
+    assert!(s.give_item(op, ITEM_ID_UAV_BATTERY, 2, Some(2)));
+    assert!(s.give_item(op, ITEM_ID_MAVIC_RC, 1, Some(3)));
+    assert!(s.give_item(op, ITEM_ID_FPV_QUAD_10, 1, Some(4)));
+    assert!(s.give_item(op, ITEM_ID_PG7VL_WARHEAD, 1, Some(5)));
+    assert!(s.give_item(op, ITEM_ID_FPV_CONTROLLER, 1, Some(6)));
+    assert!(s.give_item(op, ITEM_ID_FPV_GOGGLES, 1, Some(7)));
+
+    // Build an elevated stone landing pad (`y = GROUND_SURFACE_Y + 4`, top at `ground_y + 5.0`)
+    // so we exercise the voxel-hit soft-landing branch directly as well as flat ground landing.
+    for x in 3..=7 {
+        for z in -7..=-3 {
+            s.set_block(x, GROUND_SURFACE_Y + 4, z, "minecraft:stone");
+        }
+    }
+    s.ticks_all(2);
+
+    // (a) Spawn Mavic 3T, soft-land it onto the elevated stone pad, and verify it persists across
+    // subsequent ticks (both stationary and gently lifting off) without crashing.
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 5,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, 0.0, -1.0],
+            drone_id: ITEM_ID_MAVIC_3T.to_owned(),
+            battery_installed: true,
+            payload_id: String::new(),
+            fiber_spool: false,
+        }),
+    );
+    s.ticks_all(1);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 3,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, 0.0, -1.0],
+            drone_id: ITEM_ID_MAVIC_3T.to_owned(),
+            battery_installed: true,
+            payload_id: String::new(),
+            fiber_spool: false,
+        }),
+    );
+    let mavic_id = decode_all_packets(&s.ticks_all(2))
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavSpawn(sp) => Some(sp.uav_id),
+            _ => None,
+        })
+        .expect("Mavic 3T spawned");
+
+    {
+        let world = s.dim_world();
+        let mut reg = world.resource_mut::<UavRegistry>();
+        let u = reg.find_uav_mut(mavic_id).unwrap();
+        if let UavFlightDynamics::Quad(q) = &mut u.dynamics {
+            q.flight_time_s = 1.0;
+            q.pos = GlamDVec3::new(5.5, ground_y + 5.35, -4.5);
+            q.prev_pos = q.pos;
+            q.vel = GlamDVec3::new(0.0, -1.8, 0.0);
+        }
+    }
+    // Descend gently to touch the stone pad, then stay landed for 15 ticks.
+    for seq in 1..=8_u32 {
+        s.send_sector0(
+            op_sess,
+            &ClientMessage::FpvControlInput(FpvControlInputMsg {
+                uav_id: mavic_id,
+                seq,
+                flight_mode: 2, // HoverRecon
+                throttle: -0.35,
+                pitch: 0.0,
+                roll: 0.0,
+                yaw: 0.0,
+                cam_tilt_deg: -25.0,
+                flags: 0,
+            }),
+        );
+        s.ticks_all(1);
+    }
+    let persist_pkts = s.ticks_all(15);
+    let persist_msgs = decode_all_packets(&persist_pkts);
+    assert!(
+        persist_msgs
+            .iter()
+            .all(|m| !matches!(m, ServerMessage::UavDespawn(d) if d.uav_id == mavic_id)),
+        "soft-landed Mavic 3T must NOT crash on subsequent ticks"
+    );
+    {
+        let world = s.dim_world();
+        let u = world
+            .resource::<UavRegistry>()
+            .find_uav(mavic_id)
+            .expect("soft-landed Mavic 3T must remain active in registry");
+        assert!(
+            (u.pos().y - (ground_y + 5.04)).abs() < 0.2,
+            "Mavic 3T must rest cleanly on pad surface, got y={}",
+            u.pos().y
+        );
+    }
+    // Also verify soft-landed Mavic can take off cleanly at an angle off the pad.
+    for seq in 9..=18_u32 {
+        s.send_sector0(
+            op_sess,
+            &ClientMessage::FpvControlInput(FpvControlInputMsg {
+                uav_id: mavic_id,
+                seq,
+                flight_mode: 2,
+                throttle: 0.55,
+                pitch: 0.35,
+                roll: 0.15,
+                yaw: 0.0,
+                cam_tilt_deg: -25.0,
+                flags: 0,
+            }),
+        );
+        s.ticks_all(1);
+    }
+    {
+        let world = s.dim_world();
+        let u = world
+            .resource::<UavRegistry>()
+            .find_uav(mavic_id)
+            .expect("Mavic 3T must survive angled liftoff from pad");
+        assert!(
+            u.pos().y > ground_y + 5.6,
+            "Mavic 3T must lift cleanly off pad, got y={}",
+            u.pos().y
+        );
+    }
+
+    // Verify quad UAV_CMD_RTH resets stale rth_altitude_target_y and preserves grounded_idle on 0-battery quads.
+    {
+        let world = s.dim_world();
+        let mut reg = world.resource_mut::<UavRegistry>();
+        if let UavFlightDynamics::Quad(q) = &mut reg.find_uav_mut(mavic_id).unwrap().dynamics {
+            q.rth_altitude_target_y = Some(ground_y + 123.0);
+            q.grounded_idle = true;
+            q.remaining_battery_s = 0.0;
+        }
+    }
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavCommand(UavCommandMsg {
+            uav_id: mavic_id,
+            action: 3, // ReturnToHome
+            new_target_pos: Some([12.0, ground_y, -14.0]),
+        }),
+    );
+    s.ticks_all(1);
+    {
+        let world = s.dim_world();
+        let u = world.resource::<UavRegistry>().find_uav(mavic_id).unwrap();
+        let UavFlightDynamics::Quad(q) = &u.dynamics else {
+            panic!("expected quad");
+        };
+        assert_eq!(
+            q.rth_altitude_target_y, None,
+            "quad RTH retarget must reset stale rth_altitude_target_y"
+        );
+        assert!(
+            q.grounded_idle,
+            "quad RTH must NOT clear grounded_idle when battery is depleted"
+        );
+    }
+
+    // Exit Mavic feed before placing FPV quad.
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavCameraSwitch(UavCameraSwitchMsg {
+            action: 1, // ExitFeed
+            uav_id: 0,
+        }),
+    );
+    s.ticks_all(1);
+
+    // (b) Ground-placed fpv_quad_10 taking off with angled pitch/roll (`pitch = 0.35, throttle = 0.55`)
+    // must lift off cleanly without floor self-collision!
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 6, // PlaceQuadGround
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, -0.5, -0.866],
+            drone_id: ITEM_ID_FPV_QUAD_10.to_owned(),
+            battery_installed: true,
+            payload_id: ITEM_ID_PG7VL_WARHEAD.to_owned(),
+            fiber_spool: false,
+        }),
+    );
+    let fpv_id = decode_all_packets(&s.ticks_all(2))
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavSpawn(sp) => Some(sp.uav_id),
+            _ => None,
+        })
+        .expect("ground-placed FPV spawned");
+
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavCameraSwitch(UavCameraSwitchMsg {
+            action: 0, // EnterFeed
+            uav_id: fpv_id,
+        }),
+    );
+    s.ticks_all(1);
+
+    let mut takeoff_pkts = Vec::new();
+    for seq in 1..=16_u32 {
+        s.send_sector0(
+            op_sess,
+            &ClientMessage::FpvControlInput(FpvControlInputMsg {
+                uav_id: fpv_id,
+                seq,
+                flight_mode: 0,
+                throttle: 0.55,
+                pitch: 0.35,
+                roll: 0.20,
+                yaw: 0.0,
+                cam_tilt_deg: 25.0,
+                flags: FPV_INPUT_FLAG_MOTORS_ARMED,
+            }),
+        );
+        takeoff_pkts.extend(s.ticks_all(1));
+    }
+    let takeoff_msgs = decode_all_packets(&takeoff_pkts);
+    assert!(
+        takeoff_msgs
+            .iter()
+            .all(|m| !matches!(m, ServerMessage::UavDespawn(d) if d.uav_id == fpv_id)),
+        "ground-placed FPV taking off with angled pitch=0.35/roll=0.20/throttle=0.55 must NOT self-collide with floor"
+    );
+    let world = s.dim_world();
+    let u = world
+        .resource::<UavRegistry>()
+        .find_uav(fpv_id)
+        .expect("ground-placed FPV must stay alive after angled takeoff");
+    assert!(
+        u.pos().y > ground_y + 1.5,
+        "ground-placed FPV must gain clean altitude on angled takeoff, got y={}",
+        u.pos().y
     );
 }

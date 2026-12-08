@@ -798,6 +798,7 @@ impl UavRegistry {
         player: Entity,
         intentional_exit: bool,
     ) -> Option<u32> {
+        self.last_stream_chunk.remove(&player);
         let prev_id = self.live_cameras.remove(&player)?;
         if let Some(uav) = self.find_uav_mut(prev_id) {
             if uav.operator_live == Some(player) {
@@ -1749,7 +1750,6 @@ fn force_detach_player_camera(
     commands: &mut Commands,
     packets: &mut MessageWriter<OutboundPlayerPacket>,
 ) {
-    registry.last_stream_chunk.remove(&player);
     let Some(_prev) = registry.detach_operator_camera(player, intentional_exit) else {
         if has_stream_marker {
             commands
@@ -3603,14 +3603,20 @@ fn handle_launch_order(
         );
         let origin = player_eye_pos(tf) + fwd_h * 0.8 + DVec3::Y * 0.2;
         let min_alt = puma_spec.flight.cruise_alt_min_m.max(35.0);
-        let max_alt = puma_spec.flight.cruise_alt_max_m.clamp(min_alt, 220.0);
-        let cruise_alt = finite_f32(
-            msg.default_cruise_alt_m,
-            puma_spec.flight.cruise_alt_default_m,
-        )
-        .clamp(min_alt, max_alt);
-        let orbit_r = finite_f32(msg.orbit_radius_m, puma_spec.flight.loiter_orbit_radius_m)
-            .clamp(45.0, 260.0);
+        let max_alt = puma_spec.flight.cruise_alt_max_m.max(min_alt);
+        let cruise_alt =
+            if msg.default_cruise_alt_m.is_finite() && msg.default_cruise_alt_m > 0.0 {
+                msg.default_cruise_alt_m
+            } else {
+                puma_spec.flight.cruise_alt_default_m
+            }
+            .clamp(min_alt, max_alt);
+        let orbit_r = if msg.orbit_radius_m.is_finite() && msg.orbit_radius_m > 0.0 {
+            msg.orbit_radius_m
+        } else {
+            puma_spec.flight.loiter_orbit_radius_m
+        }
+        .clamp(45.0, 260.0);
         let max_wp = usize::from(puma_spec.flight.max_waypoints);
         let waypoints: Vec<UavWaypointEntry> = msg
             .waypoints
@@ -4043,19 +4049,27 @@ fn handle_uav_command(
                 .unwrap_or_else(|| player_body_pos(tf));
             match &mut uav.dynamics {
                 UavFlightDynamics::FixedWing(fw) => {
+                    uav.optical_lock_vehicle_id = 0;
+                    uav.optical_lock_point = None;
+                    fw.clear_optical_lock();
                     fw.waypoints.clear();
                     fw.active_waypoint_idx = 0;
                     fw.target_pos = home_pos;
                     fw.terminal_mode = FixedWingTerminalMode::LoiterOrbit;
-                    if fw.phase != UavFlightPhase::BurningSpiral
-                        && fw.phase != UavFlightPhase::LoiterOrbit
-                    {
-                        fw.phase = UavFlightPhase::Cruise;
-                        fw.phase_time_s = 0.0;
-                    } else if fw.phase == UavFlightPhase::LoiterOrbit {
-                        let d_xz =
-                            DVec3::new(home_pos.x - fw.pos.x, 0.0, home_pos.z - fw.pos.z).length();
-                        if d_xz > f64::from(fw.orbit_radius_m * 1.4) {
+                    match fw.phase {
+                        UavFlightPhase::BurningSpiral
+                        | UavFlightPhase::RatoBoost
+                        | UavFlightPhase::HandLaunchClimb => {}
+                        UavFlightPhase::LoiterOrbit => {
+                            let d_xz =
+                                DVec3::new(home_pos.x - fw.pos.x, 0.0, home_pos.z - fw.pos.z)
+                                    .length();
+                            if d_xz > f64::from(fw.orbit_radius_m * 1.4) {
+                                fw.phase = UavFlightPhase::Cruise;
+                                fw.phase_time_s = 0.0;
+                            }
+                        }
+                        _ => {
                             fw.phase = UavFlightPhase::Cruise;
                             fw.phase_time_s = 0.0;
                         }
@@ -4063,9 +4077,12 @@ fn handle_uav_command(
                 }
                 UavFlightDynamics::Quad(q) => {
                     q.home_pos = home_pos;
+                    q.rth_altitude_target_y = None;
                     if q.params.supports_rth {
                         uav.rth_latched = true;
-                        q.grounded_idle = false;
+                        if q.remaining_battery_s > 0.0 && !q.engine_damaged {
+                            q.grounded_idle = false;
+                        }
                         q.detached_hover = false;
                     }
                 }
@@ -4645,7 +4662,8 @@ where
     uav.cached_occ_op
 }
 
-/// Inflated multi-probe swept voxel check so grazing and nose-tip impacts detonate on first contact.
+/// Inflated multi-probe swept voxel check bounded to airframe height so grazing/nose-tip hits
+/// detonate reliably without false floor self-collisions on landed or taking-off quads.
 #[allow(clippy::too_many_arguments)]
 fn sweep_uav_voxel_impact(
     dv: &DimensionView<'_>,
@@ -4655,56 +4673,88 @@ fn sweep_uav_voxel_impact(
     next: DVec3,
     seg_dir: DVec3,
     seg_len: f64,
-    radius_m: f64,
+    is_quad: bool,
 ) -> Option<VoxelRayHit> {
-    let ref_up = if seg_dir.y.abs() < 0.92 {
-        DVec3::Y
+    let (horiz_r, vert_half, center_y) = if is_quad {
+        (0.35_f64, 0.10_f64, 0.10_f64)
     } else {
-        DVec3::X
+        (0.65_f64, 0.35_f64, 0.0_f64)
     };
-    let right = seg_dir.cross(ref_up).normalize_or(DVec3::X);
-    let up = right.cross(seg_dir).normalize_or(DVec3::Y);
-    let probe_len = seg_len + radius_m;
-    let offsets = [
-        DVec3::ZERO,
-        right * radius_m,
-        -right * radius_m,
-        up * radius_m,
-        -up * radius_m,
-    ];
+    let center_shift = DVec3::new(0.0, center_y, 0.0);
+    let prev_c = prev + center_shift;
+    let next_c = next + center_shift;
+    let horiz_fwd = DVec3::new(seg_dir.x, 0.0, seg_dir.z);
+    let offsets = if horiz_fwd.length_squared() > 1e-8 {
+        let side = horiz_fwd.normalize().cross(DVec3::Y).normalize_or(DVec3::X);
+        [
+            DVec3::ZERO,
+            side * horiz_r,
+            -side * horiz_r,
+            DVec3::Y * vert_half,
+            -DVec3::Y * vert_half,
+        ]
+    } else {
+        [
+            DVec3::ZERO,
+            DVec3::X * horiz_r,
+            -DVec3::X * horiz_r,
+            DVec3::Z * horiz_r,
+            -DVec3::Z * horiz_r,
+        ]
+    };
+    let nose_ext = DVec3::new(
+        seg_dir.x * horiz_r,
+        seg_dir.y * vert_half,
+        seg_dir.z * horiz_r,
+    )
+    .length();
+    let probe_len = seg_len + nose_ext;
+    let seg_dir_f = seg_dir.as_vec3();
+
     let mut best: Option<VoxelRayHit> = None;
     for off in offsets {
-        if let Some(hit) = raycast_voxels(
+        if let Some(mut hit) = raycast_voxels(
             dv,
             blocks,
             Some(tick_broken),
-            prev + off,
+            prev_c + off,
             seg_dir,
             probe_len,
-        ) && best.as_ref().is_none_or(|b| hit.dist < b.dist)
-        {
-            best = Some(hit);
+        ) {
+            if hit.dist <= 1e-6 && off != DVec3::ZERO {
+                hit.normal = (-off).as_vec3().normalize_or(Vec3::Y);
+                if seg_dir_f.dot(hit.normal) > 0.05 {
+                    continue;
+                }
+            }
+            if best.as_ref().is_none_or(|b| hit.dist < b.dist) {
+                best = Some(hit);
+            }
         }
     }
     if best.is_some() {
         return best;
     }
-    // Check nose/perimeter solid voxel overlap at `next` in case the probe began flush against a face.
-    let contact_points = [
-        next + seg_dir * radius_m,
-        next + right * radius_m,
-        next - right * radius_m,
-        next + up * radius_m,
-        next - up * radius_m,
+    // Check nose/perimeter solid voxel overlap at `next_c` in case the probe ended flush inside a face.
+    let contact_offsets = [
+        seg_dir * nose_ext,
+        offsets[1],
+        offsets[2],
+        offsets[3],
+        offsets[4],
     ];
-    for pt in contact_points {
+    for (i, off) in contact_offsets.into_iter().enumerate() {
+        let pt = next_c + off;
         let vx = pt.x.floor() as i32;
         let vy = pt.y.floor() as i32;
         let vz = pt.z.floor() as i32;
         if is_block_solid(dv, blocks, Some(tick_broken), vx, vy, vz) {
-            let norm = (next - pt)
+            let norm = (-off)
                 .as_vec3()
                 .normalize_or((-seg_dir).as_vec3().normalize_or(Vec3::Y));
+            if i > 0 && seg_dir_f.dot(norm) > 0.05 {
+                continue;
+            }
             return Some(VoxelRayHit {
                 dist: seg_len,
                 pos: pt,
@@ -4716,19 +4766,30 @@ fn sweep_uav_voxel_impact(
     None
 }
 
-/// Swept inflated vehicle hull OBB fallback catching track/corner/seam impacts without over-inflating height.
+/// Swept inflated vehicle hull + posed armor-plate (including turret) OBB fallback
+/// used only when exact `first_vehicle_surface_hit` misses (e.g. track/seam/grazing impacts).
 fn sweep_uav_vehicle_obb_fallback(
     vspec: &VehicleSpec,
     v_ro: &Vehicle,
+    bones: Option<&BoneWorldTransforms>,
     prev: DVec3,
     seg_dir: DVec3,
     probe_dist: f64,
-    radius_m: f32,
+    is_quad: bool,
 ) -> Option<(f64, Vec3)> {
+    let (horiz_radius_m, vert_radius_m) = if is_quad {
+        (0.35_f32, 0.10_f32)
+    } else {
+        (0.65_f32, 0.35_f32)
+    };
+    let mut best: Option<(f64, Vec3)> = None;
+    let seg_dir_f = seg_dir.as_vec3();
+    let fallback_norm = (-seg_dir_f).normalize_or(Vec3::Y);
+
     let inv_u = 1.0 / vspec.units_per_meter.max(1.0);
     let hull_half = (Vec3::from_array(vspec.mobility.hull_half_extents_u) * inv_u)
         .max(Vec3::new(1.1, 0.65, 2.0));
-    let inflated_half = hull_half + Vec3::new(radius_m, radius_m * 0.4, radius_m);
+    let inflated_half = hull_half + Vec3::new(horiz_radius_m, vert_radius_m, horiz_radius_m);
     let rot = Quat::from_euler(
         glam::EulerRot::YXZ,
         v_ro.chassis.yaw_rad,
@@ -4737,13 +4798,101 @@ fn sweep_uav_vehicle_obb_fallback(
     );
     let center = v_ro.chassis.pos + (rot * Vec3::new(0.0, hull_half.y, 0.0)).as_dvec3();
     let local_prev = rot.inverse() * (prev - center).as_vec3();
+    let local_dir_hull = (rot.inverse() * seg_dir_f).normalize_or_zero();
     if local_prev.x.abs() <= inflated_half.x
         && local_prev.y.abs() <= inflated_half.y
         && local_prev.z.abs() <= inflated_half.z
     {
-        return Some((0.0, (-seg_dir).as_vec3().normalize_or(Vec3::Y)));
+        let excess = local_prev - local_prev.clamp(-hull_half, hull_half);
+        let outward_local = if excess.length_squared() > 1e-8 {
+            excess.normalize()
+        } else {
+            local_prev.normalize_or_zero()
+        };
+        if local_dir_hull.dot(outward_local) <= 0.05 {
+            let norm = if outward_local.length_squared() > 1e-6 {
+                (rot * outward_local).normalize_or(fallback_norm)
+            } else {
+                fallback_norm
+            };
+            return Some((0.0, norm));
+        }
+    } else if let Some(hit) =
+        world_ray_hits_obb(prev, seg_dir, probe_dist, center, rot, inflated_half)
+    {
+        best = Some(hit);
     }
-    world_ray_hits_obb(prev, seg_dir, probe_dist, center, rot, inflated_half)
+
+    if let Some(bones) = bones {
+        for plate in &vspec.armor_plates {
+            let Some(bone_world) = bones.get(&plate.parent_bone) else {
+                continue;
+            };
+            let plate_mat = bone_world
+                * glam::Mat4::from_translation(Vec3::from_array(plate.center))
+                * glam::Mat4::from_quat(plate.local_rotation_quat());
+            if !plate_mat.is_finite() {
+                continue;
+            }
+            let ax = plate_mat.x_axis.truncate();
+            let ay = plate_mat.y_axis.truncate();
+            let az = plate_mat.z_axis.truncate();
+            let (sx, sy, sz) = (ax.length(), ay.length(), az.length());
+            if sx <= 1e-6 || sy <= 1e-6 || sz <= 1e-6 {
+                continue;
+            }
+            let (ux, uy, uz) = (ax / sx, ay / sy, az / sz);
+            let plate_center = plate_mat.w_axis.truncate().as_dvec3();
+            let base_half = Vec3::new(
+                plate.half_extents[0].abs() * sx,
+                plate.half_extents[1].abs() * sy,
+                plate.half_extents[2].abs() * sz,
+            );
+            let axis_inflate = |u: Vec3| {
+                Vec3::new(
+                    u.x * horiz_radius_m,
+                    u.y * vert_radius_m,
+                    u.z * horiz_radius_m,
+                )
+                .length()
+            };
+            let half = base_half + Vec3::new(axis_inflate(ux), axis_inflate(uy), axis_inflate(uz));
+            let rel = (prev - plate_center).as_vec3();
+            let local_o = Vec3::new(rel.dot(ux), rel.dot(uy), rel.dot(uz));
+            let local_d = Vec3::new(seg_dir_f.dot(ux), seg_dir_f.dot(uy), seg_dir_f.dot(uz))
+                .normalize_or_zero();
+            if local_d.length_squared() <= 1e-8 {
+                continue;
+            }
+            if local_o.x.abs() <= half.x && local_o.y.abs() <= half.y && local_o.z.abs() <= half.z {
+                let excess = local_o - local_o.clamp(-base_half, base_half);
+                let outward_local = if excess.length_squared() > 1e-8 {
+                    excess.normalize()
+                } else {
+                    local_o.normalize_or_zero()
+                };
+                if local_d.dot(outward_local) <= 0.05 {
+                    let norm = if outward_local.length_squared() > 1e-6 {
+                        (ux * outward_local.x + uy * outward_local.y + uz * outward_local.z)
+                            .normalize_or(fallback_norm)
+                    } else {
+                        fallback_norm
+                    };
+                    return Some((0.0, norm));
+                }
+                continue;
+            }
+            if let Some((t_local, n_local)) = ray_aabb_with_normal(local_o, local_d, -half, half) {
+                let t = f64::from(t_local);
+                if t.is_finite() && t <= probe_dist && best.is_none_or(|(bt, _)| t < bt) {
+                    let n_world =
+                        (ux * n_local.x + uy * n_local.y + uz * n_local.z).normalize_or(Vec3::Y);
+                    best = Some((t, n_world));
+                }
+            }
+        }
+    }
+    best
 }
 
 fn has_lateral_solid_voxel(
@@ -5029,20 +5178,8 @@ fn step_launchers_and_uavs(
             )
         })
         .collect();
-    // Pre-cache vehicle bone transforms once per tick instead of rebuilding inside inner UAV/drop loops.
-    let vehicle_bones_cache: HashMap<Entity, BoneWorldTransforms> =
-        if !registry.active_uavs.is_empty() || !drops.0.is_empty() {
-            ctx.vehicles
-                .iter()
-                .filter_map(|(v_ent, v_ro)| {
-                    let vspec = ctx.veh_catalog.get(&v_ro.spec_id)?;
-                    let geo = ctx.veh_catalog.geo(&v_ro.spec_id)?;
-                    Some((v_ent, compute_vehicle_bones(geo, vspec, v_ro)))
-                })
-                .collect()
-        } else {
-            HashMap::new()
-        };
+    // Lazily cache vehicle bone transforms per tick only after passing broadphase checks.
+    let mut vehicle_bones_cache: HashMap<Entity, BoneWorldTransforms> = HashMap::new();
 
     let ground_y = f64::from(GROUND_SURFACE_Y);
     let mut despawns: Vec<(usize, UavDespawnMsg, bool)> = Vec::new();
@@ -5478,8 +5615,7 @@ fn step_launchers_and_uavs(
         let ground_grace_s = if is_quad { 0.04 } else { 0.25 };
         let impact_speed_mps = (seg_len as f32 / dt).max(uav.vel().length() as f32);
 
-        let impact_radius_m: f32 = if is_quad { 0.35 } else { 0.65 };
-        let impact_radius_f64 = f64::from(impact_radius_m);
+        let impact_radius_f64: f64 = if is_quad { 0.35 } else { 0.65 };
 
         let mut hit_vehicle: Option<(Entity, u32, f64, Vec3)> = None;
         if total_t > collision_grace_s {
@@ -5491,23 +5627,28 @@ fn step_launchers_and_uavs(
                 let Some(vspec) = ctx.veh_catalog.get(&v_ro.spec_id) else {
                     continue;
                 };
-                if let Some(bones) = vehicle_bones_cache.get(&v_ent)
+                let bones_opt = ctx.veh_catalog.geo(&v_ro.spec_id).map(|geo| {
+                    &*vehicle_bones_cache
+                        .entry(v_ent)
+                        .or_insert_with(|| compute_vehicle_bones(geo, vspec, v_ro))
+                });
+                let mut exact_hit = false;
+                if let Some(bones) = bones_opt
                     && let Some((t_hit, normal)) =
                         first_vehicle_surface_hit(vspec, bones, prev, seg_dir)
                 {
                     let t = f64::from(t_hit);
-                    if t <= probe_dist && hit_vehicle.as_ref().is_none_or(|(_, _, bt, _)| t < *bt) {
-                        hit_vehicle = Some((v_ent, v_ro.id, t, normal));
+                    if t <= probe_dist {
+                        exact_hit = true;
+                        if hit_vehicle.as_ref().is_none_or(|(_, _, bt, _)| t < *bt) {
+                            hit_vehicle = Some((v_ent, v_ro.id, t, normal));
+                        }
                     }
                 }
-                if seg_len > 1e-4
+                if !exact_hit
+                    && seg_len > 1e-4
                     && let Some((t, normal)) = sweep_uav_vehicle_obb_fallback(
-                        vspec,
-                        v_ro,
-                        prev,
-                        seg_dir,
-                        probe_dist,
-                        impact_radius_m,
+                        vspec, v_ro, bones_opt, prev, seg_dir, probe_dist, is_quad,
                     )
                     && hit_vehicle.as_ref().is_none_or(|(_, _, bt, _)| t < *bt)
                 {
@@ -5622,6 +5763,7 @@ fn step_launchers_and_uavs(
 
         // Voxel or ground collision (inflated multi-probe sweep for reliable first-hit impact).
         let voxel_hit = if total_t > collision_grace_s
+            && seg_len > 1e-6
             && let (Some(dv), Some(blocks_ref)) = (view.as_ref(), ctx.blocks.as_deref())
         {
             sweep_uav_voxel_impact(
@@ -5632,7 +5774,7 @@ fn step_launchers_and_uavs(
                 pos,
                 seg_dir,
                 seg_len,
-                impact_radius_f64,
+                is_quad,
             )
         } else {
             None
@@ -5851,9 +5993,12 @@ fn step_launchers_and_uavs(
             let Some(vspec) = ctx.veh_catalog.get(&v_ro.spec_id) else {
                 continue;
             };
-            let Some(bones) = vehicle_bones_cache.get(&v_ent) else {
+            let Some(geo) = ctx.veh_catalog.geo(&v_ro.spec_id) else {
                 continue;
             };
+            let bones = vehicle_bones_cache
+                .entry(v_ent)
+                .or_insert_with(|| compute_vehicle_bones(geo, vspec, v_ro));
             if let Some((t_hit, normal)) = first_vehicle_surface_hit(vspec, bones, prev, seg_dir) {
                 let t = f64::from(t_hit);
                 if t <= probe_dist && hit_veh.as_ref().is_none_or(|(_, _, bt, _)| t < *bt) {
@@ -7305,5 +7450,223 @@ mod tests {
             7
         );
         assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn resolve_projectile_against_uavs_detonates_fpv_payload_airburst_warhead() {
+        use bevy_ecs::message::Messages;
+        use bevy_ecs::system::RunSystemOnce;
+        use bevy_ecs::world::World;
+        use mcrs_minecraft_engine_shared::PacketPayload;
+        use mcrs_minecraft_engine_world::session::PlayerSessionCounter;
+        use mcrs_minecraft_protocol::packets::common;
+        use mcrs_minecraft_protocol::{Decode, VarInt};
+        use sector0_protocol::decode_server;
+
+        let cat = UavCatalog::load_default();
+        let spec = cat.get_uav(ITEM_ID_FPV_QUAD_10).unwrap();
+        assert!(
+            spec.warhead.is_none(),
+            "fpv_quad_10 must use payload_id rather than built-in spec.warhead"
+        );
+
+        let uav_pos = DVec3::new(0.0, 20.0, -30.0);
+        let mut q = QuadUavState::from_spec(spec, uav_pos, 0.0, false);
+        q.flight_time_s = 2.0;
+        let uav = ActiveUav {
+            uav_id: 77,
+            owner_launcher_id: 0,
+            owner_entity: None,
+            owner_entity_id: 0,
+            team_id: TEAM_FRIENDLY,
+            spec_id: spec.id.clone(),
+            payload_id: ITEM_ID_PG7VL_WARHEAD.to_owned(),
+            dynamics: UavFlightDynamics::Quad(q),
+            launch_origin: DVec3::ZERO,
+            gimbal_yaw_rad: 0.0,
+            gimbal_pitch_rad: 0.0,
+            zoom_index: 0,
+            sensor_mode: 0,
+            ground_lock_pos: None,
+            nadir_mode: false,
+            optical_lock_vehicle_id: 0,
+            optical_lock_point: None,
+            gimbal_destroyed: false,
+            fire_timer_s: None,
+            remaining_drops: 0,
+            operator_live: None,
+            link_q: 1.0,
+            jammer_intensity: 0.0,
+            last_sent_link_q: 1.0,
+            last_fpv_input: None,
+            hit_zones: vec![UavHitZoneRuntime {
+                id: "warhead_payload".to_owned(),
+                bone: "frame".to_owned(),
+                center_u: [0.0, 0.0, 0.0],
+                half_extents_u: [5.0, 3.0, 5.0],
+                hp: 10.0,
+                max_hp: 10.0,
+                on_destroy: UavHitZoneDestroyAction::AirburstWarhead,
+            }],
+            fiber_track: None,
+            rth_latched: false,
+            fiber_sync_dirty: false,
+            flight_tick: 10,
+            cached_occ_op: 0,
+            cached_occ_tick: u32::MAX,
+        };
+
+        let mut world = World::new();
+        world.insert_resource(cat);
+        world.insert_resource(NextIds::default());
+        world.insert_resource(Messages::<ExplosionRequest>::default());
+        world.insert_resource(Messages::<OutboundPlayerPacket>::default());
+        let mut reg = UavRegistry::default();
+        reg.active_uavs.push(uav);
+        world.insert_resource(reg);
+
+        let sess = PlayerSessionCounter::default().next();
+        let hit = world
+            .run_system_once(
+                move |mut registry: ResMut<UavRegistry>,
+                      catalog: Res<UavCatalog>,
+                      mut next_ids: ResMut<NextIds>,
+                      mut explosions: MessageWriter<ExplosionRequest>,
+                      mut packets: MessageWriter<OutboundPlayerPacket>| {
+                    let mut frags = Vec::new();
+                    resolve_projectile_against_uavs(
+                        &mut registry,
+                        &catalog,
+                        &mut next_ids,
+                        DVec3::new(0.0, 20.0, -35.0),
+                        DVec3::Z,
+                        15.0,
+                        12.7,
+                        501,
+                        0xBEEF,
+                        &mut frags,
+                        &mut explosions,
+                        None,
+                        &mut packets,
+                        &[sess],
+                    )
+                },
+            )
+            .expect("resolve_projectile_against_uavs runs");
+
+        assert!(hit, "12.7 mm round must hit FPV AirburstWarhead hit zone");
+        assert!(
+            world.resource::<UavRegistry>().active_uavs.is_empty(),
+            "destroyed AirburstWarhead FPV must be removed from registry"
+        );
+        let expls: Vec<ExplosionRequest> = world
+            .resource_mut::<Messages<ExplosionRequest>>()
+            .drain()
+            .collect();
+        assert_eq!(
+            expls.len(),
+            1,
+            "FPV payload AirburstWarhead shoot-down must emit ExplosionRequest"
+        );
+        assert!(expls[0].blast_power > 0.0 && expls[0].blast_radius_m > 0.0);
+
+        let pkts: Vec<OutboundPlayerPacket> = world
+            .resource_mut::<Messages<OutboundPlayerPacket>>()
+            .drain()
+            .collect();
+        let despawn = pkts
+            .iter()
+            .filter_map(|pkt| match &pkt.data {
+                PacketPayload::OwnEntityState(bytes) => {
+                    let mut slice = bytes.as_ref();
+                    let _id = VarInt::decode(&mut slice).ok()?;
+                    let common::clientbound::Payload::Raw(raw) =
+                        common::clientbound::Payload::decode(&mut slice).ok()?
+                    else {
+                        return None;
+                    };
+                    match decode_server(raw.data.0.0).ok()? {
+                        ServerMessage::UavDespawn(d) => Some(d),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .find(|d| d.uav_id == 77)
+            .expect("UavDespawn must be emitted on payload airburst shoot-down");
+        assert_eq!(despawn.reason, DESPAWN_REASON_AIRBURST_WARHEAD);
+        assert!(
+            despawn.warhead_detonated,
+            "AirburstWarhead shoot-down on FPV with pg7vl_warhead must set warhead_detonated=true"
+        );
+    }
+
+    #[test]
+    fn vehicle_fallback_obb_covers_turret_and_leaves_air_above_hull_clear() {
+        let vcat = VehicleCatalog::load_default();
+        let vspec = vcat.get("m1a2_sepv3_abrams").unwrap();
+        let geo = vcat.geo("m1a2_sepv3_abrams").unwrap();
+        let veh = Vehicle::new(1, vspec, DVec3::ZERO, 0.0);
+        let bones = compute_vehicle_bones(geo, vspec, &veh);
+
+        // Grazing ray 0.20 m outside Abrams left turret side armor (`x = -1.70, y = 2.05`):
+        // exact surface hit misses, turret-aware fallback OBB catches it cleanly.
+        let turret_prev = DVec3::new(-1.70, 2.05, 2.5);
+        let turret_dir = DVec3::NEG_Z;
+        assert!(
+            first_vehicle_surface_hit(vspec, &bones, turret_prev, turret_dir)
+                .is_none_or(|(t, _)| f64::from(t) > 3.5),
+            "grazing ray 0.20 m off turret cheek must miss exact surface plates"
+        );
+        assert!(
+            sweep_uav_vehicle_obb_fallback(
+                vspec,
+                &veh,
+                Some(&bones),
+                turret_prev,
+                turret_dir,
+                3.5,
+                true,
+            )
+            .is_some(),
+            "turret-aware OBB fallback must catch grazing turret impacts"
+        );
+
+        // Empty air directly above front glacis well in front of the turret (`y = 2.30, z = -3.4`)
+        // must NOT trigger a false fallback hit.
+        let air_prev = DVec3::new(-2.5, 2.30, -3.4);
+        let air_dir = DVec3::X;
+        assert!(
+            first_vehicle_surface_hit(vspec, &bones, air_prev, air_dir).is_none(),
+            "ray through empty air above glacis must miss exact plates"
+        );
+        assert!(
+            sweep_uav_vehicle_obb_fallback(
+                vspec,
+                &veh,
+                Some(&bones),
+                air_prev,
+                air_dir,
+                5.0,
+                true,
+            )
+            .is_none(),
+            "fallback OBB must not blindly inflate empty air above hull decks"
+        );
+    }
+
+    #[test]
+    fn detach_operator_camera_clears_last_stream_chunk() {
+        let mut world = bevy_ecs::world::World::new();
+        let player = world.spawn_empty().id();
+        let mut reg = UavRegistry::default();
+        reg.live_cameras.insert(player, 99);
+        reg.last_stream_chunk.insert(player, (3, -2));
+
+        assert_eq!(reg.detach_operator_camera(player, false), Some(99));
+        assert!(
+            !reg.last_stream_chunk.contains_key(&player),
+            "detach_operator_camera must clear last_stream_chunk on all detach/disconnect paths"
+        );
     }
 }
