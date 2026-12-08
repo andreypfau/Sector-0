@@ -519,6 +519,12 @@ impl ActiveUav {
                 }
             }
             UavFlightDynamics::Quad(q) => {
+                if q.engine_damaged {
+                    flags |= UAV_FLAG_ENGINE_DAMAGED;
+                }
+                if q.phase == UavFlightPhase::BurningSpiral || self.fire_timer_s.is_some() {
+                    flags |= UAV_FLAG_ON_FIRE;
+                }
                 if q.warhead_armed {
                     flags |= UAV_FLAG_WARHEAD_ARMED;
                 }
@@ -953,7 +959,14 @@ pub(crate) fn safe_transition_uav_on_detach(uav: &mut ActiveUav) {
             }
         }
         UavFlightDynamics::Quad(q) => {
-            if q.params.supports_hover_hold && q.remaining_battery_s > 0.0 && !uav.rth_latched {
+            if q.engine_damaged {
+                q.mode = QuadFlightMode::FailsafeRthOrHover;
+                q.phase = UavFlightPhase::BurningSpiral;
+                q.rotor_rpm = 0.0;
+            } else if q.params.supports_hover_hold
+                && q.remaining_battery_s > 0.0
+                && !uav.rth_latched
+            {
                 q.mode = QuadFlightMode::HoverRecon;
                 q.phase = UavFlightPhase::ManualHoverRecon;
             } else {
@@ -2475,7 +2488,7 @@ fn handle_equipment_action(
         let Some(u_idx) = registry.active_uavs.iter().position(|u| {
             u.uav_id == msg.target_uav_id
                 && u.team_id == TEAM_FRIENDLY
-                && matches!(u.dynamics, UavFlightDynamics::Quad(_))
+                && matches!(&u.dynamics, UavFlightDynamics::Quad(q) if !q.engine_damaged)
         }) else {
             return;
         };
@@ -4273,8 +4286,14 @@ fn step_launchers_and_uavs(
         if let UavFlightDynamics::FixedWing(fw) = &mut uav.dynamics {
             fw.jammer_intensity_01 = jammer_int;
         }
+        let quad_engine_dead =
+            matches!(&uav.dynamics, UavFlightDynamics::Quad(q) if q.engine_damaged);
         let op_entity = uav.operator_live.or(uav.owner_entity);
-        if let Some((op_pos, op_enclosed)) = op_entity.and_then(|e| operator_poses.get(&e).copied())
+        if quad_engine_dead {
+            uav.link_q = 0.0;
+            uav.jammer_intensity = jammer_int;
+        } else if let Some((op_pos, op_enclosed)) =
+            op_entity.and_then(|e| operator_poses.get(&e).copied())
         {
             let fiber_intact = uav.fiber_track.as_ref().is_some_and(|f| !f.snapped);
             let op_eye = op_pos + DVec3::Y * 1.62;
@@ -4384,10 +4403,10 @@ fn step_launchers_and_uavs(
             }
             UavFlightDynamics::Quad(q) => {
                 let fiber_snapped = uav.fiber_track.as_ref().is_some_and(|f| f.snapped);
-                let mut link_lost = uav.link_q < 0.05 || fiber_snapped;
+                let mut link_lost = uav.link_q < 0.05 || fiber_snapped || q.engine_damaged;
                 let mut manual_det = false;
                 let (mut mode, mut throttle, mut pitch, mut roll, mut yaw, cam_tilt_deg) =
-                    if uav.rth_latched && q.params.supports_rth {
+                    if q.engine_damaged || (uav.rth_latched && q.params.supports_rth) {
                         (QuadFlightMode::FailsafeRthOrHover, 0.0, 0.0, 0.0, 0.0, None)
                     } else if uav.operator_live.is_some() {
                         if let Some((rem_age, fpv_in)) = uav.last_fpv_input.as_mut() {
@@ -4572,7 +4591,8 @@ fn step_launchers_and_uavs(
                     }
                 }
                 quad_manual_detonate = q_ev.manual_detonate_requested;
-                step_events_fuel_exhausted = q_ev.battery_exhausted && q.pos.y <= ground_y + 0.1;
+                step_events_fuel_exhausted =
+                    q_ev.battery_exhausted && !q.engine_damaged && q.pos.y <= ground_y + 0.1;
                 step_events_ground = q.pos.y <= ground_y;
             }
         }
@@ -4881,6 +4901,7 @@ fn step_launchers_and_uavs(
         {
             if let UavFlightDynamics::Quad(q) = &mut uav.dynamics
                 && q.params.supports_hover_hold
+                && !q.engine_damaged
                 && !step_events_fuel_exhausted
                 && impact_speed_mps <= 7.5
             {
@@ -5205,7 +5226,7 @@ fn step_manual_lancet_kinematics(
     let pitch_rate = pitch_in * 1.05;
     fw.yaw_rad = wrap_angle_rad(fw.yaw_rad + yaw_rate * dt_s);
     fw.pitch_rad = (fw.pitch_rad + pitch_rate * dt_s).clamp(-1.25, 0.85);
-    fw.roll_rad = (-yaw_rate * 0.45).clamp(-0.95, 0.95);
+    fw.roll_rad = (yaw_rate * 0.45).clamp(-0.95, 0.95);
 
     let thr = finite_f32(input.throttle, 0.7).clamp(0.4, 1.0);
     let rpm_cruise = spec.model.propeller_rpm_cruise.max(1.0);
@@ -5835,8 +5856,22 @@ pub(crate) fn resolve_projectile_against_uavs(
             }
         }
         UavHitZoneDestroyAction::EngineKillSpiral => {
-            if let UavFlightDynamics::FixedWing(fw) = &mut registry.active_uavs[u_idx].dynamics {
-                fw.trigger_burning_spiral(false, false, true);
+            let uav = &mut registry.active_uavs[u_idx];
+            match &mut uav.dynamics {
+                UavFlightDynamics::FixedWing(fw) => {
+                    fw.trigger_burning_spiral(false, false, true);
+                }
+                UavFlightDynamics::Quad(q) => {
+                    q.kill_motors();
+                    uav.rth_latched = false;
+                    uav.link_q = 0.0;
+                    uav.last_fpv_input = None;
+                    if let Some(f) = &mut uav.fiber_track {
+                        f.snapped = true;
+                        f.tension_01 = 1.0;
+                        uav.fiber_sync_dirty = true;
+                    }
+                }
             }
         }
         UavHitZoneDestroyAction::WingBreakSpiral => {
@@ -6173,5 +6208,80 @@ mod tests {
             1.8,
             3.8,
         ));
+    }
+
+    #[test]
+    fn manual_lancet_roll_banks_into_turns_under_yxz() {
+        let cat = UavCatalog::load_default();
+        let spec = cat.get_uav("lancet_3").unwrap();
+        let base_fw = || {
+            let mut fw = FixedWingUavState::from_launch(
+                spec,
+                DVec3::new(0.0, 200.0, 0.0),
+                0.0,
+                0.0,
+                FixedWingTerminalMode::LoiterOrbit,
+                Vec::new(),
+                DVec3::new(0.0, 0.0, -400.0),
+                95.0,
+                160.0,
+                55.0,
+                7,
+            );
+            fw.phase = UavFlightPhase::ManualFpvFlight;
+            fw.pitch_rad = -0.35;
+            fw.vel = dir_from_yaw_pitch(fw.yaw_rad, fw.pitch_rad) * 40.0;
+            fw
+        };
+
+        let mut right_fw = base_fw();
+        step_manual_lancet_kinematics(
+            &mut right_fw,
+            spec,
+            &FpvControlInputMsg {
+                uav_id: 1,
+                seq: 1,
+                flight_mode: 0,
+                throttle: 0.7,
+                pitch: 0.0,
+                roll: 1.0,
+                yaw: 0.65,
+                cam_tilt_deg: 0.0,
+                flags: 0,
+            },
+            0.0,
+            0.05,
+        );
+        assert!(
+            right_fw.yaw_rad < 0.0 && right_fw.roll_rad < 0.0,
+            "manual Lancet right turn must yield yaw_rate < 0 & roll_rad < 0 (right wing down), got yaw={}, roll={}",
+            right_fw.yaw_rad,
+            right_fw.roll_rad
+        );
+
+        let mut left_fw = base_fw();
+        step_manual_lancet_kinematics(
+            &mut left_fw,
+            spec,
+            &FpvControlInputMsg {
+                uav_id: 1,
+                seq: 1,
+                flight_mode: 0,
+                throttle: 0.7,
+                pitch: 0.0,
+                roll: -1.0,
+                yaw: -0.65,
+                cam_tilt_deg: 0.0,
+                flags: 0,
+            },
+            0.0,
+            0.05,
+        );
+        assert!(
+            left_fw.yaw_rad > 0.0 && left_fw.roll_rad > 0.0,
+            "manual Lancet left turn must yield yaw_rate > 0 & roll_rad > 0 (left wing down), got yaw={}, roll={}",
+            left_fw.yaw_rad,
+            left_fw.roll_rad
+        );
     }
 }

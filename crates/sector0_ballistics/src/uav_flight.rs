@@ -963,10 +963,11 @@ fn step_burning_spiral_kinematics(
     let has_wing_break = state.wing_left_destroyed || state.wing_right_destroyed;
 
     let (roll_rate_rad_s, target_pitch_rad, target_speed) = if has_wing_break {
+        // Under YXZ (+roll drops -X left wing, +yaw turns left), missing left wing rolls +left-down and spirals left.
         let sign = if state.wing_left_destroyed && !state.wing_right_destroyed {
-            -1.0_f32
-        } else {
             1.0_f32
+        } else {
+            -1.0_f32
         };
         (sign * 140.0_f32.to_radians(), -0.58_f32, 48.0_f32)
     } else {
@@ -1126,4 +1127,68 @@ fn unit_dir_from_seed(seed: u64) -> [f32; 2] {
     let bits = ((z ^ (z >> 31)) >> 40) as u32;
     let angle = (bits as f32 / ((1_u32 << 24) as f32)) * TAU;
     [angle.cos(), angle.sin()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sector0_data::uav::parse_uav_spec;
+
+    const SHAHED_UAV_JSON: &str =
+        include_str!("../../../assets/uav/shahed_136/shahed_136.uav.json");
+
+    #[test]
+    fn wing_break_spiral_rolls_and_turns_toward_broken_wing_under_yxz() {
+        let shahed = parse_uav_spec(SHAHED_UAV_JSON).expect("shahed spec");
+
+        let mut left_broken = FixedWingUavState::from_launch(
+            &shahed,
+            DVec3::new(0.0, 200.0, 0.0),
+            0.0,
+            0.0,
+            FixedWingTerminalMode::DirectDive,
+            Vec::new(),
+            DVec3::new(0.0, 0.0, -500.0),
+            120.0,
+            200.0,
+            48.0,
+            1,
+        );
+        left_broken.phase = UavFlightPhase::Cruise;
+        left_broken.rato_attached = false;
+        left_broken.vel = DVec3::new(0.0, 0.0, -51.0);
+        left_broken.trigger_burning_spiral(true, false, false);
+        let _ = step_fixed_wing_uav(&mut left_broken, &shahed, None, 0.0, 0.05);
+        assert!(
+            left_broken.roll_rad > 0.0 && left_broken.yaw_rad > 0.0,
+            "left wing break must roll +left-down and spiral left (+yaw), got roll={}, yaw={}",
+            left_broken.roll_rad,
+            left_broken.yaw_rad
+        );
+
+        let mut right_broken = FixedWingUavState::from_launch(
+            &shahed,
+            DVec3::new(0.0, 200.0, 0.0),
+            0.0,
+            0.0,
+            FixedWingTerminalMode::DirectDive,
+            Vec::new(),
+            DVec3::new(0.0, 0.0, -500.0),
+            120.0,
+            200.0,
+            48.0,
+            1,
+        );
+        right_broken.phase = UavFlightPhase::Cruise;
+        right_broken.rato_attached = false;
+        right_broken.vel = DVec3::new(0.0, 0.0, -51.0);
+        right_broken.trigger_burning_spiral(false, true, false);
+        let _ = step_fixed_wing_uav(&mut right_broken, &shahed, None, 0.0, 0.05);
+        assert!(
+            right_broken.roll_rad < 0.0 && right_broken.yaw_rad < 0.0,
+            "right wing break must roll -right-down and spiral right (-yaw), got roll={}, yaw={}",
+            right_broken.roll_rad,
+            right_broken.yaw_rad
+        );
+    }
 }

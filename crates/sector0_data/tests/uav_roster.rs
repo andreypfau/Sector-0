@@ -3,8 +3,8 @@ use std::path::Path;
 use sector0_data::ShellKind;
 use sector0_data::geo::parse_geo_json;
 use sector0_data::uav::{
-    OrdnanceKind, UavClass, UavHitZoneDestroyAction, UavSignalMode, parse_launcher_spec,
-    parse_ordnance_spec, parse_uav_spec,
+    OrdnanceKind, PivotEntry, UavClass, UavHitZoneDestroyAction, UavSignalMode,
+    parse_launcher_spec, parse_ordnance_spec, parse_uav_spec,
 };
 use sector0_data::validate::{
     validate_launcher_against_geo, validate_ordnance_against_geo, validate_uav_against_geo,
@@ -411,4 +411,52 @@ fn rejects_invalid_uav_launcher_and_ordnance_specs() {
     let mut bad_puma = parse_uav_spec(&read_asset("uav/rq20_puma/rq20_puma.uav.json")).unwrap();
     bad_puma.flight.loiter_orbit_radius_m = 300.0; // > loiter_orbit_radius_max_m (220.0)
     assert!(validate_uav_against_geo(&bad_puma, &geo_puma).is_err());
+}
+
+#[test]
+fn puma_and_shahed_wing_hitboxes_and_pivots_follow_x_mirror_convention() {
+    let shahed = parse_uav_spec(&read_asset("uav/shahed_136/shahed_136.uav.json")).unwrap();
+    let s_left = shahed
+        .hitboxes
+        .iter()
+        .find(|h| h.id == "wing_left")
+        .expect("shahed wing_left");
+    let s_right = shahed
+        .hitboxes
+        .iter()
+        .find(|h| h.id == "wing_right")
+        .expect("shahed wing_right");
+    assert!(s_left.center_u[0] < 0.0 && s_right.center_u[0] > 0.0);
+
+    let puma = parse_uav_spec(&read_asset("uav/rq20_puma/rq20_puma.uav.json")).unwrap();
+    let p_left = puma
+        .hitboxes
+        .iter()
+        .find(|h| h.id == "wing_left")
+        .expect("puma wing_left");
+    let p_right = puma
+        .hitboxes
+        .iter()
+        .find(|h| h.id == "wing_right")
+        .expect("puma wing_right");
+    assert!(
+        p_left.center_u[0] < 0.0 && p_right.center_u[0] > 0.0,
+        "rq20_puma wing hitboxes must match X-mirrored -X left / +X right: left={:?}, right={:?}",
+        p_left.center_u,
+        p_right.center_u
+    );
+    assert!((p_left.center_u[0] + p_right.center_u[0]).abs() < 1e-4);
+
+    match (
+        puma.model.pivots_u.get("wing_left"),
+        puma.model.pivots_u.get("wing_right"),
+    ) {
+        (Some(PivotEntry::Vec3(pl)), Some(PivotEntry::Vec3(pr))) => {
+            assert!(
+                pl[0] < 0.0 && pr[0] > 0.0,
+                "rq20_puma pivots_u wings must match -X left / +X right: left={pl:?}, right={pr:?}"
+            );
+        }
+        other => panic!("expected Vec3 wing pivots on rq20_puma, got {other:?}"),
+    }
 }

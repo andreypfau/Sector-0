@@ -79,17 +79,18 @@ use mcrs_minecraft_resource::{ResourceKeyBuf, rl};
 use mcrs_minecraft_simulation::BlockUpdateFlags;
 use mcrs_minecraft_vanilla_inventory::{VanillaInventoryPlugin, VanillaInventoryRequests};
 use mcrs_voxel::{BlockPos, BlockStateId, LocalPos, SectionPos};
+use sector0_data::ammo::{ShellDef, ShellKind};
 use sector0_medical::BodyZone;
 use sector0_protocol::messages::{
     ClientMessage, FPV_INPUT_FLAG_DETONATE_MANUAL, FPV_INPUT_FLAG_RTH_REQUEST, FpvControlInputMsg,
-    ImpactKind, NpcPosture, SeatActionKind, SeatActionMsg, ServerMessage, UAV_FLAG_FIBER_OPTIC,
-    UAV_FLAG_OPERATOR_LIVE, UAV_FLAG_PAYLOAD_ATTACHED, UAV_FLAG_WARHEAD_ARMED,
-    UavDropProjectileMsg, UavEquipmentActionMsg, UavFlightPhase, UavGimbalControlMsg,
-    UavPayloadDropMsg, UavSpawnMsg, UavStateEntry,
+    ImpactKind, NpcPosture, SeatActionKind, SeatActionMsg, ServerMessage, UAV_FLAG_ENGINE_DAMAGED,
+    UAV_FLAG_EW_LOST_LINK, UAV_FLAG_FIBER_OPTIC, UAV_FLAG_OPERATOR_LIVE, UAV_FLAG_PAYLOAD_ATTACHED,
+    UAV_FLAG_WARHEAD_ARMED, UavDropProjectileMsg, UavEquipmentActionMsg, UavFlightPhase,
+    UavGimbalControlMsg, UavPayloadDropMsg, UavSpawnMsg, UavStateEntry,
 };
 use sector0_protocol::{decode_server, encode_client};
 use sector0_server::Sector0ServerPlugin;
-use sector0_server::ballistics_plugin::ActiveProjectiles;
+use sector0_server::ballistics_plugin::{ActiveProjectiles, PendingProjectileSpawn};
 use sector0_server::destruct_plugin::ExplosionRequest;
 use sector0_server::equipment_items::{
     EquipmentRequestSource, ITEM_ID_F1_FRAG_GRENADE, ITEM_ID_FIBER_SPOOL_MODULE,
@@ -107,7 +108,7 @@ use sector0_server::proving_ground::{
     SHAHED_LAUNCHER_SPAWN, TARGET_ABRAMS_SPAWN,
 };
 use sector0_server::uav_plugin::{
-    PreppedDroneLoadouts, UavCameraStreamActive, UavFlightDynamics, UavRegistry,
+    PreppedDroneLoadouts, UavCameraStreamActive, UavCatalog, UavFlightDynamics, UavRegistry,
 };
 use sector0_server::vehicle_plugin::{
     NextIds, Vehicle, VehicleCatalog, VehicleIndex, spawn_vehicle_with_team,
@@ -645,6 +646,56 @@ impl TestServer {
                 );
         }
         self.ticks_all(1);
+    }
+
+    fn spawn_bullet(
+        &mut self,
+        caliber_mm: f32,
+        origin: GlamDVec3,
+        dir: GlamDVec3,
+        speed_mps: f32,
+        team_id: u8,
+    ) {
+        let shell = ShellDef {
+            id: "test_127mm".into(),
+            display_name: "12.7mm AP".into(),
+            kind: ShellKind::Bullet,
+            caliber_mm,
+            mass_kg: 0.045,
+            muzzle_velocity_mps: speed_mps,
+            pen_0deg_mm: 24.0,
+            pen_60deg_mm: 10.0,
+            normalization_deg: 2.0,
+            ricochet_start_deg: 75.0,
+            ricochet_guaranteed_deg: 85.0,
+            explosive_mass_kg: 0.0,
+            blast_radius_m: 0.0,
+            spall_cone_deg: 10.0,
+            spall_rays: 0,
+            drag_coeff: 0.0005,
+            max_flight_time_s: 3.0,
+            projectile_model_id: None,
+            projectile_render_scale: 1.0,
+            propellant_charges: Vec::new(),
+            rocket_motor: None,
+            guidance: None,
+            smoke_cloud_radius_m: 0.0,
+            smoke_cloud_duration_s: 0.0,
+            smoke_blocks_thermal: false,
+        };
+        let world = self.dim_world();
+        world.write_message(PendingProjectileSpawn {
+            owner_vehicle_id: 9999,
+            owner_team_id: team_id,
+            shooter_player: None,
+            shell,
+            origin,
+            dir: dir.normalize(),
+            seed: 42,
+            guidance: None,
+            motor_burn_s: 0.0,
+            motor_accel_mps2: 0.0,
+        });
     }
 }
 
@@ -3196,4 +3247,288 @@ fn mavic_autonomous_rth_descends_to_recoverable_agl_and_recovers_without_manual_
     assert_eq!(s.count_item_anywhere(op_ent, ITEM_ID_MAVIC_3T), 1);
     assert_eq!(s.count_item_anywhere(op_ent, ITEM_ID_UAV_BATTERY), 1);
     assert_eq!(s.count_item_anywhere(op_ent, ITEM_ID_VOG_17_DROP), 2);
+}
+
+#[test]
+fn aa_hit_destroying_fpv_quad_and_mavic_hitboxes_kills_motors_snaps_fiber_and_falls_to_despawn() {
+    let mut s = TestServer::start(false);
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_op_anchor, op_sess) = s.join_player_facing(
+        OP_UUID,
+        "Operator",
+        DVec3::new(0.0, ground_y, 0.0),
+        0.0,
+        0.0,
+    );
+    let op_ent = s.player_entity(op_sess);
+    assert!(s.give_item_count(op_ent, ITEM_ID_FPV_QUAD_10, 1, None));
+    assert!(s.give_item_count(op_ent, ITEM_ID_FPV_CONTROLLER, 1, None));
+    assert!(s.give_item_count(op_ent, ITEM_ID_FPV_GOGGLES, 1, None));
+    assert!(s.give_item_count(op_ent, ITEM_ID_MAVIC_3T, 1, None));
+    assert!(s.give_item_count(op_ent, ITEM_ID_MAVIC_RC, 1, None));
+    assert!(s.give_item_count(op_ent, ITEM_ID_UAV_BATTERY, 2, None));
+    assert!(s.give_item_count(op_ent, ITEM_ID_FIBER_SPOOL_MODULE, 1, None));
+    assert!(s.give_item_count(op_ent, ITEM_ID_PG7VL_WARHEAD, 1, None));
+
+    // 1) Launch fiber-optic fpv_quad_10 and hover high at +30 m AGL.
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 5,
+            target_uav_id: 0,
+            eye_pos: [0.0; 3],
+            look_dir: [0.0; 3],
+            drone_id: ITEM_ID_FPV_QUAD_10.into(),
+            battery_installed: true,
+            payload_id: ITEM_ID_PG7VL_WARHEAD.into(),
+            fiber_spool: true,
+        }),
+    );
+    s.ticks_all(1);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 3,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, 0.0, -1.0],
+            drone_id: ITEM_ID_FPV_QUAD_10.into(),
+            battery_installed: true,
+            payload_id: ITEM_ID_PG7VL_WARHEAD.into(),
+            fiber_spool: true,
+        }),
+    );
+    let fpv_id = decode_all_packets(&s.ticks_all(2))
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavSpawn(u) => Some(u.uav_id),
+            _ => None,
+        })
+        .expect("fiber fpv_quad_10 spawns");
+    {
+        let world = s.dim_world();
+        let mut reg = world.resource_mut::<UavRegistry>();
+        let u = reg.find_uav_mut(fpv_id).unwrap();
+        if let UavFlightDynamics::Quad(q) = &mut u.dynamics {
+            q.pos = GlamDVec3::new(0.0, ground_y + 30.0, -25.0);
+            q.prev_pos = q.pos;
+            q.vel = GlamDVec3::ZERO;
+        }
+    }
+
+    // Shoot `frame` hitbox (12 HP) with 12.7 mm AA bullet (32 dmg -> HP hits 0).
+    let fpv_frame_center = {
+        let world = s.dim_world();
+        let reg = world.resource::<UavRegistry>();
+        let cat = world.resource::<UavCatalog>();
+        let u = reg.find_uav(fpv_id).unwrap();
+        let spec = cat.get_uav("fpv_quad_10").unwrap();
+        let zi = u.hit_zones.iter().position(|z| z.id == "frame").unwrap();
+        u.world_hitbox_obb(zi, spec.units_per_meter).unwrap().0
+    };
+    s.spawn_bullet(
+        12.7,
+        fpv_frame_center - GlamDVec3::Y * 4.0,
+        GlamDVec3::Y,
+        850.0,
+        TEAM_ENEMY,
+    );
+    let fpv_kill_msgs = decode_all_packets(&s.ticks_all(2));
+    assert!(
+        fpv_kill_msgs.iter().any(
+            |m| matches!(m, ServerMessage::FiberFilamentSync(f) if f.uav_id == fpv_id && f.snapped)
+        ),
+        "EngineKillSpiral on fiber fpv_quad_10 must immediately emit FiberFilamentSync(snapped=true)"
+    );
+    assert!(
+        fpv_kill_msgs.iter().any(
+            |m| matches!(m, ServerMessage::FpvLinkTelemetry(t) if t.uav_id == fpv_id && t.link_q == 0.0)
+        ),
+        "EngineKillSpiral on fpv_quad_10 must immediately emit FpvLinkTelemetry(link_q=0.0)"
+    );
+    let fpv_st = latest_uav_state(&fpv_kill_msgs, fpv_id).expect("fpv state emitted");
+    assert_eq!(fpv_st.prop_rpm, 0.0);
+    assert_eq!(fpv_st.flight_phase, UavFlightPhase::BurningSpiral);
+    assert_ne!(fpv_st.flags & UAV_FLAG_ENGINE_DAMAGED, 0);
+    assert_ne!(fpv_st.flags & UAV_FLAG_EW_LOST_LINK, 0);
+
+    let y_after_kill = {
+        let world = s.dim_world();
+        let reg = world.resource::<UavRegistry>();
+        let u = reg.find_uav(fpv_id).unwrap();
+        assert_eq!(u.link_q, 0.0);
+        let UavFlightDynamics::Quad(q) = &u.dynamics else {
+            panic!("expected quad dynamics");
+        };
+        assert_eq!(q.rotor_rpm, 0.0);
+        assert_eq!(q.remaining_battery_s, 0.0);
+        assert!(q.fiber_snapped);
+        assert!(q.engine_damaged);
+        q.pos.y
+    };
+
+    // Spam full climb throttle FpvControlInput: quad must NOT hold altitude and must fall to ground despawn + detach.
+    let mut fpv_despawned = false;
+    let mut fpv_detached_tel = false;
+    for seq in 1..=120_u32 {
+        s.send_sector0(
+            op_sess,
+            &ClientMessage::FpvControlInput(FpvControlInputMsg {
+                uav_id: fpv_id,
+                seq,
+                flight_mode: 0,
+                throttle: 1.0,
+                pitch: 0.0,
+                roll: 0.0,
+                yaw: 0.0,
+                cam_tilt_deg: 25.0,
+                flags: 0,
+            }),
+        );
+        let msgs = decode_all_packets(&s.ticks_all(1));
+        if msgs
+            .iter()
+            .any(|m| matches!(m, ServerMessage::UavDespawn(d) if d.uav_id == fpv_id))
+        {
+            fpv_despawned = true;
+        }
+        if msgs
+            .iter()
+            .any(|m| matches!(m, ServerMessage::FpvLinkTelemetry(t) if t.uav_id == 0))
+        {
+            fpv_detached_tel = true;
+        }
+        if fpv_despawned {
+            break;
+        }
+        let world = s.dim_world();
+        if let Some(u) = world.resource::<UavRegistry>().find_uav(fpv_id)
+            && let UavFlightDynamics::Quad(q) = &u.dynamics
+        {
+            assert_eq!(q.rotor_rpm, 0.0);
+            assert!(
+                q.pos.y < y_after_kill,
+                "shot-down fpv_quad_10 must keep falling even under full climb input"
+            );
+        }
+    }
+    assert!(
+        fpv_despawned,
+        "shot-down fpv_quad_10 must fall ballistically to ground impact and despawn"
+    );
+    assert!(
+        fpv_detached_tel,
+        "camera must detach cleanly on killed fpv_quad_10 despawn"
+    );
+
+    // 2) Launch mavic_3t, hover at +25 m AGL, shoot `body` hitbox (10 HP) -> must NOT RTH/hover/soft-land!
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 5,
+            target_uav_id: 0,
+            eye_pos: [0.0; 3],
+            look_dir: [0.0; 3],
+            drone_id: ITEM_ID_MAVIC_3T.into(),
+            battery_installed: true,
+            payload_id: String::new(),
+            fiber_spool: false,
+        }),
+    );
+    s.ticks_all(1);
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+            action: 3,
+            target_uav_id: 0,
+            eye_pos: [0.0, ground_y + 1.62, 0.0],
+            look_dir: [0.0, 0.0, -1.0],
+            drone_id: ITEM_ID_MAVIC_3T.into(),
+            battery_installed: true,
+            payload_id: String::new(),
+            fiber_spool: false,
+        }),
+    );
+    let mavic_id = decode_all_packets(&s.ticks_all(2))
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::UavSpawn(u) if u.uav_id != fpv_id => Some(u.uav_id),
+            _ => None,
+        })
+        .expect("mavic_3t spawns");
+    {
+        let world = s.dim_world();
+        let mut reg = world.resource_mut::<UavRegistry>();
+        let m = reg.find_uav_mut(mavic_id).unwrap();
+        if let UavFlightDynamics::Quad(q) = &mut m.dynamics {
+            q.pos = GlamDVec3::new(0.0, ground_y + 25.0, -30.0);
+            q.prev_pos = q.pos;
+            q.vel = GlamDVec3::ZERO;
+        }
+    }
+
+    let mavic_body_center = {
+        let world = s.dim_world();
+        let reg = world.resource::<UavRegistry>();
+        let cat = world.resource::<UavCatalog>();
+        let m = reg.find_uav(mavic_id).unwrap();
+        let spec = cat.get_uav("mavic_3t").unwrap();
+        let zi = m.hit_zones.iter().position(|z| z.id == "body").unwrap();
+        m.world_hitbox_obb(zi, spec.units_per_meter).unwrap().0
+    };
+    s.spawn_bullet(
+        12.7,
+        mavic_body_center - GlamDVec3::Y * 4.0,
+        GlamDVec3::Y,
+        850.0,
+        TEAM_ENEMY,
+    );
+    let mav_kill_msgs = decode_all_packets(&s.ticks_all(2));
+    let mav_st = latest_uav_state(&mav_kill_msgs, mavic_id).expect("mavic state emitted");
+    assert_eq!(mav_st.prop_rpm, 0.0);
+    assert_eq!(mav_st.flight_phase, UavFlightPhase::BurningSpiral);
+    assert_ne!(mav_st.flags & UAV_FLAG_ENGINE_DAMAGED, 0);
+    assert_ne!(mav_st.flags & UAV_FLAG_EW_LOST_LINK, 0);
+
+    {
+        let world = s.dim_world();
+        let m = world.resource::<UavRegistry>().find_uav(mavic_id).unwrap();
+        assert_eq!(m.link_q, 0.0);
+        let UavFlightDynamics::Quad(q) = &m.dynamics else {
+            panic!("expected quad dynamics");
+        };
+        assert_eq!(q.rotor_rpm, 0.0);
+        assert_eq!(q.remaining_battery_s, 0.0);
+        assert!(q.engine_damaged);
+    }
+
+    let mut mav_despawned = false;
+    for seq in 1..=120_u32 {
+        s.send_sector0(
+            op_sess,
+            &ClientMessage::FpvControlInput(FpvControlInputMsg {
+                uav_id: mavic_id,
+                seq,
+                flight_mode: 2,
+                throttle: 1.0,
+                pitch: 0.0,
+                roll: 0.0,
+                yaw: 0.0,
+                cam_tilt_deg: -25.0,
+                flags: FPV_INPUT_FLAG_RTH_REQUEST,
+            }),
+        );
+        let msgs = decode_all_packets(&s.ticks_all(1));
+        if msgs
+            .iter()
+            .any(|m| matches!(m, ServerMessage::UavDespawn(d) if d.uav_id == mavic_id))
+        {
+            mav_despawned = true;
+            break;
+        }
+    }
+    assert!(
+        mav_despawned,
+        "shot-down mavic_3t must fall ballistically to ground impact and despawn without RTH/hover/soft-land"
+    );
 }

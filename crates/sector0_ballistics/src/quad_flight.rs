@@ -154,6 +154,7 @@ pub struct QuadUavState {
     pub roll_rad: f32,
     pub cam_tilt_deg: f32,
     pub rotor_rpm: f32,
+    pub engine_damaged: bool,
     pub remaining_battery_s: f32,
     pub max_battery_s: f32,
     pub flight_time_s: f32,
@@ -249,6 +250,7 @@ impl QuadUavState {
             roll_rad: 0.0,
             cam_tilt_deg: cam_default.clamp(params.cam_tilt_min_deg, params.cam_tilt_max_deg),
             rotor_rpm: params.rpm_cruise,
+            engine_damaged: false,
             remaining_battery_s: battery_s,
             max_battery_s: battery_s,
             flight_time_s: 0.0,
@@ -270,6 +272,20 @@ impl QuadUavState {
             self.fiber_tension_01 = 1.0;
             self.mode = QuadFlightMode::FailsafeRthOrHover;
             self.phase = UavFlightPhase::FailsafeRthOrHover;
+        }
+    }
+
+    /// Permanently kills motors, battery/power, and flight control after lethal frame/motor AA fire.
+    pub fn kill_motors(&mut self) {
+        self.engine_damaged = true;
+        self.remaining_battery_s = 0.0;
+        self.rotor_rpm = 0.0;
+        self.rth_altitude_target_y = None;
+        self.mode = QuadFlightMode::FailsafeRthOrHover;
+        self.phase = UavFlightPhase::BurningSpiral;
+        if self.fiber_optic {
+            self.fiber_snapped = true;
+            self.fiber_tension_01 = 1.0;
         }
     }
 }
@@ -298,10 +314,14 @@ pub fn step_quad_uav(state: &mut QuadUavState, input: QuadPilotInput, dt_s: f32)
     let effective_link_lost = input.link_lost || state.fiber_snapped;
     let want_failsafe = effective_link_lost
         || events.battery_exhausted
+        || state.engine_damaged
         || input.mode == QuadFlightMode::FailsafeRthOrHover
         || (input.rth_requested && state.params.supports_rth);
 
-    if want_failsafe {
+    if state.engine_damaged {
+        state.mode = QuadFlightMode::FailsafeRthOrHover;
+        state.phase = UavFlightPhase::BurningSpiral;
+    } else if want_failsafe {
         state.mode = QuadFlightMode::FailsafeRthOrHover;
         state.phase = UavFlightPhase::FailsafeRthOrHover;
     } else {
@@ -326,7 +346,8 @@ pub fn step_quad_uav(state: &mut QuadUavState, input: QuadPilotInput, dt_s: f32)
     {
         events.failsafe_entered = true;
     }
-    if input.manual_detonate && !effective_link_lost && state.warhead_armed {
+    if input.manual_detonate && !effective_link_lost && !state.engine_damaged && state.warhead_armed
+    {
         events.manual_detonate_requested = true;
     }
 
@@ -449,7 +470,11 @@ pub fn step_quad_uav(state: &mut QuadUavState, input: QuadPilotInput, dt_s: f32)
             prev_vel + a_net * dt_s
         }
         QuadFlightMode::FailsafeRthOrHover => {
-            if state.params.supports_rth && !state.fiber_snapped && !events.battery_exhausted {
+            if state.params.supports_rth
+                && !state.fiber_snapped
+                && !events.battery_exhausted
+                && !state.engine_damaged
+            {
                 let target_y = *state
                     .rth_altitude_target_y
                     .get_or_insert_with(|| state.pos.y.max(state.home_pos.y) + 40.0);
