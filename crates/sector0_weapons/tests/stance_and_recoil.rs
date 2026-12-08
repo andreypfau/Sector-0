@@ -361,9 +361,15 @@ fn catalog_optics_expose_non_fullscreen_zoom_and_ocular_metadata() {
 #[test]
 fn negative_ocular_lens_radius_and_invalid_eye_relief_fail_validation() {
     let raw = include_str!("../../../assets/weapons/weapons_catalog.json");
-    let neg_radius = raw.replace("\"ocular_lens_radius_u\": 0.72", "\"ocular_lens_radius_u\": -0.5");
+    let neg_radius = raw.replace(
+        "\"ocular_lens_radius_u\": 0.72",
+        "\"ocular_lens_radius_u\": -0.5",
+    );
     assert!(sector0_weapons::WeaponCatalog::load_from_json(&neg_radius).is_err());
 
-    let bad_relief = raw.replace("\"ads_eye_relief_z_m\": 0.145", "\"ads_eye_relief_z_m\": 0.01");
+    let bad_relief = raw.replace(
+        "\"ads_eye_relief_z_m\": 0.145",
+        "\"ads_eye_relief_z_m\": 0.01",
+    );
     assert!(sector0_weapons::WeaponCatalog::load_from_json(&bad_relief).is_err());
 }
