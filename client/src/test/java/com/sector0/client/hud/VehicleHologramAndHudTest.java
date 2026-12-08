@@ -1,5 +1,6 @@
 package com.sector0.client.hud;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -1092,6 +1093,33 @@ class VehicleHologramAndHudTest {
 		} else if ("msta_s_2s19m2".equals(specId)) {
 			assertEquals(DamageVisualTier.DESTROYED, boneTiers.get("spade_rear"));
 		}
+	}
+
+	@Test
+	void calloutAnchorLatchStaysPinnedUntilLookingAtAirThenRelatches() {
+		Sector0HudRenderer.CalloutAnchorLatch latch = new Sector0HudRenderer.CalloutAnchorLatch();
+
+		// Frame 1: first gaze lands on (1.0, 65.5, -2.0) on vehicle 7 -> latches that exact spot.
+		latch.beginFrame();
+		double[] first = latch.resolve("veh:7:hull", new double[] {1.0, 65.5, -2.0}, -1, null);
+		latch.endFrame();
+		assertArrayEquals(new double[] {1.0, 65.5, -2.0}, first, 1e-6);
+
+		// Frame 2: player moves camera/crosshair across vehicle 7 to (1.8, 66.1, -0.4) -> MUST stay pinned at first spot!
+		latch.beginFrame();
+		double[] pinned = latch.resolve("veh:7:hull", new double[] {1.8, 66.1, -0.4}, -1, null);
+		latch.endFrame();
+		assertArrayEquals(new double[] {1.0, 65.5, -2.0}, pinned, 1e-6);
+
+		// Frame 3: player looks away onto air (no callout rendered) -> latch clears!
+		latch.beginFrame();
+		latch.endFrame();
+
+		// Frame 4: player looks back at vehicle 7 at (1.8, 66.1, -0.4) -> latches the new spot!
+		latch.beginFrame();
+		double[] relatched = latch.resolve("veh:7:hull", new double[] {1.8, 66.1, -0.4}, -1, null);
+		latch.endFrame();
+		assertArrayEquals(new double[] {1.8, 66.1, -0.4}, relatched, 1e-6);
 	}
 
 	private static int firstGroupFill(List<ProjectedQuad> quads, String groupId) {

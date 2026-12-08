@@ -703,6 +703,46 @@ public final class VehicleCollisionHelper {
 	}
 
 	/**
+	 * Computes the exact 3D world-space hit point where the player's crosshair intersects the targeted vehicle's
+	 * cab door (if cabbed) or hull/turret OBB, falling back to {@link #computeInteractionAnchorWorld}.
+	 */
+	public static Optional<double[]> computeLookHitPointWorld(
+		double eyeX, double eyeY, double eyeZ,
+		double dirX, double dirY, double dirZ,
+		VehicleClientEntity vehicle,
+		VehicleAssets va,
+		InterpolatedVehiclePose pose,
+		boolean leftSide,
+		long frameTimeNs
+	) {
+		double lenSq = dirX * dirX + dirY * dirY + dirZ * dirZ;
+		if (vehicle != null && va != null && Double.isFinite(lenSq) && lenSq > 1e-8) {
+			double invLen = 1.0 / Math.sqrt(lenSq);
+			double ux = dirX * invLen;
+			double uy = dirY * invLen;
+			double uz = dirZ * invLen;
+			if (VehicleInputController.hasCabDoors(va)) {
+				Optional<CabDoorHit> hit = rayIntersectCabDoor(
+					eyeX, eyeY, eyeZ, ux, uy, uz, vehicle, va, frameTimeNs, CAB_DOOR_REACH_M
+				);
+				if (hit.isPresent()) {
+					double d = hit.get().hitDistM();
+					return Optional.of(new double[] {eyeX + ux * d, eyeY + uy * d, eyeZ + uz * d});
+				}
+			} else {
+				OptionalDouble hit = rayIntersectVehicleObb(
+					eyeX, eyeY, eyeZ, ux, uy, uz, vehicle, va, frameTimeNs, ENTER_SURFACE_REACH_M
+				);
+				if (hit.isPresent()) {
+					double d = hit.getAsDouble();
+					return Optional.of(new double[] {eyeX + ux * d, eyeY + uy * d, eyeZ + uz * d});
+				}
+			}
+		}
+		return computeInteractionAnchorWorld(vehicle, va, pose, leftSide, eyeX, eyeY, eyeZ);
+	}
+
+	/**
 	 * Computes the 3D world-space anchor for the vehicle interaction callout bubble (door handle/doorway for
 	 * cabbed vehicles; nearest hull surface point at eye height for non-cab armor).
 	 */
