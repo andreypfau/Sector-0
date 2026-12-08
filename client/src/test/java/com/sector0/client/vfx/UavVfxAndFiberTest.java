@@ -15,6 +15,7 @@ import com.sector0.client.protocol.Sector0Messages.FuelFirePatchSync;
 import com.sector0.client.protocol.Sector0Messages.GrenadeEvent;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
+import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
 import com.sector0.client.protocol.Sector0Messages.UavDespawn;
 import com.sector0.client.protocol.Sector0Messages.UavDropProjectile;
 import com.sector0.client.protocol.Sector0Messages.UavSpawn;
@@ -276,6 +277,86 @@ final class UavVfxAndFiberTest {
 		assertTrue(pool.blastFlashes().getFirst().rangeM() >= 60.0f);
 		assertTrue(pool.customBillboards().stream().anyMatch(b -> b.spriteKind() == SpriteKind.SHOCK_DOME));
 
+		// Regression 1a: ID-namespace collision between UAV (id=1) and ballistic tank/artillery shell (id=1)
+		// MUST NOT suppress the real ballistic shell's impact VFX even at the exact same location and timestamp.
+		ws.clear();
+		pool.clear();
+		ws.apply(new VehicleSpawn(
+			7, "t72b3", new double[] {0, 64, 0},
+			0f, 0f, 0f, 0f, 0f, 0f, 100f
+		), 2000L);
+		ws.apply(new UavSpawn(
+			1, 0, 9, 0, "fpv_quad_10", "pg7vl_warhead",
+			Sector0Flags.UAV_FLAG_WARHEAD_ARMED,
+			new double[] {0, 66, 0}, new float[] {0, -10, 0}, 0f, 0f, 0f, 0, 0f, List.of(), new double[3]
+		), 2020L);
+		ws.apply(new UavDespawn(
+			1, 0, new double[] {0, 64, 0}, new float[] {0, 1, 0}, Optional.of(7), true
+		), 2050L);
+		// Independent artillery shell with id=1 spawned via ProjectileSpawn hits vehicle 7 at same position & window:
+		ws.apply(new ProjectileSpawn(
+			1, 99, "3of45_he",
+			new double[] {0, 80, -20}, new float[] {0, -40, 200}, 152.0f
+		), 2060L);
+		ws.apply(new ProjectileImpact(
+			1, new double[] {0, 64, 0}, new float[] {0, 1, 0},
+			ImpactKind.PENETRATION, Optional.of(7), new float[] {0, -1, 0}, 152.0f, 7.65f
+		), 2070L);
+		emitter.processQueuedWorldEvents(FLAT_FLOOR_Y_64);
+		assertEquals(2, pool.blastFlashes().size(),
+			"ballistic shell id=1 with ProjectileSpawn must emit its own BlastFlash alongside UAV id=1");
+		assertTrue(pool.blastFlashes().stream().anyMatch(f -> Math.abs(f.rangeM() - 26.0f) < 0.1f));
+		assertTrue(pool.blastFlashes().stream().anyMatch(f -> f.rangeM() >= 55.0f));
+
+		// Even without ProjectileSpawn, a distant/terrain hit with id=1 MUST NOT be suppressed by UAV id=1,
+		// and a matching unspawned UAV vehicle hit IS deduplicated ONCE without lingering for later hits.
+		ws.clear();
+		pool.clear();
+		ws.apply(new UavSpawn(
+			1, 0, 9, 0, "fpv_quad_10", "pg7vl_warhead",
+			Sector0Flags.UAV_FLAG_WARHEAD_ARMED,
+			new double[] {10, 66, 10}, new float[] {0, -10, 0}, 0f, 0f, 0f, 0, 0f, List.of(), new double[3]
+		), 3000L);
+		ws.apply(new ProjectileImpact(
+			1, new double[] {10, 64, 10}, new float[] {0, 1, 0},
+			ImpactKind.PENETRATION, Optional.of(7), new float[] {0, -1, 0}, 93.0f, 0.73f
+		), 3050L);
+		ws.apply(new UavDespawn(
+			1, 0, new double[] {10, 64, 10}, new float[] {0, 1, 0}, Optional.of(7), true
+		), 3050L);
+		// Second unspawned impact id=1 at a different spot (or after marker consumption) must still emit!
+		ws.apply(new ProjectileImpact(
+			1, new double[] {40, 64, 40}, new float[] {0, 1, 0},
+			ImpactKind.TERRAIN_BLAST, Optional.empty(), new float[] {0, -1, 0}, 155.0f, 11.3f
+		), 3060L);
+		emitter.processQueuedWorldEvents(FLAT_FLOOR_Y_64);
+		assertEquals(2, pool.blastFlashes().size(),
+			"matching UAV id=1 vehicle hit deduplicates once while subsequent terrain/distant shell id=1 renders normally");
+
+		// Marker also enforces <= 8 m proximity AND <= 0.25 s window for unspawned vehicle impacts:
+		ws.clear();
+		pool.clear();
+		ws.apply(new UavSpawn(
+			1, 0, 9, 0, "fpv_quad_10", "pg7vl_warhead",
+			Sector0Flags.UAV_FLAG_WARHEAD_ARMED,
+			new double[] {10, 66, 10}, new float[] {0, -10, 0}, 0f, 0f, 0f, 0, 0f, List.of(), new double[3]
+		), 4000L);
+		ws.apply(new UavDespawn(
+			1, 0, new double[] {10, 64, 10}, new float[] {0, 1, 0}, Optional.of(7), true
+		), 4050L);
+		// Vehicle hit at > 8 m (x=25) -> NOT suppressed; then same pos (10,64,10) at > 250 ms later (4400L) -> NOT suppressed:
+		ws.apply(new ProjectileImpact(
+			1, new double[] {25, 64, 25}, new float[] {0, 1, 0},
+			ImpactKind.PENETRATION, Optional.of(7), new float[] {0, -1, 0}, 125.0f, 3.0f
+		), 4060L);
+		ws.apply(new ProjectileImpact(
+			1, new double[] {10, 64, 10}, new float[] {0, 1, 0},
+			ImpactKind.PENETRATION, Optional.of(7), new float[] {0, -1, 0}, 125.0f, 3.0f
+		), 4400L);
+		emitter.processQueuedWorldEvents(FLAT_FLOOR_Y_64);
+		assertEquals(3, pool.blastFlashes().size(),
+			"unmatched distance (>8m) and expired (>250ms) vehicle impacts must not be suppressed");
+
 		// Live GrenadeEvent (detonate), UavDropProjectile (HEDP drop hit on tank), & RATO UavSpawn wire through cleanly.
 		pool.clear();
 		ws.apply(new GrenadeEvent(
@@ -321,12 +402,15 @@ final class UavVfxAndFiberTest {
 		assertEquals(0.004f, closeWidth, 1e-5f);
 		assertTrue(farWidth > closeWidth && farWidth < 0.35f, "expected ~1px hairline world width at 120m, got " + farWidth);
 
-		// 3) +0.02 m terrain drape offset on ground-resting nodes & snapped 8.0 s fade.
+		// 3) +0.02 m terrain drape offset on raw block-top nodes without doubling already server-draped nodes (+8.0 s fade).
 		float[] outGround = new float[3];
+		float[] outAlreadyDraped = new float[3];
 		float[] outAir = new float[3];
 		FiberFilamentRenderer.computeNodeWorldPos(new float[] {2.5f, 64.0f, 2.5f}, FLAT_FLOOR_Y_64, true, 1.2f, 1, outGround);
+		FiberFilamentRenderer.computeNodeWorldPos(new float[] {2.5f, 64.02f, 2.5f}, FLAT_FLOOR_Y_64, true, 1.2f, 1, outAlreadyDraped);
 		FiberFilamentRenderer.computeNodeWorldPos(new float[] {2.5f, 70.0f, 2.5f}, FLAT_FLOOR_Y_64, true, 1.2f, 1, outAir);
-		assertEquals(64.02f, outGround[1], 1e-4f, "ground-resting fiber node must drape +0.02 m above block");
+		assertEquals(64.02f, outGround[1], 1e-4f, "raw integer ground node must drape +0.02 m above block");
+		assertEquals(64.02f, outAlreadyDraped[1], 1e-4f, "server-draped 64.02 m node must stay 64.02 m, not 64.04 m");
 		assertTrue(Math.abs(outAir[1] - 70.0f) <= 0.05f && Float.isFinite(outAir[0]));
 
 		ClientWorldState ws = new ClientWorldState();

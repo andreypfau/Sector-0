@@ -20,6 +20,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.util.LightCoordsUtil;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.phys.Vec3;
+import org.joml.Matrix3f;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 
@@ -73,6 +74,7 @@ public final class FiberFilamentRenderer {
 			Sector0VfxRenderer.translucentNoDepthWriteQuads(atlas.solidWhiteTextureId()),
 			(pose, vc) -> emitFilamentQuads(
 				pose.pose(),
+				pose.normal(),
 				vc,
 				worldState,
 				cam,
@@ -102,7 +104,7 @@ public final class FiberFilamentRenderer {
 		boolean flirActive
 	) {
 		emitFilamentQuads(
-			mat, vc, worldState, cam, solidQuery,
+			mat, null, vc, worldState, cam, solidQuery,
 			sunDirX, sunDirY, sunDirZ, sunVis01,
 			fovRad, viewportHeightPx, timeSec, flirActive,
 			0L, null
@@ -111,6 +113,7 @@ public final class FiberFilamentRenderer {
 
 	private static void emitFilamentQuads(
 		Matrix4f mat,
+		Matrix3f normMat,
 		VertexConsumer vc,
 		ClientWorldState worldState,
 		Vec3 cam,
@@ -144,6 +147,7 @@ public final class FiberFilamentRenderer {
 		Vector3f halfVec = new Vector3f();
 		Vector3f side = new Vector3f();
 		Vector3f refUp = new Vector3f();
+		Vector3f vNorm = new Vector3f();
 
 		for (FiberFilamentClientState filament : filaments) {
 			float snapFade = filament.alphaMultiplier();
@@ -205,7 +209,7 @@ public final class FiberFilamentRenderer {
 
 				toCam.set((float) (cam.x - mx), (float) (cam.y - my), (float) (cam.z - mz));
 				float dist = toCam.length();
-				if (dist < 1e-4f || dist > 380.0f) {
+				if (!Float.isFinite(dist) || dist < 1e-4f || dist > 380.0f) {
 					p0[0] = p1[0];
 					p0[1] = p1[1];
 					p0[2] = p1[2];
@@ -270,18 +274,23 @@ public final class FiberFilamentRenderer {
 				// Verify: if tangent = +Y, toCam = +Z, then side = +Y x +Z = +X.
 				// Let v0 = p0 + side, v1 = p0 - side -> v0->v1 = -X. v0->v3 = p1-p0 = +Y. (-X) x (+Y) = -Z (away!).
 				// Wait: v0 = p0 - side, v1 = p0 + side -> v0->v1 = +X. v0->v3 = +Y. (+X) x (+Y) = +Z = +toCam (CCW)!
+				if (normMat != null) {
+					normMat.transform(vNorm.set(toCam)).normalize();
+				} else {
+					vNorm.set(toCam);
+				}
 				vc.addVertex(mat, lx0 - sx0, ly0 - sy0, lz0 - sz0)
 					.setColor(argb).setUv(0.25f, 0.25f).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light)
-					.setNormal(toCam.x, toCam.y, toCam.z);
+					.setNormal(vNorm.x, vNorm.y, vNorm.z);
 				vc.addVertex(mat, lx0 + sx0, ly0 + sy0, lz0 + sz0)
 					.setColor(argb).setUv(0.75f, 0.25f).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light)
-					.setNormal(toCam.x, toCam.y, toCam.z);
+					.setNormal(vNorm.x, vNorm.y, vNorm.z);
 				vc.addVertex(mat, lx1 + sx1, ly1 + sy1, lz1 + sz1)
 					.setColor(argb).setUv(0.75f, 0.75f).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light)
-					.setNormal(toCam.x, toCam.y, toCam.z);
+					.setNormal(vNorm.x, vNorm.y, vNorm.z);
 				vc.addVertex(mat, lx1 - sx1, ly1 - sy1, lz1 - sz1)
 					.setColor(argb).setUv(0.25f, 0.75f).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light)
-					.setNormal(toCam.x, toCam.y, toCam.z);
+					.setNormal(vNorm.x, vNorm.y, vNorm.z);
 
 				p0[0] = p1[0];
 				p0[1] = p1[1];
@@ -345,8 +354,9 @@ public final class FiberFilamentRenderer {
 			&& solidQuery.isSolid((int) Math.floor(x), (int) Math.floor(y - 0.12), (int) Math.floor(z))
 			&& !solidQuery.isSolid((int) Math.floor(x), (int) Math.floor(y + 0.08), (int) Math.floor(z));
 		if (groundResting) {
+			float frac = y - (float) Math.floor(y);
 			outPos[0] = x;
-			outPos[1] = y + TERRAIN_DRAPE_OFFSET_M;
+			outPos[1] = frac < 0.015f ? y + TERRAIN_DRAPE_OFFSET_M : y;
 			outPos[2] = z;
 			return;
 		}

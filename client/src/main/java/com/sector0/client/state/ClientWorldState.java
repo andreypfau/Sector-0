@@ -1080,7 +1080,6 @@ public final class ClientWorldState {
 	private final Set<Integer> deadEntitiesWithCorpse = new HashSet<>();
 	private final ArrayDeque<CorpseRagdoll> pendingRagdolls = new ArrayDeque<>();
 	private final ArrayDeque<ProjectileSpawn> pendingShotEvents = new ArrayDeque<>();
-	private final ArrayDeque<ProjectileImpact> pendingImpactEvents = new ArrayDeque<>();
 	private final ArrayDeque<VehicleCue> pendingCueEvents = new ArrayDeque<>();
 	private final ArrayDeque<BackblastEvent> pendingBackblastEvents = new ArrayDeque<>();
 	private final ArrayDeque<MapTileChunk> pendingMapTileChunks = new ArrayDeque<>();
@@ -1093,13 +1092,38 @@ public final class ClientWorldState {
 	private final Map<Integer, FiberFilamentClientState> fiberFilaments = new LinkedHashMap<>();
 	private final Map<Integer, PeerUavVisualEntry> peerUavVisuals = new LinkedHashMap<>();
 	private static final int MAX_UAV_META = 512;
-	private static final int MAX_DETONATED_MUNITION_IDS = 512;
+	private static final int MAX_DETONATION_MARKERS = 64;
+	private static final long DETONATION_DEDUP_WINDOW_MS = 250L;
+	private static final float DETONATION_DEDUP_WINDOW_S = 0.25f;
+	private static final double DETONATION_DEDUP_MAX_DIST_SQ_M = 64.0; // 8.0 m
 
 	private record UavMeta(String specId, String payloadId) {
 	}
 
+	public record RecordedImpact(ProjectileImpact event, boolean spawnedBallistic, long arrivalMs) {
+	}
+
+	private static final class PendingDetonationMarker {
+		final int id;
+		final double x;
+		final double y;
+		final double z;
+		final long arrivalMs;
+		float remainingS;
+
+		PendingDetonationMarker(int id, double[] pos, long arrivalMs) {
+			this.id = id;
+			this.x = pos[0];
+			this.y = pos[1];
+			this.z = pos[2];
+			this.arrivalMs = arrivalMs;
+			this.remainingS = DETONATION_DEDUP_WINDOW_S;
+		}
+	}
+
 	private final Map<Integer, UavMeta> uavMetaById = new LinkedHashMap<>();
-	private final Map<Integer, Boolean> detonatedUavOrDropIds = new LinkedHashMap<>();
+	private final ArrayDeque<PendingDetonationMarker> pendingDetonationMarkers = new ArrayDeque<>();
+	private final ArrayDeque<RecordedImpact> pendingImpactRecords = new ArrayDeque<>();
 	private final ArrayDeque<UavSpawn> pendingUavSpawns = new ArrayDeque<>();
 	private final ArrayDeque<UavDespawn> pendingUavDespawns = new ArrayDeque<>();
 	private final ArrayDeque<GrenadeEvent> pendingGrenadeEvents = new ArrayDeque<>();
@@ -1163,8 +1187,8 @@ public final class ClientWorldState {
 				}
 			}
 			case ProjectileImpact m -> {
-				projectiles.remove(m.projectileId());
-				pushBounded(pendingImpactEvents, m, MAX_PENDING_EVENTS);
+				boolean spawnedBallistic = projectiles.remove(m.projectileId()) != null;
+				pushBounded(pendingImpactRecords, new RecordedImpact(m, spawnedBallistic, nowMs), MAX_PENDING_EVENTS);
 			}
 			case XRayHit m -> {
 				VehicleClientEntity target = vehicles.get(m.targetVehicleId());
@@ -1293,7 +1317,7 @@ public final class ClientWorldState {
 					putBounded(uavMetaById, m.uavId(), new UavMeta(removed.specId(), pId), MAX_UAV_META);
 				}
 				if (m.warheadDetonated()) {
-					putBounded(detonatedUavOrDropIds, m.uavId(), Boolean.TRUE, MAX_DETONATED_MUNITION_IDS);
+					pushBounded(pendingDetonationMarkers, new PendingDetonationMarker(m.uavId(), m.pos(), nowMs), MAX_DETONATION_MARKERS);
 				}
 				FiberFilamentClientState filament = fiberFilaments.get(m.uavId());
 				if (filament != null) {
@@ -1324,7 +1348,7 @@ public final class ClientWorldState {
 					}
 				} else {
 					if (m.eventKind() == 1 || m.eventKind() == 2) {
-						putBounded(detonatedUavOrDropIds, m.dropId(), Boolean.TRUE, MAX_DETONATED_MUNITION_IDS);
+						pushBounded(pendingDetonationMarkers, new PendingDetonationMarker(m.dropId(), m.pos(), nowMs), MAX_DETONATION_MARKERS);
 					}
 					activeUavDrops.remove(m.dropId());
 				}
@@ -1525,6 +1549,14 @@ public final class ClientWorldState {
 				fireIt.remove();
 			}
 		}
+		Iterator<PendingDetonationMarker> markerIt = pendingDetonationMarkers.iterator();
+		while (markerIt.hasNext()) {
+			PendingDetonationMarker marker = markerIt.next();
+			marker.remainingS -= dtSeconds;
+			if (marker.remainingS <= 0.0f) {
+				markerIt.remove();
+			}
+		}
 		Iterator<FiberFilamentClientState> fiberIt = fiberFilaments.values().iterator();
 		while (fiberIt.hasNext()) {
 			FiberFilamentClientState ff = fiberIt.next();
@@ -1546,7 +1578,6 @@ public final class ClientWorldState {
 		deadEntitiesWithCorpse.clear();
 		pendingRagdolls.clear();
 		pendingShotEvents.clear();
-		pendingImpactEvents.clear();
 		pendingCueEvents.clear();
 		pendingBackblastEvents.clear();
 		pendingMapTileChunks.clear();
@@ -1559,7 +1590,8 @@ public final class ClientWorldState {
 		fiberFilaments.clear();
 		peerUavVisuals.clear();
 		uavMetaById.clear();
-		detonatedUavOrDropIds.clear();
+		pendingDetonationMarkers.clear();
+		pendingImpactRecords.clear();
 		pendingUavSpawns.clear();
 		pendingUavDespawns.clear();
 		pendingGrenadeEvents.clear();
@@ -1656,7 +1688,19 @@ public final class ClientWorldState {
 	}
 
 	public List<ProjectileImpact> drainPendingImpactEvents() {
-		return drainQueue(pendingImpactEvents);
+		if (pendingImpactRecords.isEmpty()) {
+			return List.of();
+		}
+		List<ProjectileImpact> drained = new ArrayList<>(pendingImpactRecords.size());
+		for (RecordedImpact record : pendingImpactRecords) {
+			drained.add(record.event());
+		}
+		pendingImpactRecords.clear();
+		return List.copyOf(drained);
+	}
+
+	public List<RecordedImpact> drainPendingImpactRecords() {
+		return drainQueue(pendingImpactRecords);
 	}
 
 	public List<VehicleCue> drainPendingCueEvents() {
@@ -1768,8 +1812,39 @@ public final class ClientWorldState {
 		return !live.loadedPayloadId().isEmpty() ? live.loadedPayloadId() : live.payloadId();
 	}
 
-	public boolean wasDetonatedUavOrDrop(int id) {
-		return detonatedUavOrDropIds.containsKey(id);
+	public boolean tryConsumeMatchingUavOrDropDetonation(RecordedImpact recorded) {
+		if (recorded == null || recorded.spawnedBallistic()) {
+			return false;
+		}
+		ProjectileImpact impact = recorded.event();
+		if (impact.tntEqKg() <= 0.0f || impact.hitVehicleId().isEmpty()) {
+			return false;
+		}
+		double[] pos = impact.pos();
+		Iterator<PendingDetonationMarker> it = pendingDetonationMarkers.iterator();
+		while (it.hasNext()) {
+			PendingDetonationMarker marker = it.next();
+			if (marker.remainingS <= 0.0f) {
+				it.remove();
+				continue;
+			}
+			if (marker.id != impact.projectileId()) {
+				continue;
+			}
+			long dtMs = Math.abs(recorded.arrivalMs() - marker.arrivalMs);
+			if (dtMs > DETONATION_DEDUP_WINDOW_MS) {
+				continue;
+			}
+			double dx = pos[0] - marker.x;
+			double dy = pos[1] - marker.y;
+			double dz = pos[2] - marker.z;
+			double distSq = dx * dx + dy * dy + dz * dz;
+			if (Double.isFinite(distSq) && distSq <= DETONATION_DEDUP_MAX_DIST_SQ_M) {
+				it.remove();
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private static <T> void pushBounded(ArrayDeque<T> deque, T item, int max) {

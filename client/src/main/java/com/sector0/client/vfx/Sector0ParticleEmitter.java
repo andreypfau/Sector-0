@@ -44,6 +44,7 @@ import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
 import com.sector0.client.render.Sector0WorldRenderer.LevelSolidBlockQuery;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.ClientWorldState.ActiveFuelFirePatch;
+import com.sector0.client.state.ClientWorldState.RecordedImpact;
 import com.sector0.client.state.ClientWorldState.UavClientEntity;
 import com.sector0.client.state.ClientWorldState.UavLauncherClientState;
 import com.sector0.client.state.DetachedTurretSim;
@@ -669,11 +670,12 @@ public final class Sector0ParticleEmitter {
 		emitImpactVfx(pool, impact, sparkableTerrain ? PROF_STONE : PROF_DIRT, camDistM, solidQuery, rng);
 	}
 
-	private void handleImpact(ClientLevel level, ProjectileImpact impact, DetachedTurretSim.SolidBlockQuery solidQuery, Vec3 camPos) {
-		if (impact.tntEqKg() > 0.0f && worldState.wasDetonatedUavOrDrop(impact.projectileId())) {
-			// UAV / dropped munition already dispatches its authentic warhead blast profile via UavDespawn / UavDropProjectile.
+	private void handleImpact(ClientLevel level, RecordedImpact recorded, DetachedTurretSim.SolidBlockQuery solidQuery, Vec3 camPos) {
+		if (worldState.tryConsumeMatchingUavOrDropDetonation(recorded)) {
+			// Matching UAV / drop vehicle-hit already dispatches its specialized warhead blast profile via UavDespawn / UavDropProjectile.
 			return;
 		}
+		ProjectileImpact impact = recorded.event();
 		double[] pos = impact.pos();
 		float[] n = impact.normal();
 		TerrainProfile prof = sampleTerrainProfile(level, pos[0] - n[0] * 0.3, pos[1] - n[1] * 0.3, pos[2] - n[2] * 0.3);
@@ -779,8 +781,8 @@ public final class Sector0ParticleEmitter {
 			}
 		}
 
-		for (ProjectileImpact impact : worldState.drainPendingImpactEvents()) {
-			handleImpact(level, impact, solidQuery, camPos);
+		for (RecordedImpact recorded : worldState.drainPendingImpactRecords()) {
+			handleImpact(level, recorded, solidQuery, camPos);
 		}
 	}
 
