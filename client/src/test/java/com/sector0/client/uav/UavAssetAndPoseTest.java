@@ -411,6 +411,37 @@ class UavAssetAndPoseTest {
 		assertEquals((float) Math.toRadians(135.0), foldedArms.get("arm_rl").rotYRad(), 1e-4f);
 	}
 
+	@Test
+	void intactFiberFilamentMarksSnappedOnUavDespawnAndFadesAfterEightSeconds() {
+		ClientWorldState world = new ClientWorldState();
+		world.apply(new UavSpawn(
+			201, 0, 7, 1, "fpv_quad_10", "pg7vl_warhead",
+			Sector0Flags.UAV_FLAG_PAYLOAD_ATTACHED | Sector0Flags.UAV_FLAG_FIBER_OPTIC,
+			new double[] {0.0, 68.0, 0.0}, new float[] {0.0f, 0.0f, -20.0f},
+			0.0f, 0.0f, 0.0f, 0, 105.0f, List.of(), new double[3]
+		), 1000L, 1_000_000_000L);
+		world.apply(new FiberFilamentSync(
+			201, false, 85.0f, List.of(new float[] {0, 65, 0}, new float[] {0, 68, -40})
+		), 1050L, 1_050_000_000L);
+
+		world.tick(5.0f);
+		var filament = world.fiberFilaments().iterator().next();
+		assertFalse(filament.snapped());
+		assertEquals(1.0f, filament.alphaMultiplier(), 1e-4f);
+
+		world.apply(new UavDespawn(
+			201, 0, new double[] {0, 64, -85}, new float[] {0, 1, 0}, Optional.empty(), true
+		), 6050L, 6_050_000_000L);
+		assertTrue(filament.snapped(), "UavDespawn must mark intact fiber filament as snapped");
+
+		world.tick(4.0f);
+		assertEquals(1, world.fiberFilaments().size());
+		assertEquals(0.5f, filament.alphaMultiplier(), 1e-4f);
+
+		world.tick(4.1f);
+		assertTrue(world.fiberFilaments().isEmpty(), "snapped filament must expire cleanly after 8.0s");
+	}
+
 	private static void assertHasBones(GeoModel geo, String... requiredBones) {
 		for (String bone : requiredBones) {
 			assertTrue(geo.findBone(bone).isPresent(),

@@ -1033,12 +1033,21 @@ public final class ClientWorldState {
 		}
 
 		void apply(FiberFilamentSync msg) {
-			if (!this.snapped && msg.snapped()) {
+			if (msg.snapped()) {
+				markSnapped();
+			} else {
+				this.snapped = false;
 				this.fadeRemainingS = FIBER_SNAPPED_FADE_S;
 			}
-			this.snapped = msg.snapped();
 			this.totalLengthM = msg.totalLengthM();
 			this.nodes = msg.nodes();
+		}
+
+		void markSnapped() {
+			if (!this.snapped) {
+				this.snapped = true;
+				this.fadeRemainingS = FIBER_SNAPPED_FADE_S;
+			}
 		}
 
 		void step(float dtSeconds) {
@@ -1267,6 +1276,10 @@ public final class ClientWorldState {
 			}
 			case UavDespawn m -> {
 				activeUavs.remove(m.uavId());
+				FiberFilamentClientState filament = fiberFilaments.get(m.uavId());
+				if (filament != null) {
+					filament.markSnapped();
+				}
 				pushBounded(pendingUavDespawns, m, MAX_PENDING_EVENTS);
 			}
 			case GrenadeEvent m -> {
