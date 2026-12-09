@@ -354,6 +354,23 @@ impl PlayerStaminaState {
         true
     }
 
+    /// Consumes leg and arm stamina for a validated parkour move (Creative/Spectator exempt).
+    pub fn try_consume_parkour(&mut self, leg_cost: f32, arm_cost: f32) -> bool {
+        if self.creative_exempt {
+            return true;
+        }
+        let enc = self.encumbrance().stamina_drain_mult;
+        let need_leg = (leg_cost.max(0.0) * enc).min(STAMINA_MAX);
+        let need_arm = (arm_cost.max(0.0) * enc).min(STAMINA_MAX);
+        if self.leg_exhausted || self.leg_stamina < need_leg * 0.5 || self.arm_stamina < need_arm * 0.5 {
+            return false;
+        }
+        self.leg_stamina = (self.leg_stamina - need_leg).clamp(0.0, STAMINA_MAX);
+        self.arm_stamina = (self.arm_stamina - need_arm).clamp(0.0, STAMINA_MAX);
+        self.update_exhaustion_flags();
+        true
+    }
+
     /// Active horizontal movement speed multiplier combining encumbrance + ground-only post-jump landing slow.
     pub fn effective_move_speed_mult(&self) -> f32 {
         self.effective_move_speed_mult_for(true)

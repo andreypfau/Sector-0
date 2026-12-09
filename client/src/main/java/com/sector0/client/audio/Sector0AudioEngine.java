@@ -255,6 +255,9 @@ public final class Sector0AudioEngine {
 	public static final SoundEvent PLAYER_HELMET_BUMP = soundEvent("player.helmet_bump");
 	public static final SoundEvent PLAYER_ROLL_WHOOSH = soundEvent("player.roll_whoosh");
 	public static final SoundEvent PLAYER_LAND_HEAVY = soundEvent("player.land_heavy");
+	public static final SoundEvent PLAYER_MANTLE_GRAB = soundEvent("player.mantle_grab");
+	public static final SoundEvent PLAYER_VAULT_WHOOSH = soundEvent("player.vault_whoosh");
+	public static final SoundEvent PLAYER_CLIMB_HEAVE = soundEvent("player.climb_heave");
 	public static final SoundEvent AUDIO_TINNITUS_MILD = soundEvent("audio.tinnitus_mild");
 	public static final SoundEvent MED_VOICE_PAIN_SHARP_HIT = soundEvent("med.voice.pain_sharp_hit");
 	public static final SoundEvent MED_VOICE_PAIN_FRACTURE = soundEvent("med.voice.pain_fracture");
@@ -315,6 +318,7 @@ public final class Sector0AudioEngine {
 		WEAPON_NVG_TOGGLE_ON, WEAPON_NVG_TOGGLE_OFF,
 		PLAYER_PRONE_DROP, PLAYER_CRAWL_DIRT, PLAYER_CRAWL_STONE, PLAYER_CRAWL_METAL, PLAYER_HELMET_BUMP,
 		PLAYER_ROLL_WHOOSH, PLAYER_LAND_HEAVY,
+		PLAYER_MANTLE_GRAB, PLAYER_VAULT_WHOOSH, PLAYER_CLIMB_HEAVE,
 		PLAYER_VOICE_EXERTION_BREATH, PLAYER_VOICE_JUMP_EFFORT,
 		GEAR_VEST_VELCRO, GEAR_HELMET_BUCKLE,
 		GEAR_PLATE_SLIDE_CERAMIC, GEAR_PLATE_SLIDE_STEEL, GEAR_PLATE_SLIDE_UHMWPE,

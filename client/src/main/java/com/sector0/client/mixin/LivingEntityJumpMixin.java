@@ -1,12 +1,18 @@
 package com.sector0.client.mixin;
 
 import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.audio.Sector0AudioEngine;
+import com.sector0.client.input.ParkourController;
 import com.sector0.client.net.Sector0Network;
 import com.sector0.client.protocol.Sector0Messages;
 import com.sector0.client.protocol.Sector0Messages.PlayerMovementEvent;
+import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
 import com.sector0.client.weapon.WeaponClientState;
+import com.sector0.client.weapon.WeaponSpecLoader.PlayerStance;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.client.resources.sounds.SimpleSoundInstance;
+import net.minecraft.core.BlockPos;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.phys.Vec3;
 import org.spongepowered.asm.mixin.Mixin;
@@ -16,8 +22,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
  * Applies Tarkov-style diegetic jump-series fatigue (vertical impulse degradation {@code 1.00x -> 0.86x -> 0.72x},
- * horizontal sprint-jump damping, and exhaustion jump lock) strictly to the local player in Survival/Adventure.
- * Completely bypassed in Creative and Spectator modes.
+ * horizontal sprint-jump damping, and exhaustion jump lock) strictly to the local player in Survival/Adventure,
+ * and seamlessly converts close-range grounded Space presses against 1-block obstacles into smooth Mantle/Vault parkour.
  */
 @Mixin(LivingEntity.class)
 public abstract class LivingEntityJumpMixin {
@@ -28,13 +34,68 @@ public abstract class LivingEntityJumpMixin {
 			return;
 		}
 		LocalPlayer player = mc.player;
-		if (player.isCreative() || player.isSpectator()) {
+		WeaponClientState ws = Sector0ClientMod.weaponClientState();
+		ParkourController parkour = Sector0ClientMod.parkourController();
+		if (parkour.isActive()) {
+			ci.cancel();
 			return;
 		}
-		WeaponClientState ws = Sector0ClientMod.weaponClientState();
+		boolean creativeOrSpec = player.isCreative() || player.isSpectator();
+		if (mc.level != null && mc.options != null && player.onGround() && !player.isInWater()
+			&& !player.isSpectator()
+			&& Sector0ClientMod.worldState().localSeat().isEmpty()
+			&& !ws.physics().isRolling()
+			&& ws.getLocalStance() != PlayerStance.PRONE
+			&& mc.options.keyUp.isDown()
+			&& parkour.canStart()
+			&& (creativeOrSpec || ws.canLocalPlayerJump())) {
+			SolidBlockQuery solid = (bx, by, bz) -> !mc.level.getBlockState(new BlockPos(bx, by, bz))
+				.getCollisionShape(mc.level, new BlockPos(bx, by, bz)).isEmpty();
+			ParkourController.ProbeResult probe = ParkourController.probeGrounded(
+				player.getX(), player.getY(), player.getZ(), player.getYRot(), true, solid
+			);
+			if (probe.isValid() && parkour.start(probe, player.getX(), player.getY(), player.getZ())) {
+				ws.setAdsActive(false);
+				ws.setHoldBreathActive(false);
+				ws.setCustomizeMode(false, -1);
+				int flags = buildJumpMovementFlags(ws);
+				byte dxQ = (byte) Math.clamp(Math.round(probe.dirX() * 127.0f), -127, 127);
+				byte dzQ = (byte) Math.clamp(Math.round(probe.dirZ() * 127.0f), -127, 127);
+				Sector0Network.send(new PlayerMovementEvent(flags, probe.kind().movementEventKind(), dxQ, dzQ));
+				var sfx = probe.kind() == ParkourController.MoveKind.VAULT_1B
+					? Sector0AudioEngine.PLAYER_VAULT_WHOOSH
+					: Sector0AudioEngine.PLAYER_MANTLE_GRAB;
+				mc.getSoundManager().play(SimpleSoundInstance.forUI(sfx, 1.0f, 0.82f));
+				ci.cancel();
+				return;
+			}
+		}
+		if (creativeOrSpec) {
+			return;
+		}
 		if (!ws.canLocalPlayerJump()) {
 			ci.cancel();
 		}
+	}
+
+	private static int buildJumpMovementFlags(WeaponClientState ws) {
+		int flags = 0;
+		if (ws.isSprintActive()) {
+			flags |= Sector0Messages.MOVEMENT_FLAG_SPRINTING;
+		}
+		if (ws.isTacSprinting()) {
+			flags |= Sector0Messages.MOVEMENT_FLAG_TAC_SPRINTING;
+		}
+		if (ws.isHoldBreathActive()) {
+			flags |= Sector0Messages.MOVEMENT_FLAG_HOLD_BREATH;
+		}
+		if (ws.isAdsActive()) {
+			flags |= Sector0Messages.MOVEMENT_FLAG_ADS_HELD;
+		}
+		if (ws.isLocalMounted()) {
+			flags |= Sector0Messages.MOVEMENT_FLAG_MOUNTED;
+		}
+		return flags;
 	}
 
 	@Inject(method = "jumpFromGround()V", at = @At("TAIL"))

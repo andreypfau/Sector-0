@@ -1773,7 +1773,10 @@ pub const MOVEMENT_EVENT_INSPECT: u8 = 3;
 pub const MOVEMENT_EVENT_MELEE_BASH: u8 = 4;
 pub const MOVEMENT_EVENT_HOLSTER_START: u8 = 5;
 pub const MOVEMENT_EVENT_DRAW_START: u8 = 6;
-pub const MAX_MOVEMENT_EVENT_KIND: u8 = MOVEMENT_EVENT_DRAW_START;
+pub const MOVEMENT_EVENT_MANTLE_1B: u8 = 7;
+pub const MOVEMENT_EVENT_VAULT_1B: u8 = 8;
+pub const MOVEMENT_EVENT_CLIMB_2B: u8 = 9;
+pub const MAX_MOVEMENT_EVENT_KIND: u8 = MOVEMENT_EVENT_CLIMB_2B;
 
 /// Client movement flags & discrete body-action event (`0x36`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1814,7 +1817,10 @@ pub const BODY_ACTION_ITEM_THROW: u8 = 13;
 pub const BODY_ACTION_ITEM_PLACE: u8 = 14;
 pub const BODY_ACTION_ITEM_RECOVER: u8 = 15;
 pub const BODY_ACTION_GOGGLES_TOGGLE: u8 = 16;
-pub const MAX_BODY_ACTION_KIND: u8 = BODY_ACTION_GOGGLES_TOGGLE;
+pub const BODY_ACTION_MANTLE_1B: u8 = 17;
+pub const BODY_ACTION_VAULT_1B: u8 = 18;
+pub const BODY_ACTION_CLIMB_2B: u8 = 19;
+pub const MAX_BODY_ACTION_KIND: u8 = BODY_ACTION_CLIMB_2B;
 
 pub const STAMINA_FLAG_LEG_EXHAUSTED: u8 = 1 << 0;
 pub const STAMINA_FLAG_ARM_EXHAUSTED: u8 = 1 << 1;

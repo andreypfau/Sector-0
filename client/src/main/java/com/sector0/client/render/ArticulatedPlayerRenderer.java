@@ -378,7 +378,9 @@ public final class ArticulatedPlayerRenderer {
 		GearWorldRenderer.submitArticulatedPlayerGear(
 			poseStack, collector, skel, state.id, false, input.prone(), input.rolling(), packedLight, hurtTint, gearHeldHint
 		);
-		if (input.holdingFirearm() && !gearHandsBusy) {
+		boolean parkour3P = input.actionKind() >= Sector0Messages.BODY_ACTION_MANTLE_1B
+			&& input.actionKind() <= Sector0Messages.BODY_ACTION_CLIMB_2B;
+		if (input.holdingFirearm() && !gearHandsBusy && !parkour3P) {
 			ArticulatedHandAnchors anchors = buildHandAnchors(skel, input);
 			WeaponWorldRenderer.submitThirdPersonWeaponArticulated(
 				poseStack, collector, packedLight, state, anchors, nowMs
@@ -387,7 +389,7 @@ public final class ArticulatedPlayerRenderer {
 		EquipmentWorldRenderer.submitThirdPersonArticulatedHeldItems(
 			skel, poseStack, collector, packedLight, state,
 			Sector0ClientMod.radioClientState(), worldState, nowMs,
-			gearHandsBusy, input.holdingFirearm(), input.actionKind(), hurtTint
+			gearHandsBusy || parkour3P, input.holdingFirearm(), input.actionKind(), hurtTint
 		);
 		poseStack.popPose();
 
@@ -661,8 +663,10 @@ public final class ArticulatedPlayerRenderer {
 		}
 		pose11 = ArticulatedPlayerPose.sanitizePoseForFirstPerson(pose11, input.crouching());
 
-		boolean rifleShoulderIkActive = input.holdingFirearm() && !gearHandsBusy;
-		boolean vanillaHeldFallback = isLocalHoldingVanillaOnlyItem(player, ws, gearHandsBusy);
+		boolean parkour1P = input.actionKind() >= Sector0Messages.BODY_ACTION_MANTLE_1B
+			&& input.actionKind() <= Sector0Messages.BODY_ACTION_CLIMB_2B;
+		boolean rifleShoulderIkActive = input.holdingFirearm() && !gearHandsBusy && !parkour1P;
+		boolean vanillaHeldFallback = !parkour1P && isLocalHoldingVanillaOnlyItem(player, ws, gearHandsBusy);
 		boolean hideTorsoDuringRollPeak = input.rolling()
 			&& ArticulatedPlayerPose.computeFirstPersonRollHideTorso(input.rollProgress01());
 		FirstPersonVisibilityMask mask = ArticulatedPlayerPose.resolveUnifiedFirstPersonMask(
@@ -724,7 +728,7 @@ public final class ArticulatedPlayerRenderer {
 				poseStack, collector, skel, player.getId(), true, input.prone(), input.rolling(), packedLight, 0xFFFFFFFF, gearHeldHint
 			);
 		}
-		if (mask.renderArms()) {
+		if (mask.renderArms() && !parkour1P) {
 			EquipmentWorldRenderer.submitThirdPersonArticulatedHeldItems(
 				skel, poseStack, collector, packedLight, localState,
 				Sector0ClientMod.radioClientState(), worldState, nowMs,
@@ -1023,7 +1027,10 @@ public final class ArticulatedPlayerRenderer {
 		float actProg = isLocal && ws.actionAnimDurationS() > 1e-3f
 			? Math.clamp(ws.actionAnimTimeS() / ws.actionAnimDurationS(), 0.0f, 1.0f)
 			: 0.0f;
-		if (isLocal && actKind == Sector0Messages.BODY_ACTION_NONE) {
+		if (isLocal && Sector0ClientMod.parkourController().isActive()) {
+			actKind = Sector0ClientMod.parkourController().activeBodyActionKind();
+			actProg = Sector0ClientMod.parkourController().progress01();
+		} else if (isLocal && actKind == Sector0Messages.BODY_ACTION_NONE) {
 			Minecraft mcInst = Minecraft.getInstance();
 			if (ws.customizeProgress01() > 0.2f) {
 				actKind = Sector0Messages.BODY_ACTION_CUSTOMIZE;
@@ -1093,7 +1100,10 @@ public final class ArticulatedPlayerRenderer {
 		float actProg = ws.actionAnimDurationS() > 1e-3f
 			? Math.clamp(ws.actionAnimTimeS() / ws.actionAnimDurationS(), 0.0f, 1.0f)
 			: 0.0f;
-		if (actKind == Sector0Messages.BODY_ACTION_NONE) {
+		if (Sector0ClientMod.parkourController().isActive()) {
+			actKind = Sector0ClientMod.parkourController().activeBodyActionKind();
+			actProg = Sector0ClientMod.parkourController().progress01();
+		} else if (actKind == Sector0Messages.BODY_ACTION_NONE) {
 			Minecraft mcInst = Minecraft.getInstance();
 			if (ws.customizeProgress01() > 0.2f) {
 				actKind = Sector0Messages.BODY_ACTION_CUSTOMIZE;

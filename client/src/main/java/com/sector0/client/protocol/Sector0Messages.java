@@ -810,7 +810,10 @@ public final class Sector0Messages {
 	public static final int MOVEMENT_EVENT_MELEE_BASH = 4;
 	public static final int MOVEMENT_EVENT_HOLSTER_START = 5;
 	public static final int MOVEMENT_EVENT_DRAW_START = 6;
-	public static final int MAX_MOVEMENT_EVENT_KIND = MOVEMENT_EVENT_DRAW_START;
+	public static final int MOVEMENT_EVENT_MANTLE_1B = 7;
+	public static final int MOVEMENT_EVENT_VAULT_1B = 8;
+	public static final int MOVEMENT_EVENT_CLIMB_2B = 9;
+	public static final int MAX_MOVEMENT_EVENT_KIND = MOVEMENT_EVENT_CLIMB_2B;
 
 	public static final int GEAR_ACTION_EQUIP_HELMET = 0;
 	public static final int GEAR_ACTION_UNEQUIP_HELMET = 1;
@@ -3491,7 +3494,10 @@ public final class Sector0Messages {
 	public static final int BODY_ACTION_ITEM_PLACE = 14;
 	public static final int BODY_ACTION_ITEM_RECOVER = 15;
 	public static final int BODY_ACTION_GOGGLES_TOGGLE = 16;
-	public static final int MAX_BODY_ACTION_KIND = BODY_ACTION_GOGGLES_TOGGLE;
+	public static final int BODY_ACTION_MANTLE_1B = 17;
+	public static final int BODY_ACTION_VAULT_1B = 18;
+	public static final int BODY_ACTION_CLIMB_2B = 19;
+	public static final int MAX_BODY_ACTION_KIND = BODY_ACTION_CLIMB_2B;
 
 	public record PlayerBodyAnimSync(
 		int entityId,

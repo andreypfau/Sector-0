@@ -1956,6 +1956,63 @@
       }
     ]
   },
+  "player.mantle_grab": {
+    "sounds": [
+      {
+        "name": "sector0:player/mantle_grab_1",
+        "stream": false,
+        "attenuation_distance": 14
+      },
+      {
+        "name": "sector0:player/mantle_grab_2",
+        "stream": false,
+        "attenuation_distance": 14
+      },
+      {
+        "name": "sector0:player/mantle_grab_3",
+        "stream": false,
+        "attenuation_distance": 14
+      }
+    ]
+  },
+  "player.vault_whoosh": {
+    "sounds": [
+      {
+        "name": "sector0:player/vault_whoosh_1",
+        "stream": false,
+        "attenuation_distance": 14
+      },
+      {
+        "name": "sector0:player/vault_whoosh_2",
+        "stream": false,
+        "attenuation_distance": 14
+      },
+      {
+        "name": "sector0:player/vault_whoosh_3",
+        "stream": false,
+        "attenuation_distance": 14
+      }
+    ]
+  },
+  "player.climb_heave": {
+    "sounds": [
+      {
+        "name": "sector0:player/climb_heave_1",
+        "stream": false,
+        "attenuation_distance": 16
+      },
+      {
+        "name": "sector0:player/climb_heave_2",
+        "stream": false,
+        "attenuation_distance": 16
+      },
+      {
+        "name": "sector0:player/climb_heave_3",
+        "stream": false,
+        "attenuation_distance": 16
+      }
+    ]
+  },
   "med.voice.pain_sharp_hit": {
     "sounds": [
       {

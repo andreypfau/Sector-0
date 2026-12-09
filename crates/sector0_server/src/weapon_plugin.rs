@@ -52,9 +52,10 @@ use sector0_protocol::messages::{
     BODY_ACTION_RELOAD_DRY, BODY_ACTION_RELOAD_TAC, BODY_ACTION_TAC_TOGGLE, BODY_FLAG_ADS,
     BODY_FLAG_AIRBORNE, BODY_FLAG_CRAWLING, BODY_FLAG_CROUCHING, BODY_FLAG_LIMP_SHIFT,
     BODY_FLAG_MOVING, BODY_FLAG_PRONE, BODY_FLAG_ROLL_PRONE, BODY_FLAG_ROLLING,
-    BODY_FLAG_SPRINTING, BODY_FLAG_TAC_SPRINTING, ClientMessage, MOVEMENT_EVENT_DRAW_START,
-    MOVEMENT_EVENT_HOLSTER_START, MOVEMENT_EVENT_INSPECT, MOVEMENT_EVENT_JUMP,
-    MOVEMENT_EVENT_MELEE_BASH, MOVEMENT_EVENT_ROLL, MOVEMENT_FLAG_ADS_HELD,
+    BODY_FLAG_SPRINTING, BODY_FLAG_TAC_SPRINTING, ClientMessage, MOVEMENT_EVENT_CLIMB_2B,
+    MOVEMENT_EVENT_DRAW_START, MOVEMENT_EVENT_HOLSTER_START, MOVEMENT_EVENT_INSPECT,
+    MOVEMENT_EVENT_JUMP, MOVEMENT_EVENT_MANTLE_1B, MOVEMENT_EVENT_MELEE_BASH,
+    MOVEMENT_EVENT_ROLL, MOVEMENT_EVENT_VAULT_1B, MOVEMENT_FLAG_ADS_HELD,
     MOVEMENT_FLAG_HOLD_BREATH, MOVEMENT_FLAG_MOUNTED, MOVEMENT_FLAG_SPRINTING,
     MOVEMENT_FLAG_TAC_SPRINTING, MagPackActionMsg, MagPackSessionSyncMsg, NpcPosture,
     PlayerBodyAnimSyncMsg, PlayerCombatFlinchMsg, PlayerMovementEventMsg, PlayerStaminaSyncMsg,
@@ -3607,6 +3608,36 @@ fn handle_player_movement_event(
                         || runtime.last_drawn_sync_nonce == 0;
                     if is_switched_or_holstered && apply_weapon_draw_lockout(&mut runtime, wn) {
                         should_broadcast = true;
+                    }
+                }
+            }
+            MOVEMENT_EVENT_MANTLE_1B | MOVEMENT_EVENT_VAULT_1B | MOVEMENT_EVENT_CLIMB_2B => {
+                if let Some(pk_kind) = crate::parkour::ParkourMoveKind::from_movement_event(req.event_kind)
+                    && !stance.is_rolling()
+                    && stance.controller.current != PlayerStance::Prone
+                {
+                    let dir_x = f64::from(req.roll_dir_x_q) / 127.0;
+                    let dir_z = f64::from(req.roll_dir_z_q) / 127.0;
+                    let geometry_ok = voxel_query.is_none_or(|vq| {
+                        crate::parkour::validate_parkour_request(
+                            pk_kind,
+                            actor_pos.x,
+                            actor_pos.y,
+                            actor_pos.z,
+                            dir_x,
+                            dir_z,
+                            vq,
+                        )
+                        .is_some()
+                    });
+                    let (leg_cost, arm_cost) = pk_kind.stamina_costs();
+                    if geometry_ok && stance.stamina.try_consume_parkour(leg_cost, arm_cost) {
+                        if runtime.reload.take().is_some() {
+                            reload_canceled = true;
+                        }
+                        runtime.start_body_action(pk_kind.body_action_kind(), pk_kind.duration_s());
+                        should_broadcast = true;
+                        should_sync_stamina = true;
                     }
                 }
             }

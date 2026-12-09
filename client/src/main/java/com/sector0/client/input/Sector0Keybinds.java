@@ -2625,7 +2625,47 @@ public final class Sector0Keybinds {
 		Vec3 dmNow = player.getDeltaMovement();
 		double horizMps = Math.hypot(dmNow.x, dmNow.z) * 20.0;
 		ws.setLocalCrawling(ws.getLocalStance() == PlayerStance.PRONE && horizMps > 0.25);
-		ws.pollLandingTransition(player.onGround(), (float) (dmNow.y * 20.0));
+
+		// 3-Move Parkour: track airborne Space release for 2-block wall climb & step active smooth kinematic arc
+		ParkourController parkour = Sector0ClientMod.parkourController();
+		com.sector0.client.state.DetachedTurretSim.SolidBlockQuery solidParkour = client.level != null
+			? (bx, by, bz) -> !client.level.getBlockState(new BlockPos(bx, by, bz))
+				.getCollisionShape(client.level, new BlockPos(bx, by, bz)).isEmpty()
+			: null;
+		boolean creativeOrSpec = player.isCreative() || player.isSpectator();
+		if (!player.onGround() && jumpRising && parkour.isReadyForAirborneDoubleSpace()
+			&& solidParkour != null && !player.isInWater() && !player.isSpectator()
+			&& !ws.physics().isRolling() && ws.getLocalStance() != PlayerStance.PRONE
+			&& (creativeOrSpec || ws.canLocalPlayerJump())) {
+			ParkourController.ProbeResult climb2b = ParkourController.probeAirborneClimb2B(
+				player.getX(), player.getY(), player.getZ(), player.getYRot(), solidParkour
+			);
+			if (climb2b.isValid() && parkour.start(climb2b, player.getX(), player.getY(), player.getZ())) {
+				ws.setAdsActive(false);
+				ws.setHoldBreathActive(false);
+				if (ws.isCustomizeMode()) {
+					ws.setCustomizeMode(false, -1);
+					Sector0Network.send(new WeaponActionRequest(WeaponClientState.ACTION_TOGGLE_CUSTOMIZE, (byte) -1));
+				}
+				byte dxQ = (byte) Math.clamp(Math.round(climb2b.dirX() * 127.0f), -127, 127);
+				byte dzQ = (byte) Math.clamp(Math.round(climb2b.dirZ() * 127.0f), -127, 127);
+				Sector0Network.send(new PlayerMovementEvent(
+					buildCurrentMovementFlags(ws), Sector0Messages.MOVEMENT_EVENT_CLIMB_2B, dxQ, dzQ
+				));
+				playWeaponUiSound(client, Sector0AudioEngine.PLAYER_CLIMB_HEAVE, 1.0f);
+			}
+		}
+		parkour.updateAirborneSpaceState(player.onGround(), jumpDown);
+		double[] parkourPos = parkour.step(1.0f / 20.0f, solidParkour);
+		if (parkourPos != null) {
+			player.setPos(parkourPos[0], parkourPos[1], parkourPos[2]);
+			player.setDeltaMovement(0.0, 0.0, 0.0);
+			player.resetFallDistance();
+		}
+		ws.pollLandingTransition(
+			player.onGround() || parkour.isActive(),
+			parkour.isLandingAudioSuppressed() ? 0.0f : (float) (dmNow.y * 20.0)
+		);
 
 		// Tactical Combat Roll (CapsLock or QA fpe pulse) — works ARMED AND UNARMED, standing, crouching, or prone!
 		boolean rollPressed = (weaponRoll != null && weaponRoll.consumeClick()) || qa.fpe();

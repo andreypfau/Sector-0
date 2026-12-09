@@ -3613,11 +3613,26 @@ mod tests {
 
         let bad_mov = ClientMessage::PlayerMovementEvent(PlayerMovementEventMsg {
             movement_flags: 0,
-            event_kind: 9,
+            event_kind: MAX_MOVEMENT_EVENT_KIND + 1,
             roll_dir_x_q: 0,
             roll_dir_z_q: 0,
         });
         assert!(encode_client(&bad_mov).is_err());
+
+        for kind in [
+            MOVEMENT_EVENT_MANTLE_1B,
+            MOVEMENT_EVENT_VAULT_1B,
+            MOVEMENT_EVENT_CLIMB_2B,
+        ] {
+            let pk = ClientMessage::PlayerMovementEvent(PlayerMovementEventMsg {
+                movement_flags: MOVEMENT_FLAG_SPRINTING,
+                event_kind: kind,
+                roll_dir_x_q: 0,
+                roll_dir_z_q: -127,
+            });
+            let pk_bytes = encode_client(&pk).expect("encode parkour movement event");
+            assert_eq!(decode_client(&pk_bytes), Ok(pk));
+        }
 
         let sync = ServerMessage::PlayerBodyAnimSync(PlayerBodyAnimSyncMsg {
             entity_id: 42,

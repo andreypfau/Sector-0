@@ -169,6 +169,8 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	private static final WeaponAssetRegistry WEAPON_ASSET_REGISTRY = new WeaponAssetRegistry();
 	private static final GearAssetRegistry GEAR_ASSET_REGISTRY = new GearAssetRegistry();
 	private static final GearClientState GEAR_CLIENT_STATE = new GearClientState();
+	private static final com.sector0.client.input.ParkourController PARKOUR_CONTROLLER =
+		new com.sector0.client.input.ParkourController();
 	private static boolean lastSyncedLocalNvgActive;
 	private static boolean lastSyncedBackpackOpen;
 
@@ -224,6 +226,10 @@ public final class Sector0ClientMod implements ClientModInitializer {
 
 	public static GearClientState gearClientState() {
 		return GEAR_CLIENT_STATE;
+	}
+
+	public static com.sector0.client.input.ParkourController parkourController() {
+		return PARKOUR_CONTROLLER;
 	}
 
 	public static VehicleAssetRegistry assetRegistry() {
@@ -689,6 +695,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 				tickRadioAudioPipeline(client);
 			} else if (client.level == null) {
 				GEAR_CLIENT_STATE.clear();
+				PARKOUR_CONTROLLER.reset();
 				Sector0AudioEngine.setGearLowPassGainHf(1.0f);
 				AUDIO_ENGINE.tickNvgHumLoop(client, false);
 				lastSyncedLocalNvgActive = false;

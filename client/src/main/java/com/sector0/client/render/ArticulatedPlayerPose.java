@@ -731,6 +731,75 @@ public final class ArticulatedPlayerPose {
 			}
 		}
 
+		// 3-move unified 1P=3P Parkour animations (1B close mantle, 1B standalone vault, 2B wall climb)
+		int pkAct = in.actionKind();
+		if (pkAct == Sector0Messages.BODY_ACTION_MANTLE_1B
+			|| pkAct == Sector0Messages.BODY_ACTION_VAULT_1B
+			|| pkAct == Sector0Messages.BODY_ACTION_CLIMB_2B) {
+			float p = Math.clamp(safe(in.actionProgress01()), 0.0f, 1.0f);
+			float arch = (float) Math.sin(p * Math.PI);
+			if (pkAct == Sector0Messages.BODY_ACTION_MANTLE_1B) {
+				// Both hands plant onto 1-block ledge and push up as right knee hikes onto top
+				float reach = (float) Math.sin(Math.min(p / 0.55f, 1.0f) * Math.PI * 0.5f);
+				float push = Math.clamp((p - 0.35f) / 0.65f, 0.0f, 1.0f);
+				torRX = 24.0f * arch;
+				headRX = Math.clamp(headPitch * 0.45f - 10.0f * arch, -45.0f, 45.0f);
+				rArmUX = -96.0f * (1.0f - push * 0.55f) - 10.0f * reach;
+				rArmUY = -12.0f;
+				rArmUZ = 8.0f * arch;
+				rElbow = 48.0f + 44.0f * push;
+				lArmUX = -98.0f * (1.0f - push * 0.55f) - 10.0f * reach;
+				lArmUY = 12.0f;
+				lArmUZ = -8.0f * arch;
+				lElbow = 46.0f + 44.0f * push;
+				rLegUX = -68.0f * arch;
+				rKnee = 96.0f * arch;
+				lLegUX = 18.0f * arch;
+				lKnee = 36.0f * arch;
+			} else if (pkAct == Sector0Messages.BODY_ACTION_VAULT_1B) {
+				// Left hand plants straight onto block top, torso banks right, legs tuck & clear sideways!
+				torRX = 22.0f * arch;
+				torRZ = -20.0f * arch;
+				headRX = Math.clamp(headPitch * 0.4f + 8.0f * arch, -45.0f, 45.0f);
+				lArmUX = -84.0f * (1.0f - 0.35f * p);
+				lArmUY = 14.0f;
+				lArmUZ = -12.0f * arch;
+				lElbow = 26.0f + 30.0f * p;
+				rArmUX = -42.0f * arch - 14.0f;
+				rArmUY = -14.0f;
+				rArmUZ = 24.0f * arch;
+				rElbow = 58.0f;
+				rLegUX = -76.0f * arch;
+				rLegUZ = 20.0f * arch;
+				rKnee = 104.0f * arch;
+				lLegUX = -68.0f * arch;
+				lLegUZ = 18.0f * arch;
+				lKnee = 98.0f * arch;
+			} else {
+				// CLIMB_2B: Phase 1 (0..0.38) double-hand overhead ledge grab -> Phase 2 (0.38..0.78) heave pull-up -> Phase 3 press out
+				float grab = Math.clamp(p / 0.35f, 0.0f, 1.0f);
+				float heave = Math.clamp((p - 0.32f) / 0.44f, 0.0f, 1.0f);
+				float press = Math.clamp((p - 0.72f) / 0.28f, 0.0f, 1.0f);
+				torRX = 12.0f * grab + 18.0f * (float) Math.sin(heave * Math.PI) - 8.0f * press;
+				headRX = -26.0f * (1.0f - heave) + 14.0f * heave * (1.0f - press);
+				float armPitch = -146.0f * (1.0f - heave * 0.62f) * (1.0f - press * 0.55f);
+				float elb = 32.0f + 86.0f * (float) Math.sin(heave * Math.PI * 0.85f) * (1.0f - press * 0.65f);
+				rArmUX = Math.min(-24.0f, armPitch);
+				rArmUY = -10.0f;
+				rArmUZ = 12.0f * (1.0f - press);
+				rElbow = Math.clamp(elb, 24.0f, 122.0f);
+				lArmUX = Math.min(-24.0f, armPitch - 4.0f * (1.0f - heave));
+				lArmUY = 10.0f;
+				lArmUZ = -12.0f * (1.0f - press);
+				lElbow = Math.clamp(elb, 24.0f, 122.0f);
+				float kick = (float) Math.sin(p * Math.PI * 3.0f);
+				rLegUX = -42.0f * (1.0f - press) + 18.0f * kick;
+				rKnee = 72.0f * (1.0f - press) + 22.0f * Math.max(0.0f, kick);
+				lLegUX = -42.0f * (1.0f - press) - 18.0f * kick;
+				lKnee = 72.0f * (1.0f - press) + 22.0f * Math.max(0.0f, -kick);
+			}
+		}
+
 		return new Pose11(
 			new BonePose(safe(pelX), safe(pelY), safe(pelZ), safe(pelRX), safe(pelRY), safe(pelRZ)),
 			BonePose.rot(torRX, torRY, torRZ),

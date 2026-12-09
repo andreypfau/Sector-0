@@ -1232,7 +1232,8 @@ public final class EquipmentWorldRenderer {
 		if (unified1P) {
 			// Unified 1P = 3P body owns empty hands, ALL gear actions (on-chest vest/plate/backpack/helmet),
 			// parkour, and ALL 66 non-firearm Sector-0 items directly in Pass A (zero detached client arms!).
-			if (GearWorldRenderer.isActiveGearAnimationOrOpenBackpack()) {
+			if (GearWorldRenderer.isActiveGearAnimationOrOpenBackpack()
+				|| Sector0ClientMod.parkourController().isActive()) {
 				Sector0ClientMod.weaponClientState().clearProjectedOcularLens();
 				return;
 			}

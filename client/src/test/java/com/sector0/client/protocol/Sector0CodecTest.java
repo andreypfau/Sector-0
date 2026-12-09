@@ -2157,8 +2157,19 @@ class Sector0CodecTest {
 		assertEquals("0002360302a65a", java.util.HexFormat.of().formatHex(moveBytes));
 		assertEquals(move, Sector0Codec.decodeClient(moveBytes));
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(
-			new PlayerMovementEvent(0, 9, (byte) 0, (byte) 0)
+			new PlayerMovementEvent(0, Sector0Messages.MAX_MOVEMENT_EVENT_KIND + 1, (byte) 0, (byte) 0)
 		));
+		for (int pkKind : new int[] {
+			Sector0Messages.MOVEMENT_EVENT_MANTLE_1B,
+			Sector0Messages.MOVEMENT_EVENT_VAULT_1B,
+			Sector0Messages.MOVEMENT_EVENT_CLIMB_2B
+		}) {
+			PlayerMovementEvent pk = new PlayerMovementEvent(
+				Sector0Messages.MOVEMENT_FLAG_SPRINTING, pkKind, (byte) 0, (byte) -127
+			);
+			byte[] pkBytes = Sector0Codec.encodeClient(pk);
+			assertEquals(pk, Sector0Codec.decodeClient(pkBytes));
+		}
 
 		PlayerBodyAnimSync sync = new PlayerBodyAnimSync(
 			42,

@@ -188,6 +188,10 @@ public final class HeldItemPoseLibrary {
 		if (ctx == null || ctx.downed() || ctx.rolling()) {
 			return null;
 		}
+		if (ctx.bodyActionKind() >= Sector0Messages.BODY_ACTION_MANTLE_1B
+			&& ctx.bodyActionKind() <= Sector0Messages.BODY_ACTION_CLIMB_2B) {
+			return null;
+		}
 		float t = safe(ctx.timeSec());
 		float speed = Math.clamp(safe(ctx.walkSpeed01()), 0.0f, 1.5f);
 		float sinW = (float) Math.sin(safe(ctx.walkPos()) * 0.6662f) * Math.min(1.0f, speed);

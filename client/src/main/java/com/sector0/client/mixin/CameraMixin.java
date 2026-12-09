@@ -442,9 +442,12 @@ public abstract class CameraMixin {
 			float flinchRoll = (firstPersonCam && !downedNow) ? ws.flinchRollDeg() : 0.0f;
 			float onFootBobX = (firstPersonCam && !downedNow) ? (wPhys.cameraBobOffsetXM() + animCamOffX) : 0.0f;
 			float onFootBobY = (firstPersonCam && !downedNow) ? (wPhys.cameraBobOffsetYM() + wPhys.rollCameraEyeDyM() + animCamOffY) : 0.0f;
+			var parkourCam = Sector0ClientMod.parkourController();
+			float parkourRoll = (firstPersonCam && !downedNow) ? parkourCam.cameraRollOffsetDeg() : 0.0f;
+			float parkourPitch = (firstPersonCam && !downedNow) ? parkourCam.cameraPitchOffsetDeg() : 0.0f;
 			float onFootBobRoll = (firstPersonCam && !downedNow)
 				? (wPhys.cameraBobRollDeg() + wPhys.rollCameraRollDeg() + animCamRoll + flinchRoll
-					+ wPhys.cameraShockRollDeg() + wPhys.physioCameraRollDeg())
+					+ wPhys.cameraShockRollDeg() + wPhys.physioCameraRollDeg() + parkourRoll)
 				: 0.0f;
 			float gearGlancePitch = 0.0f;
 			if (firstPersonCam && !downedNow && this.entity instanceof LocalPlayer lpGear) {
@@ -455,7 +458,7 @@ public abstract class CameraMixin {
 			}
 			float onFootJumpLandPitch = (firstPersonCam && !downedNow)
 				? (wPhys.cameraPitchKickDeg() + wPhys.rollCameraPitchDeg() + animCamPitch + flinchPitch
-					+ wPhys.physioCardiacPitchDeg() + gearGlancePitch)
+					+ wPhys.physioCardiacPitchDeg() + gearGlancePitch + parkourPitch)
 				: 0.0f;
 			if (Math.abs(limp.eyeDyM()) > 1e-4f || Math.abs(onFootBobX) > 1e-4f || Math.abs(onFootBobY) > 1e-4f || Math.abs(animCamOffZ) > 1e-4f) {
 				double bobDx = -this.left.x * (double) onFootBobX + this.up.x * (double) onFootBobY - this.forwards.x * (double) animCamOffZ;

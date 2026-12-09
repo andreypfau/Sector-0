@@ -18,6 +18,7 @@ pub mod medical_items;
 pub mod medical_plugin;
 pub mod net_bridge;
 pub mod npc_plugin;
+pub mod parkour;
 pub mod proving_ground;
 pub mod radio_plugin;
 pub mod radio_udp;
