@@ -2,6 +2,7 @@ package com.sector0.client.gear;
 
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.gear.GearAssetRegistry.GearSpec;
+import com.sector0.client.input.Sector0Keybinds;
 import com.sector0.client.medical.MedicalAssetRegistry;
 import com.sector0.client.net.Sector0Network;
 import com.sector0.client.protocol.Sector0Messages;
@@ -299,7 +300,8 @@ public final class BackpackScreen extends Screen {
 
 	@Override
 	public boolean keyPressed(KeyEvent event) {
-		if (event.isEscape()) {
+		if (event.isEscape()
+			|| (Sector0Keybinds.gearBackpackOpenKey() != null && Sector0Keybinds.gearBackpackOpenKey().matches(event))) {
 			requestCloseBackpack();
 			return true;
 		}

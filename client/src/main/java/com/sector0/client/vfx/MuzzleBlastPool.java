@@ -1143,9 +1143,10 @@ public final class MuzzleBlastPool {
 			float oy = (nextUnitFloat() - 0.5f) * 0.025f;
 			float oz = (nextUnitFloat() - 0.5f) * spread;
 			float push = (0.34f + 0.36f * ex) * (0.80f + 0.40f * nextUnitFloat());
-			float vx = inheritVx * 0.45f + nx * push + (nextUnitFloat() - 0.5f) * 0.14f;
+			float horizInherit = firstPerson ? 1.15f : 0.45f;
+			float vx = inheritVx * horizInherit + nx * push + (nextUnitFloat() - 0.5f) * 0.14f;
 			float vy = inheritVy * 0.30f + ny * push * 0.35f + 0.16f + 0.12f * nextUnitFloat();
-			float vz = inheritVz * 0.45f + nz * push + (nextUnitFloat() - 0.5f) * 0.14f;
+			float vz = inheritVz * horizInherit + nz * push + (nextUnitFloat() - 0.5f) * 0.14f;
 			float startSize = (firstPerson ? 0.045f : 0.055f) + 0.020f * ex;
 			float endSize = (firstPerson ? 0.18f : 0.22f) + 0.09f * ex;
 			float lifeS = 1.10f + 0.70f * nextUnitFloat();

@@ -3814,6 +3814,19 @@ fn handle_seat_action(
             commands
                 .entity(player)
                 .remove::<(VehicleOccupant, StrategicCameraView)>();
+            commands.queue(move |world: &mut bevy_ecs::world::World| {
+                if let Ok(mut ent) = world.get_entity_mut(player) {
+                    if let Some(mut stance) =
+                        ent.get_mut::<crate::weapon_plugin::PlayerStanceServerState>()
+                    {
+                        stance.reset_on_vehicle_exit();
+                    }
+                    if let Some(mut gear) = ent.get_mut::<crate::gear_plugin::PlayerGearRuntime>() {
+                        gear.backpack_open = false;
+                        gear.active_action = None;
+                    }
+                }
+            });
         }
         return;
     }

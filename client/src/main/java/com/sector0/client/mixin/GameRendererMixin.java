@@ -18,6 +18,7 @@ import com.sector0.client.uav.UavSignalShaderBridge;
 import com.sector0.client.vfx.ConcussionController;
 import com.sector0.client.vfx.OpticPostEffectController;
 import com.sector0.client.weapon.WeaponShaderBridge;
+import com.sector0.client.weapon.WeaponWorldRenderer;
 import com.sector0.client.weapon.ui.MagPackingScreen;
 import java.util.List;
 import net.minecraft.client.DeltaTracker;
@@ -50,6 +51,7 @@ public abstract class GameRendererMixin {
 	@Inject(method = "update(Lnet/minecraft/client/DeltaTracker;)V", at = @At("HEAD"))
 	private void sector0$latchFrameTimestamp(DeltaTracker deltaTracker, CallbackInfo ci) {
 		Sector0WorldRenderer.updateFrameTimeNs();
+		WeaponWorldRenderer.stepWeaponAnimationGraphUnconditional(this.minecraft);
 	}
 
 	@Inject(method = "update(Lnet/minecraft/client/DeltaTracker;)V", at = @At("TAIL"))

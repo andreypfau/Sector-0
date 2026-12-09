@@ -92,6 +92,16 @@ public abstract class MinecraftMixin {
 		Minecraft mc = (Minecraft) (Object) this;
 		boolean noScreen = this.gui == null || this.gui.screen() == null;
 		if (!seated && !uavSuppressed && mc.player != null && noScreen) {
+			if (Sector0Keybinds.isGrenadeCooked()) {
+				for (KeyMapping hotbarKey : this.options.keyHotbarSlots) {
+					while (hotbarKey.consumeClick()) {
+					}
+				}
+				while (this.options.keyDrop.consumeClick()) {
+				}
+				while (this.options.keySwapOffhand.consumeClick()) {
+				}
+			}
 			WeaponClientState ws = Sector0ClientMod.weaponClientState();
 			boolean blocked = Sector0Keybinds.isGrenadePinActive() || ws.isCustomizeMode();
 			if (ws.isHoldingFirearm() && !blocked) {

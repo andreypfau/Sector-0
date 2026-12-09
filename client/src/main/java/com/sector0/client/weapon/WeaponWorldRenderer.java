@@ -418,18 +418,26 @@ public final class WeaponWorldRenderer {
 		float invU = WEAPON_1P_SCALE / rifleAssets.unitsPerMeter();
 		Matrix4f mirrorScale = new Matrix4f().scaling(-invU, invU, invU);
 
-		// Step 3-layer WeaponAnimationGraph at monitor FPS for silky CoD/TACZ curves, camera bone & foley timing
-		long nowNs = System.nanoTime();
-		float graphDtS = (lastGraphStepNs == 0L || (nowNs - lastGraphStepNs) > 150_000_000L)
-			? (1.0f / 60.0f)
-			: Math.clamp((nowNs - lastGraphStepNs) * 1e-9f, 0.0005f, 0.05f);
-		lastGraphStepNs = nowNs;
-		String baseLocomotionClip = selectBaseLocomotionClip(ws, phys);
-		applyBaseLocomotionWithTransitions(ws.animationGraph(), baseLocomotionClip);
-		WeaponAnimationGraph.EvaluatedPose graphPose = ws.animationGraph().stepAndEvaluate(
-			rifleAssets.animations(), graphDtS, ws.adsProgress01()
-		);
-		ws.updateCameraBoneFromGraph(graphPose);
+		// Step 3-layer WeaponAnimationGraph at monitor FPS (reusing frame pose if already stepped unconditionally)
+		long nowNs = Sector0WorldRenderer.frameTimeNs();
+		WeaponAnimationGraph.EvaluatedPose graphPose;
+		if (lastGraphPose != null && mainId.equals(lastGraphWeaponId)
+			&& lastGraphStepNs != 0L && Math.abs(nowNs - lastGraphStepNs) < 500_000L) {
+			graphPose = lastGraphPose;
+		} else {
+			float graphDtS = (lastGraphStepNs == 0L || (nowNs - lastGraphStepNs) > 150_000_000L)
+				? (1.0f / 60.0f)
+				: Math.clamp((nowNs - lastGraphStepNs) * 1e-9f, 0.0005f, 0.05f);
+			lastGraphStepNs = nowNs;
+			String baseLocomotionClip = selectBaseLocomotionClip(ws, phys);
+			applyBaseLocomotionWithTransitions(ws.animationGraph(), baseLocomotionClip);
+			graphPose = ws.animationGraph().stepAndEvaluate(
+				rifleAssets.animations(), graphDtS, ws.adsProgress01()
+			);
+			ws.updateCameraBoneFromGraph(graphPose);
+			lastGraphPose = graphPose;
+			lastGraphWeaponId = mainId;
+		}
 		boolean graphDrivesAction = ws.animationGraph().isActionActive();
 
 		// Compute legacy fallback choreography ONLY if clip set lacks the requested action clip
@@ -619,12 +627,13 @@ public final class WeaponWorldRenderer {
 		rotYaw += reloadPose.weaponYawDeg() * actionWeight;
 		rotRoll += reloadPose.weaponRollDeg() * actionWeight;
 
-		// Smooth straight-back bore-axis wall retraction (muzzle stays clear of wall and fires straight ahead)
+		// Smooth straight-back bore-axis wall retraction (scaled so it complements wall_retract clip without double-stacking)
 		if (obsT > 0.005f && custT < 0.2f) {
 			float obsEase = smoothstep(obsT);
-			posZ += Mth.lerp(adsT, 0.24f, 0.16f) * obsEase;
-			posY -= 0.008f * obsEase * (1.0f - adsT * 0.70f);
-			rotRoll += 4.0f * obsEase * (1.0f - adsT * 0.65f);
+			float wallZScale = graphDrivesWeaponBody ? Mth.lerp(adsT, 0.11f, 0.08f) : Mth.lerp(adsT, 0.22f, 0.14f);
+			posZ += wallZScale * obsEase;
+			posY -= 0.006f * obsEase * (1.0f - adsT * 0.70f);
+			rotRoll += 3.0f * obsEase * (1.0f - adsT * 0.65f);
 		}
 
 		// Diegetic C-key customization: muzzle points forward-left & slightly up with BOTH hands gripping cleanly,
@@ -1674,6 +1683,59 @@ public final class WeaponWorldRenderer {
 	}
 
 	private static long lastGraphStepNs;
+	private static WeaponAnimationGraph.EvaluatedPose lastGraphPose;
+	private static String lastGraphWeaponId = "";
+
+	/**
+	 * Advances weapon kinematics and {@link WeaponAnimationGraph} unconditionally once per live render frame,
+	 * even while inventory/medical/gear screens are open or 1P hands are temporarily hidden.
+	 */
+	public static void stepWeaponAnimationGraphUnconditional(Minecraft mc) {
+		if (mc == null || mc.player == null || mc.level == null || mc.isPaused()) {
+			return;
+		}
+		WeaponClientState ws = Sector0ClientMod.weaponClientState();
+		WeaponAssetRegistry reg = Sector0ClientMod.weaponAssetRegistry();
+		if (ws == null || reg == null) {
+			return;
+		}
+		ItemStack mainStack = mc.player.getMainHandItem();
+		ItemStack offStack = mc.player.getOffhandItem();
+		String mainId = WeaponAssetRegistry.resolveHeldItemId(mainStack).orElse(null);
+		String offId = WeaponAssetRegistry.resolveHeldItemId(offStack).orElse(null);
+		boolean mainFirearmRelated = WeaponAssetRegistry.isFirearmRelatedItem(mainId);
+		boolean offStandaloneProp = WeaponAssetRegistry.isFirearmRelatedItem(offId) && !WeaponAssetRegistry.isWeaponId(offId);
+		stepFirstPersonRenderKinematics(
+			mc, ws, reg,
+			mainFirearmRelated ? mainId : (offStandaloneProp ? offId : ""),
+			mainFirearmRelated ? mainStack : (offStandaloneProp ? offStack : ItemStack.EMPTY)
+		);
+		if (!WeaponAssetRegistry.isWeaponId(mainId)) {
+			lastGraphPose = null;
+			lastGraphWeaponId = "";
+			return;
+		}
+		WeaponModelAssets rifleAssets = reg.tryGetWeapon(mainId).orElse(null);
+		if (rifleAssets == null) {
+			return;
+		}
+		long nowNs = Sector0WorldRenderer.frameTimeNs();
+		if (lastGraphStepNs != 0L && Math.abs(nowNs - lastGraphStepNs) < 500_000L && mainId.equals(lastGraphWeaponId)) {
+			return;
+		}
+		float graphDtS = (lastGraphStepNs == 0L || (nowNs - lastGraphStepNs) > 150_000_000L)
+			? (1.0f / 60.0f)
+			: Math.clamp((nowNs - lastGraphStepNs) * 1e-9f, 0.0005f, 0.05f);
+		lastGraphStepNs = nowNs;
+		String baseLocomotionClip = selectBaseLocomotionClip(ws, ws.physics());
+		applyBaseLocomotionWithTransitions(ws.animationGraph(), baseLocomotionClip);
+		WeaponAnimationGraph.EvaluatedPose pose = ws.animationGraph().stepAndEvaluate(
+			rifleAssets.animations(), graphDtS, ws.adsProgress01()
+		);
+		ws.updateCameraBoneFromGraph(pose);
+		lastGraphPose = pose;
+		lastGraphWeaponId = mainId;
+	}
 
 	public record FirstPersonArmTargets(
 		Vector3f rightShoulderM,

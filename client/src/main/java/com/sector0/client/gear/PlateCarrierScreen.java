@@ -2,6 +2,7 @@ package com.sector0.client.gear;
 
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.gear.GearAssetRegistry.GearSpec;
+import com.sector0.client.input.Sector0Keybinds;
 import com.sector0.client.net.Sector0Network;
 import com.sector0.client.protocol.Sector0Messages;
 import com.sector0.client.protocol.Sector0Messages.GearActionRequest;
@@ -163,7 +164,7 @@ public final class PlateCarrierScreen extends Screen {
 		// Footer buttons strictly inside panel bounds
 		int footY = Math.min(y, py + panelH - 19);
 		if (!bpId.isEmpty()) {
-			addAndDrawButton(gfx, px + 6, footY, 118, 15, "Открыть рюкзак [H]", 0x4EA87E, () ->
+			addAndDrawButton(gfx, px + 6, footY, 118, 15, "Открыть рюкзак [B]", 0x4EA87E, () ->
 				sendGearAction(Sector0Messages.GEAR_ACTION_OPEN_BACKPACK, 0, 0, 0, bpId)
 			);
 		}
@@ -319,7 +320,9 @@ public final class PlateCarrierScreen extends Screen {
 	private void sendGearAction(int kind, int paramA, int paramB, int extra, String itemHint) {
 		Sector0ClientMod.gearClientState().setPendingLocalItemHint(itemHint);
 		Sector0Network.send(new GearActionRequest(kind, paramA, paramB, extra));
-		this.onClose();
+		if (kind == Sector0Messages.GEAR_ACTION_OPEN_BACKPACK) {
+			this.onClose();
+		}
 	}
 
 	private static String shortPlateLabel(String id) {
@@ -362,7 +365,8 @@ public final class PlateCarrierScreen extends Screen {
 
 	@Override
 	public boolean keyPressed(KeyEvent event) {
-		if (event.isEscape()) {
+		if (event.isEscape()
+			|| (Sector0Keybinds.gearPlateMenuKey() != null && Sector0Keybinds.gearPlateMenuKey().matches(event))) {
 			this.onClose();
 			return true;
 		}

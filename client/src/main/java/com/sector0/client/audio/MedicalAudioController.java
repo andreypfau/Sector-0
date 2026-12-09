@@ -209,8 +209,11 @@ public final class MedicalAudioController {
 			heartbeatTimerS = 0.0f;
 		}
 
-		// 3) Ragged heavy breathing when injured/exhausted, or slow narcotic exhale under Morphine
-		if (hpFrac < 0.65f || pain >= 0.35f || det.energy() < 25.0f || det.hydration() < 25.0f) {
+		// 3) Ragged heavy breathing when injured/exhausted, suppressed while server exertion vocal (0x3A) is already active
+		var ws = Sector0ClientMod.weaponClientState();
+		boolean serverExertionActive = ws != null && !ws.isStaminaCreativeExempt()
+			&& (ws.isLegExhausted() || ws.legStamina01() < 0.38f);
+		if (!serverExertionActive && (hpFrac < 0.65f || pain >= 0.35f || det.energy() < 25.0f || det.hydration() < 25.0f)) {
 			breathTimerS += dt;
 			float breathInterval = Math.clamp(3.1f - pain * 0.7f, 2.2f, 3.1f);
 			if (breathTimerS >= breathInterval) {

@@ -105,7 +105,7 @@ public final class ColdBreathController {
 		}
 		float ads = Float.isFinite(adsProgress01) ? Math.clamp(adsProgress01, 0.0f, 1.0f) : 0.0f;
 		float dropBlend = ads > 0.15f ? Math.clamp((ads - 0.15f) / 0.45f, 0.0f, 1.0f) : 0.0f;
-		float fwd = 0.26f + 0.08f * dropBlend;
+		float fwd = 0.42f + 0.08f * dropBlend;
 		float dy = -0.14f - 0.22f * dropBlend; // drops to -0.36 m below sightline during ADS
 		return new MouthOffsetM(fwd, dy);
 	}

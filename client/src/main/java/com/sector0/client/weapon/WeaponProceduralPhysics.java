@@ -220,6 +220,7 @@ public final class WeaponProceduralPhysics {
 	private float landingDipYM;
 	private float landingDipVel;
 	private float pendingLandingSoundImpact01;
+	private float landingSoundCooldownS;
 	private boolean prevOnGround = true;
 	private float prevVelYMps;
 	private float peakAirFallSpeedMps;
@@ -335,6 +336,7 @@ public final class WeaponProceduralPhysics {
 		landingDipYM = 0.0f;
 		landingDipVel = 0.0f;
 		pendingLandingSoundImpact01 = 0.0f;
+		landingSoundCooldownS = 0.0f;
 		prevOnGround = true;
 		prevVelYMps = 0.0f;
 		peakAirFallSpeedMps = 0.0f;
@@ -950,6 +952,7 @@ public final class WeaponProceduralPhysics {
 		strafeSmooth += (normStrafe - strafeSmooth) * moveAlpha;
 		forwardSmooth += (normFwd - forwardSmooth) * moveAlpha;
 
+		landingSoundCooldownS = Math.max(0.0f, landingSoundCooldownS - dtS);
 		float safeVy = Float.isFinite(velYMps) ? Math.clamp(velYMps, -18.0f, 12.0f) : 0.0f;
 		if (prevOnGround && !onGround) {
 			// Crisp jump push-off inertia dip on weapon + subtle upward camera lift
@@ -970,15 +973,18 @@ public final class WeaponProceduralPhysics {
 			// Use peakAirFallSpeedMps so 20 Hz landing ticks with dm.y == 0 still trigger weighty landing dip
 			float fallSpeed = Math.max(peakAirFallSpeedMps, Math.max(0.0f, -prevVelYMps));
 			if (fallSpeed > 1.6f || airTimeS > 0.18f) {
-				float effSpeed = Math.max(fallSpeed, airTimeS * 8.5f);
-				float impact = Math.clamp((effSpeed - 1.4f) / 10.0f, 0.22f, 1.0f);
+				float visualSpeed = Math.max(fallSpeed, airTimeS * 5.0f);
+				float impact = Math.clamp((visualSpeed - 1.4f) / 10.0f, 0.22f, 1.0f);
 				verticalLagYM *= 0.20f;
 				landingDipYM -= 0.0085f * impact;
 				landingDipVel -= 0.62f * impact;
 				camPitchKickDeg = Math.clamp(camPitchKickDeg + 0.55f * impact, -3.5f, 4.5f);
 				camPitchKickVel += 26.0f * impact;
-				if (effSpeed >= 3.2f) {
-					pendingLandingSoundImpact01 = Math.max(pendingLandingSoundImpact01, impact);
+				// Heavy landing thud requires real drop velocity (>= 5.2 m/s) + 0.70 s cooldown (never flat hops!)
+				if (fallSpeed >= 5.2f && landingSoundCooldownS <= 0.0f) {
+					float soundImpact = Math.clamp((fallSpeed - 3.0f) / 8.0f, 0.28f, 1.0f);
+					pendingLandingSoundImpact01 = Math.max(pendingLandingSoundImpact01, soundImpact);
+					landingSoundCooldownS = 0.70f;
 				}
 			}
 			peakAirFallSpeedMps = 0.0f;

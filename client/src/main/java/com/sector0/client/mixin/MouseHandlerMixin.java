@@ -82,6 +82,12 @@ public abstract class MouseHandlerMixin {
 				}
 				return;
 			}
+			if (Sector0Keybinds.isGrenadeCooked()
+				&& this.minecraft != null && this.minecraft.player != null
+				&& (this.minecraft.gui == null || this.minecraft.gui.screen() == null)) {
+				ci.cancel();
+				return;
+			}
 			// Timed put_away hotbar scroll queue when holding a Sector-0 firearm on foot!
 			if (ws.isHoldingFirearm() && !ws.isCustomizeMode() && !Sector0Keybinds.isGrenadePinActive()
 				&& this.minecraft != null && this.minecraft.player != null

@@ -343,6 +343,24 @@ impl PlayerStanceServerState {
         let frac = (self.rolling_elapsed_s / self.rolling_duration_s).clamp(0.0, 1.0);
         (frac * 255.0).round() as u8
     }
+
+    pub fn reset_on_vehicle_exit(&mut self) {
+        self.controller.current = PlayerStance::Standing;
+        self.controller.previous = PlayerStance::Standing;
+        self.controller.transition_elapsed_s = 0.0;
+        self.controller.transition_duration_s = 0.0;
+        self.controller.fire_lockout_s = 0.0;
+        self.controller.crawl_ready_delay_s = 0.0;
+        self.controller.crawling = false;
+        self.controller.mounted = false;
+        self.rolling_elapsed_s = 0.0;
+        self.rolling_duration_s = 0.0;
+        self.roll_prone = false;
+        self.movement_flags = 0;
+        self.tac_sprint_elapsed_s = 0.0;
+        self.last_broadcast_stance = PlayerStance::Standing;
+        self.last_broadcast_crawling = false;
+    }
 }
 
 /// Per-player wearable armor plates evaluated via `sector0_medical::armor_hook::resolve_armored_hit`.
@@ -3568,6 +3586,8 @@ fn handle_player_movement_event(
                 if held_weapon.is_some()
                     && runtime.melee_cooldown_s <= 0.0
                     && !stance.is_rolling()
+                    && stance.controller.current != PlayerStance::Prone
+                    && runtime.reload.is_none()
                     && runtime.draw_lockout_s <= 0.0
                     && stance.stamina.try_consume_melee_bash()
                 {
@@ -4359,6 +4379,7 @@ pub(crate) fn tick_weapon_runtimes(
                 }
             }
             if med.0.limp_mode != LimpMode::None
+                && stance.controller.current != PlayerStance::Prone
                 && stance.last_horiz_speed_mps > 1.0
                 && med.0.meta.effective_pain_01 >= 0.20
                 && clock.tick.wrapping_sub(stance.last_fracture_step_vocal_tick) >= 56
@@ -7167,5 +7188,23 @@ mod tests {
         assert_eq!(creative_sync.arm_stamina_q, 255);
         assert_ne!(creative_sync.flags & STAMINA_FLAG_CREATIVE_EXEMPT, 0);
         assert_eq!(creative_sync.flags & STAMINA_FLAG_LEG_EXHAUSTED, 0);
+    }
+
+    #[test]
+    fn vehicle_exit_resets_stance_roll_and_crawl_cleanly() {
+        let mut st = PlayerStanceServerState::default();
+        st.controller.current = PlayerStance::Prone;
+        st.controller.crawling = true;
+        st.controller.mounted = true;
+        st.rolling_elapsed_s = 0.2;
+        st.rolling_duration_s = 0.72;
+        st.roll_prone = true;
+        st.movement_flags = MOVEMENT_FLAG_SPRINTING | MOVEMENT_FLAG_MOUNTED;
+        st.reset_on_vehicle_exit();
+        assert_eq!(st.controller.current, PlayerStance::Standing);
+        assert!(!st.controller.crawling);
+        assert!(!st.controller.mounted);
+        assert!(!st.is_rolling());
+        assert_eq!(st.movement_flags, 0);
     }
 }

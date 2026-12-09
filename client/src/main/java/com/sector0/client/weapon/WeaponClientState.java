@@ -888,9 +888,9 @@ public final class WeaponClientState {
 			}
 			prevAdsForGraph = curAdsDesired;
 		}
-		boolean curWallRetract = !heldWeaponId.isEmpty() && obstruction01 >= 0.25f;
+		boolean curWallRetract = !heldWeaponId.isEmpty() && obstruction01 >= 0.40f;
 		if (curWallRetract != prevWallRetractForGraph) {
-			animGraph.setHeldAdditive("wall_retract", curWallRetract, 0.85f, heldWeaponId.isEmpty() ? 0.0f : 0.12f);
+			animGraph.setHeldAdditive("wall_retract", curWallRetract, 0.65f, heldWeaponId.isEmpty() ? 0.0f : 0.18f);
 			prevWallRetractForGraph = curWallRetract;
 		}
 		boolean curMounted = !heldWeaponId.isEmpty() && localMounted;
@@ -1174,11 +1174,29 @@ public final class WeaponClientState {
 		return "muzzle_ak12_suppressor".equals(muz) || "muzzle_socom556_rc2".equals(muz);
 	}
 
-	public synchronized void triggerMagCheck(long nowMs) {
+	public synchronized boolean triggerMagCheck(long nowMs) {
+		if (!isHoldingFirearm() || isReloading() || isCustomizeMode() || pendingHotbarSlot >= 0
+			|| physics.isRolling() || drawLockoutS > 0.0f
+			|| actionAnim == WeaponActionAnim.MAG_CHECK || actionAnim == WeaponActionAnim.MELEE_BASH) {
+			return false;
+		}
 		startActionAnim(WeaponActionAnim.MAG_CHECK, 1.35f);
 		String estimate = WeaponAssetRegistry.magCheckEstimateRu(magCount, magCap);
 		String modeLabel = fireMode == FireMode.AUTO ? "АВТО" : "ОДИН.";
 		showToast("Магазин: " + estimate + "  •  " + modeLabel, 0xFF6BBF73, nowMs);
+		return true;
+	}
+
+	/**
+	 * Clears transient held inputs (ADS, hold-breath, sprint, cover mount) when a GUI screen opens
+	 * while letting active reloads, draws, mag checks, and gear actions continue uninterrupted.
+	 */
+	public synchronized void releaseTransientInputsForOpenScreen() {
+		this.adsActive = false;
+		this.holdBreathActive = false;
+		this.sprintActive = false;
+		this.tacSprintActive = false;
+		this.localMounted = false;
 	}
 
 	public synchronized void showToast(String text, int accentArgb, long nowMs) {
@@ -2325,6 +2343,9 @@ public final class WeaponClientState {
 	}
 
 	public synchronized boolean canLocalMeleeBash() {
+		if (localStance == PlayerStance.PRONE || isReloading()) {
+			return false;
+		}
 		return staminaCreativeExempt || (!armExhausted && armStamina >= 16.0f);
 	}
 

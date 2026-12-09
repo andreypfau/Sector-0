@@ -185,7 +185,7 @@ public final class Sector0Keybinds {
 
 	public static final int DEFAULT_KEY_PRONE = InputConstants.KEY_Z;
 	public static final int DEFAULT_KEY_RELOAD = InputConstants.KEY_R;
-	public static final int DEFAULT_KEY_FIRE_MODE = InputConstants.KEY_B;
+	public static final int DEFAULT_KEY_FIRE_MODE = InputConstants.KEY_H;
 	public static final int DEFAULT_KEY_TACTICAL_TOGGLE = InputConstants.KEY_U;
 	public static final int DEFAULT_KEY_INFANTRY_NVG = InputConstants.KEY_K;
 	public static final int DEFAULT_KEY_MAG_CHECK = InputConstants.KEY_J;
@@ -195,7 +195,7 @@ public final class Sector0Keybinds {
 	public static final int DEFAULT_KEY_INSPECT = InputConstants.KEY_Y;
 	public static final int DEFAULT_KEY_MELEE_BASH = InputConstants.KEY_V;
 	public static final int DEFAULT_KEY_PLATE_SWAP = InputConstants.KEY_G;
-	public static final int DEFAULT_KEY_BACKPACK_OPEN = InputConstants.KEY_H;
+	public static final int DEFAULT_KEY_BACKPACK_OPEN = InputConstants.KEY_B;
 	public static final int DEFAULT_KEY_RADIO_PTT = InputConstants.KEY_LALT;
 	public static final int DEFAULT_KEY_MEDICAL_INSPECT = InputConstants.KEY_GRAVE;
 	public static final int DEFAULT_KEY_VANILLA_CHAT = InputConstants.KEY_T;
@@ -229,6 +229,70 @@ public final class Sector0Keybinds {
 	 */
 	public static boolean shouldTriggerMeleeBashOverUavFeed(boolean holdingFirearm) {
 		return holdingFirearm;
+	}
+
+	/**
+	 * Resolves legacy {@code options.txt} keybind collisions from pre-Block-7 profiles
+	 * (where {@code customize_weapon} and {@code backpack_open} collided on {@code H}, and {@code fire_mode} sat on {@code B})
+	 * without overriding deliberate non-colliding custom user bindings.
+	 */
+	public static int resolveMigratedKeyCode(String translationKey, int boundKeyCode) {
+		if ("key.sector0.customize_weapon".equals(translationKey) && boundKeyCode == InputConstants.KEY_H) {
+			return DEFAULT_KEY_CUSTOMIZE;
+		}
+		if ("key.sector0.backpack_open".equals(translationKey) && boundKeyCode == InputConstants.KEY_H) {
+			return DEFAULT_KEY_BACKPACK_OPEN;
+		}
+		if ("key.sector0.fire_mode".equals(translationKey) && boundKeyCode == InputConstants.KEY_B) {
+			return DEFAULT_KEY_FIRE_MODE;
+		}
+		return boundKeyCode;
+	}
+
+	public static KeyMapping gearPlateMenuKey() {
+		return gearPlateMenu;
+	}
+
+	public static KeyMapping gearBackpackOpenKey() {
+		return gearBackpackOpen;
+	}
+
+	private static boolean keybindMigrationDone;
+
+	private static void migrateStaleKeybindCollisions(Minecraft client) {
+		if (keybindMigrationDone || client == null || client.options == null) {
+			return;
+		}
+		keybindMigrationDone = true;
+		boolean changed = false;
+		KeyMapping[] targets = new KeyMapping[] {weaponCustomize, gearBackpackOpen, weaponFireMode};
+		for (KeyMapping km : targets) {
+			if (km == null) {
+				continue;
+			}
+			InputConstants.Key bound = KeyMappingHelper.getBoundKeyOf(km);
+			if (bound != null && bound.getType() == InputConstants.Type.KEYBOARD) {
+				int migrated = resolveMigratedKeyCode(km.getName(), bound.getValue());
+				if (migrated != bound.getValue()) {
+					km.setKey(InputConstants.Type.KEYBOARD.getOrCreate(migrated));
+					changed = true;
+				}
+			}
+		}
+		// Final safety guard: never allow Backpack and Weapon Customize to share the same non-unbound key.
+		if (gearBackpackOpen != null && weaponCustomize != null) {
+			InputConstants.Key bpKey = KeyMappingHelper.getBoundKeyOf(gearBackpackOpen);
+			InputConstants.Key custKey = KeyMappingHelper.getBoundKeyOf(weaponCustomize);
+			if (bpKey != null && custKey != null && bpKey.equals(custKey) && !gearBackpackOpen.isUnbound()) {
+				gearBackpackOpen.setKey(InputConstants.Type.KEYBOARD.getOrCreate(DEFAULT_KEY_BACKPACK_OPEN));
+				weaponCustomize.setKey(InputConstants.Type.KEYBOARD.getOrCreate(DEFAULT_KEY_CUSTOMIZE));
+				changed = true;
+			}
+		}
+		if (changed) {
+			KeyMapping.resetMapping();
+			client.options.save();
+		}
 	}
 
 	private static final SoundEvent SFX_BARREL_BUMP = SoundEvent.createVariableRangeEvent(
@@ -316,6 +380,7 @@ public final class Sector0Keybinds {
 	private static float prevCustomizeGazeX = Float.NaN;
 	private static float prevCustomizeGazeY = Float.NaN;
 	private static boolean prevMountedCover;
+	private static int coverMountDwellTicks;
 	private static float lastPlayerYawDeg;
 	private static float lastPlayerPitchDeg;
 	private static boolean hasLastPlayerLook;
@@ -1091,6 +1156,7 @@ public final class Sector0Keybinds {
 			clearCachedTargets();
 			return;
 		}
+		migrateStaleKeybindCollisions(client);
 		UavCameraState uavCam = UavCameraState.shared();
 		uavCam.reconcile(worldState, ConcussionController.shared().intensity());
 		int forcedExitUavId = uavCam.consumePendingServerExitUavId();
@@ -1132,6 +1198,14 @@ public final class Sector0Keybinds {
 			Sector0ClientMod.audioEngine().playCabDoorClank(client);
 		}
 		if (client.gui.screen() != null || client.isPaused()) {
+			if (!client.isPaused()) {
+				// Release held combat/movement inputs without halting active reloads, draws, or gear animations!
+				Sector0ClientMod.weaponClientState().releaseTransientInputsForOpenScreen();
+				var provCtrl = Sector0ClientMod.provisionLoopController();
+				if (provCtrl.isActive()) {
+					provCtrl.tick(0.05f, false, false, false, true);
+				}
+			}
 			if (GRENADE_CONTROLLER.phase() != GrenadeAnimPhase.IDLE) {
 				Vec3 eye = player.getEyePosition(1.0f);
 				Vec3 look = player.getViewVector(1.0f);
@@ -2527,13 +2601,23 @@ public final class Sector0Keybinds {
 			));
 		}
 
-		// Block 5 Tactical Gear: Plate/Armor Menu (G), Open/Close Backpack (H), & Right-Click Timed Equip/Swap
+		// Block 5 Tactical Gear: Plate/Armor Menu (G), Open/Close Backpack (B), & Right-Click Timed Equip/Swap
 		boolean noScreenOpen = client.gui == null || client.gui.screen() == null;
 		if (noScreenOpen && ((gearPlateMenu != null && gearPlateMenu.consumeClick()) || qa.smoke())) {
+			if (ws.isCustomizeMode()) {
+				ws.setCustomizeMode(false, -1);
+				Sector0Network.send(new WeaponActionRequest(WeaponClientState.ACTION_TOGGLE_CUSTOMIZE, (byte) -1));
+			}
+			drainKeyClicks(weaponCustomize);
 			client.gui.setScreen(new PlateCarrierScreen());
 			return true;
 		}
 		if (noScreenOpen && ((gearBackpackOpen != null && gearBackpackOpen.consumeClick()) || qa.headlights())) {
+			if (ws.isCustomizeMode()) {
+				ws.setCustomizeMode(false, -1);
+				Sector0Network.send(new WeaponActionRequest(WeaponClientState.ACTION_TOGGLE_CUSTOMIZE, (byte) -1));
+			}
+			drainKeyClicks(weaponCustomize);
 			var gearSync = worldState.localPlayerGear().orElse(null);
 			if (gearSync != null && !gearSync.backpackId().isEmpty()) {
 				boolean isOpen = (gearSync.gearFlags() & Sector0Messages.GEAR_FLAG_BACKPACK_OPEN) != 0;
@@ -2901,7 +2985,7 @@ public final class Sector0Keybinds {
 			return true;
 		}
 
-		// Combat weapon actions (R reload, B fire mode, U/Shift+U tactical, J mag check, Y inspect, V melee bash)
+		// Combat weapon actions (R reload, H fire mode, U/Shift+U tactical, J mag check, Y inspect, V melee bash)
 		if ((weaponReload != null && weaponReload.consumeClick()) || qa.repair()) {
 			ws.cancelInspectIfActive();
 			Sector0Network.send(new WeaponActionRequest(WeaponClientState.ACTION_RELOAD_START, (byte) -1));
@@ -2914,9 +2998,10 @@ public final class Sector0Keybinds {
 			Sector0Network.send(new WeaponActionRequest(act, (byte) -1));
 		}
 		if (weaponMagCheck != null && weaponMagCheck.consumeClick()) {
-			ws.triggerMagCheck(nowMs);
-			Sector0Network.send(new WeaponActionRequest(WeaponClientState.ACTION_MAG_CHECK, (byte) -1));
-			playWeaponUiSound(client, SFX_MAG_CHECK, 1.0f);
+			if (ws.triggerMagCheck(nowMs)) {
+				Sector0Network.send(new WeaponActionRequest(WeaponClientState.ACTION_MAG_CHECK, (byte) -1));
+				playWeaponUiSound(client, SFX_MAG_CHECK, 1.0f);
+			}
 		}
 		if ((weaponInspect != null && weaponInspect.consumeClick()) || qa.headlights()) {
 			if (ws.triggerInspect(nowMs)) {
@@ -2931,7 +3016,19 @@ public final class Sector0Keybinds {
 				Sector0Network.send(new PlayerMovementEvent(
 					buildCurrentMovementFlags(ws), Sector0Messages.MOVEMENT_EVENT_MELEE_BASH, (byte) 0, (byte) 0
 				));
-				playWeaponUiSound(client, SFX_BARREL_BUMP, 1.12f);
+				boolean bashHitSolid = client.crosshairPickEntity != null
+					&& client.crosshairPickEntity.distanceToSqr(player) <= 2.35 * 2.35;
+				if (!bashHitSolid && client.level != null) {
+					HitResult bashClip = client.level.clip(new ClipContext(
+						eyePos, eyePos.add(lookVec.scale(2.1)), ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player
+					));
+					bashHitSolid = bashClip.getType() != HitResult.Type.MISS;
+				}
+				if (bashHitSolid) {
+					playWeaponUiSound(client, SFX_BARREL_BUMP, 1.12f);
+				} else {
+					playWeaponUiSound(client, Sector0AudioEngine.PLAYER_ROLL_WHOOSH, 1.26f);
+				}
 			}
 		}
 
@@ -2945,8 +3042,15 @@ public final class Sector0Keybinds {
 		ws.setAdsActive(rmbNow && canAds);
 		ws.setHoldBreathActive(holdBreathDown && ws.isAdsActive() && ws.canLocalHoldBreath());
 
-		// Cover mount detection over waist/chest block with clear sightline
-		boolean mounted = probeCoverMountInLevel(client, player, ws.getLocalStance(), ws.isAdsActive(), horizMps > 0.20, eyePos, lookVec);
+		// Cover mount detection with 0.35 s dwell + velocity hysteresis (0.15 enter / 0.35 break) to eliminate chatter
+		boolean movingForMount = prevMountedCover ? (horizMps > 0.35) : (horizMps > 0.15);
+		boolean rawMount = probeCoverMountInLevel(client, player, ws.getLocalStance(), ws.isAdsActive(), movingForMount, eyePos, lookVec);
+		if (rawMount) {
+			coverMountDwellTicks = Math.min(20, coverMountDwellTicks + 1);
+		} else {
+			coverMountDwellTicks = 0;
+		}
+		boolean mounted = prevMountedCover ? rawMount : (coverMountDwellTicks >= 7);
 		ws.setLocalMounted(mounted);
 		if (mounted && !prevMountedCover) {
 			playWeaponUiSound(client, SFX_REST_TOUCH, 1.0f);
@@ -3965,6 +4069,7 @@ public final class Sector0Keybinds {
 		prevCustomizeGazeX = Float.NaN;
 		prevCustomizeGazeY = Float.NaN;
 		prevMountedCover = false;
+		coverMountDwellTicks = 0;
 		hasLastPlayerLook = false;
 		prevMmbDown = false;
 		prevAttackDown = false;
