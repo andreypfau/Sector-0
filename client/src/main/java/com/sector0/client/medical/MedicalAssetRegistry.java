@@ -17,6 +17,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -90,7 +91,31 @@ public final class MedicalAssetRegistry {
 
 	private static final Pattern SAFE_ID = Pattern.compile("[a-z0-9_.-]+");
 
-	public record Keyframe3(float timeSec, float x, float y, float z) {
+	public enum LerpMode {
+		LINEAR,
+		CATMULLROM,
+		CUBIC_IN_OUT
+	}
+
+	public record SoundEffectCue(float timeSec, String effectId) {
+		public SoundEffectCue {
+			if (!Float.isFinite(timeSec) || timeSec < 0.0f) {
+				timeSec = 0.0f;
+			}
+			effectId = effectId == null ? "" : effectId;
+		}
+	}
+
+	public record Keyframe3(float timeSec, float x, float y, float z, LerpMode lerpMode) {
+		public Keyframe3(float timeSec, float x, float y, float z) {
+			this(timeSec, x, y, z, LerpMode.LINEAR);
+		}
+
+		public Keyframe3 {
+			if (lerpMode == null) {
+				lerpMode = LerpMode.LINEAR;
+			}
+		}
 	}
 
 	public record BoneTrack(List<Keyframe3> position, List<Keyframe3> rotationDeg, List<Keyframe3> scale) {
@@ -112,7 +137,23 @@ public final class MedicalAssetRegistry {
 		}
 	}
 
-	public record AnimationClip(String name, float lengthSec, boolean loop, Map<String, BoneTrack> bones) {
+	public record AnimationClip(
+		String name,
+		float lengthSec,
+		boolean loop,
+		boolean holdOnLastFrame,
+		Map<String, BoneTrack> bones,
+		List<SoundEffectCue> soundEffects
+	) {
+		public AnimationClip(String name, float lengthSec, boolean loop, Map<String, BoneTrack> bones) {
+			this(name, lengthSec, loop, false, bones, List.of());
+		}
+
+		public AnimationClip {
+			bones = bones == null ? Map.of() : Collections.unmodifiableMap(bones);
+			soundEffects = soundEffects == null ? List.of() : List.copyOf(soundEffects);
+		}
+
 		public Map<String, BoneMotion> sampleAll(float timeSec) {
 			float t = normalizeTime(timeSec);
 			Map<String, BoneMotion> out = new LinkedHashMap<>(bones.size());
@@ -192,8 +233,13 @@ public final class MedicalAssetRegistry {
 				float len = clipObj.has("animation_length") && clipObj.get("animation_length").isJsonPrimitive()
 					? Math.max(0.0f, clipObj.get("animation_length").getAsFloat())
 					: 1.0f;
-				boolean loop = clipObj.has("loop") && clipObj.get("loop").isJsonPrimitive()
-					&& ("true".equalsIgnoreCase(clipObj.get("loop").getAsString()));
+				boolean loop = false;
+				boolean holdOnLastFrame = false;
+				if (clipObj.has("loop") && clipObj.get("loop").isJsonPrimitive()) {
+					String loopStr = clipObj.get("loop").getAsString();
+					loop = "true".equalsIgnoreCase(loopStr);
+					holdOnLastFrame = "hold_on_last_frame".equalsIgnoreCase(loopStr);
+				}
 				Map<String, BoneTrack> boneMap = new LinkedHashMap<>();
 				if (clipObj.has("bones") && clipObj.get("bones").isJsonObject()) {
 					JsonObject bonesObj = clipObj.getAsJsonObject("bones");
@@ -208,7 +254,11 @@ public final class MedicalAssetRegistry {
 						boneMap.put(boneEntry.getKey(), new BoneTrack(pos, rot, sc));
 					}
 				}
-				parsed.put(entry.getKey(), new AnimationClip(entry.getKey(), len, loop, boneMap));
+				List<SoundEffectCue> soundCues = parseSoundEffects(clipObj.get("sound_effects"));
+				parsed.put(
+					entry.getKey(),
+					new AnimationClip(entry.getKey(), len, loop, holdOnLastFrame, boneMap, soundCues)
+				);
 			}
 			return new GeoAnimationSet(parsed);
 		}
@@ -588,7 +638,8 @@ public final class MedicalAssetRegistry {
 		JsonObject obj = elem.getAsJsonObject();
 		if (obj.has("vector")) {
 			float[] v = extractVec3(obj.get("vector"));
-			return v == null ? List.of() : List.of(new Keyframe3(0.0f, v[0], v[1], v[2]));
+			LerpMode mode = extractLerpMode(obj);
+			return v == null ? List.of() : List.of(new Keyframe3(0.0f, v[0], v[1], v[2], mode));
 		}
 		List<Keyframe3> out = new ArrayList<>();
 		for (var entry : obj.entrySet()) {
@@ -603,10 +654,76 @@ public final class MedicalAssetRegistry {
 			}
 			float[] v = extractVec3(entry.getValue());
 			if (v != null) {
-				out.add(new Keyframe3(t, v[0], v[1], v[2]));
+				LerpMode mode = extractLerpMode(entry.getValue());
+				out.add(new Keyframe3(t, v[0], v[1], v[2], mode));
 			}
 		}
 		out.sort(Comparator.comparingDouble(Keyframe3::timeSec));
+		return Collections.unmodifiableList(out);
+	}
+
+	private static LerpMode extractLerpMode(JsonElement elem) {
+		if (elem == null || !elem.isJsonObject()) {
+			return LerpMode.LINEAR;
+		}
+		JsonObject o = elem.getAsJsonObject();
+		if (!o.has("lerp_mode") || !o.get("lerp_mode").isJsonPrimitive()) {
+			return LerpMode.LINEAR;
+		}
+		String raw = o.get("lerp_mode").getAsString().trim().toLowerCase(Locale.ROOT);
+		return switch (raw) {
+			case "catmullrom", "catmull_rom" -> LerpMode.CATMULLROM;
+			case "cubic", "cubic_in_out", "smooth" -> LerpMode.CUBIC_IN_OUT;
+			default -> LerpMode.LINEAR;
+		};
+	}
+
+	private static List<SoundEffectCue> parseSoundEffects(JsonElement elem) {
+		if (elem == null || !elem.isJsonObject()) {
+			return List.of();
+		}
+		List<SoundEffectCue> out = new ArrayList<>();
+		for (var entry : elem.getAsJsonObject().entrySet()) {
+			float t;
+			try {
+				t = Float.parseFloat(entry.getKey());
+			} catch (NumberFormatException ignored) {
+				continue;
+			}
+			if (!Float.isFinite(t) || t < 0.0f) {
+				continue;
+			}
+			JsonElement val = entry.getValue();
+			if (val.isJsonPrimitive()) {
+				String id = val.getAsString().trim();
+				if (!id.isEmpty()) {
+					out.add(new SoundEffectCue(t, id));
+				}
+			} else if (val.isJsonObject()) {
+				JsonObject o = val.getAsJsonObject();
+				if (o.has("effect") && o.get("effect").isJsonPrimitive()) {
+					String id = o.get("effect").getAsString().trim();
+					if (!id.isEmpty()) {
+						out.add(new SoundEffectCue(t, id));
+					}
+				}
+			} else if (val.isJsonArray()) {
+				for (JsonElement item : val.getAsJsonArray()) {
+					if (item.isJsonPrimitive()) {
+						String id = item.getAsString().trim();
+						if (!id.isEmpty()) {
+							out.add(new SoundEffectCue(t, id));
+						}
+					} else if (item.isJsonObject() && item.getAsJsonObject().has("effect")) {
+						String id = item.getAsJsonObject().get("effect").getAsString().trim();
+						if (!id.isEmpty()) {
+							out.add(new SoundEffectCue(t, id));
+						}
+					}
+				}
+			}
+		}
+		out.sort(Comparator.comparingDouble(SoundEffectCue::timeSec));
 		return Collections.unmodifiableList(out);
 	}
 
@@ -673,13 +790,36 @@ public final class MedicalAssetRegistry {
 			if (timeSec >= a.timeSec() && timeSec <= b.timeSec()) {
 				float span = Math.max(1e-5f, b.timeSec() - a.timeSec());
 				float alpha = Math.clamp((timeSec - a.timeSec()) / span, 0.0f, 1.0f);
+				LerpMode mode = a.lerpMode() != LerpMode.LINEAR ? a.lerpMode() : b.lerpMode();
+				if (mode == LerpMode.CATMULLROM && track.size() >= 3) {
+					Keyframe3 p0 = track.get(Math.max(0, i - 1));
+					Keyframe3 p3 = track.get(Math.min(track.size() - 1, i + 2));
+					return new float[] {
+						catmullRom(p0.x(), a.x(), b.x(), p3.x(), alpha),
+						catmullRom(p0.y(), a.y(), b.y(), p3.y(), alpha),
+						catmullRom(p0.z(), a.z(), b.z(), p3.z(), alpha)
+					};
+				}
+				float t = mode == LerpMode.CUBIC_IN_OUT ? (alpha * alpha * (3.0f - 2.0f * alpha)) : alpha;
 				return new float[] {
-					a.x() + (b.x() - a.x()) * alpha,
-					a.y() + (b.y() - a.y()) * alpha,
-					a.z() + (b.z() - a.z()) * alpha
+					a.x() + (b.x() - a.x()) * t,
+					a.y() + (b.y() - a.y()) * t,
+					a.z() + (b.z() - a.z()) * t
 				};
 			}
 		}
 		return new float[] {last.x(), last.y(), last.z()};
+	}
+
+	private static float catmullRom(float p0, float p1, float p2, float p3, float t) {
+		float t2 = t * t;
+		float t3 = t2 * t;
+		float v = 0.5f * (
+			(2.0f * p1)
+				+ (-p0 + p2) * t
+				+ (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * t2
+				+ (-p0 + 3.0f * p1 - 3.0f * p2 + p3) * t3
+		);
+		return Float.isFinite(v) ? v : p1 + (p2 - p1) * t;
 	}
 }

@@ -1,0 +1,280 @@
+package com.sector0.client.weapon;
+
+import com.sector0.client.medical.MedicalAssetRegistry.AnimationClip;
+import com.sector0.client.medical.MedicalAssetRegistry.GeoAnimationSet;
+import com.sector0.client.medical.MedicalAssetRegistry.LerpMode;
+import com.sector0.client.radio.EquipmentWorldRenderer.BoneMotion;
+import org.junit.jupiter.api.Test;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+final class WeaponAnimationGraphTest {
+	private static final List<String> REQUIRED_BASE_CLIPS = List.of(
+		"idle", "walk_forward", "walk_backward", "walk_strafe_l", "walk_strafe_r", "walk_aiming",
+		"run_start", "run_loop", "tac_sprint_start", "tac_sprint_loop", "run_end",
+		"crouch_idle", "prone_idle", "crawl_loop"
+	);
+	private static final List<String> REQUIRED_ACTION_CLIPS = List.of(
+		"draw_first", "draw", "put_away", "reload_tactical", "reload_empty",
+		"mag_check", "inspect", "inspect_empty", "fire_mode_switch", "tactical_toggle",
+		"melee_bash", "attach_swap", "roll_tuck"
+	);
+	private static final List<String> REQUIRED_ADDITIVE_CLIPS = List.of(
+		"fire", "fire_ads", "fire_last_round", "dry_fire", "ads_in", "ads_out",
+		"jump_start", "land_soft", "land_heavy", "wall_retract", "cover_mount"
+	);
+
+	@Test
+	void catmullRomAndHoldOnLastFrameParseAndInterpolateSmoothly() {
+		String json = """
+			{
+			  "format_version": "1.8.0",
+			  "animations": {
+			    "smooth_action": {
+			      "loop": "hold_on_last_frame",
+			      "animation_length": 0.6,
+			      "sound_effects": {
+			        "0.15": { "effect": "mag_out" },
+			        "0.45": "mag_in"
+			      },
+			      "bones": {
+			        "weapon_body": {
+			          "rotation": {
+			            "0.0": { "vector": [0, 0, 0], "lerp_mode": "catmullrom" },
+			            "0.2": { "vector": [20, 0, 0], "lerp_mode": "catmullrom" },
+			            "0.4": { "vector": [25, 0, 0], "lerp_mode": "catmullrom" },
+			            "0.6": { "vector": [10, 0, 0], "lerp_mode": "catmullrom" }
+			          }
+			        }
+			      }
+			    }
+			  }
+			}
+			""";
+		GeoAnimationSet set = GeoAnimationSet.parse(json);
+		AnimationClip clip = set.findClip("smooth_action").orElseThrow();
+		assertFalse(clip.loop());
+		assertTrue(clip.holdOnLastFrame());
+		assertEquals(2, clip.soundEffects().size());
+		assertEquals("mag_out", clip.soundEffects().get(0).effectId());
+		assertEquals("mag_in", clip.soundEffects().get(1).effectId());
+		assertEquals(LerpMode.CATMULLROM, clip.bones().get("weapon_body").rotationDeg().get(1).lerpMode());
+
+		// At t=0.3 (midpoint between 20 and 25 deg), Catmull-Rom arches higher than piecewise-linear 22.5 deg!
+		BoneMotion mid = clip.sampleBone("weapon_body", 0.30f);
+		float midDeg = (float) Math.toDegrees(mid.rotXRad());
+		assertTrue(Math.abs(midDeg - 22.5f) > 0.4f, "Catmull-Rom midpoint should curve smoothly above linear 22.5 deg, got " + midDeg);
+
+		// Past clip length, hold_on_last_frame holds final 10 deg pose.
+		BoneMotion held = clip.sampleBone("weapon_body", 1.25f);
+		assertEquals(10.0f, (float) Math.toDegrees(held.rotXRad()), 1e-3f);
+
+		// Sound cues fire strictly once when crossed across steps.
+		WeaponAnimationGraph graph = new WeaponAnimationGraph();
+		graph.triggerAction("smooth_action", 0.0f, 1.0f);
+		List<String> fired = new ArrayList<>();
+		for (int i = 0; i < 12; i++) {
+			fired.addAll(graph.stepAndEvaluate(set, 0.06f, 0.0f).triggeredSoundEffects());
+		}
+		assertEquals(List.of("mag_out", "mag_in"), fired);
+		assertTrue(graph.isActionActive(), "hold_on_last_frame clip stays active until canceled");
+	}
+
+	@Test
+	void threeLayerCompositeBlendsLocomotionActionAndAdditiveAndDampsCameraInAds() {
+		String json = """
+			{
+			  "format_version": "1.8.0",
+			  "animations": {
+			    "idle": {
+			      "loop": true,
+			      "animation_length": 1.0,
+			      "bones": {
+			        "weapon_body": { "position": { "0.0": [0, 0, 0], "1.0": [0, 0, 0] } },
+			        "left_forearm": { "position": { "0.0": [0, 0, 0], "1.0": [0, 0, 0] } }
+			      }
+			    },
+			    "reload_tactical": {
+			      "animation_length": 0.8,
+			      "bones": {
+			        "camera": {
+			          "rotation": { "0.0": [0, 0, 0], "0.4": [10, -4, 6], "0.8": [0, 0, 0] }
+			        },
+			        "left_forearm": {
+			          "position": { "0.0": [0, 0, 0], "0.4": [1.5, -2.5, 1.0], "0.8": [0, 0, 0] }
+			        },
+			        "slot_mag_extra": {
+			          "scale": { "0.0": [0, 0, 0], "0.25": [1, 1, 1], "0.65": [1, 1, 1], "0.8": [0, 0, 0] }
+			        }
+			      }
+			    },
+			    "fire": {
+			      "animation_length": 0.14,
+			      "bones": {
+			        "bolt_carrier": {
+			          "position": { "0.0": [0, 0, 0], "0.05": [0, 0, 3.0], "0.14": [0, 0, 0] }
+			        }
+			      }
+			    }
+			  }
+			}
+			""";
+		GeoAnimationSet set = GeoAnimationSet.parse(json);
+		WeaponAnimationGraph hipGraph = new WeaponAnimationGraph();
+		hipGraph.triggerAction("reload_tactical", 0.08f, 1.0f);
+		WeaponAnimationGraph.EvaluatedPose hipMid = null;
+		for (int i = 0; i < 8; i++) {
+			hipMid = hipGraph.stepAndEvaluate(set, 0.05f, 0.0f);
+		}
+		assertNotNull(hipMid);
+		assertTrue(hipMid.showExtraMag(), "slot_mag_extra scale=1 must enable showExtraMag");
+		assertEquals(10.0f, hipMid.cameraPitchDeg(), 0.25f);
+		assertEquals(1.5f, hipMid.boneMotions().get("left_forearm").dx(), 0.05f);
+
+		// Same action in full ADS (ads=1.0) damps camera pitch/yaw/roll to 30% (1 - 0.70).
+		WeaponAnimationGraph adsGraph = new WeaponAnimationGraph();
+		adsGraph.triggerAction("reload_tactical", 0.08f, 1.0f);
+		WeaponAnimationGraph.EvaluatedPose adsMid = null;
+		for (int i = 0; i < 8; i++) {
+			adsMid = adsGraph.stepAndEvaluate(set, 0.05f, 1.0f);
+		}
+		assertNotNull(adsMid);
+		assertEquals(3.0f, adsMid.cameraPitchDeg(), 0.15f);
+
+		// Additive fire impulse overlays bolt_carrier cleanly on top of base/action.
+		hipGraph.triggerAdditive("fire", 1.0f);
+		WeaponAnimationGraph.EvaluatedPose fired = hipGraph.stepAndEvaluate(set, 0.05f, 0.0f);
+		assertTrue(fired.boneMotions().get("bolt_carrier").dz() > 2.5f);
+	}
+
+	@Test
+	void bothRiflesShipFullCodTaczClipSuiteWithCameraArmsAndSoundCues() throws Exception {
+		Path repoRoot = Path.of("..").toAbsolutePath().normalize();
+		for (String rifle : List.of("ak12_2023", "m4a1_block2")) {
+			Path animPath = repoRoot.resolve("assets/weapons").resolve(rifle).resolve(rifle + ".animation.json");
+			assertTrue(Files.exists(animPath), "missing animation file: " + animPath);
+			GeoAnimationSet set = GeoAnimationSet.parse(Files.readString(animPath));
+
+			for (String clipName : REQUIRED_BASE_CLIPS) {
+				assertTrue(set.findClip(clipName).isPresent(), rifle + " missing base clip: " + clipName);
+			}
+			for (String clipName : REQUIRED_ACTION_CLIPS) {
+				AnimationClip clip = set.findClip(clipName)
+					.orElseThrow(() -> new AssertionError(rifle + " missing action clip: " + clipName));
+				assertTrue(clip.bones().containsKey("camera"), rifle + "." + clipName + " must animate camera bone");
+				assertTrue(clip.bones().containsKey("right_arm_root"), rifle + "." + clipName + " must animate right_arm_root");
+				assertTrue(clip.bones().containsKey("right_forearm"), rifle + "." + clipName + " must animate right_forearm");
+				assertTrue(clip.bones().containsKey("left_arm_root"), rifle + "." + clipName + " must animate left_arm_root");
+				assertTrue(clip.bones().containsKey("left_forearm"), rifle + "." + clipName + " must animate left_forearm");
+				boolean hasNonLinear = clip.bones().values().stream()
+					.flatMap(bt -> java.util.stream.Stream.concat(bt.position().stream(), bt.rotationDeg().stream()))
+					.anyMatch(kf -> kf.lerpMode() != LerpMode.LINEAR);
+				assertTrue(hasNonLinear, rifle + "." + clipName + " must use Catmull-Rom or cubic non-linear keyframes");
+			}
+			for (String clipName : REQUIRED_ADDITIVE_CLIPS) {
+				assertTrue(set.findClip(clipName).isPresent(), rifle + " missing additive clip: " + clipName);
+			}
+
+			// Tactical & empty reloads must show slot_mag_extra and declare timed sound_effects cues!
+			for (String reloadClip : List.of("reload_tactical", "reload_empty")) {
+				AnimationClip clip = set.findClip(reloadClip).orElseThrow();
+				assertTrue(clip.bones().containsKey("slot_mag_extra"), rifle + "." + reloadClip + " must animate slot_mag_extra");
+				assertFalse(clip.soundEffects().isEmpty(), rifle + "." + reloadClip + " must declare sound_effects cues");
+			}
+		}
+	}
+
+	@Test
+	void twoBoneArmIkRespectsSegmentLengthsAndElbowBendDirection() {
+		org.joml.Vector3f shoulder = new org.joml.Vector3f(0.18f, -0.25f, 0.30f);
+		org.joml.Vector3f wrist = new org.joml.Vector3f(0.02f, -0.05f, -0.08f);
+		org.joml.Vector3f poleDownRight = new org.joml.Vector3f(0.45f, -0.85f, 0.20f);
+		float l1 = 0.28f;
+		float l2 = 0.28f;
+		FirstPersonArmRenderer.TwoBoneArmPose pose = FirstPersonArmRenderer.solveTwoBoneArmIk(
+			shoulder, wrist, poleDownRight, l1, l2
+		);
+		assertEquals(l1, shoulder.distance(pose.elbow()), 1e-3f, "upper arm length preserved");
+		assertEquals(l2, pose.elbow().distance(pose.wrist()), 1e-3f, "forearm length preserved");
+		assertEquals(wrist.x, pose.wrist().x, 1e-3f);
+		assertEquals(wrist.y, pose.wrist().y, 1e-3f);
+		assertEquals(wrist.z, pose.wrist().z, 1e-3f);
+		// Elbow must bend downward below the shoulder-to-wrist midpoint!
+		float midY = 0.5f * (shoulder.y + wrist.y);
+		assertTrue(pose.elbow().y < midY, "elbow should drop naturally below shoulder-wrist line");
+
+		// Unreachable distant target remains finite and clamped to l1 + l2.
+		FirstPersonArmRenderer.TwoBoneArmPose stretched = FirstPersonArmRenderer.solveTwoBoneArmIk(
+			shoulder, new org.joml.Vector3f(0.0f, 0.0f, -5.0f), poleDownRight, l1, l2
+		);
+		assertTrue(Float.isFinite(stretched.elbow().x) && Float.isFinite(stretched.wrist().z));
+		assertTrue(shoulder.distance(stretched.wrist()) <= l1 + l2 + 1e-3f);
+	}
+
+	@Test
+	void hotbarQueueHandlesRapidSwitchCancelAndOneTimeDrawFirst() {
+		WeaponClientState ws = new WeaponClientState();
+		ws.syncHeldItemFromPlayer(
+			"ak12_2023", new String[] {"", "", "", "", "mag_ak12_30"},
+			1, 29, 30, false, 1, 1, 7777L
+		);
+		// First equip of nonce 7777 plays DRAW_FIRST once and marks nonce as drawn.
+		assertEquals(WeaponClientState.WeaponActionAnim.DRAW_FIRST, ws.actionAnim());
+		assertTrue(ws.hasPlayedDrawFirst(7777L));
+
+		// Rapid switch 1 -> 2 -> 3 during put_away defers cleanly without deadlock and lands on slot 3!
+		assertTrue(ws.requestHotbarSwitch(1, 2, true, false));
+		assertEquals(2, ws.pendingHotbarSlot());
+		assertEquals(-1, ws.tickHotbarQueue(0.10f));
+		assertTrue(ws.requestHotbarSwitch(1, 3, true, false));
+		assertEquals(3, ws.pendingHotbarSlot());
+		assertEquals(3, ws.tickHotbarQueue(0.20f));
+		assertEquals(-1, ws.pendingHotbarSlot());
+
+		// Switching back to current slot cancels put_away cleanly.
+		assertTrue(ws.requestHotbarSwitch(1, 4, true, false));
+		assertTrue(ws.requestHotbarSwitch(1, 1, true, false));
+		assertEquals(-1, ws.pendingHotbarSlot());
+		assertEquals(-1, ws.tickHotbarQueue(0.50f));
+
+		// Re-equipping same weapon nonce 7777 plays fast EQUIP (draw), NOT DRAW_FIRST again!
+		ws.syncHeldItemFromPlayer("", null);
+		ws.syncHeldItemFromPlayer(
+			"ak12_2023", new String[] {"", "", "", "", "mag_ak12_30"},
+			1, 29, 30, false, 1, 1, 7777L
+		);
+		assertEquals(WeaponClientState.WeaponActionAnim.EQUIP, ws.actionAnim());
+	}
+
+	@Test
+	void combatRollCameraNeverCentrifugesAndStopsAtSolidWalls() {
+		WeaponProceduralPhysics phys = new WeaponProceduralPhysics();
+		// Test upright forward, upright lateral, and prone lateral rolls across full 0..1 progress
+		float[][] modes = new float[][] {
+			{0.0f, 0.0f, 1.0f},  // upright forward
+			{0.0f, 1.0f, 0.0f},  // upright right
+			{1.0f, -1.0f, 0.0f}  // prone left
+		};
+		for (float[] m : modes) {
+			phys.reset();
+			assertTrue(phys.tryStartCombatRoll(m[0] > 0.5f, m[1], m[2], 1.0f, 0.0f));
+			for (int step = 0; step < 30; step++) {
+				phys.step(0.02f, false, false, WeaponSpecLoader.PlayerStance.STANDING, false, 0.0f, false, false);
+				assertTrue(Math.abs(phys.rollCameraRollDeg()) <= 56.0f, "roll camera must never spin 360 deg: " + phys.rollCameraRollDeg());
+				assertTrue(Math.abs(phys.rollCameraPitchDeg()) <= 40.0f, "roll camera pitch must stay bounded: " + phys.rollCameraPitchDeg());
+			}
+		}
+
+		// Solid wall at bx >= 2 must halt +X roll displacement before cylinder enters x = 2.0
+		double[] safe = WeaponProceduralPhysics.clampRollDisplacementAgainstWalls(
+			1.55, 0.0, 0.5, 0.80, 0.0,
+			(bx, by, bz) -> bx >= 2 && by >= 0 && by <= 3
+		);
+		assertTrue(1.55 + safe[0] <= 2.0 - 0.30, "roll displacement must stop cleanly before solid wall, ended at " + (1.55 + safe[0]));
+	}
+}

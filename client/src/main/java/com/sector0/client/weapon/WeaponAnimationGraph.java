@@ -1,0 +1,427 @@
+package com.sector0.client.weapon;
+
+import com.sector0.client.medical.MedicalAssetRegistry.AnimationClip;
+import com.sector0.client.medical.MedicalAssetRegistry.GeoAnimationSet;
+import com.sector0.client.medical.MedicalAssetRegistry.SoundEffectCue;
+import com.sector0.client.radio.EquipmentWorldRenderer.BoneMotion;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+
+/**
+ * 3-layer compositing 1P firearm animation graph:
+ * <ol>
+ *   <li>{@code BaseLocomotionLayer}: looping stance/movement clips with {@code 0.08–0.18 s} crossfades;</li>
+ *   <li>{@code ActionLayer}: discrete reloads, draws, holsters, inspects, melee bash, mode switches overriding
+ *       arms/mag/bolt while smoothly blending {@code weapon_root}/{@code weapon_body};</li>
+ *   <li>{@code AdditiveLayer}: impulse overlays ({@code fire}, {@code fire_ads}, {@code land_heavy}, etc.).</li>
+ * </ol>
+ * Also extracts the {@code camera} bone (attenuated by {@code 1 - ads * 0.70}), tracks {@code slot_mag_extra}
+ * visibility, and emits one-shot {@code sound_effects} cues precisely as playback crosses each timestamp.
+ */
+public final class WeaponAnimationGraph {
+	public static final float DEFAULT_CROSSFADE_S = 0.12f;
+	public static final float ADS_CAMERA_DAMP_FACTOR = 0.70f;
+	private static final float UNITS_PER_METER = 32.0f;
+	private static final int MAX_CONCURRENT_ADDITIVES = 6;
+
+	private static final Set<String> ACTION_OVERRIDE_BONES = Set.of(
+		"right_arm_root",
+		"right_forearm",
+		"left_arm_root",
+		"left_forearm",
+		"slot_mag",
+		"slot_mag_extra",
+		"bolt_carrier",
+		"charging_handle",
+		"bolt_catch",
+		"eject_port_flap",
+		"trigger",
+		"fire_selector",
+		"mag_release"
+	);
+
+	public record EvaluatedPose(
+		Map<String, BoneMotion> boneMotions,
+		float cameraPitchDeg,
+		float cameraYawDeg,
+		float cameraRollDeg,
+		float cameraOffsetXM,
+		float cameraOffsetYM,
+		float cameraOffsetZM,
+		boolean showExtraMag,
+		List<String> triggeredSoundEffects
+	) {
+		public static final EvaluatedPose EMPTY = new EvaluatedPose(
+			Map.of(), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, false, List.of()
+		);
+	}
+
+	private static final class AdditiveInstance {
+		final String clipName;
+		final float weight01;
+		float timeS;
+		float prevTimeS;
+		boolean started;
+
+		AdditiveInstance(String clipName, float weight01) {
+			this.clipName = clipName;
+			this.weight01 = Math.clamp(Float.isFinite(weight01) ? weight01 : 1.0f, 0.0f, 1.5f);
+			this.timeS = 0.0f;
+			this.prevTimeS = -1.0f;
+			this.started = false;
+		}
+	}
+
+	private String baseClip = "idle";
+	private float baseTimeS = 0.0f;
+	private String prevBaseClip = null;
+	private float prevBaseTimeS = 0.0f;
+	private float baseCrossfadeElapsedS = 0.0f;
+	private float baseCrossfadeDurationS = 0.0f;
+
+	private String actionClip = null;
+	private float actionTimeS = 0.0f;
+	private float actionPrevTimeS = -1.0f;
+	private float actionSpeedScale = 1.0f;
+	private float actionFadeInS = DEFAULT_CROSSFADE_S;
+	private float actionFadeOutElapsedS = 0.0f;
+	private float actionFadeOutDurationS = 0.0f;
+	private boolean actionCanceling = false;
+	private boolean actionStarted = false;
+
+	private final List<AdditiveInstance> additives = new ArrayList<>();
+
+	public void reset() {
+		baseClip = "idle";
+		baseTimeS = 0.0f;
+		prevBaseClip = null;
+		prevBaseTimeS = 0.0f;
+		baseCrossfadeElapsedS = 0.0f;
+		baseCrossfadeDurationS = 0.0f;
+		clearActionImmediate();
+		additives.clear();
+	}
+
+	public String currentBaseClip() {
+		return baseClip;
+	}
+
+	public String currentActionClip() {
+		return actionClip;
+	}
+
+	public boolean isActionActive() {
+		return actionClip != null && !actionCanceling;
+	}
+
+	public void setBaseLocomotion(String clipName, float crossfadeS) {
+		String target = (clipName == null || clipName.isBlank()) ? "idle" : clipName;
+		if (target.equals(baseClip)) {
+			return;
+		}
+		float fade = Float.isFinite(crossfadeS) ? Math.clamp(crossfadeS, 0.0f, 0.35f) : DEFAULT_CROSSFADE_S;
+		if (fade > 1e-4f) {
+			prevBaseClip = baseClip;
+			prevBaseTimeS = baseTimeS;
+			baseCrossfadeElapsedS = 0.0f;
+			baseCrossfadeDurationS = fade;
+		} else {
+			prevBaseClip = null;
+			baseCrossfadeDurationS = 0.0f;
+		}
+		baseClip = target;
+		baseTimeS = 0.0f;
+	}
+
+	public void triggerAction(String clipName, float crossfadeS, float speedScale) {
+		if (clipName == null || clipName.isBlank()) {
+			return;
+		}
+		actionClip = clipName;
+		actionTimeS = 0.0f;
+		actionPrevTimeS = -1.0f;
+		actionSpeedScale = Float.isFinite(speedScale) ? Math.clamp(speedScale, 0.25f, 4.0f) : 1.0f;
+		actionFadeInS = Float.isFinite(crossfadeS) ? Math.clamp(crossfadeS, 0.0f, 0.30f) : DEFAULT_CROSSFADE_S;
+		actionFadeOutElapsedS = 0.0f;
+		actionFadeOutDurationS = 0.0f;
+		actionCanceling = false;
+		actionStarted = false;
+	}
+
+	public void cancelAction(float crossfadeS) {
+		if (actionClip == null) {
+			return;
+		}
+		float fade = Float.isFinite(crossfadeS) ? Math.clamp(crossfadeS, 0.0f, 0.25f) : 0.08f;
+		if (fade <= 1e-4f) {
+			clearActionImmediate();
+		} else {
+			actionCanceling = true;
+			actionFadeOutElapsedS = 0.0f;
+			actionFadeOutDurationS = fade;
+		}
+	}
+
+	public void triggerAdditive(String clipName, float weight01) {
+		if (clipName == null || clipName.isBlank()) {
+			return;
+		}
+		if (additives.size() >= MAX_CONCURRENT_ADDITIVES) {
+			additives.removeFirst();
+		}
+		additives.add(new AdditiveInstance(clipName, weight01));
+	}
+
+	public EvaluatedPose stepAndEvaluate(GeoAnimationSet clips, float dtS, float adsProgress01) {
+		if (clips == null) {
+			return EvaluatedPose.EMPTY;
+		}
+		float dt = Float.isFinite(dtS) ? Math.clamp(dtS, 0.0f, 0.25f) : 0.0f;
+		float ads = Float.isFinite(adsProgress01) ? Math.clamp(adsProgress01, 0.0f, 1.0f) : 0.0f;
+		List<String> triggeredSounds = new ArrayList<>(4);
+
+		// 1) Advance BaseLocomotionLayer and blend crossfade if active.
+		baseTimeS += dt;
+		Optional<AnimationClip> curBaseOpt = resolveClip(clips, baseClip);
+		Map<String, BoneMotion> composite = new LinkedHashMap<>();
+		if (curBaseOpt.isPresent()) {
+			composite.putAll(curBaseOpt.get().sampleAll(baseTimeS));
+		}
+		if (prevBaseClip != null && baseCrossfadeDurationS > 1e-4f) {
+			prevBaseTimeS += dt;
+			baseCrossfadeElapsedS += dt;
+			float alpha = Math.clamp(baseCrossfadeElapsedS / baseCrossfadeDurationS, 0.0f, 1.0f);
+			float smoothAlpha = alpha * alpha * (3.0f - 2.0f * alpha);
+			if (alpha < 1.0f) {
+				Optional<AnimationClip> prevOpt = resolveClip(clips, prevBaseClip);
+				if (prevOpt.isPresent()) {
+					Map<String, BoneMotion> prevPose = prevOpt.get().sampleAll(prevBaseTimeS);
+					composite = blendPoseMaps(prevPose, composite, smoothAlpha);
+				}
+			} else {
+				prevBaseClip = null;
+				baseCrossfadeDurationS = 0.0f;
+			}
+		}
+
+		// 2) Advance ActionLayer, emit sound cues, and composite onto base.
+		boolean showExtraMag = false;
+		if (actionClip != null) {
+			Optional<AnimationClip> actOpt = resolveClip(clips, actionClip);
+			if (actOpt.isEmpty()) {
+				clearActionImmediate();
+			} else {
+				AnimationClip act = actOpt.get();
+				float prevT = actionStarted ? actionTimeS : -1e-4f;
+				if (!actionCanceling) {
+					actionTimeS += dt * actionSpeedScale;
+				}
+				actionStarted = true;
+				collectSoundCues(act, prevT, actionTimeS, triggeredSounds);
+				actionPrevTimeS = actionTimeS;
+
+				float actWeight = 1.0f;
+				if (actionFadeInS > 1e-4f && actionTimeS < actionFadeInS) {
+					float u = Math.clamp(actionTimeS / actionFadeInS, 0.0f, 1.0f);
+					actWeight = u * u * (3.0f - 2.0f * u);
+				}
+				if (actionCanceling) {
+					actionFadeOutElapsedS += dt;
+					float remain = 1.0f - Math.clamp(actionFadeOutElapsedS / Math.max(1e-4f, actionFadeOutDurationS), 0.0f, 1.0f);
+					actWeight *= remain * remain * (3.0f - 2.0f * remain);
+				} else if (!act.loop() && !act.holdOnLastFrame() && act.lengthSec() > 1e-4f) {
+					float tailStart = Math.max(0.0f, act.lengthSec() - 0.08f);
+					if (actionTimeS > tailStart) {
+						float u = Math.clamp((actionTimeS - tailStart) / Math.max(1e-4f, act.lengthSec() - tailStart), 0.0f, 1.0f);
+						actWeight *= 1.0f - (u * u * (3.0f - 2.0f * u));
+					}
+				}
+
+				if (actWeight > 1e-4f) {
+					Map<String, BoneMotion> actPose = act.sampleAll(actionTimeS);
+					for (var entry : actPose.entrySet()) {
+						String bone = entry.getKey();
+						BoneMotion am = entry.getValue();
+						if ("camera".equals(bone)) {
+							BoneMotion curCam = composite.getOrDefault("camera", BoneMotion.ZERO);
+							composite.put("camera", addMotion(curCam, am, actWeight));
+							continue;
+						}
+						BoneMotion baseM = composite.getOrDefault(bone, BoneMotion.ZERO);
+						float w = ACTION_OVERRIDE_BONES.contains(bone) ? Math.min(1.0f, actWeight * 1.15f) : actWeight;
+						composite.put(bone, lerpMotion(baseM, am, Math.clamp(w, 0.0f, 1.0f)));
+					}
+					BoneMotion extraMag = actPose.get("slot_mag_extra");
+					if (extraMag != null && (extraMag.scaleX() > 0.05f || extraMag.scaleY() > 0.05f || extraMag.scaleZ() > 0.05f)) {
+						showExtraMag = true;
+					}
+				}
+
+				boolean finished = actionCanceling
+					? (actionFadeOutElapsedS >= actionFadeOutDurationS)
+					: (!act.loop() && !act.holdOnLastFrame() && actionTimeS >= act.lengthSec());
+				if (finished) {
+					clearActionImmediate();
+				}
+			}
+		}
+
+		// 3) Advance AdditiveLayer clips and sum onto composite.
+		Iterator<AdditiveInstance> it = additives.iterator();
+		while (it.hasNext()) {
+			AdditiveInstance inst = it.next();
+			Optional<AnimationClip> addOpt = resolveClip(clips, inst.clipName);
+			if (addOpt.isEmpty()) {
+				it.remove();
+				continue;
+			}
+			AnimationClip clip = addOpt.get();
+			float prevT = inst.started ? inst.timeS : -1e-4f;
+			inst.timeS += dt;
+			inst.started = true;
+			collectSoundCues(clip, prevT, inst.timeS, triggeredSounds);
+			inst.prevTimeS = inst.timeS;
+
+			Map<String, BoneMotion> addPose = clip.sampleAll(inst.timeS);
+			for (var entry : addPose.entrySet()) {
+				String bone = entry.getKey();
+				BoneMotion cur = composite.getOrDefault(bone, BoneMotion.ZERO);
+				composite.put(bone, addMotion(cur, entry.getValue(), inst.weight01));
+			}
+
+			if (!clip.loop() && !clip.holdOnLastFrame() && inst.timeS >= clip.lengthSec()) {
+				it.remove();
+			}
+		}
+
+		// 4) Extract camera bone and damp proportionally in ADS (1 - ads * 0.70).
+		BoneMotion cam = composite.remove("camera");
+		float camScale = 1.0f - ads * ADS_CAMERA_DAMP_FACTOR;
+		float camPitchDeg = 0.0f;
+		float camYawDeg = 0.0f;
+		float camRollDeg = 0.0f;
+		float camOffX = 0.0f;
+		float camOffY = 0.0f;
+		float camOffZ = 0.0f;
+		if (cam != null) {
+			camPitchDeg = finiteOrZero((float) Math.toDegrees(cam.rotXRad()) * camScale);
+			camYawDeg = finiteOrZero((float) Math.toDegrees(cam.rotYRad()) * camScale);
+			camRollDeg = finiteOrZero((float) Math.toDegrees(cam.rotZRad()) * camScale);
+			camOffX = finiteOrZero((-cam.dx() / UNITS_PER_METER) * camScale);
+			camOffY = finiteOrZero((cam.dy() / UNITS_PER_METER) * camScale);
+			camOffZ = finiteOrZero((cam.dz() / UNITS_PER_METER) * camScale);
+		}
+
+		return new EvaluatedPose(
+			Collections.unmodifiableMap(composite),
+			camPitchDeg,
+			camYawDeg,
+			camRollDeg,
+			camOffX,
+			camOffY,
+			camOffZ,
+			showExtraMag,
+			triggeredSounds.isEmpty() ? List.of() : List.copyOf(triggeredSounds)
+		);
+	}
+
+	private void clearActionImmediate() {
+		actionClip = null;
+		actionTimeS = 0.0f;
+		actionPrevTimeS = -1.0f;
+		actionFadeOutElapsedS = 0.0f;
+		actionFadeOutDurationS = 0.0f;
+		actionCanceling = false;
+		actionStarted = false;
+	}
+
+	private static Optional<AnimationClip> resolveClip(GeoAnimationSet clips, String name) {
+		Optional<AnimationClip> direct = clips.findClip(name);
+		if (direct.isPresent()) {
+			return direct;
+		}
+		return switch (name) {
+			case "reload_empty" -> clips.findClip("reload_dry");
+			case "reload_dry" -> clips.findClip("reload_empty");
+			case "draw" -> clips.findClip("equip");
+			case "draw_first" -> clips.findClip("draw").or(() -> clips.findClip("equip"));
+			default -> Optional.empty();
+		};
+	}
+
+	private static void collectSoundCues(AnimationClip clip, float prevT, float curT, List<String> out) {
+		List<SoundEffectCue> cues = clip.soundEffects();
+		if (cues.isEmpty()) {
+			return;
+		}
+		for (SoundEffectCue cue : cues) {
+			float ct = cue.timeSec();
+			if (ct > prevT && ct <= curT) {
+				out.add(cue.effectId());
+			}
+		}
+	}
+
+	private static Map<String, BoneMotion> blendPoseMaps(
+		Map<String, BoneMotion> a,
+		Map<String, BoneMotion> b,
+		float alpha
+	) {
+		Map<String, BoneMotion> out = new LinkedHashMap<>(a.size() + b.size());
+		for (var e : a.entrySet()) {
+			BoneMotion bm = b.getOrDefault(e.getKey(), BoneMotion.ZERO);
+			out.put(e.getKey(), lerpMotion(e.getValue(), bm, alpha));
+		}
+		for (var e : b.entrySet()) {
+			if (!out.containsKey(e.getKey())) {
+				out.put(e.getKey(), lerpMotion(BoneMotion.ZERO, e.getValue(), alpha));
+			}
+		}
+		return out;
+	}
+
+	private static BoneMotion lerpMotion(BoneMotion a, BoneMotion b, float t) {
+		float w = Math.clamp(t, 0.0f, 1.0f);
+		return new BoneMotion(
+			finiteOrZero(a.dx() + (b.dx() - a.dx()) * w),
+			finiteOrZero(a.dy() + (b.dy() - a.dy()) * w),
+			finiteOrZero(a.dz() + (b.dz() - a.dz()) * w),
+			finiteOrZero(a.rotXRad() + (b.rotXRad() - a.rotXRad()) * w),
+			finiteOrZero(a.rotYRad() + (b.rotYRad() - a.rotYRad()) * w),
+			finiteOrZero(a.rotZRad() + (b.rotZRad() - a.rotZRad()) * w),
+			finiteOrOne(a.scaleX() + (b.scaleX() - a.scaleX()) * w),
+			finiteOrOne(a.scaleY() + (b.scaleY() - a.scaleY()) * w),
+			finiteOrOne(a.scaleZ() + (b.scaleZ() - a.scaleZ()) * w)
+		);
+	}
+
+	private static BoneMotion addMotion(BoneMotion base, BoneMotion delta, float weight) {
+		float w = Float.isFinite(weight) ? weight : 0.0f;
+		return new BoneMotion(
+			finiteOrZero(base.dx() + delta.dx() * w),
+			finiteOrZero(base.dy() + delta.dy() * w),
+			finiteOrZero(base.dz() + delta.dz() * w),
+			finiteOrZero(base.rotXRad() + delta.rotXRad() * w),
+			finiteOrZero(base.rotYRad() + delta.rotYRad() * w),
+			finiteOrZero(base.rotZRad() + delta.rotZRad() * w),
+			finiteOrOne(base.scaleX() * (1.0f + (delta.scaleX() - 1.0f) * w)),
+			finiteOrOne(base.scaleY() * (1.0f + (delta.scaleY() - 1.0f) * w)),
+			finiteOrOne(base.scaleZ() * (1.0f + (delta.scaleZ() - 1.0f) * w))
+		);
+	}
+
+	private static float finiteOrZero(float v) {
+		return Float.isFinite(v) ? v : 0.0f;
+	}
+
+	private static float finiteOrOne(float v) {
+		return Float.isFinite(v) ? v : 1.0f;
+	}
+}
