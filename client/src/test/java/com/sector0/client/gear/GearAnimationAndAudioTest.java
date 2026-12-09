@@ -61,7 +61,10 @@ class GearAnimationAndAudioTest {
 		assertFalse(rip.showNewPlate());
 
 		PlateSwapKinematics out = GearClientState.computePlateSwapKinematics(0.45f, false, false);
-		assertTrue(out.plateSlideY_u() < -9.0f, "Old plate must slide downward out of pocket");
+		assertTrue(out.plateSlideY_u() < -4.8f && out.plateSlideY_u() > -6.5f,
+			"Old plate must slide downward clearly inside viewport, got " + out.plateSlideY_u());
+		assertTrue(Math.abs(out.plateSlideZ_u()) > 6.0f,
+			"Extracted plate must clear front pouches forward, got " + out.plateSlideZ_u());
 
 		PlateSwapKinematics in = GearClientState.computePlateSwapKinematics(0.82f, false, false);
 		assertTrue(in.showNewPlate());

@@ -35,6 +35,11 @@ public final class PlateCarrierScreen extends Screen {
 	}
 
 	private final List<ClickButton> buttons = new ArrayList<>();
+	private int helmetChoiceIdx;
+	private int vestChoiceIdx;
+	private int frontPlateChoiceIdx;
+	private int backPlateChoiceIdx;
+	private int packChoiceIdx;
 
 	public PlateCarrierScreen() {
 		super(Component.literal("Бронежилет и бронеплиты"));
@@ -111,19 +116,21 @@ public final class PlateCarrierScreen extends Screen {
 
 		String helmetId = sync != null ? sync.helmetId() : "";
 		int helmetPct = sync != null ? Math.round(sync.helmetDurQ() * 100.0f / 255.0f) : 0;
+		helmetChoiceIdx = wrapIndex(helmetChoiceIdx, invHelmets.size());
 		y = drawGearSlotRow(
 			gfx, px + 6, y, innerW, rowH, "Шлем", helmetId, helmetPct,
 			() -> sendGearAction(Sector0Messages.GEAR_ACTION_UNEQUIP_HELMET, 0, 0, 0, ""),
-			invHelmets,
+			invHelmets, helmetChoiceIdx, () -> helmetChoiceIdx++,
 			e -> sendGearAction(Sector0Messages.GEAR_ACTION_EQUIP_HELMET, e.slot(), 0, 0, e.itemId())
 		) + rowGap;
 
 		String vestId = sync != null ? sync.vestId() : "";
 		int vestPct = sync != null ? Math.round(sync.vestDurQ() * 100.0f / 255.0f) : 0;
+		vestChoiceIdx = wrapIndex(vestChoiceIdx, invVests.size());
 		y = drawGearSlotRow(
 			gfx, px + 6, y, innerW, rowH, "Бронежилет", vestId, vestPct,
 			() -> sendGearAction(Sector0Messages.GEAR_ACTION_UNEQUIP_VEST, 0, 0, 0, ""),
-			invVests,
+			invVests, vestChoiceIdx, () -> vestChoiceIdx++,
 			e -> sendGearAction(Sector0Messages.GEAR_ACTION_EQUIP_VEST, e.slot(), 0, 0, e.itemId())
 		) + rowGap;
 
@@ -132,15 +139,24 @@ public final class PlateCarrierScreen extends Screen {
 		int frontPct = sync != null ? Math.round(sync.frontPlateDurQ() * 100.0f / 255.0f) : 0;
 		String backId = sync != null ? sync.backPlateId() : "";
 		int backPct = sync != null ? Math.round(sync.backPlateDurQ() * 100.0f / 255.0f) : 0;
+		frontPlateChoiceIdx = wrapIndex(frontPlateChoiceIdx, invPlates.size());
+		backPlateChoiceIdx = wrapIndex(backPlateChoiceIdx, invPlates.size());
 
-		y = drawPlateRow(gfx, px + 6, y, innerW, rowH, "Перед. плита", frontId, frontPct, hasVest, false, invPlates) + rowGap;
-		y = drawPlateRow(gfx, px + 6, y, innerW, rowH, "Задн. плита", backId, backPct, hasVest, true, invPlates) + rowGap;
+		y = drawPlateRow(
+			gfx, px + 6, y, innerW, rowH, "Перед. плита", frontId, frontPct, hasVest, false,
+			invPlates, frontPlateChoiceIdx, () -> frontPlateChoiceIdx++
+		) + rowGap;
+		y = drawPlateRow(
+			gfx, px + 6, y, innerW, rowH, "Задн. плита", backId, backPct, hasVest, true,
+			invPlates, backPlateChoiceIdx, () -> backPlateChoiceIdx++
+		) + rowGap;
 
 		String bpId = sync != null ? sync.backpackId() : "";
+		packChoiceIdx = wrapIndex(packChoiceIdx, invPacks.size());
 		y = drawGearSlotRow(
 			gfx, px + 6, y, innerW, rowH, "Рюкзак", bpId, bpId.isEmpty() ? 0 : 100,
 			() -> sendGearAction(Sector0Messages.GEAR_ACTION_UNEQUIP_BACKPACK, 0, 0, 0, ""),
-			invPacks,
+			invPacks, packChoiceIdx, () -> packChoiceIdx++,
 			e -> sendGearAction(Sector0Messages.GEAR_ACTION_EQUIP_BACKPACK, e.slot(), 0, 0, e.itemId())
 		) + 4;
 
@@ -168,6 +184,8 @@ public final class PlateCarrierScreen extends Screen {
 		int durPct,
 		Runnable onUnequip,
 		List<InvGearEntry> invOptions,
+		int choiceIdx,
+		Runnable onCycle,
 		java.util.function.Consumer<InvGearEntry> onEquip
 	) {
 		gfx.fill(x, y, x + w, y + rowH, 0xAA121B22);
@@ -176,20 +194,31 @@ public final class PlateCarrierScreen extends Screen {
 
 		if (wornId != null && !wornId.isEmpty()) {
 			GearSpec spec = GearAssetRegistry.lookupSpec(wornId).orElse(null);
-			String name = trimToWidth(spec != null ? spec.ruName() : wornId, w - 134);
+			String name = trimToWidth(spec != null ? spec.ruName() : wornId, w - 140);
 			gfx.blit(GuiPipeline.TEXTURED, GearAssetRegistry.itemIconTexture(wornId),
 				x + 4, y + 14, 0.0f, 0.0f, 16, 16, 16, 16, 16, 16, 0xFFFFFFFF);
 			gfx.text(this.font, name, x + 24, y + 12, 0xFFEAF5F2, false);
 			if (spec != null && spec.armorClass() > 0) {
-				drawDurabilityBar(gfx, x + 24, y + 24, 68, durPct, spec.armorClass());
+				drawDurabilityBar(gfx, x + 24, y + 24, 62, durPct, spec.armorClass());
 			}
-			addAndDrawButton(gfx, x + w - 50, y + 11, 46, 16, "Снять", 0xC85A4B, onUnequip);
+			addAndDrawButton(gfx, x + w - 46, y + 11, 42, 16, "Снять", 0xC85A4B, onUnequip);
+			if (!invOptions.isEmpty()) {
+				InvGearEntry sel = invOptions.get(wrapIndex(choiceIdx, invOptions.size()));
+				if (invOptions.size() > 1) {
+					addAndDrawButton(gfx, x + w - 109, y + 11, 13, 16, ">", 0x5C7888, onCycle);
+				}
+				addAndDrawButton(gfx, x + w - 94, y + 11, 46, 16, shortTag(sel.itemId()), 0x4EA87E,
+					() -> onEquip.accept(sel));
+			}
 		} else {
 			gfx.text(this.font, "Пусто", x + 6, y + 16, 0xFF687A84, false);
 			if (!invOptions.isEmpty()) {
-				InvGearEntry first = invOptions.get(0);
-				addAndDrawButton(gfx, x + w - 98, y + 11, 94, 16, "Надеть " + shortTag(first.itemId()), 0x4EA87E,
-					() -> onEquip.accept(first));
+				InvGearEntry sel = invOptions.get(wrapIndex(choiceIdx, invOptions.size()));
+				if (invOptions.size() > 1) {
+					addAndDrawButton(gfx, x + w - 114, y + 11, 14, 16, ">", 0x5C7888, onCycle);
+				}
+				addAndDrawButton(gfx, x + w - 98, y + 11, 94, 16, "Надеть " + shortTag(sel.itemId()), 0x4EA87E,
+					() -> onEquip.accept(sel));
 			}
 		}
 		return y + rowH;
@@ -203,7 +232,9 @@ public final class PlateCarrierScreen extends Screen {
 		int durPct,
 		boolean hasVest,
 		boolean back,
-		List<InvGearEntry> invPlates
+		List<InvGearEntry> invPlates,
+		int choiceIdx,
+		Runnable onCycle
 	) {
 		gfx.fill(x, y, x + w, y + rowH, hasVest ? 0xAA162028 : 0x660E1418);
 		gfx.outline(x, y, w, rowH, hasVest ? 0x7754788A : 0x4430404A);
@@ -223,21 +254,32 @@ public final class PlateCarrierScreen extends Screen {
 			gfx.blit(GuiPipeline.TEXTURED, GearAssetRegistry.itemIconTexture(plateId),
 				x + 4, y + 14, 0.0f, 0.0f, 16, 16, 16, 16, 16, 16, 0xFFFFFFFF);
 			gfx.text(this.font, shortName, x + 24, y + 12, 0xFFEAF5F2, false);
-			drawDurabilityBar(gfx, x + 24, y + 24, 58, durPct, spec != null ? spec.armorClass() : 3);
-			addAndDrawButton(gfx, x + w - 46, y + 11, 42, 16, "Вынуть", 0xC85A4B,
+			drawDurabilityBar(gfx, x + 24, y + 24, 52, durPct, spec != null ? spec.armorClass() : 3);
+			addAndDrawButton(gfx, x + w - 44, y + 11, 40, 16, "Вын.", 0xC85A4B,
 				() -> sendGearAction(remAct, 0, 0, 0, plateId));
 		} else {
 			gfx.text(this.font, "Карман пуст", x + 6, y + 16, 0xFF7B8E98, false);
 		}
 		if (!invPlates.isEmpty()) {
-			InvGearEntry p = invPlates.get(0);
-			int bw = hasPlate ? 44 : 84;
-			int bx = hasPlate ? (x + w - 94) : (x + w - 88);
-			String lbl = hasPlate ? "Смена" : ("+ " + shortTag(p.itemId()));
+			InvGearEntry p = invPlates.get(wrapIndex(choiceIdx, invPlates.size()));
+			int bw = hasPlate ? 48 : 80;
+			int bx = hasPlate ? (x + w - 94) : (x + w - 84);
+			if (invPlates.size() > 1) {
+				addAndDrawButton(gfx, bx - 15, y + 11, 13, 16, ">", 0x5C7888, onCycle);
+			}
+			String lbl = "+ " + shortTag(p.itemId());
 			addAndDrawButton(gfx, bx, y + 11, bw, 16, lbl, 0x4EA87E,
 				() -> sendGearAction(swapAct, p.slot(), 0, 0, p.itemId()));
 		}
 		return y + rowH;
+	}
+
+	private static int wrapIndex(int idx, int size) {
+		if (size <= 0) {
+			return 0;
+		}
+		int r = idx % size;
+		return r < 0 ? r + size : r;
 	}
 
 	private void drawDurabilityBar(GuiGraphicsExtractor gfx, int x, int y, int barW, int pct, int armorClass) {

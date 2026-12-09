@@ -2,6 +2,7 @@ package com.sector0.client.gear;
 
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.gear.GearAssetRegistry.GearSpec;
+import com.sector0.client.medical.MedicalAssetRegistry;
 import com.sector0.client.net.Sector0Network;
 import com.sector0.client.protocol.Sector0Messages;
 import com.sector0.client.protocol.Sector0Messages.BackpackContentsSync;
@@ -199,10 +200,32 @@ public final class BackpackScreen extends Screen {
 	}
 
 	private static void drawBackpackEntryIcon(GuiGraphicsExtractor gfx, String itemId, int cx, int cy, int cell, int tint) {
+		int pad = Math.max(0, (cell - 16) / 2);
 		if (EquipmentAssetRegistry.isSector0ItemId(itemId)) {
-			ItemStack fake = EquipmentAssetRegistry.createEquipmentItemStack(itemId);
-			int pad = Math.max(0, (cell - 16) / 2);
-			gfx.fakeItem(fake, cx + pad, cy + pad);
+			gfx.fakeItem(EquipmentAssetRegistry.createEquipmentItemStack(itemId), cx + pad, cy + pad);
+			return;
+		}
+		if (MedicalAssetRegistry.isMedicalOrProvision(itemId)) {
+			gfx.fakeItem(MedicalAssetRegistry.createMedicalOrProvisionItemStack(itemId), cx + pad, cy + pad);
+			return;
+		}
+		if (WeaponAssetRegistry.isWeaponId(itemId)) {
+			gfx.fakeItem(WeaponAssetRegistry.createWeaponItemStack(itemId), cx + pad, cy + pad);
+			return;
+		}
+		if (WeaponAssetRegistry.CREATIVE_MAGAZINE_IDS.contains(itemId)) {
+			gfx.fakeItem(WeaponAssetRegistry.createMagazineItemStack(itemId), cx + pad, cy + pad);
+			return;
+		}
+		if (WeaponAssetRegistry.AMMO_BOX_IDS.contains(itemId)) {
+			int ammoId = WeaponAssetRegistry.ID_AMMO_BOX_556.equals(itemId)
+				? WeaponAssetRegistry.AMMO_ID_556_M855A1
+				: WeaponAssetRegistry.AMMO_ID_545_PP;
+			gfx.fakeItem(WeaponAssetRegistry.createAmmoBoxItemStack(ammoId), cx + pad, cy + pad);
+			return;
+		}
+		if (WeaponAssetRegistry.CREATIVE_ATTACHMENT_IDS.contains(itemId)) {
+			gfx.fakeItem(WeaponAssetRegistry.createAttachmentItemStack(itemId), cx + pad, cy + pad);
 			return;
 		}
 		Identifier tex = GearAssetRegistry.itemIconTexture(itemId);

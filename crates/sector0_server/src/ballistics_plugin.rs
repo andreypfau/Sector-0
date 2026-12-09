@@ -33,9 +33,7 @@ use sector0_destruct::BlockStrengthClass;
 use sector0_medical::armor_hook::{
     ArmorSurfaceResult, BallisticHitInput, evaluate_armored_hit_with_angle,
 };
-use sector0_medical::{
-    AnatomicalHit, BallisticWoundParams, BodyZone, DamageCause, LifeState, resolve_anatomical_hit,
-};
+use sector0_medical::{AnatomicalHit, BallisticWoundParams, BodyZone, DamageCause, LifeState};
 use sector0_protocol::limits::MAX_GUIDED_UPDATES;
 use sector0_protocol::messages::{
     ArmorImpactEventMsg, BLAST_SOURCE_BACKBLAST, BLAST_SOURCE_EXPLOSION, BackblastEventMsg,
@@ -3010,14 +3008,17 @@ pub fn step_projectiles(
                 proj.state.alive = false;
             }
         } else if tp <= tw && tp.is_finite() {
-            if let Some((p_entity, t_hit, p_foot, _, _)) = best_player {
+            if let Some((p_entity, t_hit, p_foot, p_yaw_deg, p_downed)) = best_player {
                 let hit_pos = proj.state.prev_pos + seg_dir * t_hit;
-                let yaw_rad = unseated_players
-                    .get(p_entity)
-                    .map_or(0.0, |(_, _, tf, _, _)| tf.rotation.yaw().to_radians());
-                let anat_hit = resolve_anatomical_hit(
+                let s0_yaw = s0_yaw_from_mc_yaw_deg(p_yaw_deg);
+                let anat_hit = resolve_anatomical_hit_for_stance(
                     p_foot.to_array(),
-                    yaw_rad,
+                    s0_yaw,
+                    if p_downed {
+                        PlayerStance::Prone
+                    } else {
+                        PlayerStance::Standing
+                    },
                     hit_pos.to_array(),
                     seg_dir.as_vec3().to_array(),
                 );
@@ -3032,25 +3033,109 @@ pub fn step_projectiles(
                 };
                 let is_expl =
                     proj.shell.kind != ShellKind::SmokeShell && proj.shell.explosive_mass_kg > 0.1;
-                med_damage.write(PlayerMedicalDamageEvent {
-                    player: p_entity,
-                    hit: anat_hit,
-                    damage: base_dmg,
-                    cause: if is_expl {
-                        DamageCause::Blast
+                let is_ballistic_round = !is_expl && proj.shell.kind != ShellKind::SmokeShell;
+
+                let (eff_dmg, eff_cause, wound_params, ricocheted, armor_ev) = if is_ballistic_round
+                    && let Ok((_, p_owner, _, _, Some(mut armor))) =
+                        unseated_players.get_mut(p_entity)
+                {
+                    let veh_pen = if proj.shell.caliber_mm >= 20.0 {
+                        120.0
+                    } else if proj.shell.caliber_mm >= 12.0 {
+                        56.0
                     } else {
-                        DamageCause::Ballistic
-                    },
-                    caliber_mm: proj.shell.caliber_mm,
-                    overpressure_kpa: if is_expl && proj.shell.explosive_mass_kg >= 1.5 {
-                        700.0
-                    } else {
-                        0.0
-                    },
-                    blast_dist_m: 0.5,
-                    impulse: (seg_dir.as_vec3() * 3.5 + glam::Vec3::Y * 1.5).to_array(),
-                    ballistic_wound: None,
-                });
+                        36.0
+                    };
+                    let ball_input = BallisticHitInput {
+                        zone: anat_hit.zone,
+                        surface_side: anat_hit.surface_side,
+                        surface_u: anat_hit.surface_u,
+                        surface_v: anat_hit.surface_v,
+                        caliber_mm: proj.shell.caliber_mm.max(5.56),
+                        pen_power: veh_pen,
+                        flesh_damage: base_dmg,
+                        armor_damage: (proj.shell.caliber_mm * 2.2).clamp(12.0, 90.0),
+                        bleed_chance: 0.70,
+                        fracture_chance: 0.25,
+                        cause: DamageCause::Ballistic,
+                    };
+                    let (graze_deg, surf_normal) = estimate_armor_graze_angle_deg(
+                        anat_hit.zone,
+                        anat_hit.surface_side,
+                        anat_hit.surface_u,
+                        anat_hit.surface_v,
+                        s0_yaw,
+                        glam::Vec3::new(seg_dir.x as f32, seg_dir.y as f32, seg_dir.z as f32),
+                    );
+                    let mut veh_rng = u64::from(proj.id).wrapping_add(0x9E37_79B9_7F4A_7C15);
+                    let eval = evaluate_armored_hit_with_angle(
+                        &mut armor.0,
+                        ball_input,
+                        graze_deg,
+                        next_unit_f32(&mut veh_rng),
+                    );
+                    let ev_msg = eval.surface.wire_outcome().map(|outcome| ArmorImpactEventMsg {
+                        target_entity_id: player_network_id(p_owner.0) as u32,
+                        body_zone: anat_hit.zone.wire_index(),
+                        outcome,
+                        material: eval.hit_material.map_or(0, |m| m.wire_tag()),
+                        pos: hit_pos.to_array(),
+                        normal: surf_normal.to_array(),
+                    });
+                    let wp = BallisticWoundParams {
+                        bleed_chance: eval.bleed_chance,
+                        fracture_chance: eval.fracture_chance,
+                        rng_unit: if eval.surface == ArmorSurfaceResult::StoppedByArmor {
+                            0.99
+                        } else {
+                            next_unit_f32(&mut veh_rng)
+                        },
+                    };
+                    (
+                        eval.effective_damage,
+                        eval.effective_cause,
+                        Some(wp),
+                        eval.surface == ArmorSurfaceResult::RicochetedOffArmor,
+                        ev_msg,
+                    )
+                } else {
+                    (
+                        base_dmg,
+                        if is_expl {
+                            DamageCause::Blast
+                        } else {
+                            DamageCause::Ballistic
+                        },
+                        None,
+                        false,
+                        None,
+                    )
+                };
+
+                if !ricocheted {
+                    med_damage.write(PlayerMedicalDamageEvent {
+                        player: p_entity,
+                        hit: anat_hit,
+                        damage: eff_dmg,
+                        cause: eff_cause,
+                        caliber_mm: proj.shell.caliber_mm,
+                        overpressure_kpa: if is_expl && proj.shell.explosive_mass_kg >= 1.5 {
+                            700.0
+                        } else {
+                            0.0
+                        },
+                        blast_dist_m: 0.5,
+                        impulse: (seg_dir.as_vec3() * 3.5 + glam::Vec3::Y * 1.5).to_array(),
+                        ballistic_wound: wound_params,
+                    });
+                }
+                if let Some(a_msg) = armor_ev {
+                    broadcast_sector0(
+                        &mut packets,
+                        sessions.iter().copied(),
+                        &ServerMessage::ArmorImpactEvent(a_msg),
+                    );
+                }
                 if proj.shell.kind == ShellKind::SmokeShell {
                     spawn_smoke_shell_cloud(
                         &mut next_ids,

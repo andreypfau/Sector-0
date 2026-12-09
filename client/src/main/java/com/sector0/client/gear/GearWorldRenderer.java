@@ -497,22 +497,22 @@ public final class GearWorldRenderer {
 		);
 		GearAssets helmet = assetsReg.tryGet(id).orElse(null);
 		float lift = equip ? GearClientState.smoothstep(0.05f, 0.78f, t) : (1.0f - GearClientState.smoothstep(0.12f, 0.90f, t));
-		float y = -0.48f + 0.88f * lift;
-		float z = -0.56f + 0.24f * lift;
-		float pitch = 24.0f - 36.0f * lift;
+		float y = -0.42f + 0.68f * lift;
+		float z = -0.64f + 0.14f * lift;
+		float pitch = 22.0f - 30.0f * lift;
 
 		// Both 2-segment arms gripping helmet brim sides as it lifts onto (or off) head
 		FirstPersonArmRenderer.submitFirstPersonTwoSegmentArms(
 			poseStack, collector, avatar, skinTex, packedLight,
-			new Vector3f(0.38f, -0.42f, -0.02f), new Vector3f(0.22f, y + 0.10f, z + 0.04f),
-			new Vector3f(-0.38f, -0.42f, -0.02f), new Vector3f(-0.22f, y + 0.10f, z + 0.04f),
+			new Vector3f(0.38f, -0.42f, -0.02f), new Vector3f(0.20f, y + 0.08f, z + 0.05f),
+			new Vector3f(-0.38f, -0.42f, -0.02f), new Vector3f(-0.20f, y + 0.08f, z + 0.05f),
 			0.0f, false
 		);
 		if (helmet != null) {
 			poseStack.pushPose();
 			poseStack.translate(0.0f, y, z);
 			poseStack.rotateDegrees(Axis.XP, pitch);
-			poseStack.scale(0.84f, 0.84f, 0.84f);
+			poseStack.scale(0.72f, 0.72f, 0.72f);
 			Map<String, Matrix4f> mats = EquipmentWorldRenderer.resolveEquipmentBones(helmet.geo(), helmet.unitsPerMeter(), Map.of());
 			submitGeoGear(poseStack, collector, helmet, mats, Set.of(), packedLight, 0xFFFFFFFF);
 			poseStack.popPose();
@@ -601,21 +601,21 @@ public final class GearWorldRenderer {
 		}
 		GearAssets plate = assetsReg.tryGet(plateId).orElse(null);
 
-		// Position carrier cleanly above the hotbar so the ripped flap & sliding plate are 100% unobstructed!
+		// Position carrier cleanly above the hotbar so BOTH extracted old plate & inserted new plate stay squarely in frame!
 		float carrierX = 0.0f;
-		float carrierY = -0.44f;
-		float carrierZ = -0.66f;
-		float scale = 0.68f;
+		float carrierY = -0.34f;
+		float carrierZ = -0.68f;
+		float scale = 0.66f;
 
 		// Left hand grips & lifts flap_front/back, then slaps shut; right hand extracts old plate & pushes new plate up
 		float flapHold = Math.clamp(kin.flapOpenDeg() / 115.0f, 0.0f, 1.0f);
-		Vector3f leftWrist = new Vector3f(-0.15f, -0.22f + 0.14f * flapHold, -0.46f + 0.04f * flapHold);
+		Vector3f leftWrist = new Vector3f(-0.15f, -0.16f + 0.12f * flapHold, -0.46f + 0.04f * flapHold);
 		float plateYNorm = kin.plateSlideY_u() / UNITS_PER_M * scale;
 		float plateZNorm = Math.abs(kin.plateSlideZ_u()) / UNITS_PER_M * scale;
 		Vector3f rightWrist = new Vector3f(
 			0.14f + 0.05f * (kin.showNewPlate() ? 0.35f : 0.85f),
-			-0.14f + plateYNorm * 0.85f,
-			-0.44f + plateZNorm * 0.50f
+			-0.08f + plateYNorm * 0.90f,
+			-0.44f + plateZNorm * 0.45f
 		);
 
 		FirstPersonArmRenderer.submitFirstPersonTwoSegmentArms(
@@ -691,14 +691,14 @@ public final class GearWorldRenderer {
 			flapDeg = 105.0f;
 		}
 
-		// Swing from right-shoulder off-screen into centered lower-front 1P view right below BackpackScreen!
+		// Swing from right-shoulder off-screen into centered lower-front 1P view cleanly below BackpackScreen!
 		float s = GearClientState.smoothstep(0.0f, 1.0f, pullT);
 		float tx = 0.62f * (1.0f - s);
-		float ty = -0.60f - 0.14f * (1.0f - s);
-		float tz = -0.74f + 0.16f * (1.0f - s);
+		float ty = -0.64f - 0.14f * (1.0f - s);
+		float tz = -0.75f + 0.16f * (1.0f - s);
 		float yawDeg = -64.0f * (1.0f - s);
 		float pitchDeg = -28.0f * s - 8.0f * (1.0f - s);
-		float scale = 0.66f;
+		float scale = 0.64f;
 
 		// Left hand unzips & holds flap open; right hand supports right side of pack body
 		float zipSweep = (act == Sector0Messages.GEAR_ACTION_OPEN_BACKPACK || act == Sector0Messages.GEAR_ACTION_CLOSE_BACKPACK)
@@ -739,11 +739,11 @@ public final class GearWorldRenderer {
 		boolean isUnequipping,
 		java.util.function.Predicate<String> kindCheck
 	) {
-		if (currentId != null && !currentId.isEmpty() && kindCheck.test(currentId)) {
-			return currentId;
-		}
 		if (isEquipping && pendingHint != null && kindCheck.test(pendingHint)) {
 			return pendingHint;
+		}
+		if (currentId != null && !currentId.isEmpty() && kindCheck.test(currentId)) {
+			return currentId;
 		}
 		if (isUnequipping && prevId != null && kindCheck.test(prevId)) {
 			return prevId;

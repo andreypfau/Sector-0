@@ -80,11 +80,11 @@ public final class GearAssetRegistry {
 		),
 		EquipmentAssetRegistry.ID_VEST_JPC_AVS, new GearSpec(
 			EquipmentAssetRegistry.ID_VEST_JPC_AVS, "Плитник JPC / AVS", KIND_VEST,
-			1.90f, 2, MAT_ARAMID, false, false, 1.00f, 0, 40.0f
+			1.45f, 2, MAT_ARAMID, false, false, 1.00f, 0, 40.0f
 		),
 		EquipmentAssetRegistry.ID_PLATE_UHMWPE_3, new GearSpec(
 			EquipmentAssetRegistry.ID_PLATE_UHMWPE_3, "Плита СВМПЭ (3 кл.)", KIND_PLATE,
-			1.45f, 3, MAT_UHMWPE, false, false, 1.00f, 0, 50.0f
+			1.35f, 3, MAT_UHMWPE, false, false, 1.00f, 0, 50.0f
 		),
 		EquipmentAssetRegistry.ID_PLATE_CERAMIC_4, new GearSpec(
 			EquipmentAssetRegistry.ID_PLATE_CERAMIC_4, "Плита Керамика (4 кл.)", KIND_PLATE,
