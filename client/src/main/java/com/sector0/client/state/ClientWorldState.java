@@ -37,6 +37,7 @@ import com.sector0.client.protocol.Sector0Messages.PeerUavVisualEntry;
 import com.sector0.client.protocol.Sector0Messages.PeerUavVisualSync;
 import com.sector0.client.protocol.Sector0Messages.PlayerBodyAnimSync;
 import com.sector0.client.protocol.Sector0Messages.PlayerCombatFlinch;
+import com.sector0.client.protocol.Sector0Messages.PlayerStaminaSync;
 import com.sector0.client.protocol.Sector0Messages.PlayerStanceSync;
 import com.sector0.client.protocol.Sector0Messages.PlayerWeaponVisualSync;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
@@ -1433,6 +1434,7 @@ public final class ClientWorldState {
 	private long latestDetailedMedicalReceivedAtNs;
 	private final Map<Integer, PeerMedicalVisualSync> peerMedicalVisuals = new HashMap<>();
 	private final Map<Integer, PlayerBodyAnimSync> playerBodyAnims = new HashMap<>();
+	private PlayerStaminaSync latestStaminaSync;
 	private final ArrayDeque<PlayerCombatFlinch> pendingCombatFlinches = new ArrayDeque<>();
 	private MedicalInspectSnapshot latestInspectSnapshot;
 	private long latestInspectSnapshotReceivedAtNs;
@@ -1805,6 +1807,9 @@ public final class ClientWorldState {
 			case PlayerStanceSync m -> weaponState.onPlayerStanceSync(m, localPlayerEntityId, nowMs);
 			case PlayerWeaponVisualSync m -> weaponState.onPlayerWeaponVisualSync(m, localPlayerEntityId);
 			case WeaponHitFeedback m -> weaponState.onWeaponHitFeedback(m, nowMs);
+			case PlayerStaminaSync m -> {
+				latestStaminaSync = m;
+			}
 			case PlayerBodyAnimSync m -> playerBodyAnims.put(m.entityId(), m);
 			case PlayerCombatFlinch m -> pushBounded(pendingCombatFlinches, m, MAX_PENDING_EVENTS);
 		}
@@ -2009,6 +2014,7 @@ public final class ClientWorldState {
 		latestDetailedMedicalReceivedAtNs = 0L;
 		peerMedicalVisuals.clear();
 		playerBodyAnims.clear();
+		latestStaminaSync = null;
 		pendingCombatFlinches.clear();
 		latestInspectSnapshot = null;
 		latestInspectSnapshotReceivedAtNs = 0L;
@@ -2117,6 +2123,10 @@ public final class ClientWorldState {
 
 	public Optional<PlayerBodyAnimSync> bodyAnimState(int entityId) {
 		return Optional.ofNullable(playerBodyAnims.get(entityId));
+	}
+
+	public Optional<PlayerStaminaSync> localStaminaSync() {
+		return Optional.ofNullable(latestStaminaSync);
 	}
 
 	public List<PlayerCombatFlinch> drainPendingCombatFlinches() {

@@ -47,6 +47,7 @@ import com.sector0.client.protocol.Sector0Messages.PeerRadioVisual;
 import com.sector0.client.protocol.Sector0Messages.PlayerBodyAnimSync;
 import com.sector0.client.protocol.Sector0Messages.PlayerCombatFlinch;
 import com.sector0.client.protocol.Sector0Messages.PlayerMovementEvent;
+import com.sector0.client.protocol.Sector0Messages.PlayerStaminaSync;
 import com.sector0.client.protocol.Sector0Messages.PlayerStanceRequest;
 import com.sector0.client.protocol.Sector0Messages.PlayerStanceSync;
 import com.sector0.client.protocol.Sector0Messages.PlayerWeaponVisualSync;
@@ -2179,10 +2180,27 @@ class Sector0CodecTest {
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
 			new PlayerCombatFlinch(7, new float[] {Float.NaN, 0.0f, 1.0f}, 0.5f, false)
 		));
-		// Reserved Block 3 / Block 4 discriminants 0x38 & 0x3A must stay rejected until allocated
-		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(
-			new byte[] {0x00, 0x02, 0x38}
-		));
+		// Block 3 golden hex vector for 0x38 PlayerStaminaSync (matches Rust wire_roundtrip.rs byte-for-byte!)
+		PlayerStaminaSync stamina = new PlayerStaminaSync(
+			192,
+			128,
+			85,
+			Sector0Messages.STAMINA_FLAG_LEG_EXHAUSTED | Sector0Messages.STAMINA_FLAG_EXERTION_HEAVY,
+			380,
+			1150,
+			240,
+			184,
+			1850
+		);
+		byte[] staminaBytes = Sector0Codec.encodeServer(stamina);
+		assertEquals(0x38, staminaBytes[2] & 0xFF);
+		assertEquals("000238c0805509017c047e00f0b8073a", java.util.HexFormat.of().formatHex(staminaBytes));
+		assertEquals(stamina, Sector0Codec.decodeServer(staminaBytes));
+		for (int len = 0; len < staminaBytes.length; len++) {
+			final int trunc = len;
+			assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(Arrays.copyOf(staminaBytes, trunc)));
+		}
+		// Reserved Block 4 discriminant 0x3A must stay rejected until allocated
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(
 			new byte[] {0x00, 0x02, 0x3A}
 		));

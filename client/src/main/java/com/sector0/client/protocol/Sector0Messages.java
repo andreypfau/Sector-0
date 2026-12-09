@@ -833,7 +833,7 @@ public final class Sector0Messages {
 		MedicalDetailedState, MedicalInspectSnapshot, MedicalSessionAck, PeerMedicalVisualSync, CorpsePostMortemUpdate,
 		WeaponStateSync, WeaponShotBroadcast, WeaponBulletImpact, WeaponBulletBounce,
 		MagPackSessionSync, PlayerStanceSync, PlayerWeaponVisualSync, WeaponHitFeedback,
-		PlayerBodyAnimSync, PlayerCombatFlinch {
+		PlayerStaminaSync, PlayerBodyAnimSync, PlayerCombatFlinch {
 	}
 
 	public record VehicleSpawn(
@@ -3400,6 +3400,24 @@ public final class Sector0Messages {
 		int bodyZone,
 		boolean penetratedArmor,
 		boolean targetDowned
+	) implements ServerMessage {
+	}
+
+	public static final int STAMINA_FLAG_LEG_EXHAUSTED = 1 << 0;
+	public static final int STAMINA_FLAG_ARM_EXHAUSTED = 1 << 1;
+	public static final int STAMINA_FLAG_CREATIVE_EXEMPT = 1 << 2;
+	public static final int STAMINA_FLAG_EXERTION_HEAVY = 1 << 3;
+
+	public record PlayerStaminaSync(
+		int legStaminaQ,
+		int armStaminaQ,
+		int jumpFatigueQ,
+		int flags,
+		int jumpCooldownMs,
+		int rollCooldownMs,
+		int landingSlowMs,
+		int landingSlowMultQ,
+		int totalWeightKgQ
 	) implements ServerMessage {
 	}
 

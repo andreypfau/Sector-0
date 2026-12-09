@@ -1115,6 +1115,18 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
             w.write_bool(m.penetrated_armor);
             w.write_bool(m.target_downed);
         }
+        ServerMessage::PlayerStaminaSync(m) => {
+            w.write_u8(0x38);
+            w.write_u8(m.leg_stamina_q);
+            w.write_u8(m.arm_stamina_q);
+            w.write_u8(m.jump_fatigue_q);
+            w.write_u8(m.flags);
+            w.write_u16(m.jump_cooldown_ms);
+            w.write_u16(m.roll_cooldown_ms);
+            w.write_u16(m.landing_slow_ms);
+            w.write_u8(m.landing_slow_mult_q);
+            w.write_u16(m.total_weight_kg_q);
+        }
         ServerMessage::PlayerBodyAnimSync(m) => {
             w.write_u8(0x39);
             w.write_u32(m.entity_id);
@@ -1523,6 +1535,17 @@ pub fn decode_server(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
             body_zone: r.read_u8()?,
             penetrated_armor: r.read_bool("penetrated_armor")?,
             target_downed: r.read_bool("target_downed")?,
+        }),
+        0x38 => ServerMessage::PlayerStaminaSync(PlayerStaminaSyncMsg {
+            leg_stamina_q: r.read_u8()?,
+            arm_stamina_q: r.read_u8()?,
+            jump_fatigue_q: r.read_u8()?,
+            flags: r.read_u8()?,
+            jump_cooldown_ms: r.read_u16()?,
+            roll_cooldown_ms: r.read_u16()?,
+            landing_slow_ms: r.read_u16()?,
+            landing_slow_mult_q: r.read_u8()?,
+            total_weight_kg_q: r.read_u16()?,
         }),
         0x39 => ServerMessage::PlayerBodyAnimSync(PlayerBodyAnimSyncMsg {
             entity_id: r.read_u32()?,

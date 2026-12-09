@@ -3763,19 +3763,40 @@ fn roundtrips_all_firearms_and_stance_messages_0x30_to_0x37_with_golden_hex() {
 
 #[test]
 fn rejects_malformed_firearms_and_stance_frames_0x30_to_0x37() {
-    // Unknown discriminants beyond defined ranges (and reserved Block 3/4 slots 0x38, 0x3A) remain rejected.
+    // Unknown discriminants beyond defined ranges (and reserved Block 4 slot 0x3A) remain rejected.
     assert_eq!(
         decode_client(&[0x00, 0x02, 0x37]),
         Err(ProtocolError::UnknownDiscriminant(0x37))
     );
     assert_eq!(
-        decode_server(&[0x00, 0x02, 0x38]),
-        Err(ProtocolError::UnknownDiscriminant(0x38))
-    );
-    assert_eq!(
         decode_server(&[0x00, 0x02, 0x3A]),
         Err(ProtocolError::UnknownDiscriminant(0x3A))
     );
+
+    // Cross-language golden hex vector for Block 3 packet 0x38 PlayerStaminaSyncMsg
+    let golden_stamina = ServerMessage::PlayerStaminaSync(PlayerStaminaSyncMsg {
+        leg_stamina_q: 192,
+        arm_stamina_q: 128,
+        jump_fatigue_q: 85,
+        flags: STAMINA_FLAG_LEG_EXHAUSTED | STAMINA_FLAG_EXERTION_HEAVY,
+        jump_cooldown_ms: 380,
+        roll_cooldown_ms: 1150,
+        landing_slow_ms: 240,
+        landing_slow_mult_q: 184,
+        total_weight_kg_q: 1850,
+    });
+    let golden_stamina_bytes = encode_server(&golden_stamina).unwrap();
+    assert_eq!(
+        to_lower_hex(&golden_stamina_bytes),
+        "000238c0805509017c047e00f0b8073a"
+    );
+    assert_eq!(
+        decode_server(&golden_stamina_bytes).unwrap(),
+        golden_stamina
+    );
+    for trunc in 0..golden_stamina_bytes.len() {
+        assert!(decode_server(&golden_stamina_bytes[..trunc]).is_err());
+    }
 
     // Cross-language golden hex vectors for Block 2 packets 0x36 / 0x39 / 0x3B (mirrored byte-for-byte in Sector0CodecTest.java)
     let golden_move = ClientMessage::PlayerMovementEvent(PlayerMovementEventMsg {

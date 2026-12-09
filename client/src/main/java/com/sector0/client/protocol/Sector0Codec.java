@@ -58,6 +58,7 @@ import com.sector0.client.protocol.Sector0Messages.PeerUavVisualEntry;
 import com.sector0.client.protocol.Sector0Messages.PeerUavVisualSync;
 import com.sector0.client.protocol.Sector0Messages.PlayerBodyAnimSync;
 import com.sector0.client.protocol.Sector0Messages.PlayerCombatFlinch;
+import com.sector0.client.protocol.Sector0Messages.PlayerStaminaSync;
 import com.sector0.client.protocol.Sector0Messages.PlayerMovementEvent;
 import com.sector0.client.protocol.Sector0Messages.PlayerStanceRequest;
 import com.sector0.client.protocol.Sector0Messages.PlayerStanceSync;
@@ -1057,6 +1058,18 @@ public final class Sector0Codec {
 				w.writeBool(m.penetratedArmor());
 				w.writeBool(m.targetDowned());
 			}
+			case PlayerStaminaSync m -> {
+				w.writeU8(0x38);
+				w.writeU8Checked("leg_stamina_q", m.legStaminaQ());
+				w.writeU8Checked("arm_stamina_q", m.armStaminaQ());
+				w.writeU8Checked("jump_fatigue_q", m.jumpFatigueQ());
+				w.writeU8Checked("flags", m.flags());
+				w.writeU16Checked("jump_cooldown_ms", m.jumpCooldownMs());
+				w.writeU16Checked("roll_cooldown_ms", m.rollCooldownMs());
+				w.writeU16Checked("landing_slow_ms", m.landingSlowMs());
+				w.writeU8Checked("landing_slow_mult_q", m.landingSlowMultQ());
+				w.writeU16Checked("total_weight_kg_q", m.totalWeightKgQ());
+			}
 			case PlayerBodyAnimSync m -> {
 				w.writeU8(0x39);
 				w.writeU32(m.entityId());
@@ -1386,6 +1399,17 @@ public final class Sector0Codec {
 				r.readU8(),
 				r.readBool("penetrated_armor"),
 				r.readBool("target_downed")
+			);
+			case 0x38 -> new PlayerStaminaSync(
+				r.readU8(),
+				r.readU8(),
+				r.readU8(),
+				r.readU8(),
+				r.readU16(),
+				r.readU16(),
+				r.readU16(),
+				r.readU8(),
+				r.readU16()
 			);
 			case 0x39 -> new PlayerBodyAnimSync(
 				r.readU32(),

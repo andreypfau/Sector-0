@@ -8,6 +8,7 @@ pub mod magazine;
 pub mod obstruction;
 pub mod recoil;
 pub mod spec;
+pub mod stamina;
 pub mod stance;
 
 pub use ballistics::{
@@ -34,6 +35,17 @@ pub use spec::{
     AmmoBoxDef, AmmoDef, AttachSlotKind, AttachmentDef, DefaultAttachments, FireMode,
     MaterialBallisticsDef, SlotInterfaces, TacticalMode, WeaponCatalog, WeaponDef, WeaponError,
     WeaponWearState,
+};
+pub use stamina::{
+    ADS_ARM_DRAIN_MAX_PER_S, ADS_ARM_DRAIN_MIN_PER_S, ARM_EXHAUST_CLEAR, ARM_EXHAUST_ENTER,
+    ARM_REGEN_PER_S, ENCUMBRANCE_COMBAT_KG, ENCUMBRANCE_HEAVY_KG, ENCUMBRANCE_LIGHT_KG,
+    EncumbranceProfile, HOLD_BREATH_ARM_DRAIN_PER_S, HOLD_BREATH_MIN_ARM_STAMINA,
+    JUMP_BASE_LEG_COST, JUMP_FATIGUE_DECAY_PER_S, JUMP_FATIGUE_MAX, JUMP_MIN_LEG_STAMINA,
+    JumpProfile, LEG_EXHAUST_CLEAR, LEG_EXHAUST_ENTER, LEG_REGEN_CROUCH_PRONE_PER_S,
+    LEG_REGEN_IDLE_PER_S, LEG_REGEN_WALK_PER_S, MELEE_BASH_ARM_COST, PlayerStaminaState,
+    ROLL_COOLDOWN_S, ROLL_LEG_COST, SPRINT_LEG_DRAIN_PER_S, STAMINA_MAX, StaminaStepInput,
+    TAC_SPRINT_LEG_DRAIN_PER_S, TAC_SPRINT_MIN_LEG_KEEP, TAC_SPRINT_MIN_LEG_START,
+    compute_encumbrance_profile,
 };
 pub use stance::{
     PRONE_BASE_CRAWL_SPEED_MPS, PRONE_CRAWL_STOP_READY_S, PRONE_DROP_DURATION_S,

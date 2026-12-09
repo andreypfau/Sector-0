@@ -509,6 +509,7 @@ pub enum ServerMessage {
     PlayerStanceSync(PlayerStanceSyncMsg),
     PlayerWeaponVisualSync(PlayerWeaponVisualSyncMsg),
     WeaponHitFeedback(WeaponHitFeedbackMsg),
+    PlayerStaminaSync(PlayerStaminaSyncMsg),
     PlayerBodyAnimSync(PlayerBodyAnimSyncMsg),
     PlayerCombatFlinch(PlayerCombatFlinchMsg),
 }
@@ -1802,6 +1803,26 @@ pub const BODY_ACTION_MELEE_BASH: u8 = 8;
 pub const BODY_ACTION_FIRE_MODE: u8 = 9;
 pub const BODY_ACTION_TAC_TOGGLE: u8 = 10;
 pub const MAX_BODY_ACTION_KIND: u8 = BODY_ACTION_TAC_TOGGLE;
+
+pub const STAMINA_FLAG_LEG_EXHAUSTED: u8 = 1 << 0;
+pub const STAMINA_FLAG_ARM_EXHAUSTED: u8 = 1 << 1;
+pub const STAMINA_FLAG_CREATIVE_EXEMPT: u8 = 1 << 2;
+pub const STAMINA_FLAG_EXERTION_HEAVY: u8 = 1 << 3;
+
+/// Owner-only server-authoritative diegetic dual-stamina & jump-fatigue sync (`0x38`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlayerStaminaSyncMsg {
+    pub leg_stamina_q: u8,
+    pub arm_stamina_q: u8,
+    pub jump_fatigue_q: u8,
+    pub flags: u8,
+    pub jump_cooldown_ms: u16,
+    pub roll_cooldown_ms: u16,
+    pub landing_slow_ms: u16,
+    pub landing_slow_mult_q: u8,
+    /// Total carried equipment weight in centi-kilograms (`0.01 kg`, e.g. `1850 = 18.50 kg`).
+    pub total_weight_kg_q: u16,
+}
 
 /// Server-authoritative 3P articulated body & action sync broadcast (`0x39`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
