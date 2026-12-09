@@ -749,6 +749,205 @@ final class ArticulatedPlayerPoseTest {
 		}
 	}
 
+	@Test
+	void thirdPersonRifleHandsReachAndClearBodyAcrossAllStances() {
+		float invU = 1.32f / 32.0f; // matches WeaponWorldRenderer.WEAPON_3P_SCALE / 32
+		Vector3f gripLocal = new Vector3f(0.0f, -2.0f * invU, 0.40f * invU);
+		Vector3f supportLocal = new Vector3f(0.0f, 0.35f * invU, -9.4f * invU);
+		float[] spineZUnits = {9.0f, 6.0f, 2.5f, -1.5f, -5.5f, -9.0f};
+		float[] spineYUnits = {0.8f, -0.6f};
+
+		record StanceCase(String name, PoseInput in, boolean twoHanded) {}
+		List<StanceCase> cases = new ArrayList<>();
+		cases.add(new StanceCase("standing_ads", new PoseInput(
+			0f, 0f, 0f, 0f, 1.0f, true, true, false, true,
+			false, false, false, false, false, false, false, false, false, 0,
+			0, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f
+		), true));
+		cases.add(new StanceCase("standing_hipfire", new PoseInput(
+			0f, 0f, 0f, 0f, 1.0f, true, true, false, false,
+			false, false, false, false, false, false, false, false, false, 0,
+			0, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f
+		), true));
+		cases.add(new StanceCase("standing_sprint", new PoseInput(
+			1.2f, 1.0f, 0f, 0f, 1.0f, true, true, false, false,
+			true, false, false, false, false, false, false, false, false, 0,
+			0, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f
+		), true));
+		cases.add(new StanceCase("standing_reload", new PoseInput(
+			0f, 0f, 0f, 0f, 1.0f, true, true, false, false,
+			false, false, false, false, false, false, false, false, false, 0,
+			Sector0Messages.BODY_ACTION_RELOAD_TAC, 0.45f, 0f, 0f, 0f, 0f, 0f, 0f, 0f
+		), false));
+		cases.add(new StanceCase("prone_idle", new PoseInput(
+			0f, 0f, 0f, 0f, 1.0f, true, true, false, false,
+			false, false, false, true, false, false, false, false, false, 0,
+			0, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f
+		), true));
+		cases.add(new StanceCase("prone_ads", new PoseInput(
+			0f, 0f, 0f, 0f, 1.0f, true, true, false, true,
+			false, false, false, true, false, false, false, false, false, 0,
+			0, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f
+		), true));
+		for (int i = 0; i < 6; i++) {
+			float t = i * 0.22f;
+			cases.add(new StanceCase("prone_crawl_" + i, new PoseInput(
+				i * 1.1f, 0.85f, 0f, 0f, 1.0f, true, true, false, false,
+				false, false, false, true, true, false, false, false, false, 0,
+				0, 0f, 0f, 0f, 0f, t, 0f, 0f, 0f
+			), true));
+		}
+
+		float shoulderX = (4.0f + 4.0f * 0.5f) / 16.0f;
+		float torsoH = 12.0f / 16.0f;
+		List<String> violations = new ArrayList<>();
+		for (StanceCase c : cases) {
+			Pose11 pose = ArticulatedPlayerPose.solve(c.in());
+			ArticulatedSkeleton11 skel = ArticulatedPlayerRenderer.computeSkeletonMatrices(pose, false);
+			Vector3f rShoulder = skel.torsoM().transformPosition(shoulderX, torsoH - 2.0f / 16.0f, 0.0f, new Vector3f());
+			Vector3f lShoulder = skel.torsoM().transformPosition(-shoulderX, torsoH - 2.0f / 16.0f, 0.0f, new Vector3f());
+			Vector3f headOrigin = skel.headM().transformPosition(0.0f, 0.28f, 0.0f, new Vector3f());
+
+			var placement = com.sector0.client.weapon.WeaponWorldRenderer.solveThirdPersonRiflePlacement(
+				rShoulder, headOrigin, c.in(), gripLocal, 0.0f, false, skel.torsoM()
+			);
+			Vector3f rightTarget = placement.weaponRot().transform(new Vector3f(gripLocal)).add(placement.weaponOrigin());
+			Vector3f leftTargetRaw = placement.weaponRot().transform(new Vector3f(supportLocal)).add(placement.weaponOrigin());
+			Vector3f leftTarget = com.sector0.client.weapon.WeaponWorldRenderer.clampSupportWristToReach(
+				lShoulder, rightTarget, new Vector3f(leftTargetRaw)
+			);
+			ArticulatedSkeleton11 ikSkel = ArticulatedPlayerRenderer.applyThirdPersonWeaponArmIk(
+				skel, false, rightTarget, leftTarget, c.twoHanded() ? 1.0f : 0.0f, false,
+				placement.rightElbowPole(), placement.leftElbowPole()
+			);
+
+			// 1) Hands MUST physically touch weapon targets (ZERO floating left hand!)
+			float rErr = ikSkel.rightHandTipPos().distance(rightTarget);
+			if (rErr >= 0.015f) {
+				violations.add(c.name() + ": 3P right hand missed pistol grip by " + rErr + " m");
+			}
+			if (c.twoHanded()) {
+				float lErr = ikSkel.leftHandTipPos().distance(leftTarget);
+				if (lErr >= 0.015f) {
+					violations.add(c.name() + ": 3P left hand floating off handguard by " + lErr + " m");
+				}
+				float slideFrac = leftTargetRaw.distance(leftTarget) / Math.max(1e-4f, leftTargetRaw.distance(rightTarget));
+				if (slideFrac >= 0.45f) {
+					violations.add(c.name() + ": 3P left hand slid too far back toward grip, frac=" + slideFrac);
+				}
+			}
+
+			// 2) Rifle spine (buttpad +9u through handguard -9u) MUST NOT clip inside torso or head boxes!
+			Matrix4f invTorso = new Matrix4f(skel.torsoM()).invert();
+			Matrix4f invHead = new Matrix4f(skel.headM()).invert();
+			for (float zu : spineZUnits) {
+				for (float yu : spineYUnits) {
+					Vector3f worldPt = placement.weaponRot()
+						.transform(new Vector3f(0.0f, yu * invU, zu * invU))
+						.add(placement.weaponOrigin());
+					Vector3f tLocal = invTorso.transformPosition(new Vector3f(worldPt));
+					boolean insideTorso = Math.abs(tLocal.x) < 0.225f
+						&& tLocal.y > 0.025f && tLocal.y < 0.725f
+						&& Math.abs(tLocal.z) < 0.105f;
+					if (insideTorso) {
+						violations.add(c.name() + ": rifle (z=" + zu + "u,y=" + yu + "u) clips TORSO at " + tLocal);
+					}
+
+					Vector3f hLocal = invHead.transformPosition(new Vector3f(worldPt));
+					boolean insideHead = Math.abs(hLocal.x) < 0.225f
+						&& hLocal.y > 0.025f && hLocal.y < 0.475f
+						&& Math.abs(hLocal.z) < 0.225f;
+					if (insideHead) {
+						violations.add(c.name() + ": rifle (z=" + zu + "u,y=" + yu + "u) clips HEAD at " + hLocal);
+					}
+				}
+			}
+		}
+		assertTrue(violations.isEmpty(), "3P rifle grip/clearance violations:\n" + String.join("\n", violations));
+	}
+
+	@Test
+	void thirdPersonReloadEndSupportIkBlendSmoothlyGlidesWithoutTeleport() {
+		PoseInput in = new PoseInput(
+			0f, 0f, 0f, 0f, 1.0f, true, true, false, false,
+			false, false, false, false, false, false, false, false, false, 0,
+			Sector0Messages.BODY_ACTION_RELOAD_TAC, 0.85f, 0f, 0f, 0f, 0f, 0f, 0f, 0f
+		);
+		ArticulatedSkeleton11 skel = ArticulatedPlayerRenderer.computeSkeletonMatrices(ArticulatedPlayerPose.solve(in), false);
+		Vector3f rTarget = new Vector3f(0.18f, 1.24f, -0.34f);
+		Vector3f lTarget = new Vector3f(0.06f, 1.28f, -0.64f);
+		Vector3f rPole = new Vector3f(0.58f, -0.78f, 0.24f);
+		Vector3f lPole = new Vector3f(-0.42f, -0.88f, 0.18f);
+
+		Vector3f prevWrist = null;
+		float prevDist = Float.POSITIVE_INFINITY;
+		for (int i = 0; i <= 4; i++) {
+			float b = i * 0.25f;
+			ArticulatedSkeleton11 blended = ArticulatedPlayerRenderer.applyThirdPersonWeaponArmIk(
+				skel, false, rTarget, lTarget, b, false, rPole, lPole
+			);
+			Vector3f w = blended.leftHandTipPos();
+			float dist = w.distance(lTarget);
+			assertTrue(dist <= prevDist + 0.02f, "Left hand must converge monotonically at blend=" + b + ", dist=" + dist);
+			if (prevWrist != null) {
+				assertTrue(prevWrist.distance(w) < 0.22f, "Reload-end blend step must stay smooth without snap");
+			}
+			prevWrist = new Vector3f(w);
+			prevDist = dist;
+		}
+		assertTrue(prevDist < 0.015f, "At blend=1.0 left hand must weld directly onto handguard target, dist=" + prevDist);
+	}
+
+	@Test
+	void fullBodyProneCrawlAnimatesPelvisTorsoHeadBothArmsAndFlatLegs() {
+		for (boolean armed : new boolean[] {false, true}) {
+			float minPX = Float.POSITIVE_INFINITY, maxPX = Float.NEGATIVE_INFINITY;
+			float minPRZ = Float.POSITIVE_INFINITY, maxPRZ = Float.NEGATIVE_INFINITY;
+			float minTorY = Float.POSITIVE_INFINITY, maxTorY = Float.NEGATIVE_INFINITY;
+			float minTorZ = Float.POSITIVE_INFINITY, maxTorZ = Float.NEGATIVE_INFINITY;
+			float minHeadY = Float.POSITIVE_INFINITY, maxHeadY = Float.NEGATIVE_INFINITY;
+			float minRArm = Float.POSITIVE_INFINITY, maxRArm = Float.NEGATIVE_INFINITY;
+			float minLArm = Float.POSITIVE_INFINITY, maxLArm = Float.NEGATIVE_INFINITY;
+			for (int i = 0; i < 16; i++) {
+				PoseInput in = new PoseInput(
+					i * 0.5f, 0.9f, 0f, 0f, 1.0f, armed, armed, false, false,
+					false, false, false, true, true, false, false, false, false, 0,
+					0, 0f, 0f, 0f, 0f, i * 0.09f, 0f, 0f, 0f
+				);
+				Pose11 p = ArticulatedPlayerPose.solve(in);
+				assertPoseAnatomicallyValid(p);
+				minPX = Math.min(minPX, p.pelvis().posX());
+				maxPX = Math.max(maxPX, p.pelvis().posX());
+				minPRZ = Math.min(minPRZ, p.pelvis().rotZDeg());
+				maxPRZ = Math.max(maxPRZ, p.pelvis().rotZDeg());
+				minTorY = Math.min(minTorY, p.torso().rotYDeg());
+				maxTorY = Math.max(maxTorY, p.torso().rotYDeg());
+				minTorZ = Math.min(minTorZ, p.torso().rotZDeg());
+				maxTorZ = Math.max(maxTorZ, p.torso().rotZDeg());
+				minHeadY = Math.min(minHeadY, p.head().rotYDeg());
+				maxHeadY = Math.max(maxHeadY, p.head().rotYDeg());
+				minRArm = Math.min(minRArm, p.rightArmUpper().rotXDeg());
+				maxRArm = Math.max(maxRArm, p.rightArmUpper().rotXDeg());
+				minLArm = Math.min(minLArm, p.leftArmUpper().rotXDeg());
+				maxLArm = Math.max(maxLArm, p.leftArmUpper().rotXDeg());
+
+				ArticulatedSkeleton11 skel = ArticulatedPlayerRenderer.computeSkeletonMatrices(p, false);
+				float rFootY = skel.rLegLM().transformPosition(0f, -0.375f, 0f, new Vector3f()).y;
+				float lFootY = skel.lLegLM().transformPosition(0f, -0.375f, 0f, new Vector3f()).y;
+				assertTrue(rFootY >= 0.005f && rFootY <= 0.34f, "Prone crawl right foot must stay flat near ground, y=" + rFootY);
+				assertTrue(lFootY >= 0.005f && lFootY <= 0.34f, "Prone crawl left foot must stay flat near ground, y=" + lFootY);
+			}
+			String tag = armed ? "armed" : "unarmed";
+			assertTrue(maxPX - minPX >= 0.045f, tag + " crawl must shift pelvis laterally, range=" + (maxPX - minPX));
+			assertTrue(maxPRZ - minPRZ >= 13.0f, tag + " crawl must roll hips, range=" + (maxPRZ - minPRZ));
+			assertTrue(maxTorY - minTorY >= 20.0f, tag + " crawl must twist torso, range=" + (maxTorY - minTorY));
+			assertTrue(maxTorZ - minTorZ >= 8.0f, tag + " crawl must counter-roll shoulders, range=" + (maxTorZ - minTorZ));
+			assertTrue(maxHeadY - minHeadY >= 8.0f, tag + " crawl must counter-stabilize head, range=" + (maxHeadY - minHeadY));
+			assertTrue(maxRArm - minRArm >= 30.0f, tag + " crawl must drive right arm, range=" + (maxRArm - minRArm));
+			assertTrue(maxLArm - minLArm >= 30.0f, tag + " crawl must drive left arm, range=" + (maxLArm - minLArm));
+		}
+	}
+
 	private static void assertPoseAnatomicallyValid(Pose11 p) {
 		assertFinite(p.pelvis());
 		assertFinite(p.torso());

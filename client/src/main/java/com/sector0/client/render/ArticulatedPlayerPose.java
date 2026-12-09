@@ -570,11 +570,13 @@ public final class ArticulatedPlayerPose {
 			float cCos = (float) Math.cos(crawlPhase) * crawlAmp;
 			float shuffle = (float) Math.sin(t * 7.0f) * Math.clamp(safe(in.proneTurnShuffle01()), 0.0f, 1.0f);
 
-			// Mid-transition kneeling/elbows drop (proneT in 0.05..0.90) + flush ground contact (pelvis Y = 0.175 m so boots/shins NEVER sink into grass!)
+			// Mid-transition kneeling/elbows drop (proneT in 0.05..0.90) + flush ground contact (pelvis Y = 0.175 m)
+			// + full-body commando crawl wave across pelvis, spine, shoulders, head, arms, AND legs!
 			float kneelPeak = (float) Math.sin(proneT * Math.PI);
-			float pY = -0.575f * proneT - 0.03f * kneelPeak;
-			float pRX = 87.5f * proneT;
-			float pRZ = cSin * 3.5f;
+			float pX = cSin * (in.holdingFirearm() ? 0.028f : 0.036f);
+			float pY = -0.562f * proneT - 0.03f * kneelPeak + Math.abs(cSin) * 0.020f;
+			float pRX = 87.2f * proneT + cCos * (in.holdingFirearm() ? 1.4f : 2.0f);
+			float pRZ = cSin * (in.holdingFirearm() ? 8.2f : 9.8f);
 
 			// Arms held clear of ground block: realistic military prone shooting (elbows planted low & forward) or low-crawl!
 			float kick = Math.clamp(safe(in.fireKick01()), 0.0f, 1.0f);
@@ -637,19 +639,21 @@ public final class ArticulatedPlayerPose {
 				rUY = -16.0f;
 				lUY = 18.0f;
 			} else if (in.holdingFirearm()) {
-				rAU = -126.0f + cSin * 10.0f;
-				lAU = -134.0f + cSin * 9.0f;
-				rElb = 80.0f + cCos * 8.0f;
-				lElb = 64.0f - cCos * 7.0f;
-				rUY = -16.0f;
-				lUY = 20.0f;
+				// Active armed commando low-crawl: alternating shoulder-elbow pull synced with opposite frog-leg push!
+				rAU = -124.0f - cSin * 20.0f;
+				lAU = -132.0f + cSin * 22.0f;
+				rElb = 78.0f + Math.max(0.0f, cCos) * 20.0f;
+				lElb = 64.0f + Math.max(0.0f, -cCos) * 24.0f;
+				rUY = -14.0f - cSin * 10.0f;
+				lUY = 18.0f - cSin * 12.0f;
 			} else {
-				rAU = -118.0f - cSin * 26.0f;
-				lAU = -118.0f + cSin * 26.0f;
-				rElb = 78.0f + Math.max(0.0f, cCos) * 28.0f;
-				lElb = 78.0f + Math.max(0.0f, -cCos) * 28.0f;
-				rUY = 6.0f;
-				lUY = -6.0f;
+				// Active unarmed commando low-crawl: full alternating arm reach & elbow pull across grass!
+				rAU = -118.0f - cSin * 32.0f;
+				lAU = -118.0f + cSin * 32.0f;
+				rElb = 76.0f + Math.max(0.0f, cCos) * 34.0f;
+				lElb = 76.0f + Math.max(0.0f, -cCos) * 34.0f;
+				rUY = 8.0f - cSin * 14.0f;
+				lUY = -8.0f - cSin * 14.0f;
 				int proneAct = in.actionKind();
 				if (proneAct == Sector0Messages.BODY_ACTION_PUNCH_AIR_R
 					|| proneAct == Sector0Messages.BODY_ACTION_PUNCH_AIR_L
@@ -680,30 +684,34 @@ public final class ArticulatedPlayerPose {
 			float lCrawlKnee = pushL * 64.0f + Math.max(0.0f, -shuffle) * 18.0f;
 			float rLegHip = -4.0f - pushR * 36.0f - kneeTuck * 32.0f;
 			float lLegHip = -4.0f - pushL * 36.0f - kneeTuck * 32.0f;
-			float rLegRotY = 82.0f;
-			float lLegRotY = -82.0f;
+			float rLegRotY = 89.0f;
+			float lLegRotY = -89.0f;
 			float rLegSplay = 1.5f;
 			float lLegSplay = -1.5f;
 
-			// Authentic prone torso & head posture: torso flat on elbows, ADS clearly welds cheek to stock behind optic!
+			// Authentic prone torso & head posture (in prone pelvis space: rotZ = horizontal snake yaw, rotY = shoulder roll!):
+			// Negative rotZ blades right shoulder back & advances left shoulder forward for clean handguard reach!
 			float proneTorRX = (in.holdingFirearm() && !in.crawling())
 				? ((in.adsActive() ? -6.5f : -3.5f) * proneT + kneelPeak * 14.0f - kick * 2.0f)
-				: (-2.5f * proneT + kneelPeak * 14.0f - kick * 2.0f);
+				: (-2.5f * proneT + Math.abs(cSin) * 3.2f + kneelPeak * 14.0f - kick * 2.0f);
 			float proneTorYaw = (in.holdingFirearm() && !in.crawling())
-				? (in.adsActive() ? 15.0f : 10.0f)
-				: (cSin * 5.0f);
+				? (in.adsActive() ? 10.0f : 7.0f)
+				: (in.holdingFirearm() ? (cSin * 12.0f) : (cSin * 14.0f));
+			float proneTorRoll = (in.holdingFirearm() && !in.crawling())
+				? (in.adsActive() ? -18.0f : -14.0f)
+				: (in.holdingFirearm() ? (-13.0f - cSin * 9.5f) : (-cSin * 12.0f));
 			float proneHeadRoll = (in.holdingFirearm() && !in.crawling())
-				? (in.adsActive() ? -11.5f : -3.5f)
-				: (-headYaw * 0.25f);
+				? (in.adsActive() ? 10.0f : 8.0f)
+				: (-headYaw * 0.22f - cSin * 6.5f);
 			float proneHeadYaw = (in.holdingFirearm() && !in.crawling())
-				? (headYaw * 0.62f - (in.adsActive() ? 12.0f : 8.0f))
-				: (headYaw * 0.65f);
+				? (headYaw * 0.62f - (in.adsActive() ? 8.0f : 5.0f))
+				: (headYaw * 0.65f - (in.holdingFirearm() ? (cSin * 9.0f) : (cSin * 11.0f)));
 			float proneHeadPitch = (in.holdingFirearm() && !in.crawling() && in.adsActive())
 				? (-58.0f * proneT + Math.clamp(headPitch, -20.0f, 18.0f))
-				: (-64.0f * proneT + Math.clamp(headPitch, -24.0f, 24.0f));
+				: (-64.0f * proneT + cCos * 3.2f + Math.clamp(headPitch, -24.0f, 24.0f));
 			return new Pose11(
-				new BonePose(0.0f, pY, 0.0f, pRX, 0.0f, pRZ),
-				BonePose.rot(proneTorRX, proneTorYaw, cSin * 2.2f),
+				new BonePose(pX, pY, 0.0f, pRX, 0.0f, pRZ),
+				BonePose.rot(proneTorRX, proneTorYaw, proneTorRoll),
 				BonePose.rot(proneHeadPitch, proneHeadYaw, proneHeadRoll),
 				BonePose.rot(rAU, rUY, rUZ),
 				BonePose.flex(rElb + kneelPeak * 14.0f),
@@ -830,14 +838,14 @@ public final class ArticulatedPlayerPose {
 		if (in.holdingFirearm()) {
 			float kick = Math.clamp(safe(in.fireKick01()), 0.0f, 1.0f);
 			if (in.adsActive() && !in.sprinting() && !in.tacSprinting()) {
-				// Authentic ~24 deg bladed rifleman ADS stance with clear cheek-weld head tilt (-10.5 deg)
-				// and forward torso lean into recoil (matches real soldier ADS photos).
+				// Authentic ~28 deg bladed rifleman ADS stance: pulls right shoulder back for flush buttstock pocket
+				// and brings left shoulder forward so left hand reaches handguard cleanly without stretching/floating!
 				torRX += 5.0f;
-				torRY += 24.0f;
-				headRY += -22.0f;
+				torRY += 28.0f;
+				headRY += -26.0f;
 				headRZ += -10.5f;
 				rArmUX = -28.0f + headPitch * 0.72f - kick * 6.5f;
-				rArmUY = -24.0f;
+				rArmUY = -38.0f;
 				rArmUZ = -2.0f;
 				rElbow = 92.0f + kick * 8.0f;
 				lArmUX = -72.0f + headPitch * 0.72f - kick * 5.0f;
@@ -845,12 +853,12 @@ public final class ArticulatedPlayerPose {
 				lArmUZ = 2.0f;
 				lElbow = 24.0f;
 			} else if (in.sprinting() || in.tacSprinting()) {
-				// Always low-ready athletic carry across chest — BOTH arms sway IN PHASE so boreDir NEVER seesaws!
+				// Always low-ready athletic carry across chest — bladed torso keeps left hand firmly on handguard!
 				float sway = sinW * 5.0f;
-				torRY += 10.0f;
-				headRY += -8.0f;
+				torRY += 16.0f;
+				headRY += -14.0f;
 				rArmUX = -18.0f + sway;
-				rArmUY = -26.0f;
+				rArmUY = -34.0f;
 				rArmUZ = 2.0f;
 				rElbow = 78.0f;
 				lArmUX = -46.0f + sway;
@@ -858,9 +866,10 @@ public final class ArticulatedPlayerPose {
 				lArmUZ = -2.0f;
 				lElbow = 52.0f;
 			} else {
-				// Ready hipfire stance (right elbow tucked, left arm forward supporting handguard)
-				torRY += 12.0f;
-				headRY += -10.0f;
+				// Bladed combat-ready hipfire stance (+22 deg torso): seats buttstock cleanly on front of right shoulder
+				// while advancing left shoulder forward so left hand ALWAYS grips the handguard solidly!
+				torRY += 22.0f;
+				headRY += -20.0f;
 				rArmUX = -20.0f + headPitch * 0.55f - kick * 8.0f;
 				rArmUY = -22.0f;
 				rArmUZ = -2.0f;

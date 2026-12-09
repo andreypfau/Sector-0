@@ -113,6 +113,14 @@ public final class ArticulatedPlayerRenderer {
 			return lArmLM.transformPosition(0.0f, -SEG_H_M + 0.045f, 0.0f, new Vector3f());
 		}
 
+		public Vector3f rightHandTipPos() {
+			return rArmLM.transformPosition(0.0f, -SEG_H_M, 0.0f, new Vector3f());
+		}
+
+		public Vector3f leftHandTipPos() {
+			return lArmLM.transformPosition(0.0f, -SEG_H_M, 0.0f, new Vector3f());
+		}
+
 		public Vector3f torsoUpDir() {
 			return torsoM.transformDirection(0.0f, 1.0f, 0.0f, new Vector3f()).normalize();
 		}
@@ -207,6 +215,26 @@ public final class ArticulatedPlayerRenderer {
 		Vector3f rightElbowPole,
 		Vector3f leftElbowPole
 	) {
+		return applyThirdPersonWeaponArmIk(
+			skel, slim, rightWristTarget, leftWristTarget,
+			twoHanded ? 1.0f : 0.0f, leftHandWeapon, rightElbowPole, leftElbowPole
+		);
+	}
+
+	/**
+	 * Overload supporting smooth {@code supportIkBlend01} ([0..1]) so the 3P support hand glides seamlessly
+	 * from FK reload/pouch back onto the handguard IK target without a 1-frame teleport at reload end!
+	 */
+	public static ArticulatedSkeleton11 applyThirdPersonWeaponArmIk(
+		ArticulatedSkeleton11 skel,
+		boolean slim,
+		Vector3f rightWristTarget,
+		Vector3f leftWristTarget,
+		float supportIkBlend01,
+		boolean leftHandWeapon,
+		Vector3f rightElbowPole,
+		Vector3f leftElbowPole
+	) {
 		if (skel == null) {
 			return null;
 		}
@@ -217,22 +245,31 @@ public final class ArticulatedPlayerRenderer {
 		Matrix4f lArmUM = skel.lArmUM();
 		Matrix4f lArmLM = skel.lArmLM();
 
-		boolean solveRight = (!leftHandWeapon || twoHanded) && rightWristTarget != null && rightWristTarget.isFinite();
-		boolean solveLeft = (leftHandWeapon || twoHanded) && leftWristTarget != null && leftWristTarget.isFinite();
+		float supBlend = Math.clamp(Float.isFinite(supportIkBlend01) ? supportIkBlend01 : 0.0f, 0.0f, 1.0f);
+		float rBlend = leftHandWeapon ? supBlend : 1.0f;
+		float lBlend = leftHandWeapon ? 1.0f : supBlend;
+		boolean solveRight = rBlend > 1e-3f && rightWristTarget != null && rightWristTarget.isFinite();
+		boolean solveLeft = lBlend > 1e-3f && leftWristTarget != null && leftWristTarget.isFinite();
 
 		if (solveRight) {
+			Vector3f rTarget = rBlend >= 0.999f
+				? rightWristTarget
+				: skel.rightHandTipPos().lerp(rightWristTarget, rBlend);
 			Vector3f rShoulder = skel.torsoM().transformPosition(shoulderX, TORSO_H_M - 2.0f * PX, 0.0f, new Vector3f());
-			float rDist = rShoulder.distance(rightWristTarget);
+			float rDist = rShoulder.distance(rTarget);
 			float rSeg = Math.max(SEG_H_M, Math.min(SEG_H_M * 1.18f, rDist * 0.525f));
-			var rIk = FirstPersonArmRenderer.solveTwoBoneArmIk(rShoulder, rightWristTarget, rightElbowPole, rSeg, rSeg);
+			var rIk = FirstPersonArmRenderer.solveTwoBoneArmIk(rShoulder, rTarget, rightElbowPole, rSeg, rSeg);
 			rArmUM = buildLimbSegmentMatrix(rShoulder, rIk.elbow(), rightElbowPole);
 			rArmLM = buildLimbSegmentMatrix(rIk.elbow(), rIk.wrist(), rightElbowPole);
 		}
 		if (solveLeft) {
+			Vector3f lTarget = lBlend >= 0.999f
+				? leftWristTarget
+				: skel.leftHandTipPos().lerp(leftWristTarget, lBlend);
 			Vector3f lShoulder = skel.torsoM().transformPosition(-shoulderX, TORSO_H_M - 2.0f * PX, 0.0f, new Vector3f());
-			float lDist = lShoulder.distance(leftWristTarget);
+			float lDist = lShoulder.distance(lTarget);
 			float lSeg = Math.max(SEG_H_M, Math.min(SEG_H_M * 1.18f, lDist * 0.525f));
-			var lIk = FirstPersonArmRenderer.solveTwoBoneArmIk(lShoulder, leftWristTarget, leftElbowPole, lSeg, lSeg);
+			var lIk = FirstPersonArmRenderer.solveTwoBoneArmIk(lShoulder, lTarget, leftElbowPole, lSeg, lSeg);
 			lArmUM = buildLimbSegmentMatrix(lShoulder, lIk.elbow(), leftElbowPole);
 			lArmLM = buildLimbSegmentMatrix(lIk.elbow(), lIk.wrist(), leftElbowPole);
 		}
@@ -870,10 +907,18 @@ public final class ArticulatedPlayerRenderer {
 			preparedWeapon = WeaponWorldRenderer.prepareThirdPersonWeaponArticulated(state, skel, input, slim);
 			if (preparedWeapon != null) {
 				var p = preparedWeapon.placement();
+				float supportIkBlend = p.twoHanded() ? 1.0f : 0.0f;
+				int actK = input.actionKind();
+				if (!p.twoHanded()
+					&& (actK == Sector0Messages.BODY_ACTION_RELOAD_TAC || actK == Sector0Messages.BODY_ACTION_RELOAD_DRY)) {
+					// Smoothly glide 3P left hand from FK mag/bolt return onto the handguard IK target over p=0.76..0.98 (zero reload-end snap!)
+					float u = Math.clamp((input.actionProgress01() - 0.76f) / 0.22f, 0.0f, 1.0f);
+					supportIkBlend = u * u * (3.0f - 2.0f * u);
+				}
 				skel = applyThirdPersonWeaponArmIk(
 					skel, slim,
 					preparedWeapon.rightWristTarget(), preparedWeapon.leftWristTarget(),
-					p.twoHanded(), preparedWeapon.leftHandWeapon(),
+					supportIkBlend, preparedWeapon.leftHandWeapon(),
 					p.rightElbowPole(), p.leftElbowPole()
 				);
 			}

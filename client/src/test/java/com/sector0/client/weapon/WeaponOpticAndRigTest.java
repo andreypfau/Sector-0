@@ -245,8 +245,8 @@ final class WeaponOpticAndRigTest {
 			WeaponModelAssets assets = reg.tryGetWeapon(rifleId).orElseThrow(() -> new AssertionError("missing " + rifleId));
 			GeoModel geo = assets.geo();
 			int cubes = geo.totalCubes();
-			assertTrue(cubes >= 450 && cubes <= 650,
-				rifleId + " cube count must be in [450, 650], got " + cubes);
+			assertTrue(cubes >= 55 && cubes <= 90,
+				rifleId + " clean Minecraft voxel cube count must be in [55, 90], got " + cubes);
 
 			assertBoneParent(geo, rifleId, "root", null);
 			assertBoneParent(geo, rifleId, "camera", "root");
@@ -293,8 +293,8 @@ final class WeaponOpticAndRigTest {
 			WeaponModelAssets assets = reg.tryGetAttachment(opticId).orElseThrow(() -> new AssertionError("missing " + opticId));
 			GeoModel geo = assets.geo();
 			int cubes = geo.totalCubes();
-			assertTrue(cubes >= 80 && cubes <= 160,
-				opticId + " cube count must be in [80, 160], got " + cubes);
+			assertTrue(cubes >= 18 && cubes <= 36,
+				opticId + " clean Minecraft voxel cube count must be in [18, 36], got " + cubes);
 			for (String boneName : requiredOpticBones) {
 				assertTrue(geo.findBone(boneName).isPresent(), opticId + " missing canonical bone " + boneName);
 			}

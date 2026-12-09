@@ -71,8 +71,8 @@ public final class WeaponWorldRenderer {
 	private static final float OUTLINE_NORMAL_PUSH_U = 0.065f;
 	private static final int OUTLINE_COLOR_WHITE = 0xFFFFFFFF;
 	private static final int EMPTY_SLOT_MARKER_ARGB = 0xDDFFFFFF;
-	private static final float WEAPON_1P_SCALE = 1.12f;
-	private static final float WEAPON_3P_SCALE = 1.22f;
+	private static final float WEAPON_1P_SCALE = 1.24f;
+	private static final float WEAPON_3P_SCALE = 1.32f;
 	public static final int SKIP_BONE_IRONS_REAR = 4;
 	public static final int SKIP_BONE_IRONS_FRONT = 8;
 
@@ -446,14 +446,17 @@ public final class WeaponWorldRenderer {
 			lastGraphWeaponId = mainId;
 		}
 		boolean graphDrivesAction = ws.animationGraph().isActionActive();
+		boolean rifleHasAuthoredActionClips = rifleAssets.animations() != null
+			&& rifleAssets.animations().findClip("reload_tactical").isPresent();
 
-		// Compute legacy fallback choreography ONLY if clip set lacks the requested action clip
+		// Compute legacy fallback choreography ONLY if clip set lacks authored clips (NEVER fall back on the
+		// 1-2 frames between clip completion and server reload-end packet — that caused end-of-reload hand teleport!).
 		Map<String, Matrix4f> restBones = resolveRawGeoBones(rifleAssets.geo(), Map.of());
 		Vector3f restLeftIkM = resolveAnchorLocalMeters(rifleAssets.geo(), restBones, mirrorScale, "hand_left_ik", 0.0f, 0.017f, -0.285f);
 		Vector3f restMagSlotM = resolveAnchorLocalMeters(rifleAssets.geo(), restBones, mirrorScale, "slot_mag", 0.0f, 0.02f, -0.125f);
 		Vector3f restChargeM = resolveAnchorLocalMeters(rifleAssets.geo(), restBones, mirrorScale, "charging_handle", 0.022f, 0.062f, -0.10f);
 		Vector3f restBoltCatchM = resolveAnchorLocalMeters(rifleAssets.geo(), restBones, mirrorScale, "bolt_catch", -0.022f, 0.044f, -0.083f);
-		ReloadPoseState reloadPose = graphDrivesAction
+		ReloadPoseState reloadPose = (graphDrivesAction || rifleHasAuthoredActionClips)
 			? ReloadPoseState.NONE
 			: computeActionChoreography(rifleAssets.id(), ws, restLeftIkM, restMagSlotM, restChargeM, restBoltCatchM);
 
@@ -472,11 +475,10 @@ public final class WeaponWorldRenderer {
 		float crawlT = smoothstep(phys.crawlBlend01()) * (1.0f - custT) * (1.0f - adsT);
 		float rollT = phys.isRolling() ? Mth.sin(phys.rollProgress01() * Mth.PI) : 0.0f;
 
-		// Heroic MCSP/SBW foreground framing: held comfortably forward from face so stock rests naturally at shoulder,
-		// transitioning along a weighted curved ADS arc to a dead-center sight picture driven by optic eye_anchor.
-		float hipX = 0.176f;
-		float hipY = -0.172f;
-		float hipZ = -0.362f;
+		// Substantial Minecraft-tactical foreground framing: larger rifle presence held comfortably forward from face!
+		float hipX = 0.184f;
+		float hipY = -0.178f;
+		float hipZ = -0.372f;
 
 		String equippedOpticId = attachments.get(AttachSlotKind.OPTIC.index());
 		WeaponModelAssets opticAssets = (equippedOpticId != null && !equippedOpticId.isEmpty())
@@ -889,17 +891,30 @@ public final class WeaponWorldRenderer {
 				|| curAct == WeaponActionAnim.MAG_CHECK
 				|| curAct == WeaponActionAnim.DRAW_FIRST;
 			long nowLeftNs = System.nanoTime();
+			// Keep smoothing left fist continuously even AFTER reload finishes until it settles onto handguard (ZERO reload-end teleport!).
 			if (smoothLeftAction) {
-				if (!hasSmoothed1PLeftFist || last1PLeftFistAction != curAct || last1PLeftFistNs == 0L) {
+				if (!hasSmoothed1PLeftFist || last1PLeftFistNs == 0L) {
 					smoothed1PLeftFistM.set(armTargets.leftFistM());
 					hasSmoothed1PLeftFist = true;
 				} else {
 					float dtLeft = Math.clamp((nowLeftNs - last1PLeftFistNs) * 1.0e-9f, 0.0005f, 0.05f);
-					float alpha = 1.0f - (float) Math.exp(-dtLeft * 36.0f);
+					float alpha = 1.0f - (float) Math.exp(-dtLeft * 26.0f);
 					smoothed1PLeftFistM.lerp(armTargets.leftFistM(), alpha);
 					armTargets.leftFistM().set(smoothed1PLeftFistM);
 				}
 				last1PLeftFistNs = nowLeftNs;
+				last1PLeftFistAction = curAct;
+			} else if (hasSmoothed1PLeftFist && last1PLeftFistNs != 0L) {
+				float dtLeft = Math.clamp((nowLeftNs - last1PLeftFistNs) * 1.0e-9f, 0.0005f, 0.05f);
+				float alpha = 1.0f - (float) Math.exp(-dtLeft * 18.0f);
+				smoothed1PLeftFistM.lerp(armTargets.leftFistM(), alpha);
+				if (smoothed1PLeftFistM.distance(armTargets.leftFistM()) < 0.004f) {
+					hasSmoothed1PLeftFist = false;
+					last1PLeftFistNs = 0L;
+				} else {
+					armTargets.leftFistM().set(smoothed1PLeftFistM);
+					last1PLeftFistNs = nowLeftNs;
+				}
 				last1PLeftFistAction = curAct;
 			} else {
 				hasSmoothed1PLeftFist = false;
@@ -1089,41 +1104,46 @@ public final class WeaponWorldRenderer {
 			float pronePitch = Math.clamp(aimPitchDeg, -22.0f, 14.0f);
 			float proneYaw = aimYawDeg * 0.65f;
 			if (in.crawling()) {
-				// Grounded military low-crawl: rifle cradled steadily forward along forearms just clear of grass (zero Z-pump).
-				float phase = in.walkPos() * 0.85f + in.timeSec() * 3.8f;
+				// Authentic diagonal commando low-crawl cradle: rifle angles forward-left (-28 deg) IN FRONT OF head
+				// so buttstock clears right side of head (+X), handguard sits directly in front of left shoulder (ZERO float!),
+				// and BOTH elbows rock dynamically in sync with pelvis, torso, head, and frog-crawl legs!
+				float phase = in.walkPos() * 0.6662f * 1.25f + in.timeSec() * 4.8f;
 				float cSin = (float) Math.sin(phase);
-				finalYawDeg = proneYaw - 14.0f * sideSign + cSin * 1.8f;
-				finalPitchDeg = -2.5f + cSin * 1.0f;
-				finalRollDeg = -15.0f * sideSign + cSin * 1.8f;
+				float cCos = (float) Math.cos(phase);
+				finalYawDeg = proneYaw - 20.0f * sideSign + cSin * 3.5f;
+				finalPitchDeg = -2.0f + cCos * 2.2f;
+				finalRollDeg = -12.0f * sideSign + cSin * 6.5f;
 				anchorPos.set(
-					rightShoulderPos.x - 0.12f * sideSign + cSin * 0.016f,
-					Math.max(rightShoulderPos.y + 0.025f, 0.215f),
-					rightShoulderPos.z - 0.43f
+					Math.max(rightShoulderPos.x - 0.050f, headOriginPos.x + 0.275f) * sideSign + cSin * 0.024f,
+					Math.max(rightShoulderPos.y + 0.042f, 0.235f) + Math.abs(cSin) * 0.014f,
+					headOriginPos.z - 0.06f
 				);
-				rPole.set(0.82f, -0.54f, 0.16f);
-				lPole.set(-0.66f, -0.72f, 0.16f);
+				// Alternating elbow drive poles so both arms visibly push & pull with the crawling body!
+				rPole.set(0.82f + cSin * 0.14f, -0.50f + cCos * 0.10f, 0.18f - cSin * 0.24f).normalize();
+				lPole.set(-0.66f + cSin * 0.14f, -0.70f - cCos * 0.10f, 0.18f + cSin * 0.24f).normalize();
 			} else if (in.adsActive()) {
-				// Grounded prone ADS: seat pistol grip forward enough that buttpad rests FLUSH on right shoulder front!
+				// Grounded prone ADS: seat rifle outside the 0.25m cubic head cheek & forward of right shoulder
+				// (ZERO head/torso clipping!) while bladed torso brings left shoulder forward to grip handguard cleanly!
 				finalYawDeg = proneYaw;
 				finalPitchDeg = pronePitch - kick * 3.0f;
 				finalRollDeg = -4.5f * sideSign;
-				float adsGripY = Math.clamp(headOriginPos.y - 0.165f, rightShoulderPos.y + 0.045f, rightShoulderPos.y + 0.125f);
+				float adsGripY = Math.clamp(headOriginPos.y - 0.145f, rightShoulderPos.y + 0.065f, rightShoulderPos.y + 0.135f);
 				anchorPos.set(
-					headOriginPos.x + 0.050f * sideSign,
+					Math.max(rightShoulderPos.x - 0.015f, headOriginPos.x + 0.295f) * sideSign,
 					adsGripY,
-					rightShoulderPos.z - 0.455f + obsZ * 0.45f + kick * 0.024f
+					rightShoulderPos.z - 0.395f + obsZ * 0.40f + kick * 0.022f
 				);
 				rPole.set(0.76f, -0.62f, 0.12f);
-				lPole.set(-0.18f, -0.96f, 0.08f);
+				lPole.set(-0.24f, -0.94f, 0.08f);
 			} else {
-				// Grounded prone hipfire/rest: rifle seated forward & low on elbows so buttpad never pierces shoulder!
-				finalYawDeg = proneYaw - 4.0f * sideSign;
+				// Grounded prone hipfire/rest: rifle carried cleanly along right side of head/shoulder (ZERO clipping!)
+				finalYawDeg = proneYaw - 3.5f * sideSign;
 				finalPitchDeg = pronePitch + 2.0f - kick * 3.2f;
 				finalRollDeg = -2.0f * sideSign;
 				anchorPos.set(
-					Mth.lerp(0.22f, rightShoulderPos.x - 0.08f * sideSign, headOriginPos.x + 0.06f * sideSign),
+					Math.max(rightShoulderPos.x - 0.010f, headOriginPos.x + 0.295f) * sideSign,
 					Math.max(rightShoulderPos.y + 0.030f, 0.225f),
-					rightShoulderPos.z - 0.445f + obsZ * 0.45f + kick * 0.026f
+					rightShoulderPos.z - 0.385f + obsZ * 0.40f + kick * 0.024f
 				);
 				rPole.set(0.80f, -0.58f, 0.16f);
 				lPole.set(-0.48f, -0.86f, 0.12f);
@@ -1131,19 +1151,19 @@ public final class WeaponWorldRenderer {
 		} else if (in.sprinting() || in.tacSprinting()) {
 			// Clean athletic low-ready carry across chest: held forward so buttstock stays cleanly in front of shoulder!
 			float sway = (float) Math.sin(in.walkPos() * 0.6662f) * Math.min(1.1f, in.walkSpeed01());
-			finalYawDeg = aimYawDeg * 0.45f - 25.0f * sideSign + sway * 3.2f;
+			finalYawDeg = aimYawDeg * 0.45f - 28.0f * sideSign + sway * 3.2f;
 			finalPitchDeg = 27.0f + sway * 2.2f;
 			finalRollDeg = 16.0f * sideSign;
 			anchorPos.set(
-				rightShoulderPos.x - 0.15f * sideSign,
+				rightShoulderPos.x - 0.17f * sideSign,
 				rightShoulderPos.y - 0.16f + Math.abs(sway) * 0.014f,
-				rightShoulderPos.z - 0.39f + obsZ * 0.40f
+				rightShoulderPos.z - 0.40f + obsZ * 0.35f
 			);
 			rPole.set(0.62f, -0.74f, 0.26f);
 			lPole.set(-0.56f, -0.78f, 0.24f);
 		} else if (in.adsActive() && !oneHandedAction && !in.rolling()) {
-			// Unmistakable shouldered 3P ADS: rifle held forward enough that buttpad seats FLUSH on front of right shoulder
-			// (NEVER piercing through the back of the shoulder!) while extending the left support arm cleanly forward.
+			// Unmistakable shouldered 3P ADS: bladed torso puts rightShoulderPos back (+0.17 m) & leftShoulder forward (-0.17 m),
+			// seating buttpad FLUSH on front of right shoulder (ZERO back-pierce!) while left hand reaches handguard effortlessly!
 			finalYawDeg = aimYawDeg;
 			finalPitchDeg = aimPitchDeg - kick * 4.2f;
 			finalRollDeg = -3.8f * sideSign;
@@ -1151,44 +1171,44 @@ public final class WeaponWorldRenderer {
 				.rotateY((float) Math.toRadians(-finalYawDeg))
 				.rotateX((float) Math.toRadians(-finalPitchDeg));
 			Vector3f pocket = new Vector3f(
-				Mth.lerp(0.30f, rightShoulderPos.x - 0.075f * sideSign, headOriginPos.x + 0.085f * sideSign),
-				Mth.lerp(0.62f, rightShoulderPos.y + 0.05f, headOriginPos.y - 0.15f),
-				rightShoulderPos.z - 0.045f
+				rightShoulderPos.x - 0.045f * sideSign,
+				rightShoulderPos.y + 0.035f,
+				rightShoulderPos.z - 0.070f
 			);
-			Vector3f gripForward = adsQ.transform(new Vector3f(0.0f, -0.040f, -(0.425f - obsZ * 0.45f - kick * 0.024f)));
+			Vector3f gripForward = adsQ.transform(new Vector3f(0.0f, -0.040f, -(0.435f - obsZ * 0.40f - kick * 0.022f)));
 			anchorPos.set(pocket).add(gripForward);
 			rPole.set(0.58f, -0.78f, 0.24f);
 			lPole.set(-0.36f, -0.90f, 0.16f);
 		} else {
 			// Combat-ready hipfire (or discrete reload / inspect / customize / holster / melee):
-			// seated cleanly forward so buttpad rests on shoulder/chest front (NEVER through back!) & left arm extends naturally.
-			finalYawDeg = aimYawDeg - 3.5f * sideSign;
+			// bladed torso (+22 deg) gives deep front shoulder pocket (ZERO buttstock pierce!) AND effortless left-hand grip!
+			finalYawDeg = aimYawDeg - 5.0f * sideSign;
 			finalPitchDeg = aimPitchDeg * 0.88f + 2.5f - kick * 5.0f;
 			finalRollDeg = 3.5f * sideSign;
-			float fwdDist = 0.435f - obsZ * 0.45f - kick * 0.026f;
+			float fwdDist = 0.455f - obsZ * 0.40f - kick * 0.024f;
 			float dropY = -0.105f;
-			float inwardX = -0.095f * sideSign;
+			float inwardX = -0.070f * sideSign;
 			if (act == Sector0Messages.BODY_ACTION_RELOAD_TAC || act == Sector0Messages.BODY_ACTION_RELOAD_DRY) {
 				finalYawDeg = aimYawDeg - 26.0f * sideSign;
 				finalPitchDeg = -10.0f;
 				finalRollDeg = -26.0f * sideSign;
 				dropY = -0.05f;
-				inwardX = -0.14f * sideSign;
-				fwdDist += 0.03f;
+				inwardX = -0.095f * sideSign;
+				fwdDist += 0.06f;
 			} else if (act == Sector0Messages.BODY_ACTION_INSPECT || act == Sector0Messages.BODY_ACTION_MAG_CHECK) {
 				finalYawDeg = aimYawDeg - 34.0f * sideSign;
 				finalPitchDeg = -12.0f;
 				finalRollDeg = -30.0f * sideSign;
 				dropY = -0.04f;
-				inwardX = -0.15f * sideSign;
-				fwdDist += 0.03f;
+				inwardX = -0.105f * sideSign;
+				fwdDist += 0.06f;
 			} else if (act == Sector0Messages.BODY_ACTION_CUSTOMIZE) {
 				finalYawDeg = aimYawDeg - 30.0f * sideSign;
 				finalPitchDeg = -8.0f;
 				finalRollDeg = -22.0f * sideSign;
 				dropY = -0.06f;
-				inwardX = -0.13f * sideSign;
-				fwdDist += 0.03f;
+				inwardX = -0.095f * sideSign;
+				fwdDist += 0.06f;
 			} else if (act == Sector0Messages.BODY_ACTION_HOLSTER || act == Sector0Messages.BODY_ACTION_DRAW) {
 				float u = act == Sector0Messages.BODY_ACTION_HOLSTER ? in.actionProgress01() : (1.0f - in.actionProgress01());
 				finalPitchDeg += 46.0f * u;
@@ -1198,7 +1218,7 @@ public final class WeaponWorldRenderer {
 				float thrust = (p >= 0.25f && p <= 0.62f) ? (float) Math.sin(((p - 0.25f) / 0.37f) * Math.PI) : 0.0f;
 				finalYawDeg -= 24.0f * thrust * sideSign;
 				finalRollDeg -= 18.0f * thrust * sideSign;
-				fwdDist += 0.16f * thrust;
+				fwdDist += 0.15f * thrust;
 			} else if (in.rolling()) {
 				finalYawDeg -= 34.0f * sideSign;
 				finalPitchDeg += 18.0f;
@@ -1212,7 +1232,7 @@ public final class WeaponWorldRenderer {
 			Vector3f pocket = new Vector3f(
 				rightShoulderPos.x + inwardX,
 				rightShoulderPos.y + dropY,
-				rightShoulderPos.z - 0.025f
+				rightShoulderPos.z - 0.075f
 			);
 			anchorPos.set(pocket).add(readyQ.transform(new Vector3f(0.0f, 0.0f, -fwdDist)));
 		}
@@ -1322,6 +1342,11 @@ public final class WeaponWorldRenderer {
 
 		Vector3f primaryWristTarget = placement.weaponRot().transform(new Vector3f(gripLocalM)).add(placement.weaponOrigin());
 		Vector3f supportWristTarget = placement.weaponRot().transform(new Vector3f(supportLocalM)).add(placement.weaponOrigin());
+		// Reach-aware support-hand clamp along the rifle handguard->magwell line so 3P support hand NEVER floats short in mid-air!
+		Vector3f supportShoulder = skel.torsoM().transformPosition(
+			leftHandWeapon ? shoulderX : -shoulderX, torsoH - 2.0f / 16.0f, 0.0f, new Vector3f()
+		);
+		clampSupportWristToReach(supportShoulder, primaryWristTarget, supportWristTarget);
 		Vector3f rightWristTarget = leftHandWeapon ? supportWristTarget : primaryWristTarget;
 		Vector3f leftWristTarget = leftHandWeapon ? primaryWristTarget : supportWristTarget;
 		float heat3p = visual != null ? visual.heatQ() / 255.0f : 0.0f;
@@ -1330,6 +1355,35 @@ public final class WeaponWorldRenderer {
 			rifleAssets, attachments, rawBaseBones, mirrorScale, placement,
 			rightWristTarget, leftWristTarget, heat3p, leftHandWeapon
 		);
+	}
+
+	/**
+	 * Slides {@code supportWristTarget} smoothly back along the rifle's own handguard-to-grip rail line
+	 * whenever {@code supportShoulder -> supportWristTarget} would exceed safe 2-bone arm IK reach,
+	 * guaranteeing the 3P support hand stays physically welded to the rifle and never floats in mid-air.
+	 */
+	public static Vector3f clampSupportWristToReach(
+		Vector3f supportShoulder,
+		Vector3f primaryWristTarget,
+		Vector3f supportWristTarget
+	) {
+		float maxSafeReach = 0.375f * 2.0f * 1.15f; // strictly inside 2 * SEG_H_M * 1.18f IK reach
+		if (supportShoulder.distance(supportWristTarget) > maxSafeReach) {
+			float lo = 0.0f;
+			float hi = 0.72f;
+			Vector3f probe = new Vector3f();
+			for (int it = 0; it < 8; it++) {
+				float mid = (lo + hi) * 0.5f;
+				probe.set(supportWristTarget).lerp(primaryWristTarget, mid);
+				if (supportShoulder.distance(probe) > maxSafeReach) {
+					lo = mid;
+				} else {
+					hi = mid;
+				}
+			}
+			supportWristTarget.lerp(primaryWristTarget, hi);
+		}
+		return supportWristTarget;
 	}
 
 	/**
@@ -2293,20 +2347,21 @@ public final class WeaponWorldRenderer {
 		ReloadPoseState reloadPose
 	) {
 		Vector3f rightIkM = resolveAnchorLocalMeters(geo, rawBaseBones, mirrorScale, "hand_right_ik", 0.0f, -0.036f, 0.012f);
+		// Weld 1P left fist flush underneath/against the handguard or foregrip (zero air gap between palm and rifle!).
 		Vector3f baseLeftFist = gripLeftHandLocalM != null
 			? new Vector3f(
-				gripLeftHandLocalM.x - (hasVertGrip ? 0.018f : 0.024f),
-				gripLeftHandLocalM.y - (hasVertGrip ? 0.034f : 0.046f),
-				gripLeftHandLocalM.z + (hasVertGrip ? 0.012f : 0.018f)
+				gripLeftHandLocalM.x - (hasVertGrip ? 0.010f : 0.008f),
+				gripLeftHandLocalM.y - (hasVertGrip ? 0.018f : 0.014f),
+				gripLeftHandLocalM.z + (hasVertGrip ? 0.006f : 0.008f)
 			)
 			: resolveAnchorLocalMeters(geo, rawBaseBones, mirrorScale, "hand_left_ik", 0.0f, 0.017f, -0.285f)
-				.add(-0.024f, -0.046f, 0.018f);
+				.add(-0.008f, -0.014f, 0.006f);
 
-		Vector3f rightFistM = new Vector3f(rightIkM.x + 0.004f, rightIkM.y - 0.014f, rightIkM.z + 0.008f);
+		Vector3f rightFistM = new Vector3f(rightIkM.x + 0.002f, rightIkM.y - 0.010f, rightIkM.z + 0.006f);
 		Vector3f rightShoulderM = new Vector3f(rightFistM.x + 0.16f, rightFistM.y - 0.21f, rightFistM.z + 0.35f);
 		Vector3f leftFistM = new Vector3f(
-			baseLeftFist.x + 0.005f * adsT,
-			baseLeftFist.y - 0.010f * adsT,
+			baseLeftFist.x + 0.004f * adsT,
+			baseLeftFist.y - 0.004f * adsT,
 			baseLeftFist.z
 		);
 		Vector3f leftShoulderM = new Vector3f(
@@ -2350,7 +2405,15 @@ public final class WeaponWorldRenderer {
 		if (graphDrivesAction && custT < 0.2f && actionAnim != null) {
 			float p = Math.clamp(actionProgress01, 0.0f, 1.0f);
 			if (actionAnim == WeaponActionAnim.RELOAD_TACTICAL || actionAnim == WeaponActionAnim.MAG_CHECK) {
-				float magWeight = smoothRampEnvelope(p, 0.14f, 0.80f);
+				// Smoothly return left hand from seated magazine to handguard over p=0.74..0.94 (never snapping at end!)
+				float magWeight;
+				if (p < 0.14f) {
+					magWeight = smoothstep(p / 0.14f);
+				} else if (p <= 0.74f) {
+					magWeight = 1.0f;
+				} else {
+					magWeight = 1.0f - smoothstep(Math.clamp((p - 0.74f) / 0.20f, 0.0f, 1.0f));
+				}
 				if (magWeight > 1e-4f) {
 					boolean primaryHidden = isBoneScaleHidden(baseMotions != null ? baseMotions.get("slot_mag") : null);
 					boolean hasExtra = graphPose != null && graphPose.showExtraMag();
@@ -2374,7 +2437,7 @@ public final class WeaponWorldRenderer {
 				}
 			} else if (actionAnim == WeaponActionAnim.RELOAD_DRY) {
 				float boltStart = isM4 ? 0.56f : 0.54f;
-				float boltEnd = isM4 ? 0.84f : 0.86f;
+				float boltEnd = isM4 ? 0.80f : 0.80f;
 				if (p < boltStart) {
 					float magWeight = smoothstep(Math.clamp((p - 0.04f) / 0.09f, 0.0f, 1.0f));
 					if (magWeight > 1e-4f) {
@@ -2416,7 +2479,8 @@ public final class WeaponWorldRenderer {
 						float u = smoothstep((p - boltStart) / 0.08f);
 						leftFistM.set(seatedMagM).lerp(boltTargetM, u);
 					} else {
-						float backToHandguard = smoothstep(Math.clamp((p - boltEnd) / 0.12f, 0.0f, 1.0f));
+						// Smoothly return from charging handle to handguard over p=0.80..0.96 so fist arrives cleanly BEFORE clip end!
+						float backToHandguard = smoothstep(Math.clamp((p - boltEnd) / 0.16f, 0.0f, 1.0f));
 						leftFistM.lerp(boltTargetM, 1.0f - backToHandguard);
 					}
 				}

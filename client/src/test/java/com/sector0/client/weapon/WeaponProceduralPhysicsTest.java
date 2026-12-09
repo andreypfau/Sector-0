@@ -242,7 +242,8 @@ class WeaponProceduralPhysicsTest {
 		for (String weaponId : WeaponAssetRegistry.WEAPON_IDS) {
 			var wa = reg.getWeapon(weaponId);
 			assertEquals(32.0f, wa.unitsPerMeter(), 1e-4f);
-			assertTrue(wa.geo().totalCubes() > 100, "rifle should have rich geometry: " + weaponId);
+			assertTrue(wa.geo().totalCubes() >= 55 && wa.geo().totalCubes() <= 90,
+				"rifle should have clean Minecraft voxel geometry [55, 90]: " + weaponId + " got " + wa.geo().totalCubes());
 			assertTrue(wa.geo().findBone("slot_optic").isPresent());
 			assertTrue(wa.geo().findBone("slot_muzzle").isPresent());
 			assertTrue(wa.geo().findBone("slot_underbarrel").isPresent());

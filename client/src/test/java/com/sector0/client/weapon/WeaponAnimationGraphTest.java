@@ -318,7 +318,7 @@ final class WeaponAnimationGraphTest {
 				var rawBones = WeaponWorldRenderer.resolveRawGeoBones(geo, pose.boneMotions());
 				var expectedLeftIk = WeaponWorldRenderer.resolveBoneOffsetLocalMeters(
 					geo, rawBones, mirrorScale, "hand_left_ik", 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f
-				).add(-0.024f, -0.046f, 0.018f);
+				).add(-0.008f, -0.014f, 0.006f);
 				var targets = WeaponWorldRenderer.computeFirstPersonArmTargets(
 					geo, rawBones, mirrorScale, invU,
 					null, false, isM4,
