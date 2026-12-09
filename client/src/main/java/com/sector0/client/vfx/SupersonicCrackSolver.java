@@ -192,7 +192,7 @@ public final class SupersonicCrackSolver {
 	 * <ul>
 	 *   <li>{@link FlybyOutcome#SUPERSONIC_CRACK} ({@code speed > 343 m/s}, {@code d <= 12 m}) with exact
 	 *       Mach-cone tangent emit point {@code backDist = d / sqrt(M^2 - 1)}, near-miss suppression
-	 *       ({@code <= 3.5 m}), prone-attenuated ({@code 0.55×}) micro-flinch, and {@code < 1.1 m} ear flinch.</li>
+	 *       ({@code <= 3.5 m}), prone-attenuated ({@code 0.55×}) micro-flinch, and {@code < 1.35 m} ear flinch.</li>
 	 *   <li>{@link FlybyOutcome#SUBSONIC_WHIZ} ({@code speed <= 343 m/s}, {@code d <= 6 m}, e.g. {@code 5.45 УС})
 	 *       with physical Doppler pitch shift and strictly ZERO crack and ZERO flinch spike.</li>
 	 * </ul>

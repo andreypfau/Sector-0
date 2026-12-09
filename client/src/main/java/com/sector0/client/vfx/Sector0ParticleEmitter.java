@@ -254,7 +254,7 @@ public final class Sector0ParticleEmitter {
 		if ((tickCounter % 3) == 0) {
 			emitMedicalVomitParticles(level, worldState);
 		}
-		ColdBreathController.shared().tick(level, worldState, muzzleBlastPool);
+		ColdBreathController.shared().tick(level, worldState, assets, muzzleBlastPool);
 
 		tickActiveUavsAndLaunchers(level, solidQuery);
 		tickFuelFirePatches(TICK_DT_S, solidQuery);
@@ -3520,8 +3520,13 @@ public final class Sector0ParticleEmitter {
 	private static GroundSample findGroundSample(ClientLevel level, double x, double y, double z) {
 		BlockPos pos = BlockPos.containing(x, y - 0.25, z);
 		BlockState state = level.getBlockState(pos);
-		if (!state.isAir() && !state.getCollisionShape(level, pos).isEmpty()) {
+		if (!state.isAir() && (state.is(Blocks.SNOW) || !state.getCollisionShape(level, pos).isEmpty())) {
 			return new GroundSample(pos, state, classifyTerrain(state));
+		}
+		BlockPos surfacePos = BlockPos.containing(x, y + 0.05, z);
+		BlockState surfaceState = level.getBlockState(surfacePos);
+		if (surfaceState.is(Blocks.SNOW)) {
+			return new GroundSample(surfacePos, surfaceState, PROF_SNOW);
 		}
 		BlockPos belowPos = pos.below();
 		BlockState below = level.getBlockState(belowPos);

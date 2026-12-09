@@ -202,7 +202,7 @@ public final class Sector0AudioEngine {
 
 	public static final float OPERATOR_WORLD_DUCK_GAIN = 0.25f;
 
-	// All 48 small-arms weapon.* (43) & tactical posture player.* (5) sound events matching sounds.json 1:1
+	// All 52 small-arms weapon.* (43) & tactical posture/voice player.* (9) sound events matching sounds.json 1:1
 	public static final SoundEvent WEAPON_AK12_SHOT_NEAR = soundEvent("weapon.ak12_shot_near");
 	public static final SoundEvent WEAPON_AK12_SHOT_MID = soundEvent("weapon.ak12_shot_mid");
 	public static final SoundEvent WEAPON_AK12_SHOT_FAR = soundEvent("weapon.ak12_shot_far");
@@ -307,7 +307,7 @@ public final class Sector0AudioEngine {
 	public static final float WALL_OCCLUSION_PER_BLOCK = 0.55f;
 	public static final float DOORWAY_DIFFRACTION_GAIN = 0.72f;
 	public static final float INDOOR_ENCLOSURE_THRESHOLD = 0.45f;
-	public static final float INDOOR_RINGING_ENCLOSURE_THRESHOLD = 0.75f;
+	public static final float INDOOR_RINGING_ENCLOSURE_THRESHOLD = 0.70f;
 	public static final int INDOOR_RINGING_SHOT_COUNT = 8;
 	public static final long INDOOR_RINGING_WINDOW_MS = 1500L;
 	public static final float INDOOR_RINGING_MILD_AMOUNT = 0.18f;
@@ -1516,6 +1516,7 @@ public final class Sector0AudioEngine {
 		recentIndoorUnsuppressedShotsMs.clear();
 		earFlinchUntilMs = Long.MIN_VALUE;
 		lastIndoorRingingTriggerMs = Long.MIN_VALUE;
+		lastMildTinnitusPlayMs = Long.MIN_VALUE;
 		activeCrewVoiceInstance = null;
 		lastLocalSeat = null;
 		lastImpactSoundMs = Long.MIN_VALUE;
@@ -3088,13 +3089,25 @@ public final class Sector0AudioEngine {
 		Vec3 listener = resolveListenerVec(mc);
 		for (PlayerVocalEvent ev : events) {
 			boolean isLocal = localId != Integer.MIN_VALUE && ev.entityId() == localId;
-			// Local jump effort already played instantaneously on client takeoff in Sector0ClientMod.
-			if (isLocal && ev.vocalKind() == com.sector0.client.protocol.Sector0Messages.VOCAL_JUMP_EFFORT) {
-				continue;
-			}
-			SoundEvent sound = selectPlayerVocalSound(ev.vocalKind());
+			int kind = ev.vocalKind();
 			float intensity = Math.clamp(ev.intensityQ() / 255.0f, 0.20f, 1.0f);
 			com.sector0.client.vfx.ColdBreathController.shared().requestVocalExhale(ev.entityId(), intensity);
+			// Avoid overlapping local playback for vocal cues already driven locally by Sector0ClientMod / MedicalAudioController,
+			// while still playing all 7 pools spatially in 3D for remote peers within 18 m.
+			if (isLocal) {
+				if (kind == com.sector0.client.protocol.Sector0Messages.VOCAL_JUMP_EFFORT
+					|| kind == com.sector0.client.protocol.Sector0Messages.VOCAL_PAIN_STOMACH_NAUSEA
+					|| kind == com.sector0.client.protocol.Sector0Messages.VOCAL_PAIN_FRACTURE) {
+					continue;
+				}
+				if (kind == com.sector0.client.protocol.Sector0Messages.VOCAL_EXERTION_BREATH) {
+					var detMed = worldState.localDetailedMedical().orElse(null);
+					if (detMed != null && detMed.effectivePain01() >= 0.45f) {
+						continue;
+					}
+				}
+			}
+			SoundEvent sound = selectPlayerVocalSound(kind);
 			float pitch = 0.95f + nextJitter01() * 0.10f;
 			if (isLocal) {
 				float vol = Math.clamp((0.28f + 0.44f * intensity), 0.18f, 0.78f);

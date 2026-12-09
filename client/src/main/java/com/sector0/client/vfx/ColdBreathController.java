@@ -1,5 +1,6 @@
 package com.sector0.client.vfx;
 
+import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.protocol.Sector0Messages.MedicalDetailedState;
 import com.sector0.client.protocol.Sector0Messages.PlayerBodyAnimSync;
 import com.sector0.client.state.ClientWorldState;
@@ -118,7 +119,7 @@ public final class ColdBreathController {
 		}
 	}
 
-	public void tick(ClientLevel level, ClientWorldState worldState, MuzzleBlastPool pool) {
+	public void tick(ClientLevel level, ClientWorldState worldState, VehicleAssetRegistry vehicleAssets, MuzzleBlastPool pool) {
 		if (level == null || worldState == null || pool == null) {
 			return;
 		}
@@ -129,7 +130,7 @@ public final class ColdBreathController {
 		tickCounter++;
 		Vec3 localPos = mc.player.position();
 		boolean firstPersonCamera = mc.options != null && mc.options.getCameraType().isFirstPerson();
-		boolean localSeatEnclosed = ConcussionController.isLocalPlayerEnclosed(worldState, null);
+		boolean localSeatEnclosed = ConcussionController.isLocalPlayerEnclosed(worldState, vehicleAssets);
 		WeaponClientState ws = worldState.weaponState();
 		MedicalDetailedState detMed = worldState.localDetailedMedical().orElse(null);
 

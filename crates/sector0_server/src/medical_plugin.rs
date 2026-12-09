@@ -2247,8 +2247,11 @@ pub(crate) fn step_medical_simulation(
     let mut dirty_players: Vec<Entity> = Vec::new();
     let mut dirty_visuals: Vec<Entity> = Vec::new();
 
-    // 0) Expire timed peer animations (vomit bend, quick pills/inject).
+    // 0) Expire timed peer animations (vomit bend, quick pills/inject) and prune expired vocal cooldowns.
     let now_s = runtime.sim_time_s;
+    if runtime.sync_tick.is_multiple_of(200) {
+        runtime.vocal_cooldowns_s.retain(|_, &mut next_t| next_t > now_s);
+    }
     let expired_visual_ids: Vec<u32> = runtime
         .peer_visuals
         .iter()
@@ -2615,6 +2618,18 @@ pub(crate) fn step_medical_simulation(
                         0.15,
                     );
                     recompute_pain(&mut med.0);
+                    if med.0.life_state != LifeState::Dead {
+                        emit_player_vocal_within_range(
+                            &mut runtime,
+                            &mut packets,
+                            &peer_positions,
+                            net_id,
+                            VOCAL_PAIN_FRACTURE,
+                            (total_fall_dmg / 55.0).clamp(0.60, 1.0),
+                            transform.translation,
+                            1.20,
+                        );
+                    }
                     if !dirty_players.contains(&entity) {
                         dirty_players.push(entity);
                     }
@@ -2724,7 +2739,7 @@ pub(crate) fn step_medical_simulation(
                 dirty_players.push(entity);
             }
         }
-        if step_ev.vomited || step_ev.coughed {
+        if med.0.life_state != LifeState::Dead && (step_ev.vomited || step_ev.coughed) {
             emit_player_vocal_within_range(
                 &mut runtime,
                 &mut packets,

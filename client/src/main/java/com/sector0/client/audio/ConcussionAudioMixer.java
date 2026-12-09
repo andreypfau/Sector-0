@@ -102,7 +102,8 @@ public final class ConcussionAudioMixer {
 			return;
 		}
 
-		float intensity = concussion.intensity();
+		// Only explosive blast concussion drives abrams.concussion_ring; acoustic mild ringing uses audio.tinnitus_mild.
+		float intensity = concussion.blastConcussionIntensity();
 		float mild = concussion.mildOnsetIntensity();
 		float onsetPulse = concussion.consumeOnsetTinnitusStrength();
 

@@ -70,7 +70,18 @@ class ColdBreathControllerTest {
 		assertEquals(1.0f, conc.acousticLowPassGainHf(), 1e-4f);
 		conc.addAcousticMild(0.28f, false);
 		assertEquals(0.28f, conc.acousticLowPassGainHf(), 0.02f, "peak mild acoustic tinnitus must dip EFX low-pass to 0.28");
+		assertEquals(0.0f, conc.blastConcussionIntensity(), 1e-5f,
+			"acoustic mild ringing must NOT raise blastConcussionIntensity or double-play abrams.concussion_ring");
 		assertTrue(conc.consumePendingAcousticRingGain() > 0.20f);
+		// Mid-decay weaker acoustic hit must NEVER step low-pass gain backward (downward jump)
+		for (int i = 0; i < 20; i++) {
+			conc.tick(0.05f, false);
+		}
+		float midGain = conc.acousticLowPassGainHf();
+		conc.addAcousticMild(0.10f, false);
+		conc.tick(0.05f, false);
+		assertTrue(conc.acousticLowPassGainHf() >= midGain - 1e-3f,
+			"weaker acoustic refresh during decay must not step ringing upward");
 		// Enclosed armor remains 100% immune
 		ConcussionController enc = new ConcussionController();
 		enc.addAcousticMild(0.28f, true);

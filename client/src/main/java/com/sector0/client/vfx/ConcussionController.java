@@ -35,6 +35,10 @@ public final class ConcussionController {
 
 	private float intensity;
 	private float peakIntensity;
+	private float blastIntensity;
+	private float blastPeakIntensity;
+	private float blastRemainingDurationS;
+	private float blastBaseDurationS;
 	private float mildOnsetIntensity;
 	private float mildOnsetPeak;
 	private float mildOnsetRemainingS;
@@ -185,6 +189,11 @@ public final class ConcussionController {
 		peakIntensity = combined;
 		remainingDurationS = Math.clamp(Math.max(remainingDurationS, dur), MIN_DURATION_S, MAX_DURATION_S);
 		baseDurationS = remainingDurationS;
+		float combinedBlast = Math.clamp(Math.max(blastIntensity, c) + Math.min(blastIntensity, c) * 0.25f, 0.0f, 1.0f);
+		blastIntensity = combinedBlast;
+		blastPeakIntensity = combinedBlast;
+		blastRemainingDurationS = Math.clamp(Math.max(blastRemainingDurationS, dur), MIN_DURATION_S, MAX_DURATION_S);
+		blastBaseDurationS = blastRemainingDurationS;
 
 		float newFlash = Math.clamp(c, 0.0f, 1.0f);
 		if (newFlash >= flashIntensity) {
@@ -220,11 +229,9 @@ public final class ConcussionController {
 		float ringNorm = Math.clamp(capped / 0.28f, 0.25f, 1.0f);
 		if (ringNorm > acousticMildRing01) {
 			acousticMildRing01 = ringNorm;
-			acousticMildPeak = Math.max(acousticMildPeak, ringNorm);
-		}
-		if (mildDur > acousticMildRemainingS) {
-			acousticMildRemainingS = mildDur;
-			acousticMildDurationS = Math.max(acousticMildDurationS, mildDur);
+			acousticMildPeak = ringNorm;
+			acousticMildRemainingS = Math.max(acousticMildRemainingS, mildDur);
+			acousticMildDurationS = acousticMildRemainingS;
 		}
 		pendingAcousticRingGain = Math.max(pendingAcousticRingGain, Math.clamp(0.18f + 0.34f * ringNorm, 0.18f, 0.52f));
 	}
@@ -354,6 +361,19 @@ public final class ConcussionController {
 			flashIntensity = 0.0f;
 		}
 
+		if (blastRemainingDurationS > 0.0f) {
+			blastRemainingDurationS = Math.max(0.0f, blastRemainingDurationS - dt);
+			float frac = blastBaseDurationS > 0.0f ? (blastRemainingDurationS / blastBaseDurationS) : 0.0f;
+			blastIntensity = blastPeakIntensity * frac * (0.45f + 0.55f * frac);
+			if (blastRemainingDurationS <= 0.0f || blastIntensity < ACTIVE_EPS) {
+				blastIntensity = 0.0f;
+				blastPeakIntensity = 0.0f;
+				blastRemainingDurationS = 0.0f;
+				blastBaseDurationS = 0.0f;
+			}
+		} else {
+			blastIntensity = 0.0f;
+		}
 		if (remainingDurationS > 0.0f) {
 			remainingDurationS = Math.max(0.0f, remainingDurationS - dt);
 			float frac = baseDurationS > 0.0f ? (remainingDurationS / baseDurationS) : 0.0f;
@@ -376,6 +396,10 @@ public final class ConcussionController {
 	private void clearConcussionOnly() {
 		intensity = 0.0f;
 		peakIntensity = 0.0f;
+		blastIntensity = 0.0f;
+		blastPeakIntensity = 0.0f;
+		blastRemainingDurationS = 0.0f;
+		blastBaseDurationS = 0.0f;
 		mildOnsetIntensity = 0.0f;
 		mildOnsetPeak = 0.0f;
 		mildOnsetRemainingS = 0.0f;
@@ -441,6 +465,11 @@ public final class ConcussionController {
 
 	public float intensity() {
 		return intensity;
+	}
+
+	/** Explosive blast concussion intensity only (excludes mild acoustic gunfire/flyby ringing). */
+	public float blastConcussionIntensity() {
+		return blastIntensity;
 	}
 
 	public boolean isMildOnsetActive() {
