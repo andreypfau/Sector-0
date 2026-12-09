@@ -1,5 +1,6 @@
 package com.sector0.client.weapon;
 
+import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
 import com.sector0.client.weapon.WeaponSpecLoader.PlayerStance;
 import com.sector0.client.weapon.WeaponSpecLoader.WeaponDef;
 
@@ -454,26 +455,30 @@ public final class WeaponProceduralPhysics {
 	}
 
 	/**
-	 * Smooth C2 camera roll angle (degrees) during a tactical combat roll:
-	 * full 360-degree barrel roll when rolling laterally/prone, or athletic shoulder roll when tumbling forward.
+	 * Comfortable bounded non-centrifuge 1P camera bank (degrees) during a tactical combat roll:
+	 * never spins 360 degrees — peaks at {@code ±52°} in prone roll, {@code ±34°} in upright lateral roll,
+	 * and {@code ±28°} during an athletic forward/back shoulder tumble.
 	 */
 	public float rollCameraRollDeg() {
 		if (!rollActive) {
 			return 0.0f;
 		}
 		float u = rollProgress01();
-		float smoothU = u * u * (3.0f - 2.0f * u);
+		float arch = (float) Math.sin(u * Math.PI);
 		boolean lateralRoll = rollProne || (Math.abs(rollDirSide) > 0.55f && Math.abs(rollDirFwd) < 0.35f);
-		if (lateralRoll) {
-			float sign = rollDirSide < 0.0f ? -1.0f : 1.0f;
-			return 360.0f * smoothU * sign;
-		}
 		float sign = rollDirSide < -0.1f ? -1.0f : 1.0f;
-		return (float) Math.sin(u * Math.PI) * 42.0f * sign;
+		if (rollProne) {
+			return 52.0f * arch * sign;
+		}
+		if (lateralRoll) {
+			return 34.0f * arch * sign;
+		}
+		return 28.0f * arch * sign;
 	}
 
 	/**
-	 * Smooth forward/backward shoulder-tuck camera pitch (degrees) during an upright tactical roll.
+	 * Smooth bounded forward/backward shoulder-tuck camera pitch (degrees) during a combat roll
+	 * (capped at {@code +38°} forward nod so the camera never flips upside down).
 	 */
 	public float rollCameraPitchDeg() {
 		if (!rollActive) {
@@ -485,9 +490,65 @@ public final class WeaponProceduralPhysics {
 			return 4.5f * arch;
 		}
 		if (Math.abs(rollDirFwd) >= 0.35f) {
-			return (rollDirFwd >= 0.0f ? 46.0f : -26.0f) * arch;
+			return (rollDirFwd >= 0.0f ? 38.0f : -22.0f) * arch;
 		}
-		return 14.0f * arch;
+		return 12.0f * arch;
+	}
+
+	/**
+	 * Step-by-step AABB wall-safe displacement clamp for combat roll horizontal motion:
+	 * slides cleanly along walls and halts perpendicular velocity before entering any solid block.
+	 */
+	public static double[] clampRollDisplacementAgainstWalls(
+		double x,
+		double y,
+		double z,
+		double dx,
+		double dz,
+		SolidBlockQuery world
+	) {
+		if (world == null || !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)
+			|| !Double.isFinite(dx) || !Double.isFinite(dz)) {
+			return new double[] {0.0, 0.0};
+		}
+		final double radius = 0.32;
+		final int steps = 4;
+		double curX = x;
+		double curZ = z;
+		double stepX = dx / steps;
+		double stepZ = dz / steps;
+		for (int i = 0; i < steps; i++) {
+			double tryX = curX + stepX;
+			if (!isBodyCylinderBlocked(tryX, y, curZ, radius, world)) {
+				curX = tryX;
+			} else {
+				stepX = 0.0;
+			}
+			double tryZ = curZ + stepZ;
+			if (!isBodyCylinderBlocked(curX, y, tryZ, radius, world)) {
+				curZ = tryZ;
+			} else {
+				stepZ = 0.0;
+			}
+		}
+		return new double[] {curX - x, curZ - z};
+	}
+
+	private static boolean isBodyCylinderBlocked(double cx, double footY, double cz, double radius, SolidBlockQuery world) {
+		int minBx = (int) Math.floor(cx - radius);
+		int maxBx = (int) Math.floor(cx + radius);
+		int minBz = (int) Math.floor(cz - radius);
+		int maxBz = (int) Math.floor(cz + radius);
+		int byLow = (int) Math.floor(footY + 0.15);
+		int byHigh = (int) Math.floor(footY + 0.58);
+		for (int bx = minBx; bx <= maxBx; bx++) {
+			for (int bz = minBz; bz <= maxBz; bz++) {
+				if (world.isSolid(bx, byLow, bz) || world.isSolid(bx, byHigh, bz)) {
+					return true;
+				}
+			}
+		}
+		return false;
 	}
 
 	/**

@@ -163,17 +163,13 @@ public final class ArticulatedPlayerRenderer {
 		if (parentModel != null) {
 			poseStack.pushPose();
 			poseStack.rotateDegrees(Axis.YP, 180.0f - state.bodyRot);
+			poseStack.translate(pose11.pelvis().posX(), PELVIS_Y_M + pose11.pelvis().posY(), pose11.pelvis().posZ());
+			poseStack.rotateDegrees(Axis.YP, -pose11.pelvis().rotYDeg());
+			poseStack.rotateDegrees(Axis.XP, -pose11.pelvis().rotXDeg());
+			poseStack.rotateDegrees(Axis.ZP, pose11.pelvis().rotZDeg());
+			poseStack.translate(0.0f, -PELVIS_Y_M, 0.0f);
 			poseStack.scale(-1.0f, -1.0f, 1.0f);
 			poseStack.translate(0.0f, -1.501f, 0.0f);
-			if (Math.abs(pose11.pelvis().posY()) > 1e-4f) {
-				poseStack.translate(0.0f, -pose11.pelvis().posY(), 0.0f);
-			}
-			if (Math.abs(pose11.pelvis().rotXDeg()) > 1.0f) {
-				poseStack.translate(0.0f, 0.75f, 0.0f);
-				poseStack.rotateDegrees(Axis.XP, -pose11.pelvis().rotXDeg());
-				poseStack.rotateDegrees(Axis.ZP, pose11.pelvis().rotZDeg());
-				poseStack.translate(0.0f, -0.75f, 0.0f);
-			}
 			syncPlayerModelFromPose11(parentModel, pose11);
 			EquipmentWorldRenderer.submitThirdPersonPlayerEquipment(
 				parentModel, poseStack, collector, packedLight, state,
@@ -267,11 +263,13 @@ public final class ArticulatedPlayerRenderer {
 		PlayerModel medModel = slim ? cachedSlimModel : cachedClassicModel;
 		if (medModel != null) {
 			poseStack.pushPose();
+			poseStack.translate(pose11.pelvis().posX(), PELVIS_Y_M + pose11.pelvis().posY(), pose11.pelvis().posZ());
+			poseStack.rotateDegrees(Axis.YP, -pose11.pelvis().rotYDeg());
+			poseStack.rotateDegrees(Axis.XP, -pose11.pelvis().rotXDeg());
+			poseStack.rotateDegrees(Axis.ZP, pose11.pelvis().rotZDeg());
+			poseStack.translate(0.0f, -PELVIS_Y_M, 0.0f);
 			poseStack.scale(-1.0f, -1.0f, 1.0f);
 			poseStack.translate(0.0f, -1.501f, 0.0f);
-			if (Math.abs(pose11.pelvis().posY()) > 1e-4f) {
-				poseStack.translate(0.0f, -pose11.pelvis().posY(), 0.0f);
-			}
 			syncPlayerModelFromPose11(medModel, pose11);
 			EquipmentWorldRenderer.submitFirstPersonBodyMedicalLayers(
 				medModel, poseStack, collector, packedLight, player.getId(), worldState, mask.renderArms()
@@ -310,24 +308,32 @@ public final class ArticulatedPlayerRenderer {
 		float torsoHalfD = 2.0f * PX;
 		float shoulderX = (4.0f + armW * 0.5f) * PX;
 
-		// Build exact 11-bone local transforms (relative to upright entity root)
+		// Build exact 11-bone local transforms (upright entity frame: -Z forward, +Y up, +X right, -X left)
 		Matrix4f pelvisM = new Matrix4f()
 			.translation(pose11.pelvis().posX(), PELVIS_Y_M + pose11.pelvis().posY(), pose11.pelvis().posZ())
-			.rotateY((float) Math.toRadians(pose11.pelvis().rotYDeg()))
-			.rotateX((float) Math.toRadians(pose11.pelvis().rotXDeg()))
+			.rotateY((float) Math.toRadians(-pose11.pelvis().rotYDeg()))
+			.rotateX((float) Math.toRadians(-pose11.pelvis().rotXDeg()))
 			.rotateZ((float) Math.toRadians(pose11.pelvis().rotZDeg()));
 
 		Matrix4f torsoM = applyBone(pelvisM, 0.0f, 0.0f, 0.0f, pose11.torso());
 		Matrix4f headM = applyBone(torsoM, 0.0f, TORSO_H_M, 0.0f, pose11.head());
-		Matrix4f rArmUM = applyBone(torsoM, -shoulderX, TORSO_H_M - 2.0f * PX, 0.0f, pose11.rightArmUpper());
-		Matrix4f rArmLM = applyBone(rArmUM, 0.0f, -SEG_H_M, 0.0f, new BonePose(0, 0, 0, -pose11.rightArmLower().rotXDeg(), 0, 0));
-		Matrix4f lArmUM = applyBone(torsoM, shoulderX, TORSO_H_M - 2.0f * PX, 0.0f, pose11.leftArmUpper());
-		Matrix4f lArmLM = applyBone(lArmUM, 0.0f, -SEG_H_M, 0.0f, new BonePose(0, 0, 0, -pose11.leftArmLower().rotXDeg(), 0, 0));
+		Matrix4f rArmUM = applyBone(torsoM, shoulderX, TORSO_H_M - 2.0f * PX, 0.0f, pose11.rightArmUpper());
+		Matrix4f rArmLM = new Matrix4f(rArmUM)
+			.translate(0.0f, -SEG_H_M, 0.0f)
+			.rotateX((float) Math.toRadians(pose11.rightArmLower().rotXDeg()));
+		Matrix4f lArmUM = applyBone(torsoM, -shoulderX, TORSO_H_M - 2.0f * PX, 0.0f, pose11.leftArmUpper());
+		Matrix4f lArmLM = new Matrix4f(lArmUM)
+			.translate(0.0f, -SEG_H_M, 0.0f)
+			.rotateX((float) Math.toRadians(pose11.leftArmLower().rotXDeg()));
 
-		Matrix4f rLegUM = applyBone(pelvisM, -2.0f * PX, 0.0f, 0.0f, pose11.rightLegUpper());
-		Matrix4f rLegLM = applyBone(rLegUM, 0.0f, -SEG_H_M, 0.0f, new BonePose(0, 0, 0, pose11.rightLegLower().rotXDeg(), 0, 0));
-		Matrix4f lLegUM = applyBone(pelvisM, 2.0f * PX, 0.0f, 0.0f, pose11.leftLegUpper());
-		Matrix4f lLegLM = applyBone(lLegUM, 0.0f, -SEG_H_M, 0.0f, new BonePose(0, 0, 0, pose11.leftLegLower().rotXDeg(), 0, 0));
+		Matrix4f rLegUM = applyBone(pelvisM, 2.0f * PX, 0.0f, 0.0f, pose11.rightLegUpper());
+		Matrix4f rLegLM = new Matrix4f(rLegUM)
+			.translate(0.0f, -SEG_H_M, 0.0f)
+			.rotateX((float) Math.toRadians(-pose11.rightLegLower().rotXDeg()));
+		Matrix4f lLegUM = applyBone(pelvisM, -2.0f * PX, 0.0f, 0.0f, pose11.leftLegUpper());
+		Matrix4f lLegLM = new Matrix4f(lLegUM)
+			.translate(0.0f, -SEG_H_M, 0.0f)
+			.rotateX((float) Math.toRadians(-pose11.leftLegLower().rotXDeg()));
 
 		// 1) Base skin + 2nd overlay layers (64x64)
 		collector.submitCustomGeometry(
@@ -655,8 +661,8 @@ public final class ArticulatedPlayerRenderer {
 	private static Matrix4f applyBone(Matrix4f parent, float px, float py, float pz, BonePose b) {
 		return new Matrix4f(parent)
 			.translate(px + b.posX(), py + b.posY(), pz + b.posZ())
-			.rotateY((float) Math.toRadians(b.rotYDeg()))
-			.rotateX((float) Math.toRadians(b.rotXDeg()))
+			.rotateY((float) Math.toRadians(-b.rotYDeg()))
+			.rotateX((float) Math.toRadians(-b.rotXDeg()))
 			.rotateZ((float) Math.toRadians(b.rotZDeg()));
 	}
 

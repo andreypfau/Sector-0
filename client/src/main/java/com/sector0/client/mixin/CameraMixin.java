@@ -430,11 +430,19 @@ public abstract class CameraMixin {
 				: 0.0f;
 			boolean firstPersonCam = !this.detached
 				&& (minecraft.options == null || minecraft.options.getCameraType().isFirstPerson());
-			// Smooth stride bob, strafe tilt, landing dip, calm crawl sway & CapsLock combat roll work ARMED AND UNARMED!
-			float onFootBobX = (firstPersonCam && !downedNow) ? wPhys.cameraBobOffsetXM() : 0.0f;
-			float onFootBobY = (firstPersonCam && !downedNow) ? (wPhys.cameraBobOffsetYM() + wPhys.rollCameraEyeDyM()) : 0.0f;
-			float onFootBobRoll = (firstPersonCam && !downedNow) ? (wPhys.cameraBobRollDeg() + wPhys.rollCameraRollDeg()) : 0.0f;
-			float onFootJumpLandPitch = (firstPersonCam && !downedNow) ? (wPhys.cameraPitchKickDeg() + wPhys.rollCameraPitchDeg()) : 0.0f;
+			// Smooth stride bob, strafe tilt, landing dip, calm crawl sway, CapsLock combat roll & WeaponAnimationGraph camera bone!
+			float animCamOffX = (firstPersonCam && !downedNow && ws.isHoldingFirearm()) ? ws.cameraBoneOffsetXM() : 0.0f;
+			float animCamOffY = (firstPersonCam && !downedNow && ws.isHoldingFirearm()) ? ws.cameraBoneOffsetYM() : 0.0f;
+			float animCamPitch = (firstPersonCam && !downedNow && ws.isHoldingFirearm()) ? ws.cameraBonePitchDeg() : 0.0f;
+			float animCamYaw = (firstPersonCam && !downedNow && ws.isHoldingFirearm()) ? ws.cameraBoneYawDeg() : 0.0f;
+			float animCamRoll = (firstPersonCam && !downedNow && ws.isHoldingFirearm()) ? ws.cameraBoneRollDeg() : 0.0f;
+			float flinchPitch = (firstPersonCam && !downedNow) ? ws.flinchPitchDeg() : 0.0f;
+			float flinchYaw = (firstPersonCam && !downedNow) ? ws.flinchYawDeg() : 0.0f;
+			float flinchRoll = (firstPersonCam && !downedNow) ? ws.flinchRollDeg() : 0.0f;
+			float onFootBobX = (firstPersonCam && !downedNow) ? (wPhys.cameraBobOffsetXM() + animCamOffX) : 0.0f;
+			float onFootBobY = (firstPersonCam && !downedNow) ? (wPhys.cameraBobOffsetYM() + wPhys.rollCameraEyeDyM() + animCamOffY) : 0.0f;
+			float onFootBobRoll = (firstPersonCam && !downedNow) ? (wPhys.cameraBobRollDeg() + wPhys.rollCameraRollDeg() + animCamRoll + flinchRoll) : 0.0f;
+			float onFootJumpLandPitch = (firstPersonCam && !downedNow) ? (wPhys.cameraPitchKickDeg() + wPhys.rollCameraPitchDeg() + animCamPitch + flinchPitch) : 0.0f;
 			if (Math.abs(limp.eyeDyM()) > 1e-4f || Math.abs(onFootBobX) > 1e-4f || Math.abs(onFootBobY) > 1e-4f) {
 				double bobDx = -this.left.x * (double) onFootBobX + this.up.x * (double) onFootBobY;
 				double bobDy = -this.left.y * (double) onFootBobX + this.up.y * (double) onFootBobY + limp.eyeDyM();
@@ -474,7 +482,7 @@ public abstract class CameraMixin {
 			float totalPitch = onFootShake.pitchDeg() + limp.pitchDeg() + vomitPitch + diveNodPitch
 				+ onFootJumpLandPitch + adsSwayPitch + sector0$smoothPainPitch
 				+ drugPitch + sector0$smoothProvisionPitch;
-			float totalYaw = onFootShake.yawDeg() + adsSwayYaw;
+			float totalYaw = onFootShake.yawDeg() + adsSwayYaw + animCamYaw + flinchYaw;
 			float totalRoll = onFootShake.rollDeg() + limp.rollDeg() + onFootBobRoll
 				+ sector0$smoothDownedRoll + sector0$smoothPainRoll + drugRoll;
 			if (!onFootShake.isZero() || Math.abs(totalPitch) > 1e-4f || Math.abs(totalYaw) > 1e-4f || Math.abs(totalRoll) > 1e-4f) {

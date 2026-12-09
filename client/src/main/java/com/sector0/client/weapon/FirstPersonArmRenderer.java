@@ -1,0 +1,396 @@
+package com.sector0.client.weapon;
+
+import com.mojang.blaze3d.vertex.PoseStack;
+import com.mojang.blaze3d.vertex.VertexConsumer;
+import net.minecraft.client.renderer.SubmitNodeCollector;
+import net.minecraft.client.renderer.entity.state.AvatarRenderState;
+import net.minecraft.client.renderer.rendertype.RenderTypes;
+import net.minecraft.client.renderer.texture.OverlayTexture;
+import net.minecraft.resources.Identifier;
+import net.minecraft.world.entity.player.PlayerModelType;
+import org.joml.Matrix3f;
+import org.joml.Matrix4f;
+import org.joml.Quaternionf;
+import org.joml.Vector3f;
+
+/**
+ * 2-segment 1P player arm renderer ({@code upper_arm} + {@code forearm}) with exact Minecraft
+ * {@code 64x64} Classic (4px) / Slim (3px) skin + 2nd sleeve layer UVs, sealed elbow/wrist end-caps,
+ * and analytic 2-bone IK aligning wrists onto pistol grip, handguard, foregrips, or magazines.
+ */
+public final class FirstPersonArmRenderer {
+	private static final float TEX_SIZE = 64.0f;
+	private static final float PX_M = 1.0f / 16.0f;
+	public static final float DEFAULT_UPPER_LEN_M = 6.0f * PX_M * 0.72f;
+	public static final float DEFAULT_LOWER_LEN_M = 6.0f * PX_M * 0.72f;
+
+	private FirstPersonArmRenderer() {
+	}
+
+	public record TwoBoneArmPose(Vector3f elbow, Vector3f wrist) {
+	}
+
+	/**
+	 * Analytic law-of-cosines 2-bone IK solver preserving exact {@code upperLenM} and {@code lowerLenM}
+	 * segment lengths with natural elbow bend toward {@code poleHint}.
+	 */
+	public static TwoBoneArmPose solveTwoBoneArmIk(
+		Vector3f shoulder,
+		Vector3f targetWrist,
+		Vector3f poleHint,
+		float upperLenM,
+		float lowerLenM
+	) {
+		Vector3f s = safeVec(shoulder, 0.0f, 0.0f, 0.0f);
+		Vector3f t = safeVec(targetWrist, s.x, s.y, s.z - 0.3f);
+		float l1 = Float.isFinite(upperLenM) && upperLenM > 1e-3f ? upperLenM : DEFAULT_UPPER_LEN_M;
+		float l2 = Float.isFinite(lowerLenM) && lowerLenM > 1e-3f ? lowerLenM : DEFAULT_LOWER_LEN_M;
+
+		Vector3f toTarget = new Vector3f(t).sub(s);
+		float rawDist = toTarget.length();
+		Vector3f dir = rawDist > 1e-5f ? new Vector3f(toTarget).div(rawDist) : new Vector3f(0.0f, 0.0f, -1.0f);
+
+		float minReach = Math.abs(l1 - l2) + 1e-3f;
+		float maxReach = (l1 + l2) - 1e-3f;
+		float d = Math.clamp(rawDist, minReach, maxReach);
+		Vector3f solvedWrist = new Vector3f(s).fma(d, dir);
+
+		float cosAngle = Math.clamp((l1 * l1 + d * d - l2 * l2) / (2.0f * l1 * d), -1.0f, 1.0f);
+		float along = l1 * cosAngle;
+		float perp = l1 * (float) Math.sqrt(Math.max(0.0f, 1.0f - cosAngle * cosAngle));
+
+		Vector3f pole = safeVec(poleHint, 0.0f, -1.0f, 0.0f);
+		float poleDot = pole.dot(dir);
+		Vector3f bendDir = new Vector3f(pole).fma(-poleDot, dir);
+		if (bendDir.lengthSquared() < 1e-6f) {
+			Vector3f fallback = Math.abs(dir.y) > 0.9f ? new Vector3f(1.0f, 0.0f, 0.0f) : new Vector3f(0.0f, -1.0f, 0.0f);
+			bendDir.set(fallback).fma(-fallback.dot(dir), dir);
+		}
+		if (bendDir.lengthSquared() > 1e-8f) {
+			bendDir.normalize();
+		} else {
+			bendDir.set(0.0f, -1.0f, 0.0f);
+		}
+
+		Vector3f elbow = new Vector3f(s).fma(along, dir).fma(perp, bendDir);
+		return new TwoBoneArmPose(elbow, solvedWrist);
+	}
+
+	/**
+	 * Submits both 2-segment 1P player arms ({@code upper_arm} + {@code forearm} + optional 2nd sleeve layer)
+	 * in rifle-local view space using the live player skin ({@code Classic} 4px or {@code Slim} 3px).
+	 */
+	public static void submitFirstPersonTwoSegmentArms(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		AvatarRenderState avatarState,
+		Identifier skinTex,
+		int packedLight,
+		Vector3f rightShoulderM,
+		Vector3f rightWristM,
+		Vector3f leftShoulderM,
+		Vector3f leftWristM,
+		float adsT,
+		boolean hasVerticalGrip
+	) {
+		if (skinTex == null || avatarState == null || avatarState.isInvisible) {
+			return;
+		}
+		boolean slim = avatarState.skin != null && avatarState.skin.model() == PlayerModelType.SLIM;
+		int boxW = slim ? 3 : 4;
+		int boxD = 4;
+		float scale = 0.64f - 0.06f * Math.clamp(adsT, 0.0f, 1.0f);
+		float upperLen = 6.0f * PX_M * scale;
+		float lowerLen = 6.0f * PX_M * scale;
+
+		// Solve natural 2-bone arm IK: right elbow drops down-right, left elbow drops down-left under handguard.
+		Vector3f rPole = new Vector3f(0.45f, -0.82f, 0.25f);
+		Vector3f lPole = new Vector3f(hasVerticalGrip ? -0.25f : -0.45f, -0.85f, 0.22f);
+
+		float rDist = rightShoulderM.distance(rightWristM);
+		float rSegLen = Math.max(upperLen, rDist * 0.54f);
+		TwoBoneArmPose rightPose = solveTwoBoneArmIk(rightShoulderM, rightWristM, rPole, rSegLen, rSegLen);
+
+		float lDist = leftShoulderM.distance(leftWristM);
+		float lSegLen = Math.max(lowerLen, lDist * 0.54f);
+		TwoBoneArmPose leftPose = solveTwoBoneArmIk(leftShoulderM, leftWristM, lPole, lSegLen, lSegLen);
+
+		float halfW = (boxW * 0.5f) * PX_M * scale;
+		float halfD = (boxD * 0.5f) * PX_M * scale;
+		float sleeveInflate = 0.28f * PX_M * scale;
+		boolean showRightSleeve = avatarState.showRightSleeve;
+		boolean showLeftSleeve = avatarState.showLeftSleeve;
+
+		collector.submitCustomGeometry(
+			poseStack,
+			RenderTypes.entityTranslucent(skinTex),
+			(pose, vc) -> {
+				Matrix4f basePose = pose.pose();
+				Matrix3f baseNorm = pose.normal();
+
+				// Right Upper Arm & Forearm (skin base u=40,v=16; sleeve u=40,v=32)
+				emitAlignedLimbSegment(
+					vc, basePose, baseNorm, rightShoulderM, rightPose.elbow(), -14.0f,
+					halfW, halfD, 40, 16, boxW, boxD, false, packedLight, 0xFFFFFFFF
+				);
+				emitAlignedLimbSegment(
+					vc, basePose, baseNorm, rightPose.elbow(), rightPose.wrist(), -16.0f,
+					halfW, halfD, 40, 16, boxW, boxD, true, packedLight, 0xFFFFFFFF
+				);
+				if (showRightSleeve) {
+					emitAlignedLimbSegment(
+						vc, basePose, baseNorm, rightShoulderM, rightPose.elbow(), -14.0f,
+						halfW + sleeveInflate, halfD + sleeveInflate, 40, 32, boxW, boxD, false, packedLight, 0xFFFFFFFF
+					);
+					emitAlignedLimbSegment(
+						vc, basePose, baseNorm, rightPose.elbow(), rightPose.wrist(), -16.0f,
+						halfW + sleeveInflate, halfD + sleeveInflate, 40, 32, boxW, boxD, true, packedLight, 0xFFFFFFFF
+					);
+				}
+
+				// Left Upper Arm & Forearm (skin base u=32,v=48; sleeve u=48,v=48)
+				float leftTwist = hasVerticalGrip ? 8.0f : 22.0f;
+				emitAlignedLimbSegment(
+					vc, basePose, baseNorm, leftShoulderM, leftPose.elbow(), 12.0f,
+					halfW, halfD, 32, 48, boxW, boxD, false, packedLight, 0xFFFFFFFF
+				);
+				emitAlignedLimbSegment(
+					vc, basePose, baseNorm, leftPose.elbow(), leftPose.wrist(), leftTwist,
+					halfW, halfD, 32, 48, boxW, boxD, true, packedLight, 0xFFFFFFFF
+				);
+				if (showLeftSleeve) {
+					emitAlignedLimbSegment(
+						vc, basePose, baseNorm, leftShoulderM, leftPose.elbow(), 12.0f,
+						halfW + sleeveInflate, halfD + sleeveInflate, 48, 48, boxW, boxD, false, packedLight, 0xFFFFFFFF
+					);
+					emitAlignedLimbSegment(
+						vc, basePose, baseNorm, leftPose.elbow(), leftPose.wrist(), leftTwist,
+						halfW + sleeveInflate, halfD + sleeveInflate, 48, 48, boxW, boxD, true, packedLight, 0xFFFFFFFF
+					);
+				}
+			}
+		);
+	}
+
+	private static void emitAlignedLimbSegment(
+		VertexConsumer vc,
+		Matrix4f basePose,
+		Matrix3f baseNorm,
+		Vector3f startM,
+		Vector3f endM,
+		float twistDeg,
+		float halfW,
+		float halfD,
+		int u0,
+		int v0,
+		int boxW,
+		int boxD,
+		boolean isLowerSeg,
+		int packedLight,
+		int tintArgb
+	) {
+		Vector3f axisDown = new Vector3f(endM).sub(startM);
+		float len = axisDown.length();
+		if (!Float.isFinite(len) || len < 1e-4f) {
+			return;
+		}
+		// Local box extends from y=0 (proximal joint) down to y=-len (distal joint), matching MC limb UV orientation!
+		Vector3f localUp = new Vector3f(axisDown).div(-len);
+		Vector3f ref = Math.abs(localUp.y) > 0.96f ? new Vector3f(0.0f, 0.0f, -1.0f) : new Vector3f(0.0f, 1.0f, 0.0f);
+		Vector3f localRight = new Vector3f(ref).cross(localUp);
+		if (localRight.lengthSquared() < 1e-6f) {
+			localRight.set(1.0f, 0.0f, 0.0f);
+		} else {
+			localRight.normalize();
+		}
+		Vector3f localBack = new Vector3f(localRight).cross(localUp).normalize();
+		Quaternionf rot = new Quaternionf().setFromNormalized(new Matrix3f(localRight, localUp, localBack));
+		rot.rotateY((float) Math.toRadians(twistDeg));
+
+		Matrix4f segMat = new Matrix4f(basePose).translate(startM).rotate(rot);
+		Matrix3f segNorm = new Matrix3f(baseNorm).rotate(rot);
+		// Slight overlap (+0.004 m) at elbow joint prevents micro-crack at extreme 120+ deg flex.
+		float padTop = isLowerSeg ? 0.004f : 0.0f;
+		float padBot = isLowerSeg ? 0.0f : 0.004f;
+		emitSkinSegmentBox(
+			vc, segMat, segNorm,
+			-halfW, halfW, -(len + padBot), padTop, -halfD, halfD,
+			u0, v0, boxW, boxD, 6, isLowerSeg, TEX_SIZE, TEX_SIZE, tintArgb, packedLight
+		);
+	}
+
+	/**
+	 * Reusable Minecraft box emitter for 64x64 player skin / armor / 2-segment limbs with sealed
+	 * joint end-cap UVs so bending elbows &amp; knees NEVER show hollow seam gaps.
+	 */
+	public static void emitSkinSegmentBox(
+		VertexConsumer vc,
+		Matrix4f worldMat,
+		Matrix3f normalMat,
+		float x0, float x1,
+		float y0, float y1,
+		float z0, float z1,
+		int u0, int v0,
+		int boxW, int boxD, int segH,
+		boolean isLowerSeg,
+		float texW, float texH,
+		int tintArgb,
+		int packedLight
+	) {
+		int sideV = v0 + boxD + (isLowerSeg ? segH : 0);
+		int topCapU = isLowerSeg ? (u0 + boxD) : (u0 + boxD);
+		int topCapV = isLowerSeg ? (v0 + boxD + segH - Math.min(2, boxD)) : v0;
+		int topCapH = isLowerSeg ? Math.min(2, boxD) : boxD;
+		int botCapU = isLowerSeg ? (u0 + boxD + boxW) : (u0 + boxD);
+		int botCapV = isLowerSeg ? v0 : (v0 + boxD + segH - Math.min(2, boxD));
+		int botCapH = isLowerSeg ? boxD : Math.min(2, boxD);
+
+		// Front face (-Z)
+		emitQuad(
+			vc, worldMat, normalMat,
+			x0, y1, z0, x1, y1, z0, x1, y0, z0, x0, y0, z0,
+			0.0f, 0.0f, -1.0f,
+			(u0 + boxD) / texW, sideV / texH, (u0 + boxD + boxW) / texW, (sideV + segH) / texH,
+			tintArgb, packedLight
+		);
+		// Back face (+Z)
+		emitQuad(
+			vc, worldMat, normalMat,
+			x1, y1, z1, x0, y1, z1, x0, y0, z1, x1, y0, z1,
+			0.0f, 0.0f, 1.0f,
+			(u0 + boxD + boxW + boxD) / texW, sideV / texH, (u0 + boxD + boxW + boxD + boxW) / texW, (sideV + segH) / texH,
+			tintArgb, packedLight
+		);
+		// Right face (+X)
+		emitQuad(
+			vc, worldMat, normalMat,
+			x1, y1, z0, x1, y1, z1, x1, y0, z1, x1, y0, z0,
+			1.0f, 0.0f, 0.0f,
+			u0 / texW, sideV / texH, (u0 + boxD) / texW, (sideV + segH) / texH,
+			tintArgb, packedLight
+		);
+		// Left face (-X)
+		emitQuad(
+			vc, worldMat, normalMat,
+			x0, y1, z1, x0, y1, z0, x0, y0, z0, x0, y0, z1,
+			-1.0f, 0.0f, 0.0f,
+			(u0 + boxD + boxW) / texW, sideV / texH, (u0 + boxD + boxW + boxD) / texW, (sideV + segH) / texH,
+			tintArgb, packedLight
+		);
+		// Top cap (+Y)
+		emitQuad(
+			vc, worldMat, normalMat,
+			x0, y1, z1, x1, y1, z1, x1, y1, z0, x0, y1, z0,
+			0.0f, 1.0f, 0.0f,
+			topCapU / texW, topCapV / texH, (topCapU + boxW) / texW, (topCapV + topCapH) / texH,
+			tintArgb, packedLight
+		);
+		// Bottom cap (-Y)
+		emitQuad(
+			vc, worldMat, normalMat,
+			x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1,
+			0.0f, -1.0f, 0.0f,
+			botCapU / texW, botCapV / texH, (botCapU + boxW) / texW, (botCapV + botCapH) / texH,
+			tintArgb, packedLight
+		);
+	}
+
+	/**
+	 * Full-height Minecraft box emitter (used for head, torso, and overlays in {@code ArticulatedPlayerRenderer}).
+	 */
+	public static void emitFullSkinBox(
+		VertexConsumer vc,
+		Matrix4f worldMat,
+		Matrix3f normalMat,
+		float x0, float x1,
+		float y0, float y1,
+		float z0, float z1,
+		int u0, int v0,
+		int boxW, int boxD, int boxH,
+		float texW, float texH,
+		int tintArgb,
+		int packedLight
+	) {
+		int sideV = v0 + boxD;
+		emitQuad(
+			vc, worldMat, normalMat,
+			x0, y1, z0, x1, y1, z0, x1, y0, z0, x0, y0, z0,
+			0.0f, 0.0f, -1.0f,
+			(u0 + boxD) / texW, sideV / texH, (u0 + boxD + boxW) / texW, (sideV + boxH) / texH,
+			tintArgb, packedLight
+		);
+		emitQuad(
+			vc, worldMat, normalMat,
+			x1, y1, z1, x0, y1, z1, x0, y0, z1, x1, y0, z1,
+			0.0f, 0.0f, 1.0f,
+			(u0 + boxD + boxW + boxD) / texW, sideV / texH, (u0 + boxD + boxW + boxD + boxW) / texW, (sideV + boxH) / texH,
+			tintArgb, packedLight
+		);
+		emitQuad(
+			vc, worldMat, normalMat,
+			x1, y1, z0, x1, y1, z1, x1, y0, z1, x1, y0, z0,
+			1.0f, 0.0f, 0.0f,
+			u0 / texW, sideV / texH, (u0 + boxD) / texW, (sideV + boxH) / texH,
+			tintArgb, packedLight
+		);
+		emitQuad(
+			vc, worldMat, normalMat,
+			x0, y1, z1, x0, y1, z0, x0, y0, z0, x0, y0, z1,
+			-1.0f, 0.0f, 0.0f,
+			(u0 + boxD + boxW) / texW, sideV / texH, (u0 + boxD + boxW + boxD) / texW, (sideV + boxH) / texH,
+			tintArgb, packedLight
+		);
+		emitQuad(
+			vc, worldMat, normalMat,
+			x0, y1, z1, x1, y1, z1, x1, y1, z0, x0, y1, z0,
+			0.0f, 1.0f, 0.0f,
+			(u0 + boxD) / texW, v0 / texH, (u0 + boxD + boxW) / texW, (v0 + boxD) / texH,
+			tintArgb, packedLight
+		);
+		emitQuad(
+			vc, worldMat, normalMat,
+			x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1,
+			0.0f, -1.0f, 0.0f,
+			(u0 + boxD + boxW) / texW, v0 / texH, (u0 + boxD + boxW + boxW) / texW, (v0 + boxD) / texH,
+			tintArgb, packedLight
+		);
+	}
+
+	private static void emitQuad(
+		VertexConsumer vc,
+		Matrix4f worldMat,
+		Matrix3f normalMat,
+		float x0, float y0, float z0,
+		float x1, float y1, float z1,
+		float x2, float y2, float z2,
+		float x3, float y3, float z3,
+		float nx, float ny, float nz,
+		float u0, float v0, float u1, float v1,
+		int tintArgb,
+		int packedLight
+	) {
+		Vector3f n = new Vector3f(nx, ny, nz);
+		normalMat.transform(n);
+		if (n.lengthSquared() > 1e-8f) {
+			n.normalize();
+		} else {
+			n.set(0.0f, 1.0f, 0.0f);
+		}
+		Vector3f p = new Vector3f();
+		worldMat.transformPosition(p.set(x0, y0, z0));
+		vc.addVertex(p.x, p.y, p.z, tintArgb, u0, v0, OverlayTexture.NO_OVERLAY, packedLight, n.x, n.y, n.z);
+		worldMat.transformPosition(p.set(x1, y1, z1));
+		vc.addVertex(p.x, p.y, p.z, tintArgb, u1, v0, OverlayTexture.NO_OVERLAY, packedLight, n.x, n.y, n.z);
+		worldMat.transformPosition(p.set(x2, y2, z2));
+		vc.addVertex(p.x, p.y, p.z, tintArgb, u1, v1, OverlayTexture.NO_OVERLAY, packedLight, n.x, n.y, n.z);
+		worldMat.transformPosition(p.set(x3, y3, z3));
+		vc.addVertex(p.x, p.y, p.z, tintArgb, u0, v1, OverlayTexture.NO_OVERLAY, packedLight, n.x, n.y, n.z);
+	}
+
+	private static Vector3f safeVec(Vector3f v, float fx, float fy, float fz) {
+		if (v == null || !Float.isFinite(v.x) || !Float.isFinite(v.y) || !Float.isFinite(v.z)) {
+			return new Vector3f(fx, fy, fz);
+		}
+		return new Vector3f(v);
+	}
+}

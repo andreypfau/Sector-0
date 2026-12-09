@@ -18,6 +18,7 @@ public final class Sector0ShadersScreen extends Screen {
 	private Button dynamicLightsButton;
 	private Button bloomButton;
 	private Button atmosphereButton;
+	private Button firstPersonBodyButton;
 
 	public Sector0ShadersScreen(Screen parent) {
 		super(Component.literal("Шейдеры Sector-0"));
@@ -59,16 +60,23 @@ public final class Sector0ShadersScreen extends Screen {
 			}).bounds(cx - btnW / 2, topY + 80, btnW, btnH).build()
 		);
 
+		this.firstPersonBodyButton = this.addRenderableWidget(
+			Button.builder(firstPersonBodyLabel(), btn -> {
+				Sector0ShaderConfig.setShowFirstPersonBody(!Sector0ShaderConfig.showFirstPersonBody());
+				refreshLabels();
+			}).bounds(cx - btnW / 2, topY + 106, btnW, btnH).build()
+		);
+
 		this.addRenderableWidget(
 			Button.builder(Component.literal("Сбросить"), btn -> {
 				Sector0ShaderConfig.resetDefaults();
 				refreshLabels();
-			}).bounds(cx - btnW / 2, topY + 114, 116, btnH).build()
+			}).bounds(cx - btnW / 2, topY + 138, 116, btnH).build()
 		);
 
 		this.addRenderableWidget(
 			Button.builder(CommonComponents.GUI_DONE, btn -> onClose())
-				.bounds(cx + 4, topY + 114, 116, btnH).build()
+				.bounds(cx + 4, topY + 138, 116, btnH).build()
 		);
 
 		refreshLabels();
@@ -90,6 +98,9 @@ public final class Sector0ShadersScreen extends Screen {
 		if (atmosphereButton != null) {
 			atmosphereButton.setMessage(atmosphereLabel());
 			atmosphereButton.active = active;
+		}
+		if (firstPersonBodyButton != null) {
+			firstPersonBodyButton.setMessage(firstPersonBodyLabel());
 		}
 	}
 
@@ -113,6 +124,12 @@ public final class Sector0ShadersScreen extends Screen {
 	private static Component atmosphereLabel() {
 		return Component.literal(
 			"Дымка и кино-цветокоррекция: " + (Sector0ShaderConfig.atmosphereEnabled() ? "ВКЛ" : "ВЫКЛ")
+		);
+	}
+
+	private static Component firstPersonBodyLabel() {
+		return Component.literal(
+			"Видимое тело от 1-го лица: " + (Sector0ShaderConfig.showFirstPersonBody() ? "ВКЛ" : "ВЫКЛ")
 		);
 	}
 

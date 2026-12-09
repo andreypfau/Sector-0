@@ -157,7 +157,10 @@ class WeaponProceduralPhysicsTest {
 		rollPhys.stepMovementKinematics(0.60f, false, false, 0.0f, 0.0f, 0.0f, true);
 		assertTrue(rollPhys.tryStartCombatRoll(true, -1.0f, 0.0f, -1.0f, 0.0f), "prone lateral roll starts after cooldown");
 		rollPhys.stepMovementKinematics(0.28f, false, true, 0.0f, 0.0f, 0.0f, true);
-		assertTrue(rollPhys.rollCameraRollDeg() < -120.0f, "prone left roll performs smooth -360 deg barrel roll");
+		assertTrue(
+			rollPhys.rollCameraRollDeg() < -35.0f && rollPhys.rollCameraRollDeg() >= -56.0f,
+			"prone left roll banks cleanly without nauseating 360-deg centrifuge: " + rollPhys.rollCameraRollDeg()
+		);
 
 		// Smooth prone crawling advances crawlPhaseRad continuously with zero erratic camera spike
 		WeaponProceduralPhysics crawlPhys = new WeaponProceduralPhysics();
@@ -245,11 +248,11 @@ class WeaponProceduralPhysicsTest {
 		String[] att = new String[] {"", "muzzle_ak12_brake", "", "", "mag_ak12_30"};
 
 		ws.syncHeldItemFromPlayer("ak12_2023", att, 1, 30, 30, false, 1, 0, 1001L);
-		assertEquals(WeaponActionAnim.EQUIP, ws.actionAnim());
+		assertEquals(WeaponActionAnim.DRAW_FIRST, ws.actionAnim());
 
-		// Advance past equip while stationary so look history is established
+		// Advance past draw_first (0.65 s) while stationary so look history is established
 		long nowNs = 1_000_000_000L;
-		for (int i = 0; i < 32; i++) {
+		for (int i = 0; i < 44; i++) {
 			nowNs += 16_666_667L;
 			ws.stepRenderFrame(nowNs, 0.0f, 0.0f, 58.0f, 0.0f, 0.0f, 0.0f, true);
 		}
@@ -274,8 +277,10 @@ class WeaponProceduralPhysicsTest {
 		}
 		assertTrue(camPitch < -0.5f, "camera should have climbed upward from shot recoil");
 
-		// Switching between two identical rifles in different slots triggers EQUIP cleanly
+		// Switching to a second unseen rifle nonce triggers DRAW_FIRST; switching back to 1001L triggers fast EQUIP!
 		ws.syncHeldSlotAndNonce("ak12_2023", 1, 1002L);
+		assertEquals(WeaponActionAnim.DRAW_FIRST, ws.actionAnim());
+		ws.syncHeldSlotAndNonce("ak12_2023", 0, 1001L);
 		assertEquals(WeaponActionAnim.EQUIP, ws.actionAnim());
 	}
 

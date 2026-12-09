@@ -48,7 +48,6 @@ use crate::medical_items::{
     consume_slot_charges, med_item_kind_from_id, provision_kind_from_id, read_slot_medical_item,
 };
 use crate::net_bridge::{Sector0ClientPacket, broadcast_sector0, send_sector0_to_player};
-use crate::weapon_plugin::PlayerStanceServerState;
 use crate::npc_plugin::{
     RagdollNpc, ZONE_BIT_HEAD, ZONE_BIT_LEFT_ARM, ZONE_BIT_LEFT_LEG, ZONE_BIT_OBLITERATED,
     ZONE_BIT_RIGHT_ARM, ZONE_BIT_RIGHT_LEG, ZONE_BIT_STOMACH, ZONE_BIT_THORAX,
@@ -58,6 +57,7 @@ use crate::vehicle_plugin::{
     Vehicle, VehicleCatalog, VehicleOccupant, build_seat_occupancy_msg_from_lookup,
     find_safe_exit_position, vehicle_hull_half_extents_m,
 };
+use crate::weapon_plugin::PlayerStanceServerState;
 
 const FIXED_TICK_DT_S: f32 = 0.05;
 const BASE_WALK_SPEED_MPS: f64 = 4.35;
@@ -2961,10 +2961,19 @@ mod fall_threshold_tests {
     #[test]
     fn impaired_movement_clamp_grants_roll_and_tac_sprint_headroom() {
         let dt = f64::from(FIXED_TICK_DT_S);
-        let walk_only = compute_impaired_max_horiz_step_m(0.85, LifeState::Alive, false, false, false, dt);
-        let with_tac = compute_impaired_max_horiz_step_m(0.85, LifeState::Alive, false, false, true, dt);
-        let with_roll = compute_impaired_max_horiz_step_m(0.85, LifeState::Alive, false, true, false, dt);
-        assert!(with_tac > walk_only * 1.09, "tac sprint must grant >= +10% headroom");
-        assert!(with_roll >= 8.0 * dt, "active combat roll must grant impulse headroom without rubber-band");
+        let walk_only =
+            compute_impaired_max_horiz_step_m(0.85, LifeState::Alive, false, false, false, dt);
+        let with_tac =
+            compute_impaired_max_horiz_step_m(0.85, LifeState::Alive, false, false, true, dt);
+        let with_roll =
+            compute_impaired_max_horiz_step_m(0.85, LifeState::Alive, false, true, false, dt);
+        assert!(
+            with_tac > walk_only * 1.09,
+            "tac sprint must grant >= +10% headroom"
+        );
+        assert!(
+            with_roll >= 8.0 * dt,
+            "active combat roll must grant impulse headroom without rubber-band"
+        );
     }
 }

@@ -21,12 +21,15 @@ import com.sector0.client.model.VehicleSpec.CabRadioStyle;
 import com.sector0.client.model.VehicleSpec.SeatDef;
 import com.sector0.client.net.Sector0Network;
 import com.sector0.client.protocol.Sector0Flags;
+import com.sector0.client.protocol.Sector0Messages;
 import com.sector0.client.protocol.Sector0Messages.BodyZone;
 import com.sector0.client.protocol.Sector0Messages.ClientMessage;
 import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
 import com.sector0.client.protocol.Sector0Messages.EwJammerMountAction;
 import com.sector0.client.protocol.Sector0Messages.FpvControlInput;
 import com.sector0.client.protocol.Sector0Messages.NpcPosture;
+import com.sector0.client.protocol.Sector0Messages.PlayerCombatFlinch;
+import com.sector0.client.protocol.Sector0Messages.PlayerMovementEvent;
 import com.sector0.client.protocol.Sector0Messages.PlayerStanceRequest;
 import com.sector0.client.protocol.Sector0Messages.RadioPttState;
 import com.sector0.client.protocol.Sector0Messages.SpotTargetRequest;
@@ -171,6 +174,8 @@ public final class Sector0Keybinds {
 	private static KeyMapping weaponCustomize;
 	private static KeyMapping weaponHoldBreath;
 	private static KeyMapping weaponRoll;
+	private static KeyMapping weaponInspect;
+	private static KeyMapping weaponMeleeBash;
 
 	public static final int DEFAULT_KEY_PRONE = InputConstants.KEY_Z;
 	public static final int DEFAULT_KEY_RELOAD = InputConstants.KEY_R;
@@ -181,6 +186,8 @@ public final class Sector0Keybinds {
 	public static final int DEFAULT_KEY_CUSTOMIZE = InputConstants.KEY_C;
 	public static final int DEFAULT_KEY_HOLD_BREATH = InputConstants.KEY_LCONTROL;
 	public static final int DEFAULT_KEY_ROLL = InputConstants.KEY_CAPSLOCK;
+	public static final int DEFAULT_KEY_INSPECT = InputConstants.KEY_Y;
+	public static final int DEFAULT_KEY_MELEE_BASH = InputConstants.KEY_V;
 	public static final int DEFAULT_KEY_RADIO_PTT = InputConstants.KEY_LALT;
 	public static final int DEFAULT_KEY_MEDICAL_INSPECT = InputConstants.KEY_GRAVE;
 	public static final int DEFAULT_KEY_VANILLA_CHAT = InputConstants.KEY_T;
@@ -190,7 +197,7 @@ public final class Sector0Keybinds {
 	}
 
 	/**
-	 * Canonical conflict-free infantry keybind specification (Spec §9.1) exposed for automated verification.
+	 * Canonical conflict-free infantry keybind specification (Spec §9.1 + Block 2) exposed for automated verification.
 	 */
 	public static List<KeybindEntry> infantryWeaponKeybindMatrix() {
 		return List.of(
@@ -202,8 +209,18 @@ public final class Sector0Keybinds {
 			new KeybindEntry("key.sector0.mag_check", DEFAULT_KEY_MAG_CHECK, true),
 			new KeybindEntry("key.sector0.customize_weapon", DEFAULT_KEY_CUSTOMIZE, true),
 			new KeybindEntry("key.sector0.hold_breath", DEFAULT_KEY_HOLD_BREATH, true),
-			new KeybindEntry("key.sector0.combat_roll", DEFAULT_KEY_ROLL, true)
+			new KeybindEntry("key.sector0.combat_roll", DEFAULT_KEY_ROLL, true),
+			new KeybindEntry("key.sector0.weapon_inspect", DEFAULT_KEY_INSPECT, true),
+			new KeybindEntry("key.sector0.melee_bash", DEFAULT_KEY_MELEE_BASH, true)
 		);
+	}
+
+	/**
+	 * On-foot {@code V} triggers firearm {@code melee_bash} when holding a Sector-0 rifle,
+	 * preserving UAV feed access via {@code lrfPing} when unarmed or holding a UAV controller/goggles.
+	 */
+	public static boolean shouldTriggerMeleeBashOverUavFeed(boolean holdingFirearm) {
+		return holdingFirearm;
 	}
 
 	private static final SoundEvent SFX_BARREL_BUMP = SoundEvent.createVariableRangeEvent(
@@ -1032,6 +1049,12 @@ public final class Sector0Keybinds {
 			weaponRoll = KeyMappingHelper.registerKeyMapping(
 				new KeyMapping("key.sector0.combat_roll", DEFAULT_KEY_ROLL, weaponCategory)
 			);
+			weaponInspect = KeyMappingHelper.registerKeyMapping(
+				new KeyMapping("key.sector0.weapon_inspect", DEFAULT_KEY_INSPECT, weaponCategory)
+			);
+			weaponMeleeBash = KeyMappingHelper.registerKeyMapping(
+				new KeyMapping("key.sector0.melee_bash", DEFAULT_KEY_MELEE_BASH, weaponCategory)
+			);
 			registered = true;
 		}
 
@@ -1485,7 +1508,10 @@ public final class Sector0Keybinds {
 		boolean shiftDown = client.hasShiftDown() || client.options.keyShift.isDown() || qa.shiftHeld();
 
 		if (!seatedBefore && !incapacitated) {
-			if (consumeAllClicks(lrfPing)) {
+			boolean holdingFirearmForV = Sector0ClientMod.weaponClientState().isHoldingFirearm();
+			if (shouldTriggerMeleeBashOverUavFeed(holdingFirearmForV)) {
+				drainKeyClicks(lrfPing);
+			} else if (consumeAllClicks(lrfPing)) {
 				boolean wearingGoggles = EquipmentAssetRegistry.ID_FPV_GOGGLES.equals(
 					EquipmentAssetRegistry.resolveHeldItemId(player.getItemBySlot(EquipmentSlot.HEAD)).orElse(null)
 				);
@@ -2342,6 +2368,12 @@ public final class Sector0Keybinds {
 		if (weaponRoll != null) {
 			while (weaponRoll.consumeClick()) {}
 		}
+		if (weaponInspect != null) {
+			while (weaponInspect.consumeClick()) {}
+		}
+		if (weaponMeleeBash != null) {
+			while (weaponMeleeBash.consumeClick()) {}
+		}
 	}
 
 	private static boolean handleOnFootWeaponAndStanceInput(
@@ -2388,6 +2420,26 @@ public final class Sector0Keybinds {
 		lastPlayerPitchDeg = player.getXRot();
 		hasLastPlayerLook = true;
 
+		// Drain incoming 0x3B PlayerCombatFlinch packets (e.g. victim of melee bash)
+		for (PlayerCombatFlinch flinch : worldState.drainPendingCombatFlinches()) {
+			ws.applyCombatFlinch(flinch);
+		}
+
+		// Tick timed put_away hotbar swap queue & flush 0x36 HolsterStart / DrawStart events
+		if ((client.gui != null && client.gui.screen() != null) || GRENADE_CONTROLLER.isBlockingVanillaControls()) {
+			ws.cancelPendingHotbarSwitch();
+		} else {
+			int readySlot = ws.tickHotbarQueue(0.05f);
+			if (readySlot >= 0 && readySlot < 9) {
+				player.getInventory().setSelectedSlot(readySlot);
+			}
+		}
+		if (ws.consumePendingHolsterPacket()) {
+			Sector0Network.send(new PlayerMovementEvent(
+				buildCurrentMovementFlags(ws), Sector0Messages.MOVEMENT_EVENT_HOLSTER_START, (byte) 0, (byte) 0
+			));
+		}
+
 		WeaponCatalog catalog = Sector0ClientMod.weaponAssetRegistry().catalog();
 		ItemStack mainStack = player.getMainHandItem();
 		String mainId = WeaponAssetRegistry.resolveHeldItemId(mainStack).orElse(null);
@@ -2407,6 +2459,11 @@ public final class Sector0Keybinds {
 			);
 		} else {
 			ws.syncHeldItemFromPlayer("", null);
+		}
+		if (ws.consumePendingDrawPacket()) {
+			Sector0Network.send(new PlayerMovementEvent(
+				buildCurrentMovementFlags(ws), Sector0Messages.MOVEMENT_EVENT_DRAW_START, (byte) 0, (byte) 0
+			));
 		}
 
 		// Infantry NVG toggle (K on foot, or QA sensorToggle pulse)
@@ -2453,9 +2510,10 @@ public final class Sector0Keybinds {
 		Vec3 dmNow = player.getDeltaMovement();
 		double horizMps = Math.hypot(dmNow.x, dmNow.z) * 20.0;
 		ws.setLocalCrawling(ws.getLocalStance() == PlayerStance.PRONE && horizMps > 0.25);
+		ws.pollLandingTransition(player.onGround(), (float) (dmNow.y * 20.0));
 
-		// Tactical Combat Roll (CapsLock) — works ARMED AND UNARMED, standing, crouching, or prone!
-		boolean rollPressed = weaponRoll != null && weaponRoll.consumeClick();
+		// Tactical Combat Roll (CapsLock or QA fpe pulse) — works ARMED AND UNARMED, standing, crouching, or prone!
+		boolean rollPressed = (weaponRoll != null && weaponRoll.consumeClick()) || qa.fpe();
 		if (rollPressed && player.onGround() && !player.isInWater()) {
 			float moveFwd = (client.options.keyUp.isDown() ? 1.0f : 0.0f) - (client.options.keyDown.isDown() ? 1.0f : 0.0f);
 			float moveRight = (client.options.keyRight.isDown() ? 1.0f : 0.0f) - (client.options.keyLeft.isDown() ? 1.0f : 0.0f);
@@ -2476,10 +2534,16 @@ public final class Sector0Keybinds {
 			if (ws.physics().tryStartCombatRoll(isProneRoll, moveRight, moveFwd, worldDirX, worldDirZ)) {
 				ws.setAdsActive(false);
 				ws.setHoldBreathActive(false);
+				ws.triggerRollTuck();
 				if (ws.isCustomizeMode()) {
 					ws.setCustomizeMode(false, -1);
 					Sector0Network.send(new WeaponActionRequest(WeaponClientState.ACTION_TOGGLE_CUSTOMIZE, (byte) -1));
 				}
+				byte rdxQ = (byte) Math.clamp(Math.round(ws.physics().rollWorldDirX() * 127.0f), -127, 127);
+				byte rdzQ = (byte) Math.clamp(Math.round(ws.physics().rollWorldDirZ() * 127.0f), -127, 127);
+				Sector0Network.send(new PlayerMovementEvent(
+					buildCurrentMovementFlags(ws), Sector0Messages.MOVEMENT_EVENT_ROLL, rdxQ, rdzQ
+				));
 				playWeaponUiSound(client, SFX_PRONE_DROP, isProneRoll ? 1.08f : 0.96f);
 				playWeaponUiSound(client, Sector0AudioEngine.PLAYER_CRAWL_DIRT, 1.05f);
 			}
@@ -2487,18 +2551,14 @@ public final class Sector0Keybinds {
 		if (ws.physics().isRolling()) {
 			float impSpd = ws.physics().rollImpulseSpeedMps();
 			if (impSpd > 0.05f && player.onGround()) {
-				float rdx = ws.physics().rollWorldDirX();
-				float rdz = ws.physics().rollWorldDirZ();
-				// Wall clearance check so rolling into a solid block stops cleanly instead of clipping
-				Vec3 probeStart = new Vec3(player.getX(), player.getY() + 0.35, player.getZ());
-				BlockHitResult wallHit = client.level.clip(new ClipContext(
-					probeStart, probeStart.add(rdx * 0.72, 0.0, rdz * 0.72),
-					ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player
-				));
-				if (wallHit.getType() == HitResult.Type.MISS) {
-					double tickSpd = impSpd / 20.0;
-					player.setDeltaMovement(rdx * tickSpd, Math.min(dmNow.y, 0.0), rdz * tickSpd);
-				}
+				double tickSpd = impSpd / 20.0;
+				double rawDx = ws.physics().rollWorldDirX() * tickSpd;
+				double rawDz = ws.physics().rollWorldDirZ() * tickSpd;
+				double[] safeDisp = WeaponProceduralPhysics.clampRollDisplacementAgainstWalls(
+					player.getX(), player.getY(), player.getZ(), rawDx, rawDz,
+					(bx, by, bz) -> !client.level.getBlockState(new BlockPos(bx, by, bz)).getCollisionShape(client.level, new BlockPos(bx, by, bz)).isEmpty()
+				);
+				player.setDeltaMovement(safeDisp[0], Math.min(dmNow.y, 0.0), safeDisp[1]);
 			}
 		}
 
@@ -2567,7 +2627,23 @@ public final class Sector0Keybinds {
 		}
 		boolean sprinting = !lmbNow && !rmbNow && !ws.isCustomizeMode()
 			&& (player.isSprinting() || (client.options.keySprint.isDown() && horizMps > 3.5));
+		boolean sprintStartedThisTick = sprinting && !ws.isSprintActive();
 		ws.setSprintActive(sprinting);
+		if (sprinting) {
+			ws.cancelInspectIfActive();
+			if (sprintStartedThisTick || (client.options.keySprint.isDown() && !ws.isTacSprinting() && horizMps > 4.8)) {
+				ws.setTacSprinting(true);
+			}
+			// Apply +10% CoD MW tactical sprint velocity burst on ground
+			if (ws.isTacSprinting() && player.onGround() && !ws.physics().isRolling() && horizMps > 3.2 && horizMps < 6.4) {
+				player.setDeltaMovement(dmNow.x * 1.08, dmNow.y, dmNow.z * 1.08);
+			}
+		} else {
+			ws.setTacSprinting(false);
+		}
+		if (lmbNow || rmbNow) {
+			ws.cancelInspectIfActive();
+		}
 
 		// Toggle diegetic C customize mode (or QA hunterKiller pulse)
 		int selectedHotbar = player.getInventory().getSelectedSlot();
@@ -2648,8 +2724,9 @@ public final class Sector0Keybinds {
 			return true;
 		}
 
-		// Combat weapon actions (R reload, B fire mode, U/Shift+U tactical, J mag check)
-		if (weaponReload != null && weaponReload.consumeClick()) {
+		// Combat weapon actions (R reload, B fire mode, U/Shift+U tactical, J mag check, Y inspect, V melee bash)
+		if ((weaponReload != null && weaponReload.consumeClick()) || qa.repair()) {
+			ws.cancelInspectIfActive();
 			Sector0Network.send(new WeaponActionRequest(WeaponClientState.ACTION_RELOAD_START, (byte) -1));
 		}
 		if (weaponFireMode != null && weaponFireMode.consumeClick()) {
@@ -2663,6 +2740,21 @@ public final class Sector0Keybinds {
 			ws.triggerMagCheck(nowMs);
 			Sector0Network.send(new WeaponActionRequest(WeaponClientState.ACTION_MAG_CHECK, (byte) -1));
 			playWeaponUiSound(client, SFX_MAG_CHECK, 1.0f);
+		}
+		if ((weaponInspect != null && weaponInspect.consumeClick()) || qa.headlights()) {
+			if (ws.triggerInspect(nowMs)) {
+				Sector0Network.send(new PlayerMovementEvent(
+					buildCurrentMovementFlags(ws), Sector0Messages.MOVEMENT_EVENT_INSPECT, (byte) 0, (byte) 0
+				));
+			}
+		}
+		if ((weaponMeleeBash != null && weaponMeleeBash.consumeClick()) || qa.lrfPing()) {
+			if (ws.triggerMeleeBash(nowMs)) {
+				Sector0Network.send(new PlayerMovementEvent(
+					buildCurrentMovementFlags(ws), Sector0Messages.MOVEMENT_EVENT_MELEE_BASH, (byte) 0, (byte) 0
+				));
+				playWeaponUiSound(client, SFX_BARREL_BUMP, 1.12f);
+			}
 		}
 
 		// ADS (RMB) + Hold Breath (LCtrl) + ACOG 1x Backup Irons (LCtrl + RMB rising edge, or QA zoomCycle pulse)
@@ -2683,7 +2775,7 @@ public final class Sector0Keybinds {
 		}
 		prevMountedCover = mounted;
 
-		// Periodic/delta WeaponObstructionSync (0x35) including bit 3 = infantry_nvg_active
+		// Periodic/delta WeaponObstructionSync (0x35) + 0x36 PlayerMovementEvent heartbeat (5 Hz)
 		if (ws.shouldSendObstructionSync(nowMs)) {
 			Sector0Network.send(new WeaponObstructionSync(
 				Math.clamp(Math.round(ws.obstruction01() * 255.0f), 0, 255),
@@ -2691,12 +2783,18 @@ public final class Sector0Keybinds {
 				ws.buildTacticalFlags()
 			));
 		}
+		int movFlags = buildCurrentMovementFlags(ws);
+		if (ws.shouldSendMovementSync(movFlags, nowMs)) {
+			Sector0Network.send(new PlayerMovementEvent(
+				movFlags, Sector0Messages.MOVEMENT_EVENT_STATE_UPDATE, (byte) 0, (byte) 0
+			));
+		}
 
-		// Firing (LMB) — blocked if obstruction > 0.55, crawling, dive lockout, reloading, or still raising from sprint!
+		// Firing (LMB) — blocked if crawling, dive/draw/put_away/melee lockout, reloading, or still raising from sprint!
 		if (!lmbNow) {
 			ws.setSemiTriggerLatched(false);
 			ws.setDryFireLatched(false);
-		} else if (ws.physics().sprintBlend01() <= 0.16f && WeaponClientState.canEmitWeaponFireRequest(
+		} else if (!ws.isDrawOrPutAwayLocked() && ws.physics().sprintBlend01() <= 0.16f && WeaponClientState.canEmitWeaponFireRequest(
 			true, ws.isCustomizeMode(), ws.isReloading(), ws.obstruction01(), ws.physics().canFireFromStance()
 		)) {
 			if (!ws.hasRoundToFire()) {
@@ -3638,6 +3736,23 @@ public final class Sector0Keybinds {
 			}
 		}
 		return best;
+	}
+
+	private static int buildCurrentMovementFlags(WeaponClientState ws) {
+		int flags = 0;
+		if (ws.isSprintActive()) {
+			flags |= Sector0Messages.MOVEMENT_FLAG_SPRINTING;
+		}
+		if (ws.isTacSprinting()) {
+			flags |= Sector0Messages.MOVEMENT_FLAG_TAC_SPRINTING;
+		}
+		if (ws.isHoldBreathActive()) {
+			flags |= Sector0Messages.MOVEMENT_FLAG_HOLD_BREATH;
+		}
+		if (ws.isAdsActive()) {
+			flags |= Sector0Messages.MOVEMENT_FLAG_ADS_HELD;
+		}
+		return flags;
 	}
 
 	private static void resetEdges(boolean forceReleasePtt) {

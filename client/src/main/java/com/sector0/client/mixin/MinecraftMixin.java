@@ -7,6 +7,7 @@ import com.sector0.client.net.Sector0Network;
 import com.sector0.client.protocol.Sector0Messages.UavCameraSwitch;
 import com.sector0.client.radio.EquipmentWorldRenderer;
 import com.sector0.client.uav.UavCameraState;
+import com.sector0.client.weapon.WeaponClientState;
 import net.minecraft.client.CameraType;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
@@ -84,6 +85,26 @@ public abstract class MinecraftMixin {
 			while (this.options.keySwapOffhand.consumeClick()) {
 			}
 			this.options.keySwapOffhand.setDown(false);
+		}
+		// Intercept 1-9 hotbar keys for timed put_away -> switch -> draw/draw_first when holding a firearm!
+		Minecraft mc = (Minecraft) (Object) this;
+		boolean noScreen = this.gui == null || this.gui.screen() == null;
+		if (!seated && !uavSuppressed && mc.player != null && noScreen) {
+			WeaponClientState ws = Sector0ClientMod.weaponClientState();
+			boolean blocked = Sector0Keybinds.isGrenadePinActive() || ws.isCustomizeMode();
+			if (ws.isHoldingFirearm() && !blocked) {
+				int curSlot = mc.player.getInventory().getSelectedSlot();
+				for (int slotIdx = 0; slotIdx < this.options.keyHotbarSlots.length && slotIdx < 9; slotIdx++) {
+					KeyMapping hotbarKey = this.options.keyHotbarSlots[slotIdx];
+					if (hotbarKey.consumeClick()) {
+						while (hotbarKey.consumeClick()) {
+						}
+						if (!ws.requestHotbarSwitch(curSlot, slotIdx, true, false)) {
+							mc.player.getInventory().setSelectedSlot(slotIdx);
+						}
+					}
+				}
+			}
 		}
 		if (uavSuppressed) {
 			for (KeyMapping hotbarKey : this.options.keyHotbarSlots) {

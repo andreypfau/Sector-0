@@ -83,6 +83,8 @@
   "key.sector0.customize_weapon": "Customize Weapon (C)",
   "key.sector0.hold_breath": "Hold Breath (ADS)",
   "key.sector0.combat_roll": "Tactical Roll",
+  "key.sector0.weapon_inspect": "Inspect Weapon (Y)",
+  "key.sector0.melee_bash": "Rifle Melee Bash (V)",
   "item.sector0.ak12_2023": "AK-12 (2023 / 6P70M)",
   "item.sector0.m4a1_block2": "M4A1 SOPMOD Block II",
   "item.sector0.optic_1p87": "1P87 (Valday) Reflex Sight",

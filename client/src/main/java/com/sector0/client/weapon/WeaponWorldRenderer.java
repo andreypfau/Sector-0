@@ -386,17 +386,31 @@ public final class WeaponWorldRenderer {
 		float invU = WEAPON_1P_SCALE / rifleAssets.unitsPerMeter();
 		Matrix4f mirrorScale = new Matrix4f().scaling(-invU, invU, invU);
 
-		// Compute reload / mag-check / equip choreography so rifle body, bolt, magazine, and left arm move in sync
+		// Step 3-layer WeaponAnimationGraph at monitor FPS for silky CoD/TACZ curves, camera bone & foley timing
+		long nowNs = System.nanoTime();
+		float graphDtS = (lastGraphStepNs == 0L || (nowNs - lastGraphStepNs) > 150_000_000L)
+			? (1.0f / 60.0f)
+			: Math.clamp((nowNs - lastGraphStepNs) * 1e-9f, 0.0005f, 0.05f);
+		lastGraphStepNs = nowNs;
+		String baseLocomotionClip = selectBaseLocomotionClip(ws, phys);
+		ws.animationGraph().setBaseLocomotion(baseLocomotionClip, WeaponAnimationGraph.DEFAULT_CROSSFADE_S);
+		WeaponAnimationGraph.EvaluatedPose graphPose = ws.animationGraph().stepAndEvaluate(
+			rifleAssets.animations(), graphDtS, ws.adsProgress01()
+		);
+		ws.updateCameraBoneFromGraph(graphPose);
+		boolean graphDrivesAction = ws.animationGraph().isActionActive();
+
+		// Compute legacy fallback choreography ONLY if clip set lacks the requested action clip
 		Map<String, Matrix4f> restBones = resolveRawGeoBones(rifleAssets.geo(), Map.of());
 		Vector3f restLeftIkM = resolveAnchorLocalMeters(rifleAssets.geo(), restBones, mirrorScale, "hand_left_ik", 0.0f, 0.017f, -0.285f);
 		Vector3f restMagSlotM = resolveAnchorLocalMeters(rifleAssets.geo(), restBones, mirrorScale, "slot_mag", 0.0f, 0.02f, -0.125f);
 		Vector3f restChargeM = resolveAnchorLocalMeters(rifleAssets.geo(), restBones, mirrorScale, "charging_handle", 0.022f, 0.062f, -0.10f);
 		Vector3f restBoltCatchM = resolveAnchorLocalMeters(rifleAssets.geo(), restBones, mirrorScale, "bolt_catch", -0.022f, 0.044f, -0.083f);
-		ReloadPoseState reloadPose = computeActionChoreography(
-			rifleAssets.id(), ws, restLeftIkM, restMagSlotM, restChargeM, restBoltCatchM
-		);
+		ReloadPoseState reloadPose = graphDrivesAction
+			? ReloadPoseState.NONE
+			: computeActionChoreography(rifleAssets.id(), ws, restLeftIkM, restMagSlotM, restChargeM, restBoltCatchM);
 
-		Map<String, BoneMotion> baseMotions = buildRifleBoneMotions(rifleAssets, ws, hasOptic, reloadPose);
+		Map<String, BoneMotion> baseMotions = buildRifleBoneMotions(rifleAssets, ws, hasOptic, reloadPose, graphPose);
 		Map<String, Matrix4f> rawBaseBones = resolveRawGeoBones(rifleAssets.geo(), baseMotions);
 
 		float adsT = smoothstep(ws.adsProgress01());
@@ -502,14 +516,24 @@ public final class WeaponWorldRenderer {
 		rotYaw += phys.springYawDeg() * recoilPitchScale;
 		rotRoll += phys.springRollDeg() * (1.0f - adsT * 0.32f);
 
-		// Smoothly blended Sprint Low-Ready across chest with athletic arm-swing cadence
-		if (sprintT > 0.001f) {
-			posX += -0.074f * sprintT;
-			posY += -0.064f * sprintT;
-			posZ += 0.036f * sprintT;
-			rotYaw += 36.0f * sprintT;
-			rotPitch += -13.5f * sprintT;
-			rotRoll += 16.5f * sprintT;
+		// Smoothly blended Sprint Low-Ready across chest OR CoD MW high-ready diagonal Tactical Sprint
+		float tacT = smoothstep(ws.tacSprintBlend01()) * (1.0f - custT) * (1.0f - adsT);
+		float normalSprintT = sprintT * (1.0f - tacT);
+		if (normalSprintT > 0.001f) {
+			posX += -0.074f * normalSprintT;
+			posY += -0.064f * normalSprintT;
+			posZ += 0.036f * normalSprintT;
+			rotYaw += 36.0f * normalSprintT;
+			rotPitch += -13.5f * normalSprintT;
+			rotRoll += 16.5f * normalSprintT;
+		}
+		if (tacT > 0.001f) {
+			posX += -0.052f * tacT;
+			posY += 0.024f * tacT;
+			posZ += 0.028f * tacT;
+			rotYaw += 24.0f * tacT;
+			rotPitch += 38.0f * tacT;
+			rotRoll += -18.0f * tacT;
 		}
 
 		// Subtle elbow-braced framing when stationary prone (not ADS, not actively crawling)
@@ -772,12 +796,26 @@ public final class WeaponWorldRenderer {
 			}
 		}
 
+		// Render spare magazine on slot_mag_extra during keyframed tactical/empty reload dual-mag swap!
+		if (graphPose.showExtraMag()) {
+			String magId = attachments.get(AttachSlotKind.MAG.index());
+			if (magId != null && !magId.isEmpty()) {
+				WeaponModelAssets magAssets = reg.tryGetAttachment(magId).orElse(null);
+				Matrix4f extraSlotGeo = resolveAnchorFrameGeo(rifleAssets.geo(), rawBaseBones, "slot_mag_extra");
+				if (magAssets != null && extraSlotGeo != null) {
+					Map<String, Matrix4f> rawExtraMag = resolveRawGeoBones(magAssets.geo(), Map.of());
+					Matrix4f extraRootMat = new Matrix4f(mirrorScale).mul(extraSlotGeo);
+					submitGeoModelWithHeat(poseStack, collector, magAssets, rawExtraMag, extraRootMat, packedLight, 0xFFFFFFFF, 0, 0.0f, flirActive, false, null);
+				}
+			}
+		}
+
 		if (!projectedMagnifiedLens) {
 			ws.clearProjectedOcularLens();
 		}
 
-		// Render solid Minecraft 1P arms cleanly gripping pistol grip & mid-handguard (always visible in Approach A!)
-		if (!avatarState.isInvisible && avatarRenderer != null) {
+		// Render 2-segment 1P player arms (upper_arm + forearm + sleeves + 2-bone IK) driven by WeaponAnimationGraph
+		if (!avatarState.isInvisible && skinTex != null) {
 			Vector3f rightIkM = resolveAnchorLocalMeters(rifleAssets.geo(), rawBaseBones, mirrorScale, "hand_right_ik", 0.0f, -0.036f, 0.012f);
 			boolean hasVertGrip = "grip_rk1_vert".equals(attachments.get(AttachSlotKind.UNDERBARREL.index()));
 			Vector3f baseLeftFist = gripLeftHandLocalM != null
@@ -788,13 +826,44 @@ public final class WeaponWorldRenderer {
 				)
 				: resolveAnchorLocalMeters(rifleAssets.geo(), rawBaseBones, mirrorScale, "hand_left_ik", 0.0f, 0.017f, -0.285f)
 					.add(-0.008f, -0.064f, 0.064f);
-			Vector3f leftFistM = new Vector3f(baseLeftFist);
+			Vector3f rightFistM = new Vector3f(rightIkM.x + 0.008f, rightIkM.y - 0.028f, rightIkM.z + 0.018f);
+			Vector3f rightShoulderM = new Vector3f(rightFistM.x + 0.17f, rightFistM.y - 0.22f, rightFistM.z + 0.36f);
+			Vector3f leftFistM = new Vector3f(
+				baseLeftFist.x + 0.008f * adsT,
+				baseLeftFist.y - 0.018f * adsT,
+				baseLeftFist.z
+			);
+			Vector3f leftShoulderM = new Vector3f(
+				leftFistM.x - Mth.lerp(adsT, 0.20f, 0.13f),
+				leftFistM.y - Mth.lerp(adsT, 0.28f, 0.33f),
+				leftFistM.z + Mth.lerp(adsT, 0.33f, 0.27f)
+			);
+			// Apply animated 2-segment arm keyframe deltas from WeaponAnimationGraph (muted during ADS/customize lock)
+			float armAnimMask = (1.0f - custT) * (graphDrivesAction ? 1.0f : (1.0f - adsT * 0.75f));
+			if (armAnimMask > 1e-3f) {
+				BoneMotion rRoot = graphPose.boneMotions().get("right_arm_root");
+				BoneMotion rFore = graphPose.boneMotions().get("right_forearm");
+				BoneMotion lRoot = graphPose.boneMotions().get("left_arm_root");
+				BoneMotion lFore = graphPose.boneMotions().get("left_forearm");
+				if (rRoot != null) {
+					rightShoulderM.add(-rRoot.dx() * invU * armAnimMask, rRoot.dy() * invU * armAnimMask, rRoot.dz() * invU * armAnimMask);
+				}
+				if (rFore != null) {
+					rightFistM.add(-rFore.dx() * invU * armAnimMask, rFore.dy() * invU * armAnimMask, rFore.dz() * invU * armAnimMask);
+				}
+				if (lRoot != null) {
+					leftShoulderM.add(-lRoot.dx() * invU * armAnimMask, lRoot.dy() * invU * armAnimMask, lRoot.dz() * invU * armAnimMask);
+				}
+				if (lFore != null) {
+					leftFistM.add(-lFore.dx() * invU * armAnimMask, lFore.dy() * invU * armAnimMask, lFore.dz() * invU * armAnimMask);
+				}
+			}
 			if (reloadPose.leftHandBlend() > 1e-4f && reloadPose.leftHandOverrideM() != null) {
 				leftFistM.lerp(reloadPose.leftHandOverrideM(), reloadPose.leftHandBlend());
 			}
-			submitFirstPersonWeaponHands(
-				poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
-				rightIkM, leftFistM, adsT, hasVertGrip
+			FirstPersonArmRenderer.submitFirstPersonTwoSegmentArms(
+				poseStack, collector, avatarState, skinTex, packedLight,
+				rightShoulderM, rightFistM, leftShoulderM, leftFistM, adsT, hasVertGrip
 			);
 		}
 
@@ -1370,42 +1439,53 @@ public final class WeaponWorldRenderer {
 		return 1.0f;
 	}
 
+	private static long lastGraphStepNs;
+
+	private static String selectBaseLocomotionClip(WeaponClientState ws, WeaponProceduralPhysics phys) {
+		if (ws.isLocalCrawling()) {
+			return "crawl_loop";
+		}
+		if (ws.getLocalStance() == PlayerStance.PRONE) {
+			return "prone_idle";
+		}
+		if (ws.isTacSprinting() && phys.sprintBlend01() > 0.25f) {
+			return "tac_sprint_loop";
+		}
+		if (phys.sprintBlend01() > 0.25f) {
+			return "run_loop";
+		}
+		if (ws.adsProgress01() > 0.5f && phys.walkBobStrength01() > 0.15f) {
+			return "walk_aiming";
+		}
+		if (phys.walkBobStrength01() > 0.15f) {
+			float strafe = phys.strafeSmooth();
+			float fwd = phys.forwardSmooth();
+			if (Math.abs(strafe) > Math.abs(fwd) + 0.15f) {
+				return strafe > 0.0f ? "walk_strafe_r" : "walk_strafe_l";
+			}
+			return fwd < -0.15f ? "walk_backward" : "walk_forward";
+		}
+		if (ws.getLocalStance() == PlayerStance.CROUCHING) {
+			return "crouch_idle";
+		}
+		return "idle";
+	}
+
 	private static Map<String, BoneMotion> buildRifleBoneMotions(
 		WeaponModelAssets rifleAssets,
 		WeaponClientState ws,
 		boolean hasOptic,
-		ReloadPoseState reloadPose
+		ReloadPoseState reloadPose,
+		WeaponAnimationGraph.EvaluatedPose graphPose
 	) {
 		Map<String, BoneMotion> motions = new HashMap<>();
-		String clip = switch (ws.actionAnim()) {
-			case FIRE -> ws.isBoltLockedOpen() ? "fire_last_round" : "fire";
-			case RELOAD_TACTICAL -> "reload_tactical";
-			case RELOAD_DRY -> "reload_dry";
-			case MAG_CHECK -> "mag_check";
-			case FIRE_MODE_SWITCH -> "fire_mode_switch";
-			case TACTICAL_TOGGLE -> "tactical_toggle";
-			default -> "idle";
-		};
-		float animT = ws.actionAnim() == WeaponActionAnim.IDLE
-			? ((System.currentTimeMillis() & 0xFFFFFL) * 0.001f)
-			: ws.actionAnimTimeS();
-		motions.putAll(rifleAssets.animations().sampleAll(clip, animT));
-		// Remove weapon_body clip offsets during fire/reload/equip so procedural recoil & choreography never fight clips;
-		// strip slot_mag/bolt_carrier/charging_handle/bolt_catch during reload & mag-check to prevent double transforms.
-		if (ws.actionAnim() == WeaponActionAnim.FIRE
-			|| ws.actionAnim() == WeaponActionAnim.RELOAD_TACTICAL
-			|| ws.actionAnim() == WeaponActionAnim.RELOAD_DRY
-			|| ws.actionAnim() == WeaponActionAnim.MAG_CHECK
-			|| ws.actionAnim() == WeaponActionAnim.EQUIP) {
-			motions.remove("weapon_body");
+		if (graphPose != null && !graphPose.boneMotions().isEmpty()) {
+			motions.putAll(graphPose.boneMotions());
 		}
-		if (ws.actionAnim() == WeaponActionAnim.RELOAD_TACTICAL
-			|| ws.actionAnim() == WeaponActionAnim.RELOAD_DRY
-			|| ws.actionAnim() == WeaponActionAnim.MAG_CHECK) {
-			motions.remove("slot_mag");
-			motions.remove("bolt_carrier");
-			motions.remove("charging_handle");
-			motions.remove("bolt_catch");
+		// Never let idle/locomotion weapon_body clip displace tight optical ADS sightline!
+		if (ws.adsProgress01() > 0.4f && !ws.animationGraph().isActionActive()) {
+			motions.remove("weapon_body");
+			motions.remove("weapon_root");
 		}
 
 		// Fold M4A1 flip-up irons -90 deg whenever an optic is mounted

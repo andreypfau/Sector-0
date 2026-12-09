@@ -83,6 +83,8 @@
   "key.sector0.customize_weapon": "Кастомизация оружия (C)",
   "key.sector0.hold_breath": "Задержка дыхания (прицел)",
   "key.sector0.combat_roll": "Тактический перекат",
+  "key.sector0.weapon_inspect": "Осмотр оружия (Y)",
+  "key.sector0.melee_bash": "Удар прикладом (V)",
   "item.sector0.ak12_2023": "АК-12 (обр. 2023 / 6П70М)",
   "item.sector0.m4a1_block2": "M4A1 SOPMOD Block II",
   "item.sector0.optic_1p87": "Коллиматор 1П87 (Валдай)",

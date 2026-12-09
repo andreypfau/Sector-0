@@ -1524,7 +1524,9 @@ fn build_body_anim_sync_msg(
     let limp_bits: u16 = match med.0.limp_mode {
         LimpMode::None => 0,
         LimpMode::SingleLeg { left_injured: true } => 1,
-        LimpMode::SingleLeg { left_injured: false } => 2,
+        LimpMode::SingleLeg {
+            left_injured: false,
+        } => 2,
         LimpMode::BothLegs => 3,
     };
     flags |= (limp_bits & 0b11) << BODY_FLAG_LIMP_SHIFT;
@@ -3311,7 +3313,8 @@ fn handle_player_movement_event(
                     melee_ray = Some((
                         DVec3::new(
                             actor_pos.x,
-                            actor_pos.y + f64::from(stance.controller.current_eye_height_m()) * 0.72,
+                            actor_pos.y
+                                + f64::from(stance.controller.current_eye_height_m()) * 0.72,
                             actor_pos.z,
                         ),
                         fwd,
@@ -3415,7 +3418,8 @@ fn handle_player_movement_event(
         };
 
         if hit_player_first {
-            if let Some((victim_ent, victim_session, victim_net_id, dir, _, will_down)) = best_player
+            if let Some((victim_ent, victim_session, victim_net_id, dir, _, will_down)) =
+                best_player
             {
                 let imp = (dir.as_vec3() * 3.2 + Vec3::Y * 0.4).to_array();
                 med_damage.write(PlayerMedicalDamageEvent {
@@ -3677,7 +3681,8 @@ pub(crate) fn tick_weapon_runtimes(
             stance.tac_sprint_elapsed_s =
                 (stance.tac_sprint_elapsed_s + FIXED_TICK_DT_S).min(TAC_SPRINT_MAX_DURATION_S);
         } else {
-            stance.tac_sprint_elapsed_s = (stance.tac_sprint_elapsed_s - FIXED_TICK_DT_S * 1.5).max(0.0);
+            stance.tac_sprint_elapsed_s =
+                (stance.tac_sprint_elapsed_s - FIXED_TICK_DT_S * 1.5).max(0.0);
         }
 
         // 2) Mag-pack anti-dupe watchdog: close immediately on death/downed/vehicle/slot tamper.
@@ -3932,7 +3937,9 @@ pub(crate) fn tick_weapon_runtimes(
 
         // 6) Broadcast 0x39 PlayerBodyAnimSync on locomotion/action change or 5 Hz heartbeat while active.
         let body_sync = build_body_anim_sync_msg(net_id, med, &runtime, &stance);
-        let active_motion = (body_sync.locomotion_flags & (BODY_FLAG_MOVING | BODY_FLAG_ROLLING | BODY_FLAG_CRAWLING | BODY_FLAG_AIRBORNE)) != 0
+        let active_motion = (body_sync.locomotion_flags
+            & (BODY_FLAG_MOVING | BODY_FLAG_ROLLING | BODY_FLAG_CRAWLING | BODY_FLAG_AIRBORNE))
+            != 0
             || body_sync.action_kind != BODY_ACTION_NONE;
         let state_changed = body_sync.locomotion_flags != runtime.last_body_sync_flags
             || body_sync.action_kind != runtime.last_body_sync_action;

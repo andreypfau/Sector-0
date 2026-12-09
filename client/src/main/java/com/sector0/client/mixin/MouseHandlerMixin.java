@@ -80,6 +80,22 @@ public abstract class MouseHandlerMixin {
 					);
 					ci.cancel();
 				}
+				return;
+			}
+			// Timed put_away hotbar scroll queue when holding a Sector-0 firearm on foot!
+			if (ws.isHoldingFirearm() && !ws.isCustomizeMode() && !Sector0Keybinds.isGrenadePinActive()
+				&& this.minecraft != null && this.minecraft.player != null
+				&& (this.minecraft.gui == null || this.minecraft.gui.screen() == null)) {
+				double delta = vertical != 0.0 ? vertical : -horizontal;
+				if (Double.isFinite(delta) && delta != 0.0) {
+					int curSlot = this.minecraft.player.getInventory().getSelectedSlot();
+					int baseSlot = ws.pendingHotbarSlot() >= 0 ? ws.pendingHotbarSlot() : curSlot;
+					int step = delta > 0.0 ? -1 : 1;
+					int targetSlot = Math.floorMod(baseSlot + step, 9);
+					if (ws.requestHotbarSwitch(curSlot, targetSlot, true, false)) {
+						ci.cancel();
+					}
+				}
 			}
 			return;
 		}

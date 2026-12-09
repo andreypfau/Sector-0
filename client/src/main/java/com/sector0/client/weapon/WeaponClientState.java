@@ -1,6 +1,7 @@
 package com.sector0.client.weapon;
 
 import com.sector0.client.protocol.Sector0Messages.MagPackSessionSync;
+import com.sector0.client.protocol.Sector0Messages.PlayerCombatFlinch;
 import com.sector0.client.protocol.Sector0Messages.PlayerStanceSync;
 import com.sector0.client.protocol.Sector0Messages.PlayerWeaponVisualSync;
 import com.sector0.client.protocol.Sector0Messages.WeaponHitFeedback;
@@ -21,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -60,16 +62,28 @@ public final class WeaponClientState {
 	public record WeaponFoleyCue(int kind, boolean isM4) {
 	}
 
+	public static final float PUT_AWAY_DURATION_S = 0.25f;
+	public static final float DRAW_DURATION_S = 0.35f;
+	public static final float DRAW_FIRST_DURATION_S = 0.65f;
+	public static final float MELEE_BASH_DURATION_S = 0.48f;
+	public static final float TAC_SPRINT_MAX_DURATION_S = 4.0f;
+
 	public enum WeaponActionAnim {
 		IDLE,
 		EQUIP,
+		DRAW_FIRST,
+		PUT_AWAY,
 		FIRE,
 		RELOAD_TACTICAL,
 		RELOAD_DRY,
 		MAG_CHECK,
+		INSPECT,
+		INSPECT_EMPTY,
 		FIRE_MODE_SWITCH,
 		TACTICAL_TOGGLE,
-		ATTACH_SWAP
+		MELEE_BASH,
+		ATTACH_SWAP,
+		ROLL_TUCK
 	}
 
 	public record ProjectedSlotAnchor(
@@ -111,6 +125,8 @@ public final class WeaponClientState {
 	}
 
 	private final WeaponProceduralPhysics physics = new WeaponProceduralPhysics();
+	private final WeaponAnimationGraph animGraph = new WeaponAnimationGraph();
+	private final Set<Long> drawnWeaponNonces = ConcurrentHashMap.newKeySet();
 	private final Map<Integer, RemoteStanceState> remoteStances = new ConcurrentHashMap<>();
 	private final Map<Integer, PlayerWeaponVisualSync> remoteWeaponVisuals = new ConcurrentHashMap<>();
 	private final EnumMap<AttachSlotKind, ProjectedSlotAnchor> slotAnchors = new EnumMap<>(AttachSlotKind.class);
@@ -148,6 +164,27 @@ public final class WeaponClientState {
 	private ObstructionPose obstructionPose = ObstructionPose.CLEAR;
 	private boolean barrelBumpedThisContact;
 	private boolean sprintActive;
+	private boolean tacSprintActive;
+	private float tacSprintBlend01;
+	private float tacSprintElapsedS;
+	private int pendingHotbarSlot = -1;
+	private float hotbarPutAwayRemainingS;
+	private boolean pendingHolsterPacket;
+	private boolean pendingDrawPacket;
+	private float meleeCooldownS;
+	private float drawLockoutS;
+	private float cameraBonePitchDeg;
+	private float cameraBoneYawDeg;
+	private float cameraBoneRollDeg;
+	private float cameraBoneOffsetXM;
+	private float cameraBoneOffsetYM;
+	private float cameraBoneOffsetZM;
+	private float flinchPitchDeg;
+	private float flinchYawDeg;
+	private float flinchRollDeg;
+	private long lastMovementSyncMs;
+	private int lastSentMovementFlags = -1;
+	private boolean wasGroundedForAnim = true;
 
 	private boolean customizeMode;
 	private int customizeWeaponSlot = -1;
@@ -207,8 +244,14 @@ public final class WeaponClientState {
 		return physics;
 	}
 
+	public WeaponAnimationGraph animationGraph() {
+		return animGraph;
+	}
+
 	public synchronized void clear() {
 		physics.reset();
+		animGraph.reset();
+		drawnWeaponNonces.clear();
 		remoteStances.clear();
 		remoteWeaponVisuals.clear();
 		slotAnchors.clear();
@@ -242,6 +285,27 @@ public final class WeaponClientState {
 		obstructionPose = ObstructionPose.CLEAR;
 		barrelBumpedThisContact = false;
 		sprintActive = false;
+		tacSprintActive = false;
+		tacSprintBlend01 = 0.0f;
+		tacSprintElapsedS = 0.0f;
+		pendingHotbarSlot = -1;
+		hotbarPutAwayRemainingS = 0.0f;
+		pendingHolsterPacket = false;
+		pendingDrawPacket = false;
+		meleeCooldownS = 0.0f;
+		drawLockoutS = 0.0f;
+		cameraBonePitchDeg = 0.0f;
+		cameraBoneYawDeg = 0.0f;
+		cameraBoneRollDeg = 0.0f;
+		cameraBoneOffsetXM = 0.0f;
+		cameraBoneOffsetYM = 0.0f;
+		cameraBoneOffsetZM = 0.0f;
+		flinchPitchDeg = 0.0f;
+		flinchYawDeg = 0.0f;
+		flinchRollDeg = 0.0f;
+		lastMovementSyncMs = 0L;
+		lastSentMovementFlags = -1;
+		wasGroundedForAnim = true;
 		customizeMode = false;
 		customizeWeaponSlot = -1;
 		selectedSlotKind = AttachSlotKind.OPTIC;
@@ -457,7 +521,17 @@ public final class WeaponClientState {
 				if (itemNonce != 0L) {
 					this.lastHeldItemNonce = itemNonce;
 				}
-				startActionAnim(WeaponActionAnim.EQUIP, 0.45f);
+				this.pendingHotbarSlot = -1;
+				this.hotbarPutAwayRemainingS = 0.0f;
+				boolean firstDraw = itemNonce != 0L && drawnWeaponNonces.add(itemNonce);
+				if (firstDraw) {
+					this.drawLockoutS = Math.max(this.drawLockoutS, 0.55f);
+					startActionAnim(WeaponActionAnim.DRAW_FIRST, DRAW_FIRST_DURATION_S);
+				} else {
+					this.drawLockoutS = Math.max(this.drawLockoutS, DRAW_DURATION_S);
+					startActionAnim(WeaponActionAnim.EQUIP, DRAW_DURATION_S);
+				}
+				this.pendingDrawPacket = true;
 				if (fallbackAttachments != null && fallbackAttachments.length == 5) {
 					System.arraycopy(fallbackAttachments, 0, this.activeAttachments, 0, 5);
 				}
@@ -538,7 +612,15 @@ public final class WeaponClientState {
 			this.reloadRemainingMs = 0;
 			this.heat01 = 0.0f;
 			physics.setHeat01(0.0f);
-			startActionAnim(WeaponActionAnim.EQUIP, 0.45f);
+			boolean firstDraw = itemNonce != 0L && drawnWeaponNonces.add(itemNonce);
+			if (firstDraw) {
+				this.drawLockoutS = Math.max(this.drawLockoutS, 0.55f);
+				startActionAnim(WeaponActionAnim.DRAW_FIRST, DRAW_FIRST_DURATION_S);
+			} else {
+				this.drawLockoutS = Math.max(this.drawLockoutS, DRAW_DURATION_S);
+				startActionAnim(WeaponActionAnim.EQUIP, DRAW_DURATION_S);
+			}
+			this.pendingDrawPacket = true;
 		}
 	}
 
@@ -686,11 +768,45 @@ public final class WeaponClientState {
 		if (attachSwapAnimS > 0.0f) {
 			attachSwapAnimS = Math.max(0.0f, attachSwapAnimS - dtS);
 		}
+		if (meleeCooldownS > 0.0f) {
+			meleeCooldownS = Math.max(0.0f, meleeCooldownS - dtS);
+		}
+		if (drawLockoutS > 0.0f) {
+			drawLockoutS = Math.max(0.0f, drawLockoutS - dtS);
+		}
+		if (tacSprintActive) {
+			tacSprintElapsedS = Math.min(TAC_SPRINT_MAX_DURATION_S, tacSprintElapsedS + dtS);
+			if (tacSprintElapsedS >= TAC_SPRINT_MAX_DURATION_S) {
+				tacSprintActive = false;
+			}
+		} else {
+			tacSprintElapsedS = Math.max(0.0f, tacSprintElapsedS - dtS * 1.6f);
+		}
+		float targetTac = (tacSprintActive && sprintActive && !customizeMode && adsProgress01 < 0.15f && !isReloading()) ? 1.0f : 0.0f;
+		float tacRate = dtS / (targetTac > tacSprintBlend01 ? 0.18f : 0.22f);
+		tacSprintBlend01 = targetTac > tacSprintBlend01
+			? Math.min(targetTac, tacSprintBlend01 + tacRate)
+			: Math.max(targetTac, tacSprintBlend01 - tacRate);
+
+		// Exponential decay for melee/shock combat flinch camera impulse
+		float flinchDecay = (float) Math.exp(-dtS * 9.5f);
+		flinchPitchDeg *= flinchDecay;
+		flinchYawDeg *= flinchDecay;
+		flinchRollDeg *= flinchDecay;
+		if (Math.abs(flinchPitchDeg) < 0.01f) {
+			flinchPitchDeg = 0.0f;
+		}
+		if (Math.abs(flinchYawDeg) < 0.01f) {
+			flinchYawDeg = 0.0f;
+		}
+		if (Math.abs(flinchRollDeg) < 0.01f) {
+			flinchRollDeg = 0.0f;
+		}
 
 		if (actionAnim != WeaponActionAnim.IDLE) {
 			actionAnimTimeS += dtS;
 			emitReloadFoleyForCurrentPhase();
-			if (actionAnimDurationS > 0.0f && actionAnimTimeS >= actionAnimDurationS) {
+			if (actionAnim != WeaponActionAnim.PUT_AWAY && actionAnimDurationS > 0.0f && actionAnimTimeS >= actionAnimDurationS) {
 				clearActionAnimInternal();
 			}
 		}
@@ -741,9 +857,12 @@ public final class WeaponClientState {
 		if (!wasBoltLocked && this.boltLockedOpen && isCurrentWeaponM4()) {
 			enqueueFoleyCue(FOLEY_BOLT_LOCK_M4, true);
 		}
-		if (actionAnim == WeaponActionAnim.IDLE || actionAnim == WeaponActionAnim.FIRE) {
+		if (actionAnim == WeaponActionAnim.IDLE || actionAnim == WeaponActionAnim.FIRE
+			|| actionAnim == WeaponActionAnim.INSPECT || actionAnim == WeaponActionAnim.INSPECT_EMPTY) {
 			startActionAnim(WeaponActionAnim.FIRE, 0.09f);
 		}
+		String fireClip = boltLockedOpen ? "fire_last_round" : (adsProgress01 > 0.5f ? "fire_ads" : "fire");
+		animGraph.triggerAdditive(fireClip, 1.0f);
 		if (weapon != null) {
 			physics.onShot(weapon, attachVMult, attachHMult, localStance, localMounted, medRecoilMult, rngSigned);
 		} else {
@@ -783,6 +902,37 @@ public final class WeaponClientState {
 		} else if (this.actionAnim == WeaponActionAnim.TACTICAL_TOGGLE) {
 			enqueueFoleyCue(FOLEY_TACTICAL_SWITCH, isCurrentWeaponM4());
 		}
+		String clipName = mapActionToClipName(this.actionAnim);
+		if (clipName != null) {
+			float fade = (this.actionAnim == WeaponActionAnim.PUT_AWAY || this.actionAnim == WeaponActionAnim.MELEE_BASH)
+				? 0.06f
+				: WeaponAnimationGraph.DEFAULT_CROSSFADE_S;
+			animGraph.triggerAction(clipName, fade, 1.0f);
+		} else if (this.actionAnim == WeaponActionAnim.IDLE) {
+			animGraph.cancelAction(0.08f);
+		}
+	}
+
+	private static String mapActionToClipName(WeaponActionAnim anim) {
+		if (anim == null) {
+			return null;
+		}
+		return switch (anim) {
+			case EQUIP -> "draw";
+			case DRAW_FIRST -> "draw_first";
+			case PUT_AWAY -> "put_away";
+			case RELOAD_TACTICAL -> "reload_tactical";
+			case RELOAD_DRY -> "reload_empty";
+			case MAG_CHECK -> "mag_check";
+			case INSPECT -> "inspect";
+			case INSPECT_EMPTY -> "inspect_empty";
+			case FIRE_MODE_SWITCH -> "fire_mode_switch";
+			case TACTICAL_TOGGLE -> "tactical_toggle";
+			case MELEE_BASH -> "melee_bash";
+			case ATTACH_SWAP -> "attach_swap";
+			case ROLL_TUCK -> "roll_tuck";
+			case IDLE, FIRE -> null;
+		};
 	}
 
 	public synchronized List<WeaponFoleyCue> drainPendingFoleyCues() {
@@ -1428,5 +1578,291 @@ public final class WeaponClientState {
 		boolean stanceCanFire
 	) {
 		return holdingFirearm && !customizeMode && !reloading && stanceCanFire;
+	}
+
+	// --- Block 2: Timed put_away/draw/draw_first hotbar queue, inspect, melee bash, tac-sprint, camera bone & flinch ---
+
+	public synchronized boolean requestHotbarSwitch(
+		int currentSlot,
+		int targetSlot,
+		boolean holdingWeapon,
+		boolean blockedByScreenOrGrenade
+	) {
+		if (targetSlot < 0 || targetSlot > 8) {
+			return false;
+		}
+		if (blockedByScreenOrGrenade) {
+			cancelPendingHotbarSwitch();
+			return false;
+		}
+		if (targetSlot == currentSlot) {
+			if (pendingHotbarSlot >= 0) {
+				cancelPendingHotbarSwitch();
+				return true;
+			}
+			return false;
+		}
+		if (!holdingWeapon) {
+			cancelPendingHotbarSwitch();
+			return false;
+		}
+		boolean alreadyHolstering = pendingHotbarSlot >= 0 && actionAnim == WeaponActionAnim.PUT_AWAY;
+		pendingHotbarSlot = targetSlot;
+		if (!alreadyHolstering) {
+			hotbarPutAwayRemainingS = PUT_AWAY_DURATION_S;
+			adsActive = false;
+			holdBreathActive = false;
+			customizeMode = false;
+			startActionAnim(WeaponActionAnim.PUT_AWAY, PUT_AWAY_DURATION_S);
+			pendingHolsterPacket = true;
+		}
+		return true;
+	}
+
+	public synchronized boolean requestHotbarSwitch(int targetSlot, boolean holdingWeapon, boolean blockedByScreenOrGrenade) {
+		return requestHotbarSwitch(lastHeldSlotIndex, targetSlot, holdingWeapon, blockedByScreenOrGrenade);
+	}
+
+	public synchronized void cancelPendingHotbarSwitch() {
+		pendingHotbarSlot = -1;
+		hotbarPutAwayRemainingS = 0.0f;
+		if (actionAnim == WeaponActionAnim.PUT_AWAY) {
+			clearActionAnimInternal();
+			animGraph.cancelAction(0.08f);
+		}
+	}
+
+	public synchronized int pendingHotbarSlot() {
+		return pendingHotbarSlot;
+	}
+
+	public synchronized int tickHotbarQueue(float dtS) {
+		if (pendingHotbarSlot < 0) {
+			return -1;
+		}
+		float dt = Float.isFinite(dtS) ? Math.max(0.0f, dtS) : 0.0f;
+		hotbarPutAwayRemainingS -= dt;
+		if (hotbarPutAwayRemainingS <= 0.0f) {
+			int ready = pendingHotbarSlot;
+			pendingHotbarSlot = -1;
+			hotbarPutAwayRemainingS = 0.0f;
+			if (actionAnim == WeaponActionAnim.PUT_AWAY) {
+				clearActionAnimInternal();
+			}
+			return ready;
+		}
+		return -1;
+	}
+
+	public boolean hasPlayedDrawFirst(long weaponNonce) {
+		return weaponNonce != 0L && drawnWeaponNonces.contains(weaponNonce);
+	}
+
+	public void markDrawFirstPlayed(long weaponNonce) {
+		if (weaponNonce != 0L) {
+			drawnWeaponNonces.add(weaponNonce);
+		}
+	}
+
+	public synchronized boolean consumePendingHolsterPacket() {
+		boolean v = pendingHolsterPacket;
+		pendingHolsterPacket = false;
+		return v;
+	}
+
+	public synchronized boolean consumePendingDrawPacket() {
+		boolean v = pendingDrawPacket;
+		pendingDrawPacket = false;
+		return v;
+	}
+
+	public synchronized boolean isDrawOrPutAwayLocked() {
+		return drawLockoutS > 0.0f || pendingHotbarSlot >= 0 || actionAnim == WeaponActionAnim.PUT_AWAY
+			|| actionAnim == WeaponActionAnim.MELEE_BASH;
+	}
+
+	public synchronized boolean isTacSprinting() {
+		return tacSprintActive && sprintActive;
+	}
+
+	public synchronized void setTacSprinting(boolean active) {
+		if (active && tacSprintElapsedS < TAC_SPRINT_MAX_DURATION_S - 0.15f) {
+			this.tacSprintActive = true;
+		} else if (!active) {
+			this.tacSprintActive = false;
+		}
+	}
+
+	public synchronized float tacSprintBlend01() {
+		return tacSprintBlend01;
+	}
+
+	public synchronized boolean triggerInspect(long nowMs) {
+		if (!isHoldingFirearm() || isReloading() || isCustomizeMode() || pendingHotbarSlot >= 0) {
+			return false;
+		}
+		boolean empty = !hasRoundToFire();
+		startActionAnim(empty ? WeaponActionAnim.INSPECT_EMPTY : WeaponActionAnim.INSPECT, empty ? 2.20f : 2.40f);
+		return true;
+	}
+
+	public synchronized void cancelInspectIfActive() {
+		if (actionAnim == WeaponActionAnim.INSPECT || actionAnim == WeaponActionAnim.INSPECT_EMPTY) {
+			clearActionAnimInternal();
+			animGraph.cancelAction(0.08f);
+		}
+	}
+
+	public synchronized boolean triggerMeleeBash(long nowMs) {
+		if (!isHoldingFirearm() || meleeCooldownS > 0.0f || isCustomizeMode() || pendingHotbarSlot >= 0) {
+			return false;
+		}
+		meleeCooldownS = MELEE_BASH_DURATION_S;
+		adsActive = false;
+		holdBreathActive = false;
+		startActionAnim(WeaponActionAnim.MELEE_BASH, MELEE_BASH_DURATION_S);
+		return true;
+	}
+
+	public synchronized void triggerRollTuck() {
+		if (isHoldingFirearm()) {
+			startActionAnim(WeaponActionAnim.ROLL_TUCK, WeaponProceduralPhysics.ROLL_DURATION_S);
+		}
+	}
+
+	public synchronized void applyCombatFlinch(PlayerCombatFlinch flinch) {
+		if (flinch == null) {
+			return;
+		}
+		float strength = Float.isFinite(flinch.strength01()) ? Math.clamp(flinch.strength01(), 0.0f, 1.5f) : 0.7f;
+		float[] dir = flinch.dir();
+		float dx = (dir != null && dir.length >= 3 && Float.isFinite(dir[0])) ? dir[0] : 0.0f;
+		float dz = (dir != null && dir.length >= 3 && Float.isFinite(dir[2])) ? dir[2] : -1.0f;
+		if (flinch.cancelAds()) {
+			adsActive = false;
+			holdBreathActive = false;
+			adsProgress01 = Math.min(adsProgress01, 0.25f);
+		}
+		flinchPitchDeg = Math.clamp(flinchPitchDeg - 7.5f * strength, -14.0f, 14.0f);
+		flinchYawDeg = Math.clamp(flinchYawDeg + (dx >= 0.0f ? 5.2f : -5.2f) * strength, -12.0f, 12.0f);
+		flinchRollDeg = Math.clamp(flinchRollDeg + (dz >= 0.0f ? 6.5f : -6.5f) * strength, -14.0f, 14.0f);
+	}
+
+	public synchronized void updateCameraBoneFromGraph(WeaponAnimationGraph.EvaluatedPose pose) {
+		if (pose == null) {
+			cameraBonePitchDeg = 0.0f;
+			cameraBoneYawDeg = 0.0f;
+			cameraBoneRollDeg = 0.0f;
+			cameraBoneOffsetXM = 0.0f;
+			cameraBoneOffsetYM = 0.0f;
+			cameraBoneOffsetZM = 0.0f;
+			return;
+		}
+		cameraBonePitchDeg = pose.cameraPitchDeg();
+		cameraBoneYawDeg = pose.cameraYawDeg();
+		cameraBoneRollDeg = pose.cameraRollDeg();
+		cameraBoneOffsetXM = pose.cameraOffsetXM();
+		cameraBoneOffsetYM = pose.cameraOffsetYM();
+		cameraBoneOffsetZM = pose.cameraOffsetZM();
+		boolean isM4 = isCurrentWeaponM4();
+		for (String eff : pose.triggeredSoundEffects()) {
+			enqueueGraphSoundCue(eff, isM4);
+		}
+	}
+
+	private void enqueueGraphSoundCue(String effectId, boolean isM4) {
+		if (effectId == null || effectId.isEmpty()) {
+			return;
+		}
+		switch (effectId) {
+			case "mag_out", "mag_release" -> {
+				if (!foleyMagOutFired) {
+					foleyMagOutFired = true;
+					enqueueFoleyCue(FOLEY_MAG_OUT, isM4);
+				}
+			}
+			case "mag_in", "mag_seat" -> {
+				if (!foleyMagInFired) {
+					foleyMagInFired = true;
+					enqueueFoleyCue(FOLEY_MAG_IN, isM4);
+				}
+			}
+			case "bolt_back", "bolt_forward", "draw_rack" -> {
+				if (!foleyBoltRackFired) {
+					foleyBoltRackFired = true;
+					enqueueFoleyCue(FOLEY_AK_BOLT_RACK, isM4);
+				}
+			}
+			case "bolt_release" -> {
+				if (!foleyBoltRackFired) {
+					foleyBoltRackFired = true;
+					enqueueFoleyCue(FOLEY_M4_BOLT_RELEASE, isM4);
+				}
+			}
+			case "selector_click" -> enqueueFoleyCue(FOLEY_SELECTOR_CLICK, isM4);
+			case "tactical_click", "inspect_tap", "bash_whoosh", "draw_rustle", "put_away" ->
+				enqueueFoleyCue(FOLEY_TACTICAL_SWITCH, isM4);
+			default -> {}
+		}
+	}
+
+	public synchronized float cameraBonePitchDeg() {
+		return cameraBonePitchDeg;
+	}
+
+	public synchronized float cameraBoneYawDeg() {
+		return cameraBoneYawDeg;
+	}
+
+	public synchronized float cameraBoneRollDeg() {
+		return cameraBoneRollDeg;
+	}
+
+	public synchronized float cameraBoneOffsetXM() {
+		return cameraBoneOffsetXM;
+	}
+
+	public synchronized float cameraBoneOffsetYM() {
+		return cameraBoneOffsetYM;
+	}
+
+	public synchronized float cameraBoneOffsetZM() {
+		return cameraBoneOffsetZM;
+	}
+
+	public synchronized float flinchPitchDeg() {
+		return flinchPitchDeg;
+	}
+
+	public synchronized float flinchYawDeg() {
+		return flinchYawDeg;
+	}
+
+	public synchronized float flinchRollDeg() {
+		return flinchRollDeg;
+	}
+
+	public synchronized boolean shouldSendMovementSync(int movementFlags, long nowMs) {
+		if (movementFlags != lastSentMovementFlags) {
+			lastSentMovementFlags = movementFlags;
+			lastMovementSyncMs = nowMs;
+			return true;
+		}
+		if (movementFlags != 0 && (nowMs - lastMovementSyncMs) >= 200L) {
+			lastMovementSyncMs = nowMs;
+			return true;
+		}
+		return false;
+	}
+
+	public synchronized boolean pollLandingTransition(boolean onGround, float velYMps) {
+		boolean landed = onGround && !wasGroundedForAnim;
+		if (!onGround && wasGroundedForAnim && velYMps > 0.15f) {
+			animGraph.triggerAdditive("jump_start", 1.0f);
+		} else if (landed) {
+			animGraph.triggerAdditive(velYMps < -6.5f ? "land_heavy" : "land_soft", 1.0f);
+		}
+		wasGroundedForAnim = onGround;
+		return landed;
 	}
 }

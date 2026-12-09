@@ -75,9 +75,13 @@ class WeaponCustomizeSlotResolverTest {
 	@Test
 	void keybindMatrixHasZeroConflictWithVehicleRadioMedicalAndVanillaChat() {
 		List<KeybindEntry> matrix = Sector0Keybinds.infantryWeaponKeybindMatrix();
-		assertEquals(9, matrix.size());
+		assertEquals(11, matrix.size());
 		assertEquals(InputConstants.KEY_C, Sector0Keybinds.DEFAULT_KEY_CUSTOMIZE);
 		assertEquals(InputConstants.KEY_CAPSLOCK, Sector0Keybinds.DEFAULT_KEY_ROLL);
+		assertEquals(InputConstants.KEY_Y, Sector0Keybinds.DEFAULT_KEY_INSPECT);
+		assertEquals(InputConstants.KEY_V, Sector0Keybinds.DEFAULT_KEY_MELEE_BASH);
+		assertTrue(Sector0Keybinds.shouldTriggerMeleeBashOverUavFeed(true));
+		assertFalse(Sector0Keybinds.shouldTriggerMeleeBashOverUavFeed(false));
 
 		// Every infantry weapon key must be distinct and strictly gated to on-foot (!seatedBefore)
 		Set<Integer> seenKeys = new HashSet<>();
