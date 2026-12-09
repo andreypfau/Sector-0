@@ -1,0 +1,219 @@
+package com.sector0.client.render;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import com.sector0.client.gear.GearClientState;
+import com.sector0.client.gear.GearClientState.ThirdPersonGearArms;
+import com.sector0.client.medical.MedicalAssetRegistry;
+import com.sector0.client.medical.MedicalClientState;
+import com.sector0.client.medical.MedicalPoseAnimator;
+import com.sector0.client.protocol.Sector0Codec;
+import com.sector0.client.protocol.Sector0Messages;
+import com.sector0.client.protocol.Sector0Messages.PlayerBodyAnimSync;
+import com.sector0.client.protocol.Sector0ProtocolException;
+import com.sector0.client.radio.EquipmentAssetRegistry;
+import com.sector0.client.radio.EquipmentWorldRenderer;
+import com.sector0.client.radio.EquipmentWorldRenderer.FirstPersonItemFraming;
+import com.sector0.client.radio.EquipmentWorldRenderer.GeoBounds;
+import com.sector0.client.render.ArticulatedPlayerPose.Pose11;
+import com.sector0.client.render.ArticulatedPlayerPose.PoseInput;
+import com.sector0.client.render.HeldItemPoseLibrary.HoldStyle;
+import com.sector0.client.render.HeldItemPoseLibrary.ThirdPersonHeldOverlay;
+import com.sector0.client.weapon.WeaponAssetRegistry;
+import java.util.ArrayList;
+import java.util.List;
+import org.joml.Matrix4f;
+import org.joml.Vector3f;
+import org.junit.jupiter.api.Test;
+
+final class HeldItemPosesAndGripsTest {
+
+	@Test
+	void allNonFirearmHeldItemsHaveNaturalBentElbow3pPoses() {
+		List<String> nonFirearms = new ArrayList<>();
+		nonFirearms.addAll(EquipmentAssetRegistry.CREATIVE_EQUIPMENT_ITEM_IDS);
+		nonFirearms.addAll(MedicalAssetRegistry.CREATIVE_MEDICAL_ITEM_IDS);
+		nonFirearms.addAll(WeaponAssetRegistry.CREATIVE_MAGAZINE_IDS);
+		nonFirearms.addAll(WeaponAssetRegistry.AMMO_BOX_IDS);
+		nonFirearms.addAll(WeaponAssetRegistry.CREATIVE_ATTACHMENT_IDS);
+		assertEquals(66, nonFirearms.size(), "Expected all 66 non-firearm held items (68 total minus 2 rifles)");
+
+		Pose11 idleBase = ArticulatedPlayerPose.solve(new PoseInput(
+			0, 0, 0, 0, 1.0f,
+			false, true, false, false, false, false, false, false, false,
+			false, false, false, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+		));
+
+		for (String id : nonFirearms) {
+			HoldStyle style = HeldItemPoseLibrary.classifyHoldStyle(id);
+			assertNotEquals(HoldStyle.NONE, style, "Missing HoldStyle for item " + id);
+			HeldItemPoseLibrary.Context ctx = new HeldItemPoseLibrary.Context(
+				id, null, true,
+				Sector0Messages.BODY_ACTION_NONE, 0.0f,
+				MedicalClientState.ANIM_NONE, "",
+				false, false, false, false, 0.0f, 0.0f,
+				0.0f, 0.0f, 1.2f, false, false, false
+			);
+			ThirdPersonHeldOverlay ov = HeldItemPoseLibrary.solve(ctx);
+			assertNotNull(ov, "Expected explicit 3P held pose for " + id);
+			assertNotNull(ov.rightArmUpper(), "Right upper arm required for " + id);
+			assertNotNull(ov.rightArmLower(), "Right elbow required for " + id);
+			assertTrue(ov.rightArmLower().rotXDeg() >= 64.0f,
+				"Item " + id + " must bend elbow naturally (>= 64 deg), got " + ov.rightArmLower().rotXDeg());
+			assertTrue(ov.rightArmUpper().rotXDeg() < -8.0f && ov.rightArmUpper().rotXDeg() > -45.0f,
+				"Item " + id + " upper arm should rest comfortably tucked, got " + ov.rightArmUpper().rotXDeg());
+			if (ov.twoHandedCarry()) {
+				assertNotNull(ov.leftArmUpper(), "2H item " + id + " must pose left upper arm");
+				assertNotNull(ov.leftArmLower(), "2H item " + id + " must pose left elbow");
+				assertTrue(ov.leftArmLower().rotXDeg() >= 70.0f, "2H item " + id + " left elbow must bend naturally");
+			}
+			Pose11 combined = HeldItemPoseLibrary.applyOverlay(idleBase, ov);
+			assertTrue(Float.isFinite(combined.rightArmUpper().rotXDeg()));
+		}
+	}
+
+	@Test
+	void activeMedicalRadioGrenadeAndBodyActionsProduceExpressive3pPoses() {
+		// Radio TX lifts cleanly to jaw/cheek
+		ThirdPersonHeldOverlay radioTx = HeldItemPoseLibrary.solve(new HeldItemPoseLibrary.Context(
+			EquipmentAssetRegistry.ID_TACTICAL_RADIO, null, true,
+			0, 0.0f, 0, "", true, false, false, false, 0, 0, 0, 0, 1.0f, false, false, false
+		));
+		assertNotNull(radioTx);
+		assertTrue(radioTx.rightArmUpper().rotXDeg() <= -60.0f);
+		assertTrue(radioTx.rightArmLower().rotXDeg() >= 105.0f);
+
+		// Grenade cook cocks throwing arm high over shoulder & twists torso
+		ThirdPersonHeldOverlay cook = HeldItemPoseLibrary.solve(new HeldItemPoseLibrary.Context(
+			EquipmentAssetRegistry.ID_M67_GRENADE, null, true,
+			0, 0.0f, 0, "", false, true, true, false, 0, 0, 0, 0, 1.0f, false, false, false
+		));
+		assertNotNull(cook);
+		assertTrue(cook.rightArmUpper().rotXDeg() <= -118.0f);
+		assertTrue(cook.torsoYawBiasDeg() >= 18.0f);
+
+		// All 7 PeerMedicalVisualSync anim kinds produce distinct poses, and surgery/ally/vomit crouch
+		for (int kind = 1; kind <= 7; kind++) {
+			String item = kind == MedicalClientState.ANIM_SELF_EAT_DRINK
+				? MedicalAssetRegistry.ID_WATER_BOTTLE
+				: MedicalAssetRegistry.ID_ASEPTIC_BANDAGE;
+			ThirdPersonHeldOverlay medOv = HeldItemPoseLibrary.solve(new HeldItemPoseLibrary.Context(
+				item, null, true, 0, 0.0f, kind, item,
+				false, false, false, false, 0, 0, 0, 0, 0.6f, false, false, false
+			));
+			assertNotNull(medOv, "Expected 3P medical overlay for animKind=" + kind);
+			boolean expectsCrouch = kind == MedicalClientState.ANIM_SELF_SURGERY
+				|| kind == MedicalClientState.ANIM_TREAT_ALLY_KNEEL
+				|| kind == MedicalClientState.ANIM_VOMIT_BEND;
+			assertEquals(expectsCrouch, medOv.crouchOverride(), "Crouch mismatch for animKind=" + kind);
+		}
+
+		// Spoon-eaten MRE differs from bottle drinking (left hand scoops while right holds pouch!)
+		ThirdPersonHeldOverlay drinkOv = HeldItemPoseLibrary.solve(new HeldItemPoseLibrary.Context(
+			MedicalAssetRegistry.ID_WATER_BOTTLE, null, true, 0, 0.0f,
+			MedicalClientState.ANIM_SELF_EAT_DRINK, MedicalAssetRegistry.ID_WATER_BOTTLE,
+			false, false, false, false, 0, 0, 0, 0, 0.4f, false, false, false
+		));
+		ThirdPersonHeldOverlay mreOv = HeldItemPoseLibrary.solve(new HeldItemPoseLibrary.Context(
+			MedicalAssetRegistry.ID_MRE_RATION, null, true, 0, 0.0f,
+			MedicalClientState.ANIM_SELF_EAT_DRINK, MedicalAssetRegistry.ID_MRE_RATION,
+			false, false, false, false, 0, 0, 0, 0, 0.4f, false, false, false
+		));
+		assertNotNull(drinkOv);
+		assertNotNull(mreOv);
+		assertTrue(drinkOv.rightArmUpper().rotXDeg() < mreOv.rightArmUpper().rotXDeg(),
+			"Drinking raises right arm higher to mouth than holding MRE pouch");
+		assertTrue(mreOv.leftArmUpper().rotXDeg() < drinkOv.leftArmUpper().rotXDeg(),
+			"Eating MRE lifts left spoon arm higher than drink off-hand");
+
+		// New synced body actions 12..16 all solve cleanly
+		for (int act = Sector0Messages.BODY_ACTION_MAG_PACK; act <= Sector0Messages.BODY_ACTION_GOGGLES_TOGGLE; act++) {
+			ThirdPersonHeldOverlay actOv = HeldItemPoseLibrary.solve(new HeldItemPoseLibrary.Context(
+				null, null, true, act, 0.5f, 0, "",
+				false, false, false, false, 0, 0, 0, 0, 0.5f, false, false, false
+			));
+			assertNotNull(actOv, "Expected 3P overlay for BODY_ACTION=" + act);
+		}
+	}
+
+	@Test
+	void block5Gear3pArmsReachForwardInFrontOfTorsoNeverBackward() {
+		// Exact ArticulatedPlayerRenderer sign contract: rotXDeg < 0 reaches FORWARD (-Z)!
+		ThirdPersonGearArms helmet = GearClientState.computeThirdPersonGearArms(Sector0Messages.GEAR_ACTION_EQUIP_HELMET, 0.5f, false);
+		assertNotNull(helmet);
+		assertTrue(helmet.rightArmUpper().rotXDeg() < -60.0f, "Helmet equip arms must reach UP/FORWARD (< -60 deg), got " + helmet.rightArmUpper().rotXDeg());
+		assertTrue(helmet.leftArmUpper().rotXDeg() < -60.0f);
+
+		ThirdPersonGearArms vest = GearClientState.computeThirdPersonGearArms(Sector0Messages.GEAR_ACTION_EQUIP_VEST, 0.35f, false);
+		assertNotNull(vest);
+		assertTrue(vest.rightArmUpper().rotXDeg() < -70.0f, "Vest pull-over must reach forward/overhead, got " + vest.rightArmUpper().rotXDeg());
+
+		ThirdPersonGearArms frontPlate = GearClientState.computeThirdPersonGearArms(Sector0Messages.GEAR_ACTION_SWAP_FRONT_PLATE, 0.55f, false);
+		assertNotNull(frontPlate);
+		assertTrue(frontPlate.rightArmUpper().rotXDeg() < -30.0f, "Front plate swap must work IN FRONT of chest");
+		assertTrue(frontPlate.leftArmUpper().rotXDeg() < -30.0f);
+
+		ThirdPersonGearArms openPack = GearClientState.computeThirdPersonGearArms(Sector0Messages.GEAR_ACTION_NONE, 0.0f, true);
+		assertNotNull(openPack);
+		assertTrue(openPack.rightArmUpper().rotXDeg() < -35.0f, "Open backpack hold must keep arms IN FRONT of belly");
+		assertTrue(openPack.leftArmUpper().rotXDeg() < -35.0f);
+
+		ThirdPersonGearArms backPlate = GearClientState.computeThirdPersonGearArms(Sector0Messages.GEAR_ACTION_SWAP_BACK_PLATE, 0.5f, false);
+		assertNotNull(backPlate);
+		assertTrue(backPlate.rightArmUpper().rotXDeg() < -100.0f, "Back plate right arm reaches over shoulder");
+		assertTrue(backPlate.leftArmUpper().rotXDeg() > 10.0f, "Back plate left arm reaches behind waist (+rotX)");
+	}
+
+	@Test
+	void firstPersonMedicalFramingsKeepHandsExteriorAndAllTraumaClipsExist() {
+		MedicalAssetRegistry medReg = new MedicalAssetRegistry();
+		for (String id : MedicalAssetRegistry.CREATIVE_MEDICAL_ITEM_IDS) {
+			var assets = medReg.tryGetByItemId(id).orElseThrow();
+			GeoBounds b = EquipmentWorldRenderer.computeGeoModelBounds(assets.geo(), assets.unitsPerMeter(), java.util.Map.of());
+			FirstPersonItemFraming framing = EquipmentWorldRenderer.computeFirstPersonMedicalFraming(id, b);
+			Matrix4f itemMat = EquipmentWorldRenderer.computeFirstPersonItemMatrix(framing, b, 1.0f);
+			Vector3f itemCenterCam = itemMat.transformPosition(new Vector3f(b.centerX(), b.centerY(), b.centerZ()));
+			Vector3f rightFist = EquipmentWorldRenderer.computeFirstPersonArmFistPos(framing, b, itemMat, true, 1.0f);
+
+			assertTrue(rightFist.isFinite(), "Finite right fist required for " + id);
+			assertTrue(rightFist.z < -0.20f && rightFist.z > -0.95f, "Sane camera Z depth for " + id + ": " + rightFist.z);
+			assertTrue(rightFist.x > itemCenterCam.x + 0.025f,
+				"Right fist must cradle strictly OUTSIDE right edge of " + id + " (fistX=" + rightFist.x + ", centerX=" + itemCenterCam.x + ")");
+			if (framing.twoHanded()) {
+				Vector3f leftFist = EquipmentWorldRenderer.computeFirstPersonArmFistPos(framing, b, itemMat, false, 1.0f);
+				assertTrue(leftFist.x < itemCenterCam.x - 0.025f,
+					"Left fist must cradle strictly OUTSIDE left edge of 2H item " + id);
+			}
+		}
+
+		// Every phase clip referenced by resolveTraumaPhaseClip must exist in that trauma item's .animation.json!
+		for (String traumaId : List.of(
+			MedicalAssetRegistry.ID_FIELD_PLASTER,
+			MedicalAssetRegistry.ID_ASEPTIC_BANDAGE,
+			MedicalAssetRegistry.ID_TOURNIQUET_CAT,
+			MedicalAssetRegistry.ID_ALU_SPLINT,
+			MedicalAssetRegistry.ID_IFAK_MEDKIT,
+			MedicalAssetRegistry.ID_CMS_KIT
+		)) {
+			var assets = medReg.tryGetByItemId(traumaId).orElseThrow();
+			for (float p : new float[] {0.10f, 0.45f, 0.70f, 0.90f}) {
+				String clipName = MedicalPoseAnimator.FirstPersonUseAnimController.resolveTraumaPhaseClip(traumaId, p);
+				assertTrue(assets.animations().findClip(clipName).isPresent(),
+					"Missing trauma clip '" + clipName + "' on " + traumaId + " at p=" + p);
+			}
+		}
+	}
+
+	@Test
+	void extendedBodyActions11To16RoundTripThroughProtocolCodec() throws Exception {
+		for (int act = Sector0Messages.BODY_ACTION_CUSTOMIZE; act <= Sector0Messages.MAX_BODY_ACTION_KIND; act++) {
+			PlayerBodyAnimSync msg = new PlayerBodyAnimSync(77, 0, act, 140, (byte) 0, (byte) 0, 0, 0);
+			byte[] wire = Sector0Codec.encodeServer(msg);
+			assertEquals(msg, Sector0Codec.decodeServer(wire), "Round-trip failed for BODY_ACTION=" + act);
+		}
+		PlayerBodyAnimSync outOfRange = new PlayerBodyAnimSync(
+			77, 0, Sector0Messages.MAX_BODY_ACTION_KIND + 1, 0, (byte) 0, (byte) 0, 0, 0
+		);
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(outOfRange));
+	}
+}

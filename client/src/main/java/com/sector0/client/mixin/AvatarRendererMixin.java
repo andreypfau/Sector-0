@@ -128,8 +128,8 @@ public abstract class AvatarRendererMixin {
 			: weaponState.getRemoteWeaponVisual(avatar.getId()).orElse(null);
 		boolean rightFirearm = WeaponAssetRegistry.isWeaponId(rawRightId);
 		boolean leftFirearm = WeaponAssetRegistry.isWeaponId(rawLeftId);
-		boolean rightWeaponProp = WeaponAssetRegistry.isMagazineId(rawRightId) || WeaponAssetRegistry.isAmmoBoxId(rawRightId);
-		boolean leftWeaponProp = WeaponAssetRegistry.isMagazineId(rawLeftId) || WeaponAssetRegistry.isAmmoBoxId(rawLeftId);
+		boolean rightWeaponProp = WeaponAssetRegistry.isFirearmRelatedItem(rawRightId) && !rightFirearm;
+		boolean leftWeaponProp = WeaponAssetRegistry.isFirearmRelatedItem(rawLeftId) && !leftFirearm;
 		if (rightFirearm || leftFirearm || (weaponVis != null && WeaponAssetRegistry.isWeaponId(weaponVis.weaponId()))) {
 			boolean ads3p = weaponVis != null && weaponVis.ads01Q() > 110;
 			HumanoidModel.ArmPose riflePose = (ads3p && !crawling)

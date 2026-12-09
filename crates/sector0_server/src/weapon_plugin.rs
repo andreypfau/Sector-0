@@ -45,9 +45,11 @@ use sector0_medical::{
     apply_anatomical_damage,
 };
 use sector0_protocol::messages::{
-    ArmorImpactEventMsg, BODY_ACTION_DRAW, BODY_ACTION_DRAW_FIRST, BODY_ACTION_FIRE_MODE,
-    BODY_ACTION_HOLSTER, BODY_ACTION_INSPECT, BODY_ACTION_MAG_CHECK, BODY_ACTION_MELEE_BASH,
-    BODY_ACTION_NONE, BODY_ACTION_RELOAD_DRY, BODY_ACTION_RELOAD_TAC, BODY_ACTION_TAC_TOGGLE, BODY_FLAG_ADS,
+    ArmorImpactEventMsg, BODY_ACTION_CUSTOMIZE, BODY_ACTION_DRAW, BODY_ACTION_DRAW_FIRST,
+    BODY_ACTION_FIRE_MODE, BODY_ACTION_GOGGLES_TOGGLE, BODY_ACTION_HOLSTER, BODY_ACTION_INSPECT,
+    BODY_ACTION_ITEM_PLACE, BODY_ACTION_ITEM_RECOVER, BODY_ACTION_ITEM_THROW,
+    BODY_ACTION_MAG_CHECK, BODY_ACTION_MAG_PACK, BODY_ACTION_MELEE_BASH, BODY_ACTION_NONE,
+    BODY_ACTION_RELOAD_DRY, BODY_ACTION_RELOAD_TAC, BODY_ACTION_TAC_TOGGLE, BODY_FLAG_ADS,
     BODY_FLAG_AIRBORNE, BODY_FLAG_CRAWLING, BODY_FLAG_CROUCHING, BODY_FLAG_LIMP_SHIFT,
     BODY_FLAG_MOVING, BODY_FLAG_PRONE, BODY_FLAG_ROLL_PRONE, BODY_FLAG_ROLLING,
     BODY_FLAG_SPRINTING, BODY_FLAG_TAC_SPRINTING, ClientMessage, MOVEMENT_EVENT_DRAW_START,
@@ -1605,11 +1607,18 @@ fn build_body_anim_sync_msg(
     if stance.last_vert_speed_mps.abs() > 0.65 {
         flags |= BODY_FLAG_AIRBORNE;
     }
+    let (action_kind, action_progress_q) = if runtime.active_action_kind != BODY_ACTION_NONE {
+        (runtime.active_action_kind, runtime.body_action_progress_q())
+    } else if runtime.mag_pack.is_some() {
+        (BODY_ACTION_MAG_PACK, 128)
+    } else {
+        (BODY_ACTION_NONE, 0)
+    };
     PlayerBodyAnimSyncMsg {
         entity_id,
         locomotion_flags: flags,
-        action_kind: runtime.active_action_kind,
-        action_progress_q: runtime.body_action_progress_q(),
+        action_kind,
+        action_progress_q,
         roll_dir_x_q: stance.roll_dir_x_q,
         roll_dir_z_q: stance.roll_dir_z_q,
         roll_progress_q: stance.roll_progress_q(),
@@ -1775,8 +1784,71 @@ pub(crate) fn process_weapon_client_packets(
                     &mut med_damage,
                 );
             }
+            ClientMessage::ThrowGrenade(req) if matches!(req.action, 2 | 3) => {
+                trigger_synced_item_body_action(
+                    sender_entity,
+                    &mut players,
+                    BODY_ACTION_ITEM_THROW,
+                    0.65,
+                );
+            }
+            ClientMessage::UavEquipmentAction(req) => {
+                let act = match req.action {
+                    0 | 2 => Some((BODY_ACTION_ITEM_THROW, 0.65)),
+                    1 | 3 | 6 => Some((BODY_ACTION_ITEM_PLACE, 0.72)),
+                    4 => Some((BODY_ACTION_ITEM_RECOVER, 0.60)),
+                    _ => None,
+                };
+                if let Some((kind, dur)) = act {
+                    trigger_synced_item_body_action(sender_entity, &mut players, kind, dur);
+                }
+            }
+            ClientMessage::EwJammerMountAction(req) => {
+                let act = match req.action {
+                    0 | 1 => Some((BODY_ACTION_ITEM_PLACE, 0.70)),
+                    2 => Some((BODY_ACTION_ITEM_RECOVER, 0.60)),
+                    _ => None,
+                };
+                if let Some((kind, dur)) = act {
+                    trigger_synced_item_body_action(sender_entity, &mut players, kind, dur);
+                }
+            }
+            ClientMessage::UavLauncherInteract(req) => {
+                let act = match req.action {
+                    2 => Some((BODY_ACTION_ITEM_PLACE, 0.72)),
+                    3 => Some((BODY_ACTION_ITEM_RECOVER, 0.62)),
+                    _ => None,
+                };
+                if let Some((kind, dur)) = act {
+                    trigger_synced_item_body_action(sender_entity, &mut players, kind, dur);
+                }
+            }
+            ClientMessage::UavCameraSwitch(req) if matches!(req.action, 0 | 1) => {
+                trigger_synced_item_body_action(
+                    sender_entity,
+                    &mut players,
+                    BODY_ACTION_GOGGLES_TOGGLE,
+                    0.50,
+                );
+            }
             _ => {}
         }
+    }
+}
+
+fn trigger_synced_item_body_action(
+    sender_entity: Entity,
+    players: &mut WeaponPacketPlayerQuery<'_, '_>,
+    action_kind: u8,
+    duration_s: f32,
+) {
+    if let Ok((_, _, _, _, _, med, posture, occ, _, _, mut runtime, _)) =
+        players.get_mut(sender_entity)
+        && med.0.life_state == LifeState::Alive
+        && !posture.is_immobilized()
+        && occ.is_none()
+    {
+        runtime.start_body_action(action_kind, duration_s);
     }
 }
 
@@ -2318,6 +2390,7 @@ fn handle_weapon_action_request(
         }
         ACTION_TOGGLE_CUSTOMIZE_MODE => {
             runtime.reload = None;
+            runtime.start_body_action(BODY_ACTION_CUSTOMIZE, 1.05);
             send_sector0_to_player(
                 packets,
                 sender_session,
@@ -2630,6 +2703,7 @@ fn handle_weapon_attach_swap_request(
 
     runtime.last_tactical_flags = (weapon.tactical_mode.wire_tag() & 0x07)
         | (runtime.last_tactical_flags & TACTICAL_FLAG_NVG_BIT);
+    runtime.start_body_action(BODY_ACTION_CUSTOMIZE, 0.85);
     send_sector0_to_player(
         packets,
         sender_session,

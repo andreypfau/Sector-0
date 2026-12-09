@@ -651,6 +651,18 @@ public final class ArticulatedPlayerPose {
 					lArmUY = 38.0f;
 					lElbow = 82.0f + 12.0f * arch;
 				}
+				case Sector0Messages.BODY_ACTION_CUSTOMIZE -> {
+					// Tilt rifle naturally across chest while inspecting & swapping modular attachments
+					torRY += 8.0f;
+					torRZ -= 8.0f * Math.max(0.45f, arch);
+					headRX = Math.min(75.0f, headRX + 14.0f);
+					rArmUX = -54.0f;
+					rArmUY = -30.0f;
+					rElbow = 84.0f;
+					lArmUX = -60.0f + 8.0f * arch;
+					lArmUY = 38.0f;
+					lElbow = 88.0f + 12.0f * arch;
+				}
 				case Sector0Messages.BODY_ACTION_MELEE_BASH -> {
 					// Anticipation windup -> explosive diagonal forward thrust -> recover
 					float wind = ap < 0.28f ? (ap / 0.28f) : 0.0f;
@@ -672,12 +684,14 @@ public final class ArticulatedPlayerPose {
 			}
 		} else {
 			if (in.holdingItemRight()) {
-				rArmUX = Math.min(rArmUX, -26.0f);
-				rElbow = Math.max(rElbow, 32.0f);
+				rArmUX = Math.min(rArmUX, -16.0f);
+				rArmUY = -14.0f;
+				rElbow = Math.max(rElbow, 58.0f);
 			}
 			if (in.holdingItemLeft()) {
-				lArmUX = Math.min(lArmUX, -26.0f);
-				lElbow = Math.max(lElbow, 32.0f);
+				lArmUX = Math.min(lArmUX, -16.0f);
+				lArmUY = 14.0f;
+				lElbow = Math.max(lElbow, 58.0f);
 			}
 		}
 

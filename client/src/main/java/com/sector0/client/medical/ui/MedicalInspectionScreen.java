@@ -102,6 +102,7 @@ public final class MedicalInspectionScreen extends Screen {
 	private List<TrayItemCard> lastTrayCards = List.of();
 	private int closeBtnX, closeBtnY, closeBtnW, closeBtnH;
 	private int backBtnX, backBtnY, backBtnW, backBtnH;
+	private String lastCompletedTraumaItemId;
 
 	private record PendingStart(InventoryEntry entry, BodyZone zone, int woundId, MinigameMode mode) {
 	}
@@ -163,6 +164,10 @@ public final class MedicalInspectionScreen extends Screen {
 			String completedHint = minigame.currentHintKey();
 			if (!completedHint.isEmpty()) {
 				Sector0ClientMod.medicalHintProfile().recordProcedureCompleted(completedHint);
+			}
+			String completedItem = minigame.itemId();
+			if (completedItem != null && !completedItem.isEmpty()) {
+				lastCompletedTraumaItemId = completedItem;
 			}
 			minigame.syncServerProgress(minigame.requiredSteps(), minigame.requiredSteps());
 			hasLatchedRingAnchor = false;
@@ -878,6 +883,11 @@ public final class MedicalInspectionScreen extends Screen {
 		Sector0Network.send(new MedicalSessionRequest(
 			MedicalClientState.REQ_CLOSE_INSPECT, targetKind, targetId, BodyZone.THORAX, 0, 0, ""
 		));
+		if (lastCompletedTraumaItemId != null && !lastCompletedTraumaItemId.isEmpty()
+			&& targetKind == MedicalClientState.TARGET_SELF) {
+			Sector0ClientMod.medicalUseAnimController().triggerBandage(lastCompletedTraumaItemId);
+			lastCompletedTraumaItemId = null;
+		}
 		super.removed();
 	}
 

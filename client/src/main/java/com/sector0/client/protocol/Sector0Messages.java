@@ -3485,7 +3485,13 @@ public final class Sector0Messages {
 	public static final int BODY_ACTION_MELEE_BASH = 8;
 	public static final int BODY_ACTION_FIRE_MODE = 9;
 	public static final int BODY_ACTION_TAC_TOGGLE = 10;
-	public static final int MAX_BODY_ACTION_KIND = BODY_ACTION_TAC_TOGGLE;
+	public static final int BODY_ACTION_CUSTOMIZE = 11;
+	public static final int BODY_ACTION_MAG_PACK = 12;
+	public static final int BODY_ACTION_ITEM_THROW = 13;
+	public static final int BODY_ACTION_ITEM_PLACE = 14;
+	public static final int BODY_ACTION_ITEM_RECOVER = 15;
+	public static final int BODY_ACTION_GOGGLES_TOGGLE = 16;
+	public static final int MAX_BODY_ACTION_KIND = BODY_ACTION_GOGGLES_TOGGLE;
 
 	public record PlayerBodyAnimSync(
 		int entityId,

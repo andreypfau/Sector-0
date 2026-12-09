@@ -455,21 +455,25 @@ public final class GearClientState {
 	 * Returns {@code null} when no gear action or open backpack is active.
 	 */
 	public static ThirdPersonGearArms computeThirdPersonGearArms(int actionKind, float rawT, boolean backpackOpen) {
+		// Sign contract matching ArticulatedPlayerPose / ArticulatedPlayerRenderer.applyBone:
+		//   rotXDeg < 0 = arm reaches FORWARD / UP (-Z); rotXDeg > 0 = arm swings BACKWARD (+Z).
+		//   rightArm rotY < 0 = inward across chest; leftArm rotY > 0 = inward across chest.
+		//   elFlex in [0..135] = natural forward forearm bend.
 		float t = Math.clamp(Float.isFinite(rawT) ? rawT : 0.0f, 0.0f, 1.0f);
 		if (actionKind == Sector0Messages.GEAR_ACTION_EQUIP_HELMET
 			|| actionKind == Sector0Messages.GEAR_ACTION_UNEQUIP_HELMET) {
 			boolean equip = actionKind == Sector0Messages.GEAR_ACTION_EQUIP_HELMET;
 			float lift = equip ? smoothstep(0.05f, 0.65f, t) : (1.0f - smoothstep(0.20f, 0.92f, t));
 			float cinch = equip ? (float) Math.sin(smoothstep(0.65f, 0.95f, t) * Math.PI) : 0.0f;
-			float shPitch = lerp(65.0f, 138.0f, lift) - cinch * 22.0f;
-			float elFlex = lerp(52.0f, 92.0f, lift) + cinch * 18.0f;
+			float shPitch = -lerp(58.0f, 132.0f, lift) + cinch * 22.0f;
+			float elFlex = lerp(58.0f, 92.0f, lift) + cinch * 18.0f;
 			return new ThirdPersonGearArms(
-				BonePose.rot(shPitch, -14.0f, 16.0f),
+				BonePose.rot(shPitch, -16.0f, 16.0f),
 				BonePose.flex(elFlex),
-				BonePose.rot(shPitch, 14.0f, -16.0f),
+				BonePose.rot(shPitch, 16.0f, -16.0f),
 				BonePose.flex(elFlex),
 				-4.0f * lift,
-				12.0f * lift
+				10.0f * lift
 			);
 		}
 		if (actionKind == Sector0Messages.GEAR_ACTION_EQUIP_VEST
@@ -479,13 +483,13 @@ public final class GearClientState {
 			// Lift over head (0..0.48), drop onto chest (0.48..0.72), cinch side cummerbund (0.72..1.0)
 			float overHead = (float) Math.sin(Math.clamp(phase / 0.65f, 0.0f, 1.0f) * Math.PI);
 			float cinch = smoothstep(0.62f, 0.96f, phase);
-			float shPitch = 42.0f + 108.0f * overHead - 18.0f * cinch;
-			float shRoll = 26.0f * overHead - 16.0f * cinch;
-			float elFlex = 48.0f + 46.0f * overHead + 24.0f * cinch;
+			float shPitch = -(36.0f + 104.0f * overHead - 16.0f * cinch);
+			float shRoll = 26.0f * overHead - 12.0f * cinch;
+			float elFlex = 54.0f + 42.0f * overHead + 26.0f * cinch;
 			return new ThirdPersonGearArms(
-				BonePose.rot(shPitch, -16.0f * cinch, shRoll),
+				BonePose.rot(shPitch, -18.0f * cinch, shRoll),
 				BonePose.flex(elFlex),
-				BonePose.rot(shPitch, 16.0f * cinch, -shRoll),
+				BonePose.rot(shPitch, 18.0f * cinch, -shRoll),
 				BonePose.flex(elFlex),
 				6.0f * cinch - 5.0f * overHead,
 				18.0f * cinch - 8.0f * overHead
@@ -496,22 +500,24 @@ public final class GearClientState {
 			float work = (float) Math.sin(t * Math.PI * 2.0f) * 10.0f;
 			float slideLift = smoothstep(0.48f, 0.82f, t);
 			return new ThirdPersonGearArms(
-				BonePose.rot(42.0f + 18.0f * slideLift + work * 0.5f, -24.0f, -8.0f),
-				BonePose.flex(86.0f + 16.0f * slideLift),
-				BonePose.rot(46.0f - work * 0.4f, 22.0f, 10.0f),
+				BonePose.rot(-(36.0f + 18.0f * slideLift + work * 0.5f), -26.0f, -6.0f),
+				BonePose.flex(88.0f + 16.0f * slideLift),
+				BonePose.rot(-(42.0f - work * 0.4f), 24.0f, 8.0f),
 				BonePose.flex(94.0f),
 				9.0f,
-				28.0f
+				26.0f
 			);
 		}
 		if (actionKind == Sector0Messages.GEAR_ACTION_SWAP_BACK_PLATE
 			|| actionKind == Sector0Messages.GEAR_ACTION_REMOVE_BACK_PLATE) {
 			float reach = (float) Math.sin(t * Math.PI);
+			// Right arm reaches up over shoulder (-128 deg) with tight elbow bend onto upper rear pocket;
+			// left arm reaches behind waist (+28 deg backward) to pull lower back flap.
 			return new ThirdPersonGearArms(
-				BonePose.rot(118.0f * reach + 24.0f, -28.0f, 22.0f),
-				BonePose.flex(112.0f * reach + 30.0f),
-				BonePose.rot(-26.0f * reach, 18.0f, -14.0f),
-				BonePose.flex(82.0f * reach + 25.0f),
+				BonePose.rot(-(116.0f * reach + 24.0f), -22.0f, 20.0f),
+				BonePose.flex(114.0f * reach + 26.0f),
+				BonePose.rot(28.0f * reach, 14.0f, -14.0f),
+				BonePose.flex(80.0f * reach + 24.0f),
 				8.0f * reach,
 				14.0f * reach
 			);
@@ -532,10 +538,10 @@ public final class GearClientState {
 				? (float) Math.sin((t / 0.35f) * Math.PI)
 				: 0.0f;
 			return new ThirdPersonGearArms(
-				BonePose.rot(lerp(14.0f, 52.0f, hold) - 38.0f * reachBack, -20.0f * hold, 18.0f * reachBack - 8.0f * hold),
-				BonePose.flex(lerp(24.0f, 76.0f, hold) + 22.0f * reachBack),
-				BonePose.rot(lerp(14.0f, 48.0f, hold), 22.0f * hold, 8.0f * hold),
-				BonePose.flex(lerp(20.0f, 82.0f, hold)),
+				BonePose.rot(-lerp(14.0f, 46.0f, hold) + 42.0f * reachBack, -22.0f * hold, 18.0f * reachBack - 6.0f * hold),
+				BonePose.flex(lerp(24.0f, 82.0f, hold) + 22.0f * reachBack),
+				BonePose.rot(-lerp(14.0f, 44.0f, hold), 22.0f * hold, 6.0f * hold),
+				BonePose.flex(lerp(20.0f, 86.0f, hold)),
 				8.0f * hold,
 				22.0f * hold
 			);

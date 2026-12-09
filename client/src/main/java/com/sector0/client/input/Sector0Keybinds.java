@@ -1293,6 +1293,10 @@ public final class Sector0Keybinds {
 				new double[] {eyePos.x, eyePos.y, eyePos.z},
 				new float[] {(float) lookVec.x, (float) lookVec.y, (float) lookVec.z}
 			));
+			EquipmentWorldRenderer.triggerEquipmentAction(
+				EquipmentWorldRenderer.EquipmentActionKind.SWITCH_TOGGLE,
+				EquipmentAssetRegistry.ID_EW_JAMMER_DOME
+			);
 			Sector0AudioEngine.playRadioUiSound(Sector0AudioEngine.RADIO_TOGGLE_CLUNK, 0.72f, 1.0f);
 		}
 
@@ -1455,21 +1459,39 @@ public final class Sector0Keybinds {
 		if (cabDoorsPressed && fRes.action() != InteractFAction.FALLBACK_CAB_DOORS) {
 			drainVanillaMapping(client.options.keySwapOffhand);
 			switch (fRes.action()) {
-				case ATTACH_EW_TO_VEHICLE -> Sector0Network.send(new EwJammerMountAction(
-					0, 0, fRes.vehicleId(),
-					new double[] {eyePos.x, eyePos.y, eyePos.z},
-					new float[] {(float) lookVec.x, (float) lookVec.y, (float) lookVec.z}
-				));
-				case PLACE_EW_ON_GROUND -> Sector0Network.send(new EwJammerMountAction(
-					1, 0, 0,
-					new double[] {eyePos.x, eyePos.y, eyePos.z},
-					new float[] {(float) lookVec.x, (float) lookVec.y, (float) lookVec.z}
-				));
-				case PICKUP_WORLD_EW -> Sector0Network.send(new EwJammerMountAction(
-					2, fRes.jammerId(), 0,
-					new double[] {eyePos.x, eyePos.y, eyePos.z},
-					new float[] {(float) lookVec.x, (float) lookVec.y, (float) lookVec.z}
-				));
+				case ATTACH_EW_TO_VEHICLE -> {
+					Sector0Network.send(new EwJammerMountAction(
+						0, 0, fRes.vehicleId(),
+						new double[] {eyePos.x, eyePos.y, eyePos.z},
+						new float[] {(float) lookVec.x, (float) lookVec.y, (float) lookVec.z}
+					));
+					EquipmentWorldRenderer.triggerEquipmentAction(
+						EquipmentWorldRenderer.EquipmentActionKind.PLACE_MOUNT,
+						EquipmentAssetRegistry.ID_EW_JAMMER_DOME
+					);
+				}
+				case PLACE_EW_ON_GROUND -> {
+					Sector0Network.send(new EwJammerMountAction(
+						1, 0, 0,
+						new double[] {eyePos.x, eyePos.y, eyePos.z},
+						new float[] {(float) lookVec.x, (float) lookVec.y, (float) lookVec.z}
+					));
+					EquipmentWorldRenderer.triggerEquipmentAction(
+						EquipmentWorldRenderer.EquipmentActionKind.PLACE_MOUNT,
+						EquipmentAssetRegistry.ID_EW_JAMMER_DOME
+					);
+				}
+				case PICKUP_WORLD_EW -> {
+					Sector0Network.send(new EwJammerMountAction(
+						2, fRes.jammerId(), 0,
+						new double[] {eyePos.x, eyePos.y, eyePos.z},
+						new float[] {(float) lookVec.x, (float) lookVec.y, (float) lookVec.z}
+					));
+					EquipmentWorldRenderer.triggerEquipmentAction(
+						EquipmentWorldRenderer.EquipmentActionKind.RECOVER_HOIST,
+						EquipmentAssetRegistry.ID_EW_JAMMER_DOME
+					);
+				}
 				default -> {}
 			}
 			cabDoorsPressed = false;
@@ -1603,10 +1625,18 @@ public final class Sector0Keybinds {
 				if (shiftDown) {
 					if (UavLauncherControlScreen.canPackUp(launcher)) {
 						Sector0Network.send(new UavLauncherInteract(launcher.launcherId(), 3, 0.0f));
+						EquipmentWorldRenderer.triggerEquipmentAction(
+							EquipmentWorldRenderer.EquipmentActionKind.RECOVER_HOIST,
+							launcher.specId()
+						);
 					}
 				} else if (launcher.state() == UavLauncherClientState.STATE_EMPTY
 					&& UavLookTargetResolver.isMatchingDroneItemForLauncher(heldItemId, launcher.specId())) {
 					Sector0Network.send(new UavLauncherInteract(launcher.launcherId(), 2, 0.0f));
+					EquipmentWorldRenderer.triggerEquipmentAction(
+						EquipmentWorldRenderer.EquipmentActionKind.PLACE_MOUNT,
+						heldItemId
+					);
 					Sector0AudioEngine.playRadioUiSound(Sector0AudioEngine.RADIO_TOGGLE_CLUNK, 0.78f, 1.0f);
 				} else {
 					Sector0Network.send(new UavLauncherInteract(launcher.launcherId(), 0, 0.0f));
@@ -1625,6 +1655,10 @@ public final class Sector0Keybinds {
 					uav.specId(),
 					false, "", false
 				));
+				EquipmentWorldRenderer.triggerEquipmentAction(
+					EquipmentWorldRenderer.EquipmentActionKind.RECOVER_HOIST,
+					uav.specId()
+				);
 				enterPressed = false;
 			} else if (shiftDown && isConfigurableDroneItemId(heldItemId)) {
 				while (client.options.keyInventory.consumeClick()) {}
@@ -1687,6 +1721,10 @@ public final class Sector0Keybinds {
 								new float[] {(float) lookVec.x, (float) lookVec.y, (float) lookVec.z},
 								EquipmentAssetRegistry.ID_EW_JAMMER_DOME, false, "", false
 							));
+							EquipmentWorldRenderer.triggerEquipmentAction(
+								EquipmentWorldRenderer.EquipmentActionKind.THROW_HEAVE,
+								EquipmentAssetRegistry.ID_EW_JAMMER_DOME
+							);
 						}
 						rmbHandledByEquipment = true;
 					}
@@ -3573,6 +3611,10 @@ public final class Sector0Keybinds {
 			}
 			case EquipmentAssetRegistry.ID_SHAHED_LAUNCHER_RAIL, EquipmentAssetRegistry.ID_LANCET_3_CATAPULT -> {
 				Sector0Network.send(new UavEquipmentAction(1, 0, eyeArr, lookArr, heldItemId, false, "", false));
+				EquipmentWorldRenderer.triggerEquipmentAction(
+					EquipmentWorldRenderer.EquipmentActionKind.PLACE_MOUNT,
+					heldItemId
+				);
 				return true;
 			}
 			case EquipmentAssetRegistry.ID_RQ20_PUMA -> {
@@ -3580,6 +3622,10 @@ public final class Sector0Keybinds {
 					Sector0ClientMod.openUavWorkbenchScreen(EquipmentAssetRegistry.ID_RQ20_PUMA);
 				} else {
 					sendHandLaunchPumaAndClearPrep(eyeArr, lookArr, Sector0Network::send);
+					EquipmentWorldRenderer.triggerEquipmentAction(
+						EquipmentWorldRenderer.EquipmentActionKind.PUMA_LAUNCH,
+						EquipmentAssetRegistry.ID_RQ20_PUMA
+					);
 				}
 				return true;
 			}
@@ -3589,6 +3635,10 @@ public final class Sector0Keybinds {
 				} else {
 					boolean hasBatOrCreative = player.isCreative() || hasItemInInventory(player, EquipmentAssetRegistry.ID_UAV_BATTERY);
 					sendGroundQuadPlaceAndClearPrep(heldItemId, eyeArr, lookArr, hasBatOrCreative, Sector0Network::send);
+					EquipmentWorldRenderer.triggerEquipmentAction(
+						EquipmentWorldRenderer.EquipmentActionKind.PLACE_MOUNT,
+						heldItemId
+					);
 				}
 				return true;
 			}
@@ -3601,10 +3651,18 @@ public final class Sector0Keybinds {
 				);
 				if (activeMatchingId > 0) {
 					Sector0Network.send(new UavCameraSwitch(UavCameraState.SWITCH_ENTER_FEED, activeMatchingId));
+					EquipmentWorldRenderer.triggerEquipmentAction(
+						EquipmentWorldRenderer.EquipmentActionKind.GOGGLES_FLIP,
+						EquipmentAssetRegistry.ID_FPV_GOGGLES
+					);
 					return true;
 				}
 				if (Sector0ClientMod.isLocalDronePrepped(droneSpec)) {
 					sendGroundQuadPlaceAndClearPrep(droneSpec, eyeArr, lookArr, true, Sector0Network::send);
+					EquipmentWorldRenderer.triggerEquipmentAction(
+						EquipmentWorldRenderer.EquipmentActionKind.PLACE_MOUNT,
+						droneSpec
+					);
 					return true;
 				}
 				if (player.isCreative() || hasItemInInventory(player, droneSpec)) {

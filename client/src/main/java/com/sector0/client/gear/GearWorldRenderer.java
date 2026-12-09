@@ -34,6 +34,7 @@ import net.minecraft.util.LightCoordsUtil;
 import net.minecraft.world.item.ItemStack;
 import org.joml.Matrix3f;
 import org.joml.Matrix4f;
+import org.joml.Quaternionf;
 import org.joml.Vector3f;
 
 /**
@@ -422,7 +423,7 @@ public final class GearWorldRenderer {
 			return;
 		}
 
-		// B) Holding a Block 5 gear item in hand (idle volumetric 3D inspection pose with 2-segment arms)
+		// B) Holding a Block 5 gear item in hand (idle centroid-centered volumetric 3D inspection pose with exterior 2-segment arm grips)
 		ItemStack mainStack = fph != null && fph.mainHandItem != null ? fph.mainHandItem : ItemStack.EMPTY;
 		ItemStack offStack = fph != null && fph.offHandItem != null ? fph.offHandItem : ItemStack.EMPTY;
 		String heldId = EquipmentAssetRegistry.resolveHeldItemId(mainStack)
@@ -433,48 +434,121 @@ public final class GearWorldRenderer {
 		if (held == null) {
 			return;
 		}
-		float bob = (float) Math.sin(System.currentTimeMillis() * 0.0022) * 0.012f;
+		EquipmentWorldRenderer.GeoBounds bounds = EquipmentWorldRenderer.computeGeoModelBounds(
+			held.geo(), held.unitsPerMeter(), Map.of()
+		);
+		float bob = (float) Math.sin(System.currentTimeMillis() * 0.0022) * 0.010f;
 		poseStack.pushPose();
 		float tx = 0.0f;
-		float ty = -0.34f + bob;
-		float tz = -0.68f;
-		float scale = 0.62f;
+		float ty = -0.22f + bob;
+		float tz = -0.66f;
+		float scale = 0.56f;
 		float pitch = 14.0f;
-		float yaw = 158.0f;
+		float yaw = 166.0f;
 		if (GearAssetRegistry.isPlate(heldId)) {
 			ty = -0.18f + bob;
-			tz = -0.56f;
-			scale = 0.78f;
+			tz = -0.58f;
+			scale = 0.72f;
 			pitch = 10.0f;
-			yaw = 166.0f;
+			yaw = 170.0f;
 		} else if (GearAssetRegistry.isHelmet(heldId)) {
-			ty = -0.26f + bob;
-			tz = -0.60f;
-			scale = 0.74f;
+			ty = -0.20f + bob;
+			tz = -0.62f;
+			scale = 0.62f;
 			pitch = 12.0f;
-			yaw = 152.0f;
+			yaw = 158.0f;
 		} else if (GearAssetRegistry.isBackpack(heldId)) {
-			ty = -0.44f + bob;
-			tz = -0.74f;
-			scale = 0.58f;
-			pitch = 18.0f;
-			yaw = 18.0f;
+			ty = -0.24f + bob;
+			tz = -0.72f;
+			scale = 0.52f;
+			pitch = 16.0f;
+			yaw = 14.0f;
 		}
 
-		// 1P 2-segment arms holding the gear item steadily on both sides
+		// Anchor BOTH 2-segment hands strictly OUTSIDE the model's half-width so forearms cradle edges without piercing!
+		float exteriorGripX = Math.clamp(bounds.halfSpanX() * scale + 0.056f, 0.145f, 0.285f);
+		float gripY = ty - bounds.halfSpanY() * scale * 0.22f - 0.025f;
+		float gripZ = tz + bounds.halfSpanZ() * scale * 0.35f + 0.045f;
 		FirstPersonArmRenderer.submitFirstPersonTwoSegmentArms(
 			poseStack, collector, avatar, skinTex, packedLight,
-			new Vector3f(0.36f, -0.46f, -0.04f), new Vector3f(0.18f, ty + 0.14f, tz + 0.06f),
-			new Vector3f(-0.36f, -0.46f, -0.04f), new Vector3f(-0.18f, ty + 0.14f, tz + 0.06f),
+			new Vector3f(0.42f, -0.48f, -0.04f), new Vector3f(exteriorGripX, gripY, gripZ),
+			new Vector3f(-0.42f, -0.48f, -0.04f), new Vector3f(-exteriorGripX, gripY, gripZ),
 			0.0f, false
 		);
 		poseStack.translate(tx, ty, tz);
 		poseStack.rotateDegrees(Axis.YP, yaw);
 		poseStack.rotateDegrees(Axis.XP, pitch);
 		poseStack.scale(scale, scale, scale);
+		poseStack.translate(-bounds.centerX(), -bounds.centerY(), -bounds.centerZ());
 		Map<String, Matrix4f> mats = EquipmentWorldRenderer.resolveEquipmentBones(held.geo(), held.unitsPerMeter(), Map.of());
 		submitGeoGear(poseStack, collector, held, mats, Set.of(), packedLight, 0xFFFFFFFF);
 		poseStack.popPose();
+	}
+
+	/**
+	 * Renders a Block 5 gear item (helmet, vest, ballistic plate, or backpack) held idle in a 3P player's
+	 * articulated 11-bone hands — welded cleanly between {@code skel.rightWristPos()} and {@code skel.leftWristPos()}.
+	 */
+	public static boolean submitThirdPersonHeldGearArticulated(
+		ArticulatedSkeleton11 skel,
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		String heldGearId,
+		int packedLight,
+		int tintArgb
+	) {
+		if (skel == null || !EquipmentAssetRegistry.isGearItemId(heldGearId)) {
+			return false;
+		}
+		GearAssets held = Sector0ClientMod.gearAssetRegistry().tryGet(heldGearId).orElse(null);
+		if (held == null) {
+			return false;
+		}
+		EquipmentWorldRenderer.GeoBounds bounds = EquipmentWorldRenderer.computeGeoModelBounds(
+			held.geo(), held.unitsPerMeter(), Map.of()
+		);
+		Vector3f rWrist = skel.rightWristPos();
+		Vector3f lWrist = skel.leftWristPos();
+		Vector3f mid = new Vector3f(rWrist).add(lWrist).mul(0.5f);
+		Vector3f fwd = skel.torsoForwardDir();
+		Vector3f up = skel.torsoUpDir();
+		Vector3f right = new Vector3f(rWrist).sub(lWrist);
+		if (right.lengthSquared() < 1e-4f) {
+			right.set(fwd).cross(up);
+		}
+		right.normalize();
+		Vector3f orthoFwd = new Vector3f(up).cross(right);
+		if (orthoFwd.lengthSquared() < 1e-4f) {
+			orthoFwd.set(fwd);
+		} else {
+			orthoFwd.normalize();
+		}
+		if (orthoFwd.dot(fwd) < 0.0f) {
+			orthoFwd.negate();
+		}
+		Vector3f orthoUp = new Vector3f(right).cross(orthoFwd).normalize();
+
+		float scale = GearAssetRegistry.isPlate(heldGearId) ? 0.78f
+			: (GearAssetRegistry.isHelmet(heldGearId) ? 0.76f
+				: (GearAssetRegistry.isBackpack(heldGearId) ? 0.64f : 0.68f));
+		float fwdOffset = bounds.halfSpanZ() * scale + 0.035f;
+		mid.fma(fwdOffset, orthoFwd);
+
+		Matrix3f basis = new Matrix3f(right, orthoUp, new Vector3f(orthoFwd).negate());
+		Quaternionf rot = new Quaternionf().setFromNormalized(basis);
+		poseStack.pushPose();
+		poseStack.translate(mid.x, mid.y, mid.z);
+		poseStack.rotate(rot);
+		if (GearAssetRegistry.isBackpack(heldGearId)) {
+			poseStack.rotateDegrees(Axis.YP, 180.0f);
+		}
+		poseStack.rotateDegrees(Axis.XP, -14.0f);
+		poseStack.scale(scale, scale, scale);
+		poseStack.translate(-bounds.centerX(), -bounds.centerY(), -bounds.centerZ());
+		Map<String, Matrix4f> mats = EquipmentWorldRenderer.resolveEquipmentBones(held.geo(), held.unitsPerMeter(), Map.of());
+		submitGeoGear(poseStack, collector, held, mats, Set.of(), packedLight, tintArgb);
+		poseStack.popPose();
+		return true;
 	}
 
 	private static void submitFirstPersonHelmetAnim(

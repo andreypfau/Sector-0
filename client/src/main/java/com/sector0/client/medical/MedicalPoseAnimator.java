@@ -388,8 +388,9 @@ public final class MedicalPoseAnimator {
 
 		public static final float INJECT_DURATION_S = 1.65f;
 		public static final float INJECT_CONTACT_PROGRESS = 0.34f;
-		private static final float PILLS_DURATION_S = 0.95f;
-		private static final float BANDAGE_DURATION_S = 0.85f;
+		private static final float PILLS_DURATION_S = 1.25f;
+		private static final float BANDAGE_DURATION_S = 1.45f;
+		private static final float HEAVY_TRAUMA_DURATION_S = 1.65f;
 
 		private Kind kind = Kind.NONE;
 		private String itemId = "";
@@ -397,6 +398,7 @@ public final class MedicalPoseAnimator {
 		private float durationS;
 		private float startDoseFrac01 = 1.0f;
 		private boolean jabSoundPlayed;
+		private boolean midCuePlayed;
 		private int poppedBlisterMask;
 		private int remainingBlisterMask = -1;
 		private long lastFrameNs;
@@ -434,6 +436,7 @@ public final class MedicalPoseAnimator {
 			this.durationS = PILLS_DURATION_S;
 			this.startDoseFrac01 = 1.0f;
 			this.jabSoundPlayed = false;
+			this.midCuePlayed = false;
 			this.poppedBlisterMask = poppedMask & 0x3F;
 			this.remainingBlisterMask = remainingMask;
 			this.lastFrameNs = System.nanoTime();
@@ -446,9 +449,13 @@ public final class MedicalPoseAnimator {
 			this.kind = Kind.BANDAGE_FINISH;
 			this.itemId = traumaItemId;
 			this.elapsedS = 0.0f;
-			this.durationS = BANDAGE_DURATION_S;
+			boolean heavy = MedicalAssetRegistry.ID_TOURNIQUET_CAT.equals(traumaItemId)
+				|| MedicalAssetRegistry.ID_ALU_SPLINT.equals(traumaItemId)
+				|| MedicalAssetRegistry.ID_CMS_KIT.equals(traumaItemId);
+			this.durationS = heavy ? HEAVY_TRAUMA_DURATION_S : BANDAGE_DURATION_S;
 			this.startDoseFrac01 = 1.0f;
 			this.jabSoundPlayed = false;
+			this.midCuePlayed = false;
 			this.poppedBlisterMask = 0;
 			this.remainingBlisterMask = -1;
 			this.lastFrameNs = System.nanoTime();
@@ -461,6 +468,7 @@ public final class MedicalPoseAnimator {
 			this.durationS = 0.0f;
 			this.startDoseFrac01 = 1.0f;
 			this.jabSoundPlayed = false;
+			this.midCuePlayed = false;
 			this.poppedBlisterMask = 0;
 			this.remainingBlisterMask = -1;
 			this.lastFrameNs = 0L;
@@ -537,11 +545,58 @@ public final class MedicalPoseAnimator {
 			return true;
 		}
 
+		/**
+		 * Returns {@code true} once at the mid-action tactile contact cue (pill swallow or trauma lock/wrap).
+		 */
+		public boolean consumeMidCueIfReached(float threshold01) {
+			if (!isActive() || midCuePlayed || progress01() < threshold01) {
+				return false;
+			}
+			midCuePlayed = true;
+			return true;
+		}
+
+		/**
+		 * Maps each trauma item's active {@code BANDAGE_FINISH} progress {@code [0..1]} onto its real
+		 * multi-phase Bedrock {@code .animation.json} clip name and normalized clip progress.
+		 */
+		public static String resolveTraumaPhaseClip(String itemId, float progress01) {
+			float p = Math.clamp(Float.isFinite(progress01) ? progress01 : 0.0f, 0.0f, 1.0f);
+			if (itemId == null) {
+				return "idle_hand";
+			}
+			return switch (itemId) {
+				case MedicalAssetRegistry.ID_FIELD_PLASTER -> p < 0.42f ? "peel_open" : "press_apply";
+				case MedicalAssetRegistry.ID_ASEPTIC_BANDAGE -> p < 0.30f ? "tear_pouch" : "unwrap_step";
+				case MedicalAssetRegistry.ID_TOURNIQUET_CAT -> p < 0.30f ? "deploy_loop" : (p < 0.76f ? "twist_turn" : "lock_clip");
+				case MedicalAssetRegistry.ID_ALU_SPLINT -> p < 0.36f ? "unfold" : (p < 0.58f ? "fasten_strap_1" : (p < 0.80f ? "fasten_strap_2" : "fasten_strap_3"));
+				case MedicalAssetRegistry.ID_IFAK_MEDKIT -> p < 0.34f ? "open_pouch" : "dab_loop";
+				case MedicalAssetRegistry.ID_CMS_KIT -> p < 0.28f ? "open_case" : (p < 0.62f ? "forceps_grip" : "staple_click");
+				default -> "idle_hand";
+			};
+		}
+
+		public static float resolveTraumaPhaseLocalU(String itemId, float progress01) {
+			float p = Math.clamp(Float.isFinite(progress01) ? progress01 : 0.0f, 0.0f, 1.0f);
+			if (itemId == null) {
+				return p;
+			}
+			return switch (itemId) {
+				case MedicalAssetRegistry.ID_FIELD_PLASTER -> p < 0.42f ? (p / 0.42f) : ((p - 0.42f) / 0.58f);
+				case MedicalAssetRegistry.ID_ASEPTIC_BANDAGE -> p < 0.30f ? (p / 0.30f) : ((p - 0.30f) / 0.70f);
+				case MedicalAssetRegistry.ID_TOURNIQUET_CAT -> p < 0.30f ? (p / 0.30f) : (p < 0.76f ? ((p - 0.30f) / 0.46f) : ((p - 0.76f) / 0.24f));
+				case MedicalAssetRegistry.ID_ALU_SPLINT -> p < 0.36f ? (p / 0.36f) : (p < 0.58f ? ((p - 0.36f) / 0.22f) : (p < 0.80f ? ((p - 0.58f) / 0.22f) : ((p - 0.80f) / 0.20f)));
+				case MedicalAssetRegistry.ID_IFAK_MEDKIT -> p < 0.34f ? (p / 0.34f) : ((p - 0.34f) / 0.66f);
+				case MedicalAssetRegistry.ID_CMS_KIT -> p < 0.28f ? (p / 0.28f) : (p < 0.62f ? ((p - 0.28f) / 0.34f) : ((p - 0.62f) / 0.38f));
+				default -> p;
+			};
+		}
+
 		public String activeClipName() {
 			return switch (kind) {
 				case SYRINGE_INJECT -> "uncap_inject";
 				case PILL_SWALLOW -> "pop_cells";
-				case BANDAGE_FINISH -> "use";
+				case BANDAGE_FINISH -> resolveTraumaPhaseClip(itemId, progress01());
 				default -> "idle";
 			};
 		}

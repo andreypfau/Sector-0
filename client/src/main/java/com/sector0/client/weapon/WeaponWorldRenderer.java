@@ -12,6 +12,7 @@ import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.PlayerWeaponVisualSync;
 import com.sector0.client.radio.EquipmentWorldRenderer.BoneMotion;
 import com.sector0.client.render.ArticulatedPlayerRenderer.ArticulatedHandAnchors;
+import com.sector0.client.render.ArticulatedPlayerRenderer.ArticulatedSkeleton11;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.render.ThermalGlowColor;
 import com.sector0.client.uav.UavCameraState;
@@ -268,7 +269,14 @@ public final class WeaponWorldRenderer {
 
 	public static boolean shouldHandleFirstPerson(ItemStack mainStack, ItemStack offStack) {
 		String mainId = WeaponAssetRegistry.resolveHeldItemId(mainStack).orElse(null);
-		return WeaponAssetRegistry.isFirearmRelatedItem(mainId);
+		if (WeaponAssetRegistry.isFirearmRelatedItem(mainId)) {
+			return true;
+		}
+		if (mainStack == null || mainStack.isEmpty()) {
+			String offId = WeaponAssetRegistry.resolveHeldItemId(offStack).orElse(null);
+			return WeaponAssetRegistry.isFirearmRelatedItem(offId) && !WeaponAssetRegistry.isWeaponId(offId);
+		}
+		return false;
 	}
 
 	/**
@@ -349,8 +357,12 @@ public final class WeaponWorldRenderer {
 			return;
 		}
 		ItemStack mainStack = fph.mainHandItem == null ? ItemStack.EMPTY : fph.mainHandItem;
+		ItemStack offStack = fph.offHandItem == null ? ItemStack.EMPTY : fph.offHandItem;
 		String mainId = WeaponAssetRegistry.resolveHeldItemId(mainStack).orElse(null);
-		if (mainId == null) {
+		String offId = WeaponAssetRegistry.resolveHeldItemId(offStack).orElse(null);
+		boolean mainFirearmRelated = WeaponAssetRegistry.isFirearmRelatedItem(mainId);
+		boolean offStandaloneProp = WeaponAssetRegistry.isFirearmRelatedItem(offId) && !WeaponAssetRegistry.isWeaponId(offId);
+		if (!mainFirearmRelated && !offStandaloneProp) {
 			Sector0ClientMod.weaponClientState().clearProjectedOcularLens();
 			return;
 		}
@@ -363,14 +375,21 @@ public final class WeaponWorldRenderer {
 		float equipProgress = 1.0f - Mth.lerp(partialTicks, fph.oldMainHandHeight, fph.mainHandHeight);
 		WeaponClientState ws = Sector0ClientMod.weaponClientState();
 		WeaponAssetRegistry reg = Sector0ClientMod.weaponAssetRegistry();
-		stepFirstPersonRenderKinematics(mc, ws, reg, mainId, mainStack);
+		stepFirstPersonRenderKinematics(mc, ws, reg, mainId != null ? mainId : offId, mainFirearmRelated ? mainStack : offStack);
 
 		if (!WeaponAssetRegistry.isWeaponId(mainId)) {
 			ws.clearProjectedOcularLens();
-			if (WeaponAssetRegistry.isFirearmRelatedItem(mainId)) {
-				submitFirstPersonStandaloneProp(
-					poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
-					mainId, mainStack, equipProgress, ws
+			if (mainFirearmRelated) {
+				submitFirstPersonStandalonePropHand(
+					poseStack, collector, avatarState, skinTex, packedLight,
+					avatarState.mainArm, mainId, mainStack, equipProgress, ws
+				);
+			}
+			if (offStandaloneProp) {
+				float offEquip = 1.0f - Mth.lerp(partialTicks, fph.oldOffHandHeight, fph.offHandHeight);
+				submitFirstPersonStandalonePropHand(
+					poseStack, collector, avatarState, skinTex, packedLight,
+					avatarState.mainArm.getOpposite(), offId, offStack, offEquip, ws
 				);
 			}
 			return;
@@ -1160,18 +1179,25 @@ public final class WeaponWorldRenderer {
 		);
 	}
 
-	private static void submitFirstPersonStandaloneProp(
+	/**
+	 * Renders a standalone firearm prop (magazine, ammo box, optic, muzzle, foregrip, or tactical module)
+	 * in 1st person with a 2-segment bent-elbow arm cradling strictly outside the prop's geometry bounds.
+	 */
+	public static void submitFirstPersonStandalonePropHand(
 		PoseStack poseStack,
 		SubmitNodeCollector collector,
-		AvatarRenderer<?> avatarRenderer,
 		AvatarRenderState avatarState,
 		Identifier skinTex,
 		int packedLight,
+		HumanoidArm arm,
 		String itemId,
-		ItemStack mainStack,
+		ItemStack stack,
 		float equipProgress,
 		WeaponClientState ws
 	) {
+		if (!WeaponAssetRegistry.isFirearmRelatedItem(itemId) || WeaponAssetRegistry.isWeaponId(itemId)) {
+			return;
+		}
 		WeaponAssetRegistry reg = Sector0ClientMod.weaponAssetRegistry();
 		WeaponModelAssets assets = WeaponAssetRegistry.isAmmoBoxId(itemId)
 			? reg.tryGetAmmo(itemId).orElse(null)
@@ -1179,13 +1205,15 @@ public final class WeaponWorldRenderer {
 		if (assets == null) {
 			return;
 		}
+		boolean rightHand = arm == HumanoidArm.RIGHT;
+		float sideSign = rightHand ? 1.0f : -1.0f;
 		boolean isAmmoBox = WeaponAssetRegistry.isAmmoBoxId(itemId);
 		boolean isMag = WeaponAssetRegistry.isMagazineId(itemId);
 
 		int skipMagRoundMask = 0;
 		Map<String, BoneMotion> propMotions = Map.of();
 		if (isMag) {
-			byte[] rounds = WeaponAssetRegistry.readMagRounds(mainStack);
+			byte[] rounds = WeaponAssetRegistry.readMagRounds(stack);
 			int cap = reg.catalog().attachment(itemId).map(a -> a.capacity()).orElse(30);
 			skipMagRoundMask = computeHiddenMagRoundMask(rounds.length);
 			float fill01 = cap > 0 ? Math.clamp((float) rounds.length / (float) cap, 0.0f, 1.0f) : 0.0f;
@@ -1197,7 +1225,6 @@ public final class WeaponWorldRenderer {
 		Map<String, Matrix4f> rawBones = resolveRawGeoBones(assets.geo(), propMotions);
 		PropBoundsGeo bounds = resolvePropBoundsGeo(itemId, assets.geo());
 		float invU = 1.0f / assets.unitsPerMeter();
-		// Auto-center every prop by its actual geo centroid so tall magazines & small boxes stay framed in full view!
 		Matrix4f centeredMirror = new Matrix4f()
 			.scaling(-invU, invU, invU)
 			.translate(-bounds.cx(), -bounds.cy(), -bounds.cz());
@@ -1206,76 +1233,128 @@ public final class WeaponWorldRenderer {
 		float baseX, baseY, baseZ;
 		float rotYaw, rotPitch, rotRoll;
 		if (isAmmoBox) {
-			displayScale = 2.45f;
-			baseX = 0.22f;
-			baseY = -0.145f;
-			baseZ = -0.41f;
-			rotYaw = -36.0f;
-			rotPitch = 18.0f;
-			rotRoll = -6.0f;
+			displayScale = 2.15f;
+			baseX = sideSign * 0.24f;
+			baseY = -0.175f;
+			baseZ = -0.46f;
+			rotYaw = sideSign * -34.0f;
+			rotPitch = 16.0f;
+			rotRoll = sideSign * -6.0f;
 		} else if (isMag) {
-			displayScale = bounds.maxExtent() > 7.6f ? 1.18f : 1.36f;
-			baseX = 0.23f;
-			baseY = -0.135f;
-			baseZ = -0.44f;
-			rotYaw = -54.0f;
-			rotPitch = 12.0f;
-			rotRoll = -16.0f;
+			displayScale = bounds.maxExtent() > 7.6f ? 1.08f : 1.24f;
+			baseX = sideSign * 0.25f;
+			baseY = -0.165f;
+			baseZ = -0.47f;
+			rotYaw = sideSign * -50.0f;
+			rotPitch = 10.0f;
+			rotRoll = sideSign * -14.0f;
 		} else {
 			float extentM = Math.max(0.05f, bounds.maxExtent() * invU);
-			displayScale = Math.clamp(0.16f / extentM, 1.20f, 2.40f);
-			baseX = 0.22f;
-			baseY = -0.145f;
-			baseZ = -0.42f;
-			rotYaw = -42.0f;
-			rotPitch = 15.0f;
-			rotRoll = -8.0f;
+			displayScale = Math.clamp(0.155f / extentM, 1.15f, 2.25f);
+			baseX = sideSign * 0.24f;
+			baseY = -0.170f;
+			baseZ = -0.46f;
+			rotYaw = sideSign * -40.0f;
+			rotPitch = 14.0f;
+			rotRoll = sideSign * -8.0f;
 		}
 
-		// Smooth Superb-Warfare movement inertia, walk bob, look lag & jump dip on held boxes/mags/modules too!
 		WeaponProceduralPhysics phys = ws.physics();
 		float bobPhase = phys.walkBobPhaseRad();
 		float bobAmp = phys.walkBobStrength01();
 		float sprintT = smoothstep(phys.sprintBlend01());
-		float posX = baseX + (float) Math.sin(bobPhase) * 0.012f * bobAmp - phys.strafeSmooth() * 0.015f + phys.lagShiftXM() * 0.85f;
-		float posY = baseY - equipProgress * 0.36f + (float) (Math.cos(bobPhase * 2.0f) - 1.0) * 0.006f * bobAmp
-			+ phys.verticalLagYM() + phys.lagShiftYM() * 0.85f - sprintT * 0.055f;
-		float posZ = baseZ + phys.forwardSmooth() * 0.009f + sprintT * 0.025f;
-		rotYaw += phys.lagYawDeg() * 0.75f + sprintT * 18.0f;
-		rotPitch += phys.lagPitchDeg() * 0.75f + phys.verticalLagPitchDeg() * 0.7f - sprintT * 12.0f;
-		rotRoll += phys.lagRollDeg() * 0.65f - phys.strafeSmooth() * 3.5f + (float) Math.sin(bobPhase) * 1.6f * bobAmp;
+		float posX = baseX + (float) Math.sin(bobPhase) * 0.011f * bobAmp - phys.strafeSmooth() * 0.014f + phys.lagShiftXM() * 0.80f;
+		float posY = baseY - equipProgress * 0.36f + (float) (Math.cos(bobPhase * 2.0f) - 1.0) * 0.005f * bobAmp
+			+ phys.verticalLagYM() + phys.lagShiftYM() * 0.80f - sprintT * 0.050f;
+		float posZ = baseZ + phys.forwardSmooth() * 0.008f + sprintT * 0.022f;
+		rotYaw += phys.lagYawDeg() * 0.72f + sideSign * sprintT * 16.0f;
+		rotPitch += phys.lagPitchDeg() * 0.72f + phys.verticalLagPitchDeg() * 0.65f - sprintT * 10.0f;
+		rotRoll += phys.lagRollDeg() * 0.60f - phys.strafeSmooth() * 3.2f + (float) Math.sin(bobPhase) * 1.4f * bobAmp;
+
+		// Solve 2-segment bent-elbow arm in true camera space gripping the exterior lower-side-rear corner (ZERO clipping!)
+		if (!avatarState.isInvisible) {
+			float halfW = bounds.sizeX() * 0.5f * invU * displayScale;
+			float halfH = bounds.sizeY() * 0.5f * invU * displayScale;
+			float halfD = bounds.sizeZ() * 0.5f * invU * displayScale;
+			float armScale = 0.54f;
+			float armHalfW = 0.125f * armScale;
+			Matrix4f propCamMat = new Matrix4f()
+				.translate(posX, posY, posZ)
+				.rotateY((float) Math.toRadians(rotYaw))
+				.rotateX((float) Math.toRadians(rotPitch))
+				.rotateZ((float) Math.toRadians(rotRoll));
+			Vector3f localContact = new Vector3f(
+				sideSign * Math.min(halfW * 0.55f, 0.045f),
+				-Math.min(halfH * 0.68f, 0.065f),
+				Math.min(halfD * 0.45f, 0.040f)
+			);
+			Vector3f camWrist = propCamMat.transformPosition(localContact)
+				.add(sideSign * armHalfW * 0.88f, -armHalfW * 0.86f, 0.030f);
+			Vector3f camShoulder = new Vector3f(sideSign * 0.56f, -0.68f - equipProgress * 0.22f, -0.14f);
+			FirstPersonArmRenderer.submitFirstPersonSingleTwoSegmentArm(
+				poseStack, collector, avatarState, skinTex, packedLight,
+				camShoulder, camWrist, sideSign * -16.0f, armScale, rightHand
+			);
+		}
 
 		poseStack.pushPose();
 		poseStack.translate(posX, posY, posZ);
 		poseStack.rotateDegrees(Axis.YP, rotYaw);
 		poseStack.rotateDegrees(Axis.XP, rotPitch);
 		poseStack.rotateDegrees(Axis.ZP, rotRoll);
-
-		// Render prop scaled cleanly around its centered origin
-		poseStack.pushPose();
 		poseStack.scale(displayScale, displayScale, displayScale);
 		submitGeoModelWithHeat(
 			poseStack, collector, assets, rawBones, centeredMirror, packedLight, 0xFFFFFFFF,
 			skipMagRoundMask, 0.0f, false, false
 		);
 		poseStack.popPose();
+	}
 
-		// Solid natural-sized right hand cleanly cradling the bottom/rear of the held prop!
-		if (!avatarState.isInvisible && avatarRenderer != null) {
-			float halfH = bounds.sizeY() * 0.5f * invU * displayScale;
-			float halfW = bounds.sizeX() * 0.5f * invU * displayScale;
-			Vector3f gripTarget = new Vector3f(
-				isAmmoBox ? halfW * 0.32f : 0.018f,
-				-halfH * 0.58f - 0.025f,
-				0.032f
-			);
-			Vector3f shoulder = new Vector3f(gripTarget.x + 0.26f, gripTarget.y - 0.24f, gripTarget.z + 0.36f);
-			submitFirstPersonArmBetween(
-				poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
-				shoulder, gripTarget, -20.0f, 0.64f, true
-			);
+	/**
+	 * Welds a standalone weapon prop (magazine, ammo box, optic, muzzle, foregrip, or tactical module)
+	 * directly onto the articulated 11-bone forearm socket ({@code skel.rArmLM()} / {@code skel.lArmLM()})
+	 * so 3P held props move 100% locked to the bending elbow with zero floating or forearm piercing.
+	 */
+	public static boolean submitThirdPersonStandalonePropArticulated(
+		ArticulatedSkeleton11 skel,
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		int packedLight,
+		HumanoidArm arm,
+		String itemId
+	) {
+		if (skel == null || !WeaponAssetRegistry.isFirearmRelatedItem(itemId) || WeaponAssetRegistry.isWeaponId(itemId)) {
+			return false;
 		}
+		WeaponAssetRegistry reg = Sector0ClientMod.weaponAssetRegistry();
+		WeaponModelAssets assets = WeaponAssetRegistry.isAmmoBoxId(itemId)
+			? reg.tryGetAmmo(itemId).orElse(null)
+			: reg.tryGetAttachment(itemId).orElse(null);
+		if (assets == null) {
+			return false;
+		}
+		Map<String, Matrix4f> rawBones = resolveRawGeoBones(assets.geo(), Map.of());
+		PropBoundsGeo bounds = resolvePropBoundsGeo(itemId, assets.geo());
+		float invU = 1.0f / assets.unitsPerMeter();
+		Matrix4f centeredMirror = new Matrix4f()
+			.scaling(-invU, invU, invU)
+			.translate(-bounds.cx(), -bounds.cy(), -bounds.cz());
+		boolean isAmmoBox = WeaponAssetRegistry.isAmmoBoxId(itemId);
+		boolean isMag = WeaponAssetRegistry.isMagazineId(itemId);
+		float scale = isAmmoBox ? 1.55f : (isMag ? 1.08f : Math.clamp(0.16f / Math.max(0.05f, bounds.maxExtent() * invU), 0.95f, 1.55f));
+		float halfPalmOut = Math.min(bounds.sizeZ() * 0.5f * invU * scale, 0.06f) + 0.045f;
+		float sideSign = arm == HumanoidArm.RIGHT ? 1.0f : -1.0f;
+
+		poseStack.pushPose();
+		poseStack.mulPose(arm == HumanoidArm.RIGHT ? skel.rArmLM() : skel.lArmLM());
+		// Forearm local space: extends 0 -> -0.375 m along -Y; palm sits at (0, -0.33, -palmOut) facing -Z
+		poseStack.translate(-sideSign * 0.025f, -0.335f, -halfPalmOut);
+		poseStack.rotateDegrees(Axis.XP, isMag ? 18.0f : 76.0f);
+		poseStack.rotateDegrees(Axis.YP, sideSign * (isMag ? 16.0f : 12.0f));
+		poseStack.scale(scale, scale, scale);
+		submitGeoModelRaw(poseStack, collector, assets, rawBones, centeredMirror, packedLight, 0xFFFFFFFF, null, false);
 		poseStack.popPose();
+		return true;
 	}
 
 	private static void submitThirdPersonStandaloneProp(
@@ -2142,49 +2221,10 @@ public final class WeaponWorldRenderer {
 		float armScale,
 		boolean rightArm
 	) {
-		Vector3f armY = new Vector3f(fistM).sub(shoulderM);
-		float dist = armY.length();
-		if (dist < 1e-4f || !Float.isFinite(dist)) {
-			return;
-		}
-		armY.div(dist);
-
-		Vector3f upHint = Math.abs(armY.y) > 0.96f ? new Vector3f(0.0f, 0.0f, -1.0f) : new Vector3f(0.0f, 1.0f, 0.0f);
-		Vector3f armX = new Vector3f(armY).cross(upHint);
-		if (armX.lengthSquared() < 1e-6f) {
-			armX.set(1.0f, 0.0f, 0.0f);
-		} else {
-			armX.normalize();
-		}
-		Vector3f armZ = new Vector3f(armX).cross(armY).normalize();
-		Quaternionf basisRot = new Quaternionf().setFromNormalized(new Matrix3f(armX, armY, armZ));
-
-		boolean slim = avatarState != null && avatarState.skin != null
-			&& avatarState.skin.model() == PlayerModelType.SLIM;
-		// AvatarRenderer.renderHand places rightArm at (-5/16, +2/16, 0) with zRot=+0.1 and cube X center at -1/16 (classic) / -0.5/16 (slim)
-		float partPivotX = rightArm ? -5.0f / 16.0f : 5.0f / 16.0f;
-		float partPivotY = 2.0f / 16.0f;
-		float builtInZRotRad = rightArm ? 0.1f : -0.1f;
-		float cubeCenterX = (rightArm ? -1.0f : 1.0f) * (slim ? 0.5f / 16.0f : 1.0f / 16.0f);
-		float fistCubeY = 9.4f / 16.0f; // Center of fist end (cube Y spans -2/16 .. +10/16)
-
-		float lenScale = Math.max(armScale, dist / 0.68f);
-
-		poseStack.pushPose();
-		poseStack.translate(fistM.x, fistM.y, fistM.z);
-		poseStack.rotate(basisRot);
-		poseStack.rotateDegrees(Axis.YP, twistDeg);
-		poseStack.scale(armScale, lenScale, armScale);
-		// Exact left-inverse of ModelPart's T(partPivotX, partPivotY, 0) * Rz(builtInZRotRad) around (cubeCenterX, fistCubeY, 0)
-		poseStack.translate(-cubeCenterX, -fistCubeY, 0.0f);
-		poseStack.rotateDegrees(Axis.ZP, (float) Math.toDegrees(-builtInZRotRad));
-		poseStack.translate(-partPivotX, -partPivotY, 0.0f);
-		if (rightArm) {
-			avatarRenderer.renderRightHand(poseStack, collector, packedLight, skinTex, avatarState.showRightSleeve);
-		} else {
-			avatarRenderer.renderLeftHand(poseStack, collector, packedLight, skinTex, avatarState.showLeftSleeve);
-		}
-		poseStack.popPose();
+		FirstPersonArmRenderer.submitFirstPersonSingleTwoSegmentArm(
+			poseStack, collector, avatarState, skinTex, packedLight,
+			shoulderM, fistM, twistDeg, armScale, rightArm
+		);
 	}
 
 	private static void submitGeoModelRaw(

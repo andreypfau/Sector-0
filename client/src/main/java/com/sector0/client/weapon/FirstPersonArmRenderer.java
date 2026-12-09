@@ -195,6 +195,103 @@ public final class FirstPersonArmRenderer {
 		);
 	}
 
+	/**
+	 * Submits a single 2-segment 1P player arm ({@code upper_arm} + {@code forearm} + optional 2nd sleeve layer)
+	 * solved via analytic 2-bone elbow IK so ALL Sector-0 held items (medical, provisions, radios, grenades,
+	 * UAVs/controllers, standalone weapon props, gear) share the exact same crisp articulated arms as firearms.
+	 */
+	public static void submitFirstPersonSingleTwoSegmentArm(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		AvatarRenderState avatarState,
+		Identifier skinTex,
+		int packedLight,
+		Vector3f shoulderM,
+		Vector3f wristM,
+		float twistDeg,
+		float armScale,
+		boolean rightArm
+	) {
+		float sideSign = rightArm ? 1.0f : -1.0f;
+		submitFirstPersonSingleTwoSegmentArm(
+			poseStack, collector, avatarState, skinTex, packedLight,
+			shoulderM, wristM, new Vector3f(sideSign * 0.48f, -0.84f, 0.22f),
+			twistDeg, armScale, 0.535f, rightArm
+		);
+	}
+
+	public static void submitFirstPersonSingleTwoSegmentArm(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		AvatarRenderState avatarState,
+		Identifier skinTex,
+		int packedLight,
+		Vector3f shoulderM,
+		Vector3f wristM,
+		Vector3f poleHint,
+		float twistDeg,
+		float armScale,
+		float slackMul,
+		boolean rightArm
+	) {
+		if (skinTex == null || avatarState == null || avatarState.isInvisible
+			|| shoulderM == null || wristM == null) {
+			return;
+		}
+		boolean slim = avatarState.skin != null && avatarState.skin.model() == PlayerModelType.SLIM;
+		int boxW = slim ? 3 : 4;
+		int boxD = 4;
+		float scale = Float.isFinite(armScale) ? Math.clamp(armScale, 0.40f, 0.78f) : 0.56f;
+		float baseSegLen = 6.0f * PX_M * scale;
+		float dist = shoulderM.distance(wristM);
+		if (!Float.isFinite(dist) || dist < 1e-4f) {
+			return;
+		}
+		float safeSlack = Float.isFinite(slackMul) ? Math.clamp(slackMul, 0.502f, 0.62f) : 0.535f;
+		float segLen = Math.max(baseSegLen, dist * safeSlack);
+		float sideSign = rightArm ? 1.0f : -1.0f;
+		Vector3f pole = poleHint != null ? poleHint : new Vector3f(sideSign * 0.48f, -0.84f, 0.22f);
+		TwoBoneArmPose armPose = solveTwoBoneArmIk(shoulderM, wristM, pole, segLen, segLen);
+
+		float halfW = (boxW * 0.5f) * PX_M * scale;
+		float halfD = (boxD * 0.5f) * PX_M * scale;
+		float sleeveInflate = 0.28f * PX_M * scale;
+		boolean showSleeve = rightArm ? avatarState.showRightSleeve : avatarState.showLeftSleeve;
+		float upperTwist = rightArm ? -12.0f : 12.0f;
+		float lowerTwist = Float.isFinite(twistDeg) ? Math.clamp(twistDeg, -75.0f, 75.0f) : 0.0f;
+		int baseU = rightArm ? 40 : 32;
+		int baseV = rightArm ? 16 : 48;
+		int sleeveU = rightArm ? 40 : 48;
+		int sleeveV = rightArm ? 32 : 48;
+
+		collector.submitCustomGeometry(
+			poseStack,
+			RenderTypes.entityTranslucent(skinTex),
+			(pose, vc) -> {
+				Matrix4f basePose = pose.pose();
+				Matrix3f baseNorm = pose.normal();
+				emitAlignedLimbSegment(
+					vc, basePose, baseNorm, shoulderM, armPose.elbow(), upperTwist,
+					halfW, halfD, baseU, baseV, boxW, boxD, false, packedLight, 0xFFFFFFFF
+				);
+				emitAlignedLimbSegment(
+					vc, basePose, baseNorm, armPose.elbow(), armPose.wrist(), lowerTwist,
+					halfW, halfD, baseU, baseV, boxW, boxD, true, packedLight, 0xFFFFFFFF
+				);
+				if (showSleeve) {
+					emitAlignedLimbSegment(
+						vc, basePose, baseNorm, shoulderM, armPose.elbow(), upperTwist,
+						halfW + sleeveInflate, halfD + sleeveInflate, sleeveU, sleeveV, boxW, boxD, false, packedLight, 0xFFFFFFFF
+					);
+					emitAlignedLimbSegment(
+						vc, basePose, baseNorm, armPose.elbow(), armPose.wrist(), lowerTwist,
+						halfW + sleeveInflate, halfD + sleeveInflate, sleeveU, sleeveV, boxW, boxD, true, packedLight, 0xFFFFFFFF
+					);
+				}
+			}
+		);
+	}
+
 	private static void emitAlignedLimbSegment(
 		VertexConsumer vc,
 		Matrix4f basePose,

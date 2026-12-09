@@ -6,17 +6,24 @@ import com.mojang.math.Axis;
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.gear.GearClientState;
 import com.sector0.client.gear.GearWorldRenderer;
+import com.sector0.client.medical.MedicalAssetRegistry;
+import com.sector0.client.medical.MedicalClientState;
 import com.sector0.client.protocol.Sector0Messages;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
+import com.sector0.client.protocol.Sector0Messages.PeerMedicalVisualSync;
+import com.sector0.client.protocol.Sector0Messages.PeerRadioVisual;
+import com.sector0.client.protocol.Sector0Messages.PeerUavVisualEntry;
 import com.sector0.client.protocol.Sector0Messages.PlayerBodyAnimSync;
 import com.sector0.client.protocol.Sector0Messages.PlayerGearSync;
 import com.sector0.client.protocol.Sector0Messages.PlayerWeaponVisualSync;
 import com.sector0.client.radio.EquipmentAssetRegistry;
 import com.sector0.client.radio.EquipmentWorldRenderer;
+import com.sector0.client.radio.RadioClientState;
 import com.sector0.client.render.ArticulatedPlayerPose.BonePose;
 import com.sector0.client.render.ArticulatedPlayerPose.FirstPersonVisibilityMask;
 import com.sector0.client.render.ArticulatedPlayerPose.Pose11;
 import com.sector0.client.render.ArticulatedPlayerPose.PoseInput;
+import com.sector0.client.render.HeldItemPoseLibrary.ThirdPersonHeldOverlay;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
 import com.sector0.client.weapon.FirstPersonArmRenderer;
@@ -24,6 +31,8 @@ import com.sector0.client.weapon.WeaponAssetRegistry;
 import com.sector0.client.weapon.WeaponClientState;
 import com.sector0.client.weapon.WeaponWorldRenderer;
 import com.sector0.client.weapon.WeaponSpecLoader.PlayerStance;
+import com.sector0.client.weapon.ui.MagPackingScreen;
+import net.minecraft.world.entity.HumanoidArm;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.model.geom.ModelPart;
 import net.minecraft.client.model.player.PlayerModel;
@@ -254,12 +263,22 @@ public final class ArticulatedPlayerRenderer {
 				);
 			}
 		}
+		if (!gearHandsBusy) {
+			HeldItemPoseLibrary.Context heldCtx = buildHeldItemPoseContext(
+				state, input, isLocal, worldState, Sector0ClientMod.radioClientState(), System.currentTimeMillis()
+			);
+			ThirdPersonHeldOverlay heldOverlay = HeldItemPoseLibrary.solve(heldCtx);
+			if (heldOverlay != null) {
+				pose11 = HeldItemPoseLibrary.applyOverlay(pose11, heldOverlay);
+			}
+		}
 		Identifier skinTex = state.skin.body().texturePath();
 		boolean slim = state.skin.model() == PlayerModelType.SLIM;
 		int packedLight = state.lightCoords;
 		int hurtTint = state.hasRedOverlay ? 0xFFFF9898 : 0xFFFFFFFF;
 		FirstPersonVisibilityMask fullMask = new FirstPersonVisibilityMask(true, true, true, true);
 		ArticulatedSkeleton11 skel = computeSkeletonMatrices(pose11, slim);
+		long nowMs = System.currentTimeMillis();
 
 		poseStack.pushPose();
 		// Align entity horizontal facing (-Z forward in our upright articulated frame)
@@ -281,12 +300,17 @@ public final class ArticulatedPlayerRenderer {
 		if (input.holdingFirearm() && !gearHandsBusy) {
 			ArticulatedHandAnchors anchors = buildHandAnchors(skel, input);
 			WeaponWorldRenderer.submitThirdPersonWeaponArticulated(
-				poseStack, collector, packedLight, state, anchors, System.currentTimeMillis()
+				poseStack, collector, packedLight, state, anchors, nowMs
 			);
 		}
+		EquipmentWorldRenderer.submitThirdPersonArticulatedHeldItems(
+			skel, poseStack, collector, packedLight, state,
+			Sector0ClientMod.radioClientState(), worldState, nowMs,
+			gearHandsBusy, input.holdingFirearm(), input.actionKind(), hurtTint
+		);
 		poseStack.popPose();
 
-		// Migrate Sector0EquipmentLayer (7-zone blood, 3D dressings, FPV goggles, radios, grenades, UAVs; weapons already welded above!)
+		// Migrate 7-zone blood stains & 3D medical dressings onto legacy PlayerModel frame (held items already welded on skel above!)
 		if (parentModel != null) {
 			poseStack.pushPose();
 			poseStack.rotateDegrees(Axis.YP, 180.0f - state.bodyRot);
@@ -303,11 +327,94 @@ public final class ArticulatedPlayerRenderer {
 			syncPlayerModelFromSkeleton(parentModel, skel);
 			EquipmentWorldRenderer.submitThirdPersonPlayerEquipment(
 				parentModel, poseStack, collector, packedLight, state,
-				Sector0ClientMod.radioClientState(), worldState, System.currentTimeMillis(),
-				input.holdingFirearm()
+				Sector0ClientMod.radioClientState(), worldState, nowMs,
+				true, true
 			);
 			poseStack.popPose();
 		}
+	}
+
+	private static HeldItemPoseLibrary.Context buildHeldItemPoseContext(
+		AvatarRenderState state,
+		PoseInput input,
+		boolean isLocal,
+		ClientWorldState worldState,
+		RadioClientState radioState,
+		long nowMs
+	) {
+		String rightId = EquipmentAssetRegistry.resolveHeldItemId(state.rightHandItemStack).orElse(null);
+		String leftId = EquipmentAssetRegistry.resolveHeldItemId(state.leftHandItemStack).orElse(null);
+		PeerUavVisualEntry peerUav = worldState != null ? worldState.peerUavVisual(state.id).orElse(null) : null;
+		PeerRadioVisual peerRadio = radioState != null ? radioState.peerVisual(state.id).orElse(null) : null;
+		if (rightId == null && leftId == null) {
+			if (peerUav != null && EquipmentAssetRegistry.isSector0ItemId(peerUav.heldItemId())) {
+				if (state.mainArm == HumanoidArm.RIGHT) {
+					rightId = peerUav.heldItemId();
+				} else {
+					leftId = peerUav.heldItemId();
+				}
+			} else if (peerRadio != null && peerRadio.jammerHeld()) {
+				rightId = EquipmentAssetRegistry.ID_EW_JAMMER_DOME;
+			} else if (peerRadio != null && peerRadio.radioHeld()) {
+				if (state.mainArm == HumanoidArm.RIGHT) {
+					rightId = EquipmentAssetRegistry.ID_TACTICAL_RADIO;
+				} else {
+					leftId = EquipmentAssetRegistry.ID_TACTICAL_RADIO;
+				}
+			}
+		}
+
+		PeerMedicalVisualSync peerMed = worldState != null ? worldState.peerMedicalVisual(state.id).orElse(null) : null;
+		int medAnim = peerMed != null ? peerMed.animKind() : MedicalClientState.ANIM_NONE;
+		String medItem = peerMed != null ? peerMed.heldItemId() : "";
+		if (isLocal) {
+			var localUse = Sector0ClientMod.medicalUseAnimController();
+			var localProv = Sector0ClientMod.provisionLoopController();
+			if (localUse.isActive()) {
+				medItem = localUse.itemId();
+				medAnim = switch (localUse.kind()) {
+					case SYRINGE_INJECT -> MedicalClientState.ANIM_SELF_INJECT;
+					case PILL_SWALLOW -> MedicalClientState.ANIM_SELF_PILLS;
+					case BANDAGE_FINISH -> MedicalAssetRegistry.ID_CMS_KIT.equals(medItem)
+						? MedicalClientState.ANIM_SELF_SURGERY
+						: MedicalClientState.ANIM_SELF_BANDAGE;
+					default -> medAnim;
+				};
+			} else if (localProv.isActive()) {
+				medAnim = MedicalClientState.ANIM_SELF_EAT_DRINK;
+				medItem = localProv.itemId();
+			}
+		}
+
+		boolean radioTx = isLocal
+			? (radioState != null && radioState.handheldTx())
+			: (peerRadio != null && peerRadio.txActive());
+		var gPose = EquipmentWorldRenderer.resolveEntityGrenadeHandPose(state.id, isLocal, peerUav, nowMs);
+		boolean gogglesDown = isLocal
+			? (EquipmentWorldRenderer.isLocalFpvGogglesLowered() || (peerUav != null && peerUav.gogglesDown()))
+			: (peerUav != null && peerUav.gogglesDown());
+		float slx = 0.0f;
+		float srx = 0.0f;
+		if (isLocal) {
+			float[] axes = EquipmentWorldRenderer.controllerStickInput();
+			if (axes.length >= 4) {
+				slx = axes[0];
+				srx = axes[2];
+			}
+		} else if (peerUav != null) {
+			slx = peerUav.stickLeftX();
+			srx = peerUav.stickRightX();
+		}
+
+		return new HeldItemPoseLibrary.Context(
+			rightId, leftId, state.mainArm == HumanoidArm.RIGHT,
+			input.actionKind(), input.actionProgress01(),
+			medAnim, medItem,
+			radioTx, gPose.pinPulled(), gPose.spoonPopped(), gogglesDown,
+			slx, srx,
+			input.walkPos(), input.walkSpeed01(), input.timeSec(),
+			input.prone(), input.rolling(), input.downed()
+		);
 	}
 
 	private static ArticulatedHandAnchors buildHandAnchors(ArticulatedSkeleton11 skel, PoseInput in) {
@@ -349,6 +456,8 @@ public final class ArticulatedPlayerRenderer {
 			cantRoll = -24.0f;
 		} else if (act == Sector0Messages.BODY_ACTION_INSPECT || act == Sector0Messages.BODY_ACTION_MAG_CHECK) {
 			cantRoll = -28.0f;
+		} else if (act == Sector0Messages.BODY_ACTION_CUSTOMIZE) {
+			cantRoll = -22.0f;
 		} else if (in.rolling()) {
 			cantRoll = 24.0f;
 		}
@@ -707,13 +816,35 @@ public final class ArticulatedPlayerRenderer {
 			);
 		}
 
-		// Local F5 mirrors live client prediction seamlessly
+		// Local F5 mirrors live client prediction seamlessly (including customize, mag-pack, and equipment actions!)
 		boolean rolling = isLocal && ws.physics().isRolling();
 		boolean rollProne = isLocal && ws.physics().isRollProne();
 		int actKind = isLocal ? mapLocalActionToBodyKind(ws.actionAnim()) : Sector0Messages.BODY_ACTION_NONE;
 		float actProg = isLocal && ws.actionAnimDurationS() > 1e-3f
 			? Math.clamp(ws.actionAnimTimeS() / ws.actionAnimDurationS(), 0.0f, 1.0f)
 			: 0.0f;
+		if (isLocal && actKind == Sector0Messages.BODY_ACTION_NONE) {
+			Minecraft mcInst = Minecraft.getInstance();
+			if (ws.customizeProgress01() > 0.2f) {
+				actKind = Sector0Messages.BODY_ACTION_CUSTOMIZE;
+				actProg = 0.5f;
+			} else if (mcInst != null && mcInst.gui != null && mcInst.gui.screen() instanceof MagPackingScreen) {
+				actKind = Sector0Messages.BODY_ACTION_MAG_PACK;
+				actProg = 0.5f;
+			} else {
+				EquipmentWorldRenderer.EquipmentActionKind eqAct = EquipmentWorldRenderer.activeLocalEquipmentActionKind();
+				if (eqAct != EquipmentWorldRenderer.EquipmentActionKind.NONE) {
+					actProg = EquipmentWorldRenderer.activeLocalEquipmentActionProgress01();
+					actKind = switch (eqAct) {
+						case THROW_HEAVE, PUMA_LAUNCH -> Sector0Messages.BODY_ACTION_ITEM_THROW;
+						case PLACE_MOUNT -> Sector0Messages.BODY_ACTION_ITEM_PLACE;
+						case RECOVER_HOIST -> Sector0Messages.BODY_ACTION_ITEM_RECOVER;
+						case GOGGLES_FLIP -> Sector0Messages.BODY_ACTION_GOGGLES_TOGGLE;
+						default -> Sector0Messages.BODY_ACTION_NONE;
+					};
+				}
+			}
+		}
 		float[] localRoll = isLocal
 			? ArticulatedPlayerPose.projectWorldDirToBodyLocal(ws.physics().rollWorldDirX(), ws.physics().rollWorldDirZ(), state.bodyRot)
 			: new float[] {0.0f, 0.0f};
