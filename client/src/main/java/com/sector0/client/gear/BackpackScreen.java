@@ -26,14 +26,11 @@ import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.ItemStack;
 
 /**
- * Diegetic open-backpack storage screen (positioned cleanly in upper-center so the 3D open backpack
- * with {@code -105 deg flap_top} remains visible in lower 1st-person view below the grid).
- * Closing sends {@code 0x37 GEAR_ACTION_CLOSE_BACKPACK} so the pack zips shut and slings back onto shoulders.
+ * Diegetic open-backpack storage screen: unblurred and compactly docked in the upper viewport
+ * so the player sees their volumetric 3D open backpack ({@code -105 deg flap_top}) held cleanly in
+ * lower 1st-person hands right beneath the grid.
  */
 public final class BackpackScreen extends Screen {
-	private static final int CELL = 22;
-	private static final int GAP = 2;
-
 	private record SlotHitbox(int x, int y, int size, boolean isBackpackSlot, int index, String itemId, boolean blocked) {
 		boolean contains(double mx, double my) {
 			return mx >= x && mx <= x + size && my >= y && my <= y + size;
@@ -45,12 +42,17 @@ public final class BackpackScreen extends Screen {
 	private boolean closePacketSent;
 
 	public BackpackScreen() {
-		super(Component.translatable("gui.sector0.gear.backpack_title"));
+		super(Component.literal("Рюкзак"));
 	}
 
 	@Override
 	public boolean isPauseScreen() {
 		return false;
+	}
+
+	@Override
+	public void extractBackground(GuiGraphicsExtractor gfx) {
+		// Suppress vanilla blur so the 3D open backpack held in 1P hands remains crisp below the grid!
 	}
 
 	@Override
@@ -63,106 +65,117 @@ public final class BackpackScreen extends Screen {
 			return;
 		}
 
+		int cell = this.height < 270 ? 18 : 20;
+		int gap = 2;
 		int cap = Math.clamp(bp.capacity(), 1, 30);
 		int bpCols = cap <= 12 ? 6 : (cap <= 21 ? 7 : 10);
 		int bpRows = (cap + bpCols - 1) / bpCols;
 		int invCols = 9;
 		int invRows = 4;
 
-		int gridW = Math.max(bpCols, invCols) * (CELL + GAP) - GAP;
-		int panelW = gridW + 20;
-		int bpH = bpRows * (CELL + GAP) - GAP;
-		int invH = invRows * (CELL + GAP) - GAP;
-		int panelH = 26 + bpH + 18 + invH + 14;
+		// Side-by-side layout on wide compact viewports leaves the ENTIRE lower half completely open for the 3D pack!
+		int bpGridW = bpCols * (cell + gap) - gap;
+		int invGridW = invCols * (cell + gap) - gap;
+		int bpH = bpRows * (cell + gap) - gap;
+		int invH = invRows * (cell + gap) - gap;
 
-		// Sit cleanly in the upper 58% of the screen so the 3D open backpack in 1P hands shines right underneath!
+		boolean sideBySide = (bpGridW + invGridW + 28) <= (this.width - 12);
+		int panelW = sideBySide ? (bpGridW + invGridW + 26) : (Math.max(bpGridW, invGridW) + 18);
+		int panelH = sideBySide
+			? (24 + Math.max(bpH, invH) + 16)
+			: (22 + bpH + 14 + invH + 10);
+
 		int px = (this.width - panelW) / 2;
-		int py = Math.max(10, Math.min(28, (this.height - panelH) / 6));
+		int py = 6;
 
-		gfx.fill(px, py, px + panelW, py + panelH, 0xC80C1217);
-		gfx.outline(px, py, panelW, panelH, 0xAA4D6B7C);
-		gfx.fill(px + 1, py + 1, px + panelW - 1, py + 20, 0xDD152028);
+		gfx.fill(px, py, px + panelW, py + panelH, 0xCC0B1116);
+		gfx.outline(px, py, panelW, panelH, 0xBB4D6B7C);
+		gfx.fill(px + 1, py + 1, px + panelW - 1, py + 17, 0xE6142029);
 
 		GearSpec bpSpec = GearAssetRegistry.lookupSpec(bp.backpackId()).orElse(null);
 		String title = (bpSpec != null ? bpSpec.ruName() : "Рюкзак")
-			+ String.format(Locale.ROOT, "  [%.1f кг]", bp.totalWeightKgQ() / 100.0f);
-		gfx.text(this.font, title, px + 8, py + 6, 0xFFEAF5F2, true);
+			+ String.format(Locale.ROOT, " [%.1f кг]", bp.totalWeightKgQ() / 100.0f);
+		gfx.text(this.font, title, px + 7, py + 5, 0xFFEAF5F2, true);
 
-		closeW = 54;
-		closeH = 14;
-		closeX = px + panelW - closeW - 5;
-		closeY = py + 3;
+		closeW = 50;
+		closeH = 13;
+		closeX = px + panelW - closeW - 4;
+		closeY = py + 2;
 		boolean closeHover = gfx.mouseX() >= closeX && gfx.mouseX() <= closeX + closeW
 			&& gfx.mouseY() >= closeY && gfx.mouseY() <= closeY + closeH;
 		gfx.fill(closeX, closeY, closeX + closeW, closeY + closeH, closeHover ? 0xCC742628 : 0x881A242D);
 		gfx.outline(closeX, closeY, closeW, closeH, closeHover ? 0xFFE05A5A : 0x88566A78);
 		gfx.centeredText(this.font, "Закрыть", closeX + closeW / 2, closeY + 3, 0xFFEAF5F2);
 
-		// Map backpack slots by index
 		Map<Integer, BackpackSlotEntry> byIdx = new HashMap<>();
 		for (BackpackSlotEntry entry : bp.slots()) {
 			byIdx.put(entry.slotIndex(), entry);
 		}
 
-		// Draw backpack slots (click to withdraw to player inventory)
-		int bpStartX = px + (panelW - (bpCols * (CELL + GAP) - GAP)) / 2;
-		int bpStartY = py + 24;
+		int bpStartX = sideBySide ? (px + 8) : (px + (panelW - bpGridW) / 2);
+		int bpStartY = py + 29;
+		int invStartX = sideBySide ? (bpStartX + bpGridW + 10) : (px + (panelW - invGridW) / 2);
+		int invStartY = sideBySide ? (py + 29) : (bpStartY + bpH + 13);
+
+		gfx.text(this.font, "Рюкзак (ЛКМ — взять)", bpStartX, bpStartY - 10, 0xFF90C8A8, false);
+		gfx.text(this.font, "Инвентарь (ЛКМ — убрать)", invStartX, invStartY - 10, 0xFF90B2C4, false);
+
 		String hoveredTip = null;
 		for (int i = 0; i < cap; i++) {
-			int cx = bpStartX + (i % bpCols) * (CELL + GAP);
-			int cy = bpStartY + (i / bpCols) * (CELL + GAP);
+			int cx = bpStartX + (i % bpCols) * (cell + gap);
+			int cy = bpStartY + (i / bpCols) * (cell + gap);
 			BackpackSlotEntry item = byIdx.get(i);
-			boolean hover = gfx.mouseX() >= cx && gfx.mouseX() <= cx + CELL && gfx.mouseY() >= cy && gfx.mouseY() <= cy + CELL;
-			gfx.fill(cx, cy, cx + CELL, cy + CELL, hover ? 0xAA263A46 : 0x88141E26);
-			gfx.outline(cx, cy, CELL, CELL, hover ? 0xFF70D898 : 0x66445A68);
+			boolean hover = gfx.mouseX() >= cx && gfx.mouseX() <= cx + cell && gfx.mouseY() >= cy && gfx.mouseY() <= cy + cell;
+			gfx.fill(cx, cy, cx + cell, cy + cell, hover ? 0xAA263A46 : 0x88141E26);
+			gfx.outline(cx, cy, cell, cell, hover ? 0xFF70D898 : 0x66445A68);
 			if (item != null && !item.itemId().isEmpty()) {
-				drawSector0Icon(gfx, item.itemId(), cx + 2, cy + 2, CELL - 4, 0xFFFFFFFF);
+				drawBackpackEntryIcon(gfx, item.itemId(), cx, cy, cell, 0xFFFFFFFF);
 				if (item.count() > 1) {
 					String cnt = Integer.toString(item.count());
-					gfx.text(this.font, cnt, cx + CELL - this.font.width(cnt) - 2, cy + CELL - 9, 0xFFEAF5F2, true);
+					gfx.text(this.font, cnt, cx + cell - this.font.width(cnt) - 1, cy + cell - 8, 0xFFEAF5F2, true);
 				}
 				if (hover) {
-					hoveredTip = (item.displayName().isEmpty() ? item.itemId() : item.displayName()) + "  [ЛКМ — забрать]";
+					hoveredTip = (item.displayName().isEmpty() ? item.itemId() : item.displayName()) + " [ЛКМ — забрать]";
 				}
-				hitboxes.add(new SlotHitbox(cx, cy, CELL, true, i, item.itemId(), false));
+				hitboxes.add(new SlotHitbox(cx, cy, cell, true, i, item.itemId(), false));
 			}
 		}
 
-		// Divider + Player Inventory (click Sector-0 item to store in backpack; nested backpacks greyed out!)
-		int invLabelY = bpStartY + bpH + 5;
-		gfx.text(this.font, "Инвентарь (ЛКМ — убрать в рюкзак)", px + 10, invLabelY, 0xFF90B2C4, false);
-		int invStartX = px + (panelW - (invCols * (CELL + GAP) - GAP)) / 2;
-		int invStartY = invLabelY + 11;
 		if (mc != null && mc.player != null) {
 			Inventory inv = mc.player.getInventory();
 			for (int slot = 0; slot < 36; slot++) {
-				// Display main rows (9..35) above hotbar (0..8)
 				int row = slot < 9 ? 3 : (slot - 9) / 9;
 				int col = slot % 9;
-				int cx = invStartX + col * (CELL + GAP);
-				int cy = invStartY + row * (CELL + GAP);
+				int cx = invStartX + col * (cell + gap);
+				int cy = invStartY + row * (cell + gap);
 				ItemStack st = inv.getItem(slot);
 				String s0Id = st.isEmpty() ? "" : resolveAnySector0Id(st);
 				boolean nestedBlocked = !s0Id.isEmpty() && GearAssetRegistry.isForbiddenNestedContainer(s0Id);
 				boolean canStore = !s0Id.isEmpty() && !nestedBlocked;
-				boolean hover = gfx.mouseX() >= cx && gfx.mouseX() <= cx + CELL && gfx.mouseY() >= cy && gfx.mouseY() <= cy + CELL;
+				boolean hover = gfx.mouseX() >= cx && gfx.mouseX() <= cx + cell && gfx.mouseY() >= cy && gfx.mouseY() <= cy + cell;
 
-				int bg = nestedBlocked ? 0x77321818 : (hover && canStore ? 0xAA243C32 : 0x7710181F);
-				int rim = nestedBlocked ? 0x889C4040 : (hover && canStore ? 0xFF6AE092 : 0x553B4E5A);
-				gfx.fill(cx, cy, cx + CELL, cy + CELL, bg);
-				gfx.outline(cx, cy, CELL, CELL, rim);
-				if (!s0Id.isEmpty()) {
-					drawSector0Icon(gfx, s0Id, cx + 2, cy + 2, CELL - 4, nestedBlocked ? 0x77908080 : 0xFFFFFFFF);
+				int bg = nestedBlocked ? 0x88381616 : (hover && canStore ? 0xAA243C32 : 0x7710181F);
+				int rim = nestedBlocked ? 0xCCBA4646 : (hover && canStore ? 0xFF6AE092 : 0x553B4E5A);
+				gfx.fill(cx, cy, cx + cell, cy + cell, bg);
+				gfx.outline(cx, cy, cell, cell, rim);
+				if (!st.isEmpty()) {
+					int pad = Math.max(0, (cell - 16) / 2);
+					gfx.item(st, cx + pad, cy + pad);
+					if (nestedBlocked) {
+						gfx.fill(cx + 1, cy + 1, cx + cell - 1, cy + cell - 1, 0x66220808);
+					}
 					if (st.getCount() > 1) {
 						String cnt = Integer.toString(st.getCount());
-						gfx.text(this.font, cnt, cx + CELL - this.font.width(cnt) - 2, cy + CELL - 9, 0xFFD8E6EE, true);
+						gfx.text(this.font, cnt, cx + cell - this.font.width(cnt) - 1, cy + cell - 8, 0xFFD8E6EE, true);
 					}
 					if (hover) {
 						hoveredTip = nestedBlocked
 							? "Нельзя положить рюкзак в рюкзак"
-							: (st.getHoverName().getString() + "  [ЛКМ — в рюкзак]");
+							: (st.getHoverName().getString() + (canStore ? " [ЛКМ — в рюкзак]" : ""));
 					}
-					hitboxes.add(new SlotHitbox(cx, cy, CELL, false, slot, s0Id, nestedBlocked));
+					if (!s0Id.isEmpty()) {
+						hitboxes.add(new SlotHitbox(cx, cy, cell, false, slot, s0Id, nestedBlocked));
+					}
 				}
 			}
 		}
@@ -185,9 +198,15 @@ public final class BackpackScreen extends Screen {
 		return WeaponAssetRegistry.resolveHeldItemId(stack).orElse("");
 	}
 
-	private static void drawSector0Icon(GuiGraphicsExtractor gfx, String itemId, int x, int y, int size, int tint) {
+	private static void drawBackpackEntryIcon(GuiGraphicsExtractor gfx, String itemId, int cx, int cy, int cell, int tint) {
+		if (EquipmentAssetRegistry.isSector0ItemId(itemId)) {
+			ItemStack fake = EquipmentAssetRegistry.createEquipmentItemStack(itemId);
+			int pad = Math.max(0, (cell - 16) / 2);
+			gfx.fakeItem(fake, cx + pad, cy + pad);
+			return;
+		}
 		Identifier tex = GearAssetRegistry.itemIconTexture(itemId);
-		gfx.blit(GuiPipeline.TEXTURED, tex, x, y, 0.0f, 0.0f, size, size, 16, 16, 16, 16, tint);
+		gfx.blit(GuiPipeline.TEXTURED, tex, cx + 1, cy + 1, 0.0f, 0.0f, cell - 2, cell - 2, 16, 16, 16, 16, tint);
 	}
 
 	private void requestCloseBackpack() {
@@ -214,7 +233,6 @@ public final class BackpackScreen extends Screen {
 						continue;
 					}
 					if (box.isBackpackSlot()) {
-						// Withdraw from backpack slot -> first free inventory slot (extra = 1)
 						Inventory inv = mc.player.getInventory();
 						int freeInv = -1;
 						for (int i = 0; i < 36; i++) {
@@ -230,7 +248,6 @@ public final class BackpackScreen extends Screen {
 						}
 						return true;
 					} else {
-						// Store from inventory slot -> first free backpack slot (extra = 0)
 						boolean[] used = new boolean[Math.clamp(bp.capacity(), 1, 30)];
 						for (BackpackSlotEntry e : bp.slots()) {
 							if (e.slotIndex() >= 0 && e.slotIndex() < used.length) {

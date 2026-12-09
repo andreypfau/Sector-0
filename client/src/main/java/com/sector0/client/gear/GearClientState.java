@@ -417,8 +417,8 @@ public final class GearClientState {
 			float close = 1.0f - smoothstep(0.76f, 0.96f, t);
 			float flapDeg = 114.0f * Math.min(open, close);
 			float pull = smoothstep(0.24f, 0.72f, t);
-			float slideY = -10.5f * pull;
-			float slideZ = zDir * (5.2f * smoothstep(0.24f, 0.55f, t));
+			float slideY = -9.5f * pull;
+			float slideZ = zDir * (7.2f * smoothstep(0.20f, 0.50f, t));
 			boolean visible = t < 0.76f;
 			return new PlateSwapKinematics(flapDeg, slideY, slideZ, false, visible);
 		}
@@ -427,7 +427,7 @@ public final class GearClientState {
 		float flapDeg = 115.0f * Math.min(open, close);
 		if (t < 0.48f) {
 			float out = smoothstep(0.18f, 0.46f, t);
-			return new PlateSwapKinematics(flapDeg, -10.5f * out, zDir * 4.8f * out, false, true);
+			return new PlateSwapKinematics(flapDeg, -9.5f * out, zDir * 7.2f * smoothstep(0.16f, 0.42f, t), false, true);
 		}
 		float in = smoothstep(0.50f, 0.82f, t);
 		// Slight damped detent settle as heavy plate clicks home at top of pocket
@@ -437,8 +437,8 @@ public final class GearClientState {
 		float remain = 1.0f - in;
 		return new PlateSwapKinematics(
 			flapDeg,
-			-10.5f * remain + detent,
-			zDir * 4.2f * remain,
+			-9.5f * remain + detent,
+			zDir * 7.2f * smoothstep(0.0f, 0.78f, remain),
 			true,
 			true
 		);

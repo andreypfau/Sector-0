@@ -118,6 +118,15 @@ public final class GearWorldRenderer {
 		}
 
 		// 2) Volumetric Vest / Plate Carrier + Animated Flaps & Front/Back Plates (welded to torsoM)
+		// Skip local 1P body vest while an active 1P vest/plate hand animation is playing so it never clips camera edges!
+		boolean suppressLocalBodyVest = firstPersonLocalBody && (
+			act == Sector0Messages.GEAR_ACTION_EQUIP_VEST
+				|| act == Sector0Messages.GEAR_ACTION_UNEQUIP_VEST
+				|| act == Sector0Messages.GEAR_ACTION_SWAP_FRONT_PLATE
+				|| act == Sector0Messages.GEAR_ACTION_SWAP_BACK_PLATE
+				|| act == Sector0Messages.GEAR_ACTION_REMOVE_FRONT_PLATE
+				|| act == Sector0Messages.GEAR_ACTION_REMOVE_BACK_PLATE
+		);
 		String vestId = resolveActiveModelId(
 			sync.vestId(), anim.prevVestId, gearState.pendingLocalItemHint(),
 			act == Sector0Messages.GEAR_ACTION_EQUIP_VEST,
@@ -125,7 +134,7 @@ public final class GearWorldRenderer {
 			GearAssetRegistry::isVest
 		);
 		boolean hasVest = !vestId.isEmpty();
-		if (hasVest) {
+		if (hasVest && !suppressLocalBodyVest) {
 			GearAssets vest = assetsReg.tryGet(vestId).orElse(null);
 			if (vest != null) {
 				poseStack.pushPose();
@@ -311,9 +320,9 @@ public final class GearWorldRenderer {
 		float s = GearClientState.smoothstep(0.0f, 1.0f, f);
 		Identifier whiteTex = resolveWhiteTexture();
 		poseStack.pushPose();
-		// Pivot at nvg_shroud front mount: (0, 13.4/32, -9.5/32)
-		poseStack.translate(0.0f, 13.4f / UNITS_PER_M, -9.5f / UNITS_PER_M);
-		// Stowed up (+78 deg pitched skyward) -> Deployed down (0 deg forward over eyes)
+		// Pivot at nvg_shroud front mount; drop smoothly onto exact eye line when deployed (s -> 1)
+		poseStack.translate(0.0f, (13.4f - 1.85f * s) / UNITS_PER_M, (-9.5f - 0.35f * s) / UNITS_PER_M);
+		// Stowed up (+78 deg pitched skyward) -> Deployed down (0 deg forward centered over eyes)
 		poseStack.rotateDegrees(Axis.XP, 78.0f * (1.0f - s));
 		collector.submitCustomGeometry(
 			poseStack,
@@ -592,27 +601,27 @@ public final class GearWorldRenderer {
 		}
 		GearAssets plate = assetsReg.tryGet(plateId).orElse(null);
 
-		// Position carrier angled cleanly in front of lower view so flap rip & heavy plate slide are unmistakable!
+		// Position carrier cleanly above the hotbar so the ripped flap & sliding plate are 100% unobstructed!
 		float carrierX = 0.0f;
-		float carrierY = -0.62f;
-		float carrierZ = -0.62f;
-		float scale = 0.72f;
+		float carrierY = -0.44f;
+		float carrierZ = -0.66f;
+		float scale = 0.68f;
 
 		// Left hand grips & lifts flap_front/back, then slaps shut; right hand extracts old plate & pushes new plate up
 		float flapHold = Math.clamp(kin.flapOpenDeg() / 115.0f, 0.0f, 1.0f);
-		Vector3f leftWrist = new Vector3f(-0.14f, -0.32f + 0.14f * flapHold, -0.48f + 0.05f * flapHold);
+		Vector3f leftWrist = new Vector3f(-0.15f, -0.22f + 0.14f * flapHold, -0.46f + 0.04f * flapHold);
 		float plateYNorm = kin.plateSlideY_u() / UNITS_PER_M * scale;
 		float plateZNorm = Math.abs(kin.plateSlideZ_u()) / UNITS_PER_M * scale;
 		Vector3f rightWrist = new Vector3f(
-			0.12f + 0.08f * (kin.showNewPlate() ? 0.4f : 1.0f),
-			-0.24f + plateYNorm,
-			-0.46f + plateZNorm * 0.65f
+			0.14f + 0.05f * (kin.showNewPlate() ? 0.35f : 0.85f),
+			-0.14f + plateYNorm * 0.85f,
+			-0.44f + plateZNorm * 0.50f
 		);
 
 		FirstPersonArmRenderer.submitFirstPersonTwoSegmentArms(
 			poseStack, collector, avatar, skinTex, packedLight,
-			new Vector3f(0.36f, -0.48f, -0.02f), rightWrist,
-			new Vector3f(-0.36f, -0.48f, -0.02f), leftWrist,
+			new Vector3f(0.36f, -0.46f, -0.02f), rightWrist,
+			new Vector3f(-0.36f, -0.46f, -0.02f), leftWrist,
 			0.0f, false
 		);
 
@@ -621,7 +630,7 @@ public final class GearWorldRenderer {
 			poseStack.translate(carrierX, carrierY, carrierZ);
 			// Face the pocket being worked directly toward the camera (front = 180 deg, back = 0 deg)
 			poseStack.rotateDegrees(Axis.YP, back ? 0.0f : 180.0f);
-			poseStack.rotateDegrees(Axis.XP, back ? -28.0f : 28.0f);
+			poseStack.rotateDegrees(Axis.XP, back ? -18.0f : 18.0f);
 			poseStack.scale(scale, scale, scale);
 
 			Map<String, BoneMotion> motions = new HashMap<>();
@@ -638,6 +647,7 @@ public final class GearWorldRenderer {
 				float py = (13.5f + kin.plateSlideY_u()) / UNITS_PER_M;
 				float pz = ((back ? 5.2f : -5.2f) + kin.plateSlideZ_u()) / UNITS_PER_M;
 				poseStack.translate(0.0f, py, pz);
+				poseStack.scale(1.04f, 1.04f, 1.04f);
 				Map<String, Matrix4f> pMats = EquipmentWorldRenderer.resolveEquipmentBones(plate.geo(), plate.unitsPerMeter(), Map.of());
 				submitGeoGear(poseStack, collector, plate, pMats, Set.of(), packedLight, 0xFFFFFFFF);
 				poseStack.popPose();
@@ -681,14 +691,14 @@ public final class GearWorldRenderer {
 			flapDeg = 105.0f;
 		}
 
-		// Swing from right-shoulder off-screen into centered lower-front 1P view with -105 deg open flap_top!
+		// Swing from right-shoulder off-screen into centered lower-front 1P view right below BackpackScreen!
 		float s = GearClientState.smoothstep(0.0f, 1.0f, pullT);
 		float tx = 0.62f * (1.0f - s);
-		float ty = -0.68f - 0.14f * (1.0f - s);
-		float tz = -0.78f + 0.16f * (1.0f - s);
+		float ty = -0.60f - 0.14f * (1.0f - s);
+		float tz = -0.74f + 0.16f * (1.0f - s);
 		float yawDeg = -64.0f * (1.0f - s);
-		float pitchDeg = -22.0f * s - 8.0f * (1.0f - s);
-		float scale = 0.64f;
+		float pitchDeg = -28.0f * s - 8.0f * (1.0f - s);
+		float scale = 0.66f;
 
 		// Left hand unzips & holds flap open; right hand supports right side of pack body
 		float zipSweep = (act == Sector0Messages.GEAR_ACTION_OPEN_BACKPACK || act == Sector0Messages.GEAR_ACTION_CLOSE_BACKPACK)

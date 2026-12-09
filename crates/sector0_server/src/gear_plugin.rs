@@ -1,11 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bevy_app::{App, FixedUpdate, Plugin};
 use bevy_ecs::component::Component;
 use bevy_ecs::entity::Entity;
 use bevy_ecs::message::{MessageReader, MessageWriter};
 use bevy_ecs::prelude::{
-    Commands, IntoScheduleConfigs, Query, Res, ResMut, Resource, With, Without,
+    Commands, IntoScheduleConfigs, Local, Query, Res, ResMut, Resource, With, Without,
 };
 use bevy_ecs::system::SystemParam;
 use bevy_math::DVec3;
@@ -1260,12 +1260,24 @@ fn tick_gear_runtime(
     mut registry: ResMut<BackpackStorageRegistry>,
     inv: GearInventoryAccess<'_, '_>,
     mut players: GearPlayerQuery<'_, '_>,
+    mut known_peers: Local<HashSet<u32>>,
     mut commands: Commands,
     mut packets: MessageWriter<OutboundPlayerPacket>,
 ) {
     let mut peer_positions: Vec<(PlayerSession, DVec3)> = Vec::new();
+    let mut online_ids: HashSet<u32> = HashSet::new();
+    let mut newly_joined: Vec<(u32, PlayerSession, DVec3)> = Vec::new();
     for (_, owner, _, tf, _, _, _, _, _, _, _) in &players {
+        let pid = player_network_id(owner.0) as u32;
+        online_ids.insert(pid);
         peer_positions.push((owner.0, tf.translation));
+        if !known_peers.contains(&pid) {
+            newly_joined.push((pid, owner.0, tf.translation));
+        }
+    }
+    known_peers.retain(|id| online_ids.contains(id));
+    for &(pid, _, _) in &newly_joined {
+        known_peers.insert(pid);
     }
     let vanilla_present = inv.vanilla_requests.is_some();
     let fallback_src = inv.fallback_source.as_deref().map(|r| r.0);
@@ -1372,9 +1384,10 @@ fn tick_gear_runtime(
         gear.total_gear_kg = gear.compute_worn_mass_kg(&registry) + inv_mass;
         stance.external_gear_kg = gear.total_gear_kg;
 
-        // 5) Broadcast 0x3C PlayerGearSync whenever worn gear, durability, NVG, flap/pack state, or action progress changes.
+        // 5) Broadcast 0x3C PlayerGearSync on change, plus push snapshots to any newly joined peer in range.
         let sync = gear.build_sync_msg(net_id);
-        if gear.last_sync.as_ref() != Some(&sync) {
+        let changed = gear.last_sync.as_ref() != Some(&sync);
+        if changed {
             gear.last_sync = Some(sync.clone());
             broadcast_gear_within_range(
                 &mut packets,
@@ -1382,6 +1395,14 @@ fn tick_gear_runtime(
                 &peer_positions,
                 &ServerMessage::PlayerGearSync(sync),
             );
+        } else if !newly_joined.is_empty() {
+            let max_sq = GEAR_BROADCAST_RANGE_M * GEAR_BROADCAST_RANGE_M;
+            let msg = ServerMessage::PlayerGearSync(sync);
+            for &(_, peer_sess, peer_pos) in &newly_joined {
+                if (peer_pos - actor_pos).length_squared() <= max_sq {
+                    send_sector0_to_player(&mut packets, peer_sess, &msg);
+                }
+            }
         }
         if send_bp_sync {
             send_sector0_to_player(
