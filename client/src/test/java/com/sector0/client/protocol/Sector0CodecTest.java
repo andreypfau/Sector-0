@@ -2147,6 +2147,7 @@ class Sector0CodecTest {
 		);
 		byte[] moveBytes = Sector0Codec.encodeClient(move);
 		assertEquals(0x36, moveBytes[2] & 0xFF);
+		assertEquals("0002360302a65a", java.util.HexFormat.of().formatHex(moveBytes));
 		assertEquals(move, Sector0Codec.decodeClient(moveBytes));
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(
 			new PlayerMovementEvent(0, 9, (byte) 0, (byte) 0)
@@ -2164,17 +2165,26 @@ class Sector0CodecTest {
 		);
 		byte[] syncBytes = Sector0Codec.encodeServer(sync);
 		assertEquals(0x39, syncBytes[2] & 0xFF);
+		assertEquals("0002390000002a041808800081400011", java.util.HexFormat.of().formatHex(syncBytes));
 		assertEquals(sync, Sector0Codec.decodeServer(syncBytes));
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
 			new PlayerBodyAnimSync(42, 0, 22, 0, (byte) 0, (byte) 0, 0, 0)
 		));
 
-		PlayerCombatFlinch flinch = new PlayerCombatFlinch(7, new float[] {0.0f, 0.2f, -0.98f}, 0.85f, true);
+		PlayerCombatFlinch flinch = new PlayerCombatFlinch(7, new float[] {0.0f, 0.5f, -1.0f}, 0.75f, true);
 		byte[] flinchBytes = Sector0Codec.encodeServer(flinch);
 		assertEquals(0x3B, flinchBytes[2] & 0xFF);
+		assertEquals("00023b00000007000000003f000000bf8000003f40000001", java.util.HexFormat.of().formatHex(flinchBytes));
 		assertEquals(flinch, Sector0Codec.decodeServer(flinchBytes));
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
 			new PlayerCombatFlinch(7, new float[] {Float.NaN, 0.0f, 1.0f}, 0.5f, false)
+		));
+		// Reserved Block 3 / Block 4 discriminants 0x38 & 0x3A must stay rejected until allocated
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(
+			new byte[] {0x00, 0x02, 0x38}
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(
+			new byte[] {0x00, 0x02, 0x3A}
 		));
 	}
 }

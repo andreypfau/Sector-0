@@ -185,6 +185,9 @@ public final class WeaponClientState {
 	private long lastMovementSyncMs;
 	private int lastSentMovementFlags = -1;
 	private boolean wasGroundedForAnim = true;
+	private float prevAirVelYMps = 0.0f;
+	private boolean foleySelectorFired;
+	private boolean foleyTacticalFired;
 
 	private boolean customizeMode;
 	private int customizeWeaponSlot = -1;
@@ -306,6 +309,9 @@ public final class WeaponClientState {
 		lastMovementSyncMs = 0L;
 		lastSentMovementFlags = -1;
 		wasGroundedForAnim = true;
+		prevAirVelYMps = 0.0f;
+		foleySelectorFired = false;
+		foleyTacticalFired = false;
 		customizeMode = false;
 		customizeWeaponSlot = -1;
 		selectedSlotKind = AttachSlotKind.OPTIC;
@@ -403,6 +409,7 @@ public final class WeaponClientState {
 		} else if (sync.reloadState() == 0
 			&& (actionAnim == WeaponActionAnim.RELOAD_TACTICAL || actionAnim == WeaponActionAnim.RELOAD_DRY)) {
 			clearActionAnimInternal();
+			animGraph.cancelAction(0.08f);
 		}
 		if (sync.rejectReason() == 10) {
 			this.pendingRejectToast = "Нет запасного магазина";
@@ -897,9 +904,13 @@ public final class WeaponClientState {
 		this.foleyMagOutFired = false;
 		this.foleyMagInFired = false;
 		this.foleyBoltRackFired = false;
+		this.foleySelectorFired = false;
+		this.foleyTacticalFired = false;
 		if (this.actionAnim == WeaponActionAnim.FIRE_MODE_SWITCH) {
+			this.foleySelectorFired = true;
 			enqueueFoleyCue(FOLEY_SELECTOR_CLICK, isCurrentWeaponM4());
 		} else if (this.actionAnim == WeaponActionAnim.TACTICAL_TOGGLE) {
+			this.foleyTacticalFired = true;
 			enqueueFoleyCue(FOLEY_TACTICAL_SWITCH, isCurrentWeaponM4());
 		}
 		String clipName = mapActionToClipName(this.actionAnim);
@@ -907,7 +918,13 @@ public final class WeaponClientState {
 			float fade = (this.actionAnim == WeaponActionAnim.PUT_AWAY || this.actionAnim == WeaponActionAnim.MELEE_BASH)
 				? 0.06f
 				: WeaponAnimationGraph.DEFAULT_CROSSFADE_S;
-			animGraph.triggerAction(clipName, fade, 1.0f);
+			float speedScale = 1.0f;
+			if (this.actionAnim == WeaponActionAnim.RELOAD_TACTICAL) {
+				speedScale = Math.clamp(2.15f / this.actionAnimDurationS, 0.5f, 2.2f);
+			} else if (this.actionAnim == WeaponActionAnim.RELOAD_DRY) {
+				speedScale = Math.clamp(2.85f / this.actionAnimDurationS, 0.5f, 2.2f);
+			}
+			animGraph.triggerAction(clipName, fade, speedScale);
 		} else if (this.actionAnim == WeaponActionAnim.IDLE) {
 			animGraph.cancelAction(0.08f);
 		}
@@ -1714,17 +1731,22 @@ public final class WeaponClientState {
 	}
 
 	public synchronized boolean triggerMeleeBash(long nowMs) {
-		if (!isHoldingFirearm() || meleeCooldownS > 0.0f || isCustomizeMode() || pendingHotbarSlot >= 0) {
+		if (!isHoldingFirearm() || meleeCooldownS > 0.0f || isCustomizeMode() || pendingHotbarSlot >= 0
+			|| physics.isRolling() || drawLockoutS > 0.0f) {
 			return false;
 		}
 		meleeCooldownS = MELEE_BASH_DURATION_S;
 		adsActive = false;
 		holdBreathActive = false;
+		reloadState = 0;
+		reloadRemainingMs = 0;
 		startActionAnim(WeaponActionAnim.MELEE_BASH, MELEE_BASH_DURATION_S);
 		return true;
 	}
 
 	public synchronized void triggerRollTuck() {
+		reloadState = 0;
+		reloadRemainingMs = 0;
 		if (isHoldingFirearm()) {
 			startActionAnim(WeaponActionAnim.ROLL_TUCK, WeaponProceduralPhysics.ROLL_DURATION_S);
 		}
@@ -1799,9 +1821,21 @@ public final class WeaponClientState {
 					enqueueFoleyCue(FOLEY_M4_BOLT_RELEASE, isM4);
 				}
 			}
-			case "selector_click" -> enqueueFoleyCue(FOLEY_SELECTOR_CLICK, isM4);
-			case "tactical_click", "inspect_tap", "bash_whoosh", "draw_rustle", "put_away" ->
+			case "selector_click" -> {
+				if (!foleySelectorFired) {
+					foleySelectorFired = true;
+					enqueueFoleyCue(FOLEY_SELECTOR_CLICK, isM4);
+				}
+			}
+			case "tactical_click" -> {
+				if (!foleyTacticalFired) {
+					foleyTacticalFired = true;
+					enqueueFoleyCue(FOLEY_TACTICAL_SWITCH, isM4);
+				}
+			}
+			case "inspect_tap", "draw_rustle", "put_away" ->
 				enqueueFoleyCue(FOLEY_TACTICAL_SWITCH, isM4);
+			// bash_whoosh is handled directly by SFX_BARREL_BUMP on melee trigger (avoid duplicate switch click).
 			default -> {}
 		}
 	}
@@ -1856,11 +1890,19 @@ public final class WeaponClientState {
 	}
 
 	public synchronized boolean pollLandingTransition(boolean onGround, float velYMps) {
+		float safeVy = Float.isFinite(velYMps) ? velYMps : 0.0f;
 		boolean landed = onGround && !wasGroundedForAnim;
-		if (!onGround && wasGroundedForAnim && velYMps > 0.15f) {
-			animGraph.triggerAdditive("jump_start", 1.0f);
+		if (!onGround) {
+			if (wasGroundedForAnim && safeVy > 0.15f) {
+				animGraph.triggerAdditive("jump_start", 1.0f);
+			}
+			prevAirVelYMps = Math.min(prevAirVelYMps, safeVy);
 		} else if (landed) {
-			animGraph.triggerAdditive(velYMps < -6.5f ? "land_heavy" : "land_soft", 1.0f);
+			float impactVy = Math.min(safeVy, prevAirVelYMps);
+			animGraph.triggerAdditive(impactVy < -6.5f ? "land_heavy" : "land_soft", 1.0f);
+			prevAirVelYMps = 0.0f;
+		} else {
+			prevAirVelYMps = 0.0f;
 		}
 		wasGroundedForAnim = onGround;
 		return landed;

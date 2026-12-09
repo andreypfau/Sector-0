@@ -261,6 +261,8 @@ pub struct PlayerWeaponRuntime {
     pub last_ads_01_q: u8,
     pub last_tactical_flags: u8,
     pub last_held_weapon_id: String,
+    pub last_held_weapon_nonce: u64,
+    pub last_drawn_sync_nonce: u64,
     pub last_visual_broadcast_tick: u32,
     pub drawn_nonces: HashSet<u64>,
     pub draw_lockout_s: f32,
@@ -1697,6 +1699,7 @@ pub(crate) fn process_weapon_client_packets(
                     sender_net_id,
                     *req,
                     catalog,
+                    voxel_ref,
                     &mut players,
                     &mut ragdoll_npcs,
                     &inv.custom_data,
@@ -3242,6 +3245,54 @@ fn handle_weapon_obstruction_sync(
     );
 }
 
+/// Idempotently applies `draw_first` (one-time per weapon nonce) or fast `draw` lockout and 3P action.
+/// Prevents `SetCarriedItem` vs `0x36 DRAW_START` packet ordering races from downgrading `DRAW_FIRST`
+/// or skipping fire lockout. Returns `true` if a new draw transition was triggered.
+pub fn apply_weapon_draw_lockout(runtime: &mut PlayerWeaponRuntime, weapon_nonce: u64) -> bool {
+    if weapon_nonce != 0
+        && runtime.last_drawn_sync_nonce == weapon_nonce
+        && runtime.draw_lockout_s > 0.0
+    {
+        return false;
+    }
+    runtime.last_drawn_sync_nonce = weapon_nonce;
+    let first_draw = weapon_nonce != 0 && runtime.drawn_nonces.insert(weapon_nonce);
+    if first_draw {
+        runtime.draw_lockout_s = runtime.draw_lockout_s.max(DRAW_FIRST_FIRE_LOCKOUT_S);
+        runtime.start_body_action(BODY_ACTION_DRAW_FIRST, 0.65);
+    } else {
+        runtime.draw_lockout_s = runtime.draw_lockout_s.max(DRAW_FIRE_LOCKOUT_S);
+        runtime.start_body_action(BODY_ACTION_DRAW, 0.35);
+    }
+    true
+}
+
+/// Returns `true` when solid voxel geometry (walls, closed doors) blocks line-of-sight between
+/// a melee attacker's chest origin and the victim's torso center.
+pub fn is_melee_target_occluded(
+    voxel_query: Option<&dyn SmallArmsVoxelQuery>,
+    origin: DVec3,
+    target_pos: DVec3,
+) -> bool {
+    let Some(vq) = voxel_query else {
+        return false;
+    };
+    let delta = target_pos - origin;
+    let dist = delta.length();
+    if !dist.is_finite() || dist <= 0.15 {
+        return false;
+    }
+    raycast_small_arms_voxels(
+        vq,
+        origin,
+        delta / dist,
+        (dist - 0.10).max(0.05),
+        true,
+        None,
+    )
+    .is_some()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_player_movement_event(
     sender_entity: Entity,
@@ -3249,6 +3300,7 @@ fn handle_player_movement_event(
     sender_net_id: u32,
     req: PlayerMovementEventMsg,
     catalog: &WeaponCatalog,
+    voxel_query: Option<&dyn SmallArmsVoxelQuery>,
     players: &mut WeaponPacketPlayerQuery<'_, '_>,
     ragdoll_npcs: &mut Query<(Entity, &mut RagdollNpc)>,
     custom_data: &Query<&CustomData>,
@@ -3278,6 +3330,7 @@ fn handle_player_movement_event(
         let strong_painkiller =
             med.0.meta.painkiller_strength >= 0.70 || med.0.meta.adrenaline_s > 0.0;
         let mut should_broadcast = false;
+        let mut reload_canceled = false;
         let mut melee_ray: Option<(DVec3, DVec3)> = None;
 
         match req.event_kind {
@@ -3291,7 +3344,9 @@ fn handle_player_movement_event(
                     stance.roll_prone = stance.controller.current == PlayerStance::Prone;
                     stance.roll_dir_x_q = req.roll_dir_x_q;
                     stance.roll_dir_z_q = req.roll_dir_z_q;
-                    runtime.reload = None;
+                    if runtime.reload.take().is_some() {
+                        reload_canceled = true;
+                    }
                     should_broadcast = true;
                 }
             }
@@ -3302,9 +3357,15 @@ fn handle_player_movement_event(
                 }
             }
             MOVEMENT_EVENT_MELEE_BASH => {
-                if held_weapon.is_some() && runtime.melee_cooldown_s <= 0.0 {
+                if held_weapon.is_some()
+                    && runtime.melee_cooldown_s <= 0.0
+                    && !stance.is_rolling()
+                    && runtime.draw_lockout_s <= 0.0
+                {
                     runtime.melee_cooldown_s = MELEE_BASH_COOLDOWN_S;
-                    runtime.reload = None;
+                    if runtime.reload.take().is_some() {
+                        reload_canceled = true;
+                    }
                     runtime.start_body_action(BODY_ACTION_MELEE_BASH, MELEE_BASH_COOLDOWN_S);
                     should_broadcast = true;
                     let s0_yaw = s0_yaw_from_mc_yaw_deg(tf.rotation.yaw());
@@ -3322,25 +3383,37 @@ fn handle_player_movement_event(
                 }
             }
             MOVEMENT_EVENT_HOLSTER_START => {
-                runtime.reload = None;
+                if runtime.reload.take().is_some() {
+                    reload_canceled = true;
+                }
+                runtime.last_drawn_sync_nonce = 0;
                 runtime.start_body_action(BODY_ACTION_HOLSTER, 0.25);
                 should_broadcast = true;
             }
             MOVEMENT_EVENT_DRAW_START => {
                 if let Some((_, wn)) = held_weapon {
-                    let first_draw = wn != 0 && runtime.drawn_nonces.insert(wn);
-                    if first_draw {
-                        runtime.draw_lockout_s =
-                            runtime.draw_lockout_s.max(DRAW_FIRST_FIRE_LOCKOUT_S);
-                        runtime.start_body_action(BODY_ACTION_DRAW_FIRST, 0.65);
-                    } else {
-                        runtime.draw_lockout_s = runtime.draw_lockout_s.max(DRAW_FIRE_LOCKOUT_S);
-                        runtime.start_body_action(BODY_ACTION_DRAW, 0.35);
+                    // Ignore early DRAW_START that arrived before SetCarriedItem still pointing at the old weapon.
+                    let is_switched_or_holstered = wn != runtime.last_held_weapon_nonce
+                        || runtime.active_action_kind == BODY_ACTION_HOLSTER
+                        || runtime.last_drawn_sync_nonce == 0;
+                    if is_switched_or_holstered && apply_weapon_draw_lockout(&mut runtime, wn) {
+                        should_broadcast = true;
                     }
-                    should_broadcast = true;
                 }
             }
             _ => {}
+        }
+
+        if reload_canceled && let Some((ref w, _)) = held_weapon {
+            send_sector0_to_player(
+                packets,
+                sender_session,
+                &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                    w,
+                    &runtime,
+                    REJECT_NONE,
+                )),
+            );
         }
 
         if should_broadcast {
@@ -3358,7 +3431,7 @@ fn handle_player_movement_event(
         melee_ray
     };
 
-    // Resolve melee bash hit against nearest Player or RagdollNpc inside 60 deg / 2.0 m cone.
+    // Resolve melee bash hit against nearest unobstructed Player or RagdollNpc inside 60 deg / 2.0 m cone.
     if let Some((origin, fwd)) = melee_context {
         let mut best_player: Option<(Entity, PlayerSession, u32, DVec3, f64, bool)> = None;
         for (ent, owner, _, tf, _, med, _, occ, _, _, _, _) in players.iter() {
@@ -3374,6 +3447,9 @@ fn handle_player_movement_event(
             let horiz = DVec3::new(delta.x, 0.0, delta.z);
             let hlen = horiz.length();
             if hlen > 1e-4 && (horiz / hlen).dot(fwd) < MELEE_BASH_HALF_CONE_COS {
+                continue;
+            }
+            if is_melee_target_occluded(voxel_query, origin, target_pos) {
                 continue;
             }
             if best_player.as_ref().is_none_or(|b| dist < b.4) {
@@ -3404,6 +3480,9 @@ fn handle_player_movement_event(
             let horiz = DVec3::new(delta.x, 0.0, delta.z);
             let hlen = horiz.length();
             if hlen > 1e-4 && (horiz / hlen).dot(fwd) < MELEE_BASH_HALF_CONE_COS {
+                continue;
+            }
+            if is_melee_target_occluded(voxel_query, origin, target_pos) {
                 continue;
             }
             if best_npc.as_ref().is_none_or(|b| dist < b.2) {
@@ -3865,24 +3944,17 @@ pub(crate) fn tick_weapon_runtimes(
         let held_id = held_weapon
             .as_ref()
             .map_or("", |(w, _)| w.weapon_id.as_str());
-        if held_id != runtime.last_held_weapon_id {
+        let held_nonce = held_weapon.as_ref().map_or(0, |(_, wn)| *wn);
+        if held_id != runtime.last_held_weapon_id || held_nonce != runtime.last_held_weapon_nonce {
             runtime.last_held_weapon_id = held_id.to_owned();
+            runtime.last_held_weapon_nonce = held_nonce;
             if let Some((ref w, wn)) = held_weapon {
                 if wn != 0 && wn != runtime.active_weapon_nonce {
                     runtime.active_weapon_nonce = wn;
                     runtime.heat_01 = 0.0;
                     runtime.last_shot_ms = 0;
                 }
-                let first_draw = wn != 0 && runtime.drawn_nonces.insert(wn);
-                if runtime.draw_lockout_s <= 0.0 {
-                    if first_draw {
-                        runtime.draw_lockout_s = DRAW_FIRST_FIRE_LOCKOUT_S;
-                        runtime.start_body_action(BODY_ACTION_DRAW_FIRST, 0.65);
-                    } else {
-                        runtime.draw_lockout_s = DRAW_FIRE_LOCKOUT_S;
-                        runtime.start_body_action(BODY_ACTION_DRAW, 0.35);
-                    }
-                }
+                apply_weapon_draw_lockout(&mut runtime, wn);
                 send_sector0_to_player(
                     &mut packets,
                     owner.0,
@@ -3893,6 +3965,7 @@ pub(crate) fn tick_weapon_runtimes(
                     )),
                 );
             } else {
+                runtime.last_drawn_sync_nonce = 0;
                 send_sector0_to_player(
                     &mut packets,
                     owner.0,
@@ -6524,7 +6597,37 @@ mod tests {
             "firing during draw_first lockout must be rejected, got {fire_reject:?}"
         );
 
-        // Melee bash hits victim 1.4 m ahead for exactly 14.0 HP BluntImpact (< 15 HP fracture) + 0x3B flinch
+        // Melee bash during active draw_first lockout must be blocked; once lockout clears, hits for 14.0 HP + 0x3B flinch
+        app.world_mut()
+            .resource_mut::<Messages<Sector0ClientPacket>>()
+            .write(Sector0ClientPacket {
+                entity: attacker,
+                session: attacker_session,
+                message: ClientMessage::PlayerMovementEvent(PlayerMovementEventMsg {
+                    movement_flags: 0,
+                    event_kind: MOVEMENT_EVENT_MELEE_BASH,
+                    roll_dir_x_q: 0,
+                    roll_dir_z_q: 0,
+                }),
+            });
+        app.world_mut()
+            .run_system_cached(process_weapon_client_packets)
+            .unwrap();
+        let blocked_bash_dmg: Vec<PlayerMedicalDamageEvent> = app
+            .world_mut()
+            .resource_mut::<Messages<PlayerMedicalDamageEvent>>()
+            .drain()
+            .collect();
+        assert!(
+            blocked_bash_dmg.is_empty(),
+            "melee bash must be gated while draw_lockout_s > 0.0"
+        );
+        let _ = decode_outbound_sector0(&mut app);
+
+        // Clear draw lockout and verify melee bash lands for exactly 14.0 HP BluntImpact + 0x3B flinch
+        if let Some(mut rt) = app.world_mut().get_mut::<PlayerWeaponRuntime>(attacker) {
+            rt.draw_lockout_s = 0.0;
+        }
         app.world_mut()
             .resource_mut::<Messages<Sector0ClientPacket>>()
             .write(Sector0ClientPacket {
@@ -6557,5 +6660,56 @@ mod tests {
         assert_eq!(dmg_events[0].player, victim);
         assert!((dmg_events[0].damage - 14.0).abs() < 1e-4);
         assert_eq!(dmg_events[0].cause, DamageCause::BluntImpact);
+    }
+
+    #[test]
+    fn melee_bash_occluded_by_solid_wall_and_draw_lockout_is_idempotent() {
+        struct WallAtX1;
+        impl SmallArmsVoxelQuery for WallAtX1 {
+            fn sample_ballistic(&self, pos: [i32; 3]) -> Option<(VoxelMaterialClass, f32)> {
+                if pos[0] == 1 {
+                    Some((VoxelMaterialClass::StoneConcrete, 1.0))
+                } else {
+                    None
+                }
+            }
+            fn is_solid_collider(&self, pos: [i32; 3]) -> bool {
+                pos[0] == 1
+            }
+        }
+        let wall = WallAtX1;
+        assert!(
+            is_melee_target_occluded(
+                Some(&wall),
+                DVec3::new(0.5, 1.2, 0.5),
+                DVec3::new(2.2, 1.2, 0.5)
+            ),
+            "solid brick wall between attacker and victim must occlude melee bash"
+        );
+        assert!(
+            !is_melee_target_occluded(
+                Some(&wall),
+                DVec3::new(0.5, 1.2, 0.5),
+                DVec3::new(0.5, 1.2, 1.9)
+            ),
+            "unobstructed target must remain bashable"
+        );
+
+        // Idempotent draw_first across SetCarriedItem + DRAW_START race, and distinct identical-rifle nonce switches
+        let mut rt = PlayerWeaponRuntime::default();
+        assert!(apply_weapon_draw_lockout(&mut rt, 1001));
+        assert_eq!(rt.active_action_kind, BODY_ACTION_DRAW_FIRST);
+        assert!((rt.draw_lockout_s - DRAW_FIRST_FIRE_LOCKOUT_S).abs() < 1e-4);
+        // Duplicate DRAW_START for same weapon nonce during active lockout must NOT downgrade DRAW_FIRST to DRAW!
+        assert!(!apply_weapon_draw_lockout(&mut rt, 1001));
+        assert_eq!(rt.active_action_kind, BODY_ACTION_DRAW_FIRST);
+        // Switching to a second identical rifle with a new nonce triggers DRAW_FIRST cleanly
+        rt.draw_lockout_s = 0.0;
+        assert!(apply_weapon_draw_lockout(&mut rt, 1002));
+        assert_eq!(rt.active_action_kind, BODY_ACTION_DRAW_FIRST);
+        // Switching back to already-drawn rifle 1001 triggers fast DRAW
+        rt.draw_lockout_s = 0.0;
+        assert!(apply_weapon_draw_lockout(&mut rt, 1001));
+        assert_eq!(rt.active_action_kind, BODY_ACTION_DRAW);
     }
 }

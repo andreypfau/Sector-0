@@ -507,6 +507,18 @@ public final class WeaponProceduralPhysics {
 		double dz,
 		SolidBlockQuery world
 	) {
+		return clampRollDisplacementAgainstWalls(x, y, z, dx, dz, false, world);
+	}
+
+	public static double[] clampRollDisplacementAgainstWalls(
+		double x,
+		double y,
+		double z,
+		double dx,
+		double dz,
+		boolean prone,
+		SolidBlockQuery world
+	) {
 		if (world == null || !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)
 			|| !Double.isFinite(dx) || !Double.isFinite(dz)) {
 			return new double[] {0.0, 0.0};
@@ -519,13 +531,13 @@ public final class WeaponProceduralPhysics {
 		double stepZ = dz / steps;
 		for (int i = 0; i < steps; i++) {
 			double tryX = curX + stepX;
-			if (!isBodyCylinderBlocked(tryX, y, curZ, radius, world)) {
+			if (!isBodyCylinderBlocked(tryX, y, curZ, radius, prone, world)) {
 				curX = tryX;
 			} else {
 				stepX = 0.0;
 			}
 			double tryZ = curZ + stepZ;
-			if (!isBodyCylinderBlocked(curX, y, tryZ, radius, world)) {
+			if (!isBodyCylinderBlocked(curX, y, tryZ, radius, prone, world)) {
 				curZ = tryZ;
 			} else {
 				stepZ = 0.0;
@@ -534,16 +546,28 @@ public final class WeaponProceduralPhysics {
 		return new double[] {curX - x, curZ - z};
 	}
 
-	private static boolean isBodyCylinderBlocked(double cx, double footY, double cz, double radius, SolidBlockQuery world) {
+	private static boolean isBodyCylinderBlocked(
+		double cx,
+		double footY,
+		double cz,
+		double radius,
+		boolean prone,
+		SolidBlockQuery world
+	) {
 		int minBx = (int) Math.floor(cx - radius);
 		int maxBx = (int) Math.floor(cx + radius);
 		int minBz = (int) Math.floor(cz - radius);
 		int maxBz = (int) Math.floor(cz + radius);
 		int byLow = (int) Math.floor(footY + 0.15);
 		int byHigh = (int) Math.floor(footY + 0.58);
+		int byChest = (int) Math.floor(footY + 1.05);
+		int byHead = (int) Math.floor(footY + 1.50);
 		for (int bx = minBx; bx <= maxBx; bx++) {
 			for (int bz = minBz; bz <= maxBz; bz++) {
 				if (world.isSolid(bx, byLow, bz) || world.isSolid(bx, byHigh, bz)) {
+					return true;
+				}
+				if (!prone && (world.isSolid(bx, byChest, bz) || world.isSolid(bx, byHead, bz))) {
 					return true;
 				}
 			}

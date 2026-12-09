@@ -678,7 +678,7 @@ public final class HumanoidRagdollSolver {
 		 * Exact 3D sphere-vs-voxel-AABB Minimum Translation Vector (MTV) pushout with internal-face
 		 * suppression so flat floors and wall seams never snag horizontally or vertically.
 		 */
-		private static boolean resolveVoxelSphere(
+		public static boolean resolveVoxelSphere(
 			SolidBlockQuery world,
 			double px,
 			double py,

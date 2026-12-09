@@ -458,4 +458,44 @@ class WeaponProceduralPhysicsTest {
 		pool.step(0.12f);
 		assertTrue(pool.smallArmsVaporTrails().isEmpty(), "vapor trail should expire cleanly after ~0.24 s");
 	}
+
+	@Test
+	void uprightRollClampsAgainstHeadOverhangReloadCancelsGraphAndLandHeavyUsesPreImpactFallSpeed() {
+		// Overhang block at x=1, y=1 (height 1.0..2.0 m): upright roll must stop before x=1, prone roll passes cleanly underneath!
+		com.sector0.client.state.DetachedTurretSim.SolidBlockQuery overhang = (bx, by, bz) -> bx == 1 && by == 1;
+		double[] uprightDisp = WeaponProceduralPhysics.clampRollDisplacementAgainstWalls(
+			0.55, 0.0, 0.5, 0.50, 0.0, false, overhang
+		);
+		assertTrue(uprightDisp[0] < 0.20, "upright roll must stop before chest/head overhang, got dx=" + uprightDisp[0]);
+		double[] proneDisp = WeaponProceduralPhysics.clampRollDisplacementAgainstWalls(
+			0.55, 0.0, 0.5, 0.50, 0.0, true, overhang
+		);
+		assertEquals(0.50, proneDisp[0], 1e-4, "prone barrel roll must clear 1m+ overhang");
+
+		// Reload cancel by WeaponStateSync(reloadState=0) cancels WeaponAnimationGraph action cleanly
+		WeaponClientState ws = new WeaponClientState();
+		ws.syncHeldItemFromPlayer("ak12_2023", new String[] {"", "", "", "", "mag_ak12_30"}, 1, 15, 30, false, 1);
+		ws.startActionAnim(WeaponActionAnim.RELOAD_TACTICAL, 2.15f);
+		assertTrue(ws.animationGraph().isActionActive());
+		ws.onWeaponStateSync(
+			new com.sector0.client.protocol.Sector0Messages.WeaponStateSync(
+				"ak12_2023", 1, "mag_ak12_30", 15, 30, 1, 0, false, 0, 0, 0,
+				java.util.List.of("", "", "", "", "mag_ak12_30"), 0
+			),
+			2000L
+		);
+		assertFalse(ws.animationGraph().isActionActive(), "server reload_state=0 must cancel animGraph reload clip");
+
+		// Deduplicated selector click: startActionAnim + graph cue emits ONLY ONE cue!
+		ws.drainPendingFoleyCues();
+		ws.startActionAnim(WeaponActionAnim.FIRE_MODE_SWITCH, 0.32f);
+		ws.updateCameraBoneFromGraph(new WeaponAnimationGraph.EvaluatedPose(
+			java.util.Map.of(), 0f, 0f, 0f, 0f, 0f, 0f, false, java.util.List.of("selector_click")
+		));
+		assertEquals(1, ws.drainPendingFoleyCues().size(), "selector_click must not double-play foley");
+
+		// Pre-landing fall speed triggers land_heavy even when landing tick velY is zeroed!
+		assertFalse(ws.pollLandingTransition(false, -8.5f));
+		assertTrue(ws.pollLandingTransition(true, 0.0f));
+	}
 }

@@ -52,8 +52,22 @@ public final class RagdollNpcManager {
 	private static final float TELEPORT_SNAP_DIST_M = 6.0f;
 	private static final float UNDER_TANK_CLEARANCE_Y = 0.34f;
 	private static final float BLOOD_GROUND_EPS = 0.022f;
-	private static final int PBD_SUBSTEPS = 2;
+	private static final int PBD_SUBSTEPS = 4;
 	private static final int PBD_CONSTRAINT_ITERS = 6;
+	private static final int PBD_SEPARATION_ITERS = 2;
+	private static final double FLOOR_PROBE_HEADROOM_M = 0.18;
+	private static final float SLEEP_HYSTERESIS_S = 0.35f;
+
+	private static final int[][] NPC_BONE_PAIRS = {
+		{0, 1}, {1, 2}, {1, 3}, {1, 4}, {0, 5}, {0, 6}
+	};
+	private static final double[] NPC_BONE_MID_CLEARANCE = {
+		0.17, 0.17, 0.12, 0.12, 0.13, 0.13
+	};
+	// Horizontal wall padding matching multi-box torso (0.48 m wide) & helmet (0.48 m wide) so boxes never visually clip into brick walls!
+	private static final double[] NPC_WALL_CLEARANCE_XZ = {
+		0.24, 0.28, 0.26, 0.15, 0.15, 0.15, 0.15
+	};
 
 	// Soldier proportions (total standing height ~1.90 m, feet planted cleanly at y = pos.y).
 	private static final float LEG_LEN = 0.72f;
@@ -438,6 +452,8 @@ public final class RagdollNpcManager {
 		private float ageS;
 		private float deadAgeS;
 		private boolean restingBloodPoolSpawned;
+		private float lowEnergyTimerS;
+		private boolean pbdSleeping;
 		private int crushedZonesProcessedMask;
 		private int tornZonesProcessedMask;
 		private int deathVariant;
@@ -655,6 +671,8 @@ public final class RagdollNpcManager {
 		float iy,
 		float iz
 	) {
+		npc.pbdSleeping = false;
+		npc.lowEnergyTimerS = 0.0f;
 		switch (limb) {
 			case HEAD -> {
 				addNodeVel(npc.nodes[N_HEAD], ix, iy * 0.75f, iz);
@@ -897,7 +915,7 @@ public final class RagdollNpcManager {
 		// Handle posture transitions cleanly before solving current frame.
 		if (posture == NpcPosture.KNOCKED_DOWN || posture == NpcPosture.DEAD_INTACT) {
 			if (!npc.pbdInitialized || (postureChanged && prevPosture != NpcPosture.KNOCKED_DOWN)) {
-				initPbdFromCurrentPose(npc, entry, groundY);
+				initPbdFromCurrentPose(npc, entry, groundY, world);
 			}
 		} else {
 			if (posture == NpcPosture.GETTING_UP && (postureChanged || !npc.getUpSnapshotValid)) {
@@ -1063,7 +1081,7 @@ public final class RagdollNpcManager {
 		placeLimbBetween(npc, SoldierLimb.RIGHT_LEG, rHipX, rHipY, rHipZ, rFootX, groundY + 0.05, rFootZ, leftVec);
 	}
 
-	private void initPbdFromCurrentPose(TrackedNpc npc, RagdollNpcEntry entry, double groundY) {
+	private void initPbdFromCurrentPose(TrackedNpc npc, RagdollNpcEntry entry, double groundY, SolidBlockQuery world) {
 		float yaw = npc.smoothYaw;
 		float leanDir = finiteOrZero(entry.leanDirRad());
 		float lx = (float) Math.sin(leanDir);
@@ -1080,6 +1098,12 @@ public final class RagdollNpcManager {
 		double bx = npc.smoothX;
 		double baseY = Math.max(groundY, npc.smoothY);
 		double bz = npc.smoothZ;
+		double[] mtv = new double[6];
+		if (world != null && HumanoidRagdollSolver.PbdSkeleton.resolveVoxelSphere(world, bx, baseY + 0.62, bz, 0.24, mtv)) {
+			bx = mtv[0];
+			bz = mtv[2];
+		}
+
 		boolean hadLean = npc.limbs[SoldierLimb.TORSO.index].posed
 			&& npc.limbs[SoldierLimb.TORSO.index].y > groundY + 0.25
 			&& npc.prevPosture == NpcPosture.LEANING;
@@ -1100,9 +1124,34 @@ public final class RagdollNpcManager {
 			npc.nodes[N_LFOOT].set(lLeg.x, Math.max(groundY + 0.13, lLeg.y - 0.32), lLeg.z, vx * 0.5f, vy * 0.3f, vz * 0.5f);
 			npc.nodes[N_RFOOT].set(rLeg.x, Math.max(groundY + 0.13, rLeg.y - 0.32), rLeg.z, vx * 0.6f, vy * 0.3f, vz * 0.6f);
 		} else {
-			// Initialize falling into a natural asymmetric sprawl relative to npc.smoothY (midair deaths fall naturally).
+			// Initialize falling into a natural asymmetric sprawl; if a solid wall blocks fallX/fallZ, deflect along the wall!
 			float fallX = (Math.abs(lx) + Math.abs(lz) > 0.1f) ? lx : (float) Math.sin(yaw);
 			float fallZ = (Math.abs(lx) + Math.abs(lz) > 0.1f) ? lz : (float) Math.cos(yaw);
+			if (world != null && HumanoidRagdollSolver.PbdSkeleton.resolveVoxelSphere(
+				world, bx + fallX * 0.65, baseY + 0.85, bz + fallZ * 0.65, 0.26, mtv
+			)) {
+				double wnx = mtv[3];
+				double wnz = mtv[5];
+				double wnLen = Math.hypot(wnx, wnz);
+				if (wnLen > 1e-4) {
+					wnx /= wnLen;
+					wnz /= wnLen;
+					double into = fallX * wnx + fallZ * wnz;
+					if (into < 0.0) {
+						// Slide chest/head parallel/away from wall face instead of spawning inside brick blocks!
+						fallX = (float) (fallX - into * 1.35 * wnx);
+						fallZ = (float) (fallZ - into * 1.35 * wnz);
+						float fl = (float) Math.hypot(fallX, fallZ);
+						if (fl > 1e-4f) {
+							fallX /= fl;
+							fallZ /= fl;
+						} else {
+							fallX = (float) wnx;
+							fallZ = (float) wnz;
+						}
+					}
+				}
+			}
 			float sideX = fallZ;
 			float sideZ = -fallX;
 			int poseStyle = Math.floorMod(npc.npcId * 29 + entry.eventSeq() * 13, 4);
@@ -1112,32 +1161,176 @@ public final class RagdollNpcManager {
 				case 2 -> 0.28f;
 				default -> -0.10f;
 			};
-			float lArmFwd = (poseStyle == 1 || poseStyle == 3) ? 0.68f : 0.34f;
-			float rArmFwd = (poseStyle == 0 || poseStyle == 2) ? 0.64f : 0.22f;
+			float lArmFwd = (poseStyle == 1 || poseStyle == 3) ? 0.52f : 0.26f;
+			float rArmFwd = (poseStyle == 0 || poseStyle == 2) ? 0.48f : 0.18f;
 			float legSkew = (poseStyle & 1) == 0 ? 0.14f : -0.16f;
-			float spinPush = (poseStyle == 1 ? -1.0f : (poseStyle == 2 ? 1.0f : 0.0f)) * 0.95f;
+			float spinPush = (poseStyle == 1 ? -1.0f : (poseStyle == 2 ? 1.0f : 0.0f)) * 0.85f;
 
 			npc.nodes[N_PELVIS].set(bx, baseY + 0.62, bz, vx * 0.90f, vy, vz * 0.90f);
-			npc.nodes[N_CHEST].set(bx + fallX * 0.44 + sideX * (sideBias * 0.4f), baseY + 0.86,
-				bz + fallZ * 0.44 + sideZ * (sideBias * 0.4f),
-				vx * 1.12f + sideX * spinPush, vy, vz * 1.12f + sideZ * spinPush);
-			npc.nodes[N_HEAD].set(bx + fallX * 0.72 + sideX * (sideBias * 0.7f), baseY + 1.02,
-				bz + fallZ * 0.72 + sideZ * (sideBias * 0.7f),
-				vx * 1.20f + sideX * (spinPush * 1.2f), vy, vz * 1.20f + sideZ * (spinPush * 1.2f));
-			npc.nodes[N_LHAND].set(bx + fallX * lArmFwd + sideX * (0.62 + sideBias), baseY + 0.78,
-				bz + fallZ * lArmFwd + sideZ * (0.62 + sideBias),
-				vx + sideX * (1.4f + spinPush), vy, vz + sideZ * (1.4f + spinPush));
-			npc.nodes[N_RHAND].set(bx + fallX * rArmFwd - sideX * (0.68 - sideBias), baseY + 0.72,
-				bz + fallZ * rArmFwd - sideZ * (0.68 - sideBias),
-				vx - sideX * (1.5f - spinPush), vy, vz - sideZ * (1.5f - spinPush));
-			npc.nodes[N_LFOOT].set(bx - fallX * (0.50 + legSkew) + sideX * (0.24 + sideBias * 0.4f), baseY + 0.22,
-				bz - fallZ * (0.50 + legSkew) + sideZ * (0.24 + sideBias * 0.4f),
-				vx * 0.65f + sideX * 0.45f, vy * 0.25f, vz * 0.65f + sideZ * 0.45f);
-			npc.nodes[N_RFOOT].set(bx - fallX * (0.48 - legSkew) - sideX * (0.28 - sideBias * 0.4f), baseY + 0.24,
-				bz - fallZ * (0.48 - legSkew) - sideZ * (0.28 - sideBias * 0.4f),
-				vx * 0.70f - sideX * 0.50f, vy * 0.25f, vz * 0.70f - sideZ * 0.50f);
+			npc.nodes[N_CHEST].set(bx + fallX * 0.34 + sideX * (sideBias * 0.35f), baseY + 0.94,
+				bz + fallZ * 0.34 + sideZ * (sideBias * 0.35f),
+				vx * 1.10f + sideX * spinPush, vy, vz * 1.10f + sideZ * spinPush);
+			npc.nodes[N_HEAD].set(bx + fallX * 0.54 + sideX * (sideBias * 0.55f), baseY + 1.16,
+				bz + fallZ * 0.54 + sideZ * (sideBias * 0.55f),
+				vx * 1.16f + sideX * (spinPush * 1.1f), vy, vz * 1.16f + sideZ * (spinPush * 1.1f));
+			npc.nodes[N_LHAND].set(bx + fallX * lArmFwd + sideX * (0.50 + sideBias * 0.7f), baseY + 0.82,
+				bz + fallZ * lArmFwd + sideZ * (0.50 + sideBias * 0.7f),
+				vx + sideX * (1.2f + spinPush), vy, vz + sideZ * (1.2f + spinPush));
+			npc.nodes[N_RHAND].set(bx + fallX * rArmFwd - sideX * (0.54 - sideBias * 0.7f), baseY + 0.78,
+				bz + fallZ * rArmFwd - sideZ * (0.54 - sideBias * 0.7f),
+				vx - sideX * (1.3f - spinPush), vy, vz - sideZ * (1.3f - spinPush));
+			npc.nodes[N_LFOOT].set(bx - fallX * (0.42 + legSkew) + sideX * (0.22 + sideBias * 0.35f), baseY + 0.22,
+				bz - fallZ * (0.42 + legSkew) + sideZ * (0.22 + sideBias * 0.35f),
+				vx * 0.65f + sideX * 0.40f, vy * 0.25f, vz * 0.65f + sideZ * 0.40f);
+			npc.nodes[N_RFOOT].set(bx - fallX * (0.40 - legSkew) - sideX * (0.24 - sideBias * 0.35f), baseY + 0.24,
+				bz - fallZ * (0.40 - legSkew) - sideZ * (0.24 - sideBias * 0.35f),
+				vx * 0.70f - sideX * 0.45f, vy * 0.25f, vz * 0.70f - sideZ * 0.45f);
 		}
+		// Sweep-project every spawned node from safe pelvis anchor so ZERO nodes ever start inside solid blocks!
+		if (world != null) {
+			double px0 = npc.nodes[N_PELVIS].x;
+			double py0 = npc.nodes[N_PELVIS].y;
+			double pz0 = npc.nodes[N_PELVIS].z;
+			for (int i = 0; i < NODE_COUNT; i++) {
+				PbdNode n = npc.nodes[i];
+				sweepNpcNodeVoxels(world, px0, py0, pz0, n, mtv);
+				pushNpcNodeOutOfWallsXZ(world, n, NPC_WALL_CLEARANCE_XZ[i], mtv);
+			}
+		}
+		npc.lowEnergyTimerS = 0.0f;
+		npc.pbdSleeping = false;
 		npc.pbdInitialized = true;
+	}
+
+	private static boolean sweepNpcNodeVoxels(
+		SolidBlockQuery world,
+		double fromX,
+		double fromY,
+		double fromZ,
+		PbdNode node,
+		double[] mtv
+	) {
+		double r = node.clearance;
+		double dx = node.x - fromX;
+		double dy = node.y - fromY;
+		double dz = node.z - fromZ;
+		double disp = Math.sqrt(dx * dx + dy * dy + dz * dz);
+		double halfClear = Math.max(0.05, 0.5 * r);
+		if (disp <= halfClear) {
+			if (HumanoidRagdollSolver.PbdSkeleton.resolveVoxelSphere(world, node.x, node.y, node.z, r, mtv)) {
+				node.x = mtv[0];
+				node.y = mtv[1];
+				node.z = mtv[2];
+				return true;
+			}
+			return false;
+		}
+		int steps = Math.min(16, Math.max(2, (int) Math.ceil(disp / halfClear)));
+		double sx = dx / steps;
+		double sy = dy / steps;
+		double sz = dz / steps;
+		double cx = fromX;
+		double cy = fromY;
+		double cz = fromZ;
+		boolean hit = false;
+		for (int k = 0; k < steps; k++) {
+			cx += sx;
+			cy += sy;
+			cz += sz;
+			if (HumanoidRagdollSolver.PbdSkeleton.resolveVoxelSphere(world, cx, cy, cz, r, mtv)) {
+				cx = mtv[0];
+				cy = mtv[1];
+				cz = mtv[2];
+				hit = true;
+			}
+		}
+		node.x = cx;
+		node.y = cy;
+		node.z = cz;
+		return hit;
+	}
+
+	private static boolean pushNpcNodeOutOfWallsXZ(SolidBlockQuery world, PbdNode n, double wallRad, double[] mtv) {
+		if (world == null || wallRad <= n.clearance) {
+			return false;
+		}
+		int by = (int) Math.floor(n.y);
+		double rSq = wallRad * wallRad;
+		double cx = n.x;
+		double cz = n.z;
+		double totX = 0.0;
+		double totZ = 0.0;
+		int minBx = (int) Math.floor(cx - wallRad);
+		int maxBx = (int) Math.floor(cx + wallRad);
+		int minBz = (int) Math.floor(cz - wallRad);
+		int maxBz = (int) Math.floor(cz + wallRad);
+		for (int bx = minBx; bx <= maxBx; bx++) {
+			for (int bz = minBz; bz <= maxBz; bz++) {
+				if (!world.isSolid(bx, by, bz)) {
+					continue;
+				}
+				double qx = Math.max(bx, Math.min(bx + 1.0, cx));
+				double qz = Math.max(bz, Math.min(bz + 1.0, cz));
+				double dx = cx - qx;
+				double dz = cz - qz;
+				double dSq = dx * dx + dz * dz;
+				if (dSq >= rSq || dSq <= 1e-12) {
+					continue;
+				}
+				if (dx < -1e-9 && world.isSolid(bx - 1, by, bz)) {
+					dx = 0.0;
+				} else if (dx > 1e-9 && world.isSolid(bx + 1, by, bz)) {
+					dx = 0.0;
+				}
+				if (dz < -1e-9 && world.isSolid(bx, by, bz - 1)) {
+					dz = 0.0;
+				} else if (dz > 1e-9 && world.isSolid(bx, by, bz + 1)) {
+					dz = 0.0;
+				}
+				double adjSq = dx * dx + dz * dz;
+				if (adjSq <= 1e-12 || adjSq >= rSq) {
+					continue;
+				}
+				double d = Math.sqrt(adjSq);
+				double pen = wallRad - d;
+				double px = (dx / d) * pen;
+				double pz = (dz / d) * pen;
+				cx += px;
+				cz += pz;
+				totX += px;
+				totZ += pz;
+			}
+		}
+		if (totX * totX + totZ * totZ > 1e-14) {
+			n.x = cx;
+			n.z = cz;
+			mtv[3] = totX;
+			mtv[4] = 0.0;
+			mtv[5] = totZ;
+			return true;
+		}
+		return false;
+	}
+
+	private static void resolveNpcMidpointVoxels(PbdNode[] nodes, SolidBlockQuery world, double[] mtv) {
+		if (world == null) {
+			return;
+		}
+		for (int b = 0; b < NPC_BONE_PAIRS.length; b++) {
+			PbdNode a = nodes[NPC_BONE_PAIRS[b][0]];
+			PbdNode c = nodes[NPC_BONE_PAIRS[b][1]];
+			double mx = 0.5 * (a.x + c.x);
+			double my = 0.5 * (a.y + c.y);
+			double mz = 0.5 * (a.z + c.z);
+			if (HumanoidRagdollSolver.PbdSkeleton.resolveVoxelSphere(world, mx, my, mz, NPC_BONE_MID_CLEARANCE[b], mtv)) {
+				a.x += mtv[3];
+				a.y += mtv[4];
+				a.z += mtv[5];
+				c.x += mtv[3];
+				c.y += mtv[4];
+				c.z += mtv[5];
+			}
+		}
 	}
 
 	private void solvePbdRagdoll(
@@ -1148,120 +1341,252 @@ public final class RagdollNpcManager {
 		float dt,
 		SolidBlockQuery world
 	) {
-		float dtSub = dt / PBD_SUBSTEPS;
 		float[] srvVel = entry.vel();
 		float svx = clampSpeed(finiteOrZero(srvVel[0]));
 		float svz = clampSpeed(finiteOrZero(srvVel[2]));
+		boolean serverMoving = (svx * svx + svz * svz) > 0.08f || underTank;
 
-		double[] preX = new double[NODE_COUNT];
-		double[] preY = new double[NODE_COUNT];
-		double[] preZ = new double[NODE_COUNT];
-		double[] groundPerNode = new double[NODE_COUNT];
-
-		for (int sub = 0; sub < PBD_SUBSTEPS; sub++) {
-			for (int i = 0; i < NODE_COUNT; i++) {
-				PbdNode n = npc.nodes[i];
-				preX[i] = n.x;
-				preY[i] = n.y;
-				preZ[i] = n.z;
-
-				n.vy -= GRAVITY_MPS2 * dtSub;
-				n.vx *= 0.96f;
-				n.vy *= 0.96f;
-				n.vz *= 0.96f;
-				n.vx = clampSpeed(n.vx);
-				n.vy = clampSpeed(n.vy);
-				n.vz = clampSpeed(n.vz);
-
-				n.x += n.vx * dtSub;
-				n.y += n.vy * dtSub;
-				n.z += n.vz * dtSub;
-				groundPerNode[i] = sampleGroundY(world, n.x, n.y, n.z, fallbackGroundY);
+		if (npc.pbdSleeping) {
+			if (serverMoving) {
+				npc.pbdSleeping = false;
+				npc.lowEnergyTimerS = 0.0f;
+			} else if (world != null) {
+				for (int i = 0; i < NODE_COUNT; i++) {
+					PbdNode n = npc.nodes[i];
+					OptionalDouble below = world.surfaceHeightBelow(n.x, n.y + FLOOR_PROBE_HEADROOM_M, n.z, 0.8);
+					if (below.isEmpty() || n.y > below.getAsDouble() + n.clearance + 0.14) {
+						npc.pbdSleeping = false;
+						npc.lowEnergyTimerS = 0.0f;
+						break;
+					}
+				}
 			}
+		}
 
-			// Softly anchor pelvis XZ to authoritative server position so ragdoll tracks tank shove smoothly.
-			PbdNode pelvis = npc.nodes[N_PELVIS];
-			double pullDx = npc.smoothX - pelvis.x;
-			double pullDz = npc.smoothZ - pelvis.z;
-			double shiftX = Math.clamp(pullDx * 0.32, -0.35, 0.35);
-			double shiftZ = Math.clamp(pullDz * 0.32, -0.35, 0.35);
-			pelvis.x += shiftX;
-			pelvis.z += shiftZ;
-			// Carry upper/lower nodes partially so server slide doesn't stretch the skeleton.
-			for (int i = 1; i < NODE_COUNT; i++) {
-				npc.nodes[i].x += shiftX * 0.55;
-				npc.nodes[i].z += shiftZ * 0.55;
-			}
+		if (!npc.pbdSleeping) {
+			float dtSub = dt / PBD_SUBSTEPS;
+			double[] preX = new double[NODE_COUNT];
+			double[] preY = new double[NODE_COUNT];
+			double[] preZ = new double[NODE_COUNT];
+			double[] groundPerNode = new double[NODE_COUNT];
+			boolean[] hitWall = new boolean[NODE_COUNT];
+			double[] wallNx = new double[NODE_COUNT];
+			double[] wallNz = new double[NODE_COUNT];
+			double[] mtv = new double[6];
 
-			// 3-iteration unconditionally stable soft PBD distance & anti-collapse constraints.
-			for (int iter = 0; iter < PBD_CONSTRAINT_ITERS; iter++) {
-				enforceDistance(npc.nodes[N_PELVIS], npc.nodes[N_CHEST], 0.66, 0.85, 0.50);
-				enforceDistance(npc.nodes[N_CHEST], npc.nodes[N_HEAD], 0.34, 0.85, 0.30);
-				enforceDistance(npc.nodes[N_CHEST], npc.nodes[N_LHAND], 0.72, 0.72, 0.25);
-				enforceDistance(npc.nodes[N_CHEST], npc.nodes[N_RHAND], 0.72, 0.72, 0.25);
-				enforceDistance(npc.nodes[N_PELVIS], npc.nodes[N_LFOOT], 0.72, 0.75, 0.25);
-				enforceDistance(npc.nodes[N_PELVIS], npc.nodes[N_RFOOT], 0.72, 0.75, 0.25);
+			for (int sub = 0; sub < PBD_SUBSTEPS; sub++) {
+				for (int i = 0; i < NODE_COUNT; i++) {
+					PbdNode n = npc.nodes[i];
+					preX[i] = n.x;
+					preY[i] = n.y;
+					preZ[i] = n.z;
+					hitWall[i] = false;
+					wallNx[i] = 0.0;
+					wallNz[i] = 0.0;
 
-				// Keep splayed limbs organically separated with anatomical hip/shoulder limits (never folds limbs onto torso).
-				enforceMinDistance(npc.nodes[N_PELVIS], npc.nodes[N_HEAD], 0.86, 0.65);
-				enforceMinDistance(npc.nodes[N_CHEST], npc.nodes[N_LFOOT], 1.06, 0.55);
-				enforceMinDistance(npc.nodes[N_CHEST], npc.nodes[N_RFOOT], 1.06, 0.55);
-				enforceMinDistance(npc.nodes[N_HEAD], npc.nodes[N_LFOOT], 1.30, 0.45);
-				enforceMinDistance(npc.nodes[N_HEAD], npc.nodes[N_RFOOT], 1.30, 0.45);
-				enforceMinDistance(npc.nodes[N_PELVIS], npc.nodes[N_LHAND], 0.42, 0.45);
-				enforceMinDistance(npc.nodes[N_PELVIS], npc.nodes[N_RHAND], 0.42, 0.45);
-				enforceMinDistance(npc.nodes[N_HEAD], npc.nodes[N_LHAND], 0.52, 0.45);
-				enforceMinDistance(npc.nodes[N_HEAD], npc.nodes[N_RHAND], 0.52, 0.45);
-				enforceMinDistance(npc.nodes[N_LFOOT], npc.nodes[N_RFOOT], 0.34, 0.50);
-				enforceMinDistance(npc.nodes[N_LHAND], npc.nodes[N_RHAND], 0.68, 0.50);
-				enforceMinDistance(npc.nodes[N_LHAND], npc.nodes[N_LFOOT], 0.60, 0.35);
-				enforceMinDistance(npc.nodes[N_RHAND], npc.nodes[N_RFOOT], 0.60, 0.35);
-				enforceMinDistance(npc.nodes[N_LHAND], npc.nodes[N_RFOOT], 0.60, 0.35);
-				enforceMinDistance(npc.nodes[N_RHAND], npc.nodes[N_LFOOT], 0.60, 0.35);
-				enforceNpcBilateralSides(npc.nodes);
+					n.vy -= GRAVITY_MPS2 * dtSub;
+					float airDamp = (float) Math.exp(-1.15 * dtSub);
+					n.vx = clampSpeed(n.vx * airDamp);
+					n.vy = clampSpeed(n.vy * airDamp);
+					n.vz = clampSpeed(n.vz * airDamp);
 
-				// Enforce ground & under-tank belly clearance inside every iteration.
+					n.x += n.vx * dtSub;
+					n.y += n.vy * dtSub;
+					n.z += n.vz * dtSub;
+
+					// Sweep against 3D solid voxels BEFORE probing floor so walls NEVER act as roofs!
+					if (world != null && sweepNpcNodeVoxels(world, preX[i], preY[i], preZ[i], n, mtv)) {
+						if (Math.hypot(mtv[3], mtv[5]) > 1e-6) {
+							hitWall[i] = true;
+							wallNx[i] += mtv[3];
+							wallNz[i] += mtv[5];
+						}
+					}
+					if (world != null) {
+						OptionalDouble floor = world.surfaceHeightBelow(n.x, n.y + FLOOR_PROBE_HEADROOM_M, n.z, 8.0);
+						groundPerNode[i] = (floor.isPresent() && Double.isFinite(floor.getAsDouble()))
+							? floor.getAsDouble()
+							: fallbackGroundY;
+					} else {
+						groundPerNode[i] = fallbackGroundY;
+					}
+				}
+
+				// Softly anchor pelvis XZ to authoritative server position ONLY when target is clear of solid walls.
+				PbdNode pelvis = npc.nodes[N_PELVIS];
+				double pullDx = npc.smoothX - pelvis.x;
+				double pullDz = npc.smoothZ - pelvis.z;
+				double shiftX = Math.clamp(pullDx * 0.14, -0.18, 0.18);
+				double shiftZ = Math.clamp(pullDz * 0.14, -0.18, 0.18);
+				boolean anchorBlocked = world != null
+					&& HumanoidRagdollSolver.PbdSkeleton.resolveVoxelSphere(
+						world, pelvis.x + shiftX, pelvis.y, pelvis.z + shiftZ, pelvis.clearance + 0.06, mtv
+					);
+				if (!anchorBlocked && serverMoving) {
+					pelvis.x += shiftX;
+					pelvis.z += shiftZ;
+					for (int i = 1; i < NODE_COUNT; i++) {
+						npc.nodes[i].x += shiftX * 0.45;
+						npc.nodes[i].z += shiftZ * 0.45;
+					}
+				}
+
+				// Phase 1 (XPBD dynamic): bone lengths + 3D voxel wall/floor/under-tank collisions.
+				for (int iter = 0; iter < PBD_CONSTRAINT_ITERS; iter++) {
+					enforceDistance(npc.nodes[N_PELVIS], npc.nodes[N_CHEST], 0.66, 0.90, 0.50);
+					enforceDistance(npc.nodes[N_CHEST], npc.nodes[N_HEAD], 0.34, 0.92, 0.30);
+					enforceDistance(npc.nodes[N_CHEST], npc.nodes[N_LHAND], 0.70, 0.80, 0.25);
+					enforceDistance(npc.nodes[N_CHEST], npc.nodes[N_RHAND], 0.70, 0.80, 0.25);
+					enforceDistance(npc.nodes[N_PELVIS], npc.nodes[N_LFOOT], 0.72, 0.84, 0.25);
+					enforceDistance(npc.nodes[N_PELVIS], npc.nodes[N_RFOOT], 0.72, 0.84, 0.25);
+
+					resolveNpcMidpointVoxels(npc.nodes, world, mtv);
+					for (int i = 0; i < NODE_COUNT; i++) {
+						PbdNode n = npc.nodes[i];
+						if (world != null && HumanoidRagdollSolver.PbdSkeleton.resolveVoxelSphere(world, n.x, n.y, n.z, n.clearance, mtv)) {
+							n.x = mtv[0];
+							n.y = mtv[1];
+							n.z = mtv[2];
+							if (Math.hypot(mtv[3], mtv[5]) > 1e-6) {
+								hitWall[i] = true;
+								wallNx[i] += mtv[3];
+								wallNz[i] += mtv[5];
+							}
+						}
+						if (world != null && pushNpcNodeOutOfWallsXZ(world, n, NPC_WALL_CLEARANCE_XZ[i], mtv)) {
+							hitWall[i] = true;
+							wallNx[i] += mtv[3];
+							wallNz[i] += mtv[5];
+						}
+						double minY = groundPerNode[i] + n.clearance;
+						if (n.y < minY) {
+							n.y = minY;
+						}
+						if (underTank) {
+							double maxY = Math.max(minY, groundPerNode[i] + UNDER_TANK_CLEARANCE_Y);
+							if (n.y > maxY) {
+								n.y = maxY;
+							}
+						}
+					}
+				}
+
+				// Derive velocities BEFORE split-impulse anatomical separation (kills ground & wall jitter completely!).
+				float invDt = 1.0f / dtSub;
 				for (int i = 0; i < NODE_COUNT; i++) {
 					PbdNode n = npc.nodes[i];
 					double minY = groundPerNode[i] + n.clearance;
+					boolean onGround = n.y <= minY + 0.020;
 					if (n.y < minY) {
 						n.y = minY;
 					}
-					if (underTank) {
-						double maxY = Math.max(minY, groundPerNode[i] + UNDER_TANK_CLEARANCE_Y);
-						if (n.y > maxY) {
-							n.y = maxY;
+					float nvx = (float) ((n.x - preX[i]) * invDt) * 0.94f;
+					float nvy = (float) ((n.y - preY[i]) * invDt) * 0.94f;
+					float nvz = (float) ((n.z - preZ[i]) * invDt) * 0.94f;
+					if (hitWall[i]) {
+						double wnLen = Math.hypot(wallNx[i], wallNz[i]);
+						if (wnLen > 1e-6) {
+							double wnx = wallNx[i] / wnLen;
+							double wnz = wallNz[i] / wnLen;
+							double vn = nvx * wnx + nvz * wnz;
+							if (vn < 0.0) {
+								nvx -= (float) (vn * wnx);
+								nvz -= (float) (vn * wnz);
+							}
+							nvx *= 0.68f;
+							nvz *= 0.68f;
+							nvy *= 0.80f;
+						}
+					}
+					if (onGround) {
+						float horizFric = (float) Math.exp((npc.isLiving() ? -7.5 : -10.5) * dtSub);
+						nvx = (serverMoving ? InterpolationMath.lerp(nvx, svx, 0.14f) : nvx) * horizFric;
+						nvz = (serverMoving ? InterpolationMath.lerp(nvz, svz, 0.14f) : nvz) * horizFric;
+						// Inelastic ground contact: zero bounce!
+						nvy = Math.min(0.0f, nvy);
+						if (nvx * nvx + nvz * nvz < 0.025f) {
+							nvx = 0.0f;
+							nvz = 0.0f;
+						}
+					}
+					n.vx = clampSpeed(nvx);
+					n.vy = clampSpeed(nvy);
+					n.vz = clampSpeed(nvz);
+				}
+
+				// Phase 2 (XPBD split-impulse positional-only): anatomical separation + re-project bones & 3D voxels!
+				for (int iter = 0; iter < PBD_SEPARATION_ITERS; iter++) {
+					enforceMinDistance(npc.nodes[N_PELVIS], npc.nodes[N_HEAD], 0.86, 0.45);
+					enforceMinDistance(npc.nodes[N_CHEST], npc.nodes[N_LFOOT], 1.04, 0.40);
+					enforceMinDistance(npc.nodes[N_CHEST], npc.nodes[N_RFOOT], 1.04, 0.40);
+					enforceMinDistance(npc.nodes[N_HEAD], npc.nodes[N_LFOOT], 1.26, 0.35);
+					enforceMinDistance(npc.nodes[N_HEAD], npc.nodes[N_RFOOT], 1.26, 0.35);
+					enforceMinDistance(npc.nodes[N_PELVIS], npc.nodes[N_LHAND], 0.38, 0.35);
+					enforceMinDistance(npc.nodes[N_PELVIS], npc.nodes[N_RHAND], 0.38, 0.35);
+					enforceMinDistance(npc.nodes[N_HEAD], npc.nodes[N_LHAND], 0.48, 0.35);
+					enforceMinDistance(npc.nodes[N_HEAD], npc.nodes[N_RHAND], 0.48, 0.35);
+					enforceMinDistance(npc.nodes[N_LFOOT], npc.nodes[N_RFOOT], 0.30, 0.40);
+					enforceMinDistance(npc.nodes[N_LHAND], npc.nodes[N_RHAND], 0.56, 0.40);
+					enforceMinDistance(npc.nodes[N_LHAND], npc.nodes[N_LFOOT], 0.56, 0.30);
+					enforceMinDistance(npc.nodes[N_RHAND], npc.nodes[N_RFOOT], 0.56, 0.30);
+					enforceMinDistance(npc.nodes[N_LHAND], npc.nodes[N_RFOOT], 0.56, 0.30);
+					enforceMinDistance(npc.nodes[N_RHAND], npc.nodes[N_LFOOT], 0.56, 0.30);
+					enforceNpcBilateralSides(npc.nodes);
+
+					enforceDistance(npc.nodes[N_PELVIS], npc.nodes[N_CHEST], 0.66, 0.90, 0.50);
+					enforceDistance(npc.nodes[N_CHEST], npc.nodes[N_HEAD], 0.34, 0.92, 0.30);
+					enforceDistance(npc.nodes[N_CHEST], npc.nodes[N_LHAND], 0.70, 0.80, 0.25);
+					enforceDistance(npc.nodes[N_CHEST], npc.nodes[N_RHAND], 0.70, 0.80, 0.25);
+					enforceDistance(npc.nodes[N_PELVIS], npc.nodes[N_LFOOT], 0.72, 0.84, 0.25);
+					enforceDistance(npc.nodes[N_PELVIS], npc.nodes[N_RFOOT], 0.72, 0.84, 0.25);
+
+					resolveNpcMidpointVoxels(npc.nodes, world, mtv);
+					for (int i = 0; i < NODE_COUNT; i++) {
+						PbdNode n = npc.nodes[i];
+						if (world != null && HumanoidRagdollSolver.PbdSkeleton.resolveVoxelSphere(world, n.x, n.y, n.z, n.clearance, mtv)) {
+							n.x = mtv[0];
+							n.y = mtv[1];
+							n.z = mtv[2];
+						}
+						if (world != null) {
+							pushNpcNodeOutOfWallsXZ(world, n, NPC_WALL_CLEARANCE_XZ[i], mtv);
+						}
+						double minY = groundPerNode[i] + n.clearance;
+						if (n.y < minY) {
+							n.y = minY;
+						}
+						if (underTank) {
+							double maxY = Math.max(minY, groundPerNode[i] + UNDER_TANK_CLEARANCE_Y);
+							if (n.y > maxY) {
+								n.y = maxY;
+							}
 						}
 					}
 				}
 			}
 
-			// Derive damped PBD velocities with strong ground friction + sleep threshold (ZERO jitter!).
-			float invDt = 1.0f / dtSub;
+			float maxSpdSq = 0.0f;
 			for (int i = 0; i < NODE_COUNT; i++) {
 				PbdNode n = npc.nodes[i];
-				double minY = groundPerNode[i] + n.clearance;
-				boolean onGround = n.y <= minY + 0.018;
-				if (n.y < minY) {
-					n.y = minY;
+				float spdSq = n.vx * n.vx + n.vy * n.vy + n.vz * n.vz;
+				if (spdSq > maxSpdSq) {
+					maxSpdSq = spdSq;
 				}
-				float nvx = (float) ((n.x - preX[i]) * invDt) * 0.94f;
-				float nvy = (float) ((n.y - preY[i]) * invDt) * 0.94f;
-				float nvz = (float) ((n.z - preZ[i]) * invDt) * 0.94f;
-				if (onGround) {
-					float horizFric = npc.isLiving() ? 0.70f : 0.56f;
-					nvx = InterpolationMath.lerp(nvx, svx, 0.18f) * horizFric;
-					nvz = InterpolationMath.lerp(nvz, svz, 0.18f) * horizFric;
-					// Completely inelastic ground contact: zero upward constraint bounce!
-					nvy = 0.0f;
-					if (nvx * nvx + nvz * nvz < 0.02f) {
-						nvx = 0.0f;
-						nvz = 0.0f;
+			}
+			boolean pelSupported = (npc.nodes[N_PELVIS].y <= groundPerNode[N_PELVIS] + npc.nodes[N_PELVIS].clearance + 0.04) || hitWall[N_PELVIS];
+			boolean chestSupported = (npc.nodes[N_CHEST].y <= groundPerNode[N_CHEST] + npc.nodes[N_CHEST].clearance + 0.04) || hitWall[N_CHEST];
+			if (!serverMoving && maxSpdSq < 0.03f && pelSupported && chestSupported) {
+				npc.lowEnergyTimerS += dt;
+				if (npc.lowEnergyTimerS >= SLEEP_HYSTERESIS_S) {
+					for (int i = 0; i < NODE_COUNT; i++) {
+						npc.nodes[i].vx = 0.0f;
+						npc.nodes[i].vy = 0.0f;
+						npc.nodes[i].vz = 0.0f;
 					}
+					npc.pbdSleeping = true;
 				}
-				n.vx = clampSpeed(nvx);
-				n.vy = clampSpeed(nvy);
-				n.vz = clampSpeed(nvz);
+			} else {
+				npc.lowEnergyTimerS = 0.0f;
 			}
 		}
 

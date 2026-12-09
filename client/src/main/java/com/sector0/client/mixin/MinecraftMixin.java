@@ -64,8 +64,10 @@ public abstract class MinecraftMixin {
 
 	@Inject(method = "pickBlockOrEntity()V", at = @At("HEAD"), cancellable = true)
 	private void sector0$blockPickBlockWhileSeated(CallbackInfo ci) {
+		WeaponClientState ws = Sector0ClientMod.weaponClientState();
 		if (Sector0ClientMod.worldState().localSeat().isPresent()
-			|| UavCameraState.shared().shouldSuppressVanillaControls()) {
+			|| UavCameraState.shared().shouldSuppressVanillaControls()
+			|| (ws.isHoldingFirearm() && (ws.isDrawOrPutAwayLocked() || ws.isReloading() || ws.isCustomizeMode()))) {
 			ci.cancel();
 		}
 	}

@@ -3763,7 +3763,7 @@ fn roundtrips_all_firearms_and_stance_messages_0x30_to_0x37_with_golden_hex() {
 
 #[test]
 fn rejects_malformed_firearms_and_stance_frames_0x30_to_0x37() {
-    // Unknown discriminants beyond defined ranges remain rejected.
+    // Unknown discriminants beyond defined ranges (and reserved Block 3/4 slots 0x38, 0x3A) remain rejected.
     assert_eq!(
         decode_client(&[0x00, 0x02, 0x37]),
         Err(ProtocolError::UnknownDiscriminant(0x37))
@@ -3772,6 +3772,51 @@ fn rejects_malformed_firearms_and_stance_frames_0x30_to_0x37() {
         decode_server(&[0x00, 0x02, 0x38]),
         Err(ProtocolError::UnknownDiscriminant(0x38))
     );
+    assert_eq!(
+        decode_server(&[0x00, 0x02, 0x3A]),
+        Err(ProtocolError::UnknownDiscriminant(0x3A))
+    );
+
+    // Cross-language golden hex vectors for Block 2 packets 0x36 / 0x39 / 0x3B (mirrored byte-for-byte in Sector0CodecTest.java)
+    let golden_move = ClientMessage::PlayerMovementEvent(PlayerMovementEventMsg {
+        movement_flags: MOVEMENT_FLAG_SPRINTING | MOVEMENT_FLAG_TAC_SPRINTING,
+        event_kind: MOVEMENT_EVENT_ROLL,
+        roll_dir_x_q: -90,
+        roll_dir_z_q: 90,
+    });
+    let golden_move_bytes = encode_client(&golden_move).unwrap();
+    assert_eq!(to_lower_hex(&golden_move_bytes), "0002360302a65a");
+    assert_eq!(decode_client(&golden_move_bytes).unwrap(), golden_move);
+
+    let golden_body = ServerMessage::PlayerBodyAnimSync(PlayerBodyAnimSyncMsg {
+        entity_id: 42,
+        locomotion_flags: BODY_FLAG_PRONE | BODY_FLAG_CRAWLING | BODY_FLAG_MOVING,
+        action_kind: BODY_ACTION_MELEE_BASH,
+        action_progress_q: 128,
+        roll_dir_x_q: 0,
+        roll_dir_z_q: -127,
+        roll_progress_q: 64,
+        fire_seq: 17,
+    });
+    let golden_body_bytes = encode_server(&golden_body).unwrap();
+    assert_eq!(
+        to_lower_hex(&golden_body_bytes),
+        "0002390000002a041808800081400011"
+    );
+    assert_eq!(decode_server(&golden_body_bytes).unwrap(), golden_body);
+
+    let golden_flinch = ServerMessage::PlayerCombatFlinch(PlayerCombatFlinchMsg {
+        attacker_id: 7,
+        dir: [0.0, 0.5, -1.0],
+        strength_01: 0.75,
+        cancel_ads: true,
+    });
+    let golden_flinch_bytes = encode_server(&golden_flinch).unwrap();
+    assert_eq!(
+        to_lower_hex(&golden_flinch_bytes),
+        "00023b00000007000000003f000000bf8000003f40000001"
+    );
+    assert_eq!(decode_server(&golden_flinch_bytes).unwrap(), golden_flinch);
 
     // 1. Non-finite floats on encode & mutated wire decode.
     let valid_fire = WeaponFireRequestMsg {

@@ -396,4 +396,64 @@ final class RagdollGoreTest {
 		double shift = Math.hypot(npc.limb(SoldierLimb.TORSO).x() - preX, npc.limb(SoldierLimb.TORSO).z() - preZ);
 		assertTrue(shift > 0.01, "shot dead NPC must physically twitch on impact, shift=" + shift);
 	}
+
+	@Test
+	void knockedDownNpcAgainstSolidBrickWallNeverPenetratesWallAndSettlesCalmly() {
+		// Exact live QA repro: floor at y < -60, solid brick wall at x >= 6.0 (bx >= 6, by >= -60)
+		SolidBlockQuery floorAndWall = (bx, by, bz) -> by < -60 || bx >= 6;
+		RagdollNpcManager mgr = new RagdollNpcManager();
+		ClientWorldState world = new ClientWorldState();
+		MuzzleBlastPool vfx = new MuzzleBlastPool();
+
+		// Spawn standing at x=5.2, then blast straight toward +X wall with strong headshot impulse
+		world.apply(new RagdollNpcBatch(List.of(new RagdollNpcEntry(
+			777,
+			new double[] { 5.2, -60.0, 0.5 },
+			new float[3],
+			(float) (Math.PI * 0.5),
+			NpcPosture.STANDING,
+			0.0f, 0.0f, 0, new float[3], 1
+		))), 1000L);
+		mgr.tick(0.05f, world, floorAndWall, vfx);
+
+		for (int i = 1; i <= 100; i++) {
+			double srvX = Math.min(5.77, 5.2 + i * 0.06);
+			float srvVx = i <= 10 ? 3.5f : 0.0f;
+			world.apply(new RagdollNpcBatch(List.of(new RagdollNpcEntry(
+				777,
+				new double[] { srvX, -60.0, 0.5 },
+				new float[] { srvVx, 0.0f, 0.0f },
+				(float) (Math.PI * 0.5),
+				NpcPosture.KNOCKED_DOWN,
+				(float) (Math.PI * 0.5),
+				1.0f,
+				0,
+				new float[] { 7.5f, 0.6f, 0.0f },
+				2
+			))), 1000L + i * 50L);
+			mgr.tick(0.05f, world, floorAndWall, vfx);
+		}
+
+		TrackedNpc npc = mgr.npc(777).orElseThrow();
+		for (SoldierLimb limb : SoldierLimb.values()) {
+			var p = npc.limb(limb);
+			assertTrue(Double.isFinite(p.x()) && Double.isFinite(p.y()) && Double.isFinite(p.z()));
+			assertTrue(
+				p.x() < 5.95,
+				"NPC limb " + limb + " penetrated solid brick wall at x=6.0: x=" + p.x()
+			);
+			assertTrue(
+				p.y() >= -60.02,
+				"NPC limb " + limb + " fell below floor y=-60: y=" + p.y()
+			);
+		}
+		// Must settle calmly with zero post-settlement jitter over 10 extra frames
+		double refTorsoX = npc.limb(SoldierLimb.TORSO).x();
+		double refTorsoY = npc.limb(SoldierLimb.TORSO).y();
+		for (int i = 0; i < 10; i++) {
+			mgr.tick(0.05f, world, floorAndWall, vfx);
+		}
+		assertEquals(refTorsoX, npc.limb(SoldierLimb.TORSO).x(), 0.015, "settled NPC ragdoll must not jitter X");
+		assertEquals(refTorsoY, npc.limb(SoldierLimb.TORSO).y(), 0.015, "settled NPC ragdoll must not bounce Y");
+	}
 }

@@ -433,6 +433,7 @@ public abstract class CameraMixin {
 			// Smooth stride bob, strafe tilt, landing dip, calm crawl sway, CapsLock combat roll & WeaponAnimationGraph camera bone!
 			float animCamOffX = (firstPersonCam && !downedNow && ws.isHoldingFirearm()) ? ws.cameraBoneOffsetXM() : 0.0f;
 			float animCamOffY = (firstPersonCam && !downedNow && ws.isHoldingFirearm()) ? ws.cameraBoneOffsetYM() : 0.0f;
+			float animCamOffZ = (firstPersonCam && !downedNow && ws.isHoldingFirearm()) ? ws.cameraBoneOffsetZM() : 0.0f;
 			float animCamPitch = (firstPersonCam && !downedNow && ws.isHoldingFirearm()) ? ws.cameraBonePitchDeg() : 0.0f;
 			float animCamYaw = (firstPersonCam && !downedNow && ws.isHoldingFirearm()) ? ws.cameraBoneYawDeg() : 0.0f;
 			float animCamRoll = (firstPersonCam && !downedNow && ws.isHoldingFirearm()) ? ws.cameraBoneRollDeg() : 0.0f;
@@ -443,10 +444,10 @@ public abstract class CameraMixin {
 			float onFootBobY = (firstPersonCam && !downedNow) ? (wPhys.cameraBobOffsetYM() + wPhys.rollCameraEyeDyM() + animCamOffY) : 0.0f;
 			float onFootBobRoll = (firstPersonCam && !downedNow) ? (wPhys.cameraBobRollDeg() + wPhys.rollCameraRollDeg() + animCamRoll + flinchRoll) : 0.0f;
 			float onFootJumpLandPitch = (firstPersonCam && !downedNow) ? (wPhys.cameraPitchKickDeg() + wPhys.rollCameraPitchDeg() + animCamPitch + flinchPitch) : 0.0f;
-			if (Math.abs(limp.eyeDyM()) > 1e-4f || Math.abs(onFootBobX) > 1e-4f || Math.abs(onFootBobY) > 1e-4f) {
-				double bobDx = -this.left.x * (double) onFootBobX + this.up.x * (double) onFootBobY;
-				double bobDy = -this.left.y * (double) onFootBobX + this.up.y * (double) onFootBobY + limp.eyeDyM();
-				double bobDz = -this.left.z * (double) onFootBobX + this.up.z * (double) onFootBobY;
+			if (Math.abs(limp.eyeDyM()) > 1e-4f || Math.abs(onFootBobX) > 1e-4f || Math.abs(onFootBobY) > 1e-4f || Math.abs(animCamOffZ) > 1e-4f) {
+				double bobDx = -this.left.x * (double) onFootBobX + this.up.x * (double) onFootBobY - this.forwards.x * (double) animCamOffZ;
+				double bobDy = -this.left.y * (double) onFootBobX + this.up.y * (double) onFootBobY - this.forwards.y * (double) animCamOffZ + limp.eyeDyM();
+				double bobDz = -this.left.z * (double) onFootBobX + this.up.z * (double) onFootBobY - this.forwards.z * (double) animCamOffZ;
 				this.setPosition(this.position.x + bobDx, this.position.y + bobDy, this.position.z + bobDz);
 			}
 			float adsT = ws.isHoldingFirearm() ? ws.adsProgress01() : 0.0f;

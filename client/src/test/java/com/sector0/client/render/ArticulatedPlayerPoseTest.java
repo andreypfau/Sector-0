@@ -1,11 +1,19 @@
 package com.sector0.client.render;
 
+import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.sector0.client.protocol.Sector0Messages;
 import com.sector0.client.protocol.Sector0Messages.PlayerBodyAnimSync;
 import com.sector0.client.render.ArticulatedPlayerPose.FirstPersonVisibilityMask;
 import com.sector0.client.render.ArticulatedPlayerPose.Pose11;
 import com.sector0.client.render.ArticulatedPlayerPose.PoseInput;
+import com.sector0.client.render.ArticulatedPlayerRenderer.ArticulatedSkeleton11;
+import com.sector0.client.weapon.FirstPersonArmRenderer;
+import org.joml.Matrix3f;
+import org.joml.Matrix4f;
+import org.joml.Vector3f;
 import org.junit.jupiter.api.Test;
+import java.util.ArrayList;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -137,17 +145,112 @@ final class ArticulatedPlayerPoseTest {
 		assertFalse(unarmedMask.renderHead());
 		assertTrue(unarmedMask.renderArms());
 
-		// Open air -> full 0.16 m rear offset
+		// Open air -> full 0.24 m rear offset
 		float openOffset = ArticulatedPlayerPose.resolveFirstPersonRearOffsetM(
 			0.5, 1.62, 0.5, 0.0f, (bx, by, bz) -> false
 		);
-		assertEquals(0.16f, openOffset, 1e-3f);
+		assertEquals(ArticulatedPlayerPose.DEFAULT_FP_REAR_OFFSET_M, openOffset, 1e-3f);
 
-		// Solid wall 0.25 m behind back (yaw=0 faces +Z, back is -Z so wall at bz <= 0 -> z <= 0.25 behind eye z=0.5)
+		// Solid wall 0.30 m behind back (hitbox flush against wall: yaw=0 faces +Z, back is -Z so wall at bz <= -1 -> z <= 0.0)
 		float wallOffset = ArticulatedPlayerPose.resolveFirstPersonRearOffsetM(
-			0.5, 1.62, 0.25, 0.0f, (bx, by, bz) -> bz <= -1
+			0.5, 1.62, 0.30, 0.0f, (bx, by, bz) -> bz <= -1
 		);
-		assertTrue(wallOffset <= 0.06f, "back wall must clamp 1P rear offset <= 0.06 m, got " + wallOffset);
+		assertTrue(wallOffset + ArticulatedPlayerPose.FP_TORSO_HALF_DEPTH_M < 0.30f,
+			"1P torso back must stay strictly outside back wall, offset=" + wallOffset);
+		assertTrue(wallOffset - ArticulatedPlayerPose.FP_TORSO_HALF_DEPTH_M >= 0.05f,
+			"1P torso front must stay strictly behind camera near-plane, offset=" + wallOffset);
+
+		// Sanitize 1P crouch/ADS torso lean & yaw so chest never enters camera lens
+		PoseInput crouchAds = new PoseInput(
+			0f, 0f, 0f, 0f, 1.0f, true, true, false, true,
+			false, false, true, false, false, false, false, false, false, 0,
+			0, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f
+		);
+		Pose11 sanitized = ArticulatedPlayerPose.sanitizePoseForFirstPerson(ArticulatedPlayerPose.solve(crouchAds), true);
+		assertTrue(sanitized.torso().rotXDeg() <= 3.6f && Math.abs(sanitized.torso().rotYDeg()) <= 6.1f);
+	}
+
+	@Test
+	void combatRollProjectsWorldDirectionIntoBodyLocalAcrossAllCompassHeadings() {
+		// Facing East (MC yaw = -90 deg -> forward = +X, right = +Z)
+		float[] eastFwd = ArticulatedPlayerPose.projectWorldDirToBodyLocal(1.0f, 0.0f, -90.0f);
+		assertEquals(0.0f, eastFwd[0], 1e-4f);
+		assertEquals(-1.0f, eastFwd[1], 1e-4f); // -Z is forward in body-local!
+
+		float[] eastRight = ArticulatedPlayerPose.projectWorldDirToBodyLocal(0.0f, 1.0f, -90.0f);
+		assertEquals(1.0f, eastRight[0], 1e-4f);
+		assertEquals(0.0f, eastRight[1], 1e-4f);
+
+		// Facing North (MC yaw = 180 deg -> forward = -Z, right = +X): backward roll (+Z) must flip rollX negative!
+		float[] northBack = ArticulatedPlayerPose.projectWorldDirToBodyLocal(0.0f, 1.0f, 180.0f);
+		assertEquals(0.0f, northBack[0], 1e-4f);
+		assertEquals(1.0f, northBack[1], 1e-4f);
+		PoseInput backRollIn = new PoseInput(
+			0f, 0f, 0f, 0f, 1.0f, true, true, false, false,
+			false, false, false, false, false, true, false, false, false, 0,
+			0, 0f, northBack[0], northBack[1], 0.5f, 0f, 0f, 0f, 0f
+		);
+		Pose11 backRollPose = ArticulatedPlayerPose.solve(backRollIn);
+		assertTrue(backRollPose.pelvis().rotXDeg() < -100.0f, "backward roll must pitch negatively, got " + backRollPose.pelvis().rotXDeg());
+	}
+
+	@Test
+	void articulatedFirearmPosesFoldBothArmsInwardOntoRifleWithForwardAdsAlignment() {
+		PoseInput adsIn = new PoseInput(
+			0f, 0f, 0f, 0f, 1.0f, true, true, false, true,
+			false, false, false, false, false, false, false, false, false, 0,
+			0, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f
+		);
+		ArticulatedSkeleton11 adsSkel = ArticulatedPlayerRenderer.computeSkeletonMatrices(ArticulatedPlayerPose.solve(adsIn), false);
+		Vector3f rW = adsSkel.rightWristPos();
+		Vector3f lW = adsSkel.leftWristPos();
+		assertTrue(rW.x < 0.36f, "ADS right wrist must reach INWARD from right shoulder (+0.375), got x=" + rW.x);
+		assertTrue(lW.x > -0.10f, "ADS left wrist must cross INWARD from left shoulder (-0.375), got x=" + lW.x);
+		Vector3f bore = new Vector3f(lW).sub(rW);
+		assertTrue(bore.z < -0.15f, "ADS left wrist must sit forward of right wrist (-Z), got dz=" + bore.z);
+		assertTrue(Math.abs(bore.x) < 0.16f, "ADS rifle span must aim forward downrange, got dx=" + bore.x);
+
+		// Hipfire & Sprint must also bring left wrist inward (never jazz-hands outward!)
+		PoseInput sprintIn = new PoseInput(
+			1.2f, 1.0f, 0f, 0f, 1.0f, true, true, false, false,
+			true, false, false, false, false, false, false, false, false, 0,
+			0, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f
+		);
+		ArticulatedSkeleton11 sprintSkel = ArticulatedPlayerRenderer.computeSkeletonMatrices(ArticulatedPlayerPose.solve(sprintIn), false);
+		assertTrue(sprintSkel.leftWristPos().x > -0.20f, "Sprint left wrist must cross inward, got x=" + sprintSkel.leftWristPos().x);
+		assertTrue(sprintSkel.rightWristPos().x < 0.35f, "Sprint right wrist must tuck inward, got x=" + sprintSkel.rightWristPos().x);
+	}
+
+	@Test
+	void skinBoxUvMappingIsNonMirroredWithSeamlessHorizontalWrap() {
+		List<float[]> verts = new ArrayList<>();
+		VertexConsumer recorder = new VertexConsumer() {
+			@Override public VertexConsumer addVertex(float x, float y, float z) { return this; }
+			@Override public VertexConsumer setColor(int r, int g, int b, int a) { return this; }
+			@Override public VertexConsumer setColor(int argb) { return this; }
+			@Override public VertexConsumer setUv(float u, float v) { return this; }
+			@Override public VertexConsumer setUv1(int u, int v) { return this; }
+			@Override public VertexConsumer setUv2(int u, int v) { return this; }
+			@Override public VertexConsumer setUv3(float u, float v) { return this; }
+			@Override public VertexConsumer setNormal(float nx, float ny, float nz) { return this; }
+			@Override public VertexConsumer setLineWidth(float w) { return this; }
+			@Override
+			public void addVertex(float x, float y, float z, int color, float u, float v, int overlay, int light, float nx, float ny, float nz) {
+				verts.add(new float[] {x, y, z, u, v, nx, ny, nz});
+			}
+		};
+		// Head box at u0=0, v0=0, w=8, d=8, h=8 on 64x64 texture: Front face (-Z) x1 (+X player right) -> u = (0+8)/64 = 8/64; x0 (-X player left) -> u = 16/64.
+		FirstPersonArmRenderer.emitFullSkinBox(
+			recorder, new Matrix4f(), new Matrix3f(),
+			-0.25f, 0.25f, 0.0f, 0.50f, -0.25f, 0.25f,
+			0, 0, 8, 8, 8, 64f, 64f, 0xFFFFFFFF, 0xF000F0
+		);
+		// Front face is vertices 0..3: v0=(x0=-0.25), v1=(x1=+0.25)
+		assertEquals(16.0f / 64.0f, verts.get(0)[3], 1e-5f, "Front -X (player left) must map to u0+d+w");
+		assertEquals(8.0f / 64.0f, verts.get(1)[3], 1e-5f, "Front +X (player right) must map to u0+d");
+		// Right face (+X) is vertices 8..11: v8=(x1, z0 front) must match Front v1 u=8/64 seamlessly!
+		assertEquals(8.0f / 64.0f, verts.get(8)[3], 1e-5f, "Right face front edge must stitch seamlessly to Front +X edge");
+		assertEquals(0.0f, verts.get(9)[3], 1e-5f, "Right face back edge must map to u0");
 	}
 
 	private static void assertPoseAnatomicallyValid(Pose11 p) {

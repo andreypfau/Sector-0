@@ -93,6 +93,28 @@ public final class FirstPersonArmRenderer {
 		float adsT,
 		boolean hasVerticalGrip
 	) {
+		submitFirstPersonTwoSegmentArms(
+			poseStack, collector, avatarState, skinTex, packedLight,
+			rightShoulderM, rightWristM, leftShoulderM, leftWristM,
+			adsT, hasVerticalGrip, 0.0f, 0.0f
+		);
+	}
+
+	public static void submitFirstPersonTwoSegmentArms(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		AvatarRenderState avatarState,
+		Identifier skinTex,
+		int packedLight,
+		Vector3f rightShoulderM,
+		Vector3f rightWristM,
+		Vector3f leftShoulderM,
+		Vector3f leftWristM,
+		float adsT,
+		boolean hasVerticalGrip,
+		float rightTwistDeltaDeg,
+		float leftTwistDeltaDeg
+	) {
 		if (skinTex == null || avatarState == null || avatarState.isInvisible) {
 			return;
 		}
@@ -120,6 +142,8 @@ public final class FirstPersonArmRenderer {
 		float sleeveInflate = 0.28f * PX_M * scale;
 		boolean showRightSleeve = avatarState.showRightSleeve;
 		boolean showLeftSleeve = avatarState.showLeftSleeve;
+		float rTwist = -16.0f + (Float.isFinite(rightTwistDeltaDeg) ? Math.clamp(rightTwistDeltaDeg, -45.0f, 45.0f) : 0.0f);
+		float lTwist = (hasVerticalGrip ? 8.0f : 22.0f) + (Float.isFinite(leftTwistDeltaDeg) ? Math.clamp(leftTwistDeltaDeg, -45.0f, 45.0f) : 0.0f);
 
 		collector.submitCustomGeometry(
 			poseStack,
@@ -134,7 +158,7 @@ public final class FirstPersonArmRenderer {
 					halfW, halfD, 40, 16, boxW, boxD, false, packedLight, 0xFFFFFFFF
 				);
 				emitAlignedLimbSegment(
-					vc, basePose, baseNorm, rightPose.elbow(), rightPose.wrist(), -16.0f,
+					vc, basePose, baseNorm, rightPose.elbow(), rightPose.wrist(), rTwist,
 					halfW, halfD, 40, 16, boxW, boxD, true, packedLight, 0xFFFFFFFF
 				);
 				if (showRightSleeve) {
@@ -143,19 +167,18 @@ public final class FirstPersonArmRenderer {
 						halfW + sleeveInflate, halfD + sleeveInflate, 40, 32, boxW, boxD, false, packedLight, 0xFFFFFFFF
 					);
 					emitAlignedLimbSegment(
-						vc, basePose, baseNorm, rightPose.elbow(), rightPose.wrist(), -16.0f,
+						vc, basePose, baseNorm, rightPose.elbow(), rightPose.wrist(), rTwist,
 						halfW + sleeveInflate, halfD + sleeveInflate, 40, 32, boxW, boxD, true, packedLight, 0xFFFFFFFF
 					);
 				}
 
 				// Left Upper Arm & Forearm (skin base u=32,v=48; sleeve u=48,v=48)
-				float leftTwist = hasVerticalGrip ? 8.0f : 22.0f;
 				emitAlignedLimbSegment(
 					vc, basePose, baseNorm, leftShoulderM, leftPose.elbow(), 12.0f,
 					halfW, halfD, 32, 48, boxW, boxD, false, packedLight, 0xFFFFFFFF
 				);
 				emitAlignedLimbSegment(
-					vc, basePose, baseNorm, leftPose.elbow(), leftPose.wrist(), leftTwist,
+					vc, basePose, baseNorm, leftPose.elbow(), leftPose.wrist(), lTwist,
 					halfW, halfD, 32, 48, boxW, boxD, true, packedLight, 0xFFFFFFFF
 				);
 				if (showLeftSleeve) {
@@ -164,7 +187,7 @@ public final class FirstPersonArmRenderer {
 						halfW + sleeveInflate, halfD + sleeveInflate, 48, 48, boxW, boxD, false, packedLight, 0xFFFFFFFF
 					);
 					emitAlignedLimbSegment(
-						vc, basePose, baseNorm, leftPose.elbow(), leftPose.wrist(), leftTwist,
+						vc, basePose, baseNorm, leftPose.elbow(), leftPose.wrist(), lTwist,
 						halfW + sleeveInflate, halfD + sleeveInflate, 48, 48, boxW, boxD, true, packedLight, 0xFFFFFFFF
 					);
 				}
@@ -245,52 +268,52 @@ public final class FirstPersonArmRenderer {
 		int botCapV = isLowerSeg ? v0 : (v0 + boxD + segH - Math.min(2, boxD));
 		int botCapH = isLowerSeg ? boxD : Math.min(2, boxD);
 
-		// Front face (-Z)
+		// Front face (-Z): x1 (+X right) -> u0+d, x0 (-X left) -> u0+d+w (matches vanilla MC pixel-for-pixel)
 		emitQuad(
 			vc, worldMat, normalMat,
 			x0, y1, z0, x1, y1, z0, x1, y0, z0, x0, y0, z0,
 			0.0f, 0.0f, -1.0f,
-			(u0 + boxD) / texW, sideV / texH, (u0 + boxD + boxW) / texW, (sideV + segH) / texH,
+			(u0 + boxD + boxW) / texW, sideV / texH, (u0 + boxD) / texW, (sideV + segH) / texH,
 			tintArgb, packedLight
 		);
-		// Back face (+Z)
+		// Back face (+Z): x0 (-X left) -> u0+d+w+d, x1 (+X right) -> u0+d+w+d+w
 		emitQuad(
 			vc, worldMat, normalMat,
 			x1, y1, z1, x0, y1, z1, x0, y0, z1, x1, y0, z1,
 			0.0f, 0.0f, 1.0f,
-			(u0 + boxD + boxW + boxD) / texW, sideV / texH, (u0 + boxD + boxW + boxD + boxW) / texW, (sideV + segH) / texH,
+			(u0 + boxD + boxW + boxD + boxW) / texW, sideV / texH, (u0 + boxD + boxW + boxD) / texW, (sideV + segH) / texH,
 			tintArgb, packedLight
 		);
-		// Right face (+X)
+		// Right face (+X): z0 (front) -> u0+d, z1 (back) -> u0 (seamless wrap at front-right edge)
 		emitQuad(
 			vc, worldMat, normalMat,
 			x1, y1, z0, x1, y1, z1, x1, y0, z1, x1, y0, z0,
 			1.0f, 0.0f, 0.0f,
-			u0 / texW, sideV / texH, (u0 + boxD) / texW, (sideV + segH) / texH,
+			(u0 + boxD) / texW, sideV / texH, u0 / texW, (sideV + segH) / texH,
 			tintArgb, packedLight
 		);
-		// Left face (-X)
+		// Left face (-X): z1 (back) -> u0+d+w+d, z0 (front) -> u0+d+w (seamless wrap at front-left edge)
 		emitQuad(
 			vc, worldMat, normalMat,
 			x0, y1, z1, x0, y1, z0, x0, y0, z0, x0, y0, z1,
 			-1.0f, 0.0f, 0.0f,
-			(u0 + boxD + boxW) / texW, sideV / texH, (u0 + boxD + boxW + boxD) / texW, (sideV + segH) / texH,
+			(u0 + boxD + boxW + boxD) / texW, sideV / texH, (u0 + boxD + boxW) / texW, (sideV + segH) / texH,
 			tintArgb, packedLight
 		);
-		// Top cap (+Y)
+		// Top cap (+Y): x1 (+X right) -> topCapU, x0 (-X left) -> topCapU+boxW
 		emitQuad(
 			vc, worldMat, normalMat,
 			x0, y1, z1, x1, y1, z1, x1, y1, z0, x0, y1, z0,
 			0.0f, 1.0f, 0.0f,
-			topCapU / texW, topCapV / texH, (topCapU + boxW) / texW, (topCapV + topCapH) / texH,
+			(topCapU + boxW) / texW, topCapV / texH, topCapU / texW, (topCapV + topCapH) / texH,
 			tintArgb, packedLight
 		);
-		// Bottom cap (-Y)
+		// Bottom cap (-Y): x1 (+X right) -> botCapU, x0 (-X left) -> botCapU+boxW
 		emitQuad(
 			vc, worldMat, normalMat,
 			x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1,
 			0.0f, -1.0f, 0.0f,
-			botCapU / texW, botCapV / texH, (botCapU + boxW) / texW, (botCapV + botCapH) / texH,
+			(botCapU + boxW) / texW, botCapV / texH, botCapU / texW, (botCapV + botCapH) / texH,
 			tintArgb, packedLight
 		);
 	}
@@ -311,47 +334,82 @@ public final class FirstPersonArmRenderer {
 		int tintArgb,
 		int packedLight
 	) {
-		int sideV = v0 + boxD;
+		emitPartialSkinBox(
+			vc, worldMat, normalMat,
+			x0, x1, y0, y1, z0, z1,
+			u0, v0, boxW, boxD, 0, boxH, false,
+			texW, texH, tintArgb, packedLight
+		);
+	}
+
+	/**
+	 * Slices a vertical pixel band {@code [sideVOffset .. sideVOffset + sliceH]} of a Minecraft box texture
+	 * without vertical squashing (used for leggings belt and top-cap-free 1P lower torso).
+	 */
+	public static void emitPartialSkinBox(
+		VertexConsumer vc,
+		Matrix4f worldMat,
+		Matrix3f normalMat,
+		float x0, float x1,
+		float y0, float y1,
+		float z0, float z1,
+		int u0, int v0,
+		int boxW, int boxD,
+		int sideVOffset, int sliceH,
+		boolean omitTopCap,
+		float texW, float texH,
+		int tintArgb,
+		int packedLight
+	) {
+		int sideV = v0 + boxD + sideVOffset;
+		// Front (-Z)
 		emitQuad(
 			vc, worldMat, normalMat,
 			x0, y1, z0, x1, y1, z0, x1, y0, z0, x0, y0, z0,
 			0.0f, 0.0f, -1.0f,
-			(u0 + boxD) / texW, sideV / texH, (u0 + boxD + boxW) / texW, (sideV + boxH) / texH,
+			(u0 + boxD + boxW) / texW, sideV / texH, (u0 + boxD) / texW, (sideV + sliceH) / texH,
 			tintArgb, packedLight
 		);
+		// Back (+Z)
 		emitQuad(
 			vc, worldMat, normalMat,
 			x1, y1, z1, x0, y1, z1, x0, y0, z1, x1, y0, z1,
 			0.0f, 0.0f, 1.0f,
-			(u0 + boxD + boxW + boxD) / texW, sideV / texH, (u0 + boxD + boxW + boxD + boxW) / texW, (sideV + boxH) / texH,
+			(u0 + boxD + boxW + boxD + boxW) / texW, sideV / texH, (u0 + boxD + boxW + boxD) / texW, (sideV + sliceH) / texH,
 			tintArgb, packedLight
 		);
+		// Right (+X)
 		emitQuad(
 			vc, worldMat, normalMat,
 			x1, y1, z0, x1, y1, z1, x1, y0, z1, x1, y0, z0,
 			1.0f, 0.0f, 0.0f,
-			u0 / texW, sideV / texH, (u0 + boxD) / texW, (sideV + boxH) / texH,
+			(u0 + boxD) / texW, sideV / texH, u0 / texW, (sideV + sliceH) / texH,
 			tintArgb, packedLight
 		);
+		// Left (-X)
 		emitQuad(
 			vc, worldMat, normalMat,
 			x0, y1, z1, x0, y1, z0, x0, y0, z0, x0, y0, z1,
 			-1.0f, 0.0f, 0.0f,
-			(u0 + boxD + boxW) / texW, sideV / texH, (u0 + boxD + boxW + boxD) / texW, (sideV + boxH) / texH,
+			(u0 + boxD + boxW + boxD) / texW, sideV / texH, (u0 + boxD + boxW) / texW, (sideV + sliceH) / texH,
 			tintArgb, packedLight
 		);
-		emitQuad(
-			vc, worldMat, normalMat,
-			x0, y1, z1, x1, y1, z1, x1, y1, z0, x0, y1, z0,
-			0.0f, 1.0f, 0.0f,
-			(u0 + boxD) / texW, v0 / texH, (u0 + boxD + boxW) / texW, (v0 + boxD) / texH,
-			tintArgb, packedLight
-		);
+		// Top (+Y)
+		if (!omitTopCap) {
+			emitQuad(
+				vc, worldMat, normalMat,
+				x0, y1, z1, x1, y1, z1, x1, y1, z0, x0, y1, z0,
+				0.0f, 1.0f, 0.0f,
+				(u0 + boxD + boxW) / texW, v0 / texH, (u0 + boxD) / texW, (v0 + boxD) / texH,
+				tintArgb, packedLight
+			);
+		}
+		// Bottom (-Y)
 		emitQuad(
 			vc, worldMat, normalMat,
 			x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1,
 			0.0f, -1.0f, 0.0f,
-			(u0 + boxD + boxW) / texW, v0 / texH, (u0 + boxD + boxW + boxW) / texW, (v0 + boxD) / texH,
+			(u0 + boxD + boxW + boxW) / texW, v0 / texH, (u0 + boxD + boxW) / texW, (v0 + boxD) / texH,
 			tintArgb, packedLight
 		);
 	}

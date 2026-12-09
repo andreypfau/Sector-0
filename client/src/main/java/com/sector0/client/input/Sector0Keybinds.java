@@ -1509,7 +1509,8 @@ public final class Sector0Keybinds {
 
 		if (!seatedBefore && !incapacitated) {
 			boolean holdingFirearmForV = Sector0ClientMod.weaponClientState().isHoldingFirearm();
-			if (shouldTriggerMeleeBashOverUavFeed(holdingFirearmForV)) {
+			boolean meleeSharesLrfKey = lrfPing != null && weaponMeleeBash != null && lrfPing.same(weaponMeleeBash);
+			if (meleeSharesLrfKey && shouldTriggerMeleeBashOverUavFeed(holdingFirearmForV)) {
 				drainKeyClicks(lrfPing);
 			} else if (consumeAllClicks(lrfPing)) {
 				boolean wearingGoggles = EquipmentAssetRegistry.ID_FPV_GOGGLES.equals(
@@ -2555,7 +2556,7 @@ public final class Sector0Keybinds {
 				double rawDx = ws.physics().rollWorldDirX() * tickSpd;
 				double rawDz = ws.physics().rollWorldDirZ() * tickSpd;
 				double[] safeDisp = WeaponProceduralPhysics.clampRollDisplacementAgainstWalls(
-					player.getX(), player.getY(), player.getZ(), rawDx, rawDz,
+					player.getX(), player.getY(), player.getZ(), rawDx, rawDz, ws.physics().isRollProne(),
 					(bx, by, bz) -> !client.level.getBlockState(new BlockPos(bx, by, bz)).getCollisionShape(client.level, new BlockPos(bx, by, bz)).isEmpty()
 				);
 				player.setDeltaMovement(safeDisp[0], Math.min(dmNow.y, 0.0), safeDisp[1]);

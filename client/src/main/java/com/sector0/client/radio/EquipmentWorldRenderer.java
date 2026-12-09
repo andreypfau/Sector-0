@@ -2456,6 +2456,22 @@ public final class EquipmentWorldRenderer {
 		ClientWorldState worldState,
 		long nowMs
 	) {
+		submitThirdPersonPlayerEquipment(
+			model, poseStack, collector, packedLight, state, radioState, worldState, nowMs, false
+		);
+	}
+
+	public static void submitThirdPersonPlayerEquipment(
+		PlayerModel model,
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		int packedLight,
+		AvatarRenderState state,
+		RadioClientState radioState,
+		ClientWorldState worldState,
+		long nowMs,
+		boolean skipWeapons
+	) {
 		if (model == null || state == null || state.isInvisible) {
 			return;
 		}
@@ -2480,7 +2496,7 @@ public final class EquipmentWorldRenderer {
 
 		String rawRightId = EquipmentAssetRegistry.resolveHeldItemId(state.rightHandItemStack).orElse(null);
 		String rawLeftId = EquipmentAssetRegistry.resolveHeldItemId(state.leftHandItemStack).orElse(null);
-		if (WeaponWorldRenderer.submitThirdPersonWeapon(model, poseStack, collector, packedLight, state, nowMs)) {
+		if (!skipWeapons && WeaponWorldRenderer.submitThirdPersonWeapon(model, poseStack, collector, packedLight, state, nowMs)) {
 			boolean rOther = EquipmentAssetRegistry.isSector0ItemId(rawRightId)
 				|| MedicalAssetRegistry.isMedicalOrProvision(rawRightId);
 			boolean lOther = EquipmentAssetRegistry.isSector0ItemId(rawLeftId)
@@ -3912,7 +3928,19 @@ public final class EquipmentWorldRenderer {
 		AvatarRenderState state,
 		ClientWorldState worldState
 	) {
-		int entityId = state.id;
+		submitBodyBloodStainsFiltered(model, poseStack, collector, packedLight, state.id, worldState, false, false);
+	}
+
+	private static void submitBodyBloodStainsFiltered(
+		PlayerModel model,
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		int packedLight,
+		int entityId,
+		ClientWorldState worldState,
+		boolean skipHead,
+		boolean skipArms
+	) {
 		List<PlayerBodyBloodStain> stains = new ArrayList<>();
 		int localId = worldState != null ? worldState.localPlayerEntityId() : resolveLocalPlayerId();
 		if (entityId == localId && worldState != null) {
@@ -3965,6 +3993,13 @@ public final class EquipmentWorldRenderer {
 
 		Identifier whiteTex = resolveSolidWhiteTexture();
 		for (PlayerBodyBloodStain stain : stains) {
+			BodyZone z = stain.zone();
+			if (skipHead && z == BodyZone.HEAD) {
+				continue;
+			}
+			if (skipArms && (z == BodyZone.LEFT_ARM || z == BodyZone.RIGHT_ARM)) {
+				continue;
+			}
 			submitSingleThirdPersonBloodStain(model, poseStack, collector, whiteTex, packedLight, stain);
 		}
 	}
@@ -4117,6 +4152,7 @@ public final class EquipmentWorldRenderer {
 		if (model == null) {
 			return;
 		}
+		submitBodyBloodStainsFiltered(model, poseStack, collector, packedLight, entityId, worldState, true, !renderArms);
 		int[] masks = resolveZoneDressingMasks(entityId);
 		if (masks != null) {
 			MedicalAssetRegistry reg = Sector0ClientMod.medicalAssetRegistry();
