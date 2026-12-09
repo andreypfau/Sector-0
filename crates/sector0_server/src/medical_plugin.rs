@@ -714,8 +714,10 @@ type ImpairedPlayerQuery<'w, 's> = Query<
     With<Player>,
 >;
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_impaired_max_horiz_step_m(
-    base_mult: f64,
+    med_mult: f64,
+    enc_mult: f64,
     life_state: LifeState,
     strong_painkiller: bool,
     rolling: bool,
@@ -723,20 +725,30 @@ pub(crate) fn compute_impaired_max_horiz_step_m(
     leg_exhausted: bool,
     dt: f64,
 ) -> f64 {
+    let safe_enc = enc_mult.clamp(0.45, 1.0);
     let tac_mult = if tac_sprinting && !leg_exhausted {
         1.12
     } else {
         1.0
     };
-    let base_step = if strong_painkiller && life_state == LifeState::Alive && !leg_exhausted {
-        BASE_PAINKILLER_SPRINT_MPS * tac_mult * dt
+    let base_step = if med_mult >= 0.999 && life_state == LifeState::Alive {
+        if leg_exhausted {
+            // Exhausted healthy player can walk freely (4.32 m/s + tick jitter) without sprinting (5.61 m/s).
+            5.15 * safe_enc * dt
+        } else {
+            // Unimpaired encumbered player can sprint and sprint-jump without rubber-banding.
+            7.80 * safe_enc * tac_mult * dt
+        }
+    } else if strong_painkiller && life_state == LifeState::Alive && !leg_exhausted {
+        BASE_PAINKILLER_SPRINT_MPS * safe_enc * tac_mult * dt
     } else {
         let headroom = if matches!(life_state, LifeState::Downed { .. }) {
             1.28
         } else {
             1.18
         };
-        BASE_WALK_SPEED_MPS * base_mult * headroom * tac_mult * dt
+        let combined = (med_mult * safe_enc).clamp(0.15, 1.0);
+        BASE_WALK_SPEED_MPS * combined * headroom * tac_mult * dt
     };
     if rolling && life_state == LifeState::Alive {
         base_step.max(8.5 * dt)
@@ -779,18 +791,18 @@ fn clamp_impaired_player_movement(mut players: ImpairedPlayerQuery<'_, '_>) {
         let strong_painkiller =
             med.0.meta.painkiller_strength >= 0.70 || med.0.meta.adrenaline_s > 0.0;
         let med_mult = f64::from(med.0.movement_speed_mult);
-        let stamina_mult = stance.map_or(1.0, |s| f64::from(s.stamina.effective_move_speed_mult()));
-        let mult = (med_mult * stamina_mult).clamp(0.15, 1.0);
+        let enc_mult = stance.map_or(1.0, |s| f64::from(s.stamina.encumbrance().move_speed_mult));
         let rolling = stance.is_some_and(PlayerStanceServerState::is_rolling);
         let tac_sprinting = stance.is_some_and(PlayerStanceServerState::is_tac_sprinting);
         let leg_exhausted =
             stance.is_some_and(|s| !s.stamina.creative_exempt && s.stamina.leg_exhausted);
-        if mult >= 0.999 && !leg_exhausted {
+        if med_mult >= 0.999 && enc_mult >= 0.999 && !leg_exhausted {
             last_pos.0 = Some(transform.translation);
             continue;
         }
         let max_horiz_step = compute_impaired_max_horiz_step_m(
-            mult,
+            med_mult,
+            enc_mult,
             med.0.life_state,
             strong_painkiller,
             rolling,
@@ -899,6 +911,7 @@ fn process_medical_client_packets(
     catalog: Res<VehicleCatalog>,
     mut inbound: MessageReader<Sector0ClientPacket>,
     mut players: PacketPlayerQuery<'_, '_>,
+    mut stances: Query<&mut PlayerStanceServerState, With<Player>>,
     mut npcs: Query<(Entity, &mut RagdollNpc)>,
     vehicles: Query<&Vehicle>,
     inv: MedPacketInventory<'_, '_>,
@@ -1932,6 +1945,13 @@ fn process_medical_client_packets(
                 // Reset medical & metabolism cleanly while leaving any spawned `PlayerCorpseEntity` untouched.
                 med.0 = PlayerMedicalState::new();
                 *posture = PlayerPostureState::Normal;
+                if let Ok(mut stance) = stances.get_mut(sender_entity) {
+                    stance.stamina = sector0_weapons::PlayerStaminaState::new();
+                    stance.movement_flags = 0;
+                    stance.tac_sprint_elapsed_s = 0.0;
+                    stance.steady_ground_ticks = 0;
+                    stance.last_stamina_sync = None;
+                }
                 kin.dead_elapsed_s = 0.0;
                 kin.fall_distance_m = 0.0;
                 kin.steady_ground_ticks = 0;
@@ -2973,6 +2993,7 @@ mod fall_threshold_tests {
         let dt = f64::from(FIXED_TICK_DT_S);
         let walk_only = compute_impaired_max_horiz_step_m(
             0.85,
+            1.0,
             LifeState::Alive,
             false,
             false,
@@ -2982,6 +3003,7 @@ mod fall_threshold_tests {
         );
         let with_tac = compute_impaired_max_horiz_step_m(
             0.85,
+            1.0,
             LifeState::Alive,
             false,
             false,
@@ -2991,6 +3013,7 @@ mod fall_threshold_tests {
         );
         let with_roll = compute_impaired_max_horiz_step_m(
             0.85,
+            1.0,
             LifeState::Alive,
             false,
             true,
@@ -2998,8 +3021,26 @@ mod fall_threshold_tests {
             false,
             dt,
         );
-        let exhausted_no_tac =
-            compute_impaired_max_horiz_step_m(1.0, LifeState::Alive, false, false, true, true, dt);
+        let exhausted_no_tac = compute_impaired_max_horiz_step_m(
+            1.0,
+            1.0,
+            LifeState::Alive,
+            false,
+            false,
+            true,
+            true,
+            dt,
+        );
+        let healthy_encumbered_jump = compute_impaired_max_horiz_step_m(
+            1.0,
+            0.94,
+            LifeState::Alive,
+            false,
+            false,
+            false,
+            false,
+            dt,
+        );
         assert!(
             with_tac > walk_only * 1.09,
             "tac sprint must grant >= +10% headroom"
@@ -3009,8 +3050,12 @@ mod fall_threshold_tests {
             "active combat roll must grant impulse headroom without rubber-band"
         );
         assert!(
-            exhausted_no_tac <= BASE_WALK_SPEED_MPS * 1.19 * dt,
-            "leg exhaustion must cap sprint headroom back to walk speed"
+            exhausted_no_tac >= 4.35 * dt && exhausted_no_tac <= 5.20 * dt,
+            "leg exhaustion must permit normal walk without rubber-band while capping sprint"
+        );
+        assert!(
+            healthy_encumbered_jump >= 7.0 * dt,
+            "healthy encumbered sprint-jump must not rubber-band"
         );
     }
 }

@@ -312,6 +312,7 @@ pub struct PlayerStanceServerState {
     pub tac_sprint_elapsed_s: f32,
     pub last_horiz_speed_mps: f32,
     pub last_vert_speed_mps: f32,
+    pub steady_ground_ticks: u8,
     pub stamina: PlayerStaminaState,
     pub external_gear_kg: f32,
     pub last_stamina_sync_tick: u32,
@@ -3397,6 +3398,7 @@ fn handle_player_movement_event(
         match req.event_kind {
             MOVEMENT_EVENT_JUMP => {
                 let _profile = stance.stamina.try_consume_jump();
+                stance.steady_ground_ticks = 0;
                 should_sync_stamina = true;
             }
             MOVEMENT_EVENT_ROLL => {
@@ -3704,6 +3706,11 @@ fn step_prone_movement_and_pushback(
         });
         stance.last_horiz_speed_mps = horiz_speed_mps;
         stance.last_vert_speed_mps = vert_speed_mps;
+        if vert_speed_mps.abs() < 0.12 {
+            stance.steady_ground_ticks = stance.steady_ground_ticks.saturating_add(1);
+        } else {
+            stance.steady_ground_ticks = 0;
+        }
         stance.controller.step(FIXED_TICK_DT_S, horiz_speed_mps);
 
         if stance.controller.current == PlayerStance::Prone
@@ -3836,6 +3843,10 @@ pub(crate) fn tick_weapon_runtimes(
                 stance.rolling_duration_s = 0.0;
                 stance.roll_prone = false;
             }
+        }
+        if !able {
+            stance.movement_flags = 0;
+            stance.tac_sprint_elapsed_s = 0.0;
         }
         if (stance.movement_flags & MOVEMENT_FLAG_TAC_SPRINTING) != 0 {
             stance.tac_sprint_elapsed_s =
@@ -4096,8 +4107,13 @@ pub(crate) fn tick_weapon_runtimes(
             .map_or(65.0, |(w, _)| w.effective_stats(catalog).ergo);
         let weapon_mass_kg = estimate_held_weapon_mass_kg(held_weapon.as_ref().map(|(w, _)| w));
         let handling = med.0.weapon_mods;
-        let arm_injury_drain_mult = match (handling.left_arm_impaired, handling.right_arm_impaired)
-        {
+        let left_arm = med.0.zone(BodyZone::LeftArm);
+        let right_arm = med.0.zone(BodyZone::RightArm);
+        let left_impaired = handling.left_arm_impaired
+            || (left_arm.base_max_hp > 0.0 && (left_arm.hp / left_arm.base_max_hp) < 0.50);
+        let right_impaired = handling.right_arm_impaired
+            || (right_arm.base_max_hp > 0.0 && (right_arm.hp / right_arm.base_max_hp) < 0.50);
+        let arm_injury_drain_mult = match (left_impaired, right_impaired) {
             (true, true) => 2.2,
             (true, false) | (false, true) => 1.6,
             (false, false) => 1.0,
@@ -4106,15 +4122,18 @@ pub(crate) fn tick_weapon_runtimes(
         let stamina_input = StaminaStepInput {
             dt_s: FIXED_TICK_DT_S,
             stance: stance.controller.current,
-            on_ground: stance.last_vert_speed_mps.abs() < 0.35,
+            on_ground: stance.steady_ground_ticks >= 2,
             moving: stance.last_horiz_speed_mps > 0.35,
-            sprinting: (stance.movement_flags & MOVEMENT_FLAG_SPRINTING) != 0,
-            tac_sprinting: stance.is_tac_sprinting(),
-            ads_held: held_weapon.is_some()
+            sprinting: able
+                && (stance.movement_flags & MOVEMENT_FLAG_SPRINTING) != 0
+                && stance.last_horiz_speed_mps > 2.2,
+            tac_sprinting: able && stance.is_tac_sprinting() && stance.last_horiz_speed_mps > 2.2,
+            ads_held: able
+                && held_weapon.is_some()
                 && ((stance.movement_flags & MOVEMENT_FLAG_ADS_HELD) != 0
                     || runtime.last_ads_01_q > 64),
-            hold_breath: (stance.movement_flags & MOVEMENT_FLAG_HOLD_BREATH) != 0,
-            mounted: (stance.movement_flags & MOVEMENT_FLAG_MOUNTED) != 0,
+            hold_breath: able && (stance.movement_flags & MOVEMENT_FLAG_HOLD_BREATH) != 0,
+            mounted: able && (stance.movement_flags & MOVEMENT_FLAG_MOUNTED) != 0,
             weapon_ergo,
             arm_injury_drain_mult,
             hydration_01: (med.0.meta.hydration / 100.0).clamp(0.0, 1.0),

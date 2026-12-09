@@ -177,7 +177,8 @@ public abstract class KeyboardInputMixin extends ClientInput {
 					mc.player.setSprinting(false);
 				}
 			}
-			float stamSpeed = weaponState.effectiveStaminaMoveSpeedMult();
+			boolean onGround = mc == null || mc.player == null || mc.player.onGround();
+			float stamSpeed = weaponState.effectiveStaminaMoveSpeedMult(onGround);
 			if (stamSpeed < 0.999f) {
 				this.moveVector = new Vec2(this.moveVector.x * stamSpeed, this.moveVector.y * stamSpeed);
 			}

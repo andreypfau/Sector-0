@@ -47,6 +47,10 @@ public abstract class LivingEntityJumpMixin {
 		if (player.isCreative() || player.isSpectator()) {
 			return;
 		}
+		// Guard against MC 26.4 early return when getJumpPower() <= 1e-5 (no actual jump impulse applied).
+		if (player.getDeltaMovement().y <= 0.05) {
+			return;
+		}
 		WeaponClientState ws = Sector0ClientMod.weaponClientState();
 		WeaponClientState.JumpFeedback jump = ws.consumeLocalJump(false);
 		if (!jump.allowed()) {

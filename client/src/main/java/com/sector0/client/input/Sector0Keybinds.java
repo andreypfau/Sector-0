@@ -2585,8 +2585,21 @@ public final class Sector0Keybinds {
 			drainInfantryWeaponClicks();
 			ws.setAdsActive(false);
 			ws.setHoldBreathActive(false);
-			ws.setSprintActive(false);
 			ws.setLocalMounted(false);
+			ws.setTacSprinting(false);
+			// Track unarmed sprint and sync 0x36 so unarmed sprinting drains leg stamina and holstering clears server flags.
+			boolean unarmedSprint = !ws.isLegExhausted()
+				&& (player.isSprinting() || (client.options.keySprint.isDown() && horizMps > 3.5));
+			if (ws.isLegExhausted() && player.isSprinting()) {
+				player.setSprinting(false);
+			}
+			ws.setSprintActive(unarmedSprint);
+			int unarmedMovFlags = buildCurrentMovementFlags(ws);
+			if (ws.shouldSendMovementSync(unarmedMovFlags, nowMs)) {
+				Sector0Network.send(new PlayerMovementEvent(
+					unarmedMovFlags, Sector0Messages.MOVEMENT_EVENT_STATE_UPDATE, (byte) 0, (byte) 0
+				));
+			}
 			return false;
 		}
 

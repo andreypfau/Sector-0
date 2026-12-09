@@ -441,19 +441,21 @@ public final class SupersonicCrackSolver {
 			SmallArmsFlybyEvent ev = evOpt.get();
 			if (ev.suppressionPulse() > 0.0f) {
 				WeaponShaderBridge.addSuppressionPulse(ev.suppressionPulse());
-				// Channel 4 reflexive weapon flinch away from bullet trajectory (1.2..2.8 deg over ~0.28 s)
-				float sideSign = 1.0f;
-				if (client != null && client.player != null) {
-					double dx = ev.emitX() - listenerX;
-					double dz = ev.emitZ() - listenerZ;
-					double yawRad = Math.toRadians(client.player.getYRot());
-					double rightX = -Math.cos(yawRad);
-					double rightZ = -Math.sin(yawRad);
-					// Bullet to the right -> flinch weapon left (-1.0f), and vice versa
-					sideSign = (dx * rightX + dz * rightZ) >= 0.0 ? -1.0f : 1.0f;
+				// Channel 4 reflexive weapon flinch strictly for supersonic cracks (zero flinch on subsonic 5.45 US)
+				if (ev.outcome() == FlybyOutcome.SUPERSONIC_CRACK && ev.suppressionPulse() > 0.05f) {
+					float sideSign = 1.0f;
+					if (client != null && client.player != null) {
+						double dx = ev.emitX() - listenerX;
+						double dz = ev.emitZ() - listenerZ;
+						double yawRad = Math.toRadians(client.player.getYRot());
+						double rightX = -Math.cos(yawRad);
+						double rightZ = -Math.sin(yawRad);
+						// Bullet to the right -> flinch weapon left (-1.0f), and vice versa
+						sideSign = (dx * rightX + dz * rightZ) >= 0.0 ? -1.0f : 1.0f;
+					}
+					com.sector0.client.Sector0ClientMod.weaponClientState().physics()
+						.triggerFlybyFlinch(sideSign, Math.clamp(ev.suppressionPulse(), 0.25f, 1.0f));
 				}
-				com.sector0.client.Sector0ClientMod.weaponClientState().physics()
-					.triggerFlybyFlinch(sideSign, Math.clamp(ev.suppressionPulse(), 0.25f, 1.0f));
 			}
 			if (audioEngine != null) {
 				audioEngine.playSmallArmsFlyby(client, ev);

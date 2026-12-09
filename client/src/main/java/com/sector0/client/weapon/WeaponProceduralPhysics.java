@@ -490,6 +490,7 @@ public final class WeaponProceduralPhysics {
 		if (!Float.isFinite(dtS) || dtS <= 0.0f) {
 			return;
 		}
+		dtS = Math.min(dtS, 0.25f);
 		PhysioAimInput p = in == null ? PhysioAimInput.HEALTHY : in;
 		physioClockS = (physioClockS + dtS) % 10000.0f;
 
@@ -541,7 +542,8 @@ public final class WeaponProceduralPhysics {
 		float armSagYM = 0.0f;
 		float armSagPitch = 0.0f;
 		if (maxArmSev > 1e-4f) {
-			float sideSign = rightSev > leftSev + 0.05f ? 1.0f : -1.0f; // cant toward injured arm
+			// In OpenGL +Z camera space, positive Z rotation tilts top-left (CCW toward left arm), negative tilts top-right.
+			float sideSign = rightSev > leftSev + 0.05f ? -1.0f : 1.0f;
 			armCantDeg = sideSign * (2.5f + 3.0f * maxArmSev) * braceComp;
 			armSagYM = -(0.008f + 0.014f * maxArmSev) * braceComp;
 			armSagPitch = -(0.45f + 0.95f * maxArmSev) * braceComp;
@@ -607,7 +609,7 @@ public final class WeaponProceduralPhysics {
 		physioWeaponPitchDeg = tremorPitch + painSpasmPitchDeg + armSagPitch + heavePitch + armShakePitch + flybyFlinchPitchDeg + cardiacPulsePitch;
 		physioWeaponYawDeg = tremorYaw + painSpasmYawDeg + armShakeYaw + flybyFlinchYawDeg;
 		physioWeaponRollDeg = tremorRoll + painSpasmRollDeg + armCantDeg + flybyFlinchRollDeg + vestibularRoll * 0.55f;
-		physioWeaponShiftXM = (tremorYaw * 0.0024f) + (flybyFlinchYawDeg * 0.0032f);
+		physioWeaponShiftXM = (tremorYaw * 0.0024f) - (flybyFlinchYawDeg * 0.0032f);
 		physioWeaponShiftYM = armSagYM + heaveYM + armDroopYM;
 		physioCameraRollDeg = vestibularRoll * (1.0f - ads * 0.45f);
 		physioCardiacPitchDeg = cardiacPulsePitch * (0.35f + 0.65f * ads);
@@ -992,7 +994,7 @@ public final class WeaponProceduralPhysics {
 		verticalLagPitchDeg += (targetVertPitch - verticalLagPitchDeg) * vertAlpha;
 
 		// Critically damped landing dip-and-rebound & camera pitch-kick springs
-		float remaining = dtS;
+		float remaining = Math.min(dtS, 0.25f);
 		while (remaining > 0.0f) {
 			float sub = Math.min(remaining, MAX_SPRING_SUBSTEP_S);
 			float w = 17.5f;
@@ -1118,7 +1120,7 @@ public final class WeaponProceduralPhysics {
 		// Layer 2: substepped crisp CoD MW 2nd-order weapon spring-damper (omega_n = 36..42, zeta = 0.72) + camera shock roll
 		float omega = Math.clamp(springOmegaN, SPRING_OMEGA_MIN, SPRING_OMEGA_MAX);
 		float zeta = Math.clamp(springZeta, 0.5f, 2.0f);
-		float remaining = dtS;
+		float remaining = Math.min(dtS, 0.25f);
 		while (remaining > 0.0f) {
 			float sub = Math.min(remaining, MAX_SPRING_SUBSTEP_S);
 			stepSpringZ(omega, zeta, sub);

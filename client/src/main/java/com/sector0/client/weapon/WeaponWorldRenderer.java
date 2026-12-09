@@ -843,7 +843,9 @@ public final class WeaponWorldRenderer {
 				adsT, custT, graphDrivesAction, ws.actionAnim(), ws.animationGraph().lastActionProgress01(),
 				graphPose, baseMotions, reloadPose
 			);
-			float gripWristOffsetDeg = hasVertGrip ? 22.0f : (hasAngledGrip ? -12.0f : 0.0f);
+			float gripWristOffsetDeg = ws.isReloading()
+				? 0.0f
+				: (hasVertGrip ? 10.0f : (hasAngledGrip ? -14.0f : 0.0f));
 			FirstPersonArmRenderer.submitFirstPersonTwoSegmentArms(
 				poseStack, collector, avatarState, skinTex, packedLight,
 				armTargets.rightShoulderM(), armTargets.rightFistM(),

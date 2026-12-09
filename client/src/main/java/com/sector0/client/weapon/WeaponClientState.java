@@ -2098,8 +2098,14 @@ public final class WeaponClientState {
 		this.legStamina = (sync.legStaminaQ() / 255.0f) * 100.0f;
 		this.armStamina = (sync.armStaminaQ() / 255.0f) * 100.0f;
 		this.jumpFatigueStack = (sync.jumpFatigueQ() / 255.0f) * 3.0f;
-		this.jumpCooldownS = Math.max(this.jumpCooldownS, sync.jumpCooldownMs() / 1000.0f);
-		this.staminaRollCooldownS = Math.max(this.staminaRollCooldownS, sync.rollCooldownMs() / 1000.0f);
+		float serverJumpCd = sync.jumpCooldownMs() / 1000.0f;
+		if (this.jumpCooldownS <= 0.01f || serverJumpCd > this.jumpCooldownS + 0.15f) {
+			this.jumpCooldownS = serverJumpCd;
+		}
+		float serverRollCd = sync.rollCooldownMs() / 1000.0f;
+		if (this.staminaRollCooldownS <= 0.01f || serverRollCd > this.staminaRollCooldownS + 0.15f) {
+			this.staminaRollCooldownS = serverRollCd;
+		}
 		this.landingSlowRemainingS = sync.landingSlowMs() / 1000.0f;
 		this.landingSlowMult = sync.landingSlowMultQ() / 255.0f;
 		this.totalGearKg = sync.totalWeightKgQ() / 100.0f;
@@ -2368,11 +2374,15 @@ public final class WeaponClientState {
 	}
 
 	public synchronized float effectiveStaminaMoveSpeedMult() {
+		return effectiveStaminaMoveSpeedMult(cachedOnGround);
+	}
+
+	public synchronized float effectiveStaminaMoveSpeedMult(boolean onGround) {
 		if (staminaCreativeExempt) {
 			return 1.0f;
 		}
 		float encSpeed = computeEncumbranceSpeedMult(totalGearKg);
-		float land = landingSlowRemainingS > 0.0f ? Math.clamp(landingSlowMult, 0.45f, 1.0f) : 1.0f;
+		float land = (onGround && landingSlowRemainingS > 0.0f) ? Math.clamp(landingSlowMult, 0.45f, 1.0f) : 1.0f;
 		return Math.clamp(encSpeed * land, 0.42f, 1.0f);
 	}
 

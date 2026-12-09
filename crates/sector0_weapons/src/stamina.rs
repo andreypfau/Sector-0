@@ -354,13 +354,19 @@ impl PlayerStaminaState {
         true
     }
 
-    /// Active horizontal movement speed multiplier combining encumbrance + post-jump landing slow.
+    /// Active horizontal movement speed multiplier combining encumbrance + ground-only post-jump landing slow.
     pub fn effective_move_speed_mult(&self) -> f32 {
+        self.effective_move_speed_mult_for(true)
+    }
+
+    /// Active horizontal movement speed multiplier for the given ground state.
+    /// Landing slow applies strictly on ground touchdown so mid-air arcs are never damped.
+    pub fn effective_move_speed_mult_for(&self, on_ground: bool) -> f32 {
         if self.creative_exempt {
             return 1.0;
         }
         let enc_mult = self.encumbrance().move_speed_mult;
-        let land_mult = if self.landing_slow_remaining_s > 0.0 {
+        let land_mult = if on_ground && self.landing_slow_remaining_s > 0.0 {
             self.landing_slow_mult.clamp(0.45, 1.0)
         } else {
             1.0

@@ -581,7 +581,7 @@ class WeaponProceduralPhysicsTest {
 		);
 		armPhys.stepPhysioAim(0.05f, leftFracStand);
 		float standCant = armPhys.physioWeaponRollDeg();
-		assertTrue(standCant <= -2.5f && standCant >= -5.6f, "left fracture must cant weapon left, got " + standCant);
+		assertTrue(standCant >= 2.5f && standCant <= 5.6f, "left fracture must cant weapon counter-clockwise (top-left), got " + standCant);
 		assertTrue(armPhys.physioWeaponShiftYM() < -0.010f, "fractured arm must sag weapon");
 		assertTrue(armPhys.physioMouseLagMult() >= 1.6f && armPhys.physioMouseLagMult() <= 2.45f,
 			"fractured arm must increase turn lag 1.6-2.4x, got " + armPhys.physioMouseLagMult());
@@ -652,7 +652,8 @@ class WeaponProceduralPhysicsTest {
 		assertEquals(1.00f, j1.heightMult(), 1e-3f);
 		assertEquals(1.00f, j1.horizMult(), 1e-3f);
 		assertEquals(0, j1.effortTier());
-		assertTrue(ws.effectiveStaminaMoveSpeedMult() < 0.95f, "landing slow should briefly reduce movement speed");
+		assertTrue(ws.effectiveStaminaMoveSpeedMult(true) < 0.95f, "landing slow should briefly reduce ground movement speed");
+		assertEquals(1.00f, ws.effectiveStaminaMoveSpeedMult(false), 1e-3f, "landing slow must NOT damp mid-air horizontal input");
 
 		// Simulate airborne jump arc (no ground regen while in the air)
 		ws.updatePhysioAndStaminaContext(false, 60.0f, 0.0f, 1.0f, 1.0f, false, false, 1.0f, 1.0f, false, 0.0f, 0.0f, 0.0f, false);
