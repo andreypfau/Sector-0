@@ -48,6 +48,7 @@ use crate::medical_items::{
     consume_slot_charges, med_item_kind_from_id, provision_kind_from_id, read_slot_medical_item,
 };
 use crate::net_bridge::{Sector0ClientPacket, broadcast_sector0, send_sector0_to_player};
+use crate::weapon_plugin::PlayerStanceServerState;
 use crate::npc_plugin::{
     RagdollNpc, ZONE_BIT_HEAD, ZONE_BIT_LEFT_ARM, ZONE_BIT_LEFT_LEG, ZONE_BIT_OBLITERATED,
     ZONE_BIT_RIGHT_ARM, ZONE_BIT_RIGHT_LEG, ZONE_BIT_STOMACH, ZONE_BIT_THORAX,
@@ -705,6 +706,7 @@ type ImpairedPlayerQuery<'w, 's> = Query<
         &'static PlayerPostureState,
         Option<&'static PlayerGameMode>,
         Option<&'static VehicleOccupant>,
+        Option<&'static PlayerStanceServerState>,
         &'static mut Transform,
         &'static mut TeleportState,
         &'static mut LastTrackedPos,
@@ -712,9 +714,37 @@ type ImpairedPlayerQuery<'w, 's> = Query<
     With<Player>,
 >;
 
+pub(crate) fn compute_impaired_max_horiz_step_m(
+    base_mult: f64,
+    life_state: LifeState,
+    strong_painkiller: bool,
+    rolling: bool,
+    tac_sprinting: bool,
+    dt: f64,
+) -> f64 {
+    let tac_mult = if tac_sprinting { 1.12 } else { 1.0 };
+    let base_step = if strong_painkiller && life_state == LifeState::Alive {
+        BASE_PAINKILLER_SPRINT_MPS * tac_mult * dt
+    } else {
+        let headroom = if matches!(life_state, LifeState::Downed { .. }) {
+            1.28
+        } else {
+            1.18
+        };
+        BASE_WALK_SPEED_MPS * base_mult * headroom * tac_mult * dt
+    };
+    if rolling && life_state == LifeState::Alive {
+        base_step.max(8.5 * dt)
+    } else {
+        base_step
+    }
+}
+
 fn clamp_impaired_player_movement(mut players: ImpairedPlayerQuery<'_, '_>) {
     let dt = f64::from(FIXED_TICK_DT_S);
-    for (med, posture, gm, occupant, mut transform, mut tp_state, mut last_pos) in &mut players {
+    for (med, posture, gm, occupant, stance, mut transform, mut tp_state, mut last_pos) in
+        &mut players
+    {
         if occupant.is_some() || is_invulnerable_gamemode(gm) {
             last_pos.0 = Some(transform.translation);
             continue;
@@ -744,33 +774,20 @@ fn clamp_impaired_player_movement(mut players: ImpairedPlayerQuery<'_, '_>) {
         let strong_painkiller =
             med.0.meta.painkiller_strength >= 0.70 || med.0.meta.adrenaline_s > 0.0;
         let mult = f64::from(med.0.movement_speed_mult);
-        if mult >= 0.999 || (strong_painkiller && med.0.life_state == LifeState::Alive) {
-            let max_step = BASE_PAINKILLER_SPRINT_MPS * dt;
-            if strong_painkiller && mult < 0.999 {
-                let dx = transform.translation.x - prev.x;
-                let dz = transform.translation.z - prev.z;
-                let horiz = (dx * dx + dz * dz).sqrt();
-                if horiz > max_step + 1e-4 {
-                    let scale = max_step / horiz;
-                    let clamped = DVec3::new(
-                        prev.x + dx * scale,
-                        transform.translation.y,
-                        prev.z + dz * scale,
-                    );
-                    transform.set_if_neq(transform.with_translation(clamped));
-                    tp_state.sync(*transform);
-                }
-            }
+        let rolling = stance.is_some_and(PlayerStanceServerState::is_rolling);
+        let tac_sprinting = stance.is_some_and(PlayerStanceServerState::is_tac_sprinting);
+        if mult >= 0.999 {
             last_pos.0 = Some(transform.translation);
             continue;
         }
-        // Allow 18% tick-jitter / acceleration headroom so honest client-slowed walking never rubber-bands.
-        let headroom = if matches!(med.0.life_state, LifeState::Downed { .. }) {
-            1.28
-        } else {
-            1.18
-        };
-        let max_horiz_step = BASE_WALK_SPEED_MPS * mult * headroom * dt;
+        let max_horiz_step = compute_impaired_max_horiz_step_m(
+            mult,
+            med.0.life_state,
+            strong_painkiller,
+            rolling,
+            tac_sprinting,
+            dt,
+        );
         let dx = transform.translation.x - prev.x;
         let dz = transform.translation.z - prev.z;
         let horiz_dist = (dx * dx + dz * dz).sqrt();
@@ -780,8 +797,9 @@ fn clamp_impaired_player_movement(mut players: ImpairedPlayerQuery<'_, '_>) {
             } else {
                 0.0
             };
-            let clamped_y = if med.0.limp_mode == LimpMode::BothLegs
-                || matches!(med.0.life_state, LifeState::Downed { .. })
+            let clamped_y = if !strong_painkiller
+                && (med.0.limp_mode == LimpMode::BothLegs
+                    || matches!(med.0.life_state, LifeState::Downed { .. }))
             {
                 transform.translation.y.min(prev.y + 0.08)
             } else {
@@ -2938,5 +2956,15 @@ mod fall_threshold_tests {
         assert_eq!(step_fall_impact_blocks(&mut kin, -12.0, 0.0), None);
         assert_eq!(step_fall_impact_blocks(&mut kin, 0.0, 0.0), None);
         assert_eq!(step_fall_impact_blocks(&mut kin, 0.0, 0.0), None);
+    }
+
+    #[test]
+    fn impaired_movement_clamp_grants_roll_and_tac_sprint_headroom() {
+        let dt = f64::from(FIXED_TICK_DT_S);
+        let walk_only = compute_impaired_max_horiz_step_m(0.85, LifeState::Alive, false, false, false, dt);
+        let with_tac = compute_impaired_max_horiz_step_m(0.85, LifeState::Alive, false, false, true, dt);
+        let with_roll = compute_impaired_max_horiz_step_m(0.85, LifeState::Alive, false, true, false, dt);
+        assert!(with_tac > walk_only * 1.09, "tac sprint must grant >= +10% headroom");
+        assert!(with_roll >= 8.0 * dt, "active combat roll must grant impulse headroom without rubber-band");
     }
 }

@@ -452,6 +452,7 @@ pub enum ClientMessage {
     MagPackAction(MagPackActionMsg),
     PlayerStanceRequest(PlayerStanceRequestMsg),
     WeaponObstructionSync(WeaponObstructionSyncMsg),
+    PlayerMovementEvent(PlayerMovementEventMsg),
 }
 
 /// Server-to-client messages on `sector0:v1`.
@@ -508,6 +509,8 @@ pub enum ServerMessage {
     PlayerStanceSync(PlayerStanceSyncMsg),
     PlayerWeaponVisualSync(PlayerWeaponVisualSyncMsg),
     WeaponHitFeedback(WeaponHitFeedbackMsg),
+    PlayerBodyAnimSync(PlayerBodyAnimSyncMsg),
+    PlayerCombatFlinch(PlayerCombatFlinchMsg),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1749,4 +1752,75 @@ pub struct WeaponHitFeedbackMsg {
     pub body_zone: u8,
     pub penetrated_armor: bool,
     pub target_downed: bool,
+}
+
+pub const MOVEMENT_FLAG_SPRINTING: u8 = 1 << 0;
+pub const MOVEMENT_FLAG_TAC_SPRINTING: u8 = 1 << 1;
+pub const MOVEMENT_FLAG_HOLD_BREATH: u8 = 1 << 2;
+pub const MOVEMENT_FLAG_ADS_HELD: u8 = 1 << 3;
+
+pub const MOVEMENT_EVENT_STATE_UPDATE: u8 = 0;
+pub const MOVEMENT_EVENT_JUMP: u8 = 1;
+pub const MOVEMENT_EVENT_ROLL: u8 = 2;
+pub const MOVEMENT_EVENT_INSPECT: u8 = 3;
+pub const MOVEMENT_EVENT_MELEE_BASH: u8 = 4;
+pub const MOVEMENT_EVENT_HOLSTER_START: u8 = 5;
+pub const MOVEMENT_EVENT_DRAW_START: u8 = 6;
+pub const MAX_MOVEMENT_EVENT_KIND: u8 = MOVEMENT_EVENT_DRAW_START;
+
+/// Client movement flags & discrete body-action event (`0x36`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlayerMovementEventMsg {
+    pub movement_flags: u8,
+    pub event_kind: u8,
+    pub roll_dir_x_q: i8,
+    pub roll_dir_z_q: i8,
+}
+
+pub const BODY_FLAG_SPRINTING: u16 = 1 << 0;
+pub const BODY_FLAG_TAC_SPRINTING: u16 = 1 << 1;
+pub const BODY_FLAG_CROUCHING: u16 = 1 << 2;
+pub const BODY_FLAG_PRONE: u16 = 1 << 3;
+pub const BODY_FLAG_CRAWLING: u16 = 1 << 4;
+pub const BODY_FLAG_ADS: u16 = 1 << 5;
+pub const BODY_FLAG_ROLLING: u16 = 1 << 6;
+pub const BODY_FLAG_ROLL_PRONE: u16 = 1 << 7;
+pub const BODY_FLAG_LIMP_SHIFT: u16 = 8;
+pub const BODY_FLAG_LIMP_MASK: u16 = 0b11 << BODY_FLAG_LIMP_SHIFT;
+pub const BODY_FLAG_MOVING: u16 = 1 << 10;
+pub const BODY_FLAG_AIRBORNE: u16 = 1 << 11;
+
+pub const BODY_ACTION_NONE: u8 = 0;
+pub const BODY_ACTION_HOLSTER: u8 = 1;
+pub const BODY_ACTION_DRAW: u8 = 2;
+pub const BODY_ACTION_DRAW_FIRST: u8 = 3;
+pub const BODY_ACTION_RELOAD_TAC: u8 = 4;
+pub const BODY_ACTION_RELOAD_DRY: u8 = 5;
+pub const BODY_ACTION_MAG_CHECK: u8 = 6;
+pub const BODY_ACTION_INSPECT: u8 = 7;
+pub const BODY_ACTION_MELEE_BASH: u8 = 8;
+pub const BODY_ACTION_FIRE_MODE: u8 = 9;
+pub const BODY_ACTION_TAC_TOGGLE: u8 = 10;
+pub const MAX_BODY_ACTION_KIND: u8 = BODY_ACTION_TAC_TOGGLE;
+
+/// Server-authoritative 3P articulated body & action sync broadcast (`0x39`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlayerBodyAnimSyncMsg {
+    pub entity_id: u32,
+    pub locomotion_flags: u16,
+    pub action_kind: u8,
+    pub action_progress_q: u8,
+    pub roll_dir_x_q: i8,
+    pub roll_dir_z_q: i8,
+    pub roll_progress_q: u8,
+    pub fire_seq: u16,
+}
+
+/// Victim-only combat flinch impulse from melee bash or heavy shock (`0x3B`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerCombatFlinchMsg {
+    pub attacker_id: u32,
+    pub dir: [f32; 3],
+    pub strength_01: f32,
+    pub cancel_ads: bool,
 }

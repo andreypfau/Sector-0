@@ -35,6 +35,8 @@ import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.PeerMedicalVisualSync;
 import com.sector0.client.protocol.Sector0Messages.PeerUavVisualEntry;
 import com.sector0.client.protocol.Sector0Messages.PeerUavVisualSync;
+import com.sector0.client.protocol.Sector0Messages.PlayerBodyAnimSync;
+import com.sector0.client.protocol.Sector0Messages.PlayerCombatFlinch;
 import com.sector0.client.protocol.Sector0Messages.PlayerStanceSync;
 import com.sector0.client.protocol.Sector0Messages.PlayerWeaponVisualSync;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
@@ -1430,6 +1432,8 @@ public final class ClientWorldState {
 	private MedicalDetailedState latestDetailedMedical;
 	private long latestDetailedMedicalReceivedAtNs;
 	private final Map<Integer, PeerMedicalVisualSync> peerMedicalVisuals = new HashMap<>();
+	private final Map<Integer, PlayerBodyAnimSync> playerBodyAnims = new HashMap<>();
+	private final ArrayDeque<PlayerCombatFlinch> pendingCombatFlinches = new ArrayDeque<>();
 	private MedicalInspectSnapshot latestInspectSnapshot;
 	private long latestInspectSnapshotReceivedAtNs;
 	private final ArrayDeque<MedicalSessionAck> pendingSessionAcks = new ArrayDeque<>();
@@ -1801,6 +1805,8 @@ public final class ClientWorldState {
 			case PlayerStanceSync m -> weaponState.onPlayerStanceSync(m, localPlayerEntityId, nowMs);
 			case PlayerWeaponVisualSync m -> weaponState.onPlayerWeaponVisualSync(m, localPlayerEntityId);
 			case WeaponHitFeedback m -> weaponState.onWeaponHitFeedback(m, nowMs);
+			case PlayerBodyAnimSync m -> playerBodyAnims.put(m.entityId(), m);
+			case PlayerCombatFlinch m -> pushBounded(pendingCombatFlinches, m, MAX_PENDING_EVENTS);
 		}
 		for (Consumer<ServerMessage> listener : applyListeners) {
 			listener.accept(msg);
@@ -2002,6 +2008,8 @@ public final class ClientWorldState {
 		latestDetailedMedical = null;
 		latestDetailedMedicalReceivedAtNs = 0L;
 		peerMedicalVisuals.clear();
+		playerBodyAnims.clear();
+		pendingCombatFlinches.clear();
 		latestInspectSnapshot = null;
 		latestInspectSnapshotReceivedAtNs = 0L;
 		pendingSessionAcks.clear();
@@ -2105,6 +2113,14 @@ public final class ClientWorldState {
 
 	public Map<Integer, PeerMedicalVisualSync> peerMedicalVisuals() {
 		return Collections.unmodifiableMap(peerMedicalVisuals);
+	}
+
+	public Optional<PlayerBodyAnimSync> bodyAnimState(int entityId) {
+		return Optional.ofNullable(playerBodyAnims.get(entityId));
+	}
+
+	public List<PlayerCombatFlinch> drainPendingCombatFlinches() {
+		return drainQueue(pendingCombatFlinches);
 	}
 
 	public Optional<MedicalInspectSnapshot> latestInspectSnapshot() {

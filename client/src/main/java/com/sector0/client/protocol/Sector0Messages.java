@@ -390,7 +390,8 @@ public final class Sector0Messages {
 		StrategicViewCenter,
 		RadioDeviceControl, RadioPttState, EwJammerConfig, EwJammerMountAction, RadioUdpAuthRequest,
 		MedicalSessionRequest, MedicalActionCommit, ProvisionConsumeAction, MedicalInspectQuery, MedicalRespawnRequest,
-		WeaponFireRequest, WeaponActionRequest, WeaponAttachSwapRequest, MagPackAction, PlayerStanceRequest, WeaponObstructionSync {
+		WeaponFireRequest, WeaponActionRequest, WeaponAttachSwapRequest, MagPackAction, PlayerStanceRequest, WeaponObstructionSync,
+		PlayerMovementEvent {
 	}
 
 	public record VehicleInput(
@@ -796,6 +797,28 @@ public final class Sector0Messages {
 	) implements ClientMessage {
 	}
 
+	public static final int MOVEMENT_FLAG_SPRINTING = 1 << 0;
+	public static final int MOVEMENT_FLAG_TAC_SPRINTING = 1 << 1;
+	public static final int MOVEMENT_FLAG_HOLD_BREATH = 1 << 2;
+	public static final int MOVEMENT_FLAG_ADS_HELD = 1 << 3;
+
+	public static final int MOVEMENT_EVENT_STATE_UPDATE = 0;
+	public static final int MOVEMENT_EVENT_JUMP = 1;
+	public static final int MOVEMENT_EVENT_ROLL = 2;
+	public static final int MOVEMENT_EVENT_INSPECT = 3;
+	public static final int MOVEMENT_EVENT_MELEE_BASH = 4;
+	public static final int MOVEMENT_EVENT_HOLSTER_START = 5;
+	public static final int MOVEMENT_EVENT_DRAW_START = 6;
+	public static final int MAX_MOVEMENT_EVENT_KIND = MOVEMENT_EVENT_DRAW_START;
+
+	public record PlayerMovementEvent(
+		int movementFlags,
+		int eventKind,
+		byte rollDirXQ,
+		byte rollDirZQ
+	) implements ClientMessage {
+	}
+
 	public sealed interface ServerMessage permits
 		VehicleSpawn, VehicleDespawn, VehicleState, ProjectileSpawn, ProjectileImpact,
 		XRayHit, TurretDetach, SmokeCloud, BlockDecalBatch, MedicalState, CorpseRagdoll, SeatOccupancy,
@@ -809,7 +832,8 @@ public final class Sector0Messages {
 		PeerUavVisualSync,
 		MedicalDetailedState, MedicalInspectSnapshot, MedicalSessionAck, PeerMedicalVisualSync, CorpsePostMortemUpdate,
 		WeaponStateSync, WeaponShotBroadcast, WeaponBulletImpact, WeaponBulletBounce,
-		MagPackSessionSync, PlayerStanceSync, PlayerWeaponVisualSync, WeaponHitFeedback {
+		MagPackSessionSync, PlayerStanceSync, PlayerWeaponVisualSync, WeaponHitFeedback,
+		PlayerBodyAnimSync, PlayerCombatFlinch {
 	}
 
 	public record VehicleSpawn(
@@ -3377,5 +3401,82 @@ public final class Sector0Messages {
 		boolean penetratedArmor,
 		boolean targetDowned
 	) implements ServerMessage {
+	}
+
+	public static final int BODY_FLAG_SPRINTING = 1 << 0;
+	public static final int BODY_FLAG_TAC_SPRINTING = 1 << 1;
+	public static final int BODY_FLAG_CROUCHING = 1 << 2;
+	public static final int BODY_FLAG_PRONE = 1 << 3;
+	public static final int BODY_FLAG_CRAWLING = 1 << 4;
+	public static final int BODY_FLAG_ADS = 1 << 5;
+	public static final int BODY_FLAG_ROLLING = 1 << 6;
+	public static final int BODY_FLAG_ROLL_PRONE = 1 << 7;
+	public static final int BODY_FLAG_LIMP_SHIFT = 8;
+	public static final int BODY_FLAG_LIMP_MASK = 0b11 << BODY_FLAG_LIMP_SHIFT;
+	public static final int BODY_FLAG_MOVING = 1 << 10;
+	public static final int BODY_FLAG_AIRBORNE = 1 << 11;
+
+	public static final int BODY_ACTION_NONE = 0;
+	public static final int BODY_ACTION_HOLSTER = 1;
+	public static final int BODY_ACTION_DRAW = 2;
+	public static final int BODY_ACTION_DRAW_FIRST = 3;
+	public static final int BODY_ACTION_RELOAD_TAC = 4;
+	public static final int BODY_ACTION_RELOAD_DRY = 5;
+	public static final int BODY_ACTION_MAG_CHECK = 6;
+	public static final int BODY_ACTION_INSPECT = 7;
+	public static final int BODY_ACTION_MELEE_BASH = 8;
+	public static final int BODY_ACTION_FIRE_MODE = 9;
+	public static final int BODY_ACTION_TAC_TOGGLE = 10;
+	public static final int MAX_BODY_ACTION_KIND = BODY_ACTION_TAC_TOGGLE;
+
+	public record PlayerBodyAnimSync(
+		int entityId,
+		int locomotionFlags,
+		int actionKind,
+		int actionProgressQ,
+		byte rollDirXQ,
+		byte rollDirZQ,
+		int rollProgressQ,
+		int fireSeq
+	) implements ServerMessage {
+	}
+
+	public record PlayerCombatFlinch(
+		int attackerId,
+		float[] dir,
+		float strength01,
+		boolean cancelAds
+	) implements ServerMessage {
+		public PlayerCombatFlinch {
+			dir = copyVec3(dir, "dir");
+		}
+
+		@Override
+		public float[] dir() {
+			return dir.clone();
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			if (this == o) {
+				return true;
+			}
+			if (!(o instanceof PlayerCombatFlinch other)) {
+				return false;
+			}
+			return attackerId == other.attackerId
+				&& Arrays.equals(dir, other.dir)
+				&& Float.compare(strength01, other.strength01) == 0
+				&& cancelAds == other.cancelAds;
+		}
+
+		@Override
+		public int hashCode() {
+			int h = Integer.hashCode(attackerId);
+			h = 31 * h + Arrays.hashCode(dir);
+			h = 31 * h + Float.hashCode(strength01);
+			h = 31 * h + Boolean.hashCode(cancelAds);
+			return h;
+		}
 	}
 }

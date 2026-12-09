@@ -373,3 +373,31 @@ fn negative_ocular_lens_radius_and_invalid_eye_relief_fail_validation() {
     );
     assert!(sector0_weapons::WeaponCatalog::load_from_json(&bad_relief).is_err());
 }
+
+#[test]
+fn prone_front_and_rear_wall_niche_never_clips() {
+    // Open front + close rear wall -> push forward cleanly with zero knee tuck.
+    let rear_only = sector0_weapons::compute_prone_wall_adjustment(0.45, 2.0);
+    assert!((rear_only.push_forward_m - 0.50).abs() < 1e-4);
+    assert!(rear_only.knee_tuck_01 < 1e-4);
+
+    // Narrow niche (rear 0.35 m AND front 0.70 m): only 0.05 m forward slack available
+    // so player is NOT shoved into front wall, and knees tuck to absorb remaining deficit!
+    let narrow = sector0_weapons::compute_prone_wall_adjustment(0.35, 0.70);
+    assert!(
+        narrow.push_forward_m <= 0.05 + 1e-4 && narrow.push_forward_m >= 0.0,
+        "must not shove head into front wall, got {narrow:?}"
+    );
+    assert!(
+        narrow.knee_tuck_01 >= 0.90,
+        "narrow niche must fold knees, got {narrow:?}"
+    );
+
+    // Wall directly ahead (0.30 m) with open space behind -> nudge slightly back without clipping.
+    let front_only = sector0_weapons::compute_prone_wall_adjustment(2.0, 0.30);
+    assert!(
+        front_only.push_forward_m <= -0.34,
+        "front wall must nudge player back, got {front_only:?}"
+    );
+    assert!(front_only.knee_tuck_01 < 1e-4);
+}

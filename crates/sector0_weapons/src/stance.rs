@@ -17,6 +17,9 @@ pub const SPRINT_DIVE_FORWARD_IMPULSE_MPS: f32 = 1.6;
 /// Rear body extension behind the prone torso center used to prevent legs clipping through walls.
 pub const PRONE_REAR_BODY_LEN_M: f32 = 0.95;
 
+/// Front head/arms clearance ahead of the prone torso center to prevent head clipping into front walls.
+pub const PRONE_FRONT_BODY_LEN_M: f32 = 0.65;
+
 /// Base crawling speed (`m/s`) in `Prone`.
 pub const PRONE_BASE_CRAWL_SPEED_MPS: f32 = 1.15;
 
@@ -293,6 +296,64 @@ impl StanceControllerState {
     pub fn compute_rear_wall_pushback_m(rear_clearance_m: f32) -> f32 {
         compute_rear_wall_pushback_m(rear_clearance_m)
     }
+}
+
+/// Result of evaluating both rear (`0.95 m`) and front (`0.65 m`) wall clearances while prone.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProneWallAdjustment {
+    /// Signed displacement along player facing (`+` = push forward, `-` = nudge back).
+    pub push_forward_m: f32,
+    /// `0..=1` ratio for folding 3P prone knees when pinched inside a narrow wall niche.
+    pub knee_tuck_01: f32,
+}
+
+/// Computes wall-safe horizontal prone adjustment and knee-tuck compression for front & rear walls.
+pub fn compute_prone_wall_adjustment(rear_clear_m: f32, front_clear_m: f32) -> ProneWallAdjustment {
+    let rear = if rear_clear_m.is_finite() {
+        rear_clear_m.max(0.0)
+    } else {
+        PRONE_REAR_BODY_LEN_M
+    };
+    let front = if front_clear_m.is_finite() {
+        front_clear_m.max(0.0)
+    } else {
+        PRONE_FRONT_BODY_LEN_M
+    };
+
+    let raw_rear_push = (PRONE_REAR_BODY_LEN_M - rear).max(0.0);
+    let raw_front_push = (PRONE_FRONT_BODY_LEN_M - front).max(0.0);
+    let front_slack = (front - PRONE_FRONT_BODY_LEN_M).max(0.0);
+    let rear_slack = (rear - PRONE_REAR_BODY_LEN_M).max(0.0);
+
+    let (push_forward_m, residual_rear_deficit) = if raw_rear_push > 0.0 && raw_front_push <= 0.0 {
+        let clamped_push = raw_rear_push.min(front_slack);
+        (clamped_push, (raw_rear_push - clamped_push).max(0.0))
+    } else if raw_front_push > 0.0 && raw_rear_push <= 0.0 {
+        let clamped_back = raw_front_push.min(rear_slack);
+        let residual_squeeze = (raw_front_push - clamped_back).max(0.0);
+        (-clamped_back, residual_squeeze)
+    } else if raw_rear_push > 0.0 && raw_front_push > 0.0 {
+        // Pinched between walls on both ends: stay centered and tuck knees cleanly.
+        (0.0, raw_rear_push)
+    } else {
+        (0.0, 0.0)
+    };
+
+    let knee_tuck_01 = (residual_rear_deficit / 0.45).clamp(0.0, 1.0);
+    ProneWallAdjustment {
+        push_forward_m,
+        knee_tuck_01,
+    }
+}
+
+/// Signed horizontal `[dx, dz]` prone wall-adjustment vector along player facing (`yaw_rad = 0` faces `-Z`).
+pub fn compute_prone_wall_push_xz(yaw_rad: f32, push_forward_m: f32) -> [f64; 2] {
+    if !yaw_rad.is_finite() || !push_forward_m.is_finite() || push_forward_m.abs() <= 1e-6 {
+        return [0.0, 0.0];
+    }
+    let push = f64::from(push_forward_m);
+    let (sin_y, cos_y) = f64::from(yaw_rad).sin_cos();
+    [-sin_y * push, -cos_y * push]
 }
 
 /// Forward pushback distance (`m`) required to keep `PRONE_REAR_BODY_LEN_M` (`0.95 m`) clear of a rear wall.

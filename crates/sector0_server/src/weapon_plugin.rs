@@ -40,9 +40,21 @@ use sector0_medical::armor_hook::{
     ArmorLoadout, ArmorSurfaceResult, BallisticHitInput, EvaluatedArmorHit, evaluate_armored_hit,
     resolve_armored_hit_detailed,
 };
-use sector0_medical::{BallisticWoundParams, DamageCause, LifeState};
+use sector0_medical::{
+    AnatomicalHit, BallisticWoundParams, BodyZone, DamageCause, LifeState, LimpMode,
+    apply_anatomical_damage,
+};
 use sector0_protocol::messages::{
-    ClientMessage, MagPackActionMsg, MagPackSessionSyncMsg, NpcPosture, PlayerStanceRequestMsg,
+    BODY_ACTION_DRAW, BODY_ACTION_DRAW_FIRST, BODY_ACTION_FIRE_MODE, BODY_ACTION_HOLSTER,
+    BODY_ACTION_INSPECT, BODY_ACTION_MAG_CHECK, BODY_ACTION_MELEE_BASH, BODY_ACTION_NONE,
+    BODY_ACTION_RELOAD_DRY, BODY_ACTION_RELOAD_TAC, BODY_ACTION_TAC_TOGGLE, BODY_FLAG_ADS,
+    BODY_FLAG_AIRBORNE, BODY_FLAG_CRAWLING, BODY_FLAG_CROUCHING, BODY_FLAG_LIMP_SHIFT,
+    BODY_FLAG_MOVING, BODY_FLAG_PRONE, BODY_FLAG_ROLL_PRONE, BODY_FLAG_ROLLING,
+    BODY_FLAG_SPRINTING, BODY_FLAG_TAC_SPRINTING, ClientMessage, MOVEMENT_EVENT_DRAW_START,
+    MOVEMENT_EVENT_HOLSTER_START, MOVEMENT_EVENT_INSPECT, MOVEMENT_EVENT_MELEE_BASH,
+    MOVEMENT_EVENT_ROLL, MOVEMENT_FLAG_ADS_HELD, MOVEMENT_FLAG_SPRINTING,
+    MOVEMENT_FLAG_TAC_SPRINTING, MagPackActionMsg, MagPackSessionSyncMsg, NpcPosture,
+    PlayerBodyAnimSyncMsg, PlayerCombatFlinchMsg, PlayerMovementEventMsg, PlayerStanceRequestMsg,
     PlayerStanceSyncMsg, PlayerWeaponVisualSyncMsg, ServerMessage, WeaponActionRequestMsg,
     WeaponAttachSwapRequestMsg, WeaponBulletBounceMsg, WeaponBulletImpactMsg, WeaponFireRequestMsg,
     WeaponHitFeedbackMsg, WeaponObstructionSyncMsg, WeaponShotBroadcastMsg, WeaponStateSyncMsg,
@@ -51,8 +63,9 @@ use sector0_weapons::{
     ActiveMagPackSession, AmmoDef, AttachSlotKind, BulletFlightState, FireReject, MAX_MAG_CAPACITY,
     MagazineStack, MaterialImpactOutcome, PackReject, PlayerStance, StanceControllerState,
     StanceTransitionOutcome, TacticalMode, VoxelMaterialClass, WeaponCatalog, WeaponInstanceState,
-    compute_rear_wall_pushback_xz, cool_barrel_heat, is_muzzle_shot_blocked,
-    resolve_anatomical_hit_for_stance, resolve_voxel_impact, to_medical_hit_input,
+    compute_prone_wall_adjustment, compute_prone_wall_push_xz, cool_barrel_heat,
+    is_muzzle_shot_blocked, resolve_anatomical_hit_for_stance, resolve_voxel_impact,
+    to_medical_hit_input,
 };
 
 use crate::add_dimension_scoped_plugin;
@@ -93,6 +106,16 @@ const SHOT_BROADCAST_RANGE_M: f64 = 450.0;
 const IMPACT_BROADCAST_RANGE_M: f64 = 96.0;
 const STANCE_BROADCAST_RANGE_M: f64 = 96.0;
 const VISUAL_BROADCAST_RANGE_M: f64 = 96.0;
+const DRAW_FIRE_LOCKOUT_S: f32 = 0.35;
+const DRAW_FIRST_FIRE_LOCKOUT_S: f32 = 0.55;
+const ROLL_DURATION_S: f32 = 0.55;
+const ROLL_COOLDOWN_S: f32 = 1.15;
+const TAC_SPRINT_MAX_DURATION_S: f32 = 4.0;
+const MELEE_BASH_COOLDOWN_S: f32 = 0.48;
+const MELEE_BASH_RANGE_M: f64 = 2.0;
+const MELEE_BASH_HALF_CONE_COS: f64 = 0.866_025_4; // cos(30 deg) -> 60 deg full cone
+const MELEE_BASH_DAMAGE_HP: f32 = 14.0; // Strictly below 15 HP BluntImpact fracture threshold
+const BODY_SYNC_HEARTBEAT_TICKS: u32 = 4; // 5 Hz at 20 TPS
 const BULLET_MAX_AGE_S: f32 = 4.5;
 const MAX_BULLET_SUBSTEPS_PER_TICK: usize = 4;
 const TANK_HEAVY_ARMOR_MIN_RHA_MM: f32 = 12.0;
@@ -239,6 +262,32 @@ pub struct PlayerWeaponRuntime {
     pub last_tactical_flags: u8,
     pub last_held_weapon_id: String,
     pub last_visual_broadcast_tick: u32,
+    pub drawn_nonces: HashSet<u64>,
+    pub draw_lockout_s: f32,
+    pub melee_cooldown_s: f32,
+    pub active_action_kind: u8,
+    pub active_action_elapsed_s: f32,
+    pub active_action_duration_s: f32,
+    pub fire_seq: u16,
+    pub last_body_sync_tick: u32,
+    pub last_body_sync_flags: u16,
+    pub last_body_sync_action: u8,
+}
+
+impl PlayerWeaponRuntime {
+    pub fn start_body_action(&mut self, action_kind: u8, duration_s: f32) {
+        self.active_action_kind = action_kind;
+        self.active_action_elapsed_s = 0.0;
+        self.active_action_duration_s = duration_s.max(0.05);
+    }
+
+    pub fn body_action_progress_q(&self) -> u8 {
+        if self.active_action_kind == BODY_ACTION_NONE || self.active_action_duration_s <= 0.0 {
+            return 0;
+        }
+        let frac = (self.active_action_elapsed_s / self.active_action_duration_s).clamp(0.0, 1.0);
+        (frac * 255.0).round() as u8
+    }
 }
 
 /// Per-player server-authoritative tactical posture (`Standing`, `Crouching`, `Prone`) state.
@@ -248,6 +297,35 @@ pub struct PlayerStanceServerState {
     pub prev_pos: Option<BevyDVec3>,
     pub last_broadcast_stance: PlayerStance,
     pub last_broadcast_crawling: bool,
+    pub movement_flags: u8,
+    pub rolling_elapsed_s: f32,
+    pub rolling_duration_s: f32,
+    pub roll_prone: bool,
+    pub roll_dir_x_q: i8,
+    pub roll_dir_z_q: i8,
+    pub roll_cooldown_s: f32,
+    pub tac_sprint_elapsed_s: f32,
+    pub last_horiz_speed_mps: f32,
+    pub last_vert_speed_mps: f32,
+}
+
+impl PlayerStanceServerState {
+    pub fn is_rolling(&self) -> bool {
+        self.rolling_duration_s > 0.0 && self.rolling_elapsed_s < self.rolling_duration_s
+    }
+
+    pub fn is_tac_sprinting(&self) -> bool {
+        (self.movement_flags & MOVEMENT_FLAG_TAC_SPRINTING) != 0
+            && self.tac_sprint_elapsed_s < TAC_SPRINT_MAX_DURATION_S
+    }
+
+    pub fn roll_progress_q(&self) -> u8 {
+        if !self.is_rolling() {
+            return 0;
+        }
+        let frac = (self.rolling_elapsed_s / self.rolling_duration_s).clamp(0.0, 1.0);
+        (frac * 255.0).round() as u8
+    }
 }
 
 /// Per-player wearable armor plates evaluated via `sector0_medical::armor_hook::resolve_armored_hit`.
@@ -809,9 +887,26 @@ pub fn measure_rear_wall_clearance_m(
     // Forward is (-sin_y, 0, -cos_y); rear leg direction is (+sin_y, 0, +cos_y).
     let rear_dir = DVec3::new(sin_y, 0.0, cos_y);
     let probe_origin = DVec3::new(foot_pos.x, foot_pos.y + 0.25, foot_pos.z);
-    let max_d = f64::from(sector0_weapons::PRONE_REAR_BODY_LEN_M);
+    let max_d = f64::from(sector0_weapons::PRONE_REAR_BODY_LEN_M) + 0.65;
     raycast_small_arms_voxels(query, probe_origin, rear_dir, max_d, true, None)
-        .map_or(sector0_weapons::PRONE_REAR_BODY_LEN_M, |h| h.dist as f32)
+        .map_or(max_d as f32, |h| h.dist as f32)
+}
+
+/// Measures horizontal clearance directly ahead of a prone player (`+forward_xz` up to `1.30 m`).
+pub fn measure_front_wall_clearance_m(
+    query: &dyn SmallArmsVoxelQuery,
+    foot_pos: DVec3,
+    s0_yaw_rad: f32,
+) -> f32 {
+    if !foot_pos.is_finite() || !s0_yaw_rad.is_finite() {
+        return sector0_weapons::PRONE_FRONT_BODY_LEN_M + 0.65;
+    }
+    let (sin_y, cos_y) = f64::from(s0_yaw_rad).sin_cos();
+    let fwd_dir = DVec3::new(-sin_y, 0.0, -cos_y);
+    let probe_origin = DVec3::new(foot_pos.x, foot_pos.y + 0.25, foot_pos.z);
+    let max_d = f64::from(sector0_weapons::PRONE_FRONT_BODY_LEN_M) + 0.65;
+    raycast_small_arms_voxels(query, probe_origin, fwd_dir, max_d, true, None)
+        .map_or(max_d as f32, |h| h.dist as f32)
 }
 
 /// Ray-segment intersection against a yaw-aligned horizontal prone player OBB
@@ -1396,7 +1491,62 @@ type WeaponPacketPlayerQuery<'w, 's> = Query<
     With<Player>,
 >;
 
-/// Handles client packets `0x30..0x35` (fire, actions, atomic attach swap, mag-pack, stance, obstruction).
+fn build_body_anim_sync_msg(
+    entity_id: u32,
+    med: &PlayerMedical,
+    runtime: &PlayerWeaponRuntime,
+    stance: &PlayerStanceServerState,
+) -> PlayerBodyAnimSyncMsg {
+    let mut flags: u16 = 0;
+    if (stance.movement_flags & MOVEMENT_FLAG_SPRINTING) != 0 {
+        flags |= BODY_FLAG_SPRINTING;
+    }
+    if stance.is_tac_sprinting() {
+        flags |= BODY_FLAG_TAC_SPRINTING;
+    }
+    match stance.controller.current {
+        PlayerStance::Crouching => flags |= BODY_FLAG_CROUCHING,
+        PlayerStance::Prone => flags |= BODY_FLAG_PRONE,
+        PlayerStance::Standing => {}
+    }
+    if stance.controller.crawling {
+        flags |= BODY_FLAG_CRAWLING;
+    }
+    if (stance.movement_flags & MOVEMENT_FLAG_ADS_HELD) != 0 || runtime.last_ads_01_q >= 96 {
+        flags |= BODY_FLAG_ADS;
+    }
+    if stance.is_rolling() {
+        flags |= BODY_FLAG_ROLLING;
+        if stance.roll_prone {
+            flags |= BODY_FLAG_ROLL_PRONE;
+        }
+    }
+    let limp_bits: u16 = match med.0.limp_mode {
+        LimpMode::None => 0,
+        LimpMode::SingleLeg { left_injured: true } => 1,
+        LimpMode::SingleLeg { left_injured: false } => 2,
+        LimpMode::BothLegs => 3,
+    };
+    flags |= (limp_bits & 0b11) << BODY_FLAG_LIMP_SHIFT;
+    if stance.last_horiz_speed_mps > 0.20 {
+        flags |= BODY_FLAG_MOVING;
+    }
+    if stance.last_vert_speed_mps.abs() > 0.65 {
+        flags |= BODY_FLAG_AIRBORNE;
+    }
+    PlayerBodyAnimSyncMsg {
+        entity_id,
+        locomotion_flags: flags,
+        action_kind: runtime.active_action_kind,
+        action_progress_q: runtime.body_action_progress_q(),
+        roll_dir_x_q: stance.roll_dir_x_q,
+        roll_dir_z_q: stance.roll_dir_z_q,
+        roll_progress_q: stance.roll_progress_q(),
+        fire_seq: runtime.fire_seq,
+    }
+}
+
+/// Handles client packets `0x30..0x36` (fire, actions, atomic attach swap, mag-pack, stance, obstruction, movement/body events).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn process_weapon_client_packets(
     dimension: Option<Single<Entity, With<Dimension>>>,
@@ -1407,9 +1557,11 @@ pub(crate) fn process_weapon_client_packets(
     mut clock: ResMut<WeaponSimClock>,
     mut inbound: MessageReader<Sector0ClientPacket>,
     mut players: WeaponPacketPlayerQuery<'_, '_>,
+    mut ragdoll_npcs: Query<(Entity, &mut RagdollNpc)>,
     inv: WeaponInventoryParams<'_, '_>,
     mut commands: Commands,
     mut packets: MessageWriter<OutboundPlayerPacket>,
+    mut med_damage: MessageWriter<PlayerMedicalDamageEvent>,
 ) {
     let catalog = registry.catalog();
     let view = dimension.as_deref().and_then(|dim| world.get(*dim));
@@ -1536,6 +1688,21 @@ pub(crate) fn process_weapon_client_packets(
                     &mut packets,
                 );
             }
+            ClientMessage::PlayerMovementEvent(req) => {
+                handle_player_movement_event(
+                    sender_entity,
+                    sender_session,
+                    sender_net_id,
+                    *req,
+                    catalog,
+                    &mut players,
+                    &mut ragdoll_npcs,
+                    &inv.custom_data,
+                    &peer_positions,
+                    &mut packets,
+                    &mut med_damage,
+                );
+            }
             _ => {}
         }
     }
@@ -1612,7 +1779,7 @@ fn handle_weapon_fire_request(
         return;
     }
 
-    if !stance.controller.can_fire() {
+    if !stance.controller.can_fire() || runtime.draw_lockout_s > 0.0 {
         send_sector0_to_player(
             packets,
             sender_session,
@@ -1722,6 +1889,7 @@ fn handle_weapon_fire_request(
     });
 
     let enclosure_q = compute_enclosure_q(voxel_query, safe_muzzle);
+    runtime.fire_seq = runtime.fire_seq.wrapping_add(1);
     let shot_msg = ServerMessage::WeaponShotBroadcast(WeaponShotBroadcastMsg {
         shooter_entity_id: sender_net_id,
         weapon_kind: weapon_kind_wire(&weapon.weapon_id),
@@ -1927,6 +2095,14 @@ fn handle_weapon_action_request(
                 remaining_s,
                 creative_infinite,
             });
+            runtime.start_body_action(
+                if dry {
+                    BODY_ACTION_RELOAD_DRY
+                } else {
+                    BODY_ACTION_RELOAD_TAC
+                },
+                remaining_s,
+            );
             send_sector0_to_player(
                 packets,
                 sender_session,
@@ -1939,6 +2115,14 @@ fn handle_weapon_action_request(
         }
         ACTION_RELOAD_CANCEL => {
             runtime.reload = None;
+            if matches!(
+                runtime.active_action_kind,
+                BODY_ACTION_RELOAD_TAC | BODY_ACTION_RELOAD_DRY
+            ) {
+                runtime.active_action_kind = BODY_ACTION_NONE;
+                runtime.active_action_elapsed_s = 0.0;
+                runtime.active_action_duration_s = 0.0;
+            }
             send_sector0_to_player(
                 packets,
                 sender_session,
@@ -1951,6 +2135,7 @@ fn handle_weapon_action_request(
         }
         ACTION_CYCLE_FIRE_MODE => {
             if weapon_def.fire_modes.len() > 1 {
+                runtime.start_body_action(BODY_ACTION_FIRE_MODE, 0.28);
                 let cur_idx = weapon_def
                     .fire_modes
                     .iter()
@@ -1990,6 +2175,7 @@ fn handle_weapon_action_request(
                 .map(|att| att.tactical_modes.clone())
                 .unwrap_or_default();
             if !modes.is_empty() {
+                runtime.start_body_action(BODY_ACTION_TAC_TOGGLE, 0.25);
                 weapon.tactical_mode = if req.action == ACTION_TOGGLE_TACTICAL {
                     if weapon.tactical_mode.is_active() {
                         TacticalMode::Off
@@ -2047,6 +2233,7 @@ fn handle_weapon_action_request(
             );
         }
         ACTION_MAG_CHECK => {
+            runtime.start_body_action(BODY_ACTION_MAG_CHECK, 1.35);
             send_sector0_to_player(
                 packets,
                 sender_session,
@@ -2961,7 +3148,9 @@ fn handle_player_stance_request(
             {
                 let s0_yaw = s0_yaw_from_mc_yaw_deg(tf.rotation.yaw());
                 let rear_clear = measure_rear_wall_clearance_m(q, foot_pos, s0_yaw);
-                let [dx, dz] = compute_rear_wall_pushback_xz(s0_yaw, rear_clear);
+                let front_clear = measure_front_wall_clearance_m(q, foot_pos, s0_yaw);
+                let adj = compute_prone_wall_adjustment(rear_clear, front_clear);
+                let [dx, dz] = compute_prone_wall_push_xz(s0_yaw, adj.push_forward_m);
                 if dx.abs() > 1e-4 || dz.abs() > 1e-4 {
                     let pushed = BevyDVec3::new(
                         tf.translation.x + dx,
@@ -3051,6 +3240,252 @@ fn handle_weapon_obstruction_sync(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
+fn handle_player_movement_event(
+    sender_entity: Entity,
+    sender_session: PlayerSession,
+    sender_net_id: u32,
+    req: PlayerMovementEventMsg,
+    catalog: &WeaponCatalog,
+    players: &mut WeaponPacketPlayerQuery<'_, '_>,
+    ragdoll_npcs: &mut Query<(Entity, &mut RagdollNpc)>,
+    custom_data: &Query<&CustomData>,
+    peer_positions: &[(PlayerSession, DVec3)],
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    med_damage: &mut MessageWriter<PlayerMedicalDamageEvent>,
+) {
+    let melee_context: Option<(DVec3, DVec3)> = {
+        let Ok((_, _, _, tf, _, med, posture, occ, slots, selected, mut runtime, mut stance)) =
+            players.get_mut(sender_entity)
+        else {
+            return;
+        };
+        if med.0.life_state != LifeState::Alive || posture.is_immobilized() || occ.is_some() {
+            return;
+        }
+        stance.movement_flags = req.movement_flags;
+        let actor_pos = DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z);
+        let held_weapon = slots.and_then(|s| {
+            let slot = selected.map_or(0, |sel| sel.0);
+            if usize::from(slot) < HOTBAR_SLOTS {
+                read_slot_weapon(s, u16::from(slot), custom_data, catalog)
+            } else {
+                None
+            }
+        });
+        let strong_painkiller =
+            med.0.meta.painkiller_strength >= 0.70 || med.0.meta.adrenaline_s > 0.0;
+        let mut should_broadcast = false;
+        let mut melee_ray: Option<(DVec3, DVec3)> = None;
+
+        match req.event_kind {
+            MOVEMENT_EVENT_ROLL => {
+                let legs_broken_unmedicated =
+                    med.0.limp_mode == LimpMode::BothLegs && !strong_painkiller;
+                if stance.roll_cooldown_s <= 0.0 && !legs_broken_unmedicated {
+                    stance.rolling_elapsed_s = 0.0;
+                    stance.rolling_duration_s = ROLL_DURATION_S;
+                    stance.roll_cooldown_s = ROLL_COOLDOWN_S;
+                    stance.roll_prone = stance.controller.current == PlayerStance::Prone;
+                    stance.roll_dir_x_q = req.roll_dir_x_q;
+                    stance.roll_dir_z_q = req.roll_dir_z_q;
+                    runtime.reload = None;
+                    should_broadcast = true;
+                }
+            }
+            MOVEMENT_EVENT_INSPECT => {
+                if held_weapon.is_some() && runtime.reload.is_none() {
+                    runtime.start_body_action(BODY_ACTION_INSPECT, 2.40);
+                    should_broadcast = true;
+                }
+            }
+            MOVEMENT_EVENT_MELEE_BASH => {
+                if held_weapon.is_some() && runtime.melee_cooldown_s <= 0.0 {
+                    runtime.melee_cooldown_s = MELEE_BASH_COOLDOWN_S;
+                    runtime.reload = None;
+                    runtime.start_body_action(BODY_ACTION_MELEE_BASH, MELEE_BASH_COOLDOWN_S);
+                    should_broadcast = true;
+                    let s0_yaw = s0_yaw_from_mc_yaw_deg(tf.rotation.yaw());
+                    let (sin_y, cos_y) = f64::from(s0_yaw).sin_cos();
+                    let fwd = DVec3::new(-sin_y, 0.0, -cos_y);
+                    melee_ray = Some((
+                        DVec3::new(
+                            actor_pos.x,
+                            actor_pos.y + f64::from(stance.controller.current_eye_height_m()) * 0.72,
+                            actor_pos.z,
+                        ),
+                        fwd,
+                    ));
+                }
+            }
+            MOVEMENT_EVENT_HOLSTER_START => {
+                runtime.reload = None;
+                runtime.start_body_action(BODY_ACTION_HOLSTER, 0.25);
+                should_broadcast = true;
+            }
+            MOVEMENT_EVENT_DRAW_START => {
+                if let Some((_, wn)) = held_weapon {
+                    let first_draw = wn != 0 && runtime.drawn_nonces.insert(wn);
+                    if first_draw {
+                        runtime.draw_lockout_s =
+                            runtime.draw_lockout_s.max(DRAW_FIRST_FIRE_LOCKOUT_S);
+                        runtime.start_body_action(BODY_ACTION_DRAW_FIRST, 0.65);
+                    } else {
+                        runtime.draw_lockout_s = runtime.draw_lockout_s.max(DRAW_FIRE_LOCKOUT_S);
+                        runtime.start_body_action(BODY_ACTION_DRAW, 0.35);
+                    }
+                    should_broadcast = true;
+                }
+            }
+            _ => {}
+        }
+
+        if should_broadcast {
+            let sync = build_body_anim_sync_msg(sender_net_id, med, &runtime, &stance);
+            runtime.last_body_sync_flags = sync.locomotion_flags;
+            runtime.last_body_sync_action = sync.action_kind;
+            broadcast_within_range(
+                packets,
+                actor_pos,
+                VISUAL_BROADCAST_RANGE_M,
+                peer_positions,
+                &ServerMessage::PlayerBodyAnimSync(sync),
+            );
+        }
+        melee_ray
+    };
+
+    // Resolve melee bash hit against nearest Player or RagdollNpc inside 60 deg / 2.0 m cone.
+    if let Some((origin, fwd)) = melee_context {
+        let mut best_player: Option<(Entity, PlayerSession, u32, DVec3, f64, bool)> = None;
+        for (ent, owner, _, tf, _, med, _, occ, _, _, _, _) in players.iter() {
+            if ent == sender_entity || occ.is_some() || med.0.life_state == LifeState::Dead {
+                continue;
+            }
+            let target_pos = DVec3::new(tf.translation.x, tf.translation.y + 1.1, tf.translation.z);
+            let delta = target_pos - origin;
+            let dist = delta.length();
+            if dist <= 1e-4 || dist > MELEE_BASH_RANGE_M {
+                continue;
+            }
+            let horiz = DVec3::new(delta.x, 0.0, delta.z);
+            let hlen = horiz.length();
+            if hlen > 1e-4 && (horiz / hlen).dot(fwd) < MELEE_BASH_HALF_CONE_COS {
+                continue;
+            }
+            if best_player.as_ref().is_none_or(|b| dist < b.4) {
+                let will_down = matches!(med.0.life_state, LifeState::Downed { .. })
+                    || med.0.zone(BodyZone::Thorax).hp <= MELEE_BASH_DAMAGE_HP;
+                best_player = Some((
+                    ent,
+                    owner.0,
+                    player_network_id(owner.0) as u32,
+                    delta / dist,
+                    dist,
+                    will_down,
+                ));
+            }
+        }
+
+        let mut best_npc: Option<(Entity, DVec3, f64)> = None;
+        for (npc_ent, npc) in ragdoll_npcs.iter() {
+            if npc.medical.life_state == LifeState::Dead {
+                continue;
+            }
+            let target_pos = DVec3::new(npc.pos.x, npc.pos.y + 1.0, npc.pos.z);
+            let delta = target_pos - origin;
+            let dist = delta.length();
+            if dist <= 1e-4 || dist > MELEE_BASH_RANGE_M {
+                continue;
+            }
+            let horiz = DVec3::new(delta.x, 0.0, delta.z);
+            let hlen = horiz.length();
+            if hlen > 1e-4 && (horiz / hlen).dot(fwd) < MELEE_BASH_HALF_CONE_COS {
+                continue;
+            }
+            if best_npc.as_ref().is_none_or(|b| dist < b.2) {
+                best_npc = Some((npc_ent, delta / dist, dist));
+            }
+        }
+
+        let hit_player_first = match (&best_player, &best_npc) {
+            (Some(p), Some(n)) => p.4 <= n.2,
+            (Some(_), None) => true,
+            _ => false,
+        };
+
+        if hit_player_first {
+            if let Some((victim_ent, victim_session, victim_net_id, dir, _, will_down)) = best_player
+            {
+                let imp = (dir.as_vec3() * 3.2 + Vec3::Y * 0.4).to_array();
+                med_damage.write(PlayerMedicalDamageEvent {
+                    player: victim_ent,
+                    hit: AnatomicalHit::default_for(BodyZone::Thorax),
+                    damage: MELEE_BASH_DAMAGE_HP,
+                    cause: DamageCause::BluntImpact,
+                    caliber_mm: 0.0,
+                    overpressure_kpa: 0.0,
+                    blast_dist_m: 100.0,
+                    impulse: imp,
+                    ballistic_wound: None,
+                });
+                send_sector0_to_player(
+                    packets,
+                    victim_session,
+                    &ServerMessage::PlayerCombatFlinch(PlayerCombatFlinchMsg {
+                        attacker_id: sender_net_id,
+                        dir: dir.as_vec3().to_array(),
+                        strength_01: 0.85,
+                        cancel_ads: true,
+                    }),
+                );
+                send_sector0_to_player(
+                    packets,
+                    sender_session,
+                    &ServerMessage::WeaponHitFeedback(WeaponHitFeedbackMsg {
+                        target_entity_id: victim_net_id,
+                        body_zone: BodyZone::Thorax.wire_index(),
+                        penetrated_armor: false,
+                        target_downed: will_down,
+                    }),
+                );
+            }
+        } else if let Some((npc_ent, dir, _)) = best_npc
+            && let Ok((_, mut npc)) = ragdoll_npcs.get_mut(npc_ent)
+        {
+            let outcome = apply_anatomical_damage(
+                &mut npc.medical,
+                AnatomicalHit::default_for(BodyZone::Thorax),
+                MELEE_BASH_DAMAGE_HP,
+                DamageCause::BluntImpact,
+                0.0,
+                0.0,
+                100.0,
+                0.5,
+            );
+            let horiz = Vec3::new(dir.x as f32, 0.0, dir.z as f32).normalize_or_zero();
+            let imp = horiz * 3.2 + Vec3::Y * 0.45;
+            npc.impulse = imp;
+            npc.vel = (npc.vel + imp).clamp_length_max(4.0);
+            if outcome.life_state != LifeState::Alive {
+                npc.lean_dir_rad = angle_of_xz(horiz);
+            }
+            npc.sync_posture_from_medical();
+            npc.bump_event();
+            send_sector0_to_player(
+                packets,
+                sender_session,
+                &ServerMessage::WeaponHitFeedback(WeaponHitFeedbackMsg {
+                    target_entity_id: npc.npc_id,
+                    body_zone: BodyZone::Thorax.wire_index(),
+                    penetrated_armor: false,
+                    target_downed: outcome.life_state != LifeState::Alive,
+                }),
+            );
+        }
+    }
+}
+
 type ProneMovementQuery<'w, 's> = Query<
     'w,
     's,
@@ -3094,11 +3529,17 @@ fn step_prone_movement_and_pushback(
             continue;
         }
 
-        let horiz_speed_mps = stance.prev_pos.map_or(0.0, |prev| {
+        let (horiz_speed_mps, vert_speed_mps) = stance.prev_pos.map_or((0.0, 0.0), |prev| {
             let dx = tf.translation.x - prev.x;
+            let dy = tf.translation.y - prev.y;
             let dz = tf.translation.z - prev.z;
-            ((dx * dx + dz * dz).sqrt() / f64::from(FIXED_TICK_DT_S)) as f32
+            (
+                ((dx * dx + dz * dz).sqrt() / f64::from(FIXED_TICK_DT_S)) as f32,
+                (dy / f64::from(FIXED_TICK_DT_S)) as f32,
+            )
         });
+        stance.last_horiz_speed_mps = horiz_speed_mps;
+        stance.last_vert_speed_mps = vert_speed_mps;
         stance.controller.step(FIXED_TICK_DT_S, horiz_speed_mps);
 
         if stance.controller.current == PlayerStance::Prone
@@ -3107,7 +3548,9 @@ fn step_prone_movement_and_pushback(
             let foot_pos = DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z);
             let s0_yaw = s0_yaw_from_mc_yaw_deg(tf.rotation.yaw());
             let rear_clear = measure_rear_wall_clearance_m(q, foot_pos, s0_yaw);
-            let [dx, dz] = compute_rear_wall_pushback_xz(s0_yaw, rear_clear);
+            let front_clear = measure_front_wall_clearance_m(q, foot_pos, s0_yaw);
+            let adj = compute_prone_wall_adjustment(rear_clear, front_clear);
+            let [dx, dz] = compute_prone_wall_push_xz(s0_yaw, adj.push_forward_m);
             if dx.abs() > 1e-3 || dz.abs() > 1e-3 {
                 let pushed = BevyDVec3::new(
                     tf.translation.x + dx,
@@ -3207,9 +3650,34 @@ pub(crate) fn tick_weapon_runtimes(
         let able =
             med.0.life_state == LifeState::Alive && !posture.is_immobilized() && occ.is_none();
 
-        // 1) Passive barrel heat cooling.
+        // 1) Passive barrel heat cooling & Block 2 draw/melee/action/roll timers.
         if runtime.heat_01 > 0.0 {
             runtime.heat_01 = cool_barrel_heat(runtime.heat_01, FIXED_TICK_DT_S, false, false);
+        }
+        runtime.draw_lockout_s = (runtime.draw_lockout_s - FIXED_TICK_DT_S).max(0.0);
+        runtime.melee_cooldown_s = (runtime.melee_cooldown_s - FIXED_TICK_DT_S).max(0.0);
+        if runtime.active_action_kind != BODY_ACTION_NONE {
+            runtime.active_action_elapsed_s += FIXED_TICK_DT_S;
+            if runtime.active_action_elapsed_s >= runtime.active_action_duration_s {
+                runtime.active_action_kind = BODY_ACTION_NONE;
+                runtime.active_action_elapsed_s = 0.0;
+                runtime.active_action_duration_s = 0.0;
+            }
+        }
+        stance.roll_cooldown_s = (stance.roll_cooldown_s - FIXED_TICK_DT_S).max(0.0);
+        if stance.is_rolling() {
+            stance.rolling_elapsed_s += FIXED_TICK_DT_S;
+            if stance.rolling_elapsed_s >= stance.rolling_duration_s {
+                stance.rolling_elapsed_s = 0.0;
+                stance.rolling_duration_s = 0.0;
+                stance.roll_prone = false;
+            }
+        }
+        if (stance.movement_flags & MOVEMENT_FLAG_TAC_SPRINTING) != 0 {
+            stance.tac_sprint_elapsed_s =
+                (stance.tac_sprint_elapsed_s + FIXED_TICK_DT_S).min(TAC_SPRINT_MAX_DURATION_S);
+        } else {
+            stance.tac_sprint_elapsed_s = (stance.tac_sprint_elapsed_s - FIXED_TICK_DT_S * 1.5).max(0.0);
         }
 
         // 2) Mag-pack anti-dupe watchdog: close immediately on death/downed/vehicle/slot tamper.
@@ -3400,6 +3868,16 @@ pub(crate) fn tick_weapon_runtimes(
                     runtime.heat_01 = 0.0;
                     runtime.last_shot_ms = 0;
                 }
+                let first_draw = wn != 0 && runtime.drawn_nonces.insert(wn);
+                if runtime.draw_lockout_s <= 0.0 {
+                    if first_draw {
+                        runtime.draw_lockout_s = DRAW_FIRST_FIRE_LOCKOUT_S;
+                        runtime.start_body_action(BODY_ACTION_DRAW_FIRST, 0.65);
+                    } else {
+                        runtime.draw_lockout_s = DRAW_FIRE_LOCKOUT_S;
+                        runtime.start_body_action(BODY_ACTION_DRAW, 0.35);
+                    }
+                }
                 send_sector0_to_player(
                     &mut packets,
                     owner.0,
@@ -3449,6 +3927,27 @@ pub(crate) fn tick_weapon_runtimes(
                 STANCE_BROADCAST_RANGE_M,
                 &peer_positions,
                 &sync,
+            );
+        }
+
+        // 6) Broadcast 0x39 PlayerBodyAnimSync on locomotion/action change or 5 Hz heartbeat while active.
+        let body_sync = build_body_anim_sync_msg(net_id, med, &runtime, &stance);
+        let active_motion = (body_sync.locomotion_flags & (BODY_FLAG_MOVING | BODY_FLAG_ROLLING | BODY_FLAG_CRAWLING | BODY_FLAG_AIRBORNE)) != 0
+            || body_sync.action_kind != BODY_ACTION_NONE;
+        let state_changed = body_sync.locomotion_flags != runtime.last_body_sync_flags
+            || body_sync.action_kind != runtime.last_body_sync_action;
+        let heartbeat_due = active_motion
+            && clock.tick.wrapping_sub(runtime.last_body_sync_tick) >= BODY_SYNC_HEARTBEAT_TICKS;
+        if state_changed || heartbeat_due {
+            runtime.last_body_sync_tick = clock.tick;
+            runtime.last_body_sync_flags = body_sync.locomotion_flags;
+            runtime.last_body_sync_action = body_sync.action_kind;
+            broadcast_within_range(
+                &mut packets,
+                actor_pos,
+                VISUAL_BROADCAST_RANGE_M,
+                &peer_positions,
+                &ServerMessage::PlayerBodyAnimSync(body_sync),
             );
         }
     }
@@ -5905,5 +6404,151 @@ mod tests {
             )),
             "creative reload must chamber 1 + keep 29 tracer rounds (30 total) without spare mags, got {done_msgs:?}"
         );
+    }
+
+    #[test]
+    fn melee_bash_deals_14hp_emits_flinch_without_fracture_and_draw_lockout_blocks_quickswap() {
+        let (mut app, attacker, attacker_session) = setup_inventory_test_app();
+        let victim_session = PlayerSession(11);
+        let victim = app
+            .world_mut()
+            .spawn((
+                Player,
+                Owner(victim_session),
+                Transform {
+                    translation: BevyDVec3::new(0.5, 0.0, -0.9), // 1.4 m directly ahead (-Z)
+                    rotation: Rotation::new(0.0, 0.0),
+                },
+                Slots::new(36),
+                Selected(0),
+                PlayerGameMode(GameMode::Survival),
+                PlayerMedical::default(),
+                PlayerPostureState::default(),
+                PlayerWeaponRuntime::default(),
+                PlayerStanceServerState::default(),
+                PlayerArmorLoadout::default(),
+                Pose::Standing,
+            ))
+            .id();
+
+        let catalog = app
+            .world()
+            .resource::<WeaponServerRegistry>()
+            .catalog()
+            .clone();
+        app.world_mut()
+            .run_system_once(
+                move |mut commands: Commands,
+                      players: Query<Option<&PlayerGameMode>>,
+                      table: Res<ItemTable>,
+                      eq_src: Res<EquipmentRequestSource>| {
+                    let gm = players.get(attacker).expect("attacker");
+                    let ak12 = WeaponInstanceState::from_catalog_default(
+                        &catalog,
+                        ITEM_ID_AK12_2023,
+                        Some(AMMO_ID_545_PP),
+                    )
+                    .expect("ak12");
+                    let stack = build_weapon_stack(&ak12, 9901, &table).unwrap();
+                    assert!(replace_slot_stack(
+                        attacker,
+                        0,
+                        Some((stack, 1)),
+                        gm,
+                        true,
+                        false,
+                        Some(eq_src.0),
+                        &mut commands
+                    ));
+                },
+            )
+            .unwrap();
+        app.update();
+
+        // First DrawStart on unseen nonce 9901 -> 0.55 s fire lockout & Action=DrawFirst (3)
+        app.world_mut()
+            .resource_mut::<Messages<Sector0ClientPacket>>()
+            .write(Sector0ClientPacket {
+                entity: attacker,
+                session: attacker_session,
+                message: ClientMessage::PlayerMovementEvent(PlayerMovementEventMsg {
+                    movement_flags: 0,
+                    event_kind: MOVEMENT_EVENT_DRAW_START,
+                    roll_dir_x_q: 0,
+                    roll_dir_z_q: 0,
+                }),
+            });
+        app.world_mut()
+            .run_system_cached(process_weapon_client_packets)
+            .unwrap();
+        let draw_msgs = decode_outbound_sector0(&mut app);
+        assert!(
+            draw_msgs.iter().any(|m| matches!(
+                m,
+                ServerMessage::PlayerBodyAnimSync(s) if s.action_kind == BODY_ACTION_DRAW_FIRST
+            )),
+            "first draw must broadcast BODY_ACTION_DRAW_FIRST, got {draw_msgs:?}"
+        );
+
+        // Immediate fire attempt during draw_first lockout must be rejected!
+        app.world_mut()
+            .resource_mut::<Messages<Sector0ClientPacket>>()
+            .write(Sector0ClientPacket {
+                entity: attacker,
+                session: attacker_session,
+                message: ClientMessage::WeaponFireRequest(WeaponFireRequestMsg {
+                    shot_seq: 1,
+                    muzzle_world: [0.5, 1.5, 0.2],
+                    aim_dir: [0.0, 0.0, -1.0],
+                    ads_active: false,
+                    mounted: false,
+                    obstruction_q: 0,
+                }),
+            });
+        app.world_mut()
+            .run_system_cached(process_weapon_client_packets)
+            .unwrap();
+        let fire_reject = decode_outbound_sector0(&mut app);
+        assert!(
+            fire_reject.iter().any(|m| matches!(
+                m,
+                ServerMessage::WeaponStateSync(s) if s.reject_reason == REJECT_DIVE_OR_CRAWL_LOCKOUT
+            )),
+            "firing during draw_first lockout must be rejected, got {fire_reject:?}"
+        );
+
+        // Melee bash hits victim 1.4 m ahead for exactly 14.0 HP BluntImpact (< 15 HP fracture) + 0x3B flinch
+        app.world_mut()
+            .resource_mut::<Messages<Sector0ClientPacket>>()
+            .write(Sector0ClientPacket {
+                entity: attacker,
+                session: attacker_session,
+                message: ClientMessage::PlayerMovementEvent(PlayerMovementEventMsg {
+                    movement_flags: 0,
+                    event_kind: MOVEMENT_EVENT_MELEE_BASH,
+                    roll_dir_x_q: 0,
+                    roll_dir_z_q: 0,
+                }),
+            });
+        app.world_mut()
+            .run_system_cached(process_weapon_client_packets)
+            .unwrap();
+        let bash_msgs = decode_outbound_sector0(&mut app);
+        assert!(
+            bash_msgs.iter().any(|m| matches!(
+                m,
+                ServerMessage::PlayerCombatFlinch(f) if f.cancel_ads && f.strength_01 > 0.5
+            )),
+            "melee bash must send 0x3B PlayerCombatFlinch to victim, got {bash_msgs:?}"
+        );
+        let dmg_events: Vec<PlayerMedicalDamageEvent> = app
+            .world_mut()
+            .resource_mut::<Messages<PlayerMedicalDamageEvent>>()
+            .drain()
+            .collect();
+        assert_eq!(dmg_events.len(), 1);
+        assert_eq!(dmg_events[0].player, victim);
+        assert!((dmg_events[0].damage - 14.0).abs() < 1e-4);
+        assert_eq!(dmg_events[0].cause, DamageCause::BluntImpact);
     }
 }

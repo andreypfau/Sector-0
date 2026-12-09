@@ -56,6 +56,9 @@ import com.sector0.client.protocol.Sector0Messages.PeerMedicalVisualSync;
 import com.sector0.client.protocol.Sector0Messages.PeerRadioVisual;
 import com.sector0.client.protocol.Sector0Messages.PeerUavVisualEntry;
 import com.sector0.client.protocol.Sector0Messages.PeerUavVisualSync;
+import com.sector0.client.protocol.Sector0Messages.PlayerBodyAnimSync;
+import com.sector0.client.protocol.Sector0Messages.PlayerCombatFlinch;
+import com.sector0.client.protocol.Sector0Messages.PlayerMovementEvent;
 import com.sector0.client.protocol.Sector0Messages.PlayerStanceRequest;
 import com.sector0.client.protocol.Sector0Messages.PlayerStanceSync;
 import com.sector0.client.protocol.Sector0Messages.PlayerWeaponVisualSync;
@@ -418,6 +421,13 @@ public final class Sector0Codec {
 				w.writeU8Checked("ads_01_q", m.ads01Q());
 				w.writeU8Checked("tactical_flags", m.tacticalFlags());
 			}
+			case PlayerMovementEvent m -> {
+				w.writeU8(0x36);
+				w.writeU8Checked("movement_flags", m.movementFlags());
+				w.writeU8(validateTagMax("event_kind", m.eventKind(), Sector0Messages.MAX_MOVEMENT_EVENT_KIND));
+				w.writeI8(m.rollDirXQ());
+				w.writeI8(m.rollDirZQ());
+			}
 		}
 		return w.finish();
 	}
@@ -622,6 +632,12 @@ public final class Sector0Codec {
 				r.readU8(),
 				r.readU8(),
 				r.readU8()
+			);
+			case 0x36 -> new PlayerMovementEvent(
+				r.readU8(),
+				validateTagMax("event_kind", r.readU8(), Sector0Messages.MAX_MOVEMENT_EVENT_KIND),
+				r.readI8(),
+				r.readI8()
 			);
 			default -> throw new Sector0ProtocolException("unknown message discriminant: " + disc);
 		};
@@ -1041,6 +1057,24 @@ public final class Sector0Codec {
 				w.writeBool(m.penetratedArmor());
 				w.writeBool(m.targetDowned());
 			}
+			case PlayerBodyAnimSync m -> {
+				w.writeU8(0x39);
+				w.writeU32(m.entityId());
+				w.writeU16Checked("locomotion_flags", m.locomotionFlags());
+				w.writeU8(validateTagMax("action_kind", m.actionKind(), Sector0Messages.MAX_BODY_ACTION_KIND));
+				w.writeU8Checked("action_progress_q", m.actionProgressQ());
+				w.writeI8(m.rollDirXQ());
+				w.writeI8(m.rollDirZQ());
+				w.writeU8Checked("roll_progress_q", m.rollProgressQ());
+				w.writeU16Checked("fire_seq", m.fireSeq());
+			}
+			case PlayerCombatFlinch m -> {
+				w.writeU8(0x3B);
+				w.writeU32(m.attackerId());
+				w.writeVec3f("dir", m.dir());
+				w.writeF32("strength_01", m.strength01());
+				w.writeBool(m.cancelAds());
+			}
 		}
 		return w.finish();
 	}
@@ -1352,6 +1386,22 @@ public final class Sector0Codec {
 				r.readU8(),
 				r.readBool("penetrated_armor"),
 				r.readBool("target_downed")
+			);
+			case 0x39 -> new PlayerBodyAnimSync(
+				r.readU32(),
+				r.readU16(),
+				validateTagMax("action_kind", r.readU8(), Sector0Messages.MAX_BODY_ACTION_KIND),
+				r.readU8(),
+				r.readI8(),
+				r.readI8(),
+				r.readU8(),
+				r.readU16()
+			);
+			case 0x3B -> new PlayerCombatFlinch(
+				r.readU32(),
+				r.readVec3f("dir"),
+				r.readF32("strength_01"),
+				r.readBool("cancel_ads")
 			);
 			default -> throw new Sector0ProtocolException("unknown message discriminant: " + disc);
 		};

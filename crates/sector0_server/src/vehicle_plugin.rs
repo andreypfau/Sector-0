@@ -3588,7 +3588,8 @@ pub(crate) fn process_vehicle_client_packets(
             | sector0_protocol::ClientMessage::WeaponAttachSwapRequest(_)
             | sector0_protocol::ClientMessage::MagPackAction(_)
             | sector0_protocol::ClientMessage::PlayerStanceRequest(_)
-            | sector0_protocol::ClientMessage::WeaponObstructionSync(_) => {}
+            | sector0_protocol::ClientMessage::WeaponObstructionSync(_)
+            | sector0_protocol::ClientMessage::PlayerMovementEvent(_) => {}
             sector0_protocol::ClientMessage::StrategicViewCenter(msg) => {
                 let Ok((_, _, _, _, _, med)) = players.get(pkt.entity) else {
                     continue;

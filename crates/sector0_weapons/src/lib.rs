@@ -37,8 +37,9 @@ pub use spec::{
 };
 pub use stance::{
     PRONE_BASE_CRAWL_SPEED_MPS, PRONE_CRAWL_STOP_READY_S, PRONE_DROP_DURATION_S,
-    PRONE_MIN_CRAWL_SPEED_MPS, PRONE_REAR_BODY_LEN_M, PRONE_RISE_DURATION_S, PlayerStance,
-    SPRINT_DIVE_FIRE_LOCKOUT_S, SPRINT_DIVE_FORWARD_IMPULSE_MPS, StanceControllerState,
-    StanceTransitionOutcome, compute_rear_wall_pushback_m, compute_rear_wall_pushback_xz,
-    resolve_anatomical_hit_for_stance,
+    PRONE_FRONT_BODY_LEN_M, PRONE_MIN_CRAWL_SPEED_MPS, PRONE_REAR_BODY_LEN_M,
+    PRONE_RISE_DURATION_S, PlayerStance, ProneWallAdjustment, SPRINT_DIVE_FIRE_LOCKOUT_S,
+    SPRINT_DIVE_FORWARD_IMPULSE_MPS, StanceControllerState, StanceTransitionOutcome,
+    compute_prone_wall_adjustment, compute_prone_wall_push_xz, compute_rear_wall_pushback_m,
+    compute_rear_wall_pushback_xz, resolve_anatomical_hit_for_stance,
 };

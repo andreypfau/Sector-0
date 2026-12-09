@@ -44,6 +44,9 @@ import com.sector0.client.protocol.Sector0Messages.MrsiRoundPlan;
 import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.OpticMode;
 import com.sector0.client.protocol.Sector0Messages.PeerRadioVisual;
+import com.sector0.client.protocol.Sector0Messages.PlayerBodyAnimSync;
+import com.sector0.client.protocol.Sector0Messages.PlayerCombatFlinch;
+import com.sector0.client.protocol.Sector0Messages.PlayerMovementEvent;
 import com.sector0.client.protocol.Sector0Messages.PlayerStanceRequest;
 import com.sector0.client.protocol.Sector0Messages.PlayerStanceSync;
 import com.sector0.client.protocol.Sector0Messages.PlayerWeaponVisualSync;
@@ -2058,7 +2061,7 @@ class Sector0CodecTest {
 	@Test
 	void rejectsMalformedFirearmsAndStanceFrames0x30To0x37() throws Exception {
 		// Unused discriminants beyond defined ranges remain rejected.
-		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(new byte[] {0x00, 0x02, 0x36}));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(new byte[] {0x00, 0x02, 0x37}));
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(new byte[] {0x00, 0x02, 0x38}));
 
 		// Non-finite floats on encode & mutated wire decode.
@@ -2131,6 +2134,47 @@ class Sector0CodecTest {
 		));
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(
 			new byte[] {0x00, 0x02, 0x30, 0x00, 49}
+		));
+	}
+
+	@Test
+	void block2BodyAnimMovementAndFlinchMessagesRoundtripAndValidate() throws Exception {
+		PlayerMovementEvent move = new PlayerMovementEvent(
+			Sector0Messages.MOVEMENT_FLAG_SPRINTING | Sector0Messages.MOVEMENT_FLAG_TAC_SPRINTING,
+			Sector0Messages.MOVEMENT_EVENT_ROLL,
+			(byte) -90,
+			(byte) 90
+		);
+		byte[] moveBytes = Sector0Codec.encodeClient(move);
+		assertEquals(0x36, moveBytes[2] & 0xFF);
+		assertEquals(move, Sector0Codec.decodeClient(moveBytes));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(
+			new PlayerMovementEvent(0, 9, (byte) 0, (byte) 0)
+		));
+
+		PlayerBodyAnimSync sync = new PlayerBodyAnimSync(
+			42,
+			Sector0Messages.BODY_FLAG_PRONE | Sector0Messages.BODY_FLAG_CRAWLING | Sector0Messages.BODY_FLAG_MOVING,
+			Sector0Messages.BODY_ACTION_MELEE_BASH,
+			128,
+			(byte) 0,
+			(byte) -127,
+			64,
+			17
+		);
+		byte[] syncBytes = Sector0Codec.encodeServer(sync);
+		assertEquals(0x39, syncBytes[2] & 0xFF);
+		assertEquals(sync, Sector0Codec.decodeServer(syncBytes));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new PlayerBodyAnimSync(42, 0, 22, 0, (byte) 0, (byte) 0, 0, 0)
+		));
+
+		PlayerCombatFlinch flinch = new PlayerCombatFlinch(7, new float[] {0.0f, 0.2f, -0.98f}, 0.85f, true);
+		byte[] flinchBytes = Sector0Codec.encodeServer(flinch);
+		assertEquals(0x3B, flinchBytes[2] & 0xFF);
+		assertEquals(flinch, Sector0Codec.decodeServer(flinchBytes));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new PlayerCombatFlinch(7, new float[] {Float.NaN, 0.0f, 1.0f}, 0.5f, false)
 		));
 	}
 }

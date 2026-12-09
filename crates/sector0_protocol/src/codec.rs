@@ -330,6 +330,17 @@ pub fn encode_client(msg: &ClientMessage) -> Result<Vec<u8>, ProtocolError> {
             w.write_u8(m.ads_01_q);
             w.write_u8(m.tactical_flags);
         }
+        ClientMessage::PlayerMovementEvent(m) => {
+            w.write_u8(0x36);
+            w.write_u8(m.movement_flags);
+            w.write_u8(validate_tag_max(
+                "event_kind",
+                m.event_kind,
+                MAX_MOVEMENT_EVENT_KIND,
+            )?);
+            w.write_i8(m.roll_dir_x_q);
+            w.write_i8(m.roll_dir_z_q);
+        }
     }
     w.finish()
 }
@@ -596,6 +607,12 @@ pub fn decode_client(bytes: &[u8]) -> Result<ClientMessage, ProtocolError> {
             obstruction_q: r.read_u8()?,
             ads_01_q: r.read_u8()?,
             tactical_flags: r.read_u8()?,
+        }),
+        0x36 => ClientMessage::PlayerMovementEvent(PlayerMovementEventMsg {
+            movement_flags: r.read_u8()?,
+            event_kind: validate_tag_max("event_kind", r.read_u8()?, MAX_MOVEMENT_EVENT_KIND)?,
+            roll_dir_x_q: r.read_i8()?,
+            roll_dir_z_q: r.read_i8()?,
         }),
         _ => return Err(ProtocolError::UnknownDiscriminant(disc)),
     };
@@ -1098,6 +1115,28 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
             w.write_bool(m.penetrated_armor);
             w.write_bool(m.target_downed);
         }
+        ServerMessage::PlayerBodyAnimSync(m) => {
+            w.write_u8(0x39);
+            w.write_u32(m.entity_id);
+            w.write_u16(m.locomotion_flags);
+            w.write_u8(validate_tag_max(
+                "action_kind",
+                m.action_kind,
+                MAX_BODY_ACTION_KIND,
+            )?);
+            w.write_u8(m.action_progress_q);
+            w.write_i8(m.roll_dir_x_q);
+            w.write_i8(m.roll_dir_z_q);
+            w.write_u8(m.roll_progress_q);
+            w.write_u16(m.fire_seq);
+        }
+        ServerMessage::PlayerCombatFlinch(m) => {
+            w.write_u8(0x3B);
+            w.write_u32(m.attacker_id);
+            w.write_vec3_f32("dir", m.dir)?;
+            w.write_f32("strength_01", m.strength_01)?;
+            w.write_bool(m.cancel_ads);
+        }
     }
     w.finish()
 }
@@ -1484,6 +1523,22 @@ pub fn decode_server(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
             body_zone: r.read_u8()?,
             penetrated_armor: r.read_bool("penetrated_armor")?,
             target_downed: r.read_bool("target_downed")?,
+        }),
+        0x39 => ServerMessage::PlayerBodyAnimSync(PlayerBodyAnimSyncMsg {
+            entity_id: r.read_u32()?,
+            locomotion_flags: r.read_u16()?,
+            action_kind: validate_tag_max("action_kind", r.read_u8()?, MAX_BODY_ACTION_KIND)?,
+            action_progress_q: r.read_u8()?,
+            roll_dir_x_q: r.read_i8()?,
+            roll_dir_z_q: r.read_i8()?,
+            roll_progress_q: r.read_u8()?,
+            fire_seq: r.read_u16()?,
+        }),
+        0x3B => ServerMessage::PlayerCombatFlinch(PlayerCombatFlinchMsg {
+            attacker_id: r.read_u32()?,
+            dir: r.read_vec3_f32("dir")?,
+            strength_01: r.read_f32("strength_01")?,
+            cancel_ads: r.read_bool("cancel_ads")?,
         }),
         _ => return Err(ProtocolError::UnknownDiscriminant(disc)),
     };
@@ -3318,5 +3373,70 @@ mod tests {
         });
         let place_bytes = encode_client(&place_cmd).expect("encode PlaceQuadGround");
         assert_eq!(decode_client(&place_bytes), Ok(place_cmd));
+    }
+
+    #[test]
+    fn player_body_anim_movement_and_flinch_roundtrip_and_validation() {
+        let mov = ClientMessage::PlayerMovementEvent(PlayerMovementEventMsg {
+            movement_flags: MOVEMENT_FLAG_SPRINTING | MOVEMENT_FLAG_TAC_SPRINTING,
+            event_kind: MOVEMENT_EVENT_ROLL,
+            roll_dir_x_q: -90,
+            roll_dir_z_q: 90,
+        });
+        let mov_bytes = encode_client(&mov).expect("encode 0x36 PlayerMovementEvent");
+        assert_eq!(mov_bytes[2], 0x36);
+        assert_eq!(decode_client(&mov_bytes), Ok(mov));
+
+        let bad_mov = ClientMessage::PlayerMovementEvent(PlayerMovementEventMsg {
+            movement_flags: 0,
+            event_kind: 9,
+            roll_dir_x_q: 0,
+            roll_dir_z_q: 0,
+        });
+        assert!(encode_client(&bad_mov).is_err());
+
+        let sync = ServerMessage::PlayerBodyAnimSync(PlayerBodyAnimSyncMsg {
+            entity_id: 42,
+            locomotion_flags: BODY_FLAG_PRONE | BODY_FLAG_CRAWLING | BODY_FLAG_MOVING,
+            action_kind: BODY_ACTION_MELEE_BASH,
+            action_progress_q: 128,
+            roll_dir_x_q: 0,
+            roll_dir_z_q: -127,
+            roll_progress_q: 64,
+            fire_seq: 17,
+        });
+        let sync_bytes = encode_server(&sync).expect("encode 0x39 PlayerBodyAnimSync");
+        assert_eq!(sync_bytes[2], 0x39);
+        assert_eq!(decode_server(&sync_bytes), Ok(sync));
+
+        let bad_sync = ServerMessage::PlayerBodyAnimSync(PlayerBodyAnimSyncMsg {
+            entity_id: 42,
+            locomotion_flags: 0,
+            action_kind: 22,
+            action_progress_q: 0,
+            roll_dir_x_q: 0,
+            roll_dir_z_q: 0,
+            roll_progress_q: 0,
+            fire_seq: 0,
+        });
+        assert!(encode_server(&bad_sync).is_err());
+
+        let flinch = ServerMessage::PlayerCombatFlinch(PlayerCombatFlinchMsg {
+            attacker_id: 7,
+            dir: [0.0, 0.2, -0.98],
+            strength_01: 0.85,
+            cancel_ads: true,
+        });
+        let flinch_bytes = encode_server(&flinch).expect("encode 0x3B PlayerCombatFlinch");
+        assert_eq!(flinch_bytes[2], 0x3B);
+        assert_eq!(decode_server(&flinch_bytes), Ok(flinch));
+
+        let nan_flinch = ServerMessage::PlayerCombatFlinch(PlayerCombatFlinchMsg {
+            attacker_id: 7,
+            dir: [f32::NAN, 0.0, 1.0],
+            strength_01: 0.5,
+            cancel_ads: false,
+        });
+        assert!(encode_server(&nan_flinch).is_err());
     }
 }
