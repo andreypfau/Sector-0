@@ -101,26 +101,25 @@ public abstract class AvatarRendererMixin {
 
 		String rawRightId = EquipmentAssetRegistry.resolveHeldItemId(state.rightHandItemStack).orElse(null);
 		String rawLeftId = EquipmentAssetRegistry.resolveHeldItemId(state.leftHandItemStack).orElse(null);
+		if (rawRightId == null && rawLeftId == null) {
+			if (peerUav != null && EquipmentWorldRenderer.isAnySector0VisualItemId(peerUav.heldItemId())) {
+				if (state.mainArm == HumanoidArm.RIGHT) {
+					rawRightId = peerUav.heldItemId();
+				} else {
+					rawLeftId = peerUav.heldItemId();
+				}
+			} else if (peer != null && peer.radioHeld()) {
+				if (state.mainArm == HumanoidArm.RIGHT) {
+					rawRightId = EquipmentAssetRegistry.ID_TACTICAL_RADIO;
+				} else {
+					rawLeftId = EquipmentAssetRegistry.ID_TACTICAL_RADIO;
+				}
+			}
+		}
 		String rightId = EquipmentAssetRegistry.isSector0ItemId(rawRightId) ? rawRightId : null;
 		String leftId = EquipmentAssetRegistry.isSector0ItemId(rawLeftId) ? rawLeftId : null;
 		boolean rightMed = MedicalAssetRegistry.isMedicalOrProvision(rawRightId);
 		boolean leftMed = MedicalAssetRegistry.isMedicalOrProvision(rawLeftId);
-
-		if (rightId == null && leftId == null) {
-			if (peerUav != null && EquipmentAssetRegistry.isSector0ItemId(peerUav.heldItemId())) {
-				if (state.mainArm == HumanoidArm.RIGHT) {
-					rightId = peerUav.heldItemId();
-				} else {
-					leftId = peerUav.heldItemId();
-				}
-			} else if (peer != null && peer.radioHeld()) {
-				if (state.mainArm == HumanoidArm.RIGHT) {
-					rightId = EquipmentAssetRegistry.ID_TACTICAL_RADIO;
-				} else {
-					leftId = EquipmentAssetRegistry.ID_TACTICAL_RADIO;
-				}
-			}
-		}
 
 		// Sector-0 firearms, magazines & ammo boxes: hide vanilla proxy item and apply tactical rifle grip pose.
 		PlayerWeaponVisualSync weaponVis = avatar.getId() == localPlayerId

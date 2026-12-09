@@ -1234,16 +1234,16 @@ public final class WeaponWorldRenderer {
 		float rotYaw, rotPitch, rotRoll;
 		if (isAmmoBox) {
 			displayScale = 2.15f;
-			baseX = sideSign * 0.24f;
-			baseY = -0.175f;
+			baseX = sideSign * 0.235f;
+			baseY = -0.140f;
 			baseZ = -0.46f;
 			rotYaw = sideSign * -34.0f;
 			rotPitch = 16.0f;
 			rotRoll = sideSign * -6.0f;
 		} else if (isMag) {
 			displayScale = bounds.maxExtent() > 7.6f ? 1.08f : 1.24f;
-			baseX = sideSign * 0.25f;
-			baseY = -0.165f;
+			baseX = sideSign * 0.245f;
+			baseY = -0.135f;
 			baseZ = -0.47f;
 			rotYaw = sideSign * -50.0f;
 			rotPitch = 10.0f;
@@ -1251,8 +1251,8 @@ public final class WeaponWorldRenderer {
 		} else {
 			float extentM = Math.max(0.05f, bounds.maxExtent() * invU);
 			displayScale = Math.clamp(0.155f / extentM, 1.15f, 2.25f);
-			baseX = sideSign * 0.24f;
-			baseY = -0.170f;
+			baseX = sideSign * 0.235f;
+			baseY = -0.140f;
 			baseZ = -0.46f;
 			rotYaw = sideSign * -40.0f;
 			rotPitch = 14.0f;
@@ -1284,13 +1284,13 @@ public final class WeaponWorldRenderer {
 				.rotateX((float) Math.toRadians(rotPitch))
 				.rotateZ((float) Math.toRadians(rotRoll));
 			Vector3f localContact = new Vector3f(
-				sideSign * Math.min(halfW * 0.55f, 0.045f),
-				-Math.min(halfH * 0.68f, 0.065f),
-				Math.min(halfD * 0.45f, 0.040f)
+				sideSign * Math.min(halfW * 0.42f, 0.030f),
+				-Math.min(halfH * 0.48f, 0.042f),
+				Math.min(halfD * 0.25f, 0.020f)
 			);
 			Vector3f camWrist = propCamMat.transformPosition(localContact)
-				.add(sideSign * armHalfW * 0.88f, -armHalfW * 0.86f, 0.030f);
-			Vector3f camShoulder = new Vector3f(sideSign * 0.56f, -0.68f - equipProgress * 0.22f, -0.14f);
+				.add(sideSign * armHalfW * 0.26f, -armHalfW * 0.16f, 0.006f);
+			Vector3f camShoulder = new Vector3f(sideSign * 0.56f, -0.66f - equipProgress * 0.22f, -0.14f);
 			FirstPersonArmRenderer.submitFirstPersonSingleTwoSegmentArm(
 				poseStack, collector, avatarState, skinTex, packedLight,
 				camShoulder, camWrist, sideSign * -16.0f, armScale, rightHand
@@ -1347,10 +1347,10 @@ public final class WeaponWorldRenderer {
 
 		poseStack.pushPose();
 		poseStack.mulPose(arm == HumanoidArm.RIGHT ? skel.rArmLM() : skel.lArmLM());
-		// Forearm local space: extends 0 -> -0.375 m along -Y; palm sits at (0, -0.33, -palmOut) facing -Z
-		poseStack.translate(-sideSign * 0.025f, -0.335f, -halfPalmOut);
-		poseStack.rotateDegrees(Axis.XP, isMag ? 18.0f : 76.0f);
-		poseStack.rotateDegrees(Axis.YP, sideSign * (isMag ? 16.0f : 12.0f));
+		// Forearm local space: extends 0 -> -0.375 m along -Y; negative XP maps model +Y onto forearm -Z (entity UP!)
+		poseStack.translate(-sideSign * 0.040f, -0.345f, -halfPalmOut);
+		poseStack.rotateDegrees(Axis.XP, isMag ? -80.0f : -78.0f);
+		poseStack.rotateDegrees(Axis.YP, sideSign * (isMag ? -16.0f : 12.0f));
 		poseStack.scale(scale, scale, scale);
 		submitGeoModelRaw(poseStack, collector, assets, rawBones, centeredMirror, packedLight, 0xFFFFFFFF, null, false);
 		poseStack.popPose();

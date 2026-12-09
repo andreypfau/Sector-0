@@ -384,11 +384,11 @@ public final class HeldItemPoseLibrary {
 				float sip = Math.max(0.0f, (float) Math.sin(t * 4.2f));
 				yield new ThirdPersonHeldOverlay(
 					false, prone ? 0.0f : (-4.0f * sip), 0.0f, 0.0f,
-					prone ? 0.0f : (-14.0f * sip), 0.0f, 0.0f,
-					BonePose.rot(prone ? -118.0f : (-74.0f - 18.0f * sip), -26.0f, -6.0f),
-					BonePose.flex(110.0f + 12.0f * sip),
-					BonePose.rot(prone ? -114.0f : -30.0f, 24.0f, 4.0f),
-					BonePose.flex(88.0f),
+					prone ? 0.0f : (-12.0f * sip), 0.0f, 0.0f,
+					BonePose.rot(prone ? -118.0f : (-52.0f - 10.0f * sip), -20.0f, -4.0f),
+					BonePose.flex(84.0f + 12.0f * sip),
+					BonePose.rot(prone ? -114.0f : -28.0f, 22.0f, 4.0f),
+					BonePose.flex(84.0f),
 					false
 				);
 			}
@@ -416,12 +416,12 @@ public final class HeldItemPoseLibrary {
 						false
 					);
 				}
-				// Drinks & ration bar: smooth raise to mouth with slight head tilt back on sip/bite
+				// Drinks & ration bar: smooth raise right in front of mouth (Z = -0.38..-0.48 m, zero head clipping!)
 				yield new ThirdPersonHeldOverlay(
-					false, prone ? 0.0f : (-5.0f * cyc), 0.0f, 0.0f,
-					prone ? -4.0f : (-16.0f * cyc), 0.0f, 0.0f,
-					BonePose.rot(prone ? -120.0f : (-72.0f - 22.0f * cyc), -26.0f, -6.0f),
-					BonePose.flex(108.0f + 16.0f * cyc),
+					false, prone ? 0.0f : (-4.0f * cyc), 0.0f, 0.0f,
+					prone ? -4.0f : (-14.0f * cyc), 0.0f, 0.0f,
+					BonePose.rot(prone ? -120.0f : (-54.0f - 10.0f * cyc), -20.0f, -4.0f),
+					BonePose.flex(84.0f + 14.0f * cyc),
 					BonePose.rot(prone ? -114.0f : -22.0f, 18.0f, 4.0f),
 					BonePose.flex(72.0f),
 					false

@@ -45,6 +45,8 @@ final class HeldItemPosesAndGripsTest {
 		));
 
 		for (String id : nonFirearms) {
+			assertTrue(EquipmentWorldRenderer.isAnySector0VisualItemId(id),
+				"Remote visual resolver must recognize non-firearm item " + id);
 			HoldStyle style = HeldItemPoseLibrary.classifyHoldStyle(id);
 			assertNotEquals(HoldStyle.NONE, style, "Missing HoldStyle for item " + id);
 			HeldItemPoseLibrary.Context ctx = new HeldItemPoseLibrary.Context(
@@ -215,5 +217,50 @@ final class HeldItemPosesAndGripsTest {
 			77, 0, Sector0Messages.MAX_BODY_ACTION_KIND + 1, 0, (byte) 0, (byte) 0, 0, 0
 		);
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(outOfRange));
+	}
+
+	@Test
+	void thirdPersonDrinkAndPillsWristsStayInFrontOfFaceAndUprightForearmMapsUp() {
+		assertFalse(EquipmentWorldRenderer.isAnySector0VisualItemId("ak12_2023"));
+		assertFalse(EquipmentWorldRenderer.isAnySector0VisualItemId("m4a1_block2"));
+
+		Pose11 idleBase = ArticulatedPlayerPose.solve(new PoseInput(
+			0, 0, 0, 0, 1.0f,
+			false, true, false, false, false, false, false, false, false,
+			false, false, false, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+		));
+
+		// Check drinking & pills poses across full cycle: right wrist must stay IN FRONT of head front face (z < -0.32 m)
+		for (int kind : new int[] {MedicalClientState.ANIM_SELF_EAT_DRINK, MedicalClientState.ANIM_SELF_PILLS}) {
+			String item = kind == MedicalClientState.ANIM_SELF_EAT_DRINK
+				? MedicalAssetRegistry.ID_WATER_BOTTLE
+				: MedicalAssetRegistry.ID_ANALGIN_BLISTER;
+			for (float t = 0.0f; t <= 1.8f; t += 0.25f) {
+				ThirdPersonHeldOverlay ov = HeldItemPoseLibrary.solve(new HeldItemPoseLibrary.Context(
+					item, null, true, 0, 0.0f, kind, item,
+					false, false, false, false, 0, 0, 0, 0, t, false, false, false
+				));
+				assertNotNull(ov);
+				Pose11 pose = HeldItemPoseLibrary.applyOverlay(idleBase, ov);
+				var skel = ArticulatedPlayerRenderer.computeSkeletonMatrices(pose, false);
+				Vector3f rWrist = skel.rightWristPos();
+				assertTrue(rWrist.z < -0.32f,
+					"Wrist must stay cleanly in front of face (z < -0.32 m) for kind=" + kind + " at t=" + t + ", got z=" + rWrist.z);
+			}
+		}
+
+		// Verify bent-elbow 3P forearm with negative Axis.XP (-76 deg) maps model +Y UPWARD (+Y in entity space)!
+		ThirdPersonHeldOverlay radioIdle = HeldItemPoseLibrary.solve(new HeldItemPoseLibrary.Context(
+			EquipmentAssetRegistry.ID_TACTICAL_RADIO, null, true, 0, 0.0f, 0, "",
+			false, false, false, false, 0, 0, 0, 0, 0.5f, false, false, false
+		));
+		assertNotNull(radioIdle);
+		var radioSkel = ArticulatedPlayerRenderer.computeSkeletonMatrices(
+			HeldItemPoseLibrary.applyOverlay(idleBase, radioIdle), false
+		);
+		Matrix4f modelMat = new Matrix4f(radioSkel.rArmLM()).rotateX((float) Math.toRadians(-76.0f));
+		Vector3f antennaUpEntity = modelMat.transformDirection(new Vector3f(0.0f, 1.0f, 0.0f)).normalize();
+		assertTrue(antennaUpEntity.y > 0.85f,
+			"Radio antenna (+Y) must point strictly UPWARD (+Y_entity > 0.85), got y=" + antennaUpEntity.y);
 	}
 }

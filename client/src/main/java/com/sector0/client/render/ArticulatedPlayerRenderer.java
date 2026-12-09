@@ -294,8 +294,9 @@ public final class ArticulatedPlayerRenderer {
 			state.headEquipment, state.chestEquipment, state.legsEquipment, state.feetEquipment,
 			fullMask, false, packedLight, hurtTint
 		);
+		String gearHeldHint = resolvePeerHeldVisualId(state, worldState);
 		GearWorldRenderer.submitArticulatedPlayerGear(
-			poseStack, collector, skel, state.id, false, input.prone(), input.rolling(), packedLight, hurtTint
+			poseStack, collector, skel, state.id, false, input.prone(), input.rolling(), packedLight, hurtTint, gearHeldHint
 		);
 		if (input.holdingFirearm() && !gearHandsBusy) {
 			ArticulatedHandAnchors anchors = buildHandAnchors(skel, input);
@@ -334,6 +335,19 @@ public final class ArticulatedPlayerRenderer {
 		}
 	}
 
+	private static String resolvePeerHeldVisualId(AvatarRenderState state, ClientWorldState worldState) {
+		String rightId = EquipmentAssetRegistry.resolveHeldItemId(state.rightHandItemStack).orElse(null);
+		if (rightId != null && !rightId.isEmpty()) {
+			return rightId;
+		}
+		String leftId = EquipmentAssetRegistry.resolveHeldItemId(state.leftHandItemStack).orElse(null);
+		if (leftId != null && !leftId.isEmpty()) {
+			return leftId;
+		}
+		PeerUavVisualEntry peerUav = worldState != null ? worldState.peerUavVisual(state.id).orElse(null) : null;
+		return peerUav != null && peerUav.heldItemId() != null ? peerUav.heldItemId() : "";
+	}
+
 	private static HeldItemPoseLibrary.Context buildHeldItemPoseContext(
 		AvatarRenderState state,
 		PoseInput input,
@@ -347,7 +361,7 @@ public final class ArticulatedPlayerRenderer {
 		PeerUavVisualEntry peerUav = worldState != null ? worldState.peerUavVisual(state.id).orElse(null) : null;
 		PeerRadioVisual peerRadio = radioState != null ? radioState.peerVisual(state.id).orElse(null) : null;
 		if (rightId == null && leftId == null) {
-			if (peerUav != null && EquipmentAssetRegistry.isSector0ItemId(peerUav.heldItemId())) {
+			if (peerUav != null && EquipmentWorldRenderer.isAnySector0VisualItemId(peerUav.heldItemId())) {
 				if (state.mainArm == HumanoidArm.RIGHT) {
 					rightId = peerUav.heldItemId();
 				} else {

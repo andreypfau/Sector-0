@@ -68,6 +68,23 @@ public final class GearWorldRenderer {
 		int packedLight,
 		int tintArgb
 	) {
+		submitArticulatedPlayerGear(
+			poseStack, collector, skel, entityId, firstPersonLocalBody, prone, rolling, packedLight, tintArgb, ""
+		);
+	}
+
+	public static void submitArticulatedPlayerGear(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		ArticulatedSkeleton11 skel,
+		int entityId,
+		boolean firstPersonLocalBody,
+		boolean prone,
+		boolean rolling,
+		int packedLight,
+		int tintArgb,
+		String heldHintId
+	) {
 		if (skel == null || poseStack == null || collector == null) {
 			return;
 		}
@@ -81,14 +98,18 @@ public final class GearWorldRenderer {
 		EntityGearAnim anim = gearState.stateFor(entityId);
 		int act = sync.activeActionKind();
 		float t = anim.smoothActionT;
+		String effectiveHint = (heldHintId != null && !heldHintId.isEmpty())
+			? heldHintId
+			: gearState.pendingLocalItemHint();
 
 		// 1) Volumetric Helmet + NVG Binocular Mount (welded to headM; hidden in 1P local body view)
 		if (!firstPersonLocalBody) {
 			String helmetId = resolveActiveModelId(
-				sync.helmetId(), anim.prevHelmetId, gearState.pendingLocalItemHint(),
+				sync.helmetId(), anim.prevHelmetId, effectiveHint,
 				act == Sector0Messages.GEAR_ACTION_EQUIP_HELMET,
 				act == Sector0Messages.GEAR_ACTION_UNEQUIP_HELMET,
-				GearAssetRegistry::isHelmet
+				GearAssetRegistry::isHelmet,
+				EquipmentAssetRegistry.ID_HELMET_6B47
 			);
 			if (!helmetId.isEmpty()) {
 				GearAssets helmet = assetsReg.tryGet(helmetId).orElse(null);
@@ -129,10 +150,11 @@ public final class GearWorldRenderer {
 				|| act == Sector0Messages.GEAR_ACTION_REMOVE_BACK_PLATE
 		);
 		String vestId = resolveActiveModelId(
-			sync.vestId(), anim.prevVestId, gearState.pendingLocalItemHint(),
+			sync.vestId(), anim.prevVestId, effectiveHint,
 			act == Sector0Messages.GEAR_ACTION_EQUIP_VEST,
 			act == Sector0Messages.GEAR_ACTION_UNEQUIP_VEST,
-			GearAssetRegistry::isVest
+			GearAssetRegistry::isVest,
+			EquipmentAssetRegistry.ID_VEST_6B45
 		);
 		boolean hasVest = !vestId.isEmpty();
 		if (hasVest && !suppressLocalBodyVest) {
@@ -175,12 +197,12 @@ public final class GearWorldRenderer {
 
 				// Render actual 3D insertable front & back ballistic plates seated in vest plate pockets
 				submitInsertedVestPlate(
-					poseStack, collector, assetsReg, sync.frontPlateId(), gearState.pendingLocalItemHint(),
+					poseStack, collector, assetsReg, sync.frontPlateId(), effectiveHint,
 					false, act, t, packedLight, tintArgb
 				);
 				if (!firstPersonLocalBody) {
 					submitInsertedVestPlate(
-						poseStack, collector, assetsReg, sync.backPlateId(), gearState.pendingLocalItemHint(),
+						poseStack, collector, assetsReg, sync.backPlateId(), effectiveHint,
 						true, act, t, packedLight, tintArgb
 					);
 				}
@@ -191,10 +213,11 @@ public final class GearWorldRenderer {
 		// 3) Volumetric Backpack with +0.085 m Vest Clearance, Spring Bounce, Prone Lift & Pull-Off-Back Arc
 		if (!firstPersonLocalBody) {
 			String bpId = resolveActiveModelId(
-				sync.backpackId(), anim.prevBackpackId, gearState.pendingLocalItemHint(),
+				sync.backpackId(), anim.prevBackpackId, effectiveHint,
 				act == Sector0Messages.GEAR_ACTION_EQUIP_BACKPACK,
 				act == Sector0Messages.GEAR_ACTION_UNEQUIP_BACKPACK,
-				GearAssetRegistry::isBackpack
+				GearAssetRegistry::isBackpack,
+				EquipmentAssetRegistry.ID_BACKPACK_TACTICAL_MED
 			);
 			if (!bpId.isEmpty()) {
 				GearAssets bp = assetsReg.tryGet(bpId).orElse(null);
@@ -279,8 +302,10 @@ public final class GearWorldRenderer {
 			plateId = pendingHint;
 		}
 		if (plateId == null || plateId.isEmpty()) {
-			if (isSwapping && !removing && GearAssetRegistry.isPlate(pendingHint)) {
-				plateId = pendingHint;
+			if (isSwapping && !removing) {
+				plateId = GearAssetRegistry.isPlate(pendingHint)
+					? pendingHint
+					: EquipmentAssetRegistry.ID_PLATE_CERAMIC_4;
 			} else {
 				return;
 			}
@@ -440,35 +465,35 @@ public final class GearWorldRenderer {
 		float bob = (float) Math.sin(System.currentTimeMillis() * 0.0022) * 0.010f;
 		poseStack.pushPose();
 		float tx = 0.0f;
-		float ty = -0.22f + bob;
+		float ty = -0.16f + bob;
 		float tz = -0.66f;
 		float scale = 0.56f;
 		float pitch = 14.0f;
 		float yaw = 166.0f;
 		if (GearAssetRegistry.isPlate(heldId)) {
-			ty = -0.18f + bob;
+			ty = -0.14f + bob;
 			tz = -0.58f;
 			scale = 0.72f;
 			pitch = 10.0f;
 			yaw = 170.0f;
 		} else if (GearAssetRegistry.isHelmet(heldId)) {
-			ty = -0.20f + bob;
+			ty = -0.14f + bob;
 			tz = -0.62f;
 			scale = 0.62f;
 			pitch = 12.0f;
 			yaw = 158.0f;
 		} else if (GearAssetRegistry.isBackpack(heldId)) {
-			ty = -0.24f + bob;
+			ty = -0.17f + bob;
 			tz = -0.72f;
 			scale = 0.52f;
 			pitch = 16.0f;
 			yaw = 14.0f;
 		}
 
-		// Anchor BOTH 2-segment hands strictly OUTSIDE the model's half-width so forearms cradle edges without piercing!
-		float exteriorGripX = Math.clamp(bounds.halfSpanX() * scale + 0.056f, 0.145f, 0.285f);
-		float gripY = ty - bounds.halfSpanY() * scale * 0.22f - 0.025f;
-		float gripZ = tz + bounds.halfSpanZ() * scale * 0.35f + 0.045f;
+		// Anchor BOTH 2-segment hands hugging the exterior left/right rims cleanly above the HUD with ZERO air gap or piercing!
+		float exteriorGripX = Math.clamp(bounds.halfSpanX() * scale + 0.014f, 0.115f, 0.235f);
+		float gripY = ty - bounds.halfSpanY() * scale * 0.14f;
+		float gripZ = tz + bounds.halfSpanZ() * scale * 0.12f;
 		FirstPersonArmRenderer.submitFirstPersonTwoSegmentArms(
 			poseStack, collector, avatar, skinTex, packedLight,
 			new Vector3f(0.42f, -0.48f, -0.04f), new Vector3f(exteriorGripX, gripY, gripZ),
@@ -813,11 +838,26 @@ public final class GearWorldRenderer {
 		boolean isUnequipping,
 		java.util.function.Predicate<String> kindCheck
 	) {
+		return resolveActiveModelId(currentId, prevId, pendingHint, isEquipping, isUnequipping, kindCheck, "");
+	}
+
+	private static String resolveActiveModelId(
+		String currentId,
+		String prevId,
+		String pendingHint,
+		boolean isEquipping,
+		boolean isUnequipping,
+		java.util.function.Predicate<String> kindCheck,
+		String equipFallbackId
+	) {
 		if (isEquipping && pendingHint != null && kindCheck.test(pendingHint)) {
 			return pendingHint;
 		}
 		if (currentId != null && !currentId.isEmpty() && kindCheck.test(currentId)) {
 			return currentId;
+		}
+		if (isEquipping && equipFallbackId != null && kindCheck.test(equipFallbackId)) {
+			return equipFallbackId;
 		}
 		if (isUnequipping && prevId != null && kindCheck.test(prevId)) {
 			return prevId;

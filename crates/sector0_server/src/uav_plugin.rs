@@ -73,7 +73,7 @@ use crate::equipment_items::{
     ITEM_ID_FPV_GOGGLES, ITEM_ID_FPV_QUAD_10, ITEM_ID_HEDP_DROP_MUN, ITEM_ID_LANCET_3,
     ITEM_ID_LANCET_3_CATAPULT, ITEM_ID_MAVIC_3T, ITEM_ID_MAVIC_RC, ITEM_ID_RQ20_PUMA,
     ITEM_ID_SHAHED_136, ITEM_ID_SHAHED_LAUNCHER_RAIL, ITEM_ID_UAV_BATTERY, ITEM_ID_VOG_17_DROP,
-    OFFHAND_SLOT, canonical_equipment_id, consume_equipment_item_with_overlay,
+    OFFHAND_SLOT, SECTOR0_ITEM_TAG_KEY, canonical_equipment_id, consume_equipment_item_with_overlay,
     equipment_max_stack_size, place_equipment_in_slot_with_count, player_count_item_with_overlay,
     player_has_goggles_worn, stack_equipment_id_from_custom_data,
 };
@@ -2384,36 +2384,31 @@ impl TickSlotState {
     }
 }
 
-fn held_item_with_overlay(
+fn held_any_sector0_visual_id(
     slots: Option<&Slots>,
     selected: Option<&Selected>,
     custom_data: &Query<&CustomData>,
-    stack_rem: &TickStackRem,
-) -> Option<(u16, &'static str)> {
-    let slots = slots?;
-    let slot = selected.map_or(0, |s| s.0);
-    if slot < 9 {
-        let s_idx = u16::from(slot);
-        if let Some(stack) = slots.get(usize::from(s_idx))
-            && stack_rem.get(&stack).copied() != Some(0)
-            && let Some(id) = custom_data
-                .get(stack)
-                .ok()
-                .and_then(stack_equipment_id_from_custom_data)
-        {
-            return Some((s_idx, id));
+) -> String {
+    let Some(slots) = slots else {
+        return String::new();
+    };
+    let read_id = |slot_idx: usize| -> Option<String> {
+        let stack = slots.get(slot_idx)?;
+        let cd = custom_data.get(stack).ok()?;
+        let id = cd.0.get_string(SECTOR0_ITEM_TAG_KEY)?;
+        if !id.is_empty() && id.len() <= 64 {
+            Some(id.to_owned())
+        } else {
+            None
         }
+    };
+    let slot = usize::from(selected.map_or(0, |s| s.0));
+    if slot < 9
+        && let Some(id) = read_id(slot)
+    {
+        return id;
     }
-    slots
-        .get(OFFHAND_SLOT)
-        .filter(|stack| stack_rem.get(stack).copied() != Some(0))
-        .and_then(|stack| {
-            custom_data
-                .get(stack)
-                .ok()
-                .and_then(stack_equipment_id_from_custom_data)
-                .map(|id| (OFFHAND_SLOT as u16, id))
-        })
+    read_id(OFFHAND_SLOT).unwrap_or_default()
 }
 
 fn send_existing_uavs_and_launchers_to_joined_players(
@@ -7215,7 +7210,6 @@ fn uav_post_tick_sync(
         }
     }
 
-    let empty_rem = TickStackRem::new();
     let immediate_peer_sync = any_detached
         || registry
             .active_uavs
@@ -7231,8 +7225,7 @@ fn uav_post_tick_sync(
             let goggles_down = live_uav.is_some_and(|u| u.spec_id == ITEM_ID_FPV_QUAD_10);
             let goggles_worn =
                 slots.is_some_and(|s| player_has_goggles_worn(s, custom_data)) || goggles_down;
-            let held_item_id = held_item_with_overlay(slots, selected, custom_data, &empty_rem)
-                .map_or_else(String::new, |(_, id)| id.to_owned());
+            let held_item_id = held_any_sector0_visual_id(slots, selected, custom_data);
             let (slx, sly, srx, sry) = live_uav.and_then(|u| u.last_fpv_input.as_ref()).map_or(
                 (0.0, 0.0, 0.0, 0.0),
                 |(_, f)| {

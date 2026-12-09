@@ -1540,24 +1540,24 @@ public final class EquipmentWorldRenderer {
 				-16.0f, 16.0f, 0.46f
 			);
 			case EquipmentAssetRegistry.ID_FPV_CONTROLLER -> new FirstPersonItemFraming(
-				0.0f, -0.22f, -0.66f, -24.0f, 180.0f, 0.0f, 0.52f, 0.5f, true,
+				0.0f, -0.145f, -0.64f, -22.0f, 180.0f, 0.0f, 0.52f, 0.5f, true,
 				new Vector3f(0.320f, 0.175f, 0.030f), new Vector3f(-0.320f, 0.175f, 0.030f),
-				-12.0f, 12.0f, 0.45f
+				-12.0f, 12.0f, 0.48f
 			);
 			case EquipmentAssetRegistry.ID_MAVIC_RC -> new FirstPersonItemFraming(
-				0.0f, -0.22f, -0.66f, -24.0f, 180.0f, 0.0f, 0.50f, 0.5f, true,
+				0.0f, -0.145f, -0.64f, -22.0f, 180.0f, 0.0f, 0.50f, 0.5f, true,
 				new Vector3f(0.335f, 0.180f, 0.025f), new Vector3f(-0.335f, 0.180f, 0.025f),
-				-12.0f, 12.0f, 0.45f
+				-12.0f, 12.0f, 0.48f
 			);
 			case EquipmentAssetRegistry.ID_UAV_TABLET -> new FirstPersonItemFraming(
-				0.0f, -0.21f, -0.68f, -22.0f, 180.0f, 0.0f, 0.46f, 0.5f, true,
+				0.0f, -0.14f, -0.66f, -20.0f, 180.0f, 0.0f, 0.46f, 0.5f, true,
 				new Vector3f(0.365f, 0.245f, 0.018f), new Vector3f(-0.365f, 0.245f, 0.018f),
-				-10.0f, 10.0f, 0.44f
+				-10.0f, 10.0f, 0.48f
 			);
 			case EquipmentAssetRegistry.ID_EW_JAMMER_DOME -> new FirstPersonItemFraming(
-				0.0f, -0.21f, -0.72f, 16.0f, 180.0f, 0.0f, 0.50f, 1.0f, true,
+				0.0f, -0.15f, -0.70f, 16.0f, 180.0f, 0.0f, 0.50f, 1.0f, true,
 				new Vector3f(0.275f, 0.130f, 0.010f), new Vector3f(-0.275f, 0.130f, 0.010f),
-				-14.0f, 14.0f, 0.46f
+				-14.0f, 14.0f, 0.48f
 			);
 			// Single-hand drone parts & equipment (right-hand canonical pose; mirrored for left hand via sideSign).
 			case EquipmentAssetRegistry.ID_PG7VL_WARHEAD -> new FirstPersonItemFraming(
@@ -1589,8 +1589,8 @@ public final class EquipmentWorldRenderer {
 				null, new Vector3f(-0.265f, 0.165f, 0.015f), 0.0f, 14.0f, 0.46f
 			);
 			case EquipmentAssetRegistry.ID_TACTICAL_RADIO -> new FirstPersonItemFraming(
-				0.28f, -0.21f, -0.58f, 6.0f, 160.0f, -6.0f, 0.46f, 0.35f, false,
-				null, new Vector3f(-0.095f, 0.155f, 0.032f), 0.0f, 16.0f, 0.48f
+				0.27f, -0.165f, -0.56f, 6.0f, 160.0f, -6.0f, 0.46f, 0.35f, false,
+				null, new Vector3f(-0.088f, 0.145f, 0.024f), 0.0f, 16.0f, 0.48f
 			);
 			default -> {
 				boolean is2h = EquipmentAssetRegistry.isTwoHandedItemId(itemId);
@@ -1716,10 +1716,22 @@ public final class EquipmentWorldRenderer {
 		float armHalfWidth = 0.125f * framing.armScale();
 		if (framing.twoHanded()) {
 			float handSign = rightHand ? 1.0f : -1.0f;
-			return contact.add(handSign * armHalfWidth * 0.88f, -armHalfWidth * 1.18f, 0.032f);
+			return contact.add(handSign * armHalfWidth * 0.64f, -armHalfWidth * 1.02f, 0.018f);
 		}
 		float handSign = sideSign < 0.0f ? -1.0f : 1.0f;
-		return contact.add(handSign * armHalfWidth * 0.96f, -armHalfWidth * 0.92f, 0.036f);
+		return contact.add(handSign * armHalfWidth * 0.68f, -armHalfWidth * 0.68f, 0.022f);
+	}
+
+	/**
+	 * Extends a 2-segment forearm wrist joint forward by the blocky hand's knuckle reach (~4.5 cm)
+	 * along the forearm approach axis so the flat wrist end-cap hugs exterior item rims with zero air gap.
+	 */
+	private static Vector3f extendFistTipTowardGrip(Vector3f shoulder, Vector3f wrist, float reachM) {
+		Vector3f dir = new Vector3f(wrist).sub(shoulder);
+		if (dir.lengthSquared() < 1e-6f) {
+			return new Vector3f(wrist);
+		}
+		return new Vector3f(wrist).fma(reachM, dir.normalize());
 	}
 
 	/**
@@ -1822,8 +1834,12 @@ public final class EquipmentWorldRenderer {
 		// Drive both 2-segment bent-elbow arms cradling the model strictly outside bounds (zero wing/frame/screen piercing).
 		Vector3f leftShoulder = new Vector3f(-0.56f, -0.66f - equipProgress * 0.28f, -0.16f);
 		Vector3f rightShoulder = new Vector3f(0.56f, -0.66f - equipProgress * 0.28f, -0.16f);
-		Vector3f leftFist = computeFirstPersonArmFistPos(framing, bounds, itemMat, false, 1.0f);
-		Vector3f rightFist = computeFirstPersonArmFistPos(framing, bounds, itemMat, true, 1.0f);
+		Vector3f leftFist = extendFistTipTowardGrip(
+			leftShoulder, computeFirstPersonArmFistPos(framing, bounds, itemMat, false, 1.0f), 0.048f
+		);
+		Vector3f rightFist = extendFistTipTowardGrip(
+			rightShoulder, computeFirstPersonArmFistPos(framing, bounds, itemMat, true, 1.0f), 0.048f
+		);
 		if (switchClickLeft) {
 			float tap = (float) Math.sin(equipActU * Math.PI);
 			Vector3f topSwitch = itemMat.transformPosition(new Vector3f(0.0f, bounds.maxY() + 0.02f, bounds.centerZ()));
@@ -1955,7 +1971,9 @@ public final class EquipmentWorldRenderer {
 		);
 
 		Vector3f shoulder = new Vector3f(sideSign * 0.62f, -0.74f - equipProgress * 0.25f, -0.24f);
-		Vector3f fist = computeFirstPersonArmFistPos(framing, bounds, itemMat, arm == HumanoidArm.RIGHT, sideSign);
+		Vector3f fist = extendFistTipTowardGrip(
+			shoulder, computeFirstPersonArmFistPos(framing, bounds, itemMat, arm == HumanoidArm.RIGHT, sideSign), 0.044f
+		);
 		submitFirstPersonArmBetween(
 			poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
 			shoulder, fist, sideSign * framing.rightTwistDeg(), framing.armScale(), arm == HumanoidArm.RIGHT
@@ -2575,7 +2593,9 @@ public final class EquipmentWorldRenderer {
 		);
 
 		Vector3f shoulder = new Vector3f(sideSign * 0.56f, -0.66f - equipProgress * 0.22f, -0.14f);
-		Vector3f fist = computeFirstPersonArmFistPos(framing, bounds, itemMat, arm == HumanoidArm.RIGHT, sideSign);
+		Vector3f fist = extendFistTipTowardGrip(
+			shoulder, computeFirstPersonArmFistPos(framing, bounds, itemMat, arm == HumanoidArm.RIGHT, sideSign), 0.044f
+		);
 		submitFirstPersonArmBetween(
 			poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
 			shoulder, fist, sideSign * framing.rightTwistDeg(), framing.armScale(), arm == HumanoidArm.RIGHT
@@ -2767,6 +2787,19 @@ public final class EquipmentWorldRenderer {
 	}
 
 	/**
+	 * True for any non-firearm Sector-0 held item that renders with a 3D model in 3rd-person
+	 * (equipment, UAVs, grenades, Block 5 gear, medical/provisions, magazines, ammo boxes, and attachments).
+	 */
+	public static boolean isAnySector0VisualItemId(String id) {
+		if (id == null || id.isEmpty()) {
+			return false;
+		}
+		return EquipmentAssetRegistry.isSector0ItemId(id)
+			|| MedicalAssetRegistry.isMedicalOrProvision(id)
+			|| (WeaponAssetRegistry.isFirearmRelatedItem(id) && !WeaponAssetRegistry.isWeaponId(id));
+	}
+
+	/**
 	 * Renders head-mounted FPV goggles and ALL non-firearm held Sector-0 items directly on the
 	 * 11-bone {@link ArticulatedSkeleton11} ({@code headM}, {@code rArmLM}/{@code lArmLM} wrist sockets,
 	 * and two-hand wrist-midpoint cradles) so every item moves 100% locked to the bending elbows &amp; forearms
@@ -2813,7 +2846,7 @@ public final class EquipmentWorldRenderer {
 		PeerRadioVisual peerRadio = radioState != null ? radioState.peerVisual(state.id).orElse(null) : null;
 
 		if (rawRightId == null && rawLeftId == null) {
-			if (peerUav != null && EquipmentAssetRegistry.isSector0ItemId(peerUav.heldItemId())) {
+			if (peerUav != null && isAnySector0VisualItemId(peerUav.heldItemId())) {
 				if (state.mainArm == HumanoidArm.RIGHT) {
 					rawRightId = peerUav.heldItemId();
 				} else {
@@ -2884,25 +2917,23 @@ public final class EquipmentWorldRenderer {
 			return;
 		}
 
-		// 3) Active 3P magazine packing: show magazine in left articulated wrist & matching ammo box in right wrist!
+		// 3) Active 3P magazine packing: always show magazine in left articulated wrist & ammo box in right wrist!
 		if (bodyActionKind == Sector0Messages.BODY_ACTION_MAG_PACK) {
 			String primary = rawRightId != null ? rawRightId : rawLeftId;
-			if (WeaponAssetRegistry.isMagazineId(primary) || WeaponAssetRegistry.isAmmoBoxId(primary)) {
-				boolean is556 = primary.contains("556") || primary.contains("pmag") || primary.contains("surefire");
-				String magId = WeaponAssetRegistry.isMagazineId(primary)
-					? primary
-					: (is556 ? "mag_pmag_30" : "mag_ak12_30");
-				String boxId = WeaponAssetRegistry.isAmmoBoxId(primary)
-					? primary
-					: (is556 ? WeaponAssetRegistry.ID_AMMO_BOX_556 : WeaponAssetRegistry.ID_AMMO_BOX_545);
-				WeaponWorldRenderer.submitThirdPersonStandalonePropArticulated(
-					skel, poseStack, collector, packedLight, HumanoidArm.LEFT, magId
-				);
-				WeaponWorldRenderer.submitThirdPersonStandalonePropArticulated(
-					skel, poseStack, collector, packedLight, HumanoidArm.RIGHT, boxId
-				);
-				return;
-			}
+			boolean is556 = primary != null && (primary.contains("556") || primary.contains("pmag") || primary.contains("surefire"));
+			String magId = (primary != null && WeaponAssetRegistry.isMagazineId(primary))
+				? primary
+				: (is556 ? "mag_pmag_30" : "mag_ak12_30");
+			String boxId = (primary != null && WeaponAssetRegistry.isAmmoBoxId(primary))
+				? primary
+				: (is556 ? WeaponAssetRegistry.ID_AMMO_BOX_556 : WeaponAssetRegistry.ID_AMMO_BOX_545);
+			WeaponWorldRenderer.submitThirdPersonStandalonePropArticulated(
+				skel, poseStack, collector, packedLight, HumanoidArm.LEFT, magId
+			);
+			WeaponWorldRenderer.submitThirdPersonStandalonePropArticulated(
+				skel, poseStack, collector, packedLight, HumanoidArm.RIGHT, boxId
+			);
+			return;
 		}
 
 		// 4) One-handed items welded directly onto skel.rArmLM() and/or skel.lArmLM() wrist sockets!
@@ -3217,10 +3248,11 @@ public final class EquipmentWorldRenderer {
 			float scale = 0.72f;
 			poseStack.pushPose();
 			poseStack.mulPose(foreM);
-			// Forearm extends 0 -> -0.375 m along -Y; palm sits at (0, -0.335, -0.055), radio stands upright along forearm cross-axis!
-			poseStack.translate(-sideSign * 0.025f, -0.335f, -0.055f);
-			poseStack.rotateDegrees(Axis.XP, 76.0f);
-			poseStack.rotateDegrees(Axis.YP, sideSign * -18.0f);
+			// Forearm extends 0 -> -0.375 m along -Y; when bent forward, forearm -Z points entity UP (+Y),
+			// so Axis.XP -76 deg maps model +Y (antenna!) cleanly UPWARD instead of upside-down!
+			poseStack.translate(-sideSign * 0.042f, -0.345f, -0.052f);
+			poseStack.rotateDegrees(Axis.XP, -76.0f);
+			poseStack.rotateDegrees(Axis.YP, sideSign * 18.0f);
 			poseStack.scale(scale, scale, scale);
 			poseStack.translate(-b.centerX(), -b.centerY(), -b.centerZ());
 			submitEquipmentModel(poseStack, collector, assets, boneMats, packedLight, 0xFFFFFFFF, "led_status", ledArgb, null, 0);
@@ -3233,8 +3265,8 @@ public final class EquipmentWorldRenderer {
 			float scale = 0.85f;
 			poseStack.pushPose();
 			poseStack.mulPose(foreM);
-			poseStack.translate(-sideSign * 0.02f, -0.34f, -0.06f);
-			poseStack.rotateDegrees(Axis.XP, 82.0f);
+			poseStack.translate(-sideSign * 0.038f, -0.345f, -0.055f);
+			poseStack.rotateDegrees(Axis.XP, -82.0f);
 			poseStack.scale(scale, scale, scale);
 			poseStack.translate(-b.centerX(), -b.centerY(), -b.centerZ());
 			submitBatteryPackMesh(poseStack, collector, packedLight);
@@ -3252,8 +3284,8 @@ public final class EquipmentWorldRenderer {
 			float scale = 0.48f;
 			poseStack.pushPose();
 			poseStack.mulPose(foreM);
-			poseStack.translate(-sideSign * 0.02f, -0.34f, -0.075f);
-			poseStack.rotateDegrees(Axis.XP, 72.0f);
+			poseStack.translate(-sideSign * 0.038f, -0.345f, -0.068f);
+			poseStack.rotateDegrees(Axis.XP, -72.0f);
 			poseStack.scale(scale, scale, scale);
 			poseStack.translate(-b.centerX(), -b.centerY(), -b.centerZ());
 			submitEquipmentModel(poseStack, collector, assets, boneMats, packedLight, 0xFFFFFFFF, null, 0, null, 0);
@@ -3274,8 +3306,8 @@ public final class EquipmentWorldRenderer {
 			Map<String, Matrix4f> boneMats = resolveEquipmentBones(ord.geo(), ord.meta().unitsPerMeter(), motions);
 			Set<String> hidden = computeHiddenGrenadeHandBones(gPose.spoonPopped());
 			float scale = 0.34f;
-			poseStack.translate(-sideSign * 0.015f, -0.335f, -0.055f);
-			poseStack.rotateDegrees(Axis.XP, 78.0f);
+			poseStack.translate(-sideSign * 0.035f, -0.345f, -0.052f);
+			poseStack.rotateDegrees(Axis.XP, -78.0f);
 			poseStack.scale(scale, scale, scale);
 			poseStack.translate(-b.centerX(), -b.centerY(), -b.centerZ());
 			submitGeoEquipmentModel(
@@ -3287,8 +3319,8 @@ public final class EquipmentWorldRenderer {
 			float scale = (EquipmentAssetRegistry.ID_VOG_17_DROP.equals(itemId) || EquipmentAssetRegistry.ID_HEDP_DROP_MUN.equals(itemId))
 				? 0.36f
 				: 0.56f;
-			poseStack.translate(-sideSign * 0.02f, -0.34f, -0.06f);
-			poseStack.rotateDegrees(Axis.XP, 78.0f);
+			poseStack.translate(-sideSign * 0.038f, -0.345f, -0.055f);
+			poseStack.rotateDegrees(Axis.XP, -78.0f);
 			poseStack.scale(scale, scale, scale);
 			poseStack.translate(-b.centerX(), -b.centerY(), -b.centerZ());
 			submitGeoEquipmentModel(
@@ -3341,20 +3373,21 @@ public final class EquipmentWorldRenderer {
 
 		poseStack.pushPose();
 		poseStack.mulPose(foreM);
-		poseStack.translate(-sideSign * 0.02f, -0.335f, -palmOut);
+		poseStack.translate(-sideSign * 0.042f, -0.345f, -palmOut);
 		boolean flatCard = MedicalAssetRegistry.isBlisterItem(itemId)
 			|| MedicalAssetRegistry.ID_FIELD_PLASTER.equals(itemId)
 			|| MedicalAssetRegistry.ID_RATION_BAR.equals(itemId);
 		boolean syringe = MedicalAssetRegistry.isSyringeItem(itemId);
 		if (syringe) {
-			poseStack.rotateDegrees(Axis.XP, 10.0f);
+			poseStack.rotateDegrees(Axis.XP, -12.0f);
 			poseStack.rotateDegrees(Axis.YP, sideSign * -22.0f);
 		} else if (flatCard) {
-			poseStack.rotateDegrees(Axis.XP, 44.0f);
-			poseStack.rotateDegrees(Axis.YP, sideSign * 16.0f);
+			poseStack.rotateDegrees(Axis.XP, -46.0f);
+			poseStack.rotateDegrees(Axis.YP, sideSign * -16.0f);
 		} else {
-			poseStack.rotateDegrees(Axis.XP, 82.0f);
-			poseStack.rotateDegrees(Axis.YP, sideSign * -12.0f);
+			// Negative XP maps bottle/can/bandage +Y onto forearm -Z (entity UP when idle, tilted smoothly toward lips when drinking!)
+			poseStack.rotateDegrees(Axis.XP, -78.0f);
+			poseStack.rotateDegrees(Axis.YP, sideSign * 12.0f);
 		}
 		poseStack.scale(scale, scale, scale);
 		poseStack.translate(-b.centerX(), -b.centerY(), -b.centerZ());
@@ -3620,71 +3653,71 @@ public final class EquipmentWorldRenderer {
 			);
 		}
 		return switch (itemId) {
-			// Two-handed medical kits & MRE ration held squarely in lower-center view with both exterior side grips
+			// Two-handed medical kits & MRE ration held cleanly above survival HUD bars with firm exterior side grips
 			case MedicalAssetRegistry.ID_IFAK_MEDKIT -> new FirstPersonItemFraming(
-				0.02f, -0.24f, -0.60f, -8.0f, 172.0f, 0.0f, 0.64f, 0.40f, true,
-				new Vector3f(b.maxX(), b.centerY() - b.halfSpanY() * 0.15f, b.centerZ() + 0.02f),
-				new Vector3f(b.minX(), b.centerY() - b.halfSpanY() * 0.15f, b.centerZ() + 0.02f),
-				-14.0f, 14.0f, 0.48f
-			);
-			case MedicalAssetRegistry.ID_CMS_KIT -> new FirstPersonItemFraming(
-				0.02f, -0.23f, -0.58f, -24.0f, 174.0f, 0.0f, 0.66f, 0.40f, true,
-				new Vector3f(b.maxX(), b.centerY(), b.centerZ() + 0.02f),
-				new Vector3f(b.minX(), b.centerY(), b.centerZ() + 0.02f),
-				-14.0f, 14.0f, 0.48f
-			);
-			case MedicalAssetRegistry.ID_ALU_SPLINT -> new FirstPersonItemFraming(
-				0.02f, -0.24f, -0.60f, -12.0f, 108.0f, 0.0f, 0.62f, 0.40f, true,
-				new Vector3f(b.centerX(), b.centerY(), b.minZ() + b.spanZ() * 0.22f),
-				new Vector3f(b.centerX(), b.centerY(), b.maxZ() - b.spanZ() * 0.22f),
-				-14.0f, 14.0f, 0.46f
-			);
-			case MedicalAssetRegistry.ID_MRE_RATION -> new FirstPersonItemFraming(
-				0.02f, -0.24f, -0.60f, -8.0f, 172.0f, 0.0f, 0.66f, 0.40f, true,
+				0.02f, -0.155f, -0.58f, -8.0f, 172.0f, 0.0f, 0.64f, 0.40f, true,
 				new Vector3f(b.maxX(), b.centerY() - b.halfSpanY() * 0.12f, b.centerZ() + 0.015f),
 				new Vector3f(b.minX(), b.centerY() - b.halfSpanY() * 0.12f, b.centerZ() + 0.015f),
+				-14.0f, 14.0f, 0.50f
+			);
+			case MedicalAssetRegistry.ID_CMS_KIT -> new FirstPersonItemFraming(
+				0.02f, -0.15f, -0.56f, -22.0f, 174.0f, 0.0f, 0.66f, 0.40f, true,
+				new Vector3f(b.maxX(), b.centerY(), b.centerZ() + 0.015f),
+				new Vector3f(b.minX(), b.centerY(), b.centerZ() + 0.015f),
+				-14.0f, 14.0f, 0.50f
+			);
+			case MedicalAssetRegistry.ID_ALU_SPLINT -> new FirstPersonItemFraming(
+				0.02f, -0.16f, -0.58f, -12.0f, 108.0f, 0.0f, 0.62f, 0.40f, true,
+				new Vector3f(b.centerX(), b.centerY(), b.minZ() + b.spanZ() * 0.22f),
+				new Vector3f(b.centerX(), b.centerY(), b.maxZ() - b.spanZ() * 0.22f),
 				-14.0f, 14.0f, 0.48f
 			);
-			// Compact 1-handed medical items & provisions (exterior lower-right palm anchor strictly outside model AABB!)
+			case MedicalAssetRegistry.ID_MRE_RATION -> new FirstPersonItemFraming(
+				0.02f, -0.155f, -0.58f, -8.0f, 172.0f, 0.0f, 0.66f, 0.40f, true,
+				new Vector3f(b.maxX(), b.centerY() - b.halfSpanY() * 0.10f, b.centerZ() + 0.012f),
+				new Vector3f(b.minX(), b.centerY() - b.halfSpanY() * 0.10f, b.centerZ() + 0.012f),
+				-14.0f, 14.0f, 0.50f
+			);
+			// Compact 1-handed medical items & provisions (exterior lower-right palm anchor firmly hugging rim above HUD!)
 			case MedicalAssetRegistry.ID_FIELD_PLASTER -> new FirstPersonItemFraming(
-				0.26f, -0.21f, -0.52f, -36.0f, 162.0f, -8.0f, 0.96f, 0.35f, false,
-				null, new Vector3f(b.minX(), b.centerY(), b.centerZ() + b.halfSpanZ() * 0.45f), 0.0f, 16.0f, 0.48f
+				0.26f, -0.165f, -0.52f, -34.0f, 162.0f, -8.0f, 0.96f, 0.35f, false,
+				null, new Vector3f(b.minX(), b.centerY(), b.centerZ() + b.halfSpanZ() * 0.35f), 0.0f, 16.0f, 0.50f
 			);
 			case MedicalAssetRegistry.ID_ASEPTIC_BANDAGE -> new FirstPersonItemFraming(
-				0.26f, -0.22f, -0.55f, -10.0f, 160.0f, -8.0f, 0.86f, 0.35f, false,
-				null, new Vector3f(b.minX(), b.centerY() - b.halfSpanY() * 0.25f, b.centerZ() + 0.02f), 0.0f, 16.0f, 0.48f
+				0.26f, -0.17f, -0.54f, -10.0f, 160.0f, -8.0f, 0.86f, 0.35f, false,
+				null, new Vector3f(b.minX(), b.centerY() - b.halfSpanY() * 0.20f, b.centerZ() + 0.015f), 0.0f, 16.0f, 0.50f
 			);
 			case MedicalAssetRegistry.ID_TOURNIQUET_CAT -> new FirstPersonItemFraming(
-				0.27f, -0.22f, -0.56f, -18.0f, 154.0f, -8.0f, 0.84f, 0.35f, false,
-				null, new Vector3f(b.minX(), b.centerY() - b.halfSpanY() * 0.20f, b.centerZ() + b.halfSpanZ() * 0.35f), 0.0f, 16.0f, 0.48f
+				0.27f, -0.17f, -0.55f, -18.0f, 154.0f, -8.0f, 0.84f, 0.35f, false,
+				null, new Vector3f(b.minX(), b.centerY() - b.halfSpanY() * 0.18f, b.centerZ() + b.halfSpanZ() * 0.30f), 0.0f, 16.0f, 0.50f
 			);
 			case MedicalAssetRegistry.ID_ANALGIN_BLISTER, MedicalAssetRegistry.ID_CHARCOAL_BLISTER -> new FirstPersonItemFraming(
-				0.26f, -0.20f, -0.52f, -40.0f, 162.0f, -8.0f, 0.94f, 0.35f, false,
-				null, new Vector3f(b.minX(), b.centerY(), b.centerZ() + b.halfSpanZ() * 0.40f), 0.0f, 16.0f, 0.48f
+				0.26f, -0.16f, -0.52f, -38.0f, 162.0f, -8.0f, 0.94f, 0.35f, false,
+				null, new Vector3f(b.minX(), b.centerY(), b.centerZ() + b.halfSpanZ() * 0.35f), 0.0f, 16.0f, 0.50f
 			);
 			case MedicalAssetRegistry.ID_ADRENALINE_SYRINGE, MedicalAssetRegistry.ID_MORPHINE_SYRINGE -> new FirstPersonItemFraming(
-				0.27f, -0.21f, -0.54f, -16.0f, 146.0f, -8.0f, 0.86f, 0.35f, false,
-				null, new Vector3f(b.minX(), b.centerY(), b.centerZ() + b.halfSpanZ() * 0.48f), 0.0f, 16.0f, 0.48f
+				0.27f, -0.165f, -0.54f, -16.0f, 146.0f, -8.0f, 0.86f, 0.35f, false,
+				null, new Vector3f(b.minX(), b.centerY(), b.centerZ() + b.halfSpanZ() * 0.40f), 0.0f, 16.0f, 0.50f
 			);
 			case MedicalAssetRegistry.ID_CANTEEN_WATER -> new FirstPersonItemFraming(
-				0.26f, -0.23f, -0.56f, -6.0f, 156.0f, -6.0f, 0.78f, 0.35f, false,
-				null, new Vector3f(b.minX(), b.centerY() - b.halfSpanY() * 0.15f, b.centerZ() + 0.02f), 0.0f, 15.0f, 0.48f
+				0.26f, -0.175f, -0.55f, -6.0f, 156.0f, -6.0f, 0.78f, 0.35f, false,
+				null, new Vector3f(b.minX(), b.centerY() - b.halfSpanY() * 0.12f, b.centerZ() + 0.015f), 0.0f, 15.0f, 0.50f
 			);
 			case MedicalAssetRegistry.ID_WATER_BOTTLE -> new FirstPersonItemFraming(
-				0.26f, -0.23f, -0.56f, -6.0f, 158.0f, -6.0f, 0.74f, 0.35f, false,
-				null, new Vector3f(b.minX(), b.centerY() - b.halfSpanY() * 0.18f, b.centerZ() + 0.02f), 0.0f, 15.0f, 0.48f
+				0.26f, -0.175f, -0.55f, -6.0f, 158.0f, -6.0f, 0.74f, 0.35f, false,
+				null, new Vector3f(b.minX(), b.centerY() - b.halfSpanY() * 0.14f, b.centerZ() + 0.015f), 0.0f, 15.0f, 0.50f
 			);
 			case MedicalAssetRegistry.ID_ENERGY_DRINK -> new FirstPersonItemFraming(
-				0.26f, -0.22f, -0.55f, -6.0f, 158.0f, -6.0f, 0.82f, 0.35f, false,
-				null, new Vector3f(b.minX(), b.centerY() - b.halfSpanY() * 0.18f, b.centerZ() + 0.02f), 0.0f, 15.0f, 0.48f
+				0.26f, -0.17f, -0.54f, -6.0f, 158.0f, -6.0f, 0.82f, 0.35f, false,
+				null, new Vector3f(b.minX(), b.centerY() - b.halfSpanY() * 0.14f, b.centerZ() + 0.015f), 0.0f, 15.0f, 0.50f
 			);
 			case MedicalAssetRegistry.ID_TUSHONKA_CAN -> new FirstPersonItemFraming(
-				0.26f, -0.22f, -0.55f, -12.0f, 160.0f, -6.0f, 0.86f, 0.35f, false,
-				null, new Vector3f(b.minX(), b.centerY() - b.halfSpanY() * 0.15f, b.centerZ() + 0.02f), 0.0f, 15.0f, 0.48f
+				0.26f, -0.17f, -0.54f, -12.0f, 160.0f, -6.0f, 0.86f, 0.35f, false,
+				null, new Vector3f(b.minX(), b.centerY() - b.halfSpanY() * 0.12f, b.centerZ() + 0.015f), 0.0f, 15.0f, 0.50f
 			);
 			case MedicalAssetRegistry.ID_RATION_BAR -> new FirstPersonItemFraming(
-				0.26f, -0.21f, -0.53f, -30.0f, 162.0f, -8.0f, 0.94f, 0.35f, false,
-				null, new Vector3f(b.minX(), b.centerY(), b.centerZ() + b.halfSpanZ() * 0.45f), 0.0f, 16.0f, 0.48f
+				0.26f, -0.165f, -0.53f, -28.0f, 162.0f, -8.0f, 0.94f, 0.35f, false,
+				null, new Vector3f(b.minX(), b.centerY(), b.centerZ() + b.halfSpanZ() * 0.35f), 0.0f, 16.0f, 0.50f
 			);
 			default -> new FirstPersonItemFraming(
 				0.26f, -0.22f, -0.56f, -10.0f, 160.0f, -8.0f, 0.84f, 0.35f, false,
@@ -3784,8 +3817,12 @@ public final class EquipmentWorldRenderer {
 		if (framing.twoHanded()) {
 			Vector3f leftSh = new Vector3f(-0.56f, -0.66f - equipProgress * 0.24f, -0.14f);
 			Vector3f rightSh = new Vector3f(0.56f, -0.66f - equipProgress * 0.24f, -0.14f);
-			Vector3f leftFist = computeFirstPersonArmFistPos(framing, bounds, itemMat, false, 1.0f);
-			Vector3f rightFist = computeFirstPersonArmFistPos(framing, bounds, itemMat, true, 1.0f);
+			Vector3f leftFist = extendFistTipTowardGrip(
+				leftSh, computeFirstPersonArmFistPos(framing, bounds, itemMat, false, 1.0f), 0.048f
+			);
+			Vector3f rightFist = extendFistTipTowardGrip(
+				rightSh, computeFirstPersonArmFistPos(framing, bounds, itemMat, true, 1.0f), 0.048f
+			);
 			FirstPersonArmRenderer.submitFirstPersonSingleTwoSegmentArm(
 				poseStack, collector, avatarState, skinTex, packedLight,
 				leftSh, leftFist, framing.leftTwistDeg(), framing.armScale(), false
@@ -3796,7 +3833,9 @@ public final class EquipmentWorldRenderer {
 			);
 		} else {
 			Vector3f shoulder = new Vector3f(sideSign * 0.56f, -0.66f - equipProgress * 0.24f, -0.14f);
-			Vector3f fist = computeFirstPersonArmFistPos(framing, bounds, itemMat, arm == HumanoidArm.RIGHT, sideSign);
+			Vector3f fist = extendFistTipTowardGrip(
+				shoulder, computeFirstPersonArmFistPos(framing, bounds, itemMat, arm == HumanoidArm.RIGHT, sideSign), 0.044f
+			);
 			FirstPersonArmRenderer.submitFirstPersonSingleTwoSegmentArm(
 				poseStack, collector, avatarState, skinTex, packedLight,
 				shoulder, fist, sideSign * framing.rightTwistDeg(), framing.armScale(), arm == HumanoidArm.RIGHT
@@ -4086,9 +4125,9 @@ public final class EquipmentWorldRenderer {
 		float extraPitchDeg = firstPersonMedicalBasePitchDeg(itemId);
 		float idleBreatheY = (float) Math.sin(((nowMs & 0xFFFFFL) * 0.001) * 1.9) * 0.004f;
 
-		float itemX = sideSign * (0.28f + off.dx());
-		float itemY = -0.44f + idleBreatheY + off.dy();
-		float itemZ = -0.68f + off.dz();
+		float itemX = sideSign * (0.26f + off.dx());
+		float itemY = -0.31f + idleBreatheY + off.dy();
+		float itemZ = -0.62f + off.dz();
 		float itemYawDeg = sideSign * -24.0f + 180.0f + sideSign * off.yawDeg();
 		float itemPitchDeg = extraPitchDeg + off.pitchDeg();
 		float itemRollDeg = sideSign * -10.0f + sideSign * off.rollDeg();
@@ -4100,9 +4139,9 @@ public final class EquipmentWorldRenderer {
 			.rotateZ((float) Math.toRadians(itemRollDeg))
 			.scale(scale, scale, scale);
 
-		// Main arm firmly grips the provision body from lower-right at natural Tarkov depth.
-		Vector3f mainShoulder = new Vector3f(sideSign * 0.74f, -0.82f, -0.34f);
-		Vector3f mainFallback = new Vector3f(itemX + sideSign * 0.06f, itemY + 0.02f, itemZ + 0.02f);
+		// Main arm firmly grips the provision body cleanly above the survival HUD bars.
+		Vector3f mainShoulder = new Vector3f(sideSign * 0.64f, -0.66f, -0.22f);
+		Vector3f mainFallback = new Vector3f(itemX + sideSign * 0.05f, itemY + 0.02f, itemZ + 0.015f);
 		Vector3f mainFist = switch (itemId) {
 			case MedicalAssetRegistry.ID_CANTEEN_WATER ->
 				resolveBonePointInCamSpace(itemCamMat, boneMats, "body_olive", sideSign * 1.25f, 1.45f, 0.25f, mainFallback);
@@ -4118,10 +4157,10 @@ public final class EquipmentWorldRenderer {
 				resolveBonePointInCamSpace(itemCamMat, boneMats, "wrapper_base", sideSign * 0.55f, 0.15f, 1.35f, mainFallback);
 			default -> mainFallback;
 		};
-		mainFist.add(sideSign * 0.032f, -0.042f, 0.024f);
+		mainFist.add(sideSign * 0.014f, -0.008f, 0.008f);
 		submitFirstPersonArmBetween(
 			poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
-			mainShoulder, mainFist, sideSign * 14.0f, 0.48f, arm == HumanoidArm.RIGHT
+			mainShoulder, mainFist, sideSign * 14.0f, 0.54f, arm == HumanoidArm.RIGHT
 		);
 
 		// Articulated off-arm choreography entering cleanly from lower-left without blocking crosshair.
