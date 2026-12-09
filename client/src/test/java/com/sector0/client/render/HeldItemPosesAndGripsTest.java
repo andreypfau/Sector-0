@@ -249,7 +249,8 @@ final class HeldItemPosesAndGripsTest {
 			}
 		}
 
-		// Verify bent-elbow 3P forearm with negative Axis.XP (-76 deg) maps model +Y UPWARD (+Y in entity space)!
+		// Verify bent-elbow 3P forearm with negative Axis.XP (-86 deg) maps model +Y UPWARD (+Y in entity space)
+		// AND seats every single-hand item strictly OUTSIDE the distal forearm + sleeve box (Y <= -0.391 m)!
 		ThirdPersonHeldOverlay radioIdle = HeldItemPoseLibrary.solve(new HeldItemPoseLibrary.Context(
 			EquipmentAssetRegistry.ID_TACTICAL_RADIO, null, true, 0, 0.0f, 0, "",
 			false, false, false, false, 0, 0, 0, 0, 0.5f, false, false, false
@@ -258,9 +259,29 @@ final class HeldItemPosesAndGripsTest {
 		var radioSkel = ArticulatedPlayerRenderer.computeSkeletonMatrices(
 			HeldItemPoseLibrary.applyOverlay(idleBase, radioIdle), false
 		);
-		Matrix4f modelMat = new Matrix4f(radioSkel.rArmLM()).rotateX((float) Math.toRadians(-76.0f));
+		Matrix4f modelMat = new Matrix4f(radioSkel.rArmLM()).rotateX((float) Math.toRadians(-86.0f));
 		Vector3f antennaUpEntity = modelMat.transformDirection(new Vector3f(0.0f, 1.0f, 0.0f)).normalize();
-		assertTrue(antennaUpEntity.y > 0.85f,
-			"Radio antenna (+Y) must point strictly UPWARD (+Y_entity > 0.85), got y=" + antennaUpEntity.y);
+		assertTrue(antennaUpEntity.y > 0.90f,
+			"Radio antenna (+Y) must point strictly UPWARD (+Y_entity > 0.90), got y=" + antennaUpEntity.y);
+
+		// Verify computeThirdPersonWristSocketLocal clears distal fist + sleeve (-0.391 m) for upright, flat, and syringe items
+		for (float pitch : new float[] {-86.0f, -48.0f, -18.0f}) {
+			Vector3f sock = EquipmentWorldRenderer.computeThirdPersonWristSocketLocal(0.10f, 0.05f, 0.80f, pitch, 1.0f);
+			assertTrue(sock.y <= -0.391f - 0.024f,
+				"3P wrist socket must sit strictly OUTSIDE distal fist+sleeve end (-0.391 m) at pitch=" + pitch + ", got y=" + sock.y);
+		}
+	}
+
+	@Test
+	void firearmsAreNeverHijackedByNonFirearmBodyActions12To16() {
+		for (String rifleId : List.of("ak12_2023", "m4a1_block2")) {
+			for (int act = Sector0Messages.BODY_ACTION_MAG_PACK; act <= Sector0Messages.BODY_ACTION_GOGGLES_TOGGLE; act++) {
+				ThirdPersonHeldOverlay ov = HeldItemPoseLibrary.solve(new HeldItemPoseLibrary.Context(
+					rifleId, null, true, act, 0.5f, 0, "",
+					false, false, false, false, 0, 0, 0, 0, 0.5f, false, false, false
+				));
+				assertNull(ov, "Rifle " + rifleId + " must never be hijacked by non-firearm BODY_ACTION=" + act);
+			}
+		}
 	}
 }

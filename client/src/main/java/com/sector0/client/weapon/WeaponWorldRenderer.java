@@ -4,12 +4,15 @@ import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.mojang.math.Axis;
 import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.medical.MedicalAssetRegistry;
 import com.sector0.client.model.GeoModel;
 import com.sector0.client.model.GeoModel.BakedQuad;
 import com.sector0.client.model.GeoModel.BakedVertex;
 import com.sector0.client.model.GeoModel.GeoBone;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.PlayerWeaponVisualSync;
+import com.sector0.client.radio.EquipmentAssetRegistry;
+import com.sector0.client.radio.EquipmentWorldRenderer;
 import com.sector0.client.radio.EquipmentWorldRenderer.BoneMotion;
 import com.sector0.client.render.ArticulatedPlayerRenderer.ArticulatedHandAnchors;
 import com.sector0.client.render.ArticulatedPlayerRenderer.ArticulatedSkeleton11;
@@ -269,8 +272,13 @@ public final class WeaponWorldRenderer {
 
 	public static boolean shouldHandleFirstPerson(ItemStack mainStack, ItemStack offStack) {
 		String mainId = WeaponAssetRegistry.resolveHeldItemId(mainStack).orElse(null);
-		if (WeaponAssetRegistry.isFirearmRelatedItem(mainId)) {
+		if (WeaponAssetRegistry.isWeaponId(mainId)) {
 			return true;
+		}
+		if (WeaponAssetRegistry.isFirearmRelatedItem(mainId)) {
+			// If off-hand holds a non-weapon Sector-0 equipment/medical item, let EquipmentWorldRenderer render both hands!
+			String offId = WeaponAssetRegistry.resolveHeldItemId(offStack).orElse(null);
+			return !EquipmentAssetRegistry.isSector0ItemId(offId) && !MedicalAssetRegistry.isMedicalOrProvision(offId);
 		}
 		if (mainStack == null || mainStack.isEmpty()) {
 			String offId = WeaponAssetRegistry.resolveHeldItemId(offStack).orElse(null);
@@ -1342,15 +1350,18 @@ public final class WeaponWorldRenderer {
 		boolean isAmmoBox = WeaponAssetRegistry.isAmmoBoxId(itemId);
 		boolean isMag = WeaponAssetRegistry.isMagazineId(itemId);
 		float scale = isAmmoBox ? 1.55f : (isMag ? 1.08f : Math.clamp(0.16f / Math.max(0.05f, bounds.maxExtent() * invU), 0.95f, 1.55f));
-		float halfPalmOut = Math.min(bounds.sizeZ() * 0.5f * invU * scale, 0.06f) + 0.045f;
 		float sideSign = arm == HumanoidArm.RIGHT ? 1.0f : -1.0f;
+		float pitchDeg = -86.0f;
+		Vector3f sock = EquipmentWorldRenderer.computeThirdPersonWristSocketLocal(
+			bounds.sizeY() * 0.5f * invU, bounds.sizeZ() * 0.5f * invU, scale, pitchDeg, sideSign
+		);
 
 		poseStack.pushPose();
 		poseStack.mulPose(arm == HumanoidArm.RIGHT ? skel.rArmLM() : skel.lArmLM());
-		// Forearm local space: extends 0 -> -0.375 m along -Y; negative XP maps model +Y onto forearm -Z (entity UP!)
-		poseStack.translate(-sideSign * 0.040f, -0.345f, -halfPalmOut);
-		poseStack.rotateDegrees(Axis.XP, isMag ? -80.0f : -78.0f);
-		poseStack.rotateDegrees(Axis.YP, sideSign * (isMag ? -16.0f : 12.0f));
+		// Seat strictly outside the distal fist/sleeve face (Y <= -0.391 - postRotHalfY) with negative XP mapping +Y UP!
+		poseStack.translate(sock.x, sock.y, sock.z);
+		poseStack.rotateDegrees(Axis.XP, pitchDeg);
+		poseStack.rotateDegrees(Axis.YP, sideSign * (isMag ? -14.0f : 12.0f));
 		poseStack.scale(scale, scale, scale);
 		submitGeoModelRaw(poseStack, collector, assets, rawBones, centeredMirror, packedLight, 0xFFFFFFFF, null, false);
 		poseStack.popPose();

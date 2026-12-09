@@ -1241,6 +1241,7 @@ public final class EquipmentWorldRenderer {
 		String offId = EquipmentAssetRegistry.isSector0ItemId(rawOffId) ? rawOffId : null;
 		boolean hasMedMain = MedicalAssetRegistry.isMedicalOrProvision(rawMainId);
 		boolean hasMedOff = MedicalAssetRegistry.isMedicalOrProvision(rawOffId);
+		boolean mainStandaloneWeaponProp = WeaponAssetRegistry.isFirearmRelatedItem(rawMainId) && !WeaponAssetRegistry.isWeaponId(rawMainId);
 		boolean offStandaloneWeaponProp = WeaponAssetRegistry.isFirearmRelatedItem(rawOffId) && !WeaponAssetRegistry.isWeaponId(rawOffId);
 		EquipmentActionKind activeEquipAct = activeLocalEquipmentActionKind();
 		boolean activeEquipFollowThrough = activeEquipAct != EquipmentActionKind.NONE
@@ -1252,7 +1253,7 @@ public final class EquipmentWorldRenderer {
 				|| (localGrenadeInOffHand
 					? (offStack.isEmpty() || EquipmentAssetRegistry.isGrenadeItemId(offId))
 					: (mainStack.isEmpty() || EquipmentAssetRegistry.isGrenadeItemId(mainId))));
-		if (mainId == null && offId == null && !hasMedMain && !hasMedOff && !offStandaloneWeaponProp
+		if (mainId == null && offId == null && !hasMedMain && !hasMedOff && !mainStandaloneWeaponProp && !offStandaloneWeaponProp
 			&& !activeMedUseAnim && !activeProvAnim && !activeGrenadeAnim && !activeEquipFollowThrough) {
 			if (mainStack.isEmpty() && offStack.isEmpty()
 				&& trySubmitUnarmedProneCrawlHands(partialTicks, poseStack, collector, playerState, fph)) {
@@ -1344,6 +1345,12 @@ public final class EquipmentWorldRenderer {
 					poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
 					avatarState.mainArm, rawMainId, mainStack, equipProgress, swing, nowMs
 				);
+			} else if (mainStandaloneWeaponProp) {
+				WeaponWorldRenderer.submitFirstPersonStandalonePropHand(
+					poseStack, collector, avatarState, skinTex, packedLight,
+					avatarState.mainArm, rawMainId, mainStack, equipProgress,
+					Sector0ClientMod.weaponClientState()
+				);
 			}
 		}
 		if (fph.handRenderSelection == null || fph.handRenderSelection.renderOffHand) {
@@ -1370,7 +1377,7 @@ public final class EquipmentWorldRenderer {
 		poseStack.popPose();
 
 		// Preserve vanilla rendering ONLY for an opposite hand holding an unrelated non-Sector-0/non-medical/non-weapon item.
-		boolean needVanillaMain = mainId == null && !hasMedMain && !mainStack.isEmpty()
+		boolean needVanillaMain = mainId == null && !hasMedMain && !mainStandaloneWeaponProp && !mainStack.isEmpty()
 			&& (fph.handRenderSelection == null || fph.handRenderSelection.renderMainHand);
 		boolean needVanillaOff = offId == null && !hasMedOff && !offStandaloneWeaponProp && !offStack.isEmpty()
 			&& (fph.handRenderSelection == null || fph.handRenderSelection.renderOffHand);
@@ -1573,11 +1580,11 @@ public final class EquipmentWorldRenderer {
 				null, new Vector3f(0.038f, -0.060f, 0.050f), 0.0f, 16.0f, 0.46f
 			);
 			case EquipmentAssetRegistry.ID_VOG_17_DROP -> new FirstPersonItemFraming(
-				0.30f, -0.20f, -0.60f, 10.0f, 162.0f, -8.0f, 0.46f, 0.35f, false,
+				0.28f, -0.17f, -0.58f, 10.0f, 162.0f, -8.0f, 0.46f, 0.35f, false,
 				null, new Vector3f(-0.045f, 0.155f, 0.025f), 0.0f, 16.0f, 0.44f
 			);
 			case EquipmentAssetRegistry.ID_HEDP_DROP_MUN -> new FirstPersonItemFraming(
-				0.30f, -0.20f, -0.60f, 10.0f, 162.0f, -8.0f, 0.44f, 0.35f, false,
+				0.28f, -0.17f, -0.58f, 10.0f, 162.0f, -8.0f, 0.44f, 0.35f, false,
 				null, new Vector3f(-0.050f, 0.175f, 0.030f), 0.0f, 16.0f, 0.44f
 			);
 			case EquipmentAssetRegistry.ID_UAV_BATTERY -> new FirstPersonItemFraming(
@@ -1687,12 +1694,11 @@ public final class EquipmentWorldRenderer {
 		GeoBounds b = bounds != null ? bounds : GeoBounds.ZERO;
 		Vector3f anchor;
 		if (framing.twoHanded()) {
-			anchor = rightHand ? framing.rightGripModelM() : framing.leftGripModelM();
-			if (anchor == null) {
-				anchor = new Vector3f(b.centerX(), b.centerY(), b.centerZ());
-			}
+			Vector3f src = rightHand ? framing.rightGripModelM() : framing.leftGripModelM();
+			anchor = src != null ? new Vector3f(src) : new Vector3f(b.centerX(), b.centerY(), b.centerZ());
 		} else {
-			anchor = framing.rightGripModelM();
+			Vector3f src = framing.rightGripModelM();
+			anchor = src != null ? new Vector3f(src) : new Vector3f(b.centerX(), b.centerY(), b.centerZ());
 			if (sideSign < 0.0f) {
 				anchor.x = 2.0f * b.centerX() - anchor.x;
 			}
@@ -1971,8 +1977,11 @@ public final class EquipmentWorldRenderer {
 		);
 
 		Vector3f shoulder = new Vector3f(sideSign * 0.62f, -0.74f - equipProgress * 0.25f, -0.24f);
+		float reachM = (EquipmentAssetRegistry.ID_VOG_17_DROP.equals(itemId) || EquipmentAssetRegistry.ID_HEDP_DROP_MUN.equals(itemId))
+			? 0.068f
+			: 0.048f;
 		Vector3f fist = extendFistTipTowardGrip(
-			shoulder, computeFirstPersonArmFistPos(framing, bounds, itemMat, arm == HumanoidArm.RIGHT, sideSign), 0.044f
+			shoulder, computeFirstPersonArmFistPos(framing, bounds, itemMat, arm == HumanoidArm.RIGHT, sideSign), reachM
 		);
 		submitFirstPersonArmBetween(
 			poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
@@ -2787,6 +2796,28 @@ public final class EquipmentWorldRenderer {
 	}
 
 	/**
+	 * Computes the exterior distal fist-front socket offset in {@code rArmLM}/{@code lArmLM} local space.
+	 * The articulated forearm cube (with 2nd-layer sleeve) ends distally at {@code Y = -0.390625 m}.
+	 * Placing the item center at {@code Y = -(0.391 + postRotHalfY)} seats its back face flush against
+	 * the front knuckles of the fist — strictly outside the forearm skin &amp; sleeve box with zero embedding.
+	 */
+	public static Vector3f computeThirdPersonWristSocketLocal(
+		float halfSpanY,
+		float halfSpanZ,
+		float scale,
+		float pitchDeg,
+		float sideSign
+	) {
+		float rad = (float) Math.toRadians(pitchDeg);
+		float absCos = Math.abs((float) Math.cos(rad));
+		float absSin = Math.abs((float) Math.sin(rad));
+		float bodyHalfY = Math.min(Math.max(0.0f, halfSpanY) * scale, 0.072f);
+		float bodyHalfZ = Math.min(Math.max(0.0f, halfSpanZ) * scale, 0.072f);
+		float postRotHalfY = Math.clamp(bodyHalfY * absCos + bodyHalfZ * absSin, 0.024f, 0.078f);
+		return new Vector3f(-sideSign * 0.018f, -(0.391f + postRotHalfY), -0.026f);
+	}
+
+	/**
 	 * True for any non-firearm Sector-0 held item that renders with a 3D model in 3rd-person
 	 * (equipment, UAVs, grenades, Block 5 gear, medical/provisions, magazines, ammo boxes, and attachments).
 	 */
@@ -2888,7 +2919,7 @@ public final class EquipmentWorldRenderer {
 			}
 		}
 
-		// When holding a firearm, only allow an unrelated off-hand non-weapon item if not two-handing the rifle
+		// When holding a firearm, WeaponWorldRenderer owns both articulated hands and the rifle mesh.
 		if (holdingFirearm) {
 			return;
 		}
@@ -3246,13 +3277,13 @@ public final class EquipmentWorldRenderer {
 				: Map.of("btn_ptt_side", new BoneMotion(tx ? -0.30f : 0.0f, 0, 0, 0, 0, 0));
 			Map<String, Matrix4f> boneMats = resolveEquipmentBones(assets.geo(), assets.unitsPerMeter(), motions);
 			float scale = 0.72f;
+			float pitchDeg = -86.0f;
+			Vector3f sock = computeThirdPersonWristSocketLocal(b.halfSpanY(), b.halfSpanZ(), scale, pitchDeg, sideSign);
 			poseStack.pushPose();
 			poseStack.mulPose(foreM);
-			// Forearm extends 0 -> -0.375 m along -Y; when bent forward, forearm -Z points entity UP (+Y),
-			// so Axis.XP -76 deg maps model +Y (antenna!) cleanly UPWARD instead of upside-down!
-			poseStack.translate(-sideSign * 0.042f, -0.345f, -0.052f);
-			poseStack.rotateDegrees(Axis.XP, -76.0f);
-			poseStack.rotateDegrees(Axis.YP, sideSign * 18.0f);
+			poseStack.translate(sock.x, sock.y, sock.z);
+			poseStack.rotateDegrees(Axis.XP, pitchDeg);
+			poseStack.rotateDegrees(Axis.YP, sideSign * 14.0f);
 			poseStack.scale(scale, scale, scale);
 			poseStack.translate(-b.centerX(), -b.centerY(), -b.centerZ());
 			submitEquipmentModel(poseStack, collector, assets, boneMats, packedLight, 0xFFFFFFFF, "led_status", ledArgb, null, 0);
@@ -3263,10 +3294,12 @@ public final class EquipmentWorldRenderer {
 		if (EquipmentAssetRegistry.ID_UAV_BATTERY.equals(itemId)) {
 			GeoBounds b = BATTERY_PACK_BOUNDS;
 			float scale = 0.85f;
+			float pitchDeg = -86.0f;
+			Vector3f sock = computeThirdPersonWristSocketLocal(b.halfSpanY(), b.halfSpanZ(), scale, pitchDeg, sideSign);
 			poseStack.pushPose();
 			poseStack.mulPose(foreM);
-			poseStack.translate(-sideSign * 0.038f, -0.345f, -0.055f);
-			poseStack.rotateDegrees(Axis.XP, -82.0f);
+			poseStack.translate(sock.x, sock.y, sock.z);
+			poseStack.rotateDegrees(Axis.XP, pitchDeg);
 			poseStack.scale(scale, scale, scale);
 			poseStack.translate(-b.centerX(), -b.centerY(), -b.centerZ());
 			submitBatteryPackMesh(poseStack, collector, packedLight);
@@ -3282,10 +3315,12 @@ public final class EquipmentWorldRenderer {
 			GeoBounds b = resolveCachedFirstPersonBounds(itemId, assets.geo(), assets.unitsPerMeter());
 			Map<String, Matrix4f> boneMats = resolveEquipmentBones(assets.geo(), assets.unitsPerMeter(), Map.of());
 			float scale = 0.48f;
+			float pitchDeg = -82.0f;
+			Vector3f sock = computeThirdPersonWristSocketLocal(b.halfSpanY(), b.halfSpanZ(), scale, pitchDeg, sideSign);
 			poseStack.pushPose();
 			poseStack.mulPose(foreM);
-			poseStack.translate(-sideSign * 0.038f, -0.345f, -0.068f);
-			poseStack.rotateDegrees(Axis.XP, -72.0f);
+			poseStack.translate(sock.x, sock.y, sock.z);
+			poseStack.rotateDegrees(Axis.XP, pitchDeg);
 			poseStack.scale(scale, scale, scale);
 			poseStack.translate(-b.centerX(), -b.centerY(), -b.centerZ());
 			submitEquipmentModel(poseStack, collector, assets, boneMats, packedLight, 0xFFFFFFFF, null, 0, null, 0);
@@ -3306,8 +3341,10 @@ public final class EquipmentWorldRenderer {
 			Map<String, Matrix4f> boneMats = resolveEquipmentBones(ord.geo(), ord.meta().unitsPerMeter(), motions);
 			Set<String> hidden = computeHiddenGrenadeHandBones(gPose.spoonPopped());
 			float scale = 0.34f;
-			poseStack.translate(-sideSign * 0.035f, -0.345f, -0.052f);
-			poseStack.rotateDegrees(Axis.XP, -78.0f);
+			float pitchDeg = -86.0f;
+			Vector3f sock = computeThirdPersonWristSocketLocal(b.halfSpanY(), b.halfSpanZ(), scale, pitchDeg, sideSign);
+			poseStack.translate(sock.x, sock.y, sock.z);
+			poseStack.rotateDegrees(Axis.XP, pitchDeg);
 			poseStack.scale(scale, scale, scale);
 			poseStack.translate(-b.centerX(), -b.centerY(), -b.centerZ());
 			submitGeoEquipmentModel(
@@ -3319,8 +3356,10 @@ public final class EquipmentWorldRenderer {
 			float scale = (EquipmentAssetRegistry.ID_VOG_17_DROP.equals(itemId) || EquipmentAssetRegistry.ID_HEDP_DROP_MUN.equals(itemId))
 				? 0.36f
 				: 0.56f;
-			poseStack.translate(-sideSign * 0.038f, -0.345f, -0.055f);
-			poseStack.rotateDegrees(Axis.XP, -78.0f);
+			float pitchDeg = -86.0f;
+			Vector3f sock = computeThirdPersonWristSocketLocal(b.halfSpanY(), b.halfSpanZ(), scale, pitchDeg, sideSign);
+			poseStack.translate(sock.x, sock.y, sock.z);
+			poseStack.rotateDegrees(Axis.XP, pitchDeg);
 			poseStack.scale(scale, scale, scale);
 			poseStack.translate(-b.centerX(), -b.centerY(), -b.centerZ());
 			submitGeoEquipmentModel(
@@ -3369,24 +3408,24 @@ public final class EquipmentWorldRenderer {
 		float scale = (MedicalAssetRegistry.ID_ADRENALINE_SYRINGE.equals(itemId) || MedicalAssetRegistry.ID_MORPHINE_SYRINGE.equals(itemId))
 			? 0.90f
 			: 0.80f;
-		float palmOut = Math.min(b.halfSpanZ() * scale, 0.06f) + 0.048f;
-
-		poseStack.pushPose();
-		poseStack.mulPose(foreM);
-		poseStack.translate(-sideSign * 0.042f, -0.345f, -palmOut);
 		boolean flatCard = MedicalAssetRegistry.isBlisterItem(itemId)
 			|| MedicalAssetRegistry.ID_FIELD_PLASTER.equals(itemId)
 			|| MedicalAssetRegistry.ID_RATION_BAR.equals(itemId);
 		boolean syringe = MedicalAssetRegistry.isSyringeItem(itemId);
+		float pitchDeg = syringe ? -18.0f : (flatCard ? -48.0f : -86.0f);
+		Vector3f sock = computeThirdPersonWristSocketLocal(b.halfSpanY(), b.halfSpanZ(), scale, pitchDeg, sideSign);
+
+		poseStack.pushPose();
+		poseStack.mulPose(foreM);
+		poseStack.translate(sock.x, sock.y, sock.z);
 		if (syringe) {
-			poseStack.rotateDegrees(Axis.XP, -12.0f);
-			poseStack.rotateDegrees(Axis.YP, sideSign * -22.0f);
+			poseStack.rotateDegrees(Axis.XP, pitchDeg);
+			poseStack.rotateDegrees(Axis.YP, sideSign * -18.0f);
 		} else if (flatCard) {
-			poseStack.rotateDegrees(Axis.XP, -46.0f);
-			poseStack.rotateDegrees(Axis.YP, sideSign * -16.0f);
+			poseStack.rotateDegrees(Axis.XP, pitchDeg);
+			poseStack.rotateDegrees(Axis.YP, sideSign * -14.0f);
 		} else {
-			// Negative XP maps bottle/can/bandage +Y onto forearm -Z (entity UP when idle, tilted smoothly toward lips when drinking!)
-			poseStack.rotateDegrees(Axis.XP, -78.0f);
+			poseStack.rotateDegrees(Axis.XP, pitchDeg);
 			poseStack.rotateDegrees(Axis.YP, sideSign * 12.0f);
 		}
 		poseStack.scale(scale, scale, scale);

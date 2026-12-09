@@ -140,6 +140,11 @@ public final class HeldItemPoseLibrary {
 			return solveMedicalOverlay(ctx, t, prone);
 		}
 
+		// Never hijack rifle arm poses (ArticulatedPlayerPose + WeaponWorldRenderer own firearms!)
+		if (WeaponAssetRegistry.isWeaponId(ctx.rightItemId()) || WeaponAssetRegistry.isWeaponId(ctx.leftItemId())) {
+			return null;
+		}
+
 		// 2) Active synced non-firearm body actions (PlayerBodyAnimSync 12..16)
 		int act = ctx.bodyActionKind();
 		float ap = Math.clamp(safe(ctx.bodyActionProgress01()), 0.0f, 1.0f);
@@ -211,11 +216,6 @@ public final class HeldItemPoseLibrary {
 				BonePose.flex(24.0f + 92.0f * arch),
 				false
 			);
-		}
-
-		// Do not override rifle poses (ArticulatedPlayerPose owns firearms!)
-		if (WeaponAssetRegistry.isWeaponId(ctx.rightItemId()) || WeaponAssetRegistry.isWeaponId(ctx.leftItemId())) {
-			return null;
 		}
 
 		// 3) Live grenade cook / pin-pull poses

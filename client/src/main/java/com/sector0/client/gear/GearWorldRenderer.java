@@ -477,9 +477,9 @@ public final class GearWorldRenderer {
 			pitch = 10.0f;
 			yaw = 170.0f;
 		} else if (GearAssetRegistry.isHelmet(heldId)) {
-			ty = -0.14f + bob;
-			tz = -0.62f;
-			scale = 0.62f;
+			ty = -0.165f + bob;
+			tz = -0.64f;
+			scale = 0.60f;
 			pitch = 12.0f;
 			yaw = 158.0f;
 		} else if (GearAssetRegistry.isBackpack(heldId)) {

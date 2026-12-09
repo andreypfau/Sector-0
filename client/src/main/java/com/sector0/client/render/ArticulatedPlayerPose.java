@@ -6,7 +6,7 @@ import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
 
 /**
  * Pure 11-bone 2-segment anatomical pose solver for 3P articulated player avatars and visible 1P body/legs.
- * Coordinate convention (upright entity frame, meters, {@code +Y = UP}, {@code -Z = FORWARD}, {@code -X = RIGHT}, {@code +X = LEFT}):
+ * Coordinate convention (upright entity frame, meters, {@code +Y = UP}, {@code -Z = FORWARD}, {@code +X = RIGHT}, {@code -X = LEFT}):
  * <ul>
  *   <li>{@code pelvis}: root hip center ({@code Y = 0.75 m} standing).</li>
  *   <li>{@code torso}: child of {@code pelvis}, extends {@code 0 -> +0.75 m} up to neck.</li>
