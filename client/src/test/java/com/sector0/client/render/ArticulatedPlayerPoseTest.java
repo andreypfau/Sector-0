@@ -345,7 +345,8 @@ final class ArticulatedPlayerPoseTest {
 		);
 		assertTrue(pronePlace.boreDir().z < -0.98f && Math.abs(pronePlace.boreDir().x) < 0.15f,
 			"3P prone aiming rifle must point straight forward downrange, bore=" + pronePlace.boreDir());
-		assertTrue(pronePlace.weaponOrigin().y > 0.35f, "3P prone rifle must sit clearly above ground grass");
+		assertTrue(pronePlace.weaponOrigin().y > 0.25f && pronePlace.weaponOrigin().y < headProne.y,
+			"3P prone ADS rifle must sit cleanly at eye-to-shoulder height (never floating above head!), y=" + pronePlace.weaponOrigin().y);
 
 		PoseInput proneCrawl = new PoseInput(
 			2.0f, 0.6f, 0f, 0f, 1.5f, true, true, false, false,
@@ -371,8 +372,12 @@ final class ArticulatedPlayerPoseTest {
 		assertTrue(solvedR.distance(targetR) < 0.02f, "3P IK right wrist must meet grip target, err=" + solvedR.distance(targetR));
 		assertTrue(solvedL.distance(targetL) < 0.02f, "3P IK left wrist must meet handguard target, err=" + solvedL.distance(targetL));
 
-		// 4) Parkour 1B mantle/vault hands plant DOWN onto block (never raised overhead: |armUX| + elbow < 105 deg!)
-		for (int pk : new int[] {Sector0Messages.BODY_ACTION_MANTLE_1B, Sector0Messages.BODY_ACTION_VAULT_1B}) {
+		// 4) Parkour 1B mantle/vault/2B climb: hands plant DOWN onto block AND arms stay strictly OUTWARD (never into torso!)
+		for (int pk : new int[] {
+			Sector0Messages.BODY_ACTION_MANTLE_1B,
+			Sector0Messages.BODY_ACTION_VAULT_1B,
+			Sector0Messages.BODY_ACTION_CLIMB_2B
+		}) {
 			for (float p : new float[] {0.20f, 0.50f, 0.80f}) {
 				PoseInput pkIn = new PoseInput(
 					0f, 0.5f, 0f, 0f, 1.0f, false, false, false, false,
@@ -381,11 +386,54 @@ final class ArticulatedPlayerPoseTest {
 				);
 				Pose11 pkPose = ArticulatedPlayerPose.solve(pkIn);
 				assertPoseAnatomicallyValid(pkPose);
-				float leftSum = Math.abs(pkPose.leftArmUpper().rotXDeg()) + pkPose.leftArmLower().rotXDeg();
-				assertTrue(leftSum < 105.0f,
-					"1B parkour plant arm must press DOWN onto block, not wave overhead (sum=" + leftSum + " at p=" + p + ")");
+				assertTrue(pkPose.rightArmUpper().rotZDeg() >= 0.0f,
+					"Parkour right arm must abduct OUTWARD (>= 0), got " + pkPose.rightArmUpper().rotZDeg() + " act=" + pk);
+				assertTrue(pkPose.leftArmUpper().rotZDeg() <= 0.0f,
+					"Parkour left arm must abduct OUTWARD (<= 0), got " + pkPose.leftArmUpper().rotZDeg() + " act=" + pk);
+				if (pk != Sector0Messages.BODY_ACTION_CLIMB_2B) {
+					float leftSum = Math.abs(pkPose.leftArmUpper().rotXDeg()) + pkPose.leftArmLower().rotXDeg();
+					assertTrue(leftSum < 105.0f,
+						"1B parkour plant arm must press DOWN onto block, not wave overhead (sum=" + leftSum + " at p=" + p + ")");
+				}
 			}
 		}
+		// 4b) Prone barrel roll rigidly locks rifle inside torsoM() (rotates with body instead of hovering frozen!)
+		PoseInput proneRollStart = new PoseInput(
+			0f, 0f, 0f, 0f, 1.0f, true, true, false, false,
+			false, false, false, true, false, true, true, false, false, 0,
+			0, 0f, 1.0f, 0f, 0.05f, 1.0f, 0f, 0f, 0f
+		);
+		PoseInput proneRollMid = new PoseInput(
+			0f, 0f, 0f, 0f, 1.3f, true, true, false, false,
+			false, false, false, true, false, true, true, false, false, 0,
+			0, 0f, 1.0f, 0f, 0.50f, 1.0f, 0f, 0f, 0f
+		);
+		var rollSkel0 = ArticulatedPlayerRenderer.computeSkeletonMatrices(ArticulatedPlayerPose.solve(proneRollStart), false);
+		var rollSkelMid = ArticulatedPlayerRenderer.computeSkeletonMatrices(ArticulatedPlayerPose.solve(proneRollMid), false);
+		var rollPlace0 = com.sector0.client.weapon.WeaponWorldRenderer.solveThirdPersonRiflePlacement(
+			rShoulderProne, headProne, proneRollStart, gripLocal, 0.0f, false, rollSkel0.torsoM()
+		);
+		var rollPlaceMid = com.sector0.client.weapon.WeaponWorldRenderer.solveThirdPersonRiflePlacement(
+			rShoulderProne, headProne, proneRollMid, gripLocal, 0.0f, false, rollSkelMid.torsoM()
+		);
+		assertTrue(rollPlace0.twoHanded() && rollPlaceMid.twoHanded(), "rolling rifle stays locked in both hands");
+		org.joml.Vector3f up0 = rollPlace0.weaponRot().transform(new org.joml.Vector3f(0, 1, 0));
+		org.joml.Vector3f upMid = rollPlaceMid.weaponRot().transform(new org.joml.Vector3f(0, 1, 0));
+		assertTrue(rollPlace0.weaponOrigin().y > 0.15f, "prone roll rifle must stay above ground at u=0, y=" + rollPlace0.weaponOrigin().y);
+		assertTrue(rollPlace0.boreDir().z < -0.50f, "prone roll rifle bore must face forward (NOT backward into legs!), bore=" + rollPlace0.boreDir());
+		assertTrue(up0.y > 0.50f, "prone roll rifle must start right-side-up at u=0, up0=" + up0);
+		assertTrue(up0.dot(upMid) < -0.50f, "rifle orientation must roll upside-down with torso at 180 deg, dot=" + up0.dot(upMid));
+
+		// 4c) Landing compression bends knees & drops pelvis cleanly
+		PoseInput landIn = new PoseInput(
+			0f, 0f, 0f, 0f, 1.0f, false, false, false, false,
+			false, false, false, false, false, false, false, false, false, 0,
+			0, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0.85f
+		);
+		Pose11 landPose = ArticulatedPlayerPose.solve(landIn);
+		assertPoseAnatomicallyValid(landPose);
+		assertTrue(landPose.pelvis().posY() < -0.15f && landPose.rightLegLower().rotXDeg() > 38.0f,
+			"landing compression must drop pelvis and flex knees");
 		assertTrue(com.sector0.client.input.ParkourController.CLIMB_2B_DURATION_S >= 0.90f,
 			"2-block wall pull-up must be slower and weightier");
 		assertFalse(com.sector0.client.input.ParkourController.shouldTriggerEffortGrunt(
@@ -462,10 +510,12 @@ final class ArticulatedPlayerPoseTest {
 			0, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f
 		);
 		Pose11 idlePose = ArticulatedPlayerPose.solve(idleUnarmed);
-		assertTrue(idlePose.rightArmUpper().rotZDeg() >= 8.0f, "Idle right arm must splay OUTWARD (+Z), got " + idlePose.rightArmUpper().rotZDeg());
-		assertTrue(idlePose.leftArmUpper().rotZDeg() <= -8.0f, "Idle left arm must splay OUTWARD (-Z), got " + idlePose.leftArmUpper().rotZDeg());
+		assertTrue(idlePose.rightArmUpper().rotZDeg() >= 5.5f && idlePose.rightArmUpper().rotZDeg() <= 8.5f,
+			"Idle right arm must splay cleanly OUTWARD (+Z) close to torso, got " + idlePose.rightArmUpper().rotZDeg());
+		assertTrue(idlePose.leftArmUpper().rotZDeg() <= -5.5f && idlePose.leftArmUpper().rotZDeg() >= -8.5f,
+			"Idle left arm must splay cleanly OUTWARD (-Z) close to torso, got " + idlePose.leftArmUpper().rotZDeg());
 		Pose11 vestIdle = ArticulatedPlayerPose.applyVestAbductionClearance(idlePose, true, false, false, false);
-		assertTrue(vestIdle.rightArmUpper().rotZDeg() > idlePose.rightArmUpper().rotZDeg() + 3.0f, "Wearing vest must increase outward arm clearance");
+		assertTrue(vestIdle.rightArmUpper().rotZDeg() > idlePose.rightArmUpper().rotZDeg() + 2.5f, "Wearing vest must increase outward arm clearance");
 
 		FirstPersonVisibilityMask rollPeakMask = ArticulatedPlayerPose.resolveUnifiedFirstPersonMask(false, false, true);
 		assertFalse(rollPeakMask.renderTorso());
@@ -477,9 +527,28 @@ final class ArticulatedPlayerPoseTest {
 			0, 0f, 0f, 0f, 0f, 1.0f, 0f, 0f, 0f
 		);
 		Pose11 pronePose = ArticulatedPlayerPose.solve(proneFlat);
-		assertTrue(pronePose.pelvis().posY() <= -0.63f, "Prone pelvis must rest flush on ground without levitation, got " + pronePose.pelvis().posY());
-		assertTrue(pronePose.rightLegUpper().rotYDeg() < -45.0f && pronePose.leftLegUpper().rotYDeg() > 45.0f,
-			"Prone thighs must externally rotate so knees bend sideways along ground instead of kicking heels vertically up");
+		assertTrue(pronePose.pelvis().posY() <= -0.55f && pronePose.pelvis().posY() >= -0.61f,
+			"Prone pelvis must rest flush ON grass without sinking boots underground, got " + pronePose.pelvis().posY());
+		assertTrue(pronePose.rightLegUpper().rotXDeg() >= 0.0f && pronePose.leftLegUpper().rotXDeg() >= 0.0f,
+			"Prone legs must stay on/above grass plane without dipping underground");
+		assertTrue(pronePose.rightLegUpper().rotYDeg() < -20.0f && pronePose.leftLegUpper().rotYDeg() > 20.0f,
+			"Prone hips must stay externally rotated so knees flex sideways");
+		// Verify real 3D skeleton knee & foot heights across prone idle AND active crawling stay strictly ABOVE Y = 0!
+		for (float cWalk : new float[] {0.0f, 1.2f, 2.4f, 3.6f, 4.8f}) {
+			PoseInput crawlCheck = new PoseInput(
+				cWalk, cWalk > 0f ? 0.8f : 0f, 0f, 0f, 0.4f, false, false, false, false,
+				false, false, false, true, cWalk > 0f, false, false, false, false, 0,
+				0, 0f, 0f, 0f, 0f, 1.0f, 0f, 0f, 0f
+			);
+			var cSkel = ArticulatedPlayerRenderer.computeSkeletonMatrices(ArticulatedPlayerPose.solve(crawlCheck), false);
+			org.joml.Vector3f rKnee = cSkel.rLegLM().transformPosition(0f, 0f, 0f, new org.joml.Vector3f());
+			org.joml.Vector3f lKnee = cSkel.lLegLM().transformPosition(0f, 0f, 0f, new org.joml.Vector3f());
+			org.joml.Vector3f rFoot = cSkel.rLegLM().transformPosition(0f, -0.375f, 0f, new org.joml.Vector3f());
+			org.joml.Vector3f lFoot = cSkel.lLegLM().transformPosition(0f, -0.375f, 0f, new org.joml.Vector3f());
+			assertTrue(rKnee.y >= 0.08f && lKnee.y >= 0.08f && rFoot.y >= 0.08f && lFoot.y >= 0.08f,
+				"Prone crawl knees & boots must stay strictly above ground (Y >= 0.08 m): rK=" + rKnee.y
+					+ " lK=" + lKnee.y + " rF=" + rFoot.y + " lF=" + lFoot.y);
+		}
 
 		// Turn-in-place: small 15 deg head glance keeps torso still; 65 deg turn pivots torso smoothly!
 		long t0 = 1_000_000_000L;

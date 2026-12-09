@@ -2,8 +2,9 @@ use bevy_app::{App, FixedUpdate, Plugin};
 use bevy_ecs::component::Component;
 use bevy_ecs::entity::Entity;
 use bevy_ecs::message::MessageWriter;
-use bevy_ecs::prelude::{Added, Commands, IntoScheduleConfigs, Query, Res, Single, With};
+use bevy_ecs::prelude::{Added, Commands, IntoScheduleConfigs, Local, Query, Res, Single, With};
 use mcrs_minecraft_block::definition::Blocks;
+use mcrs_minecraft_engine_player::player_network_id;
 use mcrs_minecraft_engine_shared::OutboundPlayerPacket;
 use mcrs_minecraft_engine_world::entity::player::Player;
 use mcrs_minecraft_engine_world::session::{Owner, PlayerSession};
@@ -758,9 +759,9 @@ pub fn apply_projectile_hit_to_npc(
     let jitter_rad = (((hit_hash >> 5) & 15) as f32 / 15.0 - 0.5) * 0.65;
     let (fall_dir, kb_horiz, kb_vert) = match zone {
         BodyZone::Head => (
-            rotate_xz(horiz_dir, jitter_rad * 0.35),
-            kb_base * 1.10,
-            0.72,
+            rotate_xz(horiz_dir, jitter_rad * 0.65),
+            kb_base * 1.15,
+            0.78,
         ),
         BodyZone::Stomach => {
             let fold_sign = if (hit_hash & 1) == 0 { 1.0 } else { -1.0 };
@@ -1479,8 +1480,17 @@ pub fn step_ragdoll_npcs(
     mut npcs: Query<(Entity, &mut RagdollNpc)>,
     mut commands: Commands,
     mut packets: MessageWriter<OutboundPlayerPacket>,
+    mut tick_seq: Local<u32>,
+    mut last_batch_hash: Local<u64>,
 ) {
+    *tick_seq = tick_seq.wrapping_add(1);
+    if npcs.is_empty() {
+        *last_batch_hash = 0;
+        return;
+    }
     let dt = FIXED_TICK_DT_S;
+    let blocks_broken = !tick_broken.0.is_empty();
+    let periodic_ground_probe = tick_seq.is_multiple_of(10);
     let view = world.get(*dimension);
     let voxel_query = view
         .as_ref()
@@ -1560,7 +1570,14 @@ pub fn step_ragdoll_npcs(
         }
         match npc.posture {
             NpcPosture::Standing | NpcPosture::Leaning => {
-                integrate_npc_ground_motion(&mut npc, voxel_query.as_ref(), dt, 6.5);
+                let needs_motion = npc.posture == NpcPosture::Leaning
+                    || npc.vel.length_squared() > 1e-4
+                    || !footprints.is_empty()
+                    || blocks_broken
+                    || periodic_ground_probe;
+                if needs_motion {
+                    integrate_npc_ground_motion(&mut npc, voxel_query.as_ref(), dt, 6.5);
+                }
 
                 let mut active_push = false;
                 for fp in &footprints {
@@ -1960,7 +1977,16 @@ pub fn step_ragdoll_npcs(
                 }
             }
             NpcPosture::DeadIntact | NpcPosture::DeadCrushed | NpcPosture::DeadTornOpen => {
-                let ground_y = integrate_npc_ground_motion(&mut npc, voxel_query.as_ref(), dt, 7.5);
+                let needs_dead_motion = npc.vel.length_squared() > 1e-4
+                    || npc.corpse_age_s < 1.5
+                    || !footprints.is_empty()
+                    || blocks_broken
+                    || periodic_ground_probe;
+                let ground_y = if needs_dead_motion {
+                    integrate_npc_ground_motion(&mut npc, voxel_query.as_ref(), dt, 7.5)
+                } else {
+                    Some(npc.pos.y)
+                };
                 let head_intact = (npc.destroyed_zones_mask & ZONE_BIT_HEAD) == 0;
                 let torso_intact =
                     (npc.destroyed_zones_mask & (ZONE_BIT_THORAX | ZONE_BIT_STOMACH)) == 0;
@@ -2084,14 +2110,44 @@ pub fn step_ragdoll_npcs(
 
     if !active_entries.is_empty() && !sessions.is_empty() {
         active_entries.sort_by_key(|e| e.npc_id);
-        for chunk in active_entries.chunks(MAX_RAGDOLL_NPCS) {
-            broadcast_sector0(
-                &mut packets,
-                sessions.iter().copied(),
-                &ServerMessage::RagdollNpcBatch(RagdollNpcBatchMsg {
-                    npcs: chunk.to_vec(),
-                }),
-            );
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        h = (h ^ (sessions.len() as u64)).wrapping_mul(0x100_0000_01b3);
+        for &s in &sessions {
+            h = (h ^ (player_network_id(s) as u64)).wrapping_mul(0x100_0000_01b3);
+        }
+        for e in &active_entries {
+            h = (h ^ u64::from(e.npc_id)).wrapping_mul(0x100_0000_01b3);
+            h = (h ^ u64::from(e.event_seq)).wrapping_mul(0x100_0000_01b3);
+            h = (h ^ u64::from(e.posture as u8)).wrapping_mul(0x100_0000_01b3);
+            h = (h ^ u64::from(e.destroyed_zones_mask)).wrapping_mul(0x100_0000_01b3);
+            h = (h ^ u64::from(e.helmet_visual_id)).wrapping_mul(0x100_0000_01b3);
+            h = (h ^ u64::from(e.vest_visual_id)).wrapping_mul(0x100_0000_01b3);
+            h = (h ^ u64::from(e.anim_progress.to_bits())).wrapping_mul(0x100_0000_01b3);
+            h = (h ^ u64::from(e.yaw_rad.to_bits())).wrapping_mul(0x100_0000_01b3);
+            h = (h ^ u64::from(e.lean_dir_rad.to_bits())).wrapping_mul(0x100_0000_01b3);
+            for coord in e.pos {
+                h = (h ^ ((coord * 100.0).round() as i64 as u64)).wrapping_mul(0x100_0000_01b3);
+            }
+            for v in e.vel {
+                h = (h ^ ((v * 20.0).round() as i32 as u64)).wrapping_mul(0x100_0000_01b3);
+            }
+            for imp in e.impulse {
+                h = (h ^ ((imp * 20.0).round() as i32 as u64)).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        let changed = h != *last_batch_hash;
+        let heartbeat_due = tick_seq.is_multiple_of(20);
+        if changed || heartbeat_due {
+            *last_batch_hash = h;
+            for chunk in active_entries.chunks(MAX_RAGDOLL_NPCS) {
+                broadcast_sector0(
+                    &mut packets,
+                    sessions.iter().copied(),
+                    &ServerMessage::RagdollNpcBatch(RagdollNpcBatchMsg {
+                        npcs: chunk.to_vec(),
+                    }),
+                );
+            }
         }
     }
 }

@@ -24,8 +24,8 @@ pub const SPRING_OMEGA_MAX: f32 = 42.0;
 /// Damping ratio `ζ` for dry punchy CoD MW shoulder recoil settle (`0.72`).
 pub const SPRING_DAMPING_ZETA: f32 = 0.72;
 
-/// Passive barrel heat cooling rate (`1/s`) in dry air.
-pub const HEAT_COOL_RATE_PER_S: f32 = 0.045;
+/// Passive barrel heat cooling rate (`1/s`) in dry air (~67 s full cooldown so sustained fire warms realistically).
+pub const HEAT_COOL_RATE_PER_S: f32 = 0.015;
 pub const HEAT_COOL_RAIN_MULT: f32 = 1.35;
 pub const HEAT_COOL_WATER_MULT: f32 = 3.0;
 
@@ -261,7 +261,7 @@ impl RecoilSolverState {
             (TAU * 0.22 * self.breath_phase_s).sin() * base_amp_deg * sway_scale,
         ];
 
-        // Layer 4: passive barrel cooling (`-0.045/s`, `1.35×` rain, `3.0×` water).
+        // Layer 4: passive barrel cooling (`-0.015/s`, `1.35×` rain, `3.0×` water).
         self.heat_01 = cool_barrel_heat(self.heat_01, dt, in_rain, in_water);
     }
 

@@ -111,8 +111,12 @@ fn on_serverbound_custom_payload(
     }
 }
 
+static CUSTOM_PAYLOAD_PACKET_ID: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+
 fn encode_play_custom_payload(msg: &ServerMessage) -> Option<Bytes> {
-    let Some(custom_payload_id) = row_of(game_clientbound::NAMES, "custom_payload") else {
+    let Some(custom_payload_id) = *CUSTOM_PAYLOAD_PACKET_ID
+        .get_or_init(|| row_of(game_clientbound::NAMES, "custom_payload"))
+    else {
         bevy_log::error!("clientbound custom_payload packet ID missing");
         return None;
     };

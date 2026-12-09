@@ -536,13 +536,13 @@ public final class WeaponWorldRenderer {
 		// Strafe sight-picture lean, forward/back weight inertia & weighty jump/landing dip
 		float strafe = phys.strafeSmooth();
 		float fwd = phys.forwardSmooth();
-		float kinMask = (1.0f - custT) * mountScale * (1.0f - crawlT * 0.70f);
+		float kinMask = (1.0f - custT) * mountScale * (1.0f - crawlT * 0.92f) * (1.0f - proneT * 0.45f);
 		posX -= strafe * Mth.lerp(adsT, 0.023f, 0.0052f) * kinMask;
 		posZ += fwd * Mth.lerp(adsT, 0.012f, 0.0032f) * kinMask;
-		posY += phys.verticalLagYM() * (1.0f - adsT * 0.56f) * (1.0f - custT);
+		posY += phys.verticalLagYM() * (1.0f - adsT * 0.56f) * (1.0f - custT) * (1.0f - crawlT * 0.85f);
 		rotRoll -= strafe * Mth.lerp(adsT, 4.4f, 1.15f) * kinMask;
 		rotYaw -= strafe * Mth.lerp(adsT, 1.8f, 0.45f) * kinMask;
-		rotPitch += phys.verticalLagPitchDeg() * (1.0f - adsT * 0.62f) * (1.0f - custT);
+		rotPitch += phys.verticalLagPitchDeg() * (1.0f - adsT * 0.62f) * (1.0f - custT) * (1.0f - crawlT * 0.85f);
 
 		// Spring-damped mouse-turn inertia + organic living idle breathing micro-motion
 		float swayScale = 1.0f - custT;
@@ -583,8 +583,37 @@ public final class WeaponWorldRenderer {
 		rotYaw += phys.physioWeaponYawDeg() * physMask;
 		rotRoll += phys.physioWeaponRollDeg() * physMask;
 
-		// Legacy procedural Sprint / TacSprint / Prone / Crawl / Roll offsets ONLY when WeaponAnimationGraph
-		// is NOT driving weapon_body (prevents double-stacking 89 deg tac-sprint pitch or 86 deg roll yaw!).
+		// Grounded military 1P prone bracing: extend rifle forward & slightly lower on magazine support in hipfire
+		// (clear distinction vs dead-center cheek-weld ADS!), and keep 1P weapon tightly tucked across chest during 360-deg rolls!
+		float proneBraced1P = proneT * (1.0f - adsT) * (1.0f - crawlT) * (1.0f - rollT);
+		if (proneBraced1P > 0.001f) {
+			posY -= 0.022f * proneBraced1P;
+			posZ -= 0.032f * proneBraced1P;
+			rotRoll -= 1.8f * proneBraced1P;
+		}
+		if (crawlT > 0.001f && custT < 0.1f) {
+			float crawlPhase = phys.crawlPhaseRad();
+			float crawlSin = Mth.sin(crawlPhase);
+			float crawlCos = Mth.cos(crawlPhase);
+			float crawlScale = graphDrivesWeaponBody ? 0.35f : 1.0f;
+			posX += (-0.022f + crawlSin * 0.006f) * crawlT * crawlScale;
+			posY += (-0.036f + (Mth.cos(crawlPhase * 2.0f) - 1.0f) * 0.0025f) * crawlT * crawlScale;
+			posZ += (0.016f + crawlCos * 0.004f) * crawlT * crawlScale;
+			rotYaw += (9.0f + crawlSin * 1.4f) * crawlT * crawlScale;
+			rotPitch += (-3.5f + crawlCos * 0.8f) * crawlT * crawlScale;
+			rotRoll += (10.0f + crawlSin * 1.6f) * crawlT * crawlScale;
+		}
+		if (rollT > 0.001f && custT < 0.1f) {
+			float rollScale = graphDrivesWeaponBody ? 0.55f : 1.0f;
+			posX += -0.085f * rollT * rollScale;
+			posY += -0.135f * rollT * rollScale;
+			posZ += 0.065f * rollT * rollScale;
+			rotYaw += 34.0f * rollT * rollScale;
+			rotPitch += -18.0f * rollT * rollScale;
+			rotRoll += 26.0f * rollT * rollScale;
+		}
+
+		// Legacy procedural Sprint offsets ONLY when WeaponAnimationGraph is NOT driving weapon_body.
 		if (!graphDrivesWeaponBody) {
 			if (sprintT > 0.001f) {
 				posX += -0.074f * sprintT;
@@ -593,35 +622,6 @@ public final class WeaponWorldRenderer {
 				rotYaw += 34.0f * sprintT;
 				rotPitch += -15.5f * sprintT;
 				rotRoll += 14.5f * sprintT;
-			}
-
-			float proneBraced = proneT * (1.0f - adsT) * (1.0f - crawlT);
-			if (proneBraced > 0.001f) {
-				posY += -0.012f * proneBraced;
-				posZ += 0.014f * proneBraced;
-				rotRoll += -1.2f * proneBraced;
-			}
-
-			if (crawlT > 0.001f) {
-				float crawlPhase = phys.crawlPhaseRad();
-				float crawlSin = Mth.sin(crawlPhase);
-				float crawlCos = Mth.cos(crawlPhase);
-				float crawlBobY = (Mth.cos(crawlPhase * 2.0f) - 1.0f) * 0.5f;
-				posX += (-0.026f + crawlSin * 0.009f) * crawlT;
-				posY += (-0.044f + crawlBobY * 0.006f) * crawlT;
-				posZ += (0.022f + crawlCos * 0.006f) * crawlT;
-				rotYaw += (10.5f + crawlSin * 2.0f) * crawlT;
-				rotPitch += (-4.5f + crawlBobY * 1.0f) * crawlT;
-				rotRoll += (10.5f + crawlSin * 2.2f) * crawlT;
-			}
-
-			if (rollT > 0.001f && custT < 0.1f) {
-				posX += -0.09f * rollT;
-				posY += -0.14f * rollT;
-				posZ += 0.08f * rollT;
-				rotYaw += 42.0f * rollT;
-				rotPitch += -22.0f * rollT;
-				rotRoll += 32.0f * rollT;
 			}
 		}
 
@@ -920,7 +920,11 @@ public final class WeaponWorldRenderer {
 			Vector3f lPoleWeapon = invWeapon.transformDirection(new Vector3f(hasVertGrip ? -0.30f : -0.54f, -0.86f, 0.26f));
 			Vector3f realRCam = new Vector3f();
 			Vector3f realLCam = new Vector3f();
-			if (com.sector0.client.render.ArticulatedPlayerRenderer.copyLastFirstPersonShoulderSocketsCam(realRCam, realLCam)) {
+			// In 1P prone, Pass A's horizontal body shoulders sit directly beneath/near the low eye plane and clip arms
+			// into the camera; smoothly blend out Pass A shoulders in prone in favor of low ground-planted prone shoulders!
+			float proneShoulderAtten = 1.0f - proneT;
+			if (proneShoulderAtten > 0.01f
+				&& com.sector0.client.render.ArticulatedPlayerRenderer.copyLastFirstPersonShoulderSocketsCam(realRCam, realLCam)) {
 				// Anchor firearm upper arms onto the REAL Pass A torso shoulders, clamped strictly behind the camera
 				// eye plane so sprint forward-lean or look-down can NEVER pull a shoulder socket in front of the grip!
 				float handFovInv = 1.0f / Math.clamp(resolveHandToWorldFovRatio(mc), 0.40f, 2.0f);
@@ -941,11 +945,24 @@ public final class WeaponWorldRenderer {
 				if (realRCam.isFinite() && realLCam.isFinite()
 					&& realRCam.distance(armTargets.rightFistM()) < 1.35f
 					&& realLCam.distance(armTargets.leftFistM()) < 1.35f) {
-					float shoulderBlend = 1.0f - adsT * 0.55f;
+					float shoulderBlend = (1.0f - adsT * 0.55f) * proneShoulderAtten;
 					rShoulder.lerp(realRCam, shoulderBlend);
 					lShoulder.lerp(realLCam, shoulderBlend);
-					armThicknessScale = Mth.lerp(adsT, 0.88f, 0.74f);
+					armThicknessScale = Mth.lerp(proneT, Mth.lerp(adsT, 0.88f, 0.74f), Mth.lerp(adsT, 0.62f, 0.54f));
 				}
+			}
+			if (proneT > 0.01f) {
+				// Ground-planted prone 1P shoulders: wide & cleanly behind/below lens so elbows rest outward & down (ZERO arm-in-face!)
+				Vector3f proneRCam = new Vector3f(0.32f, -0.28f, 0.28f);
+				Vector3f proneLCam = new Vector3f(-0.34f, -0.29f, 0.24f);
+				invWeapon.transformPosition(proneRCam);
+				invWeapon.transformPosition(proneLCam);
+				rShoulder.lerp(proneRCam, proneT * 0.75f);
+				lShoulder.lerp(proneLCam, proneT * 0.75f);
+				Vector3f proneRPole = invWeapon.transformDirection(new Vector3f(0.76f, -0.62f, 0.18f));
+				Vector3f proneLPole = invWeapon.transformDirection(new Vector3f(hasVertGrip ? -0.34f : -0.52f, -0.82f, 0.16f));
+				rPoleWeapon.lerp(proneRPole, proneT).normalize();
+				lPoleWeapon.lerp(proneLPole, proneT).normalize();
 			}
 			FirstPersonArmRenderer.submitFirstPersonTwoSegmentArms(
 				poseStack, collector, avatarState, skinTex, packedLight,
@@ -1030,6 +1047,18 @@ public final class WeaponWorldRenderer {
 		float obsRetractZ,
 		boolean leftHandWeapon
 	) {
+		return solveThirdPersonRiflePlacement(rightShoulderPos, headOriginPos, in, gripLocalM, obsRetractZ, leftHandWeapon, null);
+	}
+
+	public static ThirdPersonRiflePlacement solveThirdPersonRiflePlacement(
+		Vector3f rightShoulderPos,
+		Vector3f headOriginPos,
+		PoseInput in,
+		Vector3f gripLocalM,
+		float obsRetractZ,
+		boolean leftHandWeapon,
+		Matrix4f torsoM
+	) {
 		float sideSign = leftHandWeapon ? -1.0f : 1.0f;
 		float aimYawDeg = Math.clamp(in.headYawRelDeg(), -52.0f, 52.0f);
 		float aimPitchDeg = Math.clamp(in.headPitchDeg(), -52.0f, 52.0f);
@@ -1044,7 +1073,34 @@ public final class WeaponWorldRenderer {
 			|| act == Sector0Messages.BODY_ACTION_DRAW_FIRST
 			|| act == Sector0Messages.BODY_ACTION_MAG_CHECK
 			|| act == Sector0Messages.BODY_ACTION_INSPECT;
-		boolean twoHanded = !oneHandedAction && !in.rolling() && !in.downed();
+		boolean twoHanded = !oneHandedAction && !in.downed();
+
+		// 0) Combat Roll / Prone Barrel Roll: rigidly parent rifle inside torsoM() so it spins 360 deg tucked tight
+		// against the soldier's chest and BOTH hands stay locked onto grip & handguard (NEVER floating frozen in mid-air!)
+		// Note: in prone torsoM (R_x(-91 deg)), torso +Y points entity-forward (-Z) and torso +Z points entity-UP (+Y)!
+		if (in.rolling() && torsoM != null) {
+			Vector3f torsoLocalAnchor = in.rollProne()
+				? new Vector3f(0.06f * sideSign, 0.54f, 0.18f)
+				: new Vector3f(0.08f * sideSign, 0.44f, -0.24f);
+			Vector3f anchorWorld = torsoM.transformPosition(torsoLocalAnchor, new Vector3f());
+			Quaternionf torsoQ = torsoM.getNormalizedRotation(new Quaternionf());
+			Quaternionf localRifleQ = in.rollProne()
+				? new Quaternionf()
+					.rotateY((float) Math.toRadians(14.0f * sideSign))
+					.rotateX((float) Math.toRadians(82.0f))
+					.rotateZ((float) Math.toRadians(-16.0f * sideSign))
+				: new Quaternionf()
+					.rotateY((float) Math.toRadians(32.0f * sideSign))
+					.rotateX((float) Math.toRadians(-18.0f))
+					.rotateZ((float) Math.toRadians(18.0f * sideSign));
+			Quaternionf weaponRot = new Quaternionf(torsoQ).mul(localRifleQ).normalize();
+			Vector3f boreDir = weaponRot.transform(new Vector3f(0.0f, 0.0f, -1.0f)).normalize();
+			Vector3f rotatedGrip = weaponRot.transform(new Vector3f(gripLocalM));
+			Vector3f weaponOrigin = new Vector3f(anchorWorld).sub(rotatedGrip);
+			Vector3f rPole = torsoQ.transform(new Vector3f(0.75f, -0.45f, in.rollProne() ? 0.35f : -0.35f)).normalize();
+			Vector3f lPole = torsoQ.transform(new Vector3f(-0.75f, -0.45f, in.rollProne() ? 0.35f : -0.35f)).normalize();
+			return new ThirdPersonRiflePlacement(weaponOrigin, weaponRot, boreDir, true, rPole, lPole);
+		}
 
 		// Base orientation aligned strictly along 3D look vector (-Z = bore downrange)
 		float finalYawDeg = aimYawDeg;
@@ -1055,37 +1111,48 @@ public final class WeaponWorldRenderer {
 		Vector3f lPole = new Vector3f(-0.44f, -0.88f, 0.18f);
 
 		if (in.prone()) {
-			float pronePitch = Math.clamp(aimPitchDeg, -24.0f, 16.0f);
+			float pronePitch = Math.clamp(aimPitchDeg, -22.0f, 14.0f);
 			float proneYaw = aimYawDeg * 0.65f;
 			if (in.crawling()) {
-				// Forward low-crawl: rifle stays aimed forward with mild ergonomic cant clear of grass (NEVER 90 deg sideways!)
-				float phase = in.walkPos() * 0.85f + in.timeSec() * 4.8f;
+				// Grounded military low-crawl: rifle cradled low & forward along forearms just clear of grass!
+				float phase = in.walkPos() * 0.85f + in.timeSec() * 3.8f;
 				float cSin = (float) Math.sin(phase);
-				finalYawDeg = proneYaw - 11.0f * sideSign + cSin * 2.5f;
-				finalPitchDeg = -4.0f + cSin * 1.8f;
-				finalRollDeg = -13.0f * sideSign + cSin * 2.5f;
+				finalYawDeg = proneYaw - 14.0f * sideSign + cSin * 2.0f;
+				finalPitchDeg = -2.5f + cSin * 1.4f;
+				finalRollDeg = -15.0f * sideSign + cSin * 2.0f;
 				anchorPos.set(
-					rightShoulderPos.x - 0.10f * sideSign + cSin * 0.025f,
-					Math.max(rightShoulderPos.y + 0.11f, 0.34f),
-					rightShoulderPos.z - 0.25f + (float) Math.cos(phase) * 0.03f
+					rightShoulderPos.x - 0.12f * sideSign + cSin * 0.020f,
+					Math.max(rightShoulderPos.y + 0.025f, 0.215f),
+					rightShoulderPos.z - 0.34f + (float) Math.cos(phase) * 0.025f
 				);
-				rPole.set(0.80f, -0.56f, 0.14f);
-				lPole.set(-0.60f, -0.76f, 0.14f);
-			} else {
-				// Grounded prone aiming (matches real soldier Photo 8): buttstock in shoulder pocket, bore straight downrange,
-				// support elbow stacked directly underneath handguard on the ground!
+				rPole.set(0.82f, -0.54f, 0.16f);
+				lPole.set(-0.66f, -0.72f, 0.16f);
+			} else if (in.adsActive()) {
+				// Grounded prone ADS: headOriginPos.y is EYE level (~0.52 m), so seat pistol grip ~0.165 m BELOW eye level
+				// so the optic sits dead-on at eye level, buttstock in right shoulder pocket, elbows planted near grass!
 				finalYawDeg = proneYaw;
-				finalPitchDeg = pronePitch - kick * 3.5f;
-				finalRollDeg = (in.adsActive() ? -4.5f : -2.5f) * sideSign;
-				float aimLiftY = in.adsActive() ? 0.175f : 0.135f;
-				float eyeBlend = in.adsActive() ? 0.32f : 0.18f;
+				finalPitchDeg = pronePitch - kick * 3.0f;
+				finalRollDeg = -4.5f * sideSign;
+				float adsGripY = Math.clamp(headOriginPos.y - 0.165f, rightShoulderPos.y + 0.045f, rightShoulderPos.y + 0.125f);
 				anchorPos.set(
-					Mth.lerp(eyeBlend, rightShoulderPos.x - 0.09f * sideSign, headOriginPos.x + 0.07f * sideSign),
-					Math.max(rightShoulderPos.y + aimLiftY, in.adsActive() ? 0.42f : 0.37f),
-					rightShoulderPos.z - 0.24f + obsZ * 0.7f + kick * 0.032f
+					headOriginPos.x + 0.050f * sideSign,
+					adsGripY,
+					rightShoulderPos.z - 0.355f + obsZ * 0.7f + kick * 0.028f
 				);
-				rPole.set(0.78f, -0.58f, 0.14f);
-				lPole.set(-0.14f, -0.96f, 0.10f);
+				rPole.set(0.76f, -0.62f, 0.12f);
+				lPole.set(-0.18f, -0.96f, 0.08f);
+			} else {
+				// Grounded prone hipfire/rest: rifle seated low & forward on magazine/elbows (visibly below brow & distinct from ADS!)
+				finalYawDeg = proneYaw - 4.0f * sideSign;
+				finalPitchDeg = pronePitch + 2.0f - kick * 3.2f;
+				finalRollDeg = -2.0f * sideSign;
+				anchorPos.set(
+					Mth.lerp(0.22f, rightShoulderPos.x - 0.08f * sideSign, headOriginPos.x + 0.06f * sideSign),
+					Math.max(rightShoulderPos.y + 0.030f, 0.225f),
+					rightShoulderPos.z - 0.350f + obsZ * 0.7f + kick * 0.030f
+				);
+				rPole.set(0.80f, -0.58f, 0.16f);
+				lPole.set(-0.48f, -0.86f, 0.12f);
 			}
 		} else if (in.sprinting() || in.tacSprinting()) {
 			// Clean athletic low-ready carry across chest (matches real soldier Photo 10): muzzle safely angled down-forward
@@ -1267,7 +1334,7 @@ public final class WeaponWorldRenderer {
 		float obs01 = visual != null ? visual.obstructionQ() / 255.0f : 0.0f;
 		float obsRetractZ = obs01 > 0.02f ? (0.18f * smoothstep(obs01)) : 0.0f;
 		ThirdPersonRiflePlacement placement = solveThirdPersonRiflePlacement(
-			primaryShoulder, headOrigin, in, gripLocalM, obsRetractZ, leftHandWeapon
+			primaryShoulder, headOrigin, in, gripLocalM, obsRetractZ, leftHandWeapon, skel.torsoM()
 		);
 
 		Vector3f primaryWristTarget = placement.weaponRot().transform(new Vector3f(gripLocalM)).add(placement.weaponOrigin());

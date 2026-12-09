@@ -1274,8 +1274,14 @@ public final class EquipmentWorldRenderer {
 				Sector0ClientMod.weaponClientState().clearProjectedOcularLens();
 				return;
 			}
-			String rawMainId = EquipmentAssetRegistry.resolveHeldItemId(mainStack).orElse(null);
-			if (WeaponAssetRegistry.isWeaponId(rawMainId)) {
+			// Use the live selected hotbar stack (NOT vanilla ItemInHandRenderer's stale decaying fph.mainHandItem)
+			// so finishing PUT_AWAY never pops the old rifle back upright for ~1 s while vanilla handHeight resets!
+			ItemStack liveMainStack = mc.player.getMainHandItem();
+			if (!ItemStack.isSameItemSameComponents(liveMainStack, mainStack)) {
+				fph.mainHandItem = liveMainStack;
+			}
+			String liveMainId = EquipmentAssetRegistry.resolveHeldItemId(liveMainStack).orElse(null);
+			if (WeaponAssetRegistry.isWeaponId(liveMainId)) {
 				WeaponWorldRenderer.submitFirstPersonWeapon(partialTicks, poseStack, collector, playerState, fph);
 				return;
 			}

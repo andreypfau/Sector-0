@@ -32,7 +32,22 @@ use sector0_server::Sector0ServerPlugin;
 const LOG_FILTER: &str = "sector0_server=info,mcrs_minecraft_server=info,mcrs_minecraft_engine=info,mcrs_minecraft_network=warn";
 
 fn main() -> AppExit {
-    let runtime = match tokio::runtime::Runtime::new() {
+    // Cap Tokio I/O worker threads on high-core Linux hosts (e.g. 20 vCPUs) so async networking
+    // never starves Bevy's tick & worldgen compute pools via excessive context switching.
+    let tokio_workers = std::env::var("MCRS_TOKIO_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get().clamp(2, 6))
+                .unwrap_or(4)
+        });
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(tokio_workers)
+        .enable_all()
+        .build()
+    {
         Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("async runtime failed to start: {error}");

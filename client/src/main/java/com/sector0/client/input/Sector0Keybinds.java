@@ -257,8 +257,11 @@ public final class Sector0Keybinds {
 	}
 
 	private static boolean keybindMigrationDone;
-	private static float lastTrackedCameraYawDeg = Float.NaN;
-	private static float recentCameraYawImpulseDeg;
+	private static int proneCrawlHoldTicks;
+	private static float hotBarrelTickCooldownS;
+	private static float hotBarrelSizzleCooldownS;
+	private static double lastPronePosX = Double.NaN;
+	private static double lastPronePosZ = Double.NaN;
 
 	private static void migrateStaleKeybindCollisions(Minecraft client) {
 		if (keybindMigrationDone || client == null || client.options == null) {
@@ -2708,11 +2711,51 @@ public final class Sector0Keybinds {
 			}
 		}
 		Vec3 dmNow = player.getDeltaMovement();
-		double horizMps = Math.hypot(dmNow.x, dmNow.z) * 20.0;
-		// Velocity hysteresis on localCrawling (enter > 0.32 m/s, exit < 0.14 m/s) prevents prone rifle crawl jitter!
-		boolean nowCrawling = ws.getLocalStance() == PlayerStance.PRONE
-			&& (ws.isLocalCrawling() ? horizMps > 0.14 : horizMps > 0.32);
+		double posDispMps = (Double.isFinite(lastPronePosX) && Double.isFinite(lastPronePosZ))
+			? Math.hypot(player.getX() - lastPronePosX, player.getZ() - lastPronePosZ) * 20.0
+			: 0.0;
+		lastPronePosX = player.getX();
+		lastPronePosZ = player.getZ();
+		double horizMps = Math.max(Math.hypot(dmNow.x, dmNow.z) * 20.0, posDispMps);
+		boolean moveKeyDown = client.options.keyUp.isDown() || client.options.keyDown.isDown()
+			|| client.options.keyLeft.isDown() || client.options.keyRight.isDown();
+		// Rock-solid crawl hysteresis combining actual displacement + WASD intent + 4-tick exit hold (ZERO 1P crawl weapon jitter!)
+		boolean nowCrawling = false;
+		if (ws.getLocalStance() == PlayerStance.PRONE && !ws.physics().isRolling()) {
+			if ((moveKeyDown && horizMps > 0.08) || horizMps > 0.24) {
+				proneCrawlHoldTicks = 4;
+				nowCrawling = true;
+			} else if (proneCrawlHoldTicks > 0 && (moveKeyDown || horizMps > 0.05)) {
+				proneCrawlHoldTicks--;
+				nowCrawling = true;
+			} else {
+				proneCrawlHoldTicks = 0;
+			}
+		} else {
+			proneCrawlHoldTicks = 0;
+		}
 		ws.setLocalCrawling(nowCrawling);
+
+		// Organic hot-barrel thermal cooling ticks & faint hot-steel sizzle when holding a heated firearm
+		hotBarrelTickCooldownS = Math.max(0.0f, hotBarrelTickCooldownS - 0.05f);
+		hotBarrelSizzleCooldownS = Math.max(0.0f, hotBarrelSizzleCooldownS - 0.05f);
+		if (ws.isHoldingFirearm()) {
+			float barrelHeat = ws.heat01();
+			if (barrelHeat >= 0.22f && hotBarrelTickCooldownS <= 0.0f) {
+				float intensity = Math.clamp((barrelHeat - 0.20f) / 0.80f, 0.0f, 1.0f);
+				float vol = 0.18f + 0.42f * intensity;
+				float pitch = 0.90f + (float) ((nowMs % 17L) * 0.012f);
+				playWeaponUiSound(client, Sector0AudioEngine.WEAPON_BARREL_HOT_TICK, pitch, vol);
+				hotBarrelTickCooldownS = 2.6f - 1.75f * intensity + ((nowMs % 7L) * 0.08f);
+			}
+			boolean wetOrSuperhot = barrelHeat >= 0.46f
+				|| (barrelHeat >= 0.26f && (player.isInWater() || (client.level != null && client.level.isRainingAt(player.blockPosition()))));
+			if (wetOrSuperhot && hotBarrelSizzleCooldownS <= 0.0f) {
+				float intensity = Math.clamp((barrelHeat - 0.24f) / 0.76f, 0.15f, 1.0f);
+				playWeaponUiSound(client, Sector0AudioEngine.WEAPON_BARREL_HOT_SIZZLE, 0.95f + (nowMs % 5L) * 0.025f, 0.22f + 0.36f * intensity);
+				hotBarrelSizzleCooldownS = 3.2f - 1.4f * intensity;
+			}
+		}
 
 		// 3-Move Parkour: track airborne Space release for 2-block wall climb & step active smooth kinematic arc
 		ParkourController parkour = Sector0ClientMod.parkourController();
@@ -2750,19 +2793,8 @@ public final class Sector0Keybinds {
 			parkour.isLandingAudioSuppressed() ? 0.0f : (float) (dmNow.y * 20.0)
 		);
 
-		// Track recent horizontal camera yaw turn impulse so prone lateral barrel roll naturally follows camera tilt/turn!
-		float curCamYaw = player.getYRot();
-		if (Float.isFinite(lastTrackedCameraYawDeg)) {
-			float dYaw = net.minecraft.util.Mth.wrapDegrees(curCamYaw - lastTrackedCameraYawDeg);
-			if (Math.abs(dYaw) > 0.35f) {
-				recentCameraYawImpulseDeg = Math.clamp(recentCameraYawImpulseDeg * 0.45f + dYaw, -45.0f, 45.0f);
-			} else {
-				recentCameraYawImpulseDeg *= 0.72f;
-			}
-		}
-		lastTrackedCameraYawDeg = curCamYaw;
-
 		// Tactical Combat Roll (CapsLock or QA fpe pulse) — works ARMED AND UNARMED, standing, crouching, or prone!
+		// Prone barrel roll direction is driven strictly by A/D (default right when neither held).
 		boolean rollPressed = (weaponRoll != null && weaponRoll.consumeClick()) || qa.fpe();
 		if (rollPressed && player.onGround() && !player.isInWater() && ws.canLocalRoll()) {
 			float moveFwd = (client.options.keyUp.isDown() ? 1.0f : 0.0f) - (client.options.keyDown.isDown() ? 1.0f : 0.0f);
@@ -2770,14 +2802,7 @@ public final class Sector0Keybinds {
 			boolean isProneRoll = ws.getLocalStance() == PlayerStance.PRONE;
 			float effRight;
 			if (isProneRoll) {
-				// Prone lateral barrel roll follows camera turn/lean direction first, falling back to A/D strafe (default right).
-				if (Math.abs(recentCameraYawImpulseDeg) >= 2.2f) {
-					effRight = recentCameraYawImpulseDeg < 0.0f ? -1.0f : 1.0f;
-				} else if (Math.abs(moveRight) >= 0.15f) {
-					effRight = moveRight < 0.0f ? -1.0f : 1.0f;
-				} else {
-					effRight = 1.0f;
-				}
+				effRight = moveRight < -0.15f ? -1.0f : 1.0f;
 			} else {
 				effRight = (Math.abs(moveRight) < 0.15f && Math.abs(moveFwd) < 0.15f) ? 0.35f : moveRight;
 			}
@@ -3432,8 +3457,12 @@ public final class Sector0Keybinds {
 	}
 
 	private static void playWeaponUiSound(Minecraft client, SoundEvent ev, float pitch) {
+		playWeaponUiSound(client, ev, pitch, 0.85f);
+	}
+
+	private static void playWeaponUiSound(Minecraft client, SoundEvent ev, float pitch, float volume) {
 		if (client != null && client.getSoundManager() != null && ev != null) {
-			client.getSoundManager().play(SimpleSoundInstance.forUI(ev, pitch, 0.85f));
+			client.getSoundManager().play(SimpleSoundInstance.forUI(ev, pitch, Math.clamp(volume, 0.05f, 1.0f)));
 		}
 	}
 
@@ -4136,8 +4165,11 @@ public final class Sector0Keybinds {
 	}
 
 	private static void resetEdges(boolean forceReleasePtt) {
-		lastTrackedCameraYawDeg = Float.NaN;
-		recentCameraYawImpulseDeg = 0.0f;
+		proneCrawlHoldTicks = 0;
+		hotBarrelTickCooldownS = 0.0f;
+		hotBarrelSizzleCooldownS = 0.0f;
+		lastPronePosX = Double.NaN;
+		lastPronePosZ = Double.NaN;
 		prevUseDown = false;
 		prevShiftDown = false;
 		prevJumpDown = false;

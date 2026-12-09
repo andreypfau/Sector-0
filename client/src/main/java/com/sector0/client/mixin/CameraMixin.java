@@ -445,6 +445,7 @@ public abstract class CameraMixin {
 			var parkourCam = Sector0ClientMod.parkourController();
 			float parkourRoll = (firstPersonCam && !downedNow) ? parkourCam.cameraRollOffsetDeg() : 0.0f;
 			float parkourPitch = (firstPersonCam && !downedNow) ? parkourCam.cameraPitchOffsetDeg() : 0.0f;
+			float rollFlipPitch = (firstPersonCam && !downedNow) ? wPhys.rollCameraPitchDeg() : 0.0f;
 			float onFootBobRoll = (firstPersonCam && !downedNow)
 				? (wPhys.cameraBobRollDeg() + wPhys.rollCameraRollDeg() + animCamRoll + flinchRoll
 					+ wPhys.cameraShockRollDeg() + wPhys.physioCameraRollDeg() + parkourRoll)
@@ -457,7 +458,7 @@ public abstract class CameraMixin {
 				);
 			}
 			float onFootJumpLandPitch = (firstPersonCam && !downedNow)
-				? (wPhys.cameraPitchKickDeg() + wPhys.rollCameraPitchDeg() + animCamPitch + flinchPitch
+				? (wPhys.cameraPitchKickDeg() + animCamPitch + flinchPitch
 					+ wPhys.physioCardiacPitchDeg() + gearGlancePitch + parkourPitch)
 				: 0.0f;
 			if (Math.abs(limp.eyeDyM()) > 1e-4f || Math.abs(onFootBobX) > 1e-4f || Math.abs(onFootBobY) > 1e-4f || Math.abs(animCamOffZ) > 1e-4f) {
@@ -502,7 +503,8 @@ public abstract class CameraMixin {
 			float totalYaw = onFootShake.yawDeg() + adsSwayYaw + animCamYaw + flinchYaw;
 			float totalRoll = onFootShake.rollDeg() + limp.rollDeg() + onFootBobRoll
 				+ sector0$smoothDownedRoll + sector0$smoothPainRoll + drugRoll;
-			if (!onFootShake.isZero() || Math.abs(totalPitch) > 1e-4f || Math.abs(totalYaw) > 1e-4f || Math.abs(totalRoll) > 1e-4f) {
+			if (!onFootShake.isZero() || Math.abs(totalPitch) > 1e-4f || Math.abs(totalYaw) > 1e-4f
+				|| Math.abs(totalRoll) > 1e-4f || Math.abs(rollFlipPitch) > 1e-4f) {
 				float viewYaw = this.entity.getViewYRot(partialTick);
 				float viewPitch = this.entity.getViewXRot(partialTick);
 				boolean mirrored = minecraft.options != null && minecraft.options.getCameraType().isMirrored();
@@ -511,9 +513,10 @@ public abstract class CameraMixin {
 				float finalPitch = mirrored
 					? Math.clamp(basePitch + totalPitch, -89.5f, 89.5f)
 					: WeaponProceduralPhysics.clampMinecraftXRotDeg(basePitch + totalPitch, ws.getLocalStance());
-				sector0$applyRotationWithRoll(
+				sector0$applyRotationWithLocalFlip(
 					baseYaw + totalYaw,
 					finalPitch,
+					rollFlipPitch,
 					totalRoll
 				);
 			}
@@ -882,9 +885,22 @@ public abstract class CameraMixin {
 
 	@Unique
 	private void sector0$applyRotationWithRoll(float yawDeg, float pitchDeg, float rollDeg) {
+		sector0$applyRotationWithLocalFlip(yawDeg, pitchDeg, 0.0f, rollDeg);
+	}
+
+	@Unique
+	private void sector0$applyRotationWithLocalFlip(float yawDeg, float pitchDeg, float localFlipPitchDeg, float rollDeg) {
 		this.setRotation(yawDeg, pitchDeg);
-		if (Math.abs(rollDeg) > 1e-4f) {
-			this.rotation.rotateZ((float) Math.toRadians(rollDeg));
+		boolean hasPitchFlip = Math.abs(localFlipPitchDeg) > 1e-4f;
+		boolean hasRoll = Math.abs(rollDeg) > 1e-4f;
+		if (hasPitchFlip || hasRoll) {
+			if (hasPitchFlip) {
+				this.rotation.rotateX((float) Math.toRadians(-localFlipPitchDeg));
+			}
+			if (hasRoll) {
+				this.rotation.rotateZ((float) Math.toRadians(rollDeg));
+			}
+			this.forwards.set(0.0f, 0.0f, -1.0f).rotate(this.rotation);
 			this.up.set(0.0f, 1.0f, 0.0f).rotate(this.rotation);
 			this.left.set(-1.0f, 0.0f, 0.0f).rotate(this.rotation);
 		}

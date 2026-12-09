@@ -1086,8 +1086,6 @@ public final class RagdollNpcManager {
 		float leanDir = finiteOrZero(entry.leanDirRad());
 		float lx = (float) Math.sin(leanDir);
 		float lz = (float) Math.cos(leanDir);
-		float leftX = lz;
-		float leftZ = -lx;
 
 		float[] vel = entry.vel();
 		float[] imp = entry.impulse();
@@ -1104,10 +1102,48 @@ public final class RagdollNpcManager {
 			bz = mtv[2];
 		}
 
-		boolean hadLean = npc.limbs[SoldierLimb.TORSO.index].posed
+		// Derive real bullet/impact travel axis from incoming impulse/velocity first, falling back to leanDirRad
+		float rawImpX = finiteOrZero(imp[0]) + finiteOrZero(vel[0]) * 0.55f;
+		float rawImpZ = finiteOrZero(imp[2]) + finiteOrZero(vel[2]) * 0.55f;
+		float rawImpLen = (float) Math.hypot(rawImpX, rawImpZ);
+		float hitDirX;
+		float hitDirZ;
+		if (rawImpLen > 0.15f) {
+			hitDirX = rawImpX / rawImpLen;
+			hitDirZ = rawImpZ / rawImpLen;
+		} else if (Math.abs(lx) + Math.abs(lz) > 0.1f) {
+			hitDirX = lx;
+			hitDirZ = lz;
+		} else {
+			hitDirX = (float) Math.sin(yaw);
+			hitDirZ = (float) Math.cos(yaw);
+		}
+
+		// High-entropy per-NPC/per-shot hash so lined-up NPCs hit from the same angle fall organically & chaotically!
+		int seed = npc.npcId * 73856093 ^ entry.eventSeq() * 19349663
+			^ ((int) Math.round(bx * 100.0) * 83492791) ^ ((int) Math.round(bz * 100.0) * 265443576)
+			^ (entry.destroyedZonesMask() * 97);
+		seed ^= (seed >>> 16);
+		seed *= 0x45d9f3b;
+		seed ^= (seed >>> 16);
+		int archetype = Math.floorMod(seed, 6);
+		float jitterAngle = (((seed >>> 4) & 255) / 255.0f - 0.5f) * 0.85f;
+		float cosJ = (float) Math.cos(jitterAngle);
+		float sinJ = (float) Math.sin(jitterAngle);
+		float chaosDirX = hitDirX * cosJ - hitDirZ * sinJ;
+		float chaosDirZ = hitDirX * sinJ + hitDirZ * cosJ;
+		float chaosSideX = chaosDirZ;
+		float chaosSideZ = -chaosDirX;
+		float chaosSign = ((seed >>> 12) & 1) == 0 ? 1.0f : -1.0f;
+		float energyScale = 0.85f + (((seed >>> 13) & 63) / 63.0f) * 0.55f;
+
+		// Start PBD ragdoll seamlessly from the live STANDING, LEANING, or GETTING_UP limb pose (ZERO death teleport!)
+		boolean hadLivePose = npc.limbs[SoldierLimb.TORSO.index].posed
 			&& npc.limbs[SoldierLimb.TORSO.index].y > groundY + 0.25
-			&& npc.prevPosture == NpcPosture.LEANING;
-		if (hadLean) {
+			&& (npc.prevPosture == NpcPosture.STANDING
+				|| npc.prevPosture == NpcPosture.LEANING
+				|| npc.prevPosture == NpcPosture.GETTING_UP);
+		if (hadLivePose) {
 			LimbPose torso = npc.limbs[SoldierLimb.TORSO.index];
 			LimbPose head = npc.limbs[SoldierLimb.HEAD.index];
 			LimbPose lArm = npc.limbs[SoldierLimb.LEFT_ARM.index];
@@ -1115,18 +1151,120 @@ public final class RagdollNpcManager {
 			LimbPose lLeg = npc.limbs[SoldierLimb.LEFT_LEG.index];
 			LimbPose rLeg = npc.limbs[SoldierLimb.RIGHT_LEG.index];
 
+			// Differential directional bullet impulse + chaotic fall archetype (head whip, shoulder twist, knee buckle)
+			float impMag = Math.max(1.35f, Math.min(3.8f, rawImpLen)) * energyScale;
+			float headKick;
+			float chestKick;
+			float pelvisKick;
+			float spinTorque;
+			float lateralSlump;
+			float kneeBuckle;
+			float armFlailY;
+			switch (archetype) {
+				case 0 -> { // Crumple-down headshot: head snaps back along bullet vector, knees fold forward-sideways
+					headKick = impMag * 1.45f;
+					chestKick = impMag * 0.95f;
+					pelvisKick = impMag * 0.28f;
+					spinTorque = chaosSign * 0.95f;
+					lateralSlump = chaosSign * 0.55f;
+					kneeBuckle = -0.75f;
+					armFlailY = 0.25f;
+				}
+				case 1 -> { // Clockwise torso twist collapse
+					headKick = impMag * 1.25f;
+					chestKick = impMag * 1.10f;
+					pelvisKick = impMag * 0.50f;
+					spinTorque = 1.95f;
+					lateralSlump = 0.90f;
+					kneeBuckle = 0.35f;
+					armFlailY = 0.55f;
+				}
+				case 2 -> { // Counter-clockwise shoulder spin collapse
+					headKick = impMag * 1.25f;
+					chestKick = impMag * 1.10f;
+					pelvisKick = impMag * 0.50f;
+					spinTorque = -1.95f;
+					lateralSlump = -0.90f;
+					kneeBuckle = -0.35f;
+					armFlailY = 0.55f;
+				}
+				case 3 -> { // Violent backward whip along bullet trajectory with arms flailing outward
+					headKick = impMag * 1.75f;
+					chestKick = impMag * 1.35f;
+					pelvisKick = impMag * 0.72f;
+					spinTorque = chaosSign * 0.65f;
+					lateralSlump = chaosSign * 0.45f;
+					kneeBuckle = 0.15f;
+					armFlailY = 0.95f;
+				}
+				case 4 -> { // Staggered forward-angled fold (hips kick back, chest drops over knees)
+					headKick = impMag * 0.75f;
+					chestKick = impMag * 0.65f;
+					pelvisKick = -impMag * 0.48f;
+					spinTorque = chaosSign * 1.35f;
+					lateralSlump = chaosSign * 1.15f;
+					kneeBuckle = -0.55f;
+					armFlailY = -0.15f;
+				}
+				default -> { // Sideways ragdoll slump perpendicular to bullet line
+					headKick = impMag * 1.05f;
+					chestKick = impMag * 0.85f;
+					pelvisKick = impMag * 0.35f;
+					spinTorque = chaosSign * 1.45f;
+					lateralSlump = chaosSign * 1.65f;
+					kneeBuckle = chaosSign * 0.45f;
+					armFlailY = 0.35f;
+				}
+			}
+
 			Vector3f tUp = torso.rot.transform(new Vector3f(0.0f, 1.0f, 0.0f));
-			npc.nodes[N_PELVIS].set(torso.x - tUp.x * 0.34, Math.max(groundY + 0.16, torso.y - tUp.y * 0.34), torso.z - tUp.z * 0.34, vx * 0.85f, vy, vz * 0.85f);
-			npc.nodes[N_CHEST].set(torso.x + tUp.x * 0.34, Math.max(groundY + 0.20, torso.y + tUp.y * 0.34), torso.z + tUp.z * 0.34, vx * 1.10f, vy, vz * 1.10f);
-			npc.nodes[N_HEAD].set(head.x, Math.max(groundY + 0.24, head.y), head.z, vx * 1.18f, vy, vz * 1.18f);
-			npc.nodes[N_LHAND].set(lArm.x + leftX * 0.22, Math.max(groundY + 0.14, lArm.y), lArm.z + leftZ * 0.22, vx + leftX * 1.1f, vy, vz + leftZ * 1.1f);
-			npc.nodes[N_RHAND].set(rArm.x - leftX * 0.22, Math.max(groundY + 0.14, rArm.y), rArm.z - leftZ * 0.22, vx - leftX * 1.1f, vy, vz - leftZ * 1.1f);
-			npc.nodes[N_LFOOT].set(lLeg.x, Math.max(groundY + 0.13, lLeg.y - 0.32), lLeg.z, vx * 0.5f, vy * 0.3f, vz * 0.5f);
-			npc.nodes[N_RFOOT].set(rLeg.x, Math.max(groundY + 0.13, rLeg.y - 0.32), rLeg.z, vx * 0.6f, vy * 0.3f, vz * 0.6f);
+			float pelVx = clampSpeed(vx * 0.45f + chaosDirX * pelvisKick + chaosSideX * (lateralSlump * 0.45f));
+			float pelVz = clampSpeed(vz * 0.45f + chaosDirZ * pelvisKick + chaosSideZ * (lateralSlump * 0.45f));
+			float chVx = clampSpeed(vx * 0.55f + chaosDirX * chestKick + chaosSideX * lateralSlump);
+			float chVz = clampSpeed(vz * 0.55f + chaosDirZ * chestKick + chaosSideZ * lateralSlump);
+			float hdVx = clampSpeed(vx * 0.65f + chaosDirX * headKick + chaosSideX * (lateralSlump * 1.25f));
+			float hdVz = clampSpeed(vz * 0.65f + chaosDirZ * headKick + chaosSideZ * (lateralSlump * 1.25f));
+
+			npc.nodes[N_PELVIS].set(
+				torso.x - tUp.x * 0.34, Math.max(groundY + 0.16, torso.y - tUp.y * 0.34), torso.z - tUp.z * 0.34,
+				pelVx, clampSpeed(vy * 0.40f - 0.35f), pelVz
+			);
+			npc.nodes[N_CHEST].set(
+				torso.x + tUp.x * 0.34, Math.max(groundY + 0.20, torso.y + tUp.y * 0.34), torso.z + tUp.z * 0.34,
+				chVx, clampSpeed(vy * 0.55f + 0.25f), chVz
+			);
+			npc.nodes[N_HEAD].set(
+				head.x, Math.max(groundY + 0.24, head.y), head.z,
+				hdVx, clampSpeed(vy * 0.70f + 0.48f), hdVz
+			);
+			npc.nodes[N_LHAND].set(
+				lArm.x, Math.max(groundY + 0.14, lArm.y - 0.22), lArm.z,
+				clampSpeed(chVx + chaosSideX * 0.95f + chaosDirX * (0.45f + spinTorque)),
+				clampSpeed(vy * 0.50f + armFlailY),
+				clampSpeed(chVz + chaosSideZ * 0.95f + chaosDirZ * (0.45f + spinTorque))
+			);
+			npc.nodes[N_RHAND].set(
+				rArm.x, Math.max(groundY + 0.14, rArm.y - 0.22), rArm.z,
+				clampSpeed(chVx - chaosSideX * 0.95f + chaosDirX * (0.35f - spinTorque)),
+				clampSpeed(vy * 0.50f + armFlailY * 0.7f),
+				clampSpeed(chVz - chaosSideZ * 0.95f + chaosDirZ * (0.35f - spinTorque))
+			);
+			npc.nodes[N_LFOOT].set(
+				lLeg.x, Math.max(groundY + 0.13, lLeg.y - 0.34), lLeg.z,
+				clampSpeed(vx * 0.15f + chaosDirX * kneeBuckle + chaosSideX * 0.35f),
+				clampSpeed(vy * 0.15f),
+				clampSpeed(vz * 0.15f + chaosDirZ * kneeBuckle + chaosSideZ * 0.35f)
+			);
+			npc.nodes[N_RFOOT].set(
+				rLeg.x, Math.max(groundY + 0.13, rLeg.y - 0.34), rLeg.z,
+				clampSpeed(vx * 0.15f - chaosDirX * (kneeBuckle * 0.7f) - chaosSideX * 0.35f),
+				clampSpeed(vy * 0.15f),
+				clampSpeed(vz * 0.15f - chaosDirZ * (kneeBuckle * 0.7f) - chaosSideZ * 0.35f)
+			);
 		} else {
-			// Initialize falling into a natural asymmetric sprawl; if a solid wall blocks fallX/fallZ, deflect along the wall!
-			float fallX = (Math.abs(lx) + Math.abs(lz) > 0.1f) ? lx : (float) Math.sin(yaw);
-			float fallZ = (Math.abs(lx) + Math.abs(lz) > 0.1f) ? lz : (float) Math.cos(yaw);
+			// Fallback for freshly streamed already-dead corpses: natural wall-safe asymmetric sprawl along chaosDir!
+			float fallX = chaosDirX;
+			float fallZ = chaosDirZ;
 			if (world != null && HumanoidRagdollSolver.PbdSkeleton.resolveVoxelSphere(
 				world, bx + fallX * 0.65, baseY + 0.85, bz + fallZ * 0.65, 0.26, mtv
 			)) {
@@ -1138,7 +1276,6 @@ public final class RagdollNpcManager {
 					wnz /= wnLen;
 					double into = fallX * wnx + fallZ * wnz;
 					if (into < 0.0) {
-						// Slide chest/head parallel/away from wall face instead of spawning inside brick blocks!
 						fallX = (float) (fallX - into * 1.35 * wnx);
 						fallZ = (float) (fallZ - into * 1.35 * wnz);
 						float fl = (float) Math.hypot(fallX, fallZ);
@@ -1154,7 +1291,7 @@ public final class RagdollNpcManager {
 			}
 			float sideX = fallZ;
 			float sideZ = -fallX;
-			int poseStyle = Math.floorMod(npc.npcId * 29 + entry.eventSeq() * 13, 4);
+			int poseStyle = Math.floorMod(seed, 4);
 			float sideBias = switch (poseStyle) {
 				case 0 -> 0.14f;
 				case 1 -> -0.22f;

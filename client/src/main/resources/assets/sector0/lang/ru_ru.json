@@ -201,6 +201,8 @@
   "subtitles.sector0.weapon.attach_click": "Установка обвеса",
   "subtitles.sector0.weapon.ammo_box_open": "Открытие пачки патронов",
   "subtitles.sector0.weapon.barrel_bump": "Ствол задел стену",
+  "subtitles.sector0.weapon.barrel_hot_tick": "Раскалённый ствол остывает",
+  "subtitles.sector0.weapon.barrel_hot_sizzle": "Раскалённый ствол шипит",
   "subtitles.sector0.weapon.rest_touch": "Упор оружия на укрытие",
   "subtitles.sector0.weapon.tactical_switch": "Щелчок тактического блока",
   "subtitles.sector0.weapon.casing_545_bounce": "Звон стальной гильзы",

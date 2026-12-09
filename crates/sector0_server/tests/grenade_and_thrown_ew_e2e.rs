@@ -848,7 +848,8 @@ fn armor_slot_filtering_only_counts_fpv_goggles_in_head_slot_39() {
     assert_eq!(server.count_item_anywhere(player, ITEM_ID_FPV_GOGGLES), 1);
     server.force_creative_slot(player, None, HEAD_ARMOR_SLOT as u16);
 
-    // 2) fpv_goggles in wrong armor slot (feet slot 36) -> ignored (false, count == 0, unconsumable).
+    // 2) fpv_goggles in wrong armor slot (feet slot 36) -> Block 8 gear guard actively evicts unauthorized
+    //    vanilla armor-slot items out of slot 36 back into main inventory so slot 36 never holds gear!
     server.force_creative_slot(player, Some(ITEM_ID_FPV_GOGGLES), 36);
     assert!(
         server
@@ -856,18 +857,11 @@ fn armor_slot_filtering_only_counts_fpv_goggles_in_head_slot_39() {
             .get::<Slots>(player)
             .unwrap()
             .get(36)
-            .is_some(),
-        "test precondition: slot 36 populated"
+            .is_none(),
+        "feet armor slot 36 must stay protected and eject unauthorized items"
     );
-    assert!(
-        !server.has_item_anywhere(player, ITEM_ID_FPV_GOGGLES),
-        "fpv_goggles in feet armor slot 36 must return false"
-    );
-    assert_eq!(server.count_item_anywhere(player, ITEM_ID_FPV_GOGGLES), 0);
-    assert!(!server.consume_item(player, ITEM_ID_FPV_GOGGLES, 1, None));
-    server.force_creative_slot(player, None, 36);
 
-    // 3) non-goggle item (uav_tablet) in HEAD_ARMOR_SLOT (39) -> ignored (false, count == 0, unconsumable).
+    // 3) non-goggle item (uav_tablet) in HEAD_ARMOR_SLOT (39) -> likewise ejected from slot 39!
     server.force_creative_slot(player, Some(ITEM_ID_UAV_TABLET), HEAD_ARMOR_SLOT as u16);
     assert!(
         server
@@ -875,15 +869,9 @@ fn armor_slot_filtering_only_counts_fpv_goggles_in_head_slot_39() {
             .get::<Slots>(player)
             .unwrap()
             .get(HEAD_ARMOR_SLOT)
-            .is_some(),
-        "test precondition: slot 39 populated with uav_tablet"
+            .is_none(),
+        "non-goggle uav_tablet must be ejected from protected helmet slot 39"
     );
-    assert!(
-        !server.has_item_anywhere(player, ITEM_ID_UAV_TABLET),
-        "non-goggle uav_tablet in helmet slot 39 must return false"
-    );
-    assert_eq!(server.count_item_anywhere(player, ITEM_ID_UAV_TABLET), 0);
-    assert!(!server.consume_item(player, ITEM_ID_UAV_TABLET, 1, None));
 }
 
 #[test]

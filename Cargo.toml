@@ -49,6 +49,12 @@ opt-level = 3
 [profile.dev.package.symphonia-metadata]
 opt-level = 3
 
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
 [workspace.dependencies]
 glam = "0.30"
 serde = { version = "1", features = ["derive"] }
@@ -59,7 +65,7 @@ tokio = { version = "1.48", features = ["full"] }
 tracing-subscriber = "0.3"
 bevy_app = "0.20.1"
 bevy_asset = "0.20.1"
-bevy_ecs = { version = "0.20.1", features = ["debug"] }
+bevy_ecs = "0.20.1"
 bevy_log = "0.20.1"
 bevy_math = "0.20.1"
 bevy_state = "0.20.1"

@@ -65,7 +65,8 @@ public final class ArticulatedPlayerPose {
 			pose11.rightLegUpper(),
 			pose11.rightLegLower(),
 			pose11.leftLegUpper(),
-			pose11.leftLegLower()
+			pose11.leftLegLower(),
+			pose11.proneBarrelRoll()
 		);
 	}
 
@@ -176,8 +177,49 @@ public final class ArticulatedPlayerPose {
 		float proneTransition01,
 		float kneeTuck01,
 		float proneTurnShuffle01,
-		float fireKick01
+		float fireKick01,
+		float landingCompression01
 	) {
+		public PoseInput(
+			float walkPos,
+			float walkSpeed01,
+			float headYawRelDeg,
+			float headPitchDeg,
+			float timeSec,
+			boolean holdingFirearm,
+			boolean holdingItemRight,
+			boolean holdingItemLeft,
+			boolean adsActive,
+			boolean sprinting,
+			boolean tacSprinting,
+			boolean crouching,
+			boolean prone,
+			boolean crawling,
+			boolean rolling,
+			boolean rollProne,
+			boolean airborne,
+			boolean downed,
+			int limpMode,
+			int actionKind,
+			float actionProgress01,
+			float rollDirX,
+			float rollDirZ,
+			float rollProgress01,
+			float proneTransition01,
+			float kneeTuck01,
+			float proneTurnShuffle01,
+			float fireKick01
+		) {
+			this(
+				walkPos, walkSpeed01, headYawRelDeg, headPitchDeg, timeSec,
+				holdingFirearm, holdingItemRight, holdingItemLeft, adsActive,
+				sprinting, tacSprinting, crouching, prone, crawling,
+				rolling, rollProne, airborne, downed, limpMode,
+				actionKind, actionProgress01, rollDirX, rollDirZ, rollProgress01,
+				proneTransition01, kneeTuck01, proneTurnShuffle01, fireKick01,
+				0.0f
+			);
+		}
 		public static PoseInput fromBodyAnimSync(
 			PlayerBodyAnimSync sync,
 			float walkPos,
@@ -296,8 +338,8 @@ public final class ArticulatedPlayerPose {
 		}
 		BonePose ru = pose.rightArmUpper();
 		BonePose lu = pose.leftArmUpper();
-		float rZ = Math.max(ru.rotZDeg(), 0.0f) + 4.5f;
-		float lZ = Math.min(lu.rotZDeg(), 0.0f) - 4.5f;
+		float rZ = Math.max(ru.rotZDeg(), 0.0f) + 3.2f;
+		float lZ = Math.min(lu.rotZDeg(), 0.0f) - 3.2f;
 		return new Pose11(
 			pose.pelvis(), pose.torso(), pose.head(),
 			new BonePose(ru.posX(), ru.posY(), ru.posZ(), ru.rotXDeg(), ru.rotYDeg(), rZ),
@@ -436,12 +478,12 @@ public final class ArticulatedPlayerPose {
 		// Arms: upper (rotX negative = reach forward, positive = swing back; right rotZ > 0 / left rotZ < 0 = OUTWARD abduction!)
 		float rArmUX = -4.0f + breath * 1.2f;
 		float rArmUY = 0.0f;
-		float rArmUZ = 10.5f;
+		float rArmUZ = 6.5f;
 		float rElbow = 14.0f;
 
 		float lArmUX = -4.0f + breath * 1.2f;
 		float lArmUY = 0.0f;
-		float lArmUZ = -10.5f;
+		float lArmUZ = -6.5f;
 		float lElbow = 14.0f;
 
 		// Legs: upper (rotX negative = swing leg forward, positive = swing leg back) + lower knee flex [0..135]
@@ -483,16 +525,16 @@ public final class ArticulatedPlayerPose {
 			float fwdSign = in.rollDirZ() > 0.05f ? -1.0f : 1.0f;
 			if (in.rollProne()) {
 				return new Pose11(
-					new BonePose(0.0f, -0.635f + 0.055f * arch, 0.0f, 89.0f, 0.0f, 360.0f * smoothU * sideSign),
+					new BonePose(0.0f, -0.565f + 0.055f * arch, 0.0f, 88.0f, 0.0f, 360.0f * smoothU * sideSign),
 					BonePose.rot(3.0f, 0.0f, 0.0f),
 					BonePose.rot(-54.0f, 0.0f, 0.0f),
 					BonePose.rot(-76.0f, -18.0f, 10.0f),
 					BonePose.flex(108.0f),
 					BonePose.rot(-76.0f, 18.0f, -10.0f),
 					BonePose.flex(108.0f),
-					BonePose.rot(-4.0f, -22.0f, 6.0f),
+					BonePose.rot(4.0f, -22.0f, 6.0f),
 					BonePose.flex(16.0f),
-					BonePose.rot(-4.0f, 22.0f, -6.0f),
+					BonePose.rot(4.0f, 22.0f, -6.0f),
 					BonePose.flex(16.0f),
 					true
 				);
@@ -528,15 +570,15 @@ public final class ArticulatedPlayerPose {
 			float cCos = (float) Math.cos(crawlPhase) * crawlAmp;
 			float shuffle = (float) Math.sin(t * 7.0f) * Math.clamp(safe(in.proneTurnShuffle01()), 0.0f, 1.0f);
 
-			// Mid-transition kneeling/elbows drop (proneT in 0.05..0.90) + flush ground contact (ZERO levitation!)
+			// Mid-transition kneeling/elbows drop (proneT in 0.05..0.90) + flush ground contact (pelvis Y = 0.175 m so boots/shins NEVER sink into grass!)
 			float kneelPeak = (float) Math.sin(proneT * Math.PI);
-			float pY = -0.645f * proneT - 0.04f * kneelPeak;
-			float pRX = 89.5f * proneT;
-			float pRZ = cSin * 4.0f;
+			float pY = -0.575f * proneT - 0.03f * kneelPeak;
+			float pRX = 87.5f * proneT;
+			float pRZ = cSin * 3.5f;
 
-			// Arms held clear of ground block: aimed forward on rifle when bracing/shooting, or alternating army-crawl reach!
+			// Arms held clear of ground block: realistic military prone shooting (elbows planted low & forward) or low-crawl!
 			float kick = Math.clamp(safe(in.fireKick01()), 0.0f, 1.0f);
-			float aimPitchBias = Math.clamp(headPitch, -28.0f, 30.0f) * 0.58f;
+			float aimPitchBias = Math.clamp(headPitch, -24.0f, 22.0f) * 0.48f;
 			float rAU;
 			float lAU;
 			float rElb;
@@ -544,20 +586,20 @@ public final class ArticulatedPlayerPose {
 			float rUY;
 			float lUY;
 			if (in.holdingFirearm() && !in.crawling()) {
-				// Braced prone shooting posture: right grip tucked near cheek/shoulder, left extended forward downrange!
-				rAU = -114.0f + aimPitchBias - kick * 6.0f;
-				lAU = -134.0f + aimPitchBias - kick * 4.5f;
-				rElb = 74.0f + kick * 8.0f;
-				lElb = 38.0f + kick * 4.0f;
-				rUY = -18.0f;
-				lUY = 20.0f;
+				// Grounded military prone shooting posture: elbows tucked low near ground, forearms reaching forward into stock & handguard!
+				rAU = (in.adsActive() ? -122.0f : -116.0f) + aimPitchBias - kick * 5.0f;
+				lAU = (in.adsActive() ? -144.0f : -138.0f) + aimPitchBias - kick * 3.5f;
+				rElb = (in.adsActive() ? 86.0f : 74.0f) + kick * 6.0f;
+				lElb = (in.adsActive() ? 50.0f : 42.0f) + kick * 3.0f;
+				rUY = -16.0f;
+				lUY = 18.0f;
 			} else if (in.holdingFirearm()) {
-				rAU = -124.0f + cSin * 12.0f;
-				lAU = -130.0f + cSin * 10.0f;
-				rElb = 82.0f + cCos * 10.0f;
-				lElb = 68.0f - cCos * 8.0f;
-				rUY = -18.0f;
-				lUY = 24.0f;
+				rAU = -126.0f + cSin * 10.0f;
+				lAU = -134.0f + cSin * 9.0f;
+				rElb = 80.0f + cCos * 8.0f;
+				lElb = 64.0f - cCos * 7.0f;
+				rUY = -16.0f;
+				lUY = 20.0f;
 			} else {
 				rAU = -118.0f - cSin * 26.0f;
 				lAU = -118.0f + cSin * 26.0f;
@@ -585,38 +627,45 @@ public final class ArticulatedPlayerPose {
 				}
 			}
 
-			// Authentic commando low-crawl legs: hips externally rotated (rotY = -74/+74 deg) and splayed OUTWARD
-			// so knees bend flat SIDEWAYS along the ground (NEVER kicking heels vertically into the sky!),
-			// while preserving narrow-niche knee fold (up to 100 deg) so boots never clip into rear walls.
+			// Authentic commando low-crawl legs: calibrated for applyBone's Y*X*Z Euler order so moderate external
+			// rotation + positive hip pitch keeps knees & boots strictly ABOVE grass (center Y >= +0.10 m, ZERO underground sink!)
+			// while preserving narrow-niche knee fold so boots never clip into rear walls.
 			float pushR = Math.max(0.0f, -cSin);
 			float pushL = Math.max(0.0f, cSin);
-			float baseKnee = 4.0f + kneelPeak * 76.0f + kneeTuck * 96.0f;
-			float rCrawlKnee = pushR * 44.0f + Math.max(0.0f, shuffle) * 18.0f;
-			float lCrawlKnee = pushL * 44.0f + Math.max(0.0f, -shuffle) * 18.0f;
-			float rLegHip = -pushR * 6.0f - kneeTuck * 28.0f;
-			float lLegHip = -pushL * 6.0f - kneeTuck * 28.0f;
-			float rLegRotY = -58.0f - pushR * 20.0f - kneeTuck * 14.0f;
-			float lLegRotY = 58.0f + pushL * 20.0f + kneeTuck * 14.0f;
-			float rLegSplay = 10.0f + pushR * 26.0f + kneeTuck * 16.0f;
-			float lLegSplay = -10.0f - pushL * 26.0f - kneeTuck * 16.0f;
+			float baseKnee = 4.0f + kneelPeak * 74.0f + kneeTuck * 92.0f;
+			float rCrawlKnee = pushR * 36.0f + Math.max(0.0f, shuffle) * 16.0f;
+			float lCrawlKnee = pushL * 36.0f + Math.max(0.0f, -shuffle) * 16.0f;
+			float rLegHip = 12.0f + pushR * 16.0f - kneeTuck * 16.0f;
+			float lLegHip = 12.0f + pushL * 16.0f - kneeTuck * 16.0f;
+			float rLegRotY = -28.0f - pushR * 12.0f - kneeTuck * 12.0f;
+			float lLegRotY = 28.0f + pushL * 12.0f + kneeTuck * 12.0f;
+			float rLegSplay = 10.0f + pushR * 12.0f + kneeTuck * 12.0f;
+			float lLegSplay = -10.0f - pushL * 12.0f - kneeTuck * 12.0f;
 
-			// Authentic prone torso & head posture matching real soldier shooting stance (Photo 8):
-			// Torso flat against ground (-3 deg chest lift), angled gently +12 deg into right shoulder pocket when firing!
-			float proneTorYaw = (in.holdingFirearm() && !in.crawling()) ? 12.0f : (cSin * 6.0f);
+			// Authentic prone torso & head posture: torso flat on elbows, ADS clearly welds cheek to stock behind optic!
+			float proneTorRX = (in.holdingFirearm() && !in.crawling())
+				? ((in.adsActive() ? -6.5f : -3.5f) * proneT + kneelPeak * 14.0f - kick * 2.0f)
+				: (-2.5f * proneT + kneelPeak * 14.0f - kick * 2.0f);
+			float proneTorYaw = (in.holdingFirearm() && !in.crawling())
+				? (in.adsActive() ? 15.0f : 10.0f)
+				: (cSin * 5.0f);
 			float proneHeadRoll = (in.holdingFirearm() && !in.crawling())
-				? (in.adsActive() ? -9.5f : -4.0f)
+				? (in.adsActive() ? -11.5f : -3.5f)
 				: (-headYaw * 0.25f);
 			float proneHeadYaw = (in.holdingFirearm() && !in.crawling())
-				? (headYaw * 0.65f - 10.0f)
+				? (headYaw * 0.62f - (in.adsActive() ? 12.0f : 8.0f))
 				: (headYaw * 0.65f);
+			float proneHeadPitch = (in.holdingFirearm() && !in.crawling() && in.adsActive())
+				? (-58.0f * proneT + Math.clamp(headPitch, -20.0f, 18.0f))
+				: (-64.0f * proneT + Math.clamp(headPitch, -24.0f, 24.0f));
 			return new Pose11(
 				new BonePose(0.0f, pY, 0.0f, pRX, 0.0f, pRZ),
-				BonePose.rot(-3.0f * proneT + kneelPeak * 14.0f - kick * 2.5f, proneTorYaw, cSin * 2.5f),
-				BonePose.rot(-64.0f * proneT + Math.clamp(headPitch, -24.0f, 26.0f), proneHeadYaw, proneHeadRoll),
-				BonePose.rot(rAU, rUY, 12.0f + kneelPeak * 10.0f),
-				BonePose.flex(rElb + kneelPeak * 16.0f),
-				BonePose.rot(lAU, lUY, -12.0f - kneelPeak * 10.0f),
-				BonePose.flex(lElb + kneelPeak * 16.0f),
+				BonePose.rot(proneTorRX, proneTorYaw, cSin * 2.2f),
+				BonePose.rot(proneHeadPitch, proneHeadYaw, proneHeadRoll),
+				BonePose.rot(rAU, rUY, 10.0f + kneelPeak * 8.0f),
+				BonePose.flex(rElb + kneelPeak * 14.0f),
+				BonePose.rot(lAU, lUY, -10.0f - kneelPeak * 8.0f),
+				BonePose.flex(lElb + kneelPeak * 14.0f),
 				BonePose.rot(rLegHip, rLegRotY, rLegSplay),
 				BonePose.flex(baseKnee + rCrawlKnee),
 				BonePose.rot(lLegHip, lLegRotY, lLegSplay),
@@ -639,10 +688,10 @@ public final class ArticulatedPlayerPose {
 			lKnee = 42.0f + 18.0f * Math.max(0.0f, airWave);
 			if (!in.holdingFirearm()) {
 				rArmUX = -14.0f - 8.0f * airWave;
-				rArmUZ = 12.0f + 4.0f * airCos;
+				rArmUZ = 8.5f + 3.0f * airCos;
 				rElbow = 26.0f + 10.0f * Math.max(0.0f, airWave);
 				lArmUX = -12.0f + 8.0f * airWave;
-				lArmUZ = -12.0f - 4.0f * airCos;
+				lArmUZ = -8.5f - 3.0f * airCos;
 				lElbow = 26.0f + 10.0f * Math.max(0.0f, -airWave);
 			}
 		} else if (speed > 0.04f) {
@@ -670,8 +719,8 @@ public final class ArticulatedPlayerPose {
 			if (!in.holdingFirearm()) {
 				rArmUX = sinW * 34.0f * strideAmt;
 				lArmUX = -sinW * 34.0f * strideAmt;
-				// Splay running/sprinting arms outward away from torso & 6B45 vest (right +Z, left -Z)!
-				float runSplay = 12.5f + 4.0f * Math.min(1.0f, strideAmt);
+				// Natural athletic clearance from torso & vest (right +Z, left -Z) without exaggerated wide splay
+				float runSplay = 8.0f + 3.0f * Math.min(1.0f, strideAmt);
 				rArmUZ = runSplay;
 				lArmUZ = -runSplay;
 				rElbow = 20.0f + Math.max(0.0f, -sinW) * 44.0f * Math.min(1.1f, strideAmt);
@@ -687,6 +736,26 @@ public final class ArticulatedPlayerPose {
 			lLegUX -= 34.0f;
 			rKnee = Math.max(rKnee, 66.0f);
 			lKnee = Math.max(lKnee, 66.0f);
+		}
+
+		// Weighted landing shock-absorption animation (unified 1P + 3P): pelvis drop, knee flexion, torso dip & arm balance
+		float landC = !in.airborne() ? Math.clamp(safe(in.landingCompression01()), 0.0f, 1.0f) : 0.0f;
+		if (landC > 0.005f) {
+			float crouchRoom = in.crouching() ? 0.55f : 1.0f;
+			pelY -= 0.23f * landC * crouchRoom;
+			torRX += 17.0f * landC * crouchRoom;
+			rLegUX -= 28.0f * landC * crouchRoom;
+			lLegUX -= 26.0f * landC * crouchRoom;
+			rKnee = Math.min(MAX_JOINT_FLEX_DEG, rKnee + 48.0f * landC * crouchRoom);
+			lKnee = Math.min(MAX_JOINT_FLEX_DEG, lKnee + 46.0f * landC * crouchRoom);
+			if (!in.holdingFirearm()) {
+				rArmUX -= 14.0f * landC;
+				lArmUX -= 14.0f * landC;
+				rArmUZ += 10.5f * landC;
+				lArmUZ -= 10.5f * landC;
+				rElbow = Math.min(MAX_JOINT_FLEX_DEG, rElbow + 24.0f * landC);
+				lElbow = Math.min(MAX_JOINT_FLEX_DEG, lElbow + 24.0f * landC);
+			}
 		}
 
 		// Asymmetric Limp overlay (1=Left, 2=Right, 3=Both)
@@ -891,11 +960,11 @@ public final class ArticulatedPlayerPose {
 				float elbPlant = 16.0f + 14.0f * (float) Math.sin(p * Math.PI) * (1.0f - pushSmooth * 0.45f);
 				rArmUX = armPlant;
 				rArmUY = -10.0f;
-				rArmUZ = -8.0f * arch;
+				rArmUZ = 8.0f * arch;
 				rElbow = elbPlant;
 				lArmUX = armPlant - 4.0f * (1.0f - pushSmooth);
 				lArmUY = 10.0f;
-				lArmUZ = 8.0f * arch;
+				lArmUZ = -8.0f * arch;
 				lElbow = elbPlant;
 				rLegUX = -68.0f * arch;
 				rKnee = 96.0f * arch;
@@ -903,20 +972,20 @@ public final class ArticulatedPlayerPose {
 				lKnee = 34.0f * arch;
 			} else if (pkAct == Sector0Messages.BODY_ACTION_VAULT_1B) {
 				// Speed-vault over 1-block barrier: left palm plants FIRM & STRAIGHT DOWN onto block top
-				// while body leans right and legs clear cleanly sideways (right arm balances beside hip).
+				// while body leans right and legs clear cleanly sideways (right arm balances OUTWARD beside hip — NEVER into torso!).
 				float push = Math.clamp((p - 0.30f) / 0.70f, 0.0f, 1.0f);
 				float pushSmooth = push * push * (3.0f - 2.0f * push);
 				torRX = 20.0f * arch;
 				torRZ = -18.0f * arch;
 				headRX = Math.clamp(headPitch * 0.40f + 10.0f * arch, -45.0f, 52.0f);
-				lArmUX = -48.0f * (1.0f - 0.65f * pushSmooth) - 6.0f;
-				lArmUY = 8.0f;
-				lArmUZ = 12.0f * arch;
-				lElbow = 12.0f + 10.0f * arch;
-				rArmUX = -28.0f * (1.0f - pushSmooth) + 18.0f * pushSmooth;
-				rArmUY = -14.0f;
-				rArmUZ = -22.0f * arch;
-				rElbow = 28.0f + 16.0f * arch;
+				lArmUX = -50.0f * (1.0f - 0.62f * pushSmooth) - 8.0f;
+				lArmUY = 6.0f;
+				lArmUZ = -14.0f * arch;
+				lElbow = 14.0f + 10.0f * arch;
+				rArmUX = -24.0f * (1.0f - pushSmooth) + 16.0f * pushSmooth;
+				rArmUY = -10.0f;
+				rArmUZ = 22.0f * arch;
+				rElbow = 26.0f + 14.0f * arch;
 				rLegUX = -76.0f * arch;
 				rLegUZ = 20.0f * arch;
 				rKnee = 104.0f * arch;
@@ -926,7 +995,7 @@ public final class ArticulatedPlayerPose {
 			} else {
 				// CLIMB_2B (slower, weighty 3-phase pull-up over 2-block wall):
 				// Phase 1 (0..0.28): grab overhead top ledge;
-				// Phase 2 (0.28..0.68): heavy pull-up drawing elbows down toward ribs as chest clears ledge;
+				// Phase 2 (0.28..0.68): heavy pull-up drawing elbows down & OUTWARD past ribs as chest clears ledge;
 				// Phase 3 (0.68..1.00): plant palms DOWN ONTO wall top and press up onto feet!
 				float grab = Math.clamp(p / 0.28f, 0.0f, 1.0f);
 				float heave = Math.clamp((p - 0.26f) / 0.42f, 0.0f, 1.0f);
@@ -950,14 +1019,14 @@ public final class ArticulatedPlayerPose {
 					armPitch = -46.0f + 32.0f * pressSmooth;
 					elb = 26.0f - 12.0f * pressSmooth;
 				}
-				float pullFlare = 16.0f * (float) Math.sin(heaveSmooth * Math.PI);
+				float pullFlare = 14.0f * (float) Math.sin(heaveSmooth * Math.PI);
 				rArmUX = armPitch;
-				rArmUY = -10.0f;
-				rArmUZ = -8.0f * (1.0f - pressSmooth) - pullFlare;
+				rArmUY = -8.0f;
+				rArmUZ = 8.0f * (1.0f - pressSmooth) + pullFlare;
 				rElbow = Math.clamp(elb, 12.0f, 76.0f);
 				lArmUX = armPitch - 4.0f * (1.0f - heaveSmooth);
-				lArmUY = 10.0f;
-				lArmUZ = 8.0f * (1.0f - pressSmooth) + pullFlare;
+				lArmUY = 8.0f;
+				lArmUZ = -8.0f * (1.0f - pressSmooth) - pullFlare;
 				lElbow = Math.clamp(elb, 12.0f, 76.0f);
 
 				float kick = (float) Math.sin(p * Math.PI * 2.5f);

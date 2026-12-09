@@ -283,6 +283,34 @@ public final class ArticulatedPlayerRenderer {
 	private static final Map<Integer, TurnInPlaceState> TURN_IN_PLACE_BY_ENTITY = new ConcurrentHashMap<>();
 	private static final Map<Integer, Float> LAST_EFFECTIVE_BODY_YAW_BY_ENTITY = new ConcurrentHashMap<>();
 	private static final Map<Integer, RemoteParkourAnchorCache> REMOTE_PARKOUR_ANCHORS = new ConcurrentHashMap<>();
+	private static final Map<Integer, RemoteLandingState> REMOTE_LANDING_BY_ENTITY = new ConcurrentHashMap<>();
+
+	private static final class RemoteLandingState {
+		boolean wasAirborne;
+		float airDurationS;
+		float compression01;
+		long lastNs;
+	}
+
+	private static float stepRemoteLandingCompression(int entityId, boolean airborneNow, long nowNs) {
+		RemoteLandingState st = REMOTE_LANDING_BY_ENTITY.computeIfAbsent(entityId, k -> new RemoteLandingState());
+		float dtS = st.lastNs == 0L ? 0.016f : Math.clamp((nowNs - st.lastNs) * 1e-9f, 0.0f, 0.08f);
+		st.lastNs = nowNs;
+		if (airborneNow) {
+			st.airDurationS += dtS;
+			st.compression01 = 0.0f;
+		} else {
+			if (st.wasAirborne && st.airDurationS > 0.14f) {
+				st.compression01 = Math.clamp(st.airDurationS / 0.55f, 0.32f, 1.0f);
+			}
+			st.airDurationS = 0.0f;
+			if (st.compression01 > 0.0f) {
+				st.compression01 = Math.max(0.0f, st.compression01 - dtS / 0.30f);
+			}
+		}
+		st.wasAirborne = airborneNow;
+		return st.compression01 * st.compression01 * (3.0f - 2.0f * st.compression01);
+	}
 
 	/** Returns the latest world-pass effective body yaw (including turn-in-place offset) for muzzle/shell alignment. */
 	public static float lastEffectiveBodyYaw(int entityId, float fallbackBodyYawDeg) {
@@ -302,6 +330,7 @@ public final class ArticulatedPlayerRenderer {
 		TURN_IN_PLACE_BY_ENTITY.clear();
 		LAST_EFFECTIVE_BODY_YAW_BY_ENTITY.clear();
 		REMOTE_PARKOUR_ANCHORS.clear();
+		REMOTE_LANDING_BY_ENTITY.clear();
 		lastLocalNonFirearmSlot = -1;
 		localNonFirearmDrawStartNs = 0L;
 		lastFpShouldersValid = false;
@@ -395,14 +424,15 @@ public final class ArticulatedPlayerRenderer {
 		float p = Math.clamp(p01, 0.0f, 1.0f);
 		float blend;
 		boolean lockRight;
+		boolean isClimb2B = parkourActionKind == Sector0Messages.BODY_ACTION_CLIMB_2B;
 		if (parkourActionKind == Sector0Messages.BODY_ACTION_VAULT_1B) {
 			blend = parkourEnvelope(p, 0.05f, 0.16f, 0.68f, 0.86f);
-			lockRight = false; // Left palm plants on top of obstacle while right arm balances free
+			lockRight = false; // Left palm plants on top of obstacle while right arm balances free outside torso
 		} else if (parkourActionKind == Sector0Messages.BODY_ACTION_MANTLE_1B) {
 			blend = parkourEnvelope(p, 0.04f, 0.16f, 0.72f, 0.90f);
 			lockRight = true;
-		} else if (parkourActionKind == Sector0Messages.BODY_ACTION_CLIMB_2B) {
-			blend = parkourEnvelope(p, 0.04f, 0.16f, 0.80f, 0.95f);
+		} else if (isClimb2B) {
+			blend = parkourEnvelope(p, 0.02f, 0.10f, 0.84f, 0.96f);
 			lockRight = true;
 		} else {
 			return skel;
@@ -410,6 +440,13 @@ public final class ArticulatedPlayerRenderer {
 		if (blend <= 1e-3f) {
 			return skel;
 		}
+		int armW = slim ? 3 : 4;
+		float shoulderX = (4.0f + armW * 0.5f) * PX;
+		Vector3f lShoulder = skel.torsoM().transformPosition(-shoulderX, TORSO_H_M - 2.0f * PX, 0.0f, new Vector3f());
+		Vector3f rShoulder = skel.torsoM().transformPosition(shoulderX, TORSO_H_M - 2.0f * PX, 0.0f, new Vector3f());
+		float maxAcceptShoulderDist = isClimb2B ? 2.15f : 1.55f;
+		float maxReachFromShoulder = SEG_H_M * 2.18f;
+
 		Quaternionf invBodyRot = Axis.YP.rotationDegrees(-(180.0f - bodyYawDeg));
 		Vector3f leftLocal = new Vector3f(
 			(float) (leftAnchorWorld[0] - entityWorldX),
@@ -417,16 +454,24 @@ public final class ArticulatedPlayerRenderer {
 			(float) (leftAnchorWorld[2] - entityWorldZ)
 		);
 		invBodyRot.transform(leftLocal);
-		// Keep anchor strictly within realistic arm reach from current shoulder so fast/edge frames never stretch limbs
-		Vector3f lFkWrist = skel.leftWristPos();
-		if (leftLocal.distance(lFkWrist) > 1.15f) {
+		float lShoulderDist = lShoulder.distance(leftLocal);
+		if (!Float.isFinite(lShoulderDist) || lShoulderDist > maxAcceptShoulderDist) {
 			return skel;
 		}
+		// Clamp target smoothly along shoulder->ledge rim ray when climbing a 2-block wall so palms ALWAYS grip the real block edge (NEVER air!)
+		if (lShoulderDist > maxReachFromShoulder && lShoulderDist > 1e-4f) {
+			leftLocal.sub(lShoulder).mul(maxReachFromShoulder / lShoulderDist).add(lShoulder);
+		}
+		Vector3f lFkWrist = skel.leftWristPos();
 		Vector3f lTarget = new Vector3f(lFkWrist).lerp(leftLocal, blend);
-		Vector3f lPole = new Vector3f(-0.55f, -0.55f, 0.45f).normalize();
+		Vector3f lPole = isClimb2B
+			? new Vector3f(-0.68f, -0.45f, 0.56f).normalize()
+			: new Vector3f(-0.55f, -0.55f, 0.45f).normalize();
 
 		Vector3f rTarget = null;
-		Vector3f rPole = new Vector3f(0.55f, -0.55f, 0.45f).normalize();
+		Vector3f rPole = isClimb2B
+			? new Vector3f(0.68f, -0.45f, 0.56f).normalize()
+			: new Vector3f(0.55f, -0.55f, 0.45f).normalize();
 		if (lockRight) {
 			Vector3f rightLocal = new Vector3f(
 				(float) (rightAnchorWorld[0] - entityWorldX),
@@ -434,8 +479,12 @@ public final class ArticulatedPlayerRenderer {
 				(float) (rightAnchorWorld[2] - entityWorldZ)
 			);
 			invBodyRot.transform(rightLocal);
-			Vector3f rFkWrist = skel.rightWristPos();
-			if (rightLocal.distance(rFkWrist) <= 1.15f) {
+			float rShoulderDist = rShoulder.distance(rightLocal);
+			if (Float.isFinite(rShoulderDist) && rShoulderDist <= maxAcceptShoulderDist) {
+				if (rShoulderDist > maxReachFromShoulder && rShoulderDist > 1e-4f) {
+					rightLocal.sub(rShoulder).mul(maxReachFromShoulder / rShoulderDist).add(rShoulder);
+				}
+				Vector3f rFkWrist = skel.rightWristPos();
 				rTarget = new Vector3f(rFkWrist).lerp(rightLocal, blend);
 			}
 		}
@@ -730,7 +779,7 @@ public final class ArticulatedPlayerRenderer {
 				rawInput.rolling(), rawInput.rollProne(), rawInput.airborne(), rawInput.downed(), rawInput.limpMode(),
 				rawInput.actionKind(), rawInput.actionProgress01(), rawInput.rollDirX(), rawInput.rollDirZ(),
 				rawInput.rollProgress01(), rawInput.proneTransition01(), rawInput.kneeTuck01(),
-				rawInput.proneTurnShuffle01(), rawInput.fireKick01()
+				rawInput.proneTurnShuffle01(), rawInput.fireKick01(), rawInput.landingCompression01()
 			)
 			: rawInput;
 		Pose11 pose11 = ArticulatedPlayerPose.solve(input);
@@ -762,7 +811,8 @@ public final class ArticulatedPlayerRenderer {
 					pose11.rightLegUpper(),
 					pose11.rightLegLower(),
 					pose11.leftLegUpper(),
-					pose11.leftLegLower()
+					pose11.leftLegLower(),
+					pose11.proneBarrelRoll()
 				);
 			}
 		}
@@ -1147,7 +1197,8 @@ public final class ArticulatedPlayerRenderer {
 					pose11.rightLegUpper(),
 					pose11.rightLegLower(),
 					pose11.leftLegUpper(),
-					pose11.leftLegLower()
+					pose11.leftLegLower(),
+					pose11.proneBarrelRoll()
 				);
 			}
 		}
@@ -1584,17 +1635,32 @@ public final class ArticulatedPlayerRenderer {
 		}
 
 		if (sync != null && !isLocal) {
-			float smoothProg = smoothRemoteActionProgress01(state.id, sync, System.nanoTime());
+			long nowRemoteNs = System.nanoTime();
+			float smoothProg = smoothRemoteActionProgress01(state.id, sync, nowRemoteNs);
+			boolean remoteAirborne = (sync.locomotionFlags() & Sector0Messages.BODY_FLAG_AIRBORNE) != 0;
+			float remoteLandC = stepRemoteLandingCompression(state.id, remoteAirborne, nowRemoteNs);
 			PlayerBodyAnimSync smoothSync = new PlayerBodyAnimSync(
 				sync.entityId(), sync.locomotionFlags(), sync.actionKind(),
 				Math.clamp(Math.round(smoothProg * 255.0f), 0, 255),
 				sync.rollDirXQ(), sync.rollDirZQ(), sync.rollProgressQ(), sync.fireSeq()
 			);
-			return PoseInput.fromBodyAnimSync(
+			PoseInput baseRemote = PoseInput.fromBodyAnimSync(
 				smoothSync, state.walkAnimationPos, state.walkAnimationSpeed,
 				state.yRot, state.xRot, nowS,
 				holdingFirearm, !state.rightHandItemStack.isEmpty(), !state.leftHandItemStack.isEmpty(),
 				downed, proneT, kneeTuck, shuffle, fireKick, state.bodyRot
+			);
+			if (remoteLandC <= 1e-3f) {
+				return baseRemote;
+			}
+			return new PoseInput(
+				baseRemote.walkPos(), baseRemote.walkSpeed01(), baseRemote.headYawRelDeg(), baseRemote.headPitchDeg(), baseRemote.timeSec(),
+				baseRemote.holdingFirearm(), baseRemote.holdingItemRight(), baseRemote.holdingItemLeft(), baseRemote.adsActive(),
+				baseRemote.sprinting(), baseRemote.tacSprinting(), baseRemote.crouching(), baseRemote.prone(), baseRemote.crawling(),
+				baseRemote.rolling(), baseRemote.rollProne(), baseRemote.airborne(), baseRemote.downed(), baseRemote.limpMode(),
+				baseRemote.actionKind(), baseRemote.actionProgress01(), baseRemote.rollDirX(), baseRemote.rollDirZ(), baseRemote.rollProgress01(),
+				baseRemote.proneTransition01(), baseRemote.kneeTuck01(), baseRemote.proneTurnShuffle01(), baseRemote.fireKick01(),
+				remoteLandC
 			);
 		}
 
@@ -1652,7 +1718,8 @@ public final class ArticulatedPlayerRenderer {
 			actKind, actProg,
 			localRoll[0], localRoll[1],
 			isLocal ? ws.physics().rollProgress01() : 0.0f,
-			proneT, kneeTuck, shuffle, fireKick
+			proneT, kneeTuck, shuffle, fireKick,
+			isLocal ? ws.physics().landingBodyCompression01() : 0.0f
 		);
 	}
 
@@ -1747,7 +1814,8 @@ public final class ArticulatedPlayerRenderer {
 			0,
 			actKind, actProg,
 			localRoll[0], localRoll[1], ws.physics().rollProgress01(),
-			proneT, kneeTuck, 0.0f, 0.0f
+			proneT, kneeTuck, 0.0f, 0.0f,
+			ws.physics().landingBodyCompression01()
 		);
 	}
 

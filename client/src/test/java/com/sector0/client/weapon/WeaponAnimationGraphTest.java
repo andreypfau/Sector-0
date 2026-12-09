@@ -255,23 +255,37 @@ final class WeaponAnimationGraphTest {
 	}
 
 	@Test
-	void combatRollCameraNeverCentrifugesAndStopsAtSolidWalls() {
+	void combatRollCameraFlipsSmoothly360AndStopsAtSolidWalls() {
 		WeaponProceduralPhysics phys = new WeaponProceduralPhysics();
-		// Test upright forward, upright lateral, and prone lateral rolls across full 0..1 progress
-		float[][] modes = new float[][] {
-			{0.0f, 0.0f, 1.0f},  // upright forward
-			{0.0f, 1.0f, 0.0f},  // upright right
-			{1.0f, -1.0f, 0.0f}  // prone left
-		};
-		for (float[] m : modes) {
-			phys.reset();
-			assertTrue(phys.tryStartCombatRoll(m[0] > 0.5f, m[1], m[2], 1.0f, 0.0f));
-			for (int step = 0; step < 30; step++) {
-				phys.step(0.02f, false, false, WeaponSpecLoader.PlayerStance.STANDING, false, 0.0f, false, false);
-				assertTrue(Math.abs(phys.rollCameraRollDeg()) <= 56.0f, "roll camera must never spin 360 deg: " + phys.rollCameraRollDeg());
-				assertTrue(Math.abs(phys.rollCameraPitchDeg()) <= 40.0f, "roll camera pitch must stay bounded: " + phys.rollCameraPitchDeg());
-			}
+		// Upright forward combat roll performs full smooth 360-deg somersault pitch
+		assertTrue(phys.tryStartCombatRoll(false, 0.0f, 1.0f, 0.0f, -1.0f));
+		float maxPitch = 0.0f;
+		for (int step = 0; step < 27; step++) {
+			phys.stepMovementKinematics(0.02f, false, false, 0.0f, 0.0f, 0.0f, true);
+			maxPitch = Math.max(maxPitch, phys.rollCameraPitchDeg());
+			assertTrue(Math.abs(phys.rollCameraRollDeg()) <= 25.0f);
 		}
+		assertTrue(maxPitch > 330.0f, "standing forward combat roll must flip 1P camera smoothly ~360 deg, peak=" + maxPitch);
+
+		// Prone left barrel roll performs full smooth +360-deg camera roll (LEFT bank in Camera.rotateZ)
+		phys.reset();
+		assertTrue(phys.tryStartCombatRoll(true, -1.0f, 0.0f, -1.0f, 0.0f));
+		float maxRoll = 0.0f;
+		for (int step = 0; step < 27; step++) {
+			phys.stepMovementKinematics(0.02f, false, true, 0.0f, 0.0f, 0.0f, true);
+			maxRoll = Math.max(maxRoll, phys.rollCameraRollDeg());
+		}
+		assertTrue(maxRoll > 330.0f, "prone left barrel roll must rotate 1P camera smoothly ~+360 deg LEFT, max=" + maxRoll);
+
+		// Prone right barrel roll performs full smooth -360-deg camera roll (RIGHT bank in Camera.rotateZ)
+		phys.reset();
+		assertTrue(phys.tryStartCombatRoll(true, 1.0f, 0.0f, 1.0f, 0.0f));
+		float minRoll = 0.0f;
+		for (int step = 0; step < 27; step++) {
+			phys.stepMovementKinematics(0.02f, false, true, 0.0f, 0.0f, 0.0f, true);
+			minRoll = Math.min(minRoll, phys.rollCameraRollDeg());
+		}
+		assertTrue(minRoll < -330.0f, "prone right barrel roll must rotate 1P camera smoothly ~-360 deg RIGHT, min=" + minRoll);
 
 		// Solid wall at bx >= 2 must halt +X roll displacement before cylinder enters x = 2.0
 		double[] safe = WeaponProceduralPhysics.clampRollDisplacementAgainstWalls(

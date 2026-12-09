@@ -250,6 +250,8 @@ public final class Sector0AudioEngine {
 	public static final SoundEvent WEAPON_ATTACH_CLICK = soundEvent("weapon.attach_click");
 	public static final SoundEvent WEAPON_AMMO_BOX_OPEN = soundEvent("weapon.ammo_box_open");
 	public static final SoundEvent WEAPON_BARREL_BUMP = soundEvent("weapon.barrel_bump");
+	public static final SoundEvent WEAPON_BARREL_HOT_TICK = soundEvent("weapon.barrel_hot_tick");
+	public static final SoundEvent WEAPON_BARREL_HOT_SIZZLE = soundEvent("weapon.barrel_hot_sizzle");
 	public static final SoundEvent WEAPON_REST_TOUCH = soundEvent("weapon.rest_touch");
 	public static final SoundEvent WEAPON_TACTICAL_SWITCH = soundEvent("weapon.tactical_switch");
 	public static final SoundEvent WEAPON_CASING_545_BOUNCE = soundEvent("weapon.casing_545_bounce");
@@ -343,7 +345,8 @@ public final class Sector0AudioEngine {
 		WEAPON_BOLT_CLACK, WEAPON_MAG_OUT, WEAPON_MAG_IN, WEAPON_MAG_CHECK, WEAPON_MAG_LOAD_CLICK,
 		WEAPON_AK_BOLT_RACK, WEAPON_M4_BOLT_RELEASE, WEAPON_BOLT_LOCK_M4,
 		WEAPON_DRY_FIRE, WEAPON_SELECTOR_CLICK, WEAPON_ATTACH_DETACH, WEAPON_ATTACH_CLICK,
-		WEAPON_AMMO_BOX_OPEN, WEAPON_BARREL_BUMP, WEAPON_REST_TOUCH, WEAPON_TACTICAL_SWITCH,
+		WEAPON_AMMO_BOX_OPEN, WEAPON_BARREL_BUMP, WEAPON_BARREL_HOT_TICK, WEAPON_BARREL_HOT_SIZZLE,
+		WEAPON_REST_TOUCH, WEAPON_TACTICAL_SWITCH,
 		WEAPON_CASING_545_BOUNCE, WEAPON_CASING_556_BOUNCE,
 		WEAPON_NVG_TOGGLE_ON, WEAPON_NVG_TOGGLE_OFF,
 		PLAYER_PRONE_DROP, PLAYER_CRAWL_GRASS, PLAYER_CRAWL_DIRT, PLAYER_CRAWL_STONE,

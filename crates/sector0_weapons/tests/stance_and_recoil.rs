@@ -277,9 +277,10 @@ fn barrel_heat_cools_faster_in_rain_and_water() {
     let rain = cool_barrel_heat(0.80, 2.0, true, false);
     let water = cool_barrel_heat(0.80, 2.0, false, true);
 
-    assert!((dry - (0.80 - 0.045 * 2.0)).abs() < 1e-5);
-    assert!((rain - (0.80 - 0.045 * 1.35 * 2.0)).abs() < 1e-5);
-    assert!((water - (0.80 - 0.045 * 3.0 * 2.0)).abs() < 1e-5);
+    let rate = sector0_weapons::HEAT_COOL_RATE_PER_S;
+    assert!((dry - (0.80 - rate * 2.0)).abs() < 1e-5);
+    assert!((rain - (0.80 - rate * 1.35 * 2.0)).abs() < 1e-5);
+    assert!((water - (0.80 - rate * 3.0 * 2.0)).abs() < 1e-5);
     assert!(water < rain && rain < dry);
 }
 

@@ -250,6 +250,8 @@ pub struct PlayerGearRuntime {
     pub active_action: Option<TimedGearAction>,
     pub last_sync: Option<PlayerGearSyncMsg>,
     pub total_gear_kg: f32,
+    pub cached_inv_mass_kg: f32,
+    pub inv_mass_scanned: bool,
 }
 
 impl PlayerGearRuntime {
@@ -1585,9 +1587,18 @@ fn tick_gear_runtime(
     inv: GearInventoryAccess<'_, '_>,
     mut players: GearPlayerQuery<'_, '_>,
     mut synced_pairs: Local<HashSet<(u32, u32)>>,
+    mut tick_counter: Local<u32>,
     mut commands: Commands,
     mut packets: MessageWriter<OutboundPlayerPacket>,
 ) {
+    *tick_counter = tick_counter.wrapping_add(1);
+    if players.is_empty() {
+        if !synced_pairs.is_empty() {
+            synced_pairs.clear();
+        }
+        return;
+    }
+    let rescan_inv_mass = tick_counter.is_multiple_of(10);
     let mut peer_list: Vec<(u32, PlayerSession, DVec3)> = Vec::new();
     let mut peer_positions: Vec<(PlayerSession, DVec3)> = Vec::new();
     let mut online_ids: HashSet<u32> = HashSet::new();
@@ -1623,6 +1634,7 @@ fn tick_gear_runtime(
 
         // 1) Block unauthorized raw vanilla E-screen armor slot placement across all 4 slots (36..40).
         // Only fpv_goggles in HEAD_ARMOR_SLOT (39) when no ballistic helmet is worn is allowed.
+        let mut evicted_any_armor = false;
         if let Some(s) = slots
             && let Some(table) = inv.table.as_deref()
         {
@@ -1671,6 +1683,7 @@ fn tick_gear_runtime(
                         )
                     {
                         claimed_free_slots.push(dst);
+                        evicted_any_armor = true;
                         let _ = replace_any_slot_stack(
                             entity,
                             armor_slot as u16,
@@ -1746,13 +1759,28 @@ fn tick_gear_runtime(
         }
 
         // 4) Reconcile post-hit durability from PlayerArmorLoadout & rebuild loadout + encumbrance mass.
-        let _dur_changed = gear.sync_durability_from_armor(&armor.0);
-        armor.0 = gear.build_armor_loadout();
-        let inv_mass = slots.map_or(0.0, |s| {
-            estimate_inventory_gear_mass_kg(s, &inv.custom_data, &inv.counts)
-        });
-        gear.total_gear_kg = gear.compute_worn_mass_kg(&registry) + inv_mass;
-        stance.external_gear_kg = gear.total_gear_kg;
+        let dur_changed = gear.sync_durability_from_armor(&armor.0);
+        let next_armor = gear.build_armor_loadout();
+        if dur_changed || armor.0 != next_armor {
+            armor.0 = next_armor;
+        }
+        if rescan_inv_mass
+            || !gear.inv_mass_scanned
+            || send_bp_sync
+            || evicted_any_armor
+            || gear.backpack_open
+            || gear.active_action.is_some()
+        {
+            gear.cached_inv_mass_kg = slots.map_or(0.0, |s| {
+                estimate_inventory_gear_mass_kg(s, &inv.custom_data, &inv.counts)
+            });
+            gear.inv_mass_scanned = true;
+        }
+        let next_total_kg = gear.compute_worn_mass_kg(&registry) + gear.cached_inv_mass_kg;
+        gear.total_gear_kg = next_total_kg;
+        if (stance.external_gear_kg - next_total_kg).abs() > 1e-3 {
+            stance.external_gear_kg = next_total_kg;
+        }
 
         // 5) Broadcast 0x3C PlayerGearSync on change, AND whenever any peer enters 64 m range (late-join or approach!).
         let sync = gear.build_sync_msg(net_id);

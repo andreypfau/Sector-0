@@ -1795,6 +1795,36 @@
       }
     ]
   },
+  "weapon.barrel_hot_tick": {
+    "subtitle": "subtitles.sector0.weapon.barrel_hot_tick",
+    "sounds": [
+      {
+        "name": "sector0:weapon/barrel_hot_tick_1",
+        "stream": false,
+        "attenuation_distance": 10
+      },
+      {
+        "name": "sector0:weapon/barrel_hot_tick_2",
+        "stream": false,
+        "attenuation_distance": 10
+      },
+      {
+        "name": "sector0:weapon/barrel_hot_tick_3",
+        "stream": false,
+        "attenuation_distance": 10
+      }
+    ]
+  },
+  "weapon.barrel_hot_sizzle": {
+    "subtitle": "subtitles.sector0.weapon.barrel_hot_sizzle",
+    "sounds": [
+      {
+        "name": "sector0:weapon/barrel_hot_sizzle",
+        "stream": false,
+        "attenuation_distance": 10
+      }
+    ]
+  },
   "weapon.rest_touch": {
     "subtitle": "subtitles.sector0.weapon.rest_touch",
     "sounds": [

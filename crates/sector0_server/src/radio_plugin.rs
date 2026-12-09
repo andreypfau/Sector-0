@@ -673,6 +673,9 @@ fn step_radio_simulation(
     players: RadioPlayerQuery<'_, '_>,
     mut sim: RadioSimWorld<'_, '_>,
 ) {
+    if players.is_empty() && state.players.is_empty() && state.vehicle_radios.is_empty() {
+        return;
+    }
     let view = sim.world_view.get(*sim.dimension);
     let blocks = sim.blocks.as_deref();
     let tick_broken = &sim.tick_broken.0;

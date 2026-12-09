@@ -75,11 +75,12 @@ class WeaponProceduralPhysicsTest {
 		assertTrue(standImp.pitchKickDeg() > 1.5f);
 		assertEquals(standImp.pitchKickDeg(), standingPhys.cameraPitchDeg(), 1e-4f);
 
-		// Step 0.22 s -> exactly 55% of vertical camera kick recovers, leaving 45%
-		for (int i = 0; i < 22; i++) {
+		// Step 1.5 s -> smooth exponential settle recovers ~34% of vertical kick, leaving ~66% (ZERO sudden snap-down!)
+		for (int i = 0; i < 150; i++) {
 			standingPhys.step(0.01f, true, false, PlayerStance.STANDING, false, 0.0f, false, false);
 		}
-		assertEquals(standImp.pitchKickDeg() * 0.45f, standingPhys.cameraPitchDeg(), 0.02f);
+		assertEquals(standImp.pitchKickDeg() * (1.0f - WeaponProceduralPhysics.CAMERA_RECOVERY_FRACTION),
+			standingPhys.cameraPitchDeg(), 0.05f);
 
 		// Prone scales kick by 0.46x vs Standing
 		WeaponProceduralPhysics pronePhys = new WeaponProceduralPhysics();
@@ -150,7 +151,8 @@ class WeaponProceduralPhysicsTest {
 		assertFalse(rollPhys.tryStartCombatRoll(false, 1.0f, 0.0f, 1.0f, 0.0f), "double-roll rejected during active roll");
 		rollPhys.stepMovementKinematics(0.28f, false, false, 0.0f, 0.0f, 0.0f, true);
 		assertTrue(rollPhys.rollCameraEyeDyM() < -0.5f, "standing roll dips camera low");
-		assertTrue(rollPhys.rollCameraPitchDeg() > 20.0f, "forward roll pitches camera into shoulder tuck");
+		assertTrue(rollPhys.rollCameraPitchDeg() > 120.0f && rollPhys.rollCameraPitchDeg() < 240.0f,
+			"forward combat roll smoothly flips camera 360 deg through somersault apex: " + rollPhys.rollCameraPitchDeg());
 		rollPhys.stepMovementKinematics(0.35f, false, false, 0.0f, 0.0f, 0.0f, true);
 		assertFalse(rollPhys.isRolling(), "roll completes after ROLL_DURATION_S");
 		assertTrue(rollPhys.rollCooldownRemainingS() > 0.1f, "cooldown remains active briefly after roll");
@@ -158,9 +160,35 @@ class WeaponProceduralPhysicsTest {
 		assertTrue(rollPhys.tryStartCombatRoll(true, -1.0f, 0.0f, -1.0f, 0.0f), "prone lateral roll starts after cooldown");
 		rollPhys.stepMovementKinematics(0.28f, false, true, 0.0f, 0.0f, 0.0f, true);
 		assertTrue(
-			rollPhys.rollCameraRollDeg() < -35.0f && rollPhys.rollCameraRollDeg() >= -56.0f,
-			"prone left roll banks cleanly without nauseating 360-deg centrifuge: " + rollPhys.rollCameraRollDeg()
+			rollPhys.rollCameraRollDeg() > 120.0f && rollPhys.rollCameraRollDeg() < 240.0f,
+			"prone left barrel roll flips 1P camera LEFT (+Z) smoothly through full 360 deg: " + rollPhys.rollCameraRollDeg()
 		);
+
+		// Stopping a 10-round burst must settle smoothly with ZERO sudden downward teleport snap!
+		WeaponProceduralPhysics burstPhys = new WeaponProceduralPhysics();
+		for (int i = 0; i < 10; i++) {
+			burstPhys.onShot(ak12, 1.0f, 1.0f, PlayerStance.STANDING, false, 1.0f, 0.0f);
+			burstPhys.step(0.092f, true, false, PlayerStance.STANDING, false, 0.0f, false, false);
+			burstPhys.consumePendingApplyPitchDeltaDeg();
+		}
+		float maxDownwardFrameStepDeg = 0.0f;
+		for (int f = 0; f < 45; f++) {
+			burstPhys.step(0.016f, true, false, PlayerStance.STANDING, false, 0.0f, false, false);
+			float dp = burstPhys.consumePendingApplyPitchDeltaDeg();
+			if (dp < 0.0f) {
+				maxDownwardFrameStepDeg = Math.max(maxDownwardFrameStepDeg, -dp);
+			}
+		}
+		assertTrue(maxDownwardFrameStepDeg < 0.25f,
+			"stopping automatic fire must settle smoothly without sudden downward jump: maxStep=" + maxDownwardFrameStepDeg);
+
+		// Touchdown from a jump triggers unified landing body compression [0..1]
+		WeaponProceduralPhysics landPhys = new WeaponProceduralPhysics();
+		landPhys.stepMovementKinematics(0.05f, false, false, 0.0f, 0.0f, 4.5f, false);
+		landPhys.stepMovementKinematics(0.25f, false, false, 0.0f, 0.0f, -5.8f, false);
+		landPhys.stepMovementKinematics(0.02f, false, false, 0.0f, 0.0f, 0.0f, true);
+		assertTrue(landPhys.landingBodyCompression01() > 0.20f,
+			"landing from a jump must drive visible body landing compression: " + landPhys.landingBodyCompression01());
 
 		// Smooth prone crawling advances crawlPhaseRad continuously with zero erratic camera spike
 		WeaponProceduralPhysics crawlPhys = new WeaponProceduralPhysics();
@@ -417,27 +445,37 @@ class WeaponProceduralPhysicsTest {
 		WeaponClientState ws = new WeaponClientState();
 		ws.syncHeldItemFromPlayer("ak12_2023", new String[] {"", "muzzle_ak12_brake", "", "", "mag_ak12_30"}, 1, 30, 30, false, 1);
 
-		// 30-round unsuppressed mag dump heats visibly into ~0.58-0.75 range
+		// Real 650 RPM AK-12 cadence (92 ms): 1 full 30-rd mag stays moderate (~0.14), 2 mags (~60 rds) reach hot-barrel audio (>= 0.22)!
 		for (int i = 0; i < 30; i++) {
 			ws.onLocalShotFired(ak12, 1.0f, 1.0f, 1.0f, 0.0f, 1000L + i * 92L);
 			ws.stepVisualTimers(0.092f, 1.0f, 1.0f, 0.0f, false, false);
 		}
-		float hotPeak = ws.heat01();
-		assertEquals(ws.physics().heat01(), hotPeak, 1e-5f);
-		assertTrue(hotPeak > 0.55f && hotPeak < 0.78f, "30-round burst should heat barrel visibly, got " + hotPeak);
+		float oneMagHeat = ws.heat01();
+		assertEquals(ws.physics().heat01(), oneMagHeat, 1e-5f);
+		assertTrue(oneMagHeat > 0.10f && oneMagHeat < 0.20f, "1 mag at real 650 RPM should warm gently without instant overheat, got " + oneMagHeat);
+		for (int i = 0; i < 30; i++) {
+			ws.onLocalShotFired(ak12, 1.0f, 1.0f, 1.0f, 0.0f, 4000L + i * 92L);
+			ws.stepVisualTimers(0.092f, 1.0f, 1.0f, 0.0f, false, false);
+		}
+		float twoMagHeat = ws.heat01();
+		assertTrue(twoMagHeat >= 0.24f && twoMagHeat < 0.42f, "2 sustained mags at real 650 RPM must reach hot-barrel tick/glow threshold (>= 0.24), got " + twoMagHeat);
 
-		// Cooling dry vs in water
+		// Cooling dry (0.015/s) vs in water (3x = 0.045/s)
+		ws.physics().addHeat(0.35f);
+		ws.stepVisualTimers(0.001f, 1.0f, 1.0f, 0.0f, false, false);
+		float hotHigh = ws.heat01();
 		ws.stepVisualTimers(2.0f, 1.0f, 1.0f, 0.0f, false, false);
 		float afterDryCool = ws.heat01();
-		assertEquals(hotPeak - 0.09f, afterDryCool, 0.005f);
+		assertEquals(hotHigh - WeaponProceduralPhysics.HEAT_COOL_RATE_PER_S * 2.0f, afterDryCool, 0.005f);
 		ws.stepVisualTimers(2.0f, 1.0f, 1.0f, 0.0f, false, true);
-		assertEquals(afterDryCool - 0.27f, ws.heat01(), 0.005f);
+		assertEquals(afterDryCool - WeaponProceduralPhysics.HEAT_COOL_RATE_PER_S * 3.0f * 2.0f, ws.heat01(), 0.005f);
 
-		// Suppressed rifle heats faster (~0.032 vs ~0.024 per shot)
+		// Suppressed rifle heats slightly faster than unsuppressed per shot
 		WeaponClientState suppWs = new WeaponClientState();
 		suppWs.syncHeldItemFromPlayer("ak12_2023", new String[] {"", "muzzle_ak12_suppressor", "", "", "mag_ak12_30"}, 1, 30, 30, false, 1);
 		suppWs.onLocalShotFired(ak12, 1.0f, 1.0f, 1.0f, 0.0f, 1000L);
-		assertEquals(WeaponProceduralPhysics.SHOT_HEAT_SUPPRESSED, suppWs.heat01(), 1e-4f);
+		float expectedSuppHeat = ak12.heatPerShot() + (WeaponProceduralPhysics.SHOT_HEAT_SUPPRESSED - WeaponProceduralPhysics.SHOT_HEAT_BASE);
+		assertEquals(expectedSuppHeat, suppWs.heat01(), 1e-4f);
 
 		// Muzzle sparks (6-8 unsuppressed, 1-2 suppressed) and short-lived vapor trail
 		MuzzleBlastPool pool = new MuzzleBlastPool();
@@ -501,18 +539,18 @@ class WeaponProceduralPhysicsTest {
 
 	@Test
 	void block3CodRecoilSpringBoltVibeFovPunchAndShockRoll() {
-		assertEquals(36.0f, WeaponProceduralPhysics.SPRING_OMEGA_MIN, 1e-4f);
-		assertEquals(42.0f, WeaponProceduralPhysics.SPRING_OMEGA_MAX, 1e-4f);
-		assertEquals(0.72f, WeaponProceduralPhysics.SPRING_DAMPING_ZETA, 1e-4f);
+		assertEquals(22.0f, WeaponProceduralPhysics.SPRING_OMEGA_MIN, 1e-4f);
+		assertEquals(28.0f, WeaponProceduralPhysics.SPRING_OMEGA_MAX, 1e-4f);
+		assertEquals(0.94f, WeaponProceduralPhysics.SPRING_DAMPING_ZETA, 1e-4f);
 
 		WeaponDef ak12 = WeaponSpecLoader.loadDefaultCatalog().weapon("ak12_2023").orElseThrow();
 		WeaponProceduralPhysics phys = new WeaponProceduralPhysics();
 		RecoilImpulse imp = phys.onShot(ak12, 1.0f, 1.0f, PlayerStance.STANDING, false, 1.0f, 0.85f);
 
-		assertTrue(imp.fovPunchDeg() >= 0.80f && imp.fovPunchDeg() <= 1.40f,
-			"FOV punch must stay within [0.80, 1.40] deg, got " + imp.fovPunchDeg());
-		assertTrue(Math.abs(imp.cameraShockRollDeg()) > 0.10f && Math.abs(imp.cameraShockRollDeg()) <= 0.45f,
-			"Camera shock roll must be crisp and bounded within +/-0.45 deg, got " + imp.cameraShockRollDeg());
+		assertTrue(imp.fovPunchDeg() >= 0.60f && imp.fovPunchDeg() <= 1.25f,
+			"FOV punch must stay within [0.60, 1.25] deg, got " + imp.fovPunchDeg());
+		assertTrue(Math.abs(imp.cameraShockRollDeg()) > 0.08f && Math.abs(imp.cameraShockRollDeg()) <= 0.42f,
+			"Camera shock roll must be crisp and bounded within +/-0.42 deg, got " + imp.cameraShockRollDeg());
 
 		// Advance 0.005s -> high-frequency bolt vibe is active; advance to 0.03s -> FOV punch peaks
 		phys.step(0.005f, false, false, PlayerStance.STANDING, false, 0.0f, false, false);

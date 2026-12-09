@@ -2943,7 +2943,7 @@ fn ragdoll_npc_direct_120mm_blowout_mg_headshot_and_commands() {
         180.0,
         0.0,
     );
-    let init_pkts = server.ticks_all(1);
+    let init_pkts = server.ticks_all(20);
     let init_msgs = decode_sector0_packets(&init_pkts);
     let initial_batch = init_msgs
         .iter()

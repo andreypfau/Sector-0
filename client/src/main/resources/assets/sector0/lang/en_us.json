@@ -201,6 +201,8 @@
   "subtitles.sector0.weapon.attach_click": "Attachment locked",
   "subtitles.sector0.weapon.ammo_box_open": "Ammo pack opens",
   "subtitles.sector0.weapon.barrel_bump": "Barrel bumps wall",
+  "subtitles.sector0.weapon.barrel_hot_tick": "Hot barrel ticks",
+  "subtitles.sector0.weapon.barrel_hot_sizzle": "Hot barrel sizzles",
   "subtitles.sector0.weapon.rest_touch": "Weapon braced on cover",
   "subtitles.sector0.weapon.tactical_switch": "Tactical switch clicks",
   "subtitles.sector0.weapon.casing_545_bounce": "Steel casing clinks",
