@@ -2141,8 +2141,8 @@ public final class Sector0AudioEngine {
 			return;
 		}
 
-		boolean isLocalShooter = worldState.localPlayerEntityId() != Integer.MIN_VALUE
-			&& shot.shooterEntityId() == worldState.localPlayerEntityId();
+		int localPlayerId = (mc != null && mc.player != null) ? mc.player.getId() : worldState.localPlayerEntityId();
+		boolean isLocalShooter = localPlayerId != Integer.MIN_VALUE && shot.shooterEntityId() == localPlayerId;
 		boolean seatEnclosed = ConcussionController.isLocalPlayerEnclosed(worldState, assetRegistry);
 
 		// Rapid unsuppressed indoor fire (>0.70 enclosure) or ultra-close (<1.8m) ally muzzle blast triggers mild acoustic tinnitus.
@@ -2197,23 +2197,29 @@ public final class Sector0AudioEngine {
 			}
 			if (enclosure01 > INDOOR_ENCLOSURE_THRESHOLD && !OpenAlEfxReverb.isLiveIndoorReverbActive()) {
 				float tailVol = Math.clamp(0.28f * enclosure01 * mix.nearWeight() * baseGain, 0.02f, 0.55f);
-				playPositional(soundManager, WEAPON_SHOT_TAIL_INDOOR, tailVol, pitch, muzzle[0], muzzle[1], muzzle[2]);
+				if (isLocalShooter && dist < 3.0) {
+					playLocalNonPositional(soundManager, WEAPON_SHOT_TAIL_INDOOR, tailVol, pitch);
+				} else {
+					playPositional(soundManager, WEAPON_SHOT_TAIL_INDOOR, tailVol, pitch, muzzle[0], muzzle[1], muzzle[2]);
+				}
 			}
 			return;
 		}
 
+		boolean localPointBlank = isLocalShooter && dist < 3.0;
 		if (mix.nearWeight() > 0.02f) {
 			SoundEvent nearEv = isM4 ? WEAPON_M4A1_SHOT_NEAR : WEAPON_AK12_SHOT_NEAR;
-			float v = Math.clamp(1.12f * mix.nearWeight() * baseGain, 0.04f, 1.30f);
-			if (isLocalShooter && dist < 3.0) {
-				float gainVar = 0.95f + nextJitter01() * 0.10f;
-				playLocalNonPositional(soundManager, nearEv, Math.clamp(v * gainVar, 0.04f, 1.30f), pitch);
-				// Subtle mechanical bolt carrier layer underneath local shooter primary transient
+			float v = Math.clamp((localPointBlank ? 1.24f : 1.12f) * mix.nearWeight() * baseGain, 0.04f, 1.35f);
+			if (localPointBlank) {
+				float gainVar = 0.96f + nextJitter01() * 0.08f;
+				float crispPitch = 0.975f + nextJitter01() * 0.055f;
+				playLocalNonPositional(soundManager, nearEv, Math.clamp(v * gainVar, 0.04f, 1.35f), crispPitch);
+				// Crisp close-ear steel bolt-carrier snap layered right at the shooter's cheek
 				playLocalNonPositional(
 					soundManager,
 					WEAPON_BOLT_CLACK,
-					Math.clamp((0.28f + nextJitter01() * 0.10f) * baseGain, 0.04f, 0.45f),
-					0.94f + nextJitter01() * 0.12f
+					Math.clamp((0.34f + nextJitter01() * 0.10f) * baseGain, 0.04f, 0.50f),
+					0.97f + nextJitter01() * 0.08f
 				);
 			} else {
 				playPositional(soundManager, nearEv, v, pitch, muzzle[0], muzzle[1], muzzle[2]);
@@ -2234,10 +2240,17 @@ public final class Sector0AudioEngine {
 		boolean indoorShot = enclosure01 > INDOOR_ENCLOSURE_THRESHOLD;
 		if (!indoorShot || !OpenAlEfxReverb.isLiveIndoorReverbActive()) {
 			SoundEvent tailEv = indoorShot ? WEAPON_SHOT_TAIL_INDOOR : WEAPON_SHOT_TAIL_OUTDOOR;
-			float tailScale = indoorShot ? (0.45f + 0.45f * enclosure01) : 0.48f;
+			// Keep local outdoor tail subtle & non-positional so it wraps around the ears instead of sounding ahead of you!
+			float tailScale = indoorShot
+				? (0.45f + 0.45f * enclosure01)
+				: (localPointBlank ? 0.16f : 0.44f);
 			float tierMax = Math.max(mix.nearWeight(), Math.max(mix.midWeight(), mix.farWeight()));
-			float tailVol = Math.clamp(tailScale * tierMax * baseGain, 0.03f, 0.95f);
-			playPositional(soundManager, tailEv, tailVol, 0.95f + nextJitter01() * 0.10f, muzzle[0], muzzle[1], muzzle[2]);
+			float tailVol = Math.clamp(tailScale * tierMax * baseGain, 0.02f, 0.95f);
+			if (localPointBlank) {
+				playLocalNonPositional(soundManager, tailEv, tailVol, 0.97f + nextJitter01() * 0.06f);
+			} else {
+				playPositional(soundManager, tailEv, tailVol, 0.95f + nextJitter01() * 0.10f, muzzle[0], muzzle[1], muzzle[2]);
+			}
 		}
 	}
 

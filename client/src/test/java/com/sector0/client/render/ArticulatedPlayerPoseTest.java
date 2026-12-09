@@ -358,12 +358,22 @@ final class ArticulatedPlayerPoseTest {
 		);
 		assertTrue(crawlPlace.boreDir().z < -0.90f,
 			"3P prone crawling rifle must stay aimed forward (NEVER 90 deg sideways), bore=" + crawlPlace.boreDir());
+		PoseInput proneCrawlB = new PoseInput(
+			4.2f, 0.6f, 0f, 0f, 2.3f, true, true, false, false,
+			false, false, false, true, true, false, false, false, false, 0,
+			0, 0f, 0f, 0f, 0f, 1.0f, 0f, 0f, 0f
+		);
+		var crawlPlaceB = com.sector0.client.weapon.WeaponWorldRenderer.solveThirdPersonRiflePlacement(
+			rShoulderProne, headProne, proneCrawlB, gripLocal, 0.0f, false
+		);
+		assertTrue(Math.abs(crawlPlace.weaponOrigin().z - crawlPlaceB.weaponOrigin().z) < 0.01f,
+			"Prone crawl must NOT pump weapon forward/back along Z, dz=" + Math.abs(crawlPlace.weaponOrigin().z - crawlPlaceB.weaponOrigin().z));
 
-		// 3) 2-Bone 3P Arm IK locks wrists directly onto rifle grip & handguard targets
+		// 3) 2-Bone 3P Arm IK locks wrists directly onto rifle grip & handguard targets AND buttpad NEVER pierces shoulder back!
 		Pose11 adsPose11 = ArticulatedPlayerPose.solve(adsIn);
 		var skel = ArticulatedPlayerRenderer.computeSkeletonMatrices(adsPose11, false);
-		org.joml.Vector3f targetR = new org.joml.Vector3f(0.18f, 1.44f, -0.22f);
-		org.joml.Vector3f targetL = new org.joml.Vector3f(0.14f, 1.48f, -0.56f);
+		org.joml.Vector3f targetR = new org.joml.Vector3f(0.18f, 1.44f, -0.34f);
+		org.joml.Vector3f targetL = new org.joml.Vector3f(0.14f, 1.48f, -0.68f);
 		var ikSkel = ArticulatedPlayerRenderer.applyThirdPersonWeaponArmIk(
 			skel, false, targetR, targetL, true, false, adsPlace.rightElbowPole(), adsPlace.leftElbowPole()
 		);
@@ -371,6 +381,23 @@ final class ArticulatedPlayerPoseTest {
 		org.joml.Vector3f solvedL = ikSkel.lArmLM().transformPosition(0.0f, -0.375f, 0.0f, new org.joml.Vector3f());
 		assertTrue(solvedR.distance(targetR) < 0.02f, "3P IK right wrist must meet grip target, err=" + solvedR.distance(targetR));
 		assertTrue(solvedL.distance(targetL) < 0.02f, "3P IK left wrist must meet handguard target, err=" + solvedL.distance(targetL));
+
+		// AK-12 buttpad sits +0.375 m behind hand_right_ik (9.83 u * 1.22 / 32); verify buttpad NEVER pierces torso back (+0.125 m)!
+		org.joml.Vector3f akButtLocal = new org.joml.Vector3f(0.0f, 0.06f, 0.375f);
+		org.joml.Vector3f neutralShoulder = new org.joml.Vector3f(0.375f, 1.375f, 0.0f);
+		org.joml.Vector3f neutralHead = new org.joml.Vector3f(0.0f, 1.78f, 0.0f);
+		for (PoseInput poseCheck : new PoseInput[] {
+			adsIn, hipIn,
+			new PoseInput(1.0f, 0.8f, 0f, 0f, 1.0f, true, true, false, false, true, false, false, false, false, false, false, false, false, 0, 0, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f),
+			new PoseInput(0f, 0f, 0f, 0f, 1.0f, true, true, false, false, false, false, false, false, false, false, false, false, false, 0, Sector0Messages.BODY_ACTION_RELOAD_TAC, 0.45f, 0f, 0f, 0f, 0f, 0f, 0f, 0f)
+		}) {
+			var pl = com.sector0.client.weapon.WeaponWorldRenderer.solveThirdPersonRiflePlacement(
+				neutralShoulder, neutralHead, poseCheck, gripLocal, 0.0f, false
+			);
+			org.joml.Vector3f buttWorld = pl.weaponRot().transform(new org.joml.Vector3f(akButtLocal)).add(pl.weaponOrigin());
+			assertTrue(buttWorld.z < 0.07f,
+				"Buttstock pad must seat ON front of shoulder (NEVER pierce back face +0.125 m!), buttZ=" + buttWorld.z + " act=" + poseCheck.actionKind() + " ads=" + poseCheck.adsActive());
+		}
 
 		// 4) Parkour 1B mantle/vault/2B climb: hands plant DOWN onto block AND arms stay strictly OUTWARD (never into torso!)
 		for (int pk : new int[] {
@@ -574,11 +601,10 @@ final class ArticulatedPlayerPoseTest {
 		Pose11 pronePose = ArticulatedPlayerPose.solve(proneFlat);
 		assertTrue(pronePose.pelvis().posY() <= -0.55f && pronePose.pelvis().posY() >= -0.61f,
 			"Prone pelvis must rest flush ON grass without sinking boots underground, got " + pronePose.pelvis().posY());
-		assertTrue(pronePose.rightLegUpper().rotXDeg() >= 0.0f && pronePose.leftLegUpper().rotXDeg() >= 0.0f,
-			"Prone legs must stay on/above grass plane without dipping underground");
-		assertTrue(pronePose.rightLegUpper().rotYDeg() < -20.0f && pronePose.leftLegUpper().rotYDeg() > 20.0f,
-			"Prone hips must stay externally rotated so knees flex sideways");
-		// Verify real 3D skeleton knee & foot heights across prone idle AND active crawling stay strictly ABOVE Y = 0!
+		assertTrue(pronePose.rightLegUpper().rotYDeg() > 60.0f && pronePose.leftLegUpper().rotYDeg() < -60.0f,
+			"Prone hips must stay truly externally rotated (right +Y, left -Y) so frog-crawl knees stay flat on grass");
+		// Verify real 3D skeleton knee & foot heights across prone idle AND active crawling stay FLAT on grass (0.09..0.25 m):
+		// NEVER sinking underground (< 0.08) and NEVER kicking boots up into the sky (> 0.25)!
 		for (float cWalk : new float[] {0.0f, 1.2f, 2.4f, 3.6f, 4.8f}) {
 			PoseInput crawlCheck = new PoseInput(
 				cWalk, cWalk > 0f ? 0.8f : 0f, 0f, 0f, 0.4f, false, false, false, false,
@@ -593,7 +619,19 @@ final class ArticulatedPlayerPoseTest {
 			assertTrue(rKnee.y >= 0.08f && lKnee.y >= 0.08f && rFoot.y >= 0.08f && lFoot.y >= 0.08f,
 				"Prone crawl knees & boots must stay strictly above ground (Y >= 0.08 m): rK=" + rKnee.y
 					+ " lK=" + lKnee.y + " rF=" + rFoot.y + " lF=" + lFoot.y);
+			assertTrue(rKnee.y <= 0.25f && lKnee.y <= 0.25f && rFoot.y <= 0.25f && lFoot.y <= 0.25f,
+				"Prone crawl knees & boots must stay FLAT on grass (NEVER sticking up in sky Y > 0.25 m): rK=" + rKnee.y
+					+ " lK=" + lKnee.y + " rF=" + rFoot.y + " lF=" + lFoot.y);
 		}
+		// Prone reload must reach left arm out to the LEFT SIDE HIP POCKET (not stuck frozen at forward grip!)
+		PoseInput proneRel = new PoseInput(
+			0f, 0f, 0f, 0f, 1.0f, true, true, false, false,
+			false, false, false, true, false, false, false, false, false, 0,
+			Sector0Messages.BODY_ACTION_RELOAD_TAC, 0.44f, 0f, 0f, 0f, 1.0f, 0f, 0f, 0f
+		);
+		Pose11 proneRelPose = ArticulatedPlayerPose.solve(proneRel);
+		assertTrue(proneRelPose.leftArmUpper().rotYDeg() < -20.0f && proneRelPose.leftArmUpper().rotXDeg() > -60.0f,
+			"Prone reload must sweep left arm out to left side hip pocket, got " + proneRelPose.leftArmUpper());
 
 		// Turn-in-place: small 15 deg head glance keeps torso still; 65 deg turn pivots torso smoothly!
 		long t0 = 1_000_000_000L;

@@ -585,7 +585,50 @@ public final class ArticulatedPlayerPose {
 			float lElb;
 			float rUY;
 			float lUY;
-			if (in.holdingFirearm() && !in.crawling()) {
+			float rUZ = 10.0f + kneelPeak * 8.0f;
+			float lUZ = -10.0f - kneelPeak * 8.0f;
+			if (in.holdingFirearm()
+				&& (in.actionKind() == Sector0Messages.BODY_ACTION_RELOAD_TAC
+					|| in.actionKind() == Sector0Messages.BODY_ACTION_RELOAD_DRY
+					|| in.actionKind() == Sector0Messages.BODY_ACTION_MAG_CHECK)) {
+				// Prone reload: cannot reach under belly, so left hand detaches mag -> reaches to LEFT SIDE HIP POCKET
+				// to stow old mag & pull fresh mag -> seats fresh mag back into magwell!
+				float ap = Math.clamp(safe(in.actionProgress01()), 0.0f, 1.0f);
+				boolean dry = in.actionKind() == Sector0Messages.BODY_ACTION_RELOAD_DRY;
+				float magOutEnd = dry ? 0.32f : 0.44f;
+				float magInEnd = dry ? 0.62f : 0.80f;
+				rAU = -114.0f;
+				rUY = -14.0f;
+				rElb = 76.0f;
+				if (ap < magOutEnd) {
+					float u = ap / magOutEnd;
+					float s = u * u * (3.0f - 2.0f * u);
+					// Magwell -> sweep out & back to left hip/side pocket
+					lAU = -132.0f + 92.0f * s;
+					lUY = 18.0f - 56.0f * s;
+					lUZ = -10.0f - 20.0f * s;
+					lElb = 58.0f + 16.0f * s;
+				} else if (ap < magInEnd) {
+					float u = (ap - magOutEnd) / (magInEnd - magOutEnd);
+					float s = u * u * (3.0f - 2.0f * u);
+					// Pull fresh mag from left hip/side pocket -> forward into magwell
+					lAU = -40.0f - 94.0f * s;
+					lUY = -38.0f + 58.0f * s;
+					lUZ = -30.0f + 20.0f * s;
+					lElb = 74.0f - 18.0f * s;
+				} else if (dry) {
+					float u = (float) Math.sin(((ap - magInEnd) / Math.max(0.05f, 1.0f - magInEnd)) * Math.PI);
+					lAU = -138.0f - 8.0f * u;
+					lUY = 24.0f + 8.0f * u;
+					lElb = 56.0f + 24.0f * u;
+				} else {
+					float u = (ap - magInEnd) / Math.max(0.05f, 1.0f - magInEnd);
+					float s = u * u * (3.0f - 2.0f * u);
+					lAU = -134.0f - 4.0f * s;
+					lUY = 20.0f - 2.0f * s;
+					lElb = 56.0f - 14.0f * s;
+				}
+			} else if (in.holdingFirearm() && !in.crawling()) {
 				// Grounded military prone shooting posture: elbows tucked low near ground, forearms reaching forward into stock & handguard!
 				rAU = (in.adsActive() ? -122.0f : -116.0f) + aimPitchBias - kick * 5.0f;
 				lAU = (in.adsActive() ? -144.0f : -138.0f) + aimPitchBias - kick * 3.5f;
@@ -627,20 +670,20 @@ public final class ArticulatedPlayerPose {
 				}
 			}
 
-			// Authentic commando low-crawl legs: calibrated for applyBone's Y*X*Z Euler order so moderate external
-			// rotation + positive hip pitch keeps knees & boots strictly ABOVE grass (center Y >= +0.10 m, ZERO underground sink!)
-			// while preserving narrow-niche knee fold so boots never clip into rear walls.
+			// Authentic commando frog-leg low crawl: true external hip rotation (right +82 deg, left -82 deg)
+			// keeps alternating thighs, knees, and boots gliding FLAT ON THE GRASS (Y ~ 0.12..0.21 m) —
+			// NEVER kicking boots up into the sky and NEVER sinking underground!
 			float pushR = Math.max(0.0f, -cSin);
 			float pushL = Math.max(0.0f, cSin);
-			float baseKnee = 4.0f + kneelPeak * 74.0f + kneeTuck * 92.0f;
-			float rCrawlKnee = pushR * 36.0f + Math.max(0.0f, shuffle) * 16.0f;
-			float lCrawlKnee = pushL * 36.0f + Math.max(0.0f, -shuffle) * 16.0f;
-			float rLegHip = 12.0f + pushR * 16.0f - kneeTuck * 16.0f;
-			float lLegHip = 12.0f + pushL * 16.0f - kneeTuck * 16.0f;
-			float rLegRotY = -28.0f - pushR * 12.0f - kneeTuck * 12.0f;
-			float lLegRotY = 28.0f + pushL * 12.0f + kneeTuck * 12.0f;
-			float rLegSplay = 10.0f + pushR * 12.0f + kneeTuck * 12.0f;
-			float lLegSplay = -10.0f - pushL * 12.0f - kneeTuck * 12.0f;
+			float baseKnee = 8.0f + kneelPeak * 70.0f + kneeTuck * 86.0f;
+			float rCrawlKnee = pushR * 64.0f + Math.max(0.0f, shuffle) * 18.0f;
+			float lCrawlKnee = pushL * 64.0f + Math.max(0.0f, -shuffle) * 18.0f;
+			float rLegHip = -4.0f - pushR * 36.0f - kneeTuck * 32.0f;
+			float lLegHip = -4.0f - pushL * 36.0f - kneeTuck * 32.0f;
+			float rLegRotY = 82.0f;
+			float lLegRotY = -82.0f;
+			float rLegSplay = 1.5f;
+			float lLegSplay = -1.5f;
 
 			// Authentic prone torso & head posture: torso flat on elbows, ADS clearly welds cheek to stock behind optic!
 			float proneTorRX = (in.holdingFirearm() && !in.crawling())
@@ -662,14 +705,14 @@ public final class ArticulatedPlayerPose {
 				new BonePose(0.0f, pY, 0.0f, pRX, 0.0f, pRZ),
 				BonePose.rot(proneTorRX, proneTorYaw, cSin * 2.2f),
 				BonePose.rot(proneHeadPitch, proneHeadYaw, proneHeadRoll),
-				BonePose.rot(rAU, rUY, 10.0f + kneelPeak * 8.0f),
+				BonePose.rot(rAU, rUY, rUZ),
 				BonePose.flex(rElb + kneelPeak * 14.0f),
-				BonePose.rot(lAU, lUY, -10.0f - kneelPeak * 8.0f),
+				BonePose.rot(lAU, lUY, lUZ),
 				BonePose.flex(lElb + kneelPeak * 14.0f),
 				BonePose.rot(rLegHip, rLegRotY, rLegSplay),
-				BonePose.flex(baseKnee + rCrawlKnee),
+				BonePose.flex(Math.min(MAX_JOINT_FLEX_DEG, baseKnee + rCrawlKnee)),
 				BonePose.rot(lLegHip, lLegRotY, lLegSplay),
-				BonePose.flex(baseKnee + lCrawlKnee)
+				BonePose.flex(Math.min(MAX_JOINT_FLEX_DEG, baseKnee + lCrawlKnee))
 			);
 		}
 
@@ -863,34 +906,38 @@ public final class ArticulatedPlayerPose {
 				}
 				case Sector0Messages.BODY_ACTION_RELOAD_TAC, Sector0Messages.BODY_ACTION_RELOAD_DRY -> {
 					boolean dry = in.actionKind() == Sector0Messages.BODY_ACTION_RELOAD_DRY;
-					torRZ -= 10.0f * arch;
-					rArmUX = -66.0f;
-					rArmUY = -26.0f;
+					torRZ -= 9.0f * arch;
+					rArmUX = -62.0f;
+					rArmUY = -24.0f;
 					rElbow = 64.0f;
-					if (ap < 0.35f) {
-						// Left arm reaches inward to magwell & pulls mag
-						float u = ap / 0.35f;
-						lArmUX = -54.0f + 22.0f * u;
-						lArmUY = 36.0f - 16.0f * u;
-						lElbow = 76.0f + 24.0f * u;
+					if (ap < 0.36f) {
+						// Left hand detaches spent mag -> stows down onto front-left waist/belt pouch on body!
+						float u = ap / 0.36f;
+						float s = u * u * (3.0f - 2.0f * u);
+						lArmUX = -54.0f + 36.0f * s;
+						lArmUY = 36.0f - 10.0f * s;
+						lArmUZ = -4.0f * s;
+						lElbow = 72.0f + 42.0f * s;
 					} else if (ap < 0.72f) {
-						// Belt pouch -> lift fresh mag to magwell
-						float u = (ap - 0.35f) / 0.37f;
-						lArmUX = -28.0f - 34.0f * u;
-						lArmUY = 14.0f + 24.0f * u;
-						lElbow = 102.0f - 22.0f * u;
+						// Pull fresh mag from front-left waist/belt pouch -> seat smoothly up into magwell!
+						float u = (ap - 0.36f) / 0.36f;
+						float s = u * u * (3.0f - 2.0f * u);
+						lArmUX = -18.0f - 44.0f * s;
+						lArmUY = 26.0f + 12.0f * s;
+						lArmUZ = -4.0f * (1.0f - s);
+						lElbow = 114.0f - 36.0f * s;
 					} else if (dry) {
 						// Charging handle rack / bolt-catch slap
 						float u = (float) Math.sin(((ap - 0.72f) / 0.28f) * Math.PI);
-						lArmUX = -78.0f;
+						lArmUX = -76.0f;
 						lArmUY = 42.0f;
-						lElbow = 86.0f + 20.0f * u;
+						lElbow = 84.0f + 20.0f * u;
 					} else {
-						// Return smoothly to handguard
+						// Return smoothly to forward handguard
 						float u = (ap - 0.72f) / 0.28f;
 						lArmUX = -62.0f + 4.0f * u;
-						lArmUY = 36.0f - 2.0f * u;
-						lElbow = 80.0f - 30.0f * u;
+						lArmUY = 38.0f - 6.0f * u;
+						lElbow = 78.0f - 50.0f * u;
 					}
 				}
 				case Sector0Messages.BODY_ACTION_MAG_CHECK, Sector0Messages.BODY_ACTION_INSPECT -> {

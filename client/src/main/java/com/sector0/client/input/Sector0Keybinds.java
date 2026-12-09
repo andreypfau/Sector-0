@@ -2719,13 +2719,13 @@ public final class Sector0Keybinds {
 		double horizMps = Math.max(Math.hypot(dmNow.x, dmNow.z) * 20.0, posDispMps);
 		boolean moveKeyDown = client.options.keyUp.isDown() || client.options.keyDown.isDown()
 			|| client.options.keyLeft.isDown() || client.options.keyRight.isDown();
-		// Rock-solid crawl hysteresis combining actual displacement + WASD intent + 4-tick exit hold (ZERO 1P crawl weapon jitter!)
+		// Rock-solid crawl hysteresis combining WASD intent + displacement + 6-tick hold (zero crawl<->idle flicker on LAN sync!)
 		boolean nowCrawling = false;
 		if (ws.getLocalStance() == PlayerStance.PRONE && !ws.physics().isRolling()) {
-			if ((moveKeyDown && horizMps > 0.08) || horizMps > 0.24) {
-				proneCrawlHoldTicks = 4;
+			if ((moveKeyDown && (horizMps > 0.02 || proneCrawlHoldTicks > 0)) || horizMps > 0.24) {
+				proneCrawlHoldTicks = 6;
 				nowCrawling = true;
-			} else if (proneCrawlHoldTicks > 0 && (moveKeyDown || horizMps > 0.05)) {
+			} else if (proneCrawlHoldTicks > 0 && (moveKeyDown || horizMps > 0.04)) {
 				proneCrawlHoldTicks--;
 				nowCrawling = true;
 			} else {
@@ -2897,7 +2897,7 @@ public final class Sector0Keybinds {
 		// Live 3-ray Wall Obstruction + Cover Mount solver
 		float effBarrelLen = catalog.effectiveBarrelLenM(ws.heldWeaponId(), ws.equippedAttachments());
 		WallObstructionResult obsRes = probeWallObstruction(
-			client, player, worldState, vehicleAssets, eyePos, lookVec, effBarrelLen
+			client, player, worldState, vehicleAssets, eyePos, lookVec, effBarrelLen, ws.getLocalStance() == PlayerStance.PRONE
 		);
 		ws.physics().stepSmoothedObstruction(obsRes.obstruction01(), 0.05f);
 		if (ws.updateWallObstruction(obsRes.obstruction01(), obsRes.pose())) {
@@ -3297,19 +3297,28 @@ public final class Sector0Keybinds {
 		VehicleAssetRegistry vehicleAssets,
 		Vec3 eyePos,
 		Vec3 lookVec,
-		float effBarrelLenM
+		float effBarrelLenM,
+		boolean prone
 	) {
+		Vec3 probeLook = lookVec;
+		if (prone && probeLook.y < -0.04) {
+			// Keep prone obstruction rays level above grass blocks underfoot so crawling never falsely retracts the rifle!
+			probeLook = new Vec3(probeLook.x, -0.04, probeLook.z).normalize();
+		}
 		Vec3 upWorld = new Vec3(0.0, 1.0, 0.0);
-		Vec3 right = lookVec.cross(upWorld);
+		Vec3 right = probeLook.cross(upWorld);
 		right = right.lengthSqr() > 1e-6 ? right.normalize() : new Vec3(1.0, 0.0, 0.0);
-		Vec3 up = right.cross(lookVec).normalize();
-		Vec3 shoulder = eyePos.add(right.scale(0.14)).add(up.scale(-0.08));
+		Vec3 up = right.cross(probeLook).normalize();
+		Vec3 shoulder = eyePos.add(right.scale(0.14)).add(up.scale(prone ? -0.02 : -0.08));
+		if (prone) {
+			shoulder = new Vec3(shoulder.x, Math.max(shoulder.y, player.getY() + 0.38), shoulder.z);
+		}
 		double rayLen = effBarrelLenM + 0.05;
-		float spread = WeaponProceduralPhysics.OBSTRUCTION_RAY_SPREAD_M;
+		float spread = prone ? (WeaponProceduralPhysics.OBSTRUCTION_RAY_SPREAD_M * 0.45f) : WeaponProceduralPhysics.OBSTRUCTION_RAY_SPREAD_M;
 
-		float dCenter = castObstructionRay(client, player, worldState, vehicleAssets, shoulder, lookVec, rayLen);
-		float dLeft = castObstructionRay(client, player, worldState, vehicleAssets, shoulder.add(right.scale(-spread)).add(up.scale(spread)), lookVec, rayLen);
-		float dRight = castObstructionRay(client, player, worldState, vehicleAssets, shoulder.add(right.scale(spread)).add(up.scale(-spread)), lookVec, rayLen);
+		float dCenter = castObstructionRay(client, player, worldState, vehicleAssets, shoulder, probeLook, rayLen);
+		float dLeft = castObstructionRay(client, player, worldState, vehicleAssets, shoulder.add(right.scale(-spread)).add(up.scale(spread)), probeLook, rayLen);
+		float dRight = castObstructionRay(client, player, worldState, vehicleAssets, shoulder.add(right.scale(spread)).add(up.scale(prone ? 0.0 : -spread)), probeLook, rayLen);
 
 		// Upward clearance probe for High-Ready vs Side-Tuck
 		float upClear = 1.0f;
@@ -4150,6 +4159,7 @@ public final class Sector0Keybinds {
 			return;
 		}
 		ParkourController parkour = Sector0ClientMod.parkourController();
+		boolean wasParkourActive = parkour.isActive();
 		double[] parkourPos = parkour.step(1.0f / 20.0f, solid);
 		if (parkourPos != null) {
 			client.player.setPos(parkourPos[0], parkourPos[1], parkourPos[2]);
@@ -4161,6 +4171,9 @@ public final class Sector0Keybinds {
 					client, Sector0AudioEngine.PLAYER_VOICE_CLIMB_GRUNT, 0.44f, 0.96f + (System.nanoTime() & 0x7) * 0.012f
 				);
 			}
+		}
+		if (wasParkourActive && !parkour.isActive()) {
+			Sector0ClientMod.weaponClientState().triggerParkourFinishRaise();
 		}
 	}
 

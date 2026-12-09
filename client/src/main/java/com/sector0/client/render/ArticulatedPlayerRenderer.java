@@ -81,6 +81,9 @@ public final class ArticulatedPlayerRenderer {
 	private static int lastLocalNonFirearmSlot = -1;
 	private static long localNonFirearmDrawStartNs;
 	private static final float NON_FIREARM_DRAW_DURATION_S = 0.24f;
+	private static boolean prevFirstPersonArmsVisible;
+	private static long fpArmsAppearStartNs;
+	private static final float FP_ARMS_APPEAR_DURATION_S = 0.26f;
 	private static final float ARMOR_OUTER_INFLATE_M = 0.55f * PX;
 	private static final float ARMOR_INNER_INFLATE_M = 0.32f * PX;
 	private static final float JOINT_OVERLAP_M = 0.036f;
@@ -220,7 +223,7 @@ public final class ArticulatedPlayerRenderer {
 		if (solveRight) {
 			Vector3f rShoulder = skel.torsoM().transformPosition(shoulderX, TORSO_H_M - 2.0f * PX, 0.0f, new Vector3f());
 			float rDist = rShoulder.distance(rightWristTarget);
-			float rSeg = Math.max(SEG_H_M, Math.min(SEG_H_M * 1.12f, rDist * 0.525f));
+			float rSeg = Math.max(SEG_H_M, Math.min(SEG_H_M * 1.18f, rDist * 0.525f));
 			var rIk = FirstPersonArmRenderer.solveTwoBoneArmIk(rShoulder, rightWristTarget, rightElbowPole, rSeg, rSeg);
 			rArmUM = buildLimbSegmentMatrix(rShoulder, rIk.elbow(), rightElbowPole);
 			rArmLM = buildLimbSegmentMatrix(rIk.elbow(), rIk.wrist(), rightElbowPole);
@@ -228,7 +231,7 @@ public final class ArticulatedPlayerRenderer {
 		if (solveLeft) {
 			Vector3f lShoulder = skel.torsoM().transformPosition(-shoulderX, TORSO_H_M - 2.0f * PX, 0.0f, new Vector3f());
 			float lDist = lShoulder.distance(leftWristTarget);
-			float lSeg = Math.max(SEG_H_M, Math.min(SEG_H_M * 1.12f, lDist * 0.525f));
+			float lSeg = Math.max(SEG_H_M, Math.min(SEG_H_M * 1.18f, lDist * 0.525f));
 			var lIk = FirstPersonArmRenderer.solveTwoBoneArmIk(lShoulder, leftWristTarget, leftElbowPole, lSeg, lSeg);
 			lArmUM = buildLimbSegmentMatrix(lShoulder, lIk.elbow(), leftElbowPole);
 			lArmLM = buildLimbSegmentMatrix(lIk.elbow(), lIk.wrist(), leftElbowPole);
@@ -261,7 +264,7 @@ public final class ArticulatedPlayerRenderer {
 		Vector3f axisX = new Vector3f(axisY).cross(axisZ).normalize();
 		axisZ.set(axisX).cross(axisY).normalize();
 
-		float yScale = Math.clamp(len / SEG_H_M, 0.84f, 1.12f);
+		float yScale = Math.clamp(len / SEG_H_M, 0.84f, 1.18f);
 		return new Matrix4f(
 			axisX.x, axisX.y, axisX.z, 0.0f,
 			axisY.x * yScale, axisY.y * yScale, axisY.z * yScale, 0.0f,
@@ -333,6 +336,8 @@ public final class ArticulatedPlayerRenderer {
 		REMOTE_LANDING_BY_ENTITY.clear();
 		lastLocalNonFirearmSlot = -1;
 		localNonFirearmDrawStartNs = 0L;
+		prevFirstPersonArmsVisible = false;
+		fpArmsAppearStartNs = 0L;
 		lastFpShouldersValid = false;
 	}
 
@@ -426,13 +431,13 @@ public final class ArticulatedPlayerRenderer {
 		boolean lockRight;
 		boolean isClimb2B = parkourActionKind == Sector0Messages.BODY_ACTION_CLIMB_2B;
 		if (parkourActionKind == Sector0Messages.BODY_ACTION_VAULT_1B) {
-			blend = parkourEnvelope(p, 0.05f, 0.16f, 0.68f, 0.86f);
+			blend = parkourEnvelope(p, 0.04f, 0.14f, 0.50f, 0.74f);
 			lockRight = false; // Left palm plants on top of obstacle while right arm balances free outside torso
 		} else if (parkourActionKind == Sector0Messages.BODY_ACTION_MANTLE_1B) {
-			blend = parkourEnvelope(p, 0.04f, 0.16f, 0.72f, 0.90f);
+			blend = parkourEnvelope(p, 0.04f, 0.16f, 0.66f, 0.86f);
 			lockRight = true;
 		} else if (isClimb2B) {
-			blend = parkourEnvelope(p, 0.02f, 0.10f, 0.84f, 0.96f);
+			blend = parkourEnvelope(p, 0.02f, 0.10f, 0.82f, 0.96f);
 			lockRight = true;
 		} else {
 			return skel;
@@ -444,8 +449,9 @@ public final class ArticulatedPlayerRenderer {
 		float shoulderX = (4.0f + armW * 0.5f) * PX;
 		Vector3f lShoulder = skel.torsoM().transformPosition(-shoulderX, TORSO_H_M - 2.0f * PX, 0.0f, new Vector3f());
 		Vector3f rShoulder = skel.torsoM().transformPosition(shoulderX, TORSO_H_M - 2.0f * PX, 0.0f, new Vector3f());
-		float maxAcceptShoulderDist = isClimb2B ? 2.15f : 1.55f;
-		float maxReachFromShoulder = SEG_H_M * 2.18f;
+		float maxReachFromShoulder = SEG_H_M * 2.24f;
+		float fadeStartDist = isClimb2B ? 1.45f : 0.95f;
+		float fadeSpanDist = isClimb2B ? 0.90f : 0.85f;
 
 		Quaternionf invBodyRot = Axis.YP.rotationDegrees(-(180.0f - bodyYawDeg));
 		Vector3f leftLocal = new Vector3f(
@@ -455,15 +461,20 @@ public final class ArticulatedPlayerRenderer {
 		);
 		invBodyRot.transform(leftLocal);
 		float lShoulderDist = lShoulder.distance(leftLocal);
-		if (!Float.isFinite(lShoulderDist) || lShoulderDist > maxAcceptShoulderDist) {
+		if (!Float.isFinite(lShoulderDist)) {
 			return skel;
 		}
-		// Clamp target smoothly along shoulder->ledge rim ray when climbing a 2-block wall so palms ALWAYS grip the real block edge (NEVER air!)
+		// Smooth distance-falloff blend (NEVER hard-cutoff teleport!) as the vaulting shoulder clears past the block.
+		float lDistU = 1.0f - Math.clamp((lShoulderDist - fadeStartDist) / fadeSpanDist, 0.0f, 1.0f);
+		float lBlend = blend * (lDistU * lDistU * (3.0f - 2.0f * lDistU));
+		if (lBlend <= 1e-3f) {
+			return skel;
+		}
 		if (lShoulderDist > maxReachFromShoulder && lShoulderDist > 1e-4f) {
 			leftLocal.sub(lShoulder).mul(maxReachFromShoulder / lShoulderDist).add(lShoulder);
 		}
 		Vector3f lFkWrist = skel.leftWristPos();
-		Vector3f lTarget = new Vector3f(lFkWrist).lerp(leftLocal, blend);
+		Vector3f lTarget = new Vector3f(lFkWrist).lerp(leftLocal, lBlend);
 		Vector3f lPole = isClimb2B
 			? new Vector3f(-0.68f, -0.45f, 0.56f).normalize()
 			: new Vector3f(-0.55f, -0.55f, 0.45f).normalize();
@@ -480,12 +491,16 @@ public final class ArticulatedPlayerRenderer {
 			);
 			invBodyRot.transform(rightLocal);
 			float rShoulderDist = rShoulder.distance(rightLocal);
-			if (Float.isFinite(rShoulderDist) && rShoulderDist <= maxAcceptShoulderDist) {
-				if (rShoulderDist > maxReachFromShoulder && rShoulderDist > 1e-4f) {
-					rightLocal.sub(rShoulder).mul(maxReachFromShoulder / rShoulderDist).add(rShoulder);
+			if (Float.isFinite(rShoulderDist)) {
+				float rDistU = 1.0f - Math.clamp((rShoulderDist - fadeStartDist) / fadeSpanDist, 0.0f, 1.0f);
+				float rBlend = blend * (rDistU * rDistU * (3.0f - 2.0f * rDistU));
+				if (rBlend > 1e-3f) {
+					if (rShoulderDist > maxReachFromShoulder && rShoulderDist > 1e-4f) {
+						rightLocal.sub(rShoulder).mul(maxReachFromShoulder / rShoulderDist).add(rShoulder);
+					}
+					Vector3f rFkWrist = skel.rightWristPos();
+					rTarget = new Vector3f(rFkWrist).lerp(rightLocal, rBlend);
 				}
-				Vector3f rFkWrist = skel.rightWristPos();
-				rTarget = new Vector3f(rFkWrist).lerp(rightLocal, blend);
 			}
 		}
 		return applyThirdPersonWeaponArmIk(
@@ -1252,6 +1267,36 @@ public final class ArticulatedPlayerRenderer {
 		FirstPersonVisibilityMask mask = ArticulatedPlayerPose.resolveUnifiedFirstPersonMask(
 			rifleShoulderIkActive, vanillaHeldFallback, hideTorsoDuringRollOrProne
 		);
+		// Smoothly glide 1P Pass A arms up whenever switching off a holstered rifle/vanilla item (zero 1-frame pop-in, especially prone!)
+		long nowAppearNs = System.nanoTime();
+		if (mask.renderArms() && !prevFirstPersonArmsVisible && !parkour1P && !gearHandsBusy) {
+			fpArmsAppearStartNs = nowAppearNs;
+		}
+		prevFirstPersonArmsVisible = mask.renderArms();
+		if (mask.renderArms() && !parkour1P && !gearHandsBusy && fpArmsAppearStartNs > 0L) {
+			float appearS = (nowAppearNs - fpArmsAppearStartNs) * 1.0e-9f;
+			if (appearS >= 0.0f && appearS < FP_ARMS_APPEAR_DURATION_S) {
+				float u = appearS / FP_ARMS_APPEAR_DURATION_S;
+				float smooth = u * u * (3.0f - 2.0f * u);
+				float inv = 1.0f - smooth;
+				float dipPitch = input.prone() ? 58.0f * inv : 46.0f * inv;
+				float tuckElbow = input.prone() ? 22.0f * inv : 14.0f * inv;
+				BonePose ru = pose11.rightArmUpper();
+				BonePose rl = pose11.rightArmLower();
+				BonePose lu = pose11.leftArmUpper();
+				BonePose ll = pose11.leftArmLower();
+				pose11 = new Pose11(
+					pose11.pelvis(), pose11.torso(), pose11.head(),
+					new BonePose(ru.posX(), ru.posY(), ru.posZ(), ru.rotXDeg() + dipPitch, ru.rotYDeg(), ru.rotZDeg()),
+					new BonePose(rl.posX(), rl.posY(), rl.posZ(), Math.clamp(rl.rotXDeg() + tuckElbow, 0.0f, 130.0f), rl.rotYDeg(), rl.rotZDeg()),
+					new BonePose(lu.posX(), lu.posY(), lu.posZ(), lu.rotXDeg() + dipPitch, lu.rotYDeg(), lu.rotZDeg()),
+					new BonePose(ll.posX(), ll.posY(), ll.posZ(), Math.clamp(ll.rotXDeg() + tuckElbow, 0.0f, 130.0f), ll.rotYDeg(), ll.rotZDeg()),
+					pose11.rightLegUpper(), pose11.rightLegLower(),
+					pose11.leftLegUpper(), pose11.leftLegLower(),
+					pose11.proneBarrelRoll()
+				);
+			}
+		}
 
 		// In prone, shift body rearward by 0.64 m so shoulders sit cleanly under chin (ZERO torso slab in front of face!).
 		// When nodding down or wearing bulky plate carriers / sprinting, shift along real neck-pivot clearance so
@@ -1273,7 +1318,10 @@ public final class ArticulatedPlayerRenderer {
 		boolean localConsumableOrMedActive = !input.holdingFirearm() && !input.prone() && !input.rolling()
 			&& (localProvCtrl.isActive() || Sector0ClientMod.medicalUseAnimController().isActive());
 		float rollDropYM = -0.14f * rollArch;
-		if (localConsumableOrMedActive) {
+		if (parkour1P) {
+			// Keep 1P parkour shoulders close under chin so vault/mantle hands stay visibly planted on the block (never pushed off-screen!)
+			totalRearM = Math.min(totalRearM, 0.08f);
+		} else if (localConsumableOrMedActive) {
 			// Keep elbows & canteen/syringe cleanly outside the 1P camera near-plane and drop drinking slightly below eye crosshair!
 			totalRearM = Math.min(totalRearM, 0.07f);
 			if (localProvCtrl.isActive()

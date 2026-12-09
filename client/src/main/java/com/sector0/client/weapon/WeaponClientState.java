@@ -831,6 +831,18 @@ public final class WeaponClientState {
 		boolean sprintPose = sprintActive && !customizeMode && adsProgress01 < 0.15f && !isReloading();
 		physics.stepMovementKinematics(dtS, sprintPose, isLocalCrawling(), strafeMps, forwardMps, velYMps, onGround);
 		physics.stepSmoothedObstruction(obstruction01, dtS);
+		if (heldWeaponId.isEmpty()
+			|| actionAnim == WeaponActionAnim.PUT_AWAY
+			|| actionAnim == WeaponActionAnim.EQUIP
+			|| actionAnim == WeaponActionAnim.DRAW_FIRST) {
+			float camDecay = (float) Math.exp(-dtS / 0.06f);
+			cameraBonePitchDeg *= camDecay;
+			cameraBoneYawDeg *= camDecay;
+			cameraBoneRollDeg *= camDecay;
+			cameraBoneOffsetXM *= camDecay;
+			cameraBoneOffsetYM *= camDecay;
+			cameraBoneOffsetZM *= camDecay;
+		}
 		advanceTimersInternal(dtS, cachedAdsTimeMult, cachedMedAdsMult, horizMps, cachedInRain, cachedInWater);
 	}
 
@@ -2070,23 +2082,29 @@ public final class WeaponClientState {
 
 	public synchronized void updateCameraBoneFromGraph(WeaponAnimationGraph.EvaluatedPose pose) {
 		if (pose == null) {
-			cameraBonePitchDeg = 0.0f;
-			cameraBoneYawDeg = 0.0f;
-			cameraBoneRollDeg = 0.0f;
-			cameraBoneOffsetXM = 0.0f;
-			cameraBoneOffsetYM = 0.0f;
-			cameraBoneOffsetZM = 0.0f;
+			cameraBonePitchDeg *= 0.80f;
+			cameraBoneYawDeg *= 0.80f;
+			cameraBoneRollDeg *= 0.80f;
+			cameraBoneOffsetXM *= 0.80f;
+			cameraBoneOffsetYM *= 0.80f;
+			cameraBoneOffsetZM *= 0.80f;
 			return;
 		}
-		// Attenuate non-action locomotion camera bone (CameraMixin already applies smooth cameraBob)
-		// so sprint never double-shakes the viewport; keep reloads/melee/toggles crisp!
-		float camScale = animGraph.isActionActive() ? 1.0f : (physics.timeSinceLastShotS() < 0.16f ? 0.35f : 0.20f);
-		cameraBonePitchDeg = pose.cameraPitchDeg() * camScale;
-		cameraBoneYawDeg = pose.cameraYawDeg() * camScale;
-		cameraBoneRollDeg = pose.cameraRollDeg() * camScale;
-		cameraBoneOffsetXM = pose.cameraOffsetXM() * camScale;
-		cameraBoneOffsetYM = pose.cameraOffsetYM() * camScale;
-		cameraBoneOffsetZM = pose.cameraOffsetZM() * camScale;
+		// Suppress abrupt camera-bone jolts during EQUIP / DRAW_FIRST / PUT_AWAY so drawing & holstering never jerks the view;
+		// low-pass filter remaining actions smoothly so camera motion never pops on clip boundaries.
+		boolean suppressCamBone = actionAnim == WeaponActionAnim.PUT_AWAY
+			|| actionAnim == WeaponActionAnim.EQUIP
+			|| actionAnim == WeaponActionAnim.DRAW_FIRST;
+		float camScale = suppressCamBone
+			? 0.0f
+			: (animGraph.isActionActive() ? 0.65f : (physics.timeSinceLastShotS() < 0.16f ? 0.30f : 0.16f));
+		float alpha = 0.24f;
+		cameraBonePitchDeg += (pose.cameraPitchDeg() * camScale - cameraBonePitchDeg) * alpha;
+		cameraBoneYawDeg += (pose.cameraYawDeg() * camScale - cameraBoneYawDeg) * alpha;
+		cameraBoneRollDeg += (pose.cameraRollDeg() * camScale - cameraBoneRollDeg) * alpha;
+		cameraBoneOffsetXM += (pose.cameraOffsetXM() * camScale - cameraBoneOffsetXM) * alpha;
+		cameraBoneOffsetYM += (pose.cameraOffsetYM() * camScale - cameraBoneOffsetYM) * alpha;
+		cameraBoneOffsetZM += (pose.cameraOffsetZM() * camScale - cameraBoneOffsetZM) * alpha;
 		if (animGraph.isActionActive()) {
 			graphEvaluatedThisAction = true;
 		}
@@ -2422,6 +2440,13 @@ public final class WeaponClientState {
 		}
 		if (armStamina < 10.0f) {
 			armExhausted = true;
+		}
+	}
+
+	/** Smoothly raises the held rifle back up into view after parkour finishes (zero 1-frame teleport!). */
+	public synchronized void triggerParkourFinishRaise() {
+		if (!heldWeaponId.isEmpty() && pendingHotbarSlot < 0 && actionAnim != WeaponActionAnim.PUT_AWAY) {
+			startActionAnim(WeaponActionAnim.EQUIP, 0.32f);
 		}
 	}
 

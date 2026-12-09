@@ -430,13 +430,13 @@ public abstract class CameraMixin {
 				: 0.0f;
 			boolean firstPersonCam = !this.detached
 				&& (minecraft.options == null || minecraft.options.getCameraType().isFirstPerson());
-			// Smooth stride bob, strafe tilt, landing dip, calm crawl sway, CapsLock combat roll & WeaponAnimationGraph camera bone!
-			float animCamOffX = (firstPersonCam && !downedNow && ws.isHoldingFirearm()) ? ws.cameraBoneOffsetXM() : 0.0f;
-			float animCamOffY = (firstPersonCam && !downedNow && ws.isHoldingFirearm()) ? ws.cameraBoneOffsetYM() : 0.0f;
-			float animCamOffZ = (firstPersonCam && !downedNow && ws.isHoldingFirearm()) ? ws.cameraBoneOffsetZM() : 0.0f;
-			float animCamPitch = (firstPersonCam && !downedNow && ws.isHoldingFirearm()) ? ws.cameraBonePitchDeg() : 0.0f;
-			float animCamYaw = (firstPersonCam && !downedNow && ws.isHoldingFirearm()) ? ws.cameraBoneYawDeg() : 0.0f;
-			float animCamRoll = (firstPersonCam && !downedNow && ws.isHoldingFirearm()) ? ws.cameraBoneRollDeg() : 0.0f;
+			// Smooth stride bob, strafe tilt, landing dip, calm crawl sway, CapsLock combat roll & exponentially-smoothed WeaponAnimationGraph camera bone!
+			float animCamOffX = (firstPersonCam && !downedNow) ? ws.cameraBoneOffsetXM() : 0.0f;
+			float animCamOffY = (firstPersonCam && !downedNow) ? ws.cameraBoneOffsetYM() : 0.0f;
+			float animCamOffZ = (firstPersonCam && !downedNow) ? ws.cameraBoneOffsetZM() : 0.0f;
+			float animCamPitch = (firstPersonCam && !downedNow) ? ws.cameraBonePitchDeg() : 0.0f;
+			float animCamYaw = (firstPersonCam && !downedNow) ? ws.cameraBoneYawDeg() : 0.0f;
+			float animCamRoll = (firstPersonCam && !downedNow) ? ws.cameraBoneRollDeg() : 0.0f;
 			float flinchPitch = (firstPersonCam && !downedNow) ? ws.flinchPitchDeg() : 0.0f;
 			float flinchYaw = (firstPersonCam && !downedNow) ? ws.flinchYawDeg() : 0.0f;
 			float flinchRoll = (firstPersonCam && !downedNow) ? ws.flinchRollDeg() : 0.0f;
