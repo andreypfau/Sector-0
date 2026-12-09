@@ -277,4 +277,165 @@ final class WeaponAnimationGraphTest {
 		);
 		assertTrue(1.55 + safe[0] <= 2.0 - 0.30, "roll displacement must stop cleanly before solid wall, ended at " + (1.55 + safe[0]));
 	}
+
+	@Test
+	void firstPersonTacSprintLocksLeftHandOnHandguardAndReloadTracksLiveMag() throws Exception {
+		Path repoRoot = Path.of("..").toAbsolutePath().normalize();
+		float invU = 1.08f / 32.0f;
+		org.joml.Matrix4f mirrorScale = new org.joml.Matrix4f().scaling(-invU, invU, invU);
+
+		for (String rifle : List.of("ak12_2023", "m4a1_block2")) {
+			boolean isM4 = "m4a1_block2".equals(rifle);
+			var geo = com.sector0.client.model.GeoModelLoader.parse(
+				Files.readString(repoRoot.resolve("assets/weapons").resolve(rifle).resolve(rifle + ".geo.json"))
+			);
+			GeoAnimationSet anims = GeoAnimationSet.parse(
+				Files.readString(repoRoot.resolve("assets/weapons").resolve(rifle).resolve(rifle + ".animation.json"))
+			);
+
+			// 1) Tac-sprint: left fist MUST remain strictly locked to hand_left_ik (zero detachment!)
+			WeaponAnimationGraph tacGraph = new WeaponAnimationGraph();
+			tacGraph.setBaseLocomotion("tac_sprint_loop", 0.0f);
+			for (int i = 0; i < 12; i++) {
+				WeaponAnimationGraph.EvaluatedPose pose = tacGraph.stepAndEvaluate(anims, 0.05f, 0.0f);
+				var rawBones = WeaponWorldRenderer.resolveRawGeoBones(geo, pose.boneMotions());
+				var expectedLeftIk = WeaponWorldRenderer.resolveBoneOffsetLocalMeters(
+					geo, rawBones, mirrorScale, "hand_left_ik", 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f
+				).add(-0.002f, -0.022f, 0.014f);
+				var targets = WeaponWorldRenderer.computeFirstPersonArmTargets(
+					geo, rawBones, mirrorScale, invU,
+					null, false, isM4,
+					0.0f, 0.0f, false, WeaponClientState.WeaponActionAnim.IDLE, 0.0f,
+					pose, pose.boneMotions(), null
+				);
+				float err = targets.leftFistM().distance(expectedLeftIk);
+				assertTrue(err < 1e-3f, rifle + " tac_sprint left fist detached by " + err + " m");
+			}
+
+			// 2) Reload tactical & empty: slot_mag scale-hiding works, extra mag stays in viewport, and left fist stays locked onto active mag!
+			for (String clipName : List.of("reload_tactical", "reload_empty")) {
+				boolean dry = "reload_empty".equals(clipName);
+				WeaponClientState.WeaponActionAnim actEnum = dry
+					? WeaponClientState.WeaponActionAnim.RELOAD_DRY
+					: WeaponClientState.WeaponActionAnim.RELOAD_TACTICAL;
+				WeaponAnimationGraph relGraph = new WeaponAnimationGraph();
+				AnimationClip clip = anims.findClip(clipName).orElseThrow();
+				relGraph.triggerActionWithTargetDuration(clipName, 0.06f, clip.lengthSec());
+				boolean sawPrimaryHidden = false;
+				boolean sawExtraVisible = false;
+				for (int step = 0; step < 30; step++) {
+					WeaponAnimationGraph.EvaluatedPose pose = relGraph.stepAndEvaluate(anims, clip.lengthSec() / 30.0f, 0.0f);
+					if (!relGraph.isActionActive()) {
+						break;
+					}
+					float p = relGraph.lastActionProgress01();
+					boolean primaryHidden = WeaponWorldRenderer.isBoneScaleHidden(pose.boneMotions().get("slot_mag"));
+					if (primaryHidden) {
+						sawPrimaryHidden = true;
+					}
+					if (pose.showExtraMag()) {
+						sawExtraVisible = true;
+					}
+					var rawBones = WeaponWorldRenderer.resolveRawGeoBones(geo, pose.boneMotions());
+					var targets = WeaponWorldRenderer.computeFirstPersonArmTargets(
+						geo, rawBones, mirrorScale, invU,
+						null, false, isM4,
+						0.0f, 0.0f, true, actEnum, p,
+						pose, pose.boneMotions(), null
+					);
+					// During full mag-swap window, left fist must grip active mag body within 2.5 cm and stay in lower-frame viewport
+					if ((!dry && p >= 0.22f && p <= 0.72f) || (dry && p >= 0.16f && p <= 0.50f)) {
+						boolean useExtra = pose.showExtraMag() && (primaryHidden || p >= (dry ? 0.32f : 0.44f));
+						String tracked = useExtra ? "slot_mag_extra" : "slot_mag";
+						var magBody = WeaponWorldRenderer.resolveBoneOffsetLocalMeters(
+							geo, rawBones, mirrorScale, tracked, 0.0f, -3.2f, 0.0f, 0.0f, 0.0f, 0.0f
+						);
+						float dist = targets.leftFistM().distance(magBody);
+						assertTrue(dist < 0.025f, rifle + " " + clipName + " p=" + p + " leftFist detached from " + tracked + " by " + dist + " m");
+						if (useExtra) {
+							var extraTop = WeaponWorldRenderer.resolveBoneOffsetLocalMeters(
+								geo, rawBones, mirrorScale, "slot_mag_extra", 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f
+							);
+							assertTrue(extraTop.y > -0.22f, rifle + " " + clipName + " p=" + p + " extra mag dropped off-viewport: y=" + extraTop.y);
+						}
+					}
+				}
+				assertTrue(sawPrimaryHidden, rifle + " " + clipName + " must scale-hide slot_mag during swap");
+				assertTrue(sawExtraVisible, rifle + " " + clipName + " must show slot_mag_extra during swap");
+			}
+		}
+	}
+
+	@Test
+	void dynamicReloadDurationScalesM4A1AccuratelyAndTransitionClipsWireCleanly() throws Exception {
+		Path repoRoot = Path.of("..").toAbsolutePath().normalize();
+		GeoAnimationSet m4Anims = GeoAnimationSet.parse(
+			Files.readString(repoRoot.resolve("assets/weapons/m4a1_block2/m4a1_block2.animation.json"))
+		);
+		AnimationClip m4Tac = m4Anims.findClip("reload_tactical").orElseThrow();
+		assertEquals(1.95f, m4Tac.lengthSec(), 0.02f);
+
+		// M4A1 tactical reload requested for 1.95 s runs at 1.0x (not distorted by AK-12's 2.15 s)
+		WeaponAnimationGraph g = new WeaponAnimationGraph();
+		g.triggerActionWithTargetDuration("reload_tactical", 0.06f, 1.95f);
+		for (int i = 0; i < 19; i++) {
+			g.stepAndEvaluate(m4Anims, 0.10f, 0.0f);
+		}
+		assertTrue(g.isActionActive(), "M4A1 1.95s reload should still be active at 1.90 s");
+		g.stepAndEvaluate(m4Anims, 0.10f, 0.0f);
+		assertFalse(g.isActionActive(), "M4A1 1.95s reload should complete cleanly by 2.00 s");
+
+		// Base locomotion transition clips: idle -> run_start -> run_loop -> tac_sprint_start -> tac_sprint_loop -> run_end -> idle
+		WeaponAnimationGraph loc = new WeaponAnimationGraph();
+		WeaponWorldRenderer.applyBaseLocomotionWithTransitions(loc, "run_loop");
+		assertEquals("run_start", loc.currentBaseClip());
+		assertEquals("run_loop", loc.queuedBaseLoopClip());
+		for (int i = 0; i < 8; i++) {
+			loc.stepAndEvaluate(m4Anims, 0.05f, 0.0f);
+		}
+		assertEquals("run_loop", loc.currentBaseClip());
+
+		WeaponWorldRenderer.applyBaseLocomotionWithTransitions(loc, "tac_sprint_loop");
+		assertEquals("tac_sprint_start", loc.currentBaseClip());
+		assertEquals("tac_sprint_loop", loc.queuedBaseLoopClip());
+		for (int i = 0; i < 8; i++) {
+			loc.stepAndEvaluate(m4Anims, 0.05f, 0.0f);
+		}
+		assertEquals("tac_sprint_loop", loc.currentBaseClip());
+
+		WeaponWorldRenderer.applyBaseLocomotionWithTransitions(loc, "idle");
+		assertEquals("run_end", loc.currentBaseClip());
+		assertEquals("idle", loc.queuedBaseLoopClip());
+		for (int i = 0; i < 10; i++) {
+			loc.stepAndEvaluate(m4Anims, 0.05f, 0.0f);
+		}
+		assertEquals("idle", loc.currentBaseClip());
+
+		// Multi-beat sound_effects cues: mag_release + mag_out, mag_in + mag_seat, bolt_back + bolt_forward all fire!
+		WeaponClientState ws = new WeaponClientState();
+		ws.syncHeldItemFromPlayer("ak12_2023", new String[] {"", "", "", "", "mag_ak12_30"}, 0, 0, 30, false, 1, 1, 9001L);
+		ws.drainPendingFoleyCues();
+		ws.startActionAnim(WeaponClientState.WeaponActionAnim.RELOAD_DRY, 2.85f);
+		GeoAnimationSet akAnims = GeoAnimationSet.parse(
+			Files.readString(repoRoot.resolve("assets/weapons/ak12_2023/ak12_2023.animation.json"))
+		);
+		int totalCues = 0;
+		for (int i = 0; i < 60; i++) {
+			WeaponAnimationGraph.EvaluatedPose p = ws.animationGraph().stepAndEvaluate(akAnims, 0.05f, 0.0f);
+			ws.updateCameraBoneFromGraph(p);
+			totalCues += ws.drainPendingFoleyCues().size();
+		}
+		assertTrue(totalCues >= 6, "All 6 distinct dry-reload beats (mag_release, mag_out, mag_in, mag_seat, bolt_back, bolt_forward) must emit foley, got " + totalCues);
+
+		// Edge-triggered additive transitions (ads_in, ads_out, wall_retract, cover_mount) fire without throwing
+		ws.setAdsActive(true);
+		ws.stepVisualTimers(0.05f, 1.0f, 1.0f, 0.0f, false, false);
+		ws.setAdsActive(false);
+		ws.stepVisualTimers(0.05f, 1.0f, 1.0f, 0.0f, false, false);
+		ws.updateWallObstruction(0.45f, WeaponProceduralPhysics.ObstructionPose.RETRACTED);
+		ws.stepVisualTimers(0.05f, 1.0f, 1.0f, 0.0f, false, false);
+		ws.setLocalMounted(true);
+		ws.stepVisualTimers(0.05f, 1.0f, 1.0f, 0.0f, false, false);
+		assertNotNull(ws.animationGraph().stepAndEvaluate(akAnims, 0.05f, 0.0f));
+	}
 }

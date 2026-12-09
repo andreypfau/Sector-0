@@ -80,6 +80,7 @@ public final class WeaponAnimationGraph {
 	}
 
 	private String baseClip = "idle";
+	private String queuedBaseLoopClip = null;
 	private float baseTimeS = 0.0f;
 	private String prevBaseClip = null;
 	private float prevBaseTimeS = 0.0f;
@@ -90,16 +91,19 @@ public final class WeaponAnimationGraph {
 	private float actionTimeS = 0.0f;
 	private float actionPrevTimeS = -1.0f;
 	private float actionSpeedScale = 1.0f;
+	private float actionTargetDurationS = 0.0f;
 	private float actionFadeInS = DEFAULT_CROSSFADE_S;
 	private float actionFadeOutElapsedS = 0.0f;
 	private float actionFadeOutDurationS = 0.0f;
 	private boolean actionCanceling = false;
 	private boolean actionStarted = false;
+	private float lastActionProgress01 = 0.0f;
 
 	private final List<AdditiveInstance> additives = new ArrayList<>();
 
 	public void reset() {
 		baseClip = "idle";
+		queuedBaseLoopClip = null;
 		baseTimeS = 0.0f;
 		prevBaseClip = null;
 		prevBaseTimeS = 0.0f;
@@ -113,6 +117,10 @@ public final class WeaponAnimationGraph {
 		return baseClip;
 	}
 
+	public String queuedBaseLoopClip() {
+		return queuedBaseLoopClip;
+	}
+
 	public String currentActionClip() {
 		return actionClip;
 	}
@@ -121,11 +129,37 @@ public final class WeaponAnimationGraph {
 		return actionClip != null && !actionCanceling;
 	}
 
+	public float lastActionProgress01() {
+		return lastActionProgress01;
+	}
+
 	public void setBaseLocomotion(String clipName, float crossfadeS) {
 		String target = (clipName == null || clipName.isBlank()) ? "idle" : clipName;
-		if (target.equals(baseClip)) {
+		if (target.equals(baseClip) || (queuedBaseLoopClip != null && target.equals(queuedBaseLoopClip))) {
 			return;
 		}
+		queuedBaseLoopClip = null;
+		switchBaseClipImmediate(target, crossfadeS);
+	}
+
+	/**
+	 * Plays a one-shot locomotion transition clip (e.g., {@code run_start}, {@code tac_sprint_start},
+	 * {@code run_end}) before automatically crossfading into {@code loopClip}.
+	 */
+	public void setBaseLocomotionWithIntro(String introClip, String loopClip, float crossfadeS) {
+		String targetLoop = (loopClip == null || loopClip.isBlank()) ? "idle" : loopClip;
+		if (introClip == null || introClip.isBlank() || introClip.equals(targetLoop)) {
+			setBaseLocomotion(targetLoop, crossfadeS);
+			return;
+		}
+		if (introClip.equals(baseClip) && targetLoop.equals(queuedBaseLoopClip)) {
+			return;
+		}
+		queuedBaseLoopClip = targetLoop;
+		switchBaseClipImmediate(introClip, crossfadeS);
+	}
+
+	private void switchBaseClipImmediate(String target, float crossfadeS) {
 		float fade = Float.isFinite(crossfadeS) ? Math.clamp(crossfadeS, 0.0f, 0.35f) : DEFAULT_CROSSFADE_S;
 		if (fade > 1e-4f) {
 			prevBaseClip = baseClip;
@@ -148,11 +182,24 @@ public final class WeaponAnimationGraph {
 		actionTimeS = 0.0f;
 		actionPrevTimeS = -1.0f;
 		actionSpeedScale = Float.isFinite(speedScale) ? Math.clamp(speedScale, 0.25f, 4.0f) : 1.0f;
+		actionTargetDurationS = 0.0f;
 		actionFadeInS = Float.isFinite(crossfadeS) ? Math.clamp(crossfadeS, 0.0f, 0.30f) : DEFAULT_CROSSFADE_S;
 		actionFadeOutElapsedS = 0.0f;
 		actionFadeOutDurationS = 0.0f;
 		actionCanceling = false;
 		actionStarted = false;
+		lastActionProgress01 = 0.0f;
+	}
+
+	/**
+	 * Triggers an action clip whose playback speed is scaled dynamically from the resolved clip's own
+	 * {@code lengthSec()} to match {@code targetDurationS} (never hardcoding AK-12 lengths for M4A1).
+	 */
+	public void triggerActionWithTargetDuration(String clipName, float crossfadeS, float targetDurationS) {
+		triggerAction(clipName, crossfadeS, 1.0f);
+		if (Float.isFinite(targetDurationS) && targetDurationS > 0.05f) {
+			this.actionTargetDurationS = targetDurationS;
+		}
 	}
 
 	public void cancelAction(float crossfadeS) {
@@ -187,9 +234,18 @@ public final class WeaponAnimationGraph {
 		float ads = Float.isFinite(adsProgress01) ? Math.clamp(adsProgress01, 0.0f, 1.0f) : 0.0f;
 		List<String> triggeredSounds = new ArrayList<>(4);
 
-		// 1) Advance BaseLocomotionLayer and blend crossfade if active.
+		// 1) Advance BaseLocomotionLayer (chaining any intro transition into its queued loop) and blend crossfade.
 		baseTimeS += dt;
 		Optional<AnimationClip> curBaseOpt = resolveClip(clips, baseClip);
+		if (queuedBaseLoopClip != null) {
+			if (curBaseOpt.isEmpty() || curBaseOpt.get().loop()
+				|| baseTimeS >= Math.max(0.02f, curBaseOpt.get().lengthSec() - 0.03f)) {
+				String nextLoop = queuedBaseLoopClip;
+				queuedBaseLoopClip = null;
+				switchBaseClipImmediate(nextLoop, 0.08f);
+				curBaseOpt = resolveClip(clips, baseClip);
+			}
+		}
 		Map<String, BoneMotion> composite = new LinkedHashMap<>();
 		if (curBaseOpt.isPresent()) {
 			composite.putAll(curBaseOpt.get().sampleAll(baseTimeS));
@@ -219,11 +275,17 @@ public final class WeaponAnimationGraph {
 				clearActionImmediate();
 			} else {
 				AnimationClip act = actOpt.get();
+				float effectiveSpeed = (actionTargetDurationS > 0.05f && act.lengthSec() > 0.05f)
+					? Math.clamp(act.lengthSec() / actionTargetDurationS, 0.5f, 2.2f)
+					: actionSpeedScale;
 				float prevT = actionStarted ? actionTimeS : -1e-4f;
 				if (!actionCanceling) {
-					actionTimeS += dt * actionSpeedScale;
+					actionTimeS += dt * effectiveSpeed;
 				}
 				actionStarted = true;
+				lastActionProgress01 = act.lengthSec() > 1e-4f
+					? Math.clamp(actionTimeS / act.lengthSec(), 0.0f, 1.0f)
+					: 0.0f;
 				collectSoundCues(act, prevT, actionTimeS, triggeredSounds);
 				actionPrevTimeS = actionTimeS;
 
@@ -336,10 +398,12 @@ public final class WeaponAnimationGraph {
 		actionClip = null;
 		actionTimeS = 0.0f;
 		actionPrevTimeS = -1.0f;
+		actionTargetDurationS = 0.0f;
 		actionFadeOutElapsedS = 0.0f;
 		actionFadeOutDurationS = 0.0f;
 		actionCanceling = false;
 		actionStarted = false;
+		lastActionProgress01 = 0.0f;
 	}
 
 	private static Optional<AnimationClip> resolveClip(GeoAnimationSet clips, String name) {

@@ -186,6 +186,9 @@ public final class WeaponClientState {
 	private int lastSentMovementFlags = -1;
 	private boolean wasGroundedForAnim = true;
 	private float prevAirVelYMps = 0.0f;
+	private boolean prevAdsForGraph;
+	private boolean prevWallRetractForGraph;
+	private boolean prevMountedForGraph;
 	private boolean foleySelectorFired;
 	private boolean foleyTacticalFired;
 
@@ -202,9 +205,14 @@ public final class WeaponClientState {
 	private WeaponActionAnim actionAnim = WeaponActionAnim.IDLE;
 	private float actionAnimTimeS;
 	private float actionAnimDurationS;
+	private boolean foleyMagReleaseFired;
 	private boolean foleyMagOutFired;
 	private boolean foleyMagInFired;
+	private boolean foleyMagSeatFired;
+	private boolean foleyBoltBackFired;
+	private boolean foleyBoltForwardFired;
 	private boolean foleyBoltRackFired;
+	private boolean graphEvaluatedThisAction;
 	private float boltKickU;
 	private float triggerPull01;
 
@@ -310,6 +318,9 @@ public final class WeaponClientState {
 		lastSentMovementFlags = -1;
 		wasGroundedForAnim = true;
 		prevAirVelYMps = 0.0f;
+		prevAdsForGraph = false;
+		prevWallRetractForGraph = false;
+		prevMountedForGraph = false;
 		foleySelectorFired = false;
 		foleyTacticalFired = false;
 		customizeMode = false;
@@ -321,9 +332,14 @@ public final class WeaponClientState {
 		actionAnim = WeaponActionAnim.IDLE;
 		actionAnimTimeS = 0.0f;
 		actionAnimDurationS = 0.0f;
+		foleyMagReleaseFired = false;
 		foleyMagOutFired = false;
 		foleyMagInFired = false;
+		foleyMagSeatFired = false;
+		foleyBoltBackFired = false;
+		foleyBoltForwardFired = false;
 		foleyBoltRackFired = false;
+		graphEvaluatedThisAction = false;
 		boltKickU = 0.0f;
 		triggerPull01 = 0.0f;
 		shotSeq = 0;
@@ -756,6 +772,23 @@ public final class WeaponClientState {
 	) {
 		float targetAds = (adsActive && !customizeMode && !sprintActive
 			&& !(localStance == PlayerStance.PRONE && localCrawling)) ? 1.0f : 0.0f;
+		boolean curAdsDesired = targetAds > 0.5f;
+		if (!heldWeaponId.isEmpty() && curAdsDesired != prevAdsForGraph) {
+			animGraph.triggerAdditive(curAdsDesired ? "ads_in" : "ads_out", 0.75f);
+			prevAdsForGraph = curAdsDesired;
+		} else if (heldWeaponId.isEmpty()) {
+			prevAdsForGraph = false;
+		}
+		boolean curWallRetract = !heldWeaponId.isEmpty() && obstruction01 >= 0.25f;
+		if (curWallRetract && !prevWallRetractForGraph) {
+			animGraph.triggerAdditive("wall_retract", 0.85f);
+		}
+		prevWallRetractForGraph = curWallRetract;
+		boolean curMounted = !heldWeaponId.isEmpty() && localMounted;
+		if (curMounted && !prevMountedForGraph) {
+			animGraph.triggerAdditive("cover_mount", 0.90f);
+		}
+		prevMountedForGraph = curMounted;
 		float safeAdsDur = Math.max(0.10f, 0.22f * adsTimeMult / Math.max(0.35f, medAdsSpeedMult));
 		float adsStep = dtS / safeAdsDur;
 		if (adsProgress01 < targetAds) {
@@ -901,9 +934,14 @@ public final class WeaponClientState {
 		this.actionAnim = anim == null ? WeaponActionAnim.IDLE : anim;
 		this.actionAnimTimeS = 0.0f;
 		this.actionAnimDurationS = Math.max(0.05f, durationS);
+		this.foleyMagReleaseFired = false;
 		this.foleyMagOutFired = false;
 		this.foleyMagInFired = false;
+		this.foleyMagSeatFired = false;
+		this.foleyBoltBackFired = false;
+		this.foleyBoltForwardFired = false;
 		this.foleyBoltRackFired = false;
+		this.graphEvaluatedThisAction = false;
 		this.foleySelectorFired = false;
 		this.foleyTacticalFired = false;
 		if (this.actionAnim == WeaponActionAnim.FIRE_MODE_SWITCH) {
@@ -918,13 +956,12 @@ public final class WeaponClientState {
 			float fade = (this.actionAnim == WeaponActionAnim.PUT_AWAY || this.actionAnim == WeaponActionAnim.MELEE_BASH)
 				? 0.06f
 				: WeaponAnimationGraph.DEFAULT_CROSSFADE_S;
-			float speedScale = 1.0f;
-			if (this.actionAnim == WeaponActionAnim.RELOAD_TACTICAL) {
-				speedScale = Math.clamp(2.15f / this.actionAnimDurationS, 0.5f, 2.2f);
-			} else if (this.actionAnim == WeaponActionAnim.RELOAD_DRY) {
-				speedScale = Math.clamp(2.85f / this.actionAnimDurationS, 0.5f, 2.2f);
+			if (this.actionAnim == WeaponActionAnim.RELOAD_TACTICAL
+				|| this.actionAnim == WeaponActionAnim.RELOAD_DRY) {
+				animGraph.triggerActionWithTargetDuration(clipName, fade, this.actionAnimDurationS);
+			} else {
+				animGraph.triggerAction(clipName, fade, 1.0f);
 			}
-			animGraph.triggerAction(clipName, fade, speedScale);
 		} else if (this.actionAnim == WeaponActionAnim.IDLE) {
 			animGraph.cancelAction(0.08f);
 		}
@@ -971,13 +1008,22 @@ public final class WeaponClientState {
 		this.actionAnim = WeaponActionAnim.IDLE;
 		this.actionAnimTimeS = 0.0f;
 		this.actionAnimDurationS = 0.0f;
+		this.foleyMagReleaseFired = false;
 		this.foleyMagOutFired = false;
 		this.foleyMagInFired = false;
+		this.foleyMagSeatFired = false;
+		this.foleyBoltBackFired = false;
+		this.foleyBoltForwardFired = false;
 		this.foleyBoltRackFired = false;
+		this.graphEvaluatedThisAction = false;
 	}
 
 	private void emitReloadFoleyForCurrentPhase() {
 		if (actionAnim != WeaponActionAnim.RELOAD_TACTICAL && actionAnim != WeaponActionAnim.RELOAD_DRY) {
+			return;
+		}
+		// Skip procedural reload fallback once 1P WeaponAnimationGraph is actively stepping keyframed sound_effects beats.
+		if (graphEvaluatedThisAction) {
 			return;
 		}
 		boolean dry = actionAnim == WeaponActionAnim.RELOAD_DRY;
@@ -1786,6 +1832,9 @@ public final class WeaponClientState {
 		cameraBoneOffsetXM = pose.cameraOffsetXM();
 		cameraBoneOffsetYM = pose.cameraOffsetYM();
 		cameraBoneOffsetZM = pose.cameraOffsetZM();
+		if (animGraph.isActionActive()) {
+			graphEvaluatedThisAction = true;
+		}
 		boolean isM4 = isCurrentWeaponM4();
 		for (String eff : pose.triggeredSoundEffects()) {
 			enqueueGraphSoundCue(eff, isM4);
@@ -1797,21 +1846,39 @@ public final class WeaponClientState {
 			return;
 		}
 		switch (effectId) {
-			case "mag_out", "mag_release" -> {
+			case "mag_release" -> {
+				if (!foleyMagReleaseFired) {
+					foleyMagReleaseFired = true;
+					enqueueFoleyCue(FOLEY_SELECTOR_CLICK, isM4);
+				}
+			}
+			case "mag_out" -> {
 				if (!foleyMagOutFired) {
 					foleyMagOutFired = true;
 					enqueueFoleyCue(FOLEY_MAG_OUT, isM4);
 				}
 			}
-			case "mag_in", "mag_seat" -> {
+			case "mag_in" -> {
 				if (!foleyMagInFired) {
 					foleyMagInFired = true;
 					enqueueFoleyCue(FOLEY_MAG_IN, isM4);
 				}
 			}
-			case "bolt_back", "bolt_forward", "draw_rack" -> {
-				if (!foleyBoltRackFired) {
-					foleyBoltRackFired = true;
+			case "mag_seat" -> {
+				if (!foleyMagSeatFired) {
+					foleyMagSeatFired = true;
+					enqueueFoleyCue(FOLEY_MAG_IN, isM4);
+				}
+			}
+			case "bolt_back", "draw_rack" -> {
+				if (!foleyBoltBackFired) {
+					foleyBoltBackFired = true;
+					enqueueFoleyCue(FOLEY_AK_BOLT_RACK, isM4);
+				}
+			}
+			case "bolt_forward" -> {
+				if (!foleyBoltForwardFired) {
+					foleyBoltForwardFired = true;
 					enqueueFoleyCue(FOLEY_AK_BOLT_RACK, isM4);
 				}
 			}

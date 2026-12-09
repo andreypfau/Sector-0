@@ -653,9 +653,11 @@ public final class ArticulatedPlayerRenderer {
 		FIRE_KICK_BY_ENTITY.put(state.id, fireKick);
 
 		float kneeTuck = 0.0f;
-		if (prone && level != null && isLocal && Minecraft.getInstance().player != null) {
-			LocalPlayer lp = Minecraft.getInstance().player;
-			kneeTuck = computeProneNarrowNicheKneeTuckLevel(lp.getX(), lp.getY(), lp.getZ(), state.bodyRot, level);
+		if (prone && level != null) {
+			net.minecraft.world.entity.Entity proneEnt = isLocal ? Minecraft.getInstance().player : level.getEntity(state.id);
+			if (proneEnt != null) {
+				kneeTuck = computeProneNarrowNicheKneeTuckLevel(proneEnt.getX(), proneEnt.getY(), proneEnt.getZ(), state.bodyRot, level);
+			}
 		}
 
 		if (sync != null && !isLocal) {
