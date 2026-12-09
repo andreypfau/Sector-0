@@ -873,12 +873,37 @@ public final class WeaponWorldRenderer {
 			float gripWristOffsetDeg = ws.isReloading()
 				? 0.0f
 				: (hasVertGrip ? 10.0f : (hasAngledGrip ? -14.0f : 0.0f));
+			Vector3f rShoulder = new Vector3f(armTargets.rightShoulderM());
+			Vector3f lShoulder = new Vector3f(armTargets.leftShoulderM());
+			float armThicknessScale = Mth.lerp(adsT, 0.64f, 0.58f);
+			Vector3f realRCam = new Vector3f();
+			Vector3f realLCam = new Vector3f();
+			if (com.sector0.client.render.ArticulatedPlayerRenderer.copyLastFirstPersonShoulderSocketsCam(realRCam, realLCam)) {
+				// Anchor firearm upper arms directly onto the REAL Pass A torso shoulders (matching world->hand FOV cleanly)!
+				float handFovInv = 1.0f / Math.clamp(resolveHandToWorldFovRatio(mc), 0.40f, 2.0f);
+				float fovMatch = 1.0f - smoothstep(adsT);
+				float xyScale = Mth.lerp(fovMatch, 1.0f, handFovInv);
+				realRCam.set(realRCam.x * xyScale, realRCam.y * xyScale, realRCam.z);
+				realLCam.set(realLCam.x * xyScale, realLCam.y * xyScale, realLCam.z);
+				Matrix4f invWeapon = new Matrix4f(weaponViewPose).invert();
+				invWeapon.transformPosition(realRCam);
+				invWeapon.transformPosition(realLCam);
+				if (realRCam.isFinite() && realLCam.isFinite()
+					&& realRCam.distance(armTargets.rightFistM()) < 1.35f
+					&& realLCam.distance(armTargets.leftFistM()) < 1.35f) {
+					float shoulderBlend = 1.0f - adsT * 0.55f;
+					rShoulder.lerp(realRCam, shoulderBlend);
+					lShoulder.lerp(realLCam, shoulderBlend);
+					armThicknessScale = Mth.lerp(adsT, 0.88f, 0.74f);
+				}
+			}
 			FirstPersonArmRenderer.submitFirstPersonTwoSegmentArms(
 				poseStack, collector, avatarState, skinTex, packedLight,
-				armTargets.rightShoulderM(), armTargets.rightFistM(),
-				armTargets.leftShoulderM(), armTargets.leftFistM(),
+				rShoulder, armTargets.rightFistM(),
+				lShoulder, armTargets.leftFistM(),
 				adsT, hasVertGrip,
-				armTargets.rightTwistDeltaDeg(), armTargets.leftTwistDeltaDeg() + gripWristOffsetDeg
+				armTargets.rightTwistDeltaDeg(), armTargets.leftTwistDeltaDeg() + gripWristOffsetDeg,
+				armThicknessScale
 			);
 		}
 

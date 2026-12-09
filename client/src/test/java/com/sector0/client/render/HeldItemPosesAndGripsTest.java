@@ -62,8 +62,8 @@ final class HeldItemPosesAndGripsTest {
 			assertNotNull(ov.rightArmLower(), "Right elbow required for " + id);
 			assertTrue(ov.rightArmLower().rotXDeg() >= 64.0f,
 				"Item " + id + " must bend elbow naturally (>= 64 deg), got " + ov.rightArmLower().rotXDeg());
-			assertTrue(ov.rightArmUpper().rotXDeg() < -8.0f && ov.rightArmUpper().rotXDeg() > -45.0f,
-				"Item " + id + " upper arm should rest comfortably tucked, got " + ov.rightArmUpper().rotXDeg());
+			assertTrue(ov.rightArmUpper().rotXDeg() < -8.0f && ov.rightArmUpper().rotXDeg() > -58.0f,
+				"Item " + id + " upper arm should frame cleanly in unified 1P=3P view, got " + ov.rightArmUpper().rotXDeg());
 			if (ov.twoHandedCarry()) {
 				assertNotNull(ov.leftArmUpper(), "2H item " + id + " must pose left upper arm");
 				assertNotNull(ov.leftArmLower(), "2H item " + id + " must pose left elbow");
@@ -72,6 +72,54 @@ final class HeldItemPosesAndGripsTest {
 			Pose11 combined = HeldItemPoseLibrary.applyOverlay(idleBase, ov);
 			assertTrue(Float.isFinite(combined.rightArmUpper().rotXDeg()));
 		}
+	}
+
+	@Test
+	void unifiedHeldItemPosesTrackHeadPitchAndFrameInsideFirstPersonFrustum() {
+		Pose11 idleBase = ArticulatedPlayerPose.solve(new PoseInput(
+			0, 0, 0, 0, 1.0f,
+			false, true, false, false, false, false, false, false, false,
+			false, false, false, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+		));
+		ThirdPersonHeldOverlay level1H = HeldItemPoseLibrary.solve(HeldItemPoseLibrary.Context.withPitch(
+			EquipmentAssetRegistry.ID_TACTICAL_RADIO, null, true,
+			0, 0.0f, 0, "", false, false, false, false, 0, 0, 0, 0, 1.0f, false, false, false, 0.0f
+		));
+		ThirdPersonHeldOverlay up1H = HeldItemPoseLibrary.solve(HeldItemPoseLibrary.Context.withPitch(
+			EquipmentAssetRegistry.ID_TACTICAL_RADIO, null, true,
+			0, 0.0f, 0, "", false, false, false, false, 0, 0, 0, 0, 1.0f, false, false, false, -35.0f
+		));
+		ThirdPersonHeldOverlay down1H = HeldItemPoseLibrary.solve(HeldItemPoseLibrary.Context.withPitch(
+			EquipmentAssetRegistry.ID_TACTICAL_RADIO, null, true,
+			0, 0.0f, 0, "", false, false, false, false, 0, 0, 0, 0, 1.0f, false, false, false, 40.0f
+		));
+		assertNotNull(level1H);
+		assertNotNull(up1H);
+		assertNotNull(down1H);
+		assertTrue(up1H.rightArmUpper().rotXDeg() < level1H.rightArmUpper().rotXDeg() - 10.0f,
+			"Looking up must lift unified 1P=3P arm upward");
+		assertTrue(down1H.rightArmUpper().rotXDeg() > level1H.rightArmUpper().rotXDeg() + 10.0f,
+			"Looking down must lower unified 1P=3P arm downward");
+
+		// At level look (pitch=0), unified distal held item socket must sit visibly inside the 70 deg vertical 1P frustum
+		var skel1H = ArticulatedPlayerRenderer.computeSkeletonMatrices(
+			HeldItemPoseLibrary.applyOverlay(idleBase, level1H), false
+		);
+		Vector3f itemCenter = skel1H.rArmLM().transformPosition(0.0f, -0.48f, 0.0f, new Vector3f());
+		float itemYRelEye = itemCenter.y - 1.62f;
+		float itemZRelEye = itemCenter.z + ArticulatedPlayerPose.DEFAULT_FP_REAR_OFFSET_M;
+		float bottomFrustumY = itemZRelEye * (float) Math.tan(Math.toRadians(35.0));
+		assertTrue(itemYRelEye > bottomFrustumY,
+			"Unified 1P=3P held item must stay inside lower 1P screen at pitch=0 (y=" + itemYRelEye + ", bottom=" + bottomFrustumY + ")");
+
+		// On-chest plate insert must bring fresh plate visibly out in front of chest before seating cleanly into vest pocket
+		var midInsert = GearClientState.computePlateSwapKinematics(0.56f, false, false);
+		assertTrue(midInsert.plateVisible() && midInsert.showNewPlate());
+		assertTrue(midInsert.plateSlideZ_u() <= -5.0f,
+			"Fresh ballistic plate must present clearly in front of worn chest vest before inserting, got z_u=" + midInsert.plateSlideZ_u());
+		var seated = GearClientState.computePlateSwapKinematics(0.86f, false, false);
+		assertTrue(Math.abs(seated.plateSlideZ_u()) < 0.5f && Math.abs(seated.plateSlideY_u()) < 1.0f,
+			"Ballistic plate must seat cleanly inside chest vest pocket by t=0.86");
 	}
 
 	@Test

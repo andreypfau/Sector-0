@@ -172,8 +172,88 @@ public final class ArticulatedPlayerRenderer {
 	private static final Map<Integer, Float> PRONE_TURN_SHUFFLE_BY_ENTITY = new ConcurrentHashMap<>();
 	private static final Map<Integer, Integer> LAST_FIRE_SEQ_BY_ENTITY = new ConcurrentHashMap<>();
 	private static final Map<Integer, Float> FIRE_KICK_BY_ENTITY = new ConcurrentHashMap<>();
+	private static final AvatarRenderState LOCAL_FP_AVATAR_STATE = new AvatarRenderState();
+	private static final Vector3f LAST_FP_RIGHT_SHOULDER_CAM = new Vector3f();
+	private static final Vector3f LAST_FP_LEFT_SHOULDER_CAM = new Vector3f();
+	private static volatile boolean lastFpShouldersValid;
+	private static volatile long lastFpShouldersTimeNs;
 
 	private ArticulatedPlayerRenderer() {
+	}
+
+	/**
+	 * Copies the latest real {@code skel.torsoM()} left &amp; right shoulder socket positions in camera view space
+	 * ({@code +X right, +Y up, -Z forward}) published by Pass A ({@link #submitFirstPersonLocalBody}) so
+	 * {@link WeaponWorldRenderer} connects firearm arms seamlessly to the real articulated shoulders.
+	 */
+	public static boolean copyLastFirstPersonShoulderSocketsCam(Vector3f outRightCam, Vector3f outLeftCam) {
+		if (!lastFpShouldersValid || outRightCam == null || outLeftCam == null) {
+			return false;
+		}
+		if ((System.nanoTime() - lastFpShouldersTimeNs) > 100_000_000L) {
+			return false;
+		}
+		outRightCam.set(LAST_FP_RIGHT_SHOULDER_CAM);
+		outLeftCam.set(LAST_FP_LEFT_SHOULDER_CAM);
+		return outRightCam.isFinite() && outLeftCam.isFinite();
+	}
+
+	/**
+	 * Shared gate between Pass A ({@link #submitFirstPersonLocalBody}) and Pass B
+	 * ({@link EquipmentWorldRenderer#submitFirstPersonHands}) so both passes always agree whether the
+	 * single unified 1P=3P articulated body owns local hands.
+	 */
+	public static boolean isUnifiedFirstPersonBodyActive(LocalPlayer player, ClientWorldState worldState) {
+		if (!Sector0ShaderConfig.showFirstPersonBody() || player == null || worldState == null) {
+			return false;
+		}
+		Minecraft mc = Minecraft.getInstance();
+		if (mc == null || mc.options == null || !mc.options.getCameraType().isFirstPerson()) {
+			return false;
+		}
+		if (player.isInvisible() || player.isSpectator()
+			|| worldState.localSeat().isPresent()
+			|| Sector0ClientMod.humanoidRagdollSolver().isPlayerInRagdoll(player.getId())
+			|| worldState.isEntityDead(player.getId())) {
+			return false;
+		}
+		boolean swimming = player.isVisuallySwimming() && player.isInWater();
+		// Climbing & downed stay inside unified 1P body; defer underwater swim, elytra, passenger, sleep to vanilla.
+		return !(swimming || player.isFallFlying() || player.isPassenger() || player.isSleeping());
+	}
+
+	/**
+	 * True when the local player is holding an unrelated vanilla Minecraft item (e.g., dirt block, pickaxe)
+	 * with no active Sector-0 firearm, item, or gear action, so vanilla Pass B renders the item while Pass A
+	 * suppresses articulated arms (preventing 2 right hands even on vanilla blocks).
+	 */
+	public static boolean isLocalHoldingVanillaOnlyItem(
+		LocalPlayer player,
+		WeaponClientState ws,
+		boolean gearHandsBusy
+	) {
+		if (player == null || gearHandsBusy || (ws != null && ws.isHoldingFirearm())) {
+			return false;
+		}
+		ItemStack main = player.getMainHandItem();
+		ItemStack off = player.getOffhandItem();
+		if ((main == null || main.isEmpty()) && (off == null || off.isEmpty())) {
+			return false;
+		}
+		String mainId = EquipmentAssetRegistry.resolveHeldItemId(main).orElse(null);
+		String offId = EquipmentAssetRegistry.resolveHeldItemId(off).orElse(null);
+		if (EquipmentWorldRenderer.isAnySector0VisualItemId(mainId)
+			|| EquipmentWorldRenderer.isAnySector0VisualItemId(offId)
+			|| WeaponAssetRegistry.isWeaponId(mainId)
+			|| WeaponAssetRegistry.isWeaponId(offId)) {
+			return false;
+		}
+		if (Sector0ClientMod.medicalUseAnimController().isActive()
+			|| Sector0ClientMod.provisionLoopController().isActive()
+			|| EquipmentWorldRenderer.activeLocalEquipmentActionKind() != EquipmentWorldRenderer.EquipmentActionKind.NONE) {
+			return false;
+		}
+		return true;
 	}
 
 	public static void setEquipmentAssets(EquipmentAssetManager assets) {
@@ -420,14 +500,15 @@ public final class ArticulatedPlayerRenderer {
 			srx = peerUav.stickRightX();
 		}
 
-		return new HeldItemPoseLibrary.Context(
+		return HeldItemPoseLibrary.Context.withPitch(
 			rightId, leftId, state.mainArm == HumanoidArm.RIGHT,
 			input.actionKind(), input.actionProgress01(),
 			medAnim, medItem,
 			radioTx, gPose.pinPulled(), gPose.spoonPopped(), gogglesDown,
 			slx, srx,
 			input.walkPos(), input.walkSpeed01(), input.timeSec(),
-			input.prone(), input.rolling(), input.downed()
+			input.prone(), input.rolling(), input.downed(),
+			input.headPitchDeg()
 		);
 	}
 
@@ -479,9 +560,9 @@ public final class ArticulatedPlayerRenderer {
 	}
 
 	/**
-	 * Renders the local player's own visible 1P torso, legs, segmented armor, and 3D medical dressings/blood
-	 * when looking down on foot (head always hidden; 3P arms hidden whenever holding a firearm/1P item;
-	 * rear offset smoothly clamped against back walls via {@link SolidBlockQuery}).
+	 * Renders the local player's single unified 1P = 3P articulated body: sealed opaque torso, legs,
+	 * worn tactical armor &amp; on-chest ballistic plates, pull-off-back backpack, both real articulated arms,
+	 * and all 66 non-firearm held items (while publishing real shoulder sockets for rifle 2-bone IK).
 	 */
 	public static void submitFirstPersonLocalBody(
 		PoseStack poseStack,
@@ -491,35 +572,21 @@ public final class ArticulatedPlayerRenderer {
 		float partialTick,
 		ClientLevel level
 	) {
-		if (!Sector0ShaderConfig.showFirstPersonBody() || level == null || cam == null) {
+		lastFpShouldersValid = false;
+		if (level == null || cam == null) {
 			return;
 		}
 		Minecraft mc = Minecraft.getInstance();
-		if (mc == null || mc.player == null || mc.options == null || !mc.options.getCameraType().isFirstPerson()) {
+		if (mc == null || mc.player == null) {
 			return;
 		}
 		LocalPlayer player = mc.player;
-		if (player.isInvisible() || player.isSpectator()
-			|| worldState.localSeat().isPresent()
-			|| Sector0ClientMod.humanoidRagdollSolver().isPlayerInRagdoll(player.getId())
-			|| worldState.isEntityDead(player.getId())) {
-			return;
-		}
-		boolean climbing = player.onClimbable();
-		boolean swimming = player.isVisuallySwimming() && player.isInWater();
-		if (!ArticulatedPlayerPose.shouldUseArticulatedRenderer(
-			swimming, player.isFallFlying(), player.isPassenger(), player.isSleeping(), climbing
-		)) {
+		if (!isUnifiedFirstPersonBodyActive(player, worldState)) {
 			return;
 		}
 
 		WeaponClientState ws = Sector0ClientMod.weaponClientState();
-		boolean holding1PItem = ws.isHoldingFirearm()
-			|| GearWorldRenderer.shouldHandleFirstPersonGear(player.getMainHandItem(), player.getOffhandItem())
-			|| !player.getMainHandItem().isEmpty()
-			|| !player.getOffhandItem().isEmpty();
-		FirstPersonVisibilityMask mask = ArticulatedPlayerPose.resolveFirstPersonMask(holding1PItem);
-
+		long nowMs = System.currentTimeMillis();
 		double px = Mth.lerp(partialTick, player.xo, player.getX());
 		double py = Mth.lerp(partialTick, player.yo, player.getY());
 		double pz = Mth.lerp(partialTick, player.zo, player.getZ());
@@ -535,27 +602,112 @@ public final class ArticulatedPlayerRenderer {
 		float rearOffsetM = ArticulatedPlayerPose.resolveFirstPersonRearOffsetM(
 			cam.x, cam.y, cam.z, bodyYaw, solidQuery
 		);
-		// Shift rearward along horizontal body back axis so forward/ADS & downward views stay 100% clear of camera near-plane!
-		double yawRad = Math.toRadians(bodyYaw);
-		double backX = Math.sin(yawRad) * rearOffsetM;
-		double backZ = -Math.cos(yawRad) * rearOffsetM;
 
 		float walkPos = player.walkAnimation.position(partialTick);
 		float walkSpeed = player.walkAnimation.speed(partialTick);
 		PoseInput input = buildLocalFirstPersonPoseInput(
 			player, bodyYaw, walkPos, walkSpeed, Mth.wrapDegrees(headYaw - bodyYaw), headPitch, worldState, ws, solidQuery
 		);
-		Pose11 pose11 = ArticulatedPlayerPose.sanitizePoseForFirstPerson(
-			ArticulatedPlayerPose.solve(input), input.crouching()
+
+		// Populate reusable local AvatarRenderState snapshot so unified 1P uses the EXACT 3P held-item & gear pipeline!
+		AvatarRenderState localState = LOCAL_FP_AVATAR_STATE;
+		localState.id = player.getId();
+		localState.isInvisible = player.isInvisible();
+		localState.skin = player.getSkin();
+		localState.mainArm = player.getMainArm();
+		localState.rightHandItemStack = player.getMainArm() == HumanoidArm.RIGHT
+			? player.getMainHandItem() : player.getOffhandItem();
+		localState.leftHandItemStack = player.getMainArm() == HumanoidArm.RIGHT
+			? player.getOffhandItem() : player.getMainHandItem();
+		localState.headEquipment = player.getItemBySlot(EquipmentSlot.HEAD);
+
+		Pose11 pose11 = ArticulatedPlayerPose.solve(input);
+		PlayerGearSync gearSync = worldState.playerGear(player.getId()).orElse(null);
+		boolean gearHandsBusy = false;
+		if (gearSync != null) {
+			var gAnim = Sector0ClientMod.gearClientState().stateFor(player.getId());
+			boolean bpOpen = (gearSync.gearFlags() & Sector0Messages.GEAR_FLAG_BACKPACK_OPEN) != 0
+				&& !gearSync.backpackId().isEmpty();
+			GearClientState.ThirdPersonGearArms gArms = GearClientState.computeThirdPersonGearArms(
+				gearSync.activeActionKind(), gAnim.smoothActionT, bpOpen
+			);
+			if (gArms != null) {
+				gearHandsBusy = true;
+				BonePose t = pose11.torso();
+				BonePose h = pose11.head();
+				pose11 = new Pose11(
+					pose11.pelvis(),
+					new BonePose(t.posX(), t.posY(), t.posZ(), t.rotXDeg() + gArms.torsoPitchBiasDeg(), t.rotYDeg(), t.rotZDeg()),
+					new BonePose(h.posX(), h.posY(), h.posZ(), h.rotXDeg() + gArms.headPitchBiasDeg(), h.rotYDeg(), h.rotZDeg()),
+					gArms.rightArmUpper(),
+					gArms.rightArmLower(),
+					gArms.leftArmUpper(),
+					gArms.leftArmLower(),
+					pose11.rightLegUpper(),
+					pose11.rightLegLower(),
+					pose11.leftLegUpper(),
+					pose11.leftLegLower()
+				);
+			}
+		}
+		if (!gearHandsBusy && !input.holdingFirearm()) {
+			HeldItemPoseLibrary.Context heldCtx = buildHeldItemPoseContext(
+				localState, input, true, worldState, Sector0ClientMod.radioClientState(), nowMs
+			);
+			ThirdPersonHeldOverlay heldOverlay = HeldItemPoseLibrary.solve(heldCtx);
+			if (heldOverlay != null) {
+				pose11 = HeldItemPoseLibrary.applyOverlay(pose11, heldOverlay);
+			}
+		}
+		pose11 = ArticulatedPlayerPose.sanitizePoseForFirstPerson(pose11, input.crouching());
+
+		boolean rifleShoulderIkActive = input.holdingFirearm() && !gearHandsBusy;
+		boolean vanillaHeldFallback = isLocalHoldingVanillaOnlyItem(player, ws, gearHandsBusy);
+		boolean hideTorsoDuringRollPeak = input.rolling()
+			&& ArticulatedPlayerPose.computeFirstPersonRollHideTorso(input.rollProgress01());
+		FirstPersonVisibilityMask mask = ArticulatedPlayerPose.resolveUnifiedFirstPersonMask(
+			rifleShoulderIkActive, vanillaHeldFallback, hideTorsoDuringRollPeak
 		);
+
+		// In prone, shift body rearward by 0.64 m so shoulders sit cleanly under chin (ZERO torso slab in front of face!).
+		// During combat roll, apply smooth rear/down clearance so inverted chest/vest never cuts the camera near-plane.
+		float proneRearM = ArticulatedPlayerPose.computeFirstPersonProneRearShiftM(input.proneTransition01());
+		float rollArch = input.rolling() ? Mth.sin(Math.clamp(input.rollProgress01(), 0.0f, 1.0f) * Mth.PI) : 0.0f;
+		float totalRearM = rearOffsetM + proneRearM + 0.26f * rollArch;
+		float rollDropYM = -0.14f * rollArch;
+
+		double yawRad = Math.toRadians(bodyYaw);
+		double backX = Math.sin(yawRad) * totalRearM;
+		double backZ = -Math.cos(yawRad) * totalRearM;
 
 		Identifier skinTex = player.getSkin().body().texturePath();
 		boolean slim = player.getSkin().model() == PlayerModelType.SLIM;
 		int packedLight = Sector0WorldRenderer.sampleWorldLight(level, px, py + 0.9, pz);
 		ArticulatedSkeleton11 skel = computeSkeletonMatrices(pose11, slim);
 
+		// Publish real camera-view-space shoulder sockets so WeaponWorldRenderer anchors rifle arms directly to torso shoulders!
+		if (rifleShoulderIkActive && mc.gameRenderer != null && mc.gameRenderer.mainCamera() != null) {
+			var camObj = mc.gameRenderer.mainCamera();
+			int armW = slim ? 3 : 4;
+			float shoulderX = (4.0f + armW * 0.5f) * PX;
+			Quaternionf bodyRotQ = Axis.YP.rotationDegrees(180.0f - bodyYaw);
+			double orgX = px + backX - cam.x;
+			double orgY = py + rollDropYM - cam.y;
+			double orgZ = pz + backZ - cam.z;
+			projectBodyPointToCameraView(
+				skel.torsoM(), shoulderX, TORSO_H_M - 2.0f * PX, 0.0f,
+				bodyRotQ, orgX, orgY, orgZ, camObj, LAST_FP_RIGHT_SHOULDER_CAM
+			);
+			projectBodyPointToCameraView(
+				skel.torsoM(), -shoulderX, TORSO_H_M - 2.0f * PX, 0.0f,
+				bodyRotQ, orgX, orgY, orgZ, camObj, LAST_FP_LEFT_SHOULDER_CAM
+			);
+			lastFpShouldersTimeNs = System.nanoTime();
+			lastFpShouldersValid = true;
+		}
+
 		poseStack.pushPose();
-		poseStack.translate(px + backX - cam.x, py - cam.y, pz + backZ - cam.z);
+		poseStack.translate(px + backX - cam.x, py + rollDropYM - cam.y, pz + backZ - cam.z);
 		poseStack.rotateDegrees(Axis.YP, 180.0f - bodyYaw);
 		submitArticulatedBodyAndArmor(
 			poseStack, collector, skel, skinTex, slim,
@@ -566,11 +718,21 @@ public final class ArticulatedPlayerRenderer {
 			player.getItemBySlot(EquipmentSlot.FEET),
 			mask, true, packedLight, 0xFFFFFFFF
 		);
-		GearWorldRenderer.submitArticulatedPlayerGear(
-			poseStack, collector, skel, player.getId(), true, input.prone(), input.rolling(), packedLight, 0xFFFFFFFF
-		);
+		if (mask.renderTorso()) {
+			String gearHeldHint = resolvePeerHeldVisualId(localState, worldState);
+			GearWorldRenderer.submitArticulatedPlayerGear(
+				poseStack, collector, skel, player.getId(), true, input.prone(), input.rolling(), packedLight, 0xFFFFFFFF, gearHeldHint
+			);
+		}
+		if (mask.renderArms()) {
+			EquipmentWorldRenderer.submitThirdPersonArticulatedHeldItems(
+				skel, poseStack, collector, packedLight, localState,
+				Sector0ClientMod.radioClientState(), worldState, nowMs,
+				gearHandsBusy, input.holdingFirearm(), input.actionKind(), 0xFFFFFFFF, true
+			);
+		}
 		PlayerModel medModel = slim ? cachedSlimModel : cachedClassicModel;
-		if (medModel != null) {
+		if (medModel != null && mask.renderTorso()) {
 			poseStack.pushPose();
 			poseStack.translate(pose11.pelvis().posX(), PELVIS_Y_M + pose11.pelvis().posY(), pose11.pelvis().posZ());
 			poseStack.rotateDegrees(Axis.YP, -pose11.pelvis().rotYDeg());
@@ -586,6 +748,29 @@ public final class ArticulatedPlayerRenderer {
 			poseStack.popPose();
 		}
 		poseStack.popPose();
+	}
+
+	private static void projectBodyPointToCameraView(
+		Matrix4f boneMat,
+		float lx, float ly, float lz,
+		Quaternionf bodyRotQ,
+		double orgX, double orgY, double orgZ,
+		net.minecraft.client.Camera camObj,
+		Vector3f outCamView
+	) {
+		Vector3f p = boneMat.transformPosition(lx, ly, lz, new Vector3f());
+		bodyRotQ.transform(p);
+		float rx = (float) (orgX + p.x);
+		float ry = (float) (orgY + p.y);
+		float rz = (float) (orgZ + p.z);
+		var fwd = camObj.forwardVector();
+		var up = camObj.upVector();
+		var left = camObj.leftVector();
+		outCamView.set(
+			-(rx * left.x() + ry * left.y() + rz * left.z()),
+			rx * up.x() + ry * up.y() + rz * up.z(),
+			-(rx * fwd.x() + ry * fwd.y() + rz * fwd.z())
+		);
 	}
 
 	private static void submitArticulatedBodyAndArmor(
@@ -617,8 +802,8 @@ public final class ArticulatedPlayerRenderer {
 		float torsoHalfW = 4.0f * PX;
 		float torsoHalfD = firstPersonBody ? ArticulatedPlayerPose.FP_TORSO_HALF_DEPTH_M : (2.0f * PX);
 		float torsoTopH = firstPersonBody ? ArticulatedPlayerPose.FP_TORSO_HEIGHT_M : TORSO_H_M;
-		int torsoVOff = firstPersonBody ? 3 : 0;
-		int torsoSliceH = firstPersonBody ? 9 : 12;
+		int torsoVOff = firstPersonBody ? 2 : 0;
+		int torsoSliceH = firstPersonBody ? 10 : 12;
 
 		Matrix4f torsoM = skel.torsoM();
 		Matrix4f headM = skel.headM();
@@ -639,9 +824,10 @@ public final class ArticulatedPlayerRenderer {
 				Matrix4f bp = pose.pose();
 				Matrix3f bn = pose.normal();
 				if (mask.renderTorso()) {
-					emitPartialBox(vc, bp, bn, torsoM, -torsoHalfW, torsoHalfW, 0.0f, torsoTopH, -torsoHalfD, torsoHalfD, 16, 16, 8, 4, torsoVOff, torsoSliceH, firstPersonBody, 64f, 64f, tintArgb, packedLight);
+					// Seal torso top cap (omitTopCap=false) even in 1P so looking straight down NEVER X-rays into a hollow chest!
+					emitPartialBox(vc, bp, bn, torsoM, -torsoHalfW, torsoHalfW, 0.0f, torsoTopH, -torsoHalfD, torsoHalfD, 16, 16, 8, 4, torsoVOff, torsoSliceH, false, 64f, 64f, tintArgb, packedLight);
 					if (showJacket) {
-						emitPartialBox(vc, bp, bn, torsoM, -torsoHalfW - OVERLAY_INFLATE_M, torsoHalfW + OVERLAY_INFLATE_M, -OVERLAY_INFLATE_M, torsoTopH + (firstPersonBody ? 0.0f : OVERLAY_INFLATE_M), -torsoHalfD - OVERLAY_INFLATE_M, torsoHalfD + OVERLAY_INFLATE_M, 16, 32, 8, 4, torsoVOff, torsoSliceH, firstPersonBody, 64f, 64f, tintArgb, packedLight);
+						emitPartialBox(vc, bp, bn, torsoM, -torsoHalfW - OVERLAY_INFLATE_M, torsoHalfW + OVERLAY_INFLATE_M, -OVERLAY_INFLATE_M, torsoTopH + OVERLAY_INFLATE_M, -torsoHalfD - OVERLAY_INFLATE_M, torsoHalfD + OVERLAY_INFLATE_M, 16, 32, 8, 4, torsoVOff, torsoSliceH, false, 64f, 64f, tintArgb, packedLight);
 					}
 				}
 				if (mask.renderHead()) {
@@ -694,7 +880,7 @@ public final class ArticulatedPlayerRenderer {
 			submitArmorSlot(poseStack, collector, chestEquip, EquipmentClientInfo.LayerType.HUMANOID, packedLight, (vc, bp, bn, argb) -> {
 				if (mask.renderTorso()) {
 					float cInfl = firstPersonBody ? (ARMOR_INNER_INFLATE_M * 0.7f) : ARMOR_OUTER_INFLATE_M;
-					emitPartialBox(vc, bp, bn, torsoM, -torsoHalfW - cInfl, torsoHalfW + cInfl, -cInfl, torsoTopH + (firstPersonBody ? 0.0f : cInfl), -torsoHalfD - cInfl, torsoHalfD + cInfl, 16, 16, 8, 4, torsoVOff, torsoSliceH, firstPersonBody, 64f, 32f, argb, packedLight);
+					emitPartialBox(vc, bp, bn, torsoM, -torsoHalfW - cInfl, torsoHalfW + cInfl, -cInfl, torsoTopH + cInfl, -torsoHalfD - cInfl, torsoHalfD + cInfl, 16, 16, 8, 4, torsoVOff, torsoSliceH, false, 64f, 32f, argb, packedLight);
 				}
 				if (mask.renderArms()) {
 					float aw = 2.0f * PX + ARMOR_OUTER_INFLATE_M;
@@ -709,7 +895,7 @@ public final class ArticulatedPlayerRenderer {
 			submitArmorSlot(poseStack, collector, legsEquip, EquipmentClientInfo.LayerType.HUMANOID_LEGGINGS, packedLight, (vc, bp, bn, argb) -> {
 				if (mask.renderTorso()) {
 					// Slice ONLY bottom 5 px (sideVOffset=7, sliceH=5) of torso UV so leggings belt stays 1:1 un-squashed!
-					emitPartialBox(vc, bp, bn, torsoM, -torsoHalfW - ARMOR_INNER_INFLATE_M, torsoHalfW + ARMOR_INNER_INFLATE_M, 0.0f, 5.0f * PX, -torsoHalfD - ARMOR_INNER_INFLATE_M, torsoHalfD + ARMOR_INNER_INFLATE_M, 16, 16, 8, 4, 7, 5, firstPersonBody, 64f, 32f, argb, packedLight);
+					emitPartialBox(vc, bp, bn, torsoM, -torsoHalfW - ARMOR_INNER_INFLATE_M, torsoHalfW + ARMOR_INNER_INFLATE_M, 0.0f, 5.0f * PX, -torsoHalfD - ARMOR_INNER_INFLATE_M, torsoHalfD + ARMOR_INNER_INFLATE_M, 16, 16, 8, 4, 7, 5, false, 64f, 32f, argb, packedLight);
 				}
 				if (mask.renderLegs()) {
 					float lw = legHalfW + ARMOR_INNER_INFLATE_M;
@@ -895,10 +1081,40 @@ public final class ArticulatedPlayerRenderer {
 	) {
 		float nowS = (System.currentTimeMillis() & 0xFFFFFL) * 0.001f;
 		boolean prone = ws.getLocalStance() == PlayerStance.PRONE;
+		float proneT = ws.physics().proneProgress01();
+		if (prone && proneT < 0.01f) {
+			proneT = 1.0f;
+		}
 		float kneeTuck = prone ? computeProneNarrowNicheKneeTuck(player.getX(), player.getY(), player.getZ(), bodyYawDeg, solid) : 0.0f;
 		float[] localRoll = ArticulatedPlayerPose.projectWorldDirToBodyLocal(
 			ws.physics().rollWorldDirX(), ws.physics().rollWorldDirZ(), bodyYawDeg
 		);
+		int actKind = mapLocalActionToBodyKind(ws.actionAnim());
+		float actProg = ws.actionAnimDurationS() > 1e-3f
+			? Math.clamp(ws.actionAnimTimeS() / ws.actionAnimDurationS(), 0.0f, 1.0f)
+			: 0.0f;
+		if (actKind == Sector0Messages.BODY_ACTION_NONE) {
+			Minecraft mcInst = Minecraft.getInstance();
+			if (ws.customizeProgress01() > 0.2f) {
+				actKind = Sector0Messages.BODY_ACTION_CUSTOMIZE;
+				actProg = 0.5f;
+			} else if (mcInst != null && mcInst.gui != null && mcInst.gui.screen() instanceof MagPackingScreen) {
+				actKind = Sector0Messages.BODY_ACTION_MAG_PACK;
+				actProg = 0.5f;
+			} else {
+				EquipmentWorldRenderer.EquipmentActionKind eqAct = EquipmentWorldRenderer.activeLocalEquipmentActionKind();
+				if (eqAct != EquipmentWorldRenderer.EquipmentActionKind.NONE) {
+					actProg = EquipmentWorldRenderer.activeLocalEquipmentActionProgress01();
+					actKind = switch (eqAct) {
+						case THROW_HEAVE, PUMA_LAUNCH -> Sector0Messages.BODY_ACTION_ITEM_THROW;
+						case PLACE_MOUNT -> Sector0Messages.BODY_ACTION_ITEM_PLACE;
+						case RECOVER_HOIST -> Sector0Messages.BODY_ACTION_ITEM_RECOVER;
+						case GOGGLES_FLIP -> Sector0Messages.BODY_ACTION_GOGGLES_TOGGLE;
+						default -> Sector0Messages.BODY_ACTION_NONE;
+					};
+				}
+			}
+		}
 		return new PoseInput(
 			walkPos, walkSpeed, headYawRel, headPitch, nowS,
 			ws.isHoldingFirearm(), !player.getMainHandItem().isEmpty(), !player.getOffhandItem().isEmpty(),
@@ -913,10 +1129,9 @@ public final class ArticulatedPlayerRenderer {
 			!player.onGround(),
 			isEntityDowned(player.getId(), player.getId(), worldState),
 			0,
-			mapLocalActionToBodyKind(ws.actionAnim()),
-			ws.actionAnimDurationS() > 1e-3f ? Math.clamp(ws.actionAnimTimeS() / ws.actionAnimDurationS(), 0.0f, 1.0f) : 0.0f,
+			actKind, actProg,
 			localRoll[0], localRoll[1], ws.physics().rollProgress01(),
-			prone ? 1.0f : 0.0f, kneeTuck, 0.0f, 0.0f
+			proneT, kneeTuck, 0.0f, 0.0f
 		);
 	}
 

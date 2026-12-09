@@ -17,10 +17,10 @@ import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
  */
 public final class ArticulatedPlayerPose {
 	public static final float MAX_JOINT_FLEX_DEG = 135.0f;
-	public static final float DEFAULT_FP_REAR_OFFSET_M = 0.24f;
-	public static final float MIN_FP_REAR_OFFSET_M = 0.12f;
-	public static final float FP_TORSO_HALF_DEPTH_M = 0.095f;
-	public static final float FP_TORSO_HEIGHT_M = 0.56f;
+	public static final float DEFAULT_FP_REAR_OFFSET_M = 0.11f;
+	public static final float MIN_FP_REAR_OFFSET_M = 0.04f;
+	public static final float FP_TORSO_HALF_DEPTH_M = 0.115f;
+	public static final float FP_TORSO_HEIGHT_M = 0.65f;
 
 	/**
 	 * Projects a world-space horizontal vector {@code (worldX, worldZ)} into the player's
@@ -239,15 +239,51 @@ public final class ArticulatedPlayerPose {
 	}
 
 	/**
-	 * 1P visibility mask (Spec §4.3): ALWAYS hides head; hides 3P arms whenever holding a weapon/1P item.
+	 * Legacy 1P visibility mask helper (preserved for callers/tests).
 	 */
 	public static FirstPersonVisibilityMask resolveFirstPersonMask(boolean holdingActive1PItem) {
 		return new FirstPersonVisibilityMask(false, true, !holdingActive1PItem, true);
 	}
 
 	/**
-	 * Resolves the 1P body rear offset behind camera ({@code 0.16 m} in open air), shrinking smoothly
-	 * down to {@code 0.02 m} when a solid wall sits behind the player's back so the torso never clips into blocks.
+	 * Unified 1P = 3P visibility mask:
+	 * <ul>
+	 *   <li>Head is always hidden in 1P (camera sits inside head socket).</li>
+	 *   <li>Real articulated arms stay VISIBLE across empty hands, gear actions, parkour, and all 66 non-firearm items;
+	 *       hidden only when rifle shoulder-IK or an unrelated vanilla Minecraft item draws the hands.</li>
+	 *   <li>Torso hides briefly at the inverted mid-roll peak so combat rolls never clip chest geometry across the lens.</li>
+	 * </ul>
+	 */
+	public static FirstPersonVisibilityMask resolveUnifiedFirstPersonMask(
+		boolean rifleShoulderIkActive,
+		boolean vanillaHeldFallback,
+		boolean hideTorsoDuringRollPeak
+	) {
+		boolean showArms = !rifleShoulderIkActive && !vanillaHeldFallback;
+		return new FirstPersonVisibilityMask(false, !hideTorsoDuringRollPeak, showArms, true);
+	}
+
+	/**
+	 * Horizontal rearward shift (meters) applied in 1P prone so shoulders sit cleanly under the chin
+	 * while torso &amp; legs extend behind the camera (zero torso slab in front of face).
+	 */
+	public static float computeFirstPersonProneRearShiftM(float proneT) {
+		float t = Math.clamp(safe(proneT), 0.0f, 1.0f);
+		return 0.64f * t;
+	}
+
+	/**
+	 * Returns {@code true} during the inverted peak of a 360-degree combat roll so chest/vest quads
+	 * never slice across the first-person near plane while legs and ground stay readable.
+	 */
+	public static boolean computeFirstPersonRollHideTorso(float rollProgress01) {
+		float p = Math.clamp(safe(rollProgress01), 0.0f, 1.0f);
+		return Math.sin(p * Math.PI) > 0.35;
+	}
+
+	/**
+	 * Resolves the 1P body rear offset behind camera ({@code 0.11 m} in open air so worn chest armor sits
+	 * visibly in front of the downward sightline), shrinking down to {@code 0.04 m} against solid back walls.
 	 */
 	public static float resolveFirstPersonRearOffsetM(
 		double eyeX,
@@ -267,7 +303,7 @@ public final class ArticulatedPlayerPose {
 		double chestY = eyeY - 0.50;
 		double pelvisY = eyeY - 0.92;
 		double minClearM = 0.60;
-		for (double d = 0.12; d <= 0.56; d += 0.04) {
+		for (double d = 0.08; d <= 0.48; d += 0.04) {
 			double px = eyeX + backX * d;
 			double pz = eyeZ + backZ * d;
 			int bx = (int) Math.floor(px);
@@ -278,11 +314,11 @@ public final class ArticulatedPlayerPose {
 				break;
 			}
 		}
-		if (minClearM >= 0.42) {
+		if (minClearM >= 0.36) {
 			return DEFAULT_FP_REAR_OFFSET_M;
 		}
-		// Keep torso back (rearOffset + FP_TORSO_HALF_DEPTH_M) strictly clear of back wall AND front clear of camera near-plane!
-		float maxAllowed = (float) (minClearM - FP_TORSO_HALF_DEPTH_M - 0.025);
+		// Keep torso back (rearOffset + FP_TORSO_HALF_DEPTH_M) strictly clear of back wall!
+		float maxAllowed = (float) (minClearM - FP_TORSO_HALF_DEPTH_M - 0.02);
 		return Math.clamp(maxAllowed, MIN_FP_REAR_OFFSET_M, DEFAULT_FP_REAR_OFFSET_M);
 	}
 

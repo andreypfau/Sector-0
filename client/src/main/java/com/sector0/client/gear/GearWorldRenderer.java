@@ -102,36 +102,47 @@ public final class GearWorldRenderer {
 			? heldHintId
 			: gearState.pendingLocalItemHint();
 
-		// 1) Volumetric Helmet + NVG Binocular Mount (welded to headM; hidden in 1P local body view)
-		if (!firstPersonLocalBody) {
-			String helmetId = resolveActiveModelId(
-				sync.helmetId(), anim.prevHelmetId, effectiveHint,
-				act == Sector0Messages.GEAR_ACTION_EQUIP_HELMET,
-				act == Sector0Messages.GEAR_ACTION_UNEQUIP_HELMET,
-				GearAssetRegistry::isHelmet,
-				EquipmentAssetRegistry.ID_HELMET_6B47
-			);
-			if (!helmetId.isEmpty()) {
+		// 1) Volumetric Helmet + NVG Binocular Mount (welded to headM)
+		// In 1P: render helmet ONLY during active equip/unequip descent/lift (hidden once seated so it never blocks lens),
+		// and render binocular NVG tubes ONLY during the active K-key flipdown/stow sweep!
+		String helmetId = resolveActiveModelId(
+			sync.helmetId(), anim.prevHelmetId, effectiveHint,
+			act == Sector0Messages.GEAR_ACTION_EQUIP_HELMET,
+			act == Sector0Messages.GEAR_ACTION_UNEQUIP_HELMET,
+			GearAssetRegistry::isHelmet,
+			EquipmentAssetRegistry.ID_HELMET_6B47
+		);
+		if (!helmetId.isEmpty()) {
+			boolean show1PHelmetAnim = (act == Sector0Messages.GEAR_ACTION_EQUIP_HELMET && t < 0.85f)
+				|| (act == Sector0Messages.GEAR_ACTION_UNEQUIP_HELMET && t > 0.15f);
+			boolean show1PNvgSweep = GearAssetRegistry.lookupSpec(helmetId).map(GearAssetRegistry.GearSpec::nvgMount).orElse(false)
+				&& anim.nvgFlip01 > 0.02f && anim.nvgFlip01 < 0.94f;
+			if (!firstPersonLocalBody || show1PHelmetAnim || show1PNvgSweep) {
 				GearAssets helmet = assetsReg.tryGet(helmetId).orElse(null);
 				if (helmet != null) {
 					poseStack.pushPose();
 					poseStack.mulPose(skel.headM());
-					if (act == Sector0Messages.GEAR_ACTION_EQUIP_HELMET) {
-						float s = GearClientState.smoothstep(0.05f, 0.82f, t);
-						poseStack.translate(0.0f, 0.32f * (1.0f - s), -0.14f * (1.0f - s));
-						poseStack.rotateDegrees(Axis.XP, -26.0f * (1.0f - s));
-					} else if (act == Sector0Messages.GEAR_ACTION_UNEQUIP_HELMET) {
-						float s = GearClientState.smoothstep(0.10f, 0.90f, t);
-						poseStack.translate(0.0f, 0.30f * s, -0.16f * s);
-						poseStack.rotateDegrees(Axis.XP, -24.0f * s);
+					if (!firstPersonLocalBody || show1PHelmetAnim) {
+						if (act == Sector0Messages.GEAR_ACTION_EQUIP_HELMET) {
+							float s = GearClientState.smoothstep(0.05f, 0.82f, t);
+							float fwdPull = firstPersonLocalBody ? -0.34f : -0.14f;
+							poseStack.translate(0.0f, 0.34f * (1.0f - s), fwdPull * (1.0f - s));
+							poseStack.rotateDegrees(Axis.XP, -26.0f * (1.0f - s));
+						} else if (act == Sector0Messages.GEAR_ACTION_UNEQUIP_HELMET) {
+							float s = GearClientState.smoothstep(0.10f, 0.90f, t);
+							float fwdPull = firstPersonLocalBody ? -0.34f : -0.16f;
+							poseStack.translate(0.0f, 0.32f * s, fwdPull * s);
+							poseStack.rotateDegrees(Axis.XP, -24.0f * s);
+						}
+						Map<String, Matrix4f> hMats = EquipmentWorldRenderer.resolveEquipmentBones(
+							helmet.geo(), helmet.unitsPerMeter(), Map.of()
+						);
+						submitGeoGear(poseStack, collector, helmet, hMats, Set.of(), packedLight, tintArgb);
 					}
-					Map<String, Matrix4f> hMats = EquipmentWorldRenderer.resolveEquipmentBones(
-						helmet.geo(), helmet.unitsPerMeter(), Map.of()
-					);
-					submitGeoGear(poseStack, collector, helmet, hMats, Set.of(), packedLight, tintArgb);
 
 					// Procedural dual-tube AN/PVS-31 binocular NVG attached to helmet nvg_shroud
-					if (GearAssetRegistry.lookupSpec(helmetId).map(GearAssetRegistry.GearSpec::nvgMount).orElse(false)) {
+					if ((!firstPersonLocalBody || show1PNvgSweep)
+						&& GearAssetRegistry.lookupSpec(helmetId).map(GearAssetRegistry.GearSpec::nvgMount).orElse(false)) {
 						submitHelmetNvgAssembly(poseStack, collector, anim.nvgFlip01, packedLight, tintArgb);
 					}
 					poseStack.popPose();
@@ -140,15 +151,7 @@ public final class GearWorldRenderer {
 		}
 
 		// 2) Volumetric Vest / Plate Carrier + Animated Flaps & Front/Back Plates (welded to torsoM)
-		// Skip local 1P body vest while an active 1P vest/plate hand animation is playing so it never clips camera edges!
-		boolean suppressLocalBodyVest = firstPersonLocalBody && (
-			act == Sector0Messages.GEAR_ACTION_EQUIP_VEST
-				|| act == Sector0Messages.GEAR_ACTION_UNEQUIP_VEST
-				|| act == Sector0Messages.GEAR_ACTION_SWAP_FRONT_PLATE
-				|| act == Sector0Messages.GEAR_ACTION_SWAP_BACK_PLATE
-				|| act == Sector0Messages.GEAR_ACTION_REMOVE_FRONT_PLATE
-				|| act == Sector0Messages.GEAR_ACTION_REMOVE_BACK_PLATE
-		);
+		// ALWAYS visible on local chest in 1P (no rear-shift, no suppress during plate swap — plate inserts into your real worn vest!)
 		String vestId = resolveActiveModelId(
 			sync.vestId(), anim.prevVestId, effectiveHint,
 			act == Sector0Messages.GEAR_ACTION_EQUIP_VEST,
@@ -157,25 +160,22 @@ public final class GearWorldRenderer {
 			EquipmentAssetRegistry.ID_VEST_6B45
 		);
 		boolean hasVest = !vestId.isEmpty();
-		if (hasVest && !suppressLocalBodyVest) {
+		if (hasVest) {
 			GearAssets vest = assetsReg.tryGet(vestId).orElse(null);
 			if (vest != null) {
 				poseStack.pushPose();
 				poseStack.mulPose(skel.torsoM());
-				if (firstPersonLocalBody) {
-					// Slight rear & scale safety inset so local chest armor never clips camera near-plane when looking down
-					poseStack.translate(0.0f, -0.02f, 0.025f);
-					poseStack.scale(0.95f, 0.96f, 0.94f);
-				}
 				float cummerFlareDeg = 0.0f;
 				if (act == Sector0Messages.GEAR_ACTION_EQUIP_VEST) {
 					float drop = GearClientState.smoothstep(0.18f, 0.68f, t);
 					float over = (float) Math.sin(Math.clamp(t / 0.65f, 0.0f, 1.0f) * Math.PI);
-					poseStack.translate(0.0f, 0.44f * (1.0f - drop) + 0.08f * over, -0.10f * (1.0f - drop));
+					float fwdClear = firstPersonLocalBody ? -0.26f : -0.10f;
+					poseStack.translate(0.0f, 0.44f * (1.0f - drop) + 0.08f * over, fwdClear * (1.0f - drop));
 					cummerFlareDeg = 28.0f * (1.0f - GearClientState.smoothstep(0.65f, 0.96f, t));
 				} else if (act == Sector0Messages.GEAR_ACTION_UNEQUIP_VEST) {
 					float lift = GearClientState.smoothstep(0.22f, 0.92f, t);
-					poseStack.translate(0.0f, 0.46f * lift, -0.12f * lift);
+					float fwdClear = firstPersonLocalBody ? -0.26f : -0.12f;
+					poseStack.translate(0.0f, 0.46f * lift, fwdClear * lift);
 					cummerFlareDeg = 28.0f * GearClientState.smoothstep(0.04f, 0.35f, t);
 				}
 
@@ -211,7 +211,13 @@ public final class GearWorldRenderer {
 		}
 
 		// 3) Volumetric Backpack with +0.085 m Vest Clearance, Spring Bounce, Prone Lift & Pull-Off-Back Arc
-		if (!firstPersonLocalBody) {
+		// In 1P: render whenever pulled forward off the back / opening / closing / equipping / unequipping!
+		boolean show1PBackpack = anim.backpackPullT > 0.03f
+			|| act == Sector0Messages.GEAR_ACTION_OPEN_BACKPACK
+			|| act == Sector0Messages.GEAR_ACTION_CLOSE_BACKPACK
+			|| act == Sector0Messages.GEAR_ACTION_EQUIP_BACKPACK
+			|| act == Sector0Messages.GEAR_ACTION_UNEQUIP_BACKPACK;
+		if (!firstPersonLocalBody || show1PBackpack) {
 			String bpId = resolveActiveModelId(
 				sync.backpackId(), anim.prevBackpackId, effectiveHint,
 				act == Sector0Messages.GEAR_ACTION_EQUIP_BACKPACK,
@@ -377,18 +383,26 @@ public final class GearWorldRenderer {
 	}
 
 	/**
+	 * True when the local player has an active timed gear animation or has their backpack pulled open in front.
+	 */
+	public static boolean isActiveGearAnimationOrOpenBackpack() {
+		PlayerGearSync local = Sector0ClientMod.worldState().localPlayerGear().orElse(null);
+		if (local == null) {
+			return false;
+		}
+		if (local.activeActionKind() != Sector0Messages.GEAR_ACTION_NONE) {
+			return true;
+		}
+		return (local.gearFlags() & Sector0Messages.GEAR_FLAG_BACKPACK_OPEN) != 0 && !local.backpackId().isEmpty();
+	}
+
+	/**
 	 * True when the local player has an active 1st-person gear animation (helmet/vest/plate/backpack action),
 	 * has their backpack pulled open in front of them, or is holding a Block 5 gear item in hand.
 	 */
 	public static boolean shouldHandleFirstPersonGear(ItemStack mainStack, ItemStack offStack) {
-		PlayerGearSync local = Sector0ClientMod.worldState().localPlayerGear().orElse(null);
-		if (local != null) {
-			if (local.activeActionKind() != Sector0Messages.GEAR_ACTION_NONE) {
-				return true;
-			}
-			if ((local.gearFlags() & Sector0Messages.GEAR_FLAG_BACKPACK_OPEN) != 0 && !local.backpackId().isEmpty()) {
-				return true;
-			}
+		if (isActiveGearAnimationOrOpenBackpack()) {
+			return true;
 		}
 		String mainId = EquipmentAssetRegistry.resolveHeldItemId(mainStack).orElse(null);
 		if (EquipmentAssetRegistry.isGearItemId(mainId)) {

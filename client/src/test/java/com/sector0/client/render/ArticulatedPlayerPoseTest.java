@@ -145,20 +145,58 @@ final class ArticulatedPlayerPoseTest {
 		assertFalse(unarmedMask.renderHead());
 		assertTrue(unarmedMask.renderArms());
 
-		// Open air -> full 0.24 m rear offset
+		// Unified 1P = 3P mask: real arms stay ON for unarmed, gear & all 66 non-firearm items;
+		// hidden only when firearm shoulder-IK or unrelated vanilla item draws hands; torso hides at mid-roll peak.
+		FirstPersonVisibilityMask unifiedNonFirearm = ArticulatedPlayerPose.resolveUnifiedFirstPersonMask(false, false, false);
+		assertFalse(unifiedNonFirearm.renderHead());
+		assertTrue(unifiedNonFirearm.renderTorso());
+		assertTrue(unifiedNonFirearm.renderArms());
+		assertTrue(unifiedNonFirearm.renderLegs());
+
+		FirstPersonVisibilityMask unifiedRifleIk = ArticulatedPlayerPose.resolveUnifiedFirstPersonMask(true, false, false);
+		assertFalse(unifiedRifleIk.renderArms());
+		assertTrue(unifiedRifleIk.renderTorso());
+
+		FirstPersonVisibilityMask unifiedVanilla = ArticulatedPlayerPose.resolveUnifiedFirstPersonMask(false, true, false);
+		assertFalse(unifiedVanilla.renderArms());
+
+		FirstPersonVisibilityMask unifiedRollPeak = ArticulatedPlayerPose.resolveUnifiedFirstPersonMask(false, false, true);
+		assertFalse(unifiedRollPeak.renderTorso());
+		assertFalse(unifiedRollPeak.renderHead());
+
+		// Open air -> tuned 0.11 m rear offset so worn vest front (-0.193 m) stays clearly visible looking down!
+		assertTrue(ArticulatedPlayerPose.DEFAULT_FP_REAR_OFFSET_M <= 0.12f,
+			"1P rear offset must keep worn chest vest in front of downward sightline");
+		assertTrue(ArticulatedPlayerPose.FP_TORSO_HEIGHT_M >= 0.64f,
+			"1P sealed torso top must sit cleanly below chin without X-ray gap");
+		float vestFrontZEye = ArticulatedPlayerPose.DEFAULT_FP_REAR_OFFSET_M - 0.193f;
+		assertTrue(vestFrontZEye < -0.05f,
+			"Worn vest front must sit strictly in front of camera eye, got z=" + vestFrontZEye);
+		double topChestDistFromEye = Math.hypot(1.62 - (0.75 + ArticulatedPlayerPose.FP_TORSO_HEIGHT_M), vestFrontZEye);
+		assertTrue(topChestDistFromEye >= 0.20,
+			"Top chest/vest edge must stay strictly outside 0.05 m near plane, dist=" + topChestDistFromEye);
+
 		float openOffset = ArticulatedPlayerPose.resolveFirstPersonRearOffsetM(
 			0.5, 1.62, 0.5, 0.0f, (bx, by, bz) -> false
 		);
 		assertEquals(ArticulatedPlayerPose.DEFAULT_FP_REAR_OFFSET_M, openOffset, 1e-3f);
 
-		// Solid wall 0.30 m behind back (hitbox flush against wall: yaw=0 faces +Z, back is -Z so wall at bz <= -1 -> z <= 0.0)
+		// Solid wall 0.24 m behind back (yaw=0 faces +Z, back is -Z so wall at bz <= -1 -> z <= 0.0)
 		float wallOffset = ArticulatedPlayerPose.resolveFirstPersonRearOffsetM(
-			0.5, 1.62, 0.30, 0.0f, (bx, by, bz) -> bz <= -1
+			0.5, 1.62, 0.24, 0.0f, (bx, by, bz) -> bz <= -1
 		);
-		assertTrue(wallOffset + ArticulatedPlayerPose.FP_TORSO_HALF_DEPTH_M < 0.30f,
+		assertTrue(wallOffset + ArticulatedPlayerPose.FP_TORSO_HALF_DEPTH_M < 0.24f,
 			"1P torso back must stay strictly outside back wall, offset=" + wallOffset);
-		assertTrue(wallOffset - ArticulatedPlayerPose.FP_TORSO_HALF_DEPTH_M >= 0.05f,
-			"1P torso front must stay strictly behind camera near-plane, offset=" + wallOffset);
+		assertTrue(wallOffset >= ArticulatedPlayerPose.MIN_FP_REAR_OFFSET_M - 1e-4f);
+
+		// Prone rear shift places shoulders cleanly under chin (zero torso slab in front of face)
+		assertEquals(0.0f, ArticulatedPlayerPose.computeFirstPersonProneRearShiftM(0.0f), 1e-4f);
+		assertTrue(ArticulatedPlayerPose.computeFirstPersonProneRearShiftM(1.0f) >= 0.55f);
+
+		// Combat roll hides inverted mid-roll torso while showing legs/ground
+		assertFalse(ArticulatedPlayerPose.computeFirstPersonRollHideTorso(0.05f));
+		assertTrue(ArticulatedPlayerPose.computeFirstPersonRollHideTorso(0.50f));
+		assertFalse(ArticulatedPlayerPose.computeFirstPersonRollHideTorso(0.95f));
 
 		// Sanitize 1P crouch/ADS torso lean & yaw so chest never enters camera lens
 		PoseInput crouchAds = new PoseInput(

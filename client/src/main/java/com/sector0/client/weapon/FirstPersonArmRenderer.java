@@ -115,13 +115,39 @@ public final class FirstPersonArmRenderer {
 		float rightTwistDeltaDeg,
 		float leftTwistDeltaDeg
 	) {
+		float defaultScale = 0.64f - 0.06f * Math.clamp(adsT, 0.0f, 1.0f);
+		submitFirstPersonTwoSegmentArms(
+			poseStack, collector, avatarState, skinTex, packedLight,
+			rightShoulderM, rightWristM, leftShoulderM, leftWristM,
+			adsT, hasVerticalGrip, rightTwistDeltaDeg, leftTwistDeltaDeg, defaultScale
+		);
+	}
+
+	public static void submitFirstPersonTwoSegmentArms(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		AvatarRenderState avatarState,
+		Identifier skinTex,
+		int packedLight,
+		Vector3f rightShoulderM,
+		Vector3f rightWristM,
+		Vector3f leftShoulderM,
+		Vector3f leftWristM,
+		float adsT,
+		boolean hasVerticalGrip,
+		float rightTwistDeltaDeg,
+		float leftTwistDeltaDeg,
+		float armThicknessScale
+	) {
 		if (skinTex == null || avatarState == null || avatarState.isInvisible) {
 			return;
 		}
 		boolean slim = avatarState.skin != null && avatarState.skin.model() == PlayerModelType.SLIM;
 		int boxW = slim ? 3 : 4;
 		int boxD = 4;
-		float scale = 0.64f - 0.06f * Math.clamp(adsT, 0.0f, 1.0f);
+		float scale = Float.isFinite(armThicknessScale)
+			? Math.clamp(armThicknessScale, 0.45f, 1.05f)
+			: (0.64f - 0.06f * Math.clamp(adsT, 0.0f, 1.0f));
 		float upperLen = 6.0f * PX_M * scale;
 		float lowerLen = 6.0f * PX_M * scale;
 

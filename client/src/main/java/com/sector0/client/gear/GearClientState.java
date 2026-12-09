@@ -384,11 +384,11 @@ public final class GearClientState {
 		float t = Math.clamp(Float.isFinite(pullT) ? pullT : 0.0f, 0.0f, 1.0f);
 		float s = smoothstep(0.0f, 1.0f, t);
 		float rearBaseZ = hasVest ? 0.085f : 0.0f;
-		float frontTargetZ = hasVest ? -0.60f : -0.52f;
+		float frontTargetZ = hasVest ? -0.58f : -0.50f;
 		// Parabolic lateral swing strictly clear of the right shoulder/vest (-X = RIGHT in entity frame)
 		float swingOut = (float) Math.sin(s * Math.PI);
 		float tx = -0.38f * swingOut;
-		float ty = -0.09f * s - 0.03f * swingOut;
+		float ty = 0.06f * s - 0.04f * swingOut;
 		float tz = lerp(rearBaseZ, frontTargetZ, s);
 		// Rotate 180 deg around Y as pack comes around right side so the top flap faces toward the player
 		float yawDeg = 180.0f * s;
@@ -413,41 +413,71 @@ public final class GearClientState {
 		float t = Math.clamp(Float.isFinite(rawT) ? rawT : 0.0f, 0.0f, 1.0f);
 		float zDir = back ? 1.0f : -1.0f;
 		if (removing) {
-			float open = smoothstep(0.02f, 0.24f, t);
-			float close = 1.0f - smoothstep(0.76f, 0.96f, t);
+			float open = smoothstep(0.02f, 0.22f, t);
+			float close = 1.0f - smoothstep(0.78f, 0.96f, t);
 			float flapDeg = 114.0f * Math.min(open, close);
-			float pull = smoothstep(0.18f, 0.70f, t);
-			float slideY = -5.4f * pull;
-			float slideZ = zDir * (6.8f * smoothstep(0.14f, 0.36f, t));
+			float pullOut = smoothstep(0.14f, 0.42f, t);
+			float stowAway = smoothstep(0.46f, 0.76f, t);
+			float slideY = back ? (-5.4f * pullOut) : (3.0f * pullOut - 9.0f * stowAway);
+			float slideZ = zDir * (9.2f * pullOut);
 			boolean visible = t < 0.76f;
 			return new PlateSwapKinematics(flapDeg, slideY, slideZ, false, visible);
 		}
 		float open = smoothstep(0.02f, 0.16f, t);
-		float close = 1.0f - smoothstep(0.83f, 0.98f, t);
+		float close = 1.0f - smoothstep(0.84f, 0.98f, t);
 		float flapDeg = 115.0f * Math.min(open, close);
-		if (t < 0.48f) {
-			float out = smoothstep(0.14f, 0.44f, t);
+		if (t < 0.47f) {
+			float pullOut = smoothstep(0.12f, 0.34f, t);
+			float dropAway = smoothstep(0.32f, 0.46f, t);
+			float slideY = back ? (-5.2f * pullOut) : (2.6f * pullOut - 8.2f * dropAway);
 			return new PlateSwapKinematics(
 				flapDeg,
-				-5.2f * out,
-				zDir * 6.8f * smoothstep(0.12f, 0.34f, t),
+				slideY,
+				zDir * 9.2f * pullOut,
 				false,
-				true
+				t < 0.46f
 			);
 		}
-		float in = smoothstep(0.50f, 0.82f, t);
-		// Slight damped detent settle as heavy plate clicks home at top of pocket
-		float detent = (t > 0.80f && t < 0.92f)
-			? (float) Math.sin((t - 0.80f) / 0.12f * Math.PI) * 0.45f
+		// New plate rises in front of worn chest vest (0.47..0.60), then slides straight into pocket (0.58..0.84)
+		float present = smoothstep(0.47f, 0.58f, t);
+		float insert = smoothstep(0.58f, 0.84f, t);
+		float remain = 1.0f - insert;
+		float detent = (t > 0.82f && t < 0.92f)
+			? (float) Math.sin((t - 0.82f) / 0.10f * Math.PI) * 0.45f
 			: 0.0f;
-		float remain = 1.0f - in;
+		float slideY = back
+			? (-5.4f * remain + detent)
+			: (lerp(-5.0f, 3.4f, present) * remain + detent);
+		float slideZ = zDir * (9.5f * remain);
 		return new PlateSwapKinematics(
 			flapDeg,
-			-5.4f * remain + detent,
-			zDir * 6.8f * smoothstep(0.0f, 0.78f, remain),
+			slideY,
+			slideZ,
 			true,
 			true
 		);
+	}
+
+	/**
+	 * Subtle additive render-only downward glance (degrees) during on-chest front plate swap or open backpack
+	 * so the local player naturally sees their own chest vest / open pack even from a horizontal gaze.
+	 */
+	public float computeFirstPersonGearGlancePitchDeg(int entityId, PlayerGearSync sync) {
+		if (sync == null) {
+			return 0.0f;
+		}
+		EntityGearAnim anim = stateFor(entityId);
+		int act = sync.activeActionKind();
+		float t = Math.clamp(anim.smoothActionT, 0.0f, 1.0f);
+		if (act == Sector0Messages.GEAR_ACTION_SWAP_FRONT_PLATE
+			|| act == Sector0Messages.GEAR_ACTION_REMOVE_FRONT_PLATE) {
+			float env = Math.min(smoothstep(0.0f, 0.14f, t), 1.0f - smoothstep(0.86f, 1.0f, t));
+			return 16.0f * env;
+		}
+		if (anim.backpackPullT > 0.02f) {
+			return 11.0f * smoothstep(0.0f, 1.0f, anim.backpackPullT);
+		}
+		return 0.0f;
 	}
 
 	/**
@@ -497,15 +527,20 @@ public final class GearClientState {
 		}
 		if (actionKind == Sector0Messages.GEAR_ACTION_SWAP_FRONT_PLATE
 			|| actionKind == Sector0Messages.GEAR_ACTION_REMOVE_FRONT_PLATE) {
-			float work = (float) Math.sin(t * Math.PI * 2.0f) * 10.0f;
-			float slideLift = smoothstep(0.48f, 0.82f, t);
+			boolean removing = actionKind == Sector0Messages.GEAR_ACTION_REMOVE_FRONT_PLATE;
+			float reachOut = removing
+				? smoothstep(0.14f, 0.42f, t) * (1.0f - smoothstep(0.68f, 0.94f, t))
+				: (t < 0.48f
+					? smoothstep(0.12f, 0.34f, t) * (1.0f - smoothstep(0.36f, 0.47f, t))
+					: smoothstep(0.48f, 0.58f, t) * (1.0f - smoothstep(0.60f, 0.86f, t)));
+			float work = (float) Math.sin(t * Math.PI * 2.0f) * 8.0f;
 			return new ThirdPersonGearArms(
-				BonePose.rot(-(36.0f + 18.0f * slideLift + work * 0.5f), -26.0f, -6.0f),
-				BonePose.flex(88.0f + 16.0f * slideLift),
-				BonePose.rot(-(42.0f - work * 0.4f), 24.0f, 8.0f),
-				BonePose.flex(94.0f),
-				9.0f,
-				26.0f
+				BonePose.rot(-(44.0f + 16.0f * reachOut + work * 0.4f), -26.0f, -4.0f),
+				BonePose.flex(94.0f - 10.0f * reachOut + 6.0f * (1.0f - reachOut)),
+				BonePose.rot(-(46.0f + 14.0f * reachOut - work * 0.3f), 26.0f, 6.0f),
+				BonePose.flex(96.0f - 10.0f * reachOut),
+				6.0f,
+				22.0f
 			);
 		}
 		if (actionKind == Sector0Messages.GEAR_ACTION_SWAP_BACK_PLATE

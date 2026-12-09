@@ -446,9 +446,16 @@ public abstract class CameraMixin {
 				? (wPhys.cameraBobRollDeg() + wPhys.rollCameraRollDeg() + animCamRoll + flinchRoll
 					+ wPhys.cameraShockRollDeg() + wPhys.physioCameraRollDeg())
 				: 0.0f;
+			float gearGlancePitch = 0.0f;
+			if (firstPersonCam && !downedNow && this.entity instanceof LocalPlayer lpGear) {
+				var gearSync = Sector0ClientMod.worldState().localPlayerGear().orElse(null);
+				gearGlancePitch = Sector0ClientMod.gearClientState().computeFirstPersonGearGlancePitchDeg(
+					lpGear.getId(), gearSync
+				);
+			}
 			float onFootJumpLandPitch = (firstPersonCam && !downedNow)
 				? (wPhys.cameraPitchKickDeg() + wPhys.rollCameraPitchDeg() + animCamPitch + flinchPitch
-					+ wPhys.physioCardiacPitchDeg())
+					+ wPhys.physioCardiacPitchDeg() + gearGlancePitch)
 				: 0.0f;
 			if (Math.abs(limp.eyeDyM()) > 1e-4f || Math.abs(onFootBobX) > 1e-4f || Math.abs(onFootBobY) > 1e-4f || Math.abs(animCamOffZ) > 1e-4f) {
 				double bobDx = -this.left.x * (double) onFootBobX + this.up.x * (double) onFootBobY - this.forwards.x * (double) animCamOffZ;

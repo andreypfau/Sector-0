@@ -1214,8 +1214,43 @@ public final class EquipmentWorldRenderer {
 		if (playerState == null || fph == null || playerState.avatarRenderState == null) {
 			return;
 		}
+		var useAnim = Sector0ClientMod.medicalUseAnimController();
+		useAnim.stepFrame();
+		var provCtrl = Sector0ClientMod.provisionLoopController();
+		if (provCtrl.isActive()) {
+			long frameNs = Sector0WorldRenderer.frameTimeNs();
+			provCtrl.stepRenderFrame(frameNs != 0L ? frameNs : System.nanoTime());
+		}
+
 		ItemStack mainStack = fph.mainHandItem == null ? ItemStack.EMPTY : fph.mainHandItem;
 		ItemStack offStack = fph.offHandItem == null ? ItemStack.EMPTY : fph.offHandItem;
+		Minecraft mc = Minecraft.getInstance();
+		boolean unified1P = mc != null && mc.player != null
+			&& com.sector0.client.render.ArticulatedPlayerRenderer.isUnifiedFirstPersonBodyActive(
+				mc.player, Sector0ClientMod.worldState()
+			);
+		if (unified1P) {
+			// Unified 1P = 3P body owns empty hands, ALL gear actions (on-chest vest/plate/backpack/helmet),
+			// parkour, and ALL 66 non-firearm Sector-0 items directly in Pass A (zero detached client arms!).
+			if (GearWorldRenderer.isActiveGearAnimationOrOpenBackpack()) {
+				Sector0ClientMod.weaponClientState().clearProjectedOcularLens();
+				return;
+			}
+			String rawMainId = EquipmentAssetRegistry.resolveHeldItemId(mainStack).orElse(null);
+			if (WeaponAssetRegistry.isWeaponId(rawMainId)) {
+				WeaponWorldRenderer.submitFirstPersonWeapon(partialTicks, poseStack, collector, playerState, fph);
+				return;
+			}
+			Sector0ClientMod.weaponClientState().clearProjectedOcularLens();
+			if (!com.sector0.client.render.ArticulatedPlayerRenderer.isLocalHoldingVanillaOnlyItem(
+				mc.player, Sector0ClientMod.weaponClientState(), false
+			)) {
+				return;
+			}
+			vanillaRenderer.submitHandsWithItems(partialTicks, poseStack, collector, playerState, fph);
+			return;
+		}
+
 		if (GearWorldRenderer.shouldHandleFirstPersonGear(mainStack, offStack)) {
 			GearWorldRenderer.submitFirstPersonGear(partialTicks, poseStack, collector, playerState, fph);
 			return;
@@ -1223,13 +1258,6 @@ public final class EquipmentWorldRenderer {
 		if (WeaponWorldRenderer.shouldHandleFirstPerson(mainStack, offStack)) {
 			WeaponWorldRenderer.submitFirstPersonWeapon(partialTicks, poseStack, collector, playerState, fph);
 			return;
-		}
-		var useAnim = Sector0ClientMod.medicalUseAnimController();
-		useAnim.stepFrame();
-		var provCtrl = Sector0ClientMod.provisionLoopController();
-		if (provCtrl.isActive()) {
-			long frameNs = Sector0WorldRenderer.frameTimeNs();
-			provCtrl.stepRenderFrame(frameNs != 0L ? frameNs : System.nanoTime());
 		}
 		boolean activeMedUseAnim = useAnim.isActive()
 			&& MedicalAssetRegistry.isMedicalOrProvision(useAnim.itemId());
@@ -1255,15 +1283,10 @@ public final class EquipmentWorldRenderer {
 					: (mainStack.isEmpty() || EquipmentAssetRegistry.isGrenadeItemId(mainId))));
 		if (mainId == null && offId == null && !hasMedMain && !hasMedOff && !mainStandaloneWeaponProp && !offStandaloneWeaponProp
 			&& !activeMedUseAnim && !activeProvAnim && !activeGrenadeAnim && !activeEquipFollowThrough) {
-			if (mainStack.isEmpty() && offStack.isEmpty()
-				&& trySubmitUnarmedProneCrawlHands(partialTicks, poseStack, collector, playerState, fph)) {
-				return;
-			}
 			vanillaRenderer.submitHandsWithItems(partialTicks, poseStack, collector, playerState, fph);
 			return;
 		}
 
-		Minecraft mc = Minecraft.getInstance();
 		int packedLight = resolveLocalPlayerLight(mc, playerState);
 		long nowMs = System.currentTimeMillis();
 		AvatarRenderState avatarState = playerState.avatarRenderState;
@@ -2850,6 +2873,27 @@ public final class EquipmentWorldRenderer {
 		int bodyActionKind,
 		int hurtTint
 	) {
+		submitThirdPersonArticulatedHeldItems(
+			skel, poseStack, collector, packedLight, state, radioState, worldState,
+			nowMs, gearHandsBusy, holdingFirearm, bodyActionKind, hurtTint, false
+		);
+	}
+
+	public static void submitThirdPersonArticulatedHeldItems(
+		ArticulatedSkeleton11 skel,
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		int packedLight,
+		AvatarRenderState state,
+		RadioClientState radioState,
+		ClientWorldState worldState,
+		long nowMs,
+		boolean gearHandsBusy,
+		boolean holdingFirearm,
+		int bodyActionKind,
+		int hurtTint,
+		boolean firstPersonLocalBody
+	) {
 		if (skel == null || state == null || state.isInvisible) {
 			return;
 		}
@@ -2857,7 +2901,7 @@ public final class EquipmentWorldRenderer {
 		boolean isLocal = state.id == localId;
 		PeerUavVisualEntry peerUav = worldState != null ? worldState.peerUavVisual(state.id).orElse(null) : null;
 
-		// 1) Head-mounted FPV goggles welded directly to skel.headM()
+		// 1) Head-mounted FPV goggles welded directly to skel.headM() (in 1P only draw while actively flipping!)
 		String headId = EquipmentAssetRegistry.resolveHeldItemId(state.headEquipment).orElse(null);
 		boolean gogglesLowered = isLocal
 			? (isLocalFpvGogglesLowered() || (peerUav != null && peerUav.gogglesDown()))
@@ -2865,7 +2909,7 @@ public final class EquipmentWorldRenderer {
 		boolean gogglesVisible = EquipmentAssetRegistry.ID_FPV_GOGGLES.equals(headId)
 			|| (peerUav != null && (peerUav.gogglesWorn() || peerUav.gogglesDown()))
 			|| gogglesLowered;
-		if (gogglesVisible) {
+		if (gogglesVisible && (!firstPersonLocalBody || bodyActionKind == Sector0Messages.BODY_ACTION_GOGGLES_TOGGLE)) {
 			submitArticulatedHeadGoggles(skel, poseStack, collector, packedLight, state.id, gogglesLowered);
 		}
 		if (gearHandsBusy) {
@@ -4720,95 +4764,6 @@ public final class EquipmentWorldRenderer {
 			poseStack, collector, avatarState, skinTex, packedLight,
 			shoulderM, fistM, twistDeg, Math.max(0.46f, armScale), rightArm
 		);
-	}
-
-	/**
-	 * Renders alternating 1st-person army-crawl forearms along the lower screen when unarmed and
-	 * actively prone-crawling, using the existing 2-point IK arm helper.
-	 */
-	private static boolean trySubmitUnarmedProneCrawlHands(
-		float partialTicks,
-		PoseStack poseStack,
-		SubmitNodeCollector collector,
-		PlayerRenderState playerState,
-		FirstPersonHandsAndItemsRenderState fph
-	) {
-		Minecraft mc = Minecraft.getInstance();
-		WeaponClientState ws = Sector0ClientMod.weaponClientState();
-		if (mc != null && mc.player != null
-			&& (ws.getLocalStance() == PlayerStance.PRONE
-				|| ws.physics().proneProgress01() > 0.001f
-				|| ws.physics().crawlBlend01() > 0.001f)) {
-			Vec3 dm = mc.player.getDeltaMovement();
-			float vx = (float) dm.x * 20.0f;
-			float vy = (float) dm.y * 20.0f;
-			float vz = (float) dm.z * 20.0f;
-			float yawRad = (float) Math.toRadians(mc.player.getYRot());
-			float fwdX = -(float) Math.sin(yawRad);
-			float fwdZ = (float) Math.cos(yawRad);
-			float rightX = -(float) Math.cos(yawRad);
-			float rightZ = -(float) Math.sin(yawRad);
-			ws.stepRenderFrame(
-				Sector0WorldRenderer.frameTimeNs(),
-				mc.player.getYRot(),
-				mc.player.getXRot(),
-				64.0f,
-				vx * rightX + vz * rightZ,
-				vx * fwdX + vz * fwdZ,
-				vy,
-				mc.player.onGround()
-			);
-		}
-		float proneT = ws.physics().proneProgress01();
-		float crawlT = ws.physics().crawlBlend01();
-		if (proneT <= 0.05f || crawlT <= 0.05f) {
-			return false;
-		}
-		AvatarRenderState avatarState = playerState.avatarRenderState;
-		if (avatarState == null || avatarState.isInvisible || mc == null) {
-			return false;
-		}
-		@SuppressWarnings("unchecked")
-		AvatarRenderer<?> avatarRenderer = mc.getEntityRenderDispatcher().getRenderer(avatarState);
-		if (avatarRenderer == null) {
-			return false;
-		}
-		int packedLight = resolveLocalPlayerLight(mc, playerState);
-		Identifier skinTex = avatarState.skin.body().texturePath();
-		float walkPos = mc.player != null
-			? mc.player.walkAnimation.position(partialTicks)
-			: avatarState.walkAnimationPos;
-		float phase = walkPos * 1.45f;
-		float blend = smoothstep01(proneT) * smoothstep01(crawlT);
-
-		poseStack.pushPose();
-		poseStack.rotateDegrees(Axis.XP, (fph.viewXRot - fph.xBob) * 0.1f);
-		poseStack.rotateDegrees(Axis.YP, (fph.viewYRot - fph.yBob) * 0.1f);
-		for (int side = 0; side < 2; side++) {
-			boolean rightArm = side == 1;
-			float sideSign = rightArm ? 1.0f : -1.0f;
-			float armPhase = rightArm ? phase : (phase + (float) Math.PI);
-			float reach = Mth.sin(armPhase);
-			float lift = Math.max(0.0f, Mth.cos(armPhase));
-			float pullPress = Math.max(0.0f, -reach);
-
-			Vector3f shoulder = new Vector3f(
-				sideSign * (0.48f - reach * 0.04f),
-				Mth.lerp(blend, -0.82f, -0.46f + lift * 0.03f),
-				-0.14f - reach * 0.06f
-			);
-			Vector3f fist = new Vector3f(
-				sideSign * (0.20f + (1.0f - reach) * 0.07f),
-				Mth.lerp(blend, -0.78f, -0.34f + lift * 0.095f - pullPress * 0.045f),
-				-0.58f - reach * 0.22f
-			);
-			submitFirstPersonArmBetween(
-				poseStack, collector, avatarRenderer, avatarState, skinTex, packedLight,
-				shoulder, fist, sideSign * (-18.0f + reach * 12.0f), 0.72f, rightArm
-			);
-		}
-		poseStack.popPose();
-		return true;
 	}
 
 	private static float smoothstep01(float x) {

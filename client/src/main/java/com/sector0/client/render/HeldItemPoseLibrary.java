@@ -51,8 +51,67 @@ public final class HeldItemPoseLibrary {
 		float timeSec,
 		boolean prone,
 		boolean rolling,
-		boolean downed
+		boolean downed,
+		float headPitchDeg
 	) {
+		public Context(
+			String rightItemId,
+			String leftItemId,
+			boolean rightMainArm,
+			int bodyActionKind,
+			float bodyActionProgress01,
+			int medicalAnimKind,
+			String medicalAnimItemId,
+			boolean radioTxActive,
+			boolean grenadePinPulled,
+			boolean grenadeSpoonPopped,
+			boolean gogglesLowered,
+			float stickLeftX,
+			float stickRightX,
+			float walkPos,
+			float walkSpeed01,
+			float timeSec,
+			boolean prone,
+			boolean rolling,
+			boolean downed
+		) {
+			this(
+				rightItemId, leftItemId, rightMainArm, bodyActionKind, bodyActionProgress01,
+				medicalAnimKind, medicalAnimItemId, radioTxActive, grenadePinPulled, grenadeSpoonPopped,
+				gogglesLowered, stickLeftX, stickRightX, walkPos, walkSpeed01, timeSec,
+				prone, rolling, downed, 0.0f
+			);
+		}
+
+		public static Context withPitch(
+			String rightItemId,
+			String leftItemId,
+			boolean rightMainArm,
+			int bodyActionKind,
+			float bodyActionProgress01,
+			int medicalAnimKind,
+			String medicalAnimItemId,
+			boolean radioTxActive,
+			boolean grenadePinPulled,
+			boolean grenadeSpoonPopped,
+			boolean gogglesLowered,
+			float stickLeftX,
+			float stickRightX,
+			float walkPos,
+			float walkSpeed01,
+			float timeSec,
+			boolean prone,
+			boolean rolling,
+			boolean downed,
+			float headPitchDeg
+		) {
+			return new Context(
+				rightItemId, leftItemId, rightMainArm, bodyActionKind, bodyActionProgress01,
+				medicalAnimKind, medicalAnimItemId, radioTxActive, grenadePinPulled, grenadeSpoonPopped,
+				gogglesLowered, stickLeftX, stickRightX, walkPos, walkSpeed01, timeSec,
+				prone, rolling, downed, headPitchDeg
+			);
+		}
 	}
 
 	/**
@@ -267,38 +326,40 @@ public final class HeldItemPoseLibrary {
 		}
 
 		// 5) Two-handed idle carries (Controllers, Tablet, UAVs, Launchers, EW Jammer, Held Gear, Kits)
+		// Unified 1P=3P carry tracks look pitch gently so items stay cleanly framed in lower 1P view AND natural in 3P!
+		float pitchFollow = prone ? 0.0f : (Math.clamp(safe(ctx.headPitchDeg()), -45.0f, 55.0f) * 0.62f);
 		String dominant2H = isTwoHandedHeldItem(ctx.rightItemId()) ? ctx.rightItemId()
 			: (isTwoHandedHeldItem(ctx.leftItemId()) ? ctx.leftItemId() : null);
 		if (dominant2H != null) {
 			HoldStyle style = classifyHoldStyle(dominant2H);
-			float walkBob = sinW * 5.0f;
+			float walkBob = sinW * 4.5f;
 			if (style == HoldStyle.TWO_HAND_CONTROLLER) {
 				float sl = Math.clamp(safe(ctx.stickLeftX()), -1.0f, 1.0f) * 5.0f;
 				float sr = Math.clamp(safe(ctx.stickRightX()), -1.0f, 1.0f) * 5.0f;
-				float shX = prone ? -114.0f : (-32.0f + walkBob * 0.5f + breath * 1.0f);
-				float elb = prone ? 76.0f : 88.0f;
+				float shX = prone ? -114.0f : (-48.0f + pitchFollow + walkBob * 0.45f + breath * 0.9f);
+				float elb = prone ? 76.0f : 96.0f;
 				return new ThirdPersonHeldOverlay(
-					false, prone ? 0.0f : 4.0f, 0.0f, 0.0f,
-					ctx.gogglesLowered() ? 0.0f : (prone ? 6.0f : 16.0f), 0.0f, 0.0f,
+					false, prone ? 0.0f : 3.0f, 0.0f, 0.0f,
+					ctx.gogglesLowered() ? 0.0f : (prone ? 6.0f : 14.0f), 0.0f, 0.0f,
 					BonePose.rot(shX, -26.0f + sr, -2.0f), BonePose.flex(elb + sr * 0.5f),
 					BonePose.rot(shX, 26.0f + sl, 2.0f), BonePose.flex(elb - sl * 0.5f),
 					true
 				);
 			}
 			if (style == HoldStyle.TWO_HAND_CRADLE_HEAVY) {
-				float shX = prone ? -112.0f : (-22.0f + walkBob + breath * 1.2f);
-				float elb = prone ? 72.0f : 82.0f;
+				float shX = prone ? -112.0f : (-44.0f + pitchFollow + walkBob * 0.75f + breath * 1.0f);
+				float elb = prone ? 72.0f : 92.0f;
 				return new ThirdPersonHeldOverlay(
-					false, prone ? 0.0f : 4.0f, 0.0f, 0.0f,
+					false, prone ? 0.0f : 3.0f, 0.0f, 0.0f,
 					0.0f, 0.0f, 0.0f,
-					BonePose.rot(shX, -18.0f, 10.0f), BonePose.flex(elb),
-					BonePose.rot(shX, 18.0f, -10.0f), BonePose.flex(elb),
+					BonePose.rot(shX, -20.0f, 8.0f), BonePose.flex(elb),
+					BonePose.rot(shX, 20.0f, -8.0f), BonePose.flex(elb),
 					true
 				);
 			}
 			// TWO_HAND_CRADLE_MEDIUM (held helmet, plate, IFAK, CMS, splint, MRE, RPG warheads)
-			float shX = prone ? -114.0f : (-26.0f + walkBob * 0.7f + breath * 1.0f);
-			float elb = prone ? 76.0f : 84.0f;
+			float shX = prone ? -114.0f : (-46.0f + pitchFollow + walkBob * 0.6f + breath * 0.9f);
+			float elb = prone ? 76.0f : 95.0f;
 			return new ThirdPersonHeldOverlay(
 				false, prone ? 0.0f : 2.0f, 0.0f, 0.0f,
 				0.0f, 0.0f, 0.0f,
@@ -308,7 +369,7 @@ public final class HeldItemPoseLibrary {
 			);
 		}
 
-		// 6) Relaxed bent-elbow 1-handed carry (radio idle, grenades idle, medical, provisions, mags/ammo/attachments, battery, goggles, drops)
+		// 6) Unified bent-elbow 1-handed carry (radio idle, grenades idle, medical, provisions, mags/ammo/attachments, battery, goggles, drops)
 		boolean right1H = classifyHoldStyle(ctx.rightItemId()) == HoldStyle.ONE_HAND_COMPACT;
 		boolean left1H = classifyHoldStyle(ctx.leftItemId()) == HoldStyle.ONE_HAND_COMPACT;
 		if (!right1H && !left1H) {
@@ -322,22 +383,22 @@ public final class HeldItemPoseLibrary {
 		BonePose lUpper = null;
 		BonePose lLower = null;
 		if (right1H) {
-			float sway = sinW * 9.0f;
+			float sway = sinW * 6.5f;
 			boolean isRadio = EquipmentAssetRegistry.ID_TACTICAL_RADIO.equals(ctx.rightItemId());
 			boolean isGren = EquipmentAssetRegistry.isGrenadeItemId(ctx.rightItemId());
-			float shX = (isRadio ? -18.0f : (isGren ? -22.0f : -15.0f)) + sway + breath * 1.0f;
+			float shX = (isRadio ? -44.0f : (isGren ? -45.0f : -44.0f)) + pitchFollow + sway + breath * 0.9f;
 			float shY = isRadio ? -20.0f : -16.0f;
-			float elb = isRadio ? 76.0f : (isGren ? 72.0f : 68.0f);
+			float elb = 66.0f;
 			rUpper = BonePose.rot(shX, shY, 4.0f);
 			rLower = BonePose.flex(elb);
 		}
 		if (left1H) {
-			float sway = -sinW * 9.0f;
+			float sway = -sinW * 6.5f;
 			boolean isRadio = EquipmentAssetRegistry.ID_TACTICAL_RADIO.equals(ctx.leftItemId());
 			boolean isGren = EquipmentAssetRegistry.isGrenadeItemId(ctx.leftItemId());
-			float shX = (isRadio ? -18.0f : (isGren ? -22.0f : -15.0f)) + sway + breath * 1.0f;
+			float shX = (isRadio ? -44.0f : (isGren ? -45.0f : -44.0f)) + pitchFollow + sway + breath * 0.9f;
 			float shY = isRadio ? 20.0f : 16.0f;
-			float elb = isRadio ? 76.0f : (isGren ? 72.0f : 68.0f);
+			float elb = 66.0f;
 			lUpper = BonePose.rot(shX, shY, -4.0f);
 			lLower = BonePose.flex(elb);
 		}
