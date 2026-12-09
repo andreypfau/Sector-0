@@ -231,7 +231,8 @@ impl PlayerStaminaState {
     }
 
     pub fn can_hold_breath(&self) -> bool {
-        self.creative_exempt || (!self.arm_exhausted && self.arm_stamina >= HOLD_BREATH_MIN_ARM_STAMINA)
+        self.creative_exempt
+            || (!self.arm_exhausted && self.arm_stamina >= HOLD_BREATH_MIN_ARM_STAMINA)
     }
 
     pub fn can_ads(&self) -> bool {
@@ -314,9 +315,8 @@ impl PlayerStaminaState {
             return profile;
         }
         let enc = self.encumbrance();
-        let cost = JUMP_BASE_LEG_COST
-            * (1.0 + 0.25 * self.jump_fatigue_stack)
-            * enc.stamina_drain_mult;
+        let cost =
+            JUMP_BASE_LEG_COST * (1.0 + 0.25 * self.jump_fatigue_stack) * enc.stamina_drain_mult;
         self.leg_stamina = (self.leg_stamina - cost).clamp(0.0, STAMINA_MAX);
         self.jump_fatigue_stack = (self.jump_fatigue_stack + 1.0).min(JUMP_FATIGUE_MAX);
         self.jump_cooldown_s = profile.cooldown_s;
@@ -446,8 +446,8 @@ impl PlayerStaminaState {
                 PlayerStance::Crouching => 0.65,
                 PlayerStance::Prone => 0.20,
             };
-            let base_ads_drain =
-                ADS_ARM_DRAIN_MAX_PER_S - (ADS_ARM_DRAIN_MAX_PER_S - ADS_ARM_DRAIN_MIN_PER_S) * ergo_01;
+            let base_ads_drain = ADS_ARM_DRAIN_MAX_PER_S
+                - (ADS_ARM_DRAIN_MAX_PER_S - ADS_ARM_DRAIN_MIN_PER_S) * ergo_01;
             let mut total_arm_drain = base_ads_drain * posture_mult * arm_injury_mult;
             if input.hold_breath && self.can_hold_breath() {
                 total_arm_drain += HOLD_BREATH_ARM_DRAIN_PER_S;

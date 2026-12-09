@@ -1,12 +1,15 @@
 package com.sector0.client.weapon;
 
+import com.sector0.client.protocol.Sector0Messages;
 import com.sector0.client.protocol.Sector0Messages.MagPackSessionSync;
 import com.sector0.client.protocol.Sector0Messages.PlayerCombatFlinch;
+import com.sector0.client.protocol.Sector0Messages.PlayerStaminaSync;
 import com.sector0.client.protocol.Sector0Messages.PlayerStanceSync;
 import com.sector0.client.protocol.Sector0Messages.PlayerWeaponVisualSync;
 import com.sector0.client.protocol.Sector0Messages.WeaponHitFeedback;
 import com.sector0.client.protocol.Sector0Messages.WeaponStateSync;
 import com.sector0.client.weapon.WeaponProceduralPhysics.ObstructionPose;
+import com.sector0.client.weapon.WeaponProceduralPhysics.PhysioAimInput;
 import com.sector0.client.weapon.WeaponSpecLoader.AttachSlotKind;
 import com.sector0.client.weapon.WeaponSpecLoader.AttachmentDef;
 import com.sector0.client.weapon.WeaponSpecLoader.FireMode;
@@ -122,6 +125,10 @@ public final class WeaponClientState {
 	}
 
 	public record DiegeticToast(String text, int accentArgb, long expiresAtMs) {
+	}
+
+	public record JumpFeedback(boolean allowed, float heightMult, float horizMult, int effortTier) {
+		public static final JumpFeedback BLOCKED = new JumpFeedback(false, 0.0f, 0.0f, 3);
 	}
 
 	private final WeaponProceduralPhysics physics = new WeaponProceduralPhysics();
@@ -251,6 +258,34 @@ public final class WeaponClientState {
 	private boolean cachedInRain;
 	private boolean cachedInWater;
 
+	// Block 3: Strictly diegetic client-predicted dual stamina (zero HUD elements) + 5-channel physio context
+	private float legStamina = 100.0f;
+	private float armStamina = 100.0f;
+	private float jumpFatigueStack = 0.0f;
+	private float jumpCooldownS = 0.0f;
+	private float staminaRollCooldownS = 0.0f;
+	private float landingSlowRemainingS = 0.0f;
+	private float landingSlowMult = 1.0f;
+	private boolean legExhausted = false;
+	private boolean armExhausted = false;
+	private float totalGearKg = 0.0f;
+	private boolean staminaCreativeExempt = false;
+	private float cachedWeaponErgo = 60.0f;
+	private float cachedArmInjuryDrainMult = 1.0f;
+	private boolean cachedOnGround = true;
+	private boolean cachedBleeding = false;
+	private float cachedHydration01 = 1.0f;
+	private float cachedEnergy01 = 1.0f;
+	private float cachedEffectivePain01 = 0.0f;
+	private float cachedLeftArmHpRatio = 1.0f;
+	private float cachedRightArmHpRatio = 1.0f;
+	private boolean cachedLeftArmFractured = false;
+	private boolean cachedRightArmFractured = false;
+	private float cachedConcussion01 = 0.0f;
+	private float cachedAdrenaline01 = 0.0f;
+	private float cachedMorphine01 = 0.0f;
+	private int pendingJumpEffortTier = 0;
+
 	public WeaponProceduralPhysics physics() {
 		return physics;
 	}
@@ -365,6 +400,32 @@ public final class WeaponClientState {
 		cachedHorizSpeedMps = 0.0f;
 		cachedInRain = false;
 		cachedInWater = false;
+		legStamina = 100.0f;
+		armStamina = 100.0f;
+		jumpFatigueStack = 0.0f;
+		jumpCooldownS = 0.0f;
+		staminaRollCooldownS = 0.0f;
+		landingSlowRemainingS = 0.0f;
+		landingSlowMult = 1.0f;
+		legExhausted = false;
+		armExhausted = false;
+		totalGearKg = 0.0f;
+		staminaCreativeExempt = false;
+		cachedWeaponErgo = 60.0f;
+		cachedArmInjuryDrainMult = 1.0f;
+		cachedOnGround = true;
+		cachedBleeding = false;
+		cachedHydration01 = 1.0f;
+		cachedEnergy01 = 1.0f;
+		cachedEffectivePain01 = 0.0f;
+		cachedLeftArmHpRatio = 1.0f;
+		cachedRightArmHpRatio = 1.0f;
+		cachedLeftArmFractured = false;
+		cachedRightArmFractured = false;
+		cachedConcussion01 = 0.0f;
+		cachedAdrenaline01 = 0.0f;
+		cachedMorphine01 = 0.0f;
+		pendingJumpEffortTier = 0;
 	}
 
 	public synchronized void onWeaponStateSync(WeaponStateSync sync, long nowMs) {
@@ -784,8 +845,36 @@ public final class WeaponClientState {
 		boolean inRain,
 		boolean inWater
 	) {
-		float targetAds = (adsActive && !customizeMode && !sprintActive
+		float targetAds = (adsActive && !customizeMode && !sprintActive && canLocalAds()
 			&& !(localStance == PlayerStance.PRONE && localCrawling)) ? 1.0f : 0.0f;
+		if (armExhausted && !staminaCreativeExempt && adsActive) {
+			adsActive = false;
+			holdBreathActive = false;
+			targetAds = 0.0f;
+		}
+		if (!canLocalHoldBreath() && holdBreathActive) {
+			holdBreathActive = false;
+		}
+		stepLocalStaminaPrediction(dtS, horizSpeedMps);
+		physics.stepPhysioAim(dtS, new PhysioAimInput(
+			cachedEffectivePain01,
+			cachedLeftArmHpRatio,
+			cachedRightArmHpRatio,
+			cachedLeftArmFractured,
+			cachedRightArmFractured,
+			legStamina / 100.0f,
+			armStamina / 100.0f,
+			legExhausted && !staminaCreativeExempt,
+			armExhausted && !staminaCreativeExempt,
+			cachedEnergy01,
+			cachedConcussion01,
+			cachedAdrenaline01,
+			cachedMorphine01,
+			localMounted,
+			localStance == PlayerStance.PRONE,
+			adsProgress01
+		));
+		float effectiveMedAdsMult = Math.max(0.35f, medAdsSpeedMult * physics.physioAdsSpeedMult());
 		boolean curAdsDesired = !heldWeaponId.isEmpty() && targetAds > 0.5f;
 		if (curAdsDesired != prevAdsForGraph) {
 			if (curAdsDesired) {
@@ -809,7 +898,7 @@ public final class WeaponClientState {
 			animGraph.setHeldAdditive("cover_mount", curMounted, 0.90f, heldWeaponId.isEmpty() ? 0.0f : 0.12f);
 			prevMountedForGraph = curMounted;
 		}
-		float safeAdsDur = Math.max(0.10f, 0.22f * adsTimeMult / Math.max(0.35f, medAdsSpeedMult));
+		float safeAdsDur = Math.max(0.10f, 0.22f * adsTimeMult / effectiveMedAdsMult);
 		float adsStep = dtS / safeAdsDur;
 		if (adsProgress01 < targetAds) {
 			adsProgress01 = Math.min(targetAds, adsProgress01 + adsStep);
@@ -1977,6 +2066,7 @@ public final class WeaponClientState {
 	}
 
 	public synchronized boolean pollLandingTransition(boolean onGround, float velYMps) {
+		this.cachedOnGround = onGround;
 		float safeVy = Float.isFinite(velYMps) ? velYMps : 0.0f;
 		boolean landed = onGround && !wasGroundedForAnim;
 		if (!onGround) {
@@ -1993,5 +2083,335 @@ public final class WeaponClientState {
 		}
 		wasGroundedForAnim = onGround;
 		return landed;
+	}
+
+	/**
+	 * Reconciles client diegetic dual stamina against authoritative {@code 0x38 PlayerStaminaSync}.
+	 */
+	public synchronized void onPlayerStaminaSync(PlayerStaminaSync sync) {
+		if (sync == null) {
+			return;
+		}
+		this.staminaCreativeExempt = (sync.flags() & Sector0Messages.STAMINA_FLAG_CREATIVE_EXEMPT) != 0;
+		this.legExhausted = (sync.flags() & Sector0Messages.STAMINA_FLAG_LEG_EXHAUSTED) != 0;
+		this.armExhausted = (sync.flags() & Sector0Messages.STAMINA_FLAG_ARM_EXHAUSTED) != 0;
+		this.legStamina = (sync.legStaminaQ() / 255.0f) * 100.0f;
+		this.armStamina = (sync.armStaminaQ() / 255.0f) * 100.0f;
+		this.jumpFatigueStack = (sync.jumpFatigueQ() / 255.0f) * 3.0f;
+		this.jumpCooldownS = Math.max(this.jumpCooldownS, sync.jumpCooldownMs() / 1000.0f);
+		this.staminaRollCooldownS = Math.max(this.staminaRollCooldownS, sync.rollCooldownMs() / 1000.0f);
+		this.landingSlowRemainingS = sync.landingSlowMs() / 1000.0f;
+		this.landingSlowMult = sync.landingSlowMultQ() / 255.0f;
+		this.totalGearKg = sync.totalWeightKgQ() / 100.0f;
+		if (this.staminaCreativeExempt) {
+			this.legStamina = 100.0f;
+			this.armStamina = 100.0f;
+			this.jumpFatigueStack = 0.0f;
+			this.jumpCooldownS = 0.0f;
+			this.staminaRollCooldownS = 0.0f;
+			this.landingSlowRemainingS = 0.0f;
+			this.landingSlowMult = 1.0f;
+			this.legExhausted = false;
+			this.armExhausted = false;
+		}
+	}
+
+	public synchronized void updatePhysioAndStaminaContext(
+		boolean creativeOrSpectator,
+		float weaponErgo,
+		float effectivePain01,
+		float leftArmHpRatio,
+		float rightArmHpRatio,
+		boolean leftArmFractured,
+		boolean rightArmFractured,
+		float hydration01,
+		float energy01,
+		boolean bleeding,
+		float concussion01,
+		float adrenaline01,
+		float morphine01,
+		boolean onGround
+	) {
+		this.staminaCreativeExempt = creativeOrSpectator;
+		this.cachedWeaponErgo = Float.isFinite(weaponErgo) ? Math.clamp(weaponErgo, 0.0f, 100.0f) : 60.0f;
+		this.cachedEffectivePain01 = Float.isFinite(effectivePain01) ? Math.clamp(effectivePain01, 0.0f, 1.0f) : 0.0f;
+		this.cachedLeftArmHpRatio = Float.isFinite(leftArmHpRatio) ? Math.clamp(leftArmHpRatio, 0.0f, 1.0f) : 1.0f;
+		this.cachedRightArmHpRatio = Float.isFinite(rightArmHpRatio) ? Math.clamp(rightArmHpRatio, 0.0f, 1.0f) : 1.0f;
+		this.cachedLeftArmFractured = leftArmFractured;
+		this.cachedRightArmFractured = rightArmFractured;
+		boolean leftImp = leftArmFractured || this.cachedLeftArmHpRatio < 0.50f;
+		boolean rightImp = rightArmFractured || this.cachedRightArmHpRatio < 0.50f;
+		this.cachedArmInjuryDrainMult = (leftImp && rightImp) ? 2.2f : ((leftImp || rightImp) ? 1.6f : 1.0f);
+		this.cachedHydration01 = Float.isFinite(hydration01) ? Math.clamp(hydration01, 0.0f, 1.0f) : 1.0f;
+		this.cachedEnergy01 = Float.isFinite(energy01) ? Math.clamp(energy01, 0.0f, 1.0f) : 1.0f;
+		this.cachedBleeding = bleeding;
+		this.cachedConcussion01 = Float.isFinite(concussion01) ? Math.clamp(concussion01, 0.0f, 1.0f) : 0.0f;
+		this.cachedAdrenaline01 = Float.isFinite(adrenaline01) ? Math.clamp(adrenaline01, 0.0f, 1.0f) : 0.0f;
+		this.cachedMorphine01 = Float.isFinite(morphine01) ? Math.clamp(morphine01, 0.0f, 1.0f) : 0.0f;
+		this.cachedOnGround = onGround;
+		if (creativeOrSpectator) {
+			this.legStamina = 100.0f;
+			this.armStamina = 100.0f;
+			this.jumpFatigueStack = 0.0f;
+			this.jumpCooldownS = 0.0f;
+			this.staminaRollCooldownS = 0.0f;
+			this.landingSlowRemainingS = 0.0f;
+			this.landingSlowMult = 1.0f;
+			this.legExhausted = false;
+			this.armExhausted = false;
+		}
+	}
+
+	private void stepLocalStaminaPrediction(float dtS, float horizSpeedMps) {
+		if (staminaCreativeExempt) {
+			legStamina = 100.0f;
+			armStamina = 100.0f;
+			jumpFatigueStack = 0.0f;
+			jumpCooldownS = 0.0f;
+			staminaRollCooldownS = 0.0f;
+			landingSlowRemainingS = 0.0f;
+			landingSlowMult = 1.0f;
+			legExhausted = false;
+			armExhausted = false;
+			return;
+		}
+		if (!Float.isFinite(dtS) || dtS <= 0.0f) {
+			return;
+		}
+		jumpCooldownS = Math.max(0.0f, jumpCooldownS - dtS);
+		staminaRollCooldownS = Math.max(0.0f, staminaRollCooldownS - dtS);
+		if (cachedOnGround) {
+			jumpFatigueStack = Math.max(0.0f, jumpFatigueStack - 0.42f * dtS);
+			if (landingSlowRemainingS > 0.0f) {
+				landingSlowRemainingS = Math.max(0.0f, landingSlowRemainingS - dtS);
+				if (landingSlowRemainingS <= 0.0f) {
+					landingSlowMult = 1.0f;
+				}
+			}
+		}
+		float encDrain = computeEncumbranceDrainMult(totalGearKg);
+		float metabMin = Math.min(cachedEnergy01, cachedHydration01);
+		float metabRegen = metabMin < 0.35f ? (0.55f + 0.45f * (metabMin / 0.35f)) : 1.0f;
+		float regenMult = metabRegen * (cachedBleeding ? 0.72f : 1.0f) * (cachedAdrenaline01 > 0.01f ? 1.55f : 1.0f);
+
+		boolean effTac = tacSprintActive && canLocalTacSprint();
+		boolean effSprint = (sprintActive || effTac) && !legExhausted;
+		if (effTac) {
+			legStamina = Math.clamp(legStamina - 16.0f * encDrain * dtS, 0.0f, 100.0f);
+		} else if (effSprint) {
+			legStamina = Math.clamp(legStamina - 7.5f * encDrain * dtS, 0.0f, 100.0f);
+		} else if (cachedOnGround) {
+			float baseRegen = horizSpeedMps > 0.35f
+				? 8.0f
+				: (localStance == PlayerStance.STANDING ? 16.0f : 21.0f);
+			legStamina = Math.clamp(legStamina + baseRegen * regenMult * dtS, 0.0f, 100.0f);
+		}
+
+		boolean holdingAds = isHoldingFirearm() && adsActive && !armExhausted;
+		if (holdingAds && !localMounted) {
+			float postureMult = switch (localStance) {
+				case STANDING -> 1.0f;
+				case CROUCHING -> 0.65f;
+				case PRONE -> 0.20f;
+			};
+			float ergo01 = cachedWeaponErgo / 100.0f;
+			float adsDrain = (9.5f - 4.0f * ergo01) * postureMult * cachedArmInjuryDrainMult;
+			if (holdBreathActive && canLocalHoldBreath()) {
+				adsDrain += 16.0f;
+			}
+			armStamina = Math.clamp(armStamina - adsDrain * dtS, 0.0f, 100.0f);
+		} else if (holdingAds && localMounted && holdBreathActive && canLocalHoldBreath()) {
+			armStamina = Math.clamp(armStamina - (16.0f * 0.65f) * dtS, 0.0f, 100.0f);
+		} else {
+			armStamina = Math.clamp(armStamina + 22.0f * regenMult * dtS, 0.0f, 100.0f);
+		}
+
+		if (legStamina < 12.0f) {
+			legExhausted = true;
+		} else if (legStamina >= 28.0f) {
+			legExhausted = false;
+		}
+		if (armStamina < 10.0f) {
+			armExhausted = true;
+		} else if (armStamina >= 26.0f) {
+			armExhausted = false;
+		}
+	}
+
+	public synchronized boolean canLocalPlayerJump() {
+		return staminaCreativeExempt || (!legExhausted && legStamina >= 18.0f && jumpCooldownS <= 0.0f);
+	}
+
+	public synchronized JumpFeedback consumeLocalJump(boolean creativeOrSpectator) {
+		if (creativeOrSpectator || staminaCreativeExempt) {
+			return new JumpFeedback(true, 1.0f, 1.0f, 0);
+		}
+		if (!canLocalPlayerJump()) {
+			return JumpFeedback.BLOCKED;
+		}
+		float encJump = computeEncumbranceJumpMult(totalGearKg);
+		float encDrain = computeEncumbranceDrainMult(totalGearKg);
+		float heightMult;
+		float horizMult;
+		float slowS;
+		float slowMult;
+		float cdS;
+		int tier;
+		if (jumpFatigueStack < 0.6f && legStamina >= 45.0f) {
+			heightMult = 1.00f * encJump;
+			horizMult = 1.00f;
+			slowS = 0.12f;
+			slowMult = 0.88f;
+			cdS = 0.20f;
+			tier = 0;
+		} else if (jumpFatigueStack < 1.5f && legStamina >= 35.0f) {
+			heightMult = 0.86f * encJump;
+			horizMult = 0.82f;
+			slowS = 0.24f;
+			slowMult = 0.72f;
+			cdS = 0.38f;
+			tier = 1;
+		} else {
+			heightMult = 0.72f * encJump;
+			horizMult = 0.65f;
+			slowS = 0.42f;
+			slowMult = 0.55f;
+			cdS = 0.65f;
+			tier = 2;
+		}
+		float cost = 24.0f * (1.0f + 0.25f * jumpFatigueStack) * encDrain;
+		legStamina = Math.clamp(legStamina - cost, 0.0f, 100.0f);
+		jumpFatigueStack = Math.min(3.0f, jumpFatigueStack + 1.0f);
+		jumpCooldownS = cdS;
+		landingSlowRemainingS = slowS;
+		landingSlowMult = slowMult;
+		if (legStamina < 12.0f) {
+			legExhausted = true;
+		}
+		if (tier >= 1) {
+			pendingJumpEffortTier = Math.max(pendingJumpEffortTier, tier);
+		}
+		return new JumpFeedback(true, heightMult, horizMult, tier);
+	}
+
+	public synchronized int consumePendingJumpEffortTier() {
+		int t = pendingJumpEffortTier;
+		pendingJumpEffortTier = 0;
+		return t;
+	}
+
+	public synchronized boolean canLocalRoll() {
+		return staminaCreativeExempt || (!legExhausted && staminaRollCooldownS <= 0.0f && legStamina >= 26.0f);
+	}
+
+	public synchronized void onLocalRollConsumed() {
+		if (staminaCreativeExempt) {
+			return;
+		}
+		legStamina = Math.clamp(legStamina - 26.0f * computeEncumbranceDrainMult(totalGearKg), 0.0f, 100.0f);
+		staminaRollCooldownS = 1.15f;
+		if (legStamina < 12.0f) {
+			legExhausted = true;
+		}
+	}
+
+	public synchronized boolean canLocalMeleeBash() {
+		return staminaCreativeExempt || (!armExhausted && armStamina >= 16.0f);
+	}
+
+	public synchronized void onLocalMeleeBashConsumed() {
+		if (staminaCreativeExempt) {
+			return;
+		}
+		armStamina = Math.clamp(armStamina - 16.0f, 0.0f, 100.0f);
+		if (armStamina < 10.0f) {
+			armExhausted = true;
+		}
+	}
+
+	public synchronized boolean canLocalTacSprint() {
+		if (staminaCreativeExempt) {
+			return true;
+		}
+		if (legExhausted || totalGearKg > 42.0f) {
+			return false;
+		}
+		return legStamina >= (tacSprintActive ? 30.0f : 55.0f);
+	}
+
+	public synchronized boolean canLocalAds() {
+		return staminaCreativeExempt || !armExhausted;
+	}
+
+	public synchronized boolean canLocalHoldBreath() {
+		return staminaCreativeExempt || (!armExhausted && armStamina >= 14.0f);
+	}
+
+	public synchronized boolean isLegExhausted() {
+		return !staminaCreativeExempt && legExhausted;
+	}
+
+	public synchronized boolean isArmExhausted() {
+		return !staminaCreativeExempt && armExhausted;
+	}
+
+	public synchronized boolean isStaminaCreativeExempt() {
+		return staminaCreativeExempt;
+	}
+
+	public synchronized float legStamina01() {
+		return staminaCreativeExempt ? 1.0f : Math.clamp(legStamina / 100.0f, 0.0f, 1.0f);
+	}
+
+	public synchronized float armStamina01() {
+		return staminaCreativeExempt ? 1.0f : Math.clamp(armStamina / 100.0f, 0.0f, 1.0f);
+	}
+
+	public synchronized float effectiveStaminaMoveSpeedMult() {
+		if (staminaCreativeExempt) {
+			return 1.0f;
+		}
+		float encSpeed = computeEncumbranceSpeedMult(totalGearKg);
+		float land = landingSlowRemainingS > 0.0f ? Math.clamp(landingSlowMult, 0.45f, 1.0f) : 1.0f;
+		return Math.clamp(encSpeed * land, 0.42f, 1.0f);
+	}
+
+	private static float computeEncumbranceDrainMult(float kg) {
+		if (kg <= 12.0f) {
+			return 1.0f;
+		}
+		if (kg <= 26.0f) {
+			return 1.0f + 0.24f * ((kg - 12.0f) / 14.0f);
+		}
+		if (kg <= 42.0f) {
+			return 1.24f + 0.34f * ((kg - 26.0f) / 16.0f);
+		}
+		return 1.85f;
+	}
+
+	private static float computeEncumbranceJumpMult(float kg) {
+		if (kg <= 12.0f) {
+			return 1.0f;
+		}
+		if (kg <= 26.0f) {
+			return 1.0f - 0.08f * ((kg - 12.0f) / 14.0f);
+		}
+		if (kg <= 42.0f) {
+			return 0.92f - 0.12f * ((kg - 26.0f) / 16.0f);
+		}
+		return 0.70f;
+	}
+
+	private static float computeEncumbranceSpeedMult(float kg) {
+		if (kg <= 12.0f) {
+			return 1.0f;
+		}
+		if (kg <= 26.0f) {
+			return 1.0f - 0.06f * ((kg - 12.0f) / 14.0f);
+		}
+		if (kg <= 42.0f) {
+			return 0.94f - 0.10f * ((kg - 26.0f) / 16.0f);
+		}
+		return 0.76f;
 	}
 }

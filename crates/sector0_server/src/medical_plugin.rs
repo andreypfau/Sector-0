@@ -720,10 +720,15 @@ pub(crate) fn compute_impaired_max_horiz_step_m(
     strong_painkiller: bool,
     rolling: bool,
     tac_sprinting: bool,
+    leg_exhausted: bool,
     dt: f64,
 ) -> f64 {
-    let tac_mult = if tac_sprinting { 1.12 } else { 1.0 };
-    let base_step = if strong_painkiller && life_state == LifeState::Alive {
+    let tac_mult = if tac_sprinting && !leg_exhausted {
+        1.12
+    } else {
+        1.0
+    };
+    let base_step = if strong_painkiller && life_state == LifeState::Alive && !leg_exhausted {
         BASE_PAINKILLER_SPRINT_MPS * tac_mult * dt
     } else {
         let headroom = if matches!(life_state, LifeState::Downed { .. }) {
@@ -773,10 +778,14 @@ fn clamp_impaired_player_movement(mut players: ImpairedPlayerQuery<'_, '_>) {
         }
         let strong_painkiller =
             med.0.meta.painkiller_strength >= 0.70 || med.0.meta.adrenaline_s > 0.0;
-        let mult = f64::from(med.0.movement_speed_mult);
+        let med_mult = f64::from(med.0.movement_speed_mult);
+        let stamina_mult = stance.map_or(1.0, |s| f64::from(s.stamina.effective_move_speed_mult()));
+        let mult = (med_mult * stamina_mult).clamp(0.15, 1.0);
         let rolling = stance.is_some_and(PlayerStanceServerState::is_rolling);
         let tac_sprinting = stance.is_some_and(PlayerStanceServerState::is_tac_sprinting);
-        if mult >= 0.999 {
+        let leg_exhausted =
+            stance.is_some_and(|s| !s.stamina.creative_exempt && s.stamina.leg_exhausted);
+        if mult >= 0.999 && !leg_exhausted {
             last_pos.0 = Some(transform.translation);
             continue;
         }
@@ -786,6 +795,7 @@ fn clamp_impaired_player_movement(mut players: ImpairedPlayerQuery<'_, '_>) {
             strong_painkiller,
             rolling,
             tac_sprinting,
+            leg_exhausted,
             dt,
         );
         let dx = transform.translation.x - prev.x;
@@ -2961,12 +2971,35 @@ mod fall_threshold_tests {
     #[test]
     fn impaired_movement_clamp_grants_roll_and_tac_sprint_headroom() {
         let dt = f64::from(FIXED_TICK_DT_S);
-        let walk_only =
-            compute_impaired_max_horiz_step_m(0.85, LifeState::Alive, false, false, false, dt);
-        let with_tac =
-            compute_impaired_max_horiz_step_m(0.85, LifeState::Alive, false, false, true, dt);
-        let with_roll =
-            compute_impaired_max_horiz_step_m(0.85, LifeState::Alive, false, true, false, dt);
+        let walk_only = compute_impaired_max_horiz_step_m(
+            0.85,
+            LifeState::Alive,
+            false,
+            false,
+            false,
+            false,
+            dt,
+        );
+        let with_tac = compute_impaired_max_horiz_step_m(
+            0.85,
+            LifeState::Alive,
+            false,
+            false,
+            true,
+            false,
+            dt,
+        );
+        let with_roll = compute_impaired_max_horiz_step_m(
+            0.85,
+            LifeState::Alive,
+            false,
+            true,
+            false,
+            false,
+            dt,
+        );
+        let exhausted_no_tac =
+            compute_impaired_max_horiz_step_m(1.0, LifeState::Alive, false, false, true, true, dt);
         assert!(
             with_tac > walk_only * 1.09,
             "tac sprint must grant >= +10% headroom"
@@ -2974,6 +3007,10 @@ mod fall_threshold_tests {
         assert!(
             with_roll >= 8.0 * dt,
             "active combat roll must grant impulse headroom without rubber-band"
+        );
+        assert!(
+            exhausted_no_tac <= BASE_WALK_SPEED_MPS * 1.19 * dt,
+            "leg exhaustion must cap sprint headroom back to walk speed"
         );
     }
 }

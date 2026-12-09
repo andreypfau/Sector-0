@@ -442,8 +442,14 @@ public abstract class CameraMixin {
 			float flinchRoll = (firstPersonCam && !downedNow) ? ws.flinchRollDeg() : 0.0f;
 			float onFootBobX = (firstPersonCam && !downedNow) ? (wPhys.cameraBobOffsetXM() + animCamOffX) : 0.0f;
 			float onFootBobY = (firstPersonCam && !downedNow) ? (wPhys.cameraBobOffsetYM() + wPhys.rollCameraEyeDyM() + animCamOffY) : 0.0f;
-			float onFootBobRoll = (firstPersonCam && !downedNow) ? (wPhys.cameraBobRollDeg() + wPhys.rollCameraRollDeg() + animCamRoll + flinchRoll) : 0.0f;
-			float onFootJumpLandPitch = (firstPersonCam && !downedNow) ? (wPhys.cameraPitchKickDeg() + wPhys.rollCameraPitchDeg() + animCamPitch + flinchPitch) : 0.0f;
+			float onFootBobRoll = (firstPersonCam && !downedNow)
+				? (wPhys.cameraBobRollDeg() + wPhys.rollCameraRollDeg() + animCamRoll + flinchRoll
+					+ wPhys.cameraShockRollDeg() + wPhys.physioCameraRollDeg())
+				: 0.0f;
+			float onFootJumpLandPitch = (firstPersonCam && !downedNow)
+				? (wPhys.cameraPitchKickDeg() + wPhys.rollCameraPitchDeg() + animCamPitch + flinchPitch
+					+ wPhys.physioCardiacPitchDeg())
+				: 0.0f;
 			if (Math.abs(limp.eyeDyM()) > 1e-4f || Math.abs(onFootBobX) > 1e-4f || Math.abs(onFootBobY) > 1e-4f || Math.abs(animCamOffZ) > 1e-4f) {
 				double bobDx = -this.left.x * (double) onFootBobX + this.up.x * (double) onFootBobY - this.forwards.x * (double) animCamOffZ;
 				double bobDy = -this.left.y * (double) onFootBobX + this.up.y * (double) onFootBobY - this.forwards.y * (double) animCamOffZ + limp.eyeDyM();
@@ -856,8 +862,11 @@ public abstract class CameraMixin {
 			}
 		}
 		float fovKick = Sector0ClientMod.cameraShake().sampleFovKickDeg(firstPersonOptic);
-		if (fovKick > 1e-4f || Math.abs(drugFovDelta) > 1e-4f || outFov != baseFov) {
-			cir.setReturnValue(Math.clamp(outFov + fovKick + drugFovDelta, 1.0f, 170.0f));
+		float recoilFovPunch = (!seated && !firstPersonOptic && Sector0ClientMod.weaponClientState().isHoldingFirearm())
+			? Sector0ClientMod.weaponClientState().physics().fovPunchDeg() * (1.0f - adsT * 0.45f)
+			: 0.0f;
+		if (fovKick > 1e-4f || recoilFovPunch > 1e-4f || Math.abs(drugFovDelta) > 1e-4f || outFov != baseFov) {
+			cir.setReturnValue(Math.clamp(outFov + fovKick + recoilFovPunch + drugFovDelta, 1.0f, 170.0f));
 		}
 	}
 

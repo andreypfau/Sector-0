@@ -51,21 +51,24 @@ use sector0_protocol::messages::{
     BODY_FLAG_AIRBORNE, BODY_FLAG_CRAWLING, BODY_FLAG_CROUCHING, BODY_FLAG_LIMP_SHIFT,
     BODY_FLAG_MOVING, BODY_FLAG_PRONE, BODY_FLAG_ROLL_PRONE, BODY_FLAG_ROLLING,
     BODY_FLAG_SPRINTING, BODY_FLAG_TAC_SPRINTING, ClientMessage, MOVEMENT_EVENT_DRAW_START,
-    MOVEMENT_EVENT_HOLSTER_START, MOVEMENT_EVENT_INSPECT, MOVEMENT_EVENT_MELEE_BASH,
-    MOVEMENT_EVENT_ROLL, MOVEMENT_FLAG_ADS_HELD, MOVEMENT_FLAG_SPRINTING,
+    MOVEMENT_EVENT_HOLSTER_START, MOVEMENT_EVENT_INSPECT, MOVEMENT_EVENT_JUMP,
+    MOVEMENT_EVENT_MELEE_BASH, MOVEMENT_EVENT_ROLL, MOVEMENT_FLAG_ADS_HELD,
+    MOVEMENT_FLAG_HOLD_BREATH, MOVEMENT_FLAG_MOUNTED, MOVEMENT_FLAG_SPRINTING,
     MOVEMENT_FLAG_TAC_SPRINTING, MagPackActionMsg, MagPackSessionSyncMsg, NpcPosture,
-    PlayerBodyAnimSyncMsg, PlayerCombatFlinchMsg, PlayerMovementEventMsg, PlayerStanceRequestMsg,
-    PlayerStanceSyncMsg, PlayerWeaponVisualSyncMsg, ServerMessage, WeaponActionRequestMsg,
-    WeaponAttachSwapRequestMsg, WeaponBulletBounceMsg, WeaponBulletImpactMsg, WeaponFireRequestMsg,
-    WeaponHitFeedbackMsg, WeaponObstructionSyncMsg, WeaponShotBroadcastMsg, WeaponStateSyncMsg,
+    PlayerBodyAnimSyncMsg, PlayerCombatFlinchMsg, PlayerMovementEventMsg, PlayerStaminaSyncMsg,
+    PlayerStanceRequestMsg, PlayerStanceSyncMsg, PlayerWeaponVisualSyncMsg,
+    STAMINA_FLAG_ARM_EXHAUSTED, STAMINA_FLAG_CREATIVE_EXEMPT, STAMINA_FLAG_EXERTION_HEAVY,
+    STAMINA_FLAG_LEG_EXHAUSTED, ServerMessage, WeaponActionRequestMsg, WeaponAttachSwapRequestMsg,
+    WeaponBulletBounceMsg, WeaponBulletImpactMsg, WeaponFireRequestMsg, WeaponHitFeedbackMsg,
+    WeaponObstructionSyncMsg, WeaponShotBroadcastMsg, WeaponStateSyncMsg,
 };
 use sector0_weapons::{
     ActiveMagPackSession, AmmoDef, AttachSlotKind, BulletFlightState, FireReject, MAX_MAG_CAPACITY,
-    MagazineStack, MaterialImpactOutcome, PackReject, PlayerStance, StanceControllerState,
-    StanceTransitionOutcome, TacticalMode, VoxelMaterialClass, WeaponCatalog, WeaponInstanceState,
-    compute_prone_wall_adjustment, compute_prone_wall_push_xz, cool_barrel_heat,
-    is_muzzle_shot_blocked, resolve_anatomical_hit_for_stance, resolve_voxel_impact,
-    to_medical_hit_input,
+    MagazineStack, MaterialImpactOutcome, PackReject, PlayerStaminaState, PlayerStance,
+    StaminaStepInput, StanceControllerState, StanceTransitionOutcome, TacticalMode,
+    VoxelMaterialClass, WeaponCatalog, WeaponInstanceState, compute_prone_wall_adjustment,
+    compute_prone_wall_push_xz, cool_barrel_heat, is_muzzle_shot_blocked,
+    resolve_anatomical_hit_for_stance, resolve_voxel_impact, to_medical_hit_input,
 };
 
 use crate::add_dimension_scoped_plugin;
@@ -309,6 +312,10 @@ pub struct PlayerStanceServerState {
     pub tac_sprint_elapsed_s: f32,
     pub last_horiz_speed_mps: f32,
     pub last_vert_speed_mps: f32,
+    pub stamina: PlayerStaminaState,
+    pub external_gear_kg: f32,
+    pub last_stamina_sync_tick: u32,
+    pub last_stamina_sync: Option<PlayerStaminaSyncMsg>,
 }
 
 impl PlayerStanceServerState {
@@ -319,6 +326,7 @@ impl PlayerStanceServerState {
     pub fn is_tac_sprinting(&self) -> bool {
         (self.movement_flags & MOVEMENT_FLAG_TAC_SPRINTING) != 0
             && self.tac_sprint_elapsed_s < TAC_SPRINT_MAX_DURATION_S
+            && self.stamina.can_tac_sprint(true)
     }
 
     pub fn roll_progress_q(&self) -> u8 {
@@ -3293,6 +3301,57 @@ pub fn is_melee_target_occluded(
     .is_some()
 }
 
+fn build_stamina_sync_msg(stamina: &PlayerStaminaState) -> PlayerStaminaSyncMsg {
+    let mut flags = 0u8;
+    if stamina.leg_exhausted {
+        flags |= STAMINA_FLAG_LEG_EXHAUSTED;
+    }
+    if stamina.arm_exhausted {
+        flags |= STAMINA_FLAG_ARM_EXHAUSTED;
+    }
+    if stamina.creative_exempt {
+        flags |= STAMINA_FLAG_CREATIVE_EXEMPT;
+    }
+    if stamina.is_heavy_exertion() {
+        flags |= STAMINA_FLAG_EXERTION_HEAVY;
+    }
+    PlayerStaminaSyncMsg {
+        leg_stamina_q: stamina.leg_stamina_q(),
+        arm_stamina_q: stamina.arm_stamina_q(),
+        jump_fatigue_q: stamina.jump_fatigue_q(),
+        flags,
+        jump_cooldown_ms: (stamina.jump_cooldown_s.clamp(0.0, 65.0) * 1000.0).round() as u16,
+        roll_cooldown_ms: (stamina.roll_cooldown_s.clamp(0.0, 65.0) * 1000.0).round() as u16,
+        landing_slow_ms: (stamina.landing_slow_remaining_s.clamp(0.0, 65.0) * 1000.0).round()
+            as u16,
+        landing_slow_mult_q: stamina.landing_slow_mult_q(),
+        total_weight_kg_q: stamina.total_weight_kg_q(),
+    }
+}
+
+fn estimate_held_weapon_mass_kg(weapon: Option<&WeaponInstanceState>) -> f32 {
+    let Some(w) = weapon else {
+        return 0.0;
+    };
+    let mut kg = 3.4_f32;
+    if w.attachments[AttachSlotKind::Optic.index()].is_some() {
+        kg += 0.42;
+    }
+    if w.attachments[AttachSlotKind::Muzzle.index()].is_some() {
+        kg += 0.35;
+    }
+    if w.attachments[AttachSlotKind::Underbarrel.index()].is_some() {
+        kg += 0.20;
+    }
+    if w.attachments[AttachSlotKind::TacticalSide.index()].is_some() {
+        kg += 0.24;
+    }
+    if let Some(ref mag) = w.mag {
+        kg += 0.18 + (mag.len() as f32) * 0.012;
+    }
+    kg
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_player_movement_event(
     sender_entity: Entity,
@@ -3309,7 +3368,7 @@ fn handle_player_movement_event(
     med_damage: &mut MessageWriter<PlayerMedicalDamageEvent>,
 ) {
     let melee_context: Option<(DVec3, DVec3)> = {
-        let Ok((_, _, _, tf, _, med, posture, occ, slots, selected, mut runtime, mut stance)) =
+        let Ok((_, _, gm, tf, _, med, posture, occ, slots, selected, mut runtime, mut stance)) =
             players.get_mut(sender_entity)
         else {
             return;
@@ -3317,6 +3376,7 @@ fn handle_player_movement_event(
         if med.0.life_state != LifeState::Alive || posture.is_immobilized() || occ.is_some() {
             return;
         }
+        stance.stamina.creative_exempt = is_invulnerable_gamemode(gm);
         stance.movement_flags = req.movement_flags;
         let actor_pos = DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z);
         let held_weapon = slots.and_then(|s| {
@@ -3330,14 +3390,22 @@ fn handle_player_movement_event(
         let strong_painkiller =
             med.0.meta.painkiller_strength >= 0.70 || med.0.meta.adrenaline_s > 0.0;
         let mut should_broadcast = false;
+        let mut should_sync_stamina = false;
         let mut reload_canceled = false;
         let mut melee_ray: Option<(DVec3, DVec3)> = None;
 
         match req.event_kind {
+            MOVEMENT_EVENT_JUMP => {
+                let _profile = stance.stamina.try_consume_jump();
+                should_sync_stamina = true;
+            }
             MOVEMENT_EVENT_ROLL => {
                 let legs_broken_unmedicated =
                     med.0.limp_mode == LimpMode::BothLegs && !strong_painkiller;
-                if stance.roll_cooldown_s <= 0.0 && !legs_broken_unmedicated {
+                if stance.roll_cooldown_s <= 0.0
+                    && !legs_broken_unmedicated
+                    && stance.stamina.try_consume_roll()
+                {
                     stance.rolling_elapsed_s = 0.0;
                     stance.rolling_duration_s = ROLL_DURATION_S;
                     stance.roll_cooldown_s = ROLL_COOLDOWN_S;
@@ -3348,6 +3416,7 @@ fn handle_player_movement_event(
                         reload_canceled = true;
                     }
                     should_broadcast = true;
+                    should_sync_stamina = true;
                 }
             }
             MOVEMENT_EVENT_INSPECT => {
@@ -3361,6 +3430,7 @@ fn handle_player_movement_event(
                     && runtime.melee_cooldown_s <= 0.0
                     && !stance.is_rolling()
                     && runtime.draw_lockout_s <= 0.0
+                    && stance.stamina.try_consume_melee_bash()
                 {
                     runtime.melee_cooldown_s = MELEE_BASH_COOLDOWN_S;
                     if runtime.reload.take().is_some() {
@@ -3368,6 +3438,7 @@ fn handle_player_movement_event(
                     }
                     runtime.start_body_action(BODY_ACTION_MELEE_BASH, MELEE_BASH_COOLDOWN_S);
                     should_broadcast = true;
+                    should_sync_stamina = true;
                     let s0_yaw = s0_yaw_from_mc_yaw_deg(tf.rotation.yaw());
                     let (sin_y, cos_y) = f64::from(s0_yaw).sin_cos();
                     let fwd = DVec3::new(-sin_y, 0.0, -cos_y);
@@ -3402,6 +3473,16 @@ fn handle_player_movement_event(
                 }
             }
             _ => {}
+        }
+
+        if should_sync_stamina {
+            let sync = build_stamina_sync_msg(&stance.stamina);
+            stance.last_stamina_sync = Some(sync);
+            send_sector0_to_player(
+                packets,
+                sender_session,
+                &ServerMessage::PlayerStaminaSync(sync),
+            );
         }
 
         if reload_canceled && let Some((ref w, _)) = held_weapon {
@@ -4008,7 +4089,61 @@ pub(crate) fn tick_weapon_runtimes(
             );
         }
 
-        // 6) Broadcast 0x39 PlayerBodyAnimSync on locomotion/action change or 5 Hz heartbeat while active.
+        // 6) Step server-authoritative diegetic dual stamina (exempt in Creative/Spectator) & sync 0x38 to owner.
+        let creative_exempt = is_invulnerable_gamemode(gm);
+        let weapon_ergo = held_weapon
+            .as_ref()
+            .map_or(65.0, |(w, _)| w.effective_stats(catalog).ergo);
+        let weapon_mass_kg = estimate_held_weapon_mass_kg(held_weapon.as_ref().map(|(w, _)| w));
+        let handling = med.0.weapon_mods;
+        let arm_injury_drain_mult = match (handling.left_arm_impaired, handling.right_arm_impaired)
+        {
+            (true, true) => 2.2,
+            (true, false) | (false, true) => 1.6,
+            (false, false) => 1.0,
+        };
+        let bleeding = med.0.any_bleeding();
+        let stamina_input = StaminaStepInput {
+            dt_s: FIXED_TICK_DT_S,
+            stance: stance.controller.current,
+            on_ground: stance.last_vert_speed_mps.abs() < 0.35,
+            moving: stance.last_horiz_speed_mps > 0.35,
+            sprinting: (stance.movement_flags & MOVEMENT_FLAG_SPRINTING) != 0,
+            tac_sprinting: stance.is_tac_sprinting(),
+            ads_held: held_weapon.is_some()
+                && ((stance.movement_flags & MOVEMENT_FLAG_ADS_HELD) != 0
+                    || runtime.last_ads_01_q > 64),
+            hold_breath: (stance.movement_flags & MOVEMENT_FLAG_HOLD_BREATH) != 0,
+            mounted: (stance.movement_flags & MOVEMENT_FLAG_MOUNTED) != 0,
+            weapon_ergo,
+            arm_injury_drain_mult,
+            hydration_01: (med.0.meta.hydration / 100.0).clamp(0.0, 1.0),
+            energy_01: (med.0.meta.energy / 100.0).clamp(0.0, 1.0),
+            bleeding,
+            adrenaline_boost: med.0.meta.adrenaline_s > 0.0,
+            total_gear_kg: stance.external_gear_kg + weapon_mass_kg,
+            creative_exempt,
+        };
+        stance.stamina.step(stamina_input);
+        let stamina_sync = build_stamina_sync_msg(&stance.stamina);
+        let stamina_changed = stance.last_stamina_sync != Some(stamina_sync);
+        let stamina_hb_due = clock.tick.wrapping_sub(stance.last_stamina_sync_tick)
+            >= BODY_SYNC_HEARTBEAT_TICKS
+            && (!stance.stamina.creative_exempt
+                && (stance.stamina.leg_stamina < 99.5
+                    || stance.stamina.arm_stamina < 99.5
+                    || stance.stamina.jump_fatigue_stack > 0.01));
+        if stamina_changed || stamina_hb_due {
+            stance.last_stamina_sync = Some(stamina_sync);
+            stance.last_stamina_sync_tick = clock.tick;
+            send_sector0_to_player(
+                &mut packets,
+                owner.0,
+                &ServerMessage::PlayerStaminaSync(stamina_sync),
+            );
+        }
+
+        // 7) Broadcast 0x39 PlayerBodyAnimSync on locomotion/action change or 5 Hz heartbeat while active.
         let body_sync = build_body_anim_sync_msg(net_id, med, &runtime, &stance);
         let active_motion = (body_sync.locomotion_flags
             & (BODY_FLAG_MOVING | BODY_FLAG_ROLLING | BODY_FLAG_CRAWLING | BODY_FLAG_AIRBORNE))
@@ -6711,5 +6846,55 @@ mod tests {
         rt.draw_lockout_s = 0.0;
         assert!(apply_weapon_draw_lockout(&mut rt, 1001));
         assert_eq!(rt.active_action_kind, BODY_ACTION_DRAW);
+    }
+
+    #[test]
+    fn stamina_jump_roll_bash_gates_in_survival_and_exempts_creative_spectator() {
+        // Survival mode: 3 rapid jumps drain leg stamina & block roll when below 26
+        let mut st = PlayerStanceServerState::default();
+        assert!(!st.stamina.creative_exempt);
+        let j1 = st.stamina.try_consume_jump();
+        assert!(j1.allowed);
+        st.stamina.step(StaminaStepInput {
+            dt_s: 0.22,
+            on_ground: false,
+            ..Default::default()
+        });
+        let j2 = st.stamina.try_consume_jump();
+        assert!(j2.allowed && j2.height_mult < j1.height_mult);
+        st.stamina.step(StaminaStepInput {
+            dt_s: 0.20,
+            on_ground: false,
+            ..Default::default()
+        });
+        st.stamina.step(StaminaStepInput {
+            dt_s: 0.20,
+            on_ground: false,
+            ..Default::default()
+        });
+        let j3 = st.stamina.try_consume_jump();
+        assert!(j3.allowed && j3.height_mult < j2.height_mult);
+        assert!(
+            !st.stamina.try_consume_roll(),
+            "exhausted legs must refuse roll"
+        );
+
+        // Sync message reports exhaustion & heavy exertion flags cleanly
+        let sync = build_stamina_sync_msg(&st.stamina);
+        assert_ne!(sync.flags & STAMINA_FLAG_LEG_EXHAUSTED, 0);
+        assert_ne!(sync.flags & STAMINA_FLAG_EXERTION_HEAVY, 0);
+        assert_eq!(sync.flags & STAMINA_FLAG_CREATIVE_EXEMPT, 0);
+
+        // Creative / Spectator exemption resets stamina to 100/100 and sets CREATIVE_EXEMPT flag
+        st.stamina.step(StaminaStepInput {
+            dt_s: 0.05,
+            creative_exempt: true,
+            ..Default::default()
+        });
+        let creative_sync = build_stamina_sync_msg(&st.stamina);
+        assert_eq!(creative_sync.leg_stamina_q, 255);
+        assert_eq!(creative_sync.arm_stamina_q, 255);
+        assert_ne!(creative_sync.flags & STAMINA_FLAG_CREATIVE_EXEMPT, 0);
+        assert_eq!(creative_sync.flags & STAMINA_FLAG_LEG_EXHAUSTED, 0);
     }
 }

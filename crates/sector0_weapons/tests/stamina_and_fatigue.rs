@@ -1,5 +1,5 @@
 use sector0_weapons::{
-    PlayerStance, PlayerStaminaState, StaminaStepInput, compute_encumbrance_profile,
+    PlayerStaminaState, PlayerStance, StaminaStepInput, compute_encumbrance_profile,
 };
 
 #[test]
@@ -118,8 +118,14 @@ fn arm_stamina_drains_by_stance_and_rests_when_mounted_and_blocks_ads_when_exhau
     }
 
     assert!(mounted.arm_stamina > 99.5, "mounted ADS must rest arms");
-    assert!(prone.arm_stamina > stand.arm_stamina, "prone drains 0.20x vs standing");
-    assert!(fractured.arm_stamina < stand.arm_stamina, "injured arm drains faster");
+    assert!(
+        prone.arm_stamina > stand.arm_stamina,
+        "prone drains 0.20x vs standing"
+    );
+    assert!(
+        fractured.arm_stamina < stand.arm_stamina,
+        "injured arm drains faster"
+    );
 
     // Exhaust arms via hold-breath + melee bash
     let mut ex = PlayerStaminaState::new();

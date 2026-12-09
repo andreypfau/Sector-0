@@ -1759,6 +1759,7 @@ pub const MOVEMENT_FLAG_SPRINTING: u8 = 1 << 0;
 pub const MOVEMENT_FLAG_TAC_SPRINTING: u8 = 1 << 1;
 pub const MOVEMENT_FLAG_HOLD_BREATH: u8 = 1 << 2;
 pub const MOVEMENT_FLAG_ADS_HELD: u8 = 1 << 3;
+pub const MOVEMENT_FLAG_MOUNTED: u8 = 1 << 4;
 
 pub const MOVEMENT_EVENT_STATE_UPDATE: u8 = 0;
 pub const MOVEMENT_EVENT_JUMP: u8 = 1;

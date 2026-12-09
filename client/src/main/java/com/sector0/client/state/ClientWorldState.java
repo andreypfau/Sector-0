@@ -1809,6 +1809,7 @@ public final class ClientWorldState {
 			case WeaponHitFeedback m -> weaponState.onWeaponHitFeedback(m, nowMs);
 			case PlayerStaminaSync m -> {
 				latestStaminaSync = m;
+				weaponState.onPlayerStaminaSync(m);
 			}
 			case PlayerBodyAnimSync m -> playerBodyAnims.put(m.entityId(), m);
 			case PlayerCombatFlinch m -> pushBounded(pendingCombatFlinches, m, MAX_PENDING_EVENTS);

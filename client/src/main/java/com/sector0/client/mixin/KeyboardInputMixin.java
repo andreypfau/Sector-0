@@ -158,5 +158,29 @@ public abstract class KeyboardInputMixin extends ClientInput {
 				}
 			}
 		}
+
+		// Block 3: Strictly diegetic leg stamina & jump-series landing slow (exempt in Creative/Spectator, ZERO HUD!)
+		boolean creativeOrSpec = mc != null && mc.player != null
+			&& (mc.player.isCreative() || mc.player.isSpectator());
+		if (!creativeOrSpec && !weaponState.isStaminaCreativeExempt()) {
+			boolean blockJump = !weaponState.canLocalPlayerJump();
+			boolean blockSprint = weaponState.isLegExhausted();
+			if (blockJump || blockSprint) {
+				Input base = this.keyPresses;
+				this.keyPresses = new Input(
+					base.forward(), base.backward(), base.left(), base.right(),
+					blockJump ? false : base.jump(),
+					base.shift(),
+					blockSprint ? false : base.sprint()
+				);
+				if (blockSprint && mc != null && mc.player != null && mc.player.isSprinting()) {
+					mc.player.setSprinting(false);
+				}
+			}
+			float stamSpeed = weaponState.effectiveStaminaMoveSpeedMult();
+			if (stamSpeed < 0.999f) {
+				this.moveVector = new Vec2(this.moveVector.x * stamSpeed, this.moveVector.y * stamSpeed);
+			}
+		}
 	}
 }

@@ -213,6 +213,14 @@ fn recoil_scales_with_stance_mount_and_medical_broken_arms() {
     }
     let fifth = burst.on_shot(ak, 1.0, 1.0, PlayerStance::Standing, false, &healthy, 0.0);
     assert!((fifth.pitch_kick_deg / first.pitch_kick_deg - (0.78 / 1.45)).abs() < 1e-4);
+
+    // Block 3 CoD MW punchy tuning: omega_n in 36..=42, zeta = 0.72, FOV punch in 0.80..=1.40 deg, shock roll <= 0.45 deg
+    assert!((36.0..=42.0).contains(&stand_solver.spring_omega_n));
+    assert!((stand_solver.spring_zeta - 0.72).abs() < 1e-4);
+    assert!((0.80..=1.40).contains(&stand_imp.fov_punch_deg));
+    let roll_imp = stand_solver.on_shot(ak, 1.0, 1.0, PlayerStance::Standing, false, &healthy, 1.0);
+    assert!(roll_imp.camera_shock_roll_deg > 0.15 && roll_imp.camera_shock_roll_deg <= 0.45);
+    assert!(roll_imp.spring_roll_kick_deg.abs() <= 1.6 + 1e-4);
 }
 
 #[test]

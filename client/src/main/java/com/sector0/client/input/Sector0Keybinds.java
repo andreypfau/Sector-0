@@ -2515,7 +2515,7 @@ public final class Sector0Keybinds {
 
 		// Tactical Combat Roll (CapsLock or QA fpe pulse) — works ARMED AND UNARMED, standing, crouching, or prone!
 		boolean rollPressed = (weaponRoll != null && weaponRoll.consumeClick()) || qa.fpe();
-		if (rollPressed && player.onGround() && !player.isInWater()) {
+		if (rollPressed && player.onGround() && !player.isInWater() && ws.canLocalRoll()) {
 			float moveFwd = (client.options.keyUp.isDown() ? 1.0f : 0.0f) - (client.options.keyDown.isDown() ? 1.0f : 0.0f);
 			float moveRight = (client.options.keyRight.isDown() ? 1.0f : 0.0f) - (client.options.keyLeft.isDown() ? 1.0f : 0.0f);
 			boolean isProneRoll = ws.getLocalStance() == PlayerStance.PRONE;
@@ -2533,6 +2533,7 @@ public final class Sector0Keybinds {
 			float worldDirX = fwdX * effFwd + rightX * effRight;
 			float worldDirZ = fwdZ * effFwd + rightZ * effRight;
 			if (ws.physics().tryStartCombatRoll(isProneRoll, moveRight, moveFwd, worldDirX, worldDirZ)) {
+				ws.onLocalRollConsumed();
 				ws.setAdsActive(false);
 				ws.setHoldBreathActive(false);
 				ws.triggerRollTuck();
@@ -2629,11 +2630,19 @@ public final class Sector0Keybinds {
 		boolean sprinting = !lmbNow && !rmbNow && !ws.isCustomizeMode()
 			&& (player.isSprinting() || (client.options.keySprint.isDown() && horizMps > 3.5));
 		boolean sprintStartedThisTick = sprinting && !ws.isSprintActive();
+		if (ws.isLegExhausted()) {
+			sprinting = false;
+			if (player.isSprinting()) {
+				player.setSprinting(false);
+			}
+		}
 		ws.setSprintActive(sprinting);
 		if (sprinting) {
 			ws.cancelInspectIfActive();
-			if (sprintStartedThisTick || (client.options.keySprint.isDown() && !ws.isTacSprinting() && horizMps > 4.8)) {
+			if (ws.canLocalTacSprint() && (sprintStartedThisTick || (client.options.keySprint.isDown() && !ws.isTacSprinting() && horizMps > 4.8))) {
 				ws.setTacSprinting(true);
+			} else if (!ws.canLocalTacSprint()) {
+				ws.setTacSprinting(false);
 			}
 			// Apply +10% CoD MW tactical sprint velocity burst on ground
 			if (ws.isTacSprinting() && player.onGround() && !ws.physics().isRolling() && horizMps > 3.2 && horizMps < 6.4) {
@@ -2750,7 +2759,8 @@ public final class Sector0Keybinds {
 			}
 		}
 		if ((weaponMeleeBash != null && weaponMeleeBash.consumeClick()) || qa.lrfPing()) {
-			if (ws.triggerMeleeBash(nowMs)) {
+			if (ws.canLocalMeleeBash() && ws.triggerMeleeBash(nowMs)) {
+				ws.onLocalMeleeBashConsumed();
 				Sector0Network.send(new PlayerMovementEvent(
 					buildCurrentMovementFlags(ws), Sector0Messages.MOVEMENT_EVENT_MELEE_BASH, (byte) 0, (byte) 0
 				));
@@ -2764,9 +2774,9 @@ public final class Sector0Keybinds {
 			&& "optic_acog_ta31".equals(ws.equippedAttachment(AttachSlotKind.OPTIC))) {
 			ws.toggleBackupIrons();
 		}
-		boolean canAds = !ws.isLocalCrawling() && !ws.isReloading();
+		boolean canAds = !ws.isLocalCrawling() && !ws.isReloading() && ws.canLocalAds();
 		ws.setAdsActive(rmbNow && canAds);
-		ws.setHoldBreathActive(holdBreathDown && ws.isAdsActive());
+		ws.setHoldBreathActive(holdBreathDown && ws.isAdsActive() && ws.canLocalHoldBreath());
 
 		// Cover mount detection over waist/chest block with clear sightline
 		boolean mounted = probeCoverMountInLevel(client, player, ws.getLocalStance(), ws.isAdsActive(), horizMps > 0.20, eyePos, lookVec);
@@ -3752,6 +3762,9 @@ public final class Sector0Keybinds {
 		}
 		if (ws.isAdsActive()) {
 			flags |= Sector0Messages.MOVEMENT_FLAG_ADS_HELD;
+		}
+		if (ws.isLocalMounted()) {
+			flags |= Sector0Messages.MOVEMENT_FLAG_MOUNTED;
 		}
 		return flags;
 	}

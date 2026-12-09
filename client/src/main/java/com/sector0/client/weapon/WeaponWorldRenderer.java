@@ -516,14 +516,22 @@ public final class WeaponWorldRenderer {
 		rotPitch += (phys.lagPitchDeg() * lagAdsAtten + breathY * 1.45f) * swayScale;
 		rotRoll += (phys.lagRollDeg() * lagAdsAtten + breathX * 0.78f * (1.0f - adsT * 0.50f)) * swayScale + idleMicroRoll;
 
-		// Layer 2 crisp shoulder-back recoil kick (clean straight-back punch +Z, controlled upward muzzle rise +X)
+		// Layer 2 crisp CoD MW shoulder-back recoil kick + mechanical bolt vibration + 5 physiological aim channels
 		float recoilPosScale = 1.0f - adsT * 0.28f;
 		float recoilPitchScale = 1.0f - adsT * 0.42f;
-		posZ += phys.springZM() * recoilPosScale;
+		posZ += (phys.springZM() + phys.boltVibeOffsetZM()) * recoilPosScale;
 		posY += phys.springYM() * (1.0f - adsT * 0.48f);
-		rotPitch += phys.springPitchDeg() * recoilPitchScale;
+		rotPitch += (phys.springPitchDeg() + phys.boltVibePitchDeg()) * recoilPitchScale;
 		rotYaw += phys.springYawDeg() * recoilPitchScale;
 		rotRoll += phys.springRollDeg() * (1.0f - adsT * 0.32f);
+
+		// 5-channel physiological hand/aim response (pain tremor/spasms, arm fracture cant/sag, exertion heave, flyby flinch, drugs)
+		float physMask = 1.0f - custT;
+		posX += phys.physioWeaponShiftXM() * physMask;
+		posY += phys.physioWeaponShiftYM() * physMask;
+		rotPitch += phys.physioWeaponPitchDeg() * physMask;
+		rotYaw += phys.physioWeaponYawDeg() * physMask;
+		rotRoll += phys.physioWeaponRollDeg() * physMask;
 
 		// Legacy procedural Sprint / TacSprint / Prone / Crawl / Roll offsets ONLY when WeaponAnimationGraph
 		// is NOT driving weapon_body (prevents double-stacking 89 deg tac-sprint pitch or 86 deg roll yaw!).
@@ -825,7 +833,9 @@ public final class WeaponWorldRenderer {
 
 		// Render 2-segment 1P player arms (upper_arm + forearm + sleeves + 2-bone IK) cleanly locked onto pistol grip, handguard & active mag/bolt!
 		if (!avatarState.isInvisible && skinTex != null) {
-			boolean hasVertGrip = "grip_rk1_vert".equals(attachments.get(AttachSlotKind.UNDERBARREL.index()));
+			String underbarrelId = attachments.get(AttachSlotKind.UNDERBARREL.index());
+			boolean hasVertGrip = "grip_rk1_vert".equals(underbarrelId);
+			boolean hasAngledGrip = "grip_afg2_angled".equals(underbarrelId);
 			boolean isM4 = WeaponAssetRegistry.ID_M4A1_BLOCK2.equals(rifleAssets.id());
 			FirstPersonArmTargets armTargets = computeFirstPersonArmTargets(
 				rifleAssets.geo(), rawBaseBones, mirrorScale, invU,
@@ -833,12 +843,13 @@ public final class WeaponWorldRenderer {
 				adsT, custT, graphDrivesAction, ws.actionAnim(), ws.animationGraph().lastActionProgress01(),
 				graphPose, baseMotions, reloadPose
 			);
+			float gripWristOffsetDeg = hasVertGrip ? 22.0f : (hasAngledGrip ? -12.0f : 0.0f);
 			FirstPersonArmRenderer.submitFirstPersonTwoSegmentArms(
 				poseStack, collector, avatarState, skinTex, packedLight,
 				armTargets.rightShoulderM(), armTargets.rightFistM(),
 				armTargets.leftShoulderM(), armTargets.leftFistM(),
 				adsT, hasVertGrip,
-				armTargets.rightTwistDeltaDeg(), armTargets.leftTwistDeltaDeg()
+				armTargets.rightTwistDeltaDeg(), armTargets.leftTwistDeltaDeg() + gripWristOffsetDeg
 			);
 		}
 

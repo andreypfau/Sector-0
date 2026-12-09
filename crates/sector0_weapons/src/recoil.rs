@@ -17,12 +17,12 @@ pub const MOUNTED_RECOIL_MULT: f32 = 0.38;
 /// Aim-sway multiplier when braced on cover.
 pub const MOUNTED_SWAY_MULT: f32 = 0.32;
 
-/// Natural frequency (`rad/s`) bounds for the 2nd-order weapon spring-damper (`28..34`).
-pub const SPRING_OMEGA_MIN: f32 = 28.0;
-pub const SPRING_OMEGA_MAX: f32 = 34.0;
+/// Natural frequency (`rad/s`) bounds for the crisp CoD MW 2nd-order weapon spring-damper (`36..42`).
+pub const SPRING_OMEGA_MIN: f32 = 36.0;
+pub const SPRING_OMEGA_MAX: f32 = 42.0;
 
-/// Damping ratio `ζ` for the 2nd-order weapon spring-damper.
-pub const SPRING_DAMPING_ZETA: f32 = 0.68;
+/// Damping ratio `ζ` for dry punchy CoD MW shoulder recoil settle (`0.72`).
+pub const SPRING_DAMPING_ZETA: f32 = 0.72;
 
 /// Passive barrel heat cooling rate (`1/s`) in dry air.
 pub const HEAT_COOL_RATE_PER_S: f32 = 0.045;
@@ -45,6 +45,8 @@ pub struct RecoilImpulse {
     pub spring_z_kick_m: f32,
     pub spring_pitch_kick_deg: f32,
     pub spring_roll_kick_deg: f32,
+    pub fov_punch_deg: f32,
+    pub camera_shock_roll_deg: f32,
 }
 
 /// 3-layer procedural recoil, spring-damper kick, breath sway, and barrel heat solver.
@@ -92,7 +94,7 @@ impl RecoilSolverState {
             spring_pitch_vel: 0.0,
             spring_roll_deg: 0.0,
             spring_roll_vel: 0.0,
-            spring_omega_n: 31.0,
+            spring_omega_n: 39.0,
             spring_zeta: SPRING_DAMPING_ZETA,
             breath_phase_s: 0.0,
             hold_breath_used_s: 0.0,
@@ -156,16 +158,18 @@ impl RecoilSolverState {
         self.spring_zeta = SPRING_DAMPING_ZETA;
 
         let spring_scale = (posture_mult * av * med_recoil * profile).clamp(0.25, 2.5);
-        let spring_z_kick_m = (0.038 * spring_scale).clamp(0.015, 0.048);
-        let spring_pitch_kick_deg = (4.2 * spring_scale).clamp(1.6, 5.5);
-        let spring_roll_kick_deg = (r * 1.4 * spring_scale).clamp(-1.4, 1.4);
+        let spring_z_kick_m = (0.044 * spring_scale).clamp(0.018, 0.056);
+        let spring_pitch_kick_deg = (4.4 * spring_scale).clamp(1.6, 5.8);
+        let spring_roll_kick_deg = (r * 1.6 * spring_scale).clamp(-1.6, 1.6);
+        let fov_punch_deg = (0.85 + 0.55 * (spring_scale - 0.5).clamp(0.0, 1.0)).clamp(0.80, 1.40);
+        let camera_shock_roll_deg = (r * 0.45 * spring_scale.clamp(0.5, 1.2)).clamp(-0.45, 0.45);
 
-        self.spring_z_m = (self.spring_z_m + spring_z_kick_m).min(0.08);
-        self.spring_z_vel += spring_z_kick_m * 10.0;
+        self.spring_z_m = (self.spring_z_m + spring_z_kick_m).min(0.085);
+        self.spring_z_vel += spring_z_kick_m * 14.0;
         self.spring_pitch_deg = (self.spring_pitch_deg + spring_pitch_kick_deg).min(15.0);
-        self.spring_pitch_vel += spring_pitch_kick_deg * 8.0;
+        self.spring_pitch_vel += spring_pitch_kick_deg * 10.5;
         self.spring_roll_deg = (self.spring_roll_deg + spring_roll_kick_deg).clamp(-6.0, 6.0);
-        self.spring_roll_vel += spring_roll_kick_deg * 8.0;
+        self.spring_roll_vel += spring_roll_kick_deg * 10.0;
 
         let heat_add = sanitize_clamped(weapon.heat_per_shot, 0.0, 0.25, 0.0115);
         self.heat_01 = (self.heat_01 + heat_add).clamp(0.0, 1.0);
@@ -176,6 +180,8 @@ impl RecoilSolverState {
             spring_z_kick_m,
             spring_pitch_kick_deg,
             spring_roll_kick_deg,
+            fov_punch_deg,
+            camera_shock_roll_deg,
         }
     }
 

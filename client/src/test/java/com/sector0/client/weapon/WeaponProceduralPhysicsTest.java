@@ -498,4 +498,204 @@ class WeaponProceduralPhysicsTest {
 		assertFalse(ws.pollLandingTransition(false, -8.5f));
 		assertTrue(ws.pollLandingTransition(true, 0.0f));
 	}
+
+	@Test
+	void block3CodRecoilSpringBoltVibeFovPunchAndShockRoll() {
+		assertEquals(36.0f, WeaponProceduralPhysics.SPRING_OMEGA_MIN, 1e-4f);
+		assertEquals(42.0f, WeaponProceduralPhysics.SPRING_OMEGA_MAX, 1e-4f);
+		assertEquals(0.72f, WeaponProceduralPhysics.SPRING_DAMPING_ZETA, 1e-4f);
+
+		WeaponDef ak12 = WeaponSpecLoader.loadDefaultCatalog().weapon("ak12_2023").orElseThrow();
+		WeaponProceduralPhysics phys = new WeaponProceduralPhysics();
+		RecoilImpulse imp = phys.onShot(ak12, 1.0f, 1.0f, PlayerStance.STANDING, false, 1.0f, 0.85f);
+
+		assertTrue(imp.fovPunchDeg() >= 0.80f && imp.fovPunchDeg() <= 1.40f,
+			"FOV punch must stay within [0.80, 1.40] deg, got " + imp.fovPunchDeg());
+		assertTrue(Math.abs(imp.cameraShockRollDeg()) > 0.10f && Math.abs(imp.cameraShockRollDeg()) <= 0.45f,
+			"Camera shock roll must be crisp and bounded within +/-0.45 deg, got " + imp.cameraShockRollDeg());
+
+		// Advance 0.005s -> high-frequency bolt vibe is active; advance to 0.03s -> FOV punch peaks
+		phys.step(0.005f, false, false, PlayerStance.STANDING, false, 0.0f, false, false);
+		assertTrue(Math.abs(phys.boltVibeOffsetZM()) > 1e-4f || Math.abs(phys.boltVibePitchDeg()) > 0.02f,
+			"bolt cycling micro-vibration must be active right after shot");
+		phys.step(0.025f, false, false, PlayerStance.STANDING, false, 0.0f, false, false);
+		float fovPeak = phys.fovPunchDeg();
+		assertTrue(fovPeak >= imp.fovPunchDeg() * 0.85f,
+			"FOV punch should peak near 0.03 s, got " + fovPeak + " vs " + imp.fovPunchDeg());
+
+		// Advance 0.18s -> FOV punch, bolt vibe, and shock roll settle cleanly back to ~0
+		for (int i = 0; i < 18; i++) {
+			phys.step(0.01f, false, false, PlayerStance.STANDING, false, 0.0f, false, false);
+		}
+		assertEquals(0.0f, phys.fovPunchDeg(), 0.02f);
+		assertEquals(0.0f, phys.boltVibeOffsetZM(), 1e-4f);
+		assertTrue(Math.abs(phys.cameraShockRollDeg()) < 0.05f);
+	}
+
+	@Test
+	void block3FivePhysiologicalAimChannelsAndMountedProneCompensation() {
+		WeaponProceduralPhysics phys = new WeaponProceduralPhysics();
+
+		// Channel 1: High pain produces irregular 5-8 Hz tremor and slows ADS; adrenaline suppresses ~85% and boosts ADS +15%
+		var painOnly = new WeaponProceduralPhysics.PhysioAimInput(
+			0.88f, 1.0f, 1.0f, false, false, 1.0f, 1.0f, false, false, 1.0f,
+			0.0f, 0.0f, 0.0f, false, false, 1.0f
+		);
+		float maxPainYaw = 0.0f;
+		for (int i = 0; i < 20; i++) {
+			phys.stepPhysioAim(0.015f, painOnly);
+			maxPainYaw = Math.max(maxPainYaw, Math.abs(phys.physioWeaponYawDeg()));
+		}
+		assertTrue(maxPainYaw > 0.15f, "high pain must induce noticeable tremor, got " + maxPainYaw);
+		assertTrue(phys.physioAdsSpeedMult() < 0.85f, "high pain must slow ADS speed");
+
+		// Adrenaline: suppresses ~85% of pain tremor, boosts ADS, and drives 120-145 BPM cardiac pulse
+		var adrenOnPain = new WeaponProceduralPhysics.PhysioAimInput(
+			0.88f, 1.0f, 1.0f, false, false, 1.0f, 1.0f, false, false, 1.0f,
+			0.0f, 1.0f, 0.0f, false, false, 1.0f
+		);
+		float maxAdrenYaw = 0.0f;
+		float maxCardiacPitch = 0.0f;
+		for (int i = 0; i < 35; i++) {
+			phys.stepPhysioAim(0.015f, adrenOnPain);
+			maxAdrenYaw = Math.max(maxAdrenYaw, Math.abs(phys.physioWeaponYawDeg()));
+			maxCardiacPitch = Math.max(maxCardiacPitch, phys.physioCardiacPitchDeg());
+		}
+		assertTrue(maxAdrenYaw < maxPainYaw * 0.35f, "adrenaline must strongly suppress pain tremor");
+		assertTrue(maxCardiacPitch > 0.10f, "adrenaline must drive rhythmic cardiac pulse on aim");
+
+		// Morphine: suppresses 100% of pain tremor while adding +25% mouse lag viscosity
+		var morphOnPain = new WeaponProceduralPhysics.PhysioAimInput(
+			0.88f, 1.0f, 1.0f, false, false, 1.0f, 1.0f, false, false, 1.0f,
+			0.0f, 0.0f, 1.0f, false, false, 1.0f
+		);
+		phys.stepPhysioAim(0.05f, morphOnPain);
+		assertEquals(1.25f, phys.physioMouseLagMult(), 0.02f);
+
+		// Channel 2: Fractured left arm -> persistent cant [-5.5..-2.5 deg], sag, 1.6-2.4x turn lag, reduced hold-breath,
+		// AND 65% compensation when mounted or prone
+		WeaponProceduralPhysics armPhys = new WeaponProceduralPhysics();
+		var leftFracStand = new WeaponProceduralPhysics.PhysioAimInput(
+			0.0f, 0.35f, 1.0f, true, false, 1.0f, 1.0f, false, false, 1.0f,
+			0.0f, 0.0f, 0.0f, false, false, 1.0f
+		);
+		armPhys.stepPhysioAim(0.05f, leftFracStand);
+		float standCant = armPhys.physioWeaponRollDeg();
+		assertTrue(standCant <= -2.5f && standCant >= -5.6f, "left fracture must cant weapon left, got " + standCant);
+		assertTrue(armPhys.physioWeaponShiftYM() < -0.010f, "fractured arm must sag weapon");
+		assertTrue(armPhys.physioMouseLagMult() >= 1.6f && armPhys.physioMouseLagMult() <= 2.45f,
+			"fractured arm must increase turn lag 1.6-2.4x, got " + armPhys.physioMouseLagMult());
+		assertTrue(armPhys.physioHoldBreathCapMult() <= 0.50f, "fractured arm must cut hold-breath duration");
+
+		var leftFracMounted = new WeaponProceduralPhysics.PhysioAimInput(
+			0.0f, 0.35f, 1.0f, true, false, 1.0f, 1.0f, false, false, 1.0f,
+			0.0f, 0.0f, 0.0f, true, false, 1.0f
+		);
+		armPhys.stepPhysioAim(0.05f, leftFracMounted);
+		assertEquals(standCant * 0.35f, armPhys.physioWeaponRollDeg(), 0.08f, "mounting must compensate 65% of arm cant");
+
+		var leftFracProne = new WeaponProceduralPhysics.PhysioAimInput(
+			0.0f, 0.35f, 1.0f, true, false, 1.0f, 1.0f, false, false, 1.0f,
+			0.0f, 0.0f, 0.0f, false, true, 1.0f
+		);
+		armPhys.stepPhysioAim(0.05f, leftFracProne);
+		assertEquals(standCant * 0.35f, armPhys.physioWeaponRollDeg(), 0.08f, "prone must compensate 65% of arm cant");
+
+		// Channel 3: Exertion / low stamina heave & arm-fatigue droop
+		WeaponProceduralPhysics exertPhys = new WeaponProceduralPhysics();
+		var exhausted = new WeaponProceduralPhysics.PhysioAimInput(
+			0.0f, 1.0f, 1.0f, false, false, 0.10f, 0.12f, true, true, 1.0f,
+			0.0f, 0.0f, 0.0f, false, false, 1.0f
+		);
+		float minShiftY = 0.0f;
+		float maxPitchAbs = 0.0f;
+		for (int i = 0; i < 40; i++) {
+			exertPhys.stepPhysioAim(0.05f, exhausted);
+			minShiftY = Math.min(minShiftY, exertPhys.physioWeaponShiftYM());
+			maxPitchAbs = Math.max(maxPitchAbs, Math.abs(exertPhys.physioWeaponPitchDeg()));
+		}
+		assertTrue(minShiftY < -0.008f, "low stamina must produce weapon droop/heave, got " + minShiftY);
+		assertTrue(maxPitchAbs > 0.50f, "low stamina must produce vertical breathing heave, got " + maxPitchAbs);
+
+		// Channel 4: Directional flyby flinch (1.2..2.8 deg) decays cleanly over ~0.28 s + concussion vestibular roll
+		WeaponProceduralPhysics flinchPhys = new WeaponProceduralPhysics();
+		flinchPhys.triggerFlybyFlinch(1.0f, 0.75f);
+		flinchPhys.stepPhysioAim(0.01f, WeaponProceduralPhysics.PhysioAimInput.HEALTHY);
+		float peakFlinch = flinchPhys.physioWeaponYawDeg();
+		assertTrue(peakFlinch >= 1.2f && peakFlinch <= 3.0f, "flyby flinch should kick 1.2..2.8 deg, got " + peakFlinch);
+		for (int i = 0; i < 30; i++) {
+			flinchPhys.stepPhysioAim(0.01f, WeaponProceduralPhysics.PhysioAimInput.HEALTHY);
+		}
+		assertTrue(Math.abs(flinchPhys.physioWeaponYawDeg()) < peakFlinch * 0.15f,
+			"flyby flinch must decay smoothly over ~0.28 s");
+
+		var concussed = new WeaponProceduralPhysics.PhysioAimInput(
+			0.0f, 1.0f, 1.0f, false, false, 1.0f, 1.0f, false, false, 1.0f,
+			0.85f, 0.0f, 0.0f, false, false, 0.0f
+		);
+		float maxCamRoll = 0.0f;
+		for (int i = 0; i < 30; i++) {
+			flinchPhys.stepPhysioAim(0.05f, concussed);
+			maxCamRoll = Math.max(maxCamRoll, Math.abs(flinchPhys.physioCameraRollDeg()));
+		}
+		assertTrue(maxCamRoll > 1.2f, "concussion must drive slow vestibular camera roll, got " + maxCamRoll);
+	}
+
+	@Test
+	void block3DiegeticDualStaminaPredictionJumpDegradationAndCreativeBypass() {
+		WeaponClientState ws = new WeaponClientState();
+		ws.updatePhysioAndStaminaContext(false, 60.0f, 0.0f, 1.0f, 1.0f, false, false, 1.0f, 1.0f, false, 0.0f, 0.0f, 0.0f, true);
+
+		// Jump 1 -> 1.00x height, Jump 2 (airborne 0.25s) -> 0.86x, Jump 3 (airborne 0.40s) -> 0.72x, Jump 4 -> blocked!
+		var j1 = ws.consumeLocalJump(false);
+		assertTrue(j1.allowed());
+		assertEquals(1.00f, j1.heightMult(), 1e-3f);
+		assertEquals(1.00f, j1.horizMult(), 1e-3f);
+		assertEquals(0, j1.effortTier());
+		assertTrue(ws.effectiveStaminaMoveSpeedMult() < 0.95f, "landing slow should briefly reduce movement speed");
+
+		// Simulate airborne jump arc (no ground regen while in the air)
+		ws.updatePhysioAndStaminaContext(false, 60.0f, 0.0f, 1.0f, 1.0f, false, false, 1.0f, 1.0f, false, 0.0f, 0.0f, 0.0f, false);
+		for (int i = 0; i < 5; i++) {
+			ws.stepVisualTimers(0.05f, 1.0f, 1.0f, 2.0f, false, false);
+		}
+		var j2 = ws.consumeLocalJump(false);
+		assertTrue(j2.allowed());
+		assertEquals(0.86f, j2.heightMult(), 1e-3f);
+		assertEquals(1, j2.effortTier());
+
+		for (int i = 0; i < 8; i++) {
+			ws.stepVisualTimers(0.05f, 1.0f, 1.0f, 2.0f, false, false);
+		}
+		var j3 = ws.consumeLocalJump(false);
+		assertTrue(j3.allowed());
+		assertEquals(0.72f, j3.heightMult(), 1e-3f);
+		assertEquals(2, j3.effortTier());
+
+		for (int i = 0; i < 14; i++) {
+			ws.stepVisualTimers(0.05f, 1.0f, 1.0f, 2.0f, false, false);
+		}
+		var j4 = ws.consumeLocalJump(false);
+		assertFalse(j4.allowed(), "exhausted player in Survival must be blocked from bunny-hopping");
+		assertTrue(ws.isLegExhausted(), "3 rapid consecutive jumps must trigger diegetic leg exhaustion");
+
+		// Server 0x38 sync reconciles encumbrance (45.00 kg = 4500 centi-kg blocks tac-sprint and slows walk)
+		ws.onPlayerStaminaSync(new com.sector0.client.protocol.Sector0Messages.PlayerStaminaSync(
+			255, 255, 0, 0, 0, 0, 0, 255, 4500
+		));
+		assertFalse(ws.canLocalTacSprint(), "heavy encumbrance > 42 kg must disable tactical sprint");
+		assertEquals(0.76f, ws.effectiveStaminaMoveSpeedMult(), 1e-3f);
+
+		// Creative/Spectator bypasses stamina completely
+		ws.updatePhysioAndStaminaContext(true, 60.0f, 0.0f, 1.0f, 1.0f, false, false, 1.0f, 1.0f, false, 0.0f, 0.0f, 0.0f, true);
+		assertTrue(ws.isStaminaCreativeExempt());
+		assertTrue(ws.canLocalTacSprint());
+		assertTrue(ws.canLocalPlayerJump());
+		for (int i = 0; i < 6; i++) {
+			var jc = ws.consumeLocalJump(true);
+			assertTrue(jc.allowed());
+			assertEquals(1.0f, jc.heightMult(), 1e-4f);
+		}
+		assertEquals(1.0f, ws.effectiveStaminaMoveSpeedMult(), 1e-4f);
+	}
 }

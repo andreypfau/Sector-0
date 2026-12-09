@@ -801,6 +801,7 @@ public final class Sector0Messages {
 	public static final int MOVEMENT_FLAG_TAC_SPRINTING = 1 << 1;
 	public static final int MOVEMENT_FLAG_HOLD_BREATH = 1 << 2;
 	public static final int MOVEMENT_FLAG_ADS_HELD = 1 << 3;
+	public static final int MOVEMENT_FLAG_MOUNTED = 1 << 4;
 
 	public static final int MOVEMENT_EVENT_STATE_UPDATE = 0;
 	public static final int MOVEMENT_EVENT_JUMP = 1;

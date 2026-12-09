@@ -692,15 +692,64 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		}
 		WeaponClientState ws = WORLD_STATE.weaponState();
 		float adsTimeMult = 1.0f;
+		float weaponErgo = 60.0f;
 		if (ws.isHoldingFirearm()) {
 			EffectiveWeaponStats stats = WEAPON_ASSET_REGISTRY.catalog().effectiveStats(
 				ws.heldWeaponId(), ws.equippedAttachments(), ws.tacticalMode()
 			);
 			adsTimeMult = stats.adsTimeMult();
+			weaponErgo = stats.ergo();
 		}
-		float medAdsMult = WORLD_STATE.localDetailedMedical()
-			.map(d -> d.weaponMods().adsSpeedMult())
-			.orElse(1.0f);
+		var detMedOpt = WORLD_STATE.localDetailedMedical();
+		float medAdsMult = detMedOpt.map(d -> d.weaponMods().adsSpeedMult()).orElse(1.0f);
+		float effectivePain01 = detMedOpt.map(d -> d.effectivePain01()).orElse(0.0f);
+		float hydration01 = detMedOpt.map(d -> Math.clamp(d.hydration() / 100.0f, 0.0f, 1.0f)).orElse(1.0f);
+		float energy01 = detMedOpt.map(d -> Math.clamp(d.energy() / 100.0f, 0.0f, 1.0f)).orElse(1.0f);
+		float leftArmHp = 1.0f;
+		float rightArmHp = 1.0f;
+		boolean leftArmFrac = false;
+		boolean rightArmFrac = false;
+		boolean anyBleeding = false;
+		if (detMedOpt.isPresent()) {
+			var zones = detMedOpt.get().zones();
+			anyBleeding = MedicalClientState.anyBleeding(zones);
+			for (var z : zones) {
+				if (z.zone() == com.sector0.client.protocol.Sector0Messages.BodyZone.LEFT_ARM) {
+					leftArmHp = z.baseMaxHp() > 0.0f ? Math.clamp(z.hp() / z.baseMaxHp(), 0.0f, 1.0f) : 0.0f;
+					for (var w : z.wounds()) {
+						if (w.kind() == MedicalClientState.WOUND_FRACTURE) {
+							leftArmFrac = true;
+							break;
+						}
+					}
+				} else if (z.zone() == com.sector0.client.protocol.Sector0Messages.BodyZone.RIGHT_ARM) {
+					rightArmHp = z.baseMaxHp() > 0.0f ? Math.clamp(z.hp() / z.baseMaxHp(), 0.0f, 1.0f) : 0.0f;
+					for (var w : z.wounds()) {
+						if (w.kind() == MedicalClientState.WOUND_FRACTURE) {
+							rightArmFrac = true;
+							break;
+						}
+					}
+				}
+			}
+		}
+		boolean creativeOrSpec = client.player.isCreative() || client.player.isSpectator();
+		ws.updatePhysioAndStaminaContext(
+			creativeOrSpec,
+			weaponErgo,
+			effectivePain01,
+			leftArmHp,
+			rightArmHp,
+			leftArmFrac,
+			rightArmFrac,
+			hydration01,
+			energy01,
+			anyBleeding,
+			ConcussionController.shared().intensity(),
+			com.sector0.client.render.MedicalShaderBridge.adrenalineIntensity01(),
+			com.sector0.client.render.MedicalShaderBridge.morphineIntensity01(),
+			client.player.onGround()
+		);
 		Vec3 dm = client.player.getDeltaMovement();
 		float horizSpeedMps = (float) Math.hypot(dm.x, dm.z) * 20.0f;
 		boolean inRain = client.level != null && client.level.isRainingAt(client.player.blockPosition());
@@ -741,8 +790,19 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			}
 		}
 
-		// Surface-aware prone crawl foley & grounded landing gear thud — works BOTH armed AND unarmed!
+		// Surface-aware prone crawl foley, diegetic jump-effort exhale & grounded landing gear thud — works BOTH armed AND unarmed!
 		if (WORLD_STATE.localSeat().isEmpty() && !UavCameraState.shared().isActive()) {
+			int jumpEffortTier = ws.consumePendingJumpEffortTier();
+			if (jumpEffortTier >= 1) {
+				AUDIO_ENGINE.playWeaponFoley(
+					client,
+					net.minecraft.sounds.SoundEvent.createVariableRangeEvent(
+						net.minecraft.resources.Identifier.fromNamespaceAndPath("sector0", "med.voice.limp_step_grunt")
+					),
+					jumpEffortTier >= 2 ? 0.55f : 0.34f,
+					jumpEffortTier >= 2 ? 0.94f : 1.06f
+				);
+			}
 			float landImp = ws.physics().consumeLandingSoundImpact01();
 			if (landImp > 0.12f) {
 				AUDIO_ENGINE.playWeaponFoley(

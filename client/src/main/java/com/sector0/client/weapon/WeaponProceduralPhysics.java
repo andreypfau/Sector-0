@@ -24,10 +24,13 @@ public final class WeaponProceduralPhysics {
 	public static final float MOUNTED_RECOIL_MULT = 0.38f;
 	public static final float MOUNTED_SWAY_MULT = 0.32f;
 
-	public static final float SPRING_OMEGA_MIN = 22.0f;
-	public static final float SPRING_OMEGA_DEFAULT = 25.0f;
-	public static final float SPRING_OMEGA_MAX = 29.0f;
-	public static final float SPRING_DAMPING_ZETA = 1.05f;
+	public static final float SPRING_OMEGA_MIN = 36.0f;
+	public static final float SPRING_OMEGA_DEFAULT = 39.0f;
+	public static final float SPRING_OMEGA_MAX = 42.0f;
+	public static final float SPRING_DAMPING_ZETA = 0.72f;
+	public static final float FOV_PUNCH_RISE_S = 0.03f;
+	public static final float FOV_PUNCH_DECAY_S = 0.11f;
+	public static final float FLYBY_FLINCH_DECAY_TAU_S = 0.11f;
 
 	public static final float HOLD_BREATH_MAX_S = 5.5f;
 	public static final float HOLD_BREATH_EXHAUST_S = 4.0f;
@@ -87,8 +90,49 @@ public final class WeaponProceduralPhysics {
 		float yawKickDeg,
 		float springZKickM,
 		float springPitchKickDeg,
-		float springRollKickDeg
+		float springRollKickDeg,
+		float fovPunchDeg,
+		float cameraShockRollDeg
 	) {
+		public RecoilImpulse(
+			float pitchKickDeg,
+			float yawKickDeg,
+			float springZKickM,
+			float springPitchKickDeg,
+			float springRollKickDeg
+		) {
+			this(pitchKickDeg, yawKickDeg, springZKickM, springPitchKickDeg, springRollKickDeg, 0.0f, 0.0f);
+		}
+	}
+
+	/**
+	 * 5-channel physiological state feeding Block 3 weapon &amp; camera aim dynamics:
+	 * pain tremor/spasms, arm injury cant/sag/lag, exertion/low stamina heave, concussion/flyby flinch,
+	 * and adrenaline cardiac pulse / morphine viscosity.
+	 */
+	public record PhysioAimInput(
+		float effectivePain01,
+		float leftArmHpRatio,
+		float rightArmHpRatio,
+		boolean leftArmFractured,
+		boolean rightArmFractured,
+		float legStamina01,
+		float armStamina01,
+		boolean legExhausted,
+		boolean armExhausted,
+		float energy01,
+		float concussion01,
+		float adrenaline01,
+		float morphine01,
+		boolean mounted,
+		boolean prone,
+		float adsT
+	) {
+		public static final PhysioAimInput HEALTHY = new PhysioAimInput(
+			0.0f, 1.0f, 1.0f, false, false,
+			1.0f, 1.0f, false, false, 1.0f,
+			0.0f, 0.0f, 0.0f, false, false, 0.0f
+		);
 	}
 
 	// Layer 1: Camera kick (smooth rise) + pause-gated 55% recovery
@@ -116,6 +160,36 @@ public final class WeaponProceduralPhysics {
 	private float springRollVel;
 	private float springOmegaN = SPRING_OMEGA_DEFAULT;
 	private float springZeta = SPRING_DAMPING_ZETA;
+
+	// CoD MW punchy mechanical bolt vibration, FOV punch (+0.8..1.4 deg) & camera shock roll (±0.45 deg)
+	private float boltVibePhaseS;
+	private float boltVibeAmp;
+	private float fovPunchDeg;
+	private float fovPunchPeakDeg;
+	private float fovPunchElapsedS = 1.0f;
+	private float cameraShockRollDeg;
+	private float cameraShockRollVel;
+
+	// Block 3: 5 independent physiological aim & hand channels
+	private float physioClockS;
+	private float painSpasmTimerS = 3.2f;
+	private float painSpasmPitchDeg;
+	private float painSpasmYawDeg;
+	private float painSpasmRollDeg;
+	private float flybyFlinchPitchDeg;
+	private float flybyFlinchYawDeg;
+	private float flybyFlinchRollDeg;
+	private float physioWeaponPitchDeg;
+	private float physioWeaponYawDeg;
+	private float physioWeaponRollDeg;
+	private float physioWeaponShiftXM;
+	private float physioWeaponShiftYM;
+	private float physioCameraRollDeg;
+	private float physioCardiacPitchDeg;
+	private float physioMouseLagMult = 1.0f;
+	private float physioAdsSpeedMult = 1.0f;
+	private float physioHoldBreathCapMult = 1.0f;
+	private float physioBreathHeavePhaseS;
 
 	// Layer 3: Spring-damped weight lag, Lissajous breath sway & full on-foot movement kinematics
 	private float lagYawDeg;
@@ -207,6 +281,32 @@ public final class WeaponProceduralPhysics {
 		springRollVel = 0.0f;
 		springOmegaN = SPRING_OMEGA_DEFAULT;
 		springZeta = SPRING_DAMPING_ZETA;
+		boltVibePhaseS = 0.0f;
+		boltVibeAmp = 0.0f;
+		fovPunchDeg = 0.0f;
+		fovPunchPeakDeg = 0.0f;
+		fovPunchElapsedS = 1.0f;
+		cameraShockRollDeg = 0.0f;
+		cameraShockRollVel = 0.0f;
+		physioClockS = 0.0f;
+		painSpasmTimerS = 3.2f;
+		painSpasmPitchDeg = 0.0f;
+		painSpasmYawDeg = 0.0f;
+		painSpasmRollDeg = 0.0f;
+		flybyFlinchPitchDeg = 0.0f;
+		flybyFlinchYawDeg = 0.0f;
+		flybyFlinchRollDeg = 0.0f;
+		physioWeaponPitchDeg = 0.0f;
+		physioWeaponYawDeg = 0.0f;
+		physioWeaponRollDeg = 0.0f;
+		physioWeaponShiftXM = 0.0f;
+		physioWeaponShiftYM = 0.0f;
+		physioCameraRollDeg = 0.0f;
+		physioCardiacPitchDeg = 0.0f;
+		physioMouseLagMult = 1.0f;
+		physioAdsSpeedMult = 1.0f;
+		physioHoldBreathCapMult = 1.0f;
+		physioBreathHeavePhaseS = 0.0f;
 		lagYawDeg = 0.0f;
 		lagYawVel = 0.0f;
 		lagPitchDeg = 0.0f;
@@ -324,28 +424,202 @@ public final class WeaponProceduralPhysics {
 		springZeta = SPRING_DAMPING_ZETA;
 
 		float springScale = Math.clamp(postureMult * av * medR * profile, 0.25f, 2.2f);
-		float springZKickM = Math.clamp(0.046f * springScale, 0.020f, 0.062f);
-		float springYKickM = Math.clamp(0.0042f * springScale, 0.0015f, 0.0075f);
-		float springPitchKickDeg = Math.clamp(2.95f * springScale, 1.2f, 4.4f);
-		float springYawKickDeg = Math.clamp((yawBias * 0.6f + r * 0.90f) * springScale, -1.20f, 1.20f);
-		float springRollKickDeg = Math.clamp(r * 1.75f * springScale, -2.2f, 2.2f);
+		float springZKickM = Math.clamp(0.044f * springScale, 0.018f, 0.056f);
+		float springYKickM = Math.clamp(0.0046f * springScale, 0.0018f, 0.0080f);
+		float springPitchKickDeg = Math.clamp(3.35f * springScale, 1.4f, 4.9f);
+		float springYawKickDeg = Math.clamp((yawBias * 0.6f + r * 0.90f) * springScale, -1.25f, 1.25f);
+		float springRollKickDeg = Math.clamp(r * 1.60f * springScale, -1.6f, 1.6f);
+		float fovPunch = Math.clamp(0.85f + 0.55f * Math.clamp(springScale - 0.5f, 0.0f, 1.0f), 0.80f, 1.40f);
+		float shockRoll = Math.clamp(r * 0.45f * Math.clamp(springScale, 0.5f, 1.2f), -0.45f, 0.45f);
 
 		springZM = Math.min(0.088f, springZM + springZKickM);
-		springZVel += springZKickM * 4.8f;
-		springYM = Math.min(0.012f, springYM + springYKickM);
-		springYVel += springYKickM * 2.5f;
-		springPitchDeg = Math.min(9.5f, springPitchDeg + springPitchKickDeg);
-		springPitchVel += springPitchKickDeg * 3.2f;
-		springYawDeg = Math.clamp(springYawDeg + springYawKickDeg, -3.8f, 3.8f);
-		springYawVel += springYawKickDeg * 4.0f;
-		springRollDeg = Math.clamp(springRollDeg + springRollKickDeg, -5.5f, 5.5f);
-		springRollVel += springRollKickDeg * 4.0f;
+		springZVel += springZKickM * 12.5f;
+		springYM = Math.min(0.013f, springYM + springYKickM);
+		springYVel += springYKickM * 6.5f;
+		springPitchDeg = Math.min(10.5f, springPitchDeg + springPitchKickDeg);
+		springPitchVel += springPitchKickDeg * 9.5f;
+		springYawDeg = Math.clamp(springYawDeg + springYawKickDeg, -4.0f, 4.0f);
+		springYawVel += springYawKickDeg * 8.0f;
+		springRollDeg = Math.clamp(springRollDeg + springRollKickDeg, -5.0f, 5.0f);
+		springRollVel += springRollKickDeg * 9.0f;
+
+		// Crisp high-frequency bolt cycling impulse, CoD FOV punch (0.03s hit -> 0.11s return) & shock roll
+		boltVibeAmp = 1.0f;
+		boltVibePhaseS = 0.0f;
+		fovPunchPeakDeg = Math.max(fovPunch, fovPunchDeg);
+		fovPunchElapsedS = 0.0f;
+		cameraShockRollDeg = Math.clamp(cameraShockRollDeg + shockRoll, -0.75f, 0.75f);
+		cameraShockRollVel = Math.clamp(cameraShockRollVel + shockRoll * 16.0f, -24.0f, 24.0f);
 
 		float rawHeat = weapon != null ? sanitizeClamped(weapon.heatPerShot(), 0.0f, 0.25f, 0.0115f) : 0.0115f;
 		float heatAdd = Math.max(rawHeat, SHOT_HEAT_BASE);
 		heat01 = Math.clamp(heat01 + heatAdd, 0.0f, 1.0f);
 
-		return new RecoilImpulse(pitchKickDeg, yawKickDeg, springZKickM, springPitchKickDeg, springRollKickDeg);
+		return new RecoilImpulse(
+			pitchKickDeg, yawKickDeg, springZKickM, springPitchKickDeg, springRollKickDeg, fovPunch, shockRoll
+		);
+	}
+
+	/**
+	 * Applies a directional reflexive flinch impulse on the weapon (1.2..2.8 deg, decaying over ~0.28 s)
+	 * when a supersonic round snaps close past the head or concussion strikes.
+	 */
+	public void triggerFlybyFlinch(float awaySideSign, float strength01) {
+		float s = sanitizeClamped(strength01, 0.0f, 1.0f, 0.0f);
+		if (s <= 1e-4f) {
+			return;
+		}
+		float sign = awaySideSign < 0.0f ? -1.0f : 1.0f;
+		float magDeg = 1.2f + 1.6f * s;
+		flybyFlinchYawDeg = Math.clamp(flybyFlinchYawDeg + sign * magDeg, -3.4f, 3.4f);
+		flybyFlinchRollDeg = Math.clamp(flybyFlinchRollDeg + sign * magDeg * 0.85f, -3.2f, 3.2f);
+		flybyFlinchPitchDeg = Math.clamp(flybyFlinchPitchDeg - magDeg * 0.45f, -2.0f, 2.0f);
+	}
+
+	/**
+	 * Evaluates the 5 independent Block 3 physiological aim/hand channels (Spec §5.2):
+	 * <ol>
+	 *   <li>Pain tremor (5–8 Hz irregular harmonics) + sporadic spasms (0.4..1.2 deg every 2.5..5.5 s) + ADS slowdown;</li>
+	 *   <li>Arm injury/fracture cant (-2.5..-5.5 deg) &amp; sag, 1.6–2.4x turn lag, 50–80% shorter hold-breath (65% compensated by mount/prone);</li>
+	 *   <li>Exertion/low stamina vertical breathing heave &amp; arm-fatigue ADS shake;</li>
+	 *   <li>Concussion vestibular roll + directional bullet-flyby flinch decay;</li>
+	 *   <li>Pharmacology: Adrenaline (-85% pain tremor, +15% ADS speed, 120–145 BPM cardiac pulse) &amp; Morphine (-100% pain tremor, +25% turn lag).</li>
+	 * </ol>
+	 */
+	public void stepPhysioAim(float dtS, PhysioAimInput in) {
+		if (!Float.isFinite(dtS) || dtS <= 0.0f) {
+			return;
+		}
+		PhysioAimInput p = in == null ? PhysioAimInput.HEALTHY : in;
+		physioClockS = (physioClockS + dtS) % 10000.0f;
+
+		float adren = sanitizeClamped(p.adrenaline01(), 0.0f, 1.0f, 0.0f);
+		float morph = sanitizeClamped(p.morphine01(), 0.0f, 1.0f, 0.0f);
+		float ads = sanitizeClamped(p.adsT(), 0.0f, 1.0f, 0.0f);
+		float braceComp = (p.mounted() || p.prone()) ? 0.35f : 1.0f; // 65% compensation on cover mount or prone
+
+		// Channel 1: Pain tremor (5-8 Hz incommensurate harmonics) + sporadic sharp spasms
+		float rawPain = sanitizeClamped(p.effectivePain01(), 0.0f, 1.0f, 0.0f);
+		float painDrugMask = (1.0f - 0.85f * adren) * (1.0f - morph);
+		float activePain = rawPain > 0.12f ? ((rawPain - 0.12f) / 0.88f) * painDrugMask : 0.0f;
+		float tremorPitch = 0.0f;
+		float tremorYaw = 0.0f;
+		float tremorRoll = 0.0f;
+		if (activePain > 1e-4f) {
+			float t = physioClockS;
+			float h1 = (float) Math.sin(t * 33.7);
+			float h2 = (float) Math.sin(t * 46.3 + 1.1);
+			float h3 = (float) Math.cos(t * 51.9 + 2.3);
+			float amp = activePain * (0.28f + 0.18f * ads) * (p.mounted() ? 0.45f : 1.0f);
+			tremorYaw = (h1 * 0.55f + h2 * 0.30f + h3 * 0.15f) * amp;
+			tremorPitch = (h2 * 0.50f - h1 * 0.25f + h3 * 0.25f) * amp;
+			tremorRoll = (h3 * 0.60f + h1 * 0.40f) * amp * 2.2f;
+
+			painSpasmTimerS -= dtS;
+			if (painSpasmTimerS <= 0.0f) {
+				float hash = (float) Math.sin(physioClockS * 17.31 + activePain * 13.7);
+				float dir = hash >= 0.0f ? 1.0f : -1.0f;
+				float mag = (0.40f + 0.80f * activePain) * (p.mounted() ? 0.45f : 1.0f);
+				painSpasmPitchDeg = dir * mag * 0.85f;
+				painSpasmYawDeg = -dir * mag * 0.70f;
+				painSpasmRollDeg = dir * mag * 1.10f;
+				painSpasmTimerS = 5.5f - 3.0f * activePain; // 2.5..5.5 s interval
+			}
+		} else {
+			painSpasmTimerS = Math.max(painSpasmTimerS, 2.5f);
+		}
+		float spasmDecay = (float) Math.exp(-dtS / 0.11f);
+		painSpasmPitchDeg *= spasmDecay;
+		painSpasmYawDeg *= spasmDecay;
+		painSpasmRollDeg *= spasmDecay;
+
+		// Channel 2: Arm injury / fracture persistent cant (-2.5..-5.5 deg), sag, turn lag (1.6-2.4x) & hold-breath penalty
+		float leftSev = computeArmInjurySeverity(p.leftArmHpRatio(), p.leftArmFractured());
+		float rightSev = computeArmInjurySeverity(p.rightArmHpRatio(), p.rightArmFractured());
+		float maxArmSev = Math.max(leftSev, rightSev);
+		float armCantDeg = 0.0f;
+		float armSagYM = 0.0f;
+		float armSagPitch = 0.0f;
+		if (maxArmSev > 1e-4f) {
+			float sideSign = rightSev > leftSev + 0.05f ? 1.0f : -1.0f; // cant toward injured arm
+			armCantDeg = sideSign * (2.5f + 3.0f * maxArmSev) * braceComp;
+			armSagYM = -(0.008f + 0.014f * maxArmSev) * braceComp;
+			armSagPitch = -(0.45f + 0.95f * maxArmSev) * braceComp;
+		}
+		float armLagMult = maxArmSev > 1e-4f
+			? 1.0f + (0.60f + 0.80f * maxArmSev) * braceComp
+			: 1.0f;
+		physioHoldBreathCapMult = maxArmSev > 1e-4f
+			? Math.clamp(1.0f - (0.50f + 0.30f * maxArmSev) * braceComp, 0.20f, 1.0f)
+			: 1.0f;
+
+		// Channel 3: Exertion / low stamina (leg heave + arm shake/droop)
+		float legStam = sanitizeClamped(p.legStamina01(), 0.0f, 1.0f, 1.0f);
+		float armStam = sanitizeClamped(p.armStamina01(), 0.0f, 1.0f, 1.0f);
+		float energy = sanitizeClamped(p.energy01(), 0.0f, 1.0f, 1.0f);
+		float legExert = p.legExhausted() ? 1.0f : Math.clamp((0.40f - legStam) / 0.40f, 0.0f, 1.0f);
+		float energyExert = Math.clamp((0.30f - energy) / 0.30f, 0.0f, 1.0f);
+		float totalLegExert = Math.max(legExert, energyExert * 0.75f);
+		float heaveFreqHz = 0.32f + 0.53f * totalLegExert; // 0.32..0.85 Hz living breathing cadence
+		physioBreathHeavePhaseS = (physioBreathHeavePhaseS + dtS * heaveFreqHz * (float) (Math.PI * 2.0))
+			% (float) (Math.PI * 200.0);
+		float heaveSin = (float) Math.sin(physioBreathHeavePhaseS);
+		float heavePitch = heaveSin * (0.65f * totalLegExert) * (p.mounted() ? 0.30f : 1.0f);
+		float heaveYM = heaveSin * (0.0075f * totalLegExert) * (1.0f - ads * 0.45f) * (p.mounted() ? 0.25f : 1.0f);
+
+		float armFatigue = p.armExhausted() ? 1.0f : Math.clamp((0.40f - armStam) / 0.40f, 0.0f, 1.0f);
+		float armShakeYaw = 0.0f;
+		float armShakePitch = 0.0f;
+		float armDroopYM = 0.0f;
+		if (armFatigue > 1e-4f) {
+			float fScale = armFatigue * (p.mounted() ? 0.15f : 1.0f);
+			armShakeYaw = (float) Math.sin(physioClockS * 19.4) * 0.32f * fScale;
+			armShakePitch = (float) Math.cos(physioClockS * 23.1) * 0.28f * fScale - 0.55f * fScale * ads;
+			armDroopYM = -0.009f * fScale * (0.4f + 0.6f * ads);
+		}
+
+		// Channel 4: Concussion vestibular roll & bullet-flyby directional flinch (0.28 s decay)
+		float flinchDecay = (float) Math.exp(-dtS / FLYBY_FLINCH_DECAY_TAU_S);
+		flybyFlinchPitchDeg *= flinchDecay;
+		flybyFlinchYawDeg *= flinchDecay;
+		flybyFlinchRollDeg *= flinchDecay;
+		float conc = sanitizeClamped(p.concussion01(), 0.0f, 1.0f, 0.0f);
+		float vestibularRoll = conc > 0.01f
+			? ((float) Math.sin(physioClockS * 1.15) * 2.4f + (float) Math.sin(physioClockS * 2.05) * 0.7f) * conc
+			: 0.0f;
+
+		// Channel 5: Pharmacology (Adrenaline 120-145 BPM cardiac pulse & +15% ADS; Morphine +25% mouse lag viscosity)
+		float cardiacPulsePitch = 0.0f;
+		if (adren > 0.01f) {
+			float bpm = 120.0f + 25.0f * adren;
+			float beatPhase = (physioClockS * (bpm / 60.0f)) % 1.0f;
+			float systolic = beatPhase < 0.18f
+				? (float) Math.sin((beatPhase / 0.18f) * Math.PI)
+				: (beatPhase < 0.32f ? 0.35f * (float) Math.sin(((beatPhase - 0.18f) / 0.14f) * Math.PI) : 0.0f);
+			cardiacPulsePitch = systolic * 0.24f * adren * (0.45f + 0.55f * ads);
+		}
+		float painAdsMult = 1.0f / (1.0f + 0.35f * activePain);
+		float adrenAdsMult = 1.0f + 0.15f * adren;
+		physioAdsSpeedMult = Math.clamp(painAdsMult * adrenAdsMult, 0.55f, 1.35f);
+		physioMouseLagMult = Math.clamp(armLagMult * (1.0f + 0.25f * morph), 1.0f, 3.0f);
+
+		// Combine all 5 physiological channels cleanly
+		physioWeaponPitchDeg = tremorPitch + painSpasmPitchDeg + armSagPitch + heavePitch + armShakePitch + flybyFlinchPitchDeg + cardiacPulsePitch;
+		physioWeaponYawDeg = tremorYaw + painSpasmYawDeg + armShakeYaw + flybyFlinchYawDeg;
+		physioWeaponRollDeg = tremorRoll + painSpasmRollDeg + armCantDeg + flybyFlinchRollDeg + vestibularRoll * 0.55f;
+		physioWeaponShiftXM = (tremorYaw * 0.0024f) + (flybyFlinchYawDeg * 0.0032f);
+		physioWeaponShiftYM = armSagYM + heaveYM + armDroopYM;
+		physioCameraRollDeg = vestibularRoll * (1.0f - ads * 0.45f);
+		physioCardiacPitchDeg = cardiacPulsePitch * (0.35f + 0.65f * ads);
+	}
+
+	private static float computeArmInjurySeverity(float hpRatio, boolean fractured) {
+		float hp = sanitizeClamped(hpRatio, 0.0f, 1.0f, 1.0f);
+		float hpSev = hp < 0.50f ? (0.50f - hp) / 0.50f : 0.0f;
+		if (fractured) {
+			return Math.max(0.65f, hpSev);
+		}
+		return hpSev;
 	}
 
 	/**
@@ -358,8 +632,9 @@ public final class WeaponProceduralPhysics {
 		float dy = Math.clamp(dYawDeg, -35.0f, 35.0f);
 		float dp = Math.clamp(dPitchDeg, -35.0f, 35.0f);
 		float weightFactor = Math.clamp((100.0f - sanitizeClamped(effectiveErgo, 0.0f, 100.0f, 58.0f)) / 100.0f, 0.15f, 1.0f);
-		float rotGain = 0.14f + 0.24f * weightFactor;
-		float shiftGain = 0.00115f + 0.00145f * weightFactor;
+		float physLag = physioMouseLagMult;
+		float rotGain = (0.14f + 0.24f * weightFactor) * physLag;
+		float shiftGain = (0.00115f + 0.00145f * weightFactor) * Math.min(physLag, 2.0f);
 		lagYawDeg = Math.clamp(lagYawDeg - dy * rotGain, -10.5f, 10.5f);
 		lagYawVel = Math.clamp(lagYawVel - dy * rotGain * 4.5f, -95.0f, 95.0f);
 		lagPitchDeg = Math.clamp(lagPitchDeg + dp * rotGain, -7.8f, 7.8f);
@@ -840,7 +1115,7 @@ public final class WeaponProceduralPhysics {
 			}
 		}
 
-		// Layer 2: substepped critically damped 2nd-order weapon spring-damper
+		// Layer 2: substepped crisp CoD MW 2nd-order weapon spring-damper (omega_n = 36..42, zeta = 0.72) + camera shock roll
 		float omega = Math.clamp(springOmegaN, SPRING_OMEGA_MIN, SPRING_OMEGA_MAX);
 		float zeta = Math.clamp(springZeta, 0.5f, 2.0f);
 		float remaining = dtS;
@@ -851,7 +1126,33 @@ public final class WeaponProceduralPhysics {
 			stepSpringPitch(omega, zeta, sub);
 			stepSpringYaw(omega, zeta, sub);
 			stepSpringRoll(omega, zeta, sub);
+			float wShock = 34.0f;
+			float zShock = 0.72f;
+			float shockAcc = -(wShock * wShock) * cameraShockRollDeg - 2.0f * zShock * wShock * cameraShockRollVel;
+			cameraShockRollVel += shockAcc * sub;
+			cameraShockRollDeg = Math.clamp(cameraShockRollDeg + cameraShockRollVel * sub, -1.2f, 1.2f);
 			remaining -= sub;
+		}
+		if (boltVibeAmp > 1e-4f) {
+			boltVibePhaseS += dtS;
+			boltVibeAmp *= (float) Math.exp(-dtS / 0.032f);
+			if (boltVibeAmp < 1e-3f) {
+				boltVibeAmp = 0.0f;
+			}
+		}
+		if (fovPunchPeakDeg > 1e-4f) {
+			fovPunchElapsedS += dtS;
+			if (fovPunchElapsedS <= FOV_PUNCH_RISE_S) {
+				float u = Math.clamp(fovPunchElapsedS / FOV_PUNCH_RISE_S, 0.0f, 1.0f);
+				fovPunchDeg = fovPunchPeakDeg * (float) Math.sin(u * Math.PI * 0.5);
+			} else if (fovPunchElapsedS <= FOV_PUNCH_RISE_S + FOV_PUNCH_DECAY_S) {
+				float u = Math.clamp((fovPunchElapsedS - FOV_PUNCH_RISE_S) / FOV_PUNCH_DECAY_S, 0.0f, 1.0f);
+				float smooth = 1.0f - (u * u * (3.0f - 2.0f * u));
+				fovPunchDeg = fovPunchPeakDeg * smooth;
+			} else {
+				fovPunchDeg = 0.0f;
+				fovPunchPeakDeg = 0.0f;
+			}
 		}
 
 		// Layer 3a: lively 2nd-order spring-damped weight lag (subtle tactile settle overshoot like MCSP/SBW)
@@ -880,16 +1181,17 @@ public final class WeaponProceduralPhysics {
 			lagRem -= sub;
 		}
 
-		// Layer 3b: Lissajous breath (0.11 Hz X, 0.22 Hz Y) + LCtrl hold-breath up to 5.5 s
+		// Layer 3b: Lissajous breath (0.11 Hz X, 0.22 Hz Y) + LCtrl hold-breath scaled by arm injury cap
 		breathPhaseS = (breathPhaseS + dtS) % 1000.0f;
+		float effectiveHoldMaxS = Math.max(0.8f, HOLD_BREATH_MAX_S * physioHoldBreathCapMult);
 		float breathScale;
 		if (breathExhaustedS > 0.0f) {
 			breathExhaustedS = Math.max(0.0f, breathExhaustedS - dtS);
 			holdBreathUsedS = Math.max(0.0f, holdBreathUsedS - dtS);
 			breathScale = 1.65f;
-		} else if (ads && holdBreath && holdBreathUsedS < HOLD_BREATH_MAX_S) {
+		} else if (ads && holdBreath && holdBreathUsedS < effectiveHoldMaxS) {
 			holdBreathUsedS += dtS;
-			if (holdBreathUsedS >= HOLD_BREATH_MAX_S) {
+			if (holdBreathUsedS >= effectiveHoldMaxS) {
 				breathExhaustedS = HOLD_BREATH_EXHAUST_S;
 			}
 			breathScale = HOLD_BREATH_DAMPING_MULT;
@@ -1006,6 +1308,68 @@ public final class WeaponProceduralPhysics {
 
 	public float springRollDeg() {
 		return springRollDeg;
+	}
+
+	public float boltVibeOffsetZM() {
+		if (boltVibeAmp <= 1e-4f) {
+			return 0.0f;
+		}
+		return (float) Math.sin(boltVibePhaseS * Math.PI * 2.0 * 55.0) * 0.0042f * boltVibeAmp;
+	}
+
+	public float boltVibePitchDeg() {
+		if (boltVibeAmp <= 1e-4f) {
+			return 0.0f;
+		}
+		return (float) Math.sin(boltVibePhaseS * Math.PI * 2.0 * 55.0 + 0.6) * 0.42f * boltVibeAmp;
+	}
+
+	public float fovPunchDeg() {
+		return fovPunchDeg;
+	}
+
+	public float cameraShockRollDeg() {
+		return cameraShockRollDeg;
+	}
+
+	public float physioWeaponPitchDeg() {
+		return physioWeaponPitchDeg;
+	}
+
+	public float physioWeaponYawDeg() {
+		return physioWeaponYawDeg;
+	}
+
+	public float physioWeaponRollDeg() {
+		return physioWeaponRollDeg;
+	}
+
+	public float physioWeaponShiftXM() {
+		return physioWeaponShiftXM;
+	}
+
+	public float physioWeaponShiftYM() {
+		return physioWeaponShiftYM;
+	}
+
+	public float physioCameraRollDeg() {
+		return physioCameraRollDeg;
+	}
+
+	public float physioCardiacPitchDeg() {
+		return physioCardiacPitchDeg;
+	}
+
+	public float physioMouseLagMult() {
+		return physioMouseLagMult;
+	}
+
+	public float physioAdsSpeedMult() {
+		return physioAdsSpeedMult;
+	}
+
+	public float physioHoldBreathCapMult() {
+		return physioHoldBreathCapMult;
 	}
 
 	public float lagYawDeg() {
