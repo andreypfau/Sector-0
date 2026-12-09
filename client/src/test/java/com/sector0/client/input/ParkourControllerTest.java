@@ -106,5 +106,20 @@ final class ParkourControllerTest {
 					"1B parkour action " + act + " must plant palms DOWN onto block top, got " + pose.leftArmUpper().rotXDeg());
 			}
 		}
+
+		// Verify 144 Hz monotonic render-frame stepping + world-space block-edge hand anchors
+		ParkourController smoothCtrl = new ParkourController();
+		assertTrue(smoothCtrl.start(climb, 0.5, 0.80, 0.48));
+		double[] leftA = new double[3];
+		double[] rightA = new double[3];
+		assertTrue(smoothCtrl.copyLedgeHandAnchorsWorld(leftA, rightA));
+		assertEquals(climb.ledgeTopY() + 0.035, leftA[1], 1e-3, "Left palm anchor must lock onto top block rim");
+		assertEquals(climb.ledgeTopY() + 0.035, rightA[1], 1e-3, "Right palm anchor must lock onto top block rim");
+		assertTrue(Math.abs(rightA[0] - leftA[0]) > 0.35, "Left and right palms must span shoulder width along ledge");
+		long baseNs = System.nanoTime();
+		smoothCtrl.stepRenderFrame(baseNs);
+		float pBefore = smoothCtrl.progress01();
+		smoothCtrl.stepRenderFrame(baseNs + 16_000_000L);
+		assertTrue(smoothCtrl.progress01() > pBefore, "High-FPS render stepping must smoothly advance parkour progress between 20 Hz ticks");
 	}
 }

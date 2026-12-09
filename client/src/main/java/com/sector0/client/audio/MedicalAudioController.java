@@ -39,6 +39,7 @@ public final class MedicalAudioController {
 	public static final SoundEvent FX_BLISTER_POP = soundEvent("med.fx.blister_pop");
 	public static final SoundEvent FX_PILL_SWALLOW = soundEvent("med.fx.pill_swallow");
 	public static final SoundEvent FX_SYRINGE_DIAL = soundEvent("med.fx.syringe_dial_tick");
+	public static final SoundEvent FX_SYRINGE_CAP_POP = soundEvent("med.fx.syringe_cap_pop");
 	public static final SoundEvent FX_SYRINGE_INJECT = soundEvent("med.fx.syringe_inject");
 	public static final SoundEvent FX_CANTEEN_OPEN = soundEvent("med.fx.canteen_open");
 	public static final SoundEvent FX_DRINK_SIP = soundEvent("med.fx.drink_sip");
@@ -66,6 +67,7 @@ public final class MedicalAudioController {
 		"med.fx.blister_pop",
 		"med.fx.pill_swallow",
 		"med.fx.syringe_dial_tick",
+		"med.fx.syringe_cap_pop",
 		"med.fx.syringe_inject",
 		"med.fx.canteen_open",
 		"med.fx.drink_sip",

@@ -816,7 +816,10 @@ public final class Sector0Messages {
 	public static final int MOVEMENT_EVENT_PUNCH_AIR = 10;
 	public static final int MOVEMENT_EVENT_PUNCH_HIT = 11;
 	public static final int MOVEMENT_EVENT_MINE_BLOCK = 12;
-	public static final int MAX_MOVEMENT_EVENT_KIND = MOVEMENT_EVENT_MINE_BLOCK;
+	public static final int MOVEMENT_EVENT_GRENADE_PIN = 13;
+	public static final int MOVEMENT_EVENT_GRENADE_COOK = 14;
+	public static final int MOVEMENT_EVENT_GRENADE_CANCEL = 15;
+	public static final int MAX_MOVEMENT_EVENT_KIND = MOVEMENT_EVENT_GRENADE_CANCEL;
 
 	public static final int GEAR_ACTION_EQUIP_HELMET = 0;
 	public static final int GEAR_ACTION_UNEQUIP_HELMET = 1;
@@ -835,6 +838,8 @@ public final class Sector0Messages {
 	public static final int GEAR_ACTION_CANCEL = 14;
 	public static final int MAX_GEAR_ACTION_KIND = GEAR_ACTION_CANCEL;
 	public static final int GEAR_ACTION_NONE = 255;
+	public static final int GEAR_PARAM_CURSOR_SLOT = 255;
+	public static final int GEAR_FLAG_CREATIVE_CURSOR_ITEM = 1;
 
 	public static final int GEAR_FLAG_NVG_ACTIVE = 1 << 0;
 	public static final int GEAR_FLAG_BACKPACK_OPEN = 1 << 1;
@@ -1688,6 +1693,16 @@ public final class Sector0Messages {
 		}
 	}
 
+	public static final int NPC_HELMET_VISUAL_NONE = 0;
+	public static final int NPC_HELMET_VISUAL_6B47 = 1;
+	public static final int NPC_HELMET_VISUAL_FAST = 2;
+	public static final int MAX_NPC_HELMET_VISUAL = NPC_HELMET_VISUAL_FAST;
+
+	public static final int NPC_VEST_VISUAL_NONE = 0;
+	public static final int NPC_VEST_VISUAL_6B45 = 1;
+	public static final int NPC_VEST_VISUAL_JPC = 2;
+	public static final int MAX_NPC_VEST_VISUAL = NPC_VEST_VISUAL_JPC;
+
 	public record RagdollNpcEntry(
 		int npcId,
 		double[] pos,
@@ -1698,8 +1713,25 @@ public final class Sector0Messages {
 		float animProgress,
 		int destroyedZonesMask,
 		float[] impulse,
-		int eventSeq
+		int eventSeq,
+		int helmetVisualId,
+		int vestVisualId
 	) {
+		public RagdollNpcEntry(
+			int npcId,
+			double[] pos,
+			float[] vel,
+			float yawRad,
+			NpcPosture posture,
+			float leanDirRad,
+			float animProgress,
+			int destroyedZonesMask,
+			float[] impulse,
+			int eventSeq
+		) {
+			this(npcId, pos, vel, yawRad, posture, leanDirRad, animProgress, destroyedZonesMask, impulse, eventSeq, 0, 0);
+		}
+
 		public RagdollNpcEntry {
 			pos = copyVec3(pos, "pos");
 			vel = copyVec3(vel, "vel");
@@ -1719,7 +1751,9 @@ public final class Sector0Messages {
 				&& Float.compare(animProgress, other.animProgress) == 0
 				&& destroyedZonesMask == other.destroyedZonesMask
 				&& Arrays.equals(impulse, other.impulse)
-				&& eventSeq == other.eventSeq;
+				&& eventSeq == other.eventSeq
+				&& helmetVisualId == other.helmetVisualId
+				&& vestVisualId == other.vestVisualId;
 		}
 
 		@Override
@@ -1727,7 +1761,7 @@ public final class Sector0Messages {
 			return Objects.hash(
 				npcId, Arrays.hashCode(pos), Arrays.hashCode(vel), yawRad,
 				posture, leanDirRad, animProgress, destroyedZonesMask,
-				Arrays.hashCode(impulse), eventSeq
+				Arrays.hashCode(impulse), eventSeq, helmetVisualId, vestVisualId
 			);
 		}
 
@@ -1736,7 +1770,8 @@ public final class Sector0Messages {
 			return "RagdollNpcEntry[npcId=" + npcId + ", pos=" + Arrays.toString(pos)
 				+ ", posture=" + posture + ", animProgress=" + animProgress
 				+ ", destroyedZonesMask=0x" + Integer.toHexString(destroyedZonesMask)
-				+ ", eventSeq=" + eventSeq + "]";
+				+ ", eventSeq=" + eventSeq
+				+ ", helmet=" + helmetVisualId + ", vest=" + vestVisualId + "]";
 		}
 	}
 
@@ -3504,7 +3539,10 @@ public final class Sector0Messages {
 	public static final int BODY_ACTION_PUNCH_AIR_L = 21;
 	public static final int BODY_ACTION_PUNCH_HIT = 22;
 	public static final int BODY_ACTION_MINE_BLOCK = 23;
-	public static final int MAX_BODY_ACTION_KIND = BODY_ACTION_MINE_BLOCK;
+	public static final int BODY_ACTION_GRENADE_PIN = 24;
+	public static final int BODY_ACTION_GRENADE_COOK = 25;
+	public static final int BODY_ACTION_GRENADE_WINDUP_UNDERHAND = 26;
+	public static final int MAX_BODY_ACTION_KIND = BODY_ACTION_GRENADE_WINDUP_UNDERHAND;
 
 	public record PlayerBodyAnimSync(
 		int entityId,

@@ -1826,6 +1826,8 @@ public final class Sector0Codec {
 			w.writeU8Checked("destroyed_zones_mask", e.destroyedZonesMask());
 			w.writeVec3f("impulse", e.impulse());
 			w.writeU16Checked("event_seq", e.eventSeq());
+			w.writeU8(validateTagMax("helmet_visual_id", e.helmetVisualId(), Sector0Messages.MAX_NPC_HELMET_VISUAL));
+			w.writeU8(validateTagMax("vest_visual_id", e.vestVisualId(), Sector0Messages.MAX_NPC_VEST_VISUAL));
 		}
 	}
 
@@ -1848,7 +1850,9 @@ public final class Sector0Codec {
 				validateUnitProgress("anim_progress", r.readF32("anim_progress")),
 				r.readU8(),
 				r.readVec3f("impulse"),
-				r.readU16()
+				r.readU16(),
+				validateTagMax("helmet_visual_id", r.readU8(), Sector0Messages.MAX_NPC_HELMET_VISUAL),
+				validateTagMax("vest_visual_id", r.readU8(), Sector0Messages.MAX_NPC_VEST_VISUAL)
 			));
 		}
 		return new RagdollNpcBatch(npcs);

@@ -388,15 +388,16 @@ public final class Sector0VfxRenderer {
 			List<RenderBox> npcBoxes = (hasRagdollNpcs || hasPlayerRagdolls)
 				? new ArrayList<>(ragdollNpcManager.activeCount() * 24 + 16)
 				: List.of();
+			List<RagdollNpcManager.NpcGearAttachment> npcGearAttachments = hasRagdollNpcs
+				? new ArrayList<>(ragdollNpcManager.activeCount() * 2 + 4)
+				: List.of();
 			if (hasRagdollNpcs) {
 				boolean strategicActive = ArtilleryStrategicCamera.shared().isActive();
-				ragdollNpcManager.collectRenderBoxes(
-					partialTick,
-					npcBoxes,
-					strategicActive
-						? npcId -> ArtilleryStrategicCamera.isNpcVisibleInStrategicView(npcId, true, worldState)
-						: null
-				);
+				java.util.function.IntPredicate npcVis = strategicActive
+					? npcId -> ArtilleryStrategicCamera.isNpcVisibleInStrategicView(npcId, true, worldState)
+					: null;
+				ragdollNpcManager.collectRenderBoxes(partialTick, npcBoxes, npcVis);
+				ragdollNpcManager.collectNpcGearAttachments(partialTick, npcGearAttachments, npcVis);
 			}
 			if (hasPlayerRagdolls) {
 				ragdollSolver.collectRenderBoxes(partialTick, npcBoxes);
@@ -461,6 +462,11 @@ public final class Sector0VfxRenderer {
 					}
 				}
 			);
+			if (!npcGearAttachments.isEmpty()) {
+				com.sector0.client.gear.GearWorldRenderer.submitNpcGearAttachments(
+					poseStack, collector, cam, level, flirActive, npcGearAttachments
+				);
+			}
 		}
 
 		if (!trackMarks.isEmpty()) {

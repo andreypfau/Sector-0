@@ -250,9 +250,9 @@ class WeaponProceduralPhysicsTest {
 		ws.syncHeldItemFromPlayer("ak12_2023", att, 1, 30, 30, false, 1, 0, 1001L);
 		assertEquals(WeaponActionAnim.DRAW_FIRST, ws.actionAnim());
 
-		// Advance past draw_first (0.65 s) while stationary so look history is established
+		// Advance past draw_first (1.30 s = 2x draw speed) while stationary so look history is established
 		long nowNs = 1_000_000_000L;
-		for (int i = 0; i < 44; i++) {
+		for (int i = 0; i < 82; i++) {
 			nowNs += 16_666_667L;
 			ws.stepRenderFrame(nowNs, 0.0f, 0.0f, 58.0f, 0.0f, 0.0f, 0.0f, true);
 		}

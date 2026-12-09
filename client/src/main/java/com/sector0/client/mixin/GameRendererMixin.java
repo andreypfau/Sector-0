@@ -54,6 +54,7 @@ public abstract class GameRendererMixin {
 		WeaponWorldRenderer.stepWeaponAnimationGraphUnconditional(this.minecraft);
 		EquipmentWorldRenderer.stepMedicalAndProvisionAnimationsUnconditional(this.minecraft);
 		Sector0ClientMod.gearClientState().stepRenderFrame(frameNs, Sector0ClientMod.worldState(), this.minecraft);
+		Sector0ClientMod.parkourController().stepRenderFrame(frameNs);
 	}
 
 	@Inject(method = "update(Lnet/minecraft/client/DeltaTracker;)V", at = @At("TAIL"))

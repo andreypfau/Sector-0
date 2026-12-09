@@ -519,7 +519,8 @@ class Sector0CodecTest {
 				),
 				new RagdollNpcEntry(
 					4, new double[] {16.0, -60.0, -12.0}, new float[] {0.0f, 1.2f, -6.0f},
-					0.25f, NpcPosture.DEAD_TORN_OPEN, 3.14f, 0.75f, 0x06, new float[] {0f, 2.0f, -9.0f}, 65535
+					0.25f, NpcPosture.DEAD_TORN_OPEN, 3.14f, 0.75f, 0x06, new float[] {0f, 2.0f, -9.0f}, 65535,
+					Sector0Messages.NPC_HELMET_VISUAL_6B47, Sector0Messages.NPC_VEST_VISUAL_6B45
 				)
 			)),
 			new RagdollNpcBatch(List.of()),
@@ -699,11 +700,13 @@ class Sector0CodecTest {
 				0.75f,
 				0x06,
 				new float[] {0.0f, 2.0f, -8.0f},
-				0x0012
+				0x0012,
+				Sector0Messages.NPC_HELMET_VISUAL_6B47,
+				Sector0Messages.NPC_VEST_VISUAL_6B45
 			)
 		)));
-		assertEquals(72, npcBatch.length);
-		ByteBuffer expectedNpc = ByteBuffer.allocate(72).order(ByteOrder.BIG_ENDIAN);
+		assertEquals(74, npcBatch.length);
+		ByteBuffer expectedNpc = ByteBuffer.allocate(74).order(ByteOrder.BIG_ENDIAN);
 		expectedNpc.putShort((short) 2);
 		expectedNpc.put((byte) 0x0D);
 		expectedNpc.put((byte) 0x01);
@@ -723,6 +726,8 @@ class Sector0CodecTest {
 		expectedNpc.putFloat(2.0f);
 		expectedNpc.putFloat(-8.0f);
 		expectedNpc.putShort((short) 0x0012);
+		expectedNpc.put((byte) 1);
+		expectedNpc.put((byte) 1);
 		assertArrayEquals(expectedNpc.array(), npcBatch);
 
 		// VehicleHitDecal (0x0F) golden bytes matching Rust

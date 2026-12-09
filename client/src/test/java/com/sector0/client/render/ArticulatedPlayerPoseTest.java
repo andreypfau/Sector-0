@@ -453,6 +453,148 @@ final class ArticulatedPlayerPoseTest {
 			"20 Hz jump-effort polling must never wipe active unarmed punch animations");
 		assertTrue(wcs.triggerUnarmedPunch(false), "Consecutive air punches must alternate right -> left");
 		assertEquals(Sector0Messages.BODY_ACTION_PUNCH_AIR_L, wcs.unarmedActionKind());
+
+		// 9) Block 8A: Outward arm abduction (+Z right / -Z left), vest clearance, clean 1P roll mask (hides legs with torso),
+		//    grounded side-splay prone (no vertical heels!), turn-in-place deadzone, and world-anchored parkour 2-bone IK!
+		PoseInput idleUnarmed = new PoseInput(
+			0f, 0f, 0f, 0f, 1.0f, false, false, false, false,
+			false, false, false, false, false, false, false, false, false, 0,
+			0, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f
+		);
+		Pose11 idlePose = ArticulatedPlayerPose.solve(idleUnarmed);
+		assertTrue(idlePose.rightArmUpper().rotZDeg() >= 8.0f, "Idle right arm must splay OUTWARD (+Z), got " + idlePose.rightArmUpper().rotZDeg());
+		assertTrue(idlePose.leftArmUpper().rotZDeg() <= -8.0f, "Idle left arm must splay OUTWARD (-Z), got " + idlePose.leftArmUpper().rotZDeg());
+		Pose11 vestIdle = ArticulatedPlayerPose.applyVestAbductionClearance(idlePose, true, false, false, false);
+		assertTrue(vestIdle.rightArmUpper().rotZDeg() > idlePose.rightArmUpper().rotZDeg() + 3.0f, "Wearing vest must increase outward arm clearance");
+
+		FirstPersonVisibilityMask rollPeakMask = ArticulatedPlayerPose.resolveUnifiedFirstPersonMask(false, false, true);
+		assertFalse(rollPeakMask.renderTorso());
+		assertFalse(rollPeakMask.renderLegs(), "1P roll peak must hide legs alongside torso so legs never float through invisible chest");
+
+		PoseInput proneFlat = new PoseInput(
+			0f, 0f, 0f, 0f, 1.0f, false, false, false, false,
+			false, false, false, true, false, false, false, false, false, 0,
+			0, 0f, 0f, 0f, 0f, 1.0f, 0f, 0f, 0f
+		);
+		Pose11 pronePose = ArticulatedPlayerPose.solve(proneFlat);
+		assertTrue(pronePose.pelvis().posY() <= -0.63f, "Prone pelvis must rest flush on ground without levitation, got " + pronePose.pelvis().posY());
+		assertTrue(pronePose.rightLegUpper().rotYDeg() < -45.0f && pronePose.leftLegUpper().rotYDeg() > 45.0f,
+			"Prone thighs must externally rotate so knees bend sideways along ground instead of kicking heels vertically up");
+
+		// Turn-in-place: small 15 deg head glance keeps torso still; 65 deg turn pivots torso smoothly!
+		long t0 = 1_000_000_000L;
+		float yawInit = ArticulatedPlayerRenderer.solveTurnInPlaceBodyYaw(9099, 0f, 0f, true, false, false, t0);
+		assertEquals(0f, yawInit, 1e-3f);
+		float yawGlance = ArticulatedPlayerRenderer.solveTurnInPlaceBodyYaw(9099, 0f, 15f, false, false, false, t0 + 16_000_000L);
+		assertEquals(0f, yawGlance, 1e-3f, "Small 15 deg head glance must not spin stationary unarmed torso");
+		float yawTurn = ArticulatedPlayerRenderer.solveTurnInPlaceBodyYaw(9099, 0f, 65f, false, false, false, t0 + 48_000_000L);
+		assertTrue(yawTurn > 15.0f, "Turning head 65 deg must smoothly pivot torso so arm never crosses chest, got " + yawTurn);
+	}
+
+	@Test
+	void unified1P3PFoodDrinkSyringeAndGrenadeChoreographyHitsExactAnatomicalTargets() {
+		Pose11 base = ArticulatedPlayerPose.solve(new PoseInput(
+			0f, 0f, 0f, 0f, 1.0f, false, false, false, false,
+			false, false, false, false, false, false, false, false, false, 0,
+			0, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f
+		));
+
+		// 1) Food/Drink OPENING brings left hand across to right hand's cap; CONSUMING puts right wrist dead-center at mouth (|X| < 0.08 m)!
+		var openCtx = HeldItemPoseLibrary.Context.full(
+			"canteen_water", null, true, 0, 0f,
+			com.sector0.client.medical.MedicalClientState.ANIM_SELF_EAT_DRINK, "canteen_water",
+			HeldItemPoseLibrary.MED_PHASE_OPENING, 0.35f,
+			false, false, 0f, false, false, false, 0f, 0f, 0f, 0f, 0.5f, false, false, false, 0f
+		);
+		var openSkel = ArticulatedPlayerRenderer.computeSkeletonMatrices(
+			HeldItemPoseLibrary.applyOverlay(base, HeldItemPoseLibrary.solve(openCtx)), false
+		);
+		assertTrue(openSkel.rightWristPos().distance(openSkel.leftWristPos()) < 0.24f,
+			"OPENING must bring left hand onto right hand cap/lid, dist=" + openSkel.rightWristPos().distance(openSkel.leftWristPos()));
+
+		var sipCtx = HeldItemPoseLibrary.Context.full(
+			"canteen_water", null, true, 0, 0f,
+			com.sector0.client.medical.MedicalClientState.ANIM_SELF_EAT_DRINK, "canteen_water",
+			HeldItemPoseLibrary.MED_PHASE_CONSUMING, 0.50f,
+			false, false, 0f, false, false, false, 0f, 0f, 0f, 0f, 1.0f, false, false, false, 0f
+		);
+		var sipSkel = ArticulatedPlayerRenderer.computeSkeletonMatrices(
+			HeldItemPoseLibrary.applyOverlay(base, HeldItemPoseLibrary.solve(sipCtx)), false
+		);
+		var mouthWrist = sipSkel.rightWristPos();
+		assertTrue(Math.abs(mouthWrist.x) < 0.085f && mouthWrist.y > 1.48f,
+			"CONSUMING drink/food must center wrist on mouth (|X|<0.085, Y>1.48), got " + mouthWrist);
+
+		// 2) Syringe 4-phase: cap-pop -> left forearm jab (wrists meet) -> withdraw
+		var jabCtx = HeldItemPoseLibrary.Context.full(
+			"adrenaline_syringe", null, true, 0, 0f,
+			com.sector0.client.medical.MedicalClientState.ANIM_SELF_INJECT, "adrenaline_syringe",
+			HeldItemPoseLibrary.MED_PHASE_CONSUMING, 0.55f,
+			false, false, 0f, false, false, false, 0f, 0f, 0f, 0f, 1.0f, false, false, false, 0f
+		);
+		var jabSkel = ArticulatedPlayerRenderer.computeSkeletonMatrices(
+			HeldItemPoseLibrary.applyOverlay(base, HeldItemPoseLibrary.solve(jabCtx)), false
+		);
+		assertTrue(jabSkel.rightWristPos().distance(jabSkel.leftWristPos()) < 0.22f,
+			"Syringe plunge phase must press right hand onto presented left forearm, dist=" + jabSkel.rightWristPos().distance(jabSkel.leftWristPos()));
+
+		// 3) Grenade pin-pull yanks left arm outward; overhand cook cocks right arm far back; underhand scoops low!
+		var pinStart = HeldItemPoseLibrary.solve(HeldItemPoseLibrary.Context.full(
+			"rgd5_grenade", null, true, Sector0Messages.BODY_ACTION_GRENADE_PIN, 0.05f,
+			0, "", 0, 0f, false, true, 0.05f, false, false, false, 0f, 0f, 0f, 0f, 0.2f, false, false, false, 0f
+		));
+		var pinEnd = HeldItemPoseLibrary.solve(HeldItemPoseLibrary.Context.full(
+			"rgd5_grenade", null, true, Sector0Messages.BODY_ACTION_GRENADE_PIN, 0.92f,
+			0, "", 0, 0f, false, true, 0.92f, false, false, false, 0f, 0f, 0f, 0f, 0.5f, false, false, false, 0f
+		));
+		assertTrue(pinEnd.leftArmUpper().rotYDeg() < pinStart.leftArmUpper().rotYDeg() - 25.0f,
+			"Pin pull must visibly yank left arm outward from pin ring");
+
+		var cookOv = HeldItemPoseLibrary.solve(HeldItemPoseLibrary.Context.full(
+			"rgd5_grenade", null, true, Sector0Messages.BODY_ACTION_GRENADE_COOK, 0.5f,
+			0, "", 0, 0f, false, true, 1.0f, true, false, false, 0f, 0f, 0f, 0f, 1.0f, false, false, false, 0f
+		));
+		assertTrue(cookOv.rightArmUpper().rotXDeg() < -130.0f,
+			"Overhand grenade cook/windup must cock right arm far back behind shoulder, got " + cookOv.rightArmUpper().rotXDeg());
+
+		var underOv = HeldItemPoseLibrary.solve(HeldItemPoseLibrary.Context.full(
+			"rgd5_grenade", null, true, Sector0Messages.BODY_ACTION_GRENADE_WINDUP_UNDERHAND, 0.5f,
+			0, "", 0, 0f, false, true, 1.0f, true, true, false, 0f, 0f, 0f, 0f, 1.0f, false, false, false, 0f
+		));
+		assertTrue(underOv.rightArmUpper().rotXDeg() > 20.0f,
+			"Underhand grenade windup must drop right arm low behind hip, got " + underOv.rightArmUpper().rotXDeg());
+	}
+
+	@Test
+	void proneLateralBarrelRollSpinsAroundLongitudinalSpineNeverCompassYaw() {
+		// Verify prone barrel roll keeps spine/head pointing forward (-Z) across the entire 360-degree turn
+		// while rolling right shoulder DOWN at u=0.25 and back DOWN (belly UP) at u=0.50!
+		float[] progressSteps = {0.0f, 0.25f, 0.50f, 0.75f, 1.0f};
+		for (float u : progressSteps) {
+			PoseInput in = new PoseInput(
+				0, 0, 0, 0, 1.0f,
+				false, false, false, false, false, false, false, true, false,
+				true, true, false, false, 0, 0, 0,
+				1.0f, 0.0f, u, 1.0f, 0.0f, 0.0f, 0.0f
+			);
+			Pose11 p = ArticulatedPlayerPose.solve(in);
+			assertTrue(p.proneBarrelRoll(), "Prone roll must set proneBarrelRoll=true");
+			var skel = ArticulatedPlayerRenderer.computeSkeletonMatrices(p, false);
+			Vector3f spineWorld = skel.pelvisM().transformDirection(new Vector3f(0.0f, 1.0f, 0.0f)).normalize();
+			assertTrue(spineWorld.z < -0.95f && Math.abs(spineWorld.x) < 0.05f,
+				"Spine must stay pointing forward (-Z) throughout prone barrel roll at u=" + u + ", got " + spineWorld);
+			if (Math.abs(u - 0.50f) < 1e-3f) {
+				Vector3f backWorld = skel.pelvisM().transformDirection(new Vector3f(0.0f, 0.0f, 1.0f)).normalize();
+				assertTrue(backWorld.y < -0.90f,
+					"At u=0.50 mid-barrel-roll, back (+Z) must face DOWN toward ground (belly UP), got " + backWorld);
+			}
+			if (Math.abs(u - 0.25f) < 1e-3f) {
+				// smoothstep(0.25) = 0.15625 -> 56.25 deg right roll: right shoulder (+X) rolls downward (-Y)
+				Vector3f rightShoulderWorld = skel.pelvisM().transformDirection(new Vector3f(1.0f, 0.0f, 0.0f)).normalize();
+				assertTrue(rightShoulderWorld.y < -0.50f,
+					"At u=0.25 rolling right, right shoulder (+X) must tuck downward toward ground, got " + rightShoulderWorld);
+			}
+		}
 	}
 
 	private static void assertPoseAnatomicallyValid(Pose11 p) {

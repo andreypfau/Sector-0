@@ -1451,6 +1451,7 @@ public final class ClientWorldState {
 	private MedicalDetailedState latestDetailedMedical;
 	private long latestDetailedMedicalReceivedAtNs;
 	private final Map<Integer, PeerMedicalVisualSync> peerMedicalVisuals = new HashMap<>();
+	private final Map<Integer, Long> peerMedicalVisualStartNs = new HashMap<>();
 	private final Map<Integer, PlayerBodyAnimSync> playerBodyAnims = new HashMap<>();
 	private PlayerStaminaSync latestStaminaSync;
 	private final ArrayDeque<PlayerCombatFlinch> pendingCombatFlinches = new ArrayDeque<>();
@@ -1807,7 +1808,16 @@ public final class ClientWorldState {
 				latestInspectSnapshotReceivedAtNs = nowNs;
 			}
 			case MedicalSessionAck m -> pushBounded(pendingSessionAcks, m, MAX_PENDING_EVENTS);
-			case PeerMedicalVisualSync m -> peerMedicalVisuals.put(m.entityId(), m);
+			case PeerMedicalVisualSync m -> {
+				PeerMedicalVisualSync prev = peerMedicalVisuals.put(m.entityId(), m);
+				if (m.animKind() == 0) {
+					peerMedicalVisualStartNs.remove(m.entityId());
+				} else if (prev == null || prev.animKind() != m.animKind()
+					|| prev.eventSeq() != m.eventSeq()
+					|| !Objects.equals(prev.heldItemId(), m.heldItemId())) {
+					peerMedicalVisualStartNs.put(m.entityId(), nowNs);
+				}
+			}
 			case CorpsePostMortemUpdate m -> pushBounded(pendingCorpseUpdates, m, MAX_PENDING_EVENTS);
 			case WeaponStateSync m -> weaponState.onWeaponStateSync(m, nowMs);
 			case WeaponShotBroadcast m -> {
@@ -2062,6 +2072,7 @@ public final class ClientWorldState {
 		latestDetailedMedical = null;
 		latestDetailedMedicalReceivedAtNs = 0L;
 		peerMedicalVisuals.clear();
+		peerMedicalVisualStartNs.clear();
 		playerBodyAnims.clear();
 		latestStaminaSync = null;
 		pendingCombatFlinches.clear();
@@ -2168,6 +2179,15 @@ public final class ClientWorldState {
 
 	public Optional<PeerMedicalVisualSync> peerMedicalVisual(int entityId) {
 		return Optional.ofNullable(peerMedicalVisuals.get(entityId));
+	}
+
+	/** Seconds elapsed since the peer started its current {@link PeerMedicalVisualSync} animation (for 144 Hz 3P sync). */
+	public float peerMedicalVisualElapsedSec(int entityId, long nowNs) {
+		Long started = peerMedicalVisualStartNs.get(entityId);
+		if (started == null || nowNs <= started) {
+			return 0.0f;
+		}
+		return Math.clamp((nowNs - started) * 1.0e-9f, 0.0f, 30.0f);
 	}
 
 	public Map<Integer, PeerMedicalVisualSync> peerMedicalVisuals() {

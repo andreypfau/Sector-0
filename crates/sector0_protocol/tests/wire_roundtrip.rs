@@ -486,6 +486,8 @@ fn roundtrips_every_server_message_variant() {
                     destroyed_zones_mask: 0,
                     impulse: [0.0, 0.0, 0.0],
                     event_seq: 0,
+                    helmet_visual_id: 0,
+                    vest_visual_id: 0,
                 },
                 RagdollNpcEntry {
                     npc_id: 2,
@@ -498,6 +500,8 @@ fn roundtrips_every_server_message_variant() {
                     destroyed_zones_mask: 0,
                     impulse: [0.0, 0.0, -2.0],
                     event_seq: 1,
+                    helmet_visual_id: 1,
+                    vest_visual_id: 1,
                 },
                 RagdollNpcEntry {
                     npc_id: 3,
@@ -510,6 +514,8 @@ fn roundtrips_every_server_message_variant() {
                     destroyed_zones_mask: (1 << 1) | (1 << 2) | (1 << 3),
                     impulse: [0.0, 2.5, -9.5],
                     event_seq: 4,
+                    helmet_visual_id: 2,
+                    vest_visual_id: 2,
                 },
             ],
         }),
@@ -773,6 +779,8 @@ fn golden_bytes_match_big_endian_header_for_java_parity() {
             destroyed_zones_mask: 0x06,
             impulse: [0.0, 2.0, -8.0],
             event_seq: 0x0012,
+            helmet_visual_id: 1,
+            vest_visual_id: 1,
         }],
     }))
     .unwrap();
@@ -793,7 +801,9 @@ fn golden_bytes_match_big_endian_header_for_java_parity() {
         expected_npc.extend_from_slice(&v.to_be_bytes());
     }
     expected_npc.extend_from_slice(&0x0012_u16.to_be_bytes());
-    assert_eq!(npc_batch.len(), 72);
+    expected_npc.push(1); // helmet_visual_id = 6B47
+    expected_npc.push(1); // vest_visual_id = 6B45
+    assert_eq!(npc_batch.len(), 74);
     assert_eq!(npc_batch, expected_npc);
 
     // Server VehicleHitDecal(0x0F): version=2, disc=0x0F, vid=9, bone="tu", pos=[1,2,-3], norm=[0,0,-1], cal=120.0, kind=Ricochet(1), local_dir=[0.5,0,-0.866], shell_style=0
@@ -871,6 +881,8 @@ fn validates_ragdoll_npc_batch_limits_tags_and_floats() {
         destroyed_zones_mask: 0x01,
         impulse: [1.0, 2.0, -3.0],
         event_seq: 3,
+        helmet_visual_id: 0,
+        vest_visual_id: 0,
     };
 
     // Every NpcPosture discriminant 0..=6 roundtrips cleanly

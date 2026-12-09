@@ -65,9 +65,10 @@ public final class WeaponClientState {
 	public record WeaponFoleyCue(int kind, boolean isM4) {
 	}
 
-	public static final float PUT_AWAY_DURATION_S = 0.25f;
-	public static final float DRAW_DURATION_S = 0.35f;
-	public static final float DRAW_FIRST_DURATION_S = 0.65f;
+	public static final float PUT_AWAY_DURATION_S = 0.38f;
+	public static final float DRAW_DURATION_S = 0.70f;
+	public static final float DRAW_FIRST_DURATION_S = 1.30f;
+	public static final float DRAW_FIRST_FIRE_LOCKOUT_S = 1.10f;
 	public static final float MELEE_BASH_DURATION_S = 0.48f;
 	public static final float TAC_SPRINT_MAX_DURATION_S = 4.0f;
 
@@ -494,7 +495,7 @@ public final class WeaponClientState {
 			startActionAnim(WeaponActionAnim.TACTICAL_TOGGLE, 0.20f);
 		}
 		if (sync.reloadState() > 0 && (prev == null || prev.reloadState() == 0)) {
-			float dur = sync.reloadRemainingMs() > 0 ? sync.reloadRemainingMs() / 1000.0f : 2.15f;
+			float dur = sync.reloadRemainingMs() > 0 ? sync.reloadRemainingMs() / 1000.0f : 3.75f;
 			startActionAnim(
 				sync.reloadState() == 2 ? WeaponActionAnim.RELOAD_DRY : WeaponActionAnim.RELOAD_TACTICAL,
 				dur
@@ -632,7 +633,7 @@ public final class WeaponClientState {
 				this.hotbarPutAwayRemainingS = 0.0f;
 				boolean firstDraw = itemNonce != 0L && drawnWeaponNonces.add(itemNonce);
 				if (firstDraw) {
-					this.drawLockoutS = Math.max(this.drawLockoutS, 0.55f);
+					this.drawLockoutS = Math.max(this.drawLockoutS, DRAW_FIRST_FIRE_LOCKOUT_S);
 					startActionAnim(WeaponActionAnim.DRAW_FIRST, DRAW_FIRST_DURATION_S);
 				} else {
 					this.drawLockoutS = Math.max(this.drawLockoutS, DRAW_DURATION_S);
@@ -667,6 +668,7 @@ public final class WeaponClientState {
 				this.hasLastMuzzleTransform = false;
 				this.hasLastEjectPortPos = false;
 				clearActionAnimInternal();
+				animGraph.cancelAction(0.0f);
 			}
 		} else if (!norm.isEmpty()) {
 			if (heldSlotIndex >= 0) {
@@ -730,7 +732,7 @@ public final class WeaponClientState {
 			physics.setHeat01(0.0f);
 			boolean firstDraw = itemNonce != 0L && drawnWeaponNonces.add(itemNonce);
 			if (firstDraw) {
-				this.drawLockoutS = Math.max(this.drawLockoutS, 0.55f);
+				this.drawLockoutS = Math.max(this.drawLockoutS, DRAW_FIRST_FIRE_LOCKOUT_S);
 				startActionAnim(WeaponActionAnim.DRAW_FIRST, DRAW_FIRST_DURATION_S);
 			} else {
 				this.drawLockoutS = Math.max(this.drawLockoutS, DRAW_DURATION_S);
@@ -983,6 +985,11 @@ public final class WeaponClientState {
 			emitReloadFoleyForCurrentPhase();
 			if (actionAnim != WeaponActionAnim.PUT_AWAY && actionAnimDurationS > 0.0f && actionAnimTimeS >= actionAnimDurationS) {
 				clearActionAnimInternal();
+			} else if (actionAnim == WeaponActionAnim.PUT_AWAY && pendingHotbarSlot < 0
+				&& actionAnimDurationS > 0.0f && actionAnimTimeS >= actionAnimDurationS + 0.25f) {
+				// Safety fallback if the queued hotbar slot stayed on the same firearm.
+				clearActionAnimInternal();
+				animGraph.cancelAction(0.08f);
 			}
 		}
 
@@ -1088,13 +1095,18 @@ public final class WeaponClientState {
 		}
 		String clipName = mapActionToClipName(this.actionAnim);
 		if (clipName != null) {
-			float fade = (this.actionAnim == WeaponActionAnim.PUT_AWAY || this.actionAnim == WeaponActionAnim.MELEE_BASH)
-				? 0.06f
-				: WeaponAnimationGraph.DEFAULT_CROSSFADE_S;
-			if (this.actionAnim == WeaponActionAnim.RELOAD_TACTICAL
+			if (this.actionAnim == WeaponActionAnim.EQUIP || this.actionAnim == WeaponActionAnim.DRAW_FIRST) {
+				// Start draw immediately at stowed frame 0 (fadeInS=0) so rifle never blends from upright idle down then up.
+				animGraph.triggerActionWithTargetDuration(clipName, 0.0f, this.actionAnimDurationS);
+			} else if (this.actionAnim == WeaponActionAnim.PUT_AWAY) {
+				animGraph.triggerActionWithTargetDuration(clipName, 0.04f, this.actionAnimDurationS);
+			} else if (this.actionAnim == WeaponActionAnim.RELOAD_TACTICAL
 				|| this.actionAnim == WeaponActionAnim.RELOAD_DRY) {
-				animGraph.triggerActionWithTargetDuration(clipName, fade, this.actionAnimDurationS);
+				animGraph.triggerActionWithTargetDuration(clipName, WeaponAnimationGraph.DEFAULT_CROSSFADE_S, this.actionAnimDurationS);
 			} else {
+				float fade = this.actionAnim == WeaponActionAnim.MELEE_BASH
+					? 0.06f
+					: WeaponAnimationGraph.DEFAULT_CROSSFADE_S;
 				animGraph.triggerAction(clipName, fade, 1.0f);
 			}
 		} else if (this.actionAnim == WeaponActionAnim.IDLE) {
@@ -1951,9 +1963,7 @@ public final class WeaponClientState {
 			int ready = pendingHotbarSlot;
 			pendingHotbarSlot = -1;
 			hotbarPutAwayRemainingS = 0.0f;
-			if (actionAnim == WeaponActionAnim.PUT_AWAY) {
-				clearActionAnimInternal();
-			}
+			// Keep PUT_AWAY clamped on its stowed pose until setSelectedSlot -> syncHeldItemFromPlayer swaps directly into DRAW/empty!
 			return ready;
 		}
 		return -1;

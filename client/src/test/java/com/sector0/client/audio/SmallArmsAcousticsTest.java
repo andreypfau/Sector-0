@@ -235,7 +235,7 @@ final class SmallArmsAcousticsTest {
 
 	@Test
 	void all52WeaponAndPlayerSoundEventsMatchSoundsJsonOneToOne() throws IOException {
-		assertEquals(68, Sector0AudioEngine.WEAPON_AND_PLAYER_SOUNDS.size());
+		assertEquals(71, Sector0AudioEngine.WEAPON_AND_PLAYER_SOUNDS.size());
 		Set<String> registeredPaths = new HashSet<>();
 		for (SoundEvent ev : Sector0AudioEngine.WEAPON_AND_PLAYER_SOUNDS) {
 			assertNotNull(ev);
@@ -252,8 +252,60 @@ final class SmallArmsAcousticsTest {
 					jsonWeaponPlayerKeys.add(key);
 				}
 			}
-			assertEquals(68, jsonWeaponPlayerKeys.size(), "expected 68 weapon.*/player.*/gear.* keys in sounds.json");
+			assertEquals(71, jsonWeaponPlayerKeys.size(), "expected 71 weapon.*/player.*/gear.* keys in sounds.json");
 			assertEquals(jsonWeaponPlayerKeys, registeredPaths, "registered SoundEvents must match sounds.json 1:1");
 		}
+	}
+
+	@Test
+	void roomAcousticsSolverDistinguishesOpenAirFromStoneBunkerAndWoodRoom() {
+		// 1) Open field -> zero enclosure, zero reverb wet send
+		RoomAcousticsSolver.RoomAcoustics open = RoomAcousticsSolver.probeRoom(
+			0.5, 1.6, 0.5,
+			(x, y, z) -> y < 0,
+			(x, y, z) -> 0.34f
+		);
+		assertEquals(0.0f, open.enclosure01(), 1e-4f);
+		assertEquals(0.0f, RoomAcousticsSolver.computeWetSendGain(open.enclosure01(), open.enclosure01(), 5.0, true), 1e-4f);
+
+		// 2) Single outdoor wall beside player (no roof) -> stays below indoor reverb threshold
+		RoomAcousticsSolver.RoomAcoustics singleWall = RoomAcousticsSolver.probeRoom(
+			0.5, 1.6, 0.5,
+			(x, y, z) -> x == 3 && y >= 0 && y <= 4 && Math.abs(z) <= 3,
+			(x, y, z) -> 0.86f
+		);
+		assertTrue(singleWall.enclosure01() < RoomAcousticsSolver.INDOOR_REVERB_MIN_ENCLOSURE,
+			"single outdoor wall must not trigger indoor reverb, got " + singleWall.enclosure01());
+
+		// 3) Concrete bunker room (8x4x8) -> high enclosure, high reflectivity, strong wet send
+		SolidBlockQuery bunker = (x, y, z) -> Math.abs(x) >= 4 || Math.abs(z) >= 4 || y >= 4 || y < 0;
+		RoomAcousticsSolver.RoomAcoustics stoneRoom = RoomAcousticsSolver.probeRoom(
+			0.5, 1.6, 0.5,
+			bunker,
+			(x, y, z) -> RoomAcousticsSolver.classifyBlockReflectivity("block.minecraft.stone_bricks")
+		);
+		RoomAcousticsSolver.RoomAcoustics woodRoom = RoomAcousticsSolver.probeRoom(
+			0.5, 1.6, 0.5,
+			bunker,
+			(x, y, z) -> RoomAcousticsSolver.classifyBlockReflectivity("block.minecraft.oak_planks")
+		);
+		assertTrue(stoneRoom.enclosure01() > 0.90f, "enclosed bunker should exceed 0.90 enclosure");
+		assertTrue(stoneRoom.reflectivity01() > woodRoom.reflectivity01() + 0.20f, "stone must be brighter than wood");
+		assertTrue(stoneRoom.decayTimeS() > woodRoom.decayTimeS(), "stone room must decay longer than damped wood room");
+		assertTrue(RoomAcousticsSolver.computeWetSendGain(stoneRoom.enclosure01(), stoneRoom.enclosure01(), 2.0, true) > 0.65f);
+
+		// 4) Distance HF air absorption rolls off monotonically past 18 m
+		assertEquals(1.0f, RoomAcousticsSolver.computeDistanceAirAbsorptionGainHf(12.0), 1e-5f);
+		float midHf = RoomAcousticsSolver.computeDistanceAirAbsorptionGainHf(90.0);
+		float farHf = RoomAcousticsSolver.computeDistanceAirAbsorptionGainHf(220.0);
+		assertTrue(midHf < 0.85f && midHf > farHf && farHf <= 0.36f);
+
+		// 5) Reverb eligibility & own-shot helmet floor classification
+		assertTrue(RoomAcousticsSolver.shouldApplyIndoorReverb(Sector0AudioEngine.WEAPON_AK12_SHOT_NEAR.location()));
+		assertTrue(RoomAcousticsSolver.shouldApplyIndoorReverb(Sector0AudioEngine.GRENADE_FRAG_BLAST.location()));
+		assertFalse(RoomAcousticsSolver.shouldApplyIndoorReverb(Sector0AudioEngine.WEAPON_SHOT_TAIL_INDOOR.location()));
+		assertFalse(RoomAcousticsSolver.shouldApplyIndoorReverb(MedicalAudioController.VOICE_HEARTBEAT.location()));
+		assertTrue(RoomAcousticsSolver.isOwnCloseRifleShot(Sector0AudioEngine.WEAPON_AK12_SHOT_NEAR.location(), true));
+		assertFalse(RoomAcousticsSolver.isOwnCloseRifleShot(Sector0AudioEngine.WEAPON_AK12_SHOT_NEAR.location(), false));
 	}
 }

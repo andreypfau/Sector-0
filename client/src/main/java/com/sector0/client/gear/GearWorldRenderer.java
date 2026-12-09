@@ -943,6 +943,61 @@ public final class GearWorldRenderer {
 		);
 	}
 
+	/**
+	 * Submits volumetric 3D Blockbench helmets ({@code 6B47}/{@code Ops-Core FAST}) and plate carriers
+	 * ({@code 6B45}/{@code JPC/AVS}) welded onto armored {@link com.sector0.client.vfx.RagdollNpcManager} NPCs.
+	 */
+	public static void submitNpcGearAttachments(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		net.minecraft.world.phys.Vec3 cam,
+		net.minecraft.client.multiplayer.ClientLevel level,
+		boolean flirActive,
+		java.util.List<com.sector0.client.vfx.RagdollNpcManager.NpcGearAttachment> attachments
+	) {
+		if (poseStack == null || collector == null || cam == null || attachments == null || attachments.isEmpty()) {
+			return;
+		}
+		GearAssetRegistry reg = Sector0ClientMod.gearAssetRegistry();
+		for (var att : attachments) {
+			String itemId;
+			if (att.isHelmet()) {
+				itemId = att.visualId() == Sector0Messages.NPC_HELMET_VISUAL_FAST
+					? EquipmentAssetRegistry.ID_HELMET_OPSCORE_FAST
+					: EquipmentAssetRegistry.ID_HELMET_6B47;
+			} else {
+				itemId = att.visualId() == Sector0Messages.NPC_VEST_VISUAL_JPC
+					? EquipmentAssetRegistry.ID_VEST_JPC_AVS
+					: EquipmentAssetRegistry.ID_VEST_6B45;
+			}
+			GearAssets assets = reg.tryGet(itemId).orElse(null);
+			if (assets == null) {
+				continue;
+			}
+			int light = flirActive
+				? LightCoordsUtil.FULL_BRIGHT
+				: (level != null ? Sector0WorldRenderer.sampleWorldLight(level, att.x(), att.y(), att.z()) : LightCoordsUtil.FULL_BRIGHT);
+			int tint = flirActive ? (att.livingWarm() ? 0xFFDCDCDC : 0xFF888888) : 0xFFFFFFFF;
+			Map<String, Matrix4f> mats = EquipmentWorldRenderer.resolveEquipmentBones(
+				assets.geo(), assets.unitsPerMeter(), Map.of()
+			);
+			poseStack.pushPose();
+			poseStack.translate(att.x() - cam.x, att.y() - cam.y, att.z() - cam.z);
+			poseStack.mulPose(new Matrix4f().rotation(att.rotation()));
+			// RagdollNpcManager faces +Z forward; flip 180 deg Y to match Blockbench -Z forward!
+			poseStack.rotateDegrees(Axis.YP, 180.0f);
+			if (att.isHelmet()) {
+				poseStack.translate(0.0f, -0.23f, 0.0f);
+				poseStack.scale(1.04f, 1.04f, 1.04f);
+			} else {
+				poseStack.translate(0.0f, -0.36f, 0.0f);
+				poseStack.scale(1.06f, 1.02f, 1.08f);
+			}
+			submitGeoGear(poseStack, collector, assets, mats, Set.of(), light, tint);
+			poseStack.popPose();
+		}
+	}
+
 	private static Identifier resolveWhiteTexture() {
 		if (Minecraft.getInstance() != null) {
 			var atlas = Sector0ClientMod.decalAtlas();

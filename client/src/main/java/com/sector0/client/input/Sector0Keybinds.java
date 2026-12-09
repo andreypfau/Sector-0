@@ -5,7 +5,6 @@ import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.audio.Sector0AudioEngine;
 import com.sector0.client.gear.BackpackScreen;
 import com.sector0.client.gear.GearAssetRegistry;
-import com.sector0.client.gear.PlateCarrierScreen;
 import com.sector0.client.hud.Sector0ShadersScreen;
 import com.sector0.client.input.VehicleInputController.InputSnapshot;
 import com.sector0.client.map.ArtilleryMapScreen;
@@ -258,6 +257,8 @@ public final class Sector0Keybinds {
 	}
 
 	private static boolean keybindMigrationDone;
+	private static float lastTrackedCameraYawDeg = Float.NaN;
+	private static float recentCameraYawImpulseDeg;
 
 	private static void migrateStaleKeybindCollisions(Minecraft client) {
 		if (keybindMigrationDone || client == null || client.options == null) {
@@ -1128,9 +1129,8 @@ public final class Sector0Keybinds {
 			weaponMeleeBash = KeyMappingHelper.registerKeyMapping(
 				new KeyMapping("key.sector0.melee_bash", DEFAULT_KEY_MELEE_BASH, weaponCategory)
 			);
-			gearPlateMenu = KeyMappingHelper.registerKeyMapping(
-				new KeyMapping("key.sector0.plate_swap", DEFAULT_KEY_PLATE_SWAP, weaponCategory)
-			);
+			// Tactical gear now lives natively inside the Inventory (E) armor slots; standalone G/П keybind retired.
+			gearPlateMenu = null;
 			gearBackpackOpen = KeyMappingHelper.registerKeyMapping(
 				new KeyMapping("key.sector0.backpack_open", DEFAULT_KEY_BACKPACK_OPEN, weaponCategory)
 			);
@@ -1612,7 +1612,7 @@ public final class Sector0Keybinds {
 			}
 		}
 
-		boolean useDown = client.options.keyUse.isDown();
+		boolean useDown = client.options.keyUse.isDown() || qa.fireSecondary();
 		boolean useRising = (useDown && !prevUseDown) || qa.useItem();
 		boolean attackDown = client.options.keyAttack.isDown();
 		boolean attackRising = attackDown && !prevAttackDown;
@@ -2601,15 +2601,15 @@ public final class Sector0Keybinds {
 			));
 		}
 
-		// Block 5 Tactical Gear: Plate/Armor Menu (G), Open/Close Backpack (B), & Right-Click Timed Equip/Swap
+		// Block 5/8C Tactical Gear: Armor & plates live natively inside Inventory (E); Open/Close Backpack (B) & Right-Click Equip/Swap
 		boolean noScreenOpen = client.gui == null || client.gui.screen() == null;
-		if (noScreenOpen && ((gearPlateMenu != null && gearPlateMenu.consumeClick()) || qa.smoke())) {
+		if (noScreenOpen && qa.smoke()) {
 			if (ws.isCustomizeMode()) {
 				ws.setCustomizeMode(false, -1);
 				Sector0Network.send(new WeaponActionRequest(WeaponClientState.ACTION_TOGGLE_CUSTOMIZE, (byte) -1));
 			}
 			drainKeyClicks(weaponCustomize);
-			client.gui.setScreen(new PlateCarrierScreen());
+			client.gui.setScreen(new net.minecraft.client.gui.screens.inventory.InventoryScreen(client.player));
 			return true;
 		}
 		if (noScreenOpen && ((gearBackpackOpen != null && gearBackpackOpen.consumeClick()) || qa.headlights())) {
@@ -2651,7 +2651,7 @@ public final class Sector0Keybinds {
 						&& (shiftDown || gearSync.frontPlateId().isEmpty())) {
 						Sector0Network.send(new GearActionRequest(Sector0Messages.GEAR_ACTION_SWAP_FRONT_PLATE, selSlot, 0, 0));
 					} else {
-						client.gui.setScreen(new PlateCarrierScreen());
+						client.gui.setScreen(new net.minecraft.client.gui.screens.inventory.InventoryScreen(client.player));
 					}
 					return true;
 				}
@@ -2745,21 +2745,22 @@ public final class Sector0Keybinds {
 			}
 		}
 		parkour.updateAirborneSpaceState(player.onGround(), jumpDown);
-		double[] parkourPos = parkour.step(1.0f / 20.0f, solidParkour);
-		if (parkourPos != null) {
-			player.setPos(parkourPos[0], parkourPos[1], parkourPos[2]);
-			player.setDeltaMovement(0.0, 0.0, 0.0);
-			player.resetFallDistance();
-			if (parkour.pollEffortGruntAtExertionPeak(nowMs, ws.legStamina01(), ws.totalGearKg())) {
-				Sector0ClientMod.audioEngine().playWeaponFoley(
-					client, Sector0AudioEngine.PLAYER_VOICE_CLIMB_GRUNT, 0.44f, 0.96f + (System.nanoTime() & 0x7) * 0.012f
-				);
-			}
-		}
 		ws.pollLandingTransition(
 			player.onGround() || parkour.isActive(),
 			parkour.isLandingAudioSuppressed() ? 0.0f : (float) (dmNow.y * 20.0)
 		);
+
+		// Track recent horizontal camera yaw turn impulse so prone lateral barrel roll naturally follows camera tilt/turn!
+		float curCamYaw = player.getYRot();
+		if (Float.isFinite(lastTrackedCameraYawDeg)) {
+			float dYaw = net.minecraft.util.Mth.wrapDegrees(curCamYaw - lastTrackedCameraYawDeg);
+			if (Math.abs(dYaw) > 0.35f) {
+				recentCameraYawImpulseDeg = Math.clamp(recentCameraYawImpulseDeg * 0.45f + dYaw, -45.0f, 45.0f);
+			} else {
+				recentCameraYawImpulseDeg *= 0.72f;
+			}
+		}
+		lastTrackedCameraYawDeg = curCamYaw;
 
 		// Tactical Combat Roll (CapsLock or QA fpe pulse) — works ARMED AND UNARMED, standing, crouching, or prone!
 		boolean rollPressed = (weaponRoll != null && weaponRoll.consumeClick()) || qa.fpe();
@@ -2767,9 +2768,19 @@ public final class Sector0Keybinds {
 			float moveFwd = (client.options.keyUp.isDown() ? 1.0f : 0.0f) - (client.options.keyDown.isDown() ? 1.0f : 0.0f);
 			float moveRight = (client.options.keyRight.isDown() ? 1.0f : 0.0f) - (client.options.keyLeft.isDown() ? 1.0f : 0.0f);
 			boolean isProneRoll = ws.getLocalStance() == PlayerStance.PRONE;
-			float effRight = isProneRoll
-				? (moveRight < -0.15f ? -1.0f : 1.0f)
-				: ((Math.abs(moveRight) < 0.15f && Math.abs(moveFwd) < 0.15f) ? 0.35f : moveRight);
+			float effRight;
+			if (isProneRoll) {
+				// Prone lateral barrel roll follows camera turn/lean direction first, falling back to A/D strafe (default right).
+				if (Math.abs(recentCameraYawImpulseDeg) >= 2.2f) {
+					effRight = recentCameraYawImpulseDeg < 0.0f ? -1.0f : 1.0f;
+				} else if (Math.abs(moveRight) >= 0.15f) {
+					effRight = moveRight < 0.0f ? -1.0f : 1.0f;
+				} else {
+					effRight = 1.0f;
+				}
+			} else {
+				effRight = (Math.abs(moveRight) < 0.15f && Math.abs(moveFwd) < 0.15f) ? 0.35f : moveRight;
+			}
 			float effFwd = isProneRoll
 				? 0.0f
 				: ((Math.abs(moveRight) < 0.15f && Math.abs(moveFwd) < 0.15f) ? 1.0f : moveFwd);
@@ -2780,7 +2791,7 @@ public final class Sector0Keybinds {
 			float rightZ = -(float) Math.sin(yawRad);
 			float worldDirX = fwdX * effFwd + rightX * effRight;
 			float worldDirZ = fwdZ * effFwd + rightZ * effRight;
-			if (ws.physics().tryStartCombatRoll(isProneRoll, moveRight, moveFwd, worldDirX, worldDirZ)) {
+			if (ws.physics().tryStartCombatRoll(isProneRoll, isProneRoll ? effRight : moveRight, moveFwd, worldDirX, worldDirZ)) {
 				ws.onLocalRollConsumed();
 				ws.setAdsActive(false);
 				ws.setHoldBreathActive(false);
@@ -3680,6 +3691,9 @@ public final class Sector0Keybinds {
 	) {
 		Consumer<ThrowGrenade> netSend = sender != null ? sender : Sector0Network::send;
 		String prevId = GRENADE_CONTROLLER.activeGrenadeId();
+		GrenadeAnimPhase prevPhase = GRENADE_CONTROLLER.phase();
+		boolean prevCooked = GRENADE_CONTROLLER.isCooked();
+		boolean prevUnderhand = GRENADE_CONTROLLER.isUnderhand();
 		GRENADE_CONTROLLER.step(
 			mainHandId,
 			offHandId,
@@ -3692,6 +3706,24 @@ public final class Sector0Keybinds {
 		);
 		String debrisId = GRENADE_CONTROLLER.consumeReleasedUncookedThrowFlag() ? prevId : null;
 		syncGrenadeRendererFromController(debrisId);
+		GrenadeAnimPhase curPhase = GRENADE_CONTROLLER.phase();
+		boolean curCooked = GRENADE_CONTROLLER.isCooked();
+		boolean curUnderhand = GRENADE_CONTROLLER.isUnderhand();
+		// Sync 3P grenade pin-pull / overhand cook / underhand windup / cancel across peers (live network mode only).
+		if (sender == null && (curPhase != prevPhase || curCooked != prevCooked || curUnderhand != prevUnderhand)) {
+			WeaponClientState ws = Sector0ClientMod.weaponClientState();
+			int flags = buildCurrentMovementFlags(ws);
+			if (curPhase == GrenadeAnimPhase.PIN_PULLING) {
+				Sector0Network.send(new PlayerMovementEvent(flags, Sector0Messages.MOVEMENT_EVENT_GRENADE_PIN, (byte) 0, (byte) 0));
+			} else if (curPhase == GrenadeAnimPhase.PIN_HELD || curPhase == GrenadeAnimPhase.THROW_WINDUP) {
+				byte uh = (curUnderhand || (curPhase == GrenadeAnimPhase.PIN_HELD && shiftDown)) ? (byte) 1 : (byte) 0;
+				Sector0Network.send(new PlayerMovementEvent(flags, Sector0Messages.MOVEMENT_EVENT_GRENADE_COOK, uh, (byte) 0));
+			} else if (curPhase == GrenadeAnimPhase.PIN_REINSERTING || curPhase == GrenadeAnimPhase.IDLE) {
+				if (prevPhase == GrenadeAnimPhase.PIN_PULLING || prevPhase == GrenadeAnimPhase.PIN_HELD) {
+					Sector0Network.send(new PlayerMovementEvent(flags, Sector0Messages.MOVEMENT_EVENT_GRENADE_CANCEL, (byte) 0, (byte) 0));
+				}
+			}
+		}
 	}
 
 	private static boolean canOpenUavMissionScreen(LocalPlayer player, ClientWorldState worldState) {
@@ -4079,7 +4111,33 @@ public final class Sector0Keybinds {
 		return flags;
 	}
 
+	/**
+	 * Advances active parkour world coordinates at {@code END_CLIENT_TICK} (after {@code player.tick()} has latched
+	 * previous-tick {@code xo/yo/zo}) so Minecraft's {@code Mth.lerp(partialTick, xo, x)} interpolates parkour smoothly
+	 * at 144+ FPS instead of snapping at 20 Hz.
+	 */
+	public static void stepParkourEndTick(Minecraft client, com.sector0.client.state.DetachedTurretSim.SolidBlockQuery solid) {
+		if (client == null || client.player == null || client.level == null) {
+			return;
+		}
+		ParkourController parkour = Sector0ClientMod.parkourController();
+		double[] parkourPos = parkour.step(1.0f / 20.0f, solid);
+		if (parkourPos != null) {
+			client.player.setPos(parkourPos[0], parkourPos[1], parkourPos[2]);
+			client.player.setDeltaMovement(0.0, 0.0, 0.0);
+			client.player.resetFallDistance();
+			WeaponClientState ws = Sector0ClientMod.weaponClientState();
+			if (parkour.pollEffortGruntAtExertionPeak(System.currentTimeMillis(), ws.legStamina01(), ws.totalGearKg())) {
+				Sector0ClientMod.audioEngine().playWeaponFoley(
+					client, Sector0AudioEngine.PLAYER_VOICE_CLIMB_GRUNT, 0.44f, 0.96f + (System.nanoTime() & 0x7) * 0.012f
+				);
+			}
+		}
+	}
+
 	private static void resetEdges(boolean forceReleasePtt) {
+		lastTrackedCameraYawDeg = Float.NaN;
+		recentCameraYawImpulseDeg = 0.0f;
 		prevUseDown = false;
 		prevShiftDown = false;
 		prevJumpDown = false;

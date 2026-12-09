@@ -364,12 +364,16 @@ public final class WeaponAnimationGraph {
 				clearActionImmediate();
 			} else {
 				AnimationClip act = actOpt.get();
+				boolean holdLast = act.holdOnLastFrame() || "put_away".equals(actionClip);
 				float effectiveSpeed = (actionTargetDurationS > 0.05f && act.lengthSec() > 0.05f)
-					? Math.clamp(act.lengthSec() / actionTargetDurationS, 0.5f, 2.2f)
+					? Math.clamp(act.lengthSec() / actionTargetDurationS, 0.28f, 2.5f)
 					: actionSpeedScale;
 				float prevT = actionStarted ? actionTimeS : -1e-4f;
 				if (!actionCanceling) {
 					actionTimeS += dt * effectiveSpeed;
+					if (holdLast && act.lengthSec() > 1e-4f) {
+						actionTimeS = Math.min(actionTimeS, act.lengthSec());
+					}
 				}
 				actionStarted = true;
 				lastActionProgress01 = act.lengthSec() > 1e-4f
@@ -387,7 +391,7 @@ public final class WeaponAnimationGraph {
 					actionFadeOutElapsedS += dt;
 					float remain = 1.0f - Math.clamp(actionFadeOutElapsedS / Math.max(1e-4f, actionFadeOutDurationS), 0.0f, 1.0f);
 					actWeight *= remain * remain * (3.0f - 2.0f * remain);
-				} else if (!act.loop() && !act.holdOnLastFrame() && act.lengthSec() > 1e-4f) {
+				} else if (!act.loop() && !holdLast && act.lengthSec() > 1e-4f) {
 					float tailStart = Math.max(0.0f, act.lengthSec() - 0.08f);
 					if (actionTimeS > tailStart) {
 						float u = Math.clamp((actionTimeS - tailStart) / Math.max(1e-4f, act.lengthSec() - tailStart), 0.0f, 1.0f);
@@ -417,7 +421,7 @@ public final class WeaponAnimationGraph {
 
 				boolean finished = actionCanceling
 					? (actionFadeOutElapsedS >= actionFadeOutDurationS)
-					: (!act.loop() && !act.holdOnLastFrame() && actionTimeS >= act.lengthSec());
+					: (!act.loop() && !holdLast && actionTimeS >= act.lengthSec());
 				if (finished) {
 					clearActionImmediate();
 				}

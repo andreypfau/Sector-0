@@ -3,6 +3,7 @@ package com.sector0.client.mixin;
 import com.mojang.blaze3d.platform.InputConstants;
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.audio.Sector0AudioEngine;
+import com.sector0.client.gear.InventoryTacticalGearOverlay;
 import com.sector0.client.input.Sector0Keybinds;
 import com.sector0.client.net.Sector0Network;
 import com.sector0.client.protocol.Sector0Messages;
@@ -142,6 +143,13 @@ public abstract class MinecraftMixin {
 	@Inject(method = "startUseItem()V", at = @At("HEAD"), cancellable = true)
 	private void sector0$blockStartUseItemWhileSeated(CallbackInfo ci) {
 		if (Sector0Keybinds.shouldBlockVanillaUseItem()) {
+			ci.cancel();
+			return;
+		}
+		Minecraft mc = (Minecraft) (Object) this;
+		if (mc.player != null
+			&& (InventoryTacticalGearOverlay.isBlockedVanillaArmor(mc.player.getMainHandItem())
+				|| InventoryTacticalGearOverlay.isBlockedVanillaArmor(mc.player.getOffhandItem()))) {
 			ci.cancel();
 		}
 	}

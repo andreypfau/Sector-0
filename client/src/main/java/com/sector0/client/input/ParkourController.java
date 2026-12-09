@@ -99,6 +99,8 @@ public final class ParkourController {
 
 	private MoveKind activeKind = MoveKind.NONE;
 	private float elapsedS;
+	private float renderElapsedS;
+	private long lastRenderNs;
 	private float durationS;
 	private double startX;
 	private double startY;
@@ -111,6 +113,9 @@ public final class ParkourController {
 	private double targetZ;
 	private float dirX;
 	private float dirZ = -1.0f;
+	private boolean hasLedgeAnchors;
+	private final double[] ledgeLeftWorld = new double[3];
+	private final double[] ledgeRightWorld = new double[3];
 	private float cooldownS;
 	private float landingGraceS;
 	private boolean airborneReleasedSpace;
@@ -319,6 +324,8 @@ public final class ParkourController {
 			: (1.0f + Math.clamp(safeKg / 45.0f, 0.0f, 0.10f));
 		this.activeKind = probe.kind();
 		this.elapsedS = 0.0f;
+		this.renderElapsedS = 0.0f;
+		this.lastRenderNs = System.nanoTime();
 		this.durationS = probe.kind().durationS() * weightScale;
 		this.startX = curX;
 		this.startY = curY;
@@ -331,8 +338,60 @@ public final class ParkourController {
 		this.targetZ = probe.targetZ();
 		this.dirX = probe.dirX();
 		this.dirZ = probe.dirZ();
+		this.hasLedgeAnchors = computeLedgeHandAnchorsWorld(probe, curX, curZ, this.ledgeLeftWorld, this.ledgeRightWorld);
 		this.airborneReleasedSpace = false;
 		this.gruntEvaluatedThisMove = false;
+		return true;
+	}
+
+	/**
+	 * Computes world-space left and right palm contact points anchored directly onto the top front rim
+	 * of the probed block ({@code Y = ledgeTopY + 0.035}) so 2-bone arm IK plants hands physically onto
+	 * the obstacle edge while the body rises, pulls up, or vaults over.
+	 */
+	public static boolean computeLedgeHandAnchorsWorld(
+		ProbeResult probe,
+		double playerX,
+		double playerZ,
+		double[] outLeftWorld,
+		double[] outRightWorld
+	) {
+		if (probe == null || !probe.isValid() || outLeftWorld == null || outRightWorld == null
+			|| outLeftWorld.length < 3 || outRightWorld.length < 3) {
+			return false;
+		}
+		int[] step = dominantCardinal(probe.dirX(), probe.dirZ());
+		double rightX = -step[1];
+		double rightZ = step[0];
+		double edgeY = probe.ledgeTopY() + 0.035;
+		double centerX;
+		double centerZ;
+		if (step[0] != 0) {
+			centerX = step[0] > 0 ? (probe.blockX() + 0.10) : (probe.blockX() + 0.90);
+			centerZ = clampToBlockInterior(playerZ, probe.blockZ());
+		} else {
+			centerX = clampToBlockInterior(playerX, probe.blockX());
+			centerZ = step[1] > 0 ? (probe.blockZ() + 0.10) : (probe.blockZ() + 0.90);
+		}
+		if (probe.kind() == MoveKind.VAULT_1B) {
+			// Speed-vault plants the left palm squarely on top of the barrier block!
+			double insetX = centerX + step[0] * 0.24;
+			double insetZ = centerZ + step[1] * 0.24;
+			outLeftWorld[0] = insetX - rightX * 0.14;
+			outLeftWorld[1] = edgeY;
+			outLeftWorld[2] = insetZ - rightZ * 0.14;
+			outRightWorld[0] = insetX + rightX * 0.28;
+			outRightWorld[1] = edgeY + 0.25;
+			outRightWorld[2] = insetZ + rightZ * 0.28;
+			return true;
+		}
+		double halfSpan = 0.24;
+		outLeftWorld[0] = centerX - rightX * halfSpan;
+		outLeftWorld[1] = edgeY;
+		outLeftWorld[2] = centerZ - rightZ * halfSpan;
+		outRightWorld[0] = centerX + rightX * halfSpan;
+		outRightWorld[1] = edgeY;
+		outRightWorld[2] = centerZ + rightZ * halfSpan;
 		return true;
 	}
 
@@ -396,7 +455,9 @@ public final class ParkourController {
 		if (activeKind != MoveKind.NONE) {
 			activeKind = MoveKind.NONE;
 			elapsedS = 0.0f;
+			renderElapsedS = 0.0f;
 			durationS = 0.0f;
+			hasLedgeAnchors = false;
 			cooldownS = POST_COOLDOWN_S;
 			landingGraceS = POST_LANDING_GRACE_S;
 		}
@@ -405,10 +466,44 @@ public final class ParkourController {
 	public void reset() {
 		activeKind = MoveKind.NONE;
 		elapsedS = 0.0f;
+		renderElapsedS = 0.0f;
+		lastRenderNs = 0L;
 		durationS = 0.0f;
+		hasLedgeAnchors = false;
 		cooldownS = 0.0f;
 		landingGraceS = 0.0f;
 		airborneReleasedSpace = false;
+	}
+
+	/**
+	 * Monotonic high-FPS render-frame clock advance (144+ Hz) so parkour skeletal animations,
+	 * world-locked hand IK, and camera tilt match the smoothness of locomotion instead of 20 Hz ticks.
+	 */
+	public void stepRenderFrame(long nowNs) {
+		if (activeKind == MoveKind.NONE || durationS <= 1e-4f) {
+			lastRenderNs = nowNs;
+			return;
+		}
+		if (lastRenderNs == 0L || nowNs <= lastRenderNs) {
+			lastRenderNs = nowNs;
+			renderElapsedS = Math.max(renderElapsedS, elapsedS);
+			return;
+		}
+		float dtS = Math.clamp((nowNs - lastRenderNs) * 1e-9f, 0.0f, 0.05f);
+		lastRenderNs = nowNs;
+		// Advance smoothly ahead of the 20 Hz tick floor, capped at +0.055 s lead so we never overshoot the tick arc.
+		float maxLead = Math.min(durationS, elapsedS + 0.055f);
+		renderElapsedS = Math.clamp(Math.max(elapsedS, renderElapsedS + dtS), 0.0f, maxLead);
+	}
+
+	public boolean copyLedgeHandAnchorsWorld(double[] outLeftWorld, double[] outRightWorld) {
+		if (!isActive() || !hasLedgeAnchors || outLeftWorld == null || outRightWorld == null
+			|| outLeftWorld.length < 3 || outRightWorld.length < 3) {
+			return false;
+		}
+		System.arraycopy(ledgeLeftWorld, 0, outLeftWorld, 0, 3);
+		System.arraycopy(ledgeRightWorld, 0, outRightWorld, 0, 3);
+		return true;
 	}
 
 	/**
@@ -427,36 +522,44 @@ public final class ParkourController {
 			return null;
 		}
 		elapsedS += dt;
+		renderElapsedS = Math.max(renderElapsedS, Math.min(elapsedS, durationS));
 		float p = Math.clamp(elapsedS / durationS, 0.0f, 1.0f);
-		double x;
-		double y;
-		double z;
-		float split = activeKind == MoveKind.CLIMB_2B ? 0.62f : 0.48f;
-		if (p <= split) {
-			float u = smoothstep(p / split);
-			x = lerp(startX, apexX, u);
-			y = lerp(startY, apexY, u);
-			z = lerp(startZ, apexZ, u);
-		} else {
-			float u = smoothstep((p - split) / (1.0f - split));
-			x = lerp(apexX, targetX, u);
-			y = lerp(apexY, targetY, u);
-			z = lerp(apexZ, targetZ, u);
-		}
+		double[] pos = evaluatePositionAt(p);
 		// Anti-clip safety: abort cleanly if a solid block occupies head space at the interpolated point
-		if (solid != null && solid.isSolid((int) Math.floor(x), (int) Math.floor(y + 1.55), (int) Math.floor(z))) {
+		if (solid != null && solid.isSolid((int) Math.floor(pos[0]), (int) Math.floor(pos[1] + 1.55), (int) Math.floor(pos[2]))) {
 			cancel();
 			return null;
 		}
 		if (elapsedS >= durationS) {
 			activeKind = MoveKind.NONE;
 			elapsedS = 0.0f;
+			renderElapsedS = 0.0f;
 			durationS = 0.0f;
+			hasLedgeAnchors = false;
 			cooldownS = POST_COOLDOWN_S;
 			landingGraceS = POST_LANDING_GRACE_S;
 			return new double[] {targetX, targetY, targetZ};
 		}
-		return new double[] {x, y, z};
+		return pos;
+	}
+
+	public double[] evaluatePositionAt(float progress01) {
+		float p = Math.clamp(Float.isFinite(progress01) ? progress01 : 0.0f, 0.0f, 1.0f);
+		float split = activeKind == MoveKind.CLIMB_2B ? 0.62f : 0.48f;
+		if (p <= split) {
+			float u = smoothstep(p / split);
+			return new double[] {
+				lerp(startX, apexX, u),
+				lerp(startY, apexY, u),
+				lerp(startZ, apexZ, u)
+			};
+		}
+		float u = smoothstep((p - split) / (1.0f - split));
+		return new double[] {
+			lerp(apexX, targetX, u),
+			lerp(apexY, targetY, u),
+			lerp(apexZ, targetZ, u)
+		};
 	}
 
 	public boolean isActive() {
@@ -475,7 +578,7 @@ public final class ParkourController {
 		if (activeKind == MoveKind.NONE || durationS <= 1e-4f) {
 			return 0.0f;
 		}
-		return Math.clamp(elapsedS / durationS, 0.0f, 1.0f);
+		return Math.clamp(Math.max(elapsedS, renderElapsedS) / durationS, 0.0f, 1.0f);
 	}
 
 	public float dirX() {

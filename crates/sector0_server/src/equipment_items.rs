@@ -706,8 +706,33 @@ fn apply_slot_replacement(
     fallback_source: Option<RequestSource>,
     commands: &mut Commands,
 ) -> bool {
+    apply_holder_slot_replacement(
+        player,
+        player,
+        target_slot,
+        replacement,
+        game_mode,
+        table_present,
+        vanilla_requests_present,
+        fallback_source,
+        commands,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_holder_slot_replacement(
+    player: Entity,
+    holder: Entity,
+    target_slot: u16,
+    replacement: Option<(ItemStack, u8)>,
+    game_mode: Option<&PlayerGameMode>,
+    table_present: bool,
+    vanilla_requests_present: bool,
+    fallback_source: Option<RequestSource>,
+    commands: &mut Commands,
+) -> bool {
     let slot_ref = SlotRef {
-        holder: player,
+        holder,
         index: target_slot,
     };
     let use_creative = game_mode.is_some_and(|gm| gm.0 == GameMode::Creative)
@@ -780,6 +805,33 @@ pub fn build_equipment_stack_with_custom_nbt(
         template = template.set(Equippable::new(EquippableSlot::Head));
     }
     ItemStack::normalize(template, table)
+}
+
+/// Atomically replaces or clears a slot on any inventory holder owned by `player`
+/// (e.g. `PlayerHolders.cursor` slot `0`).
+#[allow(clippy::too_many_arguments)]
+pub fn replace_holder_slot_stack(
+    player: Entity,
+    holder: Entity,
+    target_slot: u16,
+    replacement: Option<(ItemStack, u8)>,
+    game_mode: Option<&PlayerGameMode>,
+    table_present: bool,
+    vanilla_requests_present: bool,
+    fallback_source: Option<RequestSource>,
+    commands: &mut Commands,
+) -> bool {
+    apply_holder_slot_replacement(
+        player,
+        holder,
+        target_slot,
+        replacement,
+        game_mode,
+        table_present,
+        vanilla_requests_present,
+        fallback_source,
+        commands,
+    )
 }
 
 /// Atomically replaces or clears any player slot (`0..41`, including chest/head armor slots `38`/`39`).

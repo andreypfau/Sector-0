@@ -40,6 +40,48 @@ final class Sector0KeybindsAndBugfixesTest {
 	}
 
 	@Test
+	void inventoryTacticalGearOverlayMapsArmorSlotsShiftClicksAndCreativeIndicesCleanly() {
+		assertNull(Sector0Keybinds.gearPlateMenuKey(), "Standalone G/П gear menu keybind must be retired");
+		assertEquals(com.sector0.client.gear.InventoryTacticalGearOverlay.TACTICAL_HELMET,
+			com.sector0.client.gear.InventoryTacticalGearOverlay.tacticalSlotFromArmorInvIndex(39));
+		assertEquals(com.sector0.client.gear.InventoryTacticalGearOverlay.TACTICAL_VEST,
+			com.sector0.client.gear.InventoryTacticalGearOverlay.tacticalSlotFromArmorInvIndex(38));
+		assertEquals(com.sector0.client.gear.InventoryTacticalGearOverlay.TACTICAL_FRONT_PLATE,
+			com.sector0.client.gear.InventoryTacticalGearOverlay.tacticalSlotFromArmorInvIndex(37));
+		assertEquals(com.sector0.client.gear.InventoryTacticalGearOverlay.TACTICAL_BACK_PLATE,
+			com.sector0.client.gear.InventoryTacticalGearOverlay.tacticalSlotFromArmorInvIndex(36));
+
+		// Plates require worn vest; helmet/vest/backpack route to exact GearActionRequest kinds
+		assertEquals(-1, com.sector0.client.gear.InventoryTacticalGearOverlay.resolveEquipActionForSlot(
+			com.sector0.client.gear.InventoryTacticalGearOverlay.TACTICAL_FRONT_PLATE, "plate_steel_5", false));
+		assertEquals(com.sector0.client.protocol.Sector0Messages.GEAR_ACTION_SWAP_FRONT_PLATE,
+			com.sector0.client.gear.InventoryTacticalGearOverlay.resolveEquipActionForSlot(
+				com.sector0.client.gear.InventoryTacticalGearOverlay.TACTICAL_FRONT_PLATE, "plate_steel_5", true));
+		assertEquals(com.sector0.client.protocol.Sector0Messages.GEAR_ACTION_EQUIP_BACKPACK,
+			com.sector0.client.gear.InventoryTacticalGearOverlay.resolveEquipActionForSlot(
+				com.sector0.client.gear.InventoryTacticalGearOverlay.TACTICAL_BACKPACK, "backpack_tactical_med", false));
+
+		// Shift-click fills empty front pocket first, then back pocket when front is occupied!
+		var vestFrontOnly = new com.sector0.client.protocol.Sector0Messages.PlayerGearSync(
+			1, "", 0, "vest_6b45", 255, "plate_ceramic_4", 255, "", 0, "", 0, 0, 255, 0
+		);
+		assertEquals(com.sector0.client.protocol.Sector0Messages.GEAR_ACTION_SWAP_BACK_PLATE,
+			com.sector0.client.gear.InventoryTacticalGearOverlay.resolveShiftClickAction("plate_steel_5", vestFrontOnly));
+		var vestNoPlates = new com.sector0.client.protocol.Sector0Messages.PlayerGearSync(
+			1, "", 0, "vest_6b45", 255, "", 0, "", 0, "", 0, 0, 255, 0
+		);
+		assertEquals(com.sector0.client.protocol.Sector0Messages.GEAR_ACTION_SWAP_FRONT_PLATE,
+			com.sector0.client.gear.InventoryTacticalGearOverlay.resolveShiftClickAction("plate_steel_5", vestNoPlates));
+
+		// Creative gear index parity with Rust server (0..9)
+		assertEquals(0, com.sector0.client.gear.InventoryTacticalGearOverlay.creativeGearIndex("helmet_6b47"));
+		assertEquals(2, com.sector0.client.gear.InventoryTacticalGearOverlay.creativeGearIndex("vest_6b45"));
+		assertEquals(6, com.sector0.client.gear.InventoryTacticalGearOverlay.creativeGearIndex("plate_steel_5"));
+		assertEquals(9, com.sector0.client.gear.InventoryTacticalGearOverlay.creativeGearIndex("backpack_raid_large"));
+		assertEquals(-1, com.sector0.client.gear.InventoryTacticalGearOverlay.creativeGearIndex("unknown_item"));
+	}
+
+	@Test
 	void landingAudioIgnoresFlatJumpsTriggersOnRealDropsAndEnforcesCooldown() {
 		WeaponProceduralPhysics phys = new WeaponProceduralPhysics();
 		// Normal flat-ground jump: 0.48 s airborne, peak downward speed 4.3 m/s -> ZERO heavy landing sound!
@@ -153,5 +195,20 @@ final class Sector0KeybindsAndBugfixesTest {
 				assertEquals('S', hdr[3], "Invalid OggS magic in " + rel);
 			}
 		}
+	}
+
+	@Test
+	void creativeSurvivalTabSlotWrapperIndicesMapToArmorNotHotbar() {
+		// CreativeModeInventoryScreen$SlotWrapper stores InventoryMenu index (5..8=armor, 9..35=main, 36..44=hotbar, 45=offhand)
+		assertEquals(39, com.sector0.client.gear.InventoryTacticalGearOverlay.resolveCreativeMenuSlotIndex(5, null)); // HEAD
+		assertEquals(38, com.sector0.client.gear.InventoryTacticalGearOverlay.resolveCreativeMenuSlotIndex(6, null)); // CHEST
+		assertEquals(37, com.sector0.client.gear.InventoryTacticalGearOverlay.resolveCreativeMenuSlotIndex(7, null)); // LEGS
+		assertEquals(36, com.sector0.client.gear.InventoryTacticalGearOverlay.resolveCreativeMenuSlotIndex(8, null)); // FEET
+		assertEquals(9, com.sector0.client.gear.InventoryTacticalGearOverlay.resolveCreativeMenuSlotIndex(9, null));
+		assertEquals(35, com.sector0.client.gear.InventoryTacticalGearOverlay.resolveCreativeMenuSlotIndex(35, null));
+		assertEquals(0, com.sector0.client.gear.InventoryTacticalGearOverlay.resolveCreativeMenuSlotIndex(36, null));  // Hotbar 0 (NOT FEET!)
+		assertEquals(3, com.sector0.client.gear.InventoryTacticalGearOverlay.resolveCreativeMenuSlotIndex(39, null));  // Hotbar 3 (NOT HEAD!)
+		assertEquals(8, com.sector0.client.gear.InventoryTacticalGearOverlay.resolveCreativeMenuSlotIndex(44, null));  // Hotbar 8
+		assertEquals(40, com.sector0.client.gear.InventoryTacticalGearOverlay.resolveCreativeMenuSlotIndex(45, null)); // Offhand
 	}
 }

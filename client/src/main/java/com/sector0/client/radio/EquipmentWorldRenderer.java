@@ -563,6 +563,24 @@ public final class EquipmentWorldRenderer {
 		return new float[] {localStickLeftX, localStickLeftY, localStickRightX, localStickRightY};
 	}
 
+	public static boolean localGrenadeUnderhand() {
+		return localGrenadeUnderhand;
+	}
+
+	public static float localGrenadePinPullProgressSmooth01() {
+		if (localGrenadePhase == GrenadeAnimPhase.IDLE) {
+			return 0.0f;
+		}
+		if (localGrenadePhase == GrenadeAnimPhase.PIN_PULLING) {
+			float sub = localGrenadeTickSyncNs > 0L
+				? Math.clamp((System.nanoTime() - localGrenadeTickSyncNs) * 1.0e-9f, 0.0f, 0.06f)
+				: 0.0f;
+			float dur = Math.max(0.05f, localGrenadePhaseDurationS);
+			return Math.clamp((localGrenadePhaseElapsedS + sub) / dur, 0.0f, 1.0f);
+		}
+		return localGrenadePinPullProgress01;
+	}
+
 	public static void setLocalGrenadeHandState(String grenadeId, float pinPullProgress01, boolean spoonPopped) {
 		String cleanId = EquipmentAssetRegistry.isGrenadeItemId(grenadeId) ? grenadeId : null;
 		float clamped = Float.isFinite(pinPullProgress01) ? Math.clamp(pinPullProgress01, 0.0f, 1.0f) : 0.0f;
@@ -934,7 +952,7 @@ public final class EquipmentWorldRenderer {
 		long nowMs
 	) {
 		if (isLocal && isLocalGrenadePinPulled()) {
-			return new GrenadeHandPose(true, localGrenadePinPullProgress01, localGrenadeSpoonPopped);
+			return new GrenadeHandPose(true, localGrenadePinPullProgressSmooth01(), localGrenadeSpoonPopped);
 		}
 		EntityGrenadeAnimState tracked = ENTITY_GRENADE_STATES.get(entityId);
 		boolean pinPulled = (tracked != null && tracked.pinPulled)
@@ -3002,7 +3020,7 @@ public final class EquipmentWorldRenderer {
 			} else if (MedicalAssetRegistry.isMedicalOrProvision(twoHandId)) {
 				ItemStack medStack = twoHandId.equals(rawRightId) ? state.rightHandItemStack : state.leftHandItemStack;
 				submitArticulatedTwoHandMedical(
-					skel, poseStack, collector, packedLight, twoHandId, medStack, medAnim, nowMs
+					skel, poseStack, collector, packedLight, twoHandId, medStack, medAnim, isLocal, state.id, worldState, nowMs
 				);
 			} else {
 				submitArticulatedTwoHandEquipment(
@@ -3036,21 +3054,25 @@ public final class EquipmentWorldRenderer {
 		if (rawRightId != null && !WeaponAssetRegistry.isWeaponId(rawRightId)) {
 			renderedAny |= submitArticulatedSingleHandAny(
 				skel, poseStack, collector, packedLight, state, HumanoidArm.RIGHT, rawRightId,
-				state.rightHandItemStack, radioState, peerRadio, peerUav, medAnim, isLocal, nowMs, hurtTint
+				state.rightHandItemStack, radioState, peerRadio, peerUav, worldState, bodyActionKind, medAnim, isLocal, nowMs, hurtTint
 			);
 		}
 		if (rawLeftId != null && !WeaponAssetRegistry.isWeaponId(rawLeftId)) {
 			renderedAny |= submitArticulatedSingleHandAny(
 				skel, poseStack, collector, packedLight, state, HumanoidArm.LEFT, rawLeftId,
-				state.leftHandItemStack, radioState, peerRadio, peerUav, medAnim, isLocal, nowMs, hurtTint
+				state.leftHandItemStack, radioState, peerRadio, peerUav, worldState, bodyActionKind, medAnim, isLocal, nowMs, hurtTint
 			);
 		}
 		if (!renderedAny && medAnim != MedicalClientState.ANIM_NONE && MedicalAssetRegistry.isMedicalOrProvision(medAnimItem)) {
 			ItemStack st = state.mainArm == HumanoidArm.RIGHT ? state.rightHandItemStack : state.leftHandItemStack;
 			if (HeldItemPoseLibrary.isTwoHandedHeldItem(medAnimItem)) {
-				submitArticulatedTwoHandMedical(skel, poseStack, collector, packedLight, medAnimItem, st, medAnim, nowMs);
+				submitArticulatedTwoHandMedical(
+					skel, poseStack, collector, packedLight, medAnimItem, st, medAnim, isLocal, state.id, worldState, nowMs
+				);
 			} else {
-				submitArticulatedSingleHandMedical(skel, poseStack, collector, packedLight, state.mainArm, medAnimItem, st, medAnim, nowMs);
+				submitArticulatedSingleHandMedical(
+					skel, poseStack, collector, packedLight, state.mainArm, medAnimItem, st, medAnim, isLocal, state.id, worldState, nowMs
+				);
 			}
 		}
 	}
@@ -3238,6 +3260,40 @@ public final class EquipmentWorldRenderer {
 		}
 	}
 
+	private record ResolvedProvisionTiming(ProvisionLoopController.Phase phase, float phaseU, int remainingCharges) {
+	}
+
+	private static ResolvedProvisionTiming resolveProvisionTimingForEntity(
+		String itemId,
+		int peerAnimKind,
+		boolean isLocal,
+		int entityId,
+		ClientWorldState worldState,
+		long nowMs
+	) {
+		if (peerAnimKind != MedicalClientState.ANIM_SELF_EAT_DRINK) {
+			return new ResolvedProvisionTiming(ProvisionLoopController.Phase.IDLE, 0.0f, -1);
+		}
+		if (isLocal) {
+			ProvisionLoopController prov = Sector0ClientMod.provisionLoopController();
+			if (prov.isActive()) {
+				float dur = Math.max(0.05f, prov.currentPhaseDurationS());
+				float u = Math.clamp(prov.renderPhaseTimeS() / dur, 0.0f, 1.0f);
+				return new ResolvedProvisionTiming(prov.phase(), u, prov.localRemainingCharges());
+			}
+		}
+		float elapsedS = worldState != null
+			? worldState.peerMedicalVisualElapsedSec(entityId, System.nanoTime())
+			: ((nowMs % 3000L) * 0.001f);
+		float openDur = Math.max(0.05f, ProvisionLoopController.phaseDurationS(itemId, ProvisionLoopController.Phase.OPENING));
+		if (elapsedS < openDur) {
+			return new ResolvedProvisionTiming(ProvisionLoopController.Phase.OPENING, Math.clamp(elapsedS / openDur, 0.0f, 1.0f), -1);
+		}
+		float consumeDur = Math.max(0.05f, ProvisionLoopController.phaseDurationS(itemId, ProvisionLoopController.Phase.CONSUMING));
+		float cycU = ((elapsedS - openDur) % consumeDur) / consumeDur;
+		return new ResolvedProvisionTiming(ProvisionLoopController.Phase.CONSUMING, Math.clamp(cycU, 0.0f, 1.0f), -1);
+	}
+
 	private static void submitArticulatedTwoHandMedical(
 		ArticulatedSkeleton11 skel,
 		PoseStack poseStack,
@@ -3246,6 +3302,9 @@ public final class EquipmentWorldRenderer {
 		String itemId,
 		ItemStack stack,
 		int peerAnimKind,
+		boolean isLocal,
+		int entityId,
+		ClientWorldState worldState,
 		long nowMs
 	) {
 		MedicalModelAssets med = Sector0ClientMod.medicalAssetRegistry().tryGetByItemId(itemId).orElse(null);
@@ -3254,14 +3313,18 @@ public final class EquipmentWorldRenderer {
 		}
 		float animTime = (nowMs & 0xFFFFFL) * 0.001f;
 		String clip = pickMedicalClip(med, itemId, peerAnimKind);
+		ResolvedProvisionTiming provTiming = null;
+		if (MedicalAssetRegistry.isProvisionItem(itemId)) {
+			provTiming = resolveProvisionTimingForEntity(itemId, peerAnimKind, isLocal, entityId, worldState, nowMs);
+			if (provTiming.phase() != ProvisionLoopController.Phase.IDLE) {
+				clip = ProvisionLoopController.clipNameFor(itemId, provTiming.phase());
+				animTime = provTiming.phaseU() * Math.max(0.05f, ProvisionLoopController.phaseDurationS(itemId, provTiming.phase()));
+			}
+		}
 		Map<String, BoneMotion> motions = new LinkedHashMap<>(med.animations().sampleAll(clip, animTime));
 		motions.remove("root");
-		if (MedicalAssetRegistry.isProvisionItem(itemId)) {
-			ProvisionLoopController.Phase peerPhase = peerAnimKind == MedicalClientState.ANIM_SELF_EAT_DRINK
-				? ProvisionLoopController.Phase.CONSUMING
-				: ProvisionLoopController.Phase.IDLE;
-			float cycU = ((nowMs % 1500L) / 1500.0f);
-			applyProvisionStateBoneMotions(motions, itemId, stack, -1, peerPhase, cycU);
+		if (provTiming != null) {
+			applyProvisionStateBoneMotions(motions, itemId, stack, provTiming.remainingCharges(), provTiming.phase(), provTiming.phaseU());
 		}
 		Map<String, Matrix4f> boneMats = resolveEquipmentBones(med.geo(), med.unitsPerMeter(), motions);
 		GeoBounds b = computeGeoModelBounds(med.geo(), med.unitsPerMeter(), Map.of());
@@ -3298,6 +3361,8 @@ public final class EquipmentWorldRenderer {
 		RadioClientState radioState,
 		PeerRadioVisual peerRadio,
 		PeerUavVisualEntry peerUav,
+		ClientWorldState worldState,
+		int bodyActionKind,
 		int peerAnimKind,
 		boolean isLocal,
 		long nowMs,
@@ -3314,7 +3379,9 @@ public final class EquipmentWorldRenderer {
 			);
 		}
 		if (MedicalAssetRegistry.isMedicalOrProvision(itemId)) {
-			submitArticulatedSingleHandMedical(skel, poseStack, collector, packedLight, arm, itemId, stack, peerAnimKind, nowMs);
+			submitArticulatedSingleHandMedical(
+				skel, poseStack, collector, packedLight, arm, itemId, stack, peerAnimKind, isLocal, state.id, worldState, nowMs
+			);
 			return true;
 		}
 		if (!EquipmentAssetRegistry.isSector0ItemId(itemId)) {
@@ -3401,9 +3468,23 @@ public final class EquipmentWorldRenderer {
 		poseStack.mulPose(foreM);
 		if (EquipmentAssetRegistry.isGrenadeItemId(itemId)) {
 			GrenadeHandPose gPose = resolveEntityGrenadeHandPose(state.id, isLocal, peerUav, nowMs);
-			Map<String, BoneMotion> motions = buildGrenadeHandMotions(gPose.pinPullProgress01());
+			float pinP = gPose.pinPullProgress01();
+			boolean spoonOff = gPose.spoonPopped();
+			if (!isLocal) {
+				if (bodyActionKind == Sector0Messages.BODY_ACTION_GRENADE_PIN) {
+					float bodyP = worldState != null
+						? worldState.bodyAnimState(state.id).map(body -> body.actionProgressQ() / 255.0f).orElse(0.5f)
+						: 0.5f;
+					pinP = Math.max(pinP, bodyP);
+				} else if (bodyActionKind == Sector0Messages.BODY_ACTION_GRENADE_COOK
+					|| bodyActionKind == Sector0Messages.BODY_ACTION_GRENADE_WINDUP_UNDERHAND) {
+					pinP = 1.0f;
+					spoonOff = true;
+				}
+			}
+			Map<String, BoneMotion> motions = buildGrenadeHandMotions(pinP);
 			Map<String, Matrix4f> boneMats = resolveEquipmentBones(ord.geo(), ord.meta().unitsPerMeter(), motions);
-			Set<String> hidden = computeHiddenGrenadeHandBones(gPose.spoonPopped());
+			Set<String> hidden = computeHiddenGrenadeHandBones(spoonOff);
 			float scale = 0.34f;
 			float pitchDeg = -86.0f;
 			Vector3f sock = computeThirdPersonWristSocketLocal(b.halfSpanY(), b.halfSpanZ(), scale, pitchDeg, sideSign);
@@ -3444,6 +3525,9 @@ public final class EquipmentWorldRenderer {
 		String itemId,
 		ItemStack stack,
 		int peerAnimKind,
+		boolean isLocal,
+		int entityId,
+		ClientWorldState worldState,
 		long nowMs
 	) {
 		MedicalModelAssets med = Sector0ClientMod.medicalAssetRegistry().tryGetByItemId(itemId).orElse(null);
@@ -3452,39 +3536,71 @@ public final class EquipmentWorldRenderer {
 		}
 		float animTime = (nowMs & 0xFFFFFL) * 0.001f;
 		String clip = pickMedicalClip(med, itemId, peerAnimKind);
+		ResolvedProvisionTiming provTiming = null;
+		boolean syringe = MedicalAssetRegistry.isSyringeItem(itemId);
+		boolean injectingNow = syringe && peerAnimKind == MedicalClientState.ANIM_SELF_INJECT;
+		float injectP = 0.0f;
+		float injectDoseFrac = 1.0f;
+		if (MedicalAssetRegistry.isProvisionItem(itemId)) {
+			provTiming = resolveProvisionTimingForEntity(itemId, peerAnimKind, isLocal, entityId, worldState, nowMs);
+			if (provTiming.phase() != ProvisionLoopController.Phase.IDLE) {
+				clip = ProvisionLoopController.clipNameFor(itemId, provTiming.phase());
+				animTime = provTiming.phaseU() * Math.max(0.05f, ProvisionLoopController.phaseDurationS(itemId, provTiming.phase()));
+			}
+		} else if (injectingNow) {
+			if (isLocal && Sector0ClientMod.medicalUseAnimController().isActive()) {
+				var useAnim = Sector0ClientMod.medicalUseAnimController();
+				injectP = useAnim.progress01();
+				injectDoseFrac = useAnim.startDoseFrac01();
+			} else {
+				float elapsedS = worldState != null
+					? worldState.peerMedicalVisualElapsedSec(entityId, System.nanoTime())
+					: ((nowMs % 1650L) * 0.001f);
+				injectP = Math.clamp(elapsedS / MedicalPoseAnimator.FirstPersonUseAnimController.INJECT_DURATION_S, 0.0f, 1.0f);
+			}
+		}
 		Map<String, BoneMotion> motions = new LinkedHashMap<>(med.animations().sampleAll(clip, animTime));
 		motions.remove("root");
-		if (MedicalAssetRegistry.isBlisterItem(itemId) && stack != null && !stack.isEmpty()) {
+		if (injectingNow) {
+			motions.putAll(MedicalPoseAnimator.computeSyringeInjectBoneMotions(injectP, injectDoseFrac));
+		} else if (MedicalAssetRegistry.isBlisterItem(itemId) && stack != null && !stack.isEmpty()) {
 			motions.putAll(MedicalAssetRegistry.buildBlisterStateBoneMotions(
 				itemId, MedicalAssetRegistry.readBlisterMask(stack)
 			));
-		} else if (MedicalAssetRegistry.isProvisionItem(itemId)) {
-			ProvisionLoopController.Phase peerPhase = peerAnimKind == MedicalClientState.ANIM_SELF_EAT_DRINK
-				? ProvisionLoopController.Phase.CONSUMING
-				: ProvisionLoopController.Phase.IDLE;
-			float cycU = ((nowMs % 1500L) / 1500.0f);
-			applyProvisionStateBoneMotions(motions, itemId, stack, -1, peerPhase, cycU);
+		} else if (provTiming != null) {
+			applyProvisionStateBoneMotions(motions, itemId, stack, provTiming.remainingCharges(), provTiming.phase(), provTiming.phaseU());
 		}
 		Map<String, Matrix4f> boneMats = resolveEquipmentBones(med.geo(), med.unitsPerMeter(), motions);
 		GeoBounds b = computeGeoModelBounds(med.geo(), med.unitsPerMeter(), Map.of());
 		float sideSign = arm == HumanoidArm.RIGHT ? 1.0f : -1.0f;
 		Matrix4f foreM = arm == HumanoidArm.RIGHT ? skel.rArmLM() : skel.lArmLM();
+		boolean drinkProvision = MedicalAssetRegistry.isDrinkProvision(itemId);
+		boolean drinkingNow = drinkProvision && peerAnimKind == MedicalClientState.ANIM_SELF_EAT_DRINK
+			&& provTiming != null && provTiming.phase() == ProvisionLoopController.Phase.CONSUMING;
 		float scale = (MedicalAssetRegistry.ID_ADRENALINE_SYRINGE.equals(itemId) || MedicalAssetRegistry.ID_MORPHINE_SYRINGE.equals(itemId))
-			? 0.90f
-			: 0.80f;
+			? 0.96f
+			: (drinkProvision ? 0.54f : 0.80f);
 		boolean flatCard = MedicalAssetRegistry.isBlisterItem(itemId)
 			|| MedicalAssetRegistry.ID_FIELD_PLASTER.equals(itemId)
 			|| MedicalAssetRegistry.ID_RATION_BAR.equals(itemId);
-		boolean syringe = MedicalAssetRegistry.isSyringeItem(itemId);
-		float pitchDeg = syringe ? -18.0f : (flatCard ? -48.0f : -86.0f);
+		// Orient syringe cleanly along thumb-forefinger grip; tilt drinks toward mouth when sipping so spout clears 1P crosshair & centers on 3P lips!
+		float pitchDeg = syringe
+			? (injectingNow ? -96.0f : -78.0f)
+			: (flatCard ? -48.0f : (drinkingNow ? -46.0f : -86.0f));
 		Vector3f sock = computeThirdPersonWristSocketLocal(b.halfSpanY(), b.halfSpanZ(), scale, pitchDeg, sideSign);
 
 		poseStack.pushPose();
 		poseStack.mulPose(foreM);
-		poseStack.translate(sock.x, sock.y, sock.z);
+		if (drinkingNow) {
+			// Seat drink body right into palm so canteen/bottle centers squarely at 3P lips and stays cleanly below 1P crosshair
+			poseStack.translate(sock.x, sock.y + 0.055f, sock.z + 0.012f);
+		} else {
+			poseStack.translate(sock.x, sock.y, sock.z);
+		}
 		if (syringe) {
 			poseStack.rotateDegrees(Axis.XP, pitchDeg);
-			poseStack.rotateDegrees(Axis.YP, sideSign * -18.0f);
+			poseStack.rotateDegrees(Axis.ZP, sideSign * (injectingNow ? 74.0f : 42.0f));
+			poseStack.rotateDegrees(Axis.YP, sideSign * (injectingNow ? -24.0f : -14.0f));
 		} else if (flatCard) {
 			poseStack.rotateDegrees(Axis.XP, pitchDeg);
 			poseStack.rotateDegrees(Axis.YP, sideSign * -14.0f);

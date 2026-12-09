@@ -60,7 +60,8 @@ use crate::medical_plugin::{
 };
 use crate::net_bridge::{broadcast_sector0, send_sector0_to_player};
 use crate::npc_plugin::{
-    PROVING_GROUND_NPC_SPAWNS, RagdollNpc, spawn_proving_ground_npcs, spawn_ragdoll_npc,
+    NpcArmorPreset, PROVING_GROUND_NPC_SPAWNS, RagdollNpc, spawn_proving_ground_npcs,
+    spawn_ragdoll_npc_with_armor,
 };
 use crate::proving_ground::{
     GROUND_SURFACE_Y, PLAYER_ABRAMS_SPAWN, ProvingGroundState, SUPPLY_PAD_POS, SupplyZones,
@@ -180,7 +181,7 @@ enum S0Branch {
     SpawnPreset(&'static str, u8),
     Target,
     TargetPreset(&'static str),
-    Npc,
+    Npc(NpcArmorPreset),
     Ammo,
     AmmoPreset(&'static str),
     Reset,
@@ -290,7 +291,22 @@ fn build_s0_command(
             .runs(S0Branch::TargetPreset(id))
             .id()?;
     }
-    let _ = r.literal(root, "npc").runs(S0Branch::Npc).id()?;
+    let npc_root = r
+        .literal(root, "npc")
+        .runs(S0Branch::Npc(NpcArmorPreset::None))
+        .id()?;
+    for (lit, preset) in [
+        ("none", NpcArmorPreset::None),
+        ("helmet", NpcArmorPreset::Helmet),
+        ("light", NpcArmorPreset::Light),
+        ("jpc", NpcArmorPreset::Light),
+        ("medium", NpcArmorPreset::Medium),
+        ("6b45", NpcArmorPreset::Medium),
+        ("heavy", NpcArmorPreset::Heavy),
+        ("armored", NpcArmorPreset::Heavy),
+    ] {
+        let _ = r.literal(npc_root, lit).runs(S0Branch::Npc(preset)).id()?;
+    }
     let ammo = r.literal(root, "ammo").id()?;
     let ammo_slot = r
         .arg(ammo, "slot_or_id", StringArgument::Word)
@@ -833,7 +849,7 @@ fn run_s0_command(
             );
             Ok(vid as i32)
         }
-        S0Branch::Npc => {
+        S0Branch::Npc(armor_preset) => {
             let mut existing: Vec<(Entity, u32, bool)> = world
                 .npcs
                 .iter()
@@ -878,17 +894,22 @@ fn run_s0_command(
                 })
                 .unwrap_or(raw_pos.y);
             let spawn_pos = glam::DVec3::new(raw_pos.x, ground_y, raw_pos.z);
-            let npc_id = spawn_ragdoll_npc(
+            let npc_id = spawn_ragdoll_npc_with_armor(
                 &mut commands,
                 &mut world.next_ids,
                 &mut world.packets,
                 &sessions,
                 spawn_pos,
                 0.0,
+                armor_preset,
             );
             output.success(
                 &call.invocation,
-                format!("Создан тестовый пехотинец #{npc_id}").into_text(),
+                format!(
+                    "Создан пехотинец #{npc_id} ({})",
+                    armor_preset.display_ru()
+                )
+                .into_text(),
                 Feedback::Source,
             );
             Ok(npc_id as i32)

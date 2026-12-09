@@ -2601,6 +2601,60 @@ public final class RagdollNpcManager {
 	}
 
 	/**
+	 * World-space head/torso attachment point for rendering real 3D Blockbench helmets and plate carriers on armored NPCs.
+	 */
+	public record NpcGearAttachment(
+		int npcId,
+		double x,
+		double y,
+		double z,
+		Quaternionf rotation,
+		boolean isHelmet,
+		int visualId,
+		boolean livingWarm,
+		float deadAgeS
+	) {
+	}
+
+	/**
+	 * Collects live interpolated 3D gear attachment transforms for armored NPCs (standing, leaning, knocked down, or ragdolled).
+	 */
+	public void collectNpcGearAttachments(float partialTick, List<NpcGearAttachment> out, IntPredicate livingNpcVisibility) {
+		Objects.requireNonNull(out, "out");
+		float pt = Float.isFinite(partialTick) ? Math.clamp(partialTick, 0.0f, 1.0f) : 1.0f;
+		for (TrackedNpc npc : npcs.values()) {
+			RagdollNpcEntry entry = npc.latestEntry;
+			if (entry == null || (entry.helmetVisualId() == 0 && entry.vestVisualId() == 0)) {
+				continue;
+			}
+			boolean warm = npc.isLiving();
+			if (warm && livingNpcVisibility != null && !livingNpcVisibility.test(npc.npcId)) {
+				continue;
+			}
+			if (entry.helmetVisualId() > 0 && !npc.isHeadDestroyed()) {
+				LimbPose lp = npc.limbs[SoldierLimb.HEAD.index];
+				if (lp.visible) {
+					double lx = InterpolationMath.lerp(lp.prevX, lp.x, pt);
+					double ly = InterpolationMath.lerp(lp.prevY, lp.y, pt);
+					double lz = InterpolationMath.lerp(lp.prevZ, lp.z, pt);
+					Quaternionf rot = lp.prevRot.slerp(lp.rot, pt, new Quaternionf());
+					out.add(new NpcGearAttachment(npc.npcId, lx, ly, lz, rot, true, entry.helmetVisualId(), warm, npc.deadAgeS));
+				}
+			}
+			if (entry.vestVisualId() > 0 && !npc.hasTornTorsoCavity()) {
+				LimbPose lp = npc.limbs[SoldierLimb.TORSO.index];
+				if (lp.visible) {
+					double lx = InterpolationMath.lerp(lp.prevX, lp.x, pt);
+					double ly = InterpolationMath.lerp(lp.prevY, lp.y, pt);
+					double lz = InterpolationMath.lerp(lp.prevZ, lp.z, pt);
+					Quaternionf rot = lp.prevRot.slerp(lp.rot, pt, new Quaternionf());
+					out.add(new NpcGearAttachment(npc.npcId, lx, ly, lz, rot, false, entry.vestVisualId(), warm, npc.deadAgeS));
+				}
+			}
+		}
+	}
+
+	/**
 	 * Collects all interpolated multi-part voxel soldier boxes, torn-torso cavity walls,
 	 * neck stumps, severed detached limbs, and crimson gibs for the current render frame.
 	 */

@@ -227,14 +227,17 @@ final class WeaponAnimationGraphTest {
 		assertEquals(WeaponClientState.WeaponActionAnim.DRAW_FIRST, ws.actionAnim());
 		assertTrue(ws.hasPlayedDrawFirst(7777L));
 
-		// Rapid switch 1 -> 2 -> 3 during put_away defers cleanly without deadlock and lands on slot 3!
+		// Rapid switch 1 -> 2 -> 3 during put_away (0.38 s) defers cleanly without deadlock and lands on slot 3!
 		assertTrue(ws.requestHotbarSwitch(1, 2, true, false));
 		assertEquals(2, ws.pendingHotbarSlot());
 		assertEquals(-1, ws.tickHotbarQueue(0.10f));
 		assertTrue(ws.requestHotbarSwitch(1, 3, true, false));
 		assertEquals(3, ws.pendingHotbarSlot());
-		assertEquals(3, ws.tickHotbarQueue(0.20f));
+		assertEquals(-1, ws.tickHotbarQueue(0.15f)); // 0.25 s < 0.38 s (+50% holster)
+		assertEquals(3, ws.tickHotbarQueue(0.18f));  // 0.43 s >= 0.38 s
 		assertEquals(-1, ws.pendingHotbarSlot());
+		// PUT_AWAY stays clamped at stowed pose until slot swaps (prevents 1-frame teleport back to idle!)
+		assertEquals(WeaponClientState.WeaponActionAnim.PUT_AWAY, ws.actionAnim());
 
 		// Switching back to current slot cancels put_away cleanly.
 		assertTrue(ws.requestHotbarSwitch(1, 4, true, false));
@@ -301,7 +304,7 @@ final class WeaponAnimationGraphTest {
 				var rawBones = WeaponWorldRenderer.resolveRawGeoBones(geo, pose.boneMotions());
 				var expectedLeftIk = WeaponWorldRenderer.resolveBoneOffsetLocalMeters(
 					geo, rawBones, mirrorScale, "hand_left_ik", 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f
-				).add(-0.002f, -0.022f, 0.014f);
+				).add(-0.024f, -0.046f, 0.018f);
 				var targets = WeaponWorldRenderer.computeFirstPersonArmTargets(
 					geo, rawBones, mirrorScale, invU,
 					null, false, isM4,

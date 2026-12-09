@@ -765,6 +765,16 @@ pub struct SeatOccupancyMsg {
     pub occupants: Vec<SeatOccupantEntry>,
 }
 
+pub const NPC_HELMET_VISUAL_NONE: u8 = 0;
+pub const NPC_HELMET_VISUAL_6B47: u8 = 1;
+pub const NPC_HELMET_VISUAL_FAST: u8 = 2;
+pub const MAX_NPC_HELMET_VISUAL: u8 = NPC_HELMET_VISUAL_FAST;
+
+pub const NPC_VEST_VISUAL_NONE: u8 = 0;
+pub const NPC_VEST_VISUAL_6B45: u8 = 1;
+pub const NPC_VEST_VISUAL_JPC: u8 = 2;
+pub const MAX_NPC_VEST_VISUAL: u8 = NPC_VEST_VISUAL_JPC;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RagdollNpcEntry {
     pub npc_id: u32,
@@ -777,6 +787,8 @@ pub struct RagdollNpcEntry {
     pub destroyed_zones_mask: u8,
     pub impulse: [f32; 3],
     pub event_seq: u16,
+    pub helmet_visual_id: u8,
+    pub vest_visual_id: u8,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1779,7 +1791,10 @@ pub const MOVEMENT_EVENT_CLIMB_2B: u8 = 9;
 pub const MOVEMENT_EVENT_PUNCH_AIR: u8 = 10;
 pub const MOVEMENT_EVENT_PUNCH_HIT: u8 = 11;
 pub const MOVEMENT_EVENT_MINE_BLOCK: u8 = 12;
-pub const MAX_MOVEMENT_EVENT_KIND: u8 = MOVEMENT_EVENT_MINE_BLOCK;
+pub const MOVEMENT_EVENT_GRENADE_PIN: u8 = 13;
+pub const MOVEMENT_EVENT_GRENADE_COOK: u8 = 14;
+pub const MOVEMENT_EVENT_GRENADE_CANCEL: u8 = 15;
+pub const MAX_MOVEMENT_EVENT_KIND: u8 = MOVEMENT_EVENT_GRENADE_CANCEL;
 
 /// Client movement flags & discrete body-action event (`0x36`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1827,7 +1842,10 @@ pub const BODY_ACTION_PUNCH_AIR_R: u8 = 20;
 pub const BODY_ACTION_PUNCH_AIR_L: u8 = 21;
 pub const BODY_ACTION_PUNCH_HIT: u8 = 22;
 pub const BODY_ACTION_MINE_BLOCK: u8 = 23;
-pub const MAX_BODY_ACTION_KIND: u8 = BODY_ACTION_MINE_BLOCK;
+pub const BODY_ACTION_GRENADE_PIN: u8 = 24;
+pub const BODY_ACTION_GRENADE_COOK: u8 = 25;
+pub const BODY_ACTION_GRENADE_WINDUP_UNDERHAND: u8 = 26;
+pub const MAX_BODY_ACTION_KIND: u8 = BODY_ACTION_GRENADE_WINDUP_UNDERHAND;
 
 pub const STAMINA_FLAG_LEG_EXHAUSTED: u8 = 1 << 0;
 pub const STAMINA_FLAG_ARM_EXHAUSTED: u8 = 1 << 1;

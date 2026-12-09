@@ -105,6 +105,14 @@ public final class Sector0AudioEngine {
 		void sector0$setLowPass(float gainHf);
 	}
 
+	/**
+	 * Duck interface implemented by {@code ChannelMixin} to route combat sound channels into the
+	 * shared listener OpenAL EFX room reverb auxiliary effect slot.
+	 */
+	public interface ReverbSendAccess {
+		void sector0$setReverbSend(float wetGain, float wetGainHf);
+	}
+
 	public static final float SPEED_OF_SOUND_MPS = 343.0f;
 	public static final float SOUND_DELAY_THRESHOLD_M = 30.0f;
 	public static final float TURRET_TRAVERSE_THRESHOLD_RAD_S = 0.06f;
@@ -249,9 +257,12 @@ public final class Sector0AudioEngine {
 	public static final SoundEvent WEAPON_NVG_TOGGLE_ON = soundEvent("weapon.nvg_toggle_on");
 	public static final SoundEvent WEAPON_NVG_TOGGLE_OFF = soundEvent("weapon.nvg_toggle_off");
 	public static final SoundEvent PLAYER_PRONE_DROP = soundEvent("player.prone_drop");
+	public static final SoundEvent PLAYER_CRAWL_GRASS = soundEvent("player.crawl_grass");
 	public static final SoundEvent PLAYER_CRAWL_DIRT = soundEvent("player.crawl_dirt");
 	public static final SoundEvent PLAYER_CRAWL_STONE = soundEvent("player.crawl_stone");
+	public static final SoundEvent PLAYER_CRAWL_WOOD = soundEvent("player.crawl_wood");
 	public static final SoundEvent PLAYER_CRAWL_METAL = soundEvent("player.crawl_metal");
+	public static final SoundEvent PLAYER_CRAWL_SAND = soundEvent("player.crawl_sand");
 	public static final SoundEvent PLAYER_HELMET_BUMP = soundEvent("player.helmet_bump");
 	public static final SoundEvent PLAYER_ROLL_WHOOSH = soundEvent("player.roll_whoosh");
 	public static final SoundEvent PLAYER_LAND_HEAVY = soundEvent("player.land_heavy");
@@ -303,6 +314,22 @@ public final class Sector0AudioEngine {
 		return Math.clamp(Math.min(Math.min(drugGain, acousticGain), externalGearLowPassGainHf), 0.25f, 1.0f);
 	}
 
+	/**
+	 * OpenAL EFX low-pass HF gain for the shooter's own close rifle crack: keeps a crisp HF floor
+	 * ({@link RoomAcousticsSolver#OWN_SHOT_HELMET_LOWPASS_FLOOR}) against helmet muffling while
+	 * still letting concussion and drugs muffle normally.
+	 */
+	public static float computeWorldLowPassGainHfForOwnShot() {
+		float adren = MedicalShaderBridge.adrenalineIntensity01();
+		float morph = MedicalShaderBridge.morphineIntensity01();
+		float drugGain = (adren > 0.01f || morph > 0.01f)
+			? MedicalAudioController.computeDrugLowPassGainHf(adren, morph)
+			: 1.0f;
+		float acousticGain = ConcussionController.shared().acousticLowPassGainHf();
+		float relaxedGear = Math.max(externalGearLowPassGainHf, RoomAcousticsSolver.OWN_SHOT_HELMET_LOWPASS_FLOOR);
+		return Math.clamp(Math.min(Math.min(drugGain, acousticGain), relaxedGear), 0.25f, 1.0f);
+	}
+
 	public static final List<SoundEvent> WEAPON_AND_PLAYER_SOUNDS = List.of(
 		WEAPON_AK12_SHOT_NEAR, WEAPON_AK12_SHOT_MID, WEAPON_AK12_SHOT_FAR,
 		WEAPON_AK12_SHOT_SUPPRESSED, WEAPON_AK12_SHOT_MUFFLED,
@@ -319,7 +346,8 @@ public final class Sector0AudioEngine {
 		WEAPON_AMMO_BOX_OPEN, WEAPON_BARREL_BUMP, WEAPON_REST_TOUCH, WEAPON_TACTICAL_SWITCH,
 		WEAPON_CASING_545_BOUNCE, WEAPON_CASING_556_BOUNCE,
 		WEAPON_NVG_TOGGLE_ON, WEAPON_NVG_TOGGLE_OFF,
-		PLAYER_PRONE_DROP, PLAYER_CRAWL_DIRT, PLAYER_CRAWL_STONE, PLAYER_CRAWL_METAL, PLAYER_HELMET_BUMP,
+		PLAYER_PRONE_DROP, PLAYER_CRAWL_GRASS, PLAYER_CRAWL_DIRT, PLAYER_CRAWL_STONE,
+		PLAYER_CRAWL_WOOD, PLAYER_CRAWL_METAL, PLAYER_CRAWL_SAND, PLAYER_HELMET_BUMP,
 		PLAYER_ROLL_WHOOSH, PLAYER_LAND_HEAVY,
 		PLAYER_MANTLE_GRAB, PLAYER_VAULT_WHOOSH, PLAYER_CLIMB_HEAVE,
 		PLAYER_VOICE_EXERTION_BREATH, PLAYER_VOICE_JUMP_EFFORT, PLAYER_VOICE_CLIMB_GRUNT,
@@ -2164,7 +2192,7 @@ public final class Sector0AudioEngine {
 			} else {
 				playPositional(soundManager, suppEv, v, pitch, muzzle[0], muzzle[1], muzzle[2]);
 			}
-			if (enclosure01 > INDOOR_ENCLOSURE_THRESHOLD) {
+			if (enclosure01 > INDOOR_ENCLOSURE_THRESHOLD && !OpenAlEfxReverb.isLiveIndoorReverbActive()) {
 				float tailVol = Math.clamp(0.28f * enclosure01 * mix.nearWeight() * baseGain, 0.02f, 0.55f);
 				playPositional(soundManager, WEAPON_SHOT_TAIL_INDOOR, tailVol, pitch, muzzle[0], muzzle[1], muzzle[2]);
 			}
@@ -2199,12 +2227,15 @@ public final class Sector0AudioEngine {
 			playPositional(soundManager, farEv, v, pitch * 0.96f, muzzle[0], muzzle[1], muzzle[2]);
 		}
 
-		// Indoor concrete reverb tail vs open-field tail based on authoritative 6-ray enclosure_q.
-		SoundEvent tailEv = enclosure01 > INDOOR_ENCLOSURE_THRESHOLD ? WEAPON_SHOT_TAIL_INDOOR : WEAPON_SHOT_TAIL_OUTDOOR;
-		float tailScale = enclosure01 > INDOOR_ENCLOSURE_THRESHOLD ? (0.45f + 0.45f * enclosure01) : 0.48f;
-		float tierMax = Math.max(mix.nearWeight(), Math.max(mix.midWeight(), mix.farWeight()));
-		float tailVol = Math.clamp(tailScale * tierMax * baseGain, 0.03f, 0.95f);
-		playPositional(soundManager, tailEv, tailVol, 0.95f + nextJitter01() * 0.10f, muzzle[0], muzzle[1], muzzle[2]);
+		// Indoor concrete reverb tail vs open-field tail; skip redundant static indoor tail when live EFX reverb is active indoors.
+		boolean indoorShot = enclosure01 > INDOOR_ENCLOSURE_THRESHOLD;
+		if (!indoorShot || !OpenAlEfxReverb.isLiveIndoorReverbActive()) {
+			SoundEvent tailEv = indoorShot ? WEAPON_SHOT_TAIL_INDOOR : WEAPON_SHOT_TAIL_OUTDOOR;
+			float tailScale = indoorShot ? (0.45f + 0.45f * enclosure01) : 0.48f;
+			float tierMax = Math.max(mix.nearWeight(), Math.max(mix.midWeight(), mix.farWeight()));
+			float tailVol = Math.clamp(tailScale * tierMax * baseGain, 0.03f, 0.95f);
+			playPositional(soundManager, tailEv, tailVol, 0.95f + nextJitter01() * 0.10f, muzzle[0], muzzle[1], muzzle[2]);
+		}
 	}
 
 	private void handleWeaponBulletImpact(Minecraft mc, SoundManager soundManager, WeaponBulletImpact impact, long nowMs) {

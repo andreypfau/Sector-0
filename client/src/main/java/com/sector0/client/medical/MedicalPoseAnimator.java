@@ -353,11 +353,12 @@ public final class MedicalPoseAnimator {
 		}
 
 		private static void playConsumeSound(String id) {
+			float pitch = 0.95f + ((System.nanoTime() >>> 8) & 0xF) * (0.10f / 15.0f);
 			MedicalAudioController.playTactileFx(
 				MedicalAssetRegistry.isDrinkProvision(id)
 					? MedicalAudioController.FX_DRINK_SIP
 					: MedicalAudioController.FX_EAT_BITE,
-				0.74f, 1.0f
+				0.78f, pitch
 			);
 		}
 
@@ -387,6 +388,7 @@ public final class MedicalPoseAnimator {
 		}
 
 		public static final float INJECT_DURATION_S = 1.65f;
+		public static final float INJECT_CAP_POP_PROGRESS = 0.08f;
 		public static final float INJECT_CONTACT_PROGRESS = 0.34f;
 		private static final float PILLS_DURATION_S = 1.25f;
 		private static final float BANDAGE_DURATION_S = 1.45f;
@@ -397,6 +399,7 @@ public final class MedicalPoseAnimator {
 		private float elapsedS;
 		private float durationS;
 		private float startDoseFrac01 = 1.0f;
+		private boolean capPopSoundPlayed;
 		private boolean jabSoundPlayed;
 		private boolean midCuePlayed;
 		private int poppedBlisterMask;
@@ -416,6 +419,7 @@ public final class MedicalPoseAnimator {
 			this.elapsedS = 0.0f;
 			this.durationS = INJECT_DURATION_S;
 			this.startDoseFrac01 = Math.clamp(Float.isFinite(doseFrac01) ? doseFrac01 : 1.0f, 0.25f, 1.0f);
+			this.capPopSoundPlayed = false;
 			this.jabSoundPlayed = false;
 			this.poppedBlisterMask = 0;
 			this.remainingBlisterMask = -1;
@@ -467,6 +471,7 @@ public final class MedicalPoseAnimator {
 			this.elapsedS = 0.0f;
 			this.durationS = 0.0f;
 			this.startDoseFrac01 = 1.0f;
+			this.capPopSoundPlayed = false;
 			this.jabSoundPlayed = false;
 			this.midCuePlayed = false;
 			this.poppedBlisterMask = 0;
@@ -531,6 +536,18 @@ public final class MedicalPoseAnimator {
 
 		public int remainingBlisterMask() {
 			return remainingBlisterMask;
+		}
+
+		/**
+		 * Returns {@code true} exactly once when the off-hand pops the syringe safety cap
+		 * ({@code progress01 >= 0.08}) so {@code FX_SYRINGE_CAP_POP} plays cleanly.
+		 */
+		public boolean consumeCapPopIfReached() {
+			if (kind != Kind.SYRINGE_INJECT || capPopSoundPlayed || progress01() < INJECT_CAP_POP_PROGRESS) {
+				return false;
+			}
+			capPopSoundPlayed = true;
+			return true;
 		}
 
 		/**

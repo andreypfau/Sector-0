@@ -213,6 +213,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	private static final Set<Integer> DETACHED_TURRET_SHAKE_SEEN = new HashSet<>();
 	private static float barrelWispAccumS;
 	private static float crawlFoleyAccumS;
+	private static int crawlStrokeParity;
 	private static float lastTrackedLocalHp = -1.0f;
 	private static int hitFlinchParity = 1;
 
@@ -622,6 +623,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		WORLD_STATE.addClearListener(WeaponShaderBridge::reset);
 		WORLD_STATE.addClearListener(com.sector0.client.weapon.WeaponWorldRenderer::clearAllThirdPersonMuzzles);
 		WORLD_STATE.addClearListener(GEAR_CLIENT_STATE::clear);
+		WORLD_STATE.addClearListener(com.sector0.client.render.ArticulatedPlayerRenderer::clearClientState);
 		WORLD_STATE.addClearListener(() -> {
 			MedicalShaderBridge.resetHitFlash();
 			barrelWispAccumS = 0.0f;
@@ -642,6 +644,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			if (client.level != null && !client.isPaused()) {
 				LevelSolidBlockQuery solidQuery = new LevelSolidBlockQuery(client.level);
 				WORLD_STATE.tick(0.05f, solidQuery, ASSET_REGISTRY);
+				Sector0Keybinds.stepParkourEndTick(client, solidQuery);
 				EquipmentWorldRenderer.tickEffects(0.05f, solidQuery);
 				MEDICAL_CLIENT_STATE.syncFromWorld(WORLD_STATE, System.currentTimeMillis());
 				tickLocalWeaponTimers(client);
@@ -697,6 +700,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 				tickRadioAudioPipeline(client);
 			} else if (client.level == null) {
 				GEAR_CLIENT_STATE.clear();
+				com.sector0.client.render.ArticulatedPlayerRenderer.clearClientState();
 				PARKOUR_CONTROLLER.reset();
 				Sector0AudioEngine.setGearLowPassGainHf(1.0f);
 				AUDIO_ENGINE.tickNvgHumLoop(client, false);
@@ -860,10 +864,14 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			}
 			if (ws.isLocalCrawling() && client.player.onGround()) {
 				crawlFoleyAccumS += 0.05f;
-				if (crawlFoleyAccumS >= 0.46f) {
+				float strokeInterval = (crawlStrokeParity & 1) == 0 ? 0.43f : 0.51f;
+				if (crawlFoleyAccumS >= strokeInterval) {
 					crawlFoleyAccumS = 0.0f;
+					crawlStrokeParity++;
 					net.minecraft.sounds.SoundEvent crawlSfx = resolveCrawlSurfaceSound(client);
-					AUDIO_ENGINE.playWeaponFoley(client, crawlSfx, 0.56f, 0.94f + (System.nanoTime() & 0x7) * 0.015f);
+					float pitch = ((crawlStrokeParity & 1) == 0 ? 0.92f : 1.01f) + (System.nanoTime() & 0x7) * 0.012f;
+					float gain = (crawlStrokeParity & 1) == 0 ? 0.54f : 0.62f;
+					AUDIO_ENGINE.playWeaponFoley(client, crawlSfx, gain, pitch);
 				}
 			} else {
 				crawlFoleyAccumS = 0.30f;
@@ -899,14 +907,36 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		}
 		BlockPos below = BlockPos.containing(client.player.getX(), client.player.getY() - 0.25, client.player.getZ());
 		var state = client.level.getBlockState(below);
-		String key = state.getBlock().getDescriptionId();
-		if (key.contains("iron") || key.contains("copper") || key.contains("anvil") || key.contains("chain") || key.contains("metal")) {
+		return resolveCrawlSurfaceSoundByKey(state.getBlock().getDescriptionId());
+	}
+
+	static net.minecraft.sounds.SoundEvent resolveCrawlSurfaceSoundByKey(String key) {
+		if (key == null || key.isEmpty()) {
+			return Sector0AudioEngine.PLAYER_CRAWL_DIRT;
+		}
+		if (key.contains("iron") || key.contains("copper") || key.contains("gold") || key.contains("netherite")
+			|| key.contains("anvil") || key.contains("chain") || key.contains("metal") || key.contains("bars")
+			|| key.contains("rail") || key.contains("hopper") || key.contains("cauldron")) {
 			return Sector0AudioEngine.PLAYER_CRAWL_METAL;
+		}
+		if (key.contains("wood") || key.contains("plank") || key.contains("log") || key.contains("stem")
+			|| key.contains("bamboo") || key.contains("fence") || key.contains("door") || key.contains("trapdoor")
+			|| key.contains("chest") || key.contains("barrel") || key.contains("bookshelf") || key.contains("scaffolding")) {
+			return Sector0AudioEngine.PLAYER_CRAWL_WOOD;
+		}
+		if (key.contains("sand") || key.contains("snow") || key.contains("powder") || key.contains("gravel")) {
+			return Sector0AudioEngine.PLAYER_CRAWL_SAND;
 		}
 		if (key.contains("stone") || key.contains("cobble") || key.contains("brick") || key.contains("concrete")
 			|| key.contains("slate") || key.contains("andesite") || key.contains("granite") || key.contains("diorite")
-			|| key.contains("terracotta") || key.contains("obsidian") || key.contains("basalt") || key.contains("quartz")) {
+			|| key.contains("terracotta") || key.contains("obsidian") || key.contains("basalt") || key.contains("quartz")
+			|| key.contains("prismarine") || key.contains("tuff") || key.contains("calcite") || key.contains("bedrock")
+			|| key.contains("glass")) {
 			return Sector0AudioEngine.PLAYER_CRAWL_STONE;
+		}
+		if (key.contains("grass") || key.contains("moss") || key.contains("leaves") || key.contains("fern")
+			|| key.contains("bush") || key.contains("vine") || key.contains("hay") || key.contains("azalea")) {
+			return Sector0AudioEngine.PLAYER_CRAWL_GRASS;
 		}
 		return Sector0AudioEngine.PLAYER_CRAWL_DIRT;
 	}
@@ -1094,7 +1124,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			}
 		}
 		for (WeaponBulletBounce bounce : WORLD_STATE.drainPendingWeaponBounces()) {
-			MUZZLE_BLAST_POOL.onWeaponBulletBounce(bounce);
+			MUZZLE_BLAST_POOL.onWeaponBulletBounce(bounce, solidQuery);
 		}
 	}
 

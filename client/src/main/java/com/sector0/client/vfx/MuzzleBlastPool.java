@@ -1219,6 +1219,7 @@ public final class MuzzleBlastPool {
 		if (world != null) {
 			floorY = world.surfaceHeightBelow(p[0], p[1] + 0.2, p[2], 6.0).orElse(p[1] - 1.0);
 		}
+		boolean solidEntrySurface = hasSolidSurfaceNear(world, p[0], p[1], p[2], n[0], n[1], n[2]);
 		switch (mat) {
 			case 0 -> { // Glass
 				spawnMaterialDust(p[0], p[1], p[2], n[0], n[1], n[2], 0xD8F0FF, 0xEEF8FF, 0.14f, 0.42f, 0.40f, 3);
@@ -1231,13 +1232,15 @@ public final class MuzzleBlastPool {
 			case 2 -> { // Wood
 				spawnMaterialDust(p[0], p[1], p[2], n[0], n[1], n[2], 0x9E7A54, 0xB69672, 0.15f, 0.48f, 0.55f, 3);
 				spawnMaterialChips(p[0], p[1], p[2], n[0], n[1], n[2], floorY, 0x8F683E, 6, 0.05f);
-				addBulletHoleDecal(p[0], p[1], p[2], n[0], n[1], n[2], 2);
+				if (solidEntrySurface) {
+					addBulletHoleDecal(p[0], p[1], p[2], n[0], n[1], n[2], 2);
+				}
 			}
 			case 3, 7 -> { // Dirt / Sand / Water
 				int rgb = mat == 7 ? 0xB8D8EE : 0x7A6244;
 				spawnMaterialDust(p[0], p[1], p[2], n[0], n[1], n[2], rgb, 0x9C886C, 0.18f, 0.65f, 0.65f, 4);
 				spawnMaterialChips(p[0], p[1], p[2], n[0], n[1], n[2], floorY, mat == 7 ? 0xCBE6F8 : 0x5A452C, 5, 0.055f);
-				if (mat == 3) {
+				if (mat == 3 && solidEntrySurface) {
 					addBulletHoleDecal(p[0], p[1], p[2], n[0], n[1], n[2], 3);
 				}
 			}
@@ -1246,11 +1249,15 @@ public final class MuzzleBlastPool {
 				int chipRgb = mat == 4 ? 0x96523E : 0x787C82;
 				spawnMaterialDust(p[0], p[1], p[2], n[0], n[1], n[2], dustRgb, 0xB2B6BA, 0.16f, 0.62f, 0.65f, 4);
 				spawnMaterialChips(p[0], p[1], p[2], n[0], n[1], n[2], floorY, chipRgb, 6, 0.048f);
-				addBulletHoleDecal(p[0], p[1], p[2], n[0], n[1], n[2], 5);
+				if (solidEntrySurface) {
+					addBulletHoleDecal(p[0], p[1], p[2], n[0], n[1], n[2], 5);
+				}
 			}
 			case 6 -> { // MetalArmor
 				spawnSmallArmsSparkFan(p[0], p[1], p[2], n[0], n[1], n[2], 12, 7.5f);
-				addBulletHoleDecal(p[0], p[1], p[2], n[0], n[1], n[2], 6);
+				if (solidEntrySurface) {
+					addBulletHoleDecal(p[0], p[1], p[2], n[0], n[1], n[2], 6);
+				}
 			}
 			case 8 -> { // Flesh (unarmored entry impact)
 				spawnMaterialDust(p[0], p[1], p[2], n[0], n[1], n[2], 0x8A0E14, 0x56080C, 0.11f, 0.38f, 0.80f, 5);
@@ -1264,7 +1271,9 @@ public final class MuzzleBlastPool {
 			}
 			default -> {
 				spawnMaterialDust(p[0], p[1], p[2], n[0], n[1], n[2], 0x969A9E, 0xB2B6BA, 0.15f, 0.50f, 0.55f, 3);
-				addBulletHoleDecal(p[0], p[1], p[2], n[0], n[1], n[2], 5);
+				if (solidEntrySurface) {
+					addBulletHoleDecal(p[0], p[1], p[2], n[0], n[1], n[2], 5);
+				}
 			}
 		}
 
@@ -1274,10 +1283,13 @@ public final class MuzzleBlastPool {
 			float exNx = -n[0];
 			float exNy = -n[1];
 			float exNz = -n[2];
+			boolean solidExitSurface = hasSolidSurfaceNear(world, ex[0], ex[1], ex[2], exNx, exNy, exNz);
 			if (mat == 2) {
 				spawnMaterialDust(ex[0], ex[1], ex[2], exNx, exNy, exNz, 0x9E7A54, 0xB69672, 0.14f, 0.45f, 0.52f, 3);
 				spawnMaterialChips(ex[0], ex[1], ex[2], exNx, exNy, exNz, floorY, 0x8F683E, 5, 0.048f);
-				addBulletHoleDecal(ex[0], ex[1], ex[2], exNx, exNy, exNz, 2);
+				if (solidExitSurface) {
+					addBulletHoleDecal(ex[0], ex[1], ex[2], exNx, exNy, exNz, 2);
+				}
 			} else if (mat == 8) {
 				spawnMaterialDust(ex[0], ex[1], ex[2], exNx, exNy, exNz, 0x7A0C12, 0x4A060A, 0.14f, 0.46f, 0.84f, 6);
 				spawnMaterialChips(ex[0], ex[1], ex[2], exNx, exNy, exNz, floorY, 0x74090E, 9, 0.042f);
@@ -1289,7 +1301,9 @@ public final class MuzzleBlastPool {
 				}
 			} else if (mat == 6) {
 				spawnSmallArmsSparkFan(ex[0], ex[1], ex[2], exNx, exNy, exNz, 8, 6.0f);
-				addBulletHoleDecal(ex[0], ex[1], ex[2], exNx, exNy, exNz, 6);
+				if (solidExitSurface) {
+					addBulletHoleDecal(ex[0], ex[1], ex[2], exNx, exNy, exNz, 6);
+				}
 			} else {
 				spawnMaterialDust(ex[0], ex[1], ex[2], exNx, exNy, exNz, 0x969A9E, 0xB2B6BA, 0.14f, 0.48f, 0.55f, 3);
 			}
@@ -1326,6 +1340,10 @@ public final class MuzzleBlastPool {
 	 * Spawns a bright directional ricochet spark fan stretched along the reflected velocity vector.
 	 */
 	public void onWeaponBulletBounce(WeaponBulletBounce bounce) {
+		onWeaponBulletBounce(bounce, null);
+	}
+
+	public void onWeaponBulletBounce(WeaponBulletBounce bounce, SolidBlockQuery world) {
 		if (bounce == null) {
 			return;
 		}
@@ -1342,7 +1360,34 @@ public final class MuzzleBlastPool {
 			refl.set(0.0f, 1.0f, 0.0f);
 		}
 		spawnSmallArmsSparkFan(p[0], p[1], p[2], refl.x, refl.y, refl.z, 12, 9.5f);
-		addBulletHoleDecal(p[0], p[1], p[2], n[0], n[1], n[2], bounce.materialClass() == 6 ? 6 : 5);
+		if (hasSolidSurfaceNear(world, p[0], p[1], p[2], n[0], n[1], n[2])) {
+			addBulletHoleDecal(p[0], p[1], p[2], n[0], n[1], n[2], bounce.materialClass() == 6 ? 6 : 5);
+		}
+	}
+
+	/** Guards world bullet-hole decals so impacts on moving armored NPCs/players/vehicles never leave floating marks in mid-air. */
+	private static boolean hasSolidSurfaceNear(
+		SolidBlockQuery world,
+		double px,
+		double py,
+		double pz,
+		float nx,
+		float ny,
+		float nz
+	) {
+		if (world == null) {
+			return true;
+		}
+		int bx = (int) Math.floor(px - nx * 0.10);
+		int by = (int) Math.floor(py - ny * 0.10);
+		int bz = (int) Math.floor(pz - nz * 0.10);
+		if (world.isSolid(bx, by, bz)) {
+			return true;
+		}
+		int bx2 = (int) Math.floor(px - nx * 0.22);
+		int by2 = (int) Math.floor(py - ny * 0.22);
+		int bz2 = (int) Math.floor(pz - nz * 0.22);
+		return world.isSolid(bx2, by2, bz2);
 	}
 
 	private void addBulletHoleDecal(double x, double y, double z, float nx, float ny, float nz, int materialClass) {

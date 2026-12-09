@@ -46,15 +46,19 @@ use sector0_medical::{
 };
 use sector0_protocol::messages::{
     ArmorImpactEventMsg, BODY_ACTION_CLIMB_2B, BODY_ACTION_CUSTOMIZE, BODY_ACTION_DRAW,
-    BODY_ACTION_DRAW_FIRST, BODY_ACTION_FIRE_MODE, BODY_ACTION_GOGGLES_TOGGLE, BODY_ACTION_HOLSTER,
+    BODY_ACTION_DRAW_FIRST, BODY_ACTION_FIRE_MODE, BODY_ACTION_GOGGLES_TOGGLE,
+    BODY_ACTION_GRENADE_COOK, BODY_ACTION_GRENADE_PIN, BODY_ACTION_GRENADE_WINDUP_UNDERHAND,
+    BODY_ACTION_HOLSTER,
     BODY_ACTION_INSPECT, BODY_ACTION_ITEM_PLACE, BODY_ACTION_ITEM_RECOVER, BODY_ACTION_ITEM_THROW,
     BODY_ACTION_MAG_CHECK, BODY_ACTION_MAG_PACK, BODY_ACTION_MANTLE_1B, BODY_ACTION_MELEE_BASH,
     BODY_ACTION_MINE_BLOCK, BODY_ACTION_NONE, BODY_ACTION_PUNCH_AIR_L, BODY_ACTION_PUNCH_AIR_R,
-    BODY_ACTION_PUNCH_HIT, BODY_ACTION_RELOAD_DRY, BODY_ACTION_RELOAD_TAC, BODY_ACTION_TAC_TOGGLE, BODY_FLAG_ADS,
-    BODY_FLAG_AIRBORNE, BODY_FLAG_CRAWLING, BODY_FLAG_CROUCHING, BODY_FLAG_LIMP_SHIFT,
-    BODY_FLAG_MOVING, BODY_FLAG_PRONE, BODY_FLAG_ROLL_PRONE, BODY_FLAG_ROLLING,
-    BODY_FLAG_SPRINTING, BODY_FLAG_TAC_SPRINTING, ClientMessage, MOVEMENT_EVENT_CLIMB_2B,
-    MOVEMENT_EVENT_DRAW_START, MOVEMENT_EVENT_HOLSTER_START, MOVEMENT_EVENT_INSPECT,
+    BODY_ACTION_PUNCH_HIT, BODY_ACTION_RELOAD_DRY, BODY_ACTION_RELOAD_TAC, BODY_ACTION_TAC_TOGGLE,
+    BODY_FLAG_ADS, BODY_FLAG_AIRBORNE, BODY_FLAG_CRAWLING, BODY_FLAG_CROUCHING,
+    BODY_FLAG_LIMP_SHIFT, BODY_FLAG_MOVING, BODY_FLAG_PRONE, BODY_FLAG_ROLL_PRONE,
+    BODY_FLAG_ROLLING, BODY_FLAG_SPRINTING, BODY_FLAG_TAC_SPRINTING, ClientMessage,
+    MOVEMENT_EVENT_CLIMB_2B, MOVEMENT_EVENT_DRAW_START, MOVEMENT_EVENT_GRENADE_CANCEL,
+    MOVEMENT_EVENT_GRENADE_COOK, MOVEMENT_EVENT_GRENADE_PIN, MOVEMENT_EVENT_HOLSTER_START,
+    MOVEMENT_EVENT_INSPECT,
     MOVEMENT_EVENT_JUMP, MOVEMENT_EVENT_MANTLE_1B, MOVEMENT_EVENT_MELEE_BASH,
     MOVEMENT_EVENT_MINE_BLOCK, MOVEMENT_EVENT_PUNCH_AIR, MOVEMENT_EVENT_PUNCH_HIT,
     MOVEMENT_EVENT_ROLL, MOVEMENT_EVENT_VAULT_1B, MOVEMENT_FLAG_ADS_HELD,
@@ -115,8 +119,8 @@ const SHOT_BROADCAST_RANGE_M: f64 = 450.0;
 const IMPACT_BROADCAST_RANGE_M: f64 = 96.0;
 const STANCE_BROADCAST_RANGE_M: f64 = 96.0;
 const VISUAL_BROADCAST_RANGE_M: f64 = 96.0;
-const DRAW_FIRE_LOCKOUT_S: f32 = 0.35;
-const DRAW_FIRST_FIRE_LOCKOUT_S: f32 = 0.55;
+const DRAW_FIRE_LOCKOUT_S: f32 = 0.70;
+const DRAW_FIRST_FIRE_LOCKOUT_S: f32 = 1.10;
 const ROLL_DURATION_S: f32 = 0.55;
 const ROLL_COOLDOWN_S: f32 = 1.15;
 const TAC_SPRINT_MAX_DURATION_S: f32 = 4.0;
@@ -1805,13 +1809,34 @@ pub(crate) fn process_weapon_client_packets(
                     &mut med_damage,
                 );
             }
-            ClientMessage::ThrowGrenade(req) if matches!(req.action, 2 | 3) => {
-                trigger_synced_item_body_action(
-                    sender_entity,
-                    &mut players,
-                    BODY_ACTION_ITEM_THROW,
-                    0.65,
-                );
+            ClientMessage::ThrowGrenade(req) => {
+                match req.action {
+                    0 => trigger_synced_item_body_action(
+                        sender_entity,
+                        &mut players,
+                        BODY_ACTION_GRENADE_PIN,
+                        0.55,
+                    ),
+                    1 => trigger_synced_item_body_action(
+                        sender_entity,
+                        &mut players,
+                        BODY_ACTION_GRENADE_COOK,
+                        4.8,
+                    ),
+                    2 | 3 => trigger_synced_item_body_action(
+                        sender_entity,
+                        &mut players,
+                        BODY_ACTION_ITEM_THROW,
+                        0.65,
+                    ),
+                    4 => trigger_synced_item_body_action(
+                        sender_entity,
+                        &mut players,
+                        BODY_ACTION_NONE,
+                        0.0,
+                    ),
+                    _ => {}
+                }
             }
             ClientMessage::UavEquipmentAction(req) => {
                 let act = match req.action {
@@ -3421,10 +3446,10 @@ pub fn apply_weapon_draw_lockout(runtime: &mut PlayerWeaponRuntime, weapon_nonce
     let first_draw = weapon_nonce != 0 && runtime.drawn_nonces.insert(weapon_nonce);
     if first_draw {
         runtime.draw_lockout_s = runtime.draw_lockout_s.max(DRAW_FIRST_FIRE_LOCKOUT_S);
-        runtime.start_body_action(BODY_ACTION_DRAW_FIRST, 0.65);
+        runtime.start_body_action(BODY_ACTION_DRAW_FIRST, 1.30);
     } else {
         runtime.draw_lockout_s = runtime.draw_lockout_s.max(DRAW_FIRE_LOCKOUT_S);
-        runtime.start_body_action(BODY_ACTION_DRAW, 0.35);
+        runtime.start_body_action(BODY_ACTION_DRAW, 0.70);
     }
     true
 }
@@ -3619,7 +3644,7 @@ fn handle_player_movement_event(
                     reload_canceled = true;
                 }
                 runtime.last_drawn_sync_nonce = 0;
-                runtime.start_body_action(BODY_ACTION_HOLSTER, 0.25);
+                runtime.start_body_action(BODY_ACTION_HOLSTER, 0.38);
                 should_broadcast = true;
             }
             MOVEMENT_EVENT_DRAW_START => {
@@ -3698,6 +3723,32 @@ fn handle_player_movement_event(
             {
                 runtime.start_body_action(BODY_ACTION_MINE_BLOCK, 0.36);
                 should_broadcast = true;
+            }
+            MOVEMENT_EVENT_GRENADE_PIN => {
+                runtime.start_body_action(BODY_ACTION_GRENADE_PIN, 0.55);
+                should_broadcast = true;
+            }
+            MOVEMENT_EVENT_GRENADE_COOK => {
+                let kind = if req.roll_dir_x_q != 0 {
+                    BODY_ACTION_GRENADE_WINDUP_UNDERHAND
+                } else {
+                    BODY_ACTION_GRENADE_COOK
+                };
+                runtime.start_body_action(kind, 5.0);
+                should_broadcast = true;
+            }
+            MOVEMENT_EVENT_GRENADE_CANCEL => {
+                if matches!(
+                    runtime.active_action_kind,
+                    BODY_ACTION_GRENADE_PIN
+                        | BODY_ACTION_GRENADE_COOK
+                        | BODY_ACTION_GRENADE_WINDUP_UNDERHAND
+                ) {
+                    runtime.active_action_kind = BODY_ACTION_NONE;
+                    runtime.active_action_elapsed_s = 0.0;
+                    runtime.active_action_duration_s = 0.0;
+                    should_broadcast = true;
+                }
             }
             _ => {}
         }
@@ -6645,8 +6696,8 @@ mod tests {
             "tactical reload on 17/30 partial mag must start (reload_state=1), got {start_msgs:?}"
         );
 
-        // Advance past tactical reload duration (~2.15 s = 43 fixed ticks) and tick weapon runtimes
-        for _ in 0..50 {
+        // Advance past tactical reload duration (~3.75 s = 75 fixed ticks) and tick weapon runtimes
+        for _ in 0..85 {
             app.world_mut().resource_mut::<WeaponSimClock>().now_ms += 50;
             app.world_mut()
                 .run_system_cached(tick_weapon_runtimes)
@@ -6933,7 +6984,7 @@ mod tests {
             "creative dry reload with zero spare mags must start cleanly, got {start_msgs:?}"
         );
 
-        for _ in 0..65 {
+        for _ in 0..95 {
             app.world_mut().resource_mut::<WeaponSimClock>().now_ms += 50;
             app.world_mut()
                 .run_system_cached(tick_weapon_runtimes)

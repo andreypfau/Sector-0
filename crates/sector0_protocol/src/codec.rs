@@ -2829,6 +2829,20 @@ fn encode_ragdoll_npc_batch(w: &mut Writer, m: &RagdollNpcBatchMsg) -> Result<()
         w.write_u8(entry.destroyed_zones_mask);
         w.write_vec3_f32("impulse", entry.impulse)?;
         w.write_u16(entry.event_seq);
+        if entry.helmet_visual_id > crate::messages::MAX_NPC_HELMET_VISUAL {
+            return Err(ProtocolError::InvalidTag {
+                field: "helmet_visual_id",
+                value: entry.helmet_visual_id,
+            });
+        }
+        if entry.vest_visual_id > crate::messages::MAX_NPC_VEST_VISUAL {
+            return Err(ProtocolError::InvalidTag {
+                field: "vest_visual_id",
+                value: entry.vest_visual_id,
+            });
+        }
+        w.write_u8(entry.helmet_visual_id);
+        w.write_u8(entry.vest_visual_id);
     }
     Ok(())
 }
@@ -2854,6 +2868,20 @@ fn decode_ragdoll_npc_batch(r: &mut Reader<'_>) -> Result<RagdollNpcBatchMsg, Pr
         let destroyed_zones_mask = r.read_u8()?;
         let impulse = r.read_vec3_f32("impulse")?;
         let event_seq = r.read_u16()?;
+        let helmet_visual_id = r.read_u8()?;
+        if helmet_visual_id > crate::messages::MAX_NPC_HELMET_VISUAL {
+            return Err(ProtocolError::InvalidTag {
+                field: "helmet_visual_id",
+                value: helmet_visual_id,
+            });
+        }
+        let vest_visual_id = r.read_u8()?;
+        if vest_visual_id > crate::messages::MAX_NPC_VEST_VISUAL {
+            return Err(ProtocolError::InvalidTag {
+                field: "vest_visual_id",
+                value: vest_visual_id,
+            });
+        }
         npcs.push(RagdollNpcEntry {
             npc_id,
             pos,
@@ -2865,6 +2893,8 @@ fn decode_ragdoll_npc_batch(r: &mut Reader<'_>) -> Result<RagdollNpcBatchMsg, Pr
             destroyed_zones_mask,
             impulse,
             event_seq,
+            helmet_visual_id,
+            vest_visual_id,
         });
     }
     Ok(RagdollNpcBatchMsg { npcs })

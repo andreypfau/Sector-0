@@ -1151,6 +1151,14 @@
       }
     ]
   },
+  "med.fx.syringe_cap_pop": {
+    "sounds": [
+      {
+        "name": "sector0:med/fx/syringe_cap_pop",
+        "attenuation_distance": 10
+      }
+    ]
+  },
   "med.fx.syringe_inject": {
     "sounds": [
       {
@@ -1171,6 +1179,10 @@
     "sounds": [
       {
         "name": "sector0:med/fx/drink_sip",
+        "attenuation_distance": 10
+      },
+      {
+        "name": "sector0:med/fx/drink_sip_2",
         "attenuation_distance": 10
       }
     ]
@@ -1195,6 +1207,10 @@
     "sounds": [
       {
         "name": "sector0:med/fx/eat_bite",
+        "attenuation_distance": 10
+      },
+      {
+        "name": "sector0:med/fx/eat_bite_2",
         "attenuation_distance": 10
       }
     ]
@@ -1869,11 +1885,41 @@
       }
     ]
   },
+  "player.crawl_grass": {
+    "subtitle": "subtitles.sector0.player.crawl_grass",
+    "sounds": [
+      {
+        "name": "sector0:player/crawl_grass_1",
+        "stream": false,
+        "attenuation_distance": 12
+      },
+      {
+        "name": "sector0:player/crawl_grass_2",
+        "stream": false,
+        "attenuation_distance": 12
+      },
+      {
+        "name": "sector0:player/crawl_grass_3",
+        "stream": false,
+        "attenuation_distance": 12
+      }
+    ]
+  },
   "player.crawl_dirt": {
     "subtitle": "subtitles.sector0.player.crawl_dirt",
     "sounds": [
       {
-        "name": "sector0:player/crawl_dirt",
+        "name": "sector0:player/crawl_dirt_1",
+        "stream": false,
+        "attenuation_distance": 12
+      },
+      {
+        "name": "sector0:player/crawl_dirt_2",
+        "stream": false,
+        "attenuation_distance": 12
+      },
+      {
+        "name": "sector0:player/crawl_dirt_3",
         "stream": false,
         "attenuation_distance": 12
       }
@@ -1883,9 +1929,39 @@
     "subtitle": "subtitles.sector0.player.crawl_stone",
     "sounds": [
       {
-        "name": "sector0:player/crawl_stone",
+        "name": "sector0:player/crawl_stone_1",
         "stream": false,
         "attenuation_distance": 14
+      },
+      {
+        "name": "sector0:player/crawl_stone_2",
+        "stream": false,
+        "attenuation_distance": 14
+      },
+      {
+        "name": "sector0:player/crawl_stone_3",
+        "stream": false,
+        "attenuation_distance": 14
+      }
+    ]
+  },
+  "player.crawl_wood": {
+    "subtitle": "subtitles.sector0.player.crawl_wood",
+    "sounds": [
+      {
+        "name": "sector0:player/crawl_wood_1",
+        "stream": false,
+        "attenuation_distance": 13
+      },
+      {
+        "name": "sector0:player/crawl_wood_2",
+        "stream": false,
+        "attenuation_distance": 13
+      },
+      {
+        "name": "sector0:player/crawl_wood_3",
+        "stream": false,
+        "attenuation_distance": 13
       }
     ]
   },
@@ -1893,9 +1969,39 @@
     "subtitle": "subtitles.sector0.player.crawl_metal",
     "sounds": [
       {
-        "name": "sector0:player/crawl_metal",
+        "name": "sector0:player/crawl_metal_1",
         "stream": false,
         "attenuation_distance": 16
+      },
+      {
+        "name": "sector0:player/crawl_metal_2",
+        "stream": false,
+        "attenuation_distance": 16
+      },
+      {
+        "name": "sector0:player/crawl_metal_3",
+        "stream": false,
+        "attenuation_distance": 16
+      }
+    ]
+  },
+  "player.crawl_sand": {
+    "subtitle": "subtitles.sector0.player.crawl_sand",
+    "sounds": [
+      {
+        "name": "sector0:player/crawl_sand_1",
+        "stream": false,
+        "attenuation_distance": 12
+      },
+      {
+        "name": "sector0:player/crawl_sand_2",
+        "stream": false,
+        "attenuation_distance": 12
+      },
+      {
+        "name": "sector0:player/crawl_sand_3",
+        "stream": false,
+        "attenuation_distance": 12
       }
     ]
   },

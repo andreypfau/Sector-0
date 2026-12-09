@@ -13,7 +13,7 @@ use mcrs_minecraft_engine_world::world::storage::view::WorldView;
 use sector0_ballistics::compute_overpressure_kpa;
 use sector0_data::ammo::{ShellDef, ShellKind};
 use sector0_data::vehicle::{TrackSideDef, VehicleSpec, WheelSide};
-use sector0_medical::armor_hook::{ArmorSurfaceResult, BallisticHitInput, evaluate_armored_hit};
+use sector0_medical::armor_hook::{ArmorSurfaceResult, ArmorZonePlate, BallisticHitInput, evaluate_armored_hit};
 use sector0_medical::{
     ActivityLevel, AnatomicalBatchHit, AnatomicalHit, ArmorLoadout, BallisticWoundParams, BodyZone,
     DISMEMBER_BLAST_DIST_M, DISMEMBER_CALIBER_MM, DamageCause, DismembermentKind, LifeState,
@@ -21,7 +21,11 @@ use sector0_medical::{
     apply_anatomical_damage_with_params, resolve_anatomical_hit, step_physiology,
 };
 use sector0_protocol::limits::MAX_RAGDOLL_NPCS;
-use sector0_protocol::messages::{NpcPosture, RagdollNpcBatchMsg, RagdollNpcEntry, ServerMessage};
+use sector0_protocol::messages::{
+    NPC_HELMET_VISUAL_6B47, NPC_HELMET_VISUAL_FAST, NPC_HELMET_VISUAL_NONE, NPC_VEST_VISUAL_6B45,
+    NPC_VEST_VISUAL_JPC, NPC_VEST_VISUAL_NONE, NpcPosture, RagdollNpcBatchMsg, RagdollNpcEntry,
+    ServerMessage,
+};
 use sector0_vehicle_physics::VoxelSolidQuery;
 
 use crate::add_dimension_scoped_plugin;
@@ -72,6 +76,85 @@ pub const PROVING_GROUND_NPC_SPAWNS: [([f64; 3], f32); 4] = [
     ([6.0, -60.0, -24.0], 0.0),
 ];
 
+/// Tactical armor loadout presets for `/s0 npc [preset]` spawning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NpcArmorPreset {
+    None,
+    Helmet,
+    Light,
+    Medium,
+    Heavy,
+}
+
+impl NpcArmorPreset {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" | "unarmored" | "plain" => Some(Self::None),
+            "helmet" | "6b47" => Some(Self::Helmet),
+            "light" | "jpc" | "fast" => Some(Self::Light),
+            "medium" | "6b45" | "ceramic" => Some(Self::Medium),
+            "heavy" | "armored" | "steel" | "br5" => Some(Self::Heavy),
+            _ => None,
+        }
+    }
+
+    pub fn display_ru(self) -> &'static str {
+        match self {
+            Self::None => "без брони",
+            Self::Helmet => "шлем 6Б47",
+            Self::Light => "FAST + JPC (плиты СВМПЭ кл.3)",
+            Self::Medium => "6Б47 + 6Б45 (керамика кл.4)",
+            Self::Heavy => "6Б47 + 6Б45 (сталь БР5 кл.5)",
+        }
+    }
+
+    pub fn build_loadout_and_visuals(self) -> (ArmorLoadout, u8, u8) {
+        match self {
+            Self::None => (ArmorLoadout::default(), NPC_HELMET_VISUAL_NONE, NPC_VEST_VISUAL_NONE),
+            Self::Helmet => (
+                ArmorLoadout {
+                    helmet: ArmorZonePlate::from_gear_id("helmet_6b47", None),
+                    soft_aramid: None,
+                    front_plate: None,
+                    back_plate: None,
+                },
+                NPC_HELMET_VISUAL_6B47,
+                NPC_VEST_VISUAL_NONE,
+            ),
+            Self::Light => (
+                ArmorLoadout {
+                    helmet: ArmorZonePlate::from_gear_id("helmet_opscore_fast", None),
+                    soft_aramid: ArmorZonePlate::from_gear_id("vest_jpc_avs", None),
+                    front_plate: ArmorZonePlate::from_gear_id("plate_uhmwpe_3", None),
+                    back_plate: ArmorZonePlate::from_gear_id("plate_uhmwpe_3", None),
+                },
+                NPC_HELMET_VISUAL_FAST,
+                NPC_VEST_VISUAL_JPC,
+            ),
+            Self::Medium => (
+                ArmorLoadout {
+                    helmet: ArmorZonePlate::from_gear_id("helmet_6b47", None),
+                    soft_aramid: ArmorZonePlate::from_gear_id("vest_6b45", None),
+                    front_plate: ArmorZonePlate::from_gear_id("plate_ceramic_4", None),
+                    back_plate: ArmorZonePlate::from_gear_id("plate_ceramic_4", None),
+                },
+                NPC_HELMET_VISUAL_6B47,
+                NPC_VEST_VISUAL_6B45,
+            ),
+            Self::Heavy => (
+                ArmorLoadout {
+                    helmet: ArmorZonePlate::from_gear_id("helmet_6b47", None),
+                    soft_aramid: ArmorZonePlate::from_gear_id("vest_6b45", None),
+                    front_plate: ArmorZonePlate::from_gear_id("plate_steel_5", None),
+                    back_plate: ArmorZonePlate::from_gear_id("plate_steel_5", None),
+                },
+                NPC_HELMET_VISUAL_6B47,
+                NPC_VEST_VISUAL_6B45,
+            ),
+        }
+    }
+}
+
 /// Authoritative humanoid ragdoll/posture state machine reusable for test NPCs and future players.
 #[derive(Component, Debug, Clone)]
 pub struct RagdollNpc {
@@ -88,18 +171,30 @@ pub struct RagdollNpc {
     pub event_seq: u16,
     pub medical: PlayerMedicalState,
     pub armor: ArmorLoadout,
+    pub helmet_visual_id: u8,
+    pub vest_visual_id: u8,
     pub get_up_timer_s: f32,
     pub corpse_age_s: f32,
 }
 
 impl RagdollNpc {
     pub fn new(npc_id: u32, pos: glam::DVec3, yaw_rad: f32) -> Self {
+        Self::with_armor_preset(npc_id, pos, yaw_rad, NpcArmorPreset::None)
+    }
+
+    pub fn with_armor_preset(
+        npc_id: u32,
+        pos: glam::DVec3,
+        yaw_rad: f32,
+        preset: NpcArmorPreset,
+    ) -> Self {
         let safe_pos = if pos.is_finite() {
             pos
         } else {
             glam::DVec3::ZERO
         };
         let safe_yaw = if yaw_rad.is_finite() { yaw_rad } else { 0.0 };
+        let (armor, helmet_visual_id, vest_visual_id) = preset.build_loadout_and_visuals();
         Self {
             npc_id,
             team_id: TEAM_ENEMY,
@@ -113,7 +208,9 @@ impl RagdollNpc {
             impulse: glam::Vec3::ZERO,
             event_seq: 0,
             medical: PlayerMedicalState::new(),
-            armor: ArmorLoadout::default(),
+            armor,
+            helmet_visual_id,
+            vest_visual_id,
             get_up_timer_s: 0.0,
             corpse_age_s: 0.0,
         }
@@ -207,6 +304,8 @@ impl RagdollNpc {
                 finite_f32(self.impulse.z),
             ],
             event_seq: self.event_seq,
+            helmet_visual_id: self.helmet_visual_id,
+            vest_visual_id: self.vest_visual_id,
         }
     }
 }
@@ -275,8 +374,28 @@ pub fn spawn_ragdoll_npc(
     pos: glam::DVec3,
     yaw_rad: f32,
 ) -> u32 {
+    spawn_ragdoll_npc_with_armor(
+        commands,
+        next_ids,
+        packets,
+        sessions,
+        pos,
+        yaw_rad,
+        NpcArmorPreset::None,
+    )
+}
+
+pub fn spawn_ragdoll_npc_with_armor(
+    commands: &mut Commands,
+    next_ids: &mut NextIds,
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    sessions: &[PlayerSession],
+    pos: glam::DVec3,
+    yaw_rad: f32,
+    preset: NpcArmorPreset,
+) -> u32 {
     let npc_id = next_ids.alloc_npc();
-    let npc = RagdollNpc::new(npc_id, pos, yaw_rad);
+    let npc = RagdollNpc::with_armor_preset(npc_id, pos, yaw_rad, preset);
     let entry = npc.to_entry();
     commands.spawn(npc);
     broadcast_sector0(
@@ -2316,5 +2435,33 @@ mod tests {
         assert_eq!(dead_surf, ArmorSurfaceResult::Unarmored);
         assert_eq!(dead_npc.event_seq, prev_seq + 1);
         assert!(dead_npc.impulse.length() > 0.2);
+    }
+
+    #[test]
+    fn armored_npc_preset_populates_real_ballistic_loadout_and_visual_ids() {
+        let heavy = RagdollNpc::with_armor_preset(
+            301,
+            glam::DVec3::new(0.0, -60.0, 0.0),
+            0.0,
+            NpcArmorPreset::Heavy,
+        );
+        assert_eq!(heavy.helmet_visual_id, NPC_HELMET_VISUAL_6B47);
+        assert_eq!(heavy.vest_visual_id, NPC_VEST_VISUAL_6B45);
+        assert!(heavy.armor.helmet.is_some());
+        assert!(heavy.armor.front_plate.is_some());
+        assert!(heavy.armor.back_plate.is_some());
+        let entry = heavy.to_entry();
+        assert_eq!(entry.helmet_visual_id, NPC_HELMET_VISUAL_6B47);
+        assert_eq!(entry.vest_visual_id, NPC_VEST_VISUAL_6B45);
+
+        let light = RagdollNpc::with_armor_preset(
+            302,
+            glam::DVec3::new(0.0, -60.0, 0.0),
+            0.0,
+            NpcArmorPreset::Light,
+        );
+        assert_eq!(light.helmet_visual_id, NPC_HELMET_VISUAL_FAST);
+        assert_eq!(light.vest_visual_id, NPC_VEST_VISUAL_JPC);
+        assert!(light.armor.front_plate.is_some());
     }
 }
