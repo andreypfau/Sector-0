@@ -26,6 +26,7 @@ use mcrs_minecraft_item_component::{Count, CustomData};
 use mcrs_minecraft_item_table::ItemTable;
 use mcrs_minecraft_pose::Pose;
 use mcrs_minecraft_vanilla_inventory::VanillaInventoryRequests;
+use sector0_medical::armor_hook::evaluate_environmental_armor_mitigation;
 use sector0_medical::{
     ActivityLevel, AnatomicalBatchHit, AnatomicalHit, BallisticWoundParams, BodyZone, CabContext,
     DamageCause, DismembermentKind, LifeState, LimpMode, PlayerMedicalState, SessionCommitOutcome,
@@ -35,12 +36,12 @@ use sector0_medical::{
     decode_blister_param, recompute_pain, required_min_charges, step_physiology,
 };
 use sector0_protocol::messages::{
-    BodyZone as ProtoBodyZone, ClientMessage, CorpsePostMortemUpdateMsg, CorpseRagdollMsg,
-    DetailedZoneEntry, DismembermentKind as ProtoDismember, LifeStateKind, MedicalDetailedStateMsg,
-    MedicalInspectSnapshotMsg, MedicalSessionAckMsg, MedicalStateMsg, NpcPosture,
-    PeerMedicalVisualSyncMsg, PlayerVocalEventMsg, ServerMessage, VOCAL_PAIN_BLEED_WEAK,
-    VOCAL_PAIN_BURN, VOCAL_PAIN_FRACTURE, VOCAL_PAIN_SHARP_HIT, VOCAL_PAIN_STOMACH_NAUSEA,
-    WeaponModsWire, WoundWireEntry, ZoneHealthEntry,
+    ArmorImpactEventMsg, BodyZone as ProtoBodyZone, ClientMessage, CorpsePostMortemUpdateMsg,
+    CorpseRagdollMsg, DetailedZoneEntry, DismembermentKind as ProtoDismember, LifeStateKind,
+    MedicalDetailedStateMsg, MedicalInspectSnapshotMsg, MedicalSessionAckMsg, MedicalStateMsg,
+    NpcPosture, PeerMedicalVisualSyncMsg, PlayerVocalEventMsg, ServerMessage,
+    VOCAL_PAIN_BLEED_WEAK, VOCAL_PAIN_BURN, VOCAL_PAIN_FRACTURE, VOCAL_PAIN_SHARP_HIT,
+    VOCAL_PAIN_STOMACH_NAUSEA, WeaponModsWire, WoundWireEntry, ZoneHealthEntry,
 };
 
 use crate::add_dimension_scoped_plugin;
@@ -59,7 +60,7 @@ use crate::vehicle_plugin::{
     Vehicle, VehicleCatalog, VehicleOccupant, build_seat_occupancy_msg_from_lookup,
     find_safe_exit_position, vehicle_hull_half_extents_m,
 };
-use crate::weapon_plugin::PlayerStanceServerState;
+use crate::weapon_plugin::{PlayerArmorLoadout, PlayerStanceServerState};
 
 const FIXED_TICK_DT_S: f32 = 0.05;
 const BASE_WALK_SPEED_MPS: f64 = 4.35;
@@ -2203,6 +2204,7 @@ type MedicalPlayerQuery<'w, 's> = Query<
         &'static mut PlayerMedical,
         &'static mut PlayerPostureState,
         Option<&'static VehicleOccupant>,
+        Option<&'static mut PlayerArmorLoadout>,
     ),
     With<Player>,
 >;
@@ -2234,7 +2236,7 @@ pub(crate) fn step_medical_simulation(
     let mut session_by_net: HashMap<u32, PlayerSession> = HashMap::new();
     let mut pos_by_net: HashMap<u32, DVec3> = HashMap::new();
     let mut peer_positions: Vec<(PlayerSession, DVec3)> = Vec::new();
-    for (e, o, _, tf, _, _, _, _, _) in &players {
+    for (e, o, _, tf, _, _, _, _, _, _) in &players {
         let nid = player_network_id(o.0) as u32;
         sessions.push(o.0);
         net_ids.insert(e, nid);
@@ -2294,6 +2296,7 @@ pub(crate) fn step_medical_simulation(
             mut med,
             mut posture,
             occupant,
+            mut armor_opt,
         )) = players.get_mut(ev.player)
         else {
             continue;
@@ -2304,16 +2307,47 @@ pub(crate) fn step_medical_simulation(
         let prev_life = med.0.life_state;
         let prev_posture = *posture;
         let prev_frac_count: usize = med.0.zones.iter().filter(|z| z.fractured).count();
+        let net_id = player_network_id(owner.0) as u32;
+        let actor_pos = transform.translation;
+        let is_env_armor_cause = ev.ballistic_wound.is_none()
+            && matches!(
+                ev.cause,
+                DamageCause::Blast
+                    | DamageCause::Backblast
+                    | DamageCause::BluntImpact
+                    | DamageCause::Fire
+            );
+        let mut armor_impact_mat: Option<(BodyZone, u8)> = None;
         let (outcome, total_damage) = if group.len() > 1 {
             let batch_hits: Vec<AnatomicalBatchHit> = group
                 .iter()
-                .map(|e| AnatomicalBatchHit {
-                    hit: e.hit,
-                    damage: e.damage,
-                    rng_unit: 0.25,
+                .map(|e| {
+                    let dmg = if is_env_armor_cause && let Some(ref mut armor) = armor_opt {
+                        let (mit, mat) = evaluate_environmental_armor_mitigation(
+                            &mut armor.0,
+                            e.hit.zone,
+                            e.hit.surface_side,
+                            e.hit.surface_v,
+                            e.cause,
+                            e.damage,
+                        );
+                        if let Some(m) = mat
+                            && armor_impact_mat.is_none()
+                        {
+                            armor_impact_mat = Some((e.hit.zone, m.wire_tag()));
+                        }
+                        mit
+                    } else {
+                        e.damage
+                    };
+                    AnatomicalBatchHit {
+                        hit: e.hit,
+                        damage: dmg,
+                        rng_unit: 0.25,
+                    }
                 })
                 .collect();
-            let sum_dmg: f32 = group
+            let sum_dmg: f32 = batch_hits
                 .iter()
                 .filter(|e| e.damage.is_finite() && e.damage > 0.0)
                 .map(|e| e.damage)
@@ -2330,11 +2364,27 @@ pub(crate) fn step_medical_simulation(
                 sum_dmg,
             )
         } else {
+            let eff_dmg = if is_env_armor_cause && let Some(ref mut armor) = armor_opt {
+                let (mit, mat) = evaluate_environmental_armor_mitigation(
+                    &mut armor.0,
+                    ev.hit.zone,
+                    ev.hit.surface_side,
+                    ev.hit.surface_v,
+                    ev.cause,
+                    ev.damage,
+                );
+                if let Some(m) = mat {
+                    armor_impact_mat = Some((ev.hit.zone, m.wire_tag()));
+                }
+                mit
+            } else {
+                ev.damage
+            };
             (
                 apply_anatomical_damage_with_params(
                     &mut med.0,
                     ev.hit,
-                    ev.damage,
+                    eff_dmg,
                     ev.cause,
                     ev.caliber_mm,
                     ev.overpressure_kpa,
@@ -2342,10 +2392,29 @@ pub(crate) fn step_medical_simulation(
                     ev.ballistic_wound.map_or(0.25, |wp| wp.rng_unit),
                     ev.ballistic_wound,
                 ),
-                ev.damage,
+                eff_dmg,
             )
         };
-        let net_id = player_network_id(owner.0) as u32;
+        if let Some((hit_zone, mat_tag)) = armor_impact_mat
+            && ev.cause != DamageCause::Fire
+        {
+            let impact_y = if hit_zone == BodyZone::Head { 1.62 } else { 1.22 };
+            let impact_pos = [actor_pos.x, actor_pos.y + impact_y, actor_pos.z];
+            let msg = ServerMessage::ArmorImpactEvent(ArmorImpactEventMsg {
+                target_entity_id: net_id,
+                body_zone: hit_zone.wire_index(),
+                outcome: 0,
+                material: mat_tag,
+                pos: impact_pos,
+                normal: [0.0, 1.0, 0.0],
+            });
+            let max_sq = 48.0 * 48.0;
+            let targets = peer_positions
+                .iter()
+                .filter(|(_, p)| (*p - actor_pos).length_squared() <= max_sq)
+                .map(|(s, _)| *s);
+            broadcast_sector0(&mut packets, targets, &msg);
+        }
         if !dirty_players.contains(&entity) {
             dirty_players.push(entity);
         }
@@ -2547,8 +2616,18 @@ pub(crate) fn step_medical_simulation(
     }
 
     // 2) Step per-player kinematics (fall damage, blacked-leg sprint drain), posture timers & physiology.
-    for (entity, owner, gm, mut transform, mut last_pos, mut kin, mut med, mut posture, occupant) in
-        &mut players
+    for (
+        entity,
+        owner,
+        gm,
+        mut transform,
+        mut last_pos,
+        mut kin,
+        mut med,
+        mut posture,
+        occupant,
+        _,
+    ) in &mut players
     {
         if is_invulnerable_gamemode(gm) {
             let mut healthy = PlayerMedicalState::new();
@@ -2841,7 +2920,7 @@ pub(crate) fn step_medical_simulation(
             runtime.peer_visuals.remove(&sess.medic_id);
             continue;
         };
-        let Ok((_, medic_owner, _, medic_tf, _, _, medic_med, medic_posture, medic_occ)) =
+        let Ok((_, medic_owner, _, medic_tf, _, _, medic_med, medic_posture, medic_occ, _)) =
             players.get(medic_ent)
         else {
             runtime.ledger.release_medic(sess.medic_id);
@@ -2880,7 +2959,7 @@ pub(crate) fn step_medical_simulation(
                         }
                         continue;
                     };
-                    if let Ok((_, _, _, t_tf, _, _, t_med, _, _)) = players.get(t_ent) {
+                    if let Ok((_, _, _, t_tf, _, _, t_med, _, _, _)) = players.get(t_ent) {
                         if t_med.0.life_state == LifeState::Dead
                             || (t_tf.translation - medic_tf.translation).length()
                                 > ALLY_TREAT_MAX_DIST_M
@@ -2978,7 +3057,7 @@ pub(crate) fn step_medical_simulation(
     let periodic_sync = runtime
         .sync_tick
         .is_multiple_of(DETAILED_PERIODIC_SYNC_TICKS);
-    for (entity, owner, gm, _, _, kin, med, posture, _) in &players {
+    for (entity, owner, gm, _, _, kin, med, posture, _, _) in &players {
         let is_dirty = dirty_players.contains(&entity);
         let net_id = player_network_id(owner.0) as u32;
         if is_dirty {
@@ -3003,7 +3082,7 @@ pub(crate) fn step_medical_simulation(
     }
 
     for entity in dirty_visuals {
-        if let Ok((_, owner, _, tf, _, _, med, posture, _)) = players.get(entity) {
+        if let Ok((_, owner, _, tf, _, _, med, posture, _, _)) = players.get(entity) {
             let net_id = player_network_id(owner.0) as u32;
             let vis =
                 build_peer_visual_msg(net_id, &med.0, *posture, runtime.peer_visuals.get(&net_id));

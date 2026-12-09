@@ -9,6 +9,7 @@ pub mod commands;
 pub mod destruct_plugin;
 pub mod equipment_items;
 pub mod ew_jammer_plugin;
+pub mod gear_plugin;
 pub mod grenade_plugin;
 pub mod indirect_fire;
 pub mod intel_plugin;
@@ -32,6 +33,7 @@ use ballistics_plugin::Sector0BallisticsPlugin;
 use commands::Sector0CommandsPlugin;
 use destruct_plugin::Sector0DestructPlugin;
 use ew_jammer_plugin::Sector0EwJammerPlugin;
+use gear_plugin::Sector0GearPlugin;
 use grenade_plugin::Sector0GrenadePlugin;
 use intel_plugin::Sector0IntelPlugin;
 use map_atlas::Sector0MapAtlasPlugin;
@@ -77,5 +79,6 @@ impl Plugin for Sector0ServerPlugin {
             Sector0ProvingGroundPlugin,
             Sector0CommandsPlugin,
         ));
+        app.add_plugins(Sector0GearPlugin);
     }
 }

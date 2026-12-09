@@ -8,6 +8,7 @@ use bevy_ecs::prelude::{
 };
 use bevy_ecs::system::SystemParam;
 use mcrs_minecraft_block::definition::Blocks;
+use mcrs_minecraft_engine_player::player_network_id;
 use mcrs_minecraft_engine_shared::OutboundPlayerPacket;
 use mcrs_minecraft_engine_world::block_update::BlockSetRequest;
 use mcrs_minecraft_engine_world::entity::physics::Transform;
@@ -29,18 +30,20 @@ use sector0_data::ammo::{GuidanceMode, ShellDef, ShellKind};
 use sector0_data::uav::FragmentProfileDef;
 use sector0_data::vehicle::{BackblastDef, VehicleSpec};
 use sector0_destruct::BlockStrengthClass;
-use sector0_medical::armor_hook::{ArmorSurfaceResult, BallisticHitInput, evaluate_armored_hit};
+use sector0_medical::armor_hook::{
+    ArmorSurfaceResult, BallisticHitInput, evaluate_armored_hit_with_angle,
+};
 use sector0_medical::{
     AnatomicalHit, BallisticWoundParams, BodyZone, DamageCause, LifeState, resolve_anatomical_hit,
 };
 use sector0_protocol::limits::MAX_GUIDED_UPDATES;
 use sector0_protocol::messages::{
-    BLAST_SOURCE_BACKBLAST, BLAST_SOURCE_EXPLOSION, BackblastEventMsg, BlastWaveEventMsg,
-    BlockDecalBatchMsg, BlockDecalEntry, CrewVoiceKind, DecalKind, ImpactKind, NpcPosture,
-    ProjectileImpactMsg, ProjectileSpawnMsg, ProjectileUpdateBatchMsg, ProjectileUpdateEntry,
-    SHELL_STYLE_AUTOCANNON_BULLET, SHELL_STYLE_HE_BLAST, SHELL_STYLE_HEAT, SHELL_STYLE_KINETIC_AP,
-    ServerMessage, SmokeCloudMsg, TurretDetachMsg, VehicleCueKind, VehicleCueMsg,
-    VehicleHitDecalMsg, WeaponBulletImpactMsg,
+    ArmorImpactEventMsg, BLAST_SOURCE_BACKBLAST, BLAST_SOURCE_EXPLOSION, BackblastEventMsg,
+    BlastWaveEventMsg, BlockDecalBatchMsg, BlockDecalEntry, CrewVoiceKind, DecalKind, ImpactKind,
+    NpcPosture, ProjectileImpactMsg, ProjectileSpawnMsg, ProjectileUpdateBatchMsg,
+    ProjectileUpdateEntry, SHELL_STYLE_AUTOCANNON_BULLET, SHELL_STYLE_HE_BLAST, SHELL_STYLE_HEAT,
+    SHELL_STYLE_KINETIC_AP, ServerMessage, SmokeCloudMsg, TurretDetachMsg, VehicleCueKind,
+    VehicleCueMsg, VehicleHitDecalMsg, WeaponBulletImpactMsg,
 };
 use sector0_vehicle_physics::spawn_detached_turret;
 use sector0_weapons::{PlayerStance, VoxelMaterialClass, resolve_anatomical_hit_for_stance};
@@ -69,7 +72,8 @@ use crate::vehicle_plugin::{
     compute_vehicle_bones,
 };
 use crate::weapon_plugin::{
-    MATERIAL_CLASS_FLESH, PlayerArmorLoadout, ray_segment_corpse_obb_hit, s0_yaw_from_mc_yaw_deg,
+    MATERIAL_CLASS_FLESH, PlayerArmorLoadout, estimate_armor_graze_angle_deg,
+    ray_segment_corpse_obb_hit, s0_yaw_from_mc_yaw_deg,
 };
 
 const FIXED_TICK_DT_S: f32 = 0.05;
@@ -2251,12 +2255,43 @@ pub fn step_projectiles(
                             fracture_chance: 0.15,
                             cause: DamageCause::Shrapnel,
                         };
-                        let (eff_dmg, cause, wound_params, surface) =
-                            if let Ok((_, _, _, _, Some(mut armor))) =
+                        let (eff_dmg, cause, wound_params, surface, armor_event) =
+                            if let Ok((_, p_owner, _, _, Some(mut armor))) =
                                 unseated_players.get_mut(p_entity)
                             {
-                                let eval = evaluate_armored_hit(&mut armor.0, ball_input);
-                                if eval.surface == ArmorSurfaceResult::StoppedByArmor {
+                                let (graze_deg, surf_normal) = estimate_armor_graze_angle_deg(
+                                    anat.zone,
+                                    anat.surface_side,
+                                    anat.surface_u,
+                                    anat.surface_v,
+                                    s0_yaw,
+                                    glam::Vec3::new(
+                                        seg_dir.x as f32,
+                                        seg_dir.y as f32,
+                                        seg_dir.z as f32,
+                                    ),
+                                );
+                                let eval = evaluate_armored_hit_with_angle(
+                                    &mut armor.0,
+                                    ball_input,
+                                    graze_deg,
+                                    next_unit_f32(&mut rng),
+                                );
+                                let ev_msg = eval.surface.wire_outcome().map(|outcome| {
+                                    ArmorImpactEventMsg {
+                                        target_entity_id: player_network_id(p_owner.0) as u32,
+                                        body_zone: anat.zone.wire_index(),
+                                        outcome,
+                                        material: eval.hit_material.map_or(0, |m| m.wire_tag()),
+                                        pos: hit_pos.to_array(),
+                                        normal: surf_normal.to_array(),
+                                    }
+                                });
+                                if matches!(
+                                    eval.surface,
+                                    ArmorSurfaceResult::StoppedByArmor
+                                        | ArmorSurfaceResult::RicochetedOffArmor
+                                ) {
                                     (
                                         eval.effective_damage,
                                         DamageCause::BluntImpact,
@@ -2266,6 +2301,7 @@ pub fn step_projectiles(
                                             rng_unit: 0.99,
                                         }),
                                         eval.surface,
+                                        ev_msg,
                                     )
                                 } else {
                                     (
@@ -2273,6 +2309,7 @@ pub fn step_projectiles(
                                         DamageCause::Shrapnel,
                                         None,
                                         eval.surface,
+                                        ev_msg,
                                     )
                                 }
                             } else {
@@ -2281,22 +2318,36 @@ pub fn step_projectiles(
                                     DamageCause::Shrapnel,
                                     None,
                                     ArmorSurfaceResult::Unarmored,
+                                    None,
                                 )
                             };
-                        med_damage.write(PlayerMedicalDamageEvent {
-                            player: p_entity,
-                            hit: anat,
-                            damage: eff_dmg,
-                            cause,
-                            caliber_mm: 0.0,
-                            overpressure_kpa: 0.0,
-                            blast_dist_m: 100.0,
-                            impulse: (seg_dir.as_vec3() * 1.4 + glam::Vec3::Y * 0.4).to_array(),
-                            ballistic_wound: wound_params,
-                        });
+                        if surface != ArmorSurfaceResult::RicochetedOffArmor {
+                            med_damage.write(PlayerMedicalDamageEvent {
+                                player: p_entity,
+                                hit: anat,
+                                damage: eff_dmg,
+                                cause,
+                                caliber_mm: 0.0,
+                                overpressure_kpa: 0.0,
+                                blast_dist_m: 100.0,
+                                impulse: (seg_dir.as_vec3() * 1.4 + glam::Vec3::Y * 0.4).to_array(),
+                                ballistic_wound: wound_params,
+                            });
+                        }
+                        if let Some(a_msg) = armor_event {
+                            broadcast_sector0(
+                                &mut packets,
+                                sessions.iter().copied(),
+                                &ServerMessage::ArmorImpactEvent(a_msg),
+                            );
+                        }
                         if frag_flesh_impact_count < MAX_FRAGMENT_FLESH_IMPACTS_PER_TICK {
                             frag_flesh_impact_count += 1;
-                            let mat_class = if surface == ArmorSurfaceResult::StoppedByArmor {
+                            let mat_class = if matches!(
+                                surface,
+                                ArmorSurfaceResult::StoppedByArmor
+                                    | ArmorSurfaceResult::RicochetedOffArmor
+                            ) {
                                 VoxelMaterialClass::MetalArmor.wire_tag()
                             } else {
                                 MATERIAL_CLASS_FLESH

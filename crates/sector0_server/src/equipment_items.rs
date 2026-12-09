@@ -44,6 +44,16 @@ pub const ITEM_ID_HEDP_DROP_MUN: &str = "hedp_drop_mun";
 pub const ITEM_ID_UAV_BATTERY: &str = "uav_battery";
 pub const ITEM_ID_SHAHED_136: &str = "shahed_136";
 pub const ITEM_ID_LANCET_3: &str = "lancet_3";
+pub const ITEM_ID_HELMET_6B47: &str = "helmet_6b47";
+pub const ITEM_ID_HELMET_OPSCORE_FAST: &str = "helmet_opscore_fast";
+pub const ITEM_ID_VEST_6B45: &str = "vest_6b45";
+pub const ITEM_ID_VEST_JPC_AVS: &str = "vest_jpc_avs";
+pub const ITEM_ID_PLATE_UHMWPE_3: &str = "plate_uhmwpe_3";
+pub const ITEM_ID_PLATE_CERAMIC_4: &str = "plate_ceramic_4";
+pub const ITEM_ID_PLATE_STEEL_5: &str = "plate_steel_5";
+pub const ITEM_ID_BACKPACK_ASSAULT_SMALL: &str = "backpack_assault_small";
+pub const ITEM_ID_BACKPACK_TACTICAL_MED: &str = "backpack_tactical_med";
+pub const ITEM_ID_BACKPACK_RAID_LARGE: &str = "backpack_raid_large";
 
 pub const ALL_EQUIPMENT_ITEM_IDS: &[&str] = &[
     ITEM_ID_TACTICAL_RADIO,
@@ -67,6 +77,16 @@ pub const ALL_EQUIPMENT_ITEM_IDS: &[&str] = &[
     ITEM_ID_UAV_BATTERY,
     ITEM_ID_SHAHED_136,
     ITEM_ID_LANCET_3,
+    ITEM_ID_HELMET_6B47,
+    ITEM_ID_HELMET_OPSCORE_FAST,
+    ITEM_ID_VEST_6B45,
+    ITEM_ID_VEST_JPC_AVS,
+    ITEM_ID_PLATE_UHMWPE_3,
+    ITEM_ID_PLATE_CERAMIC_4,
+    ITEM_ID_PLATE_STEEL_5,
+    ITEM_ID_BACKPACK_ASSAULT_SMALL,
+    ITEM_ID_BACKPACK_TACTICAL_MED,
+    ITEM_ID_BACKPACK_RAID_LARGE,
 ];
 
 pub const SECTOR0_ITEM_TAG_KEY: &str = "sector0_item_id";
@@ -76,6 +96,7 @@ const PROXY_KIND_EW_JAMMER_DOME: u16 = 897;
 const HOTBAR_SLOTS: usize = 9;
 const MAIN_INVENTORY_SLOTS: u16 = 36;
 pub const ARMOR_SLOTS: std::ops::Range<usize> = 36..40;
+pub const CHEST_ARMOR_SLOT: usize = 38;
 pub const HEAD_ARMOR_SLOT: usize = 39;
 pub const OFFHAND_SLOT: usize = 40;
 pub const PLAYER_TOTAL_SLOTS: u16 = 41;
@@ -236,6 +257,76 @@ const EQUIPMENT_META: &[EquipmentItemMeta] = &[
         fallback_kind: 1060,
         vanilla_item: rl!("minecraft:feather"),
     },
+    EquipmentItemMeta {
+        id: ITEM_ID_HELMET_6B47,
+        display_name: "Шлем 6Б47 «Ратник»",
+        max_stack: 1,
+        fallback_kind: 1061,
+        vanilla_item: rl!("minecraft:turtle_scute"),
+    },
+    EquipmentItemMeta {
+        id: ITEM_ID_HELMET_OPSCORE_FAST,
+        display_name: "Шлем Ops-Core FAST MT",
+        max_stack: 1,
+        fallback_kind: 1062,
+        vanilla_item: rl!("minecraft:turtle_scute"),
+    },
+    EquipmentItemMeta {
+        id: ITEM_ID_VEST_6B45,
+        display_name: "Бронежилет 6Б45",
+        max_stack: 1,
+        fallback_kind: 1063,
+        vanilla_item: rl!("minecraft:leather"),
+    },
+    EquipmentItemMeta {
+        id: ITEM_ID_VEST_JPC_AVS,
+        display_name: "Плитник JPC / AVS",
+        max_stack: 1,
+        fallback_kind: 1064,
+        vanilla_item: rl!("minecraft:leather"),
+    },
+    EquipmentItemMeta {
+        id: ITEM_ID_PLATE_UHMWPE_3,
+        display_name: "Бронеплита СВМПЭ (3 кл.)",
+        max_stack: 1,
+        fallback_kind: 1065,
+        vanilla_item: rl!("minecraft:brick"),
+    },
+    EquipmentItemMeta {
+        id: ITEM_ID_PLATE_CERAMIC_4,
+        display_name: "Бронеплита Керамика (4 кл.)",
+        max_stack: 1,
+        fallback_kind: 1066,
+        vanilla_item: rl!("minecraft:nether_brick"),
+    },
+    EquipmentItemMeta {
+        id: ITEM_ID_PLATE_STEEL_5,
+        display_name: "Бронеплита Сталь БР5 (5 кл.)",
+        max_stack: 1,
+        fallback_kind: 1067,
+        vanilla_item: rl!("minecraft:iron_ingot"),
+    },
+    EquipmentItemMeta {
+        id: ITEM_ID_BACKPACK_ASSAULT_SMALL,
+        display_name: "Штурмовой рюкзак (12 яч.)",
+        max_stack: 1,
+        fallback_kind: 1068,
+        vanilla_item: rl!("minecraft:rabbit_hide"),
+    },
+    EquipmentItemMeta {
+        id: ITEM_ID_BACKPACK_TACTICAL_MED,
+        display_name: "Тактический рюкзак (21 яч.)",
+        max_stack: 1,
+        fallback_kind: 1069,
+        vanilla_item: rl!("minecraft:rabbit_hide"),
+    },
+    EquipmentItemMeta {
+        id: ITEM_ID_BACKPACK_RAID_LARGE,
+        display_name: "Рейдовый рюкзак 6Ш118 (30 яч.)",
+        max_stack: 1,
+        fallback_kind: 1070,
+        vanilla_item: rl!("minecraft:rabbit_hide"),
+    },
 ];
 
 fn lookup_meta(item_id: &str) -> Option<&'static EquipmentItemMeta> {
@@ -285,6 +376,16 @@ pub fn equipment_translation_key(item_id: &str) -> &'static str {
         ITEM_ID_UAV_BATTERY => "item.sector0.uav_battery",
         ITEM_ID_SHAHED_136 => "item.sector0.shahed_136",
         ITEM_ID_LANCET_3 => "item.sector0.lancet_3",
+        ITEM_ID_HELMET_6B47 => "item.sector0.helmet_6b47",
+        ITEM_ID_HELMET_OPSCORE_FAST => "item.sector0.helmet_opscore_fast",
+        ITEM_ID_VEST_6B45 => "item.sector0.vest_6b45",
+        ITEM_ID_VEST_JPC_AVS => "item.sector0.vest_jpc_avs",
+        ITEM_ID_PLATE_UHMWPE_3 => "item.sector0.plate_uhmwpe_3",
+        ITEM_ID_PLATE_CERAMIC_4 => "item.sector0.plate_ceramic_4",
+        ITEM_ID_PLATE_STEEL_5 => "item.sector0.plate_steel_5",
+        ITEM_ID_BACKPACK_ASSAULT_SMALL => "item.sector0.backpack_assault_small",
+        ITEM_ID_BACKPACK_TACTICAL_MED => "item.sector0.backpack_tactical_med",
+        ITEM_ID_BACKPACK_RAID_LARGE => "item.sector0.backpack_raid_large",
         _ => "item.sector0.tactical_radio",
     }
 }
@@ -312,6 +413,16 @@ pub fn equipment_item_model(item_id: &str) -> ResourceLocation<'static> {
         ITEM_ID_UAV_BATTERY => rl!("sector0:uav_battery"),
         ITEM_ID_SHAHED_136 => rl!("sector0:shahed_136"),
         ITEM_ID_LANCET_3 => rl!("sector0:lancet_3"),
+        ITEM_ID_HELMET_6B47 => rl!("sector0:helmet_6b47"),
+        ITEM_ID_HELMET_OPSCORE_FAST => rl!("sector0:helmet_opscore_fast"),
+        ITEM_ID_VEST_6B45 => rl!("sector0:vest_6b45"),
+        ITEM_ID_VEST_JPC_AVS => rl!("sector0:vest_jpc_avs"),
+        ITEM_ID_PLATE_UHMWPE_3 => rl!("sector0:plate_uhmwpe_3"),
+        ITEM_ID_PLATE_CERAMIC_4 => rl!("sector0:plate_ceramic_4"),
+        ITEM_ID_PLATE_STEEL_5 => rl!("sector0:plate_steel_5"),
+        ITEM_ID_BACKPACK_ASSAULT_SMALL => rl!("sector0:backpack_assault_small"),
+        ITEM_ID_BACKPACK_TACTICAL_MED => rl!("sector0:backpack_tactical_med"),
+        ITEM_ID_BACKPACK_RAID_LARGE => rl!("sector0:backpack_raid_large"),
         _ => rl!("sector0:tactical_radio"),
     }
 }
@@ -643,6 +754,59 @@ fn apply_slot_replacement(
             true
         }
     }
+}
+
+/// Builds a tagged proxy `ItemStack` with extra custom NBT payload (durability, embedded plates, backpack UID).
+pub fn build_equipment_stack_with_custom_nbt(
+    item_id: &str,
+    count: u8,
+    mut extra_nbt: NbtCompound,
+    table: &ItemTable,
+) -> ItemStack {
+    let canonical = canonical_equipment_id(item_id).unwrap_or(item_id);
+    let max_stack = equipment_max_stack_size(canonical);
+    let clamped_count = Count::new(count.clamp(1, max_stack)).unwrap_or(Count::ONE);
+    extra_nbt.put_string(SECTOR0_ITEM_TAG_KEY, canonical.to_owned());
+    let kind = resolve_proxy_kind(canonical, table);
+    let mut template = mcrs_minecraft_item_component::ItemTemplate::new(kind, clamped_count)
+        .set(CustomData(extra_nbt))
+        .set(MaxStackSize(i32::from(max_stack)))
+        .set(ItemName(Text::translate(
+            equipment_translation_key(canonical),
+            Vec::new(),
+        )))
+        .set(ItemModel::from_static(equipment_item_model(canonical)));
+    if canonical == ITEM_ID_FPV_GOGGLES {
+        template = template.set(Equippable::new(EquippableSlot::Head));
+    }
+    ItemStack::normalize(template, table)
+}
+
+/// Atomically replaces or clears any player slot (`0..41`, including chest/head armor slots `38`/`39`).
+#[allow(clippy::too_many_arguments)]
+pub fn replace_any_slot_stack(
+    player: Entity,
+    target_slot: u16,
+    replacement: Option<(ItemStack, u8)>,
+    game_mode: Option<&PlayerGameMode>,
+    table_present: bool,
+    vanilla_requests_present: bool,
+    fallback_source: Option<RequestSource>,
+    commands: &mut Commands,
+) -> bool {
+    if target_slot >= PLAYER_TOTAL_SLOTS {
+        return false;
+    }
+    apply_slot_replacement(
+        player,
+        target_slot,
+        replacement,
+        game_mode,
+        table_present,
+        vanilla_requests_present,
+        fallback_source,
+        commands,
+    )
 }
 
 /// Atomically replaces or clears an inventory slot `0..36` in both Creative and Survival modes.
@@ -1130,8 +1294,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_21_equipment_ids_resolve_distinct_metadata_and_head_slot_goggles() {
-        assert_eq!(ALL_EQUIPMENT_ITEM_IDS.len(), 21);
+    fn all_31_equipment_ids_resolve_distinct_metadata_and_head_slot_goggles() {
+        assert_eq!(ALL_EQUIPMENT_ITEM_IDS.len(), 31);
         assert!(ALL_EQUIPMENT_ITEM_IDS.contains(&ITEM_ID_SHAHED_136));
         assert!(ALL_EQUIPMENT_ITEM_IDS.contains(&ITEM_ID_LANCET_3));
         assert_eq!(equipment_max_stack_size(ITEM_ID_SHAHED_136), 1);

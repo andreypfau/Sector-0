@@ -3613,6 +3613,7 @@ pub(crate) fn process_vehicle_client_packets(
                     radius,
                 });
             }
+            sector0_protocol::ClientMessage::GearActionRequest(_) => {}
         }
     }
 }

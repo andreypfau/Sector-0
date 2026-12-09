@@ -51,6 +51,7 @@ use crate::equipment_items::{
     give_equipment_item_with_count,
 };
 use crate::ew_jammer_plugin::EwJammerRegistry;
+use crate::gear_plugin::give_tactical_gear_loadout;
 use crate::intel_plugin::{TEAM_ENEMY, TEAM_FRIENDLY};
 use crate::medical_items::give_full_medkit;
 use crate::medical_plugin::{
@@ -208,6 +209,7 @@ enum S0Branch {
     UavStatus,
     GiveMedkit,
     GiveWeapons,
+    GiveGear,
     MedPreset {
         target_npc: bool,
         effect: &'static str,
@@ -400,6 +402,10 @@ fn build_s0_command(
     let _ = r
         .literal(root, "give_weapons")
         .runs(S0Branch::GiveWeapons)
+        .id()?;
+    let _ = r
+        .literal(root, "give_gear")
+        .runs(S0Branch::GiveGear)
         .id()?;
     let med = r.literal(root, "med").id()?;
     for (target_lit, target_npc) in [("self", false), ("npc", true)] {
@@ -1351,6 +1357,42 @@ fn run_s0_command(
             );
             Ok(granted as i32)
         }
+        S0Branch::GiveGear => {
+            let Some(session) = caller_session else {
+                return Err(CommandFailure::failed());
+            };
+            let Some((p_entity, _, _, _, _, slots, game_mode)) = world
+                .players
+                .iter()
+                .find(|(_, o, _, _, _, _, _)| o.0 == session)
+            else {
+                return Err(CommandFailure::failed());
+            };
+            let Some(slots) = slots else {
+                return Err(CommandFailure(Text::text("Инвентарь игрока недоступен")));
+            };
+            let granted = give_tactical_gear_loadout(
+                p_entity,
+                slots,
+                game_mode,
+                radio.table.as_deref(),
+                radio.vanilla_requests.is_some(),
+                radio.fallback_source.as_deref().map(|r| r.0),
+                &mut commands,
+            );
+            if granted == 0 {
+                return Err(CommandFailure(Text::text(
+                    "Нет свободных слотов в инвентаре для тактического снаряжения",
+                )));
+            }
+            output.success(
+                &call.invocation,
+                format!("Выдан комплект бронезащиты, плит и рюкзаков ({granted}/10 предметов)")
+                    .into_text(),
+                Feedback::Source,
+            );
+            Ok(granted as i32)
+        }
         S0Branch::MedPreset {
             target_npc,
             effect,
@@ -2080,6 +2122,7 @@ mod tests {
         for cmd in [
             "s0 give_medkit",
             "s0 give_weapons",
+            "s0 give_gear",
             "s0 med self tox",
             "s0 med self tox 0.9",
             "s0 med self light_bleed right_arm 0.4",

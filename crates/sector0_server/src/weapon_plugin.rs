@@ -38,16 +38,16 @@ use sector0_data::armor::ModuleKind;
 use sector0_data::vehicle::VehicleSpec;
 use sector0_medical::armor_hook::{
     ArmorLoadout, ArmorSurfaceResult, BallisticHitInput, EvaluatedArmorHit, evaluate_armored_hit,
-    resolve_armored_hit_detailed,
+    evaluate_armored_hit_with_angle, resolve_armored_hit_detailed,
 };
 use sector0_medical::{
     AnatomicalHit, BallisticWoundParams, BodyZone, DamageCause, LifeState, LimpMode,
     apply_anatomical_damage,
 };
 use sector0_protocol::messages::{
-    BODY_ACTION_DRAW, BODY_ACTION_DRAW_FIRST, BODY_ACTION_FIRE_MODE, BODY_ACTION_HOLSTER,
-    BODY_ACTION_INSPECT, BODY_ACTION_MAG_CHECK, BODY_ACTION_MELEE_BASH, BODY_ACTION_NONE,
-    BODY_ACTION_RELOAD_DRY, BODY_ACTION_RELOAD_TAC, BODY_ACTION_TAC_TOGGLE, BODY_FLAG_ADS,
+    ArmorImpactEventMsg, BODY_ACTION_DRAW, BODY_ACTION_DRAW_FIRST, BODY_ACTION_FIRE_MODE,
+    BODY_ACTION_HOLSTER, BODY_ACTION_INSPECT, BODY_ACTION_MAG_CHECK, BODY_ACTION_MELEE_BASH,
+    BODY_ACTION_NONE, BODY_ACTION_RELOAD_DRY, BODY_ACTION_RELOAD_TAC, BODY_ACTION_TAC_TOGGLE, BODY_FLAG_ADS,
     BODY_FLAG_AIRBORNE, BODY_FLAG_CRAWLING, BODY_FLAG_CROUCHING, BODY_FLAG_LIMP_SHIFT,
     BODY_FLAG_MOVING, BODY_FLAG_PRONE, BODY_FLAG_ROLL_PRONE, BODY_FLAG_ROLLING,
     BODY_FLAG_SPRINTING, BODY_FLAG_TAC_SPRINTING, ClientMessage, MOVEMENT_EVENT_DRAW_START,
@@ -1059,6 +1059,61 @@ pub fn evaluate_player_armor_for_event(
 const BODY_EXIT_OFFSET_M: f64 = 0.30;
 /// Protocol `WeaponBulletImpact.material_class` wire tag for unarmored flesh hits (`MuzzleBlastPool` / `Sector0AudioEngine` case 8).
 pub const MATERIAL_CLASS_FLESH: u8 = 8;
+
+/// Estimates grazing incidence angle (`0°` = parallel tangent skim, `90°` = perpendicular hit)
+/// and outward armor surface normal from anatomical sub-zone coordinates and body yaw.
+pub(crate) fn estimate_armor_graze_angle_deg(
+    zone: BodyZone,
+    surface_side: u8,
+    surface_u: f32,
+    surface_v: f32,
+    s0_yaw: f32,
+    incoming_dir: Vec3,
+) -> (f32, Vec3) {
+    let (sin_y, cos_y) = s0_yaw.sin_cos();
+    let fwd = Vec3::new(-sin_y, 0.0, -cos_y);
+    let right = Vec3::new(cos_y, 0.0, -sin_y);
+    let (base, tang_h) = match surface_side {
+        0 => (fwd, right),
+        1 => (-fwd, -right),
+        2 => (-right, fwd),
+        _ => (right, -fwd),
+    };
+    let u_off = (surface_u.clamp(0.0, 1.0) - 0.5) * 2.0;
+    let normal = if zone == BodyZone::Head {
+        let v_crown = ((surface_v.clamp(0.0, 1.0) - 0.58) / 0.42).clamp(0.0, 1.0);
+        (base + tang_h * (u_off * 0.68) + Vec3::Y * (v_crown * 0.85)).normalize_or_zero()
+    } else {
+        (base + tang_h * (u_off * 0.22)).normalize_or_zero()
+    };
+    let dir_n = incoming_dir.normalize_or_zero();
+    let cos_inc = (-dir_n).dot(normal).clamp(0.0, 1.0);
+    (cos_inc.asin().to_degrees(), if normal.length_squared() > 1e-4 { normal } else { -dir_n })
+}
+
+fn broadcast_armor_impact_event(
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    peer_positions: &[(PlayerSession, DVec3)],
+    target_entity_id: u32,
+    zone: BodyZone,
+    eval: EvaluatedArmorHit,
+    hit_pos: DVec3,
+    normal: Vec3,
+) {
+    let Some(outcome) = eval.surface.wire_outcome() else {
+        return;
+    };
+    let material = eval.hit_material.map_or(0, |m| m.wire_tag());
+    let msg = ServerMessage::ArmorImpactEvent(ArmorImpactEventMsg {
+        target_entity_id,
+        body_zone: zone.wire_index(),
+        outcome,
+        material,
+        pos: hit_pos.to_array(),
+        normal: normal.to_array(),
+    });
+    broadcast_within_range(packets, hit_pos, IMPACT_BROADCAST_RANGE_M, peer_positions, &msg);
+}
 
 /// Broadcasts armor-aware bullet impact VFX/audio/blood-stain packets for Player & `RagdollNpc` hits:
 /// - `Unarmored`: flesh impact (`material_class = 8`) + through-and-through exit if exit side is unarmored.
@@ -4824,36 +4879,65 @@ pub(crate) fn step_small_arms_bullets(
                         anat.surface_v,
                     );
                     let rng_u01 = next_unit_f32(&mut bullet.seed);
-                    let eval = evaluate_armored_hit(&mut armor.0, ball_input);
+                    let rng_ric = next_unit_f32(&mut bullet.seed);
+                    let (graze_deg, surf_normal) = estimate_armor_graze_angle_deg(
+                        anat.zone,
+                        anat.surface_side,
+                        anat.surface_u,
+                        anat.surface_v,
+                        s0_yaw,
+                        seg_dir.as_vec3(),
+                    );
+                    let eval = evaluate_armored_hit_with_angle(
+                        &mut armor.0,
+                        ball_input,
+                        graze_deg,
+                        rng_ric,
+                    );
+                    let target_net_id = player_network_id(target_owner.0) as u32;
                     let penetrated_armor = eval.surface == ArmorSurfaceResult::PenetratedArmor;
                     let zone_hp_before = med.0.zone(anat.zone).hp;
-                    let target_downed = (anat.zone.is_vital()
-                        && eval.effective_damage >= zone_hp_before)
-                        || (matches!(med.0.life_state, LifeState::Downed { .. })
-                            && (anat.zone.is_vital()
-                                || eval.effective_damage >= zone_hp_before
-                                || eval.effective_damage >= 20.0))
-                        || eval.effective_damage >= med.0.total_hp();
+                    let target_downed = eval.surface != ArmorSurfaceResult::RicochetedOffArmor
+                        && ((anat.zone.is_vital()
+                            && eval.effective_damage >= zone_hp_before)
+                            || (matches!(med.0.life_state, LifeState::Downed { .. })
+                                && (anat.zone.is_vital()
+                                    || eval.effective_damage >= zone_hp_before
+                                    || eval.effective_damage >= 20.0))
+                            || eval.effective_damage >= med.0.total_hp());
 
-                    med_damage.write(PlayerMedicalDamageEvent {
-                        player: p_entity,
-                        hit: anat,
-                        damage: eval.effective_damage,
-                        cause: eval.effective_cause,
-                        caliber_mm: eval.effective_caliber_mm,
-                        overpressure_kpa: 0.0,
-                        blast_dist_m: 100.0,
-                        impulse: (seg_dir.as_vec3() * 2.0 + Vec3::Y * 0.35).to_array(),
-                        ballistic_wound: Some(BallisticWoundParams {
-                            bleed_chance: eval.bleed_chance,
-                            fracture_chance: eval.fracture_chance,
-                            rng_unit: if eval.surface == ArmorSurfaceResult::StoppedByArmor {
-                                0.99
-                            } else {
-                                rng_u01
-                            },
-                        }),
-                    });
+                    if eval.surface == ArmorSurfaceResult::RicochetedOffArmor {
+                        send_sector0_to_player(
+                            &mut packets,
+                            target_owner.0,
+                            &ServerMessage::PlayerCombatFlinch(PlayerCombatFlinchMsg {
+                                attacker_id: 0,
+                                dir: seg_dir.as_vec3().to_array(),
+                                strength_01: 0.42,
+                                cancel_ads: false,
+                            }),
+                        );
+                    } else {
+                        med_damage.write(PlayerMedicalDamageEvent {
+                            player: p_entity,
+                            hit: anat,
+                            damage: eval.effective_damage,
+                            cause: eval.effective_cause,
+                            caliber_mm: eval.effective_caliber_mm,
+                            overpressure_kpa: 0.0,
+                            blast_dist_m: 100.0,
+                            impulse: (seg_dir.as_vec3() * 2.0 + Vec3::Y * 0.35).to_array(),
+                            ballistic_wound: Some(BallisticWoundParams {
+                                bleed_chance: eval.bleed_chance,
+                                fracture_chance: eval.fracture_chance,
+                                rng_unit: if eval.surface == ArmorSurfaceResult::StoppedByArmor {
+                                    0.99
+                                } else {
+                                    rng_u01
+                                },
+                            }),
+                        });
+                    }
 
                     broadcast_body_bullet_impact(
                         &mut packets,
@@ -4863,8 +4947,16 @@ pub(crate) fn step_small_arms_bullets(
                         ammo.ammo_id,
                         eval,
                     );
+                    broadcast_armor_impact_event(
+                        &mut packets,
+                        &peer_positions,
+                        target_net_id,
+                        anat.zone,
+                        eval,
+                        hit_pos,
+                        surf_normal,
+                    );
 
-                    let target_net_id = player_network_id(target_owner.0) as u32;
                     send_sector0_to_player(
                         &mut packets,
                         bullet.shooter_session,

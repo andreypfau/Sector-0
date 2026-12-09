@@ -1,0 +1,1519 @@
+use std::collections::HashMap;
+
+use bevy_app::{App, FixedUpdate, Plugin};
+use bevy_ecs::component::Component;
+use bevy_ecs::entity::Entity;
+use bevy_ecs::message::{MessageReader, MessageWriter};
+use bevy_ecs::prelude::{
+    Commands, IntoScheduleConfigs, Query, Res, ResMut, Resource, With, Without,
+};
+use bevy_ecs::system::SystemParam;
+use bevy_math::DVec3;
+use mcrs_minecraft_engine_item::{RequestSource, Slots};
+use mcrs_minecraft_engine_player::player_network_id;
+use mcrs_minecraft_engine_shared::OutboundPlayerPacket;
+use mcrs_minecraft_engine_world::entity::physics::Transform;
+use mcrs_minecraft_engine_world::entity::player::Player;
+use mcrs_minecraft_engine_world::session::{Owner, PlayerSession};
+use mcrs_minecraft_engine_world::tick::TickSet;
+use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
+use mcrs_minecraft_item_component::{Count, CustomData};
+use mcrs_minecraft_item_table::ItemTable;
+use mcrs_minecraft_nbt::compound::NbtCompound;
+use mcrs_minecraft_nbt::tag::NbtTag;
+use mcrs_minecraft_vanilla_inventory::VanillaInventoryRequests;
+use sector0_medical::{
+    ArmorLoadout, ArmorZonePlate, GEAR_ID_BACKPACK_ASSAULT_SMALL, GEAR_ID_BACKPACK_RAID_LARGE,
+    GEAR_ID_BACKPACK_TACTICAL_MED, GEAR_ID_HELMET_6B47, GEAR_ID_HELMET_OPSCORE_FAST,
+    GEAR_ID_PLATE_CERAMIC_4, GEAR_ID_PLATE_STEEL_5, GEAR_ID_PLATE_UHMWPE_3, GEAR_ID_VEST_6B45,
+    GEAR_ID_VEST_JPC_AVS, GearItemKind, LifeState, lookup_gear_spec,
+};
+use sector0_protocol::messages::{
+    BackpackContentsSyncMsg, BackpackSlotEntry, ClientMessage, GEAR_ACTION_BACKPACK_MOVE,
+    GEAR_ACTION_CANCEL, GEAR_ACTION_CLOSE_BACKPACK, GEAR_ACTION_EQUIP_BACKPACK,
+    GEAR_ACTION_EQUIP_HELMET, GEAR_ACTION_EQUIP_VEST, GEAR_ACTION_NONE, GEAR_ACTION_OPEN_BACKPACK,
+    GEAR_ACTION_REMOVE_BACK_PLATE, GEAR_ACTION_REMOVE_FRONT_PLATE, GEAR_ACTION_SWAP_BACK_PLATE,
+    GEAR_ACTION_SWAP_FRONT_PLATE, GEAR_ACTION_TOGGLE_NVG, GEAR_ACTION_UNEQUIP_BACKPACK,
+    GEAR_ACTION_UNEQUIP_HELMET, GEAR_ACTION_UNEQUIP_VEST, GEAR_FLAG_BACK_FLAP_OPEN,
+    GEAR_FLAG_BACKPACK_OPEN, GEAR_FLAG_FRONT_FLAP_OPEN, GEAR_FLAG_NVG_ACTIVE,
+    GearActionRequestMsg, MAX_BACKPACK_SLOTS, PlayerGearSyncMsg, ServerMessage,
+};
+
+use crate::add_dimension_scoped_plugin;
+use crate::equipment_items::{
+    CHEST_ARMOR_SLOT, EquipmentRequestSource, HEAD_ARMOR_SLOT, SECTOR0_ITEM_TAG_KEY,
+    build_equipment_stack_for_table_with_count, build_equipment_stack_with_custom_nbt,
+    canonical_equipment_id, equipment_display_name, find_available_equipment_slot,
+    replace_any_slot_stack, replace_slot_stack, stack_equipment_id_from_custom_data,
+};
+use crate::medical_items::{
+    build_medical_or_provision_stack_with_details, default_initial_charges, med_item_kind_from_id,
+    provision_kind_from_id,
+};
+use crate::medical_plugin::{PlayerMedical, PlayerPostureState};
+use crate::net_bridge::{Sector0ClientPacket, broadcast_sector0, send_sector0_to_player};
+use crate::vehicle_plugin::VehicleOccupant;
+use crate::weapon_plugin::{PlayerArmorLoadout, PlayerStanceServerState};
+
+const FIXED_TICK_DT_S: f32 = 0.05;
+const GEAR_BROADCAST_RANGE_M: f64 = 64.0;
+const MAIN_INV_SLOTS: usize = 36;
+
+pub const NBT_GEAR_DUR: &str = "s0_gear_dur";
+pub const NBT_GEAR_MAX_DUR: &str = "s0_gear_max_dur";
+pub const NBT_FRONT_PLATE_ID: &str = "s0_front_plate_id";
+pub const NBT_FRONT_PLATE_DUR: &str = "s0_front_plate_dur";
+pub const NBT_BACK_PLATE_ID: &str = "s0_back_plate_id";
+pub const NBT_BACK_PLATE_DUR: &str = "s0_back_plate_dur";
+pub const NBT_BACKPACK_UID: &str = "s0_backpack_uid";
+
+/// Canonical Block 5 timed gear action durations (seconds).
+pub fn gear_action_duration_s(action_kind: u8) -> f32 {
+    match action_kind {
+        GEAR_ACTION_EQUIP_HELMET => 0.65,
+        GEAR_ACTION_UNEQUIP_HELMET => 0.55,
+        GEAR_ACTION_EQUIP_VEST => 1.20,
+        GEAR_ACTION_UNEQUIP_VEST => 1.00,
+        GEAR_ACTION_SWAP_FRONT_PLATE | GEAR_ACTION_SWAP_BACK_PLATE => 2.20,
+        GEAR_ACTION_REMOVE_FRONT_PLATE | GEAR_ACTION_REMOVE_BACK_PLATE => 1.35,
+        GEAR_ACTION_OPEN_BACKPACK => 0.50,
+        GEAR_ACTION_CLOSE_BACKPACK => 0.45,
+        GEAR_ACTION_EQUIP_BACKPACK => 0.85,
+        GEAR_ACTION_UNEQUIP_BACKPACK => 0.75,
+        _ => 0.0,
+    }
+}
+
+/// Anti-container recursion guard: backpacks can NEVER store other backpacks, shulker boxes, or bundles.
+pub fn is_forbidden_nested_container(item_id: &str) -> bool {
+    if let Some(spec) = lookup_gear_spec(item_id)
+        && spec.kind == GearItemKind::Backpack
+    {
+        return true;
+    }
+    let lower = item_id.to_ascii_lowercase();
+    lower.contains("backpack") || lower.contains("shulker") || lower.contains("bundle")
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredBackpackItem {
+    pub item_id: String,
+    pub display_name: String,
+    pub count: u16,
+    pub durability: f32,
+    pub max_durability: f32,
+    pub mass_kg: f32,
+    pub front_plate_id: String,
+    pub front_plate_dur: f32,
+    pub back_plate_id: String,
+    pub back_plate_dur: f32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BackpackStoredContents {
+    pub backpack_id: String,
+    pub capacity: u8,
+    pub slots: Vec<Option<StoredBackpackItem>>,
+}
+
+impl BackpackStoredContents {
+    pub fn new(backpack_id: &str, capacity: u8) -> Self {
+        let cap = usize::from(capacity).min(MAX_BACKPACK_SLOTS);
+        Self {
+            backpack_id: backpack_id.to_owned(),
+            capacity: cap as u8,
+            slots: vec![None; cap],
+        }
+    }
+
+    pub fn contents_mass_kg(&self) -> f32 {
+        self.slots
+            .iter()
+            .flatten()
+            .map(|s| s.mass_kg * f32::from(s.count.max(1)))
+            .sum()
+    }
+}
+
+/// Server-authoritative cold-storage backpack registry keyed by persistent `backpack_uid`
+/// (preserved cleanly across `MedicalRespawnRequest`).
+#[derive(Resource, Debug, Default)]
+pub struct BackpackStorageRegistry {
+    next_uid: u64,
+    pub packs: HashMap<u64, BackpackStoredContents>,
+}
+
+impl BackpackStorageRegistry {
+    pub fn alloc_or_get(&mut self, uid: u64, backpack_id: &str, capacity: u8) -> u64 {
+        let id = if uid == 0 {
+            self.next_uid = self.next_uid.wrapping_add(1).max(1);
+            self.next_uid
+        } else {
+            uid
+        };
+        self.packs
+            .entry(id)
+            .or_insert_with(|| BackpackStoredContents::new(backpack_id, capacity));
+        id
+    }
+
+    pub fn try_store_item(
+        &mut self,
+        uid: u64,
+        slot_index: usize,
+        item: StoredBackpackItem,
+    ) -> Result<(), &'static str> {
+        if is_forbidden_nested_container(&item.item_id) {
+            return Err("nested container forbidden");
+        }
+        let Some(pack) = self.packs.get_mut(&uid) else {
+            return Err("unknown backpack");
+        };
+        if slot_index >= pack.slots.len() {
+            return Err("slot out of bounds");
+        }
+        if pack.slots[slot_index].is_some() {
+            return Err("slot occupied");
+        }
+        pack.slots[slot_index] = Some(item);
+        Ok(())
+    }
+
+    pub fn take_item(&mut self, uid: u64, slot_index: usize) -> Option<StoredBackpackItem> {
+        let pack = self.packs.get_mut(&uid)?;
+        if slot_index >= pack.slots.len() {
+            return None;
+        }
+        pack.slots[slot_index].take()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TimedGearAction {
+    pub kind: u8,
+    pub param_a: u8,
+    pub elapsed_s: f32,
+    pub duration_s: f32,
+}
+
+/// Server-authoritative wearable armor, insertable front/back plates, backpack slot, NVG & timed gear action state.
+#[derive(Component, Debug, Clone, Default)]
+pub struct PlayerGearRuntime {
+    pub helmet_id: String,
+    pub helmet_dur: f32,
+    pub helmet_max_dur: f32,
+    pub vest_id: String,
+    pub vest_dur: f32,
+    pub vest_max_dur: f32,
+    pub front_plate_id: String,
+    pub front_plate_dur: f32,
+    pub front_plate_max_dur: f32,
+    pub back_plate_id: String,
+    pub back_plate_dur: f32,
+    pub back_plate_max_dur: f32,
+    pub backpack_id: String,
+    pub backpack_uid: u64,
+    pub nvg_active: bool,
+    pub backpack_open: bool,
+    pub active_action: Option<TimedGearAction>,
+    pub last_sync: Option<PlayerGearSyncMsg>,
+    pub total_gear_kg: f32,
+}
+
+impl PlayerGearRuntime {
+    pub fn has_nvg_capable_helmet(&self) -> bool {
+        lookup_gear_spec(&self.helmet_id).is_some_and(|s| s.nvg_mount)
+    }
+
+    pub fn build_armor_loadout(&self) -> ArmorLoadout {
+        ArmorLoadout {
+            helmet: ArmorZonePlate::from_gear_id(&self.helmet_id, Some(self.helmet_dur)),
+            soft_aramid: ArmorZonePlate::from_gear_id(&self.vest_id, Some(self.vest_dur)),
+            front_plate: ArmorZonePlate::from_gear_id(
+                &self.front_plate_id,
+                Some(self.front_plate_dur),
+            ),
+            back_plate: ArmorZonePlate::from_gear_id(
+                &self.back_plate_id,
+                Some(self.back_plate_dur),
+            ),
+        }
+    }
+
+    /// Reconciles post-hit armor durability deltas from `PlayerArmorLoadout` back into `PlayerGearRuntime`.
+    /// Returns `true` if any durability changed.
+    pub fn sync_durability_from_armor(&mut self, armor: &ArmorLoadout) -> bool {
+        let mut changed = false;
+        if let Some(p) = armor.helmet
+            && (p.durability - self.helmet_dur).abs() > 0.01
+        {
+            self.helmet_dur = p.durability.max(0.0);
+            changed = true;
+        }
+        if let Some(p) = armor.soft_aramid
+            && (p.durability - self.vest_dur).abs() > 0.01
+        {
+            self.vest_dur = p.durability.max(0.0);
+            changed = true;
+        }
+        if let Some(p) = armor.front_plate
+            && (p.durability - self.front_plate_dur).abs() > 0.01
+        {
+            self.front_plate_dur = p.durability.max(0.0);
+            changed = true;
+        }
+        if let Some(p) = armor.back_plate
+            && (p.durability - self.back_plate_dur).abs() > 0.01
+        {
+            self.back_plate_dur = p.durability.max(0.0);
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn compute_worn_mass_kg(&self, registry: &BackpackStorageRegistry) -> f32 {
+        let mut kg = 0.0f32;
+        if let Some(s) = lookup_gear_spec(&self.helmet_id) {
+            kg += s.mass_kg;
+        }
+        if let Some(s) = lookup_gear_spec(&self.vest_id) {
+            kg += s.mass_kg;
+        }
+        if let Some(s) = lookup_gear_spec(&self.front_plate_id) {
+            kg += s.mass_kg;
+        }
+        if let Some(s) = lookup_gear_spec(&self.back_plate_id) {
+            kg += s.mass_kg;
+        }
+        if let Some(s) = lookup_gear_spec(&self.backpack_id) {
+            kg += s.mass_kg;
+            if let Some(pack) = registry.packs.get(&self.backpack_uid) {
+                kg += pack.contents_mass_kg();
+            }
+        }
+        kg
+    }
+
+    pub fn build_sync_msg(&self, entity_id: u32) -> PlayerGearSyncMsg {
+        let mut flags = 0u8;
+        if self.nvg_active {
+            flags |= GEAR_FLAG_NVG_ACTIVE;
+        }
+        if self.backpack_open {
+            flags |= GEAR_FLAG_BACKPACK_OPEN;
+        }
+        if let Some(act) = self.active_action {
+            if matches!(
+                act.kind,
+                GEAR_ACTION_SWAP_FRONT_PLATE | GEAR_ACTION_REMOVE_FRONT_PLATE
+            ) {
+                flags |= GEAR_FLAG_FRONT_FLAP_OPEN;
+            }
+            if matches!(
+                act.kind,
+                GEAR_ACTION_SWAP_BACK_PLATE | GEAR_ACTION_REMOVE_BACK_PLATE
+            ) {
+                flags |= GEAR_FLAG_BACK_FLAP_OPEN;
+            }
+        }
+        let (act_kind, act_prog_q) = match self.active_action {
+            Some(act) if act.duration_s > 0.0 => (
+                act.kind,
+                ((act.elapsed_s / act.duration_s).clamp(0.0, 1.0) * 255.0).round() as u8,
+            ),
+            _ => (GEAR_ACTION_NONE, 0),
+        };
+        PlayerGearSyncMsg {
+            entity_id,
+            helmet_id: self.helmet_id.clone(),
+            helmet_dur_q: quantize_dur(self.helmet_dur, self.helmet_max_dur),
+            vest_id: self.vest_id.clone(),
+            vest_dur_q: quantize_dur(self.vest_dur, self.vest_max_dur),
+            front_plate_id: self.front_plate_id.clone(),
+            front_plate_dur_q: quantize_dur(self.front_plate_dur, self.front_plate_max_dur),
+            back_plate_id: self.back_plate_id.clone(),
+            back_plate_dur_q: quantize_dur(self.back_plate_dur, self.back_plate_max_dur),
+            backpack_id: self.backpack_id.clone(),
+            gear_flags: flags,
+            active_action_kind: act_kind,
+            active_action_progress_q: act_prog_q,
+            total_gear_kg_q: (self.total_gear_kg.clamp(0.0, 650.0) * 100.0).round() as u16,
+        }
+    }
+}
+
+fn quantize_dur(cur: f32, max: f32) -> u8 {
+    if max <= 0.0 || !cur.is_finite() {
+        return 0;
+    }
+    ((cur / max).clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// Builds a Block 5 gear item stack with full durability/plate/backpack metadata in `CustomData`.
+pub fn build_gear_stack_for_table(
+    item_id: &str,
+    durability_override: Option<f32>,
+    front_plate: Option<(&str, f32)>,
+    back_plate: Option<(&str, f32)>,
+    backpack_uid: u64,
+    table: &ItemTable,
+) -> Option<mcrs_minecraft_item_stack::ItemStack> {
+    let spec = lookup_gear_spec(item_id)?;
+    let dur = durability_override
+        .unwrap_or(spec.max_durability)
+        .clamp(0.0, spec.max_durability);
+    let mut nbt = NbtCompound::new();
+    nbt.put_float(NBT_GEAR_DUR, dur);
+    nbt.put_float(NBT_GEAR_MAX_DUR, spec.max_durability);
+    if spec.kind == GearItemKind::Vest {
+        let (fp_id, fp_dur) = front_plate.unwrap_or_else(|| {
+            if let Some(ps) = lookup_gear_spec(spec.default_plate_id) {
+                (ps.id, ps.max_durability)
+            } else {
+                ("", 0.0)
+            }
+        });
+        let (bp_id, bp_dur) = back_plate.unwrap_or_else(|| {
+            if let Some(ps) = lookup_gear_spec(spec.default_plate_id) {
+                (ps.id, ps.max_durability)
+            } else {
+                ("", 0.0)
+            }
+        });
+        nbt.put_string(NBT_FRONT_PLATE_ID, fp_id.to_owned());
+        nbt.put_float(NBT_FRONT_PLATE_DUR, fp_dur);
+        nbt.put_string(NBT_BACK_PLATE_ID, bp_id.to_owned());
+        nbt.put_float(NBT_BACK_PLATE_DUR, bp_dur);
+    }
+    if spec.kind == GearItemKind::Backpack && backpack_uid > 0 {
+        nbt.put_long(NBT_BACKPACK_UID, backpack_uid as i64);
+    }
+    Some(build_equipment_stack_with_custom_nbt(item_id, 1, nbt, table))
+}
+
+fn read_nbt_f32(cd: &CustomData, key: &str, default_val: f32) -> f32 {
+    let val = match cd.0.get(key) {
+        Some(NbtTag::Float(v)) => Some(*v),
+        Some(NbtTag::Double(v)) => Some(*v as f32),
+        _ => None,
+    };
+    val.filter(|v| v.is_finite()).unwrap_or(default_val)
+}
+
+fn read_nbt_str(cd: &CustomData, key: &str) -> String {
+    cd.0.get_string(key).unwrap_or("").to_owned()
+}
+
+fn read_nbt_u64(cd: &CustomData, key: &str) -> u64 {
+    cd.0.get_long(key).map_or(0, |v| v.max(0) as u64)
+}
+
+fn estimate_item_mass_kg(item_id: &str) -> f32 {
+    if let Some(spec) = lookup_gear_spec(item_id) {
+        return spec.mass_kg;
+    }
+    if item_id.starts_with("mag_") {
+        return 0.45;
+    }
+    if item_id.starts_with("ammo_box_") {
+        return 0.85;
+    }
+    if item_id.contains("grenade") {
+        return 0.42;
+    }
+    if item_id.starts_with("ak12") || item_id.starts_with("m4a1") {
+        return 3.65;
+    }
+    0.35
+}
+
+fn estimate_inventory_gear_mass_kg(slots: &Slots, custom_data: &Query<&CustomData>, counts: &Query<&Count>) -> f32 {
+    let mut kg = 0.0f32;
+    for idx in 0..MAIN_INV_SLOTS.min(slots.len()) {
+        let Some(ent) = slots.get(idx) else {
+            continue;
+        };
+        let Ok(cd) = custom_data.get(ent) else {
+            continue;
+        };
+        let Some(raw_id) = cd.0.get_string(SECTOR0_ITEM_TAG_KEY) else {
+            continue;
+        };
+        let cnt = counts.get(ent).map_or(1, |c| c.get().max(1));
+        if let Some(spec) = lookup_gear_spec(raw_id) {
+            kg += spec.mass_kg * f32::from(cnt);
+            if spec.kind == GearItemKind::Vest {
+                let fp = read_nbt_str(cd, NBT_FRONT_PLATE_ID);
+                let bp = read_nbt_str(cd, NBT_BACK_PLATE_ID);
+                if let Some(s) = lookup_gear_spec(&fp) {
+                    kg += s.mass_kg;
+                }
+                if let Some(s) = lookup_gear_spec(&bp) {
+                    kg += s.mass_kg;
+                }
+            }
+        } else if raw_id.starts_with("mag_") || raw_id.starts_with("ammo_box_") || raw_id.contains("grenade") {
+            kg += estimate_item_mass_kg(raw_id) * f32::from(cnt);
+        }
+    }
+    kg
+}
+
+/// Grants a full Block 5 tactical kit (2 helmets, 2 plate carriers, spare plates, 3 backpacks) via `/s0 give_gear`.
+#[allow(clippy::too_many_arguments)]
+pub fn give_tactical_gear_loadout(
+    player: Entity,
+    slots: &Slots,
+    game_mode: Option<&PlayerGameMode>,
+    table: Option<&ItemTable>,
+    vanilla_requests_present: bool,
+    fallback_source: Option<RequestSource>,
+    commands: &mut Commands,
+) -> usize {
+    let Some(table) = table else {
+        return 0;
+    };
+    let kit = [
+        GEAR_ID_HELMET_6B47,
+        GEAR_ID_VEST_6B45,
+        GEAR_ID_PLATE_STEEL_5,
+        GEAR_ID_BACKPACK_TACTICAL_MED,
+        GEAR_ID_HELMET_OPSCORE_FAST,
+        GEAR_ID_VEST_JPC_AVS,
+        GEAR_ID_PLATE_CERAMIC_4,
+        GEAR_ID_PLATE_UHMWPE_3,
+        GEAR_ID_BACKPACK_ASSAULT_SMALL,
+        GEAR_ID_BACKPACK_RAID_LARGE,
+    ];
+    let mut occupied: [bool; MAIN_INV_SLOTS] = [false; MAIN_INV_SLOTS];
+    for (idx, occ) in occupied.iter_mut().enumerate() {
+        *occ = slots.get(idx).is_some();
+    }
+    let mut granted = 0usize;
+    for id in kit {
+        let Some(slot_u16) = find_available_equipment_slot(None, |i| {
+            occupied.get(usize::from(i)).copied().unwrap_or(true)
+        }) else {
+            break;
+        };
+        let Some(stack) = build_gear_stack_for_table(id, None, None, None, 0, table) else {
+            continue;
+        };
+        if replace_slot_stack(
+            player,
+            slot_u16,
+            Some((stack, 1)),
+            game_mode,
+            true,
+            vanilla_requests_present,
+            fallback_source,
+            commands,
+        ) {
+            if let Some(occ) = occupied.get_mut(usize::from(slot_u16)) {
+                *occ = true;
+            }
+            granted += 1;
+        }
+    }
+    granted
+}
+
+#[derive(SystemParam)]
+struct GearInventoryAccess<'w, 's> {
+    custom_data: Query<'w, 's, &'static CustomData>,
+    counts: Query<'w, 's, &'static Count>,
+    table: Option<Res<'w, ItemTable>>,
+    vanilla_requests: Option<Res<'w, VanillaInventoryRequests>>,
+    fallback_source: Option<Res<'w, EquipmentRequestSource>>,
+}
+
+type GearPlayerQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Owner,
+        Option<&'static PlayerGameMode>,
+        &'static Transform,
+        &'static PlayerMedical,
+        &'static PlayerPostureState,
+        Option<&'static VehicleOccupant>,
+        Option<&'static Slots>,
+        &'static mut PlayerArmorLoadout,
+        &'static mut PlayerStanceServerState,
+        &'static mut PlayerGearRuntime,
+    ),
+    With<Player>,
+>;
+
+fn ensure_player_gear_components(
+    mut commands: Commands,
+    players: Query<Entity, (With<Player>, Without<PlayerGearRuntime>)>,
+) {
+    for entity in &players {
+        commands.entity(entity).insert(PlayerGearRuntime::default());
+    }
+}
+
+fn build_backpack_contents_msg(
+    gear: &PlayerGearRuntime,
+    registry: &BackpackStorageRegistry,
+) -> BackpackContentsSyncMsg {
+    let cap = lookup_gear_spec(&gear.backpack_id).map_or(0, |s| s.backpack_slots);
+    let Some(pack) = registry.packs.get(&gear.backpack_uid) else {
+        return BackpackContentsSyncMsg {
+            backpack_id: gear.backpack_id.clone(),
+            capacity: cap,
+            open: gear.backpack_open,
+            total_weight_kg_q: 0,
+            slots: Vec::new(),
+        };
+    };
+    let mut entries = Vec::new();
+    for (idx, item_opt) in pack.slots.iter().enumerate() {
+        if let Some(item) = item_opt {
+            entries.push(BackpackSlotEntry {
+                slot_index: idx as u8,
+                item_id: item.item_id.clone(),
+                display_name: item.display_name.clone(),
+                count: item.count,
+                durability_q: quantize_dur(item.durability, item.max_durability),
+            });
+        }
+    }
+    BackpackContentsSyncMsg {
+        backpack_id: gear.backpack_id.clone(),
+        capacity: pack.capacity,
+        open: gear.backpack_open,
+        total_weight_kg_q: (pack.contents_mass_kg().clamp(0.0, 650.0) * 100.0).round() as u16,
+        slots: entries,
+    }
+}
+
+fn broadcast_gear_within_range(
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    origin: DVec3,
+    peer_positions: &[(PlayerSession, DVec3)],
+    msg: &ServerMessage,
+) {
+    let max_sq = GEAR_BROADCAST_RANGE_M * GEAR_BROADCAST_RANGE_M;
+    let targets = peer_positions
+        .iter()
+        .filter(|(_, p)| (*p - origin).length_squared() <= max_sq)
+        .map(|(s, _)| *s);
+    broadcast_sector0(packets, targets, msg);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_gear_action_packets(
+    mut inbound: MessageReader<Sector0ClientPacket>,
+    mut registry: ResMut<BackpackStorageRegistry>,
+    inv: GearInventoryAccess<'_, '_>,
+    mut players: GearPlayerQuery<'_, '_>,
+    mut commands: Commands,
+    mut packets: MessageWriter<OutboundPlayerPacket>,
+) {
+    let raw: Vec<(PlayerSession, GearActionRequestMsg)> = inbound
+        .read()
+        .filter_map(|pkt| match pkt.message {
+            ClientMessage::GearActionRequest(req) => Some((pkt.session, req)),
+            _ => None,
+        })
+        .collect();
+    if raw.is_empty() {
+        return;
+    }
+
+    let mut entity_by_session: HashMap<PlayerSession, Entity> = HashMap::new();
+    let mut peer_positions: Vec<(PlayerSession, DVec3)> = Vec::new();
+    for (ent, owner, _, tf, _, _, _, _, _, _, _) in &players {
+        entity_by_session.insert(owner.0, ent);
+        peer_positions.push((owner.0, tf.translation));
+    }
+
+    let table_opt = inv.table.as_deref();
+    let vanilla_present = inv.vanilla_requests.is_some();
+    let fallback_src = inv.fallback_source.as_deref().map(|r| r.0);
+
+    for (session, req) in raw {
+        let Some(&entity) = entity_by_session.get(&session) else {
+            continue;
+        };
+        let Ok((
+            _,
+            owner,
+            gm,
+            tf,
+            med,
+            posture,
+            occ,
+            slots,
+            mut armor,
+            mut stance,
+            mut gear,
+        )) = players.get_mut(entity)
+        else {
+            continue;
+        };
+        let able =
+            med.0.life_state == LifeState::Alive && !posture.is_immobilized() && occ.is_none();
+        if !able {
+            continue;
+        }
+        let net_id = player_network_id(owner.0) as u32;
+        let actor_pos = tf.translation;
+
+        match req.action_kind {
+            GEAR_ACTION_CANCEL => {
+                gear.active_action = None;
+            }
+            GEAR_ACTION_TOGGLE_NVG => {
+                let is_creative = matches!(gm, Some(PlayerGameMode(GameMode::Creative)));
+                if gear.has_nvg_capable_helmet() || is_creative {
+                    gear.nvg_active = match req.param_a {
+                        1 => true,
+                        2 => false,
+                        _ => !gear.nvg_active,
+                    };
+                } else {
+                    gear.nvg_active = false;
+                }
+            }
+            GEAR_ACTION_BACKPACK_MOVE => {
+                if !gear.backpack_open || gear.backpack_id.is_empty() || gear.backpack_uid == 0 {
+                    continue;
+                }
+                let Some(slots_ref) = slots else {
+                    continue;
+                };
+                let Some(table) = table_opt else {
+                    continue;
+                };
+                let inv_slot = usize::from(req.param_a);
+                let bp_slot = usize::from(req.param_b);
+                if inv_slot >= MAIN_INV_SLOTS || bp_slot >= MAX_BACKPACK_SLOTS {
+                    continue;
+                }
+                if req.flags == 0 {
+                    // Inventory -> Backpack
+                    let Some(stack_ent) = slots_ref.get(inv_slot) else {
+                        continue;
+                    };
+                    let Ok(cd) = inv.custom_data.get(stack_ent) else {
+                        continue;
+                    };
+                    let Some(raw_id) = cd.0.get_string(SECTOR0_ITEM_TAG_KEY) else {
+                        continue;
+                    };
+                    if is_forbidden_nested_container(raw_id) {
+                        continue;
+                    }
+                    let count = u16::from(inv.counts.get(stack_ent).map_or(1, |c| c.get().max(1)));
+                    let spec_opt = lookup_gear_spec(raw_id);
+                    let max_d = spec_opt.map_or(100.0, |s| s.max_durability);
+                    let cur_d = read_nbt_f32(cd, NBT_GEAR_DUR, max_d);
+                    let disp = spec_opt
+                        .map(|s| s.display_name)
+                        .unwrap_or_else(|| equipment_display_name(raw_id))
+                        .to_owned();
+                    let stored = StoredBackpackItem {
+                        item_id: raw_id.to_owned(),
+                        display_name: disp,
+                        count,
+                        durability: cur_d,
+                        max_durability: max_d,
+                        mass_kg: estimate_item_mass_kg(raw_id),
+                        front_plate_id: read_nbt_str(cd, NBT_FRONT_PLATE_ID),
+                        front_plate_dur: read_nbt_f32(cd, NBT_FRONT_PLATE_DUR, 0.0),
+                        back_plate_id: read_nbt_str(cd, NBT_BACK_PLATE_ID),
+                        back_plate_dur: read_nbt_f32(cd, NBT_BACK_PLATE_DUR, 0.0),
+                    };
+                    if registry.try_store_item(gear.backpack_uid, bp_slot, stored).is_ok() {
+                        let _ = replace_slot_stack(
+                            entity,
+                            inv_slot as u16,
+                            None,
+                            gm,
+                            true,
+                            vanilla_present,
+                            fallback_src,
+                            &mut commands,
+                        );
+                    }
+                } else {
+                    // Backpack -> Inventory
+                    if slots_ref.get(inv_slot).is_some() {
+                        continue;
+                    }
+                    let Some(taken) = registry.take_item(gear.backpack_uid, bp_slot) else {
+                        continue;
+                    };
+                    let stack_opt = if lookup_gear_spec(&taken.item_id).is_some() {
+                        build_gear_stack_for_table(
+                            &taken.item_id,
+                            Some(taken.durability),
+                            Some((&taken.front_plate_id, taken.front_plate_dur)),
+                            Some((&taken.back_plate_id, taken.back_plate_dur)),
+                            0,
+                            table,
+                        )
+                    } else if canonical_equipment_id(&taken.item_id).is_some() {
+                        Some(build_equipment_stack_for_table_with_count(
+                            &taken.item_id,
+                            taken.count.min(64) as u8,
+                            table,
+                        ))
+                    } else if med_item_kind_from_id(&taken.item_id).is_some()
+                        || provision_kind_from_id(&taken.item_id).is_some()
+                    {
+                        build_medical_or_provision_stack_with_details(
+                            &taken.item_id,
+                            default_initial_charges(&taken.item_id),
+                            None,
+                            taken.count.clamp(1, 16) as u8,
+                            table,
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(stack) = stack_opt {
+                        let cnt = stack.count().get();
+                        let _ = replace_slot_stack(
+                            entity,
+                            inv_slot as u16,
+                            Some((stack, cnt)),
+                            gm,
+                            true,
+                            vanilla_present,
+                            fallback_src,
+                            &mut commands,
+                        );
+                    } else {
+                        // Put back if unsupported item couldn't be reconstructed
+                        let _ = registry.try_store_item(gear.backpack_uid, bp_slot, taken);
+                    }
+                }
+                send_sector0_to_player(
+                    &mut packets,
+                    owner.0,
+                    &ServerMessage::BackpackContentsSync(build_backpack_contents_msg(
+                        &gear, &registry,
+                    )),
+                );
+            }
+            kind => {
+                if gear.active_action.is_some() {
+                    continue;
+                }
+                if !validate_gear_action_start(&gear, slots, &inv.custom_data, kind, req.param_a) {
+                    continue;
+                }
+                let dur_s = gear_action_duration_s(kind);
+                if dur_s <= 0.0 {
+                    continue;
+                }
+                gear.active_action = Some(TimedGearAction {
+                    kind,
+                    param_a: req.param_a,
+                    elapsed_s: 0.0,
+                    duration_s: dur_s,
+                });
+            }
+        }
+
+        // Immediate sync on action start / NVG toggle / backpack move
+        let inv_mass = slots.map_or(0.0, |s| {
+            estimate_inventory_gear_mass_kg(s, &inv.custom_data, &inv.counts)
+        });
+        gear.total_gear_kg = gear.compute_worn_mass_kg(&registry) + inv_mass;
+        stance.external_gear_kg = gear.total_gear_kg;
+        armor.0 = gear.build_armor_loadout();
+        let sync = gear.build_sync_msg(net_id);
+        gear.last_sync = Some(sync.clone());
+        broadcast_gear_within_range(
+            &mut packets,
+            actor_pos,
+            &peer_positions,
+            &ServerMessage::PlayerGearSync(sync),
+        );
+    }
+}
+
+fn validate_gear_action_start(
+    gear: &PlayerGearRuntime,
+    slots: Option<&Slots>,
+    custom_data: &Query<&CustomData>,
+    kind: u8,
+    param_a: u8,
+) -> bool {
+    let slot_gear_kind = |slot_idx: u8| -> Option<GearItemKind> {
+        let s = slots?;
+        let ent = s.get(usize::from(slot_idx))?;
+        let cd = custom_data.get(ent).ok()?;
+        let id = stack_equipment_id_from_custom_data(cd)?;
+        lookup_gear_spec(id).map(|sp| sp.kind)
+    };
+    match kind {
+        GEAR_ACTION_EQUIP_HELMET => {
+            usize::from(param_a) < MAIN_INV_SLOTS && slot_gear_kind(param_a) == Some(GearItemKind::Helmet)
+        }
+        GEAR_ACTION_UNEQUIP_HELMET => !gear.helmet_id.is_empty(),
+        GEAR_ACTION_EQUIP_VEST => {
+            usize::from(param_a) < MAIN_INV_SLOTS && slot_gear_kind(param_a) == Some(GearItemKind::Vest)
+        }
+        GEAR_ACTION_UNEQUIP_VEST => !gear.vest_id.is_empty(),
+        GEAR_ACTION_SWAP_FRONT_PLATE | GEAR_ACTION_SWAP_BACK_PLATE => {
+            !gear.vest_id.is_empty()
+                && usize::from(param_a) < MAIN_INV_SLOTS
+                && slot_gear_kind(param_a) == Some(GearItemKind::Plate)
+        }
+        GEAR_ACTION_REMOVE_FRONT_PLATE => !gear.vest_id.is_empty() && !gear.front_plate_id.is_empty(),
+        GEAR_ACTION_REMOVE_BACK_PLATE => !gear.vest_id.is_empty() && !gear.back_plate_id.is_empty(),
+        GEAR_ACTION_OPEN_BACKPACK => !gear.backpack_id.is_empty() && !gear.backpack_open,
+        GEAR_ACTION_CLOSE_BACKPACK => !gear.backpack_id.is_empty() && gear.backpack_open,
+        GEAR_ACTION_EQUIP_BACKPACK => {
+            usize::from(param_a) < MAIN_INV_SLOTS
+                && slot_gear_kind(param_a) == Some(GearItemKind::Backpack)
+        }
+        GEAR_ACTION_UNEQUIP_BACKPACK => !gear.backpack_id.is_empty() && !gear.backpack_open,
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_gear_action(
+    entity: Entity,
+    gm: Option<&PlayerGameMode>,
+    slots: Option<&Slots>,
+    inv: &GearInventoryAccess<'_, '_>,
+    registry: &mut BackpackStorageRegistry,
+    gear: &mut PlayerGearRuntime,
+    action: TimedGearAction,
+    commands: &mut Commands,
+) -> bool {
+    let Some(table) = inv.table.as_deref() else {
+        return false;
+    };
+    let vanilla_present = inv.vanilla_requests.is_some();
+    let fallback_src = inv.fallback_source.as_deref().map(|r| r.0);
+
+    let find_free = |ignore_slot: Option<usize>| -> Option<u16> {
+        let s = slots?;
+        (0..MAIN_INV_SLOTS)
+            .find(|&idx| ignore_slot == Some(idx) || s.get(idx).is_none())
+            .map(|i| i as u16)
+    };
+
+    match action.kind {
+        GEAR_ACTION_EQUIP_HELMET => {
+            let Some(s) = slots else { return false };
+            let slot_idx = usize::from(action.param_a);
+            let Some(ent) = s.get(slot_idx) else { return false };
+            let Ok(cd) = inv.custom_data.get(ent) else { return false };
+            let Some(new_id) = stack_equipment_id_from_custom_data(cd) else { return false };
+            let Some(spec) = lookup_gear_spec(new_id).filter(|sp| sp.kind == GearItemKind::Helmet)
+            else {
+                return false;
+            };
+            let new_dur = read_nbt_f32(cd, NBT_GEAR_DUR, spec.max_durability).clamp(0.0, spec.max_durability);
+
+            // Swap old worn helmet back into vacated inventory slot (if any)
+            let replacement = if !gear.helmet_id.is_empty() {
+                build_gear_stack_for_table(&gear.helmet_id, Some(gear.helmet_dur), None, None, 0, table)
+                    .map(|st| (st, 1))
+            } else {
+                None
+            };
+            let _ = replace_slot_stack(
+                entity,
+                action.param_a.into(),
+                replacement,
+                gm,
+                true,
+                vanilla_present,
+                fallback_src,
+                commands,
+            );
+            gear.helmet_id = new_id.to_owned();
+            gear.helmet_dur = new_dur;
+            gear.helmet_max_dur = spec.max_durability;
+            if !spec.nvg_mount {
+                gear.nvg_active = false;
+            }
+            true
+        }
+        GEAR_ACTION_UNEQUIP_HELMET => {
+            if gear.helmet_id.is_empty() {
+                return false;
+            }
+            let Some(dst) = find_free(None) else {
+                return false;
+            };
+            let Some(stack) =
+                build_gear_stack_for_table(&gear.helmet_id, Some(gear.helmet_dur), None, None, 0, table)
+            else {
+                return false;
+            };
+            if replace_slot_stack(
+                entity,
+                dst,
+                Some((stack, 1)),
+                gm,
+                true,
+                vanilla_present,
+                fallback_src,
+                commands,
+            ) {
+                gear.helmet_id.clear();
+                gear.helmet_dur = 0.0;
+                gear.helmet_max_dur = 0.0;
+                gear.nvg_active = false;
+                true
+            } else {
+                false
+            }
+        }
+        GEAR_ACTION_EQUIP_VEST => {
+            let Some(s) = slots else { return false };
+            let slot_idx = usize::from(action.param_a);
+            let Some(ent) = s.get(slot_idx) else { return false };
+            let Ok(cd) = inv.custom_data.get(ent) else { return false };
+            let Some(new_id) = stack_equipment_id_from_custom_data(cd) else { return false };
+            let Some(spec) = lookup_gear_spec(new_id).filter(|sp| sp.kind == GearItemKind::Vest)
+            else {
+                return false;
+            };
+            let new_dur = read_nbt_f32(cd, NBT_GEAR_DUR, spec.max_durability).clamp(0.0, spec.max_durability);
+            let fp_id = read_nbt_str(cd, NBT_FRONT_PLATE_ID);
+            let fp_id = if fp_id.is_empty() && cd.0.get(NBT_FRONT_PLATE_ID).is_none() {
+                spec.default_plate_id.to_owned()
+            } else {
+                fp_id
+            };
+            let fp_max = lookup_gear_spec(&fp_id).map_or(0.0, |p| p.max_durability);
+            let fp_dur = read_nbt_f32(cd, NBT_FRONT_PLATE_DUR, fp_max).clamp(0.0, fp_max);
+
+            let bp_id = read_nbt_str(cd, NBT_BACK_PLATE_ID);
+            let bp_id = if bp_id.is_empty() && cd.0.get(NBT_BACK_PLATE_ID).is_none() {
+                spec.default_plate_id.to_owned()
+            } else {
+                bp_id
+            };
+            let bp_max = lookup_gear_spec(&bp_id).map_or(0.0, |p| p.max_durability);
+            let bp_dur = read_nbt_f32(cd, NBT_BACK_PLATE_DUR, bp_max).clamp(0.0, bp_max);
+
+            let replacement = if !gear.vest_id.is_empty() {
+                build_gear_stack_for_table(
+                    &gear.vest_id,
+                    Some(gear.vest_dur),
+                    Some((&gear.front_plate_id, gear.front_plate_dur)),
+                    Some((&gear.back_plate_id, gear.back_plate_dur)),
+                    0,
+                    table,
+                )
+                .map(|st| (st, 1))
+            } else {
+                None
+            };
+            let _ = replace_slot_stack(
+                entity,
+                action.param_a.into(),
+                replacement,
+                gm,
+                true,
+                vanilla_present,
+                fallback_src,
+                commands,
+            );
+            gear.vest_id = new_id.to_owned();
+            gear.vest_dur = new_dur;
+            gear.vest_max_dur = spec.max_durability;
+            gear.front_plate_id = fp_id;
+            gear.front_plate_dur = fp_dur;
+            gear.front_plate_max_dur = fp_max;
+            gear.back_plate_id = bp_id;
+            gear.back_plate_dur = bp_dur;
+            gear.back_plate_max_dur = bp_max;
+            true
+        }
+        GEAR_ACTION_UNEQUIP_VEST => {
+            if gear.vest_id.is_empty() {
+                return false;
+            }
+            let Some(dst) = find_free(None) else {
+                return false;
+            };
+            let Some(stack) = build_gear_stack_for_table(
+                &gear.vest_id,
+                Some(gear.vest_dur),
+                Some((&gear.front_plate_id, gear.front_plate_dur)),
+                Some((&gear.back_plate_id, gear.back_plate_dur)),
+                0,
+                table,
+            ) else {
+                return false;
+            };
+            if replace_slot_stack(
+                entity,
+                dst,
+                Some((stack, 1)),
+                gm,
+                true,
+                vanilla_present,
+                fallback_src,
+                commands,
+            ) {
+                gear.vest_id.clear();
+                gear.vest_dur = 0.0;
+                gear.vest_max_dur = 0.0;
+                gear.front_plate_id.clear();
+                gear.front_plate_dur = 0.0;
+                gear.front_plate_max_dur = 0.0;
+                gear.back_plate_id.clear();
+                gear.back_plate_dur = 0.0;
+                gear.back_plate_max_dur = 0.0;
+                true
+            } else {
+                false
+            }
+        }
+        GEAR_ACTION_SWAP_FRONT_PLATE | GEAR_ACTION_SWAP_BACK_PLATE => {
+            let is_front = action.kind == GEAR_ACTION_SWAP_FRONT_PLATE;
+            let Some(s) = slots else { return false };
+            let slot_idx = usize::from(action.param_a);
+            let Some(ent) = s.get(slot_idx) else { return false };
+            let Ok(cd) = inv.custom_data.get(ent) else { return false };
+            let Some(new_id) = stack_equipment_id_from_custom_data(cd) else { return false };
+            let Some(spec) = lookup_gear_spec(new_id).filter(|sp| sp.kind == GearItemKind::Plate)
+            else {
+                return false;
+            };
+            let new_dur = read_nbt_f32(cd, NBT_GEAR_DUR, spec.max_durability).clamp(0.0, spec.max_durability);
+
+            let (old_id, old_dur) = if is_front {
+                (gear.front_plate_id.clone(), gear.front_plate_dur)
+            } else {
+                (gear.back_plate_id.clone(), gear.back_plate_dur)
+            };
+            let replacement = if !old_id.is_empty() {
+                build_gear_stack_for_table(&old_id, Some(old_dur), None, None, 0, table)
+                    .map(|st| (st, 1))
+            } else {
+                None
+            };
+            let _ = replace_slot_stack(
+                entity,
+                action.param_a.into(),
+                replacement,
+                gm,
+                true,
+                vanilla_present,
+                fallback_src,
+                commands,
+            );
+            if is_front {
+                gear.front_plate_id = new_id.to_owned();
+                gear.front_plate_dur = new_dur;
+                gear.front_plate_max_dur = spec.max_durability;
+            } else {
+                gear.back_plate_id = new_id.to_owned();
+                gear.back_plate_dur = new_dur;
+                gear.back_plate_max_dur = spec.max_durability;
+            }
+            true
+        }
+        GEAR_ACTION_REMOVE_FRONT_PLATE | GEAR_ACTION_REMOVE_BACK_PLATE => {
+            let is_front = action.kind == GEAR_ACTION_REMOVE_FRONT_PLATE;
+            let (old_id, old_dur) = if is_front {
+                (gear.front_plate_id.clone(), gear.front_plate_dur)
+            } else {
+                (gear.back_plate_id.clone(), gear.back_plate_dur)
+            };
+            if old_id.is_empty() {
+                return false;
+            }
+            let Some(dst) = find_free(None) else {
+                return false;
+            };
+            let Some(stack) =
+                build_gear_stack_for_table(&old_id, Some(old_dur), None, None, 0, table)
+            else {
+                return false;
+            };
+            if replace_slot_stack(
+                entity,
+                dst,
+                Some((stack, 1)),
+                gm,
+                true,
+                vanilla_present,
+                fallback_src,
+                commands,
+            ) {
+                if is_front {
+                    gear.front_plate_id.clear();
+                    gear.front_plate_dur = 0.0;
+                    gear.front_plate_max_dur = 0.0;
+                } else {
+                    gear.back_plate_id.clear();
+                    gear.back_plate_dur = 0.0;
+                    gear.back_plate_max_dur = 0.0;
+                }
+                true
+            } else {
+                false
+            }
+        }
+        GEAR_ACTION_EQUIP_BACKPACK => {
+            let Some(s) = slots else { return false };
+            let slot_idx = usize::from(action.param_a);
+            let Some(ent) = s.get(slot_idx) else { return false };
+            let Ok(cd) = inv.custom_data.get(ent) else { return false };
+            let Some(new_id) = stack_equipment_id_from_custom_data(cd) else { return false };
+            let Some(spec) =
+                lookup_gear_spec(new_id).filter(|sp| sp.kind == GearItemKind::Backpack)
+            else {
+                return false;
+            };
+            let raw_uid = read_nbt_u64(cd, NBT_BACKPACK_UID);
+            let new_uid = registry.alloc_or_get(raw_uid, new_id, spec.backpack_slots);
+            let replacement = if !gear.backpack_id.is_empty() {
+                build_gear_stack_for_table(
+                    &gear.backpack_id,
+                    None,
+                    None,
+                    None,
+                    gear.backpack_uid,
+                    table,
+                )
+                .map(|st| (st, 1))
+            } else {
+                None
+            };
+            let _ = replace_slot_stack(
+                entity,
+                action.param_a.into(),
+                replacement,
+                gm,
+                true,
+                vanilla_present,
+                fallback_src,
+                commands,
+            );
+            gear.backpack_id = new_id.to_owned();
+            gear.backpack_uid = new_uid;
+            gear.backpack_open = false;
+            true
+        }
+        GEAR_ACTION_UNEQUIP_BACKPACK => {
+            if gear.backpack_id.is_empty() {
+                return false;
+            }
+            let Some(dst) = find_free(None) else {
+                return false;
+            };
+            let Some(stack) = build_gear_stack_for_table(
+                &gear.backpack_id,
+                None,
+                None,
+                None,
+                gear.backpack_uid,
+                table,
+            ) else {
+                return false;
+            };
+            if replace_slot_stack(
+                entity,
+                dst,
+                Some((stack, 1)),
+                gm,
+                true,
+                vanilla_present,
+                fallback_src,
+                commands,
+            ) {
+                gear.backpack_id.clear();
+                gear.backpack_uid = 0;
+                gear.backpack_open = false;
+                true
+            } else {
+                false
+            }
+        }
+        GEAR_ACTION_OPEN_BACKPACK => {
+            if gear.backpack_id.is_empty() {
+                return false;
+            }
+            gear.backpack_open = true;
+            true
+        }
+        GEAR_ACTION_CLOSE_BACKPACK => {
+            gear.backpack_open = false;
+            true
+        }
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tick_gear_runtime(
+    mut registry: ResMut<BackpackStorageRegistry>,
+    inv: GearInventoryAccess<'_, '_>,
+    mut players: GearPlayerQuery<'_, '_>,
+    mut commands: Commands,
+    mut packets: MessageWriter<OutboundPlayerPacket>,
+) {
+    let mut peer_positions: Vec<(PlayerSession, DVec3)> = Vec::new();
+    for (_, owner, _, tf, _, _, _, _, _, _, _) in &players {
+        peer_positions.push((owner.0, tf.translation));
+    }
+    let vanilla_present = inv.vanilla_requests.is_some();
+    let fallback_src = inv.fallback_source.as_deref().map(|r| r.0);
+
+    for (entity, owner, gm, tf, med, posture, occ, slots, mut armor, mut stance, mut gear) in
+        &mut players
+    {
+        let net_id = player_network_id(owner.0) as u32;
+        let actor_pos = tf.translation;
+        let able =
+            med.0.life_state == LifeState::Alive && !posture.is_immobilized() && occ.is_none();
+
+        // 1) Block unauthorized raw vanilla E-screen armor slot placement on slots 38/39 for Sector-0 gear.
+        if let Some(s) = slots {
+            for armor_slot in [CHEST_ARMOR_SLOT, HEAD_ARMOR_SLOT] {
+                if let Some(st_ent) = s.get(armor_slot)
+                    && let Ok(cd) = inv.custom_data.get(st_ent)
+                    && let Some(id) = stack_equipment_id_from_custom_data(cd)
+                    && lookup_gear_spec(id).is_some()
+                {
+                    // Return illicitly placed Sector-0 gear from raw armor slot back to first free main slot.
+                    if let Some(free_slot) = (0..MAIN_INV_SLOTS).find(|&i| s.get(i).is_none())
+                        && let Some(table) = inv.table.as_deref()
+                        && let Some(restored) = build_gear_stack_for_table(id, None, None, None, 0, table)
+                    {
+                        let _ = replace_slot_stack(
+                            entity,
+                            free_slot as u16,
+                            Some((restored, 1)),
+                            gm,
+                            true,
+                            vanilla_present,
+                            fallback_src,
+                            &mut commands,
+                        );
+                        let _ = replace_any_slot_stack(
+                            entity,
+                            armor_slot as u16,
+                            None,
+                            gm,
+                            true,
+                            vanilla_present,
+                            fallback_src,
+                            &mut commands,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2) Cancel active timed gear action or close open backpack if player dies/downs/boards/rolls.
+        if (!able || stance.is_rolling()) && (gear.active_action.is_some() || gear.backpack_open) {
+            gear.active_action = None;
+            if gear.backpack_open {
+                gear.backpack_open = false;
+                send_sector0_to_player(
+                    &mut packets,
+                    owner.0,
+                    &ServerMessage::BackpackContentsSync(build_backpack_contents_msg(
+                        &gear, &registry,
+                    )),
+                );
+            }
+        }
+
+        // 3) Advance active timed gear action & commit cleanly on completion.
+        let mut send_bp_sync = false;
+        if let Some(mut act) = gear.active_action {
+            act.elapsed_s += FIXED_TICK_DT_S;
+            if act.elapsed_s >= act.duration_s {
+                gear.active_action = None;
+                let committed = commit_gear_action(
+                    entity,
+                    gm,
+                    slots,
+                    &inv,
+                    &mut registry,
+                    &mut gear,
+                    act,
+                    &mut commands,
+                );
+                if committed
+                    && matches!(
+                        act.kind,
+                        GEAR_ACTION_OPEN_BACKPACK
+                            | GEAR_ACTION_CLOSE_BACKPACK
+                            | GEAR_ACTION_EQUIP_BACKPACK
+                            | GEAR_ACTION_UNEQUIP_BACKPACK
+                    )
+                {
+                    send_bp_sync = true;
+                }
+            } else {
+                gear.active_action = Some(act);
+            }
+        }
+
+        // 4) Reconcile post-hit durability from PlayerArmorLoadout & rebuild loadout + encumbrance mass.
+        let _dur_changed = gear.sync_durability_from_armor(&armor.0);
+        armor.0 = gear.build_armor_loadout();
+        let inv_mass = slots.map_or(0.0, |s| {
+            estimate_inventory_gear_mass_kg(s, &inv.custom_data, &inv.counts)
+        });
+        gear.total_gear_kg = gear.compute_worn_mass_kg(&registry) + inv_mass;
+        stance.external_gear_kg = gear.total_gear_kg;
+
+        // 5) Broadcast 0x3C PlayerGearSync whenever worn gear, durability, NVG, flap/pack state, or action progress changes.
+        let sync = gear.build_sync_msg(net_id);
+        if gear.last_sync.as_ref() != Some(&sync) {
+            gear.last_sync = Some(sync.clone());
+            broadcast_gear_within_range(
+                &mut packets,
+                actor_pos,
+                &peer_positions,
+                &ServerMessage::PlayerGearSync(sync),
+            );
+        }
+        if send_bp_sync {
+            send_sector0_to_player(
+                &mut packets,
+                owner.0,
+                &ServerMessage::BackpackContentsSync(build_backpack_contents_msg(&gear, &registry)),
+            );
+        }
+    }
+}
+
+/// Plugin registering server-authoritative Block 5 volumetric armor, plates, backpacks, encumbrance & NVG.
+#[derive(Clone, Default)]
+pub struct Sector0GearPlugin;
+
+impl Plugin for Sector0GearPlugin {
+    fn build(&self, app: &mut App) {
+        add_dimension_scoped_plugin(app, self.clone(), |dim_app| {
+            dim_app.init_resource::<BackpackStorageRegistry>();
+            dim_app.add_systems(
+                FixedUpdate,
+                (
+                    ensure_player_gear_components,
+                    handle_gear_action_packets,
+                    tick_gear_runtime,
+                )
+                    .chain()
+                    .in_set(TickSet::Simulate),
+            );
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sector0_weapons::PlayerStaminaState;
+
+    #[test]
+    fn gear_action_durations_anti_nested_containers_and_encumbrance_wiring() {
+        assert!((gear_action_duration_s(GEAR_ACTION_EQUIP_HELMET) - 0.65).abs() < 1e-4);
+        assert!((gear_action_duration_s(GEAR_ACTION_UNEQUIP_HELMET) - 0.55).abs() < 1e-4);
+        assert!((gear_action_duration_s(GEAR_ACTION_EQUIP_VEST) - 1.20).abs() < 1e-4);
+        assert!((gear_action_duration_s(GEAR_ACTION_UNEQUIP_VEST) - 1.00).abs() < 1e-4);
+        assert!((gear_action_duration_s(GEAR_ACTION_SWAP_FRONT_PLATE) - 2.20).abs() < 1e-4);
+        assert!((gear_action_duration_s(GEAR_ACTION_OPEN_BACKPACK) - 0.50).abs() < 1e-4);
+        assert!((gear_action_duration_s(GEAR_ACTION_CLOSE_BACKPACK) - 0.45).abs() < 1e-4);
+
+        // Anti-container recursion guard
+        assert!(is_forbidden_nested_container(GEAR_ID_BACKPACK_ASSAULT_SMALL));
+        assert!(is_forbidden_nested_container(GEAR_ID_BACKPACK_RAID_LARGE));
+        assert!(is_forbidden_nested_container("minecraft:shulker_box"));
+        assert!(is_forbidden_nested_container("minecraft:bundle"));
+        assert!(!is_forbidden_nested_container(GEAR_ID_PLATE_STEEL_5));
+
+        let mut reg = BackpackStorageRegistry::default();
+        let uid = reg.alloc_or_get(0, GEAR_ID_BACKPACK_RAID_LARGE, 30);
+        assert!(
+            reg.try_store_item(
+                uid,
+                0,
+                StoredBackpackItem {
+                    item_id: GEAR_ID_BACKPACK_ASSAULT_SMALL.to_owned(),
+                    display_name: "nested".to_owned(),
+                    count: 1,
+                    durability: 100.0,
+                    max_durability: 100.0,
+                    mass_kg: 1.0,
+                    front_plate_id: String::new(),
+                    front_plate_dur: 0.0,
+                    back_plate_id: String::new(),
+                    back_plate_dur: 0.0,
+                }
+            )
+            .is_err(),
+            "nested backpacks must be hard-rejected"
+        );
+        assert!(
+            reg.try_store_item(
+                uid,
+                0,
+                StoredBackpackItem {
+                    item_id: GEAR_ID_PLATE_STEEL_5.to_owned(),
+                    display_name: "BR5".to_owned(),
+                    count: 2,
+                    durability: 80.0,
+                    max_durability: 80.0,
+                    mass_kg: 3.85,
+                    front_plate_id: String::new(),
+                    front_plate_dur: 0.0,
+                    back_plate_id: String::new(),
+                    back_plate_dur: 0.0,
+                }
+            )
+            .is_ok()
+        );
+
+        // Heavy worn kit + stored plates pushes encumbrance into Band 2 (12..26 kg) and syncs cleanly
+        let mut gear = PlayerGearRuntime {
+            helmet_id: GEAR_ID_HELMET_6B47.to_owned(),
+            helmet_dur: 45.0,
+            helmet_max_dur: 45.0,
+            vest_id: GEAR_ID_VEST_6B45.to_owned(),
+            vest_dur: 55.0,
+            vest_max_dur: 55.0,
+            front_plate_id: GEAR_ID_PLATE_STEEL_5.to_owned(),
+            front_plate_dur: 80.0,
+            front_plate_max_dur: 80.0,
+            back_plate_id: GEAR_ID_PLATE_STEEL_5.to_owned(),
+            back_plate_dur: 80.0,
+            back_plate_max_dur: 80.0,
+            backpack_id: GEAR_ID_BACKPACK_RAID_LARGE.to_owned(),
+            backpack_uid: uid,
+            ..PlayerGearRuntime::default()
+        };
+        let worn_kg = gear.compute_worn_mass_kg(&reg);
+        // 1.25 + 3.60 + 3.85 + 3.85 + 2.60 + 7.70 = 22.85 kg
+        assert!((worn_kg - 22.85).abs() < 0.05, "expected 22.85 kg, got {worn_kg}");
+        let mut stam = PlayerStaminaState::new();
+        stam.total_gear_kg = worn_kg;
+        assert!(stam.encumbrance().jump_height_mult < 0.96);
+        assert!(stam.encumbrance().stamina_drain_mult > 1.15);
+
+        // Durability loss in ArmorLoadout reconciles back into PlayerGearRuntime
+        let mut loadout = gear.build_armor_loadout();
+        loadout.front_plate.as_mut().unwrap().durability = 52.0;
+        assert!(gear.sync_durability_from_armor(&loadout));
+        assert!((gear.front_plate_dur - 52.0).abs() < 0.01);
+        let msg = gear.build_sync_msg(7);
+        assert_eq!(msg.entity_id, 7);
+        assert_eq!(msg.helmet_id, GEAR_ID_HELMET_6B47);
+        assert_eq!(msg.front_plate_id, GEAR_ID_PLATE_STEEL_5);
+        assert!(msg.front_plate_dur_q < 170);
+    }
+}
