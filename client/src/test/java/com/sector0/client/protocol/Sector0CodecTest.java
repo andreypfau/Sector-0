@@ -45,6 +45,7 @@ import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.OpticMode;
 import com.sector0.client.protocol.Sector0Messages.PeerRadioVisual;
 import com.sector0.client.protocol.Sector0Messages.PlayerBodyAnimSync;
+import com.sector0.client.protocol.Sector0Messages.PlayerVocalEvent;
 import com.sector0.client.protocol.Sector0Messages.PlayerCombatFlinch;
 import com.sector0.client.protocol.Sector0Messages.PlayerMovementEvent;
 import com.sector0.client.protocol.Sector0Messages.PlayerStaminaSync;
@@ -2200,9 +2201,33 @@ class Sector0CodecTest {
 			final int trunc = len;
 			assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(Arrays.copyOf(staminaBytes, trunc)));
 		}
-		// Reserved Block 4 discriminant 0x3A must stay rejected until allocated
+		// Cross-language golden hex vector for Block 4 packet 0x3A PlayerVocalEvent
+		PlayerVocalEvent vocal = new PlayerVocalEvent(
+			42,
+			Sector0Messages.VOCAL_EXERTION_BREATH,
+			200,
+			new double[] {12.5, 64.0, -3.25}
+		);
+		byte[] vocalBytes = Sector0Codec.encodeServer(vocal);
+		assertEquals(0x3A, vocalBytes[2] & 0xFF);
+		assertEquals(
+			"00023a0000002a05c840290000000000004050000000000000c00a000000000000",
+			java.util.HexFormat.of().formatHex(vocalBytes)
+		);
+		assertEquals(vocal, Sector0Codec.decodeServer(vocalBytes));
+		for (int len = 0; len < vocalBytes.length; len++) {
+			final int trunc = len;
+			assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(Arrays.copyOf(vocalBytes, trunc)));
+		}
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new PlayerVocalEvent(42, Sector0Messages.MAX_VOCAL_KIND + 1, 100, new double[] {0.0, 64.0, 0.0})
+		));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
+			new PlayerVocalEvent(42, Sector0Messages.VOCAL_PAIN_BURN, 100, new double[] {Double.NaN, 64.0, 0.0})
+		));
+		// Reserved Block 5 discriminant 0x3C must stay rejected until allocated
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(
-			new byte[] {0x00, 0x02, 0x3A}
+			new byte[] {0x00, 0x02, 0x3C}
 		));
 	}
 }

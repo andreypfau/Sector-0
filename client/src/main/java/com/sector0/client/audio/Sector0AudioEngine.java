@@ -21,6 +21,7 @@ import com.sector0.client.protocol.Sector0Messages.FpvLinkTelemetry;
 import com.sector0.client.protocol.Sector0Messages.GrenadeEvent;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
 import com.sector0.client.protocol.Sector0Messages.NpcPosture;
+import com.sector0.client.protocol.Sector0Messages.PlayerVocalEvent;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
 import com.sector0.client.protocol.Sector0Messages.RagdollNpcBatch;
@@ -250,6 +251,37 @@ public final class Sector0AudioEngine {
 	public static final SoundEvent PLAYER_CRAWL_STONE = soundEvent("player.crawl_stone");
 	public static final SoundEvent PLAYER_CRAWL_METAL = soundEvent("player.crawl_metal");
 	public static final SoundEvent PLAYER_HELMET_BUMP = soundEvent("player.helmet_bump");
+	public static final SoundEvent PLAYER_ROLL_WHOOSH = soundEvent("player.roll_whoosh");
+	public static final SoundEvent PLAYER_LAND_HEAVY = soundEvent("player.land_heavy");
+	public static final SoundEvent AUDIO_TINNITUS_MILD = soundEvent("audio.tinnitus_mild");
+	public static final SoundEvent MED_VOICE_PAIN_SHARP_HIT = soundEvent("med.voice.pain_sharp_hit");
+	public static final SoundEvent MED_VOICE_PAIN_FRACTURE = soundEvent("med.voice.pain_fracture");
+	public static final SoundEvent MED_VOICE_PAIN_BLEED_WEAK = soundEvent("med.voice.pain_bleed_weak");
+	public static final SoundEvent MED_VOICE_PAIN_BURN = soundEvent("med.voice.pain_burn");
+	public static final SoundEvent MED_VOICE_PAIN_STOMACH_NAUSEA = soundEvent("med.voice.pain_stomach_nausea");
+	public static final SoundEvent PLAYER_VOICE_EXERTION_BREATH = soundEvent("player.voice.exertion_breath");
+	public static final SoundEvent PLAYER_VOICE_JUMP_EFFORT = soundEvent("player.voice.jump_effort");
+
+	private static volatile float externalGearLowPassGainHf = 1.0f;
+
+	/** Sets equipment-driven OpenAL EFX low-pass HF gain (e.g. Block 5 helmets/NVG). */
+	public static void setGearLowPassGainHf(float gainHf) {
+		externalGearLowPassGainHf = Float.isFinite(gainHf) ? Math.clamp(gainHf, 0.25f, 1.0f) : 1.0f;
+	}
+
+	/**
+	 * Unified OpenAL EFX world low-pass HF gain combining Adrenaline/Morphine drugs,
+	 * Block 4 acoustic tinnitus/concussion ({@code -> 0.28}), and Block 5 helmet/NVG muffling.
+	 */
+	public static float computeWorldLowPassGainHf() {
+		float adren = MedicalShaderBridge.adrenalineIntensity01();
+		float morph = MedicalShaderBridge.morphineIntensity01();
+		float drugGain = (adren > 0.01f || morph > 0.01f)
+			? MedicalAudioController.computeDrugLowPassGainHf(adren, morph)
+			: 1.0f;
+		float acousticGain = ConcussionController.shared().acousticLowPassGainHf();
+		return Math.clamp(Math.min(Math.min(drugGain, acousticGain), externalGearLowPassGainHf), 0.25f, 1.0f);
+	}
 
 	public static final List<SoundEvent> WEAPON_AND_PLAYER_SOUNDS = List.of(
 		WEAPON_AK12_SHOT_NEAR, WEAPON_AK12_SHOT_MID, WEAPON_AK12_SHOT_FAR,
@@ -267,7 +299,9 @@ public final class Sector0AudioEngine {
 		WEAPON_AMMO_BOX_OPEN, WEAPON_BARREL_BUMP, WEAPON_REST_TOUCH, WEAPON_TACTICAL_SWITCH,
 		WEAPON_CASING_545_BOUNCE, WEAPON_CASING_556_BOUNCE,
 		WEAPON_NVG_TOGGLE_ON, WEAPON_NVG_TOGGLE_OFF,
-		PLAYER_PRONE_DROP, PLAYER_CRAWL_DIRT, PLAYER_CRAWL_STONE, PLAYER_CRAWL_METAL, PLAYER_HELMET_BUMP
+		PLAYER_PRONE_DROP, PLAYER_CRAWL_DIRT, PLAYER_CRAWL_STONE, PLAYER_CRAWL_METAL, PLAYER_HELMET_BUMP,
+		PLAYER_ROLL_WHOOSH, PLAYER_LAND_HEAVY,
+		PLAYER_VOICE_EXERTION_BREATH, PLAYER_VOICE_JUMP_EFFORT
 	);
 
 	public static final float WALL_OCCLUSION_PER_BLOCK = 0.55f;
@@ -1280,6 +1314,7 @@ public final class Sector0AudioEngine {
 		long nowNs = System.nanoTime();
 		checkSeatTransition(soundManager);
 		tickConcussionAudio(client);
+		drainPlayerVocalEvents(client, soundManager);
 		float worldDuck = effectiveWorldDuckGain();
 		boolean seatEnclosed = ConcussionController.isLocalPlayerEnclosed(worldState, assetRegistry);
 
@@ -1991,7 +2026,10 @@ public final class Sector0AudioEngine {
 			? WEAPON_BULLET_WHIZ_SUBSONIC
 			: (event.nearCrack() ? WEAPON_BULLET_CRACK_NEAR : WEAPON_BULLET_CRACK_MID);
 		if (event.earFlinch()) {
-			earFlinchUntilMs = Math.max(earFlinchUntilMs, System.currentTimeMillis() + 260L);
+			earFlinchUntilMs = Math.max(earFlinchUntilMs, System.currentTimeMillis() + 340L);
+			boolean seatEnclosed = ConcussionController.isLocalPlayerEnclosed(worldState, assetRegistry);
+			float prox = Math.clamp(1.0f - (event.closestDistanceM() / 1.35f), 0.25f, 1.0f);
+			ConcussionController.shared().addAcousticMild(0.14f + 0.14f * prox, seatEnclosed);
 		}
 		float vol = Math.clamp(finiteOrZero(event.volume()), 0.08f, 1.35f);
 		float pitch = Math.clamp(Float.isFinite(event.pitch()) ? event.pitch() : 1.0f, 0.55f, 1.80f);
@@ -2049,9 +2087,12 @@ public final class Sector0AudioEngine {
 			&& shot.shooterEntityId() == worldState.localPlayerEntityId();
 		boolean seatEnclosed = ConcussionController.isLocalPlayerEnclosed(worldState, assetRegistry);
 
-		// Rapid unsuppressed indoor fire induces mild temporary ear ringing on shooter & nearby allies.
+		// Rapid unsuppressed indoor fire (>0.70 enclosure) or ultra-close (<1.8m) ally muzzle blast triggers mild acoustic tinnitus.
 		if (!suppressed && (isLocalShooter || dist <= 3.5)) {
 			recordIndoorUnsuppressedShot(nowMs, enclosure01, false, seatEnclosed, ConcussionController.shared());
+			if (!isLocalShooter && dist < 1.8 && !seatEnclosed) {
+				ConcussionController.shared().addAcousticMild(0.16f, false);
+			}
 		}
 
 		OcclusionResult occ = OcclusionResult.CLEAR;
@@ -2068,7 +2109,7 @@ public final class Sector0AudioEngine {
 
 		float earFlinchMult = (earFlinchUntilMs != Long.MIN_VALUE && nowMs < earFlinchUntilMs) ? 0.58f : 1.0f;
 		float baseGain = occ.gainMult() * (seatEnclosed ? 0.42f : 1.0f) * earFlinchMult;
-		float pitch = 0.96f + nextJitter01() * 0.08f;
+		float pitch = 0.97f + nextJitter01() * 0.06f; // +-3% natural shot-to-shot timbre randomization
 
 		if (mix.boltClackOnly()) {
 			float v = Math.clamp(0.72f * mix.nearWeight() * baseGain, 0.04f, 1.10f);
@@ -2108,6 +2149,8 @@ public final class Sector0AudioEngine {
 			float v = Math.clamp(1.12f * mix.nearWeight() * baseGain, 0.04f, 1.30f);
 			if (isLocalShooter && dist < 3.0) {
 				playLocalNonPositional(soundManager, nearEv, v, pitch);
+				// Subtle mechanical bolt carrier layer underneath local shooter primary transient
+				playLocalNonPositional(soundManager, WEAPON_BOLT_CLACK, Math.clamp(0.32f * baseGain, 0.04f, 0.45f), 0.97f + nextJitter01() * 0.06f);
 			} else {
 				playPositional(soundManager, nearEv, v, pitch, muzzle[0], muzzle[1], muzzle[2]);
 			}
@@ -3006,9 +3049,75 @@ public final class Sector0AudioEngine {
 		tickConcussionAudio(client, ConcussionController.shared(), enclosed);
 	}
 
+	private long lastMildTinnitusPlayMs = Long.MIN_VALUE;
+
 	public void tickConcussionAudio(Minecraft client, ConcussionController concussion, boolean seatEnclosed) {
 		SoundManager soundManager = client != null ? client.getSoundManager() : null;
-		concussionAudioMixer.tick(soundManager, concussion, seatEnclosed, System.currentTimeMillis());
+		long nowMs = System.currentTimeMillis();
+		concussionAudioMixer.tick(soundManager, concussion, seatEnclosed, nowMs);
+		if (soundManager != null && concussion != null && !seatEnclosed) {
+			float mildRingGain = concussion.consumePendingAcousticRingGain();
+			if (mildRingGain > 0.04f
+				&& (lastMildTinnitusPlayMs == Long.MIN_VALUE || nowMs - lastMildTinnitusPlayMs >= 1800L)) {
+				lastMildTinnitusPlayMs = nowMs;
+				playLocalNonPositional(soundManager, AUDIO_TINNITUS_MILD, mildRingGain, 0.98f + nextJitter01() * 0.04f);
+			}
+		}
+	}
+
+	public static SoundEvent selectPlayerVocalSound(int vocalKind) {
+		return switch (vocalKind) {
+			case com.sector0.client.protocol.Sector0Messages.VOCAL_PAIN_SHARP_HIT -> MED_VOICE_PAIN_SHARP_HIT;
+			case com.sector0.client.protocol.Sector0Messages.VOCAL_PAIN_FRACTURE -> MED_VOICE_PAIN_FRACTURE;
+			case com.sector0.client.protocol.Sector0Messages.VOCAL_PAIN_BLEED_WEAK -> MED_VOICE_PAIN_BLEED_WEAK;
+			case com.sector0.client.protocol.Sector0Messages.VOCAL_PAIN_BURN -> MED_VOICE_PAIN_BURN;
+			case com.sector0.client.protocol.Sector0Messages.VOCAL_PAIN_STOMACH_NAUSEA -> MED_VOICE_PAIN_STOMACH_NAUSEA;
+			case com.sector0.client.protocol.Sector0Messages.VOCAL_EXERTION_BREATH -> PLAYER_VOICE_EXERTION_BREATH;
+			case com.sector0.client.protocol.Sector0Messages.VOCAL_JUMP_EFFORT -> PLAYER_VOICE_JUMP_EFFORT;
+			default -> MED_VOICE_PAIN_SHARP_HIT;
+		};
+	}
+
+	private void drainPlayerVocalEvents(Minecraft mc, SoundManager soundManager) {
+		List<PlayerVocalEvent> events = worldState.drainPendingVocalEvents();
+		if (events.isEmpty()) {
+			return;
+		}
+		int localId = worldState.localPlayerEntityId();
+		boolean seatEnclosed = ConcussionController.isLocalPlayerEnclosed(worldState, assetRegistry);
+		Vec3 listener = resolveListenerVec(mc);
+		for (PlayerVocalEvent ev : events) {
+			boolean isLocal = localId != Integer.MIN_VALUE && ev.entityId() == localId;
+			// Local jump effort already played instantaneously on client takeoff in Sector0ClientMod.
+			if (isLocal && ev.vocalKind() == com.sector0.client.protocol.Sector0Messages.VOCAL_JUMP_EFFORT) {
+				continue;
+			}
+			SoundEvent sound = selectPlayerVocalSound(ev.vocalKind());
+			float intensity = Math.clamp(ev.intensityQ() / 255.0f, 0.20f, 1.0f);
+			com.sector0.client.vfx.ColdBreathController.shared().requestVocalExhale(ev.entityId(), intensity);
+			float pitch = 0.95f + nextJitter01() * 0.10f;
+			if (isLocal) {
+				float vol = Math.clamp((0.28f + 0.44f * intensity), 0.18f, 0.78f);
+				playLocalNonPositional(soundManager, sound, vol, pitch);
+			} else {
+				double[] pos = ev.pos();
+				double dist = distanceToListener(mc, pos[0], pos[1], pos[2]);
+				if (dist > 18.5) {
+					continue;
+				}
+				OcclusionResult occ = OcclusionResult.CLEAR;
+				if (dist >= 1.5 && mc.level != null && listener != null) {
+					occ = evaluateWallOcclusion(
+						pos[0], pos[1], pos[2],
+						listener.x, listener.y, listener.z,
+						new LevelSolidBlockQuery(mc.level)
+					);
+				}
+				float distAtten = Math.clamp(1.0f - (float) (dist / 18.5), 0.0f, 1.0f);
+				float vol = Math.clamp((0.35f + 0.65f * intensity) * distAtten * occ.gainMult() * (seatEnclosed ? 0.35f : 1.0f), 0.04f, 0.95f);
+				playPositional(soundManager, sound, vol, occ.muffled() ? pitch * 0.93f : pitch, pos[0], pos[1], pos[2]);
+			}
+		}
 	}
 
 	private VehicleLoopSound syncLoop(

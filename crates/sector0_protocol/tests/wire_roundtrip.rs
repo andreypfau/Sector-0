@@ -3763,14 +3763,49 @@ fn roundtrips_all_firearms_and_stance_messages_0x30_to_0x37_with_golden_hex() {
 
 #[test]
 fn rejects_malformed_firearms_and_stance_frames_0x30_to_0x37() {
-    // Unknown discriminants beyond defined ranges (and reserved Block 4 slot 0x3A) remain rejected.
+    // Unknown discriminants beyond defined ranges (and reserved Block 5 slot 0x3C) remain rejected.
     assert_eq!(
         decode_client(&[0x00, 0x02, 0x37]),
         Err(ProtocolError::UnknownDiscriminant(0x37))
     );
     assert_eq!(
-        decode_server(&[0x00, 0x02, 0x3A]),
-        Err(ProtocolError::UnknownDiscriminant(0x3A))
+        decode_server(&[0x00, 0x02, 0x3C]),
+        Err(ProtocolError::UnknownDiscriminant(0x3C))
+    );
+
+    // Cross-language golden hex vector for Block 4 packet 0x3A PlayerVocalEventMsg
+    let golden_vocal = ServerMessage::PlayerVocalEvent(PlayerVocalEventMsg {
+        entity_id: 42,
+        vocal_kind: VOCAL_EXERTION_BREATH,
+        intensity_q: 200,
+        pos: [12.5, 64.0, -3.25],
+    });
+    let golden_vocal_bytes = encode_server(&golden_vocal).unwrap();
+    assert_eq!(
+        to_lower_hex(&golden_vocal_bytes),
+        "00023a0000002a05c840290000000000004050000000000000c00a000000000000"
+    );
+    assert_eq!(decode_server(&golden_vocal_bytes).unwrap(), golden_vocal);
+    for trunc in 0..golden_vocal_bytes.len() {
+        assert!(decode_server(&golden_vocal_bytes[..trunc]).is_err());
+    }
+    assert!(
+        encode_server(&ServerMessage::PlayerVocalEvent(PlayerVocalEventMsg {
+            entity_id: 42,
+            vocal_kind: MAX_VOCAL_KIND + 1,
+            intensity_q: 100,
+            pos: [0.0, 64.0, 0.0],
+        }))
+        .is_err()
+    );
+    assert!(
+        encode_server(&ServerMessage::PlayerVocalEvent(PlayerVocalEventMsg {
+            entity_id: 42,
+            vocal_kind: VOCAL_PAIN_BURN,
+            intensity_q: 100,
+            pos: [f64::NAN, 64.0, 0.0],
+        }))
+        .is_err()
     );
 
     // Cross-language golden hex vector for Block 3 packet 0x38 PlayerStaminaSyncMsg

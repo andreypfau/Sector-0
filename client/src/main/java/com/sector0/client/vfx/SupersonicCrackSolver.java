@@ -25,7 +25,7 @@ public final class SupersonicCrackSolver {
 	public static final double MAX_PASS_DISTANCE_M = 10.0;
 	public static final double SMALL_ARMS_CRACK_MAX_DIST_M = 12.0;
 	public static final double SMALL_ARMS_NEAR_CRACK_DIST_M = 3.5;
-	public static final double SMALL_ARMS_EAR_FLINCH_DIST_M = 1.1;
+	public static final double SMALL_ARMS_EAR_FLINCH_DIST_M = 1.35;
 	public static final double SMALL_ARMS_WHIZ_MAX_DIST_M = 6.0;
 	public static final float PRONE_FLINCH_SCALE = 0.55f;
 	public static final float ENCLOSED_FLINCH_SCALE = 0.15f;

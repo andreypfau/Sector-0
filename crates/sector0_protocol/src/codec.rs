@@ -1142,6 +1142,17 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
             w.write_u8(m.roll_progress_q);
             w.write_u16(m.fire_seq);
         }
+        ServerMessage::PlayerVocalEvent(m) => {
+            w.write_u8(0x3A);
+            w.write_u32(m.entity_id);
+            w.write_u8(validate_tag_max(
+                "vocal_kind",
+                m.vocal_kind,
+                MAX_VOCAL_KIND,
+            )?);
+            w.write_u8(m.intensity_q);
+            w.write_vec3_f64("pos", m.pos)?;
+        }
         ServerMessage::PlayerCombatFlinch(m) => {
             w.write_u8(0x3B);
             w.write_u32(m.attacker_id);
@@ -1556,6 +1567,12 @@ pub fn decode_server(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
             roll_dir_z_q: r.read_i8()?,
             roll_progress_q: r.read_u8()?,
             fire_seq: r.read_u16()?,
+        }),
+        0x3A => ServerMessage::PlayerVocalEvent(PlayerVocalEventMsg {
+            entity_id: r.read_u32()?,
+            vocal_kind: validate_tag_max("vocal_kind", r.read_u8()?, MAX_VOCAL_KIND)?,
+            intensity_q: r.read_u8()?,
+            pos: r.read_vec3_f64("pos")?,
         }),
         0x3B => ServerMessage::PlayerCombatFlinch(PlayerCombatFlinchMsg {
             attacker_id: r.read_u32()?,

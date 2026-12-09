@@ -834,7 +834,7 @@ public final class Sector0Messages {
 		MedicalDetailedState, MedicalInspectSnapshot, MedicalSessionAck, PeerMedicalVisualSync, CorpsePostMortemUpdate,
 		WeaponStateSync, WeaponShotBroadcast, WeaponBulletImpact, WeaponBulletBounce,
 		MagPackSessionSync, PlayerStanceSync, PlayerWeaponVisualSync, WeaponHitFeedback,
-		PlayerStaminaSync, PlayerBodyAnimSync, PlayerCombatFlinch {
+		PlayerStaminaSync, PlayerBodyAnimSync, PlayerVocalEvent, PlayerCombatFlinch {
 	}
 
 	public record VehicleSpawn(
@@ -3458,6 +3458,54 @@ public final class Sector0Messages {
 		int rollProgressQ,
 		int fireSeq
 	) implements ServerMessage {
+	}
+
+	public static final int VOCAL_PAIN_SHARP_HIT = 0;
+	public static final int VOCAL_PAIN_FRACTURE = 1;
+	public static final int VOCAL_PAIN_BLEED_WEAK = 2;
+	public static final int VOCAL_PAIN_BURN = 3;
+	public static final int VOCAL_PAIN_STOMACH_NAUSEA = 4;
+	public static final int VOCAL_EXERTION_BREATH = 5;
+	public static final int VOCAL_JUMP_EFFORT = 6;
+	public static final int MAX_VOCAL_KIND = VOCAL_JUMP_EFFORT;
+
+	public record PlayerVocalEvent(
+		int entityId,
+		int vocalKind,
+		int intensityQ,
+		double[] pos
+	) implements ServerMessage {
+		public PlayerVocalEvent {
+			pos = copyVec3(pos, "pos");
+		}
+
+		@Override
+		public double[] pos() {
+			return pos.clone();
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			if (this == o) {
+				return true;
+			}
+			if (!(o instanceof PlayerVocalEvent other)) {
+				return false;
+			}
+			return entityId == other.entityId
+				&& vocalKind == other.vocalKind
+				&& intensityQ == other.intensityQ
+				&& Arrays.equals(pos, other.pos);
+		}
+
+		@Override
+		public int hashCode() {
+			int h = Integer.hashCode(entityId);
+			h = 31 * h + Integer.hashCode(vocalKind);
+			h = 31 * h + Integer.hashCode(intensityQ);
+			h = 31 * h + Arrays.hashCode(pos);
+			return h;
+		}
 	}
 
 	public record PlayerCombatFlinch(

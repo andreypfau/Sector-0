@@ -38,7 +38,9 @@ use sector0_protocol::messages::{
     BodyZone as ProtoBodyZone, ClientMessage, CorpsePostMortemUpdateMsg, CorpseRagdollMsg,
     DetailedZoneEntry, DismembermentKind as ProtoDismember, LifeStateKind, MedicalDetailedStateMsg,
     MedicalInspectSnapshotMsg, MedicalSessionAckMsg, MedicalStateMsg, NpcPosture,
-    PeerMedicalVisualSyncMsg, ServerMessage, WeaponModsWire, WoundWireEntry, ZoneHealthEntry,
+    PeerMedicalVisualSyncMsg, PlayerVocalEventMsg, ServerMessage, VOCAL_PAIN_BLEED_WEAK,
+    VOCAL_PAIN_BURN, VOCAL_PAIN_FRACTURE, VOCAL_PAIN_SHARP_HIT, VOCAL_PAIN_STOMACH_NAUSEA,
+    WeaponModsWire, WoundWireEntry, ZoneHealthEntry,
 };
 
 use crate::add_dimension_scoped_plugin;
@@ -219,12 +221,15 @@ impl Default for PeerVisualEntry {
     }
 }
 
+const VOCAL_BROADCAST_RANGE_M: f64 = 18.0;
+
 #[derive(Resource, Debug, Default)]
 pub struct MedicalRuntimeState {
     pub ledger: TreatmentLedger,
     pub sim_time_s: f32,
     next_corpse_id: u32,
     peer_visuals: HashMap<u32, PeerVisualEntry>,
+    vocal_cooldowns_s: HashMap<(u32, u8), f32>,
     sync_tick: u32,
 }
 
@@ -282,6 +287,45 @@ impl MedicalRuntimeState {
         entry.event_seq = entry.event_seq.wrapping_add(1);
         true
     }
+
+    fn try_claim_vocal_slot(&mut self, entity_id: u32, vocal_kind: u8, min_interval_s: f32) -> bool {
+        let now = self.sim_time_s;
+        let next_allowed = self.vocal_cooldowns_s.entry((entity_id, vocal_kind)).or_insert(-999.0);
+        if now < *next_allowed {
+            return false;
+        }
+        *next_allowed = now + min_interval_s.max(0.2);
+        true
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_player_vocal_within_range(
+    runtime: &mut MedicalRuntimeState,
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    peer_positions: &[(PlayerSession, DVec3)],
+    entity_id: u32,
+    vocal_kind: u8,
+    intensity_01: f32,
+    pos: DVec3,
+    min_interval_s: f32,
+) {
+    if !runtime.try_claim_vocal_slot(entity_id, vocal_kind, min_interval_s) {
+        return;
+    }
+    let intensity_q = (intensity_01.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let msg = ServerMessage::PlayerVocalEvent(PlayerVocalEventMsg {
+        entity_id,
+        vocal_kind,
+        intensity_q,
+        pos: [pos.x, pos.y + 1.50, pos.z],
+    });
+    let max_sq = VOCAL_BROADCAST_RANGE_M * VOCAL_BROADCAST_RANGE_M;
+    let targets = peer_positions
+        .iter()
+        .filter(|(_, p)| (*p - pos).length_squared() <= max_sq)
+        .map(|(s, _)| *s);
+    broadcast_sector0(packets, targets, &msg);
 }
 
 #[derive(Message, Clone, Copy, Debug)]
@@ -2256,6 +2300,7 @@ pub(crate) fn step_medical_simulation(
         }
         let prev_life = med.0.life_state;
         let prev_posture = *posture;
+        let prev_frac_count: usize = med.0.zones.iter().filter(|z| z.fractured).count();
         let (outcome, total_damage) = if group.len() > 1 {
             let batch_hits: Vec<AnatomicalBatchHit> = group
                 .iter()
@@ -2300,6 +2345,38 @@ pub(crate) fn step_medical_simulation(
         let net_id = player_network_id(owner.0) as u32;
         if !dirty_players.contains(&entity) {
             dirty_players.push(entity);
+        }
+
+        // Broadcast rate-limited 3D Russian pain vocals within 18 m while alive/downed.
+        if med.0.life_state != LifeState::Dead && total_damage >= 2.0 {
+            let new_frac_count: usize = med.0.zones.iter().filter(|z| z.fractured).count();
+            let (vocal_kind, interval_s, intensity) = if ev.cause == DamageCause::Fire {
+                (VOCAL_PAIN_BURN, 1.80, (total_damage / 16.0).clamp(0.55, 1.0))
+            } else if new_frac_count > prev_frac_count
+                || (ev.cause == DamageCause::Fall && total_damage >= 8.0)
+            {
+                (VOCAL_PAIN_FRACTURE, 1.60, 0.88)
+            } else if total_damage >= 5.0 {
+                (
+                    VOCAL_PAIN_SHARP_HIT,
+                    0.95,
+                    (total_damage / 30.0).clamp(0.45, 1.0),
+                )
+            } else {
+                (u8::MAX, 0.0, 0.0)
+            };
+            if vocal_kind != u8::MAX {
+                emit_player_vocal_within_range(
+                    &mut runtime,
+                    &mut packets,
+                    &peer_positions,
+                    net_id,
+                    vocal_kind,
+                    intensity,
+                    transform.translation,
+                    interval_s,
+                );
+            }
         }
 
         // Cancel active treatment if player takes significant new trauma (>= 5 dmg).
@@ -2647,8 +2724,35 @@ pub(crate) fn step_medical_simulation(
                 dirty_players.push(entity);
             }
         }
+        if step_ev.vomited || step_ev.coughed {
+            emit_player_vocal_within_range(
+                &mut runtime,
+                &mut packets,
+                &peer_positions,
+                net_id,
+                VOCAL_PAIN_STOMACH_NAUSEA,
+                if step_ev.vomited { 0.92 } else { 0.68 },
+                transform.translation,
+                2.20,
+            );
+        }
         if step_ev.coughed && !dirty_players.contains(&entity) {
             dirty_players.push(entity);
+        }
+        if med.0.life_state != LifeState::Dead
+            && med.0.any_bleeding()
+            && med.0.meta.effective_pain_01 >= 0.25
+        {
+            emit_player_vocal_within_range(
+                &mut runtime,
+                &mut packets,
+                &peer_positions,
+                net_id,
+                VOCAL_PAIN_BLEED_WEAK,
+                med.0.meta.effective_pain_01.clamp(0.45, 0.90),
+                transform.translation,
+                5.50,
+            );
         }
         if prev_life != LifeState::Dead
             && let Some(kind) = step_ev.died

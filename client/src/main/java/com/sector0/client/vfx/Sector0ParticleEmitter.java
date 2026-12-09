@@ -254,6 +254,7 @@ public final class Sector0ParticleEmitter {
 		if ((tickCounter % 3) == 0) {
 			emitMedicalVomitParticles(level, worldState);
 		}
+		ColdBreathController.shared().tick(level, worldState, muzzleBlastPool);
 
 		tickActiveUavsAndLaunchers(level, solidQuery);
 		tickFuelFirePatches(TICK_DT_S, solidQuery);
@@ -3498,6 +3499,22 @@ public final class Sector0ParticleEmitter {
 				0.95f + nextUnit() * 0.45f
 			);
 		}
+	}
+
+	/**
+	 * Spawns terrain-matched micro-dust/snow puffs on combat roll, prone dive, or fatigued landing.
+	 */
+	public void emitTacticalMovementDust(ClientLevel level, double x, double y, double z, float intensity01, int count) {
+		if (level == null || !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
+			return;
+		}
+		GroundSample sample = findGroundSample(level, x, y, z);
+		TerrainProfile prof = sample != null ? sample.profile() : PROF_DIRT;
+		muzzleBlastPool.spawnTacticalMovementDust(
+			x, sample != null ? sample.surfaceY() : y, z,
+			prof.dustRgb(), prof.clodRgb(),
+			intensity01, count
+		);
 	}
 
 	private static GroundSample findGroundSample(ClientLevel level, double x, double y, double z) {

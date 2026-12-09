@@ -4,6 +4,7 @@ import com.mojang.blaze3d.audio.Listener;
 import com.mojang.blaze3d.audio.ListenerTransform;
 import com.sector0.client.audio.MedicalAudioController;
 import com.sector0.client.audio.RetardedLoopSound;
+import com.sector0.client.audio.Sector0AudioEngine;
 import com.sector0.client.audio.Sector0AudioEngine.LowPassFilterAccess;
 import com.sector0.client.render.MedicalShaderBridge;
 import com.sector0.client.uav.UavCameraState;
@@ -64,6 +65,9 @@ public abstract class SoundEngineMixin {
 	private boolean sector0$wasDrugAudioActive;
 
 	@Unique
+	private boolean sector0$wasWorldLowPassActive;
+
+	@Unique
 	private static boolean sector0$shouldApplyDrugAudio(SoundInstance sound) {
 		if (sound == null) {
 			return false;
@@ -73,7 +77,11 @@ public abstract class SoundEngineMixin {
 			return false;
 		}
 		Identifier id = sound.getIdentifier();
-		return id == null || !id.getPath().startsWith("med.");
+		if (id == null) {
+			return true;
+		}
+		String path = id.getPath();
+		return !path.startsWith("med.") && !path.equals("audio.tinnitus_mild") && !path.equals("abrams.concussion_ring");
 	}
 
 	@Unique
@@ -143,20 +151,21 @@ public abstract class SoundEngineMixin {
 			return;
 		}
 		boolean isRetarded3d = sound instanceof RetardedLoopSound retarded && !retarded.isRelative();
-		boolean drugEligible = sector0$shouldApplyDrugAudio(sound);
-		float adren = drugEligible ? MedicalShaderBridge.adrenalineIntensity01() : 0.0f;
-		float morph = drugEligible ? MedicalShaderBridge.morphineIntensity01() : 0.0f;
-		boolean drugActive = drugEligible && (adren > 0.01f || morph > 0.01f);
-		if (!isRetarded3d && !drugActive) {
+		boolean worldFilterEligible = sector0$shouldApplyDrugAudio(sound);
+		float adren = worldFilterEligible ? MedicalShaderBridge.adrenalineIntensity01() : 0.0f;
+		float morph = worldFilterEligible ? MedicalShaderBridge.morphineIntensity01() : 0.0f;
+		boolean drugActive = worldFilterEligible && (adren > 0.01f || morph > 0.01f);
+		float worldGainHf = worldFilterEligible ? Sector0AudioEngine.computeWorldLowPassGainHf() : 1.0f;
+		boolean worldLowPassActive = worldFilterEligible && worldGainHf < 0.995f;
+		if (!isRetarded3d && !drugActive && !worldLowPassActive) {
 			return;
 		}
 		ChannelAccess.ChannelHandle handle = this.instanceToChannel.get(sound);
 		if (handle == null || handle.isStopped()) {
 			return;
 		}
-		float drugGainHf = drugActive ? MedicalAudioController.computeDrugLowPassGainHf(adren, morph) : 1.0f;
 		float uavGainHf = isRetarded3d ? sector0$retardedLowPassOrOne(sound) : 1.0f;
-		float combinedGainHf = Math.min(drugGainHf, uavGainHf);
+		float combinedGainHf = Math.min(worldGainHf, uavGainHf);
 		if (drugActive) {
 			float targetVol = this.calculateVolume(sound);
 			handle.execute(channel -> {
@@ -184,7 +193,10 @@ public abstract class SoundEngineMixin {
 		boolean drugActive = adren > 0.01f || morph > 0.01f;
 		boolean drugChangedOrActive = drugActive || this.sector0$wasDrugAudioActive;
 		this.sector0$wasDrugAudioActive = drugActive;
-		float drugGainHf = drugActive ? MedicalAudioController.computeDrugLowPassGainHf(adren, morph) : 1.0f;
+		float worldGainHf = Sector0AudioEngine.computeWorldLowPassGainHf();
+		boolean worldFilterActive = drugActive || worldGainHf < 0.995f;
+		boolean filterChangedOrActive = worldFilterActive || this.sector0$wasWorldLowPassActive;
+		this.sector0$wasWorldLowPassActive = worldFilterActive;
 
 		for (Map.Entry<SoundInstance, ChannelAccess.ChannelHandle> entry : this.instanceToChannel.entrySet()) {
 			SoundInstance sound = entry.getKey();
@@ -193,13 +205,13 @@ public abstract class SoundEngineMixin {
 				continue;
 			}
 			boolean isRetarded3d = sound instanceof RetardedLoopSound retarded && !retarded.isRelative() && !retarded.isStopped();
-			boolean applyDrug = drugChangedOrActive && sector0$shouldApplyDrugAudio(sound);
-			if (!isRetarded3d && !applyDrug) {
+			boolean applyWorldFilter = filterChangedOrActive && sector0$shouldApplyDrugAudio(sound);
+			if (!isRetarded3d && !applyWorldFilter) {
 				continue;
 			}
 			float uavGainHf = isRetarded3d ? sector0$retardedLowPassOrOne(sound) : 1.0f;
-			float combinedGainHf = Math.min(applyDrug ? drugGainHf : 1.0f, uavGainHf);
-			if (applyDrug) {
+			float combinedGainHf = Math.min(applyWorldFilter ? worldGainHf : 1.0f, uavGainHf);
+			if (applyWorldFilter && drugChangedOrActive) {
 				float targetVol = this.calculateVolume(sound);
 				float targetPitch = this.calculatePitch(sound);
 				handle.execute(channel -> {

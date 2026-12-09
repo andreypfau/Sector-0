@@ -57,6 +57,7 @@ import com.sector0.client.protocol.Sector0Messages.PeerRadioVisual;
 import com.sector0.client.protocol.Sector0Messages.PeerUavVisualEntry;
 import com.sector0.client.protocol.Sector0Messages.PeerUavVisualSync;
 import com.sector0.client.protocol.Sector0Messages.PlayerBodyAnimSync;
+import com.sector0.client.protocol.Sector0Messages.PlayerVocalEvent;
 import com.sector0.client.protocol.Sector0Messages.PlayerCombatFlinch;
 import com.sector0.client.protocol.Sector0Messages.PlayerStaminaSync;
 import com.sector0.client.protocol.Sector0Messages.PlayerMovementEvent;
@@ -1081,6 +1082,13 @@ public final class Sector0Codec {
 				w.writeU8Checked("roll_progress_q", m.rollProgressQ());
 				w.writeU16Checked("fire_seq", m.fireSeq());
 			}
+			case PlayerVocalEvent m -> {
+				w.writeU8(0x3A);
+				w.writeU32(m.entityId());
+				w.writeU8(validateTagMax("vocal_kind", m.vocalKind(), Sector0Messages.MAX_VOCAL_KIND));
+				w.writeU8Checked("intensity_q", m.intensityQ());
+				w.writeVec3d("pos", m.pos());
+			}
 			case PlayerCombatFlinch m -> {
 				w.writeU8(0x3B);
 				w.writeU32(m.attackerId());
@@ -1420,6 +1428,12 @@ public final class Sector0Codec {
 				r.readI8(),
 				r.readU8(),
 				r.readU16()
+			);
+			case 0x3A -> new PlayerVocalEvent(
+				r.readU32(),
+				validateTagMax("vocal_kind", r.readU8(), Sector0Messages.MAX_VOCAL_KIND),
+				r.readU8(),
+				r.readVec3d("pos")
 			);
 			case 0x3B -> new PlayerCombatFlinch(
 				r.readU32(),

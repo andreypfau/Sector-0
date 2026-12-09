@@ -1203,7 +1203,22 @@
     "subtitle": "subtitles.sector0.weapon.ak12_shot_near",
     "sounds": [
       {
-        "name": "sector0:weapon/ak12_shot_near",
+        "name": "sector0:weapon/ak12_shot_near_1",
+        "stream": false,
+        "attenuation_distance": 64
+      },
+      {
+        "name": "sector0:weapon/ak12_shot_near_2",
+        "stream": false,
+        "attenuation_distance": 64
+      },
+      {
+        "name": "sector0:weapon/ak12_shot_near_3",
+        "stream": false,
+        "attenuation_distance": 64
+      },
+      {
+        "name": "sector0:weapon/ak12_shot_near_4",
         "stream": false,
         "attenuation_distance": 64
       }
@@ -1213,9 +1228,24 @@
     "subtitle": "subtitles.sector0.weapon.ak12_shot_mid",
     "sounds": [
       {
-        "name": "sector0:weapon/ak12_shot_mid",
+        "name": "sector0:weapon/ak12_shot_mid_1",
         "stream": false,
-        "attenuation_distance": 200
+        "attenuation_distance": 96
+      },
+      {
+        "name": "sector0:weapon/ak12_shot_mid_2",
+        "stream": false,
+        "attenuation_distance": 96
+      },
+      {
+        "name": "sector0:weapon/ak12_shot_mid_3",
+        "stream": false,
+        "attenuation_distance": 96
+      },
+      {
+        "name": "sector0:weapon/ak12_shot_mid_4",
+        "stream": false,
+        "attenuation_distance": 96
       }
     ]
   },
@@ -1223,9 +1253,24 @@
     "subtitle": "subtitles.sector0.weapon.ak12_shot_far",
     "sounds": [
       {
-        "name": "sector0:weapon/ak12_shot_far",
+        "name": "sector0:weapon/ak12_shot_far_1",
         "stream": false,
-        "attenuation_distance": 480
+        "attenuation_distance": 160
+      },
+      {
+        "name": "sector0:weapon/ak12_shot_far_2",
+        "stream": false,
+        "attenuation_distance": 160
+      },
+      {
+        "name": "sector0:weapon/ak12_shot_far_3",
+        "stream": false,
+        "attenuation_distance": 160
+      },
+      {
+        "name": "sector0:weapon/ak12_shot_far_4",
+        "stream": false,
+        "attenuation_distance": 160
       }
     ]
   },
@@ -1233,9 +1278,24 @@
     "subtitle": "subtitles.sector0.weapon.ak12_shot_suppressed",
     "sounds": [
       {
-        "name": "sector0:weapon/ak12_shot_suppressed",
+        "name": "sector0:weapon/ak12_shot_suppressed_1",
         "stream": false,
-        "attenuation_distance": 96
+        "attenuation_distance": 36
+      },
+      {
+        "name": "sector0:weapon/ak12_shot_suppressed_2",
+        "stream": false,
+        "attenuation_distance": 36
+      },
+      {
+        "name": "sector0:weapon/ak12_shot_suppressed_3",
+        "stream": false,
+        "attenuation_distance": 36
+      },
+      {
+        "name": "sector0:weapon/ak12_shot_suppressed_4",
+        "stream": false,
+        "attenuation_distance": 36
       }
     ]
   },
@@ -1253,7 +1313,22 @@
     "subtitle": "subtitles.sector0.weapon.m4a1_shot_near",
     "sounds": [
       {
-        "name": "sector0:weapon/m4a1_shot_near",
+        "name": "sector0:weapon/m4a1_shot_near_1",
+        "stream": false,
+        "attenuation_distance": 64
+      },
+      {
+        "name": "sector0:weapon/m4a1_shot_near_2",
+        "stream": false,
+        "attenuation_distance": 64
+      },
+      {
+        "name": "sector0:weapon/m4a1_shot_near_3",
+        "stream": false,
+        "attenuation_distance": 64
+      },
+      {
+        "name": "sector0:weapon/m4a1_shot_near_4",
         "stream": false,
         "attenuation_distance": 64
       }
@@ -1263,9 +1338,24 @@
     "subtitle": "subtitles.sector0.weapon.m4a1_shot_mid",
     "sounds": [
       {
-        "name": "sector0:weapon/m4a1_shot_mid",
+        "name": "sector0:weapon/m4a1_shot_mid_1",
         "stream": false,
-        "attenuation_distance": 200
+        "attenuation_distance": 96
+      },
+      {
+        "name": "sector0:weapon/m4a1_shot_mid_2",
+        "stream": false,
+        "attenuation_distance": 96
+      },
+      {
+        "name": "sector0:weapon/m4a1_shot_mid_3",
+        "stream": false,
+        "attenuation_distance": 96
+      },
+      {
+        "name": "sector0:weapon/m4a1_shot_mid_4",
+        "stream": false,
+        "attenuation_distance": 96
       }
     ]
   },
@@ -1273,9 +1363,24 @@
     "subtitle": "subtitles.sector0.weapon.m4a1_shot_far",
     "sounds": [
       {
-        "name": "sector0:weapon/m4a1_shot_far",
+        "name": "sector0:weapon/m4a1_shot_far_1",
         "stream": false,
-        "attenuation_distance": 480
+        "attenuation_distance": 160
+      },
+      {
+        "name": "sector0:weapon/m4a1_shot_far_2",
+        "stream": false,
+        "attenuation_distance": 160
+      },
+      {
+        "name": "sector0:weapon/m4a1_shot_far_3",
+        "stream": false,
+        "attenuation_distance": 160
+      },
+      {
+        "name": "sector0:weapon/m4a1_shot_far_4",
+        "stream": false,
+        "attenuation_distance": 160
       }
     ]
   },
@@ -1283,9 +1388,24 @@
     "subtitle": "subtitles.sector0.weapon.m4a1_shot_suppressed",
     "sounds": [
       {
-        "name": "sector0:weapon/m4a1_shot_suppressed",
+        "name": "sector0:weapon/m4a1_shot_suppressed_1",
         "stream": false,
-        "attenuation_distance": 96
+        "attenuation_distance": 36
+      },
+      {
+        "name": "sector0:weapon/m4a1_shot_suppressed_2",
+        "stream": false,
+        "attenuation_distance": 36
+      },
+      {
+        "name": "sector0:weapon/m4a1_shot_suppressed_3",
+        "stream": false,
+        "attenuation_distance": 36
+      },
+      {
+        "name": "sector0:weapon/m4a1_shot_suppressed_4",
+        "stream": false,
+        "attenuation_distance": 36
       }
     ]
   },
@@ -1303,9 +1423,19 @@
     "subtitle": "subtitles.sector0.weapon.shot_tail_indoor",
     "sounds": [
       {
-        "name": "sector0:weapon/shot_tail_indoor",
+        "name": "sector0:weapon/shot_tail_indoor_1",
         "stream": false,
-        "attenuation_distance": 120
+        "attenuation_distance": 64
+      },
+      {
+        "name": "sector0:weapon/shot_tail_indoor_2",
+        "stream": false,
+        "attenuation_distance": 64
+      },
+      {
+        "name": "sector0:weapon/shot_tail_indoor_3",
+        "stream": false,
+        "attenuation_distance": 64
       }
     ]
   },
@@ -1313,9 +1443,19 @@
     "subtitle": "subtitles.sector0.weapon.shot_tail_outdoor",
     "sounds": [
       {
-        "name": "sector0:weapon/shot_tail_outdoor",
+        "name": "sector0:weapon/shot_tail_outdoor_1",
         "stream": false,
-        "attenuation_distance": 450
+        "attenuation_distance": 128
+      },
+      {
+        "name": "sector0:weapon/shot_tail_outdoor_2",
+        "stream": false,
+        "attenuation_distance": 128
+      },
+      {
+        "name": "sector0:weapon/shot_tail_outdoor_3",
+        "stream": false,
+        "attenuation_distance": 128
       }
     ]
   },
@@ -1323,9 +1463,24 @@
     "subtitle": "subtitles.sector0.weapon.bullet_crack_near",
     "sounds": [
       {
-        "name": "sector0:weapon/bullet_crack_near",
+        "name": "sector0:weapon/bullet_crack_near_1",
         "stream": false,
-        "attenuation_distance": 24
+        "attenuation_distance": 32
+      },
+      {
+        "name": "sector0:weapon/bullet_crack_near_2",
+        "stream": false,
+        "attenuation_distance": 32
+      },
+      {
+        "name": "sector0:weapon/bullet_crack_near_3",
+        "stream": false,
+        "attenuation_distance": 32
+      },
+      {
+        "name": "sector0:weapon/bullet_crack_near_4",
+        "stream": false,
+        "attenuation_distance": 32
       }
     ]
   },
@@ -1333,9 +1488,24 @@
     "subtitle": "subtitles.sector0.weapon.bullet_crack_mid",
     "sounds": [
       {
-        "name": "sector0:weapon/bullet_crack_mid",
+        "name": "sector0:weapon/bullet_crack_mid_1",
         "stream": false,
-        "attenuation_distance": 32
+        "attenuation_distance": 48
+      },
+      {
+        "name": "sector0:weapon/bullet_crack_mid_2",
+        "stream": false,
+        "attenuation_distance": 48
+      },
+      {
+        "name": "sector0:weapon/bullet_crack_mid_3",
+        "stream": false,
+        "attenuation_distance": 48
+      },
+      {
+        "name": "sector0:weapon/bullet_crack_mid_4",
+        "stream": false,
+        "attenuation_distance": 48
       }
     ]
   },
@@ -1343,9 +1513,19 @@
     "subtitle": "subtitles.sector0.weapon.bullet_whiz_subsonic",
     "sounds": [
       {
-        "name": "sector0:weapon/bullet_whiz_subsonic",
+        "name": "sector0:weapon/bullet_whiz_subsonic_1",
         "stream": false,
-        "attenuation_distance": 16
+        "attenuation_distance": 20
+      },
+      {
+        "name": "sector0:weapon/bullet_whiz_subsonic_2",
+        "stream": false,
+        "attenuation_distance": 20
+      },
+      {
+        "name": "sector0:weapon/bullet_whiz_subsonic_3",
+        "stream": false,
+        "attenuation_distance": 20
       }
     ]
   },
@@ -1353,9 +1533,19 @@
     "subtitle": "subtitles.sector0.weapon.ricochet_metal",
     "sounds": [
       {
-        "name": "sector0:weapon/ricochet_metal",
+        "name": "sector0:weapon/ricochet_metal_1",
         "stream": false,
-        "attenuation_distance": 48
+        "attenuation_distance": 36
+      },
+      {
+        "name": "sector0:weapon/ricochet_metal_2",
+        "stream": false,
+        "attenuation_distance": 36
+      },
+      {
+        "name": "sector0:weapon/ricochet_metal_3",
+        "stream": false,
+        "attenuation_distance": 36
       }
     ]
   },
@@ -1363,9 +1553,19 @@
     "subtitle": "subtitles.sector0.weapon.ricochet_stone",
     "sounds": [
       {
-        "name": "sector0:weapon/ricochet_stone",
+        "name": "sector0:weapon/ricochet_stone_1",
         "stream": false,
-        "attenuation_distance": 44
+        "attenuation_distance": 36
+      },
+      {
+        "name": "sector0:weapon/ricochet_stone_2",
+        "stream": false,
+        "attenuation_distance": 36
+      },
+      {
+        "name": "sector0:weapon/ricochet_stone_3",
+        "stream": false,
+        "attenuation_distance": 36
       }
     ]
   },
@@ -1433,9 +1633,19 @@
     "subtitle": "subtitles.sector0.weapon.bolt_clack",
     "sounds": [
       {
-        "name": "sector0:weapon/bolt_clack",
+        "name": "sector0:weapon/bolt_clack_1",
         "stream": false,
-        "attenuation_distance": 32
+        "attenuation_distance": 20
+      },
+      {
+        "name": "sector0:weapon/bolt_clack_2",
+        "stream": false,
+        "attenuation_distance": 20
+      },
+      {
+        "name": "sector0:weapon/bolt_clack_3",
+        "stream": false,
+        "attenuation_distance": 20
       }
     ]
   },
@@ -1593,9 +1803,19 @@
     "subtitle": "subtitles.sector0.weapon.casing_545_bounce",
     "sounds": [
       {
-        "name": "sector0:weapon/casing_545_bounce",
+        "name": "sector0:weapon/casing_545_bounce_1",
         "stream": false,
-        "attenuation_distance": 12
+        "attenuation_distance": 14
+      },
+      {
+        "name": "sector0:weapon/casing_545_bounce_2",
+        "stream": false,
+        "attenuation_distance": 14
+      },
+      {
+        "name": "sector0:weapon/casing_545_bounce_3",
+        "stream": false,
+        "attenuation_distance": 14
       }
     ]
   },
@@ -1603,9 +1823,19 @@
     "subtitle": "subtitles.sector0.weapon.casing_556_bounce",
     "sounds": [
       {
-        "name": "sector0:weapon/casing_556_bounce",
+        "name": "sector0:weapon/casing_556_bounce_1",
         "stream": false,
-        "attenuation_distance": 12
+        "attenuation_distance": 14
+      },
+      {
+        "name": "sector0:weapon/casing_556_bounce_2",
+        "stream": false,
+        "attenuation_distance": 14
+      },
+      {
+        "name": "sector0:weapon/casing_556_bounce_3",
+        "stream": false,
+        "attenuation_distance": 14
       }
     ]
   },
@@ -1676,6 +1906,236 @@
         "name": "sector0:player/helmet_bump",
         "stream": false,
         "attenuation_distance": 10
+      }
+    ]
+  },
+  "audio.tinnitus_mild": {
+    "sounds": [
+      {
+        "name": "sector0:audio/tinnitus_mild",
+        "stream": false,
+        "attenuation_distance": 12
+      }
+    ]
+  },
+  "player.roll_whoosh": {
+    "sounds": [
+      {
+        "name": "sector0:player/roll_whoosh_1",
+        "stream": false,
+        "attenuation_distance": 16
+      },
+      {
+        "name": "sector0:player/roll_whoosh_2",
+        "stream": false,
+        "attenuation_distance": 16
+      },
+      {
+        "name": "sector0:player/roll_whoosh_3",
+        "stream": false,
+        "attenuation_distance": 16
+      }
+    ]
+  },
+  "player.land_heavy": {
+    "sounds": [
+      {
+        "name": "sector0:player/land_heavy_1",
+        "stream": false,
+        "attenuation_distance": 16
+      },
+      {
+        "name": "sector0:player/land_heavy_2",
+        "stream": false,
+        "attenuation_distance": 16
+      },
+      {
+        "name": "sector0:player/land_heavy_3",
+        "stream": false,
+        "attenuation_distance": 16
+      }
+    ]
+  },
+  "med.voice.pain_sharp_hit": {
+    "sounds": [
+      {
+        "name": "sector0:med/voice/pain_sharp_hit_1",
+        "stream": false,
+        "attenuation_distance": 18
+      },
+      {
+        "name": "sector0:med/voice/pain_sharp_hit_2",
+        "stream": false,
+        "attenuation_distance": 18
+      },
+      {
+        "name": "sector0:med/voice/pain_sharp_hit_3",
+        "stream": false,
+        "attenuation_distance": 18
+      },
+      {
+        "name": "sector0:med/voice/pain_sharp_hit_4",
+        "stream": false,
+        "attenuation_distance": 18
+      },
+      {
+        "name": "sector0:med/voice/pain_sharp_hit_5",
+        "stream": false,
+        "attenuation_distance": 18
+      }
+    ]
+  },
+  "med.voice.pain_fracture": {
+    "sounds": [
+      {
+        "name": "sector0:med/voice/pain_fracture_1",
+        "stream": false,
+        "attenuation_distance": 18
+      },
+      {
+        "name": "sector0:med/voice/pain_fracture_2",
+        "stream": false,
+        "attenuation_distance": 18
+      },
+      {
+        "name": "sector0:med/voice/pain_fracture_3",
+        "stream": false,
+        "attenuation_distance": 18
+      },
+      {
+        "name": "sector0:med/voice/pain_fracture_4",
+        "stream": false,
+        "attenuation_distance": 18
+      }
+    ]
+  },
+  "med.voice.pain_bleed_weak": {
+    "sounds": [
+      {
+        "name": "sector0:med/voice/pain_bleed_weak_1",
+        "stream": false,
+        "attenuation_distance": 18
+      },
+      {
+        "name": "sector0:med/voice/pain_bleed_weak_2",
+        "stream": false,
+        "attenuation_distance": 18
+      },
+      {
+        "name": "sector0:med/voice/pain_bleed_weak_3",
+        "stream": false,
+        "attenuation_distance": 18
+      },
+      {
+        "name": "sector0:med/voice/pain_bleed_weak_4",
+        "stream": false,
+        "attenuation_distance": 18
+      },
+      {
+        "name": "sector0:med/voice/pain_bleed_weak_5",
+        "stream": false,
+        "attenuation_distance": 18
+      }
+    ]
+  },
+  "med.voice.pain_burn": {
+    "sounds": [
+      {
+        "name": "sector0:med/voice/pain_burn_1",
+        "stream": false,
+        "attenuation_distance": 18
+      },
+      {
+        "name": "sector0:med/voice/pain_burn_2",
+        "stream": false,
+        "attenuation_distance": 18
+      },
+      {
+        "name": "sector0:med/voice/pain_burn_3",
+        "stream": false,
+        "attenuation_distance": 18
+      },
+      {
+        "name": "sector0:med/voice/pain_burn_4",
+        "stream": false,
+        "attenuation_distance": 18
+      }
+    ]
+  },
+  "med.voice.pain_stomach_nausea": {
+    "sounds": [
+      {
+        "name": "sector0:med/voice/pain_stomach_nausea_1",
+        "stream": false,
+        "attenuation_distance": 18
+      },
+      {
+        "name": "sector0:med/voice/pain_stomach_nausea_2",
+        "stream": false,
+        "attenuation_distance": 18
+      },
+      {
+        "name": "sector0:med/voice/pain_stomach_nausea_3",
+        "stream": false,
+        "attenuation_distance": 18
+      },
+      {
+        "name": "sector0:med/voice/pain_stomach_nausea_4",
+        "stream": false,
+        "attenuation_distance": 18
+      }
+    ]
+  },
+  "player.voice.exertion_breath": {
+    "sounds": [
+      {
+        "name": "sector0:player/voice/exertion_breath_1",
+        "stream": false,
+        "attenuation_distance": 18
+      },
+      {
+        "name": "sector0:player/voice/exertion_breath_2",
+        "stream": false,
+        "attenuation_distance": 18
+      },
+      {
+        "name": "sector0:player/voice/exertion_breath_3",
+        "stream": false,
+        "attenuation_distance": 18
+      },
+      {
+        "name": "sector0:player/voice/exertion_breath_4",
+        "stream": false,
+        "attenuation_distance": 18
+      },
+      {
+        "name": "sector0:player/voice/exertion_breath_5",
+        "stream": false,
+        "attenuation_distance": 18
+      }
+    ]
+  },
+  "player.voice.jump_effort": {
+    "sounds": [
+      {
+        "name": "sector0:player/voice/jump_effort_1",
+        "stream": false,
+        "attenuation_distance": 18
+      },
+      {
+        "name": "sector0:player/voice/jump_effort_2",
+        "stream": false,
+        "attenuation_distance": 18
+      },
+      {
+        "name": "sector0:player/voice/jump_effort_3",
+        "stream": false,
+        "attenuation_distance": 18
+      },
+      {
+        "name": "sector0:player/voice/jump_effort_4",
+        "stream": false,
+        "attenuation_distance": 18
       }
     ]
   }

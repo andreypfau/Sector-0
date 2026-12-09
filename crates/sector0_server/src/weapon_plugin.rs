@@ -56,9 +56,10 @@ use sector0_protocol::messages::{
     MOVEMENT_FLAG_HOLD_BREATH, MOVEMENT_FLAG_MOUNTED, MOVEMENT_FLAG_SPRINTING,
     MOVEMENT_FLAG_TAC_SPRINTING, MagPackActionMsg, MagPackSessionSyncMsg, NpcPosture,
     PlayerBodyAnimSyncMsg, PlayerCombatFlinchMsg, PlayerMovementEventMsg, PlayerStaminaSyncMsg,
-    PlayerStanceRequestMsg, PlayerStanceSyncMsg, PlayerWeaponVisualSyncMsg,
+    PlayerStanceRequestMsg, PlayerStanceSyncMsg, PlayerVocalEventMsg, PlayerWeaponVisualSyncMsg,
     STAMINA_FLAG_ARM_EXHAUSTED, STAMINA_FLAG_CREATIVE_EXEMPT, STAMINA_FLAG_EXERTION_HEAVY,
-    STAMINA_FLAG_LEG_EXHAUSTED, ServerMessage, WeaponActionRequestMsg, WeaponAttachSwapRequestMsg,
+    STAMINA_FLAG_LEG_EXHAUSTED, ServerMessage, VOCAL_EXERTION_BREATH, VOCAL_JUMP_EFFORT,
+    VOCAL_PAIN_FRACTURE, WeaponActionRequestMsg, WeaponAttachSwapRequestMsg,
     WeaponBulletBounceMsg, WeaponBulletImpactMsg, WeaponFireRequestMsg, WeaponHitFeedbackMsg,
     WeaponObstructionSyncMsg, WeaponShotBroadcastMsg, WeaponStateSyncMsg,
 };
@@ -317,6 +318,8 @@ pub struct PlayerStanceServerState {
     pub external_gear_kg: f32,
     pub last_stamina_sync_tick: u32,
     pub last_stamina_sync: Option<PlayerStaminaSyncMsg>,
+    pub last_exertion_vocal_tick: u32,
+    pub last_fracture_step_vocal_tick: u32,
 }
 
 impl PlayerStanceServerState {
@@ -3392,14 +3395,18 @@ fn handle_player_movement_event(
             med.0.meta.painkiller_strength >= 0.70 || med.0.meta.adrenaline_s > 0.0;
         let mut should_broadcast = false;
         let mut should_sync_stamina = false;
+        let mut jump_effort_intensity_q: u8 = 0;
         let mut reload_canceled = false;
         let mut melee_ray: Option<(DVec3, DVec3)> = None;
 
         match req.event_kind {
             MOVEMENT_EVENT_JUMP => {
-                let _profile = stance.stamina.try_consume_jump();
+                let profile = stance.stamina.try_consume_jump();
                 stance.steady_ground_ticks = 0;
                 should_sync_stamina = true;
+                if profile.allowed && profile.effort_tier >= 1 && !stance.stamina.creative_exempt {
+                    jump_effort_intensity_q = if profile.effort_tier >= 2 { 225 } else { 155 };
+                }
             }
             MOVEMENT_EVENT_ROLL => {
                 let legs_broken_unmedicated =
@@ -3485,6 +3492,15 @@ fn handle_player_movement_event(
                 sender_session,
                 &ServerMessage::PlayerStaminaSync(sync),
             );
+        }
+        if jump_effort_intensity_q > 0 {
+            let vocal = ServerMessage::PlayerVocalEvent(PlayerVocalEventMsg {
+                entity_id: sender_net_id,
+                vocal_kind: VOCAL_JUMP_EFFORT,
+                intensity_q: jump_effort_intensity_q,
+                pos: [actor_pos.x, actor_pos.y + 1.50, actor_pos.z],
+            });
+            broadcast_within_range(packets, actor_pos, 18.0, peer_positions, &vocal);
         }
 
         if reload_canceled && let Some((ref w, _)) = held_weapon {
@@ -4160,6 +4176,44 @@ pub(crate) fn tick_weapon_runtimes(
                 owner.0,
                 &ServerMessage::PlayerStaminaSync(stamina_sync),
             );
+        }
+
+        // 6b) Broadcast rate-limited 3D Russian exertion breathing & broken-leg stride grunts within 18 m.
+        if able && !creative_exempt {
+            if stance.stamina.leg_exhausted || stance.stamina.leg_stamina < 38.0 {
+                let interval_ticks: u32 = if stance.stamina.leg_exhausted { 36 } else { 52 };
+                if clock.tick.wrapping_sub(stance.last_exertion_vocal_tick) >= interval_ticks {
+                    stance.last_exertion_vocal_tick = clock.tick;
+                    let intensity_01 = if stance.stamina.leg_exhausted {
+                        0.92
+                    } else {
+                        ((38.0 - stance.stamina.leg_stamina) / 38.0).clamp(0.35, 0.80)
+                    };
+                    let vocal = ServerMessage::PlayerVocalEvent(PlayerVocalEventMsg {
+                        entity_id: net_id,
+                        vocal_kind: VOCAL_EXERTION_BREATH,
+                        intensity_q: (intensity_01 * 255.0).round() as u8,
+                        pos: [actor_pos.x, actor_pos.y + 1.50, actor_pos.z],
+                    });
+                    broadcast_within_range(&mut packets, actor_pos, 18.0, &peer_positions, &vocal);
+                }
+            }
+            if med.0.limp_mode != LimpMode::None
+                && stance.last_horiz_speed_mps > 1.0
+                && med.0.meta.effective_pain_01 >= 0.20
+                && clock.tick.wrapping_sub(stance.last_fracture_step_vocal_tick) >= 56
+            {
+                stance.last_fracture_step_vocal_tick = clock.tick;
+                let intensity_q =
+                    (med.0.meta.effective_pain_01.clamp(0.40, 0.90) * 255.0).round() as u8;
+                let vocal = ServerMessage::PlayerVocalEvent(PlayerVocalEventMsg {
+                    entity_id: net_id,
+                    vocal_kind: VOCAL_PAIN_FRACTURE,
+                    intensity_q,
+                    pos: [actor_pos.x, actor_pos.y + 1.50, actor_pos.z],
+                });
+                broadcast_within_range(&mut packets, actor_pos, 18.0, &peer_positions, &vocal);
+            }
         }
 
         // 7) Broadcast 0x39 PlayerBodyAnimSync on locomotion/action change or 5 Hz heartbeat while active.

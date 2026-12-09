@@ -36,6 +36,7 @@ import com.sector0.client.protocol.Sector0Messages.PeerMedicalVisualSync;
 import com.sector0.client.protocol.Sector0Messages.PeerUavVisualEntry;
 import com.sector0.client.protocol.Sector0Messages.PeerUavVisualSync;
 import com.sector0.client.protocol.Sector0Messages.PlayerBodyAnimSync;
+import com.sector0.client.protocol.Sector0Messages.PlayerVocalEvent;
 import com.sector0.client.protocol.Sector0Messages.PlayerCombatFlinch;
 import com.sector0.client.protocol.Sector0Messages.PlayerStaminaSync;
 import com.sector0.client.protocol.Sector0Messages.PlayerStanceSync;
@@ -1436,6 +1437,7 @@ public final class ClientWorldState {
 	private final Map<Integer, PlayerBodyAnimSync> playerBodyAnims = new HashMap<>();
 	private PlayerStaminaSync latestStaminaSync;
 	private final ArrayDeque<PlayerCombatFlinch> pendingCombatFlinches = new ArrayDeque<>();
+	private final ArrayDeque<PlayerVocalEvent> pendingVocalEvents = new ArrayDeque<>();
 	private MedicalInspectSnapshot latestInspectSnapshot;
 	private long latestInspectSnapshotReceivedAtNs;
 	private final ArrayDeque<MedicalSessionAck> pendingSessionAcks = new ArrayDeque<>();
@@ -1812,6 +1814,7 @@ public final class ClientWorldState {
 				weaponState.onPlayerStaminaSync(m);
 			}
 			case PlayerBodyAnimSync m -> playerBodyAnims.put(m.entityId(), m);
+			case PlayerVocalEvent m -> pushBounded(pendingVocalEvents, m, MAX_PENDING_EVENTS);
 			case PlayerCombatFlinch m -> pushBounded(pendingCombatFlinches, m, MAX_PENDING_EVENTS);
 		}
 		for (Consumer<ServerMessage> listener : applyListeners) {
@@ -2017,6 +2020,7 @@ public final class ClientWorldState {
 		playerBodyAnims.clear();
 		latestStaminaSync = null;
 		pendingCombatFlinches.clear();
+		pendingVocalEvents.clear();
 		latestInspectSnapshot = null;
 		latestInspectSnapshotReceivedAtNs = 0L;
 		pendingSessionAcks.clear();
@@ -2132,6 +2136,10 @@ public final class ClientWorldState {
 
 	public List<PlayerCombatFlinch> drainPendingCombatFlinches() {
 		return drainQueue(pendingCombatFlinches);
+	}
+
+	public List<PlayerVocalEvent> drainPendingVocalEvents() {
+		return drainQueue(pendingVocalEvents);
 	}
 
 	public Optional<MedicalInspectSnapshot> latestInspectSnapshot() {

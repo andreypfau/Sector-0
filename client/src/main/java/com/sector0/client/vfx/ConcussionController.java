@@ -39,6 +39,11 @@ public final class ConcussionController {
 	private float mildOnsetPeak;
 	private float mildOnsetRemainingS;
 	private float pendingOnsetTinnitusStrength;
+	private float acousticMildRing01;
+	private float acousticMildPeak;
+	private float acousticMildRemainingS;
+	private float acousticMildDurationS;
+	private float pendingAcousticRingGain;
 	private float flashIntensity;
 	private float flashPeak;
 	private float flashRemainingS;
@@ -207,11 +212,21 @@ public final class ConcussionController {
 			intensity = combined;
 			peakIntensity = Math.max(peakIntensity, combined);
 		}
-		float mildDur = Math.clamp(2.2f + capped * 4.0f, 2.2f, 3.5f);
+		float mildDur = Math.clamp(1.8f + capped * 5.0f, 1.8f, 3.2f);
 		if (mildDur > remainingDurationS) {
 			remainingDurationS = mildDur;
 			baseDurationS = Math.max(baseDurationS, mildDur);
 		}
+		float ringNorm = Math.clamp(capped / 0.28f, 0.25f, 1.0f);
+		if (ringNorm > acousticMildRing01) {
+			acousticMildRing01 = ringNorm;
+			acousticMildPeak = Math.max(acousticMildPeak, ringNorm);
+		}
+		if (mildDur > acousticMildRemainingS) {
+			acousticMildRemainingS = mildDur;
+			acousticMildDurationS = Math.max(acousticMildDurationS, mildDur);
+		}
+		pendingAcousticRingGain = Math.max(pendingAcousticRingGain, Math.clamp(0.18f + 0.34f * ringNorm, 0.18f, 0.52f));
 	}
 
 	/**
@@ -306,6 +321,20 @@ public final class ConcussionController {
 			mildOnsetIntensity = 0.0f;
 			mildOnsetPeak = 0.0f;
 		}
+		if (acousticMildRemainingS > 0.0f) {
+			acousticMildRemainingS = Math.max(0.0f, acousticMildRemainingS - dt);
+			float frac = acousticMildDurationS > 0.0f ? (acousticMildRemainingS / acousticMildDurationS) : 0.0f;
+			acousticMildRing01 = acousticMildPeak * frac * (0.40f + 0.60f * frac);
+			if (acousticMildRemainingS <= 0.0f || acousticMildRing01 < ACTIVE_EPS) {
+				acousticMildRing01 = 0.0f;
+				acousticMildPeak = 0.0f;
+				acousticMildRemainingS = 0.0f;
+				acousticMildDurationS = 0.0f;
+			}
+		} else {
+			acousticMildRing01 = 0.0f;
+			acousticMildPeak = 0.0f;
+		}
 		if (!isActive() && remainingDurationS <= 0.0f && flashRemainingS <= 0.0f) {
 			return;
 		}
@@ -351,6 +380,11 @@ public final class ConcussionController {
 		mildOnsetPeak = 0.0f;
 		mildOnsetRemainingS = 0.0f;
 		pendingOnsetTinnitusStrength = 0.0f;
+		acousticMildRing01 = 0.0f;
+		acousticMildPeak = 0.0f;
+		acousticMildRemainingS = 0.0f;
+		acousticMildDurationS = 0.0f;
+		pendingAcousticRingGain = 0.0f;
 		flashIntensity = 0.0f;
 		flashPeak = 0.0f;
 		flashRemainingS = 0.0f;
@@ -452,6 +486,24 @@ public final class ConcussionController {
 
 	public float worldDuckGain() {
 		return Math.clamp(1.0f - 0.72f * intensity, 0.28f, 1.0f);
+	}
+
+	/**
+	 * Block 4 acoustic OpenAL EFX low-pass HF gain ({@code 1.0 -> 0.28}) driven by ultra-close
+	 * bullet flyby, indoor/adjacent unsuppressed gunfire, or blast concussion with smooth recovery.
+	 */
+	public float acousticLowPassGainHf() {
+		float drive = Math.max(acousticMildRing01, intensity);
+		if (drive <= ACTIVE_EPS) {
+			return 1.0f;
+		}
+		return Math.clamp(1.0f - 0.72f * drive, 0.28f, 1.0f);
+	}
+
+	public float consumePendingAcousticRingGain() {
+		float g = pendingAcousticRingGain;
+		pendingAcousticRingGain = 0.0f;
+		return g;
 	}
 
 	/**

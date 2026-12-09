@@ -511,6 +511,7 @@ pub enum ServerMessage {
     WeaponHitFeedback(WeaponHitFeedbackMsg),
     PlayerStaminaSync(PlayerStaminaSyncMsg),
     PlayerBodyAnimSync(PlayerBodyAnimSyncMsg),
+    PlayerVocalEvent(PlayerVocalEventMsg),
     PlayerCombatFlinch(PlayerCombatFlinchMsg),
 }
 
@@ -1836,6 +1837,24 @@ pub struct PlayerBodyAnimSyncMsg {
     pub roll_dir_z_q: i8,
     pub roll_progress_q: u8,
     pub fire_seq: u16,
+}
+
+pub const VOCAL_PAIN_SHARP_HIT: u8 = 0;
+pub const VOCAL_PAIN_FRACTURE: u8 = 1;
+pub const VOCAL_PAIN_BLEED_WEAK: u8 = 2;
+pub const VOCAL_PAIN_BURN: u8 = 3;
+pub const VOCAL_PAIN_STOMACH_NAUSEA: u8 = 4;
+pub const VOCAL_EXERTION_BREATH: u8 = 5;
+pub const VOCAL_JUMP_EFFORT: u8 = 6;
+pub const MAX_VOCAL_KIND: u8 = VOCAL_JUMP_EFFORT;
+
+/// 3D spatialized Russian pain/exertion vocal event broadcast within 18 m (`0x3A`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerVocalEventMsg {
+    pub entity_id: u32,
+    pub vocal_kind: u8,
+    pub intensity_q: u8,
+    pub pos: [f64; 3],
 }
 
 /// Victim-only combat flinch impulse from melee bash or heavy shock (`0x3B`).

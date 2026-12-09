@@ -67,6 +67,7 @@ import com.sector0.client.uav.UavSignalShaderBridge;
 import com.sector0.client.uav.UavWorkbenchPipRenderer;
 import com.sector0.client.uav.UavWorkbenchScreen;
 import com.sector0.client.vfx.BlastWaveScheduler;
+import com.sector0.client.vfx.ColdBreathController;
 import com.sector0.client.vfx.ConcussionController;
 import com.sector0.client.vfx.DecalTextureAtlas;
 import com.sector0.client.vfx.HumanoidRagdollSolver;
@@ -221,6 +222,10 @@ public final class Sector0ClientMod implements ClientModInitializer {
 
 	public static VehicleInputController inputController() {
 		return INPUT_CONTROLLER;
+	}
+
+	public static Sector0ParticleEmitter particleEmitter() {
+		return PARTICLE_EMITTER;
 	}
 
 	public static ShellCasingPool shellCasingPool() {
@@ -588,6 +593,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		});
 		WORLD_STATE.addClearListener(BlastWaveScheduler.shared()::clear);
 		WORLD_STATE.addClearListener(ConcussionController.shared()::reset);
+		WORLD_STATE.addClearListener(ColdBreathController.shared()::clear);
 		WORLD_STATE.addClearListener(SupersonicCrackSolver.shared()::clear);
 		WORLD_STATE.addClearListener(WeaponShaderBridge::reset);
 		WORLD_STATE.addClearListener(() -> {
@@ -796,21 +802,27 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			if (jumpEffortTier >= 1) {
 				AUDIO_ENGINE.playWeaponFoley(
 					client,
-					net.minecraft.sounds.SoundEvent.createVariableRangeEvent(
-						net.minecraft.resources.Identifier.fromNamespaceAndPath("sector0", "med.voice.limp_step_grunt")
-					),
-					jumpEffortTier >= 2 ? 0.55f : 0.34f,
-					jumpEffortTier >= 2 ? 0.94f : 1.06f
+					Sector0AudioEngine.PLAYER_VOICE_JUMP_EFFORT,
+					jumpEffortTier >= 2 ? 0.56f : 0.36f,
+					jumpEffortTier >= 2 ? 0.94f : 1.05f
 				);
 			}
 			float landImp = ws.physics().consumeLandingSoundImpact01();
 			if (landImp > 0.12f) {
 				AUDIO_ENGINE.playWeaponFoley(
 					client,
-					Sector0AudioEngine.PLAYER_PRONE_DROP,
-					Math.clamp(0.24f + 0.42f * landImp, 0.24f, 0.68f),
-					0.92f + 0.16f * (1.0f - landImp)
+					Sector0AudioEngine.PLAYER_LAND_HEAVY,
+					Math.clamp(0.28f + 0.48f * landImp, 0.28f, 0.78f),
+					0.93f + 0.14f * (1.0f - landImp)
 				);
+				if (client.level != null && landImp >= 0.22f) {
+					PARTICLE_EMITTER.emitTacticalMovementDust(
+						client.level,
+						client.player.getX(), client.player.getY(), client.player.getZ(),
+						Math.clamp(landImp, 0.30f, 1.0f),
+						landImp >= 0.55f ? 6 : 4
+					);
+				}
 			}
 			if (ws.isLocalCrawling() && client.player.onGround()) {
 				crawlFoleyAccumS += 0.05f;

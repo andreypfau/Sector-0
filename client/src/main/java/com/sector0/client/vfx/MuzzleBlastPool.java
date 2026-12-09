@@ -1116,6 +1116,93 @@ public final class MuzzleBlastPool {
 	}
 
 	/**
+	 * Spawns 2-4 translucent icy-white voxel steam puffs drifting from a soldier's mouth in cold air
+	 * (1.1-1.8 s lifetime, rises softly with player momentum; subtle in 1P and auto-lowered during ADS).
+	 */
+	public void spawnColdBreathPuff(
+		double x, double y, double z,
+		float fwdX, float fwdY, float fwdZ,
+		float inheritVx, float inheritVy, float inheritVz,
+		float exertion01,
+		boolean firstPerson
+	) {
+		if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
+			return;
+		}
+		float ex = Float.isFinite(exertion01) ? Math.clamp(exertion01, 0.0f, 1.0f) : 0.0f;
+		int count = 2 + Math.round(ex * 2.0f);
+		float fLen = (float) Math.sqrt(fwdX * fwdX + fwdY * fwdY + fwdZ * fwdZ);
+		float nx = fLen > 1e-4f ? fwdX / fLen : 0.0f;
+		float ny = fLen > 1e-4f ? fwdY / fLen : 0.0f;
+		float nz = fLen > 1e-4f ? fwdZ / fLen : -1.0f;
+		float baseAlpha = (firstPerson ? 0.16f : 0.24f) + 0.16f * ex;
+		for (int i = 0; i < count; i++) {
+			float spread = 0.03f + 0.025f * i;
+			float ox = (nextUnitFloat() - 0.5f) * spread;
+			float oy = (nextUnitFloat() - 0.5f) * 0.025f;
+			float oz = (nextUnitFloat() - 0.5f) * spread;
+			float push = (0.34f + 0.36f * ex) * (0.80f + 0.40f * nextUnitFloat());
+			float vx = inheritVx * 0.45f + nx * push + (nextUnitFloat() - 0.5f) * 0.14f;
+			float vy = inheritVy * 0.30f + ny * push * 0.35f + 0.16f + 0.12f * nextUnitFloat();
+			float vz = inheritVz * 0.45f + nz * push + (nextUnitFloat() - 0.5f) * 0.14f;
+			float startSize = (firstPerson ? 0.045f : 0.055f) + 0.020f * ex;
+			float endSize = (firstPerson ? 0.18f : 0.22f) + 0.09f * ex;
+			float lifeS = 1.10f + 0.70f * nextUnitFloat();
+			spawnBillboard(
+				x + ox, y + oy, z + oz,
+				vx, vy, vz,
+				2.4f, 0.22f,
+				startSize,
+				endSize,
+				(nextUnitFloat() - 0.5f) * 0.65f,
+				0xDDEBF5, 0xEFF7FC,
+				Math.clamp(baseAlpha * (0.85f + 0.30f * nextUnitFloat()), 0.10f, 0.46f),
+				false, true,
+				SpriteKind.WISP,
+				lifeS
+			);
+		}
+	}
+
+	/**
+	 * Spawns low terrain-matched voxel dust/snow micro-puffs on combat roll, prone dive, or heavy fatigued landing.
+	 */
+	public void spawnTacticalMovementDust(
+		double x, double y, double z,
+		int dustRgb, int endRgb,
+		float intensity01,
+		int count
+	) {
+		if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z) || count <= 0) {
+			return;
+		}
+		float s = Float.isFinite(intensity01) ? Math.clamp(intensity01, 0.15f, 1.0f) : 0.5f;
+		int n = Math.clamp(count, 2, 10);
+		for (int i = 0; i < n; i++) {
+			double theta = (2.0 * Math.PI * i) / n + nextUnitFloat() * 0.55;
+			float spd = (0.55f + 0.95f * s) * (0.65f + 0.70f * nextUnitFloat());
+			float vx = (float) Math.cos(theta) * spd;
+			float vz = (float) Math.sin(theta) * spd;
+			float vy = 0.22f + 0.45f * s * nextUnitFloat();
+			spawnBillboard(
+				x + (nextUnitFloat() - 0.5f) * 0.35,
+				y + 0.08 + nextUnitFloat() * 0.08,
+				z + (nextUnitFloat() - 0.5f) * 0.35,
+				vx, vy, vz,
+				2.8f, 0.08f,
+				0.09f + 0.06f * s,
+				0.34f + 0.22f * s,
+				(nextUnitFloat() - 0.5f) * 1.1f,
+				dustRgb, endRgb,
+				Math.clamp(0.28f + 0.26f * s, 0.20f, 0.58f),
+				false, true,
+				SpriteKind.WISP,
+				0.55f + 0.45f * nextUnitFloat()
+			);
+		}
+	}
+
+	/**
 	 * Spawns per-material small-arms impact VFX (dust, wood chips, concrete chips, metal sparks,
 	 * exit splinters/blood on penetration, and surface bullet-hole decals).
 	 */

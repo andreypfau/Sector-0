@@ -186,7 +186,13 @@ final class SmallArmsAcousticsTest {
 		assertTrue(standingEv.nearCrack());
 		assertTrue(standingEv.suppressionPulse() > 0.25f, "near miss at 1.2 m must trigger suppression pulse");
 		assertTrue(Math.abs(standingEv.flinchRollDeg()) > 0.45f, "standing near miss must produce camera flinch");
-		assertFalse(standingEv.earFlinch(), "1.2 m is just outside <1.1 m ear_flinch radius");
+		assertTrue(standingEv.earFlinch(), "1.2 m is inside <1.35 m Block 4 ear_flinch & mild tinnitus radius");
+		SmallArmsFlybyEvent outsideEarFlinch = standingSolver.evaluateSmallArmsFlyby(
+			304, 0.0, 1.6, 0.0, 0.0, 1.6, 40.0,
+			905.0f, 5.56f, 1.50, 1.6, 20.0,
+			false, false, null
+		).orElseThrow();
+		assertFalse(outsideEarFlinch.earFlinch(), "1.50 m is outside <1.35 m ear_flinch radius");
 		CameraShakeController.ShakeOffset sampledFlinch = standingShake.sample(0.02f);
 		assertTrue(
 			Math.abs(sampledFlinch.rollDeg()) > 0.35f,
@@ -228,8 +234,8 @@ final class SmallArmsAcousticsTest {
 	}
 
 	@Test
-	void all48WeaponAndPlayerSoundEventsMatchSoundsJsonOneToOne() throws IOException {
-		assertEquals(48, Sector0AudioEngine.WEAPON_AND_PLAYER_SOUNDS.size());
+	void all52WeaponAndPlayerSoundEventsMatchSoundsJsonOneToOne() throws IOException {
+		assertEquals(52, Sector0AudioEngine.WEAPON_AND_PLAYER_SOUNDS.size());
 		Set<String> registeredPaths = new HashSet<>();
 		for (SoundEvent ev : Sector0AudioEngine.WEAPON_AND_PLAYER_SOUNDS) {
 			assertNotNull(ev);
@@ -246,7 +252,7 @@ final class SmallArmsAcousticsTest {
 					jsonWeaponPlayerKeys.add(key);
 				}
 			}
-			assertEquals(48, jsonWeaponPlayerKeys.size(), "expected 48 weapon.*/player.* keys in sounds.json");
+			assertEquals(52, jsonWeaponPlayerKeys.size(), "expected 52 weapon.*/player.* keys in sounds.json");
 			assertEquals(jsonWeaponPlayerKeys, registeredPaths, "registered SoundEvents must match sounds.json 1:1");
 		}
 	}

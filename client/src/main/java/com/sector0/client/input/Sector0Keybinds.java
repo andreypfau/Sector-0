@@ -2496,6 +2496,12 @@ public final class Sector0Keybinds {
 				ws.setLocalStancePredicted(PlayerStance.PRONE, fromSprint);
 				Sector0Network.send(new PlayerStanceRequest(PlayerStance.PRONE.wireTag(), fromSprint));
 				playWeaponUiSound(client, SFX_PRONE_DROP, 1.0f);
+				if (client.level != null) {
+					Sector0ClientMod.particleEmitter().emitTacticalMovementDust(
+						client.level, player.getX(), player.getY(), player.getZ(),
+						fromSprint ? 0.90f : 0.45f, fromSprint ? 6 : 3
+					);
+				}
 			}
 		} else if (curStance == PlayerStance.PRONE) {
 			if (shiftRising) {
@@ -2548,8 +2554,13 @@ public final class Sector0Keybinds {
 				Sector0Network.send(new PlayerMovementEvent(
 					buildCurrentMovementFlags(ws), Sector0Messages.MOVEMENT_EVENT_ROLL, rdxQ, rdzQ
 				));
-				playWeaponUiSound(client, SFX_PRONE_DROP, isProneRoll ? 1.08f : 0.96f);
-				playWeaponUiSound(client, Sector0AudioEngine.PLAYER_CRAWL_DIRT, 1.05f);
+				playWeaponUiSound(client, Sector0AudioEngine.PLAYER_ROLL_WHOOSH, isProneRoll ? 1.04f : 0.95f);
+				if (client.level != null) {
+					Sector0ClientMod.particleEmitter().emitTacticalMovementDust(
+						client.level, player.getX(), player.getY(), player.getZ(),
+						isProneRoll ? 0.60f : 0.85f, isProneRoll ? 4 : 6
+					);
+				}
 			}
 		}
 		if (ws.physics().isRolling()) {
