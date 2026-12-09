@@ -13,6 +13,7 @@ import com.sector0.client.protocol.Sector0Messages.PlayerWeaponVisualSync;
 import com.sector0.client.radio.EquipmentAssetRegistry;
 import com.sector0.client.radio.EquipmentWorldRenderer;
 import com.sector0.client.radio.RadioClientState;
+import com.sector0.client.render.ArticulatedPlayerRenderer;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.state.ClientWorldState;
 import com.sector0.client.weapon.WeaponAssetRegistry;
@@ -50,6 +51,12 @@ public abstract class AvatarRendererMixin {
 	)
 	private void sector0$addEquipmentRenderLayer(EntityRendererProvider.Context context, boolean slim, CallbackInfo ci) {
 		AvatarRenderer<?> self = (AvatarRenderer<?>) (Object) this;
+		if (context != null) {
+			ArticulatedPlayerRenderer.setEquipmentAssets(context.getEquipmentAssets());
+		}
+		if (self.getModel() instanceof PlayerModel pm) {
+			ArticulatedPlayerRenderer.setCachedPlayerModel(slim, pm);
+		}
 		((LivingEntityRendererAccessor) self).sector0$addLayer(new Sector0EquipmentLayer((RenderLayerParent<AvatarRenderState, PlayerModel>) self));
 	}
 
@@ -66,6 +73,7 @@ public abstract class AvatarRendererMixin {
 		if (avatar == null || state == null) {
 			return;
 		}
+		ArticulatedPlayerRenderer.setEntityClimbing(avatar.getId(), avatar.onClimbable());
 		Minecraft mcLocal = Minecraft.getInstance();
 		int localPlayerId = mcLocal != null && mcLocal.player != null ? mcLocal.player.getId() : Integer.MIN_VALUE;
 		WeaponClientState weaponState = Sector0ClientMod.weaponClientState();

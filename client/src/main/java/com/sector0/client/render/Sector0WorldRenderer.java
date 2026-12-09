@@ -4925,6 +4925,9 @@ public final class Sector0WorldRenderer {
 			poseStack, collector, translucentOrder, worldState, uavAssets, ordnanceAssets,
 			cam, partialTick, frameNs, flirActive, level
 		);
+		ArticulatedPlayerRenderer.submitFirstPersonLocalBody(
+			poseStack, collector, worldState, cam, partialTick, level
+		);
 	}
 
 	public static int sampleWorldLight(ClientLevel level, double x, double y, double z) {

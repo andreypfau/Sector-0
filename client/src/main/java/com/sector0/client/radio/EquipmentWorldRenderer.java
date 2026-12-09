@@ -4101,6 +4101,42 @@ public final class EquipmentWorldRenderer {
 		emitAxisBox(vc, mat, normMat, x0, y - halfH, z - halfZ, x1, y + halfH, z + halfZ, argb, light, p, n);
 	}
 
+	/**
+	 * Renders local 1P body blood stains and 3D medical dressings (bandages/tourniquets/splints/plasters)
+	 * onto the visible 1P torso and legs, skipping head always and arms when holding a 1P item.
+	 */
+	public static void submitFirstPersonBodyMedicalLayers(
+		PlayerModel model,
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		int packedLight,
+		int entityId,
+		ClientWorldState worldState,
+		boolean renderArms
+	) {
+		if (model == null) {
+			return;
+		}
+		int[] masks = resolveZoneDressingMasks(entityId);
+		if (masks != null) {
+			MedicalAssetRegistry reg = Sector0ClientMod.medicalAssetRegistry();
+			for (BodyZone zone : BodyZone.values()) {
+				if (zone == BodyZone.HEAD || (!renderArms && (zone == BodyZone.LEFT_ARM || zone == BodyZone.RIGHT_ARM))) {
+					continue;
+				}
+				int mask = masks[zone.wireTag()];
+				if (mask == 0) {
+					continue;
+				}
+				submitLimbDressingBit(model, poseStack, collector, packedLight, reg, zone, mask, MedicalClientState.DRESS_PLASTER, MedicalAssetRegistry.OVERLAY_PLASTER);
+				submitLimbDressingBit(model, poseStack, collector, packedLight, reg, zone, mask, MedicalClientState.DRESS_BANDAGE, MedicalAssetRegistry.OVERLAY_BANDAGE);
+				submitLimbDressingBit(model, poseStack, collector, packedLight, reg, zone, mask, MedicalClientState.DRESS_TOURNIQUET, MedicalAssetRegistry.OVERLAY_TOURNIQUET);
+				submitLimbDressingBit(model, poseStack, collector, packedLight, reg, zone, mask, MedicalClientState.DRESS_SPLINT, MedicalAssetRegistry.OVERLAY_SPLINT);
+				submitLimbDressingBit(model, poseStack, collector, packedLight, reg, zone, mask, MedicalClientState.DRESS_TAMPONADE, MedicalAssetRegistry.OVERLAY_TAMPONADE);
+			}
+		}
+	}
+
 	private static void submitThirdPersonBodyDressings(
 		PlayerModel model,
 		PoseStack poseStack,

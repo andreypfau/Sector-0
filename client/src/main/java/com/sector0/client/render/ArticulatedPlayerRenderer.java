@@ -1,0 +1,682 @@
+package com.sector0.client.render;
+
+import com.mojang.blaze3d.vertex.PoseStack;
+import com.mojang.blaze3d.vertex.VertexConsumer;
+import com.mojang.math.Axis;
+import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.protocol.Sector0Messages;
+import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
+import com.sector0.client.protocol.Sector0Messages.PlayerBodyAnimSync;
+import com.sector0.client.protocol.Sector0Messages.PlayerWeaponVisualSync;
+import com.sector0.client.radio.EquipmentAssetRegistry;
+import com.sector0.client.radio.EquipmentWorldRenderer;
+import com.sector0.client.render.ArticulatedPlayerPose.BonePose;
+import com.sector0.client.render.ArticulatedPlayerPose.FirstPersonVisibilityMask;
+import com.sector0.client.render.ArticulatedPlayerPose.Pose11;
+import com.sector0.client.render.ArticulatedPlayerPose.PoseInput;
+import com.sector0.client.state.ClientWorldState;
+import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
+import com.sector0.client.weapon.FirstPersonArmRenderer;
+import com.sector0.client.weapon.WeaponAssetRegistry;
+import com.sector0.client.weapon.WeaponClientState;
+import com.sector0.client.weapon.WeaponSpecLoader.PlayerStance;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.model.player.PlayerModel;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.client.renderer.SubmitNodeCollector;
+import net.minecraft.client.renderer.entity.state.AvatarRenderState;
+import net.minecraft.client.renderer.rendertype.RenderTypes;
+import net.minecraft.client.renderer.state.level.CameraRenderState;
+import net.minecraft.client.resources.model.EquipmentAssetManager;
+import net.minecraft.client.resources.model.EquipmentClientInfo;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.util.Mth;
+import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.player.PlayerModelType;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.component.DyedItemColor;
+import net.minecraft.world.item.equipment.EquipmentAsset;
+import net.minecraft.world.item.equipment.Equippable;
+import net.minecraft.world.phys.Vec3;
+import org.joml.Matrix3f;
+import org.joml.Matrix4f;
+
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * 11-bone 2-segment articulated player body renderer for both 3P avatars (F5 + remote peers) and
+ * visible 1P local torso/legs/armor/bandages. Splits Classic (4px) and Slim (3px) {@code 64x64} skins,
+ * 2nd overlay layers, and vanilla/dyed {@code 64x32} armor across elbow and knee joints with sealed end-caps,
+ * while migrating {@code Sector0EquipmentLayer} cleanly onto the articulated skeleton.
+ */
+public final class ArticulatedPlayerRenderer {
+	private static final float PX = 1.0f / 16.0f;
+	private static final float PELVIS_Y_M = 12.0f * PX; // 0.75 m above feet
+	private static final float SEG_H_M = 6.0f * PX;     // 0.375 m per upper/lower limb segment
+	private static final float TORSO_H_M = 12.0f * PX;  // 0.75 m torso height
+	private static final float HEAD_SIZE_M = 8.0f * PX; // 0.50 m head cube
+	private static final float OVERLAY_INFLATE_M = 0.25f * PX;
+	private static final float ARMOR_OUTER_INFLATE_M = 0.55f * PX;
+	private static final float ARMOR_INNER_INFLATE_M = 0.32f * PX;
+
+	private static volatile EquipmentAssetManager equipmentAssets;
+	private static volatile PlayerModel cachedClassicModel;
+	private static volatile PlayerModel cachedSlimModel;
+	private static final Map<Integer, Boolean> CLIMBING_BY_ENTITY = new ConcurrentHashMap<>();
+	private static final Map<Integer, Float> PRONE_TRANSITION_BY_ENTITY = new ConcurrentHashMap<>();
+	private static final Map<Integer, Float> LAST_BODY_YAW_BY_ENTITY = new ConcurrentHashMap<>();
+	private static final Map<Integer, Float> PRONE_TURN_SHUFFLE_BY_ENTITY = new ConcurrentHashMap<>();
+	private static final Map<Integer, Integer> LAST_FIRE_SEQ_BY_ENTITY = new ConcurrentHashMap<>();
+	private static final Map<Integer, Float> FIRE_KICK_BY_ENTITY = new ConcurrentHashMap<>();
+
+	private ArticulatedPlayerRenderer() {
+	}
+
+	public static void setEquipmentAssets(EquipmentAssetManager assets) {
+		if (assets != null) {
+			equipmentAssets = assets;
+		}
+	}
+
+	public static void setCachedPlayerModel(boolean slim, PlayerModel model) {
+		if (model != null) {
+			if (slim) {
+				cachedSlimModel = model;
+			} else {
+				cachedClassicModel = model;
+			}
+		}
+	}
+
+	public static void setEntityClimbing(int entityId, boolean climbing) {
+		if (climbing) {
+			CLIMBING_BY_ENTITY.put(entityId, Boolean.TRUE);
+		} else {
+			CLIMBING_BY_ENTITY.remove(entityId);
+		}
+	}
+
+	/**
+	 * Returns {@code true} when {@link ArticulatedPlayerRenderer} should replace vanilla {@link PlayerModel}
+	 * for this avatar (all combat/on-foot poses; clean fallback for swim/elytra/climb/sleep/passenger/spectator).
+	 */
+	public static boolean shouldInterceptAvatar(AvatarRenderState state) {
+		if (state == null || state.isInvisible || state.isSpectator || state.skin == null) {
+			return false;
+		}
+		boolean climbing = Boolean.TRUE.equals(CLIMBING_BY_ENTITY.get(state.id));
+		boolean sleeping = state.bedOrientation != null;
+		boolean swimming = state.isVisuallySwimming && state.isInWater;
+		return ArticulatedPlayerPose.shouldUseArticulatedRenderer(
+			swimming, state.isFallFlying, state.isPassenger, sleeping, climbing
+		);
+	}
+
+	/**
+	 * Renders a 3rd-person articulated player (local F5 or remote peer) with 11-bone bending joints,
+	 * segmented vanilla/dyed armor, and migrated {@code Sector0EquipmentLayer}.
+	 */
+	public static void submitThirdPersonAvatar(
+		AvatarRenderState state,
+		PlayerModel parentModel,
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		CameraRenderState cameraRenderState
+	) {
+		Minecraft mc = Minecraft.getInstance();
+		int localId = mc != null && mc.player != null ? mc.player.getId() : Integer.MIN_VALUE;
+		ClientWorldState worldState = Sector0ClientMod.worldState();
+		WeaponClientState ws = Sector0ClientMod.weaponClientState();
+		boolean isLocal = state.id == localId;
+
+		PoseInput input = buildPoseInput(state, isLocal, localId, worldState, ws, mc != null ? mc.level : null);
+		Pose11 pose11 = ArticulatedPlayerPose.solve(input);
+		Identifier skinTex = state.skin.body().texturePath();
+		boolean slim = state.skin.model() == PlayerModelType.SLIM;
+		int packedLight = state.lightCoords;
+		int hurtTint = state.hasRedOverlay ? 0xFFFF9898 : 0xFFFFFFFF;
+		FirstPersonVisibilityMask fullMask = new FirstPersonVisibilityMask(true, true, true, true);
+
+		poseStack.pushPose();
+		// Align entity horizontal facing (-Z forward in our upright articulated frame)
+		poseStack.rotateDegrees(Axis.YP, 180.0f - state.bodyRot);
+		float s = state.scale > 0.01f ? state.scale : 1.0f;
+		if (Math.abs(s - 1.0f) > 1e-3f) {
+			poseStack.scale(s, s, s);
+		}
+		submitArticulatedBodyAndArmor(
+			poseStack, collector, pose11, skinTex, slim,
+			state.showHat, state.showJacket, state.showRightSleeve, state.showLeftSleeve,
+			state.showRightPants, state.showLeftPants,
+			state.headEquipment, state.chestEquipment, state.legsEquipment, state.feetEquipment,
+			fullMask, packedLight, hurtTint
+		);
+		poseStack.popPose();
+
+		// Migrate Sector0EquipmentLayer (3P weapons, 7-zone blood, 3D dressings, FPV goggles, radios, grenades, UAVs)
+		if (parentModel != null) {
+			poseStack.pushPose();
+			poseStack.rotateDegrees(Axis.YP, 180.0f - state.bodyRot);
+			poseStack.scale(-1.0f, -1.0f, 1.0f);
+			poseStack.translate(0.0f, -1.501f, 0.0f);
+			if (Math.abs(pose11.pelvis().posY()) > 1e-4f) {
+				poseStack.translate(0.0f, -pose11.pelvis().posY(), 0.0f);
+			}
+			if (Math.abs(pose11.pelvis().rotXDeg()) > 1.0f) {
+				poseStack.translate(0.0f, 0.75f, 0.0f);
+				poseStack.rotateDegrees(Axis.XP, -pose11.pelvis().rotXDeg());
+				poseStack.rotateDegrees(Axis.ZP, pose11.pelvis().rotZDeg());
+				poseStack.translate(0.0f, -0.75f, 0.0f);
+			}
+			syncPlayerModelFromPose11(parentModel, pose11);
+			EquipmentWorldRenderer.submitThirdPersonPlayerEquipment(
+				parentModel, poseStack, collector, packedLight, state,
+				Sector0ClientMod.radioClientState(), worldState, System.currentTimeMillis()
+			);
+			poseStack.popPose();
+		}
+	}
+
+	/**
+	 * Renders the local player's own visible 1P torso, legs, segmented armor, and 3D medical dressings/blood
+	 * when looking down on foot (head always hidden; 3P arms hidden whenever holding a firearm/1P item;
+	 * rear offset smoothly clamped against back walls via {@link SolidBlockQuery}).
+	 */
+	public static void submitFirstPersonLocalBody(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		ClientWorldState worldState,
+		Vec3 cam,
+		float partialTick,
+		ClientLevel level
+	) {
+		if (!Sector0ShaderConfig.showFirstPersonBody() || level == null || cam == null) {
+			return;
+		}
+		Minecraft mc = Minecraft.getInstance();
+		if (mc == null || mc.player == null || mc.options == null || !mc.options.getCameraType().isFirstPerson()) {
+			return;
+		}
+		LocalPlayer player = mc.player;
+		if (player.isInvisible() || player.isSpectator()
+			|| worldState.localSeat().isPresent()
+			|| Sector0ClientMod.humanoidRagdollSolver().isPlayerInRagdoll(player.getId())
+			|| worldState.isEntityDead(player.getId())) {
+			return;
+		}
+		boolean climbing = player.onClimbable();
+		boolean swimming = player.isVisuallySwimming() && player.isInWater();
+		if (!ArticulatedPlayerPose.shouldUseArticulatedRenderer(
+			swimming, player.isFallFlying(), player.isPassenger(), player.isSleeping(), climbing
+		)) {
+			return;
+		}
+
+		WeaponClientState ws = Sector0ClientMod.weaponClientState();
+		boolean holding1PItem = ws.isHoldingFirearm()
+			|| !player.getMainHandItem().isEmpty()
+			|| !player.getOffhandItem().isEmpty();
+		FirstPersonVisibilityMask mask = ArticulatedPlayerPose.resolveFirstPersonMask(holding1PItem);
+
+		double px = Mth.lerp(partialTick, player.xo, player.getX());
+		double py = Mth.lerp(partialTick, player.yo, player.getY());
+		double pz = Mth.lerp(partialTick, player.zo, player.getZ());
+		float bodyYaw = Mth.rotLerp(partialTick, player.yBodyRotO, player.yBodyRot);
+		float headYaw = Mth.rotLerp(partialTick, player.yHeadRotO, player.yHeadRot);
+		float headPitch = Mth.lerp(partialTick, player.xRotO, player.getXRot());
+
+		SolidBlockQuery solidQuery = (bx, by, bz) -> !level.getBlockState(new BlockPos(bx, by, bz))
+			.getCollisionShape(level, new BlockPos(bx, by, bz)).isEmpty();
+		float rearOffsetM = ArticulatedPlayerPose.resolveFirstPersonRearOffsetM(
+			cam.x, cam.y, cam.z, bodyYaw, solidQuery
+		);
+		// Shift slightly rearward along horizontal body back axis so forward/ADS view stays 100% clear!
+		double yawRad = Math.toRadians(bodyYaw);
+		double backX = Math.sin(yawRad) * rearOffsetM;
+		double backZ = -Math.cos(yawRad) * rearOffsetM;
+
+		float walkPos = player.walkAnimation.position(partialTick);
+		float walkSpeed = player.walkAnimation.speed(partialTick);
+		PoseInput input = buildLocalFirstPersonPoseInput(
+			player, walkPos, walkSpeed, Mth.wrapDegrees(headYaw - bodyYaw), headPitch, worldState, ws, solidQuery
+		);
+		Pose11 pose11 = ArticulatedPlayerPose.solve(input);
+
+		Identifier skinTex = player.getSkin().body().texturePath();
+		boolean slim = player.getSkin().model() == PlayerModelType.SLIM;
+		int packedLight = Sector0WorldRenderer.sampleWorldLight(level, px, py + 0.9, pz);
+
+		poseStack.pushPose();
+		poseStack.translate(px + backX - cam.x, py - cam.y, pz + backZ - cam.z);
+		poseStack.rotateDegrees(Axis.YP, 180.0f - bodyYaw);
+		submitArticulatedBodyAndArmor(
+			poseStack, collector, pose11, skinTex, slim,
+			false, true, true, true, true, true,
+			ItemStack.EMPTY,
+			player.getItemBySlot(EquipmentSlot.CHEST),
+			player.getItemBySlot(EquipmentSlot.LEGS),
+			player.getItemBySlot(EquipmentSlot.FEET),
+			mask, packedLight, 0xFFFFFFFF
+		);
+		PlayerModel medModel = slim ? cachedSlimModel : cachedClassicModel;
+		if (medModel != null) {
+			poseStack.pushPose();
+			poseStack.scale(-1.0f, -1.0f, 1.0f);
+			poseStack.translate(0.0f, -1.501f, 0.0f);
+			if (Math.abs(pose11.pelvis().posY()) > 1e-4f) {
+				poseStack.translate(0.0f, -pose11.pelvis().posY(), 0.0f);
+			}
+			syncPlayerModelFromPose11(medModel, pose11);
+			EquipmentWorldRenderer.submitFirstPersonBodyMedicalLayers(
+				medModel, poseStack, collector, packedLight, player.getId(), worldState, mask.renderArms()
+			);
+			poseStack.popPose();
+		}
+		poseStack.popPose();
+	}
+
+	private static void submitArticulatedBodyAndArmor(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		Pose11 pose11,
+		Identifier skinTex,
+		boolean slim,
+		boolean showHat,
+		boolean showJacket,
+		boolean showRightSleeve,
+		boolean showLeftSleeve,
+		boolean showRightPants,
+		boolean showLeftPants,
+		ItemStack headEquip,
+		ItemStack chestEquip,
+		ItemStack legsEquip,
+		ItemStack feetEquip,
+		FirstPersonVisibilityMask mask,
+		int packedLight,
+		int tintArgb
+	) {
+		int armW = slim ? 3 : 4;
+		float armHalfW = (armW * 0.5f) * PX;
+		float armHalfD = 2.0f * PX;
+		float legHalfW = 2.0f * PX;
+		float legHalfD = 2.0f * PX;
+		float torsoHalfW = 4.0f * PX;
+		float torsoHalfD = 2.0f * PX;
+		float shoulderX = (4.0f + armW * 0.5f) * PX;
+
+		// Build exact 11-bone local transforms (relative to upright entity root)
+		Matrix4f pelvisM = new Matrix4f()
+			.translation(pose11.pelvis().posX(), PELVIS_Y_M + pose11.pelvis().posY(), pose11.pelvis().posZ())
+			.rotateY((float) Math.toRadians(pose11.pelvis().rotYDeg()))
+			.rotateX((float) Math.toRadians(pose11.pelvis().rotXDeg()))
+			.rotateZ((float) Math.toRadians(pose11.pelvis().rotZDeg()));
+
+		Matrix4f torsoM = applyBone(pelvisM, 0.0f, 0.0f, 0.0f, pose11.torso());
+		Matrix4f headM = applyBone(torsoM, 0.0f, TORSO_H_M, 0.0f, pose11.head());
+		Matrix4f rArmUM = applyBone(torsoM, -shoulderX, TORSO_H_M - 2.0f * PX, 0.0f, pose11.rightArmUpper());
+		Matrix4f rArmLM = applyBone(rArmUM, 0.0f, -SEG_H_M, 0.0f, new BonePose(0, 0, 0, -pose11.rightArmLower().rotXDeg(), 0, 0));
+		Matrix4f lArmUM = applyBone(torsoM, shoulderX, TORSO_H_M - 2.0f * PX, 0.0f, pose11.leftArmUpper());
+		Matrix4f lArmLM = applyBone(lArmUM, 0.0f, -SEG_H_M, 0.0f, new BonePose(0, 0, 0, -pose11.leftArmLower().rotXDeg(), 0, 0));
+
+		Matrix4f rLegUM = applyBone(pelvisM, -2.0f * PX, 0.0f, 0.0f, pose11.rightLegUpper());
+		Matrix4f rLegLM = applyBone(rLegUM, 0.0f, -SEG_H_M, 0.0f, new BonePose(0, 0, 0, pose11.rightLegLower().rotXDeg(), 0, 0));
+		Matrix4f lLegUM = applyBone(pelvisM, 2.0f * PX, 0.0f, 0.0f, pose11.leftLegUpper());
+		Matrix4f lLegLM = applyBone(lLegUM, 0.0f, -SEG_H_M, 0.0f, new BonePose(0, 0, 0, pose11.leftLegLower().rotXDeg(), 0, 0));
+
+		// 1) Base skin + 2nd overlay layers (64x64)
+		collector.submitCustomGeometry(
+			poseStack,
+			RenderTypes.entityTranslucent(skinTex),
+			(pose, vc) -> {
+				Matrix4f bp = pose.pose();
+				Matrix3f bn = pose.normal();
+				if (mask.renderTorso()) {
+					emitBox(vc, bp, bn, torsoM, -torsoHalfW, torsoHalfW, 0.0f, TORSO_H_M, -torsoHalfD, torsoHalfD, 16, 16, 8, 4, 12, 64f, 64f, tintArgb, packedLight);
+					if (showJacket) {
+						emitBox(vc, bp, bn, torsoM, -torsoHalfW - OVERLAY_INFLATE_M, torsoHalfW + OVERLAY_INFLATE_M, -OVERLAY_INFLATE_M, TORSO_H_M + OVERLAY_INFLATE_M, -torsoHalfD - OVERLAY_INFLATE_M, torsoHalfD + OVERLAY_INFLATE_M, 16, 32, 8, 4, 12, 64f, 64f, tintArgb, packedLight);
+					}
+				}
+				if (mask.renderHead()) {
+					float hHalf = HEAD_SIZE_M * 0.5f;
+					emitBox(vc, bp, bn, headM, -hHalf, hHalf, 0.0f, HEAD_SIZE_M, -hHalf, hHalf, 0, 0, 8, 8, 8, 64f, 64f, tintArgb, packedLight);
+					if (showHat) {
+						float ho = OVERLAY_INFLATE_M * 1.4f;
+						emitBox(vc, bp, bn, headM, -hHalf - ho, hHalf + ho, -ho, HEAD_SIZE_M + ho, -hHalf - ho, hHalf + ho, 32, 0, 8, 8, 8, 64f, 64f, tintArgb, packedLight);
+					}
+				}
+				if (mask.renderArms()) {
+					emitSeg(vc, bp, bn, rArmUM, -armHalfW, armHalfW, -SEG_H_M - 0.004f, 2.0f * PX, -armHalfD, armHalfD, 40, 16, armW, 4, 6, false, 64f, 64f, tintArgb, packedLight);
+					emitSeg(vc, bp, bn, rArmLM, -armHalfW, armHalfW, -SEG_H_M, 0.004f, -armHalfD, armHalfD, 40, 16, armW, 4, 6, true, 64f, 64f, tintArgb, packedLight);
+					if (showRightSleeve) {
+						emitSeg(vc, bp, bn, rArmUM, -armHalfW - OVERLAY_INFLATE_M, armHalfW + OVERLAY_INFLATE_M, -SEG_H_M - 0.004f, 2.0f * PX + OVERLAY_INFLATE_M, -armHalfD - OVERLAY_INFLATE_M, armHalfD + OVERLAY_INFLATE_M, 40, 32, armW, 4, 6, false, 64f, 64f, tintArgb, packedLight);
+						emitSeg(vc, bp, bn, rArmLM, -armHalfW - OVERLAY_INFLATE_M, armHalfW + OVERLAY_INFLATE_M, -SEG_H_M - OVERLAY_INFLATE_M, 0.004f, -armHalfD - OVERLAY_INFLATE_M, armHalfD + OVERLAY_INFLATE_M, 40, 32, armW, 4, 6, true, 64f, 64f, tintArgb, packedLight);
+					}
+					emitSeg(vc, bp, bn, lArmUM, -armHalfW, armHalfW, -SEG_H_M - 0.004f, 2.0f * PX, -armHalfD, armHalfD, 32, 48, armW, 4, 6, false, 64f, 64f, tintArgb, packedLight);
+					emitSeg(vc, bp, bn, lArmLM, -armHalfW, armHalfW, -SEG_H_M, 0.004f, -armHalfD, armHalfD, 32, 48, armW, 4, 6, true, 64f, 64f, tintArgb, packedLight);
+					if (showLeftSleeve) {
+						emitSeg(vc, bp, bn, lArmUM, -armHalfW - OVERLAY_INFLATE_M, armHalfW + OVERLAY_INFLATE_M, -SEG_H_M - 0.004f, 2.0f * PX + OVERLAY_INFLATE_M, -armHalfD - OVERLAY_INFLATE_M, armHalfD + OVERLAY_INFLATE_M, 48, 48, armW, 4, 6, false, 64f, 64f, tintArgb, packedLight);
+						emitSeg(vc, bp, bn, lArmLM, -armHalfW - OVERLAY_INFLATE_M, armHalfW + OVERLAY_INFLATE_M, -SEG_H_M - OVERLAY_INFLATE_M, 0.004f, -armHalfD - OVERLAY_INFLATE_M, armHalfD + OVERLAY_INFLATE_M, 48, 48, armW, 4, 6, true, 64f, 64f, tintArgb, packedLight);
+					}
+				}
+				if (mask.renderLegs()) {
+					emitSeg(vc, bp, bn, rLegUM, -legHalfW, legHalfW, -SEG_H_M - 0.004f, 0.0f, -legHalfD, legHalfD, 0, 16, 4, 4, 6, false, 64f, 64f, tintArgb, packedLight);
+					emitSeg(vc, bp, bn, rLegLM, -legHalfW, legHalfW, -SEG_H_M, 0.004f, -legHalfD, legHalfD, 0, 16, 4, 4, 6, true, 64f, 64f, tintArgb, packedLight);
+					if (showRightPants) {
+						emitSeg(vc, bp, bn, rLegUM, -legHalfW - OVERLAY_INFLATE_M, legHalfW + OVERLAY_INFLATE_M, -SEG_H_M - 0.004f, OVERLAY_INFLATE_M, -legHalfD - OVERLAY_INFLATE_M, legHalfD + OVERLAY_INFLATE_M, 0, 32, 4, 4, 6, false, 64f, 64f, tintArgb, packedLight);
+						emitSeg(vc, bp, bn, rLegLM, -legHalfW - OVERLAY_INFLATE_M, legHalfW + OVERLAY_INFLATE_M, -SEG_H_M - OVERLAY_INFLATE_M, 0.004f, -legHalfD - OVERLAY_INFLATE_M, legHalfD + OVERLAY_INFLATE_M, 0, 32, 4, 4, 6, true, 64f, 64f, tintArgb, packedLight);
+					}
+					emitSeg(vc, bp, bn, lLegUM, -legHalfW, legHalfW, -SEG_H_M - 0.004f, 0.0f, -legHalfD, legHalfD, 16, 48, 4, 4, 6, false, 64f, 64f, tintArgb, packedLight);
+					emitSeg(vc, bp, bn, lLegLM, -legHalfW, legHalfW, -SEG_H_M, 0.004f, -legHalfD, legHalfD, 16, 48, 4, 4, 6, true, 64f, 64f, tintArgb, packedLight);
+					if (showLeftPants) {
+						emitSeg(vc, bp, bn, lLegUM, -legHalfW - OVERLAY_INFLATE_M, legHalfW + OVERLAY_INFLATE_M, -SEG_H_M - 0.004f, OVERLAY_INFLATE_M, -legHalfD - OVERLAY_INFLATE_M, legHalfD + OVERLAY_INFLATE_M, 0, 48, 4, 4, 6, false, 64f, 64f, tintArgb, packedLight);
+						emitSeg(vc, bp, bn, lLegLM, -legHalfW - OVERLAY_INFLATE_M, legHalfW + OVERLAY_INFLATE_M, -SEG_H_M - OVERLAY_INFLATE_M, 0.004f, -legHalfD - OVERLAY_INFLATE_M, legHalfD + OVERLAY_INFLATE_M, 0, 48, 4, 4, 6, true, 64f, 64f, tintArgb, packedLight);
+					}
+				}
+			}
+		);
+
+		// 2) Segmented vanilla/dyed armor (64x32 sheets sliced cleanly at elbows and knees!)
+		if (mask.renderHead() && !headEquip.isEmpty()) {
+			submitArmorSlot(poseStack, collector, headEquip, EquipmentClientInfo.LayerType.HUMANOID, packedLight, (vc, bp, bn, argb) -> {
+				float hHalf = HEAD_SIZE_M * 0.5f + ARMOR_OUTER_INFLATE_M;
+				emitBox(vc, bp, bn, headM, -hHalf, hHalf, -ARMOR_OUTER_INFLATE_M, HEAD_SIZE_M + ARMOR_OUTER_INFLATE_M, -hHalf, hHalf, 0, 0, 8, 8, 8, 64f, 32f, argb, packedLight);
+			});
+		}
+		if (!chestEquip.isEmpty()) {
+			submitArmorSlot(poseStack, collector, chestEquip, EquipmentClientInfo.LayerType.HUMANOID, packedLight, (vc, bp, bn, argb) -> {
+				if (mask.renderTorso()) {
+					emitBox(vc, bp, bn, torsoM, -torsoHalfW - ARMOR_OUTER_INFLATE_M, torsoHalfW + ARMOR_OUTER_INFLATE_M, -ARMOR_OUTER_INFLATE_M, TORSO_H_M + ARMOR_OUTER_INFLATE_M, -torsoHalfD - ARMOR_OUTER_INFLATE_M, torsoHalfD + ARMOR_OUTER_INFLATE_M, 16, 16, 8, 4, 12, 64f, 32f, argb, packedLight);
+				}
+				if (mask.renderArms()) {
+					float aw = 2.0f * PX + ARMOR_OUTER_INFLATE_M;
+					emitSeg(vc, bp, bn, rArmUM, -aw, aw, -SEG_H_M, 2.0f * PX + ARMOR_OUTER_INFLATE_M, -aw, aw, 40, 16, 4, 4, 6, false, 64f, 32f, argb, packedLight);
+					emitSeg(vc, bp, bn, rArmLM, -aw, aw, -SEG_H_M - ARMOR_OUTER_INFLATE_M, 0.0f, -aw, aw, 40, 16, 4, 4, 6, true, 64f, 32f, argb, packedLight);
+					emitSeg(vc, bp, bn, lArmUM, -aw, aw, -SEG_H_M, 2.0f * PX + ARMOR_OUTER_INFLATE_M, -aw, aw, 40, 16, 4, 4, 6, false, 64f, 32f, argb, packedLight);
+					emitSeg(vc, bp, bn, lArmLM, -aw, aw, -SEG_H_M - ARMOR_OUTER_INFLATE_M, 0.0f, -aw, aw, 40, 16, 4, 4, 6, true, 64f, 32f, argb, packedLight);
+				}
+			});
+		}
+		if (!legsEquip.isEmpty()) {
+			submitArmorSlot(poseStack, collector, legsEquip, EquipmentClientInfo.LayerType.HUMANOID_LEGGINGS, packedLight, (vc, bp, bn, argb) -> {
+				if (mask.renderTorso()) {
+					emitBox(vc, bp, bn, torsoM, -torsoHalfW - ARMOR_INNER_INFLATE_M, torsoHalfW + ARMOR_INNER_INFLATE_M, 0.0f, 5.0f * PX, -torsoHalfD - ARMOR_INNER_INFLATE_M, torsoHalfD + ARMOR_INNER_INFLATE_M, 16, 16, 8, 4, 12, 64f, 32f, argb, packedLight);
+				}
+				if (mask.renderLegs()) {
+					float lw = legHalfW + ARMOR_INNER_INFLATE_M;
+					emitSeg(vc, bp, bn, rLegUM, -lw, lw, -SEG_H_M, ARMOR_INNER_INFLATE_M, -lw, lw, 0, 16, 4, 4, 6, false, 64f, 32f, argb, packedLight);
+					emitSeg(vc, bp, bn, rLegLM, -lw, lw, -SEG_H_M, 0.0f, -lw, lw, 0, 16, 4, 4, 6, true, 64f, 32f, argb, packedLight);
+					emitSeg(vc, bp, bn, lLegUM, -lw, lw, -SEG_H_M, ARMOR_INNER_INFLATE_M, -lw, lw, 0, 16, 4, 4, 6, false, 64f, 32f, argb, packedLight);
+					emitSeg(vc, bp, bn, lLegLM, -lw, lw, -SEG_H_M, 0.0f, -lw, lw, 0, 16, 4, 4, 6, true, 64f, 32f, argb, packedLight);
+				}
+			});
+		}
+		if (mask.renderLegs() && !feetEquip.isEmpty()) {
+			submitArmorSlot(poseStack, collector, feetEquip, EquipmentClientInfo.LayerType.HUMANOID, packedLight, (vc, bp, bn, argb) -> {
+				float bw = legHalfW + ARMOR_OUTER_INFLATE_M;
+				emitSeg(vc, bp, bn, rLegLM, -bw, bw, -SEG_H_M - ARMOR_OUTER_INFLATE_M, -0.5f * PX, -bw, bw, 0, 16, 4, 4, 6, true, 64f, 32f, argb, packedLight);
+				emitSeg(vc, bp, bn, lLegLM, -bw, bw, -SEG_H_M - ARMOR_OUTER_INFLATE_M, -0.5f * PX, -bw, bw, 0, 16, 4, 4, 6, true, 64f, 32f, argb, packedLight);
+			});
+		}
+	}
+
+	@FunctionalInterface
+	private interface ArmorEmitter {
+		void emit(VertexConsumer vc, Matrix4f basePose, Matrix3f baseNorm, int argb);
+	}
+
+	private static void submitArmorSlot(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		ItemStack stack,
+		EquipmentClientInfo.LayerType layerType,
+		int packedLight,
+		ArmorEmitter emitter
+	) {
+		Equippable equippable = stack.get(DataComponents.EQUIPPABLE);
+		if (equippable == null || equippable.assetId().isEmpty()) {
+			return;
+		}
+		EquipmentAssetManager mgr = equipmentAssets;
+		if (mgr == null) {
+			return;
+		}
+		ResourceKey<EquipmentAsset> key = equippable.assetId().get();
+		EquipmentClientInfo info = mgr.get(key);
+		List<EquipmentClientInfo.Layer> layers = info.getLayers(layerType);
+		for (EquipmentClientInfo.Layer layer : layers) {
+			Identifier tex = layer.getTextureLocation(layerType);
+			int argb = 0xFFFFFFFF;
+			if (layer.dyeable().isPresent()) {
+				int rgb = DyedItemColor.getOrDefault(stack, DyedItemColor.LEATHER_COLOR);
+				argb = 0xFF000000 | (rgb & 0x00FFFFFF);
+			}
+			final int finalArgb = argb;
+			collector.submitCustomGeometry(
+				poseStack,
+				RenderTypes.armorCutoutNoCull(tex),
+				(pose, vc) -> emitter.emit(vc, pose.pose(), pose.normal(), finalArgb)
+			);
+		}
+	}
+
+	private static PoseInput buildPoseInput(
+		AvatarRenderState state,
+		boolean isLocal,
+		int localId,
+		ClientWorldState worldState,
+		WeaponClientState ws,
+		ClientLevel level
+	) {
+		float nowS = (System.currentTimeMillis() & 0xFFFFFL) * 0.001f;
+		PlayerBodyAnimSync sync = worldState.bodyAnimState(state.id).orElse(null);
+		PlayerWeaponVisualSync weaponVis = isLocal
+			? ws.getLocalWeaponVisual(localId).orElse(null)
+			: ws.getRemoteWeaponVisual(state.id).orElse(null);
+		String rawRight = EquipmentAssetRegistry.resolveHeldItemId(state.rightHandItemStack).orElse(null);
+		String rawLeft = EquipmentAssetRegistry.resolveHeldItemId(state.leftHandItemStack).orElse(null);
+		boolean holdingFirearm = WeaponAssetRegistry.isWeaponId(rawRight) || WeaponAssetRegistry.isWeaponId(rawLeft)
+			|| (weaponVis != null && WeaponAssetRegistry.isWeaponId(weaponVis.weaponId()));
+		boolean downed = isEntityDowned(state.id, localId, worldState);
+
+		PlayerStance stance = ws.getEffectiveStance(state.id, localId);
+		boolean prone = stance == PlayerStance.PRONE || (sync != null && (sync.locomotionFlags() & Sector0Messages.BODY_FLAG_PRONE) != 0);
+		float prevProneT = PRONE_TRANSITION_BY_ENTITY.getOrDefault(state.id, prone ? 1.0f : 0.0f);
+		float targetProneT = prone ? 1.0f : 0.0f;
+		float proneT = prevProneT + (targetProneT - prevProneT) * 0.22f;
+		PRONE_TRANSITION_BY_ENTITY.put(state.id, proneT);
+
+		// Track in-place prone camera pivot leg shuffle
+		float prevYaw = LAST_BODY_YAW_BY_ENTITY.getOrDefault(state.id, state.bodyRot);
+		float dyaw = Math.abs(Mth.wrapDegrees(state.bodyRot - prevYaw));
+		LAST_BODY_YAW_BY_ENTITY.put(state.id, state.bodyRot);
+		float shuffle = Math.clamp(PRONE_TURN_SHUFFLE_BY_ENTITY.getOrDefault(state.id, 0.0f) * 0.85f + (prone && dyaw > 0.6f ? 0.35f : 0.0f), 0.0f, 1.0f);
+		PRONE_TURN_SHUFFLE_BY_ENTITY.put(state.id, shuffle);
+
+		// Track 3P firing recoil pulse from 0x39 fire_seq
+		float fireKick = FIRE_KICK_BY_ENTITY.getOrDefault(state.id, 0.0f) * 0.78f;
+		if (sync != null) {
+			int prevSeq = LAST_FIRE_SEQ_BY_ENTITY.getOrDefault(state.id, sync.fireSeq());
+			if (sync.fireSeq() != prevSeq) {
+				fireKick = 1.0f;
+				LAST_FIRE_SEQ_BY_ENTITY.put(state.id, sync.fireSeq());
+			}
+		}
+		FIRE_KICK_BY_ENTITY.put(state.id, fireKick);
+
+		float kneeTuck = 0.0f;
+		if (prone && level != null && isLocal && Minecraft.getInstance().player != null) {
+			LocalPlayer lp = Minecraft.getInstance().player;
+			kneeTuck = computeProneNarrowNicheKneeTuckLevel(lp.getX(), lp.getY(), lp.getZ(), state.bodyRot, level);
+		}
+
+		if (sync != null && !isLocal) {
+			return PoseInput.fromBodyAnimSync(
+				sync, state.walkAnimationPos, state.walkAnimationSpeed,
+				state.yRot, state.xRot, nowS,
+				holdingFirearm, !state.rightHandItemStack.isEmpty(), !state.leftHandItemStack.isEmpty(),
+				downed, proneT, kneeTuck, shuffle, fireKick
+			);
+		}
+
+		// Local F5 mirrors live client prediction seamlessly
+		boolean rolling = isLocal && ws.physics().isRolling();
+		boolean rollProne = isLocal && ws.physics().isRollProne();
+		int actKind = isLocal ? mapLocalActionToBodyKind(ws.actionAnim()) : Sector0Messages.BODY_ACTION_NONE;
+		float actProg = isLocal && ws.actionAnimDurationS() > 1e-3f
+			? Math.clamp(ws.actionAnimTimeS() / ws.actionAnimDurationS(), 0.0f, 1.0f)
+			: 0.0f;
+		return new PoseInput(
+			state.walkAnimationPos, state.walkAnimationSpeed, state.yRot, state.xRot, nowS,
+			holdingFirearm, !state.rightHandItemStack.isEmpty(), !state.leftHandItemStack.isEmpty(),
+			isLocal ? ws.adsProgress01() > 0.35f : (weaponVis != null && weaponVis.ads01Q() > 96),
+			isLocal && ws.isSprintActive(),
+			isLocal && ws.isTacSprinting(),
+			stance == PlayerStance.CROUCHING || state.isCrouching,
+			prone,
+			ws.isEntityCrawling(state.id, localId),
+			rolling, rollProne,
+			isLocal && Minecraft.getInstance().player != null && !Minecraft.getInstance().player.onGround(),
+			downed,
+			0,
+			actKind, actProg,
+			isLocal ? ws.physics().rollWorldDirX() : 0.0f,
+			isLocal ? ws.physics().rollWorldDirZ() : 0.0f,
+			isLocal ? ws.physics().rollProgress01() : 0.0f,
+			proneT, kneeTuck, shuffle, fireKick
+		);
+	}
+
+	private static PoseInput buildLocalFirstPersonPoseInput(
+		LocalPlayer player,
+		float walkPos,
+		float walkSpeed,
+		float headYawRel,
+		float headPitch,
+		ClientWorldState worldState,
+		WeaponClientState ws,
+		SolidBlockQuery solid
+	) {
+		float nowS = (System.currentTimeMillis() & 0xFFFFFL) * 0.001f;
+		boolean prone = ws.getLocalStance() == PlayerStance.PRONE;
+		float kneeTuck = prone ? computeProneNarrowNicheKneeTuck(player.getX(), player.getY(), player.getZ(), player.yBodyRot, solid) : 0.0f;
+		return new PoseInput(
+			walkPos, walkSpeed, headYawRel, headPitch, nowS,
+			ws.isHoldingFirearm(), !player.getMainHandItem().isEmpty(), !player.getOffhandItem().isEmpty(),
+			ws.adsProgress01() > 0.35f,
+			ws.isSprintActive(),
+			ws.isTacSprinting(),
+			ws.getLocalStance() == PlayerStance.CROUCHING || player.isCrouching(),
+			prone,
+			ws.isLocalCrawling(),
+			ws.physics().isRolling(),
+			ws.physics().isRollProne(),
+			!player.onGround(),
+			isEntityDowned(player.getId(), player.getId(), worldState),
+			0,
+			mapLocalActionToBodyKind(ws.actionAnim()),
+			ws.actionAnimDurationS() > 1e-3f ? Math.clamp(ws.actionAnimTimeS() / ws.actionAnimDurationS(), 0.0f, 1.0f) : 0.0f,
+			ws.physics().rollWorldDirX(), ws.physics().rollWorldDirZ(), ws.physics().rollProgress01(),
+			prone ? 1.0f : 0.0f, kneeTuck, 0.0f, 0.0f
+		);
+	}
+
+	private static float computeProneNarrowNicheKneeTuckLevel(double x, double y, double z, float bodyYawDeg, ClientLevel level) {
+		return computeProneNarrowNicheKneeTuck(x, y, z, bodyYawDeg, (bx, by, bz) ->
+			!level.getBlockState(new BlockPos(bx, by, bz)).getCollisionShape(level, new BlockPos(bx, by, bz)).isEmpty()
+		);
+	}
+
+	private static float computeProneNarrowNicheKneeTuck(double x, double y, double z, float bodyYawDeg, SolidBlockQuery solid) {
+		double yawRad = Math.toRadians(bodyYawDeg);
+		double backX = Math.sin(yawRad);
+		double backZ = -Math.cos(yawRad);
+		int by = (int) Math.floor(y + 0.25);
+		for (double d = 0.30; d <= 0.95; d += 0.12) {
+			if (solid.isSolid((int) Math.floor(x + backX * d), by, (int) Math.floor(z + backZ * d))) {
+				return (float) Math.clamp((0.95 - d) / 0.45, 0.0, 1.0);
+			}
+		}
+		return 0.0f;
+	}
+
+	private static int mapLocalActionToBodyKind(WeaponClientState.WeaponActionAnim a) {
+		if (a == null) {
+			return Sector0Messages.BODY_ACTION_NONE;
+		}
+		return switch (a) {
+			case PUT_AWAY -> Sector0Messages.BODY_ACTION_HOLSTER;
+			case EQUIP -> Sector0Messages.BODY_ACTION_DRAW;
+			case DRAW_FIRST -> Sector0Messages.BODY_ACTION_DRAW_FIRST;
+			case RELOAD_TACTICAL -> Sector0Messages.BODY_ACTION_RELOAD_TAC;
+			case RELOAD_DRY -> Sector0Messages.BODY_ACTION_RELOAD_DRY;
+			case MAG_CHECK -> Sector0Messages.BODY_ACTION_MAG_CHECK;
+			case INSPECT, INSPECT_EMPTY -> Sector0Messages.BODY_ACTION_INSPECT;
+			case MELEE_BASH -> Sector0Messages.BODY_ACTION_MELEE_BASH;
+			case FIRE_MODE_SWITCH -> Sector0Messages.BODY_ACTION_FIRE_MODE;
+			case TACTICAL_TOGGLE -> Sector0Messages.BODY_ACTION_TAC_TOGGLE;
+			default -> Sector0Messages.BODY_ACTION_NONE;
+		};
+	}
+
+	private static void syncPlayerModelFromPose11(PlayerModel m, Pose11 p) {
+		m.head.xRot = (float) Math.toRadians(p.head().rotXDeg());
+		m.head.yRot = (float) Math.toRadians(p.head().rotYDeg());
+		m.head.zRot = (float) Math.toRadians(p.head().rotZDeg());
+		m.body.xRot = (float) Math.toRadians(p.torso().rotXDeg());
+		m.body.yRot = (float) Math.toRadians(p.torso().rotYDeg());
+		m.body.zRot = (float) Math.toRadians(p.torso().rotZDeg());
+		m.rightArm.xRot = (float) Math.toRadians(p.rightArmUpper().rotXDeg() - p.rightArmLower().rotXDeg() * 0.35f);
+		m.rightArm.yRot = (float) Math.toRadians(p.rightArmUpper().rotYDeg());
+		m.rightArm.zRot = (float) Math.toRadians(p.rightArmUpper().rotZDeg());
+		m.leftArm.xRot = (float) Math.toRadians(p.leftArmUpper().rotXDeg() - p.leftArmLower().rotXDeg() * 0.35f);
+		m.leftArm.yRot = (float) Math.toRadians(p.leftArmUpper().rotYDeg());
+		m.leftArm.zRot = (float) Math.toRadians(p.leftArmUpper().rotZDeg());
+		m.rightLeg.xRot = (float) Math.toRadians(p.rightLegUpper().rotXDeg());
+		m.rightLeg.zRot = (float) Math.toRadians(p.rightLegUpper().rotZDeg());
+		m.leftLeg.xRot = (float) Math.toRadians(p.leftLegUpper().rotXDeg());
+		m.leftLeg.zRot = (float) Math.toRadians(p.leftLegUpper().rotZDeg());
+	}
+
+	private static boolean isEntityDowned(int entityId, int localId, ClientWorldState ws) {
+		if (entityId == localId) {
+			if (ws.localDetailedMedical().map(d -> d.lifeState() == LifeStateKind.DOWNED).orElse(false)) {
+				return true;
+			}
+		}
+		return ws.localMedical(entityId).map(m -> m.lifeState() == LifeStateKind.DOWNED).orElse(false);
+	}
+
+	private static Matrix4f applyBone(Matrix4f parent, float px, float py, float pz, BonePose b) {
+		return new Matrix4f(parent)
+			.translate(px + b.posX(), py + b.posY(), pz + b.posZ())
+			.rotateY((float) Math.toRadians(b.rotYDeg()))
+			.rotateX((float) Math.toRadians(b.rotXDeg()))
+			.rotateZ((float) Math.toRadians(b.rotZDeg()));
+	}
+
+	private static void emitBox(
+		VertexConsumer vc, Matrix4f basePose, Matrix3f baseNorm, Matrix4f boneMat,
+		float x0, float x1, float y0, float y1, float z0, float z1,
+		int u0, int v0, int bw, int bd, int bh, float tw, float th, int argb, int light
+	) {
+		Matrix4f wm = new Matrix4f(basePose).mul(boneMat);
+		Matrix3f nm = new Matrix3f(baseNorm).mul(new Matrix3f(boneMat));
+		FirstPersonArmRenderer.emitFullSkinBox(vc, wm, nm, x0, x1, y0, y1, z0, z1, u0, v0, bw, bd, bh, tw, th, argb, light);
+	}
+
+	private static void emitSeg(
+		VertexConsumer vc, Matrix4f basePose, Matrix3f baseNorm, Matrix4f boneMat,
+		float x0, float x1, float y0, float y1, float z0, float z1,
+		int u0, int v0, int bw, int bd, int sh, boolean lower, float tw, float th, int argb, int light
+	) {
+		Matrix4f wm = new Matrix4f(basePose).mul(boneMat);
+		Matrix3f nm = new Matrix3f(baseNorm).mul(new Matrix3f(boneMat));
+		FirstPersonArmRenderer.emitSkinSegmentBox(vc, wm, nm, x0, x1, y0, y1, z0, z1, u0, v0, bw, bd, sh, lower, tw, th, argb, light);
+	}
+}

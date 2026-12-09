@@ -14,6 +14,7 @@
 		"KeyboardInputMixin",
 		"LevelRendererMixin",
 		"LivingEntityRendererAccessor",
+		"LivingEntityRendererMixin",
 		"MinecraftMixin",
 		"MouseHandlerMixin",
 		"PlayerModelMixin",

@@ -1,0 +1,616 @@
+package com.sector0.client.render;
+
+import com.sector0.client.protocol.Sector0Messages;
+import com.sector0.client.protocol.Sector0Messages.PlayerBodyAnimSync;
+import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
+
+/**
+ * Pure 11-bone 2-segment anatomical pose solver for 3P articulated player avatars and visible 1P body/legs.
+ * Coordinate convention (upright entity frame, meters, {@code +Y = UP}, {@code -Z = FORWARD}, {@code -X = RIGHT}, {@code +X = LEFT}):
+ * <ul>
+ *   <li>{@code pelvis}: root hip center ({@code Y = 0.75 m} standing).</li>
+ *   <li>{@code torso}: child of {@code pelvis}, extends {@code 0 -> +0.75 m} up to neck.</li>
+ *   <li>{@code head}: child of {@code torso} at {@code (0, +0.75, 0)}.</li>
+ *   <li>{@code rightArmUpper}/{@code leftArmUpper}: child of {@code torso} at shoulders; {@code *ArmLower} flexes forward {@code [0°, 135°]}.</li>
+ *   <li>{@code rightLegUpper}/{@code leftLegUpper}: child of {@code pelvis} at hips; {@code *LegLower} flexes backward {@code [0°, 135°]}.</li>
+ * </ul>
+ */
+public final class ArticulatedPlayerPose {
+	public static final float MAX_JOINT_FLEX_DEG = 135.0f;
+	public static final float DEFAULT_FP_REAR_OFFSET_M = 0.16f;
+	public static final float MIN_FP_REAR_OFFSET_M = 0.02f;
+
+	private ArticulatedPlayerPose() {
+	}
+
+	public record BonePose(
+		float posX,
+		float posY,
+		float posZ,
+		float rotXDeg,
+		float rotYDeg,
+		float rotZDeg
+	) {
+		public static final BonePose ZERO = new BonePose(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+
+		public static BonePose rot(float rx, float ry, float rz) {
+			return new BonePose(0.0f, 0.0f, 0.0f, safe(rx), safe(ry), safe(rz));
+		}
+
+		public static BonePose flex(float flexDeg) {
+			return new BonePose(0.0f, 0.0f, 0.0f, Math.clamp(safe(flexDeg), 0.0f, MAX_JOINT_FLEX_DEG), 0.0f, 0.0f);
+		}
+	}
+
+	public record Pose11(
+		BonePose pelvis,
+		BonePose torso,
+		BonePose head,
+		BonePose rightArmUpper,
+		BonePose rightArmLower,
+		BonePose leftArmUpper,
+		BonePose leftArmLower,
+		BonePose rightLegUpper,
+		BonePose rightLegLower,
+		BonePose leftLegUpper,
+		BonePose leftLegLower
+	) {
+		/**
+		 * Computes approximate rear horizontal leg extent behind pelvis center (meters) in prone pose,
+		 * shortening cleanly as knees fold inside a narrow wall niche.
+		 */
+		public float proneRearFootprintM() {
+			float thighLen = 0.375f;
+			float shinLen = 0.375f;
+			float rKnee = (float) Math.toRadians(Math.clamp(rightLegLower.rotXDeg(), 0.0f, MAX_JOINT_FLEX_DEG));
+			float lKnee = (float) Math.toRadians(Math.clamp(leftLegLower.rotXDeg(), 0.0f, MAX_JOINT_FLEX_DEG));
+			float rExtent = thighLen + shinLen * (float) Math.cos(rKnee);
+			float lExtent = thighLen + shinLen * (float) Math.cos(lKnee);
+			return Math.max(rExtent, lExtent);
+		}
+	}
+
+	public record FirstPersonVisibilityMask(
+		boolean renderHead,
+		boolean renderTorso,
+		boolean renderArms,
+		boolean renderLegs
+	) {
+	}
+
+	public record PoseInput(
+		float walkPos,
+		float walkSpeed01,
+		float headYawRelDeg,
+		float headPitchDeg,
+		float timeSec,
+		boolean holdingFirearm,
+		boolean holdingItemRight,
+		boolean holdingItemLeft,
+		boolean adsActive,
+		boolean sprinting,
+		boolean tacSprinting,
+		boolean crouching,
+		boolean prone,
+		boolean crawling,
+		boolean rolling,
+		boolean rollProne,
+		boolean airborne,
+		boolean downed,
+		int limpMode,
+		int actionKind,
+		float actionProgress01,
+		float rollDirX,
+		float rollDirZ,
+		float rollProgress01,
+		float proneTransition01,
+		float kneeTuck01,
+		float proneTurnShuffle01,
+		float fireKick01
+	) {
+		public static PoseInput fromBodyAnimSync(
+			PlayerBodyAnimSync sync,
+			float walkPos,
+			float walkSpeed01,
+			float headYawRelDeg,
+			float headPitchDeg,
+			float timeSec,
+			boolean holdingFirearm,
+			boolean holdingItemRight,
+			boolean holdingItemLeft,
+			boolean downed,
+			float proneTransition01,
+			float kneeTuck01,
+			float proneTurnShuffle01,
+			float fireKick01
+		) {
+			int f = sync != null ? sync.locomotionFlags() : 0;
+			boolean sprinting = (f & Sector0Messages.BODY_FLAG_SPRINTING) != 0;
+			boolean tacSprinting = (f & Sector0Messages.BODY_FLAG_TAC_SPRINTING) != 0;
+			boolean crouching = (f & Sector0Messages.BODY_FLAG_CROUCHING) != 0;
+			boolean prone = (f & Sector0Messages.BODY_FLAG_PRONE) != 0;
+			boolean crawling = (f & Sector0Messages.BODY_FLAG_CRAWLING) != 0;
+			boolean ads = (f & Sector0Messages.BODY_FLAG_ADS) != 0;
+			boolean rolling = (f & Sector0Messages.BODY_FLAG_ROLLING) != 0;
+			boolean rollProne = (f & Sector0Messages.BODY_FLAG_ROLL_PRONE) != 0;
+			int limp = (f & Sector0Messages.BODY_FLAG_LIMP_MASK) >>> Sector0Messages.BODY_FLAG_LIMP_SHIFT;
+			boolean airborne = (f & Sector0Messages.BODY_FLAG_AIRBORNE) != 0;
+			int actKind = sync != null ? sync.actionKind() : Sector0Messages.BODY_ACTION_NONE;
+			float actProg = sync != null ? Math.clamp(sync.actionProgressQ() / 255.0f, 0.0f, 1.0f) : 0.0f;
+			float rdx = sync != null ? sync.rollDirXQ() / 127.0f : 0.0f;
+			float rdz = sync != null ? sync.rollDirZQ() / 127.0f : 0.0f;
+			float rProg = sync != null ? Math.clamp(sync.rollProgressQ() / 255.0f, 0.0f, 1.0f) : 0.0f;
+			return new PoseInput(
+				walkPos, walkSpeed01, headYawRelDeg, headPitchDeg, timeSec,
+				holdingFirearm, holdingItemRight, holdingItemLeft, ads,
+				sprinting, tacSprinting, crouching, prone, crawling,
+				rolling, rollProne, airborne, downed, limp,
+				actKind, actProg, rdx, rdz, rProg,
+				proneTransition01, kneeTuck01, proneTurnShuffle01, fireKick01
+			);
+		}
+	}
+
+	/**
+	 * Vanilla fallback policy (Spec §4.2): non-combat vanilla states cleanly defer to vanilla {@code PlayerModel}.
+	 */
+	public static boolean shouldUseArticulatedRenderer(
+		boolean swimming,
+		boolean fallFlying,
+		boolean passenger,
+		boolean sleeping,
+		boolean climbing
+	) {
+		return !(swimming || fallFlying || passenger || sleeping || climbing);
+	}
+
+	/**
+	 * 1P visibility mask (Spec §4.3): ALWAYS hides head; hides 3P arms whenever holding a weapon/1P item.
+	 */
+	public static FirstPersonVisibilityMask resolveFirstPersonMask(boolean holdingActive1PItem) {
+		return new FirstPersonVisibilityMask(false, true, !holdingActive1PItem, true);
+	}
+
+	/**
+	 * Resolves the 1P body rear offset behind camera ({@code 0.16 m} in open air), shrinking smoothly
+	 * down to {@code 0.02 m} when a solid wall sits behind the player's back so the torso never clips into blocks.
+	 */
+	public static float resolveFirstPersonRearOffsetM(
+		double eyeX,
+		double eyeY,
+		double eyeZ,
+		float bodyYawDeg,
+		SolidBlockQuery world
+	) {
+		if (world == null || !Double.isFinite(eyeX) || !Double.isFinite(eyeY) || !Double.isFinite(eyeZ)
+			|| !Float.isFinite(bodyYawDeg)) {
+			return DEFAULT_FP_REAR_OFFSET_M;
+		}
+		// Minecraft yaw: forward = (-sin, +cos), back = (+sin, -cos).
+		double yawRad = Math.toRadians(bodyYawDeg);
+		double backX = Math.sin(yawRad);
+		double backZ = -Math.cos(yawRad);
+		double chestY = eyeY - 0.50;
+		double pelvisY = eyeY - 0.92;
+		double minClearM = 0.60;
+		for (double d = 0.12; d <= 0.56; d += 0.04) {
+			double px = eyeX + backX * d;
+			double pz = eyeZ + backZ * d;
+			int bx = (int) Math.floor(px);
+			int bz = (int) Math.floor(pz);
+			if (world.isSolid(bx, (int) Math.floor(chestY), bz)
+				|| world.isSolid(bx, (int) Math.floor(pelvisY), bz)) {
+				minClearM = Math.min(minClearM, d);
+				break;
+			}
+		}
+		if (minClearM >= 0.52) {
+			return DEFAULT_FP_REAR_OFFSET_M;
+		}
+		// Account for torso half-depth (~0.13 m) + armor thickness (~0.06 m) so the back never clips walls.
+		float factor = (float) Math.clamp((minClearM - 0.24) / 0.28, 0.0, 1.0);
+		return MIN_FP_REAR_OFFSET_M + (DEFAULT_FP_REAR_OFFSET_M - MIN_FP_REAR_OFFSET_M) * factor;
+	}
+
+	/**
+	 * Solves the full 11-bone 2-segment pose across all locomotion, combat, stance, action, roll, and prone states.
+	 */
+	public static Pose11 solve(PoseInput in) {
+		if (in == null) {
+			return new Pose11(
+				BonePose.ZERO, BonePose.ZERO, BonePose.ZERO,
+				BonePose.ZERO, BonePose.ZERO, BonePose.ZERO, BonePose.ZERO,
+				BonePose.ZERO, BonePose.ZERO, BonePose.ZERO, BonePose.ZERO
+			);
+		}
+		float t = safe(in.timeSec());
+		float speed = Math.clamp(safe(in.walkSpeed01()), 0.0f, 1.5f);
+		float phase = safe(in.walkPos()) * 0.6662f;
+		float sinW = (float) Math.sin(phase);
+		float cosW = (float) Math.cos(phase);
+		float headYaw = Math.clamp(safe(in.headYawRelDeg()), -75.0f, 75.0f);
+		float headPitch = Math.clamp(safe(in.headPitchDeg()), -75.0f, 75.0f);
+		float breath = (float) Math.sin(t * 2.2f);
+
+		// Pelvis & torso defaults (Idle breathing)
+		float pelX = 0.0f;
+		float pelY = 0.0f;
+		float pelZ = 0.0f;
+		float pelRX = 0.0f;
+		float pelRY = 0.0f;
+		float pelRZ = 0.0f;
+
+		float torRX = breath * 1.1f;
+		float torRY = 0.0f;
+		float torRZ = 0.0f;
+
+		float headRX = headPitch;
+		float headRY = headYaw;
+		float headRZ = 0.0f;
+
+		// Arms: upper (rotX negative = reach forward, positive = swing back) + lower elbow flex [0..135]
+		float rArmUX = -4.0f + breath * 1.2f;
+		float rArmUY = 0.0f;
+		float rArmUZ = -4.0f;
+		float rElbow = 14.0f;
+
+		float lArmUX = -4.0f + breath * 1.2f;
+		float lArmUY = 0.0f;
+		float lArmUZ = 4.0f;
+		float lElbow = 14.0f;
+
+		// Legs: upper (rotX negative = swing leg forward, positive = swing leg back) + lower knee flex [0..135]
+		float rLegUX = 0.0f;
+		float rLegUY = 0.0f;
+		float rLegUZ = 1.5f;
+		float rKnee = 4.0f;
+
+		float lLegUX = 0.0f;
+		float lLegUY = 0.0f;
+		float lLegUZ = -1.5f;
+		float lKnee = 4.0f;
+
+		// 1) Downed state
+		if (in.downed()) {
+			float drag = (float) Math.sin(t * 3.5f) * Math.min(1.0f, speed);
+			return new Pose11(
+				new BonePose(0.0f, -0.58f, 0.0f, 84.0f, 0.0f, drag * 4.0f),
+				BonePose.rot(4.0f, 0.0f, drag * 5.0f),
+				BonePose.rot(-24.0f, 12.0f, 14.0f),
+				BonePose.rot(-132.0f + drag * 12.0f, -8.0f, -26.0f),
+				BonePose.flex(54.0f),
+				BonePose.rot(-126.0f - drag * 12.0f, 8.0f, 28.0f),
+				BonePose.flex(58.0f),
+				BonePose.rot(6.0f, 0.0f, 12.0f),
+				BonePose.flex(26.0f),
+				BonePose.rot(4.0f, 0.0f, -10.0f),
+				BonePose.flex(32.0f)
+			);
+		}
+
+		// 2) Combat Roll (forward shoulder tuck ~115 deg knees, side-knee roll, prone 360 deg barrel roll)
+		if (in.rolling()) {
+			float u = Math.clamp(safe(in.rollProgress01()), 0.0f, 1.0f);
+			float smoothU = u * u * (3.0f - 2.0f * u);
+			float arch = (float) Math.sin(u * Math.PI);
+			boolean lateral = in.rollProne() || Math.abs(in.rollDirX()) > Math.abs(in.rollDirZ()) * 1.25f;
+			float sideSign = in.rollDirX() < -0.05f ? -1.0f : 1.0f;
+			if (in.rollProne()) {
+				return new Pose11(
+					new BonePose(0.0f, -0.56f + 0.08f * arch, 0.0f, 86.0f, 0.0f, 360.0f * smoothU * sideSign),
+					BonePose.rot(6.0f, 0.0f, 0.0f),
+					BonePose.rot(-52.0f, 0.0f, 0.0f),
+					BonePose.rot(-78.0f, 16.0f, 18.0f),
+					BonePose.flex(105.0f),
+					BonePose.rot(-78.0f, -16.0f, -18.0f),
+					BonePose.flex(105.0f),
+					BonePose.rot(-8.0f, 0.0f, 6.0f),
+					BonePose.flex(42.0f),
+					BonePose.rot(-8.0f, 0.0f, -6.0f),
+					BonePose.flex(42.0f)
+				);
+			}
+			float kneeFlex = lateral ? (98.0f * arch + 18.0f) : (115.0f * arch + 12.0f);
+			float rollX = lateral ? (16.0f * arch) : (360.0f * smoothU);
+			float rollZ = lateral ? (360.0f * smoothU * sideSign) : (18.0f * arch * sideSign);
+			return new Pose11(
+				new BonePose(0.0f, -0.28f * arch, 0.0f, rollX, 0.0f, rollZ),
+				BonePose.rot(28.0f * arch, 12.0f * arch * sideSign, 0.0f),
+				BonePose.rot(26.0f * arch, -10.0f * arch * sideSign, 0.0f),
+				BonePose.rot(-64.0f, 24.0f, 18.0f),
+				BonePose.flex(112.0f),
+				BonePose.rot(-68.0f, -28.0f, -16.0f),
+				BonePose.flex(114.0f),
+				BonePose.rot(-62.0f * arch, 0.0f, 6.0f),
+				BonePose.flex(kneeFlex),
+				BonePose.rot(-58.0f * arch, 0.0f, -6.0f),
+				BonePose.flex(kneeFlex)
+			);
+		}
+
+		// 3) Prone / Crawl + stand/crouch <-> prone transition choreography + narrow-niche knee tuck
+		float proneT = in.prone() ? Math.clamp(safe(in.proneTransition01()), 0.0f, 1.0f) : 0.0f;
+		if (in.prone() && proneT <= 0.001f) {
+			proneT = 1.0f;
+		}
+		if (proneT > 0.01f) {
+			float kneeTuck = Math.clamp(safe(in.kneeTuck01()), 0.0f, 1.0f);
+			float crawlAmp = in.crawling() ? 1.0f : Math.clamp(speed * 1.4f, 0.0f, 1.0f);
+			float crawlPhase = phase * 1.25f + t * (in.crawling() ? 4.8f : 0.0f);
+			float cSin = (float) Math.sin(crawlPhase) * crawlAmp;
+			float cCos = (float) Math.cos(crawlPhase) * crawlAmp;
+			float shuffle = (float) Math.sin(t * 7.0f) * Math.clamp(safe(in.proneTurnShuffle01()), 0.0f, 1.0f);
+
+			// Mid-transition kneeling/elbows drop (proneT in 0.05..0.90)
+			float kneelPeak = (float) Math.sin(proneT * Math.PI);
+			float pY = -0.58f * proneT - 0.06f * kneelPeak;
+			float pRX = 86.0f * proneT;
+			float pRZ = cSin * 4.5f;
+
+			// Arms held clear of ground block: bracing elbows or alternating army-crawl reach!
+			float rAU = in.holdingFirearm() ? (-126.0f + cSin * 14.0f) : (-118.0f - cSin * 26.0f);
+			float lAU = in.holdingFirearm() ? (-132.0f - cSin * 14.0f) : (-118.0f + cSin * 26.0f);
+			float rElb = in.holdingFirearm() ? (84.0f + cCos * 12.0f) : (78.0f + Math.max(0.0f, cCos) * 28.0f);
+			float lElb = in.holdingFirearm() ? (76.0f - cCos * 12.0f) : (78.0f + Math.max(0.0f, -cCos) * 28.0f);
+
+			// Opposite-phase crawl knees + narrow-niche knee fold (up to 112 deg) so feet NEVER poke through rear wall!
+			float baseKnee = 12.0f + kneelPeak * 76.0f + kneeTuck * 98.0f;
+			float rCrawlKnee = Math.max(0.0f, -cSin) * 52.0f + Math.max(0.0f, shuffle) * 24.0f;
+			float lCrawlKnee = Math.max(0.0f, cSin) * 52.0f + Math.max(0.0f, -shuffle) * 24.0f;
+			float rLegHip = -Math.max(0.0f, -cSin) * 22.0f - kneeTuck * 28.0f;
+			float lLegHip = -Math.max(0.0f, cSin) * 22.0f - kneeTuck * 28.0f;
+			float rLegSplay = 12.0f + Math.max(0.0f, -cSin) * 18.0f + kneeTuck * 14.0f;
+			float lLegSplay = -12.0f - Math.max(0.0f, cSin) * 18.0f - kneeTuck * 14.0f;
+
+			return new Pose11(
+				new BonePose(0.0f, pY, 0.0f, pRX, 0.0f, pRZ),
+				BonePose.rot(-8.0f * proneT + kneelPeak * 18.0f, cSin * 6.0f, cSin * 3.5f),
+				BonePose.rot(-66.0f * proneT + Math.clamp(headPitch, -28.0f, 38.0f), headYaw * 0.65f, -headYaw * 0.25f),
+				BonePose.rot(rAU, in.holdingFirearm() ? 14.0f : -6.0f, -14.0f - kneelPeak * 12.0f),
+				BonePose.flex(rElb + kneelPeak * 16.0f),
+				BonePose.rot(lAU, in.holdingFirearm() ? -26.0f : 6.0f, 14.0f + kneelPeak * 12.0f),
+				BonePose.flex(lElb + kneelPeak * 16.0f),
+				BonePose.rot(rLegHip, 0.0f, rLegSplay),
+				BonePose.flex(baseKnee + rCrawlKnee),
+				BonePose.rot(lLegHip, 0.0f, lLegSplay),
+				BonePose.flex(baseKnee + lCrawlKnee)
+			);
+		}
+
+		// 4) Upright locomotion (Walk / Sprint / TacSprint / Crouch / Airborne / Limp)
+		if (in.airborne()) {
+			pelY = 0.04f;
+			torRX = 8.0f;
+			rLegUX = -28.0f;
+			rKnee = 58.0f;
+			lLegUX = 14.0f;
+			lKnee = 36.0f;
+			rArmUX = -16.0f;
+			lArmUX = -12.0f;
+			rElbow = 34.0f;
+			lElbow = 32.0f;
+		} else if (speed > 0.04f) {
+			float sprintFactor = in.tacSprinting() ? 1.35f : (in.sprinting() ? 1.18f : 1.0f);
+			float strideAmt = Math.clamp(speed * sprintFactor, 0.0f, 1.45f);
+			float thighSwing = 38.0f * strideAmt;
+			rLegUX = -sinW * thighSwing;
+			lLegUX = sinW * thighSwing;
+			// Authentic knee cycle: high bend on rear recovery lift, softer cushion on front foot strike
+			rKnee = 8.0f + Math.max(0.0f, cosW) * 58.0f * Math.min(1.15f, strideAmt) + Math.max(0.0f, -sinW) * 16.0f;
+			lKnee = 8.0f + Math.max(0.0f, -cosW) * 58.0f * Math.min(1.15f, strideAmt) + Math.max(0.0f, sinW) * 16.0f;
+
+			pelY = -Math.abs(sinW) * 0.032f * Math.min(1.2f, strideAmt);
+			pelRZ = sinW * 3.4f * Math.min(1.2f, strideAmt);
+			torRY = -sinW * 6.5f * Math.min(1.2f, strideAmt);
+
+			if (in.tacSprinting()) {
+				torRX = 25.0f;
+			} else if (in.sprinting()) {
+				torRX = 21.5f;
+			} else {
+				torRX = 6.5f * Math.min(1.0f, speed);
+			}
+
+			if (!in.holdingFirearm()) {
+				rArmUX = sinW * 34.0f * strideAmt;
+				lArmUX = -sinW * 34.0f * strideAmt;
+				rElbow = 20.0f + Math.max(0.0f, -sinW) * 44.0f * Math.min(1.1f, strideAmt);
+				lElbow = 20.0f + Math.max(0.0f, sinW) * 44.0f * Math.min(1.1f, strideAmt);
+			}
+		}
+
+		// Crouch posture (~66 deg knee flexion & lowered center of mass)
+		if (in.crouching()) {
+			pelY -= 0.22f;
+			torRX = Math.max(torRX, 22.0f);
+			rLegUX -= 34.0f;
+			lLegUX -= 34.0f;
+			rKnee = Math.max(rKnee, 66.0f);
+			lKnee = Math.max(lKnee, 66.0f);
+		}
+
+		// Asymmetric Limp overlay (1=Left, 2=Right, 3=Both)
+		if (in.limpMode() > 0 && speed > 0.04f) {
+			float limpWave = Math.max(0.0f, sinW);
+			if (in.limpMode() == 1 || in.limpMode() == 3) {
+				pelY -= 0.055f * limpWave;
+				pelRZ -= 7.5f * limpWave;
+				lKnee = Math.max(lKnee, 36.0f);
+				lLegUX *= 0.62f;
+			}
+			if (in.limpMode() == 2 || in.limpMode() == 3) {
+				pelY -= 0.055f * Math.max(0.0f, -sinW);
+				pelRZ += 7.5f * Math.max(0.0f, -sinW);
+				rKnee = Math.max(rKnee, 36.0f);
+				rLegUX *= 0.62f;
+			}
+		}
+
+		// 5) Firearm upper-body grip, ADS shoulder cant, Sprint/TacSprint carry & discrete 3P actions!
+		if (in.holdingFirearm()) {
+			float kick = Math.clamp(safe(in.fireKick01()), 0.0f, 1.0f);
+			if (in.adsActive() && !in.sprinting() && !in.tacSprinting()) {
+				// ~22 deg bladed tactical stance, buttstock seated in right shoulder, left elbow bent under handguard
+				torRY += -22.0f;
+				headRY += 20.0f;
+				headRZ += 7.0f;
+				rArmUX = -82.0f + headPitch * 0.72f - kick * 6.5f;
+				rArmUY = 14.0f;
+				rArmUZ = -8.0f;
+				rElbow = 68.0f + kick * 8.0f;
+				lArmUX = -76.0f + headPitch * 0.72f - kick * 5.0f;
+				lArmUY = -36.0f;
+				lArmUZ = 12.0f;
+				lElbow = 54.0f;
+			} else if (in.tacSprinting()) {
+				// CoD MW high-ready muzzle up diagonally across chest
+				torRY += -10.0f;
+				rArmUX = -108.0f + sinW * 10.0f;
+				rArmUY = 24.0f;
+				rArmUZ = -6.0f;
+				rElbow = 82.0f;
+				lArmUX = -84.0f - sinW * 10.0f;
+				lArmUY = -32.0f;
+				lArmUZ = 14.0f;
+				lElbow = 96.0f;
+			} else if (in.sprinting()) {
+				// Low-ready athletic carry across chest
+				rArmUX = -48.0f + sinW * 12.0f;
+				rArmUY = 28.0f;
+				rArmUZ = -12.0f;
+				rElbow = 76.0f;
+				lArmUX = -54.0f - sinW * 10.0f;
+				lArmUY = -38.0f;
+				lArmUZ = 10.0f;
+				lElbow = 84.0f;
+			} else {
+				// Ready hipfire stance
+				torRY += -12.0f;
+				headRY += 10.0f;
+				rArmUX = -64.0f + headPitch * 0.55f - kick * 8.0f;
+				rArmUY = 16.0f;
+				rArmUZ = -6.0f;
+				rElbow = 62.0f + kick * 10.0f;
+				lArmUX = -60.0f + headPitch * 0.55f - kick * 6.0f;
+				lArmUY = -34.0f;
+				lArmUZ = 8.0f;
+				lElbow = 58.0f;
+			}
+			torRX -= kick * 4.5f;
+
+			// Discrete 3P synchronized actions (0x39 action_kind)
+			float ap = Math.clamp(safe(in.actionProgress01()), 0.0f, 1.0f);
+			float arch = (float) Math.sin(ap * Math.PI);
+			switch (in.actionKind()) {
+				case Sector0Messages.BODY_ACTION_HOLSTER -> {
+					rArmUX = -64.0f + 58.0f * ap;
+					rArmUZ = -18.0f * ap;
+					rElbow = 62.0f - 30.0f * ap;
+					lArmUX = -60.0f + 46.0f * ap;
+					lElbow = 58.0f - 28.0f * ap;
+				}
+				case Sector0Messages.BODY_ACTION_DRAW -> {
+					float inv = 1.0f - ap;
+					rArmUX += 52.0f * inv;
+					rElbow -= 24.0f * inv;
+					lArmUX += 44.0f * inv;
+				}
+				case Sector0Messages.BODY_ACTION_DRAW_FIRST -> {
+					if (ap < 0.45f) {
+						float u = 1.0f - (ap / 0.45f);
+						rArmUX += 56.0f * u;
+						lArmUX += 44.0f * u;
+					} else {
+						float rack = (float) Math.sin(((ap - 0.45f) / 0.55f) * Math.PI);
+						torRZ -= 8.0f * rack;
+						lArmUX = -84.0f;
+						lArmUY = -42.0f;
+						lElbow = 98.0f + 18.0f * rack;
+					}
+				}
+				case Sector0Messages.BODY_ACTION_RELOAD_TAC, Sector0Messages.BODY_ACTION_RELOAD_DRY -> {
+					boolean dry = in.actionKind() == Sector0Messages.BODY_ACTION_RELOAD_DRY;
+					torRZ -= 10.0f * arch;
+					rArmUX = -70.0f;
+					rElbow = 72.0f;
+					if (ap < 0.35f) {
+						// Left arm reaches to magwell & pulls mag
+						float u = ap / 0.35f;
+						lArmUX = -54.0f + 22.0f * u;
+						lArmUY = -36.0f + 16.0f * u;
+						lElbow = 82.0f + 28.0f * u;
+					} else if (ap < 0.72f) {
+						// Belt pouch -> lift fresh mag to magwell
+						float u = (ap - 0.35f) / 0.37f;
+						lArmUX = -28.0f - 36.0f * u;
+						lArmUY = -14.0f - 24.0f * u;
+						lElbow = 112.0f - 22.0f * u;
+					} else if (dry) {
+						// Charging handle rack / bolt-catch slap
+						float u = (float) Math.sin(((ap - 0.72f) / 0.28f) * Math.PI);
+						lArmUX = -86.0f;
+						lArmUY = -44.0f;
+						lElbow = 92.0f + 26.0f * u;
+					} else {
+						// Return smoothly to handguard
+						float u = (ap - 0.72f) / 0.28f;
+						lArmUX = -64.0f + 4.0f * u;
+						lElbow = 90.0f - 32.0f * u;
+					}
+				}
+				case Sector0Messages.BODY_ACTION_MAG_CHECK, Sector0Messages.BODY_ACTION_INSPECT -> {
+					torRZ -= 12.0f * arch;
+					rArmUX = -74.0f;
+					rArmUY = 24.0f * arch;
+					rElbow = 78.0f;
+					lArmUX = -68.0f;
+					lArmUY = -40.0f;
+					lElbow = 88.0f + 14.0f * arch;
+				}
+				case Sector0Messages.BODY_ACTION_MELEE_BASH -> {
+					// Anticipation windup -> explosive diagonal forward thrust -> recover
+					float wind = ap < 0.28f ? (ap / 0.28f) : 0.0f;
+					float thrust = (ap >= 0.28f && ap < 0.58f) ? (float) Math.sin(((ap - 0.28f) / 0.30f) * Math.PI) : 0.0f;
+					torRY += -24.0f * wind + 36.0f * thrust;
+					torRX += 12.0f * thrust;
+					rArmUX = -68.0f + 22.0f * wind - 26.0f * thrust;
+					rElbow = 78.0f + 28.0f * wind - 46.0f * thrust;
+					lArmUX = -66.0f + 18.0f * wind - 28.0f * thrust;
+					lElbow = 82.0f + 24.0f * wind - 48.0f * thrust;
+				}
+				case Sector0Messages.BODY_ACTION_FIRE_MODE, Sector0Messages.BODY_ACTION_TAC_TOGGLE -> {
+					lElbow += 16.0f * arch;
+					torRZ -= 4.0f * arch;
+				}
+				default -> {}
+			}
+		} else {
+			if (in.holdingItemRight()) {
+				rArmUX = Math.min(rArmUX, -26.0f);
+				rElbow = Math.max(rElbow, 32.0f);
+			}
+			if (in.holdingItemLeft()) {
+				lArmUX = Math.min(lArmUX, -26.0f);
+				lElbow = Math.max(lElbow, 32.0f);
+			}
+		}
+
+		return new Pose11(
+			new BonePose(safe(pelX), safe(pelY), safe(pelZ), safe(pelRX), safe(pelRY), safe(pelRZ)),
+			BonePose.rot(torRX, torRY, torRZ),
+			BonePose.rot(headRX, headRY, headRZ),
+			BonePose.rot(rArmUX, rArmUY, rArmUZ),
+			BonePose.flex(rElbow),
+			BonePose.rot(lArmUX, lArmUY, lArmUZ),
+			BonePose.flex(lElbow),
+			BonePose.rot(rLegUX, rLegUY, rLegUZ),
+			BonePose.flex(rKnee),
+			BonePose.rot(lLegUX, lLegUY, lLegUZ),
+			BonePose.flex(lKnee)
+		);
+	}
+
+	private static float safe(float v) {
+		return Float.isFinite(v) ? v : 0.0f;
+	}
+}

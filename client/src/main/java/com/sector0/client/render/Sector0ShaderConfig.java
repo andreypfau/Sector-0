@@ -91,6 +91,7 @@ public final class Sector0ShaderConfig {
 	private static volatile boolean bloomEnabled = true;
 	private static volatile boolean atmosphereEnabled = true;
 	private static volatile boolean scopePeripheralDofEnabled = true;
+	private static volatile boolean showFirstPersonBody = true;
 	private static volatile boolean loaded;
 
 	private Sector0ShaderConfig() {
@@ -113,6 +114,7 @@ public final class Sector0ShaderConfig {
 			bloomEnabled = Boolean.parseBoolean(props.getProperty("bloom", "true"));
 			atmosphereEnabled = Boolean.parseBoolean(props.getProperty("atmosphere", "true"));
 			scopePeripheralDofEnabled = Boolean.parseBoolean(props.getProperty("scopePeripheralDof", "true"));
+			showFirstPersonBody = Boolean.parseBoolean(props.getProperty("showFirstPersonBody", "true"));
 		} catch (IOException ignored) {
 			// Fall back safely to balanced MEDIUM defaults.
 		}
@@ -129,6 +131,7 @@ public final class Sector0ShaderConfig {
 		props.setProperty("bloom", Boolean.toString(bloomEnabled));
 		props.setProperty("atmosphere", Boolean.toString(atmosphereEnabled));
 		props.setProperty("scopePeripheralDof", Boolean.toString(scopePeripheralDofEnabled));
+		props.setProperty("showFirstPersonBody", Boolean.toString(showFirstPersonBody));
 		try {
 			Files.createDirectories(path.getParent());
 			try (OutputStream out = Files.newOutputStream(path)) {
@@ -205,6 +208,17 @@ public final class Sector0ShaderConfig {
 		save();
 	}
 
+	public static boolean showFirstPersonBody() {
+		ensureLoaded();
+		return showFirstPersonBody;
+	}
+
+	public static void setShowFirstPersonBody(boolean enabled) {
+		ensureLoaded();
+		showFirstPersonBody = enabled;
+		save();
+	}
+
 	public static String summaryLabel() {
 		return tier().label();
 	}
@@ -216,6 +230,7 @@ public final class Sector0ShaderConfig {
 		bloomEnabled = true;
 		atmosphereEnabled = true;
 		scopePeripheralDofEnabled = true;
+		showFirstPersonBody = true;
 		save();
 	}
 }
