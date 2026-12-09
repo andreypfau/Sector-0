@@ -1,6 +1,9 @@
 use sector0_medical::armor_hook::{
-    ArmorLoadout, ArmorSurfaceResult, ArmorZonePlate, BallisticHitInput, resolve_armored_hit,
-    resolve_armored_hit_detailed,
+    ALL_GEAR_ITEM_IDS, ArmorLoadout, ArmorMaterial, ArmorSurfaceResult, ArmorZonePlate,
+    BallisticHitInput, GEAR_ID_HELMET_6B47, GEAR_ID_HELMET_OPSCORE_FAST, GEAR_ID_PLATE_CERAMIC_4,
+    GEAR_ID_PLATE_STEEL_5, GEAR_ID_PLATE_UHMWPE_3, GEAR_ID_VEST_6B45, evaluate_armored_hit,
+    evaluate_armored_hit_with_angle, evaluate_environmental_armor_mitigation, lookup_gear_spec,
+    resolve_armored_hit, resolve_armored_hit_detailed,
 };
 use sector0_medical::{
     AnatomicalBatchHit, AnatomicalHit, BodyZone, DEFAULT_BLEEDOUT_S, DRESS_BANDAGE, DRESS_PLASTER,
@@ -295,6 +298,7 @@ fn armor_hook_stops_sub_pen_round_and_applies_blunt_without_bleed() {
             durability: 50.0,
             max_durability: 50.0,
             blunt_throughput: 0.15,
+            ..ArmorZonePlate::default()
         }),
         ..ArmorLoadout::default()
     };
@@ -318,7 +322,8 @@ fn armor_hook_stops_sub_pen_round_and_applies_blunt_without_bleed() {
     assert!((state.zone(BodyZone::Thorax).hp - 77.5).abs() < 0.05);
     assert!(!state.zone(BodyZone::Thorax).bleeding);
     assert_eq!(state.zone(BodyZone::Thorax).wound_count(), 0);
-    assert!((armor.front_plate.unwrap().durability - 38.0).abs() < 0.05);
+    // Material destructibility wear: 12.0 * 0.35 * 0.40 (Aramid) = 1.68 -> 48.32
+    assert!((armor.front_plate.unwrap().durability - 48.32).abs() < 0.05);
 
     // Verify all 6 dressing bitflags are distinct non-zero powers of two.
     let masks = [
@@ -536,6 +541,7 @@ fn ballistic_ammo_bleed_and_fracture_chances_differentiate_rounds_and_armor_surf
             durability: 60.0,
             max_durability: 60.0,
             blunt_throughput: 0.15,
+            ..ArmorZonePlate::default()
         }),
         ..ArmorLoadout::default()
     };
@@ -564,4 +570,155 @@ fn ballistic_ammo_bleed_and_fracture_chances_differentiate_rounds_and_armor_surf
     assert_eq!(eval_pen.surface, ArmorSurfaceResult::PenetratedArmor);
     assert!(!eval_pen.exit_armored);
     assert!(armored_state.zone(BodyZone::Thorax).bleeding);
+}
+
+#[test]
+fn block5_open_face_ears_ricochet_independent_plates_and_environmental_mitigation() {
+    assert_eq!(ALL_GEAR_ITEM_IDS.len(), 10);
+    for id in ALL_GEAR_ITEM_IDS {
+        assert!(lookup_gear_spec(id).is_some(), "missing gear spec for {id}");
+    }
+
+    // 1) Open face bypasses helmet (side=0, v<=0.68), while helmet dome (v=0.82) stops 5.45 PS (pen 31 < 32)
+    let mut helm_6b47 = ArmorLoadout {
+        helmet: ArmorZonePlate::from_gear_id(GEAR_ID_HELMET_6B47, None),
+        ..ArmorLoadout::default()
+    };
+    let face_hit = BallisticHitInput {
+        zone: BodyZone::Head,
+        surface_side: 0,
+        surface_u: 0.5,
+        surface_v: 0.42,
+        caliber_mm: 5.45,
+        pen_power: 31.0,
+        flesh_damage: 50.0,
+        armor_damage: 14.0,
+        bleed_chance: 0.5,
+        fracture_chance: 0.2,
+        cause: DamageCause::Ballistic,
+    };
+    assert_eq!(
+        evaluate_armored_hit(&mut helm_6b47, face_hit).surface,
+        ArmorSurfaceResult::Unarmored
+    );
+    let dome_hit = BallisticHitInput {
+        surface_v: 0.82,
+        ..face_hit
+    };
+    let dome_eval = evaluate_armored_hit(&mut helm_6b47, dome_hit);
+    assert_eq!(dome_eval.surface, ArmorSurfaceResult::StoppedByArmor);
+    assert_eq!(dome_eval.hit_material, Some(ArmorMaterial::Aramid));
+
+    // 2) 6B47 protects ears (side=2, v=0.40), whereas high-cut Ops-Core FAST exposes ears!
+    let ear_hit = BallisticHitInput {
+        surface_side: 2,
+        surface_v: 0.40,
+        ..face_hit
+    };
+    assert_eq!(
+        evaluate_armored_hit(&mut helm_6b47, ear_hit).surface,
+        ArmorSurfaceResult::StoppedByArmor
+    );
+    let mut helm_fast = ArmorLoadout {
+        helmet: ArmorZonePlate::from_gear_id(GEAR_ID_HELMET_OPSCORE_FAST, None),
+        ..ArmorLoadout::default()
+    };
+    assert_eq!(
+        evaluate_armored_hit(&mut helm_fast, ear_hit).surface,
+        ArmorSurfaceResult::Unarmored
+    );
+
+    // 3) Grazing helmet dome shot (12 deg <= 28 deg, rng=0.10) ricochets with 0 flesh damage and 15% dur wear!
+    let dur_before = helm_6b47.helmet.unwrap().durability;
+    let ric_eval = evaluate_armored_hit_with_angle(&mut helm_6b47, dome_hit, 12.0, 0.10);
+    assert_eq!(ric_eval.surface, ArmorSurfaceResult::RicochetedOffArmor);
+    assert_eq!(ric_eval.effective_damage, 0.0);
+    assert_eq!(ric_eval.bleed_chance, 0.0);
+    assert!(helm_6b47.helmet.unwrap().durability < dur_before);
+    assert!(dur_before - helm_6b47.helmet.unwrap().durability < 0.6);
+
+    // 4) Independent front vs back plates & class stop curves (Class 3=32, 4=44.5, 5=54)
+    let mut vest = ArmorLoadout {
+        soft_aramid: ArmorZonePlate::from_gear_id(GEAR_ID_VEST_6B45, None),
+        front_plate: ArmorZonePlate::from_gear_id(GEAR_ID_PLATE_STEEL_5, None),
+        back_plate: ArmorZonePlate::from_gear_id(GEAR_ID_PLATE_UHMWPE_3, None),
+        helmet: ArmorZonePlate::from_gear_id(GEAR_ID_HELMET_6B47, None),
+    };
+    let ap_545_bs = BallisticHitInput {
+        zone: BodyZone::Thorax,
+        surface_side: 0,
+        surface_u: 0.5,
+        surface_v: 0.5,
+        caliber_mm: 5.45,
+        pen_power: 51.0, // stopped by fresh Steel Class 5 (54.0), pierces UHMWPE Class 3 (32.0)!
+        flesh_damage: 42.0,
+        armor_damage: 26.0,
+        bleed_chance: 0.4,
+        fracture_chance: 0.2,
+        cause: DamageCause::Ballistic,
+    };
+    assert_eq!(
+        evaluate_armored_hit(&mut vest, ap_545_bs).surface,
+        ArmorSurfaceResult::StoppedByArmor
+    );
+    let back_hit = BallisticHitInput {
+        surface_side: 1,
+        ..ap_545_bs
+    };
+    assert_eq!(
+        evaluate_armored_hit(&mut vest, back_hit).surface,
+        ArmorSurfaceResult::PenetratedArmor
+    );
+
+    // Class 4 ceramic stops 5.56 M855A1 (pen 44 < 44.5) when fresh, pierced by 5.45 BP (45)
+    let mut cer_vest = ArmorLoadout {
+        front_plate: ArmorZonePlate::from_gear_id(GEAR_ID_PLATE_CERAMIC_4, None),
+        ..ArmorLoadout::default()
+    };
+    assert_eq!(
+        evaluate_armored_hit(&mut cer_vest, BallisticHitInput { pen_power: 44.0, ..ap_545_bs }).surface,
+        ArmorSurfaceResult::StoppedByArmor
+    );
+    assert_eq!(
+        evaluate_armored_hit(&mut cer_vest, BallisticHitInput { pen_power: 45.0, ..ap_545_bs }).surface,
+        ArmorSurfaceResult::PenetratedArmor
+    );
+
+    // 5) Environmental mitigation: Blast (0.72 torso / 0.78 head), Blunt (0.55 class 5), Fire (0.60 torso)
+    let (blast_torso, _) = evaluate_environmental_armor_mitigation(
+        &mut vest,
+        BodyZone::Thorax,
+        0,
+        0.5,
+        DamageCause::Blast,
+        100.0,
+    );
+    assert!((blast_torso - 72.0).abs() < 0.05);
+    let (blast_head, _) = evaluate_environmental_armor_mitigation(
+        &mut vest,
+        BodyZone::Head,
+        0,
+        0.85,
+        DamageCause::Blast,
+        100.0,
+    );
+    assert!((blast_head - 78.0).abs() < 0.05);
+    let (blunt_torso, _) = evaluate_environmental_armor_mitigation(
+        &mut vest,
+        BodyZone::Thorax,
+        0,
+        0.5,
+        DamageCause::BluntImpact,
+        20.0,
+    );
+    assert!((blunt_torso - 11.0).abs() < 0.05);
+    let (fire_torso, _) = evaluate_environmental_armor_mitigation(
+        &mut vest,
+        BodyZone::Stomach,
+        0,
+        0.5,
+        DamageCause::Fire,
+        10.0,
+    );
+    assert!((fire_torso - 6.0).abs() < 0.05);
 }

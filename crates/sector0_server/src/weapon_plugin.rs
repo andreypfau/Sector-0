@@ -1093,7 +1093,7 @@ fn broadcast_body_bullet_impact(
                 &msg,
             );
         }
-        ArmorSurfaceResult::StoppedByArmor => {
+        ArmorSurfaceResult::StoppedByArmor | ArmorSurfaceResult::RicochetedOffArmor => {
             let msg = ServerMessage::WeaponBulletImpact(WeaponBulletImpactMsg {
                 pos: hit_pos.to_array(),
                 normal: entry_normal,
@@ -6051,6 +6051,7 @@ mod tests {
             durability: 60.0,
             max_durability: 60.0,
             blunt_throughput: 0.15,
+            ..ArmorZonePlate::default()
         });
         let npc_armored = app.world_mut().spawn(armored_npc_comp).id();
         app.world_mut().spawn(ActiveSmallArmsBullet {

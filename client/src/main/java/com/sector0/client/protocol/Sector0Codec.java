@@ -56,7 +56,12 @@ import com.sector0.client.protocol.Sector0Messages.PeerMedicalVisualSync;
 import com.sector0.client.protocol.Sector0Messages.PeerRadioVisual;
 import com.sector0.client.protocol.Sector0Messages.PeerUavVisualEntry;
 import com.sector0.client.protocol.Sector0Messages.PeerUavVisualSync;
+import com.sector0.client.protocol.Sector0Messages.ArmorImpactEvent;
+import com.sector0.client.protocol.Sector0Messages.BackpackContentsSync;
+import com.sector0.client.protocol.Sector0Messages.BackpackSlotEntry;
+import com.sector0.client.protocol.Sector0Messages.GearActionRequest;
 import com.sector0.client.protocol.Sector0Messages.PlayerBodyAnimSync;
+import com.sector0.client.protocol.Sector0Messages.PlayerGearSync;
 import com.sector0.client.protocol.Sector0Messages.PlayerVocalEvent;
 import com.sector0.client.protocol.Sector0Messages.PlayerCombatFlinch;
 import com.sector0.client.protocol.Sector0Messages.PlayerStaminaSync;
@@ -430,6 +435,13 @@ public final class Sector0Codec {
 				w.writeI8(m.rollDirXQ());
 				w.writeI8(m.rollDirZQ());
 			}
+			case GearActionRequest m -> {
+				w.writeU8(0x37);
+				w.writeU8(validateTagMax("action_kind", m.actionKind(), Sector0Messages.MAX_GEAR_ACTION_KIND));
+				w.writeU8Checked("param_a", m.paramA());
+				w.writeU8Checked("param_b", m.paramB());
+				w.writeU8Checked("flags", m.flags());
+			}
 		}
 		return w.finish();
 	}
@@ -640,6 +652,12 @@ public final class Sector0Codec {
 				validateTagMax("event_kind", r.readU8(), Sector0Messages.MAX_MOVEMENT_EVENT_KIND),
 				r.readI8(),
 				r.readI8()
+			);
+			case 0x37 -> new GearActionRequest(
+				validateTagMax("action_kind", r.readU8(), Sector0Messages.MAX_GEAR_ACTION_KIND),
+				r.readU8(),
+				r.readU8(),
+				r.readU8()
 			);
 			default -> throw new Sector0ProtocolException("unknown message discriminant: " + disc);
 		};
@@ -1096,6 +1114,60 @@ public final class Sector0Codec {
 				w.writeF32("strength_01", m.strength01());
 				w.writeBool(m.cancelAds());
 			}
+			case PlayerGearSync m -> {
+				w.writeU8(0x3C);
+				w.writeU32(m.entityId());
+				w.writeStr("helmet_id", m.helmetId());
+				w.writeU8Checked("helmet_dur_q", m.helmetDurQ());
+				w.writeStr("vest_id", m.vestId());
+				w.writeU8Checked("vest_dur_q", m.vestDurQ());
+				w.writeStr("front_plate_id", m.frontPlateId());
+				w.writeU8Checked("front_plate_dur_q", m.frontPlateDurQ());
+				w.writeStr("back_plate_id", m.backPlateId());
+				w.writeU8Checked("back_plate_dur_q", m.backPlateDurQ());
+				w.writeStr("backpack_id", m.backpackId());
+				w.writeU8Checked("gear_flags", m.gearFlags());
+				int act = m.activeActionKind();
+				if (act != Sector0Messages.GEAR_ACTION_NONE && (act < 0 || act > Sector0Messages.MAX_GEAR_ACTION_KIND)) {
+					throw new Sector0ProtocolException("invalid active_action_kind: " + act);
+				}
+				w.writeU8(act);
+				w.writeU8Checked("active_action_progress_q", m.activeActionProgressQ());
+				w.writeU16Checked("total_gear_kg_q", m.totalGearKgQ());
+			}
+			case BackpackContentsSync m -> {
+				w.writeU8(0x3D);
+				w.writeStr("backpack_id", m.backpackId());
+				if (m.capacity() < 0 || m.capacity() > Sector0Messages.MAX_BACKPACK_SLOTS) {
+					throw new Sector0ProtocolException("invalid capacity: " + m.capacity());
+				}
+				if (m.slots().size() > Sector0Messages.MAX_BACKPACK_SLOTS) {
+					throw new Sector0ProtocolException("slots limit exceeded: " + m.slots().size());
+				}
+				w.writeU8(m.capacity());
+				w.writeBool(m.open());
+				w.writeU16Checked("total_weight_kg_q", m.totalWeightKgQ());
+				w.writeU8(m.slots().size());
+				for (BackpackSlotEntry s : m.slots()) {
+					if (s.slotIndex() < 0 || s.slotIndex() >= Sector0Messages.MAX_BACKPACK_SLOTS) {
+						throw new Sector0ProtocolException("invalid slot_index: " + s.slotIndex());
+					}
+					w.writeU8(s.slotIndex());
+					w.writeStr("item_id", s.itemId());
+					w.writeStr("display_name", s.displayName());
+					w.writeU16Checked("count", s.count());
+					w.writeU8Checked("durability_q", s.durabilityQ());
+				}
+			}
+			case ArmorImpactEvent m -> {
+				w.writeU8(0x3E);
+				w.writeU32(m.targetEntityId());
+				w.writeU8(validateTagMax("body_zone", m.bodyZone(), 6));
+				w.writeU8(validateTagMax("outcome", m.outcome(), Sector0Messages.MAX_ARMOR_IMPACT_OUTCOME));
+				w.writeU8(validateTagMax("material", m.material(), Sector0Messages.MAX_ARMOR_MATERIAL_TAG));
+				w.writeVec3d("pos", m.pos());
+				w.writeVec3f("normal", m.normal());
+			}
 		}
 		return w.finish();
 	}
@@ -1441,6 +1513,16 @@ public final class Sector0Codec {
 				r.readF32("strength_01"),
 				r.readBool("cancel_ads")
 			);
+			case 0x3C -> decodePlayerGearSync(r);
+			case 0x3D -> decodeBackpackContentsSync(r);
+			case 0x3E -> new ArmorImpactEvent(
+				r.readU32(),
+				validateTagMax("body_zone", r.readU8(), 6),
+				validateTagMax("outcome", r.readU8(), Sector0Messages.MAX_ARMOR_IMPACT_OUTCOME),
+				validateTagMax("material", r.readU8(), Sector0Messages.MAX_ARMOR_MATERIAL_TAG),
+				r.readVec3d("pos"),
+				r.readVec3f("normal")
+			);
 			default -> throw new Sector0ProtocolException("unknown message discriminant: " + disc);
 		};
 		r.finish();
@@ -1650,6 +1732,60 @@ public final class Sector0Codec {
 			w.writeBool(z.fractured());
 			w.writeBool(z.bleeding());
 		}
+	}
+
+	private static PlayerGearSync decodePlayerGearSync(Reader r) throws Sector0ProtocolException {
+		int entityId = r.readU32();
+		String helmetId = r.readStr("helmet_id");
+		int helmetDurQ = r.readU8();
+		String vestId = r.readStr("vest_id");
+		int vestDurQ = r.readU8();
+		String frontPlateId = r.readStr("front_plate_id");
+		int frontPlateDurQ = r.readU8();
+		String backPlateId = r.readStr("back_plate_id");
+		int backPlateDurQ = r.readU8();
+		String backpackId = r.readStr("backpack_id");
+		int gearFlags = r.readU8();
+		int act = r.readU8();
+		if (act != Sector0Messages.GEAR_ACTION_NONE && act > Sector0Messages.MAX_GEAR_ACTION_KIND) {
+			throw new Sector0ProtocolException("invalid active_action_kind: " + act);
+		}
+		int actProgQ = r.readU8();
+		int totalKgQ = r.readU16();
+		return new PlayerGearSync(
+			entityId, helmetId, helmetDurQ, vestId, vestDurQ,
+			frontPlateId, frontPlateDurQ, backPlateId, backPlateDurQ,
+			backpackId, gearFlags, act, actProgQ, totalKgQ
+		);
+	}
+
+	private static BackpackContentsSync decodeBackpackContentsSync(Reader r) throws Sector0ProtocolException {
+		String backpackId = r.readStr("backpack_id");
+		int capacity = r.readU8();
+		if (capacity > Sector0Messages.MAX_BACKPACK_SLOTS) {
+			throw new Sector0ProtocolException("capacity limit exceeded: " + capacity);
+		}
+		boolean open = r.readBool("open");
+		int totalWeightKgQ = r.readU16();
+		int count = r.readU8();
+		if (count > Sector0Messages.MAX_BACKPACK_SLOTS) {
+			throw new Sector0ProtocolException("slots limit exceeded: " + count);
+		}
+		List<BackpackSlotEntry> slots = new ArrayList<>(count);
+		for (int i = 0; i < count; i++) {
+			int slotIdx = r.readU8();
+			if (slotIdx >= Sector0Messages.MAX_BACKPACK_SLOTS) {
+				throw new Sector0ProtocolException("invalid slot_index: " + slotIdx);
+			}
+			slots.add(new BackpackSlotEntry(
+				slotIdx,
+				r.readStr("item_id"),
+				r.readStr("display_name"),
+				r.readU16(),
+				r.readU8()
+			));
+		}
+		return new BackpackContentsSync(backpackId, capacity, open, totalWeightKgQ, slots);
 	}
 
 	private static MedicalState decodeMedicalState(Reader r) throws Sector0ProtocolException {

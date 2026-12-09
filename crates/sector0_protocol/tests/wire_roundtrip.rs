@@ -3763,15 +3763,90 @@ fn roundtrips_all_firearms_and_stance_messages_0x30_to_0x37_with_golden_hex() {
 
 #[test]
 fn rejects_malformed_firearms_and_stance_frames_0x30_to_0x37() {
-    // Unknown discriminants beyond defined ranges (and reserved Block 5 slot 0x3C) remain rejected.
+    // Unknown discriminants beyond defined ranges remain rejected.
     assert_eq!(
-        decode_client(&[0x00, 0x02, 0x37]),
-        Err(ProtocolError::UnknownDiscriminant(0x37))
+        decode_client(&[0x00, 0x02, 0x38]),
+        Err(ProtocolError::UnknownDiscriminant(0x38))
     );
     assert_eq!(
-        decode_server(&[0x00, 0x02, 0x3C]),
-        Err(ProtocolError::UnknownDiscriminant(0x3C))
+        decode_server(&[0x00, 0x02, 0x3F]),
+        Err(ProtocolError::UnknownDiscriminant(0x3F))
     );
+
+    // Cross-language golden hex vectors for Block 5 packets 0x37 / 0x3C / 0x3D / 0x3E
+    let golden_gear_req = ClientMessage::GearActionRequest(GearActionRequestMsg {
+        action_kind: GEAR_ACTION_SWAP_FRONT_PLATE,
+        param_a: 12,
+        param_b: 0,
+        flags: 1,
+    });
+    let gear_req_bytes = encode_client(&golden_gear_req).unwrap();
+    assert_eq!(to_lower_hex(&gear_req_bytes), "000237040c0001");
+    assert_eq!(decode_client(&gear_req_bytes).unwrap(), golden_gear_req);
+    assert!(
+        encode_client(&ClientMessage::GearActionRequest(GearActionRequestMsg {
+            action_kind: MAX_GEAR_ACTION_KIND + 1,
+            param_a: 0,
+            param_b: 0,
+            flags: 0,
+        }))
+        .is_err()
+    );
+
+    let golden_gear_sync = ServerMessage::PlayerGearSync(PlayerGearSyncMsg {
+        entity_id: 7,
+        helmet_id: "helmet_6b47".to_owned(),
+        helmet_dur_q: 200,
+        vest_id: "vest_6b45".to_owned(),
+        vest_dur_q: 240,
+        front_plate_id: "plate_ceramic_4".to_owned(),
+        front_plate_dur_q: 180,
+        back_plate_id: String::new(),
+        back_plate_dur_q: 0,
+        backpack_id: "backpack_assault_small".to_owned(),
+        gear_flags: GEAR_FLAG_NVG_ACTIVE,
+        active_action_kind: GEAR_ACTION_NONE,
+        active_action_progress_q: 0,
+        total_gear_kg_q: 1450,
+    });
+    let gear_sync_bytes = encode_server(&golden_gear_sync).unwrap();
+    assert_eq!(gear_sync_bytes[2], 0x3C);
+    assert_eq!(decode_server(&gear_sync_bytes).unwrap(), golden_gear_sync);
+
+    let golden_bp = ServerMessage::BackpackContentsSync(BackpackContentsSyncMsg {
+        backpack_id: "backpack_assault_small".to_owned(),
+        capacity: 12,
+        open: true,
+        total_weight_kg_q: 420,
+        slots: vec![BackpackSlotEntry {
+            slot_index: 0,
+            item_id: "plate_steel_5".to_owned(),
+            display_name: "BR5".to_owned(),
+            count: 1,
+            durability_q: 255,
+        }],
+    });
+    let bp_bytes = encode_server(&golden_bp).unwrap();
+    assert_eq!(bp_bytes[2], 0x3D);
+    assert_eq!(decode_server(&bp_bytes).unwrap(), golden_bp);
+
+    let golden_armor_imp = ServerMessage::ArmorImpactEvent(ArmorImpactEventMsg {
+        target_entity_id: 42,
+        body_zone: 0,
+        outcome: ARMOR_IMPACT_RICOCHETED,
+        material: 0,
+        pos: [1.0, 65.5, -2.0],
+        normal: [0.0, 1.0, 0.0],
+    });
+    let armor_imp_bytes = encode_server(&golden_armor_imp).unwrap();
+    assert_eq!(
+        to_lower_hex(&armor_imp_bytes),
+        "00023e0000002a0002003ff00000000000004050600000000000c000000000000000000000003f80000000000000"
+    );
+    assert_eq!(decode_server(&armor_imp_bytes).unwrap(), golden_armor_imp);
+    for trunc in 0..armor_imp_bytes.len() {
+        assert!(decode_server(&armor_imp_bytes[..trunc]).is_err());
+    }
 
     // Cross-language golden hex vector for Block 4 packet 0x3A PlayerVocalEventMsg
     let golden_vocal = ServerMessage::PlayerVocalEvent(PlayerVocalEventMsg {

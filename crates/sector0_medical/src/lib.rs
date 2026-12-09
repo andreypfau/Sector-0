@@ -10,8 +10,14 @@ pub mod treatment;
 pub mod zones;
 
 pub use armor_hook::{
-    ArmorLoadout, ArmorSurfaceResult, ArmorZonePlate, BallisticHitInput, EvaluatedArmorHit,
-    evaluate_armored_hit, opposite_surface_side, resolve_armored_hit, resolve_armored_hit_detailed,
+    ALL_GEAR_ITEM_IDS, ArmorLoadout, ArmorMaterial, ArmorSurfaceResult, ArmorZonePlate,
+    BallisticHitInput, EvaluatedArmorHit, GEAR_ID_BACKPACK_ASSAULT_SMALL,
+    GEAR_ID_BACKPACK_RAID_LARGE, GEAR_ID_BACKPACK_TACTICAL_MED, GEAR_ID_HELMET_6B47,
+    GEAR_ID_HELMET_OPSCORE_FAST, GEAR_ID_PLATE_CERAMIC_4, GEAR_ID_PLATE_STEEL_5,
+    GEAR_ID_PLATE_UHMWPE_3, GEAR_ID_VEST_6B45, GEAR_ID_VEST_JPC_AVS, GEAR_SPECS, GearItemKind,
+    GearItemSpec, evaluate_armored_hit, evaluate_armored_hit_with_angle,
+    evaluate_environmental_armor_mitigation, is_gear_item_id, lookup_gear_spec,
+    opposite_surface_side, resolve_armored_hit, resolve_armored_hit_detailed,
 };
 pub use damage::{
     AnatomicalBatchHit, AnatomicalHit, BallisticWoundParams, DEFAULT_BLEEDOUT_S,

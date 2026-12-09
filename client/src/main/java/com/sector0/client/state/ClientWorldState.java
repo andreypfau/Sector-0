@@ -35,7 +35,10 @@ import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.PeerMedicalVisualSync;
 import com.sector0.client.protocol.Sector0Messages.PeerUavVisualEntry;
 import com.sector0.client.protocol.Sector0Messages.PeerUavVisualSync;
+import com.sector0.client.protocol.Sector0Messages.ArmorImpactEvent;
+import com.sector0.client.protocol.Sector0Messages.BackpackContentsSync;
 import com.sector0.client.protocol.Sector0Messages.PlayerBodyAnimSync;
+import com.sector0.client.protocol.Sector0Messages.PlayerGearSync;
 import com.sector0.client.protocol.Sector0Messages.PlayerVocalEvent;
 import com.sector0.client.protocol.Sector0Messages.PlayerCombatFlinch;
 import com.sector0.client.protocol.Sector0Messages.PlayerStaminaSync;
@@ -1438,6 +1441,9 @@ public final class ClientWorldState {
 	private PlayerStaminaSync latestStaminaSync;
 	private final ArrayDeque<PlayerCombatFlinch> pendingCombatFlinches = new ArrayDeque<>();
 	private final ArrayDeque<PlayerVocalEvent> pendingVocalEvents = new ArrayDeque<>();
+	private final Map<Integer, PlayerGearSync> playerGearByEntity = new HashMap<>();
+	private BackpackContentsSync latestBackpackContents;
+	private final ArrayDeque<ArmorImpactEvent> pendingArmorImpacts = new ArrayDeque<>();
 	private MedicalInspectSnapshot latestInspectSnapshot;
 	private long latestInspectSnapshotReceivedAtNs;
 	private final ArrayDeque<MedicalSessionAck> pendingSessionAcks = new ArrayDeque<>();
@@ -1816,6 +1822,9 @@ public final class ClientWorldState {
 			case PlayerBodyAnimSync m -> playerBodyAnims.put(m.entityId(), m);
 			case PlayerVocalEvent m -> pushBounded(pendingVocalEvents, m, MAX_PENDING_EVENTS);
 			case PlayerCombatFlinch m -> pushBounded(pendingCombatFlinches, m, MAX_PENDING_EVENTS);
+			case PlayerGearSync m -> playerGearByEntity.put(m.entityId(), m);
+			case BackpackContentsSync m -> latestBackpackContents = m;
+			case ArmorImpactEvent m -> pushBounded(pendingArmorImpacts, m, MAX_PENDING_EVENTS);
 		}
 		for (Consumer<ServerMessage> listener : applyListeners) {
 			listener.accept(msg);
@@ -2021,6 +2030,9 @@ public final class ClientWorldState {
 		latestStaminaSync = null;
 		pendingCombatFlinches.clear();
 		pendingVocalEvents.clear();
+		playerGearByEntity.clear();
+		latestBackpackContents = null;
+		pendingArmorImpacts.clear();
 		latestInspectSnapshot = null;
 		latestInspectSnapshotReceivedAtNs = 0L;
 		pendingSessionAcks.clear();
@@ -2140,6 +2152,24 @@ public final class ClientWorldState {
 
 	public List<PlayerVocalEvent> drainPendingVocalEvents() {
 		return drainQueue(pendingVocalEvents);
+	}
+
+	public Optional<PlayerGearSync> playerGear(int entityId) {
+		return Optional.ofNullable(playerGearByEntity.get(entityId));
+	}
+
+	public Optional<PlayerGearSync> localPlayerGear() {
+		return localPlayerEntityId != Integer.MIN_VALUE
+			? Optional.ofNullable(playerGearByEntity.get(localPlayerEntityId))
+			: Optional.empty();
+	}
+
+	public Optional<BackpackContentsSync> localBackpackContents() {
+		return Optional.ofNullable(latestBackpackContents);
+	}
+
+	public List<ArmorImpactEvent> drainPendingArmorImpacts() {
+		return drainQueue(pendingArmorImpacts);
 	}
 
 	public Optional<MedicalInspectSnapshot> latestInspectSnapshot() {

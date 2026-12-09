@@ -391,7 +391,7 @@ public final class Sector0Messages {
 		RadioDeviceControl, RadioPttState, EwJammerConfig, EwJammerMountAction, RadioUdpAuthRequest,
 		MedicalSessionRequest, MedicalActionCommit, ProvisionConsumeAction, MedicalInspectQuery, MedicalRespawnRequest,
 		WeaponFireRequest, WeaponActionRequest, WeaponAttachSwapRequest, MagPackAction, PlayerStanceRequest, WeaponObstructionSync,
-		PlayerMovementEvent {
+		PlayerMovementEvent, GearActionRequest {
 	}
 
 	public record VehicleInput(
@@ -812,6 +812,44 @@ public final class Sector0Messages {
 	public static final int MOVEMENT_EVENT_DRAW_START = 6;
 	public static final int MAX_MOVEMENT_EVENT_KIND = MOVEMENT_EVENT_DRAW_START;
 
+	public static final int GEAR_ACTION_EQUIP_HELMET = 0;
+	public static final int GEAR_ACTION_UNEQUIP_HELMET = 1;
+	public static final int GEAR_ACTION_EQUIP_VEST = 2;
+	public static final int GEAR_ACTION_UNEQUIP_VEST = 3;
+	public static final int GEAR_ACTION_SWAP_FRONT_PLATE = 4;
+	public static final int GEAR_ACTION_SWAP_BACK_PLATE = 5;
+	public static final int GEAR_ACTION_REMOVE_FRONT_PLATE = 6;
+	public static final int GEAR_ACTION_REMOVE_BACK_PLATE = 7;
+	public static final int GEAR_ACTION_OPEN_BACKPACK = 8;
+	public static final int GEAR_ACTION_CLOSE_BACKPACK = 9;
+	public static final int GEAR_ACTION_EQUIP_BACKPACK = 10;
+	public static final int GEAR_ACTION_UNEQUIP_BACKPACK = 11;
+	public static final int GEAR_ACTION_BACKPACK_MOVE = 12;
+	public static final int GEAR_ACTION_TOGGLE_NVG = 13;
+	public static final int GEAR_ACTION_CANCEL = 14;
+	public static final int MAX_GEAR_ACTION_KIND = GEAR_ACTION_CANCEL;
+	public static final int GEAR_ACTION_NONE = 255;
+
+	public static final int GEAR_FLAG_NVG_ACTIVE = 1 << 0;
+	public static final int GEAR_FLAG_BACKPACK_OPEN = 1 << 1;
+	public static final int GEAR_FLAG_FRONT_FLAP_OPEN = 1 << 2;
+	public static final int GEAR_FLAG_BACK_FLAP_OPEN = 1 << 3;
+
+	public static final int ARMOR_IMPACT_STOPPED = 0;
+	public static final int ARMOR_IMPACT_PENETRATED = 1;
+	public static final int ARMOR_IMPACT_RICOCHETED = 2;
+	public static final int MAX_ARMOR_IMPACT_OUTCOME = ARMOR_IMPACT_RICOCHETED;
+	public static final int MAX_ARMOR_MATERIAL_TAG = 3;
+	public static final int MAX_BACKPACK_SLOTS = 30;
+
+	public record GearActionRequest(
+		int actionKind,
+		int paramA,
+		int paramB,
+		int flags
+	) implements ClientMessage {
+	}
+
 	public record PlayerMovementEvent(
 		int movementFlags,
 		int eventKind,
@@ -834,7 +872,8 @@ public final class Sector0Messages {
 		MedicalDetailedState, MedicalInspectSnapshot, MedicalSessionAck, PeerMedicalVisualSync, CorpsePostMortemUpdate,
 		WeaponStateSync, WeaponShotBroadcast, WeaponBulletImpact, WeaponBulletBounce,
 		MagPackSessionSync, PlayerStanceSync, PlayerWeaponVisualSync, WeaponHitFeedback,
-		PlayerStaminaSync, PlayerBodyAnimSync, PlayerVocalEvent, PlayerCombatFlinch {
+		PlayerStaminaSync, PlayerBodyAnimSync, PlayerVocalEvent, PlayerCombatFlinch,
+		PlayerGearSync, BackpackContentsSync, ArmorImpactEvent {
 	}
 
 	public record VehicleSpawn(
@@ -3543,6 +3582,108 @@ public final class Sector0Messages {
 			h = 31 * h + Arrays.hashCode(dir);
 			h = 31 * h + Float.hashCode(strength01);
 			h = 31 * h + Boolean.hashCode(cancelAds);
+			return h;
+		}
+	}
+
+	public record PlayerGearSync(
+		int entityId,
+		String helmetId,
+		int helmetDurQ,
+		String vestId,
+		int vestDurQ,
+		String frontPlateId,
+		int frontPlateDurQ,
+		String backPlateId,
+		int backPlateDurQ,
+		String backpackId,
+		int gearFlags,
+		int activeActionKind,
+		int activeActionProgressQ,
+		int totalGearKgQ
+	) implements ServerMessage {
+		public PlayerGearSync {
+			helmetId = helmetId == null ? "" : helmetId;
+			vestId = vestId == null ? "" : vestId;
+			frontPlateId = frontPlateId == null ? "" : frontPlateId;
+			backPlateId = backPlateId == null ? "" : backPlateId;
+			backpackId = backpackId == null ? "" : backpackId;
+		}
+	}
+
+	public record BackpackSlotEntry(
+		int slotIndex,
+		String itemId,
+		String displayName,
+		int count,
+		int durabilityQ
+	) {
+		public BackpackSlotEntry {
+			itemId = itemId == null ? "" : itemId;
+			displayName = displayName == null ? "" : displayName;
+		}
+	}
+
+	public record BackpackContentsSync(
+		String backpackId,
+		int capacity,
+		boolean open,
+		int totalWeightKgQ,
+		List<BackpackSlotEntry> slots
+	) implements ServerMessage {
+		public BackpackContentsSync {
+			backpackId = backpackId == null ? "" : backpackId;
+			slots = slots == null ? List.of() : List.copyOf(slots);
+		}
+	}
+
+	public record ArmorImpactEvent(
+		int targetEntityId,
+		int bodyZone,
+		int outcome,
+		int material,
+		double[] pos,
+		float[] normal
+	) implements ServerMessage {
+		public ArmorImpactEvent {
+			pos = copyVec3(pos, "pos");
+			normal = copyVec3(normal, "normal");
+		}
+
+		@Override
+		public double[] pos() {
+			return pos.clone();
+		}
+
+		@Override
+		public float[] normal() {
+			return normal.clone();
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			if (this == o) {
+				return true;
+			}
+			if (!(o instanceof ArmorImpactEvent other)) {
+				return false;
+			}
+			return targetEntityId == other.targetEntityId
+				&& bodyZone == other.bodyZone
+				&& outcome == other.outcome
+				&& material == other.material
+				&& Arrays.equals(pos, other.pos)
+				&& Arrays.equals(normal, other.normal);
+		}
+
+		@Override
+		public int hashCode() {
+			int h = Integer.hashCode(targetEntityId);
+			h = 31 * h + Integer.hashCode(bodyZone);
+			h = 31 * h + Integer.hashCode(outcome);
+			h = 31 * h + Integer.hashCode(material);
+			h = 31 * h + Arrays.hashCode(pos);
+			h = 31 * h + Arrays.hashCode(normal);
 			return h;
 		}
 	}

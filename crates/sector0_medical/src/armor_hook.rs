@@ -4,7 +4,247 @@ use crate::damage::{
 };
 use crate::zones::{BodyZone, PlayerMedicalState};
 
-/// Future body-armor plate or helmet zone specification (GOST / NIJ class `1..6`).
+/// Canonical Block 5 wearable/insertable tactical gear item IDs.
+pub const GEAR_ID_HELMET_6B47: &str = "helmet_6b47";
+pub const GEAR_ID_HELMET_OPSCORE_FAST: &str = "helmet_opscore_fast";
+pub const GEAR_ID_VEST_6B45: &str = "vest_6b45";
+pub const GEAR_ID_VEST_JPC_AVS: &str = "vest_jpc_avs";
+pub const GEAR_ID_PLATE_UHMWPE_3: &str = "plate_uhmwpe_3";
+pub const GEAR_ID_PLATE_CERAMIC_4: &str = "plate_ceramic_4";
+pub const GEAR_ID_PLATE_STEEL_5: &str = "plate_steel_5";
+pub const GEAR_ID_BACKPACK_ASSAULT_SMALL: &str = "backpack_assault_small";
+pub const GEAR_ID_BACKPACK_TACTICAL_MED: &str = "backpack_tactical_med";
+pub const GEAR_ID_BACKPACK_RAID_LARGE: &str = "backpack_raid_large";
+
+pub const ALL_GEAR_ITEM_IDS: &[&str] = &[
+    GEAR_ID_HELMET_6B47,
+    GEAR_ID_HELMET_OPSCORE_FAST,
+    GEAR_ID_VEST_6B45,
+    GEAR_ID_VEST_JPC_AVS,
+    GEAR_ID_PLATE_UHMWPE_3,
+    GEAR_ID_PLATE_CERAMIC_4,
+    GEAR_ID_PLATE_STEEL_5,
+    GEAR_ID_BACKPACK_ASSAULT_SMALL,
+    GEAR_ID_BACKPACK_TACTICAL_MED,
+    GEAR_ID_BACKPACK_RAID_LARGE,
+];
+
+/// Armor material class governing durability wear rate, audio/VFX signature, and ricochet feel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ArmorMaterial {
+    #[default]
+    Aramid = 0,
+    Uhmwpe = 1,
+    Ceramic = 2,
+    Steel = 3,
+}
+
+impl ArmorMaterial {
+    /// Material destructibility scalar per Block 5 Spec §7.2 (`eff_armor_dmg = armor_dmg * 0.35 * d`).
+    #[inline]
+    pub const fn destructibility(self) -> f32 {
+        match self {
+            Self::Steel => 0.28,
+            Self::Aramid => 0.40,
+            Self::Uhmwpe => 0.45,
+            Self::Ceramic => 0.55,
+        }
+    }
+
+    #[inline]
+    pub const fn wire_tag(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn from_wire(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Aramid),
+            1 => Some(Self::Uhmwpe),
+            2 => Some(Self::Ceramic),
+            3 => Some(Self::Steel),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GearItemKind {
+    Helmet,
+    Vest,
+    Plate,
+    Backpack,
+}
+
+/// Authoritative pure-Rust tactical gear item metadata shared across server & tests.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GearItemSpec {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub kind: GearItemKind,
+    pub mass_kg: f32,
+    pub max_durability: f32,
+    pub armor_class: u8,
+    pub material: ArmorMaterial,
+    pub covers_ears: bool,
+    pub nvg_mount: bool,
+    pub ear_muffle_gain_hf: f32,
+    pub backpack_slots: u8,
+    pub default_plate_id: &'static str,
+}
+
+pub const GEAR_SPECS: &[GearItemSpec] = &[
+    GearItemSpec {
+        id: GEAR_ID_HELMET_6B47,
+        display_name: "Шлем 6Б47 «Ратник»",
+        kind: GearItemKind::Helmet,
+        mass_kg: 1.25,
+        max_durability: 45.0,
+        armor_class: 3,
+        material: ArmorMaterial::Aramid,
+        covers_ears: true,
+        nvg_mount: true,
+        ear_muffle_gain_hf: 0.62,
+        backpack_slots: 0,
+        default_plate_id: "",
+    },
+    GearItemSpec {
+        id: GEAR_ID_HELMET_OPSCORE_FAST,
+        display_name: "Шлем Ops-Core FAST MT",
+        kind: GearItemKind::Helmet,
+        mass_kg: 1.05,
+        max_durability: 40.0,
+        armor_class: 3,
+        material: ArmorMaterial::Uhmwpe,
+        covers_ears: false,
+        nvg_mount: true,
+        ear_muffle_gain_hf: 0.92,
+        backpack_slots: 0,
+        default_plate_id: "",
+    },
+    GearItemSpec {
+        id: GEAR_ID_VEST_6B45,
+        display_name: "Бронежилет 6Б45",
+        kind: GearItemKind::Vest,
+        mass_kg: 3.60,
+        max_durability: 55.0,
+        armor_class: 2,
+        material: ArmorMaterial::Aramid,
+        covers_ears: false,
+        nvg_mount: false,
+        ear_muffle_gain_hf: 1.0,
+        backpack_slots: 0,
+        default_plate_id: GEAR_ID_PLATE_CERAMIC_4,
+    },
+    GearItemSpec {
+        id: GEAR_ID_VEST_JPC_AVS,
+        display_name: "Плитник JPC / AVS",
+        kind: GearItemKind::Vest,
+        mass_kg: 1.45,
+        max_durability: 40.0,
+        armor_class: 2,
+        material: ArmorMaterial::Aramid,
+        covers_ears: false,
+        nvg_mount: false,
+        ear_muffle_gain_hf: 1.0,
+        backpack_slots: 0,
+        default_plate_id: GEAR_ID_PLATE_UHMWPE_3,
+    },
+    GearItemSpec {
+        id: GEAR_ID_PLATE_UHMWPE_3,
+        display_name: "Бронеплита СВМПЭ (3 кл.)",
+        kind: GearItemKind::Plate,
+        mass_kg: 1.35,
+        max_durability: 50.0,
+        armor_class: 3,
+        material: ArmorMaterial::Uhmwpe,
+        covers_ears: false,
+        nvg_mount: false,
+        ear_muffle_gain_hf: 1.0,
+        backpack_slots: 0,
+        default_plate_id: "",
+    },
+    GearItemSpec {
+        id: GEAR_ID_PLATE_CERAMIC_4,
+        display_name: "Бронеплита Керамика (4 кл.)",
+        kind: GearItemKind::Plate,
+        mass_kg: 2.65,
+        max_durability: 60.0,
+        armor_class: 4,
+        material: ArmorMaterial::Ceramic,
+        covers_ears: false,
+        nvg_mount: false,
+        ear_muffle_gain_hf: 1.0,
+        backpack_slots: 0,
+        default_plate_id: "",
+    },
+    GearItemSpec {
+        id: GEAR_ID_PLATE_STEEL_5,
+        display_name: "Бронеплита Сталь БР5 (5 кл.)",
+        kind: GearItemKind::Plate,
+        mass_kg: 3.85,
+        max_durability: 80.0,
+        armor_class: 5,
+        material: ArmorMaterial::Steel,
+        covers_ears: false,
+        nvg_mount: false,
+        ear_muffle_gain_hf: 1.0,
+        backpack_slots: 0,
+        default_plate_id: "",
+    },
+    GearItemSpec {
+        id: GEAR_ID_BACKPACK_ASSAULT_SMALL,
+        display_name: "Штурмовой рюкзак (12 яч.)",
+        kind: GearItemKind::Backpack,
+        mass_kg: 0.95,
+        max_durability: 100.0,
+        armor_class: 0,
+        material: ArmorMaterial::Aramid,
+        covers_ears: false,
+        nvg_mount: false,
+        ear_muffle_gain_hf: 1.0,
+        backpack_slots: 12,
+        default_plate_id: "",
+    },
+    GearItemSpec {
+        id: GEAR_ID_BACKPACK_TACTICAL_MED,
+        display_name: "Тактический рюкзак (21 яч.)",
+        kind: GearItemKind::Backpack,
+        mass_kg: 1.65,
+        max_durability: 100.0,
+        armor_class: 0,
+        material: ArmorMaterial::Aramid,
+        covers_ears: false,
+        nvg_mount: false,
+        ear_muffle_gain_hf: 1.0,
+        backpack_slots: 21,
+        default_plate_id: "",
+    },
+    GearItemSpec {
+        id: GEAR_ID_BACKPACK_RAID_LARGE,
+        display_name: "Рейдовый рюкзак 6Ш118 (30 яч.)",
+        kind: GearItemKind::Backpack,
+        mass_kg: 2.60,
+        max_durability: 100.0,
+        armor_class: 0,
+        material: ArmorMaterial::Aramid,
+        covers_ears: false,
+        nvg_mount: false,
+        ear_muffle_gain_hf: 1.0,
+        backpack_slots: 30,
+        default_plate_id: "",
+    },
+];
+
+pub fn lookup_gear_spec(id: &str) -> Option<&'static GearItemSpec> {
+    GEAR_SPECS.iter().find(|s| s.id == id)
+}
+
+pub fn is_gear_item_id(id: &str) -> bool {
+    lookup_gear_spec(id).is_some()
+}
+
+/// Body-armor plate, soft aramid carrier, or helmet zone specification (GOST / NIJ class `1..6`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ArmorZonePlate {
     /// Bitmask indexed by `1 << BodyZone::wire_index()`.
@@ -14,23 +254,150 @@ pub struct ArmorZonePlate {
     pub max_durability: f32,
     /// Fraction of stopped flesh damage transmitted as blunt trauma (`0.08..0.28`).
     pub blunt_throughput: f32,
+    pub material: ArmorMaterial,
+    /// For helmets: `true` for 6B47 full-ear shell, `false` for Ops-Core FAST high-cut.
+    pub covers_ears: bool,
+    /// Max grazing angle from surface tangent (degrees) capable of deflecting rounds (`0` = no ricochet).
+    pub ricochet_max_angle_deg: f32,
+    /// Peak grazing ricochet probability at shallow angle (`0.0..0.85`).
+    pub ricochet_base_chance: f32,
+}
+
+impl Default for ArmorZonePlate {
+    fn default() -> Self {
+        Self {
+            zone_mask: 0,
+            armor_class: 0,
+            durability: 0.0,
+            max_durability: 0.0,
+            blunt_throughput: 0.16,
+            material: ArmorMaterial::Aramid,
+            covers_ears: false,
+            ricochet_max_angle_deg: 0.0,
+            ricochet_base_chance: 0.0,
+        }
+    }
 }
 
 impl ArmorZonePlate {
+    #[inline]
+    pub const fn zone_bit(zone: BodyZone) -> u8 {
+        1u8 << zone.wire_index()
+    }
+
+    pub fn from_gear_id(id: &str, durability_override: Option<f32>) -> Option<Self> {
+        let spec = lookup_gear_spec(id)?;
+        let dur = durability_override
+            .unwrap_or(spec.max_durability)
+            .clamp(0.0, spec.max_durability);
+        match id {
+            GEAR_ID_HELMET_6B47 => Some(Self {
+                zone_mask: Self::zone_bit(BodyZone::Head),
+                armor_class: spec.armor_class,
+                durability: dur,
+                max_durability: spec.max_durability,
+                blunt_throughput: 0.20,
+                material: spec.material,
+                covers_ears: true,
+                ricochet_max_angle_deg: 28.0,
+                ricochet_base_chance: 0.65,
+            }),
+            GEAR_ID_HELMET_OPSCORE_FAST => Some(Self {
+                zone_mask: Self::zone_bit(BodyZone::Head),
+                armor_class: spec.armor_class,
+                durability: dur,
+                max_durability: spec.max_durability,
+                blunt_throughput: 0.22,
+                material: spec.material,
+                covers_ears: false,
+                ricochet_max_angle_deg: 26.0,
+                ricochet_base_chance: 0.60,
+            }),
+            GEAR_ID_VEST_6B45 => Some(Self {
+                zone_mask: Self::zone_bit(BodyZone::Thorax) | Self::zone_bit(BodyZone::Stomach),
+                armor_class: spec.armor_class,
+                durability: dur,
+                max_durability: spec.max_durability,
+                blunt_throughput: 0.22,
+                material: spec.material,
+                covers_ears: false,
+                ricochet_max_angle_deg: 0.0,
+                ricochet_base_chance: 0.0,
+            }),
+            GEAR_ID_VEST_JPC_AVS => Some(Self {
+                zone_mask: Self::zone_bit(BodyZone::Thorax),
+                armor_class: spec.armor_class,
+                durability: dur,
+                max_durability: spec.max_durability,
+                blunt_throughput: 0.24,
+                material: spec.material,
+                covers_ears: false,
+                ricochet_max_angle_deg: 0.0,
+                ricochet_base_chance: 0.0,
+            }),
+            GEAR_ID_PLATE_UHMWPE_3 => Some(Self {
+                zone_mask: Self::zone_bit(BodyZone::Thorax),
+                armor_class: spec.armor_class,
+                durability: dur,
+                max_durability: spec.max_durability,
+                blunt_throughput: 0.18,
+                material: spec.material,
+                covers_ears: false,
+                ricochet_max_angle_deg: 0.0,
+                ricochet_base_chance: 0.0,
+            }),
+            GEAR_ID_PLATE_CERAMIC_4 => Some(Self {
+                zone_mask: Self::zone_bit(BodyZone::Thorax),
+                armor_class: spec.armor_class,
+                durability: dur,
+                max_durability: spec.max_durability,
+                blunt_throughput: 0.14,
+                material: spec.material,
+                covers_ears: false,
+                ricochet_max_angle_deg: 0.0,
+                ricochet_base_chance: 0.0,
+            }),
+            GEAR_ID_PLATE_STEEL_5 => Some(Self {
+                zone_mask: Self::zone_bit(BodyZone::Thorax),
+                armor_class: spec.armor_class,
+                durability: dur,
+                max_durability: spec.max_durability,
+                blunt_throughput: 0.10,
+                material: spec.material,
+                covers_ears: false,
+                ricochet_max_angle_deg: 18.0,
+                ricochet_base_chance: 0.35,
+            }),
+            _ => None,
+        }
+    }
+
     pub fn covers(&self, zone: BodyZone) -> bool {
         (self.zone_mask & (1u8 << zone.wire_index())) != 0
     }
 
+    /// Recalibrated Block 5 GOST/NIJ stop curve against real `weapons_catalog.json` ammo pen values:
+    /// Class 2 = `22.0`, Class 3 = `32.0`, Class 4 = `44.5`, Class 5 = `54.0`,
+    /// scaled by `(0.42 + 0.58 * dur_ratio)`.
     pub fn effective_stop_threshold(&self) -> f32 {
         if self.durability <= 0.0 || self.max_durability <= 0.0 {
             return 0.0;
         }
         let dur_ratio = (self.durability / self.max_durability).clamp(0.0, 1.0);
-        f32::from(self.armor_class) * 10.0 * (0.45 + 0.55 * dur_ratio)
+        let base = match self.armor_class {
+            0 => 0.0,
+            1 => 14.0,
+            2 => 22.0,
+            3 => 32.0,
+            4 => 44.5,
+            5 => 54.0,
+            c => f32::from(c) * 10.5,
+        };
+        base * (0.42 + 0.58 * dur_ratio)
     }
 }
 
-/// Complete future wearable armor loadout (hidden in 3D medical inspection, evaluated on hit).
+/// Complete wearable armor loadout (hidden in 3D medical inspection, evaluated on all damage types).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ArmorLoadout {
     pub helmet: Option<ArmorZonePlate>,
@@ -50,14 +417,39 @@ pub const fn opposite_surface_side(surface_side: u8) -> u8 {
     }
 }
 
+#[inline]
+fn helmet_covers_head_subzone(helmet: &ArmorZonePlate, surface_side: u8, surface_v: f32) -> bool {
+    let v = if surface_v.is_finite() {
+        surface_v.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    // Open face (`side == 0` below brow `v <= 0.68`) is ALWAYS unprotected by open-face tactical helmets!
+    if surface_side == 0 && v <= 0.68 {
+        return false;
+    }
+    // Ears (`side == 2 || side == 3` lower half `v <= 0.52`) are covered only by full-ear shells (6B47), not high-cut FAST!
+    if (surface_side == 2 || surface_side == 3) && v <= 0.52 && !helmet.covers_ears {
+        return false;
+    }
+    true
+}
+
 impl ArmorLoadout {
-    /// Returns `true` if any intact (`durability > 0`) armor plate or helmet covers `(zone, surface_side)`.
+    /// Returns `true` if any intact (`durability > 0`) armor plate or helmet covers `(zone, surface_side)`
+    /// at default dome/torso height (`surface_v = 0.75`).
     pub fn covers_surface(&self, zone: BodyZone, surface_side: u8) -> bool {
+        self.covers_surface_at(zone, surface_side, 0.75)
+    }
+
+    /// Exact sub-zone coverage test accounting for open face (`side == 0 && v <= 0.68`) and high-cut ears.
+    pub fn covers_surface_at(&self, zone: BodyZone, surface_side: u8, surface_v: f32) -> bool {
         if zone == BodyZone::Head {
-            return self
-                .helmet
-                .as_ref()
-                .is_some_and(|p| p.covers(zone) && p.durability > 0.0);
+            return self.helmet.as_ref().is_some_and(|p| {
+                p.covers(zone)
+                    && p.durability > 0.0
+                    && helmet_covers_head_subzone(p, surface_side, surface_v)
+            });
         }
         let aramid = self
             .soft_aramid
@@ -81,15 +473,29 @@ impl ArmorLoadout {
     }
 }
 
-/// Surface interaction result distinguishing unarmored flesh from stopped/penetrated armor plates.
+/// Surface interaction result distinguishing unarmored flesh from stopped/penetrated/ricocheted armor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArmorSurfaceResult {
-    /// Struck an unarmored body region: full flesh impact, blood spray, and body blood trace.
+    /// Struck an unarmored body region (or open face/exposed ear): full flesh impact & blood trace.
     Unarmored,
     /// Struck an armor plate/helmet and was stopped: blunt trauma only, zero bleeding, zero blood trace.
     StoppedByArmor,
-    /// Struck an armor plate/helmet and penetrated: metallic plate entry + attenuated flesh wound.
+    /// Struck an armor plate/helmet and penetrated: plate entry + attenuated flesh wound.
     PenetratedArmor,
+    /// Glanced off curved helmet dome or steel plate at shallow grazing angle: 0 flesh damage, 15% dur wear.
+    RicochetedOffArmor,
+}
+
+impl ArmorSurfaceResult {
+    #[inline]
+    pub const fn wire_outcome(self) -> Option<u8> {
+        match self {
+            Self::Unarmored => None,
+            Self::StoppedByArmor => Some(0),
+            Self::PenetratedArmor => Some(1),
+            Self::RicochetedOffArmor => Some(2),
+        }
+    }
 }
 
 /// Pure result of evaluating a `BallisticHitInput` against an `ArmorLoadout` (mutating durability).
@@ -103,13 +509,15 @@ pub struct EvaluatedArmorHit {
     pub effective_caliber_mm: f32,
     pub bleed_chance: f32,
     pub fracture_chance: f32,
+    /// Armor material struck (for sparks vs ceramic dust vs aramid puff & audio), `None` if unarmored.
+    pub hit_material: Option<ArmorMaterial>,
 }
 
-/// Future firearm / ballistic impact descriptor passed into `resolve_armored_hit`.
+/// Firearm / ballistic impact descriptor passed into `resolve_armored_hit`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BallisticHitInput {
     pub zone: BodyZone,
-    /// `0=Front (front_plate), 1=Back (back_plate), 2/3=Side (soft_aramid)`.
+    /// `0=Front (front_plate/face), 1=Back (back_plate/nape), 2/3=Side (soft_aramid/ears)`.
     pub surface_side: u8,
     pub surface_u: f32,
     pub surface_v: f32,
@@ -126,12 +534,14 @@ fn select_plate_mut(
     armor: &mut ArmorLoadout,
     zone: BodyZone,
     surface_side: u8,
+    surface_v: f32,
 ) -> Option<&mut ArmorZonePlate> {
     if zone == BodyZone::Head {
-        return armor
-            .helmet
-            .as_mut()
-            .filter(|p| p.covers(zone) && p.durability > 0.0);
+        return armor.helmet.as_mut().filter(|p| {
+            p.covers(zone)
+                && p.durability > 0.0
+                && helmet_covers_head_subzone(p, surface_side, surface_v)
+        });
     }
     match surface_side {
         0 => armor
@@ -161,9 +571,20 @@ fn select_plate_mut(
     }
 }
 
-/// Evaluates an incoming ballistic hit against wearable armor plates/helmets, mutating durability
-/// and returning exact surface classification, exit-armor coverage, and effective wound parameters.
+/// Evaluates an incoming ballistic hit against wearable armor plates/helmets at default perpendicular incidence.
 pub fn evaluate_armored_hit(armor: &mut ArmorLoadout, hit: BallisticHitInput) -> EvaluatedArmorHit {
+    evaluate_armored_hit_with_angle(armor, hit, 90.0, 0.99)
+}
+
+/// Evaluates an incoming ballistic hit with true grazing incidence angle (`0°` = parallel skim, `90°` = dead-on)
+/// and deterministic `rng_ricochet` in `[0, 1)`, supporting open face, high-cut ears, material destructibility,
+/// and helmet / steel grazing ricochets.
+pub fn evaluate_armored_hit_with_angle(
+    armor: &mut ArmorLoadout,
+    hit: BallisticHitInput,
+    graze_angle_deg: f32,
+    rng_ricochet: f32,
+) -> EvaluatedArmorHit {
     let raw_dmg = if hit.flesh_damage.is_finite() {
         hit.flesh_damage.max(0.0)
     } else {
@@ -179,63 +600,159 @@ pub fn evaluate_armored_hit(armor: &mut ArmorLoadout, hit: BallisticHitInput) ->
     } else {
         0.0
     };
+    let safe_angle = if graze_angle_deg.is_finite() {
+        graze_angle_deg.clamp(0.0, 90.0)
+    } else {
+        90.0
+    };
+    let safe_rng = if rng_ricochet.is_finite() {
+        rng_ricochet.clamp(0.0, 1.0)
+    } else {
+        0.99
+    };
 
-    let mut result = if let Some(plate) = select_plate_mut(armor, hit.zone, hit.surface_side) {
-        let stop_threshold = plate.effective_stop_threshold();
-        let pen = if hit.pen_power.is_finite() {
-            hit.pen_power.max(0.0)
-        } else {
-            0.0
-        };
-        let armor_dmg = if hit.armor_damage.is_finite() {
-            hit.armor_damage.max(0.0)
-        } else {
-            0.0
-        };
-        plate.durability = (plate.durability - armor_dmg).max(0.0);
+    let mut result =
+        if let Some(plate) = select_plate_mut(armor, hit.zone, hit.surface_side, hit.surface_v) {
+            let mat = plate.material;
+            let stop_threshold = plate.effective_stop_threshold();
+            let pen = if hit.pen_power.is_finite() {
+                hit.pen_power.max(0.0)
+            } else {
+                0.0
+            };
+            let raw_armor_dmg = if hit.armor_damage.is_finite() {
+                hit.armor_damage.max(0.0)
+            } else {
+                0.0
+            };
+            let eff_armor_dmg = if raw_armor_dmg > 0.0 {
+                (raw_armor_dmg * 0.35 * mat.destructibility()).max(0.25)
+            } else {
+                0.0
+            };
 
-        if pen < stop_threshold {
-            // Stopped by plate: blunt trauma only, guaranteed zero bleeding or blood trace.
-            let blunt = (raw_dmg * plate.blunt_throughput.clamp(0.05, 0.35)).max(0.0);
-            EvaluatedArmorHit {
-                surface: ArmorSurfaceResult::StoppedByArmor,
-                exit_armored: true,
-                effective_damage: blunt,
-                effective_cause: DamageCause::BluntImpact,
-                effective_caliber_mm: 0.0,
-                bleed_chance: 0.0,
-                fracture_chance: 0.0,
+            // Grazing ricochet on curved helmet dome or steel plate (0 flesh damage, 15% dur loss).
+            if plate.ricochet_max_angle_deg > 0.0
+                && plate.ricochet_base_chance > 0.0
+                && safe_angle <= plate.ricochet_max_angle_deg
+            {
+                let frac = (1.0 - safe_angle / plate.ricochet_max_angle_deg).clamp(0.0, 1.0);
+                let p_ric = (plate.ricochet_base_chance * frac.powf(0.65)).clamp(0.0, 0.90);
+                if safe_rng < p_ric {
+                    plate.durability = (plate.durability - eff_armor_dmg * 0.15).max(0.0);
+                    return EvaluatedArmorHit {
+                        surface: ArmorSurfaceResult::RicochetedOffArmor,
+                        exit_armored: true,
+                        effective_damage: 0.0,
+                        effective_cause: DamageCause::BluntImpact,
+                        effective_caliber_mm: 0.0,
+                        bleed_chance: 0.0,
+                        fracture_chance: 0.0,
+                        hit_material: Some(mat),
+                    };
+                }
+            }
+
+            plate.durability = (plate.durability - eff_armor_dmg).max(0.0);
+
+            if pen < stop_threshold {
+                // Stopped by plate/helmet: blunt trauma only, guaranteed zero bleeding or blood trace.
+                let blunt = (raw_dmg * plate.blunt_throughput.clamp(0.05, 0.35)).max(0.0);
+                EvaluatedArmorHit {
+                    surface: ArmorSurfaceResult::StoppedByArmor,
+                    exit_armored: true,
+                    effective_damage: blunt,
+                    effective_cause: DamageCause::BluntImpact,
+                    effective_caliber_mm: 0.0,
+                    bleed_chance: 0.0,
+                    fracture_chance: 0.0,
+                    hit_material: Some(mat),
+                }
+            } else {
+                // Penetrated plate: slightly attenuated flesh damage with real ammo wound chances.
+                let atten = (1.0 - 0.15 * (stop_threshold / pen.max(1.0))).clamp(0.70, 1.0);
+                EvaluatedArmorHit {
+                    surface: ArmorSurfaceResult::PenetratedArmor,
+                    exit_armored: false,
+                    effective_damage: raw_dmg * atten,
+                    effective_cause: hit.cause,
+                    effective_caliber_mm: hit.caliber_mm,
+                    bleed_chance: raw_bleed,
+                    fracture_chance: raw_frac,
+                    hit_material: Some(mat),
+                }
             }
         } else {
-            // Penetrated plate: slightly attenuated flesh damage with real ammo wound chances.
-            let atten = (1.0 - 0.15 * (stop_threshold / pen.max(1.0))).clamp(0.70, 1.0);
             EvaluatedArmorHit {
-                surface: ArmorSurfaceResult::PenetratedArmor,
+                surface: ArmorSurfaceResult::Unarmored,
                 exit_armored: false,
-                effective_damage: raw_dmg * atten,
+                effective_damage: raw_dmg,
                 effective_cause: hit.cause,
                 effective_caliber_mm: hit.caliber_mm,
                 bleed_chance: raw_bleed,
                 fracture_chance: raw_frac,
+                hit_material: None,
             }
-        }
-    } else {
-        EvaluatedArmorHit {
-            surface: ArmorSurfaceResult::Unarmored,
-            exit_armored: false,
-            effective_damage: raw_dmg,
-            effective_cause: hit.cause,
-            effective_caliber_mm: hit.caliber_mm,
-            bleed_chance: raw_bleed,
-            fracture_chance: raw_frac,
-        }
-    };
+        };
 
-    if result.surface != ArmorSurfaceResult::StoppedByArmor {
-        result.exit_armored =
-            armor.covers_surface(hit.zone, opposite_surface_side(hit.surface_side));
+    if result.surface != ArmorSurfaceResult::StoppedByArmor
+        && result.surface != ArmorSurfaceResult::RicochetedOffArmor
+    {
+        result.exit_armored = armor.covers_surface_at(
+            hit.zone,
+            opposite_surface_side(hit.surface_side),
+            hit.surface_v,
+        );
     }
     result
+}
+
+/// Evaluates non-ballistic environmental armor mitigation (`Blast`, `Backblast`, `BluntImpact`, `Fire`),
+/// applying realistic durability wear and returning `(mitigated_damage, hit_material)`.
+pub fn evaluate_environmental_armor_mitigation(
+    armor: &mut ArmorLoadout,
+    zone: BodyZone,
+    surface_side: u8,
+    surface_v: f32,
+    cause: DamageCause,
+    raw_damage: f32,
+) -> (f32, Option<ArmorMaterial>) {
+    if !raw_damage.is_finite() || raw_damage <= 0.0 {
+        return (0.0, None);
+    }
+    let Some(plate) = select_plate_mut(armor, zone, surface_side, surface_v) else {
+        return (raw_damage, None);
+    };
+    let mat = plate.material;
+    let (mult, dur_scale) = match cause {
+        DamageCause::Blast | DamageCause::Backblast => {
+            if zone == BodyZone::Head {
+                (0.78, 0.08)
+            } else {
+                (0.72, 0.10)
+            }
+        }
+        DamageCause::BluntImpact => {
+            let m = match plate.armor_class {
+                4..=6 => 0.55,
+                _ => 0.65,
+            };
+            (m, 0.06)
+        }
+        DamageCause::Fire => {
+            if zone == BodyZone::Thorax || zone == BodyZone::Stomach {
+                (0.60, 0.04)
+            } else {
+                (0.82, 0.03)
+            }
+        }
+        _ => (1.0, 0.0),
+    };
+    if dur_scale > 0.0 {
+        let wear = (raw_damage * dur_scale * mat.destructibility()).clamp(0.05, 6.0);
+        plate.durability = (plate.durability - wear).max(0.0);
+    }
+    (raw_damage * mult, Some(mat))
 }
 
 /// Evaluates an incoming ballistic hit against wearable armor plates/helmets and routes
@@ -256,7 +773,10 @@ pub fn resolve_armored_hit_detailed(
     let wound_params = BallisticWoundParams {
         bleed_chance: eval.bleed_chance,
         fracture_chance: eval.fracture_chance,
-        rng_unit: if eval.surface == ArmorSurfaceResult::StoppedByArmor {
+        rng_unit: if matches!(
+            eval.surface,
+            ArmorSurfaceResult::StoppedByArmor | ArmorSurfaceResult::RicochetedOffArmor
+        ) {
             0.99
         } else {
             rng_unit

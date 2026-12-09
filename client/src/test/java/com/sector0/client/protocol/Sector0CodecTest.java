@@ -44,7 +44,12 @@ import com.sector0.client.protocol.Sector0Messages.MrsiRoundPlan;
 import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.OpticMode;
 import com.sector0.client.protocol.Sector0Messages.PeerRadioVisual;
+import com.sector0.client.protocol.Sector0Messages.ArmorImpactEvent;
+import com.sector0.client.protocol.Sector0Messages.BackpackContentsSync;
+import com.sector0.client.protocol.Sector0Messages.BackpackSlotEntry;
+import com.sector0.client.protocol.Sector0Messages.GearActionRequest;
 import com.sector0.client.protocol.Sector0Messages.PlayerBodyAnimSync;
+import com.sector0.client.protocol.Sector0Messages.PlayerGearSync;
 import com.sector0.client.protocol.Sector0Messages.PlayerVocalEvent;
 import com.sector0.client.protocol.Sector0Messages.PlayerCombatFlinch;
 import com.sector0.client.protocol.Sector0Messages.PlayerMovementEvent;
@@ -2225,9 +2230,55 @@ class Sector0CodecTest {
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
 			new PlayerVocalEvent(42, Sector0Messages.VOCAL_PAIN_BURN, 100, new double[] {Double.NaN, 64.0, 0.0})
 		));
-		// Reserved Block 5 discriminant 0x3C must stay rejected until allocated
+		// Cross-language golden hex vectors for Block 5 packets 0x37 / 0x3C / 0x3D / 0x3E
+		GearActionRequest gearReq = new GearActionRequest(
+			Sector0Messages.GEAR_ACTION_SWAP_FRONT_PLATE, 12, 0, 1
+		);
+		byte[] gearReqBytes = Sector0Codec.encodeClient(gearReq);
+		assertEquals("000237040c0001", java.util.HexFormat.of().formatHex(gearReqBytes));
+		assertEquals(gearReq, Sector0Codec.decodeClient(gearReqBytes));
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeClient(
+			new GearActionRequest(Sector0Messages.MAX_GEAR_ACTION_KIND + 1, 0, 0, 0)
+		));
+
+		PlayerGearSync gearSync = new PlayerGearSync(
+			7, "helmet_6b47", 200, "vest_6b45", 240, "plate_ceramic_4", 180, "", 0,
+			"backpack_assault_small", Sector0Messages.GEAR_FLAG_NVG_ACTIVE,
+			Sector0Messages.GEAR_ACTION_NONE, 0, 1450
+		);
+		byte[] gearSyncBytes = Sector0Codec.encodeServer(gearSync);
+		assertEquals(0x3C, gearSyncBytes[2] & 0xFF);
+		assertEquals(gearSync, Sector0Codec.decodeServer(gearSyncBytes));
+
+		BackpackContentsSync bpSync = new BackpackContentsSync(
+			"backpack_assault_small", 12, true, 420,
+			List.of(new BackpackSlotEntry(0, "plate_steel_5", "BR5", 1, 255))
+		);
+		byte[] bpBytes = Sector0Codec.encodeServer(bpSync);
+		assertEquals(0x3D, bpBytes[2] & 0xFF);
+		assertEquals(bpSync, Sector0Codec.decodeServer(bpBytes));
+
+		ArmorImpactEvent armorImp = new ArmorImpactEvent(
+			42, 0, Sector0Messages.ARMOR_IMPACT_RICOCHETED, 0,
+			new double[] {1.0, 65.5, -2.0}, new float[] {0.0f, 1.0f, 0.0f}
+		);
+		byte[] armorImpBytes = Sector0Codec.encodeServer(armorImp);
+		assertEquals(
+			"00023e0000002a0002003ff00000000000004050600000000000c000000000000000000000003f80000000000000",
+			java.util.HexFormat.of().formatHex(armorImpBytes)
+		);
+		assertEquals(armorImp, Sector0Codec.decodeServer(armorImpBytes));
+		for (int len = 0; len < armorImpBytes.length; len++) {
+			final int trunc = len;
+			assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(Arrays.copyOf(armorImpBytes, trunc)));
+		}
+
+		// Unknown discriminants beyond defined ranges remain rejected
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(
+			new byte[] {0x00, 0x02, 0x38}
+		));
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(
-			new byte[] {0x00, 0x02, 0x3C}
+			new byte[] {0x00, 0x02, 0x3F}
 		));
 	}
 }

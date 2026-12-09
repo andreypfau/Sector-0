@@ -341,6 +341,17 @@ pub fn encode_client(msg: &ClientMessage) -> Result<Vec<u8>, ProtocolError> {
             w.write_i8(m.roll_dir_x_q);
             w.write_i8(m.roll_dir_z_q);
         }
+        ClientMessage::GearActionRequest(m) => {
+            w.write_u8(0x37);
+            w.write_u8(validate_tag_max(
+                "action_kind",
+                m.action_kind,
+                MAX_GEAR_ACTION_KIND,
+            )?);
+            w.write_u8(m.param_a);
+            w.write_u8(m.param_b);
+            w.write_u8(m.flags);
+        }
     }
     w.finish()
 }
@@ -613,6 +624,12 @@ pub fn decode_client(bytes: &[u8]) -> Result<ClientMessage, ProtocolError> {
             event_kind: validate_tag_max("event_kind", r.read_u8()?, MAX_MOVEMENT_EVENT_KIND)?,
             roll_dir_x_q: r.read_i8()?,
             roll_dir_z_q: r.read_i8()?,
+        }),
+        0x37 => ClientMessage::GearActionRequest(GearActionRequestMsg {
+            action_kind: validate_tag_max("action_kind", r.read_u8()?, MAX_GEAR_ACTION_KIND)?,
+            param_a: r.read_u8()?,
+            param_b: r.read_u8()?,
+            flags: r.read_u8()?,
         }),
         _ => return Err(ProtocolError::UnknownDiscriminant(disc)),
     };
@@ -1160,6 +1177,82 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
             w.write_f32("strength_01", m.strength_01)?;
             w.write_bool(m.cancel_ads);
         }
+        ServerMessage::PlayerGearSync(m) => {
+            w.write_u8(0x3C);
+            w.write_u32(m.entity_id);
+            w.write_str("helmet_id", &m.helmet_id)?;
+            w.write_u8(m.helmet_dur_q);
+            w.write_str("vest_id", &m.vest_id)?;
+            w.write_u8(m.vest_dur_q);
+            w.write_str("front_plate_id", &m.front_plate_id)?;
+            w.write_u8(m.front_plate_dur_q);
+            w.write_str("back_plate_id", &m.back_plate_id)?;
+            w.write_u8(m.back_plate_dur_q);
+            w.write_str("backpack_id", &m.backpack_id)?;
+            w.write_u8(m.gear_flags);
+            let act = m.active_action_kind;
+            if act != GEAR_ACTION_NONE && act > MAX_GEAR_ACTION_KIND {
+                return Err(ProtocolError::InvalidTag {
+                    field: "active_action_kind",
+                    value: act,
+                });
+            }
+            w.write_u8(act);
+            w.write_u8(m.active_action_progress_q);
+            w.write_u16(m.total_gear_kg_q);
+        }
+        ServerMessage::BackpackContentsSync(m) => {
+            w.write_u8(0x3D);
+            w.write_str("backpack_id", &m.backpack_id)?;
+            if usize::from(m.capacity) > MAX_BACKPACK_SLOTS {
+                return Err(ProtocolError::LimitExceeded {
+                    field: "capacity",
+                    len: usize::from(m.capacity),
+                    max: MAX_BACKPACK_SLOTS,
+                });
+            }
+            if m.slots.len() > MAX_BACKPACK_SLOTS {
+                return Err(ProtocolError::LimitExceeded {
+                    field: "slots",
+                    len: m.slots.len(),
+                    max: MAX_BACKPACK_SLOTS,
+                });
+            }
+            w.write_u8(m.capacity);
+            w.write_bool(m.open);
+            w.write_u16(m.total_weight_kg_q);
+            w.write_u8(m.slots.len() as u8);
+            for slot in &m.slots {
+                if usize::from(slot.slot_index) >= MAX_BACKPACK_SLOTS {
+                    return Err(ProtocolError::InvalidTag {
+                        field: "slot_index",
+                        value: slot.slot_index,
+                    });
+                }
+                w.write_u8(slot.slot_index);
+                w.write_str("item_id", &slot.item_id)?;
+                w.write_str("display_name", &slot.display_name)?;
+                w.write_u16(slot.count);
+                w.write_u8(slot.durability_q);
+            }
+        }
+        ServerMessage::ArmorImpactEvent(m) => {
+            w.write_u8(0x3E);
+            w.write_u32(m.target_entity_id);
+            w.write_u8(validate_tag_max("body_zone", m.body_zone, 6)?);
+            w.write_u8(validate_tag_max(
+                "outcome",
+                m.outcome,
+                MAX_ARMOR_IMPACT_OUTCOME,
+            )?);
+            w.write_u8(validate_tag_max(
+                "material",
+                m.material,
+                MAX_ARMOR_MATERIAL_TAG,
+            )?);
+            w.write_vec3_f64("pos", m.pos)?;
+            w.write_vec3_f32("normal", m.normal)?;
+        }
     }
     w.finish()
 }
@@ -1579,6 +1672,97 @@ pub fn decode_server(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
             dir: r.read_vec3_f32("dir")?,
             strength_01: r.read_f32("strength_01")?,
             cancel_ads: r.read_bool("cancel_ads")?,
+        }),
+        0x3C => {
+            let entity_id = r.read_u32()?;
+            let helmet_id = r.read_str("helmet_id")?;
+            let helmet_dur_q = r.read_u8()?;
+            let vest_id = r.read_str("vest_id")?;
+            let vest_dur_q = r.read_u8()?;
+            let front_plate_id = r.read_str("front_plate_id")?;
+            let front_plate_dur_q = r.read_u8()?;
+            let back_plate_id = r.read_str("back_plate_id")?;
+            let back_plate_dur_q = r.read_u8()?;
+            let backpack_id = r.read_str("backpack_id")?;
+            let gear_flags = r.read_u8()?;
+            let act = r.read_u8()?;
+            if act != GEAR_ACTION_NONE && act > MAX_GEAR_ACTION_KIND {
+                return Err(ProtocolError::InvalidTag {
+                    field: "active_action_kind",
+                    value: act,
+                });
+            }
+            let active_action_progress_q = r.read_u8()?;
+            let total_gear_kg_q = r.read_u16()?;
+            ServerMessage::PlayerGearSync(PlayerGearSyncMsg {
+                entity_id,
+                helmet_id,
+                helmet_dur_q,
+                vest_id,
+                vest_dur_q,
+                front_plate_id,
+                front_plate_dur_q,
+                back_plate_id,
+                back_plate_dur_q,
+                backpack_id,
+                gear_flags,
+                active_action_kind: act,
+                active_action_progress_q,
+                total_gear_kg_q,
+            })
+        }
+        0x3D => {
+            let backpack_id = r.read_str("backpack_id")?;
+            let capacity = r.read_u8()?;
+            if usize::from(capacity) > MAX_BACKPACK_SLOTS {
+                return Err(ProtocolError::LimitExceeded {
+                    field: "capacity",
+                    len: usize::from(capacity),
+                    max: MAX_BACKPACK_SLOTS,
+                });
+            }
+            let open = r.read_bool("open")?;
+            let total_weight_kg_q = r.read_u16()?;
+            let slot_count = usize::from(r.read_u8()?);
+            if slot_count > MAX_BACKPACK_SLOTS {
+                return Err(ProtocolError::LimitExceeded {
+                    field: "slots",
+                    len: slot_count,
+                    max: MAX_BACKPACK_SLOTS,
+                });
+            }
+            let mut slots = Vec::with_capacity(slot_count);
+            for _ in 0..slot_count {
+                let slot_index = r.read_u8()?;
+                if usize::from(slot_index) >= MAX_BACKPACK_SLOTS {
+                    return Err(ProtocolError::InvalidTag {
+                        field: "slot_index",
+                        value: slot_index,
+                    });
+                }
+                slots.push(BackpackSlotEntry {
+                    slot_index,
+                    item_id: r.read_str("item_id")?,
+                    display_name: r.read_str("display_name")?,
+                    count: r.read_u16()?,
+                    durability_q: r.read_u8()?,
+                });
+            }
+            ServerMessage::BackpackContentsSync(BackpackContentsSyncMsg {
+                backpack_id,
+                capacity,
+                open,
+                total_weight_kg_q,
+                slots,
+            })
+        }
+        0x3E => ServerMessage::ArmorImpactEvent(ArmorImpactEventMsg {
+            target_entity_id: r.read_u32()?,
+            body_zone: validate_tag_max("body_zone", r.read_u8()?, 6)?,
+            outcome: validate_tag_max("outcome", r.read_u8()?, MAX_ARMOR_IMPACT_OUTCOME)?,
+            material: validate_tag_max("material", r.read_u8()?, MAX_ARMOR_MATERIAL_TAG)?,
+            pos: r.read_vec3_f64("pos")?,
+            normal: r.read_vec3_f32("normal")?,
         }),
         _ => return Err(ProtocolError::UnknownDiscriminant(disc)),
     };

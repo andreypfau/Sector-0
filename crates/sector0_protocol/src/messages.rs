@@ -453,6 +453,7 @@ pub enum ClientMessage {
     PlayerStanceRequest(PlayerStanceRequestMsg),
     WeaponObstructionSync(WeaponObstructionSyncMsg),
     PlayerMovementEvent(PlayerMovementEventMsg),
+    GearActionRequest(GearActionRequestMsg),
 }
 
 /// Server-to-client messages on `sector0:v1`.
@@ -513,6 +514,9 @@ pub enum ServerMessage {
     PlayerBodyAnimSync(PlayerBodyAnimSyncMsg),
     PlayerVocalEvent(PlayerVocalEventMsg),
     PlayerCombatFlinch(PlayerCombatFlinchMsg),
+    PlayerGearSync(PlayerGearSyncMsg),
+    BackpackContentsSync(BackpackContentsSyncMsg),
+    ArmorImpactEvent(ArmorImpactEventMsg),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1864,4 +1868,93 @@ pub struct PlayerCombatFlinchMsg {
     pub dir: [f32; 3],
     pub strength_01: f32,
     pub cancel_ads: bool,
+}
+
+pub const GEAR_ACTION_EQUIP_HELMET: u8 = 0;
+pub const GEAR_ACTION_UNEQUIP_HELMET: u8 = 1;
+pub const GEAR_ACTION_EQUIP_VEST: u8 = 2;
+pub const GEAR_ACTION_UNEQUIP_VEST: u8 = 3;
+pub const GEAR_ACTION_SWAP_FRONT_PLATE: u8 = 4;
+pub const GEAR_ACTION_SWAP_BACK_PLATE: u8 = 5;
+pub const GEAR_ACTION_REMOVE_FRONT_PLATE: u8 = 6;
+pub const GEAR_ACTION_REMOVE_BACK_PLATE: u8 = 7;
+pub const GEAR_ACTION_OPEN_BACKPACK: u8 = 8;
+pub const GEAR_ACTION_CLOSE_BACKPACK: u8 = 9;
+pub const GEAR_ACTION_EQUIP_BACKPACK: u8 = 10;
+pub const GEAR_ACTION_UNEQUIP_BACKPACK: u8 = 11;
+pub const GEAR_ACTION_BACKPACK_MOVE: u8 = 12;
+pub const GEAR_ACTION_TOGGLE_NVG: u8 = 13;
+pub const GEAR_ACTION_CANCEL: u8 = 14;
+pub const MAX_GEAR_ACTION_KIND: u8 = GEAR_ACTION_CANCEL;
+pub const GEAR_ACTION_NONE: u8 = 255;
+
+pub const GEAR_FLAG_NVG_ACTIVE: u8 = 1 << 0;
+pub const GEAR_FLAG_BACKPACK_OPEN: u8 = 1 << 1;
+pub const GEAR_FLAG_FRONT_FLAP_OPEN: u8 = 1 << 2;
+pub const GEAR_FLAG_BACK_FLAP_OPEN: u8 = 1 << 3;
+
+pub const ARMOR_IMPACT_STOPPED: u8 = 0;
+pub const ARMOR_IMPACT_PENETRATED: u8 = 1;
+pub const ARMOR_IMPACT_RICOCHETED: u8 = 2;
+pub const MAX_ARMOR_IMPACT_OUTCOME: u8 = ARMOR_IMPACT_RICOCHETED;
+pub const MAX_ARMOR_MATERIAL_TAG: u8 = 3;
+pub const MAX_BACKPACK_SLOTS: usize = 30;
+
+/// Client-to-server timed gear equip/unequip, 5A plate swap, backpack open/close/move & NVG toggle (`0x37`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GearActionRequestMsg {
+    pub action_kind: u8,
+    pub param_a: u8,
+    pub param_b: u8,
+    pub flags: u8,
+}
+
+/// Server-authoritative 1P/3P wearable armor, plate, backpack & NVG visual/action sync (`0x3C`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayerGearSyncMsg {
+    pub entity_id: u32,
+    pub helmet_id: String,
+    pub helmet_dur_q: u8,
+    pub vest_id: String,
+    pub vest_dur_q: u8,
+    pub front_plate_id: String,
+    pub front_plate_dur_q: u8,
+    pub back_plate_id: String,
+    pub back_plate_dur_q: u8,
+    pub backpack_id: String,
+    pub gear_flags: u8,
+    pub active_action_kind: u8,
+    pub active_action_progress_q: u8,
+    /// Total carried gear mass in centi-kilograms (`0.01 kg`).
+    pub total_gear_kg_q: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackpackSlotEntry {
+    pub slot_index: u8,
+    pub item_id: String,
+    pub display_name: String,
+    pub count: u16,
+    pub durability_q: u8,
+}
+
+/// Owner-only server-authoritative backpack cold-storage inventory sync (`0x3D`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackpackContentsSyncMsg {
+    pub backpack_id: String,
+    pub capacity: u8,
+    pub open: bool,
+    pub total_weight_kg_q: u16,
+    pub slots: Vec<BackpackSlotEntry>,
+}
+
+/// Broadcast armor impact telemetry for material-specific sparks/ceramic dust & helmet ricochet clang (`0x3E`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ArmorImpactEventMsg {
+    pub target_entity_id: u32,
+    pub body_zone: u8,
+    pub outcome: u8,
+    pub material: u8,
+    pub pos: [f64; 3],
+    pub normal: [f32; 3],
 }
