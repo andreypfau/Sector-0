@@ -9,6 +9,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.GuiPipeline;
 import net.minecraft.client.renderer.SubmitNodeCollector;
+import net.minecraft.client.renderer.rendertype.RenderTypes;
 import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.resources.Identifier;
 import net.minecraft.util.LightCoordsUtil;
@@ -394,89 +395,109 @@ public final class WeaponOpticReticleRenderer {
 		if (shadowAlpha <= 4) {
 			return;
 		}
+		final int solidShadowArgb = 0xFF020304;
 		final int outerShadowArgb = (shadowAlpha << 24) | 0x020304;
 		final int softZeroArgb = 0x00020304;
 
+		// 2a) Solid outer eye-relief crescent rendered opaque WITH depth-write so s0_atmosphere.fsh sees
+		// foreground hand depth (< 0.55 m) and NEVER bleeds bright horizon haze through the dark scope shadow!
+		collector.submitCustomGeometry(
+			poseStack,
+			RenderTypes.entityCutoutCull(whiteTex),
+			(pose, vc) -> emitEyeReliefShadowGeometry(pose, vc, lensLocal, radiusM, safeShadow, true, solidShadowArgb, softZeroArgb)
+		);
+
+		// 2b) Soft optical penumbra strip fading smoothly from clear center into the opaque shadow rim
 		collector.submitCustomGeometry(
 			poseStack,
 			Sector0VfxRenderer.translucentNoDepthWriteQuads(whiteTex),
-			(pose, vc) -> {
-				Matrix4f viewFromLens = new Matrix4f(pose.pose()).mul(lensLocal);
-				OcularPlaneBasis basis = resolveViewFacingOcularBasis(viewFromLens);
-				if (basis == null) {
-					return;
-				}
-				Vector3f centerV = new Vector3f(basis.centerV()).fma(0.0012f, basis.backV());
-				Vector3f rightV = basis.rightV();
-				Vector3f upV = basis.upV();
-
-				// Extend outer ring into octagonal ocular_rim corners (depth-tested behind opaque 3D rim -> zero leak!)
-				float outerR = radiusM * 1.14f;
-				float innerR = Math.min(safeShadow.innerClearRadiusM(), radiusM * 0.99f);
-				float softR = innerR * 0.80f;
-				float cx = safeShadow.offXM();
-				float cy = safeShadow.offYM();
-
-				Vector3f o0 = new Vector3f(), o1 = new Vector3f();
-				Vector3f i0 = new Vector3f(), i1 = new Vector3f();
-				Vector3f s0 = new Vector3f(), s1 = new Vector3f();
-
-				for (int seg = 0; seg < OCULAR_SHADOW_SEGMENTS; seg++) {
-					double a0 = (2.0 * Math.PI * seg) / OCULAR_SHADOW_SEGMENTS;
-					double a1 = (2.0 * Math.PI * (seg + 1)) / OCULAR_SHADOW_SEGMENTS;
-					float c0 = (float) Math.cos(a0), sn0 = (float) Math.sin(a0);
-					float c1 = (float) Math.cos(a1), sn1 = (float) Math.sin(a1);
-
-					float ox0 = c0 * outerR, oy0 = sn0 * outerR;
-					float ox1 = c1 * outerR, oy1 = sn1 * outerR;
-
-					float ix0 = cx + c0 * innerR, iy0 = cy + sn0 * innerR;
-					float d0 = (float) Math.hypot(ix0, iy0);
-					if (d0 > outerR && d0 > 1e-6f) {
-						ix0 *= outerR / d0;
-						iy0 *= outerR / d0;
-					}
-					float ix1 = cx + c1 * innerR, iy1 = cy + sn1 * innerR;
-					float d1 = (float) Math.hypot(ix1, iy1);
-					if (d1 > outerR && d1 > 1e-6f) {
-						ix1 *= outerR / d1;
-						iy1 *= outerR / d1;
-					}
-
-					float sx0 = cx + c0 * softR, sy0 = cy + sn0 * softR;
-					float sd0 = (float) Math.hypot(sx0, sy0);
-					if (sd0 > outerR && sd0 > 1e-6f) {
-						sx0 *= outerR / sd0;
-						sy0 *= outerR / sd0;
-					}
-					float sx1 = cx + c1 * softR, sy1 = cy + sn1 * softR;
-					float sd1 = (float) Math.hypot(sx1, sy1);
-					if (sd1 > outerR && sd1 > 1e-6f) {
-						sx1 *= outerR / sd1;
-						sy1 *= outerR / sd1;
-					}
-
-					o0.set(centerV).fma(ox0, rightV).fma(oy0, upV);
-					o1.set(centerV).fma(ox1, rightV).fma(oy1, upV);
-					i0.set(centerV).fma(ix0, rightV).fma(iy0, upV);
-					i1.set(centerV).fma(ix1, rightV).fma(iy1, upV);
-					s0.set(centerV).fma(sx0, rightV).fma(sy0, upV);
-					s1.set(centerV).fma(sx1, rightV).fma(sy1, upV);
-
-					// Outer solid eye-relief crescent ring (CCW facing camera +Z)
-					vc.addVertex(i0.x, i0.y, i0.z, outerShadowArgb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 1.0f, 0.0f);
-					vc.addVertex(o0.x, o0.y, o0.z, outerShadowArgb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 1.0f, 0.0f);
-					vc.addVertex(o1.x, o1.y, o1.z, outerShadowArgb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 1.0f, 0.0f);
-					vc.addVertex(i1.x, i1.y, i1.z, outerShadowArgb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 1.0f, 0.0f);
-
-					// Soft optical penumbra strip fading smoothly into clear lens center
-					vc.addVertex(s0.x, s0.y, s0.z, softZeroArgb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 1.0f, 0.0f);
-					vc.addVertex(i0.x, i0.y, i0.z, outerShadowArgb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 1.0f, 0.0f);
-					vc.addVertex(i1.x, i1.y, i1.z, outerShadowArgb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 1.0f, 0.0f);
-					vc.addVertex(s1.x, s1.y, s1.z, softZeroArgb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 1.0f, 0.0f);
-				}
-			}
+			(pose, vc) -> emitEyeReliefShadowGeometry(pose, vc, lensLocal, radiusM, safeShadow, false, outerShadowArgb, softZeroArgb)
 		);
+	}
+
+	private static void emitEyeReliefShadowGeometry(
+		PoseStack.Pose pose,
+		com.mojang.blaze3d.vertex.VertexConsumer vc,
+		Matrix4f lensLocal,
+		float radiusM,
+		EyeReliefShadowParams safeShadow,
+		boolean solidOuterRing,
+		int outerArgb,
+		int softZeroArgb
+	) {
+		Matrix4f viewFromLens = new Matrix4f(pose.pose()).mul(lensLocal);
+		OcularPlaneBasis basis = resolveViewFacingOcularBasis(viewFromLens);
+		if (basis == null) {
+			return;
+		}
+		Vector3f centerV = new Vector3f(basis.centerV()).fma(0.0012f, basis.backV());
+		Vector3f rightV = basis.rightV();
+		Vector3f upV = basis.upV();
+
+		// Extend outer ring into octagonal ocular_rim corners (depth-tested behind opaque 3D rim -> zero leak!)
+		float outerR = radiusM * 1.14f;
+		float innerR = Math.min(safeShadow.innerClearRadiusM(), radiusM * 0.99f);
+		float softR = innerR * 0.80f;
+		float cx = safeShadow.offXM();
+		float cy = safeShadow.offYM();
+
+		Vector3f o0 = new Vector3f(), o1 = new Vector3f();
+		Vector3f i0 = new Vector3f(), i1 = new Vector3f();
+		Vector3f s0 = new Vector3f(), s1 = new Vector3f();
+
+		for (int seg = 0; seg < OCULAR_SHADOW_SEGMENTS; seg++) {
+			double a0 = (2.0 * Math.PI * seg) / OCULAR_SHADOW_SEGMENTS;
+			double a1 = (2.0 * Math.PI * (seg + 1)) / OCULAR_SHADOW_SEGMENTS;
+			float c0 = (float) Math.cos(a0), sn0 = (float) Math.sin(a0);
+			float c1 = (float) Math.cos(a1), sn1 = (float) Math.sin(a1);
+
+			float ox0 = c0 * outerR, oy0 = sn0 * outerR;
+			float ox1 = c1 * outerR, oy1 = sn1 * outerR;
+
+			float ix0 = cx + c0 * innerR, iy0 = cy + sn0 * innerR;
+			float d0 = (float) Math.hypot(ix0, iy0);
+			if (d0 > outerR && d0 > 1e-6f) {
+				ix0 *= outerR / d0;
+				iy0 *= outerR / d0;
+			}
+			float ix1 = cx + c1 * innerR, iy1 = cy + sn1 * innerR;
+			float d1 = (float) Math.hypot(ix1, iy1);
+			if (d1 > outerR && d1 > 1e-6f) {
+				ix1 *= outerR / d1;
+				iy1 *= outerR / d1;
+			}
+
+			i0.set(centerV).fma(ix0, rightV).fma(iy0, upV);
+			i1.set(centerV).fma(ix1, rightV).fma(iy1, upV);
+
+			if (solidOuterRing) {
+				o0.set(centerV).fma(ox0, rightV).fma(oy0, upV);
+				o1.set(centerV).fma(ox1, rightV).fma(oy1, upV);
+				vc.addVertex(i0.x, i0.y, i0.z, outerArgb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 1.0f, 0.0f);
+				vc.addVertex(o0.x, o0.y, o0.z, outerArgb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 1.0f, 0.0f);
+				vc.addVertex(o1.x, o1.y, o1.z, outerArgb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 1.0f, 0.0f);
+				vc.addVertex(i1.x, i1.y, i1.z, outerArgb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 1.0f, 0.0f);
+			} else {
+				float sx0 = cx + c0 * softR, sy0 = cy + sn0 * softR;
+				float sd0 = (float) Math.hypot(sx0, sy0);
+				if (sd0 > outerR && sd0 > 1e-6f) {
+					sx0 *= outerR / sd0;
+					sy0 *= outerR / sd0;
+				}
+				float sx1 = cx + c1 * softR, sy1 = cy + sn1 * softR;
+				float sd1 = (float) Math.hypot(sx1, sy1);
+				if (sd1 > outerR && sd1 > 1e-6f) {
+					sx1 *= outerR / sd1;
+					sy1 *= outerR / sd1;
+				}
+				s0.set(centerV).fma(sx0, rightV).fma(sy0, upV);
+				s1.set(centerV).fma(sx1, rightV).fma(sy1, upV);
+				vc.addVertex(s0.x, s0.y, s0.z, softZeroArgb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 1.0f, 0.0f);
+				vc.addVertex(i0.x, i0.y, i0.z, outerArgb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 1.0f, 0.0f);
+				vc.addVertex(i1.x, i1.y, i1.z, outerArgb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 1.0f, 0.0f);
+				vc.addVertex(s1.x, s1.y, s1.z, softZeroArgb, 0.5f, 0.5f, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 1.0f, 0.0f);
+			}
+		}
 	}
 
 	/**
