@@ -2132,7 +2132,7 @@ public final class Sector0AudioEngine {
 
 		float earFlinchMult = (earFlinchUntilMs != Long.MIN_VALUE && nowMs < earFlinchUntilMs) ? 0.58f : 1.0f;
 		float baseGain = occ.gainMult() * (seatEnclosed ? 0.42f : 1.0f) * earFlinchMult;
-		float pitch = 0.97f + nextJitter01() * 0.06f; // +-3% natural shot-to-shot timbre randomization
+		float pitch = 0.945f + nextJitter01() * 0.11f; // +-5.5% natural shot-to-shot timbre randomization across 4 ElevenLabs takes
 
 		if (mix.boltClackOnly()) {
 			float v = Math.clamp(0.72f * mix.nearWeight() * baseGain, 0.04f, 1.10f);
@@ -2171,9 +2171,15 @@ public final class Sector0AudioEngine {
 			SoundEvent nearEv = isM4 ? WEAPON_M4A1_SHOT_NEAR : WEAPON_AK12_SHOT_NEAR;
 			float v = Math.clamp(1.12f * mix.nearWeight() * baseGain, 0.04f, 1.30f);
 			if (isLocalShooter && dist < 3.0) {
-				playLocalNonPositional(soundManager, nearEv, v, pitch);
+				float gainVar = 0.95f + nextJitter01() * 0.10f;
+				playLocalNonPositional(soundManager, nearEv, Math.clamp(v * gainVar, 0.04f, 1.30f), pitch);
 				// Subtle mechanical bolt carrier layer underneath local shooter primary transient
-				playLocalNonPositional(soundManager, WEAPON_BOLT_CLACK, Math.clamp(0.32f * baseGain, 0.04f, 0.45f), 0.97f + nextJitter01() * 0.06f);
+				playLocalNonPositional(
+					soundManager,
+					WEAPON_BOLT_CLACK,
+					Math.clamp((0.28f + nextJitter01() * 0.10f) * baseGain, 0.04f, 0.45f),
+					0.94f + nextJitter01() * 0.12f
+				);
 			} else {
 				playPositional(soundManager, nearEv, v, pitch, muzzle[0], muzzle[1], muzzle[2]);
 			}
