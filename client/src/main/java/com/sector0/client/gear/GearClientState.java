@@ -533,14 +533,15 @@ public final class GearClientState {
 				: (t < 0.48f
 					? smoothstep(0.12f, 0.34f, t) * (1.0f - smoothstep(0.36f, 0.47f, t))
 					: smoothstep(0.48f, 0.58f, t) * (1.0f - smoothstep(0.60f, 0.86f, t)));
-			float work = (float) Math.sin(t * Math.PI * 2.0f) * 8.0f;
+			float work = (float) Math.sin(t * Math.PI * 2.0f) * 6.0f;
+			// Grip outer left/right edges of the ballistic plate so the broad flat IV face stays cleanly visible in 1P & 3P!
 			return new ThirdPersonGearArms(
-				BonePose.rot(-(44.0f + 16.0f * reachOut + work * 0.4f), -26.0f, -4.0f),
-				BonePose.flex(94.0f - 10.0f * reachOut + 6.0f * (1.0f - reachOut)),
-				BonePose.rot(-(46.0f + 14.0f * reachOut - work * 0.3f), 26.0f, 6.0f),
-				BonePose.flex(96.0f - 10.0f * reachOut),
+				BonePose.rot(-(36.0f + 18.0f * reachOut + work * 0.35f), -11.0f, 10.0f),
+				BonePose.flex(72.0f - 10.0f * reachOut + 5.0f * (1.0f - reachOut)),
+				BonePose.rot(-(38.0f + 16.0f * reachOut - work * 0.30f), 11.0f, -10.0f),
+				BonePose.flex(74.0f - 10.0f * reachOut),
 				6.0f,
-				22.0f
+				20.0f
 			);
 		}
 		if (actionKind == Sector0Messages.GEAR_ACTION_SWAP_BACK_PLATE

@@ -62,14 +62,15 @@ public final class PlateCarrierScreen extends Screen {
 		Minecraft mc = Minecraft.getInstance();
 		PlayerGearSync sync = Sector0ClientMod.worldState().localPlayerGear().orElse(null);
 
+		boolean compact = this.height < 260;
 		int panelW = Math.min(266, this.width - 12);
-		int rowH = 34;
-		int rowGap = 3;
-		int headerH = 18;
-		int footerH = 22;
-		int panelH = headerH + 4 + (rowH * 5) + (rowGap * 4) + footerH + 4; // 218 px -> fits 240 px @ scale 3 cleanly!
+		int rowH = compact ? 28 : 34;
+		int rowGap = compact ? 2 : 3;
+		int headerH = compact ? 16 : 18;
+		int footerH = compact ? 18 : 22;
+		int panelH = headerH + 3 + (rowH * 5) + (rowGap * 4) + footerH + 3; // 188 px @ 240h -> strictly above hotbar & medical bars!
 		int px = Math.max(6, this.width - panelW - 10);
-		int py = Math.max(4, (this.height - panelH) / 2);
+		int py = compact ? 4 : Math.max(4, (this.height - panelH) / 2);
 
 		gfx.fill(px, py, px + panelW, py + panelH, 0xD60C1217);
 		gfx.outline(px, py, panelW, panelH, 0xBB4D6B7C);
@@ -112,7 +113,7 @@ public final class PlateCarrierScreen extends Screen {
 			}
 		}
 
-		int y = py + headerH + 4;
+		int y = py + headerH + 3;
 		int innerW = panelW - 12;
 
 		String helmetId = sync != null ? sync.helmetId() : "";
@@ -162,15 +163,16 @@ public final class PlateCarrierScreen extends Screen {
 		) + 4;
 
 		// Footer buttons strictly inside panel bounds
-		int footY = Math.min(y, py + panelH - 19);
+		int footH = compact ? 14 : 15;
+		int footY = Math.min(y - 1, py + panelH - footH - 3);
 		if (!bpId.isEmpty()) {
-			addAndDrawButton(gfx, px + 6, footY, 118, 15, "Открыть рюкзак [B]", 0x4EA87E, () ->
+			addAndDrawButton(gfx, px + 6, footY, 118, footH, "Открыть рюкзак [B]", 0x4EA87E, () ->
 				sendGearAction(Sector0Messages.GEAR_ACTION_OPEN_BACKPACK, 0, 0, 0, bpId)
 			);
 		}
 		if (!helmetId.isEmpty()) {
 			boolean nvgOn = sync != null && (sync.gearFlags() & Sector0Messages.GEAR_FLAG_NVG_ACTIVE) != 0;
-			addAndDrawButton(gfx, px + panelW - 114, footY, 108, 15, nvgOn ? "ПНВ: ВКЛ [K]" : "ПНВ: ВЫКЛ [K]",
+			addAndDrawButton(gfx, px + panelW - 114, footY, 108, footH, nvgOn ? "ПНВ: ВКЛ [K]" : "ПНВ: ВЫКЛ [K]",
 				nvgOn ? 0x46E06E : 0x5C7888, () ->
 					Sector0Network.send(new GearActionRequest(Sector0Messages.GEAR_ACTION_TOGGLE_NVG, 0, 0, 0))
 			);
@@ -189,36 +191,42 @@ public final class PlateCarrierScreen extends Screen {
 		Runnable onCycle,
 		java.util.function.Consumer<InvGearEntry> onEquip
 	) {
+		boolean tight = rowH <= 29;
+		int btnY = y + (tight ? 10 : 11);
+		int btnH = tight ? 14 : 16;
+		int iconY = y + (tight ? 10 : 14);
+		int nameY = y + (tight ? 10 : 12);
+		int barY = y + (tight ? 20 : 24);
 		gfx.fill(x, y, x + w, y + rowH, 0xAA121B22);
 		gfx.outline(x, y, w, rowH, 0x66405A68);
-		gfx.text(this.font, heading, x + 5, y + 3, 0xFF8EB0C2, false);
+		gfx.text(this.font, heading, x + 5, y + 2, 0xFF8EB0C2, false);
 
 		if (wornId != null && !wornId.isEmpty()) {
 			GearSpec spec = GearAssetRegistry.lookupSpec(wornId).orElse(null);
 			String name = trimToWidth(spec != null ? spec.ruName() : wornId, w - 140);
 			gfx.blit(GuiPipeline.TEXTURED, GearAssetRegistry.itemIconTexture(wornId),
-				x + 4, y + 14, 0.0f, 0.0f, 16, 16, 16, 16, 16, 16, 0xFFFFFFFF);
-			gfx.text(this.font, name, x + 24, y + 12, 0xFFEAF5F2, false);
+				x + 4, iconY, 0.0f, 0.0f, 16, 16, 16, 16, 16, 16, 0xFFFFFFFF);
+			gfx.text(this.font, name, x + 24, nameY, 0xFFEAF5F2, false);
 			if (spec != null && spec.armorClass() > 0) {
-				drawDurabilityBar(gfx, x + 24, y + 24, 62, durPct, spec.armorClass());
+				drawDurabilityBar(gfx, x + 24, barY, 62, durPct, spec.armorClass());
 			}
-			addAndDrawButton(gfx, x + w - 46, y + 11, 42, 16, "Снять", 0xC85A4B, onUnequip);
+			addAndDrawButton(gfx, x + w - 46, btnY, 42, btnH, "Снять", 0xC85A4B, onUnequip);
 			if (!invOptions.isEmpty()) {
 				InvGearEntry sel = invOptions.get(wrapIndex(choiceIdx, invOptions.size()));
 				if (invOptions.size() > 1) {
-					addAndDrawButton(gfx, x + w - 109, y + 11, 13, 16, ">", 0x5C7888, onCycle);
+					addAndDrawButton(gfx, x + w - 109, btnY, 13, btnH, ">", 0x5C7888, onCycle);
 				}
-				addAndDrawButton(gfx, x + w - 94, y + 11, 46, 16, shortTag(sel.itemId()), 0x4EA87E,
+				addAndDrawButton(gfx, x + w - 94, btnY, 46, btnH, shortTag(sel.itemId()), 0x4EA87E,
 					() -> onEquip.accept(sel));
 			}
 		} else {
-			gfx.text(this.font, "Пусто", x + 6, y + 16, 0xFF687A84, false);
+			gfx.text(this.font, "Пусто", x + 6, y + (tight ? 13 : 16), 0xFF687A84, false);
 			if (!invOptions.isEmpty()) {
 				InvGearEntry sel = invOptions.get(wrapIndex(choiceIdx, invOptions.size()));
 				if (invOptions.size() > 1) {
-					addAndDrawButton(gfx, x + w - 114, y + 11, 14, 16, ">", 0x5C7888, onCycle);
+					addAndDrawButton(gfx, x + w - 114, btnY, 14, btnH, ">", 0x5C7888, onCycle);
 				}
-				addAndDrawButton(gfx, x + w - 98, y + 11, 94, 16, "Надеть " + shortTag(sel.itemId()), 0x4EA87E,
+				addAndDrawButton(gfx, x + w - 98, btnY, 94, btnH, "Надеть " + shortTag(sel.itemId()), 0x4EA87E,
 					() -> onEquip.accept(sel));
 			}
 		}
@@ -237,12 +245,18 @@ public final class PlateCarrierScreen extends Screen {
 		int choiceIdx,
 		Runnable onCycle
 	) {
+		boolean tight = rowH <= 29;
+		int btnY = y + (tight ? 10 : 11);
+		int btnH = tight ? 14 : 16;
+		int iconY = y + (tight ? 10 : 14);
+		int nameY = y + (tight ? 10 : 12);
+		int barY = y + (tight ? 20 : 24);
 		gfx.fill(x, y, x + w, y + rowH, hasVest ? 0xAA162028 : 0x660E1418);
 		gfx.outline(x, y, w, rowH, hasVest ? 0x7754788A : 0x4430404A);
-		gfx.text(this.font, heading, x + 5, y + 3, hasVest ? 0xFFB8D4E2 : 0xFF5A6A74, false);
+		gfx.text(this.font, heading, x + 5, y + 2, hasVest ? 0xFFB8D4E2 : 0xFF5A6A74, false);
 
 		if (!hasVest) {
-			gfx.text(this.font, "Наденьте бронежилет", x + 6, y + 16, 0xFF5E707A, false);
+			gfx.text(this.font, "Наденьте бронежилет", x + 6, y + (tight ? 13 : 16), 0xFF5E707A, false);
 			return y + rowH;
 		}
 		int swapAct = back ? Sector0Messages.GEAR_ACTION_SWAP_BACK_PLATE : Sector0Messages.GEAR_ACTION_SWAP_FRONT_PLATE;
@@ -253,23 +267,23 @@ public final class PlateCarrierScreen extends Screen {
 			GearSpec spec = GearAssetRegistry.lookupSpec(plateId).orElse(null);
 			String shortName = shortPlateLabel(plateId);
 			gfx.blit(GuiPipeline.TEXTURED, GearAssetRegistry.itemIconTexture(plateId),
-				x + 4, y + 14, 0.0f, 0.0f, 16, 16, 16, 16, 16, 16, 0xFFFFFFFF);
-			gfx.text(this.font, shortName, x + 24, y + 12, 0xFFEAF5F2, false);
-			drawDurabilityBar(gfx, x + 24, y + 24, 52, durPct, spec != null ? spec.armorClass() : 3);
-			addAndDrawButton(gfx, x + w - 44, y + 11, 40, 16, "Вын.", 0xC85A4B,
+				x + 4, iconY, 0.0f, 0.0f, 16, 16, 16, 16, 16, 16, 0xFFFFFFFF);
+			gfx.text(this.font, shortName, x + 24, nameY, 0xFFEAF5F2, false);
+			drawDurabilityBar(gfx, x + 24, barY, 52, durPct, spec != null ? spec.armorClass() : 3);
+			addAndDrawButton(gfx, x + w - 44, btnY, 40, btnH, "Вын.", 0xC85A4B,
 				() -> sendGearAction(remAct, 0, 0, 0, plateId));
 		} else {
-			gfx.text(this.font, "Карман пуст", x + 6, y + 16, 0xFF7B8E98, false);
+			gfx.text(this.font, "Карман пуст", x + 6, y + (tight ? 13 : 16), 0xFF7B8E98, false);
 		}
 		if (!invPlates.isEmpty()) {
 			InvGearEntry p = invPlates.get(wrapIndex(choiceIdx, invPlates.size()));
 			int bw = hasPlate ? 48 : 80;
 			int bx = hasPlate ? (x + w - 94) : (x + w - 84);
 			if (invPlates.size() > 1) {
-				addAndDrawButton(gfx, bx - 15, y + 11, 13, 16, ">", 0x5C7888, onCycle);
+				addAndDrawButton(gfx, bx - 15, btnY, 13, btnH, ">", 0x5C7888, onCycle);
 			}
 			String lbl = "+ " + shortTag(p.itemId());
-			addAndDrawButton(gfx, bx, y + 11, bw, 16, lbl, 0x4EA87E,
+			addAndDrawButton(gfx, bx, btnY, bw, btnH, lbl, 0x4EA87E,
 				() -> sendGearAction(swapAct, p.slot(), 0, 0, p.itemId()));
 		}
 		return y + rowH;

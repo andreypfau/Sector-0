@@ -1203,6 +1203,29 @@ public final class EquipmentWorldRenderer {
 	 * Submits custom 1st-person hands + 3D models for all 21 Sector-0 items (radios, EW jammers,
 	 * UAV tablet/controllers/goggles, portable UAVs/launchers, ordnance modules, animated grenades, and batteries).
 	 */
+	private static long lastMedAnimStepNs;
+
+	/**
+	 * Advances medical-use and provision animations unconditionally once per live render frame so
+	 * opening MedicalInspection/BlisterPack/SyringeDose/MagPacking screens never freezes hands in Pass A.
+	 */
+	public static void stepMedicalAndProvisionAnimationsUnconditional(Minecraft mc) {
+		if (mc == null || mc.level == null || mc.isPaused()) {
+			return;
+		}
+		long frameNs = Sector0WorldRenderer.frameTimeNs();
+		long nowNs = frameNs != 0L ? frameNs : System.nanoTime();
+		if (lastMedAnimStepNs != 0L && Math.abs(nowNs - lastMedAnimStepNs) < 500_000L) {
+			return;
+		}
+		lastMedAnimStepNs = nowNs;
+		Sector0ClientMod.medicalUseAnimController().stepFrame();
+		var provCtrl = Sector0ClientMod.provisionLoopController();
+		if (provCtrl.isActive()) {
+			provCtrl.stepRenderFrame(nowNs);
+		}
+	}
+
 	public static void submitFirstPersonHands(
 		FirstPersonHandsAndItemsRenderer vanillaRenderer,
 		float partialTicks,
@@ -1214,13 +1237,9 @@ public final class EquipmentWorldRenderer {
 		if (playerState == null || fph == null || playerState.avatarRenderState == null) {
 			return;
 		}
+		stepMedicalAndProvisionAnimationsUnconditional(Minecraft.getInstance());
 		var useAnim = Sector0ClientMod.medicalUseAnimController();
-		useAnim.stepFrame();
 		var provCtrl = Sector0ClientMod.provisionLoopController();
-		if (provCtrl.isActive()) {
-			long frameNs = Sector0WorldRenderer.frameTimeNs();
-			provCtrl.stepRenderFrame(frameNs != 0L ? frameNs : System.nanoTime());
-		}
 
 		ItemStack mainStack = fph.mainHandItem == null ? ItemStack.EMPTY : fph.mainHandItem;
 		ItemStack offStack = fph.offHandItem == null ? ItemStack.EMPTY : fph.offHandItem;
@@ -2921,7 +2940,7 @@ public final class EquipmentWorldRenderer {
 		String rawLeftId = EquipmentAssetRegistry.resolveHeldItemId(state.leftHandItemStack).orElse(null);
 		PeerRadioVisual peerRadio = radioState != null ? radioState.peerVisual(state.id).orElse(null) : null;
 
-		if (rawRightId == null && rawLeftId == null) {
+		if (!isLocal && rawRightId == null && rawLeftId == null) {
 			if (peerUav != null && isAnySector0VisualItemId(peerUav.heldItemId())) {
 				if (state.mainArm == HumanoidArm.RIGHT) {
 					rawRightId = peerUav.heldItemId();

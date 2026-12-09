@@ -151,7 +151,10 @@ public final class GearWorldRenderer {
 		}
 
 		// 2) Volumetric Vest / Plate Carrier + Animated Flaps & Front/Back Plates (welded to torsoM)
-		// ALWAYS visible on local chest in 1P (no rear-shift, no suppress during plate swap — plate inserts into your real worn vest!)
+		// ALWAYS visible on local chest standing/crouching (plate inserts into your real worn vest!),
+		// suppressed in 1P prone/crawl/roll where horizontal chest/shoulders sit right at eye near-plane.
+		boolean suppress1PVestInProneOrRoll = firstPersonLocalBody
+			&& (prone || rolling || Sector0ClientMod.weaponClientState().physics().proneProgress01() > 0.20f);
 		String vestId = resolveActiveModelId(
 			sync.vestId(), anim.prevVestId, effectiveHint,
 			act == Sector0Messages.GEAR_ACTION_EQUIP_VEST,
@@ -160,7 +163,7 @@ public final class GearWorldRenderer {
 			EquipmentAssetRegistry.ID_VEST_6B45
 		);
 		boolean hasVest = !vestId.isEmpty();
-		if (hasVest) {
+		if (hasVest && !suppress1PVestInProneOrRoll) {
 			GearAssets vest = assetsReg.tryGet(vestId).orElse(null);
 			if (vest != null) {
 				poseStack.pushPose();
@@ -327,7 +330,7 @@ public final class GearWorldRenderer {
 		poseStack.pushPose();
 		poseStack.translate(0.0f, baseY_m, baseZ_m);
 		if (isSwapping) {
-			float tilt = (back ? -1.0f : 1.0f) * Math.min(Math.abs(kin.plateSlideZ_u()) * 3.5f, 18.0f);
+			float tilt = (back ? 1.0f : -1.0f) * Math.min(Math.abs(kin.plateSlideZ_u()) * 1.4f, 12.0f);
 			poseStack.rotateDegrees(Axis.XP, tilt);
 		}
 		Map<String, Matrix4f> pMats = EquipmentWorldRenderer.resolveEquipmentBones(

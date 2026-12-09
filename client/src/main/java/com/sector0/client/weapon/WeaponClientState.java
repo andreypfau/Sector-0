@@ -2269,6 +2269,53 @@ public final class WeaponClientState {
 		return staminaCreativeExempt || (!legExhausted && legStamina >= 18.0f && jumpCooldownS <= 0.0f);
 	}
 
+	/**
+	 * Mirrors server {@code PlayerStaminaState::try_consume_parkour} (ignoring {@code jumpCooldownS}
+	 * so airborne double-Space 2-block wall climbs work cleanly right after a jump in Survival).
+	 */
+	public synchronized boolean canLocalParkour(float legCost, float armCost) {
+		if (staminaCreativeExempt) {
+			return true;
+		}
+		float enc = computeEncumbranceDrainMult(totalGearKg);
+		float needLeg = Math.min(100.0f, Math.max(0.0f, legCost) * enc);
+		float needArm = Math.min(100.0f, Math.max(0.0f, armCost) * enc);
+		return !legExhausted && !armExhausted && legStamina >= needLeg * 0.5f && armStamina >= needArm * 0.5f;
+	}
+
+	public synchronized void consumeLocalParkour(boolean creativeOrSpectator, float legCost, float armCost) {
+		if (creativeOrSpectator || staminaCreativeExempt) {
+			return;
+		}
+		float enc = computeEncumbranceDrainMult(totalGearKg);
+		float needLeg = Math.min(100.0f, Math.max(0.0f, legCost) * enc);
+		float needArm = Math.min(100.0f, Math.max(0.0f, armCost) * enc);
+		legStamina = Math.clamp(legStamina - needLeg, 0.0f, 100.0f);
+		armStamina = Math.clamp(armStamina - needArm, 0.0f, 100.0f);
+		if (legStamina < 12.0f) {
+			legExhausted = true;
+		}
+		if (armStamina < 10.0f) {
+			armExhausted = true;
+		}
+	}
+
+	/** Immediately cancels local reload/ADS/inspect/mag-check on parkour grab in lockstep with server cancel. */
+	public synchronized void cancelForParkour() {
+		adsActive = false;
+		holdBreathActive = false;
+		reloadState = 0;
+		reloadRemainingMs = 0;
+		if (actionAnim == WeaponActionAnim.RELOAD_TACTICAL
+			|| actionAnim == WeaponActionAnim.RELOAD_DRY
+			|| actionAnim == WeaponActionAnim.MAG_CHECK
+			|| actionAnim == WeaponActionAnim.INSPECT
+			|| actionAnim == WeaponActionAnim.INSPECT_EMPTY) {
+			clearActionAnimInternal();
+			animGraph.cancelAction(0.08f);
+		}
+	}
+
 	public synchronized JumpFeedback consumeLocalJump(boolean creativeOrSpectator) {
 		if (creativeOrSpectator || staminaCreativeExempt) {
 			return new JumpFeedback(true, 1.0f, 1.0f, 0);

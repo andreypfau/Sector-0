@@ -529,12 +529,12 @@ public final class ArticulatedPlayerPose {
 			lLegUX = 10.0f - 14.0f * airWave;
 			lKnee = 42.0f + 18.0f * Math.max(0.0f, airWave);
 			if (!in.holdingFirearm()) {
-				rArmUX = -28.0f - 14.0f * airWave;
+				rArmUX = -14.0f - 8.0f * airWave;
 				rArmUZ = 12.0f + 4.0f * airCos;
-				rElbow = 48.0f + 16.0f * Math.max(0.0f, airWave);
-				lArmUX = -24.0f + 14.0f * airWave;
+				rElbow = 26.0f + 10.0f * Math.max(0.0f, airWave);
+				lArmUX = -12.0f + 8.0f * airWave;
 				lArmUZ = -12.0f - 4.0f * airCos;
-				lElbow = 46.0f + 16.0f * Math.max(0.0f, -airWave);
+				lElbow = 26.0f + 10.0f * Math.max(0.0f, -airWave);
 			}
 		} else if (speed > 0.04f) {
 			float sprintFactor = in.tacSprinting() ? 1.35f : (in.sprinting() ? 1.18f : 1.0f);

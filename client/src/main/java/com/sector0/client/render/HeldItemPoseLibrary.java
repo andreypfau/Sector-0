@@ -356,8 +356,8 @@ public final class HeldItemPoseLibrary {
 				return new ThirdPersonHeldOverlay(
 					false, prone ? 0.0f : 3.0f, 0.0f, 0.0f,
 					0.0f, 0.0f, 0.0f,
-					BonePose.rot(shX, -20.0f, 8.0f), BonePose.flex(elb),
-					BonePose.rot(shX, 20.0f, -8.0f), BonePose.flex(elb),
+					BonePose.rot(shX, -24.0f, 4.0f), BonePose.flex(elb),
+					BonePose.rot(shX, 24.0f, -4.0f), BonePose.flex(elb),
 					true
 				);
 			}

@@ -236,19 +236,21 @@ public final class WeaponOpticReticleRenderer {
 		final float reticleHalf = "optic_eotech_exps3".equals(opticId) ? 0.0068f : 0.0056f;
 		final Matrix4f lensLocal = new Matrix4f(opticRootMeterMat).mul(reticleAnchorGeo);
 
-		// Auto-dim collimator under NVG so it stays crisp without blooming the green phosphor tube.
+		// Auto-dim collimator under NVG (additive phosphor); crisp alpha-blended crimson in daylight so sky never washes it out!
 		int tintArgb;
 		if (nvgActive) {
 			tintArgb = 0x9080FF98;
 		} else {
-			int alpha = Math.clamp(Math.round((0.76f + 0.24f * adsProgress01) * 255.0f), 140, 255);
-			tintArgb = (alpha << 24) | 0xFF3A30;
+			int alpha = Math.clamp(Math.round((0.86f + 0.14f * adsProgress01) * 255.0f), 190, 255);
+			tintArgb = (alpha << 24) | 0xFF2820;
 		}
 		final int color = tintArgb;
 
 		collector.submitCustomGeometry(
 			poseStack,
-			Sector0VfxRenderer.additiveEmissiveNoDepthWriteQuads(tex),
+			nvgActive
+				? Sector0VfxRenderer.additiveEmissiveNoDepthWriteQuads(tex)
+				: Sector0VfxRenderer.translucentNoDepthWriteQuads(tex),
 			(pose, vc) -> {
 				Matrix4f viewFromLens = new Matrix4f(pose.pose()).mul(lensLocal);
 				OcularPlaneBasis basis = resolveViewFacingOcularBasis(viewFromLens);
@@ -518,7 +520,11 @@ public final class WeaponOpticReticleRenderer {
 				&& isMagnifiedOcular3DActive(opticId, ws.isBackupIronsActive(), ws.adsProgress01(), ws.isCustomizeMode())
 				&& ws.adsProgress01() >= MAGNIFIED_SCOPE_ADS_THRESHOLD) {
 				String hint = "4×  [Колесо / LCtrl+ПКМ: 1×]";
-				gfx.centeredText(mc.font, hint, screenW / 2, screenH - 38, 0x99CBD6E2);
+				int tw = mc.font.width(hint);
+				int bx = (screenW - tw) / 2 - 5;
+				int by = 6;
+				gfx.fill(bx, by, bx + tw + 10, by + 13, 0x88081016);
+				gfx.centeredText(mc.font, hint, screenW / 2, by + 3, 0xDDE6F0F8);
 			}
 		}
 

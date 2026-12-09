@@ -6,6 +6,7 @@ import com.sector0.client.input.ParkourController;
 import com.sector0.client.net.Sector0Network;
 import com.sector0.client.protocol.Sector0Messages;
 import com.sector0.client.protocol.Sector0Messages.PlayerMovementEvent;
+import com.sector0.client.protocol.Sector0Messages.WeaponActionRequest;
 import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
 import com.sector0.client.weapon.WeaponClientState;
 import com.sector0.client.weapon.WeaponSpecLoader.PlayerStance;
@@ -46,18 +47,22 @@ public abstract class LivingEntityJumpMixin {
 			&& Sector0ClientMod.worldState().localSeat().isEmpty()
 			&& !ws.physics().isRolling()
 			&& ws.getLocalStance() != PlayerStance.PRONE
-			&& mc.options.keyUp.isDown()
-			&& parkour.canStart()
-			&& (creativeOrSpec || ws.canLocalPlayerJump())) {
+			&& (mc.options.keyUp.isDown() || (player.input != null && player.input.keyPresses.forward()))
+			&& parkour.canStart()) {
 			SolidBlockQuery solid = (bx, by, bz) -> !mc.level.getBlockState(new BlockPos(bx, by, bz))
 				.getCollisionShape(mc.level, new BlockPos(bx, by, bz)).isEmpty();
 			ParkourController.ProbeResult probe = ParkourController.probeGrounded(
 				player.getX(), player.getY(), player.getZ(), player.getYRot(), true, solid
 			);
-			if (probe.isValid() && parkour.start(probe, player.getX(), player.getY(), player.getZ())) {
-				ws.setAdsActive(false);
-				ws.setHoldBreathActive(false);
-				ws.setCustomizeMode(false, -1);
+			if (probe.isValid()
+				&& (creativeOrSpec || ws.canLocalParkour(probe.kind().legStaminaCost(), probe.kind().armStaminaCost()))
+				&& parkour.start(probe, player.getX(), player.getY(), player.getZ())) {
+				ws.consumeLocalParkour(creativeOrSpec, probe.kind().legStaminaCost(), probe.kind().armStaminaCost());
+				ws.cancelForParkour();
+				if (ws.isCustomizeMode()) {
+					ws.setCustomizeMode(false, -1);
+					Sector0Network.send(new WeaponActionRequest(WeaponClientState.ACTION_TOGGLE_CUSTOMIZE, (byte) -1));
+				}
 				int flags = buildJumpMovementFlags(ws);
 				byte dxQ = (byte) Math.clamp(Math.round(probe.dirX() * 127.0f), -127, 127);
 				byte dzQ = (byte) Math.clamp(Math.round(probe.dirZ() * 127.0f), -127, 127);

@@ -2671,7 +2671,8 @@ public final class Sector0Keybinds {
 		}
 
 		// Tactical Prone (Z) + Crouch (LShift) + Stand (Space) with ceiling clearance validation
-		boolean jumpDown = client.options.keyJump.isDown();
+		boolean qaJumpDown = QaBridgeServer.isActive() && QaBridgeServer.controlState().sampleMovementHolds(nowMs).jump();
+		boolean jumpDown = client.options.keyJump.isDown() || qaJumpDown;
 		boolean jumpRising = jumpDown && !prevJumpDown;
 		boolean shiftRising = shiftDown && !prevShiftDown;
 		prevJumpDown = jumpDown;
@@ -2722,14 +2723,15 @@ public final class Sector0Keybinds {
 		boolean creativeOrSpec = player.isCreative() || player.isSpectator();
 		if (!player.onGround() && jumpRising && parkour.isReadyForAirborneDoubleSpace()
 			&& solidParkour != null && !player.isInWater() && !player.isSpectator()
-			&& !ws.physics().isRolling() && ws.getLocalStance() != PlayerStance.PRONE
-			&& (creativeOrSpec || ws.canLocalPlayerJump())) {
+			&& !ws.physics().isRolling() && ws.getLocalStance() != PlayerStance.PRONE) {
 			ParkourController.ProbeResult climb2b = ParkourController.probeAirborneClimb2B(
 				player.getX(), player.getY(), player.getZ(), player.getYRot(), solidParkour
 			);
-			if (climb2b.isValid() && parkour.start(climb2b, player.getX(), player.getY(), player.getZ())) {
-				ws.setAdsActive(false);
-				ws.setHoldBreathActive(false);
+			if (climb2b.isValid()
+				&& (creativeOrSpec || ws.canLocalParkour(climb2b.kind().legStaminaCost(), climb2b.kind().armStaminaCost()))
+				&& parkour.start(climb2b, player.getX(), player.getY(), player.getZ())) {
+				ws.consumeLocalParkour(creativeOrSpec, climb2b.kind().legStaminaCost(), climb2b.kind().armStaminaCost());
+				ws.cancelForParkour();
 				if (ws.isCustomizeMode()) {
 					ws.setCustomizeMode(false, -1);
 					Sector0Network.send(new WeaponActionRequest(WeaponClientState.ACTION_TOGGLE_CUSTOMIZE, (byte) -1));

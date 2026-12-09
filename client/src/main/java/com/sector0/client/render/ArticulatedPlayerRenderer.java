@@ -442,7 +442,7 @@ public final class ArticulatedPlayerRenderer {
 		String leftId = EquipmentAssetRegistry.resolveHeldItemId(state.leftHandItemStack).orElse(null);
 		PeerUavVisualEntry peerUav = worldState != null ? worldState.peerUavVisual(state.id).orElse(null) : null;
 		PeerRadioVisual peerRadio = radioState != null ? radioState.peerVisual(state.id).orElse(null) : null;
-		if (rightId == null && leftId == null) {
+		if (!isLocal && rightId == null && leftId == null) {
 			if (peerUav != null && EquipmentWorldRenderer.isAnySector0VisualItemId(peerUav.heldItemId())) {
 				if (state.mainArm == HumanoidArm.RIGHT) {
 					rightId = peerUav.heldItemId();
@@ -667,10 +667,11 @@ public final class ArticulatedPlayerRenderer {
 			&& input.actionKind() <= Sector0Messages.BODY_ACTION_CLIMB_2B;
 		boolean rifleShoulderIkActive = input.holdingFirearm() && !gearHandsBusy && !parkour1P;
 		boolean vanillaHeldFallback = !parkour1P && isLocalHoldingVanillaOnlyItem(player, ws, gearHandsBusy);
-		boolean hideTorsoDuringRollPeak = input.rolling()
-			&& ArticulatedPlayerPose.computeFirstPersonRollHideTorso(input.rollProgress01());
+		boolean hideTorsoDuringRollOrProne = (input.rolling()
+			&& ArticulatedPlayerPose.computeFirstPersonRollHideTorso(input.rollProgress01()))
+			|| (rifleShoulderIkActive && input.proneTransition01() > 0.35f);
 		FirstPersonVisibilityMask mask = ArticulatedPlayerPose.resolveUnifiedFirstPersonMask(
-			rifleShoulderIkActive, vanillaHeldFallback, hideTorsoDuringRollPeak
+			rifleShoulderIkActive, vanillaHeldFallback, hideTorsoDuringRollOrProne
 		);
 
 		// In prone, shift body rearward by 0.64 m so shoulders sit cleanly under chin (ZERO torso slab in front of face!).
@@ -1136,7 +1137,7 @@ public final class ArticulatedPlayerRenderer {
 			ws.isLocalCrawling(),
 			ws.physics().isRolling(),
 			ws.physics().isRollProne(),
-			!player.onGround(),
+			!player.onGround() && !player.getAbilities().flying,
 			isEntityDowned(player.getId(), player.getId(), worldState),
 			0,
 			actKind, actProg,

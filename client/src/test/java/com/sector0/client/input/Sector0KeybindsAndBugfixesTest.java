@@ -95,4 +95,63 @@ final class Sector0KeybindsAndBugfixesTest {
 		// 1P cold breath offset pushed cleanly ahead (>= 0.40 m) so sprint never walks into own cloud
 		assertTrue(ColdBreathController.computeMouthEmitOffset(true, 0.0f).forwardM() >= 0.40f);
 	}
+
+	@Test
+	void survivalAirborneClimbIgnoresJumpCooldownChecksArmStaminaAndCancelsReload() {
+		WeaponClientState ws = new WeaponClientState();
+		ws.syncHeldItemFromPlayer("ak12_2023", new String[] {"", "", "", "", "mag_ak12_30"}, 1, 10, 30, false, 1);
+		ws.stepVisualTimers(0.85f, 1.0f, 1.0f, 0.0f, false, false);
+		// Immediate Survival jump sets jumpCooldownS = 0.20s so canLocalPlayerJump() is false,
+		// yet airborne 2B wall climb must STILL be permitted while leg & arm stamina suffice!
+		assertTrue(ws.consumeLocalJump(false).allowed());
+		assertFalse(ws.canLocalPlayerJump(), "Normal jump cooldown is active right after takeoff");
+		assertTrue(ws.canLocalParkour(
+			ParkourController.MoveKind.CLIMB_2B.legStaminaCost(),
+			ParkourController.MoveKind.CLIMB_2B.armStaminaCost()
+		), "Airborne 2B wall climb must ignore jumpCooldownS in Survival");
+
+		float legBefore = ws.legStamina01();
+		float armBefore = ws.armStamina01();
+		ws.consumeLocalParkour(false,
+			ParkourController.MoveKind.CLIMB_2B.legStaminaCost(),
+			ParkourController.MoveKind.CLIMB_2B.armStaminaCost());
+		assertTrue(ws.legStamina01() < legBefore && ws.armStamina01() < armBefore,
+			"Parkour must consume both leg and arm stamina on client matching server");
+
+		// Parkour start immediately cancels active reload & ADS locally
+		ws.onWeaponStateSync(new com.sector0.client.protocol.Sector0Messages.WeaponStateSync(
+			"ak12_2023", 1, "mag_ak12_30", 10, 30, 1, 0, false, 0, 1, 1800,
+			java.util.List.of("", "", "", "", "mag_ak12_30"), 0
+		), 1000L);
+		assertTrue(ws.isReloading());
+		ws.cancelForParkour();
+		assertFalse(ws.isReloading(), "Parkour start must immediately cancel client reload state");
+	}
+
+	@Test
+	void allBlock7ElevenLabsAudioAssetsExistWithValidOggHeader() throws Exception {
+		String[] assets = {
+			"player/voice/jump_effort_1.ogg", "player/voice/jump_effort_2.ogg",
+			"player/voice/jump_effort_3.ogg", "player/voice/jump_effort_4.ogg",
+			"player/land_heavy_1.ogg", "player/land_heavy_2.ogg", "player/land_heavy_3.ogg",
+			"player/mantle_grab_1.ogg", "player/mantle_grab_2.ogg", "player/mantle_grab_3.ogg",
+			"player/vault_whoosh_1.ogg", "player/vault_whoosh_2.ogg", "player/vault_whoosh_3.ogg",
+			"player/climb_heave_1.ogg", "player/climb_heave_2.ogg", "player/climb_heave_3.ogg",
+			"weapon/ak12_shot_near_1.ogg", "weapon/ak12_shot_near_2.ogg",
+			"weapon/ak12_shot_near_3.ogg", "weapon/ak12_shot_near_4.ogg",
+			"weapon/m4a1_shot_near_1.ogg", "weapon/m4a1_shot_near_2.ogg",
+			"weapon/m4a1_shot_near_3.ogg", "weapon/m4a1_shot_near_4.ogg"
+		};
+		for (String rel : assets) {
+			try (var in = Sector0KeybindsAndBugfixesTest.class.getResourceAsStream("/assets/sector0/sounds/" + rel)) {
+				assertNotNull(in, "Missing audio asset: " + rel);
+				byte[] hdr = in.readNBytes(4);
+				assertEquals(4, hdr.length, "Truncated Ogg asset: " + rel);
+				assertEquals('O', hdr[0], "Invalid OggS magic in " + rel);
+				assertEquals('g', hdr[1], "Invalid OggS magic in " + rel);
+				assertEquals('g', hdr[2], "Invalid OggS magic in " + rel);
+				assertEquals('S', hdr[3], "Invalid OggS magic in " + rel);
+			}
+		}
+	}
 }

@@ -136,7 +136,7 @@ public final class WeaponWorldRenderer {
 			return false;
 		}
 		float r = (float) Math.hypot(qx - lensCenterX, qy - lensCenterY);
-		float lensTan = (ocularRadiusU * 1.12f) / (eyeZ - lensRearZ);
+		float lensTan = (ocularRadiusU * 1.18f) / (eyeZ - lensRearZ);
 		return (r / dz) < lensTan;
 	}
 

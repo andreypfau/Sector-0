@@ -32,19 +32,23 @@ public final class ParkourController {
 	private static final float POST_LANDING_GRACE_S = 0.40f;
 
 	public enum MoveKind {
-		NONE(Sector0Messages.BODY_ACTION_NONE, -1, 0.0f),
-		MANTLE_1B(Sector0Messages.BODY_ACTION_MANTLE_1B, Sector0Messages.MOVEMENT_EVENT_MANTLE_1B, MANTLE_DURATION_S),
-		VAULT_1B(Sector0Messages.BODY_ACTION_VAULT_1B, Sector0Messages.MOVEMENT_EVENT_VAULT_1B, VAULT_DURATION_S),
-		CLIMB_2B(Sector0Messages.BODY_ACTION_CLIMB_2B, Sector0Messages.MOVEMENT_EVENT_CLIMB_2B, CLIMB_2B_DURATION_S);
+		NONE(Sector0Messages.BODY_ACTION_NONE, -1, 0.0f, 0.0f, 0.0f),
+		MANTLE_1B(Sector0Messages.BODY_ACTION_MANTLE_1B, Sector0Messages.MOVEMENT_EVENT_MANTLE_1B, MANTLE_DURATION_S, 8.0f, 6.0f),
+		VAULT_1B(Sector0Messages.BODY_ACTION_VAULT_1B, Sector0Messages.MOVEMENT_EVENT_VAULT_1B, VAULT_DURATION_S, 11.0f, 9.0f),
+		CLIMB_2B(Sector0Messages.BODY_ACTION_CLIMB_2B, Sector0Messages.MOVEMENT_EVENT_CLIMB_2B, CLIMB_2B_DURATION_S, 16.0f, 18.0f);
 
 		private final int bodyActionKind;
 		private final int movementEventKind;
 		private final float durationS;
+		private final float legStaminaCost;
+		private final float armStaminaCost;
 
-		MoveKind(int bodyActionKind, int movementEventKind, float durationS) {
+		MoveKind(int bodyActionKind, int movementEventKind, float durationS, float legStaminaCost, float armStaminaCost) {
 			this.bodyActionKind = bodyActionKind;
 			this.movementEventKind = movementEventKind;
 			this.durationS = durationS;
+			this.legStaminaCost = legStaminaCost;
+			this.armStaminaCost = armStaminaCost;
 		}
 
 		public int bodyActionKind() {
@@ -57,6 +61,14 @@ public final class ParkourController {
 
 		public float durationS() {
 			return durationS;
+		}
+
+		public float legStaminaCost() {
+			return legStaminaCost;
+		}
+
+		public float armStaminaCost() {
+			return armStaminaCost;
 		}
 	}
 

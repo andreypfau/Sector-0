@@ -52,6 +52,7 @@ public abstract class GameRendererMixin {
 	private void sector0$latchFrameTimestamp(DeltaTracker deltaTracker, CallbackInfo ci) {
 		Sector0WorldRenderer.updateFrameTimeNs();
 		WeaponWorldRenderer.stepWeaponAnimationGraphUnconditional(this.minecraft);
+		EquipmentWorldRenderer.stepMedicalAndProvisionAnimationsUnconditional(this.minecraft);
 	}
 
 	@Inject(method = "update(Lnet/minecraft/client/DeltaTracker;)V", at = @At("TAIL"))
