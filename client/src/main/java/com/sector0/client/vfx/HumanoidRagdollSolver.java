@@ -66,11 +66,29 @@ public final class HumanoidRagdollSolver {
 	private static final float TORSO_LEN = 0.72f;
 	private static final float ARM_LEN = 0.68f;
 	private static final float HEAD_OFFSET_Y = 0.34f;
-	private static final int PBD_SUBSTEPS = 2;
-	private static final int PBD_CONSTRAINT_ITERS = 8;
+	private static final int PBD_SUBSTEPS = 4;
+	private static final int PBD_CONSTRAINT_ITERS = 6;
+	private static final int PBD_SEPARATION_ITERS = 4;
+	private static final float FLOOR_PROBE_HEADROOM_M = 0.18f;
+	private static final float GROUNDED_INV_MASS_SCALE = 0.15f;
+	private static final float MIN_DIST_COMPLIANCE = 0.00025f;
+	private static final float BILATERAL_COMPLIANCE = 0.00040f;
+	private static final float MICRO_VIBRATION_SPEED_MPS = 0.25f;
+	private static final float SLEEP_HYSTERESIS_S = 0.35f;
 
-	private static final float[] NODE_CLEARANCE = {
-		0.14f, 0.15f, 0.23f, 0.11f, 0.11f, 0.12f, 0.12f
+	static final float[] NODE_CLEARANCE = {
+		0.16f, 0.17f, 0.24f, 0.13f, 0.13f, 0.14f, 0.14f
+	};
+	private static final int[][] BONE_PAIRS = {
+		{N_PELVIS, N_CHEST},
+		{N_CHEST, N_HEAD},
+		{N_CHEST, N_LHAND},
+		{N_CHEST, N_RHAND},
+		{N_PELVIS, N_LFOOT},
+		{N_PELVIS, N_RFOOT}
+	};
+	private static final float[] BONE_MID_CLEARANCE = {
+		0.15f, 0.16f, 0.12f, 0.12f, 0.13f, 0.13f
 	};
 	private static final int[] GIB_PALETTE = {0xFF8C0D12, 0xFFB0141A, 0xFF6B080B, 0xFF5A0609};
 	private static final int COL_BLOOD_SOAK = 0xFF5A090D;
@@ -167,14 +185,24 @@ public final class HumanoidRagdollSolver {
 		private final double[] preY = new double[NODE_COUNT];
 		private final double[] preZ = new double[NODE_COUNT];
 		private final double[] floorY = new double[NODE_COUNT];
+		private final double[] restFloorY = new double[NODE_COUNT];
+		private final boolean[] hitGround = new boolean[NODE_COUNT];
+		private final boolean[] hitCeiling = new boolean[NODE_COUNT];
+		private final boolean[] hitWall = new boolean[NODE_COUNT];
+		private final double[] wallNx = new double[NODE_COUNT];
+		private final double[] wallNz = new double[NODE_COUNT];
+		private final double[] mtvScratch = new double[6];
+		byte faceUpLatch; // 0 = unset, +1 = face-up (+spanDot), -1 = face-down (-spanDot)
+		private float lowEnergyTimerS;
 		boolean resting;
 
 		public void initStanding(double footX, double footY, double footZ, float yawRad) {
 			double fx = Double.isFinite(footX) ? footX : 0.0;
 			double fy = Double.isFinite(footY) ? footY : 0.0;
 			double fz = Double.isFinite(footZ) ? footZ : 0.0;
-			float sinY = (float) Math.sin(yawRad);
-			float cosY = (float) Math.cos(yawRad);
+			float safeYaw = Float.isFinite(yawRad) ? yawRad : 0.0f;
+			float sinY = (float) Math.sin(safeYaw);
+			float cosY = (float) Math.cos(safeYaw);
 			float rightX = cosY;
 			float rightZ = -sinY;
 			float fwdX = sinY;
@@ -182,7 +210,7 @@ public final class HumanoidRagdollSolver {
 
 			// Exact rest-length initialization with natural forward/lateral lean:
 			// zero pre-loaded spring bounce on tick 0, yet reliably buckles at hips & torso to collapse flat on drop.
-			double footY0 = fy + 0.12;
+			double footY0 = fy + NODE_CLEARANCE[N_LFOOT];
 			double pelvisY = footY0 + 0.7017;
 			double chestX = fx + fwdX * 0.11 + rightX * 0.03;
 			double chestY = pelvisY + 0.7109;
@@ -194,16 +222,25 @@ public final class HumanoidRagdollSolver {
 			setNode(N_RHAND, chestX + rightX * 0.34, chestY - 0.5889, chestZ + rightZ * 0.34);
 			setNode(N_LFOOT, fx - rightX * 0.14 - fwdX * 0.08, footY0, fz - rightZ * 0.14 - fwdZ * 0.08);
 			setNode(N_RFOOT, fx + rightX * 0.14 - fwdX * 0.08, footY0, fz + rightZ * 0.14 - fwdZ * 0.08);
+			for (int i = 0; i < NODE_COUNT; i++) {
+				floorY[i] = Double.NEGATIVE_INFINITY;
+				restFloorY[i] = Double.NEGATIVE_INFINITY;
+			}
+			faceUpLatch = 0;
+			lowEnergyTimerS = 0.0f;
 			resting = false;
 		}
 
 		void setNode(int idx, double nx, double ny, double nz) {
-			prevX[idx] = nx;
-			prevY[idx] = ny;
-			prevZ[idx] = nz;
-			x[idx] = nx;
-			y[idx] = ny;
-			z[idx] = nz;
+			double sx = Double.isFinite(nx) ? nx : 0.0;
+			double sy = Double.isFinite(ny) ? ny : 0.0;
+			double sz = Double.isFinite(nz) ? nz : 0.0;
+			prevX[idx] = sx;
+			prevY[idx] = sy;
+			prevZ[idx] = sz;
+			x[idx] = sx;
+			y[idx] = sy;
+			z[idx] = sz;
 			vx[idx] = 0.0f;
 			vy[idx] = 0.0f;
 			vz[idx] = 0.0f;
@@ -220,6 +257,7 @@ public final class HumanoidRagdollSolver {
 				vy[i] = clamp(vy[i] + sy * topScale, -MAX_NODE_SPEED_MPS, MAX_NODE_SPEED_MPS);
 				vz[i] = clamp(vz[i] + sz * topScale - jitter * 0.8f, -MAX_NODE_SPEED_MPS, MAX_NODE_SPEED_MPS);
 			}
+			lowEnergyTimerS = 0.0f;
 			resting = false;
 		}
 
@@ -238,11 +276,38 @@ public final class HumanoidRagdollSolver {
 			vx[idx] = clamp(vx[idx] + finite(dvx), -MAX_NODE_SPEED_MPS, MAX_NODE_SPEED_MPS);
 			vy[idx] = clamp(vy[idx] + finite(dvy), -MAX_NODE_SPEED_MPS, MAX_NODE_SPEED_MPS);
 			vz[idx] = clamp(vz[idx] + finite(dvz), -MAX_NODE_SPEED_MPS, MAX_NODE_SPEED_MPS);
+			lowEnergyTimerS = 0.0f;
 			resting = false;
 		}
 
 		private boolean isNodeOnGround(int idx) {
-			return Double.isFinite(floorY[idx]) && y[idx] <= floorY[idx] + NODE_CLEARANCE[idx] + 0.025;
+			return hitGround[idx]
+				|| (Double.isFinite(floorY[idx]) && y[idx] <= floorY[idx] + NODE_CLEARANCE[idx] + 0.025);
+		}
+
+		private boolean shouldWakeFromRest(SolidBlockQuery world, List<WorldObb> vehicleObbs) {
+			for (int i = 0; i < NODE_COUNT; i++) {
+				if (Double.isFinite(restFloorY[i])) {
+					OptionalDouble below = world.surfaceHeightBelow(x[i], y[i] + FLOOR_PROBE_HEADROOM_M, z[i], 1.2);
+					double curFloor = (below.isPresent() && Double.isFinite(below.getAsDouble()))
+						? below.getAsDouble()
+						: Double.NEGATIVE_INFINITY;
+					if (!Double.isFinite(curFloor) || curFloor < restFloorY[i] - 0.05) {
+						return true;
+					}
+				}
+				if (resolveVoxelSphere(world, x[i], y[i], z[i], NODE_CLEARANCE[i] - 0.015, mtvScratch)) {
+					return true;
+				}
+				if (vehicleObbs != null && !vehicleObbs.isEmpty()) {
+					for (WorldObb obb : vehicleObbs) {
+						if (obb.containsPoint(x[i], y[i], z[i], NODE_CLEARANCE[i])) {
+							return true;
+						}
+					}
+				}
+			}
+			return false;
 		}
 
 		public void step(float dt, SolidBlockQuery world, List<WorldObb> vehicleObbs) {
@@ -254,23 +319,42 @@ public final class HumanoidRagdollSolver {
 				prevY[i] = y[i];
 				prevZ[i] = z[i];
 			}
-			if (resting && world != null) {
-				OptionalDouble below = world.surfaceHeightBelow(x[N_PELVIS], y[N_PELVIS] + 0.65, z[N_PELVIS], 1.2);
-				if (below.isPresent() && Math.abs(y[N_PELVIS] - (below.getAsDouble() + NODE_CLEARANCE[N_PELVIS])) < 0.20) {
+			if (resting) {
+				if (world != null && shouldWakeFromRest(world, vehicleObbs)) {
+					resting = false;
+					lowEnergyTimerS = 0.0f;
+				} else {
 					return;
 				}
-				resting = false;
 			}
 
 			float subDt = dt / PBD_SUBSTEPS;
+			if (!Float.isFinite(subDt) || subDt <= 1e-6f) {
+				return;
+			}
 			float invSubDt = 1.0f / subDt;
+			float airDrag = Math.max(0.0f, 1.0f - 0.6f * subDt);
+			float subDtSq = subDt * subDt;
+			float minDistStiff = Math.min(0.42f, 1.0f / (1.0f + MIN_DIST_COMPLIANCE / subDtSq));
+			float bilateralStiff = Math.min(0.35f, 1.0f / (1.0f + BILATERAL_COMPLIANCE / subDtSq));
+			float floorViscous = (float) Math.pow(0.36, subDt / 0.05);
+			float floorCoulombDrop = 0.55f * GRAVITY_MPS2 * subDt;
+			float wallSlideDamp = Math.max(0.0f, 1.0f - 14.0f * subDt);
+
 			for (int s = 0; s < PBD_SUBSTEPS; s++) {
 				for (int i = 0; i < NODE_COUNT; i++) {
 					preX[i] = x[i];
 					preY[i] = y[i];
 					preZ[i] = z[i];
+					hitGround[i] = false;
+					hitCeiling[i] = false;
+					hitWall[i] = false;
+					wallNx[i] = 0.0;
+					wallNz[i] = 0.0;
 
-					vy[i] -= GRAVITY_MPS2 * subDt;
+					vy[i] = finite(vy[i]) - GRAVITY_MPS2 * subDt;
+					vx[i] = finite(vx[i]);
+					vz[i] = finite(vz[i]);
 					float spd = (float) Math.sqrt(vx[i] * vx[i] + vy[i] * vy[i] + vz[i] * vz[i]);
 					if (spd > MAX_NODE_SPEED_MPS) {
 						float k = MAX_NODE_SPEED_MPS / spd;
@@ -281,66 +365,42 @@ public final class HumanoidRagdollSolver {
 					x[i] += vx[i] * subDt;
 					y[i] += vy[i] * subDt;
 					z[i] += vz[i] * subDt;
+					if (!Double.isFinite(x[i]) || !Double.isFinite(y[i]) || !Double.isFinite(z[i])) {
+						x[i] = preX[i];
+						y[i] = preY[i];
+						z[i] = preZ[i];
+						vx[i] = 0.0f;
+						vy[i] = 0.0f;
+						vz[i] = 0.0f;
+					}
 
 					if (world != null) {
-						double probeY = Math.max(preY[i], y[i]) + 0.65;
-						OptionalDouble floor = world.surfaceHeightBelow(x[i], probeY, z[i], 3.5);
-						floorY[i] = floor.isPresent() ? floor.getAsDouble() : Double.NEGATIVE_INFINITY;
+						// Swept 3D wall/voxel MTV pushout BEFORE floor support query so brushing a wall
+						// pushes the node clear of the wall column before probing surfaceHeightBelow.
+						sweepNodeVoxels(world, i);
+						OptionalDouble floor = world.surfaceHeightBelow(x[i], y[i] + FLOOR_PROBE_HEADROOM_M, z[i], 3.5);
+						floorY[i] = (floor.isPresent() && Double.isFinite(floor.getAsDouble()))
+							? floor.getAsDouble()
+							: Double.NEGATIVE_INFINITY;
 					} else {
 						floorY[i] = Double.NEGATIVE_INFINITY;
 					}
 				}
 
+				// Phase 1: hard structural bone constraints + 3D voxel/floor/OBB collision projection.
 				for (int iter = 0; iter < PBD_CONSTRAINT_ITERS; iter++) {
-					constrainDist(N_PELVIS, N_CHEST, TORSO_LEN, 0.9f);
-					constrainDist(N_CHEST, N_HEAD, HEAD_OFFSET_Y, 0.95f);
-					constrainDist(N_CHEST, N_LHAND, ARM_LEN, 0.85f);
-					constrainDist(N_CHEST, N_RHAND, ARM_LEN, 0.85f);
-					constrainDist(N_PELVIS, N_LFOOT, LEG_LEN, 0.88f);
-					constrainDist(N_PELVIS, N_RFOOT, LEG_LEN, 0.88f);
-
-					// Anatomical joint-angle & non-overlap limits: legs cannot fold over torso/head,
-					// arms cannot clip into head/pelvis, and left/right limbs cannot stack or cross.
-					constrainMinDist(N_HEAD, N_PELVIS, 0.88f);
-					constrainMinDist(N_CHEST, N_LFOOT, 1.08f);
-					constrainMinDist(N_CHEST, N_RFOOT, 1.08f);
-					constrainMinDist(N_HEAD, N_LFOOT, 1.32f);
-					constrainMinDist(N_HEAD, N_RFOOT, 1.32f);
-					constrainMinDist(N_PELVIS, N_LHAND, 0.38f);
-					constrainMinDist(N_PELVIS, N_RHAND, 0.38f);
-					constrainMinDist(N_HEAD, N_LHAND, 0.52f);
-					constrainMinDist(N_HEAD, N_RHAND, 0.52f);
-					constrainMinDist(N_LFOOT, N_RFOOT, 0.30f);
-					constrainMinDist(N_LHAND, N_RHAND, 0.54f);
-					constrainMinDist(N_LHAND, N_LFOOT, 0.62f);
-					constrainMinDist(N_RHAND, N_RFOOT, 0.62f);
-					constrainMinDist(N_LHAND, N_RFOOT, 0.62f);
-					constrainMinDist(N_RHAND, N_LFOOT, 0.62f);
-					enforceBilateralSides();
-
-					for (int i = 0; i < NODE_COUNT; i++) {
-						if (Double.isFinite(floorY[i])) {
-							double minY = floorY[i] + NODE_CLEARANCE[i];
-							if (y[i] < minY) {
-								y[i] = minY;
-							}
-						}
-						if (vehicleObbs != null && !vehicleObbs.isEmpty()) {
-							for (WorldObb obb : vehicleObbs) {
-								if (obb.containsPoint(x[i], y[i], z[i], NODE_CLEARANCE[i])) {
-									double[] pushed = pushPointOutOfObb(obb, x[i], y[i], z[i], NODE_CLEARANCE[i]);
-									x[i] = pushed[0];
-									y[i] = pushed[1];
-									z[i] = pushed[2];
-								}
-							}
-						}
-					}
+					solveBoneLengths();
+					resolveMidpointVoxels(world, true);
+					resolveAllNodeCollisions(world, vehicleObbs, true);
 				}
 
-				// True PBD velocity derivation: inelastic ground impact (zero floor bounce) + Coulomb friction.
+				// XPBD split-impulse velocity derivation BEFORE soft separation constraints:
+				// constrainMinDist & enforceBilateralSides position deltas can never inject velocity.
+				boolean torsoSupportedNow = (world == null)
+					|| ((isNodeOnGround(N_PELVIS) || hitWall[N_PELVIS])
+						&& (isNodeOnGround(N_CHEST) || hitWall[N_CHEST]));
 				for (int i = 0; i < NODE_COUNT; i++) {
-					boolean onGround = false;
+					boolean onGround = hitGround[i];
 					if (Double.isFinite(floorY[i])) {
 						double minY = floorY[i] + NODE_CLEARANCE[i];
 						if (y[i] <= minY + 0.020) {
@@ -350,40 +410,402 @@ public final class HumanoidRagdollSolver {
 							onGround = true;
 						}
 					}
-					float nvx = (float) ((x[i] - preX[i]) * invSubDt) * 0.985f;
-					float nvy = (float) ((y[i] - preY[i]) * invSubDt) * 0.985f;
-					float nvz = (float) ((z[i] - preZ[i]) * invSubDt) * 0.985f;
-					if (onGround) {
-						nvx *= 0.58f;
-						nvz *= 0.58f;
+					float nvx = finite((float) ((x[i] - preX[i]) * invSubDt)) * airDrag;
+					float nvy = finite((float) ((y[i] - preY[i]) * invSubDt)) * airDrag;
+					float nvz = finite((float) ((z[i] - preZ[i]) * invSubDt)) * airDrag;
+
+					if (hitCeiling[i] && nvy > 0.0f) {
 						nvy = 0.0f;
-						if (nvx * nvx + nvz * nvz < 0.02f) {
+					}
+					if (hitWall[i]) {
+						double wLen = Math.hypot(wallNx[i], wallNz[i]);
+						if (wLen > 1e-9) {
+							float wnx = (float) (wallNx[i] / wLen);
+							float wnz = (float) (wallNz[i] / wLen);
+							float vn = nvx * wnx + nvz * wnz;
+							// Zero-bounce inelastic wall contact (v_n = 0) + strong tangential sliding friction.
+							nvx = (nvx - vn * wnx) * wallSlideDamp;
+							nvz = (nvz - vn * wnz) * wallSlideDamp;
+							if (nvy > 0.0f) {
+								nvy = 0.0f;
+							} else {
+								nvy *= wallSlideDamp;
+							}
+						}
+					}
+					if (onGround) {
+						nvy = 0.0f;
+						float horizSpd = (float) Math.hypot(nvx, nvz);
+						if (horizSpd > 1e-5f) {
+							float coulomb = torsoSupportedNow ? floorCoulombDrop : (floorCoulombDrop * 0.25f);
+							float newSpd = Math.max(0.0f, horizSpd * floorViscous - coulomb);
+							float scale = newSpd / horizSpd;
+							nvx *= scale;
+							nvz *= scale;
+						} else {
 							nvx = 0.0f;
 							nvz = 0.0f;
 						}
 					}
-					vx[i] = clamp(nvx, -MAX_NODE_SPEED_MPS, MAX_NODE_SPEED_MPS);
-					vy[i] = clamp(nvy, -MAX_NODE_SPEED_MPS, MAX_NODE_SPEED_MPS);
-					vz[i] = clamp(nvz, -MAX_NODE_SPEED_MPS, MAX_NODE_SPEED_MPS);
+
+					float spdSq = nvx * nvx + nvy * nvy + nvz * nvz;
+					if (torsoSupportedNow && spdSq < MICRO_VIBRATION_SPEED_MPS * MICRO_VIBRATION_SPEED_MPS) {
+						if (onGround || hitWall[i]) {
+							nvx *= 0.45f;
+							nvy *= 0.45f;
+							nvz *= 0.45f;
+							if (nvx * nvx + nvy * nvy + nvz * nvz < 0.006f) {
+								nvx = 0.0f;
+								nvy = 0.0f;
+								nvz = 0.0f;
+							}
+						} else {
+							nvx *= 0.65f;
+							nvz *= 0.65f;
+							if (nvy > 0.0f) {
+								nvy *= 0.45f;
+							}
+						}
+					}
+
+					vx[i] = clamp(finite(nvx), -MAX_NODE_SPEED_MPS, MAX_NODE_SPEED_MPS);
+					vy[i] = clamp(finite(nvy), -MAX_NODE_SPEED_MPS, MAX_NODE_SPEED_MPS);
+					vz[i] = clamp(finite(nvz), -MAX_NODE_SPEED_MPS, MAX_NODE_SPEED_MPS);
+				}
+
+				// Phase 2: split-impulse positional-only anatomical separation + re-project bones & collisions.
+				for (int iter = 0; iter < PBD_SEPARATION_ITERS; iter++) {
+					solveAnatomicalSeparation(minDistStiff, bilateralStiff);
+					solveBoneLengths();
+					resolveMidpointVoxels(world, false);
+					resolveAllNodeCollisions(world, vehicleObbs, false);
 				}
 			}
 
 			float maxSpeedSq = 0.0f;
 			for (int i = 0; i < NODE_COUNT; i++) {
+				if (!Double.isFinite(x[i]) || !Double.isFinite(y[i]) || !Double.isFinite(z[i])) {
+					x[i] = prevX[i];
+					y[i] = prevY[i];
+					z[i] = prevZ[i];
+					vx[i] = 0.0f;
+					vy[i] = 0.0f;
+					vz[i] = 0.0f;
+				}
 				float spdSq = vx[i] * vx[i] + vy[i] * vy[i] + vz[i] * vz[i];
 				if (spdSq > maxSpeedSq) {
 					maxSpeedSq = spdSq;
 				}
 			}
-			boolean torsoSupported = (world == null) || isNodeOnGround(N_PELVIS) || isNodeOnGround(N_CHEST);
-			if (maxSpeedSq < 0.018f && torsoSupported) {
-				for (int i = 0; i < NODE_COUNT; i++) {
-					vx[i] = 0.0f;
-					vy[i] = 0.0f;
-					vz[i] = 0.0f;
+			boolean torsoSupported = (world == null)
+				|| ((isNodeOnGround(N_PELVIS) || hitWall[N_PELVIS])
+					&& (isNodeOnGround(N_CHEST) || hitWall[N_CHEST]));
+			if (maxSpeedSq < 0.020f && torsoSupported) {
+				lowEnergyTimerS += dt;
+				if (lowEnergyTimerS >= SLEEP_HYSTERESIS_S - 1e-4f) {
+					for (int i = 0; i < NODE_COUNT; i++) {
+						vx[i] = 0.0f;
+						vy[i] = 0.0f;
+						vz[i] = 0.0f;
+						if (world != null) {
+							OptionalDouble below = world.surfaceHeightBelow(x[i], y[i] + FLOOR_PROBE_HEADROOM_M, z[i], 1.2);
+							restFloorY[i] = (below.isPresent() && Double.isFinite(below.getAsDouble()))
+								? below.getAsDouble()
+								: Double.NEGATIVE_INFINITY;
+						} else {
+							restFloorY[i] = Double.NEGATIVE_INFINITY;
+						}
+					}
+					resting = true;
 				}
-				resting = true;
+			} else {
+				lowEnergyTimerS = 0.0f;
 			}
+		}
+
+		private void solveBoneLengths() {
+			constrainDist(N_PELVIS, N_CHEST, TORSO_LEN, 0.9f);
+			constrainDist(N_CHEST, N_HEAD, HEAD_OFFSET_Y, 0.95f);
+			constrainDist(N_CHEST, N_LHAND, ARM_LEN, 0.85f);
+			constrainDist(N_CHEST, N_RHAND, ARM_LEN, 0.85f);
+			constrainDist(N_PELVIS, N_LFOOT, LEG_LEN, 0.88f);
+			constrainDist(N_PELVIS, N_RFOOT, LEG_LEN, 0.88f);
+		}
+
+		private void solveAnatomicalSeparation(float minDistStiff, float bilateralStiff) {
+			// Anatomical joint-angle & non-overlap limits: legs cannot fold over torso/head,
+			// arms cannot clip into head/pelvis, and left/right limbs cannot stack or cross.
+			constrainMinDist(N_HEAD, N_PELVIS, 0.88f, minDistStiff);
+			constrainMinDist(N_CHEST, N_LFOOT, 1.08f, minDistStiff);
+			constrainMinDist(N_CHEST, N_RFOOT, 1.08f, minDistStiff);
+			constrainMinDist(N_HEAD, N_LFOOT, 1.32f, minDistStiff);
+			constrainMinDist(N_HEAD, N_RFOOT, 1.32f, minDistStiff);
+			constrainMinDist(N_PELVIS, N_LHAND, 0.38f, minDistStiff);
+			constrainMinDist(N_PELVIS, N_RHAND, 0.38f, minDistStiff);
+			constrainMinDist(N_HEAD, N_LHAND, 0.52f, minDistStiff);
+			constrainMinDist(N_HEAD, N_RHAND, 0.52f, minDistStiff);
+			constrainMinDist(N_LFOOT, N_RFOOT, 0.30f, minDistStiff);
+			constrainMinDist(N_LHAND, N_RHAND, 0.54f, minDistStiff);
+			constrainMinDist(N_LHAND, N_LFOOT, 0.62f, minDistStiff);
+			constrainMinDist(N_RHAND, N_RFOOT, 0.62f, minDistStiff);
+			constrainMinDist(N_LHAND, N_RFOOT, 0.62f, minDistStiff);
+			constrainMinDist(N_RHAND, N_LFOOT, 0.62f, minDistStiff);
+			enforceBilateralSides(bilateralStiff);
+		}
+
+		private void sweepNodeVoxels(SolidBlockQuery world, int idx) {
+			double r = NODE_CLEARANCE[idx];
+			double dx = x[idx] - preX[idx];
+			double dy = y[idx] - preY[idx];
+			double dz = z[idx] - preZ[idx];
+			double disp = Math.sqrt(dx * dx + dy * dy + dz * dz);
+			double halfClear = 0.5 * r;
+			if (disp <= halfClear) {
+				if (resolveVoxelSphere(world, x[idx], y[idx], z[idx], r, mtvScratch)) {
+					applyNodeVoxelMtv(idx, true);
+				}
+				return;
+			}
+			int steps = Math.min(16, Math.max(2, (int) Math.ceil(disp / halfClear)));
+			double stepX = dx / steps;
+			double stepY = dy / steps;
+			double stepZ = dz / steps;
+			double cx = preX[idx];
+			double cy = preY[idx];
+			double cz = preZ[idx];
+			for (int k = 0; k < steps; k++) {
+				cx += stepX;
+				cy += stepY;
+				cz += stepZ;
+				if (resolveVoxelSphere(world, cx, cy, cz, r, mtvScratch)) {
+					cx = mtvScratch[0];
+					cy = mtvScratch[1];
+					cz = mtvScratch[2];
+					recordVoxelContact(idx, mtvScratch[3], mtvScratch[4], mtvScratch[5]);
+				}
+			}
+			x[idx] = cx;
+			y[idx] = cy;
+			z[idx] = cz;
+		}
+
+		private void resolveMidpointVoxels(SolidBlockQuery world, boolean recordContacts) {
+			if (world == null) {
+				return;
+			}
+			for (int b = 0; b < BONE_PAIRS.length; b++) {
+				int a = BONE_PAIRS[b][0];
+				int c = BONE_PAIRS[b][1];
+				double mx = 0.5 * (x[a] + x[c]);
+				double my = 0.5 * (y[a] + y[c]);
+				double mz = 0.5 * (z[a] + z[c]);
+				if (!resolveVoxelSphere(world, mx, my, mz, BONE_MID_CLEARANCE[b], mtvScratch)) {
+					continue;
+				}
+				double px = mtvScratch[3];
+				double py = mtvScratch[4];
+				double pz = mtvScratch[5];
+				double pyA = (isNodeOnGround(a) && py > 0.0) ? py * GROUNDED_INV_MASS_SCALE : py;
+				double pyC = (isNodeOnGround(c) && py > 0.0) ? py * GROUNDED_INV_MASS_SCALE : py;
+				x[a] += px;
+				y[a] += pyA;
+				z[a] += pz;
+				x[c] += px;
+				y[c] += pyC;
+				z[c] += pz;
+				if (recordContacts) {
+					recordVoxelContact(a, px, pyA, pz);
+					recordVoxelContact(c, px, pyC, pz);
+				}
+			}
+		}
+
+		private void resolveAllNodeCollisions(SolidBlockQuery world, List<WorldObb> vehicleObbs, boolean recordContacts) {
+			for (int i = 0; i < NODE_COUNT; i++) {
+				if (world != null && resolveVoxelSphere(world, x[i], y[i], z[i], NODE_CLEARANCE[i], mtvScratch)) {
+					applyNodeVoxelMtv(i, recordContacts);
+				}
+				if (Double.isFinite(floorY[i])) {
+					double minY = floorY[i] + NODE_CLEARANCE[i];
+					if (y[i] < minY) {
+						y[i] = minY;
+						if (recordContacts) {
+							hitGround[i] = true;
+						}
+					}
+				}
+				if (vehicleObbs != null && !vehicleObbs.isEmpty()) {
+					for (WorldObb obb : vehicleObbs) {
+						if (obb.containsPoint(x[i], y[i], z[i], NODE_CLEARANCE[i])) {
+							double[] pushed = pushPointOutOfObb(obb, x[i], y[i], z[i], NODE_CLEARANCE[i]);
+							if (Double.isFinite(pushed[0]) && Double.isFinite(pushed[1]) && Double.isFinite(pushed[2])) {
+								if (recordContacts && pushed[1] > y[i] + 1e-6) {
+									hitGround[i] = true;
+								}
+								x[i] = pushed[0];
+								y[i] = pushed[1];
+								z[i] = pushed[2];
+							}
+						}
+					}
+				}
+			}
+		}
+
+		private void applyNodeVoxelMtv(int idx, boolean recordContacts) {
+			x[idx] = mtvScratch[0];
+			y[idx] = mtvScratch[1];
+			z[idx] = mtvScratch[2];
+			if (recordContacts) {
+				recordVoxelContact(idx, mtvScratch[3], mtvScratch[4], mtvScratch[5]);
+			}
+		}
+
+		private void recordVoxelContact(int idx, double px, double py, double pz) {
+			if (Math.hypot(px, pz) > 1e-6) {
+				hitWall[idx] = true;
+				wallNx[idx] += px;
+				wallNz[idx] += pz;
+			}
+			if (py > 1e-6) {
+				hitGround[idx] = true;
+			} else if (py < -1e-6) {
+				hitCeiling[idx] = true;
+			}
+		}
+
+		/**
+		 * Exact 3D sphere-vs-voxel-AABB Minimum Translation Vector (MTV) pushout with internal-face
+		 * suppression so flat floors and wall seams never snag horizontally or vertically.
+		 */
+		private static boolean resolveVoxelSphere(
+			SolidBlockQuery world,
+			double px,
+			double py,
+			double pz,
+			double radius,
+			double[] out
+		) {
+			if (!Double.isFinite(px) || !Double.isFinite(py) || !Double.isFinite(pz) || radius <= 0.0) {
+				return false;
+			}
+			double cx = px;
+			double cy = py;
+			double cz = pz;
+			double totalPushX = 0.0;
+			double totalPushY = 0.0;
+			double totalPushZ = 0.0;
+			double rSq = radius * radius;
+
+			int minBx = (int) Math.floor(cx - radius);
+			int maxBx = (int) Math.floor(cx + radius);
+			int minBy = (int) Math.floor(cy - radius);
+			int maxBy = (int) Math.floor(cy + radius);
+			int minBz = (int) Math.floor(cz - radius);
+			int maxBz = (int) Math.floor(cz + radius);
+
+			for (int by = minBy; by <= maxBy; by++) {
+				for (int bx = minBx; bx <= maxBx; bx++) {
+					for (int bz = minBz; bz <= maxBz; bz++) {
+						if (!world.isSolid(bx, by, bz)) {
+							continue;
+						}
+						double qx = Math.max(bx, Math.min(bx + 1.0, cx));
+						double qy = Math.max(by, Math.min(by + 1.0, cy));
+						double qz = Math.max(bz, Math.min(bz + 1.0, cz));
+						double dx = cx - qx;
+						double dy = cy - qy;
+						double dz = cz - qz;
+						double distSq = dx * dx + dy * dy + dz * dz;
+						if (distSq >= rSq) {
+							continue;
+						}
+
+						double pushX = 0.0;
+						double pushY = 0.0;
+						double pushZ = 0.0;
+						if (distSq > 1e-12) {
+							// Suppress internal shared faces between adjacent solid voxels.
+							if (dx < -1e-9 && world.isSolid(bx - 1, by, bz)) {
+								dx = 0.0;
+							} else if (dx > 1e-9 && world.isSolid(bx + 1, by, bz)) {
+								dx = 0.0;
+							}
+							if (dy < -1e-9 && world.isSolid(bx, by - 1, bz)) {
+								dy = 0.0;
+							} else if (dy > 1e-9 && world.isSolid(bx, by + 1, bz)) {
+								dy = 0.0;
+							}
+							if (dz < -1e-9 && world.isSolid(bx, by, bz - 1)) {
+								dz = 0.0;
+							} else if (dz > 1e-9 && world.isSolid(bx, by, bz + 1)) {
+								dz = 0.0;
+							}
+							double adjDistSq = dx * dx + dy * dy + dz * dz;
+							if (adjDistSq <= 1e-12 || adjDistSq >= rSq) {
+								continue;
+							}
+							double dist = Math.sqrt(adjDistSq);
+							double pen = radius - dist;
+							double scale = pen / dist;
+							pushX = dx * scale;
+							pushY = dy * scale;
+							pushZ = dz * scale;
+						} else {
+							// Sphere center is inside the solid voxel: exit via shallowest open face.
+							double bestPen = Double.POSITIVE_INFINITY;
+							int bestAxis = -1;
+							double dNegX = (cx - bx) + radius;
+							double dPosX = (bx + 1.0 - cx) + radius;
+							double dNegY = (cy - by) + radius;
+							double dPosY = (by + 1.0 - cy) + radius;
+							double dNegZ = (cz - bz) + radius;
+							double dPosZ = (bz + 1.0 - cz) + radius;
+
+							boolean openNegX = !world.isSolid(bx - 1, by, bz);
+							boolean openPosX = !world.isSolid(bx + 1, by, bz);
+							boolean openNegY = !world.isSolid(bx, by - 1, bz);
+							boolean openPosY = !world.isSolid(bx, by + 1, bz);
+							boolean openNegZ = !world.isSolid(bx, by, bz - 1);
+							boolean openPosZ = !world.isSolid(bx, by, bz + 1);
+							boolean anyOpen = openNegX || openPosX || openNegY || openPosY || openNegZ || openPosZ;
+
+							if ((!anyOpen || openNegX) && dNegX < bestPen) { bestPen = dNegX; bestAxis = 0; }
+							if ((!anyOpen || openPosX) && dPosX < bestPen) { bestPen = dPosX; bestAxis = 1; }
+							if ((!anyOpen || openNegZ) && dNegZ < bestPen) { bestPen = dNegZ; bestAxis = 2; }
+							if ((!anyOpen || openPosZ) && dPosZ < bestPen) { bestPen = dPosZ; bestAxis = 3; }
+							if ((!anyOpen || openPosY) && dPosY < bestPen) { bestPen = dPosY; bestAxis = 4; }
+							if ((!anyOpen || openNegY) && dNegY < bestPen) { bestPen = dNegY; bestAxis = 5; }
+
+							switch (bestAxis) {
+								case 0 -> pushX = -bestPen;
+								case 1 -> pushX = bestPen;
+								case 2 -> pushZ = -bestPen;
+								case 3 -> pushZ = bestPen;
+								case 4 -> pushY = bestPen;
+								case 5 -> pushY = -bestPen;
+								default -> {
+								}
+							}
+						}
+
+						cx += pushX;
+						cy += pushY;
+						cz += pushZ;
+						totalPushX += pushX;
+						totalPushY += pushY;
+						totalPushZ += pushZ;
+					}
+				}
+			}
+
+			out[0] = cx;
+			out[1] = cy;
+			out[2] = cz;
+			out[3] = totalPushX;
+			out[4] = totalPushY;
+			out[5] = totalPushZ;
+			return (totalPushX * totalPushX + totalPushY * totalPushY + totalPushZ * totalPushZ) > 1e-14;
 		}
 
 		private void constrainDist(int a, int b, float targetLen, float stiffness) {
@@ -391,50 +813,64 @@ public final class HumanoidRagdollSolver {
 			double dy = y[b] - y[a];
 			double dz = z[b] - z[a];
 			double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
-			if (dist < 1e-6) {
+			if (!Double.isFinite(dist) || dist < 1e-6) {
 				return;
 			}
-			double diff = (dist - targetLen) / dist * 0.5 * stiffness;
+			double diff = (dist - targetLen) / dist * stiffness;
 			double cx = dx * diff;
 			double cy = dy * diff;
 			double cz = dz * diff;
-			x[a] += cx;
-			y[a] += cy;
-			z[a] += cz;
-			x[b] -= cx;
-			y[b] -= cy;
-			z[b] -= cz;
+			// Grounded nodes use invMass * 0.15 vertically so falling torso/chest never yanks grounded
+			// feet/head upward, while horizontal XZ slides evenly so the body collapses flat instead of bridging.
+			double wAy = isNodeOnGround(a) ? GROUNDED_INV_MASS_SCALE : 1.0;
+			double wBy = isNodeOnGround(b) ? GROUNDED_INV_MASS_SCALE : 1.0;
+			double invSumY = 1.0 / (wAy + wBy);
+			x[a] += cx * 0.5;
+			y[a] += cy * (wAy * invSumY);
+			z[a] += cz * 0.5;
+			x[b] -= cx * 0.5;
+			y[b] -= cy * (wBy * invSumY);
+			z[b] -= cz * 0.5;
 		}
 
-		private void constrainMinDist(int a, int b, float minLen) {
+		private void constrainMinDist(int a, int b, float minLen, float complianceStiff) {
 			double dx = x[b] - x[a];
 			double dy = y[b] - y[a];
 			double dz = z[b] - z[a];
 			double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
-			if (dist >= minLen || dist < 1e-6) {
+			if (!Double.isFinite(dist) || dist >= minLen || dist < 1e-6) {
 				return;
 			}
-			double diff = (minLen - dist) / dist * 0.45;
+			double diff = (minLen - dist) / dist * complianceStiff;
 			double cx = dx * diff;
 			double cy = dy * diff;
 			double cz = dz * diff;
+			double wAy = isNodeOnGround(a) ? GROUNDED_INV_MASS_SCALE : 1.0;
+			double wBy = isNodeOnGround(b) ? GROUNDED_INV_MASS_SCALE : 1.0;
+			double invSumY = 1.0 / (wAy + wBy);
 			// Never let pairwise separation bounce grounded nodes upward off the floor.
-			double cyA = isNodeOnGround(a) && -cy > 0.0 ? 0.0 : -cy;
-			double cyB = isNodeOnGround(b) && cy > 0.0 ? 0.0 : cy;
-			x[a] -= cx;
-			y[a] += cyA;
-			z[a] -= cz;
-			x[b] += cx;
-			y[b] += cyB;
-			z[b] += cz;
+			double dyA = -cy * (wAy * invSumY);
+			double dyB = cy * (wBy * invSumY);
+			if (isNodeOnGround(a) && dyA > 0.0) {
+				dyA = 0.0;
+			}
+			if (isNodeOnGround(b) && dyB > 0.0) {
+				dyB = 0.0;
+			}
+			x[a] -= cx * 0.5;
+			y[a] += dyA;
+			z[a] -= cz * 0.5;
+			x[b] += cx * 0.5;
+			y[b] += dyB;
+			z[b] += cz * 0.5;
 		}
 
-		private void enforceBilateralSides() {
+		private void enforceBilateralSides(float complianceStiff) {
 			double sx = x[N_CHEST] - x[N_PELVIS];
 			double sy = y[N_CHEST] - y[N_PELVIS];
 			double sz = z[N_CHEST] - z[N_PELVIS];
 			double sLen = Math.sqrt(sx * sx + sy * sy + sz * sz);
-			if (sLen < 1e-4) {
+			if (!Double.isFinite(sLen) || sLen < 1e-4) {
 				return;
 			}
 			sx /= sLen;
@@ -444,7 +880,7 @@ public final class HumanoidRagdollSolver {
 			double rx = -sz;
 			double rz = sx;
 			double rLen = Math.hypot(rx, rz);
-			if (rLen < 1e-3) {
+			if (rLen < 0.08) {
 				double hx = (x[N_RHAND] - x[N_LHAND]) + (x[N_RFOOT] - x[N_LFOOT]);
 				double hz = (z[N_RHAND] - z[N_LHAND]) + (z[N_RFOOT] - z[N_LFOOT]);
 				double hLen = Math.hypot(hx, hz);
@@ -456,28 +892,37 @@ public final class HumanoidRagdollSolver {
 			} else {
 				rx /= rLen;
 				rz /= rLen;
-				// Align rightAxis sign with current (R - L) span so lying face-up vs face-down preserves handedness.
-				double spanDot = ((x[N_RHAND] - x[N_LHAND]) + (x[N_RFOOT] - x[N_LFOOT])) * rx
-					+ ((z[N_RHAND] - z[N_LHAND]) + (z[N_RFOOT] - z[N_LFOOT])) * rz;
-				if (spanDot < 0.0) {
+				// Latch face-up vs face-down handedness on first clear horizontal frame with hysteresis
+				// so spanDot sign never flips between frames.
+				if (faceUpLatch == 0) {
+					double spanDot = ((x[N_RHAND] - x[N_LHAND]) + (x[N_RFOOT] - x[N_LFOOT])) * rx
+						+ ((z[N_RHAND] - z[N_LHAND]) + (z[N_RFOOT] - z[N_LFOOT])) * rz;
+					if (rLen >= 0.14 && Math.abs(spanDot) >= 0.08) {
+						faceUpLatch = (byte) (spanDot >= 0.0 ? 1 : -1);
+					} else if (spanDot < 0.0) {
+						rx = -rx;
+						rz = -rz;
+					}
+				}
+				if (faceUpLatch < 0) {
 					rx = -rx;
 					rz = -rz;
 				}
 			}
-			pushToSideXZ(N_LHAND, N_CHEST, rx, rz, -0.22, -1.0);
-			pushToSideXZ(N_RHAND, N_CHEST, rx, rz, 0.22, 1.0);
-			pushToSideXZ(N_LFOOT, N_PELVIS, rx, rz, -0.13, -1.0);
-			pushToSideXZ(N_RFOOT, N_PELVIS, rx, rz, 0.13, 1.0);
+			pushToSideXZ(N_LHAND, N_CHEST, rx, rz, -0.22, -1.0, complianceStiff);
+			pushToSideXZ(N_RHAND, N_CHEST, rx, rz, 0.22, 1.0, complianceStiff);
+			pushToSideXZ(N_LFOOT, N_PELVIS, rx, rz, -0.13, -1.0, complianceStiff);
+			pushToSideXZ(N_RFOOT, N_PELVIS, rx, rz, 0.13, 1.0, complianceStiff);
 		}
 
-		private void pushToSideXZ(int node, int anchor, double rx, double rz, double limitProj, double sideSign) {
+		private void pushToSideXZ(int node, int anchor, double rx, double rz, double limitProj, double sideSign, float complianceStiff) {
 			double proj = (x[node] - x[anchor]) * rx + (z[node] - z[anchor]) * rz;
 			if (sideSign > 0.0 && proj < limitProj) {
-				double push = (limitProj - proj) * 0.40;
+				double push = (limitProj - proj) * complianceStiff;
 				x[node] += rx * push;
 				z[node] += rz * push;
 			} else if (sideSign < 0.0 && proj > limitProj) {
-				double push = (limitProj - proj) * 0.40;
+				double push = (limitProj - proj) * complianceStiff;
 				x[node] += rx * push;
 				z[node] += rz * push;
 			}

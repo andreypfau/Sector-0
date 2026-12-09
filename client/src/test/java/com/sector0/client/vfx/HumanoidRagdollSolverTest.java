@@ -263,4 +263,213 @@ final class HumanoidRagdollSolverTest {
 		assertFalse(corpse.skeleton.resting, "post-mortem impulse update must wake corpse even with newlyDestroyed==0");
 		assertEquals(gibsBefore, corpse.gibCount(), "intact post-mortem twitch must not burst gibs");
 	}
+
+	@Test
+	void pbdSkeletonBlocksWallPenetrationAndNeverTeleportsOntoWallRoof() {
+		assertArrayEquals(
+			new float[] {0.16f, 0.17f, 0.24f, 0.13f, 0.13f, 0.14f, 0.14f},
+			HumanoidRagdollSolver.NODE_CLEARANCE,
+			1e-6f
+		);
+
+		// 1) Tall vertical wall (bx >= 2, by in [0..4]) above flat floor (by <= -1, floor at y=0.0).
+		SolidBlockQuery tallWall = (bx, by, bz) -> by <= -1 || (bx >= 2 && by >= 0 && by <= 4);
+		PbdSkeleton skel = new PbdSkeleton();
+		skel.initStanding(0.5, 0.0, 0.0, 0.0f);
+		for (int i = 0; i < HumanoidRagdollSolver.NODE_COUNT; i++) {
+			skel.vx[i] = 14.0f;
+			skel.vy[i] = 0.0f;
+			skel.vz[i] = 0.0f;
+		}
+
+		for (int tick = 0; tick < 80; tick++) {
+			skel.step(0.05f, tallWall, List.of());
+			for (int i = 0; i < HumanoidRagdollSolver.NODE_COUNT; i++) {
+				assertTrue(Double.isFinite(skel.x[i]) && Double.isFinite(skel.y[i]) && Double.isFinite(skel.z[i]),
+					"node " + i + " became non-finite at tick " + tick);
+				assertTrue(
+					skel.x[i] <= 2.0 - HumanoidRagdollSolver.NODE_CLEARANCE[i] + 0.025,
+					"node " + i + " penetrated wall at tick " + tick + ": x=" + skel.x[i]
+						+ " limit=" + (2.0 - HumanoidRagdollSolver.NODE_CLEARANCE[i] + 0.025)
+				);
+				assertTrue(
+					skel.y[i] < 2.2,
+					"node " + i + " teleported upward/onto wall roof at tick " + tick + ": y=" + skel.y[i]
+				);
+				assertTrue(skel.y[i] >= 0.0, "node " + i + " tunneled below floor at tick " + tick + ": y=" + skel.y[i]);
+			}
+		}
+		assertTrue(skel.resting, "ragdoll slamming into tall wall must settle cleanly on the floor within 80 ticks");
+		assertTrue(skel.y[HumanoidRagdollSolver.N_PELVIS] < 0.45, "pelvis must settle on floor beside wall: " + skel.y[HumanoidRagdollSolver.N_PELVIS]);
+		assertTrue(skel.y[HumanoidRagdollSolver.N_HEAD] < 0.50, "head must settle on floor beside wall: " + skel.y[HumanoidRagdollSolver.N_HEAD]);
+
+		// 2) 2-block-tall wall (bx >= 2, by in [0..1], roof at y=2.0 right above standing head y~1.88):
+		// verifies wall MTV pushout + capped floor probe prevent roof teleportation.
+		SolidBlockQuery lowWall = (bx, by, bz) -> by <= -1 || (bx >= 2 && by >= 0 && by <= 1);
+		PbdSkeleton lowSkel = new PbdSkeleton();
+		lowSkel.initStanding(0.6, 0.0, 0.0, 0.0f);
+		for (int i = 0; i < HumanoidRagdollSolver.NODE_COUNT; i++) {
+			lowSkel.vx[i] = 14.0f;
+			lowSkel.vy[i] = 0.0f;
+			lowSkel.vz[i] = 0.0f;
+		}
+		for (int tick = 0; tick < 80; tick++) {
+			lowSkel.step(0.05f, lowWall, List.of());
+			for (int i = 0; i < HumanoidRagdollSolver.NODE_COUNT; i++) {
+				assertTrue(
+					lowSkel.x[i] <= 2.0 - HumanoidRagdollSolver.NODE_CLEARANCE[i] + 0.025,
+					"low-wall node " + i + " penetrated wall at tick " + tick + ": x=" + lowSkel.x[i]
+				);
+				assertTrue(
+					lowSkel.y[i] < 2.15,
+					"low-wall node " + i + " teleported onto 2m wall roof at tick " + tick + ": y=" + lowSkel.y[i]
+				);
+			}
+		}
+		assertTrue(lowSkel.resting, "ragdoll slamming into 2m wall must settle beside wall within 80 ticks");
+		assertTrue(lowSkel.y[HumanoidRagdollSolver.N_HEAD] < 0.50, "head must rest on floor, not roof: " + lowSkel.y[HumanoidRagdollSolver.N_HEAD]);
+	}
+
+	@Test
+	void pbdSkeletonImpactSettlesWithoutGroundJitterOrHandednessFlip() {
+		final boolean[] removedFloor = {false};
+		final int[] holeCoords = {Integer.MIN_VALUE, Integer.MIN_VALUE};
+		SolidBlockQuery mutableFloor = (bx, by, bz) -> {
+			if (by >= 0) {
+				return false;
+			}
+			if (removedFloor[0] && by == -1 && bx == holeCoords[0] && bz == holeCoords[1]) {
+				return false;
+			}
+			return true;
+		};
+
+		PbdSkeleton skel = new PbdSkeleton();
+		skel.initStanding(0.0, 2.5, 0.0, 0.25f);
+		skel.applyImpulse(5.5f, 0.0f, 1.8f, 11);
+
+		boolean[] nodeTouchedGround = new boolean[HumanoidRagdollSolver.NODE_COUNT];
+		double[] prevY = new double[HumanoidRagdollSolver.NODE_COUNT];
+		System.arraycopy(skel.y, 0, prevY, 0, HumanoidRagdollSolver.NODE_COUNT);
+
+		float maxUpwardVyAfterTouch = 0.0f;
+		double maxUpwardJumpAfterTouch = 0.0;
+		boolean allGrounded = false;
+		double prevKe = Double.POSITIVE_INFINITY;
+		int latchedHandednessSign = 0;
+		int handednessFlips = 0;
+		byte firstLatch = 0;
+		int latchFlips = 0;
+		int restTick = -1;
+
+		for (int tick = 0; tick < 80; tick++) {
+			skel.step(0.05f, mutableFloor, List.of());
+
+			if (skel.faceUpLatch != 0) {
+				if (firstLatch == 0) {
+					firstLatch = skel.faceUpLatch;
+				} else if (skel.faceUpLatch != firstLatch) {
+					latchFlips++;
+				}
+			}
+
+			double ke = 0.0;
+			boolean everyNodeOnFloor = true;
+			for (int i = 0; i < HumanoidRagdollSolver.NODE_COUNT; i++) {
+				assertTrue(Double.isFinite(skel.x[i]) && Double.isFinite(skel.y[i]) && Double.isFinite(skel.z[i]));
+				assertTrue(Float.isFinite(skel.vx[i]) && Float.isFinite(skel.vy[i]) && Float.isFinite(skel.vz[i]));
+				assertTrue(skel.y[i] >= 0.0, "node " + i + " sank below floor: " + skel.y[i]);
+				ke += 0.5 * (skel.vx[i] * skel.vx[i] + skel.vy[i] * skel.vy[i] + skel.vz[i] * skel.vz[i]);
+				if (skel.y[i] > HumanoidRagdollSolver.NODE_CLEARANCE[i] + 0.025) {
+					everyNodeOnFloor = false;
+				}
+				if (tick > 14 && skel.vy[i] > maxUpwardVyAfterTouch) {
+					maxUpwardVyAfterTouch = skel.vy[i];
+				}
+				if (nodeTouchedGround[i]) {
+					double dy = skel.y[i] - prevY[i];
+					if (dy > maxUpwardJumpAfterTouch) {
+						maxUpwardJumpAfterTouch = dy;
+					}
+				}
+				if (skel.y[i] <= HumanoidRagdollSolver.NODE_CLEARANCE[i] + 0.025) {
+					nodeTouchedGround[i] = true;
+				}
+				prevY[i] = skel.y[i];
+			}
+
+			if (allGrounded) {
+				assertTrue(
+					ke <= prevKe + 0.05,
+					"kinetic energy spiked after grounding at tick " + tick + ": prevKe=" + prevKe + " ke=" + ke
+				);
+			}
+			if (everyNodeOnFloor) {
+				allGrounded = true;
+			}
+			prevKe = ke;
+
+			double sx = skel.x[HumanoidRagdollSolver.N_CHEST] - skel.x[HumanoidRagdollSolver.N_PELVIS];
+			double sz = skel.z[HumanoidRagdollSolver.N_CHEST] - skel.z[HumanoidRagdollSolver.N_PELVIS];
+			double rLen = Math.hypot(sx, sz);
+			if (rLen > 0.12) {
+				double rx = -sz / rLen;
+				double rz = sx / rLen;
+				double spanDot = ((skel.x[HumanoidRagdollSolver.N_RHAND] - skel.x[HumanoidRagdollSolver.N_LHAND])
+					+ (skel.x[HumanoidRagdollSolver.N_RFOOT] - skel.x[HumanoidRagdollSolver.N_LFOOT])) * rx
+					+ ((skel.z[HumanoidRagdollSolver.N_RHAND] - skel.z[HumanoidRagdollSolver.N_LHAND])
+					+ (skel.z[HumanoidRagdollSolver.N_RFOOT] - skel.z[HumanoidRagdollSolver.N_LFOOT])) * rz;
+				if (Math.abs(spanDot) > 0.05) {
+					int sign = spanDot > 0.0 ? 1 : -1;
+					if (latchedHandednessSign == 0) {
+						latchedHandednessSign = sign;
+					} else if (sign != latchedHandednessSign) {
+						handednessFlips++;
+					}
+				}
+			}
+
+			if (skel.resting && restTick < 0) {
+				restTick = tick;
+			}
+		}
+
+		assertTrue(
+			maxUpwardVyAfterTouch < 0.15f,
+			"max upward bounce velocity after ground touch must be < 0.15 m/s, got " + maxUpwardVyAfterTouch
+		);
+		assertTrue(
+			maxUpwardJumpAfterTouch < 0.025,
+			"ground jitter upward position spike detected: " + maxUpwardJumpAfterTouch
+		);
+		assertNotEquals(0, latchedHandednessSign, "skeleton should establish clear horizontal handedness after landing");
+		assertEquals(0, handednessFlips, "faceUp handedness must never flip across ticks after drop");
+		assertNotEquals((byte) 0, firstLatch, "faceUpLatch must be latched after drop");
+		assertEquals(0, latchFlips, "faceUpLatch must remain constant across all ticks after drop");
+		assertTrue(skel.resting && restTick >= 0, "ragdoll must reach resting==true within 80 ticks");
+
+		// Remove the floor block strictly under N_LFOOT (distinct from N_PELVIS) and verify clean wake.
+		int footBx = (int) Math.floor(skel.x[HumanoidRagdollSolver.N_LFOOT]);
+		int footBz = (int) Math.floor(skel.z[HumanoidRagdollSolver.N_LFOOT]);
+		int pelvisBx = (int) Math.floor(skel.x[HumanoidRagdollSolver.N_PELVIS]);
+		int pelvisBz = (int) Math.floor(skel.z[HumanoidRagdollSolver.N_PELVIS]);
+		// Ensure N_LFOOT's block is not also N_PELVIS's block so waking strictly proves multi-node support check.
+		if (footBx == pelvisBx && footBz == pelvisBz) {
+			// Fallback check: verify removing foot block only when pelvis stays supported; if same voxel, test fails setup.
+			fail("test setup expected N_LFOOT and N_PELVIS in distinct floor blocks: foot=("
+				+ footBx + "," + footBz + ") pelvis=(" + pelvisBx + "," + pelvisBz + ")");
+		}
+		holeCoords[0] = footBx;
+		holeCoords[1] = footBz;
+		removedFloor[0] = true;
+
+		for (int i = 0; i < 6; i++) {
+			skel.step(0.05f, mutableFloor, List.of());
+		}
+		assertFalse(skel.resting, "removing floor block under N_LFOOT must wake resting ragdoll cleanly");
+		assertTrue(
+			skel.y[HumanoidRagdollSolver.N_LFOOT] < 0.10,
+			"N_LFOOT should begin dropping into opened floor hole, y=" + skel.y[HumanoidRagdollSolver.N_LFOOT]
+		);
+	}
 }
