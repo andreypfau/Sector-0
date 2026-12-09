@@ -2624,7 +2624,10 @@ public final class Sector0Keybinds {
 		}
 		Vec3 dmNow = player.getDeltaMovement();
 		double horizMps = Math.hypot(dmNow.x, dmNow.z) * 20.0;
-		ws.setLocalCrawling(ws.getLocalStance() == PlayerStance.PRONE && horizMps > 0.25);
+		// Velocity hysteresis on localCrawling (enter > 0.32 m/s, exit < 0.14 m/s) prevents prone rifle crawl jitter!
+		boolean nowCrawling = ws.getLocalStance() == PlayerStance.PRONE
+			&& (ws.isLocalCrawling() ? horizMps > 0.14 : horizMps > 0.32);
+		ws.setLocalCrawling(nowCrawling);
 
 		// 3-Move Parkour: track airborne Space release for 2-block wall climb & step active smooth kinematic arc
 		ParkourController parkour = Sector0ClientMod.parkourController();
@@ -2796,12 +2799,11 @@ public final class Sector0Keybinds {
 		}
 		client.options.keySwapOffhand.setDown(false);
 
-		// Sprint-to-fire / sprint-to-ADS: pressing LMB or RMB while sprinting immediately drops sprint
-		// so the character smoothly raises the rifle forward BEFORE firing!
-		if ((lmbNow || rmbNow) && player.isSprinting()) {
+		// Sprint-to-fire / sprint-to-ADS / reload-disables-sprint (no frictionless sprint-gliding mid-reload!)
+		if ((lmbNow || rmbNow || ws.isReloading()) && player.isSprinting()) {
 			player.setSprinting(false);
 		}
-		boolean sprinting = !lmbNow && !rmbNow && !ws.isCustomizeMode()
+		boolean sprinting = !lmbNow && !rmbNow && !ws.isCustomizeMode() && !ws.isReloading()
 			&& (player.isSprinting() || (client.options.keySprint.isDown() && horizMps > 3.5));
 		boolean sprintStartedThisTick = sprinting && !ws.isSprintActive();
 		if (ws.isLegExhausted()) {
@@ -2811,19 +2813,10 @@ public final class Sector0Keybinds {
 			}
 		}
 		ws.setSprintActive(sprinting);
+		// Low-ready sprint only: keep tacSprinting false so neither 1P nor 3P ever snaps to high-port muzzle-up!
+		ws.setTacSprinting(false);
 		if (sprinting) {
 			ws.cancelInspectIfActive();
-			if (ws.canLocalTacSprint() && (sprintStartedThisTick || (client.options.keySprint.isDown() && !ws.isTacSprinting() && horizMps > 4.8))) {
-				ws.setTacSprinting(true);
-			} else if (!ws.canLocalTacSprint()) {
-				ws.setTacSprinting(false);
-			}
-			// Apply +10% CoD MW tactical sprint velocity burst on ground
-			if (ws.isTacSprinting() && player.onGround() && !ws.physics().isRolling() && horizMps > 3.2 && horizMps < 6.4) {
-				player.setDeltaMovement(dmNow.x * 1.08, dmNow.y, dmNow.z * 1.08);
-			}
-		} else {
-			ws.setTacSprinting(false);
 		}
 		if (lmbNow || rmbNow) {
 			ws.cancelInspectIfActive();

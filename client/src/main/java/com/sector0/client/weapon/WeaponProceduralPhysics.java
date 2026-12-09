@@ -436,8 +436,8 @@ public final class WeaponProceduralPhysics {
 		springZVel += springZKickM * 12.5f;
 		springYM = Math.min(0.013f, springYM + springYKickM);
 		springYVel += springYKickM * 6.5f;
-		springPitchDeg = Math.min(10.5f, springPitchDeg + springPitchKickDeg);
-		springPitchVel += springPitchKickDeg * 9.5f;
+		springPitchDeg = Math.min(6.8f, springPitchDeg + springPitchKickDeg * 0.85f);
+		springPitchVel += springPitchKickDeg * 6.8f;
 		springYawDeg = Math.clamp(springYawDeg + springYawKickDeg, -4.0f, 4.0f);
 		springYawVel += springYawKickDeg * 8.0f;
 		springRollDeg = Math.clamp(springRollDeg + springRollKickDeg, -5.0f, 5.0f);
@@ -1298,6 +1298,10 @@ public final class WeaponProceduralPhysics {
 
 	public float springYM() {
 		return springYM;
+	}
+
+	public float timeSinceLastShotS() {
+		return timeSinceShotS;
 	}
 
 	public float springPitchDeg() {

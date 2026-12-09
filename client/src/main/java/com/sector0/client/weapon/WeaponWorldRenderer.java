@@ -492,10 +492,12 @@ public final class WeaponWorldRenderer {
 			rotYaw += 1.8f * crouchT;
 		}
 
-		// Living figure-8 stride cadence (zero double-stacked hipfire walk/sprint bob when WeaponAnimationGraph drives weapon_body)
+		// Living figure-8 stride cadence (preserve natural stride bob during reload-while-moving so player never glides!)
 		float mountScale = ws.isLocalMounted() ? 0.12f : 1.0f;
 		float bobPhase = phys.walkBobPhaseRad();
-		float graphBobAtten = graphDrivesWeaponBody ? (adsT * 0.45f) * (1.0f - sprintT) : 1.0f;
+		float graphBobAtten = graphDrivesWeaponBody
+			? Math.max((adsT * 0.45f) * (1.0f - sprintT), ws.isReloading() ? 0.58f : 0.0f)
+			: 1.0f;
 		float bobAmp = phys.walkBobStrength01() * (1.0f - custT) * mountScale * (1.0f - crawlT) * (1.0f - rollT * 0.85f) * graphBobAtten;
 		float sprintWeight = graphDrivesWeaponBody ? 0.0f : (sprintT * (1.0f - custT));
 		float sinBob = (float) Math.sin(bobPhase);
@@ -543,14 +545,20 @@ public final class WeaponWorldRenderer {
 		rotPitch += (phys.lagPitchDeg() * lagAdsAtten + breathY * 1.45f) * swayScale;
 		rotRoll += (phys.lagRollDeg() * lagAdsAtten + breathX * 0.78f * (1.0f - adsT * 0.50f)) * swayScale + idleMicroRoll;
 
-		// Layer 2 crisp CoD MW shoulder-back recoil kick + mechanical bolt vibration + 5 physiological aim channels
-		float recoilPosScale = 1.0f - adsT * 0.28f;
-		float recoilPitchScale = 1.0f - adsT * 0.42f;
+		// Layer 2 crisp shoulder-back recoil kick matched smoothly between hipfire & ADS (no violent hipfire up-down whip!)
+		float recoilPosScale = Mth.lerp(adsT, 0.64f, 0.72f);
+		float recoilPitchScale = computeVisualRecoilPitchScale(adsT);
 		posZ += (phys.springZM() + phys.boltVibeOffsetZM()) * recoilPosScale;
-		posY += phys.springYM() * (1.0f - adsT * 0.48f);
+		posY += phys.springYM() * Mth.lerp(adsT, 0.46f, 0.52f);
 		rotPitch += (phys.springPitchDeg() + phys.boltVibePitchDeg()) * recoilPitchScale;
 		rotYaw += phys.springYawDeg() * recoilPitchScale;
-		rotRoll += phys.springRollDeg() * (1.0f - adsT * 0.32f);
+		rotRoll += phys.springRollDeg() * Mth.lerp(adsT, 0.48f, 0.68f);
+
+		// Keep sprinting comfortably low-ready (muzzle slightly lowered, calm & clear of crosshair!)
+		if (sprintT > 0.001f && !ws.isReloading()) {
+			posY -= 0.036f * sprintT;
+			rotPitch -= 5.5f * sprintT;
+		}
 
 		// 5-channel physiological hand/aim response (pain tremor/spasms, arm fracture cant/sag, exertion heave, flyby flinch, drugs)
 		float physMask = 1.0f - custT;
@@ -563,23 +571,13 @@ public final class WeaponWorldRenderer {
 		// Legacy procedural Sprint / TacSprint / Prone / Crawl / Roll offsets ONLY when WeaponAnimationGraph
 		// is NOT driving weapon_body (prevents double-stacking 89 deg tac-sprint pitch or 86 deg roll yaw!).
 		if (!graphDrivesWeaponBody) {
-			float tacT = smoothstep(ws.tacSprintBlend01()) * (1.0f - custT) * (1.0f - adsT);
-			float normalSprintT = sprintT * (1.0f - tacT);
-			if (normalSprintT > 0.001f) {
-				posX += -0.074f * normalSprintT;
-				posY += -0.064f * normalSprintT;
-				posZ += 0.036f * normalSprintT;
-				rotYaw += 36.0f * normalSprintT;
-				rotPitch += -13.5f * normalSprintT;
-				rotRoll += 16.5f * normalSprintT;
-			}
-			if (tacT > 0.001f) {
-				posX += -0.052f * tacT;
-				posY += 0.024f * tacT;
-				posZ += 0.028f * tacT;
-				rotYaw += 24.0f * tacT;
-				rotPitch += 38.0f * tacT;
-				rotRoll += -18.0f * tacT;
+			if (sprintT > 0.001f) {
+				posX += -0.074f * sprintT;
+				posY += -0.072f * sprintT;
+				posZ += 0.036f * sprintT;
+				rotYaw += 34.0f * sprintT;
+				rotPitch += -15.5f * sprintT;
+				rotRoll += 14.5f * sprintT;
 			}
 
 			float proneBraced = proneT * (1.0f - adsT) * (1.0f - crawlT);
@@ -1921,6 +1919,14 @@ public final class WeaponWorldRenderer {
 		graph.setBaseLocomotion(target, WeaponAnimationGraph.DEFAULT_CROSSFADE_S);
 	}
 
+	public static float computeVisualRecoilPitchScale(float adsT) {
+		return Mth.lerp(Math.clamp(adsT, 0.0f, 1.0f), 0.52f, 0.58f);
+	}
+
+	public static String selectBaseLocomotionClipForTest(WeaponClientState ws, WeaponProceduralPhysics phys) {
+		return selectBaseLocomotionClip(ws, phys);
+	}
+
 	private static String selectBaseLocomotionClip(WeaponClientState ws, WeaponProceduralPhysics phys) {
 		if (ws.isLocalCrawling()) {
 			return "crawl_loop";
@@ -1928,10 +1934,8 @@ public final class WeaponWorldRenderer {
 		if (ws.getLocalStance() == PlayerStance.PRONE) {
 			return "prone_idle";
 		}
-		if (ws.isTacSprinting() && phys.sprintBlend01() > 0.25f) {
-			return "tac_sprint_loop";
-		}
-		if (phys.sprintBlend01() > 0.25f) {
+		// Always sprint low-ready (run_loop) — never erratic high-port muzzle-up tac_sprint_loop!
+		if (phys.sprintBlend01() > 0.25f && !ws.isReloading()) {
 			return "run_loop";
 		}
 		if (ws.adsProgress01() > 0.5f && phys.walkBobStrength01() > 0.15f) {
@@ -1964,9 +1968,16 @@ public final class WeaponWorldRenderer {
 		if (graphPose != null && !graphPose.boneMotions().isEmpty()) {
 			motions.putAll(graphPose.boneMotions());
 		}
-		// Smoothly damp locomotion weapon_body motion to zero in ADS & Customize so optical sightline stays dead-center!
+		// Smoothly damp locomotion weapon_body motion to zero in ADS & Customize, calm run_loop sway,
+		// and prevent hipfire "fire" clip from double-stacking violently with procedural recoil springs!
 		boolean actionActive = ws.animationGraph().isActionActive();
+		String curBase = ws.animationGraph().currentBaseClip();
 		float bodyScale = actionActive ? (1.0f - custT) : ((1.0f - adsT) * (1.0f - custT));
+		if (!actionActive && ("run_loop".equals(curBase) || "run_start".equals(curBase))) {
+			bodyScale *= 0.48f;
+		} else if (!actionActive && adsT < 0.35f && ws.physics().timeSinceLastShotS() < 0.16f) {
+			bodyScale *= 0.52f;
+		}
 		if (bodyScale < 0.999f) {
 			for (String rootName : new String[] {"weapon_body", "weapon_root"}) {
 				BoneMotion m = motions.get(rootName);

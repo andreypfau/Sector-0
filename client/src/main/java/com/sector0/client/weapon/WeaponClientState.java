@@ -1935,12 +1935,15 @@ public final class WeaponClientState {
 			cameraBoneOffsetZM = 0.0f;
 			return;
 		}
-		cameraBonePitchDeg = pose.cameraPitchDeg();
-		cameraBoneYawDeg = pose.cameraYawDeg();
-		cameraBoneRollDeg = pose.cameraRollDeg();
-		cameraBoneOffsetXM = pose.cameraOffsetXM();
-		cameraBoneOffsetYM = pose.cameraOffsetYM();
-		cameraBoneOffsetZM = pose.cameraOffsetZM();
+		// Attenuate non-action locomotion camera bone (CameraMixin already applies smooth cameraBob)
+		// so sprint never double-shakes the viewport; keep reloads/melee/toggles crisp!
+		float camScale = animGraph.isActionActive() ? 1.0f : (physics.timeSinceLastShotS() < 0.16f ? 0.35f : 0.20f);
+		cameraBonePitchDeg = pose.cameraPitchDeg() * camScale;
+		cameraBoneYawDeg = pose.cameraYawDeg() * camScale;
+		cameraBoneRollDeg = pose.cameraRollDeg() * camScale;
+		cameraBoneOffsetXM = pose.cameraOffsetXM() * camScale;
+		cameraBoneOffsetYM = pose.cameraOffsetYM() * camScale;
+		cameraBoneOffsetZM = pose.cameraOffsetZM() * camScale;
 		if (animGraph.isActionActive()) {
 			graphEvaluatedThisAction = true;
 		}
