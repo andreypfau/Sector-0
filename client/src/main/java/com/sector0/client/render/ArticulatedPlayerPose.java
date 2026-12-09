@@ -688,10 +688,12 @@ public final class ArticulatedPlayerPose {
 			lKnee = 42.0f + 18.0f * Math.max(0.0f, airWave);
 			if (!in.holdingFirearm()) {
 				rArmUX = -14.0f - 8.0f * airWave;
-				rArmUZ = 8.5f + 3.0f * airCos;
+				rArmUY = -10.0f;
+				rArmUZ = 6.0f + 2.0f * airCos;
 				rElbow = 26.0f + 10.0f * Math.max(0.0f, airWave);
 				lArmUX = -12.0f + 8.0f * airWave;
-				lArmUZ = -8.5f - 3.0f * airCos;
+				lArmUY = 10.0f;
+				lArmUZ = -6.0f - 2.0f * airCos;
 				lElbow = 26.0f + 10.0f * Math.max(0.0f, -airWave);
 			}
 		} else if (speed > 0.04f) {
@@ -706,7 +708,8 @@ public final class ArticulatedPlayerPose {
 
 			pelY = -Math.abs(sinW) * 0.032f * Math.min(1.2f, strideAmt);
 			pelRZ = sinW * 3.4f * Math.min(1.2f, strideAmt);
-			torRY = -sinW * 6.5f * Math.min(1.2f, strideAmt);
+			// Positive torRY twists left shoulder forward (-Z) when left arm & right leg swing forward (sinW > 0).
+			torRY = sinW * 6.5f * Math.min(1.2f, strideAmt);
 
 			if (in.tacSprinting()) {
 				torRX = 25.0f;
@@ -717,12 +720,16 @@ public final class ArticulatedPlayerPose {
 			}
 
 			if (!in.holdingFirearm()) {
+				float moveBlend = Math.clamp((speed - 0.04f) / 0.26f, 0.0f, 1.0f);
+				float yawScale = moveBlend * Math.min(1.15f, 0.75f + 0.35f * strideAmt);
 				rArmUX = sinW * 34.0f * strideAmt;
 				lArmUX = -sinW * 34.0f * strideAmt;
-				// Natural athletic clearance from torso & vest (right +Z, left -Z) without exaggerated wide splay
-				float runSplay = 8.0f + 3.0f * Math.min(1.0f, strideAmt);
+				// Upper arms clear ribs/vest gently while shoulders rotate inward on forward swing so forearms angle toward midline.
+				float runSplay = 6.5f - 0.7f * moveBlend;
 				rArmUZ = runSplay;
 				lArmUZ = -runSplay;
+				rArmUY = (-6.0f + 10.0f * sinW) * yawScale;
+				lArmUY = (6.0f + 10.0f * sinW) * yawScale;
 				rElbow = 20.0f + Math.max(0.0f, -sinW) * 44.0f * Math.min(1.1f, strideAmt);
 				lElbow = 20.0f + Math.max(0.0f, sinW) * 44.0f * Math.min(1.1f, strideAmt);
 			}

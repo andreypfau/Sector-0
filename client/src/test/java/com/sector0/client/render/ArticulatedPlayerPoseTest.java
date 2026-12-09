@@ -517,6 +517,51 @@ final class ArticulatedPlayerPoseTest {
 		Pose11 vestIdle = ArticulatedPlayerPose.applyVestAbductionClearance(idlePose, true, false, false, false);
 		assertTrue(vestIdle.rightArmUpper().rotZDeg() > idlePose.rightArmUpper().rotZDeg() + 2.5f, "Wearing vest must increase outward arm clearance");
 
+		// Unarmed walk & sprint forward-swinging forearms must angle INWARD toward midline (never flare outward!), both bare and with vest.
+		float rightFwdWalkPos = (float) (-Math.PI * 0.5 / 0.6662); // sinW = -1 -> right arm swings forward
+		float leftFwdWalkPos = (float) (Math.PI * 0.5 / 0.6662);   // sinW = +1 -> left arm swings forward
+		for (boolean sprintMode : new boolean[] {false, true}) {
+			for (boolean wearVest : new boolean[] {false, true}) {
+				PoseInput rFwdIn = new PoseInput(
+					rightFwdWalkPos, sprintMode ? 1.0f : 0.65f, 0f, 0f, 1.0f, false, false, false, false,
+					sprintMode, false, false, false, false, false, false, false, false, 0,
+					0, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f
+				);
+				Pose11 rFwdPose = ArticulatedPlayerPose.applyVestAbductionClearance(
+					ArticulatedPlayerPose.solve(rFwdIn), wearVest, false, false, false
+				);
+				var rFwdSkel = ArticulatedPlayerRenderer.computeSkeletonMatrices(rFwdPose, false);
+				Vector3f rElbowPos = rFwdSkel.rArmLM().transformPosition(0f, 0f, 0f, new Vector3f());
+				Vector3f rWristPos = rFwdSkel.rightWristPos();
+				assertTrue(rWristPos.x < rElbowPos.x - 0.03f,
+					"Forward-swinging right forearm must angle INWARD (wrist.x < elbow.x), sprint=" + sprintMode
+						+ " vest=" + wearVest + " elbow=" + rElbowPos + " wrist=" + rWristPos);
+				assertTrue(rWristPos.x < 0.34f && rWristPos.x > 0.05f,
+					"Forward-swinging right wrist must stay cleanly inward without crossing centerline, got " + rWristPos);
+
+				PoseInput lFwdIn = new PoseInput(
+					leftFwdWalkPos, sprintMode ? 1.0f : 0.65f, 0f, 0f, 1.0f, false, false, false, false,
+					sprintMode, false, false, false, false, false, false, false, false, 0,
+					0, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f
+				);
+				Pose11 lFwdPose = ArticulatedPlayerPose.applyVestAbductionClearance(
+					ArticulatedPlayerPose.solve(lFwdIn), wearVest, false, false, false
+				);
+				var lFwdSkel = ArticulatedPlayerRenderer.computeSkeletonMatrices(lFwdPose, false);
+				Vector3f lElbowPos = lFwdSkel.lArmLM().transformPosition(0f, 0f, 0f, new Vector3f());
+				Vector3f lWristPos = lFwdSkel.leftWristPos();
+				assertTrue(lWristPos.x > lElbowPos.x + 0.03f,
+					"Forward-swinging left forearm must angle INWARD (wrist.x > elbow.x), sprint=" + sprintMode
+						+ " vest=" + wearVest + " elbow=" + lElbowPos + " wrist=" + lWristPos);
+				assertTrue(lWristPos.x > -0.34f && lWristPos.x < -0.05f,
+					"Forward-swinging left wrist must stay cleanly inward without crossing centerline, got " + lWristPos);
+				// Back-swinging arm must stay neatly inline behind shoulder (not chicken-winging way outward!)
+				Vector3f rBackWrist = lFwdSkel.rightWristPos();
+				assertTrue(rBackWrist.x < 0.48f,
+					"Back-swinging right wrist must stay cleanly behind hip without flaring wide, got " + rBackWrist);
+			}
+		}
+
 		FirstPersonVisibilityMask rollPeakMask = ArticulatedPlayerPose.resolveUnifiedFirstPersonMask(false, false, true);
 		assertFalse(rollPeakMask.renderTorso());
 		assertFalse(rollPeakMask.renderLegs(), "1P roll peak must hide legs alongside torso so legs never float through invisible chest");
