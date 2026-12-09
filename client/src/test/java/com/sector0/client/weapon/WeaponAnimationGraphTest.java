@@ -347,8 +347,9 @@ final class WeaponAnimationGraphTest {
 					if ((!dry && p >= 0.22f && p <= 0.72f) || (dry && p >= 0.16f && p <= 0.50f)) {
 						boolean useExtra = pose.showExtraMag() && (primaryHidden || p >= (dry ? 0.32f : 0.44f));
 						String tracked = useExtra ? "slot_mag_extra" : "slot_mag";
+						float magGripYGeo = isM4 ? -2.0f : -2.6f;
 						var magBody = WeaponWorldRenderer.resolveBoneOffsetLocalMeters(
-							geo, rawBones, mirrorScale, tracked, 0.0f, -3.2f, 0.0f, 0.0f, 0.0f, 0.0f
+							geo, rawBones, mirrorScale, tracked, 0.0f, magGripYGeo, 0.0f, 0.0f, 0.0f, 0.0f
 						);
 						float dist = targets.leftFistM().distance(magBody);
 						assertTrue(dist < 0.025f, rifle + " " + clipName + " p=" + p + " leftFist detached from " + tracked + " by " + dist + " m");

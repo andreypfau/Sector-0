@@ -1686,11 +1686,12 @@ public final class WeaponWorldRenderer {
 					boolean primaryHidden = isBoneScaleHidden(baseMotions != null ? baseMotions.get("slot_mag") : null);
 					boolean useExtra = graphPose != null && graphPose.showExtraMag() && (primaryHidden || p >= 0.44f);
 					String magBone = useExtra ? "slot_mag_extra" : "slot_mag";
+					float magGripYGeo = isM4 ? -2.0f : -2.6f;
 					Vector3f magGripM = resolveBoneOffsetLocalMeters(
 						geo, rawBaseBones, mirrorScale, magBone,
-						0.0f, -3.2f, 0.0f,
+						0.0f, magGripYGeo, 0.0f,
 						leftFistM.x, leftFistM.y - 0.08f, leftFistM.z + 0.12f
-					).add(-0.012f, -0.004f, 0.008f);
+					).add(-0.004f, 0.006f, 0.008f);
 					leftFistM.lerp(magGripM, magWeight);
 				}
 			} else if (actionAnim == WeaponActionAnim.RELOAD_DRY) {
@@ -1702,11 +1703,12 @@ public final class WeaponWorldRenderer {
 						boolean primaryHidden = isBoneScaleHidden(baseMotions != null ? baseMotions.get("slot_mag") : null);
 						boolean useExtra = graphPose != null && graphPose.showExtraMag() && (primaryHidden || p >= 0.32f);
 						String magBone = useExtra ? "slot_mag_extra" : "slot_mag";
+						float magGripYGeo = isM4 ? -2.0f : -2.6f;
 						Vector3f magGripM = resolveBoneOffsetLocalMeters(
 							geo, rawBaseBones, mirrorScale, magBone,
-							0.0f, -3.2f, 0.0f,
+							0.0f, magGripYGeo, 0.0f,
 							leftFistM.x, leftFistM.y - 0.08f, leftFistM.z + 0.12f
-						).add(-0.012f, -0.004f, 0.008f);
+						).add(-0.004f, 0.006f, 0.008f);
 						leftFistM.lerp(magGripM, magWeight);
 					}
 				} else {
@@ -1718,11 +1720,12 @@ public final class WeaponWorldRenderer {
 					).add(isM4 ? -0.014f : 0.010f, -0.012f, 0.008f);
 					if (p < boltStart + 0.08f) {
 						// Smoothly transition from seated mag to charging handle / bolt catch
+						float magGripYGeo = isM4 ? -2.0f : -2.6f;
 						Vector3f seatedMagM = resolveBoneOffsetLocalMeters(
 							geo, rawBaseBones, mirrorScale, "slot_mag",
-							0.0f, -3.2f, 0.0f,
+							0.0f, magGripYGeo, 0.0f,
 							leftFistM.x, leftFistM.y - 0.08f, leftFistM.z + 0.12f
-						).add(-0.012f, -0.004f, 0.008f);
+						).add(-0.004f, 0.006f, 0.008f);
 						float u = smoothstep((p - boltStart) / 0.08f);
 						leftFistM.set(seatedMagM).lerp(boltTargetM, u);
 					} else {
