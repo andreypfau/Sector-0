@@ -69,6 +69,9 @@ public final class WeaponAnimationGraph {
 		float timeS;
 		float prevTimeS;
 		boolean started;
+		boolean fadingOut;
+		float fadeOutElapsedS;
+		float fadeOutDurationS;
 
 		AdditiveInstance(String clipName, float weight01) {
 			this.clipName = clipName;
@@ -76,6 +79,9 @@ public final class WeaponAnimationGraph {
 			this.timeS = 0.0f;
 			this.prevTimeS = -1.0f;
 			this.started = false;
+			this.fadingOut = false;
+			this.fadeOutElapsedS = 0.0f;
+			this.fadeOutDurationS = 0.0f;
 		}
 	}
 
@@ -216,6 +222,10 @@ public final class WeaponAnimationGraph {
 		}
 	}
 
+	public int activeAdditiveCount() {
+		return additives.size();
+	}
+
 	public void triggerAdditive(String clipName, float weight01) {
 		if (clipName == null || clipName.isBlank()) {
 			return;
@@ -224,6 +234,59 @@ public final class WeaponAnimationGraph {
 			additives.removeFirst();
 		}
 		additives.add(new AdditiveInstance(clipName, weight01));
+	}
+
+	/**
+	 * Smoothly fades out and removes any active additive instances matching {@code clipName}.
+	 */
+	public void cancelAdditive(String clipName, float fadeOutS) {
+		if (clipName == null || clipName.isBlank()) {
+			return;
+		}
+		float fade = Float.isFinite(fadeOutS) ? Math.clamp(fadeOutS, 0.0f, 0.35f) : 0.10f;
+		Iterator<AdditiveInstance> it = additives.iterator();
+		while (it.hasNext()) {
+			AdditiveInstance inst = it.next();
+			if (clipName.equals(inst.clipName)) {
+				if (fade <= 1e-4f) {
+					it.remove();
+				} else if (!inst.fadingOut) {
+					inst.fadingOut = true;
+					inst.fadeOutElapsedS = 0.0f;
+					inst.fadeOutDurationS = fade;
+				}
+			}
+		}
+	}
+
+	/**
+	 * Drives a stateful {@code hold_on_last_frame} additive clip (e.g. {@code ads_in}, {@code wall_retract},
+	 * {@code cover_mount}) with deduplication so repeated state transitions never stack and exiting the state
+	 * cleanly fades the clip out to zero residual bias.
+	 */
+	public void setHeldAdditive(String clipName, boolean active, float weight01, float fadeOutS) {
+		if (clipName == null || clipName.isBlank()) {
+			return;
+		}
+		if (active) {
+			boolean alreadyHeld = false;
+			Iterator<AdditiveInstance> it = additives.iterator();
+			while (it.hasNext()) {
+				AdditiveInstance inst = it.next();
+				if (clipName.equals(inst.clipName)) {
+					if (!inst.fadingOut && !alreadyHeld) {
+						alreadyHeld = true;
+					} else {
+						it.remove();
+					}
+				}
+			}
+			if (!alreadyHeld) {
+				triggerAdditive(clipName, weight01);
+			}
+		} else {
+			cancelAdditive(clipName, fadeOutS);
+		}
 	}
 
 	public EvaluatedPose stepAndEvaluate(GeoAnimationSet clips, float dtS, float adsProgress01) {
@@ -351,14 +414,25 @@ public final class WeaponAnimationGraph {
 			collectSoundCues(clip, prevT, inst.timeS, triggeredSounds);
 			inst.prevTimeS = inst.timeS;
 
-			Map<String, BoneMotion> addPose = clip.sampleAll(inst.timeS);
-			for (var entry : addPose.entrySet()) {
-				String bone = entry.getKey();
-				BoneMotion cur = composite.getOrDefault(bone, BoneMotion.ZERO);
-				composite.put(bone, addMotion(cur, entry.getValue(), inst.weight01));
+			float effWeight = inst.weight01;
+			if (inst.fadingOut) {
+				inst.fadeOutElapsedS += dt;
+				float remain = 1.0f - Math.clamp(inst.fadeOutElapsedS / Math.max(1e-4f, inst.fadeOutDurationS), 0.0f, 1.0f);
+				effWeight *= remain * remain * (3.0f - 2.0f * remain);
+			}
+			if (effWeight > 1e-4f) {
+				Map<String, BoneMotion> addPose = clip.sampleAll(inst.timeS);
+				for (var entry : addPose.entrySet()) {
+					String bone = entry.getKey();
+					BoneMotion cur = composite.getOrDefault(bone, BoneMotion.ZERO);
+					composite.put(bone, addMotion(cur, entry.getValue(), effWeight));
+				}
 			}
 
-			if (!clip.loop() && !clip.holdOnLastFrame() && inst.timeS >= clip.lengthSec()) {
+			boolean expired = inst.fadingOut
+				? (inst.fadeOutElapsedS >= inst.fadeOutDurationS)
+				: (!clip.loop() && !clip.holdOnLastFrame() && inst.timeS >= clip.lengthSec());
+			if (expired) {
 				it.remove();
 			}
 		}

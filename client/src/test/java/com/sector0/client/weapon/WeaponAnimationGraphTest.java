@@ -428,15 +428,56 @@ final class WeaponAnimationGraphTest {
 		}
 		assertTrue(totalCues >= 6, "All 6 distinct dry-reload beats (mag_release, mag_out, mag_in, mag_seat, bolt_back, bolt_forward) must emit foley, got " + totalCues);
 
-		// Edge-triggered additive transitions (ads_in, ads_out, wall_retract, cover_mount) fire without throwing
-		ws.setAdsActive(true);
+		// Held additive transitions (ads_in, wall_retract, cover_mount) must NOT stack on repeated toggles
+		// AND must fade out completely to zero residual weapon_body bias on state exit!
+		ws.animationGraph().reset();
+		for (int rep = 0; rep < 8; rep++) {
+			ws.setAdsActive(true);
+			ws.updateWallObstruction(0.55f, WeaponProceduralPhysics.ObstructionPose.RETRACTED);
+			ws.setLocalMounted(true);
+			ws.stepVisualTimers(0.05f, 1.0f, 1.0f, 0.0f, false, false);
+			ws.animationGraph().stepAndEvaluate(akAnims, 0.05f, 0.0f);
+			assertTrue(ws.animationGraph().activeAdditiveCount() <= 3,
+				"Held additives must deduplicate and never stack, got " + ws.animationGraph().activeAdditiveCount());
+
+			ws.setAdsActive(false);
+			ws.updateWallObstruction(0.0f, WeaponProceduralPhysics.ObstructionPose.CLEAR);
+			ws.setLocalMounted(false);
+			ws.stepVisualTimers(0.05f, 1.0f, 1.0f, 0.0f, false, false);
+			for (int k = 0; k < 8; k++) {
+				ws.animationGraph().stepAndEvaluate(akAnims, 0.05f, 0.0f);
+			}
+			assertEquals(0, ws.animationGraph().activeAdditiveCount(),
+				"Exiting ADS/wall/mount must expire all held & one-shot additives with zero leak");
+		}
+		// Compare cleared hipfire pose directly against a clean baseline graph to prove zero stuck bias!
+		WeaponAnimationGraph cleanBaseline = new WeaponAnimationGraph();
+		ws.animationGraph().reset();
+		ws.updateWallObstruction(0.60f, WeaponProceduralPhysics.ObstructionPose.RETRACTED);
 		ws.stepVisualTimers(0.05f, 1.0f, 1.0f, 0.0f, false, false);
-		ws.setAdsActive(false);
+		for (int i = 0; i < 6; i++) {
+			ws.animationGraph().stepAndEvaluate(akAnims, 0.05f, 0.0f);
+			cleanBaseline.stepAndEvaluate(akAnims, 0.05f, 0.0f);
+		}
+		// While obstructed, wall_retract must visibly pull weapon_body back (+dz)
+		var retractedPose = ws.animationGraph().stepAndEvaluate(akAnims, 0.05f, 0.0f);
+		var baselineDuring = cleanBaseline.stepAndEvaluate(akAnims, 0.05f, 0.0f);
+		assertTrue(
+			retractedPose.boneMotions().get("weapon_body").dz() > baselineDuring.boneMotions().get("weapon_body").dz() + 1.0f,
+			"wall_retract must retract weapon_body while near wall"
+		);
+		// Walk away from wall -> additive fades out and returns strictly to clean baseline!
+		ws.updateWallObstruction(0.0f, WeaponProceduralPhysics.ObstructionPose.CLEAR);
 		ws.stepVisualTimers(0.05f, 1.0f, 1.0f, 0.0f, false, false);
-		ws.updateWallObstruction(0.45f, WeaponProceduralPhysics.ObstructionPose.RETRACTED);
-		ws.stepVisualTimers(0.05f, 1.0f, 1.0f, 0.0f, false, false);
-		ws.setLocalMounted(true);
-		ws.stepVisualTimers(0.05f, 1.0f, 1.0f, 0.0f, false, false);
-		assertNotNull(ws.animationGraph().stepAndEvaluate(akAnims, 0.05f, 0.0f));
+		WeaponAnimationGraph.EvaluatedPose clearedPose = null;
+		WeaponAnimationGraph.EvaluatedPose baselineAfter = null;
+		for (int i = 0; i < 6; i++) {
+			clearedPose = ws.animationGraph().stepAndEvaluate(akAnims, 0.05f, 0.0f);
+			baselineAfter = cleanBaseline.stepAndEvaluate(akAnims, 0.05f, 0.0f);
+		}
+		assertEquals(0, ws.animationGraph().activeAdditiveCount());
+		assertEquals(baselineAfter.boneMotions().get("weapon_body").dz(), clearedPose.boneMotions().get("weapon_body").dz(), 1e-4f);
+		assertEquals(baselineAfter.boneMotions().get("weapon_body").rotYRad(), clearedPose.boneMotions().get("weapon_body").rotYRad(), 1e-4f);
+		assertEquals(baselineAfter.boneMotions().get("weapon_body").rotZRad(), clearedPose.boneMotions().get("weapon_body").rotZRad(), 1e-4f);
 	}
 }

@@ -536,6 +536,13 @@ public final class WeaponClientState {
 			this.reloadState = 0;
 			this.reloadRemainingMs = 0;
 			this.heat01 = 0.0f;
+			this.prevAdsForGraph = false;
+			this.prevWallRetractForGraph = false;
+			this.prevMountedForGraph = false;
+			animGraph.cancelAdditive("ads_in", 0.0f);
+			animGraph.cancelAdditive("ads_out", 0.0f);
+			animGraph.cancelAdditive("wall_retract", 0.0f);
+			animGraph.cancelAdditive("cover_mount", 0.0f);
 			physics.setHeat01(0.0f);
 			if (!norm.isEmpty()) {
 				if (heldSlotIndex >= 0) {
@@ -634,6 +641,13 @@ public final class WeaponClientState {
 			this.reloadState = 0;
 			this.reloadRemainingMs = 0;
 			this.heat01 = 0.0f;
+			this.prevAdsForGraph = false;
+			this.prevWallRetractForGraph = false;
+			this.prevMountedForGraph = false;
+			animGraph.cancelAdditive("ads_in", 0.0f);
+			animGraph.cancelAdditive("ads_out", 0.0f);
+			animGraph.cancelAdditive("wall_retract", 0.0f);
+			animGraph.cancelAdditive("cover_mount", 0.0f);
 			physics.setHeat01(0.0f);
 			boolean firstDraw = itemNonce != 0L && drawnWeaponNonces.add(itemNonce);
 			if (firstDraw) {
@@ -772,23 +786,29 @@ public final class WeaponClientState {
 	) {
 		float targetAds = (adsActive && !customizeMode && !sprintActive
 			&& !(localStance == PlayerStance.PRONE && localCrawling)) ? 1.0f : 0.0f;
-		boolean curAdsDesired = targetAds > 0.5f;
-		if (!heldWeaponId.isEmpty() && curAdsDesired != prevAdsForGraph) {
-			animGraph.triggerAdditive(curAdsDesired ? "ads_in" : "ads_out", 0.75f);
+		boolean curAdsDesired = !heldWeaponId.isEmpty() && targetAds > 0.5f;
+		if (curAdsDesired != prevAdsForGraph) {
+			if (curAdsDesired) {
+				animGraph.cancelAdditive("ads_out", 0.05f);
+				animGraph.setHeldAdditive("ads_in", true, 0.75f, 0.10f);
+			} else {
+				animGraph.setHeldAdditive("ads_in", false, 0.75f, 0.10f);
+				if (!heldWeaponId.isEmpty()) {
+					animGraph.triggerAdditive("ads_out", 0.75f);
+				}
+			}
 			prevAdsForGraph = curAdsDesired;
-		} else if (heldWeaponId.isEmpty()) {
-			prevAdsForGraph = false;
 		}
 		boolean curWallRetract = !heldWeaponId.isEmpty() && obstruction01 >= 0.25f;
-		if (curWallRetract && !prevWallRetractForGraph) {
-			animGraph.triggerAdditive("wall_retract", 0.85f);
+		if (curWallRetract != prevWallRetractForGraph) {
+			animGraph.setHeldAdditive("wall_retract", curWallRetract, 0.85f, heldWeaponId.isEmpty() ? 0.0f : 0.12f);
+			prevWallRetractForGraph = curWallRetract;
 		}
-		prevWallRetractForGraph = curWallRetract;
 		boolean curMounted = !heldWeaponId.isEmpty() && localMounted;
-		if (curMounted && !prevMountedForGraph) {
-			animGraph.triggerAdditive("cover_mount", 0.90f);
+		if (curMounted != prevMountedForGraph) {
+			animGraph.setHeldAdditive("cover_mount", curMounted, 0.90f, heldWeaponId.isEmpty() ? 0.0f : 0.12f);
+			prevMountedForGraph = curMounted;
 		}
-		prevMountedForGraph = curMounted;
 		float safeAdsDur = Math.max(0.10f, 0.22f * adsTimeMult / Math.max(0.35f, medAdsSpeedMult));
 		float adsStep = dtS / safeAdsDur;
 		if (adsProgress01 < targetAds) {
