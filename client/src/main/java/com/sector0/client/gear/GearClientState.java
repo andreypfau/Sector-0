@@ -95,14 +95,16 @@ public final class GearClientState {
 	private final Map<Integer, EntityGearAnim> perEntity = new ConcurrentHashMap<>();
 	private final List<GearFoleyEvent> pendingFoley = new ArrayList<>();
 	private long lastFrameNs;
+	private volatile long lastRenderFrameNs;
 
 	// Local UI/preview hint when player initiates an action before the next 20 Hz server tick arrives
-	private String pendingLocalItemHint = "";
+	private volatile String pendingLocalItemHint = "";
 
 	public synchronized void clear() {
 		perEntity.clear();
 		pendingFoley.clear();
 		lastFrameNs = 0L;
+		lastRenderFrameNs = 0L;
 		pendingLocalItemHint = "";
 	}
 
@@ -132,6 +134,37 @@ public final class GearClientState {
 		float dt = lastFrameNs == 0L ? 0.016f : Math.clamp((now - lastFrameNs) * 1e-9f, 0.001f, 0.05f);
 		lastFrameNs = now;
 		return dt;
+	}
+
+	public boolean isRenderFrameDriven(long nowNs) {
+		long prev = lastRenderFrameNs;
+		return prev != 0L && (nowNs - prev) < 150_000_000L;
+	}
+
+	/**
+	 * Steps all visible players' gear equip/plate/backpack/NVG animations at full monitor refresh rate
+	 * (60–144+ FPS) so helmet/vest/plate/backpack actions stay silky-smooth instead of stepping at 20 Hz.
+	 */
+	public void stepRenderFrame(
+		long frameNs,
+		com.sector0.client.state.ClientWorldState worldState,
+		net.minecraft.client.Minecraft mc
+	) {
+		if (worldState == null || mc == null || mc.level == null || mc.isPaused()) {
+			lastRenderFrameNs = 0L;
+			return;
+		}
+		long prev = lastRenderFrameNs;
+		lastRenderFrameNs = frameNs;
+		float dtS = prev == 0L ? (1.0f / 60.0f) : Math.clamp((frameNs - prev) * 1e-9f, 0.0005f, 0.05f);
+		for (var p : mc.level.players()) {
+			var sync = worldState.playerGear(p.getId()).orElse(null);
+			float walkSpeed = p.walkAnimation.speed();
+			float walkPhase = p.walkAnimation.position();
+			boolean sprinting = p.isSprinting();
+			float totalKg = sync != null ? sync.totalGearKgQ() / 100.0f : 0.0f;
+			tickEntity(p.getId(), sync, dtS, walkSpeed, walkPhase, sprinting, 0.0f, totalKg);
+		}
 	}
 
 	/**
@@ -183,11 +216,17 @@ public final class GearClientState {
 			}
 		} else if (act != Sector0Messages.GEAR_ACTION_NONE) {
 			float dur = actionDurationSec(act);
-			float predicted = Math.min(1.0f, st.smoothActionT + safeDt / Math.max(dur, 0.15f));
-			// Smoothly reconcile predicted progress with authoritative 20 Hz server progress
-			float pull = Math.clamp(1.0f - (float) Math.exp(-18.0f * safeDt), 0.0f, 1.0f);
+			float baseRate = 1.0f / Math.max(dur, 0.15f);
+			// Advance monotonically at full monitor FPS — NEVER yank smoothActionT backward toward stale 20 Hz serverT!
 			st.targetActionT = Math.max(serverT, st.targetActionT);
-			st.smoothActionT = Math.clamp(predicted + (serverT - predicted) * pull * 0.65f, 0.0f, 1.0f);
+			float drift = st.smoothActionT - st.targetActionT;
+			float rateScale = drift > 0.14f ? 0.45f : (drift < -0.06f ? 1.35f : 1.0f);
+			float predicted = Math.min(1.0f, st.smoothActionT + safeDt * baseRate * rateScale);
+			if (st.targetActionT > predicted) {
+				float catchup = Math.clamp(safeDt * 8.0f, 0.0f, 0.35f);
+				predicted += (st.targetActionT - predicted) * catchup;
+			}
+			st.smoothActionT = Math.clamp(predicted, 0.0f, 1.0f);
 		} else {
 			st.smoothActionT = 0.0f;
 			st.targetActionT = 0.0f;

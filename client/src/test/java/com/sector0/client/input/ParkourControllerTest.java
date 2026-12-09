@@ -76,18 +76,18 @@ final class ParkourControllerTest {
 		assertEquals(Sector0Messages.BODY_ACTION_CLIMB_2B, ctrl.activeBodyActionKind());
 
 		double[] last = null;
-		for (int i = 0; i < 20; i++) {
+		for (int i = 0; i < 24; i++) {
 			double[] p = ctrl.step(0.05f, wall2);
 			if (p != null) {
 				last = p;
 			}
 		}
-		assertFalse(ctrl.isActive(), "Climb must complete cleanly within 0.66 s");
+		assertFalse(ctrl.isActive(), "Climb must complete cleanly within 0.94 s");
 		assertNotNull(last);
 		assertEquals(climb.targetY(), last[1], 1e-3);
 		assertTrue(ctrl.isLandingAudioSuppressed(), "Post-parkour grace suppresses phantom heavy landing audio");
 
-		// Verify all 3 parkour body actions produce expressive overhead/ledge poses in ArticulatedPlayerPose
+		// Verify all 3 parkour body actions: 1B mantle/vault plant hands DOWN onto block; 2B climb grabs overhead edge!
 		for (int act : new int[] {
 			Sector0Messages.BODY_ACTION_MANTLE_1B,
 			Sector0Messages.BODY_ACTION_VAULT_1B,
@@ -98,8 +98,13 @@ final class ParkourControllerTest {
 				false, false, false, false, false, false, false, false, false, 0,
 				act, 0.25f, 0, 0, 0, 0, 0, 0, 0
 			));
-			assertTrue(pose.leftArmUpper().rotXDeg() < -60.0f,
-				"Parkour action " + act + " must reach arms forward/up onto ledge, got " + pose.leftArmUpper().rotXDeg());
+			if (act == Sector0Messages.BODY_ACTION_CLIMB_2B) {
+				assertTrue(pose.leftArmUpper().rotXDeg() < -90.0f,
+					"2B climb grab must reach hands overhead onto wall top, got " + pose.leftArmUpper().rotXDeg());
+			} else {
+				assertTrue(pose.leftArmUpper().rotXDeg() <= -30.0f && pose.leftArmUpper().rotXDeg() >= -65.0f,
+					"1B parkour action " + act + " must plant palms DOWN onto block top, got " + pose.leftArmUpper().rotXDeg());
+			}
 		}
 	}
 }

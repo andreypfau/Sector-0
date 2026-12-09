@@ -164,17 +164,23 @@ final class ArticulatedPlayerPoseTest {
 		assertFalse(unifiedRollPeak.renderTorso());
 		assertFalse(unifiedRollPeak.renderHead());
 
-		// Open air -> tuned 0.11 m rear offset so worn vest front (-0.193 m) stays clearly visible looking down!
-		assertTrue(ArticulatedPlayerPose.DEFAULT_FP_REAR_OFFSET_M <= 0.12f,
-			"1P rear offset must keep worn chest vest in front of downward sightline");
-		assertTrue(ArticulatedPlayerPose.FP_TORSO_HEIGHT_M >= 0.64f,
-			"1P sealed torso top must sit cleanly below chin without X-ray gap");
-		float vestFrontZEye = ArticulatedPlayerPose.DEFAULT_FP_REAR_OFFSET_M - 0.193f;
-		assertTrue(vestFrontZEye < -0.05f,
-			"Worn vest front must sit strictly in front of camera eye, got z=" + vestFrontZEye);
-		double topChestDistFromEye = Math.hypot(1.62 - (0.75 + ArticulatedPlayerPose.FP_TORSO_HEIGHT_M), vestFrontZEye);
-		assertTrue(topChestDistFromEye >= 0.20,
-			"Top chest/vest edge must stay strictly outside 0.05 m near plane, dist=" + topChestDistFromEye);
+		// Open air -> upper-chest nipple-line framing (0.5625 m) + neck-pivot & vest clearance keeps camera strictly outside neck/vest!
+		assertTrue(ArticulatedPlayerPose.DEFAULT_FP_REAR_OFFSET_M >= 0.15f && ArticulatedPlayerPose.DEFAULT_FP_REAR_OFFSET_M <= 0.20f,
+			"1P rear offset must sit behind eyes without clipping inside neck/6B45 vest");
+		assertTrue(ArticulatedPlayerPose.FP_TORSO_HEIGHT_M >= 0.54f && ArticulatedPlayerPose.FP_TORSO_HEIGHT_M <= 0.60f,
+			"1P sealed torso top must frame from upper chest (nipple line) down");
+		assertEquals(0.0f, ArticulatedPlayerPose.computeFirstPersonLookDownRearShiftM(0.0f), 1e-4f);
+		assertTrue(ArticulatedPlayerPose.computeFirstPersonLookDownRearShiftM(75.0f) >= 0.08f,
+			"Looking straight down must apply cervical neck-pivot rear shift");
+		assertTrue(ArticulatedPlayerPose.computeFirstPersonTorsoClearanceRearShiftM(5.0f, true, true)
+			> ArticulatedPlayerPose.computeFirstPersonTorsoClearanceRearShiftM(0.0f, false, false) + 0.10f,
+			"Wearing 6B45 vest while sprinting must push torso strictly outside camera near-plane");
+		double topChestDistFromEye = Math.hypot(
+			1.62 - (0.75 + ArticulatedPlayerPose.FP_TORSO_HEIGHT_M),
+			ArticulatedPlayerPose.DEFAULT_FP_REAR_OFFSET_M
+		);
+		assertTrue(topChestDistFromEye >= 0.30,
+			"Top chest/collar edge must stay strictly outside near plane, dist=" + topChestDistFromEye);
 
 		float openOffset = ArticulatedPlayerPose.resolveFirstPersonRearOffsetM(
 			0.5, 1.62, 0.5, 0.0f, (bx, by, bz) -> false
@@ -289,6 +295,164 @@ final class ArticulatedPlayerPoseTest {
 		// Right face (+X) is vertices 8..11: v8=(x1, z0 front) must match Front v1 u=8/64 seamlessly!
 		assertEquals(8.0f / 64.0f, verts.get(8)[3], 1e-5f, "Right face front edge must stitch seamlessly to Front +X edge");
 		assertEquals(0.0f, verts.get(9)[3], 1e-5f, "Right face back edge must map to u0");
+	}
+
+	@Test
+	void thirdPersonRifleFirstAdsHipfireSprintProneAndParkourAndUnarmedActionsAreAnatomicallySound() {
+		org.joml.Vector3f rShoulderStand = new org.joml.Vector3f(0.35f, 1.375f, 0.10f);
+		org.joml.Vector3f headStand = new org.joml.Vector3f(0.0f, 1.78f, 0.0f);
+		org.joml.Vector3f gripLocal = new org.joml.Vector3f(0.0f, -0.044f, 0.015f);
+
+		// 1) 3P ADS: bore points dead straight along look vector & sits clearly higher than hipfire!
+		PoseInput adsIn = new PoseInput(
+			0f, 0f, 10f, -12f, 1.0f, true, true, false, true,
+			false, false, false, false, false, false, false, false, false, 0,
+			0, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f
+		);
+		var adsPlace = com.sector0.client.weapon.WeaponWorldRenderer.solveThirdPersonRiflePlacement(
+			rShoulderStand, headStand, adsIn, gripLocal, 0.0f, false
+		);
+		org.joml.Vector3f expectedLook = new org.joml.Quaternionf()
+			.rotateY((float) Math.toRadians(-10f))
+			.rotateX((float) Math.toRadians(12f))
+			.transform(new org.joml.Vector3f(0, 0, -1));
+		assertTrue(adsPlace.boreDir().dot(expectedLook) > 0.995f,
+			"3P ADS bore must point dead straight along player 3D look vector, dot=" + adsPlace.boreDir().dot(expectedLook));
+
+		PoseInput hipIn = new PoseInput(
+			0f, 0f, 10f, -12f, 1.0f, true, true, false, false,
+			false, false, false, false, false, false, false, false, false, 0,
+			0, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f
+		);
+		var hipPlace = com.sector0.client.weapon.WeaponWorldRenderer.solveThirdPersonRiflePlacement(
+			rShoulderStand, headStand, hipIn, gripLocal, 0.0f, false
+		);
+		assertTrue(adsPlace.weaponOrigin().y > hipPlace.weaponOrigin().y + 0.08f,
+			"3P ADS rifle must raise clearly into shoulder/eye pocket above hipfire");
+		assertTrue(hipPlace.boreDir().dot(expectedLook) > 0.97f,
+			"3P hipfire bore must point forward downrange (NOT sideways across stomach), dot=" + hipPlace.boreDir().dot(expectedLook));
+
+		// 2) 3P Prone Aim & Crawl: bore points straight forward downrange & stays above ground!
+		org.joml.Vector3f rShoulderProne = new org.joml.Vector3f(0.33f, 0.27f, -0.60f);
+		org.joml.Vector3f headProne = new org.joml.Vector3f(0.0f, 0.46f, -0.82f);
+		PoseInput proneAim = new PoseInput(
+			0f, 0f, 0f, 0f, 1.0f, true, true, false, true,
+			false, false, false, true, false, false, false, false, false, 0,
+			0, 0f, 0f, 0f, 0f, 1.0f, 0f, 0f, 0f
+		);
+		var pronePlace = com.sector0.client.weapon.WeaponWorldRenderer.solveThirdPersonRiflePlacement(
+			rShoulderProne, headProne, proneAim, gripLocal, 0.0f, false
+		);
+		assertTrue(pronePlace.boreDir().z < -0.98f && Math.abs(pronePlace.boreDir().x) < 0.15f,
+			"3P prone aiming rifle must point straight forward downrange, bore=" + pronePlace.boreDir());
+		assertTrue(pronePlace.weaponOrigin().y > 0.35f, "3P prone rifle must sit clearly above ground grass");
+
+		PoseInput proneCrawl = new PoseInput(
+			2.0f, 0.6f, 0f, 0f, 1.5f, true, true, false, false,
+			false, false, false, true, true, false, false, false, false, 0,
+			0, 0f, 0f, 0f, 0f, 1.0f, 0f, 0f, 0f
+		);
+		var crawlPlace = com.sector0.client.weapon.WeaponWorldRenderer.solveThirdPersonRiflePlacement(
+			rShoulderProne, headProne, proneCrawl, gripLocal, 0.0f, false
+		);
+		assertTrue(crawlPlace.boreDir().z < -0.90f,
+			"3P prone crawling rifle must stay aimed forward (NEVER 90 deg sideways), bore=" + crawlPlace.boreDir());
+
+		// 3) 2-Bone 3P Arm IK locks wrists directly onto rifle grip & handguard targets
+		Pose11 adsPose11 = ArticulatedPlayerPose.solve(adsIn);
+		var skel = ArticulatedPlayerRenderer.computeSkeletonMatrices(adsPose11, false);
+		org.joml.Vector3f targetR = new org.joml.Vector3f(0.18f, 1.44f, -0.22f);
+		org.joml.Vector3f targetL = new org.joml.Vector3f(0.14f, 1.48f, -0.56f);
+		var ikSkel = ArticulatedPlayerRenderer.applyThirdPersonWeaponArmIk(
+			skel, false, targetR, targetL, true, false, adsPlace.rightElbowPole(), adsPlace.leftElbowPole()
+		);
+		org.joml.Vector3f solvedR = ikSkel.rArmLM().transformPosition(0.0f, -0.375f, 0.0f, new org.joml.Vector3f());
+		org.joml.Vector3f solvedL = ikSkel.lArmLM().transformPosition(0.0f, -0.375f, 0.0f, new org.joml.Vector3f());
+		assertTrue(solvedR.distance(targetR) < 0.02f, "3P IK right wrist must meet grip target, err=" + solvedR.distance(targetR));
+		assertTrue(solvedL.distance(targetL) < 0.02f, "3P IK left wrist must meet handguard target, err=" + solvedL.distance(targetL));
+
+		// 4) Parkour 1B mantle/vault hands plant DOWN onto block (never raised overhead: |armUX| + elbow < 105 deg!)
+		for (int pk : new int[] {Sector0Messages.BODY_ACTION_MANTLE_1B, Sector0Messages.BODY_ACTION_VAULT_1B}) {
+			for (float p : new float[] {0.20f, 0.50f, 0.80f}) {
+				PoseInput pkIn = new PoseInput(
+					0f, 0.5f, 0f, 0f, 1.0f, false, false, false, false,
+					false, false, false, false, false, false, false, false, false, 0,
+					pk, p, 0f, 0f, 0f, 0f, 0f, 0f, 0f
+				);
+				Pose11 pkPose = ArticulatedPlayerPose.solve(pkIn);
+				assertPoseAnatomicallyValid(pkPose);
+				float leftSum = Math.abs(pkPose.leftArmUpper().rotXDeg()) + pkPose.leftArmLower().rotXDeg();
+				assertTrue(leftSum < 105.0f,
+					"1B parkour plant arm must press DOWN onto block, not wave overhead (sum=" + leftSum + " at p=" + p + ")");
+			}
+		}
+		assertTrue(com.sector0.client.input.ParkourController.CLIMB_2B_DURATION_S >= 0.90f,
+			"2-block wall pull-up must be slower and weightier");
+		assertFalse(com.sector0.client.input.ParkourController.shouldTriggerEffortGrunt(
+			com.sector0.client.input.ParkourController.MoveKind.CLIMB_2B, 5000L, 1000L, 0.2f, 20.0f, 1
+		), "Parkour effort grunt must respect 8-second anti-spam cooldown");
+
+		// 5) Unified 1P=3P block mining, alternating air punches, and distinct heavy NPC hit punch
+		PoseInput airPunch = new PoseInput(
+			0f, 0f, 0f, 0f, 1.0f, false, false, false, false,
+			false, false, false, false, false, false, false, false, false, 0,
+			Sector0Messages.BODY_ACTION_PUNCH_AIR_R, 0.36f, 0f, 0f, 0f, 0f, 0f, 0f, 0f
+		);
+		PoseInput hitPunch = new PoseInput(
+			0f, 0f, 0f, 0f, 1.0f, false, false, false, false,
+			false, false, false, false, false, false, false, false, false, 0,
+			Sector0Messages.BODY_ACTION_PUNCH_HIT, 0.44f, 0f, 0f, 0f, 0f, 0f, 0f, 0f
+		);
+		PoseInput mineBlock = new PoseInput(
+			0f, 0f, 0f, 0f, 1.0f, false, false, false, false,
+			false, false, false, false, false, false, false, false, false, 0,
+			Sector0Messages.BODY_ACTION_MINE_BLOCK, 0.22f, 0f, 0f, 0f, 0f, 0f, 0f, 0f
+		);
+		Pose11 pAir = ArticulatedPlayerPose.solve(airPunch);
+		Pose11 pHit = ArticulatedPlayerPose.solve(hitPunch);
+		Pose11 pMine = ArticulatedPlayerPose.solve(mineBlock);
+		assertPoseAnatomicallyValid(pAir);
+		assertPoseAnatomicallyValid(pHit);
+		assertPoseAnatomicallyValid(pMine);
+		assertTrue(pAir.rightArmUpper().rotXDeg() < -70.0f, "Air punch must extend punch arm forward");
+		assertTrue(pHit.rightArmLower().rotXDeg() > pAir.rightArmLower().rotXDeg() + 20.0f,
+			"Living-target punch hit must exhibit distinct impact recoil compression vs air punch");
+		assertTrue(pMine.rightArmUpper().rotXDeg() < -80.0f && pMine.rightArmLower().rotXDeg() > 45.0f,
+			"Block mining must raise arm in distinct downward-chop stroke");
+
+		// 6) Sprint-to-fire gate blocks until WeaponAnimationGraph finishes leaving run_loop/run_end
+		var graph = new com.sector0.client.weapon.WeaponAnimationGraph();
+		graph.setBaseLocomotion("run_loop", 0.0f);
+		assertTrue(graph.isSprintTransitionBlockingFire());
+		graph.setBaseLocomotionWithIntro("run_end", "idle", 0.08f);
+		assertTrue(graph.isSprintTransitionBlockingFire());
+		graph.setBaseLocomotion("walk_forward", 0.0f);
+		assertFalse(graph.isSprintTransitionBlockingFire());
+
+		// 7) GearClientState smoothActionT advances monotonically across high-FPS frames with stale 20 Hz server ticks
+		var gear = new com.sector0.client.gear.GearClientState();
+		var equipSync = new Sector0Messages.PlayerGearSync(
+			1, "", 0, "vest_6b45", 255, "", 0, "", 0, "", 0,
+			Sector0Messages.GEAR_ACTION_EQUIP_VEST, 10, 1200
+		);
+		float prevT = 0.0f;
+		for (int i = 0; i < 20; i++) {
+			gear.tickEntity(1, equipSync, 1.0f / 120.0f, 0f, 0f, false, 0f, 12f);
+			float curT = gear.stateFor(1).smoothActionT;
+			assertTrue(curT >= prevT - 1e-5f, "Gear equip animation must NEVER stutter backward between 20 Hz server ticks");
+			prevT = curT;
+		}
+		assertTrue(prevT > 0.08f, "Gear equip animation must advance smoothly across 120 Hz frames");
+
+		// 8) Regression: WeaponClientState.consumePendingJumpEffortTier() must NEVER abort active unarmed punches/mining!
+		var wcs = new com.sector0.client.weapon.WeaponClientState();
+		assertFalse(wcs.triggerUnarmedPunch(false));
+		assertEquals(Sector0Messages.BODY_ACTION_PUNCH_AIR_R, wcs.unarmedActionKind());
+		wcs.consumePendingJumpEffortTier();
+		assertEquals(Sector0Messages.BODY_ACTION_PUNCH_AIR_R, wcs.unarmedActionKind(),
+			"20 Hz jump-effort polling must never wipe active unarmed punch animations");
+		assertTrue(wcs.triggerUnarmedPunch(false), "Consecutive air punches must alternate right -> left");
+		assertEquals(Sector0Messages.BODY_ACTION_PUNCH_AIR_L, wcs.unarmedActionKind());
 	}
 
 	private static void assertPoseAnatomicallyValid(Pose11 p) {

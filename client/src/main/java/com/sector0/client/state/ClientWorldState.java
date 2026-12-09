@@ -138,9 +138,9 @@ public final class ClientWorldState {
 		private final float caliberMm;
 		private final boolean tracer;
 		private final int tracerRgb;
-		private final double originX;
-		private final double originY;
-		private final double originZ;
+		private double originX;
+		private double originY;
+		private double originZ;
 		private double prevX;
 		private double prevY;
 		private double prevZ;
@@ -183,6 +183,20 @@ public final class ClientWorldState {
 			this.vx = Float.isFinite(vel[0]) ? vel[0] : 0.0f;
 			this.vy = Float.isFinite(vel[1]) ? vel[1] : 0.0f;
 			this.vz = Float.isFinite(vel[2]) ? vel[2] : 0.0f;
+		}
+
+		void rebaseVisualOrigin(double mx, double my, double mz) {
+			if (Double.isFinite(mx) && Double.isFinite(my) && Double.isFinite(mz)) {
+				this.originX = mx;
+				this.originY = my;
+				this.originZ = mz;
+				this.prevX = mx;
+				this.prevY = my;
+				this.prevZ = mz;
+				this.x = mx;
+				this.y = my;
+				this.z = mz;
+			}
 		}
 
 		void snapEndpointForImpact(double ix, double iy, double iz) {
@@ -312,9 +326,9 @@ public final class ClientWorldState {
 		private final int ownerVehicleId;
 		private final String shellId;
 		private final float caliberMm;
-		private final double originX;
-		private final double originY;
-		private final double originZ;
+		private double originX;
+		private double originY;
+		private double originZ;
 		private final long spawnTimeNs;
 		private final float dragCoeff;
 		private final float motorBurnS;
@@ -1799,7 +1813,29 @@ public final class ClientWorldState {
 			case WeaponShotBroadcast m -> {
 				pushBounded(pendingWeaponShots, m, MAX_PENDING_EVENTS);
 				int bid = ++nextWeaponBulletId;
-				putBounded(activeWeaponBullets, bid, new ActiveWeaponBullet(bid, m), MAX_WEAPON_BULLETS);
+				ActiveWeaponBullet bullet = new ActiveWeaponBullet(bid, m);
+				double[] orig = m.muzzleWorld();
+				if (localPlayerEntityId != Integer.MIN_VALUE && m.shooterEntityId() == localPlayerEntityId
+					&& weaponState.hasLastMuzzleTransform()) {
+					double[] liveLocal = weaponState.lastMuzzleWorldPos();
+					double dx = liveLocal[0] - orig[0];
+					double dy = liveLocal[1] - orig[1];
+					double dz = liveLocal[2] - orig[2];
+					if (dx * dx + dy * dy + dz * dz < 3.24) {
+						bullet.rebaseVisualOrigin(liveLocal[0], liveLocal[1], liveLocal[2]);
+					}
+				} else if (m.shooterEntityId() != localPlayerEntityId) {
+					double[] live3p = new double[3];
+					if (com.sector0.client.weapon.WeaponWorldRenderer.copyLastThirdPersonMuzzle(m.shooterEntityId(), live3p, null)) {
+						double dx = live3p[0] - orig[0];
+						double dy = live3p[1] - orig[1];
+						double dz = live3p[2] - orig[2];
+						if (dx * dx + dy * dy + dz * dz < 4.84) {
+							bullet.rebaseVisualOrigin(live3p[0], live3p[1], live3p[2]);
+						}
+					}
+				}
+				putBounded(activeWeaponBullets, bid, bullet, MAX_WEAPON_BULLETS);
 			}
 			case WeaponBulletImpact m -> {
 				pushBounded(pendingWeaponImpacts, m, MAX_PENDING_EVENTS);

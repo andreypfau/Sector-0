@@ -2186,7 +2186,7 @@ class Sector0CodecTest {
 		assertEquals("0002390000002a041808800081400011", java.util.HexFormat.of().formatHex(syncBytes));
 		assertEquals(sync, Sector0Codec.decodeServer(syncBytes));
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
-			new PlayerBodyAnimSync(42, 0, 22, 0, (byte) 0, (byte) 0, 0, 0)
+			new PlayerBodyAnimSync(42, 0, Sector0Messages.MAX_BODY_ACTION_KIND + 1, 0, (byte) 0, (byte) 0, 0, 0)
 		));
 
 		PlayerCombatFlinch flinch = new PlayerCombatFlinch(7, new float[] {0.0f, 0.5f, -1.0f}, 0.75f, true);

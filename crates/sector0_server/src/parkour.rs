@@ -48,10 +48,23 @@ impl ParkourMoveKind {
 
     pub fn duration_s(self) -> f32 {
         match self {
-            Self::Mantle1B => 0.40,
-            Self::Vault1B => 0.46,
-            Self::Climb2B => 0.66,
+            Self::Mantle1B => 0.42,
+            Self::Vault1B => 0.48,
+            Self::Climb2B => 0.94,
         }
+    }
+
+    pub fn duration_with_gear_kg(self, total_gear_kg: f32) -> f32 {
+        let safe_kg = if total_gear_kg.is_finite() {
+            total_gear_kg.clamp(0.0, 35.0)
+        } else {
+            0.0
+        };
+        let scale = match self {
+            Self::Climb2B => 1.0 + (safe_kg / 26.0).clamp(0.0, 0.22),
+            Self::Mantle1B | Self::Vault1B => 1.0 + (safe_kg / 45.0).clamp(0.0, 0.10),
+        };
+        self.duration_s() * scale
     }
 
     pub fn stamina_costs(self) -> (f32, f32) {

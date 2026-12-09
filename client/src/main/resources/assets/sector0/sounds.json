@@ -2196,6 +2196,27 @@
       }
     ]
   },
+  "player.voice.climb_grunt": {
+    "sounds": [
+      { "name": "sector0:player/voice/climb_grunt_1", "stream": false, "attenuation_distance": 16 },
+      { "name": "sector0:player/voice/climb_grunt_2", "stream": false, "attenuation_distance": 16 },
+      { "name": "sector0:player/voice/climb_grunt_3", "stream": false, "attenuation_distance": 16 }
+    ]
+  },
+  "player.melee.punch_air": {
+    "sounds": [
+      { "name": "sector0:player/melee_punch_air_1", "stream": false, "attenuation_distance": 12 },
+      { "name": "sector0:player/melee_punch_air_2", "stream": false, "attenuation_distance": 12 },
+      { "name": "sector0:player/melee_punch_air_3", "stream": false, "attenuation_distance": 12 }
+    ]
+  },
+  "player.melee.punch_hit": {
+    "sounds": [
+      { "name": "sector0:player/melee_punch_hit_1", "volume": 1.2, "stream": false, "attenuation_distance": 16 },
+      { "name": "sector0:player/melee_punch_hit_2", "volume": 1.2, "stream": false, "attenuation_distance": 16 },
+      { "name": "sector0:player/melee_punch_hit_3", "volume": 1.2, "stream": false, "attenuation_distance": 16 }
+    ]
+  },
   "gear.vest_velcro": {
     "subtitle": "subtitles.sector0.gear.vest_velcro",
     "sounds": [

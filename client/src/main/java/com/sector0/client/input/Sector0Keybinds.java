@@ -2729,7 +2729,7 @@ public final class Sector0Keybinds {
 			);
 			if (climb2b.isValid()
 				&& (creativeOrSpec || ws.canLocalParkour(climb2b.kind().legStaminaCost(), climb2b.kind().armStaminaCost()))
-				&& parkour.start(climb2b, player.getX(), player.getY(), player.getZ())) {
+				&& parkour.start(climb2b, player.getX(), player.getY(), player.getZ(), ws.totalGearKg())) {
 				ws.consumeLocalParkour(creativeOrSpec, climb2b.kind().legStaminaCost(), climb2b.kind().armStaminaCost());
 				ws.cancelForParkour();
 				if (ws.isCustomizeMode()) {
@@ -2750,6 +2750,11 @@ public final class Sector0Keybinds {
 			player.setPos(parkourPos[0], parkourPos[1], parkourPos[2]);
 			player.setDeltaMovement(0.0, 0.0, 0.0);
 			player.resetFallDistance();
+			if (parkour.pollEffortGruntAtExertionPeak(nowMs, ws.legStamina01(), ws.totalGearKg())) {
+				Sector0ClientMod.audioEngine().playWeaponFoley(
+					client, Sector0AudioEngine.PLAYER_VOICE_CLIMB_GRUNT, 0.44f, 0.96f + (System.nanoTime() & 0x7) * 0.012f
+				);
+			}
 		}
 		ws.pollLandingTransition(
 			player.onGround() || parkour.isActive(),
@@ -3078,7 +3083,7 @@ public final class Sector0Keybinds {
 		if (!lmbNow) {
 			ws.setSemiTriggerLatched(false);
 			ws.setDryFireLatched(false);
-		} else if (!ws.isDrawOrPutAwayLocked() && ws.physics().sprintBlend01() <= 0.16f && WeaponClientState.canEmitWeaponFireRequest(
+		} else if (!ws.isDrawOrPutAwayLocked() && ws.isSprintToFireReady() && WeaponClientState.canEmitWeaponFireRequest(
 			true, ws.isCustomizeMode(), ws.isReloading(), ws.obstruction01(), ws.physics().canFireFromStance()
 		)) {
 			if (!ws.hasRoundToFire()) {
@@ -3175,6 +3180,18 @@ public final class Sector0Keybinds {
 					Sector0Network.send(new WeaponFireRequest(
 						seq, muzzleWorld, aimDir, ws.adsProgress01() > 0.5f, ws.isLocalMounted(), obsQ
 					));
+					// Spawn immediate zero-latency local muzzle flash at live barrel tip so strafing NEVER leaves
+					// flashes floating ~0.4 m to the side while waiting for server round-trip echo!
+					int predWeaponKind = WeaponAssetRegistry.ID_M4A1_BLOCK2.equals(ws.heldWeaponId()) ? 1 : 0;
+					String predMuzzleAtt = ws.equippedAttachment(AttachSlotKind.MUZZLE);
+					boolean predSupp = predMuzzleAtt != null && predMuzzleAtt.contains("suppressor");
+					int predMuzzleKind = predSupp ? 2 : (predMuzzleAtt != null && !predMuzzleAtt.isEmpty() ? 1 : 0);
+					Sector0ClientMod.muzzleBlastPool().spawnSmallArmsMuzzleFlash(
+						muzzleWorld[0], muzzleWorld[1], muzzleWorld[2],
+						aimDir[0] * 850.0f, aimDir[1] * 850.0f, aimDir[2] * 850.0f,
+						predWeaponKind, predMuzzleKind, predSupp
+					);
+					ws.recordLocalPredictedShotFlash(nowMs);
 					EffectiveWeaponStats eff = catalog.effectiveStats(ws.heldWeaponId(), ws.equippedAttachments(), ws.tacticalMode());
 					float medRecoil = worldState.localDetailedMedical()
 						.map(d -> d.weaponMods().recoilMult())

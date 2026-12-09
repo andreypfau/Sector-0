@@ -189,7 +189,7 @@ public final class HeldItemPoseLibrary {
 			return null;
 		}
 		if (ctx.bodyActionKind() >= Sector0Messages.BODY_ACTION_MANTLE_1B
-			&& ctx.bodyActionKind() <= Sector0Messages.BODY_ACTION_CLIMB_2B) {
+			&& ctx.bodyActionKind() <= Sector0Messages.BODY_ACTION_MINE_BLOCK) {
 			return null;
 		}
 		float t = safe(ctx.timeSec());
@@ -390,9 +390,9 @@ public final class HeldItemPoseLibrary {
 			float sway = sinW * 6.5f;
 			boolean isRadio = EquipmentAssetRegistry.ID_TACTICAL_RADIO.equals(ctx.rightItemId());
 			boolean isGren = EquipmentAssetRegistry.isGrenadeItemId(ctx.rightItemId());
-			float shX = (isRadio ? -44.0f : (isGren ? -45.0f : -44.0f)) + pitchFollow + sway + breath * 0.9f;
+			float shX = (isRadio ? -46.5f : (isGren ? -47.5f : -46.5f)) + pitchFollow + sway + breath * 0.9f;
 			float shY = isRadio ? -20.0f : -16.0f;
-			float elb = 66.0f;
+			float elb = 64.0f;
 			rUpper = BonePose.rot(shX, shY, 4.0f);
 			rLower = BonePose.flex(elb);
 		}
@@ -400,9 +400,9 @@ public final class HeldItemPoseLibrary {
 			float sway = -sinW * 6.5f;
 			boolean isRadio = EquipmentAssetRegistry.ID_TACTICAL_RADIO.equals(ctx.leftItemId());
 			boolean isGren = EquipmentAssetRegistry.isGrenadeItemId(ctx.leftItemId());
-			float shX = (isRadio ? -44.0f : (isGren ? -45.0f : -44.0f)) + pitchFollow + sway + breath * 0.9f;
+			float shX = (isRadio ? -46.5f : (isGren ? -47.5f : -46.5f)) + pitchFollow + sway + breath * 0.9f;
 			float shY = isRadio ? 20.0f : 16.0f;
-			float elb = 66.0f;
+			float elb = 64.0f;
 			lUpper = BonePose.rot(shX, shY, -4.0f);
 			lLower = BonePose.flex(elb);
 		}

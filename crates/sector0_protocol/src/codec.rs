@@ -3651,7 +3651,7 @@ mod tests {
         let bad_sync = ServerMessage::PlayerBodyAnimSync(PlayerBodyAnimSyncMsg {
             entity_id: 42,
             locomotion_flags: 0,
-            action_kind: 22,
+            action_kind: MAX_BODY_ACTION_KIND + 1,
             action_progress_q: 0,
             roll_dir_x_q: 0,
             roll_dir_z_q: 0,

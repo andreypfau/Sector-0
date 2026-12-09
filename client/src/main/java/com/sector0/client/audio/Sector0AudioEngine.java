@@ -266,6 +266,9 @@ public final class Sector0AudioEngine {
 	public static final SoundEvent MED_VOICE_PAIN_STOMACH_NAUSEA = soundEvent("med.voice.pain_stomach_nausea");
 	public static final SoundEvent PLAYER_VOICE_EXERTION_BREATH = soundEvent("player.voice.exertion_breath");
 	public static final SoundEvent PLAYER_VOICE_JUMP_EFFORT = soundEvent("player.voice.jump_effort");
+	public static final SoundEvent PLAYER_VOICE_CLIMB_GRUNT = soundEvent("player.voice.climb_grunt");
+	public static final SoundEvent PLAYER_MELEE_PUNCH_AIR = soundEvent("player.melee.punch_air");
+	public static final SoundEvent PLAYER_MELEE_PUNCH_HIT = soundEvent("player.melee.punch_hit");
 	public static final SoundEvent GEAR_VEST_VELCRO = soundEvent("gear.vest_velcro");
 	public static final SoundEvent GEAR_HELMET_BUCKLE = soundEvent("gear.helmet_buckle");
 	public static final SoundEvent GEAR_PLATE_SLIDE_CERAMIC = soundEvent("gear.plate_slide_ceramic");
@@ -319,7 +322,8 @@ public final class Sector0AudioEngine {
 		PLAYER_PRONE_DROP, PLAYER_CRAWL_DIRT, PLAYER_CRAWL_STONE, PLAYER_CRAWL_METAL, PLAYER_HELMET_BUMP,
 		PLAYER_ROLL_WHOOSH, PLAYER_LAND_HEAVY,
 		PLAYER_MANTLE_GRAB, PLAYER_VAULT_WHOOSH, PLAYER_CLIMB_HEAVE,
-		PLAYER_VOICE_EXERTION_BREATH, PLAYER_VOICE_JUMP_EFFORT,
+		PLAYER_VOICE_EXERTION_BREATH, PLAYER_VOICE_JUMP_EFFORT, PLAYER_VOICE_CLIMB_GRUNT,
+		PLAYER_MELEE_PUNCH_AIR, PLAYER_MELEE_PUNCH_HIT,
 		GEAR_VEST_VELCRO, GEAR_HELMET_BUCKLE,
 		GEAR_PLATE_SLIDE_CERAMIC, GEAR_PLATE_SLIDE_STEEL, GEAR_PLATE_SLIDE_UHMWPE,
 		GEAR_BACKPACK_ZIP_OPEN, GEAR_BACKPACK_ZIP_CLOSE,

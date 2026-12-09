@@ -2,8 +2,11 @@ package com.sector0.client.mixin;
 
 import com.mojang.blaze3d.platform.InputConstants;
 import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.audio.Sector0AudioEngine;
 import com.sector0.client.input.Sector0Keybinds;
 import com.sector0.client.net.Sector0Network;
+import com.sector0.client.protocol.Sector0Messages;
+import com.sector0.client.protocol.Sector0Messages.PlayerMovementEvent;
 import com.sector0.client.protocol.Sector0Messages.UavCameraSwitch;
 import com.sector0.client.radio.EquipmentWorldRenderer;
 import com.sector0.client.uav.UavCameraState;
@@ -14,6 +17,10 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.Options;
 import net.minecraft.client.gui.Gui;
 import net.minecraft.client.multiplayer.MultiPlayerGameMode;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.EntityHitResult;
+import net.minecraft.world.phys.HitResult;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -38,10 +45,58 @@ public abstract class MinecraftMixin {
 	@Shadow
 	public abstract boolean isWindowActive();
 
+	@Shadow
+	protected abstract boolean startAttack();
+
+	@Shadow
+	protected abstract void continueAttack(boolean leftClick);
+
+	private boolean sector0$prevQaUnarmedFire;
+	private boolean sector0$qaUnarmedMiningHoldActive;
+
 	@Inject(method = "startAttack()Z", at = @At("HEAD"), cancellable = true)
 	private void sector0$blockStartAttackWhileSeated(CallbackInfoReturnable<Boolean> cir) {
 		if (Sector0Keybinds.shouldBlockVanillaAttack()) {
 			cir.setReturnValue(false);
+		}
+	}
+
+	@Inject(method = "startAttack()Z", at = @At("TAIL"))
+	private void sector0$triggerUnifiedUnarmedAttackAnim(CallbackInfoReturnable<Boolean> cir) {
+		Minecraft mc = (Minecraft) (Object) this;
+		WeaponClientState ws = Sector0ClientMod.weaponClientState();
+		if (mc.player == null
+			|| mc.player.isSpectator()
+			|| mc.player.isHandsBusy()
+			|| ws.isHoldingFirearm()
+			|| ws.physics().isRolling()
+			|| Sector0ClientMod.parkourController().isActive()
+			|| Sector0Keybinds.shouldBlockVanillaAttack()) {
+			return;
+		}
+		var gearSync = Sector0ClientMod.worldState().playerGear(mc.player.getId()).orElse(null);
+		if (gearSync != null && (gearSync.activeActionKind() != Sector0Messages.GEAR_ACTION_NONE
+			|| (gearSync.gearFlags() & Sector0Messages.GEAR_FLAG_BACKPACK_OPEN) != 0)) {
+			return;
+		}
+		HitResult hr = mc.hitResult;
+		if (hr instanceof EntityHitResult ehr && ehr.getEntity() instanceof LivingEntity) {
+			ws.triggerUnarmedPunch(true);
+			Sector0Network.send(new PlayerMovementEvent(0, Sector0Messages.MOVEMENT_EVENT_PUNCH_HIT, (byte) 0, (byte) 0));
+			Sector0ClientMod.audioEngine().playWeaponFoley(
+				mc, Sector0AudioEngine.PLAYER_MELEE_PUNCH_HIT, 0.88f, 0.94f + (System.nanoTime() & 0x7) * 0.015f
+			);
+		} else if (hr instanceof BlockHitResult && hr.getType() == HitResult.Type.BLOCK) {
+			ws.triggerUnarmedMineStrike();
+			Sector0Network.send(new PlayerMovementEvent(0, Sector0Messages.MOVEMENT_EVENT_MINE_BLOCK, (byte) 0, (byte) 0));
+		} else {
+			boolean leftPunch = ws.triggerUnarmedPunch(false);
+			Sector0Network.send(new PlayerMovementEvent(
+				0, Sector0Messages.MOVEMENT_EVENT_PUNCH_AIR, (byte) (leftPunch ? -127 : 127), (byte) 0
+			));
+			Sector0ClientMod.audioEngine().playWeaponFoley(
+				mc, Sector0AudioEngine.PLAYER_MELEE_PUNCH_AIR, 0.62f, 0.96f + (System.nanoTime() & 0x7) * 0.014f
+			);
 		}
 	}
 
@@ -52,6 +107,35 @@ public abstract class MinecraftMixin {
 				this.gameMode.stopDestroyBlock();
 			}
 			ci.cancel();
+			return;
+		}
+		if (!leftClick && this.sector0$qaUnarmedMiningHoldActive) {
+			// Prevent vanilla handleKeybinds' ungrabbed-mouse continueAttack(false) from wiping QA unarmed block mining!
+			ci.cancel();
+		}
+	}
+
+	@Inject(method = "continueAttack(Z)V", at = @At("RETURN"))
+	private void sector0$sustainUnifiedBlockMiningAnim(boolean leftClick, CallbackInfo ci) {
+		Minecraft mc = (Minecraft) (Object) this;
+		if (!leftClick || this.gameMode == null || !this.gameMode.isDestroying()
+			|| mc.player == null || mc.player.isSpectator() || mc.player.isHandsBusy() || mc.player.isUsingItem()) {
+			return;
+		}
+		WeaponClientState ws = Sector0ClientMod.weaponClientState();
+		if (ws.isHoldingFirearm()
+			|| ws.physics().isRolling()
+			|| Sector0ClientMod.parkourController().isActive()
+			|| Sector0Keybinds.shouldBlockVanillaAttack()) {
+			return;
+		}
+		var gearSync = Sector0ClientMod.worldState().playerGear(mc.player.getId()).orElse(null);
+		if (gearSync != null && (gearSync.activeActionKind() != Sector0Messages.GEAR_ACTION_NONE
+			|| (gearSync.gearFlags() & Sector0Messages.GEAR_FLAG_BACKPACK_OPEN) != 0)) {
+			return;
+		}
+		if (ws.sustainUnarmedBlockMining(System.currentTimeMillis())) {
+			Sector0Network.send(new PlayerMovementEvent(0, Sector0Messages.MOVEMENT_EVENT_MINE_BLOCK, (byte) 0, (byte) 0));
 		}
 	}
 
@@ -103,6 +187,9 @@ public abstract class MinecraftMixin {
 				}
 			}
 			WeaponClientState ws = Sector0ClientMod.weaponClientState();
+			this.sector0$qaUnarmedMiningHoldActive = !ws.isHoldingFirearm()
+				&& com.sector0.client.qa.QaBridgeServer.isActive()
+				&& com.sector0.client.qa.QaBridgeServer.controlState().isFirePrimaryHeld(System.currentTimeMillis());
 			boolean blocked = Sector0Keybinds.isGrenadePinActive() || ws.isCustomizeMode();
 			if (ws.isHoldingFirearm() && !blocked) {
 				int curSlot = mc.player.getInventory().getSelectedSlot();
@@ -133,6 +220,29 @@ public abstract class MinecraftMixin {
 			}
 			this.options.keyPlayerList.setDown(false);
 		}
+	}
+
+	@Inject(method = "handleKeybinds()V", at = @At("TAIL"))
+	private void sector0$driveQaUnarmedAttackAndMining(CallbackInfo ci) {
+		Minecraft mc = (Minecraft) (Object) this;
+		boolean seated = Sector0ClientMod.worldState().localSeat().isPresent();
+		boolean uavSuppressed = UavCameraState.shared().shouldSuppressVanillaControls();
+		boolean noScreen = this.gui == null || this.gui.screen() == null;
+		WeaponClientState ws = Sector0ClientMod.weaponClientState();
+		boolean qaFireUnarmed = !seated && !uavSuppressed && noScreen && mc.player != null
+			&& !ws.isHoldingFirearm()
+			&& com.sector0.client.qa.QaBridgeServer.isActive()
+			&& com.sector0.client.qa.QaBridgeServer.controlState().isFirePrimaryHeld(System.currentTimeMillis());
+		this.sector0$qaUnarmedMiningHoldActive = qaFireUnarmed;
+		if (qaFireUnarmed) {
+			if (!this.sector0$prevQaUnarmedFire) {
+				this.startAttack();
+			}
+			this.continueAttack(true);
+		} else if (this.sector0$prevQaUnarmedFire) {
+			this.continueAttack(false);
+		}
+		this.sector0$prevQaUnarmedFire = qaFireUnarmed;
 	}
 
 	@Inject(method = "pauseGame(Z)V", at = @At("HEAD"), cancellable = true)

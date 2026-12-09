@@ -56,7 +56,7 @@ public abstract class LivingEntityJumpMixin {
 			);
 			if (probe.isValid()
 				&& (creativeOrSpec || ws.canLocalParkour(probe.kind().legStaminaCost(), probe.kind().armStaminaCost()))
-				&& parkour.start(probe, player.getX(), player.getY(), player.getZ())) {
+				&& parkour.start(probe, player.getX(), player.getY(), player.getZ(), ws.totalGearKg())) {
 				ws.consumeLocalParkour(creativeOrSpec, probe.kind().legStaminaCost(), probe.kind().armStaminaCost());
 				ws.cancelForParkour();
 				if (ws.isCustomizeMode()) {

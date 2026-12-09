@@ -123,6 +123,32 @@ public final class WeaponAnimationGraph {
 		return baseClip;
 	}
 
+	/**
+	 * True while the locomotion layer is still inside a sprint clip ({@code run_start}, {@code run_loop},
+	 * {@code run_end}, {@code tac_sprint_*}) or actively crossfading out of one so weapons NEVER fire
+	 * bullets before the rifle finishes raising forward out of low-ready sprint!
+	 */
+	public boolean isSprintTransitionBlockingFire() {
+		if (isSprintLocomotionClip(baseClip)) {
+			return true;
+		}
+		return prevBaseClip != null
+			&& isSprintLocomotionClip(prevBaseClip)
+			&& baseCrossfadeDurationS > 1e-4f
+			&& baseCrossfadeElapsedS < baseCrossfadeDurationS * 0.92f;
+	}
+
+	private static boolean isSprintLocomotionClip(String clip) {
+		if (clip == null) {
+			return false;
+		}
+		return "run_start".equals(clip)
+			|| "run_loop".equals(clip)
+			|| "run_end".equals(clip)
+			|| "tac_sprint_start".equals(clip)
+			|| "tac_sprint_loop".equals(clip);
+	}
+
 	public String queuedBaseLoopClip() {
 		return queuedBaseLoopClip;
 	}

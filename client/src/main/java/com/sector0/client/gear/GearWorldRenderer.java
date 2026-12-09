@@ -168,18 +168,39 @@ public final class GearWorldRenderer {
 			if (vest != null) {
 				poseStack.pushPose();
 				poseStack.mulPose(skel.torsoM());
+				boolean vestEquipAnim = act == Sector0Messages.GEAR_ACTION_EQUIP_VEST
+					|| act == Sector0Messages.GEAR_ACTION_UNEQUIP_VEST;
 				float cummerFlareDeg = 0.0f;
-				if (act == Sector0Messages.GEAR_ACTION_EQUIP_VEST) {
-					float drop = GearClientState.smoothstep(0.18f, 0.68f, t);
-					float over = (float) Math.sin(Math.clamp(t / 0.65f, 0.0f, 1.0f) * Math.PI);
-					float fwdClear = firstPersonLocalBody ? -0.26f : -0.10f;
-					poseStack.translate(0.0f, 0.44f * (1.0f - drop) + 0.08f * over, fwdClear * (1.0f - drop));
-					cummerFlareDeg = 28.0f * (1.0f - GearClientState.smoothstep(0.65f, 0.96f, t));
-				} else if (act == Sector0Messages.GEAR_ACTION_UNEQUIP_VEST) {
-					float lift = GearClientState.smoothstep(0.22f, 0.92f, t);
-					float fwdClear = firstPersonLocalBody ? -0.26f : -0.12f;
-					poseStack.translate(0.0f, 0.46f * lift, fwdClear * lift);
-					cummerFlareDeg = 28.0f * GearClientState.smoothstep(0.04f, 0.35f, t);
+				if (firstPersonLocalBody && vestEquipAnim) {
+					// In 1P keep the volumetric vest cleanly OUT IN FRONT of the camera below eye level during pull-on/off
+					// so its thick chest/back plates NEVER pass through the 1P camera near-plane (zero black-screen flash!).
+					if (act == Sector0Messages.GEAR_ACTION_EQUIP_VEST) {
+						float slideIn = GearClientState.smoothstep(0.42f, 0.84f, t);
+						float present = 1.0f - slideIn;
+						poseStack.translate(0.0f, -0.055f - 0.14f * present, 0.015f - 0.76f * present);
+						poseStack.rotateDegrees(Axis.XP, -20.0f * present);
+						cummerFlareDeg = 28.0f * (1.0f - GearClientState.smoothstep(0.65f, 0.96f, t));
+					} else {
+						float pullOut = GearClientState.smoothstep(0.18f, 0.78f, t);
+						poseStack.translate(0.0f, -0.055f - 0.14f * pullOut, 0.015f - 0.76f * pullOut);
+						poseStack.rotateDegrees(Axis.XP, -18.0f * pullOut);
+						cummerFlareDeg = 28.0f * GearClientState.smoothstep(0.04f, 0.35f, t);
+					}
+				} else {
+					if (firstPersonLocalBody) {
+						// Lower worn 1P plate carrier slightly below eye collar near-plane while keeping front pouches & plate slot visible
+						poseStack.translate(0.0f, -0.055f, 0.015f);
+					}
+					if (act == Sector0Messages.GEAR_ACTION_EQUIP_VEST) {
+						float drop = GearClientState.smoothstep(0.18f, 0.68f, t);
+						float over = (float) Math.sin(Math.clamp(t / 0.65f, 0.0f, 1.0f) * Math.PI);
+						poseStack.translate(0.0f, 0.44f * (1.0f - drop) + 0.08f * over, -0.10f * (1.0f - drop));
+						cummerFlareDeg = 28.0f * (1.0f - GearClientState.smoothstep(0.65f, 0.96f, t));
+					} else if (act == Sector0Messages.GEAR_ACTION_UNEQUIP_VEST) {
+						float lift = GearClientState.smoothstep(0.22f, 0.92f, t);
+						poseStack.translate(0.0f, 0.46f * lift, -0.12f * lift);
+						cummerFlareDeg = 28.0f * GearClientState.smoothstep(0.04f, 0.35f, t);
+					}
 				}
 
 				Map<String, BoneMotion> vestMotions = new HashMap<>();

@@ -17,10 +17,10 @@ import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
  */
 public final class ArticulatedPlayerPose {
 	public static final float MAX_JOINT_FLEX_DEG = 135.0f;
-	public static final float DEFAULT_FP_REAR_OFFSET_M = 0.11f;
-	public static final float MIN_FP_REAR_OFFSET_M = 0.04f;
+	public static final float DEFAULT_FP_REAR_OFFSET_M = 0.17f;
+	public static final float MIN_FP_REAR_OFFSET_M = 0.06f;
 	public static final float FP_TORSO_HALF_DEPTH_M = 0.115f;
-	public static final float FP_TORSO_HEIGHT_M = 0.65f;
+	public static final float FP_TORSO_HEIGHT_M = 0.5625f;
 
 	/**
 	 * Projects a world-space horizontal vector {@code (worldX, worldZ)} into the player's
@@ -264,6 +264,35 @@ public final class ArticulatedPlayerPose {
 	}
 
 	/**
+	 * Models the real human cervical neck-pivot forward eye arc when nodding down ({@code +10..+82 deg})
+	 * so looking down views cleanly from upper chest (nipple line) over vest/legs, never inside the neck stump.
+	 */
+	public static float computeFirstPersonLookDownRearShiftM(float headPitchDeg) {
+		float p = safe(headPitchDeg);
+		if (p <= 10.0f) {
+			return 0.0f;
+		}
+		float u = Math.clamp((p - 10.0f) / 72.0f, 0.0f, 1.0f);
+		float smooth = u * u * (3.0f - 2.0f * u);
+		return 0.11f * smooth;
+	}
+
+	/**
+	 * Compensates torso forward lean and bulky plate-carrier chest depth so the 1P camera stays cleanly outside
+	 * the worn 6B45/JPC vest even during full sprint or crouch.
+	 */
+	public static float computeFirstPersonTorsoClearanceRearShiftM(
+		float torRXDeg,
+		boolean wearingVest,
+		boolean sprinting
+	) {
+		float leanRad = (float) Math.toRadians(Math.max(0.0f, safe(torRXDeg)));
+		float leanComp = (float) Math.sin(leanRad) * 0.62f;
+		float vestComp = wearingVest ? (sprinting ? 0.115f : 0.085f) : (sprinting ? 0.035f : 0.0f);
+		return leanComp + vestComp;
+	}
+
+	/**
 	 * Horizontal rearward shift (meters) applied in 1P prone so shoulders sit cleanly under the chin
 	 * while torso &amp; legs extend behind the camera (zero torso slab in front of face).
 	 */
@@ -489,6 +518,24 @@ public final class ArticulatedPlayerPose {
 				lElb = 78.0f + Math.max(0.0f, -cCos) * 28.0f;
 				rUY = 6.0f;
 				lUY = -6.0f;
+				int proneAct = in.actionKind();
+				if (proneAct == Sector0Messages.BODY_ACTION_PUNCH_AIR_R
+					|| proneAct == Sector0Messages.BODY_ACTION_PUNCH_AIR_L
+					|| proneAct == Sector0Messages.BODY_ACTION_PUNCH_HIT
+					|| proneAct == Sector0Messages.BODY_ACTION_MINE_BLOCK) {
+					float ap = Math.clamp(safe(in.actionProgress01()), 0.0f, 1.0f);
+					float strike = (float) Math.sin(ap * Math.PI);
+					boolean leftP = proneAct == Sector0Messages.BODY_ACTION_PUNCH_AIR_L;
+					if (leftP) {
+						lAU = -132.0f - 28.0f * strike;
+						lElb = Math.max(16.0f, 76.0f - 54.0f * strike);
+						lUY = 16.0f * strike;
+					} else {
+						rAU = -132.0f - 28.0f * strike;
+						rElb = Math.max(16.0f, 76.0f - 54.0f * strike);
+						rUY = -16.0f * strike;
+					}
+				}
 			}
 
 			// Opposite-phase crawl knees + narrow-niche knee fold (up to 112 deg) so feet NEVER poke through rear wall!
@@ -500,10 +547,19 @@ public final class ArticulatedPlayerPose {
 			float rLegSplay = 12.0f + Math.max(0.0f, -cSin) * 18.0f + kneeTuck * 14.0f;
 			float lLegSplay = -12.0f - Math.max(0.0f, cSin) * 18.0f - kneeTuck * 14.0f;
 
+			// Authentic prone torso & head posture matching real soldier shooting stance (Photo 8):
+			// Torso angled gently +12 deg into right shoulder pocket when firing, head raised with cheek-weld cant!
+			float proneTorYaw = (in.holdingFirearm() && !in.crawling()) ? 12.0f : (cSin * 6.0f);
+			float proneHeadRoll = (in.holdingFirearm() && !in.crawling())
+				? (in.adsActive() ? -9.5f : -4.0f)
+				: (-headYaw * 0.25f);
+			float proneHeadYaw = (in.holdingFirearm() && !in.crawling())
+				? (headYaw * 0.65f - 10.0f)
+				: (headYaw * 0.65f);
 			return new Pose11(
 				new BonePose(0.0f, pY, 0.0f, pRX, 0.0f, pRZ),
-				BonePose.rot(-8.0f * proneT + kneelPeak * 18.0f - kick * 3.0f, cSin * 6.0f, cSin * 3.5f),
-				BonePose.rot(-66.0f * proneT + Math.clamp(headPitch, -28.0f, 38.0f), headYaw * 0.65f, -headYaw * 0.25f),
+				BonePose.rot(-8.0f * proneT + kneelPeak * 18.0f - kick * 3.0f, proneTorYaw, cSin * 3.0f),
+				BonePose.rot(-68.0f * proneT + Math.clamp(headPitch, -24.0f, 26.0f), proneHeadYaw, proneHeadRoll),
 				BonePose.rot(rAU, rUY, -10.0f - kneelPeak * 10.0f),
 				BonePose.flex(rElb + kneelPeak * 16.0f),
 				BonePose.rot(lAU, lUY, 10.0f + kneelPeak * 10.0f),
@@ -598,11 +654,12 @@ public final class ArticulatedPlayerPose {
 		if (in.holdingFirearm()) {
 			float kick = Math.clamp(safe(in.fireKick01()), 0.0f, 1.0f);
 			if (in.adsActive() && !in.sprinting() && !in.tacSprinting()) {
-				// ~22 deg bladed right-handed tactical stance: right elbow tucked at ribs (buttstock in shoulder pocket),
-				// left arm extended cleanly forward under handguard (~0.30 m grip-to-handguard span downrange).
-				torRY += 22.0f;
-				headRY += -20.0f;
-				headRZ += -6.0f;
+				// Authentic ~24 deg bladed rifleman ADS stance with clear cheek-weld head tilt (-10.5 deg)
+				// and forward torso lean into recoil (matches real soldier ADS photos).
+				torRX += 5.0f;
+				torRY += 24.0f;
+				headRY += -22.0f;
+				headRZ += -10.5f;
 				rArmUX = -28.0f + headPitch * 0.72f - kick * 6.5f;
 				rArmUY = -24.0f;
 				rArmUZ = -4.0f;
@@ -757,6 +814,8 @@ public final class ArticulatedPlayerPose {
 		}
 
 		// 3-move unified 1P=3P Parkour animations (1B close mantle, 1B standalone vault, 2B wall climb)
+		// Sign reminder: armUX = -45 deg reaches forward-DOWN onto waist-high block top; elbow = +18..28 deg bends slightly
+		// forward (NEVER sum |armUX| + elbow > 130 deg during 1B mantle/vault or forearms stick up over the head!).
 		int pkAct = in.actionKind();
 		if (pkAct == Sector0Messages.BODY_ACTION_MANTLE_1B
 			|| pkAct == Sector0Messages.BODY_ACTION_VAULT_1B
@@ -764,36 +823,43 @@ public final class ArticulatedPlayerPose {
 			float p = Math.clamp(safe(in.actionProgress01()), 0.0f, 1.0f);
 			float arch = (float) Math.sin(p * Math.PI);
 			if (pkAct == Sector0Messages.BODY_ACTION_MANTLE_1B) {
-				// Both hands plant onto 1-block ledge and push up as right knee hikes onto top
-				float reach = (float) Math.sin(Math.min(p / 0.55f, 1.0f) * Math.PI * 0.5f);
-				float push = Math.clamp((p - 0.35f) / 0.65f, 0.0f, 1.0f);
-				torRX = 24.0f * arch;
-				headRX = Math.clamp(headPitch * 0.45f - 10.0f * arch, -45.0f, 45.0f);
-				rArmUX = -96.0f * (1.0f - push * 0.55f) - 10.0f * reach;
-				rArmUY = -12.0f;
-				rArmUZ = 8.0f * arch;
-				rElbow = 48.0f + 44.0f * push;
-				lArmUX = -98.0f * (1.0f - push * 0.55f) - 10.0f * reach;
-				lArmUY = 12.0f;
-				lArmUZ = -8.0f * arch;
-				lElbow = 46.0f + 44.0f * push;
+				// Phase 1 (0..0.45): plant both palms DOWN ONTO the 1-block top edge;
+				// Phase 2 (0.45..1.0): press downward off the block while right knee hikes onto top!
+				float plant = Math.clamp(p / 0.40f, 0.0f, 1.0f);
+				float push = Math.clamp((p - 0.38f) / 0.62f, 0.0f, 1.0f);
+				float pushSmooth = push * push * (3.0f - 2.0f * push);
+				torRX = 22.0f * arch;
+				headRX = Math.clamp(headPitch * 0.45f + 12.0f * arch, -45.0f, 55.0f);
+				float armPlant = -54.0f * plant * (1.0f - pushSmooth * 0.72f) - 10.0f * (1.0f - pushSmooth);
+				float elbPlant = 16.0f + 14.0f * (float) Math.sin(p * Math.PI) * (1.0f - pushSmooth * 0.45f);
+				rArmUX = armPlant;
+				rArmUY = -10.0f;
+				rArmUZ = -8.0f * arch;
+				rElbow = elbPlant;
+				lArmUX = armPlant - 4.0f * (1.0f - pushSmooth);
+				lArmUY = 10.0f;
+				lArmUZ = 8.0f * arch;
+				lElbow = elbPlant;
 				rLegUX = -68.0f * arch;
 				rKnee = 96.0f * arch;
 				lLegUX = 18.0f * arch;
-				lKnee = 36.0f * arch;
+				lKnee = 34.0f * arch;
 			} else if (pkAct == Sector0Messages.BODY_ACTION_VAULT_1B) {
-				// Left hand plants straight onto block top, torso banks right, legs tuck & clear sideways!
-				torRX = 22.0f * arch;
-				torRZ = -20.0f * arch;
-				headRX = Math.clamp(headPitch * 0.4f + 8.0f * arch, -45.0f, 45.0f);
-				lArmUX = -84.0f * (1.0f - 0.35f * p);
-				lArmUY = 14.0f;
-				lArmUZ = -12.0f * arch;
-				lElbow = 26.0f + 30.0f * p;
-				rArmUX = -42.0f * arch - 14.0f;
+				// Speed-vault over 1-block barrier: left palm plants FIRM & STRAIGHT DOWN onto block top
+				// while body leans right and legs clear cleanly sideways (right arm balances beside hip).
+				float push = Math.clamp((p - 0.30f) / 0.70f, 0.0f, 1.0f);
+				float pushSmooth = push * push * (3.0f - 2.0f * push);
+				torRX = 20.0f * arch;
+				torRZ = -18.0f * arch;
+				headRX = Math.clamp(headPitch * 0.40f + 10.0f * arch, -45.0f, 52.0f);
+				lArmUX = -48.0f * (1.0f - 0.65f * pushSmooth) - 6.0f;
+				lArmUY = 8.0f;
+				lArmUZ = 12.0f * arch;
+				lElbow = 12.0f + 10.0f * arch;
+				rArmUX = -28.0f * (1.0f - pushSmooth) + 18.0f * pushSmooth;
 				rArmUY = -14.0f;
-				rArmUZ = 24.0f * arch;
-				rElbow = 58.0f;
+				rArmUZ = -22.0f * arch;
+				rElbow = 28.0f + 16.0f * arch;
 				rLegUX = -76.0f * arch;
 				rLegUZ = 20.0f * arch;
 				rKnee = 104.0f * arch;
@@ -801,27 +867,153 @@ public final class ArticulatedPlayerPose {
 				lLegUZ = 18.0f * arch;
 				lKnee = 98.0f * arch;
 			} else {
-				// CLIMB_2B: Phase 1 (0..0.38) double-hand overhead ledge grab -> Phase 2 (0.38..0.78) heave pull-up -> Phase 3 press out
-				float grab = Math.clamp(p / 0.35f, 0.0f, 1.0f);
-				float heave = Math.clamp((p - 0.32f) / 0.44f, 0.0f, 1.0f);
-				float press = Math.clamp((p - 0.72f) / 0.28f, 0.0f, 1.0f);
-				torRX = 12.0f * grab + 18.0f * (float) Math.sin(heave * Math.PI) - 8.0f * press;
-				headRX = -26.0f * (1.0f - heave) + 14.0f * heave * (1.0f - press);
-				float armPitch = -146.0f * (1.0f - heave * 0.62f) * (1.0f - press * 0.55f);
-				float elb = 32.0f + 86.0f * (float) Math.sin(heave * Math.PI * 0.85f) * (1.0f - press * 0.65f);
-				rArmUX = Math.min(-24.0f, armPitch);
+				// CLIMB_2B (slower, weighty 3-phase pull-up over 2-block wall):
+				// Phase 1 (0..0.28): grab overhead top ledge;
+				// Phase 2 (0.28..0.68): heavy pull-up drawing elbows down toward ribs as chest clears ledge;
+				// Phase 3 (0.68..1.00): plant palms DOWN ONTO wall top and press up onto feet!
+				float grab = Math.clamp(p / 0.28f, 0.0f, 1.0f);
+				float heave = Math.clamp((p - 0.26f) / 0.42f, 0.0f, 1.0f);
+				float heaveSmooth = heave * heave * (3.0f - 2.0f * heave);
+				float press = Math.clamp((p - 0.66f) / 0.34f, 0.0f, 1.0f);
+				float pressSmooth = press * press * (3.0f - 2.0f * press);
+
+				torRX = 6.0f * grab + 20.0f * (float) Math.sin(heaveSmooth * Math.PI) + 16.0f * (1.0f - pressSmooth) * heaveSmooth;
+				headRX = -22.0f * (1.0f - heaveSmooth) + 16.0f * heaveSmooth * (1.0f - pressSmooth);
+
+				// Smooth 3-stage shoulder pitch: reach up (-132) -> pull down to ledge (-46) -> press down off top (-14)
+				float armPitch;
+				float elb;
+				if (p < 0.28f) {
+					armPitch = -80.0f - 52.0f * grab;
+					elb = 20.0f + 16.0f * grab;
+				} else if (p < 0.68f) {
+					armPitch = -132.0f + 86.0f * heaveSmooth;
+					elb = 36.0f + 36.0f * (float) Math.sin(heaveSmooth * Math.PI) - 10.0f * heaveSmooth;
+				} else {
+					armPitch = -46.0f + 32.0f * pressSmooth;
+					elb = 26.0f - 12.0f * pressSmooth;
+				}
+				float pullFlare = 16.0f * (float) Math.sin(heaveSmooth * Math.PI);
+				rArmUX = armPitch;
 				rArmUY = -10.0f;
-				rArmUZ = 12.0f * (1.0f - press);
-				rElbow = Math.clamp(elb, 24.0f, 122.0f);
-				lArmUX = Math.min(-24.0f, armPitch - 4.0f * (1.0f - heave));
+				rArmUZ = -8.0f * (1.0f - pressSmooth) - pullFlare;
+				rElbow = Math.clamp(elb, 12.0f, 76.0f);
+				lArmUX = armPitch - 4.0f * (1.0f - heaveSmooth);
 				lArmUY = 10.0f;
-				lArmUZ = -12.0f * (1.0f - press);
-				lElbow = Math.clamp(elb, 24.0f, 122.0f);
-				float kick = (float) Math.sin(p * Math.PI * 3.0f);
-				rLegUX = -42.0f * (1.0f - press) + 18.0f * kick;
-				rKnee = 72.0f * (1.0f - press) + 22.0f * Math.max(0.0f, kick);
-				lLegUX = -42.0f * (1.0f - press) - 18.0f * kick;
-				lKnee = 72.0f * (1.0f - press) + 22.0f * Math.max(0.0f, -kick);
+				lArmUZ = 8.0f * (1.0f - pressSmooth) + pullFlare;
+				lElbow = Math.clamp(elb, 12.0f, 76.0f);
+
+				float kick = (float) Math.sin(p * Math.PI * 2.5f);
+				rLegUX = -36.0f * (1.0f - pressSmooth) - 34.0f * (float) Math.sin(pressSmooth * Math.PI) + 14.0f * kick * (1.0f - pressSmooth);
+				rKnee = 64.0f * (1.0f - pressSmooth) + 34.0f * (float) Math.sin(pressSmooth * Math.PI) + 18.0f * Math.max(0.0f, kick);
+				lLegUX = -32.0f * (1.0f - pressSmooth) - 14.0f * kick * (1.0f - pressSmooth);
+				lKnee = 58.0f * (1.0f - pressSmooth) + 18.0f * Math.max(0.0f, -kick);
+			}
+		} else if (!in.holdingFirearm()
+			&& (pkAct == Sector0Messages.BODY_ACTION_PUNCH_AIR_R
+				|| pkAct == Sector0Messages.BODY_ACTION_PUNCH_AIR_L
+				|| pkAct == Sector0Messages.BODY_ACTION_PUNCH_HIT
+				|| pkAct == Sector0Messages.BODY_ACTION_MINE_BLOCK)) {
+			// Unified 1P=3P unarmed combat & block-mining animations:
+			// crisp alternating air jab/cross, heavy hit-stop NPC/player impact strike, and rhythmic block-breaking chop!
+			float p = Math.clamp(safe(in.actionProgress01()), 0.0f, 1.0f);
+			float aimP = Math.clamp(headPitch, -55.0f, 65.0f);
+			if (pkAct == Sector0Messages.BODY_ACTION_PUNCH_AIR_R || pkAct == Sector0Messages.BODY_ACTION_PUNCH_AIR_L) {
+				boolean leftPunch = pkAct == Sector0Messages.BODY_ACTION_PUNCH_AIR_L;
+				float side = leftPunch ? -1.0f : 1.0f;
+				float wind = p < 0.18f ? (p / 0.18f) : Math.max(0.0f, 1.0f - (p - 0.18f) / 0.14f);
+				float drive;
+				if (p < 0.16f) {
+					drive = 0.0f;
+				} else if (p < 0.42f) {
+					float u = (p - 0.16f) / 0.26f;
+					drive = (float) Math.sin(u * Math.PI * 0.5f);
+				} else {
+					float u = (p - 0.42f) / 0.58f;
+					float smooth = u * u * (3.0f - 2.0f * u);
+					drive = 1.0f - smooth;
+				}
+				torRY += side * (10.0f * wind - 20.0f * drive);
+				torRX += 5.0f * drive;
+				float punchUX = -36.0f * wind + (-96.0f + aimP * 0.72f) * drive;
+				float punchUY = side * (-19.0f * drive);
+				float punchUZ = side * (-10.0f * wind + 6.0f * drive);
+				float punchElb = 92.0f * wind + 14.0f * drive + 24.0f * (1.0f - Math.max(wind, drive));
+				// Opposite guard hand stays raised cleanly near chest/chin
+				float guardUX = -48.0f * Math.max(wind, drive);
+				float guardUY = -side * 16.0f * Math.max(wind, drive);
+				float guardElb = 84.0f * Math.max(wind, drive) + 18.0f;
+				if (leftPunch) {
+					lArmUX = punchUX;
+					lArmUY = punchUY;
+					lArmUZ = punchUZ;
+					lElbow = punchElb;
+					rArmUX = Math.min(rArmUX, guardUX);
+					rArmUY = guardUY;
+					rElbow = Math.max(rElbow, guardElb);
+				} else {
+					rArmUX = punchUX;
+					rArmUY = punchUY;
+					rArmUZ = punchUZ;
+					rElbow = punchElb;
+					lArmUX = Math.min(lArmUX, guardUX);
+					lArmUY = guardUY;
+					lElbow = Math.max(lElbow, guardElb);
+				}
+			} else if (pkAct == Sector0Messages.BODY_ACTION_PUNCH_HIT) {
+				// Heavy living-target punch: deep windup -> driving cross impact -> distinct hit-stop & knuckle recoil!
+				float wind = p < 0.18f ? (p / 0.18f) : Math.max(0.0f, 1.0f - (p - 0.18f) / 0.12f);
+				float impactDrive;
+				float recoilBounce = 0.0f;
+				if (p < 0.16f) {
+					impactDrive = 0.0f;
+				} else if (p < 0.34f) {
+					float u = (p - 0.16f) / 0.18f;
+					impactDrive = (float) Math.sin(u * Math.PI * 0.5f);
+				} else if (p < 0.54f) {
+					// Physical contact arrest + sharp knuckle shock rebound!
+					float u = (p - 0.34f) / 0.20f;
+					impactDrive = 1.0f - 0.18f * u;
+					recoilBounce = (float) Math.sin(u * Math.PI);
+				} else {
+					float u = (p - 0.54f) / 0.46f;
+					float smooth = u * u * (3.0f - 2.0f * u);
+					impactDrive = 0.82f * (1.0f - smooth);
+				}
+				torRY += 16.0f * wind - 24.0f * impactDrive;
+				torRX += 10.0f * impactDrive - 3.5f * recoilBounce;
+				torRZ += -7.0f * impactDrive;
+				rArmUX = -28.0f * wind + (-94.0f + aimP * 0.76f) * impactDrive + 18.0f * recoilBounce;
+				rArmUY = -24.0f * impactDrive;
+				rArmUZ = -18.0f * wind - 12.0f * recoilBounce;
+				rElbow = Math.clamp(104.0f * wind + 24.0f * impactDrive + 42.0f * recoilBounce + 16.0f, 14.0f, 126.0f);
+				lArmUX = -54.0f * Math.max(wind, impactDrive);
+				lArmUY = 20.0f * Math.max(wind, impactDrive);
+				lElbow = Math.max(lElbow, 92.0f * Math.max(wind, impactDrive));
+			} else {
+				// BODY_ACTION_MINE_BLOCK: rhythmic downward/forward block-breaking strike loop kept cleanly inside 1P viewport
+				float lift = p < 0.30f ? (float) Math.sin((p / 0.30f) * Math.PI * 0.5f) : Math.max(0.0f, 1.0f - (p - 0.30f) / 0.22f);
+				float chop;
+				if (p < 0.28f) {
+					chop = 0.0f;
+				} else if (p < 0.62f) {
+					float u = (p - 0.28f) / 0.34f;
+					chop = (float) Math.sin(u * Math.PI);
+				} else {
+					chop = 0.0f;
+				}
+				float rest = Math.max(0.0f, 1.0f - Math.max(lift, chop));
+				torRX += -4.0f * lift + 8.5f * chop;
+				torRY += 10.0f * lift - 10.0f * chop;
+				rArmUX = (-104.0f + aimP * 0.65f) * lift
+					+ (-76.0f + aimP * 0.72f) * chop
+					+ (-64.0f + aimP * 0.45f) * rest;
+				rArmUY = -18.0f * lift - 26.0f * chop - 16.0f * rest;
+				rArmUZ = -8.0f * lift + 4.0f * chop;
+				rElbow = Math.clamp(64.0f * lift + 40.0f * chop + 52.0f * rest, 24.0f, 104.0f);
+				lArmUX = Math.min(lArmUX, -28.0f * Math.max(lift, chop));
+				lArmUY = 12.0f * Math.max(lift, chop);
+				lElbow = Math.max(lElbow, 52.0f * Math.max(lift, chop));
 			}
 		}
 

@@ -25,9 +25,10 @@ public final class ParkourController {
 	public static final double CLIMB_2B_MAX_LEDGE_ABOVE_FEET_M = 1.65;
 	public static final double CLIMB_2B_MAX_YAW_DOT = Math.cos(Math.toRadians(42.0));
 
-	public static final float MANTLE_DURATION_S = 0.40f;
-	public static final float VAULT_DURATION_S = 0.46f;
-	public static final float CLIMB_2B_DURATION_S = 0.66f;
+	public static final float MANTLE_DURATION_S = 0.42f;
+	public static final float VAULT_DURATION_S = 0.48f;
+	public static final float CLIMB_2B_DURATION_S = 0.94f;
+	public static final long EFFORT_GRUNT_COOLDOWN_MS = 8000L;
 	private static final float POST_COOLDOWN_S = 0.16f;
 	private static final float POST_LANDING_GRACE_S = 0.40f;
 
@@ -113,6 +114,9 @@ public final class ParkourController {
 	private float cooldownS;
 	private float landingGraceS;
 	private boolean airborneReleasedSpace;
+	private boolean gruntEvaluatedThisMove;
+	private long lastEffortGruntMs;
+	private int gruntSequence;
 
 	/**
 	 * Probes grounded 1-block obstacle ahead: returns {@link MoveKind#VAULT_1B} for standalone open-back
@@ -302,12 +306,20 @@ public final class ParkourController {
 	}
 
 	public boolean start(ProbeResult probe, double curX, double curY, double curZ) {
+		return start(probe, curX, curY, curZ, 0.0f);
+	}
+
+	public boolean start(ProbeResult probe, double curX, double curY, double curZ, float totalGearKg) {
 		if (probe == null || !probe.isValid() || !canStart()) {
 			return false;
 		}
+		float safeKg = Float.isFinite(totalGearKg) ? Math.clamp(totalGearKg, 0.0f, 35.0f) : 0.0f;
+		float weightScale = probe.kind() == MoveKind.CLIMB_2B
+			? (1.0f + Math.clamp(safeKg / 26.0f, 0.0f, 0.22f))
+			: (1.0f + Math.clamp(safeKg / 45.0f, 0.0f, 0.10f));
 		this.activeKind = probe.kind();
 		this.elapsedS = 0.0f;
-		this.durationS = probe.kind().durationS();
+		this.durationS = probe.kind().durationS() * weightScale;
 		this.startX = curX;
 		this.startY = curY;
 		this.startZ = curZ;
@@ -320,7 +332,64 @@ public final class ParkourController {
 		this.dirX = probe.dirX();
 		this.dirZ = probe.dirZ();
 		this.airborneReleasedSpace = false;
+		this.gruntEvaluatedThisMove = false;
 		return true;
+	}
+
+	/**
+	 * Pure occasional effort-grunt predicate (rate-limited with {@value #EFFORT_GRUNT_COOLDOWN_MS} ms cooldown
+	 * so parkour effort vocals feel organic and restrained, never repetitive).
+	 */
+	public static boolean shouldTriggerEffortGrunt(
+		MoveKind kind,
+		long nowMs,
+		long lastGruntMs,
+		float legStamina01,
+		float totalGearKg,
+		int rollSeed
+	) {
+		if (kind == null || kind == MoveKind.NONE) {
+			return false;
+		}
+		if (lastGruntMs > 0L && (nowMs - lastGruntMs) < EFFORT_GRUNT_COOLDOWN_MS) {
+			return false;
+		}
+		float chance = switch (kind) {
+			case CLIMB_2B -> 0.55f;
+			case VAULT_1B -> 0.30f;
+			case MANTLE_1B -> 0.24f;
+			default -> 0.0f;
+		};
+		if (Float.isFinite(legStamina01) && legStamina01 < 0.45f) {
+			chance += 0.16f;
+		}
+		if (Float.isFinite(totalGearKg) && totalGearKg >= 12.0f) {
+			chance += 0.12f;
+		}
+		int bucket = Math.floorMod(rollSeed * 1103515245 + 12345, 100);
+		return bucket < Math.round(Math.clamp(chance, 0.0f, 0.85f) * 100.0f);
+	}
+
+	/**
+	 * Polls once per parkour move at the physical exertion peak (pull-up heave for {@code CLIMB_2B},
+	 * palm push-off for {@code MANTLE_1B}/{@code VAULT_1B}) and returns true when an occasional grunt should play.
+	 */
+	public boolean pollEffortGruntAtExertionPeak(long nowMs, float legStamina01, float totalGearKg) {
+		if (!isActive() || gruntEvaluatedThisMove) {
+			return false;
+		}
+		float peakThreshold = activeKind == MoveKind.CLIMB_2B ? 0.26f : 0.14f;
+		if (progress01() < peakThreshold) {
+			return false;
+		}
+		gruntEvaluatedThisMove = true;
+		gruntSequence++;
+		int seed = gruntSequence * 31 + (int) (nowMs & 0xFFFFL);
+		if (shouldTriggerEffortGrunt(activeKind, nowMs, lastEffortGruntMs, legStamina01, totalGearKg, seed)) {
+			lastEffortGruntMs = nowMs;
+			return true;
+		}
+		return false;
 	}
 
 	public void cancel() {
@@ -362,7 +431,7 @@ public final class ParkourController {
 		double x;
 		double y;
 		double z;
-		float split = activeKind == MoveKind.CLIMB_2B ? 0.56f : 0.48f;
+		float split = activeKind == MoveKind.CLIMB_2B ? 0.62f : 0.48f;
 		if (p <= split) {
 			float u = smoothstep(p / split);
 			x = lerp(startX, apexX, u);

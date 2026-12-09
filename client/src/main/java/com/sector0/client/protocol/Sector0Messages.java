@@ -813,7 +813,10 @@ public final class Sector0Messages {
 	public static final int MOVEMENT_EVENT_MANTLE_1B = 7;
 	public static final int MOVEMENT_EVENT_VAULT_1B = 8;
 	public static final int MOVEMENT_EVENT_CLIMB_2B = 9;
-	public static final int MAX_MOVEMENT_EVENT_KIND = MOVEMENT_EVENT_CLIMB_2B;
+	public static final int MOVEMENT_EVENT_PUNCH_AIR = 10;
+	public static final int MOVEMENT_EVENT_PUNCH_HIT = 11;
+	public static final int MOVEMENT_EVENT_MINE_BLOCK = 12;
+	public static final int MAX_MOVEMENT_EVENT_KIND = MOVEMENT_EVENT_MINE_BLOCK;
 
 	public static final int GEAR_ACTION_EQUIP_HELMET = 0;
 	public static final int GEAR_ACTION_UNEQUIP_HELMET = 1;
@@ -3497,7 +3500,11 @@ public final class Sector0Messages {
 	public static final int BODY_ACTION_MANTLE_1B = 17;
 	public static final int BODY_ACTION_VAULT_1B = 18;
 	public static final int BODY_ACTION_CLIMB_2B = 19;
-	public static final int MAX_BODY_ACTION_KIND = BODY_ACTION_CLIMB_2B;
+	public static final int BODY_ACTION_PUNCH_AIR_R = 20;
+	public static final int BODY_ACTION_PUNCH_AIR_L = 21;
+	public static final int BODY_ACTION_PUNCH_HIT = 22;
+	public static final int BODY_ACTION_MINE_BLOCK = 23;
+	public static final int MAX_BODY_ACTION_KIND = BODY_ACTION_MINE_BLOCK;
 
 	public record PlayerBodyAnimSync(
 		int entityId,

@@ -139,6 +139,32 @@ public final class FirstPersonArmRenderer {
 		float leftTwistDeltaDeg,
 		float armThicknessScale
 	) {
+		submitFirstPersonTwoSegmentArms(
+			poseStack, collector, avatarState, skinTex, packedLight,
+			rightShoulderM, rightWristM, leftShoulderM, leftWristM,
+			adsT, hasVerticalGrip, rightTwistDeltaDeg, leftTwistDeltaDeg,
+			armThicknessScale, null, null
+		);
+	}
+
+	public static void submitFirstPersonTwoSegmentArms(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		AvatarRenderState avatarState,
+		Identifier skinTex,
+		int packedLight,
+		Vector3f rightShoulderM,
+		Vector3f rightWristM,
+		Vector3f leftShoulderM,
+		Vector3f leftWristM,
+		float adsT,
+		boolean hasVerticalGrip,
+		float rightTwistDeltaDeg,
+		float leftTwistDeltaDeg,
+		float armThicknessScale,
+		Vector3f rightPoleHintM,
+		Vector3f leftPoleHintM
+	) {
 		if (skinTex == null || avatarState == null || avatarState.isInvisible) {
 			return;
 		}
@@ -151,9 +177,14 @@ public final class FirstPersonArmRenderer {
 		float upperLen = 6.0f * PX_M * scale;
 		float lowerLen = 6.0f * PX_M * scale;
 
-		// Solve natural 2-bone arm IK: right elbow drops down-right, left elbow drops down-left under handguard.
-		Vector3f rPole = new Vector3f(0.45f, -0.82f, 0.25f);
-		Vector3f lPole = new Vector3f(hasVerticalGrip ? -0.25f : -0.45f, -0.85f, 0.22f);
+		// Prefer caller-supplied camera-space downward-outward poles transformed into weapon space
+		// so sprint/cant rifle rotations never invert elbows upward into the torso!
+		Vector3f rPole = (rightPoleHintM != null && rightPoleHintM.isFinite() && rightPoleHintM.lengthSquared() > 1e-4f)
+			? new Vector3f(rightPoleHintM).normalize()
+			: new Vector3f(0.45f, -0.82f, 0.25f);
+		Vector3f lPole = (leftPoleHintM != null && leftPoleHintM.isFinite() && leftPoleHintM.lengthSquared() > 1e-4f)
+			? new Vector3f(leftPoleHintM).normalize()
+			: new Vector3f(hasVerticalGrip ? -0.25f : -0.45f, -0.85f, 0.22f);
 
 		float rDist = rightShoulderM.distance(rightWristM);
 		float rSegLen = Math.max(upperLen, rDist * 0.54f);
@@ -173,7 +204,7 @@ public final class FirstPersonArmRenderer {
 
 		collector.submitCustomGeometry(
 			poseStack,
-			RenderTypes.entityTranslucent(skinTex),
+			RenderTypes.entityCutoutCull(skinTex),
 			(pose, vc) -> {
 				Matrix4f basePose = pose.pose();
 				Matrix3f baseNorm = pose.normal();
@@ -292,7 +323,7 @@ public final class FirstPersonArmRenderer {
 
 		collector.submitCustomGeometry(
 			poseStack,
-			RenderTypes.entityTranslucent(skinTex),
+			RenderTypes.entityCutoutCull(skinTex),
 			(pose, vc) -> {
 				Matrix4f basePose = pose.pose();
 				Matrix3f baseNorm = pose.normal();

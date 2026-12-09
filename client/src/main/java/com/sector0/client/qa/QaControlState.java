@@ -359,6 +359,17 @@ public final class QaControlState {
 		}
 	}
 
+	/** Read-only query for live QA primary-attack hold (does not consume one-shot pulses). */
+	public boolean isFirePrimaryHeld(long nowMs) {
+		if (!active) {
+			return false;
+		}
+		synchronized (this) {
+			expireIfNeededLocked(nowMs);
+			return nowMs < holdExpiresAtMs && firePrimary;
+		}
+	}
+
 	public VehicleFrame sampleVehicleTick(long nowMs) {
 		if (!active) {
 			return VehicleFrame.EMPTY;

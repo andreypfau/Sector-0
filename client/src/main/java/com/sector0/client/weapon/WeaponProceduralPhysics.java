@@ -1016,7 +1016,7 @@ public final class WeaponProceduralPhysics {
 		}
 
 		// Update grounded camera bob telemetry (read per-frame by CameraMixin — works armed & unarmed!)
-		float adsDamp = 1.0f - adsBobBlend01 * 0.65f;
+		float adsDamp = 1.0f - adsBobBlend01 * 0.50f;
 		float mountDamp = lastMounted ? 0.15f : 1.0f;
 		float groundWeight = onGround ? 1.0f : 0.15f;
 		float rollDamp = rollActive ? 0.15f : 1.0f;
@@ -1034,7 +1034,7 @@ public final class WeaponProceduralPhysics {
 		cameraBobRollDeg = (sinBob * (0.46f + 0.72f * sprintBlend01) * strideAmp
 			+ sinCrawl * 1.05f * crawlCamScale
 			- strafeSmooth * (0.95f * mountDamp * rollDamp))
-			* (1.0f - adsBobBlend01 * 0.55f);
+			* (1.0f - adsBobBlend01 * 0.44f);
 		cameraPitchKickDeg = camPitchKickDeg * (1.0f - adsBobBlend01 * 0.45f) * rollDamp;
 	}
 

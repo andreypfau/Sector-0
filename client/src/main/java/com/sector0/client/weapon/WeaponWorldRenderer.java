@@ -9,11 +9,13 @@ import com.sector0.client.model.GeoModel;
 import com.sector0.client.model.GeoModel.BakedQuad;
 import com.sector0.client.model.GeoModel.BakedVertex;
 import com.sector0.client.model.GeoModel.GeoBone;
+import com.sector0.client.protocol.Sector0Messages;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.PlayerWeaponVisualSync;
 import com.sector0.client.radio.EquipmentAssetRegistry;
 import com.sector0.client.radio.EquipmentWorldRenderer;
 import com.sector0.client.radio.EquipmentWorldRenderer.BoneMotion;
+import com.sector0.client.render.ArticulatedPlayerPose.PoseInput;
 import com.sector0.client.render.ArticulatedPlayerRenderer.ArticulatedHandAnchors;
 import com.sector0.client.render.ArticulatedPlayerRenderer.ArticulatedSkeleton11;
 import com.sector0.client.render.Sector0WorldRenderer;
@@ -500,11 +502,11 @@ public final class WeaponWorldRenderer {
 			rotYaw += 1.8f * crouchT;
 		}
 
-		// Living figure-8 stride cadence (preserve natural stride bob during reload-while-moving so player never glides!)
+		// Living figure-8 stride cadence (including crisp weighty walking sway in ADS & reload-while-moving!)
 		float mountScale = ws.isLocalMounted() ? 0.12f : 1.0f;
 		float bobPhase = phys.walkBobPhaseRad();
 		float graphBobAtten = graphDrivesWeaponBody
-			? Math.max((adsT * 0.45f) * (1.0f - sprintT), ws.isReloading() ? 0.58f : 0.0f)
+			? Math.max((adsT * 0.96f) * (1.0f - sprintT), ws.isReloading() ? 0.58f : 0.0f)
 			: 1.0f;
 		float bobAmp = phys.walkBobStrength01() * (1.0f - custT) * mountScale * (1.0f - crawlT) * (1.0f - rollT * 0.85f) * graphBobAtten;
 		float sprintWeight = graphDrivesWeaponBody ? 0.0f : (sprintT * (1.0f - custT));
@@ -512,12 +514,12 @@ public final class WeaponWorldRenderer {
 		float cos2Bob = (float) Math.cos(bobPhase * 2.0f);
 		float sin2Bob = (float) Math.sin(bobPhase * 2.0f);
 
-		float walkAmpX = Mth.lerp(adsT, 0.0115f, 0.0040f) + 0.024f * sprintWeight;
-		float walkAmpY = Mth.lerp(adsT, 0.0105f, 0.0036f) + 0.013f * sprintWeight;
-		float walkAmpZ = Mth.lerp(adsT, 0.0048f, 0.0014f) + 0.0075f * sprintWeight;
-		float walkRollDeg = Mth.lerp(adsT, 1.85f, 0.45f) + 4.8f * sprintWeight;
-		float walkPitchDeg = Mth.lerp(adsT, 1.15f, 0.24f) + 2.4f * sprintWeight;
-		float walkYawDeg = Mth.lerp(adsT, 0.95f, 0.18f) + 4.2f * sprintWeight;
+		float walkAmpX = Mth.lerp(adsT, 0.0115f, 0.0082f) + 0.024f * sprintWeight;
+		float walkAmpY = Mth.lerp(adsT, 0.0105f, 0.0074f) + 0.013f * sprintWeight;
+		float walkAmpZ = Mth.lerp(adsT, 0.0048f, 0.0028f) + 0.0075f * sprintWeight;
+		float walkRollDeg = Mth.lerp(adsT, 1.85f, 1.15f) + 4.8f * sprintWeight;
+		float walkPitchDeg = Mth.lerp(adsT, 1.15f, 0.65f) + 2.4f * sprintWeight;
+		float walkYawDeg = Mth.lerp(adsT, 0.95f, 0.45f) + 4.2f * sprintWeight;
 
 		posX += sinBob * walkAmpX * bobAmp;
 		posY += (cos2Bob - 1.0f) * walkAmpY * bobAmp;
@@ -600,12 +602,12 @@ public final class WeaponWorldRenderer {
 				float crawlSin = Mth.sin(crawlPhase);
 				float crawlCos = Mth.cos(crawlPhase);
 				float crawlBobY = (Mth.cos(crawlPhase * 2.0f) - 1.0f) * 0.5f;
-				posX += (-0.072f + crawlSin * 0.009f) * crawlT;
-				posY += (-0.060f + crawlBobY * 0.006f) * crawlT;
-				posZ += (0.036f + crawlCos * 0.006f) * crawlT;
-				rotYaw += (38.0f + crawlSin * 2.0f) * crawlT;
-				rotPitch += (-7.5f + crawlBobY * 1.1f) * crawlT;
-				rotRoll += (20.0f + crawlSin * 2.8f) * crawlT;
+				posX += (-0.026f + crawlSin * 0.009f) * crawlT;
+				posY += (-0.044f + crawlBobY * 0.006f) * crawlT;
+				posZ += (0.022f + crawlCos * 0.006f) * crawlT;
+				rotYaw += (10.5f + crawlSin * 2.0f) * crawlT;
+				rotPitch += (-4.5f + crawlBobY * 1.0f) * crawlT;
+				rotRoll += (10.5f + crawlSin * 2.2f) * crawlT;
 			}
 
 			if (rollT > 0.001f && custT < 0.1f) {
@@ -883,16 +885,29 @@ public final class WeaponWorldRenderer {
 			Vector3f rShoulder = new Vector3f(armTargets.rightShoulderM());
 			Vector3f lShoulder = new Vector3f(armTargets.leftShoulderM());
 			float armThicknessScale = Mth.lerp(adsT, 0.64f, 0.58f);
+			Matrix4f invWeapon = new Matrix4f(weaponViewPose).invert();
+			// Transform anatomical camera-space downward-outward elbow poles into weapon space so sprint/cant
+			// rifle rotations NEVER invert elbows upward into the player's chest!
+			Vector3f rPoleWeapon = invWeapon.transformDirection(new Vector3f(0.54f, -0.84f, 0.28f));
+			Vector3f lPoleWeapon = invWeapon.transformDirection(new Vector3f(hasVertGrip ? -0.30f : -0.54f, -0.86f, 0.26f));
 			Vector3f realRCam = new Vector3f();
 			Vector3f realLCam = new Vector3f();
 			if (com.sector0.client.render.ArticulatedPlayerRenderer.copyLastFirstPersonShoulderSocketsCam(realRCam, realLCam)) {
-				// Anchor firearm upper arms directly onto the REAL Pass A torso shoulders (matching world->hand FOV cleanly)!
+				// Anchor firearm upper arms onto the REAL Pass A torso shoulders, clamped strictly behind the camera
+				// eye plane so sprint forward-lean or look-down can NEVER pull a shoulder socket in front of the grip!
 				float handFovInv = 1.0f / Math.clamp(resolveHandToWorldFovRatio(mc), 0.40f, 2.0f);
 				float fovMatch = 1.0f - smoothstep(adsT);
 				float xyScale = Mth.lerp(fovMatch, 1.0f, handFovInv);
-				realRCam.set(realRCam.x * xyScale, realRCam.y * xyScale, realRCam.z);
-				realLCam.set(realLCam.x * xyScale, realLCam.y * xyScale, realLCam.z);
-				Matrix4f invWeapon = new Matrix4f(weaponViewPose).invert();
+				realRCam.set(
+					Math.clamp(realRCam.x * xyScale, 0.20f, 0.42f),
+					Math.clamp(realRCam.y * xyScale, -0.46f, -0.17f),
+					Math.clamp(realRCam.z, 0.06f, 0.34f)
+				);
+				realLCam.set(
+					Math.clamp(realLCam.x * xyScale, -0.42f, -0.20f),
+					Math.clamp(realLCam.y * xyScale, -0.46f, -0.17f),
+					Math.clamp(realLCam.z, 0.06f, 0.34f)
+				);
 				invWeapon.transformPosition(realRCam);
 				invWeapon.transformPosition(realLCam);
 				if (realRCam.isFinite() && realLCam.isFinite()
@@ -910,17 +925,435 @@ public final class WeaponWorldRenderer {
 				lShoulder, armTargets.leftFistM(),
 				adsT, hasVertGrip,
 				armTargets.rightTwistDeltaDeg(), armTargets.leftTwistDeltaDeg() + gripWristOffsetDeg,
-				armThicknessScale
+				armThicknessScale, rPoleWeapon, lPoleWeapon
 			);
 		}
 
 		poseStack.popPose();
 	}
 
+	/** Live 3rd-person world-space muzzle pose recorded every render frame per player entity. */
+	public record LiveMuzzlePose(double x, double y, double z, float dirX, float dirY, float dirZ, long timestampNs) {
+	}
+
+	private static final ConcurrentHashMap<Integer, LiveMuzzlePose> LAST_3P_MUZZLE_BY_ENTITY = new ConcurrentHashMap<>();
+
+	public static void clearThirdPersonMuzzle(int entityId) {
+		LAST_3P_MUZZLE_BY_ENTITY.remove(entityId);
+	}
+
+	public static void clearAllThirdPersonMuzzles() {
+		LAST_3P_MUZZLE_BY_ENTITY.clear();
+	}
+
+	public static boolean copyLastThirdPersonMuzzle(int entityId, double[] outPos, float[] outDir) {
+		LiveMuzzlePose p = LAST_3P_MUZZLE_BY_ENTITY.get(entityId);
+		if (p == null || (System.nanoTime() - p.timestampNs()) > 160_000_000L) {
+			return false;
+		}
+		if (outPos != null && outPos.length >= 3) {
+			outPos[0] = p.x();
+			outPos[1] = p.y();
+			outPos[2] = p.z();
+		}
+		if (outDir != null && outDir.length >= 3) {
+			outDir[0] = p.dirX();
+			outDir[1] = p.dirY();
+			outDir[2] = p.dirZ();
+		}
+		return true;
+	}
+
+	/** Pure biomechanical 3P rifle transform + anatomical elbow poles (exposed for unit verification). */
+	public record ThirdPersonRiflePlacement(
+		Vector3f weaponOrigin,
+		Quaternionf weaponRot,
+		Vector3f boreDir,
+		boolean twoHanded,
+		Vector3f rightElbowPole,
+		Vector3f leftElbowPole
+	) {
+	}
+
+	/** Prepared 3P rifle render bundle computed BEFORE body rendering so 2-bone 3P arm IK welds onto real rifle grips. */
+	public record PreparedThirdPersonWeapon(
+		WeaponModelAssets rifleAssets,
+		List<String> attachments,
+		Map<String, Matrix4f> rawBaseBones,
+		Matrix4f mirrorScale,
+		ThirdPersonRiflePlacement placement,
+		Vector3f rightWristTarget,
+		Vector3f leftWristTarget,
+		float heat3p,
+		boolean leftHandWeapon
+	) {
+	}
+
 	/**
-	 * Welds the 3rd-person firearm + all docked child attachments directly onto the articulated 11-bone
-	 * {@link ArticulatedHandAnchors} (pistol grip locked into primary wrist, bore aimed cleanly through
-	 * support wrist in two-handed poses or along fallback chest/aim axis during reload/holster/roll).
+	 * Solves the anatomical Rifle-First 3rd-person placement in entity-local space ({@code -Z = forward, +Y = up, +X = right})
+	 * matching real military rifleman stances: shouldered ADS aligned straight along look vector, forward hipfire,
+	 * low-ready sprint, grounded-elbow forward prone aiming, and forward low-crawl (NEVER sideways across belly!).
+	 */
+	public static ThirdPersonRiflePlacement solveThirdPersonRiflePlacement(
+		Vector3f rightShoulderPos,
+		Vector3f headOriginPos,
+		PoseInput in,
+		Vector3f gripLocalM,
+		float obsRetractZ,
+		boolean leftHandWeapon
+	) {
+		float sideSign = leftHandWeapon ? -1.0f : 1.0f;
+		float aimYawDeg = Math.clamp(in.headYawRelDeg(), -52.0f, 52.0f);
+		float aimPitchDeg = Math.clamp(in.headPitchDeg(), -52.0f, 52.0f);
+		float kick = Math.clamp(in.fireKick01(), 0.0f, 1.0f);
+		float obsZ = Math.max(0.0f, obsRetractZ);
+		int act = in.actionKind();
+
+		boolean oneHandedAction = act == Sector0Messages.BODY_ACTION_RELOAD_TAC
+			|| act == Sector0Messages.BODY_ACTION_RELOAD_DRY
+			|| act == Sector0Messages.BODY_ACTION_HOLSTER
+			|| act == Sector0Messages.BODY_ACTION_DRAW
+			|| act == Sector0Messages.BODY_ACTION_DRAW_FIRST
+			|| act == Sector0Messages.BODY_ACTION_MAG_CHECK
+			|| act == Sector0Messages.BODY_ACTION_INSPECT;
+		boolean twoHanded = !oneHandedAction && !in.rolling() && !in.downed();
+
+		// Base orientation aligned strictly along 3D look vector (-Z = bore downrange)
+		float finalYawDeg = aimYawDeg;
+		float finalPitchDeg = aimPitchDeg;
+		float finalRollDeg = -2.5f * sideSign;
+		Vector3f anchorPos = new Vector3f();
+		Vector3f rPole = new Vector3f(0.56f, -0.78f, 0.28f);
+		Vector3f lPole = new Vector3f(-0.44f, -0.88f, 0.18f);
+
+		if (in.prone()) {
+			float pronePitch = Math.clamp(aimPitchDeg, -24.0f, 16.0f);
+			float proneYaw = aimYawDeg * 0.65f;
+			if (in.crawling()) {
+				// Forward low-crawl: rifle stays aimed forward with mild ergonomic cant clear of grass (NEVER 90 deg sideways!)
+				float phase = in.walkPos() * 0.85f + in.timeSec() * 4.8f;
+				float cSin = (float) Math.sin(phase);
+				finalYawDeg = proneYaw - 11.0f * sideSign + cSin * 2.5f;
+				finalPitchDeg = -4.0f + cSin * 1.8f;
+				finalRollDeg = -13.0f * sideSign + cSin * 2.5f;
+				anchorPos.set(
+					rightShoulderPos.x - 0.10f * sideSign + cSin * 0.025f,
+					Math.max(rightShoulderPos.y + 0.11f, 0.34f),
+					rightShoulderPos.z - 0.25f + (float) Math.cos(phase) * 0.03f
+				);
+				rPole.set(0.80f, -0.56f, 0.14f);
+				lPole.set(-0.60f, -0.76f, 0.14f);
+			} else {
+				// Grounded prone aiming (matches real soldier Photo 8): buttstock in shoulder pocket, bore straight downrange,
+				// support elbow stacked directly underneath handguard on the ground!
+				finalYawDeg = proneYaw;
+				finalPitchDeg = pronePitch - kick * 3.5f;
+				finalRollDeg = (in.adsActive() ? -4.5f : -2.5f) * sideSign;
+				float aimLiftY = in.adsActive() ? 0.175f : 0.135f;
+				float eyeBlend = in.adsActive() ? 0.32f : 0.18f;
+				anchorPos.set(
+					Mth.lerp(eyeBlend, rightShoulderPos.x - 0.09f * sideSign, headOriginPos.x + 0.07f * sideSign),
+					Math.max(rightShoulderPos.y + aimLiftY, in.adsActive() ? 0.42f : 0.37f),
+					rightShoulderPos.z - 0.24f + obsZ * 0.7f + kick * 0.032f
+				);
+				rPole.set(0.78f, -0.58f, 0.14f);
+				lPole.set(-0.14f, -0.96f, 0.10f);
+			}
+		} else if (in.sprinting() || in.tacSprinting()) {
+			// Clean athletic low-ready carry across chest (matches real soldier Photo 10): muzzle safely angled down-forward
+			float sway = (float) Math.sin(in.walkPos() * 0.6662f) * Math.min(1.1f, in.walkSpeed01());
+			finalYawDeg = aimYawDeg * 0.45f - 25.0f * sideSign + sway * 3.2f;
+			finalPitchDeg = 27.0f + sway * 2.2f;
+			finalRollDeg = 16.0f * sideSign;
+			anchorPos.set(
+				rightShoulderPos.x - 0.14f * sideSign,
+				rightShoulderPos.y - 0.16f + Math.abs(sway) * 0.014f,
+				rightShoulderPos.z - 0.25f + obsZ * 0.6f
+			);
+			rPole.set(0.62f, -0.74f, 0.26f);
+			lPole.set(-0.56f, -0.78f, 0.24f);
+		} else if (in.adsActive() && !oneHandedAction && !in.rolling()) {
+			// Unmistakable shouldered 3P ADS (matches real soldier Photos 9 & 11):
+			// buttstock seated firmly in right shoulder pocket, optic aligned at right eye, bore dead-straight on look vector!
+			finalYawDeg = aimYawDeg;
+			finalPitchDeg = aimPitchDeg - kick * 4.2f;
+			finalRollDeg = -3.8f * sideSign;
+			Quaternionf adsQ = new Quaternionf()
+				.rotateY((float) Math.toRadians(-finalYawDeg))
+				.rotateX((float) Math.toRadians(-finalPitchDeg));
+			Vector3f pocket = new Vector3f(
+				Mth.lerp(0.30f, rightShoulderPos.x - 0.065f * sideSign, headOriginPos.x + 0.085f * sideSign),
+				Mth.lerp(0.62f, rightShoulderPos.y + 0.05f, headOriginPos.y - 0.15f),
+				rightShoulderPos.z - 0.02f
+			);
+			Vector3f gripForward = adsQ.transform(new Vector3f(0.0f, -0.045f, -(0.27f - obsZ * 0.85f - kick * 0.036f)));
+			anchorPos.set(pocket).add(gripForward);
+			rPole.set(0.58f, -0.78f, 0.24f);
+			lPole.set(-0.36f, -0.90f, 0.16f);
+		} else {
+			// Combat-ready hipfire (or discrete reload / inspect / customize / holster / melee):
+			// bore points STRAIGHT FORWARD along look direction in ready stance!
+			finalYawDeg = aimYawDeg - 3.5f * sideSign;
+			finalPitchDeg = aimPitchDeg * 0.88f + 2.5f - kick * 5.0f;
+			finalRollDeg = 3.5f * sideSign;
+			float fwdDist = 0.27f - obsZ * 0.85f - kick * 0.042f;
+			float dropY = -0.105f;
+			float inwardX = -0.075f * sideSign;
+			if (act == Sector0Messages.BODY_ACTION_RELOAD_TAC || act == Sector0Messages.BODY_ACTION_RELOAD_DRY) {
+				finalYawDeg = aimYawDeg - 26.0f * sideSign;
+				finalPitchDeg = -10.0f;
+				finalRollDeg = -26.0f * sideSign;
+				dropY = -0.05f;
+				inwardX = -0.13f * sideSign;
+			} else if (act == Sector0Messages.BODY_ACTION_INSPECT || act == Sector0Messages.BODY_ACTION_MAG_CHECK) {
+				finalYawDeg = aimYawDeg - 34.0f * sideSign;
+				finalPitchDeg = -12.0f;
+				finalRollDeg = -30.0f * sideSign;
+				dropY = -0.04f;
+				inwardX = -0.14f * sideSign;
+			} else if (act == Sector0Messages.BODY_ACTION_CUSTOMIZE) {
+				finalYawDeg = aimYawDeg - 30.0f * sideSign;
+				finalPitchDeg = -8.0f;
+				finalRollDeg = -22.0f * sideSign;
+				dropY = -0.06f;
+				inwardX = -0.12f * sideSign;
+			} else if (act == Sector0Messages.BODY_ACTION_HOLSTER || act == Sector0Messages.BODY_ACTION_DRAW) {
+				float u = act == Sector0Messages.BODY_ACTION_HOLSTER ? in.actionProgress01() : (1.0f - in.actionProgress01());
+				finalPitchDeg += 46.0f * u;
+				dropY -= 0.14f * u;
+			} else if (act == Sector0Messages.BODY_ACTION_MELEE_BASH) {
+				float p = Math.clamp(in.actionProgress01(), 0.0f, 1.0f);
+				float thrust = (p >= 0.25f && p <= 0.62f) ? (float) Math.sin(((p - 0.25f) / 0.37f) * Math.PI) : 0.0f;
+				finalYawDeg -= 24.0f * thrust * sideSign;
+				finalRollDeg -= 18.0f * thrust * sideSign;
+				fwdDist += 0.20f * thrust;
+			} else if (in.rolling()) {
+				finalYawDeg -= 34.0f * sideSign;
+				finalPitchDeg += 18.0f;
+				finalRollDeg += 24.0f * sideSign;
+				dropY = -0.14f;
+				inwardX = -0.16f * sideSign;
+			}
+			Quaternionf readyQ = new Quaternionf()
+				.rotateY((float) Math.toRadians(-finalYawDeg))
+				.rotateX((float) Math.toRadians(-finalPitchDeg));
+			Vector3f pocket = new Vector3f(
+				rightShoulderPos.x + inwardX,
+				rightShoulderPos.y + dropY,
+				rightShoulderPos.z
+			);
+			anchorPos.set(pocket).add(readyQ.transform(new Vector3f(0.0f, 0.0f, -fwdDist)));
+		}
+
+		Quaternionf weaponRot = new Quaternionf()
+			.rotateY((float) Math.toRadians(-finalYawDeg))
+			.rotateX((float) Math.toRadians(-finalPitchDeg))
+			.rotateZ((float) Math.toRadians(finalRollDeg));
+		Vector3f boreDir = weaponRot.transform(new Vector3f(0.0f, 0.0f, -1.0f)).normalize();
+		Vector3f rotatedGrip = weaponRot.transform(new Vector3f(gripLocalM));
+		Vector3f weaponOrigin = new Vector3f(anchorPos).sub(rotatedGrip);
+
+		return new ThirdPersonRiflePlacement(weaponOrigin, weaponRot, boreDir, twoHanded, rPole, lPole);
+	}
+
+	/**
+	 * Computes the anatomical Rifle-First 3rd-person weapon pose &amp; exact pistol-grip / handguard IK targets
+	 * BEFORE articulated arm rendering so 3P arms lock cleanly onto the rifle across ADS, hipfire, sprint, and prone.
+	 */
+	public static PreparedThirdPersonWeapon prepareThirdPersonWeaponArticulated(
+		AvatarRenderState state,
+		ArticulatedSkeleton11 skel,
+		PoseInput in,
+		boolean slim
+	) {
+		if (state == null || skel == null || in == null || state.isInvisible) {
+			return null;
+		}
+		Minecraft mc = Minecraft.getInstance();
+		int localId = mc != null && mc.player != null ? mc.player.getId() : Integer.MIN_VALUE;
+		WeaponClientState ws = Sector0ClientMod.weaponClientState();
+		WeaponAssetRegistry reg = Sector0ClientMod.weaponAssetRegistry();
+		WeaponCatalog catalog = reg.catalog();
+
+		PlayerWeaponVisualSync visual = state.id == localId
+			? ws.getLocalWeaponVisual(localId).orElse(null)
+			: ws.getRemoteWeaponVisual(state.id).orElse(null);
+
+		String rightId = WeaponAssetRegistry.resolveHeldItemId(state.rightHandItemStack).orElse(null);
+		String leftId = WeaponAssetRegistry.resolveHeldItemId(state.leftHandItemStack).orElse(null);
+		String weaponId = visual != null && WeaponAssetRegistry.isWeaponId(visual.weaponId())
+			? visual.weaponId()
+			: (WeaponAssetRegistry.isWeaponId(rightId) ? rightId : (WeaponAssetRegistry.isWeaponId(leftId) ? leftId : null));
+		if (weaponId == null) {
+			return null;
+		}
+
+		WeaponModelAssets rifleAssets = reg.tryGetWeapon(weaponId).orElse(null);
+		if (rifleAssets == null) {
+			return null;
+		}
+		List<String> attachments = visual != null
+			? visual.equippedAttachments()
+			: List.of(WeaponAssetRegistry.readWeaponAttachmentsFromNbt(
+				weaponId.equals(leftId) ? state.leftHandItemStack : state.rightHandItemStack, catalog
+			));
+		boolean hasOptic = attachments.size() > AttachSlotKind.OPTIC.index()
+			&& !attachments.get(AttachSlotKind.OPTIC.index()).isEmpty();
+
+		Map<String, BoneMotion> motions = new HashMap<>();
+		if (hasOptic && WeaponAssetRegistry.ID_M4A1_BLOCK2.equals(weaponId)) {
+			float fold = (float) Math.toRadians(-90.0f);
+			motions.put("irons_front", new BoneMotion(0, 0, 0, fold, 0, 0));
+			motions.put("irons_rear", new BoneMotion(0, 0, 0, fold, 0, 0));
+		}
+		if (visual != null && visual.boltLockedOpen()) {
+			motions.put("bolt_carrier", new BoneMotion(0, 0, 2.6f, 0, 0, 0));
+		}
+
+		Map<String, Matrix4f> rawBaseBones = resolveRawGeoBones(rifleAssets.geo(), motions);
+		float invU = WEAPON_3P_SCALE / rifleAssets.unitsPerMeter();
+		Matrix4f mirrorScale = new Matrix4f().scaling(-invU, invU, invU);
+
+		boolean leftHandWeapon = weaponId.equals(leftId) && !weaponId.equals(rightId);
+		int armW = slim ? 3 : 4;
+		float shoulderX = (4.0f + armW * 0.5f) * (1.0f / 16.0f);
+		float torsoH = 12.0f / 16.0f;
+		Vector3f primaryShoulder = skel.torsoM().transformPosition(
+			leftHandWeapon ? -shoulderX : shoulderX, torsoH - 2.0f / 16.0f, 0.0f, new Vector3f()
+		);
+		Vector3f headOrigin = skel.headM().transformPosition(0.0f, 0.28f, 0.0f, new Vector3f());
+
+		Vector3f gripLocalM = resolveAnchorLocalMeters(rifleAssets.geo(), rawBaseBones, mirrorScale, "hand_right_ik", 0.0f, -0.04f, 0.01f);
+		Vector3f supportLocalM = resolveAnchorLocalMeters(rifleAssets.geo(), rawBaseBones, mirrorScale, "hand_left_ik", 0.0f, 0.01f, -0.34f);
+		// If a vertical foregrip is mounted on slot_underbarrel, place the support hand cleanly onto the grip handle!
+		String ubId = attachments.size() > AttachSlotKind.UNDERBARREL.index() ? attachments.get(AttachSlotKind.UNDERBARREL.index()) : "";
+		if (ubId != null && !ubId.isEmpty()) {
+			Matrix4f ubFrame = resolveAnchorFrameGeo(rifleAssets.geo(), rawBaseBones, AttachSlotKind.UNDERBARREL.anchorBoneName());
+			if (ubFrame != null) {
+				Vector3f ubGrip = new Vector3f(0.0f, "grip_rk1_vert".equals(ubId) ? -2.2f : -0.6f, 0.0f);
+				new Matrix4f(mirrorScale).mul(ubFrame).transformPosition(ubGrip);
+				supportLocalM.set(ubGrip);
+			}
+		}
+
+		float obs01 = visual != null ? visual.obstructionQ() / 255.0f : 0.0f;
+		float obsRetractZ = obs01 > 0.02f ? (0.18f * smoothstep(obs01)) : 0.0f;
+		ThirdPersonRiflePlacement placement = solveThirdPersonRiflePlacement(
+			primaryShoulder, headOrigin, in, gripLocalM, obsRetractZ, leftHandWeapon
+		);
+
+		Vector3f primaryWristTarget = placement.weaponRot().transform(new Vector3f(gripLocalM)).add(placement.weaponOrigin());
+		Vector3f supportWristTarget = placement.weaponRot().transform(new Vector3f(supportLocalM)).add(placement.weaponOrigin());
+		Vector3f rightWristTarget = leftHandWeapon ? supportWristTarget : primaryWristTarget;
+		Vector3f leftWristTarget = leftHandWeapon ? primaryWristTarget : supportWristTarget;
+		float heat3p = visual != null ? visual.heatQ() / 255.0f : 0.0f;
+
+		return new PreparedThirdPersonWeapon(
+			rifleAssets, attachments, rawBaseBones, mirrorScale, placement,
+			rightWristTarget, leftWristTarget, heat3p, leftHandWeapon
+		);
+	}
+
+	/**
+	 * Submits a prepared Rifle-First 3P weapon + all 5 docked child attachments AND publishes its exact
+	 * world-space {@code muzzle_point} &amp; {@code eject_port} (fixing 3P bullets-from-thin-air in F5 and remote views!).
+	 */
+	public static void submitPreparedThirdPersonWeapon(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		int packedLight,
+		AvatarRenderState state,
+		PreparedThirdPersonWeapon prepared
+	) {
+		if (prepared == null || state == null || state.isInvisible) {
+			return;
+		}
+		WeaponAssetRegistry reg = Sector0ClientMod.weaponAssetRegistry();
+		WeaponModelAssets rifleAssets = prepared.rifleAssets();
+		List<String> attachments = prepared.attachments();
+		Map<String, Matrix4f> rawBaseBones = prepared.rawBaseBones();
+		Matrix4f mirrorScale = prepared.mirrorScale();
+		ThirdPersonRiflePlacement placement = prepared.placement();
+
+		poseStack.pushPose();
+		poseStack.translate(placement.weaponOrigin().x, placement.weaponOrigin().y, placement.weaponOrigin().z);
+		poseStack.mulPose(new Matrix4f().rotate(placement.weaponRot()));
+
+		boolean flir3p = Sector0ClientMod.opticsState().isFlirActive() || UavCameraState.shared().isFlirActive();
+		float heat3p = prepared.heat3p();
+		String optic3p = attachments.size() > AttachSlotKind.OPTIC.index() ? attachments.get(AttachSlotKind.OPTIC.index()) : "";
+		int sightSkip3p = computeSkippedRifleSightMask(rifleAssets.id(), optic3p, 0.0f, false, false);
+		submitGeoModelWithHeat(poseStack, collector, rifleAssets, rawBaseBones, mirrorScale, packedLight, 0xFFFFFFFF, sightSkip3p, heat3p, flir3p, false, null);
+
+		Vector3f dynamicMuzzleLocalM = resolveAnchorLocalMeters(rifleAssets.geo(), rawBaseBones, mirrorScale, "muzzle_point", 0.0f, 0.055f, -0.72f);
+		for (AttachSlotKind slot : AttachSlotKind.ALL) {
+			if (slot.index() >= attachments.size()) {
+				continue;
+			}
+			String attId = attachments.get(slot.index());
+			if (attId == null || attId.isEmpty()) {
+				continue;
+			}
+			WeaponModelAssets attAssets = reg.tryGetAttachment(attId).orElse(null);
+			Matrix4f slotFrameGeo = resolveAnchorFrameGeo(rifleAssets.geo(), rawBaseBones, slot.anchorBoneName());
+			if (attAssets == null || slotFrameGeo == null) {
+				continue;
+			}
+			Map<String, Matrix4f> rawAttBones = resolveRawGeoBones(attAssets.geo(), Map.of());
+			Matrix4f attRootMeterMat = new Matrix4f(mirrorScale).mul(slotFrameGeo);
+			boolean hotMuz = slot == AttachSlotKind.MUZZLE && heat3p > 0.22f;
+			submitGeoModelWithHeat(poseStack, collector, attAssets, rawAttBones, attRootMeterMat, packedLight, 0xFFFFFFFF, 0, hotMuz ? heat3p : 0.0f, flir3p, hotMuz);
+			if (slot == AttachSlotKind.MUZZLE) {
+				Matrix4f attMuzFrame = resolveAnchorFrameGeo(attAssets.geo(), rawAttBones, "muzzle_point");
+				if (attMuzFrame != null) {
+					dynamicMuzzleLocalM = new Vector3f();
+					new Matrix4f(attRootMeterMat).mul(attMuzFrame).transformPosition(dynamicMuzzleLocalM);
+				}
+			}
+		}
+		poseStack.popPose();
+
+		// Publish exact live 3P world-space muzzle_point (and eject_port for local F5!) so bullets/flashes exit the real barrel!
+		// Skip UI avatar previews (e.g. InventoryScreen) so mouse-spun GUI previews never corrupt live world muzzle coords!
+		Minecraft mc = Minecraft.getInstance();
+		boolean guiScreenOpen = mc != null && mc.gui != null && mc.gui.screen() != null;
+		if (!guiScreenOpen && mc != null && mc.level != null && mc.gameRenderer != null && mc.gameRenderer.mainCamera() != null) {
+			int localId = mc.player != null ? mc.player.getId() : Integer.MIN_VALUE;
+			net.minecraft.world.entity.Entity ent = state.id == localId ? mc.player : mc.level.getEntity(state.id);
+			if (ent != null) {
+				float pt = mc.gameRenderer.mainCamera().getCameraEntityPartialTicks(mc.getDeltaTracker());
+				Vec3 entPos = ent.getPosition(pt);
+				float entScale = state.scale > 0.01f ? state.scale : 1.0f;
+				Quaternionf bodyWorldRot = Axis.YP.rotationDegrees(180.0f - state.bodyRot);
+
+				Vector3f muzzleEnt = placement.weaponRot().transform(new Vector3f(dynamicMuzzleLocalM)).add(placement.weaponOrigin()).mul(entScale);
+				bodyWorldRot.transform(muzzleEnt);
+				Vector3f muzzleDirWorld = bodyWorldRot.transform(new Vector3f(placement.boreDir())).normalize();
+				double mx = entPos.x + muzzleEnt.x;
+				double my = entPos.y + muzzleEnt.y;
+				double mz = entPos.z + muzzleEnt.z;
+				LAST_3P_MUZZLE_BY_ENTITY.put(
+					state.id,
+					new LiveMuzzlePose(mx, my, mz, muzzleDirWorld.x, muzzleDirWorld.y, muzzleDirWorld.z, System.nanoTime())
+				);
+				if (state.id == localId && mc.options != null && !mc.options.getCameraType().isFirstPerson()) {
+					WeaponClientState ws = Sector0ClientMod.weaponClientState();
+					ws.setLastMuzzleWorldTransform(mx, my, mz, muzzleDirWorld.x, muzzleDirWorld.y, muzzleDirWorld.z);
+					Matrix4f ejectGeo = resolveAnchorFrameGeo(rifleAssets.geo(), rawBaseBones, "eject_port");
+					if (ejectGeo != null) {
+						Vector3f ejLocal = new Vector3f();
+						new Matrix4f(mirrorScale).mul(ejectGeo).transformPosition(ejLocal);
+						Vector3f ejEnt = placement.weaponRot().transform(ejLocal).add(placement.weaponOrigin()).mul(entScale);
+						bodyWorldRot.transform(ejEnt);
+						ws.setLastEjectPortWorldPos(entPos.x + ejEnt.x, entPos.y + ejEnt.y, entPos.z + ejEnt.z);
+					}
+				}
+			}
+		}
+	}
+
+	/**
+	 * Legacy fallback wrapper preserving existing callers.
 	 */
 	public static boolean submitThirdPersonWeaponArticulated(
 		PoseStack poseStack,
@@ -980,22 +1413,13 @@ public final class WeaponWorldRenderer {
 
 		boolean leftHandWeapon = weaponId.equals(leftId) && !weaponId.equals(rightId);
 		Vector3f primaryWrist = leftHandWeapon ? anchors.leftWrist() : anchors.rightWrist();
-		Vector3f supportWrist = leftHandWeapon ? anchors.rightWrist() : anchors.leftWrist();
-
 		Vector3f boreDir = new Vector3f(anchors.fallbackForward());
-		if (anchors.twoHanded()) {
-			Vector3f span = new Vector3f(supportWrist).sub(primaryWrist);
-			if (span.lengthSquared() > 0.14f * 0.14f) {
-				boreDir.set(span).normalize();
-			}
-		}
 		if (boreDir.lengthSquared() < 1e-6f) {
 			boreDir.set(0.0f, 0.0f, -1.0f);
 		} else {
 			boreDir.normalize();
 		}
 
-		// Build right-handed weapon frame: -Z = boreDir, +Y = upright along upRef, +X = right side of rifle.
 		Vector3f zAxis = new Vector3f(boreDir).negate();
 		Vector3f upHint = anchors.upRef().lengthSquared() > 1e-4f
 			? new Vector3f(anchors.upRef()).normalize()
@@ -1019,34 +1443,12 @@ public final class WeaponWorldRenderer {
 		weaponRot.transform(rotatedGrip);
 		Vector3f weaponOrigin = new Vector3f(primaryWrist).sub(rotatedGrip);
 
-		poseStack.pushPose();
-		poseStack.translate(weaponOrigin.x, weaponOrigin.y, weaponOrigin.z);
-		poseStack.mulPose(new Matrix4f().rotate(weaponRot));
-
-		boolean flir3p = Sector0ClientMod.opticsState().isFlirActive() || UavCameraState.shared().isFlirActive();
-		float heat3p = visual != null ? visual.heatQ() / 255.0f : 0.0f;
-		String optic3p = attachments.size() > AttachSlotKind.OPTIC.index() ? attachments.get(AttachSlotKind.OPTIC.index()) : "";
-		int sightSkip3p = computeSkippedRifleSightMask(rifleAssets.id(), optic3p, 0.0f, false, false);
-		submitGeoModelWithHeat(poseStack, collector, rifleAssets, rawBaseBones, mirrorScale, packedLight, 0xFFFFFFFF, sightSkip3p, heat3p, flir3p, false, null);
-		for (AttachSlotKind slot : AttachSlotKind.ALL) {
-			if (slot.index() >= attachments.size()) {
-				continue;
-			}
-			String attId = attachments.get(slot.index());
-			if (attId == null || attId.isEmpty()) {
-				continue;
-			}
-			WeaponModelAssets attAssets = reg.tryGetAttachment(attId).orElse(null);
-			Matrix4f slotFrameGeo = resolveAnchorFrameGeo(rifleAssets.geo(), rawBaseBones, slot.anchorBoneName());
-			if (attAssets == null || slotFrameGeo == null) {
-				continue;
-			}
-			Map<String, Matrix4f> rawAttBones = resolveRawGeoBones(attAssets.geo(), Map.of());
-			Matrix4f attRootMeterMat = new Matrix4f(mirrorScale).mul(slotFrameGeo);
-			boolean hotMuz = slot == AttachSlotKind.MUZZLE && heat3p > 0.22f;
-			submitGeoModelWithHeat(poseStack, collector, attAssets, rawAttBones, attRootMeterMat, packedLight, 0xFFFFFFFF, 0, hotMuz ? heat3p : 0.0f, flir3p, hotMuz);
-		}
-		poseStack.popPose();
+		PreparedThirdPersonWeapon prepared = new PreparedThirdPersonWeapon(
+			rifleAssets, attachments, rawBaseBones, mirrorScale,
+			new ThirdPersonRiflePlacement(weaponOrigin, weaponRot, boreDir, anchors.twoHanded(), new Vector3f(0.55f, -0.78f, 0.25f), new Vector3f(-0.42f, -0.88f, 0.18f)),
+			anchors.rightWrist(), anchors.leftWrist(), visual != null ? visual.heatQ() / 255.0f : 0.0f, leftHandWeapon
+		);
+		submitPreparedThirdPersonWeapon(poseStack, collector, packedLight, state, prepared);
 		return true;
 	}
 

@@ -163,6 +163,87 @@ public final class ArticulatedPlayerRenderer {
 		);
 	}
 
+	/**
+	 * Replaces the 3P arm segment transforms with exact 2-bone analytic IK locking the articulated hands
+	 * directly onto the rifle's real {@code hand_right_ik} (pistol grip) and {@code hand_left_ik} (handguard/foregrip)
+	 * while preserving natural downward/ground-planted elbow orientation.
+	 */
+	public static ArticulatedSkeleton11 applyThirdPersonWeaponArmIk(
+		ArticulatedSkeleton11 skel,
+		boolean slim,
+		Vector3f rightWristTarget,
+		Vector3f leftWristTarget,
+		boolean twoHanded,
+		boolean leftHandWeapon,
+		Vector3f rightElbowPole,
+		Vector3f leftElbowPole
+	) {
+		if (skel == null) {
+			return null;
+		}
+		int armW = slim ? 3 : 4;
+		float shoulderX = (4.0f + armW * 0.5f) * PX;
+		Matrix4f rArmUM = skel.rArmUM();
+		Matrix4f rArmLM = skel.rArmLM();
+		Matrix4f lArmUM = skel.lArmUM();
+		Matrix4f lArmLM = skel.lArmLM();
+
+		boolean solveRight = (!leftHandWeapon || twoHanded) && rightWristTarget != null && rightWristTarget.isFinite();
+		boolean solveLeft = (leftHandWeapon || twoHanded) && leftWristTarget != null && leftWristTarget.isFinite();
+
+		if (solveRight) {
+			Vector3f rShoulder = skel.torsoM().transformPosition(shoulderX, TORSO_H_M - 2.0f * PX, 0.0f, new Vector3f());
+			float rDist = rShoulder.distance(rightWristTarget);
+			float rSeg = Math.max(SEG_H_M, Math.min(SEG_H_M * 1.12f, rDist * 0.525f));
+			var rIk = FirstPersonArmRenderer.solveTwoBoneArmIk(rShoulder, rightWristTarget, rightElbowPole, rSeg, rSeg);
+			rArmUM = buildLimbSegmentMatrix(rShoulder, rIk.elbow(), rightElbowPole);
+			rArmLM = buildLimbSegmentMatrix(rIk.elbow(), rIk.wrist(), rightElbowPole);
+		}
+		if (solveLeft) {
+			Vector3f lShoulder = skel.torsoM().transformPosition(-shoulderX, TORSO_H_M - 2.0f * PX, 0.0f, new Vector3f());
+			float lDist = lShoulder.distance(leftWristTarget);
+			float lSeg = Math.max(SEG_H_M, Math.min(SEG_H_M * 1.12f, lDist * 0.525f));
+			var lIk = FirstPersonArmRenderer.solveTwoBoneArmIk(lShoulder, leftWristTarget, leftElbowPole, lSeg, lSeg);
+			lArmUM = buildLimbSegmentMatrix(lShoulder, lIk.elbow(), leftElbowPole);
+			lArmLM = buildLimbSegmentMatrix(lIk.elbow(), lIk.wrist(), leftElbowPole);
+		}
+
+		return new ArticulatedSkeleton11(
+			skel.pelvisM(), skel.torsoM(), skel.headM(),
+			rArmUM, rArmLM, lArmUM, lArmLM,
+			skel.rLegUM(), skel.rLegLM(), skel.lLegUM(), skel.lLegLM()
+		);
+	}
+
+	private static Matrix4f buildLimbSegmentMatrix(Vector3f start, Vector3f end, Vector3f poleHint) {
+		Vector3f delta = new Vector3f(end).sub(start);
+		float len = delta.length();
+		if (!Float.isFinite(len) || len < 1e-4f) {
+			return new Matrix4f().translation(start);
+		}
+		// Limb box spans y = 0 (start) -> y = -SEG_H_M (end), so +Y points from end back to start!
+		Vector3f axisY = new Vector3f(delta).div(-len);
+		Vector3f pole = (poleHint != null && poleHint.isFinite() && poleHint.lengthSquared() > 1e-4f)
+			? new Vector3f(poleHint)
+			: new Vector3f(0.0f, -0.8f, 0.4f);
+		Vector3f axisZ = new Vector3f(pole).fma(-pole.dot(axisY), axisY);
+		if (axisZ.lengthSquared() < 1e-5f) {
+			Vector3f fb = Math.abs(axisY.z) > 0.9f ? new Vector3f(0.0f, -1.0f, 0.0f) : new Vector3f(0.0f, 0.0f, 1.0f);
+			axisZ.set(fb).fma(-fb.dot(axisY), axisY);
+		}
+		axisZ.normalize();
+		Vector3f axisX = new Vector3f(axisY).cross(axisZ).normalize();
+		axisZ.set(axisX).cross(axisY).normalize();
+
+		float yScale = Math.clamp(len / SEG_H_M, 0.84f, 1.12f);
+		return new Matrix4f(
+			axisX.x, axisX.y, axisX.z, 0.0f,
+			axisY.x * yScale, axisY.y * yScale, axisY.z * yScale, 0.0f,
+			axisZ.x, axisZ.y, axisZ.z, 0.0f,
+			start.x, start.y, start.z, 1.0f
+		);
+	}
+
 	private static volatile EquipmentAssetManager equipmentAssets;
 	private static volatile PlayerModel cachedClassicModel;
 	private static volatile PlayerModel cachedSlimModel;
@@ -172,6 +253,57 @@ public final class ArticulatedPlayerRenderer {
 	private static final Map<Integer, Float> PRONE_TURN_SHUFFLE_BY_ENTITY = new ConcurrentHashMap<>();
 	private static final Map<Integer, Integer> LAST_FIRE_SEQ_BY_ENTITY = new ConcurrentHashMap<>();
 	private static final Map<Integer, Float> FIRE_KICK_BY_ENTITY = new ConcurrentHashMap<>();
+	private static final Map<Integer, RemoteActionInterp> REMOTE_ACTION_INTERP = new ConcurrentHashMap<>();
+
+	private static final class RemoteActionInterp {
+		int lastKind = Sector0Messages.BODY_ACTION_NONE;
+		int lastServerProgQ = 0;
+		PlayerBodyAnimSync lastSyncRef = null;
+		float smoothProg01 = 0.0f;
+		long lastFrameNs = 0L;
+	}
+
+	private static float smoothRemoteActionProgress01(int entityId, PlayerBodyAnimSync sync, long nowNs) {
+		int actionKind = sync.actionKind();
+		int serverProgQ = sync.actionProgressQ();
+		if (actionKind == Sector0Messages.BODY_ACTION_NONE) {
+			REMOTE_ACTION_INTERP.remove(entityId);
+			return 0.0f;
+		}
+		RemoteActionInterp st = REMOTE_ACTION_INTERP.computeIfAbsent(entityId, k -> new RemoteActionInterp());
+		float serverP = Math.clamp(serverProgQ / 255.0f, 0.0f, 1.0f);
+		boolean freshPacketRestart = sync != st.lastSyncRef && serverProgQ <= 16 && st.smoothProg01 > 0.45f;
+		if (actionKind != st.lastKind || serverProgQ < st.lastServerProgQ - 20 || freshPacketRestart) {
+			st.lastKind = actionKind;
+			st.lastServerProgQ = serverProgQ;
+			st.lastSyncRef = sync;
+			st.smoothProg01 = serverP;
+			st.lastFrameNs = nowNs;
+			return serverP;
+		}
+		float dtS = st.lastFrameNs == 0L ? 0.016f : Math.clamp((nowNs - st.lastFrameNs) * 1e-9f, 0.0f, 0.08f);
+		st.lastFrameNs = nowNs;
+		st.lastServerProgQ = serverProgQ;
+		st.lastSyncRef = sync;
+		float estDurS = switch (actionKind) {
+			case Sector0Messages.BODY_ACTION_PUNCH_AIR_R, Sector0Messages.BODY_ACTION_PUNCH_AIR_L -> 0.34f;
+			case Sector0Messages.BODY_ACTION_PUNCH_HIT -> 0.42f;
+			case Sector0Messages.BODY_ACTION_MINE_BLOCK -> 0.36f;
+			case Sector0Messages.BODY_ACTION_MANTLE_1B -> 0.42f;
+			case Sector0Messages.BODY_ACTION_VAULT_1B -> 0.48f;
+			case Sector0Messages.BODY_ACTION_CLIMB_2B -> 0.94f;
+			case Sector0Messages.BODY_ACTION_MELEE_BASH -> 0.48f;
+			case Sector0Messages.BODY_ACTION_HOLSTER -> 0.25f;
+			case Sector0Messages.BODY_ACTION_DRAW -> 0.35f;
+			default -> 1.20f;
+		};
+		float predicted = Math.min(1.0f, st.smoothProg01 + dtS / estDurS);
+		if (serverP > predicted) {
+			predicted += (serverP - predicted) * Math.min(0.45f, dtS * 10.0f);
+		}
+		st.smoothProg01 = Math.clamp(predicted, 0.0f, 1.0f);
+		return st.smoothProg01;
+	}
 	private static final AvatarRenderState LOCAL_FP_AVATAR_STATE = new AvatarRenderState();
 	private static final Vector3f LAST_FP_RIGHT_SHOULDER_CAM = new Vector3f();
 	private static final Vector3f LAST_FP_LEFT_SHOULDER_CAM = new Vector3f();
@@ -359,6 +491,21 @@ public final class ArticulatedPlayerRenderer {
 		FirstPersonVisibilityMask fullMask = new FirstPersonVisibilityMask(true, true, true, true);
 		ArticulatedSkeleton11 skel = computeSkeletonMatrices(pose11, slim);
 		long nowMs = System.currentTimeMillis();
+		boolean parkour3P = input.actionKind() >= Sector0Messages.BODY_ACTION_MANTLE_1B
+			&& input.actionKind() <= Sector0Messages.BODY_ACTION_CLIMB_2B;
+		WeaponWorldRenderer.PreparedThirdPersonWeapon preparedWeapon = null;
+		if (input.holdingFirearm() && !gearHandsBusy && !parkour3P && !input.downed()) {
+			preparedWeapon = WeaponWorldRenderer.prepareThirdPersonWeaponArticulated(state, skel, input, slim);
+			if (preparedWeapon != null) {
+				var p = preparedWeapon.placement();
+				skel = applyThirdPersonWeaponArmIk(
+					skel, slim,
+					preparedWeapon.rightWristTarget(), preparedWeapon.leftWristTarget(),
+					p.twoHanded(), preparedWeapon.leftHandWeapon(),
+					p.rightElbowPole(), p.leftElbowPole()
+				);
+			}
+		}
 
 		poseStack.pushPose();
 		// Align entity horizontal facing (-Z forward in our upright articulated frame)
@@ -378,13 +525,17 @@ public final class ArticulatedPlayerRenderer {
 		GearWorldRenderer.submitArticulatedPlayerGear(
 			poseStack, collector, skel, state.id, false, input.prone(), input.rolling(), packedLight, hurtTint, gearHeldHint
 		);
-		boolean parkour3P = input.actionKind() >= Sector0Messages.BODY_ACTION_MANTLE_1B
-			&& input.actionKind() <= Sector0Messages.BODY_ACTION_CLIMB_2B;
-		if (input.holdingFirearm() && !gearHandsBusy && !parkour3P) {
+		if (preparedWeapon != null) {
+			WeaponWorldRenderer.submitPreparedThirdPersonWeapon(
+				poseStack, collector, packedLight, state, preparedWeapon
+			);
+		} else if (input.holdingFirearm() && !gearHandsBusy && !parkour3P) {
 			ArticulatedHandAnchors anchors = buildHandAnchors(skel, input);
 			WeaponWorldRenderer.submitThirdPersonWeaponArticulated(
 				poseStack, collector, packedLight, state, anchors, nowMs
 			);
+		} else if (!input.holdingFirearm()) {
+			WeaponWorldRenderer.clearThirdPersonMuzzle(state.id);
 		}
 		EquipmentWorldRenderer.submitThirdPersonArticulatedHeldItems(
 			skel, poseStack, collector, packedLight, state,
@@ -675,10 +826,21 @@ public final class ArticulatedPlayerRenderer {
 		);
 
 		// In prone, shift body rearward by 0.64 m so shoulders sit cleanly under chin (ZERO torso slab in front of face!).
-		// During combat roll, apply smooth rear/down clearance so inverted chest/vest never cuts the camera near-plane.
+		// When nodding down or wearing bulky plate carriers / sprinting, shift along real neck-pivot clearance so
+		// camera views from upper chest (nipple line) down and NEVER enters the neck stump or 6B45 vest interior.
 		float proneRearM = ArticulatedPlayerPose.computeFirstPersonProneRearShiftM(input.proneTransition01());
 		float rollArch = input.rolling() ? Mth.sin(Math.clamp(input.rollProgress01(), 0.0f, 1.0f) * Mth.PI) : 0.0f;
-		float totalRearM = rearOffsetM + proneRearM + 0.26f * rollArch;
+		float backWallScale = Math.clamp(
+			(rearOffsetM - ArticulatedPlayerPose.MIN_FP_REAR_OFFSET_M)
+				/ Math.max(0.01f, ArticulatedPlayerPose.DEFAULT_FP_REAR_OFFSET_M - ArticulatedPlayerPose.MIN_FP_REAR_OFFSET_M),
+			0.0f, 1.0f
+		);
+		boolean wearingVest = gearSync != null && gearSync.vestId() != null && !gearSync.vestId().isEmpty();
+		float lookDownRearM = ArticulatedPlayerPose.computeFirstPersonLookDownRearShiftM(headPitch) * backWallScale;
+		float torsoClearRearM = ArticulatedPlayerPose.computeFirstPersonTorsoClearanceRearShiftM(
+			pose11.torso().rotXDeg(), wearingVest, input.sprinting() || input.tacSprinting()
+		) * backWallScale;
+		float totalRearM = rearOffsetM + lookDownRearM + torsoClearRearM + proneRearM + 0.26f * rollArch;
 		float rollDropYM = -0.14f * rollArch;
 
 		double yawRad = Math.toRadians(bodyYaw);
@@ -807,8 +969,8 @@ public final class ArticulatedPlayerRenderer {
 		float torsoHalfW = 4.0f * PX;
 		float torsoHalfD = firstPersonBody ? ArticulatedPlayerPose.FP_TORSO_HALF_DEPTH_M : (2.0f * PX);
 		float torsoTopH = firstPersonBody ? ArticulatedPlayerPose.FP_TORSO_HEIGHT_M : TORSO_H_M;
-		int torsoVOff = firstPersonBody ? 2 : 0;
-		int torsoSliceH = firstPersonBody ? 10 : 12;
+		int torsoVOff = firstPersonBody ? 3 : 0;
+		int torsoSliceH = firstPersonBody ? 9 : 12;
 
 		Matrix4f torsoM = skel.torsoM();
 		Matrix4f headM = skel.headM();
@@ -821,10 +983,10 @@ public final class ArticulatedPlayerRenderer {
 		Matrix4f lLegUM = skel.lLegUM();
 		Matrix4f lLegLM = skel.lLegLM();
 
-		// 1) Base skin + 2nd overlay layers (64x64)
+		// 1) Base skin + 2nd overlay layers (64x64) — opaque cutout with full depth writes (zero grass bleed!)
 		collector.submitCustomGeometry(
 			poseStack,
-			RenderTypes.entityTranslucent(skinTex),
+			RenderTypes.entityCutoutCull(skinTex),
 			(pose, vc) -> {
 				Matrix4f bp = pose.pose();
 				Matrix3f bn = pose.normal();
@@ -1013,8 +1175,14 @@ public final class ArticulatedPlayerRenderer {
 		}
 
 		if (sync != null && !isLocal) {
+			float smoothProg = smoothRemoteActionProgress01(state.id, sync, System.nanoTime());
+			PlayerBodyAnimSync smoothSync = new PlayerBodyAnimSync(
+				sync.entityId(), sync.locomotionFlags(), sync.actionKind(),
+				Math.clamp(Math.round(smoothProg * 255.0f), 0, 255),
+				sync.rollDirXQ(), sync.rollDirZQ(), sync.rollProgressQ(), sync.fireSeq()
+			);
 			return PoseInput.fromBodyAnimSync(
-				sync, state.walkAnimationPos, state.walkAnimationSpeed,
+				smoothSync, state.walkAnimationPos, state.walkAnimationSpeed,
 				state.yRot, state.xRot, nowS,
 				holdingFirearm, !state.rightHandItemStack.isEmpty(), !state.leftHandItemStack.isEmpty(),
 				downed, proneT, kneeTuck, shuffle, fireKick, state.bodyRot
@@ -1033,7 +1201,10 @@ public final class ArticulatedPlayerRenderer {
 			actProg = Sector0ClientMod.parkourController().progress01();
 		} else if (isLocal && actKind == Sector0Messages.BODY_ACTION_NONE) {
 			Minecraft mcInst = Minecraft.getInstance();
-			if (ws.customizeProgress01() > 0.2f) {
+			if (!ws.isHoldingFirearm() && ws.unarmedActionKind() != Sector0Messages.BODY_ACTION_NONE) {
+				actKind = ws.unarmedActionKind();
+				actProg = ws.unarmedActionProgress01();
+			} else if (ws.customizeProgress01() > 0.2f) {
 				actKind = Sector0Messages.BODY_ACTION_CUSTOMIZE;
 				actProg = 0.5f;
 			} else if (mcInst != null && mcInst.gui != null && mcInst.gui.screen() instanceof MagPackingScreen) {
@@ -1106,7 +1277,10 @@ public final class ArticulatedPlayerRenderer {
 			actProg = Sector0ClientMod.parkourController().progress01();
 		} else if (actKind == Sector0Messages.BODY_ACTION_NONE) {
 			Minecraft mcInst = Minecraft.getInstance();
-			if (ws.customizeProgress01() > 0.2f) {
+			if (!ws.isHoldingFirearm() && ws.unarmedActionKind() != Sector0Messages.BODY_ACTION_NONE) {
+				actKind = ws.unarmedActionKind();
+				actProg = ws.unarmedActionProgress01();
+			} else if (ws.customizeProgress01() > 0.2f) {
 				actKind = Sector0Messages.BODY_ACTION_CUSTOMIZE;
 				actProg = 0.5f;
 			} else if (mcInst != null && mcInst.gui != null && mcInst.gui.screen() instanceof MagPackingScreen) {
@@ -1220,7 +1394,7 @@ public final class ArticulatedPlayerRenderer {
 			r.m10, r.m11, -r.m12,
 			-r.m20, -r.m21, r.m22
 		);
-		Vector3f euler = new Quaternionf().setFromNormalized(pmRot).getEulerAnglesZYX(new Vector3f());
+		Vector3f euler = new Quaternionf().setFromUnnormalized(pmRot).normalize().getEulerAnglesZYX(new Vector3f());
 		part.xRot = Float.isFinite(euler.x) ? euler.x : 0.0f;
 		part.yRot = Float.isFinite(euler.y) ? euler.y : 0.0f;
 		part.zRot = Float.isFinite(euler.z) ? euler.z : 0.0f;

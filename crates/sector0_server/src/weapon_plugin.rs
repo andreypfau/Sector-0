@@ -45,16 +45,18 @@ use sector0_medical::{
     apply_anatomical_damage,
 };
 use sector0_protocol::messages::{
-    ArmorImpactEventMsg, BODY_ACTION_CUSTOMIZE, BODY_ACTION_DRAW, BODY_ACTION_DRAW_FIRST,
-    BODY_ACTION_FIRE_MODE, BODY_ACTION_GOGGLES_TOGGLE, BODY_ACTION_HOLSTER, BODY_ACTION_INSPECT,
-    BODY_ACTION_ITEM_PLACE, BODY_ACTION_ITEM_RECOVER, BODY_ACTION_ITEM_THROW,
-    BODY_ACTION_MAG_CHECK, BODY_ACTION_MAG_PACK, BODY_ACTION_MELEE_BASH, BODY_ACTION_NONE,
-    BODY_ACTION_RELOAD_DRY, BODY_ACTION_RELOAD_TAC, BODY_ACTION_TAC_TOGGLE, BODY_FLAG_ADS,
+    ArmorImpactEventMsg, BODY_ACTION_CLIMB_2B, BODY_ACTION_CUSTOMIZE, BODY_ACTION_DRAW,
+    BODY_ACTION_DRAW_FIRST, BODY_ACTION_FIRE_MODE, BODY_ACTION_GOGGLES_TOGGLE, BODY_ACTION_HOLSTER,
+    BODY_ACTION_INSPECT, BODY_ACTION_ITEM_PLACE, BODY_ACTION_ITEM_RECOVER, BODY_ACTION_ITEM_THROW,
+    BODY_ACTION_MAG_CHECK, BODY_ACTION_MAG_PACK, BODY_ACTION_MANTLE_1B, BODY_ACTION_MELEE_BASH,
+    BODY_ACTION_MINE_BLOCK, BODY_ACTION_NONE, BODY_ACTION_PUNCH_AIR_L, BODY_ACTION_PUNCH_AIR_R,
+    BODY_ACTION_PUNCH_HIT, BODY_ACTION_RELOAD_DRY, BODY_ACTION_RELOAD_TAC, BODY_ACTION_TAC_TOGGLE, BODY_FLAG_ADS,
     BODY_FLAG_AIRBORNE, BODY_FLAG_CRAWLING, BODY_FLAG_CROUCHING, BODY_FLAG_LIMP_SHIFT,
     BODY_FLAG_MOVING, BODY_FLAG_PRONE, BODY_FLAG_ROLL_PRONE, BODY_FLAG_ROLLING,
     BODY_FLAG_SPRINTING, BODY_FLAG_TAC_SPRINTING, ClientMessage, MOVEMENT_EVENT_CLIMB_2B,
     MOVEMENT_EVENT_DRAW_START, MOVEMENT_EVENT_HOLSTER_START, MOVEMENT_EVENT_INSPECT,
     MOVEMENT_EVENT_JUMP, MOVEMENT_EVENT_MANTLE_1B, MOVEMENT_EVENT_MELEE_BASH,
+    MOVEMENT_EVENT_MINE_BLOCK, MOVEMENT_EVENT_PUNCH_AIR, MOVEMENT_EVENT_PUNCH_HIT,
     MOVEMENT_EVENT_ROLL, MOVEMENT_EVENT_VAULT_1B, MOVEMENT_FLAG_ADS_HELD,
     MOVEMENT_FLAG_HOLD_BREATH, MOVEMENT_FLAG_MOUNTED, MOVEMENT_FLAG_SPRINTING,
     MOVEMENT_FLAG_TAC_SPRINTING, MagPackActionMsg, MagPackSessionSyncMsg, NpcPosture,
@@ -3655,11 +3657,47 @@ fn handle_player_movement_event(
                         if runtime.reload.take().is_some() {
                             reload_canceled = true;
                         }
-                        runtime.start_body_action(pk_kind.body_action_kind(), pk_kind.duration_s());
+                        let gear_kg = f32::from(stance.stamina.total_weight_kg_q()) / 100.0;
+                        runtime.start_body_action(
+                            pk_kind.body_action_kind(),
+                            pk_kind.duration_with_gear_kg(gear_kg),
+                        );
                         should_broadcast = true;
                         should_sync_stamina = true;
                     }
                 }
+            }
+            MOVEMENT_EVENT_PUNCH_AIR
+                if held_weapon.is_none()
+                    && !stance.is_rolling()
+                    && !(BODY_ACTION_MANTLE_1B..=BODY_ACTION_CLIMB_2B)
+                        .contains(&runtime.active_action_kind) =>
+            {
+                let kind = if req.roll_dir_x_q < 0 {
+                    BODY_ACTION_PUNCH_AIR_L
+                } else {
+                    BODY_ACTION_PUNCH_AIR_R
+                };
+                runtime.start_body_action(kind, 0.34);
+                should_broadcast = true;
+            }
+            MOVEMENT_EVENT_PUNCH_HIT
+                if held_weapon.is_none()
+                    && !stance.is_rolling()
+                    && !(BODY_ACTION_MANTLE_1B..=BODY_ACTION_CLIMB_2B)
+                        .contains(&runtime.active_action_kind) =>
+            {
+                runtime.start_body_action(BODY_ACTION_PUNCH_HIT, 0.42);
+                should_broadcast = true;
+            }
+            MOVEMENT_EVENT_MINE_BLOCK
+                if held_weapon.is_none()
+                    && !stance.is_rolling()
+                    && !(BODY_ACTION_MANTLE_1B..=BODY_ACTION_CLIMB_2B)
+                        .contains(&runtime.active_action_kind) =>
+            {
+                runtime.start_body_action(BODY_ACTION_MINE_BLOCK, 0.36);
+                should_broadcast = true;
             }
             _ => {}
         }

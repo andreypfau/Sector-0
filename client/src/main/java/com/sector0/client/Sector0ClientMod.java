@@ -620,6 +620,8 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		WORLD_STATE.addClearListener(ColdBreathController.shared()::clear);
 		WORLD_STATE.addClearListener(SupersonicCrackSolver.shared()::clear);
 		WORLD_STATE.addClearListener(WeaponShaderBridge::reset);
+		WORLD_STATE.addClearListener(com.sector0.client.weapon.WeaponWorldRenderer::clearAllThirdPersonMuzzles);
+		WORLD_STATE.addClearListener(GEAR_CLIENT_STATE::clear);
 		WORLD_STATE.addClearListener(() -> {
 			MedicalShaderBridge.resetHitFlash();
 			barrelWispAccumS = 0.0f;
@@ -961,15 +963,42 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	) {
 		int localId = client.player != null ? client.player.getId() : Integer.MIN_VALUE;
 		WeaponClientState ws = WORLD_STATE.weaponState();
+		long vfxNowMs = System.currentTimeMillis();
 		for (WeaponShotBroadcast shot : WORLD_STATE.drainPendingWeaponShots()) {
-			double[] muzzle = shot.muzzleWorld();
+			double[] muzzle = shot.muzzleWorld().clone();
 			float[] vel = shot.velocity();
+			boolean isLocalShooter = localId != Integer.MIN_VALUE && shot.shooterEntityId() == localId;
+			if (isLocalShooter && ws.hasLastMuzzleTransform()) {
+				double[] liveLocal = ws.lastMuzzleWorldPos();
+				double dx = liveLocal[0] - muzzle[0];
+				double dy = liveLocal[1] - muzzle[1];
+				double dz = liveLocal[2] - muzzle[2];
+				if (dx * dx + dy * dy + dz * dz < 3.24) {
+					muzzle[0] = liveLocal[0];
+					muzzle[1] = liveLocal[1];
+					muzzle[2] = liveLocal[2];
+				}
+			} else if (!isLocalShooter) {
+				double[] live3p = new double[3];
+				if (com.sector0.client.weapon.WeaponWorldRenderer.copyLastThirdPersonMuzzle(shot.shooterEntityId(), live3p, null)) {
+					double dx = live3p[0] - muzzle[0];
+					double dy = live3p[1] - muzzle[1];
+					double dz = live3p[2] - muzzle[2];
+					if (dx * dx + dy * dy + dz * dz < 4.84) {
+						muzzle[0] = live3p[0];
+						muzzle[1] = live3p[1];
+						muzzle[2] = live3p[2];
+					}
+				}
+			}
 			boolean isM4 = shot.weaponKind() == 1 || (shot.ammoId() >= 5 && shot.ammoId() <= 7);
-			MUZZLE_BLAST_POOL.spawnSmallArmsMuzzleFlash(
-				muzzle[0], muzzle[1], muzzle[2],
-				vel[0], vel[1], vel[2],
-				shot.weaponKind(), shot.muzzleKind(), shot.suppressed()
-			);
+			if (!isLocalShooter || !ws.consumeLocalPredictedShotFlash(vfxNowMs)) {
+				MUZZLE_BLAST_POOL.spawnSmallArmsMuzzleFlash(
+					muzzle[0], muzzle[1], muzzle[2],
+					vel[0], vel[1], vel[2],
+					shot.weaponKind(), shot.muzzleKind(), shot.suppressed()
+				);
+			}
 			double ex;
 			double ey;
 			double ez;
@@ -1074,13 +1103,15 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			return;
 		}
 		int localId = client.player != null ? client.player.getId() : Integer.MIN_VALUE;
-		for (var p : client.level.players()) {
-			var sync = WORLD_STATE.playerGear(p.getId()).orElse(null);
-			float walkSpeed = p.walkAnimation.speed();
-			float walkPhase = p.walkAnimation.position();
-			boolean sprinting = p.isSprinting();
-			float totalKg = sync != null ? sync.totalGearKgQ() / 100.0f : 0.0f;
-			GEAR_CLIENT_STATE.tickEntity(p.getId(), sync, 0.05f, walkSpeed, walkPhase, sprinting, 0.0f, totalKg);
+		if (!GEAR_CLIENT_STATE.isRenderFrameDriven(System.nanoTime())) {
+			for (var p : client.level.players()) {
+				var sync = WORLD_STATE.playerGear(p.getId()).orElse(null);
+				float walkSpeed = p.walkAnimation.speed();
+				float walkPhase = p.walkAnimation.position();
+				boolean sprinting = p.isSprinting();
+				float totalKg = sync != null ? sync.totalGearKgQ() / 100.0f : 0.0f;
+				GEAR_CLIENT_STATE.tickEntity(p.getId(), sync, 0.05f, walkSpeed, walkPhase, sprinting, 0.0f, totalKg);
+			}
 		}
 
 		// Sync authoritative NVG flag, combined helmet + NVG OpenAL EFX audio muffling, and EOP hum loop

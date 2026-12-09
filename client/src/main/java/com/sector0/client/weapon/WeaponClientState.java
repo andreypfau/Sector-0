@@ -225,6 +225,8 @@ public final class WeaponClientState {
 
 	private int shotSeq;
 	private long lastShotSentMs;
+	private int pendingLocalPredictedFlashes;
+	private long lastLocalPredictedFlashMs;
 	private boolean semiTriggerLatched;
 	private boolean dryFireLatched;
 	private long lastObstructionSyncMs;
@@ -285,6 +287,13 @@ public final class WeaponClientState {
 	private float cachedAdrenaline01 = 0.0f;
 	private float cachedMorphine01 = 0.0f;
 	private int pendingJumpEffortTier = 0;
+
+	// Unified 1P=3P unarmed combat & block-mining action state (stepped smoothly at render FPS)
+	private int unarmedActionKind = Sector0Messages.BODY_ACTION_NONE;
+	private float unarmedActionElapsedS = 0.0f;
+	private float unarmedActionDurationS = 0.0f;
+	private boolean unarmedPunchLeftNext = false;
+	private long lastUnarmedMineSyncMs = 0L;
 
 	public WeaponProceduralPhysics physics() {
 		return physics;
@@ -379,6 +388,8 @@ public final class WeaponClientState {
 		triggerPull01 = 0.0f;
 		shotSeq = 0;
 		lastShotSentMs = 0L;
+		pendingLocalPredictedFlashes = 0;
+		lastLocalPredictedFlashMs = 0L;
 		semiTriggerLatched = false;
 		dryFireLatched = false;
 		lastObstructionSyncMs = 0L;
@@ -426,6 +437,11 @@ public final class WeaponClientState {
 		cachedAdrenaline01 = 0.0f;
 		cachedMorphine01 = 0.0f;
 		pendingJumpEffortTier = 0;
+		unarmedActionKind = Sector0Messages.BODY_ACTION_NONE;
+		unarmedActionElapsedS = 0.0f;
+		unarmedActionDurationS = 0.0f;
+		unarmedPunchLeftNext = false;
+		lastUnarmedMineSyncMs = 0L;
 	}
 
 	public synchronized void onWeaponStateSync(WeaponStateSync sync, long nowMs) {
@@ -648,6 +664,8 @@ public final class WeaponClientState {
 				this.boltLockedOpen = false;
 				this.adsActive = false;
 				this.adsProgress01 = 0.0f;
+				this.hasLastMuzzleTransform = false;
+				this.hasLastEjectPortPos = false;
 				clearActionAnimInternal();
 			}
 		} else if (!norm.isEmpty()) {
@@ -847,6 +865,14 @@ public final class WeaponClientState {
 	) {
 		float targetAds = (adsActive && !customizeMode && !sprintActive && canLocalAds()
 			&& !(localStance == PlayerStance.PRONE && localCrawling)) ? 1.0f : 0.0f;
+		if (unarmedActionKind != Sector0Messages.BODY_ACTION_NONE && unarmedActionDurationS > 1e-4f) {
+			unarmedActionElapsedS += dtS;
+			if (unarmedActionElapsedS >= unarmedActionDurationS) {
+				unarmedActionKind = Sector0Messages.BODY_ACTION_NONE;
+				unarmedActionElapsedS = 0.0f;
+				unarmedActionDurationS = 0.0f;
+			}
+		}
 		if (armExhausted && !staminaCreativeExempt && adsActive) {
 			adsActive = false;
 			holdBreathActive = false;
@@ -1590,6 +1616,95 @@ public final class WeaponClientState {
 
 	public synchronized boolean isSprintActive() {
 		return sprintActive;
+	}
+
+	/**
+	 * True only once sprint has fully ended AND both procedural {@code sprintBlend01} and the
+	 * {@link WeaponAnimationGraph} have finished raising the barrel forward out of low-ready sprint.
+	 */
+	public synchronized boolean isSprintToFireReady() {
+		return !sprintActive
+			&& !tacSprintActive
+			&& physics.sprintBlend01() <= 0.04f
+			&& !animGraph.isSprintTransitionBlockingFire();
+	}
+
+	public synchronized float totalGearKg() {
+		return totalGearKg;
+	}
+
+	/**
+	 * Starts a unified 1P=3P unarmed punch: {@code hitLiving == true} plays the heavy impact-recoil hit strike
+	 * with tactile camera jolt; {@code hitLiving == false} alternates crisp left/right air jabs.
+	 * Returns {@code true} if a left-hand air jab was selected.
+	 */
+	public synchronized boolean triggerUnarmedPunch(boolean hitLiving) {
+		if (hitLiving) {
+			unarmedActionKind = Sector0Messages.BODY_ACTION_PUNCH_HIT;
+			unarmedActionElapsedS = 0.0f;
+			unarmedActionDurationS = 0.42f;
+			flinchPitchDeg = Math.clamp(flinchPitchDeg - 1.1f, -6.0f, 6.0f);
+			flinchRollDeg = Math.clamp(flinchRollDeg + 1.5f, -6.0f, 6.0f);
+			return false;
+		}
+		boolean left = unarmedPunchLeftNext;
+		unarmedPunchLeftNext = !unarmedPunchLeftNext;
+		unarmedActionKind = left ? Sector0Messages.BODY_ACTION_PUNCH_AIR_L : Sector0Messages.BODY_ACTION_PUNCH_AIR_R;
+		unarmedActionElapsedS = 0.0f;
+		unarmedActionDurationS = 0.34f;
+		return left;
+	}
+
+	public synchronized void triggerUnarmedMineStrike() {
+		unarmedActionKind = Sector0Messages.BODY_ACTION_MINE_BLOCK;
+		unarmedActionElapsedS = 0.0f;
+		unarmedActionDurationS = 0.36f;
+		lastUnarmedMineSyncMs = System.currentTimeMillis();
+	}
+
+	/**
+	 * Sustains the rhythmic block-breaking loop while holding LMB on a block. Returns {@code true} when
+	 * a fresh cycle begins and should be broadcast to remote 3P peers.
+	 */
+	public synchronized boolean sustainUnarmedBlockMining(long nowMs) {
+		if (unarmedActionKind != Sector0Messages.BODY_ACTION_MINE_BLOCK || unarmedActionProgress01() >= 0.90f) {
+			unarmedActionKind = Sector0Messages.BODY_ACTION_MINE_BLOCK;
+			unarmedActionElapsedS = 0.0f;
+			unarmedActionDurationS = 0.36f;
+			if (nowMs - lastUnarmedMineSyncMs >= 260L) {
+				lastUnarmedMineSyncMs = nowMs;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	public synchronized int unarmedActionKind() {
+		return unarmedActionKind;
+	}
+
+	public synchronized float unarmedActionProgress01() {
+		if (unarmedActionKind == Sector0Messages.BODY_ACTION_NONE || unarmedActionDurationS <= 1e-4f) {
+			return 0.0f;
+		}
+		return Math.clamp(unarmedActionElapsedS / unarmedActionDurationS, 0.0f, 1.0f);
+	}
+
+	public synchronized void recordLocalPredictedShotFlash(long nowMs) {
+		pendingLocalPredictedFlashes = Math.min(8, pendingLocalPredictedFlashes + 1);
+		lastLocalPredictedFlashMs = nowMs;
+	}
+
+	public synchronized boolean consumeLocalPredictedShotFlash(long nowMs) {
+		if (pendingLocalPredictedFlashes <= 0) {
+			return false;
+		}
+		if (nowMs - lastLocalPredictedFlashMs > 450L) {
+			pendingLocalPredictedFlashes = 0;
+			return false;
+		}
+		pendingLocalPredictedFlashes--;
+		return true;
 	}
 
 	public synchronized void setSprintActive(boolean sprinting) {
