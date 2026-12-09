@@ -733,11 +733,12 @@ pub(crate) fn compute_impaired_max_horiz_step_m(
     };
     let base_step = if med_mult >= 0.999 && life_state == LifeState::Alive {
         if leg_exhausted {
-            // Exhausted healthy player can walk freely (4.32 m/s + tick jitter) without sprinting (5.61 m/s).
+            // Exhausted healthy player on ground can walk freely (4.32 m/s + jitter) without sprinting (5.61 m/s).
             5.15 * safe_enc * dt
         } else {
-            // Unimpaired encumbered player can sprint and sprint-jump without rubber-banding.
-            7.80 * safe_enc * tac_mult * dt
+            // MC 26.4 jumpFromGround adds +0.2 blocks/tick (+4.00 m/s) unscaled sprint-jump takeoff burst;
+            // grant full takeoff headroom so encumbered healthy players never rubber-band on sprint-jump.
+            (5.65 * safe_enc * tac_mult + 4.30) * dt
         }
     } else if strong_painkiller && life_state == LifeState::Alive && !leg_exhausted {
         BASE_PAINKILLER_SPRINT_MPS * safe_enc * tac_mult * dt
@@ -794,9 +795,10 @@ fn clamp_impaired_player_movement(mut players: ImpairedPlayerQuery<'_, '_>) {
         let enc_mult = stance.map_or(1.0, |s| f64::from(s.stamina.encumbrance().move_speed_mult));
         let rolling = stance.is_some_and(PlayerStanceServerState::is_rolling);
         let tac_sprinting = stance.is_some_and(PlayerStanceServerState::is_tac_sprinting);
-        let leg_exhausted =
-            stance.is_some_and(|s| !s.stamina.creative_exempt && s.stamina.leg_exhausted);
-        if med_mult >= 0.999 && enc_mult >= 0.999 && !leg_exhausted {
+        let on_ground = stance.is_none_or(|s| s.steady_ground_ticks >= 2);
+        let leg_exhausted_grounded = on_ground
+            && stance.is_some_and(|s| !s.stamina.creative_exempt && s.stamina.leg_exhausted);
+        if med_mult >= 0.999 && enc_mult >= 0.999 && !leg_exhausted_grounded {
             last_pos.0 = Some(transform.translation);
             continue;
         }
@@ -807,7 +809,7 @@ fn clamp_impaired_player_movement(mut players: ImpairedPlayerQuery<'_, '_>) {
             strong_painkiller,
             rolling,
             tac_sprinting,
-            leg_exhausted,
+            leg_exhausted_grounded,
             dt,
         );
         let dx = transform.translation.x - prev.x;
@@ -3053,9 +3055,23 @@ mod fall_threshold_tests {
             exhausted_no_tac >= 4.35 * dt && exhausted_no_tac <= 5.20 * dt,
             "leg exhaustion must permit normal walk without rubber-band while capping sprint"
         );
+        let heavy_encumbered_jump = compute_impaired_max_horiz_step_m(
+            1.0,
+            0.76,
+            LifeState::Alive,
+            false,
+            false,
+            false,
+            false,
+            dt,
+        );
         assert!(
-            healthy_encumbered_jump >= 7.0 * dt,
-            "healthy encumbered sprint-jump must not rubber-band"
+            healthy_encumbered_jump >= 9.5 * dt,
+            "26 kg encumbered sprint-jump takeoff (~9.27 m/s) must never rubber-band"
+        );
+        assert!(
+            heavy_encumbered_jump >= 8.5 * dt,
+            ">42 kg encumbered sprint-jump takeoff (~8.26 m/s) must never rubber-band"
         );
     }
 }

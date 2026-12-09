@@ -2200,7 +2200,7 @@ public final class WeaponClientState {
 		float metabRegen = metabMin < 0.35f ? (0.55f + 0.45f * (metabMin / 0.35f)) : 1.0f;
 		float regenMult = metabRegen * (cachedBleeding ? 0.72f : 1.0f) * (cachedAdrenaline01 > 0.01f ? 1.55f : 1.0f);
 
-		boolean effTac = tacSprintActive && canLocalTacSprint();
+		boolean effTac = isTacSprinting() && canLocalTacSprint();
 		boolean effSprint = (sprintActive || effTac) && !legExhausted;
 		if (effTac) {
 			legStamina = Math.clamp(legStamina - 16.0f * encDrain * dtS, 0.0f, 100.0f);

@@ -1212,6 +1212,7 @@ public final class Sector0Keybinds {
 			ws.setAdsActive(false);
 			ws.setHoldBreathActive(false);
 			ws.setSprintActive(false);
+			ws.setTacSprinting(false);
 			if (ws.isCustomizeMode()) {
 				ws.setCustomizeMode(false, -1);
 			}
@@ -2399,6 +2400,7 @@ public final class Sector0Keybinds {
 			ws.setAdsActive(false);
 			ws.setHoldBreathActive(false);
 			ws.setSprintActive(false);
+			ws.setTacSprinting(false);
 			if (ws.isCustomizeMode()) {
 				ws.setCustomizeMode(false, -1);
 			}
@@ -2565,6 +2567,8 @@ public final class Sector0Keybinds {
 		}
 
 		if (GRENADE_CONTROLLER.isBlockingVanillaControls()) {
+			ws.setSprintActive(false);
+			ws.setTacSprinting(false);
 			return false;
 		}
 
