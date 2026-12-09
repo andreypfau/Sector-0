@@ -2,6 +2,7 @@ package com.sector0.client.audio;
 
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.audio.AcousticTrackBuffer.EmissionSolution;
+import com.sector0.client.gear.GearClientState.GearFoleyEvent;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleSpec;
 import com.sector0.client.model.VehicleSpec.ChassisKind;
@@ -14,6 +15,7 @@ import com.sector0.client.model.VehicleSpec.ShellKind;
 import com.sector0.client.model.VehicleSpec.WeaponDef;
 import com.sector0.client.model.VehicleSpec.WeaponRole;
 import com.sector0.client.protocol.Sector0Flags;
+import com.sector0.client.protocol.Sector0Messages.ArmorImpactEvent;
 import com.sector0.client.protocol.Sector0Messages.BlastWaveEvent;
 import com.sector0.client.protocol.Sector0Messages.CrewVoiceKind;
 import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
@@ -261,6 +263,18 @@ public final class Sector0AudioEngine {
 	public static final SoundEvent MED_VOICE_PAIN_STOMACH_NAUSEA = soundEvent("med.voice.pain_stomach_nausea");
 	public static final SoundEvent PLAYER_VOICE_EXERTION_BREATH = soundEvent("player.voice.exertion_breath");
 	public static final SoundEvent PLAYER_VOICE_JUMP_EFFORT = soundEvent("player.voice.jump_effort");
+	public static final SoundEvent GEAR_VEST_VELCRO = soundEvent("gear.vest_velcro");
+	public static final SoundEvent GEAR_HELMET_BUCKLE = soundEvent("gear.helmet_buckle");
+	public static final SoundEvent GEAR_PLATE_SLIDE_CERAMIC = soundEvent("gear.plate_slide_ceramic");
+	public static final SoundEvent GEAR_PLATE_SLIDE_STEEL = soundEvent("gear.plate_slide_steel");
+	public static final SoundEvent GEAR_PLATE_SLIDE_UHMWPE = soundEvent("gear.plate_slide_uhmwpe");
+	public static final SoundEvent GEAR_BACKPACK_ZIP_OPEN = soundEvent("gear.backpack_zip_open");
+	public static final SoundEvent GEAR_BACKPACK_ZIP_CLOSE = soundEvent("gear.backpack_zip_close");
+	public static final SoundEvent GEAR_RATTLE_HEAVY = soundEvent("gear.rattle_heavy");
+	public static final SoundEvent GEAR_RICOCHET_HELMET = soundEvent("gear.ricochet_helmet");
+	public static final SoundEvent GEAR_NVG_HUM_LOOP = soundEvent("gear.nvg_hum_loop");
+
+	private long lastNvgHumStartMs;
 
 	private static volatile float externalGearLowPassGainHf = 1.0f;
 
@@ -301,7 +315,11 @@ public final class Sector0AudioEngine {
 		WEAPON_NVG_TOGGLE_ON, WEAPON_NVG_TOGGLE_OFF,
 		PLAYER_PRONE_DROP, PLAYER_CRAWL_DIRT, PLAYER_CRAWL_STONE, PLAYER_CRAWL_METAL, PLAYER_HELMET_BUMP,
 		PLAYER_ROLL_WHOOSH, PLAYER_LAND_HEAVY,
-		PLAYER_VOICE_EXERTION_BREATH, PLAYER_VOICE_JUMP_EFFORT
+		PLAYER_VOICE_EXERTION_BREATH, PLAYER_VOICE_JUMP_EFFORT,
+		GEAR_VEST_VELCRO, GEAR_HELMET_BUCKLE,
+		GEAR_PLATE_SLIDE_CERAMIC, GEAR_PLATE_SLIDE_STEEL, GEAR_PLATE_SLIDE_UHMWPE,
+		GEAR_BACKPACK_ZIP_OPEN, GEAR_BACKPACK_ZIP_CLOSE,
+		GEAR_RATTLE_HEAVY, GEAR_RICOCHET_HELMET, GEAR_NVG_HUM_LOOP
 	);
 
 	public static final float WALL_OCCLUSION_PER_BLOCK = 0.55f;
@@ -3296,6 +3314,99 @@ public final class Sector0AudioEngine {
 			return 0.0f;
 		}
 		return (float) Math.atan2(Math.sin(a), Math.cos(a));
+	}
+
+	/** Plays spatial 3D Block 5 tactical gear foley (Velcro, buckle, plate slide, backpack zip, heavy kit rattle). */
+	public void playGearFoley(Minecraft mc, GearFoleyEvent ev) {
+		if (mc == null || mc.level == null || ev == null) {
+			return;
+		}
+		SoundManager sm = mc.getSoundManager();
+		if (sm == null) {
+			return;
+		}
+		SoundEvent se = switch (ev.kind()) {
+			case VEST_VELCRO -> GEAR_VEST_VELCRO;
+			case HELMET_BUCKLE -> GEAR_HELMET_BUCKLE;
+			case PLATE_SLIDE_CERAMIC -> GEAR_PLATE_SLIDE_CERAMIC;
+			case PLATE_SLIDE_STEEL -> GEAR_PLATE_SLIDE_STEEL;
+			case PLATE_SLIDE_UHMWPE -> GEAR_PLATE_SLIDE_UHMWPE;
+			case BACKPACK_ZIP_OPEN -> GEAR_BACKPACK_ZIP_OPEN;
+			case BACKPACK_ZIP_CLOSE -> GEAR_BACKPACK_ZIP_CLOSE;
+			case RATTLE_HEAVY -> GEAR_RATTLE_HEAVY;
+		};
+		if (mc.player != null && ev.entityId() == mc.player.getId()) {
+			sm.play(SimpleSoundInstance.forUI(se, ev.pitch(), Math.clamp(ev.gain(), 0.05f, 1.0f)));
+			return;
+		}
+		var ent = mc.level.getEntity(ev.entityId());
+		if (ent != null) {
+			playPositional(sm, se, Math.clamp(ev.gain(), 0.05f, 1.0f), ev.pitch(),
+				ent.getX(), ent.getY() + 1.25, ent.getZ());
+		}
+	}
+
+	/** Plays material-specific 3D armor impact / helmet ricochet sound from {@code 0x3E ArmorImpactEvent}. */
+	public void playArmorImpact(Minecraft mc, ArmorImpactEvent ev) {
+		if (mc == null || ev == null) {
+			return;
+		}
+		SoundManager sm = mc.getSoundManager();
+		if (sm == null) {
+			return;
+		}
+		double[] p = ev.pos();
+		boolean ricochet = ev.outcome() == 2;
+		SoundEvent se;
+		float vol;
+		float pitch;
+		if (ricochet) {
+			se = GEAR_RICOCHET_HELMET;
+			vol = 0.92f;
+			pitch = 0.95f + nextJitter01() * 0.14f;
+		} else if (ev.material() == 3) { // Steel plate
+			se = WEAPON_IMPACT_METAL;
+			vol = 0.78f;
+			pitch = 0.92f + nextJitter01() * 0.12f;
+		} else if (ev.material() == 2) { // Ceramic plate
+			se = WEAPON_IMPACT_STONE;
+			vol = 0.72f;
+			pitch = 1.08f + nextJitter01() * 0.12f;
+		} else { // Aramid / UHMWPE
+			se = WEAPON_IMPACT_DIRT;
+			vol = 0.56f;
+			pitch = 0.88f + nextJitter01() * 0.10f;
+		}
+		playPositional(sm, se, vol, pitch, p[0], p[1], p[2]);
+	}
+
+	public void playLocalNvgToggle(Minecraft mc, boolean on) {
+		if (mc == null) {
+			return;
+		}
+		SoundManager sm = mc.getSoundManager();
+		if (sm != null) {
+			sm.play(SimpleSoundInstance.forUI(on ? WEAPON_NVG_TOGGLE_ON : WEAPON_NVG_TOGGLE_OFF, 1.0f, 0.85f));
+		}
+		if (!on) {
+			lastNvgHumStartMs = 0L;
+		}
+	}
+
+	/** Sustains a subtle Gen3 EOP power-supply hum while infantry NVG is active. */
+	public void tickNvgHumLoop(Minecraft mc, boolean nvgActive) {
+		if (!nvgActive || mc == null) {
+			lastNvgHumStartMs = 0L;
+			return;
+		}
+		long now = System.currentTimeMillis();
+		if (lastNvgHumStartMs == 0L || (now - lastNvgHumStartMs) >= 3550L) {
+			SoundManager sm = mc.getSoundManager();
+			if (sm != null) {
+				sm.play(SimpleSoundInstance.forUI(GEAR_NVG_HUM_LOOP, 1.0f, 0.12f));
+				lastNvgHumStartMs = now;
+			}
+		}
 	}
 
 	private static float finiteOrZero(float v) {

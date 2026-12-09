@@ -436,10 +436,11 @@ public final class UavSignalShaderBridge {
 		Identifier concId = (!strategicActive && !uavCamActive && concussionActive)
 			? Sector0ShaderBridge.resolveConcussionFallbackPostEffect(minecraft, flirActive, nvgActive, strategicActive)
 			: null;
+		boolean flatNvgPost = !strategicActive && seated && seatNvgActive && !seatFlirActive;
 		return buildPostEffectList(
 			minecraft,
 			flirActive,
-			nvgActive,
+			flatNvgPost,
 			cinemaId,
 			concId,
 			uavCamActive,

@@ -5,6 +5,7 @@ import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.mojang.math.Axis;
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.audio.MedicalAudioController;
+import com.sector0.client.gear.GearWorldRenderer;
 import com.sector0.client.medical.MedicalAssetRegistry;
 import com.sector0.client.medical.MedicalAssetRegistry.MedicalModelAssets;
 import com.sector0.client.medical.MedicalClientState;
@@ -395,7 +396,18 @@ public final class EquipmentWorldRenderer {
 	}
 
 	public static boolean isPlayerZoneArmored(int entityId, BodyZone zone, int surfaceSide) {
-		return false;
+		var sync = Sector0ClientMod.worldState().playerGear(entityId).orElse(null);
+		if (sync == null || zone == null) {
+			return false;
+		}
+		return switch (zone) {
+			case HEAD -> !sync.helmetId().isEmpty() && sync.helmetDurQ() > 0 && surfaceSide != 0;
+			case THORAX -> (!sync.vestId().isEmpty() && sync.vestDurQ() > 0)
+				|| (surfaceSide == 0 && !sync.frontPlateId().isEmpty() && sync.frontPlateDurQ() > 0)
+				|| (surfaceSide == 1 && !sync.backPlateId().isEmpty() && sync.backPlateDurQ() > 0);
+			case STOMACH -> EquipmentAssetRegistry.ID_VEST_6B45.equals(sync.vestId()) && sync.vestDurQ() > 0;
+			default -> false;
+		};
 	}
 
 	/**
@@ -1126,6 +1138,10 @@ public final class EquipmentWorldRenderer {
 		}
 		ItemStack mainStack = fph.mainHandItem == null ? ItemStack.EMPTY : fph.mainHandItem;
 		ItemStack offStack = fph.offHandItem == null ? ItemStack.EMPTY : fph.offHandItem;
+		if (GearWorldRenderer.shouldHandleFirstPersonGear(mainStack, offStack)) {
+			GearWorldRenderer.submitFirstPersonGear(partialTicks, poseStack, collector, playerState, fph);
+			return;
+		}
 		if (WeaponWorldRenderer.shouldHandleFirstPerson(mainStack, offStack)) {
 			WeaponWorldRenderer.submitFirstPersonWeapon(partialTicks, poseStack, collector, playerState, fph);
 			return;

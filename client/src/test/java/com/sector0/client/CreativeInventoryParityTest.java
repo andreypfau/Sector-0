@@ -56,13 +56,16 @@ class CreativeInventoryParityTest {
 			assertHasNonBlank(ruRu, tabKey, "ru_ru.json");
 		}
 
-		// 1) Equipment, radio/EW, UAVs, launchers, warheads, grenades (21 items)
+		// 1) Equipment, radio/EW, UAVs, launchers, warheads, grenades & Block 5 tactical gear (31 items)
 		Set<String> equipCreative = new LinkedHashSet<>(EquipmentAssetRegistry.CREATIVE_EQUIPMENT_ITEM_IDS);
 		assertEquals(EquipmentAssetRegistry.allSector0EquipmentIds(), equipCreative,
-			"Creative equipment tab must cover every Sector-0 equipment/UAV/grenade item");
-		assertEquals(21, equipCreative.size());
+			"Creative equipment tab must cover every Sector-0 equipment/UAV/grenade/gear item");
+		assertEquals(31, equipCreative.size());
 		assertTrue(equipCreative.contains(EquipmentAssetRegistry.ID_SHAHED_136), "Missing shahed_136 in creative equipment tab");
 		assertTrue(equipCreative.contains(EquipmentAssetRegistry.ID_LANCET_3), "Missing lancet_3 in creative equipment tab");
+		for (String gearId : EquipmentAssetRegistry.GEAR_ITEM_IDS) {
+			assertTrue(equipCreative.contains(gearId), "Missing Block 5 gear item in creative equipment tab: " + gearId);
+		}
 		for (String id : equipCreative) {
 			verifyItemAssetsAndTranslations(id, "item.sector0." + id, enUs, ruRu);
 			ItemStack stack = EquipmentAssetRegistry.createEquipmentItemStack(id);
@@ -79,6 +82,9 @@ class CreativeInventoryParityTest {
 				Equippable eq = stack.get(DataComponents.EQUIPPABLE);
 				assertNotNull(eq, "fpv_goggles must carry head EQUIPPABLE component");
 				assertEquals(EquipmentSlot.HEAD, eq.slot());
+			} else if (EquipmentAssetRegistry.isGearItemId(id)) {
+				assertNull(stack.get(DataComponents.EQUIPPABLE),
+					"Block 5 gear must NOT have vanilla EQUIPPABLE component (must use timed 0x37 action): " + id);
 			}
 		}
 

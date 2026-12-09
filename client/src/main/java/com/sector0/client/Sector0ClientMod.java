@@ -1,6 +1,9 @@
 package com.sector0.client;
 
 import com.sector0.client.audio.Sector0AudioEngine;
+import com.sector0.client.gear.BackpackScreen;
+import com.sector0.client.gear.GearAssetRegistry;
+import com.sector0.client.gear.GearClientState;
 import com.sector0.client.hud.Sector0HudRenderer;
 import com.sector0.client.hud.VehicleXRayPipRenderer;
 import com.sector0.client.input.CameraShakeController;
@@ -19,7 +22,10 @@ import com.sector0.client.medical.ui.MedicalInspectionPipRenderer;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleSpec.CabRadioStyle;
 import com.sector0.client.net.Sector0Network;
+import com.sector0.client.protocol.Sector0Messages;
+import com.sector0.client.protocol.Sector0Messages.ArmorImpactEvent;
 import com.sector0.client.protocol.Sector0Messages.BlastWaveEvent;
+import com.sector0.client.protocol.Sector0Messages.WeaponObstructionSync;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.MedicalDetailedState;
@@ -161,6 +167,10 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	private static final MedicalPoseAnimator.FirstPersonUseAnimController MEDICAL_USE_ANIM_CONTROLLER =
 		new MedicalPoseAnimator.FirstPersonUseAnimController();
 	private static final WeaponAssetRegistry WEAPON_ASSET_REGISTRY = new WeaponAssetRegistry();
+	private static final GearAssetRegistry GEAR_ASSET_REGISTRY = new GearAssetRegistry();
+	private static final GearClientState GEAR_CLIENT_STATE = new GearClientState();
+	private static boolean lastSyncedLocalNvgActive;
+	private static boolean lastSyncedBackpackOpen;
 
 	@FunctionalInterface
 	public interface VehicleRadioScreenOpener {
@@ -206,6 +216,14 @@ public final class Sector0ClientMod implements ClientModInitializer {
 
 	public static ClientWorldState worldState() {
 		return WORLD_STATE;
+	}
+
+	public static GearAssetRegistry gearAssetRegistry() {
+		return GEAR_ASSET_REGISTRY;
+	}
+
+	public static GearClientState gearClientState() {
+		return GEAR_CLIENT_STATE;
 	}
 
 	public static VehicleAssetRegistry assetRegistry() {
@@ -619,6 +637,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 				EquipmentWorldRenderer.tickEffects(0.05f, solidQuery);
 				MEDICAL_CLIENT_STATE.syncFromWorld(WORLD_STATE, System.currentTimeMillis());
 				tickLocalWeaponTimers(client);
+				tickBlock5GearRuntime(client);
 				java.util.List<ActiveWeaponBullet> terminalBullets = WORLD_STATE.drainPendingTerminalWeaponBullets();
 				processWeaponVfxEvents(client, solidQuery, terminalBullets);
 				WeaponShaderBridge.tick(0.05f);
@@ -668,6 +687,12 @@ public final class Sector0ClientMod implements ClientModInitializer {
 				AUDIO_ENGINE.tick(client);
 				AUDIO_ENGINE.tickEwJammers(client, RADIO_CLIENT_STATE);
 				tickRadioAudioPipeline(client);
+			} else if (client.level == null) {
+				GEAR_CLIENT_STATE.clear();
+				Sector0AudioEngine.setGearLowPassGainHf(1.0f);
+				AUDIO_ENGINE.tickNvgHumLoop(client, false);
+				lastSyncedLocalNvgActive = false;
+				lastSyncedBackpackOpen = false;
 			}
 		});
 		// Pump OpenAL radio buffers & seated 3D spatial panning at render-frame rate on the render thread
@@ -1034,6 +1059,72 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		}
 		for (WeaponBulletBounce bounce : WORLD_STATE.drainPendingWeaponBounces()) {
 			MUZZLE_BLAST_POOL.onWeaponBulletBounce(bounce);
+		}
+	}
+
+	private static void tickBlock5GearRuntime(Minecraft client) {
+		if (client == null || client.level == null) {
+			return;
+		}
+		int localId = client.player != null ? client.player.getId() : Integer.MIN_VALUE;
+		for (var p : client.level.players()) {
+			var sync = WORLD_STATE.playerGear(p.getId()).orElse(null);
+			float walkSpeed = p.walkAnimation.speed();
+			float walkPhase = p.walkAnimation.position();
+			boolean sprinting = p.isSprinting();
+			float totalKg = sync != null ? sync.totalGearKgQ() / 100.0f : 0.0f;
+			GEAR_CLIENT_STATE.tickEntity(p.getId(), sync, 0.05f, walkSpeed, walkPhase, sprinting, 0.0f, totalKg);
+		}
+
+		// Sync authoritative NVG flag, combined helmet + NVG OpenAL EFX audio muffling, and EOP hum loop
+		var localGear = WORLD_STATE.localPlayerGear().orElse(null);
+		boolean onFoot = WORLD_STATE.localSeat().isEmpty() && !UavCameraState.shared().isActive();
+		boolean serverNvg = localGear != null && (localGear.gearFlags() & Sector0Messages.GEAR_FLAG_NVG_ACTIVE) != 0;
+		boolean effNvg = onFoot && serverNvg;
+		WeaponClientState ws = WORLD_STATE.weaponState();
+		if (effNvg != lastSyncedLocalNvgActive) {
+			lastSyncedLocalNvgActive = effNvg;
+			ws.setInfantryNvgActive(effNvg);
+			ws.showToast(effNvg ? "ПНВ: ВКЛ" : "ПНВ: ВЫКЛ", 0xFF54F278, System.currentTimeMillis());
+			AUDIO_ENGINE.playLocalNvgToggle(client, effNvg);
+			Sector0Network.send(new WeaponObstructionSync(
+				Math.clamp(Math.round(ws.obstruction01() * 255.0f), 0, 255),
+				Math.clamp(Math.round(ws.adsProgress01() * 255.0f), 0, 255),
+				ws.buildTacticalFlags()
+			));
+		}
+		String wornHelmet = localGear != null ? localGear.helmetId() : "";
+		Sector0AudioEngine.setGearLowPassGainHf(
+			GearAssetRegistry.computeGearAudioMuffleGainHf(wornHelmet, effNvg)
+		);
+		AUDIO_ENGINE.tickNvgHumLoop(client, effNvg);
+
+		// Auto-open diegetic BackpackScreen once the 0.50 s pull-off-back animation completes
+		var bpSync = WORLD_STATE.localBackpackContents().orElse(null);
+		boolean bpOpenNow = bpSync != null && bpSync.open();
+		if (bpOpenNow && !lastSyncedBackpackOpen) {
+			if (client.gui != null && client.gui.screen() == null) {
+				client.gui.setScreen(new BackpackScreen());
+			}
+		} else if (!bpOpenNow && lastSyncedBackpackOpen) {
+			if (client.gui != null && client.gui.screen() instanceof BackpackScreen) {
+				client.gui.setScreen(null);
+			}
+		}
+		lastSyncedBackpackOpen = bpOpenNow;
+
+		// Drain spatial gear foley cues (Velcro, buckle, plate slide, zipper, heavy stride rattle)
+		for (var foley : GEAR_CLIENT_STATE.drainPendingFoley()) {
+			AUDIO_ENGINE.playGearFoley(client, foley);
+		}
+
+		// Drain 0x3E ArmorImpactEvent: material-specific sparks/ceramic dust, ricochet clang & mild helmet ringing
+		for (ArmorImpactEvent ev : WORLD_STATE.drainPendingArmorImpacts()) {
+			MUZZLE_BLAST_POOL.onArmorImpact(ev);
+			AUDIO_ENGINE.playArmorImpact(client, ev);
+			if (ev.outcome() == 2 && ev.bodyZone() == 0 && ev.targetEntityId() == localId) {
+				ConcussionController.shared().addAcousticMild(0.45f);
+			}
 		}
 	}
 

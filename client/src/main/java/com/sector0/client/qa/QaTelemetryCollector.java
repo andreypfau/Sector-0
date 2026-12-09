@@ -620,6 +620,22 @@ public final class QaTelemetryCollector {
 		hudObj.add("overlaps", overlapsArr);
 		root.add("hud", hudObj);
 
+		JsonObject gearObj = new JsonObject();
+		var ws = Sector0ClientMod.worldState();
+		var localGear = ws.localPlayerGear().orElse(null);
+		gearObj.addProperty("helmetId", localGear != null ? localGear.helmetId() : "");
+		gearObj.addProperty("vestId", localGear != null ? localGear.vestId() : "");
+		gearObj.addProperty("frontPlateId", localGear != null ? localGear.frontPlateId() : "");
+		gearObj.addProperty("backPlateId", localGear != null ? localGear.backPlateId() : "");
+		gearObj.addProperty("backpackId", localGear != null ? localGear.backpackId() : "");
+		gearObj.addProperty("gearFlags", localGear != null ? localGear.gearFlags() : 0);
+		gearObj.addProperty("activeActionKind", localGear != null ? localGear.activeActionKind() : 255);
+		gearObj.addProperty("activeActionProgressQ", localGear != null ? localGear.activeActionProgressQ() : 0);
+		gearObj.addProperty("totalGearKg", localGear != null ? localGear.totalGearKgQ() / 100.0f : 0.0f);
+		gearObj.addProperty("infantryNvgActive", ws.weaponState().isInfantryNvgActive());
+		gearObj.addProperty("worldLowPassGainHf", com.sector0.client.audio.Sector0AudioEngine.computeWorldLowPassGainHf());
+		root.add("gear", gearObj);
+
 		JsonArray chatArr = new JsonArray();
 		for (ChatEntry entry : recentChat()) {
 			JsonObject co = new JsonObject();

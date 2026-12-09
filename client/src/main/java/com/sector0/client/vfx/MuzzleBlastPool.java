@@ -1,5 +1,6 @@
 package com.sector0.client.vfx;
 
+import com.sector0.client.protocol.Sector0Messages.ArmorImpactEvent;
 import com.sector0.client.protocol.Sector0Messages.ImpactKind;
 import com.sector0.client.protocol.Sector0Messages.ProjectileImpact;
 import com.sector0.client.protocol.Sector0Messages.ProjectileSpawn;
@@ -1291,6 +1292,32 @@ public final class MuzzleBlastPool {
 			} else {
 				spawnMaterialDust(ex[0], ex[1], ex[2], exNx, exNy, exNz, 0x969A9E, 0xB2B6BA, 0.14f, 0.48f, 0.55f, 3);
 			}
+		}
+	}
+
+	/**
+	 * Spawns material-specific armor impact particles (ceramic spall dust vs steel/helmet ricochet spark fan
+	 * vs aramid/UHMWPE fabric puff) from {@code 0x3E ArmorImpactEvent}.
+	 */
+	public void onArmorImpact(ArmorImpactEvent ev) {
+		if (ev == null) {
+			return;
+		}
+		double[] p = ev.pos();
+		float[] n = ev.normal();
+		if (ev.outcome() == 2) {
+			// Grazing ricochet off helmet dome or steel plate: bright directional spark fan!
+			spawnSmallArmsSparkFan(p[0], p[1], p[2], n[0], n[1], n[2], 16, 8.8f);
+		} else if (ev.material() == 3) {
+			// Steel BR5 plate stop/pen: crisp hot sparks
+			spawnSmallArmsSparkFan(p[0], p[1], p[2], n[0], n[1], n[2], 11, 6.8f);
+		} else if (ev.material() == 2) {
+			// Ceramic BR4 plate shatter: pale ceramic dust & tiny shards
+			spawnMaterialDust(p[0], p[1], p[2], n[0], n[1], n[2], 0xD2D6DC, 0xEAECEF, 0.14f, 0.45f, 0.62f, 5);
+			spawnSmallArmsSparkFan(p[0], p[1], p[2], n[0], n[1], n[2], 4, 4.5f);
+		} else {
+			// Aramid / UHMWPE fiber puff
+			spawnMaterialDust(p[0], p[1], p[2], n[0], n[1], n[2], 0x8A9086, 0xB4B8AE, 0.12f, 0.36f, 0.50f, 3);
 		}
 	}
 

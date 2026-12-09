@@ -82,7 +82,9 @@ vec2 evalHeatPlume(vec4 plume, vec2 tc, float aspect, float sceneViewZ, float ti
 
 void main() {
     float glare = clamp(Glare0.x, 0.0, 1.0);
-    float nvgActive = clamp(Glare0.w, 0.0, 1.0);
+    float rawNvg = Glare0.w;
+    float nvgActive = clamp(rawNvg, 0.0, 1.0);
+    bool infantryNvgOcular = rawNvg > 1.5;
     float suppression = clamp(Glare1.x, 0.0, 1.0);
     float heatShimmer = clamp(Glare1.y, 0.0, 1.0);
     float scopeDof = clamp(Glare1.z, 0.0, 0.45);
@@ -94,7 +96,7 @@ void main() {
         max(HeatPlume4.w, HeatPlume5.w)
     );
 
-    if (glare <= 0.002 && suppression <= 0.002 && heatShimmer <= 0.002 && scopeDof <= 0.002
+    if (glare <= 0.002 && !infantryNvgOcular && suppression <= 0.002 && heatShimmer <= 0.002 && scopeDof <= 0.002
         && scopeChrom <= 0.0004 && spotIntensity <= 0.002 && maxPlume <= 0.005) {
         fragColor = texture(InSampler, texCoord);
         return;
@@ -276,6 +278,65 @@ void main() {
         float veil = clamp(glare * radialMask * 0.92 + glare * glare * 0.38, 0.0, 0.98);
         vec3 washed = mix(col, glareTint, veil);
         col = clamp(washed + glareTint * (core * glare * 0.58), 0.0, 1.0);
+    }
+
+    // 6) Block 5 Infantry Binocular P43 Green-Phosphor Ocular Tube NVG (runs unconditionally even at ShaderTier.OFF
+    //    and preserves crisp Block 1 3D ocular scopes in the unobstructed central binocular overlap!).
+    if (infantryNvgOcular) {
+        vec2 p = (texCoord - vec2(0.5)) * vec2(aspect, 1.0);
+        float tubeSep = min(0.275, aspect * 0.165);
+        float tubeR = 0.485;
+        float dL = length(p - vec2(-tubeSep, 0.0));
+        float dR = length(p - vec2(tubeSep, 0.0));
+        float dMin = min(dL, dR);
+
+        // Subtle optical tube vignette & crisp dark binocular goggle housing boundary
+        float tubeEdge = 1.0 - smoothstep(tubeR - 0.022, tubeR + 0.008, dMin);
+        float rimGlow = exp(-pow((dMin - (tubeR - 0.010)) / 0.016, 2.0)) * 0.10;
+        float opticalFalloff = 1.0 - smoothstep(tubeR * 0.62, tubeR * 0.99, dMin) * 0.42;
+
+        // Guarantee full brightness inside an active Block 1 3D ocular scope lens
+        if (ScopeParams.z > 0.04) {
+            vec2 lensCenter = clamp(ScopeParams.xy, vec2(0.05), vec2(0.95));
+            float lensR = clamp(ScopeParams.z, 0.05, 0.45);
+            float rScope = length((texCoord - lensCenter) * vec2(aspect, 1.0));
+            if (rScope <= lensR * 1.03) {
+                tubeEdge = 1.0;
+                opticalFalloff = max(opticalFalloff, 0.94);
+            }
+        }
+
+        // Gen3 P43 light amplification + soft highlight phosphor bloom (4-tap cross)
+        vec2 px = vec2(2.2 / max(OutSize.x, 1.0), 2.2 / max(OutSize.y, 1.0));
+        vec3 bloomTap = (
+            texture(InSampler, clamp(uv + vec2(px.x, 0.0), 0.002, 0.998)).rgb +
+            texture(InSampler, clamp(uv - vec2(px.x, 0.0), 0.002, 0.998)).rgb +
+            texture(InSampler, clamp(uv + vec2(0.0, px.y), 0.002, 0.998)).rgb +
+            texture(InSampler, clamp(uv - vec2(0.0, px.y), 0.002, 0.998)).rgb
+        ) * 0.25;
+        float luma = dot(col, vec3(0.26, 0.64, 0.10));
+        float bloomLuma = max(dot(bloomTap, vec3(0.26, 0.64, 0.10)) - 0.42, 0.0);
+        float amp = pow(clamp(luma * 2.35 + bloomLuma * 0.55 + 0.036, 0.0, 1.0), 0.70);
+
+        // Dynamic high-ISO photon scintillation grain (stronger in dark shadows, crisp at 60+ fps)
+        vec2 gCell = floor(texCoord * OutSize * 0.65);
+        float gPhase = floor(timeSec * 30.0);
+        float h = fract(sin(dot(gCell + vec2(gPhase * 17.3, gPhase * 31.7), vec2(12.9898, 78.233))) * 43758.5453);
+        float grainAmp = mix(0.072, 0.024, clamp(amp, 0.0, 1.0));
+        float scin = (h - 0.5) * grainAmp;
+        float scanline = 1.0 - 0.030 * (0.5 + 0.5 * sin(texCoord.y * OutSize.y * 1.55));
+        float val = clamp((amp + scin) * scanline * opticalFalloff, 0.0, 1.0);
+
+        // Authentic P43 green phosphor color ramp with hot bright-source white-green saturation
+        vec3 p43Low = vec3(0.015, 0.11, 0.032);
+        vec3 p43Mid = vec3(0.11, 0.95, 0.26);
+        vec3 p43Hot = vec3(0.76, 1.00, 0.80);
+        vec3 phosphor = mix(p43Low, p43Mid, clamp(val * 1.12, 0.0, 1.0));
+        phosphor = mix(phosphor, p43Hot, smoothstep(0.74, 1.0, val));
+        phosphor += vec3(0.08, 0.34, 0.12) * rimGlow;
+
+        vec3 housing = vec3(0.008, 0.013, 0.010);
+        col = mix(housing, phosphor, tubeEdge);
     }
 
     fragColor = vec4(clamp(col, 0.0, 1.0), baseSample.a);

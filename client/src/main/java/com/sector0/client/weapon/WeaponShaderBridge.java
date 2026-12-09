@@ -139,6 +139,7 @@ public final class WeaponShaderBridge {
 
 		public boolean isActive() {
 			return glareIntensity > ACTIVE_EPS
+				|| nvgActive > 1.5f
 				|| suppression01 > ACTIVE_EPS
 				|| heatShimmer01 > ACTIVE_EPS
 				|| scopeVignette01 > ACTIVE_EPS
@@ -165,6 +166,7 @@ public final class WeaponShaderBridge {
 	private static float scopeRadius = 0.0f;
 	private static float scopeChromatic;
 	private static boolean nvgActiveFlag;
+	private static boolean infantryNvgBinocularFlag;
 
 	// Primary spot light (camera view space) for NVG IR flood / flashlight depth illumination
 	private static float spotViewX;
@@ -215,6 +217,14 @@ public final class WeaponShaderBridge {
 
 	public static boolean isNvgActive() {
 		return nvgActiveFlag;
+	}
+
+	public static void setInfantryNvgBinocular(boolean active) {
+		infantryNvgBinocularFlag = active;
+	}
+
+	public static boolean isInfantryNvgBinocular() {
+		return infantryNvgBinocularFlag;
 	}
 
 	public static void tick(float dtS) {
@@ -465,7 +475,7 @@ public final class WeaponShaderBridge {
 			Math.clamp(smoothedGlare01, 0.0f, 1.0f),
 			glareScreenU,
 			glareScreenV,
-			nvgActiveFlag ? 1.0f : 0.0f,
+			infantryNvgBinocularFlag ? 2.0f : (nvgActiveFlag ? 1.0f : 0.0f),
 			Math.clamp(suppression01, 0.0f, MAX_SUPPRESSION),
 			Math.clamp(heatShimmer01, 0.0f, 1.0f),
 			Math.clamp(scopeVignette01, 0.0f, 1.0f),
@@ -600,6 +610,7 @@ public final class WeaponShaderBridge {
 		scopeRadius = 0.0f;
 		scopeChromatic = 0.0f;
 		nvgActiveFlag = false;
+		infantryNvgBinocularFlag = false;
 		clearPrimarySpotLight();
 		clearHeatPlumes();
 		currentUniforms = WeaponFxUniforms.INACTIVE;

@@ -3,6 +3,9 @@ package com.sector0.client.input;
 import com.mojang.blaze3d.platform.InputConstants;
 import com.sector0.client.Sector0ClientMod;
 import com.sector0.client.audio.Sector0AudioEngine;
+import com.sector0.client.gear.BackpackScreen;
+import com.sector0.client.gear.GearAssetRegistry;
+import com.sector0.client.gear.PlateCarrierScreen;
 import com.sector0.client.hud.Sector0ShadersScreen;
 import com.sector0.client.input.VehicleInputController.InputSnapshot;
 import com.sector0.client.map.ArtilleryMapScreen;
@@ -27,6 +30,7 @@ import com.sector0.client.protocol.Sector0Messages.ClientMessage;
 import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
 import com.sector0.client.protocol.Sector0Messages.EwJammerMountAction;
 import com.sector0.client.protocol.Sector0Messages.FpvControlInput;
+import com.sector0.client.protocol.Sector0Messages.GearActionRequest;
 import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.PlayerCombatFlinch;
 import com.sector0.client.protocol.Sector0Messages.PlayerMovementEvent;
@@ -176,6 +180,8 @@ public final class Sector0Keybinds {
 	private static KeyMapping weaponRoll;
 	private static KeyMapping weaponInspect;
 	private static KeyMapping weaponMeleeBash;
+	private static KeyMapping gearPlateMenu;
+	private static KeyMapping gearBackpackOpen;
 
 	public static final int DEFAULT_KEY_PRONE = InputConstants.KEY_Z;
 	public static final int DEFAULT_KEY_RELOAD = InputConstants.KEY_R;
@@ -188,6 +194,8 @@ public final class Sector0Keybinds {
 	public static final int DEFAULT_KEY_ROLL = InputConstants.KEY_CAPSLOCK;
 	public static final int DEFAULT_KEY_INSPECT = InputConstants.KEY_Y;
 	public static final int DEFAULT_KEY_MELEE_BASH = InputConstants.KEY_V;
+	public static final int DEFAULT_KEY_PLATE_SWAP = InputConstants.KEY_G;
+	public static final int DEFAULT_KEY_BACKPACK_OPEN = InputConstants.KEY_H;
 	public static final int DEFAULT_KEY_RADIO_PTT = InputConstants.KEY_LALT;
 	public static final int DEFAULT_KEY_MEDICAL_INSPECT = InputConstants.KEY_GRAVE;
 	public static final int DEFAULT_KEY_VANILLA_CHAT = InputConstants.KEY_T;
@@ -1054,6 +1062,12 @@ public final class Sector0Keybinds {
 			);
 			weaponMeleeBash = KeyMappingHelper.registerKeyMapping(
 				new KeyMapping("key.sector0.melee_bash", DEFAULT_KEY_MELEE_BASH, weaponCategory)
+			);
+			gearPlateMenu = KeyMappingHelper.registerKeyMapping(
+				new KeyMapping("key.sector0.plate_swap", DEFAULT_KEY_PLATE_SWAP, weaponCategory)
+			);
+			gearBackpackOpen = KeyMappingHelper.registerKeyMapping(
+				new KeyMapping("key.sector0.backpack_open", DEFAULT_KEY_BACKPACK_OPEN, weaponCategory)
 			);
 			registered = true;
 		}
@@ -2376,6 +2390,12 @@ public final class Sector0Keybinds {
 		if (weaponMeleeBash != null) {
 			while (weaponMeleeBash.consumeClick()) {}
 		}
+		if (gearPlateMenu != null) {
+			while (gearPlateMenu.consumeClick()) {}
+		}
+		if (gearBackpackOpen != null) {
+			while (gearBackpackOpen.consumeClick()) {}
+		}
 	}
 
 	private static boolean handleOnFootWeaponAndStanceInput(
@@ -2469,15 +2489,63 @@ public final class Sector0Keybinds {
 			));
 		}
 
-		// Infantry NVG toggle (K on foot, or QA sensorToggle pulse)
+		// Block 5 Tactical Gear: Plate/Armor Menu (G), Open/Close Backpack (H), & Right-Click Timed Equip/Swap
+		boolean noScreenOpen = client.gui == null || client.gui.screen() == null;
+		if (noScreenOpen && ((gearPlateMenu != null && gearPlateMenu.consumeClick()) || qa.smoke())) {
+			client.gui.setScreen(new PlateCarrierScreen());
+			return true;
+		}
+		if (noScreenOpen && ((gearBackpackOpen != null && gearBackpackOpen.consumeClick()) || qa.headlights())) {
+			var gearSync = worldState.localPlayerGear().orElse(null);
+			if (gearSync != null && !gearSync.backpackId().isEmpty()) {
+				boolean isOpen = (gearSync.gearFlags() & Sector0Messages.GEAR_FLAG_BACKPACK_OPEN) != 0;
+				Sector0ClientMod.gearClientState().setPendingLocalItemHint(gearSync.backpackId());
+				Sector0Network.send(new GearActionRequest(
+					isOpen ? Sector0Messages.GEAR_ACTION_CLOSE_BACKPACK : Sector0Messages.GEAR_ACTION_OPEN_BACKPACK,
+					0, 0, 0
+				));
+				return true;
+			} else {
+				ws.showToast("Нет надетого рюкзака", 0xFFE6B44C, nowMs);
+			}
+		}
+		if (noScreenOpen && (useRising || qa.useItem())) {
+			String heldGearId = EquipmentAssetRegistry.resolveHeldItemId(mainStack).orElse("");
+			if (EquipmentAssetRegistry.isGearItemId(heldGearId)) {
+				int selSlot = player.getInventory().getSelectedSlot();
+				Sector0ClientMod.gearClientState().setPendingLocalItemHint(heldGearId);
+				if (GearAssetRegistry.isHelmet(heldGearId)) {
+					Sector0Network.send(new GearActionRequest(Sector0Messages.GEAR_ACTION_EQUIP_HELMET, selSlot, 0, 0));
+					return true;
+				} else if (GearAssetRegistry.isVest(heldGearId)) {
+					Sector0Network.send(new GearActionRequest(Sector0Messages.GEAR_ACTION_EQUIP_VEST, selSlot, 0, 0));
+					return true;
+				} else if (GearAssetRegistry.isBackpack(heldGearId)) {
+					Sector0Network.send(new GearActionRequest(Sector0Messages.GEAR_ACTION_EQUIP_BACKPACK, selSlot, 0, 0));
+					return true;
+				} else if (GearAssetRegistry.isPlate(heldGearId)) {
+					var gearSync = worldState.localPlayerGear().orElse(null);
+					if (gearSync != null && !gearSync.vestId().isEmpty()
+						&& (shiftDown || gearSync.frontPlateId().isEmpty())) {
+						Sector0Network.send(new GearActionRequest(Sector0Messages.GEAR_ACTION_SWAP_FRONT_PLATE, selSlot, 0, 0));
+					} else {
+						client.gui.setScreen(new PlateCarrierScreen());
+					}
+					return true;
+				}
+			}
+		}
+
+		// Infantry NVG toggle (K on foot, or QA sensorToggle pulse) -> authoritative server 0x37 GEAR_ACTION_TOGGLE_NVG
 		if ((weaponInfantryNvg != null && weaponInfantryNvg.consumeClick()) || qa.sensorToggle()) {
-			boolean on = ws.toggleInfantryNvg(nowMs);
-			playWeaponUiSound(client, on ? SFX_NVG_ON : SFX_NVG_OFF, 1.0f);
-			Sector0Network.send(new WeaponObstructionSync(
-				Math.clamp(Math.round(ws.obstruction01() * 255.0f), 0, 255),
-				Math.clamp(Math.round(ws.adsProgress01() * 255.0f), 0, 255),
-				ws.buildTacticalFlags()
-			));
+			var gearSync = worldState.localPlayerGear().orElse(null);
+			boolean hasNvgHelmet = gearSync != null
+				&& GearAssetRegistry.lookupSpec(gearSync.helmetId()).map(GearAssetRegistry.GearSpec::nvgMount).orElse(false);
+			if (hasNvgHelmet || player.isCreative()) {
+				Sector0Network.send(new GearActionRequest(Sector0Messages.GEAR_ACTION_TOGGLE_NVG, 0, 0, 0));
+			} else {
+				ws.showToast("Нужен шлем с креплением ПНВ (6Б47 / FAST)", 0xFFE6B44C, nowMs);
+			}
 		}
 
 		// Tactical Prone (Z) + Crouch (LShift) + Stand (Space) with ceiling clearance validation

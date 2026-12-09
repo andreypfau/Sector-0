@@ -4,9 +4,12 @@ import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.mojang.math.Axis;
 import com.sector0.client.Sector0ClientMod;
+import com.sector0.client.gear.GearClientState;
+import com.sector0.client.gear.GearWorldRenderer;
 import com.sector0.client.protocol.Sector0Messages;
 import com.sector0.client.protocol.Sector0Messages.LifeStateKind;
 import com.sector0.client.protocol.Sector0Messages.PlayerBodyAnimSync;
+import com.sector0.client.protocol.Sector0Messages.PlayerGearSync;
 import com.sector0.client.protocol.Sector0Messages.PlayerWeaponVisualSync;
 import com.sector0.client.radio.EquipmentAssetRegistry;
 import com.sector0.client.radio.EquipmentWorldRenderer;
@@ -223,6 +226,34 @@ public final class ArticulatedPlayerRenderer {
 
 		PoseInput input = buildPoseInput(state, isLocal, localId, worldState, ws, mc != null ? mc.level : null);
 		Pose11 pose11 = ArticulatedPlayerPose.solve(input);
+		PlayerGearSync gearSync = worldState.playerGear(state.id).orElse(null);
+		boolean gearHandsBusy = false;
+		if (gearSync != null) {
+			var gAnim = Sector0ClientMod.gearClientState().stateFor(state.id);
+			boolean bpOpen = (gearSync.gearFlags() & Sector0Messages.GEAR_FLAG_BACKPACK_OPEN) != 0
+				&& !gearSync.backpackId().isEmpty();
+			GearClientState.ThirdPersonGearArms gArms = GearClientState.computeThirdPersonGearArms(
+				gearSync.activeActionKind(), gAnim.smoothActionT, bpOpen
+			);
+			if (gArms != null) {
+				gearHandsBusy = true;
+				BonePose t = pose11.torso();
+				BonePose h = pose11.head();
+				pose11 = new Pose11(
+					pose11.pelvis(),
+					new BonePose(t.posX(), t.posY(), t.posZ(), t.rotXDeg() + gArms.torsoPitchBiasDeg(), t.rotYDeg(), t.rotZDeg()),
+					new BonePose(h.posX(), h.posY(), h.posZ(), h.rotXDeg() + gArms.headPitchBiasDeg(), h.rotYDeg(), h.rotZDeg()),
+					gArms.rightArmUpper(),
+					gArms.rightArmLower(),
+					gArms.leftArmUpper(),
+					gArms.leftArmLower(),
+					pose11.rightLegUpper(),
+					pose11.rightLegLower(),
+					pose11.leftLegUpper(),
+					pose11.leftLegLower()
+				);
+			}
+		}
 		Identifier skinTex = state.skin.body().texturePath();
 		boolean slim = state.skin.model() == PlayerModelType.SLIM;
 		int packedLight = state.lightCoords;
@@ -244,7 +275,10 @@ public final class ArticulatedPlayerRenderer {
 			state.headEquipment, state.chestEquipment, state.legsEquipment, state.feetEquipment,
 			fullMask, false, packedLight, hurtTint
 		);
-		if (input.holdingFirearm()) {
+		GearWorldRenderer.submitArticulatedPlayerGear(
+			poseStack, collector, skel, state.id, false, input.prone(), input.rolling(), packedLight, hurtTint
+		);
+		if (input.holdingFirearm() && !gearHandsBusy) {
 			ArticulatedHandAnchors anchors = buildHandAnchors(skel, input);
 			WeaponWorldRenderer.submitThirdPersonWeaponArticulated(
 				poseStack, collector, packedLight, state, anchors, System.currentTimeMillis()
@@ -358,6 +392,7 @@ public final class ArticulatedPlayerRenderer {
 
 		WeaponClientState ws = Sector0ClientMod.weaponClientState();
 		boolean holding1PItem = ws.isHoldingFirearm()
+			|| GearWorldRenderer.shouldHandleFirstPersonGear(player.getMainHandItem(), player.getOffhandItem())
 			|| !player.getMainHandItem().isEmpty()
 			|| !player.getOffhandItem().isEmpty();
 		FirstPersonVisibilityMask mask = ArticulatedPlayerPose.resolveFirstPersonMask(holding1PItem);
@@ -407,6 +442,9 @@ public final class ArticulatedPlayerRenderer {
 			player.getItemBySlot(EquipmentSlot.LEGS),
 			player.getItemBySlot(EquipmentSlot.FEET),
 			mask, true, packedLight, 0xFFFFFFFF
+		);
+		GearWorldRenderer.submitArticulatedPlayerGear(
+			poseStack, collector, skel, player.getId(), true, input.prone(), input.rolling(), packedLight, 0xFFFFFFFF
 		);
 		PlayerModel medModel = slim ? cachedSlimModel : cachedClassicModel;
 		if (medModel != null) {

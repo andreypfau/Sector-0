@@ -235,7 +235,7 @@ final class SmallArmsAcousticsTest {
 
 	@Test
 	void all52WeaponAndPlayerSoundEventsMatchSoundsJsonOneToOne() throws IOException {
-		assertEquals(52, Sector0AudioEngine.WEAPON_AND_PLAYER_SOUNDS.size());
+		assertEquals(62, Sector0AudioEngine.WEAPON_AND_PLAYER_SOUNDS.size());
 		Set<String> registeredPaths = new HashSet<>();
 		for (SoundEvent ev : Sector0AudioEngine.WEAPON_AND_PLAYER_SOUNDS) {
 			assertNotNull(ev);
@@ -248,11 +248,11 @@ final class SmallArmsAcousticsTest {
 			JsonObject sounds = JsonParser.parseString(new String(in.readAllBytes(), StandardCharsets.UTF_8)).getAsJsonObject();
 			Set<String> jsonWeaponPlayerKeys = new HashSet<>();
 			for (String key : sounds.keySet()) {
-				if (key.startsWith("weapon.") || key.startsWith("player.")) {
+				if (key.startsWith("weapon.") || key.startsWith("player.") || key.startsWith("gear.")) {
 					jsonWeaponPlayerKeys.add(key);
 				}
 			}
-			assertEquals(52, jsonWeaponPlayerKeys.size(), "expected 52 weapon.*/player.* keys in sounds.json");
+			assertEquals(62, jsonWeaponPlayerKeys.size(), "expected 62 weapon.*/player.*/gear.* keys in sounds.json");
 			assertEquals(jsonWeaponPlayerKeys, registeredPaths, "registered SoundEvents must match sounds.json 1:1");
 		}
 	}

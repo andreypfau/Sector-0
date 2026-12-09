@@ -4778,6 +4778,10 @@ public final class Sector0WorldRenderer {
 			}
 		}
 
+		boolean infantryBinocularNvg = worldState.localSeat().isEmpty()
+			&& !UavCameraState.shared().isActive()
+			&& ws.isInfantryNvgActive();
+		WeaponShaderBridge.setInfantryNvgBinocular(infantryBinocularNvg);
 		WeaponShaderBridge.updateFrameState(
 			dtS,
 			glare.glare01(),

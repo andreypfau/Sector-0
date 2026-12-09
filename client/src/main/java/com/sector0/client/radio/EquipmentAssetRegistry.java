@@ -51,7 +51,30 @@ public final class EquipmentAssetRegistry {
 	public static final String ID_VOG_17_DROP = "vog_17_drop";
 	public static final String ID_HEDP_DROP_MUN = "hedp_drop_mun";
 	public static final String ID_UAV_BATTERY = "uav_battery";
+	public static final String ID_HELMET_6B47 = "helmet_6b47";
+	public static final String ID_HELMET_OPSCORE_FAST = "helmet_opscore_fast";
+	public static final String ID_VEST_6B45 = "vest_6b45";
+	public static final String ID_VEST_JPC_AVS = "vest_jpc_avs";
+	public static final String ID_PLATE_UHMWPE_3 = "plate_uhmwpe_3";
+	public static final String ID_PLATE_CERAMIC_4 = "plate_ceramic_4";
+	public static final String ID_PLATE_STEEL_5 = "plate_steel_5";
+	public static final String ID_BACKPACK_ASSAULT_SMALL = "backpack_assault_small";
+	public static final String ID_BACKPACK_TACTICAL_MED = "backpack_tactical_med";
+	public static final String ID_BACKPACK_RAID_LARGE = "backpack_raid_large";
 	public static final float EQUIPMENT_UNITS_PER_METER = 16.0f;
+
+	public static final Set<String> GEAR_ITEM_IDS = Set.of(
+		ID_HELMET_6B47,
+		ID_HELMET_OPSCORE_FAST,
+		ID_VEST_6B45,
+		ID_VEST_JPC_AVS,
+		ID_PLATE_UHMWPE_3,
+		ID_PLATE_CERAMIC_4,
+		ID_PLATE_STEEL_5,
+		ID_BACKPACK_ASSAULT_SMALL,
+		ID_BACKPACK_TACTICAL_MED,
+		ID_BACKPACK_RAID_LARGE
+	);
 
 	private static final Set<String> EQUIPMENT_MODEL_IDS = Set.of(
 		ID_TACTICAL_RADIO,
@@ -97,7 +120,17 @@ public final class EquipmentAssetRegistry {
 		ID_VOG_17_DROP,
 		ID_HEDP_DROP_MUN,
 		ID_M67_GRENADE,
-		ID_F1_GRENADE
+		ID_F1_GRENADE,
+		ID_HELMET_6B47,
+		ID_HELMET_OPSCORE_FAST,
+		ID_VEST_6B45,
+		ID_VEST_JPC_AVS,
+		ID_PLATE_UHMWPE_3,
+		ID_PLATE_CERAMIC_4,
+		ID_PLATE_STEEL_5,
+		ID_BACKPACK_ASSAULT_SMALL,
+		ID_BACKPACK_TACTICAL_MED,
+		ID_BACKPACK_RAID_LARGE
 	);
 
 	private static final Set<String> ALL_SECTOR0_ITEM_IDS = Set.copyOf(CREATIVE_EQUIPMENT_ITEM_IDS);
@@ -162,6 +195,10 @@ public final class EquipmentAssetRegistry {
 		return ID_M67_GRENADE.equals(itemId) || ID_F1_GRENADE.equals(itemId);
 	}
 
+	public static boolean isGearItemId(String itemId) {
+		return itemId != null && GEAR_ITEM_IDS.contains(itemId);
+	}
+
 	public static Set<String> allSector0EquipmentIds() {
 		return ALL_SECTOR0_ITEM_IDS;
 	}
@@ -200,6 +237,12 @@ public final class EquipmentAssetRegistry {
 			case ID_VOG_17_DROP -> Items.SNOWBALL;
 			case ID_HEDP_DROP_MUN -> Items.EGG;
 			case ID_UAV_BATTERY -> Items.REDSTONE;
+			case ID_HELMET_6B47, ID_HELMET_OPSCORE_FAST -> Items.TURTLE_SCUTE;
+			case ID_VEST_6B45, ID_VEST_JPC_AVS -> Items.LEATHER;
+			case ID_PLATE_UHMWPE_3 -> Items.BRICK;
+			case ID_PLATE_CERAMIC_4 -> Items.NETHER_BRICK;
+			case ID_PLATE_STEEL_5 -> Items.IRON_INGOT;
+			case ID_BACKPACK_ASSAULT_SMALL, ID_BACKPACK_TACTICAL_MED, ID_BACKPACK_RAID_LARGE -> Items.RABBIT_HIDE;
 			default -> Items.IRON_INGOT;
 		};
 	}
