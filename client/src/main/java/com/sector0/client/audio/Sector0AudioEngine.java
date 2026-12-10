@@ -1518,11 +1518,16 @@ public final class Sector0AudioEngine {
 					com.sector0.client.weapon.WeaponClientState.FOLEY_MAG_IN -> 0.84f;
 				case com.sector0.client.weapon.WeaponClientState.FOLEY_DRAW,
 					com.sector0.client.weapon.WeaponClientState.FOLEY_PUT_AWAY -> 0.72f;
-				case com.sector0.client.weapon.WeaponClientState.FOLEY_MAG_SEAT -> 0.36f;
-				case com.sector0.client.weapon.WeaponClientState.FOLEY_BOLT_CLOSE -> 0.44f;
+				case com.sector0.client.weapon.WeaponClientState.FOLEY_MAG_SEAT -> 0.84f;
+				case com.sector0.client.weapon.WeaponClientState.FOLEY_BOLT_CLOSE -> 0.82f;
 				default -> 0.68f;
 			};
-			playLocalNonPositional(soundManager, ev, vol, 0.96f + nextJitter01() * 0.08f);
+			float pitch = 0.96f + nextJitter01() * 0.08f;
+			playLocalNonPositional(soundManager, ev, vol, pitch);
+			if (cue.kind() == com.sector0.client.weapon.WeaponClientState.FOLEY_MAG_SEAT) {
+				// Crisp palm-slap underside thump layered onto mag lock-in click.
+				playLocalNonPositional(soundManager, WEAPON_BARREL_BUMP, 0.70f, 1.24f + nextJitter01() * 0.08f);
+			}
 		}
 	}
 
@@ -3457,7 +3462,32 @@ public final class Sector0AudioEngine {
 		}
 	}
 
-	/** Plays material-specific 3D armor impact / helmet ricochet sound from {@code 0x3E ArmorImpactEvent}. */
+	private long lastArmorBreathSoundMs;
+
+	/**
+	 * Resolves the primary sound event for an armor impact or helmet ricochet by
+	 * {@code (bodyZone, outcome, material)} for both 1P victim and 3P observers.
+	 */
+	public static SoundEvent selectArmorImpactPrimarySound(int bodyZone, int outcome, int material) {
+		if (outcome == 2) { // Ricochet
+			return bodyZone == 0 ? GEAR_RICOCHET_HELMET : WEAPON_RICOCHET_METAL;
+		}
+		if (bodyZone == 0) { // Helmet non-ricochet stop/pen
+			return PLAYER_HELMET_BUMP;
+		}
+		if (material == 3) { // Steel plate
+			return WEAPON_IMPACT_METAL;
+		}
+		if (material == 2) { // Ceramic plate
+			return WEAPON_IMPACT_STONE;
+		}
+		return PLAYER_HELMET_BUMP; // Aramid / UHMWPE soft vest or poly plate
+	}
+
+	/**
+	 * Plays crisp non-muffled 1P layered armor/helmet impact audio for the local victim
+	 * (UI channel bypasses own-helmet low-pass filter) and material-specific 3D positional audio for 3P observers.
+	 */
 	public void playArmorImpact(Minecraft mc, ArmorImpactEvent ev) {
 		if (mc == null || ev == null) {
 			return;
@@ -3466,27 +3496,68 @@ public final class Sector0AudioEngine {
 		if (sm == null) {
 			return;
 		}
+		int localId = mc.player != null ? mc.player.getId() : Integer.MIN_VALUE;
+		boolean isLocalVictim = localId != Integer.MIN_VALUE && ev.targetEntityId() == localId;
+		int zone = ev.bodyZone();
+		int outcome = ev.outcome();
+		int mat = ev.material();
+
+		if (isLocalVictim) {
+			float j = nextJitter01();
+			if (outcome == 2 && zone == 0) {
+				// 1P Helmet ricochet: bright metallic helmet bell-clang + cranial shell thwack (tinnitus handled by ConcussionController).
+				sm.play(SimpleSoundInstance.forUI(GEAR_RICOCHET_HELMET, 0.96f + j * 0.12f, 1.0f));
+				sm.play(SimpleSoundInstance.forUI(PLAYER_HELMET_BUMP, 1.12f + j * 0.08f, 0.76f));
+			} else if (outcome == 2) {
+				// 1P Steel chest plate ricochet: sharp steel deflection + armor ping + light chest punch.
+				sm.play(SimpleSoundInstance.forUI(WEAPON_RICOCHET_METAL, 0.98f + j * 0.12f, 0.90f));
+				sm.play(SimpleSoundInstance.forUI(BALLISTICS_SHRAPNEL_ARMOR_PING, 1.04f + j * 0.10f, 0.65f));
+				sm.play(SimpleSoundInstance.forUI(PLAYER_MELEE_PUNCH_HIT, 0.88f + j * 0.06f, 0.48f));
+			} else if (zone == 0 && outcome == 0) {
+				// 1P Helmet direct stop (blunt trauma): heavy skull-ringing shell thwack + dull cranial punch.
+				sm.play(SimpleSoundInstance.forUI(PLAYER_HELMET_BUMP, 0.80f + j * 0.08f, 0.98f));
+				sm.play(SimpleSoundInstance.forUI(PLAYER_MELEE_PUNCH_HIT, 0.82f + j * 0.08f, 0.72f));
+				sm.play(SimpleSoundInstance.forUI(BALLISTICS_SHRAPNEL_ARMOR_PING, 0.86f + j * 0.08f, 0.44f));
+			} else if (outcome == 0) {
+				// 1P Vest / plate bullet absorption: heavy blunt chest thump + plate material signature + wind-knocked gasp.
+				sm.play(SimpleSoundInstance.forUI(PLAYER_MELEE_PUNCH_HIT, 0.74f + j * 0.08f, 0.86f));
+				if (mat == 3) { // Steel BR5 plate
+					sm.play(SimpleSoundInstance.forUI(WEAPON_IMPACT_METAL, 0.92f + j * 0.10f, 0.76f));
+					sm.play(SimpleSoundInstance.forUI(BALLISTICS_SHRAPNEL_ARMOR_PING, 1.04f + j * 0.10f, 0.48f));
+				} else if (mat == 2) { // Ceramic BR4 plate crack
+					sm.play(SimpleSoundInstance.forUI(WEAPON_IMPACT_STONE, 1.16f + j * 0.12f, 0.82f));
+				} else { // Aramid / UHMWPE tight Kevlar slap
+					sm.play(SimpleSoundInstance.forUI(PLAYER_HELMET_BUMP, 0.76f + j * 0.08f, 0.72f));
+				}
+				long nowMs = System.currentTimeMillis();
+				if (nowMs - lastArmorBreathSoundMs >= 900L) {
+					lastArmorBreathSoundMs = nowMs;
+					sm.play(SimpleSoundInstance.forUI(PLAYER_VOICE_EXERTION_BREATH, 0.90f + j * 0.08f, 0.50f));
+				}
+			} else {
+				// 1P Armor penetrated: brief material crack before flesh impact.
+				SoundEvent se = selectArmorImpactPrimarySound(zone, outcome, mat);
+				sm.play(SimpleSoundInstance.forUI(se, 0.96f + j * 0.10f, 0.62f));
+			}
+			return;
+		}
+
 		double[] p = ev.pos();
-		boolean ricochet = ev.outcome() == 2;
-		SoundEvent se;
+		SoundEvent se = selectArmorImpactPrimarySound(zone, outcome, mat);
 		float vol;
 		float pitch;
-		if (ricochet) {
-			se = GEAR_RICOCHET_HELMET;
+		if (outcome == 2) {
 			vol = 0.92f;
 			pitch = 0.95f + nextJitter01() * 0.14f;
-		} else if (ev.material() == 3) { // Steel plate
-			se = WEAPON_IMPACT_METAL;
+		} else if (mat == 3) {
 			vol = 0.78f;
 			pitch = 0.92f + nextJitter01() * 0.12f;
-		} else if (ev.material() == 2) { // Ceramic plate
-			se = WEAPON_IMPACT_STONE;
+		} else if (mat == 2) {
 			vol = 0.72f;
 			pitch = 1.08f + nextJitter01() * 0.12f;
-		} else { // Aramid / UHMWPE
-			se = WEAPON_IMPACT_DIRT;
-			vol = 0.56f;
-			pitch = 0.88f + nextJitter01() * 0.10f;
+		} else {
+			vol = 0.66f;
+			pitch = 0.82f + nextJitter01() * 0.10f;
 		}
 		playPositional(sm, se, vol, pitch, p[0], p[1], p[2]);
 	}

@@ -208,6 +208,68 @@ fn shahed_136_rato_boost_loiter_orbit_and_terminal_dive_48_deg() {
         "TerminalDive 48 deg must reach 72..84 m/s, got {peak_dive_speed:.2}"
     );
 
+    // 4) Full rail-launch DirectDive across close (240 m), medium (500 m), and tight 90-deg turn
+    //    multi-waypoint routes (including duplicate trailing waypoint) must dive cleanly onto target
+    //    with small ~3 m CEP scatter instead of circling forever.
+    let scenarios: &[(&str, Vec<UavWaypointEntry>, DVec3)] = &[
+        ("close_240m", Vec::new(), DVec3::new(0.0, 0.0, -240.0)),
+        ("medium_550m", Vec::new(), DVec3::new(0.0, 0.0, -550.0)),
+        ("hilltop_plus32m", Vec::new(), DVec3::new(0.0, 32.0, -440.0)),
+        (
+            "tight_90deg_dup_last_wp",
+            vec![
+                UavWaypointEntry {
+                    x: 0.0,
+                    z: -260.0,
+                    cruise_alt_m: 70.0,
+                },
+                UavWaypointEntry {
+                    x: 110.0,
+                    z: -260.0,
+                    cruise_alt_m: 70.0,
+                },
+            ],
+            DVec3::new(110.0, 0.0, -260.0),
+        ),
+    ];
+    for &(label, ref wps, tgt) in scenarios {
+        let mut st = FixedWingUavState::from_launch(
+            &shahed,
+            DVec3::new(0.0, 2.0, 0.0),
+            0.0,
+            18.0,
+            FixedWingTerminalMode::DirectDive,
+            wps.clone(),
+            tgt,
+            120.0,
+            70.0,
+            48.0,
+            77,
+        );
+        let mut hit = false;
+        let mut entered_dive = false;
+        for _ in 0..1600 {
+            let ev = step_fixed_wing_uav(&mut st, &shahed, None, 0.0, 0.05);
+            if ev.entered_dive || st.phase == UavFlightPhase::TerminalDive {
+                entered_dive = true;
+            }
+            if ev.ground_impact || (st.phase == UavFlightPhase::TerminalDive && st.pos.y <= tgt.y) {
+                hit = true;
+                break;
+            }
+        }
+        assert!(
+            entered_dive && hit,
+            "Shahed DirectDive scenario '{label}' must dive and impact instead of circling (phase={:?})",
+            st.phase
+        );
+        let miss = (st.pos.x - tgt.x).hypot(st.pos.z - tgt.z);
+        assert!(
+            miss <= 7.5,
+            "Shahed DirectDive '{label}' must hit near target (~3 m CEP), got miss={miss:.2} m"
+        );
+    }
+
     // GPS CEP drift scales cleanly from 3 m -> 18 m with jammer intensity.
     assert!((compute_gps_cep_radius_m(0.0) - 3.0).abs() < 1e-5);
     assert!((compute_gps_cep_radius_m(1.0) - 18.0).abs() < 1e-5);

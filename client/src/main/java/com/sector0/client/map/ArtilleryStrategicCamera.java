@@ -382,7 +382,7 @@ public final class ArtilleryStrategicCamera {
 		try {
 			Minecraft mc = Minecraft.getInstance();
 			int rd = (mc != null && mc.options != null) ? mc.options.renderDistance().get() : 16;
-			return Math.clamp(rd, 12, 22);
+			return Math.clamp(rd, 12, 64);
 		} catch (Throwable ignored) {
 			return 16;
 		}

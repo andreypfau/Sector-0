@@ -5181,13 +5181,14 @@ pub(crate) fn step_small_arms_bullets(
                             || eval.effective_damage >= med.0.total_hp());
 
                     if eval.surface == ArmorSurfaceResult::RicochetedOffArmor {
+                        let ric_strength = if anat.zone == BodyZone::Head { 0.58 } else { 0.38 };
                         send_sector0_to_player(
                             &mut packets,
                             target_owner.0,
                             &ServerMessage::PlayerCombatFlinch(PlayerCombatFlinchMsg {
                                 attacker_id: 0,
                                 dir: seg_dir.as_vec3().to_array(),
-                                strength_01: 0.42,
+                                strength_01: ric_strength,
                                 cancel_ads: false,
                             }),
                         );
@@ -5213,14 +5214,35 @@ pub(crate) fn step_small_arms_bullets(
                         });
                     }
 
-                    broadcast_body_bullet_impact(
-                        &mut packets,
-                        &peer_positions,
-                        hit_pos,
-                        seg_dir,
-                        ammo.ammo_id,
-                        eval,
-                    );
+                    // Armored player hits use authoritative 0x3E ArmorImpactEvent (avoids duplicate sparks/metal clank).
+                    if eval.surface == ArmorSurfaceResult::Unarmored {
+                        broadcast_body_bullet_impact(
+                            &mut packets,
+                            &peer_positions,
+                            hit_pos,
+                            seg_dir,
+                            ammo.ammo_id,
+                            eval,
+                        );
+                    } else if eval.surface == ArmorSurfaceResult::PenetratedArmor && !eval.exit_armored {
+                        let exit_pos = (hit_pos + seg_dir * 0.34).to_array();
+                        let exit_msg = ServerMessage::WeaponBulletImpact(WeaponBulletImpactMsg {
+                            pos: exit_pos,
+                            normal: seg_dir.as_vec3().to_array(),
+                            material_class: MATERIAL_CLASS_FLESH,
+                            ammo_id: ammo.ammo_id,
+                            penetrated: false,
+                            exit_pos: None,
+                            break_block: false,
+                        });
+                        broadcast_within_range(
+                            &mut packets,
+                            hit_pos,
+                            IMPACT_BROADCAST_RANGE_M,
+                            &peer_positions,
+                            &exit_msg,
+                        );
+                    }
                     broadcast_armor_impact_event(
                         &mut packets,
                         &peer_positions,

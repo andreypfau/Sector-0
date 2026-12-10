@@ -108,6 +108,18 @@ impl FixedWingUavState {
         let safe_origin = finite_dvec3(origin, DVec3::ZERO);
         let safe_target = finite_dvec3(target_pos, safe_origin + DVec3::new(0.0, 0.0, -500.0));
         let yaw = wrap_angle_rad(finite_f32(launch_yaw_rad, 0.0));
+        let mut waypoints = waypoints;
+        let mut resolved_default_alt = default_cruise_alt_m;
+        while let Some(last) = waypoints.last() {
+            if (last.x - safe_target.x).hypot(last.z - safe_target.z) <= 5.0 {
+                if !resolved_default_alt.is_finite() && last.cruise_alt_m.is_finite() {
+                    resolved_default_alt = last.cruise_alt_m;
+                }
+                waypoints.pop();
+            } else {
+                break;
+            }
+        }
 
         let (phase, init_speed, init_pitch_deg, rato_attached) =
             if spec.flight.rato_duration_s > 0.0 {
@@ -146,7 +158,7 @@ impl FixedWingUavState {
         let init_dir = dir_from_yaw_pitch(yaw, pitch_rad);
         let vel = init_dir * f64::from(init_speed.max(0.0));
 
-        let cruise_alt = sanitize_cruise_alt(default_cruise_alt_m, spec);
+        let cruise_alt = sanitize_cruise_alt(resolved_default_alt, spec);
         let orbit_r = sanitize_orbit_radius(orbit_radius_m, spec);
         let dive_deg = sanitize_dive_angle(dive_angle_deg, spec);
         let cep_dir_xz = unit_dir_from_seed(cep_seed);
@@ -393,7 +405,7 @@ pub fn step_fixed_wing_uav(
                 events.waypoint_reached = Some(wp_idx);
             }
             let (lat_acc, target_roll) =
-                compute_l1_point_guidance(state, spec, aim_pt, spec.flight.cruise_speed_mps);
+                compute_route_or_dive_approach_guidance(state, spec, aim_pt, spec.flight.cruise_speed_mps);
             roll_target_rad = target_roll;
             pitch_cmd_rad = step_cruise_kinematics(
                 state,
@@ -408,7 +420,9 @@ pub fn step_fixed_wing_uav(
             state.phase_time_s += dt_s;
             state.total_flight_s += dt_s;
 
-            if state.pos.y >= target_alt - 4.0 {
+            if try_enter_direct_dive(state, spec) {
+                events.entered_dive = true;
+            } else if state.pos.y >= target_alt - 4.0 {
                 state.phase = UavFlightPhase::Cruise;
                 state.phase_time_s = 0.0;
             } else if state.active_waypoint_idx >= state.waypoints.len()
@@ -433,7 +447,7 @@ pub fn step_fixed_wing_uav(
                 events.waypoint_reached = Some(wp_idx);
             }
             let (lat_acc, target_roll) =
-                compute_l1_point_guidance(state, spec, aim_pt, spec.flight.cruise_speed_mps);
+                compute_route_or_dive_approach_guidance(state, spec, aim_pt, spec.flight.cruise_speed_mps);
             roll_target_rad = target_roll;
             pitch_cmd_rad = step_cruise_kinematics(
                 state,
@@ -449,10 +463,10 @@ pub fn step_fixed_wing_uav(
             state.total_flight_s += dt_s;
 
             if state.active_waypoint_idx >= state.waypoints.len() {
-                let eff_tgt = effective_gps_target(state, spec);
-                let d_horiz = (eff_tgt.x - state.pos.x).hypot(eff_tgt.z - state.pos.z);
                 match state.terminal_mode {
                     FixedWingTerminalMode::LoiterOrbit => {
+                        let eff_tgt = effective_gps_target(state, spec);
+                        let d_horiz = (eff_tgt.x - state.pos.x).hypot(eff_tgt.z - state.pos.z);
                         let r_orbit = f64::from(state.orbit_radius_m.max(40.0));
                         if d_horiz <= (r_orbit * 1.35).max(r_orbit + 35.0) {
                             state.phase = UavFlightPhase::LoiterOrbit;
@@ -461,23 +475,21 @@ pub fn step_fixed_wing_uav(
                         }
                     }
                     FixedWingTerminalMode::DirectDive => {
-                        let dive_deg = f64::from(sanitize_dive_angle(state.dive_angle_deg, spec));
-                        if dive_deg > 1.0 {
-                            let h_rel = (state.pos.y - eff_tgt.y).max(10.0);
-                            let d_dive = h_rel / dive_deg.to_radians().tan().max(0.1);
-                            if d_horiz <= d_dive + 15.0 {
-                                state.phase = UavFlightPhase::TerminalDive;
-                                state.phase_time_s = 0.0;
-                                events.entered_dive = true;
-                            }
+                        if try_enter_direct_dive(state, spec) {
+                            events.entered_dive = true;
                         }
                     }
                 }
             }
         }
         UavFlightPhase::LoiterOrbit => {
-            let target_alt = (safe_ground + f64::from(state.default_cruise_alt_m))
-                .max(safe_ground + f64::from(spec.flight.terrain_clearance_min_m));
+            let alt_ref_y = if state.target_pos.y.is_finite() {
+                safe_ground.max(state.target_pos.y)
+            } else {
+                safe_ground
+            };
+            let target_alt = (alt_ref_y + f64::from(state.default_cruise_alt_m))
+                .max(alt_ref_y + f64::from(spec.flight.terrain_clearance_min_m));
             let v_loiter = if spec.flight.loiter_speed_mps > 0.0 {
                 spec.flight.loiter_speed_mps
             } else {
@@ -623,8 +635,13 @@ fn desired_altitude_m(state: &FixedWingUavState, spec: &UavSpec, ground_y_m: f64
     } else {
         state.default_cruise_alt_m
     };
-    (ground_y_m + f64::from(safe_rel))
-        .max(ground_y_m + f64::from(spec.flight.terrain_clearance_min_m))
+    let alt_ref_y = if state.target_pos.y.is_finite() {
+        ground_y_m.max(state.target_pos.y)
+    } else {
+        ground_y_m
+    };
+    (alt_ref_y + f64::from(safe_rel))
+        .max(alt_ref_y + f64::from(spec.flight.terrain_clearance_min_m))
 }
 
 fn effective_gps_target(state: &FixedWingUavState, spec: &UavSpec) -> DVec3 {
@@ -638,6 +655,129 @@ fn effective_gps_target(state: &FixedWingUavState, spec: &UavSpec) -> DVec3 {
         state.target_pos.y,
         state.target_pos.z + dz,
     )
+}
+
+/// Computes physical pull-over arc lead distances `(d_horiz, d_min, d_entry, cos_horiz, h_rel)`
+/// for a DirectDive attack on `eff_tgt`.
+fn direct_dive_geometry(
+    state: &FixedWingUavState,
+    spec: &UavSpec,
+    eff_tgt: DVec3,
+) -> Option<(f64, f64, f64, f64, f64)> {
+    let dive_deg = f64::from(sanitize_dive_angle(state.dive_angle_deg, spec));
+    if dive_deg <= 1.0 {
+        return None;
+    }
+    let to = DVec3::new(eff_tgt.x - state.pos.x, 0.0, eff_tgt.z - state.pos.z);
+    let d_horiz = to.length();
+    let fwd_h = DVec3::new(
+        -f64::from(state.yaw_rad.sin()),
+        0.0,
+        -f64::from(state.yaw_rad.cos()),
+    );
+    let cos_horiz = if d_horiz > 1e-3 {
+        (to.dot(fwd_h) / d_horiz).clamp(-1.0, 1.0)
+    } else {
+        1.0
+    };
+    let h_rel = state.pos.y - eff_tgt.y;
+    let sp = state
+        .vel
+        .length()
+        .max(f64::from(spec.flight.cruise_speed_mps) * 0.7)
+        * 1.12;
+    let dive_lat_max = f64::from(
+        spec.flight
+            .dive_lat_accel_max_mps2
+            .max(spec.flight.lat_accel_max_mps2)
+            .max(12.0),
+    );
+    let r_pull = (sp * sp) / dive_lat_max;
+    let cur_p = f64::from(state.pitch_rad).max(0.0);
+    let dive_rad = dive_deg.to_radians();
+    let d_entry = r_pull * (cur_p.sin() + dive_rad.sin())
+        + (h_rel.max(0.0) - r_pull * (cur_p.cos() - dive_rad.cos())).max(0.0)
+            / dive_rad.tan().max(0.1)
+        + 15.0;
+    let max_dive = 70.0_f64.to_radians();
+    let dx_min = r_pull * (cur_p.sin() + max_dive.sin());
+    let dy_min = r_pull * (cur_p.cos() - max_dive.cos());
+    let d_min = (dx_min + (h_rel.max(0.0) - dy_min).max(0.0) / max_dive.tan() - 8.0).max(15.0);
+    Some((d_horiz, d_min, d_entry, cos_horiz, h_rel))
+}
+
+fn try_enter_direct_dive(state: &mut FixedWingUavState, spec: &UavSpec) -> bool {
+    if state.active_waypoint_idx < state.waypoints.len()
+        || state.terminal_mode != FixedWingTerminalMode::DirectDive
+    {
+        return false;
+    }
+    let eff_tgt = effective_gps_target(state, spec);
+    let Some((d_horiz, d_min, d_entry, cos_horiz, h_rel)) =
+        direct_dive_geometry(state, spec, eff_tgt)
+    else {
+        return false;
+    };
+    if h_rel >= 20.0 && cos_horiz >= 0.94 && d_horiz >= d_min && d_horiz <= d_entry {
+        state.phase = UavFlightPhase::TerminalDive;
+        state.phase_time_s = 0.0;
+        state.dive_aligned = true;
+        return true;
+    }
+    false
+}
+
+/// L1 point guidance with turning-circle limit-cycle escape (brief straight fly-out unwind
+/// whenever a waypoint or final DirectDive target sits inside `R_min = v_h^2 / a_max`).
+fn compute_route_or_dive_approach_guidance(
+    state: &FixedWingUavState,
+    spec: &UavSpec,
+    aim_pt: DVec3,
+    nominal_speed: f32,
+) -> (f32, f32) {
+    let to = DVec3::new(aim_pt.x - state.pos.x, 0.0, aim_pt.z - state.pos.z);
+    let dh = to.length();
+    if dh <= 1e-3 {
+        return (0.0, 0.0);
+    }
+    let fwd_h = DVec3::new(
+        -f64::from(state.yaw_rad.sin()),
+        0.0,
+        -f64::from(state.yaw_rad.cos()),
+    );
+    let left_h = DVec3::new(fwd_h.z, 0.0, -fwd_h.x);
+    let dx = to.dot(fwd_h);
+    let dy = to.dot(left_h);
+    let cos_h = (dx / dh).clamp(-1.0, 1.0);
+    let vh = state
+        .vel
+        .x
+        .hypot(state.vel.z)
+        .max(f64::from(nominal_speed) * 0.75);
+    let a_max = f64::from(spec.flight.lat_accel_max_mps2.max(4.0));
+    let r_min = (vh * vh) / a_max;
+    let l1 = f64::from(spec.flight.l1_lookahead_m.max(20.0));
+    let turn_center_dist = dx.hypot(dy.abs() - r_min);
+
+    if state.active_waypoint_idx < state.waypoints.len() {
+        // Waypoint trapped inside turning circle: fly straight briefly to unwind outside R_min.
+        if turn_center_dist < (r_min - l1 * 0.5).max(0.0) {
+            return (0.0, 0.0);
+        }
+    } else if state.terminal_mode == FixedWingTerminalMode::DirectDive {
+        let eff_tgt = effective_gps_target(state, spec);
+        if let Some((dh_t, d_min, d_entry, cos_t, _)) = direct_dive_geometry(state, spec, eff_tgt) {
+            let standoff = (d_entry + 20.0).max(r_min * 0.8);
+            let trapped_or_too_close = (turn_center_dist < r_min + 15.0 && cos_t < 0.94)
+                || dh_t < d_min + 10.0
+                || (dx < 0.0 && dh_t < standoff);
+            if trapped_or_too_close {
+                return (0.0, 0.0);
+            }
+        }
+    }
+    let _ = cos_h;
+    compute_l1_point_guidance(state, spec, aim_pt, nominal_speed)
 }
 
 fn compute_l1_point_guidance(
@@ -860,10 +1000,11 @@ fn step_dive_pn_kinematics(
         };
 
         // Execute a tight banked descending turn directly toward the target bearing without any
-        // flat outward standoff loop; engage full 3D PN dive guidance once aligned (`cos >= 0.60`).
+        // flat outward standoff loop; engage full 3D PN dive guidance once aligned.
         if !state.dive_aligned {
-            if cos_horiz >= 0.60
-                || (state.pos.y - sub_target.y) <= 35.0
+            let h_above_tgt = state.pos.y - sub_target.y;
+            if cos_horiz >= 0.85
+                || (h_above_tgt <= 20.0 && cos_horiz >= 0.45)
                 || state.phase == UavFlightPhase::OpticalTerminalLock
             {
                 state.dive_aligned = true;
@@ -894,10 +1035,11 @@ fn step_dive_pn_kinematics(
                     (speed + (hold_speed - speed) * 1.5 * sub_dt).clamp(12.0, v_dive_max);
 
                 let los_pitch = (r.y / dist).clamp(-0.98, 0.0).asin();
-                let turn_pitch = (los_pitch * 0.45).clamp(-0.55, -0.25);
-                let desired_pitch = if cos_horiz >= 0.25 {
-                    let blend = ((cos_horiz - 0.25) / 0.35).clamp(0.0, 1.0);
-                    (turn_pitch + (los_pitch - turn_pitch) * blend).min(-0.20)
+                let min_turn_pitch = if h_above_tgt <= 65.0 { -0.08 } else { -0.25 };
+                let turn_pitch = (los_pitch * 0.45).clamp(-0.55, min_turn_pitch);
+                let desired_pitch = if cos_horiz >= 0.35 {
+                    let blend = ((cos_horiz - 0.35) / 0.50).clamp(0.0, 1.0);
+                    (turn_pitch + (los_pitch - turn_pitch) * blend).min(min_turn_pitch)
                 } else {
                     turn_pitch
                 };

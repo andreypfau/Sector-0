@@ -119,6 +119,25 @@ class UavCameraAndInputTest {
 		assertEquals(15.5f, UavCameraState.fovFor(CameraFeedMode.MAVIC_GIMBAL, 1), 1e-4f);
 		assertEquals(62.0f / 12.0f, UavCameraState.fovFor(CameraFeedMode.MAVIC_GIMBAL, 2), 1e-4f);
 		assertEquals(62.0f / 28.0f, UavCameraState.fovFor(CameraFeedMode.MAVIC_GIMBAL, 3), 1e-4f);
+
+		// Smooth scroll zoom glides monotonically in log-space without snapping on dtS == 0.
+		ClientWorldState world = new ClientWorldState();
+		world.setLocalPlayerEntityId(LOCAL_PLAYER_ID);
+		world.apply(spawnUav(19, UavAssetRegistry.ID_MAVIC_3T, 0.0, 90.0, 0.0, 0.0f, 0.0f, 0.0f, Sector0Flags.UAV_FLAG_OPERATOR_LIVE), 100L, 100_000_000L);
+		UavCameraState cam = new UavCameraState();
+		cam.onServerMessage(telemetryFor(19, 2), world);
+		cam.adjustZoom(1);
+		assertEquals(1.0f, cam.currentZoomFactor(), 1e-4f, "zoom must not snap before time advances");
+		cam.stepZoomSmoothing(0.0f);
+		assertEquals(1.0f, cam.currentZoomFactor(), 1e-4f, "dtS == 0 must not snap zoom");
+		float prevZ = cam.currentZoomFactor();
+		for (int i = 0; i < 40; i++) {
+			cam.stepZoomSmoothing(0.02f);
+			float curZ = cam.currentZoomFactor();
+			assertTrue(curZ >= prevZ - 1e-5f, "zoom must rise monotonically");
+			prevZ = curZ;
+		}
+		assertEquals(UavCameraState.ZOOM_SCROLL_STEP_FACTOR, cam.currentZoomFactor(), 0.01f);
 	}
 
 	@Test
@@ -754,6 +773,18 @@ class UavCameraAndInputTest {
 			Sector0Keybinds.sendHandLaunchPumaAndClearPrep(eye, look, sent::add);
 			assertEquals(EquipmentAssetRegistry.ID_FPV_QUAD_10, Sector0ClientMod.localPreppedDroneId(),
 				"launching Puma must not clear unrelated prepped FPV config");
+
+			// 6) Shahed waypoint-only route promotes final clicked WP exclusively to targetPos (no duplicate trailing WP).
+			var shahedPlan = new UavMissionScreen.UavMissionPlan(UavAssetRegistry.ID_SHAHED_136);
+			shahedPlan.addWaypoint(120.0, -80.0, 140.0f);
+			shahedPlan.addWaypoint(320.0, -240.0, 140.0f);
+			shahedPlan.addWaypoint(500.0, -400.0, 140.0f);
+			UavLaunchOrder shahedOrder = shahedPlan.buildLaunchOrder(42, 65.0);
+			assertEquals(500.0, shahedOrder.targetPos()[0], 1e-3);
+			assertEquals(65.0, shahedOrder.targetPos()[1], 1e-3);
+			assertEquals(-400.0, shahedOrder.targetPos()[2], 1e-3);
+			assertEquals(2, shahedOrder.waypoints().size(),
+				"Last clicked WP must become targetPos rather than duplicating the final route waypoint");
 		} finally {
 			Sector0ClientMod.clearLocalPreppedDroneConfig();
 			UavMissionScreen.clearAllSavedPlans();

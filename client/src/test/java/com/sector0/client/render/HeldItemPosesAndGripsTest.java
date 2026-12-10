@@ -420,15 +420,15 @@ final class HeldItemPosesAndGripsTest {
 			assertEquals(0.0f, at1.rightArmUpper().rotXDeg(), 1e-3f, "Gear act=" + act + " must end smoothly at 0 deg");
 		}
 
-		// 5) Remote 3P reload progress extrapolator must use weapon-specific 1:1 durations (M4 3.65 s vs AK 3.75 s)
+		// 5) Remote 3P reload progress extrapolator must use weapon-specific 1:1 durations (M4 2.05 s vs AK 2.15 s)
 		var syncM4 = new Sector0Messages.PlayerBodyAnimSync(88_001, 0, Sector0Messages.BODY_ACTION_RELOAD_TAC, 0, (byte) 0, (byte) 0, 0, 0);
 		var syncAk = new Sector0Messages.PlayerBodyAnimSync(88_002, 0, Sector0Messages.BODY_ACTION_RELOAD_TAC, 0, (byte) 0, (byte) 0, 0, 0);
 		ArticulatedPlayerRenderer.smoothRemoteActionProgress01(88_001, syncM4, 1_000_000_000L, "m4a1_block2");
 		ArticulatedPlayerRenderer.smoothRemoteActionProgress01(88_002, syncAk, 1_000_000_000L, "ak12_2023");
 		float pM4 = ArticulatedPlayerRenderer.smoothRemoteActionProgress01(88_001, syncM4, 1_050_000_000L, "m4a1_block2");
 		float pAk = ArticulatedPlayerRenderer.smoothRemoteActionProgress01(88_002, syncAk, 1_050_000_000L, "ak12_2023");
-		assertEquals(0.05f / 3.65f, pM4, 1e-4f);
-		assertEquals(0.05f / 3.75f, pAk, 1e-4f);
+		assertEquals(0.05f / 2.05f, pM4, 1e-4f);
+		assertEquals(0.05f / 2.15f, pAk, 1e-4f);
 	}
 
 	@Test

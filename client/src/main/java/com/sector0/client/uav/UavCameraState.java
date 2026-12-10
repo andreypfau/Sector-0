@@ -92,6 +92,10 @@ public final class UavCameraState {
 	public static final float PUMA_MIN_PITCH_DEG = -90.0f;
 	public static final float PUMA_MAX_PITCH_DEG = 10.0f;
 
+	public static final float ZOOM_SMOOTH_RATE_HZ = 11.0f;
+	public static final float ZOOM_SCROLL_STEP_FACTOR = 1.35f;
+	private static final float FPV_TILT_SMOOTH_RATE_HZ = 14.0f;
+
 	private static final float[] ZOOM_FPV = {1.0f};
 	private static final float[] ZOOM_LANCET = {1.0f, 2.0f, 4.0f};
 	private static final float[] ZOOM_PUMA = {1.0f, 4.0f, 8.0f, 16.0f};
@@ -121,6 +125,9 @@ public final class UavCameraState {
 	private int pendingServerExitUavId = -1;
 	private CameraFeedMode feedMode = CameraFeedMode.FPV_CAM;
 	private int zoomIndex;
+	private float targetZoomFactor = 1.0f;
+	private float smoothZoomFactor = 1.0f;
+	private float smoothCamTiltDeg = FPV_DEFAULT_CAM_TILT_DEG;
 	private boolean flirActive;
 	private boolean acroMode;
 	private boolean nadirMode;
@@ -373,14 +380,72 @@ public final class UavCameraState {
 		return Math.clamp(BASE_FOV_OPTIC_DEG / table[idx], 1.0f, 170.0f);
 	}
 
-	public float currentZoomFactor() {
+	public float targetZoomFactor() {
+		if (feedMode == null || feedMode == CameraFeedMode.FPV_CAM) {
+			return 1.0f;
+		}
 		float[] table = zoomDivisors(feedMode);
-		int idx = Math.clamp(zoomIndex, 0, table.length - 1);
-		return table[idx];
+		float maxZoom = table[table.length - 1];
+		return Math.clamp(Float.isFinite(targetZoomFactor) ? targetZoomFactor : 1.0f, 1.0f, maxZoom);
+	}
+
+	public float currentZoomFactor() {
+		if (feedMode == null || feedMode == CameraFeedMode.FPV_CAM) {
+			return 1.0f;
+		}
+		float[] table = zoomDivisors(feedMode);
+		float maxZoom = table[table.length - 1];
+		return Math.clamp(Float.isFinite(smoothZoomFactor) ? smoothZoomFactor : 1.0f, 1.0f, maxZoom);
 	}
 
 	public float currentFovDeg() {
-		return fovFor(feedMode, zoomIndex);
+		if (feedMode == null || feedMode == CameraFeedMode.FPV_CAM) {
+			return BASE_FOV_FPV_DEG;
+		}
+		return Math.clamp(BASE_FOV_OPTIC_DEG / currentZoomFactor(), 1.0f, 170.0f);
+	}
+
+	/**
+	 * Advances 144 Hz log-space zoom smoothing (and FPV tilt damping) without snapping on {@code dtS <= 0}.
+	 */
+	public void stepZoomSmoothing(float dtS) {
+		if (!Float.isFinite(dtS) || dtS <= 0.0f) {
+			return;
+		}
+		float clampedDt = Math.min(dtS, 0.25f);
+		float target = targetZoomFactor();
+		if (feedMode == null || feedMode == CameraFeedMode.FPV_CAM) {
+			smoothZoomFactor = 1.0f;
+		} else {
+			float cur = currentZoomFactor();
+			float alpha = 1.0f - (float) Math.exp(-ZOOM_SMOOTH_RATE_HZ * (double) clampedDt);
+			double logCur = Math.log(Math.max(1.0, cur));
+			double logTarget = Math.log(Math.max(1.0, target));
+			float next = (float) Math.exp(logCur + (logTarget - logCur) * alpha);
+			if (Math.abs(next - target) < 1e-3f) {
+				next = target;
+			}
+			smoothZoomFactor = next;
+		}
+		float tiltAlpha = 1.0f - (float) Math.exp(-FPV_TILT_SMOOTH_RATE_HZ * (double) clampedDt);
+		smoothCamTiltDeg += (camTiltDeg - smoothCamTiltDeg) * tiltAlpha;
+		if (Math.abs(smoothCamTiltDeg - camTiltDeg) < 1e-3f) {
+			smoothCamTiltDeg = camTiltDeg;
+		}
+	}
+
+	private static int nearestZoomIndex(float[] table, float zoom) {
+		int bestIdx = 0;
+		double bestDist = Double.POSITIVE_INFINITY;
+		double logZ = Math.log(Math.max(1.0, zoom));
+		for (int i = 0; i < table.length; i++) {
+			double d = Math.abs(Math.log(Math.max(1.0, table[i])) - logZ);
+			if (d < bestDist) {
+				bestDist = d;
+				bestIdx = i;
+			}
+		}
+		return bestIdx;
 	}
 
 	public void attach(UavClientEntity uav) {
@@ -405,6 +470,8 @@ public final class UavCameraState {
 		UavStateEntry curr = uav.currEntry();
 		this.feedMode = resolved;
 		this.zoomIndex = 0;
+		this.targetZoomFactor = 1.0f;
+		this.smoothZoomFactor = 1.0f;
 		this.flirActive = false;
 		this.acroMode = resolved == CameraFeedMode.FPV_CAM;
 		this.nadirMode = false;
@@ -475,6 +542,7 @@ public final class UavCameraState {
 				this.predictor.reset();
 			}
 		}
+		this.smoothCamTiltDeg = this.camTiltDeg;
 	}
 
 	public void detach() {
@@ -501,6 +569,9 @@ public final class UavCameraState {
 		this.frozenImpactPose = null;
 		this.lastComputedPose = null;
 		this.zoomIndex = 0;
+		this.targetZoomFactor = 1.0f;
+		this.smoothZoomFactor = 1.0f;
+		this.smoothCamTiltDeg = FPV_DEFAULT_CAM_TILT_DEG;
 		this.flirActive = false;
 		this.acroMode = false;
 		this.nadirMode = false;
@@ -557,7 +628,15 @@ public final class UavCameraState {
 			return 0;
 		}
 		float[] table = zoomDivisors(feedMode);
-		zoomIndex = Math.clamp(zoomIndex + (delta > 0 ? 1 : -1), 0, table.length - 1);
+		float maxZoom = table[table.length - 1];
+		float step = (float) Math.pow(ZOOM_SCROLL_STEP_FACTOR, delta);
+		targetZoomFactor = Math.clamp(targetZoomFactor() * step, 1.0f, maxZoom);
+		if (targetZoomFactor < 1.02f) {
+			targetZoomFactor = 1.0f;
+		} else if (maxZoom - targetZoomFactor < 0.05f) {
+			targetZoomFactor = maxZoom;
+		}
+		zoomIndex = nearestZoomIndex(table, targetZoomFactor);
 		return zoomIndex;
 	}
 
@@ -568,9 +647,11 @@ public final class UavCameraState {
 		float[] table = zoomDivisors(feedMode);
 		if (table.length <= 1) {
 			zoomIndex = 0;
+			targetZoomFactor = 1.0f;
 			return 0;
 		}
 		zoomIndex = (zoomIndex + 1) % table.length;
+		targetZoomFactor = table[zoomIndex];
 		return zoomIndex;
 	}
 
@@ -964,6 +1045,7 @@ public final class UavCameraState {
 			}
 		}
 
+		stepZoomSmoothing(dtS);
 		float dAng = Math.abs(wrapAngleRad(curr.yawRad() - prev.yawRad()))
 			+ Math.abs(wrapAngleRad(curr.pitchRad() - prev.pitchRad()))
 			+ Math.abs(wrapAngleRad(curr.rollRad() - prev.rollRad()));
@@ -1003,7 +1085,7 @@ public final class UavCameraState {
 		switch (feedMode) {
 			case FPV_CAM -> {
 				Quaternionf qCam = new Quaternionf(bodyRot)
-					.rotateX((float) Math.toRadians(camTiltDeg));
+					.rotateX((float) Math.toRadians(smoothCamTiltDeg));
 				if (!shake.isZero()) {
 					qCam.rotateYXZ(
 						(float) Math.toRadians(-shake.yawDeg()),

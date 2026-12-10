@@ -226,6 +226,17 @@ final class ConcussionAndBlastWaveTest {
 		}
 		assertEquals(0.0f, shake.gunfireSwayIntensity(), 1e-5f);
 		assertEquals(ShakeOffset.ZERO, shake.sampleWithSway(0.05f, 0.0f, 1.0f));
+
+		// Helmet ricochet / direct stop triggers real concussion flash + tinnitus + FOV punch, respecting enclosed immunity.
+		ConcussionController helmetConc = new ConcussionController();
+		helmetConc.applyHelmetImpact(true, 0.56f, 0.52f, true);
+		assertEquals(0.0f, helmetConc.intensity(), 1e-6f, "enclosed vehicle seat must stay immune to helmet impact concussion");
+		helmetConc.applyHelmetImpact(true, 0.56f, 0.52f, false);
+		assertTrue(helmetConc.intensity() >= 0.55f, "helmet ricochet must drive strong concussion intensity > 0.28 mild cap");
+		assertTrue(helmetConc.flashIntensity() >= 0.50f, "helmet ricochet must emit cranial stun flash");
+		assertTrue(helmetConc.consumePendingAcousticRingGain() >= 0.70f, "helmet ricochet must trigger immediate tinnitus ring");
+		shake.addFovKick(2.2f, 0.18f);
+		assertTrue(shake.sampleFovKickDeg(false) >= 2.0f, "armor/helmet hit must drive crisp 1P FOV impact punch");
 	}
 
 	@Test

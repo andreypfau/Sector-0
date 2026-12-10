@@ -1870,7 +1870,10 @@ public final class ClientWorldState {
 			case PlayerCombatFlinch m -> pushBounded(pendingCombatFlinches, m, MAX_PENDING_EVENTS);
 			case PlayerGearSync m -> playerGearByEntity.put(m.entityId(), m);
 			case BackpackContentsSync m -> latestBackpackContents = m;
-			case ArmorImpactEvent m -> pushBounded(pendingArmorImpacts, m, MAX_PENDING_EVENTS);
+			case ArmorImpactEvent m -> {
+				removeNearestWeaponBullet(m.pos(), -1, 8.0);
+				pushBounded(pendingArmorImpacts, m, MAX_PENDING_EVENTS);
+			}
 		}
 		for (Consumer<ServerMessage> listener : applyListeners) {
 			listener.accept(msg);

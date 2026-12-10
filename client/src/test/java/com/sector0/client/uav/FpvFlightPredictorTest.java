@@ -145,10 +145,18 @@ class FpvFlightPredictorTest {
 
 		UavCameraState cam28x = new UavCameraState();
 		cam28x.onServerMessage(telemetryFor(71, 2), world);
-		cam28x.adjustZoom(1);
-		cam28x.adjustZoom(1);
-		cam28x.adjustZoom(1);
-		assertEquals(28.0f, cam28x.currentZoomFactor(), 1e-4f);
+		cam28x.cycleZoom();
+		cam28x.cycleZoom();
+		cam28x.cycleZoom();
+		assertEquals(28.0f, cam28x.targetZoomFactor(), 1e-4f);
+		// Verify smooth log-space zoom ramp (no 1-frame snap) before settling at 28x.
+		cam28x.stepZoomSmoothing(0.05f);
+		float midZoom = cam28x.currentZoomFactor();
+		assertTrue(midZoom > 1.5f && midZoom < 20.0f, "drone zoom must glide smoothly instead of snapping, got " + midZoom);
+		for (int i = 0; i < 60; i++) {
+			cam28x.stepZoomSmoothing(0.05f);
+		}
+		assertEquals(28.0f, cam28x.currentZoomFactor(), 1e-3f);
 		float yawStart28x = cam28x.predictedMavicYawRad();
 		float pitchStart28x = cam28x.camTiltDeg();
 		cam28x.consumeMouseDelta(6.0, 6.0);

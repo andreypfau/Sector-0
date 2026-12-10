@@ -810,9 +810,9 @@ public final class ArticulatedPlayerRenderer {
 			case Sector0Messages.BODY_ACTION_DRAW -> 0.70f;
 			case Sector0Messages.BODY_ACTION_DRAW_FIRST -> 1.30f;
 			case Sector0Messages.BODY_ACTION_RELOAD_TAC ->
-				WeaponAssetRegistry.ID_M4A1_BLOCK2.equals(heldWeaponId) ? 3.65f : 3.75f;
+				WeaponAssetRegistry.ID_M4A1_BLOCK2.equals(heldWeaponId) ? 2.05f : 2.15f;
 			case Sector0Messages.BODY_ACTION_RELOAD_DRY ->
-				WeaponAssetRegistry.ID_M4A1_BLOCK2.equals(heldWeaponId) ? 4.10f : 4.25f;
+				WeaponAssetRegistry.ID_M4A1_BLOCK2.equals(heldWeaponId) ? 2.40f : 2.60f;
 			case Sector0Messages.BODY_ACTION_MAG_CHECK -> 1.55f;
 			case Sector0Messages.BODY_ACTION_INSPECT -> 2.40f;
 			case Sector0Messages.BODY_ACTION_FIRE_MODE -> 0.28f;
@@ -1089,7 +1089,7 @@ public final class ArticulatedPlayerRenderer {
 		}
 		WeaponWorldRenderer.PreparedThirdPersonWeapon preparedWeapon = null;
 		if (input.holdingFirearm() && !gearHandsBusy && !parkour3P && !input.downed()) {
-			preparedWeapon = WeaponWorldRenderer.prepareThirdPersonWeaponArticulated(state, skel, input, slim);
+			preparedWeapon = WeaponWorldRenderer.prepareThirdPersonWeaponArticulated(state, skel, input, slim, isGuiPreview);
 			if (preparedWeapon != null) {
 				var p = preparedWeapon.placement();
 				float supportIkBlend = p.twoHanded() ? 1.0f : 0.0f;
@@ -2188,7 +2188,8 @@ public final class ArticulatedPlayerRenderer {
 		boolean prone = ws.getLocalStance() == PlayerStance.PRONE;
 		float proneT = ws.physics().proneProgress01();
 		if (prone && proneT < 0.01f) {
-			proneT = 1.0f;
+			// Avoid 1-frame snap to 1.0f on frame 0 of a live stand/sprint -> prone dive!
+			proneT = ws.physics().stanceTransitionProgress01() < 0.999f ? 0.002f : 1.0f;
 		}
 		float kneeTuck = prone ? computeProneNarrowNicheKneeTuck(player.getX(), player.getY(), player.getZ(), bodyYawDeg, solid) : 0.0f;
 		float[] localRoll = ArticulatedPlayerPose.projectWorldDirToBodyLocal(

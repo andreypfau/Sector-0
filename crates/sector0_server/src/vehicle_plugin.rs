@@ -927,6 +927,8 @@ pub struct VehicleOccupant {
     pub role: SeatRole,
 }
 
+pub const MAX_STRATEGIC_STREAM_RADIUS: u8 = 64;
+
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StrategicCameraView {
     pub center: SectionPos,
@@ -3622,7 +3624,7 @@ pub(crate) fn process_vehicle_client_packets(
                     .remove::<UavCameraStreamActive>();
                 let cx = msg.chunk_x.clamp(-1_875_000, 1_875_000);
                 let cz = msg.chunk_z.clamp(-1_875_000, 1_875_000);
-                let radius = msg.radius.clamp(6, 22);
+                let radius = msg.radius.clamp(6, MAX_STRATEGIC_STREAM_RADIUS);
                 commands.entity(pkt.entity).insert(StrategicCameraView {
                     center: SectionPos::new(cx, 0, cz),
                     radius,
@@ -7084,7 +7086,10 @@ fn guard_strategic_camera_operator_position(
                 continue;
             }
             let view_dist = dist_opt.map_or(16_u8, |d| d.distance);
-            let eff_radius = cam.radius.clamp(6, 22).min(view_dist.max(16));
+            let eff_radius = cam
+                .radius
+                .clamp(6, MAX_STRATEGIC_STREAM_RADIUS)
+                .min(view_dist.max(16));
             let reach = i32::from(eff_radius.saturating_add(VIEW_MARGIN));
             let body_sec = SectionPos::from(anchor.pos);
             let body_in_cam_view =
@@ -7166,7 +7171,10 @@ fn build_strategic_chunk_view(
 ) -> ChunkTrackingView {
     let min_section_y = type_config.min_y >> SectionPos::BITS;
     let max_section_y = min_section_y + type_config.section_count as i32 - 1;
-    let eff_radius = cam.radius.clamp(6, 22).min(distance.distance.max(16));
+    let eff_radius = cam
+        .radius
+        .clamp(6, MAX_STRATEGIC_STREAM_RADIUS)
+        .min(distance.distance.max(16));
     ChunkTrackingView::with_y_bounds(
         cam.center,
         eff_radius.saturating_add(VIEW_MARGIN),

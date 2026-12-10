@@ -16,6 +16,7 @@ use mcrs_minecraft_engine_player::{player_network_id, process_movement};
 use mcrs_minecraft_engine_shared::OutboundPlayerPacket;
 use mcrs_minecraft_engine_world::entity::physics::Transform;
 use mcrs_minecraft_engine_world::entity::player::Player;
+use mcrs_minecraft_engine_world::entity::player::chunk_view::PlayerViewDistance;
 use mcrs_minecraft_engine_world::session::{Owner, PlayerSession};
 use mcrs_minecraft_engine_world::tick::TickSet;
 use mcrs_minecraft_engine_world::world::dimension::Dimension;
@@ -88,8 +89,8 @@ use crate::net_bridge::{Sector0ClientPacket, broadcast_sector0, send_sector0_to_
 use crate::npc_plugin::RagdollNpc;
 use crate::proving_ground::GROUND_SURFACE_Y;
 use crate::vehicle_plugin::{
-    NextIds, SmokeCloudEntry, SmokeClouds, StrategicCameraView, Vehicle, VehicleCatalog,
-    VehicleIndex, VehicleOccupant, compute_vehicle_bones,
+    MAX_STRATEGIC_STREAM_RADIUS, NextIds, SmokeCloudEntry, SmokeClouds, StrategicCameraView,
+    Vehicle, VehicleCatalog, VehicleIndex, VehicleOccupant, compute_vehicle_bones,
 };
 
 const FIXED_TICK_DT_S: f32 = 0.05;
@@ -120,8 +121,14 @@ const UAV_CMD_RETARGET: u8 = 1;
 const UAV_CMD_ABORT_SELF_DESTRUCT: u8 = 2;
 const UAV_CMD_RTH: u8 = 3;
 
-const UAV_CAMERA_STREAM_RADIUS: u8 = 7;
-const UAV_CAMERA_STREAM_HYSTERESIS_CHUNKS: i32 = 3;
+const UAV_CAMERA_DEFAULT_STREAM_RADIUS: u8 = 16;
+const UAV_CAMERA_STREAM_HYSTERESIS_CHUNKS: i32 = 1;
+
+fn resolve_uav_stream_radius(view_dist: Option<&PlayerViewDistance>) -> u8 {
+    view_dist
+        .map_or(UAV_CAMERA_DEFAULT_STREAM_RADIUS, |d| d.distance)
+        .clamp(6, MAX_STRATEGIC_STREAM_RADIUS)
+}
 const FIBER_GROUND_SCAN_MAX_M: f64 = 64.0;
 const MAX_FIBER_DRAPE_RAYS_PER_TICK: usize = 6;
 const TELEMETRY_AGL_SCAN_MAX_M: f64 = 220.0;
@@ -1860,6 +1867,7 @@ fn attach_operator_live_camera(
     player: Entity,
     owner_session: PlayerSession,
     target_id: u32,
+    stream_radius: u8,
     catalog: &UavCatalog,
     registry: &mut UavRegistry,
     view: Option<&DimensionView<'_>>,
@@ -1884,12 +1892,13 @@ fn attach_operator_live_camera(
     let sec = SectionPos::from(bevy_math::DVec3::new(focus.x, 0.0, focus.z));
     let cx = sec.x.clamp(-1_875_000, 1_875_000);
     let cz = sec.z.clamp(-1_875_000, 1_875_000);
+    let clamped_radius = stream_radius.clamp(6, MAX_STRATEGIC_STREAM_RADIUS);
     registry.live_cameras.insert(player, target_id);
     registry.last_stream_chunk.insert(player, (cx, cz));
     commands.entity(player).insert((
         StrategicCameraView {
             center: SectionPos::new(cx, 0, cz),
-            radius: UAV_CAMERA_STREAM_RADIUS,
+            radius: clamped_radius,
         },
         UavCameraStreamActive,
     ));
@@ -1994,6 +2003,7 @@ struct UavPacketAux<'w, 's> {
     table: Option<Res<'w, mcrs_minecraft_item_table::ItemTable>>,
     vanilla_req: Option<Res<'w, mcrs_minecraft_vanilla_inventory::VanillaInventoryRequests>>,
     eq_src: Option<Res<'w, crate::equipment_items::EquipmentRequestSource>>,
+    view_distances: Query<'w, 's, &'static PlayerViewDistance, With<Player>>,
 }
 
 type TickStackRem = HashMap<Entity, u8>;
@@ -2522,6 +2532,7 @@ fn process_uav_packets(
             ClientMessage::UavCameraSwitch(msg) => handle_camera_switch(
                 pkt.entity,
                 msg,
+                resolve_uav_stream_radius(aux.view_distances.get(pkt.entity).ok()),
                 &catalog,
                 &mut registry,
                 &players,
@@ -3294,10 +3305,12 @@ fn handle_equipment_action(
                 sessions,
                 packets,
             );
+            let stream_radius = resolve_uav_stream_radius(aux.view_distances.get(player).ok());
             attach_operator_live_camera(
                 player,
                 owner.0,
                 uav_id,
+                stream_radius,
                 catalog,
                 registry,
                 view,
@@ -4362,6 +4375,7 @@ fn handle_payload_drop(
 fn handle_camera_switch(
     player: Entity,
     msg: &UavCameraSwitchMsg,
+    stream_radius: u8,
     catalog: &UavCatalog,
     registry: &mut UavRegistry,
     players: &UavPlayerQuery<'_, '_>,
@@ -4450,6 +4464,7 @@ fn handle_camera_switch(
         player,
         owner.0,
         target_id,
+        stream_radius,
         catalog,
         registry,
         view,
@@ -6858,6 +6873,7 @@ struct UavPostSyncContext<'w, 's> {
     custom_data: Query<'w, 's, &'static CustomData>,
     hands: Option<Res<'w, PlayerGrenadeHands>>,
     intel: Option<Res<'w, TacticalIntelState>>,
+    view_distances: Query<'w, 's, &'static PlayerViewDistance, With<Player>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7108,7 +7124,8 @@ fn uav_post_tick_sync(
         );
     }
 
-    // Update StrategicCameraView center only when crossing the 3-chunk hysteresis deadband.
+    // Update StrategicCameraView on every chunk boundary (or live render-distance change)
+    // using the operator's actual PlayerViewDistance so UAV view loads uniformly without shrinking ViewArea.
     let live_pairs: Vec<(Entity, u32)> = registry
         .live_cameras
         .iter()
@@ -7120,18 +7137,24 @@ fn uav_post_tick_sync(
             let sec = SectionPos::from(bevy_math::DVec3::new(focus.x, 0.0, focus.z));
             let cx = sec.x.clamp(-1_875_000, 1_875_000);
             let cz = sec.z.clamp(-1_875_000, 1_875_000);
-            let needs_update = registry
+            let target_radius =
+                resolve_uav_stream_radius(sync_ctx.view_distances.get(player).ok());
+            let current_radius = players
+                .get(player)
+                .ok()
+                .and_then(|(_, _, _, _, _, _, _, _, _, strat_view)| strat_view.map(|v| v.radius));
+            let chunk_moved = registry
                 .last_stream_chunk
                 .get(&player)
                 .is_none_or(|&(px, pz)| {
                     (cx - px).abs().max((cz - pz).abs()) >= UAV_CAMERA_STREAM_HYSTERESIS_CHUNKS
                 });
-            if needs_update {
+            if chunk_moved || current_radius != Some(target_radius) {
                 registry.last_stream_chunk.insert(player, (cx, cz));
                 commands.entity(player).insert((
                     StrategicCameraView {
                         center: SectionPos::new(cx, 0, cz),
-                        radius: UAV_CAMERA_STREAM_RADIUS,
+                        radius: target_radius,
                     },
                     UavCameraStreamActive,
                 ));

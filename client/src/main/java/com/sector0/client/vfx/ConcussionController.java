@@ -237,6 +237,39 @@ public final class ConcussionController {
 	}
 
 	/**
+	 * Applies a first-person cranial impact stun from a helmet ricochet or dead-on helmet stop:
+	 * drives brief white-flash glare, vestibular blur/diplopia/sway, OpenAL EFX low-pass muffling,
+	 * and immediate ear ringing without being capped to mild acoustic gunfire levels.
+	 */
+	public void applyHelmetImpact(boolean ricochet, float intensity01, float flash01, boolean seatEnclosed) {
+		if (seatEnclosed || !Float.isFinite(intensity01) || intensity01 <= 0.0f) {
+			return;
+		}
+		float c = Math.clamp(intensity01, 0.15f, 0.85f);
+		float dur = ricochet ? 3.8f : 4.6f;
+		float combined = Math.clamp(Math.max(intensity, c) + Math.min(intensity, c) * 0.20f, 0.0f, 1.0f);
+		intensity = combined;
+		peakIntensity = combined;
+		remainingDurationS = Math.clamp(Math.max(remainingDurationS, dur), MIN_DURATION_S, MAX_DURATION_S);
+		baseDurationS = remainingDurationS;
+
+		float ringC = c * (ricochet ? 0.68f : 0.60f);
+		float combinedBlast = Math.clamp(Math.max(blastIntensity, ringC) + Math.min(blastIntensity, ringC) * 0.20f, 0.0f, 1.0f);
+		blastIntensity = combinedBlast;
+		blastPeakIntensity = combinedBlast;
+		blastRemainingDurationS = Math.clamp(Math.max(blastRemainingDurationS, dur), MIN_DURATION_S, MAX_DURATION_S);
+		blastBaseDurationS = blastRemainingDurationS;
+
+		float f = Float.isFinite(flash01) ? Math.clamp(flash01, 0.0f, 0.75f) : 0.0f;
+		if (f > flashIntensity) {
+			flashPeak = f;
+			flashIntensity = f;
+			flashRemainingS = FLASH_DURATION_S;
+		}
+		pendingAcousticRingGain = Math.max(pendingAcousticRingGain, ricochet ? 0.78f : 0.68f);
+	}
+
+	/**
 	 * Triggers a brief localized optical flash glare from a detonation without inducing shell-shock
 	 * concussion, tinnitus, or audio ducking. Enclosed 3P armor receives strict 0.0 glare;
 	 * enclosed 1P day optics receive strictly localized glare capped at <= 0.22.

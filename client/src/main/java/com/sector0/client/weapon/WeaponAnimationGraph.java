@@ -104,6 +104,7 @@ public final class WeaponAnimationGraph {
 	private boolean actionCanceling = false;
 	private boolean actionStarted = false;
 	private float lastActionProgress01 = 0.0f;
+	private BoneMotion lastBaseWeaponBody = BoneMotion.ZERO;
 
 	private final List<AdditiveInstance> additives = new ArrayList<>();
 
@@ -116,7 +117,12 @@ public final class WeaponAnimationGraph {
 		baseCrossfadeElapsedS = 0.0f;
 		baseCrossfadeDurationS = 0.0f;
 		clearActionImmediate();
+		lastBaseWeaponBody = BoneMotion.ZERO;
 		additives.clear();
+	}
+
+	public BoneMotion lastBaseWeaponBody() {
+		return lastBaseWeaponBody;
 	}
 
 	public String currentBaseClip() {
@@ -355,6 +361,8 @@ public final class WeaponAnimationGraph {
 				baseCrossfadeDurationS = 0.0f;
 			}
 		}
+
+		lastBaseWeaponBody = composite.getOrDefault("weapon_body", BoneMotion.ZERO);
 
 		// 2) Advance ActionLayer, emit sound cues, and composite onto base.
 		boolean showExtraMag = false;

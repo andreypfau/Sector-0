@@ -849,7 +849,8 @@ public final class UavHudOverlay {
 		String lqStr = lqPct + "%";
 		String batStr = batPct + "% " + formatFlightTimeMmSs(remainingFuelS);
 
-		int leftDesiredW = 8 + font.width(modeStr) + 6 + font.width(sensorStr) + 6 + font.width(zoomStr)
+		int zoomSlotW = Math.max(font.width(zoomStr), font.width("28.0x"));
+		int leftDesiredW = 8 + font.width(modeStr) + 6 + font.width(sensorStr) + 6 + zoomSlotW
 			+ (nadir ? (6 + font.width("NADIR")) : 0);
 		int rightDesiredW = 10 + 11 + 3 + font.width(lqStr) + 6 + 14 + 3 + font.width(batStr);
 		MavicTopBarLayout topBar = computeMavicTopBarLayout(screenW, leftDesiredW, rightDesiredW, jitterX, jitterY);
@@ -871,7 +872,7 @@ public final class UavHudOverlay {
 		lxCursor += 3;
 		gfx.text(font, zoomStr, lxCursor, lyText, zoom > 1.05f ? COLOR_WARN : TEXT_BRIGHT);
 		if (nadir) {
-			lxCursor += font.width(zoomStr) + 3;
+			lxCursor += zoomSlotW + 3;
 			gfx.verticalLine(lxCursor, leftRect.y() + 3, leftRect.bottom() - 3, COLOR_READY);
 			lxCursor += 3;
 			gfx.text(font, "NADIR", lxCursor, lyText, COLOR_READY);

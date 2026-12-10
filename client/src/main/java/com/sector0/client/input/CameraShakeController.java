@@ -106,6 +106,24 @@ public final class CameraShakeController {
 		flinchDurationS = safeDur;
 	}
 
+	/**
+	 * Applies a crisp temporary FOV impact punch (e.g. chest armor plate blunt hit or helmet ricochet).
+	 */
+	public void addFovKick(float peakDeg, float durationS) {
+		if (!Float.isFinite(peakDeg) || peakDeg <= 0.0f) {
+			return;
+		}
+		float clamped = Math.clamp(peakDeg, 0.0f, MAX_FOV_KICK_DEG);
+		float safeDur = Float.isFinite(durationS) ? Math.clamp(durationS, 0.06f, 0.45f) : FOV_KICK_DURATION_S;
+		float activeCur = (fovKickDurationS > 0.0f && fovKickAgeS < fovKickDurationS)
+			? fovKickPeakDeg * (1.0f - fovKickAgeS / fovKickDurationS)
+			: 0.0f;
+		float prevRemaining = Math.max(0.0f, fovKickDurationS - fovKickAgeS);
+		fovKickPeakDeg = Math.min(MAX_FOV_KICK_DEG, Math.max(clamped, activeCur + clamped * 0.45f));
+		fovKickAgeS = 0.0f;
+		fovKickDurationS = Math.max(safeDur, prevRemaining);
+	}
+
 	public float trauma() {
 		return trauma;
 	}

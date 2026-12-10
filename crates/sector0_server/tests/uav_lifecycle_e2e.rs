@@ -1839,6 +1839,17 @@ fn strategic_camera_view_hysteresis_skips_redundant_inserts() {
     let (_, op_sess) =
         s.join_player_facing(OP_UUID, "HystOp", DVec3::new(0.0, ground_y, 0.0), 0.0, 0.0);
     let op = s.player_entity(op_sess);
+    // Real clients join with render distance >= 12 (up to 64); verify UAV camera honors player view distance!
+    {
+        let world = s.dim_world();
+        if let Some(mut vd) = world
+            .entity_mut(op)
+            .get_mut::<mcrs_minecraft_engine_world::entity::player::chunk_view::PlayerViewDistance>(
+            )
+        {
+            vd.distance = 16;
+        }
+    }
     assert!(s.give_item(op, ITEM_ID_MAVIC_3T, 1, Some(1)));
     assert!(s.give_item(op, ITEM_ID_UAV_BATTERY, 1, Some(2)));
     assert!(s.give_item(op, ITEM_ID_MAVIC_RC, 1, Some(3)));
@@ -1887,55 +1898,61 @@ fn strategic_camera_view_hysteresis_skips_redundant_inserts() {
             .expect("StrategicCameraView attached");
         (*view_ref, view_ref.last_changed())
     };
-    assert_eq!(init_view.radius, 7);
+    assert!(
+        init_view.radius >= 12,
+        "UAV camera stream must honor player/default view distance (>=12) instead of shrinking to 7, got {}",
+        init_view.radius
+    );
     assert_eq!((init_view.center.x, init_view.center.z), (0, -1));
 
+    // Sub-chunk movement within chunk (0, -1) must NOT redundantly re-insert StrategicCameraView.
     {
         let world = s.dim_world();
         let mut reg = world.resource_mut::<UavRegistry>();
         if let UavFlightDynamics::Quad(q) = &mut reg.find_uav_mut(uav_id).unwrap().dynamics {
-            q.pos = GlamDVec3::new(36.0, ground_y + 15.0, -0.75);
+            q.pos = GlamDVec3::new(10.0, ground_y + 15.0, -0.75);
             q.prev_pos = q.pos;
         }
     }
     s.ticks_all(4);
-    let (after_2_chunks, after_2_tick) = {
+    let (after_same_chunk, after_same_tick) = {
         let world = s.dim_world();
         let view_ref = world.entity(op).get_ref::<StrategicCameraView>().unwrap();
         (*view_ref, view_ref.last_changed())
     };
     assert_eq!(
-        (after_2_chunks.center.x, after_2_chunks.center.z),
+        (after_same_chunk.center.x, after_same_chunk.center.z),
         (0, -1),
-        "2-chunk UAV shift must stay inside 3-chunk hysteresis deadband without shifting StrategicCameraView"
+        "intra-chunk UAV movement must keep StrategicCameraView anchored at (0, -1)"
     );
     assert_eq!(
-        after_2_tick, init_change_tick,
-        "2-chunk UAV shift must NOT redundantly re-insert / trigger Changed<StrategicCameraView>"
+        after_same_tick, init_change_tick,
+        "intra-chunk UAV movement must NOT redundantly re-insert / trigger Changed<StrategicCameraView>"
     );
 
+    // Crossing a single chunk boundary immediately shifts StrategicCameraView for uniform radial streaming.
     {
         let world = s.dim_world();
         let mut reg = world.resource_mut::<UavRegistry>();
         if let UavFlightDynamics::Quad(q) = &mut reg.find_uav_mut(uav_id).unwrap().dynamics {
-            q.pos = GlamDVec3::new(52.0, ground_y + 15.0, -0.75);
+            q.pos = GlamDVec3::new(20.0, ground_y + 15.0, -0.75);
             q.prev_pos = q.pos;
         }
     }
     s.ticks_all(2);
-    let (after_3_chunks, after_3_tick) = {
+    let (after_1_chunk, after_1_tick) = {
         let world = s.dim_world();
         let view_ref = world.entity(op).get_ref::<StrategicCameraView>().unwrap();
         (*view_ref, view_ref.last_changed())
     };
     assert_eq!(
-        (after_3_chunks.center.x, after_3_chunks.center.z),
-        (3, -1),
-        "3-chunk UAV shift must update StrategicCameraView center"
+        (after_1_chunk.center.x, after_1_chunk.center.z),
+        (1, -1),
+        "1-chunk UAV shift must immediately update StrategicCameraView center for uniform radial chunk loading"
     );
     assert_ne!(
-        after_3_tick, init_change_tick,
-        "3-chunk UAV shift must update StrategicCameraView and advance its change tick"
+        after_1_tick, init_change_tick,
+        "1-chunk UAV shift must update StrategicCameraView and advance its change tick"
     );
 }
 

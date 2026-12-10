@@ -106,9 +106,18 @@ public final class MedicalAssetRegistry {
 		}
 	}
 
-	public record Keyframe3(float timeSec, float x, float y, float z, LerpMode lerpMode) {
+	public record Keyframe3(
+		float timeSec,
+		float x, float y, float z,
+		float preX, float preY, float preZ,
+		LerpMode lerpMode
+	) {
+		public Keyframe3(float timeSec, float x, float y, float z, LerpMode lerpMode) {
+			this(timeSec, x, y, z, x, y, z, lerpMode);
+		}
+
 		public Keyframe3(float timeSec, float x, float y, float z) {
-			this(timeSec, x, y, z, LerpMode.LINEAR);
+			this(timeSec, x, y, z, x, y, z, LerpMode.LINEAR);
 		}
 
 		public Keyframe3 {
@@ -658,8 +667,9 @@ public final class MedicalAssetRegistry {
 			}
 			float[] v = extractVec3(entry.getValue());
 			if (v != null) {
+				float[] pre = extractPreVec3(entry.getValue(), v);
 				LerpMode mode = extractLerpMode(entry.getValue());
-				out.add(new Keyframe3(t, v[0], v[1], v[2], mode));
+				out.add(new Keyframe3(t, v[0], v[1], v[2], pre[0], pre[1], pre[2], mode));
 			}
 		}
 		out.sort(Comparator.comparingDouble(Keyframe3::timeSec));
@@ -764,6 +774,19 @@ public final class MedicalAssetRegistry {
 		return null;
 	}
 
+	private static float[] extractPreVec3(JsonElement elem, float[] fallbackPost) {
+		if (elem != null && elem.isJsonObject()) {
+			JsonObject o = elem.getAsJsonObject();
+			if (o.has("pre")) {
+				float[] pre = extractVec3(o.get("pre"));
+				if (pre != null) {
+					return pre;
+				}
+			}
+		}
+		return fallbackPost;
+	}
+
 	private static float safeFloat(JsonElement e) {
 		if (e == null || !e.isJsonPrimitive()) {
 			return 0.0f;
@@ -813,7 +836,10 @@ public final class MedicalAssetRegistry {
 		for (int i = 0; i < n - 1; i++) {
 			Keyframe3 a = track.get(i);
 			Keyframe3 b = track.get(i + 1);
-			if (timeSec >= a.timeSec() && timeSec <= b.timeSec()) {
+			boolean inSeg = (i < n - 2)
+				? (timeSec >= a.timeSec() && timeSec < b.timeSec())
+				: (timeSec >= a.timeSec() && timeSec <= b.timeSec());
+			if (inSeg) {
 				Keyframe3 p0;
 				if (i > 0) {
 					p0 = track.get(i - 1);
@@ -841,12 +867,12 @@ public final class MedicalAssetRegistry {
 	}
 
 	private static Keyframe3 shiftKeyframeTime(Keyframe3 k, float dt) {
-		return new Keyframe3(k.timeSec() + dt, k.x(), k.y(), k.z(), k.lerpMode());
+		return new Keyframe3(k.timeSec() + dt, k.x(), k.y(), k.z(), k.preX(), k.preY(), k.preZ(), k.lerpMode());
 	}
 
 	private static float[] evalSegment(Keyframe3 p0, Keyframe3 a, Keyframe3 b, Keyframe3 p3, float timeSec) {
 		float dt1 = b.timeSec() - a.timeSec();
-		if (dt1 <= 1e-5f) {
+		if (dt1 <= 1e-5f || timeSec >= b.timeSec() - 1e-6f) {
 			return new float[] {b.x(), b.y(), b.z()};
 		}
 		float alpha = Math.clamp((timeSec - a.timeSec()) / dt1, 0.0f, 1.0f);
@@ -855,16 +881,16 @@ public final class MedicalAssetRegistry {
 			float dt0 = Math.max(0.0f, a.timeSec() - p0.timeSec());
 			float dt2 = Math.max(0.0f, p3.timeSec() - b.timeSec());
 			return new float[] {
-				monotoneNonUniformHermite(p0.x(), a.x(), b.x(), p3.x(), dt0, dt1, dt2, alpha),
-				monotoneNonUniformHermite(p0.y(), a.y(), b.y(), p3.y(), dt0, dt1, dt2, alpha),
-				monotoneNonUniformHermite(p0.z(), a.z(), b.z(), p3.z(), dt0, dt1, dt2, alpha)
+				monotoneNonUniformHermite(p0.x(), a.x(), b.preX(), p3.preX(), dt0, dt1, dt2, alpha),
+				monotoneNonUniformHermite(p0.y(), a.y(), b.preY(), p3.preY(), dt0, dt1, dt2, alpha),
+				monotoneNonUniformHermite(p0.z(), a.z(), b.preZ(), p3.preZ(), dt0, dt1, dt2, alpha)
 			};
 		}
 		float t = mode == LerpMode.CUBIC_IN_OUT ? (alpha * alpha * (3.0f - 2.0f * alpha)) : alpha;
 		return new float[] {
-			a.x() + (b.x() - a.x()) * t,
-			a.y() + (b.y() - a.y()) * t,
-			a.z() + (b.z() - a.z()) * t
+			a.x() + (b.preX() - a.x()) * t,
+			a.y() + (b.preY() - a.y()) * t,
+			a.z() + (b.preZ() - a.z()) * t
 		};
 	}
 

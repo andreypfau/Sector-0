@@ -215,6 +215,8 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	private static float crawlFoleyAccumS;
 	private static int crawlStrokeParity;
 	private static float lastTrackedLocalHp = -1.0f;
+	private static int lastTrackedLocalWoundCount = 0;
+	private static long lastLocalArmorStopMs = 0L;
 	private static int hitFlinchParity = 1;
 
 	public static ClientWorldState worldState() {
@@ -815,24 +817,8 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		}
 		ws.stepVisualTimers(0.05f, adsTimeMult, medAdsMult, horizSpeedMps, inRain, inWater);
 
-		// Drain phase-timed reload, bolt-lock, fire-selector, and tactical-device foley audio cues.
-		for (WeaponFoleyCue cue : ws.drainPendingFoleyCues()) {
-			net.minecraft.sounds.SoundEvent sfx = switch (cue.kind()) {
-				case WeaponClientState.FOLEY_MAG_OUT -> Sector0AudioEngine.WEAPON_MAG_OUT;
-				case WeaponClientState.FOLEY_MAG_IN -> Sector0AudioEngine.WEAPON_MAG_IN;
-				case WeaponClientState.FOLEY_AK_BOLT_RACK -> Sector0AudioEngine.WEAPON_AK_BOLT_RACK;
-				case WeaponClientState.FOLEY_M4_BOLT_RELEASE -> Sector0AudioEngine.WEAPON_M4_BOLT_RELEASE;
-				case WeaponClientState.FOLEY_BOLT_LOCK_M4 -> Sector0AudioEngine.WEAPON_BOLT_LOCK_M4;
-				case WeaponClientState.FOLEY_SELECTOR_CLICK -> Sector0AudioEngine.WEAPON_SELECTOR_CLICK;
-				case WeaponClientState.FOLEY_TACTICAL_SWITCH -> Sector0AudioEngine.WEAPON_TACTICAL_SWITCH;
-				default -> null;
-			};
-			if (sfx != null) {
-				float vol = (cue.kind() == WeaponClientState.FOLEY_SELECTOR_CLICK
-					|| cue.kind() == WeaponClientState.FOLEY_TACTICAL_SWITCH) ? 0.72f : 0.92f;
-				AUDIO_ENGINE.playWeaponFoley(client, sfx, vol, cue.isM4() ? 1.03f : 0.98f);
-			}
-		}
+		// Note: weapon foley cues (mag_out, mag_in, mag_seat/slap, bolt_rack, bolt_close, draw, put_away)
+		// are drained and played cleanly by AUDIO_ENGINE.tickWeaponFoleyCues() with all 11 cues mapped.
 
 		// Surface-aware prone crawl foley, diegetic jump-effort exhale & grounded landing gear thud — works BOTH armed AND unarmed!
 		if (WORLD_STATE.localSeat().isEmpty() && !UavCameraState.shared().isActive()) {
@@ -1186,13 +1172,80 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			AUDIO_ENGINE.playGearFoley(client, foley);
 		}
 
-		// Drain 0x3E ArmorImpactEvent: material-specific sparks/ceramic dust, ricochet clang & mild helmet ringing
+		// Drain 0x3E ArmorImpactEvent: material-specific sparks/dust, 1P/3P audio & first-person armor/helmet feedback
 		for (ArmorImpactEvent ev : WORLD_STATE.drainPendingArmorImpacts()) {
 			MUZZLE_BLAST_POOL.onArmorImpact(ev);
 			AUDIO_ENGINE.playArmorImpact(client, ev);
-			if (ev.outcome() == 2 && ev.bodyZone() == 0 && ev.targetEntityId() == localId) {
-				ConcussionController.shared().addAcousticMild(0.45f);
+			if (ev.targetEntityId() == localId && client.player != null) {
+				applyLocalArmorImpactFeedback(client, ev, System.currentTimeMillis());
 			}
+		}
+	}
+
+	private static void applyLocalArmorImpactFeedback(Minecraft client, ArmorImpactEvent ev, long nowMs) {
+		int zone = ev.bodyZone();
+		int outcome = ev.outcome();
+		if (outcome != 0 && outcome != 2) {
+			return;
+		}
+		boolean seatEnclosed = ConcussionController.isLocalPlayerEnclosed(WORLD_STATE, ASSET_REGISTRY);
+		WeaponClientState ws = WORLD_STATE.weaponState();
+		double yawRad = Math.toRadians(client.player.getYRot());
+		float fwdX = (float) -Math.sin(yawRad);
+		float fwdZ = (float) Math.cos(yawRad);
+		float rightX = (float) -Math.cos(yawRad);
+		float rightZ = (float) -Math.sin(yawRad);
+		float[] n = ev.normal();
+		float nx = (n != null && n.length >= 3 && Float.isFinite(n[0])) ? n[0] : -fwdX;
+		float nz = (n != null && n.length >= 3 && Float.isFinite(n[2])) ? n[2] : -fwdZ;
+		// Outward surface normal projected into camera basis (+localRight = hit came from right side).
+		float localRight = Math.clamp(nx * rightX + nz * rightZ, -1.0f, 1.0f);
+		float localFwd = Math.clamp(nx * fwdX + nz * fwdZ, -1.0f, 1.0f);
+		float sideSign = Math.abs(localRight) > 0.12f ? Math.signum(localRight) : (hitFlinchParity = -hitFlinchParity);
+		float awaySign = -sideSign;
+
+		if (zone == 0 && outcome == 2) {
+			// Helmet ricochet: cranial stun flash, concussion blur/diplopia/sway + ear ringing + sharp head snap + sparks.
+			ConcussionController.shared().applyHelmetImpact(true, 0.56f, 0.52f, seatEnclosed);
+			CAMERA_SHAKE.addTrauma(0.30f);
+			CAMERA_SHAKE.addFlinchKick(-2.4f, awaySign * 3.8f, awaySign * 5.8f, 0.36f);
+			CAMERA_SHAKE.addFovKick(2.2f, 0.18f);
+			WeaponShaderBridge.addSuppressionPulse(0.48f);
+			ws.physics().triggerFlybyFlinch(awaySign, 0.85f);
+			// Spawn glancing peripheral spark streaks just ahead of the visor edge so the player sees the ricochet in 1P.
+			double eyeX = client.player.getX() + fwdX * 0.42 + rightX * (sideSign * 0.24);
+			double eyeY = client.player.getEyeY() + 0.08;
+			double eyeZ = client.player.getZ() + fwdZ * 0.42 + rightZ * (sideSign * 0.24);
+			MUZZLE_BLAST_POOL.spawnSmallArmsSparkFan(
+				eyeX, eyeY, eyeZ,
+				fwdX * 0.55f + rightX * (awaySign * 0.80f), 0.18f, fwdZ * 0.55f + rightZ * (awaySign * 0.80f),
+				8, 6.2f
+			);
+		} else if (zone == 0) {
+			// Direct non-ricochet helmet stop: heavier concussion bell-ringing + blunt head jolt (suppresses blood flash).
+			lastLocalArmorStopMs = nowMs;
+			ConcussionController.shared().applyHelmetImpact(false, 0.66f, 0.38f, seatEnclosed);
+			CAMERA_SHAKE.addTrauma(0.36f);
+			CAMERA_SHAKE.addFlinchKick(localFwd * 2.8f - 1.8f, awaySign * 2.2f, awaySign * 4.5f, 0.42f);
+			CAMERA_SHAKE.addFovKick(2.6f, 0.20f);
+			WeaponShaderBridge.addSuppressionPulse(0.60f);
+			ws.physics().triggerFlybyFlinch(awaySign, 0.80f);
+		} else if (outcome == 0) {
+			// Body armor / ballistic plate bullet absorption: wind-knocked-out chest punch + dark vignette (no blood capillaries).
+			lastLocalArmorStopMs = nowMs;
+			float pitchPunch = (localFwd >= 0.0f ? -2.2f : 2.6f) + 0.6f;
+			CAMERA_SHAKE.addTrauma(0.24f);
+			CAMERA_SHAKE.addFlinchKick(pitchPunch, awaySign * 1.9f, awaySign * 3.4f, 0.34f);
+			CAMERA_SHAKE.addFovKick(2.0f, 0.16f);
+			WeaponShaderBridge.addSuppressionPulse(0.55f);
+			ws.physics().triggerFlybyFlinch(awaySign, 0.68f);
+		} else {
+			// Steel chest plate ricochet: lighter chest kick + peripheral steel spall sparks.
+			CAMERA_SHAKE.addTrauma(0.16f);
+			CAMERA_SHAKE.addFlinchKick(-1.3f, awaySign * 1.4f, awaySign * 2.3f, 0.26f);
+			CAMERA_SHAKE.addFovKick(1.3f, 0.14f);
+			WeaponShaderBridge.addSuppressionPulse(0.34f);
+			ws.physics().triggerFlybyFlinch(awaySign, 0.50f);
 		}
 	}
 
@@ -1341,6 +1394,11 @@ public final class Sector0ClientMod implements ClientModInitializer {
 	private static void onServerMessageRadio(ServerMessage msg) {
 		RADIO_CLIENT_STATE.onServerMessage(msg);
 		switch (msg) {
+			case ArmorImpactEvent ev -> {
+				if (ev.targetEntityId() == WORLD_STATE.localPlayerEntityId() && ev.outcome() == 0) {
+					lastLocalArmorStopMs = System.currentTimeMillis();
+				}
+			}
 			case RadioUdpSession session -> {
 				InetAddress serverAddr = resolveServerAddress(Minecraft.getInstance());
 				RADIO_UDP_CLIENT.configureSession(serverAddr, session.udpPort(), session.sessionToken());
@@ -1357,26 +1415,38 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			case MedicalDetailedState det -> {
 				if (det.entityId() == WORLD_STATE.localPlayerEntityId()) {
 					float newHp = MedicalClientState.totalHp(det.zones());
+					int newWoundCount = 0;
+					for (var z : det.zones()) {
+						newWoundCount += z.wounds().size();
+					}
 					if (det.lifeState() == LifeStateKind.DEAD) {
 						lastTrackedLocalHp = -1.0f;
+						lastTrackedLocalWoundCount = 0;
+						lastLocalArmorStopMs = 0L;
 					} else {
 						if (lastTrackedLocalHp > 0.0f) {
 							float drop = lastTrackedLocalHp - newHp;
 							if (drop >= 2.0f) {
-								float sev = Math.clamp(0.35f + drop / 65.0f, 0.35f, 1.0f);
-								hitFlinchParity = -hitFlinchParity;
-								MedicalShaderBridge.triggerHitFlash(sev);
-								WeaponShaderBridge.addSuppressionPulse(sev * 0.45f);
-								CAMERA_SHAKE.addTrauma(0.18f * sev);
-								CAMERA_SHAKE.addFlinchKick(
-									-1.75f * sev,
-									hitFlinchParity * 1.45f * sev,
-									hitFlinchParity * 3.25f * sev,
-									0.32f
-								);
+								// Skip crimson blood capillary flash when blunt HP drop came from a stopped armor/helmet hit.
+								boolean recentArmorStop = (System.currentTimeMillis() - lastLocalArmorStopMs) < 280L
+									&& newWoundCount <= lastTrackedLocalWoundCount;
+								if (!recentArmorStop) {
+									float sev = Math.clamp(0.35f + drop / 65.0f, 0.35f, 1.0f);
+									hitFlinchParity = -hitFlinchParity;
+									MedicalShaderBridge.triggerHitFlash(sev);
+									WeaponShaderBridge.addSuppressionPulse(sev * 0.45f);
+									CAMERA_SHAKE.addTrauma(0.18f * sev);
+									CAMERA_SHAKE.addFlinchKick(
+										-1.75f * sev,
+										hitFlinchParity * 1.45f * sev,
+										hitFlinchParity * 3.25f * sev,
+										0.32f
+									);
+								}
 							}
 						}
 						lastTrackedLocalHp = newHp;
+						lastTrackedLocalWoundCount = newWoundCount;
 					}
 					if (det.lifeState() != LifeStateKind.ALIVE) {
 						MICROPHONE_CAPTURE.setTransmitting(false);

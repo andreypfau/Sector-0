@@ -20,6 +20,7 @@
 		"LivingEntityRendererMixin",
 		"MinecraftMixin",
 		"MouseHandlerMixin",
+		"OptionsMixin",
 		"PlayerModelMixin",
 		"PostPassMixin",
 		"SoundEngineMixin",

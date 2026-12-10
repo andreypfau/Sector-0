@@ -434,12 +434,16 @@ public final class UavMissionScreen extends Screen {
 		 */
 		public UavLaunchOrder buildLaunchOrder(int launcherId, double fallbackGroundY) {
 			double[] resolvedTarget;
+			List<UavWaypointEntry> wireWaypoints;
 			if (targetPos != null) {
 				resolvedTarget = targetPos.clone();
+				wireWaypoints = waypoints;
 			} else if (!waypoints.isEmpty()) {
 				UavWaypointEntry last = waypoints.getLast();
 				double gy = Double.isFinite(fallbackGroundY) ? fallbackGroundY : SatelliteTileCache.DEFAULT_UNLOADED_Y;
 				resolvedTarget = new double[] {last.x(), gy, last.z()};
+				// Promote the final clicked waypoint exclusively to targetPos so Shahed dives directly into it.
+				wireWaypoints = waypoints.subList(0, waypoints.size() - 1);
 			} else {
 				throw new IllegalStateException("cannot build UavLaunchOrder without target or waypoint");
 			}
@@ -456,7 +460,7 @@ public final class UavMissionScreen extends Screen {
 				wireAlt,
 				wireDive,
 				wireOrbit,
-				waypoints,
+				wireWaypoints,
 				resolvedTarget
 			);
 		}
@@ -1027,6 +1031,10 @@ public final class UavMissionScreen extends Screen {
 			UavLauncherClientState launcher = activeArmedLauncher();
 			if (launcher != null && MODE_UAV_STRIKE.equals(mode) && plan.hasAnyRoutePoint()) {
 				double fallbackY = launcher.pos()[1];
+				if (plan.targetPos() == null && plan.waypointCount() > 0) {
+					UavWaypointEntry lastWp = plan.waypoints().getLast();
+					fallbackY = sampleGroundY(lastWp.x(), lastWp.z(), fallbackY);
+				}
 				UavLaunchOrder order = plan.buildLaunchOrder(launcher.launcherId(), fallbackY);
 				persistActiveLauncherPlan();
 				packetSender.accept(order);

@@ -1450,7 +1450,7 @@ public final class MuzzleBlastPool {
 		}
 	}
 
-	private void spawnSmallArmsSparkFan(
+	public void spawnSmallArmsSparkFan(
 		double x, double y, double z,
 		float dirX, float dirY, float dirZ,
 		int count, float baseSpeedMps

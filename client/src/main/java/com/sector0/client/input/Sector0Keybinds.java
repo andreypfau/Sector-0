@@ -2597,9 +2597,9 @@ public final class Sector0Keybinds {
 		lastPlayerPitchDeg = player.getXRot();
 		hasLastPlayerLook = true;
 
-		// Drain incoming 0x3B PlayerCombatFlinch packets (e.g. victim of melee bash)
+		// Drain incoming 0x3B PlayerCombatFlinch packets (e.g. victim of melee bash or armor ricochet)
 		for (PlayerCombatFlinch flinch : worldState.drainPendingCombatFlinches()) {
-			ws.applyCombatFlinch(flinch);
+			ws.applyCombatFlinch(flinch, player.getYRot());
 		}
 
 		// Tick timed put_away hotbar swap queue & flush 0x36 HolsterStart / DrawStart events
@@ -3549,10 +3549,11 @@ public final class Sector0Keybinds {
 			Sector0Network.send(new UavCameraSwitch(UavCameraState.SWITCH_CYCLE_PREV, activeUavId));
 		}
 
+		var qaUav = QaBridgeServer.controlState().sampleVehicleTick(nowMs);
 		if (consumeAllClicks(sensorMode)) {
 			uavCam.toggleFlir();
 		}
-		if (consumeAllClicks(zoomCycle)) {
+		if (consumeAllClicks(zoomCycle) || qaUav.zoomCycle()) {
 			uavCam.cycleZoom();
 		}
 		if (pendingScrollDelta != 0) {

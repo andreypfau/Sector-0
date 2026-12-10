@@ -397,6 +397,14 @@ final class Sector0AudioEngineTest {
 			Sector0AudioEngine.selectIncomingProjectileSound(false, 120.0f, -45.0f, 60.0));
 		assertEquals(Sector0AudioEngine.CASING_152_CLANG, Sector0AudioEngine.selectCasingBounceSound(152.0f));
 		assertEquals(null, Sector0AudioEngine.selectCasingBounceSound(120.0f));
+
+		// Armor absorption & helmet/steel ricochet sound routing.
+		assertEquals(Sector0AudioEngine.GEAR_RICOCHET_HELMET, Sector0AudioEngine.selectArmorImpactPrimarySound(0, 2, 0));
+		assertEquals(Sector0AudioEngine.WEAPON_RICOCHET_METAL, Sector0AudioEngine.selectArmorImpactPrimarySound(1, 2, 3));
+		assertEquals(Sector0AudioEngine.PLAYER_HELMET_BUMP, Sector0AudioEngine.selectArmorImpactPrimarySound(0, 0, 1));
+		assertEquals(Sector0AudioEngine.WEAPON_IMPACT_METAL, Sector0AudioEngine.selectArmorImpactPrimarySound(1, 0, 3));
+		assertEquals(Sector0AudioEngine.WEAPON_IMPACT_STONE, Sector0AudioEngine.selectArmorImpactPrimarySound(1, 0, 2));
+		assertEquals(Sector0AudioEngine.PLAYER_HELMET_BUMP, Sector0AudioEngine.selectArmorImpactPrimarySound(1, 0, 0));
 	}
 
 	@Test

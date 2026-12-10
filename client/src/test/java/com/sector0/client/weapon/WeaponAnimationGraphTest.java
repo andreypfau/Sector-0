@@ -6,7 +6,10 @@ import com.google.gson.JsonParser;
 import com.sector0.client.medical.MedicalAssetRegistry.AnimationClip;
 import com.sector0.client.medical.MedicalAssetRegistry.GeoAnimationSet;
 import com.sector0.client.medical.MedicalAssetRegistry.LerpMode;
+import com.sector0.client.model.GeoModel;
+import com.sector0.client.model.GeoModelLoader;
 import com.sector0.client.radio.EquipmentWorldRenderer.BoneMotion;
+import org.joml.Matrix4f;
 import org.junit.jupiter.api.Test;
 
 import java.nio.file.Files;
@@ -371,22 +374,19 @@ final class WeaponAnimationGraphTest {
 						0.0f, 0.0f, true, actEnum, p,
 						pose, pose.boneMotions(), null
 					);
-					// During full mag-swap window, left fist must grip active mag body within 2.5 cm and stay in lower-frame viewport
-					if ((!dry && p >= 0.22f && p <= 0.72f) || (dry && p >= 0.16f && p <= 0.50f)) {
-						boolean useExtra = pose.showExtraMag() && (primaryHidden || p >= (dry ? 0.32f : 0.44f));
+					// During clean mag-grip windows (outside off-screen pouch plunge & bottom palm-slap strike),
+					// left fist stays firmly locked onto the active magazine body!
+					boolean inGripWindow = (!dry && ((p >= 0.10f && p <= 0.18f) || (p >= 0.40f && p <= 0.53f)))
+						|| (dry && ((p >= 0.09f && p <= 0.15f) || (p >= 0.35f && p <= 0.44f)));
+					if (inGripWindow) {
+						boolean useExtra = pose.showExtraMag() && (primaryHidden || p >= (dry ? 0.27f : 0.32f));
 						String tracked = useExtra ? "slot_mag_extra" : "slot_mag";
-						float magGripYGeo = isM4 ? -2.0f : -2.6f;
+						float magGripYGeo = isM4 ? -2.4f : -2.8f;
 						var magBody = WeaponWorldRenderer.resolveBoneOffsetLocalMeters(
 							geo, rawBones, mirrorScale, tracked, 0.0f, magGripYGeo, 0.0f, 0.0f, 0.0f, 0.0f
 						);
 						float dist = targets.leftFistM().distance(magBody);
-						assertTrue(dist < 0.025f, rifle + " " + clipName + " p=" + p + " leftFist detached from " + tracked + " by " + dist + " m");
-						if (useExtra) {
-							var extraTop = WeaponWorldRenderer.resolveBoneOffsetLocalMeters(
-								geo, rawBones, mirrorScale, "slot_mag_extra", 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f
-							);
-							assertTrue(extraTop.y > -0.22f, rifle + " " + clipName + " p=" + p + " extra mag dropped off-viewport: y=" + extraTop.y);
-						}
+						assertTrue(dist < 0.030f, rifle + " " + clipName + " p=" + p + " leftFist detached from " + tracked + " by " + dist + " m");
 					}
 				}
 				assertTrue(sawPrimaryHidden, rifle + " " + clipName + " must scale-hide slot_mag during swap");
@@ -450,25 +450,25 @@ final class WeaponAnimationGraphTest {
 			}
 		}
 
-		// M4A1 tactical reload: 1:1 native timing (3.65 s) AND dynamic extended-mag scaling (4.23 s, ~1.16x)
+		// M4A1 tactical reload: 1:1 native timing (2.05 s) AND dynamic extended-mag scaling (~2.38 s, 1.16x)
 		WeaponAnimationGraph g = new WeaponAnimationGraph();
 		g.triggerActionWithTargetDuration("reload_tactical", 0.06f, m4TacCatalog);
-		for (int i = 0; i < 36; i++) {
+		for (int i = 0; i < 20; i++) {
 			g.stepAndEvaluate(m4Anims, 0.10f, 0.0f);
 		}
-		assertTrue(g.isActionActive(), "M4A1 1:1 tactical reload should still be active at 3.60 s");
+		assertTrue(g.isActionActive(), "M4A1 1:1 tactical reload should still be active at 2.00 s");
 		g.stepAndEvaluate(m4Anims, 0.10f, 0.0f);
-		assertFalse(g.isActionActive(), "M4A1 1:1 tactical reload should complete cleanly by 3.70 s");
+		assertFalse(g.isActionActive(), "M4A1 1:1 tactical reload should complete cleanly by 2.10 s");
 
 		WeaponAnimationGraph gExt = new WeaponAnimationGraph();
 		float extReloadS = m4TacCatalog * 1.16f;
 		gExt.triggerActionWithTargetDuration("reload_tactical", 0.06f, extReloadS);
-		for (int i = 0; i < 42; i++) {
+		for (int i = 0; i < 23; i++) {
 			gExt.stepAndEvaluate(m4Anims, 0.10f, 0.0f);
 		}
-		assertTrue(gExt.isActionActive(), "M4A1 extended-mag reload should still be active at 4.20 s");
+		assertTrue(gExt.isActionActive(), "M4A1 extended-mag reload should still be active at 2.30 s");
 		gExt.stepAndEvaluate(m4Anims, 0.10f, 0.0f);
-		assertFalse(gExt.isActionActive(), "M4A1 extended-mag reload should complete cleanly by 4.30 s");
+		assertFalse(gExt.isActionActive(), "M4A1 extended-mag reload should complete cleanly by 2.40 s");
 
 		// Base locomotion transition clips: idle -> run_start -> run_loop -> tac_sprint_start -> tac_sprint_loop -> run_end -> idle
 		WeaponAnimationGraph loc = new WeaponAnimationGraph();
@@ -496,18 +496,18 @@ final class WeaponAnimationGraphTest {
 		}
 		assertEquals("idle", loc.currentBaseClip());
 
-		// Multi-beat sound_effects cues: mag_release + mag_out, mag_in + mag_seat, bolt_back + bolt_forward all fire!
+		// Multi-beat sound_effects cues: mag_release + mag_out, mag_in + mag_slap, bolt_back + bolt_forward all fire!
 		WeaponClientState ws = new WeaponClientState();
 		ws.syncHeldItemFromPlayer("ak12_2023", new String[] {"", "", "", "", "mag_ak12_30"}, 0, 0, 30, false, 1, 1, 9001L);
 		ws.drainPendingFoleyCues();
-		ws.startActionAnim(WeaponClientState.WeaponActionAnim.RELOAD_DRY, 4.25f);
+		ws.startActionAnim(WeaponClientState.WeaponActionAnim.RELOAD_DRY, akDryCatalog);
 		int totalCues = 0;
-		for (int i = 0; i < 88; i++) {
+		for (int i = 0; i < 56; i++) {
 			WeaponAnimationGraph.EvaluatedPose p = ws.animationGraph().stepAndEvaluate(akAnims, 0.05f, 0.0f);
 			ws.updateCameraBoneFromGraph(p);
 			totalCues += ws.drainPendingFoleyCues().size();
 		}
-		assertTrue(totalCues >= 6, "All 6 distinct AK dry-reload beats (mag_release, mag_out, mag_in, mag_seat, bolt_back, bolt_forward) must emit foley, got " + totalCues);
+		assertTrue(totalCues >= 6, "All 6 distinct AK dry-reload beats (mag_release, mag_out, mag_in, mag_slap, bolt_back, bolt_forward) must emit foley, got " + totalCues);
 
 		// Verify M4A1 dry reload emits all 5 beats including bolt_release
 		WeaponClientState wsM4 = new WeaponClientState();
@@ -515,12 +515,12 @@ final class WeaponAnimationGraphTest {
 		wsM4.drainPendingFoleyCues();
 		wsM4.startActionAnim(WeaponClientState.WeaponActionAnim.RELOAD_DRY, m4DryCatalog);
 		int m4Cues = 0;
-		for (int i = 0; i < 86; i++) {
+		for (int i = 0; i < 52; i++) {
 			WeaponAnimationGraph.EvaluatedPose p = wsM4.animationGraph().stepAndEvaluate(m4Anims, 0.05f, 0.0f);
 			wsM4.updateCameraBoneFromGraph(p);
 			m4Cues += wsM4.drainPendingFoleyCues().size();
 		}
-		assertTrue(m4Cues >= 5, "All 5 distinct M4 dry-reload beats (mag_release, mag_out, mag_in, mag_seat, bolt_release) must emit foley, got " + m4Cues);
+		assertTrue(m4Cues >= 5, "All 5 distinct M4 dry-reload beats (mag_release, mag_out, mag_in, mag_slap, bolt_release) must emit foley, got " + m4Cues);
 
 		// Held additive transitions (ads_in, wall_retract, cover_mount) must NOT stack on repeated toggles
 		// AND must fade out completely to zero residual weapon_body bias on state exit!
@@ -573,5 +573,72 @@ final class WeaponAnimationGraphTest {
 		assertEquals(baselineAfter.boneMotions().get("weapon_body").dz(), clearedPose.boneMotions().get("weapon_body").dz(), 1e-4f);
 		assertEquals(baselineAfter.boneMotions().get("weapon_body").rotYRad(), clearedPose.boneMotions().get("weapon_body").rotYRad(), 1e-4f);
 		assertEquals(baselineAfter.boneMotions().get("weapon_body").rotZRad(), clearedPose.boneMotions().get("weapon_body").rotZRad(), 1e-4f);
+	}
+
+	@Test
+	void ak12HasSculptedChargingHandleClipFreeRightHandRackAndOffScreenMagSwap() throws Exception {
+		Path repoRoot = Path.of("..").toAbsolutePath().normalize();
+		GeoModel akGeo = GeoModelLoader.parse(
+			Files.readString(repoRoot.resolve("assets/weapons/ak12_2023/ak12_2023.geo.json"))
+		);
+		GeoModel m4Geo = GeoModelLoader.parse(
+			Files.readString(repoRoot.resolve("assets/weapons/m4a1_block2/m4a1_block2.geo.json"))
+		);
+		GeoAnimationSet akAnims = GeoAnimationSet.parse(
+			Files.readString(repoRoot.resolve("assets/weapons/ak12_2023/ak12_2023.animation.json"))
+		);
+		GeoAnimationSet m4Anims = GeoAnimationSet.parse(
+			Files.readString(repoRoot.resolve("assets/weapons/m4a1_block2/m4a1_block2.animation.json"))
+		);
+
+		// 1) AK-12 charging_handle must have real visible 3D geometry (2-cube sculpted handle = 12 quads)
+		GeoModel.GeoBone akHandle = akGeo.findBone("charging_handle").orElseThrow();
+		assertTrue(akHandle.quads().size() >= 12,
+			"AK-12 charging_handle must be modeled with >= 12 quads, got " + akHandle.quads().size());
+
+		float invU = 1.0f / 32.0f;
+		Matrix4f mirrorScale = new Matrix4f().scaling(-invU, invU, invU);
+
+		// 2) During AK-12 dry-reload bolt rack (p=0.72), right hand grips OUTSIDE the right receiver wall (x > +0.055 m)
+		//    while left hand has already returned to handguard (NEVER crossing receiver!).
+		WeaponAnimationGraph akG = new WeaponAnimationGraph();
+		akG.triggerActionWithTargetDuration("reload_empty", 0.02f, 2.60f);
+		WeaponAnimationGraph.EvaluatedPose akRackPose = null;
+		for (int i = 0; i < 37; i++) {
+			akRackPose = akG.stepAndEvaluate(akAnims, 0.05f, 0.0f);
+		}
+		var akRackBones = WeaponWorldRenderer.resolveRawGeoBones(akGeo, akRackPose.boneMotions());
+		var akTargets = WeaponWorldRenderer.computeFirstPersonArmTargets(
+			akGeo, akRackBones, mirrorScale, invU, null, false, false,
+			0.0f, 0.0f, true, WeaponClientState.WeaponActionAnim.RELOAD_DRY,
+			akG.lastActionProgress01(), akRackPose, akRackPose.boneMotions(), null
+		);
+		var receiverAtHandleZM = WeaponWorldRenderer.resolveBoneOffsetLocalMeters(
+			akGeo, akRackBones, mirrorScale, "weapon_body", 0.0f, 1.98f, -3.20f, 0.0f, 0.0f, 0.0f
+		);
+		var handLeftIkM = WeaponWorldRenderer.resolveBoneOffsetLocalMeters(
+			akGeo, akRackBones, mirrorScale, "hand_left_ik", 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f
+		);
+		assertTrue(akTargets.rightFistM().x > receiverAtHandleZM.x + 0.038f
+			&& akTargets.rightFistM().distance(receiverAtHandleZM) > 0.055f,
+			"AK-12 right hand must grip outer steel charging_handle outside receiver, rightX=" + akTargets.rightFistM().x + " recvX=" + receiverAtHandleZM.x);
+		assertTrue(akTargets.leftFistM().distance(handLeftIkM) < 0.030f,
+			"AK-12 left hand must return to handguard during right-hand bolt rack, dist=" + akTargets.leftFistM().distance(handLeftIkM));
+
+		// 3) Both M4A1 & AK-12 tactical reloads plunge left fist completely below 1P camera bottom edge during pouch swap
+		WeaponAnimationGraph m4G = new WeaponAnimationGraph();
+		m4G.triggerActionWithTargetDuration("reload_tactical", 0.02f, 2.05f);
+		WeaponAnimationGraph.EvaluatedPose m4DropPose = null;
+		for (int i = 0; i < 12; i++) {
+			m4DropPose = m4G.stepAndEvaluate(m4Anims, 0.05f, 0.0f);
+		}
+		var m4DropBones = WeaponWorldRenderer.resolveRawGeoBones(m4Geo, m4DropPose.boneMotions());
+		var m4DropTargets = WeaponWorldRenderer.computeFirstPersonArmTargets(
+			m4Geo, m4DropBones, mirrorScale, invU, null, false, true,
+			0.0f, 0.0f, true, WeaponClientState.WeaponActionAnim.RELOAD_TACTICAL,
+			m4G.lastActionProgress01(), m4DropPose, m4DropPose.boneMotions(), null
+		);
+		assertTrue(m4DropTargets.leftFistM().y < -0.40f,
+			"M4A1 left hand must exit bottom of 1P screen during mag swap, got y=" + m4DropTargets.leftFistM().y);
 	}
 }

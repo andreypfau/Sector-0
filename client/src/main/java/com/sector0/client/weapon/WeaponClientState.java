@@ -510,7 +510,7 @@ public final class WeaponClientState {
 			startActionAnim(WeaponActionAnim.TACTICAL_TOGGLE, 0.22f);
 		}
 		if (sync.reloadState() > 0 && (prev == null || prev.reloadState() == 0)) {
-			float dur = sync.reloadRemainingMs() > 0 ? sync.reloadRemainingMs() / 1000.0f : 3.75f;
+			float dur = sync.reloadRemainingMs() > 0 ? sync.reloadRemainingMs() / 1000.0f : 2.15f;
 			startActionAnim(
 				sync.reloadState() == 2 ? WeaponActionAnim.RELOAD_DRY : WeaponActionAnim.RELOAD_TACTICAL,
 				dur
@@ -2113,6 +2113,10 @@ public final class WeaponClientState {
 	}
 
 	public synchronized void applyCombatFlinch(PlayerCombatFlinch flinch) {
+		applyCombatFlinch(flinch, Float.NaN);
+	}
+
+	public synchronized void applyCombatFlinch(PlayerCombatFlinch flinch, float playerYawDeg) {
 		if (flinch == null) {
 			return;
 		}
@@ -2120,14 +2124,30 @@ public final class WeaponClientState {
 		float[] dir = flinch.dir();
 		float dx = (dir != null && dir.length >= 3 && Float.isFinite(dir[0])) ? dir[0] : 0.0f;
 		float dz = (dir != null && dir.length >= 3 && Float.isFinite(dir[2])) ? dir[2] : -1.0f;
+		float localRight;
+		float localFwd;
+		if (Float.isFinite(playerYawDeg)) {
+			double yawRad = Math.toRadians(playerYawDeg);
+			// Minecraft player forward = (-sin(yaw), cos(yaw)), right = (-cos(yaw), -sin(yaw)).
+			float fwdX = (float) -Math.sin(yawRad);
+			float fwdZ = (float) Math.cos(yawRad);
+			float rightX = (float) -Math.cos(yawRad);
+			float rightZ = (float) -Math.sin(yawRad);
+			localRight = dx * rightX + dz * rightZ;
+			localFwd = dx * fwdX + dz * fwdZ;
+		} else {
+			localRight = dx;
+			localFwd = dz;
+		}
 		if (flinch.cancelAds()) {
 			adsActive = false;
 			holdBreathActive = false;
 			adsProgress01 = Math.min(adsProgress01, 0.25f);
 		}
+		float sideSign = Math.abs(localRight) > 0.08f ? Math.signum(localRight) : (localFwd >= 0.0f ? 1.0f : -1.0f);
 		flinchPitchDeg = Math.clamp(flinchPitchDeg - 7.5f * strength, -14.0f, 14.0f);
-		flinchYawDeg = Math.clamp(flinchYawDeg + (dx >= 0.0f ? 5.2f : -5.2f) * strength, -12.0f, 12.0f);
-		flinchRollDeg = Math.clamp(flinchRollDeg + (dz >= 0.0f ? 6.5f : -6.5f) * strength, -14.0f, 14.0f);
+		flinchYawDeg = Math.clamp(flinchYawDeg + sideSign * 5.2f * strength, -12.0f, 12.0f);
+		flinchRollDeg = Math.clamp(flinchRollDeg + sideSign * 6.5f * strength, -14.0f, 14.0f);
 	}
 
 	private long lastCameraBoneUpdateNs;
@@ -2195,7 +2215,7 @@ public final class WeaponClientState {
 					enqueueFoleyCue(FOLEY_MAG_IN, isM4);
 				}
 			}
-			case "mag_seat" -> {
+			case "mag_seat", "mag_slap" -> {
 				if (!foleyMagSeatFired) {
 					foleyMagSeatFired = true;
 					enqueueFoleyCue(FOLEY_MAG_SEAT, isM4);

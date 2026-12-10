@@ -418,6 +418,23 @@ public final class WeaponWorldRenderer {
 		}
 		WeaponProceduralPhysics phys = ws.physics();
 		WeaponCatalog catalog = reg.catalog();
+		if (!mainId.equals(ws.heldWeaponId())) {
+			// Hotbar switched to this firearm before END_CLIENT_TICK ran syncHeldItemFromPlayer:
+			// sync immediately so frame 0 starts cleanly in stowed EQUIP (zero 1-tick hip-ready flash!).
+			String[] nbtAtt = WeaponAssetRegistry.readWeaponAttachmentsFromNbt(mainStack, catalog);
+			int nbtChamber = WeaponAssetRegistry.readWeaponChamberAmmoId(mainStack);
+			int nbtMagCnt = WeaponAssetRegistry.readMagRounds(mainStack).length;
+			String magIdNbt = nbtAtt[AttachSlotKind.MAG.index()];
+			int nbtMagCap = catalog.attachment(magIdNbt).map(a -> a.capacity()).orElse(30);
+			boolean nbtBoltOpen = WeaponAssetRegistry.readWeaponBoltOpen(mainStack);
+			int nbtFireMode = WeaponAssetRegistry.readWeaponFireModeTag(mainStack);
+			int heldSlot = mc.player != null ? mc.player.getInventory().getSelectedSlot() : -1;
+			long itemNonce = WeaponAssetRegistry.readItemNonce(mainStack);
+			ws.syncHeldItemFromPlayer(
+				mainId, nbtAtt, nbtChamber, nbtMagCnt, nbtMagCap, nbtBoltOpen, nbtFireMode, heldSlot, itemNonce
+			);
+			lastGraphPose = null;
+		}
 		List<String> attachments = ws.equippedAttachments();
 		if (attachments.stream().allMatch(String::isEmpty)) {
 			attachments = List.of(WeaponAssetRegistry.readWeaponAttachmentsFromNbt(mainStack, catalog));
@@ -575,8 +592,8 @@ public final class WeaponWorldRenderer {
 		rotYaw += phys.springYawDeg() * recoilPitchScale;
 		rotRoll += phys.springRollDeg() * Mth.lerp(adsT, 0.62f, 0.78f);
 
-		// Keep sprinting comfortably low-ready (muzzle slightly lowered, calm & clear of crosshair!)
-		if (sprintT > 0.001f && !ws.isReloading()) {
+		// Keep sprinting comfortably low-ready (sprintT decays smoothly on reload/stop, avoiding any 1-frame cut!)
+		if (sprintT > 0.001f) {
 			posY -= 0.036f * sprintT;
 			rotPitch -= 5.5f * sprintT;
 		}
@@ -949,6 +966,15 @@ public final class WeaponWorldRenderer {
 			// Keep elbow poles locked stably in weapon-grip space during normal aiming/head turns so the right forearm
 			// NEVER pivots in and out of the pistol grip; blend gravity-aligned poles only during strong cant (sprint/roll/cust).
 			Vector3f rPoleLocal = new Vector3f(0.50f + recoilBackM * 1.4f, -0.84f, 0.24f + recoilBackM * 1.2f).normalize();
+			if (!isM4 && (curAct == WeaponActionAnim.RELOAD_DRY || curAct == WeaponActionAnim.DRAW_FIRST)) {
+				float pAct = ws.animationGraph().lastActionProgress01();
+				float rackPoleW = curAct == WeaponActionAnim.RELOAD_DRY
+					? windowEnvelope(pAct, 0.56f, 0.90f)
+					: windowEnvelope(pAct, 0.16f, 0.78f);
+				if (rackPoleW > 1e-3f) {
+					rPoleLocal.lerp(new Vector3f(0.86f, -0.44f, 0.24f).normalize(), rackPoleW).normalize();
+				}
+			}
 			Vector3f lPoleLocal = new Vector3f(hasVertGrip ? -0.28f : -0.50f, -0.86f, 0.22f + recoilBackM * 0.7f).normalize();
 			float cantPoleBlend = Math.clamp(Math.max(sprintT, Math.max(rollT, custT)), 0.0f, 1.0f);
 			Vector3f rPoleWeapon = new Vector3f(rPoleLocal);
@@ -1171,9 +1197,17 @@ public final class WeaponWorldRenderer {
 			finalYawDeg = aimYawDeg * 0.45f - 28.0f * sideSign + sway * 3.2f;
 			finalPitchDeg = 27.0f + sway * 2.2f;
 			finalRollDeg = 16.0f * sideSign;
+			float drawDropY = 0.0f;
+			if (act == Sector0Messages.BODY_ACTION_HOLSTER || act == Sector0Messages.BODY_ACTION_DRAW
+				|| act == Sector0Messages.BODY_ACTION_DRAW_FIRST) {
+				float p = Math.clamp(in.actionProgress01(), 0.0f, 1.0f);
+				float u = act == Sector0Messages.BODY_ACTION_HOLSTER ? smoothstep(p) : (1.0f - smoothstep(p));
+				finalPitchDeg += 38.0f * u;
+				drawDropY = -0.14f * u;
+			}
 			anchorPos.set(
 				rightShoulderPos.x - 0.17f * sideSign,
-				rightShoulderPos.y - 0.16f + Math.abs(sway) * 0.014f,
+				rightShoulderPos.y - 0.16f + drawDropY + Math.abs(sway) * 0.014f,
 				rightShoulderPos.z - 0.40f + obsZ * 0.35f
 			);
 			rPole.set(0.62f, -0.74f, 0.26f);
@@ -1285,6 +1319,16 @@ public final class WeaponWorldRenderer {
 		PoseInput in,
 		boolean slim
 	) {
+		return prepareThirdPersonWeaponArticulated(state, skel, in, slim, false);
+	}
+
+	public static PreparedThirdPersonWeapon prepareThirdPersonWeaponArticulated(
+		AvatarRenderState state,
+		ArticulatedSkeleton11 skel,
+		PoseInput in,
+		boolean slim,
+		boolean isGuiPreview
+	) {
 		if (state == null || skel == null || in == null || state.isInvisible) {
 			return null;
 		}
@@ -1357,9 +1401,12 @@ public final class WeaponWorldRenderer {
 
 		float obs01 = visual != null ? visual.obstructionQ() / 255.0f : 0.0f;
 		float obsRetractZ = obs01 > 0.02f ? (0.18f * smoothstep(obs01)) : 0.0f;
-		ThirdPersonRiflePlacement placement = solveThirdPersonRiflePlacement(
+		ThirdPersonRiflePlacement rawPlacement = solveThirdPersonRiflePlacement(
 			primaryShoulder, headOrigin, in, gripLocalM, obsRetractZ, leftHandWeapon, skel.torsoM()
 		);
+		ThirdPersonRiflePlacement placement = isGuiPreview
+			? rawPlacement
+			: smoothThirdPersonPlacement(state.id, rawPlacement, in.rolling());
 
 		Vector3f primaryWristTarget = placement.weaponRot().transform(new Vector3f(gripLocalM)).add(placement.weaponOrigin());
 		Vector3f supportWristTarget = placement.weaponRot().transform(new Vector3f(supportLocalM)).add(placement.weaponOrigin());
@@ -1375,6 +1422,60 @@ public final class WeaponWorldRenderer {
 		return new PreparedThirdPersonWeapon(
 			rifleAssets, attachments, rawBaseBones, mirrorScale, placement,
 			rightWristTarget, leftWristTarget, heat3p, leftHandWeapon
+		);
+	}
+
+	private static final class Smoothed3PRifleState {
+		final Vector3f origin = new Vector3f();
+		final Quaternionf rot = new Quaternionf();
+		final Vector3f rPole = new Vector3f();
+		final Vector3f lPole = new Vector3f();
+		long lastNs;
+		boolean initialized;
+	}
+
+	private static final Map<Integer, Smoothed3PRifleState> THIRD_PERSON_PLACEMENT_SMOOTHER = new HashMap<>();
+
+	private static ThirdPersonRiflePlacement smoothThirdPersonPlacement(
+		int entityId,
+		ThirdPersonRiflePlacement target,
+		boolean rolling
+	) {
+		long nowNs = System.nanoTime();
+		if (THIRD_PERSON_PLACEMENT_SMOOTHER.size() > 64) {
+			THIRD_PERSON_PLACEMENT_SMOOTHER.entrySet().removeIf(e -> (nowNs - e.getValue().lastNs) > 5_000_000_000L);
+		}
+		Smoothed3PRifleState st = THIRD_PERSON_PLACEMENT_SMOOTHER.computeIfAbsent(entityId, k -> new Smoothed3PRifleState());
+		if (!st.initialized || rolling || (nowNs - st.lastNs) > 250_000_000L) {
+			st.origin.set(target.weaponOrigin());
+			st.rot.set(target.weaponRot());
+			st.rPole.set(target.rightElbowPole());
+			st.lPole.set(target.leftElbowPole());
+			st.lastNs = nowNs;
+			st.initialized = true;
+			return target;
+		}
+		float dtS = Math.clamp((nowNs - st.lastNs) * 1.0e-9f, 0.0005f, 0.05f);
+		st.lastNs = nowNs;
+		float alpha = 1.0f - (float) Math.exp(-dtS * 16.0f);
+		st.origin.lerp(target.weaponOrigin(), alpha);
+		st.rot.slerp(target.weaponRot(), alpha).normalize();
+		st.rPole.lerp(target.rightElbowPole(), alpha);
+		if (st.rPole.lengthSquared() > 1e-6f) {
+			st.rPole.normalize();
+		} else {
+			st.rPole.set(target.rightElbowPole());
+		}
+		st.lPole.lerp(target.leftElbowPole(), alpha);
+		if (st.lPole.lengthSquared() > 1e-6f) {
+			st.lPole.normalize();
+		} else {
+			st.lPole.set(target.leftElbowPole());
+		}
+		Vector3f boreDir = st.rot.transform(new Vector3f(0.0f, 0.0f, -1.0f)).normalize();
+		return new ThirdPersonRiflePlacement(
+			new Vector3f(st.origin), new Quaternionf(st.rot), boreDir,
+			target.twoHanded(), new Vector3f(st.rPole), new Vector3f(st.lPole)
 		);
 	}
 
@@ -2249,6 +2350,13 @@ public final class WeaponWorldRenderer {
 		return ReloadPoseState.NONE;
 	}
 
+	private static float windowEnvelope(float p, float start, float end) {
+		if (p <= start || p >= end || end <= start) {
+			return 0.0f;
+		}
+		return smoothRampEnvelope((p - start) / (end - start), 0.25f, 0.75f);
+	}
+
 	private static float smoothRampEnvelope(float t, float riseEnd, float fallStart) {
 		if (t <= 0.0f || t >= 1.0f) {
 			return 0.0f;
@@ -2446,11 +2554,13 @@ public final class WeaponWorldRenderer {
 			}
 		}
 
-		// Off-hand manipulation: lock left fist cleanly onto animated magazine body or charging handle/bolt catch!
+		// Off-hand & charging-handle manipulation:
+		// - M4A1: left hand drops mag completely off-screen, seats & bottom-slaps fresh mag, then slaps left-side bolt_catch.
+		// - AK-12: left hand rocks/drops mag completely off-screen, rocks/slaps fresh mag, and returns cleanly to handguard;
+		//   right hand lifts off pistol grip to grab the outer right-side steel charging_handle knob (zero receiver clipping!).
 		if (graphDrivesAction && custT < 0.2f && actionAnim != null) {
 			float p = Math.clamp(actionProgress01, 0.0f, 1.0f);
-			if (actionAnim == WeaponActionAnim.RELOAD_TACTICAL || actionAnim == WeaponActionAnim.MAG_CHECK) {
-				// Smoothly return left hand from seated magazine to handguard over p=0.74..0.94 (never snapping at end!)
+			if (actionAnim == WeaponActionAnim.MAG_CHECK) {
 				float magWeight;
 				if (p < 0.14f) {
 					magWeight = smoothstep(p / 0.14f);
@@ -2460,9 +2570,27 @@ public final class WeaponWorldRenderer {
 					magWeight = 1.0f - smoothstep(Math.clamp((p - 0.74f) / 0.20f, 0.0f, 1.0f));
 				}
 				if (magWeight > 1e-4f) {
+					float magGripYGeo = isM4 ? -2.0f : -2.6f;
+					Vector3f primaryMagM = resolveBoneOffsetLocalMeters(
+						geo, rawBaseBones, mirrorScale, "slot_mag",
+						0.0f, magGripYGeo, 0.0f,
+						leftFistM.x, leftFistM.y - 0.08f, leftFistM.z + 0.12f
+					).add(-0.004f, 0.006f, 0.008f);
+					leftFistM.lerp(primaryMagM, magWeight);
+				}
+			} else if (actionAnim == WeaponActionAnim.RELOAD_TACTICAL) {
+				float magWeight;
+				if (p < 0.09f) {
+					magWeight = smoothstep(p / 0.09f);
+				} else if (p <= 0.67f) {
+					magWeight = 1.0f;
+				} else {
+					magWeight = 1.0f - smoothstep(Math.clamp((p - 0.67f) / 0.19f, 0.0f, 1.0f));
+				}
+				if (magWeight > 1e-4f) {
 					boolean primaryHidden = isBoneScaleHidden(baseMotions != null ? baseMotions.get("slot_mag") : null);
 					boolean hasExtra = graphPose != null && graphPose.showExtraMag();
-					float magGripYGeo = isM4 ? -2.0f : -2.6f;
+					float magGripYGeo = isM4 ? -2.4f : -2.8f;
 					Vector3f primaryMagM = resolveBoneOffsetLocalMeters(
 						geo, rawBaseBones, mirrorScale, "slot_mag",
 						0.0f, magGripYGeo, 0.0f,
@@ -2475,20 +2603,98 @@ public final class WeaponWorldRenderer {
 							0.0f, magGripYGeo, 0.0f,
 							leftFistM.x, leftFistM.y - 0.08f, leftFistM.z + 0.12f
 						).add(-0.004f, 0.006f, 0.008f);
-						float extraBlend = primaryHidden ? 1.0f : smoothstep(Math.clamp((p - 0.36f) / 0.12f, 0.0f, 1.0f));
+						float extraBlend = primaryHidden ? 1.0f : smoothstep(Math.clamp((p - 0.24f) / 0.08f, 0.0f, 1.0f));
 						targetMagM = new Vector3f(primaryMagM).lerp(extraMagM, extraBlend);
+					}
+					// Drive left fist cleanly below the bottom edge of 1P camera during off-screen pouch swap
+					float pouchDip = windowEnvelope(p, 0.19f, 0.39f);
+					if (pouchDip > 1e-4f) {
+						targetMagM.add(-0.032f * pouchDip, -0.135f * pouchDip, 0.042f * pouchDip);
+					}
+					// Crisp Tarkov bottom palm-slap: quick drop below floorplate (p=0.55..0.59) then punch up (p=0.61..0.63)
+					if (p > 0.54f && p < 0.66f) {
+						float slapY = p < 0.60f
+							? -0.058f * Mth.sin(((p - 0.54f) / 0.06f) * Mth.PI)
+							: 0.014f * Mth.sin(((p - 0.60f) / 0.06f) * Mth.PI);
+						targetMagM.add(0.0f, slapY, 0.0f);
 					}
 					leftFistM.lerp(targetMagM, magWeight);
 				}
 			} else if (actionAnim == WeaponActionAnim.RELOAD_DRY) {
-				float boltStart = isM4 ? 0.56f : 0.54f;
-				float boltEnd = isM4 ? 0.80f : 0.80f;
-				if (p < boltStart) {
-					float magWeight = smoothstep(Math.clamp((p - 0.04f) / 0.09f, 0.0f, 1.0f));
-					if (magWeight > 1e-4f) {
+				if (isM4) {
+					float boltStart = 0.56f;
+					float boltEnd = 0.74f;
+					if (p < boltStart) {
+						float magWeight = smoothstep(Math.clamp(p / 0.08f, 0.0f, 1.0f));
+						if (magWeight > 1e-4f) {
+							boolean primaryHidden = isBoneScaleHidden(baseMotions != null ? baseMotions.get("slot_mag") : null);
+							boolean hasExtra = graphPose != null && graphPose.showExtraMag();
+							float magGripYGeo = -2.4f;
+							Vector3f primaryMagM = resolveBoneOffsetLocalMeters(
+								geo, rawBaseBones, mirrorScale, "slot_mag",
+								0.0f, magGripYGeo, 0.0f,
+								leftFistM.x, leftFistM.y - 0.08f, leftFistM.z + 0.12f
+							).add(-0.004f, 0.006f, 0.008f);
+							Vector3f targetMagM = primaryMagM;
+							if (hasExtra) {
+								Vector3f extraMagM = resolveBoneOffsetLocalMeters(
+									geo, rawBaseBones, mirrorScale, "slot_mag_extra",
+									0.0f, magGripYGeo, 0.0f,
+									leftFistM.x, leftFistM.y - 0.08f, leftFistM.z + 0.12f
+								).add(-0.004f, 0.006f, 0.008f);
+								float extraBlend = primaryHidden ? 1.0f : smoothstep(Math.clamp((p - 0.20f) / 0.07f, 0.0f, 1.0f));
+								targetMagM = new Vector3f(primaryMagM).lerp(extraMagM, extraBlend);
+							}
+							float pouchDip = windowEnvelope(p, 0.16f, 0.34f);
+							if (pouchDip > 1e-4f) {
+								targetMagM.add(-0.032f * pouchDip, -0.135f * pouchDip, 0.042f * pouchDip);
+							}
+							if (p > 0.46f && p < 0.56f) {
+								float slapY = p < 0.51f
+									? -0.056f * Mth.sin(((p - 0.46f) / 0.05f) * Mth.PI)
+									: 0.014f * Mth.sin(((p - 0.51f) / 0.05f) * Mth.PI);
+								targetMagM.add(0.0f, slapY, 0.0f);
+							}
+							leftFistM.lerp(targetMagM, magWeight);
+						}
+					} else {
+						Vector3f boltTargetM = resolveBoneOffsetLocalMeters(
+							geo, rawBaseBones, mirrorScale, "bolt_catch",
+							0.32f, 0.0f, 0.0f,
+							leftFistM.x, leftFistM.y, leftFistM.z + 0.14f
+						).add(-0.016f, -0.010f, 0.008f);
+						if (p > 0.65f && p < 0.72f) {
+							float paddleTap = Mth.sin(((p - 0.65f) / 0.07f) * Mth.PI);
+							boltTargetM.add(0.014f * paddleTap, 0.0f, 0.0f);
+						}
+						if (p < boltStart + 0.07f) {
+							Vector3f seatedMagM = resolveBoneOffsetLocalMeters(
+								geo, rawBaseBones, mirrorScale, "slot_mag",
+								0.0f, -2.4f, 0.0f,
+								leftFistM.x, leftFistM.y - 0.08f, leftFistM.z + 0.12f
+							).add(-0.004f, 0.006f, 0.008f);
+							float u = smoothstep((p - boltStart) / 0.07f);
+							leftFistM.set(seatedMagM).lerp(boltTargetM, u);
+						} else {
+							float backToHandguard = smoothstep(Math.clamp((p - boltEnd) / 0.16f, 0.0f, 1.0f));
+							leftFistM.lerp(boltTargetM, 1.0f - backToHandguard);
+						}
+					}
+				} else {
+					// AK-12 dry reload:
+					// 1) Left hand handles mag swap + bottom slap (p=0.00..0.53), then returns cleanly to handguard (p=0.53..0.63).
+					float leftMagW;
+					if (p < 0.08f) {
+						leftMagW = smoothstep(p / 0.08f);
+					} else if (p <= 0.53f) {
+						leftMagW = 1.0f;
+					} else {
+						leftMagW = 1.0f - smoothstep(Math.clamp((p - 0.53f) / 0.10f, 0.0f, 1.0f));
+					}
+					if (leftMagW > 1e-4f) {
 						boolean primaryHidden = isBoneScaleHidden(baseMotions != null ? baseMotions.get("slot_mag") : null);
 						boolean hasExtra = graphPose != null && graphPose.showExtraMag();
-						float magGripYGeo = isM4 ? -2.0f : -2.6f;
+						float magGripYGeo = -2.8f;
 						Vector3f primaryMagM = resolveBoneOffsetLocalMeters(
 							geo, rawBaseBones, mirrorScale, "slot_mag",
 							0.0f, magGripYGeo, 0.0f,
@@ -2501,43 +2707,68 @@ public final class WeaponWorldRenderer {
 								0.0f, magGripYGeo, 0.0f,
 								leftFistM.x, leftFistM.y - 0.08f, leftFistM.z + 0.12f
 							).add(-0.004f, 0.006f, 0.008f);
-							float extraBlend = primaryHidden ? 1.0f : smoothstep(Math.clamp((p - 0.27f) / 0.10f, 0.0f, 1.0f));
+							float extraBlend = primaryHidden ? 1.0f : smoothstep(Math.clamp((p - 0.20f) / 0.07f, 0.0f, 1.0f));
 							targetMagM = new Vector3f(primaryMagM).lerp(extraMagM, extraBlend);
 						}
-						leftFistM.lerp(targetMagM, magWeight);
+						float pouchDip = windowEnvelope(p, 0.16f, 0.33f);
+						if (pouchDip > 1e-4f) {
+							targetMagM.add(-0.032f * pouchDip, -0.135f * pouchDip, 0.042f * pouchDip);
+						}
+						if (p > 0.45f && p < 0.54f) {
+							float slapY = p < 0.50f
+								? -0.056f * Mth.sin(((p - 0.45f) / 0.05f) * Mth.PI)
+								: 0.014f * Mth.sin(((p - 0.50f) / 0.04f) * Mth.PI);
+							targetMagM.add(0.0f, slapY, 0.0f);
+						}
+						leftFistM.lerp(targetMagM, leftMagW);
 					}
-				} else {
-					String boltBone = isM4 ? "bolt_catch" : "charging_handle";
-					Vector3f boltTargetM = resolveBoneOffsetLocalMeters(
-						geo, rawBaseBones, mirrorScale, boltBone,
-						0.0f, 0.0f, 0.0f,
-						leftFistM.x, leftFistM.y, leftFistM.z + 0.14f
-					).add(isM4 ? -0.014f : 0.010f, -0.012f, 0.008f);
-					if (p < boltStart + 0.08f) {
-						// Smoothly transition from seated mag to charging handle / bolt catch
-						float magGripYGeo = isM4 ? -2.0f : -2.6f;
-						Vector3f seatedMagM = resolveBoneOffsetLocalMeters(
-							geo, rawBaseBones, mirrorScale, "slot_mag",
-							0.0f, magGripYGeo, 0.0f,
-							leftFistM.x, leftFistM.y - 0.08f, leftFistM.z + 0.12f
-						).add(-0.004f, 0.006f, 0.008f);
-						float u = smoothstep((p - boltStart) / 0.08f);
-						leftFistM.set(seatedMagM).lerp(boltTargetM, u);
-					} else {
-						// Smoothly return from charging handle to handguard over p=0.80..0.96 so fist arrives cleanly BEFORE clip end!
-						float backToHandguard = smoothstep(Math.clamp((p - boltEnd) / 0.16f, 0.0f, 1.0f));
-						leftFistM.lerp(boltTargetM, 1.0f - backToHandguard);
+					// 2) Right hand lifts off pistol grip (p=0.56..0.65), grips outer tip of right-side steel charging_handle
+					//    and pulls straight back (p=0.65..0.77), then returns cleanly to pistol grip (p=0.77..0.90).
+					float rightRackW = 0.0f;
+					float swingClearX = 0.0f;
+					if (p > 0.56f && p < 0.90f) {
+						if (p < 0.65f) {
+							float u = (p - 0.56f) / 0.09f;
+							rightRackW = smoothstep(u);
+							swingClearX = 0.032f * Mth.sin(u * Mth.PI);
+						} else if (p <= 0.77f) {
+							rightRackW = 1.0f;
+						} else {
+							float u = (p - 0.77f) / 0.13f;
+							rightRackW = 1.0f - smoothstep(u);
+							swingClearX = 0.026f * Mth.sin(u * Mth.PI);
+						}
+					}
+					if (rightRackW > 1e-4f) {
+						Vector3f handleKnobM = resolveBoneOffsetLocalMeters(
+							geo, rawBaseBones, mirrorScale, "charging_handle",
+							-1.47f, 0.20f, 0.05f,
+							rightFistM.x + 0.055f, rightFistM.y + 0.075f, rightFistM.z - 0.09f
+						).add(0.016f, -0.014f, 0.014f);
+						rightFistM.lerp(handleKnobM, rightRackW);
+						rightFistM.x += swingClearX;
+						rightTwistDeltaDeg += 22.0f * rightRackW;
 					}
 				}
 			} else if (actionAnim == WeaponActionAnim.DRAW_FIRST) {
 				float rackWeight = smoothRampEnvelope(Math.clamp((p - 0.14f) / 0.64f, 0.0f, 1.0f), 0.22f, 0.75f);
 				if (rackWeight > 1e-4f) {
-					Vector3f rackTargetM = resolveBoneOffsetLocalMeters(
-						geo, rawBaseBones, mirrorScale, "charging_handle",
-						0.0f, 0.0f, 0.0f,
-						leftFistM.x, leftFistM.y, leftFistM.z + 0.16f
-					).add(isM4 ? -0.010f : 0.010f, -0.012f, 0.010f);
-					leftFistM.lerp(rackTargetM, rackWeight);
+					if (isM4) {
+						Vector3f rackTargetM = resolveBoneOffsetLocalMeters(
+							geo, rawBaseBones, mirrorScale, "charging_handle",
+							0.0f, 0.0f, 0.0f,
+							leftFistM.x, leftFistM.y, leftFistM.z + 0.16f
+						).add(-0.010f, -0.012f, 0.010f);
+						leftFistM.lerp(rackTargetM, rackWeight);
+					} else {
+						Vector3f handleKnobM = resolveBoneOffsetLocalMeters(
+							geo, rawBaseBones, mirrorScale, "charging_handle",
+							-1.47f, 0.20f, 0.05f,
+							rightFistM.x + 0.055f, rightFistM.y + 0.075f, rightFistM.z - 0.09f
+						).add(0.016f, -0.014f, 0.014f);
+						rightFistM.lerp(handleKnobM, rackWeight);
+						rightTwistDeltaDeg += 20.0f * rackWeight;
+					}
 				}
 			}
 		}
@@ -2639,21 +2870,21 @@ public final class WeaponWorldRenderer {
 			motions.putAll(graphPose.boneMotions());
 		}
 		// Smoothly damp locomotion weapon_body motion to zero in ADS & Customize, calm run_loop sway,
-		// and prevent hipfire "fire" clip from double-stacking violently with procedural recoil springs!
+		// and smoothly interpolate prone/crawl scaling (zero 1-frame snap on sprint -> dive/prone!).
 		boolean actionActive = ws.animationGraph().isActionActive();
 		String curBase = ws.animationGraph().currentBaseClip();
-		boolean proneLocomotion = !actionActive
-			&& (ws.getLocalStance() == PlayerStance.PRONE || "crawl_loop".equals(curBase) || "prone_idle".equals(curBase));
-		float bodyScale = actionActive ? (1.0f - custT) : ((1.0f - adsT) * (1.0f - custT));
-		if (!actionActive && ("run_loop".equals(curBase) || "run_start".equals(curBase))) {
-			bodyScale *= 0.88f;
-		} else if (proneLocomotion) {
-			// Calm prone/crawl weapon_body sway and suppress crawl_loop's 0.50-unit forward/back Z-pump completely.
-			bodyScale *= "crawl_loop".equals(curBase) ? 0.25f : 0.40f;
-		} else if (!actionActive && adsT < 0.35f && ws.physics().timeSinceLastShotS() < 0.16f) {
-			bodyScale *= 0.52f;
-		}
-		if (bodyScale < 0.999f || proneLocomotion) {
+		float proneBlend = Math.clamp(ws.physics().proneProgress01(), 0.0f, 1.0f);
+		float crawlBlend = Math.clamp(ws.physics().crawlBlend01(), 0.0f, 1.0f);
+		float nonProneScale = ("run_loop".equals(curBase) || "run_start".equals(curBase))
+			? 0.88f
+			: ((adsT < 0.35f && ws.physics().timeSinceLastShotS() < 0.16f) ? 0.52f : 1.0f);
+		float proneScale = Mth.lerp(crawlBlend, 0.40f, 0.25f);
+		float locoScale = Mth.lerp(proneBlend, nonProneScale, proneScale);
+		float locoBodyScale = (1.0f - adsT) * (1.0f - custT) * locoScale;
+		float locoZScale = 1.0f - proneBlend;
+		float bodyScale = actionActive ? (1.0f - custT) : locoBodyScale;
+		float zFactor = actionActive ? 1.0f : locoZScale;
+		if (bodyScale < 0.999f || zFactor < 0.999f) {
 			for (String rootName : new String[] {"weapon_body", "weapon_root"}) {
 				BoneMotion m = motions.get(rootName);
 				if (m != null) {
@@ -2661,7 +2892,7 @@ public final class WeaponWorldRenderer {
 						motions.remove(rootName);
 					} else {
 						motions.put(rootName, new BoneMotion(
-							m.dx() * bodyScale, m.dy() * bodyScale, proneLocomotion ? 0.0f : (m.dz() * bodyScale),
+							m.dx() * bodyScale, m.dy() * bodyScale, m.dz() * bodyScale * zFactor,
 							m.rotXRad() * bodyScale, m.rotYRad() * bodyScale, m.rotZRad() * bodyScale
 						));
 					}
@@ -2669,18 +2900,33 @@ public final class WeaponWorldRenderer {
 			}
 		}
 
-		// Smooth monotonic draw/put_away envelope (eliminates put_away's jerky t=0.06 upward kick & draw bounce!)
+		// Smooth monotonic draw/put_away envelope blended straight into live base locomotion (run_loop/prone_idle/idle)
+		// so drawing while sprinting NEVER teleports at the end of EQUIP!
 		WeaponActionAnim curAct = ws.actionAnim();
 		if (actionActive && custT < 0.1f && (curAct == WeaponActionAnim.PUT_AWAY || curAct == WeaponActionAnim.EQUIP)) {
 			float p = Math.clamp(ws.animationGraph().lastActionProgress01(), 0.0f, 1.0f);
-			float stow01 = curAct == WeaponActionAnim.PUT_AWAY ? smoothstep(p) : (1.0f - smoothstep(p));
-			BoneMotion smoothStow = new BoneMotion(
-				-1.8f * stow01, -5.8f * stow01, 2.4f * stow01,
-				(float) Math.toRadians(-24.0f * stow01),
-				(float) Math.toRadians(14.0f * stow01),
-				(float) Math.toRadians(-12.0f * stow01)
-			);
-			motions.put("weapon_body", smoothStow);
+			float stow01 = curAct == WeaponActionAnim.PUT_AWAY ? smoothstep(p) : (1.0f - p) * (1.0f - p);
+			BoneMotion rawBase = ws.animationGraph().lastBaseWeaponBody();
+			float bDx = rawBase.dx() * locoBodyScale;
+			float bDy = rawBase.dy() * locoBodyScale;
+			float bDz = rawBase.dz() * locoBodyScale * locoZScale;
+			float bRx = rawBase.rotXRad() * locoBodyScale;
+			float bRy = rawBase.rotYRad() * locoBodyScale;
+			float bRz = rawBase.rotZRad() * locoBodyScale;
+			float sDx = -1.4f;
+			float sDy = -3.8f;
+			float sDz = 1.9f;
+			float sRx = (float) Math.toRadians(-18.0f);
+			float sRy = (float) Math.toRadians(12.0f);
+			float sRz = (float) Math.toRadians(-10.0f);
+			motions.put("weapon_body", new BoneMotion(
+				Mth.lerp(stow01, bDx, sDx),
+				Mth.lerp(stow01, bDy, sDy),
+				Mth.lerp(stow01, bDz, sDz),
+				Mth.lerp(stow01, bRx, sRx),
+				Mth.lerp(stow01, bRy, sRy),
+				Mth.lerp(stow01, bRz, sRz)
+			));
 			motions.remove("weapon_root");
 		}
 		// Prone reload rifle cant only — NEVER add post-hoc pouch translation onto slot_mag / slot_mag_extra
