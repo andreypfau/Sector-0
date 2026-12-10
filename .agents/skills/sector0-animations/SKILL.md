@@ -53,9 +53,9 @@ Match the exact Minecraft military voxel aesthetic approved by the user (see [re
 Execute in order — never skip straight to "looks good in code":
 
 1. **Preview in Blockbench MCP FIRST (No Minecraft Boot Needed):**
-   - We already have live Blockbench 5.2.4 MCP (`execute_script`, `preview_animation`, `analyze_animation`, `set_camera_angle`, `screenshot`). Do NOT write a redundant MCP server.
-   - Load any `.geo.json` + `.png` + `.animation.json` (plus preview mag/arms or the 11-bone soldier rig) directly in Blockbench using [references/blockbench-preview-workflow.md](references/blockbench-preview-workflow.md).
-   - Run `analyze_animation` (check direction, loop closure, stiff limbs) AND `preview_animation` (front_right, side, AND 1P camera-bone POV) and inspect EVERY frame with `read_file`. Fix flaws BEFORE exporting to `assets/`.
+   - We have upgraded **BlockbenchMCP `0.4.1`** connected to Blockbench 5.2.4 (`load_project` `.geo.json`+texture+animations, `import_animations`, `export_animations`, `get_animation`, `edit_animation`, `add_keyframes` with `post`/`bezier`/`close_rest`/`replace_existing`/`sound_effects`, `analyze_animation` with velocity/spline/single-mag/distance checks, `preview_animation` with `contact_sheet`/`first_person`/`proxies`/`obstacle`/`motion_trail`/`onion_skin`, and `create_rig` `preset:"minecraft_articulated"`).
+   - Load any `.geo.json` + `.png` + `.animation.json` OR spawn the `minecraft_articulated` 11-bone soldier rig using [references/blockbench-preview-workflow.md](references/blockbench-preview-workflow.md).
+   - Run `analyze_animation` (catch velocity spikes, uneven Catmull-Rom spacing/overshoot, dual-mag overlap, unclosed rest poses, sound OOB) AND `preview_animation({ contact_sheet: true, views: [..., "first_person"] })` and inspect the contact sheet with `read_file`. Fix flaws BEFORE exporting to `assets/`.
 2. **Mathematical & Contract Unit Tests:**
    - Run full Gradle (`.\gradlew.bat test build --console=plain`) and Rust (`cargo test --workspace`) suites.
    - Any new or modified pose/action MUST include automated assertions for: (a) finite/anatomical joint bounds, (b) transition continuity (`maxDeltaDegPerFrame` across state boundaries — zero snaps!), (c) 3D torso/head clearance & hand-target contact (`< 1.5 cm`), and (d) client-server duration parity.
@@ -68,7 +68,7 @@ Execute in order — never skip straight to "looks good in code":
 ## 4. Reference Manuals (Load On Demand)
 
 - **[references/biomechanics-and-recipes.md](references/biomechanics-and-recipes.md)** — Exact real-world biomechanics & Sector-0 11-bone / TaCZ recipes for 1B Speed Vault, 2B Wall Climb, Grenade 6-Phase Sequence, Full-Body Prone Crawl, Weapon Reload/Draw/Recoil, Gear, Medical, and Ragdoll Get-Up.
-- **[references/blockbench-preview-workflow.md](references/blockbench-preview-workflow.md)** — Ready-to-run Blockbench MCP `execute_script` snippets to load Sector-0 `.geo.json` + `.animation.json`, preview 1P camera POV with live mag/arms, and preview 11-bone soldier body poses without launching Minecraft.
+- **[references/blockbench-preview-workflow.md](references/blockbench-preview-workflow.md)** — Ready-to-run BlockbenchMCP `0.4.1` workflows (`load_project` `.geo.json`, `get_animation`, `edit_animation`, `analyze_animation`, `preview_animation` contact sheets/1P POV/proxies/obstacle, `export_animations`, and `create_rig` `minecraft_articulated`) to iterate without launching Minecraft.
 - **[references/user-taste-and-review-rubric.md](references/user-taste-and-review-rubric.md)** — User Approved vs Instant-Fail ledger from all playtests + 7 weapon style refs + full P0/P1/P2 Animation & Server Review Rubric.
 
 ---
