@@ -653,10 +653,10 @@ public final class WeaponWorldRenderer {
 		rotYaw += phys.springYawDeg() * recoilPitchScale;
 		rotRoll += phys.springRollDeg() * Mth.lerp(adsT, 0.62f, 0.78f);
 
-		// Keep sprinting comfortably low-ready (sprintT decays smoothly on reload/stop, avoiding any 1-frame cut!)
+		// Keep sprinting comfortably low-ready while angled left across chest (sprintT decays smoothly on reload/stop).
 		if (sprintT > 0.001f) {
 			posY -= 0.036f * sprintT;
-			rotPitch -= 5.5f * sprintT;
+			rotPitch -= 9.0f * sprintT;
 		}
 
 		// 5-channel physiological hand/aim response (pain tremor/spasms, arm fracture cant/sag, exertion heave, flyby flinch, drugs)
@@ -1047,26 +1047,43 @@ public final class WeaponWorldRenderer {
 			float gripWristOffsetDeg = ws.isReloading()
 				? 0.0f
 				: (hasVertGrip ? 10.0f : (hasAngledGrip ? -14.0f : 0.0f));
-			float armThicknessScale = Mth.lerp(adsT, 0.54f, 0.50f);
+			float baseWorldFovDeg = (mc != null && mc.options != null && mc.options.fov() != null)
+				? Math.clamp(mc.options.fov().get().floatValue(), 30.0f, 110.0f)
+				: 70.0f;
+			float invBaseFovRatio = computeHandInvFovRatioFromBaseFov(baseWorldFovDeg);
+			float pitchDeg1P = (mc != null && mc.player != null) ? mc.player.getXRot() : 0.0f;
+			float lookDown01 = smoothstep(Math.clamp((pitchDeg1P - 20.0f) / 50.0f, 0.0f, 1.0f));
+			float hipArmScale = Mth.lerp(lookDown01, 0.62f, Math.clamp(0.86f * invBaseFovRatio, 0.62f, 0.90f));
+			float armThicknessScale = Mth.lerp(adsT, hipArmScale, 0.52f);
 			boolean invValid = weaponViewPose.isFinite() && Math.abs(weaponViewPose.determinant()) > 1e-6f;
 			Matrix4f invWeapon = invValid ? new Matrix4f(weaponViewPose).invert() : new Matrix4f();
-			// Anchor BOTH 1P shoulders in compact viewmodel space just below the viewport edge so forearms keep
-			// natural ~1.0-1.4x Minecraft sleeve proportions (ZERO 3x stretched noodle arms!).
-			Vector3f rShoulderCam = new Vector3f(
-				Mth.lerp(adsT, isPistol1P ? 0.21f : 0.24f, isPistol1P ? 0.19f : 0.20f),
+			// Fallback compact viewmodel shoulders (wide enough to enter from the viewport sides in ADS/prone).
+			Vector3f defaultRCam = new Vector3f(
+				Mth.lerp(adsT, isPistol1P ? 0.23f : 0.28f, isPistol1P ? 0.19f : 0.21f),
 				Mth.lerp(adsT, isPistol1P ? -0.32f : -0.34f, -0.31f),
-				Mth.lerp(adsT, isPistol1P ? -0.14f : -0.08f, isPistol1P ? -0.25f : -0.12f)
+				Mth.lerp(adsT, isPistol1P ? -0.14f : -0.06f, isPistol1P ? -0.25f : -0.12f)
 			);
-			Vector3f lShoulderCam = new Vector3f(
-				Mth.lerp(adsT, isPistol1P ? -0.18f : -0.19f, isPistol1P ? -0.17f : -0.18f),
+			Vector3f defaultLCam = new Vector3f(
+				Mth.lerp(adsT, isPistol1P ? -0.22f : -0.26f, isPistol1P ? -0.17f : -0.18f),
 				Mth.lerp(adsT, isPistol1P ? -0.32f : -0.35f, -0.32f),
-				Mth.lerp(adsT, isPistol1P ? -0.16f : -0.36f, isPistol1P ? -0.26f : -0.38f)
+				Mth.lerp(adsT, isPistol1P ? -0.16f : -0.18f, isPistol1P ? -0.26f : -0.36f)
 			);
 			if (proneT > 0.01f) {
 				// Keep prone 1P shoulders camera-anchored (wide & grounded) so prone reloads/bolt racks never drag shoulders!
-				rShoulderCam.lerp(new Vector3f(0.26f, -0.28f, -0.04f), proneT * 0.72f);
-				lShoulderCam.lerp(new Vector3f(-0.24f, -0.28f, -0.24f), proneT * 0.72f);
+				defaultRCam.lerp(new Vector3f(0.26f, -0.28f, -0.04f), proneT * 0.72f);
+				defaultLCam.lerp(new Vector3f(-0.24f, -0.28f, -0.24f), proneT * 0.72f);
 			}
+			// Weld 1P firearm shoulders directly onto Pass A's visible torso shoulder sockets (converted via unzoomed
+			// baseWorldFov -> hand 70 deg FOV) so arms visibly attach to BOTH sides of the torso when looking down!
+			Vector3f realRCam = new Vector3f();
+			Vector3f realLCam = new Vector3f();
+			boolean hasBodyShoulders = com.sector0.client.render.ArticulatedPlayerRenderer.copyLastFirstPersonShoulderSocketsCam(realRCam, realLCam);
+			Vector3f rShoulderCam = new Vector3f();
+			Vector3f lShoulderCam = new Vector3f();
+			resolveFirstPersonBodyAnchoredShoulders(
+				defaultRCam, defaultLCam, realRCam, realLCam, baseWorldFovDeg,
+				adsT, proneT, custT, hasBodyShoulders, rShoulderCam, lShoulderCam
+			);
 			Vector3f rShoulder = invValid ? invWeapon.transformPosition(rShoulderCam, new Vector3f()) : new Vector3f(armTargets.rightShoulderM());
 			Vector3f lShoulder = invValid ? invWeapon.transformPosition(lShoulderCam, new Vector3f()) : new Vector3f(armTargets.leftShoulderM());
 			if (!rShoulder.isFinite()) rShoulder.set(armTargets.rightShoulderM());
@@ -1113,6 +1130,18 @@ public final class WeaponWorldRenderer {
 				Vector3f lPoleCam = invWeapon.transformDirection(new Vector3f(hasVertGrip ? -0.30f : -0.54f, -0.86f, 0.26f));
 				rPoleWeapon.lerp(rPoleCam, cantPoleBlend);
 				lPoleWeapon.lerp(lPoleCam, cantPoleBlend);
+				if (rPoleWeapon.lengthSquared() > 1e-6f) rPoleWeapon.normalize(); else rPoleWeapon.set(rPoleLocal);
+				if (lPoleWeapon.lengthSquared() > 1e-6f) lPoleWeapon.normalize(); else lPoleWeapon.set(lPoleLocal);
+			}
+			float lookDownPoleW = lookDown01 * (1.0f - adsT * 0.85f) * (1.0f - proneT) * (1.0f - custT);
+			if (lookDownPoleW > 0.01f && invValid) {
+				float pRad = (float) Math.toRadians(Math.clamp(pitchDeg1P, 0.0f, 88.0f));
+				float cosP = Mth.cos(pRad);
+				float sinP = Mth.sin(pRad);
+				Vector3f rGravPole = invWeapon.transformDirection(new Vector3f(0.62f, -0.76f * cosP, -0.76f * sinP + 0.20f * cosP));
+				Vector3f lGravPole = invWeapon.transformDirection(new Vector3f(-0.68f, -0.72f * cosP, -0.72f * sinP + 0.18f * cosP));
+				rPoleWeapon.lerp(rGravPole, lookDownPoleW);
+				lPoleWeapon.lerp(lGravPole, lookDownPoleW);
 				if (rPoleWeapon.lengthSquared() > 1e-6f) rPoleWeapon.normalize(); else rPoleWeapon.set(rPoleLocal);
 				if (lPoleWeapon.lengthSquared() > 1e-6f) lPoleWeapon.normalize(); else lPoleWeapon.set(lPoleLocal);
 			}
@@ -1331,11 +1360,12 @@ public final class WeaponWorldRenderer {
 				lPole.set(-0.78f, -0.60f, 0.16f).normalize();
 			}
 		} else if (in.sprinting() || in.tacSprinting()) {
-			// Clean athletic low-ready carry across chest: held forward so buttstock stays cleanly in front of shoulder!
+			// Athletic cross-chest sprint carry: low pitch (+10.5 deg) & forward hold keep the full MCSP buttstock
+			// strictly outside & below the head/torso across all stride sway (ZERO head/body clipping!).
 			float sway = (float) Math.sin(in.walkPos() * 0.6662f) * Math.min(1.1f, in.walkSpeed01());
-			finalYawDeg = aimYawDeg * 0.45f - 28.0f * sideSign + sway * 3.2f;
-			finalPitchDeg = 27.0f + sway * 2.2f;
-			finalRollDeg = 16.0f * sideSign;
+			finalYawDeg = aimYawDeg * 0.45f - (isPistol ? 18.0f : 36.0f) * sideSign + sway * (isPistol ? 2.8f : 3.2f);
+			finalPitchDeg = (isPistol ? 22.0f : 10.5f) + sway * 2.0f;
+			finalRollDeg = (isPistol ? 12.0f : 18.0f) * sideSign;
 			float drawDropY = 0.0f;
 			if (act == Sector0Messages.BODY_ACTION_HOLSTER || act == Sector0Messages.BODY_ACTION_DRAW
 				|| act == Sector0Messages.BODY_ACTION_DRAW_FIRST) {
@@ -1345,14 +1375,15 @@ public final class WeaponWorldRenderer {
 				drawDropY = -0.14f * u;
 			}
 			anchorPos.set(
-				rightShoulderPos.x - 0.17f * sideSign,
-				rightShoulderPos.y - 0.16f + drawDropY + Math.abs(sway) * 0.014f,
-				rightShoulderPos.z - 0.40f + obsZ * 0.35f
+				rightShoulderPos.x - (isPistol ? 0.15f : 0.09f) * sideSign,
+				rightShoulderPos.y - (isPistol ? 0.19f : 0.27f) + drawDropY + Math.abs(sway) * 0.012f,
+				rightShoulderPos.z - (isPistol ? 0.43f : 0.50f) + obsZ * 0.35f
 			);
-			rPole.set(0.62f, -0.74f, 0.26f);
-			lPole.set(-0.56f, -0.78f, 0.24f);
+			rPole.set(0.66f, -0.70f, 0.26f).normalize();
+			lPole.set(-0.56f, -0.78f, 0.24f).normalize();
 		} else if (in.adsActive() && !oneHandedAction && !in.rolling()) {
-			// Unmistakable shouldered 3P ADS (rifles/snipers) or extended two-handed Isosceles/Weaver stance (pistols)!
+			// Unmistakable shouldered 3P ADS: pivot directly on the front shoulder pocket so the buttstock seats
+			// firmly AGAINST the shoulder (below shoulder top — NEVER hoisted on top like a bazooka!) across all pitches.
 			finalYawDeg = aimYawDeg;
 			finalPitchDeg = aimPitchDeg - kick * (isPistol ? 7.0f : 4.2f);
 			finalRollDeg = isPistol ? 0.0f : (-3.8f * sideSign);
@@ -1366,46 +1397,46 @@ public final class WeaponWorldRenderer {
 					rightShoulderPos.z - 0.045f
 				)
 				: new Vector3f(
-					rightShoulderPos.x - 0.042f * sideSign,
-					rightShoulderPos.y + 0.038f,
-					rightShoulderPos.z - 0.062f
+					rightShoulderPos.x - 0.036f * sideSign,
+					rightShoulderPos.y - 0.018f,
+					rightShoulderPos.z - 0.095f
 				);
-			float reachFwd = isPistol ? (0.455f - obsZ * 0.32f - kick * 0.025f) : (0.415f - obsZ * 0.38f - kick * 0.022f);
-			Vector3f gripForward = adsQ.transform(new Vector3f(0.0f, isPistol ? -0.020f : -0.036f, -reachFwd));
+			float reachFwd = isPistol ? (0.455f - obsZ * 0.32f - kick * 0.025f) : (0.495f - obsZ * 0.38f - kick * 0.022f);
+			Vector3f gripForward = adsQ.transform(new Vector3f(0.0f, isPistol ? -0.020f : -0.118f, -reachFwd));
 			anchorPos.set(pocket).add(gripForward);
 			rPole.set(isPistol ? 0.46f : 0.58f, -0.84f, 0.24f).normalize();
 			lPole.set(isPistol ? -0.46f : -0.38f, -0.86f, 0.18f).normalize();
 		} else {
 			// Combat-ready hipfire (or discrete reload / inspect / customize / holster / melee):
-			// bladed torso (+22 deg) seats rifle buttstock flush on front of right shoulder without over-extending support arm!
+			// bladed torso (+22 deg) seats rifle low-ready at chest/rib pocket so ADS visibly raises into the shoulder!
 			float downPitch01 = Math.clamp(aimPitchDeg / 38.0f, 0.0f, 1.0f);
 			finalYawDeg = aimYawDeg - (isPistol ? 1.5f : 4.5f) * sideSign;
 			finalPitchDeg = aimPitchDeg * 0.84f + (isPistol ? 3.5f : 2.5f) - kick * (isPistol ? 7.5f : 5.0f);
 			finalRollDeg = (isPistol ? 1.0f : 3.2f) * sideSign;
-			float fwdDist = (isPistol ? 0.445f : 0.425f) + 0.050f * downPitch01 - obsZ * 0.38f - kick * 0.028f;
-			float dropY = (isPistol ? -0.068f : -0.095f) + 0.035f * downPitch01;
-			float inwardX = ((isPistol ? -0.155f : -0.052f) + 0.035f * downPitch01) * sideSign;
+			float fwdDist = (isPistol ? 0.445f : 0.435f) + 0.050f * downPitch01 - obsZ * 0.38f - kick * 0.028f;
+			float dropY = (isPistol ? -0.068f : -0.210f) + 0.035f * downPitch01;
+			float inwardX = ((isPistol ? -0.155f : -0.048f) + 0.035f * downPitch01) * sideSign;
 			rPole.set(0.74f, -0.62f, 0.26f).normalize();
 			lPole.set(-0.62f, -0.76f, 0.20f).normalize();
 			if (act == Sector0Messages.BODY_ACTION_RELOAD_TAC || act == Sector0Messages.BODY_ACTION_RELOAD_DRY) {
 				finalYawDeg = aimYawDeg - 26.0f * sideSign;
 				finalPitchDeg = -10.0f;
 				finalRollDeg = -26.0f * sideSign;
-				dropY = -0.05f;
+				dropY = -0.15f;
 				inwardX = -0.095f * sideSign;
 				fwdDist += 0.06f;
 			} else if (act == Sector0Messages.BODY_ACTION_INSPECT || act == Sector0Messages.BODY_ACTION_MAG_CHECK) {
 				finalYawDeg = aimYawDeg - 34.0f * sideSign;
 				finalPitchDeg = -12.0f;
 				finalRollDeg = -30.0f * sideSign;
-				dropY = -0.04f;
+				dropY = -0.14f;
 				inwardX = -0.105f * sideSign;
 				fwdDist += 0.06f;
 			} else if (act == Sector0Messages.BODY_ACTION_CUSTOMIZE) {
 				finalYawDeg = aimYawDeg - 30.0f * sideSign;
 				finalPitchDeg = -8.0f;
 				finalRollDeg = -22.0f * sideSign;
-				dropY = -0.06f;
+				dropY = -0.16f;
 				inwardX = -0.095f * sideSign;
 				fwdDist += 0.06f;
 			} else if (act == Sector0Messages.BODY_ACTION_HOLSTER || act == Sector0Messages.BODY_ACTION_DRAW) {
@@ -1431,7 +1462,7 @@ public final class WeaponWorldRenderer {
 			Vector3f pocket = new Vector3f(
 				rightShoulderPos.x + inwardX,
 				rightShoulderPos.y + dropY,
-				rightShoulderPos.z - 0.075f
+				rightShoulderPos.z - 0.085f
 			);
 			anchorPos.set(pocket).add(readyQ.transform(new Vector3f(0.0f, 0.0f, -fwdDist)));
 		}
@@ -3903,6 +3934,53 @@ public final class WeaponWorldRenderer {
 		boolean visible = Float.isFinite(sx) && Float.isFinite(sy)
 			&& sx >= -32.0f && sx <= guiW + 32.0f && sy >= -32.0f && sy <= guiH + 32.0f;
 		ws.updateSlotAnchor(slot, sx, sy, visible);
+	}
+
+	public static float computeHandInvFovRatioFromBaseFov(float baseWorldFovDeg) {
+		float safeBase = Math.clamp(Float.isFinite(baseWorldFovDeg) ? baseWorldFovDeg : 70.0f, 30.0f, 110.0f);
+		float tanWorld = (float) Math.tan(Math.toRadians(safeBase * 0.5));
+		float tanHand = (float) Math.tan(Math.toRadians(35.0));
+		return Math.clamp(tanHand / Math.max(0.1f, tanWorld), 0.50f, 1.50f);
+	}
+
+	/**
+	 * Converts Pass A world-space torso shoulder sockets into hand-FOV (70 deg) camera space so 1P firearm arms
+	 * weld pixel-for-pixel onto the visible left &amp; right sides of the player's torso when looking down, while
+	 * keeping non-stretched compact reach when looking ahead and smoothly blending out in ADS/prone/customize.
+	 */
+	public static void resolveFirstPersonBodyAnchoredShoulders(
+		Vector3f defaultRCam,
+		Vector3f defaultLCam,
+		Vector3f realRCam,
+		Vector3f realLCam,
+		float baseWorldFovDeg,
+		float adsT,
+		float proneT,
+		float custT,
+		boolean hasBodyShoulders,
+		Vector3f outRCam,
+		Vector3f outLCam
+	) {
+		outRCam.set(defaultRCam);
+		outLCam.set(defaultLCam);
+		if (!hasBodyShoulders || realRCam == null || realLCam == null || !realRCam.isFinite() || !realLCam.isFinite()) {
+			return;
+		}
+		float bodyBlend = (1.0f - smoothstep(Math.clamp(adsT, 0.0f, 1.0f)))
+			* (1.0f - Math.clamp(proneT, 0.0f, 1.0f))
+			* (1.0f - Math.clamp(custT, 0.0f, 1.0f));
+		if (bodyBlend <= 1e-3f) {
+			return;
+		}
+		float invFovRatio = computeHandInvFovRatioFromBaseFov(baseWorldFovDeg);
+		float rx = Math.clamp(realRCam.x * invFovRatio, 0.14f, 0.65f);
+		float ry = Math.clamp(realRCam.y * invFovRatio, -0.65f, -0.06f);
+		float rz = Math.clamp(Math.min(realRCam.z, -0.06f), -0.55f, -0.06f);
+		float lx = Math.clamp(realLCam.x * invFovRatio, -0.65f, -0.14f);
+		float ly = Math.clamp(realLCam.y * invFovRatio, -0.65f, -0.06f);
+		float lz = Math.clamp(Math.min(realLCam.z, -0.14f), -0.55f, -0.14f);
+		outRCam.lerp(new Vector3f(rx, ry, rz), bodyBlend);
+		outLCam.lerp(new Vector3f(lx, ly, lz), bodyBlend);
 	}
 
 	private static float resolveHandToWorldFovRatio(Minecraft mc) {

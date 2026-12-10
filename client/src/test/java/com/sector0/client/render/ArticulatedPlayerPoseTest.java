@@ -1106,6 +1106,69 @@ final class ArticulatedPlayerPoseTest {
 		assertTrue(Math.abs(exitStep.pelvis().rotZDeg()) < 2.0f, "Prone roll exit must not twist player sideways, rotZ=" + exitStep.pelvis().rotZDeg());
 	}
 
+	@Test
+	void thirdPersonAdsButtstockSeatsInShoulderPocketAndSprintStockClearsHeadAndTorso() {
+		float invU = com.sector0.client.weapon.WeaponWorldRenderer.weapon3pScale("awm_338") / 32.0f;
+		float shoulderX = (4.0f + 4.0f * 0.5f) / 16.0f;
+		float torsoH = 12.0f / 16.0f;
+		Vector3f awmGrip = new Vector3f(0.0f, -1.35f * invU, 1.45f * invU);
+		Vector3f awmStockTop = new Vector3f(0.0f, 3.42f * invU, 15.6f * invU);
+		Vector3f awmStockMid = new Vector3f(0.0f, 1.80f * invU, 15.6f * invU);
+
+		// 1) 3P ADS across pitches (-25, 0, +25): buttstock top must sit strictly BELOW shoulder top (never hoisted on top!)
+		for (float pitch : new float[] {-25.0f, 0.0f, 25.0f}) {
+			PoseInput adsIn = new PoseInput(
+				0f, 0f, 0f, pitch, 1.0f, true, true, false, true,
+				false, false, false, false, false, false, false, false, false, 0,
+				0, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f
+			);
+			ArticulatedSkeleton11 skel = ArticulatedPlayerRenderer.computeSkeletonMatrices(ArticulatedPlayerPose.solve(adsIn), false);
+			Vector3f rShoulder = skel.torsoM().transformPosition(shoulderX, torsoH - 2.0f / 16.0f, 0.0f, new Vector3f());
+			Vector3f shoulderTop = skel.torsoM().transformPosition(4.5f / 16.0f, torsoH, 0.0f, new Vector3f());
+			Vector3f shoulderBack = skel.torsoM().transformPosition(4.5f / 16.0f, torsoH - 2.0f / 16.0f, 2.0f / 16.0f, new Vector3f());
+			Vector3f headOrigin = skel.headM().transformPosition(0.0f, 0.28f, 0.0f, new Vector3f());
+			var pl = com.sector0.client.weapon.WeaponWorldRenderer.solveThirdPersonRiflePlacement(
+				rShoulder, headOrigin, adsIn, awmGrip, 0.0f, false, skel.torsoM(), false
+			);
+			Vector3f topWorld = pl.weaponRot().transform(new Vector3f(awmStockTop)).add(pl.weaponOrigin());
+			Vector3f midWorld = pl.weaponRot().transform(new Vector3f(awmStockMid)).add(pl.weaponOrigin());
+			assertTrue(topWorld.y < shoulderTop.y + 0.005f,
+				"3P ADS buttstock top must seat AGAINST shoulder pocket (below shoulder top " + shoulderTop.y + "), got " + topWorld.y + " at pitch=" + pitch);
+			assertTrue(midWorld.z < shoulderBack.z + 0.005f,
+				"3P ADS buttstock must not poke out the back of the shoulder (" + shoulderBack.z + "), got " + midWorld.z + " at pitch=" + pitch);
+		}
+
+		// 2) 3P Sprint & TacSprint across full stride sway: entire MCSP stock (grip -> +15.6u) must NEVER clip head or torso!
+		for (boolean tac : new boolean[] {false, true}) {
+			for (float walkPos : new float[] {0.0f, 1.5f, 3.1f, 4.7f}) {
+				PoseInput spIn = new PoseInput(
+					walkPos, 1.0f, 0f, 0f, 1.0f, true, true, false, false,
+					!tac, tac, false, false, false, false, false, false, false, 0,
+					0, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f
+				);
+				ArticulatedSkeleton11 skel = ArticulatedPlayerRenderer.computeSkeletonMatrices(ArticulatedPlayerPose.solve(spIn), false);
+				Vector3f rShoulder = skel.torsoM().transformPosition(shoulderX, torsoH - 2.0f / 16.0f, 0.0f, new Vector3f());
+				Vector3f headOrigin = skel.headM().transformPosition(0.0f, 0.28f, 0.0f, new Vector3f());
+				var pl = com.sector0.client.weapon.WeaponWorldRenderer.solveThirdPersonRiflePlacement(
+					rShoulder, headOrigin, spIn, awmGrip, 0.0f, false, skel.torsoM(), false
+				);
+				Matrix4f invHead = new Matrix4f(skel.headM()).invert();
+				Matrix4f invTorso = new Matrix4f(skel.torsoM()).invert();
+				for (int s = 0; s <= 10; s++) {
+					float t = s / 10.0f;
+					Vector3f localPt = new Vector3f(awmGrip).lerp(awmStockTop, t);
+					Vector3f wPt = pl.weaponRot().transform(localPt).add(pl.weaponOrigin());
+					Vector3f hLocal = invHead.transformPosition(new Vector3f(wPt));
+					boolean hitHead = Math.abs(hLocal.x) < 0.24f && hLocal.y > 0.01f && hLocal.y < 0.49f && Math.abs(hLocal.z) < 0.24f;
+					assertFalse(hitHead, "3P sprint buttstock must NEVER enter head (tac=" + tac + ", t=" + t + "): " + hLocal);
+					Vector3f tLocal = invTorso.transformPosition(new Vector3f(wPt));
+					boolean hitTorso = Math.abs(tLocal.x) < 0.23f && tLocal.y > 0.02f && tLocal.y < 0.73f && Math.abs(tLocal.z) < 0.11f;
+					assertFalse(hitTorso, "3P sprint buttstock must NEVER enter torso (tac=" + tac + ", t=" + t + "): " + tLocal);
+				}
+			}
+		}
+	}
+
 	private static VertexConsumer vertexRecorder(List<float[]> out) {
 		return new VertexConsumer() {
 			@Override public VertexConsumer addVertex(float x, float y, float z) { return this; }

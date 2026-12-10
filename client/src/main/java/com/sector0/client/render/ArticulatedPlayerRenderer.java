@@ -1425,8 +1425,9 @@ public final class ArticulatedPlayerRenderer {
 		}
 		float rawBodyYaw = Mth.rotLerp(partialTick, player.yBodyRotO, player.yBodyRot);
 		float headYaw = Mth.rotLerp(partialTick, player.yHeadRotO, player.yHeadRot);
-		// Keep 1P body aligned within +-18 deg of camera yaw so rapid mouse turns never swing a shoulder into the lens.
-		float yawDiff = Math.clamp(Mth.wrapDegrees(rawBodyYaw - headYaw), -18.0f, 18.0f);
+		// Keep 1P body aligned closely with camera yaw (tighter +-5 deg with firearm so body-anchored shoulders never lag sideways).
+		float maxBodyLagDeg = ws.isHoldingFirearm() ? 5.0f : 18.0f;
+		float yawDiff = Math.clamp(Mth.wrapDegrees(rawBodyYaw - headYaw), -maxBodyLagDeg, maxBodyLagDeg);
 		float bodyYaw = headYaw + yawDiff;
 		float headPitch = Mth.lerp(partialTick, player.xRotO, player.getXRot());
 

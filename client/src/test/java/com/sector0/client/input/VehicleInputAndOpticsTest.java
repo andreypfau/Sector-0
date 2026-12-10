@@ -851,6 +851,22 @@ class VehicleInputAndOpticsTest {
 	}
 
 	@Test
+	void scalesWeaponAdsSensitivityDownForSnipersAndHandlesEdgeValues() {
+		double hip = OpticsState.weaponAdsSensitivityMultiplier(0.0f, 0.16f, 70.0f);
+		double redDot = OpticsState.weaponAdsSensitivityMultiplier(1.0f, 0.85f, 70.0f);
+		double pso4x = OpticsState.weaponAdsSensitivityMultiplier(1.0f, 0.28f, 70.0f);
+		double pm8x = OpticsState.weaponAdsSensitivityMultiplier(1.0f, 0.16f, 70.0f);
+		double halfAds8x = OpticsState.weaponAdsSensitivityMultiplier(0.5f, 0.16f, 70.0f);
+
+		assertEquals(1.0, hip, 1e-9, "Hipfire sensitivity must remain untouched");
+		assertTrue(redDot > 0.70 && redDot < 0.90, "1x red dot ADS should stay responsive, got " + redDot);
+		assertTrue(pso4x > 0.15 && pso4x < 0.26, "4x PSO-1 sniper ADS must calm mouse speed, got " + pso4x);
+		assertTrue(pm8x > 0.08 && pm8x < 0.15, "8x PM II sniper ADS must strongly damp mouse speed, got " + pm8x);
+		assertTrue(hip > redDot && redDot > halfAds8x && halfAds8x > pso4x && pso4x > pm8x);
+		assertTrue(Double.isFinite(OpticsState.weaponAdsSensitivityMultiplier(Float.NaN, Float.NaN, Float.NaN)));
+	}
+
+	@Test
 	void supportsFourAmmoSlotsAndRepairEssIrSpotlightAndHunterKillerControls() throws Exception {
 		ClientWorldState world = new ClientWorldState();
 		VehicleAssetRegistry assets = new VehicleAssetRegistry();

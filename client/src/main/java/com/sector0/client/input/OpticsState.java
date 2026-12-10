@@ -49,6 +49,23 @@ public final class OpticsState {
 		return BASE_SCOPE_SENSITIVITY_SCALE / Math.pow(safeZoom, SCOPE_ZOOM_SENSITIVITY_EXPONENT);
 	}
 
+	/**
+	 * Focal-length mouse sensitivity multiplier for on-foot firearm ADS: matches screen travel per mouse count
+	 * via {@code tan(liveFov/2) / tan(baseFov/2)} with gentle high-magnification precision damping (~0.115x at 8x).
+	 */
+	public static double weaponAdsSensitivityMultiplier(float adsProgress01, float adsFovMult, float baseFovDeg) {
+		float adsT = Math.clamp(Float.isFinite(adsProgress01) ? adsProgress01 : 0.0f, 0.0f, 1.0f);
+		if (adsT <= 0.001f) {
+			return 1.0;
+		}
+		float safeBase = Math.clamp(Float.isFinite(baseFovDeg) ? baseFovDeg : 70.0f, 30.0f, 130.0f);
+		float safeMult = Math.clamp(Float.isFinite(adsFovMult) ? adsFovMult : 0.88f, 0.10f, 1.0f);
+		float liveFov = Math.clamp(safeBase + (safeBase * safeMult - safeBase) * adsT, 6.0f, 170.0f);
+		double focalRatio = Math.tan(Math.toRadians(liveFov * 0.5)) / Math.tan(Math.toRadians(safeBase * 0.5));
+		double sniperCalm = 1.0 - 0.18 * Math.clamp((1.0 - focalRatio) / 0.70, 0.0, 1.0) * adsT;
+		return Math.clamp(focalRatio * sniperCalm, 0.06, 1.0);
+	}
+
 	private boolean firstPersonOptics;
 	private VehicleCameraMode vehicleCameraMode = VehicleCameraMode.THIRD_PERSON_BACK;
 	private int zoomIndex;

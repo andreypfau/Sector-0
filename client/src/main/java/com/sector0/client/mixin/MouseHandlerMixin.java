@@ -150,6 +150,15 @@ public abstract class MouseHandlerMixin {
 				this.accumulatedDX = 0.0;
 				this.accumulatedDY = 0.0;
 				ci.cancel();
+			} else if (ws.isHoldingFirearm() && ws.adsProgress01() > 0.001f) {
+				String opticId = ws.equippedAttachment(AttachSlotKind.OPTIC);
+				float fovMult = Sector0ClientMod.weaponAssetRegistry().catalog().adsFovMult(opticId, ws.isBackupIronsActive());
+				float baseFov = (this.minecraft != null && this.minecraft.options != null && this.minecraft.options.fov() != null)
+					? this.minecraft.options.fov().get().floatValue()
+					: 70.0f;
+				double adsSensScale = OpticsState.weaponAdsSensitivityMultiplier(ws.adsProgress01(), fovMult, baseFov);
+				this.accumulatedDX *= adsSensScale;
+				this.accumulatedDY *= adsSensScale;
 			}
 			return;
 		}

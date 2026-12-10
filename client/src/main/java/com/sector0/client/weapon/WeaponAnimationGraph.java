@@ -343,7 +343,7 @@ public final class WeaponAnimationGraph {
 		}
 		Map<String, BoneMotion> composite = new LinkedHashMap<>();
 		if (curBaseOpt.isPresent()) {
-			composite.putAll(curBaseOpt.get().sampleAll(baseTimeS));
+			composite.putAll(sampleBaseClipNormalized(curBaseOpt.get(), baseTimeS));
 		}
 		if (prevBaseClip != null && baseCrossfadeDurationS > 1e-4f) {
 			prevBaseTimeS += dt;
@@ -353,7 +353,7 @@ public final class WeaponAnimationGraph {
 			if (alpha < 1.0f) {
 				Optional<AnimationClip> prevOpt = resolveClip(clips, prevBaseClip);
 				if (prevOpt.isPresent()) {
-					Map<String, BoneMotion> prevPose = prevOpt.get().sampleAll(prevBaseTimeS);
+					Map<String, BoneMotion> prevPose = sampleBaseClipNormalized(prevOpt.get(), prevBaseTimeS);
 					composite = blendPoseMaps(prevPose, composite, smoothAlpha);
 				}
 			} else {
@@ -516,6 +516,54 @@ public final class WeaponAnimationGraph {
 		actionCanceling = false;
 		actionStarted = false;
 		lastActionProgress01 = 0.0f;
+	}
+
+	private static boolean isSprintBaseClip(String name) {
+		return "run_start".equals(name) || "run_loop".equals(name) || "run_end".equals(name)
+			|| "tac_sprint_start".equals(name) || "tac_sprint_loop".equals(name);
+	}
+
+	/**
+	 * Normalizes legacy right-tilted sprint clips to cross-chest LEFT tilt in mirrored view space
+	 * ({@code mirrorScale} flips X, turning positive raw geo {@code rotY/rotZ} into right tilt), while leaving
+	 * any user-authored left-tilted sprint clip ({@code peakRotY <= 2 deg}) untouched.
+	 */
+	private static Map<String, BoneMotion> sampleBaseClipNormalized(AnimationClip clip, float timeSec) {
+		Map<String, BoneMotion> sampled = clip.sampleAll(timeSec);
+		if (!isSprintBaseClip(clip.name())) {
+			return sampled;
+		}
+		var track = clip.bones().get("weapon_body");
+		if (track == null) {
+			track = clip.bones().get("weapon_root");
+		}
+		if (track == null || track.rotationDeg().isEmpty()) {
+			return sampled;
+		}
+		float peakAbsY = 0.0f;
+		float signedPeakY = 0.0f;
+		for (var kf : track.rotationDeg()) {
+			float ay = Math.abs(kf.y());
+			if (ay > peakAbsY) {
+				peakAbsY = ay;
+				signedPeakY = kf.y();
+			}
+		}
+		if (signedPeakY <= 2.0f) {
+			return sampled;
+		}
+		Map<String, BoneMotion> out = new LinkedHashMap<>(sampled);
+		for (String rootName : new String[] {"weapon_body", "weapon_root"}) {
+			BoneMotion bm = out.get(rootName);
+			if (bm != null) {
+				out.put(rootName, new BoneMotion(
+					bm.dx(), bm.dy(), bm.dz(),
+					bm.rotXRad(), -bm.rotYRad(), -bm.rotZRad(),
+					bm.scaleX(), bm.scaleY(), bm.scaleZ()
+				));
+			}
+		}
+		return out;
 	}
 
 	private static Optional<AnimationClip> resolveClip(GeoAnimationSet clips, String name) {

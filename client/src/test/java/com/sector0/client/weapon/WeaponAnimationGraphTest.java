@@ -10,6 +10,7 @@ import com.sector0.client.model.GeoModel;
 import com.sector0.client.model.GeoModelLoader;
 import com.sector0.client.radio.EquipmentWorldRenderer.BoneMotion;
 import org.joml.Matrix4f;
+import org.joml.Vector3f;
 import org.junit.jupiter.api.Test;
 
 import java.nio.file.Files;
@@ -709,5 +710,50 @@ final class WeaponAnimationGraphTest {
 		assertEquals(WeaponAssetRegistry.AMMO_ID_50AE_JHP, WeaponAssetRegistry.defaultAmmoIdForAmmoBox(WeaponAssetRegistry.ID_AMMO_BOX_50AE));
 		assertEquals(WeaponAssetRegistry.ID_AMMO_BOX_338, WeaponAssetRegistry.ammoBoxIdForWeaponOrMag("mag_awm_5"));
 		assertEquals("mag_deagle_7", WeaponAssetRegistry.defaultMagIdForAmmoBox(WeaponAssetRegistry.ID_AMMO_BOX_50AE));
+	}
+
+	@Test
+	void sprintClipsTiltCrossChestLeftInMirroredViewAndBodyShouldersStayStable() throws Exception {
+		Path repoRoot = Path.of("..").toAbsolutePath().normalize();
+		for (String weapon : List.of("ak12_2023", "m4a1_block2", "awm_338", "svds", "glock17", "deagle_50")) {
+			GeoAnimationSet anims = GeoAnimationSet.parse(
+				Files.readString(repoRoot.resolve("assets/weapons/" + weapon + "/" + weapon + ".animation.json"))
+			);
+			WeaponAnimationGraph g = new WeaponAnimationGraph();
+			WeaponWorldRenderer.applyBaseLocomotionWithTransitions(g, "run_loop");
+			WeaponAnimationGraph.EvaluatedPose pose = null;
+			for (int i = 0; i < 8; i++) {
+				pose = g.stepAndEvaluate(anims, 0.05f, 0.0f);
+			}
+			assertNotNull(pose);
+			BoneMotion wb = pose.boneMotions().get("weapon_body");
+			assertNotNull(wb, weapon + " run_loop must drive weapon_body");
+			assertTrue(wb.rotYRad() < -0.15f,
+				weapon + " run_loop must tilt muzzle LEFT (negative raw rotYRad before X-mirror), got " + wb.rotYRad());
+			assertTrue(wb.rotZRad() < -0.10f,
+				weapon + " run_loop must roll top rail LEFT (negative raw rotZRad before X-mirror), got " + wb.rotZRad());
+		}
+
+		// Verify Pass A body-shoulder anchoring welds onto real torso edges when looking down & blends out cleanly in 8x ADS
+		Vector3f defR = new Vector3f(0.28f, -0.34f, -0.06f);
+		Vector3f defL = new Vector3f(-0.26f, -0.35f, -0.18f);
+		Vector3f lookDownR = new Vector3f(0.37f, -0.31f, -0.22f);
+		Vector3f lookDownL = new Vector3f(-0.37f, -0.25f, -0.23f);
+		Vector3f outR = new Vector3f();
+		Vector3f outL = new Vector3f();
+		WeaponWorldRenderer.resolveFirstPersonBodyAnchoredShoulders(
+			defR, defL, lookDownR, lookDownL, 90.0f, 0.0f, 0.0f, 0.0f, true, outR, outL
+		);
+		float expectedInvFov = WeaponWorldRenderer.computeHandInvFovRatioFromBaseFov(90.0f);
+		assertEquals(lookDownL.x * expectedInvFov, outL.x, 1e-4f, "Look-down left shoulder must match Pass A torso pixel X");
+		assertEquals(lookDownL.z, outL.z, 1e-4f, "Look-down left shoulder must keep real Z on visible torso side");
+		assertEquals(lookDownR.x * expectedInvFov, outR.x, 1e-4f, "Look-down right shoulder must match Pass A torso pixel X");
+
+		// In full ADS, shoulders must blend back cleanly to compact ADS defaults (never exploding on 8x FOV zoom)
+		WeaponWorldRenderer.resolveFirstPersonBodyAnchoredShoulders(
+			defR, defL, lookDownR, lookDownL, 90.0f, 1.0f, 0.0f, 0.0f, true, outR, outL
+		);
+		assertEquals(defR.x, outR.x, 1e-4f);
+		assertEquals(defL.x, outL.x, 1e-4f);
 	}
 }
