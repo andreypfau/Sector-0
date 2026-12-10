@@ -332,4 +332,102 @@ final class HeldItemPosesAndGripsTest {
 			}
 		}
 	}
+
+	@Test
+	void wave4Goggles144HzMedicalPhaseSeamsAndGearZeroSnapHold() {
+		// 1) 144 Hz FPV/NVG goggles visor flip steps smoothly at ~6.94 ms render frames & latches cleanly after >150 ms gap
+		int entId = 77_404;
+		long tNs = 1_000_000_000L;
+		float p0 = EquipmentWorldRenderer.stepGogglesSmoothPitchRender(entId, false, tNs);
+		assertEquals(EquipmentWorldRenderer.FPV_GOGGLES_IDLE_PITCH_DEG, p0, 0.01f);
+		// Simulate >150 ms gap before toggling down: resume frame must latch with 0 deg snap!
+		tNs += 500_000_000L;
+		float pResume = EquipmentWorldRenderer.stepGogglesSmoothPitchRender(entId, true, tNs);
+		assertEquals(p0, pResume, 0.01f, "Resuming goggles render after >150 ms gap must latch with zero snap");
+		float prev = pResume;
+		for (int f = 1; f <= 36; f++) {
+			tNs += 6_944_444L; // 144 Hz
+			float cur = EquipmentWorldRenderer.stepGogglesSmoothPitchRender(entId, true, tNs);
+			assertTrue(cur >= prev - 1e-4f, "Goggles pitch must rise monotonically toward 0 deg at 144 Hz");
+			assertTrue(cur - prev < 4.5f, "144 Hz step must never jump abruptly: delta=" + (cur - prev));
+			prev = cur;
+		}
+		assertTrue(prev > -1.0f, "Goggles visor should approach 0 deg after ~250 ms at 144 Hz, got " + prev);
+
+		// 2) Syringe 4-phase seams (0.24, 0.38, 0.82) must be C0-continuous (< 4 deg delta)
+		for (float seam : new float[] {0.24f, 0.38f, 0.82f}) {
+			var before = HeldItemPoseLibrary.solve(HeldItemPoseLibrary.Context.full(
+				"adrenaline_syringe", null, true, 0, 0f,
+				com.sector0.client.medical.MedicalClientState.ANIM_SELF_INJECT, "adrenaline_syringe",
+				HeldItemPoseLibrary.MED_PHASE_CONSUMING, seam - 0.002f,
+				false, false, 0f, false, false, false, 0f, 0f, 0f, 0f, 1.0f, false, false, false, 0f
+			));
+			var after = HeldItemPoseLibrary.solve(HeldItemPoseLibrary.Context.full(
+				"adrenaline_syringe", null, true, 0, 0f,
+				com.sector0.client.medical.MedicalClientState.ANIM_SELF_INJECT, "adrenaline_syringe",
+				HeldItemPoseLibrary.MED_PHASE_CONSUMING, seam + 0.002f,
+				false, false, 0f, false, false, false, 0f, 0f, 0f, 0f, 1.0f, false, false, false, 0f
+			));
+			assertNotNull(before);
+			assertNotNull(after);
+			assertTrue(Math.abs(after.rightArmUpper().rotXDeg() - before.rightArmUpper().rotXDeg()) < 4.0f,
+				"Syringe rightArm rotX seam jump at p=" + seam);
+			assertTrue(Math.abs(after.leftArmUpper().rotYDeg() - before.leftArmUpper().rotYDeg()) < 4.0f,
+				"Syringe leftArm rotY seam jump at p=" + seam);
+			assertTrue(Math.abs(after.leftArmLower().rotXDeg() - before.leftArmLower().rotXDeg()) < 4.0f,
+				"Syringe leftElbow seam jump at p=" + seam);
+		}
+
+		// 3) Provision OPENING(1.0) -> CONSUMING(0.0) -> CLOSING(0.0) must have zero arm snap
+		for (String provId : List.of("canteen_water", "mre_ration")) {
+			var openEnd = HeldItemPoseLibrary.solve(HeldItemPoseLibrary.Context.full(
+				provId, null, true, 0, 0f,
+				com.sector0.client.medical.MedicalClientState.ANIM_SELF_EAT_DRINK, provId,
+				HeldItemPoseLibrary.MED_PHASE_OPENING, 1.0f,
+				false, false, 0f, false, false, false, 0f, 0f, 0f, 0f, 1.0f, false, false, false, 0f
+			));
+			var consStart = HeldItemPoseLibrary.solve(HeldItemPoseLibrary.Context.full(
+				provId, null, true, 0, 0f,
+				com.sector0.client.medical.MedicalClientState.ANIM_SELF_EAT_DRINK, provId,
+				HeldItemPoseLibrary.MED_PHASE_CONSUMING, 0.0f,
+				false, false, 0f, false, false, false, 0f, 0f, 0f, 0f, 1.0f, false, false, false, 0f
+			));
+			var closeStart = HeldItemPoseLibrary.solve(HeldItemPoseLibrary.Context.full(
+				provId, null, true, 0, 0f,
+				com.sector0.client.medical.MedicalClientState.ANIM_SELF_EAT_DRINK, provId,
+				HeldItemPoseLibrary.MED_PHASE_CLOSING, 0.0f,
+				false, false, 0f, false, false, false, 0f, 0f, 0f, 0f, 1.0f, false, false, false, 0f
+			));
+			assertTrue(Math.abs(consStart.leftArmUpper().rotXDeg() - openEnd.leftArmUpper().rotXDeg()) < 2.0f,
+				provId + " OPENING->CONSUMING leftArm snap");
+			assertTrue(Math.abs(closeStart.leftArmUpper().rotXDeg() - consStart.leftArmUpper().rotXDeg()) < 2.0f,
+				provId + " CONSUMING->CLOSING leftArm snap");
+		}
+
+		// 4) One-shot gear equip/plate actions must start and end smoothly at 0 deg (zero -58/-36 deg pop)
+		for (int act : new int[] {
+			Sector0Messages.GEAR_ACTION_EQUIP_HELMET,
+			Sector0Messages.GEAR_ACTION_EQUIP_VEST,
+			Sector0Messages.GEAR_ACTION_SWAP_FRONT_PLATE,
+			Sector0Messages.GEAR_ACTION_SWAP_BACK_PLATE,
+			Sector0Messages.GEAR_ACTION_EQUIP_BACKPACK
+		}) {
+			ThirdPersonGearArms at0 = GearClientState.computeThirdPersonGearArms(act, 0.0f, false);
+			ThirdPersonGearArms at1 = GearClientState.computeThirdPersonGearArms(act, 1.0f, false);
+			assertNotNull(at0);
+			assertNotNull(at1);
+			assertEquals(0.0f, at0.rightArmUpper().rotXDeg(), 1e-3f, "Gear act=" + act + " must start smoothly at 0 deg");
+			assertEquals(0.0f, at1.rightArmUpper().rotXDeg(), 1e-3f, "Gear act=" + act + " must end smoothly at 0 deg");
+		}
+
+		// 5) Remote 3P reload progress extrapolator must use weapon-specific 1:1 durations (M4 3.65 s vs AK 3.75 s)
+		var syncM4 = new Sector0Messages.PlayerBodyAnimSync(88_001, 0, Sector0Messages.BODY_ACTION_RELOAD_TAC, 0, (byte) 0, (byte) 0, 0, 0);
+		var syncAk = new Sector0Messages.PlayerBodyAnimSync(88_002, 0, Sector0Messages.BODY_ACTION_RELOAD_TAC, 0, (byte) 0, (byte) 0, 0, 0);
+		ArticulatedPlayerRenderer.smoothRemoteActionProgress01(88_001, syncM4, 1_000_000_000L, "m4a1_block2");
+		ArticulatedPlayerRenderer.smoothRemoteActionProgress01(88_002, syncAk, 1_000_000_000L, "ak12_2023");
+		float pM4 = ArticulatedPlayerRenderer.smoothRemoteActionProgress01(88_001, syncM4, 1_050_000_000L, "m4a1_block2");
+		float pAk = ArticulatedPlayerRenderer.smoothRemoteActionProgress01(88_002, syncAk, 1_050_000_000L, "ak12_2023");
+		assertEquals(0.05f / 3.65f, pM4, 1e-4f);
+		assertEquals(0.05f / 3.75f, pAk, 1e-4f);
+	}
 }

@@ -461,6 +461,7 @@ public final class EquipmentWorldRenderer {
 	private static final ArrayDeque<GrenadeSpoonDebris> SPOON_DEBRIS = new ArrayDeque<>(MAX_SPOON_DEBRIS);
 	private static final Map<Integer, EntityGrenadeAnimState> ENTITY_GRENADE_STATES = new HashMap<>();
 	private static final Map<Integer, Float> GOGGLES_SMOOTH_PITCH_DEG = new HashMap<>();
+	private static final Map<Integer, Long> GOGGLES_LAST_RENDER_NS = new HashMap<>();
 	private static final int MAX_PLAYER_BLOOD_STAINS = 18;
 	private static final Map<Integer, List<PlayerBodyBloodStain>> PLAYER_BLOOD_STAINS = new HashMap<>();
 
@@ -530,6 +531,7 @@ public final class EquipmentWorldRenderer {
 		SPOON_DEBRIS.clear();
 		ENTITY_GRENADE_STATES.clear();
 		GOGGLES_SMOOTH_PITCH_DEG.clear();
+		GOGGLES_LAST_RENDER_NS.clear();
 		PLAYER_BLOOD_STAINS.clear();
 		localStickLeftX = 0.0f;
 		localStickLeftY = 0.0f;
@@ -1011,11 +1013,14 @@ public final class EquipmentWorldRenderer {
 			}
 		}
 		int localId = resolveLocalPlayerId();
+		long nowNs = System.nanoTime();
 		boolean localDown = isLocalFpvGogglesLowered()
 			|| Sector0ClientMod.worldState().peerUavVisual(localId).map(PeerUavVisualEntry::gogglesDown).orElse(false);
-		stepGogglesSmoothPitch(localId, localDown, dtSeconds);
+		if (!isGogglesRenderDriven(localId, nowNs)) {
+			stepGogglesSmoothPitch(localId, localDown, dtSeconds);
+		}
 		for (PeerUavVisualEntry peer : Sector0ClientMod.worldState().peerUavVisuals()) {
-			if (peer.entityId() != localId) {
+			if (peer.entityId() != localId && !isGogglesRenderDriven(peer.entityId(), nowNs)) {
 				stepGogglesSmoothPitch(peer.entityId(), peer.gogglesDown(), dtSeconds);
 			}
 		}
@@ -3142,8 +3147,7 @@ public final class EquipmentWorldRenderer {
 		if (assets == null) {
 			return;
 		}
-		Float smoothPitch = GOGGLES_SMOOTH_PITCH_DEG.get(entityId);
-		float pitchDeg = smoothPitch != null ? smoothPitch : computeFpvGogglesVisorPitchDeg(gogglesLowered);
+		float pitchDeg = stepGogglesSmoothPitchRender(entityId, gogglesLowered, resolveRenderClockNs());
 		Map<String, Matrix4f> boneMats = resolveEquipmentBones(
 			assets.geo(), assets.unitsPerMeter(), buildFpvGogglesMotions(pitchDeg)
 		);
@@ -3371,7 +3375,9 @@ public final class EquipmentWorldRenderer {
 			provTiming = resolveProvisionTimingForEntity(itemId, peerAnimKind, isLocal, entityId, worldState, nowMs);
 			if (provTiming.phase() != ProvisionLoopController.Phase.IDLE) {
 				clip = ProvisionLoopController.clipNameFor(itemId, provTiming.phase());
-				animTime = provTiming.phaseU() * Math.max(0.05f, ProvisionLoopController.phaseDurationS(itemId, provTiming.phase()));
+				float phaseDur = Math.max(0.05f, ProvisionLoopController.phaseDurationS(itemId, provTiming.phase()));
+				float clipLen = med.animations().findClip(clip).map(c -> c.lengthSec() > 1e-4f ? c.lengthSec() : phaseDur).orElse(phaseDur);
+				animTime = provTiming.phaseU() * clipLen;
 			}
 		}
 		Map<String, BoneMotion> motions = new LinkedHashMap<>(med.animations().sampleAll(clip, animTime));
@@ -3630,7 +3636,9 @@ public final class EquipmentWorldRenderer {
 			provTiming = resolveProvisionTimingForEntity(itemId, peerAnimKind, isLocal, entityId, worldState, nowMs);
 			if (provTiming.phase() != ProvisionLoopController.Phase.IDLE) {
 				clip = ProvisionLoopController.clipNameFor(itemId, provTiming.phase());
-				animTime = provTiming.phaseU() * Math.max(0.05f, ProvisionLoopController.phaseDurationS(itemId, provTiming.phase()));
+				float phaseDur = Math.max(0.05f, ProvisionLoopController.phaseDurationS(itemId, provTiming.phase()));
+				float clipLen = med.animations().findClip(clip).map(c -> c.lengthSec() > 1e-4f ? c.lengthSec() : phaseDur).orElse(phaseDur);
+				animTime = provTiming.phaseU() * clipLen;
 			}
 		} else if (injectingNow) {
 			if (isLocal && Sector0ClientMod.medicalUseAnimController().isActive()) {
@@ -3668,24 +3676,25 @@ public final class EquipmentWorldRenderer {
 		boolean flatCard = MedicalAssetRegistry.isBlisterItem(itemId)
 			|| MedicalAssetRegistry.ID_FIELD_PLASTER.equals(itemId)
 			|| MedicalAssetRegistry.ID_RATION_BAR.equals(itemId);
-		// Orient syringe cleanly along thumb-forefinger grip; tilt drinks toward mouth when sipping so spout clears 1P crosshair & centers on 3P lips!
+		// Smooth continuous envelopes eliminate 1-frame snaps when entering/exiting drink sips and syringe injections.
+		float drinkBlend = drinkingNow
+			? smoothstep01(provTiming.phaseU() / 0.22f) * (1.0f - smoothstep01((provTiming.phaseU() - 0.78f) / 0.22f))
+			: 0.0f;
+		float injectBlend = injectingNow
+			? smoothstep01(injectP / 0.14f) * (1.0f - smoothstep01((injectP - 0.84f) / 0.16f))
+			: 0.0f;
 		float pitchDeg = syringe
-			? (injectingNow ? -96.0f : -78.0f)
-			: (flatCard ? -48.0f : (drinkingNow ? -46.0f : -86.0f));
+			? (-78.0f + (-96.0f - -78.0f) * injectBlend)
+			: (flatCard ? -48.0f : (-86.0f + (-46.0f - -86.0f) * drinkBlend));
 		Vector3f sock = computeThirdPersonWristSocketLocal(b.halfSpanY(), b.halfSpanZ(), scale, pitchDeg, sideSign);
 
 		poseStack.pushPose();
 		poseStack.mulPose(foreM);
-		if (drinkingNow) {
-			// Seat drink body right into palm so canteen/bottle centers squarely at 3P lips and stays cleanly below 1P crosshair
-			poseStack.translate(sock.x, sock.y + 0.055f, sock.z + 0.012f);
-		} else {
-			poseStack.translate(sock.x, sock.y, sock.z);
-		}
+		poseStack.translate(sock.x, sock.y + 0.055f * drinkBlend, sock.z + 0.012f * drinkBlend);
 		if (syringe) {
 			poseStack.rotateDegrees(Axis.XP, pitchDeg);
-			poseStack.rotateDegrees(Axis.ZP, sideSign * (injectingNow ? 74.0f : 42.0f));
-			poseStack.rotateDegrees(Axis.YP, sideSign * (injectingNow ? -24.0f : -14.0f));
+			poseStack.rotateDegrees(Axis.ZP, sideSign * (42.0f + (74.0f - 42.0f) * injectBlend));
+			poseStack.rotateDegrees(Axis.YP, sideSign * (-14.0f + (-24.0f - -14.0f) * injectBlend));
 		} else if (flatCard) {
 			poseStack.rotateDegrees(Axis.XP, pitchDeg);
 			poseStack.rotateDegrees(Axis.YP, sideSign * -14.0f);
@@ -3711,8 +3720,7 @@ public final class EquipmentWorldRenderer {
 		if (assets == null) {
 			return;
 		}
-		Float smoothPitch = GOGGLES_SMOOTH_PITCH_DEG.get(entityId);
-		float pitchDeg = smoothPitch != null ? smoothPitch : computeFpvGogglesVisorPitchDeg(gogglesLowered);
+		float pitchDeg = stepGogglesSmoothPitchRender(entityId, gogglesLowered, resolveRenderClockNs());
 		Map<String, Matrix4f> boneMats = resolveEquipmentBones(
 			assets.geo(), assets.unitsPerMeter(), buildFpvGogglesMotions(pitchDeg)
 		);
@@ -6221,6 +6229,35 @@ public final class EquipmentWorldRenderer {
 			SPOON_DEBRIS.pollFirst();
 		}
 		SPOON_DEBRIS.addLast(new GrenadeSpoonDebris(grenadeId, x, y, z, vx, vy, vz, 14.0f, -22.0f));
+	}
+
+	private static boolean isGogglesRenderDriven(int entityId, long nowNs) {
+		Long prev = GOGGLES_LAST_RENDER_NS.get(entityId);
+		return prev != null && prev != 0L && (nowNs - prev) < 150_000_000L;
+	}
+
+	private static long resolveRenderClockNs() {
+		long frameNs = Sector0WorldRenderer.frameTimeNs();
+		return frameNs != 0L ? frameNs : System.nanoTime();
+	}
+
+	/**
+	 * Advances FPV/NVG goggles visor flip at full monitor refresh rate (60-144+ Hz) using monotonic frame dt.
+	 * On first frame or after a >150 ms render gap (e.g. culled peer or finished toggle), latches the clock
+	 * with dt=0 so resuming never jumps 55-80% in a single frame.
+	 */
+	public static float stepGogglesSmoothPitchRender(int entityId, boolean lowered, long nowNs) {
+		GOGGLES_SMOOTH_PITCH_DEG.putIfAbsent(entityId, computeFpvGogglesVisorPitchDeg(lowered));
+		Long prevNs = GOGGLES_LAST_RENDER_NS.get(entityId);
+		long elapsedNs = (prevNs == null || prevNs == 0L) ? -1L : (nowNs - prevNs);
+		GOGGLES_LAST_RENDER_NS.put(entityId, nowNs);
+		if (elapsedNs > 0L && elapsedNs <= 150_000_000L) {
+			float dtS = Math.clamp(elapsedNs * 1e-9f, 0.0f, 0.05f);
+			if (dtS > 1e-5f) {
+				stepGogglesSmoothPitch(entityId, lowered, dtS);
+			}
+		}
+		return GOGGLES_SMOOTH_PITCH_DEG.getOrDefault(entityId, computeFpvGogglesVisorPitchDeg(lowered));
 	}
 
 	private static void stepGogglesSmoothPitch(int entityId, boolean lowered, float dtS) {

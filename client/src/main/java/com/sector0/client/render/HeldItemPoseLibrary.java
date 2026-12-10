@@ -572,16 +572,16 @@ public final class HeldItemPoseLibrary {
 					yield new ThirdPersonHeldOverlay(
 						false, prone ? 0.0f : (6.0f + 2.0f * u), 0.0f, 0.0f,
 						prone ? 10.0f : (20.0f + 4.0f * u), 0.0f, 0.0f,
-						BonePose.rot(prone ? -114.0f : (lerp(-52.0f, -66.0f, u) + cock), lerp(-40.0f, -48.0f, u), lerp(2.0f, 10.0f, u)),
-						BonePose.flex(lerp(98.0f, 100.0f, u) - cock * 0.6f),
-						BonePose.rot(prone ? -116.0f : lerp(-48.0f, -44.0f, u), lerp(24.0f, 52.0f, u), lerp(-8.0f, 6.0f, u)),
-						BonePose.flex(lerp(82.0f, 106.0f, u)),
+						BonePose.rot(prone ? -114.0f : (lerp(-52.0f, -60.0f, u) + cock), lerp(-40.0f, -58.0f, u), lerp(2.0f, 8.0f, u)),
+						BonePose.flex(lerp(98.0f, 104.0f, u) - cock * 0.6f),
+						BonePose.rot(prone ? -116.0f : lerp(-54.0f, -46.0f, u), lerp(12.0f, 58.0f, u), lerp(-16.0f, 4.0f, u)),
+						BonePose.flex(lerp(70.0f, 108.0f, u)),
 						false
 					);
 				}
 				if (p < 0.82f) {
 					float drain = (p - 0.38f) / 0.44f;
-					float microTrem = (float) Math.sin(p * 42.0f) * 0.8f;
+					float microTrem = (float) Math.sin(p * 42.0f) * 0.8f * (float) Math.sin(drain * Math.PI);
 					yield new ThirdPersonHeldOverlay(
 						false, prone ? 0.0f : 8.0f, 0.0f, 0.0f,
 						prone ? 10.0f : 24.0f, 0.0f, 0.0f,
@@ -596,10 +596,10 @@ public final class HeldItemPoseLibrary {
 				yield new ThirdPersonHeldOverlay(
 					false, prone ? 0.0f : lerp(8.0f, 2.0f, ext), 0.0f, 0.0f,
 					prone ? 8.0f : lerp(24.0f, 8.0f, ext), 0.0f, 0.0f,
-					BonePose.rot(prone ? -114.0f : lerp(-69.0f, -44.0f, ext), lerp(-50.0f, -20.0f, ext), lerp(10.0f, 4.0f, ext)),
-					BonePose.flex(lerp(106.0f, 70.0f, ext)),
-					BonePose.rot(prone ? -116.0f : lerp(-44.0f, -26.0f, ext), lerp(52.0f, 18.0f, ext), lerp(6.0f, -4.0f, ext)),
-					BonePose.flex(lerp(106.0f, 58.0f, ext)),
+					BonePose.rot(prone ? -114.0f : lerp(-63.0f, -44.0f, ext), lerp(-60.0f, -20.0f, ext), lerp(8.0f, 4.0f, ext)),
+					BonePose.flex(lerp(110.0f, 70.0f, ext)),
+					BonePose.rot(prone ? -116.0f : lerp(-46.0f, -26.0f, ext), lerp(58.0f, 18.0f, ext), lerp(4.0f, -4.0f, ext)),
+					BonePose.flex(lerp(108.0f, 58.0f, ext)),
 					false
 				);
 			}
@@ -634,32 +634,50 @@ public final class HeldItemPoseLibrary {
 				boolean twistCap = MedicalAssetRegistry.ID_CANTEEN_WATER.equals(item)
 					|| MedicalAssetRegistry.ID_WATER_BOTTLE.equals(item);
 				if (phaseTag == MED_PHASE_OPENING) {
-					// Two-handed opening cleanly in front of upper chest (z < -0.34 m): left hand unscrews cap / pops pull-tab / tears pouch!
-					float twist = twistCap ? ((float) Math.sin(p * Math.PI * 5.0f) * 8.0f) : 0.0f;
-					float tear = tearItem ? smoothstep01((p - 0.20f) / 0.72f) : smoothstep01((p - 0.55f) / 0.42f);
+					// Two-handed opening cleanly in front of upper chest (z < -0.34 m); blends cleanly into CONSUMING start at p=1!
+					float twist = twistCap ? ((float) Math.sin(p * Math.PI * 5.0f) * 8.0f * (1.0f - smoothstep01((p - 0.72f) / 0.28f))) : 0.0f;
+					float tear = tearItem ? smoothstep01((p - 0.20f) / 0.56f) : smoothstep01((p - 0.50f) / 0.30f);
+					float settleOut = smoothstep01((p - 0.76f) / 0.24f);
+					float endRightY = spoonFood ? -34.0f : -30.0f;
+					float endRightEl = 74.0f;
+					float endLeftX = spoonFood ? -50.0f : -26.0f;
+					float endLeftY = spoonFood ? 36.0f : 22.0f;
+					float endLeftZ = spoonFood ? -2.0f : -6.0f;
+					float endLeftEl = spoonFood ? 76.0f : 64.0f;
+					float midLeftX = lerp(-54.0f, -48.0f, tear) + twist * 0.4f;
+					float midLeftY = lerp(36.0f, tearItem ? 10.0f : 22.0f, tear) + twist;
+					float midLeftZ = lerp(-2.0f, -14.0f, tear);
+					float midLeftEl = lerp(82.0f, 66.0f, tear);
 					yield new ThirdPersonHeldOverlay(
-						false, prone ? 0.0f : 4.0f, 0.0f, 0.0f,
-						prone ? 8.0f : 16.0f, 0.0f, 0.0f,
-						BonePose.rot(prone ? -114.0f : -50.0f, -34.0f, 2.0f),
-						BonePose.flex(78.0f),
+						false, prone ? 0.0f : lerp(4.0f, spoonFood ? 4.0f : 0.0f, settleOut), 0.0f, 0.0f,
+						prone ? 8.0f : lerp(16.0f, spoonFood ? 10.0f : 0.0f, settleOut), 0.0f, 0.0f,
+						BonePose.rot(prone ? -114.0f : lerp(-50.0f, -48.0f, settleOut), lerp(-34.0f, endRightY, settleOut), 2.0f),
+						BonePose.flex(lerp(78.0f, endRightEl, settleOut)),
 						BonePose.rot(
-							prone ? -116.0f : (lerp(-54.0f, -48.0f, tear) + twist * 0.4f),
-							lerp(36.0f, tearItem ? 10.0f : 22.0f, tear) + twist,
-							lerp(-2.0f, -14.0f, tear)
+							prone ? -116.0f : lerp(midLeftX, endLeftX, settleOut),
+							lerp(midLeftY, endLeftY, settleOut),
+							lerp(midLeftZ, endLeftZ, settleOut)
 						),
-						BonePose.flex(lerp(82.0f, 66.0f, tear)),
+						BonePose.flex(lerp(midLeftEl, endLeftEl, settleOut)),
 						false
 					);
 				}
 				if (phaseTag == MED_PHASE_CLOSING) {
 					float closeT = smoothstep01(p);
+					// Start smoothly from CONSUMING rest pose (p=0) -> recap/fold midpoint -> relaxed carry (p=1)
+					float recap = (float) Math.sin(closeT * Math.PI);
+					float startRightY = spoonFood ? -34.0f : -30.0f;
+					float startLeftX = spoonFood ? -50.0f : -26.0f;
+					float startLeftY = spoonFood ? 36.0f : 22.0f;
+					float startLeftZ = spoonFood ? -2.0f : -6.0f;
+					float startLeftEl = spoonFood ? 76.0f : 64.0f;
 					yield new ThirdPersonHeldOverlay(
-						false, prone ? 0.0f : lerp(4.0f, 0.0f, closeT), 0.0f, 0.0f,
-						prone ? 6.0f : lerp(14.0f, 2.0f, closeT), 0.0f, 0.0f,
-						BonePose.rot(prone ? -114.0f : lerp(-50.0f, -38.0f, closeT), lerp(-34.0f, -18.0f, closeT), lerp(2.0f, 4.0f, closeT)),
-						BonePose.flex(lerp(78.0f, 62.0f, closeT)),
-						BonePose.rot(prone ? -114.0f : lerp(-52.0f, -26.0f, closeT), lerp(36.0f, 16.0f, closeT), lerp(-2.0f, -4.0f, closeT)),
-						BonePose.flex(lerp(82.0f, 58.0f, closeT)),
+						false, prone ? 0.0f : lerp(spoonFood ? 4.0f : 0.0f, 0.0f, closeT) + 3.0f * recap, 0.0f, 0.0f,
+						prone ? 6.0f : lerp(spoonFood ? 10.0f : 0.0f, 2.0f, closeT) + 10.0f * recap, 0.0f, 0.0f,
+						BonePose.rot(prone ? -114.0f : (lerp(-48.0f, -38.0f, closeT) - 4.0f * recap), lerp(startRightY, -18.0f, closeT) - 6.0f * recap, lerp(2.0f, 4.0f, closeT)),
+						BonePose.flex(lerp(74.0f, 62.0f, closeT) + 6.0f * recap),
+						BonePose.rot(prone ? -114.0f : (lerp(startLeftX, -26.0f, closeT) - 18.0f * recap), lerp(startLeftY, 16.0f, closeT) + 14.0f * recap, lerp(startLeftZ, -4.0f, closeT)),
+						BonePose.flex(lerp(startLeftEl, 58.0f, closeT) + 16.0f * recap),
 						false
 					);
 				}

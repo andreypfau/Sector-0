@@ -716,6 +716,15 @@ public final class ArticulatedPlayerRenderer {
 	}
 
 	public static float smoothRemoteActionProgress01(int entityId, PlayerBodyAnimSync sync, long nowNs) {
+		return smoothRemoteActionProgress01(entityId, sync, nowNs, "");
+	}
+
+	public static float smoothRemoteActionProgress01(
+		int entityId,
+		PlayerBodyAnimSync sync,
+		long nowNs,
+		String heldWeaponId
+	) {
 		if (sync == null) {
 			REMOTE_ACTION_INTERP.remove(entityId);
 			return 0.0f;
@@ -753,8 +762,10 @@ public final class ArticulatedPlayerRenderer {
 			case Sector0Messages.BODY_ACTION_HOLSTER -> 0.38f;
 			case Sector0Messages.BODY_ACTION_DRAW -> 0.70f;
 			case Sector0Messages.BODY_ACTION_DRAW_FIRST -> 1.30f;
-			case Sector0Messages.BODY_ACTION_RELOAD_TAC -> 3.70f;
-			case Sector0Messages.BODY_ACTION_RELOAD_DRY -> 4.18f;
+			case Sector0Messages.BODY_ACTION_RELOAD_TAC ->
+				WeaponAssetRegistry.ID_M4A1_BLOCK2.equals(heldWeaponId) ? 3.65f : 3.75f;
+			case Sector0Messages.BODY_ACTION_RELOAD_DRY ->
+				WeaponAssetRegistry.ID_M4A1_BLOCK2.equals(heldWeaponId) ? 4.10f : 4.25f;
 			case Sector0Messages.BODY_ACTION_MAG_CHECK -> 1.55f;
 			case Sector0Messages.BODY_ACTION_INSPECT -> 2.40f;
 			case Sector0Messages.BODY_ACTION_FIRE_MODE -> 0.28f;
@@ -2004,7 +2015,11 @@ public final class ArticulatedPlayerRenderer {
 		}
 
 		if (sync != null && !isLocal) {
-			float smoothProg = smoothRemoteActionProgress01(state.id, sync, nowInputNs);
+			String remoteWeaponId = (weaponVis != null && !weaponVis.weaponId().isEmpty())
+				? weaponVis.weaponId()
+				: (WeaponAssetRegistry.isWeaponId(rawRight) ? rawRight
+					: (WeaponAssetRegistry.isWeaponId(rawLeft) ? rawLeft : ""));
+			float smoothProg = smoothRemoteActionProgress01(state.id, sync, nowInputNs, remoteWeaponId);
 			float smoothRoll = smoothRemoteRollProgress01(state.id, sync, nowInputNs);
 			boolean remoteAirborne = (sync.locomotionFlags() & Sector0Messages.BODY_FLAG_AIRBORNE) != 0;
 			float remoteLandC = stepRemoteLandingCompression(state.id, remoteAirborne, nowInputNs);

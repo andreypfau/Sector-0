@@ -4338,6 +4338,7 @@ pub(crate) fn tick_weapon_runtimes(
                                 &peer_positions,
                                 &vis,
                             );
+                            runtime.last_visual_broadcast_tick = clock.tick;
                         }
                     }
                 } else {
@@ -4398,6 +4399,27 @@ pub(crate) fn tick_weapon_runtimes(
                 &peer_positions,
                 &vis,
             );
+            runtime.last_visual_broadcast_tick = clock.tick;
+        } else if clock.tick.saturating_sub(runtime.last_visual_broadcast_tick) >= 20 {
+            // 1 Hz peer-only visual refresh (including empty/holstered state) ensures late-tracking peers
+            // see accurate optics/mags and never retain ghost firearms without sending self-packets.
+            let max_sq = VISUAL_BROADCAST_RANGE_M * VISUAL_BROADCAST_RANGE_M;
+            let mut vis_msg: Option<ServerMessage> = None;
+            for &(peer_stream, peer_pos) in &peer_positions {
+                if peer_stream == owner.0 {
+                    continue;
+                }
+                if (peer_pos - actor_pos).length_squared() <= max_sq {
+                    let msg = vis_msg.get_or_insert_with(|| {
+                        ServerMessage::PlayerWeaponVisualSync(build_visual_sync_msg(
+                            net_id,
+                            held_weapon.as_ref().map(|(w, _)| w),
+                            &runtime,
+                        ))
+                    });
+                    send_sector0_to_player(&mut packets, peer_stream, msg);
+                }
+            }
             runtime.last_visual_broadcast_tick = clock.tick;
         }
 

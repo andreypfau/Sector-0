@@ -285,12 +285,17 @@ public final class GearWorldRenderer {
 						// Hinge flap_top cleanly upward/backward (-105 deg around X pivot [0, 20..24.8, 4.5])
 						bpMotions.put("flap_top", new BoneMotion(0, 0, 0, -arc.flapOpenDeg() * DEG_TO_RAD, 0, 0));
 					}
-					if (hasVest && pullT < 0.25f) {
-						// Stretch shoulder straps cleanly over the volumetric vest without piercing rear plate
-						bpMotions.put("strap_left", new BoneMotion(0.35f, 0.3f, -2.15f, 0, 0, 0, 1.0f, 1.0f, 1.18f));
-						bpMotions.put("strap_right", new BoneMotion(-0.35f, 0.3f, -2.15f, 0, 0, 0, 1.0f, 1.0f, 1.18f));
+					float strapVis = Math.clamp(1.0f - arc.strapHide01(), 0.0f, 1.0f);
+					if (strapVis > 0.02f) {
+						float vestBlend = hasVest ? Math.clamp(1.0f - pullT / 0.25f, 0.0f, 1.0f) : 0.0f;
+						float sx = 0.35f * vestBlend;
+						float sy = 0.30f * vestBlend;
+						float sz = -2.15f * vestBlend;
+						float scZ = (1.0f + 0.18f * vestBlend) * strapVis;
+						bpMotions.put("strap_left", new BoneMotion(sx, sy, sz, 0, 0, 0, strapVis, strapVis, scZ));
+						bpMotions.put("strap_right", new BoneMotion(-sx, sy, sz, 0, 0, 0, strapVis, strapVis, scZ));
 					}
-					Set<String> hidden = arc.strapHide01() > 0.5f ? Set.of("strap_left", "strap_right") : Set.of();
+					Set<String> hidden = strapVis <= 0.02f ? Set.of("strap_left", "strap_right") : Set.of();
 					Map<String, Matrix4f> bpMats = EquipmentWorldRenderer.resolveEquipmentBones(
 						bp.geo(), bp.unitsPerMeter(), bpMotions
 					);
