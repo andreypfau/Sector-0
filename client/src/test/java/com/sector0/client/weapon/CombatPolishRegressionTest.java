@@ -369,4 +369,59 @@ class CombatPolishRegressionTest {
 		assertTrue(aimDir.dot(toOwnElbow) < 0.25f,
 			"needle must point into opposite forearm, never back along holding right arm (dot=" + aimDir.dot(toOwnElbow) + ")");
 	}
+
+	@Test
+	void thirdPersonReloadPoseTracksMagPouchAndBoltWithoutClipping() {
+		org.joml.Vector3f hg = new org.joml.Vector3f(-0.08f, 1.25f, -0.58f);
+		org.joml.Vector3f mag = new org.joml.Vector3f(-0.04f, 1.12f, -0.40f);
+		org.joml.Vector3f pouch = new org.joml.Vector3f(-0.24f, 0.90f, -0.22f);
+		org.joml.Vector3f bolt = new org.joml.Vector3f(-0.08f, 1.24f, -0.36f);
+		org.joml.Vector3f down = new org.joml.Vector3f(0.0f, -1.0f, 0.0f);
+		org.joml.Vector3f back = new org.joml.Vector3f(0.0f, 0.0f, 1.0f);
+
+		var atStart = WeaponWorldRenderer.computeThirdPersonReloadPose(0.0f, true, hg, mag, pouch, bolt, down, back);
+		assertEquals(0.0f, atStart.supportWristTargetEnt().distance(hg), 1e-4f);
+		assertFalse(atStart.magHidden());
+
+		var atPouch = WeaponWorldRenderer.computeThirdPersonReloadPose(0.42f, true, hg, mag, pouch, bolt, down, back);
+		assertEquals(0.0f, atPouch.supportWristTargetEnt().distance(pouch), 1e-4f,
+			"support hand must reach cleanly outside left waist pouch during mag swap");
+		assertTrue(atPouch.magHidden(), "magazine should briefly swap at waist pouch");
+
+		var atRack = WeaponWorldRenderer.computeThirdPersonReloadPose(0.80f, true, hg, mag, pouch, bolt, down, back);
+		assertTrue(atRack.boltTravel01() > 0.5f, "dry reload must visibly reciprocate bolt carrier");
+		assertFalse(atRack.magHidden());
+
+		var atEnd = WeaponWorldRenderer.computeThirdPersonReloadPose(1.0f, true, hg, mag, pouch, bolt, down, back);
+		assertEquals(0.0f, atEnd.supportWristTargetEnt().distance(hg), 1e-4f);
+	}
+
+	@Test
+	void livingStandingNpcExportsArticulatedPlayerSnapshotAndSkipsLegacyBoxes() {
+		RagdollNpcManager mgr = new RagdollNpcManager();
+		ClientWorldState world = new ClientWorldState();
+		MuzzleBlastPool vfx = new MuzzleBlastPool();
+		world.apply(new RagdollNpcBatch(List.of(
+			new RagdollNpcEntry(
+				88, new double[] {2.0, 0.0, 3.0}, new float[] {0f, 0f, 2.5f},
+				0.0f, NpcPosture.STANDING, 0.0f, 0.0f, 0, new float[] {0f, 0f, 0f}, 0,
+				com.sector0.client.protocol.Sector0Messages.NPC_HELMET_VISUAL_6B47,
+				com.sector0.client.protocol.Sector0Messages.NPC_VEST_VISUAL_6B45,
+				com.sector0.client.protocol.Sector0Messages.NPC_WEAPON_VISUAL_M4A1,
+				com.sector0.client.protocol.Sector0Messages.NPC_AI_FLAG_RELOADING
+					| com.sector0.client.protocol.Sector0Messages.NPC_AI_FLAG_CROUCHING
+			)
+		)), 2000L);
+		mgr.tick(0.05f, world, FLAT_FLOOR_Y0, vfx);
+
+		List<RagdollNpcManager.LivingArticulatedNpc> living = new java.util.ArrayList<>();
+		mgr.collectLivingArticulatedNpcs(1.0f, living, null);
+		assertEquals(1, living.size());
+		assertTrue(living.get(0).reloading() && living.get(0).crouching());
+		assertEquals(com.sector0.client.protocol.Sector0Messages.NPC_WEAPON_VISUAL_M4A1, living.get(0).weaponVisualId());
+
+		List<RagdollNpcManager.NpcSkinLimb> legacyLimbs = new java.util.ArrayList<>();
+		mgr.collectNpcSkinLimbs(1.0f, legacyLimbs, null, true);
+		assertEquals(0, legacyLimbs.size(), "standing living NPCs must skip legacy rigid 6-limb boxes");
+	}
 }

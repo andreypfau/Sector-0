@@ -404,15 +404,27 @@ public final class Sector0VfxRenderer {
 			List<NpcWeaponAttachment> npcWeaponAttachments = hasRagdollNpcs
 				? new ArrayList<>(ragdollNpcManager.activeCount() + 2)
 				: List.of();
+			List<RagdollNpcManager.LivingArticulatedNpc> livingArticulatedNpcs = hasRagdollNpcs
+				? new ArrayList<>(ragdollNpcManager.activeCount() + 2)
+				: List.of();
 			if (hasRagdollNpcs) {
 				boolean strategicActive = ArtilleryStrategicCamera.shared().isActive();
 				java.util.function.IntPredicate npcVis = strategicActive
 					? npcId -> ArtilleryStrategicCamera.isNpcVisibleInStrategicView(npcId, true, worldState)
 					: null;
-				ragdollNpcManager.collectNpcSkinLimbs(partialTick, npcSkinLimbs, npcVis);
-				ragdollNpcManager.collectRenderBoxes(partialTick, npcBoxes, npcVis, true);
-				ragdollNpcManager.collectNpcGearAttachments(partialTick, npcGearAttachments, npcVis);
-				ragdollNpcManager.collectNpcWeaponAttachments(partialTick, npcWeaponAttachments, npcVis);
+				// Living standing NPCs render 1-to-1 through the exact articulated player pipeline (11-bone body + 2-bone IK rifle + gear + shadow).
+				ragdollNpcManager.collectLivingArticulatedNpcs(partialTick, livingArticulatedNpcs, npcVis);
+				for (RagdollNpcManager.LivingArticulatedNpc artNpc : livingArticulatedNpcs) {
+					int npcLight = flirActive ? LightCoordsUtil.FULL_BRIGHT : sampleLight(level, artNpc.x(), artNpc.y() + 1.0, artNpc.z());
+					com.sector0.client.render.ArticulatedPlayerRenderer.submitLivingArticulatedNpc(
+						poseStack, collector, cam, artNpc, npcLight, flirActive, atlas.solidWhiteTextureId()
+					);
+				}
+				// Downed, leaning, getting-up, and ragdolled/dismembered corpses continue through the 6-limb physics renderer.
+				ragdollNpcManager.collectNpcSkinLimbs(partialTick, npcSkinLimbs, npcVis, true);
+				ragdollNpcManager.collectRenderBoxes(partialTick, npcBoxes, npcVis, true, true);
+				ragdollNpcManager.collectNpcGearAttachments(partialTick, npcGearAttachments, npcVis, true);
+				ragdollNpcManager.collectNpcWeaponAttachments(partialTick, npcWeaponAttachments, npcVis, true);
 			}
 			if (hasPlayerRagdolls) {
 				ragdollSolver.collectRenderBoxes(partialTick, npcBoxes);

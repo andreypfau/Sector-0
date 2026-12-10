@@ -7468,6 +7468,17 @@ mod tests {
         });
         let j3 = st.stamina.try_consume_jump();
         assert!(j3.allowed && j3.height_mult < j2.height_mult);
+        // With 2x endurance (12 base leg cost), 3 additional jumps bring legs into exhaustion.
+        for _ in 0..3 {
+            for _ in 0..4 {
+                st.stamina.step(StaminaStepInput {
+                    dt_s: 0.20,
+                    on_ground: false,
+                    ..Default::default()
+                });
+            }
+            let _ = st.stamina.try_consume_jump();
+        }
         assert!(
             !st.stamina.try_consume_roll(),
             "exhausted legs must refuse roll"

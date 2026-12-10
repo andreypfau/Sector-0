@@ -1371,6 +1371,146 @@ public final class ArticulatedPlayerRenderer {
 		}
 	}
 
+	private static final Identifier NPC_MILITARY_SKIN_TEX =
+		Identifier.fromNamespaceAndPath("sector0", "textures/entity/npc_soldier_military.png");
+
+	/**
+	 * Renders a living standing tactical NPC through the EXACT SAME 1-to-1 11-bone player articulated pipeline
+	 * ({@link ArticulatedPlayerPose}, {@link WeaponWorldRenderer#prepareThirdPersonWeaponForNpc}, 2-bone arm IK,
+	 * {@link #submitArticulatedBodyAndArmor}, and {@link GearWorldRenderer#submitArticulatedNpcGear}) so bots
+	 * share identical movement, aiming, recoil, reload, weapon placement, and shadow silhouettes with players.
+	 */
+	public static void submitLivingArticulatedNpc(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		Vec3 cam,
+		com.sector0.client.vfx.RagdollNpcManager.LivingArticulatedNpc npc,
+		int packedLight,
+		boolean flirActive,
+		Identifier flirWhiteTex
+	) {
+		if (poseStack == null || collector == null || cam == null || npc == null) {
+			return;
+		}
+		String weaponId = resolveNpcWeaponModelId(npc.weaponVisualId());
+		boolean holdingFirearm = weaponId != null;
+		boolean holdingPistol = holdingFirearm && WeaponAssetRegistry.isPistolId(weaponId);
+		int actionKind = (holdingFirearm && npc.reloading()) ? Sector0Messages.BODY_ACTION_RELOAD_TAC : Sector0Messages.BODY_ACTION_NONE;
+		float actionProg = npc.reloading() ? npc.reloadProgress01() : 0.0f;
+
+		// NPC yaw_rad uses dir=(sin(y), 0, cos(y)); MC bodyRot uses dir=(-sin(b), 0, cos(b)) => bodyRot = -deg(yaw_rad).
+		float mcBodyYawDeg = -(float) Math.toDegrees(npc.yawRad());
+		float flinchPitch = npc.flinchEnvelope01() * -14.0f;
+		float timeSec = (System.nanoTime() % 3_600_000_000_000L) * 1e-9f;
+		PoseInput input = new PoseInput(
+			npc.walkPos(),
+			npc.walkSpeed01(),
+			0.0f,
+			flinchPitch,
+			timeSec,
+			holdingFirearm,
+			false,
+			false,
+			holdingFirearm && npc.aiming() && !npc.reloading(),
+			npc.sprinting() && !npc.crouching() && !npc.reloading(),
+			false,
+			npc.crouching(),
+			false,
+			false,
+			false,
+			false,
+			false,
+			false,
+			0,
+			actionKind,
+			actionProg,
+			0.0f,
+			0.0f,
+			0.0f,
+			0.0f,
+			0.0f,
+			0.0f,
+			npc.recoilKick01(),
+			0.0f,
+			holdingPistol
+		);
+		Pose11 pose11 = ArticulatedPlayerPose.solve(input);
+		ArticulatedSkeleton11 skel = computeSkeletonMatrices(pose11, false);
+		WeaponWorldRenderer.PreparedThirdPersonWeapon preparedWeapon = null;
+		if (holdingFirearm) {
+			preparedWeapon = WeaponWorldRenderer.prepareThirdPersonWeaponForNpc(npc.npcId(), weaponId, skel, input, false);
+			if (preparedWeapon != null) {
+				var p = preparedWeapon.placement();
+				skel = applyThirdPersonWeaponArmIk(
+					skel, false,
+					preparedWeapon.rightWristTarget(), preparedWeapon.leftWristTarget(),
+					p.twoHanded() ? 1.0f : 0.0f, preparedWeapon.leftHandWeapon(),
+					p.rightElbowPole(), p.leftElbowPole()
+				);
+			}
+		}
+
+		double relX = npc.x() - cam.x;
+		double relY = npc.y() - cam.y;
+		double relZ = npc.z() - cam.z;
+		Identifier skinTex = (flirActive && flirWhiteTex != null) ? flirWhiteTex : NPC_MILITARY_SKIN_TEX;
+		int tint = flirActive ? 0xFFF2F2F2 : (npc.flinchEnvelope01() > 0.25f ? 0xFFFFB0B0 : 0xFFFFFFFF);
+		FirstPersonVisibilityMask fullMask = new FirstPersonVisibilityMask(true, true, true, true);
+
+		poseStack.pushPose();
+		poseStack.translate(relX, relY, relZ);
+		poseStack.rotateDegrees(Axis.YP, 180.0f - mcBodyYawDeg);
+		submitArticulatedBodyAndArmor(
+			poseStack, collector, skel, skinTex, false,
+			true, true, true, true, true, true,
+			ItemStack.EMPTY, ItemStack.EMPTY, ItemStack.EMPTY, ItemStack.EMPTY,
+			fullMask, false, packedLight, tint
+		);
+		GearWorldRenderer.submitArticulatedNpcGear(
+			poseStack, collector, skel, npc.helmetVisualId(), npc.vestVisualId(), packedLight, tint
+		);
+		if (preparedWeapon != null) {
+			WeaponWorldRenderer.submitPreparedThirdPersonWeaponMesh(
+				poseStack, collector, packedLight, preparedWeapon, flirActive
+			);
+		}
+		if (Sector0ShadowRenderer.isCollecting()) {
+			float maxR = Sector0ShadowRenderer.collectRangeM() + 6.0f;
+			if (relX * relX + relY * relY + relZ * relZ <= (double) maxR * (double) maxR) {
+				SubmitNodeCollector shadowCapture = Sector0ShadowCaptureCollector.captureOnly(
+					Sector0ShadowRenderer.collector(), -(npc.npcId() + 10_000)
+				);
+				submitArticulatedBodyAndArmor(
+					poseStack, shadowCapture, skel, skinTex, false,
+					false, false, false, false, false, false,
+					ItemStack.EMPTY, ItemStack.EMPTY, ItemStack.EMPTY, ItemStack.EMPTY,
+					fullMask, false, 0x00F000F0, 0xFFFFFFFF
+				);
+				GearWorldRenderer.submitArticulatedNpcGear(
+					poseStack, shadowCapture, skel, npc.helmetVisualId(), npc.vestVisualId(), 0x00F000F0, 0xFFFFFFFF
+				);
+				if (preparedWeapon != null) {
+					WeaponWorldRenderer.submitPreparedThirdPersonWeaponMesh(
+						poseStack, shadowCapture, 0x00F000F0, preparedWeapon, false
+					);
+				}
+			}
+		}
+		poseStack.popPose();
+	}
+
+	private static String resolveNpcWeaponModelId(int visualId) {
+		return switch (visualId) {
+			case Sector0Messages.NPC_WEAPON_VISUAL_AK12 -> WeaponAssetRegistry.ID_AK12_2023;
+			case Sector0Messages.NPC_WEAPON_VISUAL_M4A1 -> WeaponAssetRegistry.ID_M4A1_BLOCK2;
+			case Sector0Messages.NPC_WEAPON_VISUAL_SVDS -> WeaponAssetRegistry.ID_SVDS;
+			case Sector0Messages.NPC_WEAPON_VISUAL_AWM -> WeaponAssetRegistry.ID_AWM_338;
+			case Sector0Messages.NPC_WEAPON_VISUAL_GLOCK17 -> WeaponAssetRegistry.ID_GLOCK17;
+			case Sector0Messages.NPC_WEAPON_VISUAL_DEAGLE -> WeaponAssetRegistry.ID_DEAGLE_50;
+			default -> null;
+		};
+	}
+
 	/**
 	 * Emits realistic full-silhouette shadow geometry for EVERY nearby on-foot player during {@code COLLECT_SUBMITS},
 	 * including the local player in 1st person (with full 11 bones + head + helmet/vest/backpack + rifle/attachments +

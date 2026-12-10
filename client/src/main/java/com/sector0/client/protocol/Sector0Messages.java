@@ -1716,6 +1716,7 @@ public final class Sector0Messages {
 	public static final int NPC_AI_FLAG_AIMING = 1 << 1;
 	public static final int NPC_AI_FLAG_FIRING = 1 << 2;
 	public static final int NPC_AI_FLAG_SPRINTING = 1 << 3;
+	public static final int NPC_AI_FLAG_RELOADING = 1 << 4;
 
 	public record RagdollNpcEntry(
 		int npcId,

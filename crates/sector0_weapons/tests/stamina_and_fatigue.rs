@@ -54,8 +54,18 @@ fn jump_series_degrades_across_all_four_tarkov_tiers_and_recovers() {
     assert!((j3.cooldown_s - 0.65).abs() < 1e-4);
     assert_eq!(j3.effort_tier, 2);
 
-    // After 3 rapid jumps leg stamina is exhausted (< 18): 4th jump blocked & sprint dropped!
-    assert!(st.leg_stamina < 18.0);
+    // With 2x endurance (12 base leg cost), drain remaining leg stamina with 3 more rapid jumps to verify exhaustion!
+    for _ in 0..3 {
+        for _ in 0..4 {
+            st.step(StaminaStepInput {
+                dt_s: 0.20,
+                on_ground: false,
+                ..Default::default()
+            });
+        }
+        let _ = st.try_consume_jump();
+    }
+    assert!(st.leg_stamina < 12.0);
     assert!(st.leg_exhausted);
     assert!(!st.can_sprint());
     for _ in 0..4 {
@@ -127,9 +137,9 @@ fn arm_stamina_drains_by_stance_and_rests_when_mounted_and_blocks_ads_when_exhau
         "injured arm drains faster"
     );
 
-    // Exhaust arms via hold-breath + melee bash
+    // Exhaust arms via hold-breath (2x endurance hits exhaustion at ~8.2 s before arm recovery begins)
     let mut ex = PlayerStaminaState::new();
-    for _ in 0..45 {
+    for _ in 0..85 {
         ex.step(StaminaStepInput {
             dt_s: 0.10,
             ads_held: true,

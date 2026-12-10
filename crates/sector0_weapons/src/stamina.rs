@@ -6,24 +6,24 @@ pub const LEG_EXHAUST_CLEAR: f32 = 28.0;
 pub const ARM_EXHAUST_ENTER: f32 = 10.0;
 pub const ARM_EXHAUST_CLEAR: f32 = 26.0;
 
-pub const JUMP_BASE_LEG_COST: f32 = 24.0;
-pub const JUMP_MIN_LEG_STAMINA: f32 = 18.0;
+pub const JUMP_BASE_LEG_COST: f32 = 12.0;
+pub const JUMP_MIN_LEG_STAMINA: f32 = 12.0;
 pub const JUMP_FATIGUE_MAX: f32 = 3.0;
 pub const JUMP_FATIGUE_DECAY_PER_S: f32 = 0.42;
 
-pub const ROLL_LEG_COST: f32 = 26.0;
+pub const ROLL_LEG_COST: f32 = 13.0;
 pub const ROLL_COOLDOWN_S: f32 = 1.15;
 
-pub const SPRINT_LEG_DRAIN_PER_S: f32 = 7.5;
-pub const TAC_SPRINT_LEG_DRAIN_PER_S: f32 = 16.0;
+pub const SPRINT_LEG_DRAIN_PER_S: f32 = 3.75;
+pub const TAC_SPRINT_LEG_DRAIN_PER_S: f32 = 8.0;
 pub const TAC_SPRINT_MIN_LEG_START: f32 = 55.0;
 pub const TAC_SPRINT_MIN_LEG_KEEP: f32 = 30.0;
 
-pub const ADS_ARM_DRAIN_MIN_PER_S: f32 = 5.5;
-pub const ADS_ARM_DRAIN_MAX_PER_S: f32 = 9.5;
-pub const HOLD_BREATH_ARM_DRAIN_PER_S: f32 = 16.0;
-pub const HOLD_BREATH_MIN_ARM_STAMINA: f32 = 14.0;
-pub const MELEE_BASH_ARM_COST: f32 = 16.0;
+pub const ADS_ARM_DRAIN_MIN_PER_S: f32 = 2.75;
+pub const ADS_ARM_DRAIN_MAX_PER_S: f32 = 4.75;
+pub const HOLD_BREATH_ARM_DRAIN_PER_S: f32 = 8.0;
+pub const HOLD_BREATH_MIN_ARM_STAMINA: f32 = 12.0;
+pub const MELEE_BASH_ARM_COST: f32 = 8.0;
 
 pub const LEG_REGEN_IDLE_PER_S: f32 = 16.0;
 pub const LEG_REGEN_CROUCH_PRONE_PER_S: f32 = 21.0;
@@ -360,8 +360,8 @@ impl PlayerStaminaState {
             return true;
         }
         let enc = self.encumbrance().stamina_drain_mult;
-        let need_leg = (leg_cost.max(0.0) * enc).min(STAMINA_MAX);
-        let need_arm = (arm_cost.max(0.0) * enc).min(STAMINA_MAX);
+        let need_leg = (leg_cost.max(0.0) * 0.5 * enc).min(STAMINA_MAX);
+        let need_arm = (arm_cost.max(0.0) * 0.5 * enc).min(STAMINA_MAX);
         if self.leg_exhausted || self.leg_stamina < need_leg * 0.5 || self.arm_stamina < need_arm * 0.5 {
             return false;
         }

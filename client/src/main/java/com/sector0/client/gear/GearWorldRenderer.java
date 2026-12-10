@@ -953,6 +953,55 @@ public final class GearWorldRenderer {
 	}
 
 	/**
+	 * Submits volumetric 3D Blockbench helmet &amp; plate carrier welded directly onto a living tactical NPC's
+	 * 11-bone {@link ArticulatedSkeleton11} (identical to {@link #submitArticulatedPlayerGear}).
+	 */
+	public static void submitArticulatedNpcGear(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		ArticulatedSkeleton11 skel,
+		int helmetVisualId,
+		int vestVisualId,
+		int packedLight,
+		int tintArgb
+	) {
+		if (skel == null || poseStack == null || collector == null) {
+			return;
+		}
+		GearAssetRegistry assetsReg = Sector0ClientMod.gearAssetRegistry();
+		if (helmetVisualId > 0) {
+			String helmetId = helmetVisualId == Sector0Messages.NPC_HELMET_VISUAL_FAST
+				? EquipmentAssetRegistry.ID_HELMET_OPSCORE_FAST
+				: EquipmentAssetRegistry.ID_HELMET_6B47;
+			GearAssets helmet = assetsReg.tryGet(helmetId).orElse(null);
+			if (helmet != null) {
+				poseStack.pushPose();
+				poseStack.mulPose(skel.headM());
+				Map<String, Matrix4f> hMats = EquipmentWorldRenderer.resolveEquipmentBones(
+					helmet.geo(), helmet.unitsPerMeter(), Map.of()
+				);
+				submitGeoGear(poseStack, collector, helmet, hMats, Set.of(), packedLight, tintArgb);
+				poseStack.popPose();
+			}
+		}
+		if (vestVisualId > 0) {
+			String vestId = vestVisualId == Sector0Messages.NPC_VEST_VISUAL_JPC
+				? EquipmentAssetRegistry.ID_VEST_JPC_AVS
+				: EquipmentAssetRegistry.ID_VEST_6B45;
+			GearAssets vest = assetsReg.tryGet(vestId).orElse(null);
+			if (vest != null) {
+				poseStack.pushPose();
+				poseStack.mulPose(skel.torsoM());
+				Map<String, Matrix4f> vMats = EquipmentWorldRenderer.resolveEquipmentBones(
+					vest.geo(), vest.unitsPerMeter(), Map.of()
+				);
+				submitGeoGear(poseStack, collector, vest, vMats, Set.of(), packedLight, tintArgb);
+				poseStack.popPose();
+			}
+		}
+	}
+
+	/**
 	 * Submits volumetric 3D Blockbench helmets ({@code 6B47}/{@code Ops-Core FAST}) and plate carriers
 	 * ({@code 6B45}/{@code JPC/AVS}) welded onto armored {@link com.sector0.client.vfx.RagdollNpcManager} NPCs.
 	 */

@@ -1314,8 +1314,116 @@ public final class WeaponWorldRenderer {
 		Vector3f rightWristTarget,
 		Vector3f leftWristTarget,
 		float heat3p,
-		boolean leftHandWeapon
+		boolean leftHandWeapon,
+		Vector3f magReloadOffsetLocalM,
+		boolean magReloadHidden
 	) {
+		public PreparedThirdPersonWeapon(
+			WeaponModelAssets rifleAssets,
+			List<String> attachments,
+			Map<String, Matrix4f> rawBaseBones,
+			Matrix4f mirrorScale,
+			ThirdPersonRiflePlacement placement,
+			Vector3f rightWristTarget,
+			Vector3f leftWristTarget,
+			float heat3p,
+			boolean leftHandWeapon
+		) {
+			this(rifleAssets, attachments, rawBaseBones, mirrorScale, placement,
+				rightWristTarget, leftWristTarget, heat3p, leftHandWeapon, null, false);
+		}
+	}
+
+	/**
+	 * Pure 3rd-person reload choreography result: support wrist IK target in entity space,
+	 * optional magazine offset in weapon-local meters, and magazine visibility flag during pouch swap.
+	 */
+	public record ThirdPersonReloadHandPose(
+		Vector3f supportWristTargetEnt,
+		Vector3f magOffsetLocalM,
+		boolean magHidden,
+		float boltTravel01
+	) {
+	}
+
+	/**
+	 * Computes exact 3P IK support-hand, magazine, and bolt targets across {@code [0..1]} reload progress
+	 * so onlookers see the soldier pull the magazine out to the left hip pouch, draw a fresh magazine,
+	 * seat it straight into the magwell, rack the charging handle on dry reload, and return to the handguard
+	 * without ever clipping the arm through the torso or rifle receiver.
+	 */
+	public static ThirdPersonReloadHandPose computeThirdPersonReloadPose(
+		float progress01,
+		boolean dry,
+		Vector3f handguardEnt,
+		Vector3f magGripEnt,
+		Vector3f pouchEnt,
+		Vector3f boltRackEnt,
+		Vector3f rifleDownDirEnt,
+		Vector3f rifleBackDirEnt
+	) {
+		float p = Math.clamp(Float.isFinite(progress01) ? progress01 : 0.0f, 0.0f, 1.0f);
+		Vector3f magBelowEnt = new Vector3f(magGripEnt).fma(0.14f, rifleDownDirEnt);
+		Vector3f wrist = new Vector3f(handguardEnt);
+		Vector3f magOffLocal = new Vector3f();
+		boolean magHidden = false;
+		float boltTravel01 = 0.0f;
+
+		float magInEnd = dry ? 0.70f : 0.78f;
+		if (p < 0.14f) {
+			float s = smoothstep(p / 0.14f);
+			wrist.set(handguardEnt).lerp(magGripEnt, s);
+		} else if (p < 0.24f) {
+			// Pull magazine straight down clear of the magwell
+			float s = smoothstep((p - 0.14f) / 0.10f);
+			wrist.set(magGripEnt).lerp(magBelowEnt, s);
+			magOffLocal.set(0.0f, -0.14f * s, 0.0f);
+		} else if (p < 0.38f) {
+			// Sweep spent magazine cleanly out and down to the left hip pouch (outside torso!)
+			float s = smoothstep((p - 0.24f) / 0.14f);
+			wrist.set(magBelowEnt).lerp(pouchEnt, s);
+			magOffLocal.set(-0.06f * s, -0.14f - 0.14f * s, 0.05f * s);
+			if (s > 0.72f) {
+				magHidden = true;
+			}
+		} else if (p < 0.46f) {
+			// Grab fresh magazine at left waist pouch
+			wrist.set(pouchEnt);
+			magHidden = true;
+		} else if (p < 0.60f) {
+			// Bring fresh magazine up below magwell
+			float s = smoothstep((p - 0.46f) / 0.14f);
+			wrist.set(pouchEnt).lerp(magBelowEnt, s);
+			magOffLocal.set(-0.06f * (1.0f - s), -0.14f - 0.14f * (1.0f - s), 0.05f * (1.0f - s));
+			if (s < 0.22f) {
+				magHidden = true;
+			}
+		} else if (p < magInEnd) {
+			// Seat fresh magazine straight UP into magwell
+			float s = smoothstep((p - 0.60f) / (magInEnd - 0.60f));
+			wrist.set(magBelowEnt).lerp(magGripEnt, s);
+			magOffLocal.set(0.0f, -0.14f * (1.0f - s), 0.0f);
+		} else if (dry && p < 0.90f) {
+			// Dry reload: reach cleanly outside receiver to charging handle, rack back & release
+			float u = (p - magInEnd) / (0.90f - magInEnd);
+			if (u < 0.30f) {
+				float s = smoothstep(u / 0.30f);
+				wrist.set(magGripEnt).lerp(boltRackEnt, s);
+			} else if (u < 0.75f) {
+				float r = (float) Math.sin(((u - 0.30f) / 0.45f) * Math.PI);
+				wrist.set(boltRackEnt).fma(0.075f * r, rifleBackDirEnt);
+				boltTravel01 = r;
+			} else {
+				float s = smoothstep((u - 0.75f) / 0.25f);
+				wrist.set(boltRackEnt).lerp(handguardEnt, s);
+			}
+		} else {
+			// Return smoothly to forward handguard
+			float startP = dry ? 0.90f : magInEnd;
+			float s = smoothstep((p - startP) / Math.max(0.05f, 1.0f - startP));
+			wrist.set(dry ? boltRackEnt : magGripEnt).lerp(handguardEnt, s);
+		}
+		return new ThirdPersonReloadHandPose(wrist, magOffLocal, magHidden, boltTravel01);
 	}
 
 	/**
@@ -1363,9 +1471,7 @@ public final class WeaponWorldRenderer {
 		float obsZ = Math.max(0.0f, obsRetractZ);
 		int act = in.actionKind();
 
-		boolean oneHandedAction = act == Sector0Messages.BODY_ACTION_RELOAD_TAC
-			|| act == Sector0Messages.BODY_ACTION_RELOAD_DRY
-			|| act == Sector0Messages.BODY_ACTION_HOLSTER
+		boolean oneHandedAction = act == Sector0Messages.BODY_ACTION_HOLSTER
 			|| act == Sector0Messages.BODY_ACTION_DRAW
 			|| act == Sector0Messages.BODY_ACTION_DRAW_FIRST
 			|| act == Sector0Messages.BODY_ACTION_MAG_CHECK
@@ -1514,12 +1620,14 @@ public final class WeaponWorldRenderer {
 			rPole.set(isPistol ? 0.38f : 0.74f, isPistol ? -0.88f : -0.62f, 0.24f).normalize();
 			lPole.set(isPistol ? -0.38f : -0.62f, isPistol ? -0.88f : -0.76f, 0.20f).normalize();
 			if (act == Sector0Messages.BODY_ACTION_RELOAD_TAC || act == Sector0Messages.BODY_ACTION_RELOAD_DRY) {
-				finalYawDeg = aimYawDeg - 26.0f * sideSign;
-				finalPitchDeg = -10.0f;
-				finalRollDeg = -26.0f * sideSign;
-				dropY = -0.15f;
-				inwardX = -0.095f * sideSign;
-				fwdDist += 0.06f;
+				finalYawDeg = aimYawDeg - 20.0f * sideSign;
+				finalPitchDeg = -8.0f;
+				finalRollDeg = -24.0f * sideSign;
+				dropY = -0.17f;
+				inwardX = -0.075f * sideSign;
+				fwdDist += 0.08f;
+				rPole.set(0.68f * sideSign, -0.68f, 0.24f).normalize();
+				lPole.set(-0.72f * sideSign, -0.66f, 0.18f).normalize();
 			} else if (act == Sector0Messages.BODY_ACTION_INSPECT || act == Sector0Messages.BODY_ACTION_MAG_CHECK) {
 				finalYawDeg = aimYawDeg - 34.0f * sideSign;
 				finalPitchDeg = -12.0f;
@@ -1630,8 +1738,73 @@ public final class WeaponWorldRenderer {
 			: List.of(WeaponAssetRegistry.readWeaponAttachmentsFromNbt(
 				weaponId.equals(leftId) ? state.leftHandItemStack : state.rightHandItemStack, catalog
 			));
+		float obs01 = visual != null ? visual.obstructionQ() / 255.0f : 0.0f;
+		float heat3p = visual != null ? visual.heatQ() / 255.0f : 0.0f;
+		boolean boltLockedOpen = visual != null && visual.boltLockedOpen();
+		boolean leftHandWeapon = weaponId.equals(leftId) && !weaponId.equals(rightId);
+		return prepareThirdPersonWeaponCore(
+			state.id, weaponId, rifleAssets, attachments, skel, in, slim,
+			leftHandWeapon, obs01, heat3p, boltLockedOpen, isGuiPreview
+		);
+	}
+
+	/**
+	 * Prepares the EXACT same 1-to-1 Rifle-First 3P weapon pose &amp; 2-bone arm IK targets for a living
+	 * tactical NPC so bots use identical animations, weapon seating, and reload choreography as players.
+	 */
+	public static PreparedThirdPersonWeapon prepareThirdPersonWeaponForNpc(
+		int npcId,
+		String weaponId,
+		ArticulatedSkeleton11 skel,
+		PoseInput in,
+		boolean slim
+	) {
+		if (weaponId == null || weaponId.isEmpty() || skel == null || in == null) {
+			return null;
+		}
+		WeaponAssetRegistry reg = Sector0ClientMod.weaponAssetRegistry();
+		if (reg == null) {
+			return null;
+		}
+		WeaponModelAssets rifleAssets = reg.tryGetWeapon(weaponId).orElse(null);
+		if (rifleAssets == null) {
+			return null;
+		}
+		WeaponCatalog catalog = reg.catalog();
+		List<String> attachments = new java.util.ArrayList<>(AttachSlotKind.ALL.length);
+		var defOpt = catalog != null ? catalog.weapon(weaponId) : java.util.Optional.<WeaponSpecLoader.WeaponDef>empty();
+		for (AttachSlotKind slot : AttachSlotKind.ALL) {
+			String defAtt = defOpt.map(d -> d.defaultAttachment(slot)).orElse("");
+			attachments.add(defAtt != null ? defAtt : "");
+		}
+		// Use negative entity key namespace for NPC placement smoothers so IDs never collide with player IDs.
+		int smootherKey = -(npcId + 10_000);
+		return prepareThirdPersonWeaponCore(
+			smootherKey, weaponId, rifleAssets, attachments, skel, in, slim,
+			false, 0.0f, 0.0f, false, false
+		);
+	}
+
+	private static PreparedThirdPersonWeapon prepareThirdPersonWeaponCore(
+		int smootherEntityId,
+		String weaponId,
+		WeaponModelAssets rifleAssets,
+		List<String> attachments,
+		ArticulatedSkeleton11 skel,
+		PoseInput in,
+		boolean slim,
+		boolean leftHandWeapon,
+		float obs01,
+		float heat3p,
+		boolean boltLockedOpen,
+		boolean isGuiPreview
+	) {
 		boolean hasOptic = attachments.size() > AttachSlotKind.OPTIC.index()
 			&& !attachments.get(AttachSlotKind.OPTIC.index()).isEmpty();
+		int act = in.actionKind();
+		boolean reloading = act == Sector0Messages.BODY_ACTION_RELOAD_TAC
+			|| act == Sector0Messages.BODY_ACTION_RELOAD_DRY;
+		boolean dryReload = act == Sector0Messages.BODY_ACTION_RELOAD_DRY;
 
 		Map<String, BoneMotion> motions = new HashMap<>();
 		if (hasOptic && WeaponAssetRegistry.ID_M4A1_BLOCK2.equals(weaponId)) {
@@ -1639,15 +1812,27 @@ public final class WeaponWorldRenderer {
 			motions.put("irons_front", new BoneMotion(0, 0, 0, fold, 0, 0));
 			motions.put("irons_rear", new BoneMotion(0, 0, 0, fold, 0, 0));
 		}
-		if (visual != null && visual.boltLockedOpen()) {
-			motions.put("bolt_carrier", new BoneMotion(0, 0, boltHoldOpenTravelU(weaponId), 0, 0, 0));
+		float dryBoltU = 0.0f;
+		if (reloading && dryReload) {
+			float ap = Math.clamp(in.actionProgress01(), 0.0f, 1.0f);
+			if (ap >= 0.70f && ap < 0.90f) {
+				float u = (ap - 0.70f) / 0.20f;
+				if (u >= 0.30f && u < 0.75f) {
+					dryBoltU = (float) Math.sin(((u - 0.30f) / 0.45f) * Math.PI);
+				}
+			}
+		}
+		if (boltLockedOpen || dryBoltU > 1e-3f) {
+			float travel = boltLockedOpen
+				? boltHoldOpenTravelU(weaponId)
+				: (boltHoldOpenTravelU(weaponId) * dryBoltU);
+			motions.put("bolt_carrier", new BoneMotion(0, 0, travel, 0, 0, 0));
 		}
 
 		Map<String, Matrix4f> rawBaseBones = resolveRawGeoBones(rifleAssets.geo(), motions);
 		float invU = weapon3pScale(weaponId) / rifleAssets.unitsPerMeter();
 		Matrix4f mirrorScale = new Matrix4f().scaling(-invU, invU, invU);
 
-		boolean leftHandWeapon = weaponId.equals(leftId) && !weaponId.equals(rightId);
 		int armW = slim ? 3 : 4;
 		float shoulderX = (4.0f + armW * 0.5f) * (1.0f / 16.0f);
 		float torsoH = 12.0f / 16.0f;
@@ -1658,7 +1843,6 @@ public final class WeaponWorldRenderer {
 
 		Vector3f gripLocalM = resolveAnchorLocalMeters(rifleAssets.geo(), rawBaseBones, mirrorScale, "hand_right_ik", 0.0f, -0.04f, 0.01f);
 		Vector3f supportLocalM = resolveAnchorLocalMeters(rifleAssets.geo(), rawBaseBones, mirrorScale, "hand_left_ik", 0.0f, 0.01f, -0.34f);
-		// If a vertical foregrip is mounted on slot_underbarrel, place the support hand cleanly onto the grip handle!
 		String ubId = attachments.size() > AttachSlotKind.UNDERBARREL.index() ? attachments.get(AttachSlotKind.UNDERBARREL.index()) : "";
 		if (ubId != null && !ubId.isEmpty()) {
 			Matrix4f ubFrame = resolveAnchorFrameGeo(rifleAssets.geo(), rawBaseBones, AttachSlotKind.UNDERBARREL.anchorBoneName());
@@ -1669,15 +1853,12 @@ public final class WeaponWorldRenderer {
 			}
 		}
 
-		float obs01 = visual != null ? visual.obstructionQ() / 255.0f : 0.0f;
 		float obsRetractZ = obs01 > 0.02f ? (0.18f * smoothstep(obs01)) : 0.0f;
 		boolean isPistol3P = WeaponAssetRegistry.isPistolId(weaponId);
 		if (isPistol3P) {
-			// Cup 3P pistol support wrist cleanly around the outside of the firing hand (mirror X for left-handed hold!)
 			float supportSideSign = leftHandWeapon ? 1.0f : -1.0f;
 			supportLocalM.add(0.088f * supportSideSign, -0.024f, -0.015f);
 		} else if (ubId == null || ubId.isEmpty()) {
-			// Seat 3P rifle support hand underneath the handguard instead of piercing through the barrel!
 			supportLocalM.add(0.0f, -0.068f, 0.0f);
 		}
 		ThirdPersonRiflePlacement rawPlacement = solveThirdPersonRiflePlacement(
@@ -1685,22 +1866,46 @@ public final class WeaponWorldRenderer {
 		);
 		ThirdPersonRiflePlacement placement = isGuiPreview
 			? rawPlacement
-			: smoothThirdPersonPlacement(state.id, rawPlacement, in.rolling());
+			: smoothThirdPersonPlacement(smootherEntityId, rawPlacement, in.rolling());
 
 		Vector3f primaryWristTarget = placement.weaponRot().transform(new Vector3f(gripLocalM)).add(placement.weaponOrigin());
 		Vector3f supportWristTarget = placement.weaponRot().transform(new Vector3f(supportLocalM)).add(placement.weaponOrigin());
-		// Reach-aware support-hand clamp along the rifle handguard->magwell line so 3P support hand NEVER floats short in mid-air!
 		Vector3f supportShoulder = skel.torsoM().transformPosition(
 			leftHandWeapon ? shoulderX : -shoulderX, torsoH - 2.0f / 16.0f, 0.0f, new Vector3f()
 		);
-		clampSupportWristToReach(supportShoulder, primaryWristTarget, supportWristTarget);
+		Vector3f magReloadOffsetLocalM = null;
+		boolean magReloadHidden = false;
+		if (reloading && !in.rolling() && !in.downed()) {
+			float sideSign = leftHandWeapon ? -1.0f : 1.0f;
+			Vector3f magSlotLocalM = resolveAnchorLocalMeters(rifleAssets.geo(), rawBaseBones, mirrorScale, "slot_mag", 0.0f, -0.04f, -0.10f);
+			Vector3f magGripLocalM = new Vector3f(magSlotLocalM.x - 0.028f * sideSign, magSlotLocalM.y - 0.085f, magSlotLocalM.z);
+			Vector3f boltLocalM = resolveAnchorLocalMeters(rifleAssets.geo(), rawBaseBones, mirrorScale, "charging_handle", -0.02f, 0.05f, -0.06f);
+			boltLocalM.add(-0.040f * sideSign, 0.010f, 0.0f);
+
+			Vector3f magGripEnt = placement.weaponRot().transform(new Vector3f(magGripLocalM)).add(placement.weaponOrigin());
+			Vector3f boltRackEnt = placement.weaponRot().transform(new Vector3f(boltLocalM)).add(placement.weaponOrigin());
+			Vector3f rifleDownEnt = placement.weaponRot().transform(new Vector3f(0.0f, -1.0f, 0.0f)).normalize();
+			Vector3f rifleBackEnt = placement.weaponRot().transform(new Vector3f(0.0f, 0.0f, 1.0f)).normalize();
+			// Front-left waist/hip mag pouch strictly outside torso so support arm NEVER clips chest!
+			Vector3f pouchEnt = in.prone()
+				? skel.torsoM().transformPosition(-0.28f * sideSign, 0.14f, 0.12f, new Vector3f())
+				: skel.torsoM().transformPosition(-0.24f * sideSign, 0.18f, -0.22f, new Vector3f());
+			ThirdPersonReloadHandPose relPose = computeThirdPersonReloadPose(
+				in.actionProgress01(), dryReload, supportWristTarget, magGripEnt, pouchEnt, boltRackEnt, rifleDownEnt, rifleBackEnt
+			);
+			supportWristTarget.set(relPose.supportWristTargetEnt());
+			magReloadOffsetLocalM = relPose.magOffsetLocalM();
+			magReloadHidden = relPose.magHidden();
+		} else {
+			clampSupportWristToReach(supportShoulder, primaryWristTarget, supportWristTarget);
+		}
 		Vector3f rightWristTarget = leftHandWeapon ? supportWristTarget : primaryWristTarget;
 		Vector3f leftWristTarget = leftHandWeapon ? primaryWristTarget : supportWristTarget;
-		float heat3p = visual != null ? visual.heatQ() / 255.0f : 0.0f;
 
 		return new PreparedThirdPersonWeapon(
 			rifleAssets, attachments, rawBaseBones, mirrorScale, placement,
-			rightWristTarget, leftWristTarget, heat3p, leftHandWeapon
+			rightWristTarget, leftWristTarget, heat3p, leftHandWeapon,
+			magReloadOffsetLocalM, magReloadHidden
 		);
 	}
 
@@ -1799,18 +2004,18 @@ public final class WeaponWorldRenderer {
 	}
 
 	/**
-	 * Submits a prepared Rifle-First 3P weapon + all 5 docked child attachments AND publishes its exact
-	 * world-space {@code muzzle_point} &amp; {@code eject_port} (fixing 3P bullets-from-thin-air in F5 and remote views!).
+	 * Submits a prepared Rifle-First 3P weapon + all 5 docked child attachments (including animated 3P reload magazine!)
+	 * for both players and living tactical NPCs, returning the resolved dynamic muzzle position in weapon-local meters.
 	 */
-	public static void submitPreparedThirdPersonWeapon(
+	public static Vector3f submitPreparedThirdPersonWeaponMesh(
 		PoseStack poseStack,
 		SubmitNodeCollector collector,
 		int packedLight,
-		AvatarRenderState state,
-		PreparedThirdPersonWeapon prepared
+		PreparedThirdPersonWeapon prepared,
+		boolean flir3p
 	) {
-		if (prepared == null || state == null || state.isInvisible) {
-			return;
+		if (prepared == null) {
+			return new Vector3f(0.0f, 0.055f, -0.72f);
 		}
 		WeaponAssetRegistry reg = Sector0ClientMod.weaponAssetRegistry();
 		WeaponModelAssets rifleAssets = prepared.rifleAssets();
@@ -1823,7 +2028,6 @@ public final class WeaponWorldRenderer {
 		poseStack.translate(placement.weaponOrigin().x, placement.weaponOrigin().y, placement.weaponOrigin().z);
 		poseStack.mulPose(new Matrix4f().rotate(placement.weaponRot()));
 
-		boolean flir3p = Sector0ClientMod.opticsState().isFlirActive() || UavCameraState.shared().isFlirActive();
 		float heat3p = prepared.heat3p();
 		String optic3p = attachments.size() > AttachSlotKind.OPTIC.index() ? attachments.get(AttachSlotKind.OPTIC.index()) : "";
 		int sightSkip3p = computeSkippedRifleSightMask(rifleAssets.id(), optic3p, 0.0f, false, false);
@@ -1832,6 +2036,9 @@ public final class WeaponWorldRenderer {
 		Vector3f dynamicMuzzleLocalM = resolveAnchorLocalMeters(rifleAssets.geo(), rawBaseBones, mirrorScale, "muzzle_point", 0.0f, 0.055f, -0.72f);
 		for (AttachSlotKind slot : AttachSlotKind.ALL) {
 			if (slot.index() >= attachments.size()) {
+				continue;
+			}
+			if (slot == AttachSlotKind.MAG && prepared.magReloadHidden()) {
 				continue;
 			}
 			String attId = attachments.get(slot.index());
@@ -1845,6 +2052,10 @@ public final class WeaponWorldRenderer {
 			}
 			Map<String, Matrix4f> rawAttBones = resolveRawGeoBones(attAssets.geo(), Map.of());
 			Matrix4f attRootMeterMat = new Matrix4f(mirrorScale).mul(slotFrameGeo);
+			if (slot == AttachSlotKind.MAG && prepared.magReloadOffsetLocalM() != null) {
+				Vector3f mo = prepared.magReloadOffsetLocalM();
+				attRootMeterMat = new Matrix4f().translation(mo.x, mo.y, mo.z).mul(attRootMeterMat);
+			}
 			boolean hotMuz = slot == AttachSlotKind.MUZZLE && heat3p > 0.22f;
 			submitGeoModelWithHeat(poseStack, collector, attAssets, rawAttBones, attRootMeterMat, packedLight, 0xFFFFFFFF, 0, hotMuz ? heat3p : 0.0f, flir3p, hotMuz);
 			if (slot == AttachSlotKind.MUZZLE) {
@@ -1856,6 +2067,29 @@ public final class WeaponWorldRenderer {
 			}
 		}
 		poseStack.popPose();
+		return dynamicMuzzleLocalM;
+	}
+
+	/**
+	 * Submits a prepared Rifle-First 3P weapon + all 5 docked child attachments AND publishes its exact
+	 * world-space {@code muzzle_point} &amp; {@code eject_port} (fixing 3P bullets-from-thin-air in F5 and remote views!).
+	 */
+	public static void submitPreparedThirdPersonWeapon(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		int packedLight,
+		AvatarRenderState state,
+		PreparedThirdPersonWeapon prepared
+	) {
+		if (prepared == null || state == null || state.isInvisible) {
+			return;
+		}
+		WeaponModelAssets rifleAssets = prepared.rifleAssets();
+		Map<String, Matrix4f> rawBaseBones = prepared.rawBaseBones();
+		Matrix4f mirrorScale = prepared.mirrorScale();
+		ThirdPersonRiflePlacement placement = prepared.placement();
+		boolean flir3p = Sector0ClientMod.opticsState().isFlirActive() || UavCameraState.shared().isFlirActive();
+		Vector3f dynamicMuzzleLocalM = submitPreparedThirdPersonWeaponMesh(poseStack, collector, packedLight, prepared, flir3p);
 
 		// Publish exact live 3P world-space muzzle_point (and eject_port for local F5!) so bullets/flashes exit the real barrel!
 		// Skip UI avatar previews (e.g. InventoryScreen) so mouse-spun GUI previews never corrupt live world muzzle coords!

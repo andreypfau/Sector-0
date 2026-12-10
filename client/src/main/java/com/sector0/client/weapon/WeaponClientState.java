@@ -2561,9 +2561,9 @@ public final class WeaponClientState {
 		boolean effTac = isTacSprinting() && canLocalTacSprint();
 		boolean effSprint = (sprintActive || effTac) && !legExhausted;
 		if (effTac) {
-			legStamina = Math.clamp(legStamina - 16.0f * encDrain * dtS, 0.0f, 100.0f);
+			legStamina = Math.clamp(legStamina - 8.0f * encDrain * dtS, 0.0f, 100.0f);
 		} else if (effSprint) {
-			legStamina = Math.clamp(legStamina - 7.5f * encDrain * dtS, 0.0f, 100.0f);
+			legStamina = Math.clamp(legStamina - 3.75f * encDrain * dtS, 0.0f, 100.0f);
 		} else if (cachedOnGround) {
 			float baseRegen = horizSpeedMps > 0.35f
 				? 8.0f
@@ -2579,13 +2579,13 @@ public final class WeaponClientState {
 				case PRONE -> 0.20f;
 			};
 			float ergo01 = cachedWeaponErgo / 100.0f;
-			float adsDrain = (9.5f - 4.0f * ergo01) * postureMult * cachedArmInjuryDrainMult;
+			float adsDrain = (4.75f - 2.0f * ergo01) * postureMult * cachedArmInjuryDrainMult;
 			if (holdBreathActive && canLocalHoldBreath()) {
-				adsDrain += 16.0f;
+				adsDrain += 8.0f;
 			}
 			armStamina = Math.clamp(armStamina - adsDrain * dtS, 0.0f, 100.0f);
 		} else if (holdingAds && localMounted && holdBreathActive && canLocalHoldBreath()) {
-			armStamina = Math.clamp(armStamina - (16.0f * 0.65f) * dtS, 0.0f, 100.0f);
+			armStamina = Math.clamp(armStamina - (8.0f * 0.65f) * dtS, 0.0f, 100.0f);
 		} else {
 			armStamina = Math.clamp(armStamina + 22.0f * regenMult * dtS, 0.0f, 100.0f);
 		}
@@ -2603,7 +2603,7 @@ public final class WeaponClientState {
 	}
 
 	public synchronized boolean canLocalPlayerJump() {
-		return staminaCreativeExempt || (!legExhausted && legStamina >= 18.0f && jumpCooldownS <= 0.0f);
+		return staminaCreativeExempt || (!legExhausted && legStamina >= 12.0f && jumpCooldownS <= 0.0f);
 	}
 
 	/**
@@ -2615,8 +2615,8 @@ public final class WeaponClientState {
 			return true;
 		}
 		float enc = computeEncumbranceDrainMult(totalGearKg);
-		float needLeg = Math.min(100.0f, Math.max(0.0f, legCost) * enc);
-		float needArm = Math.min(100.0f, Math.max(0.0f, armCost) * enc);
+		float needLeg = Math.min(100.0f, Math.max(0.0f, legCost) * 0.5f * enc);
+		float needArm = Math.min(100.0f, Math.max(0.0f, armCost) * 0.5f * enc);
 		return !legExhausted && !armExhausted && legStamina >= needLeg * 0.5f && armStamina >= needArm * 0.5f;
 	}
 
@@ -2625,8 +2625,8 @@ public final class WeaponClientState {
 			return;
 		}
 		float enc = computeEncumbranceDrainMult(totalGearKg);
-		float needLeg = Math.min(100.0f, Math.max(0.0f, legCost) * enc);
-		float needArm = Math.min(100.0f, Math.max(0.0f, armCost) * enc);
+		float needLeg = Math.min(100.0f, Math.max(0.0f, legCost) * 0.5f * enc);
+		float needArm = Math.min(100.0f, Math.max(0.0f, armCost) * 0.5f * enc);
 		legStamina = Math.clamp(legStamina - needLeg, 0.0f, 100.0f);
 		armStamina = Math.clamp(armStamina - needArm, 0.0f, 100.0f);
 		if (legStamina < 12.0f) {
@@ -2697,7 +2697,7 @@ public final class WeaponClientState {
 			cdS = 0.65f;
 			tier = 2;
 		}
-		float cost = 24.0f * (1.0f + 0.25f * jumpFatigueStack) * encDrain;
+		float cost = 12.0f * (1.0f + 0.25f * jumpFatigueStack) * encDrain;
 		legStamina = Math.clamp(legStamina - cost, 0.0f, 100.0f);
 		jumpFatigueStack = Math.min(3.0f, jumpFatigueStack + 1.0f);
 		jumpCooldownS = cdS;
@@ -2719,14 +2719,14 @@ public final class WeaponClientState {
 	}
 
 	public synchronized boolean canLocalRoll() {
-		return staminaCreativeExempt || (!legExhausted && staminaRollCooldownS <= 0.0f && legStamina >= 26.0f);
+		return staminaCreativeExempt || (!legExhausted && staminaRollCooldownS <= 0.0f && legStamina >= 13.0f);
 	}
 
 	public synchronized void onLocalRollConsumed() {
 		if (staminaCreativeExempt) {
 			return;
 		}
-		legStamina = Math.clamp(legStamina - 26.0f * computeEncumbranceDrainMult(totalGearKg), 0.0f, 100.0f);
+		legStamina = Math.clamp(legStamina - 13.0f * computeEncumbranceDrainMult(totalGearKg), 0.0f, 100.0f);
 		staminaRollCooldownS = 1.15f;
 		if (legStamina < 12.0f) {
 			legExhausted = true;
@@ -2737,14 +2737,14 @@ public final class WeaponClientState {
 		if (localStance == PlayerStance.PRONE || isReloading()) {
 			return false;
 		}
-		return staminaCreativeExempt || (!armExhausted && armStamina >= 16.0f);
+		return staminaCreativeExempt || (!armExhausted && armStamina >= 8.0f);
 	}
 
 	public synchronized void onLocalMeleeBashConsumed() {
 		if (staminaCreativeExempt) {
 			return;
 		}
-		armStamina = Math.clamp(armStamina - 16.0f, 0.0f, 100.0f);
+		armStamina = Math.clamp(armStamina - 8.0f, 0.0f, 100.0f);
 		if (armStamina < 10.0f) {
 			armExhausted = true;
 		}
@@ -2765,7 +2765,7 @@ public final class WeaponClientState {
 	}
 
 	public synchronized boolean canLocalHoldBreath() {
-		return staminaCreativeExempt || (!armExhausted && armStamina >= 14.0f);
+		return staminaCreativeExempt || (!armExhausted && armStamina >= 12.0f);
 	}
 
 	public synchronized boolean isLegExhausted() {

@@ -788,6 +788,7 @@ pub const NPC_AI_FLAG_CROUCHING: u8 = 1 << 0;
 pub const NPC_AI_FLAG_AIMING: u8 = 1 << 1;
 pub const NPC_AI_FLAG_FIRING: u8 = 1 << 2;
 pub const NPC_AI_FLAG_SPRINTING: u8 = 1 << 3;
+pub const NPC_AI_FLAG_RELOADING: u8 = 1 << 4;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RagdollNpcEntry {

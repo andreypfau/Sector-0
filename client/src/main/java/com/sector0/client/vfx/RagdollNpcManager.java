@@ -465,8 +465,11 @@ public final class RagdollNpcManager {
 		private float flinchLocalDirZ;
 		private long flinchStartMs;
 		private long armorHitSuppressUntilMs;
-		private double prevSmoothX, prevSmoothZ;
+		private double prevSmoothX, prevSmoothY, prevSmoothZ;
+		private float prevSmoothYaw;
 		private float walkCycleRad;
+		private float walkPosAccum;
+		private float reloadElapsedS;
 		private float smoothMove01;
 		private float smoothCrouch01;
 		private float smoothAim01;
@@ -488,8 +491,10 @@ public final class RagdollNpcManager {
 			this.smoothY = finiteDouble(p[1]);
 			this.smoothZ = finiteDouble(p[2]);
 			this.prevSmoothX = this.smoothX;
+			this.prevSmoothY = this.smoothY;
 			this.prevSmoothZ = this.smoothZ;
 			this.smoothYaw = finiteOrZero(initial.yawRad());
+			this.prevSmoothYaw = this.smoothYaw;
 		}
 
 		public int npcId() { return npcId; }
@@ -998,12 +1003,16 @@ public final class RagdollNpcManager {
 			npc.smoothY = ty;
 			npc.smoothZ = tz;
 			npc.prevSmoothX = tx;
+			npc.prevSmoothY = ty;
 			npc.prevSmoothZ = tz;
 			npc.smoothYaw = targetYaw;
+			npc.prevSmoothYaw = targetYaw;
 			npc.pbdInitialized = false;
 		} else {
 			npc.prevSmoothX = prevX;
+			npc.prevSmoothY = npc.smoothY;
 			npc.prevSmoothZ = prevZ;
+			npc.prevSmoothYaw = npc.smoothYaw;
 			float posAlpha = InterpolationMath.expSmoothingAlpha(18.0f, dt);
 			npc.smoothX = InterpolationMath.lerp(npc.smoothX, tx, posAlpha);
 			npc.smoothY = InterpolationMath.lerp(npc.smoothY, ty, posAlpha);
@@ -1162,6 +1171,12 @@ public final class RagdollNpcManager {
 		boolean wantAim = hasWeapon && (aiFlags & com.sector0.client.protocol.Sector0Messages.NPC_AI_FLAG_AIMING) != 0;
 		boolean wantFire = hasWeapon && (aiFlags & com.sector0.client.protocol.Sector0Messages.NPC_AI_FLAG_FIRING) != 0;
 		boolean wantSprint = (aiFlags & com.sector0.client.protocol.Sector0Messages.NPC_AI_FLAG_SPRINTING) != 0;
+		boolean wantReload = hasWeapon && (aiFlags & com.sector0.client.protocol.Sector0Messages.NPC_AI_FLAG_RELOADING) != 0;
+		if (wantReload) {
+			npc.reloadElapsedS = Math.min(2.35f, npc.reloadElapsedS + dt);
+		} else {
+			npc.reloadElapsedS = 0.0f;
+		}
 
 		float[] vel = entry != null ? entry.vel() : new float[3];
 		float netSpd = (float) Math.hypot(finiteOrZero(vel[0]), finiteOrZero(vel[2]));
@@ -1180,6 +1195,7 @@ public final class RagdollNpcManager {
 		if (npc.smoothMove01 > 0.04f) {
 			float cadence = (wantSprint ? 11.5f : 7.8f) * Math.clamp(npc.smoothMove01, 0.35f, 1.35f);
 			npc.walkCycleRad = (npc.walkCycleRad + cadence * dt) % ((float) (Math.PI * 2.0));
+			npc.walkPosAccum = (npc.walkPosAccum + Math.max(0.4f, horizSpd) * dt * 2.15f) % 10000.0f;
 		}
 
 		float crouch = npc.smoothCrouch01;
@@ -3078,14 +3094,86 @@ public final class RagdollNpcManager {
 	}
 
 	/**
+	 * Snapshot for rendering a living standing NPC through the 1-to-1 articulated player renderer pipeline.
+	 */
+	public record LivingArticulatedNpc(
+		int npcId,
+		double x,
+		double y,
+		double z,
+		float yawRad,
+		float walkPos,
+		float walkSpeed01,
+		boolean crouching,
+		boolean sprinting,
+		boolean aiming,
+		boolean firing,
+		boolean reloading,
+		float reloadProgress01,
+		float recoilKick01,
+		float flinchEnvelope01,
+		int helmetVisualId,
+		int vestVisualId,
+		int weaponVisualId
+	) {
+	}
+
+	/**
+	 * Collects all living standing NPCs for 1-to-1 rendering via {@link com.sector0.client.render.ArticulatedPlayerRenderer}.
+	 */
+	public void collectLivingArticulatedNpcs(float partialTick, List<LivingArticulatedNpc> out, IntPredicate livingNpcVisibility) {
+		Objects.requireNonNull(out, "out");
+		float pt = Float.isFinite(partialTick) ? Math.clamp(partialTick, 0.0f, 1.0f) : 1.0f;
+		for (TrackedNpc npc : npcs.values()) {
+			RagdollNpcEntry entry = npc.latestEntry;
+			if (entry == null || entry.posture() != NpcPosture.STANDING || npc.isObliterated()) {
+				continue;
+			}
+			if (livingNpcVisibility != null && !livingNpcVisibility.test(npc.npcId)) {
+				continue;
+			}
+			double nx = InterpolationMath.lerp(npc.prevSmoothX, npc.smoothX, pt);
+			double ny = InterpolationMath.lerp(npc.prevSmoothY, npc.smoothY, pt);
+			double nz = InterpolationMath.lerp(npc.prevSmoothZ, npc.smoothZ, pt);
+			float yaw = InterpolationMath.lerpAngleRad(npc.prevSmoothYaw, npc.smoothYaw, pt);
+			int aiFlags = entry.aiFlags();
+			boolean crouch = (aiFlags & com.sector0.client.protocol.Sector0Messages.NPC_AI_FLAG_CROUCHING) != 0;
+			boolean aim = (aiFlags & com.sector0.client.protocol.Sector0Messages.NPC_AI_FLAG_AIMING) != 0;
+			boolean fire = (aiFlags & com.sector0.client.protocol.Sector0Messages.NPC_AI_FLAG_FIRING) != 0;
+			boolean sprint = (aiFlags & com.sector0.client.protocol.Sector0Messages.NPC_AI_FLAG_SPRINTING) != 0;
+			boolean reload = (aiFlags & com.sector0.client.protocol.Sector0Messages.NPC_AI_FLAG_RELOADING) != 0;
+			float relProg = reload ? Math.clamp(npc.reloadElapsedS / 2.35f, 0.0f, 1.0f) : 0.0f;
+			out.add(new LivingArticulatedNpc(
+				npc.npcId, nx, ny, nz, yaw,
+				npc.walkPosAccum, Math.clamp(npc.smoothMove01, 0.0f, 1.25f),
+				crouch, sprint, aim, fire, reload, relProg,
+				npc.smoothRecoil01, npc.flinchEnvelope01(),
+				entry.helmetVisualId(), entry.vestVisualId(), entry.weaponVisualId()
+			));
+		}
+	}
+
+	/**
 	 * Collects live interpolated 3D gear attachment transforms for armored NPCs (standing, leaning, knocked down, or ragdolled).
 	 */
 	public void collectNpcGearAttachments(float partialTick, List<NpcGearAttachment> out, IntPredicate livingNpcVisibility) {
+		collectNpcGearAttachments(partialTick, out, livingNpcVisibility, false);
+	}
+
+	public void collectNpcGearAttachments(
+		float partialTick,
+		List<NpcGearAttachment> out,
+		IntPredicate livingNpcVisibility,
+		boolean skipStandingLiving
+	) {
 		Objects.requireNonNull(out, "out");
 		float pt = Float.isFinite(partialTick) ? Math.clamp(partialTick, 0.0f, 1.0f) : 1.0f;
 		for (TrackedNpc npc : npcs.values()) {
 			RagdollNpcEntry entry = npc.latestEntry;
 			if (entry == null || (entry.helmetVisualId() == 0 && entry.vestVisualId() == 0)) {
+				continue;
+			}
+			if (skipStandingLiving && entry.posture() == NpcPosture.STANDING && !npc.isObliterated()) {
 				continue;
 			}
 			boolean warm = npc.isLiving();
@@ -3180,9 +3268,22 @@ public final class RagdollNpcManager {
 	 * Collects all intact NPC body limbs (living, ragdolled, and detached) for unified military skin rendering.
 	 */
 	public void collectNpcSkinLimbs(float partialTick, List<NpcSkinLimb> out, IntPredicate livingNpcVisibility) {
+		collectNpcSkinLimbs(partialTick, out, livingNpcVisibility, false);
+	}
+
+	public void collectNpcSkinLimbs(
+		float partialTick,
+		List<NpcSkinLimb> out,
+		IntPredicate livingNpcVisibility,
+		boolean skipStandingLiving
+	) {
 		Objects.requireNonNull(out, "out");
 		float pt = Float.isFinite(partialTick) ? Math.clamp(partialTick, 0.0f, 1.0f) : 1.0f;
 		for (TrackedNpc npc : npcs.values()) {
+			if (skipStandingLiving && npc.latestEntry != null
+				&& npc.latestEntry.posture() == NpcPosture.STANDING && !npc.isObliterated()) {
+				continue;
+			}
 			boolean warm = npc.isLiving();
 			if (warm && livingNpcVisibility != null && !livingNpcVisibility.test(npc.npcId)) {
 				continue;
@@ -3228,11 +3329,23 @@ public final class RagdollNpcManager {
 	 * Collects held 3D firearm transforms anchored to armed living NPCs' hands.
 	 */
 	public void collectNpcWeaponAttachments(float partialTick, List<NpcWeaponAttachment> out, IntPredicate livingNpcVisibility) {
+		collectNpcWeaponAttachments(partialTick, out, livingNpcVisibility, false);
+	}
+
+	public void collectNpcWeaponAttachments(
+		float partialTick,
+		List<NpcWeaponAttachment> out,
+		IntPredicate livingNpcVisibility,
+		boolean skipStandingLiving
+	) {
 		Objects.requireNonNull(out, "out");
 		float pt = Float.isFinite(partialTick) ? Math.clamp(partialTick, 0.0f, 1.0f) : 1.0f;
 		for (TrackedNpc npc : npcs.values()) {
 			RagdollNpcEntry entry = npc.latestEntry;
 			if (entry == null || entry.weaponVisualId() <= 0 || !npc.isLiving()) {
+				continue;
+			}
+			if (skipStandingLiving && entry.posture() == NpcPosture.STANDING && !npc.isObliterated()) {
 				continue;
 			}
 			if (livingNpcVisibility != null && !livingNpcVisibility.test(npc.npcId)) {
@@ -3285,11 +3398,25 @@ public final class RagdollNpcManager {
 		IntPredicate livingNpcVisibility,
 		boolean skipIntactSkinnedLimbs
 	) {
+		collectRenderBoxes(partialTick, out, livingNpcVisibility, skipIntactSkinnedLimbs, false);
+	}
+
+	public void collectRenderBoxes(
+		float partialTick,
+		List<RenderBox> out,
+		IntPredicate livingNpcVisibility,
+		boolean skipIntactSkinnedLimbs,
+		boolean skipStandingLiving
+	) {
 		Objects.requireNonNull(out, "out");
 		float pt = Float.isFinite(partialTick) ? Math.clamp(partialTick, 0.0f, 1.0f) : 1.0f;
 		Vector3f localOff = new Vector3f();
 
 		for (TrackedNpc npc : npcs.values()) {
+			if (skipStandingLiving && npc.latestEntry != null
+				&& npc.latestEntry.posture() == NpcPosture.STANDING && !npc.isObliterated()) {
+				continue;
+			}
 			boolean warm = npc.isLiving();
 			if (warm && livingNpcVisibility != null && !livingNpcVisibility.test(npc.npcId)) {
 				continue;

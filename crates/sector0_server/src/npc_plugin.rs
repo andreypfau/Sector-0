@@ -25,15 +25,15 @@ use sector0_medical::{
 };
 use sector0_protocol::limits::MAX_RAGDOLL_NPCS;
 use sector0_protocol::messages::{
-    NPC_AI_FLAG_AIMING, NPC_AI_FLAG_CROUCHING, NPC_AI_FLAG_FIRING, NPC_AI_FLAG_SPRINTING,
-    NPC_HELMET_VISUAL_6B47, NPC_HELMET_VISUAL_FAST, NPC_HELMET_VISUAL_NONE, NPC_VEST_VISUAL_6B45,
-    NPC_VEST_VISUAL_JPC, NPC_VEST_VISUAL_NONE, NPC_WEAPON_VISUAL_AK12, NPC_WEAPON_VISUAL_AWM,
-    NPC_WEAPON_VISUAL_DEAGLE, NPC_WEAPON_VISUAL_GLOCK17, NPC_WEAPON_VISUAL_M4A1,
-    NPC_WEAPON_VISUAL_NONE, NPC_WEAPON_VISUAL_SVDS, NpcPosture, RagdollNpcBatchMsg,
-    RagdollNpcEntry, ServerMessage, WeaponShotBroadcastMsg,
+    NPC_AI_FLAG_AIMING, NPC_AI_FLAG_CROUCHING, NPC_AI_FLAG_FIRING, NPC_AI_FLAG_RELOADING,
+    NPC_AI_FLAG_SPRINTING, NPC_HELMET_VISUAL_6B47, NPC_HELMET_VISUAL_FAST, NPC_HELMET_VISUAL_NONE,
+    NPC_VEST_VISUAL_6B45, NPC_VEST_VISUAL_JPC, NPC_VEST_VISUAL_NONE, NPC_WEAPON_VISUAL_AK12,
+    NPC_WEAPON_VISUAL_AWM, NPC_WEAPON_VISUAL_DEAGLE, NPC_WEAPON_VISUAL_GLOCK17,
+    NPC_WEAPON_VISUAL_M4A1, NPC_WEAPON_VISUAL_NONE, NPC_WEAPON_VISUAL_SVDS, NpcPosture,
+    RagdollNpcBatchMsg, RagdollNpcEntry, ServerMessage, WeaponShotBroadcastMsg,
 };
 use sector0_vehicle_physics::VoxelSolidQuery;
-use sector0_weapons::BulletFlightState;
+use sector0_weapons::{BulletFlightState, PlayerStaminaState, PlayerStance, StaminaStepInput};
 
 use crate::add_dimension_scoped_plugin;
 use crate::destruct_plugin::{TickBrokenBlocks, is_block_solid, is_pos_chunk_loaded};
@@ -391,6 +391,8 @@ pub struct NpcAiState {
     pub hurt_recently_s: f32,
     pub firing_flash_s: f32,
     pub actively_steering: bool,
+    pub stuck_timer_s: f32,
+    pub last_progress_pos: glam::DVec3,
     pub rng_state: u32,
 }
 
@@ -429,6 +431,8 @@ impl NpcAiState {
             hurt_recently_s: 0.0,
             firing_flash_s: 0.0,
             actively_steering: false,
+            stuck_timer_s: 0.0,
+            last_progress_pos: home_pos,
             rng_state: seed,
         }
     }
@@ -476,6 +480,7 @@ pub struct RagdollNpc {
     pub weapon_visual_id: u8,
     pub ai_flags: u8,
     pub ai: NpcAiState,
+    pub stamina: PlayerStaminaState,
     pub get_up_timer_s: f32,
     pub corpse_age_s: f32,
 }
@@ -519,6 +524,21 @@ impl RagdollNpc {
         let safe_yaw = if yaw_rad.is_finite() { yaw_rad } else { 0.0 };
         let (armor, helmet_visual_id, vest_visual_id) = armor_preset.build_loadout_and_visuals();
         let role = role_override.unwrap_or_else(|| NpcAiRole::auto_for(npc_id, weapon_preset));
+        let mut stamina = PlayerStaminaState::new();
+        let armor_kg = match armor_preset {
+            NpcArmorPreset::None => 0.0,
+            NpcArmorPreset::Helmet => 1.5,
+            NpcArmorPreset::Light => 6.8,
+            NpcArmorPreset::Medium => 11.5,
+            NpcArmorPreset::Heavy => 16.5,
+        };
+        let weapon_kg = match weapon_preset {
+            NpcWeaponPreset::None => 0.0,
+            NpcWeaponPreset::Glock17 | NpcWeaponPreset::Deagle => 1.2,
+            NpcWeaponPreset::Ak12 | NpcWeaponPreset::M4a1 => 4.2,
+            NpcWeaponPreset::Svds | NpcWeaponPreset::Awm => 6.4,
+        };
+        stamina.total_gear_kg = armor_kg + weapon_kg;
         Self {
             npc_id,
             team_id: TEAM_ENEMY,
@@ -539,6 +559,7 @@ impl RagdollNpc {
             weapon_visual_id: weapon_preset.visual_id(),
             ai_flags: 0,
             ai: NpcAiState::new(npc_id, safe_pos, safe_yaw, ai_enabled, role, weapon_preset),
+            stamina,
             get_up_timer_s: 0.0,
             corpse_age_s: 0.0,
         }
@@ -1805,42 +1826,32 @@ fn integrate_npc_ground_motion(
     let next_y = npc.pos.y + f64::from(npc.vel.y * dt);
 
     if let Some(q) = query {
-        let check_by = (npc.pos.y + 0.35).floor() as i32;
-        let head_by = (npc.pos.y + 1.35).floor() as i32;
-        let cur_bz = npc.pos.z.floor() as i32;
-        let next_bx = next_x.floor() as i32;
-        let next_bz = next_z.floor() as i32;
-
-        let x_blocked = is_block_solid(q.view, q.blocks, q.tick_broken, next_bx, check_by, cur_bz)
-            || is_block_solid(q.view, q.blocks, q.tick_broken, next_bx, head_by, cur_bz);
+        let wall_r = NPC_WALL_CLEARANCE_M;
+        let x_blocked = is_npc_footprint_blocked(q, next_x, npc.pos.y, npc.pos.z, wall_r);
         if !x_blocked {
             npc.pos.x = next_x;
         } else if npc.ai.actively_steering
-            && !is_block_solid(q.view, q.blocks, q.tick_broken, next_bx, check_by + 1, cur_bz)
-            && !is_block_solid(q.view, q.blocks, q.tick_broken, next_bx, check_by + 2, cur_bz)
+            && !is_npc_footprint_blocked(q, next_x, npc.pos.y + 1.02, npc.pos.z, wall_r)
         {
-            // Clean 1-block step-up over trenches, curbs, and low cover.
+            // Clean 1-block step-up over trenches, curbs, and low cover (only when full body clears above!).
             npc.pos.x = next_x;
             npc.pos.y += 1.02;
         } else {
             npc.vel.x = 0.0;
         }
 
-        let after_x_bx = npc.pos.x.floor() as i32;
-        let z_blocked =
-            is_block_solid(q.view, q.blocks, q.tick_broken, after_x_bx, check_by, next_bz)
-                || is_block_solid(q.view, q.blocks, q.tick_broken, after_x_bx, head_by, next_bz);
+        let z_blocked = is_npc_footprint_blocked(q, npc.pos.x, npc.pos.y, next_z, wall_r);
         if !z_blocked {
             npc.pos.z = next_z;
         } else if npc.ai.actively_steering
-            && !is_block_solid(q.view, q.blocks, q.tick_broken, after_x_bx, check_by + 1, next_bz)
-            && !is_block_solid(q.view, q.blocks, q.tick_broken, after_x_bx, check_by + 2, next_bz)
+            && !is_npc_footprint_blocked(q, npc.pos.x, npc.pos.y + 1.02, next_z, wall_r)
         {
             npc.pos.z = next_z;
             npc.pos.y += 1.02;
         } else {
             npc.vel.z = 0.0;
         }
+        push_npc_clear_of_walls(q, &mut npc.pos, wall_r);
         npc.pos.y = next_y.max(npc.pos.y - 0.5);
 
         if let Some(gy) = q.surface_height_below(npc.pos.x, npc.pos.y + 0.75, npc.pos.z, 6.0) {
@@ -1869,11 +1880,66 @@ fn clamp_pos_to_ground(npc: &mut RagdollNpc, query: Option<&McrsWorldVoxelQuery<
     }
 }
 
+const NPC_WALL_CLEARANCE_M: f64 = 0.44;
 const AI_SQUAD_COMMS_RANGE_M: f64 = 48.0;
 const AI_SQUAD_SEPARATION_M: f64 = 2.35;
 const AI_MEMORY_TIMEOUT_S: f32 = 16.0;
 const AI_RELOAD_DURATION_S: f32 = 2.35;
 const AI_TURN_RATE_RAD_S: f32 = 6.2;
+
+/// Full horizontal player-width AABB collision probe (`±radius` at foot, torso, and head) so NPCs
+/// never walk into wall surfaces or let shoulders/weapons clip visually into solid blocks.
+fn is_npc_footprint_blocked(
+    q: &McrsWorldVoxelQuery<'_>,
+    x: f64,
+    y: f64,
+    z: f64,
+    radius: f64,
+) -> bool {
+    let min_bx = (x - radius).floor() as i32;
+    let max_bx = (x + radius).floor() as i32;
+    let min_bz = (z - radius).floor() as i32;
+    let max_bz = (z + radius).floor() as i32;
+    let y_levels = [
+        (y + 0.18).floor() as i32,
+        (y + 0.95).floor() as i32,
+        (y + 1.65).floor() as i32,
+    ];
+    for &by in &y_levels {
+        for bx in min_bx..=max_bx {
+            for bz in min_bz..=max_bz {
+                if is_block_solid(q.view, q.blocks, q.tick_broken, bx, by, bz) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Gently nudges an NPC out of adjacent wall faces whenever its body radius overlaps a neighboring block.
+fn push_npc_clear_of_walls(q: &McrsWorldVoxelQuery<'_>, pos: &mut glam::DVec3, radius: f64) {
+    let bx = pos.x.floor() as i32;
+    let bz = pos.z.floor() as i32;
+    let y_levels = [(pos.y + 0.25).floor() as i32, (pos.y + 1.15).floor() as i32];
+    let solid_at = |tx: i32, tz: i32| -> bool {
+        y_levels
+            .iter()
+            .any(|&by| is_block_solid(q.view, q.blocks, q.tick_broken, tx, by, tz))
+    };
+    let fx = pos.x - f64::from(bx);
+    let fz = pos.z - f64::from(bz);
+    if fx < radius && solid_at(bx - 1, bz) && !solid_at(bx + 1, bz) {
+        pos.x = f64::from(bx) + radius;
+    } else if fx > 1.0 - radius && solid_at(bx + 1, bz) && !solid_at(bx - 1, bz) {
+        pos.x = f64::from(bx) + (1.0 - radius);
+    }
+    if fz < radius && solid_at(bx, bz - 1) && !solid_at(bx, bz + 1) {
+        pos.z = f64::from(bz) + radius;
+    } else if fz > 1.0 - radius && solid_at(bx, bz + 1) && !solid_at(bx, bz - 1) {
+        pos.z = f64::from(bz) + (1.0 - radius);
+    }
+}
 
 #[inline]
 fn wrap_angle_rad(mut a: f32) -> f32 {
@@ -1949,6 +2015,7 @@ fn is_tile_walkable(
     let foot_by = (gy + 0.25).floor() as i32;
     if is_block_solid(q.view, q.blocks, q.tick_broken, bx, foot_by, bz)
         || is_block_solid(q.view, q.blocks, q.tick_broken, bx, foot_by + 1, bz)
+        || is_npc_footprint_blocked(q, x, gy, z, NPC_WALL_CLEARANCE_M)
     {
         return None;
     }
@@ -2049,6 +2116,7 @@ fn compute_steering_velocity(
     goal: glam::DVec3,
     speed_mps: f32,
     separation_xz: glam::Vec3,
+    preferred_turn_sign: f32,
 ) -> glam::Vec3 {
     let to_goal = glam::Vec3::new((goal.x - pos.x) as f32, 0.0, (goal.z - pos.z) as f32);
     let dist = to_goal.length();
@@ -2057,25 +2125,35 @@ fn compute_steering_velocity(
     }
     let base_dir = (to_goal / dist + separation_xz * 0.55).normalize_or(to_goal / dist);
     let chosen_dir = if let Some(q) = query {
-        let check_by = (pos.y + 0.35).floor() as i32;
-        let head_by = (pos.y + 1.35).floor() as i32;
         let probe_clear = |d: glam::Vec3| -> bool {
-            let px = (pos.x + f64::from(d.x) * 0.85).floor() as i32;
-            let pz = (pos.z + f64::from(d.z) * 0.85).floor() as i32;
-            let blocked = is_block_solid(q.view, q.blocks, q.tick_broken, px, check_by, pz)
-                || is_block_solid(q.view, q.blocks, q.tick_broken, px, head_by, pz);
-            if !blocked {
-                return true;
+            for step_dist in [0.55_f64, 1.15_f64] {
+                let px = pos.x + f64::from(d.x) * step_dist;
+                let pz = pos.z + f64::from(d.z) * step_dist;
+                let blocked = is_npc_footprint_blocked(q, px, pos.y, pz, NPC_WALL_CLEARANCE_M);
+                if blocked
+                    && is_npc_footprint_blocked(q, px, pos.y + 1.02, pz, NPC_WALL_CLEARANCE_M)
+                {
+                    return false;
+                }
             }
-            // Allow 1-block step-up directly over low obstacles.
-            !is_block_solid(q.view, q.blocks, q.tick_broken, px, check_by + 1, pz)
-                && !is_block_solid(q.view, q.blocks, q.tick_broken, px, check_by + 2, pz)
+            true
         };
         if probe_clear(base_dir) {
             base_dir
         } else {
-            let mut found = base_dir;
-            for offset in [0.65_f32, -0.65, 1.25, -1.25, 1.85, -1.85] {
+            let s = if preferred_turn_sign < 0.0 { -1.0_f32 } else { 1.0_f32 };
+            let mut found = glam::Vec3::ZERO;
+            for offset in [
+                0.52 * s,
+                -0.52 * s,
+                1.05 * s,
+                -1.05 * s,
+                1.57 * s,
+                -1.57 * s,
+                2.10 * s,
+                -2.10 * s,
+                2.62 * s,
+            ] {
                 let cand = rotate_xz(base_dir, offset);
                 if probe_clear(cand) {
                     found = cand;
@@ -2142,7 +2220,10 @@ fn fire_npc_bullet(
         NpcAiRole::Assault => 0.95,
     };
     let crouch_mult = if crouching { 0.72 } else { 1.0 };
-    let spread = f64::from(npc.weapon_preset.base_spread_rad() * role_spread_mult * crouch_mult);
+    let fatigue_mult = if npc.stamina.arm_exhausted { 1.38 } else { 1.0 };
+    let spread = f64::from(
+        npc.weapon_preset.base_spread_rad() * role_spread_mult * crouch_mult * fatigue_mult,
+    );
     let sx = f64::from(npc.ai.range_f32(-1.0, 1.0)) * spread;
     let sy = f64::from(npc.ai.range_f32(-1.0, 1.0)) * spread * 0.75;
     let sz = f64::from(npc.ai.range_f32(-1.0, 1.0)) * spread;
@@ -2393,12 +2474,25 @@ pub fn step_npc_tactical_ai(
                     npc.vel.x *= 0.3;
                     npc.vel.z *= 0.3;
                 } else {
-                    let steer =
-                        compute_steering_velocity(voxel_query.as_ref(), npc.pos, goal, 1.85, sep);
-                    npc.vel.x = steer.x;
-                    npc.vel.z = steer.z;
-                    npc.ai.actively_steering = true;
-                    if steer.length_squared() > 0.04 {
+                    let steer = compute_steering_velocity(
+                        voxel_query.as_ref(),
+                        npc.pos,
+                        goal,
+                        1.85,
+                        sep,
+                        npc.ai.strafe_sign,
+                    );
+                    if steer.length_squared() < 0.04 {
+                        // Obstacle directly blocks patrol path — abandon and pick a fresh reachable waypoint.
+                        npc.ai.patrol_target = None;
+                        npc.ai.patrol_wait_s = 0.8;
+                        npc.ai.strafe_sign = -npc.ai.strafe_sign;
+                        npc.vel.x *= 0.25;
+                        npc.vel.z *= 0.25;
+                    } else {
+                        npc.vel.x = steer.x;
+                        npc.vel.z = steer.z;
+                        npc.ai.actively_steering = true;
                         npc.yaw_rad =
                             turn_yaw_toward(npc.yaw_rad, angle_of_xz(steer), 3.6 * dt);
                     }
@@ -2416,7 +2510,46 @@ pub fn step_npc_tactical_ai(
                     }
                 }
             }
-            npc.ai_flags = 0;
+            // Stuck watchdog for calm patrol so bots never grind into walls
+            if npc.ai.actively_steering {
+                let moved = (npc.pos.x - npc.ai.last_progress_pos.x)
+                    .hypot(npc.pos.z - npc.ai.last_progress_pos.z);
+                if moved > 0.30 {
+                    npc.ai.last_progress_pos = npc.pos;
+                    npc.ai.stuck_timer_s = 0.0;
+                } else {
+                    npc.ai.stuck_timer_s += dt;
+                    if npc.ai.stuck_timer_s >= 0.90 {
+                        npc.ai.stuck_timer_s = 0.0;
+                        npc.ai.last_progress_pos = npc.pos;
+                        npc.ai.patrol_target = None;
+                        npc.ai.patrol_wait_s = 0.6;
+                        npc.ai.strafe_sign = -npc.ai.strafe_sign;
+                    }
+                }
+            } else {
+                npc.ai.stuck_timer_s = 0.0;
+                npc.ai.last_progress_pos = npc.pos;
+            }
+            let moving_patrol = npc.vel.x.hypot(npc.vel.z) > 0.25;
+            let patrol_bleeding = npc.medical.any_bleeding();
+            let patrol_gear_kg = npc.stamina.total_gear_kg;
+            npc.stamina.step(StaminaStepInput {
+                dt_s: dt,
+                stance: PlayerStance::Standing,
+                on_ground: true,
+                moving: moving_patrol,
+                sprinting: false,
+                ads_held: false,
+                bleeding: patrol_bleeding,
+                total_gear_kg: patrol_gear_kg,
+                ..Default::default()
+            });
+            npc.ai_flags = if npc.ai.reload_timer_s > 0.0 {
+                NPC_AI_FLAG_RELOADING
+            } else {
+                0
+            };
             continue;
         }
 
@@ -2458,17 +2591,26 @@ pub fn step_npc_tactical_ai(
             if let Some(cpos) = npc.ai.cover_pos {
                 let d_cov = (cpos.x - npc.pos.x).hypot(cpos.z - npc.pos.z);
                 if d_cov > 1.05 {
+                    let can_sprint_cov = npc.stamina.can_sprint();
+                    let cov_spd = if can_sprint_cov {
+                        sprint_speed
+                    } else {
+                        walk_speed
+                    };
                     let steer = compute_steering_velocity(
                         voxel_query.as_ref(),
                         npc.pos,
                         cpos,
-                        sprint_speed,
+                        cov_spd,
                         sep,
+                        npc.ai.strafe_sign,
                     );
                     npc.vel.x = steer.x;
                     npc.vel.z = steer.z;
                     npc.ai.actively_steering = true;
-                    flags |= NPC_AI_FLAG_SPRINTING;
+                    if can_sprint_cov && steer.length_squared() > 1.5 {
+                        flags |= NPC_AI_FLAG_SPRINTING;
+                    }
                     if steer.length_squared() > 0.04 {
                         npc.yaw_rad =
                             turn_yaw_toward(npc.yaw_rad, angle_of_xz(steer), AI_TURN_RATE_RAD_S * dt);
@@ -2498,6 +2640,7 @@ pub fn step_npc_tactical_ai(
                     evade_goal,
                     walk_speed * 0.78,
                     sep,
+                    npc.ai.strafe_sign,
                 );
                 npc.vel.x = steer.x;
                 npc.vel.z = steer.z;
@@ -2582,12 +2725,24 @@ pub fn step_npc_tactical_ai(
             };
 
             if let Some((goal, spd, is_sprint)) = move_goal_and_speed {
-                let steer =
-                    compute_steering_velocity(voxel_query.as_ref(), npc.pos, goal, spd, sep);
+                let allow_sprint = is_sprint && npc.stamina.can_sprint();
+                let eff_spd = if is_sprint && !allow_sprint {
+                    walk_speed
+                } else {
+                    spd
+                };
+                let steer = compute_steering_velocity(
+                    voxel_query.as_ref(),
+                    npc.pos,
+                    goal,
+                    eff_spd,
+                    sep,
+                    npc.ai.strafe_sign,
+                );
                 npc.vel.x = steer.x;
                 npc.vel.z = steer.z;
                 npc.ai.actively_steering = true;
-                if is_sprint && steer.length_squared() > 1.5 {
+                if allow_sprint && steer.length_squared() > 1.5 {
                     flags |= NPC_AI_FLAG_SPRINTING;
                 }
             } else {
@@ -2667,14 +2822,62 @@ pub fn step_npc_tactical_ai(
             }
         }
 
+        // Stuck watchdog in combat so bots smoothly detour around walls instead of grinding into them.
+        if npc.ai.actively_steering {
+            let moved = (npc.pos.x - npc.ai.last_progress_pos.x)
+                .hypot(npc.pos.z - npc.ai.last_progress_pos.z);
+            if moved > 0.30 {
+                npc.ai.last_progress_pos = npc.pos;
+                npc.ai.stuck_timer_s = 0.0;
+            } else {
+                npc.ai.stuck_timer_s += dt;
+                if npc.ai.stuck_timer_s >= 0.85 {
+                    npc.ai.stuck_timer_s = 0.0;
+                    npc.ai.last_progress_pos = npc.pos;
+                    npc.ai.strafe_sign = -npc.ai.strafe_sign;
+                    npc.ai.cover_pos = None;
+                    npc.ai.repath_timer_s = 0.0;
+                }
+            }
+        } else {
+            npc.ai.stuck_timer_s = 0.0;
+            npc.ai.last_progress_pos = npc.pos;
+        }
+
+        // Step exact same PlayerStaminaState as players (leg drain when sprinting, arm drain when aiming, recovery when resting).
+        let is_sprinting_now = (flags & NPC_AI_FLAG_SPRINTING) != 0;
+        let is_moving_now = npc.vel.x.hypot(npc.vel.z) > 0.25;
+        let is_aiming_now = (aiming && !crouching) || (aiming && direct_target.is_some());
+        let combat_ads_held = is_aiming_now && npc.ai.reload_timer_s <= 0.0;
+        let combat_bleeding = npc.medical.any_bleeding();
+        let combat_gear_kg = npc.stamina.total_gear_kg;
+        npc.stamina.step(StaminaStepInput {
+            dt_s: dt,
+            stance: if crouching {
+                PlayerStance::Crouching
+            } else {
+                PlayerStance::Standing
+            },
+            on_ground: true,
+            moving: is_moving_now,
+            sprinting: is_sprinting_now,
+            ads_held: combat_ads_held,
+            bleeding: combat_bleeding,
+            total_gear_kg: combat_gear_kg,
+            ..Default::default()
+        });
+
         if crouching {
             flags |= NPC_AI_FLAG_CROUCHING;
         }
-        if aiming && !crouching || (aiming && direct_target.is_some()) {
+        if is_aiming_now && npc.ai.reload_timer_s <= 0.0 {
             flags |= NPC_AI_FLAG_AIMING;
         }
         if npc.ai.firing_flash_s > 0.0 {
             flags |= NPC_AI_FLAG_FIRING;
+        }
+        if npc.ai.reload_timer_s > 0.0 {
+            flags |= NPC_AI_FLAG_RELOADING;
         }
         npc.ai_flags = flags;
     }
@@ -3861,5 +4064,50 @@ mod tests {
         assert_eq!(NpcWeaponPreset::parse("svds"), Some(NpcWeaponPreset::Svds));
         assert_eq!(NpcWeaponPreset::parse("deagle"), Some(NpcWeaponPreset::Deagle));
         assert_eq!(NpcAiRole::parse("suppressor"), Some(NpcAiRole::Suppressor));
+    }
+
+    #[test]
+    fn npc_has_player_stamina_and_drains_on_sprint_until_exhausted() {
+        let mut bot = RagdollNpc::with_loadout(
+            510,
+            glam::DVec3::ZERO,
+            0.0,
+            NpcArmorPreset::Heavy,
+            NpcWeaponPreset::Awm,
+            Some(NpcAiRole::Flanker),
+            true,
+        );
+        assert!(bot.stamina.total_gear_kg > 20.0);
+        assert!(bot.stamina.can_sprint());
+        // With 2x endurance (3.75/s base * encumbrance), 10 s of sprinting drains leg stamina noticeably without instant collapse.
+        for _ in 0..200 {
+            bot.stamina.step(StaminaStepInput {
+                dt_s: 0.05,
+                on_ground: true,
+                moving: true,
+                sprinting: true,
+                total_gear_kg: bot.stamina.total_gear_kg,
+                ..Default::default()
+            });
+        }
+        assert!(bot.stamina.leg_stamina < 65.0 && bot.stamina.leg_stamina > 20.0);
+        // Continuing to sprint eventually exhausts the bot just like a player!
+        let mut became_exhausted = false;
+        for _ in 0..400 {
+            bot.stamina.step(StaminaStepInput {
+                dt_s: 0.05,
+                on_ground: true,
+                moving: true,
+                sprinting: true,
+                total_gear_kg: bot.stamina.total_gear_kg,
+                ..Default::default()
+            });
+            if bot.stamina.leg_exhausted {
+                became_exhausted = true;
+                break;
+            }
+        }
+        assert!(became_exhausted);
+        assert!(!bot.stamina.can_sprint());
     }
 }
