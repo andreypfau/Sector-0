@@ -218,6 +218,8 @@ public final class ArtilleryStrategicCamera {
 	private int lastSentChunkZ = Integer.MIN_VALUE;
 	private int lastSentRadius = -1;
 	private boolean streamSentActive;
+	private int savedUserRenderDistance = -1;
+	private long lastRenderDistBoostMs = 0L;
 	private Consumer<StrategicViewCenter> strategicViewSender = msg ->
 		Sector0Network.sendStrategicViewCenter(msg.active(), msg.chunkX(), msg.chunkZ(), msg.radius());
 
@@ -312,6 +314,7 @@ public final class ArtilleryStrategicCamera {
 		this.lastCursorX = Double.NaN;
 		this.lastCursorZ = Double.NaN;
 		this.lastCursorMoveMs = 0L;
+		captureUserRenderDistanceIfNeeded();
 		syncStrategicViewCenter();
 	}
 
@@ -330,6 +333,7 @@ public final class ArtilleryStrategicCamera {
 		this.cursorBloomExtra = 0.0f;
 		this.lastCursorX = Double.NaN;
 		this.lastCursorZ = Double.NaN;
+		restoreUserRenderDistanceIfBoosted();
 		if (this.streamSentActive) {
 			this.streamSentActive = false;
 			this.lastSentChunkX = Integer.MIN_VALUE;
@@ -343,13 +347,59 @@ public final class ArtilleryStrategicCamera {
 		this.strategicViewSender = Objects.requireNonNull(sender, "sender");
 	}
 
+	/**
+	 * Smoothly steepens strategic camera pitch from {@code 58 deg} (at {@code <= 72 m} altitude) up to
+	 * {@code 85 deg} overhead at high zoom-out altitudes so the viewport footprint stays compact and
+	 * 100% covered by loaded chunks without horizon void corners.
+	 */
+	public static float resolveStrategicPitchDeg(double altitudeM) {
+		if (!Double.isFinite(altitudeM) || altitudeM <= 72.0) {
+			return STRATEGIC_PITCH_DEG;
+		}
+		double u = Math.clamp((altitudeM - 72.0) / 268.0, 0.0, 1.0);
+		double smooth = u * u * (3.0 - 2.0 * u);
+		return (float) (STRATEGIC_PITCH_DEG + (85.0 - STRATEGIC_PITCH_DEG) * smooth);
+	}
+
+	/**
+	 * Computes the chunk radius (including a +3 chunk safety margin) required so all four corners of
+	 * the strategic viewport remain covered by loaded terrain at the given altitude, pitch, and aspect ratio.
+	 */
+	public static int computeRequiredStreamRadiusChunks(double altitudeM, float pitchDeg, double aspect) {
+		double alt = Double.isFinite(altitudeM) ? Math.max(MIN_ALTITUDE_M, altitudeM) : DEFAULT_ALTITUDE_M;
+		double pRad = Math.toRadians(Math.clamp(Float.isFinite(pitchDeg) ? pitchDeg : STRATEGIC_PITCH_DEG, 20.0f, 89.0f));
+		double asp = Double.isFinite(aspect) ? Math.clamp(aspect, 1.0, 2.5) : (16.0 / 9.0);
+		double sinP = Math.sin(pRad);
+		double cosP = Math.cos(pRad);
+		double tanHalfV = Math.tan(Math.toRadians(STRATEGIC_FOV_DEG * 0.5));
+		double tanHalfH = tanHalfV * asp;
+		double topRayY = -sinP + tanHalfV * cosP;
+		double topRayZ = cosP + tanHalfV * sinP;
+		double t = alt / Math.max(0.10, -topRayY);
+		double horizFromCam = t * Math.hypot(tanHalfH, topRayZ);
+		double camBack = (sinP > 1e-4) ? (alt * cosP / sinP) : 0.0;
+		double horizFromFocus = Math.hypot(t * tanHalfH, t * topRayZ - camBack);
+		double worstHorizM = Math.max(horizFromCam, horizFromFocus);
+		int chunks = (int) Math.ceil(worstHorizM / 16.0) + 3;
+		return Math.clamp(chunks, 12, 64);
+	}
+
 	public void syncStrategicViewCenter() {
 		if (!this.active) {
 			return;
 		}
 		int camCx = Math.floorDiv((int) Math.floor(this.focusX), 16);
 		int camCz = Math.floorDiv((int) Math.floor(this.focusZ), 16);
-		int radius = resolveStrategicStreamRadius();
+		double effectiveAlt = Math.max(this.altitudeM, this.targetAltitudeM);
+		float pitch = (this.viewMode == ViewMode.STRATEGIC)
+			? resolveStrategicPitchDeg(effectiveAlt)
+			: this.activePitchDeg;
+		double aspect = (this.guiWidth > 1 && this.guiHeight > 1)
+			? ((double) this.guiWidth / (double) this.guiHeight)
+			: (16.0 / 9.0);
+		int requiredRadius = computeRequiredStreamRadiusChunks(effectiveAlt, pitch, aspect);
+		ensureStrategicClientRenderDistance(requiredRadius);
+		int radius = Math.clamp(Math.max(resolveStrategicStreamRadius(), requiredRadius), 12, 64);
 		if (!this.streamSentActive
 			|| camCx != this.lastSentChunkX
 			|| camCz != this.lastSentChunkZ
@@ -359,6 +409,70 @@ public final class ArtilleryStrategicCamera {
 			this.lastSentChunkZ = camCz;
 			this.lastSentRadius = radius;
 			this.strategicViewSender.accept(new StrategicViewCenter(true, camCx, camCz, radius));
+		}
+	}
+
+	private void captureUserRenderDistanceIfNeeded() {
+		if (this.savedUserRenderDistance > 0) {
+			return;
+		}
+		try {
+			Minecraft mc = Minecraft.getInstance();
+			if (mc != null && mc.options != null && mc.options.renderDistance() != null) {
+				this.savedUserRenderDistance = mc.options.renderDistance().get();
+				this.lastRenderDistBoostMs = 0L;
+			}
+		} catch (Throwable ignored) {
+		}
+	}
+
+	private void ensureStrategicClientRenderDistance(int requiredRadius) {
+		try {
+			Minecraft mc = Minecraft.getInstance();
+			if (mc == null || mc.options == null || mc.options.renderDistance() == null) {
+				return;
+			}
+			var rdOpt = mc.options.renderDistance();
+			int curRd = rdOpt.get();
+			if (this.savedUserRenderDistance <= 0) {
+				this.savedUserRenderDistance = curRd;
+			}
+			if (requiredRadius <= curRd) {
+				return;
+			}
+			long nowMs = System.currentTimeMillis();
+			if (this.lastRenderDistBoostMs != 0L && (nowMs - this.lastRenderDistBoostMs) < 300L) {
+				return;
+			}
+			int sliderMax = 32;
+			if (rdOpt.values() instanceof net.minecraft.client.OptionInstance.IntRange range) {
+				sliderMax = Math.max(16, range.maxInclusive());
+			}
+			int cap = Math.min(sliderMax, 40);
+			int targetRd = Math.min(cap, Math.max(requiredRadius + 2, curRd + 4));
+			if (targetRd > curRd) {
+				rdOpt.set(targetRd);
+				this.lastRenderDistBoostMs = nowMs;
+			}
+		} catch (Throwable ignored) {
+		}
+	}
+
+	private void restoreUserRenderDistanceIfBoosted() {
+		int saved = this.savedUserRenderDistance;
+		this.savedUserRenderDistance = -1;
+		this.lastRenderDistBoostMs = 0L;
+		if (saved <= 0) {
+			return;
+		}
+		try {
+			Minecraft mc = Minecraft.getInstance();
+			if (mc != null && mc.options != null && mc.options.renderDistance() != null) {
+				if (mc.options.renderDistance().get() != saved) {
+					mc.options.renderDistance().set(saved);
+				}
+			}
+		} catch (Throwable ignored) {
 		}
 	}
 
@@ -450,6 +564,7 @@ public final class ArtilleryStrategicCamera {
 		// Scroll up (+1) zooms closer (lower altitude); scroll down (-1) zooms out (higher altitude).
 		double factor = scrollY > 0.0 ? (1.0 / ALTITUDE_ZOOM_STEP) : ALTITUDE_ZOOM_STEP;
 		this.targetAltitudeM = Math.clamp(this.targetAltitudeM * factor, minAltitudeM, maxAltitudeM);
+		syncStrategicViewCenter();
 	}
 
 	public float strategicYawDeg() {
@@ -611,7 +726,7 @@ public final class ArtilleryStrategicCamera {
 			}
 			yawDeg = trajectoryYawDeg;
 		} else {
-			pitchDeg = STRATEGIC_PITCH_DEG;
+			pitchDeg = resolveStrategicPitchDeg(altitudeM);
 			yawDeg = strategicYawDeg;
 		}
 

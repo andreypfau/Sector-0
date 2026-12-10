@@ -7171,10 +7171,9 @@ fn build_strategic_chunk_view(
 ) -> ChunkTrackingView {
     let min_section_y = type_config.min_y >> SectionPos::BITS;
     let max_section_y = min_section_y + type_config.section_count as i32 - 1;
-    let eff_radius = cam
-        .radius
-        .clamp(6, MAX_STRATEGIC_STREAM_RADIUS)
-        .min(distance.distance.max(16));
+    // Honor the client's requested strategic chunk radius (up to MAX_STRATEGIC_STREAM_RADIUS)
+    // immediately on zoom-out without throttling to the on-foot 16-chunk ceiling.
+    let eff_radius = cam.radius.clamp(6, MAX_STRATEGIC_STREAM_RADIUS);
     ChunkTrackingView::with_y_bounds(
         cam.center,
         eff_radius.saturating_add(VIEW_MARGIN),

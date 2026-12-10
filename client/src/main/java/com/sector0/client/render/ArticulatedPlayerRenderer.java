@@ -250,6 +250,16 @@ public final class ArticulatedPlayerRenderer {
 	private static float smoothFpRearM = ArticulatedPlayerPose.DEFAULT_FP_REAR_OFFSET_M;
 	private static float smoothFpDropYM = 0.0f;
 	private static long lastFpOffsetNs = 0L;
+	private static long lastLocalRollActiveNs = 0L;
+	private static final long FP_ROLL_HIDE_COOLDOWN_NS = 180_000_000L;
+
+	/**
+	 * True while a local 1P combat roll is active or unwinding through the crossfader so tucked legs,
+	 * pants, and torso never swing across the first-person camera lens.
+	 */
+	public static boolean shouldSuppressFirstPersonBodyDuringRoll(boolean rolling, long nowNs, long lastRollNs) {
+		return rolling || (lastRollNs > 0L && nowNs >= lastRollNs && (nowNs - lastRollNs) < FP_ROLL_HIDE_COOLDOWN_NS);
+	}
 
 	/**
 	 * Full 11-bone forward-kinematics transform bundle in entity-local space ({@code -Z} forward, {@code +Y} up, {@code +X} right).
@@ -592,6 +602,7 @@ public final class ArticulatedPlayerRenderer {
 		smoothFpRearM = ArticulatedPlayerPose.DEFAULT_FP_REAR_OFFSET_M;
 		smoothFpDropYM = 0.0f;
 		lastFpOffsetNs = 0L;
+		lastLocalRollActiveNs = 0L;
 		lastLocalNonFirearmSlot = -1;
 		localNonFirearmDrawStartNs = 0L;
 		prevFirstPersonArmsVisible = false;
@@ -2023,12 +2034,17 @@ public final class ArticulatedPlayerRenderer {
 
 		boolean rifleShoulderIkActive = input.holdingFirearm() && !gearHandsBusy && !parkour1P;
 		boolean vanillaHeldFallback = !parkour1P && isLocalHoldingVanillaOnlyItem(player, ws, gearHandsBusy);
-		boolean hideTorsoDuringRollOrProne = (input.rolling()
-			&& ArticulatedPlayerPose.computeFirstPersonRollHideTorso(input.rollProgress01()))
+		if (input.rolling()) {
+			lastLocalRollActiveNs = nowFpNs;
+		}
+		boolean suppressRollBody1P = shouldSuppressFirstPersonBodyDuringRoll(input.rolling(), nowFpNs, lastLocalRollActiveNs);
+		boolean hideTorsoDuringRollOrProne = suppressRollBody1P
 			|| (rifleShoulderIkActive && input.proneTransition01() > 0.35f);
-		FirstPersonVisibilityMask mask = ArticulatedPlayerPose.resolveUnifiedFirstPersonMask(
-			rifleShoulderIkActive, vanillaHeldFallback, hideTorsoDuringRollOrProne
-		);
+		FirstPersonVisibilityMask mask = suppressRollBody1P
+			? new FirstPersonVisibilityMask(false, false, false, false)
+			: ArticulatedPlayerPose.resolveUnifiedFirstPersonMask(
+				rifleShoulderIkActive, vanillaHeldFallback, hideTorsoDuringRollOrProne
+			);
 		// Smoothly glide 1P Pass A arms up whenever switching off a holstered rifle/vanilla item (zero 1-frame pop-in, especially prone!)
 		long nowAppearNs = System.nanoTime();
 		if (mask.renderArms() && !prevFirstPersonArmsVisible && !parkour1P && !gearHandsBusy) {

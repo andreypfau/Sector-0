@@ -169,4 +169,31 @@ class CombatPolishRegressionTest {
 		assertTrue(settledTorsoY < 0.45,
 			"headless body must finish collapsing onto the floor under gravity (got " + settledTorsoY + ")");
 	}
+
+	@Test
+	void strategicMapSteepensOverheadPitchAndExpandsStreamRadiusOnZoomOut() {
+		assertEquals(
+			com.sector0.client.map.ArtilleryStrategicCamera.STRATEGIC_PITCH_DEG,
+			com.sector0.client.map.ArtilleryStrategicCamera.resolveStrategicPitchDeg(64.0),
+			1e-4f
+		);
+		float highPitch = com.sector0.client.map.ArtilleryStrategicCamera.resolveStrategicPitchDeg(420.0);
+		assertTrue(highPitch >= 84.0f && highPitch <= 86.0f,
+			"high zoom-out altitude should steepen overhead to keep chunk footprint compact, got " + highPitch);
+
+		int lowRadius = com.sector0.client.map.ArtilleryStrategicCamera.computeRequiredStreamRadiusChunks(64.0, 58.0f, 16.0 / 9.0);
+		int highRadius = com.sector0.client.map.ArtilleryStrategicCamera.computeRequiredStreamRadiusChunks(420.0, highPitch, 16.0 / 9.0);
+		assertTrue(lowRadius <= 16, "default 64 m altitude should fit within 16 chunks, got " + lowRadius);
+		assertTrue(highRadius >= 30 && highRadius <= 40,
+			"420 m overhead altitude should request 30..40 chunks to cover all screen corners, got " + highRadius);
+	}
+
+	@Test
+	void firstPersonCombatRollHidesBodyThroughoutRollAndUnwindCooldown() {
+		assertTrue(ArticulatedPlayerRenderer.shouldSuppressFirstPersonBodyDuringRoll(true, 1_000_000_000L, 0L));
+		assertTrue(ArticulatedPlayerRenderer.shouldSuppressFirstPersonBodyDuringRoll(false, 1_100_000_000L, 1_000_000_000L),
+			"1P body must stay hidden during 180 ms crossfader unwind right after roll ends");
+		assertFalse(ArticulatedPlayerRenderer.shouldSuppressFirstPersonBodyDuringRoll(false, 1_250_000_000L, 1_000_000_000L),
+			"1P body must return cleanly after unwind cooldown elapses");
+	}
 }
