@@ -89,6 +89,163 @@ public final class ArticulatedPlayerRenderer {
 	private static final float ARMOR_INNER_INFLATE_M = 0.32f * PX;
 	private static final float SOCKET_INSET_M = 0.0025f;
 	private static final float WAIST_RING_Y_M = 2.5f * PX;
+	private static final class PlayerHitFlinchState {
+		long startMs = Long.MIN_VALUE;
+		long armorSuppressUntilMs = Long.MIN_VALUE;
+		com.sector0.client.protocol.Sector0Messages.BodyZone zone = com.sector0.client.protocol.Sector0Messages.BodyZone.THORAX;
+		float localDirRight;
+		float localDirFwd;
+	}
+
+	private static final ConcurrentHashMap<Integer, PlayerHitFlinchState> PLAYER_HIT_FLINCH = new ConcurrentHashMap<>();
+	private static final float PLAYER_HIT_FLINCH_DURATION_S = 0.38f;
+
+	/**
+	 * Suppresses body hit-flinch animation for a player struck on armor (vest/helmet) so armored hits
+	 * play sound/spark effects ONLY with zero body flinch.
+	 */
+	public static void recordPlayerArmorImpact(int entityId, long nowMs) {
+		PlayerHitFlinchState st = PLAYER_HIT_FLINCH.computeIfAbsent(entityId, k -> new PlayerHitFlinchState());
+		st.armorSuppressUntilMs = nowMs + 140L;
+		if (st.startMs != Long.MIN_VALUE && (nowMs - st.startMs) < 70L) {
+			st.startMs = Long.MIN_VALUE;
+		}
+	}
+
+	/**
+	 * Starts a smooth anatomical hit-flinch animation when an unarmored bare body zone is struck.
+	 */
+	public static void recordPlayerUnarmoredFleshHit(
+		int entityId,
+		com.sector0.client.protocol.Sector0Messages.BodyZone zone,
+		float localDirRight,
+		float localDirFwd,
+		long nowMs
+	) {
+		PlayerHitFlinchState st = PLAYER_HIT_FLINCH.computeIfAbsent(entityId, k -> new PlayerHitFlinchState());
+		if (nowMs < st.armorSuppressUntilMs) {
+			return;
+		}
+		float rx = Float.isFinite(localDirRight) ? localDirRight : 0.0f;
+		float fz = Float.isFinite(localDirFwd) ? localDirFwd : -1.0f;
+		float len = (float) Math.hypot(rx, fz);
+		if (len > 1e-4f) {
+			rx /= len;
+			fz /= len;
+		} else {
+			rx = 0.0f;
+			fz = -1.0f;
+		}
+		st.zone = zone != null ? zone : com.sector0.client.protocol.Sector0Messages.BodyZone.THORAX;
+		st.localDirRight = rx;
+		st.localDirFwd = fz;
+		st.startMs = nowMs;
+	}
+
+	public static void clearPlayerHitFlinchForTests() {
+		PLAYER_HIT_FLINCH.clear();
+	}
+
+	public static Pose11 applyPlayerHitFlinch(int entityId, Pose11 pose11, long nowMs, boolean firstPerson) {
+		if (pose11 == null) {
+			return null;
+		}
+		PlayerHitFlinchState st = PLAYER_HIT_FLINCH.get(entityId);
+		if (st == null || st.startMs == Long.MIN_VALUE) {
+			return pose11;
+		}
+		float ageS = (nowMs - st.startMs) * 0.001f;
+		float env = com.sector0.client.vfx.RagdollNpcManager.computeHitFlinchEnvelope(ageS, PLAYER_HIT_FLINCH_DURATION_S);
+		if (env <= 1e-4f) {
+			if (ageS >= PLAYER_HIT_FLINCH_DURATION_S) {
+				st.startMs = Long.MIN_VALUE;
+			}
+			return pose11;
+		}
+		float scale = firstPerson ? 0.42f : 1.0f;
+		float e = env * scale;
+		float dirR = st.localDirRight;
+		float dirF = st.localDirFwd;
+
+		float pelDy = 0.0f;
+		float torRx = 0.0f, torRy = 0.0f, torRz = 0.0f;
+		float headRx = 0.0f, headRy = 0.0f, headRz = 0.0f;
+		float rArmRx = 0.0f, rArmRz = 0.0f;
+		float lArmRx = 0.0f, lArmRz = 0.0f;
+		float rLegRx = 0.0f, lLegRx = 0.0f;
+
+		switch (st.zone) {
+			case HEAD -> {
+				headRx += -dirF * 28.0f * e;
+				headRz += dirR * 22.0f * e;
+				torRx += -dirF * 9.0f * e;
+				rArmRx -= 10.0f * e;
+				lArmRx -= 10.0f * e;
+			}
+			case RIGHT_ARM -> {
+				torRy += 18.0f * e;
+				torRz += -9.0f * e;
+				rArmRx -= 26.0f * e;
+				rArmRz += 24.0f * e;
+				headRy -= 12.0f * e;
+			}
+			case LEFT_ARM -> {
+				torRy -= 18.0f * e;
+				torRz += 9.0f * e;
+				lArmRx -= 26.0f * e;
+				lArmRz -= 24.0f * e;
+				headRy += 12.0f * e;
+			}
+			case RIGHT_LEG -> {
+				pelDy = -0.07f * e;
+				torRx += 14.0f * e;
+				rLegRx += 22.0f * e;
+				rArmRz += 14.0f * e;
+				lArmRz -= 12.0f * e;
+			}
+			case LEFT_LEG -> {
+				pelDy = -0.07f * e;
+				torRx += 14.0f * e;
+				lLegRx += 22.0f * e;
+				rArmRz += 12.0f * e;
+				lArmRz -= 14.0f * e;
+			}
+			default -> { // THORAX / STOMACH
+				pelDy = -0.03f * e;
+				torRx += -dirF * 19.0f * e;
+				torRy += dirR * 15.0f * e;
+				torRz += dirR * 11.0f * e;
+				headRx += dirF * 11.0f * e;
+				rArmRx -= 16.0f * e;
+				lArmRx -= 16.0f * e;
+				rArmRz += 14.0f * e;
+				lArmRz -= 14.0f * e;
+			}
+		}
+
+		BonePose p = pose11.pelvis();
+		BonePose t = pose11.torso();
+		BonePose h = pose11.head();
+		BonePose ru = pose11.rightArmUpper();
+		BonePose lu = pose11.leftArmUpper();
+		BonePose rlu = pose11.rightLegUpper();
+		BonePose llu = pose11.leftLegUpper();
+		return new Pose11(
+			new BonePose(p.posX(), p.posY() + pelDy, p.posZ(), p.rotXDeg(), p.rotYDeg(), p.rotZDeg()),
+			new BonePose(t.posX(), t.posY(), t.posZ(), t.rotXDeg() + torRx, t.rotYDeg() + torRy, t.rotZDeg() + torRz),
+			new BonePose(h.posX(), h.posY(), h.posZ(), h.rotXDeg() + headRx, h.rotYDeg() + headRy, h.rotZDeg() + headRz),
+			new BonePose(ru.posX(), ru.posY(), ru.posZ(), ru.rotXDeg() + rArmRx, ru.rotYDeg(), ru.rotZDeg() + rArmRz),
+			pose11.rightArmLower(),
+			new BonePose(lu.posX(), lu.posY(), lu.posZ(), lu.rotXDeg() + lArmRx, lu.rotYDeg(), lu.rotZDeg() + lArmRz),
+			pose11.leftArmLower(),
+			new BonePose(rlu.posX(), rlu.posY(), rlu.posZ(), rlu.rotXDeg() + rLegRx, rlu.rotYDeg(), rlu.rotZDeg()),
+			pose11.rightLegLower(),
+			new BonePose(llu.posX(), llu.posY(), llu.posZ(), llu.rotXDeg() + lLegRx, llu.rotYDeg(), llu.rotZDeg()),
+			pose11.leftLegLower(),
+			pose11.proneBarrelRoll()
+		);
+	}
+
 	private static final Pose11Crossfader POSE_CROSSFADER = new Pose11Crossfader();
 	private static float smoothFpRearM = ArticulatedPlayerPose.DEFAULT_FP_REAR_OFFSET_M;
 	private static float smoothFpDropYM = 0.0f;
@@ -1081,6 +1238,7 @@ public final class ArticulatedPlayerRenderer {
 			}
 		}
 		if (!isGuiPreview) {
+			pose11 = applyPlayerHitFlinch(state.id, pose11, System.currentTimeMillis(), false);
 			int gearActKey = gearSync != null ? gearSync.activeActionKind() : 0;
 			boolean bpOpenKey = gearSync != null
 				&& (gearSync.gearFlags() & Sector0Messages.GEAR_FLAG_BACKPACK_OPEN) != 0
@@ -1850,6 +2008,7 @@ public final class ArticulatedPlayerRenderer {
 		}
 		boolean parkour1P = input.actionKind() >= Sector0Messages.BODY_ACTION_MANTLE_1B
 			&& input.actionKind() <= Sector0Messages.BODY_ACTION_CLIMB_2B;
+		pose11 = applyPlayerHitFlinch(player.getId(), pose11, nowMs, true);
 		pose11 = ArticulatedPlayerPose.sanitizePoseForFirstPerson(pose11, input.crouching(), parkour1P);
 		long nowFpNs = System.nanoTime();
 		int gearActKey1P = gearSync != null ? gearSync.activeActionKind() : 0;

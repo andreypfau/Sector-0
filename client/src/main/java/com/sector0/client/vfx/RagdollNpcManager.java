@@ -457,6 +457,14 @@ public final class RagdollNpcManager {
 		private int crushedZonesProcessedMask;
 		private int tornZonesProcessedMask;
 		private int deathVariant;
+		private float flinchAgeS = 99.0f;
+		private float flinchDurationS = 0.38f;
+		private float flinchStrength01;
+		private SoldierLimb flinchLimb = SoldierLimb.TORSO;
+		private float flinchLocalDirX;
+		private float flinchLocalDirZ;
+		private long flinchStartMs;
+		private long armorHitSuppressUntilMs;
 
 		TrackedNpc(RagdollNpcEntry initial) {
 			this.npcId = initial.npcId();
@@ -488,6 +496,12 @@ public final class RagdollNpcManager {
 				&& (latestEntry.destroyedZonesMask() & MASK_TORSO_CAVITY) != 0;
 		}
 		public int deathVariant() { return deathVariant; }
+		public boolean isFlinching() {
+			return flinchAgeS < flinchDurationS && flinchStrength01 > 0.01f;
+		}
+		public float flinchEnvelope01() {
+			return computeHitFlinchEnvelope(flinchAgeS, flinchDurationS) * flinchStrength01;
+		}
 		public boolean isHeadDestroyed() {
 			return (latestEntry.destroyedZonesMask() & BIT_HEAD) != 0;
 		}
@@ -547,6 +561,59 @@ public final class RagdollNpcManager {
 		);
 	}
 
+	/**
+	 * Smooth fast-attack / exponential-decay hit-flinch envelope ({@code [0, 1]}): peaks quickly at ~60 ms
+	 * and relaxes organically to exact 0 at {@code durationS} with zero 1-frame snap.
+	 */
+	public static float computeHitFlinchEnvelope(float ageS, float durationS) {
+		if (!Float.isFinite(ageS) || !Float.isFinite(durationS) || durationS <= 1e-4f || ageS < 0.0f || ageS >= durationS) {
+			return 0.0f;
+		}
+		float attackS = Math.min(0.060f, durationS * 0.25f);
+		if (ageS < attackS) {
+			float u = ageS / Math.max(1e-4f, attackS);
+			return u * u * (3.0f - 2.0f * u);
+		}
+		float rem = Math.clamp((ageS - attackS) / Math.max(1e-4f, durationS - attackS), 0.0f, 1.0f);
+		float tail = 1.0f - rem;
+		return tail * tail * (float) Math.exp(-2.4 * rem);
+	}
+
+	/**
+	 * Marks the nearest living NPC to an authoritative armor impact ({@code ArmorImpactEvent}) so vest/helmet
+	 * hits produce sound/sparks ONLY and never trigger a bare-body flinch animation.
+	 */
+	public void recordArmorImpactNear(double hitX, double hitY, double hitZ, long nowMs) {
+		if (!Double.isFinite(hitX) || !Double.isFinite(hitY) || !Double.isFinite(hitZ)) {
+			return;
+		}
+		TrackedNpc best = null;
+		double bestDistSq = 0.85 * 0.85;
+		for (TrackedNpc npc : npcs.values()) {
+			if (!npc.isLiving() || npc.isObliterated()) {
+				continue;
+			}
+			double dy = hitY - npc.smoothY;
+			if (dy < -0.30 || dy > 2.20) {
+				continue;
+			}
+			double dx = hitX - npc.smoothX;
+			double dz = hitZ - npc.smoothZ;
+			double dSq = dx * dx + dz * dz;
+			if (dSq < bestDistSq) {
+				bestDistSq = dSq;
+				best = npc;
+			}
+		}
+		if (best != null) {
+			best.armorHitSuppressUntilMs = nowMs + 140L;
+			if (nowMs - best.flinchStartMs < 70L) {
+				best.flinchAgeS = 99.0f;
+				best.flinchStrength01 = 0.0f;
+			}
+		}
+	}
+
 	public boolean recordFleshBulletImpact(
 		double hitX,
 		double hitY,
@@ -556,6 +623,20 @@ public final class RagdollNpcManager {
 		float nz,
 		double[] exitPos,
 		NpcArmorPredicate armorCheck
+	) {
+		return recordFleshBulletImpact(hitX, hitY, hitZ, nx, ny, nz, exitPos, armorCheck, System.currentTimeMillis());
+	}
+
+	public boolean recordFleshBulletImpact(
+		double hitX,
+		double hitY,
+		double hitZ,
+		float nx,
+		float ny,
+		float nz,
+		double[] exitPos,
+		NpcArmorPredicate armorCheck,
+		long nowMs
 	) {
 		if (!Double.isFinite(hitX) || !Double.isFinite(hitY) || !Double.isFinite(hitZ)) {
 			return false;
@@ -631,6 +712,34 @@ public final class RagdollNpcManager {
 		}
 
 		stampLimbBloodMark(bestNpc, bestLimb, bestLocal, bestLocalNormal, false, predicate);
+
+		// Trigger anatomical hit-flinch animation ONLY on living NPCs struck on unarmored bare flesh
+		// (vest/helmet impacts are suppressed by armorCheck and recordArmorImpactNear).
+		if (bestNpc.isLiving()
+			&& !predicate.isArmored(bestNpc.npcId, bestLimb, bestLocal.y, bestLocal.z)
+			&& nowMs >= bestNpc.armorHitSuppressUntilMs) {
+			float inX = -safeNx;
+			float inZ = -safeNz;
+			float sinY = (float) Math.sin(bestNpc.smoothYaw);
+			float cosY = (float) Math.cos(bestNpc.smoothYaw);
+			float localX = inX * cosY - inZ * sinY;
+			float localZ = inX * sinY + inZ * cosY;
+			float lLen = (float) Math.hypot(localX, localZ);
+			if (lLen > 1e-4f) {
+				localX /= lLen;
+				localZ /= lLen;
+			} else {
+				localX = 0.0f;
+				localZ = -1.0f;
+			}
+			bestNpc.flinchAgeS = 0.0f;
+			bestNpc.flinchDurationS = 0.38f;
+			bestNpc.flinchStrength01 = 1.0f;
+			bestNpc.flinchLimb = bestLimb;
+			bestNpc.flinchLocalDirX = localX;
+			bestNpc.flinchLocalDirZ = localZ;
+			bestNpc.flinchStartMs = nowMs;
+		}
 
 		if (exitPos != null && exitPos.length >= 3
 			&& Double.isFinite(exitPos[0]) && Double.isFinite(exitPos[1]) && Double.isFinite(exitPos[2])) {
@@ -913,8 +1022,10 @@ public final class RagdollNpcManager {
 		}
 
 		// Handle posture transitions cleanly before solving current frame.
-		if (posture == NpcPosture.KNOCKED_DOWN || posture == NpcPosture.DEAD_INTACT) {
-			if (!npc.pbdInitialized || (postureChanged && prevPosture != NpcPosture.KNOCKED_DOWN)) {
+		boolean usePbdTorn = posture == NpcPosture.DEAD_TORN_OPEN && shouldUsePbdForTornOpen(entry);
+		if (posture == NpcPosture.KNOCKED_DOWN || posture == NpcPosture.DEAD_INTACT || usePbdTorn) {
+			if (!npc.pbdInitialized
+				|| (postureChanged && prevPosture != NpcPosture.KNOCKED_DOWN && prevPosture != NpcPosture.DEAD_INTACT)) {
 				initPbdFromCurrentPose(npc, entry, groundY, world);
 			}
 		} else {
@@ -956,12 +1067,18 @@ public final class RagdollNpcManager {
 		boolean underTank = isUnderAnyVehicle(npc.smoothX, npc.smoothZ, vehicles);
 
 		switch (posture) {
-			case STANDING -> solveStandingPose(npc, groundY);
+			case STANDING -> solveStandingPose(npc, groundY, dt);
 			case LEANING -> solveLeaningPose(npc, entry, groundY, dt);
 			case KNOCKED_DOWN, DEAD_INTACT -> solvePbdRagdoll(npc, entry, groundY, underTank, dt, world);
 			case GETTING_UP -> solveGettingUpPose(npc, entry, groundY);
 			case DEAD_CRUSHED -> solveCrushedPose(npc, entry, groundY, dt);
-			case DEAD_TORN_OPEN -> solveTornOpenPose(npc, entry, groundY, dt, world, vfxPool);
+			case DEAD_TORN_OPEN -> {
+				if (usePbdTorn) {
+					solvePbdRagdoll(npc, entry, groundY, underTank, dt, world);
+				} else {
+					solveTornOpenPose(npc, entry, groundY, dt, world, vfxPool);
+				}
+			}
 		}
 
 		// Spawn a growing crimson pool directly under a settled knocked-back blown-open or shot-down corpse.
@@ -997,24 +1114,101 @@ public final class RagdollNpcManager {
 		}
 	}
 
-	private void solveStandingPose(TrackedNpc npc, double groundY) {
+	private static boolean shouldUsePbdForTornOpen(RagdollNpcEntry entry) {
+		int mask = entry.destroyedZonesMask();
+		if ((mask & BIT_OBLITERATED) != 0) {
+			return false;
+		}
+		boolean hasCavity = (mask & MASK_TORSO_CAVITY) != 0;
+		float[] imp = entry.impulse();
+		float ix = finiteOrZero(imp[0]);
+		float iy = finiteOrZero(imp[1]);
+		float iz = finiteOrZero(imp[2]);
+		float impLen = (float) Math.sqrt(ix * ix + iy * iy + iz * iz);
+		return !(hasCavity && impLen > 6.0f);
+	}
+
+	private void solveStandingPose(TrackedNpc npc, double groundY, float dt) {
 		npc.smoothLeanProgress = 0.0f;
+		if (npc.flinchAgeS < npc.flinchDurationS) {
+			npc.flinchAgeS += dt;
+		}
+		float flinchEnv = computeHitFlinchEnvelope(npc.flinchAgeS, npc.flinchDurationS) * npc.flinchStrength01;
 		float yaw = npc.smoothYaw;
 		float breath = (float) Math.sin(npc.ageS * 2.3f + npc.npcId * 1.1f) * 0.014f;
 		Quaternionf baseRot = new Quaternionf().rotationY(yaw);
 
+		float torPitch = 0.0f, torYaw = 0.0f, torRoll = 0.0f;
+		float headPitch = 0.0f, headYaw = (float) Math.sin(npc.ageS * 0.9f + npc.npcId) * 0.06f, headRoll = 0.0f;
+		float lArmPitch = 0.04f, lArmRoll = -0.07f;
+		float rArmPitch = -0.04f, rArmRoll = 0.07f;
+		float lLegPitch = 0.0f, rLegPitch = 0.0f;
+		float dropY = 0.0f;
+		if (flinchEnv > 1e-4f) {
+			float dx = npc.flinchLocalDirX;
+			float dz = npc.flinchLocalDirZ;
+			switch (npc.flinchLimb) {
+				case HEAD -> {
+					headPitch += dz * 0.52f * flinchEnv;
+					headRoll -= dx * 0.44f * flinchEnv;
+					torPitch += dz * 0.16f * flinchEnv;
+					lArmPitch -= 0.22f * flinchEnv;
+					rArmPitch -= 0.22f * flinchEnv;
+				}
+				case LEFT_ARM -> {
+					torYaw += 0.36f * flinchEnv;
+					torRoll -= 0.16f * flinchEnv;
+					lArmPitch -= 0.62f * flinchEnv;
+					lArmRoll -= 0.48f * flinchEnv;
+					headYaw -= 0.24f * flinchEnv;
+				}
+				case RIGHT_ARM -> {
+					torYaw -= 0.36f * flinchEnv;
+					torRoll += 0.16f * flinchEnv;
+					rArmPitch -= 0.62f * flinchEnv;
+					rArmRoll += 0.48f * flinchEnv;
+					headYaw += 0.24f * flinchEnv;
+				}
+				case LEFT_LEG -> {
+					dropY = -0.085f * flinchEnv;
+					torPitch += 0.26f * flinchEnv;
+					lLegPitch += 0.44f * flinchEnv;
+					lArmRoll -= 0.28f * flinchEnv;
+					rArmRoll += 0.24f * flinchEnv;
+				}
+				case RIGHT_LEG -> {
+					dropY = -0.085f * flinchEnv;
+					torPitch += 0.26f * flinchEnv;
+					rLegPitch += 0.44f * flinchEnv;
+					lArmRoll -= 0.24f * flinchEnv;
+					rArmRoll += 0.28f * flinchEnv;
+				}
+				default -> { // TORSO
+					dropY = -0.035f * flinchEnv;
+					torPitch += dz * 0.36f * flinchEnv;
+					torRoll -= dx * 0.22f * flinchEnv;
+					torYaw += dx * 0.28f * flinchEnv;
+					headPitch -= dz * 0.20f * flinchEnv;
+					lArmPitch -= 0.34f * flinchEnv;
+					rArmPitch -= 0.34f * flinchEnv;
+					lArmRoll -= 0.28f * flinchEnv;
+					rArmRoll += 0.28f * flinchEnv;
+				}
+			}
+		}
+
 		setLimbLocal(npc, SoldierLimb.TORSO, npc.smoothX, groundY, npc.smoothZ, baseRot,
-			0.0f, TORSO_CENTER_Y + breath, 0.0f, 0.0f, 0.0f, 0.0f);
+			0.0f, TORSO_CENTER_Y + breath + dropY, 0.0f, torPitch, torYaw, torRoll);
 		setLimbLocal(npc, SoldierLimb.HEAD, npc.smoothX, groundY, npc.smoothZ, baseRot,
-			0.0f, HEAD_CENTER_Y + breath * 1.15f, 0.0f, 0.0f, (float) Math.sin(npc.ageS * 0.9f + npc.npcId) * 0.06f, 0.0f);
+			0.0f, HEAD_CENTER_Y + breath * 1.15f + dropY, 0.0f, headPitch, headYaw, headRoll);
 		setLimbLocal(npc, SoldierLimb.LEFT_ARM, npc.smoothX, groundY, npc.smoothZ, baseRot,
-			SHOULDER_HALF_X, SHOULDER_Y - ARM_LEN * 0.5f + breath, 0.0f, 0.04f, 0.0f, -0.07f);
+			SHOULDER_HALF_X, SHOULDER_Y - ARM_LEN * 0.5f + breath + dropY, 0.0f, lArmPitch, torYaw * 0.6f, lArmRoll);
 		setLimbLocal(npc, SoldierLimb.RIGHT_ARM, npc.smoothX, groundY, npc.smoothZ, baseRot,
-			-SHOULDER_HALF_X, SHOULDER_Y - ARM_LEN * 0.5f + breath, 0.0f, -0.04f, 0.0f, 0.07f);
+			-SHOULDER_HALF_X, SHOULDER_Y - ARM_LEN * 0.5f + breath + dropY, 0.0f, rArmPitch, torYaw * 0.6f, rArmRoll);
 		setLimbLocal(npc, SoldierLimb.LEFT_LEG, npc.smoothX, groundY, npc.smoothZ, baseRot,
-			HIP_HALF_X, LEG_LEN * 0.5f, 0.0f, 0.0f, 0.0f, 0.0f);
+			HIP_HALF_X, LEG_LEN * 0.5f + dropY * 0.35f, 0.0f, lLegPitch, 0.0f, 0.0f);
 		setLimbLocal(npc, SoldierLimb.RIGHT_LEG, npc.smoothX, groundY, npc.smoothZ, baseRot,
-			-HIP_HALF_X, LEG_LEN * 0.5f, 0.0f, 0.0f, 0.0f, 0.0f);
+			-HIP_HALF_X, LEG_LEN * 0.5f + dropY * 0.35f, 0.0f, rLegPitch, 0.0f, 0.0f);
 	}
 
 	private void solveLeaningPose(TrackedNpc npc, RagdollNpcEntry entry, double groundY, float dt) {

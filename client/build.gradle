@@ -18,7 +18,12 @@ loom {
 	runs {
 		client {
 			// Pin dev client username to an entry in repo ops.json so /s0 and /time commands work out of the box.
-			programArgs "--username", "Player375"
+			programArgs "--username", (project.findProperty("s0User") ?: "Player375").toString()
+		}
+		client2 {
+			client()
+			runDir "run2"
+			programArgs "--username", (project.findProperty("s0User2") ?: "Player536").toString()
 		}
 	}
 }

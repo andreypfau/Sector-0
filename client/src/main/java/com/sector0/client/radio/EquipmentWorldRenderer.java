@@ -5355,6 +5355,9 @@ public final class EquipmentWorldRenderer {
 		boolean stampedAny = false;
 		if (!predicate.isArmored(entityId, zone, surfaceSide)) {
 			addPlayerBloodStain(entityId, new PlayerBodyBloodStain(zone, surfaceSide, surfaceU, surfaceV, false, false));
+			com.sector0.client.render.ArticulatedPlayerRenderer.recordPlayerUnarmoredFleshHit(
+				entityId, zone, dirX, dirFwd, System.currentTimeMillis()
+			);
 			stampedAny = true;
 		}
 		if (exitPos != null && exitPos.length >= 3
@@ -5393,7 +5396,7 @@ public final class EquipmentWorldRenderer {
 		AvatarRenderState state,
 		ClientWorldState worldState
 	) {
-		submitBodyBloodStainsFiltered(model, poseStack, collector, packedLight, state.id, worldState, false, false);
+		submitBodyBloodStainsFiltered(model, poseStack, collector, packedLight, state.id, worldState, false, false, false);
 	}
 
 	private static void submitBodyBloodStainsFiltered(
@@ -5404,7 +5407,8 @@ public final class EquipmentWorldRenderer {
 		int entityId,
 		ClientWorldState worldState,
 		boolean skipHead,
-		boolean skipArms
+		boolean skipArms,
+		boolean firstPerson
 	) {
 		List<PlayerBodyBloodStain> stains = new ArrayList<>();
 		int localId = worldState != null ? worldState.localPlayerEntityId() : resolveLocalPlayerId();
@@ -5465,7 +5469,7 @@ public final class EquipmentWorldRenderer {
 			if (skipArms && (z == BodyZone.LEFT_ARM || z == BodyZone.RIGHT_ARM)) {
 				continue;
 			}
-			submitSingleThirdPersonBloodStain(model, poseStack, collector, whiteTex, packedLight, stain);
+			submitSingleThirdPersonBloodStain(model, poseStack, collector, whiteTex, packedLight, stain, firstPerson);
 		}
 	}
 
@@ -5475,7 +5479,8 @@ public final class EquipmentWorldRenderer {
 		SubmitNodeCollector collector,
 		Identifier whiteTex,
 		int packedLight,
-		PlayerBodyBloodStain stain
+		PlayerBodyBloodStain stain,
+		boolean firstPerson
 	) {
 		BodyZone zone = stain.zone();
 		float cx;
@@ -5484,24 +5489,27 @@ public final class EquipmentWorldRenderer {
 		float hy;
 		float hz;
 		float eps;
+		float torsoHz = firstPerson
+			? com.sector0.client.render.ArticulatedPlayerPose.FP_TORSO_HALF_DEPTH_M
+			: 0.125f;
 		switch (zone) {
 			case HEAD -> {
-				cx = 0.0f; cy = -0.25f; hx = 0.25f; hy = 0.25f; hz = 0.25f; eps = 0.036f;
+				cx = 0.0f; cy = -0.25f; hx = 0.25f; hy = 0.25f; hz = 0.25f; eps = 0.014f;
 			}
 			case THORAX -> {
-				cx = 0.0f; cy = 0.20f; hx = 0.25f; hy = 0.20f; hz = 0.125f; eps = 0.022f;
+				cx = 0.0f; cy = 0.20f; hx = 0.25f; hy = 0.20f; hz = torsoHz; eps = 0.005f;
 			}
 			case STOMACH -> {
-				cx = 0.0f; cy = 0.56f; hx = 0.25f; hy = 0.16f; hz = 0.125f; eps = 0.022f;
+				cx = 0.0f; cy = 0.56f; hx = 0.25f; hy = 0.16f; hz = torsoHz; eps = 0.005f;
 			}
 			case LEFT_ARM -> {
-				cx = 0.0625f; cy = 0.25f; hx = 0.125f; hy = 0.375f; hz = 0.125f; eps = 0.022f;
+				cx = 0.0625f; cy = 0.25f; hx = 0.125f; hy = 0.375f; hz = 0.125f; eps = 0.005f;
 			}
 			case RIGHT_ARM -> {
-				cx = -0.0625f; cy = 0.25f; hx = 0.125f; hy = 0.375f; hz = 0.125f; eps = 0.022f;
+				cx = -0.0625f; cy = 0.25f; hx = 0.125f; hy = 0.375f; hz = 0.125f; eps = 0.005f;
 			}
 			case LEFT_LEG, RIGHT_LEG -> {
-				cx = 0.0f; cy = 0.375f; hx = 0.125f; hy = 0.375f; hz = 0.125f; eps = 0.022f;
+				cx = 0.0f; cy = 0.375f; hx = 0.125f; hy = 0.375f; hz = 0.125f; eps = 0.005f;
 			}
 			default -> {
 				return;
@@ -5514,6 +5522,11 @@ public final class EquipmentWorldRenderer {
 		float localY = cy + (0.5f - v) * (hy * 1.45f);
 		float soakW = Math.min((stain.heavy() || stain.isExit()) ? 0.16f : 0.125f, hx * 1.60f);
 		float soakH = Math.min((stain.heavy() || stain.isExit()) ? 0.17f : 0.135f, hy * 1.50f);
+		if (firstPerson && zone == BodyZone.THORAX) {
+			// Keep chest wounds below the sliced top rim of the 1P torso so stains never float in air above the cut.
+			float fpCutTopY = (0.75f - com.sector0.client.render.ArticulatedPlayerPose.FP_TORSO_HEIGHT_M) + soakH * 0.48f + 0.01f;
+			localY = Math.max(localY, fpCutTopY);
+		}
 		int side = stain.surfaceSide() & 3;
 		boolean isLeftLimb = zone == BodyZone.LEFT_ARM || zone == BodyZone.LEFT_LEG;
 
@@ -5553,26 +5566,26 @@ public final class EquipmentWorldRenderer {
 					// PlayerModel -X is player's right whereas damage.rs/surfaceU uses +X = right.
 					float sx = fCx + (side == 0 ? -fU : fU) * (fHx * 1.35f);
 					float zBase = zSign * (fHz + fEps);
-					emitFlatStainZ(vc, mat, normMat, sx + jx * 0.4f, fLocalY + jy * 0.3f, zBase, zSign, fSoakW * 0.46f, fSoakH * 0.40f, 0.004f, 0xFF5A090D, packedLight, p, n);
-					emitFlatStainZ(vc, mat, normMat, sx - jx * 1.1f, Math.min(fMaxY, fLocalY + fSoakH * 0.16f + jy), zBase + zSign * 0.001f, zSign, fSoakW * 0.32f, fSoakH * 0.30f, 0.004f, 0xFF6B0A0F, packedLight, p, n);
-					emitFlatStainZ(vc, mat, normMat, sx + jx * 0.2f, fLocalY, zBase + zSign * 0.003f, zSign, fSoakW * 0.26f, fSoakH * 0.24f, 0.004f, 0xFF8E0F15, packedLight, p, n);
-					emitFlatStainZ(vc, mat, normMat, sx, fLocalY, zBase + zSign * 0.005f, zSign, Math.min(0.015f, fSoakW * 0.12f), Math.min(0.015f, fSoakH * 0.12f), 0.004f, 0xFF280305, packedLight, p, n);
+					emitFlatStainZ(vc, mat, normMat, sx + jx * 0.4f, fLocalY + jy * 0.3f, zBase, zSign, fSoakW * 0.46f, fSoakH * 0.40f, 0.0022f, 0xFF5A090D, packedLight, p, n);
+					emitFlatStainZ(vc, mat, normMat, sx - jx * 1.1f, Math.min(fMaxY, fLocalY + fSoakH * 0.16f + jy), zBase + zSign * 0.0005f, zSign, fSoakW * 0.32f, fSoakH * 0.30f, 0.0022f, 0xFF6B0A0F, packedLight, p, n);
+					emitFlatStainZ(vc, mat, normMat, sx + jx * 0.2f, fLocalY, zBase + zSign * 0.0012f, zSign, fSoakW * 0.26f, fSoakH * 0.24f, 0.0022f, 0xFF8E0F15, packedLight, p, n);
+					emitFlatStainZ(vc, mat, normMat, sx, fLocalY, zBase + zSign * 0.0018f, zSign, Math.min(0.015f, fSoakW * 0.12f), Math.min(0.015f, fSoakH * 0.12f), 0.0022f, 0xFF280305, packedLight, p, n);
 					float drip1Y = Math.min(fMaxY, fLocalY + fSoakH * 0.52f);
 					float drip2Y = Math.min(fMaxY, fLocalY + fSoakH * 0.84f);
-					emitFlatStainZ(vc, mat, normMat, sx + jx * 0.6f, drip1Y, zBase - zSign * 0.001f, zSign, Math.min(0.014f, fSoakW * 0.13f), Math.min(0.042f, fSoakH * 0.30f), 0.003f, 0xFF6B0A0F, packedLight, p, n);
-					emitFlatStainZ(vc, mat, normMat, sx + jx * 0.8f, drip2Y, zBase - zSign * 0.0015f, zSign, Math.min(0.008f, fSoakW * 0.08f), Math.min(0.028f, fSoakH * 0.20f), 0.003f, 0xFF52080B, packedLight, p, n);
+					emitFlatStainZ(vc, mat, normMat, sx + jx * 0.6f, drip1Y, zBase - zSign * 0.0005f, zSign, Math.min(0.014f, fSoakW * 0.13f), Math.min(0.042f, fSoakH * 0.30f), 0.0018f, 0xFF6B0A0F, packedLight, p, n);
+					emitFlatStainZ(vc, mat, normMat, sx + jx * 0.8f, drip2Y, zBase - zSign * 0.0008f, zSign, Math.min(0.008f, fSoakW * 0.08f), Math.min(0.028f, fSoakH * 0.20f), 0.0018f, 0xFF52080B, packedLight, p, n);
 				} else {
 					boolean plusX = (side == 2) == isLeftLimb;
 					float xSign = plusX ? 1.0f : -1.0f;
 					float sz = fU * (fHz * 1.35f);
 					float xBase = fCx + xSign * (fHx + fEps);
 					float wZ = Math.min(fSoakW, fHz * 1.55f);
-					emitFlatStainX(vc, mat, normMat, xBase, fLocalY + jy * 0.3f, sz + jx * 0.4f, xSign, wZ * 0.46f, fSoakH * 0.40f, 0.004f, 0xFF5A090D, packedLight, p, n);
-					emitFlatStainX(vc, mat, normMat, xBase + xSign * 0.001f, Math.min(fMaxY, fLocalY + fSoakH * 0.16f + jy), sz - jx * 1.1f, xSign, wZ * 0.32f, fSoakH * 0.30f, 0.004f, 0xFF6B0A0F, packedLight, p, n);
-					emitFlatStainX(vc, mat, normMat, xBase + xSign * 0.003f, fLocalY, sz + jx * 0.2f, xSign, wZ * 0.26f, fSoakH * 0.24f, 0.004f, 0xFF8E0F15, packedLight, p, n);
-					emitFlatStainX(vc, mat, normMat, xBase + xSign * 0.005f, fLocalY, sz, xSign, Math.min(0.015f, wZ * 0.12f), Math.min(0.015f, fSoakH * 0.12f), 0.004f, 0xFF280305, packedLight, p, n);
+					emitFlatStainX(vc, mat, normMat, xBase, fLocalY + jy * 0.3f, sz + jx * 0.4f, xSign, wZ * 0.46f, fSoakH * 0.40f, 0.0022f, 0xFF5A090D, packedLight, p, n);
+					emitFlatStainX(vc, mat, normMat, xBase + xSign * 0.0005f, Math.min(fMaxY, fLocalY + fSoakH * 0.16f + jy), sz - jx * 1.1f, xSign, wZ * 0.32f, fSoakH * 0.30f, 0.0022f, 0xFF6B0A0F, packedLight, p, n);
+					emitFlatStainX(vc, mat, normMat, xBase + xSign * 0.0012f, fLocalY, sz + jx * 0.2f, xSign, wZ * 0.26f, fSoakH * 0.24f, 0.0022f, 0xFF8E0F15, packedLight, p, n);
+					emitFlatStainX(vc, mat, normMat, xBase + xSign * 0.0018f, fLocalY, sz, xSign, Math.min(0.015f, wZ * 0.12f), Math.min(0.015f, fSoakH * 0.12f), 0.0022f, 0xFF280305, packedLight, p, n);
 					float drip1Y = Math.min(fMaxY, fLocalY + fSoakH * 0.52f);
-					emitFlatStainX(vc, mat, normMat, xBase - xSign * 0.001f, drip1Y, sz + jx * 0.6f, xSign, Math.min(0.014f, wZ * 0.13f), Math.min(0.042f, fSoakH * 0.30f), 0.003f, 0xFF6B0A0F, packedLight, p, n);
+					emitFlatStainX(vc, mat, normMat, xBase - xSign * 0.0005f, drip1Y, sz + jx * 0.6f, xSign, Math.min(0.014f, wZ * 0.13f), Math.min(0.042f, fSoakH * 0.30f), 0.0018f, 0xFF6B0A0F, packedLight, p, n);
 				}
 			}
 		);
@@ -5617,7 +5630,7 @@ public final class EquipmentWorldRenderer {
 		if (model == null) {
 			return;
 		}
-		submitBodyBloodStainsFiltered(model, poseStack, collector, packedLight, entityId, worldState, true, !renderArms);
+		submitBodyBloodStainsFiltered(model, poseStack, collector, packedLight, entityId, worldState, true, !renderArms, true);
 		int[] masks = resolveZoneDressingMasks(entityId);
 		if (masks != null) {
 			MedicalAssetRegistry reg = Sector0ClientMod.medicalAssetRegistry();
@@ -5629,11 +5642,11 @@ public final class EquipmentWorldRenderer {
 				if (mask == 0) {
 					continue;
 				}
-				submitLimbDressingBit(model, poseStack, collector, packedLight, reg, zone, mask, MedicalClientState.DRESS_PLASTER, MedicalAssetRegistry.OVERLAY_PLASTER);
-				submitLimbDressingBit(model, poseStack, collector, packedLight, reg, zone, mask, MedicalClientState.DRESS_BANDAGE, MedicalAssetRegistry.OVERLAY_BANDAGE);
-				submitLimbDressingBit(model, poseStack, collector, packedLight, reg, zone, mask, MedicalClientState.DRESS_TOURNIQUET, MedicalAssetRegistry.OVERLAY_TOURNIQUET);
-				submitLimbDressingBit(model, poseStack, collector, packedLight, reg, zone, mask, MedicalClientState.DRESS_SPLINT, MedicalAssetRegistry.OVERLAY_SPLINT);
-				submitLimbDressingBit(model, poseStack, collector, packedLight, reg, zone, mask, MedicalClientState.DRESS_TAMPONADE, MedicalAssetRegistry.OVERLAY_TAMPONADE);
+				submitLimbDressingBit(model, poseStack, collector, packedLight, reg, zone, mask, MedicalClientState.DRESS_PLASTER, MedicalAssetRegistry.OVERLAY_PLASTER, true);
+				submitLimbDressingBit(model, poseStack, collector, packedLight, reg, zone, mask, MedicalClientState.DRESS_BANDAGE, MedicalAssetRegistry.OVERLAY_BANDAGE, true);
+				submitLimbDressingBit(model, poseStack, collector, packedLight, reg, zone, mask, MedicalClientState.DRESS_TOURNIQUET, MedicalAssetRegistry.OVERLAY_TOURNIQUET, true);
+				submitLimbDressingBit(model, poseStack, collector, packedLight, reg, zone, mask, MedicalClientState.DRESS_SPLINT, MedicalAssetRegistry.OVERLAY_SPLINT, true);
+				submitLimbDressingBit(model, poseStack, collector, packedLight, reg, zone, mask, MedicalClientState.DRESS_TAMPONADE, MedicalAssetRegistry.OVERLAY_TAMPONADE, true);
 			}
 		}
 	}
@@ -5655,11 +5668,11 @@ public final class EquipmentWorldRenderer {
 			if (mask == 0) {
 				continue;
 			}
-			submitLimbDressingBit(model, poseStack, collector, packedLight, reg, zone, mask, MedicalClientState.DRESS_PLASTER, MedicalAssetRegistry.OVERLAY_PLASTER);
-			submitLimbDressingBit(model, poseStack, collector, packedLight, reg, zone, mask, MedicalClientState.DRESS_BANDAGE, MedicalAssetRegistry.OVERLAY_BANDAGE);
-			submitLimbDressingBit(model, poseStack, collector, packedLight, reg, zone, mask, MedicalClientState.DRESS_TOURNIQUET, MedicalAssetRegistry.OVERLAY_TOURNIQUET);
-			submitLimbDressingBit(model, poseStack, collector, packedLight, reg, zone, mask, MedicalClientState.DRESS_SPLINT, MedicalAssetRegistry.OVERLAY_SPLINT);
-			submitLimbDressingBit(model, poseStack, collector, packedLight, reg, zone, mask, MedicalClientState.DRESS_TAMPONADE, MedicalAssetRegistry.OVERLAY_TAMPONADE);
+			submitLimbDressingBit(model, poseStack, collector, packedLight, reg, zone, mask, MedicalClientState.DRESS_PLASTER, MedicalAssetRegistry.OVERLAY_PLASTER, false);
+			submitLimbDressingBit(model, poseStack, collector, packedLight, reg, zone, mask, MedicalClientState.DRESS_BANDAGE, MedicalAssetRegistry.OVERLAY_BANDAGE, false);
+			submitLimbDressingBit(model, poseStack, collector, packedLight, reg, zone, mask, MedicalClientState.DRESS_TOURNIQUET, MedicalAssetRegistry.OVERLAY_TOURNIQUET, false);
+			submitLimbDressingBit(model, poseStack, collector, packedLight, reg, zone, mask, MedicalClientState.DRESS_SPLINT, MedicalAssetRegistry.OVERLAY_SPLINT, false);
+			submitLimbDressingBit(model, poseStack, collector, packedLight, reg, zone, mask, MedicalClientState.DRESS_TAMPONADE, MedicalAssetRegistry.OVERLAY_TAMPONADE, false);
 		}
 	}
 
@@ -5672,7 +5685,8 @@ public final class EquipmentWorldRenderer {
 		BodyZone zone,
 		int mask,
 		int bit,
-		String overlayId
+		String overlayId,
+		boolean firstPerson
 	) {
 		if ((mask & bit) == 0) {
 			return;
@@ -5693,11 +5707,17 @@ public final class EquipmentWorldRenderer {
 			}
 			case THORAX -> {
 				model.body.translateAndRotate(poseStack);
-				poseStack.translate(0.0f, 0.22f, 0.0f);
+				poseStack.translate(0.0f, firstPerson ? 0.34f : 0.22f, 0.0f);
+				if (firstPerson) {
+					poseStack.scale(1.0f, 1.0f, com.sector0.client.render.ArticulatedPlayerPose.FP_TORSO_HALF_DEPTH_M / 0.125f);
+				}
 			}
 			case STOMACH -> {
 				model.body.translateAndRotate(poseStack);
 				poseStack.translate(0.0f, 0.54f, 0.0f);
+				if (firstPerson) {
+					poseStack.scale(1.0f, 1.0f, com.sector0.client.render.ArticulatedPlayerPose.FP_TORSO_HALF_DEPTH_M / 0.125f);
+				}
 			}
 			case LEFT_ARM -> {
 				model.leftArm.translateAndRotate(poseStack);

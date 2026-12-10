@@ -1,0 +1,172 @@
+package com.sector0.client.weapon;
+
+import com.sector0.client.protocol.Sector0Messages.BodyZone;
+import com.sector0.client.protocol.Sector0Messages.NpcPosture;
+import com.sector0.client.protocol.Sector0Messages.RagdollNpcBatch;
+import com.sector0.client.protocol.Sector0Messages.RagdollNpcEntry;
+import com.sector0.client.render.ArticulatedPlayerPose;
+import com.sector0.client.render.ArticulatedPlayerPose.Pose11;
+import com.sector0.client.render.ArticulatedPlayerPose.PoseInput;
+import com.sector0.client.render.ArticulatedPlayerRenderer;
+import com.sector0.client.state.ClientWorldState;
+import com.sector0.client.state.DetachedTurretSim.SolidBlockQuery;
+import com.sector0.client.vfx.MuzzleBlastPool;
+import com.sector0.client.vfx.RagdollNpcManager;
+import com.sector0.client.vfx.RagdollNpcManager.SoldierLimb;
+import com.sector0.client.vfx.RagdollNpcManager.TrackedNpc;
+import com.sector0.client.model.GeoModel;
+import com.sector0.client.model.GeoModel.GeoBone;
+import com.sector0.client.model.GeoModelLoader;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.OptionalDouble;
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class CombatPolishRegressionTest {
+	private static final SolidBlockQuery FLAT_FLOOR_Y0 = new SolidBlockQuery() {
+		@Override
+		public boolean isSolid(int bx, int by, int bz) {
+			return by < 0;
+		}
+
+		@Override
+		public OptionalDouble surfaceHeightBelow(double x, double startY, double z, double maxDrop) {
+			return OptionalDouble.of(0.0);
+		}
+	};
+
+	@Test
+	void scopeCullCoversMountAndAk12BrakeWhilePreservingOcularRimAndNearPlaneClearance() {
+		assertTrue(WeaponWorldRenderer.SCOPE_INTERIOR_CULL_MIN_ADS >= 0.85f,
+			"scope interior culling must wait until ocular rim aligns with eye to prevent mid-ADS see-through");
+		assertTrue(WeaponWorldRenderer.isScopeCullableBone("mount"), "1P78/ACOG mount must be cullable in full ADS");
+		assertTrue(WeaponWorldRenderer.isScopeCullableBone("brake_body"), "AK-12 brake body must not block 1P78 lens");
+		assertTrue(WeaponWorldRenderer.isScopeCullableBone("side_baffles"));
+		assertTrue(WeaponWorldRenderer.isScopeCullableBone("crown_teeth"));
+		assertTrue(WeaponWorldRenderer.isScopeCullableBone("irons_front"));
+		assertFalse(WeaponWorldRenderer.isScopeCullableBone("ocular_rim"), "ocular_rim must always remain solid");
+		assertFalse(WeaponWorldRenderer.isScopeCullableBone("fiber_tube_red"));
+
+		float eyeLocalZM = 0.12f;
+		float clamped = WeaponWorldRenderer.clampAdsViewPosZForNearPlane(-0.15f, eyeLocalZM, 1.0f);
+		assertTrue(clamped + eyeLocalZM <= -WeaponWorldRenderer.MIN_ADS_OCULAR_NEAR_CLEARANCE_M + 1e-5f,
+			"ocular rear Z must stay strictly outside 0.05 m near plane, got " + (clamped + eyeLocalZM));
+	}
+
+	@Test
+	void sniperScopeStepCollarsSealGapWithoutBlockingInnerBore() throws Exception {
+		Path root = Path.of("").toAbsolutePath().resolve("../assets/weapons/attachments").normalize();
+		for (String[] spec : new String[][] {
+			{"optic_pm2_8x/optic_pm2_8x.geo.json", "-3.60", "1.75", "0.60"},
+			{"optic_pso1_4x/optic_pso1_4x.geo.json", "-4.60", "1.65", "0.54"}
+		}) {
+			GeoModel geo = GeoModelLoader.parse(java.nio.file.Files.readString(root.resolve(spec[0])));
+			GeoBone body = geo.findBone("scope_body").orElseThrow();
+			assertTrue(body.quads().size() >= 15 * 6,
+				spec[0] + " scope_body should include the 4 transition collar slabs sealing front bell to middle tube");
+		}
+	}
+
+	@Test
+	void pistolScaleIsReducedAndArmsExtendInPistolStance() {
+		assertTrue(WeaponWorldRenderer.weapon1pScale(WeaponAssetRegistry.ID_GLOCK17) <= 1.20f);
+		assertTrue(WeaponWorldRenderer.weapon3pScale(WeaponAssetRegistry.ID_GLOCK17) <= 1.45f);
+		PoseInput hipIn = new PoseInput(
+			0f, 0f, 0f, 0f, 0f,
+			true, false, false, false, false, false, false, false, false, false, false, false, false,
+			0, 0, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, true
+		);
+		Pose11 hip = ArticulatedPlayerPose.solve(hipIn);
+		assertTrue(hip.rightArmLower().rotXDeg() <= 24.0f && hip.leftArmLower().rotXDeg() <= 24.0f,
+			"3P pistol hip stance should hold arms visibly extended");
+		PoseInput adsIn = new PoseInput(
+			0f, 0f, 0f, 0f, 0f,
+			true, false, false, true, false, false, false, false, false, false, false, false, false,
+			0, 0, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, true
+		);
+		Pose11 ads = ArticulatedPlayerPose.solve(adsIn);
+		assertTrue(ads.rightArmLower().rotXDeg() <= 12.0f && ads.leftArmLower().rotXDeg() <= 12.0f,
+			"3P pistol ADS stance should hold arms nearly straight");
+	}
+
+	@Test
+	void unarmoredHitsTriggerSmoothFlinchWhileArmorHitsDoNot() {
+		ClientWorldState world = new ClientWorldState();
+		MuzzleBlastPool vfx = new MuzzleBlastPool();
+		RagdollNpcManager mgr = new RagdollNpcManager();
+		world.apply(new RagdollNpcBatch(List.of(
+			new RagdollNpcEntry(101, new double[] {0.0, 0.0, 0.0}, new float[3], 0.0f, NpcPosture.STANDING, 0f, 0f, 0, new float[3], 0)
+		)), 1000L);
+		mgr.tick(0.05f, world, FLAT_FLOOR_Y0, vfx);
+		TrackedNpc npc = mgr.npc(101).orElseThrow();
+		assertFalse(npc.isFlinching());
+
+		// Armored hit suppresses flinch completely
+		mgr.recordArmorImpactNear(0.0, 1.15, 0.0, 2000L);
+		mgr.recordFleshBulletImpact(0.0, 1.15, 0.12, 0f, 0f, 1f, null, (id, limb, ly, lz) -> false, 2020L);
+		assertFalse(npc.isFlinching(), "NPC hit within armor suppression window must not flinch");
+
+		// Unarmored hit triggers smooth flinch that relaxes cleanly back to zero
+		mgr.recordFleshBulletImpact(0.0, 1.15, 0.12, 0f, 0f, 1f, null, (id, limb, ly, lz) -> false, 2300L);
+		assertTrue(npc.isFlinching(), "unarmored NPC flesh hit must trigger flinch");
+		mgr.tick(0.05f, world, FLAT_FLOOR_Y0, vfx);
+		assertTrue(npc.flinchEnvelope01() > 0.5f, "flinch envelope should peak quickly around ~50-60 ms");
+		for (int i = 0; i < 10; i++) {
+			mgr.tick(0.05f, world, FLAT_FLOOR_Y0, vfx);
+		}
+		assertFalse(npc.isFlinching(), "flinch must finish cleanly within 0.5 s");
+
+		// Player flinch: bare flesh deflects Pose11, armor impact cancels/blocks it
+		ArticulatedPlayerRenderer.clearPlayerHitFlinchForTests();
+		Pose11 rest = ArticulatedPlayerPose.solve(null);
+		ArticulatedPlayerRenderer.recordPlayerUnarmoredFleshHit(77, BodyZone.THORAX, 0.4f, -0.9f, 5000L);
+		Pose11 flinched = ArticulatedPlayerRenderer.applyPlayerHitFlinch(77, rest, 5060L, false);
+		assertTrue(Math.abs(flinched.torso().rotXDeg() - rest.torso().rotXDeg()) > 8.0f,
+			"unarmored player flesh hit must visibly deflect torso pose");
+
+		ArticulatedPlayerRenderer.recordPlayerArmorImpact(77, 5050L);
+		Pose11 suppressed = ArticulatedPlayerRenderer.applyPlayerHitFlinch(77, rest, 5065L, false);
+		assertEquals(rest.torso().rotXDeg(), suppressed.torso().rotXDeg(), 1e-4f,
+			"armored vest/helmet impact must suppress body flinch completely");
+	}
+
+	@Test
+	void headshotKillCollapsesSmoothlyFromStandingHeightWithoutFloorTeleport() {
+		ClientWorldState world = new ClientWorldState();
+		MuzzleBlastPool vfx = new MuzzleBlastPool();
+		RagdollNpcManager mgr = new RagdollNpcManager();
+
+		// 1) Stand NPC upright first
+		world.apply(new RagdollNpcBatch(List.of(
+			new RagdollNpcEntry(202, new double[] {0.0, 0.0, 0.0}, new float[3], 0.0f, NpcPosture.STANDING, 0f, 0f, 0, new float[3], 0)
+		)), 1000L);
+		mgr.tick(0.05f, world, FLAT_FLOOR_Y0, vfx);
+		TrackedNpc npc = mgr.npc(202).orElseThrow();
+		double standTorsoY = npc.limb(SoldierLimb.TORSO).y();
+		assertTrue(standTorsoY > 0.95, "standing torso should start around ~1.07 m, got " + standTorsoY);
+
+		// 2) Headshot -> DEAD_TORN_OPEN with BIT_HEAD (horizontal bullet impulse)
+		world.apply(new RagdollNpcBatch(List.of(
+			new RagdollNpcEntry(
+				202, new double[] {0.0, 0.0, 0.0}, new float[3], 0.0f,
+				NpcPosture.DEAD_TORN_OPEN, 0.0f, 1.0f, RagdollNpcManager.BIT_HEAD,
+				new float[] {0.0f, 0.2f, -3.2f}, 1
+			)
+		)), 1050L);
+		mgr.tick(0.05f, world, FLAT_FLOOR_Y0, vfx);
+		double frame1TorsoY = npc.limb(SoldierLimb.TORSO).y();
+		assertFalse(npc.limb(SoldierLimb.HEAD).visible(), "headshot must hide head");
+		assertTrue(frame1TorsoY > 0.75,
+			"headless body must collapse smoothly from standing height rather than teleporting to floor (got " + frame1TorsoY + ")");
+
+		// 3) Advance 1.4 s under gravity -> body smoothly crumples down to the floor
+		for (int i = 0; i < 28; i++) {
+			mgr.tick(0.05f, world, FLAT_FLOOR_Y0, vfx);
+		}
+		double settledTorsoY = npc.limb(SoldierLimb.TORSO).y();
+		assertTrue(settledTorsoY < 0.45,
+			"headless body must finish collapsing onto the floor under gravity (got " + settledTorsoY + ")");
+	}
+}

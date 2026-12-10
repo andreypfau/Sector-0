@@ -341,8 +341,9 @@ public final class WeaponOpticReticleRenderer {
 		final float radiusM = Math.clamp(lensRadiusM, 0.005f, 0.08f);
 		final Matrix4f lensLocal = new Matrix4f(opticRootMeterMat).mul(lensRearGeo);
 
-		float fade01 = Math.clamp((adsProgress01 - MAGNIFIED_OCULAR_3D_ADS_THRESHOLD) / 0.35f, 0.0f, 1.0f);
-		int retAlpha = Math.clamp(Math.round((0.18f + 0.82f * fade01) * 255.0f), 0, 255);
+		// Fade 3D reticle in only once the ocular rim approaches eye alignment (prevents floating reticle mid-ADS).
+		float fade01 = Math.clamp((adsProgress01 - 0.55f) / 0.35f, 0.0f, 1.0f);
+		int retAlpha = Math.clamp(Math.round(fade01 * 255.0f), 0, 255);
 		final int reticleArgb = nvgActive
 			? ((Math.round(retAlpha * 0.78f) << 24) | 0x90FFA0)
 			: ((retAlpha << 24) | 0xFFFFFF);

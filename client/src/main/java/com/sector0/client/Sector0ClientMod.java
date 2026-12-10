@@ -1233,10 +1233,16 @@ public final class Sector0ClientMod implements ClientModInitializer {
 
 		// Drain 0x3E ArmorImpactEvent: material-specific sparks/dust, 1P/3P audio & first-person armor/helmet feedback
 		for (ArmorImpactEvent ev : WORLD_STATE.drainPendingArmorImpacts()) {
+			long armorNowMs = System.currentTimeMillis();
 			MUZZLE_BLAST_POOL.onArmorImpact(ev);
 			AUDIO_ENGINE.playArmorImpact(client, ev);
+			com.sector0.client.render.ArticulatedPlayerRenderer.recordPlayerArmorImpact(ev.targetEntityId(), armorNowMs);
+			double[] apos = ev.pos();
+			if (apos != null && apos.length >= 3) {
+				RAGDOLL_NPC_MANAGER.recordArmorImpactNear(apos[0], apos[1], apos[2], armorNowMs);
+			}
 			if (ev.targetEntityId() == localId && client.player != null) {
-				applyLocalArmorImpactFeedback(client, ev, System.currentTimeMillis());
+				applyLocalArmorImpactFeedback(client, ev, armorNowMs);
 			}
 		}
 	}

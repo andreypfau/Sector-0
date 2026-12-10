@@ -942,18 +942,18 @@ public final class ArticulatedPlayerPose {
 			boolean pistolStance = in.holdingPistol();
 			if (in.adsActive() && !in.sprinting() && !in.tacSprinting()) {
 				if (pistolStance) {
-					// Squared two-handed Isosceles handgun stance: level head (0 cant), symmetric forward reach!
+					// Squared two-handed Isosceles handgun stance: level head (0 cant), extended forward reach!
 					torRX += 3.0f;
-					torRY += 6.0f;
-					headRY += -5.0f;
-					rArmUX = -82.0f + headPitch * 0.85f - kick * 9.5f;
-					rArmUY = -12.0f;
+					torRY += 4.0f;
+					headRY += -3.5f;
+					rArmUX = -88.0f + headPitch * 0.85f - kick * 9.5f;
+					rArmUY = -10.0f;
 					rArmUZ = -2.0f;
-					rElbow = 16.0f + kick * 8.0f;
-					lArmUX = -82.0f + headPitch * 0.85f - kick * 9.0f;
-					lArmUY = 14.0f;
+					rElbow = 8.0f + kick * 8.0f;
+					lArmUX = -88.0f + headPitch * 0.85f - kick * 9.0f;
+					lArmUY = 12.0f;
 					lArmUZ = 2.0f;
-					lElbow = 16.0f + kick * 8.0f;
+					lElbow = 8.0f + kick * 8.0f;
 				} else {
 					// Authentic ~28 deg bladed rifleman ADS stance: pulls right shoulder back for flush buttstock pocket
 					// and brings left shoulder forward so left hand reaches handguard cleanly without stretching/floating!
@@ -984,17 +984,17 @@ public final class ArticulatedPlayerPose {
 				lArmUZ = -2.0f;
 				lElbow = 52.0f;
 			} else if (pistolStance) {
-				// Squared combat-ready two-handed handgun ready stance (no rifleman torso twist!)
-				torRY += 6.0f;
-				headRY += -5.0f;
-				rArmUX = -54.0f + headPitch * 0.65f - kick * 10.0f;
-				rArmUY = -14.0f;
+				// Squared combat-ready two-handed extended handgun stance (outstretched arms, no rifleman twist)
+				torRY += 4.0f;
+				headRY += -3.5f;
+				rArmUX = -72.0f + headPitch * 0.65f - kick * 10.0f;
+				rArmUY = -12.0f;
 				rArmUZ = -2.0f;
-				rElbow = 42.0f + kick * 10.0f;
-				lArmUX = -54.0f + headPitch * 0.65f - kick * 9.0f;
-				lArmUY = 16.0f;
+				rElbow = 20.0f + kick * 10.0f;
+				lArmUX = -72.0f + headPitch * 0.65f - kick * 9.0f;
+				lArmUY = 14.0f;
 				lArmUZ = 2.0f;
-				lElbow = 42.0f + kick * 10.0f;
+				lElbow = 20.0f + kick * 10.0f;
 			} else {
 				// Bladed combat-ready hipfire stance (+22 deg torso): seats buttstock cleanly on front of right shoulder
 				// while advancing left shoulder forward so left hand ALWAYS grips the handguard solidly!
