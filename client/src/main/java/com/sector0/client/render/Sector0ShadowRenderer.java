@@ -71,6 +71,11 @@ public final class Sector0ShadowRenderer {
 	private static final int MAX_SPOT_BLOCK_FACES = 1200;
 	private static final float MAX_SPOT_SCAN_RANGE_M = 22.0f;
 
+	public static final int ATLAS_COLOR_USAGE =
+		GpuTexture.USAGE_RENDER_ATTACHMENT | GpuTexture.USAGE_TEXTURE_BINDING | GpuTexture.USAGE_COPY_DST;
+	public static final int ATLAS_DEPTH_USAGE =
+		GpuTexture.USAGE_RENDER_ATTACHMENT | GpuTexture.USAGE_COPY_DST;
+
 	private static final Sector0ShadowCollector COLLECTOR = new Sector0ShadowCollector();
 
 	private static final RenderPassLayout SHADOW_PASS_LAYOUT = RenderPassLayout.simple(
@@ -97,7 +102,7 @@ public final class Sector0ShadowRenderer {
 		.withVertexBinding(0, SHADOW_VERTEX_FORMAT)
 		.withPrimitiveTopology(PrimitiveTopology.TRIANGLES)
 		.withCull(false)
-		.withColorTargetState(ColorTargetState.DEFAULT)
+		.withColorTargetState(new ColorTargetState(Optional.empty(), ColorTargetState.WRITE_RED))
 		.withDepthStencilState(new DepthStencilState(CompareOp.LESS_THAN_OR_EQUAL, true))
 		.build();
 
@@ -108,6 +113,7 @@ public final class Sector0ShadowRenderer {
 	private static GpuTexture atlasDepthTexture; // owned by Sector0ShadowRenderer
 	private static GpuTextureView atlasDepthView;
 	private static CompiledRenderPipeline compiledPipeline;
+	private static boolean atlasCreateFailed;
 	private static boolean pipelineCompileFailed;
 
 	// Per-frame state latched during COLLECT_SUBMITS
@@ -150,7 +156,7 @@ public final class Sector0ShadowRenderer {
 	 * {@code GameRenderer.preparePostEffects()} compiles/loads {@code PostChain}s. Safe to call every frame.
 	 */
 	public static void ensureRegistered(TextureManager textureManager) {
-		if (textureManager == null) {
+		if (textureManager == null || atlasCreateFailed) {
 			return;
 		}
 		if (registeredManager == textureManager
@@ -165,18 +171,24 @@ public final class Sector0ShadowRenderer {
 			return;
 		}
 		closeDepthOnly();
+		GpuTexture colorTex = null;
+		GpuTextureView colorView = null;
+		GpuSampler sampler = null;
+		GpuTexture depthTex = null;
+		GpuTextureView depthView = null;
+		boolean registeredInManager = false;
 		try {
-			GpuTexture colorTex = device.createTexture(
+			colorTex = device.createTexture(
 				() -> "sector0_shadow_atlas_color",
-				GpuTexture.USAGE_RENDER_ATTACHMENT | GpuTexture.USAGE_TEXTURE_BINDING,
+				ATLAS_COLOR_USAGE,
 				GpuFormat.R32_FLOAT,
 				Sector0ShadowBridge.ATLAS_WIDTH,
 				Sector0ShadowBridge.ATLAS_HEIGHT,
 				1,
 				1
 			);
-			GpuTextureView colorView = device.createTextureView(colorTex);
-			GpuSampler sampler = device.createSampler(
+			colorView = device.createTextureView(colorTex);
+			sampler = device.createSampler(
 				AddressMode.CLAMP_TO_EDGE,
 				AddressMode.CLAMP_TO_EDGE,
 				FilterMode.NEAREST,
@@ -184,23 +196,25 @@ public final class Sector0ShadowRenderer {
 				1,
 				OptionalDouble.empty()
 			);
-			TextureResources resources = new TextureResources(colorTex, colorView, sampler);
-			textureManager.register(ATLAS_TEXTURE_ID, resources);
 
-			GpuTexture depthTex = device.createTexture(
+			depthTex = device.createTexture(
 				() -> "sector0_shadow_atlas_depth",
-				GpuTexture.USAGE_RENDER_ATTACHMENT,
+				ATLAS_DEPTH_USAGE,
 				GpuFormat.D32_FLOAT,
 				Sector0ShadowBridge.ATLAS_WIDTH,
 				Sector0ShadowBridge.ATLAS_HEIGHT,
 				1,
 				1
 			);
-			GpuTextureView depthView = device.createTextureView(depthTex);
+			depthView = device.createTextureView(depthTex);
 
 			CommandEncoder encoder = device.createCommandEncoder();
 			encoder.clearColorAndDepthTextures(colorTex, CLEAR_DEPTH_COLOR, depthTex, 1.0);
 			encoder.submit();
+
+			TextureResources resources = new TextureResources(colorTex, colorView, sampler);
+			textureManager.register(ATLAS_TEXTURE_ID, resources);
+			registeredInManager = true;
 
 			registeredManager = textureManager;
 			atlasColorResources = resources;
@@ -209,12 +223,29 @@ public final class Sector0ShadowRenderer {
 			atlasDepthTexture = depthTex;
 			atlasDepthView = depthView;
 		} catch (Throwable t) {
-			LOGGER.error("Failed to create/register Sector-0 shadow atlas textures", t);
+			atlasCreateFailed = true;
+			LOGGER.error("Failed to create/register Sector-0 shadow atlas textures; disabling shadow pass safely", t);
+			safeClose(depthView);
+			safeClose(depthTex);
+			if (!registeredInManager) {
+				safeClose(colorView);
+				safeClose(sampler);
+				safeClose(colorTex);
+			}
 			closeDepthOnly();
 			registeredManager = null;
 			atlasColorResources = null;
 			atlasColorTexture = null;
 			atlasColorView = null;
+		}
+	}
+
+	private static void safeClose(AutoCloseable c) {
+		if (c != null) {
+			try {
+				c.close();
+			} catch (Throwable ignored) {
+			}
 		}
 	}
 
@@ -659,6 +690,7 @@ public final class Sector0ShadowRenderer {
 			}
 			compiledPipeline = null;
 		}
+		atlasCreateFailed = false;
 		pipelineCompileFailed = false;
 		registeredManager = null;
 		atlasColorResources = null;

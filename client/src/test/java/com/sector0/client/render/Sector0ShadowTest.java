@@ -35,6 +35,18 @@ final class Sector0ShadowTest {
 		assertEquals(256, Sector0ShadowBridge.UBO_SIZE_BYTES, "Sector0ShadowData must be 256 bytes");
 		assertEquals(57, Sector0ShaderBridge.UBO_VEC4_COUNT, "Sector0ShaderData must stay 57 vec4");
 		assertEquals(16, Sector0AtmosphereBridge.UBO_VEC4_COUNT, "Sector0AtmosphereData must stay 16 vec4");
+		// RenderPearl clearColorAndDepthTextures requires USAGE_COPY_DST + USAGE_RENDER_ATTACHMENT on both targets
+		assertTrue(
+			(Sector0ShadowRenderer.ATLAS_COLOR_USAGE & com.mojang.renderpearl.api.textures.GpuTexture.USAGE_COPY_DST) != 0
+				&& (Sector0ShadowRenderer.ATLAS_COLOR_USAGE & com.mojang.renderpearl.api.textures.GpuTexture.USAGE_RENDER_ATTACHMENT) != 0
+				&& (Sector0ShadowRenderer.ATLAS_COLOR_USAGE & com.mojang.renderpearl.api.textures.GpuTexture.USAGE_TEXTURE_BINDING) != 0,
+			"Shadow atlas color texture must declare RENDER_ATTACHMENT | TEXTURE_BINDING | COPY_DST"
+		);
+		assertTrue(
+			(Sector0ShadowRenderer.ATLAS_DEPTH_USAGE & com.mojang.renderpearl.api.textures.GpuTexture.USAGE_COPY_DST) != 0
+				&& (Sector0ShadowRenderer.ATLAS_DEPTH_USAGE & com.mojang.renderpearl.api.textures.GpuTexture.USAGE_RENDER_ATTACHMENT) != 0,
+			"Shadow atlas depth texture must declare RENDER_ATTACHMENT | COPY_DST"
+		);
 	}
 
 	@Test
