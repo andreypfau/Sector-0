@@ -39,11 +39,16 @@ import com.sector0.client.vfx.MuzzleBlastPool.SmallArmsVaporTrail;
 import com.sector0.client.vfx.MuzzleBlastPool.SparkStreak;
 import com.sector0.client.vfx.MuzzleBlastPool.SpriteKind;
 import com.sector0.client.vfx.MuzzleBlastPool.TrackMark;
+import com.sector0.client.vfx.RagdollNpcManager.NpcSkinLimb;
+import com.sector0.client.vfx.RagdollNpcManager.NpcWeaponAttachment;
 import com.sector0.client.vfx.RagdollNpcManager.RenderBox;
+import com.sector0.client.vfx.RagdollNpcManager.SoldierLimb;
 import com.sector0.client.vfx.ShellCasingPool.ShellCasing;
+import com.sector0.client.weapon.FirstPersonArmRenderer;
 import com.sector0.client.weapon.FlashlightGlareSolver;
 import com.sector0.client.weapon.WeaponClientState;
 import com.sector0.client.weapon.WeaponShaderBridge;
+import com.sector0.client.weapon.WeaponWorldRenderer;
 import com.sector0.client.weapon.WeaponSpecLoader.AttachSlotKind;
 import com.sector0.client.weapon.WeaponSpecLoader.TacticalMode;
 import net.minecraft.client.Minecraft;
@@ -388,27 +393,48 @@ public final class Sector0VfxRenderer {
 
 		if (!fallbackCasings.isEmpty() || hasPlayerRagdolls || !dirtClods.isEmpty() || hasRagdollNpcs) {
 			List<RenderBox> npcBoxes = (hasRagdollNpcs || hasPlayerRagdolls)
-				? new ArrayList<>(ragdollNpcManager.activeCount() * 24 + 16)
+				? new ArrayList<>(ragdollNpcManager.activeCount() * 12 + 16)
+				: List.of();
+			List<NpcSkinLimb> npcSkinLimbs = hasRagdollNpcs
+				? new ArrayList<>(ragdollNpcManager.activeCount() * 6 + 6)
 				: List.of();
 			List<RagdollNpcManager.NpcGearAttachment> npcGearAttachments = hasRagdollNpcs
 				? new ArrayList<>(ragdollNpcManager.activeCount() * 2 + 4)
+				: List.of();
+			List<NpcWeaponAttachment> npcWeaponAttachments = hasRagdollNpcs
+				? new ArrayList<>(ragdollNpcManager.activeCount() + 2)
 				: List.of();
 			if (hasRagdollNpcs) {
 				boolean strategicActive = ArtilleryStrategicCamera.shared().isActive();
 				java.util.function.IntPredicate npcVis = strategicActive
 					? npcId -> ArtilleryStrategicCamera.isNpcVisibleInStrategicView(npcId, true, worldState)
 					: null;
-				ragdollNpcManager.collectRenderBoxes(partialTick, npcBoxes, npcVis);
+				ragdollNpcManager.collectNpcSkinLimbs(partialTick, npcSkinLimbs, npcVis);
+				ragdollNpcManager.collectRenderBoxes(partialTick, npcBoxes, npcVis, true);
 				ragdollNpcManager.collectNpcGearAttachments(partialTick, npcGearAttachments, npcVis);
+				ragdollNpcManager.collectNpcWeaponAttachments(partialTick, npcWeaponAttachments, npcVis);
 			}
 			if (hasPlayerRagdolls) {
 				ragdollSolver.collectRenderBoxes(partialTick, npcBoxes);
 			}
-			if (Sector0ShadowRenderer.isCollecting() && !npcBoxes.isEmpty()) {
+			if (Sector0ShadowRenderer.isCollecting() && (!npcBoxes.isEmpty() || !npcSkinLimbs.isEmpty())) {
 				Sector0ShadowCollector shadowCol = Sector0ShadowRenderer.collector();
 				float maxR = Sector0ShadowRenderer.collectRangeM() + 6.0f;
 				double maxRSq = (double) maxR * (double) maxR;
 				Matrix4f ragMat = new Matrix4f();
+				for (NpcSkinLimb sl : npcSkinLimbs) {
+					double rdx = sl.x() - cam.x;
+					double rdy = sl.y() - cam.y;
+					double rdz = sl.z() - cam.z;
+					if (rdx * rdx + rdy * rdy + rdz * rdz > maxRSq) {
+						continue;
+					}
+					ragMat.translationRotate((float) rdx, (float) rdy, (float) rdz, sl.rotation());
+					float hx = sl.sizeX() * 0.5f;
+					float hy = sl.sizeY() * 0.5f;
+					float hz = sl.sizeZ() * 0.5f;
+					shadowCol.emitBox(ragMat, -hx, -hy, -hz, hx, hy, hz, 0);
+				}
 				for (RenderBox b : npcBoxes) {
 					double rdx = b.x() - cam.x;
 					double rdy = b.y() - cam.y;
@@ -422,6 +448,55 @@ public final class Sector0VfxRenderer {
 					float hz = b.sizeZ() * 0.5f;
 					shadowCol.emitBox(ragMat, -hx, -hy, -hz, hx, hy, hz, 0);
 				}
+			}
+			if (!npcSkinLimbs.isEmpty()) {
+				Identifier npcSkinTex = flirActive
+					? atlas.solidWhiteTextureId()
+					: Identifier.fromNamespaceAndPath("sector0", "textures/entity/npc_soldier_military.png");
+				collector.submitCustomGeometry(
+					poseStack,
+					RenderTypes.entityCutoutCull(npcSkinTex),
+					(pose, vc) -> {
+						Matrix4f basePose = pose.pose();
+						Matrix3f baseNormal = pose.normal();
+						Matrix4f worldMat = new Matrix4f();
+						Matrix3f normMat = new Matrix3f();
+						Quaternionf skinRot = new Quaternionf();
+						for (NpcSkinLimb sl : npcSkinLimbs) {
+							int light = flirActive ? LightCoordsUtil.FULL_BRIGHT : sampleLight(level, sl.x(), sl.y(), sl.z());
+							int tint = flirActive
+								? (sl.livingWarm()
+									? 0xFFF2F2F2
+									: flirHotColor(sl.deadAgeS(), 25.0f, 0xFFD6D6D6, 0xFF969696))
+								: 0xFFFFFFFF;
+							// Flip Y by 180 deg so Minecraft skin front (-Z) aligns with NPC forward (+Z).
+							skinRot.set(sl.rotation()).rotateY((float) Math.PI);
+							worldMat.set(basePose)
+								.translate((float) (sl.x() - cam.x), (float) (sl.y() - cam.y), (float) (sl.z() - cam.z))
+								.rotate(skinRot);
+							normMat.set(baseNormal).rotate(skinRot);
+							float hx = sl.sizeX() * 0.5f;
+							float hy = sl.sizeY() * 0.5f;
+							float hz = sl.sizeZ() * 0.5f;
+							int u0, v0, bw, bd, bh;
+							switch (sl.limb()) {
+								case HEAD -> { u0 = 0; v0 = 0; bw = 8; bd = 8; bh = 8; }
+								case TORSO -> { u0 = 16; v0 = 16; bw = 8; bd = 4; bh = 12; }
+								case LEFT_ARM -> { u0 = 32; v0 = 48; bw = 4; bd = 4; bh = 12; }
+								case RIGHT_ARM -> { u0 = 40; v0 = 16; bw = 4; bd = 4; bh = 12; }
+								case LEFT_LEG -> { u0 = 16; v0 = 48; bw = 4; bd = 4; bh = 12; }
+								case RIGHT_LEG -> { u0 = 0; v0 = 16; bw = 4; bd = 4; bh = 12; }
+								default -> { u0 = 16; v0 = 16; bw = 8; bd = 4; bh = 12; }
+							}
+							FirstPersonArmRenderer.emitFullSkinBox(
+								vc, worldMat, normMat,
+								-hx, hx, -hy, hy, -hz, hz,
+								u0, v0, bw, bd, bh,
+								64.0f, 64.0f, tint, light
+							);
+						}
+					}
+				);
 			}
 			collector.submitCustomGeometry(
 				poseStack,
@@ -486,6 +561,11 @@ public final class Sector0VfxRenderer {
 			if (!npcGearAttachments.isEmpty()) {
 				com.sector0.client.gear.GearWorldRenderer.submitNpcGearAttachments(
 					poseStack, collector, cam, level, flirActive, npcGearAttachments
+				);
+			}
+			if (!npcWeaponAttachments.isEmpty()) {
+				WeaponWorldRenderer.submitNpcWeaponAttachments(
+					poseStack, collector, cam, level, flirActive, npcWeaponAttachments
 				);
 			}
 		}

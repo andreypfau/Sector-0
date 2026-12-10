@@ -985,11 +985,20 @@ public final class DecalTextureAtlas {
 	}
 
 	/**
-	 * Generates an organic multi-lobe blood pool and splatter sprite ({@code size x size} ARGB).
+	 * Generates a crisp Minecraft-style pixelated blood pool and splatter sprite ({@code size x size} ARGB)
+	 * quantized onto a coarse {@code 16x16} pixel grid with stepped crimson shades and blocky satellite droplets.
 	 */
-	static int[] generateBloodSplatPixels(int size) {
+	public static int[] generateBloodSplatPixels(int size) {
 		int[] out = new int[size * size];
-		float inv = 1.0f / size;
+		final int grid = 16;
+		int[] cellArgb = new int[grid * grid];
+		// Discrete 4-tone dark/arterial crimson palette (zero blurry alpha feathering).
+		final int colClot = 0xF0440407;
+		final int colDeep = 0xEC62060B;
+		final int colMid = 0xE6800C13;
+		final int colEdge = 0xD89B141C;
+		final int colDrop = 0xD4760A10;
+
 		float[][] lobes = {
 			{ 0.00f,  0.00f, 0.56f, 1.00f},
 			{-0.26f, -0.18f, 0.42f, 0.88f},
@@ -998,31 +1007,24 @@ public final class DecalTextureAtlas {
 			{ 0.24f,  0.24f, 0.36f, 0.82f},
 			{ 0.05f, -0.38f, 0.30f, 0.76f},
 			{-0.42f,  0.08f, 0.28f, 0.72f},
-			{ 0.44f,  0.06f, 0.26f, 0.70f},
-			{ 0.66f, -0.30f, 0.12f, 0.68f},
-			{-0.64f, -0.34f, 0.11f, 0.65f},
-			{ 0.58f,  0.46f, 0.10f, 0.64f},
-			{-0.56f,  0.50f, 0.13f, 0.66f},
-			{ 0.12f, -0.70f, 0.11f, 0.64f},
-			{-0.14f,  0.70f, 0.10f, 0.62f}
+			{ 0.44f,  0.06f, 0.26f, 0.70f}
 		};
-		for (int y = 0; y < size; y++) {
-			float ny = ((y + 0.5f) * inv) * 2.0f - 1.0f;
-			for (int x = 0; x < size; x++) {
-				float nx = ((x + 0.5f) * inv) * 2.0f - 1.0f;
+		for (int gy = 0; gy < grid; gy++) {
+			float ny = ((gy + 0.5f) / grid) * 2.0f - 1.0f;
+			for (int gx = 0; gx < grid; gx++) {
+				float nx = ((gx + 0.5f) / grid) * 2.0f - 1.0f;
 				float r = (float) Math.sqrt(nx * nx + ny * ny);
-				if (r >= 0.98f) {
+				if (r >= 0.92f) {
 					continue;
 				}
-				float wx = (valueNoise(nx * 3.4f + 5.1f, ny * 3.4f + 2.7f, 613) - 0.5f) * 0.22f;
-				float wy = (valueNoise(nx * 3.4f + 13.4f, ny * 3.4f + 8.3f, 709) - 0.5f) * 0.22f;
+				float wx = (valueNoise(nx * 3.2f + 5.1f, ny * 3.2f + 2.7f, 613) - 0.5f) * 0.20f;
+				float wy = (valueNoise(nx * 3.2f + 13.4f, ny * 3.2f + 8.3f, 709) - 0.5f) * 0.20f;
 				float sx = nx + wx;
 				float sy = ny + wy;
 
 				float lobeMax = 0.0f;
 				float lobeSum = 0.0f;
-				for (int i = 0; i < lobes.length; i++) {
-					float[] l = lobes[i];
+				for (float[] l : lobes) {
 					float dx = sx - l[0];
 					float dy = sy - l[1];
 					float d = (float) Math.sqrt(dx * dx + dy * dy) / l[2];
@@ -1030,28 +1032,43 @@ public final class DecalTextureAtlas {
 						float u = 1.0f - d * d;
 						float w = u * u * l[3];
 						lobeMax = Math.max(lobeMax, w);
-						if (i < 8) {
-							lobeSum += w * 0.34f;
-						}
+						lobeSum += w * 0.34f;
 					}
 				}
-				float shape = Math.min(1.0f, lobeMax * 0.86f + lobeSum * 0.42f);
-				float n1 = valueNoise(sx * 4.2f + 1.7f, sy * 4.2f + 6.9f, 821);
-				float n2 = valueNoise(sx * 9.5f + 9.3f, sy * 9.5f + 4.1f, 947);
-				float fbm = n1 * 0.65f + n2 * 0.35f;
-
-				float borderGuard = 1.0f - smoothstep(0.74f, 0.97f, r);
-				float density = shape * 1.12f + (fbm - 0.50f) * 0.32f;
-				float alphaF = smoothstep(0.14f, 0.58f, density) * borderGuard * 0.94f;
-				int a = Math.clamp(Math.round(alphaF * 255.0f), 0, 255);
-				if (a <= 3) {
+				float shape = Math.min(1.0f, lobeMax * 0.88f + lobeSum * 0.40f);
+				float n = valueNoise(gx * 0.85f + 1.7f, gy * 0.85f + 6.9f, 821);
+				float density = shape * 1.15f + (n - 0.50f) * 0.26f;
+				if (density < 0.28f) {
 					continue;
 				}
-				float edgeFactor = Math.clamp(1.0f - smoothstep(0.10f, 0.82f, shape) + (fbm - 0.5f) * 0.28f, 0.0f, 1.0f);
-				int rCol = Math.clamp(Math.round(0x56 + (0x9C - 0x56) * edgeFactor), 0x42, 0xAC);
-				int gCol = Math.clamp(Math.round(0x05 + (0x0E - 0x05) * edgeFactor), 0x03, 0x16);
-				int bCol = Math.clamp(Math.round(0x08 + (0x14 - 0x08) * edgeFactor), 0x05, 0x1E);
-				out[y * size + x] = (a << 24) | (rCol << 16) | (gCol << 8) | bCol;
+				int pxCol;
+				if (density >= 0.82f) {
+					pxCol = colClot;
+				} else if (density >= 0.60f) {
+					pxCol = colDeep;
+				} else if (density >= 0.42f) {
+					pxCol = colMid;
+				} else {
+					pxCol = colEdge;
+				}
+				cellArgb[gy * grid + gx] = pxCol;
+			}
+		}
+		// Crisp single-cell pixel splatter droplets scattered outside main pool (strictly inside border).
+		int[][] drops = {
+			{2, 4}, {13, 3}, {14, 10}, {3, 12}, {11, 13}, {7, 1}, {9, 14}, {1, 8}
+		};
+		for (int[] d : drops) {
+			if (cellArgb[d[1] * grid + d[0]] == 0) {
+				cellArgb[d[1] * grid + d[0]] = colDrop;
+			}
+		}
+
+		for (int y = 0; y < size; y++) {
+			int gy = Math.min(grid - 1, (y * grid) / size);
+			for (int x = 0; x < size; x++) {
+				int gx = Math.min(grid - 1, (x * grid) / size);
+				out[y * size + x] = cellArgb[gy * grid + gx];
 			}
 		}
 		return out;

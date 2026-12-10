@@ -196,4 +196,89 @@ class CombatPolishRegressionTest {
 		assertFalse(ArticulatedPlayerRenderer.shouldSuppressFirstPersonBodyDuringRoll(false, 1_250_000_000L, 1_000_000_000L),
 			"1P body must return cleanly after unwind cooldown elapses");
 	}
+
+	@Test
+	void surfaceBloodSplatPixelsAreQuantizedIntoCrispPixelBlocks() {
+		int size = 64;
+		int[] pixels = com.sector0.client.vfx.DecalTextureAtlas.generateBloodSplatPixels(size);
+		assertEquals(size * size, pixels.length);
+		int opaqueCount = 0;
+		for (int py = 0; py < size; py += 4) {
+			for (int px = 0; px < size; px += 4) {
+				int ref = pixels[py * size + px];
+				if ((ref >>> 24) > 0) {
+					opaqueCount++;
+				}
+				for (int dy = 0; dy < 4; dy++) {
+					for (int dx = 0; dx < 4; dx++) {
+						assertEquals(ref, pixels[(py + dy) * size + (px + dx)],
+							"blood splat must use crisp 4x4 quantized Minecraft pixels without blurry per-texel gradients");
+					}
+				}
+			}
+		}
+		assertTrue(opaqueCount >= 40 && opaqueCount <= 220,
+			"pixelated blood splat should cover a realistic splatter footprint, got " + opaqueCount + " cells");
+	}
+
+	@Test
+	void backslashCleanRecordingHudToggleFlipsCleanly() {
+		com.sector0.client.hud.Sector0HudRenderer.setRecordingHudHidden(false);
+		assertFalse(com.sector0.client.hud.Sector0HudRenderer.isRecordingHudHidden());
+		assertTrue(com.sector0.client.hud.Sector0HudRenderer.toggleRecordingHudHidden());
+		assertTrue(com.sector0.client.hud.Sector0HudRenderer.isRecordingHudHidden());
+		assertFalse(com.sector0.client.hud.Sector0HudRenderer.toggleRecordingHudHidden());
+		assertFalse(com.sector0.client.hud.Sector0HudRenderer.isRecordingHudHidden());
+	}
+
+	@Test
+	void armedMilitaryNpcCollectsSkinLimbsHeldWeaponAndCrouchAimPose() {
+		RagdollNpcManager mgr = new RagdollNpcManager();
+		ClientWorldState world = new ClientWorldState();
+		MuzzleBlastPool vfx = new MuzzleBlastPool();
+
+		// Standing armed baseline
+		world.apply(new RagdollNpcBatch(List.of(
+			new RagdollNpcEntry(
+				77, new double[] {0.0, 0.0, 0.0}, new float[] {0f, 0f, 0f},
+				0.0f, NpcPosture.STANDING, 0.0f, 0.0f, 0, new float[] {0f, 0f, 0f}, 0,
+				com.sector0.client.protocol.Sector0Messages.NPC_HELMET_VISUAL_6B47,
+				com.sector0.client.protocol.Sector0Messages.NPC_VEST_VISUAL_6B45,
+				com.sector0.client.protocol.Sector0Messages.NPC_WEAPON_VISUAL_AK12,
+				0
+			)
+		)), 1000L);
+		mgr.tick(0.05f, world, FLAT_FLOOR_Y0, vfx);
+		double standHeadY = mgr.npc(77).orElseThrow().limb(SoldierLimb.HEAD).y();
+
+		// Switch to crouching + aiming + firing with AK-12
+		world.apply(new RagdollNpcBatch(List.of(
+			new RagdollNpcEntry(
+				77, new double[] {0.0, 0.0, 0.0}, new float[] {0f, 0f, 0f},
+				0.0f, NpcPosture.STANDING, 0.0f, 0.0f, 0, new float[] {0f, 0f, 0f}, 0,
+				com.sector0.client.protocol.Sector0Messages.NPC_HELMET_VISUAL_6B47,
+				com.sector0.client.protocol.Sector0Messages.NPC_VEST_VISUAL_6B45,
+				com.sector0.client.protocol.Sector0Messages.NPC_WEAPON_VISUAL_AK12,
+				com.sector0.client.protocol.Sector0Messages.NPC_AI_FLAG_CROUCHING
+					| com.sector0.client.protocol.Sector0Messages.NPC_AI_FLAG_AIMING
+					| com.sector0.client.protocol.Sector0Messages.NPC_AI_FLAG_FIRING
+			)
+		)), 1100L);
+		for (int i = 0; i < 12; i++) {
+			mgr.tick(0.05f, world, FLAT_FLOOR_Y0, vfx);
+		}
+		double crouchHeadY = mgr.npc(77).orElseThrow().limb(SoldierLimb.HEAD).y();
+		assertTrue(crouchHeadY < standHeadY - 0.18,
+			"crouching AI flag must visibly lower soldier stance (stand=" + standHeadY + ", crouch=" + crouchHeadY + ")");
+
+		List<RagdollNpcManager.NpcSkinLimb> skinLimbs = new java.util.ArrayList<>();
+		mgr.collectNpcSkinLimbs(1.0f, skinLimbs, null);
+		assertEquals(6, skinLimbs.size(), "intact soldier must emit all 6 military-skinned limbs");
+
+		List<RagdollNpcManager.NpcWeaponAttachment> weapons = new java.util.ArrayList<>();
+		mgr.collectNpcWeaponAttachments(1.0f, weapons, null);
+		assertEquals(1, weapons.size(), "armed living NPC must emit its 3D held firearm attachment");
+		assertEquals(com.sector0.client.protocol.Sector0Messages.NPC_WEAPON_VISUAL_AK12, weapons.get(0).weaponVisualId());
+		assertTrue(weapons.get(0).aiming() && weapons.get(0).firing());
+	}
 }

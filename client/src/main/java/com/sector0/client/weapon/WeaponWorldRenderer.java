@@ -4197,6 +4197,108 @@ public final class WeaponWorldRenderer {
 		return c * c * (3.0f - 2.0f * c);
 	}
 
+	private static String resolveNpcWeaponId(int visualId) {
+		return switch (visualId) {
+			case com.sector0.client.protocol.Sector0Messages.NPC_WEAPON_VISUAL_AK12 -> WeaponAssetRegistry.ID_AK12_2023;
+			case com.sector0.client.protocol.Sector0Messages.NPC_WEAPON_VISUAL_M4A1 -> WeaponAssetRegistry.ID_M4A1_BLOCK2;
+			case com.sector0.client.protocol.Sector0Messages.NPC_WEAPON_VISUAL_AWM -> WeaponAssetRegistry.ID_AWM_338;
+			case com.sector0.client.protocol.Sector0Messages.NPC_WEAPON_VISUAL_SVDS -> WeaponAssetRegistry.ID_SVDS;
+			case com.sector0.client.protocol.Sector0Messages.NPC_WEAPON_VISUAL_GLOCK17 -> WeaponAssetRegistry.ID_GLOCK17;
+			case com.sector0.client.protocol.Sector0Messages.NPC_WEAPON_VISUAL_DEAGLE -> WeaponAssetRegistry.ID_DEAGLE_50;
+			default -> null;
+		};
+	}
+
+	/**
+	 * Renders real 3D Blockbench firearms (with default magazine & muzzle attachments) in the hands
+	 * of armed living military NPCs, including directional shadow casting.
+	 */
+	public static void submitNpcWeaponAttachments(
+		PoseStack poseStack,
+		SubmitNodeCollector collector,
+		Vec3 cam,
+		ClientLevel level,
+		boolean flirActive,
+		List<com.sector0.client.vfx.RagdollNpcManager.NpcWeaponAttachment> attachments
+	) {
+		if (poseStack == null || collector == null || cam == null || attachments == null || attachments.isEmpty()) {
+			return;
+		}
+		WeaponAssetRegistry reg = Sector0ClientMod.weaponAssetRegistry();
+		WeaponCatalog catalog = reg.catalog();
+		boolean collectShadows = com.sector0.client.render.Sector0ShadowRenderer.isCollecting();
+		com.sector0.client.render.Sector0ShadowCollector shadowCol = collectShadows
+			? com.sector0.client.render.Sector0ShadowRenderer.collector()
+			: null;
+		float maxShadowR = collectShadows ? (com.sector0.client.render.Sector0ShadowRenderer.collectRangeM() + 6.0f) : 0.0f;
+		double maxShadowRSq = (double) maxShadowR * (double) maxShadowR;
+		Matrix4f shadowMat = collectShadows ? new Matrix4f() : null;
+		Matrix4f rotMat = new Matrix4f();
+
+		for (var att : attachments) {
+			String weaponId = resolveNpcWeaponId(att.weaponVisualId());
+			if (weaponId == null) {
+				continue;
+			}
+			WeaponModelAssets rifleAssets = reg.tryGetWeapon(weaponId).orElse(null);
+			if (rifleAssets == null) {
+				continue;
+			}
+			int light = flirActive
+				? LightCoordsUtil.FULL_BRIGHT
+				: (level != null ? Sector0WorldRenderer.sampleWorldLight(level, att.x(), att.y(), att.z()) : LightCoordsUtil.FULL_BRIGHT);
+			int tint = flirActive ? 0xFFB8B8B8 : 0xFFFFFFFF;
+			Map<String, Matrix4f> rawBaseBones = resolveRawGeoBones(rifleAssets.geo(), Map.of());
+			float invU = weapon3pScale(weaponId) / rifleAssets.unitsPerMeter();
+			Matrix4f mirrorScale = new Matrix4f().scaling(-invU, invU, invU);
+			Vector3f gripLocalM = resolveAnchorLocalMeters(rifleAssets.geo(), rawBaseBones, mirrorScale, "hand_right_ik", 0.0f, -0.04f, 0.01f);
+			Vector3f rotatedGrip = new Vector3f(gripLocalM);
+			att.rotation().transform(rotatedGrip);
+
+			double ox = att.x() - cam.x - rotatedGrip.x;
+			double oy = att.y() - cam.y - rotatedGrip.y;
+			double oz = att.z() - cam.z - rotatedGrip.z;
+
+			if (collectShadows && shadowCol != null && (ox * ox + oy * oy + oz * oz) <= maxShadowRSq) {
+				boolean pistol = WeaponAssetRegistry.ID_GLOCK17.equals(weaponId)
+					|| WeaponAssetRegistry.ID_DEAGLE_50.equals(weaponId);
+				shadowMat.translationRotate((float) ox, (float) oy, (float) oz, att.rotation());
+				if (pistol) {
+					shadowCol.emitBox(shadowMat, -0.025f, -0.05f, -0.22f, 0.025f, 0.06f, 0.06f, 0);
+				} else {
+					shadowCol.emitBox(shadowMat, -0.035f, -0.06f, -0.68f, 0.035f, 0.09f, 0.24f, 0);
+				}
+			}
+
+			poseStack.pushPose();
+			poseStack.translate(ox, oy, oz);
+			poseStack.mulPose(rotMat.rotation(att.rotation()));
+			submitGeoModelWithHeat(poseStack, collector, rifleAssets, rawBaseBones, mirrorScale, light, tint, 0, 0.0f, flirActive, false, null);
+
+			WeaponSpecLoader.WeaponDef wdef = catalog != null ? catalog.weapon(weaponId).orElse(null) : null;
+			if (wdef != null && wdef.defaultAttachments() != null) {
+				for (AttachSlotKind slot : AttachSlotKind.ALL) {
+					if (slot == AttachSlotKind.OPTIC) {
+						continue;
+					}
+					String attId = wdef.defaultAttachments().get(slot);
+					if (attId == null || attId.isEmpty()) {
+						continue;
+					}
+					WeaponModelAssets attAssets = reg.tryGetAttachment(attId).orElse(null);
+					Matrix4f slotFrameGeo = resolveAnchorFrameGeo(rifleAssets.geo(), rawBaseBones, slot.anchorBoneName());
+					if (attAssets == null || slotFrameGeo == null) {
+						continue;
+					}
+					Map<String, Matrix4f> rawAttBones = resolveRawGeoBones(attAssets.geo(), Map.of());
+					Matrix4f attRootMeterMat = new Matrix4f(mirrorScale).mul(slotFrameGeo);
+					submitGeoModelWithHeat(poseStack, collector, attAssets, rawAttBones, attRootMeterMat, light, tint, 0, 0.0f, flirActive, false);
+				}
+			}
+			poseStack.popPose();
+		}
+	}
+
 	private static int resolveLocalPlayerLight(Minecraft mc) {
 		if (mc != null && mc.level != null && mc.player != null) {
 			ClientLevel level = mc.level;

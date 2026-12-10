@@ -1703,6 +1703,20 @@ public final class Sector0Messages {
 	public static final int NPC_VEST_VISUAL_JPC = 2;
 	public static final int MAX_NPC_VEST_VISUAL = NPC_VEST_VISUAL_JPC;
 
+	public static final int NPC_WEAPON_VISUAL_NONE = 0;
+	public static final int NPC_WEAPON_VISUAL_AK12 = 1;
+	public static final int NPC_WEAPON_VISUAL_M4A1 = 2;
+	public static final int NPC_WEAPON_VISUAL_AWM = 3;
+	public static final int NPC_WEAPON_VISUAL_SVDS = 4;
+	public static final int NPC_WEAPON_VISUAL_GLOCK17 = 5;
+	public static final int NPC_WEAPON_VISUAL_DEAGLE = 6;
+	public static final int MAX_NPC_WEAPON_VISUAL = NPC_WEAPON_VISUAL_DEAGLE;
+
+	public static final int NPC_AI_FLAG_CROUCHING = 1 << 0;
+	public static final int NPC_AI_FLAG_AIMING = 1 << 1;
+	public static final int NPC_AI_FLAG_FIRING = 1 << 2;
+	public static final int NPC_AI_FLAG_SPRINTING = 1 << 3;
+
 	public record RagdollNpcEntry(
 		int npcId,
 		double[] pos,
@@ -1715,7 +1729,9 @@ public final class Sector0Messages {
 		float[] impulse,
 		int eventSeq,
 		int helmetVisualId,
-		int vestVisualId
+		int vestVisualId,
+		int weaponVisualId,
+		int aiFlags
 	) {
 		public RagdollNpcEntry(
 			int npcId,
@@ -1729,7 +1745,24 @@ public final class Sector0Messages {
 			float[] impulse,
 			int eventSeq
 		) {
-			this(npcId, pos, vel, yawRad, posture, leanDirRad, animProgress, destroyedZonesMask, impulse, eventSeq, 0, 0);
+			this(npcId, pos, vel, yawRad, posture, leanDirRad, animProgress, destroyedZonesMask, impulse, eventSeq, 0, 0, 0, 0);
+		}
+
+		public RagdollNpcEntry(
+			int npcId,
+			double[] pos,
+			float[] vel,
+			float yawRad,
+			NpcPosture posture,
+			float leanDirRad,
+			float animProgress,
+			int destroyedZonesMask,
+			float[] impulse,
+			int eventSeq,
+			int helmetVisualId,
+			int vestVisualId
+		) {
+			this(npcId, pos, vel, yawRad, posture, leanDirRad, animProgress, destroyedZonesMask, impulse, eventSeq, helmetVisualId, vestVisualId, 0, 0);
 		}
 
 		public RagdollNpcEntry {
@@ -1753,7 +1786,9 @@ public final class Sector0Messages {
 				&& Arrays.equals(impulse, other.impulse)
 				&& eventSeq == other.eventSeq
 				&& helmetVisualId == other.helmetVisualId
-				&& vestVisualId == other.vestVisualId;
+				&& vestVisualId == other.vestVisualId
+				&& weaponVisualId == other.weaponVisualId
+				&& aiFlags == other.aiFlags;
 		}
 
 		@Override
@@ -1761,7 +1796,8 @@ public final class Sector0Messages {
 			return Objects.hash(
 				npcId, Arrays.hashCode(pos), Arrays.hashCode(vel), yawRad,
 				posture, leanDirRad, animProgress, destroyedZonesMask,
-				Arrays.hashCode(impulse), eventSeq, helmetVisualId, vestVisualId
+				Arrays.hashCode(impulse), eventSeq, helmetVisualId, vestVisualId,
+				weaponVisualId, aiFlags
 			);
 		}
 

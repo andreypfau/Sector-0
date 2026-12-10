@@ -60,8 +60,8 @@ use crate::medical_plugin::{
 };
 use crate::net_bridge::{broadcast_sector0, send_sector0_to_player};
 use crate::npc_plugin::{
-    NpcArmorPreset, PROVING_GROUND_NPC_SPAWNS, RagdollNpc, spawn_proving_ground_npcs,
-    spawn_ragdoll_npc_with_armor,
+    NpcAiRole, NpcArmorPreset, NpcWeaponPreset, PROVING_GROUND_NPC_SPAWNS, RagdollNpc,
+    spawn_proving_ground_npcs, spawn_tactical_npc,
 };
 use crate::proving_ground::{
     GROUND_SURFACE_Y, PLAYER_ABRAMS_SPAWN, ProvingGroundState, SUPPLY_PAD_POS, SupplyZones,
@@ -187,7 +187,13 @@ enum S0Branch {
     SpawnPreset(&'static str, u8),
     Target,
     TargetPreset(&'static str),
-    Npc(NpcArmorPreset),
+    Npc {
+        armor: NpcArmorPreset,
+        weapon: NpcWeaponPreset,
+        role: Option<NpcAiRole>,
+    },
+    NpcSquad,
+    NpcClear,
     Ammo,
     AmmoPreset(&'static str),
     Reset,
@@ -302,9 +308,30 @@ fn build_s0_command(
     }
     let npc_root = r
         .literal(root, "npc")
-        .runs(S0Branch::Npc(NpcArmorPreset::None))
+        .runs(S0Branch::Npc {
+            armor: NpcArmorPreset::Medium,
+            weapon: NpcWeaponPreset::Ak12,
+            role: None,
+        })
         .id()?;
-    for (lit, preset) in [
+    let _ = r.literal(npc_root, "squad").runs(S0Branch::NpcSquad).id()?;
+    let _ = r.literal(npc_root, "clear").runs(S0Branch::NpcClear).id()?;
+    let npc_weapons = [
+        ("none", NpcWeaponPreset::None),
+        ("ak12", NpcWeaponPreset::Ak12),
+        ("m4a1", NpcWeaponPreset::M4a1),
+        ("awm", NpcWeaponPreset::Awm),
+        ("svds", NpcWeaponPreset::Svds),
+        ("glock17", NpcWeaponPreset::Glock17),
+        ("deagle", NpcWeaponPreset::Deagle),
+    ];
+    let npc_roles = [
+        ("assault", NpcAiRole::Assault),
+        ("suppressor", NpcAiRole::Suppressor),
+        ("flanker", NpcAiRole::Flanker),
+        ("marksman", NpcAiRole::Marksman),
+    ];
+    for (lit, armor) in [
         ("none", NpcArmorPreset::None),
         ("helmet", NpcArmorPreset::Helmet),
         ("light", NpcArmorPreset::Light),
@@ -314,7 +341,34 @@ fn build_s0_command(
         ("heavy", NpcArmorPreset::Heavy),
         ("armored", NpcArmorPreset::Heavy),
     ] {
-        let _ = r.literal(npc_root, lit).runs(S0Branch::Npc(preset)).id()?;
+        let armor_node = r
+            .literal(npc_root, lit)
+            .runs(S0Branch::Npc {
+                armor,
+                weapon: NpcWeaponPreset::Ak12,
+                role: None,
+            })
+            .id()?;
+        for (w_lit, weapon) in npc_weapons {
+            let weapon_node = r
+                .literal(armor_node, w_lit)
+                .runs(S0Branch::Npc {
+                    armor,
+                    weapon,
+                    role: None,
+                })
+                .id()?;
+            for (r_lit, role) in npc_roles {
+                let _ = r
+                    .literal(weapon_node, r_lit)
+                    .runs(S0Branch::Npc {
+                        armor,
+                        weapon,
+                        role: Some(role),
+                    })
+                    .id()?;
+            }
+        }
     }
     let ammo = r.literal(root, "ammo").id()?;
     let ammo_slot = r
@@ -890,7 +944,11 @@ fn run_s0_command(
             );
             Ok(vid as i32)
         }
-        S0Branch::Npc(armor_preset) => {
+        S0Branch::Npc {
+            armor: armor_preset,
+            weapon: weapon_preset,
+            role: role_override,
+        } => {
             let mut existing: Vec<(Entity, u32, bool)> = world
                 .npcs
                 .iter()
@@ -908,17 +966,18 @@ fn run_s0_command(
                     );
                 }
             }
-            let raw_pos = caller_session
+            let (raw_pos, spawn_yaw) = caller_session
                 .and_then(|s| world.players.iter().find(|(_, o, _, _, _, _, _)| o.0 == s))
                 .map_or_else(
-                    || glam::DVec3::from_array(PROVING_GROUND_NPC_SPAWNS[0].0),
+                    || (glam::DVec3::from_array(PROVING_GROUND_NPC_SPAWNS[0].0), 0.0_f32),
                     |(_, _, tf, _, _, _, _)| {
                         let yaw = tf.rotation.yaw().to_radians();
-                        glam::DVec3::new(
+                        let pos = glam::DVec3::new(
                             tf.translation.x - f64::from(yaw.sin()) * 5.0,
                             tf.translation.y,
                             tf.translation.z + f64::from(yaw.cos()) * 5.0,
-                        )
+                        );
+                        (pos, yaw)
                     },
                 );
             let ground_y = world
@@ -935,25 +994,168 @@ fn run_s0_command(
                 })
                 .unwrap_or(raw_pos.y);
             let spawn_pos = glam::DVec3::new(raw_pos.x, ground_y, raw_pos.z);
-            let npc_id = spawn_ragdoll_npc_with_armor(
+            let npc_id = spawn_tactical_npc(
                 &mut commands,
                 &mut world.next_ids,
                 &mut world.packets,
                 &sessions,
                 spawn_pos,
-                0.0,
+                spawn_yaw,
                 armor_preset,
+                weapon_preset,
+                role_override,
+                true,
             );
+            let resolved_role =
+                role_override.unwrap_or_else(|| NpcAiRole::auto_for(npc_id, weapon_preset));
             output.success(
                 &call.invocation,
                 format!(
-                    "Создан пехотинец #{npc_id} ({})",
-                    armor_preset.display_ru()
+                    "Создан боец #{npc_id} [{} | {} | {}]",
+                    armor_preset.display_ru(),
+                    weapon_preset.display_ru(),
+                    resolved_role.display_ru()
                 )
                 .into_text(),
                 Feedback::Source,
             );
             Ok(npc_id as i32)
+        }
+        S0Branch::NpcSquad => {
+            let squad_spec = [
+                (
+                    NpcArmorPreset::Medium,
+                    NpcWeaponPreset::Ak12,
+                    NpcAiRole::Assault,
+                    -3.5_f64,
+                    8.0_f64,
+                ),
+                (
+                    NpcArmorPreset::Heavy,
+                    NpcWeaponPreset::M4a1,
+                    NpcAiRole::Suppressor,
+                    0.0_f64,
+                    11.0_f64,
+                ),
+                (
+                    NpcArmorPreset::Light,
+                    NpcWeaponPreset::Ak12,
+                    NpcAiRole::Flanker,
+                    4.0_f64,
+                    8.5_f64,
+                ),
+                (
+                    NpcArmorPreset::Light,
+                    NpcWeaponPreset::Svds,
+                    NpcAiRole::Marksman,
+                    1.5_f64,
+                    14.5_f64,
+                ),
+            ];
+            let (base_pos, fwd_x, fwd_z, right_x, right_z, spawn_yaw) = caller_session
+                .and_then(|s| world.players.iter().find(|(_, o, _, _, _, _, _)| o.0 == s))
+                .map_or_else(
+                    || {
+                        (
+                            glam::DVec3::from_array(PROVING_GROUND_NPC_SPAWNS[0].0),
+                            0.0_f64,
+                            1.0_f64,
+                            1.0_f64,
+                            0.0_f64,
+                            0.0_f32,
+                        )
+                    },
+                    |(_, _, tf, _, _, _, _)| {
+                        let yaw = tf.rotation.yaw().to_radians();
+                        let fx = -f64::from(yaw.sin());
+                        let fz = f64::from(yaw.cos());
+                        let rx = fz;
+                        let rz = -fx;
+                        (
+                            glam::DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z),
+                            fx,
+                            fz,
+                            rx,
+                            rz,
+                            yaw,
+                        )
+                    },
+                );
+            let mut existing: Vec<(Entity, u32, bool)> = world
+                .npcs
+                .iter()
+                .map(|(e, n)| (e, n.npc_id, n.is_dead()))
+                .collect();
+            let needed = (existing.len() + squad_spec.len()).saturating_sub(MAX_RAGDOLL_NPCS);
+            if needed > 0 {
+                existing.sort_by_key(|&(_, id, is_dead)| (!is_dead, id));
+                for &(evict_entity, evict_id, _) in existing.iter().take(needed) {
+                    commands.entity(evict_entity).despawn();
+                    broadcast_sector0(
+                        &mut world.packets,
+                        sessions.iter().copied(),
+                        &ServerMessage::RagdollNpcDespawn(evict_id),
+                    );
+                }
+            }
+            let mut spawned = 0_i32;
+            for (armor, weapon, role, lat_off, fwd_off) in squad_spec {
+                let raw_x = base_pos.x + fwd_x * fwd_off + right_x * lat_off;
+                let raw_z = base_pos.z + fwd_z * fwd_off + right_z * lat_off;
+                let ground_y = world
+                    .world_view
+                    .get(dimension)
+                    .zip(world.blocks.as_deref())
+                    .and_then(|(dim_view, blocks_ref)| {
+                        let query = McrsWorldVoxelQuery {
+                            view: &dim_view,
+                            blocks: blocks_ref,
+                            tick_broken: Some(&world.tick_broken.0),
+                        };
+                        query.surface_height_below(raw_x, base_pos.y + 3.0, raw_z, 10.0)
+                    })
+                    .unwrap_or(base_pos.y);
+                spawn_tactical_npc(
+                    &mut commands,
+                    &mut world.next_ids,
+                    &mut world.packets,
+                    &sessions,
+                    glam::DVec3::new(raw_x, ground_y, raw_z),
+                    spawn_yaw,
+                    armor,
+                    weapon,
+                    Some(role),
+                    true,
+                );
+                spawned += 1;
+            }
+            output.success(
+                &call.invocation,
+                format!(
+                    "Создан тактический отряд ({spawned} бойца: штурмовик, подавление, флангер, снайпер)"
+                )
+                .into_text(),
+                Feedback::Source,
+            );
+            Ok(spawned)
+        }
+        S0Branch::NpcClear => {
+            let mut removed = 0_i32;
+            for (entity, npc) in &world.npcs {
+                commands.entity(entity).despawn();
+                broadcast_sector0(
+                    &mut world.packets,
+                    sessions.iter().copied(),
+                    &ServerMessage::RagdollNpcDespawn(npc.npc_id),
+                );
+                removed += 1;
+            }
+            output.success(
+                &call.invocation,
+                format!("Удалено бойцов: {removed}").into_text(),
+                Feedback::Source,
+            );
+            Ok(removed)
         }
         S0Branch::Ammo | S0Branch::AmmoPreset(_) => {
             let slot_text: String = match call.branch {

@@ -465,6 +465,12 @@ public final class RagdollNpcManager {
 		private float flinchLocalDirZ;
 		private long flinchStartMs;
 		private long armorHitSuppressUntilMs;
+		private double prevSmoothX, prevSmoothZ;
+		private float walkCycleRad;
+		private float smoothMove01;
+		private float smoothCrouch01;
+		private float smoothAim01;
+		private float smoothRecoil01;
 
 		TrackedNpc(RagdollNpcEntry initial) {
 			this.npcId = initial.npcId();
@@ -481,6 +487,8 @@ public final class RagdollNpcManager {
 			this.smoothX = finiteDouble(p[0]);
 			this.smoothY = finiteDouble(p[1]);
 			this.smoothZ = finiteDouble(p[2]);
+			this.prevSmoothX = this.smoothX;
+			this.prevSmoothZ = this.smoothZ;
 			this.smoothYaw = finiteOrZero(initial.yawRad());
 		}
 
@@ -982,14 +990,20 @@ public final class RagdollNpcManager {
 		double tz = finiteDouble(targetPos[2]);
 		float targetYaw = finiteOrZero(entry.yawRad());
 
+		double prevX = npc.smoothX;
+		double prevZ = npc.smoothZ;
 		double jumpDist = Math.hypot(tx - npc.smoothX, tz - npc.smoothZ);
 		if (newlyCreated || jumpDist > TELEPORT_SNAP_DIST_M || Math.abs(ty - npc.smoothY) > TELEPORT_SNAP_DIST_M) {
 			npc.smoothX = tx;
 			npc.smoothY = ty;
 			npc.smoothZ = tz;
+			npc.prevSmoothX = tx;
+			npc.prevSmoothZ = tz;
 			npc.smoothYaw = targetYaw;
 			npc.pbdInitialized = false;
 		} else {
+			npc.prevSmoothX = prevX;
+			npc.prevSmoothZ = prevZ;
 			float posAlpha = InterpolationMath.expSmoothingAlpha(18.0f, dt);
 			npc.smoothX = InterpolationMath.lerp(npc.smoothX, tx, posAlpha);
 			npc.smoothY = InterpolationMath.lerp(npc.smoothY, ty, posAlpha);
@@ -1138,12 +1152,82 @@ public final class RagdollNpcManager {
 		float breath = (float) Math.sin(npc.ageS * 2.3f + npc.npcId * 1.1f) * 0.014f;
 		Quaternionf baseRot = new Quaternionf().rotationY(yaw);
 
-		float torPitch = 0.0f, torYaw = 0.0f, torRoll = 0.0f;
-		float headPitch = 0.0f, headYaw = (float) Math.sin(npc.ageS * 0.9f + npc.npcId) * 0.06f, headRoll = 0.0f;
-		float lArmPitch = 0.04f, lArmRoll = -0.07f;
-		float rArmPitch = -0.04f, rArmRoll = 0.07f;
-		float lLegPitch = 0.0f, rLegPitch = 0.0f;
-		float dropY = 0.0f;
+		RagdollNpcEntry entry = npc.latestEntry;
+		int weaponVis = entry != null ? entry.weaponVisualId() : 0;
+		int aiFlags = entry != null ? entry.aiFlags() : 0;
+		boolean hasWeapon = weaponVis > 0;
+		boolean isPistol = weaponVis == com.sector0.client.protocol.Sector0Messages.NPC_WEAPON_VISUAL_GLOCK17
+			|| weaponVis == com.sector0.client.protocol.Sector0Messages.NPC_WEAPON_VISUAL_DEAGLE;
+		boolean wantCrouch = (aiFlags & com.sector0.client.protocol.Sector0Messages.NPC_AI_FLAG_CROUCHING) != 0;
+		boolean wantAim = hasWeapon && (aiFlags & com.sector0.client.protocol.Sector0Messages.NPC_AI_FLAG_AIMING) != 0;
+		boolean wantFire = hasWeapon && (aiFlags & com.sector0.client.protocol.Sector0Messages.NPC_AI_FLAG_FIRING) != 0;
+		boolean wantSprint = (aiFlags & com.sector0.client.protocol.Sector0Messages.NPC_AI_FLAG_SPRINTING) != 0;
+
+		float[] vel = entry != null ? entry.vel() : new float[3];
+		float netSpd = (float) Math.hypot(finiteOrZero(vel[0]), finiteOrZero(vel[2]));
+		float smoothSpd = dt > 1e-4f
+			? (float) (Math.hypot(npc.smoothX - npc.prevSmoothX, npc.smoothZ - npc.prevSmoothZ) / dt)
+			: 0.0f;
+		float horizSpd = Math.max(netSpd, smoothSpd);
+		float targetMove01 = Math.clamp(horizSpd / 2.6f, 0.0f, 1.35f);
+
+		float smoothAlpha = InterpolationMath.expSmoothingAlpha(12.0f, dt);
+		float recoilAlpha = InterpolationMath.expSmoothingAlpha(wantFire ? 28.0f : 14.0f, dt);
+		npc.smoothMove01 = InterpolationMath.lerp(npc.smoothMove01, targetMove01, smoothAlpha);
+		npc.smoothCrouch01 = InterpolationMath.lerp(npc.smoothCrouch01, wantCrouch ? 1.0f : 0.0f, smoothAlpha);
+		npc.smoothAim01 = InterpolationMath.lerp(npc.smoothAim01, wantAim ? 1.0f : 0.0f, smoothAlpha);
+		npc.smoothRecoil01 = InterpolationMath.lerp(npc.smoothRecoil01, wantFire ? 1.0f : 0.0f, recoilAlpha);
+		if (npc.smoothMove01 > 0.04f) {
+			float cadence = (wantSprint ? 11.5f : 7.8f) * Math.clamp(npc.smoothMove01, 0.35f, 1.35f);
+			npc.walkCycleRad = (npc.walkCycleRad + cadence * dt) % ((float) (Math.PI * 2.0));
+		}
+
+		float crouch = npc.smoothCrouch01;
+		float aim = npc.smoothAim01;
+		float recoil = npc.smoothRecoil01;
+		float strideSin = (float) Math.sin(npc.walkCycleRad);
+		float strideCos = (float) Math.cos(npc.walkCycleRad);
+		float moveAmp = Math.clamp(npc.smoothMove01, 0.0f, 1.25f) * (1.0f - 0.35f * crouch);
+
+		float walkBobY = Math.abs(strideSin) * 0.045f * moveAmp;
+		float crouchDropY = -0.25f * crouch;
+
+		float torPitch = 0.24f * crouch + (wantSprint ? 0.14f : 0.04f) * moveAmp - 0.06f * recoil;
+		float torYaw = hasWeapon ? (-0.22f * aim) : 0.0f;
+		float torRoll = 0.0f;
+		float headPitch = -0.14f * crouch - 0.05f * recoil;
+		float headYaw = (1.0f - aim) * ((float) Math.sin(npc.ageS * 0.9f + npc.npcId) * 0.06f) + 0.14f * aim;
+		float headRoll = 0.0f;
+
+		float lArmPitch, lArmYaw = 0.0f, lArmRoll;
+		float rArmPitch, rArmYaw = 0.0f, rArmRoll;
+		if (hasWeapon) {
+			if (isPistol) {
+				// Low-ready -> two-handed extended pistol stance.
+				rArmPitch = InterpolationMath.lerp(-0.55f, -1.42f, aim) - 0.16f * recoil;
+				rArmYaw = InterpolationMath.lerp(0.10f, 0.18f, aim);
+				rArmRoll = 0.06f;
+				lArmPitch = InterpolationMath.lerp(-0.48f, -1.38f, aim) - 0.14f * recoil;
+				lArmYaw = InterpolationMath.lerp(-0.18f, -0.34f, aim);
+				lArmRoll = -0.06f;
+			} else {
+				// Low-ready tactical rifle carry -> crisp shouldered two-handed aim stance.
+				rArmPitch = InterpolationMath.lerp(-0.62f, -1.36f, aim) - 0.13f * recoil;
+				rArmYaw = InterpolationMath.lerp(0.18f, 0.12f, aim);
+				rArmRoll = InterpolationMath.lerp(0.14f, 0.05f, aim);
+				lArmPitch = InterpolationMath.lerp(-0.78f, -1.26f, aim) - 0.11f * recoil;
+				lArmYaw = InterpolationMath.lerp(-0.52f, -0.44f, aim);
+				lArmRoll = InterpolationMath.lerp(-0.18f, -0.10f, aim);
+			}
+		} else {
+			lArmPitch = 0.04f - strideSin * 0.55f * moveAmp;
+			rArmPitch = -0.04f + strideSin * 0.55f * moveAmp;
+			lArmRoll = -0.07f;
+			rArmRoll = 0.07f;
+		}
+		float lLegPitch = strideSin * 0.62f * moveAmp + 0.34f * crouch;
+		float rLegPitch = -strideSin * 0.62f * moveAmp - 0.22f * crouch;
+		float dropY = crouchDropY + walkBobY;
 		if (flinchEnv > 1e-4f) {
 			float dx = npc.flinchLocalDirX;
 			float dz = npc.flinchLocalDirZ;
@@ -1170,21 +1254,21 @@ public final class RagdollNpcManager {
 					headYaw += 0.24f * flinchEnv;
 				}
 				case LEFT_LEG -> {
-					dropY = -0.085f * flinchEnv;
+					dropY -= 0.085f * flinchEnv;
 					torPitch += 0.26f * flinchEnv;
 					lLegPitch += 0.44f * flinchEnv;
 					lArmRoll -= 0.28f * flinchEnv;
 					rArmRoll += 0.24f * flinchEnv;
 				}
 				case RIGHT_LEG -> {
-					dropY = -0.085f * flinchEnv;
+					dropY -= 0.085f * flinchEnv;
 					torPitch += 0.26f * flinchEnv;
 					rLegPitch += 0.44f * flinchEnv;
 					lArmRoll -= 0.24f * flinchEnv;
 					rArmRoll += 0.28f * flinchEnv;
 				}
 				default -> { // TORSO
-					dropY = -0.035f * flinchEnv;
+					dropY -= 0.035f * flinchEnv;
 					torPitch += dz * 0.36f * flinchEnv;
 					torRoll -= dx * 0.22f * flinchEnv;
 					torYaw += dx * 0.28f * flinchEnv;
@@ -1197,18 +1281,44 @@ public final class RagdollNpcManager {
 			}
 		}
 
+		float torsoCenterZ = 0.07f * crouch;
+		float shoulderY = SHOULDER_Y + breath + dropY - 0.03f * crouch;
+		float shoulderZ = torsoCenterZ + (float) Math.sin(torPitch) * (TORSO_LEN * 0.42f);
+
 		setLimbLocal(npc, SoldierLimb.TORSO, npc.smoothX, groundY, npc.smoothZ, baseRot,
-			0.0f, TORSO_CENTER_Y + breath + dropY, 0.0f, torPitch, torYaw, torRoll);
+			0.0f, TORSO_CENTER_Y + breath + dropY, torsoCenterZ, torPitch, torYaw, torRoll);
 		setLimbLocal(npc, SoldierLimb.HEAD, npc.smoothX, groundY, npc.smoothZ, baseRot,
-			0.0f, HEAD_CENTER_Y + breath * 1.15f + dropY, 0.0f, headPitch, headYaw, headRoll);
+			0.0f, HEAD_CENTER_Y + breath * 1.15f + dropY - 0.02f * crouch, shoulderZ, headPitch, headYaw, headRoll);
+
+		// Pivot arms cleanly around shoulder sockets so shoulders never detach when raising a rifle.
+		Quaternionf lArmLocal = new Quaternionf().rotationYXZ(lArmYaw + torYaw * 0.5f, lArmPitch, lArmRoll);
+		Vector3f lArmOff = lArmLocal.transform(new Vector3f(0.0f, -ARM_LEN * 0.5f, 0.0f));
 		setLimbLocal(npc, SoldierLimb.LEFT_ARM, npc.smoothX, groundY, npc.smoothZ, baseRot,
-			SHOULDER_HALF_X, SHOULDER_Y - ARM_LEN * 0.5f + breath + dropY, 0.0f, lArmPitch, torYaw * 0.6f, lArmRoll);
+			SHOULDER_HALF_X + lArmOff.x, shoulderY + lArmOff.y, shoulderZ + lArmOff.z,
+			lArmPitch, lArmYaw + torYaw * 0.5f, lArmRoll);
+
+		Quaternionf rArmLocal = new Quaternionf().rotationYXZ(rArmYaw + torYaw * 0.5f, rArmPitch, rArmRoll);
+		Vector3f rArmOff = rArmLocal.transform(new Vector3f(0.0f, -ARM_LEN * 0.5f, 0.0f));
 		setLimbLocal(npc, SoldierLimb.RIGHT_ARM, npc.smoothX, groundY, npc.smoothZ, baseRot,
-			-SHOULDER_HALF_X, SHOULDER_Y - ARM_LEN * 0.5f + breath + dropY, 0.0f, rArmPitch, torYaw * 0.6f, rArmRoll);
+			-SHOULDER_HALF_X + rArmOff.x, shoulderY + rArmOff.y, shoulderZ + rArmOff.z,
+			rArmPitch, rArmYaw + torYaw * 0.5f, rArmRoll);
+
+		// Pivot legs cleanly around hip sockets so stride and crouch keep feet grounded with zero hip gap.
+		float hipY = HIP_Y + dropY * 0.72f;
+		float hipZ = -0.05f * crouch;
+		Quaternionf lLegLocal = new Quaternionf().rotationYXZ(0.0f, lLegPitch, 0.0f);
+		Vector3f lLegOff = lLegLocal.transform(new Vector3f(0.0f, -LEG_LEN * 0.5f, 0.0f));
+		float lLegGroundFix = Math.max(0.0f, (LEG_LEN * 0.5f) - (hipY + lLegOff.y));
 		setLimbLocal(npc, SoldierLimb.LEFT_LEG, npc.smoothX, groundY, npc.smoothZ, baseRot,
-			HIP_HALF_X, LEG_LEN * 0.5f + dropY * 0.35f, 0.0f, lLegPitch, 0.0f, 0.0f);
+			HIP_HALF_X + lLegOff.x, hipY + lLegOff.y + lLegGroundFix, hipZ + lLegOff.z + strideCos * 0.02f * moveAmp,
+			lLegPitch, 0.0f, 0.0f);
+
+		Quaternionf rLegLocal = new Quaternionf().rotationYXZ(0.0f, rLegPitch, 0.0f);
+		Vector3f rLegOff = rLegLocal.transform(new Vector3f(0.0f, -LEG_LEN * 0.5f, 0.0f));
+		float rLegGroundFix = Math.max(0.0f, (LEG_LEN * 0.5f) - (hipY + rLegOff.y));
 		setLimbLocal(npc, SoldierLimb.RIGHT_LEG, npc.smoothX, groundY, npc.smoothZ, baseRot,
-			-HIP_HALF_X, LEG_LEN * 0.5f + dropY * 0.35f, 0.0f, rLegPitch, 0.0f, 0.0f);
+			-HIP_HALF_X + rLegOff.x, hipY + rLegOff.y + rLegGroundFix, hipZ + rLegOff.z - strideCos * 0.02f * moveAmp,
+			rLegPitch, 0.0f, 0.0f);
 	}
 
 	private void solveLeaningPose(TrackedNpc npc, RagdollNpcEntry entry, double groundY, float dt) {
@@ -3006,14 +3116,175 @@ public final class RagdollNpcManager {
 	}
 
 	/**
+	 * World-space intact limb rendered with the unified 64x64 military soldier skin texture.
+	 */
+	public record NpcSkinLimb(
+		int npcId,
+		SoldierLimb limb,
+		double x,
+		double y,
+		double z,
+		Quaternionf rotation,
+		float sizeX,
+		float sizeY,
+		float sizeZ,
+		boolean livingWarm,
+		float deadAgeS
+	) {
+	}
+
+	/**
+	 * World-space held firearm attachment point for armed living NPCs.
+	 */
+	public record NpcWeaponAttachment(
+		int npcId,
+		double x,
+		double y,
+		double z,
+		Quaternionf rotation,
+		int weaponVisualId,
+		boolean aiming,
+		boolean firing,
+		boolean livingWarm
+	) {
+	}
+
+	private static float skinSizeX(SoldierLimb limb) {
+		return switch (limb) {
+			case HEAD -> HEAD_SIZE;
+			case TORSO -> 0.48f;
+			case LEFT_ARM, RIGHT_ARM -> 0.23f;
+			case LEFT_LEG, RIGHT_LEG -> 0.24f;
+		};
+	}
+
+	private static float skinSizeY(SoldierLimb limb) {
+		return switch (limb) {
+			case HEAD -> HEAD_SIZE;
+			case TORSO -> TORSO_LEN;
+			case LEFT_ARM, RIGHT_ARM -> ARM_LEN;
+			case LEFT_LEG, RIGHT_LEG -> LEG_LEN;
+		};
+	}
+
+	private static float skinSizeZ(SoldierLimb limb) {
+		return switch (limb) {
+			case HEAD -> HEAD_SIZE;
+			case TORSO -> 0.25f;
+			case LEFT_ARM, RIGHT_ARM -> 0.23f;
+			case LEFT_LEG, RIGHT_LEG -> 0.24f;
+		};
+	}
+
+	/**
+	 * Collects all intact NPC body limbs (living, ragdolled, and detached) for unified military skin rendering.
+	 */
+	public void collectNpcSkinLimbs(float partialTick, List<NpcSkinLimb> out, IntPredicate livingNpcVisibility) {
+		Objects.requireNonNull(out, "out");
+		float pt = Float.isFinite(partialTick) ? Math.clamp(partialTick, 0.0f, 1.0f) : 1.0f;
+		for (TrackedNpc npc : npcs.values()) {
+			boolean warm = npc.isLiving();
+			if (warm && livingNpcVisibility != null && !livingNpcVisibility.test(npc.npcId)) {
+				continue;
+			}
+			float deadAge = npc.deadAgeS;
+			boolean tornTorso = npc.hasTornTorsoCavity();
+			for (SoldierLimb limb : SoldierLimb.values()) {
+				if (limb == SoldierLimb.TORSO && tornTorso) {
+					continue;
+				}
+				LimbPose lp = npc.limbs[limb.index];
+				if (!lp.visible) {
+					continue;
+				}
+				double lx = InterpolationMath.lerp(lp.prevX, lp.x, pt);
+				double ly = InterpolationMath.lerp(lp.prevY, lp.y, pt);
+				double lz = InterpolationMath.lerp(lp.prevZ, lp.z, pt);
+				Quaternionf rot = lp.prevRot.slerp(lp.rot, pt, new Quaternionf()).normalize();
+				float sx = InterpolationMath.lerp(lp.prevScaleX, lp.scaleX, pt);
+				float sy = InterpolationMath.lerp(lp.prevScaleY, lp.scaleY, pt);
+				float sz = InterpolationMath.lerp(lp.prevScaleZ, lp.scaleZ, pt);
+				out.add(new NpcSkinLimb(
+					npc.npcId, limb, lx, ly, lz, rot,
+					skinSizeX(limb) * sx, skinSizeY(limb) * sy, skinSizeZ(limb) * sz,
+					warm, deadAge
+				));
+			}
+			for (DetachedLimb dl : npc.detachedLimbs) {
+				double lx = InterpolationMath.lerp(dl.prevX, dl.x, pt);
+				double ly = InterpolationMath.lerp(dl.prevY, dl.y, pt);
+				double lz = InterpolationMath.lerp(dl.prevZ, dl.z, pt);
+				Quaternionf rot = dl.prevRot.slerp(dl.rot, pt, new Quaternionf()).normalize();
+				out.add(new NpcSkinLimb(
+					npc.npcId, dl.limb, lx, ly, lz, rot,
+					skinSizeX(dl.limb), skinSizeY(dl.limb), skinSizeZ(dl.limb),
+					false, deadAge
+				));
+			}
+		}
+	}
+
+	/**
+	 * Collects held 3D firearm transforms anchored to armed living NPCs' hands.
+	 */
+	public void collectNpcWeaponAttachments(float partialTick, List<NpcWeaponAttachment> out, IntPredicate livingNpcVisibility) {
+		Objects.requireNonNull(out, "out");
+		float pt = Float.isFinite(partialTick) ? Math.clamp(partialTick, 0.0f, 1.0f) : 1.0f;
+		for (TrackedNpc npc : npcs.values()) {
+			RagdollNpcEntry entry = npc.latestEntry;
+			if (entry == null || entry.weaponVisualId() <= 0 || !npc.isLiving()) {
+				continue;
+			}
+			if (livingNpcVisibility != null && !livingNpcVisibility.test(npc.npcId)) {
+				continue;
+			}
+			LimbPose rArm = npc.limbs[SoldierLimb.RIGHT_ARM.index];
+			if (!rArm.visible) {
+				continue;
+			}
+			double ax = InterpolationMath.lerp(rArm.prevX, rArm.x, pt);
+			double ay = InterpolationMath.lerp(rArm.prevY, rArm.y, pt);
+			double az = InterpolationMath.lerp(rArm.prevZ, rArm.z, pt);
+			Quaternionf armRot = rArm.prevRot.slerp(rArm.rot, pt, new Quaternionf()).normalize();
+			// Right hand grip sits at the distal end (-Y) of the right arm box.
+			Vector3f handWorldOff = armRot.transform(new Vector3f(0.0f, -ARM_LEN * 0.44f, 0.04f));
+			double wx = ax + handWorldOff.x;
+			double wy = ay + handWorldOff.y;
+			double wz = az + handWorldOff.z;
+
+			int aiFlags = entry.aiFlags();
+			boolean aiming = (aiFlags & com.sector0.client.protocol.Sector0Messages.NPC_AI_FLAG_AIMING) != 0;
+			boolean firing = (aiFlags & com.sector0.client.protocol.Sector0Messages.NPC_AI_FLAG_FIRING) != 0;
+			// Blockbench weapon models have barrel along -Z; NPC faces +Z at yaw, so rotateY(yaw + PI) aligns barrel along NPC forward!
+			float pitchRad = InterpolationMath.lerp(-0.34f, 0.0f, npc.smoothAim01) + 0.06f * npc.smoothRecoil01;
+			float yawOff = InterpolationMath.lerp(0.32f, 0.0f, npc.smoothAim01);
+			Quaternionf wepRot = new Quaternionf()
+				.rotationY(npc.smoothYaw + (float) Math.PI + yawOff)
+				.rotateX(pitchRad);
+			out.add(new NpcWeaponAttachment(
+				npc.npcId, wx, wy, wz, wepRot, entry.weaponVisualId(), aiming, firing, true
+			));
+		}
+	}
+
+	/**
 	 * Collects all interpolated multi-part voxel soldier boxes, torn-torso cavity walls,
 	 * neck stumps, severed detached limbs, and crimson gibs for the current render frame.
 	 */
 	public void collectRenderBoxes(float partialTick, List<RenderBox> out) {
-		collectRenderBoxes(partialTick, out, null);
+		collectRenderBoxes(partialTick, out, null, false);
 	}
 
 	public void collectRenderBoxes(float partialTick, List<RenderBox> out, IntPredicate livingNpcVisibility) {
+		collectRenderBoxes(partialTick, out, livingNpcVisibility, false);
+	}
+
+	public void collectRenderBoxes(
+		float partialTick,
+		List<RenderBox> out,
+		IntPredicate livingNpcVisibility,
+		boolean skipIntactSkinnedLimbs
+	) {
 		Objects.requireNonNull(out, "out");
 		float pt = Float.isFinite(partialTick) ? Math.clamp(partialTick, 0.0f, 1.0f) : 1.0f;
 		Vector3f localOff = new Vector3f();
@@ -3040,8 +3311,10 @@ public final class RagdollNpcManager {
 				float sy = InterpolationMath.lerp(lp.prevScaleY, lp.scaleY, pt);
 				float sz = InterpolationMath.lerp(lp.prevScaleZ, lp.scaleZ, pt);
 
-				List<LocalDetailBox> parts = detailBoxesFor(limb, tornTorso);
-				emitDetailBoxes(out, parts, lx, ly, lz, rot, sx, sy, sz, warm, deadAge, localOff);
+				if (!skipIntactSkinnedLimbs || (limb == SoldierLimb.TORSO && tornTorso)) {
+					List<LocalDetailBox> parts = detailBoxesFor(limb, tornTorso);
+					emitDetailBoxes(out, parts, lx, ly, lz, rot, sx, sy, sz, warm, deadAge, localOff);
+				}
 				if (!npc.bloodMarks.isEmpty() && !(limb == SoldierLimb.TORSO && tornTorso)) {
 					for (LimbBloodMark mark : npc.bloodMarks) {
 						if (mark.limb() == limb) {
@@ -3074,7 +3347,9 @@ public final class RagdollNpcManager {
 				double ly = InterpolationMath.lerp(dl.prevY, dl.y, pt);
 				double lz = InterpolationMath.lerp(dl.prevZ, dl.z, pt);
 				Quaternionf rot = dl.prevRot.slerp(dl.rot, pt, new Quaternionf()).normalize();
-				emitDetailBoxes(out, detailBoxesFor(dl.limb, false), lx, ly, lz, rot, 1.0f, 1.0f, 1.0f, false, deadAge, localOff);
+				if (!skipIntactSkinnedLimbs) {
+					emitDetailBoxes(out, detailBoxesFor(dl.limb, false), lx, ly, lz, rot, 1.0f, 1.0f, 1.0f, false, deadAge, localOff);
+				}
 				if (!npc.bloodMarks.isEmpty()) {
 					for (LimbBloodMark mark : npc.bloodMarks) {
 						if (mark.limb() == dl.limb) {

@@ -702,11 +702,13 @@ class Sector0CodecTest {
 				new float[] {0.0f, 2.0f, -8.0f},
 				0x0012,
 				Sector0Messages.NPC_HELMET_VISUAL_6B47,
-				Sector0Messages.NPC_VEST_VISUAL_6B45
+				Sector0Messages.NPC_VEST_VISUAL_6B45,
+				Sector0Messages.NPC_WEAPON_VISUAL_AK12,
+				Sector0Messages.NPC_AI_FLAG_CROUCHING | Sector0Messages.NPC_AI_FLAG_AIMING
 			)
 		)));
-		assertEquals(74, npcBatch.length);
-		ByteBuffer expectedNpc = ByteBuffer.allocate(74).order(ByteOrder.BIG_ENDIAN);
+		assertEquals(76, npcBatch.length);
+		ByteBuffer expectedNpc = ByteBuffer.allocate(76).order(ByteOrder.BIG_ENDIAN);
 		expectedNpc.putShort((short) 2);
 		expectedNpc.put((byte) 0x0D);
 		expectedNpc.put((byte) 0x01);
@@ -728,6 +730,8 @@ class Sector0CodecTest {
 		expectedNpc.putShort((short) 0x0012);
 		expectedNpc.put((byte) 1);
 		expectedNpc.put((byte) 1);
+		expectedNpc.put((byte) 1);
+		expectedNpc.put((byte) (Sector0Messages.NPC_AI_FLAG_CROUCHING | Sector0Messages.NPC_AI_FLAG_AIMING));
 		assertArrayEquals(expectedNpc.array(), npcBatch);
 
 		// VehicleHitDecal (0x0F) golden bytes matching Rust

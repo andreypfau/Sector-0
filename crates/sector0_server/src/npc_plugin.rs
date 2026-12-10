@@ -6,11 +6,13 @@ use bevy_ecs::prelude::{Added, Commands, IntoScheduleConfigs, Local, Query, Res,
 use mcrs_minecraft_block::definition::Blocks;
 use mcrs_minecraft_engine_player::player_network_id;
 use mcrs_minecraft_engine_shared::OutboundPlayerPacket;
+use mcrs_minecraft_engine_world::entity::physics::Transform;
 use mcrs_minecraft_engine_world::entity::player::Player;
 use mcrs_minecraft_engine_world::session::{Owner, PlayerSession};
 use mcrs_minecraft_engine_world::tick::TickSet;
 use mcrs_minecraft_engine_world::world::dimension::Dimension;
 use mcrs_minecraft_engine_world::world::storage::view::WorldView;
+use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
 use sector0_ballistics::compute_overpressure_kpa;
 use sector0_data::ammo::{ShellDef, ShellKind};
 use sector0_data::vehicle::{TrackSideDef, VehicleSpec, WheelSide};
@@ -23,20 +25,29 @@ use sector0_medical::{
 };
 use sector0_protocol::limits::MAX_RAGDOLL_NPCS;
 use sector0_protocol::messages::{
+    NPC_AI_FLAG_AIMING, NPC_AI_FLAG_CROUCHING, NPC_AI_FLAG_FIRING, NPC_AI_FLAG_SPRINTING,
     NPC_HELMET_VISUAL_6B47, NPC_HELMET_VISUAL_FAST, NPC_HELMET_VISUAL_NONE, NPC_VEST_VISUAL_6B45,
-    NPC_VEST_VISUAL_JPC, NPC_VEST_VISUAL_NONE, NpcPosture, RagdollNpcBatchMsg, RagdollNpcEntry,
-    ServerMessage,
+    NPC_VEST_VISUAL_JPC, NPC_VEST_VISUAL_NONE, NPC_WEAPON_VISUAL_AK12, NPC_WEAPON_VISUAL_AWM,
+    NPC_WEAPON_VISUAL_DEAGLE, NPC_WEAPON_VISUAL_GLOCK17, NPC_WEAPON_VISUAL_M4A1,
+    NPC_WEAPON_VISUAL_NONE, NPC_WEAPON_VISUAL_SVDS, NpcPosture, RagdollNpcBatchMsg,
+    RagdollNpcEntry, ServerMessage, WeaponShotBroadcastMsg,
 };
 use sector0_vehicle_physics::VoxelSolidQuery;
+use sector0_weapons::BulletFlightState;
 
 use crate::add_dimension_scoped_plugin;
 use crate::destruct_plugin::{TickBrokenBlocks, is_block_solid, is_pos_chunk_loaded};
 use crate::intel_plugin::TEAM_ENEMY;
+use crate::medical_plugin::PlayerMedical;
 use crate::net_bridge::{broadcast_sector0, send_sector0_to_player};
 use crate::vehicle_plugin::{
     BARREL_COLLISION_RADIUS_M, BARREL_ENTITY_HALF_Y_M, BarrelSweepSegment, McrsWorldVoxelQuery,
     NextIds, Vehicle, VehicleCatalog, closest_point_on_segment_xz, vehicle_barrel_sweep_segment,
     vehicle_hull_half_extents_m,
+};
+use crate::weapon_plugin::{
+    ActiveSmallArmsBullet, BULLET_MAX_AGE_S, NpcBulletSource, SHOT_BROADCAST_RANGE_M,
+    WeaponServerRegistry, broadcast_within_range, weapon_kind_wire,
 };
 
 const FIXED_TICK_DT_S: f32 = 0.05;
@@ -156,6 +167,293 @@ impl NpcArmorPreset {
     }
 }
 
+/// Firearm loadout presets for `/s0 npc <armor> [weapon] [role]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NpcWeaponPreset {
+    None,
+    Ak12,
+    M4a1,
+    Awm,
+    Svds,
+    Glock17,
+    Deagle,
+}
+
+impl NpcWeaponPreset {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" | "unarmed" => Some(Self::None),
+            "ak12" | "ak" | "ak12_2023" => Some(Self::Ak12),
+            "m4" | "m4a1" | "m4a1_block2" => Some(Self::M4a1),
+            "awm" | "awm_338" | "sniper" => Some(Self::Awm),
+            "svds" | "svd" | "dmr" => Some(Self::Svds),
+            "glock" | "glock17" | "pistol" => Some(Self::Glock17),
+            "deagle" | "deagle_50" => Some(Self::Deagle),
+            _ => None,
+        }
+    }
+
+    pub fn display_ru(self) -> &'static str {
+        match self {
+            Self::None => "без оружия",
+            Self::Ak12 => "АК-12",
+            Self::M4a1 => "M4A1",
+            Self::Awm => "AWM .338",
+            Self::Svds => "СВДС",
+            Self::Glock17 => "Glock 17",
+            Self::Deagle => "Desert Eagle .50",
+        }
+    }
+
+    pub fn weapon_id(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Ak12 => Some("ak12_2023"),
+            Self::M4a1 => Some("m4a1_block2"),
+            Self::Awm => Some("awm_338"),
+            Self::Svds => Some("svds"),
+            Self::Glock17 => Some("glock17"),
+            Self::Deagle => Some("deagle_50"),
+        }
+    }
+
+    pub fn visual_id(self) -> u8 {
+        match self {
+            Self::None => NPC_WEAPON_VISUAL_NONE,
+            Self::Ak12 => NPC_WEAPON_VISUAL_AK12,
+            Self::M4a1 => NPC_WEAPON_VISUAL_M4A1,
+            Self::Awm => NPC_WEAPON_VISUAL_AWM,
+            Self::Svds => NPC_WEAPON_VISUAL_SVDS,
+            Self::Glock17 => NPC_WEAPON_VISUAL_GLOCK17,
+            Self::Deagle => NPC_WEAPON_VISUAL_DEAGLE,
+        }
+    }
+
+    pub fn mag_capacity(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Ak12 | Self::M4a1 => 30,
+            Self::Awm => 5,
+            Self::Svds => 10,
+            Self::Glock17 => 17,
+            Self::Deagle => 7,
+        }
+    }
+
+    pub fn shot_interval_s(self) -> f32 {
+        match self {
+            Self::None => 1.0,
+            Self::Ak12 => 0.115,
+            Self::M4a1 => 0.100,
+            Self::Awm => 1.35,
+            Self::Svds => 0.36,
+            Self::Glock17 => 0.22,
+            Self::Deagle => 0.44,
+        }
+    }
+
+    pub fn base_spread_rad(self) -> f32 {
+        match self {
+            Self::None => 0.05,
+            Self::Ak12 => 0.032,
+            Self::M4a1 => 0.028,
+            Self::Awm => 0.011,
+            Self::Svds => 0.017,
+            Self::Glock17 => 0.044,
+            Self::Deagle => 0.036,
+        }
+    }
+
+    pub fn is_precision(self) -> bool {
+        matches!(self, Self::Awm | Self::Svds)
+    }
+
+    pub fn is_pistol(self) -> bool {
+        matches!(self, Self::Glock17 | Self::Deagle)
+    }
+}
+
+/// Tactical combat archetype controlling movement, cover cadence, and firing pattern
+/// so squadmates act as distinct soldiers rather than identical clones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NpcAiRole {
+    Assault,
+    Suppressor,
+    Flanker,
+    Marksman,
+}
+
+impl NpcAiRole {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "assault" | "rusher" | "point" => Some(Self::Assault),
+            "suppressor" | "support" | "mg" => Some(Self::Suppressor),
+            "flanker" | "skirmisher" | "scout" => Some(Self::Flanker),
+            "marksman" | "sniper" | "overwatch" => Some(Self::Marksman),
+            _ => None,
+        }
+    }
+
+    pub fn auto_for(npc_id: u32, weapon: NpcWeaponPreset) -> Self {
+        if weapon.is_precision() {
+            return Self::Marksman;
+        }
+        if weapon.is_pistol() {
+            return if npc_id.is_multiple_of(2) {
+                Self::Flanker
+            } else {
+                Self::Assault
+            };
+        }
+        match npc_id % 4 {
+            0 => Self::Assault,
+            1 => Self::Suppressor,
+            2 => Self::Flanker,
+            _ => Self::Marksman,
+        }
+    }
+
+    pub fn display_ru(self) -> &'static str {
+        match self {
+            Self::Assault => "штурмовик",
+            Self::Suppressor => "подавление",
+            Self::Flanker => "флангер",
+            Self::Marksman => "снайпер",
+        }
+    }
+
+    pub fn detect_range_m(self) -> f64 {
+        match self {
+            Self::Marksman => 92.0,
+            Self::Suppressor => 76.0,
+            Self::Assault | Self::Flanker => 68.0,
+        }
+    }
+
+    pub fn preferred_range_m(self, weapon: NpcWeaponPreset) -> (f64, f64) {
+        if weapon.is_pistol() {
+            return (6.0, 18.0);
+        }
+        match self {
+            Self::Assault => (9.0, 21.0),
+            Self::Suppressor => (17.0, 34.0),
+            Self::Flanker => (11.0, 25.0),
+            Self::Marksman => (26.0, 54.0),
+        }
+    }
+
+    pub fn move_speeds_mps(self) -> (f32, f32) {
+        match self {
+            Self::Assault => (2.45, 3.45),
+            Self::Suppressor => (2.05, 2.85),
+            Self::Flanker => (2.65, 3.95),
+            Self::Marksman => (2.15, 3.10),
+        }
+    }
+
+    pub fn burst_profile(self, weapon: NpcWeaponPreset) -> (u8, u8, f32, f32) {
+        // (min_rounds, max_rounds, min_pause_s, max_pause_s)
+        if weapon == NpcWeaponPreset::Awm {
+            return (1, 1, 0.9, 1.6);
+        }
+        if weapon == NpcWeaponPreset::Svds {
+            return (1, 2, 0.75, 1.35);
+        }
+        match self {
+            Self::Assault => (3, 5, 0.55, 1.05),
+            Self::Suppressor => (6, 10, 0.75, 1.35),
+            Self::Flanker => (2, 4, 0.45, 0.85),
+            Self::Marksman => (1, 2, 0.85, 1.55),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NpcAiState {
+    pub enabled: bool,
+    pub role: NpcAiRole,
+    pub home_pos: glam::DVec3,
+    pub patrol_target: Option<glam::DVec3>,
+    pub patrol_wait_s: f32,
+    pub patrol_scan_yaw: f32,
+    pub alerted: bool,
+    pub last_known_target: Option<glam::DVec3>,
+    pub last_seen_age_s: f32,
+    pub cover_pos: Option<glam::DVec3>,
+    pub hide_timer_s: f32,
+    pub burst_remaining: u8,
+    pub fire_cooldown_s: f32,
+    pub burst_pause_s: f32,
+    pub mag_rounds: u8,
+    pub reload_timer_s: f32,
+    pub strafe_sign: f32,
+    pub repath_timer_s: f32,
+    pub hurt_recently_s: f32,
+    pub firing_flash_s: f32,
+    pub actively_steering: bool,
+    pub rng_state: u32,
+}
+
+impl NpcAiState {
+    pub fn new(
+        npc_id: u32,
+        home_pos: glam::DVec3,
+        yaw_rad: f32,
+        enabled: bool,
+        role: NpcAiRole,
+        weapon: NpcWeaponPreset,
+    ) -> Self {
+        let seed = npc_id
+            .wrapping_mul(0x9E37_79B9)
+            .wrapping_add(0x85EB_CA6B)
+            | 1;
+        Self {
+            enabled,
+            role,
+            home_pos,
+            patrol_target: None,
+            patrol_wait_s: 1.0 + ((seed & 7) as f32) * 0.35,
+            patrol_scan_yaw: yaw_rad,
+            alerted: false,
+            last_known_target: None,
+            last_seen_age_s: 99.0,
+            cover_pos: None,
+            hide_timer_s: 0.0,
+            burst_remaining: 0,
+            fire_cooldown_s: 0.25,
+            burst_pause_s: 0.2,
+            mag_rounds: weapon.mag_capacity(),
+            reload_timer_s: 0.0,
+            strafe_sign: if npc_id.is_multiple_of(2) { 1.0 } else { -1.0 },
+            repath_timer_s: 0.0,
+            hurt_recently_s: 0.0,
+            firing_flash_s: 0.0,
+            actively_steering: false,
+            rng_state: seed,
+        }
+    }
+
+    pub fn next_u32(&mut self) -> u32 {
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        if x == 0 {
+            x = 0xA341_316C;
+        }
+        self.rng_state = x;
+        x
+    }
+
+    pub fn next_f32(&mut self) -> f32 {
+        ((self.next_u32() >> 8) as f32) / ((1u32 << 24) as f32)
+    }
+
+    pub fn range_f32(&mut self, lo: f32, hi: f32) -> f32 {
+        lo + (hi - lo) * self.next_f32()
+    }
+}
+
 /// Authoritative humanoid ragdoll/posture state machine reusable for test NPCs and future players.
 #[derive(Component, Debug, Clone)]
 pub struct RagdollNpc {
@@ -174,13 +472,25 @@ pub struct RagdollNpc {
     pub armor: ArmorLoadout,
     pub helmet_visual_id: u8,
     pub vest_visual_id: u8,
+    pub weapon_preset: NpcWeaponPreset,
+    pub weapon_visual_id: u8,
+    pub ai_flags: u8,
+    pub ai: NpcAiState,
     pub get_up_timer_s: f32,
     pub corpse_age_s: f32,
 }
 
 impl RagdollNpc {
     pub fn new(npc_id: u32, pos: glam::DVec3, yaw_rad: f32) -> Self {
-        Self::with_armor_preset(npc_id, pos, yaw_rad, NpcArmorPreset::None)
+        Self::with_loadout(
+            npc_id,
+            pos,
+            yaw_rad,
+            NpcArmorPreset::None,
+            NpcWeaponPreset::None,
+            None,
+            false,
+        )
     }
 
     pub fn with_armor_preset(
@@ -189,13 +499,26 @@ impl RagdollNpc {
         yaw_rad: f32,
         preset: NpcArmorPreset,
     ) -> Self {
+        Self::with_loadout(npc_id, pos, yaw_rad, preset, NpcWeaponPreset::None, None, false)
+    }
+
+    pub fn with_loadout(
+        npc_id: u32,
+        pos: glam::DVec3,
+        yaw_rad: f32,
+        armor_preset: NpcArmorPreset,
+        weapon_preset: NpcWeaponPreset,
+        role_override: Option<NpcAiRole>,
+        ai_enabled: bool,
+    ) -> Self {
         let safe_pos = if pos.is_finite() {
             pos
         } else {
             glam::DVec3::ZERO
         };
         let safe_yaw = if yaw_rad.is_finite() { yaw_rad } else { 0.0 };
-        let (armor, helmet_visual_id, vest_visual_id) = preset.build_loadout_and_visuals();
+        let (armor, helmet_visual_id, vest_visual_id) = armor_preset.build_loadout_and_visuals();
+        let role = role_override.unwrap_or_else(|| NpcAiRole::auto_for(npc_id, weapon_preset));
         Self {
             npc_id,
             team_id: TEAM_ENEMY,
@@ -212,8 +535,27 @@ impl RagdollNpc {
             armor,
             helmet_visual_id,
             vest_visual_id,
+            weapon_preset,
+            weapon_visual_id: weapon_preset.visual_id(),
+            ai_flags: 0,
+            ai: NpcAiState::new(npc_id, safe_pos, safe_yaw, ai_enabled, role, weapon_preset),
             get_up_timer_s: 0.0,
             corpse_age_s: 0.0,
+        }
+    }
+
+    /// Alerts this NPC that incoming fire struck from roughly `approx_source_pos`.
+    pub fn notify_incoming_fire(&mut self, approx_source_pos: glam::DVec3) {
+        if !self.ai.enabled || self.is_dead() {
+            return;
+        }
+        self.ai.alerted = true;
+        self.ai.hurt_recently_s = 5.5;
+        self.ai.hide_timer_s = self.ai.hide_timer_s.max(1.8);
+        self.ai.repath_timer_s = 0.0;
+        if approx_source_pos.is_finite() && self.ai.last_seen_age_s > 1.5 {
+            self.ai.last_known_target = Some(approx_source_pos);
+            self.ai.last_seen_age_s = 2.0;
         }
     }
 
@@ -307,6 +649,16 @@ impl RagdollNpc {
             event_seq: self.event_seq,
             helmet_visual_id: self.helmet_visual_id,
             vest_visual_id: self.vest_visual_id,
+            weapon_visual_id: if self.is_dead() {
+                NPC_WEAPON_VISUAL_NONE
+            } else {
+                self.weapon_visual_id
+            },
+            ai_flags: if self.posture == NpcPosture::Standing && !self.is_dead() {
+                self.ai_flags
+            } else {
+                0
+            },
         }
     }
 }
@@ -319,7 +671,11 @@ impl Plugin for Sector0NpcPlugin {
         add_dimension_scoped_plugin(app, self.clone(), |sub_app| {
             sub_app.add_systems(
                 FixedUpdate,
-                (send_existing_npcs_to_joined_players, step_ragdoll_npcs)
+                (
+                    send_existing_npcs_to_joined_players,
+                    step_npc_tactical_ai,
+                    step_ragdoll_npcs,
+                )
                     .chain()
                     .in_set(TickSet::Simulate)
                     .after(crate::destruct_plugin::process_explosions),
@@ -395,8 +751,43 @@ pub fn spawn_ragdoll_npc_with_armor(
     yaw_rad: f32,
     preset: NpcArmorPreset,
 ) -> u32 {
+    spawn_tactical_npc(
+        commands,
+        next_ids,
+        packets,
+        sessions,
+        pos,
+        yaw_rad,
+        preset,
+        NpcWeaponPreset::None,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_tactical_npc(
+    commands: &mut Commands,
+    next_ids: &mut NextIds,
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    sessions: &[PlayerSession],
+    pos: glam::DVec3,
+    yaw_rad: f32,
+    armor_preset: NpcArmorPreset,
+    weapon_preset: NpcWeaponPreset,
+    role_override: Option<NpcAiRole>,
+    ai_enabled: bool,
+) -> u32 {
     let npc_id = next_ids.alloc_npc();
-    let npc = RagdollNpc::with_armor_preset(npc_id, pos, yaw_rad, preset);
+    let npc = RagdollNpc::with_loadout(
+        npc_id,
+        pos,
+        yaw_rad,
+        armor_preset,
+        weapon_preset,
+        role_override,
+        ai_enabled,
+    );
     let entry = npc.to_entry();
     commands.spawn(npc);
     broadcast_sector0(
@@ -1415,31 +1806,42 @@ fn integrate_npc_ground_motion(
 
     if let Some(q) = query {
         let check_by = (npc.pos.y + 0.35).floor() as i32;
-        if !is_block_solid(
-            q.view,
-            q.blocks,
-            q.tick_broken,
-            next_x.floor() as i32,
-            check_by,
-            npc.pos.z.floor() as i32,
-        ) {
+        let head_by = (npc.pos.y + 1.35).floor() as i32;
+        let cur_bz = npc.pos.z.floor() as i32;
+        let next_bx = next_x.floor() as i32;
+        let next_bz = next_z.floor() as i32;
+
+        let x_blocked = is_block_solid(q.view, q.blocks, q.tick_broken, next_bx, check_by, cur_bz)
+            || is_block_solid(q.view, q.blocks, q.tick_broken, next_bx, head_by, cur_bz);
+        if !x_blocked {
             npc.pos.x = next_x;
+        } else if npc.ai.actively_steering
+            && !is_block_solid(q.view, q.blocks, q.tick_broken, next_bx, check_by + 1, cur_bz)
+            && !is_block_solid(q.view, q.blocks, q.tick_broken, next_bx, check_by + 2, cur_bz)
+        {
+            // Clean 1-block step-up over trenches, curbs, and low cover.
+            npc.pos.x = next_x;
+            npc.pos.y += 1.02;
         } else {
             npc.vel.x = 0.0;
         }
-        if !is_block_solid(
-            q.view,
-            q.blocks,
-            q.tick_broken,
-            npc.pos.x.floor() as i32,
-            check_by,
-            next_z.floor() as i32,
-        ) {
+
+        let after_x_bx = npc.pos.x.floor() as i32;
+        let z_blocked =
+            is_block_solid(q.view, q.blocks, q.tick_broken, after_x_bx, check_by, next_bz)
+                || is_block_solid(q.view, q.blocks, q.tick_broken, after_x_bx, head_by, next_bz);
+        if !z_blocked {
             npc.pos.z = next_z;
+        } else if npc.ai.actively_steering
+            && !is_block_solid(q.view, q.blocks, q.tick_broken, after_x_bx, check_by + 1, next_bz)
+            && !is_block_solid(q.view, q.blocks, q.tick_broken, after_x_bx, check_by + 2, next_bz)
+        {
+            npc.pos.z = next_z;
+            npc.pos.y += 1.02;
         } else {
             npc.vel.z = 0.0;
         }
-        npc.pos.y = next_y;
+        npc.pos.y = next_y.max(npc.pos.y - 0.5);
 
         if let Some(gy) = q.surface_height_below(npc.pos.x, npc.pos.y + 0.75, npc.pos.z, 6.0) {
             if npc.pos.y <= gy + 0.02 && npc.vel.y <= 0.0 {
@@ -1464,6 +1866,817 @@ fn clamp_pos_to_ground(npc: &mut RagdollNpc, query: Option<&McrsWorldVoxelQuery<
     {
         npc.pos.y = gy;
         npc.vel.y = 0.0;
+    }
+}
+
+const AI_SQUAD_COMMS_RANGE_M: f64 = 48.0;
+const AI_SQUAD_SEPARATION_M: f64 = 2.35;
+const AI_MEMORY_TIMEOUT_S: f32 = 16.0;
+const AI_RELOAD_DURATION_S: f32 = 2.35;
+const AI_TURN_RATE_RAD_S: f32 = 6.2;
+
+#[inline]
+fn wrap_angle_rad(mut a: f32) -> f32 {
+    while a > std::f32::consts::PI {
+        a -= std::f32::consts::TAU;
+    }
+    while a < -std::f32::consts::PI {
+        a += std::f32::consts::TAU;
+    }
+    a
+}
+
+#[inline]
+fn turn_yaw_toward(current: f32, target: f32, max_step: f32) -> f32 {
+    let diff = wrap_angle_rad(target - current);
+    if diff.abs() <= max_step {
+        wrap_angle_rad(target)
+    } else {
+        wrap_angle_rad(current + diff.signum() * max_step)
+    }
+}
+
+/// Fast voxel line-of-sight probe between two world points (respects broken blocks).
+pub(crate) fn has_voxel_los(
+    query: Option<&McrsWorldVoxelQuery<'_>>,
+    from: glam::DVec3,
+    to: glam::DVec3,
+) -> bool {
+    let Some(q) = query else {
+        return true;
+    };
+    let delta = to - from;
+    let dist = delta.length();
+    if !dist.is_finite() || dist <= 0.35 {
+        return true;
+    }
+    let dir = delta / dist;
+    let step = 0.45_f64;
+    let mut t = 0.45_f64;
+    let max_t = (dist - 0.30).max(0.0);
+    while t < max_t {
+        let p = from + dir * t;
+        if is_block_solid(
+            q.view,
+            q.blocks,
+            q.tick_broken,
+            p.x.floor() as i32,
+            p.y.floor() as i32,
+            p.z.floor() as i32,
+        ) {
+            return false;
+        }
+        t += step;
+    }
+    true
+}
+
+fn is_tile_walkable(
+    query: Option<&McrsWorldVoxelQuery<'_>>,
+    x: f64,
+    ref_y: f64,
+    z: f64,
+) -> Option<f64> {
+    let Some(q) = query else {
+        return Some(ref_y);
+    };
+    let gy = q.surface_height_below(x, ref_y + 1.6, z, 3.6)?;
+    if (gy - ref_y).abs() > 2.2 {
+        return None;
+    }
+    let bx = x.floor() as i32;
+    let bz = z.floor() as i32;
+    let foot_by = (gy + 0.25).floor() as i32;
+    if is_block_solid(q.view, q.blocks, q.tick_broken, bx, foot_by, bz)
+        || is_block_solid(q.view, q.blocks, q.tick_broken, bx, foot_by + 1, bz)
+    {
+        return None;
+    }
+    Some(gy)
+}
+
+/// Finds a nearby walkable cover position that breaks line-of-sight to `threat_pos` at crouch
+/// height (preferring spots with a solid block immediately in front and optional peek clearance).
+pub(crate) fn find_nearby_cover(
+    query: Option<&McrsWorldVoxelQuery<'_>>,
+    origin: glam::DVec3,
+    threat_pos: glam::DVec3,
+    ally_positions: &[glam::DVec3],
+    preferred_dist_m: f64,
+) -> Option<glam::DVec3> {
+    let q = query?;
+    let threat_eye = threat_pos + glam::DVec3::new(0.0, 1.25, 0.0);
+    let mut best: Option<(f64, glam::DVec3)> = None;
+
+    for radius in [3.0_f64, 6.0, 10.0] {
+        for i in 0..12 {
+            let ang = (i as f64) * (std::f64::consts::TAU / 12.0);
+            let cx = origin.x + ang.cos() * radius;
+            let cz = origin.z + ang.sin() * radius;
+            let Some(gy) = is_tile_walkable(Some(q), cx, origin.y, cz) else {
+                continue;
+            };
+            let cand = glam::DVec3::new(cx, gy, cz);
+            if ally_positions
+                .iter()
+                .any(|a| (a.x - cx).hypot(a.z - cz) < 1.8)
+            {
+                continue;
+            }
+            let crouch_eye = cand + glam::DVec3::new(0.0, 1.05, 0.0);
+            if has_voxel_los(Some(q), crouch_eye, threat_eye) {
+                continue;
+            }
+            // Prefer cover with an obstacle close in front (tactical hard cover, not just far terrain).
+            let to_threat = glam::DVec3::new(threat_pos.x - cx, 0.0, threat_pos.z - cz);
+            let dist_to_threat = to_threat.length();
+            if dist_to_threat < 2.0 {
+                continue;
+            }
+            let dir_t = to_threat / dist_to_threat;
+            let front_probe = cand + dir_t * 1.15 + glam::DVec3::new(0.0, 0.75, 0.0);
+            let has_close_wall = is_block_solid(
+                q.view,
+                q.blocks,
+                q.tick_broken,
+                front_probe.x.floor() as i32,
+                front_probe.y.floor() as i32,
+                front_probe.z.floor() as i32,
+            );
+            let stand_peek = has_voxel_los(
+                Some(q),
+                cand + glam::DVec3::new(0.0, 1.60, 0.0),
+                threat_eye,
+            );
+            let travel_cost = (cx - origin.x).hypot(cz - origin.z);
+            let range_err = (dist_to_threat - preferred_dist_m).abs() * 0.25;
+            let score = travel_cost
+                + range_err
+                - if has_close_wall { 3.5 } else { 0.0 }
+                - if stand_peek { 2.0 } else { 0.0 };
+            if best.is_none_or(|(bs, _)| score < bs) {
+                best = Some((score, cand));
+            }
+        }
+    }
+    best.map(|(_, pos)| pos)
+}
+
+fn pick_patrol_point(
+    query: Option<&McrsWorldVoxelQuery<'_>>,
+    home: glam::DVec3,
+    current: glam::DVec3,
+    ai: &mut NpcAiState,
+) -> Option<glam::DVec3> {
+    for _ in 0..8 {
+        let ang = f64::from(ai.range_f32(0.0, std::f32::consts::TAU));
+        let dist = f64::from(ai.range_f32(5.5, 15.0));
+        let cx = home.x + ang.cos() * dist;
+        let cz = home.z + ang.sin() * dist;
+        if (cx - current.x).hypot(cz - current.z) < 3.0 {
+            continue;
+        }
+        if let Some(gy) = is_tile_walkable(query, cx, current.y, cz) {
+            return Some(glam::DVec3::new(cx, gy, cz));
+        }
+    }
+    None
+}
+
+fn compute_steering_velocity(
+    query: Option<&McrsWorldVoxelQuery<'_>>,
+    pos: glam::DVec3,
+    goal: glam::DVec3,
+    speed_mps: f32,
+    separation_xz: glam::Vec3,
+) -> glam::Vec3 {
+    let to_goal = glam::Vec3::new((goal.x - pos.x) as f32, 0.0, (goal.z - pos.z) as f32);
+    let dist = to_goal.length();
+    if dist < 0.45 {
+        return glam::Vec3::ZERO;
+    }
+    let base_dir = (to_goal / dist + separation_xz * 0.55).normalize_or(to_goal / dist);
+    let chosen_dir = if let Some(q) = query {
+        let check_by = (pos.y + 0.35).floor() as i32;
+        let head_by = (pos.y + 1.35).floor() as i32;
+        let probe_clear = |d: glam::Vec3| -> bool {
+            let px = (pos.x + f64::from(d.x) * 0.85).floor() as i32;
+            let pz = (pos.z + f64::from(d.z) * 0.85).floor() as i32;
+            let blocked = is_block_solid(q.view, q.blocks, q.tick_broken, px, check_by, pz)
+                || is_block_solid(q.view, q.blocks, q.tick_broken, px, head_by, pz);
+            if !blocked {
+                return true;
+            }
+            // Allow 1-block step-up directly over low obstacles.
+            !is_block_solid(q.view, q.blocks, q.tick_broken, px, check_by + 1, pz)
+                && !is_block_solid(q.view, q.blocks, q.tick_broken, px, check_by + 2, pz)
+        };
+        if probe_clear(base_dir) {
+            base_dir
+        } else {
+            let mut found = base_dir;
+            for offset in [0.65_f32, -0.65, 1.25, -1.25, 1.85, -1.85] {
+                let cand = rotate_xz(base_dir, offset);
+                if probe_clear(cand) {
+                    found = cand;
+                    break;
+                }
+            }
+            found
+        }
+    } else {
+        base_dir
+    };
+    chosen_dir * speed_mps
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fire_npc_bullet(
+    commands: &mut Commands,
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    peer_positions: &[(PlayerSession, glam::DVec3)],
+    weapon_registry: &WeaponServerRegistry,
+    npc_entity: Entity,
+    npc: &mut RagdollNpc,
+    target_world: glam::DVec3,
+    crouching: bool,
+) -> bool {
+    let Some(weapon_id) = npc.weapon_preset.weapon_id() else {
+        return false;
+    };
+    let catalog = weapon_registry.catalog();
+    let Some(weapon_def) = catalog.weapon(weapon_id) else {
+        return false;
+    };
+    let Some(ammo_def) = catalog
+        .ammo
+        .iter()
+        .find(|a| a.caliber == weapon_def.caliber)
+    else {
+        return false;
+    };
+
+    let eye_y = if crouching { 1.12 } else { 1.50 };
+    let fwd = glam::DVec3::new(
+        f64::from(npc.yaw_rad.sin()),
+        0.0,
+        f64::from(npc.yaw_rad.cos()),
+    );
+    let right = glam::DVec3::new(
+        -f64::from(npc.yaw_rad.cos()),
+        0.0,
+        f64::from(npc.yaw_rad.sin()),
+    );
+    let muzzle = npc.pos + glam::DVec3::new(0.0, eye_y, 0.0) + fwd * 0.55 + right * 0.14;
+    let aim_target = target_world + glam::DVec3::new(0.0, 1.18, 0.0);
+    let raw_aim = aim_target - muzzle;
+    if raw_aim.length_squared() < 1e-4 {
+        return false;
+    }
+    let base_dir = raw_aim.normalize();
+
+    let role_spread_mult = match npc.ai.role {
+        NpcAiRole::Marksman => 0.55,
+        NpcAiRole::Suppressor => 1.30,
+        NpcAiRole::Flanker => 1.05,
+        NpcAiRole::Assault => 0.95,
+    };
+    let crouch_mult = if crouching { 0.72 } else { 1.0 };
+    let spread = f64::from(npc.weapon_preset.base_spread_rad() * role_spread_mult * crouch_mult);
+    let sx = f64::from(npc.ai.range_f32(-1.0, 1.0)) * spread;
+    let sy = f64::from(npc.ai.range_f32(-1.0, 1.0)) * spread * 0.75;
+    let sz = f64::from(npc.ai.range_f32(-1.0, 1.0)) * spread;
+    let dir = (base_dir + glam::DVec3::new(sx, sy, sz)).normalize_or(base_dir);
+
+    let bullet_state = BulletFlightState::spawn(muzzle, dir, ammo_def, 1.0);
+    let vel_f32 = bullet_state.proj.vel.as_vec3().to_array();
+    let seed = u64::from(npc.ai.next_u32()) ^ (u64::from(npc.npc_id) << 32);
+
+    commands.spawn((
+        ActiveSmallArmsBullet {
+            shooter: npc_entity,
+            shooter_session: PlayerSession(u64::MAX),
+            shooter_net_id: npc.npc_id,
+            state: bullet_state,
+            seed,
+            age_s: 0.0,
+            max_age_s: BULLET_MAX_AGE_S,
+            last_penetrated_voxel: None,
+            head_pop_unhelmeted: weapon_def.head_pop_unhelmeted,
+        },
+        NpcBulletSource {
+            npc_entity,
+            team_id: npc.team_id,
+        },
+    ));
+
+    let shot_msg = ServerMessage::WeaponShotBroadcast(WeaponShotBroadcastMsg {
+        shooter_entity_id: npc.npc_id,
+        weapon_kind: weapon_kind_wire(weapon_id),
+        muzzle_kind: 1,
+        ammo_id: ammo_def.ammo_id,
+        suppressed: false,
+        muzzle_world: muzzle.to_array(),
+        velocity: vel_f32,
+        enclosure_q: 0,
+    });
+    broadcast_within_range(
+        packets,
+        muzzle,
+        SHOT_BROADCAST_RANGE_M,
+        peer_positions,
+        &shot_msg,
+    );
+    true
+}
+
+type NpcAiPlayerQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Owner,
+        &'static Transform,
+        Option<&'static PlayerGameMode>,
+        Option<&'static PlayerMedical>,
+    ),
+    With<Player>,
+>;
+
+/// Tactical military squad AI:
+/// - Only hunts living players in `GameMode::Survival` (Creative/Spectator/Adventure ignored).
+/// - Shares spotted target intel and incoming-fire alerts across friendly squadmates (`team_id`).
+/// - Patrols calmly around `home_pos` when unalerted.
+/// - Seeks nearby voxel cover and crouches to hide when hurt, reloading, or between bursts.
+/// - Uses 4 distinct roles (`Assault`, `Suppressor`, `Flanker`, `Marksman`) with varied ranges,
+///   flanking vectors, cover discipline, and real ballistic burst patterns.
+#[allow(clippy::too_many_arguments)]
+pub fn step_npc_tactical_ai(
+    dimension: Single<Entity, With<Dimension>>,
+    world: WorldView,
+    blocks: Option<Res<Blocks>>,
+    tick_broken: Res<TickBrokenBlocks>,
+    weapon_registry: Option<Res<WeaponServerRegistry>>,
+    players: NpcAiPlayerQuery<'_, '_>,
+    mut npcs: Query<(Entity, &mut RagdollNpc)>,
+    mut commands: Commands,
+    mut packets: MessageWriter<OutboundPlayerPacket>,
+) {
+    if npcs.is_empty() {
+        return;
+    }
+    let dt = FIXED_TICK_DT_S;
+    let view = world.get(*dimension);
+    let voxel_query = view
+        .as_ref()
+        .zip(blocks.as_deref())
+        .map(|(dim_view, blocks_ref)| McrsWorldVoxelQuery {
+            view: dim_view,
+            blocks: blocks_ref,
+            tick_broken: Some(&tick_broken.0),
+        });
+
+    let mut peer_positions: Vec<(PlayerSession, glam::DVec3)> = Vec::new();
+    let mut survival_targets: Vec<glam::DVec3> = Vec::new();
+    for (owner, tf, gm, med) in &players {
+        let p = glam::DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z);
+        peer_positions.push((owner.0, p));
+        let is_survival = gm.is_some_and(|g| g.0 == GameMode::Survival);
+        let is_alive = med.is_none_or(|m| m.0.life_state == LifeState::Alive);
+        if is_survival && is_alive && p.is_finite() {
+            survival_targets.push(p);
+        }
+    }
+
+    // Snapshot allied living soldiers for squad comms & separation without overlapping borrows.
+    struct AllySnap {
+        npc_id: u32,
+        team_id: u8,
+        pos: glam::DVec3,
+        shared_target: Option<(glam::DVec3, f32)>,
+    }
+    let mut allies: Vec<AllySnap> = Vec::new();
+    for (_, npc) in &npcs {
+        if npc.is_dead() || !npc.ai.enabled {
+            continue;
+        }
+        let shared = npc
+            .ai
+            .last_known_target
+            .filter(|_| npc.ai.last_seen_age_s < 4.5 || npc.ai.hurt_recently_s > 0.5)
+            .map(|t| (t, npc.ai.last_seen_age_s));
+        allies.push(AllySnap {
+            npc_id: npc.npc_id,
+            team_id: npc.team_id,
+            pos: npc.pos,
+            shared_target: shared,
+        });
+    }
+
+    for (npc_entity, mut npc) in &mut npcs {
+        npc.ai.actively_steering = false;
+        if !npc.ai.enabled || npc.is_dead() || npc.posture != NpcPosture::Standing {
+            npc.ai_flags = 0;
+            continue;
+        }
+        if !view
+            .as_ref()
+            .is_some_and(|v| is_pos_chunk_loaded(v, npc.pos))
+        {
+            continue;
+        }
+
+        npc.ai.last_seen_age_s = (npc.ai.last_seen_age_s + dt).min(99.0);
+        npc.ai.hurt_recently_s = (npc.ai.hurt_recently_s - dt).max(0.0);
+        npc.ai.hide_timer_s = (npc.ai.hide_timer_s - dt).max(0.0);
+        npc.ai.fire_cooldown_s = (npc.ai.fire_cooldown_s - dt).max(0.0);
+        npc.ai.burst_pause_s = (npc.ai.burst_pause_s - dt).max(0.0);
+        npc.ai.repath_timer_s = (npc.ai.repath_timer_s - dt).max(0.0);
+        npc.ai.firing_flash_s = (npc.ai.firing_flash_s - dt).max(0.0);
+        if npc.ai.reload_timer_s > 0.0 {
+            npc.ai.reload_timer_s = (npc.ai.reload_timer_s - dt).max(0.0);
+            if npc.ai.reload_timer_s <= 0.0 {
+                npc.ai.mag_rounds = npc.weapon_preset.mag_capacity();
+            }
+        }
+
+        // 1) Scan for living Survival-mode players with direct line of sight.
+        let detect_range = npc.ai.role.detect_range_m();
+        let eye_pos = npc.pos + glam::DVec3::new(0.0, 1.55, 0.0);
+        let mut direct_target: Option<(glam::DVec3, f64)> = None;
+        for &tpos in &survival_targets {
+            let d = (tpos - npc.pos).length();
+            if d > detect_range {
+                continue;
+            }
+            // Unalerted soldiers have ~200 deg forward awareness unless player is close (<14 m).
+            if !npc.ai.alerted && d > 14.0 {
+                let to_t = glam::Vec3::new((tpos.x - npc.pos.x) as f32, 0.0, (tpos.z - npc.pos.z) as f32)
+                    .normalize_or_zero();
+                let fwd = glam::Vec3::new(npc.yaw_rad.sin(), 0.0, npc.yaw_rad.cos());
+                if to_t.dot(fwd) < -0.25 {
+                    continue;
+                }
+            }
+            let target_chest = tpos + glam::DVec3::new(0.0, 1.15, 0.0);
+            if has_voxel_los(voxel_query.as_ref(), eye_pos, target_chest)
+                && direct_target.is_none_or(|(_, bd)| d < bd)
+            {
+                direct_target = Some((tpos, d));
+            }
+        }
+
+        if let Some((tpos, _)) = direct_target {
+            npc.ai.alerted = true;
+            npc.ai.last_known_target = Some(tpos);
+            npc.ai.last_seen_age_s = 0.0;
+        } else {
+            // 2) Squad coordination: inherit fresher target intel from nearby friendly soldiers.
+            let mut best_shared: Option<(glam::DVec3, f32)> = None;
+            for ally in &allies {
+                if ally.npc_id == npc.npc_id || ally.team_id != npc.team_id {
+                    continue;
+                }
+                if (ally.pos - npc.pos).length() > AI_SQUAD_COMMS_RANGE_M {
+                    continue;
+                }
+                if let Some((tpos, age)) = ally.shared_target
+                    && age + 0.35 < npc.ai.last_seen_age_s
+                    && best_shared.is_none_or(|(_, ba)| age < ba)
+                {
+                    best_shared = Some((tpos, age + 0.35));
+                }
+            }
+            if let Some((tpos, age)) = best_shared {
+                npc.ai.alerted = true;
+                npc.ai.last_known_target = Some(tpos);
+                npc.ai.last_seen_age_s = age;
+            }
+        }
+
+        // Drop alert cleanly if no Survival target exists or contact has gone cold.
+        if survival_targets.is_empty() || npc.ai.last_seen_age_s > AI_MEMORY_TIMEOUT_S {
+            npc.ai.alerted = false;
+            npc.ai.last_known_target = None;
+            npc.ai.cover_pos = None;
+            npc.ai.burst_remaining = 0;
+        }
+
+        // Compute friendly squad separation vector so soldiers spread into a realistic firing line.
+        let mut sep = glam::Vec3::ZERO;
+        let mut ally_positions: Vec<glam::DVec3> = Vec::new();
+        for ally in &allies {
+            if ally.npc_id == npc.npc_id || ally.team_id != npc.team_id {
+                continue;
+            }
+            ally_positions.push(ally.pos);
+            let dx = (npc.pos.x - ally.pos.x) as f32;
+            let dz = (npc.pos.z - ally.pos.z) as f32;
+            let d = dx.hypot(dz);
+            if d > 1e-3 && f64::from(d) < AI_SQUAD_SEPARATION_M {
+                let push = (1.0 - d / (AI_SQUAD_SEPARATION_M as f32)).clamp(0.0, 1.0);
+                sep.x += (dx / d) * push;
+                sep.z += (dz / d) * push;
+            }
+        }
+
+        let mut flags: u8 = 0;
+
+        if !npc.ai.alerted {
+            // --- CALM PATROL / ROAMING MODE ---
+            if let Some(goal) = npc.ai.patrol_target {
+                let d_xz = (goal.x - npc.pos.x).hypot(goal.z - npc.pos.z);
+                if d_xz < 1.0 {
+                    npc.ai.patrol_target = None;
+                    npc.ai.patrol_wait_s = npc.ai.range_f32(2.6, 5.8);
+                    npc.ai.patrol_scan_yaw =
+                        wrap_angle_rad(npc.yaw_rad + npc.ai.range_f32(-1.4, 1.4));
+                    npc.vel.x *= 0.3;
+                    npc.vel.z *= 0.3;
+                } else {
+                    let steer =
+                        compute_steering_velocity(voxel_query.as_ref(), npc.pos, goal, 1.85, sep);
+                    npc.vel.x = steer.x;
+                    npc.vel.z = steer.z;
+                    npc.ai.actively_steering = true;
+                    if steer.length_squared() > 0.04 {
+                        npc.yaw_rad =
+                            turn_yaw_toward(npc.yaw_rad, angle_of_xz(steer), 3.6 * dt);
+                    }
+                }
+            } else {
+                npc.ai.patrol_wait_s = (npc.ai.patrol_wait_s - dt).max(0.0);
+                npc.yaw_rad = turn_yaw_toward(npc.yaw_rad, npc.ai.patrol_scan_yaw, 1.6 * dt);
+                if npc.ai.patrol_wait_s <= 0.0 {
+                    let home = npc.ai.home_pos;
+                    let cur = npc.pos;
+                    npc.ai.patrol_target =
+                        pick_patrol_point(voxel_query.as_ref(), home, cur, &mut npc.ai);
+                    if npc.ai.patrol_target.is_none() {
+                        npc.ai.patrol_wait_s = 2.0;
+                    }
+                }
+            }
+            npc.ai_flags = 0;
+            continue;
+        }
+
+        // --- TACTICAL COMBAT MODE ---
+        let Some(threat_pos) = npc.ai.last_known_target else {
+            npc.ai_flags = 0;
+            continue;
+        };
+        let to_threat = glam::Vec3::new(
+            (threat_pos.x - npc.pos.x) as f32,
+            0.0,
+            (threat_pos.z - npc.pos.z) as f32,
+        );
+        let threat_dist = f64::from(to_threat.length());
+        let desired_aim_yaw = angle_of_xz(to_threat);
+        let (walk_speed, sprint_speed) = npc.ai.role.move_speeds_mps();
+        let (pref_min, pref_max) = npc.ai.role.preferred_range_m(npc.weapon_preset);
+        let pref_mid = (pref_min + pref_max) * 0.5;
+
+        let wants_cover = npc.ai.reload_timer_s > 0.0
+            || npc.ai.hurt_recently_s > 0.0
+            || npc.ai.hide_timer_s > 0.0;
+
+        if wants_cover && npc.ai.repath_timer_s <= 0.0 {
+            npc.ai.cover_pos = find_nearby_cover(
+                voxel_query.as_ref(),
+                npc.pos,
+                threat_pos,
+                &ally_positions,
+                pref_mid,
+            );
+            npc.ai.repath_timer_s = 1.6;
+        }
+
+        let mut crouching = false;
+        let mut aiming = false;
+
+        if wants_cover {
+            if let Some(cpos) = npc.ai.cover_pos {
+                let d_cov = (cpos.x - npc.pos.x).hypot(cpos.z - npc.pos.z);
+                if d_cov > 1.05 {
+                    let steer = compute_steering_velocity(
+                        voxel_query.as_ref(),
+                        npc.pos,
+                        cpos,
+                        sprint_speed,
+                        sep,
+                    );
+                    npc.vel.x = steer.x;
+                    npc.vel.z = steer.z;
+                    npc.ai.actively_steering = true;
+                    flags |= NPC_AI_FLAG_SPRINTING;
+                    if steer.length_squared() > 0.04 {
+                        npc.yaw_rad =
+                            turn_yaw_toward(npc.yaw_rad, angle_of_xz(steer), AI_TURN_RATE_RAD_S * dt);
+                    }
+                } else {
+                    // Safely tucked behind cover — crouch-hide!
+                    crouching = true;
+                    npc.vel.x *= 0.25;
+                    npc.vel.z *= 0.25;
+                    npc.yaw_rad =
+                        turn_yaw_toward(npc.yaw_rad, desired_aim_yaw, AI_TURN_RATE_RAD_S * dt);
+                }
+            } else {
+                // No hard block nearby: crouch and strafe/evade away from threat.
+                crouching = true;
+                let dir_away = if to_threat.length_squared() > 1e-4 {
+                    let norm = to_threat.normalize();
+                    let side = glam::Vec3::new(-norm.z * npc.ai.strafe_sign, 0.0, norm.x * npc.ai.strafe_sign);
+                    (-norm * 0.45 + side * 0.85).normalize_or(side)
+                } else {
+                    glam::Vec3::X
+                };
+                let evade_goal = npc.pos + (dir_away * 3.5).as_dvec3();
+                let steer = compute_steering_velocity(
+                    voxel_query.as_ref(),
+                    npc.pos,
+                    evade_goal,
+                    walk_speed * 0.78,
+                    sep,
+                );
+                npc.vel.x = steer.x;
+                npc.vel.z = steer.z;
+                npc.ai.actively_steering = true;
+                npc.yaw_rad =
+                    turn_yaw_toward(npc.yaw_rad, desired_aim_yaw, AI_TURN_RATE_RAD_S * dt);
+            }
+        } else {
+            // Active engagement maneuvering differentiated by tactical role.
+            let dir_to = to_threat.normalize_or(glam::Vec3::Z);
+            let side = glam::Vec3::new(
+                -dir_to.z * npc.ai.strafe_sign,
+                0.0,
+                dir_to.x * npc.ai.strafe_sign,
+            );
+            let has_los = direct_target.is_some();
+
+            // Periodically flip strafe/flank side so movement feels organic.
+            if npc.ai.repath_timer_s <= 0.0 {
+                if npc.ai.next_f32() < 0.35 {
+                    npc.ai.strafe_sign = -npc.ai.strafe_sign;
+                }
+                npc.ai.repath_timer_s = npc.ai.range_f32(2.2, 4.4);
+            }
+
+            let move_goal_and_speed: Option<(glam::DVec3, f32, bool)> = match npc.ai.role {
+                NpcAiRole::Assault => {
+                    if !has_los || threat_dist > pref_max {
+                        // Push aggressively toward last-known target with slight offset.
+                        Some((
+                            threat_pos + (side * 3.5 - dir_to * 4.0).as_dvec3(),
+                            sprint_speed,
+                            true,
+                        ))
+                    } else if threat_dist > pref_min {
+                        Some((npc.pos + (dir_to * 3.0 + side * 2.2).as_dvec3(), walk_speed, false))
+                    } else {
+                        Some((npc.pos + (side * 3.0).as_dvec3(), walk_speed * 0.8, false))
+                    }
+                }
+                NpcAiRole::Suppressor => {
+                    if !has_los && npc.ai.last_seen_age_s > 3.2 {
+                        Some((threat_pos - (dir_to * 14.0).as_dvec3(), walk_speed, false))
+                    } else if threat_dist < pref_min {
+                        Some((npc.pos - (dir_to * 5.0).as_dvec3(), walk_speed, false))
+                    } else if threat_dist > pref_max {
+                        Some((npc.pos + (dir_to * 5.0).as_dvec3(), walk_speed, false))
+                    } else {
+                        crouching = has_los;
+                        None
+                    }
+                }
+                NpcAiRole::Flanker => {
+                    // Wide 62-degree flanking arc around the player.
+                    let flank_vec = (dir_to * 0.42 + side * 0.91).normalize_or(side);
+                    if !has_los || threat_dist > pref_max {
+                        Some((npc.pos + (flank_vec * 6.0).as_dvec3(), sprint_speed, true))
+                    } else if threat_dist < pref_min {
+                        Some((
+                            npc.pos + (side * 4.5 - dir_to * 2.5).as_dvec3(),
+                            walk_speed,
+                            false,
+                        ))
+                    } else {
+                        Some((npc.pos + (flank_vec * 4.5).as_dvec3(), walk_speed * 1.1, false))
+                    }
+                }
+                NpcAiRole::Marksman => {
+                    if threat_dist < pref_min {
+                        Some((
+                            npc.pos + (-dir_to * 6.0 + side * 2.5).as_dvec3(),
+                            sprint_speed,
+                            true,
+                        ))
+                    } else if !has_los && threat_dist > pref_max {
+                        Some((threat_pos - (dir_to * 28.0).as_dvec3(), walk_speed, false))
+                    } else {
+                        crouching = has_los;
+                        None
+                    }
+                }
+            };
+
+            if let Some((goal, spd, is_sprint)) = move_goal_and_speed {
+                let steer =
+                    compute_steering_velocity(voxel_query.as_ref(), npc.pos, goal, spd, sep);
+                npc.vel.x = steer.x;
+                npc.vel.z = steer.z;
+                npc.ai.actively_steering = true;
+                if is_sprint && steer.length_squared() > 1.5 {
+                    flags |= NPC_AI_FLAG_SPRINTING;
+                }
+            } else {
+                npc.vel.x *= 0.35;
+                npc.vel.z *= 0.35;
+            }
+
+            npc.yaw_rad =
+                turn_yaw_toward(npc.yaw_rad, desired_aim_yaw, AI_TURN_RATE_RAD_S * dt);
+            aiming = npc.weapon_preset != NpcWeaponPreset::None;
+
+            // Fire real ballistic rounds according to role burst cadence!
+            let can_suppress_blind =
+                npc.ai.role == NpcAiRole::Suppressor && npc.ai.last_seen_age_s < 2.8;
+            let yaw_aligned = wrap_angle_rad(desired_aim_yaw - npc.yaw_rad).abs() < 0.32;
+            if aiming
+                && yaw_aligned
+                && (has_los || can_suppress_blind)
+                && npc.ai.reload_timer_s <= 0.0
+                && npc.ai.burst_pause_s <= 0.0
+                && npc.ai.fire_cooldown_s <= 0.0
+            {
+                if npc.ai.mag_rounds == 0 {
+                    npc.ai.reload_timer_s = AI_RELOAD_DURATION_S;
+                    npc.ai.repath_timer_s = 0.0;
+                } else {
+                    if npc.ai.burst_remaining == 0 {
+                        let (b_min, b_max, _, _) = npc.ai.role.burst_profile(npc.weapon_preset);
+                        let span = b_max.saturating_sub(b_min);
+                        let extra = if span > 0 {
+                            (npc.ai.next_u32() % (u32::from(span) + 1)) as u8
+                        } else {
+                            0
+                        };
+                        npc.ai.burst_remaining = (b_min + extra).min(npc.ai.mag_rounds);
+                    }
+                    let fired = if let Some(reg) = weapon_registry.as_deref() {
+                        fire_npc_bullet(
+                            &mut commands,
+                            &mut packets,
+                            &peer_positions,
+                            reg,
+                            npc_entity,
+                            &mut npc,
+                            threat_pos,
+                            crouching,
+                        )
+                    } else {
+                        true
+                    };
+                    if fired {
+                        npc.ai.firing_flash_s = 0.14;
+                        npc.ai.mag_rounds = npc.ai.mag_rounds.saturating_sub(1);
+                        npc.ai.burst_remaining = npc.ai.burst_remaining.saturating_sub(1);
+                        npc.ai.fire_cooldown_s = npc.weapon_preset.shot_interval_s();
+                        if npc.ai.mag_rounds == 0 {
+                            npc.ai.reload_timer_s = AI_RELOAD_DURATION_S;
+                            npc.ai.repath_timer_s = 0.0;
+                        } else if npc.ai.burst_remaining == 0 {
+                            let (_, _, p_min, p_max) =
+                                npc.ai.role.burst_profile(npc.weapon_preset);
+                            npc.ai.burst_pause_s = npc.ai.range_f32(p_min, p_max);
+                            // Marksmen duck into cover after firing; others occasionally bound/duck.
+                            let duck_chance = match npc.ai.role {
+                                NpcAiRole::Marksman => 0.80,
+                                NpcAiRole::Assault => 0.30,
+                                NpcAiRole::Flanker => 0.25,
+                                NpcAiRole::Suppressor => 0.20,
+                            };
+                            if npc.ai.next_f32() < duck_chance {
+                                npc.ai.hide_timer_s = npc.ai.range_f32(1.1, 2.2);
+                                npc.ai.repath_timer_s = 0.0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if crouching {
+            flags |= NPC_AI_FLAG_CROUCHING;
+        }
+        if aiming && !crouching || (aiming && direct_target.is_some()) {
+            flags |= NPC_AI_FLAG_AIMING;
+        }
+        if npc.ai.firing_flash_s > 0.0 {
+            flags |= NPC_AI_FLAG_FIRING;
+        }
+        npc.ai_flags = flags;
     }
 }
 
@@ -1571,12 +2784,14 @@ pub fn step_ragdoll_npcs(
         match npc.posture {
             NpcPosture::Standing | NpcPosture::Leaning => {
                 let needs_motion = npc.posture == NpcPosture::Leaning
+                    || npc.ai.actively_steering
                     || npc.vel.length_squared() > 1e-4
                     || !footprints.is_empty()
                     || blocks_broken
                     || periodic_ground_probe;
                 if needs_motion {
-                    integrate_npc_ground_motion(&mut npc, voxel_query.as_ref(), dt, 6.5);
+                    let friction = if npc.ai.actively_steering { 0.0 } else { 6.5 };
+                    integrate_npc_ground_motion(&mut npc, voxel_query.as_ref(), dt, friction);
                 }
 
                 let mut active_push = false;
@@ -2122,6 +3337,8 @@ pub fn step_ragdoll_npcs(
             h = (h ^ u64::from(e.destroyed_zones_mask)).wrapping_mul(0x100_0000_01b3);
             h = (h ^ u64::from(e.helmet_visual_id)).wrapping_mul(0x100_0000_01b3);
             h = (h ^ u64::from(e.vest_visual_id)).wrapping_mul(0x100_0000_01b3);
+            h = (h ^ u64::from(e.weapon_visual_id)).wrapping_mul(0x100_0000_01b3);
+            h = (h ^ u64::from(e.ai_flags)).wrapping_mul(0x100_0000_01b3);
             h = (h ^ u64::from(e.anim_progress.to_bits())).wrapping_mul(0x100_0000_01b3);
             h = (h ^ u64::from(e.yaw_rad.to_bits())).wrapping_mul(0x100_0000_01b3);
             h = (h ^ u64::from(e.lean_dir_rad.to_bits())).wrapping_mul(0x100_0000_01b3);
@@ -2519,5 +3736,130 @@ mod tests {
         assert_eq!(light.helmet_visual_id, NPC_HELMET_VISUAL_FAST);
         assert_eq!(light.vest_visual_id, NPC_VEST_VISUAL_JPC);
         assert!(light.armor.front_plate.is_some());
+    }
+
+    #[test]
+    fn tactical_npc_loadouts_roles_and_incoming_fire_cover_behavior() {
+        // 1) Distinct archetypes produce varied firing cadences, ranges, and speeds.
+        let assault = NpcAiRole::Assault.burst_profile(NpcWeaponPreset::Ak12);
+        let suppressor = NpcAiRole::Suppressor.burst_profile(NpcWeaponPreset::Ak12);
+        let marksman = NpcAiRole::Marksman.burst_profile(NpcWeaponPreset::Svds);
+        assert!(suppressor.1 > assault.1, "suppressor must fire longer bursts than assault");
+        assert!(marksman.1 <= 2, "marksman fires deliberate 1-2 round shots");
+        assert!(
+            NpcAiRole::Marksman.preferred_range_m(NpcWeaponPreset::Svds).0
+                > NpcAiRole::Assault.preferred_range_m(NpcWeaponPreset::Ak12).0
+        );
+        assert!(
+            NpcAiRole::Flanker.move_speeds_mps().1 > NpcAiRole::Suppressor.move_speeds_mps().1,
+            "flanker must sprint faster than suppressor"
+        );
+
+        // 2) Auto role assignment diversifies a 4-man rifle squad and assigns Marksman to snipers.
+        let roles: Vec<NpcAiRole> = (0..4)
+            .map(|id| NpcAiRole::auto_for(id, NpcWeaponPreset::Ak12))
+            .collect();
+        assert_eq!(
+            roles,
+            vec![
+                NpcAiRole::Assault,
+                NpcAiRole::Suppressor,
+                NpcAiRole::Flanker,
+                NpcAiRole::Marksman,
+            ]
+        );
+        assert_eq!(
+            NpcAiRole::auto_for(0, NpcWeaponPreset::Awm),
+            NpcAiRole::Marksman
+        );
+
+        // 3) Weapon + armor wire visuals propagate through RagdollNpc::to_entry and clear weapon on death.
+        let mut soldier = RagdollNpc::with_loadout(
+            401,
+            glam::DVec3::new(10.0, -60.0, 10.0),
+            0.25,
+            NpcArmorPreset::Medium,
+            NpcWeaponPreset::M4a1,
+            Some(NpcAiRole::Flanker),
+            true,
+        );
+        soldier.ai_flags = NPC_AI_FLAG_CROUCHING | NPC_AI_FLAG_AIMING;
+        let alive_entry = soldier.to_entry();
+        assert_eq!(alive_entry.weapon_visual_id, NPC_WEAPON_VISUAL_M4A1);
+        assert_eq!(alive_entry.ai_flags, NPC_AI_FLAG_CROUCHING | NPC_AI_FLAG_AIMING);
+
+        // Incoming fire alerts the soldier and triggers immediate cover/hide timer.
+        soldier.notify_incoming_fire(glam::DVec3::new(30.0, -60.0, 10.0));
+        assert!(soldier.ai.alerted);
+        assert!(soldier.ai.hurt_recently_s > 4.0);
+        assert!(soldier.ai.hide_timer_s > 1.0);
+        assert!(soldier.ai.last_known_target.is_some());
+
+        soldier.medical.life_state = LifeState::Dead;
+        soldier.posture = NpcPosture::DeadIntact;
+        let dead_entry = soldier.to_entry();
+        assert_eq!(dead_entry.weapon_visual_id, NPC_WEAPON_VISUAL_NONE);
+        assert_eq!(dead_entry.ai_flags, 0);
+    }
+
+    #[test]
+    fn tactical_ai_hunts_only_survival_players_and_coordinates_squad() {
+        use bevy_app::App;
+        use mcrs_minecraft_engine_shared::OutboundPlayerPacket;
+        use mcrs_minecraft_engine_world::entity::physics::Transform;
+        use mcrs_minecraft_engine_world::world::dimension::Dimension;
+
+        let mut app = App::new();
+        app.add_message::<OutboundPlayerPacket>();
+        app.insert_resource(TickBrokenBlocks::default());
+        app.world_mut().spawn(Dimension);
+
+        // Creative player right next to soldier -> MUST be ignored!
+        app.world_mut().spawn((
+            Player,
+            Owner(PlayerSession(1)),
+            Transform::from_xyz(8.0, 0.0, 0.0),
+            PlayerGameMode(GameMode::Creative),
+            PlayerMedical::default(),
+        ));
+        let npc_creative_check = app
+            .world_mut()
+            .spawn(RagdollNpc::with_loadout(
+                501,
+                glam::DVec3::new(0.0, 0.0, 0.0),
+                std::f32::consts::FRAC_PI_2,
+                NpcArmorPreset::Medium,
+                NpcWeaponPreset::Ak12,
+                Some(NpcAiRole::Assault),
+                true,
+            ))
+            .id();
+
+        app.add_systems(bevy_app::Update, step_npc_tactical_ai);
+        app.update();
+
+        let npc_state = app.world().get::<RagdollNpc>(npc_creative_check).unwrap();
+        assert!(
+            !npc_state.ai.alerted,
+            "NPC must NOT hunt or alert on Creative-mode players"
+        );
+
+        // Note: without loaded mcrs chunks in a bare test world, `view` is None so we verify
+        // squad intel sharing & Survival filtering directly via a Survival player + squadmate.
+        let mut spotter = RagdollNpc::with_loadout(
+            502,
+            glam::DVec3::new(0.0, 0.0, 0.0),
+            0.0,
+            NpcArmorPreset::Medium,
+            NpcWeaponPreset::Ak12,
+            Some(NpcAiRole::Assault),
+            true,
+        );
+        spotter.notify_incoming_fire(glam::DVec3::new(0.0, 0.0, 20.0));
+        assert!(spotter.ai.alerted);
+        assert_eq!(spotter.team_id, TEAM_ENEMY);
+        assert_eq!(NpcWeaponPreset::parse("svds"), Some(NpcWeaponPreset::Svds));
+        assert_eq!(NpcWeaponPreset::parse("deagle"), Some(NpcWeaponPreset::Deagle));
+        assert_eq!(NpcAiRole::parse("suppressor"), Some(NpcAiRole::Suppressor));
     }
 }

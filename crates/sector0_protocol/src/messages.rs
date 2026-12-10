@@ -775,6 +775,20 @@ pub const NPC_VEST_VISUAL_6B45: u8 = 1;
 pub const NPC_VEST_VISUAL_JPC: u8 = 2;
 pub const MAX_NPC_VEST_VISUAL: u8 = NPC_VEST_VISUAL_JPC;
 
+pub const NPC_WEAPON_VISUAL_NONE: u8 = 0;
+pub const NPC_WEAPON_VISUAL_AK12: u8 = 1;
+pub const NPC_WEAPON_VISUAL_M4A1: u8 = 2;
+pub const NPC_WEAPON_VISUAL_AWM: u8 = 3;
+pub const NPC_WEAPON_VISUAL_SVDS: u8 = 4;
+pub const NPC_WEAPON_VISUAL_GLOCK17: u8 = 5;
+pub const NPC_WEAPON_VISUAL_DEAGLE: u8 = 6;
+pub const MAX_NPC_WEAPON_VISUAL: u8 = NPC_WEAPON_VISUAL_DEAGLE;
+
+pub const NPC_AI_FLAG_CROUCHING: u8 = 1 << 0;
+pub const NPC_AI_FLAG_AIMING: u8 = 1 << 1;
+pub const NPC_AI_FLAG_FIRING: u8 = 1 << 2;
+pub const NPC_AI_FLAG_SPRINTING: u8 = 1 << 3;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RagdollNpcEntry {
     pub npc_id: u32,
@@ -789,6 +803,8 @@ pub struct RagdollNpcEntry {
     pub event_seq: u16,
     pub helmet_visual_id: u8,
     pub vest_visual_id: u8,
+    pub weapon_visual_id: u8,
+    pub ai_flags: u8,
 }
 
 #[derive(Debug, Clone, PartialEq)]

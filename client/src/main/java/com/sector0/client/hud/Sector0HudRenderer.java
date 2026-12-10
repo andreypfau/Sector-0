@@ -377,6 +377,21 @@ public final class Sector0HudRenderer {
 		}
 	}
 
+	private static volatile boolean recordingHudHidden;
+
+	public static boolean isRecordingHudHidden() {
+		return recordingHudHidden;
+	}
+
+	public static boolean toggleRecordingHudHidden() {
+		recordingHudHidden = !recordingHudHidden;
+		return recordingHudHidden;
+	}
+
+	public static void setRecordingHudHidden(boolean hidden) {
+		recordingHudHidden = hidden;
+	}
+
 	private Sector0HudRenderer() {
 	}
 
@@ -651,7 +666,7 @@ public final class Sector0HudRenderer {
 		OpticsState optics,
 		VehicleInputController controller
 	) {
-		if (ArtilleryStrategicCamera.shared().isActive()) {
+		if (ArtilleryStrategicCamera.shared().isActive() || recordingHudHidden) {
 			return;
 		}
 		Minecraft client = Minecraft.getInstance();

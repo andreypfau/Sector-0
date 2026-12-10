@@ -662,6 +662,7 @@ public final class Sector0ClientMod implements ClientModInitializer {
 				INPUT_CONTROLLER.setLocalPlayerEntityId(entityId);
 			}
 			if (client.level != null && !client.isPaused()) {
+				pollRecordingHudToggleKey(client);
 				LevelSolidBlockQuery solidQuery = new LevelSolidBlockQuery(client.level);
 				WORLD_STATE.tick(0.05f, solidQuery, ASSET_REGISTRY);
 				Sector0Keybinds.stepParkourEndTick(client, solidQuery);
@@ -751,6 +752,26 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		});
 		QaBridgeServer.startIfEnabled();
 		LOGGER.info("Sector-0 Fabric client initialized");
+	}
+
+	private static boolean prevBackslashHudKeyDown;
+
+	private static void pollRecordingHudToggleKey(Minecraft client) {
+		if (client == null || client.getWindow() == null || client.player == null) {
+			prevBackslashHudKeyDown = false;
+			return;
+		}
+		if (client.gui != null && client.gui.screen() != null) {
+			prevBackslashHudKeyDown = false;
+			return;
+		}
+		boolean down = com.mojang.blaze3d.platform.InputConstants.isKeyDown(
+			com.mojang.blaze3d.platform.InputConstants.KEY_BACKSLASH
+		);
+		if (down && !prevBackslashHudKeyDown) {
+			Sector0HudRenderer.toggleRecordingHudHidden();
+		}
+		prevBackslashHudKeyDown = down;
 	}
 
 	private static void tickLocalWeaponTimers(Minecraft client) {

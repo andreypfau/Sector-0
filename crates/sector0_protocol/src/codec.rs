@@ -2841,8 +2841,16 @@ fn encode_ragdoll_npc_batch(w: &mut Writer, m: &RagdollNpcBatchMsg) -> Result<()
                 value: entry.vest_visual_id,
             });
         }
+        if entry.weapon_visual_id > crate::messages::MAX_NPC_WEAPON_VISUAL {
+            return Err(ProtocolError::InvalidTag {
+                field: "weapon_visual_id",
+                value: entry.weapon_visual_id,
+            });
+        }
         w.write_u8(entry.helmet_visual_id);
         w.write_u8(entry.vest_visual_id);
+        w.write_u8(entry.weapon_visual_id);
+        w.write_u8(entry.ai_flags);
     }
     Ok(())
 }
@@ -2882,6 +2890,14 @@ fn decode_ragdoll_npc_batch(r: &mut Reader<'_>) -> Result<RagdollNpcBatchMsg, Pr
                 value: vest_visual_id,
             });
         }
+        let weapon_visual_id = r.read_u8()?;
+        if weapon_visual_id > crate::messages::MAX_NPC_WEAPON_VISUAL {
+            return Err(ProtocolError::InvalidTag {
+                field: "weapon_visual_id",
+                value: weapon_visual_id,
+            });
+        }
+        let ai_flags = r.read_u8()?;
         npcs.push(RagdollNpcEntry {
             npc_id,
             pos,
@@ -2895,6 +2911,8 @@ fn decode_ragdoll_npc_batch(r: &mut Reader<'_>) -> Result<RagdollNpcBatchMsg, Pr
             event_seq,
             helmet_visual_id,
             vest_visual_id,
+            weapon_visual_id,
+            ai_flags,
         });
     }
     Ok(RagdollNpcBatchMsg { npcs })

@@ -118,7 +118,7 @@ const FIXED_TICK_DT_MS: u64 = 50;
 const MAIN_INVENTORY_SLOTS: u16 = 36;
 const HOTBAR_SLOTS: usize = 9;
 const MAX_MUZZLE_EYE_DIST_M: f64 = 2.2;
-const SHOT_BROADCAST_RANGE_M: f64 = 450.0;
+pub(crate) const SHOT_BROADCAST_RANGE_M: f64 = 450.0;
 const IMPACT_BROADCAST_RANGE_M: f64 = 96.0;
 const STANCE_BROADCAST_RANGE_M: f64 = 96.0;
 const VISUAL_BROADCAST_RANGE_M: f64 = 96.0;
@@ -132,7 +132,7 @@ const MELEE_BASH_RANGE_M: f64 = 2.0;
 const MELEE_BASH_HALF_CONE_COS: f64 = 0.866_025_4; // cos(30 deg) -> 60 deg full cone
 const MELEE_BASH_DAMAGE_HP: f32 = 14.0; // Strictly below 15 HP BluntImpact fracture threshold
 const BODY_SYNC_HEARTBEAT_TICKS: u32 = 4; // 5 Hz at 20 TPS
-const BULLET_MAX_AGE_S: f32 = 4.5;
+pub(crate) const BULLET_MAX_AGE_S: f32 = 4.5;
 const MAX_BULLET_SUBSTEPS_PER_TICK: usize = 4;
 const TANK_HEAVY_ARMOR_MIN_RHA_MM: f32 = 12.0;
 const ENCLOSURE_PROBE_DIST_M: f64 = 8.0;
@@ -377,6 +377,14 @@ impl PlayerStanceServerState {
 /// Per-player wearable armor plates evaluated via `sector0_medical::armor_hook::resolve_armored_hit`.
 #[derive(Component, Debug, Clone, Default)]
 pub struct PlayerArmorLoadout(pub ArmorLoadout);
+
+/// Marks an `ActiveSmallArmsBullet` fired by a `RagdollNpc` so friendly squadmates
+/// on the same `team_id` are never hit and no hit-feedback packet is sent to a fake session.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct NpcBulletSource {
+    pub npc_entity: Entity,
+    pub team_id: u8,
+}
 
 /// Live small-arms bullet entity stepped continuously at 20 Hz.
 #[derive(Component, Debug, Clone)]
@@ -1390,7 +1398,7 @@ pub fn resolve_small_arms_vehicle_hit(
     })
 }
 
-fn weapon_kind_wire(weapon_id: &str) -> u8 {
+pub(crate) fn weapon_kind_wire(weapon_id: &str) -> u8 {
     match weapon_id {
         ITEM_ID_AK12_2023 => 0,
         ITEM_ID_M4A1_BLOCK2 => 1,
@@ -1559,7 +1567,7 @@ fn send_mag_pack_closed(
     );
 }
 
-fn broadcast_within_range(
+pub(crate) fn broadcast_within_range(
     packets: &mut MessageWriter<OutboundPlayerPacket>,
     origin: DVec3,
     range_m: f64,
@@ -4762,7 +4770,7 @@ pub(crate) fn step_small_arms_bullets(
     vehicle_catalog: Option<Res<VehicleCatalog>>,
     mut world_access: SmallArmsWorldAccess<'_, '_>,
     mut uav_access: SmallArmsUavAccess<'_>,
-    mut bullets: Query<(Entity, &mut ActiveSmallArmsBullet)>,
+    mut bullets: Query<(Entity, &mut ActiveSmallArmsBullet, Option<&NpcBulletSource>)>,
     mut vehicles: Query<(Entity, &mut Vehicle)>,
     mut ragdoll_npcs: Query<(Entity, &mut RagdollNpc)>,
     mut player_corpses: Query<(Entity, &mut PlayerCorpseEntity)>,
@@ -4821,7 +4829,7 @@ pub(crate) fn step_small_arms_bullets(
         .map(|tb| tb.0.clone())
         .unwrap_or_default();
 
-    for (bullet_entity, mut bullet) in &mut bullets {
+    for (bullet_entity, mut bullet, npc_src) in &mut bullets {
         if !bullet.state.proj.alive {
             commands.entity(bullet_entity).despawn();
             continue;
@@ -4958,6 +4966,11 @@ pub(crate) fn step_small_arms_bullets(
                 if npc.is_obliterated() {
                     continue;
                 }
+                if let Some(src) = npc_src
+                    && (n_entity == src.npc_entity || npc.team_id == src.team_id)
+                {
+                    continue;
+                }
                 let hit_t = if matches!(npc.posture, NpcPosture::Standing | NpcPosture::Leaning) {
                     let (h, r) = npc.capsule_dimensions();
                     let foot = BevyDVec3::new(npc.pos.x, npc.pos.y, npc.pos.z);
@@ -5044,16 +5057,18 @@ pub(crate) fn step_small_arms_bullets(
                     &peer_positions,
                     &imp_msg,
                 );
-                send_sector0_to_player(
-                    &mut packets,
-                    bullet.shooter_session,
-                    &ServerMessage::WeaponHitFeedback(WeaponHitFeedbackMsg {
-                        target_entity_id: 0,
-                        body_zone: 0,
-                        penetrated_armor: true,
-                        target_downed: uav_destroyed,
-                    }),
-                );
+                if npc_src.is_none() {
+                    send_sector0_to_player(
+                        &mut packets,
+                        bullet.shooter_session,
+                        &ServerMessage::WeaponHitFeedback(WeaponHitFeedbackMsg {
+                            target_entity_id: 0,
+                            body_zone: 0,
+                            penetrated_armor: true,
+                            target_downed: uav_destroyed,
+                        }),
+                    );
+                }
                 bullet.state.proj.alive = false;
                 break;
             }
@@ -5275,16 +5290,18 @@ pub(crate) fn step_small_arms_bullets(
                         surf_normal,
                     );
 
-                    send_sector0_to_player(
-                        &mut packets,
-                        bullet.shooter_session,
-                        &ServerMessage::WeaponHitFeedback(WeaponHitFeedbackMsg {
-                            target_entity_id: target_net_id,
-                            body_zone: anat.zone.wire_index(),
-                            penetrated_armor,
-                            target_downed,
-                        }),
-                    );
+                    if npc_src.is_none() {
+                        send_sector0_to_player(
+                            &mut packets,
+                            bullet.shooter_session,
+                            &ServerMessage::WeaponHitFeedback(WeaponHitFeedbackMsg {
+                                target_entity_id: target_net_id,
+                                body_zone: anat.zone.wire_index(),
+                                penetrated_armor,
+                                target_downed,
+                            }),
+                        );
+                    }
                     bullet.state.proj.alive = false;
                     break;
                 }
@@ -5407,6 +5424,9 @@ pub(crate) fn step_small_arms_bullets(
                             npc.posture = NpcPosture::DeadTornOpen;
                             npc.destroyed_zones_mask |= BodyZone::Head.bit();
                         }
+                        if outcome.life_state == LifeState::Alive {
+                            npc.notify_incoming_fire(hit_pos - seg_dir * 10.0);
+                        }
                         npc.bump_event();
 
                         broadcast_body_bullet_impact(
@@ -5418,17 +5438,19 @@ pub(crate) fn step_small_arms_bullets(
                             eval,
                         );
 
-                        send_sector0_to_player(
-                            &mut packets,
-                            bullet.shooter_session,
-                            &ServerMessage::WeaponHitFeedback(WeaponHitFeedbackMsg {
-                                target_entity_id: npc.npc_id,
-                                body_zone: anat.zone.wire_index(),
-                                penetrated_armor: eval.surface
-                                    == ArmorSurfaceResult::PenetratedArmor,
-                                target_downed: outcome.life_state != LifeState::Alive,
-                            }),
-                        );
+                        if npc_src.is_none() {
+                            send_sector0_to_player(
+                                &mut packets,
+                                bullet.shooter_session,
+                                &ServerMessage::WeaponHitFeedback(WeaponHitFeedbackMsg {
+                                    target_entity_id: npc.npc_id,
+                                    body_zone: anat.zone.wire_index(),
+                                    penetrated_armor: eval.surface
+                                        == ArmorSurfaceResult::PenetratedArmor,
+                                    target_downed: outcome.life_state != LifeState::Alive,
+                                }),
+                            );
+                        }
                     }
                     bullet.state.proj.alive = false;
                     break;
