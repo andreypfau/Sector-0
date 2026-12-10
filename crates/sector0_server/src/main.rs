@@ -117,6 +117,14 @@ fn serve() -> AppExit {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "flat".to_owned());
 
+    let world = world_folder();
+    let custom_world = world.is_some();
+    let default_spawn = if custom_world {
+        [0.5, 0.0, 0.5]
+    } else {
+        [0.0, -60.0, 12.0]
+    };
+
     let server = MinecraftServerPlugins {
         core: ServerCorePlugin {
             compute_threads: settings.compute_threads,
@@ -124,12 +132,12 @@ fn serve() -> AppExit {
             ..defaults.core
         },
         worlds: DimensionWorldsPlugin {
-            world: world_folder(),
+            world,
             ops,
             seed: settings.world_seed,
             preset,
             default_game_mode: settings.default_game_mode,
-            spawn: settings.spawn.or(Some([0.0, -60.0, 12.0])),
+            spawn: settings.spawn.or(Some(default_spawn)),
             ..Default::default()
         },
         world_gen: WorldGenPlugin::default(),
@@ -147,7 +155,11 @@ fn serve() -> AppExit {
         },
         Sector0ServerPlugin,
     ));
-    app.add_dimension_plugin(sector0_server::proving_ground::EnableProvingGroundQaEwPlugin);
+    if custom_world {
+        app.add_dimension_plugin(sector0_server::proving_ground::DisableProvingGroundInitPlugin);
+    } else {
+        app.add_dimension_plugin(sector0_server::proving_ground::EnableProvingGroundQaEwPlugin);
+    }
     forward_shutdown_signal(&mut app);
     mcrs_minecraft_engine_server::run_server_loop_with(app, |world| {
         log_console_answers(world);
@@ -294,12 +306,34 @@ fn log_filter(rust_log: Option<&str>) -> String {
 }
 
 fn world_folder() -> Option<PathBuf> {
-    let path = std::env::args_os().nth(1).map(PathBuf::from)?;
-    if !path.is_dir() {
-        eprintln!("not a world folder: {}", path.display());
-        std::process::exit(1);
+    if let Some(arg_path) = std::env::args_os().nth(1).map(PathBuf::from) {
+        if !arg_path.is_dir() {
+            eprintln!("not a world folder: {}", arg_path.display());
+            std::process::exit(1);
+        }
+        return Some(arg_path);
     }
-    Some(path)
+    if let Ok(env_world) = std::env::var("MCRS_WORLD") {
+        let trimmed = env_world.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("proving_ground")
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("flat")
+        {
+            return None;
+        }
+        let path = PathBuf::from(trimmed);
+        if !path.is_dir() {
+            eprintln!("MCRS_WORLD is not a world folder: {}", path.display());
+            std::process::exit(1);
+        }
+        return Some(path);
+    }
+    let default_map = PathBuf::from("worlds/novodonbass");
+    if default_map.is_dir() {
+        return Some(default_map);
+    }
+    None
 }
 
 async fn shutdown_signal() {

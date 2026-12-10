@@ -80,6 +80,22 @@ impl Plugin for EnableProvingGroundQaEwPlugin {
     }
 }
 
+/// Skips automatic proving-ground structure/vehicle placement when running a custom Anvil map
+/// (such as `worlds/novodonbass`) so the map terrain stays completely untouched.
+#[derive(Clone, Default)]
+pub struct DisableProvingGroundInitPlugin;
+
+impl Plugin for DisableProvingGroundInitPlugin {
+    fn build(&self, app: &mut App) {
+        add_dimension_scoped_plugin(app, self.clone(), |sub_app| {
+            sub_app.insert_resource(ProvingGroundState {
+                initialized: true,
+                ..Default::default()
+            });
+        });
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Sector0ProvingGroundPlugin;
 
