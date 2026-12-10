@@ -89,7 +89,9 @@ public final class WeaponCalloutRenderer {
 		// 0) Magnified optic BDC reticle (1P78/ACOG) & anti-cheat Iris 2D HUD glare fallback
 		WeaponOpticReticleRenderer.renderHudScopeAndIrisFallback(gfx, mc, screenW, screenH);
 
-		if (Sector0ClientMod.worldState().localSeat().isPresent() || UavCameraState.shared().isActive()) {
+		if (com.sector0.client.hud.Sector0HudRenderer.isRecordingHudHidden()
+			|| Sector0ClientMod.worldState().localSeat().isPresent()
+			|| UavCameraState.shared().isActive()) {
 			return;
 		}
 		WeaponClientState ws = Sector0ClientMod.weaponClientState();

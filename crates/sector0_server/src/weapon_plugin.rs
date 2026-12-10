@@ -324,6 +324,7 @@ pub struct PlayerStanceServerState {
     pub roll_dir_x_q: i8,
     pub roll_dir_z_q: i8,
     pub roll_cooldown_s: f32,
+    pub post_roll_crawl_grace_s: f32,
     pub tac_sprint_elapsed_s: f32,
     pub last_horiz_speed_mps: f32,
     pub last_vert_speed_mps: f32,
@@ -367,6 +368,7 @@ impl PlayerStanceServerState {
         self.rolling_elapsed_s = 0.0;
         self.rolling_duration_s = 0.0;
         self.roll_prone = false;
+        self.post_roll_crawl_grace_s = 0.0;
         self.movement_flags = 0;
         self.tac_sprint_elapsed_s = 0.0;
         self.last_broadcast_stance = PlayerStance::Standing;
@@ -3642,6 +3644,9 @@ fn handle_player_movement_event(
                     stance.rolling_elapsed_s = 0.0;
                     stance.rolling_duration_s = ROLL_DURATION_S;
                     stance.roll_cooldown_s = ROLL_COOLDOWN_S;
+                    stance.post_roll_crawl_grace_s = 0.28;
+                    stance.controller.crawling = false;
+                    stance.controller.crawl_ready_delay_s = 0.0;
                     stance.roll_prone = stance.controller.current == PlayerStance::Prone;
                     stance.roll_dir_x_q = req.roll_dir_x_q;
                     stance.roll_dir_z_q = req.roll_dir_z_q;
@@ -4053,7 +4058,14 @@ fn step_prone_movement_and_pushback(
         } else {
             stance.steady_ground_ticks = 0;
         }
-        stance.controller.step(FIXED_TICK_DT_S, horiz_speed_mps);
+        let crawl_speed_mps = if stance.is_rolling() || stance.post_roll_crawl_grace_s > 0.0 {
+            stance.controller.crawling = false;
+            stance.controller.crawl_ready_delay_s = 0.0;
+            0.0
+        } else {
+            horiz_speed_mps
+        };
+        stance.controller.step(FIXED_TICK_DT_S, crawl_speed_mps);
 
         if stance.controller.current == PlayerStance::Prone
             && let Some(q) = voxel_query.as_ref()
@@ -4185,7 +4197,11 @@ pub(crate) fn tick_weapon_runtimes(
                 stance.rolling_elapsed_s = 0.0;
                 stance.rolling_duration_s = 0.0;
                 stance.roll_prone = false;
+                stance.post_roll_crawl_grace_s = 0.28;
             }
+        } else if stance.post_roll_crawl_grace_s > 0.0 {
+            stance.post_roll_crawl_grace_s =
+                (stance.post_roll_crawl_grace_s - FIXED_TICK_DT_S).max(0.0);
         }
         if !able {
             stance.movement_flags = 0;
@@ -7724,5 +7740,25 @@ mod tests {
             0,
             "helmeted NPC hit in open front face must keep head/helmet intact"
         );
+    }
+
+    #[test]
+    fn prone_roll_grace_prevents_server_crawl_lockout() {
+        let mut st = PlayerStanceServerState::default();
+        st.controller.current = PlayerStance::Prone;
+        st.rolling_elapsed_s = 0.0;
+        st.rolling_duration_s = ROLL_DURATION_S;
+        st.roll_prone = true;
+        st.post_roll_crawl_grace_s = 0.28;
+        let crawl_speed = if st.is_rolling() || st.post_roll_crawl_grace_s > 0.0 {
+            st.controller.crawling = false;
+            st.controller.crawl_ready_delay_s = 0.0;
+            0.0
+        } else {
+            4.5
+        };
+        st.controller.step(FIXED_TICK_DT_S, crawl_speed);
+        assert!(!st.controller.crawling);
+        assert!(st.controller.can_fire());
     }
 }

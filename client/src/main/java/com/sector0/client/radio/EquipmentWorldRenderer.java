@@ -3759,12 +3759,18 @@ public final class EquipmentWorldRenderer {
 		float scale = (MedicalAssetRegistry.ID_ADRENALINE_SYRINGE.equals(itemId) || MedicalAssetRegistry.ID_MORPHINE_SYRINGE.equals(itemId))
 			? 0.58f
 			: (drinkProvision ? 0.58f : 0.80f);
+		boolean rationBar = MedicalAssetRegistry.ID_RATION_BAR.equals(itemId);
+		boolean eatingBarNow = rationBar && peerAnimKind == MedicalClientState.ANIM_SELF_EAT_DRINK
+			&& provTiming != null && provTiming.phase() == ProvisionLoopController.Phase.CONSUMING;
 		boolean flatCard = MedicalAssetRegistry.isBlisterItem(itemId)
 			|| MedicalAssetRegistry.ID_FIELD_PLASTER.equals(itemId)
-			|| MedicalAssetRegistry.ID_RATION_BAR.equals(itemId);
-		// Smooth continuous envelopes eliminate 1-frame snaps when entering/exiting drink sips and syringe injections.
+			|| rationBar;
+		// Smooth continuous envelopes eliminate 1-frame snaps when entering/exiting drink sips, ration bites, and syringe injections.
 		float drinkBlend = drinkingNow
 			? smoothstep01(provTiming.phaseU() / 0.22f) * (1.0f - smoothstep01((provTiming.phaseU() - 0.78f) / 0.22f))
+			: 0.0f;
+		float barEatBlend = eatingBarNow
+			? smoothstep01(provTiming.phaseU() / 0.22f) * (1.0f - smoothstep01((provTiming.phaseU() - 0.76f) / 0.24f))
 			: 0.0f;
 		// Syringe aims directly into the presented opposite forearm across [0.22..0.86] and plunges cleanly across [0.34..0.82]!
 		float injectAimBlend = injectingNow
@@ -3774,9 +3780,12 @@ public final class EquipmentWorldRenderer {
 			? smoothstep01((injectP - 0.30f) / 0.08f) * (1.0f - smoothstep01((injectP - 0.80f) / 0.12f))
 			: 0.0f;
 		// Drinks sit upright at -96 deg under the lifted 1H carry arm and tilt cleanly ~70 deg back toward mouth (-96 -> -26 deg)!
+		// Ration bar tilts smoothly up toward mouth (-54 -> -20 deg) when biting.
 		float pitchDeg = syringe
 			? -84.0f
-			: (flatCard ? -54.0f : (-96.0f + (-26.0f - -96.0f) * drinkBlend));
+			: (rationBar
+				? (-54.0f + (-20.0f - -54.0f) * barEatBlend)
+				: (flatCard ? -54.0f : (-96.0f + (-26.0f - -96.0f) * drinkBlend)));
 		Vector3f sock = computeThirdPersonWristSocketLocal(b.halfSpanY(), b.halfSpanZ(), scale, pitchDeg, sideSign);
 
 		poseStack.pushPose();
@@ -3788,27 +3797,32 @@ public final class EquipmentWorldRenderer {
 				.rotateZ((float) Math.toRadians(sideSign * -10.0f));
 			Vector3f posLocal = new Vector3f(sock);
 			if (injectAimBlend > 1e-3f && Math.abs(foreM.determinant()) > 1e-6f) {
-				// Compute exact aim direction from right palm to opposite inner forearm so needle (-Z) NEVER misses skin!
+				// Aim syringe needle (-Z) cleanly FROM the holding palm TO the opposite arm's mid-forearm skin,
+				// advancing along aimDir during plunge so the needle embeds visibly in the OTHER forearm (never into own hand!).
 				Matrix4f otherForeM = arm == HumanoidArm.RIGHT ? skel.lArmLM() : skel.rArmLM();
-				Vector3f targetEnt = otherForeM.transformPosition(0.0f, -0.22f, -0.02f, new Vector3f());
+				Vector3f targetEnt = otherForeM.transformPosition(0.0f, -0.19f, -0.025f, new Vector3f());
 				Vector3f targetLocal = new Matrix4f(foreM).invert().transformPosition(targetEnt, new Vector3f());
-				Vector3f aimDir = targetLocal.sub(sock, new Vector3f());
+				Vector3f palmOrigin = new Vector3f(sock).add(-sideSign * 0.015f, -0.012f, -0.018f);
+				Vector3f aimDir = targetLocal.sub(palmOrigin, new Vector3f());
 				float dist = aimDir.length();
-				if (Float.isFinite(dist) && dist > 1e-4f) {
+				if (Float.isFinite(dist) && dist > 0.04f) {
 					aimDir.div(dist);
 					Quaternionf aimRot = new Quaternionf().rotationTo(new Vector3f(0.0f, 0.0f, -1.0f), aimDir);
 					if (aimRot.isFinite()) {
 						idleRot.slerp(aimRot, injectAimBlend);
-						posLocal.fma(Math.min(0.022f, dist * 0.25f) * injectPlunge, aimDir);
+						float needleHalfLenM = Math.max(0.055f, b.halfSpanZ() * scale * 0.85f);
+						float desiredAdvance = Math.clamp(dist - needleHalfLenM, 0.0f, 0.14f);
+						posLocal.lerp(palmOrigin, injectAimBlend);
+						posLocal.fma(desiredAdvance * injectPlunge, aimDir);
 					}
 				}
 			}
 			poseStack.translate(posLocal.x, posLocal.y, posLocal.z);
 			poseStack.rotate(idleRot);
 		} else if (flatCard) {
-			poseStack.translate(sock.x, sock.y, sock.z);
+			poseStack.translate(sock.x, sock.y + 0.036f * barEatBlend, sock.z + 0.018f * barEatBlend);
 			poseStack.rotateDegrees(Axis.XP, pitchDeg);
-			poseStack.rotateDegrees(Axis.YP, sideSign * -14.0f);
+			poseStack.rotateDegrees(Axis.YP, sideSign * (-14.0f + 10.0f * barEatBlend));
 		} else {
 			poseStack.translate(sock.x, sock.y + 0.068f * drinkBlend, sock.z + 0.016f * drinkBlend);
 			poseStack.rotateDegrees(Axis.XP, pitchDeg);

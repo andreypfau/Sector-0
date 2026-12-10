@@ -666,7 +666,7 @@ public final class Sector0HudRenderer {
 		OpticsState optics,
 		VehicleInputController controller
 	) {
-		if (ArtilleryStrategicCamera.shared().isActive() || recordingHudHidden) {
+		if (ArtilleryStrategicCamera.shared().isActive()) {
 			return;
 		}
 		Minecraft client = Minecraft.getInstance();
@@ -773,6 +773,25 @@ public final class Sector0HudRenderer {
 			spotState.visible(),
 			spotState.visible() ? font.width(spotState.text()) : 0
 		);
+
+		if (recordingHudHidden) {
+			if (medicalVisible && layout.medical() != null) {
+				long nowNs = System.nanoTime();
+				if (detMed != null) {
+					boolean slim = player.getSkin() != null && player.getSkin().model() == PlayerModelType.SLIM;
+					float bleedoutS = worldState.extrapolatedLocalDetailedBleedoutS(nowNs);
+					renderDetailedMedicalHud(gfx, font, detMed, bleedoutS, slim, layout.medical(), screenW, screenH);
+				} else if (med != null) {
+					float bleedoutS = worldState.extrapolatedLocalMedicalBleedoutS(player.getId(), nowNs);
+					renderMedicalHud(gfx, font, med, bleedoutS, layout.medical(), screenW, screenH);
+				}
+			}
+			CALLOUT_ANCHOR_LATCH.endFrame();
+			if (qaActive) {
+				QaBridgeServer.telemetry().endHudFrame();
+			}
+			return;
+		}
 
 		if (activeVehicleSeated && va != null) {
 			renderVehicleOverlay(
@@ -3697,11 +3716,6 @@ public final class Sector0HudRenderer {
 				10, 10, 10, 10, 100, 10, 0xFFFFFFFF
 			);
 		}
-
-		// Subtle speed & [~] inspection cue directly below the hologram
-		int spdPct = Math.round(Math.clamp(det.movementSpeedMult(), 0.0f, 1.5f) * 100.0f);
-		String foot = spdPct < 95 ? (spdPct + "% [~]") : "[~] ОСМОТР";
-		gfx.text(font, foot, x0 + 4, y0 + holoH + 2, spdPct < 70 ? COLOR_WARN : TEXT_MUTED, true);
 
 		if (downed) {
 			int bx = screenW / 2 - 84;

@@ -504,6 +504,9 @@ public abstract class CameraMixin {
 				double bobDy = -this.left.y * (double) onFootBobX + this.up.y * (double) onFootBobY - this.forwards.y * (double) animCamOffZ + limp.eyeDyM();
 				double bobDz = -this.left.z * (double) onFootBobX + this.up.z * (double) onFootBobY - this.forwards.z * (double) animCamOffZ;
 				this.setPosition(this.position.x + bobDx, this.position.y + bobDy, this.position.z + bobDz);
+				if (wPhys.isRolling()) {
+					sector0$ensureClearOfSolidBlocks(this.position.x, this.position.y + 0.4, this.position.z);
+				}
 			}
 			float adsT = ws.isHoldingFirearm() ? ws.adsProgress01() : 0.0f;
 			float adsDamp = 1.0f - adsT * 0.85f;

@@ -2187,11 +2187,18 @@ public final class WeaponClientState {
 	}
 
 	public synchronized void triggerRollTuck() {
+		triggerRollTuck(false);
+	}
+
+	public synchronized void triggerRollTuck(boolean prone) {
 		reloadState = 0;
 		reloadRemainingMs = 0;
 		pendingBoltCycleDelayS = 0.0f;
 		if (isHoldingFirearm()) {
-			startActionAnim(WeaponActionAnim.ROLL_TUCK, WeaponProceduralPhysics.ROLL_DURATION_S);
+			startActionAnim(
+				WeaponActionAnim.ROLL_TUCK,
+				prone ? WeaponProceduralPhysics.PRONE_ROLL_FIRE_READY_S : WeaponProceduralPhysics.ROLL_DURATION_S
+			);
 		}
 	}
 

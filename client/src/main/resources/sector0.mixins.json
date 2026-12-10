@@ -25,6 +25,7 @@
 		"OptionsMixin",
 		"PlayerModelMixin",
 		"PostPassMixin",
+		"SectionOcclusionGraphMixin",
 		"SoundEngineMixin",
 		"VideoSettingsScreenMixin"
 	],

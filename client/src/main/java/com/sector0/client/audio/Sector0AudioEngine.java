@@ -3362,24 +3362,32 @@ public final class Sector0AudioEngine {
 			// Avoid overlapping local playback for vocal cues already driven locally by Sector0ClientMod / MedicalAudioController,
 			// while still playing all 7 pools spatially in 3D for remote peers within 18 m.
 			if (isLocal) {
+				long nowMs = System.currentTimeMillis();
 				if (kind == com.sector0.client.protocol.Sector0Messages.VOCAL_JUMP_EFFORT
 					|| kind == com.sector0.client.protocol.Sector0Messages.VOCAL_PAIN_STOMACH_NAUSEA
-					|| kind == com.sector0.client.protocol.Sector0Messages.VOCAL_PAIN_FRACTURE) {
+					|| kind == com.sector0.client.protocol.Sector0Messages.VOCAL_PAIN_FRACTURE
+					|| kind == com.sector0.client.protocol.Sector0Messages.VOCAL_PAIN_BLEED_WEAK) {
 					continue;
 				}
 				if (kind == com.sector0.client.protocol.Sector0Messages.VOCAL_EXERTION_BREATH) {
 					var detMed = worldState.localDetailedMedical().orElse(null);
-					if (detMed != null && detMed.effectivePain01() >= 0.45f) {
+					if (MedicalAudioController.isLocalVocalBusy(nowMs)
+						|| (detMed != null && (detMed.effectivePain01() >= 0.20f || detMed.limpMode() > 0))) {
 						continue;
 					}
+				} else if (MedicalAudioController.isLocalVocalBusy(nowMs)) {
+					continue;
 				}
+				SoundEvent sound = selectPlayerVocalSound(kind);
+				float pitch = 0.95f + nextJitter01() * 0.10f;
+				float vol = Math.clamp((0.28f + 0.44f * intensity), 0.18f, 0.78f);
+				playLocalNonPositional(soundManager, sound, vol, pitch);
+				MedicalAudioController.markLocalVocalPlayed(nowMs, 2400L);
+				continue;
 			}
 			SoundEvent sound = selectPlayerVocalSound(kind);
 			float pitch = 0.95f + nextJitter01() * 0.10f;
-			if (isLocal) {
-				float vol = Math.clamp((0.28f + 0.44f * intensity), 0.18f, 0.78f);
-				playLocalNonPositional(soundManager, sound, vol, pitch);
-			} else {
+			{
 				double[] pos = ev.pos();
 				double dist = distanceToListener(mc, pos[0], pos[1], pos[2]);
 				if (dist > 18.5) {

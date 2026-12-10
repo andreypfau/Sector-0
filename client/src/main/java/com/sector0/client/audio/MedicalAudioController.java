@@ -85,6 +85,19 @@ public final class MedicalAudioController {
 	private float prevEffectivePain01;
 	private float limpGruntTimerS;
 	private int groanVariationSeq;
+	// Shared single-voice lockout so breathing, pain groans, limp grunts, and server 0x3A vocals never overlap.
+	private static volatile long localVocalBusyUntilMs;
+
+	public static boolean isLocalVocalBusy(long nowMs) {
+		return nowMs < localVocalBusyUntilMs;
+	}
+
+	public static void markLocalVocalPlayed(long nowMs, long lockDurationMs) {
+		long until = nowMs + Math.max(0L, lockDurationMs);
+		if (until > localVocalBusyUntilMs) {
+			localVocalBusyUntilMs = until;
+		}
+	}
 
 	public static float computeHeartbeatBpm(float totalHp, float maxHp, float pain01, float adrenalineS) {
 		float safeMax = (Float.isFinite(maxHp) && maxHp > 1.0f) ? maxHp : 440.0f;
@@ -170,17 +183,26 @@ public final class MedicalAudioController {
 		}
 		float dt = 0.05f;
 		float duck = Math.clamp(Float.isFinite(worldDuckGain) ? worldDuckGain : 1.0f, 0.25f, 1.0f);
+		long nowMs = System.currentTimeMillis();
 
-		// 1) Discrete server-driven cough & vomit episodes
+		// 1) Discrete server-driven cough & vomit episodes (highest vocal priority; locks shared local voice channel)
 		if (det.vomitEventSeq() != lastVomitSeq) {
 			if (lastVomitSeq != 0) {
 				playTactileFx(VOICE_VOMIT_RETCH, 0.85f * duck, 1.0f);
+				markLocalVocalPlayed(nowMs, 2400L);
+				breathTimerS = 0.0f;
+				groanTimerS = 0.0f;
+				limpGruntTimerS = 0.0f;
 			}
 			lastVomitSeq = det.vomitEventSeq();
 		}
 		if (det.coughEventSeq() != lastCoughSeq) {
-			if (lastCoughSeq != 0) {
+			if (lastCoughSeq != 0 && !isLocalVocalBusy(nowMs)) {
 				playTactileFx(VOICE_COUGH_STOMACH, 0.72f * duck, 1.0f);
+				markLocalVocalPlayed(nowMs, 2200L);
+				breathTimerS = 0.0f;
+				groanTimerS = 0.0f;
+				limpGruntTimerS = 0.0f;
 			}
 			lastCoughSeq = det.coughEventSeq();
 		}
@@ -211,65 +233,84 @@ public final class MedicalAudioController {
 			heartbeatTimerS = 0.0f;
 		}
 
-		// 3) Ragged heavy breathing when injured/exhausted, suppressed while server exertion vocal (0x3A) is already active
+		// 3) Single-voice local vocal arbitration: pain spike > limp step > periodic pain groan > heavy breathing.
+		// Strictly ONE vocal stream may sound at a time (never breathing + groaning or two overlapping voices).
 		var ws = Sector0ClientMod.weaponClientState();
 		boolean serverExertionActive = ws != null && !ws.isStaminaCreativeExempt()
 			&& (ws.isLegExhausted() || ws.legStamina01() < 0.38f);
-		if (!serverExertionActive && (hpFrac < 0.65f || pain >= 0.35f || det.energy() < 25.0f || det.hydration() < 25.0f)) {
-			breathTimerS += dt;
-			float breathInterval = Math.clamp(3.1f - pain * 0.7f, 2.2f, 3.1f);
-			if (breathTimerS >= breathInterval) {
-				breathTimerS = 0.0f;
-				float bVol = Math.clamp((0.48f + pain * 0.28f + (1.0f - hpFrac) * 0.22f) * duck, 0.45f, 0.88f);
-				playTactileFx(VOICE_HEAVY_BREATH, bVol, morphineActive && !adrenActive ? 0.86f : 1.0f);
-			}
-		} else if (morphineActive && !adrenActive) {
-			breathTimerS += dt;
-			if (breathTimerS >= 5.2f) {
-				breathTimerS = 0.0f;
-				playTactileFx(VOICE_HEAVY_BREATH, 0.26f * duck, 0.78f);
-			}
-		} else {
-			breathTimerS = 0.0f;
-		}
+		boolean pkSuppressed = det.painkillerStrength() >= 0.70f || det.adrenalineS() > 0.0f;
+		boolean walkingOnBrokenLeg = det.limpMode() > 0 && !pkSuppressed
+			&& client.player.walkAnimation.speed(1.0f) > 0.15f;
 
-		// 4) Immediate pain-spike reaction groan + natural periodic pain groans (silenced by painkillers!)
 		groanCooldownS = Math.max(0.0f, groanCooldownS - dt);
 		boolean painSpiked = pain >= 0.18f && (pain - prevEffectivePain01) >= 0.12f;
-		if (painSpiked && groanCooldownS <= 0.0f) {
-			groanCooldownS = 2.0f;
+		boolean vocalPlayedThisTick = false;
+
+		if (painSpiked && groanCooldownS <= 0.0f && !isLocalVocalBusy(nowMs)) {
+			groanCooldownS = 2.6f;
 			groanTimerS = 0.0f;
+			breathTimerS = 0.0f;
+			limpGruntTimerS = 0.0f;
 			float pitch = 0.96f + ((groanVariationSeq++ % 3) * 0.04f);
 			float vol = Math.clamp((0.72f + pain * 0.28f) * duck, 0.62f, 1.0f);
 			playTactileFx(VOICE_PAIN_GROAN, vol, pitch);
-		} else if (pain >= 0.20f) {
-			float interval = Math.clamp(6.8f - pain * 3.8f, 2.8f, 5.8f);
-			if (prevEffectivePain01 < 0.20f && groanCooldownS <= 0.0f) {
-				groanTimerS = Math.max(groanTimerS, interval - 1.4f);
-			}
-			groanTimerS += dt;
-			if (groanTimerS >= interval && groanCooldownS <= 0.0f) {
-				groanTimerS = 0.0f;
-				groanCooldownS = 1.8f;
-				float pitch = 0.96f + ((groanVariationSeq++ % 3) * 0.04f);
-				float vol = Math.clamp((0.64f + pain * 0.34f) * duck, 0.56f, 0.98f);
-				playTactileFx(VOICE_PAIN_GROAN, vol, pitch);
-			}
-		} else {
+			markLocalVocalPlayed(nowMs, 2500L);
+			vocalPlayedThisTick = true;
+		} else if (walkingOnBrokenLeg) {
+			// Walking on a broken leg uses limp grunts exclusively (suppressing simultaneous pain groan & heavy breath).
 			groanTimerS = 0.0f;
-		}
-		prevEffectivePain01 = pain;
-
-		// 5) Limp step grunt while walking on broken leg(s) without strong painkiller
-		boolean pkSuppressed = det.painkillerStrength() >= 0.70f || det.adrenalineS() > 0.0f;
-		if (det.limpMode() > 0 && !pkSuppressed && client.player.walkAnimation.speed(1.0f) > 0.15f) {
+			breathTimerS = 0.0f;
 			limpGruntTimerS += dt;
-			if (limpGruntTimerS >= 1.35f) {
+			if (limpGruntTimerS >= 2.6f && !isLocalVocalBusy(nowMs)) {
 				limpGruntTimerS = 0.0f;
-				playTactileFx(VOICE_LIMP_GRUNT, 0.76f * duck, 1.0f);
+				playTactileFx(VOICE_LIMP_GRUNT, 0.74f * duck, 1.0f);
+				markLocalVocalPlayed(nowMs, 2400L);
+				vocalPlayedThisTick = true;
 			}
 		} else {
 			limpGruntTimerS = 0.0f;
+			if (pain >= 0.20f) {
+				float interval = Math.clamp(7.2f - pain * 3.4f, 3.6f, 6.4f);
+				if (prevEffectivePain01 < 0.20f && groanCooldownS <= 0.0f) {
+					groanTimerS = Math.max(groanTimerS, interval - 1.4f);
+				}
+				groanTimerS += dt;
+				if (groanTimerS >= interval && groanCooldownS <= 0.0f && !isLocalVocalBusy(nowMs)) {
+					groanTimerS = 0.0f;
+					groanCooldownS = 2.6f;
+					breathTimerS = 0.0f;
+					float pitch = 0.96f + ((groanVariationSeq++ % 3) * 0.04f);
+					float vol = Math.clamp((0.64f + pain * 0.34f) * duck, 0.56f, 0.98f);
+					playTactileFx(VOICE_PAIN_GROAN, vol, pitch);
+					markLocalVocalPlayed(nowMs, 2600L);
+					vocalPlayedThisTick = true;
+				}
+			} else {
+				groanTimerS = 0.0f;
+			}
+		}
+		prevEffectivePain01 = pain;
+
+		if (!vocalPlayedThisTick && !walkingOnBrokenLeg && !isLocalVocalBusy(nowMs)) {
+			if (!serverExertionActive && (hpFrac < 0.65f || pain >= 0.35f || det.energy() < 25.0f || det.hydration() < 25.0f)) {
+				breathTimerS += dt;
+				float breathInterval = Math.clamp(3.6f - pain * 0.6f, 2.8f, 3.6f);
+				if (breathTimerS >= breathInterval) {
+					breathTimerS = 0.0f;
+					float bVol = Math.clamp((0.46f + pain * 0.24f + (1.0f - hpFrac) * 0.20f) * duck, 0.42f, 0.84f);
+					playTactileFx(VOICE_HEAVY_BREATH, bVol, morphineActive && !adrenActive ? 0.86f : 1.0f);
+					markLocalVocalPlayed(nowMs, 2500L);
+				}
+			} else if (morphineActive && !adrenActive) {
+				breathTimerS += dt;
+				if (breathTimerS >= 5.2f) {
+					breathTimerS = 0.0f;
+					playTactileFx(VOICE_HEAVY_BREATH, 0.26f * duck, 0.78f);
+					markLocalVocalPlayed(nowMs, 2500L);
+				}
+			} else {
+				breathTimerS = 0.0f;
+			}
 		}
 	}
 
@@ -283,6 +324,7 @@ public final class MedicalAudioController {
 		prevEffectivePain01 = 0.0f;
 		limpGruntTimerS = 0.0f;
 		groanVariationSeq = 0;
+		localVocalBusyUntilMs = 0L;
 	}
 
 	private static SoundEvent soundEvent(String path) {

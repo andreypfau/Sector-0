@@ -281,4 +281,92 @@ class CombatPolishRegressionTest {
 		assertEquals(com.sector0.client.protocol.Sector0Messages.NPC_WEAPON_VISUAL_AK12, weapons.get(0).weaponVisualId());
 		assertTrue(weapons.get(0).aiming() && weapons.get(0).firing());
 	}
+
+	@Test
+	void scopeDoesNotCullReceiverAndNearPlaneGuardPreventsClippedRifle() {
+		assertFalse(WeaponWorldRenderer.isScopeCullableBone("top_cover"),
+			"receiver top_cover must stay solid during magnified ADS");
+		assertFalse(WeaponWorldRenderer.isScopeCullableBone("receiver"),
+			"rifle receiver must stay solid during magnified ADS");
+		assertTrue(WeaponWorldRenderer.isScopeCullableBone("scope_body"));
+		assertEquals(0.0f, WeaponWorldRenderer.computeNearPlaneSafePosZDelta(-0.20f, 0.115f), 1e-5f);
+		float push = WeaponWorldRenderer.computeNearPlaneSafePosZDelta(-0.04f, 0.115f);
+		assertEquals(-0.075f, push, 1e-5f,
+			"rear scope/receiver approaching 0.05 m near plane must be pushed forward out of clip");
+	}
+
+	@Test
+	void proneCombatRollUnlocksFireEarlyWithoutPhantomCrawlLockout() {
+		WeaponProceduralPhysics phys = new WeaponProceduralPhysics();
+		for (int i = 0; i < 20; i++) {
+			phys.step(0.05f, false, false, WeaponSpecLoader.PlayerStance.PRONE, false, 0.0f, false, false);
+		}
+		assertTrue(phys.tryStartCombatRoll(true, 1.0f, 0.0f, 1.0f, 0.0f));
+		// Step 0.25 s with high 4.5 m/s lateral roll speed: prone roll unlocks firing early & never triggers crawl!
+		for (int i = 0; i < 5; i++) {
+			phys.stepMovementKinematics(0.05f, false, false, 4.5f, 0.0f, 0.0f, true);
+			phys.step(0.05f, false, false, WeaponSpecLoader.PlayerStance.PRONE, false, 4.5f, false, false);
+		}
+		assertTrue(phys.isRolling(), "roll should still be active at 0.25 s");
+		assertFalse(phys.isCrawling(), "prone roll velocity must NOT trigger phantom crawl");
+		assertTrue(phys.canFireFromStance(), "prone roll must allow firing early (~0.22 s)");
+
+		// Finish roll and verify residual slide does NOT re-trigger crawl lockout
+		for (int i = 0; i < 10; i++) {
+			phys.stepMovementKinematics(0.05f, false, false, 0.5f, 0.0f, 0.0f, true);
+			phys.step(0.05f, false, false, WeaponSpecLoader.PlayerStance.PRONE, false, 0.5f, false, false);
+		}
+		assertFalse(phys.isRolling());
+		assertFalse(phys.isCrawling());
+		assertTrue(phys.canFireFromStance());
+	}
+
+	@Test
+	void localVocalChannelLockoutPreventsOverlappingVoices() {
+		long t0 = 10_000L;
+		com.sector0.client.audio.MedicalAudioController.markLocalVocalPlayed(t0, 2400L);
+		assertTrue(com.sector0.client.audio.MedicalAudioController.isLocalVocalBusy(t0 + 1000L));
+		assertFalse(com.sector0.client.audio.MedicalAudioController.isLocalVocalBusy(t0 + 2500L));
+	}
+
+	@Test
+	void syringeInjectionAimsFromRightHandIntoOppositeLeftForearm() {
+		var ctx = new com.sector0.client.render.HeldItemPoseLibrary.Context(
+			com.sector0.client.medical.MedicalAssetRegistry.ID_MORPHINE_SYRINGE,
+			"",
+			true,
+			0, 0.0f,
+			com.sector0.client.medical.MedicalClientState.ANIM_SELF_INJECT,
+			com.sector0.client.medical.MedicalAssetRegistry.ID_MORPHINE_SYRINGE,
+			false, false, false, false,
+			0.0f, 0.0f, 0.0f, 0.0f, 0.5f,
+			false, false, false,
+			0.0f,
+			com.sector0.client.render.HeldItemPoseLibrary.MED_PHASE_CONSUMING,
+			0.55f,
+			0.0f, false
+		);
+		var overlay = com.sector0.client.render.HeldItemPoseLibrary.solve(ctx);
+		assertNotNull(overlay);
+		var zero = com.sector0.client.render.ArticulatedPlayerPose.BonePose.ZERO;
+		var pose11 = com.sector0.client.render.HeldItemPoseLibrary.applyOverlay(
+			new com.sector0.client.render.ArticulatedPlayerPose.Pose11(
+				zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, zero
+			),
+			overlay
+		);
+		var skel = com.sector0.client.render.ArticulatedPlayerRenderer.computeSkeletonMatrices(pose11, false);
+		org.joml.Vector3f rWrist = skel.rightWristPos();
+		org.joml.Vector3f rElbow = skel.rArmLM().transformPosition(0.0f, 0.0f, 0.0f, new org.joml.Vector3f());
+		org.joml.Vector3f lMidFore = skel.lArmLM().transformPosition(0.0f, -0.19f, -0.025f, new org.joml.Vector3f());
+		float dist = rWrist.distance(lMidFore);
+		org.joml.Vector3f aimDir = new org.joml.Vector3f(lMidFore).sub(rWrist).normalize();
+		org.joml.Vector3f toOwnElbow = new org.joml.Vector3f(rElbow).sub(rWrist).normalize();
+		assertTrue(rWrist.x > 0.04f, "right hand holding syringe must stay on right side (rWrist=" + rWrist + ")");
+		assertTrue(lMidFore.x < rWrist.x - 0.12f,
+			"left target forearm must lie clearly to the left of right hand (rWrist=" + rWrist + ", lMidFore=" + lMidFore + ")");
+		assertTrue(dist >= 0.12f, "syringe needs clear span between right palm and left forearm (dist=" + dist + ")");
+		assertTrue(aimDir.dot(toOwnElbow) < 0.25f,
+			"needle must point into opposite forearm, never back along holding right arm (dot=" + aimDir.dot(toOwnElbow) + ")");
+	}
 }

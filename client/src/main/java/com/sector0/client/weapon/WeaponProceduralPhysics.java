@@ -240,12 +240,15 @@ public final class WeaponProceduralPhysics {
 	private float cameraPitchKickDeg;
 
 	// Tactical combat roll (CapsLock, works armed & unarmed, standing/crouching/prone)
+	public static final float PRONE_ROLL_FIRE_READY_S = 0.22f;
+	private static final float POST_ROLL_CRAWL_GRACE_S = 0.28f;
 	private boolean rollActive;
 	private boolean rollProne;
 	private float rollDirSide;
 	private float rollDirFwd;
 	private float rollElapsedS;
 	private float rollCooldownS;
+	private float postRollCrawlGraceS;
 	private float rollWorldDirX;
 	private float rollWorldDirZ;
 
@@ -364,6 +367,7 @@ public final class WeaponProceduralPhysics {
 		rollDirFwd = 0.0f;
 		rollElapsedS = 0.0f;
 		rollCooldownS = 0.0f;
+		postRollCrawlGraceS = 0.0f;
 		rollWorldDirX = 0.0f;
 		rollWorldDirZ = 0.0f;
 		heat01 = 0.0f;
@@ -701,8 +705,17 @@ public final class WeaponProceduralPhysics {
 		this.rollProne = prone;
 		this.rollElapsedS = 0.0f;
 		this.rollCooldownS = ROLL_COOLDOWN_S;
-		this.fireLockoutS = Math.max(this.fireLockoutS, ROLL_DURATION_S * 0.85f);
+		this.postRollCrawlGraceS = POST_ROLL_CRAWL_GRACE_S;
+		this.crawling = false;
+		this.crawlSpeedSmoothMps = 0.0f;
+		this.crawlStopHoldS = 0.0f;
+		this.crawlReadyDelayS = 0.0f;
+		this.fireLockoutS = Math.max(this.fireLockoutS, prone ? PRONE_ROLL_FIRE_READY_S : (ROLL_DURATION_S * 0.85f));
 		return true;
+	}
+
+	public boolean isPostRollCrawlGraceActive() {
+		return postRollCrawlGraceS > 0.0f;
 	}
 
 	public boolean isRolling() {
@@ -936,7 +949,10 @@ public final class WeaponProceduralPhysics {
 			if (rollElapsedS >= ROLL_DURATION_S) {
 				rollActive = false;
 				rollElapsedS = 0.0f;
+				postRollCrawlGraceS = POST_ROLL_CRAWL_GRACE_S;
 			}
+		} else if (postRollCrawlGraceS > 0.0f) {
+			postRollCrawlGraceS = Math.max(0.0f, postRollCrawlGraceS - dtS);
 		}
 
 		float targetCrawl = crawlingActive ? 1.0f : 0.0f;
@@ -1268,25 +1284,32 @@ public final class WeaponProceduralPhysics {
 		}
 		fireLockoutS = Math.max(0.0f, fireLockoutS - dtS);
 		if (safeStance == PlayerStance.PRONE) {
-			float speedAlpha = 1.0f - (float) Math.exp(-dtS / 0.10f);
-			crawlSpeedSmoothMps += (safeSpeed - crawlSpeedSmoothMps) * speedAlpha;
-			if (crawling) {
-				if (crawlSpeedSmoothMps < 0.09f && safeSpeed < 0.10f) {
-					crawlStopHoldS += dtS;
-					if (crawlStopHoldS >= 0.16f) {
-						crawling = false;
+			if (rollActive || postRollCrawlGraceS > 0.0f) {
+				crawling = false;
+				crawlSpeedSmoothMps = 0.0f;
+				crawlStopHoldS = 0.0f;
+				crawlReadyDelayS = 0.0f;
+			} else {
+				float speedAlpha = 1.0f - (float) Math.exp(-dtS / 0.10f);
+				crawlSpeedSmoothMps += (safeSpeed - crawlSpeedSmoothMps) * speedAlpha;
+				if (crawling) {
+					if (crawlSpeedSmoothMps < 0.09f && safeSpeed < 0.10f) {
+						crawlStopHoldS += dtS;
+						if (crawlStopHoldS >= 0.16f) {
+							crawling = false;
+							crawlStopHoldS = 0.0f;
+						}
+					} else {
 						crawlStopHoldS = 0.0f;
+						crawlReadyDelayS = PRONE_CRAWL_STOP_READY_S;
 					}
-				} else {
+				} else if (crawlSpeedSmoothMps > 0.18f || safeSpeed > 0.24f) {
+					crawling = true;
 					crawlStopHoldS = 0.0f;
 					crawlReadyDelayS = PRONE_CRAWL_STOP_READY_S;
+				} else {
+					crawlReadyDelayS = Math.max(0.0f, crawlReadyDelayS - dtS);
 				}
-			} else if (crawlSpeedSmoothMps > 0.18f || safeSpeed > 0.24f) {
-				crawling = true;
-				crawlStopHoldS = 0.0f;
-				crawlReadyDelayS = PRONE_CRAWL_STOP_READY_S;
-			} else {
-				crawlReadyDelayS = Math.max(0.0f, crawlReadyDelayS - dtS);
 			}
 		} else {
 			crawling = false;
@@ -1582,7 +1605,8 @@ public final class WeaponProceduralPhysics {
 	}
 
 	public boolean canFireFromStance() {
-		return !rollActive && fireLockoutS <= 0.0f && !crawling && crawlReadyDelayS <= 0.0f;
+		boolean rollBlocks = rollActive && (!rollProne || rollElapsedS < PRONE_ROLL_FIRE_READY_S);
+		return !rollBlocks && fireLockoutS <= 0.0f && !crawling && crawlReadyDelayS <= 0.0f;
 	}
 
 	public boolean isCrawling() {

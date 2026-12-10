@@ -2760,7 +2760,8 @@ public final class Sector0Keybinds {
 			|| client.options.keyLeft.isDown() || client.options.keyRight.isDown();
 		// Rock-solid crawl hysteresis combining WASD intent + displacement + 6-tick hold (zero crawl<->idle flicker on LAN sync!)
 		boolean nowCrawling = false;
-		if (ws.getLocalStance() == PlayerStance.PRONE && !ws.physics().isRolling()) {
+		boolean suppressRollSlideCrawl = ws.physics().isPostRollCrawlGraceActive() && !moveKeyDown;
+		if (ws.getLocalStance() == PlayerStance.PRONE && !ws.physics().isRolling() && !suppressRollSlideCrawl) {
 			if ((moveKeyDown && (horizMps > 0.02 || proneCrawlHoldTicks > 0)) || horizMps > 0.24) {
 				proneCrawlHoldTicks = 6;
 				nowCrawling = true;
@@ -2859,7 +2860,7 @@ public final class Sector0Keybinds {
 				ws.onLocalRollConsumed();
 				ws.setAdsActive(false);
 				ws.setHoldBreathActive(false);
-				ws.triggerRollTuck();
+				ws.triggerRollTuck(isProneRoll);
 				if (ws.isCustomizeMode()) {
 					ws.setCustomizeMode(false, -1);
 					Sector0Network.send(new WeaponActionRequest(WeaponClientState.ACTION_TOGGLE_CUSTOMIZE, (byte) -1));
@@ -3120,7 +3121,9 @@ public final class Sector0Keybinds {
 			&& "optic_acog_ta31".equals(ws.equippedAttachment(AttachSlotKind.OPTIC))) {
 			ws.toggleBackupIrons();
 		}
-		boolean canAds = !ws.isLocalCrawling() && !ws.isReloading() && ws.canLocalAds();
+		boolean rollBlocksAds = ws.physics().isRolling()
+			&& (!ws.physics().isRollProne() || !ws.physics().canFireFromStance());
+		boolean canAds = !ws.isLocalCrawling() && !ws.isReloading() && !rollBlocksAds && ws.canLocalAds();
 		ws.setAdsActive(rmbNow && canAds);
 		ws.setHoldBreathActive(holdBreathDown && ws.isAdsActive() && ws.canLocalHoldBreath());
 
@@ -3276,6 +3279,9 @@ public final class Sector0Keybinds {
 					ws.onLocalShotFired(def, eff.recoilVMult(), eff.recoilHMult(), medRecoil, pseudoRng, nowMs);
 				}
 			}
+		} else {
+			// Never latch semi-auto trigger while blocked by roll/lockout so holding LMB/RMB fires cleanly once ready.
+			ws.setSemiTriggerLatched(false);
 		}
 
 		return true;
