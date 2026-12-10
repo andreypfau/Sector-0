@@ -356,6 +356,7 @@ public final class WeaponClientState {
 		cameraBoneOffsetXM = 0.0f;
 		cameraBoneOffsetYM = 0.0f;
 		cameraBoneOffsetZM = 0.0f;
+		lastCameraBoneUpdateNs = 0L;
 		flinchPitchDeg = 0.0f;
 		flinchYawDeg = 0.0f;
 		flinchRollDeg = 0.0f;
@@ -2080,25 +2081,33 @@ public final class WeaponClientState {
 		flinchRollDeg = Math.clamp(flinchRollDeg + (dz >= 0.0f ? 6.5f : -6.5f) * strength, -14.0f, 14.0f);
 	}
 
+	private long lastCameraBoneUpdateNs;
+
 	public synchronized void updateCameraBoneFromGraph(WeaponAnimationGraph.EvaluatedPose pose) {
+		long nowNs = System.nanoTime();
+		float dtS = (lastCameraBoneUpdateNs == 0L || (nowNs - lastCameraBoneUpdateNs) > 150_000_000L)
+			? (1.0f / 60.0f)
+			: Math.clamp((nowNs - lastCameraBoneUpdateNs) * 1.0e-9f, 0.0005f, 0.05f);
+		lastCameraBoneUpdateNs = nowNs;
 		if (pose == null) {
-			cameraBonePitchDeg *= 0.80f;
-			cameraBoneYawDeg *= 0.80f;
-			cameraBoneRollDeg *= 0.80f;
-			cameraBoneOffsetXM *= 0.80f;
-			cameraBoneOffsetYM *= 0.80f;
-			cameraBoneOffsetZM *= 0.80f;
+			float decay = (float) Math.exp(-dtS * 13.4f);
+			cameraBonePitchDeg *= decay;
+			cameraBoneYawDeg *= decay;
+			cameraBoneRollDeg *= decay;
+			cameraBoneOffsetXM *= decay;
+			cameraBoneOffsetYM *= decay;
+			cameraBoneOffsetZM *= decay;
 			return;
 		}
 		// Suppress abrupt camera-bone jolts during EQUIP / DRAW_FIRST / PUT_AWAY so drawing & holstering never jerks the view;
-		// low-pass filter remaining actions smoothly so camera motion never pops on clip boundaries.
+		// dt-independent low-pass filter remaining actions smoothly so camera motion behaves identically at 60/144/240 Hz.
 		boolean suppressCamBone = actionAnim == WeaponActionAnim.PUT_AWAY
 			|| actionAnim == WeaponActionAnim.EQUIP
 			|| actionAnim == WeaponActionAnim.DRAW_FIRST;
 		float camScale = suppressCamBone
 			? 0.0f
 			: (animGraph.isActionActive() ? 0.65f : (physics.timeSinceLastShotS() < 0.16f ? 0.30f : 0.16f));
-		float alpha = 0.24f;
+		float alpha = 1.0f - (float) Math.exp(-dtS * 16.0f);
 		cameraBonePitchDeg += (pose.cameraPitchDeg() * camScale - cameraBonePitchDeg) * alpha;
 		cameraBoneYawDeg += (pose.cameraYawDeg() * camScale - cameraBoneYawDeg) * alpha;
 		cameraBoneRollDeg += (pose.cameraRollDeg() * camScale - cameraBoneRollDeg) * alpha;

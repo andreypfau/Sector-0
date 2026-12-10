@@ -94,6 +94,60 @@ final class MedicalAssetRegistryTest {
 		assertTrue(reg.tryGetByItemId("not_a_real_item").isEmpty());
 	}
 
+	@Test
+	void centripetalCatmullRomSuppressesOvershootOnUnevenIntervalsAndWrapsLoopsSmoothly() {
+		// 69:1 interval ratio (0.01 s -> 0.69 s hold): old uniform Catmull-Rom overshot >1.4; centripetal stays tight!
+		String unevenJson = """
+			{
+			  "format_version": "1.8.0",
+			  "animations": {
+			    "test_uneven": {
+			      "animation_length": 1.4,
+			      "bones": {
+			        "mag": {
+			          "position": {
+			            "0.0": { "vector": [0, 0, 0], "lerp_mode": "catmullrom" },
+			            "0.01": { "vector": [0, 10, 0], "lerp_mode": "catmullrom" },
+			            "0.70": { "vector": [0, 10, 0], "lerp_mode": "catmullrom" },
+			            "1.40": { "vector": [0, 10, 0], "lerp_mode": "catmullrom" }
+			          }
+			        }
+			      }
+			    },
+			    "test_loop": {
+			      "loop": true,
+			      "animation_length": 1.0,
+			      "bones": {
+			        "body": {
+			          "position": {
+			            "0.0": { "vector": [0, 0, 0], "lerp_mode": "catmullrom" },
+			            "0.25": { "vector": [0, 10, 0], "lerp_mode": "catmullrom" },
+			            "0.50": { "vector": [0, 0, 0], "lerp_mode": "catmullrom" },
+			            "0.75": { "vector": [0, -10, 0], "lerp_mode": "catmullrom" },
+			            "1.0": { "vector": [0, 0, 0], "lerp_mode": "catmullrom" }
+			          }
+			        }
+			      }
+			    }
+			  }
+			}
+			""";
+		GeoAnimationSet set = GeoAnimationSet.parse(unevenJson);
+		float maxY = Float.NEGATIVE_INFINITY;
+		for (int i = 0; i <= 40; i++) {
+			float t = 0.01f + (0.69f * i / 40.0f);
+			maxY = Math.max(maxY, set.sampleBone("test_uneven", "mag", t).dy());
+		}
+		assertTrue(maxY < 10.30f, "Centripetal Catmull-Rom must suppress 69:1 ringing overshoot, got maxY=" + maxY);
+
+		// Cyclic loop seam C1 slope continuity across t=0 / t=1.0
+		float eps = 0.002f;
+		float slopeAfter0 = (set.sampleBone("test_loop", "body", eps).dy() - set.sampleBone("test_loop", "body", 0.0f).dy()) / eps;
+		float slopeBefore1 = (set.sampleBone("test_loop", "body", 1.0f - 1e-4f).dy() - set.sampleBone("test_loop", "body", 1.0f - eps).dy()) / (eps - 1e-4f);
+		assertTrue(slopeAfter0 > 20.0f, "Loop curve must have active upward tangent at seam, got " + slopeAfter0);
+		assertEquals(slopeAfter0, slopeBefore1, 2.0f, "Loop Catmull-Rom seam must be C1 continuous across wrap");
+	}
+
 	private static void assertModelAndPngValid(MedicalModelAssets assets, List<String> requiredBones) throws IOException {
 		assertNotNull(assets.geo(), "geo missing for " + assets.id());
 		assertFalse(assets.geo().bones().isEmpty(), "no bones in " + assets.id());

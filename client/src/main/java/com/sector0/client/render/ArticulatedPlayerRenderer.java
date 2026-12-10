@@ -86,8 +86,12 @@ public final class ArticulatedPlayerRenderer {
 	private static final float FP_ARMS_APPEAR_DURATION_S = 0.26f;
 	private static final float ARMOR_OUTER_INFLATE_M = 0.55f * PX;
 	private static final float ARMOR_INNER_INFLATE_M = 0.32f * PX;
-	private static final float JOINT_OVERLAP_M = 0.036f;
-	private static final float LOWER_SEG_INSET_M = 0.0022f;
+	private static final float SOCKET_INSET_M = 0.0025f;
+	private static final float WAIST_RING_Y_M = 4.5f * PX;
+	private static final Pose11Crossfader POSE_CROSSFADER = new Pose11Crossfader();
+	private static float smoothFpRearM = ArticulatedPlayerPose.DEFAULT_FP_REAR_OFFSET_M;
+	private static float smoothFpDropYM = 0.0f;
+	private static long lastFpOffsetNs = 0L;
 
 	/**
 	 * Full 11-bone forward-kinematics transform bundle in entity-local space ({@code -Z} forward, {@code +Y} up, {@code +X} right).
@@ -151,20 +155,24 @@ public final class ArticulatedPlayerRenderer {
 
 		Matrix4f torsoM = applyBone(pelvisM, 0.0f, 0.0f, 0.0f, pose11.torso());
 		Matrix4f headM = applyBone(torsoM, 0.0f, TORSO_H_M, 0.0f, pose11.head());
-		Matrix4f rArmUM = applyBone(torsoM, shoulderX, TORSO_H_M - 2.0f * PX, 0.0f, pose11.rightArmUpper());
+		float[] rClav = ArticulatedPlayerPose.computeClavicleOffsetM(pose11.rightArmUpper(), true);
+		float[] lClav = ArticulatedPlayerPose.computeClavicleOffsetM(pose11.leftArmUpper(), false);
+		Matrix4f rArmUM = applyBone(torsoM, shoulderX + rClav[0], TORSO_H_M - 2.0f * PX + rClav[1], rClav[2], pose11.rightArmUpper());
 		Matrix4f rArmLM = new Matrix4f(rArmUM)
 			.translate(0.0f, -SEG_H_M, 0.0f)
 			.rotateX((float) Math.toRadians(pose11.rightArmLower().rotXDeg()));
-		Matrix4f lArmUM = applyBone(torsoM, -shoulderX, TORSO_H_M - 2.0f * PX, 0.0f, pose11.leftArmUpper());
+		Matrix4f lArmUM = applyBone(torsoM, -shoulderX + lClav[0], TORSO_H_M - 2.0f * PX + lClav[1], lClav[2], pose11.leftArmUpper());
 		Matrix4f lArmLM = new Matrix4f(lArmUM)
 			.translate(0.0f, -SEG_H_M, 0.0f)
 			.rotateX((float) Math.toRadians(pose11.leftArmLower().rotXDeg()));
 
-		Matrix4f rLegUM = applyBone(pelvisM, 2.0f * PX, 0.0f, 0.0f, pose11.rightLegUpper());
+		float rHipSeat = ArticulatedPlayerPose.computeHipSocketSeatM(pose11.rightLegUpper());
+		float lHipSeat = ArticulatedPlayerPose.computeHipSocketSeatM(pose11.leftLegUpper());
+		Matrix4f rLegUM = applyBone(pelvisM, 2.0f * PX, rHipSeat, 0.0f, pose11.rightLegUpper());
 		Matrix4f rLegLM = new Matrix4f(rLegUM)
 			.translate(0.0f, -SEG_H_M, 0.0f)
 			.rotateX((float) Math.toRadians(-pose11.rightLegLower().rotXDeg()));
-		Matrix4f lLegUM = applyBone(pelvisM, -2.0f * PX, 0.0f, 0.0f, pose11.leftLegUpper());
+		Matrix4f lLegUM = applyBone(pelvisM, -2.0f * PX, lHipSeat, 0.0f, pose11.leftLegUpper());
 		Matrix4f lLegLM = new Matrix4f(lLegUM)
 			.translate(0.0f, -SEG_H_M, 0.0f)
 			.rotateX((float) Math.toRadians(-pose11.leftLegLower().rotXDeg()));
@@ -255,7 +263,7 @@ public final class ArticulatedPlayerRenderer {
 			Vector3f rTarget = rBlend >= 0.999f
 				? rightWristTarget
 				: skel.rightHandTipPos().lerp(rightWristTarget, rBlend);
-			Vector3f rShoulder = skel.torsoM().transformPosition(shoulderX, TORSO_H_M - 2.0f * PX, 0.0f, new Vector3f());
+			Vector3f rShoulder = skel.rArmUM().getTranslation(new Vector3f());
 			float rDist = rShoulder.distance(rTarget);
 			float rSeg = Math.max(SEG_H_M, Math.min(SEG_H_M * 1.18f, rDist * 0.525f));
 			var rIk = FirstPersonArmRenderer.solveTwoBoneArmIk(rShoulder, rTarget, rightElbowPole, rSeg, rSeg);
@@ -266,7 +274,7 @@ public final class ArticulatedPlayerRenderer {
 			Vector3f lTarget = lBlend >= 0.999f
 				? leftWristTarget
 				: skel.leftHandTipPos().lerp(leftWristTarget, lBlend);
-			Vector3f lShoulder = skel.torsoM().transformPosition(-shoulderX, TORSO_H_M - 2.0f * PX, 0.0f, new Vector3f());
+			Vector3f lShoulder = skel.lArmUM().getTranslation(new Vector3f());
 			float lDist = lShoulder.distance(lTarget);
 			float lSeg = Math.max(SEG_H_M, Math.min(SEG_H_M * 1.18f, lDist * 0.525f));
 			var lIk = FirstPersonArmRenderer.solveTwoBoneArmIk(lShoulder, lTarget, leftElbowPole, lSeg, lSeg);
@@ -319,7 +327,9 @@ public final class ArticulatedPlayerRenderer {
 	private static final Map<Integer, Float> PRONE_TURN_SHUFFLE_BY_ENTITY = new ConcurrentHashMap<>();
 	private static final Map<Integer, Integer> LAST_FIRE_SEQ_BY_ENTITY = new ConcurrentHashMap<>();
 	private static final Map<Integer, Float> FIRE_KICK_BY_ENTITY = new ConcurrentHashMap<>();
+	private static final Map<Integer, Long> LAST_POSE_INPUT_NS_BY_ENTITY = new ConcurrentHashMap<>();
 	private static final Map<Integer, RemoteActionInterp> REMOTE_ACTION_INTERP = new ConcurrentHashMap<>();
+	private static final Map<Integer, RemoteRollInterp> REMOTE_ROLL_INTERP = new ConcurrentHashMap<>();
 	private static final Map<Integer, TurnInPlaceState> TURN_IN_PLACE_BY_ENTITY = new ConcurrentHashMap<>();
 	private static final Map<Integer, Float> LAST_EFFECTIVE_BODY_YAW_BY_ENTITY = new ConcurrentHashMap<>();
 	private static final Map<Integer, RemoteParkourAnchorCache> REMOTE_PARKOUR_ANCHORS = new ConcurrentHashMap<>();
@@ -366,11 +376,17 @@ public final class ArticulatedPlayerRenderer {
 		PRONE_TURN_SHUFFLE_BY_ENTITY.clear();
 		LAST_FIRE_SEQ_BY_ENTITY.clear();
 		FIRE_KICK_BY_ENTITY.clear();
+		LAST_POSE_INPUT_NS_BY_ENTITY.clear();
 		REMOTE_ACTION_INTERP.clear();
+		REMOTE_ROLL_INTERP.clear();
 		TURN_IN_PLACE_BY_ENTITY.clear();
 		LAST_EFFECTIVE_BODY_YAW_BY_ENTITY.clear();
 		REMOTE_PARKOUR_ANCHORS.clear();
 		REMOTE_LANDING_BY_ENTITY.clear();
+		POSE_CROSSFADER.clear();
+		smoothFpRearM = ArticulatedPlayerPose.DEFAULT_FP_REAR_OFFSET_M;
+		smoothFpDropYM = 0.0f;
+		lastFpOffsetNs = 0L;
 		lastLocalNonFirearmSlot = -1;
 		localNonFirearmDrawStartNs = 0L;
 		prevFirstPersonArmsVisible = false;
@@ -621,7 +637,57 @@ public final class ArticulatedPlayerRenderer {
 		long lastFrameNs = 0L;
 	}
 
-	private static float smoothRemoteActionProgress01(int entityId, PlayerBodyAnimSync sync, long nowNs) {
+	private static final class RemoteRollInterp {
+		int lastServerProgQ = 0;
+		PlayerBodyAnimSync lastSyncRef = null;
+		float smoothProg01 = 0.0f;
+		long lastFrameNs = 0L;
+	}
+
+	/**
+	 * Extrapolates 5 Hz remote {@code 0x39 rollProgressQ} smoothly at render FPS (144 Hz) using the exact
+	 * {@code ROLL_DURATION_S} so remote barrel/combat rolls never step 120-180 deg per packet.
+	 */
+	public static float smoothRemoteRollProgress01(int entityId, PlayerBodyAnimSync sync, long nowNs) {
+		if (sync == null || (sync.locomotionFlags() & Sector0Messages.BODY_FLAG_ROLLING) == 0) {
+			REMOTE_ROLL_INTERP.remove(entityId);
+			return 0.0f;
+		}
+		int serverProgQ = sync.rollProgressQ();
+		float serverP = Math.clamp(serverProgQ / 255.0f, 0.0f, 1.0f);
+		RemoteRollInterp st = REMOTE_ROLL_INTERP.computeIfAbsent(entityId, k -> new RemoteRollInterp());
+		boolean freshRestart = (sync != st.lastSyncRef && serverProgQ <= 20 && st.smoothProg01 > 0.45f)
+			|| serverProgQ < st.lastServerProgQ - 24;
+		if (st.lastFrameNs == 0L || freshRestart) {
+			st.lastServerProgQ = serverProgQ;
+			st.lastSyncRef = sync;
+			st.smoothProg01 = serverP;
+			st.lastFrameNs = nowNs;
+			return serverP;
+		}
+		float dtS = Math.clamp((nowNs - st.lastFrameNs) * 1e-9f, 0.0f, 0.08f);
+		boolean freshPacket = sync != st.lastSyncRef;
+		st.lastFrameNs = nowNs;
+		st.lastServerProgQ = serverProgQ;
+		st.lastSyncRef = sync;
+		float durS = com.sector0.client.weapon.WeaponProceduralPhysics.ROLL_DURATION_S;
+		float predicted = Math.min(1.0f, st.smoothProg01 + dtS / Math.max(0.1f, durS));
+		if (freshPacket) {
+			if (serverP > predicted) {
+				predicted += (serverP - predicted) * 0.45f;
+			} else if (predicted - serverP > 0.22f) {
+				predicted += (serverP - predicted) * 0.25f;
+			}
+		}
+		st.smoothProg01 = Math.clamp(predicted, 0.0f, 1.0f);
+		return st.smoothProg01;
+	}
+
+	public static float smoothRemoteActionProgress01(int entityId, PlayerBodyAnimSync sync, long nowNs) {
+		if (sync == null) {
+			REMOTE_ACTION_INTERP.remove(entityId);
+			return 0.0f;
+		}
 		int actionKind = sync.actionKind();
 		int serverProgQ = sync.actionProgressQ();
 		if (actionKind == Sector0Messages.BODY_ACTION_NONE) {
@@ -640,6 +706,7 @@ public final class ArticulatedPlayerRenderer {
 			return serverP;
 		}
 		float dtS = st.lastFrameNs == 0L ? 0.016f : Math.clamp((nowNs - st.lastFrameNs) * 1e-9f, 0.0f, 0.08f);
+		boolean freshPacket = sync != st.lastSyncRef;
 		st.lastFrameNs = nowNs;
 		st.lastServerProgQ = serverProgQ;
 		st.lastSyncRef = sync;
@@ -648,19 +715,33 @@ public final class ArticulatedPlayerRenderer {
 			case Sector0Messages.BODY_ACTION_PUNCH_HIT -> 0.42f;
 			case Sector0Messages.BODY_ACTION_MINE_BLOCK -> 0.36f;
 			case Sector0Messages.BODY_ACTION_MANTLE_1B -> 0.42f;
-			case Sector0Messages.BODY_ACTION_VAULT_1B -> 0.48f;
-			case Sector0Messages.BODY_ACTION_CLIMB_2B -> 0.94f;
+			case Sector0Messages.BODY_ACTION_VAULT_1B -> 0.50f;
+			case Sector0Messages.BODY_ACTION_CLIMB_2B -> 0.92f;
 			case Sector0Messages.BODY_ACTION_MELEE_BASH -> 0.48f;
 			case Sector0Messages.BODY_ACTION_HOLSTER -> 0.38f;
 			case Sector0Messages.BODY_ACTION_DRAW -> 0.70f;
 			case Sector0Messages.BODY_ACTION_DRAW_FIRST -> 1.30f;
 			case Sector0Messages.BODY_ACTION_RELOAD_TAC -> 3.70f;
 			case Sector0Messages.BODY_ACTION_RELOAD_DRY -> 4.18f;
+			case Sector0Messages.BODY_ACTION_MAG_CHECK -> 1.55f;
+			case Sector0Messages.BODY_ACTION_INSPECT -> 2.40f;
+			case Sector0Messages.BODY_ACTION_FIRE_MODE -> 0.28f;
+			case Sector0Messages.BODY_ACTION_TAC_TOGGLE -> 0.22f;
+			case Sector0Messages.BODY_ACTION_ITEM_THROW -> 0.32f;
+			case Sector0Messages.BODY_ACTION_ITEM_PLACE -> 0.60f;
+			case Sector0Messages.BODY_ACTION_ITEM_RECOVER -> 0.72f;
+			case Sector0Messages.BODY_ACTION_GOGGLES_TOGGLE -> 0.45f;
+			case Sector0Messages.BODY_ACTION_GRENADE_PIN -> 0.40f;
+			case Sector0Messages.BODY_ACTION_GRENADE_COOK, Sector0Messages.BODY_ACTION_GRENADE_WINDUP_UNDERHAND -> 4.20f;
 			default -> 1.20f;
 		};
 		float predicted = Math.min(1.0f, st.smoothProg01 + dtS / estDurS);
-		if (serverP > predicted) {
-			predicted += (serverP - predicted) * Math.min(0.45f, dtS * 10.0f);
+		if (freshPacket) {
+			if (serverP > predicted) {
+				predicted += (serverP - predicted) * 0.45f;
+			} else if (predicted - serverP > 0.20f) {
+				predicted += (serverP - predicted) * 0.25f;
+			}
 		}
 		st.smoothProg01 = Math.clamp(predicted, 0.0f, 1.0f);
 		return st.smoothProg01;
@@ -871,14 +952,26 @@ public final class ArticulatedPlayerRenderer {
 		if (isLocal) {
 			stepLocalMedicalControllers();
 		}
+		HeldItemPoseLibrary.Context heldCtx3P = null;
 		if (!gearHandsBusy) {
-			HeldItemPoseLibrary.Context heldCtx = buildHeldItemPoseContext(
+			heldCtx3P = buildHeldItemPoseContext(
 				state, input, isLocal, worldState, Sector0ClientMod.radioClientState(), System.currentTimeMillis()
 			);
-			ThirdPersonHeldOverlay heldOverlay = HeldItemPoseLibrary.solve(heldCtx);
+			ThirdPersonHeldOverlay heldOverlay = HeldItemPoseLibrary.solve(heldCtx3P);
 			if (heldOverlay != null) {
 				pose11 = HeldItemPoseLibrary.applyOverlay(pose11, heldOverlay);
 			}
+		}
+		if (!isGuiPreview) {
+			int gearActKey = gearSync != null ? gearSync.activeActionKind() : 0;
+			boolean bpOpenKey = gearSync != null
+				&& (gearSync.gearFlags() & Sector0Messages.GEAR_FLAG_BACKPACK_OPEN) != 0
+				&& !gearSync.backpackId().isEmpty();
+			int stateKey3P = computePoseTransitionKey(input, gearActKey, bpOpenKey, heldCtx3P);
+			float blendS3P = (input.prone() || input.crouching() || gearHandsBusy)
+				? Pose11Crossfader.STANCE_BLEND_S
+				: Pose11Crossfader.DEFAULT_BLEND_S;
+			pose11 = POSE_CROSSFADER.step(state.id, false, stateKey3P, pose11, input.rolling(), blendS3P, System.nanoTime());
 		}
 		Identifier skinTex = state.skin.body().texturePath();
 		boolean slim = state.skin.model() == PlayerModelType.SLIM;
@@ -1262,11 +1355,12 @@ public final class ArticulatedPlayerRenderer {
 				);
 			}
 		}
+		HeldItemPoseLibrary.Context heldCtx1P = null;
 		if (!gearHandsBusy && !input.holdingFirearm()) {
-			HeldItemPoseLibrary.Context heldCtx = buildHeldItemPoseContext(
+			heldCtx1P = buildHeldItemPoseContext(
 				localState, input, true, worldState, Sector0ClientMod.radioClientState(), nowMs
 			);
-			ThirdPersonHeldOverlay heldOverlay = HeldItemPoseLibrary.solve(heldCtx);
+			ThirdPersonHeldOverlay heldOverlay = HeldItemPoseLibrary.solve(heldCtx1P);
 			if (heldOverlay != null) {
 				pose11 = HeldItemPoseLibrary.applyOverlay(pose11, heldOverlay);
 				int curSlot = player.getInventory().getSelectedSlot();
@@ -1301,6 +1395,16 @@ public final class ArticulatedPlayerRenderer {
 			lastLocalNonFirearmSlot = player.getInventory().getSelectedSlot();
 		}
 		pose11 = ArticulatedPlayerPose.sanitizePoseForFirstPerson(pose11, input.crouching());
+		long nowFpNs = System.nanoTime();
+		int gearActKey1P = gearSync != null ? gearSync.activeActionKind() : 0;
+		boolean bpOpenKey1P = gearSync != null
+			&& (gearSync.gearFlags() & Sector0Messages.GEAR_FLAG_BACKPACK_OPEN) != 0
+			&& !gearSync.backpackId().isEmpty();
+		int stateKey1P = computePoseTransitionKey(input, gearActKey1P, bpOpenKey1P, heldCtx1P);
+		float blendS1P = (input.prone() || input.crouching() || gearHandsBusy)
+			? Pose11Crossfader.STANCE_BLEND_S
+			: Pose11Crossfader.DEFAULT_BLEND_S;
+		pose11 = POSE_CROSSFADER.step(player.getId(), true, stateKey1P, pose11, input.rolling(), blendS1P, nowFpNs);
 
 		boolean parkour1P = input.actionKind() >= Sector0Messages.BODY_ACTION_MANTLE_1B
 			&& input.actionKind() <= Sector0Messages.BODY_ACTION_CLIMB_2B;
@@ -1358,22 +1462,31 @@ public final class ArticulatedPlayerRenderer {
 		float torsoClearRearM = ArticulatedPlayerPose.computeFirstPersonTorsoClearanceRearShiftM(
 			pose11.torso().rotXDeg(), wearingVest, input.sprinting() || input.tacSprinting()
 		) * backWallScale;
-		float totalRearM = rearOffsetM + lookDownRearM + torsoClearRearM + proneRearM + 0.26f * rollArch;
+		float targetRearM = rearOffsetM + lookDownRearM + torsoClearRearM + proneRearM + 0.26f * rollArch;
 		var localProvCtrl = Sector0ClientMod.provisionLoopController();
 		boolean localConsumableOrMedActive = !input.holdingFirearm() && !input.prone() && !input.rolling()
 			&& (localProvCtrl.isActive() || Sector0ClientMod.medicalUseAnimController().isActive());
-		float rollDropYM = -0.14f * rollArch;
+		float targetDropYM = -0.14f * rollArch;
 		if (parkour1P) {
-			// Keep 1P parkour shoulders close under chin so vault/mantle hands stay visibly planted on the block (never pushed off-screen!)
-			totalRearM = Math.min(totalRearM, 0.08f);
+			// Keep 1P parkour chest/vest safely outside camera near-plane (>= 0.16 m) while hands stay framed on ledge
+			targetRearM = Math.max(0.16f, Math.min(targetRearM, 0.20f));
 		} else if (localConsumableOrMedActive) {
-			// Keep elbows & canteen/syringe cleanly outside the 1P camera near-plane and drop drinking slightly below eye crosshair!
-			totalRearM = Math.min(totalRearM, 0.07f);
+			// Keep elbows & canteen/syringe outside near-plane without snapping chest into lens
+			targetRearM = Math.max(0.13f, Math.min(targetRearM, 0.15f));
 			if (localProvCtrl.isActive()
 				&& localProvCtrl.phase() == com.sector0.client.medical.MedicalPoseAnimator.ProvisionLoopController.Phase.CONSUMING) {
-				rollDropYM -= 0.075f;
+				targetDropYM -= 0.075f;
 			}
 		}
+		float fpOffDtS = (lastFpOffsetNs == 0L || (nowFpNs - lastFpOffsetNs) > 250_000_000L)
+			? 1.0f
+			: Math.clamp((nowFpNs - lastFpOffsetNs) * 1.0e-9f, 0.0f, 0.08f);
+		lastFpOffsetNs = nowFpNs;
+		float fpOffAlpha = fpOffDtS >= 0.99f ? 1.0f : Pose11Crossfader.expAlpha(fpOffDtS, 16.0f);
+		smoothFpRearM += (targetRearM - smoothFpRearM) * fpOffAlpha;
+		smoothFpDropYM += (targetDropYM - smoothFpDropYM) * fpOffAlpha;
+		float totalRearM = smoothFpRearM;
+		float rollDropYM = smoothFpDropYM;
 
 		double yawRad = Math.toRadians(bodyYaw);
 		double backX = Math.sin(yawRad) * totalRearM;
@@ -1397,18 +1510,16 @@ public final class ArticulatedPlayerRenderer {
 		// Publish real camera-view-space shoulder sockets so WeaponWorldRenderer anchors rifle arms directly to torso shoulders!
 		if (rifleShoulderIkActive && mc.gameRenderer != null && mc.gameRenderer.mainCamera() != null) {
 			var camObj = mc.gameRenderer.mainCamera();
-			int armW = slim ? 3 : 4;
-			float shoulderX = (4.0f + armW * 0.5f) * PX;
 			Quaternionf bodyRotQ = Axis.YP.rotationDegrees(180.0f - bodyYaw);
 			double orgX = px + backX - cam.x;
 			double orgY = py + rollDropYM - cam.y;
 			double orgZ = pz + backZ - cam.z;
 			projectBodyPointToCameraView(
-				skel.torsoM(), shoulderX, TORSO_H_M - 2.0f * PX, 0.0f,
+				skel.rArmUM(), 0.0f, 0.0f, 0.0f,
 				bodyRotQ, orgX, orgY, orgZ, camObj, LAST_FP_RIGHT_SHOULDER_CAM
 			);
 			projectBodyPointToCameraView(
-				skel.torsoM(), -shoulderX, TORSO_H_M - 2.0f * PX, 0.0f,
+				skel.lArmUM(), 0.0f, 0.0f, 0.0f,
 				bodyRotQ, orgX, orgY, orgZ, camObj, LAST_FP_LEFT_SHOULDER_CAM
 			);
 			lastFpShouldersTimeNs = System.nanoTime();
@@ -1511,6 +1622,7 @@ public final class ArticulatedPlayerRenderer {
 		int torsoVOff = firstPersonBody ? 3 : 0;
 		int torsoSliceH = firstPersonBody ? 9 : 12;
 
+		Matrix4f pelvisM = skel.pelvisM();
 		Matrix4f torsoM = skel.torsoM();
 		Matrix4f headM = skel.headM();
 		Matrix4f rArmUM = skel.rArmUM();
@@ -1522,7 +1634,7 @@ public final class ArticulatedPlayerRenderer {
 		Matrix4f lLegUM = skel.lLegUM();
 		Matrix4f lLegLM = skel.lLegLM();
 
-		// 1) Base skin + 2nd overlay layers (64x64) — opaque cutout with full depth writes (zero grass bleed!)
+		// 1) Base skin + 2nd overlay layers (64x64) — seamless 3-ring skinned joints & sealed sockets (100% vanilla at rest!)
 		collector.submitCustomGeometry(
 			poseStack,
 			RenderTypes.entityCutoutCull(skinTex),
@@ -1530,56 +1642,104 @@ public final class ArticulatedPlayerRenderer {
 				Matrix4f bp = pose.pose();
 				Matrix3f bn = pose.normal();
 				if (mask.renderTorso()) {
-					// Seal torso top cap (omitTopCap=false) even in 1P so looking straight down NEVER X-rays into a hollow chest!
-					emitPartialBox(vc, bp, bn, torsoM, -torsoHalfW, torsoHalfW, 0.0f, torsoTopH, -torsoHalfD, torsoHalfD, 16, 16, 8, 4, torsoVOff, torsoSliceH, false, 64f, 64f, tintArgb, packedLight);
+					// Continuous 3-ring waist-skinned torso welded to pelvisM at y=0 & torsoM at top (zero waist/hip gap!)
+					FirstPersonArmRenderer.emitConnectedTorso(
+						vc, bp, bn, pelvisM, torsoM,
+						-torsoHalfW, torsoHalfW, 0.0f, WAIST_RING_Y_M, torsoTopH, -torsoHalfD, torsoHalfD,
+						1.0f, 16, 16, 8, 4, torsoVOff, torsoSliceH, false, 64f, 64f, tintArgb, packedLight
+					);
 					if (showJacket) {
-						emitPartialBox(vc, bp, bn, torsoM, -torsoHalfW - OVERLAY_INFLATE_M, torsoHalfW + OVERLAY_INFLATE_M, -OVERLAY_INFLATE_M, torsoTopH + OVERLAY_INFLATE_M, -torsoHalfD - OVERLAY_INFLATE_M, torsoHalfD + OVERLAY_INFLATE_M, 16, 32, 8, 4, torsoVOff, torsoSliceH, false, 64f, 64f, tintArgb, packedLight);
+						FirstPersonArmRenderer.emitConnectedTorso(
+							vc, bp, bn, pelvisM, torsoM,
+							-torsoHalfW - OVERLAY_INFLATE_M, torsoHalfW + OVERLAY_INFLATE_M,
+							-OVERLAY_INFLATE_M, WAIST_RING_Y_M, torsoTopH + OVERLAY_INFLATE_M,
+							-torsoHalfD - OVERLAY_INFLATE_M, torsoHalfD + OVERLAY_INFLATE_M,
+							1.0f, 16, 32, 8, 4, torsoVOff, torsoSliceH, false, 64f, 64f, tintArgb, packedLight
+						);
 					}
 				}
 				if (mask.renderHead()) {
 					float hHalf = HEAD_SIZE_M * 0.5f;
 					emitBox(vc, bp, bn, headM, -hHalf, hHalf, 0.0f, HEAD_SIZE_M, -hHalf, hHalf, 0, 0, 8, 8, 8, 64f, 64f, tintArgb, packedLight);
+					// 2-bone skinned neck collar anchored inside torsoM & headM (zero poke-out on 75 deg head turns!)
+					emitNeckCollarSocket(vc, bp, bn, torsoM, headM, torsoHalfD, 64f, 64f, tintArgb, packedLight);
 					if (showHat) {
 						float ho = OVERLAY_INFLATE_M * 1.4f;
 						emitBox(vc, bp, bn, headM, -hHalf - ho, hHalf + ho, -ho, HEAD_SIZE_M + ho, -hHalf - ho, hHalf + ho, 32, 0, 8, 8, 8, 64f, 64f, tintArgb, packedLight);
 					}
 				}
 				if (mask.renderArms()) {
-					float alW = armHalfW - LOWER_SEG_INSET_M;
-					float alD = armHalfD - LOWER_SEG_INSET_M;
-					emitSeg(vc, bp, bn, rArmUM, -armHalfW, armHalfW, -SEG_H_M - JOINT_OVERLAP_M, 2.0f * PX, -armHalfD, armHalfD, 40, 16, armW, 4, 6, false, 64f, 64f, tintArgb, packedLight);
-					emitSeg(vc, bp, bn, rArmLM, -alW, alW, -SEG_H_M, JOINT_OVERLAP_M, -alD, alD, 40, 16, armW, 4, 6, true, 64f, 64f, tintArgb, packedLight);
-					if (showRightSleeve) {
-						emitSeg(vc, bp, bn, rArmUM, -armHalfW - OVERLAY_INFLATE_M, armHalfW + OVERLAY_INFLATE_M, -SEG_H_M - JOINT_OVERLAP_M, 2.0f * PX + OVERLAY_INFLATE_M, -armHalfD - OVERLAY_INFLATE_M, armHalfD + OVERLAY_INFLATE_M, 40, 32, armW, 4, 6, false, 64f, 64f, tintArgb, packedLight);
-						emitSeg(vc, bp, bn, rArmLM, -alW - OVERLAY_INFLATE_M, alW + OVERLAY_INFLATE_M, -SEG_H_M - OVERLAY_INFLATE_M, JOINT_OVERLAP_M, -alD - OVERLAY_INFLATE_M, alD + OVERLAY_INFLATE_M, 40, 32, armW, 4, 6, true, 64f, 64f, tintArgb, packedLight);
+					FirstPersonArmRenderer.emitConnectedLimb(
+						vc, bp, bn, rArmUM, rArmLM, SEG_H_M,
+						-armHalfW, armHalfW, 2.0f * PX, -SEG_H_M, -armHalfD, armHalfD,
+						40, 16, armW, 4, 6, 64f, 64f, tintArgb, packedLight
+					);
+					if (mask.renderTorso()) {
+						emitShoulderSocket(vc, bp, bn, torsoM, rArmUM, torsoHalfW, torsoHalfD, torsoTopH, armHalfW, armHalfD, true, 40, 16, armW, 4, 64f, 64f, tintArgb, packedLight);
 					}
-					emitSeg(vc, bp, bn, lArmUM, -armHalfW, armHalfW, -SEG_H_M - JOINT_OVERLAP_M, 2.0f * PX, -armHalfD, armHalfD, 32, 48, armW, 4, 6, false, 64f, 64f, tintArgb, packedLight);
-					emitSeg(vc, bp, bn, lArmLM, -alW, alW, -SEG_H_M, JOINT_OVERLAP_M, -alD, alD, 32, 48, armW, 4, 6, true, 64f, 64f, tintArgb, packedLight);
+					if (showRightSleeve) {
+						FirstPersonArmRenderer.emitConnectedLimb(
+							vc, bp, bn, rArmUM, rArmLM, SEG_H_M,
+							-armHalfW - OVERLAY_INFLATE_M, armHalfW + OVERLAY_INFLATE_M, 2.0f * PX + OVERLAY_INFLATE_M, -SEG_H_M - OVERLAY_INFLATE_M,
+							-armHalfD - OVERLAY_INFLATE_M, armHalfD + OVERLAY_INFLATE_M,
+							40, 32, armW, 4, 6, 64f, 64f, tintArgb, packedLight
+						);
+					}
+					FirstPersonArmRenderer.emitConnectedLimb(
+						vc, bp, bn, lArmUM, lArmLM, SEG_H_M,
+						-armHalfW, armHalfW, 2.0f * PX, -SEG_H_M, -armHalfD, armHalfD,
+						32, 48, armW, 4, 6, 64f, 64f, tintArgb, packedLight
+					);
+					if (mask.renderTorso()) {
+						emitShoulderSocket(vc, bp, bn, torsoM, lArmUM, torsoHalfW, torsoHalfD, torsoTopH, armHalfW, armHalfD, false, 32, 48, armW, 4, 64f, 64f, tintArgb, packedLight);
+					}
 					if (showLeftSleeve) {
-						emitSeg(vc, bp, bn, lArmUM, -armHalfW - OVERLAY_INFLATE_M, armHalfW + OVERLAY_INFLATE_M, -SEG_H_M - JOINT_OVERLAP_M, 2.0f * PX + OVERLAY_INFLATE_M, -armHalfD - OVERLAY_INFLATE_M, armHalfD + OVERLAY_INFLATE_M, 48, 48, armW, 4, 6, false, 64f, 64f, tintArgb, packedLight);
-						emitSeg(vc, bp, bn, lArmLM, -alW - OVERLAY_INFLATE_M, alW + OVERLAY_INFLATE_M, -SEG_H_M - OVERLAY_INFLATE_M, JOINT_OVERLAP_M, -alD - OVERLAY_INFLATE_M, alD + OVERLAY_INFLATE_M, 48, 48, armW, 4, 6, true, 64f, 64f, tintArgb, packedLight);
+						FirstPersonArmRenderer.emitConnectedLimb(
+							vc, bp, bn, lArmUM, lArmLM, SEG_H_M,
+							-armHalfW - OVERLAY_INFLATE_M, armHalfW + OVERLAY_INFLATE_M, 2.0f * PX + OVERLAY_INFLATE_M, -SEG_H_M - OVERLAY_INFLATE_M,
+							-armHalfD - OVERLAY_INFLATE_M, armHalfD + OVERLAY_INFLATE_M,
+							48, 48, armW, 4, 6, 64f, 64f, tintArgb, packedLight
+						);
 					}
 				}
 				if (mask.renderLegs()) {
-					float llW = legHalfW - LOWER_SEG_INSET_M;
-					float llD = legHalfD - LOWER_SEG_INSET_M;
-					emitSeg(vc, bp, bn, rLegUM, -legHalfW, legHalfW, -SEG_H_M - JOINT_OVERLAP_M, 0.0f, -legHalfD, legHalfD, 0, 16, 4, 4, 6, false, 64f, 64f, tintArgb, packedLight);
-					emitSeg(vc, bp, bn, rLegLM, -llW, llW, -SEG_H_M, JOINT_OVERLAP_M, -llD, llD, 0, 16, 4, 4, 6, true, 64f, 64f, tintArgb, packedLight);
-					if (showRightPants) {
-						emitSeg(vc, bp, bn, rLegUM, -legHalfW - OVERLAY_INFLATE_M, legHalfW + OVERLAY_INFLATE_M, -SEG_H_M - JOINT_OVERLAP_M, OVERLAY_INFLATE_M, -legHalfD - OVERLAY_INFLATE_M, legHalfD + OVERLAY_INFLATE_M, 0, 32, 4, 4, 6, false, 64f, 64f, tintArgb, packedLight);
-						emitSeg(vc, bp, bn, rLegLM, -llW - OVERLAY_INFLATE_M, llW + OVERLAY_INFLATE_M, -SEG_H_M - OVERLAY_INFLATE_M, JOINT_OVERLAP_M, -llD - OVERLAY_INFLATE_M, llD + OVERLAY_INFLATE_M, 0, 32, 4, 4, 6, true, 64f, 64f, tintArgb, packedLight);
+					FirstPersonArmRenderer.emitConnectedLimb(
+						vc, bp, bn, rLegUM, rLegLM, SEG_H_M,
+						-legHalfW, legHalfW, 0.0f, -SEG_H_M, -legHalfD, legHalfD,
+						0, 16, 4, 4, 6, 64f, 64f, tintArgb, packedLight
+					);
+					if (mask.renderTorso()) {
+						emitHipSocket(vc, bp, bn, pelvisM, rLegUM, true, torsoHalfD, legHalfW, legHalfD, 0, 16, 4, 4, 64f, 64f, tintArgb, packedLight);
 					}
-					emitSeg(vc, bp, bn, lLegUM, -legHalfW, legHalfW, -SEG_H_M - JOINT_OVERLAP_M, 0.0f, -legHalfD, legHalfD, 16, 48, 4, 4, 6, false, 64f, 64f, tintArgb, packedLight);
-					emitSeg(vc, bp, bn, lLegLM, -llW, llW, -SEG_H_M, JOINT_OVERLAP_M, -llD, llD, 16, 48, 4, 4, 6, true, 64f, 64f, tintArgb, packedLight);
+					if (showRightPants) {
+						FirstPersonArmRenderer.emitConnectedLimb(
+							vc, bp, bn, rLegUM, rLegLM, SEG_H_M,
+							-legHalfW - OVERLAY_INFLATE_M, legHalfW + OVERLAY_INFLATE_M, OVERLAY_INFLATE_M, -SEG_H_M - OVERLAY_INFLATE_M,
+							-legHalfD - OVERLAY_INFLATE_M, legHalfD + OVERLAY_INFLATE_M,
+							0, 32, 4, 4, 6, 64f, 64f, tintArgb, packedLight
+						);
+					}
+					FirstPersonArmRenderer.emitConnectedLimb(
+						vc, bp, bn, lLegUM, lLegLM, SEG_H_M,
+						-legHalfW, legHalfW, 0.0f, -SEG_H_M, -legHalfD, legHalfD,
+						16, 48, 4, 4, 6, 64f, 64f, tintArgb, packedLight
+					);
+					if (mask.renderTorso()) {
+						emitHipSocket(vc, bp, bn, pelvisM, lLegUM, false, torsoHalfD, legHalfW, legHalfD, 16, 48, 4, 4, 64f, 64f, tintArgb, packedLight);
+					}
 					if (showLeftPants) {
-						emitSeg(vc, bp, bn, lLegUM, -legHalfW - OVERLAY_INFLATE_M, legHalfW + OVERLAY_INFLATE_M, -SEG_H_M - JOINT_OVERLAP_M, OVERLAY_INFLATE_M, -legHalfD - OVERLAY_INFLATE_M, legHalfD + OVERLAY_INFLATE_M, 0, 48, 4, 4, 6, false, 64f, 64f, tintArgb, packedLight);
-						emitSeg(vc, bp, bn, lLegLM, -llW - OVERLAY_INFLATE_M, llW + OVERLAY_INFLATE_M, -SEG_H_M - OVERLAY_INFLATE_M, JOINT_OVERLAP_M, -llD - OVERLAY_INFLATE_M, llD + OVERLAY_INFLATE_M, 0, 48, 4, 4, 6, true, 64f, 64f, tintArgb, packedLight);
+						FirstPersonArmRenderer.emitConnectedLimb(
+							vc, bp, bn, lLegUM, lLegLM, SEG_H_M,
+							-legHalfW - OVERLAY_INFLATE_M, legHalfW + OVERLAY_INFLATE_M, OVERLAY_INFLATE_M, -SEG_H_M - OVERLAY_INFLATE_M,
+							-legHalfD - OVERLAY_INFLATE_M, legHalfD + OVERLAY_INFLATE_M,
+							0, 48, 4, 4, 6, 64f, 64f, tintArgb, packedLight
+						);
 					}
 				}
 			}
 		);
 
-		// 2) Segmented vanilla/dyed armor (64x32 sheets sliced cleanly at elbows and knees!)
+		// 2) Continuous skinned vanilla/dyed armor (64x32 sheets welded cleanly across waist, elbows, and knees!)
 		if (mask.renderHead() && !headEquip.isEmpty()) {
 			submitArmorSlot(poseStack, collector, headEquip, EquipmentClientInfo.LayerType.HUMANOID, packedLight, (vc, bp, bn, argb) -> {
 				float hHalf = HEAD_SIZE_M * 0.5f + ARMOR_OUTER_INFLATE_M;
@@ -1588,33 +1748,65 @@ public final class ArticulatedPlayerRenderer {
 		}
 		if (!chestEquip.isEmpty()) {
 			submitArmorSlot(poseStack, collector, chestEquip, EquipmentClientInfo.LayerType.HUMANOID, packedLight, (vc, bp, bn, argb) -> {
+				float cInfl = firstPersonBody ? (ARMOR_INNER_INFLATE_M * 0.7f) : ARMOR_OUTER_INFLATE_M;
 				if (mask.renderTorso()) {
-					float cInfl = firstPersonBody ? (ARMOR_INNER_INFLATE_M * 0.7f) : ARMOR_OUTER_INFLATE_M;
-					emitPartialBox(vc, bp, bn, torsoM, -torsoHalfW - cInfl, torsoHalfW + cInfl, -cInfl, torsoTopH + cInfl, -torsoHalfD - cInfl, torsoHalfD + cInfl, 16, 16, 8, 4, torsoVOff, torsoSliceH, false, 64f, 32f, argb, packedLight);
+					FirstPersonArmRenderer.emitConnectedTorso(
+						vc, bp, bn, pelvisM, torsoM,
+						-torsoHalfW - cInfl, torsoHalfW + cInfl, -cInfl, WAIST_RING_Y_M, torsoTopH + cInfl,
+						-torsoHalfD - cInfl, torsoHalfD + cInfl,
+						1.0f, 16, 16, 8, 4, torsoVOff, torsoSliceH, false, 64f, 32f, argb, packedLight
+					);
 				}
 				if (mask.renderArms()) {
 					float aw = 2.0f * PX + ARMOR_OUTER_INFLATE_M;
-					float awL = aw - LOWER_SEG_INSET_M;
-					emitSeg(vc, bp, bn, rArmUM, -aw, aw, -SEG_H_M - JOINT_OVERLAP_M * 0.6f, 2.0f * PX + ARMOR_OUTER_INFLATE_M, -aw, aw, 40, 16, 4, 4, 6, false, 64f, 32f, argb, packedLight);
-					emitSeg(vc, bp, bn, rArmLM, -awL, awL, -SEG_H_M - ARMOR_OUTER_INFLATE_M, JOINT_OVERLAP_M * 0.6f, -awL, awL, 40, 16, 4, 4, 6, true, 64f, 32f, argb, packedLight);
-					emitSeg(vc, bp, bn, lArmUM, -aw, aw, -SEG_H_M - JOINT_OVERLAP_M * 0.6f, 2.0f * PX + ARMOR_OUTER_INFLATE_M, -aw, aw, 40, 16, 4, 4, 6, false, 64f, 32f, argb, packedLight);
-					emitSeg(vc, bp, bn, lArmLM, -awL, awL, -SEG_H_M - ARMOR_OUTER_INFLATE_M, JOINT_OVERLAP_M * 0.6f, -awL, awL, 40, 16, 4, 4, 6, true, 64f, 32f, argb, packedLight);
+					FirstPersonArmRenderer.emitConnectedLimb(
+						vc, bp, bn, rArmUM, rArmLM, SEG_H_M,
+						-aw, aw, 2.0f * PX + ARMOR_OUTER_INFLATE_M, -SEG_H_M - ARMOR_OUTER_INFLATE_M, -aw, aw,
+						40, 16, 4, 4, 6, 64f, 32f, argb, packedLight
+					);
+					if (mask.renderTorso()) {
+						emitShoulderSocket(vc, bp, bn, torsoM, rArmUM, torsoHalfW + cInfl, torsoHalfD + cInfl, torsoTopH + cInfl, aw, aw, true, 40, 16, 4, 4, 64f, 32f, argb, packedLight);
+					}
+					FirstPersonArmRenderer.emitConnectedLimb(
+						vc, bp, bn, lArmUM, lArmLM, SEG_H_M,
+						-aw, aw, 2.0f * PX + ARMOR_OUTER_INFLATE_M, -SEG_H_M - ARMOR_OUTER_INFLATE_M, -aw, aw,
+						40, 16, 4, 4, 6, 64f, 32f, argb, packedLight
+					);
+					if (mask.renderTorso()) {
+						emitShoulderSocket(vc, bp, bn, torsoM, lArmUM, torsoHalfW + cInfl, torsoHalfD + cInfl, torsoTopH + cInfl, aw, aw, false, 40, 16, 4, 4, 64f, 32f, argb, packedLight);
+					}
 				}
 			});
 		}
 		if (!legsEquip.isEmpty()) {
 			submitArmorSlot(poseStack, collector, legsEquip, EquipmentClientInfo.LayerType.HUMANOID_LEGGINGS, packedLight, (vc, bp, bn, argb) -> {
 				if (mask.renderTorso()) {
-					// Slice ONLY bottom 5 px (sideVOffset=7, sliceH=5) of torso UV so leggings belt stays 1:1 un-squashed!
-					emitPartialBox(vc, bp, bn, torsoM, -torsoHalfW - ARMOR_INNER_INFLATE_M, torsoHalfW + ARMOR_INNER_INFLATE_M, 0.0f, 5.0f * PX, -torsoHalfD - ARMOR_INNER_INFLATE_M, torsoHalfD + ARMOR_INNER_INFLATE_M, 16, 16, 8, 4, 7, 5, false, 64f, 32f, argb, packedLight);
+					// Continuous pelvis-to-waist leggings belt (bottom 5 px; topBlendWeight=5/12 matches 3P torso waist linear blend!)
+					FirstPersonArmRenderer.emitConnectedTorso(
+						vc, bp, bn, pelvisM, torsoM,
+						-torsoHalfW - ARMOR_INNER_INFLATE_M, torsoHalfW + ARMOR_INNER_INFLATE_M,
+						0.0f, 0.0f, 5.0f * PX, -torsoHalfD - ARMOR_INNER_INFLATE_M, torsoHalfD + ARMOR_INNER_INFLATE_M,
+						5.0f / 12.0f, 16, 16, 8, 4, 7, 5, false, 64f, 32f, argb, packedLight
+					);
 				}
 				if (mask.renderLegs()) {
 					float lw = legHalfW + ARMOR_INNER_INFLATE_M;
-					float lwL = lw - LOWER_SEG_INSET_M;
-					emitSeg(vc, bp, bn, rLegUM, -lw, lw, -SEG_H_M - JOINT_OVERLAP_M * 0.5f, ARMOR_INNER_INFLATE_M, -lw, lw, 0, 16, 4, 4, 6, false, 64f, 32f, argb, packedLight);
-					emitSeg(vc, bp, bn, rLegLM, -lwL, lwL, -SEG_H_M, JOINT_OVERLAP_M * 0.5f, -lwL, lwL, 0, 16, 4, 4, 6, true, 64f, 32f, argb, packedLight);
-					emitSeg(vc, bp, bn, lLegUM, -lw, lw, -SEG_H_M - JOINT_OVERLAP_M * 0.5f, ARMOR_INNER_INFLATE_M, -lw, lw, 0, 16, 4, 4, 6, false, 64f, 32f, argb, packedLight);
-					emitSeg(vc, bp, bn, lLegLM, -lwL, lwL, -SEG_H_M, JOINT_OVERLAP_M * 0.5f, -lwL, lwL, 0, 16, 4, 4, 6, true, 64f, 32f, argb, packedLight);
+					FirstPersonArmRenderer.emitConnectedLimb(
+						vc, bp, bn, rLegUM, rLegLM, SEG_H_M,
+						-lw, lw, ARMOR_INNER_INFLATE_M, -SEG_H_M, -lw, lw,
+						0, 16, 4, 4, 6, 64f, 32f, argb, packedLight
+					);
+					if (mask.renderTorso()) {
+						emitHipSocket(vc, bp, bn, pelvisM, rLegUM, true, torsoHalfD + ARMOR_INNER_INFLATE_M, lw, lw, 0, 16, 4, 4, 64f, 32f, argb, packedLight);
+					}
+					FirstPersonArmRenderer.emitConnectedLimb(
+						vc, bp, bn, lLegUM, lLegLM, SEG_H_M,
+						-lw, lw, ARMOR_INNER_INFLATE_M, -SEG_H_M, -lw, lw,
+						0, 16, 4, 4, 6, 64f, 32f, argb, packedLight
+					);
+					if (mask.renderTorso()) {
+						emitHipSocket(vc, bp, bn, pelvisM, lLegUM, false, torsoHalfD + ARMOR_INNER_INFLATE_M, lw, lw, 0, 16, 4, 4, 64f, 32f, argb, packedLight);
+					}
 				}
 			});
 		}
@@ -1689,25 +1881,39 @@ public final class ArticulatedPlayerRenderer {
 
 		PlayerStance stance = ws.getEffectiveStance(state.id, localId);
 		boolean prone = !isGuiPreview && (stance == PlayerStance.PRONE || (sync != null && (sync.locomotionFlags() & Sector0Messages.BODY_FLAG_PRONE) != 0));
+		long nowInputNs = System.nanoTime();
+		float dtInputS = 0.016f;
+		if (!isGuiPreview) {
+			Long prevNs = LAST_POSE_INPUT_NS_BY_ENTITY.put(state.id, nowInputNs);
+			dtInputS = prevNs == null ? 0.016f : Math.clamp((nowInputNs - prevNs) * 1.0e-9f, 0.0f, 0.08f);
+		}
 		float prevProneT = PRONE_TRANSITION_BY_ENTITY.getOrDefault(state.id, prone ? 1.0f : 0.0f);
 		float targetProneT = prone ? 1.0f : 0.0f;
-		float proneT = isGuiPreview ? 0.0f : (prevProneT + (targetProneT - prevProneT) * 0.22f);
+		float proneT = isGuiPreview
+			? 0.0f
+			: (prevProneT + (targetProneT - prevProneT) * Pose11Crossfader.expAlpha(dtInputS, 14.0f));
 		if (!isGuiPreview) {
 			PRONE_TRANSITION_BY_ENTITY.put(state.id, proneT);
 		}
 
-		// Track in-place prone camera pivot leg shuffle (read-only during Inventory paper-doll preview!)
+		// Track in-place prone camera pivot leg shuffle (100% dt-independent yaw velocity detector; read-only in GUI preview!)
 		float shuffle = 0.0f;
 		if (!isGuiPreview) {
 			float prevYaw = LAST_BODY_YAW_BY_ENTITY.getOrDefault(state.id, state.bodyRot);
 			float dyaw = Math.abs(Mth.wrapDegrees(state.bodyRot - prevYaw));
 			LAST_BODY_YAW_BY_ENTITY.put(state.id, state.bodyRot);
-			shuffle = Math.clamp(PRONE_TURN_SHUFFLE_BY_ENTITY.getOrDefault(state.id, 0.0f) * 0.85f + (prone && dyaw > 0.6f ? 0.35f : 0.0f), 0.0f, 1.0f);
+			float yawSpeedDegS = dyaw / Math.max(dtInputS, 0.004f);
+			float prevShuf = PRONE_TURN_SHUFFLE_BY_ENTITY.getOrDefault(state.id, 0.0f);
+			float targetShuf = (prone && yawSpeedDegS > 36.0f) ? 1.0f : 0.0f;
+			float rateHz = targetShuf > prevShuf ? 12.0f : 9.5f;
+			shuffle = Math.clamp(prevShuf + (targetShuf - prevShuf) * Pose11Crossfader.expAlpha(dtInputS, rateHz), 0.0f, 1.0f);
 			PRONE_TURN_SHUFFLE_BY_ENTITY.put(state.id, shuffle);
 		}
 
-		// Track 3P firing recoil pulse from 0x39 fire_seq
-		float fireKick = isGuiPreview ? 0.0f : (FIRE_KICK_BY_ENTITY.getOrDefault(state.id, 0.0f) * 0.78f);
+		// Track 3P firing recoil pulse from 0x39 fire_seq (dt-independent exponential decay)
+		float fireKick = isGuiPreview
+			? 0.0f
+			: (FIRE_KICK_BY_ENTITY.getOrDefault(state.id, 0.0f) * (float) Math.exp(-dtInputS * 15.0f));
 		if (!isGuiPreview) {
 			if (sync != null) {
 				int prevSeq = LAST_FIRE_SEQ_BY_ENTITY.getOrDefault(state.id, sync.fireSeq());
@@ -1728,30 +1934,22 @@ public final class ArticulatedPlayerRenderer {
 		}
 
 		if (sync != null && !isLocal) {
-			long nowRemoteNs = System.nanoTime();
-			float smoothProg = smoothRemoteActionProgress01(state.id, sync, nowRemoteNs);
+			float smoothProg = smoothRemoteActionProgress01(state.id, sync, nowInputNs);
+			float smoothRoll = smoothRemoteRollProgress01(state.id, sync, nowInputNs);
 			boolean remoteAirborne = (sync.locomotionFlags() & Sector0Messages.BODY_FLAG_AIRBORNE) != 0;
-			float remoteLandC = stepRemoteLandingCompression(state.id, remoteAirborne, nowRemoteNs);
-			PlayerBodyAnimSync smoothSync = new PlayerBodyAnimSync(
-				sync.entityId(), sync.locomotionFlags(), sync.actionKind(),
-				Math.clamp(Math.round(smoothProg * 255.0f), 0, 255),
-				sync.rollDirXQ(), sync.rollDirZQ(), sync.rollProgressQ(), sync.fireSeq()
-			);
+			float remoteLandC = stepRemoteLandingCompression(state.id, remoteAirborne, nowInputNs);
 			PoseInput baseRemote = PoseInput.fromBodyAnimSync(
-				smoothSync, state.walkAnimationPos, state.walkAnimationSpeed,
+				sync, state.walkAnimationPos, state.walkAnimationSpeed,
 				state.yRot, state.xRot, nowS,
 				holdingFirearm, !state.rightHandItemStack.isEmpty(), !state.leftHandItemStack.isEmpty(),
 				downed, proneT, kneeTuck, shuffle, fireKick, state.bodyRot
 			);
-			if (remoteLandC <= 1e-3f) {
-				return baseRemote;
-			}
 			return new PoseInput(
 				baseRemote.walkPos(), baseRemote.walkSpeed01(), baseRemote.headYawRelDeg(), baseRemote.headPitchDeg(), baseRemote.timeSec(),
 				baseRemote.holdingFirearm(), baseRemote.holdingItemRight(), baseRemote.holdingItemLeft(), baseRemote.adsActive(),
-				baseRemote.sprinting(), baseRemote.tacSprinting(), baseRemote.crouching(), baseRemote.prone(), baseRemote.crawling(),
+				baseRemote.sprinting(), baseRemote.tacSprinting(), baseRemote.crouching() || state.isCrouching, baseRemote.prone(), baseRemote.crawling(),
 				baseRemote.rolling(), baseRemote.rollProne(), baseRemote.airborne(), baseRemote.downed(), baseRemote.limpMode(),
-				baseRemote.actionKind(), baseRemote.actionProgress01(), baseRemote.rollDirX(), baseRemote.rollDirZ(), baseRemote.rollProgress01(),
+				baseRemote.actionKind(), smoothProg, baseRemote.rollDirX(), baseRemote.rollDirZ(), smoothRoll,
 				baseRemote.proneTransition01(), baseRemote.kneeTuck01(), baseRemote.proneTurnShuffle01(), baseRemote.fireKick01(),
 				remoteLandC
 			);
@@ -2030,6 +2228,126 @@ public final class ArticulatedPlayerRenderer {
 		FirstPersonArmRenderer.emitPartialSkinBox(
 			vc, wm, nm, x0, x1, y0, y1, z0, z1, u0, v0, bw, bd, sideVOff, sliceH, omitTopCap, tw, th, argb, light
 		);
+	}
+
+	private static int computePoseTransitionKey(
+		PoseInput in,
+		int gearActionKind,
+		boolean backpackOpen,
+		HeldItemPoseLibrary.Context held
+	) {
+		int h = 17;
+		int stanceBits = (in.holdingFirearm() ? 1 : 0)
+			| (in.adsActive() ? 2 : 0)
+			| (in.sprinting() ? 4 : 0)
+			| (in.tacSprinting() ? 8 : 0)
+			| (in.crouching() ? 16 : 0)
+			| (in.prone() ? 32 : 0)
+			| (in.crawling() ? 64 : 0)
+			| (in.rolling() ? 128 : 0)
+			| (in.rollProne() ? 256 : 0)
+			| (in.airborne() ? 512 : 0)
+			| (in.downed() ? 1024 : 0)
+			| (backpackOpen ? 2048 : 0);
+		h = h * 31 + stanceBits;
+		h = h * 31 + in.actionKind();
+		h = h * 31 + gearActionKind;
+		if (held != null) {
+			h = h * 31 + held.medicalAnimKind();
+			h = h * 31 + held.medicalPhaseTag();
+			if (held.medicalAnimItemId() != null) h = h * 31 + held.medicalAnimItemId().hashCode();
+			int gFlags = (held.grenadePinPulled() ? 1 : 0)
+				| (held.grenadeSpoonPopped() ? 2 : 0)
+				| (held.grenadeUnderhand() ? 4 : 0)
+				| (held.grenadePinProgress01() >= 0.96f ? 8 : 0)
+				| (held.radioTxActive() ? 16 : 0)
+				| (held.gogglesLowered() ? 32 : 0);
+			h = h * 31 + gFlags;
+			if (held.rightItemId() != null) h = h * 31 + held.rightItemId().hashCode();
+			if (held.leftItemId() != null) h = h * 31 + held.leftItemId().hashCode();
+		}
+		return h;
+	}
+
+	private static void emitShoulderSocket(
+		VertexConsumer vc, Matrix4f basePose, Matrix3f baseNorm, Matrix4f torsoM, Matrix4f armUpperM,
+		float torsoHalfW, float torsoHalfD, float torsoTopH,
+		float armHalfW, float armHalfD, boolean rightArm,
+		int u0, int v0, int bw, int bd, float tw, float th, int argb, int light
+	) {
+		// 2-bone skinned shoulder bridge: inner ring anchored permanently INSIDE torsoM (zero poke-out on any rotY/rotX/rotZ!),
+		// outer ring welded strictly inside armUpperM medial face (zero gap in 1P and 3P, invisible at rest!).
+		float side = rightArm ? 1.0f : -1.0f;
+		float tx = side * Math.max(1.5f * PX, torsoHalfW - 1.15f * PX);
+		float tyHi = Math.min(TORSO_H_M - 0.5f * PX, torsoTopH - 0.25f * PX);
+		float tyLo = Math.max(4.5f * PX, tyHi - 3.2f * PX);
+		float tz = Math.max(0.6f * PX, torsoHalfD - 0.45f * PX);
+
+		float ax = -side * Math.max(0.5f * PX, armHalfW - SOCKET_INSET_M * 1.6f);
+		float ayHi = Math.min(1.6f * PX, tyHi - (TORSO_H_M - 2.0f * PX));
+		float ayLo = -1.8f * PX;
+		float az = Math.max(0.6f * PX, Math.min(armHalfD - SOCKET_INSET_M * 1.6f, torsoHalfD - SOCKET_INSET_M * 1.6f));
+
+		// Ring ordering around medial-to-lateral bridge axis (+X right / -X left) preserves outward quad normals on both sides
+		Vector3f[] torsoRing = rightArm
+			? new Vector3f[] {new Vector3f(tx, tyHi, -tz), new Vector3f(tx, tyHi, tz), new Vector3f(tx, tyLo, tz), new Vector3f(tx, tyLo, -tz)}
+			: new Vector3f[] {new Vector3f(tx, tyHi, tz), new Vector3f(tx, tyHi, -tz), new Vector3f(tx, tyLo, -tz), new Vector3f(tx, tyLo, tz)};
+		Vector3f[] armRing = rightArm
+			? new Vector3f[] {new Vector3f(ax, ayHi, -az), new Vector3f(ax, ayHi, az), new Vector3f(ax, ayLo, az), new Vector3f(ax, ayLo, -az)}
+			: new Vector3f[] {new Vector3f(ax, ayHi, az), new Vector3f(ax, ayHi, -az), new Vector3f(ax, ayLo, -az), new Vector3f(ax, ayLo, az)};
+		float uMin = (u0 + bd) / tw;
+		float uMax = (u0 + bd + bw) / tw;
+		float vMin = (v0 + bd) / th;
+		float vMax = (v0 + bd + 2.0f) / th;
+		FirstPersonArmRenderer.emitSkinnedSocketBridge(vc, basePose, baseNorm, torsoM, armUpperM, torsoRing, armRing, uMin, vMin, uMax, vMax, argb, light);
+	}
+
+	private static void emitHipSocket(
+		VertexConsumer vc, Matrix4f basePose, Matrix3f baseNorm, Matrix4f pelvisM, Matrix4f legUpperM,
+		boolean rightLeg, float torsoHalfD, float legHalfW, float legHalfD,
+		int u0, int v0, int bw, int bd, float tw, float th, int argb, int light
+	) {
+		// 2-bone skinned hip socket: top ring permanently anchored inside pelvisM, bottom ring inside legUpperM top.
+		// Impossible to poke through belly/back at 45..90 deg flexion or in 1P!
+		float side = rightLeg ? 1.0f : -1.0f;
+		float hipCx = side * 2.0f * PX;
+		float pxHalf = Math.max(0.6f * PX, legHalfW - 0.35f * PX);
+		float pzHalf = Math.max(0.6f * PX, torsoHalfD - 0.45f * PX);
+		float pyTop = 1.35f * PX;
+
+		float lx = Math.max(0.6f * PX, legHalfW - SOCKET_INSET_M * 1.6f);
+		float lz = Math.max(0.6f * PX, Math.min(legHalfD, torsoHalfD) - SOCKET_INSET_M * 1.6f);
+		Vector3f[] pelRing = {
+			new Vector3f(hipCx - pxHalf, pyTop, -pzHalf), new Vector3f(hipCx + pxHalf, pyTop, -pzHalf),
+			new Vector3f(hipCx + pxHalf, pyTop, pzHalf), new Vector3f(hipCx - pxHalf, pyTop, pzHalf)
+		};
+		Vector3f[] legRing = {
+			new Vector3f(-lx, -0.15f * PX, -lz), new Vector3f(lx, -0.15f * PX, -lz),
+			new Vector3f(lx, -0.15f * PX, lz), new Vector3f(-lx, -0.15f * PX, lz)
+		};
+		float uMin = (u0 + bd) / tw;
+		float uMax = (u0 + bd + bw) / tw;
+		float vMin = (v0 + bd) / th;
+		float vMax = (v0 + bd + 2.0f) / th;
+		FirstPersonArmRenderer.emitSkinnedSocketBridge(vc, basePose, baseNorm, pelvisM, legUpperM, pelRing, legRing, uMin, vMin, uMax, vMax, argb, light);
+	}
+
+	private static void emitNeckCollarSocket(
+		VertexConsumer vc, Matrix4f basePose, Matrix3f baseNorm, Matrix4f torsoM, Matrix4f headM,
+		float torsoHalfD, float tw, float th, int argb, int light
+	) {
+		// 2-bone skinned neck collar (corner radius sqrt(1.45^2+1.15^2) = 1.85 px < 2.0 px): zero chest/back poke-out at +-75 deg yaw!
+		float nx = 1.45f * PX;
+		float nz = Math.min(1.15f * PX, torsoHalfD - 0.45f * PX);
+		Vector3f[] headRing = {
+			new Vector3f(-nx, 0.15f * PX, -nz), new Vector3f(nx, 0.15f * PX, -nz),
+			new Vector3f(nx, 0.15f * PX, nz), new Vector3f(-nx, 0.15f * PX, nz)
+		};
+		Vector3f[] torsoRing = {
+			new Vector3f(-nx, TORSO_H_M - 0.85f * PX, -nz), new Vector3f(nx, TORSO_H_M - 0.85f * PX, -nz),
+			new Vector3f(nx, TORSO_H_M - 0.85f * PX, nz), new Vector3f(-nx, TORSO_H_M - 0.85f * PX, nz)
+		};
+		FirstPersonArmRenderer.emitSkinnedSocketBridge(vc, basePose, baseNorm, headM, torsoM, headRing, torsoRing, 18.0f / tw, 2.0f / th, 22.0f / tw, 6.0f / th, argb, light);
 	}
 
 	private static void emitSeg(

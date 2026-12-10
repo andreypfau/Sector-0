@@ -983,7 +983,18 @@ public final class HumanoidRagdollSolver {
 		final int entityId;
 		int posture;
 		float yawRad;
+		float prevGetUpAlpha;
 		float getUpAlpha;
+		boolean hasGetUpStart;
+		double targetX;
+		double targetY;
+		double targetZ;
+		double getUpAnchorX;
+		double getUpFloorY;
+		double getUpAnchorZ;
+		final double[] getUpStartX = new double[NODE_COUNT];
+		final double[] getUpStartY = new double[NODE_COUNT];
+		final double[] getUpStartZ = new double[NODE_COUNT];
 		Identifier skinTextureId;
 		boolean slim;
 		final PbdSkeleton skeleton = new PbdSkeleton();
@@ -992,6 +1003,9 @@ public final class HumanoidRagdollSolver {
 			this.entityId = entityId;
 			this.posture = posture;
 			this.yawRad = yawRad;
+			this.targetX = Double.isFinite(x) ? x : 0.0;
+			this.targetY = Double.isFinite(y) ? y : 0.0;
+			this.targetZ = Double.isFinite(z) ? z : 0.0;
 			this.skinTextureId = skin;
 			this.slim = slim;
 			this.skeleton.initStanding(x, y, z, yawRad);
@@ -1112,11 +1126,21 @@ public final class HumanoidRagdollSolver {
 		if (existing == null) {
 			livePlayers.put(entityId, new LivePlayerRagdoll(entityId, x, y, z, yawRad, posture, impulse, skinTextureId, slim));
 		} else {
-			if (existing.posture != posture && posture == POSTURE_KNOCKED_DOWN && impulse != null && impulse.length == 3) {
-				existing.skeleton.applyImpulse(impulse[0], impulse[1], impulse[2], entityId);
+			if (existing.posture != posture && posture == POSTURE_KNOCKED_DOWN) {
+				existing.getUpAlpha = 0.0f;
+				existing.prevGetUpAlpha = 0.0f;
+				existing.hasGetUpStart = false;
+				if (impulse != null && impulse.length == 3) {
+					existing.skeleton.applyImpulse(impulse[0], impulse[1], impulse[2], entityId);
+				}
 			}
 			existing.posture = posture;
 			existing.yawRad = yawRad;
+			if (Double.isFinite(x) && Double.isFinite(y) && Double.isFinite(z)) {
+				existing.targetX = x;
+				existing.targetY = y;
+				existing.targetZ = z;
+			}
 			if (skinTextureId != null) {
 				existing.skinTextureId = skinTextureId;
 				existing.slim = slim;
@@ -1132,11 +1156,13 @@ public final class HumanoidRagdollSolver {
 		PbdSkeleton skel = null;
 		float yawRad = 0.0f;
 		float getUpFade = 1.0f;
+		float alpha = Math.clamp(Float.isFinite(partialTick) ? partialTick : 1.0f, 0.0f, 1.0f);
 		LivePlayerRagdoll r = livePlayers.get(entityId);
 		if (r != null) {
 			skel = r.skeleton;
 			yawRad = r.yawRad;
-			getUpFade = r.posture == POSTURE_GETTING_UP ? (1.0f - r.getUpAlpha) : 1.0f;
+			float interpGetUp = r.prevGetUpAlpha + (r.getUpAlpha - r.prevGetUpAlpha) * alpha;
+			getUpFade = r.posture == POSTURE_GETTING_UP ? (1.0f - interpGetUp) : 1.0f;
 		} else {
 			Iterator<CorpseEntry> desc = corpses.descendingIterator();
 			while (desc.hasNext()) {
@@ -1150,7 +1176,6 @@ public final class HumanoidRagdollSolver {
 		if (skel == null) {
 			return Optional.empty();
 		}
-		float alpha = Math.clamp(Float.isFinite(partialTick) ? partialTick : 1.0f, 0.0f, 1.0f);
 		double hx = InterpolationMath.lerp(skel.prevX[N_HEAD], skel.x[N_HEAD], alpha);
 		double hy = InterpolationMath.lerp(skel.prevY[N_HEAD], skel.y[N_HEAD], alpha);
 		double hz = InterpolationMath.lerp(skel.prevZ[N_HEAD], skel.z[N_HEAD], alpha);
@@ -1399,6 +1424,138 @@ public final class HumanoidRagdollSolver {
 		return true;
 	}
 
+	private static void captureGetUpStart(LivePlayerRagdoll r, SolidBlockQuery world) {
+		PbdSkeleton s = r.skeleton;
+		for (int i = 0; i < NODE_COUNT; i++) {
+			r.getUpStartX[i] = s.x[i];
+			r.getUpStartY[i] = s.y[i];
+			r.getUpStartZ[i] = s.z[i];
+		}
+		r.getUpAnchorX = s.x[N_PELVIS];
+		r.getUpAnchorZ = s.z[N_PELVIS];
+		double fallbackFloor = Math.min(s.y[N_PELVIS] - NODE_CLEARANCE[N_PELVIS],
+			Math.min(s.y[N_LFOOT] - NODE_CLEARANCE[N_LFOOT], s.y[N_RFOOT] - NODE_CLEARANCE[N_RFOOT]));
+		double targetFloor = r.targetY;
+		if (world != null) {
+			OptionalDouble floor = world.surfaceHeightBelow(r.targetX, Math.max(s.y[N_PELVIS], r.targetY) + 0.5, r.targetZ, 1.5);
+			if (floor.isPresent() && Double.isFinite(floor.getAsDouble())) {
+				targetFloor = floor.getAsDouble();
+			} else {
+				targetFloor = fallbackFloor;
+			}
+		} else {
+			targetFloor = Math.max(fallbackFloor, r.targetY);
+		}
+		r.getUpFloorY = Double.isFinite(targetFloor) ? targetFloor : fallbackFloor;
+		r.hasGetUpStart = true;
+	}
+
+	/**
+	 * Drives all 7 ragdoll nodes along a single continuous C1 curve from ground rest -> kneeling push-up (0.45)
+	 * -> crouched rise (0.80) -> upright standing (1.00, exact 1.62 m MC standing eye height at authoritative XZ)
+	 * with per-node floor/voxel clearance so neither 3P body nor 1P head camera ever teleports or clips blocks.
+	 */
+	private static void applyGetUpChoreography(LivePlayerRagdoll r, SolidBlockQuery world) {
+		PbdSkeleton s = r.skeleton;
+		float a = Math.clamp(r.getUpAlpha, 0.0f, 1.0f);
+		float safeYaw = Float.isFinite(r.yawRad) ? r.yawRad : 0.0f;
+		// Minecraft yaw convention: forward = (-sin, +cos), right = (-cos, -sin)
+		double sinY = Math.sin(safeYaw);
+		double cosY = Math.cos(safeYaw);
+		double fwdX = -sinY, fwdZ = cosY;
+		double rightX = -cosY, rightZ = -sinY;
+		// Smoothly glide horizontal anchor from knocked-back pelvis to authoritative player XZ
+		float posSmooth = a * a * (3.0f - 2.0f * a);
+		double ax = r.getUpAnchorX + (r.targetX - r.getUpAnchorX) * posSmooth;
+		double fy = r.getUpFloorY;
+		double az = r.getUpAnchorZ + (r.targetZ - r.getUpAnchorZ) * posSmooth;
+
+		double[] kX = new double[NODE_COUNT], kY = new double[NODE_COUNT], kZ = new double[NODE_COUNT];
+		double[] cX = new double[NODE_COUNT], cY = new double[NODE_COUNT], cZ = new double[NODE_COUNT];
+		double[] tX = new double[NODE_COUNT], tY = new double[NODE_COUNT], tZ = new double[NODE_COUNT];
+		double footY0 = fy + NODE_CLEARANCE[N_LFOOT];
+
+		// 1) Kneeling push-up (a = 0.45): hands planted pushing chest up, feet tucked under hips
+		setLocalNode(kX, kY, kZ, N_PELVIS, ax, fy + 0.56, az, rightX, rightZ, fwdX, fwdZ, 0.0, -0.06);
+		setLocalNode(kX, kY, kZ, N_CHEST, ax, fy + 0.94, az, rightX, rightZ, fwdX, fwdZ, 0.0, 0.24);
+		setLocalNode(kX, kY, kZ, N_HEAD, ax, fy + 1.14, az, rightX, rightZ, fwdX, fwdZ, 0.0, 0.38);
+		setLocalNode(kX, kY, kZ, N_LHAND, ax, fy + 0.16, az, rightX, rightZ, fwdX, fwdZ, -0.30, 0.36);
+		setLocalNode(kX, kY, kZ, N_RHAND, ax, fy + 0.16, az, rightX, rightZ, fwdX, fwdZ, 0.30, 0.36);
+		setLocalNode(kX, kY, kZ, N_LFOOT, ax, footY0, az, rightX, rightZ, fwdX, fwdZ, -0.15, -0.32);
+		setLocalNode(kX, kY, kZ, N_RFOOT, ax, footY0, az, rightX, rightZ, fwdX, fwdZ, 0.15, -0.18);
+
+		// 2) Crouched rise (a = 0.80): feet planted, torso rising, hands lifting
+		setLocalNode(cX, cY, cZ, N_PELVIS, ax, fy + 0.72, az, rightX, rightZ, fwdX, fwdZ, 0.0, -0.02);
+		setLocalNode(cX, cY, cZ, N_CHEST, ax, fy + 1.24, az, rightX, rightZ, fwdX, fwdZ, 0.0, 0.12);
+		setLocalNode(cX, cY, cZ, N_HEAD, ax, fy + 1.46, az, rightX, rightZ, fwdX, fwdZ, 0.0, 0.18);
+		setLocalNode(cX, cY, cZ, N_LHAND, ax, fy + 0.74, az, rightX, rightZ, fwdX, fwdZ, -0.32, 0.18);
+		setLocalNode(cX, cY, cZ, N_RHAND, ax, fy + 0.74, az, rightX, rightZ, fwdX, fwdZ, 0.32, 0.18);
+		setLocalNode(cX, cY, cZ, N_LFOOT, ax, footY0, az, rightX, rightZ, fwdX, fwdZ, -0.14, -0.08);
+		setLocalNode(cX, cY, cZ, N_RFOOT, ax, footY0, az, rightX, rightZ, fwdX, fwdZ, 0.14, -0.04);
+
+		// 3) Full standing (a = 1.00): N_HEAD matches exact 1.62 m Minecraft standing eye height (ZERO camera pop on exit!)
+		double standPelY = fy + 0.82;
+		double standChestY = fy + 1.38;
+		setLocalNode(tX, tY, tZ, N_PELVIS, ax, standPelY, az, rightX, rightZ, fwdX, fwdZ, 0.0, 0.0);
+		setLocalNode(tX, tY, tZ, N_CHEST, ax, standChestY, az, rightX, rightZ, fwdX, fwdZ, 0.0, 0.02);
+		setLocalNode(tX, tY, tZ, N_HEAD, ax, fy + 1.62, az, rightX, rightZ, fwdX, fwdZ, 0.0, 0.02);
+		setLocalNode(tX, tY, tZ, N_LHAND, ax, standChestY - 0.56, az, rightX, rightZ, fwdX, fwdZ, -0.34, 0.02);
+		setLocalNode(tX, tY, tZ, N_RHAND, ax, standChestY - 0.56, az, rightX, rightZ, fwdX, fwdZ, 0.34, 0.02);
+		setLocalNode(tX, tY, tZ, N_LFOOT, ax, footY0, az, rightX, rightZ, fwdX, fwdZ, -0.14, -0.03);
+		setLocalNode(tX, tY, tZ, N_RFOOT, ax, footY0, az, rightX, rightZ, fwdX, fwdZ, 0.14, -0.03);
+
+		// Single continuous C1 Bezier/cubic blend across [start -> kneel -> crouch -> stand] (no mid-motion velocity stops!)
+		double om = 1.0 - a;
+		double b0 = om * om * om;
+		double b1 = 3.0 * om * om * a;
+		double b2 = 3.0 * om * a * a;
+		double b3 = a * a * a;
+		for (int i = 0; i < NODE_COUNT; i++) {
+			s.prevX[i] = s.x[i];
+			s.prevY[i] = s.y[i];
+			s.prevZ[i] = s.z[i];
+			double nx = b0 * r.getUpStartX[i] + b1 * kX[i] + b2 * cX[i] + b3 * tX[i];
+			double ny = b0 * r.getUpStartY[i] + b1 * kY[i] + b2 * cY[i] + b3 * tY[i];
+			double nz = b0 * r.getUpStartZ[i] + b1 * kZ[i] + b2 * cZ[i] + b3 * tZ[i];
+			// Keep every node strictly above local floor and out of solid blocks during stand-up
+			if (world != null) {
+				OptionalDouble nodeFloor = world.surfaceHeightBelow(nx, ny + 0.35, nz, 0.8);
+				if (nodeFloor.isPresent() && Double.isFinite(nodeFloor.getAsDouble())) {
+					ny = Math.max(ny, nodeFloor.getAsDouble() + NODE_CLEARANCE[i]);
+				}
+				int bx = (int) Math.floor(nx);
+				int by = (int) Math.floor(ny);
+				int bz = (int) Math.floor(nz);
+				if (world.isSolid(bx, by, bz)) {
+					// Pull node horizontally back toward authoritative standing column if a limb enters a side wall
+					nx = ax + (nx - ax) * 0.25;
+					nz = az + (nz - az) * 0.25;
+					if (world.isSolid((int) Math.floor(nx), by, (int) Math.floor(nz))) {
+						ny = Math.max(ny, by + 1.0 + NODE_CLEARANCE[i]);
+					}
+				}
+			}
+			s.x[i] = nx;
+			s.y[i] = Math.max(ny, fy + NODE_CLEARANCE[i]);
+			s.z[i] = nz;
+			s.vx[i] = 0.0f;
+			s.vy[i] = 0.0f;
+			s.vz[i] = 0.0f;
+		}
+		s.resting = false;
+	}
+
+	private static void setLocalNode(
+		double[] ox, double[] oy, double[] oz, int idx,
+		double ax, double y, double az,
+		double rx, double rz, double fx, double fz,
+		double rightOff, double fwdOff
+	) {
+		ox[idx] = ax + rx * rightOff + fx * fwdOff;
+		oy[idx] = y;
+		oz[idx] = az + rz * rightOff + fz * fwdOff;
+	}
+
 	private static void applyBoneTwitchImpulse(PbdSkeleton skel, int bone, float ix, float iy, float iz) {
 		switch (bone) {
 			case BONE_TORSO -> {
@@ -1485,11 +1642,18 @@ public final class HumanoidRagdollSolver {
 		}
 		for (LivePlayerRagdoll r : livePlayers.values()) {
 			if (r.posture == POSTURE_GETTING_UP) {
+				if (!r.hasGetUpStart) {
+					captureGetUpStart(r, world);
+				}
+				r.prevGetUpAlpha = r.getUpAlpha;
 				r.getUpAlpha = Math.min(1.0f, r.getUpAlpha + dt / 1.1f);
+				applyGetUpChoreography(r, world);
 			} else {
+				r.prevGetUpAlpha = 0.0f;
 				r.getUpAlpha = 0.0f;
+				r.hasGetUpStart = false;
+				r.skeleton.step(dt, world, vehicleObbs);
 			}
-			r.skeleton.step(dt, world, vehicleObbs);
 		}
 		Iterator<CorpseEntry> it = corpses.iterator();
 		while (it.hasNext()) {

@@ -150,6 +150,15 @@ public abstract class CameraMixin {
 	private float sector0$vomitElapsedS = HumanoidRagdollSolver.VOMIT_DURATION_S;
 
 	@Unique
+	private float sector0$smoothParkourPitch;
+
+	@Unique
+	private float sector0$smoothParkourRoll;
+
+	@Unique
+	private float sector0$smoothGearGlancePitch;
+
+	@Unique
 	private float sector0$smoothLimpDy;
 
 	@Unique
@@ -249,6 +258,9 @@ public abstract class CameraMixin {
 				sector0$wasInBoresightOptic = false;
 				sector0$wasInFirstPersonCab = false;
 				sector0$smoothProvisionPitch = 0.0f;
+				sector0$smoothParkourRoll = 0.0f;
+				sector0$smoothParkourPitch = 0.0f;
+				sector0$smoothGearGlancePitch = 0.0f;
 				Sector0ClientMod.opticsState().setGunnerLeadDeg(0.0f, 0.0f);
 				ShakeOffset blastOverlay = Sector0ClientMod.cameraShake().sampleOperatorBlastOverlay(dtS);
 				float uavPitch = blastOverlay.isZero()
@@ -315,6 +327,9 @@ public abstract class CameraMixin {
 				.sampleHeadCamera(entity.getId(), partialTick)
 				.orElse(null);
 			if (ragdollHead != null) {
+				sector0$smoothParkourRoll = 0.0f;
+				sector0$smoothParkourPitch = 0.0f;
+				sector0$smoothGearGlancePitch = 0.0f;
 				this.setPosition(ragdollHead.x(), ragdollHead.y(), ragdollHead.z());
 				sector0$applyRotationWithRoll(
 					ragdollHead.yawDeg() + onFootShake.yawDeg(),
@@ -443,20 +458,27 @@ public abstract class CameraMixin {
 			float onFootBobX = (firstPersonCam && !downedNow) ? (wPhys.cameraBobOffsetXM() + animCamOffX) : 0.0f;
 			float onFootBobY = (firstPersonCam && !downedNow) ? (wPhys.cameraBobOffsetYM() + wPhys.rollCameraEyeDyM() + animCamOffY) : 0.0f;
 			var parkourCam = Sector0ClientMod.parkourController();
-			float parkourRoll = (firstPersonCam && !downedNow) ? parkourCam.cameraRollOffsetDeg() : 0.0f;
-			float parkourPitch = (firstPersonCam && !downedNow) ? parkourCam.cameraPitchOffsetDeg() : 0.0f;
+			float rawParkourRoll = (firstPersonCam && !downedNow) ? parkourCam.cameraRollOffsetDeg() : 0.0f;
+			float rawParkourPitch = (firstPersonCam && !downedNow) ? parkourCam.cameraPitchOffsetDeg() : 0.0f;
+			float rawGearGlancePitch = 0.0f;
+			if (firstPersonCam && !downedNow && this.entity instanceof LocalPlayer lpGear) {
+				var gearSync = Sector0ClientMod.worldState().localPlayerGear().orElse(null);
+				rawGearGlancePitch = Sector0ClientMod.gearClientState().computeFirstPersonGearGlancePitchDeg(
+					lpGear.getId(), gearSync
+				);
+			}
+			float camOffsetAlpha = dtS > 0.0f ? (1.0f - (float) Math.exp(-dtS * 16.0f)) : 0.0f;
+			sector0$smoothParkourRoll += (rawParkourRoll - sector0$smoothParkourRoll) * camOffsetAlpha;
+			sector0$smoothParkourPitch += (rawParkourPitch - sector0$smoothParkourPitch) * camOffsetAlpha;
+			sector0$smoothGearGlancePitch += (rawGearGlancePitch - sector0$smoothGearGlancePitch) * camOffsetAlpha;
+			float parkourRoll = sector0$smoothParkourRoll;
+			float parkourPitch = sector0$smoothParkourPitch;
+			float gearGlancePitch = sector0$smoothGearGlancePitch;
 			float rollFlipPitch = (firstPersonCam && !downedNow) ? wPhys.rollCameraPitchDeg() : 0.0f;
 			float onFootBobRoll = (firstPersonCam && !downedNow)
 				? (wPhys.cameraBobRollDeg() + wPhys.rollCameraRollDeg() + animCamRoll + flinchRoll
 					+ wPhys.cameraShockRollDeg() + wPhys.physioCameraRollDeg() + parkourRoll)
 				: 0.0f;
-			float gearGlancePitch = 0.0f;
-			if (firstPersonCam && !downedNow && this.entity instanceof LocalPlayer lpGear) {
-				var gearSync = Sector0ClientMod.worldState().localPlayerGear().orElse(null);
-				gearGlancePitch = Sector0ClientMod.gearClientState().computeFirstPersonGearGlancePitchDeg(
-					lpGear.getId(), gearSync
-				);
-			}
 			float onFootJumpLandPitch = (firstPersonCam && !downedNow)
 				? (wPhys.cameraPitchKickDeg() + animCamPitch + flinchPitch
 					+ wPhys.physioCardiacPitchDeg() + gearGlancePitch + parkourPitch)
@@ -523,6 +545,9 @@ public abstract class CameraMixin {
 			return;
 		}
 		sector0$smoothProvisionPitch = 0.0f;
+		sector0$smoothParkourRoll = 0.0f;
+		sector0$smoothParkourPitch = 0.0f;
+		sector0$smoothGearGlancePitch = 0.0f;
 		VehicleClientEntity vehicle = worldState.vehicle(seat.vehicleId()).orElse(null);
 		if (vehicle == null || vehicle.isKnockedOut()) {
 			ArtilleryStrategicCamera stratCam = ArtilleryStrategicCamera.shared();

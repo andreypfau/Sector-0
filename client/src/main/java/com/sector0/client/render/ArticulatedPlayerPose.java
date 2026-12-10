@@ -21,6 +21,49 @@ public final class ArticulatedPlayerPose {
 	public static final float MIN_FP_REAR_OFFSET_M = 0.06f;
 	public static final float FP_TORSO_HALF_DEPTH_M = 0.115f;
 	public static final float FP_TORSO_HEIGHT_M = 0.5625f;
+	private static final float PX_M = 1.0f / 16.0f;
+
+	/**
+	 * Anatomical clavicle/scapula translation (meters in {@code torsoM} space, strictly {@code <= 0.8 px} and
+	 * exact zero at rest) as an arm raises forward/overhead ({@code -rotX > 25 deg}), reaches across chest,
+	 * or abducts ({@code |rotZ| > 10 deg}), keeping shoulder sockets tucked solidly into the ribcage.
+	 */
+	public static float[] computeClavicleOffsetM(BonePose armUpper, boolean rightSide) {
+		if (armUpper == null) {
+			return new float[] {0.0f, 0.0f, 0.0f};
+		}
+		float raise = Math.max(0.0f, -safe(armUpper.rotXDeg()));
+		float side = rightSide ? 1.0f : -1.0f;
+		float across = Math.max(0.0f, rightSide ? -safe(armUpper.rotYDeg()) : safe(armUpper.rotYDeg()));
+		float abduct = Math.max(0.0f, side * safe(armUpper.rotZDeg()));
+
+		float raiseT = smoothRange(raise, 25.0f, 115.0f);
+		float overheadT = smoothRange(raise, 85.0f, 145.0f);
+		float acrossT = smoothRange(across, 10.0f, 42.0f);
+		float abductT = smoothRange(abduct, 10.0f, 45.0f);
+
+		float inwardPx = Math.min(0.75f, 0.42f * raiseT + 0.38f * acrossT + 0.35f * abductT);
+		float fwdPx = Math.min(0.55f, 0.38f * raiseT + 0.25f * acrossT);
+		float upPx = Math.min(0.45f, 0.45f * overheadT + 0.15f * abductT);
+		return new float[] {-side * inwardPx * PX_M, upPx * PX_M, -fwdPx * PX_M};
+	}
+
+	/**
+	 * Subtle upward hip-socket seat ({@code 0..0.015 m}, exact zero at rest) on deep hip flexion
+	 * ({@code -rotX > 30 deg}) so thighs stay firmly nested inside the pelvis floor.
+	 */
+	public static float computeHipSocketSeatM(BonePose legUpper) {
+		if (legUpper == null) {
+			return 0.0f;
+		}
+		float flex = Math.max(0.0f, -safe(legUpper.rotXDeg()));
+		return 0.015f * smoothRange(flex, 30.0f, 75.0f);
+	}
+
+	private static float smoothRange(float v, float edge0, float edge1) {
+		float u = Math.clamp((v - edge0) / Math.max(1e-4f, edge1 - edge0), 0.0f, 1.0f);
+		return u * u * (3.0f - 2.0f * u);
+	}
 
 	/**
 	 * Projects a world-space horizontal vector {@code (worldX, worldZ)} into the player's
@@ -786,9 +829,9 @@ public final class ArticulatedPlayerPose {
 			}
 		}
 
-		// Crouch posture (~66 deg knee flexion & lowered center of mass)
+		// Crouch posture (~66 deg knee flexion & exact floor-flush pelvis height: 0.375*(cos34 + cos32) = 0.629 m -> pelY = -0.12 m)
 		if (in.crouching()) {
-			pelY -= 0.22f;
+			pelY -= 0.12f;
 			torRX = Math.max(torRX, 22.0f);
 			rLegUX -= 34.0f;
 			lLegUX -= 34.0f;

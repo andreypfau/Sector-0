@@ -58,15 +58,27 @@ final class HumanoidRagdollSolverTest {
 			);
 		}
 
-		// Transition to GettingUp then back to Normal.
+		// Transition to GettingUp then verify smooth continuous rise (kneel -> crouch -> stand) without 1-frame teleport!
+		HeadCameraSample downedHead = solver.sampleHeadCamera(playerId, 1.0f).orElseThrow();
 		solver.syncLivePlayerPosture(
 			playerId, 2.0, 0.0, 0.0, 0.0f,
 			HumanoidRagdollSolver.POSTURE_GETTING_UP,
 			new float[] {0.0f, 0.0f, 0.0f},
 			null, false
 		);
-		solver.step(0.25f, FLAT_FLOOR, List.of());
-		assertTrue(solver.sampleHeadCamera(playerId, 1.0f).isPresent());
+		double prevHeadY = downedHead.y();
+		double maxStepY = 0.0;
+		for (int i = 0; i < 22; i++) {
+			solver.step(0.05f, FLAT_FLOOR, List.of());
+			HeadCameraSample s = solver.sampleHeadCamera(playerId, 1.0f).orElseThrow();
+			assertTrue(Double.isFinite(s.y()));
+			maxStepY = Math.max(maxStepY, Math.abs(s.y() - prevHeadY));
+			prevHeadY = s.y();
+		}
+		assertEquals(1.62, prevHeadY, 0.06, "GettingUp must smoothly reach exact 1.62 m standing eye height, got " + prevHeadY);
+		HeadCameraSample finalHead = solver.sampleHeadCamera(playerId, 1.0f).orElseThrow();
+		assertEquals(2.0, finalHead.x(), 0.08, "GettingUp must smoothly converge horizontally to authoritative player XZ");
+		assertTrue(maxStepY < 0.25, "GettingUp must rise continuously with zero 1-frame teleport, maxStepY=" + maxStepY);
 
 		solver.syncLivePlayerPosture(
 			playerId, 2.0, 0.0, 0.0, 0.0f,

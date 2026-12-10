@@ -124,9 +124,13 @@ public final class MedicalAssetRegistry {
 		}
 
 		public BoneMotion sample(float timeSec) {
-			float[] pos = sampleTrack(position, timeSec, 0.0f);
-			float[] rot = sampleTrack(rotationDeg, timeSec, 0.0f);
-			float[] sc = sampleTrack(scale, timeSec, 1.0f);
+			return sample(timeSec, false, 0.0f);
+		}
+
+		public BoneMotion sample(float timeSec, boolean loop, float clipLengthSec) {
+			float[] pos = sampleTrack(position, timeSec, 0.0f, loop, clipLengthSec);
+			float[] rot = sampleTrack(rotationDeg, timeSec, 0.0f, loop, clipLengthSec);
+			float[] sc = sampleTrack(scale, timeSec, 1.0f, loop, clipLengthSec);
 			return new BoneMotion(
 				pos[0], pos[1], pos[2],
 				(float) Math.toRadians(rot[0]),
@@ -158,14 +162,14 @@ public final class MedicalAssetRegistry {
 			float t = normalizeTime(timeSec);
 			Map<String, BoneMotion> out = new LinkedHashMap<>(bones.size());
 			for (var e : bones.entrySet()) {
-				out.put(e.getKey(), e.getValue().sample(t));
+				out.put(e.getKey(), e.getValue().sample(t, loop, lengthSec));
 			}
 			return out;
 		}
 
 		public BoneMotion sampleBone(String boneName, float timeSec) {
 			BoneTrack track = bones.get(boneName);
-			return track == null ? BoneMotion.ZERO : track.sample(normalizeTime(timeSec));
+			return track == null ? BoneMotion.ZERO : track.sample(normalizeTime(timeSec), loop, lengthSec);
 		}
 
 		private float normalizeTime(float timeSec) {
@@ -772,54 +776,137 @@ public final class MedicalAssetRegistry {
 		}
 	}
 
-	private static float[] sampleTrack(List<Keyframe3> track, float timeSec, float defaultVal) {
+	private static float[] sampleTrack(List<Keyframe3> track, float timeSec, float defaultVal, boolean loop, float clipLengthSec) {
 		if (track == null || track.isEmpty()) {
 			return new float[] {defaultVal, defaultVal, defaultVal};
 		}
-		if (track.size() == 1 || timeSec <= track.getFirst().timeSec()) {
+		int n = track.size();
+		if (n == 1) {
 			Keyframe3 k = track.getFirst();
 			return new float[] {k.x(), k.y(), k.z()};
 		}
+		boolean cyclic = loop && Float.isFinite(clipLengthSec) && clipLengthSec > 1e-4f;
+		final float seamEps = 1e-3f;
+		Keyframe3 first = track.getFirst();
 		Keyframe3 last = track.getLast();
-		if (timeSec >= last.timeSec()) {
-			return new float[] {last.x(), last.y(), last.z()};
+		boolean seamDuplicate = cyclic && first.timeSec() <= seamEps
+			&& Math.abs(last.timeSec() - clipLengthSec) <= seamEps && n >= 3;
+		if (!cyclic || last.timeSec() > clipLengthSec + seamEps) {
+			if (timeSec <= first.timeSec()) {
+				return new float[] {first.x(), first.y(), first.z()};
+			}
+			if (timeSec >= last.timeSec()) {
+				return new float[] {last.x(), last.y(), last.z()};
+			}
+		} else if (!seamDuplicate && timeSec > last.timeSec() && last.timeSec() < clipLengthSec - seamEps) {
+			// Wrap smoothly across [last .. first + clipLengthSec]
+			Keyframe3 wrappedNext = shiftKeyframeTime(first, clipLengthSec);
+			Keyframe3 p0 = track.get(Math.max(0, n - 2));
+			Keyframe3 p3 = n >= 2 ? shiftKeyframeTime(track.get(1), clipLengthSec) : wrappedNext;
+			return evalSegment(p0, last, wrappedNext, p3, timeSec);
+		} else if (timeSec < first.timeSec()) {
+			Keyframe3 wrappedPrev = shiftKeyframeTime(last, -clipLengthSec);
+			Keyframe3 p0 = n >= 2 ? shiftKeyframeTime(track.get(n - 2), -clipLengthSec) : wrappedPrev;
+			Keyframe3 p3 = track.get(Math.min(n - 1, 1));
+			return evalSegment(p0, wrappedPrev, first, p3, timeSec);
 		}
-		for (int i = 0; i < track.size() - 1; i++) {
+		for (int i = 0; i < n - 1; i++) {
 			Keyframe3 a = track.get(i);
 			Keyframe3 b = track.get(i + 1);
 			if (timeSec >= a.timeSec() && timeSec <= b.timeSec()) {
-				float span = Math.max(1e-5f, b.timeSec() - a.timeSec());
-				float alpha = Math.clamp((timeSec - a.timeSec()) / span, 0.0f, 1.0f);
-				LerpMode mode = a.lerpMode() != LerpMode.LINEAR ? a.lerpMode() : b.lerpMode();
-				if (mode == LerpMode.CATMULLROM && track.size() >= 3) {
-					Keyframe3 p0 = track.get(Math.max(0, i - 1));
-					Keyframe3 p3 = track.get(Math.min(track.size() - 1, i + 2));
-					return new float[] {
-						catmullRom(p0.x(), a.x(), b.x(), p3.x(), alpha),
-						catmullRom(p0.y(), a.y(), b.y(), p3.y(), alpha),
-						catmullRom(p0.z(), a.z(), b.z(), p3.z(), alpha)
-					};
+				Keyframe3 p0;
+				if (i > 0) {
+					p0 = track.get(i - 1);
+				} else if (seamDuplicate) {
+					p0 = shiftKeyframeTime(track.get(n - 2), -clipLengthSec);
+				} else if (cyclic && last.timeSec() <= clipLengthSec + seamEps) {
+					p0 = shiftKeyframeTime(last, -clipLengthSec);
+				} else {
+					p0 = a;
 				}
-				float t = mode == LerpMode.CUBIC_IN_OUT ? (alpha * alpha * (3.0f - 2.0f * alpha)) : alpha;
-				return new float[] {
-					a.x() + (b.x() - a.x()) * t,
-					a.y() + (b.y() - a.y()) * t,
-					a.z() + (b.z() - a.z()) * t
-				};
+				Keyframe3 p3;
+				if (i + 2 < n) {
+					p3 = track.get(i + 2);
+				} else if (seamDuplicate) {
+					p3 = shiftKeyframeTime(track.get(1), clipLengthSec);
+				} else if (cyclic && last.timeSec() <= clipLengthSec + seamEps) {
+					p3 = shiftKeyframeTime(first, clipLengthSec);
+				} else {
+					p3 = b;
+				}
+				return evalSegment(p0, a, b, p3, timeSec);
 			}
 		}
 		return new float[] {last.x(), last.y(), last.z()};
 	}
 
-	private static float catmullRom(float p0, float p1, float p2, float p3, float t) {
-		float t2 = t * t;
-		float t3 = t2 * t;
-		float v = 0.5f * (
-			(2.0f * p1)
-				+ (-p0 + p2) * t
-				+ (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * t2
-				+ (-p0 + 3.0f * p1 - 3.0f * p2 + p3) * t3
-		);
-		return Float.isFinite(v) ? v : p1 + (p2 - p1) * t;
+	private static Keyframe3 shiftKeyframeTime(Keyframe3 k, float dt) {
+		return new Keyframe3(k.timeSec() + dt, k.x(), k.y(), k.z(), k.lerpMode());
+	}
+
+	private static float[] evalSegment(Keyframe3 p0, Keyframe3 a, Keyframe3 b, Keyframe3 p3, float timeSec) {
+		float dt1 = b.timeSec() - a.timeSec();
+		if (dt1 <= 1e-5f) {
+			return new float[] {b.x(), b.y(), b.z()};
+		}
+		float alpha = Math.clamp((timeSec - a.timeSec()) / dt1, 0.0f, 1.0f);
+		LerpMode mode = a.lerpMode() != LerpMode.LINEAR ? a.lerpMode() : b.lerpMode();
+		if (mode == LerpMode.CATMULLROM) {
+			float dt0 = Math.max(0.0f, a.timeSec() - p0.timeSec());
+			float dt2 = Math.max(0.0f, p3.timeSec() - b.timeSec());
+			return new float[] {
+				monotoneNonUniformHermite(p0.x(), a.x(), b.x(), p3.x(), dt0, dt1, dt2, alpha),
+				monotoneNonUniformHermite(p0.y(), a.y(), b.y(), p3.y(), dt0, dt1, dt2, alpha),
+				monotoneNonUniformHermite(p0.z(), a.z(), b.z(), p3.z(), dt0, dt1, dt2, alpha)
+			};
+		}
+		float t = mode == LerpMode.CUBIC_IN_OUT ? (alpha * alpha * (3.0f - 2.0f * alpha)) : alpha;
+		return new float[] {
+			a.x() + (b.x() - a.x()) * t,
+			a.y() + (b.y() - a.y()) * t,
+			a.z() + (b.z() - a.z()) * t
+		};
+	}
+
+	/**
+	 * Fritsch-Butland monotone non-uniform cubic Hermite spline in real time {@code t}:
+	 * exact {@code C1} velocity continuity ({@code dP/dt}) across uneven keyframe intervals and asymmetric
+	 * loop seams, exact collinearity on constant-velocity ramps, and zero ringing/overshoot even on 69:1 ratios.
+	 */
+	private static float monotoneNonUniformHermite(
+		float p0, float p1, float p2, float p3,
+		float dt0, float dt1, float dt2, float u
+	) {
+		float s1 = (p2 - p1) / dt1;
+		float v1 = computeHarmonicTangent(p0, p1, dt0, s1, dt1);
+		float v2 = computeHarmonicTangent(p1, p2, dt1, dt2 > 1e-5f ? ((p3 - p2) / dt2) : s1, dt2 > 1e-5f ? dt2 : dt1);
+		if (dt0 <= 1e-5f) {
+			v1 = s1;
+		}
+		if (dt2 <= 1e-5f) {
+			v2 = s1;
+		}
+		float m1 = v1 * dt1;
+		float m2 = v2 * dt1;
+		float u2 = u * u;
+		float u3 = u2 * u;
+		float val = (2.0f * u3 - 3.0f * u2 + 1.0f) * p1
+			+ (u3 - 2.0f * u2 + u) * m1
+			+ (-2.0f * u3 + 3.0f * u2) * p2
+			+ (u3 - u2) * m2;
+		return Float.isFinite(val) ? val : (p1 + (p2 - p1) * u);
+	}
+
+	private static float computeHarmonicTangent(float pPrev, float pCur, float dtPrev, float slopeNext, float dtNext) {
+		if (dtPrev <= 1e-5f) {
+			return slopeNext;
+		}
+		float slopePrev = (pCur - pPrev) / dtPrev;
+		if (slopePrev * slopeNext <= 0.0f) {
+			return 0.0f;
+		}
+		float wPrev = dtPrev + 2.0f * dtNext;
+		float wNext = 2.0f * dtPrev + dtNext;
+		return (wPrev + wNext) / (wPrev / slopePrev + wNext / slopeNext);
 	}
 }

@@ -209,43 +209,39 @@ public final class FirstPersonArmRenderer {
 				Matrix4f basePose = pose.pose();
 				Matrix3f baseNorm = pose.normal();
 
-				// Right Upper Arm & Forearm (skin base u=40,v=16; sleeve u=40,v=32)
-				emitAlignedLimbSegment(
-					vc, basePose, baseNorm, rightShoulderM, rightPose.elbow(), -14.0f,
-					halfW, halfD, 40, 16, boxW, boxD, false, packedLight, 0xFFFFFFFF
-				);
-				emitAlignedLimbSegment(
-					vc, basePose, baseNorm, rightPose.elbow(), rightPose.wrist(), rTwist,
-					halfW, halfD, 40, 16, boxW, boxD, true, packedLight, 0xFFFFFFFF
+				// Right Upper Arm & Forearm — seamless 3-ring skinned elbow (skin base u=40,v=16; sleeve u=40,v=32)
+				float rUpperLen = rightShoulderM.distance(rightPose.elbow());
+				float rLowerLen = rightPose.elbow().distance(rightPose.wrist());
+				Matrix4f rUpperM = buildAlignedSegmentMatrix(rightShoulderM, rightPose.elbow(), -14.0f);
+				Matrix4f rLowerM = buildAlignedSegmentMatrix(rightPose.elbow(), rightPose.wrist(), rTwist);
+				emitConnectedLimb(
+					vc, basePose, baseNorm, rUpperM, rLowerM, rUpperLen,
+					-halfW, halfW, 0.0f, -rLowerLen, -halfD, halfD,
+					40, 16, boxW, boxD, 6, TEX_SIZE, TEX_SIZE, 0xFFFFFFFF, packedLight
 				);
 				if (showRightSleeve) {
-					emitAlignedLimbSegment(
-						vc, basePose, baseNorm, rightShoulderM, rightPose.elbow(), -14.0f,
-						halfW + sleeveInflate, halfD + sleeveInflate, 40, 32, boxW, boxD, false, packedLight, 0xFFFFFFFF
-					);
-					emitAlignedLimbSegment(
-						vc, basePose, baseNorm, rightPose.elbow(), rightPose.wrist(), rTwist,
-						halfW + sleeveInflate, halfD + sleeveInflate, 40, 32, boxW, boxD, true, packedLight, 0xFFFFFFFF
+					emitConnectedLimb(
+						vc, basePose, baseNorm, rUpperM, rLowerM, rUpperLen,
+						-halfW - sleeveInflate, halfW + sleeveInflate, sleeveInflate, -rLowerLen - sleeveInflate, -halfD - sleeveInflate, halfD + sleeveInflate,
+						40, 32, boxW, boxD, 6, TEX_SIZE, TEX_SIZE, 0xFFFFFFFF, packedLight
 					);
 				}
 
-				// Left Upper Arm & Forearm (skin base u=32,v=48; sleeve u=48,v=48)
-				emitAlignedLimbSegment(
-					vc, basePose, baseNorm, leftShoulderM, leftPose.elbow(), 12.0f,
-					halfW, halfD, 32, 48, boxW, boxD, false, packedLight, 0xFFFFFFFF
-				);
-				emitAlignedLimbSegment(
-					vc, basePose, baseNorm, leftPose.elbow(), leftPose.wrist(), lTwist,
-					halfW, halfD, 32, 48, boxW, boxD, true, packedLight, 0xFFFFFFFF
+				// Left Upper Arm & Forearm — seamless 3-ring skinned elbow (skin base u=32,v=48; sleeve u=48,v=48)
+				float lUpperLen = leftShoulderM.distance(leftPose.elbow());
+				float lLowerLen = leftPose.elbow().distance(leftPose.wrist());
+				Matrix4f lUpperM = buildAlignedSegmentMatrix(leftShoulderM, leftPose.elbow(), 12.0f);
+				Matrix4f lLowerM = buildAlignedSegmentMatrix(leftPose.elbow(), leftPose.wrist(), lTwist);
+				emitConnectedLimb(
+					vc, basePose, baseNorm, lUpperM, lLowerM, lUpperLen,
+					-halfW, halfW, 0.0f, -lLowerLen, -halfD, halfD,
+					32, 48, boxW, boxD, 6, TEX_SIZE, TEX_SIZE, 0xFFFFFFFF, packedLight
 				);
 				if (showLeftSleeve) {
-					emitAlignedLimbSegment(
-						vc, basePose, baseNorm, leftShoulderM, leftPose.elbow(), 12.0f,
-						halfW + sleeveInflate, halfD + sleeveInflate, 48, 48, boxW, boxD, false, packedLight, 0xFFFFFFFF
-					);
-					emitAlignedLimbSegment(
-						vc, basePose, baseNorm, leftPose.elbow(), leftPose.wrist(), lTwist,
-						halfW + sleeveInflate, halfD + sleeveInflate, 48, 48, boxW, boxD, true, packedLight, 0xFFFFFFFF
+					emitConnectedLimb(
+						vc, basePose, baseNorm, lUpperM, lLowerM, lUpperLen,
+						-halfW - sleeveInflate, halfW + sleeveInflate, sleeveInflate, -lLowerLen - sleeveInflate, -halfD - sleeveInflate, halfD + sleeveInflate,
+						48, 48, boxW, boxD, 6, TEX_SIZE, TEX_SIZE, 0xFFFFFFFF, packedLight
 					);
 				}
 			}
@@ -327,51 +323,32 @@ public final class FirstPersonArmRenderer {
 			(pose, vc) -> {
 				Matrix4f basePose = pose.pose();
 				Matrix3f baseNorm = pose.normal();
-				emitAlignedLimbSegment(
-					vc, basePose, baseNorm, shoulderM, armPose.elbow(), upperTwist,
-					halfW, halfD, baseU, baseV, boxW, boxD, false, packedLight, 0xFFFFFFFF
-				);
-				emitAlignedLimbSegment(
-					vc, basePose, baseNorm, armPose.elbow(), armPose.wrist(), lowerTwist,
-					halfW, halfD, baseU, baseV, boxW, boxD, true, packedLight, 0xFFFFFFFF
+				float uLen = shoulderM.distance(armPose.elbow());
+				float lLen = armPose.elbow().distance(armPose.wrist());
+				Matrix4f upperM = buildAlignedSegmentMatrix(shoulderM, armPose.elbow(), upperTwist);
+				Matrix4f lowerM = buildAlignedSegmentMatrix(armPose.elbow(), armPose.wrist(), lowerTwist);
+				emitConnectedLimb(
+					vc, basePose, baseNorm, upperM, lowerM, uLen,
+					-halfW, halfW, 0.0f, -lLen, -halfD, halfD,
+					baseU, baseV, boxW, boxD, 6, TEX_SIZE, TEX_SIZE, 0xFFFFFFFF, packedLight
 				);
 				if (showSleeve) {
-					emitAlignedLimbSegment(
-						vc, basePose, baseNorm, shoulderM, armPose.elbow(), upperTwist,
-						halfW + sleeveInflate, halfD + sleeveInflate, sleeveU, sleeveV, boxW, boxD, false, packedLight, 0xFFFFFFFF
-					);
-					emitAlignedLimbSegment(
-						vc, basePose, baseNorm, armPose.elbow(), armPose.wrist(), lowerTwist,
-						halfW + sleeveInflate, halfD + sleeveInflate, sleeveU, sleeveV, boxW, boxD, true, packedLight, 0xFFFFFFFF
+					emitConnectedLimb(
+						vc, basePose, baseNorm, upperM, lowerM, uLen,
+						-halfW - sleeveInflate, halfW + sleeveInflate, sleeveInflate, -lLen - sleeveInflate, -halfD - sleeveInflate, halfD + sleeveInflate,
+						sleeveU, sleeveV, boxW, boxD, 6, TEX_SIZE, TEX_SIZE, 0xFFFFFFFF, packedLight
 					);
 				}
 			}
 		);
 	}
 
-	private static void emitAlignedLimbSegment(
-		VertexConsumer vc,
-		Matrix4f basePose,
-		Matrix3f baseNorm,
-		Vector3f startM,
-		Vector3f endM,
-		float twistDeg,
-		float halfW,
-		float halfD,
-		int u0,
-		int v0,
-		int boxW,
-		int boxD,
-		boolean isLowerSeg,
-		int packedLight,
-		int tintArgb
-	) {
+	private static Matrix4f buildAlignedSegmentMatrix(Vector3f startM, Vector3f endM, float twistDeg) {
 		Vector3f axisDown = new Vector3f(endM).sub(startM);
 		float len = axisDown.length();
 		if (!Float.isFinite(len) || len < 1e-4f) {
-			return;
+			return new Matrix4f().translation(startM);
 		}
-		// Local box extends from y=0 (proximal joint) down to y=-len (distal joint), matching MC limb UV orientation!
 		Vector3f localUp = new Vector3f(axisDown).div(-len);
 		Vector3f ref = Math.abs(localUp.y) > 0.96f ? new Vector3f(0.0f, 0.0f, -1.0f) : new Vector3f(0.0f, 1.0f, 0.0f);
 		Vector3f localRight = new Vector3f(ref).cross(localUp);
@@ -383,17 +360,274 @@ public final class FirstPersonArmRenderer {
 		Vector3f localBack = new Vector3f(localRight).cross(localUp).normalize();
 		Quaternionf rot = new Quaternionf().setFromNormalized(new Matrix3f(localRight, localUp, localBack));
 		rot.rotateY((float) Math.toRadians(twistDeg));
+		return new Matrix4f().translation(startM).rotate(rot);
+	}
 
-		Matrix4f segMat = new Matrix4f(basePose).translate(startM).rotate(rot);
-		Matrix3f segNorm = new Matrix3f(baseNorm).rotate(rot);
-		// Slight overlap (+0.004 m) at elbow joint prevents micro-crack at extreme 120+ deg flex.
-		float padTop = isLowerSeg ? 0.004f : 0.0f;
-		float padBot = isLowerSeg ? 0.0f : 0.004f;
-		emitSkinSegmentBox(
-			vc, segMat, segNorm,
-			-halfW, halfW, -(len + padBot), padTop, -halfD, halfD,
-			u0, v0, boxW, boxD, 6, isLowerSeg, TEX_SIZE, TEX_SIZE, tintArgb, packedLight
+	/**
+	 * Continuous 3-ring skinned limb emitter sharing a half-angle bisector ring at the elbow/knee joint
+	 * with clamped {@code <= 1.18x} outer-bend volume preservation. Produces pixel-identical vanilla Minecraft
+	 * limb geometry and UVs at rest ({@code 0 deg} bend) while eliminating all rigid-box joint cracks in motion.
+	 */
+	public static void emitConnectedLimb(
+		VertexConsumer vc,
+		Matrix4f basePose,
+		Matrix3f baseNorm,
+		Matrix4f upperM,
+		Matrix4f lowerM,
+		float upperSegLenM,
+		float x0, float x1,
+		float topY, float botY,
+		float z0, float z1,
+		int u0, int v0,
+		int boxW, int boxD, int segH,
+		float texW, float texH,
+		int tintArgb,
+		int packedLight
+	) {
+		Quaternionf qU = extractNormalizedRotation(upperM);
+		Quaternionf qL = extractNormalizedRotation(lowerM);
+		if (qU.dot(qL) < 0.0f) {
+			qL.set(-qL.x, -qL.y, -qL.z, -qL.w);
+		}
+		Quaternionf qMid = new Quaternionf(qU).slerp(qL, 0.5f).normalize();
+		Vector3f jointUpper = upperM.transformPosition(0.0f, -upperSegLenM, 0.0f, new Vector3f());
+		Vector3f jointLower = lowerM.transformPosition(0.0f, 0.0f, 0.0f, new Vector3f());
+		Vector3f jointPos = jointUpper.lerp(jointLower, 0.5f);
+		Matrix4f midM = new Matrix4f().translation(jointPos).rotate(qMid);
+
+		Vector3f upperUp = qU.transform(new Vector3f(0.0f, 1.0f, 0.0f));
+		Vector3f lowerDown = qL.transform(new Vector3f(0.0f, -1.0f, 0.0f));
+		float cosBend = Math.clamp(-upperUp.dot(lowerDown), -1.0f, 1.0f);
+		float cosHalf = (float) Math.sqrt(Math.max(0.25f, (1.0f + cosBend) * 0.5f));
+		float outerStretch = Math.min(1.18f, 1.0f / cosHalf);
+		Vector3f innerLocal = new Quaternionf(qMid).conjugate().transform(new Vector3f(upperUp).add(lowerDown));
+		float backOuterW = Math.clamp(-innerLocal.z, 0.0f, 1.0f);
+		float frontOuterW = Math.clamp(innerLocal.z, 0.0f, 1.0f);
+		float midZ0 = z0 * (1.0f + (outerStretch - 1.0f) * frontOuterW);
+		float midZ1 = z1 * (1.0f + (outerStretch - 1.0f) * backOuterW);
+
+		// Rings ordered [0=FL(x0,z0), 1=FR(x1,z0), 2=BR(x1,z1), 3=BL(x0,z1)] in entity-local space
+		Vector3f[] r0 = transformRing(upperM, x0, x1, topY, z0, z1);
+		Vector3f[] r1 = transformRing(midM, x0, x1, 0.0f, midZ0, midZ1);
+		Vector3f[] r2 = transformRing(lowerM, x0, x1, botY, z0, z1);
+
+		float vTop = (v0 + boxD) / texH;
+		float vMid = (v0 + boxD + segH) / texH;
+		float vBot = (v0 + boxD + segH * 2) / texH;
+		emitRingBand(vc, basePose, baseNorm, r0, r1, u0, boxW, boxD, vTop, vMid, texW, tintArgb, packedLight);
+		emitRingBand(vc, basePose, baseNorm, r1, r2, u0, boxW, boxD, vMid, vBot, texW, tintArgb, packedLight);
+
+		// Top cap (+Y on Ring 0) & Bottom cap (-Y on Ring 2)
+		emitWorldQuad(
+			vc, basePose, baseNorm,
+			r0[3], r0[2], r0[1], r0[0],
+			(u0 + boxD + boxW) / texW, v0 / texH, (u0 + boxD) / texW, (v0 + boxD) / texH,
+			tintArgb, packedLight
 		);
+		emitWorldQuad(
+			vc, basePose, baseNorm,
+			r2[0], r2[1], r2[2], r2[3],
+			(u0 + boxD + boxW + boxW) / texW, v0 / texH, (u0 + boxD + boxW) / texW, (v0 + boxD) / texH,
+			tintArgb, packedLight
+		);
+	}
+
+	/**
+	 * Continuous 3-ring skinned torso/waist emitter welded to {@code pelvisM} at {@code y0},
+	 * slerp-blended across the waist ring {@code yMid}, and bound to {@code torsoM} at {@code y1}.
+	 * Preserves exact vanilla {@code 8x12x4} silhouette and UVs at rest while eliminating waist/hip cracks.
+	 */
+	public static void emitConnectedTorso(
+		VertexConsumer vc,
+		Matrix4f basePose,
+		Matrix3f baseNorm,
+		Matrix4f pelvisM,
+		Matrix4f torsoM,
+		float x0, float x1,
+		float y0, float yMid, float y1,
+		float z0, float z1,
+		float topBlendWeight,
+		int u0, int v0,
+		int boxW, int boxD,
+		int sideVOffset, int sliceH,
+		boolean omitTopCap,
+		float texW, float texH,
+		int tintArgb,
+		int packedLight
+	) {
+		float wTop = Math.clamp(topBlendWeight, 0.0f, 1.0f);
+		boolean hasMid = yMid > y0 + 1e-4f && yMid < y1 - 1e-4f;
+		Matrix4f topM = wTop >= 0.999f ? torsoM : blendRigidMatrix(pelvisM, torsoM, wTop);
+		Vector3f[] rBot = transformRing(pelvisM, x0, x1, y0, z0, z1);
+		Vector3f[] rTop = transformRing(topM, x0, x1, y1, z0, z1);
+
+		float vTop = (v0 + boxD + sideVOffset) / texH;
+		float vBot = (v0 + boxD + sideVOffset + sliceH) / texH;
+		if (hasMid) {
+			float fracFromTop = Math.clamp((y1 - yMid) / Math.max(1e-4f, y1 - y0), 0.0f, 1.0f);
+			float wMid = wTop * (1.0f - fracFromTop);
+			Matrix4f midM = blendRigidMatrix(pelvisM, torsoM, wMid);
+			Vector3f[] rMid = transformRing(midM, x0, x1, yMid, z0, z1);
+			float vMid = vTop + (vBot - vTop) * fracFromTop;
+			emitRingBand(vc, basePose, baseNorm, rTop, rMid, u0, boxW, boxD, vTop, vMid, texW, tintArgb, packedLight);
+			emitRingBand(vc, basePose, baseNorm, rMid, rBot, u0, boxW, boxD, vMid, vBot, texW, tintArgb, packedLight);
+		} else {
+			emitRingBand(vc, basePose, baseNorm, rTop, rBot, u0, boxW, boxD, vTop, vBot, texW, tintArgb, packedLight);
+		}
+		if (!omitTopCap) {
+			emitWorldQuad(
+				vc, basePose, baseNorm,
+				rTop[3], rTop[2], rTop[1], rTop[0],
+				(u0 + boxD + boxW) / texW, v0 / texH, (u0 + boxD) / texW, (v0 + boxD) / texH,
+				tintArgb, packedLight
+			);
+		}
+		emitWorldQuad(
+			vc, basePose, baseNorm,
+			rBot[0], rBot[1], rBot[2], rBot[3],
+			(u0 + boxD + boxW + boxW) / texW, v0 / texH, (u0 + boxD + boxW) / texW, (v0 + boxD) / texH,
+			tintArgb, packedLight
+		);
+	}
+
+	/**
+	 * Emits a 2-bone skinned socket web bridging a ring anchored strictly INSIDE {@code parentM} to a ring
+	 * anchored on {@code childM}. Because the parent ring never leaves the parent torso/pelvis volume, it is
+	 * geometrically impossible for the socket to poke through chest, back, or top at any rotation angle.
+	 */
+	public static void emitSkinnedSocketBridge(
+		VertexConsumer vc,
+		Matrix4f basePose,
+		Matrix3f baseNorm,
+		Matrix4f parentM,
+		Matrix4f childM,
+		Vector3f[] parentRing,
+		Vector3f[] childRing,
+		float uMin, float vMin, float uMax, float vMax,
+		int tintArgb,
+		int packedLight
+	) {
+		Vector3f[] a = new Vector3f[4];
+		Vector3f[] b = new Vector3f[4];
+		for (int i = 0; i < 4; i++) {
+			a[i] = parentM.transformPosition(parentRing[i], new Vector3f());
+			b[i] = childM.transformPosition(childRing[i], new Vector3f());
+		}
+		// 4 side walls only (omit internal end-caps to prevent coplanar z-fighting under armorCutoutNoCull)
+		emitWorldQuad(vc, basePose, baseNorm, a[0], a[1], b[1], b[0], uMin, vMin, uMax, vMax, tintArgb, packedLight);
+		emitWorldQuad(vc, basePose, baseNorm, a[2], a[3], b[3], b[2], uMin, vMin, uMax, vMax, tintArgb, packedLight);
+		emitWorldQuad(vc, basePose, baseNorm, a[1], a[2], b[2], b[1], uMin, vMin, uMax, vMax, tintArgb, packedLight);
+		emitWorldQuad(vc, basePose, baseNorm, a[3], a[0], b[0], b[3], uMin, vMin, uMax, vMax, tintArgb, packedLight);
+	}
+
+	private static Quaternionf extractNormalizedRotation(Matrix4f m) {
+		Vector3f cx = new Vector3f(m.m00(), m.m01(), m.m02());
+		Vector3f cy = new Vector3f(m.m10(), m.m11(), m.m12());
+		Vector3f cz = new Vector3f(m.m20(), m.m21(), m.m22());
+		if (cx.lengthSquared() > 1e-8f) cx.normalize(); else cx.set(1.0f, 0.0f, 0.0f);
+		if (cy.lengthSquared() > 1e-8f) cy.normalize(); else cy.set(0.0f, 1.0f, 0.0f);
+		cz.set(cx).cross(cy);
+		if (cz.lengthSquared() > 1e-8f) cz.normalize(); else cz.set(0.0f, 0.0f, 1.0f);
+		cx.set(cy).cross(cz).normalize();
+		return new Quaternionf().setFromNormalized(new Matrix3f(cx, cy, cz)).normalize();
+	}
+
+	private static Matrix4f blendRigidMatrix(Matrix4f mA, Matrix4f mB, float t) {
+		Quaternionf qA = extractNormalizedRotation(mA);
+		Quaternionf qB = extractNormalizedRotation(mB);
+		if (qA.dot(qB) < 0.0f) {
+			qB.set(-qB.x, -qB.y, -qB.z, -qB.w);
+		}
+		Quaternionf q = new Quaternionf(qA).slerp(qB, t).normalize();
+		float tx = mA.m30() + (mB.m30() - mA.m30()) * t;
+		float ty = mA.m31() + (mB.m31() - mA.m31()) * t;
+		float tz = mA.m32() + (mB.m32() - mA.m32()) * t;
+		return new Matrix4f().translation(tx, ty, tz).rotate(q);
+	}
+
+	private static Vector3f[] transformRing(Matrix4f m, float x0, float x1, float y, float z0, float z1) {
+		return new Vector3f[] {
+			m.transformPosition(x0, y, z0, new Vector3f()),
+			m.transformPosition(x1, y, z0, new Vector3f()),
+			m.transformPosition(x1, y, z1, new Vector3f()),
+			m.transformPosition(x0, y, z1, new Vector3f())
+		};
+	}
+
+	private static void emitRingBand(
+		VertexConsumer vc,
+		Matrix4f basePose,
+		Matrix3f baseNorm,
+		Vector3f[] upper,
+		Vector3f[] lower,
+		int u0, int boxW, int boxD,
+		float vTop, float vBot,
+		float texW,
+		int tintArgb,
+		int packedLight
+	) {
+		// Front (-Z): FL -> FR
+		emitWorldQuad(
+			vc, basePose, baseNorm,
+			upper[0], upper[1], lower[1], lower[0],
+			(u0 + boxD + boxW) / texW, vTop, (u0 + boxD) / texW, vBot,
+			tintArgb, packedLight
+		);
+		// Back (+Z): BR -> BL
+		emitWorldQuad(
+			vc, basePose, baseNorm,
+			upper[2], upper[3], lower[3], lower[2],
+			(u0 + boxD + boxW + boxD + boxW) / texW, vTop, (u0 + boxD + boxW + boxD) / texW, vBot,
+			tintArgb, packedLight
+		);
+		// Right (+X): FR -> BR
+		emitWorldQuad(
+			vc, basePose, baseNorm,
+			upper[1], upper[2], lower[2], lower[1],
+			(u0 + boxD) / texW, vTop, u0 / texW, vBot,
+			tintArgb, packedLight
+		);
+		// Left (-X): BL -> FL
+		emitWorldQuad(
+			vc, basePose, baseNorm,
+			upper[3], upper[0], lower[0], lower[3],
+			(u0 + boxD + boxW + boxD) / texW, vTop, (u0 + boxD + boxW) / texW, vBot,
+			tintArgb, packedLight
+		);
+	}
+
+	private static void emitWorldQuad(
+		VertexConsumer vc,
+		Matrix4f basePose,
+		Matrix3f baseNorm,
+		Vector3f p0, Vector3f p1, Vector3f p2, Vector3f p3,
+		float u0, float v0, float u1, float v1,
+		int tintArgb,
+		int packedLight
+	) {
+		// Diagonal cross (p2 - p0) x (p3 - p1) yields exact outward normal even on slightly non-planar skinned quads
+		float d1x = p2.x - p0.x, d1y = p2.y - p0.y, d1z = p2.z - p0.z;
+		float d2x = p3.x - p1.x, d2y = p3.y - p1.y, d2z = p3.z - p1.z;
+		Vector3f n = new Vector3f(
+			d1y * d2z - d1z * d2y,
+			d1z * d2x - d1x * d2z,
+			d1x * d2y - d1y * d2x
+		);
+		baseNorm.transform(n);
+		if (n.lengthSquared() > 1e-10f) {
+			n.normalize();
+		} else {
+			n.set(0.0f, 1.0f, 0.0f);
+		}
+		Vector3f w = new Vector3f();
+		basePose.transformPosition(p0, w);
+		vc.addVertex(w.x, w.y, w.z, tintArgb, u0, v0, OverlayTexture.NO_OVERLAY, packedLight, n.x, n.y, n.z);
+		basePose.transformPosition(p1, w);
+		vc.addVertex(w.x, w.y, w.z, tintArgb, u1, v0, OverlayTexture.NO_OVERLAY, packedLight, n.x, n.y, n.z);
+		basePose.transformPosition(p2, w);
+		vc.addVertex(w.x, w.y, w.z, tintArgb, u1, v1, OverlayTexture.NO_OVERLAY, packedLight, n.x, n.y, n.z);
+		basePose.transformPosition(p3, w);
+		vc.addVertex(w.x, w.y, w.z, tintArgb, u0, v1, OverlayTexture.NO_OVERLAY, packedLight, n.x, n.y, n.z);
 	}
 
 	/**

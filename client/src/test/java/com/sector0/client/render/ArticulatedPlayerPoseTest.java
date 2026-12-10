@@ -948,6 +948,172 @@ final class ArticulatedPlayerPoseTest {
 		}
 	}
 
+	@Test
+	void seamlessSkinnedLimbAndTorsoMatchVanillaAtRestAndEliminateJointCracksInMotion() {
+		float px = 1.0f / 16.0f;
+		float segH = 6.0f * px;
+		List<float[]> restLimb = new ArrayList<>();
+		VertexConsumer rec = vertexRecorder(restLimb);
+		Matrix4f upperRest = new Matrix4f();
+		Matrix4f lowerRest = new Matrix4f().translation(0.0f, -segH, 0.0f);
+		FirstPersonArmRenderer.emitConnectedLimb(
+			rec, new Matrix4f(), new Matrix3f(), upperRest, lowerRest, segH,
+			-2.0f * px, 2.0f * px, 2.0f * px, -segH, -2.0f * px, 2.0f * px,
+			40, 16, 4, 4, 6, 64f, 64f, 0xFFFFFFFF, 0xF000F0
+		);
+		// Upper band (16 verts) + lower band (16 verts) + top cap (4) + bottom cap (4) = 40 vertices
+		assertEquals(40, restLimb.size());
+		float minY = Float.POSITIVE_INFINITY, maxY = Float.NEGATIVE_INFINITY;
+		float minX = Float.POSITIVE_INFINITY, maxX = Float.NEGATIVE_INFINITY;
+		for (float[] v : restLimb) {
+			minX = Math.min(minX, v[0]); maxX = Math.max(maxX, v[0]);
+			minY = Math.min(minY, v[1]); maxY = Math.max(maxY, v[1]);
+		}
+		// Rest limb spans exact Sector-0 segment geometry: x in [-2px..+2px], y in [-12px..+2px] (exact match to emitSeg!)
+		assertEquals(-2.0f * px, minX, 1e-5f);
+		assertEquals(2.0f * px, maxX, 1e-5f);
+		assertEquals(-12.0f * px, minY, 1e-5f);
+		assertEquals(2.0f * px, maxY, 1e-5f);
+
+		// At 90 deg elbow flex, upper band bottom vertices MUST equal lower band top vertices identically (zero crack!)
+		List<float[]> bentLimb = new ArrayList<>();
+		Matrix4f lowerBent = new Matrix4f().translation(0.0f, -segH, 0.0f).rotateX((float) Math.toRadians(90.0f));
+		FirstPersonArmRenderer.emitConnectedLimb(
+			vertexRecorder(bentLimb), new Matrix4f(), new Matrix3f(), upperRest, lowerBent, segH,
+			-2.0f * px, 2.0f * px, 2.0f * px, -segH, -2.0f * px, 2.0f * px,
+			40, 16, 4, 4, 6, 64f, 64f, 0xFFFFFFFF, 0xF000F0
+		);
+		// Upper band front face: verts [0..3], bottom edge is verts 2,3; lower band front face: verts [16..19], top edge is verts 16,17
+		for (int face = 0; face < 4; face++) {
+			float[] uBotRight = bentLimb.get(face * 4 + 2);
+			float[] uBotLeft = bentLimb.get(face * 4 + 3);
+			float[] lTopLeft = bentLimb.get(16 + face * 4);
+			float[] lTopRight = bentLimb.get(16 + face * 4 + 1);
+			assertEquals(uBotLeft[0], lTopLeft[0], 1e-5f, "Joint ring must be watertight on face " + face);
+			assertEquals(uBotLeft[1], lTopLeft[1], 1e-5f);
+			assertEquals(uBotLeft[2], lTopLeft[2], 1e-5f);
+			assertEquals(uBotRight[0], lTopRight[0], 1e-5f);
+			assertEquals(uBotRight[1], lTopRight[1], 1e-5f);
+			assertEquals(uBotRight[2], lTopRight[2], 1e-5f);
+			assertEquals(uBotLeft[4], lTopLeft[4], 1e-5f, "Continuous V coordinate across elbow seam");
+		}
+
+		// Continuous 3-ring torso welded to pelvisM at y=0 even under +25 deg forward lean and +28 deg ADS twist
+		List<float[]> twistedTorso = new ArrayList<>();
+		Matrix4f pelvisM = new Matrix4f().translation(0.0f, 12.0f * px, 0.0f);
+		Matrix4f torsoM = new Matrix4f(pelvisM)
+			.rotateY((float) Math.toRadians(-28.0f))
+			.rotateX((float) Math.toRadians(-25.0f));
+		FirstPersonArmRenderer.emitConnectedTorso(
+			vertexRecorder(twistedTorso), new Matrix4f(), new Matrix3f(), pelvisM, torsoM,
+			-4.0f * px, 4.0f * px, 0.0f, 4.5f * px, 12.0f * px, -2.0f * px, 2.0f * px,
+			1.0f, 16, 16, 8, 4, 0, 12, false, 64f, 64f, 0xFFFFFFFF, 0xF000F0
+		);
+		// Bottom cap (last 4 vertices) MUST lie flat on pelvis y = 12*px with zero hip detachment!
+		for (int i = twistedTorso.size() - 4; i < twistedTorso.size(); i++) {
+			assertEquals(12.0f * px, twistedTorso.get(i)[1], 1e-5f, "Torso bottom ring must stay welded to pelvisM");
+		}
+
+		// Clavicle follow & hip seat: exact zero at rest, bounded <= 0.8 px in extreme poses
+		float[] idleClav = ArticulatedPlayerPose.computeClavicleOffsetM(ArticulatedPlayerPose.BonePose.rot(-4.0f, 0.0f, 6.5f), true);
+		assertArrayEquals(new float[] {0.0f, 0.0f, 0.0f}, idleClav, 1e-6f);
+		float[] raisedClav = ArticulatedPlayerPose.computeClavicleOffsetM(ArticulatedPlayerPose.BonePose.rot(-130.0f, -35.0f, 30.0f), true);
+		assertTrue(raisedClav[0] < -0.01f && Math.abs(raisedClav[0]) <= 0.8f * px + 1e-5f, "Clavicle inward follow bounded <= 0.8 px");
+		assertTrue(raisedClav[2] < -0.01f && Math.abs(raisedClav[2]) <= 0.8f * px + 1e-5f, "Clavicle forward protraction bounded <= 0.8 px");
+		assertEquals(0.0f, ArticulatedPlayerPose.computeHipSocketSeatM(ArticulatedPlayerPose.BonePose.rot(-5.0f, 0.0f, 0.0f)), 1e-6f);
+		assertTrue(ArticulatedPlayerPose.computeHipSocketSeatM(ArticulatedPlayerPose.BonePose.rot(-75.0f, 0.0f, 0.0f)) > 0.01f);
+	}
+
+	@Test
+	void pose11CrossfaderEliminatesTeleportsAcrossStateFlipsAndRemoteRollExtrapolatesAt144Hz() {
+		Pose11Crossfader fader = new Pose11Crossfader();
+		Pose11 idle = ArticulatedPlayerPose.solve(new PoseInput(
+			0f, 0f, 0f, 0f, 1.0f, false, false, false, false,
+			false, false, false, false, false, false, false, false, false, 0,
+			0, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f
+		));
+		Pose11 overheadPose = new Pose11(
+			idle.pelvis(), ArticulatedPlayerPose.BonePose.rot(18f, -24f, 0f), idle.head(),
+			ArticulatedPlayerPose.BonePose.rot(-135f, -20f, 18f), ArticulatedPlayerPose.BonePose.flex(96f),
+			idle.leftArmUpper(), idle.leftArmLower(),
+			idle.rightLegUpper(), idle.rightLegLower(), idle.leftLegUpper(), idle.leftLegLower()
+		);
+		long t = 1_000_000_000L;
+		Pose11 prev = fader.step(42, false, 1, idle, false, t);
+		assertEquals(idle, prev);
+
+		// Abrupt 135-deg state flip at 144 Hz must crossfade smoothly with zero single-frame spike > 16 deg!
+		long stepNs = 6_944_444L; // ~144 Hz
+		float maxFrameStep = 0.0f;
+		for (int i = 1; i <= 30; i++) {
+			t += stepNs;
+			Pose11 cur = fader.step(42, false, 2, overheadPose, false, t);
+			assertPoseAnatomicallyValid(cur);
+			maxFrameStep = Math.max(maxFrameStep, Pose11Crossfader.maxAngleDeltaDeg(prev, cur));
+			prev = cur;
+		}
+		assertTrue(maxFrameStep < 16.0f, "Crossfader must eliminate 135 deg 1-frame snap, maxStep=" + maxFrameStep);
+		assertTrue(Pose11Crossfader.maxAngleDeltaDeg(prev, overheadPose) < 0.5f, "Crossfader must converge cleanly to target");
+
+		// Remote 5 Hz roll extrapolation must advance smoothly at 144 Hz without waiting for next packet!
+		ArticulatedPlayerRenderer.clearClientState();
+		PlayerBodyAnimSync rollSync = new PlayerBodyAnimSync(
+			77, Sector0Messages.BODY_FLAG_ROLLING | Sector0Messages.BODY_FLAG_PRONE | Sector0Messages.BODY_FLAG_ROLL_PRONE,
+			Sector0Messages.BODY_ACTION_NONE, 0, (byte) 127, (byte) 0, 12, 0
+		);
+		long rt = 2_000_000_000L;
+		float prevRoll = ArticulatedPlayerRenderer.smoothRemoteRollProgress01(77, rollSync, rt);
+		float maxRollStep = 0.0f;
+		for (int i = 0; i < 28; i++) {
+			rt += stepNs;
+			float curRoll = ArticulatedPlayerRenderer.smoothRemoteRollProgress01(77, rollSync, rt);
+			assertTrue(curRoll >= prevRoll - 1e-5f, "Remote roll progress must advance monotonically");
+			maxRollStep = Math.max(maxRollStep, curRoll - prevRoll);
+			prevRoll = curRoll;
+		}
+		assertTrue(prevRoll > 0.30f, "Remote roll must extrapolate smoothly over 0.19s between 5 Hz packets, got " + prevRoll);
+		assertTrue(maxRollStep < 0.025f, "144 Hz remote roll step must stay < 0.025 (<9 deg/frame), got " + maxRollStep);
+
+		// Exiting a prone 360-deg barrel roll must NOT snap-twist sideways on grass (canonicalizes rotZ cleanly!)
+		Pose11 midBarrel = new Pose11(
+			new ArticulatedPlayerPose.BonePose(0f, -0.56f, 0f, 88f, 0f, 352f),
+			idle.torso(), idle.head(),
+			idle.rightArmUpper(), idle.rightArmLower(), idle.leftArmUpper(), idle.leftArmLower(),
+			idle.rightLegUpper(), idle.rightLegLower(), idle.leftLegUpper(), idle.leftLegLower(),
+			true
+		);
+		Pose11 proneRest = new Pose11(
+			new ArticulatedPlayerPose.BonePose(0f, -0.56f, 0f, 87.2f, 0f, 0f),
+			idle.torso(), idle.head(),
+			idle.rightArmUpper(), idle.rightArmLower(), idle.leftArmUpper(), idle.leftArmLower(),
+			idle.rightLegUpper(), idle.rightLegLower(), idle.leftLegUpper(), idle.leftLegLower(),
+			false
+		);
+		long bt = 3_000_000_000L;
+		fader.step(99, false, 10, midBarrel, true, bt);
+		Pose11 exitStep = fader.step(99, false, 11, proneRest, false, bt + stepNs * 4);
+		assertFalse(exitStep.proneBarrelRoll(), "Completed barrel roll residual <=25 deg must clear barrel flag cleanly");
+		assertTrue(Math.abs(exitStep.pelvis().rotZDeg()) < 2.0f, "Prone roll exit must not twist player sideways, rotZ=" + exitStep.pelvis().rotZDeg());
+	}
+
+	private static VertexConsumer vertexRecorder(List<float[]> out) {
+		return new VertexConsumer() {
+			@Override public VertexConsumer addVertex(float x, float y, float z) { return this; }
+			@Override public VertexConsumer setColor(int r, int g, int b, int a) { return this; }
+			@Override public VertexConsumer setColor(int argb) { return this; }
+			@Override public VertexConsumer setUv(float u, float v) { return this; }
+			@Override public VertexConsumer setUv1(int u, int v) { return this; }
+			@Override public VertexConsumer setUv2(int u, int v) { return this; }
+			@Override public VertexConsumer setUv3(float u, float v) { return this; }
+			@Override public VertexConsumer setNormal(float nx, float ny, float nz) { return this; }
+			@Override public VertexConsumer setLineWidth(float w) { return this; }
+			@Override
+			public void addVertex(float x, float y, float z, int color, float u, float v, int overlay, int light, float nx, float ny, float nz) {
+				out.add(new float[] {x, y, z, u, v, nx, ny, nz});
+			}
+		};
+	}
+
 	private static void assertPoseAnatomicallyValid(Pose11 p) {
 		assertFinite(p.pelvis());
 		assertFinite(p.torso());
