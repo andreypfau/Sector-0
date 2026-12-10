@@ -4254,14 +4254,15 @@ fn mg_belt_depletes_triggers_timed_reload_and_resumes_from_reserve() {
     );
     server.ticks_all(2);
 
-    // Pre-drain Coax MG belt to 2 rounds remaining so test runs fast.
+    // Pre-drain roof CROWS MG belt (index 2) to 2 rounds remaining; coax MG (index 1) must stay disabled & untouched.
     {
         let world = server.dim_world();
         for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
             if v.id == player_vid {
                 assert_eq!(v.mg_mag_ammo.get(1).copied(), Some(200));
-                assert_eq!(v.mg_reserve_ammo.get(1).copied(), Some(2000));
-                v.mg_mag_ammo[1] = 2;
+                assert_eq!(v.mg_mag_ammo.get(2).copied(), Some(100));
+                assert_eq!(v.mg_reserve_ammo.get(2).copied(), Some(400));
+                v.mg_mag_ammo[2] = 2;
             }
         }
     }
@@ -4291,8 +4292,17 @@ fn mg_belt_depletes_triggers_timed_reload_and_resumes_from_reserve() {
             commander_aim_world: [0.0; 3],
         }),
     );
-    let drain_pkts = server.ticks_all(12);
-    let mid_state = decode_sector0_packets(&drain_pkts)
+    let drain_pkts = server.ticks_all(14);
+    let drain_msgs = decode_sector0_packets(&drain_pkts);
+    assert!(
+        !drain_msgs.iter().any(|m| matches!(
+            m,
+            ServerMessage::ProjectileSpawn(p)
+                if p.owner_vehicle_id == player_vid && p.shell_id == "762x51_m80"
+        )),
+        "barrel-side coax MG must NEVER fire on fire_secondary"
+    );
+    let mid_state = drain_msgs
         .into_iter()
         .filter_map(|m| match m {
             ServerMessage::VehicleState(s) if s.vehicle_id == player_vid => Some(s),
@@ -4300,14 +4310,15 @@ fn mg_belt_depletes_triggers_timed_reload_and_resumes_from_reserve() {
         })
         .next_back()
         .unwrap();
-    assert_eq!(mid_state.mg_mag_ammo[1], 0, "coax belt should hit 0");
+    assert_eq!(mid_state.mg_mag_ammo[1], 200, "coax ammo must remain completely untouched");
+    assert_eq!(mid_state.mg_mag_ammo[2], 0, "roof CROWS belt should hit 0");
     assert!(
-        mid_state.mg_reload_progress[1] > 0.0 && mid_state.mg_reload_progress[1] < 1.0,
-        "coax belt must be actively reloading: {:?}",
+        mid_state.mg_reload_progress[2] > 0.0 && mid_state.mg_reload_progress[2] < 1.0,
+        "roof CROWS belt must be actively reloading: {:?}",
         mid_state.mg_reload_progress
     );
 
-    // Wait 6.0 s (120 ticks) for 5.5 s Coax belt reload to complete from reserve.
+    // Wait 6.5 s (130 ticks) for 6.0 s CROWS belt reload to complete from reserve.
     server.send_sector0(
         driver,
         &ClientMessage::VehicleInput(VehicleInputMsg {
@@ -4332,7 +4343,7 @@ fn mg_belt_depletes_triggers_timed_reload_and_resumes_from_reserve() {
             commander_aim_world: [0.0; 3],
         }),
     );
-    let done_pkts = server.ticks_all(120);
+    let done_pkts = server.ticks_all(130);
     let done_state = decode_sector0_packets(&done_pkts)
         .into_iter()
         .filter_map(|m| match m {
@@ -4341,9 +4352,9 @@ fn mg_belt_depletes_triggers_timed_reload_and_resumes_from_reserve() {
         })
         .next_back()
         .unwrap();
-    assert_eq!(done_state.mg_mag_ammo[1], 200);
-    assert_eq!(done_state.mg_reserve_ammo[1], 1800);
-    assert_eq!(done_state.mg_reload_progress[1], 0.0);
+    assert_eq!(done_state.mg_mag_ammo[2], 100);
+    assert_eq!(done_state.mg_reserve_ammo[2], 300);
+    assert_eq!(done_state.mg_reload_progress[2], 0.0);
 }
 
 #[test]
@@ -6538,7 +6549,7 @@ fn multi_tank_roster_catalog_spawn_neutral_steer_ess_hunter_killer_and_t55am_con
             );
         }
 
-        // Leopard 2A7V no-RCWS safety: secondary fire fires coax cleanly without panic/error.
+        // Leopard 2A7V no-RCWS safety: barrel-side coax MG is disabled so secondary fire spawns nothing cleanly without panic/error.
         if case.expect_no_rcws {
             seq += 1;
             server.send_sector0(
@@ -6567,12 +6578,12 @@ fn multi_tank_roster_catalog_spawn_neutral_steer_ess_hunter_killer_and_t55am_con
             );
             let pkts = server.ticks_all(2);
             assert!(
-                decode_sector0_packets(&pkts).iter().any(|m| matches!(
+                !decode_sector0_packets(&pkts).iter().any(|m| matches!(
                     m,
                     ServerMessage::ProjectileSpawn(p)
                         if p.owner_vehicle_id == vid && p.shell_id == "762x51_dm41"
                 )),
-                "Leopard 2A7V secondary fire without RCWS must fire coax 762x51_dm41 cleanly"
+                "Leopard 2A7V barrel-side coax MG must remain disabled on secondary fire"
             );
         }
 

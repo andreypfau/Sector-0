@@ -305,6 +305,30 @@ class ClientWorldStateTest {
 		assertEquals(5.5f, veh.barrelRecoilOffsetU(shotNs + 60_000_000L), 0.05f);
 		assertEquals(0.6f, veh.rcwsRecoilOffsetU(shotNs + 100_000_000L), 0.02f);
 		assertEquals(0.0f, veh.rcwsRecoilOffsetU(shotNs + 240_000_000L), 1e-6f);
+
+		// Roof MG firing animation produces visible blowback, upward muzzle climb, alternating roll rattle, and works for 7.62mm RCWS too.
+		VehicleClientEntity.RcwsFireAnimPose shot1Early = veh.sampleRcwsFireAnim(shotNs + 65_000_000L);
+		VehicleClientEntity.RcwsFireAnimPose shot1Peak = veh.sampleRcwsFireAnim(shotNs + 84_000_000L);
+		assertTrue(shot1Peak.isActive(), "roof MG fire anim must be active at 24 ms peak");
+		assertTrue(shot1Peak.extraRecoilZU() > 1.2f, "expected punchy rearward receiver kick, got " + shot1Peak.extraRecoilZU());
+		assertTrue(shot1Peak.pitchKickRad() > 0.06f, "expected visible upward muzzle climb, got " + shot1Peak.pitchKickRad());
+		assertTrue(Math.abs(shot1Peak.mountPitchTremorRad()) > 0.01f, "expected coupled mount tremor");
+
+		// Delayed 20 Hz particle tick calling triggerRcwsFire with the same projectileId=2 must be deduplicated cleanly.
+		veh.triggerRcwsFire(2, 12.7f, shotNs + 85_000_000L);
+		VehicleClientEntity.RcwsFireAnimPose afterDup = veh.sampleRcwsFireAnim(shotNs + 86_000_000L);
+		assertTrue(afterDup.extraRecoilZU() <= shot1Peak.extraRecoilZU() + 0.02f,
+			"duplicate trigger for same projectileId must not restart kick curve");
+
+		veh.triggerRcwsFire(3, 7.62f, shotNs + 170_000_000L);
+		VehicleClientEntity.RcwsFireAnimPose shot2Early = veh.sampleRcwsFireAnim(shotNs + 175_000_000L);
+		assertTrue(shot2Early.isActive(), "7.62mm roof MG (PzH-2000) must also animate via triggerRcwsFire");
+		assertTrue(shot1Early.rollShakeRad() * shot2Early.rollShakeRad() < 0.0f,
+			"consecutive burst shots at matching phase must alternate roll rattle direction");
+		for (int i = 0; i < 40; i++) {
+			veh.tickEffects(0.05f);
+		}
+		assertFalse(veh.sampleRcwsFireAnim(shotNs + 2_000_000_000L).isActive(), "roof MG anim must settle back to rest after burst");
 	}
 
 	@Test

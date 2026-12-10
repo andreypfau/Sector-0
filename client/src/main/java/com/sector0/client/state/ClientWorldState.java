@@ -1583,7 +1583,7 @@ public final class ClientWorldState {
 				pushBounded(pendingShotEvents, m, MAX_PENDING_EVENTS);
 				VehicleClientEntity owner = vehicles.get(m.ownerVehicleId());
 				if (owner != null) {
-					owner.triggerCannonRecoil(m.caliberMm(), nowNs);
+					owner.triggerCannonRecoil(m.projectileId(), m.caliberMm(), nowNs);
 				}
 			}
 			case ProjectileImpact m -> {

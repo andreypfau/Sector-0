@@ -633,8 +633,13 @@ public final class Sector0WorldRenderer {
 			poseStack.translate(vx - cam.x, vy - cam.y, vz - cam.z);
 			poseStack.rotate(chassisRot);
 
-			Map<String, Matrix4f> renderHullBones = applyLiveCabRadioPose(
-				va, hullBones, Sector0ClientMod.radioClientState().vehicleRadio(entity.vehicleId()).orElse(null)
+			Map<String, Matrix4f> renderHullBones = applyLiveRcwsFirePose(
+				va,
+				applyLiveCabRadioPose(
+					va, hullBones, Sector0ClientMod.radioClientState().vehicleRadio(entity.vehicleId()).orElse(null)
+				),
+				entity,
+				frameNs
 			);
 			final long destroyedDecoMask = curr.destroyedDecoMask();
 			collector.submitCustomGeometry(
@@ -702,7 +707,7 @@ public final class Sector0WorldRenderer {
 			}
 
 			submitHeatOverlays(
-				poseStack, translucentOrder, va, hullBones, prev.barrelHeat(), curr.barrelHeat(), alpha, cullRole,
+				poseStack, translucentOrder, va, renderHullBones, prev.barrelHeat(), curr.barrelHeat(), alpha, cullRole,
 				rupturedBone, rupturedSplitGeoZ
 			);
 
@@ -2429,6 +2434,67 @@ public final class Sector0WorldRenderer {
 					.translate(p[0], p[1], p[2])
 					.rotateZ(spinZ)
 					.translate(-p[0], -p[1], -p[2]));
+			}
+		}
+		return out;
+	}
+
+	private static Map<String, Matrix4f> applyLiveRcwsFirePose(
+		VehicleAssets va,
+		Map<String, Matrix4f> hullBones,
+		VehicleClientEntity entity,
+		long frameNs
+	) {
+		if (va == null || hullBones == null || entity == null || entity.isTurretDetached()) {
+			return hullBones;
+		}
+		VehicleClientEntity.RcwsFireAnimPose anim = entity.sampleRcwsFireAnim(frameNs);
+		if (!anim.isActive()) {
+			return hullBones;
+		}
+		String mountBoneName = va.spec().turret().rcwsYawBone();
+		String gunBoneName = va.spec().turret().rcwsPitchBone();
+		if ((mountBoneName == null || !hullBones.containsKey(mountBoneName))
+			&& (gunBoneName == null || !hullBones.containsKey(gunBoneName))) {
+			return hullBones;
+		}
+		Map<String, Matrix4f> out = new HashMap<>(hullBones);
+		Matrix4f oldMount = mountBoneName != null ? hullBones.get(mountBoneName) : null;
+		Matrix4f newMount = null;
+		Matrix4f invOldMount = null;
+		if (oldMount != null) {
+			GeoBone mountBone = va.geo().findBone(mountBoneName).orElse(null);
+			if (mountBone != null) {
+				float[] mp = mountBone.pivot();
+				newMount = new Matrix4f(oldMount)
+					.translate(mp[0], mp[1], mp[2])
+					.rotateY(anim.mountYawTremorRad())
+					.rotateX(anim.mountPitchTremorRad())
+					.translate(-mp[0], -mp[1], -mp[2]);
+				out.put(mountBoneName, newMount);
+				if (Math.abs(oldMount.determinant()) > 1e-8f) {
+					invOldMount = new Matrix4f(oldMount).invert();
+				}
+			}
+		}
+		Matrix4f oldGun = gunBoneName != null ? hullBones.get(gunBoneName) : null;
+		if (oldGun != null) {
+			GeoBone gunBone = va.geo().findBone(gunBoneName).orElse(null);
+			if (gunBone != null) {
+				float[] gp = gunBone.pivot();
+				Matrix4f gunBase;
+				if (newMount != null && invOldMount != null && hasAncestor(va.geo(), gunBoneName, mountBoneName)) {
+					// Preserve exact rigid parent-child coupling so rcws_gun rides rcws_mount tremor with zero seam.
+					gunBase = new Matrix4f(newMount).mul(new Matrix4f(invOldMount).mul(oldGun));
+				} else {
+					gunBase = new Matrix4f(oldGun);
+				}
+				gunBase.translate(gp[0], gp[1], gp[2])
+					.rotateY(anim.yawShakeRad())
+					.rotateX(anim.pitchKickRad())
+					.rotateZ(anim.rollShakeRad())
+					.translate(-gp[0], -gp[1], -gp[2] + anim.extraRecoilZU());
+				out.put(gunBoneName, gunBase);
 			}
 		}
 		return out;

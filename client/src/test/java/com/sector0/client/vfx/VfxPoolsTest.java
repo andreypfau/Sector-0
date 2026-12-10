@@ -913,6 +913,55 @@ final class VfxPoolsTest {
 			casingPool.step(0.05f, FLAT_FLOOR_Y_NEG60, List.of());
 		}
 		assertTrue(landed.y() < -59.8, "casing must wake and drop to ground after tank OBB moves away, got y=" + landed.y());
+
+		// 4) Heavy 125mm tank casing slides off a sloped armor OBB, settles flat on its side on ground, and does not bounce like rubber.
+		ShellCasingPool heavyPool = new ShellCasingPool();
+		float slopeRad = (float) Math.toRadians(36.0);
+		Vector3f slopeX = new Vector3f(1.0f, 0.0f, 0.0f);
+		Vector3f slopeY = new Vector3f(0.0f, (float) Math.cos(slopeRad), (float) Math.sin(slopeRad)).normalize();
+		Vector3f slopeZ = new Vector3f(0.0f, -(float) Math.sin(slopeRad), (float) Math.cos(slopeRad)).normalize();
+		WorldObb slopedDeck = new WorldObb(0.0, -58.5, 0.0, slopeX, slopeY, slopeZ, 1.0f, 0.15f, 1.0f);
+		heavyPool.spawn(0.0, -57.9, 0.1, 0.0f, -1.6f, 0.4f, 125.0f);
+		float peakUpVyAfterImpact = 0.0f;
+		boolean impacted = false;
+		for (int i = 0; i < 120; i++) {
+			heavyPool.step(0.05f, FLAT_FLOOR_Y_NEG60, List.of(slopedDeck));
+			ShellCasing hc = heavyPool.active().getFirst();
+			if (!heavyPool.drainBounces().isEmpty()) {
+				impacted = true;
+			}
+			if (impacted) {
+				peakUpVyAfterImpact = Math.max(peakUpVyAfterImpact, hc.vy());
+			}
+		}
+		ShellCasing settledHeavy = heavyPool.active().getFirst();
+		assertTrue(settledHeavy.resting(), "heavy 125mm casing must settle cleanly on ground after sliding off sloped armor");
+		assertTrue(settledHeavy.y() < -59.75, "heavy 125mm casing must drop off 36-deg sloped OBB to ground y=-60, got y=" + settledHeavy.y());
+		assertTrue(peakUpVyAfterImpact < 1.2f, "heavy steel/brass stub must not bounce like a rubber ball, got peakVy=" + peakUpVyAfterImpact);
+		Vector3f finalAxisZ = settledHeavy.rotation().transform(new Vector3f(0.0f, 0.0f, 1.0f));
+		assertTrue(Math.abs(finalAxisZ.y) < 0.25f, "settled tank casing must lie flat on its cylindrical side, got axisZ.y=" + finalAxisZ.y);
+
+		// 5) Real tank buildCasingCollisionObbs excludes oversized +0.24 m fender air-pads outside tracks.
+		VehicleAssetRegistry reg = new VehicleAssetRegistry();
+		VehicleAssets abrams = reg.get("m1a2_sepv3_abrams");
+		var abramsPose = new Sector0WorldRenderer.InterpolatedVehiclePose(
+			0.0, -60.0, 0.0,
+			new org.joml.Quaternionf(),
+			new float[0],
+			new float[0],
+			0.0f,
+			0.0f,
+			com.sector0.client.model.VehicleRigSolver.solveHullLocalBones(
+				abrams.geo(), abrams.spec(), com.sector0.client.model.VehicleRigSolver.RigPose.rest()
+			)
+		);
+		List<WorldObb> tightObbs = com.sector0.client.input.VehicleCollisionHelper.buildCasingCollisionObbs(
+			abramsPose, abrams.spec(), abrams.geo(), false
+		);
+		assertFalse(tightObbs.isEmpty(), "Abrams tight casing OBBs must be non-empty");
+		// Point 15 cm outside visual track skirt (X = 1.98 m, Y = 0.6 m above ground) must NOT hit an invisible fender air-pad.
+		boolean outsideSkirtHit = tightObbs.stream().anyMatch(o -> o.containsPoint(1.98, -59.4, 0.0, 0.01f));
+		assertFalse(outsideSkirtHit, "casing colliders must not extend invisible fender air-pads outside visual side skirts");
 	}
 
 	@Test

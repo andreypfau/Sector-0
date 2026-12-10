@@ -17,14 +17,15 @@ import net.minecraft.client.input.KeyEvent;
 import net.minecraft.network.chat.Component;
 
 /**
- * Battlefield KIA overlay shown while the player watches their live PBD ragdoll for {@code 3.0 s},
- * then unlocks the clickable {@code [Возродиться]} button sending {@link MedicalRespawnRequest}.
+ * Battlefield KIA overlay shown while the player watches their live PBD ragdoll,
+ * exposing an immediately clickable {@code [Возродиться]} button sending {@link MedicalRespawnRequest}.
  */
 public final class MedicalDeathOverlay extends Screen {
-	public static final float RESPAWN_DELAY_S = 3.0f;
+	public static final float RESPAWN_DELAY_S = 0.0f;
+	private static final long RESPAWN_RETRY_TIMEOUT_MS = 1000L;
 
 	private Button respawnButton;
-	private boolean respawnSent;
+	private long respawnSentAtMs;
 
 	public MedicalDeathOverlay() {
 		super(Component.literal("Убит в бою"));
@@ -77,17 +78,19 @@ public final class MedicalDeathOverlay extends Screen {
 		int btnY = this.height - 62;
 		this.respawnButton = this.addRenderableWidget(
 			Button.builder(Component.literal("Возродиться"), btn -> {
-				if (respawnSent) {
+				long nowMs = System.currentTimeMillis();
+				if (respawnSentAtMs > 0L && (nowMs - respawnSentAtMs) < RESPAWN_RETRY_TIMEOUT_MS) {
 					return;
 				}
 				float elapsed = currentDeathElapsedS();
 				if (tryTriggerRespawn(elapsed, Sector0Network::send)) {
-					respawnSent = true;
+					respawnSentAtMs = nowMs;
 					btn.active = false;
+					btn.setMessage(Component.literal("Возрождение..."));
 				}
 			}).bounds(cx - btnW / 2, btnY, btnW, btnH).build()
 		);
-		this.respawnButton.active = false;
+		this.respawnButton.active = isRespawnEnabled(currentDeathElapsedS());
 	}
 
 	@Override
@@ -101,13 +104,21 @@ public final class MedicalDeathOverlay extends Screen {
 			return;
 		}
 		float elapsed = currentDeathElapsedS();
+		long nowMs = System.currentTimeMillis();
+		if (respawnSentAtMs > 0L && (nowMs - respawnSentAtMs) >= RESPAWN_RETRY_TIMEOUT_MS) {
+			respawnSentAtMs = 0L;
+		}
 		if (this.respawnButton != null) {
-			boolean ready = !respawnSent && isRespawnEnabled(elapsed);
+			boolean awaitingAck = respawnSentAtMs > 0L;
+			boolean ready = !awaitingAck && isRespawnEnabled(elapsed);
 			this.respawnButton.active = ready;
-			this.respawnButton.setMessage(ready
-				? Component.literal("Возродиться")
-				: Component.literal(String.format(Locale.ROOT, "Возрождение (%.1f с)", remainingCountdownS(elapsed)))
-			);
+			if (awaitingAck) {
+				this.respawnButton.setMessage(Component.literal("Возрождение..."));
+			} else if (ready) {
+				this.respawnButton.setMessage(Component.literal("Возродиться"));
+			} else {
+				this.respawnButton.setMessage(Component.literal(String.format(Locale.ROOT, "Возрождение (%.1f с)", remainingCountdownS(elapsed))));
+			}
 		}
 	}
 

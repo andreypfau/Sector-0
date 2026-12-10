@@ -31,6 +31,31 @@ public final class VehicleClientEntity {
 	private static final float RCWS_RECOIL_PEAK_U = 0.6f;
 	private static final float RCWS_RECOIL_KICK_MS = 40.0f;
 	private static final float RCWS_RECOIL_RETURN_MS = 120.0f;
+	private static final float RCWS_ANIM_EXTRA_RECOIL_U = 1.65f;
+	private static final float RCWS_ANIM_KICK_MS = 24.0f;
+	private static final float RCWS_ANIM_RETURN_MS = 115.0f;
+	private static final float RCWS_ANIM_TOTAL_MS = 240.0f;
+	private static final long RCWS_BURST_RESET_NS = 320_000_000L;
+
+	public record RcwsFireAnimPose(
+		float extraRecoilZU,
+		float pitchKickRad,
+		float rollShakeRad,
+		float yawShakeRad,
+		float mountPitchTremorRad,
+		float mountYawTremorRad
+	) {
+		public static final RcwsFireAnimPose NONE = new RcwsFireAnimPose(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+
+		public boolean isActive() {
+			return Math.abs(extraRecoilZU) > 1e-4f
+				|| Math.abs(pitchKickRad) > 1e-4f
+				|| Math.abs(rollShakeRad) > 1e-4f
+				|| Math.abs(yawShakeRad) > 1e-4f
+				|| Math.abs(mountPitchTremorRad) > 1e-4f
+				|| Math.abs(mountYawTremorRad) > 1e-4f;
+		}
+	}
 
 	public static final int DEFAULT_DIRT_TINT_RGB = 0x5A432B;
 	private static final float DIRT_DECAY_PER_S = 0.0085f;
@@ -104,6 +129,12 @@ public final class VehicleClientEntity {
 	private boolean mainRecoilActive;
 	private long rcwsRecoilStartNs;
 	private boolean rcwsRecoilActive;
+	private long rcwsFireAnimStartNs;
+	private boolean rcwsFireAnimActive;
+	private int lastRcwsProjectileId = Integer.MIN_VALUE;
+	private int rcwsBurstShotIndex;
+	private float rcwsBurstHeat;
+	private float rcwsCaliberScale = 1.0f;
 	private float dirtLevel;
 	private int dirtTintRgb = DEFAULT_DIRT_TINT_RGB;
 	private final ArrayDeque<TimedHitDecal> hitDecals = new ArrayDeque<>(MAX_HIT_DECALS);
@@ -724,6 +755,10 @@ public final class VehicleClientEntity {
 	}
 
 	public void triggerCannonRecoil(float caliberMm, long nowNs) {
+		triggerCannonRecoil(Integer.MIN_VALUE, caliberMm, nowNs);
+	}
+
+	public void triggerCannonRecoil(int projectileId, float caliberMm, long nowNs) {
 		if (!Float.isFinite(caliberMm) || caliberMm < 10.0f) {
 			return;
 		}
@@ -735,7 +770,41 @@ public final class VehicleClientEntity {
 		} else {
 			this.rcwsRecoilStartNs = nowNs;
 			this.rcwsRecoilActive = true;
+			triggerRcwsFire(projectileId, caliberMm, nowNs);
 		}
+	}
+
+	public void triggerRcwsFire(float caliberMm, long nowNs) {
+		triggerRcwsFire(Integer.MIN_VALUE, caliberMm, nowNs);
+	}
+
+	/**
+	 * Triggers 144 Hz roof/RCWS machine-gun firing animation (receiver blowback, muzzle climb, alternating
+	 * burst rattle, mount tremor, and subtle 1P sight kick). Deduplicates by {@code projectileId} so
+	 * packet arrival and 20 Hz particle tick never double-fire the same round.
+	 */
+	public void triggerRcwsFire(int projectileId, float caliberMm, long nowNs) {
+		if (projectileId != Integer.MIN_VALUE && projectileId == this.lastRcwsProjectileId) {
+			return;
+		}
+		if (projectileId != Integer.MIN_VALUE) {
+			this.lastRcwsProjectileId = projectileId;
+		}
+		float scale = (Float.isFinite(caliberMm) && caliberMm >= 10.0f) ? 1.0f : 0.68f;
+		if (!rcwsFireAnimActive || nowNs < rcwsFireAnimStartNs || (nowNs - rcwsFireAnimStartNs) > RCWS_BURST_RESET_NS) {
+			this.rcwsBurstShotIndex = 0;
+			this.rcwsBurstHeat = 0.28f;
+		} else {
+			this.rcwsBurstShotIndex++;
+			this.rcwsBurstHeat = Math.min(1.0f, this.rcwsBurstHeat + 0.24f);
+		}
+		this.rcwsFireAnimStartNs = nowNs;
+		this.rcwsFireAnimActive = true;
+		this.rcwsCaliberScale = scale;
+		this.rcwsRecoilStartNs = nowNs;
+		this.rcwsRecoilActive = true;
+		this.opticRecoilKickRad = Math.max(this.opticRecoilKickRad, 0.0075f * scale);
+		this.opticSmokeVeilSec = Math.max(this.opticSmokeVeilSec, 0.16f * scale);
 	}
 
 	public void addHitDecal(VehicleHitDecal decal, long nowNs) {
@@ -795,6 +864,12 @@ public final class VehicleClientEntity {
 		if (concussionAlpha > 0.0f) {
 			concussionAlpha = Math.max(0.0f, concussionAlpha - dtSeconds * 0.75f);
 		}
+		if (rcwsBurstHeat > 0.0f) {
+			rcwsBurstHeat *= (float) Math.exp(-4.5 * dtSeconds);
+			if (rcwsBurstHeat < 1e-3f) {
+				rcwsBurstHeat = 0.0f;
+			}
+		}
 	}
 
 	/**
@@ -815,6 +890,38 @@ public final class VehicleClientEntity {
 			return 0.0f;
 		}
 		return evaluateRecoilCurve(rcwsRecoilStartNs, nowNs, RCWS_RECOIL_PEAK_U, RCWS_RECOIL_KICK_MS, RCWS_RECOIL_RETURN_MS);
+	}
+
+	/**
+	 * Visual-only 144 Hz roof/RCWS MG firing pose overlay applied to {@code renderHullBones}
+	 * (keeps {@code hullBones} boresight clean for 1P RCWS aiming).
+	 */
+	public RcwsFireAnimPose sampleRcwsFireAnim(long nowNs) {
+		if (!rcwsFireAnimActive) {
+			return RcwsFireAnimPose.NONE;
+		}
+		double elapsedMs = (double) (nowNs - rcwsFireAnimStartNs) * 1e-6;
+		if (elapsedMs < 0.0) {
+			return RcwsFireAnimPose.NONE;
+		}
+		float sustain = rcwsBurstHeat * (float) Math.exp(-Math.max(0.0, elapsedMs) * 0.0045);
+		if (elapsedMs >= RCWS_ANIM_TOTAL_MS && sustain < 0.005f) {
+			return RcwsFireAnimPose.NONE;
+		}
+		float scale = rcwsCaliberScale;
+		float kickEnv = evaluateRecoilCurve(rcwsFireAnimStartNs, nowNs, 1.0f, RCWS_ANIM_KICK_MS, RCWS_ANIM_RETURN_MS);
+		float rattleDecay = (float) Math.exp(-elapsedMs * 0.020);
+		float rattleWave = (float) (Math.cos(elapsedMs * 0.115) * rattleDecay);
+		float rollSign = ((rcwsBurstShotIndex & 1) == 0) ? 1.0f : -1.0f;
+		float yawSign = (((rcwsBurstShotIndex + 1) & 2) == 0) ? 1.0f : -1.0f;
+
+		float extraRecoilZU = RCWS_ANIM_EXTRA_RECOIL_U * kickEnv * scale;
+		float pitchKickRad = (float) Math.toRadians((5.2f * kickEnv + 2.4f * sustain) * scale);
+		float rollShakeRad = (float) Math.toRadians(3.4f * rollSign * rattleWave * scale);
+		float yawShakeRad = (float) Math.toRadians(1.8f * yawSign * kickEnv * scale);
+		float mountPitchRad = (float) Math.toRadians((1.4f * kickEnv + 0.65f * sustain) * scale);
+		float mountYawRad = (float) Math.toRadians(1.1f * -yawSign * kickEnv * scale);
+		return new RcwsFireAnimPose(extraRecoilZU, pitchKickRad, rollShakeRad, yawShakeRad, mountPitchRad, mountYawRad);
 	}
 
 	public void applyTurretDetach(TurretDetach detach) {

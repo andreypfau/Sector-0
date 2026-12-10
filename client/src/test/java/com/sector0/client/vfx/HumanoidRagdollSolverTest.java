@@ -105,6 +105,13 @@ final class HumanoidRagdollSolverTest {
 		));
 		assertEquals(1, solver.activeCorpseCount());
 
+		// While still dead, per-tick clearLivePlayer keeps the death ragdoll head camera attached.
+		solver.clearLivePlayer(playerId);
+		assertTrue(
+			solver.sampleHeadCamera(playerId, 1.0f, true).isPresent(),
+			"dead tick clearLivePlayer must keep head camera attached to active death corpse"
+		);
+
 		// 2) Player respawns alive (live posture Normal), THEN tank runs over old corpseId=101!
 		solver.syncLivePlayerPosture(
 			playerId, 0.0, 0.0, 2.0, 0.0f,
@@ -118,8 +125,24 @@ final class HumanoidRagdollSolverTest {
 		assertTrue(applied, "matching corpseId=101 must crush cleanly");
 		assertEquals(NpcPosture.DEAD_CRUSHED, solver.corpsePosture(101).orElseThrow());
 		assertFalse(solver.isPlayerInRagdoll(playerId), "live respawned player must remain completely untouched");
+		assertTrue(
+			solver.sampleHeadCamera(playerId, 1.0f).isEmpty(),
+			"respawned live player camera must immediately detach from their old 60s corpse"
+		);
 
-		// 3) Unknown / expired corpseId is a safe no-op!
+		// 3) Dying a 2nd time within 60 s attaches cleanly to the 2nd corpse (ignoring detached 1st corpse).
+		solver.spawnCorpse(
+			new CorpseRagdoll(playerId, new double[] {40.0, 0.0, 20.0}, new float[] {0.0f, 0.2f, 0.0f}, DismembermentKind.INTACT_RAGDOLL, java.util.Optional.empty(), true),
+			null, false
+		);
+		solver.applyPostMortemUpdate(new CorpsePostMortemUpdate(
+			102, playerId, NpcPosture.DEAD_INTACT, 0, new float[] {0.0f, 0.2f, 0.0f}, 1
+		));
+		solver.clearLivePlayer(playerId);
+		var secondCam = solver.sampleHeadCamera(playerId, 1.0f, true).orElseThrow();
+		assertTrue(secondCam.x() > 35.0, "2nd death must attach camera to 2nd corpse at x~40, got x=" + secondCam.x());
+
+		// 4) Unknown / expired corpseId is a safe no-op!
 		assertFalse(solver.applyPostMortemUpdate(new CorpsePostMortemUpdate(
 			9999, playerId, NpcPosture.DEAD_CRUSHED, 0x01, new float[] {0.0f, 0.0f, 0.0f}, 1
 		)));
@@ -153,14 +176,11 @@ final class HumanoidRagdollSolverTest {
 	}
 
 	@Test
-	void deathOverlayEnablesRespawnButtonOnlyAfter3Seconds() {
+	void deathOverlayEnablesRespawnButtonImmediately() {
 		List<ClientMessage> sent = new ArrayList<>();
-		assertFalse(MedicalDeathOverlay.isRespawnEnabled(2.5f));
-		assertFalse(MedicalDeathOverlay.tryTriggerRespawn(2.5f, sent::add));
-		assertTrue(sent.isEmpty());
-
-		assertTrue(MedicalDeathOverlay.isRespawnEnabled(3.0f));
-		assertTrue(MedicalDeathOverlay.tryTriggerRespawn(3.0f, sent::add));
+		assertTrue(MedicalDeathOverlay.isRespawnEnabled(0.0f));
+		assertEquals(0.0f, MedicalDeathOverlay.remainingCountdownS(0.0f), 1e-4f);
+		assertTrue(MedicalDeathOverlay.tryTriggerRespawn(0.0f, sent::add));
 		assertEquals(1, sent.size());
 		assertInstanceOf(MedicalRespawnRequest.class, sent.getFirst());
 	}

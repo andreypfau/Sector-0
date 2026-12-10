@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.OptionalDouble;
 import org.joml.Quaternionf;
+import org.joml.Vector3f;
 
 /**
  * Client-side pool of physical 3D ejected shell casings with gravity, tumble spin,
@@ -35,13 +36,22 @@ public final class ShellCasingPool {
 
 	private static final float GRAVITY_MPS2 = 9.81f;
 	private static final float AIR_DRAG_PER_S = 0.2f;
-	private static final float BOUNCE_RESTITUTION = 0.44f;
-	private static final float BOUNCE_MIN_VEL_MPS = 0.55f;
-	private static final float GROUND_FRICTION_PER_S = 6.5f;
-	private static final float ANGULAR_DAMPING_PER_S = 7.5f;
-	private static final float WALL_BOUNCE_RESTITUTION = 0.42f;
+	private static final float SMALL_BOUNCE_RESTITUTION = 0.36f;
+	private static final float SMALL_WALL_RESTITUTION = 0.32f;
+	private static final float SMALL_BOUNCE_MIN_VEL_MPS = 0.50f;
+	private static final float SMALL_GROUND_FRICTION_PER_S = 6.2f;
+	private static final float SMALL_ANGULAR_DAMPING_PER_S = 7.2f;
+	private static final float HEAVY_BOUNCE_RESTITUTION = 0.20f;
+	private static final float HEAVY_WALL_RESTITUTION = 0.18f;
+	private static final float HEAVY_BOUNCE_MIN_VEL_MPS = 0.45f;
+	private static final float HEAVY_GROUND_FRICTION_PER_S = 4.2f;
+	private static final float HEAVY_ANGULAR_DAMPING_PER_S = 5.0f;
+	private static final float REST_MIN_NORMAL_Y = 0.90f;
 	private static final float REST_LIN_SQ = 0.015f;
 	private static final float REST_ANG_SQ = 0.08f;
+	private static final double OBB_PUSHOUT_EPS_M = 0.0005;
+	private static final float SUBSTEP_THRESHOLD_S = 0.015f;
+	private static final int MAX_SUBSTEPS = 4;
 
 	public static final class ShellCasing {
 		private final float caliberMm;
@@ -207,6 +217,31 @@ public final class ShellCasingPool {
 		public boolean resting() {
 			return resting;
 		}
+
+		boolean isHeavy() {
+			return caliberMm >= 40.0f;
+		}
+	}
+
+	/**
+	 * Resolves the radial collision clearance (half-width) for a casing about to spawn so callers can
+	 * clear tight turret hatch colliders without magic constants.
+	 */
+	public static float resolveClearanceM(float caliberMm, String casingModelId) {
+		float cal = Float.isFinite(caliberMm) && caliberMm > 0.0f ? caliberMm : 12.7f;
+		if (CASING_545_STEEL.equals(casingModelId) || CASING_556_BRASS.equals(casingModelId)
+			|| (casingModelId == null && cal <= 6.5f)) {
+			return RIFLE_CASING_WIDTH_M * 0.5f;
+		}
+		String modelId = OrdnanceAssetRegistry.resolveCasingModelId(casingModelId, null, cal);
+		if ("casing_152_brass".equals(modelId) || cal >= 145.0f) {
+			float ratio = cal < 120.0f ? 0.74f : 1.0f;
+			return BRASS_152_WIDTH_M * ratio * 0.5f;
+		}
+		if (cal >= 40.0f) {
+			return LARGE_STUB_WIDTH_M * 0.5f;
+		}
+		return SMALL_CARTRIDGE_WIDTH_M * 0.5f;
 	}
 
 	private final ArrayDeque<ShellCasing> casings = new ArrayDeque<>(MAX_CASINGS);
@@ -315,6 +350,9 @@ public final class ShellCasingPool {
 		}
 		List<WorldObb> colliders = solidColliders != null ? solidColliders : List.of();
 
+		int substeps = dt > SUBSTEP_THRESHOLD_S ? MAX_SUBSTEPS : 1;
+		float subDt = dt / substeps;
+
 		Iterator<ShellCasing> it = casings.iterator();
 		while (it.hasNext()) {
 			ShellCasing c = it.next();
@@ -339,54 +377,50 @@ public final class ShellCasingPool {
 				}
 			}
 
-			c.vy -= GRAVITY_MPS2 * dt;
-			float drag = Math.clamp(1.0f - AIR_DRAG_PER_S * dt, 0.0f, 1.0f);
-			c.vx *= drag;
-			c.vy *= drag;
-			c.vz *= drag;
-			c.x += (double) c.vx * (double) dt;
-			c.y += (double) c.vy * (double) dt;
-			c.z += (double) c.vz * (double) dt;
+			for (int s = 0; s < substeps && !c.resting; s++) {
+				double stepStartX = c.x;
+				double stepStartY = c.y;
+				double stepStartZ = c.z;
 
-			integrateRotation(c.rotation, c.ax, c.ay, c.az, dt);
+				c.vy -= GRAVITY_MPS2 * subDt;
+				float drag = Math.clamp(1.0f - AIR_DRAG_PER_S * subDt, 0.0f, 1.0f);
+				c.vx *= drag;
+				c.vy *= drag;
+				c.vz *= drag;
+				c.x += (double) c.vx * (double) subDt;
+				c.y += (double) c.vy * (double) subDt;
+				c.z += (double) c.vz * (double) subDt;
 
-			double queryStart = Math.max(c.prevY, c.y) + 0.25;
-			double queryDrop = Math.abs(c.prevY - c.y) + 1.5;
-			OptionalDouble groundY = world.surfaceHeightBelow(c.x, queryStart, c.z, queryDrop);
-			if (groundY.isPresent()) {
-				double gy = groundY.getAsDouble();
-				double minY = gy + c.clearanceM;
-				if (c.y <= minY) {
-					c.y = minY;
-					if (c.vy < 0.0f) {
-						float impactSpeed = Math.abs(c.vy);
-						if (impactSpeed < BOUNCE_MIN_VEL_MPS) {
-							c.vy = 0.0f;
-						} else {
-							if (pendingBounces.size() < MAX_PENDING_BOUNCES) {
-								pendingBounces.add(new CasingBounce(c.x, c.y, c.z, c.caliberMm, impactSpeed));
-							}
-							c.vy = -c.vy * BOUNCE_RESTITUTION;
-						}
-					}
-					applySurfaceFrictionAndRest(c, dt);
+				integrateRotation(c.rotation, c.ax, c.ay, c.az, subDt);
+
+				// Resolve vehicle/ragdoll OBBs BEFORE voxel terrain clamp so an OBB pushout can never push a casing underground.
+				if (!colliders.isEmpty()) {
+					resolveObbCollisions(c, colliders, subDt);
 				}
-			}
 
-			int bx = (int) Math.floor(c.x);
-			int by = (int) Math.floor(c.y + 0.05);
-			int bz = (int) Math.floor(c.z);
-			boolean aboveGround = groundY.isEmpty() || (double) by >= groundY.getAsDouble();
-			if (aboveGround && world.isSolid(bx, by, bz)) {
-				c.vx *= -WALL_BOUNCE_RESTITUTION;
-				c.vz *= -WALL_BOUNCE_RESTITUTION;
-				c.x = c.prevX + (double) c.vx * (double) dt;
-				c.z = c.prevZ + (double) c.vz * (double) dt;
-			}
+				double queryStart = Math.max(stepStartY, c.y) + 0.25;
+				double queryDrop = Math.abs(stepStartY - c.y) + 1.5;
+				OptionalDouble groundY = world.surfaceHeightBelow(c.x, queryStart, c.z, queryDrop);
+				if (groundY.isPresent()) {
+					double gy = groundY.getAsDouble();
+					double minY = gy + c.clearanceM;
+					if (c.y <= minY) {
+						c.y = minY;
+						resolveSurfaceContact(c, 0.0, 1.0, 0.0, subDt);
+					}
+				}
 
-			// Collide and bounce against own/all tank hulls, turrets, barrels, and ragdoll NPC/corpse limbs.
-			if (!colliders.isEmpty()) {
-				resolveObbCollisions(c, colliders, dt);
+				int bx = (int) Math.floor(c.x);
+				int by = (int) Math.floor(c.y + 0.05);
+				int bz = (int) Math.floor(c.z);
+				boolean aboveGround = groundY.isEmpty() || (double) by >= groundY.getAsDouble();
+				if (aboveGround && world.isSolid(bx, by, bz)) {
+					float wallRest = c.isHeavy() ? HEAVY_WALL_RESTITUTION : SMALL_WALL_RESTITUTION;
+					c.vx *= -wallRest;
+					c.vz *= -wallRest;
+					c.x = stepStartX + (double) c.vx * (double) subDt;
+					c.z = stepStartZ + (double) c.vz * (double) subDt;
+				}
 			}
 		}
 	}
@@ -444,35 +478,121 @@ public final class ShellCasingPool {
 				push = penZ;
 			}
 
-			c.x += nx * (push + 0.004);
-			c.y += ny * (push + 0.004);
-			c.z += nz * (push + 0.004);
+			c.x += nx * (push + OBB_PUSHOUT_EPS_M);
+			c.y += ny * (push + OBB_PUSHOUT_EPS_M);
+			c.z += nz * (push + OBB_PUSHOUT_EPS_M);
 
-			double vn = c.vx * nx + c.vy * ny + c.vz * nz;
-			if (vn < 0.0) {
-				float impactSpeed = (float) (-vn);
-				float restitution = ny > 0.55 ? BOUNCE_RESTITUTION : WALL_BOUNCE_RESTITUTION;
-				if (impactSpeed < BOUNCE_MIN_VEL_MPS && ny > 0.55) {
-					c.vx -= (float) (vn * nx);
-					c.vy -= (float) (vn * ny);
-					c.vz -= (float) (vn * nz);
-				} else {
-					if (pendingBounces.size() < MAX_PENDING_BOUNCES && impactSpeed >= BOUNCE_MIN_VEL_MPS) {
-						pendingBounces.add(new CasingBounce(c.x, c.y, c.z, c.caliberMm, impactSpeed));
-					}
-					double impulse = -(1.0 + restitution) * vn;
-					c.vx += (float) (impulse * nx);
-					c.vy += (float) (impulse * ny);
-					c.vz += (float) (impulse * nz);
-					// Metallic ricochet tumble impulse.
-					c.ax += (float) (nz * impactSpeed * 2.4);
-					c.az -= (float) (nx * impactSpeed * 2.4);
-				}
+			resolveSurfaceContact(c, nx, ny, nz, dt);
+		}
+	}
+
+	private void resolveSurfaceContact(ShellCasing c, double nx, double ny, double nz, float dt) {
+		double vn = c.vx * nx + c.vy * ny + c.vz * nz;
+		if (vn >= 0.0) {
+			// Separating/ascending along normal: never steal ejection speed or snap to rest.
+			return;
+		}
+		boolean heavy = c.isHeavy();
+		float bounceMinVel = heavy ? HEAVY_BOUNCE_MIN_VEL_MPS : SMALL_BOUNCE_MIN_VEL_MPS;
+		float deckRest = heavy ? HEAVY_BOUNCE_RESTITUTION : SMALL_BOUNCE_RESTITUTION;
+		float wallRest = heavy ? HEAVY_WALL_RESTITUTION : SMALL_WALL_RESTITUTION;
+		float frictionPerS = heavy ? HEAVY_GROUND_FRICTION_PER_S : SMALL_GROUND_FRICTION_PER_S;
+		float angDampPerS = heavy ? HEAVY_ANGULAR_DAMPING_PER_S : SMALL_ANGULAR_DAMPING_PER_S;
+
+		float impactSpeed = (float) (-vn);
+		float restitution = ny > 0.55 ? deckRest : wallRest;
+
+		double vtx = c.vx - vn * nx;
+		double vty = c.vy - vn * ny;
+		double vtz = c.vz - vn * nz;
+
+		boolean bounced = impactSpeed >= bounceMinVel;
+		double newVn;
+		if (!bounced) {
+			newVn = 0.0;
+		} else {
+			if (pendingBounces.size() < MAX_PENDING_BOUNCES) {
+				pendingBounces.add(new CasingBounce(c.x, c.y, c.z, c.caliberMm, impactSpeed));
 			}
-			if (ny > 0.82) {
-				applySurfaceFrictionAndRest(c, dt);
+			newVn = -vn * restitution;
+		}
+
+		// Plane-aligned tangential friction so sloped armor lets casings slide/roll downhill cleanly.
+		float tangFactor = Math.clamp(1.0f - frictionPerS * dt, 0.0f, 1.0f);
+		vtx *= tangFactor;
+		vty *= tangFactor;
+		vtz *= tangFactor;
+
+		c.vx = (float) (vtx + newVn * nx);
+		c.vy = (float) (vty + newVn * ny);
+		c.vz = (float) (vtz + newVn * nz);
+
+		// Physical rolling torque n x v_tangential works on flat decks, slopes, and ground alike.
+		float rollRadius = Math.max(0.04f, c.clearanceM);
+		double rollAx = (ny * vtz - nz * vty) / rollRadius;
+		double rollAy = (nz * vtx - nx * vtz) / rollRadius;
+		double rollAz = (nx * vty - ny * vtx) / rollRadius;
+		float rollBlend = bounced ? Math.clamp(0.32f, 0.0f, 1.0f) : Math.clamp(10.0f * dt, 0.0f, 0.65f);
+		float angDamp = Math.clamp(1.0f - angDampPerS * dt, 0.0f, 1.0f);
+		c.ax = (float) (c.ax * angDamp * (1.0f - rollBlend) + rollAx * rollBlend);
+		c.ay = (float) (c.ay * angDamp * (1.0f - rollBlend) + rollAy * rollBlend);
+		c.az = (float) (c.az * angDamp * (1.0f - rollBlend) + rollAz * rollBlend);
+
+		// Gently lay the cylinder's local Z axis flat (perpendicular to surface normal) as it settles.
+		float alignAlpha = bounced ? 0.16f : Math.clamp(14.0f * dt, 0.0f, 0.45f);
+		alignCylinderFlat(c.rotation, nx, ny, nz, alignAlpha);
+
+		if (!bounced && ny > REST_MIN_NORMAL_Y) {
+			float linSq = c.vx * c.vx + c.vy * c.vy + c.vz * c.vz;
+			float angSq = c.ax * c.ax + c.ay * c.ay + c.az * c.az;
+			if (Math.abs(c.vy) < 0.05f && linSq < REST_LIN_SQ && angSq < REST_ANG_SQ) {
+				alignCylinderFlat(c.rotation, nx, ny, nz, 1.0f);
+				c.vx = 0.0f;
+				c.vy = 0.0f;
+				c.vz = 0.0f;
+				c.ax = 0.0f;
+				c.ay = 0.0f;
+				c.az = 0.0f;
+				c.resting = true;
 			}
 		}
+	}
+
+	private static void alignCylinderFlat(Quaternionf q, double nx, double ny, double nz, float alpha) {
+		if (alpha <= 0.0f) {
+			return;
+		}
+		Vector3f axisZ = q.transform(new Vector3f(0.0f, 0.0f, 1.0f));
+		float dot = (float) (axisZ.x * nx + axisZ.y * ny + axisZ.z * nz);
+		if (Math.abs(dot) < 1e-4f) {
+			return;
+		}
+		Vector3f target = new Vector3f(
+			(float) (axisZ.x - dot * nx),
+			(float) (axisZ.y - dot * ny),
+			(float) (axisZ.z - dot * nz)
+		);
+		float lenSq = target.lengthSquared();
+		if (lenSq < 1e-6f) {
+			// Standing nearly dead upright on its rim: tip cleanly along local X projected onto surface plane.
+			Vector3f axisX = q.transform(new Vector3f(1.0f, 0.0f, 0.0f));
+			float dotX = (float) (axisX.x * nx + axisX.y * ny + axisX.z * nz);
+			target.set(
+				(float) (axisX.x - dotX * nx),
+				(float) (axisX.y - dotX * ny),
+				(float) (axisX.z - dotX * nz)
+			);
+			lenSq = target.lengthSquared();
+			if (lenSq < 1e-6f) {
+				return;
+			}
+		}
+		target.div((float) Math.sqrt(lenSq));
+		Quaternionf fullAlign = new Quaternionf().rotationTo(axisZ, target);
+		Quaternionf step = alpha >= 0.999f
+			? fullAlign
+			: new Quaternionf().identity().slerp(fullAlign, Math.clamp(alpha, 0.0f, 1.0f));
+		step.mul(q, q).normalize();
 	}
 
 	private static boolean isPenetratedByAnyObb(
@@ -504,28 +624,6 @@ public final class ShellCasingPool {
 			}
 		}
 		return false;
-	}
-
-	private static void applySurfaceFrictionAndRest(ShellCasing c, float dt) {
-		float friction = Math.clamp(1.0f - GROUND_FRICTION_PER_S * dt, 0.0f, 1.0f);
-		c.vx *= friction;
-		c.vz *= friction;
-		float angDamp = Math.clamp(1.0f - ANGULAR_DAMPING_PER_S * dt, 0.0f, 1.0f);
-		c.ax *= angDamp;
-		c.ay *= angDamp;
-		c.az *= angDamp;
-
-		float linSq = c.vx * c.vx + c.vy * c.vy + c.vz * c.vz;
-		float angSq = c.ax * c.ax + c.ay * c.ay + c.az * c.az;
-		if (Math.abs(c.vy) < 0.05f && linSq < REST_LIN_SQ && angSq < REST_ANG_SQ) {
-			c.vx = 0.0f;
-			c.vy = 0.0f;
-			c.vz = 0.0f;
-			c.ax = 0.0f;
-			c.ay = 0.0f;
-			c.az = 0.0f;
-			c.resting = true;
-		}
 	}
 
 	public List<ShellCasing> active() {

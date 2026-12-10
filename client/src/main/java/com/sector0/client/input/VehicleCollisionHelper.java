@@ -365,6 +365,58 @@ public final class VehicleCollisionHelper {
 	}
 
 	/**
+	 * Builds tight visual-surface OBBs for shell casing collision using actual oriented armor plates
+	 * plus an inset lower hull core and main barrel (no oversized walkable fender air-pads,
+	 * no inflated engine-deck ceiling, and no giant enclosing turret air-box).
+	 */
+	public static List<WorldObb> buildCasingCollisionObbs(
+		InterpolatedVehiclePose pose,
+		VehicleSpec spec,
+		GeoModel geo,
+		boolean turretDetached
+	) {
+		List<ArmorPlateDef> plates = spec.armorPlates();
+		if (plates == null || plates.isEmpty()) {
+			return buildSolidCollisionObbs(pose, spec, geo, turretDetached);
+		}
+		List<WorldObb> obbs = new ArrayList<>(plates.size() + 3);
+		float[] heM = effectiveHullHalfExtentsM(spec);
+		float hullBaseTop = 2.0f * heM[1] + 0.15f;
+		// Inset inner chassis core strictly underneath visual deck plates so small cartridges cannot slip into hollow seams.
+		obbs.add(hullBoxZRange(
+			pose,
+			heM[0] * 0.92f,
+			0.12f,
+			Math.max(0.40f, hullBaseTop * 0.72f),
+			-heM[2] * 0.94f,
+			heM[2] * 0.94f
+		));
+		for (ArmorPlateDef plate : plates) {
+			String id = plate.id();
+			if (id != null && id.contains("belly")) {
+				continue;
+			}
+			String pb = plate.parentBone();
+			if (turretDetached && !isHullBone(pb, spec)) {
+				continue;
+			}
+			Matrix4f boneMat = pose.hullBones().get(pb);
+			if (boneMat == null) {
+				continue;
+			}
+			float[] he = plate.halfExtents();
+			if (he[0] <= 0.1f || he[1] <= 0.1f || he[2] <= 0.1f) {
+				continue;
+			}
+			obbs.add(boneGeoBoxToWorld(pose, boneMat, plate.center(), he, plate.rotationDeg()));
+		}
+		if (!turretDetached) {
+			buildMainBarrelObb(pose, spec, geo).ifPresent(obbs::add);
+		}
+		return obbs;
+	}
+
+	/**
 	 * Tests whether a world point lies inside the vehicle's hull OBB, turret envelope OBB,
 	 * wheeled tires (when trackless), or any individual armor plate OBB (each inflated by {@code marginM}).
 	 */

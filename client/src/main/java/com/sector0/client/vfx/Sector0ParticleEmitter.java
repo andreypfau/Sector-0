@@ -153,6 +153,7 @@ public final class Sector0ParticleEmitter {
 	private final Map<Integer, Float> prevVelYByVehicle = new HashMap<>();
 	private final Map<Integer, Float> prevRpmByVehicle = new HashMap<>();
 	private final Map<Integer, Float> boreSmokeRemainingByVehicle = new HashMap<>();
+	private final Map<Integer, Float> rcwsSmokeRemainingByVehicle = new HashMap<>();
 	private final Map<Integer, Integer> prevBrokenTracksByVehicle = new HashMap<>();
 	private final Map<Integer, Long> prevDestroyedDecoMaskByVehicle = new HashMap<>();
 	private final Map<Long, double[]> lastTrackStampByKey = new HashMap<>();
@@ -384,18 +385,19 @@ public final class Sector0ParticleEmitter {
 		prevVelYByVehicle.keySet().removeIf(id -> worldState.vehicle(id).isEmpty());
 		prevRpmByVehicle.keySet().removeIf(id -> worldState.vehicle(id).isEmpty());
 		boreSmokeRemainingByVehicle.keySet().removeIf(id -> worldState.vehicle(id).isEmpty());
+		rcwsSmokeRemainingByVehicle.keySet().removeIf(id -> worldState.vehicle(id).isEmpty());
 		prevBrokenTracksByVehicle.keySet().removeIf(id -> worldState.vehicle(id).isEmpty());
 		prevDestroyedDecoMaskByVehicle.keySet().removeIf(id -> worldState.vehicle(id).isEmpty());
 		lastTrackStampByKey.keySet().removeIf(key -> worldState.vehicle((int) (key >> 1)).isEmpty());
 
-		List<WorldObb> vehicleObbs = collectVehicleSolidColliders(nowMs);
-		List<WorldObb> casingColliders = collectCasingSolidColliders(vehicleObbs);
+		List<WorldObb> ragdollVehicleObbs = collectVehicleSolidColliders(nowMs);
+		List<WorldObb> casingColliders = collectCasingSolidColliders(nowMs);
 		casingPool.step(TICK_DT_S, solidQuery, casingColliders);
-		ragdollSolver.step(TICK_DT_S, solidQuery, vehicleObbs);
+		ragdollSolver.step(TICK_DT_S, solidQuery, ragdollVehicleObbs);
 	}
 
 	private List<WorldObb> collectVehicleSolidColliders(long nowMs) {
-		if (casingPool.isEmpty() && ragdollSolver.isEmpty()) {
+		if (ragdollSolver.isEmpty()) {
 			return List.of();
 		}
 		List<WorldObb> out = new ArrayList<>(24);
@@ -412,12 +414,21 @@ public final class Sector0ParticleEmitter {
 		return out;
 	}
 
-	private List<WorldObb> collectCasingSolidColliders(List<WorldObb> vehicleObbs) {
+	private List<WorldObb> collectCasingSolidColliders(long nowMs) {
 		if (casingPool.isEmpty()) {
 			return List.of();
 		}
-		List<WorldObb> out = new ArrayList<>(vehicleObbs.size() + 16);
-		out.addAll(vehicleObbs);
+		List<WorldObb> out = new ArrayList<>(32);
+		for (VehicleClientEntity veh : worldState.vehicles()) {
+			try {
+				VehicleAssets va = assets.get(veh.specId());
+				InterpolatedVehiclePose interp = Sector0WorldRenderer.interpolatePose(veh, va, nowMs);
+				out.addAll(VehicleCollisionHelper.buildCasingCollisionObbs(
+					interp, va.spec(), va.geo(), veh.isTurretDetached()
+				));
+			} catch (RuntimeException ignored) {
+			}
+		}
 		if (ragdollNpcManager != null && !ragdollNpcManager.isEmpty()) {
 			ragdollNpcManager.collectCollisionObbs(out);
 		}
@@ -459,19 +470,46 @@ public final class Sector0ParticleEmitter {
 					break;
 				}
 			}
+			if (matchedWeapon != null && matchedWeapon.role() == WeaponRole.RCWS_MG) {
+				owner.triggerRcwsFire(shot.projectileId(), shot.caliberMm(), System.nanoTime());
+				rcwsSmokeRemainingByVehicle.put(owner.vehicleId(), 1.6f);
+			}
 			if (matchedWeapon != null && matchedWeapon.casingEjectPos() != null && matchedWeapon.casingEjectDir() != null) {
 				InterpolatedVehiclePose interp = Sector0WorldRenderer.interpolatePose(owner, va, nowMs);
 				String ejectBone = resolveCasingEjectBone(matchedWeapon, interp);
 				double[] pos = interp.toWorldPoint(ejectBone, matchedWeapon.casingEjectPos(), 2.45f);
 				float[] dir = interp.toWorldDirection(ejectBone, matchedWeapon.casingEjectDir());
+				float dirLen = (float) Math.sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+				if (dirLen > 1e-4f) {
+					dir[0] /= dirLen;
+					dir[1] /= dirLen;
+					dir[2] /= dirLen;
+				}
 				float[] vel = owner.currState().vel();
-				float ejectSpeed = shot.caliberMm() >= 40.0f ? 3.8f : 4.6f;
-				float jitter = (((tickCounter * 31L + shot.projectileId()) % 11) - 5) * 0.08f;
+				boolean heavyCasing = shot.caliberMm() >= 40.0f;
+				if (heavyCasing) {
+					// Clear tight turret/hull armor OBBs along ejectDir so main-gun casings never spawn embedded inside steel.
+					List<WorldObb> ownObbs = VehicleCollisionHelper.buildCasingCollisionObbs(
+						interp, va.spec(), va.geo(), owner.isTurretDetached()
+					);
+					float clearance = ShellCasingPool.resolveClearanceM(shot.caliberMm(), matchedWeapon.casingModelId()) + 0.012f;
+					for (int step = 0; step < 10 && isAnyObbContaining(pos[0], pos[1], pos[2], clearance, ownObbs); step++) {
+						pos[0] += dir[0] * 0.04;
+						pos[1] += dir[1] * 0.04;
+						pos[2] += dir[2] * 0.04;
+					}
+				}
+				float ejectSpeed = heavyCasing
+					? (dir[1] > 0.72f ? 2.85f : 2.65f)
+					: 4.35f;
+				float velInherit = heavyCasing ? 0.55f : 0.35f;
+				float extraVy = heavyCasing ? 0.0f : 0.65f;
+				float jitter = (((tickCounter * 31L + shot.projectileId()) % 11) - 5) * (heavyCasing ? 0.04f : 0.08f);
 				casingPool.spawn(
 					pos[0], pos[1], pos[2],
-					vel[0] * 0.35f + dir[0] * ejectSpeed + jitter,
-					vel[1] * 0.35f + dir[1] * ejectSpeed + 0.8f,
-					vel[2] * 0.35f + dir[2] * ejectSpeed - jitter,
+					vel[0] * velInherit + dir[0] * ejectSpeed + jitter,
+					vel[1] * velInherit + dir[1] * ejectSpeed + extraVy,
+					vel[2] * velInherit + dir[2] * ejectSpeed - jitter,
 					shot.caliberMm(),
 					matchedWeapon.casingModelId(),
 					matchedWeapon.casingRenderScale()
@@ -528,27 +566,30 @@ public final class Sector0ParticleEmitter {
 			}
 		} else if (mainCannon) {
 			emitMuzzleBlastRing(level, origin, svel);
+				origin[0], origin[1], origin[2], shot.caliberMm(),
+			);
 			if (owner != null) {
 				boreSmokeRemainingByVehicle.put(owner.vehicleId(), 2.5f);
 			}
 		} else {
-			// Punchy crisp MG muzzle burst ("small explosion"): pixel starburst flash + forward micro-sparks + smoke puff.
+			// Punchy crisp roof/RCWS MG muzzle burst: pixel starburst flash + forward sparks + smoke puff.
 			Vector3f mgDir = new Vector3f(svel[0], svel[1], svel[2]);
 			if (mgDir.lengthSquared() > 1e-4f) {
 				mgDir.normalize();
 			} else {
 				mgDir.set(0.0f, 0.0f, -1.0f);
 			}
+			float mgScale = shot.caliberMm() >= 10.0f ? 1.15f : 0.88f;
 			muzzleBlastPool.spawnBillboard(
 				origin[0] + mgDir.x * 0.14,
 				origin[1] + mgDir.y * 0.14,
 				origin[2] + mgDir.z * 0.14,
 				mgDir.x * 1.1f, mgDir.y * 1.1f + 0.08f, mgDir.z * 1.1f,
 				3.8f, 0.0f,
-				0.26f, 0.52f,
+				0.26f * mgScale, 0.54f * mgScale,
 				(nextUnit() - 0.5f) * 3.0f,
 				0xFFF8CC, 0xFF7B1C,
-				0.92f, true, true,
+				0.94f, true, true,
 				SpriteKind.FLASH,
 				0.10f
 			);
@@ -560,14 +601,15 @@ public final class Sector0ParticleEmitter {
 				mgDir.y * 1.6f + 0.45f + nextUnit() * 0.35f,
 				mgDir.z * 1.6f + (nextUnit() - 0.5f) * 0.65f,
 				2.1f, 0.28f,
-				0.18f, 0.78f,
+				0.18f * mgScale, 0.82f * mgScale,
 				(nextUnit() - 0.5f) * 1.8f,
 				0xD0CCC0, 0x8C9094,
-				0.44f, false, true,
+				0.46f, false, true,
 				SpriteKind.SMOKE,
-				0.62f
+				0.65f
 			);
-			for (int i = 0; i < 2; i++) {
+			int sparkCount = shot.caliberMm() >= 10.0f ? 3 : 2;
+			for (int i = 0; i < sparkCount; i++) {
 				muzzleBlastPool.spawnSpark(
 					origin[0] + mgDir.x * 0.12,
 					origin[1] + mgDir.y * 0.12,
@@ -580,6 +622,15 @@ public final class Sector0ParticleEmitter {
 				);
 			}
 		}
+	}
+
+	private static boolean isAnyObbContaining(double x, double y, double z, float marginM, List<WorldObb> obbs) {
+		for (WorldObb obb : obbs) {
+			if (obb.containsPoint(x, y, z, marginM)) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private void emitMuzzleBlastRing(ClientLevel level, double[] origin, float[] svel) {
@@ -2592,6 +2643,36 @@ public final class Sector0ParticleEmitter {
 								0xD0CCC2, 0x989A9E,
 								0.40f * fade, false, true,
 								1.05f
+							);
+							break;
+						}
+					}
+				}
+			}
+		}
+
+		// Post-burst 1.6 s light barrel smoke wisps curling off the roof/RCWS machine gun muzzle.
+		Float rcwsRem = rcwsSmokeRemainingByVehicle.get(entity.vehicleId());
+		if (rcwsRem != null && rcwsRem > 0.0f) {
+			float nextRem = rcwsRem - TICK_DT_S;
+			if (nextRem <= 0.0f) {
+				rcwsSmokeRemainingByVehicle.remove(entity.vehicleId());
+			} else {
+				rcwsSmokeRemainingByVehicle.put(entity.vehicleId(), nextRem);
+				if ((tickCounter % 3L) == 0L) {
+					for (WeaponDef w : va.spec().weapons()) {
+						if (w.role() == WeaponRole.RCWS_MG) {
+							double[] muzzle = interp.toWorldPoint(w.parentBone(), w.muzzlePos(), 2.4f);
+							float fade = Math.clamp(nextRem / 1.6f, 0.15f, 1.0f);
+							muzzleBlastPool.spawnBillboard(
+								muzzle[0], muzzle[1] + 0.03, muzzle[2],
+								(nextUnit() - 0.5f) * 0.22f, 0.42f + nextUnit() * 0.20f, (nextUnit() - 0.5f) * 0.22f,
+								1.6f, 0.26f,
+								0.06f, 0.30f,
+								(nextUnit() - 0.5f) * 1.4f,
+								0xD4D0C8, 0x989A9E,
+								0.32f * fade, false, true,
+								0.75f
 							);
 							break;
 						}

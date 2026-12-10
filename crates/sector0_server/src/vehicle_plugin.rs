@@ -5945,11 +5945,8 @@ pub fn step_vehicles(
                     firepower.can_fire_main && deploy_outcome.can_fire && !v.pod_reload_active,
                     gunner_snap.as_ref().map(|s| s.player),
                 ),
-                WeaponRole::CoaxMg => (
-                    gunner_snap.as_ref().is_some_and(|s| s.fire_secondary),
-                    firepower.can_fire_secondary,
-                    gunner_snap.as_ref().map(|s| s.player),
-                ),
+                // Coaxial barrel-side MG firing is disabled on all tanks; SPACE fires only the roof/RCWS MG.
+                WeaponRole::CoaxMg => (false, false, None),
                 WeaponRole::RcwsMg => {
                     if rcws_occupied {
                         (

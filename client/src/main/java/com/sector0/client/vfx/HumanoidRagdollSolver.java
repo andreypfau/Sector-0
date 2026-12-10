@@ -1022,6 +1022,7 @@ public final class HumanoidRagdollSolver {
 		int destroyedZonesMask;
 		float ageSeconds;
 		int lastEventSeq;
+		boolean cameraDetached;
 		final Identifier skinTextureId;
 		final boolean slim;
 		final PbdSkeleton skeleton = new PbdSkeleton();
@@ -1120,6 +1121,7 @@ public final class HumanoidRagdollSolver {
 	) {
 		if (posture == POSTURE_NORMAL) {
 			livePlayers.remove(entityId);
+			detachCorpseCameraOwner(entityId);
 			return;
 		}
 		LivePlayerRagdoll existing = livePlayers.get(entityId);
@@ -1148,11 +1150,27 @@ public final class HumanoidRagdollSolver {
 		}
 	}
 
+	public void clearLivePlayer(int entityId) {
+		livePlayers.remove(entityId);
+	}
+
+	public void detachCorpseCameraOwner(int entityId) {
+		for (CorpseEntry c : corpses) {
+			if (c.ownerEntityId == entityId) {
+				c.cameraDetached = true;
+			}
+		}
+	}
+
 	public boolean isPlayerInRagdoll(int entityId) {
 		return livePlayers.containsKey(entityId);
 	}
 
 	public Optional<HeadCameraSample> sampleHeadCamera(int entityId, float partialTick) {
+		return sampleHeadCamera(entityId, partialTick, true);
+	}
+
+	public Optional<HeadCameraSample> sampleHeadCamera(int entityId, float partialTick, boolean allowCorpseFallback) {
 		PbdSkeleton skel = null;
 		float yawRad = 0.0f;
 		float getUpFade = 1.0f;
@@ -1163,11 +1181,11 @@ public final class HumanoidRagdollSolver {
 			yawRad = r.yawRad;
 			float interpGetUp = r.prevGetUpAlpha + (r.getUpAlpha - r.prevGetUpAlpha) * alpha;
 			getUpFade = r.posture == POSTURE_GETTING_UP ? (1.0f - interpGetUp) : 1.0f;
-		} else {
+		} else if (allowCorpseFallback) {
 			Iterator<CorpseEntry> desc = corpses.descendingIterator();
 			while (desc.hasNext()) {
 				CorpseEntry c = desc.next();
-				if (c.ownerEntityId == entityId) {
+				if (c.ownerEntityId == entityId && !c.cameraDetached) {
 					skel = c.skeleton;
 					break;
 				}

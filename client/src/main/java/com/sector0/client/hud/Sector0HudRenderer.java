@@ -2643,13 +2643,16 @@ public final class Sector0HudRenderer {
 				x += slotW + 2;
 			}
 
-			// Compact Coax MG belt counter slot when available and space fits cleanly.
-			int coaxIdx = findWeaponIndexByRole(spec, WeaponRole.COAX_MG);
-			int mgSlotW = compact ? 34 : 44;
-			if (coaxIdx >= 0 && coaxIdx < curr.mgMagAmmo().length && x + mgSlotW + 64 <= rightEdge) {
-				int mag = curr.mgMagAmmo()[coaxIdx];
-				int res = coaxIdx < curr.mgReserveAmmo().length ? curr.mgReserveAmmo()[coaxIdx] : 0;
-				float mgRld = coaxIdx < curr.mgReloadProgress().length ? curr.mgReloadProgress()[coaxIdx] : 0.0f;
+			// Compact Roof/RCWS MG belt counter slot when available (coax barrel-side MG firing is disabled).
+			int rcwsIdx = findWeaponIndexByRole(spec, WeaponRole.RCWS_MG);
+			int mgSlotW = compact ? 36 : 48;
+			if (rcwsIdx >= 0 && rcwsIdx < spec.weapons().size()
+				&& spec.weapons().get(rcwsIdx).magCapacity() > 0
+				&& rcwsIdx < curr.mgMagAmmo().length
+				&& x + mgSlotW + 64 <= rightEdge) {
+				int mag = curr.mgMagAmmo()[rcwsIdx];
+				int res = rcwsIdx < curr.mgReserveAmmo().length ? curr.mgReserveAmmo()[rcwsIdx] : 0;
+				float mgRld = rcwsIdx < curr.mgReloadProgress().length ? curr.mgReloadProgress()[rcwsIdx] : 0.0f;
 				boolean reloadingMg = mgRld > 0.001f && mgRld < 0.999f;
 				drawActionSlotFrame(
 					gfx, x, y, mgSlotW, h, keyBandH,
@@ -2658,10 +2661,12 @@ public final class Sector0HudRenderer {
 					reloadingMg ? COLOR_WARN : HAIRLINE_MUTED,
 					reloadingMg ? COLOR_WARN : 0
 				);
-				String coaxTag = spec.weapons().get(coaxIdx).id().toLowerCase(Locale.ROOT).contains("pkt")
-					? "ПКТ"
-					: "ПУЛ";
-				gfx.centeredText(font, coaxTag, x + mgSlotW / 2, y + 1, reloadingMg ? COLOR_WARN : TEXT_MUTED);
+				String id = spec.weapons().get(rcwsIdx).id().toLowerCase(Locale.ROOT);
+				String mgTag = id.contains("kord") ? "КОРД"
+					: (id.contains("nsvt") ? "НСВТ"
+					: (id.contains("dshk") ? "ДШК"
+					: (id.contains("m2") || id.contains("crows") ? "M2HB" : "ДУМВ")));
+				gfx.centeredText(font, mgTag, x + mgSlotW / 2, y + 1, reloadingMg ? COLOR_WARN : TEXT_MUTED);
 				drawActionIcon(gfx, ActionIcon.BULLET, x + (mgSlotW - iconSz) / 2, y + keyBandH + Math.max(0, (h - keyBandH - iconSz) / 2 - 2), iconSz, mag > 0 ? 0xFFEAF2F8 : 0x66888888);
 				String mgTxt = reloadingMg
 					? Math.clamp(Math.round(mgRld * 100.0f), 1, 99) + "%"

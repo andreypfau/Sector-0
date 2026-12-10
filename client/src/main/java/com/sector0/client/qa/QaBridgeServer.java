@@ -556,6 +556,7 @@ public final class QaBridgeServer {
 	private static void performGuiButtonClick(
 		Minecraft client, double gx, double gy, int button, boolean press, boolean release
 	) {
+		client.setLastInputType(net.minecraft.client.InputType.MOUSE);
 		moveGuiCursor(client, gx, gy);
 		Screen screen = client.gui.screen();
 		if (screen == null) {

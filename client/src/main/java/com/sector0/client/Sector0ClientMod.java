@@ -1218,12 +1218,16 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		}
 		if (client.player != null) {
 			MedicalDetailedState det = WORLD_STATE.localDetailedMedical().orElse(null);
-			int posture = (det != null && det.lifeState() != LifeStateKind.DEAD)
-				? det.posture()
-				: HumanoidRagdollSolver.POSTURE_NORMAL;
-			float[] localImp = det != null ? det.knockdownImpulse() : null;
-			syncPlayerRagdollFromEntity(client.player, posture, localImp);
-			if (det != null && det.lifeState() == LifeStateKind.DEAD) {
+			boolean localDead = det != null && det.lifeState() == LifeStateKind.DEAD;
+			if (localDead) {
+				// Clear any prior live knockdown ragdoll WITHOUT detaching the active death corpse head camera.
+				HUMANOID_RAGDOLL_SOLVER.clearLivePlayer(client.player.getId());
+			} else {
+				int posture = det != null ? det.posture() : HumanoidRagdollSolver.POSTURE_NORMAL;
+				float[] localImp = det != null ? det.knockdownImpulse() : null;
+				syncPlayerRagdollFromEntity(client.player, posture, localImp);
+			}
+			if (localDead) {
 				if (!(client.gui.screen() instanceof MedicalDeathOverlay)
 					&& !(client.gui.screen() instanceof net.minecraft.client.gui.screens.PauseScreen)) {
 					client.gui.setScreen(new MedicalDeathOverlay());
@@ -1237,12 +1241,13 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			if (peer.entityId() == localId) {
 				continue;
 			}
-			int peerPosture = WORLD_STATE.isEntityDead(peer.entityId())
-				? HumanoidRagdollSolver.POSTURE_NORMAL
-				: peer.posture();
+			if (WORLD_STATE.isEntityDead(peer.entityId())) {
+				HUMANOID_RAGDOLL_SOLVER.clearLivePlayer(peer.entityId());
+				continue;
+			}
 			Entity ent = client.level.getEntity(peer.entityId());
 			if (ent instanceof AbstractClientPlayer acp) {
-				syncPlayerRagdollFromEntity(acp, peerPosture, peer.knockdownImpulse());
+				syncPlayerRagdollFromEntity(acp, peer.posture(), peer.knockdownImpulse());
 			}
 		}
 	}

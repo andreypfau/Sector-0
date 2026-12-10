@@ -868,23 +868,7 @@ fn respawn_after_3s_resets_medical_and_postmortem_corpse_crush_leaves_live_playe
         "death must spawn a tracked PlayerCorpseEntity"
     );
 
-    // Advance 1.5 s (30 ticks) -> early respawn request MUST be rejected!
-    server.ticks_all(30);
-    server.send_sector0(alice_sess, &ClientMessage::MedicalRespawnRequest);
-    server.ticks_all(2);
-    assert_eq!(
-        server
-            .dim_world()
-            .get::<PlayerMedical>(alice)
-            .unwrap()
-            .0
-            .life_state,
-        LifeState::Dead,
-        "respawn must be rejected before 3.0 s"
-    );
-
-    // Advance another 2.0 s (40 ticks -> total 3.5 s) -> respawn accepted!
-    server.ticks_all(40);
+    // Immediate respawn request right after death MUST be accepted without waiting!
     server.send_sector0(alice_sess, &ClientMessage::MedicalRespawnRequest);
     server.ticks_all(2);
     {

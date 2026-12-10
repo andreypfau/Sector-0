@@ -323,8 +323,13 @@ public abstract class CameraMixin {
 					sector0$vomitElapsedS += dtS;
 				}
 			}
+			boolean localDeadNow = (det != null && det.lifeState() == LifeStateKind.DEAD)
+				|| worldState.isEntityDead(entity.getId());
+			if (!localDeadNow) {
+				Sector0ClientMod.humanoidRagdollSolver().detachCorpseCameraOwner(entity.getId());
+			}
 			HeadCameraSample ragdollHead = Sector0ClientMod.humanoidRagdollSolver()
-				.sampleHeadCamera(entity.getId(), partialTick)
+				.sampleHeadCamera(entity.getId(), partialTick, localDeadNow)
 				.orElse(null);
 			if (ragdollHead != null) {
 				sector0$smoothParkourRoll = 0.0f;
