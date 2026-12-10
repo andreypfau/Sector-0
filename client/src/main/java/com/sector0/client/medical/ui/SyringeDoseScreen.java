@@ -299,10 +299,7 @@ public final class SyringeDoseScreen extends Screen {
 			gfx.centeredText(this.font, "◀ Потяните поршень ▶", Math.round(lastPlungerHit.centerX()), py0 - 12, col);
 		}
 
-		String targetLabel = targetKind == MedicalClientState.TARGET_SELF
-			? "Себе (" + MedicalClientState.zoneNameRu(zone) + ")"
-			: "Бойцу (" + MedicalClientState.zoneNameRu(zone) + ")";
-		gfx.centeredText(this.font, MedicalAssetRegistry.displayNameRu(itemId) + " — " + targetLabel, cx, 16, 0xFFEAF4EE);
+		gfx.centeredText(this.font, MedicalAssetRegistry.displayNameRu(itemId), cx, 16, 0xFFEAF4EE);
 		gfx.centeredText(
 			this.font,
 			String.format(Locale.ROOT, "Доза: %.2f мл  (остаток %.2f мл)", doseFrac, model.remainingUnits() / 100.0f),

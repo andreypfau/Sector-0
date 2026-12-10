@@ -1026,17 +1026,43 @@ public final class Sector0Keybinds {
 		if (mc == null || mc.player == null) {
 			return false;
 		}
+		String mainId = EquipmentAssetRegistry.resolveHeldItemId(mc.player.getMainHandItem()).orElse(null);
+		boolean holdingActiveMainItem = MedicalAssetRegistry.isMedicalOrProvision(mainId)
+			|| WeaponAssetRegistry.isWeaponId(mainId)
+			|| WeaponAssetRegistry.isMagazineId(mainId)
+			|| WeaponAssetRegistry.isAmmoBoxId(mainId)
+			|| (mainId != null && !mainId.isBlank());
+		if (!holdingActiveMainItem && isAimingAtInteractiveBlock(mc)) {
+			// Always allow opening doors, trapdoors, fence gates, levers & buttons when not holding an active Sector-0 item in main hand!
+			return false;
+		}
 		String heldId = EquipmentAssetRegistry.resolveEquippedId(
 			mc.player.getMainHandItem(), mc.player.getOffhandItem()
 		).orElse(null);
 		if (shouldBlockVanillaUseItem(false, uavCam, cachedTargetWorldJammerId, heldId)) {
 			return true;
 		}
-		String mainId = EquipmentAssetRegistry.resolveHeldItemId(mc.player.getMainHandItem()).orElse(null);
-		return MedicalAssetRegistry.isMedicalOrProvision(mainId)
-			|| WeaponAssetRegistry.isWeaponId(mainId)
-			|| WeaponAssetRegistry.isMagazineId(mainId)
-			|| WeaponAssetRegistry.isAmmoBoxId(mainId);
+		return holdingActiveMainItem;
+	}
+
+	private static boolean isAimingAtInteractiveBlock(Minecraft mc) {
+		if (mc == null || mc.level == null || !(mc.hitResult instanceof net.minecraft.world.phys.BlockHitResult bhr)) {
+			return false;
+		}
+		if (bhr.getType() != net.minecraft.world.phys.HitResult.Type.BLOCK) {
+			return false;
+		}
+		net.minecraft.world.level.block.Block b = mc.level.getBlockState(bhr.getBlockPos()).getBlock();
+		return b instanceof net.minecraft.world.level.block.DoorBlock
+			|| b instanceof net.minecraft.world.level.block.TrapDoorBlock
+			|| b instanceof net.minecraft.world.level.block.FenceGateBlock
+			|| b instanceof net.minecraft.world.level.block.LeverBlock
+			|| b instanceof net.minecraft.world.level.block.ButtonBlock
+			|| b instanceof net.minecraft.world.level.block.RepeaterBlock
+			|| b instanceof net.minecraft.world.level.block.ComparatorBlock
+			|| b instanceof net.minecraft.world.level.block.DaylightDetectorBlock
+			|| b instanceof net.minecraft.world.level.block.NoteBlock
+			|| b instanceof net.minecraft.world.level.block.CopperBulbBlock;
 	}
 
 	public static boolean shouldBlockVanillaUseItem(

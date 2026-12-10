@@ -1,0 +1,564 @@
+use std::collections::HashMap;
+
+use bevy_app::{App, FixedUpdate, Plugin};
+use bevy_ecs::entity::Entity;
+use bevy_ecs::message::{MessageCursor, MessageWriter, Messages};
+use bevy_ecs::query::With;
+use bevy_ecs::resource::Resource;
+use bevy_ecs::schedule::IntoScheduleConfigs;
+use bevy_ecs::system::{Local, Query, Res, ResMut};
+use mcrs_minecraft_block::definition::{BlockEntry, Blocks};
+use mcrs_minecraft_engine_block::{BlockBreakSet, UseItemOnRequest, in_reach};
+use mcrs_minecraft_engine_item::{Selected, Slots};
+use mcrs_minecraft_engine_shared::BlockActionAck;
+use mcrs_minecraft_engine_world::block_update::BlockSetRequest;
+use mcrs_minecraft_engine_world::entity::physics::Transform;
+use mcrs_minecraft_engine_world::entity::player::Player;
+use mcrs_minecraft_engine_world::session::Owner;
+use mcrs_minecraft_engine_world::tick::TickSet;
+use mcrs_minecraft_engine_world::world::dimension::InDimension;
+use mcrs_minecraft_engine_world::world::storage::view::{DimensionView, WorldView};
+use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
+use mcrs_minecraft_pose::Pose;
+use mcrs_minecraft_protocol_game::Hand;
+use mcrs_minecraft_simulation::BlockUpdateFlags;
+use mcrs_minecraft_volume::BlockVolume;
+use mcrs_voxel::{BlockPos, BlockStateId};
+
+use crate::add_dimension_scoped_plugin;
+
+const INTERACT_REACH_M: f64 = 6.0;
+const OFF_HAND_SLOT: usize = 40;
+const FIXED_TICK_DT_S: f32 = 0.05;
+const WOOD_BUTTON_HOLD_S: f32 = 1.5;
+const STONE_BUTTON_HOLD_S: f32 = 1.0;
+
+#[derive(Debug, Clone)]
+struct PendingButtonRelease {
+    dimension: Entity,
+    pos: BlockPos,
+    remaining_s: f32,
+}
+
+#[derive(Resource, Default)]
+struct PendingButtonReleases {
+    entries: Vec<PendingButtonRelease>,
+}
+
+#[derive(Clone, Default)]
+pub struct Sector0BlockInteractPlugin;
+
+impl Plugin for Sector0BlockInteractPlugin {
+    fn build(&self, app: &mut App) {
+        add_dimension_scoped_plugin(app, Self, |sub_app| {
+            sub_app.init_resource::<PendingButtonReleases>();
+            sub_app.add_systems(
+                FixedUpdate,
+                (
+                    // Runs in BlockBreakSet so consumed clicks are stripped before BlockPlacePlugin::place_blocks.
+                    handle_block_interactions
+                        .in_set(TickSet::ClientInput)
+                        .in_set(BlockBreakSet),
+                    tick_pending_button_releases.in_set(TickSet::ClientInput),
+                ),
+            );
+        });
+    }
+}
+
+pub fn is_interactive_block_name(path: &str) -> bool {
+    (path.ends_with("_door") && path != "iron_door")
+        || (path.ends_with("_trapdoor") && path != "iron_trapdoor")
+        || path.ends_with("_fence_gate")
+        || path == "lever"
+        || path.ends_with("_button")
+        || path == "repeater"
+        || path == "comparator"
+        || path == "daylight_detector"
+        || path == "note_block"
+        || path.ends_with("copper_bulb")
+}
+
+fn prop_is_true(entry: &BlockEntry, state: BlockStateId, prop: &str) -> bool {
+    entry
+        .value_of(state, prop)
+        .is_some_and(|v| v.renders_to("true"))
+}
+
+fn prop_text(entry: &BlockEntry, state: BlockStateId, prop: &str) -> Option<String> {
+    entry.value_of(state, prop).map(|v| v.to_text())
+}
+
+fn prop_int(entry: &BlockEntry, state: BlockStateId, prop: &str) -> Option<i32> {
+    entry
+        .value_of(state, prop)
+        .and_then(|v| v.to_text().parse::<i32>().ok())
+}
+
+fn aligned_gate_facing(
+    entry: &BlockEntry,
+    state: BlockStateId,
+    player_x: f64,
+    player_z: f64,
+    pos: BlockPos,
+) -> Option<&'static str> {
+    let cur = prop_text(entry, state, "facing")?;
+    let dx = player_x - (f64::from(pos.x) + 0.5);
+    let dz = player_z - (f64::from(pos.z) + 0.5);
+    match cur.as_str() {
+        "north" | "south" => Some(if dz >= 0.0 { "north" } else { "south" }),
+        "east" | "west" => Some(if dx >= 0.0 { "west" } else { "east" }),
+        _ => None,
+    }
+}
+
+fn queue_block_set(
+    sets: &mut MessageWriter<BlockSetRequest>,
+    dimension: Entity,
+    pos: BlockPos,
+    new_state: BlockStateId,
+) {
+    sets.write(BlockSetRequest {
+        dimension,
+        pos,
+        new_state,
+        flags: BlockUpdateFlags::CLIENTS,
+        recursion_left: 0,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn toggle_door_pair(
+    view: &DimensionView<'_>,
+    blocks: &Blocks,
+    dimension: Entity,
+    pos: BlockPos,
+    state: BlockStateId,
+    entry: &BlockEntry,
+    target_open: bool,
+    sets: &mut MessageWriter<BlockSetRequest>,
+) -> bool {
+    let open_txt = if target_open { "true" } else { "false" };
+    let Some(next_state) = entry.with_text(state, "open", open_txt) else {
+        return false;
+    };
+    queue_block_set(sets, dimension, pos, next_state);
+
+    let pair_pos = match prop_text(entry, state, "half").as_deref() {
+        Some("lower") => Some(BlockPos::new(pos.x, pos.y + 1, pos.z)),
+        Some("upper") => Some(BlockPos::new(pos.x, pos.y - 1, pos.z)),
+        _ => None,
+    };
+    if let Some(other_pos) = pair_pos
+        && let Ok(other_state) = view.block(other_pos)
+        && let Some(other_entry) = blocks.0.owner(other_state)
+        && other_entry.identifier == entry.identifier
+        && let Some(other_next) = other_entry.with_text(other_state, "open", open_txt)
+    {
+        queue_block_set(sets, dimension, other_pos, other_next);
+    }
+    true
+}
+
+/// Propagates lever/button redstone power to immediately adjacent doors (including iron),
+/// trapdoors, fence gates, and redstone lamps so mechanisms work cleanly in maps.
+fn propagate_adjacent_power(
+    view: &DimensionView<'_>,
+    blocks: &Blocks,
+    dimension: Entity,
+    source_pos: BlockPos,
+    powered: bool,
+    sets: &mut MessageWriter<BlockSetRequest>,
+) {
+    let mut visited: HashMap<BlockPos, ()> = HashMap::new();
+    let offsets = [
+        (1, 0, 0),
+        (-1, 0, 0),
+        (0, 1, 0),
+        (0, -1, 0),
+        (0, 0, 1),
+        (0, 0, -1),
+        // Also reach one block through the supporting wall for wall-mounted buttons/levers.
+        (2, 0, 0),
+        (-2, 0, 0),
+        (0, 0, 2),
+        (0, 0, -2),
+        (1, 0, 1),
+        (1, 0, -1),
+        (-1, 0, 1),
+        (-1, 0, -1),
+    ];
+    let val_txt = if powered { "true" } else { "false" };
+    for (dx, dy, dz) in offsets {
+        let p = BlockPos::new(source_pos.x + dx, source_pos.y + dy, source_pos.z + dz);
+        if visited.contains_key(&p) {
+            continue;
+        }
+        let Ok(st) = view.block(p) else {
+            continue;
+        };
+        if st == BlockStateId::AIR {
+            continue;
+        }
+        let Some(entry) = blocks.0.owner(st) else {
+            continue;
+        };
+        let path = entry.identifier.path();
+        if path.ends_with("_door") {
+            let pair_y = match prop_text(entry, st, "half").as_deref() {
+                Some("lower") => p.y + 1,
+                Some("upper") => p.y - 1,
+                _ => p.y,
+            };
+            visited.insert(p, ());
+            visited.insert(BlockPos::new(p.x, pair_y, p.z), ());
+            let _ = toggle_door_pair(view, blocks, dimension, p, st, entry, powered, sets);
+        } else if path.ends_with("_trapdoor") || path.ends_with("_fence_gate") {
+            visited.insert(p, ());
+            if let Some(next_st) = entry.with_text(st, "open", val_txt) {
+                queue_block_set(sets, dimension, p, next_st);
+            }
+        } else if path == "redstone_lamp" {
+            visited.insert(p, ());
+            if let Some(next_st) = entry.with_text(st, "lit", val_txt) {
+                queue_block_set(sets, dimension, p, next_st);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_interact_block(
+    view: &DimensionView<'_>,
+    blocks: &Blocks,
+    dimension: Entity,
+    pos: BlockPos,
+    player_x: f64,
+    player_z: f64,
+    sets: &mut MessageWriter<BlockSetRequest>,
+    buttons: &mut PendingButtonReleases,
+) -> bool {
+    let Ok(state) = view.block(pos) else {
+        return false;
+    };
+    if state == BlockStateId::AIR {
+        return false;
+    }
+    let Some(entry) = blocks.0.owner(state) else {
+        return false;
+    };
+    let path = entry.identifier.path();
+    if !is_interactive_block_name(path) {
+        return false;
+    }
+
+    if path.ends_with("_door") && path != "iron_door" {
+        let next_open = !prop_is_true(entry, state, "open");
+        return toggle_door_pair(view, blocks, dimension, pos, state, entry, next_open, sets);
+    }
+
+    if path.ends_with("_trapdoor") && path != "iron_trapdoor" {
+        let next_open = !prop_is_true(entry, state, "open");
+        let txt = if next_open { "true" } else { "false" };
+        if let Some(next_state) = entry.with_text(state, "open", txt) {
+            queue_block_set(sets, dimension, pos, next_state);
+            return true;
+        }
+        return false;
+    }
+
+    if path.ends_with("_fence_gate") {
+        let next_open = !prop_is_true(entry, state, "open");
+        let txt = if next_open { "true" } else { "false" };
+        if let Some(mut next_state) = entry.with_text(state, "open", txt) {
+            if next_open
+                && let Some(facing) = aligned_gate_facing(entry, next_state, player_x, player_z, pos)
+                && let Some(aligned) = entry.with_text(next_state, "facing", facing)
+            {
+                next_state = aligned;
+            }
+            queue_block_set(sets, dimension, pos, next_state);
+            return true;
+        }
+        return false;
+    }
+
+    if path == "lever" {
+        let next_powered = !prop_is_true(entry, state, "powered");
+        let txt = if next_powered { "true" } else { "false" };
+        if let Some(next_state) = entry.with_text(state, "powered", txt) {
+            queue_block_set(sets, dimension, pos, next_state);
+            propagate_adjacent_power(view, blocks, dimension, pos, next_powered, sets);
+            return true;
+        }
+        return false;
+    }
+
+    if path.ends_with("_button") {
+        if !prop_is_true(entry, state, "powered")
+            && let Some(next_state) = entry.with_text(state, "powered", "true")
+        {
+            queue_block_set(sets, dimension, pos, next_state);
+            propagate_adjacent_power(view, blocks, dimension, pos, true, sets);
+            let hold_s = if path.contains("stone") || path.contains("blackstone") {
+                STONE_BUTTON_HOLD_S
+            } else {
+                WOOD_BUTTON_HOLD_S
+            };
+            buttons.entries.retain(|e| !(e.dimension == dimension && e.pos == pos));
+            buttons.entries.push(PendingButtonRelease {
+                dimension,
+                pos,
+                remaining_s: hold_s,
+            });
+        }
+        return true;
+    }
+
+    if path == "repeater" {
+        let cur = prop_int(entry, state, "delay").unwrap_or(1);
+        let next = if cur >= 4 { 1 } else { cur + 1 };
+        let next_txt = next.to_string();
+        if let Some(next_state) = entry.with_text(state, "delay", &next_txt) {
+            queue_block_set(sets, dimension, pos, next_state);
+            return true;
+        }
+        return false;
+    }
+
+    if path == "comparator" {
+        let next_mode = match prop_text(entry, state, "mode").as_deref() {
+            Some("subtract") => "compare",
+            _ => "subtract",
+        };
+        if let Some(next_state) = entry.with_text(state, "mode", next_mode) {
+            queue_block_set(sets, dimension, pos, next_state);
+            return true;
+        }
+        return false;
+    }
+
+    if path == "daylight_detector" {
+        let next_inv = !prop_is_true(entry, state, "inverted");
+        let txt = if next_inv { "true" } else { "false" };
+        if let Some(next_state) = entry.with_text(state, "inverted", txt) {
+            queue_block_set(sets, dimension, pos, next_state);
+            return true;
+        }
+        return false;
+    }
+
+    if path == "note_block" {
+        let cur = prop_int(entry, state, "note").unwrap_or(0);
+        let next_txt = ((cur + 1) % 25).to_string();
+        if let Some(next_state) = entry.with_text(state, "note", &next_txt) {
+            queue_block_set(sets, dimension, pos, next_state);
+            return true;
+        }
+        return false;
+    }
+
+    if path.ends_with("copper_bulb") {
+        let next_lit = !prop_is_true(entry, state, "lit");
+        let txt = if next_lit { "true" } else { "false" };
+        if let Some(next_state) = entry.with_text(state, "lit", txt) {
+            queue_block_set(sets, dimension, pos, next_state);
+            return true;
+        }
+        return false;
+    }
+
+    false
+}
+
+type InteractPlayerQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Owner,
+        &'static PlayerGameMode,
+        &'static InDimension,
+        &'static Transform,
+        Option<&'static Pose>,
+        Option<&'static Slots>,
+        Option<&'static Selected>,
+    ),
+    With<Player>,
+>;
+
+#[allow(clippy::too_many_arguments)]
+fn handle_block_interactions(
+    mut requests: ResMut<Messages<UseItemOnRequest>>,
+    mut cursor: Local<MessageCursor<UseItemOnRequest>>,
+    players: InteractPlayerQuery,
+    world: WorldView,
+    blocks: Option<Res<Blocks>>,
+    mut sets: MessageWriter<BlockSetRequest>,
+    mut acks: MessageWriter<BlockActionAck>,
+    mut buttons: ResMut<PendingButtonReleases>,
+) {
+    let unread: Vec<UseItemOnRequest> = cursor.read(&requests).copied().collect();
+    if unread.is_empty() {
+        return;
+    }
+    let Some(blocks) = blocks.as_deref() else {
+        return;
+    };
+
+    let mut kept: Vec<UseItemOnRequest> = Vec::with_capacity(unread.len());
+    let mut consumed_any = false;
+
+    for req in unread {
+        if req.sequence.0 < 0 {
+            kept.push(req);
+            continue;
+        }
+        let Ok((owner, gm, in_dim, tf, pose, slots, selected)) = players.get(req.entity) else {
+            kept.push(req);
+            continue;
+        };
+        if gm.0 == GameMode::Spectator {
+            kept.push(req);
+            continue;
+        }
+
+        // Sneaking with an item in hand bypasses block activation so players can still place blocks on doors/levers.
+        let crouching = matches!(pose, Some(Pose::Crouching));
+        let hand_has_item = slots.is_some_and(|s| {
+            let slot_idx = match req.hand {
+                Hand::Main => selected.map_or(0, |sel| usize::from(sel.0)),
+                Hand::Off => OFF_HAND_SLOT,
+            };
+            s.get(slot_idx).is_some()
+        });
+        if crouching && hand_has_item {
+            kept.push(req);
+            continue;
+        }
+
+        let eye_h = if crouching { 1.27 } else { 1.62 };
+        let eye = bevy_math::DVec3::new(tf.translation.x, tf.translation.y + eye_h, tf.translation.z);
+        if !in_reach(eye, req.block_pos, INTERACT_REACH_M) {
+            kept.push(req);
+            continue;
+        }
+
+        let Some(view) = world.get(in_dim.0) else {
+            kept.push(req);
+            continue;
+        };
+
+        // Only act on Main hand; swallow secondary Off hand click on interactive blocks so it never double-toggles or places items.
+        let interacted = if req.hand == Hand::Main {
+            try_interact_block(
+                &view,
+                blocks,
+                in_dim.0,
+                req.block_pos,
+                tf.translation.x,
+                tf.translation.z,
+                &mut sets,
+                &mut buttons,
+            )
+        } else {
+            // Swallow secondary OffHand click on interactive blocks so it doesn't double-trigger or place offhand items.
+            view.block(req.block_pos)
+                .ok()
+                .and_then(|st| blocks.0.owner(st))
+                .is_some_and(|entry| is_interactive_block_name(entry.identifier.path()))
+        };
+
+        if interacted {
+            consumed_any = true;
+            acks.write(BlockActionAck {
+                session: owner.0,
+                sequence: req.sequence.0,
+            });
+        } else {
+            kept.push(req);
+        }
+    }
+
+    if consumed_any {
+        requests.clear();
+        requests.write_batch(kept);
+        let _ = cursor.read(&requests).count();
+    }
+}
+
+fn tick_pending_button_releases(
+    mut buttons: ResMut<PendingButtonReleases>,
+    world: WorldView,
+    blocks: Option<Res<Blocks>>,
+    mut sets: MessageWriter<BlockSetRequest>,
+) {
+    if buttons.entries.is_empty() {
+        return;
+    }
+    let Some(blocks) = blocks.as_deref() else {
+        return;
+    };
+    let mut i = 0;
+    while i < buttons.entries.len() {
+        buttons.entries[i].remaining_s -= FIXED_TICK_DT_S;
+        if buttons.entries[i].remaining_s <= 0.0 {
+            let entry_rel = buttons.entries.swap_remove(i);
+            if let Some(view) = world.get(entry_rel.dimension)
+                && let Ok(st) = view.block(entry_rel.pos)
+                && let Some(b_entry) = blocks.0.owner(st)
+                && b_entry.identifier.path().ends_with("_button")
+                && let Some(off_state) = b_entry.with_text(st, "powered", "false")
+            {
+                queue_block_set(&mut sets, entry_rel.dimension, entry_rel.pos, off_state);
+                propagate_adjacent_power(
+                    &view,
+                    blocks,
+                    entry_rel.dimension,
+                    entry_rel.pos,
+                    false,
+                    &mut sets,
+                );
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interactive_block_name_classifier_covers_doors_trapdoors_gates_and_mechanisms() {
+        for ok in [
+            "oak_door",
+            "spruce_door",
+            "copper_door",
+            "oak_trapdoor",
+            "spruce_trapdoor",
+            "exposed_copper_trapdoor",
+            "oak_fence_gate",
+            "dark_oak_fence_gate",
+            "lever",
+            "stone_button",
+            "oak_button",
+            "repeater",
+            "comparator",
+            "daylight_detector",
+            "note_block",
+            "copper_bulb",
+        ] {
+            assert!(
+                is_interactive_block_name(ok),
+                "{ok} must be recognized as interactive"
+            );
+        }
+        for blocked in ["iron_door", "iron_trapdoor", "stone", "oak_planks", "grass_block"] {
+            assert!(
+                !is_interactive_block_name(blocked),
+                "{blocked} must NOT be manually toggled by hand"
+            );
+        }
+    }
+}

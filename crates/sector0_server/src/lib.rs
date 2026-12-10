@@ -13,6 +13,7 @@ pub mod gear_plugin;
 pub mod grenade_plugin;
 pub mod indirect_fire;
 pub mod intel_plugin;
+pub mod interact_plugin;
 pub mod map_atlas;
 pub mod medical_items;
 pub mod medical_plugin;
@@ -38,6 +39,7 @@ use ew_jammer_plugin::Sector0EwJammerPlugin;
 use gear_plugin::Sector0GearPlugin;
 use grenade_plugin::Sector0GrenadePlugin;
 use intel_plugin::Sector0IntelPlugin;
+use interact_plugin::Sector0BlockInteractPlugin;
 use map_atlas::Sector0MapAtlasPlugin;
 use medical_plugin::Sector0MedicalPlugin;
 use net_bridge::Sector0NetBridgePlugin;
@@ -82,6 +84,6 @@ impl Plugin for Sector0ServerPlugin {
             Sector0ProvingGroundPlugin,
             Sector0CommandsPlugin,
         ));
-        app.add_plugins((Sector0GearPlugin, Sector0WeatherPlugin));
+        app.add_plugins((Sector0GearPlugin, Sector0WeatherPlugin, Sector0BlockInteractPlugin));
     }
 }

@@ -358,12 +358,15 @@ class CombatPolishRegressionTest {
 		var skel = com.sector0.client.render.ArticulatedPlayerRenderer.computeSkeletonMatrices(pose11, false);
 		org.joml.Vector3f rWrist = skel.rightWristPos();
 		org.joml.Vector3f rElbow = skel.rArmLM().transformPosition(0.0f, 0.0f, 0.0f, new org.joml.Vector3f());
+		org.joml.Vector3f lElbow = skel.lArmLM().transformPosition(0.0f, 0.0f, 0.0f, new org.joml.Vector3f());
 		org.joml.Vector3f lWrist = skel.leftWristPos();
 		org.joml.Vector3f lMidFore = skel.lArmLM().transformPosition(0.0f, -0.145f, 0.032f, new org.joml.Vector3f());
 		float dist = rWrist.distance(lMidFore);
 		float distTargetToLeftPalm = lMidFore.distance(lWrist);
 		org.joml.Vector3f aimDir = new org.joml.Vector3f(lMidFore).sub(rWrist).normalize();
 		org.joml.Vector3f toOwnElbow = new org.joml.Vector3f(rElbow).sub(rWrist).normalize();
+		assertTrue(Math.abs(lWrist.y - lElbow.y) < 0.08f,
+			"left forearm must stay horizontal across lower chest, NEVER stretched upward (lElbow=" + lElbow + ", lWrist=" + lWrist + ")");
 		assertTrue(rWrist.x > 0.04f, "right hand holding syringe must stay on right side (rWrist=" + rWrist + ")");
 		assertTrue(lMidFore.x < rWrist.x - 0.12f,
 			"left target forearm must lie clearly to the left of right hand (rWrist=" + rWrist + ", lMidFore=" + lMidFore + ")");
