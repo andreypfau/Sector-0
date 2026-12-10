@@ -17,7 +17,7 @@ description: Use when authoring, modifying, rigging, reviewing, or debugging any
 
 ---
 
-## 1. The 7 Non-Negotiable Sector-0 Animation Laws
+## 1. The 8 Non-Negotiable Sector-0 Animation Laws
 
 1. **Unified 1P = 3P Real Body (No Fake 2D/Detached Hands):** The player's hands in 1P are the SAME physical 2-segment arms seen in 3P. Never split a non-firearm item (grenades, food, syringes, radio, gear) onto a separate legacy 1P-only renderer that disagrees with 3P or breaks look-down body continuity. Firearms use weapon-locked 2-bone IK arms ONLY because rifle sights require millimeter optic alignment; every other item uses the unified 11-bone skeleton.
 2. **Zero 1-Frame Teleports (Mandatory Temporal Pose Crossfading):** Stateless `if/else` state flips (`Idle -> PinPull -> Cook -> Throw`, `Idle -> Parkour -> Idle`, `Idle -> Gear -> Idle`, `Ragdoll -> GetUp`, `Reload -> Idle`, `Draw/Holster`) are BANNED from snapping bones directly. Every entity's 11-bone `Pose11` output AND every 1P body/camera offset (`totalRearM`, `rollDropYM`, parkour camera pitch/roll, gear glance pitch, hold-to-IK hand blend) MUST pass through a **`dt`-independent exponential damper or `0.10–0.22 s` smoothstep crossfade** (`alpha = 1 - exp(-dt * rate)` — NEVER raw frame-rate-dependent `* 0.22f`!).
@@ -35,6 +35,14 @@ description: Use when authoring, modifying, rigging, reviewing, or debugging any
    - Use **centripetal / non-uniform Catmull-Rom** (or Hermite/Bezier) splines for organic motion — NEVER uniform Catmull-Rom across uneven keyframe intervals (ratio `> 4:1` causes wild magazine/arm overshoot).
    - Loop clips (`loop: true`) must wrap tangents cyclically across `t = 0` / `t = length` for `C1` seam continuity.
    - Use `linear` strictly for binary visibility toggles (`scale` `0 <-> 1`) and static holds; keep strict **single-mag invariant** (never both `slot_mag` and `slot_mag_extra` visible simultaneously).
+8. **Full-Fledged Seamless Skinned Skeleton (Zero Joint Separation, Vanilla Model Silhouette Preserved):**
+   - **NEVER change the visual Minecraft player model at rest** (exact `8×12×4` torso, `4×12×4`/`3×12×4` arms, `4×12×4` legs, `8×8×8` head, exact `64×64` skin, 2nd layers, and `64×32` armor UVs — no spheres, no non-Minecraft proportions).
+   - **ZERO joint cracks or limb-from-torso separations ("расслоения") in ANY animation** (run, crouch, prone crawl, vault, climb, ADS, reload, grenade throw, roll):
+     - **Continuous skinned elbows & knees:** Replace disconnected rigid boxes (`JOINT_OVERLAP_M = 0.036 m` is 3.5× too small for a `90°` bend!) with a single continuous 2-segment skinned limb mesh sharing a **bisector joint ring (`half-angle`)** so outer joints bend seamlessly with zero V-gap, zero protruding box corner, and zero z-fighting.
+     - **Continuous skinned waist / spine + sealed hip sockets:** Split the `8×12×4` torso mesh across `pelvisM` (lower hips) -> bisector waist ring -> `torsoM` (upper chest) with continuous vanilla UVs, AND seat thigh tops inside sealed pelvis hip sockets (`+1.6 px` socket tuck or medial-ring pelvis blend) so leaning/twisting/striding NEVER opens a triangular gap between legs and torso.
+     - **Sealed anatomical shoulder sockets + clavicle follow:** Drive subtle anatomical clavicle/scapula translation (`≤ 0.8 px`) as arms raise/reach/abduct AND seal the medial shoulder face into `torsoM` (continuous shoulder crease / tucked inner collar inset by `0.002 m`) so arms NEVER peel away from the chest at any angle — including in 1P (do NOT slice the 1P torso below shoulder level at `y = 9 px` leaving arms floating in air!).
+     - **Sealed neck collar:** Subtle `-0.8 px` head base socket tuck inset by `0.002 m` so `±65°` head pitch never reveals a gap under the chin/occiput.
+     - **No bone detachment in keyframes:** Child limbs must rotate at their joint sockets, never translate away (`analyze_animation` flags `joint_separation` if `> 1.5 u`).
 
 ---
 
@@ -84,6 +92,7 @@ Execute in order — never skip straight to "looks good in code":
 | "Paint M-LOK vents as dark pixels on a solid box" | Looks flat vs the user's 7 reference guns. Carve real negative space (ribbed frame or cutout vents) revealing the dark barrel inside. |
 | "Uniform Catmull-Rom is close enough" | On uneven reload timestamps (`>4:1`), uniform Catmull-Rom rings wildly and snaps mags across the viewport. |
 | "Skip Blockbench preview, I'll check in Minecraft later" | Iterating keyframes blind wastes 10x time and ships backwards bends & floating contacts. Preview in Blockbench first (< 1 s). |
+| "Just hide shoulder/hip/elbow gaps with tiny rigid box overlap (`0.57 px`)" | At `45°–90°` bends, rigid boxes split open `1.4–2.0 px` showing daylight cracks between arms/legs and chest. Use continuous skinned bisector rings + sealed sockets on the exact same `VertexConsumer` pipeline — 100% vanilla silhouette at rest, zero gaps in motion. |
 
 ### Red Flags — STOP Immediately
 - Any `*= 0.85f` or `+= (target - cur) * 0.22f` without `dt`
@@ -91,3 +100,4 @@ Execute in order — never skip straight to "looks good in code":
 - Any `setPos` placing player center closer than `0.34 m` to a solid wall face
 - Any client duration differing from server Rust duration or JSON `animation_length`
 - Any claim of "fixed" without inspecting rendered Blockbench frames AND dual-client `sector0-qa` screenshots via `read_file`
+- Any visible daylight gap or wedge separation at shoulders, hips/waist, elbows, knees, or neck during sprint, crouch, crawl, ADS, vault, climb, or grenade throw

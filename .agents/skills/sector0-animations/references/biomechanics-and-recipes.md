@@ -9,6 +9,38 @@ Coordinate frame (upright entity-local meters, `16 u = 1 m`): `+Y` up, `-Z` forw
 
 ---
 
+## 0. Full-Fledged Seamless Articulated Skeleton (Zero Joint Separation, Vanilla Model Preserved)
+
+`ArticulatedPlayerRenderer` already emits every skin, 2nd-layer overlay, and `64×32` armor vertex directly into `VertexConsumer` (no rigid vanilla `ModelPart` cuboids!). Keep the **exact pixel-for-pixel vanilla Minecraft player silhouette and UVs at rest**, while eliminating ALL 5 joint-separation root causes in motion (Mo' Bends / Epic Fight continuous skinning standard):
+
+1. **Continuous Skinned Elbows & Knees (`emitConnectedLimb` replacing rigid 2-box `emitSeg` + `JOINT_OVERLAP_M = 0.036 m`):**
+   - A `4 px` thick limb bent `90°` opens an outer V-wedge of `2 px * tan(45°) = 2.0 px (0.125 m)` — `0.036 m` (`0.57 px`) leaves a gaping crack on every sprint/crouch/ADS/crawl pose!
+   - Instead, emit each 2-segment limb (`rArmUM+rArmLM`, `lArmUM+lArmLM`, `rLegUM+rLegLM`, `lLegUM+lLegLM`) as ONE continuous 3-ring skinned tube (same `4×12×4` / `3×12×4` rest dimensions and continuous vanilla `64×64` / `64×32` UVs):
+     - **Ring 0 (top shoulder/hip):** transformed by `upperM`.
+     - **Ring 1 (elbow/knee joint ring at `y = -SEG_H_M`):** shared vertices on the **half-angle bisector matrix** between `upperM` and `lowerM` (with gentle `1 / cos(bend/2)` outer-side width preservation clamped at `≤ 1.18×` so the limb never thins like a pinched straw!).
+     - **Ring 2 (wrist/ankle bottom):** transformed by `lowerM` at `y = -SEG_H_M`.
+   - Apply the exact same `emitConnectedLimb` helper to base skin, 2nd-layer sleeves/pants, and chestplate/leggings armor so sleeves & armor bend continuously with zero cracks and zero z-fighting!
+2. **Continuous Skinned Waist / Spine (`pelvisM` ↔ `torsoM`):**
+   - Currently the torso (`y = 0..12 px`) is a single flat-bottom box on `torsoM` while legs pivot on `pelvisM` at `y = 0` — any torso forward lean (`+25°`), twist (`±18°`), or stride opens a wide triangular gap at the waist/lower back!
+   - Emit the `8×12×4` torso (and jacket/chestplate/leggings belt) as a **continuous 3-ring skinned mesh** (pixel-identical vanilla `8×12×4` box at rest!):
+     - **Ring 0 (`y = 0 px`, hip base):** 100% bound to `pelvisM` (permanently welded to the hip sockets!).
+     - **Ring 1 (`y = 4.5 px`, waist):** 50/50 spherical-linear (`slerp`) blend between `pelvisM` and `torsoM`.
+     - **Ring 2 (`y = 12 px`, upper chest/shoulders):** 100% bound to `torsoM`.
+   - Result: crouching, crawling, vaulting, twisting in combat stance, and rolling bend the waist organically with **zero gap between chest and hips/legs**!
+3. **Sealed Hip Sockets (`pelvisM` ↔ `rLegUM` / `lLegUM`):**
+   - Extend the upper-thigh top socket `+1.6 px` (`+0.10 m`) upward into the lower pelvis (medially/dorsally tucked with `0.002 m` anti-z-fight inset so it is 100% invisible at rest, AND completely seals the hip wedge even at `89°` prone frog-crawl, `90°` deep crouch, or `1B` vault scissors!).
+   - Keep `pelvis` hip sockets seated slightly inward on deep hip flexion (`posY: +0.015 m` socket seat) so thighs never drop below the pelvis floor.
+4. **Sealed Anatomical Shoulder Sockets + Clavicle/Scapula Follow (`torsoM` ↔ `rArmUM` / `lArmUM`):**
+   - Currently `rArmUM` / `lArmUM` sit flush at `x = ±(4 + armW/2) px` with zero medial overlap, so abducting (`rotZ`) or raising (`rotX`) immediately opens daylight through the armpit/shoulder!
+   - Fix BOTH kinematics and geometry (invisible at rest, seamless in motion):
+     - **Anatomical clavicle follow in `ArticulatedPlayerPose`:** When an arm raises forward/overhead (`-rotX > 25°`), reaches across chest, or abducts (`|rotZ| > 10°`), shift the shoulder origin smoothly inward (`-0.3..0.8 px`), forward (`+0.2..0.6 px`), and slightly up (`+0.2..0.5 px` overhead) — real human shoulder-girdle motion!
+     - **Sealed medial shoulder socket:** Extend the upper-arm medial face (`±1.3 px` tucked inside `torsoM` ribcage, inset `0.002 m` on front/back/top to prevent z-fighting — OR weld the top-medial shoulder vertices onto `torsoM`'s lateral chest wall) so **ZERO daylight can ever appear between arms and chest** at any angle `0°..165°`!
+     - **1P upper-chest shoulder support:** Do NOT chop the entire 1P torso flat at `y = 9 px` while shoulders sit at `y = 10 px` (`ArticulatedPlayerRenderer.java:1510`)! Keep the lateral shoulder-wall support (and rear torso) up to `11.5 px` behind the camera near-plane so arms never look disconnected from the chest when glancing down/sideways in 1P.
+5. **Sealed Neck Socket (`torsoM` ↔ `headM`):**
+   - Extend the head bottom collar `-0.8 px` (`-0.05 m`, inset `0.002 m`) inside the top of `torsoM` so `±65°` head pitch/roll never exposes a floating gap under the chin or occiput.
+
+---
+
 ## 1. Per-Entity Temporal Pose Crossfader (Eliminates ALL State-Flip Teleports)
 
 Place ONE shared `dt`-independent pose damper on the final `Pose11` inside `ArticulatedPlayerRenderer` (keyed by `entityId`, separately for 1P local and 3P world):
