@@ -3056,6 +3056,9 @@ public final class EquipmentWorldRenderer {
 			} else if (localProv.isActive()) {
 				medAnim = MedicalClientState.ANIM_SELF_EAT_DRINK;
 				medAnimItem = localProv.itemId();
+			} else if (medAnim == MedicalClientState.ANIM_SELF_INJECT) {
+				// Never play self-inject locally while merely dialing the syringe dose menu; only commit triggers localUse.
+				medAnim = MedicalClientState.ANIM_NONE;
 			}
 		}
 
@@ -3797,10 +3800,10 @@ public final class EquipmentWorldRenderer {
 				.rotateZ((float) Math.toRadians(sideSign * -10.0f));
 			Vector3f posLocal = new Vector3f(sock);
 			if (injectAimBlend > 1e-3f && Math.abs(foreM.determinant()) > 1e-6f) {
-				// Aim syringe needle (-Z) cleanly FROM the holding palm TO the opposite arm's mid-forearm skin,
-				// advancing along aimDir during plunge so the needle embeds visibly in the OTHER forearm (never into own hand!).
+				// Aim syringe needle (-Z) cleanly FROM the holding palm DOWN onto the opposite arm's mid-upper forearm
+				// (-0.145 m from elbow, well clear of the opposite wrist/palm at -0.33 m).
 				Matrix4f otherForeM = arm == HumanoidArm.RIGHT ? skel.lArmLM() : skel.rArmLM();
-				Vector3f targetEnt = otherForeM.transformPosition(0.0f, -0.19f, -0.025f, new Vector3f());
+				Vector3f targetEnt = otherForeM.transformPosition(0.0f, -0.145f, 0.032f, new Vector3f());
 				Vector3f targetLocal = new Matrix4f(foreM).invert().transformPosition(targetEnt, new Vector3f());
 				Vector3f palmOrigin = new Vector3f(sock).add(-sideSign * 0.015f, -0.012f, -0.018f);
 				Vector3f aimDir = targetLocal.sub(palmOrigin, new Vector3f());
@@ -3810,8 +3813,8 @@ public final class EquipmentWorldRenderer {
 					Quaternionf aimRot = new Quaternionf().rotationTo(new Vector3f(0.0f, 0.0f, -1.0f), aimDir);
 					if (aimRot.isFinite()) {
 						idleRot.slerp(aimRot, injectAimBlend);
-						float needleHalfLenM = Math.max(0.055f, b.halfSpanZ() * scale * 0.85f);
-						float desiredAdvance = Math.clamp(dist - needleHalfLenM, 0.0f, 0.14f);
+						float needleHalfLenM = Math.max(0.055f, b.halfSpanZ() * scale * 0.92f);
+						float desiredAdvance = Math.clamp(dist - needleHalfLenM + 0.014f, 0.0f, 0.22f);
 						posLocal.lerp(palmOrigin, injectAimBlend);
 						posLocal.fma(desiredAdvance * injectPlunge, aimDir);
 					}

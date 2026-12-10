@@ -3109,6 +3109,7 @@ public final class RagdollNpcManager {
 		boolean aiming,
 		boolean firing,
 		boolean reloading,
+		boolean limping,
 		float reloadProgress01,
 		float recoilKick01,
 		float flinchEnvelope01,
@@ -3142,11 +3143,12 @@ public final class RagdollNpcManager {
 			boolean fire = (aiFlags & com.sector0.client.protocol.Sector0Messages.NPC_AI_FLAG_FIRING) != 0;
 			boolean sprint = (aiFlags & com.sector0.client.protocol.Sector0Messages.NPC_AI_FLAG_SPRINTING) != 0;
 			boolean reload = (aiFlags & com.sector0.client.protocol.Sector0Messages.NPC_AI_FLAG_RELOADING) != 0;
+			boolean limp = (aiFlags & com.sector0.client.protocol.Sector0Messages.NPC_AI_FLAG_LIMPING) != 0;
 			float relProg = reload ? Math.clamp(npc.reloadElapsedS / 2.35f, 0.0f, 1.0f) : 0.0f;
 			out.add(new LivingArticulatedNpc(
 				npc.npcId, nx, ny, nz, yaw,
 				npc.walkPosAccum, Math.clamp(npc.smoothMove01, 0.0f, 1.25f),
-				crouch, sprint, aim, fire, reload, relProg,
+				crouch, sprint, aim, fire, reload, limp, relProg,
 				npc.smoothRecoil01, npc.flinchEnvelope01(),
 				entry.helmetVisualId(), entry.vestVisualId(), entry.weaponVisualId()
 			));

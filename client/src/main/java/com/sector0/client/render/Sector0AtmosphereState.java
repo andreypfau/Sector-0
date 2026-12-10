@@ -12,8 +12,8 @@ public final class Sector0AtmosphereState {
 
 	private static final float WETNESS_BUILD_RATE = 1.0f / 8.0f;
 	private static final float WETNESS_DRY_RATE = 1.0f / 25.0f;
-	private static final float BIOME_SMOOTH_RATE = 2.4f;
-	private static final float SKY_EXPOSURE_SMOOTH_RATE = 5.5f;
+	private static final float BIOME_SMOOTH_RATE = 1.6f;
+	private static final float SKY_EXPOSURE_SMOOTH_RATE = 1.35f;
 	private static final float COMBAT_HAZE_DRY_DECAY = 1.0f / 14.0f;
 	private static final float COMBAT_HAZE_WET_DECAY = 1.0f / 7.0f;
 	private static final float BLAST_VEIL_DECAY = 1.0f / 4.5f;
@@ -298,10 +298,19 @@ public final class Sector0AtmosphereState {
 			}
 		}
 
-		// Real sky & horizon colors with sunrise/sunset glow blended in cleanly
-		skyR = sanitizeFinite(rawSkyR, 0.52f, 0.0f, 1.0f);
-		skyG = sanitizeFinite(rawSkyG, 0.68f, 0.0f, 1.0f);
-		skyB = sanitizeFinite(rawSkyB, 0.92f, 0.0f, 1.0f);
+		// Real sky & horizon colors smoothly adapted so crossing indoor/outdoor thresholds never snaps grading.
+		float targetSkyR = sanitizeFinite(rawSkyR, 0.52f, 0.0f, 1.0f);
+		float targetSkyG = sanitizeFinite(rawSkyG, 0.68f, 0.0f, 1.0f);
+		float targetSkyB = sanitizeFinite(rawSkyB, 0.92f, 0.0f, 1.0f);
+		if (!groundInitialized) {
+			skyR = targetSkyR;
+			skyG = targetSkyG;
+			skyB = targetSkyB;
+		} else {
+			skyR = Math.clamp(lerp(skyR, targetSkyR, smoothExp), 0.0f, 1.0f);
+			skyG = Math.clamp(lerp(skyG, targetSkyG, smoothExp), 0.0f, 1.0f);
+			skyB = Math.clamp(lerp(skyB, targetSkyB, smoothExp), 0.0f, 1.0f);
+		}
 		float srR = sanitizeFinite(rawSunriseR, 0.95f, 0.0f, 1.0f);
 		float srG = sanitizeFinite(rawSunriseG, 0.52f, 0.0f, 1.0f);
 		float srB = sanitizeFinite(rawSunriseB, 0.26f, 0.0f, 1.0f);

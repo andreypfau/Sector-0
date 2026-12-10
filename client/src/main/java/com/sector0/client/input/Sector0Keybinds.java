@@ -3355,9 +3355,10 @@ public final class Sector0Keybinds {
 		Vec3 right = probeLook.cross(upWorld);
 		right = right.lengthSqr() > 1e-6 ? right.normalize() : new Vec3(1.0, 0.0, 0.0);
 		Vec3 up = right.cross(probeLook).normalize();
-		Vec3 shoulder = eyePos.add(right.scale(0.14)).add(up.scale(prone ? -0.02 : -0.08));
+		Vec3 shoulder = eyePos.add(right.scale(prone ? 0.08 : 0.14)).add(up.scale(prone ? 0.0 : -0.08));
 		if (prone) {
-			shoulder = new Vec3(shoulder.x, Math.max(shoulder.y, player.getY() + 0.38), shoulder.z);
+			// Anchor prone obstruction rays cleanly at eye level so lying on stairs/half-slabs never snags the lower step!
+			shoulder = new Vec3(shoulder.x, Math.max(shoulder.y, Math.max(eyePos.y, player.getY() + 0.42)), shoulder.z);
 		}
 		double rayLen = effBarrelLenM + 0.05;
 		float spread = prone ? (WeaponProceduralPhysics.OBSTRUCTION_RAY_SPREAD_M * 0.45f) : WeaponProceduralPhysics.OBSTRUCTION_RAY_SPREAD_M;

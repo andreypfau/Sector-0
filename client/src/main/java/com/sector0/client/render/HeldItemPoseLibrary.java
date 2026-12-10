@@ -556,10 +556,11 @@ public final class HeldItemPoseLibrary {
 				false
 			);
 			case MedicalClientState.ANIM_SELF_INJECT -> {
-				// 4-phase unified 1P=3P syringe choreography: left forearm stays clearly presented across lower-left
-				// while the right hand stays clearly to the right/above (~0.19 m separation — NEVER crossing past
-				// centerline!) so the syringe needle spans visibly FROM the right hand INTO the opposite left forearm!
-				// [0..0.24] left hand pops safety cap -> [0.24..0.38] left forearm presents & right hand jabs down-left
+				// 4-phase unified 1P=3P syringe choreography: left forearm extends HORIZONTALLY across lower-center
+				// (rotY=+54 deg, rotX=-46 deg, flex=56 deg so left wrist/palm stays tucked off to the right, well away
+				// from the injection zone) while the right hand stays elevated above-right and drives the needle steeply
+				// DOWN-LEFT into the opposite mid-upper forearm (never into the palm!).
+				// [0..0.24] left hand pops safety cap -> [0.24..0.38] left forearm presents horizontally & right hand jabs
 				// -> [0.38..0.82] steady plunger press & drain -> [0.82..1.0] crisp withdrawal & lower
 				float p = ctx.medicalPhaseTag() != MED_PHASE_NONE
 					? Math.clamp(safe(ctx.medicalPhaseProgress01()), 0.0f, 1.0f)
@@ -570,10 +571,10 @@ public final class HeldItemPoseLibrary {
 					yield new ThirdPersonHeldOverlay(
 						false, prone ? 0.0f : 3.0f, 0.0f, 0.0f,
 						prone ? 8.0f : 12.0f, 0.0f, 0.0f,
-						BonePose.rot(prone ? -108.0f : lerp(-52.0f, -58.0f, u), lerp(-22.0f, -18.0f, u), lerp(4.0f, 8.0f, u)),
-						BonePose.flex(lerp(72.0f, 70.0f, u)),
-						BonePose.rot(prone ? -114.0f : lerp(-48.0f, -54.0f, u), lerp(30.0f, 16.0f, pop), lerp(-4.0f, -14.0f, pop)),
-						BonePose.flex(lerp(80.0f, 66.0f, pop)),
+						BonePose.rot(prone ? -108.0f : lerp(-44.0f, -48.0f, u), lerp(-18.0f, -24.0f, u), lerp(8.0f, 16.0f, u)),
+						BonePose.flex(lerp(82.0f, 88.0f, u)),
+						BonePose.rot(prone ? -114.0f : lerp(-48.0f, -54.0f, u), lerp(34.0f, 44.0f, pop), lerp(-8.0f, -12.0f, pop)),
+						BonePose.flex(lerp(72.0f, 64.0f, pop)),
 						false
 					);
 				}
@@ -583,10 +584,10 @@ public final class HeldItemPoseLibrary {
 					yield new ThirdPersonHeldOverlay(
 						false, prone ? 0.0f : (3.0f + 2.5f * u), 0.0f, 0.0f,
 						prone ? 10.0f : (12.0f + 6.0f * u), 0.0f, 0.0f,
-						BonePose.rot(prone ? (-108.0f + cock * 0.5f) : (lerp(-58.0f, -54.0f, u) - cock), lerp(-18.0f, -26.0f, u), lerp(8.0f, 12.0f, u)),
-						BonePose.flex(lerp(70.0f, 78.0f, u) - cock * 0.5f),
-						BonePose.rot(prone ? -116.0f : lerp(-54.0f, -58.0f, u), lerp(16.0f, 34.0f, u), lerp(-14.0f, -10.0f, u)),
-						BonePose.flex(lerp(66.0f, 88.0f, u)),
+						BonePose.rot(prone ? (-108.0f + cock * 0.5f) : (lerp(-48.0f, -44.0f, u) - cock), lerp(-24.0f, -28.0f, u), lerp(16.0f, 20.0f, u)),
+						BonePose.flex(lerp(88.0f, 92.0f, u) - cock * 0.4f),
+						BonePose.rot(prone ? -116.0f : lerp(-54.0f, -58.0f, u), lerp(44.0f, 48.0f, u), -12.0f),
+						BonePose.flex(lerp(64.0f, 62.0f, u)),
 						false
 					);
 				}
@@ -596,10 +597,10 @@ public final class HeldItemPoseLibrary {
 					yield new ThirdPersonHeldOverlay(
 						false, prone ? 0.0f : 5.5f, 0.0f, 0.0f,
 						prone ? 10.0f : 18.0f, 0.0f, 0.0f,
-						BonePose.rot(prone ? -106.0f : (-54.0f - 2.0f * drain + microTrem), -26.0f - 2.0f * drain, 12.0f),
-						BonePose.flex(78.0f + 4.0f * drain),
-						BonePose.rot(prone ? -116.0f : -58.0f, 34.0f, -10.0f),
-						BonePose.flex(88.0f),
+						BonePose.rot(prone ? -106.0f : (-44.0f - 1.5f * drain + microTrem), -28.0f - 1.5f * drain, 20.0f),
+						BonePose.flex(92.0f + 3.0f * drain),
+						BonePose.rot(prone ? -116.0f : -58.0f, 48.0f, -12.0f),
+						BonePose.flex(62.0f),
 						false
 					);
 				}
@@ -607,10 +608,10 @@ public final class HeldItemPoseLibrary {
 				yield new ThirdPersonHeldOverlay(
 					false, prone ? 0.0f : lerp(5.5f, 1.0f, ext), 0.0f, 0.0f,
 					prone ? 8.0f : lerp(18.0f, 6.0f, ext), 0.0f, 0.0f,
-					BonePose.rot(prone ? -108.0f : lerp(-56.0f, -52.0f, ext), lerp(-28.0f, -22.0f, ext), lerp(12.0f, 4.0f, ext)),
-					BonePose.flex(lerp(82.0f, 70.0f, ext)),
-					BonePose.rot(prone ? -114.0f : lerp(-58.0f, -28.0f, ext), lerp(34.0f, 18.0f, ext), lerp(-10.0f, -4.0f, ext)),
-					BonePose.flex(lerp(88.0f, 58.0f, ext)),
+					BonePose.rot(prone ? -108.0f : lerp(-45.5f, -44.0f, ext), lerp(-29.5f, -18.0f, ext), lerp(20.0f, 8.0f, ext)),
+					BonePose.flex(lerp(95.0f, 76.0f, ext)),
+					BonePose.rot(prone ? -114.0f : lerp(-58.0f, -28.0f, ext), lerp(48.0f, 18.0f, ext), lerp(-12.0f, -4.0f, ext)),
+					BonePose.flex(lerp(62.0f, 58.0f, ext)),
 					false
 				);
 			}

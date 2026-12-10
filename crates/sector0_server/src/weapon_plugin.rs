@@ -590,6 +590,83 @@ pub trait SmallArmsVoxelQuery {
             !matches!(mat, VoxelMaterialClass::Water | VoxelMaterialClass::Foliage)
         })
     }
+
+    /// Intersects ray `(origin, unit dir)` over `[t_enter, t_exit]` against the exact sub-voxel
+    /// collision shape of `pos` (slabs, stairs, fences, etc.). Default treats non-empty voxels
+    /// as full `[0,1]^3` cubes so existing mock queries remain exact.
+    fn intersect_voxel_shape(
+        &self,
+        _pos: [i32; 3],
+        _origin: DVec3,
+        _dir: DVec3,
+        t_enter: f64,
+        _t_exit: f64,
+        entry_normal: Vec3,
+    ) -> Option<(f64, Vec3)> {
+        Some((t_enter.max(0.0), entry_normal))
+    }
+
+    /// Returns `true` if world point `p` lies strictly inside a solid collision AABB (not in the
+    /// open upper/side half of a half-slab or stair block).
+    fn is_point_in_solid_collider(&self, p: DVec3) -> bool {
+        let voxel = [
+            p.x.floor() as i32,
+            p.y.floor() as i32,
+            p.z.floor() as i32,
+        ];
+        self.is_solid_collider(voxel)
+    }
+}
+
+/// Ray vs axis-aligned box intersection over `[t_min, t_max]`; returns `(hit_t, hit_normal)`.
+fn ray_intersect_aabb(
+    origin: DVec3,
+    dir: DVec3,
+    min_b: DVec3,
+    max_b: DVec3,
+    t_min: f64,
+    t_max: f64,
+    fallback_normal: Vec3,
+) -> Option<(f64, Vec3)> {
+    let mut t0 = t_min;
+    let mut t1 = t_max;
+    let mut hit_normal = fallback_normal;
+    let eps = 1e-12;
+    for axis in 0..3 {
+        let d = dir[axis];
+        let o = origin[axis];
+        if d.abs() < eps {
+            if o < min_b[axis] || o > max_b[axis] {
+                return None;
+            }
+            continue;
+        }
+        let inv = 1.0 / d;
+        let mut ta = (min_b[axis] - o) * inv;
+        let mut tb = (max_b[axis] - o) * inv;
+        let mut n = Vec3::ZERO;
+        if ta <= tb {
+            n[axis] = -1.0;
+        } else {
+            std::mem::swap(&mut ta, &mut tb);
+            n[axis] = 1.0;
+        }
+        if ta > t0 {
+            t0 = ta;
+            hit_normal = n;
+        }
+        if tb < t1 {
+            t1 = tb;
+        }
+        if t0 > t1 {
+            return None;
+        }
+    }
+    if t0 <= t1 && t1 >= 0.0 {
+        Some((t0.max(0.0), hit_normal))
+    } else {
+        None
+    }
 }
 
 pub struct McrsSmallArmsVoxelQuery<'a> {
@@ -638,6 +715,85 @@ impl SmallArmsVoxelQuery for McrsSmallArmsVoxelQuery<'_> {
         }
         let state = self.blocks.0.state(state_id);
         !self.blocks.0.shape(state.collision_shape).is_empty()
+    }
+
+    fn intersect_voxel_shape(
+        &self,
+        pos: [i32; 3],
+        origin: DVec3,
+        dir: DVec3,
+        t_enter: f64,
+        t_exit: f64,
+        entry_normal: Vec3,
+    ) -> Option<(f64, Vec3)> {
+        if self
+            .tick_broken
+            .is_some_and(|set| !set.is_empty() && set.contains(&pos))
+        {
+            return None;
+        }
+        let Ok(state_id) = self.view.block(BlockPos::new(pos[0], pos[1], pos[2])) else {
+            return Some((t_enter.max(0.0), entry_normal));
+        };
+        if state_id == BlockStateId::AIR {
+            return None;
+        }
+        let state = self.blocks.0.state(state_id);
+        let boxes = self.blocks.0.shape(state.collision_shape);
+        if boxes.is_empty() {
+            // Non-colliding ballistic voxels (water, foliage) still occupy the full cell.
+            return Some((t_enter.max(0.0), entry_normal));
+        }
+        let base = DVec3::new(f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]));
+        let mut best: Option<(f64, Vec3)> = None;
+        for aabb in boxes {
+            let min_b = base + DVec3::new(f64::from(aabb.min.x), f64::from(aabb.min.y), f64::from(aabb.min.z));
+            let max_b = base + DVec3::new(f64::from(aabb.max.x), f64::from(aabb.max.y), f64::from(aabb.max.z));
+            if let Some((ht, hn)) =
+                ray_intersect_aabb(origin, dir, min_b, max_b, t_enter, t_exit, entry_normal)
+                && best.is_none_or(|(prev_t, _)| ht < prev_t)
+            {
+                best = Some((ht, hn));
+            }
+        }
+        best
+    }
+
+    fn is_point_in_solid_collider(&self, p: DVec3) -> bool {
+        let pos = [
+            p.x.floor() as i32,
+            p.y.floor() as i32,
+            p.z.floor() as i32,
+        ];
+        if self
+            .tick_broken
+            .is_some_and(|set| !set.is_empty() && set.contains(&pos))
+        {
+            return false;
+        }
+        let Ok(state_id) = self.view.block(BlockPos::new(pos[0], pos[1], pos[2])) else {
+            return false;
+        };
+        if state_id == BlockStateId::AIR {
+            return false;
+        }
+        let state = self.blocks.0.state(state_id);
+        let boxes = self.blocks.0.shape(state.collision_shape);
+        if boxes.is_empty() {
+            return false;
+        }
+        let lx = (p.x - f64::from(pos[0])) as f32;
+        let ly = (p.y - f64::from(pos[1])) as f32;
+        let lz = (p.z - f64::from(pos[2])) as f32;
+        let pad = 1e-4_f32;
+        boxes.iter().any(|b| {
+            lx > b.min.x + pad
+                && lx < b.max.x - pad
+                && ly > b.min.y + pad
+                && ly < b.max.y - pad
+                && lz > b.min.z + pad
+                && lz < b.max.z - pad
+        })
     }
 }
 
@@ -688,17 +844,6 @@ pub fn raycast_small_arms_voxels(
         }
     };
 
-    if let Some((material, thickness_scale)) = sample_at(vx, vy, vz) {
-        return Some(SmallArmsVoxelHit {
-            dist: 0.0,
-            pos: origin,
-            voxel: [vx, vy, vz],
-            normal: (-d).as_vec3().normalize_or_zero(),
-            material,
-            thickness_scale,
-        });
-    }
-
     let axis_setup = |o: f64, comp: f64, v: i32| -> (i32, f64, f64) {
         if comp.abs() < 1e-12 {
             (0, f64::INFINITY, f64::INFINITY)
@@ -714,6 +859,30 @@ pub fn raycast_small_arms_voxels(
     let (sx, mut t_max_x, t_dx) = axis_setup(origin.x, d.x, vx);
     let (sy, mut t_max_y, t_dy) = axis_setup(origin.y, d.y, vy);
     let (sz, mut t_max_z, t_dz) = axis_setup(origin.z, d.z, vz);
+
+    // Test the starting voxel against its exact sub-voxel shape (allows shooting from the open
+    // upper half of a bottom slab or stair without immediately hitting dist=0!).
+    let start_exit = t_max_x.min(t_max_y).min(t_max_z).min(max_dist);
+    if let Some((material, thickness_scale)) = sample_at(vx, vy, vz)
+        && let Some((hit_dist, hit_normal)) = query.intersect_voxel_shape(
+            [vx, vy, vz],
+            origin,
+            d,
+            0.0,
+            start_exit,
+            (-d).as_vec3().normalize_or_zero(),
+        )
+        && hit_dist <= max_dist
+    {
+        return Some(SmallArmsVoxelHit {
+            dist: hit_dist,
+            pos: origin + d * hit_dist,
+            voxel: [vx, vy, vz],
+            normal: hit_normal,
+            material,
+            thickness_scale,
+        });
+    }
 
     let max_iters = ((max_dist * 3.0) as usize).saturating_add(64).min(8_192);
     for _ in 0..max_iters {
@@ -736,13 +905,23 @@ pub fn raycast_small_arms_voxels(
         if t > max_dist {
             break;
         }
-        if let Some((material, thickness_scale)) = sample_at(vx, vy, vz) {
-            let hit_dist = t.max(0.0);
+        let t_exit = t_max_x.min(t_max_y).min(t_max_z).min(max_dist);
+        if let Some((material, thickness_scale)) = sample_at(vx, vy, vz)
+            && let Some((hit_dist, hit_normal)) = query.intersect_voxel_shape(
+                [vx, vy, vz],
+                origin,
+                d,
+                t.max(0.0),
+                t_exit,
+                Vec3::new(nx, ny, nz),
+            )
+            && hit_dist <= max_dist
+        {
             return Some(SmallArmsVoxelHit {
                 dist: hit_dist,
                 pos: origin + d * hit_dist,
                 voxel: [vx, vy, vz],
-                normal: Vec3::new(nx, ny, nz),
+                normal: hit_normal,
                 material,
                 thickness_scale,
             });
@@ -804,12 +983,7 @@ pub fn validate_muzzle_not_wall_clipped(
     let Some(q) = query else {
         return true;
     };
-    let muzzle_voxel = [
-        muzzle_world.x.floor() as i32,
-        muzzle_world.y.floor() as i32,
-        muzzle_world.z.floor() as i32,
-    ];
-    if q.is_solid_collider(muzzle_voxel) {
+    if q.is_point_in_solid_collider(muzzle_world) {
         return !is_muzzle_shot_blocked(Some(0.99));
     }
     if dist <= 1e-5 {
@@ -852,18 +1026,8 @@ pub fn resolve_safe_muzzle_origin(
         let safe_dist = (hit.dist - 0.04).max(0.05);
         return Some(eye_pos + dir * safe_dist);
     }
-    let muzzle_voxel = [
-        muzzle_world.x.floor() as i32,
-        muzzle_world.y.floor() as i32,
-        muzzle_world.z.floor() as i32,
-    ];
-    if q.is_solid_collider(muzzle_voxel) {
-        let eye_voxel = [
-            eye_pos.x.floor() as i32,
-            eye_pos.y.floor() as i32,
-            eye_pos.z.floor() as i32,
-        ];
-        if q.is_solid_collider(eye_voxel) {
+    if q.is_point_in_solid_collider(muzzle_world) {
+        if q.is_point_in_solid_collider(eye_pos) {
             return None;
         }
         return Some(eye_pos + dir * 0.05);
@@ -7771,5 +7935,63 @@ mod tests {
         st.controller.step(FIXED_TICK_DT_S, crawl_speed);
         assert!(!st.controller.crawling);
         assert!(st.controller.can_fire());
+    }
+
+    #[test]
+    fn bullets_and_prone_muzzle_pass_over_bottom_half_slab() {
+        struct BottomSlabQuery;
+        impl SmallArmsVoxelQuery for BottomSlabQuery {
+            fn sample_ballistic(&self, pos: [i32; 3]) -> Option<(VoxelMaterialClass, f32)> {
+                if pos == [0, 0, 0] || pos == [0, 0, 2] {
+                    Some((VoxelMaterialClass::StoneConcrete, 0.5))
+                } else {
+                    None
+                }
+            }
+            fn intersect_voxel_shape(
+                &self,
+                pos: [i32; 3],
+                origin: DVec3,
+                dir: DVec3,
+                t_enter: f64,
+                t_exit: f64,
+                entry_normal: Vec3,
+            ) -> Option<(f64, Vec3)> {
+                let base = DVec3::new(f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]));
+                ray_intersect_aabb(
+                    origin,
+                    dir,
+                    base,
+                    base + DVec3::new(1.0, 0.5, 1.0),
+                    t_enter,
+                    t_exit,
+                    entry_normal,
+                )
+            }
+            fn is_point_in_solid_collider(&self, p: DVec3) -> bool {
+                let pos = [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32];
+                if pos != [0, 0, 0] && pos != [0, 0, 2] {
+                    return false;
+                }
+                (p.y - f64::from(pos[1])) < 0.5
+            }
+        }
+        let q = BottomSlabQuery;
+        // Shot at y=0.75 passes right through the open upper half of the bottom slab at [0, 0, 2].
+        assert!(
+            raycast_small_arms_voxels(&q, DVec3::new(0.5, 0.75, 0.5), DVec3::Z, 5.0, false, None)
+                .is_none(),
+            "bullet must fly over open upper half of bottom slab"
+        );
+        // Shot at y=0.25 hits the solid lower half of [0, 0, 2].
+        let low_hit =
+            raycast_small_arms_voxels(&q, DVec3::new(0.5, 0.25, 1.2), DVec3::Z, 5.0, false, None)
+                .expect("bullet at y=0.25 must hit solid bottom slab");
+        assert_eq!(low_hit.voxel, [0, 0, 2]);
+        // Prone shooter lying on bottom slab [0, 0, 0] with eye=0.92, muzzle=0.84 must be allowed to shoot!
+        let eye = DVec3::new(0.5, 0.92, 0.3);
+        let muzzle = DVec3::new(0.5, 0.84, 0.85);
+        assert!(validate_muzzle_not_wall_clipped(Some(&q), eye, muzzle));
+        assert!(resolve_safe_muzzle_origin(Some(&q), eye, muzzle).is_some());
     }
 }

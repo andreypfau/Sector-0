@@ -25,8 +25,9 @@ use sector0_medical::{
 };
 use sector0_protocol::limits::MAX_RAGDOLL_NPCS;
 use sector0_protocol::messages::{
-    NPC_AI_FLAG_AIMING, NPC_AI_FLAG_CROUCHING, NPC_AI_FLAG_FIRING, NPC_AI_FLAG_RELOADING,
-    NPC_AI_FLAG_SPRINTING, NPC_HELMET_VISUAL_6B47, NPC_HELMET_VISUAL_FAST, NPC_HELMET_VISUAL_NONE,
+    NPC_AI_FLAG_AIMING, NPC_AI_FLAG_CROUCHING, NPC_AI_FLAG_FIRING, NPC_AI_FLAG_LIMPING,
+    NPC_AI_FLAG_RELOADING, NPC_AI_FLAG_SPRINTING, NPC_HELMET_VISUAL_6B47, NPC_HELMET_VISUAL_FAST,
+    NPC_HELMET_VISUAL_NONE,
     NPC_VEST_VISUAL_6B45, NPC_VEST_VISUAL_JPC, NPC_VEST_VISUAL_NONE, NPC_WEAPON_VISUAL_AK12,
     NPC_WEAPON_VISUAL_AWM, NPC_WEAPON_VISUAL_DEAGLE, NPC_WEAPON_VISUAL_GLOCK17,
     NPC_WEAPON_VISUAL_M4A1, NPC_WEAPON_VISUAL_NONE, NPC_WEAPON_VISUAL_SVDS, NpcPosture,
@@ -254,13 +255,13 @@ impl NpcWeaponPreset {
 
     pub fn base_spread_rad(self) -> f32 {
         match self {
-            Self::None => 0.05,
-            Self::Ak12 => 0.032,
-            Self::M4a1 => 0.028,
-            Self::Awm => 0.011,
-            Self::Svds => 0.017,
-            Self::Glock17 => 0.044,
-            Self::Deagle => 0.036,
+            Self::None => 0.08,
+            Self::Ak12 => 0.068,
+            Self::M4a1 => 0.060,
+            Self::Awm => 0.028,
+            Self::Svds => 0.038,
+            Self::Glock17 => 0.088,
+            Self::Deagle => 0.074,
         }
     }
 
@@ -2214,15 +2215,35 @@ fn fire_npc_bullet(
     let base_dir = raw_aim.normalize();
 
     let role_spread_mult = match npc.ai.role {
-        NpcAiRole::Marksman => 0.55,
-        NpcAiRole::Suppressor => 1.30,
-        NpcAiRole::Flanker => 1.05,
-        NpcAiRole::Assault => 0.95,
+        NpcAiRole::Marksman => 0.68,
+        NpcAiRole::Suppressor => 1.38,
+        NpcAiRole::Flanker => 1.15,
+        NpcAiRole::Assault => 1.05,
     };
-    let crouch_mult = if crouching { 0.72 } else { 1.0 };
+    let crouch_mult = if crouching { 0.80 } else { 1.0 };
     let fatigue_mult = if npc.stamina.arm_exhausted { 1.38 } else { 1.0 };
+    let move_mult = if npc.vel.x.hypot(npc.vel.z) > 0.35 {
+        1.35
+    } else {
+        1.0
+    };
+    let hurt_mult = if npc.ai.hurt_recently_s > 0.0 {
+        1.35
+    } else {
+        1.0
+    };
+    // Broken/blacked arms, pain & head/thorax trauma widen NPC dispersion just like players.
+    let med_sway_mult = (1.0 + (npc.medical.weapon_mods.aim_sway_mult - 1.0) * 0.65).clamp(1.0, 3.2);
+    let med_recoil_mult = npc.medical.weapon_mods.recoil_mult.clamp(1.0, 2.2);
     let spread = f64::from(
-        npc.weapon_preset.base_spread_rad() * role_spread_mult * crouch_mult * fatigue_mult,
+        npc.weapon_preset.base_spread_rad()
+            * role_spread_mult
+            * crouch_mult
+            * fatigue_mult
+            * move_mult
+            * hurt_mult
+            * med_sway_mult
+            * (0.75 + 0.25 * med_recoil_mult),
     );
     let sx = f64::from(npc.ai.range_f32(-1.0, 1.0)) * spread;
     let sy = f64::from(npc.ai.range_f32(-1.0, 1.0)) * spread * 0.75;
@@ -2474,11 +2495,12 @@ pub fn step_npc_tactical_ai(
                     npc.vel.x *= 0.3;
                     npc.vel.z *= 0.3;
                 } else {
+                    let patrol_med_mult = npc.medical.movement_speed_mult.clamp(0.25, 1.0);
                     let steer = compute_steering_velocity(
                         voxel_query.as_ref(),
                         npc.pos,
                         goal,
-                        1.85,
+                        1.85 * patrol_med_mult,
                         sep,
                         npc.ai.strafe_sign,
                     );
@@ -2545,17 +2567,25 @@ pub fn step_npc_tactical_ai(
                 total_gear_kg: patrol_gear_kg,
                 ..Default::default()
             });
-            npc.ai_flags = if npc.ai.reload_timer_s > 0.0 {
+            let mut patrol_flags = if npc.ai.reload_timer_s > 0.0 {
                 NPC_AI_FLAG_RELOADING
             } else {
                 0
             };
+            if npc.medical.limp_mode != sector0_medical::LimpMode::None {
+                patrol_flags |= NPC_AI_FLAG_LIMPING;
+            }
+            npc.ai_flags = patrol_flags;
             continue;
         }
 
         // --- TACTICAL COMBAT MODE ---
         let Some(threat_pos) = npc.ai.last_known_target else {
-            npc.ai_flags = 0;
+            npc.ai_flags = if npc.medical.limp_mode != sector0_medical::LimpMode::None {
+                NPC_AI_FLAG_LIMPING
+            } else {
+                0
+            };
             continue;
         };
         let to_threat = glam::Vec3::new(
@@ -2565,7 +2595,14 @@ pub fn step_npc_tactical_ai(
         );
         let threat_dist = f64::from(to_threat.length());
         let desired_aim_yaw = angle_of_xz(to_threat);
-        let (walk_speed, sprint_speed) = npc.ai.role.move_speeds_mps();
+        let (base_walk_speed, base_sprint_speed) = npc.ai.role.move_speeds_mps();
+        let med_speed_mult = npc.medical.movement_speed_mult.clamp(0.25, 1.0);
+        let is_limping = npc.medical.limp_mode != sector0_medical::LimpMode::None;
+        let walk_speed = base_walk_speed * med_speed_mult;
+        let sprint_speed = base_sprint_speed * med_speed_mult;
+        let npc_reload_dur_s = (AI_RELOAD_DURATION_S
+            / npc.medical.weapon_mods.reload_speed_mult.clamp(0.35, 1.5))
+            .clamp(1.5, 6.0);
         let (pref_min, pref_max) = npc.ai.role.preferred_range_m(npc.weapon_preset);
         let pref_mid = (pref_min + pref_max) * 0.5;
 
@@ -2591,7 +2628,7 @@ pub fn step_npc_tactical_ai(
             if let Some(cpos) = npc.ai.cover_pos {
                 let d_cov = (cpos.x - npc.pos.x).hypot(cpos.z - npc.pos.z);
                 if d_cov > 1.05 {
-                    let can_sprint_cov = npc.stamina.can_sprint();
+                    let can_sprint_cov = !is_limping && npc.stamina.can_sprint();
                     let cov_spd = if can_sprint_cov {
                         sprint_speed
                     } else {
@@ -2725,7 +2762,7 @@ pub fn step_npc_tactical_ai(
             };
 
             if let Some((goal, spd, is_sprint)) = move_goal_and_speed {
-                let allow_sprint = is_sprint && npc.stamina.can_sprint();
+                let allow_sprint = is_sprint && !is_limping && npc.stamina.can_sprint();
                 let eff_spd = if is_sprint && !allow_sprint {
                     walk_speed
                 } else {
@@ -2766,7 +2803,7 @@ pub fn step_npc_tactical_ai(
                 && npc.ai.fire_cooldown_s <= 0.0
             {
                 if npc.ai.mag_rounds == 0 {
-                    npc.ai.reload_timer_s = AI_RELOAD_DURATION_S;
+                    npc.ai.reload_timer_s = npc_reload_dur_s;
                     npc.ai.repath_timer_s = 0.0;
                 } else {
                     if npc.ai.burst_remaining == 0 {
@@ -2799,7 +2836,7 @@ pub fn step_npc_tactical_ai(
                         npc.ai.burst_remaining = npc.ai.burst_remaining.saturating_sub(1);
                         npc.ai.fire_cooldown_s = npc.weapon_preset.shot_interval_s();
                         if npc.ai.mag_rounds == 0 {
-                            npc.ai.reload_timer_s = AI_RELOAD_DURATION_S;
+                            npc.ai.reload_timer_s = npc_reload_dur_s;
                             npc.ai.repath_timer_s = 0.0;
                         } else if npc.ai.burst_remaining == 0 {
                             let (_, _, p_min, p_max) =
@@ -2878,6 +2915,9 @@ pub fn step_npc_tactical_ai(
         }
         if npc.ai.reload_timer_s > 0.0 {
             flags |= NPC_AI_FLAG_RELOADING;
+        }
+        if is_limping {
+            flags |= NPC_AI_FLAG_LIMPING;
         }
         npc.ai_flags = flags;
     }
@@ -2961,7 +3001,14 @@ pub fn step_ragdoll_npcs(
         }
         if !npc.is_dead() {
             let prev_life = npc.medical.life_state;
-            let phys = step_physiology(&mut npc.medical, dt, ActivityLevel::Idle);
+            let activity = if (npc.ai_flags & NPC_AI_FLAG_SPRINTING) != 0 {
+                ActivityLevel::Sprint
+            } else if npc.vel.x.hypot(npc.vel.z) > 0.25 {
+                ActivityLevel::Walk
+            } else {
+                ActivityLevel::Idle
+            };
+            let phys = step_physiology(&mut npc.medical, dt, activity);
             let died_kind = phys.died.or_else(|| {
                 if npc.medical.life_state == LifeState::Dead && prev_life != LifeState::Dead {
                     Some(DismembermentKind::IntactRagdoll)
@@ -4109,5 +4156,59 @@ mod tests {
         }
         assert!(became_exhausted);
         assert!(!bot.stamina.can_sprint());
+    }
+
+    #[test]
+    fn npc_broken_leg_and_arms_apply_limp_slowdown_and_wider_spread() {
+        let mut bot = RagdollNpc::with_loadout(
+            511,
+            glam::DVec3::ZERO,
+            0.0,
+            NpcArmorPreset::Light,
+            NpcWeaponPreset::Ak12,
+            Some(NpcAiRole::Assault),
+            true,
+        );
+        assert_eq!(bot.medical.limp_mode, sector0_medical::LimpMode::None);
+        assert!(NpcWeaponPreset::Ak12.base_spread_rad() >= 0.06);
+        assert!(NpcWeaponPreset::Awm.base_spread_rad() >= 0.025);
+
+        // Black/break right leg + left arm through real apply_anatomical_damage:
+        // must trigger limp, slow movement, widen sway/recoil, and slow reload!
+        let _ = apply_anatomical_damage(
+            &mut bot.medical,
+            AnatomicalHit {
+                zone: BodyZone::RightLeg,
+                surface_side: 0,
+                surface_u: 0.5,
+                surface_v: 0.5,
+            },
+            90.0,
+            DamageCause::Ballistic,
+            7.62,
+            0.0,
+            100.0,
+            0.01,
+        );
+        let _ = apply_anatomical_damage(
+            &mut bot.medical,
+            AnatomicalHit {
+                zone: BodyZone::LeftArm,
+                surface_side: 0,
+                surface_u: 0.5,
+                surface_v: 0.5,
+            },
+            90.0,
+            DamageCause::Ballistic,
+            7.62,
+            0.0,
+            100.0,
+            0.01,
+        );
+        assert_ne!(bot.medical.limp_mode, sector0_medical::LimpMode::None);
+        assert!(bot.medical.movement_speed_mult < 0.85);
+        assert!(bot.medical.weapon_mods.aim_sway_mult > 2.0);
+        assert!(bot.medical.weapon_mods.recoil_mult > 1.3);
+        assert!(bot.medical.weapon_mods.reload_speed_mult < 0.80);
     }
 }

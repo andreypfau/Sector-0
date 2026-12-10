@@ -728,8 +728,9 @@ fn anim_kind_for_session(target: TargetRef, item: sector0_medical::MedItemKind) 
     match item {
         sector0_medical::MedItemKind::AnalginBlister
         | sector0_medical::MedItemKind::CharcoalBlister => ANIM_SELF_PILLS,
+        // Self-syringe menu (REQ_START_PROCEDURE) only dials the dose; ANIM_SELF_INJECT fires on commit!
         sector0_medical::MedItemKind::AdrenalineSyringe
-        | sector0_medical::MedItemKind::MorphineSyringe => ANIM_SELF_INJECT,
+        | sector0_medical::MedItemKind::MorphineSyringe => ANIM_NONE,
         sector0_medical::MedItemKind::CmsKit => ANIM_SELF_SURGERY,
         _ => ANIM_SELF_BANDAGE,
     }

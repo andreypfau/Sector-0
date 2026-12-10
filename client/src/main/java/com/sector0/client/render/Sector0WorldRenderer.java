@@ -4681,13 +4681,20 @@ public final class Sector0WorldRenderer {
 					isAridBiome = true;
 				}
 			}
-			// 5-point sky light exposure sample cleanly separates open sky from concrete bunkers & tunnels.
+			// Wide 10-point weighted sky-light exposure sample creates a soft spatial gradient across doorways & roof eaves.
 			int s0 = level.getBrightness(LightLayer.SKY, camPos);
-			int s1 = level.getBrightness(LightLayer.SKY, camPos.north());
-			int s2 = level.getBrightness(LightLayer.SKY, camPos.south());
-			int s3 = level.getBrightness(LightLayer.SKY, camPos.east());
-			int s4 = level.getBrightness(LightLayer.SKY, camPos.west());
-			float avgSky = (s0 * 2.0f + s1 + s2 + s3 + s4) / 6.0f;
+			int sUp = level.getBrightness(LightLayer.SKY, camPos.above());
+			int sN1 = level.getBrightness(LightLayer.SKY, camPos.north());
+			int sS1 = level.getBrightness(LightLayer.SKY, camPos.south());
+			int sE1 = level.getBrightness(LightLayer.SKY, camPos.east());
+			int sW1 = level.getBrightness(LightLayer.SKY, camPos.west());
+			int sN2 = level.getBrightness(LightLayer.SKY, camPos.north(2));
+			int sS2 = level.getBrightness(LightLayer.SKY, camPos.south(2));
+			int sE2 = level.getBrightness(LightLayer.SKY, camPos.east(2));
+			int sW2 = level.getBrightness(LightLayer.SKY, camPos.west(2));
+			float avgSky = (s0 * 2.0f + sUp * 1.5f
+				+ (sN1 + sS1 + sE1 + sW1) * 1.0f
+				+ (sN2 + sS2 + sE2 + sW2) * 0.5f) / 9.5f;
 			skyExposure01 = Math.clamp((avgSky - 2.0f) / 11.0f, 0.0f, 1.0f);
 
 			for (Entity e : level.entitiesForRendering()) {

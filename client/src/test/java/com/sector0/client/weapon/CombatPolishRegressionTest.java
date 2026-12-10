@@ -358,16 +358,52 @@ class CombatPolishRegressionTest {
 		var skel = com.sector0.client.render.ArticulatedPlayerRenderer.computeSkeletonMatrices(pose11, false);
 		org.joml.Vector3f rWrist = skel.rightWristPos();
 		org.joml.Vector3f rElbow = skel.rArmLM().transformPosition(0.0f, 0.0f, 0.0f, new org.joml.Vector3f());
-		org.joml.Vector3f lMidFore = skel.lArmLM().transformPosition(0.0f, -0.19f, -0.025f, new org.joml.Vector3f());
+		org.joml.Vector3f lWrist = skel.leftWristPos();
+		org.joml.Vector3f lMidFore = skel.lArmLM().transformPosition(0.0f, -0.145f, 0.032f, new org.joml.Vector3f());
 		float dist = rWrist.distance(lMidFore);
+		float distTargetToLeftPalm = lMidFore.distance(lWrist);
 		org.joml.Vector3f aimDir = new org.joml.Vector3f(lMidFore).sub(rWrist).normalize();
 		org.joml.Vector3f toOwnElbow = new org.joml.Vector3f(rElbow).sub(rWrist).normalize();
 		assertTrue(rWrist.x > 0.04f, "right hand holding syringe must stay on right side (rWrist=" + rWrist + ")");
 		assertTrue(lMidFore.x < rWrist.x - 0.12f,
 			"left target forearm must lie clearly to the left of right hand (rWrist=" + rWrist + ", lMidFore=" + lMidFore + ")");
-		assertTrue(dist >= 0.12f, "syringe needs clear span between right palm and left forearm (dist=" + dist + ")");
+		assertTrue(rWrist.y > lMidFore.y + 0.04f,
+			"right hand should sit above left mid-forearm so needle plunges downward into forearm (rWrist=" + rWrist + ", lMidFore=" + lMidFore + ")");
+		assertTrue(dist >= 0.14f, "syringe needs clear span between right palm and left forearm (dist=" + dist + ")");
+		assertTrue(distTargetToLeftPalm >= 0.16f,
+			"injection target must stay far away from opposite palm (dist=" + distTargetToLeftPalm + ")");
 		assertTrue(aimDir.dot(toOwnElbow) < 0.25f,
 			"needle must point into opposite forearm, never back along holding right arm (dot=" + aimDir.dot(toOwnElbow) + ")");
+	}
+
+	@Test
+	void firstPersonBodyOriginYClampPreventsSlabTorsoClip() {
+		// Flat ground standing (eye 1.62 above feet, neck 1.50 above feet): untouched
+		assertEquals(64.0, com.sector0.client.render.ArticulatedPlayerRenderer.clampFirstPersonBodyOriginY(64.0, 65.62, 1.50f, false), 1e-4);
+		// Stepping onto a +0.5 m slab while camera eye lags at 65.72: body clamps so collar/vest stay >= 0.12 m below eye!
+		double clamped = com.sector0.client.render.ArticulatedPlayerRenderer.clampFirstPersonBodyOriginY(64.5, 65.72, 1.50f, false);
+		assertTrue(clamped + 1.50 <= 65.72 - 0.119, "1P neck/vest must never rise into camera on slabs/stairs (clamped=" + clamped + ")");
+	}
+
+	@Test
+	void indoorOutdoorSkyExposureSmoothsGraduallyWithoutSnap() {
+		var atm = new com.sector0.client.render.Sector0AtmosphereState();
+		atm.reset();
+		// Settle indoors (skyExposure=0.0)
+		for (int i = 0; i < 120; i++) {
+			atm.stepEnvironment(0.05f, 0.5f, 3.6f, 0.5f, 0.7f, 0.9f, 0.9f, 0.5f, 0.2f, 0.0f, 0.0f, 0.0f, false, false, 0, 0.0f, 64.0f, 63.0f, 64.0f);
+		}
+		assertTrue(atm.skyExposure01() < 0.05f);
+		// Step outdoors (rawSkyExposure=1.0) for 2 frames (0.1 s): must NOT snap past 0.25!
+		atm.stepEnvironment(0.05f, 0.5f, 3.6f, 0.5f, 0.7f, 0.9f, 0.9f, 0.5f, 0.2f, 0.0f, 0.0f, 0.0f, false, false, 0, 1.0f, 64.0f, 63.0f, 64.0f);
+		atm.stepEnvironment(0.05f, 0.5f, 3.6f, 0.5f, 0.7f, 0.9f, 0.9f, 0.5f, 0.2f, 0.0f, 0.0f, 0.0f, false, false, 0, 1.0f, 64.0f, 63.0f, 64.0f);
+		assertTrue(atm.skyExposure01() > 0.05f && atm.skyExposure01() < 0.25f,
+			"indoor->outdoor exposure must transition gradually (after 0.1s=" + atm.skyExposure01() + ")");
+		// After ~2.0 s outdoors it converges smoothly above 0.90
+		for (int i = 0; i < 40; i++) {
+			atm.stepEnvironment(0.05f, 0.5f, 3.6f, 0.5f, 0.7f, 0.9f, 0.9f, 0.5f, 0.2f, 0.0f, 0.0f, 0.0f, false, false, 0, 1.0f, 64.0f, 63.0f, 64.0f);
+		}
+		assertTrue(atm.skyExposure01() > 0.90f);
 	}
 
 	@Test
@@ -410,6 +446,7 @@ class CombatPolishRegressionTest {
 				com.sector0.client.protocol.Sector0Messages.NPC_WEAPON_VISUAL_M4A1,
 				com.sector0.client.protocol.Sector0Messages.NPC_AI_FLAG_RELOADING
 					| com.sector0.client.protocol.Sector0Messages.NPC_AI_FLAG_CROUCHING
+					| com.sector0.client.protocol.Sector0Messages.NPC_AI_FLAG_LIMPING
 			)
 		)), 2000L);
 		mgr.tick(0.05f, world, FLAT_FLOOR_Y0, vfx);
@@ -417,7 +454,7 @@ class CombatPolishRegressionTest {
 		List<RagdollNpcManager.LivingArticulatedNpc> living = new java.util.ArrayList<>();
 		mgr.collectLivingArticulatedNpcs(1.0f, living, null);
 		assertEquals(1, living.size());
-		assertTrue(living.get(0).reloading() && living.get(0).crouching());
+		assertTrue(living.get(0).reloading() && living.get(0).crouching() && living.get(0).limping());
 		assertEquals(com.sector0.client.protocol.Sector0Messages.NPC_WEAPON_VISUAL_M4A1, living.get(0).weaponVisualId());
 
 		List<RagdollNpcManager.NpcSkinLimb> legacyLimbs = new java.util.ArrayList<>();

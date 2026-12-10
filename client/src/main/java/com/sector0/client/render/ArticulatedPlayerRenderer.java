@@ -262,6 +262,20 @@ public final class ArticulatedPlayerRenderer {
 	}
 
 	/**
+	 * Clamps the first-person local body vertical anchor against the live camera eye Y so stepping
+	 * onto half-slabs or stairs (where entity Y jumps ahead of Minecraft's smoothed camera eyeHeight)
+	 * can never lift the 1P torso or plate carrier up into the camera lens.
+	 */
+	public static double clampFirstPersonBodyOriginY(double rawBodyY, double camY, float neckLocalY, boolean prone) {
+		if (!Double.isFinite(rawBodyY) || !Double.isFinite(camY) || !Float.isFinite(neckLocalY)) {
+			return rawBodyY;
+		}
+		double minClearBelowEyeM = prone ? 0.09 : 0.12;
+		double maxSafeBodyY = camY - ((double) neckLocalY + minClearBelowEyeM);
+		return Math.min(rawBodyY, maxSafeBodyY);
+	}
+
+	/**
 	 * Full 11-bone forward-kinematics transform bundle in entity-local space ({@code -Z} forward, {@code +Y} up, {@code +X} right).
 	 */
 	public record ArticulatedSkeleton11(
@@ -1412,7 +1426,7 @@ public final class ArticulatedPlayerRenderer {
 			false,
 			false,
 			holdingFirearm && npc.aiming() && !npc.reloading(),
-			npc.sprinting() && !npc.crouching() && !npc.reloading(),
+			npc.sprinting() && !npc.crouching() && !npc.reloading() && !npc.limping(),
 			false,
 			npc.crouching(),
 			false,
@@ -1421,7 +1435,7 @@ public final class ArticulatedPlayerRenderer {
 			false,
 			false,
 			false,
-			0,
+			npc.limping() ? 1 : 0,
 			actionKind,
 			actionProg,
 			0.0f,
@@ -1886,6 +1900,9 @@ public final class ArticulatedPlayerRenderer {
 				};
 				float dur = Math.max(0.05f, localProv.currentPhaseDurationS());
 				medPhaseP = Math.clamp(localProv.renderPhaseTimeS() / dur, 0.0f, 1.0f);
+			} else if (medAnim == MedicalClientState.ANIM_SELF_INJECT) {
+				// Never play self-inject locally while merely dialing the syringe dose menu; only commit triggers localUse.
+				medAnim = MedicalClientState.ANIM_NONE;
 			}
 		} else if (medAnim == MedicalClientState.ANIM_SELF_EAT_DRINK && worldState != null) {
 			float elapsedS = worldState.peerMedicalVisualElapsedSec(state.id, System.nanoTime());
@@ -2265,13 +2282,15 @@ public final class ArticulatedPlayerRenderer {
 		boolean slim = player.getSkin().model() == PlayerModelType.SLIM;
 		int packedLight = Sector0WorldRenderer.sampleWorldLight(level, px, py + 0.9, pz);
 		ArticulatedSkeleton11 skel = computeSkeletonMatrices(pose11, slim);
+		Vector3f neckLocal = skel.torsoM().transformPosition(0.0f, TORSO_H_M, 0.0f, new Vector3f());
+		double effectiveBodyY = clampFirstPersonBodyOriginY(py + rollDropYM, cam.y, neckLocal.y, input.prone());
 		if (parkour1P) {
 			double[] pkLeft = new double[3];
 			double[] pkRight = new double[3];
 			if (Sector0ClientMod.parkourController().copyLedgeHandAnchorsWorld(pkLeft, pkRight)) {
 				skel = applyParkourWorldHandIk(
 					skel, slim, input.actionKind(), input.actionProgress01(),
-					px + backX, py + rollDropYM, pz + backZ, bodyYaw, pkLeft, pkRight
+					px + backX, effectiveBodyY, pz + backZ, bodyYaw, pkLeft, pkRight
 				);
 			}
 		}
@@ -2281,7 +2300,7 @@ public final class ArticulatedPlayerRenderer {
 			var camObj = mc.gameRenderer.mainCamera();
 			Quaternionf bodyRotQ = Axis.YP.rotationDegrees(180.0f - bodyYaw);
 			double orgX = px + backX - cam.x;
-			double orgY = py + rollDropYM - cam.y;
+			double orgY = effectiveBodyY - cam.y;
 			double orgZ = pz + backZ - cam.z;
 			projectBodyPointToCameraView(
 				skel.rArmUM(), 0.0f, 0.0f, 0.0f,
@@ -2296,7 +2315,7 @@ public final class ArticulatedPlayerRenderer {
 		}
 
 		poseStack.pushPose();
-		poseStack.translate(px + backX - cam.x, py + rollDropYM - cam.y, pz + backZ - cam.z);
+		poseStack.translate(px + backX - cam.x, effectiveBodyY - cam.y, pz + backZ - cam.z);
 		poseStack.rotateDegrees(Axis.YP, 180.0f - bodyYaw);
 		submitArticulatedBodyAndArmor(
 			poseStack, collector, skel, skinTex, slim,
