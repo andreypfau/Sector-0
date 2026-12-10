@@ -345,6 +345,29 @@ public final class UavSignalShaderBridge {
 		boolean atmosphereEnabled,
 		Identifier concussionPostEffectId
 	) {
+		return resolveActivePostEffects(
+			minecraft, tier, strategicActive, seated, seatFlirActive, seatNvgActive,
+			uavCamActive, uavFlirActive, externalIrisActive,
+			dynamicLightsEnabled, bloomEnabled, atmosphereEnabled, false, concussionPostEffectId
+		);
+	}
+
+	public static List<Identifier> resolveActivePostEffects(
+		Minecraft minecraft,
+		ShaderTier tier,
+		boolean strategicActive,
+		boolean seated,
+		boolean seatFlirActive,
+		boolean seatNvgActive,
+		boolean uavCamActive,
+		boolean uavFlirActive,
+		boolean externalIrisActive,
+		boolean dynamicLightsEnabled,
+		boolean bloomEnabled,
+		boolean atmosphereEnabled,
+		boolean sunRaysAndWeatherEnabled,
+		Identifier concussionPostEffectId
+	) {
 		boolean flirActive = false;
 		boolean nvgActive = false;
 		if (!strategicActive && seated) {
@@ -360,7 +383,7 @@ public final class UavSignalShaderBridge {
 		Identifier cinemaId = null;
 		boolean suppressCinemaForUav = !strategicActive && uavCamActive;
 		if (!suppressCinemaForUav && !flirActive && !nvgActive && !externalIrisActive && tier != null && tier != ShaderTier.OFF
-			&& (dynamicLightsEnabled || bloomEnabled || atmosphereEnabled)) {
+			&& (dynamicLightsEnabled || bloomEnabled || atmosphereEnabled || sunRaysAndWeatherEnabled)) {
 			Identifier cand = Sector0ShaderBridge.postEffectIdFor(tier);
 			if (isPostEffectValid(minecraft, cand)) {
 				cinemaId = cand;

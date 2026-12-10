@@ -101,12 +101,15 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.resources.Identifier;
 import net.minecraft.util.LightCoordsUtil;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LightningBolt;
 import net.minecraft.world.entity.player.PlayerModelType;
 import net.minecraft.world.entity.player.PlayerSkin;
 import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.CampfireBlock;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix3f;
@@ -470,6 +473,13 @@ public final class Sector0WorldRenderer {
 
 		float camNight = computeHeadlightNightFactor(level, cam.x, cam.y, cam.z, partialTick);
 		float rainLvl = level != null ? level.getRainLevel(partialTick) : 0.0f;
+		var skyState = ctx.levelState().skyRenderState;
+		float skyR = (skyState != null && skyState.skyColor != null && Float.isFinite(skyState.skyColor.x()))
+			? Math.clamp(skyState.skyColor.x(), 0.0f, 1.0f) : 0.54f;
+		float skyG = (skyState != null && skyState.skyColor != null && Float.isFinite(skyState.skyColor.y()))
+			? Math.clamp(skyState.skyColor.y(), 0.0f, 1.0f) : 0.68f;
+		float skyB = (skyState != null && skyState.skyColor != null && Float.isFinite(skyState.skyColor.z()))
+			? Math.clamp(skyState.skyColor.z(), 0.0f, 1.0f) : 0.90f;
 		boolean firstPersonOnFoot = camState.isFirstPerson
 			&& worldState.localSeat().isEmpty()
 			&& !UavCameraState.shared().isActive();
@@ -478,23 +488,52 @@ public final class Sector0WorldRenderer {
 			camState.viewRotationMatrix,
 			camNight,
 			rainLvl,
-			0.58f, 0.72f, 0.90f,
+			skyR, skyG, skyB,
 			firstPersonOnFoot,
 			cam.x, cam.y, cam.z
 		);
 		UavSignalShaderBridge.beginFrame();
 		submitVfxDynamicLights(worldState, assets, cam, partialTick, flirActive, nvgActive, camNight, level);
 		updateWeaponShaderFrameState(worldState, camState.viewRotationMatrix, cam, frameNs, nvgActive, camNight, level);
+		updateAtmosphereFrameState(
+			worldState, assets, skyState, cam, partialTick, frameNs,
+			flirActive, nvgActive, skyR, skyG, skyB, rainLvl, level
+		);
+		Matrix4f viewRotMat = camState.viewRotationMatrix;
+		float camFwdX = viewRotMat != null ? -viewRotMat.m02() : 0.0f;
+		float camFwdY = viewRotMat != null ? -viewRotMat.m12() : 0.0f;
+		float camFwdZ = viewRotMat != null ? -viewRotMat.m22() : -1.0f;
+		Sector0ShadowRenderer.beginFrame(
+			level, cam.x, cam.y, cam.z,
+			camFwdX, camFwdY, camFwdZ,
+			Sector0AtmosphereState.shared(),
+			Sector0AtmosphereBridge.lastOpticsProfile(),
+			Sector0ShaderConfig.tier()
+		);
 
 		PoseStack poseStack = ctx.poseStack();
 		SubmitNodeCollector collector = ctx.submitNodeCollector();
 		OrderedSubmitNodeCollector translucentOrder = collector.order(1);
+		if (Sector0ShadowRenderer.isCollecting()) {
+			ArticulatedPlayerRenderer.emitPlayerShadows(
+				poseStack, level, worldState, cam, partialTick, Sector0ShadowRenderer.collectRangeM() + 8.0f
+			);
+		}
 
 		if (vfxRenderer != null) {
 			vfxRenderer.render(
 				poseStack, collector, translucentOrder, worldState, cam, partialTick, flirActive, nvgActive, camNight, level
 			);
 		}
+		Sector0WaterRenderer.render(
+			poseStack,
+			translucentOrder,
+			level,
+			cam,
+			camNight,
+			Sector0AtmosphereState.shared(),
+			Sector0AtmosphereBridge.lastOpticsProfile()
+		);
 		boolean strategicViewActive = ArtilleryStrategicCamera.shared().isActive();
 		if (strategicViewActive) {
 			var win = Minecraft.getInstance().getWindow();
@@ -512,8 +551,11 @@ public final class Sector0WorldRenderer {
 			);
 		}
 		if (!strategicViewActive) {
+			SubmitNodeCollector ewsCollector = Sector0ShadowCaptureCollector.tee(
+				collector, Sector0ShadowRenderer.collector(), 0
+			);
 			EquipmentWorldRenderer.renderWorldEws(
-				poseStack, collector, translucentOrder, worldState, assets, cam, frameNs, flirActive, level, partialTick
+				poseStack, ewsCollector, translucentOrder, worldState, assets, cam, frameNs, flirActive, level, partialTick
 			);
 		}
 		submitPreVehicleGuardWorldEntities(
@@ -562,13 +604,56 @@ public final class Sector0WorldRenderer {
 					roughX - VEHICLE_CULL_RADIUS_M, roughY + 1.5 - VEHICLE_CULL_RADIUS_M, roughZ - VEHICLE_CULL_RADIUS_M,
 					roughX + VEHICLE_CULL_RADIUS_M, roughY + 1.5 + VEHICLE_CULL_RADIUS_M, roughZ + VEHICLE_CULL_RADIUS_M
 				))) {
+				float shadowMaxR = Sector0ShadowRenderer.collectRangeM() + 14.0f;
+				boolean needsOffFrustumShadow = Sector0ShadowRenderer.isCollecting()
+					&& distSq <= (double) shadowMaxR * (double) shadowMaxR;
+				boolean needsOffFrustumHeadlights = (curr.flags() & Sector0Flags.FLAG_HEADLIGHTS) != 0
+					&& distSq <= 56.0 * 56.0
+					&& Sector0ShaderBridge.hasActiveDynamicHeadlights()
+					&& !flirActive && !nvgActive;
+				if (needsOffFrustumShadow || needsOffFrustumHeadlights) {
+					VehicleAssets vaOff = assets.get(entity.specId());
+					float rawSteerOff = InterpolationMath.lerp(prev.steerAngleRad(), curr.steerAngleRad(), alpha);
+					float steerSpinOff = resolveVisualSteeringWheelSpinZRad(entity.vehicleId(), vaOff.spec(), rawSteerOff, doorDtS);
+					InterpolatedVehiclePose interpOff = interpolateBracket(entity, vaOff, bracket, frameNs, steerSpinOff);
+					if (needsOffFrustumShadow) {
+						List<TrackLinkPose> leftOff = vaOff.spec().tracksLeft() == null ? List.of()
+							: (entity.isTrackDestroyed(false)
+								? TrackSplineSolver.solveBroken(vaOff.spec().tracksLeft(), interpOff.leftOffsets())
+								: TrackSplineSolver.solve(vaOff.spec().tracksLeft(), interpOff.leftOffsets(), interpOff.leftTrackDist()));
+						List<TrackLinkPose> rightOff = vaOff.spec().tracksRight() == null ? List.of()
+							: (entity.isTrackDestroyed(true)
+								? TrackSplineSolver.solveBroken(vaOff.spec().tracksRight(), interpOff.rightOffsets())
+								: TrackSplineSolver.solve(vaOff.spec().tracksRight(), interpOff.rightOffsets(), interpOff.rightTrackDist()));
+						emitVehicleShadowGeometry(
+							vaOff, interpOff.hullBones(), leftOff, rightOff,
+							interpOff.x() - cam.x, interpOff.y() - cam.y, interpOff.z() - cam.z,
+							interpOff.chassisRot(), curr.destroyedDecoMask(), entity.vehicleId()
+						);
+					}
+					if (needsOffFrustumHeadlights && !vaOff.spec().headlights().isEmpty()) {
+						float nightFactor = computeHeadlightNightFactor(level, interpOff.x(), interpOff.y(), interpOff.z(), partialTick);
+						HeadlightProjector.submitDynamicLights(
+							vaOff.spec().headlights(), interpOff.hullBones(),
+							interpOff.x(), interpOff.y(), interpOff.z(), interpOff.chassisRot(),
+							cam.x, cam.y, cam.z, nightFactor, entity.vehicleId()
+						);
+					}
+				}
 				entity.detachedTurretSim().ifPresent(turret -> {
 					double tx = InterpolationMath.lerp(turret.prevX(), turret.x(), partialTick);
 					double ty = InterpolationMath.lerp(turret.prevY(), turret.y(), partialTick);
 					double tz = InterpolationMath.lerp(turret.prevZ(), turret.z(), partialTick);
+					VehicleAssets vaTurret = assets.get(entity.specId());
+					if (Sector0ShadowRenderer.isCollecting()) {
+						double tdx = tx - cam.x, tdy = ty - cam.y, tdz = tz - cam.z;
+						if (tdx * tdx + tdy * tdy + tdz * tdz <= (double) shadowMaxR * (double) shadowMaxR) {
+							emitDetachedTurretShadowGeometry(vaTurret, turret, partialTick, cam, curr.destroyedDecoMask());
+						}
+					}
 					if (cullFrustum.isVisible(new AABB(tx - 4.5, ty - 4.5, tz - 4.5, tx + 4.5, ty + 4.5, tz + 4.5))) {
 						submitDetachedTurret(
-							poseStack, collector, translucentOrder, assets.get(entity.specId()), turret,
+							poseStack, collector, translucentOrder, vaTurret, turret,
 							prev.barrelHeat(), curr.barrelHeat(), alpha,
 							partialTick, cam, flirActive, level, curr.destroyedDecoMask()
 						);
@@ -642,6 +727,16 @@ public final class Sector0WorldRenderer {
 				frameNs
 			);
 			final long destroyedDecoMask = curr.destroyedDecoMask();
+			if (Sector0ShadowRenderer.isCollecting()) {
+				float shadowMaxR = Sector0ShadowRenderer.collectRangeM() + 14.0f;
+				if (distSq <= (double) shadowMaxR * (double) shadowMaxR) {
+					emitVehicleShadowGeometry(
+						va, renderHullBones, leftLinks, rightLinks,
+						vx - cam.x, vy - cam.y, vz - cam.z,
+						chassisRot, destroyedDecoMask, entity.vehicleId()
+					);
+				}
+			}
 			collector.submitCustomGeometry(
 				poseStack,
 				RenderTypes.entityCutoutCull(va.textureId()),
@@ -727,7 +822,7 @@ public final class Sector0WorldRenderer {
 				if (dynamicHeadlights) {
 					HeadlightProjector.submitDynamicLights(
 						va.spec().headlights(), hullBones, vx, vy, vz, chassisRot,
-						cam.x, cam.y, cam.z, nightFactor
+						cam.x, cam.y, cam.z, nightFactor, entity.vehicleId()
 					);
 				}
 				List<LightQuad> lightQuads = HeadlightProjector.project(
@@ -802,6 +897,16 @@ public final class Sector0WorldRenderer {
 		poseStack.pushPose();
 		poseStack.translate(tx - cam.x, ty - cam.y, tz - cam.z);
 		poseStack.rotate(rot);
+
+		if (Sector0ShadowRenderer.isCollecting()) {
+			float shadowMaxR = Sector0ShadowRenderer.collectRangeM() + 14.0f;
+			double tdx = tx - cam.x, tdy = ty - cam.y, tdz = tz - cam.z;
+			if (tdx * tdx + tdy * tdy + tdz * tdz <= (double) shadowMaxR * (double) shadowMaxR) {
+				Sector0ShadowRenderer.collector().emitGeoModel(
+					va.geo(), turretBones, poseStack.last().pose(), name -> "radio_led".equals(name), destroyedDecoMask, 0
+				);
+			}
+		}
 
 		collector.submitCustomGeometry(
 			poseStack,
@@ -4515,6 +4620,129 @@ public final class Sector0WorldRenderer {
 		return created;
 	}
 
+	private static long lastAtmosphereFrameNs;
+
+	private static void updateAtmosphereFrameState(
+		ClientWorldState worldState,
+		VehicleAssetRegistry assets,
+		net.minecraft.client.renderer.state.level.SkyRenderState skyState,
+		Vec3 cam,
+		float partialTick,
+		long frameNs,
+		boolean flirActive,
+		boolean nvgActive,
+		float skyR, float skyG, float skyB,
+		float rainLvl,
+		ClientLevel level
+	) {
+		Minecraft mc = Minecraft.getInstance();
+		float dtS = (lastAtmosphereFrameNs == 0L || (mc != null && mc.isPaused()))
+			? 0.016f
+			: Math.clamp((float) ((frameNs - lastAtmosphereFrameNs) * 1e-9), 0.001f, 0.12f);
+		lastAtmosphereFrameNs = frameNs;
+
+		float sunAngle = skyState != null ? skyState.sunAngle : 0.35f;
+		float moonAngle = skyState != null ? skyState.moonAngle : (sunAngle + (float) Math.PI);
+		float srR = 0.95f, srG = 0.50f, srB = 0.25f, srA = 0.0f;
+		if (skyState != null && skyState.sunriseAndSunsetColor != null) {
+			srR = skyState.sunriseAndSunsetColor.x();
+			srG = skyState.sunriseAndSunsetColor.y();
+			srB = skyState.sunriseAndSunsetColor.z();
+			srA = skyState.sunriseAndSunsetColor.w();
+		}
+
+		float thunderLvl = 0.0f;
+		boolean isSnowBiome = false;
+		boolean isAridBiome = false;
+		int skyFlashTicks = 0;
+		float skyExposure01 = 1.0f;
+		float seaLevelY = 63.0f;
+		float localGroundY = (float) cam.y;
+
+		if (level != null) {
+			thunderLvl = level.getThunderLevel(partialTick);
+			seaLevelY = (float) level.getSeaLevel();
+			BlockPos camPos = BlockPos.containing(cam.x, cam.y, cam.z);
+			int surfaceH = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, camPos.getX(), camPos.getZ());
+			localGroundY = surfaceH > level.getMinY() ? (float) surfaceH : (float) cam.y;
+
+			var biomeHolder = level.getBiome(camPos);
+			if (biomeHolder != null && biomeHolder.isBound()) {
+				Biome biome = biomeHolder.value();
+				Biome.Precipitation prec = biome.getPrecipitationAt(camPos, level.getSeaLevel());
+				isSnowBiome = prec == Biome.Precipitation.SNOW;
+				isAridBiome = prec == Biome.Precipitation.NONE || biome.getBaseTemperature() >= 1.5f;
+			}
+			// Detect sandy ground under camera so desert flat/custom maps also receive warm sand haze.
+			if (!isAridBiome) {
+				BlockPos under = camPos.below(Math.max(1, (int) Math.floor(cam.y - localGroundY) + 1));
+				BlockState belowState = level.getBlockState(under);
+				if (belowState.is(net.minecraft.tags.BlockTags.SAND) || belowState.is(Blocks.SANDSTONE) || belowState.is(Blocks.RED_SANDSTONE)) {
+					isAridBiome = true;
+				}
+			}
+			// 5-point sky light exposure sample cleanly separates open sky from concrete bunkers & tunnels.
+			int s0 = level.getBrightness(LightLayer.SKY, camPos);
+			int s1 = level.getBrightness(LightLayer.SKY, camPos.north());
+			int s2 = level.getBrightness(LightLayer.SKY, camPos.south());
+			int s3 = level.getBrightness(LightLayer.SKY, camPos.east());
+			int s4 = level.getBrightness(LightLayer.SKY, camPos.west());
+			float avgSky = (s0 * 2.0f + s1 + s2 + s3 + s4) / 6.0f;
+			skyExposure01 = Math.clamp((avgSky - 2.0f) / 11.0f, 0.0f, 1.0f);
+
+			for (Entity e : level.entitiesForRendering()) {
+				if (e instanceof LightningBolt) {
+					skyFlashTicks = 2;
+					break;
+				}
+			}
+		}
+
+		Sector0AtmosphereState atm = Sector0AtmosphereState.shared();
+		atm.stepEnvironment(
+			dtS, sunAngle, moonAngle,
+			skyR, skyG, skyB,
+			srR, srG, srB, srA,
+			rainLvl, thunderLvl,
+			isSnowBiome, isAridBiome,
+			skyFlashTicks, skyExposure01,
+			(float) cam.y, seaLevelY, localGroundY
+		);
+
+		boolean enclosed = com.sector0.client.vfx.ConcussionController.isLocalPlayerEnclosed(worldState, assets);
+		float conc01 = com.sector0.client.vfx.ConcussionController.shared().intensity();
+		atm.stepCombat(dtS, conc01, enclosed);
+
+		boolean strategicActive = ArtilleryStrategicCamera.shared().isActive();
+		boolean uavActive = UavCameraState.shared().isActive();
+		boolean scopeAdsActive = !strategicActive && !uavActive && worldState.localSeat().isEmpty()
+			&& WeaponShaderBridge.isScopeLensActive();
+		boolean tankDayOpticActive = !strategicActive && !uavActive && worldState.localSeat().isPresent()
+			&& Sector0ClientMod.opticsState().firstPersonOptics()
+			&& !flirActive && !nvgActive;
+
+		Sector0AtmosphereState.OpticsProfile optics = Sector0AtmosphereState.resolveOpticsProfile(
+			Sector0ShaderConfig.tier(),
+			Sector0ShaderBridge.isIrisShaderActive(),
+			flirActive,
+			nvgActive,
+			uavActive,
+			strategicActive,
+			scopeAdsActive,
+			tankDayOpticActive,
+			enclosed
+		);
+		Sector0AtmosphereBridge.beginFrame(
+			atm,
+			optics,
+			Sector0ShaderBridge.lastViewProjMatrix(),
+			cam.x, cam.y, cam.z,
+			Sector0ShaderConfig.tier(),
+			Sector0ShaderConfig.sunRaysAndWeatherEnabled(),
+			Sector0ShaderConfig.atmosphereEnabled()
+		);
+	}
+
 	private static void submitVfxDynamicLights(
 		ClientWorldState worldState,
 		VehicleAssetRegistry assets,
@@ -4704,7 +4932,7 @@ public final class Sector0WorldRenderer {
 					? ws.lastMuzzleForwardDir()
 					: new float[] {(float) mc.player.getLookAngle().x, (float) mc.player.getLookAngle().y, (float) mc.player.getLookAngle().z};
 				HeadlightProjector.submitTacticalFlashlightDynamicLight(
-					pos[0], pos[1], pos[2], dir[0], dir[1], dir[2], cam.x, cam.y, cam.z, camNight
+					pos[0], pos[1], pos[2], dir[0], dir[1], dir[2], cam.x, cam.y, cam.z, camNight, -mc.player.getId()
 				);
 			}
 		}
@@ -4728,7 +4956,7 @@ public final class Sector0WorldRenderer {
 			Vec3 emit = peer.getEyePosition().add(look.scale(0.55)).add(0.0, -0.10, 0.0);
 			if (emit.distanceToSqr(cam) <= 48.0 * 48.0) {
 				HeadlightProjector.submitTacticalFlashlightDynamicLight(
-					emit.x, emit.y, emit.z, (float) look.x, (float) look.y, (float) look.z, cam.x, cam.y, cam.z, camNight
+					emit.x, emit.y, emit.z, (float) look.x, (float) look.y, (float) look.z, cam.x, cam.y, cam.z, camNight, -vis.entityId()
 				);
 			}
 		}
@@ -4991,12 +5219,74 @@ public final class Sector0WorldRenderer {
 		if (strategicViewActive) {
 			return;
 		}
+		SubmitNodeCollector uavCollector = Sector0ShadowCaptureCollector.tee(
+			collector, Sector0ShadowRenderer.collector(), 0
+		);
 		UavWorldRenderer.renderWorldUavs(
-			poseStack, collector, translucentOrder, worldState, uavAssets, ordnanceAssets,
+			poseStack, uavCollector, translucentOrder, worldState, uavAssets, ordnanceAssets,
 			cam, partialTick, frameNs, flirActive, level
 		);
 		ArticulatedPlayerRenderer.submitFirstPersonLocalBody(
 			poseStack, collector, worldState, cam, partialTick, level
+		);
+	}
+
+	private static void emitVehicleShadowGeometry(
+		VehicleAssets va,
+		Map<String, Matrix4f> hullBones,
+		List<TrackLinkPose> leftLinks,
+		List<TrackLinkPose> rightLinks,
+		double relX, double relY, double relZ,
+		Quaternionf chassisRot,
+		long destroyedDecoMask,
+		int vehicleId
+	) {
+		Sector0ShadowCollector shadowCol = Sector0ShadowRenderer.collector();
+		Matrix4f rootMat = new Matrix4f().translation((float) relX, (float) relY, (float) relZ).rotate(chassisRot);
+		shadowCol.emitGeoModel(va.geo(), hullBones, rootMat, name -> "radio_led".equals(name), destroyedDecoMask, vehicleId);
+		float invU = 1.0f / va.spec().unitsPerMeter();
+		Matrix4f linkMat = new Matrix4f();
+		emitTrackLinkShadows(shadowCol, rootMat, linkMat, invU, va.leftLinkQuads(), leftLinks, vehicleId);
+		emitTrackLinkShadows(shadowCol, rootMat, linkMat, invU, va.rightLinkQuads(), rightLinks, vehicleId);
+	}
+
+	private static void emitTrackLinkShadows(
+		Sector0ShadowCollector shadowCol,
+		Matrix4f rootMat,
+		Matrix4f linkMat,
+		float invU,
+		List<BakedQuad> linkQuads,
+		List<TrackLinkPose> poses,
+		int vehicleId
+	) {
+		if (linkQuads == null || linkQuads.isEmpty() || poses == null || poses.isEmpty()) {
+			return;
+		}
+		for (int i = 0; i < poses.size(); i++) {
+			TrackLinkPose lp = poses.get(i);
+			linkMat.set(rootMat).scale(-invU, invU, invU).translate(lp.x(), lp.y(), lp.z()).rotateX(lp.pitchRad());
+			shadowCol.emitBakedQuads(linkQuads, linkMat, 0L, vehicleId);
+		}
+	}
+
+	private static void emitDetachedTurretShadowGeometry(
+		VehicleAssets va,
+		DetachedTurretSim turret,
+		float partialTick,
+		Vec3 cam,
+		long destroyedDecoMask
+	) {
+		Map<String, Matrix4f> turretBones = VehicleRigSolver.solveDetachedTurretSubtree(va.geo(), va.spec());
+		if (turretBones.isEmpty()) {
+			return;
+		}
+		double tx = InterpolationMath.lerp(turret.prevX(), turret.x(), partialTick);
+		double ty = InterpolationMath.lerp(turret.prevY(), turret.y(), partialTick);
+		double tz = InterpolationMath.lerp(turret.prevZ(), turret.z(), partialTick);
+		Quaternionf rot = turret.prevRotation().slerp(turret.rotation(), partialTick, new Quaternionf());
+		Matrix4f rootMat = new Matrix4f().translation((float) (tx - cam.x), (float) (ty - cam.y), (float) (tz - cam.z)).rotate(rot);
+		Sector0ShadowRenderer.collector().emitGeoModel(
+			va.geo(), turretBones, rootMat, name -> "radio_led".equals(name), destroyedDecoMask, 0
 		);
 	}
 

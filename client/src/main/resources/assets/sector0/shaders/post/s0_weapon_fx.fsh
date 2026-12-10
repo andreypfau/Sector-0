@@ -226,32 +226,36 @@ void main() {
                 col.r = texture(InSampler, clamp(uv + dirOut * chromAmt, 0.002, 0.998)).r;
                 col.b = texture(InSampler, clamp(uv - dirOut * chromAmt, 0.002, 0.998)).b;
             }
-        } else if (rScope > lensR * 1.04 && scopeDof > 0.002) {
+        } else if (rScope > lensR * 1.03 && scopeDof > 0.002) {
             // Foreground depth guard: NEVER blur the 3D scope housing, receiver, or 1P hands (viewZ <= 1.25 m)!
             float rawCenterD = texture(MainDepthSampler, texCoord).r;
             float centerZ = isSkyDepth(rawCenterD) ? 256.0 : linearizeViewZ(rawCenterD);
             if (centerZ > 1.25) {
-                float outerMask = smoothstep(lensR * 1.04, lensR * 1.38, rScope);
-                float blurMix = clamp(scopeDof, 0.0, 0.45) * outerMask;
+                float outerMask = smoothstep(lensR * 1.03, lensR * 1.32, rScope);
+                float blurMix = clamp(scopeDof * 1.35, 0.0, 0.78) * outerMask;
                 if (blurMix > 0.004) {
                     vec2 pxScale = vec2(1.0 / max(aspect, 1.0), 1.0);
-                    float bokehR = (0.0042 + 0.0058 * outerMask) * (0.65 + 0.85 * scopeDof);
-                    vec2 dirs[8] = vec2[8](
+                    float bokehR = (0.0072 + 0.0118 * outerMask) * (0.72 + 0.92 * scopeDof);
+                    // 12-tap dual-ring optical bokeh (4 inner + 8 outer) for smooth stronger out-of-scope defocus.
+                    vec2 taps[12] = vec2[12](
+                        vec2( 0.520,  0.000), vec2( 0.000,  0.520),
+                        vec2(-0.520,  0.000), vec2( 0.000, -0.520),
                         vec2( 1.000,  0.000), vec2( 0.707,  0.707),
                         vec2( 0.000,  1.000), vec2(-0.707,  0.707),
                         vec2(-1.000,  0.000), vec2(-0.707, -0.707),
                         vec2( 0.000, -1.000), vec2( 0.707, -0.707)
                     );
-                    vec3 accum = col;
-                    float totalW = 1.0;
-                    for (int k = 0; k < 8; k++) {
-                        vec2 tapUv = clamp(uv + dirs[k] * bokehR * pxScale, 0.002, 0.998);
+                    vec3 accum = col * 0.75;
+                    float totalW = 0.75;
+                    for (int k = 0; k < 12; k++) {
+                        vec2 tapUv = clamp(uv + taps[k] * bokehR * pxScale, 0.002, 0.998);
                         float tapRawD = texture(MainDepthSampler, tapUv).r;
                         float tapZ = isSkyDepth(tapRawD) ? 256.0 : linearizeViewZ(tapRawD);
                         // Reject foreground gun/scope taps so dark scope silhouettes never bleed halos onto background!
                         if (tapZ > 1.25) {
-                            accum += texture(InSampler, tapUv).rgb;
-                            totalW += 1.0;
+                            float w = (k < 4) ? 1.15 : 0.92;
+                            accum += texture(InSampler, tapUv).rgb * w;
+                            totalW += w;
                         }
                     }
                     col = mix(col, accum / totalW, blurMix);

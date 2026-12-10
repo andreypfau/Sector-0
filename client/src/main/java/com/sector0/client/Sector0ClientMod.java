@@ -56,7 +56,11 @@ import com.sector0.client.radio.ui.TacticalRadioPipRenderer;
 import com.sector0.client.radio.ui.TacticalRadioScreen;
 import com.sector0.client.radio.ui.VehicleRadioScreen;
 import com.sector0.client.render.MedicalShaderBridge;
+import com.sector0.client.render.Sector0AtmosphereBridge;
+import com.sector0.client.render.Sector0AtmosphereState;
 import com.sector0.client.render.Sector0ShaderBridge;
+import com.sector0.client.render.Sector0ShadowRenderer;
+import com.sector0.client.render.Sector0WaterRenderer;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.render.Sector0WorldRenderer.LevelSolidBlockQuery;
 import com.sector0.client.state.ClientWorldState;
@@ -79,6 +83,7 @@ import com.sector0.client.vfx.DecalTextureAtlas;
 import com.sector0.client.vfx.HumanoidRagdollSolver;
 import com.sector0.client.vfx.MuzzleBlastPool;
 import com.sector0.client.vfx.RagdollNpcManager;
+import com.sector0.client.vfx.Sector0AmbientVfxController;
 import com.sector0.client.vfx.Sector0ParticleEmitter;
 import com.sector0.client.vfx.Sector0VfxRenderer;
 import com.sector0.client.vfx.ShellCasingPool;
@@ -110,6 +115,9 @@ import net.fabricmc.fabric.api.client.item.v1.ItemTooltipCallback;
 import net.fabricmc.fabric.api.client.rendering.v1.PictureInPictureRendererRegistry;
 import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderEvents;
 import net.fabricmc.fabric.api.creativetab.v1.FabricCreativeModeTab;
+import net.fabricmc.fabric.api.resource.v1.ResourceLoader;
+import net.fabricmc.fabric.api.resource.v1.pack.PackActivationType;
+import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.resolver.ServerAddress;
@@ -501,6 +509,14 @@ public final class Sector0ClientMod implements ClientModInitializer {
 
 	@Override
 	public void onInitializeClient() {
+		FabricLoader.getInstance().getModContainer(MOD_ID).ifPresent(container ->
+			ResourceLoader.registerBuiltinPack(
+				Identifier.fromNamespaceAndPath(MOD_ID, "vanilla_plus_atmosphere"),
+				container,
+				Component.literal("Sector-0 Vanilla+ Atmosphere"),
+				PackActivationType.DEFAULT_ENABLED
+			)
+		);
 		registerCreativeTabs();
 		Sector0Network.register(WORLD_STATE);
 		Sector0WorldRenderer.setFlirActiveSupplier(
@@ -620,6 +636,8 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		});
 		WORLD_STATE.addClearListener(BlastWaveScheduler.shared()::clear);
 		WORLD_STATE.addClearListener(ConcussionController.shared()::reset);
+		WORLD_STATE.addClearListener(Sector0AtmosphereState.shared()::reset);
+		WORLD_STATE.addClearListener(Sector0WaterRenderer::clearCache);
 		WORLD_STATE.addClearListener(ColdBreathController.shared()::clear);
 		WORLD_STATE.addClearListener(SupersonicCrackSolver.shared()::clear);
 		WORLD_STATE.addClearListener(WeaponShaderBridge::reset);
@@ -723,6 +741,9 @@ public final class Sector0ClientMod implements ClientModInitializer {
 			RADIO_UDP_CLIENT.close();
 			RADIO_AUDIO_MIXER.clear();
 			Sector0ShaderBridge.close();
+			Sector0AtmosphereBridge.close();
+			Sector0ShadowRenderer.close();
+			Sector0WaterRenderer.close();
 			UavSignalShaderBridge.close();
 			MedicalShaderBridge.close();
 			WeaponShaderBridge.close();
@@ -983,6 +1004,14 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		for (WeaponShotBroadcast shot : WORLD_STATE.drainPendingWeaponShots()) {
 			double[] muzzle = shot.muzzleWorld().clone();
 			float[] vel = shot.velocity();
+			if (client.player != null) {
+				double sdx = muzzle[0] - client.player.getX();
+				double sdy = muzzle[1] - client.player.getY();
+				double sdz = muzzle[2] - client.player.getZ();
+				if (sdx * sdx + sdy * sdy + sdz * sdz < 40.0 * 40.0) {
+					Sector0AtmosphereState.shared().addCombatHazeImpulse(0.014f);
+				}
+			}
 			boolean isLocalShooter = localId != Integer.MIN_VALUE && shot.shooterEntityId() == localId;
 			if (isLocalShooter && ws.hasLastMuzzleTransform()) {
 				double[] liveLocal = ws.lastMuzzleWorldPos();
@@ -1109,6 +1138,17 @@ public final class Sector0ClientMod implements ClientModInitializer {
 		}
 		for (WeaponBulletImpact impact : WORLD_STATE.drainPendingWeaponImpacts()) {
 			MUZZLE_BLAST_POOL.onWeaponBulletImpact(impact, solidQuery);
+			if (client.level != null) {
+				double[] ip = impact.pos();
+				BlockPos bp = BlockPos.containing(ip[0], ip[1], ip[2]);
+				if (client.level.getFluidState(bp).is(net.minecraft.tags.FluidTags.WATER)
+					|| client.level.getFluidState(bp.below()).is(net.minecraft.tags.FluidTags.WATER)) {
+					Sector0AmbientVfxController.emitWaterImpactSplash(
+						MUZZLE_BLAST_POOL, Sector0AtmosphereState.shared(),
+						ip[0], ip[1], ip[2], 0.45f, (int) (vfxNowMs & 0x7FFF)
+					);
+				}
+			}
 			if (impact.materialClass() == 8) {
 				double[] pos = impact.pos();
 				float[] norm = impact.normal();

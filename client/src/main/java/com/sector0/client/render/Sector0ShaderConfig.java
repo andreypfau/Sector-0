@@ -16,9 +16,9 @@ import net.fabricmc.loader.api.FabricLoader;
 public final class Sector0ShaderConfig {
 	public enum ShaderTier {
 		OFF("Выкл (Ванилла)", "0.0 мс", null, 0, false, false),
-		LOW("Низкий", "< 0.6 мс", "cinema_low", 0, false, false),
-		MEDIUM("Средний", "< 1.4 мс", "cinema_medium", 5, true, false),
-		HIGH("Высокий (Ультра)", "< 2.5 мс", "cinema_high", 8, true, true);
+		LOW("Низкий", "< 1.0 мс", "cinema_low", 0, false, false),
+		MEDIUM("Средний", "< 2.2 мс", "cinema_medium", 5, true, false),
+		HIGH("Высокий (Ультра)", "< 3.8 мс", "cinema_high", 8, true, true);
 
 		private final String label;
 		private final String budgetHint;
@@ -90,6 +90,9 @@ public final class Sector0ShaderConfig {
 	private static volatile boolean dynamicLightsEnabled = true;
 	private static volatile boolean bloomEnabled = true;
 	private static volatile boolean atmosphereEnabled = true;
+	private static volatile boolean sunRaysAndWeatherEnabled = true;
+	private static volatile boolean waterReflectionsEnabled = true;
+	private static volatile boolean entityShadowsEnabled = true;
 	private static volatile boolean scopePeripheralDofEnabled = true;
 	private static volatile boolean showFirstPersonBody = true;
 	private static volatile boolean loaded;
@@ -113,6 +116,9 @@ public final class Sector0ShaderConfig {
 			dynamicLightsEnabled = Boolean.parseBoolean(props.getProperty("dynamicLights", "true"));
 			bloomEnabled = Boolean.parseBoolean(props.getProperty("bloom", "true"));
 			atmosphereEnabled = Boolean.parseBoolean(props.getProperty("atmosphere", "true"));
+			sunRaysAndWeatherEnabled = Boolean.parseBoolean(props.getProperty("sunRaysAndWeather", "true"));
+			waterReflectionsEnabled = Boolean.parseBoolean(props.getProperty("waterReflections", "true"));
+			entityShadowsEnabled = Boolean.parseBoolean(props.getProperty("entityShadows", "true"));
 			scopePeripheralDofEnabled = Boolean.parseBoolean(props.getProperty("scopePeripheralDof", "true"));
 			showFirstPersonBody = Boolean.parseBoolean(props.getProperty("showFirstPersonBody", "true"));
 		} catch (IOException ignored) {
@@ -130,6 +136,9 @@ public final class Sector0ShaderConfig {
 		props.setProperty("dynamicLights", Boolean.toString(dynamicLightsEnabled));
 		props.setProperty("bloom", Boolean.toString(bloomEnabled));
 		props.setProperty("atmosphere", Boolean.toString(atmosphereEnabled));
+		props.setProperty("sunRaysAndWeather", Boolean.toString(sunRaysAndWeatherEnabled));
+		props.setProperty("waterReflections", Boolean.toString(waterReflectionsEnabled));
+		props.setProperty("entityShadows", Boolean.toString(entityShadowsEnabled));
 		props.setProperty("scopePeripheralDof", Boolean.toString(scopePeripheralDofEnabled));
 		props.setProperty("showFirstPersonBody", Boolean.toString(showFirstPersonBody));
 		try {
@@ -197,6 +206,39 @@ public final class Sector0ShaderConfig {
 		save();
 	}
 
+	public static boolean sunRaysAndWeatherEnabled() {
+		ensureLoaded();
+		return sunRaysAndWeatherEnabled;
+	}
+
+	public static void setSunRaysAndWeatherEnabled(boolean enabled) {
+		ensureLoaded();
+		sunRaysAndWeatherEnabled = enabled;
+		save();
+	}
+
+	public static boolean waterReflectionsEnabled() {
+		ensureLoaded();
+		return waterReflectionsEnabled;
+	}
+
+	public static void setWaterReflectionsEnabled(boolean enabled) {
+		ensureLoaded();
+		waterReflectionsEnabled = enabled;
+		save();
+	}
+
+	public static boolean entityShadowsEnabled() {
+		ensureLoaded();
+		return entityShadowsEnabled;
+	}
+
+	public static void setEntityShadowsEnabled(boolean enabled) {
+		ensureLoaded();
+		entityShadowsEnabled = enabled;
+		save();
+	}
+
 	public static boolean scopePeripheralDofEnabled() {
 		ensureLoaded();
 		return scopePeripheralDofEnabled;
@@ -229,6 +271,9 @@ public final class Sector0ShaderConfig {
 		dynamicLightsEnabled = true;
 		bloomEnabled = true;
 		atmosphereEnabled = true;
+		sunRaysAndWeatherEnabled = true;
+		waterReflectionsEnabled = true;
+		entityShadowsEnabled = true;
 		scopePeripheralDofEnabled = true;
 		showFirstPersonBody = true;
 		save();

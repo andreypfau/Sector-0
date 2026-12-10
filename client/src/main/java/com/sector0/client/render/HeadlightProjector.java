@@ -186,6 +186,20 @@ public final class HeadlightProjector {
 		double camX, double camY, double camZ,
 		float nightFactor
 	) {
+		submitDynamicLights(
+			headlights, hullBones, vehicleX, vehicleY, vehicleZ, chassisRot, camX, camY, camZ, nightFactor, 0
+		);
+	}
+
+	public static void submitDynamicLights(
+		List<HeadlightDef> headlights,
+		Map<String, Matrix4f> hullBones,
+		double vehicleX, double vehicleY, double vehicleZ,
+		Quaternionf chassisRot,
+		double camX, double camY, double camZ,
+		float nightFactor,
+		int ownerVehicleId
+	) {
 		if (headlights == null || headlights.isEmpty() || hullBones == null || chassisRot == null) {
 			return;
 		}
@@ -223,7 +237,8 @@ public final class HeadlightProjector {
 				outerHalfRad,
 				rangeM,
 				1.0f, 0.94f, 0.80f,
-				intensity
+				intensity,
+				ownerVehicleId
 			);
 		}
 	}
@@ -238,6 +253,16 @@ public final class HeadlightProjector {
 		double camX, double camY, double camZ,
 		float nightFactor
 	) {
+		submitTacticalFlashlightDynamicLight(wx, wy, wz, dirX, dirY, dirZ, camX, camY, camZ, nightFactor, 0);
+	}
+
+	public static void submitTacticalFlashlightDynamicLight(
+		double wx, double wy, double wz,
+		float dirX, float dirY, float dirZ,
+		double camX, double camY, double camZ,
+		float nightFactor,
+		int ownerEntityId
+	) {
 		float night = Float.isFinite(nightFactor) ? Math.clamp(nightFactor, 0.0f, 1.0f) : 0.5f;
 		float intensity = TACTICAL_FLASHLIGHT_INTENSITY * (0.28f + 0.72f * night);
 		Sector0ShaderBridge.addSpotLight(
@@ -247,7 +272,8 @@ public final class HeadlightProjector {
 			(float) Math.toRadians(TACTICAL_FLASHLIGHT_HALF_DEG),
 			TACTICAL_FLASHLIGHT_RANGE_M,
 			TACTICAL_DIODE_R, TACTICAL_DIODE_G, TACTICAL_DIODE_B,
-			intensity
+			intensity,
+			ownerEntityId
 		);
 	}
 

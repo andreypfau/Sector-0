@@ -118,6 +118,7 @@ mcrs_minecraft_core = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab
 mcrs_minecraft_datapack = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
 mcrs_minecraft_dimension = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
 mcrs_minecraft_dimension_environment = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_entity = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
 mcrs_minecraft_entity_key = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
 mcrs_minecraft_game_mode = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808", features = ["bevy"] }
 mcrs_minecraft_heightmap = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808", default-features = false }

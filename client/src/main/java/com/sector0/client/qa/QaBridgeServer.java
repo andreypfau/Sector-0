@@ -441,6 +441,7 @@ public final class QaBridgeServer {
 		CONTROL_STATE.apply(cmd, System.currentTimeMillis());
 
 		Integer hotbarSlot = optInt(body, "hotbarSlot");
+		String shaderTier = optString(body, "shaderTier");
 		double[] swapSlots = optDoubleArray(body, "swapSlots", 2);
 		double[] guiMove = optDoubleArray(body, "guiMove", 2);
 		double[] guiClick = optDoubleArray(body, "guiClick", 2);
@@ -454,6 +455,12 @@ public final class QaBridgeServer {
 		if (client != null) {
 			client.execute(() -> {
 				client.getFramerateLimitTracker().onInputReceived();
+				if (shaderTier != null && !shaderTier.isBlank()) {
+					var parsed = com.sector0.client.render.Sector0ShaderConfig.ShaderTier.parseOrDefault(shaderTier, null);
+					if (parsed != null) {
+						com.sector0.client.render.Sector0ShaderConfig.setTier(parsed);
+					}
+				}
 				if (cmd.closeScreen() && client.player == null) {
 					client.gui.setScreen(null);
 				}

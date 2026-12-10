@@ -12,6 +12,7 @@ import com.sector0.client.model.VehicleSpec.OpticDef;
 import com.sector0.client.qa.QaBridgeServer;
 import com.sector0.client.radio.EquipmentWorldRenderer;
 import com.sector0.client.render.MedicalShaderBridge;
+import com.sector0.client.render.Sector0ShadowRenderer;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.uav.UavCameraState;
 import com.sector0.client.uav.UavSignalShaderBridge;
@@ -55,6 +56,13 @@ public abstract class GameRendererMixin {
 		EquipmentWorldRenderer.stepMedicalAndProvisionAnimationsUnconditional(this.minecraft);
 		Sector0ClientMod.gearClientState().stepRenderFrame(frameNs, Sector0ClientMod.worldState(), this.minecraft);
 		Sector0ClientMod.parkourController().stepRenderFrame(frameNs);
+	}
+
+	@Inject(method = "preparePostEffects(Ljava/util/List;)V", at = @At("HEAD"))
+	private void sector0$ensureShadowAtlasRegistered(List<Identifier> requested, CallbackInfo ci) {
+		if (this.minecraft != null && this.minecraft.getTextureManager() != null) {
+			Sector0ShadowRenderer.ensureRegistered(this.minecraft.getTextureManager());
+		}
 	}
 
 	@Inject(method = "update(Lnet/minecraft/client/DeltaTracker;)V", at = @At("TAIL"))

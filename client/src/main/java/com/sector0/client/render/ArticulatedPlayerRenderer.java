@@ -37,6 +37,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.model.geom.ModelPart;
 import net.minecraft.client.model.player.PlayerModel;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.renderer.SubmitNodeCollector;
 import net.minecraft.client.renderer.entity.state.AvatarRenderState;
@@ -969,6 +970,23 @@ public final class ArticulatedPlayerRenderer {
 		);
 	}
 
+	private static final Map<Integer, LastSolvedAvatar> LAST_SOLVED_3P_BY_ENTITY = new ConcurrentHashMap<>();
+	private static final AvatarRenderState SHADOW_AVATAR_STATE = new AvatarRenderState();
+
+	private record LastSolvedAvatar(
+		long frameNs,
+		ArticulatedSkeleton11 skel,
+		float effectiveBodyYaw,
+		float scale,
+		boolean slim,
+		PoseInput input,
+		WeaponWorldRenderer.PreparedThirdPersonWeapon preparedWeapon,
+		boolean gearHandsBusy,
+		boolean parkour3P,
+		String gearHeldHint
+	) {
+	}
+
 	/**
 	 * Renders a 3rd-person articulated player (local F5 or remote peer) with 11-bone bending joints,
 	 * segmented vanilla/dyed armor, and migrated {@code Sector0EquipmentLayer}.
@@ -1132,6 +1150,15 @@ public final class ArticulatedPlayerRenderer {
 			fullMask, false, packedLight, hurtTint
 		);
 		String gearHeldHint = resolvePeerHeldVisualId(state, worldState);
+		if (!isGuiPreview) {
+			LAST_SOLVED_3P_BY_ENTITY.put(
+				state.id,
+				new LastSolvedAvatar(
+					Sector0WorldRenderer.frameTimeNs(), skel, effectiveBodyYaw, s, slim, input,
+					preparedWeapon, gearHandsBusy, parkour3P, gearHeldHint
+				)
+			);
+		}
 		GearWorldRenderer.submitArticulatedPlayerGear(
 			poseStack, collector, skel, state.id, false, input.prone(), input.rolling(), packedLight, hurtTint, gearHeldHint
 		);
@@ -1173,6 +1200,296 @@ public final class ArticulatedPlayerRenderer {
 			);
 			poseStack.popPose();
 		}
+	}
+
+	/**
+	 * Emits realistic full-silhouette shadow geometry for EVERY nearby on-foot player during {@code COLLECT_SUBMITS},
+	 * including the local player in 1st person (with full 11 bones + head + helmet/vest/backpack + rifle/attachments +
+	 * Sector-0 equipment + vanilla held items at true feet coordinates) and off-frustum remote peers.
+	 */
+	public static void emitPlayerShadows(
+		PoseStack poseStack,
+		ClientLevel level,
+		ClientWorldState worldState,
+		Vec3 cam,
+		float partialTick,
+		float maxDistM
+	) {
+		if (poseStack == null || level == null || worldState == null || cam == null || !Sector0ShadowRenderer.isCollecting()) {
+			return;
+		}
+		Minecraft mc = Minecraft.getInstance();
+		int localId = mc != null && mc.player != null ? mc.player.getId() : Integer.MIN_VALUE;
+		WeaponClientState ws = Sector0ClientMod.weaponClientState();
+		long frameNs = Sector0WorldRenderer.frameTimeNs();
+		long nowMs = System.currentTimeMillis();
+		double maxDistSq = (double) maxDistM * (double) maxDistM;
+		Sector0ShadowCollector shadowCol = Sector0ShadowRenderer.collector();
+		FirstPersonVisibilityMask fullMask = new FirstPersonVisibilityMask(true, true, true, true);
+		Matrix4f handCamMat = new Matrix4f();
+
+		for (AbstractClientPlayer player : level.players()) {
+			if (player == null || player.isRemoved() || player.isSpectator() || player.isInvisible() || !player.isAlive()) {
+				continue;
+			}
+			int entityId = player.getId();
+			boolean isLocal = entityId == localId;
+			if ((isLocal && worldState.localSeat().isPresent())
+				|| worldState.isPlayerSeated(entityId)
+				|| worldState.isEntityDead(entityId)
+				|| Sector0ClientMod.humanoidRagdollSolver().isPlayerInRagdoll(entityId)) {
+				continue;
+			}
+
+			double px;
+			double py;
+			double pz;
+			var parkourCtrl = isLocal ? Sector0ClientMod.parkourController() : null;
+			if (parkourCtrl != null && parkourCtrl.isActive()) {
+				double[] pkPos = parkourCtrl.evaluatePositionAt(parkourCtrl.progress01());
+				px = pkPos[0];
+				py = pkPos[1];
+				pz = pkPos[2];
+			} else {
+				px = Mth.lerp(partialTick, player.xo, player.getX());
+				py = Mth.lerp(partialTick, player.yo, player.getY());
+				pz = Mth.lerp(partialTick, player.zo, player.getZ());
+			}
+			double dx = px - cam.x;
+			double dy = py - cam.y;
+			double dz = pz - cam.z;
+			if (dx * dx + dy * dy + dz * dz > maxDistSq) {
+				continue;
+			}
+
+			AvatarRenderState st = SHADOW_AVATAR_STATE;
+			st.id = entityId;
+			st.isInvisible = false;
+			st.isSpectator = false;
+			st.skin = player.getSkin();
+			if (st.skin == null) {
+				continue;
+			}
+			st.mainArm = player.getMainArm();
+			ItemStack rightStack = st.mainArm == HumanoidArm.RIGHT ? player.getMainHandItem() : player.getOffhandItem();
+			ItemStack leftStack = st.mainArm == HumanoidArm.RIGHT ? player.getOffhandItem() : player.getMainHandItem();
+			st.rightHandItemStack = rightStack;
+			st.leftHandItemStack = leftStack;
+			st.headEquipment = player.getItemBySlot(EquipmentSlot.HEAD);
+			st.chestEquipment = player.getItemBySlot(EquipmentSlot.CHEST);
+			st.legsEquipment = player.getItemBySlot(EquipmentSlot.LEGS);
+			st.feetEquipment = player.getItemBySlot(EquipmentSlot.FEET);
+			st.x = px;
+			st.y = py;
+			st.z = pz;
+			st.scale = player.getScale();
+			st.isCrouching = player.isCrouching();
+			st.isVisuallySwimming = player.isVisuallySwimming();
+			st.isInWater = player.isInWater();
+			st.isFallFlying = player.isFallFlying();
+			st.isPassenger = player.isPassenger();
+			st.bedOrientation = player.getBedOrientation();
+			st.walkAnimationPos = player.walkAnimation.position(partialTick);
+			st.walkAnimationSpeed = player.walkAnimation.speed(partialTick);
+			float rawBodyYaw = Mth.rotLerp(partialTick, player.yBodyRotO, player.yBodyRot);
+			float headYaw = Mth.rotLerp(partialTick, player.yHeadRotO, player.yHeadRot);
+			st.bodyRot = rawBodyYaw;
+			st.yRot = Mth.wrapDegrees(headYaw - rawBodyYaw);
+			st.xRot = Mth.lerp(partialTick, player.xRotO, player.getXRot());
+			st.ageInTicks = player.tickCount + partialTick;
+			st.lightCoords = 0x00F000F0;
+
+			ArticulatedSkeleton11 skel;
+			float effectiveBodyYaw;
+			float scale = st.scale > 0.01f ? st.scale : 1.0f;
+			boolean slim = st.skin.model() == PlayerModelType.SLIM;
+			PoseInput input;
+			WeaponWorldRenderer.PreparedThirdPersonWeapon preparedWeapon;
+			boolean gearHandsBusy;
+			boolean parkour3P;
+			String gearHeldHint;
+
+			LastSolvedAvatar cached = LAST_SOLVED_3P_BY_ENTITY.get(entityId);
+			if (cached != null && cached.frameNs() == frameNs) {
+				skel = cached.skel();
+				effectiveBodyYaw = cached.effectiveBodyYaw();
+				scale = cached.scale();
+				slim = cached.slim();
+				input = cached.input();
+				preparedWeapon = cached.preparedWeapon();
+				gearHandsBusy = cached.gearHandsBusy();
+				parkour3P = cached.parkour3P();
+				gearHeldHint = cached.gearHeldHint();
+			} else {
+				if (isLocal && player instanceof LocalPlayer localPlayer) {
+					float maxBodyLagDeg = ws.isHoldingFirearm() ? 5.0f : 18.0f;
+					float yawDiff = Math.clamp(Mth.wrapDegrees(rawBodyYaw - headYaw), -maxBodyLagDeg, maxBodyLagDeg);
+					effectiveBodyYaw = headYaw + yawDiff;
+					SolidBlockQuery solidQuery = (bx, by, bz) -> !level.getBlockState(new BlockPos(bx, by, bz))
+						.getCollisionShape(level, new BlockPos(bx, by, bz)).isEmpty();
+					input = buildLocalFirstPersonPoseInput(
+						localPlayer, effectiveBodyYaw, st.walkAnimationPos, st.walkAnimationSpeed,
+						Mth.wrapDegrees(headYaw - effectiveBodyYaw), st.xRot, worldState, ws, solidQuery
+					);
+				} else {
+					PoseInput rawInput = buildPoseInput(st, isLocal, localId, worldState, ws, level, false);
+					effectiveBodyYaw = LAST_EFFECTIVE_BODY_YAW_BY_ENTITY.getOrDefault(entityId, rawBodyYaw);
+					float effHeadRel = Mth.wrapDegrees(headYaw - effectiveBodyYaw);
+					input = Math.abs(effHeadRel - rawInput.headYawRelDeg()) > 0.05f
+						? new PoseInput(
+							rawInput.walkPos(), rawInput.walkSpeed01(), effHeadRel, rawInput.headPitchDeg(), rawInput.timeSec(),
+							rawInput.holdingFirearm(), rawInput.holdingItemRight(), rawInput.holdingItemLeft(), rawInput.adsActive(),
+							rawInput.sprinting(), rawInput.tacSprinting(), rawInput.crouching(), rawInput.prone(), rawInput.crawling(),
+							rawInput.rolling(), rawInput.rollProne(), rawInput.airborne(), rawInput.downed(), rawInput.limpMode(),
+							rawInput.actionKind(), rawInput.actionProgress01(), rawInput.rollDirX(), rawInput.rollDirZ(),
+							rawInput.rollProgress01(), rawInput.proneTransition01(), rawInput.kneeTuck01(),
+							rawInput.proneTurnShuffle01(), rawInput.fireKick01(), rawInput.landingCompression01(),
+							rawInput.holdingPistol()
+						)
+						: rawInput;
+				}
+				parkour3P = input.actionKind() >= Sector0Messages.BODY_ACTION_MANTLE_1B
+					&& input.actionKind() <= Sector0Messages.BODY_ACTION_CLIMB_2B;
+				Pose11 pose11 = ArticulatedPlayerPose.solve(input);
+				PlayerGearSync gearSync = worldState.playerGear(entityId).orElse(null);
+				boolean wearingVest = gearSync != null && gearSync.vestId() != null && !gearSync.vestId().isEmpty();
+				pose11 = ArticulatedPlayerPose.applyVestAbductionClearance(
+					pose11, wearingVest, input.holdingFirearm(), input.prone(), input.rolling()
+				);
+				gearHandsBusy = false;
+				if (gearSync != null) {
+					var gAnim = Sector0ClientMod.gearClientState().stateFor(entityId);
+					boolean bpOpen = (gearSync.gearFlags() & Sector0Messages.GEAR_FLAG_BACKPACK_OPEN) != 0
+						&& !gearSync.backpackId().isEmpty();
+					GearClientState.ThirdPersonGearArms gArms = GearClientState.computeThirdPersonGearArms(
+						gearSync.activeActionKind(), gAnim.smoothActionT, bpOpen
+					);
+					if (gArms != null) {
+						gearHandsBusy = true;
+						BonePose t = pose11.torso();
+						BonePose h = pose11.head();
+						pose11 = new Pose11(
+							pose11.pelvis(),
+							new BonePose(t.posX(), t.posY(), t.posZ(), t.rotXDeg() + gArms.torsoPitchBiasDeg(), t.rotYDeg(), t.rotZDeg()),
+							new BonePose(h.posX(), h.posY(), h.posZ(), h.rotXDeg() + gArms.headPitchBiasDeg(), h.rotYDeg(), h.rotZDeg()),
+							gArms.rightArmUpper(), gArms.rightArmLower(), gArms.leftArmUpper(), gArms.leftArmLower(),
+							pose11.rightLegUpper(), pose11.rightLegLower(), pose11.leftLegUpper(), pose11.leftLegLower(),
+							pose11.proneBarrelRoll()
+						);
+					}
+				}
+				if (!gearHandsBusy && !input.holdingFirearm()) {
+					HeldItemPoseLibrary.Context heldCtx = buildHeldItemPoseContext(
+						st, input, isLocal, worldState, Sector0ClientMod.radioClientState(), nowMs
+					);
+					ThirdPersonHeldOverlay heldOverlay = HeldItemPoseLibrary.solve(heldCtx);
+					if (heldOverlay != null) {
+						pose11 = HeldItemPoseLibrary.applyOverlay(pose11, heldOverlay);
+					}
+				}
+				skel = computeSkeletonMatrices(pose11, slim);
+				if (parkour3P) {
+					double[] pkLeft = new double[3];
+					double[] pkRight = new double[3];
+					boolean hasAnchors = isLocal
+						? Sector0ClientMod.parkourController().copyLedgeHandAnchorsWorld(pkLeft, pkRight)
+						: resolveRemoteParkourAnchors(entityId, input.actionKind(), px, py, pz, effectiveBodyYaw, level, pkLeft, pkRight);
+					if (hasAnchors) {
+						skel = applyParkourWorldHandIk(
+							skel, slim, input.actionKind(), input.actionProgress01(),
+							px, py, pz, effectiveBodyYaw, pkLeft, pkRight
+						);
+					}
+				}
+				preparedWeapon = null;
+				if (input.holdingFirearm() && !gearHandsBusy && !parkour3P && !input.downed()) {
+					preparedWeapon = WeaponWorldRenderer.prepareThirdPersonWeaponArticulated(st, skel, input, slim, false);
+					if (preparedWeapon != null) {
+						var p = preparedWeapon.placement();
+						float supportIkBlend = p.twoHanded() ? 1.0f : 0.0f;
+						int actK = input.actionKind();
+						if (!p.twoHanded()
+							&& (actK == Sector0Messages.BODY_ACTION_RELOAD_TAC || actK == Sector0Messages.BODY_ACTION_RELOAD_DRY)) {
+							float u = Math.clamp((input.actionProgress01() - 0.76f) / 0.22f, 0.0f, 1.0f);
+							supportIkBlend = u * u * (3.0f - 2.0f * u);
+						}
+						skel = applyThirdPersonWeaponArmIk(
+							skel, slim,
+							preparedWeapon.rightWristTarget(), preparedWeapon.leftWristTarget(),
+							supportIkBlend, preparedWeapon.leftHandWeapon(),
+							p.rightElbowPole(), p.leftElbowPole()
+						);
+					}
+				}
+				gearHeldHint = resolvePeerHeldVisualId(st, worldState);
+			}
+
+			int casterId = -entityId;
+			SubmitNodeCollector shadowCapture = Sector0ShadowCaptureCollector.captureOnly(shadowCol, casterId);
+
+			poseStack.pushPose();
+			poseStack.translate(dx, dy, dz);
+			poseStack.rotateDegrees(Axis.YP, 180.0f - effectiveBodyYaw);
+			if (Math.abs(scale - 1.0f) > 1e-3f) {
+				poseStack.scale(scale, scale, scale);
+			}
+
+			// 1) Full 11-bone articulated body (including head!) + vanilla armor (skip transparent 2nd-layer skin boxes)
+			submitArticulatedBodyAndArmor(
+				poseStack, shadowCapture, skel, st.skin.body().texturePath(), slim,
+				false, false, false, false, false, false,
+				st.headEquipment, st.chestEquipment, st.legsEquipment, st.feetEquipment,
+				fullMask, false, 0x00F000F0, 0xFFFFFFFF
+			);
+			// 2) Full tactical gear (helmet + NVG + vest/plates + backpack) — always firstPersonLocalBody=false so 1P casts helmet/vest shadow!
+			GearWorldRenderer.submitArticulatedPlayerGear(
+				poseStack, shadowCapture, skel, entityId, false, input.prone(), input.rolling(), 0x00F000F0, 0xFFFFFFFF, gearHeldHint
+			);
+			// 3) Held firearm + all mounted attachments (optics, suppressors, magazines, lasers, grips)
+			if (preparedWeapon != null) {
+				WeaponWorldRenderer.submitPreparedThirdPersonWeapon(
+					poseStack, shadowCapture, 0x00F000F0, st, preparedWeapon
+				);
+			} else if (input.holdingFirearm() && !gearHandsBusy && !parkour3P) {
+				ArticulatedHandAnchors anchors = buildHandAnchors(skel, input);
+				WeaponWorldRenderer.submitThirdPersonWeaponArticulated(
+					poseStack, shadowCapture, 0x00F000F0, st, anchors, nowMs
+				);
+			}
+			// 4) Sector-0 held equipment, medical, radio, grenades, UAV controller, goggles
+			EquipmentWorldRenderer.submitThirdPersonArticulatedHeldItems(
+				skel, poseStack, shadowCapture, 0x00F000F0, st,
+				Sector0ClientMod.radioClientState(), worldState, nowMs,
+				gearHandsBusy || parkour3P, input.holdingFirearm(), input.actionKind(), 0xFFFFFFFF, false
+			);
+			// 5) Vanilla Minecraft held items (blocks, swords/tools, shields, bows, crossbows, tridents, torches, generic)
+			if (!gearHandsBusy && !parkour3P) {
+				Matrix4f playerRootMat = poseStack.last().pose();
+				if (!input.holdingFirearm() && isVanillaHeldItem(rightStack)) {
+					handCamMat.set(playerRootMat).mul(skel.rArmLM());
+					shadowCol.emitVanillaHeldItem(rightStack, handCamMat, false, casterId);
+				}
+				if ((!input.holdingFirearm() || input.holdingPistol()) && isVanillaHeldItem(leftStack)) {
+					handCamMat.set(playerRootMat).mul(skel.lArmLM());
+					shadowCol.emitVanillaHeldItem(leftStack, handCamMat, true, casterId);
+				}
+			}
+			poseStack.popPose();
+		}
+	}
+
+	private static boolean isVanillaHeldItem(ItemStack stack) {
+		if (stack == null || stack.isEmpty()) {
+			return false;
+		}
+		String id = EquipmentAssetRegistry.resolveHeldItemId(stack).orElse(null);
+		if (id == null || id.isEmpty()) {
+			return true;
+		}
+		return !WeaponAssetRegistry.isFirearmRelatedItem(id)
+			&& !EquipmentAssetRegistry.isSector0ItemId(id)
+			&& !MedicalAssetRegistry.isMedicalOrProvision(id)
+			&& !EquipmentWorldRenderer.isAnySector0VisualItemId(id);
 	}
 
 	private static String resolvePeerHeldVisualId(AvatarRenderState state, ClientWorldState worldState) {

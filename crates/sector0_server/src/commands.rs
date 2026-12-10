@@ -80,6 +80,9 @@ use crate::weapon_items::{
     ITEM_ID_SVDS, give_single_weapon_kit, give_weapons_loadout,
 };
 use crate::weapon_plugin::WeaponServerRegistry;
+use crate::weather_plugin::{
+    ServerWeatherState, WeatherMode, apply_weather_mode, broadcast_lightning_strike,
+};
 
 const HIT_DAMAGE_ARG: FloatArgument = FloatArgument {
     min: 0.0,
@@ -215,6 +218,8 @@ enum S0Branch {
     GiveWeapons,
     GiveWeapon(&'static str),
     GiveGear,
+    WeatherSet(WeatherMode),
+    WeatherLightning,
     MedPreset {
         target_npc: bool,
         effect: &'static str,
@@ -441,6 +446,23 @@ fn build_s0_command(
         .literal(root, "give_gear")
         .runs(S0Branch::GiveGear)
         .id()?;
+    let weather = r.literal(root, "weather").id()?;
+    let _ = r
+        .literal(weather, "clear")
+        .runs(S0Branch::WeatherSet(WeatherMode::Clear))
+        .id()?;
+    let _ = r
+        .literal(weather, "rain")
+        .runs(S0Branch::WeatherSet(WeatherMode::Rain))
+        .id()?;
+    let _ = r
+        .literal(weather, "thunder")
+        .runs(S0Branch::WeatherSet(WeatherMode::Thunder))
+        .id()?;
+    let _ = r
+        .literal(weather, "lightning")
+        .runs(S0Branch::WeatherLightning)
+        .id()?;
     let med = r.literal(root, "med").id()?;
     for (target_lit, target_npc) in [("self", false), ("npc", true)] {
         let t_node = r.literal(med, target_lit).id()?;
@@ -522,6 +544,7 @@ struct S0RadioWorld<'w, 's> {
     radio_state: Option<ResMut<'w, RadioServerState>>,
     jammer_registry: Option<Res<'w, EwJammerRegistry>>,
     weapon_registry: Option<Res<'w, WeaponServerRegistry>>,
+    weather_state: Option<ResMut<'w, ServerWeatherState>>,
     uav_registry: Option<ResMut<'w, UavRegistry>>,
     uav_catalog: Option<Res<'w, UavCatalog>>,
     custom_data: Query<'w, 's, &'static CustomData>,
@@ -1895,6 +1918,62 @@ fn run_s0_command(
             );
             Ok(active_uavs as i32)
         }
+        S0Branch::WeatherSet(mode) => {
+            let Some(weather_state) = radio.weather_state.as_deref_mut() else {
+                return Err(CommandFailure(Text::text(
+                    "Подсистема погоды не инициализирована",
+                )));
+            };
+            let sessions: Vec<PlayerSession> = world
+                .players
+                .iter()
+                .map(|(_, o, _, _, _, _, _)| o.0)
+                .collect();
+            apply_weather_mode(weather_state, mode, &sessions, &mut world.packets);
+            output.success(
+                &call.invocation,
+                format!("Погода установлена: {}", mode.display_name()).into_text(),
+                Feedback::SourceAndOperators,
+            );
+            Ok(1)
+        }
+        S0Branch::WeatherLightning => {
+            let Some(weather_state) = radio.weather_state.as_deref_mut() else {
+                return Err(CommandFailure(Text::text(
+                    "Подсистема погоды не инициализирована",
+                )));
+            };
+            let strike_pos = caller_session
+                .and_then(|s| world.players.iter().find(|(_, o, _, _, _, _, _)| o.0 == s))
+                .map(|(_, _, tf, _, _, _, _)| {
+                    let yaw = f64::from(tf.rotation.yaw()).to_radians();
+                    bevy_math::DVec3::new(
+                        tf.translation.x - yaw.sin() * 28.0,
+                        tf.translation.y,
+                        tf.translation.z + yaw.cos() * 28.0,
+                    )
+                })
+                .unwrap_or_else(|| bevy_math::DVec3::new(0.0, f64::from(GROUND_SURFACE_Y), -28.0));
+            let sessions: Vec<PlayerSession> = world
+                .players
+                .iter()
+                .map(|(_, o, _, _, _, _, _)| o.0)
+                .collect();
+            if !broadcast_lightning_strike(weather_state, strike_pos, &sessions, &mut world.packets)
+            {
+                return Err(CommandFailure(Text::text("Не удалось создать молнию")));
+            }
+            output.success(
+                &call.invocation,
+                format!(
+                    "Молния в ({:.1}, {:.1}, {:.1})",
+                    strike_pos.x, strike_pos.y, strike_pos.z
+                )
+                .into_text(),
+                Feedback::SourceAndOperators,
+            );
+            Ok(1)
+        }
     }
 }
 
@@ -2207,6 +2286,10 @@ mod tests {
             "s0 give_medkit",
             "s0 give_weapons",
             "s0 give_gear",
+            "s0 weather clear",
+            "s0 weather rain",
+            "s0 weather thunder",
+            "s0 weather lightning",
             "s0 med self tox",
             "s0 med self tox 0.9",
             "s0 med self light_bleed right_arm 0.4",

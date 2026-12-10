@@ -45,10 +45,10 @@ void main() {
     float maxC = max(c.r, max(c.g, c.b));
     float minC = min(c.r, min(c.g, c.b));
     float sat = (maxC > 1e-4) ? ((maxC - minC) / maxC) : 0.0;
-    // Emissive-aware threshold: warm fire/muzzle/tracers/molten steel bloom strongly while white daytime clouds stay crisp.
-    float warmth = clamp((c.r - c.b) * 1.4, 0.0, 1.0);
-    float threshold = mix(0.96, 0.62, clamp(sat * 0.55 + warmth * 0.65, 0.0, 1.0));
-    float knee = 0.22;
+    // Emissive-aware threshold: HDR explosions/muzzle/tracers/molten steel bloom strongly while daytime & sunset skies stay crisp.
+    float warmth = clamp((c.r - c.b) * 1.35, 0.0, 1.0);
+    float threshold = mix(0.99, 0.84, clamp(sat * 0.35 + warmth * 0.50, 0.0, 1.0));
+    float knee = 0.16;
     float soft = clamp(maxC - threshold + knee, 0.0, 2.0 * knee);
     soft = (soft * soft) / max(4.0 * knee, 1e-4);
     float contrib = max(soft, maxC - threshold) / max(maxC, 1e-4);

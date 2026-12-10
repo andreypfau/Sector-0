@@ -227,6 +227,10 @@ public final class WeaponShaderBridge {
 		return infantryNvgBinocularFlag;
 	}
 
+	public static boolean isScopeLensActive() {
+		return scopeRadius > 0.04f;
+	}
+
 	public static void tick(float dtS) {
 		if (!Float.isFinite(dtS) || dtS <= 0.0f) {
 			return;

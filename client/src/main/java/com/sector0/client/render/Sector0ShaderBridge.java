@@ -45,11 +45,13 @@ public final class Sector0ShaderBridge {
 		float dirX, dirY, dirZ, cosOuter; // cosOuter <= -1.5 => omnidirectional point light
 		float r, g, b, intensity;
 		float priority;
+		int ownerEntityId;
 
 		void setSpot(
 			float relX, float relY, float relZ, float rangeM,
 			float dirX, float dirY, float dirZ, float cosOuter,
-			float r, float g, float b, float intensity, float priority
+			float r, float g, float b, float intensity, float priority,
+			int ownerEntityId
 		) {
 			this.relX = relX;
 			this.relY = relY;
@@ -64,14 +66,28 @@ public final class Sector0ShaderBridge {
 			this.b = b;
 			this.intensity = intensity;
 			this.priority = priority;
+			this.ownerEntityId = ownerEntityId;
 		}
 
 		void setPoint(
 			float relX, float relY, float relZ, float rangeM,
-			float r, float g, float b, float intensity, float priority
+			float r, float g, float b, float intensity, float priority,
+			int ownerEntityId
 		) {
-			setSpot(relX, relY, relZ, rangeM, 0.0f, -1.0f, 0.0f, -2.0f, r, g, b, intensity, priority);
+			setSpot(relX, relY, relZ, rangeM, 0.0f, -1.0f, 0.0f, -2.0f, r, g, b, intensity, priority, ownerEntityId);
 		}
+
+		public float relX() { return relX; }
+		public float relY() { return relY; }
+		public float relZ() { return relZ; }
+		public float rangeM() { return rangeM; }
+		public float dirX() { return dirX; }
+		public float dirY() { return dirY; }
+		public float dirZ() { return dirZ; }
+		public float cosOuter() { return cosOuter; }
+		public float intensity() { return intensity; }
+		public int ownerEntityId() { return ownerEntityId; }
+		public boolean isSpot() { return cosOuter > -1.5f; }
 	}
 
 	private static final Matrix4f INV_VIEW_PROJ = new Matrix4f();
@@ -80,6 +96,7 @@ public final class Sector0ShaderBridge {
 	private static final PackedLight[] LIGHT_POOL = new PackedLight[64];
 	private static final PackedLight[] SORT_VIEW = new PackedLight[64];
 	private static int pendingLightCount;
+	private static int sortedLightCount;
 
 	private static float frameNightFactor;
 	private static float frameRainLevel;
@@ -91,6 +108,7 @@ public final class Sector0ShaderBridge {
 	private static double frameCamY;
 	private static double frameCamZ;
 	private static boolean frameFirstPersonOnFoot;
+	public static boolean renderingClassicClouds;
 	private static boolean frameHasValidCamera;
 	private static boolean frameUploaded;
 	private static boolean activeThisFrame;
@@ -137,6 +155,7 @@ public final class Sector0ShaderBridge {
 		double camX, double camY, double camZ
 	) {
 		pendingLightCount = 0;
+		sortedLightCount = 0;
 		frameUploaded = false;
 		frameNightFactor = Math.clamp(Float.isFinite(nightFactor) ? nightFactor : 0.0f, 0.0f, 1.0f);
 		frameRainLevel = Math.clamp(Float.isFinite(rainLevel) ? rainLevel : 0.0f, 0.0f, 1.0f);
@@ -221,6 +240,22 @@ public final class Sector0ShaderBridge {
 		float r, float g, float b,
 		float intensity
 	) {
+		addSpotLight(
+			worldX, worldY, worldZ, camX, camY, camZ,
+			dirX, dirY, dirZ, coneHalfAngleRad, rangeM, r, g, b, intensity, 0
+		);
+	}
+
+	public static void addSpotLight(
+		double worldX, double worldY, double worldZ,
+		double camX, double camY, double camZ,
+		float dirX, float dirY, float dirZ,
+		float coneHalfAngleRad,
+		float rangeM,
+		float r, float g, float b,
+		float intensity,
+		int ownerEntityId
+	) {
 		if (pendingLightCount >= LIGHT_POOL.length || intensity <= 0.005f || rangeM <= 0.25f) {
 			return;
 		}
@@ -241,7 +276,7 @@ public final class Sector0ShaderBridge {
 		LIGHT_POOL[pendingLightCount++].setSpot(
 			rx, ry, rz, rangeM,
 			dirX / dLen, dirY / dLen, dirZ / dLen, cosOuter,
-			r, g, b, intensity, priority
+			r, g, b, intensity, priority, ownerEntityId
 		);
 	}
 
@@ -251,6 +286,17 @@ public final class Sector0ShaderBridge {
 		float rangeM,
 		float r, float g, float b,
 		float intensity
+	) {
+		addPointLight(worldX, worldY, worldZ, camX, camY, camZ, rangeM, r, g, b, intensity, 0);
+	}
+
+	public static void addPointLight(
+		double worldX, double worldY, double worldZ,
+		double camX, double camY, double camZ,
+		float rangeM,
+		float r, float g, float b,
+		float intensity,
+		int ownerEntityId
 	) {
 		if (pendingLightCount >= LIGHT_POOL.length || intensity <= 0.005f || rangeM <= 0.25f) {
 			return;
@@ -264,7 +310,7 @@ public final class Sector0ShaderBridge {
 			return;
 		}
 		float priority = (intensity * rangeM) / (3.0f + (float) Math.sqrt(distSq));
-		LIGHT_POOL[pendingLightCount++].setPoint(rx, ry, rz, rangeM, r, g, b, intensity, priority);
+		LIGHT_POOL[pendingLightCount++].setPoint(rx, ry, rz, rangeM, r, g, b, intensity, priority, ownerEntityId);
 	}
 
 	public static Identifier resolveActivePostEffect(Minecraft minecraft, boolean flirActive, boolean nvgActive) {
@@ -279,7 +325,9 @@ public final class Sector0ShaderBridge {
 		}
 		if (!Sector0ShaderConfig.dynamicLightsEnabled()
 			&& !Sector0ShaderConfig.bloomEnabled()
-			&& !Sector0ShaderConfig.atmosphereEnabled()) {
+			&& !Sector0ShaderConfig.atmosphereEnabled()
+			&& !Sector0ShaderConfig.sunRaysAndWeatherEnabled()
+			&& !Sector0ShaderConfig.entityShadowsEnabled()) {
 			activeThisFrame = false;
 			return null;
 		}
@@ -544,16 +592,29 @@ public final class Sector0ShaderBridge {
 		return tier == ShaderTier.HIGH ? 1.0f : (tier == ShaderTier.MEDIUM ? 0.85f : 0.65f);
 	}
 
+	public static int sortedLightCount() {
+		return sortedLightCount;
+	}
+
+	public static PackedLight sortedLight(int index) {
+		if (index < 0 || index >= sortedLightCount) {
+			return null;
+		}
+		return SORT_VIEW[index];
+	}
+
 	static int selectTopLights(int cap) {
 		int n = Math.min(pendingLightCount, LIGHT_POOL.length);
 		if (n == 0) {
+			sortedLightCount = 0;
 			return 0;
 		}
 		System.arraycopy(LIGHT_POOL, 0, SORT_VIEW, 0, n);
 		if (n > cap) {
 			Arrays.sort(SORT_VIEW, 0, n, Comparator.comparingDouble((PackedLight l) -> -l.priority));
 		}
-		return Math.min(n, cap);
+		sortedLightCount = Math.min(n, cap);
+		return sortedLightCount;
 	}
 
 	public static void close() {

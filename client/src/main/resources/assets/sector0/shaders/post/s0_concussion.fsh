@@ -25,6 +25,19 @@ layout(std140) uniform Sector0ShaderData {
     vec4 ConcussionParams; // x=intensity [0..1], y=flash/glare [0..1], z=elapsedS, w=wobbleStrength
 };
 
+layout(std140) uniform Sector0AtmosphereData {
+    vec4 SunDirElev;
+    vec4 SunScreen;
+    vec4 SunColor;
+    vec4 SkyHorizon;
+    vec4 Weather0;
+    vec4 Weather1;         // x=arid01
+    vec4 Combat0;          // x=combatHaze01, y=blastDustVeil01
+    vec4 Optics0;
+    vec4 ShockRing[4];
+    vec4 ShockDepth[4];
+};
+
 layout(location = 0) out vec4 fragColor;
 
 void main() {
@@ -39,7 +52,6 @@ void main() {
     vec3 col;
 
     if (c < 0.002) {
-        // Fast path for localized detonation glare with zero shell-shock concussion.
         centerSample = texture(InSampler, texCoord);
         col = centerSample.rgb;
     } else {
@@ -86,14 +98,25 @@ void main() {
             col = mix(col, acc, blurWeight);
         }
 
-        // 4) Muted desaturation and dark peripheral tunnel vignette.
+        // 4) Peripheral suspended blast-dust veil coupled to concussion & nearby detonations.
+        float dustVeil = clamp(Combat0.y, 0.0, 1.0);
+        if (dustVeil > 0.01) {
+            float dustEdge = smoothstep(0.18, 0.76, rad) * dustVeil * c * 0.34;
+            vec3 dustTone = mix(vec3(0.56, 0.52, 0.46), vec3(0.76, 0.66, 0.50), Weather1.x);
+            dustTone = mix(dustTone, vec3(0.18, 0.18, 0.20), Params0.x);
+            // Active flash illuminates the kicked-up dust veil warmly.
+            dustTone += vec3(0.95, 0.72, 0.38) * (flash * 0.45);
+            col = mix(col, dustTone, clamp(dustEdge, 0.0, 0.42));
+        }
+
+        // 5) Muted desaturation and dark peripheral tunnel vignette.
         float luma = dot(col, vec3(0.299, 0.587, 0.114));
         col = mix(col, vec3(luma), c * 0.55);
         float tunnel = 1.0 - smoothstep(0.26, 0.82, rad) * (0.62 * c);
         col *= tunnel;
     }
 
-    // 5) Blast flash: localized two-tone directional glare when Params2.w >= 0, or full-screen wash when < 0.
+    // 6) Blast flash: localized two-tone directional glare when Params2.w >= 0, or full-screen wash when < 0.
     if (flash >= 0.002) {
         if (Params2.w >= 0.0) {
             float iu = floor(Params2.w);

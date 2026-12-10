@@ -18,6 +18,8 @@ import com.sector0.client.render.HeadlightProjector;
 import com.sector0.client.render.HeadlightProjector.LightQuad;
 import com.sector0.client.render.InterpolationMath;
 import com.sector0.client.render.Sector0ShaderBridge;
+import com.sector0.client.render.Sector0ShadowCollector;
+import com.sector0.client.render.Sector0ShadowRenderer;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.render.Sector0WorldRenderer.LevelSolidBlockQuery;
 import com.sector0.client.state.ClientWorldState;
@@ -401,6 +403,25 @@ public final class Sector0VfxRenderer {
 			}
 			if (hasPlayerRagdolls) {
 				ragdollSolver.collectRenderBoxes(partialTick, npcBoxes);
+			}
+			if (Sector0ShadowRenderer.isCollecting() && !npcBoxes.isEmpty()) {
+				Sector0ShadowCollector shadowCol = Sector0ShadowRenderer.collector();
+				float maxR = Sector0ShadowRenderer.collectRangeM() + 6.0f;
+				double maxRSq = (double) maxR * (double) maxR;
+				Matrix4f ragMat = new Matrix4f();
+				for (RenderBox b : npcBoxes) {
+					double rdx = b.x() - cam.x;
+					double rdy = b.y() - cam.y;
+					double rdz = b.z() - cam.z;
+					if (rdx * rdx + rdy * rdy + rdz * rdz > maxRSq) {
+						continue;
+					}
+					ragMat.translationRotate((float) rdx, (float) rdy, (float) rdz, b.rotation());
+					float hx = b.sizeX() * 0.5f;
+					float hy = b.sizeY() * 0.5f;
+					float hz = b.sizeZ() * 0.5f;
+					shadowCol.emitBox(ragMat, -hx, -hy, -hz, hx, hy, hz, 0);
+				}
 			}
 			collector.submitCustomGeometry(
 				poseStack,

@@ -26,6 +26,7 @@ pub mod uav_plugin;
 pub mod vehicle_plugin;
 pub mod weapon_items;
 pub mod weapon_plugin;
+pub mod weather_plugin;
 
 use bevy_app::{App, Plugin};
 use mcrs_minecraft_engine_world::world::sub_app::{AddDimensionPlugins, DimensionLabel};
@@ -46,6 +47,7 @@ use radio_plugin::Sector0RadioPlugin;
 use uav_plugin::Sector0UavPlugin;
 use vehicle_plugin::Sector0VehiclePlugin;
 use weapon_plugin::Sector0WeaponPlugin;
+use weather_plugin::Sector0WeatherPlugin;
 
 pub(crate) fn add_dimension_scoped_plugin<P: Plugin + Clone>(
     app: &mut App,
@@ -80,6 +82,6 @@ impl Plugin for Sector0ServerPlugin {
             Sector0ProvingGroundPlugin,
             Sector0CommandsPlugin,
         ));
-        app.add_plugins(Sector0GearPlugin);
+        app.add_plugins((Sector0GearPlugin, Sector0WeatherPlugin));
     }
 }
