@@ -452,11 +452,11 @@ public final class Sector0Keybinds {
 	 * at the over-shoulder apex before {@code THROW_FOLLOW_THROUGH (0.15 s)}.
 	 */
 	public static final class GrenadeInputController {
-		public static final float PIN_PULL_DURATION_S = 0.38f;
+		public static final float PIN_PULL_DURATION_S = 0.40f;
 		public static final float COOK_MIN_ELAPSED_S = 0.30f;
-		public static final float PIN_REINSERT_DURATION_S = 0.22f;
-		public static final float THROW_WINDUP_DURATION_S = 0.15f;
-		public static final float THROW_FOLLOW_THROUGH_DURATION_S = 0.15f;
+		public static final float PIN_REINSERT_DURATION_S = 0.24f;
+		public static final float THROW_WINDUP_DURATION_S = 0.18f;
+		public static final float THROW_FOLLOW_THROUGH_DURATION_S = 0.32f;
 		public static final float DEFAULT_TICK_DT_S = 0.05f;
 		private static final float TIME_EPS_S = 1e-4f;
 
@@ -685,7 +685,7 @@ public final class Sector0Keybinds {
 						reinsertStow = false;
 						cooked = false;
 						pendingCook = attackRising;
-						underhand = false;
+						underhand = shiftDown;
 						throwPacketSent = false;
 						if (sender != null) {
 							sender.accept(new ThrowGrenade(startGrenade, 0, eyeArr, dirArr));
@@ -740,6 +740,8 @@ public final class Sector0Keybinds {
 
 					phaseElapsedS += dt;
 					totalPullElapsedS += dt;
+					// Track live Shift hold so holding/releasing Shift smoothly previews underhand bowling windup!
+					underhand = shiftDown;
 					if (attackRising && !cooked) {
 						pendingCook = true;
 					}
@@ -797,6 +799,43 @@ public final class Sector0Keybinds {
 			}
 		}
 	}
+
+	/** Pure grenade peer body-sync resolver (tested headlessly so live peer sync can never silently break again). */
+	public static PlayerMovementEvent resolveGrenadePeerMovementEvent(
+		int movementFlags,
+		GrenadeAnimPhase prevPhase,
+		GrenadeAnimPhase curPhase,
+		boolean prevCooked,
+		boolean curCooked,
+		boolean prevUnderhand,
+		boolean curUnderhand
+	) {
+		if (curPhase == prevPhase && curCooked == prevCooked && curUnderhand == prevUnderhand) {
+			return null;
+		}
+		if (curPhase == GrenadeAnimPhase.PIN_PULLING) {
+			if (!prevCooked && curCooked) {
+				byte uh = curUnderhand ? (byte) 1 : (byte) 0;
+				return new PlayerMovementEvent(movementFlags, Sector0Messages.MOVEMENT_EVENT_GRENADE_COOK, uh, (byte) 0);
+			}
+			if (prevPhase != GrenadeAnimPhase.PIN_PULLING) {
+				return new PlayerMovementEvent(movementFlags, Sector0Messages.MOVEMENT_EVENT_GRENADE_PIN, (byte) 0, (byte) 0);
+			}
+			return null;
+		}
+		if (curPhase == GrenadeAnimPhase.PIN_HELD || curPhase == GrenadeAnimPhase.THROW_WINDUP) {
+			byte uh = curUnderhand ? (byte) 1 : (byte) 0;
+			return new PlayerMovementEvent(movementFlags, Sector0Messages.MOVEMENT_EVENT_GRENADE_COOK, uh, (byte) 0);
+		}
+		if (curPhase == GrenadeAnimPhase.PIN_REINSERTING || curPhase == GrenadeAnimPhase.IDLE) {
+			if (prevPhase == GrenadeAnimPhase.PIN_PULLING || prevPhase == GrenadeAnimPhase.PIN_HELD) {
+				return new PlayerMovementEvent(movementFlags, Sector0Messages.MOVEMENT_EVENT_GRENADE_CANCEL, (byte) 0, (byte) 0);
+			}
+		}
+		return null;
+	}
+
+	private static final Consumer<ThrowGrenade> LIVE_GRENADE_SENDER = Sector0Network::send;
 
 	public static GrenadeInputController grenadeController() {
 		return GRENADE_CONTROLLER;
@@ -1675,7 +1714,7 @@ public final class Sector0Keybinds {
 				eyePos.x, eyePos.y, eyePos.z,
 				(float) lookVec.x, (float) lookVec.y, (float) lookVec.z,
 				useDown, useRising, attackDown, attackRising, shiftDown, cancelRepairClicked,
-				Sector0Network::send
+				LIVE_GRENADE_SENDER
 			);
 			if (EquipmentAssetRegistry.isGrenadeItemId(heldItemId) || GRENADE_CONTROLLER.isBlockingVanillaControls()) {
 				while (client.options.keyAttack.consumeClick()) {}
@@ -3727,7 +3766,8 @@ public final class Sector0Keybinds {
 		boolean cancelRepairClicked,
 		Consumer<ThrowGrenade> sender
 	) {
-		Consumer<ThrowGrenade> netSend = sender != null ? sender : Sector0Network::send;
+		Consumer<ThrowGrenade> netSend = sender != null ? sender : LIVE_GRENADE_SENDER;
+		boolean liveNetworkSync = (sender == null || sender == LIVE_GRENADE_SENDER);
 		String prevId = GRENADE_CONTROLLER.activeGrenadeId();
 		GrenadeAnimPhase prevPhase = GRENADE_CONTROLLER.phase();
 		boolean prevCooked = GRENADE_CONTROLLER.isCooked();
@@ -3747,19 +3787,15 @@ public final class Sector0Keybinds {
 		GrenadeAnimPhase curPhase = GRENADE_CONTROLLER.phase();
 		boolean curCooked = GRENADE_CONTROLLER.isCooked();
 		boolean curUnderhand = GRENADE_CONTROLLER.isUnderhand();
-		// Sync 3P grenade pin-pull / overhand cook / underhand windup / cancel across peers (live network mode only).
-		if (sender == null && (curPhase != prevPhase || curCooked != prevCooked || curUnderhand != prevUnderhand)) {
+		// Sync 3P grenade pin-pull / overhand cook / live Shift underhand windup / cancel across peers (live mode!).
+		if (liveNetworkSync) {
 			WeaponClientState ws = Sector0ClientMod.weaponClientState();
-			int flags = buildCurrentMovementFlags(ws);
-			if (curPhase == GrenadeAnimPhase.PIN_PULLING) {
-				Sector0Network.send(new PlayerMovementEvent(flags, Sector0Messages.MOVEMENT_EVENT_GRENADE_PIN, (byte) 0, (byte) 0));
-			} else if (curPhase == GrenadeAnimPhase.PIN_HELD || curPhase == GrenadeAnimPhase.THROW_WINDUP) {
-				byte uh = (curUnderhand || (curPhase == GrenadeAnimPhase.PIN_HELD && shiftDown)) ? (byte) 1 : (byte) 0;
-				Sector0Network.send(new PlayerMovementEvent(flags, Sector0Messages.MOVEMENT_EVENT_GRENADE_COOK, uh, (byte) 0));
-			} else if (curPhase == GrenadeAnimPhase.PIN_REINSERTING || curPhase == GrenadeAnimPhase.IDLE) {
-				if (prevPhase == GrenadeAnimPhase.PIN_PULLING || prevPhase == GrenadeAnimPhase.PIN_HELD) {
-					Sector0Network.send(new PlayerMovementEvent(flags, Sector0Messages.MOVEMENT_EVENT_GRENADE_CANCEL, (byte) 0, (byte) 0));
-				}
+			PlayerMovementEvent peerEvt = resolveGrenadePeerMovementEvent(
+				buildCurrentMovementFlags(ws),
+				prevPhase, curPhase, prevCooked, curCooked, prevUnderhand, curUnderhand
+			);
+			if (peerEvt != null) {
+				Sector0Network.send(peerEvt);
 			}
 		}
 	}
@@ -4160,8 +4196,16 @@ public final class Sector0Keybinds {
 		}
 		ParkourController parkour = Sector0ClientMod.parkourController();
 		boolean wasParkourActive = parkour.isActive();
+		double[] prevRenderPos = wasParkourActive ? parkour.evaluatePositionAt(parkour.progress01()) : null;
 		double[] parkourPos = parkour.step(1.0f / 20.0f, solid);
 		if (parkourPos != null) {
+			if (wasParkourActive && !parkour.isActive() && prevRenderPos != null) {
+				// Anchor xo/yo/zo to the last 144 Hz rendered parkour position so final-tick handoff
+				// into vanilla Mth.lerp(partialTick, xo, x) has ZERO backward/upward pop!
+				client.player.xo = prevRenderPos[0];
+				client.player.yo = prevRenderPos[1];
+				client.player.zo = prevRenderPos[2];
+			}
 			client.player.setPos(parkourPos[0], parkourPos[1], parkourPos[2]);
 			client.player.setDeltaMovement(0.0, 0.0, 0.0);
 			client.player.resetFallDistance();
@@ -4173,6 +4217,11 @@ public final class Sector0Keybinds {
 			}
 		}
 		if (wasParkourActive && !parkour.isActive()) {
+			float exitMps = parkour.exitMomentumMps();
+			if (exitMps > 0.1f) {
+				double tickCarry = exitMps / 20.0;
+				client.player.setDeltaMovement(parkour.dirX() * tickCarry, 0.0, parkour.dirZ() * tickCarry);
+			}
 			Sector0ClientMod.weaponClientState().triggerParkourFinishRaise();
 		}
 	}

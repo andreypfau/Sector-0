@@ -32,6 +32,7 @@ public abstract class KeyboardInputMixin extends ClientInput {
 				|| det.posture() != com.sector0.client.vfx.HumanoidRagdollSolver.POSTURE_NORMAL)
 			.orElse(false);
 		if (worldState.localSeat().isPresent()
+			|| Sector0ClientMod.parkourController().isActive()
 			|| UavCameraState.shared().shouldSuppressVanillaControls()
 			|| lockedMedical) {
 			this.keyPresses = Input.EMPTY;

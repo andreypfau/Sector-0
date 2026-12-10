@@ -549,7 +549,7 @@ class UavCameraAndInputTest {
 			assertFalse(Sector0Keybinds.isGrenadePinActive());
 			assertEquals(GrenadeHandPose.IDLE, EquipmentWorldRenderer.resolveEntityGrenadeHandPose(LOCAL_PLAYER_ID, true, null, 0L));
 
-			// (b) Hold RMB to pull pin, release RMB -> winds up 0.15s -> emits ThrowHigh (2) at apex, spawns spoon debris, clears pose cleanly.
+			// (b) Hold RMB to pull pin, release RMB -> winds up 0.18s -> emits ThrowHigh (2) at apex, spawns spoon debris, clears pose cleanly.
 			sent.clear();
 			Sector0Keybinds.stepOnFootGrenade(
 				EquipmentAssetRegistry.ID_F1_GRENADE, 0, 1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
@@ -559,7 +559,7 @@ class UavCameraAndInputTest {
 				EquipmentAssetRegistry.ID_F1_GRENADE, 0, 1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
 				false, false, false, false, false, false, sent::add
 			);
-			for (int tick = 0; tick < 3; tick++) {
+			for (int tick = 0; tick < 4; tick++) {
 				Sector0Keybinds.stepOnFootGrenade(
 					EquipmentAssetRegistry.ID_F1_GRENADE, 0, 1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
 					false, false, false, false, false, false, sent::add
@@ -571,8 +571,8 @@ class UavCameraAndInputTest {
 			assertEquals(1, EquipmentWorldRenderer.activeGrenadeSpoonDebris().size());
 			assertEquals(GrenadeHandPose.IDLE, EquipmentWorldRenderer.resolveEntityGrenadeHandPose(LOCAL_PLAYER_ID, true, null, 0L));
 
-			// Finish follow-through cleanly before next case.
-			for (int tick = 0; tick < 3; tick++) {
+			// Finish 0.32s follow-through cleanly before next case.
+			for (int tick = 0; tick < 7; tick++) {
 				Sector0Keybinds.stepOnFootGrenade(
 					EquipmentAssetRegistry.ID_F1_GRENADE, 0, 1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
 					false, false, false, false, false, false, sent::add

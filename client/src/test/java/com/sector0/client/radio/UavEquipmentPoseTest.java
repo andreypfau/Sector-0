@@ -207,8 +207,8 @@ class UavEquipmentPoseTest {
 	@Test
 	void animatesGrenadePinPullOver042sHidesSpoonAndSpawnsSpinningDebris() {
 		assertEquals(0.0f, EquipmentWorldRenderer.computeGrenadePinPullProgress(0.0f), 1e-5f);
-		assertEquals(0.5f, EquipmentWorldRenderer.computeGrenadePinPullProgress(0.21f), 1e-3f);
-		assertEquals(1.0f, EquipmentWorldRenderer.computeGrenadePinPullProgress(0.42f), 1e-5f);
+		assertEquals(0.5f, EquipmentWorldRenderer.computeGrenadePinPullProgress(0.20f), 1e-3f);
+		assertEquals(1.0f, EquipmentWorldRenderer.computeGrenadePinPullProgress(0.40f), 1e-5f);
 		assertEquals(1.0f, EquipmentWorldRenderer.computeGrenadePinPullProgress(1.0f), 1e-5f);
 
 		OrdnanceAssetRegistry ordReg = OrdnanceAssetRegistry.shared();

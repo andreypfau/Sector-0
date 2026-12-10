@@ -88,15 +88,31 @@ public final class ArticulatedPlayerPose {
 	 * can never intrude into the 1P ADS or downward-look camera near-plane.
 	 */
 	public static Pose11 sanitizePoseForFirstPerson(Pose11 pose11, boolean crouching) {
+		return sanitizePoseForFirstPerson(pose11, crouching, false);
+	}
+
+	/**
+	 * Produces a camera-safe 1P body pose that keeps legs, knees, boots, belt, and lower chest
+	 * accurately animated while clamping torso forward lean and yaw twist so upper chest / armor
+	 * can never intrude into the 1P ADS or downward-look camera near-plane. During active parkour,
+	 * wider torso/roll kinematics are preserved because 1P rear clearance is held {@code >= 0.16 m}.
+	 */
+	public static Pose11 sanitizePoseForFirstPerson(Pose11 pose11, boolean crouching, boolean parkour) {
 		if (pose11 == null) {
 			return solve(null);
 		}
 		BonePose t = pose11.torso();
-		float safeTorRX = Math.clamp(t.rotXDeg(), -6.0f, crouching ? 3.5f : 5.0f);
-		float safeTorRY = Math.clamp(t.rotYDeg(), -6.0f, 6.0f);
-		float safeTorRZ = Math.clamp(t.rotZDeg(), -5.0f, 5.0f);
+		float safeTorRX = parkour
+			? Math.clamp(t.rotXDeg(), -10.0f, 22.0f)
+			: Math.clamp(t.rotXDeg(), -6.0f, crouching ? 3.5f : 5.0f);
+		float safeTorRY = parkour
+			? Math.clamp(t.rotYDeg(), -24.0f, 24.0f)
+			: Math.clamp(t.rotYDeg(), -6.0f, 6.0f);
+		float safeTorRZ = parkour
+			? Math.clamp(t.rotZDeg(), -16.0f, 16.0f)
+			: Math.clamp(t.rotZDeg(), -5.0f, 5.0f);
 		BonePose p = pose11.pelvis();
-		float pelDrop = crouching ? -0.04f : 0.0f;
+		float pelDrop = (crouching && !parkour) ? -0.04f : 0.0f;
 		return new Pose11(
 			new BonePose(p.posX(), p.posY() + pelDrop, p.posZ(), p.rotXDeg(), p.rotYDeg(), p.rotZDeg()),
 			new BonePose(t.posX(), t.posY(), t.posZ(), safeTorRX, safeTorRY, safeTorRZ),
@@ -1077,69 +1093,80 @@ public final class ArticulatedPlayerPose {
 				lLegUX = 18.0f * arch;
 				lKnee = 34.0f * arch;
 			} else if (pkAct == Sector0Messages.BODY_ACTION_VAULT_1B) {
-				// Speed-vault over 1-block barrier: left palm plants FIRM & STRAIGHT DOWN onto block top
-				// while body leans right and legs clear cleanly sideways (right arm balances OUTWARD beside hip — NEVER into torso!).
-				float push = Math.clamp((p - 0.30f) / 0.70f, 0.0f, 1.0f);
+				// True lateral Speed Vault: pelvis drops & tilts LEFT (+rotZ) directly over planted left palm
+				// (keeping left shoulder <= 0.74 m from block top -> zero IK detachment!) while legs scissor
+				// horizontally to the RIGHT (+X) and free right arm sweeps outward for athletic counterbalance!
+				float vaultBell = (float) Math.pow(Math.sin(p * Math.PI), 0.85);
+				float push = Math.clamp((p - 0.32f) / 0.68f, 0.0f, 1.0f);
 				float pushSmooth = push * push * (3.0f - 2.0f * push);
-				torRX = 20.0f * arch;
-				torRZ = -18.0f * arch;
-				headRX = Math.clamp(headPitch * 0.40f + 10.0f * arch, -45.0f, 52.0f);
-				lArmUX = -50.0f * (1.0f - 0.62f * pushSmooth) - 8.0f;
+				pelX = 0.20f * vaultBell;
+				pelY = -0.24f * vaultBell;
+				pelRX = 24.0f * vaultBell;
+				pelRY = -22.0f * vaultBell;
+				pelRZ = 46.0f * vaultBell;
+				torRX = 12.0f * vaultBell;
+				torRY = 20.0f * vaultBell;
+				torRZ = 8.0f * vaultBell;
+				headRX = Math.clamp(headPitch * 0.35f + 6.0f * vaultBell, -45.0f, 48.0f);
+				headRY = -8.0f * vaultBell;
+				headRZ = -36.0f * vaultBell;
+				lArmUX = -48.0f * (1.0f - 0.58f * pushSmooth) - 8.0f;
 				lArmUY = 6.0f;
-				lArmUZ = -14.0f * arch;
-				lElbow = 14.0f + 10.0f * arch;
-				rArmUX = -24.0f * (1.0f - pushSmooth) + 16.0f * pushSmooth;
-				rArmUY = -10.0f;
-				rArmUZ = 22.0f * arch;
-				rElbow = 26.0f + 14.0f * arch;
-				rLegUX = -76.0f * arch;
-				rLegUZ = 20.0f * arch;
-				rKnee = 104.0f * arch;
-				lLegUX = -68.0f * arch;
-				lLegUZ = 18.0f * arch;
-				lKnee = 98.0f * arch;
+				lArmUZ = -16.0f * vaultBell;
+				lElbow = 16.0f + 12.0f * vaultBell;
+				rArmUX = -20.0f * (1.0f - pushSmooth) + 26.0f * pushSmooth;
+				rArmUY = -12.0f;
+				rArmUZ = 36.0f * vaultBell;
+				rElbow = 38.0f + 10.0f * vaultBell;
+				rLegUX = -48.0f * vaultBell;
+				rLegUZ = 26.0f * vaultBell;
+				rKnee = 58.0f * vaultBell;
+				lLegUX = -22.0f * vaultBell;
+				lLegUZ = 18.0f * vaultBell;
+				lKnee = 94.0f * vaultBell;
 			} else {
-				// CLIMB_2B (slower, weighty 3-phase pull-up over 2-block wall):
-				// Phase 1 (0..0.28): grab overhead top ledge;
-				// Phase 2 (0.28..0.68): heavy pull-up drawing elbows down & OUTWARD past ribs as chest clears ledge;
-				// Phase 3 (0.68..1.00): plant palms DOWN ONTO wall top and press up onto feet!
+				// CLIMB_2B (weighty 0.92 s 3-phase pull-up over 2-block wall, >= 0.38 m outside face):
+				// Phase 1 (0..0.28): reach overhead & hook fingers onto top rim while knees press toward wall;
+				// Phase 2 (0.28..0.66): heavy pull-up drawing elbows down & OUTWARD (+-22 deg) past ribs;
+				// Phase 3 (0.66..1.00): plant palms ONTO top & hike lead right knee (-78 / 108 deg) onto ledge!
 				float grab = Math.clamp(p / 0.28f, 0.0f, 1.0f);
-				float heave = Math.clamp((p - 0.26f) / 0.42f, 0.0f, 1.0f);
+				float heave = Math.clamp((p - 0.26f) / 0.40f, 0.0f, 1.0f);
 				float heaveSmooth = heave * heave * (3.0f - 2.0f * heave);
-				float press = Math.clamp((p - 0.66f) / 0.34f, 0.0f, 1.0f);
+				float press = Math.clamp((p - 0.64f) / 0.36f, 0.0f, 1.0f);
 				float pressSmooth = press * press * (3.0f - 2.0f * press);
+				float hookPeak = (float) Math.sin(pressSmooth * Math.PI);
 
-				torRX = 6.0f * grab + 20.0f * (float) Math.sin(heaveSmooth * Math.PI) + 16.0f * (1.0f - pressSmooth) * heaveSmooth;
-				headRX = -22.0f * (1.0f - heaveSmooth) + 16.0f * heaveSmooth * (1.0f - pressSmooth);
+				pelRX = 10.0f * (float) Math.sin(heaveSmooth * Math.PI);
+				torRX = 8.0f * grab + 20.0f * (float) Math.sin(heaveSmooth * Math.PI) + 16.0f * (1.0f - pressSmooth) * heaveSmooth;
+				headRX = -22.0f * (1.0f - heaveSmooth) + 14.0f * heaveSmooth * (1.0f - pressSmooth);
 
-				// Smooth 3-stage shoulder pitch: reach up (-132) -> pull down to ledge (-46) -> press down off top (-14)
 				float armPitch;
 				float elb;
 				if (p < 0.28f) {
-					armPitch = -80.0f - 52.0f * grab;
+					armPitch = -84.0f - 48.0f * grab;
 					elb = 20.0f + 16.0f * grab;
-				} else if (p < 0.68f) {
+				} else if (p < 0.66f) {
 					armPitch = -132.0f + 86.0f * heaveSmooth;
-					elb = 36.0f + 36.0f * (float) Math.sin(heaveSmooth * Math.PI) - 10.0f * heaveSmooth;
+					elb = 36.0f + 42.0f * (float) Math.sin(heaveSmooth * Math.PI) - 10.0f * heaveSmooth;
 				} else {
 					armPitch = -46.0f + 32.0f * pressSmooth;
 					elb = 26.0f - 12.0f * pressSmooth;
 				}
-				float pullFlare = 14.0f * (float) Math.sin(heaveSmooth * Math.PI);
+				float pullFlare = 22.0f * (float) Math.sin(heaveSmooth * Math.PI);
 				rArmUX = armPitch;
 				rArmUY = -8.0f;
 				rArmUZ = 8.0f * (1.0f - pressSmooth) + pullFlare;
-				rElbow = Math.clamp(elb, 12.0f, 76.0f);
+				rElbow = Math.clamp(elb, 12.0f, 82.0f);
 				lArmUX = armPitch - 4.0f * (1.0f - heaveSmooth);
 				lArmUY = 8.0f;
 				lArmUZ = -8.0f * (1.0f - pressSmooth) - pullFlare;
-				lElbow = Math.clamp(elb, 12.0f, 76.0f);
+				lElbow = Math.clamp(elb, 12.0f, 82.0f);
 
-				float kick = (float) Math.sin(p * Math.PI * 2.5f);
-				rLegUX = -36.0f * (1.0f - pressSmooth) - 34.0f * (float) Math.sin(pressSmooth * Math.PI) + 14.0f * kick * (1.0f - pressSmooth);
-				rKnee = 64.0f * (1.0f - pressSmooth) + 34.0f * (float) Math.sin(pressSmooth * Math.PI) + 18.0f * Math.max(0.0f, kick);
-				lLegUX = -32.0f * (1.0f - pressSmooth) - 14.0f * kick * (1.0f - pressSmooth);
-				lKnee = 58.0f * (1.0f - pressSmooth) + 18.0f * Math.max(0.0f, -kick);
+				float kick = (float) Math.sin(p * Math.PI * 2.2f);
+				rLegUX = -36.0f * (1.0f - pressSmooth) - 78.0f * hookPeak + 12.0f * kick * (1.0f - pressSmooth);
+				rKnee = Math.clamp(64.0f * (1.0f - pressSmooth) + 108.0f * hookPeak + 14.0f * Math.max(0.0f, kick), 0.0f, 120.0f);
+				lLegUX = -32.0f * (1.0f - pressSmooth) + 22.0f * hookPeak - 12.0f * kick * (1.0f - pressSmooth);
+				lKnee = Math.clamp(58.0f * (1.0f - pressSmooth) + 28.0f * hookPeak + 14.0f * Math.max(0.0f, -kick), 0.0f, 115.0f);
 			}
 		} else if (!in.holdingFirearm()
 			&& (pkAct == Sector0Messages.BODY_ACTION_PUNCH_AIR_R

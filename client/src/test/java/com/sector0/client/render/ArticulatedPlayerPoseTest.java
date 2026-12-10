@@ -706,8 +706,18 @@ final class ArticulatedPlayerPoseTest {
 			"rgd5_grenade", null, true, Sector0Messages.BODY_ACTION_GRENADE_COOK, 0.5f,
 			0, "", 0, 0f, false, true, 1.0f, true, false, false, 0f, 0f, 0f, 0f, 1.0f, false, false, false, 0f
 		));
-		assertTrue(cookOv.rightArmUpper().rotXDeg() < -130.0f,
-			"Overhand grenade cook/windup must cock right arm far back behind shoulder, got " + cookOv.rightArmUpper().rotXDeg());
+		assertTrue(cookOv.rightArmUpper().rotXDeg() <= -102.0f && cookOv.rightArmUpper().rotXDeg() >= -116.0f,
+			"Overhand grenade cook/windup must frame arm overhead at ~-108 deg (readable in 1P & 3P), got " + cookOv.rightArmUpper().rotXDeg());
+		assertTrue(cookOv.rightArmUpper().rotYDeg() >= 14.0f,
+			"Overhand grenade cook must angle arm outward right so grenade never occludes 1P crosshair, got " + cookOv.rightArmUpper().rotYDeg());
+
+		// Continuous seam check: overhand cook -> throw start (ap=0.0) must match smoothly without a 1-frame snap!
+		var throwStart = HeldItemPoseLibrary.solve(HeldItemPoseLibrary.Context.full(
+			"rgd5_grenade", null, true, Sector0Messages.BODY_ACTION_ITEM_THROW, 0.0f,
+			0, "", 0, 0f, false, true, 1.0f, true, false, false, 0f, 0f, 0f, 0f, 1.0f, false, false, false, 0f
+		));
+		assertTrue(Math.abs(throwStart.rightArmUpper().rotXDeg() - cookOv.rightArmUpper().rotXDeg()) < 6.0f,
+			"Overhand cook -> throw start must be continuous without jump");
 
 		var underOv = HeldItemPoseLibrary.solve(HeldItemPoseLibrary.Context.full(
 			"rgd5_grenade", null, true, Sector0Messages.BODY_ACTION_GRENADE_WINDUP_UNDERHAND, 0.5f,

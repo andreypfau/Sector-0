@@ -270,38 +270,51 @@ public final class HeldItemPoseLibrary {
 			);
 		}
 		if (act == Sector0Messages.BODY_ACTION_ITEM_THROW) {
-			float wind = ap < 0.22f ? smoothstep01(ap / 0.22f) : (1.0f - smoothstep01((ap - 0.22f) / 0.16f));
-			float whip = smoothstep01((ap - 0.16f) / 0.34f);
-			float settle = smoothstep01((ap - 0.62f) / 0.38f);
+			// Continuous 3-stage throw arc: ap in [0..0.34] windup apex -> [0.34..0.68] forward whip -> [0.68..1.0] settle
+			// (mirrors local THROW_WINDUP [0..0.34] + THROW_FOLLOW_THROUGH [0.34..1.0] AND remote 0x39 throw with ZERO seam!)
+			boolean onRight = !EquipmentAssetRegistry.isGrenadeItemId(ctx.leftItemId())
+				|| EquipmentAssetRegistry.isGrenadeItemId(ctx.rightItemId());
+			float sign = onRight ? 1.0f : -1.0f;
+			float wind = ap < 0.34f ? smoothstep01(ap / 0.34f) : (1.0f - smoothstep01((ap - 0.34f) / 0.14f));
+			float whip = smoothstep01((ap - 0.32f) / 0.36f);
+			float settle = smoothstep01((ap - 0.68f) / 0.32f);
 			if (ctx.grenadeUnderhand()) {
 				// Underhand bowling scoop throw from behind hip forward-up!
-				float rUX = lerp(lerp(36.0f, -68.0f, whip), -22.0f, settle);
-				float rElb = lerp(lerp(34.0f, 44.0f, whip), 54.0f, settle);
-				float torY = lerp(16.0f, -14.0f, whip) * (1.0f - settle);
+				float tUX = lerp(lerp(32.0f + 8.0f * wind, -68.0f, whip), -20.0f, settle);
+				float tElb = lerp(lerp(34.0f, 42.0f, whip), 52.0f, settle);
+				float torY = sign * lerp(16.0f, -14.0f, whip) * (1.0f - settle);
+				BonePose throwU = BonePose.rot(prone ? -108.0f : tUX, sign * lerp(12.0f, -16.0f, whip), sign * lerp(16.0f, 2.0f, whip));
+				BonePose throwL = BonePose.flex(tElb);
+				BonePose offU = BonePose.rot(prone ? -114.0f : lerp(-52.0f, -20.0f, whip), sign * 14.0f, -sign * 8.0f);
+				BonePose offL = BonePose.flex(lerp(32.0f, 52.0f, whip));
 				return new ThirdPersonHeldOverlay(
-					false, prone ? 0.0f : (10.0f * (1.0f - whip) * (1.0f - settle)), torY, 0.0f,
+					false, prone ? 0.0f : (8.0f * (1.0f - whip) * (1.0f - settle)), torY, 0.0f,
 					0.0f, -torY * 0.55f, 0.0f,
-					BonePose.rot(prone ? -108.0f : rUX, lerp(10.0f, -16.0f, whip), lerp(14.0f, 2.0f, whip)),
-					BonePose.flex(rElb),
-					BonePose.rot(prone ? -114.0f : lerp(-48.0f, -20.0f, whip), 16.0f, -8.0f),
-					BonePose.flex(lerp(34.0f, 54.0f, whip)),
+					onRight ? throwU : offU, onRight ? throwL : offL,
+					onRight ? offU : throwU, onRight ? offL : throwL,
 					false
 				);
 			}
-			float rUX = lerp(lerp(-144.0f, -22.0f, whip), -18.0f, settle) - 8.0f * wind;
-			float rElb = lerp(lerp(86.0f, 18.0f, whip), 48.0f, settle);
-			float lUX = lerp(-78.0f, -24.0f, whip);
-			float lElb = lerp(18.0f, 52.0f, whip);
-			float torY = lerp(26.0f, -20.0f, whip) * (1.0f - settle);
+			// Overhand throw: starts cleanly at PIN_HELD/COOK (-108 deg), cocks back to -122 deg at release apex,
+			// then whips crisply forward (-26 deg) and settles (-18 deg) so both 1P and 3P read every stage!
+			float tUX = lerp(lerp(-108.0f - 14.0f * wind, -26.0f, whip), -18.0f, settle);
+			float tElb = lerp(lerp(64.0f + 8.0f * wind, 18.0f, whip), 46.0f, settle);
+			float oUX = lerp(-72.0f, -22.0f, whip);
+			float oElb = lerp(22.0f, 48.0f, whip);
+			float torY = sign * lerp(20.0f + 4.0f * wind, -18.0f, whip) * (1.0f - settle);
 			if (prone) {
-				rUX = Math.min(rUX, -104.0f);
-				lUX = -114.0f;
+				tUX = Math.min(tUX, -104.0f);
+				oUX = -114.0f;
 			}
+			BonePose throwU = BonePose.rot(tUX, sign * lerp(18.0f, -18.0f, whip), sign * lerp(24.0f, -4.0f, whip));
+			BonePose throwL = BonePose.flex(tElb);
+			BonePose offU = BonePose.rot(oUX, sign * 12.0f, -sign * 6.0f);
+			BonePose offL = BonePose.flex(oElb);
 			return new ThirdPersonHeldOverlay(
 				false, prone ? 0.0f : (10.0f * whip * (1.0f - settle)), torY, 0.0f,
 				0.0f, -torY * 0.6f, 0.0f,
-				BonePose.rot(rUX, lerp(22.0f, -22.0f, whip), lerp(24.0f, -6.0f, whip)), BonePose.flex(rElb),
-				BonePose.rot(lUX, 12.0f, -4.0f), BonePose.flex(lElb),
+				onRight ? throwU : offU, onRight ? throwL : offL,
+				onRight ? offU : throwU, onRight ? offL : throwL,
 				false
 			);
 		}
@@ -356,12 +369,14 @@ public final class HeldItemPoseLibrary {
 			if (actGrenPin && pinPull01 <= 0.001f) {
 				pinPull01 = ap;
 			}
-			boolean underhandWindup = actGrenUnderhand || (ctx.grenadeUnderhand() && (ctx.grenadePinPulled() || ctx.grenadeSpoonPopped()));
+			boolean underhandWindup = actGrenUnderhand
+				|| (ctx.grenadeUnderhand() && !actGrenPin && (ctx.grenadeSpoonPopped() || (ctx.grenadePinPulled() && pinPull01 >= 0.96f)));
 			boolean overhandWindup = actGrenCook || ctx.grenadeSpoonPopped()
 				|| (ctx.grenadePinPulled() && pinPull01 >= 0.96f && !actGrenPin);
 			if (underhandWindup) {
-				// Low bowling/scoop windup behind hip!
-				BonePose throwUpper = BonePose.rot(prone ? -108.0f : 34.0f, sign * 10.0f, sign * 16.0f);
+				// Low bowling/scoop windup behind hip (live Shift preview & underhand cook)!
+				float cookSway = (float) Math.sin(t * 4.4f) * (ctx.grenadeSpoonPopped() ? 2.4f : 1.2f);
+				BonePose throwUpper = BonePose.rot(prone ? -108.0f : (32.0f + cookSway), sign * 12.0f, sign * 16.0f);
 				BonePose throwLower = BonePose.flex(34.0f);
 				BonePose aimUpper = BonePose.rot(prone ? -114.0f : -52.0f, sign * 14.0f, -sign * 8.0f);
 				BonePose aimLower = BonePose.flex(32.0f);
@@ -374,33 +389,36 @@ public final class HeldItemPoseLibrary {
 				);
 			}
 			if (overhandWindup) {
-				// Iconic infantry overhand throw windup: arm cocked far back behind shoulder, off-hand sighting downrange!
-				float cookSway = (float) Math.sin(t * 4.2f) * 2.5f;
-				BonePose throwUpper = BonePose.rot(prone ? -128.0f : (-142.0f + cookSway), sign * 22.0f, sign * 26.0f);
-				BonePose throwLower = BonePose.flex(86.0f);
-				BonePose aimUpper = BonePose.rot(prone ? -116.0f : -78.0f, sign * 10.0f, -sign * 6.0f);
-				BonePose aimLower = BonePose.flex(18.0f);
+				// Overhand cocked throw pose: -108 deg overhead & abducted (+18 yaw / +24 roll) so the grenade
+				// stays cleanly framed in the upper-right 1P corner (never blocking crosshair!) AND clearly cocked in 3P!
+				float cookSway = (float) Math.sin(t * (ctx.grenadeSpoonPopped() ? 6.2f : 3.8f))
+					* (ctx.grenadeSpoonPopped() ? 2.6f : 1.4f);
+				BonePose throwUpper = BonePose.rot(prone ? -124.0f : (-108.0f + cookSway), sign * 18.0f, sign * 24.0f);
+				BonePose throwLower = BonePose.flex(64.0f);
+				BonePose aimUpper = BonePose.rot(prone ? -116.0f : -72.0f, sign * 12.0f, -sign * 8.0f);
+				BonePose aimLower = BonePose.flex(22.0f);
 				return new ThirdPersonHeldOverlay(
-					false, prone ? 0.0f : -5.0f, sign * 26.0f, 0.0f,
-					0.0f, -sign * 22.0f, 0.0f,
+					false, prone ? 0.0f : -4.0f, sign * 20.0f, 0.0f,
+					0.0f, -sign * 16.0f, 0.0f,
 					onRight ? throwUpper : aimUpper, onRight ? throwLower : aimLower,
 					onRight ? aimUpper : throwUpper, onRight ? aimLower : throwLower,
 					false
 				);
 			}
-			// Explicit two-handed pin pull: right hand holds grenade centered at chest while left hand hooks pin ring & yanks outward!
-			float yank = smoothstep01(Math.clamp((pinPull01 - 0.14f) / 0.78f, 0.0f, 1.0f));
-			BonePose holdUpper = BonePose.rot(prone ? -116.0f : -54.0f, -sign * 34.0f, sign * 2.0f);
-			BonePose holdLower = BonePose.flex(96.0f);
+			// Explicit two-handed pin pull (and smooth reverse on PIN_REINSERTING):
+			// right hand holds grenade at upper-right chest while left hand hooks pin_ring & yanks sharply outward!
+			float yank = smoothstep01(Math.clamp((pinPull01 - 0.12f) / 0.80f, 0.0f, 1.0f));
+			BonePose holdUpper = BonePose.rot(prone ? -116.0f : -54.0f, -sign * 24.0f, sign * 6.0f);
+			BonePose holdLower = BonePose.flex(90.0f);
 			BonePose pullUpper = BonePose.rot(
 				prone ? -116.0f : lerp(-56.0f, -46.0f, yank),
-				sign * lerp(38.0f, -8.0f, yank),
-				-sign * lerp(2.0f, 24.0f, yank)
+				sign * lerp(36.0f, -12.0f, yank),
+				-sign * lerp(4.0f, 26.0f, yank)
 			);
-			BonePose pullLower = BonePose.flex(lerp(100.0f, 58.0f, yank));
+			BonePose pullLower = BonePose.flex(lerp(98.0f, 54.0f, yank));
 			return new ThirdPersonHeldOverlay(
 				false, prone ? 0.0f : 4.0f, -sign * 6.0f * yank, 0.0f,
-				prone ? 6.0f : 14.0f, 0.0f, 0.0f,
+				prone ? 6.0f : 12.0f, 0.0f, 0.0f,
 				onRight ? holdUpper : pullUpper, onRight ? holdLower : pullLower,
 				onRight ? pullUpper : holdUpper, onRight ? pullLower : holdLower,
 				false

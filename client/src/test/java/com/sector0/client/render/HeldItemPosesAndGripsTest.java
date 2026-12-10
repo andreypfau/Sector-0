@@ -139,7 +139,7 @@ final class HeldItemPosesAndGripsTest {
 			0, 0.0f, 0, "", false, true, true, false, 0, 0, 0, 0, 1.0f, false, false, false
 		));
 		assertNotNull(cook);
-		assertTrue(cook.rightArmUpper().rotXDeg() <= -118.0f);
+		assertTrue(cook.rightArmUpper().rotXDeg() <= -102.0f && cook.rightArmUpper().rotXDeg() >= -116.0f);
 		assertTrue(cook.torsoYawBiasDeg() >= 18.0f);
 
 		// All 7 PeerMedicalVisualSync anim kinds produce distinct poses, and surgery/ally/vomit crouch

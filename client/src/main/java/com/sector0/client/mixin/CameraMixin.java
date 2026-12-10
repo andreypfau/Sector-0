@@ -458,6 +458,17 @@ public abstract class CameraMixin {
 			float onFootBobX = (firstPersonCam && !downedNow) ? (wPhys.cameraBobOffsetXM() + animCamOffX) : 0.0f;
 			float onFootBobY = (firstPersonCam && !downedNow) ? (wPhys.cameraBobOffsetYM() + wPhys.rollCameraEyeDyM() + animCamOffY) : 0.0f;
 			var parkourCam = Sector0ClientMod.parkourController();
+			if (parkourCam.isActive()) {
+				if (!minecraft.isPaused()) {
+					parkourCam.stepRenderFrame(frameNs);
+				}
+				if (firstPersonCam && !downedNow) {
+					// Lock 1P camera directly onto the 144 Hz analytical parkour trajectory (zero 55 ms drift vs hand IK!)
+					double[] pkPos = parkourCam.evaluatePositionAt(parkourCam.progress01());
+					double interpEyeH = this.eyeHeightOld + (this.eyeHeight - this.eyeHeightOld) * (double) partialTick;
+					this.setPosition(pkPos[0], pkPos[1] + interpEyeH, pkPos[2]);
+				}
+			}
 			float rawParkourRoll = (firstPersonCam && !downedNow) ? parkourCam.cameraRollOffsetDeg() : 0.0f;
 			float rawParkourPitch = (firstPersonCam && !downedNow) ? parkourCam.cameraPitchOffsetDeg() : 0.0f;
 			float rawGearGlancePitch = 0.0f;

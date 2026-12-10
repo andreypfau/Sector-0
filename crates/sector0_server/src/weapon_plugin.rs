@@ -283,6 +283,7 @@ pub struct PlayerWeaponRuntime {
     pub active_action_kind: u8,
     pub active_action_elapsed_s: f32,
     pub active_action_duration_s: f32,
+    pub throw_underhand: bool,
     pub fire_seq: u16,
     pub last_body_sync_tick: u32,
     pub last_body_sync_flags: u16,
@@ -294,6 +295,7 @@ impl PlayerWeaponRuntime {
         self.active_action_kind = action_kind;
         self.active_action_elapsed_s = 0.0;
         self.active_action_duration_s = duration_s.max(0.05);
+        self.throw_underhand = false;
     }
 
     pub fn body_action_progress_q(&self) -> u8 {
@@ -1644,7 +1646,13 @@ fn build_body_anim_sync_msg(
         locomotion_flags: flags,
         action_kind,
         action_progress_q,
-        roll_dir_x_q: stance.roll_dir_x_q,
+        roll_dir_x_q: if stance.is_rolling() {
+            stance.roll_dir_x_q
+        } else if action_kind == BODY_ACTION_ITEM_THROW && runtime.throw_underhand {
+            1
+        } else {
+            0
+        },
         roll_dir_z_q: stance.roll_dir_z_q,
         roll_progress_q: stance.roll_progress_q(),
         fire_seq: runtime.fire_seq,
@@ -1815,20 +1823,40 @@ pub(crate) fn process_weapon_client_packets(
                         sender_entity,
                         &mut players,
                         BODY_ACTION_GRENADE_PIN,
-                        0.55,
+                        0.40,
                     ),
-                    1 => trigger_synced_item_body_action(
-                        sender_entity,
-                        &mut players,
-                        BODY_ACTION_GRENADE_COOK,
-                        4.8,
-                    ),
-                    2 | 3 => trigger_synced_item_body_action(
-                        sender_entity,
-                        &mut players,
-                        BODY_ACTION_ITEM_THROW,
-                        0.65,
-                    ),
+                    1 => {
+                        let cook_dur = if req.grenade_id == crate::equipment_items::ITEM_ID_F1_FRAG_GRENADE {
+                            3.80
+                        } else {
+                            4.20
+                        };
+                        if let Ok((_, _, _, _, _, med, posture, occ, _, _, mut runtime, _)) =
+                            players.get_mut(sender_entity)
+                            && med.0.life_state == LifeState::Alive
+                            && !posture.is_immobilized()
+                            && occ.is_none()
+                        {
+                            let kind = if runtime.active_action_kind == BODY_ACTION_GRENADE_WINDUP_UNDERHAND {
+                                BODY_ACTION_GRENADE_WINDUP_UNDERHAND
+                            } else {
+                                BODY_ACTION_GRENADE_COOK
+                            };
+                            runtime.start_body_action(kind, cook_dur);
+                        }
+                    }
+                    2 | 3 => {
+                        let underhand = req.action == 3;
+                        if let Ok((_, _, _, _, _, med, posture, occ, _, _, mut runtime, _)) =
+                            players.get_mut(sender_entity)
+                            && med.0.life_state == LifeState::Alive
+                            && !posture.is_immobilized()
+                            && occ.is_none()
+                        {
+                            runtime.start_body_action(BODY_ACTION_ITEM_THROW, 0.32);
+                            runtime.throw_underhand = underhand;
+                        }
+                    }
                     4 => trigger_synced_item_body_action(
                         sender_entity,
                         &mut players,
@@ -1874,7 +1902,7 @@ pub(crate) fn process_weapon_client_packets(
                     sender_entity,
                     &mut players,
                     BODY_ACTION_GOGGLES_TOGGLE,
-                    0.50,
+                    0.45,
                 );
             }
             _ => {}
@@ -2365,7 +2393,7 @@ fn handle_weapon_action_request(
                 .map(|att| att.tactical_modes.clone())
                 .unwrap_or_default();
             if !modes.is_empty() {
-                runtime.start_body_action(BODY_ACTION_TAC_TOGGLE, 0.25);
+                runtime.start_body_action(BODY_ACTION_TAC_TOGGLE, 0.22);
                 weapon.tactical_mode = if req.action == ACTION_TOGGLE_TACTICAL {
                     if weapon.tactical_mode.is_active() {
                         TacticalMode::Off
@@ -2423,7 +2451,7 @@ fn handle_weapon_action_request(
             );
         }
         ACTION_MAG_CHECK => {
-            runtime.start_body_action(BODY_ACTION_MAG_CHECK, 1.35);
+            runtime.start_body_action(BODY_ACTION_MAG_CHECK, 1.55);
             send_sector0_to_player(
                 packets,
                 sender_session,
@@ -3725,7 +3753,7 @@ fn handle_player_movement_event(
                 should_broadcast = true;
             }
             MOVEMENT_EVENT_GRENADE_PIN => {
-                runtime.start_body_action(BODY_ACTION_GRENADE_PIN, 0.55);
+                runtime.start_body_action(BODY_ACTION_GRENADE_PIN, 0.40);
                 should_broadcast = true;
             }
             MOVEMENT_EVENT_GRENADE_COOK => {
@@ -3734,7 +3762,15 @@ fn handle_player_movement_event(
                 } else {
                     BODY_ACTION_GRENADE_COOK
                 };
-                runtime.start_body_action(kind, 5.0);
+                if matches!(
+                    runtime.active_action_kind,
+                    BODY_ACTION_GRENADE_COOK | BODY_ACTION_GRENADE_WINDUP_UNDERHAND
+                ) {
+                    // Preserve active fuse duration (e.g. 3.80 s F-1) while toggling live Shift overhand/underhand!
+                    runtime.active_action_kind = kind;
+                } else {
+                    runtime.start_body_action(kind, 4.20);
+                }
                 should_broadcast = true;
             }
             MOVEMENT_EVENT_GRENADE_CANCEL => {
@@ -4118,6 +4154,7 @@ pub(crate) fn tick_weapon_runtimes(
                 runtime.active_action_kind = BODY_ACTION_NONE;
                 runtime.active_action_elapsed_s = 0.0;
                 runtime.active_action_duration_s = 0.0;
+                runtime.throw_underhand = false;
             }
         }
         stance.roll_cooldown_s = (stance.roll_cooldown_s - FIXED_TICK_DT_S).max(0.0);

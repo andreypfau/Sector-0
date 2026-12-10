@@ -14,8 +14,10 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.resources.sounds.SimpleSoundInstance;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.VoxelShape;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -51,12 +53,46 @@ public abstract class LivingEntityJumpMixin {
 			&& parkour.canStart()) {
 			SolidBlockQuery solid = (bx, by, bz) -> !mc.level.getBlockState(new BlockPos(bx, by, bz))
 				.getCollisionShape(mc.level, new BlockPos(bx, by, bz)).isEmpty();
+			ParkourController.ObstacleShapeQuery shapeQuery = new ParkourController.ObstacleShapeQuery() {
+				@Override
+				public double topHeightM(int bx, int by, int bz) {
+					BlockPos bp = new BlockPos(bx, by, bz);
+					VoxelShape s = mc.level.getBlockState(bp).getCollisionShape(mc.level, bp);
+					return s.isEmpty() ? 0.0 : s.max(Direction.Axis.Y);
+				}
+
+				@Override
+				public boolean isThinCenteredRail(int bx, int by, int bz) {
+					BlockPos bp = new BlockPos(bx, by, bz);
+					VoxelShape s = mc.level.getBlockState(bp).getCollisionShape(mc.level, bp);
+					if (s.isEmpty()) {
+						return false;
+					}
+					double minX = s.min(Direction.Axis.X);
+					double maxX = s.max(Direction.Axis.X);
+					double minZ = s.min(Direction.Axis.Z);
+					double maxZ = s.max(Direction.Axis.Z);
+					double spanX = maxX - minX;
+					double spanZ = maxZ - minZ;
+					if (spanX <= 0.60 && spanX <= spanZ) {
+						double midX = 0.5 * (minX + maxX);
+						return midX >= 0.35 && midX <= 0.65;
+					}
+					if (spanZ <= 0.60) {
+						double midZ = 0.5 * (minZ + maxZ);
+						return midZ >= 0.35 && midZ <= 0.65;
+					}
+					return false;
+				}
+			};
 			ParkourController.ProbeResult probe = ParkourController.probeGrounded(
-				player.getX(), player.getY(), player.getZ(), player.getYRot(), true, solid
+				player.getX(), player.getY(), player.getZ(), player.getYRot(), true, solid, shapeQuery
 			);
+			Vec3 entryDm = player.getDeltaMovement();
+			float entrySpeedMps = (float) (Math.hypot(entryDm.x, entryDm.z) * 20.0);
 			if (probe.isValid()
 				&& (creativeOrSpec || ws.canLocalParkour(probe.kind().legStaminaCost(), probe.kind().armStaminaCost()))
-				&& parkour.start(probe, player.getX(), player.getY(), player.getZ(), ws.totalGearKg())) {
+				&& parkour.start(probe, player.getX(), player.getY(), player.getZ(), ws.totalGearKg(), entrySpeedMps)) {
 				ws.consumeLocalParkour(creativeOrSpec, probe.kind().legStaminaCost(), probe.kind().armStaminaCost());
 				ws.cancelForParkour();
 				if (ws.isCustomizeMode()) {

@@ -363,7 +363,7 @@ public final class EquipmentWorldRenderer {
 	public static final float CONTROLLER_STICK_MAX_TILT_DEG = 22.0f;
 	public static final float FPV_GOGGLES_IDLE_PITCH_DEG = -32.0f;
 	public static final float FPV_GOGGLES_LIVE_PITCH_DEG = 0.0f;
-	public static final float GRENADE_PIN_PULL_DURATION_S = 0.42f;
+	public static final float GRENADE_PIN_PULL_DURATION_S = 0.40f;
 	public static final double LAUNCHER_PLACE_MAX_DIST_M = 3.5;
 
 	private static final float GRAVITY_MPS2 = 9.81f;
@@ -538,7 +538,7 @@ public final class EquipmentWorldRenderer {
 		localGrenadeId = null;
 		localGrenadePhase = GrenadeAnimPhase.IDLE;
 		localGrenadePhaseElapsedS = 0.0f;
-		localGrenadePhaseDurationS = 0.38f;
+		localGrenadePhaseDurationS = GRENADE_PIN_PULL_DURATION_S;
 		localGrenadePinPullProgress01 = 0.0f;
 		localGrenadeSpoonPopped = false;
 		localGrenadeSpoonDebrisSpawned = false;
@@ -571,14 +571,34 @@ public final class EquipmentWorldRenderer {
 		if (localGrenadePhase == GrenadeAnimPhase.IDLE) {
 			return 0.0f;
 		}
+		float sub = localGrenadeTickSyncNs > 0L
+			? Math.clamp((System.nanoTime() - localGrenadeTickSyncNs) * 1.0e-9f, 0.0f, 0.06f)
+			: 0.0f;
+		float dur = Math.max(0.05f, localGrenadePhaseDurationS);
 		if (localGrenadePhase == GrenadeAnimPhase.PIN_PULLING) {
-			float sub = localGrenadeTickSyncNs > 0L
-				? Math.clamp((System.nanoTime() - localGrenadeTickSyncNs) * 1.0e-9f, 0.0f, 0.06f)
-				: 0.0f;
-			float dur = Math.max(0.05f, localGrenadePhaseDurationS);
 			return Math.clamp((localGrenadePhaseElapsedS + sub) / dur, 0.0f, 1.0f);
 		}
+		if (localGrenadePhase == GrenadeAnimPhase.PIN_REINSERTING) {
+			float frac = Math.clamp((localGrenadePhaseElapsedS + sub) / dur, 0.0f, 1.0f);
+			return localGrenadeReinsertStartPull01 * (1.0f - frac);
+		}
 		return localGrenadePinPullProgress01;
+	}
+
+	/** 144 Hz smooth normalized progress {@code [0..1]} of the active local grenade phase (windup / follow-through / reinsert). */
+	public static float localGrenadePhaseProgressSmooth01() {
+		if (localGrenadePhase == GrenadeAnimPhase.IDLE) {
+			return 0.0f;
+		}
+		float sub = localGrenadeTickSyncNs > 0L
+			? Math.clamp((System.nanoTime() - localGrenadeTickSyncNs) * 1.0e-9f, 0.0f, 0.06f)
+			: 0.0f;
+		float dur = Math.max(0.05f, localGrenadePhaseDurationS);
+		return Math.clamp((localGrenadePhaseElapsedS + sub) / dur, 0.0f, 1.0f);
+	}
+
+	public static boolean isLocalGrenadeReinsertStowing() {
+		return localGrenadePhase == GrenadeAnimPhase.PIN_REINSERTING && localGrenadeReinsertStow;
 	}
 
 	public static void setLocalGrenadeHandState(String grenadeId, float pinPullProgress01, boolean spoonPopped) {
@@ -588,7 +608,7 @@ public final class EquipmentWorldRenderer {
 			? GrenadeAnimPhase.IDLE
 			: ((clamped >= 0.999f || spoonPopped) ? GrenadeAnimPhase.PIN_HELD : GrenadeAnimPhase.PIN_PULLING);
 		setLocalGrenadeAnimState(
-			cleanId, mappedPhase, clamped * 0.38f, 0.38f, clamped, spoonPopped, false, 1.0f, false
+			cleanId, mappedPhase, clamped * GRENADE_PIN_PULL_DURATION_S, GRENADE_PIN_PULL_DURATION_S, clamped, spoonPopped, false, 1.0f, false
 		);
 	}
 
@@ -629,7 +649,7 @@ public final class EquipmentWorldRenderer {
 		localGrenadeId = cleanPhase == GrenadeAnimPhase.IDLE ? null : cleanId;
 		localGrenadePhase = cleanPhase;
 		localGrenadePhaseElapsedS = Float.isFinite(phaseElapsedS) ? Math.max(0.0f, phaseElapsedS) : 0.0f;
-		localGrenadePhaseDurationS = (Float.isFinite(phaseDurationS) && phaseDurationS > 1e-4f) ? phaseDurationS : 0.38f;
+		localGrenadePhaseDurationS = (Float.isFinite(phaseDurationS) && phaseDurationS > 1e-4f) ? phaseDurationS : GRENADE_PIN_PULL_DURATION_S;
 		localGrenadePinPullProgress01 = cleanPhase == GrenadeAnimPhase.IDLE ? 0.0f : clampedPull;
 		localGrenadeSpoonPopped = cleanPhase != GrenadeAnimPhase.IDLE && spoonPopped;
 		localGrenadeUnderhand = underhand;
@@ -951,8 +971,16 @@ public final class EquipmentWorldRenderer {
 		PeerUavVisualEntry peerUav,
 		long nowMs
 	) {
-		if (isLocal && isLocalGrenadePinPulled()) {
-			return new GrenadeHandPose(true, localGrenadePinPullProgressSmooth01(), localGrenadeSpoonPopped);
+		// For the local player, NEVER fall through to lagged server ENTITY_GRENADE_STATES (echo race on throw/cancel!).
+		if (isLocal) {
+			if (localGrenadeId == null || localGrenadePhase == GrenadeAnimPhase.IDLE
+				|| localGrenadePhase == GrenadeAnimPhase.THROW_FOLLOW_THROUGH
+				|| localGrenadeReinsertStow) {
+				return GrenadeHandPose.IDLE;
+			}
+			float smoothPull = localGrenadePinPullProgressSmooth01();
+			boolean pinOut = localGrenadePhase != GrenadeAnimPhase.PIN_REINSERTING || smoothPull > 0.02f;
+			return new GrenadeHandPose(pinOut, smoothPull, localGrenadeSpoonPopped);
 		}
 		EntityGrenadeAnimState tracked = ENTITY_GRENADE_STATES.get(entityId);
 		boolean pinPulled = (tracked != null && tracked.pinPulled)
@@ -2964,6 +2992,25 @@ public final class EquipmentWorldRenderer {
 		String rawLeftId = EquipmentAssetRegistry.resolveHeldItemId(state.leftHandItemStack).orElse(null);
 		PeerRadioVisual peerRadio = radioState != null ? radioState.peerVisual(state.id).orElse(null) : null;
 
+		// Keep local active grenade mesh visible in hand even after server consumes the last stack on StartCook,
+		// and hide the thrown grenade cleanly during THROW_FOLLOW_THROUGH once released into flight!
+		if (isLocal && localGrenadeId != null && localGrenadePhase != GrenadeAnimPhase.IDLE) {
+			boolean grenOnRight = (state.mainArm == HumanoidArm.RIGHT) ^ localGrenadeInOffHand;
+			if (localGrenadePhase == GrenadeAnimPhase.THROW_FOLLOW_THROUGH) {
+				if (grenOnRight && EquipmentAssetRegistry.isGrenadeItemId(rawRightId)) {
+					rawRightId = null;
+				} else if (!grenOnRight && EquipmentAssetRegistry.isGrenadeItemId(rawLeftId)) {
+					rawLeftId = null;
+				}
+			} else if (localGrenadePhase != GrenadeAnimPhase.PIN_REINSERTING || !localGrenadeReinsertStow) {
+				if (grenOnRight && rawRightId == null) {
+					rawRightId = localGrenadeId;
+				} else if (!grenOnRight && rawLeftId == null) {
+					rawLeftId = localGrenadeId;
+				}
+			}
+		}
+
 		if (!isLocal && rawRightId == null && rawLeftId == null) {
 			if (peerUav != null && isAnySector0VisualItemId(peerUav.heldItemId())) {
 				if (state.mainArm == HumanoidArm.RIGHT) {
@@ -3488,9 +3535,23 @@ public final class EquipmentWorldRenderer {
 					spoonOff = true;
 				}
 			}
-			Map<String, BoneMotion> motions = buildGrenadeHandMotions(pinP);
-			Map<String, Matrix4f> boneMats = resolveEquipmentBones(ord.geo(), ord.meta().unitsPerMeter(), motions);
-			Set<String> hidden = computeHiddenGrenadeHandBones(spoonOff);
+			boolean pinDetached = pinP > 0.30f || spoonOff;
+			boolean showPinInOffHand = pinDetached
+				&& (!isLocal
+					? (bodyActionKind == Sector0Messages.BODY_ACTION_GRENADE_PIN
+						|| bodyActionKind == Sector0Messages.BODY_ACTION_GRENADE_COOK
+						|| bodyActionKind == Sector0Messages.BODY_ACTION_GRENADE_WINDUP_UNDERHAND
+						|| gPose.pinPulled())
+					: (localGrenadePhase == GrenadeAnimPhase.PIN_PULLING
+						|| localGrenadePhase == GrenadeAnimPhase.PIN_HELD
+						|| localGrenadePhase == GrenadeAnimPhase.THROW_WINDUP
+						|| (localGrenadePhase == GrenadeAnimPhase.PIN_REINSERTING && !localGrenadeReinsertStow)));
+			Map<String, BoneMotion> motions = pinDetached ? Map.of() : buildGrenadeHandMotions(pinP);
+			Map<String, Matrix4f> restMats = resolveEquipmentBones(ord.geo(), ord.meta().unitsPerMeter(), Map.of());
+			Map<String, Matrix4f> boneMats = pinDetached ? restMats : resolveEquipmentBones(ord.geo(), ord.meta().unitsPerMeter(), motions);
+			Set<String> hidden = spoonOff
+				? Set.of("safety_spoon", "pin_ring")
+				: (pinDetached ? Set.of("pin_ring") : Set.of());
 			float scale = 0.34f;
 			float pitchDeg = -86.0f;
 			Vector3f sock = computeThirdPersonWristSocketLocal(b.halfSpanY(), b.halfSpanZ(), scale, pitchDeg, sideSign);
@@ -3502,6 +3563,24 @@ public final class EquipmentWorldRenderer {
 				poseStack, collector, ord.geo(), ord.textureId(), ord.meta().unitsPerMeter(),
 				boneMats, hidden, packedLight, 0xFFFFFFFF, null, 0, null, 0, false
 			);
+			poseStack.popPose();
+
+			// Render the detached pin_ring cleanly outside the -0.391 m forearm/sleeve cap on the opposite hand (Unified 1P = 3P)!
+			if (showPinInOffHand) {
+				Matrix4f otherForeM = (arm == HumanoidArm.RIGHT) ? skel.lArmLM() : skel.rArmLM();
+				float otherSign = (arm == HumanoidArm.RIGHT) ? -1.0f : 1.0f;
+				Vector3f pinSock = grenadePinSocketModelM(itemId);
+				poseStack.pushPose();
+				poseStack.mulPose(otherForeM);
+				submitGrenadePinRingOnly(
+					poseStack, collector, ord, restMats, pinSock,
+					new Vector3f(-otherSign * 0.018f, -0.415f, -0.038f),
+					-76.0f, otherSign * 22.0f, otherSign * 18.0f,
+					0.46f, packedLight
+				);
+				poseStack.popPose();
+			}
+			return true;
 		} else {
 			Map<String, Matrix4f> boneMats = resolveEquipmentBones(ord.geo(), ord.meta().unitsPerMeter(), Map.of());
 			float scale = (EquipmentAssetRegistry.ID_VOG_17_DROP.equals(itemId) || EquipmentAssetRegistry.ID_HEDP_DROP_MUN.equals(itemId))

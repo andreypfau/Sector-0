@@ -489,11 +489,11 @@ public final class WeaponClientState {
 		}
 
 		if (prev != null && prev.fireMode() != sync.fireMode()) {
-			startActionAnim(WeaponActionAnim.FIRE_MODE_SWITCH, 0.32f);
+			startActionAnim(WeaponActionAnim.FIRE_MODE_SWITCH, 0.28f);
 			showToast(nextMode == FireMode.AUTO ? "Режим: АВТО" : "Режим: ОДИН.", 0xFFE5B44B, nowMs);
 		}
 		if (prev != null && prev.tacticalMode() != sync.tacticalMode()) {
-			startActionAnim(WeaponActionAnim.TACTICAL_TOGGLE, 0.20f);
+			startActionAnim(WeaponActionAnim.TACTICAL_TOGGLE, 0.22f);
 		}
 		if (sync.reloadState() > 0 && (prev == null || prev.reloadState() == 0)) {
 			float dur = sync.reloadRemainingMs() > 0 ? sync.reloadRemainingMs() / 1000.0f : 3.75f;
@@ -1231,7 +1231,7 @@ public final class WeaponClientState {
 			|| actionAnim == WeaponActionAnim.MAG_CHECK || actionAnim == WeaponActionAnim.MELEE_BASH) {
 			return false;
 		}
-		startActionAnim(WeaponActionAnim.MAG_CHECK, 1.35f);
+		startActionAnim(WeaponActionAnim.MAG_CHECK, 1.55f);
 		String estimate = WeaponAssetRegistry.magCheckEstimateRu(magCount, magCap);
 		String modeLabel = fireMode == FireMode.AUTO ? "АВТО" : "ОДИН.";
 		showToast("Магазин: " + estimate + "  •  " + modeLabel, 0xFF6BBF73, nowMs);

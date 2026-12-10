@@ -26,11 +26,28 @@ public final class ParkourController {
 	public static final double CLIMB_2B_MAX_YAW_DOT = Math.cos(Math.toRadians(42.0));
 
 	public static final float MANTLE_DURATION_S = 0.42f;
-	public static final float VAULT_DURATION_S = 0.48f;
-	public static final float CLIMB_2B_DURATION_S = 0.94f;
+	public static final float VAULT_DURATION_S = 0.50f;
+	public static final float CLIMB_2B_DURATION_S = 0.92f;
+	public static final double CLIMB_2B_MIN_WALL_STANDOFF_M = 0.38;
+	public static final float VAULT_EXIT_MOMENTUM_CARRY = 0.65f;
 	public static final long EFFORT_GRUNT_COOLDOWN_MS = 8000L;
 	private static final float POST_COOLDOWN_S = 0.16f;
 	private static final float POST_LANDING_GRACE_S = 0.40f;
+
+	/**
+	 * Optional fine-grained obstacle collision query returning actual {@code VoxelShape} top height
+	 * ({@code [0..1.55] m} above block base; {@code 0} for empty air) and whether the block is a thin
+	 * centered rail/fence/wall ({@code width <= 0.60 m}) so planted palms lock onto real rails.
+	 */
+	@FunctionalInterface
+	public interface ObstacleShapeQuery {
+		/** Returns collision height above {@code by} ({@code <= 0} if empty). */
+		double topHeightM(int bx, int by, int bz);
+
+		default boolean isThinCenteredRail(int bx, int by, int bz) {
+			return false;
+		}
+	}
 
 	public enum MoveKind {
 		NONE(Sector0Messages.BODY_ACTION_NONE, -1, 0.0f, 0.0f, 0.0f),
@@ -86,10 +103,30 @@ public final class ParkourController {
 		double targetY,
 		double targetZ,
 		float dirX,
-		float dirZ
+		float dirZ,
+		double obstacleTopY,
+		boolean thinRail
 	) {
+		public ProbeResult(
+			MoveKind kind,
+			int blockX,
+			int blockY,
+			int blockZ,
+			int ledgeTopY,
+			double apexX,
+			double apexY,
+			double apexZ,
+			double targetX,
+			double targetY,
+			double targetZ,
+			float dirX,
+			float dirZ
+		) {
+			this(kind, blockX, blockY, blockZ, ledgeTopY, apexX, apexY, apexZ, targetX, targetY, targetZ, dirX, dirZ, ledgeTopY, false);
+		}
+
 		public static final ProbeResult NONE = new ProbeResult(
-			MoveKind.NONE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1
+			MoveKind.NONE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0.0, false
 		);
 
 		public boolean isValid() {
@@ -98,6 +135,7 @@ public final class ParkourController {
 	}
 
 	private MoveKind activeKind = MoveKind.NONE;
+	private MoveKind lastCompletedKind = MoveKind.NONE;
 	private float elapsedS;
 	private float renderElapsedS;
 	private long lastRenderNs;
@@ -113,6 +151,7 @@ public final class ParkourController {
 	private double targetZ;
 	private float dirX;
 	private float dirZ = -1.0f;
+	private float exitSpeedMps;
 	private boolean hasLedgeAnchors;
 	private final double[] ledgeLeftWorld = new double[3];
 	private final double[] ledgeRightWorld = new double[3];
@@ -136,7 +175,26 @@ public final class ParkourController {
 		boolean forwardPressed,
 		SolidBlockQuery solid
 	) {
-		if (!forwardPressed || solid == null
+		if (solid == null) {
+			return ProbeResult.NONE;
+		}
+		return probeGrounded(px, py, pz, yawDeg, forwardPressed, solid, (bx, by, bz) -> solid.isSolid(bx, by, bz) ? 1.0 : 0.0);
+	}
+
+	/**
+	 * VoxelShape-aware grounded probe supporting full blocks, fences, and cobblestone walls ({@code <= 1.5 m} tall)
+	 * so planted palms land accurately on thin rail tops instead of floating in front of them.
+	 */
+	public static ProbeResult probeGrounded(
+		double px,
+		double py,
+		double pz,
+		float yawDeg,
+		boolean forwardPressed,
+		SolidBlockQuery solid,
+		ObstacleShapeQuery shape
+	) {
+		if (!forwardPressed || solid == null || shape == null
 			|| !Double.isFinite(px) || !Double.isFinite(py) || !Double.isFinite(pz)
 			|| !Float.isFinite(yawDeg)) {
 			return ProbeResult.NONE;
@@ -161,15 +219,29 @@ public final class ParkourController {
 			if (bx == selfBx && bz == selfBz) {
 				continue;
 			}
-			if (!solid.isSolid(bx, baseY, bz)) {
+			double topH = shape.topHeightM(bx, baseY, bz);
+			if (!Double.isFinite(topH)) {
+				if (!solid.isSolid(bx, baseY, bz)) {
+					continue;
+				}
+				topH = 1.0;
+			} else if (topH < 0.60) {
+				// Ignore low blocks (carpets, snow layers, bottom half-slabs) — normal walking/jumping clears them!
 				continue;
+			} else if (topH > 1.55) {
+				return ProbeResult.NONE;
 			}
 			double frontDist = horizontalDistToBlockFront(px, pz, bx, bz, fx, fz);
 			if (frontDist > VAULT_MAX_DIST_M) {
 				return ProbeResult.NONE;
 			}
-			// Must have full 2-block standing headroom above obstacle
+			boolean tallFenceOrWall = topH > 1.05;
+			boolean thinRail = shape.isThinCenteredRail(bx, baseY, bz);
+			// Must have full standing headroom above obstacle (fences/walls reach 1.5 m into baseY+1 so check baseY+2/+3)
 			if (solid.isSolid(bx, baseY + 1, bz) || solid.isSolid(bx, baseY + 2, bz)) {
+				return ProbeResult.NONE;
+			}
+			if (tallFenceOrWall && solid.isSolid(bx, baseY + 3, bz)) {
 				return ProbeResult.NONE;
 			}
 
@@ -182,29 +254,35 @@ public final class ParkourController {
 			// Preserve player's lateral offset along the obstacle edge for natural feel
 			double crossX = step[0] == 0 ? clampToBlockInterior(px, bx) : (bx + 0.5);
 			double crossZ = step[1] == 0 ? clampToBlockInterior(pz, bz) : (bz + 0.5);
+			double visualTopY = baseY + topH;
 
 			if (farClear) {
 				double farTx = step[0] == 0 ? crossX : (farX + 0.5);
 				double farTz = step[1] == 0 ? crossZ : (farZ + 0.5);
 				double farTy = solid.isSolid(farX, baseY - 1, farZ) ? (baseY + 0.02) : (baseY + 0.14);
+				// Keep vault apex cleanly above obstacle top (+0.14 m) so AABB clears while planted left shoulder stays within 0.75 m reach
+				double vaultApexY = visualTopY + 0.14;
 				return new ProbeResult(
-					MoveKind.VAULT_1B, bx, baseY, bz, baseY + 1,
-					crossX, baseY + 1.18, crossZ,
+					MoveKind.VAULT_1B, bx, baseY, bz, (int) Math.round(visualTopY),
+					crossX, vaultApexY, crossZ,
 					farTx, farTy, farTz,
-					(float) fx, (float) fz
+					(float) fx, (float) fz,
+					visualTopY, thinRail
 				);
 			}
 
-			if (frontDist > MANTLE_MAX_DIST_M) {
+			// Tall 1.5 m fences/walls with solid backing cannot be mantled onto a thin rail top
+			if (tallFenceOrWall || frontDist > MANTLE_MAX_DIST_M) {
 				return ProbeResult.NONE;
 			}
 			double tx = step[0] == 0 ? crossX : (bx + 0.5 - step[0] * 0.12);
 			double tz = step[1] == 0 ? crossZ : (bz + 0.5 - step[1] * 0.12);
 			return new ProbeResult(
 				MoveKind.MANTLE_1B, bx, baseY, bz, baseY + 1,
-				(px + tx) * 0.5, baseY + 1.05, (pz + tz) * 0.5,
-				tx, baseY + 1.01, tz,
-				(float) fx, (float) fz
+				(px + tx) * 0.5, visualTopY + 0.05, (pz + tz) * 0.5,
+				tx, visualTopY + 0.01, tz,
+				(float) fx, (float) fz,
+				visualTopY, thinRail
 			);
 		}
 		return ProbeResult.NONE;
@@ -277,13 +355,17 @@ public final class ParkourController {
 				}
 				double crossX = step[0] == 0 ? clampToBlockInterior(px, bx) : (bx + 0.5 - step[0] * 0.10);
 				double crossZ = step[1] == 0 ? clampToBlockInterior(pz, bz) : (bz + 0.5 - step[1] * 0.10);
-				double edgeX = step[0] == 0 ? crossX : (bx + 0.5 - step[0] * 0.62);
-				double edgeZ = step[1] == 0 ? crossZ : (bz + 0.5 - step[1] * 0.62);
+				// Keep climb standoff strictly >= 0.38 m outside the wall face (0.50 + 0.38 = 0.88 from block center)
+				// so neither the 0.30 m AABB nor the 1P camera near-plane ever clips into the 2-block wall!
+				double standoffFromCenter = 0.5 + CLIMB_2B_MIN_WALL_STANDOFF_M;
+				double edgeX = step[0] == 0 ? crossX : (bx + 0.5 - step[0] * standoffFromCenter);
+				double edgeZ = step[1] == 0 ? crossZ : (bz + 0.5 - step[1] * standoffFromCenter);
 				return new ProbeResult(
 					MoveKind.CLIMB_2B, bx, topBlockY, bz, ledgeTopY,
 					edgeX, ledgeTopY - 0.12, edgeZ,
 					crossX, ledgeTopY + 0.01, crossZ,
-					(float) fx, (float) fz
+					(float) fx, (float) fz,
+					ledgeTopY, false
 				);
 			}
 		}
@@ -311,10 +393,21 @@ public final class ParkourController {
 	}
 
 	public boolean start(ProbeResult probe, double curX, double curY, double curZ) {
-		return start(probe, curX, curY, curZ, 0.0f);
+		return start(probe, curX, curY, curZ, 0.0f, 0.0f);
 	}
 
 	public boolean start(ProbeResult probe, double curX, double curY, double curZ, float totalGearKg) {
+		return start(probe, curX, curY, curZ, totalGearKg, 0.0f);
+	}
+
+	public boolean start(
+		ProbeResult probe,
+		double curX,
+		double curY,
+		double curZ,
+		float totalGearKg,
+		float entryHorizSpeedMps
+	) {
 		if (probe == null || !probe.isValid() || !canStart()) {
 			return false;
 		}
@@ -323,6 +416,7 @@ public final class ParkourController {
 			? (1.0f + Math.clamp(safeKg / 26.0f, 0.0f, 0.22f))
 			: (1.0f + Math.clamp(safeKg / 45.0f, 0.0f, 0.10f));
 		this.activeKind = probe.kind();
+		this.lastCompletedKind = MoveKind.NONE;
 		this.elapsedS = 0.0f;
 		this.renderElapsedS = 0.0f;
 		this.lastRenderNs = System.nanoTime();
@@ -338,6 +432,10 @@ public final class ParkourController {
 		this.targetZ = probe.targetZ();
 		this.dirX = probe.dirX();
 		this.dirZ = probe.dirZ();
+		float safeEntry = Float.isFinite(entryHorizSpeedMps) ? Math.max(0.0f, entryHorizSpeedMps) : 0.0f;
+		this.exitSpeedMps = probe.kind() == MoveKind.VAULT_1B
+			? Math.clamp(Math.max(safeEntry, 4.4f) * VAULT_EXIT_MOMENTUM_CARRY, 2.8f, 4.6f)
+			: 0.0f;
 		this.hasLedgeAnchors = computeLedgeHandAnchorsWorld(probe, curX, curZ, this.ledgeLeftWorld, this.ledgeRightWorld);
 		this.airborneReleasedSpace = false;
 		this.gruntEvaluatedThisMove = false;
@@ -345,8 +443,8 @@ public final class ParkourController {
 	}
 
 	/**
-	 * Computes world-space left and right palm contact points anchored directly onto the top front rim
-	 * of the probed block ({@code Y = ledgeTopY + 0.035}) so 2-bone arm IK plants hands physically onto
+	 * Computes world-space left and right palm contact points anchored directly onto the top rim or thin rail
+	 * of the probed block ({@code Y = obstacleTopY + 0.035}) so 2-bone arm IK plants hands physically onto
 	 * the obstacle edge while the body rises, pulls up, or vaults over.
 	 */
 	public static boolean computeLedgeHandAnchorsWorld(
@@ -363,20 +461,28 @@ public final class ParkourController {
 		int[] step = dominantCardinal(probe.dirX(), probe.dirZ());
 		double rightX = -step[1];
 		double rightZ = step[0];
-		double edgeY = probe.ledgeTopY() + 0.035;
+		double topSurfaceY = Double.isFinite(probe.obstacleTopY()) && probe.obstacleTopY() > 0.0
+			? probe.obstacleTopY()
+			: probe.ledgeTopY();
+		double edgeY = topSurfaceY + 0.035;
 		double centerX;
 		double centerZ;
 		if (step[0] != 0) {
-			centerX = step[0] > 0 ? (probe.blockX() + 0.10) : (probe.blockX() + 0.90);
+			centerX = probe.thinRail()
+				? (probe.blockX() + 0.50)
+				: (step[0] > 0 ? (probe.blockX() + 0.10) : (probe.blockX() + 0.90));
 			centerZ = clampToBlockInterior(playerZ, probe.blockZ());
 		} else {
 			centerX = clampToBlockInterior(playerX, probe.blockX());
-			centerZ = step[1] > 0 ? (probe.blockZ() + 0.10) : (probe.blockZ() + 0.90);
+			centerZ = probe.thinRail()
+				? (probe.blockZ() + 0.50)
+				: (step[1] > 0 ? (probe.blockZ() + 0.10) : (probe.blockZ() + 0.90));
 		}
 		if (probe.kind() == MoveKind.VAULT_1B) {
-			// Speed-vault plants the left palm squarely on top of the barrier block!
-			double insetX = centerX + step[0] * 0.24;
-			double insetZ = centerZ + step[1] * 0.24;
+			// Speed-vault plants the left palm squarely on top of the barrier block or fence rail center!
+			double insetDepth = probe.thinRail() ? 0.0 : 0.24;
+			double insetX = centerX + step[0] * insetDepth;
+			double insetZ = centerZ + step[1] * insetDepth;
 			outLeftWorld[0] = insetX - rightX * 0.14;
 			outLeftWorld[1] = edgeY;
 			outLeftWorld[2] = insetZ - rightZ * 0.14;
@@ -454,9 +560,11 @@ public final class ParkourController {
 	public void cancel() {
 		if (activeKind != MoveKind.NONE) {
 			activeKind = MoveKind.NONE;
+			lastCompletedKind = MoveKind.NONE;
 			elapsedS = 0.0f;
 			renderElapsedS = 0.0f;
 			durationS = 0.0f;
+			exitSpeedMps = 0.0f;
 			hasLedgeAnchors = false;
 			cooldownS = POST_COOLDOWN_S;
 			landingGraceS = POST_LANDING_GRACE_S;
@@ -465,10 +573,12 @@ public final class ParkourController {
 
 	public void reset() {
 		activeKind = MoveKind.NONE;
+		lastCompletedKind = MoveKind.NONE;
 		elapsedS = 0.0f;
 		renderElapsedS = 0.0f;
 		lastRenderNs = 0L;
 		durationS = 0.0f;
+		exitSpeedMps = 0.0f;
 		hasLedgeAnchors = false;
 		cooldownS = 0.0f;
 		landingGraceS = 0.0f;
@@ -531,6 +641,7 @@ public final class ParkourController {
 			return null;
 		}
 		if (elapsedS >= durationS) {
+			lastCompletedKind = activeKind;
 			activeKind = MoveKind.NONE;
 			elapsedS = 0.0f;
 			renderElapsedS = 0.0f;
@@ -545,21 +656,54 @@ public final class ParkourController {
 
 	public double[] evaluatePositionAt(float progress01) {
 		float p = Math.clamp(Float.isFinite(progress01) ? progress01 : 0.0f, 0.0f, 1.0f);
-		float split = activeKind == MoveKind.CLIMB_2B ? 0.62f : 0.48f;
-		if (p <= split) {
-			float u = smoothstep(p / split);
-			return new double[] {
-				lerp(startX, apexX, u),
-				lerp(startY, apexY, u),
-				lerp(startZ, apexZ, u)
-			};
+		if (activeKind == MoveKind.VAULT_1B) {
+			// Continuous velocity-preserving Speed Vault arc: duH/dp >= 0.65 everywhere (ZERO mid-air apex hang!)
+			float uH = 0.65f * p + 0.35f * smoothstep(p);
+			double x = lerp(startX, targetX, uH);
+			double z = lerp(startZ, targetZ, uH);
+			double baseLineY = lerp(startY, targetY, smoothstep(p));
+			double midBaseY = lerp(startY, targetY, 0.5);
+			double lift = Math.max(0.0, apexY - midBaseY);
+			double arch = Math.pow(Math.sin(p * Math.PI), 0.85);
+			return new double[] {x, baseLineY + lift * arch, z};
 		}
-		float u = smoothstep((p - split) / (1.0f - split));
+		if (activeKind == MoveKind.CLIMB_2B) {
+			// Keep horizontal position strictly outside the 2-block wall (>= 0.38 m standoff at apexX/apexZ)
+			// while pulling vertically up through p = 0.58, then glide smoothly over the top rim during p = 0.58..1.0!
+			// Fast quadratic ease-out over p = 0..0.10 clears >= 0.38 m within ~90 ms even when starting flush at 0.30 m!
+			double x;
+			double z;
+			if (p <= 0.58f) {
+				float uRaw = Math.clamp(p / 0.10f, 0.0f, 1.0f);
+				float uStand = 1.0f - (1.0f - uRaw) * (1.0f - uRaw);
+				x = lerp(startX, apexX, uStand);
+				z = lerp(startZ, apexZ, uStand);
+			} else {
+				float uOver = smoothstep((p - 0.58f) / 0.42f);
+				x = lerp(apexX, targetX, uOver);
+				z = lerp(apexZ, targetZ, uOver);
+			}
+			float uY = smoothstep(Math.clamp(p / 0.68f, 0.0f, 1.0f));
+			double y = lerp(startY, targetY, uY);
+			return new double[] {x, y, z};
+		}
+		// MANTLE_1B: smooth non-stalling rise onto 1-block terrace
+		float uH = 0.40f * p + 0.60f * smoothstep(p);
+		float uY = smoothstep(Math.clamp(p / 0.72f, 0.0f, 1.0f));
 		return new double[] {
-			lerp(apexX, targetX, u),
-			lerp(apexY, targetY, u),
-			lerp(apexZ, targetZ, u)
+			lerp(startX, targetX, uH),
+			lerp(startY, targetY, uY),
+			lerp(startZ, targetZ, uH)
 		};
+	}
+
+	public MoveKind lastCompletedKind() {
+		return lastCompletedKind;
+	}
+
+	/** Horizontal sprint-carry velocity (blocks/sec) preserved on {@link MoveKind#VAULT_1B} exit. */
+	public float exitMomentumMps() {
+		return lastCompletedKind == MoveKind.VAULT_1B ? exitSpeedMps : 0.0f;
 	}
 
 	public boolean isActive() {
@@ -602,9 +746,9 @@ public final class ParkourController {
 		float arch = (float) Math.sin(p * Math.PI);
 		return switch (activeKind) {
 			case MANTLE_1B -> 6.5f * arch - 2.5f * (float) Math.sin(p * Math.PI * 2.0);
-			case VAULT_1B -> 8.5f * arch;
-			case CLIMB_2B -> -8.0f * (float) Math.sin(Math.min(p / 0.45f, 1.0f) * Math.PI)
-				+ 10.5f * smoothstep(Math.clamp((p - 0.38f) / 0.42f, 0.0f, 1.0f)) * (1.0f - smoothstep(Math.clamp((p - 0.78f) / 0.22f, 0.0f, 1.0f)));
+			case VAULT_1B -> 7.5f * arch;
+			case CLIMB_2B -> -9.5f * (float) Math.sin(Math.min(p / 0.42f, 1.0f) * Math.PI)
+				+ 11.5f * smoothstep(Math.clamp((p - 0.36f) / 0.40f, 0.0f, 1.0f)) * (1.0f - smoothstep(Math.clamp((p - 0.76f) / 0.24f, 0.0f, 1.0f)));
 			default -> 0.0f;
 		};
 	}
@@ -618,7 +762,7 @@ public final class ParkourController {
 		float arch = (float) Math.sin(p * Math.PI);
 		return switch (activeKind) {
 			case MANTLE_1B -> -3.8f * arch;
-			case VAULT_1B -> -9.5f * arch;
+			case VAULT_1B -> 13.0f * arch;
 			case CLIMB_2B -> 4.2f * (float) Math.sin(p * Math.PI * 2.0);
 			default -> 0.0f;
 		};

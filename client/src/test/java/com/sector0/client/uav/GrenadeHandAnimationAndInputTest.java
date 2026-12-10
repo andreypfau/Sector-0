@@ -175,8 +175,8 @@ final class GrenadeHandAnimationAndInputTest {
 		assertTrue(sent.stream().noneMatch(m -> m.action() == 4),
 			"cooked slot switch must never send CancelPin (4)");
 
-		// 5) Overhand RMB release -> THROW_WINDUP (0.15s) -> emits ThrowHigh (2) ONLY at apex >= 0.15s
-		//    using live eye/look -> THROW_FOLLOW_THROUGH (0.15s) -> IDLE.
+		// 5) Overhand RMB release -> THROW_WINDUP (0.18s) -> emits ThrowHigh (2) ONLY at apex >= 0.18s
+		//    using live eye/look -> THROW_FOLLOW_THROUGH (0.32s) -> IDLE.
 		sent.clear();
 		ctrl.step(
 			EquipmentAssetRegistry.ID_M67_GRENADE, 0,
@@ -200,19 +200,19 @@ final class GrenadeHandAnimationAndInputTest {
 		);
 		assertEquals(GrenadeAnimPhase.THROW_WINDUP, ctrl.phase());
 		assertTrue(ctrl.isBlockingVanillaControls(), "THROW_WINDUP must block vanilla attack/use");
-		assertEquals(1, sent.size(), "throw must wait for 0.15s over-shoulder apex");
+		assertEquals(1, sent.size(), "throw must wait for 0.18s over-shoulder apex");
 
-		// Two ticks (0.10s) -> still winding up, still no throw packet, duplicate RMB ignored!
-		for (int i = 0; i < 2; i++) {
+		// Three ticks (0.15s < 0.18s) -> still winding up, still no throw packet, duplicate RMB ignored!
+		for (int i = 0; i < 3; i++) {
 			ctrl.step(
 				EquipmentAssetRegistry.ID_M67_GRENADE, 0,
 				2.0, 3.0, 4.0, 0.0f, 0.2f, -0.98f,
 				true, true, false, false, false, false, DT, sent::add
 			);
 			assertEquals(GrenadeAnimPhase.THROW_WINDUP, ctrl.phase());
-			assertEquals(1, sent.size(), "throw must not fire before 0.15s windup completes");
+			assertEquals(1, sent.size(), "throw must not fire before 0.18s windup completes");
 		}
-		// Third tick reaches 0.15s -> emits ThrowHigh (2) with live eye/look & enters THROW_FOLLOW_THROUGH!
+		// Fourth tick reaches 0.20s >= 0.18s -> emits ThrowHigh (2) with live eye/look & enters THROW_FOLLOW_THROUGH!
 		ctrl.step(
 			EquipmentAssetRegistry.ID_M67_GRENADE, 0,
 			5.0, 6.0, 7.0, 0.0f, 0.4f, -0.91f,
@@ -225,8 +225,8 @@ final class GrenadeHandAnimationAndInputTest {
 		assertArrayEquals(new double[] {5.0, 6.0, 7.0}, sent.get(1).eyePos(), 1e-6);
 		assertArrayEquals(new float[] {0.0f, 0.4f, -0.91f}, sent.get(1).throwDir(), 1e-5f);
 
-		// Duplicate RMB during follow-through is ignored until 0.15s follow-through finishes.
-		for (int i = 0; i < 2; i++) {
+		// Duplicate RMB during follow-through is ignored until 0.32s follow-through finishes (6 ticks = 0.30s < 0.32s, 7th tick = 0.35s -> IDLE).
+		for (int i = 0; i < 6; i++) {
 			ctrl.step(
 				EquipmentAssetRegistry.ID_M67_GRENADE, 0,
 				5.0, 6.0, 7.0, 0.0f, 0.4f, -0.91f,
@@ -242,7 +242,7 @@ final class GrenadeHandAnimationAndInputTest {
 		);
 		assertEquals(GrenadeAnimPhase.IDLE, ctrl.phase());
 
-		// 6) Shift + RMB release -> ThrowUnderhand (3) emitted at 0.15s apex (even from early PIN_PULLING!).
+		// 6) Shift + RMB release -> ThrowUnderhand (3) emitted at 0.18s apex (even from early PIN_PULLING!).
 		sent.clear();
 		ctrl.step(
 			EquipmentAssetRegistry.ID_F1_GRENADE, 1,
@@ -256,7 +256,7 @@ final class GrenadeHandAnimationAndInputTest {
 		);
 		assertEquals(GrenadeAnimPhase.THROW_WINDUP, ctrl.phase());
 		assertTrue(ctrl.isUnderhand());
-		for (int i = 0; i < 3; i++) {
+		for (int i = 0; i < 4; i++) {
 			ctrl.step(
 				EquipmentAssetRegistry.ID_F1_GRENADE, 1,
 				1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
@@ -554,7 +554,7 @@ final class GrenadeHandAnimationAndInputTest {
 			assertFalse(Sector0Keybinds.grenadeController().isFromOffHand());
 			assertFalse(EquipmentWorldRenderer.isLocalGrenadeInOffHand());
 
-			// 3) Release RMB -> winds up 0.15s -> emits ThrowHigh (2) cleanly!
+			// 3) Release RMB -> winds up 0.18s -> emits ThrowHigh (2) cleanly!
 			Sector0Keybinds.stepOnFootGrenade(
 				null, EquipmentAssetRegistry.ID_TACTICAL_RADIO, 0,
 				4.0, 5.0, 6.0, 0.0f, 0.25f, -0.97f,
@@ -562,7 +562,7 @@ final class GrenadeHandAnimationAndInputTest {
 			);
 			assertEquals(GrenadeAnimPhase.THROW_WINDUP, Sector0Keybinds.grenadeController().phase());
 			assertTrue(Sector0Keybinds.isGrenadeBlockingVanillaControls());
-			for (int tick = 0; tick < 3; tick++) {
+			for (int tick = 0; tick < 4; tick++) {
 				Sector0Keybinds.stepOnFootGrenade(
 					null, EquipmentAssetRegistry.ID_TACTICAL_RADIO, 0,
 					4.0, 5.0, 6.0, 0.0f, 0.25f, -0.97f,
@@ -642,7 +642,7 @@ final class GrenadeHandAnimationAndInputTest {
 			);
 			assertEquals(GrenadeAnimPhase.THROW_WINDUP, Sector0Keybinds.grenadeController().phase());
 			assertTrue(EquipmentWorldRenderer.isLocalGrenadeInOffHand());
-			for (int tick = 0; tick < 3; tick++) {
+			for (int tick = 0; tick < 4; tick++) {
 				Sector0Keybinds.stepOnFootGrenade(
 					null, null, 2,
 					2.0, 3.0, 4.0, 0.0f, 0.1f, -0.99f,
@@ -760,5 +760,106 @@ final class GrenadeHandAnimationAndInputTest {
 			Sector0Keybinds.clearGrenadeLocalState();
 			EquipmentWorldRenderer.clearEphemeralState();
 		}
+	}
+
+	@Test
+	void liveShiftPreviewsUnderhandAndPeerMovementEventsEmitOnEveryPhaseTransition() {
+		GrenadeInputController ctrl = new GrenadeInputController();
+		List<ThrowGrenade> sent = new ArrayList<>();
+		ctrl.step(
+			EquipmentAssetRegistry.ID_M67_GRENADE, 0,
+			1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+			true, true, false, false, false, false, DT, sent::add
+		);
+		assertFalse(ctrl.isUnderhand());
+		for (int i = 0; i < 8; i++) {
+			ctrl.step(
+				EquipmentAssetRegistry.ID_M67_GRENADE, 0,
+				1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+				true, false, false, false, false, false, DT, sent::add
+			);
+		}
+		assertEquals(GrenadeAnimPhase.PIN_HELD, ctrl.phase());
+		// Holding Shift mid-PIN_HELD must immediately flip underhand preview BEFORE releasing RMB!
+		ctrl.step(
+			EquipmentAssetRegistry.ID_M67_GRENADE, 0,
+			1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+			true, false, false, false, true, false, DT, sent::add
+		);
+		assertTrue(ctrl.isUnderhand(), "Holding Shift during PIN_HELD must enable live underhand preview");
+		// Releasing Shift returns cleanly to overhand preview
+		ctrl.step(
+			EquipmentAssetRegistry.ID_M67_GRENADE, 0,
+			1.0, 2.0, 3.0, 0.0f, 0.0f, -1.0f,
+			true, false, false, false, false, false, DT, sent::add
+		);
+		assertFalse(ctrl.isUnderhand(), "Releasing Shift during PIN_HELD must return to overhand preview");
+
+		// Peer movement event sync emits PIN -> COOK(0) -> COOK(1 underhand) -> CANCEL!
+		var evtPin = Sector0Keybinds.resolveGrenadePeerMovementEvent(
+			0, GrenadeAnimPhase.IDLE, GrenadeAnimPhase.PIN_PULLING, false, false, false, false
+		);
+		assertNotNull(evtPin);
+		assertEquals(com.sector0.client.protocol.Sector0Messages.MOVEMENT_EVENT_GRENADE_PIN, evtPin.eventKind());
+
+		var evtCook = Sector0Keybinds.resolveGrenadePeerMovementEvent(
+			0, GrenadeAnimPhase.PIN_PULLING, GrenadeAnimPhase.PIN_HELD, false, false, false, false
+		);
+		assertNotNull(evtCook);
+		assertEquals(com.sector0.client.protocol.Sector0Messages.MOVEMENT_EVENT_GRENADE_COOK, evtCook.eventKind());
+		assertEquals(0, evtCook.rollDirXQ());
+
+		var evtShiftUnderhand = Sector0Keybinds.resolveGrenadePeerMovementEvent(
+			0, GrenadeAnimPhase.PIN_HELD, GrenadeAnimPhase.PIN_HELD, false, false, false, true
+		);
+		assertNotNull(evtShiftUnderhand);
+		assertEquals(com.sector0.client.protocol.Sector0Messages.MOVEMENT_EVENT_GRENADE_COOK, evtShiftUnderhand.eventKind());
+		assertEquals(1, evtShiftUnderhand.rollDirXQ());
+
+		var evtCancel = Sector0Keybinds.resolveGrenadePeerMovementEvent(
+			0, GrenadeAnimPhase.PIN_HELD, GrenadeAnimPhase.PIN_REINSERTING, false, false, false, false
+		);
+		assertNotNull(evtCancel);
+		assertEquals(com.sector0.client.protocol.Sector0Messages.MOVEMENT_EVENT_GRENADE_CANCEL, evtCancel.eventKind());
+
+		// Local echo-race guard: resolveEntityGrenadeHandPose(isLocal=true) must return IDLE during THROW_FOLLOW_THROUGH
+		// even if stale server ENTITY_GRENADE_STATES still claims pinPulled=true!
+		try {
+			EquipmentWorldRenderer.clearEphemeralState();
+			EquipmentWorldRenderer.onGrenadeEvent(new GrenadeEvent(
+				999, 42, EquipmentAssetRegistry.ID_M67_GRENADE, 1,
+				new double[] {0, 0, 0}, new float[] {0, 0, -1}, new float[] {0, 1, 0}, 4.2f
+			), 1000L);
+			EquipmentWorldRenderer.setLocalGrenadeAnimState(
+				EquipmentAssetRegistry.ID_M67_GRENADE, GrenadeAnimPhase.THROW_FOLLOW_THROUGH,
+				0.05f, GrenadeInputController.THROW_FOLLOW_THROUGH_DURATION_S,
+				1.0f, true, false, 1.0f, false
+			);
+			var localPose = EquipmentWorldRenderer.resolveEntityGrenadeHandPose(42, true, null, 1050L);
+			assertFalse(localPose.pinPulled(), "Local THROW_FOLLOW_THROUGH must ignore stale server ENTITY_GRENADE_STATES");
+
+			// Slot-switch stow reinsert must NOT hijack a fresh grenade in the newly selected slot!
+			EquipmentWorldRenderer.setLocalGrenadeAnimState(
+				EquipmentAssetRegistry.ID_M67_GRENADE, GrenadeAnimPhase.PIN_REINSERTING,
+				0.05f, GrenadeInputController.PIN_REINSERT_DURATION_S,
+				0.8f, false, false, 1.0f, true
+			);
+			assertFalse(EquipmentWorldRenderer.resolveEntityGrenadeHandPose(42, true, null, 1050L).pinPulled(),
+				"reinsertStow=true must return IDLE so fresh grenade in new slot is untouched");
+		} finally {
+			EquipmentWorldRenderer.clearEphemeralState();
+		}
+
+		// Holding Shift during PIN_PULLING must still play pin-pull (right arm at chest -54 deg, NOT behind hip +32 deg)!
+		var shiftPinPull = com.sector0.client.render.HeldItemPoseLibrary.solve(
+			com.sector0.client.render.HeldItemPoseLibrary.Context.full(
+				EquipmentAssetRegistry.ID_M67_GRENADE, null, true,
+				com.sector0.client.protocol.Sector0Messages.BODY_ACTION_GRENADE_PIN, 0.40f,
+				0, "", 0, 0f, false, true, 0.40f, false, true, false, 0f, 0f, 0f, 0f, 0.5f, false, false, false, 0f
+			)
+		);
+		assertNotNull(shiftPinPull);
+		assertTrue(shiftPinPull.rightArmUpper().rotXDeg() < -30.0f,
+			"Shift during PIN_PULLING must play pin pull at chest, not skip to behind-hip +32 deg, got " + shiftPinPull.rightArmUpper().rotXDeg());
 	}
 }

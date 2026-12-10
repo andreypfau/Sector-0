@@ -49,8 +49,8 @@ impl ParkourMoveKind {
     pub fn duration_s(self) -> f32 {
         match self {
             Self::Mantle1B => 0.42,
-            Self::Vault1B => 0.48,
-            Self::Climb2B => 0.94,
+            Self::Vault1B => 0.50,
+            Self::Climb2B => 0.92,
         }
     }
 
@@ -344,5 +344,12 @@ mod tests {
             validate_parkour_request(ParkourMoveKind::Climb2B, 0.5, 0.85, 0.50, 0.707, -0.707, &world2)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn parkour_durations_match_client_and_animations_exact() {
+        assert!((ParkourMoveKind::Mantle1B.duration_s() - 0.42).abs() < 1e-6);
+        assert!((ParkourMoveKind::Vault1B.duration_s() - 0.50).abs() < 1e-6);
+        assert!((ParkourMoveKind::Climb2B.duration_s() - 0.92).abs() < 1e-6);
     }
 }
