@@ -513,31 +513,12 @@ public final class WeaponOpticReticleRenderer {
 	}
 
 	/**
-	 * Renders compact ACOG 1× backup hint (zero 2D scope overlay!) and the anti-cheat Iris 2D HUD
-	 * blinding glare + starburst fallback.
+	 * Renders the anti-cheat Iris 2D HUD blinding glare + starburst fallback when Iris disables post-passes.
 	 */
 	public static void renderHudScopeAndIrisFallback(GuiGraphicsExtractor gfx, Minecraft mc, int screenW, int screenH) {
 		if (gfx == null || mc == null || UavCameraState.shared().isActive()) {
 			return;
 		}
-		WeaponClientState ws = Sector0ClientMod.weaponClientState();
-		boolean holding = ws.isHoldingFirearm()
-			&& !ws.isCustomizeMode()
-			&& Sector0ClientMod.worldState().localSeat().isEmpty();
-		if (holding && mc.options != null && mc.options.getCameraType().isFirstPerson()) {
-			String opticId = ws.equippedAttachment(AttachSlotKind.OPTIC);
-			if ("optic_acog_ta31".equals(opticId)
-				&& isMagnifiedOcular3DActive(opticId, ws.isBackupIronsActive(), ws.adsProgress01(), ws.isCustomizeMode())
-				&& ws.adsProgress01() >= MAGNIFIED_SCOPE_ADS_THRESHOLD) {
-				String hint = "4×  [Колесо / LCtrl+ПКМ: 1×]";
-				int tw = mc.font.width(hint);
-				int bx = (screenW - tw) / 2 - 5;
-				int by = 6;
-				gfx.fill(bx, by, bx + tw + 10, by + 13, 0x88081016);
-				gfx.centeredText(mc.font, hint, screenW / 2, by + 3, 0xDDE6F0F8);
-			}
-		}
-
 		// Anti-cheat Iris fallback: when Iris shader pack disables post-passes, draw equivalent 2D glare + starburst!
 		if (WeaponShaderBridge.shouldUseIrisHudGlareFallback()) {
 			renderIrisHudGlareFallback(gfx, screenW, screenH);

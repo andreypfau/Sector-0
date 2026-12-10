@@ -2194,8 +2194,11 @@ public final class ArticulatedPlayerRenderer {
 		if (input.rolling()) {
 			lastLocalRollActiveNs = nowFpNs;
 		}
-		boolean suppressRollBody1P = shouldSuppressFirstPersonBodyDuringRoll(input.rolling(), nowFpNs, lastLocalRollActiveNs);
+		boolean localDeadNow = worldState.isEntityDead(player.getId());
+		boolean suppressRollBody1P = shouldSuppressFirstPersonBodyDuringRoll(input.rolling(), nowFpNs, lastLocalRollActiveNs)
+			|| localDeadNow;
 		boolean hideTorsoDuringRollOrProne = suppressRollBody1P
+			|| input.downed()
 			|| (rifleShoulderIkActive && input.proneTransition01() > 0.35f);
 		FirstPersonVisibilityMask mask = suppressRollBody1P
 			? new FirstPersonVisibilityMask(false, false, false, false)
@@ -2326,10 +2329,10 @@ public final class ArticulatedPlayerRenderer {
 			player.getItemBySlot(EquipmentSlot.FEET),
 			mask, true, packedLight, 0xFFFFFFFF
 		);
-		if (mask.renderTorso()) {
+		if (mask.renderTorso() && !input.downed() && !localDeadNow) {
 			String gearHeldHint = resolvePeerHeldVisualId(localState, worldState);
 			GearWorldRenderer.submitArticulatedPlayerGear(
-				poseStack, collector, skel, player.getId(), true, input.prone(), input.rolling(), packedLight, 0xFFFFFFFF, gearHeldHint
+				poseStack, collector, skel, player.getId(), true, input.prone() || input.downed(), input.rolling(), packedLight, 0xFFFFFFFF, gearHeldHint
 			);
 		}
 		if (mask.renderArms() && !parkour1P) {

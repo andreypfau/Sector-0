@@ -4662,9 +4662,22 @@ public final class Sector0WorldRenderer {
 		if (level != null) {
 			thunderLvl = level.getThunderLevel(partialTick);
 			seaLevelY = (float) level.getSeaLevel();
-			BlockPos camPos = BlockPos.containing(cam.x, cam.y, cam.z);
+			// On foot, anchor sky-exposure & biome sampling to fixed waist height (player.y + 1.0) rather than
+			// cam.y so pressing/releasing Shift (crouch) or prone NEVER shifts the sampled Y block or color grading!
+			double sampleX = cam.x;
+			double sampleY = cam.y;
+			double sampleZ = cam.z;
+			if (mc != null && mc.player != null
+				&& worldState.localSeat().isEmpty()
+				&& !UavCameraState.shared().isActive()
+				&& !ArtilleryStrategicCamera.shared().isActive()) {
+				sampleX = mc.player.getX();
+				sampleY = mc.player.getY() + 1.0;
+				sampleZ = mc.player.getZ();
+			}
+			BlockPos camPos = BlockPos.containing(sampleX, sampleY, sampleZ);
 			int surfaceH = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, camPos.getX(), camPos.getZ());
-			localGroundY = surfaceH > level.getMinY() ? (float) surfaceH : (float) cam.y;
+			localGroundY = surfaceH > level.getMinY() ? (float) surfaceH : (float) sampleY;
 
 			var biomeHolder = level.getBiome(camPos);
 			if (biomeHolder != null && biomeHolder.isBound()) {
@@ -4673,28 +4686,32 @@ public final class Sector0WorldRenderer {
 				isSnowBiome = prec == Biome.Precipitation.SNOW;
 				isAridBiome = prec == Biome.Precipitation.NONE || biome.getBaseTemperature() >= 1.5f;
 			}
-			// Detect sandy ground under camera so desert flat/custom maps also receive warm sand haze.
+			// Detect sandy ground under player feet so desert flat/custom maps also receive warm sand haze.
 			if (!isAridBiome) {
-				BlockPos under = camPos.below(Math.max(1, (int) Math.floor(cam.y - localGroundY) + 1));
+				BlockPos under = camPos.below(Math.max(1, (int) Math.floor(sampleY - localGroundY) + 1));
 				BlockState belowState = level.getBlockState(under);
 				if (belowState.is(net.minecraft.tags.BlockTags.SAND) || belowState.is(Blocks.SANDSTONE) || belowState.is(Blocks.RED_SANDSTONE)) {
 					isAridBiome = true;
 				}
 			}
-			// Wide 10-point weighted sky-light exposure sample creates a soft spatial gradient across doorways & roof eaves.
-			int s0 = level.getBrightness(LightLayer.SKY, camPos);
-			int sUp = level.getBrightness(LightLayer.SKY, camPos.above());
-			int sN1 = level.getBrightness(LightLayer.SKY, camPos.north());
-			int sS1 = level.getBrightness(LightLayer.SKY, camPos.south());
-			int sE1 = level.getBrightness(LightLayer.SKY, camPos.east());
-			int sW1 = level.getBrightness(LightLayer.SKY, camPos.west());
-			int sN2 = level.getBrightness(LightLayer.SKY, camPos.north(2));
-			int sS2 = level.getBrightness(LightLayer.SKY, camPos.south(2));
-			int sE2 = level.getBrightness(LightLayer.SKY, camPos.east(2));
-			int sW2 = level.getBrightness(LightLayer.SKY, camPos.west(2));
-			float avgSky = (s0 * 2.0f + sUp * 1.5f
-				+ (sN1 + sS1 + sE1 + sW1) * 1.0f
-				+ (sN2 + sS2 + sE2 + sW2) * 0.5f) / 9.5f;
+			// Wide horizontal sky-light sample skipping solid wall/ceiling blocks so standing beside a wall or
+			// under a 2-block ceiling gives a smooth, stance-invariant indoor/outdoor exposure gradient.
+			BlockPos[] probes = {
+				camPos, camPos.north(), camPos.south(), camPos.east(), camPos.west(),
+				camPos.north(2), camPos.south(2), camPos.east(2), camPos.west(2)
+			};
+			float[] weights = { 2.5f, 1.0f, 1.0f, 1.0f, 1.0f, 0.5f, 0.5f, 0.5f, 0.5f };
+			float skySum = 0.0f;
+			float wSum = 0.0f;
+			for (int i = 0; i < probes.length; i++) {
+				BlockPos p = probes[i];
+				if (i > 0 && level.getBlockState(p).isSolidRender()) {
+					continue;
+				}
+				skySum += level.getBrightness(LightLayer.SKY, p) * weights[i];
+				wSum += weights[i];
+			}
+			float avgSky = wSum > 1e-4f ? (skySum / wSum) : level.getBrightness(LightLayer.SKY, camPos);
 			skyExposure01 = Math.clamp((avgSky - 2.0f) / 11.0f, 0.0f, 1.0f);
 
 			for (Entity e : level.entitiesForRendering()) {

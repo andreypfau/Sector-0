@@ -102,6 +102,16 @@ public final class GearWorldRenderer {
 			? heldHintId
 			: gearState.pendingLocalItemHint();
 
+		boolean localDownedOrDead = firstPersonLocalBody
+			&& (Sector0ClientMod.worldState().isEntityDead(entityId)
+				|| Sector0ClientMod.worldState().localDetailedMedical()
+					.map(d -> d.lifeState() == com.sector0.client.protocol.Sector0Messages.LifeStateKind.DOWNED
+						|| d.lifeState() == com.sector0.client.protocol.Sector0Messages.LifeStateKind.DEAD)
+					.orElse(false));
+		if (localDownedOrDead) {
+			return;
+		}
+
 		// 1) Volumetric Helmet + NVG Binocular Mount (welded to headM)
 		// In 1P: render helmet ONLY during active equip/unequip descent/lift (hidden once seated so it never blocks lens),
 		// and render binocular NVG tubes ONLY during the active K-key flipdown/stow sweep!

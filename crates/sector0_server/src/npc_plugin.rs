@@ -385,6 +385,7 @@ pub struct NpcAiState {
     pub burst_remaining: u8,
     pub fire_cooldown_s: f32,
     pub burst_pause_s: f32,
+    pub reaction_timer_s: f32,
     pub mag_rounds: u8,
     pub reload_timer_s: f32,
     pub strafe_sign: f32,
@@ -425,6 +426,7 @@ impl NpcAiState {
             burst_remaining: 0,
             fire_cooldown_s: 0.25,
             burst_pause_s: 0.2,
+            reaction_timer_s: 0.0,
             mag_rounds: weapon.mag_capacity(),
             reload_timer_s: 0.0,
             strafe_sign: if npc_id.is_multiple_of(2) { 1.0 } else { -1.0 },
@@ -570,6 +572,9 @@ impl RagdollNpc {
     pub fn notify_incoming_fire(&mut self, approx_source_pos: glam::DVec3) {
         if !self.ai.enabled || self.is_dead() {
             return;
+        }
+        if !self.ai.alerted {
+            self.ai.reaction_timer_s = self.ai.reaction_timer_s.max(0.45);
         }
         self.ai.alerted = true;
         self.ai.hurt_recently_s = 5.5;
@@ -1886,7 +1891,7 @@ const AI_SQUAD_COMMS_RANGE_M: f64 = 48.0;
 const AI_SQUAD_SEPARATION_M: f64 = 2.35;
 const AI_MEMORY_TIMEOUT_S: f32 = 16.0;
 const AI_RELOAD_DURATION_S: f32 = 2.35;
-const AI_TURN_RATE_RAD_S: f32 = 6.2;
+const AI_TURN_RATE_RAD_S: f32 = 3.6;
 
 /// Full horizontal player-width AABB collision probe (`±radius` at foot, torso, and head) so NPCs
 /// never walk into wall surfaces or let shoulders/weapons clip visually into solid blocks.
@@ -2300,9 +2305,68 @@ type NpcAiPlayerQuery<'w, 's> = Query<
         &'static Transform,
         Option<&'static PlayerGameMode>,
         Option<&'static PlayerMedical>,
+        Option<&'static mcrs_minecraft_pose::Pose>,
     ),
     With<Player>,
 >;
+
+#[derive(Clone, Copy)]
+struct SurvivalTargetInfo {
+    pos: glam::DVec3,
+    crouching: bool,
+    horiz_speed_mps: f32,
+}
+
+/// Evaluates whether an NPC visually sees OR hears a target without omni-directional wallhack or
+/// detecting silent crouching players behind its back.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn can_npc_perceive_target(
+    npc_pos: glam::DVec3,
+    npc_yaw_rad: f32,
+    alerted: bool,
+    detect_range: f64,
+    target_pos: glam::DVec3,
+    target_crouching: bool,
+    target_speed_mps: f32,
+    has_los: bool,
+) -> bool {
+    let delta = target_pos - npc_pos;
+    let d = delta.length();
+    if !d.is_finite() || d > detect_range {
+        return false;
+    }
+    let to_t = glam::Vec3::new(delta.x as f32, 0.0, delta.z as f32).normalize_or_zero();
+    let fwd = glam::Vec3::new(npc_yaw_rad.sin(), 0.0, npc_yaw_rad.cos());
+    let dot = to_t.dot(fwd);
+
+    // 1) Vision cone: unalerted ~+-65 deg (dot >= 0.42), alerted ~+-105 deg (dot >= -0.25).
+    // Crouching players are harder to spot at long range (65% visual range).
+    let eff_vis_range = if target_crouching {
+        detect_range * 0.65
+    } else {
+        detect_range
+    };
+    let min_dot = if alerted { -0.25 } else { 0.42 };
+    if d <= eff_vis_range && dot >= min_dot && has_los {
+        return true;
+    }
+
+    // 2) Footstep / movement hearing (outside vision cone — respects Shift stealth!).
+    if target_crouching {
+        // Silent sneak: only detected if physically bumping into the bot (< 2.2 m).
+        return d <= 2.2;
+    }
+    if target_speed_mps > 4.6 {
+        // Sprinting footsteps audible within ~16 m.
+        return d <= 16.0;
+    }
+    if target_speed_mps > 0.35 {
+        // Normal walking footsteps audible within ~7.5 m.
+        return d <= 7.5;
+    }
+    // Standing still directly behind bot: only physical proximity (< 2.5 m).
+    d <= 2.5
+}
 
 /// Tactical military squad AI:
 /// - Only hunts living players in `GameMode::Survival` (Creative/Spectator/Adventure ignored).
@@ -2319,6 +2383,7 @@ pub fn step_npc_tactical_ai(
     tick_broken: Res<TickBrokenBlocks>,
     weapon_registry: Option<Res<WeaponServerRegistry>>,
     players: NpcAiPlayerQuery<'_, '_>,
+    mut prev_player_pos: Local<std::collections::HashMap<PlayerSession, glam::DVec3>>,
     mut npcs: Query<(Entity, &mut RagdollNpc)>,
     mut commands: Commands,
     mut packets: MessageWriter<OutboundPlayerPacket>,
@@ -2338,16 +2403,32 @@ pub fn step_npc_tactical_ai(
         });
 
     let mut peer_positions: Vec<(PlayerSession, glam::DVec3)> = Vec::new();
-    let mut survival_targets: Vec<glam::DVec3> = Vec::new();
-    for (owner, tf, gm, med) in &players {
+    let mut survival_targets: Vec<SurvivalTargetInfo> = Vec::new();
+    let mut active_sessions: std::collections::HashSet<PlayerSession> =
+        std::collections::HashSet::new();
+    for (owner, tf, gm, med, pose) in &players {
         let p = glam::DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z);
         peer_positions.push((owner.0, p));
+        active_sessions.insert(owner.0);
+        let speed_mps = prev_player_pos
+            .get(&owner.0)
+            .map_or(0.0, |prev| ((p.x - prev.x).hypot(p.z - prev.z) as f32) / dt);
+        prev_player_pos.insert(owner.0, p);
         let is_survival = gm.is_some_and(|g| g.0 == GameMode::Survival);
         let is_alive = med.is_none_or(|m| m.0.life_state == LifeState::Alive);
+        let crouching = matches!(
+            pose,
+            Some(mcrs_minecraft_pose::Pose::Crouching | mcrs_minecraft_pose::Pose::Swimming)
+        );
         if is_survival && is_alive && p.is_finite() {
-            survival_targets.push(p);
+            survival_targets.push(SurvivalTargetInfo {
+                pos: p,
+                crouching,
+                horiz_speed_mps: speed_mps,
+            });
         }
     }
+    prev_player_pos.retain(|s, _| active_sessions.contains(s));
 
     // Snapshot allied living soldiers for squad comms & separation without overlapping borrows.
     struct AllySnap {
@@ -2392,6 +2473,7 @@ pub fn step_npc_tactical_ai(
         npc.ai.hide_timer_s = (npc.ai.hide_timer_s - dt).max(0.0);
         npc.ai.fire_cooldown_s = (npc.ai.fire_cooldown_s - dt).max(0.0);
         npc.ai.burst_pause_s = (npc.ai.burst_pause_s - dt).max(0.0);
+        npc.ai.reaction_timer_s = (npc.ai.reaction_timer_s - dt).max(0.0);
         npc.ai.repath_timer_s = (npc.ai.repath_timer_s - dt).max(0.0);
         npc.ai.firing_flash_s = (npc.ai.firing_flash_s - dt).max(0.0);
         if npc.ai.reload_timer_s > 0.0 {
@@ -2401,36 +2483,46 @@ pub fn step_npc_tactical_ai(
             }
         }
 
-        // 1) Scan for living Survival-mode players with direct line of sight.
+        // 1) Scan for living Survival-mode players using true vision cone + stealth-respecting hearing.
         let detect_range = npc.ai.role.detect_range_m();
         let eye_pos = npc.pos + glam::DVec3::new(0.0, 1.55, 0.0);
-        let mut direct_target: Option<(glam::DVec3, f64)> = None;
-        for &tpos in &survival_targets {
+        let mut direct_target: Option<(glam::DVec3, f64, bool)> = None;
+        for &target in &survival_targets {
+            let tpos = target.pos;
             let d = (tpos - npc.pos).length();
             if d > detect_range {
                 continue;
             }
-            // Unalerted soldiers have ~200 deg forward awareness unless player is close (<14 m).
-            if !npc.ai.alerted && d > 14.0 {
-                let to_t = glam::Vec3::new((tpos.x - npc.pos.x) as f32, 0.0, (tpos.z - npc.pos.z) as f32)
-                    .normalize_or_zero();
-                let fwd = glam::Vec3::new(npc.yaw_rad.sin(), 0.0, npc.yaw_rad.cos());
-                if to_t.dot(fwd) < -0.25 {
-                    continue;
-                }
-            }
-            let target_chest = tpos + glam::DVec3::new(0.0, 1.15, 0.0);
-            if has_voxel_los(voxel_query.as_ref(), eye_pos, target_chest)
-                && direct_target.is_none_or(|(_, bd)| d < bd)
+            let target_chest = tpos + glam::DVec3::new(0.0, if target.crouching { 0.88 } else { 1.15 }, 0.0);
+            let has_los = has_voxel_los(voxel_query.as_ref(), eye_pos, target_chest);
+            if can_npc_perceive_target(
+                npc.pos,
+                npc.yaw_rad,
+                npc.ai.alerted,
+                detect_range,
+                tpos,
+                target.crouching,
+                target.horiz_speed_mps,
+                has_los,
+            ) && direct_target.is_none_or(|(_, bd, _)| d < bd)
             {
-                direct_target = Some((tpos, d));
+                direct_target = Some((tpos, d, has_los));
             }
         }
 
-        if let Some((tpos, _)) = direct_target {
+        if let Some((tpos, _, has_los_now)) = direct_target {
+            if !npc.ai.alerted || npc.ai.last_seen_age_s > 1.5 {
+                // Human startle / target-acquisition reaction time (~0.55..0.95 s) before opening fire.
+                let react = npc.ai.range_f32(0.55, 0.95);
+                npc.ai.reaction_timer_s = npc.ai.reaction_timer_s.max(react);
+            }
             npc.ai.alerted = true;
             npc.ai.last_known_target = Some(tpos);
-            npc.ai.last_seen_age_s = 0.0;
+            if has_los_now {
+                npc.ai.last_seen_age_s = 0.0;
+            } else {
+                npc.ai.last_seen_age_s = npc.ai.last_seen_age_s.min(1.2);
+            }
         } else {
             // 2) Squad coordination: inherit fresher target intel from nearby friendly soldiers.
             let mut best_shared: Option<(glam::DVec3, f32)> = None;
@@ -2693,7 +2785,7 @@ pub fn step_npc_tactical_ai(
                 0.0,
                 dir_to.x * npc.ai.strafe_sign,
             );
-            let has_los = direct_target.is_some();
+            let has_los = direct_target.is_some_and(|(_, _, los)| los);
 
             // Periodically flip strafe/flank side so movement feels organic.
             if npc.ai.repath_timer_s <= 0.0 {
@@ -2798,6 +2890,7 @@ pub fn step_npc_tactical_ai(
             if aiming
                 && yaw_aligned
                 && (has_los || can_suppress_blind)
+                && npc.ai.reaction_timer_s <= 0.0
                 && npc.ai.reload_timer_s <= 0.0
                 && npc.ai.burst_pause_s <= 0.0
                 && npc.ai.fire_cooldown_s <= 0.0
@@ -4210,5 +4303,41 @@ mod tests {
         assert!(bot.medical.weapon_mods.aim_sway_mult > 2.0);
         assert!(bot.medical.weapon_mods.recoil_mult > 1.3);
         assert!(bot.medical.weapon_mods.reload_speed_mult < 0.80);
+    }
+
+    #[test]
+    fn npc_respects_shift_stealth_behind_back_and_uses_reaction_delay() {
+        let npc_pos = glam::DVec3::ZERO;
+        // Bot faces +Z (yaw = 0.0); player is 10 blocks behind at -Z.
+        let behind_10m = glam::DVec3::new(0.0, 0.0, -10.0);
+        assert!(
+            !can_npc_perceive_target(npc_pos, 0.0, false, 48.0, behind_10m, true, 1.3, true),
+            "crouching 10 blocks behind unalerted bot must NOT be detected"
+        );
+        assert!(
+            !can_npc_perceive_target(npc_pos, 0.0, false, 48.0, behind_10m, false, 2.0, true),
+            "normal walking 10 blocks behind unalerted bot must NOT be detected"
+        );
+        assert!(
+            can_npc_perceive_target(npc_pos, 0.0, false, 48.0, behind_10m, false, 5.5, true),
+            "sprinting 10 blocks behind bot should be heard"
+        );
+        // Player in front within forward vision cone (+Z) is spotted visually.
+        let front_15m = glam::DVec3::new(2.0, 0.0, 15.0);
+        assert!(can_npc_perceive_target(
+            npc_pos, 0.0, false, 48.0, front_15m, false, 0.0, true
+        ));
+        // Incoming fire on unalerted bot triggers human reaction delay (> 0.4 s) rather than instant snap.
+        let mut bot = RagdollNpc::with_loadout(
+            512,
+            npc_pos,
+            0.0,
+            NpcArmorPreset::Light,
+            NpcWeaponPreset::Ak12,
+            Some(NpcAiRole::Assault),
+            true,
+        );
+        bot.notify_incoming_fire(behind_10m);
+        assert!(bot.ai.reaction_timer_s >= 0.4);
     }
 }
