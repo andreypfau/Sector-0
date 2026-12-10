@@ -3257,10 +3257,11 @@ public final class Sector0Keybinds {
 					));
 					// Spawn immediate zero-latency local muzzle flash at live barrel tip so strafing NEVER leaves
 					// flashes floating ~0.4 m to the side while waiting for server round-trip echo!
-					int predWeaponKind = WeaponAssetRegistry.ID_M4A1_BLOCK2.equals(ws.heldWeaponId()) ? 1 : 0;
+					int predWeaponKind = WeaponAssetRegistry.weaponKindWire(ws.heldWeaponId());
 					String predMuzzleAtt = ws.equippedAttachment(AttachSlotKind.MUZZLE);
-					boolean predSupp = predMuzzleAtt != null && predMuzzleAtt.contains("suppressor");
-					int predMuzzleKind = predSupp ? 2 : (predMuzzleAtt != null && !predMuzzleAtt.isEmpty() ? 1 : 0);
+					boolean predSupp = predMuzzleAtt != null
+						&& (predMuzzleAtt.contains("suppressor") || predMuzzleAtt.contains("supp") || predMuzzleAtt.contains("rc2"));
+					int predMuzzleKind = predSupp ? 3 : (predMuzzleAtt != null && !predMuzzleAtt.isEmpty() ? 1 : 0);
 					Sector0ClientMod.muzzleBlastPool().spawnSmallArmsMuzzleFlash(
 						muzzleWorld[0], muzzleWorld[1], muzzleWorld[2],
 						aimDir[0] * 850.0f, aimDir[1] * 850.0f, aimDir[2] * 850.0f,

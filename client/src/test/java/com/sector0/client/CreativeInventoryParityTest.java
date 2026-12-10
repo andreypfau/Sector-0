@@ -127,7 +127,14 @@ class CreativeInventoryParityTest {
 			long nonce = tag.getLongOr(WeaponAssetRegistry.NBT_NONCE_KEY, 0L);
 			assertTrue(nonce != 0L && noncesSeen.add(nonce), "Unique non-zero nonce required for " + weaponId);
 			assertTrue(tag.getByteOr(WeaponAssetRegistry.NBT_CHAMBER_KEY, (byte) 0) > 0, "Chambered round expected for " + weaponId);
-			assertEquals(30, WeaponAssetRegistry.readMagRounds(stack).length, "Full 30rd mag expected on " + weaponId);
+			int expectedWeaponMag = switch (weaponId) {
+				case WeaponAssetRegistry.ID_AWM_338 -> 5;
+				case WeaponAssetRegistry.ID_SVDS -> 10;
+				case WeaponAssetRegistry.ID_GLOCK17 -> 17;
+				case WeaponAssetRegistry.ID_DEAGLE_50 -> 7;
+				default -> 30;
+			};
+			assertEquals(expectedWeaponMag, WeaponAssetRegistry.readMagRounds(stack).length, "Full default mag expected on " + weaponId);
 		}
 
 		for (String magId : WeaponAssetRegistry.CREATIVE_MAGAZINE_IDS) {
@@ -138,7 +145,14 @@ class CreativeInventoryParityTest {
 			CompoundTag tag = requireCustomData(stack);
 			long nonce = tag.getLongOr(WeaponAssetRegistry.NBT_NONCE_KEY, 0L);
 			assertTrue(nonce != 0L && noncesSeen.add(nonce), "Unique non-zero nonce required for " + magId);
-			int expectedCap = magId.endsWith("_60") ? 60 : 30;
+			int expectedCap = switch (magId) {
+				case "mag_ak_6l31_60", "mag_surefire_60" -> 60;
+				case "mag_awm_5" -> 5;
+				case "mag_svds_10" -> 10;
+				case "mag_glock_17" -> 17;
+				case "mag_deagle_7" -> 7;
+				default -> 30;
+			};
 			assertEquals(expectedCap, WeaponAssetRegistry.readMagRounds(stack).length, "Full magazine expected for " + magId);
 		}
 
@@ -152,7 +166,10 @@ class CreativeInventoryParityTest {
 			long nonce = tag.getLongOr(WeaponAssetRegistry.NBT_NONCE_KEY, 0L);
 			assertTrue(nonce != 0L && noncesSeen.add(nonce), "Unique non-zero nonce required for ammo " + ammoId);
 			assertEquals(ammoId, WeaponAssetRegistry.readAmmoBoxAmmoId(stack));
-			assertEquals(30, WeaponAssetRegistry.readAmmoBoxCount(stack));
+			int expectedBoxCap = (WeaponAssetRegistry.ID_AMMO_BOX_338.equals(boxId)
+				|| WeaponAssetRegistry.ID_AMMO_BOX_762X54.equals(boxId)
+				|| WeaponAssetRegistry.ID_AMMO_BOX_50AE.equals(boxId)) ? 20 : 30;
+			assertEquals(expectedBoxCap, WeaponAssetRegistry.readAmmoBoxCount(stack));
 		}
 
 		for (String attachId : WeaponAssetRegistry.CREATIVE_ATTACHMENT_IDS) {
@@ -171,7 +188,7 @@ class CreativeInventoryParityTest {
 		allWeaponExpected.addAll(WeaponAssetRegistry.AMMO_BOX_IDS);
 		assertEquals(allWeaponExpected, weaponIdsSeen,
 			"Creative weapons tab must cover every firearm, magazine, ammo pack, and attachment");
-		assertEquals(21, weaponIdsSeen.size());
+		assertEquals(39, weaponIdsSeen.size());
 	}
 
 	private static CompoundTag requireCustomData(ItemStack stack) {

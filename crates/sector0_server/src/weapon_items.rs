@@ -22,16 +22,26 @@ use crate::equipment_items::{SECTOR0_ITEM_TAG_KEY, replace_slot_stack};
 
 pub const ITEM_ID_AK12_2023: &str = "ak12_2023";
 pub const ITEM_ID_M4A1_BLOCK2: &str = "m4a1_block2";
+pub const ITEM_ID_AWM_338: &str = "awm_338";
+pub const ITEM_ID_SVDS: &str = "svds";
+pub const ITEM_ID_GLOCK17: &str = "glock17";
+pub const ITEM_ID_DEAGLE_50: &str = "deagle_50";
 
 pub const ITEM_ID_OPTIC_1P87: &str = "optic_1p87";
 pub const ITEM_ID_OPTIC_EOTECH_EXPS3: &str = "optic_eotech_exps3";
 pub const ITEM_ID_OPTIC_1P78_KASHTAN: &str = "optic_1p78_kashtan";
 pub const ITEM_ID_OPTIC_ACOG_TA31: &str = "optic_acog_ta31";
+pub const ITEM_ID_OPTIC_PM2_8X: &str = "optic_pm2_8x";
+pub const ITEM_ID_OPTIC_PSO1_4X: &str = "optic_pso1_4x";
 
 pub const ITEM_ID_MUZZLE_AK12_BRAKE: &str = "muzzle_ak12_brake";
 pub const ITEM_ID_MUZZLE_AK12_SUPPRESSOR: &str = "muzzle_ak12_suppressor";
 pub const ITEM_ID_MUZZLE_M4_SF3P: &str = "muzzle_m4_sf3p";
 pub const ITEM_ID_MUZZLE_SOCOM556_RC2: &str = "muzzle_socom556_rc2";
+pub const ITEM_ID_MUZZLE_AWM_BRAKE: &str = "muzzle_awm_brake";
+pub const ITEM_ID_MUZZLE_AWM_SUPPRESSOR: &str = "muzzle_awm_suppressor";
+pub const ITEM_ID_MUZZLE_SVDS_FLASH: &str = "muzzle_svds_flash";
+pub const ITEM_ID_MUZZLE_PISTOL_9MM_SUPP: &str = "muzzle_pistol_9mm_supp";
 
 pub const ITEM_ID_GRIP_RK1_VERT: &str = "grip_rk1_vert";
 pub const ITEM_ID_GRIP_AFG2_ANGLED: &str = "grip_afg2_angled";
@@ -44,21 +54,39 @@ pub const ITEM_ID_MAG_AK12_30: &str = "mag_ak12_30";
 pub const ITEM_ID_MAG_AK_6L31_60: &str = "mag_ak_6l31_60";
 pub const ITEM_ID_MAG_PMAG_30: &str = "mag_pmag_30";
 pub const ITEM_ID_MAG_SUREFIRE_60: &str = "mag_surefire_60";
+pub const ITEM_ID_MAG_AWM_5: &str = "mag_awm_5";
+pub const ITEM_ID_MAG_SVDS_10: &str = "mag_svds_10";
+pub const ITEM_ID_MAG_GLOCK_17: &str = "mag_glock_17";
+pub const ITEM_ID_MAG_DEAGLE_7: &str = "mag_deagle_7";
 
 pub const ITEM_ID_AMMO_BOX_545: &str = "ammo_box_545";
 pub const ITEM_ID_AMMO_BOX_556: &str = "ammo_box_556";
+pub const ITEM_ID_AMMO_BOX_338: &str = "ammo_box_338";
+pub const ITEM_ID_AMMO_BOX_762X54: &str = "ammo_box_762x54";
+pub const ITEM_ID_AMMO_BOX_9X19: &str = "ammo_box_9x19";
+pub const ITEM_ID_AMMO_BOX_50AE: &str = "ammo_box_50ae";
 
 pub const ALL_WEAPON_SYSTEM_ITEM_IDS: &[&str] = &[
     ITEM_ID_AK12_2023,
     ITEM_ID_M4A1_BLOCK2,
+    ITEM_ID_AWM_338,
+    ITEM_ID_SVDS,
+    ITEM_ID_GLOCK17,
+    ITEM_ID_DEAGLE_50,
     ITEM_ID_OPTIC_1P87,
     ITEM_ID_OPTIC_EOTECH_EXPS3,
     ITEM_ID_OPTIC_1P78_KASHTAN,
     ITEM_ID_OPTIC_ACOG_TA31,
+    ITEM_ID_OPTIC_PM2_8X,
+    ITEM_ID_OPTIC_PSO1_4X,
     ITEM_ID_MUZZLE_AK12_BRAKE,
     ITEM_ID_MUZZLE_AK12_SUPPRESSOR,
     ITEM_ID_MUZZLE_M4_SF3P,
     ITEM_ID_MUZZLE_SOCOM556_RC2,
+    ITEM_ID_MUZZLE_AWM_BRAKE,
+    ITEM_ID_MUZZLE_AWM_SUPPRESSOR,
+    ITEM_ID_MUZZLE_SVDS_FLASH,
+    ITEM_ID_MUZZLE_PISTOL_9MM_SUPP,
     ITEM_ID_GRIP_RK1_VERT,
     ITEM_ID_GRIP_AFG2_ANGLED,
     ITEM_ID_TAC_PERST4,
@@ -68,8 +96,16 @@ pub const ALL_WEAPON_SYSTEM_ITEM_IDS: &[&str] = &[
     ITEM_ID_MAG_AK_6L31_60,
     ITEM_ID_MAG_PMAG_30,
     ITEM_ID_MAG_SUREFIRE_60,
+    ITEM_ID_MAG_AWM_5,
+    ITEM_ID_MAG_SVDS_10,
+    ITEM_ID_MAG_GLOCK_17,
+    ITEM_ID_MAG_DEAGLE_7,
     ITEM_ID_AMMO_BOX_545,
     ITEM_ID_AMMO_BOX_556,
+    ITEM_ID_AMMO_BOX_338,
+    ITEM_ID_AMMO_BOX_762X54,
+    ITEM_ID_AMMO_BOX_9X19,
+    ITEM_ID_AMMO_BOX_50AE,
 ];
 
 pub const SECTOR0_NONCE_KEY: &str = "sector0_nonce";
@@ -94,6 +130,14 @@ pub const AMMO_ID_545_US: u8 = 4;
 pub const AMMO_ID_556_M855A1: u8 = 5;
 pub const AMMO_ID_556_M995: u8 = 6;
 pub const AMMO_ID_556_M856: u8 = 7;
+pub const AMMO_ID_338_FMJ: u8 = 8;
+pub const AMMO_ID_338_AP: u8 = 9;
+pub const AMMO_ID_762X54_LPS: u8 = 10;
+pub const AMMO_ID_762X54_SNB: u8 = 11;
+pub const AMMO_ID_9X19_PST: u8 = 12;
+pub const AMMO_ID_9X19_AP63: u8 = 13;
+pub const AMMO_ID_50AE_JHP: u8 = 14;
+pub const AMMO_ID_50AE_FMJ: u8 = 15;
 
 const MAIN_INVENTORY_SLOTS: u16 = 36;
 const DEFAULT_AMMO_BOX_CAPACITY: u8 = 30;
@@ -110,36 +154,21 @@ pub fn next_item_nonce() -> u64 {
     }
 }
 
-/// Canonical static item ID lookup for all 21 firearms, attachments, magazines, and ammo boxes.
+/// Canonical static item ID lookup for all 39 firearms, attachments, magazines, and ammo boxes.
 pub fn canonical_weapon_item_id(raw: &str) -> Option<&'static str> {
-    match raw {
-        ITEM_ID_AK12_2023 => Some(ITEM_ID_AK12_2023),
-        ITEM_ID_M4A1_BLOCK2 => Some(ITEM_ID_M4A1_BLOCK2),
-        ITEM_ID_OPTIC_1P87 => Some(ITEM_ID_OPTIC_1P87),
-        ITEM_ID_OPTIC_EOTECH_EXPS3 => Some(ITEM_ID_OPTIC_EOTECH_EXPS3),
-        ITEM_ID_OPTIC_1P78_KASHTAN => Some(ITEM_ID_OPTIC_1P78_KASHTAN),
-        ITEM_ID_OPTIC_ACOG_TA31 => Some(ITEM_ID_OPTIC_ACOG_TA31),
-        ITEM_ID_MUZZLE_AK12_BRAKE => Some(ITEM_ID_MUZZLE_AK12_BRAKE),
-        ITEM_ID_MUZZLE_AK12_SUPPRESSOR => Some(ITEM_ID_MUZZLE_AK12_SUPPRESSOR),
-        ITEM_ID_MUZZLE_M4_SF3P => Some(ITEM_ID_MUZZLE_M4_SF3P),
-        ITEM_ID_MUZZLE_SOCOM556_RC2 => Some(ITEM_ID_MUZZLE_SOCOM556_RC2),
-        ITEM_ID_GRIP_RK1_VERT => Some(ITEM_ID_GRIP_RK1_VERT),
-        ITEM_ID_GRIP_AFG2_ANGLED => Some(ITEM_ID_GRIP_AFG2_ANGLED),
-        ITEM_ID_TAC_PERST4 => Some(ITEM_ID_TAC_PERST4),
-        ITEM_ID_TAC_PEQ15 => Some(ITEM_ID_TAC_PEQ15),
-        ITEM_ID_TAC_KLESH2PS => Some(ITEM_ID_TAC_KLESH2PS),
-        ITEM_ID_MAG_AK12_30 => Some(ITEM_ID_MAG_AK12_30),
-        ITEM_ID_MAG_AK_6L31_60 => Some(ITEM_ID_MAG_AK_6L31_60),
-        ITEM_ID_MAG_PMAG_30 => Some(ITEM_ID_MAG_PMAG_30),
-        ITEM_ID_MAG_SUREFIRE_60 => Some(ITEM_ID_MAG_SUREFIRE_60),
-        ITEM_ID_AMMO_BOX_545 => Some(ITEM_ID_AMMO_BOX_545),
-        ITEM_ID_AMMO_BOX_556 => Some(ITEM_ID_AMMO_BOX_556),
-        _ => None,
-    }
+    ALL_WEAPON_SYSTEM_ITEM_IDS.iter().copied().find(|&id| id == raw)
 }
 
 pub fn is_weapon_id(item_id: &str) -> bool {
-    matches!(item_id, ITEM_ID_AK12_2023 | ITEM_ID_M4A1_BLOCK2)
+    matches!(
+        item_id,
+        ITEM_ID_AK12_2023
+            | ITEM_ID_M4A1_BLOCK2
+            | ITEM_ID_AWM_338
+            | ITEM_ID_SVDS
+            | ITEM_ID_GLOCK17
+            | ITEM_ID_DEAGLE_50
+    )
 }
 
 pub fn is_magazine_id(item_id: &str) -> bool {
@@ -149,11 +178,23 @@ pub fn is_magazine_id(item_id: &str) -> bool {
             | ITEM_ID_MAG_AK_6L31_60
             | ITEM_ID_MAG_PMAG_30
             | ITEM_ID_MAG_SUREFIRE_60
+            | ITEM_ID_MAG_AWM_5
+            | ITEM_ID_MAG_SVDS_10
+            | ITEM_ID_MAG_GLOCK_17
+            | ITEM_ID_MAG_DEAGLE_7
     )
 }
 
 pub fn is_ammo_box_id(item_id: &str) -> bool {
-    matches!(item_id, ITEM_ID_AMMO_BOX_545 | ITEM_ID_AMMO_BOX_556)
+    matches!(
+        item_id,
+        ITEM_ID_AMMO_BOX_545
+            | ITEM_ID_AMMO_BOX_556
+            | ITEM_ID_AMMO_BOX_338
+            | ITEM_ID_AMMO_BOX_762X54
+            | ITEM_ID_AMMO_BOX_9X19
+            | ITEM_ID_AMMO_BOX_50AE
+    )
 }
 
 pub fn is_non_mag_attachment_id(item_id: &str) -> bool {
@@ -163,10 +204,16 @@ pub fn is_non_mag_attachment_id(item_id: &str) -> bool {
             | ITEM_ID_OPTIC_EOTECH_EXPS3
             | ITEM_ID_OPTIC_1P78_KASHTAN
             | ITEM_ID_OPTIC_ACOG_TA31
+            | ITEM_ID_OPTIC_PM2_8X
+            | ITEM_ID_OPTIC_PSO1_4X
             | ITEM_ID_MUZZLE_AK12_BRAKE
             | ITEM_ID_MUZZLE_AK12_SUPPRESSOR
             | ITEM_ID_MUZZLE_M4_SF3P
             | ITEM_ID_MUZZLE_SOCOM556_RC2
+            | ITEM_ID_MUZZLE_AWM_BRAKE
+            | ITEM_ID_MUZZLE_AWM_SUPPRESSOR
+            | ITEM_ID_MUZZLE_SVDS_FLASH
+            | ITEM_ID_MUZZLE_PISTOL_9MM_SUPP
             | ITEM_ID_GRIP_RK1_VERT
             | ITEM_ID_GRIP_AFG2_ANGLED
             | ITEM_ID_TAC_PERST4
@@ -179,14 +226,24 @@ pub fn weapon_item_translation_key(item_id: &str) -> &'static str {
     match item_id {
         ITEM_ID_AK12_2023 => "item.sector0.ak12_2023",
         ITEM_ID_M4A1_BLOCK2 => "item.sector0.m4a1_block2",
+        ITEM_ID_AWM_338 => "item.sector0.awm_338",
+        ITEM_ID_SVDS => "item.sector0.svds",
+        ITEM_ID_GLOCK17 => "item.sector0.glock17",
+        ITEM_ID_DEAGLE_50 => "item.sector0.deagle_50",
         ITEM_ID_OPTIC_1P87 => "item.sector0.optic_1p87",
         ITEM_ID_OPTIC_EOTECH_EXPS3 => "item.sector0.optic_eotech_exps3",
         ITEM_ID_OPTIC_1P78_KASHTAN => "item.sector0.optic_1p78_kashtan",
         ITEM_ID_OPTIC_ACOG_TA31 => "item.sector0.optic_acog_ta31",
+        ITEM_ID_OPTIC_PM2_8X => "item.sector0.optic_pm2_8x",
+        ITEM_ID_OPTIC_PSO1_4X => "item.sector0.optic_pso1_4x",
         ITEM_ID_MUZZLE_AK12_BRAKE => "item.sector0.muzzle_ak12_brake",
         ITEM_ID_MUZZLE_AK12_SUPPRESSOR => "item.sector0.muzzle_ak12_suppressor",
         ITEM_ID_MUZZLE_M4_SF3P => "item.sector0.muzzle_m4_sf3p",
         ITEM_ID_MUZZLE_SOCOM556_RC2 => "item.sector0.muzzle_socom556_rc2",
+        ITEM_ID_MUZZLE_AWM_BRAKE => "item.sector0.muzzle_awm_brake",
+        ITEM_ID_MUZZLE_AWM_SUPPRESSOR => "item.sector0.muzzle_awm_suppressor",
+        ITEM_ID_MUZZLE_SVDS_FLASH => "item.sector0.muzzle_svds_flash",
+        ITEM_ID_MUZZLE_PISTOL_9MM_SUPP => "item.sector0.muzzle_pistol_9mm_supp",
         ITEM_ID_GRIP_RK1_VERT => "item.sector0.grip_rk1_vert",
         ITEM_ID_GRIP_AFG2_ANGLED => "item.sector0.grip_afg2_angled",
         ITEM_ID_TAC_PERST4 => "item.sector0.tac_perst4",
@@ -196,8 +253,16 @@ pub fn weapon_item_translation_key(item_id: &str) -> &'static str {
         ITEM_ID_MAG_AK_6L31_60 => "item.sector0.mag_ak_6l31_60",
         ITEM_ID_MAG_PMAG_30 => "item.sector0.mag_pmag_30",
         ITEM_ID_MAG_SUREFIRE_60 => "item.sector0.mag_surefire_60",
+        ITEM_ID_MAG_AWM_5 => "item.sector0.mag_awm_5",
+        ITEM_ID_MAG_SVDS_10 => "item.sector0.mag_svds_10",
+        ITEM_ID_MAG_GLOCK_17 => "item.sector0.mag_glock_17",
+        ITEM_ID_MAG_DEAGLE_7 => "item.sector0.mag_deagle_7",
         ITEM_ID_AMMO_BOX_545 => "item.sector0.ammo_box_545",
         ITEM_ID_AMMO_BOX_556 => "item.sector0.ammo_box_556",
+        ITEM_ID_AMMO_BOX_338 => "item.sector0.ammo_box_338",
+        ITEM_ID_AMMO_BOX_762X54 => "item.sector0.ammo_box_762x54",
+        ITEM_ID_AMMO_BOX_9X19 => "item.sector0.ammo_box_9x19",
+        ITEM_ID_AMMO_BOX_50AE => "item.sector0.ammo_box_50ae",
         _ => "item.sector0.ak12_2023",
     }
 }
@@ -211,6 +276,14 @@ pub fn ammo_translation_key(ammo_id: u8) -> Option<&'static str> {
         AMMO_ID_556_M855A1 => Some("ammo.sector0.556_m855a1"),
         AMMO_ID_556_M995 => Some("ammo.sector0.556_m995"),
         AMMO_ID_556_M856 => Some("ammo.sector0.556_m856"),
+        AMMO_ID_338_FMJ => Some("ammo.sector0.338_fmj"),
+        AMMO_ID_338_AP => Some("ammo.sector0.338_ap"),
+        AMMO_ID_762X54_LPS => Some("ammo.sector0.762x54_lps"),
+        AMMO_ID_762X54_SNB => Some("ammo.sector0.762x54_snb"),
+        AMMO_ID_9X19_PST => Some("ammo.sector0.9x19_pst"),
+        AMMO_ID_9X19_AP63 => Some("ammo.sector0.9x19_ap63"),
+        AMMO_ID_50AE_JHP => Some("ammo.sector0.50ae_jhp"),
+        AMMO_ID_50AE_FMJ => Some("ammo.sector0.50ae_fmj"),
         _ => None,
     }
 }
@@ -221,6 +294,10 @@ pub fn ammo_box_id_for_ammo(ammo_id: u8) -> Option<&'static str> {
             Some(ITEM_ID_AMMO_BOX_545)
         }
         AMMO_ID_556_M855A1 | AMMO_ID_556_M995 | AMMO_ID_556_M856 => Some(ITEM_ID_AMMO_BOX_556),
+        AMMO_ID_338_FMJ | AMMO_ID_338_AP => Some(ITEM_ID_AMMO_BOX_338),
+        AMMO_ID_762X54_LPS | AMMO_ID_762X54_SNB => Some(ITEM_ID_AMMO_BOX_762X54),
+        AMMO_ID_9X19_PST | AMMO_ID_9X19_AP63 => Some(ITEM_ID_AMMO_BOX_9X19),
+        AMMO_ID_50AE_JHP | AMMO_ID_50AE_FMJ => Some(ITEM_ID_AMMO_BOX_50AE),
         _ => None,
     }
 }
@@ -229,14 +306,24 @@ pub fn weapon_item_model(item_id: &str) -> ResourceLocation<'static> {
     match item_id {
         ITEM_ID_AK12_2023 => rl!("sector0:ak12_2023"),
         ITEM_ID_M4A1_BLOCK2 => rl!("sector0:m4a1_block2"),
+        ITEM_ID_AWM_338 => rl!("sector0:awm_338"),
+        ITEM_ID_SVDS => rl!("sector0:svds"),
+        ITEM_ID_GLOCK17 => rl!("sector0:glock17"),
+        ITEM_ID_DEAGLE_50 => rl!("sector0:deagle_50"),
         ITEM_ID_OPTIC_1P87 => rl!("sector0:optic_1p87"),
         ITEM_ID_OPTIC_EOTECH_EXPS3 => rl!("sector0:optic_eotech_exps3"),
         ITEM_ID_OPTIC_1P78_KASHTAN => rl!("sector0:optic_1p78_kashtan"),
         ITEM_ID_OPTIC_ACOG_TA31 => rl!("sector0:optic_acog_ta31"),
+        ITEM_ID_OPTIC_PM2_8X => rl!("sector0:optic_pm2_8x"),
+        ITEM_ID_OPTIC_PSO1_4X => rl!("sector0:optic_pso1_4x"),
         ITEM_ID_MUZZLE_AK12_BRAKE => rl!("sector0:muzzle_ak12_brake"),
         ITEM_ID_MUZZLE_AK12_SUPPRESSOR => rl!("sector0:muzzle_ak12_suppressor"),
         ITEM_ID_MUZZLE_M4_SF3P => rl!("sector0:muzzle_m4_sf3p"),
         ITEM_ID_MUZZLE_SOCOM556_RC2 => rl!("sector0:muzzle_socom556_rc2"),
+        ITEM_ID_MUZZLE_AWM_BRAKE => rl!("sector0:muzzle_awm_brake"),
+        ITEM_ID_MUZZLE_AWM_SUPPRESSOR => rl!("sector0:muzzle_awm_suppressor"),
+        ITEM_ID_MUZZLE_SVDS_FLASH => rl!("sector0:muzzle_svds_flash"),
+        ITEM_ID_MUZZLE_PISTOL_9MM_SUPP => rl!("sector0:muzzle_pistol_9mm_supp"),
         ITEM_ID_GRIP_RK1_VERT => rl!("sector0:grip_rk1_vert"),
         ITEM_ID_GRIP_AFG2_ANGLED => rl!("sector0:grip_afg2_angled"),
         ITEM_ID_TAC_PERST4 => rl!("sector0:tac_perst4"),
@@ -246,8 +333,16 @@ pub fn weapon_item_model(item_id: &str) -> ResourceLocation<'static> {
         ITEM_ID_MAG_AK_6L31_60 => rl!("sector0:mag_ak_6l31_60"),
         ITEM_ID_MAG_PMAG_30 => rl!("sector0:mag_pmag_30"),
         ITEM_ID_MAG_SUREFIRE_60 => rl!("sector0:mag_surefire_60"),
+        ITEM_ID_MAG_AWM_5 => rl!("sector0:mag_awm_5"),
+        ITEM_ID_MAG_SVDS_10 => rl!("sector0:mag_svds_10"),
+        ITEM_ID_MAG_GLOCK_17 => rl!("sector0:mag_glock_17"),
+        ITEM_ID_MAG_DEAGLE_7 => rl!("sector0:mag_deagle_7"),
         ITEM_ID_AMMO_BOX_545 => rl!("sector0:ammo_box_545"),
         ITEM_ID_AMMO_BOX_556 => rl!("sector0:ammo_box_556"),
+        ITEM_ID_AMMO_BOX_338 => rl!("sector0:ammo_box_338"),
+        ITEM_ID_AMMO_BOX_762X54 => rl!("sector0:ammo_box_762x54"),
+        ITEM_ID_AMMO_BOX_9X19 => rl!("sector0:ammo_box_9x19"),
+        ITEM_ID_AMMO_BOX_50AE => rl!("sector0:ammo_box_50ae"),
         _ => rl!("sector0:ak12_2023"),
     }
 }
@@ -256,15 +351,25 @@ pub fn weapon_proxy_item_resource(item_id: &str) -> Option<ResourceLocation<'sta
     match item_id {
         ITEM_ID_AK12_2023 => Some(rl!("minecraft:iron_hoe")),
         ITEM_ID_M4A1_BLOCK2 => Some(rl!("minecraft:golden_hoe")),
+        ITEM_ID_AWM_338 => Some(rl!("minecraft:diamond_hoe")),
+        ITEM_ID_SVDS => Some(rl!("minecraft:netherite_hoe")),
+        ITEM_ID_GLOCK17 => Some(rl!("minecraft:stone_hoe")),
+        ITEM_ID_DEAGLE_50 => Some(rl!("minecraft:wooden_hoe")),
         ITEM_ID_OPTIC_1P87
         | ITEM_ID_OPTIC_EOTECH_EXPS3
         | ITEM_ID_OPTIC_1P78_KASHTAN
-        | ITEM_ID_OPTIC_ACOG_TA31 => Some(rl!("minecraft:amethyst_shard")),
-        ITEM_ID_MUZZLE_AK12_BRAKE | ITEM_ID_MUZZLE_AK12_SUPPRESSOR | ITEM_ID_TAC_PERST4 => {
-            Some(rl!("minecraft:iron_nugget"))
-        }
+        | ITEM_ID_OPTIC_ACOG_TA31
+        | ITEM_ID_OPTIC_PM2_8X
+        | ITEM_ID_OPTIC_PSO1_4X => Some(rl!("minecraft:amethyst_shard")),
+        ITEM_ID_MUZZLE_AK12_BRAKE
+        | ITEM_ID_MUZZLE_AK12_SUPPRESSOR
+        | ITEM_ID_MUZZLE_AWM_BRAKE
+        | ITEM_ID_MUZZLE_AWM_SUPPRESSOR
+        | ITEM_ID_MUZZLE_SVDS_FLASH
+        | ITEM_ID_TAC_PERST4 => Some(rl!("minecraft:iron_nugget")),
         ITEM_ID_MUZZLE_M4_SF3P
         | ITEM_ID_MUZZLE_SOCOM556_RC2
+        | ITEM_ID_MUZZLE_PISTOL_9MM_SUPP
         | ITEM_ID_TAC_PEQ15
         | ITEM_ID_TAC_KLESH2PS => Some(rl!("minecraft:gold_nugget")),
         ITEM_ID_GRIP_RK1_VERT
@@ -272,9 +377,16 @@ pub fn weapon_proxy_item_resource(item_id: &str) -> Option<ResourceLocation<'sta
         | ITEM_ID_MAG_AK12_30
         | ITEM_ID_MAG_AK_6L31_60
         | ITEM_ID_MAG_PMAG_30
-        | ITEM_ID_MAG_SUREFIRE_60 => Some(rl!("minecraft:flint")),
-        ITEM_ID_AMMO_BOX_545 => Some(rl!("minecraft:brick")),
-        ITEM_ID_AMMO_BOX_556 => Some(rl!("minecraft:nether_brick")),
+        | ITEM_ID_MAG_SUREFIRE_60
+        | ITEM_ID_MAG_AWM_5
+        | ITEM_ID_MAG_SVDS_10
+        | ITEM_ID_MAG_GLOCK_17
+        | ITEM_ID_MAG_DEAGLE_7 => Some(rl!("minecraft:flint")),
+        ITEM_ID_AMMO_BOX_545 | ITEM_ID_AMMO_BOX_762X54 => Some(rl!("minecraft:brick")),
+        ITEM_ID_AMMO_BOX_556
+        | ITEM_ID_AMMO_BOX_338
+        | ITEM_ID_AMMO_BOX_9X19
+        | ITEM_ID_AMMO_BOX_50AE => Some(rl!("minecraft:nether_brick")),
         _ => None,
     }
 }
@@ -791,24 +903,24 @@ pub fn read_slot_ammo_box(
     read_ammo_box_from_custom_data(data, catalog)
 }
 
-/// Builds the full `/s0 give_weapons` proving-ground kit (24 items: AK-12, M4A1, all optics,
-/// suppressors, grips, tacticals, spare mags, and all 7 ammo box types).
+/// Builds the `/s0 give_weapons` proving-ground kit (34 items fitting cleanly in 36 slots:
+/// all 6 firearms loaded with default optics/muzzles/mags, key extra attachments, spare mags, and ammo packs).
 pub fn build_weapons_loadout_stacks(catalog: &WeaponCatalog, table: &ItemTable) -> Vec<ItemStack> {
-    let mut stacks = Vec::with_capacity(24);
+    let mut stacks = Vec::with_capacity(34);
 
-    if let Some(ak12) =
-        WeaponInstanceState::from_catalog_default(catalog, ITEM_ID_AK12_2023, Some(AMMO_ID_545_PP))
-        && let Some(s) = build_weapon_stack(&ak12, next_item_nonce(), table)
-    {
-        stacks.push(s);
-    }
-    if let Some(m4) = WeaponInstanceState::from_catalog_default(
-        catalog,
-        ITEM_ID_M4A1_BLOCK2,
-        Some(AMMO_ID_556_M855A1),
-    ) && let Some(s) = build_weapon_stack(&m4, next_item_nonce(), table)
-    {
-        stacks.push(s);
+    for &(w_id, ammo_id) in &[
+        (ITEM_ID_AK12_2023, AMMO_ID_545_PP),
+        (ITEM_ID_M4A1_BLOCK2, AMMO_ID_556_M855A1),
+        (ITEM_ID_AWM_338, AMMO_ID_338_FMJ),
+        (ITEM_ID_SVDS, AMMO_ID_762X54_LPS),
+        (ITEM_ID_GLOCK17, AMMO_ID_9X19_PST),
+        (ITEM_ID_DEAGLE_50, AMMO_ID_50AE_JHP),
+    ] {
+        if let Some(w) = WeaponInstanceState::from_catalog_default(catalog, w_id, Some(ammo_id))
+            && let Some(s) = build_weapon_stack(&w, next_item_nonce(), table)
+        {
+            stacks.push(s);
+        }
     }
 
     for &att_id in &[
@@ -818,6 +930,8 @@ pub fn build_weapons_loadout_stacks(catalog: &WeaponCatalog, table: &ItemTable) 
         ITEM_ID_OPTIC_ACOG_TA31,
         ITEM_ID_MUZZLE_AK12_SUPPRESSOR,
         ITEM_ID_MUZZLE_SOCOM556_RC2,
+        ITEM_ID_MUZZLE_AWM_SUPPRESSOR,
+        ITEM_ID_MUZZLE_PISTOL_9MM_SUPP,
         ITEM_ID_GRIP_RK1_VERT,
         ITEM_ID_GRIP_AFG2_ANGLED,
         ITEM_ID_TAC_PERST4,
@@ -829,12 +943,15 @@ pub fn build_weapons_loadout_stacks(catalog: &WeaponCatalog, table: &ItemTable) 
         }
     }
 
-    // Extra magazines: 30rd combat mags full, 60rd mags half-filled (30/60) for immediate packing or combat.
-    let mag_specs: [(&str, u8, u8, usize); 4] = [
+    let mag_specs: [(&str, u8, u8, usize); 8] = [
         (ITEM_ID_MAG_AK12_30, 30, AMMO_ID_545_PP, 30),
         (ITEM_ID_MAG_AK_6L31_60, 60, AMMO_ID_545_BS, 30),
         (ITEM_ID_MAG_PMAG_30, 30, AMMO_ID_556_M855A1, 30),
         (ITEM_ID_MAG_SUREFIRE_60, 60, AMMO_ID_556_M995, 30),
+        (ITEM_ID_MAG_AWM_5, 5, AMMO_ID_338_AP, 5),
+        (ITEM_ID_MAG_SVDS_10, 10, AMMO_ID_762X54_SNB, 10),
+        (ITEM_ID_MAG_GLOCK_17, 17, AMMO_ID_9X19_AP63, 17),
+        (ITEM_ID_MAG_DEAGLE_7, 7, AMMO_ID_50AE_FMJ, 7),
     ];
     for (mag_id, cap, ammo_id, count) in mag_specs {
         let mut mag = MagazineStack::new(mag_id, cap);
@@ -846,15 +963,13 @@ pub fn build_weapons_loadout_stacks(catalog: &WeaponCatalog, table: &ItemTable) 
         }
     }
 
-    // All 7 ammo types in 30-round cardboard packs.
     for &(box_id, ammo_id) in &[
         (ITEM_ID_AMMO_BOX_545, AMMO_ID_545_PP),
-        (ITEM_ID_AMMO_BOX_545, AMMO_ID_545_BS),
-        (ITEM_ID_AMMO_BOX_545, AMMO_ID_545_T),
-        (ITEM_ID_AMMO_BOX_545, AMMO_ID_545_US),
         (ITEM_ID_AMMO_BOX_556, AMMO_ID_556_M855A1),
-        (ITEM_ID_AMMO_BOX_556, AMMO_ID_556_M995),
-        (ITEM_ID_AMMO_BOX_556, AMMO_ID_556_M856),
+        (ITEM_ID_AMMO_BOX_338, AMMO_ID_338_FMJ),
+        (ITEM_ID_AMMO_BOX_762X54, AMMO_ID_762X54_LPS),
+        (ITEM_ID_AMMO_BOX_9X19, AMMO_ID_9X19_PST),
+        (ITEM_ID_AMMO_BOX_50AE, AMMO_ID_50AE_JHP),
     ] {
         let cap = catalog
             .ammo_box(box_id)
@@ -870,6 +985,149 @@ pub fn build_weapons_loadout_stacks(catalog: &WeaponCatalog, table: &ItemTable) 
     }
 
     stacks
+}
+
+/// Builds a focused combat kit for a single firearm (`/s0 give_weapon <id>`):
+/// the loaded weapon + 2 spare loaded mags + 1 ammo box (+ matching suppressor when available).
+pub fn build_single_weapon_kit_stacks(
+    weapon_id: &str,
+    catalog: &WeaponCatalog,
+    table: &ItemTable,
+) -> Vec<ItemStack> {
+    let (primary_ammo, spare_ammo, mag_id, cap, box_id, extra_att): (
+        u8,
+        u8,
+        &str,
+        u8,
+        &str,
+        Option<&str>,
+    ) = match weapon_id {
+        ITEM_ID_AK12_2023 => (
+            AMMO_ID_545_PP,
+            AMMO_ID_545_BS,
+            ITEM_ID_MAG_AK12_30,
+            30,
+            ITEM_ID_AMMO_BOX_545,
+            Some(ITEM_ID_MUZZLE_AK12_SUPPRESSOR),
+        ),
+        ITEM_ID_M4A1_BLOCK2 => (
+            AMMO_ID_556_M855A1,
+            AMMO_ID_556_M995,
+            ITEM_ID_MAG_PMAG_30,
+            30,
+            ITEM_ID_AMMO_BOX_556,
+            Some(ITEM_ID_MUZZLE_SOCOM556_RC2),
+        ),
+        ITEM_ID_AWM_338 => (
+            AMMO_ID_338_FMJ,
+            AMMO_ID_338_AP,
+            ITEM_ID_MAG_AWM_5,
+            5,
+            ITEM_ID_AMMO_BOX_338,
+            Some(ITEM_ID_MUZZLE_AWM_SUPPRESSOR),
+        ),
+        ITEM_ID_SVDS => (
+            AMMO_ID_762X54_LPS,
+            AMMO_ID_762X54_SNB,
+            ITEM_ID_MAG_SVDS_10,
+            10,
+            ITEM_ID_AMMO_BOX_762X54,
+            None,
+        ),
+        ITEM_ID_GLOCK17 => (
+            AMMO_ID_9X19_PST,
+            AMMO_ID_9X19_AP63,
+            ITEM_ID_MAG_GLOCK_17,
+            17,
+            ITEM_ID_AMMO_BOX_9X19,
+            Some(ITEM_ID_MUZZLE_PISTOL_9MM_SUPP),
+        ),
+        ITEM_ID_DEAGLE_50 => (
+            AMMO_ID_50AE_JHP,
+            AMMO_ID_50AE_FMJ,
+            ITEM_ID_MAG_DEAGLE_7,
+            7,
+            ITEM_ID_AMMO_BOX_50AE,
+            None,
+        ),
+        _ => return Vec::new(),
+    };
+
+    let mut stacks = Vec::with_capacity(5);
+    if let Some(w) = WeaponInstanceState::from_catalog_default(catalog, weapon_id, Some(primary_ammo))
+        && let Some(s) = build_weapon_stack(&w, next_item_nonce(), table)
+    {
+        stacks.push(s);
+    }
+    for &ammo_id in &[primary_ammo, spare_ammo] {
+        let mut mag = MagazineStack::new(mag_id, cap);
+        for _ in 0..cap {
+            let _ = mag.push_round(ammo_id);
+        }
+        if let Some(s) = build_magazine_stack(&mag, next_item_nonce(), table) {
+            stacks.push(s);
+        }
+    }
+    let box_cap = catalog.ammo_box(box_id).map_or(DEFAULT_AMMO_BOX_CAPACITY, |b| b.capacity);
+    if let Some(s) = build_ammo_box_stack(
+        box_id,
+        AmmoBoxStack {
+            ammo_id: primary_ammo,
+            count: box_cap,
+            capacity: box_cap,
+        },
+        next_item_nonce(),
+        table,
+    ) {
+        stacks.push(s);
+    }
+    if let Some(att_id) = extra_att
+        && let Some(s) = build_attachment_stack(att_id, next_item_nonce(), table)
+    {
+        stacks.push(s);
+    }
+    stacks
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn give_single_weapon_kit(
+    player: Entity,
+    weapon_id: &str,
+    slots: &Slots,
+    game_mode: Option<&PlayerGameMode>,
+    catalog: &WeaponCatalog,
+    table: Option<&ItemTable>,
+    vanilla_requests_present: bool,
+    fallback_source: Option<RequestSource>,
+    commands: &mut Commands,
+) -> usize {
+    let Some(table) = table else {
+        return 0;
+    };
+    let mut occupied = [false; MAIN_INVENTORY_SLOTS as usize];
+    for (idx, used) in occupied.iter_mut().enumerate() {
+        *used = slots.get(idx).is_some();
+    }
+    let mut granted = 0usize;
+    for stack in build_single_weapon_kit_stacks(weapon_id, catalog, table) {
+        let Some(target_idx) = occupied.iter().position(|&used| !used) else {
+            break;
+        };
+        if replace_slot_stack(
+            player,
+            target_idx as u16,
+            Some((stack, 1)),
+            game_mode,
+            true,
+            vanilla_requests_present,
+            fallback_source,
+            commands,
+        ) {
+            occupied[target_idx] = true;
+            granted += 1;
+        }
+    }
+    granted
 }
 
 /// Grants the full `/s0 give_weapons` loadout across distinct empty main inventory slots (`0..36`)
@@ -1001,9 +1259,9 @@ mod tests {
     }
 
     #[test]
-    fn all_21_weapon_system_items_have_valid_proxies_models_and_roundtrips() {
+    fn all_39_weapon_system_items_have_valid_proxies_models_and_roundtrips() {
         let catalog = test_catalog();
-        assert_eq!(ALL_WEAPON_SYSTEM_ITEM_IDS.len(), 21);
+        assert_eq!(ALL_WEAPON_SYSTEM_ITEM_IDS.len(), 39);
         for &id in ALL_WEAPON_SYSTEM_ITEM_IDS {
             assert_eq!(canonical_weapon_item_id(id), Some(id));
             assert!(

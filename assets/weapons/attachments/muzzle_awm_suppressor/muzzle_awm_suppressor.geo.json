@@ -1,0 +1,303 @@
+{
+  "format_version": "1.12.0",
+  "minecraft:geometry": [
+    {
+      "description": {
+        "identifier": "geometry.sector0.muzzle_awm_suppressor",
+        "texture_width": 64,
+        "texture_height": 64,
+        "visible_bounds_width": 4,
+        "visible_bounds_height": 3,
+        "visible_bounds_offset": [
+          0,
+          0.5,
+          0
+        ]
+      },
+      "bones": [
+        {
+          "name": "root",
+          "pivot": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "cubes": []
+        },
+        {
+          "name": "muzzle_body",
+          "pivot": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "cubes": [
+            {
+              "origin": [
+                -0.74,
+                -0.74,
+                -0.825
+              ],
+              "size": [
+                1.48,
+                1.48,
+                0.85
+              ],
+              "uv": {
+                "north": {
+                  "uv": [
+                    55,
+                    1
+                  ],
+                  "uv_size": [
+                    3,
+                    3
+                  ]
+                },
+                "south": {
+                  "uv": [
+                    59,
+                    1
+                  ],
+                  "uv_size": [
+                    3,
+                    3
+                  ]
+                },
+                "east": {
+                  "uv": [
+                    9,
+                    18
+                  ],
+                  "uv_size": [
+                    2,
+                    3
+                  ]
+                },
+                "west": {
+                  "uv": [
+                    12,
+                    18
+                  ],
+                  "uv_size": [
+                    2,
+                    3
+                  ]
+                },
+                "up": {
+                  "uv": [
+                    19,
+                    18
+                  ],
+                  "uv_size": [
+                    3,
+                    2
+                  ]
+                },
+                "down": {
+                  "uv": [
+                    23,
+                    18
+                  ],
+                  "uv_size": [
+                    3,
+                    2
+                  ]
+                }
+              },
+              "rotation": [
+                0.0,
+                0.0,
+                45.0
+              ],
+              "pivot": [
+                0.0,
+                0.0,
+                -0.4
+              ]
+            },
+            {
+              "origin": [
+                -0.88,
+                -0.88,
+                -8.5
+              ],
+              "size": [
+                1.76,
+                1.76,
+                7.8
+              ],
+              "uv": {
+                "up": {
+                  "uv": [
+                    1,
+                    1
+                  ],
+                  "uv_size": [
+                    4,
+                    16
+                  ]
+                },
+                "down": {
+                  "uv": [
+                    6,
+                    1
+                  ],
+                  "uv_size": [
+                    4,
+                    16
+                  ]
+                },
+                "east": {
+                  "uv": [
+                    11,
+                    1
+                  ],
+                  "uv_size": [
+                    16,
+                    4
+                  ]
+                },
+                "west": {
+                  "uv": [
+                    28,
+                    1
+                  ],
+                  "uv_size": [
+                    16,
+                    4
+                  ]
+                },
+                "north": {
+                  "uv": [
+                    45,
+                    1
+                  ],
+                  "uv_size": [
+                    4,
+                    4
+                  ]
+                },
+                "south": {
+                  "uv": [
+                    50,
+                    1
+                  ],
+                  "uv_size": [
+                    4,
+                    4
+                  ]
+                }
+              },
+              "rotation": [
+                0.0,
+                0.0,
+                45.0
+              ],
+              "pivot": [
+                0.0,
+                0.0,
+                -4.6
+              ]
+            },
+            {
+              "origin": [
+                -0.71,
+                -0.71,
+                -8.75
+              ],
+              "size": [
+                1.42,
+                1.42,
+                0.4
+              ],
+              "uv": {
+                "north": {
+                  "uv": [
+                    1,
+                    18
+                  ],
+                  "uv_size": [
+                    3,
+                    3
+                  ]
+                },
+                "south": {
+                  "uv": [
+                    5,
+                    18
+                  ],
+                  "uv_size": [
+                    3,
+                    3
+                  ]
+                },
+                "east": {
+                  "uv": [
+                    15,
+                    18
+                  ],
+                  "uv_size": [
+                    1,
+                    3
+                  ]
+                },
+                "west": {
+                  "uv": [
+                    17,
+                    18
+                  ],
+                  "uv_size": [
+                    1,
+                    3
+                  ]
+                },
+                "up": {
+                  "uv": [
+                    27,
+                    18
+                  ],
+                  "uv_size": [
+                    3,
+                    1
+                  ]
+                },
+                "down": {
+                  "uv": [
+                    31,
+                    18
+                  ],
+                  "uv_size": [
+                    3,
+                    1
+                  ]
+                }
+              },
+              "rotation": [
+                0.0,
+                0.0,
+                45.0
+              ],
+              "pivot": [
+                0.0,
+                0.0,
+                -8.55
+              ]
+            }
+          ],
+          "parent": "root"
+        },
+        {
+          "name": "muzzle_tip",
+          "pivot": [
+            0.0,
+            0.0,
+            -8.8
+          ],
+          "cubes": [],
+          "parent": "root"
+        }
+      ]
+    }
+  ]
+}

@@ -39,7 +39,11 @@ import com.sector0.client.protocol.Sector0Messages.VehicleCue;
 import com.sector0.client.protocol.Sector0Messages.VehicleState;
 import com.sector0.client.radio.RadioClientState;
 import com.sector0.client.radio.RadioInteractionResolver;
+import com.sector0.client.render.Sector0AtmosphereBridge;
+import com.sector0.client.render.Sector0AtmosphereState;
 import com.sector0.client.render.Sector0ShaderBridge;
+import com.sector0.client.render.Sector0ShaderConfig;
+import com.sector0.client.render.Sector0WaterRenderer;
 import com.sector0.client.render.Sector0WorldRenderer;
 import com.sector0.client.render.Sector0WorldRenderer.InterpolatedVehiclePose;
 import com.sector0.client.render.Sector0WorldRenderer.LevelSolidBlockQuery;
@@ -158,6 +162,8 @@ public final class Sector0ParticleEmitter {
 	private final Map<Integer, Long> prevDestroyedDecoMaskByVehicle = new HashMap<>();
 	private final Map<Long, double[]> lastTrackStampByKey = new HashMap<>();
 	private final Map<Integer, Integer> prevLauncherStateById = new HashMap<>();
+	private final Sector0AmbientVfxController ambientVfxController = new Sector0AmbientVfxController();
+	private final List<double[]> scratchFireOrigins = new ArrayList<>(16);
 	private long tickCounter;
 	private int rngCounter;
 	private int trackStampSeq;
@@ -248,9 +254,54 @@ public final class Sector0ParticleEmitter {
 				}
 			}
 			ragdollSolver.spawnCorpse(ragdoll, skinTex, slim).ifPresent(worldState::addDecal);
+			if (ragdoll.dismemberment() == com.sector0.client.protocol.Sector0Messages.DismembermentKind.ZONE_DESTROYED
+				&& ragdoll.destroyedZone().orElse(null) == com.sector0.client.protocol.Sector0Messages.BodyZone.HEAD) {
+				double hx = ragdoll.pos()[0];
+				double hy = ragdoll.pos()[1] + 1.62;
+				double hz = ragdoll.pos()[2];
+				float[] imp = ragdoll.impulse();
+				float ix = (imp != null && imp.length == 3) ? imp[0] : 0.0f;
+				float iy = (imp != null && imp.length == 3) ? imp[1] : 0.3f;
+				float iz = (imp != null && imp.length == 3) ? imp[2] : 0.0f;
+				if (muzzleBlastPool != null) {
+					for (int p = 0; p < 5; p++) {
+						muzzleBlastPool.spawnBloodMist(
+							hx + (p - 2) * 0.06, hy + (p % 2) * 0.05, hz + ((p & 1) - 0.5) * 0.06,
+							ix * 0.45f, Math.max(0.8f, iy * 0.5f + 0.5f), iz * 0.45f,
+							0.22f + p * 0.03f, 0.78f + p * 0.08f, 0.65f + p * 0.06f
+						);
+					}
+					muzzleBlastPool.spawnBloodSplatter(
+						hx, ragdoll.pos()[1] + 0.03, hz,
+						(float) Math.atan2(ix, iz), 0.75f, 1.35f, 0.94f
+					);
+				}
+				Sector0ClientMod.audioEngine().playHeadPopSound(mc, hx, hy, hz);
+			}
 		}
 		for (CorpsePostMortemUpdate upd : worldState.drainPendingCorpseUpdates()) {
 			ragdollSolver.applyPostMortemUpdate(upd);
+			double[] popPos = ragdollSolver.consumeLastPostMortemHeadPopPos();
+			if (popPos != null) {
+				float[] imp = upd.impulse();
+				float ix = (imp != null && imp.length == 3) ? imp[0] : 0.0f;
+				float iy = (imp != null && imp.length == 3) ? imp[1] : 0.3f;
+				float iz = (imp != null && imp.length == 3) ? imp[2] : 0.0f;
+				if (muzzleBlastPool != null) {
+					for (int p = 0; p < 5; p++) {
+						muzzleBlastPool.spawnBloodMist(
+							popPos[0] + (p - 2) * 0.05, popPos[1] + 0.06 + (p % 2) * 0.04, popPos[2] + ((p & 1) - 0.5) * 0.05,
+							ix * 0.4f, Math.max(0.6f, iy * 0.45f + 0.35f), iz * 0.4f,
+							0.20f + p * 0.025f, 0.72f + p * 0.07f, 0.62f + p * 0.05f
+						);
+					}
+					muzzleBlastPool.spawnBloodSplatter(
+						popPos[0], popPos[1] - 0.14, popPos[2],
+						(float) Math.atan2(ix, iz), 0.68f, 1.18f, 0.92f
+					);
+				}
+				Sector0ClientMod.audioEngine().playHeadPopSound(mc, popPos[0], popPos[1], popPos[2]);
+			}
 		}
 		if ((tickCounter % 3) == 0) {
 			emitMedicalVomitParticles(level, worldState);
@@ -260,6 +311,7 @@ public final class Sector0ParticleEmitter {
 		tickActiveUavsAndLaunchers(level, solidQuery);
 		tickFuelFirePatches(TICK_DT_S, solidQuery);
 		tickEwJammerPulses(nowMs);
+		tickAmbientAtmosphereVfx(level, camPos);
 
 		for (VehicleClientEntity entity : worldState.vehicles()) {
 			tickVehicleParticles(level, entity, nowMs);
@@ -566,7 +618,9 @@ public final class Sector0ParticleEmitter {
 			}
 		} else if (mainCannon) {
 			emitMuzzleBlastRing(level, origin, svel);
+			Sector0AtmosphereState.shared().recordCannonShot(
 				origin[0], origin[1], origin[2], shot.caliberMm(),
+				Sector0ShaderBridge.frameCamX(), Sector0ShaderBridge.frameCamY(), Sector0ShaderBridge.frameCamZ()
 			);
 			if (owner != null) {
 				boreSmokeRemainingByVehicle.put(owner.vehicleId(), 2.5f);
@@ -780,10 +834,36 @@ public final class Sector0ParticleEmitter {
 		emitImpactVfx(muzzleBlastPool, impact, prof, camDistM, solidQuery, rng);
 		rngCounter = rng[0];
 
-		// Localized optical flash glare for significant detonations (LOS-gated, enclosed 3P immune).
+		// Couple explosion into living atmosphere: combat haze, air shockwave, lingering dust, and water splash/ripple.
 		float effTnt = impact.kind() == com.sector0.client.protocol.Sector0Messages.ImpactKind.TURRET_TOSS
 			? Math.max(impact.tntEqKg(), 12.0f)
 			: impact.tntEqKg();
+		if (impact.kind() != com.sector0.client.protocol.Sector0Messages.ImpactKind.RICOCHET) {
+			Sector0AtmosphereState atm = Sector0AtmosphereState.shared();
+			if (effTnt >= 0.4f) {
+				atm.recordExplosion(
+					pos[0], pos[1], pos[2], effTnt,
+					Sector0ShaderBridge.frameCamX(), Sector0ShaderBridge.frameCamY(), Sector0ShaderBridge.frameCamZ()
+				);
+				Sector0WaterRenderer.invalidateNear(pos[0], pos[1], pos[2], Math.min(14.0, 4.0 + effTnt * 0.8));
+			}
+			boolean hitWater = level != null && (
+				level.getFluidState(BlockPos.containing(pos[0], pos[1], pos[2])).is(FluidTags.WATER)
+				|| level.getFluidState(BlockPos.containing(pos[0], pos[1] - 0.6, pos[2])).is(FluidTags.WATER)
+			);
+			if (hitWater) {
+				Sector0AmbientVfxController.emitWaterImpactSplash(
+					muzzleBlastPool, atm, pos[0], pos[1], pos[2],
+					Math.max(0.55f, computeBlastVisualScale(effTnt)), ++rngCounter
+				);
+			} else if (effTnt >= 0.8f) {
+				Sector0AmbientVfxController.emitLingeringBlastDust(
+					muzzleBlastPool, atm, pos[0], pos[1], pos[2], effTnt, prof.dustRgb(), ++rngCounter
+				);
+			}
+		}
+
+		// Localized optical flash glare for significant detonations (LOS-gated, enclosed 3P immune).
 		if (level != null && effTnt >= 1.0f && impact.kind() != com.sector0.client.protocol.Sector0Messages.ImpactKind.RICOCHET) {
 			triggerImpactVisualGlare(level, pos[0], pos[1], pos[2], effTnt);
 		}
@@ -947,6 +1027,16 @@ public final class Sector0ParticleEmitter {
 		// Crisp 18 m orange-amber dynamic point light.
 		muzzleBlastPool.spawnBlastFlash(pos[0], pos[1] + 0.35, pos[2], 18.0f, 1.20f, 0.25f);
 		submitPointLightWithActiveCamera(pos[0], pos[1] + 0.35, pos[2], 18.0f, 1.0f, 0.72f, 0.34f, 1.20f);
+		Sector0AtmosphereState atm = Sector0AtmosphereState.shared();
+		atm.recordExplosion(
+			pos[0], pos[1], pos[2], 1.6f * nScale,
+			Sector0ShaderBridge.frameCamX(), Sector0ShaderBridge.frameCamY(), Sector0ShaderBridge.frameCamZ()
+		);
+		if (!airburst) {
+			Sector0AmbientVfxController.emitLingeringBlastDust(
+				muzzleBlastPool, atm, pos[0], pos[1], pos[2], 1.4f * nScale, 0x8E8578, ++rngCounter
+			);
+		}
 
 		// Tight pixel flash core.
 		muzzleBlastPool.spawnBillboard(
@@ -3445,6 +3535,62 @@ public final class Sector0ParticleEmitter {
 				0.32f
 			);
 		}
+	}
+
+	private void tickAmbientAtmosphereVfx(ClientLevel level, Vec3 camPos) {
+		if (level == null || camPos == null) {
+			return;
+		}
+		scratchFireOrigins.clear();
+		for (ActiveFuelFirePatch fp : worldState.fuelFirePatches()) {
+			if (fp.remainingS() > 0.0f) {
+				scratchFireOrigins.add(fp.pos());
+			}
+		}
+		for (VehicleClientEntity veh : worldState.vehicles()) {
+			var curr = veh.currState();
+			if ((curr.flags() & Sector0Flags.FLAG_FIRE_ACTIVE) != 0) {
+				double[] p = curr.pos();
+				scratchFireOrigins.add(new double[] {p[0], p[1] + 1.4, p[2]});
+			}
+			// Moving vehicles wading through water produce water spray droplets & ripples.
+			if ((curr.flags() & Sector0Flags.FLAG_KNOCKED_OUT) == 0 && (tickCounter % 3 == 0)) {
+				float[] v = curr.vel();
+				float spdSq = v[0] * v[0] + v[2] * v[2];
+				if (spdSq > 1.2f) {
+					double[] p = curr.pos();
+					BlockPos waterPos = BlockPos.containing(p[0], p[1] + 0.35, p[2]);
+					if (level.getFluidState(waterPos).is(FluidTags.WATER)) {
+						Sector0AmbientVfxController.emitWaterImpactSplash(
+							muzzleBlastPool, Sector0AtmosphereState.shared(),
+							p[0], p[1] + 0.45, p[2],
+							Math.clamp((float) Math.sqrt(spdSq) * 0.14f, 0.45f, 1.25f),
+							++rngCounter
+						);
+					}
+				}
+			}
+		}
+		BlockPos camBlock = BlockPos.containing(camPos.x, camPos.y, camPos.z);
+		int groundH = level.getHeight(
+			net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,
+			camBlock.getX(), camBlock.getZ()
+		);
+		double groundY = groundH > level.getMinY() ? groundH : (camPos.y - 1.6);
+		BlockState groundBlock = level.getBlockState(BlockPos.containing(camPos.x, groundY - 0.5, camPos.z));
+		boolean nearSand = groundBlock.is(BlockTags.SAND) || groundBlock.is(Blocks.SANDSTONE) || groundBlock.is(Blocks.RED_SANDSTONE);
+
+		ambientVfxController.tick(
+			muzzleBlastPool,
+			Sector0AtmosphereState.shared(),
+			Sector0AtmosphereBridge.lastOpticsProfile(),
+			Sector0ShaderConfig.tier(),
+			Sector0ShaderConfig.sunRaysAndWeatherEnabled(),
+			camPos.x, camPos.y, camPos.z,
+			groundY,
+			nearSand,
+			scratchFireOrigins
+		);
 	}
 
 	private static boolean isVehicleGettingWashed(ClientLevel level, double[] pos) {

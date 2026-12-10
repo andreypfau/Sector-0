@@ -352,9 +352,18 @@ public final class MagPackingPipRenderer
 		Identifier whiteTex = Sector0ClientMod.decalAtlas().solidWhiteTextureId();
 		WeaponAssetRegistry reg = Sector0ClientMod.weaponAssetRegistry();
 		WeaponCatalog catalog = reg.catalog();
-		boolean is556 = state.magId().contains("pmag") || state.magId().contains("surefire")
-			|| WeaponAssetRegistry.ID_AMMO_BOX_556.equals(state.boxId());
-		String cartId = is556 ? WeaponAssetRegistry.ID_CARTRIDGE_556 : WeaponAssetRegistry.ID_CARTRIDGE_545;
+		String cartId = WeaponAssetRegistry.cartridgeIdForAmmo(
+			state.boxAmmoId() > 0 ? state.boxAmmoId() : (
+				state.magId().contains("awm") ? WeaponAssetRegistry.AMMO_ID_338_FMJ
+				: state.magId().contains("svds") ? WeaponAssetRegistry.AMMO_ID_762X54_LPS
+				: state.magId().contains("glock") ? WeaponAssetRegistry.AMMO_ID_9X19_PST
+				: state.magId().contains("deagle") ? WeaponAssetRegistry.AMMO_ID_50AE_JHP
+				: (state.magId().contains("pmag") || state.magId().contains("surefire")
+					|| WeaponAssetRegistry.ID_AMMO_BOX_556.equals(state.boxId()))
+					? WeaponAssetRegistry.AMMO_ID_556_M855A1
+					: WeaponAssetRegistry.AMMO_ID_545_PP
+			)
+		);
 		WeaponModelAssets cartAssets = reg.tryGetAmmo(cartId).orElse(null);
 
 		float openT = Pseudo3DUiToolkit.easeOutCubic(state.openProgress01());

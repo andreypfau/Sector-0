@@ -6,12 +6,15 @@ import com.sector0.client.model.GeoModel;
 import com.sector0.client.model.GeoModel.BakedQuad;
 import com.sector0.client.model.GeoModel.BakedVertex;
 import com.sector0.client.model.GeoModel.GeoBone;
+import com.sector0.client.model.GeoModelLoader;
 import com.sector0.client.protocol.Sector0Messages.WeaponStateSync;
 import com.sector0.client.weapon.WeaponAssetRegistry.WeaponModelAssets;
 import com.sector0.client.weapon.WeaponOpticReticleRenderer.EyeReliefShadowParams;
 import com.sector0.client.weapon.WeaponOpticReticleRenderer.OcularPlaneBasis;
 import com.sector0.client.weapon.WeaponSpecLoader.AttachmentDef;
 import com.sector0.client.weapon.WeaponSpecLoader.WeaponCatalog;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import net.minecraft.resources.Identifier;
 import org.joml.Matrix4f;
@@ -479,6 +482,75 @@ final class WeaponOpticAndRigTest {
 			name, parent, new float[] {px, py, pz}, new float[] {0, 0, 0},
 			new org.joml.Quaternionf(), 0, List.of()
 		);
+	}
+
+	@Test
+	void visibleArmsFramingPistolReliefFistSeparationAndIsoscelesStance() throws Exception {
+		Path repoRoot = Path.of("..").toAbsolutePath().normalize();
+		for (String pid : List.of("glock17", "deagle_50")) {
+			Path dir = repoRoot.resolve("assets/weapons").resolve(pid);
+			GeoModel geo = GeoModelLoader.parse(Files.readString(dir.resolve(pid + ".geo.json")));
+			WeaponSpecLoader.WeaponModelMeta meta = WeaponSpecLoader.parseModelMeta(
+				Files.readString(dir.resolve(pid + ".sector0.json"))
+			);
+			assertTrue(meta.adsIronEyeReliefM() >= 0.40f,
+				pid + " must specify extended handgun iron ADS relief >= 0.40m, got " + meta.adsIronEyeReliefM());
+			WeaponModelAssets assets = new WeaponModelAssets(
+				pid, geo, Identifier.fromNamespaceAndPath("sector0", "weapon_models/" + pid + ".png"),
+				null, meta.unitsPerMeter(), null, meta
+			);
+			Vector3f ads = WeaponWorldRenderer.resolveAdsEyeTransformMeters(assets, null, null, false);
+			assertTrue(ads.z < -0.50f,
+				pid + " iron ADS must hold slide forward at extended arm relief (z < -0.50m), got " + ads);
+
+			float invU = WeaponWorldRenderer.weapon1pScale(pid) / meta.unitsPerMeter();
+			Matrix4f mirrorScale = new Matrix4f().scaling(-invU, invU, invU);
+			var bones = WeaponWorldRenderer.resolveRawGeoBones(geo, java.util.Map.of());
+			var targets = WeaponWorldRenderer.computeFirstPersonArmTargets(
+				pid, geo, bones, mirrorScale, invU, null, false, false,
+				0.0f, 0.0f, false, WeaponClientState.WeaponActionAnim.IDLE, 0.0f, null, java.util.Map.of(), null
+			);
+			float fistSep = targets.rightFistM().distance(targets.leftFistM());
+			assertTrue(fistSep >= 0.095f,
+				pid + " 1P fists must separate cleanly >= 9.5cm to avoid wrist box collision, got " + fistSep);
+		}
+
+		// 3P squared Isosceles pistol stance vs bladed rifle stance
+		var pistolAdsIn = new com.sector0.client.render.ArticulatedPlayerPose.PoseInput(
+			0f, 0f, 0f, 0f, 1.0f, true, true, false, true,
+			false, false, false, false, false, false, false, false, false, 0,
+			0, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, true
+		);
+		var pistolPose = com.sector0.client.render.ArticulatedPlayerPose.solve(pistolAdsIn);
+		assertTrue(pistolPose.torso().rotYDeg() < 12.0f && Math.abs(pistolPose.head().rotZDeg()) < 1.0f,
+			"3P pistol ADS must use squared Isosceles stance without rifle head cant: torsoY="
+				+ pistolPose.torso().rotYDeg() + " headZ=" + pistolPose.head().rotZDeg());
+
+		// Hollow magnified sniper optics MUST expose lens_rear + ocular_rim and cull interior scope_body walls in ADS!
+		WeaponCatalog cat = WeaponSpecLoader.loadDefaultCatalog();
+		for (String oid : List.of("optic_pm2_8x", "optic_pso1_4x")) {
+			Path oPath = repoRoot.resolve("assets/weapons/attachments").resolve(oid).resolve(oid + ".geo.json");
+			GeoModel oGeo = GeoModelLoader.parse(Files.readString(oPath));
+			GeoBone lr = oGeo.findBone("lens_rear").orElseThrow(() -> new AssertionError(oid + " missing lens_rear"));
+			GeoBone eye = oGeo.findBone("eye_anchor").orElseThrow(() -> new AssertionError(oid + " missing eye_anchor"));
+			assertTrue(oGeo.findBone("ocular_rim").isPresent(), oid + " missing ocular_rim");
+			assertTrue(oGeo.findBone("reticle_plane").isPresent(), oid + " missing reticle_plane");
+			AttachmentDef oDef = cat.attachment(oid).orElseThrow();
+			GeoBone body = oGeo.findBone("scope_body").orElseThrow();
+			float reliefU = oDef.adsEyeReliefZM() / (WeaponWorldRenderer.weapon1pScale("awm_338") / 32.0f);
+			long culled = body.quads().stream().filter(q -> WeaponWorldRenderer.shouldCullScopeInteriorQuadInAds(
+				"scope_body", q, lr.pivot()[0], lr.pivot()[1], lr.pivot()[2], eye.pivot()[2] + reliefU, oDef.ocularLensRadiusU()
+			)).count();
+			assertTrue(culled > 0, oid + " ScopeInteriorCull must cull forward tube quads in 1P ADS, culled=0");
+		}
+
+		// clampSupportWristToReach must NOT collapse pistol wrists together when primaryWrist is farther than supportWrist
+		Vector3f sh = new Vector3f(-0.35f, 1.35f, 0.0f);
+		Vector3f primaryW = new Vector3f(0.18f, 1.35f, -0.78f);
+		Vector3f supportW = new Vector3f(0.09f, 1.33f, -0.79f);
+		Vector3f clamped = WeaponWorldRenderer.clampSupportWristToReach(sh, primaryW, new Vector3f(supportW));
+		assertTrue(clamped.distance(primaryW) >= 0.085f,
+			"Pistol reach clamp must keep wrists separated instead of sliding onto primary wrist, dist=" + clamped.distance(primaryW));
 	}
 
 	private static WeaponModelAssets dummyAssets(String id, List<GeoBone> bones) {

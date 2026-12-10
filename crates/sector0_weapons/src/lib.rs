@@ -33,8 +33,8 @@ pub use recoil::{
 };
 pub use spec::{
     AmmoBoxDef, AmmoDef, AttachSlotKind, AttachmentDef, DefaultAttachments, FireMode,
-    MaterialBallisticsDef, SlotInterfaces, TacticalMode, WeaponCatalog, WeaponDef, WeaponError,
-    WeaponWearState,
+    MaterialBallisticsDef, SlotInterfaces, TacticalMode, WeaponCatalog, WeaponClass, WeaponDef,
+    WeaponError, WeaponWearState,
 };
 pub use stamina::{
     ADS_ARM_DRAIN_MAX_PER_S, ADS_ARM_DRAIN_MIN_PER_S, ARM_EXHAUST_CLEAR, ARM_EXHAUST_ENTER,

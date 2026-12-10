@@ -324,7 +324,7 @@ final class WeaponAnimationGraphTest {
 				var rawBones = WeaponWorldRenderer.resolveRawGeoBones(geo, pose.boneMotions());
 				var expectedLeftIk = WeaponWorldRenderer.resolveBoneOffsetLocalMeters(
 					geo, rawBones, mirrorScale, "hand_left_ik", 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f
-				).add(-0.008f, -0.014f, 0.006f);
+				).add(-0.006f, -0.024f, 0.006f);
 				var targets = WeaponWorldRenderer.computeFirstPersonArmTargets(
 					geo, rawBones, mirrorScale, invU,
 					null, false, isM4,
@@ -640,5 +640,74 @@ final class WeaponAnimationGraphTest {
 		);
 		assertTrue(m4DropTargets.leftFistM().y < -0.40f,
 			"M4A1 left hand must exit bottom of 1P screen during mag swap, got y=" + m4DropTargets.leftFistM().y);
+	}
+
+	@Test
+	void fourNewWeaponsShipCompleteClipsSingleMagSwapAndAwmBoltCycleIk() throws Exception {
+		Path repoRoot = Path.of("..").toAbsolutePath().normalize();
+		float invU = 1.0f / 32.0f;
+		Matrix4f mirrorScale = new Matrix4f().scaling(-invU, invU, invU);
+
+		for (String weapon : List.of("awm_338", "svds", "glock17", "deagle_50")) {
+			Path animPath = repoRoot.resolve("assets/weapons").resolve(weapon).resolve(weapon + ".animation.json");
+			assertTrue(Files.exists(animPath), "missing animation file: " + animPath);
+			GeoAnimationSet set = GeoAnimationSet.parse(Files.readString(animPath));
+			for (String clipName : REQUIRED_BASE_CLIPS) {
+				assertTrue(set.findClip(clipName).isPresent(), weapon + " missing base clip: " + clipName);
+			}
+			for (String clipName : REQUIRED_ACTION_CLIPS) {
+				assertTrue(set.findClip(clipName).isPresent(), weapon + " missing action clip: " + clipName);
+			}
+			for (String clipName : REQUIRED_ADDITIVE_CLIPS) {
+				assertTrue(set.findClip(clipName).isPresent(), weapon + " missing additive clip: " + clipName);
+			}
+			for (String reloadClip : List.of("reload_tactical", "reload_empty")) {
+				AnimationClip clip = set.findClip(reloadClip).orElseThrow();
+				assertFalse(clip.soundEffects().isEmpty(), weapon + "." + reloadClip + " missing sound_effects");
+				// Verify single-mag invariant: slot_mag and slot_mag_extra are NEVER simultaneously visible!
+				for (int step = 0; step <= 60; step++) {
+					float t = (step / 60.0f) * clip.lengthSec();
+					BoneMotion sm = clip.sampleBone("slot_mag", t);
+					BoneMotion sme = clip.sampleBone("slot_mag_extra", t);
+					boolean primaryVis = sm == null || sm.scaleX() > 0.05f;
+					boolean extraVis = sme != null && sme.scaleX() > 0.05f;
+					assertFalse(primaryVis && extraVis,
+						weapon + "." + reloadClip + " showed dual mags simultaneously at t=" + t);
+				}
+			}
+		}
+
+		// Verify AWM bolt_cycle drives right hand cleanly onto the outer right-side bolt knob!
+		Path awmDir = repoRoot.resolve("assets/weapons/awm_338");
+		GeoModel awmGeo = GeoModelLoader.parse(Files.readString(awmDir.resolve("awm_338.geo.json")));
+		GeoAnimationSet awmAnims = GeoAnimationSet.parse(Files.readString(awmDir.resolve("awm_338.animation.json")));
+		assertTrue(awmAnims.findClip("bolt_cycle").isPresent(), "awm_338 must include bolt_cycle clip");
+		WeaponAnimationGraph awmG = new WeaponAnimationGraph();
+		awmG.triggerAction("bolt_cycle", 0.02f, 1.0f);
+		WeaponAnimationGraph.EvaluatedPose midPose = null;
+		for (int i = 0; i < 10; i++) {
+			midPose = awmG.stepAndEvaluate(awmAnims, 0.05f, 0.0f);
+		}
+		assertNotNull(midPose);
+		BoneMotion chMid = midPose.boneMotions().get("charging_handle");
+		assertNotNull(chMid, "AWM bolt_cycle must animate charging_handle");
+		assertTrue(chMid.rotZRad() < -0.5f,
+			"AWM bolt handle must lift UPWARD (-Z rotation), got rotZRad=" + chMid.rotZRad());
+		var awmBones = WeaponWorldRenderer.resolveRawGeoBones(awmGeo, midPose.boneMotions());
+		var awmTargets = WeaponWorldRenderer.computeFirstPersonArmTargets(
+			"awm_338", awmGeo, awmBones, mirrorScale, invU, null, false, false,
+			0.0f, 0.0f, true, WeaponClientState.WeaponActionAnim.BOLT_CYCLE,
+			awmG.lastActionProgress01(), midPose, midPose.boneMotions(), null
+		);
+		assertTrue(awmTargets.rightFistM().x > 0.025f && awmTargets.rightFistM().y > 0.07f,
+			"AWM bolt_cycle right hand must track lifted bolt knob above receiver, got " + awmTargets.rightFistM());
+
+		// Verify 6-caliber ammo-box & magazine lookups cover all 4 new calibers (BackpackScreen & 3P mag packing)
+		assertEquals(WeaponAssetRegistry.AMMO_ID_338_FMJ, WeaponAssetRegistry.defaultAmmoIdForAmmoBox(WeaponAssetRegistry.ID_AMMO_BOX_338));
+		assertEquals(WeaponAssetRegistry.AMMO_ID_762X54_LPS, WeaponAssetRegistry.defaultAmmoIdForAmmoBox(WeaponAssetRegistry.ID_AMMO_BOX_762X54));
+		assertEquals(WeaponAssetRegistry.AMMO_ID_9X19_PST, WeaponAssetRegistry.defaultAmmoIdForAmmoBox(WeaponAssetRegistry.ID_AMMO_BOX_9X19));
+		assertEquals(WeaponAssetRegistry.AMMO_ID_50AE_JHP, WeaponAssetRegistry.defaultAmmoIdForAmmoBox(WeaponAssetRegistry.ID_AMMO_BOX_50AE));
+		assertEquals(WeaponAssetRegistry.ID_AMMO_BOX_338, WeaponAssetRegistry.ammoBoxIdForWeaponOrMag("mag_awm_5"));
+		assertEquals("mag_deagle_7", WeaponAssetRegistry.defaultMagIdForAmmoBox(WeaponAssetRegistry.ID_AMMO_BOX_50AE));
 	}
 }

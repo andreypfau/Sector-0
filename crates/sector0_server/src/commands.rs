@@ -75,7 +75,10 @@ use crate::vehicle_plugin::{
     McrsWorldVoxelQuery, NextIds, Vehicle, VehicleCatalog, VehicleIndex, VehicleOccupant,
     spawn_vehicle_with_team,
 };
-use crate::weapon_items::give_weapons_loadout;
+use crate::weapon_items::{
+    ITEM_ID_AK12_2023, ITEM_ID_AWM_338, ITEM_ID_DEAGLE_50, ITEM_ID_GLOCK17, ITEM_ID_M4A1_BLOCK2,
+    ITEM_ID_SVDS, give_single_weapon_kit, give_weapons_loadout,
+};
 use crate::weapon_plugin::WeaponServerRegistry;
 
 const HIT_DAMAGE_ARG: FloatArgument = FloatArgument {
@@ -210,6 +213,7 @@ enum S0Branch {
     UavStatus,
     GiveMedkit,
     GiveWeapons,
+    GiveWeapon(&'static str),
     GiveGear,
     MedPreset {
         target_npc: bool,
@@ -419,6 +423,20 @@ fn build_s0_command(
         .literal(root, "give_weapons")
         .runs(S0Branch::GiveWeapons)
         .id()?;
+    let give_weapon = r.literal(root, "give_weapon").id()?;
+    for &w_id in &[
+        ITEM_ID_AK12_2023,
+        ITEM_ID_M4A1_BLOCK2,
+        ITEM_ID_AWM_338,
+        ITEM_ID_SVDS,
+        ITEM_ID_GLOCK17,
+        ITEM_ID_DEAGLE_50,
+    ] {
+        let _ = r
+            .literal(give_weapon, w_id)
+            .runs(S0Branch::GiveWeapon(w_id))
+            .id()?;
+    }
     let _ = r
         .literal(root, "give_gear")
         .runs(S0Branch::GiveGear)
@@ -1372,8 +1390,53 @@ fn run_s0_command(
             }
             output.success(
                 &call.invocation,
-                format!("Выдан комплект стрелкового оружия и обвесов ({granted}/24 предметов)")
+                format!("Выдан комплект стрелкового оружия и обвесов ({granted} предметов)")
                     .into_text(),
+                Feedback::Source,
+            );
+            Ok(granted as i32)
+        }
+        S0Branch::GiveWeapon(weapon_id) => {
+            let Some(session) = caller_session else {
+                return Err(CommandFailure::failed());
+            };
+            let Some((p_entity, _, _, _, _, slots, game_mode)) = world
+                .players
+                .iter()
+                .find(|(_, o, _, _, _, _, _)| o.0 == session)
+            else {
+                return Err(CommandFailure::failed());
+            };
+            let Some(slots) = slots else {
+                return Err(CommandFailure(Text::text("Инвентарь игрока недоступен")));
+            };
+            let fallback_registry;
+            let catalog = match radio.weapon_registry.as_deref() {
+                Some(reg) => reg.catalog(),
+                None => {
+                    fallback_registry = WeaponServerRegistry::load_default();
+                    fallback_registry.catalog()
+                }
+            };
+            let granted = give_single_weapon_kit(
+                p_entity,
+                weapon_id,
+                slots,
+                game_mode,
+                catalog,
+                radio.table.as_deref(),
+                radio.vanilla_requests.is_some(),
+                radio.fallback_source.as_deref().map(|r| r.0),
+                &mut commands,
+            );
+            if granted == 0 {
+                return Err(CommandFailure(Text::text(
+                    "Нет свободных слотов в инвентаре для оружия",
+                )));
+            }
+            output.success(
+                &call.invocation,
+                format!("Выдан комплект {weapon_id} ({granted} предметов)").into_text(),
                 Feedback::Source,
             );
             Ok(granted as i32)

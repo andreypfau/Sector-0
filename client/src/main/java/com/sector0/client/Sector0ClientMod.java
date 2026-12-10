@@ -1007,7 +1007,8 @@ public final class Sector0ClientMod implements ClientModInitializer {
 					}
 				}
 			}
-			boolean isM4 = shot.weaponKind() == 1 || (shot.ammoId() >= 5 && shot.ammoId() <= 7);
+			boolean isM4 = shot.weaponKind() == 1 || (shot.weaponKind() == 0 && shot.ammoId() >= 5 && shot.ammoId() <= 7);
+			boolean isLocalBoltAction = isLocalShooter && shot.weaponKind() == 2;
 			if (!isLocalShooter || !ws.consumeLocalPredictedShotFlash(vfxNowMs)) {
 				MUZZLE_BLAST_POOL.spawnSmallArmsMuzzleFlash(
 					muzzle[0], muzzle[1], muzzle[2],
@@ -1024,12 +1025,13 @@ public final class Sector0ClientMod implements ClientModInitializer {
 				ey = ep[1];
 				ez = ep[2];
 			} else {
-				// Approximate receiver ejection port ~0.48 m behind muzzle along shot axis
+				// Approximate receiver ejection port behind muzzle along shot axis
 				float sp = (float) Math.sqrt(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]);
 				float inv = sp > 1e-4f ? 1.0f / sp : 0.0f;
-				ex = muzzle[0] - vel[0] * inv * 0.48;
-				ey = muzzle[1] - vel[1] * inv * 0.48;
-				ez = muzzle[2] - vel[2] * inv * 0.48;
+				double backM = (shot.weaponKind() == 4 || shot.weaponKind() == 5) ? 0.14 : 0.48;
+				ex = muzzle[0] - vel[0] * inv * backM;
+				ey = muzzle[1] - vel[1] * inv * backM;
+				ez = muzzle[2] - vel[2] * inv * backM;
 			}
 			float shooterVx = 0.0f;
 			float shooterVy = 0.0f;
@@ -1040,7 +1042,10 @@ public final class Sector0ClientMod implements ClientModInitializer {
 				shooterVy = (float) (dm.y * 20.0);
 				shooterVz = (float) (dm.z * 20.0);
 			}
-			SHELL_CASING_POOL.spawnRifleCasing(ex, ey, ez, vel[0], vel[1], vel[2], shooterVx, shooterVy, shooterVz, isM4);
+			// Manual bolt-action sniper (AWM) ejects its spent .338 brass casing DURING bolt_cycle pull, not on trigger pull!
+			if (!isLocalBoltAction) {
+				SHELL_CASING_POOL.spawnRifleCasing(ex, ey, ez, vel[0], vel[1], vel[2], shooterVx, shooterVy, shooterVz, isM4);
+			}
 			// Guarantee an immediate parallax-sweeping air-wake / blazing tracer streak from muzzle downrange on shot 0!
 			float shotSpd = (float) Math.sqrt(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]);
 			if (shotSpd > 25.0f) {
@@ -1059,6 +1064,20 @@ public final class Sector0ClientMod implements ClientModInitializer {
 					shot.ammoId()
 				);
 			}
+		}
+		// Delayed .338 brass ejection triggered right as the player pulls back the AWM bolt handle!
+		if (ws.consumePendingBoltCasingEject() && client.player != null) {
+			double[] ep = ws.hasLastEjectPortPos()
+				? ws.lastEjectPortWorldPos()
+				: new double[] {client.player.getX(), client.player.getEyeY() - 0.12, client.player.getZ()};
+			var look = client.player.getLookAngle();
+			var dm = client.player.getDeltaMovement();
+			SHELL_CASING_POOL.spawnRifleCasing(
+				ep[0], ep[1], ep[2],
+				(float) (look.x * 450.0), (float) (look.y * 450.0), (float) (look.z * 450.0),
+				(float) (dm.x * 20.0), (float) (dm.y * 20.0), (float) (dm.z * 20.0),
+				true
+			);
 		}
 		// Persistent fading flight wake / glowing tracer trails on active bullets so even open-sky & long-range
 		// shots leave crisp visible ballistic streaks through the air!

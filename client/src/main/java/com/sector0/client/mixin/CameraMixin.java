@@ -898,7 +898,7 @@ public abstract class CameraMixin {
 				String opticId = ws.equippedAttachment(AttachSlotKind.OPTIC);
 				float fovMult = Sector0ClientMod.weaponAssetRegistry().catalog().adsFovMult(opticId, ws.isBackupIronsActive());
 				float targetFov = baseFov * fovMult;
-				outFov = Math.clamp(baseFov + (targetFov - baseFov) * adsT, 12.0f, 170.0f);
+				outFov = Math.clamp(baseFov + (targetFov - baseFov) * adsT, 6.0f, 170.0f);
 			}
 		}
 		float drugFovDelta = 0.0f;

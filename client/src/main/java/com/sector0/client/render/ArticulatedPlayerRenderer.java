@@ -809,10 +809,16 @@ public final class ArticulatedPlayerRenderer {
 			case Sector0Messages.BODY_ACTION_HOLSTER -> 0.38f;
 			case Sector0Messages.BODY_ACTION_DRAW -> 0.70f;
 			case Sector0Messages.BODY_ACTION_DRAW_FIRST -> 1.30f;
-			case Sector0Messages.BODY_ACTION_RELOAD_TAC ->
-				WeaponAssetRegistry.ID_M4A1_BLOCK2.equals(heldWeaponId) ? 2.05f : 2.15f;
-			case Sector0Messages.BODY_ACTION_RELOAD_DRY ->
-				WeaponAssetRegistry.ID_M4A1_BLOCK2.equals(heldWeaponId) ? 2.40f : 2.60f;
+			case Sector0Messages.BODY_ACTION_RELOAD_TAC -> {
+				var reg = Sector0ClientMod.weaponAssetRegistry();
+				var cat = reg != null ? reg.catalog() : null;
+				yield cat != null ? cat.weapon(heldWeaponId).map(w -> w.reloadTacticalS()).orElse(2.15f) : 2.15f;
+			}
+			case Sector0Messages.BODY_ACTION_RELOAD_DRY -> {
+				var reg = Sector0ClientMod.weaponAssetRegistry();
+				var cat = reg != null ? reg.catalog() : null;
+				yield cat != null ? cat.weapon(heldWeaponId).map(w -> w.reloadDryS()).orElse(2.60f) : 2.60f;
+			}
 			case Sector0Messages.BODY_ACTION_MAG_CHECK -> 1.55f;
 			case Sector0Messages.BODY_ACTION_INSPECT -> 2.40f;
 			case Sector0Messages.BODY_ACTION_FIRE_MODE -> 0.28f;
@@ -825,7 +831,8 @@ public final class ArticulatedPlayerRenderer {
 			case Sector0Messages.BODY_ACTION_GRENADE_COOK, Sector0Messages.BODY_ACTION_GRENADE_WINDUP_UNDERHAND -> 4.20f;
 			default -> 1.20f;
 		};
-		float predicted = Math.min(1.0f, st.smoothProg01 + dtS / estDurS);
+		float safeDurS = Float.isFinite(estDurS) ? Math.max(0.10f, estDurS) : 1.20f;
+		float predicted = Math.min(1.0f, st.smoothProg01 + dtS / safeDurS);
 		if (freshPacket) {
 			if (serverP > predicted) {
 				predicted += (serverP - predicted) * 0.45f;
@@ -1004,7 +1011,8 @@ public final class ArticulatedPlayerRenderer {
 				rawInput.rolling(), rawInput.rollProne(), rawInput.airborne(), rawInput.downed(), rawInput.limpMode(),
 				rawInput.actionKind(), rawInput.actionProgress01(), rawInput.rollDirX(), rawInput.rollDirZ(),
 				rawInput.rollProgress01(), rawInput.proneTransition01(), rawInput.kneeTuck01(),
-				rawInput.proneTurnShuffle01(), rawInput.fireKick01(), rawInput.landingCompression01()
+				rawInput.proneTurnShuffle01(), rawInput.fireKick01(), rawInput.landingCompression01(),
+				rawInput.holdingPistol()
 			)
 			: rawInput;
 		Pose11 pose11 = ArticulatedPlayerPose.solve(input);
@@ -2003,8 +2011,12 @@ public final class ArticulatedPlayerRenderer {
 			: ws.getRemoteWeaponVisual(state.id).orElse(null);
 		String rawRight = EquipmentAssetRegistry.resolveHeldItemId(state.rightHandItemStack).orElse(null);
 		String rawLeft = EquipmentAssetRegistry.resolveHeldItemId(state.leftHandItemStack).orElse(null);
-		boolean holdingFirearm = WeaponAssetRegistry.isWeaponId(rawRight) || WeaponAssetRegistry.isWeaponId(rawLeft)
-			|| (weaponVis != null && WeaponAssetRegistry.isWeaponId(weaponVis.weaponId()));
+		String active3pWeaponId = (weaponVis != null && WeaponAssetRegistry.isWeaponId(weaponVis.weaponId()))
+			? weaponVis.weaponId()
+			: (WeaponAssetRegistry.isWeaponId(rawRight) ? rawRight
+				: (WeaponAssetRegistry.isWeaponId(rawLeft) ? rawLeft : null));
+		boolean holdingFirearm = active3pWeaponId != null;
+		boolean holdingPistol = WeaponAssetRegistry.isPistolId(active3pWeaponId);
 		boolean downed = isEntityDowned(state.id, localId, worldState);
 
 		PlayerStance stance = ws.getEffectiveStance(state.id, localId);
@@ -2083,7 +2095,7 @@ public final class ArticulatedPlayerRenderer {
 				baseRemote.rolling(), baseRemote.rollProne(), baseRemote.airborne(), baseRemote.downed(), baseRemote.limpMode(),
 				baseRemote.actionKind(), smoothProg, baseRemote.rollDirX(), baseRemote.rollDirZ(), smoothRoll,
 				baseRemote.proneTransition01(), baseRemote.kneeTuck01(), baseRemote.proneTurnShuffle01(), baseRemote.fireKick01(),
-				remoteLandC
+				remoteLandC, holdingPistol
 			);
 		}
 
@@ -2147,7 +2159,8 @@ public final class ArticulatedPlayerRenderer {
 			localRoll[0], localRoll[1],
 			isLocal ? ws.physics().rollProgress01() : 0.0f,
 			proneT, kneeTuck, shuffle, fireKick,
-			isLocal ? ws.physics().landingBodyCompression01() : 0.0f
+			isLocal ? ws.physics().landingBodyCompression01() : 0.0f,
+			holdingPistol
 		);
 	}
 
@@ -2249,7 +2262,8 @@ public final class ArticulatedPlayerRenderer {
 			actKind, actProg,
 			localRoll[0], localRoll[1], ws.physics().rollProgress01(),
 			proneT, kneeTuck, 0.0f, 0.0f,
-			ws.physics().landingBodyCompression01()
+			ws.physics().landingBodyCompression01(),
+			WeaponAssetRegistry.isPistolId(ws.heldWeaponId())
 		);
 	}
 
@@ -2417,7 +2431,8 @@ public final class ArticulatedPlayerRenderer {
 			| (in.rollProne() ? 256 : 0)
 			| (in.airborne() ? 512 : 0)
 			| (in.downed() ? 1024 : 0)
-			| (backpackOpen ? 2048 : 0);
+			| (backpackOpen ? 2048 : 0)
+			| (in.holdingPistol() ? 4096 : 0);
 		h = h * 31 + stanceBits;
 		h = h * 31 + in.actionKind();
 		h = h * 31 + gearActionKind;

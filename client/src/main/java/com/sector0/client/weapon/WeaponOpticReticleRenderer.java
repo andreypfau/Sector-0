@@ -36,6 +36,10 @@ public final class WeaponOpticReticleRenderer {
 		Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "textures/vfx/reticle_1p78.png");
 	public static final Identifier RETICLE_ACOG =
 		Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "textures/vfx/reticle_acog.png");
+	public static final Identifier RETICLE_PM2_8X =
+		Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "textures/vfx/reticle_pm2_8x.png");
+	public static final Identifier RETICLE_PSO1_4X =
+		Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "textures/vfx/reticle_pso1_4x.png");
 	public static final Identifier GLARE_STARBURST =
 		Identifier.fromNamespaceAndPath(Sector0ClientMod.MOD_ID, "textures/vfx/glare_starburst.png");
 
@@ -63,7 +67,10 @@ public final class WeaponOpticReticleRenderer {
 	}
 
 	public static boolean isMagnifiedScope(String opticId) {
-		return "optic_1p78_kashtan".equals(opticId) || "optic_acog_ta31".equals(opticId);
+		return "optic_1p78_kashtan".equals(opticId)
+			|| "optic_acog_ta31".equals(opticId)
+			|| "optic_pm2_8x".equals(opticId)
+			|| "optic_pso1_4x".equals(opticId);
 	}
 
 	/**
@@ -203,6 +210,8 @@ public final class WeaponOpticReticleRenderer {
 			case "optic_eotech_exps3" -> RETICLE_EOTECH;
 			case "optic_1p78_kashtan" -> RETICLE_1P78;
 			case "optic_acog_ta31" -> RETICLE_ACOG;
+			case "optic_pm2_8x" -> RETICLE_PM2_8X;
+			case "optic_pso1_4x" -> RETICLE_PSO1_4X;
 			default -> null;
 		};
 	}

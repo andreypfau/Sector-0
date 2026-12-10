@@ -38,11 +38,12 @@ use sector0_data::armor::ModuleKind;
 use sector0_data::vehicle::VehicleSpec;
 use sector0_medical::armor_hook::{
     ArmorLoadout, ArmorSurfaceResult, BallisticHitInput, EvaluatedArmorHit, evaluate_armored_hit,
-    evaluate_armored_hit_with_angle, resolve_armored_hit_detailed,
+    evaluate_armored_hit_with_angle,
 };
 use sector0_medical::{
-    AnatomicalHit, BallisticWoundParams, BodyZone, DamageCause, LifeState, LimpMode,
-    apply_anatomical_damage,
+    AnatomicalHit, BallisticWoundParams, BodyZone, DISMEMBER_CALIBER_MM, DamageCause,
+    DismembermentKind, LifeState, LimpMode, apply_anatomical_damage,
+    apply_anatomical_damage_with_params,
 };
 use sector0_protocol::messages::{
     ArmorImpactEventMsg, BODY_ACTION_CLIMB_2B, BODY_ACTION_CUSTOMIZE, BODY_ACTION_DRAW,
@@ -101,9 +102,11 @@ use crate::vehicle_plugin::{
     NextIds, Vehicle, VehicleCatalog, VehicleOccupant, compute_vehicle_bones,
 };
 use crate::weapon_items::{
-    ITEM_ID_AK12_2023, ITEM_ID_AMMO_BOX_545, ITEM_ID_AMMO_BOX_556, ITEM_ID_M4A1_BLOCK2,
-    ITEM_ID_MUZZLE_AK12_BRAKE, ITEM_ID_MUZZLE_AK12_SUPPRESSOR, ITEM_ID_MUZZLE_M4_SF3P,
-    ITEM_ID_MUZZLE_SOCOM556_RC2, build_ammo_box_stack, build_attachment_stack,
+    ITEM_ID_AK12_2023, ITEM_ID_AMMO_BOX_556, ITEM_ID_AWM_338, ITEM_ID_DEAGLE_50, ITEM_ID_GLOCK17,
+    ITEM_ID_M4A1_BLOCK2, ITEM_ID_MUZZLE_AK12_BRAKE, ITEM_ID_MUZZLE_AK12_SUPPRESSOR,
+    ITEM_ID_MUZZLE_AWM_BRAKE, ITEM_ID_MUZZLE_AWM_SUPPRESSOR, ITEM_ID_MUZZLE_M4_SF3P,
+    ITEM_ID_MUZZLE_PISTOL_9MM_SUPP, ITEM_ID_MUZZLE_SOCOM556_RC2, ITEM_ID_MUZZLE_SVDS_FLASH,
+    ITEM_ID_SVDS, ammo_box_id_for_ammo, build_ammo_box_stack, build_attachment_stack,
     build_magazine_stack, build_weapon_stack, next_item_nonce, read_item_nonce, read_slot_ammo_box,
     read_slot_attachment, read_slot_magazine, read_slot_weapon,
 };
@@ -386,6 +389,7 @@ pub struct ActiveSmallArmsBullet {
     pub age_s: f32,
     pub max_age_s: f32,
     pub last_penetrated_voxel: Option<[i32; 3]>,
+    pub head_pop_unhelmeted: bool,
 }
 
 #[derive(Clone, Default)]
@@ -1390,6 +1394,10 @@ fn weapon_kind_wire(weapon_id: &str) -> u8 {
     match weapon_id {
         ITEM_ID_AK12_2023 => 0,
         ITEM_ID_M4A1_BLOCK2 => 1,
+        ITEM_ID_AWM_338 => 2,
+        ITEM_ID_SVDS => 3,
+        ITEM_ID_GLOCK17 => 4,
+        ITEM_ID_DEAGLE_50 => 5,
         _ => 0,
     }
 }
@@ -1397,9 +1405,14 @@ fn weapon_kind_wire(weapon_id: &str) -> u8 {
 fn muzzle_kind_wire(muzzle_id: Option<&str>) -> u8 {
     match muzzle_id {
         None | Some("") => 0,
-        Some(ITEM_ID_MUZZLE_AK12_BRAKE) => 1,
-        Some(ITEM_ID_MUZZLE_M4_SF3P) => 2,
-        Some(ITEM_ID_MUZZLE_AK12_SUPPRESSOR | ITEM_ID_MUZZLE_SOCOM556_RC2) => 3,
+        Some(ITEM_ID_MUZZLE_AK12_BRAKE | ITEM_ID_MUZZLE_AWM_BRAKE) => 1,
+        Some(ITEM_ID_MUZZLE_M4_SF3P | ITEM_ID_MUZZLE_SVDS_FLASH) => 2,
+        Some(
+            ITEM_ID_MUZZLE_AK12_SUPPRESSOR
+            | ITEM_ID_MUZZLE_SOCOM556_RC2
+            | ITEM_ID_MUZZLE_AWM_SUPPRESSOR
+            | ITEM_ID_MUZZLE_PISTOL_9MM_SUPP,
+        ) => 3,
         _ => 1,
     }
 }
@@ -2095,6 +2108,9 @@ fn handle_weapon_fire_request(
     let bullet_state = BulletFlightState::spawn(safe_muzzle, aim_dir, ammo_def, stats.vel_mult);
     let vel_f32 = bullet_state.proj.vel.as_vec3().to_array();
     let bullet_seed = splitmix64(rng_state) ^ u64::from(req.shot_seq);
+    let head_pop_unhelmeted = catalog
+        .weapon(&weapon.weapon_id)
+        .is_some_and(|w| w.head_pop_unhelmeted);
     commands.spawn(ActiveSmallArmsBullet {
         shooter: sender_entity,
         shooter_session: sender_session,
@@ -2104,6 +2120,7 @@ fn handle_weapon_fire_request(
         age_s: 0.0,
         max_age_s: BULLET_MAX_AGE_S,
         last_penetrated_voxel: None,
+        head_pop_unhelmeted,
     });
 
     let enclosure_q = compute_enclosure_q(voxel_query, safe_muzzle);
@@ -3176,11 +3193,7 @@ fn handle_mag_pack_action(
                     sess.box_nonce = bn;
                     resolved_box = Some((bid, bs, bn));
                 } else if let Some(fs) = free_slot {
-                    let new_box_id = if top_ammo <= 4 {
-                        ITEM_ID_AMMO_BOX_545
-                    } else {
-                        ITEM_ID_AMMO_BOX_556
-                    };
+                    let new_box_id = ammo_box_id_for_ammo(top_ammo).unwrap_or(ITEM_ID_AMMO_BOX_556);
                     let cap = catalog.ammo_box(new_box_id).map_or(30, |b| b.capacity);
                     let fresh_nonce = next_item_nonce();
                     sess.box_slot = fs;
@@ -5193,12 +5206,21 @@ pub(crate) fn step_small_arms_bullets(
                             }),
                         );
                     } else {
+                        let unhelmeted_head_pop = bullet.head_pop_unhelmeted
+                            && anat.zone == BodyZone::Head
+                            && armor.0.helmet.is_none()
+                            && eval.surface == ArmorSurfaceResult::Unarmored;
+                        let effective_caliber_mm = if unhelmeted_head_pop {
+                            eval.effective_caliber_mm.max(DISMEMBER_CALIBER_MM)
+                        } else {
+                            eval.effective_caliber_mm
+                        };
                         med_damage.write(PlayerMedicalDamageEvent {
                             player: p_entity,
                             hit: anat,
                             damage: eval.effective_damage,
                             cause: eval.effective_cause,
-                            caliber_mm: eval.effective_caliber_mm,
+                            caliber_mm: effective_caliber_mm,
                             overpressure_kpa: 0.0,
                             blast_dist_m: 100.0,
                             impulse: (seg_dir.as_vec3() * 2.0 + Vec3::Y * 0.35).to_array(),
@@ -5302,6 +5324,16 @@ pub(crate) fn step_small_arms_bullets(
                         Vec3::new(seg_dir.x as f32, 0.0, seg_dir.z as f32).normalize_or_zero();
                     if npc.is_dead() {
                         let eval = evaluate_armored_hit(&mut npc.armor, ball_input);
+                        let unhelmeted_head_pop = bullet.head_pop_unhelmeted
+                            && anat.zone == BodyZone::Head
+                            && npc.armor.helmet.is_none()
+                            && eval.surface == ArmorSurfaceResult::Unarmored;
+                        if unhelmeted_head_pop {
+                            if npc.posture != NpcPosture::DeadCrushed {
+                                npc.posture = NpcPosture::DeadTornOpen;
+                            }
+                            npc.destroyed_zones_mask |= BodyZone::Head.bit();
+                        }
                         let twitch = horiz * 1.25 + Vec3::Y * 0.22;
                         npc.impulse = twitch;
                         npc.bump_event();
@@ -5317,8 +5349,48 @@ pub(crate) fn step_small_arms_bullets(
                     } else {
                         let rng_u01 = next_unit_f32(&mut bullet.seed);
                         let RagdollNpc { medical, armor, .. } = &mut *npc;
-                        let (outcome, eval) =
-                            resolve_armored_hit_detailed(medical, armor, ball_input, rng_u01);
+                        let eval = evaluate_armored_hit(armor, ball_input);
+                        let unhelmeted_head_pop = bullet.head_pop_unhelmeted
+                            && anat.zone == BodyZone::Head
+                            && armor.helmet.is_none()
+                            && eval.surface == ArmorSurfaceResult::Unarmored;
+                        let eff_caliber_mm = if unhelmeted_head_pop {
+                            eval.effective_caliber_mm.max(DISMEMBER_CALIBER_MM)
+                        } else {
+                            eval.effective_caliber_mm
+                        };
+                        let outcome = if eval.surface == ArmorSurfaceResult::RicochetedOffArmor {
+                            sector0_medical::MedicalDamageOutcome {
+                                life_state: medical.life_state,
+                                ragdoll: None,
+                                spawn_blood_pool: false,
+                            }
+                        } else {
+                            apply_anatomical_damage_with_params(
+                                medical,
+                                anat,
+                                eval.effective_damage,
+                                eval.effective_cause,
+                                eff_caliber_mm,
+                                0.0,
+                                100.0,
+                                if eval.surface == ArmorSurfaceResult::StoppedByArmor {
+                                    0.99
+                                } else {
+                                    rng_u01
+                                },
+                                Some(BallisticWoundParams {
+                                    bleed_chance: eval.bleed_chance,
+                                    fracture_chance: eval.fracture_chance,
+                                    rng_unit: if eval.surface == ArmorSurfaceResult::StoppedByArmor
+                                    {
+                                        0.99
+                                    } else {
+                                        rng_u01
+                                    },
+                                }),
+                            )
+                        };
                         let imp = horiz * 1.9 + Vec3::Y * 0.45;
                         npc.impulse = imp;
                         npc.vel = (npc.vel + imp).clamp_length_max(3.5);
@@ -5326,6 +5398,15 @@ pub(crate) fn step_small_arms_bullets(
                             npc.lean_dir_rad = angle_of_xz(horiz);
                         }
                         npc.sync_posture_from_medical();
+                        if outcome.life_state == LifeState::Dead
+                            && matches!(
+                                outcome.ragdoll,
+                                Some(DismembermentKind::ZoneDestroyed(BodyZone::Head))
+                            )
+                        {
+                            npc.posture = NpcPosture::DeadTornOpen;
+                            npc.destroyed_zones_mask |= BodyZone::Head.bit();
+                        }
                         npc.bump_event();
 
                         broadcast_body_bullet_impact(
@@ -5383,12 +5464,17 @@ pub(crate) fn step_small_arms_bullets(
                         eval,
                     );
                     let imp = (seg_dir.as_vec3() * 1.35 + Vec3::Y * 0.22).to_array();
+                    let pm_caliber = if bullet.head_pop_unhelmeted && anat.zone == BodyZone::Head {
+                        eval.effective_caliber_mm.max(DISMEMBER_CALIBER_MM)
+                    } else {
+                        eval.effective_caliber_mm
+                    };
                     let pm_upd = apply_postmortem_corpse_damage(
                         &mut corpse,
                         anat.zone,
                         eval.effective_damage / 60.0,
                         eval.effective_cause,
-                        eval.effective_caliber_mm,
+                        pm_caliber,
                         0.0,
                         100.0,
                         imp,
@@ -6263,6 +6349,7 @@ mod tests {
             age_s: 0.0,
             max_age_s: BULLET_MAX_AGE_S,
             last_penetrated_voxel: None,
+            head_pop_unhelmeted: false,
         });
 
         app.world_mut()
@@ -6407,6 +6494,7 @@ mod tests {
             age_s: 0.0,
             max_age_s: BULLET_MAX_AGE_S,
             last_penetrated_voxel: None,
+            head_pop_unhelmeted: false,
         });
 
         app.world_mut()
@@ -6451,6 +6539,7 @@ mod tests {
             age_s: 0.0,
             max_age_s: BULLET_MAX_AGE_S,
             last_penetrated_voxel: None,
+            head_pop_unhelmeted: false,
         });
 
         app.world_mut()
@@ -6491,6 +6580,7 @@ mod tests {
             age_s: 0.0,
             max_age_s: BULLET_MAX_AGE_S,
             last_penetrated_voxel: None,
+            head_pop_unhelmeted: false,
         });
         app.world_mut()
             .run_system_cached(step_small_arms_bullets)
@@ -6532,6 +6622,7 @@ mod tests {
             age_s: 0.0,
             max_age_s: BULLET_MAX_AGE_S,
             last_penetrated_voxel: None,
+            head_pop_unhelmeted: false,
         });
         app.world_mut()
             .run_system_cached(step_small_arms_bullets)
@@ -6823,6 +6914,7 @@ mod tests {
             age_s: 0.0,
             max_age_s: BULLET_MAX_AGE_S,
             last_penetrated_voxel: None,
+            head_pop_unhelmeted: false,
         });
         app.world_mut()
             .run_system_cached(step_small_arms_bullets)
@@ -6868,6 +6960,7 @@ mod tests {
             age_s: 0.0,
             max_age_s: BULLET_MAX_AGE_S,
             last_penetrated_voxel: None,
+            head_pop_unhelmeted: false,
         });
         app.world_mut()
             .run_system_cached(step_small_arms_bullets)
@@ -6973,6 +7066,7 @@ mod tests {
             age_s: 0.0,
             max_age_s: BULLET_MAX_AGE_S,
             last_penetrated_voxel: None,
+            head_pop_unhelmeted: false,
         });
         app.world_mut()
             .run_system_cached(step_small_arms_bullets)
@@ -7376,5 +7470,237 @@ mod tests {
         assert!(!st.controller.mounted);
         assert!(!st.is_rolling());
         assert_eq!(st.movement_flags, 0);
+    }
+
+    #[test]
+    fn sniper_unhelmeted_headshot_pops_head_but_helmet_prevents_head_pop() {
+        use crate::weapon_items::{AMMO_ID_338_FMJ, AMMO_ID_762X54_LPS};
+        use sector0_medical::ArmorZonePlate;
+        use sector0_medical::armor_hook::ArmorLoadout;
+        use sector0_medical::zones::PlayerMedicalState;
+
+        assert_eq!(weapon_kind_wire(ITEM_ID_AK12_2023), 0);
+        assert_eq!(weapon_kind_wire(ITEM_ID_M4A1_BLOCK2), 1);
+        assert_eq!(weapon_kind_wire(ITEM_ID_AWM_338), 2);
+        assert_eq!(weapon_kind_wire(ITEM_ID_SVDS), 3);
+        assert_eq!(weapon_kind_wire(ITEM_ID_GLOCK17), 4);
+        assert_eq!(weapon_kind_wire(ITEM_ID_DEAGLE_50), 5);
+
+        let (mut app, _, _) = setup_inventory_test_app();
+        let catalog = app.world().resource::<WeaponServerRegistry>().catalog().clone();
+        let ammo_338 = catalog.ammo(AMMO_ID_338_FMJ).expect("338_fmj");
+        let ammo_54r = catalog.ammo(AMMO_ID_762X54_LPS).expect("762x54_lps");
+
+        let shooter_session = PlayerSession(81);
+        let shooter = app
+            .world_mut()
+            .spawn((
+                Player,
+                Owner(shooter_session),
+                PlayerGameMode(GameMode::Survival),
+                Transform::from_xyz(0.0, 0.0, -4.0),
+                PlayerMedical::default(),
+                PlayerPostureState::default(),
+                PlayerStanceServerState::default(),
+                PlayerArmorLoadout::default(),
+            ))
+            .id();
+        let bare_target = app
+            .world_mut()
+            .spawn((
+                Player,
+                Owner(PlayerSession(82)),
+                PlayerGameMode(GameMode::Survival),
+                Transform::from_xyz(0.0, 0.0, 0.0),
+                PlayerMedical::default(),
+                PlayerPostureState::default(),
+                PlayerStanceServerState::default(),
+                PlayerArmorLoadout::default(),
+            ))
+            .id();
+        let helmet_loadout = ArmorLoadout {
+            helmet: Some(ArmorZonePlate {
+                zone_mask: BodyZone::Head.bit(),
+                armor_class: 4,
+                durability: 50.0,
+                max_durability: 50.0,
+                blunt_throughput: 0.12,
+                ..ArmorZonePlate::default()
+            }),
+            ..ArmorLoadout::default()
+        };
+        let helm_target = app
+            .world_mut()
+            .spawn((
+                Player,
+                Owner(PlayerSession(83)),
+                PlayerGameMode(GameMode::Survival),
+                Transform::from_xyz(10.0, 0.0, 0.0),
+                PlayerMedical::default(),
+                PlayerPostureState::default(),
+                PlayerStanceServerState::default(),
+                PlayerArmorLoadout(helmet_loadout.clone()),
+            ))
+            .id();
+
+        // 1) AWM .338 headshot on UNHELMETED player -> escalates caliber_mm >= DISMEMBER_CALIBER_MM!
+        app.world_mut().spawn(ActiveSmallArmsBullet {
+            shooter,
+            shooter_session,
+            shooter_net_id: player_network_id(shooter_session) as u32,
+            state: BulletFlightState::spawn(DVec3::new(0.0, 1.72, -2.5), DVec3::Z, ammo_338, 1.0),
+            seed: 701,
+            age_s: 0.0,
+            max_age_s: BULLET_MAX_AGE_S,
+            last_penetrated_voxel: None,
+            head_pop_unhelmeted: true,
+        });
+        // 2) SVDS 7.62x54R headshot on HELMET DOME (y=1.74) -> MUST NOT pop head!
+        app.world_mut().spawn(ActiveSmallArmsBullet {
+            shooter,
+            shooter_session,
+            shooter_net_id: player_network_id(shooter_session) as u32,
+            state: BulletFlightState::spawn(DVec3::new(10.0, 1.74, -2.5), DVec3::Z, ammo_54r, 1.0),
+            seed: 702,
+            age_s: 0.0,
+            max_age_s: BULLET_MAX_AGE_S,
+            last_penetrated_voxel: None,
+            head_pop_unhelmeted: true,
+        });
+        app.world_mut()
+            .run_system_cached(step_small_arms_bullets)
+            .unwrap();
+
+        let dmg_events: Vec<PlayerMedicalDamageEvent> = app
+            .world_mut()
+            .resource_mut::<Messages<PlayerMedicalDamageEvent>>()
+            .drain()
+            .collect();
+        let bare_ev = dmg_events
+            .iter()
+            .find(|e| e.player == bare_target)
+            .expect("unhelmeted head hit emitted");
+        assert_eq!(bare_ev.hit.zone, BodyZone::Head);
+        assert!(
+            bare_ev.caliber_mm >= DISMEMBER_CALIBER_MM,
+            "unhelmeted sniper headshot must escalate caliber_mm for head pop, got {}",
+            bare_ev.caliber_mm
+        );
+        let mut bare_med = PlayerMedicalState::default();
+        let bare_outcome = apply_anatomical_damage_with_params(
+            &mut bare_med,
+            bare_ev.hit,
+            bare_ev.damage,
+            bare_ev.cause,
+            bare_ev.caliber_mm,
+            0.0,
+            100.0,
+            0.5,
+            bare_ev.ballistic_wound,
+        );
+        assert_eq!(bare_outcome.life_state, LifeState::Dead);
+        assert_eq!(
+            bare_outcome.ragdoll,
+            Some(DismembermentKind::ZoneDestroyed(BodyZone::Head))
+        );
+
+        if let Some(helm_ev) = dmg_events.iter().find(|e| e.player == helm_target) {
+            assert!(
+                helm_ev.caliber_mm < DISMEMBER_CALIBER_MM,
+                "helmeted sniper headshot must NOT pop head, got caliber {}",
+                helm_ev.caliber_mm
+            );
+            let mut helm_med = PlayerMedicalState::default();
+            let helm_outcome = apply_anatomical_damage_with_params(
+                &mut helm_med,
+                helm_ev.hit,
+                helm_ev.damage,
+                helm_ev.cause,
+                helm_ev.caliber_mm,
+                0.0,
+                100.0,
+                0.5,
+                helm_ev.ballistic_wound,
+            );
+            assert_ne!(
+                helm_outcome.ragdoll,
+                Some(DismembermentKind::ZoneDestroyed(BodyZone::Head)),
+                "helmeted headshot must keep head intact"
+            );
+        }
+
+        // 3) RagdollNpc: unhelmeted AWM headshot -> DeadTornOpen + Head bit destroyed; helmeted NPC -> head intact!
+        let bare_npc = app
+            .world_mut()
+            .spawn(RagdollNpc::new(9001, DVec3::new(20.0, 0.0, 0.0), 0.0))
+            .id();
+        let mut helm_npc_comp = RagdollNpc::new(9002, DVec3::new(30.0, 0.0, 0.0), 0.0);
+        helm_npc_comp.armor = helmet_loadout;
+        let helm_npc = app.world_mut().spawn(helm_npc_comp).id();
+
+        app.world_mut().spawn(ActiveSmallArmsBullet {
+            shooter,
+            shooter_session,
+            shooter_net_id: player_network_id(shooter_session) as u32,
+            state: BulletFlightState::spawn(DVec3::new(20.0, 1.72, -2.5), DVec3::Z, ammo_338, 1.0),
+            seed: 703,
+            age_s: 0.0,
+            max_age_s: BULLET_MAX_AGE_S,
+            last_penetrated_voxel: None,
+            head_pop_unhelmeted: true,
+        });
+        app.world_mut().spawn(ActiveSmallArmsBullet {
+            shooter,
+            shooter_session,
+            shooter_net_id: player_network_id(shooter_session) as u32,
+            state: BulletFlightState::spawn(DVec3::new(30.0, 1.74, -2.5), DVec3::Z, ammo_338, 1.0),
+            seed: 704,
+            age_s: 0.0,
+            max_age_s: BULLET_MAX_AGE_S,
+            last_penetrated_voxel: None,
+            head_pop_unhelmeted: true,
+        });
+        app.world_mut()
+            .run_system_cached(step_small_arms_bullets)
+            .unwrap();
+
+        let bare_npc_after = app.world().get::<RagdollNpc>(bare_npc).unwrap();
+        assert_eq!(bare_npc_after.posture, NpcPosture::DeadTornOpen);
+        assert_ne!(bare_npc_after.destroyed_zones_mask & BodyZone::Head.bit(), 0);
+
+        let helm_npc_after = app.world().get::<RagdollNpc>(helm_npc).unwrap();
+        assert_eq!(
+            helm_npc_after.destroyed_zones_mask & BodyZone::Head.bit(),
+            0,
+            "helmeted NPC must NOT have head destroyed"
+        );
+
+        // 4) Helmeted NPC hit in lower open front face (y=1.56, v<=0.68) still must NOT explode skull/hide 3D helmet!
+        let mut face_helm_npc_comp = RagdollNpc::new(9003, DVec3::new(40.0, 0.0, 0.0), 0.0);
+        face_helm_npc_comp.armor = ArmorLoadout {
+            helmet: Some(ArmorZonePlate::from_gear_id("helmet_6b47", None).unwrap()),
+            ..ArmorLoadout::default()
+        };
+        let face_helm_npc = app.world_mut().spawn(face_helm_npc_comp).id();
+        app.world_mut().spawn(ActiveSmallArmsBullet {
+            shooter,
+            shooter_session,
+            shooter_net_id: player_network_id(shooter_session) as u32,
+            state: BulletFlightState::spawn(DVec3::new(40.0, 1.56, -2.5), DVec3::Z, ammo_338, 1.0),
+            seed: 705,
+            age_s: 0.0,
+            max_age_s: BULLET_MAX_AGE_S,
+            last_penetrated_voxel: None,
+            head_pop_unhelmeted: true,
+        });
+        app.world_mut()
+            .run_system_cached(step_small_arms_bullets)
+            .unwrap();
+        let face_helm_after = app.world().get::<RagdollNpc>(face_helm_npc).unwrap();
+        assert_eq!(
+            face_helm_after.destroyed_zones_mask & BodyZone::Head.bit(),
+            0,
+            "helmeted NPC hit in open front face must keep head/helmet intact"
+        );
     }
 }

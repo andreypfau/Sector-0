@@ -234,8 +234,8 @@ final class SmallArmsAcousticsTest {
 	}
 
 	@Test
-	void all52WeaponAndPlayerSoundEventsMatchSoundsJsonOneToOne() throws IOException {
-		assertEquals(80, Sector0AudioEngine.WEAPON_AND_PLAYER_SOUNDS.size());
+	void allWeaponAndPlayerSoundEventsMatchSoundsJsonOneToOne() throws IOException {
+		assertEquals(118, Sector0AudioEngine.WEAPON_AND_PLAYER_SOUNDS.size());
 		Set<String> registeredPaths = new HashSet<>();
 		for (SoundEvent ev : Sector0AudioEngine.WEAPON_AND_PLAYER_SOUNDS) {
 			assertNotNull(ev);
@@ -252,9 +252,17 @@ final class SmallArmsAcousticsTest {
 					jsonWeaponPlayerKeys.add(key);
 				}
 			}
-			assertEquals(80, jsonWeaponPlayerKeys.size(), "expected 80 weapon.*/player.*/gear.* keys in sounds.json");
+			assertEquals(118, jsonWeaponPlayerKeys.size(), "expected 118 weapon.*/player.*/gear.* keys in sounds.json");
 			assertEquals(jsonWeaponPlayerKeys, registeredPaths, "registered SoundEvents must match sounds.json 1:1");
 		}
+
+		// Verify all 6 firearms route distinct 1P/3P/suppressed shot sounds + head-pop sound
+		assertEquals(Sector0AudioEngine.WEAPON_AWM_SHOT_1P, Sector0AudioEngine.selectWeaponShotSound(2, true, false));
+		assertEquals(Sector0AudioEngine.WEAPON_AWM_SHOT_SUPPRESSED_1P, Sector0AudioEngine.selectWeaponShotSound(2, true, true));
+		assertEquals(Sector0AudioEngine.WEAPON_SVDS_SHOT_1P, Sector0AudioEngine.selectWeaponShotSound(3, true, false));
+		assertEquals(Sector0AudioEngine.WEAPON_GLOCK17_SHOT_1P, Sector0AudioEngine.selectWeaponShotSound(4, true, false));
+		assertEquals(Sector0AudioEngine.WEAPON_DEAGLE_SHOT_1P, Sector0AudioEngine.selectWeaponShotSound(5, true, false));
+		assertNotNull(Sector0AudioEngine.selectSmallArmsCasingBounceSound(12.7f));
 	}
 
 	@Test

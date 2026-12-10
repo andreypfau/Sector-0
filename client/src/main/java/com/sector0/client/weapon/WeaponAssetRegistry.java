@@ -56,43 +56,82 @@ public final class WeaponAssetRegistry {
 	public static final int AMMO_ID_556_M855A1 = 5;
 	public static final int AMMO_ID_556_M995 = 6;
 	public static final int AMMO_ID_556_M856 = 7;
+	public static final int AMMO_ID_338_FMJ = 8;
+	public static final int AMMO_ID_338_AP = 9;
+	public static final int AMMO_ID_762X54_LPS = 10;
+	public static final int AMMO_ID_762X54_SNB = 11;
+	public static final int AMMO_ID_9X19_PST = 12;
+	public static final int AMMO_ID_9X19_AP63 = 13;
+	public static final int AMMO_ID_50AE_JHP = 14;
+	public static final int AMMO_ID_50AE_FMJ = 15;
 
 	public static final String ID_AK12_2023 = "ak12_2023";
 	public static final String ID_M4A1_BLOCK2 = "m4a1_block2";
+	public static final String ID_AWM_338 = "awm_338";
+	public static final String ID_SVDS = "svds";
+	public static final String ID_GLOCK17 = "glock17";
+	public static final String ID_DEAGLE_50 = "deagle_50";
+
 	public static final String ID_AMMO_BOX_545 = "ammo_box_545";
 	public static final String ID_AMMO_BOX_556 = "ammo_box_556";
+	public static final String ID_AMMO_BOX_338 = "ammo_box_338";
+	public static final String ID_AMMO_BOX_762X54 = "ammo_box_762x54";
+	public static final String ID_AMMO_BOX_9X19 = "ammo_box_9x19";
+	public static final String ID_AMMO_BOX_50AE = "ammo_box_50ae";
+
 	public static final String ID_CARTRIDGE_545 = "cartridge_545";
 	public static final String ID_CARTRIDGE_556 = "cartridge_556";
+	public static final String ID_CARTRIDGE_338 = "cartridge_338";
+	public static final String ID_CARTRIDGE_762X54 = "cartridge_762x54";
+	public static final String ID_CARTRIDGE_9X19 = "cartridge_9x19";
+	public static final String ID_CARTRIDGE_50AE = "cartridge_50ae";
 
-	public static final List<String> CREATIVE_WEAPON_IDS = List.of(ID_AK12_2023, ID_M4A1_BLOCK2);
+	public static final List<String> CREATIVE_WEAPON_IDS = List.of(
+		ID_AK12_2023, ID_M4A1_BLOCK2, ID_AWM_338, ID_SVDS, ID_GLOCK17, ID_DEAGLE_50
+	);
 	public static final List<String> CREATIVE_MAGAZINE_IDS = List.of(
-		"mag_ak12_30", "mag_ak_6l31_60", "mag_pmag_30", "mag_surefire_60"
+		"mag_ak12_30", "mag_ak_6l31_60", "mag_pmag_30", "mag_surefire_60",
+		"mag_awm_5", "mag_svds_10", "mag_glock_17", "mag_deagle_7"
 	);
 	public static final List<Integer> CREATIVE_AMMO_IDS = List.of(
 		AMMO_ID_545_PP, AMMO_ID_545_BS, AMMO_ID_545_T, AMMO_ID_545_US,
-		AMMO_ID_556_M855A1, AMMO_ID_556_M995, AMMO_ID_556_M856
+		AMMO_ID_556_M855A1, AMMO_ID_556_M995, AMMO_ID_556_M856,
+		AMMO_ID_338_FMJ, AMMO_ID_338_AP, AMMO_ID_762X54_LPS, AMMO_ID_762X54_SNB,
+		AMMO_ID_9X19_PST, AMMO_ID_9X19_AP63, AMMO_ID_50AE_JHP, AMMO_ID_50AE_FMJ
 	);
 	public static final List<String> CREATIVE_ATTACHMENT_IDS = List.of(
 		"optic_1p87", "optic_eotech_exps3", "optic_1p78_kashtan", "optic_acog_ta31",
+		"optic_pm2_8x", "optic_pso1_4x",
 		"muzzle_ak12_brake", "muzzle_ak12_suppressor", "muzzle_m4_sf3p", "muzzle_socom556_rc2",
+		"muzzle_awm_brake", "muzzle_awm_suppressor", "muzzle_svds_flash", "muzzle_pistol_9mm_supp",
 		"grip_rk1_vert", "grip_afg2_angled",
 		"tac_perst4", "tac_peq15", "tac_klesh2ps"
 	);
 
 	private static final long CREATIVE_NONCE_BASE = 0x5330_4352_0000_0001L;
 
-	public static final Set<String> WEAPON_IDS = Set.of(ID_AK12_2023, ID_M4A1_BLOCK2);
-	public static final Set<String> AMMO_BOX_IDS = Set.of(ID_AMMO_BOX_545, ID_AMMO_BOX_556);
-	public static final Set<String> CARTRIDGE_IDS = Set.of(ID_CARTRIDGE_545, ID_CARTRIDGE_556);
+	public static final Set<String> WEAPON_IDS = Set.of(
+		ID_AK12_2023, ID_M4A1_BLOCK2, ID_AWM_338, ID_SVDS, ID_GLOCK17, ID_DEAGLE_50
+	);
+	public static final Set<String> AMMO_BOX_IDS = Set.of(
+		ID_AMMO_BOX_545, ID_AMMO_BOX_556, ID_AMMO_BOX_338, ID_AMMO_BOX_762X54, ID_AMMO_BOX_9X19, ID_AMMO_BOX_50AE
+	);
+	public static final Set<String> CARTRIDGE_IDS = Set.of(
+		ID_CARTRIDGE_545, ID_CARTRIDGE_556, ID_CARTRIDGE_338, ID_CARTRIDGE_762X54, ID_CARTRIDGE_9X19, ID_CARTRIDGE_50AE
+	);
 	public static final Set<String> MAGAZINE_IDS = Set.of(
-		"mag_ak12_30", "mag_ak_6l31_60", "mag_pmag_30", "mag_surefire_60"
+		"mag_ak12_30", "mag_ak_6l31_60", "mag_pmag_30", "mag_surefire_60",
+		"mag_awm_5", "mag_svds_10", "mag_glock_17", "mag_deagle_7"
 	);
 	public static final Set<String> ATTACHMENT_IDS = Set.of(
 		"optic_1p87", "optic_eotech_exps3", "optic_1p78_kashtan", "optic_acog_ta31",
+		"optic_pm2_8x", "optic_pso1_4x",
 		"muzzle_ak12_brake", "muzzle_ak12_suppressor", "muzzle_m4_sf3p", "muzzle_socom556_rc2",
+		"muzzle_awm_brake", "muzzle_awm_suppressor", "muzzle_svds_flash", "muzzle_pistol_9mm_supp",
 		"grip_rk1_vert", "grip_afg2_angled",
 		"tac_perst4", "tac_peq15", "tac_klesh2ps",
-		"mag_ak12_30", "mag_ak_6l31_60", "mag_pmag_30", "mag_surefire_60"
+		"mag_ak12_30", "mag_ak_6l31_60", "mag_pmag_30", "mag_surefire_60",
+		"mag_awm_5", "mag_svds_10", "mag_glock_17", "mag_deagle_7"
 	);
 
 	private static final Pattern SAFE_ID = Pattern.compile("[a-z0-9_.-]+");
@@ -156,6 +195,43 @@ public final class WeaponAssetRegistry {
 		return isWeaponId(id) || isAttachmentId(id) || isAmmoBoxId(id);
 	}
 
+	public static int weaponKindWire(String weaponId) {
+		if (weaponId == null) {
+			return 0;
+		}
+		return switch (weaponId) {
+			case ID_M4A1_BLOCK2 -> 1;
+			case ID_AWM_338 -> 2;
+			case ID_SVDS -> 3;
+			case ID_GLOCK17 -> 4;
+			case ID_DEAGLE_50 -> 5;
+			default -> 0;
+		};
+	}
+
+	public static boolean isPistolId(String weaponId) {
+		return ID_GLOCK17.equals(weaponId) || ID_DEAGLE_50.equals(weaponId);
+	}
+
+	public static boolean isBoltActionId(String weaponId) {
+		return ID_AWM_338.equals(weaponId);
+	}
+
+	public static boolean hasBoltHoldOpenId(String weaponId) {
+		return ID_M4A1_BLOCK2.equals(weaponId) || ID_GLOCK17.equals(weaponId) || ID_DEAGLE_50.equals(weaponId);
+	}
+
+	public static String cartridgeIdForAmmo(int ammoId) {
+		return switch (ammoId) {
+			case AMMO_ID_556_M855A1, AMMO_ID_556_M995, AMMO_ID_556_M856 -> ID_CARTRIDGE_556;
+			case AMMO_ID_338_FMJ, AMMO_ID_338_AP -> ID_CARTRIDGE_338;
+			case AMMO_ID_762X54_LPS, AMMO_ID_762X54_SNB -> ID_CARTRIDGE_762X54;
+			case AMMO_ID_9X19_PST, AMMO_ID_9X19_AP63 -> ID_CARTRIDGE_9X19;
+			case AMMO_ID_50AE_JHP, AMMO_ID_50AE_FMJ -> ID_CARTRIDGE_50AE;
+			default -> ID_CARTRIDGE_545;
+		};
+	}
+
 	public static String ammoTranslationKey(int ammoId) {
 		return switch (ammoId) {
 			case AMMO_ID_545_PP -> "ammo.sector0.545_pp";
@@ -165,6 +241,14 @@ public final class WeaponAssetRegistry {
 			case AMMO_ID_556_M855A1 -> "ammo.sector0.556_m855a1";
 			case AMMO_ID_556_M995 -> "ammo.sector0.556_m995";
 			case AMMO_ID_556_M856 -> "ammo.sector0.556_m856";
+			case AMMO_ID_338_FMJ -> "ammo.sector0.338_fmj";
+			case AMMO_ID_338_AP -> "ammo.sector0.338_ap";
+			case AMMO_ID_762X54_LPS -> "ammo.sector0.762x54_lps";
+			case AMMO_ID_762X54_SNB -> "ammo.sector0.762x54_snb";
+			case AMMO_ID_9X19_PST -> "ammo.sector0.9x19_pst";
+			case AMMO_ID_9X19_AP63 -> "ammo.sector0.9x19_ap63";
+			case AMMO_ID_50AE_JHP -> "ammo.sector0.50ae_jhp";
+			case AMMO_ID_50AE_FMJ -> "ammo.sector0.50ae_fmj";
 			default -> "item.sector0.ammo_box_545";
 		};
 	}
@@ -172,6 +256,10 @@ public final class WeaponAssetRegistry {
 	public static String ammoBoxIdForAmmo(int ammoId) {
 		return switch (ammoId) {
 			case AMMO_ID_556_M855A1, AMMO_ID_556_M995, AMMO_ID_556_M856 -> ID_AMMO_BOX_556;
+			case AMMO_ID_338_FMJ, AMMO_ID_338_AP -> ID_AMMO_BOX_338;
+			case AMMO_ID_762X54_LPS, AMMO_ID_762X54_SNB -> ID_AMMO_BOX_762X54;
+			case AMMO_ID_9X19_PST, AMMO_ID_9X19_AP63 -> ID_AMMO_BOX_9X19;
+			case AMMO_ID_50AE_JHP, AMMO_ID_50AE_FMJ -> ID_AMMO_BOX_50AE;
 			default -> ID_AMMO_BOX_545;
 		};
 	}
@@ -180,13 +268,22 @@ public final class WeaponAssetRegistry {
 		return switch (itemId) {
 			case ID_AK12_2023 -> Items.IRON_HOE;
 			case ID_M4A1_BLOCK2 -> Items.GOLDEN_HOE;
-			case "optic_1p87", "optic_eotech_exps3", "optic_1p78_kashtan", "optic_acog_ta31" -> Items.AMETHYST_SHARD;
-			case "muzzle_ak12_brake", "muzzle_ak12_suppressor", "tac_perst4" -> Items.IRON_NUGGET;
-			case "muzzle_m4_sf3p", "muzzle_socom556_rc2", "tac_peq15", "tac_klesh2ps" -> Items.GOLD_NUGGET;
+			case ID_AWM_338 -> Items.DIAMOND_HOE;
+			case ID_SVDS -> Items.NETHERITE_HOE;
+			case ID_GLOCK17 -> Items.STONE_HOE;
+			case ID_DEAGLE_50 -> Items.WOODEN_HOE;
+			case "optic_1p87", "optic_eotech_exps3", "optic_1p78_kashtan", "optic_acog_ta31",
+				"optic_pm2_8x", "optic_pso1_4x" -> Items.AMETHYST_SHARD;
+			case "muzzle_ak12_brake", "muzzle_ak12_suppressor",
+				"muzzle_awm_brake", "muzzle_awm_suppressor", "muzzle_svds_flash",
+				"tac_perst4" -> Items.IRON_NUGGET;
+			case "muzzle_m4_sf3p", "muzzle_socom556_rc2", "muzzle_pistol_9mm_supp",
+				"tac_peq15", "tac_klesh2ps" -> Items.GOLD_NUGGET;
 			case "grip_rk1_vert", "grip_afg2_angled",
-				"mag_ak12_30", "mag_ak_6l31_60", "mag_pmag_30", "mag_surefire_60" -> Items.FLINT;
-			case ID_AMMO_BOX_545 -> Items.BRICK;
-			case ID_AMMO_BOX_556 -> Items.NETHER_BRICK;
+				"mag_ak12_30", "mag_ak_6l31_60", "mag_pmag_30", "mag_surefire_60",
+				"mag_awm_5", "mag_svds_10", "mag_glock_17", "mag_deagle_7" -> Items.FLINT;
+			case ID_AMMO_BOX_545, ID_AMMO_BOX_762X54 -> Items.BRICK;
+			case ID_AMMO_BOX_556, ID_AMMO_BOX_338, ID_AMMO_BOX_9X19, ID_AMMO_BOX_50AE -> Items.NETHER_BRICK;
 			default -> Items.IRON_HOE;
 		};
 	}
@@ -195,24 +292,67 @@ public final class WeaponAssetRegistry {
 	 * Builds a loaded Creative firearm {@link ItemStack} matching {@code crates/sector0_server/src/weapon_items.rs}.
 	 */
 	public static ItemStack createWeaponItemStack(String weaponId) {
-		boolean isM4 = ID_M4A1_BLOCK2.equals(weaponId);
-		String canonicalId = isM4 ? ID_M4A1_BLOCK2 : ID_AK12_2023;
-		byte ammoId = (byte) (isM4 ? AMMO_ID_556_M855A1 : AMMO_ID_545_PP);
-		String defaultMag = isM4 ? "mag_pmag_30" : "mag_ak12_30";
-		String defaultMuzzle = isM4 ? "muzzle_m4_sf3p" : "muzzle_ak12_brake";
-		byte[] rounds = new byte[30];
+		String canonicalId = isWeaponId(weaponId) ? weaponId : ID_AK12_2023;
+		byte ammoId;
+		String defaultMag;
+		String defaultOptic = "";
+		String defaultMuzzle = "";
+		int magCap;
+		byte fireModeTag = 0; // Semi
+		switch (canonicalId) {
+			case ID_M4A1_BLOCK2 -> {
+				ammoId = (byte) AMMO_ID_556_M855A1;
+				defaultMag = "mag_pmag_30";
+				defaultMuzzle = "muzzle_m4_sf3p";
+				magCap = 30;
+				fireModeTag = 1;
+			}
+			case ID_AWM_338 -> {
+				ammoId = (byte) AMMO_ID_338_FMJ;
+				defaultMag = "mag_awm_5";
+				defaultOptic = "optic_pm2_8x";
+				defaultMuzzle = "muzzle_awm_brake";
+				magCap = 5;
+			}
+			case ID_SVDS -> {
+				ammoId = (byte) AMMO_ID_762X54_LPS;
+				defaultMag = "mag_svds_10";
+				defaultOptic = "optic_pso1_4x";
+				defaultMuzzle = "muzzle_svds_flash";
+				magCap = 10;
+			}
+			case ID_GLOCK17 -> {
+				ammoId = (byte) AMMO_ID_9X19_PST;
+				defaultMag = "mag_glock_17";
+				magCap = 17;
+			}
+			case ID_DEAGLE_50 -> {
+				ammoId = (byte) AMMO_ID_50AE_JHP;
+				defaultMag = "mag_deagle_7";
+				magCap = 7;
+			}
+			default -> {
+				ammoId = (byte) AMMO_ID_545_PP;
+				defaultMag = "mag_ak12_30";
+				defaultMuzzle = "muzzle_ak12_brake";
+				magCap = 30;
+				fireModeTag = 1;
+			}
+		}
+		byte[] rounds = new byte[magCap];
 		Arrays.fill(rounds, ammoId);
+		int ordinal = Math.max(0, CREATIVE_WEAPON_IDS.indexOf(canonicalId));
 
 		CompoundTag tag = new CompoundTag();
 		tag.putString(ITEM_TAG_KEY, canonicalId);
-		tag.putLong(NBT_NONCE_KEY, CREATIVE_NONCE_BASE + (isM4 ? 2L : 1L));
+		tag.putLong(NBT_NONCE_KEY, CREATIVE_NONCE_BASE + 1L + ordinal);
 		tag.putByte(NBT_CHAMBER_KEY, ammoId);
-		tag.putByte(NBT_FIRE_MODE_KEY, (byte) 1); // FireMode::Auto
-		tag.putByte(NBT_TAC_MODE_KEY, (byte) 0);  // TacticalMode::Off
+		tag.putByte(NBT_FIRE_MODE_KEY, fireModeTag);
+		tag.putByte(NBT_TAC_MODE_KEY, (byte) 0);
 		tag.putBoolean(NBT_BOLT_OPEN_KEY, false);
 		tag.putString(NBT_MAG_ID_KEY, defaultMag);
 		tag.putByteArray(NBT_MAG_ROUNDS_KEY, rounds);
-		tag.putString(NBT_ATT_OPTIC_KEY, "");
+		tag.putString(NBT_ATT_OPTIC_KEY, defaultOptic);
 		tag.putString(NBT_ATT_MUZZLE_KEY, defaultMuzzle);
 		tag.putString(NBT_ATT_UNDERBARREL_KEY, "");
 		tag.putString(NBT_ATT_TACTICAL_KEY, "");
@@ -231,10 +371,22 @@ public final class WeaponAssetRegistry {
 	 */
 	public static ItemStack createMagazineItemStack(String magId) {
 		String canonicalId = isMagazineId(magId) ? magId : "mag_ak12_30";
-		int capacity = ("mag_ak_6l31_60".equals(canonicalId) || "mag_surefire_60".equals(canonicalId)) ? 60 : 30;
-		byte ammoId = (byte) (("mag_pmag_30".equals(canonicalId) || "mag_surefire_60".equals(canonicalId))
-			? AMMO_ID_556_M855A1
-			: AMMO_ID_545_PP);
+		int capacity = switch (canonicalId) {
+			case "mag_ak_6l31_60", "mag_surefire_60" -> 60;
+			case "mag_awm_5" -> 5;
+			case "mag_svds_10" -> 10;
+			case "mag_glock_17" -> 17;
+			case "mag_deagle_7" -> 7;
+			default -> 30;
+		};
+		byte ammoId = (byte) switch (canonicalId) {
+			case "mag_pmag_30", "mag_surefire_60" -> AMMO_ID_556_M855A1;
+			case "mag_awm_5" -> AMMO_ID_338_FMJ;
+			case "mag_svds_10" -> AMMO_ID_762X54_LPS;
+			case "mag_glock_17" -> AMMO_ID_9X19_PST;
+			case "mag_deagle_7" -> AMMO_ID_50AE_JHP;
+			default -> AMMO_ID_545_PP;
+		};
 		byte[] rounds = new byte[capacity];
 		Arrays.fill(rounds, ammoId);
 		int ordinal = Math.max(0, CREATIVE_MAGAZINE_IDS.indexOf(canonicalId));
@@ -253,17 +405,20 @@ public final class WeaponAssetRegistry {
 	}
 
 	/**
-	 * Builds a full 30-round Creative ammo-pack {@link ItemStack} for any {@code ammoId} ({@code 1..7}).
+	 * Builds a full Creative ammo-pack {@link ItemStack} for any {@code ammoId} ({@code 1..15}).
 	 */
 	public static ItemStack createAmmoBoxItemStack(int ammoId) {
-		int safeAmmo = (ammoId >= AMMO_ID_545_PP && ammoId <= AMMO_ID_556_M856) ? ammoId : AMMO_ID_545_PP;
+		int safeAmmo = (ammoId >= AMMO_ID_545_PP && ammoId <= AMMO_ID_50AE_FMJ) ? ammoId : AMMO_ID_545_PP;
 		String boxId = ammoBoxIdForAmmo(safeAmmo);
+		int packCap = (ID_AMMO_BOX_338.equals(boxId) || ID_AMMO_BOX_762X54.equals(boxId) || ID_AMMO_BOX_50AE.equals(boxId))
+			? 20
+			: 30;
 
 		CompoundTag tag = new CompoundTag();
 		tag.putString(ITEM_TAG_KEY, boxId);
 		tag.putLong(NBT_NONCE_KEY, CREATIVE_NONCE_BASE + 30L + safeAmmo);
 		tag.putByte(NBT_AMMO_ID_KEY, (byte) safeAmmo);
-		tag.putByte(NBT_AMMO_COUNT_KEY, (byte) 30);
+		tag.putByte(NBT_AMMO_COUNT_KEY, (byte) packCap);
 
 		ItemStack stack = new ItemStack(proxyVanillaItem(boxId), 1);
 		stack.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
@@ -375,8 +530,7 @@ public final class WeaponAssetRegistry {
 		}
 		CustomData data = stack.get(DataComponents.CUSTOM_DATA);
 		if (data == null || data.isEmpty()) {
-			String itemId = resolveHeldItemId(stack).orElse("");
-			return ID_AMMO_BOX_556.equals(itemId) ? 5 : (ID_AMMO_BOX_545.equals(itemId) ? 1 : 0);
+			return defaultAmmoIdForBox(resolveHeldItemId(stack).orElse(""));
 		}
 		CompoundTag tag = data.copyTag();
 		int v = tag.getIntOr(NBT_AMMO_ID_KEY, 0);
@@ -384,10 +538,21 @@ public final class WeaponAssetRegistry {
 			v = Byte.toUnsignedInt(tag.getByteOr(NBT_AMMO_ID_KEY, (byte) 0));
 		}
 		if (v <= 0) {
-			String itemId = resolveHeldItemId(stack).orElse("");
-			return ID_AMMO_BOX_556.equals(itemId) ? 5 : (ID_AMMO_BOX_545.equals(itemId) ? 1 : 0);
+			return defaultAmmoIdForBox(resolveHeldItemId(stack).orElse(""));
 		}
 		return v;
+	}
+
+	private static int defaultAmmoIdForBox(String boxId) {
+		return switch (boxId) {
+			case ID_AMMO_BOX_545 -> AMMO_ID_545_PP;
+			case ID_AMMO_BOX_556 -> AMMO_ID_556_M855A1;
+			case ID_AMMO_BOX_338 -> AMMO_ID_338_FMJ;
+			case ID_AMMO_BOX_762X54 -> AMMO_ID_762X54_LPS;
+			case ID_AMMO_BOX_9X19 -> AMMO_ID_9X19_PST;
+			case ID_AMMO_BOX_50AE -> AMMO_ID_50AE_JHP;
+			default -> 0;
+		};
 	}
 
 	public static int readAmmoBoxCount(ItemStack stack) {
@@ -523,14 +688,24 @@ public final class WeaponAssetRegistry {
 		return switch (id) {
 			case ID_AK12_2023 -> "АК-12 (обр. 2023)";
 			case ID_M4A1_BLOCK2 -> "M4A1 Block II";
+			case ID_AWM_338 -> "AI AWM (.338 LM)";
+			case ID_SVDS -> "СВДС (7.62×54R)";
+			case ID_GLOCK17 -> "Glock 17 Gen5";
+			case ID_DEAGLE_50 -> "Desert Eagle (.50 AE)";
 			case "optic_1p87" -> "1П87 (Валдай)";
 			case "optic_eotech_exps3" -> "EOTech EXPS3-0";
 			case "optic_1p78_kashtan" -> "1П78-1 «Каштан» 2.8×";
 			case "optic_acog_ta31" -> "ACOG TA31F 4×";
+			case "optic_pm2_8x" -> "S&B PM II 8×";
+			case "optic_pso1_4x" -> "ПСО-1М2 4×";
 			case "muzzle_ak12_brake" -> "ДТК АК-12";
 			case "muzzle_ak12_suppressor" -> "Глушитель ТГП-А";
 			case "muzzle_m4_sf3p" -> "SureFire SF3P";
 			case "muzzle_socom556_rc2" -> "SOCOM556-RC2";
+			case "muzzle_awm_brake" -> "ДТК AWM .338";
+			case "muzzle_awm_suppressor" -> "Глушитель AWM .338";
+			case "muzzle_svds_flash" -> "Пламегаситель СВДС";
+			case "muzzle_pistol_9mm_supp" -> "Глушитель 9×19";
 			case "grip_rk1_vert" -> "Зенитка РК-1";
 			case "grip_afg2_angled" -> "Magpul AFG-2";
 			case "tac_perst4" -> "ЛЦУ «Перст-4»";
@@ -540,8 +715,16 @@ public final class WeaponAssetRegistry {
 			case "mag_ak_6l31_60" -> "Магазин 6Л31 (60)";
 			case "mag_pmag_30" -> "PMAG Gen M3 (30)";
 			case "mag_surefire_60" -> "SureFire MAG5 (60)";
+			case "mag_awm_5" -> "Магазин AWM (5)";
+			case "mag_svds_10" -> "Магазин СВДС (10)";
+			case "mag_glock_17" -> "Магазин Glock 17 (17)";
+			case "mag_deagle_7" -> "Магазин Desert Eagle (7)";
 			case ID_AMMO_BOX_545 -> "Пачка 5.45×39";
 			case ID_AMMO_BOX_556 -> "Пачка 5.56×45";
+			case ID_AMMO_BOX_338 -> "Пачка .338 LM";
+			case ID_AMMO_BOX_762X54 -> "Пачка 7.62×54R";
+			case ID_AMMO_BOX_9X19 -> "Пачка 9×19";
+			case ID_AMMO_BOX_50AE -> "Пачка .50 AE";
 			default -> id;
 		};
 	}
@@ -555,6 +738,14 @@ public final class WeaponAssetRegistry {
 			case 5 -> "5.56 M855A1";
 			case 6 -> "5.56 M995";
 			case 7 -> "5.56 M856";
+			case 8 -> ".338 FMJ";
+			case 9 -> ".338 AP";
+			case 10 -> "7.62×54R ЛПС";
+			case 11 -> "7.62×54R СНБ";
+			case 12 -> "9×19 Пст";
+			case 13 -> "9×19 AP 6.3";
+			case 14 -> ".50 AE JHP";
+			case 15 -> ".50 AE FMJ";
 			default -> "—";
 		};
 	}
@@ -624,6 +815,59 @@ public final class WeaponAssetRegistry {
 			"weapon_models/ammo/" + id + "/" + id + ".png"
 		);
 		return new WeaponModelAssets(id, geo, tex, null, catalog().unitsPerMeter(), anims, null);
+	}
+
+	public static int defaultAmmoIdForAmmoBox(String boxId) {
+		if (boxId == null) {
+			return AMMO_ID_545_PP;
+		}
+		return switch (boxId) {
+			case ID_AMMO_BOX_556 -> AMMO_ID_556_M855A1;
+			case ID_AMMO_BOX_338 -> AMMO_ID_338_FMJ;
+			case ID_AMMO_BOX_762X54 -> AMMO_ID_762X54_LPS;
+			case ID_AMMO_BOX_9X19 -> AMMO_ID_9X19_PST;
+			case ID_AMMO_BOX_50AE -> AMMO_ID_50AE_JHP;
+			default -> AMMO_ID_545_PP;
+		};
+	}
+
+	public static String ammoBoxIdForWeaponOrMag(String itemId) {
+		if (itemId == null) {
+			return ID_AMMO_BOX_545;
+		}
+		if (AMMO_BOX_IDS.contains(itemId)) {
+			return itemId;
+		}
+		if (itemId.contains("556") || itemId.contains("pmag") || itemId.contains("surefire") || ID_M4A1_BLOCK2.equals(itemId)) {
+			return ID_AMMO_BOX_556;
+		}
+		if (itemId.contains("338") || itemId.contains("awm")) {
+			return ID_AMMO_BOX_338;
+		}
+		if (itemId.contains("762x54") || itemId.contains("svds")) {
+			return ID_AMMO_BOX_762X54;
+		}
+		if (itemId.contains("9x19") || itemId.contains("glock")) {
+			return ID_AMMO_BOX_9X19;
+		}
+		if (itemId.contains("50ae") || itemId.contains("deagle")) {
+			return ID_AMMO_BOX_50AE;
+		}
+		return ID_AMMO_BOX_545;
+	}
+
+	public static String defaultMagIdForAmmoBox(String itemId) {
+		if (itemId != null && MAGAZINE_IDS.contains(itemId)) {
+			return itemId;
+		}
+		return switch (ammoBoxIdForWeaponOrMag(itemId)) {
+			case ID_AMMO_BOX_556 -> "mag_pmag_30";
+			case ID_AMMO_BOX_338 -> "mag_awm_5";
+			case ID_AMMO_BOX_762X54 -> "mag_svds_10";
+			case ID_AMMO_BOX_9X19 -> "mag_glock_17";
+			case ID_AMMO_BOX_50AE -> "mag_deagle_7";
+			default -> "mag_ak12_30";
+		};
 	}
 
 	private static String validateId(String raw) {

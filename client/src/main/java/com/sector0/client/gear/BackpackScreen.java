@@ -219,9 +219,7 @@ public final class BackpackScreen extends Screen {
 			return;
 		}
 		if (WeaponAssetRegistry.AMMO_BOX_IDS.contains(itemId)) {
-			int ammoId = WeaponAssetRegistry.ID_AMMO_BOX_556.equals(itemId)
-				? WeaponAssetRegistry.AMMO_ID_556_M855A1
-				: WeaponAssetRegistry.AMMO_ID_545_PP;
+			int ammoId = WeaponAssetRegistry.defaultAmmoIdForAmmoBox(itemId);
 			gfx.fakeItem(WeaponAssetRegistry.createAmmoBoxItemStack(ammoId), cx + pad, cy + pad);
 			return;
 		}

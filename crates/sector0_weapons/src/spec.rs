@@ -190,11 +190,28 @@ impl DefaultAttachments {
     }
 }
 
+/// Broad firearm handling category controlling stance, holster speed, and animation posture.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WeaponClass {
+    #[default]
+    Rifle = 0,
+    Sniper = 1,
+    Pistol = 2,
+}
+
 /// Base firearm specification loaded from `assets/weapons/weapons_catalog.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WeaponDef {
     pub id: String,
     pub display_name: String,
+    #[serde(default)]
+    pub weapon_class: WeaponClass,
+    #[serde(default)]
+    pub bolt_action: bool,
+    #[serde(default)]
+    pub head_pop_unhelmeted: bool,
     pub nation: String,
     pub caliber: String,
     pub proxy_item: String,

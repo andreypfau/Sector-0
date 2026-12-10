@@ -579,6 +579,7 @@ pub fn apply_anatomical_damage_with_params(
 
     if vital_depleted || massive_trauma {
         let instant_death = overkill_ratio >= OVERKILL_INSTANT_DEATH
+            || (hit.zone == BodyZone::Head && caliber_mm >= DISMEMBER_CALIBER_MM)
             || cause == DamageCause::TrackCrush
             || (cause == DamageCause::Blast
                 && overpressure_kpa >= DISMEMBER_OVERPRESSURE_KPA

@@ -957,20 +957,47 @@ public final class MuzzleBlastPool {
 			dir.normalize();
 		}
 		boolean isSupp = suppressed || muzzleKind == 3;
-		boolean isM4 = weaponKind == 1 || muzzleKind == 2;
 		MuzzleFlashStyle style;
 		float lenM;
 		float radM;
 		float sideM;
 		float lifeS;
 		if (isSupp) {
-			// -85% muzzle flash reduction for PBS / SureFire RC2 suppressors
+			// -85% muzzle flash reduction for suppressors
 			style = MuzzleFlashStyle.SUPPRESSED;
 			lenM = 0.14f;
 			radM = 0.08f;
 			sideM = 0.0f;
 			lifeS = 0.052f;
-		} else if (isM4) {
+		} else if (weaponKind == 2) {
+			// AWM .338 Lapua Magnum: massive wide twin-baffle side-jet muzzle blast!
+			style = MuzzleFlashStyle.AK12_BRAKE_SIDE_FINS;
+			lenM = 0.68f;
+			radM = 0.34f;
+			sideM = 0.46f;
+			lifeS = 0.135f;
+		} else if (weaponKind == 3) {
+			// SVDS 7.62x54R: crisp high-powered prong flash hider flare
+			style = MuzzleFlashStyle.M4_THREE_PRONG_STAR;
+			lenM = 0.56f;
+			radM = 0.27f;
+			sideM = 0.28f;
+			lifeS = 0.120f;
+		} else if (weaponKind == 4) {
+			// Glock 17 9x19: snappy compact pistol flash
+			style = MuzzleFlashStyle.M4_THREE_PRONG_STAR;
+			lenM = 0.24f;
+			radM = 0.14f;
+			sideM = 0.12f;
+			lifeS = 0.075f;
+		} else if (weaponKind == 5) {
+			// Desert Eagle .50 AE: huge dramatic magnum hand-cannon fireball!
+			style = MuzzleFlashStyle.AK12_BRAKE_SIDE_FINS;
+			lenM = 0.58f;
+			radM = 0.34f;
+			sideM = 0.32f;
+			lifeS = 0.130f;
+		} else if (weaponKind == 1 || muzzleKind == 2) {
 			style = MuzzleFlashStyle.M4_THREE_PRONG_STAR;
 			lenM = 0.42f;
 			radM = 0.22f;

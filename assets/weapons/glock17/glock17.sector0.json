@@ -1,0 +1,66 @@
+{
+  "id": "glock17",
+  "display_name": "Glock 17 Gen5 (9x19)",
+  "units_per_meter": 32.0,
+  "render_scale": 1.0,
+  "length_m": 0.24,
+  "base_barrel_len_m": 0.17,
+  "ads_iron_eye_offset_u": [
+    0.0,
+    3.22,
+    2.9
+  ],
+  "ads_iron_eye_relief_m": 0.44,
+  "anchors": {
+    "muzzle_point": [
+      0.0,
+      2.15,
+      -7.65
+    ],
+    "eject_port": [
+      -0.86,
+      2.38,
+      -1.75
+    ],
+    "hand_right_ik": [
+      0.0,
+      -1.45,
+      1.55
+    ],
+    "hand_left_ik": [
+      0.0,
+      -1.55,
+      -0.25
+    ],
+    "slot_optic": [
+      0.0,
+      3.04,
+      0.8
+    ],
+    "slot_muzzle": [
+      0.0,
+      2.15,
+      -7.65
+    ],
+    "slot_underbarrel": [
+      0.0,
+      0.55,
+      -5.0
+    ],
+    "slot_tactical_side": [
+      -0.88,
+      1.15,
+      -5.0
+    ],
+    "slot_mag": [
+      0.0,
+      0.1,
+      1.18
+    ],
+    "slot_mag_extra": [
+      0.0,
+      0.1,
+      1.18
+    ]
+  }
+}

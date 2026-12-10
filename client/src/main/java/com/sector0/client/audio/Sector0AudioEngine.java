@@ -227,6 +227,44 @@ public final class Sector0AudioEngine {
 	public static final SoundEvent WEAPON_M4A1_SHOT_SUPPRESSED_1P = soundEvent("weapon.m4a1_shot_suppressed_1p");
 	public static final SoundEvent WEAPON_M4A1_SHOT_SUPPRESSED = soundEvent("weapon.m4a1_shot_suppressed");
 	public static final SoundEvent WEAPON_M4A1_SHOT_MUFFLED = soundEvent("weapon.m4a1_shot_muffled");
+	public static final SoundEvent WEAPON_AWM_SHOT_1P = soundEvent("weapon.awm_shot_1p");
+	public static final SoundEvent WEAPON_AWM_SHOT_NEAR = soundEvent("weapon.awm_shot_near");
+	public static final SoundEvent WEAPON_AWM_SHOT_SUPPRESSED_1P = soundEvent("weapon.awm_shot_suppressed_1p");
+	public static final SoundEvent WEAPON_AWM_SHOT_SUPPRESSED = soundEvent("weapon.awm_shot_suppressed");
+	public static final SoundEvent WEAPON_AWM_BOLT = soundEvent("weapon.awm_bolt");
+	public static final SoundEvent WEAPON_AWM_BOLT_BACK = soundEvent("weapon.awm_bolt_back");
+	public static final SoundEvent WEAPON_AWM_BOLT_CLOSE = soundEvent("weapon.awm_bolt_close");
+	public static final SoundEvent WEAPON_AWM_DRAW = soundEvent("weapon.awm_draw");
+	public static final SoundEvent WEAPON_AWM_PUT_AWAY = soundEvent("weapon.awm_put_away");
+	public static final SoundEvent WEAPON_AWM_MAG_OUT = soundEvent("weapon.awm_mag_out");
+	public static final SoundEvent WEAPON_AWM_MAG_IN = soundEvent("weapon.awm_mag_in");
+	public static final SoundEvent WEAPON_AWM_MAG_SLAP = soundEvent("weapon.awm_mag_slap");
+	public static final SoundEvent WEAPON_SVDS_SHOT_1P = soundEvent("weapon.svds_shot_1p");
+	public static final SoundEvent WEAPON_SVDS_SHOT_NEAR = soundEvent("weapon.svds_shot_near");
+	public static final SoundEvent WEAPON_SVDS_SHOT_SUPPRESSED_1P = soundEvent("weapon.svds_shot_suppressed_1p");
+	public static final SoundEvent WEAPON_SVDS_SHOT_SUPPRESSED = soundEvent("weapon.svds_shot_suppressed");
+	public static final SoundEvent WEAPON_SVDS_CHARGE = soundEvent("weapon.svds_charge");
+	public static final SoundEvent WEAPON_SVDS_DRAW = soundEvent("weapon.svds_draw");
+	public static final SoundEvent WEAPON_SVDS_MAG_OUT = soundEvent("weapon.svds_mag_out");
+	public static final SoundEvent WEAPON_SVDS_MAG_IN = soundEvent("weapon.svds_mag_in");
+	public static final SoundEvent WEAPON_GLOCK17_SHOT_1P = soundEvent("weapon.glock17_shot_1p");
+	public static final SoundEvent WEAPON_GLOCK17_SHOT_NEAR = soundEvent("weapon.glock17_shot_near");
+	public static final SoundEvent WEAPON_GLOCK17_SHOT_SUPPRESSED_1P = soundEvent("weapon.glock17_shot_suppressed_1p");
+	public static final SoundEvent WEAPON_GLOCK17_SHOT_SUPPRESSED = soundEvent("weapon.glock17_shot_suppressed");
+	public static final SoundEvent WEAPON_GLOCK17_DRAW = soundEvent("weapon.glock17_draw");
+	public static final SoundEvent WEAPON_DEAGLE_SHOT_1P = soundEvent("weapon.deagle_shot_1p");
+	public static final SoundEvent WEAPON_DEAGLE_SHOT_NEAR = soundEvent("weapon.deagle_shot_near");
+	public static final SoundEvent WEAPON_DEAGLE_SHOT_SUPPRESSED_1P = soundEvent("weapon.deagle_shot_suppressed_1p");
+	public static final SoundEvent WEAPON_DEAGLE_SHOT_SUPPRESSED = soundEvent("weapon.deagle_shot_suppressed");
+	public static final SoundEvent WEAPON_DEAGLE_DRAW = soundEvent("weapon.deagle_draw");
+	public static final SoundEvent WEAPON_DEAGLE_PUT_AWAY = soundEvent("weapon.deagle_put_away");
+	public static final SoundEvent WEAPON_PISTOL_MAG_OUT = soundEvent("weapon.pistol_mag_out");
+	public static final SoundEvent WEAPON_PISTOL_MAG_IN = soundEvent("weapon.pistol_mag_in");
+	public static final SoundEvent WEAPON_PISTOL_MAG_SLAP = soundEvent("weapon.pistol_mag_slap");
+	public static final SoundEvent WEAPON_PISTOL_SLIDE_PULL = soundEvent("weapon.pistol_slide_pull");
+	public static final SoundEvent WEAPON_PISTOL_SLIDE_RELEASE = soundEvent("weapon.pistol_slide_release");
+	public static final SoundEvent WEAPON_PISTOL_PUT_AWAY = soundEvent("weapon.pistol_put_away");
+	public static final SoundEvent WEAPON_HEAD_POP = soundEvent("weapon.head_pop");
 	public static final SoundEvent WEAPON_AK12_DRAW = soundEvent("weapon.ak12_draw");
 	public static final SoundEvent WEAPON_M4A1_DRAW = soundEvent("weapon.m4a1_draw");
 	public static final SoundEvent WEAPON_PUT_AWAY = soundEvent("weapon.put_away");
@@ -344,6 +382,17 @@ public final class Sector0AudioEngine {
 		WEAPON_AK12_SHOT_SUPPRESSED_1P, WEAPON_AK12_SHOT_SUPPRESSED, WEAPON_AK12_SHOT_MUFFLED,
 		WEAPON_M4A1_SHOT_1P, WEAPON_M4A1_SHOT_NEAR, WEAPON_M4A1_SHOT_MID, WEAPON_M4A1_SHOT_FAR,
 		WEAPON_M4A1_SHOT_SUPPRESSED_1P, WEAPON_M4A1_SHOT_SUPPRESSED, WEAPON_M4A1_SHOT_MUFFLED,
+		WEAPON_AWM_SHOT_1P, WEAPON_AWM_SHOT_NEAR, WEAPON_AWM_SHOT_SUPPRESSED_1P, WEAPON_AWM_SHOT_SUPPRESSED,
+		WEAPON_AWM_BOLT, WEAPON_AWM_BOLT_BACK, WEAPON_AWM_BOLT_CLOSE, WEAPON_AWM_DRAW, WEAPON_AWM_PUT_AWAY,
+		WEAPON_AWM_MAG_OUT, WEAPON_AWM_MAG_IN, WEAPON_AWM_MAG_SLAP,
+		WEAPON_SVDS_SHOT_1P, WEAPON_SVDS_SHOT_NEAR, WEAPON_SVDS_SHOT_SUPPRESSED_1P, WEAPON_SVDS_SHOT_SUPPRESSED,
+		WEAPON_SVDS_CHARGE, WEAPON_SVDS_DRAW, WEAPON_SVDS_MAG_OUT, WEAPON_SVDS_MAG_IN,
+		WEAPON_GLOCK17_SHOT_1P, WEAPON_GLOCK17_SHOT_NEAR, WEAPON_GLOCK17_SHOT_SUPPRESSED_1P, WEAPON_GLOCK17_SHOT_SUPPRESSED,
+		WEAPON_GLOCK17_DRAW,
+		WEAPON_DEAGLE_SHOT_1P, WEAPON_DEAGLE_SHOT_NEAR, WEAPON_DEAGLE_SHOT_SUPPRESSED_1P, WEAPON_DEAGLE_SHOT_SUPPRESSED,
+		WEAPON_DEAGLE_DRAW, WEAPON_DEAGLE_PUT_AWAY,
+		WEAPON_PISTOL_MAG_OUT, WEAPON_PISTOL_MAG_IN, WEAPON_PISTOL_MAG_SLAP,
+		WEAPON_PISTOL_SLIDE_PULL, WEAPON_PISTOL_SLIDE_RELEASE, WEAPON_PISTOL_PUT_AWAY, WEAPON_HEAD_POP,
 		WEAPON_AK12_DRAW, WEAPON_M4A1_DRAW, WEAPON_PUT_AWAY,
 		WEAPON_SHOT_TAIL_INDOOR, WEAPON_SHOT_TAIL_OUTDOOR,
 		WEAPON_BULLET_CRACK_NEAR, WEAPON_BULLET_CRACK_MID, WEAPON_BULLET_WHIZ_SUBSONIC,
@@ -1062,10 +1111,48 @@ public final class Sector0AudioEngine {
 	}
 
 	public static SoundEvent selectSmallArmsCasingBounceSound(float caliberMm) {
-		if (!Float.isFinite(caliberMm) || caliberMm <= 0.0f || caliberMm > 8.0f) {
+		if (!Float.isFinite(caliberMm) || caliberMm <= 0.0f || caliberMm > 15.0f) {
 			return null;
 		}
 		return caliberMm <= 5.50f ? WEAPON_CASING_545_BOUNCE : WEAPON_CASING_556_BOUNCE;
+	}
+
+	public static SoundEvent selectWeaponShotSound(int weaponKind, boolean local1P, boolean suppressed) {
+		return switch (weaponKind) {
+			case 1 -> suppressed
+				? (local1P ? WEAPON_M4A1_SHOT_SUPPRESSED_1P : WEAPON_M4A1_SHOT_SUPPRESSED)
+				: (local1P ? WEAPON_M4A1_SHOT_1P : WEAPON_M4A1_SHOT_NEAR);
+			case 2 -> suppressed
+				? (local1P ? WEAPON_AWM_SHOT_SUPPRESSED_1P : WEAPON_AWM_SHOT_SUPPRESSED)
+				: (local1P ? WEAPON_AWM_SHOT_1P : WEAPON_AWM_SHOT_NEAR);
+			case 3 -> suppressed
+				? (local1P ? WEAPON_SVDS_SHOT_SUPPRESSED_1P : WEAPON_SVDS_SHOT_SUPPRESSED)
+				: (local1P ? WEAPON_SVDS_SHOT_1P : WEAPON_SVDS_SHOT_NEAR);
+			case 4 -> suppressed
+				? (local1P ? WEAPON_GLOCK17_SHOT_SUPPRESSED_1P : WEAPON_GLOCK17_SHOT_SUPPRESSED)
+				: (local1P ? WEAPON_GLOCK17_SHOT_1P : WEAPON_GLOCK17_SHOT_NEAR);
+			case 5 -> suppressed
+				? (local1P ? WEAPON_DEAGLE_SHOT_SUPPRESSED_1P : WEAPON_DEAGLE_SHOT_SUPPRESSED)
+				: (local1P ? WEAPON_DEAGLE_SHOT_1P : WEAPON_DEAGLE_SHOT_NEAR);
+			default -> suppressed
+				? (local1P ? WEAPON_AK12_SHOT_SUPPRESSED_1P : WEAPON_AK12_SHOT_SUPPRESSED)
+				: (local1P ? WEAPON_AK12_SHOT_1P : WEAPON_AK12_SHOT_NEAR);
+		};
+	}
+
+	public void playHeadPopSound(Minecraft mc, double x, double y, double z) {
+		if (mc == null || mc.getSoundManager() == null) {
+			return;
+		}
+		SoundManager sm = mc.getSoundManager();
+		double dist = distanceToListener(mc, x, y, z);
+		if (dist > 64.0) {
+			return;
+		}
+		float vol = Math.clamp((float) (1.20 - dist * 0.014), 0.18f, 1.25f);
+		float pitch = 0.92f + nextJitter01() * 0.16f;
+		playPositional(sm, WEAPON_HEAD_POP, vol, pitch, x, y, z);
+		playPositional(sm, WEAPON_IMPACT_FLESH, vol * 0.72f, 0.76f + nextJitter01() * 0.10f, x, y, z);
 	}
 
 	/**
@@ -1498,34 +1585,71 @@ public final class Sector0AudioEngine {
 			return;
 		}
 		for (com.sector0.client.weapon.WeaponClientState.WeaponFoleyCue cue : cues) {
+			int wk = cue.weaponKind();
 			SoundEvent ev = switch (cue.kind()) {
-				case com.sector0.client.weapon.WeaponClientState.FOLEY_MAG_OUT -> WEAPON_MAG_OUT;
-				case com.sector0.client.weapon.WeaponClientState.FOLEY_MAG_IN -> WEAPON_MAG_IN;
-				case com.sector0.client.weapon.WeaponClientState.FOLEY_AK_BOLT_RACK -> WEAPON_AK_BOLT_RACK;
-				case com.sector0.client.weapon.WeaponClientState.FOLEY_M4_BOLT_RELEASE -> WEAPON_M4_BOLT_RELEASE;
+				case com.sector0.client.weapon.WeaponClientState.FOLEY_MAG_OUT -> switch (wk) {
+					case 2 -> WEAPON_AWM_MAG_OUT;
+					case 3 -> WEAPON_SVDS_MAG_OUT;
+					case 4, 5 -> WEAPON_PISTOL_MAG_OUT;
+					default -> WEAPON_MAG_OUT;
+				};
+				case com.sector0.client.weapon.WeaponClientState.FOLEY_MAG_IN -> switch (wk) {
+					case 2 -> WEAPON_AWM_MAG_IN;
+					case 3 -> WEAPON_SVDS_MAG_IN;
+					case 4, 5 -> WEAPON_PISTOL_MAG_IN;
+					default -> WEAPON_MAG_IN;
+				};
+				case com.sector0.client.weapon.WeaponClientState.FOLEY_AK_BOLT_RACK ->
+					wk == 3 ? WEAPON_SVDS_CHARGE : WEAPON_AK_BOLT_RACK;
+				case com.sector0.client.weapon.WeaponClientState.FOLEY_M4_BOLT_RELEASE ->
+					(wk == 4 || wk == 5) ? WEAPON_PISTOL_SLIDE_RELEASE : WEAPON_M4_BOLT_RELEASE;
 				case com.sector0.client.weapon.WeaponClientState.FOLEY_BOLT_LOCK_M4 -> WEAPON_BOLT_LOCK_M4;
 				case com.sector0.client.weapon.WeaponClientState.FOLEY_SELECTOR_CLICK -> WEAPON_SELECTOR_CLICK;
-				case com.sector0.client.weapon.WeaponClientState.FOLEY_DRAW -> cue.isM4() ? WEAPON_M4A1_DRAW : WEAPON_AK12_DRAW;
-				case com.sector0.client.weapon.WeaponClientState.FOLEY_PUT_AWAY -> WEAPON_PUT_AWAY;
-				case com.sector0.client.weapon.WeaponClientState.FOLEY_MAG_SEAT -> WEAPON_MAG_LOAD_CLICK;
-				case com.sector0.client.weapon.WeaponClientState.FOLEY_BOLT_CLOSE -> WEAPON_BOLT_CLACK;
+				case com.sector0.client.weapon.WeaponClientState.FOLEY_DRAW -> switch (wk) {
+					case 1 -> WEAPON_M4A1_DRAW;
+					case 2 -> WEAPON_AWM_DRAW;
+					case 3 -> WEAPON_SVDS_DRAW;
+					case 4 -> WEAPON_GLOCK17_DRAW;
+					case 5 -> WEAPON_DEAGLE_DRAW;
+					default -> WEAPON_AK12_DRAW;
+				};
+				case com.sector0.client.weapon.WeaponClientState.FOLEY_PUT_AWAY -> switch (wk) {
+					case 2 -> WEAPON_AWM_PUT_AWAY;
+					case 4 -> WEAPON_PISTOL_PUT_AWAY;
+					case 5 -> WEAPON_DEAGLE_PUT_AWAY;
+					default -> WEAPON_PUT_AWAY;
+				};
+				case com.sector0.client.weapon.WeaponClientState.FOLEY_MAG_SEAT -> switch (wk) {
+					case 2 -> WEAPON_AWM_MAG_SLAP;
+					case 4, 5 -> WEAPON_PISTOL_MAG_SLAP;
+					default -> WEAPON_MAG_LOAD_CLICK;
+				};
+				case com.sector0.client.weapon.WeaponClientState.FOLEY_BOLT_BACK ->
+					wk == 2 ? WEAPON_AWM_BOLT_BACK : WEAPON_AK_BOLT_RACK;
+				case com.sector0.client.weapon.WeaponClientState.FOLEY_BOLT_CLOSE ->
+					wk == 2 ? WEAPON_AWM_BOLT_CLOSE : WEAPON_BOLT_CLACK;
+				case com.sector0.client.weapon.WeaponClientState.FOLEY_PISTOL_SLIDE_PULL -> WEAPON_PISTOL_SLIDE_PULL;
+				case com.sector0.client.weapon.WeaponClientState.FOLEY_PISTOL_SLIDE_RELEASE -> WEAPON_PISTOL_SLIDE_RELEASE;
 				default -> WEAPON_TACTICAL_SWITCH;
 			};
 			float vol = switch (cue.kind()) {
 				case com.sector0.client.weapon.WeaponClientState.FOLEY_AK_BOLT_RACK,
-					com.sector0.client.weapon.WeaponClientState.FOLEY_M4_BOLT_RELEASE -> 0.88f;
+					com.sector0.client.weapon.WeaponClientState.FOLEY_M4_BOLT_RELEASE,
+					com.sector0.client.weapon.WeaponClientState.FOLEY_BOLT_BACK,
+					com.sector0.client.weapon.WeaponClientState.FOLEY_BOLT_CLOSE,
+					com.sector0.client.weapon.WeaponClientState.FOLEY_PISTOL_SLIDE_PULL,
+					com.sector0.client.weapon.WeaponClientState.FOLEY_PISTOL_SLIDE_RELEASE -> 0.90f;
 				case com.sector0.client.weapon.WeaponClientState.FOLEY_MAG_OUT,
-					com.sector0.client.weapon.WeaponClientState.FOLEY_MAG_IN -> 0.84f;
+					com.sector0.client.weapon.WeaponClientState.FOLEY_MAG_IN -> 0.86f;
 				case com.sector0.client.weapon.WeaponClientState.FOLEY_DRAW,
-					com.sector0.client.weapon.WeaponClientState.FOLEY_PUT_AWAY -> 0.72f;
-				case com.sector0.client.weapon.WeaponClientState.FOLEY_MAG_SEAT -> 0.84f;
-				case com.sector0.client.weapon.WeaponClientState.FOLEY_BOLT_CLOSE -> 0.82f;
+					com.sector0.client.weapon.WeaponClientState.FOLEY_PUT_AWAY -> 0.74f;
+				case com.sector0.client.weapon.WeaponClientState.FOLEY_MAG_SEAT -> 0.88f;
 				default -> 0.68f;
 			};
 			float pitch = 0.96f + nextJitter01() * 0.08f;
 			playLocalNonPositional(soundManager, ev, vol, pitch);
-			if (cue.kind() == com.sector0.client.weapon.WeaponClientState.FOLEY_MAG_SEAT) {
-				// Crisp palm-slap underside thump layered onto mag lock-in click.
+			if (cue.kind() == com.sector0.client.weapon.WeaponClientState.FOLEY_MAG_SEAT && wk <= 1) {
+				// Crisp palm-slap underside thump layered onto mag lock-in click for AK/M4 (AWM/pistols have real mag_slap OGGs!).
 				playLocalNonPositional(soundManager, WEAPON_BARREL_BUMP, 0.70f, 1.24f + nextJitter01() * 0.08f);
 			}
 		}
@@ -2183,7 +2307,9 @@ public final class Sector0AudioEngine {
 	private void emitWeaponShotAudio(Minecraft mc, SoundManager soundManager, WeaponShotBroadcast shot, long nowMs) {
 		double[] muzzle = shot.muzzleWorld();
 		double dist = distanceToListener(mc, muzzle[0], muzzle[1], muzzle[2]);
-		boolean isM4 = shot.weaponKind() == 1 || (shot.ammoId() >= 5 && shot.ammoId() <= 7);
+		int wk = shot.weaponKind();
+		boolean isM4 = wk == 1 || (wk == 0 && shot.ammoId() >= 5 && shot.ammoId() <= 7);
+		boolean isBoltAction = wk == 2;
 		boolean subsonic = shot.ammoId() == 4; // 5.45 US
 		boolean suppressed = shot.suppressed() || shot.muzzleKind() == 3;
 		float enclosure01 = Math.clamp(shot.enclosureQ() / 255.0f, 0.0f, 1.0f);
@@ -2232,18 +2358,18 @@ public final class Sector0AudioEngine {
 		}
 
 		if (occ.muffled()) {
-			SoundEvent muffledEv = isM4 ? WEAPON_M4A1_SHOT_MUFFLED : WEAPON_AK12_SHOT_MUFFLED;
+			SoundEvent muffledEv = wk >= 2
+				? selectWeaponShotSound(wk, false, false)
+				: (isM4 ? WEAPON_M4A1_SHOT_MUFFLED : WEAPON_AK12_SHOT_MUFFLED);
 			float weight = Math.max(mix.nearWeight(), Math.max(mix.midWeight(), mix.farWeight()));
-			float v = Math.clamp(1.05f * weight * baseGain, 0.04f, 1.20f);
-			playPositional(soundManager, muffledEv, v, pitch * 0.94f, muzzle[0], muzzle[1], muzzle[2]);
+			float v = Math.clamp((wk >= 2 ? 0.68f : 1.05f) * weight * baseGain, 0.04f, 1.20f);
+			playPositional(soundManager, muffledEv, v, pitch * (wk >= 2 ? 0.80f : 0.94f), muzzle[0], muzzle[1], muzzle[2]);
 			return;
 		}
 
 		boolean localPointBlank = isLocalShooter && dist < 3.0;
 		if (suppressed) {
-			SoundEvent suppEv = localPointBlank
-				? (isM4 ? WEAPON_M4A1_SHOT_SUPPRESSED_1P : WEAPON_AK12_SHOT_SUPPRESSED_1P)
-				: (isM4 ? WEAPON_M4A1_SHOT_SUPPRESSED : WEAPON_AK12_SHOT_SUPPRESSED);
+			SoundEvent suppEv = selectWeaponShotSound(wk, localPointBlank, true);
 			float v = Math.clamp(0.92f * mix.nearWeight() * baseGain, 0.04f, 1.15f);
 			if (localPointBlank) {
 				playLocalNonPositional(soundManager, suppEv, v, pitch);
@@ -2261,34 +2387,41 @@ public final class Sector0AudioEngine {
 			return;
 		}
 		if (mix.nearWeight() > 0.02f) {
-			SoundEvent nearEv = localPointBlank
-				? (isM4 ? WEAPON_M4A1_SHOT_1P : WEAPON_AK12_SHOT_1P)
-				: (isM4 ? WEAPON_M4A1_SHOT_NEAR : WEAPON_AK12_SHOT_NEAR);
-			float v = Math.clamp((localPointBlank ? 1.24f : 1.12f) * mix.nearWeight() * baseGain, 0.04f, 1.35f);
+			SoundEvent nearEv = selectWeaponShotSound(wk, localPointBlank, false);
+			float magnumBoost = (wk == 2 || wk == 5) ? 1.10f : (wk == 3 ? 1.05f : 1.0f);
+			float v = Math.clamp((localPointBlank ? 1.24f : 1.12f) * magnumBoost * mix.nearWeight() * baseGain, 0.04f, 1.40f);
 			if (localPointBlank) {
 				float gainVar = 0.96f + nextJitter01() * 0.08f;
 				float crispPitch = 0.975f + nextJitter01() * 0.055f;
-				playLocalNonPositional(soundManager, nearEv, Math.clamp(v * gainVar, 0.04f, 1.35f), crispPitch);
-				// Crisp close-ear steel bolt-carrier snap layered right at the shooter's cheek
-				playLocalNonPositional(
-					soundManager,
-					WEAPON_BOLT_CLACK,
-					Math.clamp((0.34f + nextJitter01() * 0.10f) * baseGain, 0.04f, 0.50f),
-					0.97f + nextJitter01() * 0.08f
-				);
+				playLocalNonPositional(soundManager, nearEv, Math.clamp(v * gainVar, 0.04f, 1.40f), crispPitch);
+				// Crisp close-ear steel bolt/slide snap on semi/auto firearms (skip on manual bolt-action AWM!).
+				if (!isBoltAction) {
+					playLocalNonPositional(
+						soundManager,
+						WEAPON_BOLT_CLACK,
+						Math.clamp((0.32f + nextJitter01() * 0.10f) * baseGain, 0.04f, 0.48f),
+						(wk == 4 ? 1.18f : 0.97f) + nextJitter01() * 0.08f
+					);
+				}
 			} else {
 				playPositional(soundManager, nearEv, v, pitch, muzzle[0], muzzle[1], muzzle[2]);
 			}
 		}
 		if (mix.midWeight() > 0.02f) {
-			SoundEvent midEv = isM4 ? WEAPON_M4A1_SHOT_MID : WEAPON_AK12_SHOT_MID;
-			float v = Math.clamp(1.05f * mix.midWeight() * baseGain, 0.04f, 1.25f);
-			playPositional(soundManager, midEv, v, pitch, muzzle[0], muzzle[1], muzzle[2]);
+			SoundEvent midEv = wk >= 2
+				? selectWeaponShotSound(wk, false, false)
+				: (isM4 ? WEAPON_M4A1_SHOT_MID : WEAPON_AK12_SHOT_MID);
+			float gainScale = wk == 2 ? 1.12f : (wk == 5 ? 1.05f : (wk == 4 ? 0.78f : (wk == 3 ? 1.02f : 1.05f)));
+			float v = Math.clamp(gainScale * mix.midWeight() * baseGain, 0.04f, 1.25f);
+			playPositional(soundManager, midEv, v, pitch * (wk >= 2 ? 0.94f : 1.0f), muzzle[0], muzzle[1], muzzle[2]);
 		}
 		if (mix.farWeight() > 0.02f) {
-			SoundEvent farEv = isM4 ? WEAPON_M4A1_SHOT_FAR : WEAPON_AK12_SHOT_FAR;
-			float v = Math.clamp(0.95f * mix.farWeight() * baseGain, 0.04f, 1.15f);
-			playPositional(soundManager, farEv, v, pitch * 0.96f, muzzle[0], muzzle[1], muzzle[2]);
+			SoundEvent farEv = wk >= 2
+				? selectWeaponShotSound(wk, false, false)
+				: (isM4 ? WEAPON_M4A1_SHOT_FAR : WEAPON_AK12_SHOT_FAR);
+			float gainScale = wk == 2 ? 0.98f : (wk == 5 ? 0.88f : (wk == 4 ? 0.58f : (wk == 3 ? 0.90f : 0.95f)));
+			float v = Math.clamp(gainScale * mix.farWeight() * baseGain, 0.04f, 1.15f);
+			playPositional(soundManager, farEv, v, pitch * (wk >= 2 ? 0.86f : 0.96f), muzzle[0], muzzle[1], muzzle[2]);
 		}
 
 		// Indoor concrete reverb tail vs open-field tail; skip redundant static indoor tail when live EFX reverb is active indoors.

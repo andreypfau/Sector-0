@@ -932,7 +932,10 @@ public final class RagdollNpcManager {
 			if (posture == NpcPosture.DEAD_CRUSHED) {
 				onCrushEvent(npc, entry, groundY, vehicles, vfxPool);
 			} else if (posture == NpcPosture.DEAD_TORN_OPEN) {
-				onTornOpenEvent(npc, entry, groundY, vfxPool);
+				boolean wasAlreadyDead = !newlyCreated && (prevPosture == NpcPosture.DEAD_INTACT
+					|| prevPosture == NpcPosture.DEAD_CRUSHED
+					|| prevPosture == NpcPosture.DEAD_TORN_OPEN);
+				onTornOpenEvent(npc, entry, groundY, vfxPool, wasAlreadyDead);
 			} else if (posture == NpcPosture.DEAD_INTACT && npc.pbdInitialized && !postureChanged) {
 				float[] imp = entry.impulse();
 				float ix = finiteOrZero(imp[0]);
@@ -2324,7 +2327,8 @@ public final class RagdollNpcManager {
 		TrackedNpc npc,
 		RagdollNpcEntry entry,
 		double groundY,
-		MuzzleBlastPool vfxPool
+		MuzzleBlastPool vfxPool,
+		boolean wasAlreadyDead
 	) {
 		int mask = entry.destroyedZonesMask();
 		boolean obliterated = (mask & BIT_OBLITERATED) != 0;
@@ -2347,23 +2351,39 @@ public final class RagdollNpcManager {
 			// Small post-mortem bullet impulse on an already-settled torn corpse: do not reset tumble upright!
 			return;
 		}
-		npc.tornTumbleAgeS = 0.0f;
-		npc.tornLandingSmearSpawned = false;
+		boolean keepSettled = wasAlreadyDead && !obliterated && impLen <= 6.0f;
+		if (keepSettled) {
+			// Keep an already-settled dead corpse lying flat instead of popping upright on post-mortem bullet head-pop.
+			npc.tornTumbleAgeS = Math.max(npc.tornTumbleAgeS, 1.0f);
+		} else {
+			npc.tornTumbleAgeS = 0.0f;
+			npc.tornLandingSmearSpawned = false;
+		}
 		npc.restingBloodPoolSpawned = obliterated;
 
 		boolean hasCavity = !obliterated && (mask & MASK_TORSO_CAVITY) != 0;
 		boolean headOnly = !obliterated && !hasCavity && (mask & BIT_HEAD) != 0;
+		LimbPose headPose = npc.limbs[SoldierLimb.HEAD.index];
+		double headX = (wasAlreadyDead && headPose.posed) ? headPose.x : npc.smoothX;
+		double headY = (wasAlreadyDead && headPose.posed)
+			? headPose.y
+			: (wasAlreadyDead ? (groundY + 0.25) : (groundY + 1.62));
+		double headZ = (wasAlreadyDead && headPose.posed) ? headPose.z : npc.smoothZ;
+		if ((newMask & BIT_HEAD) != 0 && !obliterated) {
+			com.sector0.client.Sector0ClientMod.audioEngine()
+				.playHeadPopSound(net.minecraft.client.Minecraft.getInstance(), headX, headY, headZ);
+		}
 		boolean legsOnly = !obliterated && !hasCavity && !headOnly && (mask & (BIT_LEFT_LEG | BIT_RIGHT_LEG)) != 0;
 
-		double cx = npc.smoothX;
-		double defaultCy = headOnly ? (groundY + 1.62) : (legsOnly ? (groundY + 0.55) : (groundY + 1.05));
+		double cx = headOnly ? headX : npc.smoothX;
+		double defaultCy = headOnly ? headY : (legsOnly ? (groundY + 0.55) : (groundY + 1.05));
 		LimbPose torsoPose = npc.limbs[SoldierLimb.TORSO.index];
 		double cy = ((hasCavity || obliterated) && torsoPose.posed) ? Math.max(groundY + 0.85, torsoPose.y) : defaultCy;
-		double cz = npc.smoothZ;
+		double cz = headOnly ? headZ : npc.smoothZ;
 		double bloodY = groundY + BLOOD_GROUND_EPS;
 
 		npc.tornVelX = ix;
-		npc.tornVelY = Math.max(1.2f, iy);
+		npc.tornVelY = keepSettled ? 0.0f : Math.max(1.2f, iy);
 		npc.tornVelZ = iz;
 		npc.tornImpulseLen = impLen;
 

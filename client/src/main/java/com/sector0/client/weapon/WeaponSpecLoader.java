@@ -266,6 +266,9 @@ public final class WeaponSpecLoader {
 	public record WeaponDef(
 		String id,
 		String displayName,
+		String weaponClass,
+		boolean boltAction,
+		boolean headPopUnhelmeted,
 		String nation,
 		String caliber,
 		String proxyItem,
@@ -294,10 +297,19 @@ public final class WeaponSpecLoader {
 		public WeaponDef {
 			id = Objects.requireNonNull(id, "id");
 			displayName = Objects.requireNonNull(displayName, "displayName");
+			weaponClass = weaponClass == null || weaponClass.isBlank() ? "rifle" : weaponClass.toLowerCase(Locale.ROOT);
 			fireModes = List.copyOf(fireModes);
 			ejectVelLocalMps = ejectVelLocalMps.clone();
 			slotInterfaces = Collections.unmodifiableMap(new EnumMap<>(slotInterfaces));
 			defaultAttachments = Collections.unmodifiableMap(new EnumMap<>(defaultAttachments));
+		}
+
+		public boolean isPistol() {
+			return "pistol".equals(weaponClass);
+		}
+
+		public boolean isSniper() {
+			return "sniper".equals(weaponClass);
 		}
 
 		public long shotIntervalMs() {
@@ -357,6 +369,14 @@ public final class WeaponSpecLoader {
 				case 5 -> 0xFFD99044; // 5.56 M855A1 exposed penetrator bronze
 				case 6 -> 0xFF1A1D22; // 5.56 M995 black AP tip
 				case 7 -> 0xFFFF4828; // 5.56 M856 red/orange tracer
+				case 8 -> 0xFFD29B44; // .338 LM FMJ copper-bronze
+				case 9 -> 0xFF1D2026; // .338 LM AP black armor-piercing tip
+				case 10 -> 0xFFC5CCD4; // 7.62x54R LPS silver-tip steel core
+				case 11 -> 0xFF1D2026; // 7.62x54R SNB black AP tip
+				case 12 -> 0xFFB87842; // 9x19 Pst copper jacket
+				case 13 -> 0xFF222830; // 9x19 AP 6.3 black AP penetrator
+				case 14 -> 0xFFD8883C; // .50 AE JHP hollow-point copper
+				case 15 -> 0xFFC4A04A; // .50 AE FMJ brass-jacket
 				default -> 0xFFCFA84A;
 			};
 		}
@@ -434,11 +454,31 @@ public final class WeaponSpecLoader {
 		float lengthM,
 		float baseBarrelLenM,
 		float[] adsIronEyeOffsetU,
-		Map<String, float[]> anchors
+		Map<String, float[]> anchors,
+		float adsIronEyeReliefM
 	) {
+		public WeaponModelMeta(
+			String id,
+			String displayName,
+			float unitsPerMeter,
+			float renderScale,
+			float lengthM,
+			float baseBarrelLenM,
+			float[] adsIronEyeOffsetU,
+			Map<String, float[]> anchors
+		) {
+			this(
+				id, displayName, unitsPerMeter, renderScale, lengthM, baseBarrelLenM,
+				adsIronEyeOffsetU, anchors, DEFAULT_ADS_EYE_RELIEF_Z_M
+			);
+		}
+
 		public WeaponModelMeta {
 			id = Objects.requireNonNull(id, "id");
 			adsIronEyeOffsetU = adsIronEyeOffsetU == null ? new float[] {0.0f, 3.68f, 5.2f} : adsIronEyeOffsetU.clone();
+			adsIronEyeReliefM = Float.isFinite(adsIronEyeReliefM)
+				? Math.clamp(adsIronEyeReliefM, 0.12f, 0.65f)
+				: DEFAULT_ADS_EYE_RELIEF_Z_M;
 			Map<String, float[]> copy = new LinkedHashMap<>();
 			if (anchors != null) {
 				for (var e : anchors.entrySet()) {
@@ -737,6 +777,7 @@ public final class WeaponSpecLoader {
 		float len = optFloat(root, "length_m", 0.9f);
 		float barrel = optFloat(root, "base_barrel_len_m", 0.82f);
 		float[] adsOffset = optVec3(root, "ads_iron_eye_offset_u", new float[] {0.0f, 3.68f, 5.2f});
+		float ironRelief = Math.clamp(optFloat(root, "ads_iron_eye_relief_m", DEFAULT_ADS_EYE_RELIEF_Z_M), 0.12f, 0.65f);
 		Map<String, float[]> anchors = new LinkedHashMap<>();
 		if (root.has("anchors") && root.get("anchors").isJsonObject()) {
 			JsonObject ao = root.getAsJsonObject("anchors");
@@ -747,7 +788,7 @@ public final class WeaponSpecLoader {
 				}
 			}
 		}
-		return new WeaponModelMeta(id, displayName, upm, scale, len, barrel, adsOffset, anchors);
+		return new WeaponModelMeta(id, displayName, upm, scale, len, barrel, adsOffset, anchors, ironRelief);
 	}
 
 	private static WeaponDef parseWeaponDef(JsonObject o) {
@@ -781,6 +822,9 @@ public final class WeaponSpecLoader {
 		return new WeaponDef(
 			reqString(o, "id"),
 			optString(o, "display_name", reqString(o, "id")),
+			optString(o, "weapon_class", "rifle"),
+			optBool(o, "bolt_action", false),
+			optBool(o, "head_pop_unhelmeted", false),
 			optString(o, "nation", "ru"),
 			optString(o, "caliber", "5.45x39"),
 			optString(o, "proxy_item", "minecraft:iron_hoe"),

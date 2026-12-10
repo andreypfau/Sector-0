@@ -230,20 +230,21 @@ class WeaponProceduralPhysicsTest {
 	}
 
 	@Test
-	void catalogAndAll23WeaponModelsLoadFromClasspathAt32UnitsPerMeter() {
+	void catalogAndAllWeaponModelsLoadFromClasspathAt32UnitsPerMeter() {
 		WeaponAssetRegistry reg = new WeaponAssetRegistry();
 		WeaponCatalog catalog = reg.catalog();
 		assertEquals(32.0f, catalog.unitsPerMeter(), 1e-4f);
-		assertEquals(2, catalog.weapons().size());
-		assertEquals(7, catalog.ammoTypes().size());
-		assertEquals(17, catalog.attachments().size());
-		assertEquals(2, catalog.ammoBoxes().size());
+		assertEquals(6, catalog.weapons().size());
+		assertEquals(15, catalog.ammoTypes().size());
+		assertEquals(27, catalog.attachments().size());
+		assertEquals(6, catalog.ammoBoxes().size());
 
 		for (String weaponId : WeaponAssetRegistry.WEAPON_IDS) {
 			var wa = reg.getWeapon(weaponId);
 			assertEquals(32.0f, wa.unitsPerMeter(), 1e-4f);
-			assertTrue(wa.geo().totalCubes() >= 35 && wa.geo().totalCubes() <= 90,
-				"rifle should have clean Minecraft voxel geometry [35, 90]: " + weaponId + " got " + wa.geo().totalCubes());
+			int minCubes = WeaponAssetRegistry.isPistolId(weaponId) ? 20 : 35;
+			assertTrue(wa.geo().totalCubes() >= minCubes && wa.geo().totalCubes() <= 90,
+				"weapon should have clean Minecraft voxel geometry [" + minCubes + ", 90]: " + weaponId + " got " + wa.geo().totalCubes());
 			assertTrue(wa.geo().findBone("slot_optic").isPresent());
 			assertTrue(wa.geo().findBone("slot_muzzle").isPresent());
 			assertTrue(wa.geo().findBone("slot_underbarrel").isPresent());
@@ -251,6 +252,9 @@ class WeaponProceduralPhysicsTest {
 			assertTrue(wa.geo().findBone("slot_mag").isPresent());
 			assertTrue(wa.animations().findClip("fire").isPresent());
 			assertTrue(wa.animations().findClip("inspect_customize").isPresent());
+			if (WeaponAssetRegistry.ID_AWM_338.equals(weaponId)) {
+				assertTrue(wa.animations().findClip("bolt_cycle").isPresent(), "AWM must include dedicated bolt_cycle clip");
+			}
 		}
 		for (String attId : WeaponAssetRegistry.ATTACHMENT_IDS) {
 			var aa = reg.getAttachment(attId);
@@ -266,6 +270,46 @@ class WeaponProceduralPhysicsTest {
 			var ca = reg.getAmmo(cartId);
 			assertEquals(32.0f, ca.unitsPerMeter(), 1e-4f);
 			assertTrue(ca.geo().findBone("bullet_tip").isPresent());
+		}
+	}
+
+	@Test
+	void awmBoltActionTriggersBoltCycleAndDelayedCasingWhilePistolsHoldSlideOpen() {
+		WeaponCatalog catalog = WeaponSpecLoader.loadDefaultCatalog();
+		WeaponDef awm = catalog.weapon(WeaponAssetRegistry.ID_AWM_338).orElseThrow();
+		assertTrue(awm.boltAction());
+		assertTrue(awm.headPopUnhelmeted());
+		assertTrue(awm.isSniper());
+
+		WeaponClientState ws = new WeaponClientState();
+		ws.onWeaponStateSync(new com.sector0.client.protocol.Sector0Messages.WeaponStateSync(
+			WeaponAssetRegistry.ID_AWM_338, WeaponAssetRegistry.AMMO_ID_338_FMJ,
+			"mag_awm_5", 4, 5, 0, 0, false, 0, 0, 0,
+			List.of("optic_pm2_8x", "muzzle_awm_brake", "", "", "mag_awm_5"), 0
+		), 1000L);
+		ws.onLocalShotFired(awm, 1.0f, 1.0f, 1.0f, 0.0f, 1000L);
+		assertEquals(0.0f, ws.boltKickU(), 1e-5f, "Bolt-action rifle must NOT auto-kick bolt on trigger pull");
+		// Step past 0.22 s recoil window -> BOLT_CYCLE action starts automatically!
+		for (int i = 0; i < 6; i++) {
+			ws.stepVisualTimers(0.05f, 1.0f, 1.0f, 0.0f, false, false);
+		}
+		assertEquals(WeaponClientState.WeaponActionAnim.BOLT_CYCLE, ws.actionAnim(),
+			"AWM must automatically enter BOLT_CYCLE after firing with rounds remaining");
+
+		// Verify Glock 17 & Desert Eagle lock slide open on last round
+		for (String pid : List.of(WeaponAssetRegistry.ID_GLOCK17, WeaponAssetRegistry.ID_DEAGLE_50)) {
+			WeaponDef pDef = catalog.weapon(pid).orElseThrow();
+			assertTrue(pDef.isPistol());
+			assertTrue(pDef.hasBoltHoldOpen());
+			WeaponClientState pws = new WeaponClientState();
+			String magId = pDef.defaultAttachment(WeaponSpecLoader.AttachSlotKind.MAG);
+			pws.onWeaponStateSync(new com.sector0.client.protocol.Sector0Messages.WeaponStateSync(
+				pid, WeaponAssetRegistry.AMMO_ID_9X19_PST,
+				magId, 0, 7, 0, 0, false, 0, 0, 0,
+				List.of("", "", "", "", magId), 0
+			), 2000L);
+			pws.onLocalShotFired(pDef, 1.0f, 1.0f, 1.0f, 0.0f, 2000L);
+			assertTrue(pws.isBoltLockedOpen(), pid + " must lock slide rearward on last round");
 		}
 	}
 

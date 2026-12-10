@@ -2473,101 +2473,556 @@
   },
   "player.voice.climb_grunt": {
     "sounds": [
-      { "name": "sector0:player/voice/climb_grunt_1", "stream": false, "attenuation_distance": 16 },
-      { "name": "sector0:player/voice/climb_grunt_2", "stream": false, "attenuation_distance": 16 },
-      { "name": "sector0:player/voice/climb_grunt_3", "stream": false, "attenuation_distance": 16 }
+      {
+        "name": "sector0:player/voice/climb_grunt_1",
+        "stream": false,
+        "attenuation_distance": 16
+      },
+      {
+        "name": "sector0:player/voice/climb_grunt_2",
+        "stream": false,
+        "attenuation_distance": 16
+      },
+      {
+        "name": "sector0:player/voice/climb_grunt_3",
+        "stream": false,
+        "attenuation_distance": 16
+      }
     ]
   },
   "player.melee.punch_air": {
     "sounds": [
-      { "name": "sector0:player/melee_punch_air_1", "stream": false, "attenuation_distance": 12 },
-      { "name": "sector0:player/melee_punch_air_2", "stream": false, "attenuation_distance": 12 },
-      { "name": "sector0:player/melee_punch_air_3", "stream": false, "attenuation_distance": 12 }
+      {
+        "name": "sector0:player/melee_punch_air_1",
+        "stream": false,
+        "attenuation_distance": 12
+      },
+      {
+        "name": "sector0:player/melee_punch_air_2",
+        "stream": false,
+        "attenuation_distance": 12
+      },
+      {
+        "name": "sector0:player/melee_punch_air_3",
+        "stream": false,
+        "attenuation_distance": 12
+      }
     ]
   },
   "player.melee.punch_hit": {
     "sounds": [
-      { "name": "sector0:player/melee_punch_hit_1", "volume": 1.2, "stream": false, "attenuation_distance": 16 },
-      { "name": "sector0:player/melee_punch_hit_2", "volume": 1.2, "stream": false, "attenuation_distance": 16 },
-      { "name": "sector0:player/melee_punch_hit_3", "volume": 1.2, "stream": false, "attenuation_distance": 16 }
+      {
+        "name": "sector0:player/melee_punch_hit_1",
+        "volume": 1.2,
+        "stream": false,
+        "attenuation_distance": 16
+      },
+      {
+        "name": "sector0:player/melee_punch_hit_2",
+        "volume": 1.2,
+        "stream": false,
+        "attenuation_distance": 16
+      },
+      {
+        "name": "sector0:player/melee_punch_hit_3",
+        "volume": 1.2,
+        "stream": false,
+        "attenuation_distance": 16
+      }
     ]
   },
   "gear.vest_velcro": {
     "subtitle": "subtitles.sector0.gear.vest_velcro",
     "sounds": [
-      { "name": "sector0:gear/vest_velcro_1", "stream": false, "attenuation_distance": 14 },
-      { "name": "sector0:gear/vest_velcro_2", "stream": false, "attenuation_distance": 14 },
-      { "name": "sector0:gear/vest_velcro_3", "stream": false, "attenuation_distance": 14 }
+      {
+        "name": "sector0:gear/vest_velcro_1",
+        "stream": false,
+        "attenuation_distance": 14
+      },
+      {
+        "name": "sector0:gear/vest_velcro_2",
+        "stream": false,
+        "attenuation_distance": 14
+      },
+      {
+        "name": "sector0:gear/vest_velcro_3",
+        "stream": false,
+        "attenuation_distance": 14
+      }
     ]
   },
   "gear.helmet_buckle": {
     "subtitle": "subtitles.sector0.gear.helmet_buckle",
     "sounds": [
-      { "name": "sector0:gear/helmet_buckle_1", "stream": false, "attenuation_distance": 12 },
-      { "name": "sector0:gear/helmet_buckle_2", "stream": false, "attenuation_distance": 12 },
-      { "name": "sector0:gear/helmet_buckle_3", "stream": false, "attenuation_distance": 12 }
+      {
+        "name": "sector0:gear/helmet_buckle_1",
+        "stream": false,
+        "attenuation_distance": 12
+      },
+      {
+        "name": "sector0:gear/helmet_buckle_2",
+        "stream": false,
+        "attenuation_distance": 12
+      },
+      {
+        "name": "sector0:gear/helmet_buckle_3",
+        "stream": false,
+        "attenuation_distance": 12
+      }
     ]
   },
   "gear.plate_slide_ceramic": {
     "subtitle": "subtitles.sector0.gear.plate_slide_ceramic",
     "sounds": [
-      { "name": "sector0:gear/plate_slide_ceramic_1", "stream": false, "attenuation_distance": 14 },
-      { "name": "sector0:gear/plate_slide_ceramic_2", "stream": false, "attenuation_distance": 14 },
-      { "name": "sector0:gear/plate_slide_ceramic_3", "stream": false, "attenuation_distance": 14 }
+      {
+        "name": "sector0:gear/plate_slide_ceramic_1",
+        "stream": false,
+        "attenuation_distance": 14
+      },
+      {
+        "name": "sector0:gear/plate_slide_ceramic_2",
+        "stream": false,
+        "attenuation_distance": 14
+      },
+      {
+        "name": "sector0:gear/plate_slide_ceramic_3",
+        "stream": false,
+        "attenuation_distance": 14
+      }
     ]
   },
   "gear.plate_slide_steel": {
     "subtitle": "subtitles.sector0.gear.plate_slide_steel",
     "sounds": [
-      { "name": "sector0:gear/plate_slide_steel_1", "stream": false, "attenuation_distance": 16 },
-      { "name": "sector0:gear/plate_slide_steel_2", "stream": false, "attenuation_distance": 16 },
-      { "name": "sector0:gear/plate_slide_steel_3", "stream": false, "attenuation_distance": 16 }
+      {
+        "name": "sector0:gear/plate_slide_steel_1",
+        "stream": false,
+        "attenuation_distance": 16
+      },
+      {
+        "name": "sector0:gear/plate_slide_steel_2",
+        "stream": false,
+        "attenuation_distance": 16
+      },
+      {
+        "name": "sector0:gear/plate_slide_steel_3",
+        "stream": false,
+        "attenuation_distance": 16
+      }
     ]
   },
   "gear.plate_slide_uhmwpe": {
     "subtitle": "subtitles.sector0.gear.plate_slide_uhmwpe",
     "sounds": [
-      { "name": "sector0:gear/plate_slide_uhmwpe_1", "stream": false, "attenuation_distance": 12 },
-      { "name": "sector0:gear/plate_slide_uhmwpe_2", "stream": false, "attenuation_distance": 12 },
-      { "name": "sector0:gear/plate_slide_uhmwpe_3", "stream": false, "attenuation_distance": 12 }
+      {
+        "name": "sector0:gear/plate_slide_uhmwpe_1",
+        "stream": false,
+        "attenuation_distance": 12
+      },
+      {
+        "name": "sector0:gear/plate_slide_uhmwpe_2",
+        "stream": false,
+        "attenuation_distance": 12
+      },
+      {
+        "name": "sector0:gear/plate_slide_uhmwpe_3",
+        "stream": false,
+        "attenuation_distance": 12
+      }
     ]
   },
   "gear.backpack_zip_open": {
     "subtitle": "subtitles.sector0.gear.backpack_zip_open",
     "sounds": [
-      { "name": "sector0:gear/backpack_zip_open_1", "stream": false, "attenuation_distance": 12 },
-      { "name": "sector0:gear/backpack_zip_open_2", "stream": false, "attenuation_distance": 12 },
-      { "name": "sector0:gear/backpack_zip_open_3", "stream": false, "attenuation_distance": 12 }
+      {
+        "name": "sector0:gear/backpack_zip_open_1",
+        "stream": false,
+        "attenuation_distance": 12
+      },
+      {
+        "name": "sector0:gear/backpack_zip_open_2",
+        "stream": false,
+        "attenuation_distance": 12
+      },
+      {
+        "name": "sector0:gear/backpack_zip_open_3",
+        "stream": false,
+        "attenuation_distance": 12
+      }
     ]
   },
   "gear.backpack_zip_close": {
     "subtitle": "subtitles.sector0.gear.backpack_zip_close",
     "sounds": [
-      { "name": "sector0:gear/backpack_zip_close_1", "stream": false, "attenuation_distance": 12 },
-      { "name": "sector0:gear/backpack_zip_close_2", "stream": false, "attenuation_distance": 12 },
-      { "name": "sector0:gear/backpack_zip_close_3", "stream": false, "attenuation_distance": 12 }
+      {
+        "name": "sector0:gear/backpack_zip_close_1",
+        "stream": false,
+        "attenuation_distance": 12
+      },
+      {
+        "name": "sector0:gear/backpack_zip_close_2",
+        "stream": false,
+        "attenuation_distance": 12
+      },
+      {
+        "name": "sector0:gear/backpack_zip_close_3",
+        "stream": false,
+        "attenuation_distance": 12
+      }
     ]
   },
   "gear.rattle_heavy": {
     "subtitle": "subtitles.sector0.gear.rattle_heavy",
     "sounds": [
-      { "name": "sector0:gear/rattle_heavy_1", "stream": false, "attenuation_distance": 14 },
-      { "name": "sector0:gear/rattle_heavy_2", "stream": false, "attenuation_distance": 14 },
-      { "name": "sector0:gear/rattle_heavy_3", "stream": false, "attenuation_distance": 14 }
+      {
+        "name": "sector0:gear/rattle_heavy_1",
+        "stream": false,
+        "attenuation_distance": 14
+      },
+      {
+        "name": "sector0:gear/rattle_heavy_2",
+        "stream": false,
+        "attenuation_distance": 14
+      },
+      {
+        "name": "sector0:gear/rattle_heavy_3",
+        "stream": false,
+        "attenuation_distance": 14
+      }
     ]
   },
   "gear.ricochet_helmet": {
     "subtitle": "subtitles.sector0.gear.ricochet_helmet",
     "sounds": [
-      { "name": "sector0:gear/ricochet_helmet_1", "stream": false, "attenuation_distance": 24 },
-      { "name": "sector0:gear/ricochet_helmet_2", "stream": false, "attenuation_distance": 24 },
-      { "name": "sector0:gear/ricochet_helmet_3", "stream": false, "attenuation_distance": 24 }
+      {
+        "name": "sector0:gear/ricochet_helmet_1",
+        "stream": false,
+        "attenuation_distance": 24
+      },
+      {
+        "name": "sector0:gear/ricochet_helmet_2",
+        "stream": false,
+        "attenuation_distance": 24
+      },
+      {
+        "name": "sector0:gear/ricochet_helmet_3",
+        "stream": false,
+        "attenuation_distance": 24
+      }
     ]
   },
   "gear.nvg_hum_loop": {
     "subtitle": "subtitles.sector0.gear.nvg_hum_loop",
     "sounds": [
-      { "name": "sector0:gear/nvg_hum_loop", "stream": false, "attenuation_distance": 8 }
+      {
+        "name": "sector0:gear/nvg_hum_loop",
+        "stream": false,
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "weapon.awm_shot_1p": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/awm_shot_1p",
+        "volume": 1.0
+      }
+    ]
+  },
+  "weapon.awm_shot_near": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/awm_shot_3p",
+        "volume": 1.0
+      }
+    ]
+  },
+  "weapon.awm_shot_suppressed_1p": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/awm_silence_1p",
+        "volume": 0.95
+      }
+    ]
+  },
+  "weapon.awm_shot_suppressed": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/awm_silence_3p",
+        "volume": 0.95
+      }
+    ]
+  },
+  "weapon.awm_bolt": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/awm_bolt",
+        "volume": 0.95
+      }
+    ]
+  },
+  "weapon.awm_bolt_back": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/awm_bolt_back",
+        "volume": 0.95
+      }
+    ]
+  },
+  "weapon.awm_bolt_close": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/awm_bolt_close",
+        "volume": 0.95
+      }
+    ]
+  },
+  "weapon.awm_draw": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/awm_draw",
+        "volume": 0.85
+      }
+    ]
+  },
+  "weapon.awm_put_away": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/awm_put_away",
+        "volume": 0.82
+      }
+    ]
+  },
+  "weapon.awm_mag_out": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/awm_mag_out",
+        "volume": 0.9
+      }
+    ]
+  },
+  "weapon.awm_mag_in": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/awm_mag_in",
+        "volume": 0.92
+      }
+    ]
+  },
+  "weapon.awm_mag_slap": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/awm_mag_slap",
+        "volume": 0.95
+      }
+    ]
+  },
+  "weapon.svds_shot_1p": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/svds_shot_1p",
+        "volume": 1.0
+      }
+    ]
+  },
+  "weapon.svds_shot_near": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/svds_shot_3p",
+        "volume": 1.0
+      }
+    ]
+  },
+  "weapon.svds_shot_suppressed_1p": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/svds_silence_1p",
+        "volume": 0.95
+      }
+    ]
+  },
+  "weapon.svds_shot_suppressed": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/svds_silence_3p",
+        "volume": 0.95
+      }
+    ]
+  },
+  "weapon.svds_charge": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/svds_charge",
+        "volume": 0.94
+      }
+    ]
+  },
+  "weapon.svds_draw": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/svds_draw",
+        "volume": 0.85
+      }
+    ]
+  },
+  "weapon.svds_mag_out": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/svds_mag_out",
+        "volume": 0.9
+      }
+    ]
+  },
+  "weapon.svds_mag_in": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/svds_mag_in",
+        "volume": 0.92
+      }
+    ]
+  },
+  "weapon.glock17_shot_1p": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/glock17_shot_1p",
+        "volume": 0.95
+      }
+    ]
+  },
+  "weapon.glock17_shot_near": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/glock17_shot_3p",
+        "volume": 0.95
+      }
+    ]
+  },
+  "weapon.glock17_shot_suppressed_1p": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/glock17_silence_1p",
+        "volume": 0.88
+      }
+    ]
+  },
+  "weapon.glock17_shot_suppressed": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/glock17_silence_3p",
+        "volume": 0.88
+      }
+    ]
+  },
+  "weapon.glock17_draw": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/glock17_draw",
+        "volume": 0.84
+      }
+    ]
+  },
+  "weapon.deagle_shot_1p": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/deagle_shot_1p",
+        "volume": 1.0
+      }
+    ]
+  },
+  "weapon.deagle_shot_near": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/deagle_shot_3p",
+        "volume": 1.0
+      }
+    ]
+  },
+  "weapon.deagle_shot_suppressed_1p": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/deagle_silence_1p",
+        "volume": 0.95
+      }
+    ]
+  },
+  "weapon.deagle_shot_suppressed": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/deagle_silence_3p",
+        "volume": 0.95
+      }
+    ]
+  },
+  "weapon.deagle_draw": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/deagle_draw",
+        "volume": 0.86
+      }
+    ]
+  },
+  "weapon.deagle_put_away": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/deagle_put_away",
+        "volume": 0.82
+      }
+    ]
+  },
+  "weapon.pistol_mag_out": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/pistol_mag_out",
+        "volume": 0.9
+      }
+    ]
+  },
+  "weapon.pistol_mag_in": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/pistol_mag_in",
+        "volume": 0.92
+      }
+    ]
+  },
+  "weapon.pistol_mag_slap": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/pistol_mag_slap",
+        "volume": 0.95
+      }
+    ]
+  },
+  "weapon.pistol_slide_pull": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/pistol_slide_pull",
+        "volume": 0.92
+      }
+    ]
+  },
+  "weapon.pistol_slide_release": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/pistol_slide_release",
+        "volume": 0.94
+      }
+    ]
+  },
+  "weapon.pistol_put_away": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/pistol_put_away",
+        "volume": 0.82
+      }
+    ]
+  },
+  "weapon.head_pop": {
+    "sounds": [
+      {
+        "name": "sector0:weapon/head_pop",
+        "volume": 1.0
+      }
     ]
   }
 }

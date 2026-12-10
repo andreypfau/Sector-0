@@ -13,12 +13,12 @@ fn load_catalog() -> WeaponCatalog {
 }
 
 #[test]
-fn catalog_loads_both_rifles_7_ammo_types_and_17_attachments() {
+fn catalog_loads_all_6_weapons_15_ammo_types_and_27_attachments() {
     let catalog = load_catalog();
-    assert_eq!(catalog.weapons.len(), 2);
-    assert_eq!(catalog.ammo.len(), 7);
-    assert_eq!(catalog.attachments.len(), 17);
-    assert_eq!(catalog.ammo_boxes.len(), 2);
+    assert_eq!(catalog.weapons.len(), 6);
+    assert_eq!(catalog.ammo.len(), 15);
+    assert_eq!(catalog.attachments.len(), 27);
+    assert_eq!(catalog.ammo_boxes.len(), 6);
     assert_eq!(catalog.material_ballistics.len(), 8);
 
     let ak12 = catalog.weapon("ak12_2023").expect("ak12_2023 present");
@@ -30,6 +30,26 @@ fn catalog_loads_both_rifles_7_ammo_types_and_17_attachments() {
     assert!((m4a1.rpm - 800.0).abs() < 1e-3);
     assert!(m4a1.has_bolt_hold_open);
     assert!((m4a1.base_barrel_len_m - 0.78).abs() < 1e-4);
+
+    let awm = catalog.weapon("awm_338").expect("awm_338 present");
+    assert!(awm.bolt_action);
+    assert!(awm.head_pop_unhelmeted);
+    assert_eq!(awm.weapon_class, sector0_weapons::WeaponClass::Sniper);
+
+    let svds = catalog.weapon("svds").expect("svds present");
+    assert!(!svds.bolt_action);
+    assert!(svds.head_pop_unhelmeted);
+    assert_eq!(svds.weapon_class, sector0_weapons::WeaponClass::Sniper);
+
+    let glock = catalog.weapon("glock17").expect("glock17 present");
+    assert!(glock.has_bolt_hold_open);
+    assert!(!glock.head_pop_unhelmeted);
+    assert_eq!(glock.weapon_class, sector0_weapons::WeaponClass::Pistol);
+
+    let deagle = catalog.weapon("deagle_50").expect("deagle_50 present");
+    assert!(deagle.has_bolt_hold_open);
+    assert!(!deagle.head_pop_unhelmeted);
+    assert_eq!(deagle.weapon_class, sector0_weapons::WeaponClass::Pistol);
 
     let us_545 = catalog.ammo(4).expect("545_us present");
     assert_eq!(us_545.id, "545_us");

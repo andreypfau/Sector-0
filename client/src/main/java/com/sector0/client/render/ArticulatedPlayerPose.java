@@ -237,8 +237,51 @@ public final class ArticulatedPlayerPose {
 		float kneeTuck01,
 		float proneTurnShuffle01,
 		float fireKick01,
-		float landingCompression01
+		float landingCompression01,
+		boolean holdingPistol
 	) {
+		public PoseInput(
+			float walkPos,
+			float walkSpeed01,
+			float headYawRelDeg,
+			float headPitchDeg,
+			float timeSec,
+			boolean holdingFirearm,
+			boolean holdingItemRight,
+			boolean holdingItemLeft,
+			boolean adsActive,
+			boolean sprinting,
+			boolean tacSprinting,
+			boolean crouching,
+			boolean prone,
+			boolean crawling,
+			boolean rolling,
+			boolean rollProne,
+			boolean airborne,
+			boolean downed,
+			int limpMode,
+			int actionKind,
+			float actionProgress01,
+			float rollDirX,
+			float rollDirZ,
+			float rollProgress01,
+			float proneTransition01,
+			float kneeTuck01,
+			float proneTurnShuffle01,
+			float fireKick01,
+			float landingCompression01
+		) {
+			this(
+				walkPos, walkSpeed01, headYawRelDeg, headPitchDeg, timeSec,
+				holdingFirearm, holdingItemRight, holdingItemLeft, adsActive,
+				sprinting, tacSprinting, crouching, prone, crawling,
+				rolling, rollProne, airborne, downed, limpMode,
+				actionKind, actionProgress01, rollDirX, rollDirZ, rollProgress01,
+				proneTransition01, kneeTuck01, proneTurnShuffle01, fireKick01,
+				landingCompression01, false
+			);
+		}
+
 		public PoseInput(
 			float walkPos,
 			float walkSpeed01,
@@ -896,26 +939,42 @@ public final class ArticulatedPlayerPose {
 		// Coordinate sign reminder: +rotY turns right (right shoulder back), -rotY turns left (inward for right arm), +rotY turns right (inward for left arm).
 		if (in.holdingFirearm()) {
 			float kick = Math.clamp(safe(in.fireKick01()), 0.0f, 1.0f);
+			boolean pistolStance = in.holdingPistol();
 			if (in.adsActive() && !in.sprinting() && !in.tacSprinting()) {
-				// Authentic ~28 deg bladed rifleman ADS stance: pulls right shoulder back for flush buttstock pocket
-				// and brings left shoulder forward so left hand reaches handguard cleanly without stretching/floating!
-				torRX += 5.0f;
-				torRY += 28.0f;
-				headRY += -26.0f;
-				headRZ += -10.5f;
-				rArmUX = -28.0f + headPitch * 0.72f - kick * 6.5f;
-				rArmUY = -38.0f;
-				rArmUZ = -2.0f;
-				rElbow = 92.0f + kick * 8.0f;
-				lArmUX = -72.0f + headPitch * 0.72f - kick * 5.0f;
-				lArmUY = 24.0f;
-				lArmUZ = 2.0f;
-				lElbow = 24.0f;
+				if (pistolStance) {
+					// Squared two-handed Isosceles handgun stance: level head (0 cant), symmetric forward reach!
+					torRX += 3.0f;
+					torRY += 6.0f;
+					headRY += -5.0f;
+					rArmUX = -82.0f + headPitch * 0.85f - kick * 9.5f;
+					rArmUY = -12.0f;
+					rArmUZ = -2.0f;
+					rElbow = 16.0f + kick * 8.0f;
+					lArmUX = -82.0f + headPitch * 0.85f - kick * 9.0f;
+					lArmUY = 14.0f;
+					lArmUZ = 2.0f;
+					lElbow = 16.0f + kick * 8.0f;
+				} else {
+					// Authentic ~28 deg bladed rifleman ADS stance: pulls right shoulder back for flush buttstock pocket
+					// and brings left shoulder forward so left hand reaches handguard cleanly without stretching/floating!
+					torRX += 5.0f;
+					torRY += 28.0f;
+					headRY += -26.0f;
+					headRZ += -10.5f;
+					rArmUX = -28.0f + headPitch * 0.72f - kick * 6.5f;
+					rArmUY = -38.0f;
+					rArmUZ = -2.0f;
+					rElbow = 92.0f + kick * 8.0f;
+					lArmUX = -72.0f + headPitch * 0.72f - kick * 5.0f;
+					lArmUY = 24.0f;
+					lArmUZ = 2.0f;
+					lElbow = 24.0f;
+				}
 			} else if (in.sprinting() || in.tacSprinting()) {
 				// Always low-ready athletic carry across chest — bladed torso keeps left hand firmly on handguard!
 				float sway = sinW * 5.0f;
-				torRY += 16.0f;
-				headRY += -14.0f;
+				torRY += pistolStance ? 8.0f : 16.0f;
+				headRY += pistolStance ? -7.0f : -14.0f;
 				rArmUX = -18.0f + sway;
 				rArmUY = -34.0f;
 				rArmUZ = 2.0f;
@@ -924,6 +983,18 @@ public final class ArticulatedPlayerPose {
 				lArmUY = 36.0f;
 				lArmUZ = -2.0f;
 				lElbow = 52.0f;
+			} else if (pistolStance) {
+				// Squared combat-ready two-handed handgun ready stance (no rifleman torso twist!)
+				torRY += 6.0f;
+				headRY += -5.0f;
+				rArmUX = -54.0f + headPitch * 0.65f - kick * 10.0f;
+				rArmUY = -14.0f;
+				rArmUZ = -2.0f;
+				rElbow = 42.0f + kick * 10.0f;
+				lArmUX = -54.0f + headPitch * 0.65f - kick * 9.0f;
+				lArmUY = 16.0f;
+				lArmUZ = 2.0f;
+				lElbow = 42.0f + kick * 10.0f;
 			} else {
 				// Bladed combat-ready hipfire stance (+22 deg torso): seats buttstock cleanly on front of right shoulder
 				// while advancing left shoulder forward so left hand ALWAYS grips the handguard solidly!

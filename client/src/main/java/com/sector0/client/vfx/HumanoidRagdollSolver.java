@@ -1055,7 +1055,8 @@ public final class HumanoidRagdollSolver {
 				case ZONE_DESTROYED -> {
 					this.posture = NpcPosture.DEAD_TORN_OPEN;
 					this.destroyedZonesMask = destroyedZone.map(z0 -> 1 << z0.wireTag()).orElse(RagdollNpcManager.BIT_THORAX);
-					spawnGibs(x, y + 0.9, z, impulse, 10, ownerEntityId);
+					boolean headDestroyed = (this.destroyedZonesMask & RagdollNpcManager.BIT_HEAD) != 0;
+					spawnGibs(x, y + (headDestroyed ? 1.62 : 0.9), z, impulse, headDestroyed ? 16 : 10, ownerEntityId);
 				}
 				case FULL_BLAST_SCATTER -> {
 					this.posture = NpcPosture.DEAD_TORN_OPEN;
@@ -1256,6 +1257,14 @@ public final class HumanoidRagdollSolver {
 	 * Applies a server {@code CorpsePostMortemUpdate (0x2C)} strictly to the matching corpse record
 	 * (completely isolated from live player posture). Unknown/expired {@code corpseId} is a safe no-op.
 	 */
+	private double[] lastPostMortemHeadPopPos;
+
+	public double[] consumeLastPostMortemHeadPopPos() {
+		double[] pos = lastPostMortemHeadPopPos;
+		lastPostMortemHeadPopPos = null;
+		return pos;
+	}
+
 	public boolean applyPostMortemUpdate(CorpsePostMortemUpdate upd) {
 		if (upd == null || upd.corpseId() <= 0) {
 			return false;
@@ -1301,14 +1310,25 @@ public final class HumanoidRagdollSolver {
 			if (imp != null && imp.length == 3) {
 				target.skeleton.applyImpulse(imp[0], imp[1], imp[2], upd.corpseId());
 			}
+			boolean headPopped = (newlyDestroyed & RagdollNpcManager.BIT_HEAD) != 0
+				&& upd.posture() != NpcPosture.DEAD_CRUSHED;
+			boolean headOnlyPop = headPopped && (newlyDestroyed & ~RagdollNpcManager.BIT_HEAD) == 0;
+			int anchor = headOnlyPop ? N_HEAD : N_PELVIS;
 			target.spawnGibs(
-				target.skeleton.x[N_PELVIS],
-				target.skeleton.y[N_PELVIS],
-				target.skeleton.z[N_PELVIS],
+				target.skeleton.x[anchor],
+				target.skeleton.y[anchor],
+				target.skeleton.z[anchor],
 				imp,
-				upd.posture() == NpcPosture.DEAD_CRUSHED ? 12 : 14,
+				upd.posture() == NpcPosture.DEAD_CRUSHED ? 12 : (headOnlyPop ? 16 : 14),
 				upd.corpseId() + upd.eventSeq()
 			);
+			if (headPopped && !initialBind) {
+				lastPostMortemHeadPopPos = new double[] {
+					target.skeleton.x[N_HEAD],
+					target.skeleton.y[N_HEAD],
+					target.skeleton.z[N_HEAD]
+				};
+			}
 		} else if (!initialBind && hasImpulse) {
 			// Post-mortem bullet impact with no new dismemberment still jolts/twitches the corpse physically.
 			target.skeleton.applyImpulse(imp[0], imp[1], imp[2], upd.corpseId() + upd.eventSeq());

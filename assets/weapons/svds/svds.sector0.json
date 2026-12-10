@@ -1,0 +1,66 @@
+{
+  "id": "svds",
+  "display_name": "SVDS 7.62x54R DMR",
+  "units_per_meter": 32.0,
+  "render_scale": 1.0,
+  "length_m": 1.135,
+  "base_barrel_len_m": 0.96,
+  "ads_iron_eye_offset_u": [
+    0.0,
+    4.14,
+    3.8
+  ],
+  "ads_iron_eye_relief_m": 0.25,
+  "anchors": {
+    "muzzle_point": [
+      0.0,
+      2.26,
+      -25.4
+    ],
+    "eject_port": [
+      -1.14,
+      2.55,
+      -2.0
+    ],
+    "hand_right_ik": [
+      0.0,
+      -1.32,
+      1.38
+    ],
+    "hand_left_ik": [
+      0.0,
+      0.88,
+      -11.4
+    ],
+    "slot_optic": [
+      0.0,
+      3.65,
+      -0.8
+    ],
+    "slot_muzzle": [
+      0.0,
+      2.26,
+      -25.4
+    ],
+    "slot_underbarrel": [
+      0.0,
+      0.92,
+      -11.8
+    ],
+    "slot_tactical_side": [
+      -1.14,
+      2.2,
+      -14.0
+    ],
+    "slot_mag": [
+      0.0,
+      0.4,
+      -3.75
+    ],
+    "slot_mag_extra": [
+      0.0,
+      0.4,
+      -3.75
+    ]
+  }
+}

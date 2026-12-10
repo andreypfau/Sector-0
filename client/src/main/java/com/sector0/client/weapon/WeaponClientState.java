@@ -62,17 +62,24 @@ public final class WeaponClientState {
 	public static final int FOLEY_PUT_AWAY = 8;
 	public static final int FOLEY_MAG_SEAT = 9;
 	public static final int FOLEY_BOLT_CLOSE = 10;
+	public static final int FOLEY_BOLT_BACK = 11;
+	public static final int FOLEY_PISTOL_SLIDE_PULL = 12;
+	public static final int FOLEY_PISTOL_SLIDE_RELEASE = 13;
 
 	public static final float RELOAD_DRY_MAG_PHASE_END = 0.62f;
 	public static final float RELOAD_TAC_MAG_PHASE_END = 0.88f;
 
-	public record WeaponFoleyCue(int kind, boolean isM4) {
+	public record WeaponFoleyCue(int kind, boolean isM4, int weaponKind) {
+		public WeaponFoleyCue(int kind, boolean isM4) {
+			this(kind, isM4, isM4 ? 1 : 0);
+		}
 	}
 
 	public static final float PUT_AWAY_DURATION_S = 0.38f;
 	public static final float DRAW_DURATION_S = 0.70f;
 	public static final float DRAW_FIRST_DURATION_S = 1.30f;
 	public static final float DRAW_FIRST_FIRE_LOCKOUT_S = 1.10f;
+	public static final float BOLT_CYCLE_DURATION_S = 1.28f;
 	public static final float MELEE_BASH_DURATION_S = 0.48f;
 	public static final float TAC_SPRINT_MAX_DURATION_S = 4.0f;
 
@@ -82,6 +89,7 @@ public final class WeaponClientState {
 		DRAW_FIRST,
 		PUT_AWAY,
 		FIRE,
+		BOLT_CYCLE,
 		RELOAD_TACTICAL,
 		RELOAD_DRY,
 		MAG_CHECK,
@@ -227,6 +235,9 @@ public final class WeaponClientState {
 	private boolean graphEvaluatedThisAction;
 	private float boltKickU;
 	private float triggerPull01;
+	private float pendingBoltCycleDelayS;
+	private boolean pendingBoltCasingEject;
+	private boolean pendingSpentBoltCasing;
 
 	private int shotSeq;
 	private long lastShotSentMs;
@@ -397,6 +408,9 @@ public final class WeaponClientState {
 		graphEvaluatedThisAction = false;
 		boltKickU = 0.0f;
 		triggerPull01 = 0.0f;
+		pendingBoltCycleDelayS = 0.0f;
+		pendingBoltCasingEject = false;
+		pendingSpentBoltCasing = false;
 		shotSeq = 0;
 		lastShotSentMs = 0L;
 		pendingLocalPredictedFlashes = 0;
@@ -474,8 +488,8 @@ public final class WeaponClientState {
 		TacticalMode nextTac = TacticalMode.fromWireTag(sync.tacticalMode());
 		boolean wasBoltLocked = this.boltLockedOpen;
 		this.boltLockedOpen = sync.boltLockedOpen();
-		if (!wasBoltLocked && this.boltLockedOpen && WeaponAssetRegistry.ID_M4A1_BLOCK2.equals(sync.weaponId())) {
-			enqueueFoleyCue(FOLEY_BOLT_LOCK_M4, true);
+		if (!wasBoltLocked && this.boltLockedOpen && WeaponAssetRegistry.hasBoltHoldOpenId(sync.weaponId())) {
+			enqueueFoleyCue(FOLEY_BOLT_LOCK_M4, isCurrentWeaponM4());
 		}
 		float syncedHeat = Math.clamp(sync.heatQ() / 255.0f, 0.0f, 1.0f);
 		float mergedHeat = Math.max(physics.heat01(), syncedHeat);
@@ -510,6 +524,7 @@ public final class WeaponClientState {
 			startActionAnim(WeaponActionAnim.TACTICAL_TOGGLE, 0.22f);
 		}
 		if (sync.reloadState() > 0 && (prev == null || prev.reloadState() == 0)) {
+			pendingBoltCycleDelayS = 0.0f;
 			float dur = sync.reloadRemainingMs() > 0 ? sync.reloadRemainingMs() / 1000.0f : 2.15f;
 			startActionAnim(
 				sync.reloadState() == 2 ? WeaponActionAnim.RELOAD_DRY : WeaponActionAnim.RELOAD_TACTICAL,
@@ -628,6 +643,9 @@ public final class WeaponClientState {
 			this.dryFireLatched = false;
 			this.reloadState = 0;
 			this.reloadRemainingMs = 0;
+			this.pendingBoltCycleDelayS = 0.0f;
+			this.pendingBoltCasingEject = false;
+			this.pendingSpentBoltCasing = false;
 			this.heat01 = 0.0f;
 			this.prevAdsForGraph = false;
 			this.prevWallRetractForGraph = false;
@@ -736,6 +754,9 @@ public final class WeaponClientState {
 			this.dryFireLatched = false;
 			this.reloadState = 0;
 			this.reloadRemainingMs = 0;
+			this.pendingBoltCycleDelayS = 0.0f;
+			this.pendingBoltCasingEject = false;
+			this.pendingSpentBoltCasing = false;
 			this.heat01 = 0.0f;
 			this.prevAdsForGraph = false;
 			this.prevWallRetractForGraph = false;
@@ -843,7 +864,8 @@ public final class WeaponClientState {
 
 		float horizMps = (float) Math.hypot(strafeMps, forwardMps);
 		cachedHorizSpeedMps = horizMps;
-		boolean sprintPose = sprintActive && !customizeMode && adsProgress01 < 0.15f && !isReloading();
+		boolean sprintPose = sprintActive && !customizeMode && adsProgress01 < 0.15f
+			&& !isReloading() && actionAnim != WeaponActionAnim.BOLT_CYCLE;
 		physics.stepMovementKinematics(dtS, sprintPose, isLocalCrawling(), strafeMps, forwardMps, velYMps, onGround);
 		physics.stepSmoothedObstruction(obstruction01, dtS);
 		if (heldWeaponId.isEmpty()
@@ -986,7 +1008,8 @@ public final class WeaponClientState {
 		} else {
 			tacSprintElapsedS = Math.max(0.0f, tacSprintElapsedS - dtS * 1.6f);
 		}
-		float targetTac = (tacSprintActive && sprintActive && !customizeMode && adsProgress01 < 0.15f && !isReloading()) ? 1.0f : 0.0f;
+		float targetTac = (tacSprintActive && sprintActive && !customizeMode && adsProgress01 < 0.15f
+			&& !isReloading() && actionAnim != WeaponActionAnim.BOLT_CYCLE) ? 1.0f : 0.0f;
 		float tacRate = dtS / (targetTac > tacSprintBlend01 ? 0.18f : 0.22f);
 		tacSprintBlend01 = targetTac > tacSprintBlend01
 			? Math.min(targetTac, tacSprintBlend01 + tacRate)
@@ -1020,6 +1043,18 @@ public final class WeaponClientState {
 			}
 		}
 
+		if (pendingBoltCycleDelayS > 0.0f) {
+			pendingBoltCycleDelayS = Math.max(0.0f, pendingBoltCycleDelayS - dtS);
+			if (pendingBoltCycleDelayS <= 0.0f
+				&& WeaponAssetRegistry.isBoltActionId(heldWeaponId)
+				&& !isReloading()
+				&& !customizeMode
+				&& pendingHotbarSlot < 0
+				&& (actionAnim == WeaponActionAnim.IDLE || actionAnim == WeaponActionAnim.FIRE)) {
+				startActionAnim(WeaponActionAnim.BOLT_CYCLE, BOLT_CYCLE_DURATION_S);
+			}
+		}
+
 		boltKickU = Math.max(0.0f, boltKickU - dtS * 36.0f);
 		triggerPull01 = Math.max(0.0f, triggerPull01 - dtS * 14.0f);
 
@@ -1046,7 +1081,8 @@ public final class WeaponClientState {
 	) {
 		this.lastShotSentMs = nowMs;
 		this.ejectPortFlapOpen = true;
-		this.boltKickU = 2.6f;
+		boolean isBoltAction = weapon != null && weapon.boltAction();
+		this.boltKickU = isBoltAction ? 0.0f : (WeaponAssetRegistry.isPistolId(heldWeaponId) ? 2.15f : 2.6f);
 		this.triggerPull01 = 1.0f;
 		// Randomized 4-variant fading pixel-art 1P muzzle flash anchored directly to the live weapon muzzle
 		int mix = shotSeq * 0x45D9F3B ^ (int) (nowMs & 0xFFFFL);
@@ -1064,19 +1100,29 @@ public final class WeaponClientState {
 				magCount--;
 			} else {
 				chamberAmmoId = 0;
-				if (WeaponAssetRegistry.ID_M4A1_BLOCK2.equals(heldWeaponId)) {
+				if (WeaponAssetRegistry.hasBoltHoldOpenId(heldWeaponId)) {
 					boltLockedOpen = true;
 				}
 			}
 		} else if (magCount > 0) {
 			magCount--;
 		}
-		if (!wasBoltLocked && this.boltLockedOpen && isCurrentWeaponM4()) {
-			enqueueFoleyCue(FOLEY_BOLT_LOCK_M4, true);
+		if (!wasBoltLocked && this.boltLockedOpen && WeaponAssetRegistry.hasBoltHoldOpenId(heldWeaponId)) {
+			enqueueFoleyCue(FOLEY_BOLT_LOCK_M4, isCurrentWeaponM4());
+		}
+		if (isBoltAction) {
+			this.pendingSpentBoltCasing = true;
+		}
+		if (isBoltAction && (magCount > 0 || chamberAmmoId > 0)) {
+			// Manual bolt-action sniper: recoil punch finishes first, then player visibly lifts, pulls & locks bolt!
+			this.pendingBoltCycleDelayS = 0.22f;
+		} else {
+			this.pendingBoltCycleDelayS = 0.0f;
 		}
 		if (actionAnim == WeaponActionAnim.IDLE || actionAnim == WeaponActionAnim.FIRE
+			|| actionAnim == WeaponActionAnim.BOLT_CYCLE
 			|| actionAnim == WeaponActionAnim.INSPECT || actionAnim == WeaponActionAnim.INSPECT_EMPTY) {
-			startActionAnim(WeaponActionAnim.FIRE, 0.09f);
+			startActionAnim(WeaponActionAnim.FIRE, isBoltAction ? 0.22f : 0.09f);
 		}
 		String fireClip = boltLockedOpen ? "fire_last_round" : (adsProgress01 > 0.5f ? "fire_ads" : "fire");
 		animGraph.triggerAdditive(fireClip, 1.0f);
@@ -1157,6 +1203,7 @@ public final class WeaponClientState {
 			case EQUIP -> "draw";
 			case DRAW_FIRST -> "draw_first";
 			case PUT_AWAY -> "put_away";
+			case BOLT_CYCLE -> "bolt_cycle";
 			case RELOAD_TACTICAL -> "reload_tactical";
 			case RELOAD_DRY -> "reload_empty";
 			case MAG_CHECK -> "mag_check";
@@ -1201,11 +1248,26 @@ public final class WeaponClientState {
 	}
 
 	private void emitReloadFoleyForCurrentPhase() {
-		if (actionAnim != WeaponActionAnim.RELOAD_TACTICAL && actionAnim != WeaponActionAnim.RELOAD_DRY) {
+		// Skip procedural fallback once 1P WeaponAnimationGraph is actively stepping keyframed sound_effects beats.
+		if (graphEvaluatedThisAction) {
 			return;
 		}
-		// Skip procedural reload fallback once 1P WeaponAnimationGraph is actively stepping keyframed sound_effects beats.
-		if (graphEvaluatedThisAction) {
+		if (actionAnim == WeaponActionAnim.BOLT_CYCLE) {
+			float dur = Math.max(0.05f, actionAnimDurationS);
+			float t = Math.clamp(actionAnimTimeS / dur, 0.0f, 1.0f);
+			if (!foleyBoltBackFired && t >= 0.30f) {
+				foleyBoltBackFired = true;
+				pendingBoltCasingEject = true;
+				pendingSpentBoltCasing = false;
+				enqueueFoleyCue(FOLEY_BOLT_BACK, false);
+			}
+			if (!foleyBoltForwardFired && t >= 0.64f) {
+				foleyBoltForwardFired = true;
+				enqueueFoleyCue(FOLEY_BOLT_CLOSE, false);
+			}
+			return;
+		}
+		if (actionAnim != WeaponActionAnim.RELOAD_TACTICAL && actionAnim != WeaponActionAnim.RELOAD_DRY) {
 			return;
 		}
 		boolean dry = actionAnim == WeaponActionAnim.RELOAD_DRY;
@@ -1226,16 +1288,34 @@ public final class WeaponClientState {
 			float uBolt = Math.clamp((t - magEnd) / (1.0f - magEnd), 0.0f, 1.0f);
 			if (uBolt >= 0.32f) {
 				foleyBoltRackFired = true;
-				enqueueFoleyCue(isM4 ? FOLEY_M4_BOLT_RELEASE : FOLEY_AK_BOLT_RACK, isM4);
+				if (WeaponAssetRegistry.isBoltActionId(heldWeaponId)) {
+					if (pendingSpentBoltCasing) {
+						pendingBoltCasingEject = true;
+						pendingSpentBoltCasing = false;
+					}
+					enqueueFoleyCue(FOLEY_BOLT_BACK, false);
+				} else if (WeaponAssetRegistry.isPistolId(heldWeaponId)) {
+					enqueueFoleyCue(FOLEY_PISTOL_SLIDE_RELEASE, false);
+				} else {
+					enqueueFoleyCue(isM4 ? FOLEY_M4_BOLT_RELEASE : FOLEY_AK_BOLT_RACK, isM4);
+				}
 			}
 		}
+	}
+
+	public synchronized boolean consumePendingBoltCasingEject() {
+		if (!pendingBoltCasingEject) {
+			return false;
+		}
+		pendingBoltCasingEject = false;
+		return true;
 	}
 
 	private void enqueueFoleyCue(int kind, boolean isM4) {
 		while (pendingFoleyCues.size() >= 16) {
 			pendingFoleyCues.pollFirst();
 		}
-		pendingFoleyCues.addLast(new WeaponFoleyCue(kind, isM4));
+		pendingFoleyCues.addLast(new WeaponFoleyCue(kind, isM4, WeaponAssetRegistry.weaponKindWire(heldWeaponId)));
 	}
 
 	private boolean isCurrentWeaponM4() {
@@ -1244,7 +1324,7 @@ public final class WeaponClientState {
 
 	private boolean isCurrentMuzzleSuppressed() {
 		String muz = activeAttachments[AttachSlotKind.MUZZLE.index()];
-		return "muzzle_ak12_suppressor".equals(muz) || "muzzle_socom556_rc2".equals(muz);
+		return muz != null && (muz.contains("suppressor") || muz.contains("supp") || muz.contains("rc2"));
 	}
 
 	public synchronized boolean triggerMagCheck(long nowMs) {
@@ -1989,6 +2069,7 @@ public final class WeaponClientState {
 		pendingHotbarSlot = targetSlot;
 		if (!alreadyHolstering) {
 			hotbarPutAwayRemainingS = PUT_AWAY_DURATION_S;
+			pendingBoltCycleDelayS = 0.0f;
 			adsActive = false;
 			holdBreathActive = false;
 			customizeMode = false;
@@ -2055,7 +2136,7 @@ public final class WeaponClientState {
 
 	public synchronized boolean isDrawOrPutAwayLocked() {
 		return drawLockoutS > 0.0f || pendingHotbarSlot >= 0 || actionAnim == WeaponActionAnim.PUT_AWAY
-			|| actionAnim == WeaponActionAnim.MELEE_BASH;
+			|| actionAnim == WeaponActionAnim.MELEE_BASH || actionAnim == WeaponActionAnim.BOLT_CYCLE;
 	}
 
 	public synchronized boolean isTacSprinting() {
@@ -2096,6 +2177,7 @@ public final class WeaponClientState {
 			return false;
 		}
 		meleeCooldownS = MELEE_BASH_DURATION_S;
+		pendingBoltCycleDelayS = 0.0f;
 		adsActive = false;
 		holdBreathActive = false;
 		reloadState = 0;
@@ -2107,6 +2189,7 @@ public final class WeaponClientState {
 	public synchronized void triggerRollTuck() {
 		reloadState = 0;
 		reloadRemainingMs = 0;
+		pendingBoltCycleDelayS = 0.0f;
 		if (isHoldingFirearm()) {
 			startActionAnim(WeaponActionAnim.ROLL_TUCK, WeaponProceduralPhysics.ROLL_DURATION_S);
 		}
@@ -2224,10 +2307,20 @@ public final class WeaponClientState {
 			case "bolt_back", "draw_rack" -> {
 				if (!foleyBoltBackFired) {
 					foleyBoltBackFired = true;
-					enqueueFoleyCue(isM4 ? FOLEY_M4_BOLT_RELEASE : FOLEY_AK_BOLT_RACK, isM4);
+					if (WeaponAssetRegistry.isBoltActionId(heldWeaponId)
+						&& (actionAnim == WeaponActionAnim.BOLT_CYCLE
+							|| (actionAnim == WeaponActionAnim.RELOAD_DRY && pendingSpentBoltCasing))) {
+						pendingBoltCasingEject = true;
+						pendingSpentBoltCasing = false;
+					}
+					if (WeaponAssetRegistry.isBoltActionId(heldWeaponId)) {
+						enqueueFoleyCue(FOLEY_BOLT_BACK, false);
+					} else {
+						enqueueFoleyCue(isM4 ? FOLEY_M4_BOLT_RELEASE : FOLEY_AK_BOLT_RACK, isM4);
+					}
 				}
 			}
-			case "bolt_forward" -> {
+			case "bolt_forward", "bolt_close" -> {
 				if (!foleyBoltForwardFired) {
 					foleyBoltForwardFired = true;
 					enqueueFoleyCue(FOLEY_BOLT_CLOSE, isM4);
@@ -2237,6 +2330,18 @@ public final class WeaponClientState {
 				if (!foleyBoltRackFired) {
 					foleyBoltRackFired = true;
 					enqueueFoleyCue(FOLEY_M4_BOLT_RELEASE, isM4);
+				}
+			}
+			case "pistol_slide_pull" -> {
+				if (!foleyBoltBackFired) {
+					foleyBoltBackFired = true;
+					enqueueFoleyCue(FOLEY_PISTOL_SLIDE_PULL, false);
+				}
+			}
+			case "pistol_slide_release" -> {
+				if (!foleyBoltRackFired) {
+					foleyBoltRackFired = true;
+					enqueueFoleyCue(FOLEY_PISTOL_SLIDE_RELEASE, false);
 				}
 			}
 			case "selector_click" -> {
@@ -2251,7 +2356,7 @@ public final class WeaponClientState {
 					enqueueFoleyCue(FOLEY_TACTICAL_SWITCH, isM4);
 				}
 			}
-			case "draw_rustle" ->
+			case "draw", "draw_rustle" ->
 				enqueueFoleyCue(FOLEY_DRAW, isM4);
 			case "put_away" ->
 				enqueueFoleyCue(FOLEY_PUT_AWAY, isM4);

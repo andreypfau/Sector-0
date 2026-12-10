@@ -3091,13 +3091,8 @@ public final class EquipmentWorldRenderer {
 		// 3) Active 3P magazine packing: always show magazine in left articulated wrist & ammo box (lid animated!) in right wrist!
 		if (bodyActionKind == Sector0Messages.BODY_ACTION_MAG_PACK) {
 			String primary = rawRightId != null ? rawRightId : rawLeftId;
-			boolean is556 = primary != null && (primary.contains("556") || primary.contains("pmag") || primary.contains("surefire"));
-			String magId = (primary != null && WeaponAssetRegistry.isMagazineId(primary))
-				? primary
-				: (is556 ? "mag_pmag_30" : "mag_ak12_30");
-			String boxId = (primary != null && WeaponAssetRegistry.isAmmoBoxId(primary))
-				? primary
-				: (is556 ? WeaponAssetRegistry.ID_AMMO_BOX_556 : WeaponAssetRegistry.ID_AMMO_BOX_545);
+			String magId = WeaponAssetRegistry.defaultMagIdForAmmoBox(primary);
+			String boxId = WeaponAssetRegistry.ammoBoxIdForWeaponOrMag(primary);
 			float packP = worldState != null
 				? worldState.bodyAnimState(state.id).map(b -> b.actionProgressQ() / 255.0f).orElse(0.5f)
 				: 0.5f;
