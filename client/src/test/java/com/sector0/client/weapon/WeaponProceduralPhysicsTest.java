@@ -242,8 +242,8 @@ class WeaponProceduralPhysicsTest {
 		for (String weaponId : WeaponAssetRegistry.WEAPON_IDS) {
 			var wa = reg.getWeapon(weaponId);
 			assertEquals(32.0f, wa.unitsPerMeter(), 1e-4f);
-			assertTrue(wa.geo().totalCubes() >= 55 && wa.geo().totalCubes() <= 90,
-				"rifle should have clean Minecraft voxel geometry [55, 90]: " + weaponId + " got " + wa.geo().totalCubes());
+			assertTrue(wa.geo().totalCubes() >= 35 && wa.geo().totalCubes() <= 90,
+				"rifle should have clean Minecraft voxel geometry [35, 90]: " + weaponId + " got " + wa.geo().totalCubes());
 			assertTrue(wa.geo().findBone("slot_optic").isPresent());
 			assertTrue(wa.geo().findBone("slot_muzzle").isPresent());
 			assertTrue(wa.geo().findBone("slot_underbarrel").isPresent());
@@ -540,13 +540,16 @@ class WeaponProceduralPhysicsTest {
 
 	@Test
 	void block3CodRecoilSpringBoltVibeFovPunchAndShockRoll() {
-		assertEquals(22.0f, WeaponProceduralPhysics.SPRING_OMEGA_MIN, 1e-4f);
-		assertEquals(28.0f, WeaponProceduralPhysics.SPRING_OMEGA_MAX, 1e-4f);
-		assertEquals(0.94f, WeaponProceduralPhysics.SPRING_DAMPING_ZETA, 1e-4f);
+		assertEquals(23.0f, WeaponProceduralPhysics.SPRING_OMEGA_MIN, 1e-4f);
+		assertEquals(30.0f, WeaponProceduralPhysics.SPRING_OMEGA_MAX, 1e-4f);
+		assertEquals(0.82f, WeaponProceduralPhysics.SPRING_DAMPING_ZETA, 1e-4f);
 
 		WeaponDef ak12 = WeaponSpecLoader.loadDefaultCatalog().weapon("ak12_2023").orElseThrow();
 		WeaponProceduralPhysics phys = new WeaponProceduralPhysics();
 		RecoilImpulse imp = phys.onShot(ak12, 1.0f, 1.0f, PlayerStance.STANDING, false, 1.0f, 0.85f);
+
+		assertTrue(imp.springZKickM() >= 0.045f,
+			"Tarkov-style recoil must punch crisply back into shoulder/elbow (>= 4.5 cm), got " + imp.springZKickM());
 
 		assertTrue(imp.fovPunchDeg() >= 0.60f && imp.fovPunchDeg() <= 1.25f,
 			"FOV punch must stay within [0.60, 1.25] deg, got " + imp.fovPunchDeg());

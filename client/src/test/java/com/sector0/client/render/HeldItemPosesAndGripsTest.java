@@ -430,4 +430,65 @@ final class HeldItemPosesAndGripsTest {
 		assertEquals(0.05f / 3.65f, pM4, 1e-4f);
 		assertEquals(0.05f / 3.75f, pAk, 1e-4f);
 	}
+
+	@Test
+	void secondaryItemsResolveRealMedicalClipsAndDynamicSprintCarryAndSyringeSync() {
+		// 1) Every non-provision medical item resolves a REAL clip in its .animation.json for both idle & active anims
+		MedicalAssetRegistry medReg = new MedicalAssetRegistry();
+		for (String id : MedicalAssetRegistry.CREATIVE_MEDICAL_ITEM_IDS) {
+			if (MedicalAssetRegistry.isProvisionItem(id)) {
+				continue;
+			}
+			var assets = medReg.tryGetByItemId(id).orElseThrow();
+			String idleClip = EquipmentWorldRenderer.pickMedicalClip(assets, id, MedicalClientState.ANIM_NONE, 0.0f);
+			assertTrue(assets.animations().findClip(idleClip).isPresent(),
+				"Idle clip '" + idleClip + "' must exist on " + id);
+			int activeKind = MedicalAssetRegistry.isSyringeItem(id) ? MedicalClientState.ANIM_SELF_INJECT
+				: (MedicalAssetRegistry.isBlisterItem(id) ? MedicalClientState.ANIM_SELF_PILLS
+					: MedicalClientState.ANIM_SELF_BANDAGE);
+			String activeClip = EquipmentWorldRenderer.pickMedicalClip(assets, id, activeKind, 0.45f);
+			assertTrue(assets.animations().findClip(activeClip).isPresent(),
+				"Active clip '" + activeClip + "' must exist on " + id);
+		}
+
+		// 2) Syringe cap remains visible & pulling at p=0.20 (matching HeldItemPoseLibrary [0..0.24]) and drains across [0.38..0.82]
+		var atCapPull = MedicalPoseAnimator.computeSyringeInjectBoneMotions(0.20f, 1.0f);
+		assertTrue(atCapPull.get("cap").scaleX() > 0.5f && atCapPull.get("cap").dz() < -1.5f,
+			"Syringe cap must stay visible while pulling off at p=0.20");
+		var atMidDrain = MedicalPoseAnimator.computeSyringeInjectBoneMotions(0.60f, 1.0f);
+		assertTrue(atMidDrain.get("liquid_col").scaleZ() < 0.70f && atMidDrain.get("plunger").dz() < -0.8f,
+			"Syringe plunger & liquid must drain smoothly mid-injection");
+
+		// 3) 1H items tuck elbow dynamically when sprinting vs standing idle
+		var idleCarry = HeldItemPoseLibrary.solve(new HeldItemPoseLibrary.Context(
+			EquipmentAssetRegistry.ID_TACTICAL_RADIO, null, true, 0, 0f, 0, "",
+			false, false, false, false, 0f, 0f, 0f, 0.0f, 1.0f, false, false, false
+		));
+		var sprintCarry = HeldItemPoseLibrary.solve(new HeldItemPoseLibrary.Context(
+			EquipmentAssetRegistry.ID_TACTICAL_RADIO, null, true, 0, 0f, 0, "",
+			false, false, false, false, 0f, 0f, 1.5f, 1.30f, 1.0f, false, false, false
+		));
+		assertNotNull(idleCarry);
+		assertNotNull(sprintCarry);
+		assertTrue(sprintCarry.rightArmLower().rotXDeg() > idleCarry.rightArmLower().rotXDeg() + 6.0f,
+			"Sprinting with 1H item must tuck elbow dynamically");
+
+		// 4) Phase-driven blister pill pop vs swallow produce distinct arm poses
+		var popBeat = HeldItemPoseLibrary.solve(HeldItemPoseLibrary.Context.full(
+			MedicalAssetRegistry.ID_ANALGIN_BLISTER, null, true, 0, 0f,
+			MedicalClientState.ANIM_SELF_PILLS, MedicalAssetRegistry.ID_ANALGIN_BLISTER,
+			HeldItemPoseLibrary.MED_PHASE_CONSUMING, 0.25f,
+			false, false, 0f, false, false, false, 0f, 0f, 0f, 0f, 1.0f, false, false, false, 0f
+		));
+		var swallowBeat = HeldItemPoseLibrary.solve(HeldItemPoseLibrary.Context.full(
+			MedicalAssetRegistry.ID_ANALGIN_BLISTER, null, true, 0, 0f,
+			MedicalClientState.ANIM_SELF_PILLS, MedicalAssetRegistry.ID_ANALGIN_BLISTER,
+			HeldItemPoseLibrary.MED_PHASE_CONSUMING, 0.70f,
+			false, false, 0f, false, false, false, 0f, 0f, 0f, 0f, 1.0f, false, false, false, 0f
+		));
+		assertNotNull(popBeat);
+		assertNotNull(swallowBeat);
+		assertTrue(popBeat.leftArmLower().rotXDeg() > swallowBeat.leftArmLower().rotXDeg() + 6.0f,
+			"Left hand must raise to pop pill cell at p=0.25 before right hand swallows at p=0.70");
+	}
 }

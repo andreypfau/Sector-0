@@ -87,7 +87,7 @@ public final class ArticulatedPlayerRenderer {
 	private static final float ARMOR_OUTER_INFLATE_M = 0.55f * PX;
 	private static final float ARMOR_INNER_INFLATE_M = 0.32f * PX;
 	private static final float SOCKET_INSET_M = 0.0025f;
-	private static final float WAIST_RING_Y_M = 4.5f * PX;
+	private static final float WAIST_RING_Y_M = 2.5f * PX;
 	private static final Pose11Crossfader POSE_CROSSFADER = new Pose11Crossfader();
 	private static float smoothFpRearM = ArticulatedPlayerPose.DEFAULT_FP_REAR_OFFSET_M;
 	private static float smoothFpDropYM = 0.0f;
@@ -267,8 +267,9 @@ public final class ArticulatedPlayerRenderer {
 			float rDist = rShoulder.distance(rTarget);
 			float rSeg = Math.max(SEG_H_M, Math.min(SEG_H_M * 1.18f, rDist * 0.525f));
 			var rIk = FirstPersonArmRenderer.solveTwoBoneArmIk(rShoulder, rTarget, rightElbowPole, rSeg, rSeg);
-			rArmUM = buildLimbSegmentMatrix(rShoulder, rIk.elbow(), rightElbowPole);
-			rArmLM = buildLimbSegmentMatrix(rIk.elbow(), rIk.wrist(), rightElbowPole);
+			Vector3f rHinge = computeStableArmHingeAxis(rShoulder, rIk.elbow(), rIk.wrist(), rightElbowPole);
+			rArmUM = buildLimbSegmentMatrixWithHinge(rShoulder, rIk.elbow(), rHinge, rightElbowPole);
+			rArmLM = buildLimbSegmentMatrixWithHinge(rIk.elbow(), rIk.wrist(), rHinge, rightElbowPole);
 		}
 		if (solveLeft) {
 			Vector3f lTarget = lBlend >= 0.999f
@@ -278,8 +279,9 @@ public final class ArticulatedPlayerRenderer {
 			float lDist = lShoulder.distance(lTarget);
 			float lSeg = Math.max(SEG_H_M, Math.min(SEG_H_M * 1.18f, lDist * 0.525f));
 			var lIk = FirstPersonArmRenderer.solveTwoBoneArmIk(lShoulder, lTarget, leftElbowPole, lSeg, lSeg);
-			lArmUM = buildLimbSegmentMatrix(lShoulder, lIk.elbow(), leftElbowPole);
-			lArmLM = buildLimbSegmentMatrix(lIk.elbow(), lIk.wrist(), leftElbowPole);
+			Vector3f lHinge = computeStableArmHingeAxis(lShoulder, lIk.elbow(), lIk.wrist(), leftElbowPole);
+			lArmUM = buildLimbSegmentMatrixWithHinge(lShoulder, lIk.elbow(), lHinge, leftElbowPole);
+			lArmLM = buildLimbSegmentMatrixWithHinge(lIk.elbow(), lIk.wrist(), lHinge, leftElbowPole);
 		}
 
 		return new ArticulatedSkeleton11(
@@ -289,7 +291,50 @@ public final class ArticulatedPlayerRenderer {
 		);
 	}
 
-	private static Matrix4f buildLimbSegmentMatrix(Vector3f start, Vector3f end, Vector3f poleHint) {
+	/**
+	 * Computes a single shared elbow hinge axis (+X) strictly perpendicular to the 2-bone IK bend plane
+	 * so upper arm and forearm ALWAYS share an identical non-twisting frame (zero bowtie twist or texture shake
+	 * when looking sharply up/down or lying prone).
+	 */
+	private static Vector3f computeStableArmHingeAxis(
+		Vector3f shoulder,
+		Vector3f elbow,
+		Vector3f wrist,
+		Vector3f poleHint
+	) {
+		Vector3f upperDir = new Vector3f(elbow).sub(shoulder);
+		Vector3f lowerDir = new Vector3f(wrist).sub(elbow);
+		// upperDir x lowerDir guarantees axisZ = hinge x (-segDir) aligns strictly WITH the outward elbow bend
+		// bisector (upperDir - lowerDir) across ALL bend angles (0..180 deg) with zero 180-deg flip past 90 deg!
+		Vector3f hinge = new Vector3f(upperDir).cross(lowerDir);
+		if (hinge.lengthSquared() < 1e-6f) {
+			Vector3f armSpan = new Vector3f(wrist).sub(shoulder);
+			Vector3f pole = (poleHint != null && poleHint.isFinite() && poleHint.lengthSquared() > 1e-4f)
+				? new Vector3f(poleHint)
+				: new Vector3f(0.0f, -0.8f, 0.4f);
+			hinge.set(pole).cross(armSpan);
+			if (hinge.lengthSquared() < 1e-6f) {
+				return new Vector3f(1.0f, 0.0f, 0.0f);
+			}
+			hinge.normalize();
+			Vector3f spanUp = new Vector3f(armSpan);
+			if (spanUp.lengthSquared() > 1e-6f) {
+				spanUp.normalize().negate();
+				if (new Vector3f(hinge).cross(spanUp).dot(pole) < 0.0f) {
+					hinge.negate();
+				}
+			}
+			return hinge;
+		}
+		return hinge.normalize();
+	}
+
+	private static Matrix4f buildLimbSegmentMatrixWithHinge(
+		Vector3f start,
+		Vector3f end,
+		Vector3f sharedHingeX,
+		Vector3f poleHint
+	) {
 		Vector3f delta = new Vector3f(end).sub(start);
 		float len = delta.length();
 		if (!Float.isFinite(len) || len < 1e-4f) {
@@ -297,17 +342,19 @@ public final class ArticulatedPlayerRenderer {
 		}
 		// Limb box spans y = 0 (start) -> y = -SEG_H_M (end), so +Y points from end back to start!
 		Vector3f axisY = new Vector3f(delta).div(-len);
-		Vector3f pole = (poleHint != null && poleHint.isFinite() && poleHint.lengthSquared() > 1e-4f)
-			? new Vector3f(poleHint)
-			: new Vector3f(0.0f, -0.8f, 0.4f);
-		Vector3f axisZ = new Vector3f(pole).fma(-pole.dot(axisY), axisY);
-		if (axisZ.lengthSquared() < 1e-5f) {
-			Vector3f fb = Math.abs(axisY.z) > 0.9f ? new Vector3f(0.0f, -1.0f, 0.0f) : new Vector3f(0.0f, 0.0f, 1.0f);
-			axisZ.set(fb).fma(-fb.dot(axisY), axisY);
+		Vector3f axisX = new Vector3f(sharedHingeX).fma(-sharedHingeX.dot(axisY), axisY);
+		if (axisX.lengthSquared() < 1e-5f) {
+			Vector3f pole = (poleHint != null && poleHint.isFinite() && poleHint.lengthSquared() > 1e-4f)
+				? new Vector3f(poleHint)
+				: new Vector3f(0.0f, -0.8f, 0.4f);
+			axisX.set(axisY).cross(pole);
+			if (axisX.lengthSquared() < 1e-5f) {
+				axisX.set(Math.abs(axisY.x) > 0.9f ? 0.0f : 1.0f, 0.0f, Math.abs(axisY.x) > 0.9f ? 1.0f : 0.0f);
+				axisX.fma(-axisX.dot(axisY), axisY);
+			}
 		}
-		axisZ.normalize();
-		Vector3f axisX = new Vector3f(axisY).cross(axisZ).normalize();
-		axisZ.set(axisX).cross(axisY).normalize();
+		axisX.normalize();
+		Vector3f axisZ = new Vector3f(axisX).cross(axisY).normalize();
 
 		float yScale = Math.clamp(len / SEG_H_M, 0.84f, 1.18f);
 		return new Matrix4f(
@@ -2404,9 +2451,23 @@ public final class ArticulatedPlayerRenderer {
 		float tyLo = Math.max(4.5f * PX, tyHi - 3.2f * PX);
 		float tz = Math.max(0.6f * PX, torsoHalfD - 0.45f * PX);
 
-		float ax = -side * Math.max(0.5f * PX, armHalfW - SOCKET_INSET_M * 1.6f);
-		float ayHi = Math.min(1.6f * PX, tyHi - (TORSO_H_M - 2.0f * PX));
-		float ayLo = -1.8f * PX;
+		// Build armRing in torsoM orientation translated to armUpperM shoulder pivot so IK arm roll NEVER twists
+		// the shoulder socket bridge 90-180 deg into a folded bowtie across the upper chest!
+		if (Math.abs(torsoM.determinant()) <= 1e-6f) {
+			return;
+		}
+		Vector3f shoulderWorld = armUpperM.getTranslation(new Vector3f());
+		Matrix4f invTorso = new Matrix4f(torsoM).invert();
+		Vector3f shoulderInTorso = invTorso.transformPosition(shoulderWorld, new Vector3f());
+		if (!shoulderInTorso.isFinite()) {
+			return;
+		}
+		float armOriginX = shoulderInTorso.x;
+		float armOriginY = shoulderInTorso.y;
+		float armOriginZ = shoulderInTorso.z;
+		float axT = armOriginX - side * Math.max(0.5f * PX, armHalfW - SOCKET_INSET_M * 1.6f);
+		float ayHiT = Math.min(tyHi, armOriginY + 1.5f * PX);
+		float ayLoT = armOriginY - 1.6f * PX;
 		float az = Math.max(0.6f * PX, Math.min(armHalfD - SOCKET_INSET_M * 1.6f, torsoHalfD - SOCKET_INSET_M * 1.6f));
 
 		// Ring ordering around medial-to-lateral bridge axis (+X right / -X left) preserves outward quad normals on both sides
@@ -2414,13 +2475,13 @@ public final class ArticulatedPlayerRenderer {
 			? new Vector3f[] {new Vector3f(tx, tyHi, -tz), new Vector3f(tx, tyHi, tz), new Vector3f(tx, tyLo, tz), new Vector3f(tx, tyLo, -tz)}
 			: new Vector3f[] {new Vector3f(tx, tyHi, tz), new Vector3f(tx, tyHi, -tz), new Vector3f(tx, tyLo, -tz), new Vector3f(tx, tyLo, tz)};
 		Vector3f[] armRing = rightArm
-			? new Vector3f[] {new Vector3f(ax, ayHi, -az), new Vector3f(ax, ayHi, az), new Vector3f(ax, ayLo, az), new Vector3f(ax, ayLo, -az)}
-			: new Vector3f[] {new Vector3f(ax, ayHi, az), new Vector3f(ax, ayHi, -az), new Vector3f(ax, ayLo, -az), new Vector3f(ax, ayLo, az)};
+			? new Vector3f[] {new Vector3f(axT, ayHiT, armOriginZ - az), new Vector3f(axT, ayHiT, armOriginZ + az), new Vector3f(axT, ayLoT, armOriginZ + az), new Vector3f(axT, ayLoT, armOriginZ - az)}
+			: new Vector3f[] {new Vector3f(axT, ayHiT, armOriginZ + az), new Vector3f(axT, ayHiT, armOriginZ - az), new Vector3f(axT, ayLoT, armOriginZ - az), new Vector3f(axT, ayLoT, armOriginZ + az)};
 		float uMin = (u0 + bd) / tw;
 		float uMax = (u0 + bd + bw) / tw;
 		float vMin = (v0 + bd) / th;
 		float vMax = (v0 + bd + 2.0f) / th;
-		FirstPersonArmRenderer.emitSkinnedSocketBridge(vc, basePose, baseNorm, torsoM, armUpperM, torsoRing, armRing, uMin, vMin, uMax, vMax, argb, light);
+		FirstPersonArmRenderer.emitSkinnedSocketBridge(vc, basePose, baseNorm, torsoM, torsoM, torsoRing, armRing, uMin, vMin, uMax, vMax, argb, light);
 	}
 
 	private static void emitHipSocket(

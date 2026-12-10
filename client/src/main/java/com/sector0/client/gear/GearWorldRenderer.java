@@ -190,6 +190,10 @@ public final class GearWorldRenderer {
 					if (firstPersonLocalBody) {
 						// Lower worn 1P plate carrier slightly below eye collar near-plane while keeping front pouches & plate slot visible
 						poseStack.translate(0.0f, -0.055f, 0.015f);
+					} else {
+						// Keep 3P vest back plate strictly outside the 2nd-layer jacket & bent lower-back waist even at 25 deg tac-sprint + twist
+						poseStack.translate(0.0f, 0.0f, 0.006f);
+						poseStack.scale(1.02f, 1.0f, 1.055f);
 					}
 					if (act == Sector0Messages.GEAR_ACTION_EQUIP_VEST) {
 						float drop = GearClientState.smoothstep(0.18f, 0.68f, t);

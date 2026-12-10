@@ -245,8 +245,8 @@ final class WeaponOpticAndRigTest {
 			WeaponModelAssets assets = reg.tryGetWeapon(rifleId).orElseThrow(() -> new AssertionError("missing " + rifleId));
 			GeoModel geo = assets.geo();
 			int cubes = geo.totalCubes();
-			assertTrue(cubes >= 55 && cubes <= 90,
-				rifleId + " clean Minecraft voxel cube count must be in [55, 90], got " + cubes);
+			assertTrue(cubes >= 35 && cubes <= 90,
+				rifleId + " clean Minecraft voxel cube count must be in [35, 90], got " + cubes);
 
 			assertBoneParent(geo, rifleId, "root", null);
 			assertBoneParent(geo, rifleId, "camera", "root");

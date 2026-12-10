@@ -633,25 +633,27 @@ public final class MedicalPoseAnimator {
 		float dose = Math.clamp(Float.isFinite(startDoseFrac01) ? startDoseFrac01 : 1.0f, 0.25f, 1.0f);
 
 		BoneMotion capMotion;
-		if (p < 0.06f) {
+		if (p < 0.05f) {
 			capMotion = BoneMotion.ZERO;
-		} else if (p < 0.18f) {
-			float c = (p - 0.06f) / 0.12f;
+		} else if (p < 0.24f) {
+			// Match HeldItemPoseLibrary [0..0.24] left-hand cap pop so cap slides cleanly off needle & arcs away
+			float c = (p - 0.05f) / 0.19f;
 			float ce = c * c * (3.0f - 2.0f * c);
 			capMotion = new BoneMotion(
-				0.45f * ce,
-				-0.85f * ce * ce,
-				-2.40f * ce,
-				(float) Math.toRadians(36.0f * ce),
-				(float) Math.toRadians(18.0f * ce),
-				(float) Math.toRadians(22.0f * ce)
+				0.55f * ce,
+				-0.95f * ce * ce,
+				-3.10f * ce,
+				(float) Math.toRadians(34.0f * ce),
+				(float) Math.toRadians(20.0f * ce),
+				(float) Math.toRadians(24.0f * ce)
 			);
 		} else {
-			capMotion = BoneMotion.ofTranslateScale(0.0f, 0.0f, -2.60f, 0.0f, 0.0f, 0.0f);
+			capMotion = BoneMotion.ofTranslateScale(0.0f, 0.0f, -3.20f, 0.0f, 0.0f, 0.0f);
 		}
 
 		float startPlungerDz = -(1.0f - dose) * 2.24f;
 		float endPlungerDz = -2.18f;
+		// Match plunger push [0.36..0.78] with a brief 0.78..0.82 settle hold before needle extraction
 		float drainU = Math.clamp((p - 0.36f) / 0.42f, 0.0f, 1.0f);
 		float drainEase = drainU * drainU * (3.0f - 2.0f * drainU);
 		float plungerDz = startPlungerDz + (endPlungerDz - startPlungerDz) * drainEase;

@@ -25,10 +25,10 @@ public final class WeaponProceduralPhysics {
 	public static final float MOUNTED_RECOIL_MULT = 0.38f;
 	public static final float MOUNTED_SWAY_MULT = 0.32f;
 
-	public static final float SPRING_OMEGA_MIN = 22.0f;
-	public static final float SPRING_OMEGA_DEFAULT = 25.0f;
-	public static final float SPRING_OMEGA_MAX = 28.0f;
-	public static final float SPRING_DAMPING_ZETA = 0.94f;
+	public static final float SPRING_OMEGA_MIN = 23.0f;
+	public static final float SPRING_OMEGA_DEFAULT = 26.5f;
+	public static final float SPRING_OMEGA_MAX = 30.0f;
+	public static final float SPRING_DAMPING_ZETA = 0.82f;
 	public static final float FOV_PUNCH_RISE_S = 0.03f;
 	public static final float FOV_PUNCH_DECAY_S = 0.11f;
 	public static final float FLYBY_FLINCH_DECAY_TAU_S = 0.11f;
@@ -434,24 +434,25 @@ public final class WeaponProceduralPhysics {
 		springZeta = SPRING_DAMPING_ZETA;
 
 		float springScale = Math.clamp(postureMult * av * medR * profile, 0.25f, 2.0f);
-		float springZKickM = Math.clamp(0.034f * springScale, 0.015f, 0.046f);
-		float springYKickM = Math.clamp(0.0032f * springScale, 0.0012f, 0.0060f);
-		float springPitchKickDeg = Math.clamp(2.35f * springScale, 1.0f, 3.6f);
-		float springYawKickDeg = Math.clamp((yawBias * 0.5f + r * 0.65f) * springScale, -0.95f, 0.95f);
-		float springRollKickDeg = Math.clamp(r * 1.15f * springScale, -1.25f, 1.25f);
-		float fovPunch = Math.clamp(0.68f + 0.42f * Math.clamp(springScale - 0.5f, 0.0f, 1.0f), 0.60f, 1.15f);
-		float shockRoll = Math.clamp(r * 0.36f * Math.clamp(springScale, 0.5f, 1.2f), -0.38f, 0.38f);
+		// Tarkov-style recoil drives crisply BACK into the shoulder & elbow (+Z) instead of merely flipping the barrel up!
+		float springZKickM = Math.clamp(0.062f * springScale, 0.032f, 0.088f);
+		float springYKickM = Math.clamp(0.0024f * springScale, 0.0008f, 0.0048f);
+		float springPitchKickDeg = Math.clamp(2.05f * springScale, 0.9f, 3.2f);
+		float springYawKickDeg = Math.clamp((yawBias * 0.5f + r * 0.72f) * springScale, -1.05f, 1.05f);
+		float springRollKickDeg = Math.clamp(r * 1.45f * springScale, -1.65f, 1.65f);
+		float fovPunch = Math.clamp(0.75f + 0.45f * Math.clamp(springScale - 0.5f, 0.0f, 1.0f), 0.65f, 1.25f);
+		float shockRoll = Math.clamp(r * 0.38f * Math.clamp(springScale, 0.5f, 1.2f), -0.40f, 0.40f);
 
-		springZM = Math.min(0.072f, springZM + springZKickM * 0.72f);
-		springZVel += springZKickM * 7.8f;
-		springYM = Math.min(0.011f, springYM + springYKickM * 0.70f);
-		springYVel += springYKickM * 4.5f;
-		springPitchDeg = Math.min(5.2f, springPitchDeg + springPitchKickDeg * 0.58f);
-		springPitchVel += springPitchKickDeg * 4.6f;
-		springYawDeg = Math.clamp(springYawDeg + springYawKickDeg * 0.75f, -3.2f, 3.2f);
-		springYawVel += springYawKickDeg * 5.2f;
-		springRollDeg = Math.clamp(springRollDeg + springRollKickDeg * 0.75f, -4.0f, 4.0f);
-		springRollVel += springRollKickDeg * 5.8f;
+		springZM = Math.min(0.105f, springZM + springZKickM * 0.78f);
+		springZVel += springZKickM * 11.5f;
+		springYM = Math.min(0.009f, springYM + springYKickM * 0.65f);
+		springYVel += springYKickM * 4.2f;
+		springPitchDeg = Math.min(4.6f, springPitchDeg + springPitchKickDeg * 0.54f);
+		springPitchVel += springPitchKickDeg * 4.4f;
+		springYawDeg = Math.clamp(springYawDeg + springYawKickDeg * 0.78f, -3.4f, 3.4f);
+		springYawVel += springYawKickDeg * 5.6f;
+		springRollDeg = Math.clamp(springRollDeg + springRollKickDeg * 0.80f, -4.6f, 4.6f);
+		springRollVel += springRollKickDeg * 6.4f;
 
 		// Crisp high-frequency bolt cycling impulse, subtle FOV punch & camera shock roll
 		boltVibeAmp = 0.85f;

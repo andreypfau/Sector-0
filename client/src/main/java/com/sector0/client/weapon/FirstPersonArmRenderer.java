@@ -399,12 +399,21 @@ public final class FirstPersonArmRenderer {
 		Vector3f lowerDown = qL.transform(new Vector3f(0.0f, -1.0f, 0.0f));
 		float cosBend = Math.clamp(-upperUp.dot(lowerDown), -1.0f, 1.0f);
 		float cosHalf = (float) Math.sqrt(Math.max(0.25f, (1.0f + cosBend) * 0.5f));
-		float outerStretch = Math.min(1.18f, 1.0f / cosHalf);
+		float outerStretch = Math.min(1.16f, 1.0f / cosHalf);
+		// Gently tuck the inner crease ring on sharp (> 65 deg) bends so upper/lower inner faces never cross & Z-fight,
+		// while remaining strictly 1.000 (pixel-identical vanilla cube) at rest (0 deg bend).
+		float bendDeg = (float) Math.toDegrees(Math.acos(cosBend));
+		float innerU = Math.clamp((bendDeg - 60.0f) / 65.0f, 0.0f, 1.0f);
+		float innerShrink = 1.0f - 0.36f * (innerU * innerU * (3.0f - 2.0f * innerU));
 		Vector3f innerLocal = new Quaternionf(qMid).conjugate().transform(new Vector3f(upperUp).add(lowerDown));
 		float backOuterW = Math.clamp(-innerLocal.z, 0.0f, 1.0f);
 		float frontOuterW = Math.clamp(innerLocal.z, 0.0f, 1.0f);
-		float midZ0 = z0 * (1.0f + (outerStretch - 1.0f) * frontOuterW);
-		float midZ1 = z1 * (1.0f + (outerStretch - 1.0f) * backOuterW);
+		float midZ0 = z0 * (frontOuterW > 0.05f
+			? (1.0f + (outerStretch - 1.0f) * frontOuterW)
+			: (1.0f - (1.0f - innerShrink) * backOuterW));
+		float midZ1 = z1 * (backOuterW > 0.05f
+			? (1.0f + (outerStretch - 1.0f) * backOuterW)
+			: (1.0f - (1.0f - innerShrink) * frontOuterW));
 
 		// Rings ordered [0=FL(x0,z0), 1=FR(x1,z0), 2=BR(x1,z1), 3=BL(x0,z1)] in entity-local space
 		Vector3f[] r0 = transformRing(upperM, x0, x1, topY, z0, z1);
@@ -465,7 +474,9 @@ public final class FirstPersonArmRenderer {
 		float vBot = (v0 + boxD + sideVOffset + sliceH) / texH;
 		if (hasMid) {
 			float fracFromTop = Math.clamp((y1 - yMid) / Math.max(1e-4f, y1 - y0), 0.0f, 1.0f);
-			float wMid = wTop * (1.0f - fracFromTop);
+			// Keep upper ribcage aligned tightly with torsoM (prevents back torso poking out of plate carriers on sprint/twist)
+			// while seamlessly skinning the lower belt band onto pelvisM with zero waist crack.
+			float wMid = wTop * Math.max(0.68f, 1.0f - fracFromTop);
 			Matrix4f midM = blendRigidMatrix(pelvisM, torsoM, wMid);
 			Vector3f[] rMid = transformRing(midM, x0, x1, yMid, z0, z1);
 			float vMid = vTop + (vBot - vTop) * fracFromTop;

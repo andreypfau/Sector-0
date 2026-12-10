@@ -1933,6 +1933,7 @@ fn force_detach_player_camera(
     player: Entity,
     session: Option<PlayerSession>,
     has_stream_marker: bool,
+    has_strategic_view: bool,
     intentional_exit: bool,
     registry: &mut UavRegistry,
     commands: &mut Commands,
@@ -1946,7 +1947,7 @@ fn force_detach_player_camera(
         }
         return;
     };
-    if has_stream_marker {
+    if has_stream_marker || !has_strategic_view {
         commands
             .entity(player)
             .remove::<(StrategicCameraView, UavCameraStreamActive)>();
@@ -1975,6 +1976,7 @@ type UavPlayerQuery<'w, 's> = Query<
         Option<&'static Selected>,
         Option<&'static PlayerGameMode>,
         Option<&'static UavCameraStreamActive>,
+        Option<&'static StrategicCameraView>,
     ),
     With<Player>,
 >;
@@ -2458,7 +2460,7 @@ fn process_uav_packets(
 ) {
     let sessions: Vec<PlayerSession> = players
         .iter()
-        .map(|(_, o, _, _, _, _, _, _, _)| o.0)
+        .map(|(_, o, _, _, _, _, _, _, _, _)| o.0)
         .collect();
     let mut tick_slots = TickSlotState::default();
     let view = world_view.get(*dimension);
@@ -2556,7 +2558,7 @@ fn process_uav_packets(
                 {
                     continue;
                 }
-                if let Ok((_, _, _, occ, med, _, _, _, _)) = players.get(pkt.entity)
+                if let Ok((_, _, _, occ, med, _, _, _, _, _)) = players.get(pkt.entity)
                     && occ.is_none()
                     && med.is_none_or(|m| m.0.life_state == LifeState::Alive)
                     && let Some(uav) = registry.operator_live_uav_mut(pkt.entity)
@@ -2701,7 +2703,7 @@ fn handle_equipment_action(
     ) {
         return;
     }
-    let Ok((_, owner, tf, occ, med, slots, selected, gm, marker)) = players.get(player) else {
+    let Ok((_, owner, tf, occ, med, slots, selected, gm, marker, strat_view)) = players.get(player) else {
         return;
     };
     if occ.is_some() || med.is_some_and(|m| m.0.life_state != LifeState::Alive) {
@@ -2925,12 +2927,14 @@ fn handle_equipment_action(
         if let Some(op) = op_live {
             let op_sess = players.get(op).ok().map(|p| p.1.0);
             let op_marker = players.get(op).ok().is_some_and(|p| p.8.is_some());
-            force_detach_player_camera(op, op_sess, op_marker, false, registry, commands, packets);
+            let op_strat = players.get(op).ok().is_some_and(|p| p.9.is_some());
+            force_detach_player_camera(op, op_sess, op_marker, op_strat, false, registry, commands, packets);
         } else if registry.live_cameras.get(&player).copied() == Some(msg.target_uav_id) {
             force_detach_player_camera(
                 player,
                 Some(owner.0),
                 marker.is_some(),
+                strat_view.is_some(),
                 false,
                 registry,
                 commands,
@@ -3562,7 +3566,7 @@ fn handle_launcher_interact(
     commands: &mut Commands,
     packets: &mut MessageWriter<OutboundPlayerPacket>,
 ) {
-    let Ok((_, owner, tf, occ, med, slots, selected, gm, _)) = players.get(player) else {
+    let Ok((_, owner, tf, occ, med, slots, selected, gm, _, _)) = players.get(player) else {
         return;
     };
     if occ.is_some() || med.is_some_and(|m| m.0.life_state != LifeState::Alive) {
@@ -3726,7 +3730,7 @@ fn handle_launch_order(
     commands: &mut Commands,
     packets: &mut MessageWriter<OutboundPlayerPacket>,
 ) {
-    let Ok((_, owner, tf, occ, med, slots, selected, gm, _)) = players.get(player) else {
+    let Ok((_, owner, tf, occ, med, slots, selected, gm, _, _)) = players.get(player) else {
         return;
     };
     if occ.is_some() || med.is_some_and(|m| m.0.life_state != LifeState::Alive) {
@@ -4127,7 +4131,7 @@ fn handle_uav_command(
     commands: &mut Commands,
     packets: &mut MessageWriter<OutboundPlayerPacket>,
 ) {
-    let Ok((_, _, tf, _, med, _, _, _, _)) = players.get(player) else {
+    let Ok((_, _, tf, _, med, _, _, _, _, _)) = players.get(player) else {
         return;
     };
     if med.is_some_and(|m| m.0.life_state != LifeState::Alive) {
@@ -4207,8 +4211,9 @@ fn handle_uav_command(
             if let Some(op) = uav.operator_live {
                 let op_sess = players.get(op).ok().map(|p| p.1.0);
                 let has_marker = players.get(op).ok().is_some_and(|p| p.8.is_some());
+                let has_strat = players.get(op).ok().is_some_and(|p| p.9.is_some());
                 force_detach_player_camera(
-                    op, op_sess, has_marker, false, registry, commands, packets,
+                    op, op_sess, has_marker, has_strat, false, registry, commands, packets,
                 );
             }
             broadcast_sector0(
@@ -4287,7 +4292,7 @@ fn handle_payload_drop(
     sessions: &[PlayerSession],
     packets: &mut MessageWriter<OutboundPlayerPacket>,
 ) {
-    let Ok((_, _, _, occ, med, _, _, _, _)) = players.get(player) else {
+    let Ok((_, _, _, occ, med, _, _, _, _, _)) = players.get(player) else {
         return;
     };
     if occ.is_some() || med.is_some_and(|m| m.0.life_state != LifeState::Alive) {
@@ -4366,7 +4371,7 @@ fn handle_camera_switch(
     commands: &mut Commands,
     packets: &mut MessageWriter<OutboundPlayerPacket>,
 ) {
-    let Ok((_, owner, _, occ, med, _, _, _, marker)) = players.get(player) else {
+    let Ok((_, owner, _, occ, med, _, _, _, marker, strat_view)) = players.get(player) else {
         return;
     };
     if msg.action == CAM_ACTION_EXIT_FEED {
@@ -4374,6 +4379,7 @@ fn handle_camera_switch(
             player,
             Some(owner.0),
             marker.is_some(),
+            strat_view.is_some(),
             true,
             registry,
             commands,
@@ -4465,7 +4471,7 @@ fn handle_gimbal_control(
     view: Option<&DimensionView<'_>>,
     packets: &mut MessageWriter<OutboundPlayerPacket>,
 ) {
-    let Ok((_, owner, _, occ, med, _, _, _, _)) = players.get(player) else {
+    let Ok((_, owner, _, occ, med, _, _, _, _, _)) = players.get(player) else {
         return;
     };
     if occ.is_some() || med.is_some_and(|m| m.0.life_state != LifeState::Alive) {
@@ -6884,7 +6890,7 @@ fn uav_post_tick_sync(
         .map_or(*fallback_tick, TacticalIntelState::server_tick);
     let sessions: Vec<PlayerSession> = players
         .iter()
-        .map(|(_, o, _, _, _, _, _, _, _)| o.0)
+        .map(|(_, o, _, _, _, _, _, _, _, _)| o.0)
         .collect();
 
     // Track all players who received medical damage this tick (event OR HP delta).
@@ -6982,9 +6988,10 @@ fn uav_post_tick_sync(
         registry.prev_vehicle_poses.insert(v.id, v.chassis.pos);
     }
 
-    let mut online_map: HashMap<Entity, (PlayerSession, DVec3, bool, bool, bool)> = HashMap::new();
+    let mut online_map: HashMap<Entity, (PlayerSession, DVec3, bool, bool, bool, bool)> =
+        HashMap::new();
     let mut alive_entities: HashSet<Entity> = HashSet::new();
-    for (pe, owner, tf, occ, med, _, _, _, has_marker) in &players {
+    for (pe, owner, tf, occ, med, _, _, _, has_marker, has_strat) in &players {
         alive_entities.insert(pe);
         let cur_hp: f32 = med.map_or(0.0, |m| m.0.zones.iter().map(|z| z.hp).sum());
         // Acute non-event trauma (fall >= 16 HP, blacked-leg sprint >= 2.5 HP) detaches camera;
@@ -7011,6 +7018,7 @@ fn uav_post_tick_sync(
                 occ.is_some(),
                 not_alive,
                 has_marker.is_some(),
+                has_strat.is_some(),
             ),
         );
         let _ = enclosed_seat;
@@ -7025,7 +7033,7 @@ fn uav_post_tick_sync(
         .map(|(&e, &id)| (e, id))
         .collect();
     for (player, cam_uav_id) in active_camera_players {
-        let Some(&(sess, pos, seated, not_alive, has_marker)) = online_map.get(&player) else {
+        let Some(&(sess, pos, seated, not_alive, has_marker, has_strat)) = online_map.get(&player) else {
             // Player disconnected.
             registry.detach_operator_camera(player, false);
             any_detached = true;
@@ -7084,6 +7092,7 @@ fn uav_post_tick_sync(
                 player,
                 Some(sess),
                 has_marker,
+                has_strat,
                 false,
                 &mut registry,
                 &mut commands,
@@ -7190,7 +7199,7 @@ fn uav_post_tick_sync(
         let Some(op_ent) = uav.operator_live else {
             continue;
         };
-        let Some(&(sess, _, _, _, _)) = online_map.get(&op_ent) else {
+        let Some(&(sess, _, _, _, _, _)) = online_map.get(&op_ent) else {
             continue;
         };
         let dropped_to_zero = uav.link_q == 0.0 && uav.last_sent_link_q > 0.0;
@@ -7217,7 +7226,7 @@ fn uav_post_tick_sync(
             .any(|u| u.flight_tick == 1 && u.operator_live.is_some());
     if (due_10hz || immediate_peer_sync) && !sessions.is_empty() {
         let mut peers = Vec::new();
-        for (pe, owner, _, _, _, slots, selected, _, _) in &players {
+        for (pe, owner, _, _, _, slots, selected, _, _, _) in &players {
             if peers.len() >= MAX_PEER_UAV_VISUALS {
                 break;
             }

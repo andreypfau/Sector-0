@@ -270,7 +270,11 @@ public final class RoomAcousticsSolver {
 			return false;
 		}
 		String path = id.getPath();
-		return path.equals("weapon.ak12_shot_near")
+		return path.equals("weapon.ak12_shot_1p")
+			|| path.equals("weapon.m4a1_shot_1p")
+			|| path.equals("weapon.ak12_shot_suppressed_1p")
+			|| path.equals("weapon.m4a1_shot_suppressed_1p")
+			|| path.equals("weapon.ak12_shot_near")
 			|| path.equals("weapon.m4a1_shot_near")
 			|| path.equals("weapon.ak12_shot_suppressed")
 			|| path.equals("weapon.m4a1_shot_suppressed")

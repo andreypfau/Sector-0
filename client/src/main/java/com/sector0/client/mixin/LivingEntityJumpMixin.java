@@ -15,7 +15,10 @@ import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.resources.sounds.SimpleSoundInstance;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.SectionPos;
+import net.minecraft.util.Mth;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.VoxelShape;
 import org.spongepowered.asm.mixin.Mixin;
@@ -26,10 +29,40 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 /**
  * Applies Tarkov-style diegetic jump-series fatigue (vertical impulse degradation {@code 1.00x -> 0.86x -> 0.72x},
  * horizontal sprint-jump damping, and exhaustion jump lock) strictly to the local player in Survival/Adventure,
+ * freezes local travel while standing in any unloaded chunk (remote UAV camera / post-detach chunk re-stream),
  * and seamlessly converts close-range grounded Space presses against 1-block obstacles into smooth Mantle/Vault parkour.
  */
 @Mixin(LivingEntity.class)
 public abstract class LivingEntityJumpMixin {
+	@Inject(method = "travel(Lnet/minecraft/world/phys/Vec3;)V", at = @At("HEAD"), cancellable = true)
+	private void sector0$freezeTravelInUnloadedChunk(Vec3 travelVector, CallbackInfo ci) {
+		Minecraft mc = Minecraft.getInstance();
+		if (mc == null || mc.player == null || (Object) this != mc.player || mc.level == null) {
+			return;
+		}
+		LocalPlayer player = mc.player;
+		if (player.isPassenger() || player.getAbilities().flying || player.isSpectator()) {
+			return;
+		}
+		AABB box = player.getBoundingBox();
+		// ClientLevel.hasChunk() unconditionally returns true in MC 26.4; query the chunk source directly!
+		int minCx = SectionPos.blockToSectionCoord(Mth.floor(box.minX));
+		int maxCx = SectionPos.blockToSectionCoord(Mth.floor(box.maxX));
+		int minCz = SectionPos.blockToSectionCoord(Mth.floor(box.minZ));
+		int maxCz = SectionPos.blockToSectionCoord(Mth.floor(box.maxZ));
+		var chunkSource = mc.level.getChunkSource();
+		for (int cx = minCx; cx <= maxCx; cx++) {
+			for (int cz = minCz; cz <= maxCz; cz++) {
+				if (!chunkSource.hasChunk(cx, cz)) {
+					player.setDeltaMovement(Vec3.ZERO);
+					player.resetFallDistance();
+					ci.cancel();
+					return;
+				}
+			}
+		}
+	}
+
 	@Inject(method = "jumpFromGround()V", at = @At("HEAD"), cancellable = true)
 	private void sector0$gateExhaustedJump(CallbackInfo ci) {
 		Minecraft mc = Minecraft.getInstance();

@@ -534,13 +534,50 @@ public final class Sector0VfxRenderer {
 					}
 				);
 			}
+			boolean hasSmallArmsFlash = false;
+			for (MuzzleFlash flash : flashes) {
+				if (flash.isSmallArms()) {
+					hasSmallArmsFlash = true;
+					break;
+				}
+			}
+			if (hasSmallArmsFlash) {
+				var mc = net.minecraft.client.Minecraft.getInstance();
+				boolean localFirstPerson = mc != null && mc.options != null && mc.options.getCameraType().isFirstPerson();
+				var camObj = mc != null && mc.gameRenderer != null ? mc.gameRenderer.mainCamera() : null;
+				Vector3f camRight = camObj != null ? new Vector3f(-camObj.leftVector().x(), -camObj.leftVector().y(), -camObj.leftVector().z()) : new Vector3f(1.0f, 0.0f, 0.0f);
+				Vector3f camUp = camObj != null ? new Vector3f(camObj.upVector().x(), camObj.upVector().y(), camObj.upVector().z()) : new Vector3f(0.0f, 1.0f, 0.0f);
+				translucentOrder.submitCustomGeometry(
+					poseStack,
+					RenderTypes.entityTranslucent(com.sector0.client.weapon.WeaponWorldRenderer.MUZZLE_FLASH_PIXEL_ATLAS),
+					(pose, vc) -> {
+						Matrix4f mat = pose.pose();
+						Vector3f p = new Vector3f();
+						for (MuzzleFlash flash : flashes) {
+							if (!flash.isSmallArms()) {
+								continue;
+							}
+							double dx = flash.x() - cam.x;
+							double dy = flash.y() - cam.y;
+							double dz = flash.z() - cam.z;
+							// 1P renders its own zero-latency view-space pixel flash right on dynamicMuzzleLocalM; avoid double flash (except in UAV camera)!
+							if (localFirstPerson && !com.sector0.client.uav.UavCameraState.shared().isActive() && (dx * dx + dy * dy + dz * dz) < 1.35 * 1.35) {
+								continue;
+							}
+							emitSmallArmsPixelFlashBillboard(mat, vc, p, flash, partialTick, cam, camRight, camUp);
+						}
+					}
+				);
+			}
 			translucentOrder.submitCustomGeometry(
 				poseStack,
 				Sector0WorldRenderer.additiveNoDepthQuads(),
 				(pose, vc) -> {
 					Matrix4f mat = pose.pose();
 					for (MuzzleFlash flash : flashes) {
-						emitMuzzleFlash(mat, vc, flash, partialTick, cam);
+						if (!flash.isSmallArms()) {
+							emitMuzzleFlash(mat, vc, flash, partialTick, cam);
+						}
 					}
 					Vector3f sparkDir = new Vector3f();
 					Vector3f sparkRefUp = new Vector3f();
@@ -1311,6 +1348,59 @@ public final class Sector0VfxRenderer {
 	) {
 		mat.transformPosition(vpos.set(x, y, z));
 		vc.addVertex(vpos.x, vpos.y, vpos.z, argb, u, v, OverlayTexture.NO_OVERLAY, light, norm.x, norm.y, norm.z);
+	}
+
+	private static void emitSmallArmsPixelFlashBillboard(
+		Matrix4f mat,
+		VertexConsumer vc,
+		Vector3f tmp,
+		MuzzleFlash f,
+		float partialTick,
+		Vec3 cam,
+		Vector3f camRight,
+		Vector3f camUp
+	) {
+		float age = f.ageS() + partialTick * TICK_DT_S;
+		float t = age / Math.max(f.lifetimeS(), 0.01f);
+		if (t >= 1.0f) {
+			return;
+		}
+		float bloom = t < 0.22f ? (0.76f + 0.28f * (t / 0.22f)) : (1.04f + 0.34f * ((t - 0.22f) / 0.78f));
+		float alpha = (1.0f - t) * (1.0f - t * 0.35f) * (f.isSuppressed() ? 0.50f : 0.92f);
+		if (alpha <= 0.015f) {
+			return;
+		}
+		float half = Math.max(0.08f, f.radiusM()) * bloom;
+		float cx = (float) (f.x() + f.dirX() * 0.07f - cam.x);
+		float cy = (float) (f.y() + f.dirY() * 0.07f - cam.y);
+		float cz = (float) (f.z() + f.dirZ() * 0.07f - cam.z);
+
+		int variant = Math.floorMod(Math.round(f.rollRad() * 57.3f), 4);
+		float u0 = (variant & 1) * 0.5f + 0.008f;
+		float u1 = u0 + 0.484f;
+		float v0 = ((variant >>> 1) & 1) * 0.5f + 0.008f;
+		float v1 = v0 + 0.484f;
+		float cosR = (float) Math.cos(f.rollRad());
+		float sinR = (float) Math.sin(f.rollRad());
+		float rx = (camRight.x * cosR + camUp.x * sinR) * half;
+		float ry = (camRight.y * cosR + camUp.y * sinR) * half;
+		float rz = (camRight.z * cosR + camUp.z * sinR) * half;
+		float ux = (-camRight.x * sinR + camUp.x * cosR) * half;
+		float uy = (-camRight.y * sinR + camUp.y * cosR) * half;
+		float uz = (-camRight.z * sinR + camUp.z * cosR) * half;
+
+		int gCol = Math.clamp(Math.round(255.0f - t * 52.0f), 190, 255);
+		int bCol = Math.clamp(Math.round(255.0f - t * 125.0f), 115, 255);
+		int argb = (Math.clamp(Math.round(alpha * 255.0f), 0, 255) << 24) | (255 << 16) | (gCol << 8) | bCol;
+
+		mat.transformPosition(tmp.set(cx - rx - ux, cy - ry - uy, cz - rz - uz));
+		vc.addVertex(tmp.x, tmp.y, tmp.z, argb, u0, v1, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 1.0f, 0.0f);
+		mat.transformPosition(tmp.set(cx + rx - ux, cy + ry - uy, cz + rz - uz));
+		vc.addVertex(tmp.x, tmp.y, tmp.z, argb, u1, v1, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 1.0f, 0.0f);
+		mat.transformPosition(tmp.set(cx + rx + ux, cy + ry + uy, cz + rz + uz));
+		vc.addVertex(tmp.x, tmp.y, tmp.z, argb, u1, v0, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 1.0f, 0.0f);
+		mat.transformPosition(tmp.set(cx - rx + ux, cy - ry + uy, cz - rz + uz));
+		vc.addVertex(tmp.x, tmp.y, tmp.z, argb, u0, v0, OverlayTexture.NO_OVERLAY, LightCoordsUtil.FULL_BRIGHT, 0.0f, 1.0f, 0.0f);
 	}
 
 	private static void emitMuzzleFlash(

@@ -98,7 +98,8 @@ use crate::intel_plugin::{
 };
 use crate::map_atlas::{MapSurfaceAtlas, flat_ground_cell, sample_mcrs_column};
 use crate::medical_plugin::{
-    PlayerMedical, PlayerMedicalDamageEvent, PlayerPostureState, is_point_in_vehicle_track_band,
+    LastVerticalVelocity, PlayerMedical, PlayerMedicalDamageEvent, PlayerPostureState,
+    is_point_in_vehicle_track_band,
 };
 use crate::net_bridge::{Sector0ClientPacket, broadcast_sector0, send_sector0_to_player};
 use crate::npc_plugin::RagdollNpc;
@@ -932,6 +933,14 @@ pub struct StrategicCameraView {
     pub radius: u8,
 }
 
+#[derive(Component, Debug, Clone, Copy)]
+struct StrategicBodyAnchor {
+    pos: DVec3,
+    grace_ticks: u8,
+}
+
+const STRATEGIC_BODY_ANCHOR_GRACE_TICKS: u8 = 40;
+
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 struct StrategicViewAnchor(Entity);
 
@@ -1213,6 +1222,12 @@ impl Plugin for Sector0VehiclePlugin {
                 filter_seated_player_inbound_packets
                     .after(DimInboxDrain::After)
                     .before(InboundDispatch),
+            );
+            sub_app.add_systems(
+                FixedUpdate,
+                guard_strategic_camera_operator_position
+                    .in_set(TickSet::ClientInput)
+                    .after(process_movement),
             );
             sub_app.add_systems(
                 FixedUpdate,
@@ -7009,6 +7024,113 @@ pub fn step_vehicles(
     }
 }
 
+#[allow(clippy::type_complexity)]
+fn guard_strategic_camera_operator_position(
+    mut commands: Commands,
+    world_view: WorldView<'_, '_>,
+    blocks: Option<Res<Blocks>>,
+    tick_broken: Option<Res<TickBrokenBlocks>>,
+    dims: Query<&DimensionTypeConfig>,
+    mut players: Query<
+        (
+            Entity,
+            &mut Transform,
+            Option<&StrategicCameraView>,
+            Option<&mut StrategicBodyAnchor>,
+            Option<&mut LastVerticalVelocity>,
+            Option<&PlayerViewDistance>,
+            Option<&InDimension>,
+            Option<&VehicleOccupant>,
+        ),
+        With<Player>,
+    >,
+) {
+    let broken_set = tick_broken.as_ref().map(|tb| &tb.0);
+    for (entity, mut tf, cam_opt, anchor_opt, mut kin_opt, dist_opt, dim_opt, occ_opt) in
+        &mut players
+    {
+        if occ_opt.is_some() {
+            if anchor_opt.is_some() {
+                commands.entity(entity).remove::<StrategicBodyAnchor>();
+            }
+            continue;
+        }
+        let dim_view = dim_opt.and_then(|d| world_view.get(d.0));
+        let min_y = dim_opt
+            .and_then(|d| dims.get(d.0).ok())
+            .map_or(-64.0, |cfg| f64::from(cfg.min_y));
+        // Sample knee height (y + 0.55) so stepping onto half-slabs, stairs, or carpets never false-triggers rubber-banding!
+        let body_embedded = |pos: DVec3| -> bool {
+            let (Some(v), Some(blks)) = (dim_view.as_ref(), blocks.as_deref()) else {
+                return false;
+            };
+            let bx = pos.x.floor() as i32;
+            let by = (pos.y + 0.55).floor() as i32;
+            let bz = pos.z.floor() as i32;
+            is_block_solid(v, blks, broken_set, bx, by, bz)
+        };
+
+        if let Some(&cam) = cam_opt {
+            let Some(mut anchor) = anchor_opt else {
+                commands.entity(entity).insert(StrategicBodyAnchor {
+                    pos: tf.translation,
+                    grace_ticks: STRATEGIC_BODY_ANCHOR_GRACE_TICKS,
+                });
+                continue;
+            };
+            anchor.grace_ticks = STRATEGIC_BODY_ANCHOR_GRACE_TICKS;
+            let horiz_sq = (tf.translation.x - anchor.pos.x).powi(2)
+                + (tf.translation.z - anchor.pos.z).powi(2);
+            if horiz_sq > 16.0 && !body_embedded(tf.translation) && tf.translation.y > min_y + 1.0 {
+                // Legitimate teleport/respawn far from anchor: re-anchor cleanly instead of rubber-banding!
+                anchor.pos = tf.translation;
+                continue;
+            }
+            let view_dist = dist_opt.map_or(16_u8, |d| d.distance);
+            let eff_radius = cam.radius.clamp(6, 22).min(view_dist.max(16));
+            let reach = i32::from(eff_radius.saturating_add(VIEW_MARGIN));
+            let body_sec = SectionPos::from(anchor.pos);
+            let body_in_cam_view =
+                (body_sec.x - cam.center.x).abs().max((body_sec.z - cam.center.z).abs()) <= reach;
+            let sank_below_anchor = tf.translation.y < anchor.pos.y - 0.05;
+            if sank_below_anchor && (!body_in_cam_view || body_embedded(tf.translation)) {
+                // Leave TeleportState unsynced so mcrs emits authoritative ClientboundPlayerPosition back to surface.
+                tf.set_if_neq(tf.with_translation(anchor.pos));
+                if let Some(kin) = kin_opt.as_deref_mut() {
+                    kin.fall_distance_m = 0.0;
+                    kin.steady_ground_ticks = 0;
+                    kin.prev_sim_pos = Some(anchor.pos);
+                }
+            } else if body_in_cam_view && !body_embedded(tf.translation) {
+                anchor.pos = tf.translation;
+            }
+        } else if let Some(mut anchor) = anchor_opt {
+            let horiz_sq = (tf.translation.x - anchor.pos.x).powi(2)
+                + (tf.translation.z - anchor.pos.z).powi(2);
+            if horiz_sq > 16.0 {
+                // Player teleported or respawned elsewhere during grace window: drop stale anchor immediately.
+                commands.entity(entity).remove::<StrategicBodyAnchor>();
+                continue;
+            }
+            let sank_below_anchor = tf.translation.y < anchor.pos.y - 0.05;
+            if sank_below_anchor
+                && (body_embedded(tf.translation) || tf.translation.y <= min_y + 1.0)
+            {
+                tf.set_if_neq(tf.with_translation(anchor.pos));
+                if let Some(kin) = kin_opt.as_deref_mut() {
+                    kin.fall_distance_m = 0.0;
+                    kin.steady_ground_ticks = 0;
+                    kin.prev_sim_pos = Some(anchor.pos);
+                }
+            }
+            anchor.grace_ticks = anchor.grace_ticks.saturating_sub(1);
+            if anchor.grace_ticks == 0 {
+                commands.entity(entity).remove::<StrategicBodyAnchor>();
+            }
+        }
+    }
+}
+
 fn clamp_seated_players(
     catalog: Res<VehicleCatalog>,
     vehicles: Query<&Vehicle>,
@@ -7720,6 +7842,88 @@ mod tests {
         assert_eq!(
             remaining_anchors, 0,
             "StrategicViewAnchor must despawn cleanly when StrategicCameraView is removed"
+        );
+    }
+
+    #[test]
+    fn strategic_body_anchor_prevents_underground_sink_on_remote_uav_and_detach() {
+        let mut app = App::new();
+        let dim = app
+            .world_mut()
+            .spawn(DimensionTypeConfig {
+                min_y: -64,
+                height: 384,
+                section_count: 24,
+            })
+            .id();
+        app.add_systems(FixedUpdate, guard_strategic_camera_operator_position);
+
+        let surface_pos = DVec3::new(10.5, -60.0, 20.5);
+        let operator = app
+            .world_mut()
+            .spawn((
+                Player,
+                InDimension(dim),
+                Transform::from_translation(surface_pos),
+                LastVerticalVelocity::default(),
+                PlayerViewDistance {
+                    distance: 12,
+                    vert_distance: 8,
+                },
+                StrategicCameraView {
+                    center: SectionPos::new(25, 0, 25), // 400m away -> operator chunk unloaded on client
+                    radius: 7,
+                },
+            ))
+            .id();
+
+        // Tick 1: snapshots surface anchor at Y = -60.0
+        app.world_mut().run_schedule(FixedUpdate);
+        assert!(app.world().get::<StrategicBodyAnchor>(operator).is_some());
+
+        // Tick 2: simulate client sinking underground to Y = -63.5 through unloaded chunk
+        app.world_mut()
+            .get_mut::<Transform>(operator)
+            .expect("tf")
+            .translation
+            .y = -63.5;
+        app.world_mut()
+            .get_mut::<LastVerticalVelocity>(operator)
+            .expect("kin")
+            .fall_distance_m = 3.5;
+        app.world_mut().run_schedule(FixedUpdate);
+
+        let restored = app.world().get::<Transform>(operator).expect("tf").translation;
+        assert!(
+            (restored.y - surface_pos.y).abs() < 1e-6,
+            "operator must be snapped back to surface Y={} while UAV is out of chunk view, got {}",
+            surface_pos.y,
+            restored.y
+        );
+        assert_eq!(
+            app.world()
+                .get::<LastVerticalVelocity>(operator)
+                .expect("kin")
+                .fall_distance_m,
+            0.0,
+            "bogus fall distance must be cleared"
+        );
+
+        // Detach UAV camera (shoot-down / signal loss) and simulate sinking during post-detach chunk reload grace window
+        app.world_mut()
+            .entity_mut(operator)
+            .remove::<StrategicCameraView>();
+        app.world_mut()
+            .get_mut::<Transform>(operator)
+            .expect("tf")
+            .translation
+            .y = -63.9;
+        app.world_mut().run_schedule(FixedUpdate);
+        let after_detach = app.world().get::<Transform>(operator).expect("tf").translation;
+        assert!(
+            (after_detach.y - surface_pos.y).abs() < 1e-6,
+            "post-detach grace guard must prevent sinking to min_y during chunk reload, got {}",
+            after_detach.y
         );
     }
 }

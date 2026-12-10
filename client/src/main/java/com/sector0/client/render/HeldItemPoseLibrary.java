@@ -464,8 +464,8 @@ public final class HeldItemPoseLibrary {
 				);
 			}
 			if (style == HoldStyle.TWO_HAND_CRADLE_HEAVY) {
-				float shX = prone ? -112.0f : (-44.0f + pitchFollow + walkBob * 0.75f + breath * 1.0f);
-				float elb = prone ? 72.0f : 92.0f;
+				float shX = prone ? -112.0f : (-48.0f + pitchFollow + walkBob * 0.75f + breath * 1.0f);
+				float elb = prone ? 72.0f : 96.0f;
 				return new ThirdPersonHeldOverlay(
 					false, prone ? 0.0f : 3.0f, 0.0f, 0.0f,
 					0.0f, 0.0f, 0.0f,
@@ -475,8 +475,8 @@ public final class HeldItemPoseLibrary {
 				);
 			}
 			// TWO_HAND_CRADLE_MEDIUM (held helmet, plate, IFAK, CMS, splint, MRE, RPG warheads)
-			float shX = prone ? -114.0f : (-46.0f + pitchFollow + walkBob * 0.6f + breath * 0.9f);
-			float elb = prone ? 76.0f : 95.0f;
+			float shX = prone ? -114.0f : (-50.0f + pitchFollow + walkBob * 0.6f + breath * 0.9f);
+			float elb = prone ? 76.0f : 98.0f;
 			return new ThirdPersonHeldOverlay(
 				false, prone ? 0.0f : 2.0f, 0.0f, 0.0f,
 				0.0f, 0.0f, 0.0f,
@@ -495,29 +495,38 @@ public final class HeldItemPoseLibrary {
 		if (prone) {
 			return null; // Keep authentic prone army-crawl arms when prone with compact 1H item
 		}
+		float cosW = (float) Math.cos(safe(ctx.walkPos()) * 0.6662f) * Math.min(1.0f, speed);
+		float sprintFrac = Math.clamp((speed - 0.85f) / 0.45f, 0.0f, 1.0f);
 		BonePose rUpper = null;
 		BonePose rLower = null;
 		BonePose lUpper = null;
 		BonePose lLower = null;
 		if (right1H) {
-			float sway = sinW * 6.5f;
+			float swayX = sinW * (8.0f + 7.5f * sprintFrac);
+			float swayY = cosW * (3.2f + 3.8f * sprintFrac);
 			boolean isRadio = EquipmentAssetRegistry.ID_TACTICAL_RADIO.equals(ctx.rightItemId());
 			boolean isGren = EquipmentAssetRegistry.isGrenadeItemId(ctx.rightItemId());
-			float shX = (isRadio ? -46.5f : (isGren ? -47.5f : -46.5f)) + pitchFollow + sway + breath * 0.9f;
-			float shY = isRadio ? -20.0f : -16.0f;
-			float elb = 64.0f;
-			rUpper = BonePose.rot(shX, shY, 4.0f);
-			rLower = BonePose.flex(elb);
+			boolean isSyringe = MedicalAssetRegistry.isSyringeItem(ctx.rightItemId());
+			// Keep radio upright under -86 deg forearm mount while lifting syringes, drinks, bandages & grenades cleanly into 1P viewport!
+			float baseShX = isRadio ? -47.5f : (isGren ? -54.0f : (isSyringe ? -53.0f : -53.5f));
+			float shX = baseShX + pitchFollow + swayX + breath * 0.9f + 4.0f * sprintFrac;
+			float shY = (isRadio ? -20.0f : (isSyringe ? -23.0f : -21.0f)) - 7.0f * sprintFrac + swayY;
+			float elb = (isRadio ? 64.0f : 68.0f) + 12.0f * sprintFrac + cosW * (3.5f + 4.0f * sprintFrac);
+			rUpper = BonePose.rot(shX, shY, 4.0f + 5.0f * sprintFrac);
+			rLower = BonePose.flex(Math.max(64.0f, elb));
 		}
 		if (left1H) {
-			float sway = -sinW * 6.5f;
+			float swayX = -sinW * (8.0f + 7.5f * sprintFrac);
+			float swayY = -cosW * (3.2f + 3.8f * sprintFrac);
 			boolean isRadio = EquipmentAssetRegistry.ID_TACTICAL_RADIO.equals(ctx.leftItemId());
 			boolean isGren = EquipmentAssetRegistry.isGrenadeItemId(ctx.leftItemId());
-			float shX = (isRadio ? -46.5f : (isGren ? -47.5f : -46.5f)) + pitchFollow + sway + breath * 0.9f;
-			float shY = isRadio ? 20.0f : 16.0f;
-			float elb = 64.0f;
-			lUpper = BonePose.rot(shX, shY, -4.0f);
-			lLower = BonePose.flex(elb);
+			boolean isSyringe = MedicalAssetRegistry.isSyringeItem(ctx.leftItemId());
+			float baseShX = isRadio ? -47.5f : (isGren ? -54.0f : (isSyringe ? -53.0f : -53.5f));
+			float shX = baseShX + pitchFollow + swayX + breath * 0.9f + 4.0f * sprintFrac;
+			float shY = (isRadio ? 20.0f : (isSyringe ? 23.0f : 21.0f)) + 7.0f * sprintFrac + swayY;
+			float elb = (isRadio ? 64.0f : 68.0f) + 12.0f * sprintFrac - cosW * (3.5f + 4.0f * sprintFrac);
+			lUpper = BonePose.rot(shX, shY, -4.0f - 5.0f * sprintFrac);
+			lLower = BonePose.flex(Math.max(64.0f, elb));
 		}
 		return new ThirdPersonHeldOverlay(
 			false, 0.0f, 0.0f, 0.0f,
@@ -547,7 +556,8 @@ public final class HeldItemPoseLibrary {
 				false
 			);
 			case MedicalClientState.ANIM_SELF_INJECT -> {
-				// 4-phase unified 1P=3P syringe choreography:
+				// 4-phase unified 1P=3P syringe choreography held cleanly out in front of chest (Z ~ -0.44 m from eye,
+				// never looming into the 1P near-plane!):
 				// [0..0.24] left hand pops safety cap -> [0.24..0.38] left forearm presents + right hand jabs
 				// -> [0.38..0.82] steady plunger press & drain -> [0.82..1.0] crisp withdrawal & lower
 				float p = ctx.medicalPhaseTag() != MED_PHASE_NONE
@@ -557,61 +567,68 @@ public final class HeldItemPoseLibrary {
 					float u = smoothstep01(p / 0.24f);
 					float pop = smoothstep01((p - 0.08f) / 0.16f);
 					yield new ThirdPersonHeldOverlay(
-						false, prone ? 0.0f : 6.0f, 0.0f, 0.0f,
-						prone ? 10.0f : 20.0f, 0.0f, 0.0f,
-						BonePose.rot(prone ? -114.0f : lerp(-44.0f, -52.0f, u), lerp(-32.0f, -40.0f, u), 2.0f),
-						BonePose.flex(lerp(88.0f, 98.0f, u)),
-						BonePose.rot(prone ? -116.0f : lerp(-48.0f, -54.0f, u), lerp(44.0f, 12.0f, pop), lerp(-2.0f, -16.0f, pop)),
-						BonePose.flex(lerp(100.0f, 70.0f, pop)),
+						false, prone ? 0.0f : 4.0f, 0.0f, 0.0f,
+						prone ? 10.0f : 14.0f, 0.0f, 0.0f,
+						BonePose.rot(prone ? -114.0f : lerp(-50.0f, -52.0f, u), lerp(-26.0f, -34.0f, u), 2.0f),
+						BonePose.flex(lerp(78.0f, 82.0f, u)),
+						BonePose.rot(prone ? -116.0f : lerp(-48.0f, -52.0f, u), lerp(38.0f, 14.0f, pop), lerp(-2.0f, -14.0f, pop)),
+						BonePose.flex(lerp(84.0f, 66.0f, pop)),
 						false
 					);
 				}
 				if (p < 0.38f) {
 					float u = smoothstep01((p - 0.24f) / 0.14f);
-					float cock = (float) Math.sin(u * Math.PI) * 10.0f;
+					float cock = (float) Math.sin(u * Math.PI) * 7.0f;
 					yield new ThirdPersonHeldOverlay(
-						false, prone ? 0.0f : (6.0f + 2.0f * u), 0.0f, 0.0f,
-						prone ? 10.0f : (20.0f + 4.0f * u), 0.0f, 0.0f,
-						BonePose.rot(prone ? -114.0f : (lerp(-52.0f, -60.0f, u) + cock), lerp(-40.0f, -58.0f, u), lerp(2.0f, 8.0f, u)),
-						BonePose.flex(lerp(98.0f, 104.0f, u) - cock * 0.6f),
-						BonePose.rot(prone ? -116.0f : lerp(-54.0f, -46.0f, u), lerp(12.0f, 58.0f, u), lerp(-16.0f, 4.0f, u)),
-						BonePose.flex(lerp(70.0f, 108.0f, u)),
+						false, prone ? 0.0f : (4.0f + 2.0f * u), 0.0f, 0.0f,
+						prone ? 10.0f : (14.0f + 4.0f * u), 0.0f, 0.0f,
+						BonePose.rot(prone ? -114.0f : (lerp(-52.0f, -54.0f, u) + cock), lerp(-34.0f, -46.0f, u), lerp(2.0f, 6.0f, u)),
+						BonePose.flex(lerp(82.0f, 84.0f, u) - cock * 0.5f),
+						BonePose.rot(prone ? -116.0f : lerp(-52.0f, -46.0f, u), lerp(14.0f, 48.0f, u), lerp(-14.0f, 4.0f, u)),
+						BonePose.flex(lerp(66.0f, 86.0f, u)),
 						false
 					);
 				}
 				if (p < 0.82f) {
 					float drain = (p - 0.38f) / 0.44f;
-					float microTrem = (float) Math.sin(p * 42.0f) * 0.8f * (float) Math.sin(drain * Math.PI);
+					float microTrem = (float) Math.sin(p * 42.0f) * 0.6f * (float) Math.sin(drain * Math.PI);
 					yield new ThirdPersonHeldOverlay(
-						false, prone ? 0.0f : 8.0f, 0.0f, 0.0f,
-						prone ? 10.0f : 24.0f, 0.0f, 0.0f,
-						BonePose.rot(prone ? -114.0f : (-60.0f - 3.0f * drain + microTrem), -58.0f - 2.0f * drain, 8.0f),
-						BonePose.flex(104.0f + 6.0f * drain),
-						BonePose.rot(prone ? -116.0f : -46.0f, 58.0f, 4.0f),
-						BonePose.flex(108.0f),
+						false, prone ? 0.0f : 6.0f, 0.0f, 0.0f,
+						prone ? 10.0f : 18.0f, 0.0f, 0.0f,
+						BonePose.rot(prone ? -114.0f : (-54.0f - 2.0f * drain + microTrem), -46.0f - 2.0f * drain, 6.0f),
+						BonePose.flex(84.0f + 4.0f * drain),
+						BonePose.rot(prone ? -116.0f : -46.0f, 48.0f, 4.0f),
+						BonePose.flex(86.0f),
 						false
 					);
 				}
 				float ext = smoothstep01((p - 0.82f) / 0.18f);
 				yield new ThirdPersonHeldOverlay(
-					false, prone ? 0.0f : lerp(8.0f, 2.0f, ext), 0.0f, 0.0f,
-					prone ? 8.0f : lerp(24.0f, 8.0f, ext), 0.0f, 0.0f,
-					BonePose.rot(prone ? -114.0f : lerp(-63.0f, -44.0f, ext), lerp(-60.0f, -20.0f, ext), lerp(8.0f, 4.0f, ext)),
-					BonePose.flex(lerp(110.0f, 70.0f, ext)),
-					BonePose.rot(prone ? -116.0f : lerp(-46.0f, -26.0f, ext), lerp(58.0f, 18.0f, ext), lerp(4.0f, -4.0f, ext)),
-					BonePose.flex(lerp(108.0f, 58.0f, ext)),
+					false, prone ? 0.0f : lerp(6.0f, 1.0f, ext), 0.0f, 0.0f,
+					prone ? 8.0f : lerp(18.0f, 6.0f, ext), 0.0f, 0.0f,
+					BonePose.rot(prone ? -114.0f : lerp(-56.0f, -51.5f, ext), lerp(-48.0f, -23.0f, ext), lerp(6.0f, 4.0f, ext)),
+					BonePose.flex(lerp(88.0f, 78.0f, ext)),
+					BonePose.rot(prone ? -116.0f : lerp(-46.0f, -28.0f, ext), lerp(48.0f, 18.0f, ext), lerp(4.0f, -4.0f, ext)),
+					BonePose.flex(lerp(86.0f, 58.0f, ext)),
 					false
 				);
 			}
 			case MedicalClientState.ANIM_SELF_PILLS -> {
-				float sip = Math.max(0.0f, (float) Math.sin(t * 4.2f));
+				// 2-beat blister pop & swallow driven by real phase progress when available:
+				// [0..0.52] left thumb presses pill cell out of right-hand blister -> [0.52..1.0] pop pill to mouth!
+				boolean hasPhase = ctx.medicalPhaseTag() != MED_PHASE_NONE;
+				float p = hasPhase
+					? Math.clamp(safe(ctx.medicalPhaseProgress01()), 0.0f, 1.0f)
+					: Math.clamp((t % 1.45f) / 1.45f, 0.0f, 1.0f);
+				float popPress = smoothstep01(p / 0.25f) * (1.0f - smoothstep01((p - 0.42f) / 0.14f));
+				float swallow = smoothstep01((p - 0.48f) / 0.24f) * (1.0f - smoothstep01((p - 0.82f) / 0.18f));
 				yield new ThirdPersonHeldOverlay(
-					false, prone ? 0.0f : (-4.0f * sip), 0.0f, 0.0f,
-					prone ? 0.0f : (-12.0f * sip), 0.0f, 0.0f,
-					BonePose.rot(prone ? -118.0f : (-52.0f - 10.0f * sip), -20.0f, -4.0f),
-					BonePose.flex(84.0f + 12.0f * sip),
-					BonePose.rot(prone ? -114.0f : -28.0f, 22.0f, 4.0f),
-					BonePose.flex(84.0f),
+					false, prone ? 0.0f : (4.0f * popPress - 5.0f * swallow), 0.0f, 0.0f,
+					prone ? 0.0f : (12.0f * popPress - 14.0f * swallow), 0.0f, 0.0f,
+					BonePose.rot(prone ? -118.0f : (-50.0f - 10.0f * swallow), -26.0f - 8.0f * popPress, -4.0f),
+					BonePose.flex(82.0f + 6.0f * popPress + 10.0f * swallow),
+					BonePose.rot(prone ? -114.0f : (-36.0f - 18.0f * popPress), 28.0f + 16.0f * popPress, 4.0f),
+					BonePose.flex(80.0f + 16.0f * popPress),
 					false
 				);
 			}

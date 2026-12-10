@@ -966,22 +966,22 @@ public final class MuzzleBlastPool {
 		if (isSupp) {
 			// -85% muzzle flash reduction for PBS / SureFire RC2 suppressors
 			style = MuzzleFlashStyle.SUPPRESSED;
-			lenM = 0.075f;
-			radM = 0.026f;
+			lenM = 0.14f;
+			radM = 0.08f;
 			sideM = 0.0f;
-			lifeS = 0.038f;
+			lifeS = 0.052f;
 		} else if (isM4) {
 			style = MuzzleFlashStyle.M4_THREE_PRONG_STAR;
-			lenM = 0.34f;
-			radM = 0.085f;
-			sideM = 0.19f;
-			lifeS = 0.055f;
+			lenM = 0.42f;
+			radM = 0.22f;
+			sideM = 0.24f;
+			lifeS = 0.108f;
 		} else {
 			style = MuzzleFlashStyle.AK12_BRAKE_SIDE_FINS;
-			lenM = 0.38f;
-			radM = 0.090f;
-			sideM = 0.24f;
-			lifeS = 0.055f;
+			lenM = 0.46f;
+			radM = 0.24f;
+			sideM = 0.28f;
+			lifeS = 0.112f;
 		}
 		pushBounded(muzzleFlashes, new MuzzleFlash(
 			ox, oy, oz, dir.x, dir.y, dir.z,

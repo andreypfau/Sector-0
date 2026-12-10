@@ -1215,9 +1215,110 @@
       }
     ]
   },
+  "weapon.ak12_shot_1p": {
+    "subtitle": "subtitles.sector0.weapon.ak12_shot_near",
+    "sounds": [
+      {
+        "name": "sector0:weapon/tarkov_ak_shot_1p_1",
+        "stream": false,
+        "attenuation_distance": 64
+      },
+      {
+        "name": "sector0:weapon/tarkov_ak_shot_1p_2",
+        "stream": false,
+        "attenuation_distance": 64
+      }
+    ]
+  },
+  "weapon.ak12_shot_suppressed_1p": {
+    "subtitle": "subtitles.sector0.weapon.ak12_shot_suppressed",
+    "sounds": [
+      {
+        "name": "sector0:weapon/tarkov_ak_silence_1p_1",
+        "stream": false,
+        "attenuation_distance": 36
+      },
+      {
+        "name": "sector0:weapon/tarkov_ak_silence_1p_2",
+        "stream": false,
+        "attenuation_distance": 36
+      }
+    ]
+  },
+  "weapon.m4a1_shot_1p": {
+    "subtitle": "subtitles.sector0.weapon.m4a1_shot_near",
+    "sounds": [
+      {
+        "name": "sector0:weapon/tarkov_m4_shot_1p_1",
+        "stream": false,
+        "attenuation_distance": 64
+      },
+      {
+        "name": "sector0:weapon/tarkov_m4_shot_1p_2",
+        "stream": false,
+        "attenuation_distance": 64
+      }
+    ]
+  },
+  "weapon.m4a1_shot_suppressed_1p": {
+    "subtitle": "subtitles.sector0.weapon.m4a1_shot_suppressed",
+    "sounds": [
+      {
+        "name": "sector0:weapon/tarkov_m4_silence_1p_1",
+        "stream": false,
+        "attenuation_distance": 36
+      },
+      {
+        "name": "sector0:weapon/tarkov_m4_silence_1p_2",
+        "stream": false,
+        "attenuation_distance": 36
+      }
+    ]
+  },
+  "weapon.ak12_draw": {
+    "subtitle": "subtitles.sector0.weapon.tactical_switch",
+    "sounds": [
+      {
+        "name": "sector0:weapon/tarkov_ak_draw",
+        "stream": false,
+        "attenuation_distance": 12
+      }
+    ]
+  },
+  "weapon.m4a1_draw": {
+    "subtitle": "subtitles.sector0.weapon.tactical_switch",
+    "sounds": [
+      {
+        "name": "sector0:weapon/tarkov_m4_draw",
+        "stream": false,
+        "attenuation_distance": 12
+      }
+    ]
+  },
+  "weapon.put_away": {
+    "subtitle": "subtitles.sector0.weapon.tactical_switch",
+    "sounds": [
+      {
+        "name": "sector0:weapon/tarkov_put_away_1",
+        "stream": false,
+        "attenuation_distance": 12
+      },
+      {
+        "name": "sector0:weapon/tarkov_put_away_2",
+        "stream": false,
+        "attenuation_distance": 12
+      }
+    ]
+  },
   "weapon.ak12_shot_near": {
     "subtitle": "subtitles.sector0.weapon.ak12_shot_near",
     "sounds": [
+      {
+        "name": "sector0:weapon/tarkov_ak_shot_3p",
+        "stream": false,
+        "attenuation_distance": 64,
+        "weight": 3
+      },
       {
         "name": "sector0:weapon/ak12_shot_near_1",
         "stream": false,
@@ -1294,6 +1395,12 @@
     "subtitle": "subtitles.sector0.weapon.ak12_shot_suppressed",
     "sounds": [
       {
+        "name": "sector0:weapon/tarkov_ak_silence_3p",
+        "stream": false,
+        "attenuation_distance": 36,
+        "weight": 3
+      },
+      {
         "name": "sector0:weapon/ak12_shot_suppressed_1",
         "stream": false,
         "attenuation_distance": 36
@@ -1328,6 +1435,12 @@
   "weapon.m4a1_shot_near": {
     "subtitle": "subtitles.sector0.weapon.m4a1_shot_near",
     "sounds": [
+      {
+        "name": "sector0:weapon/tarkov_m4_shot_3p",
+        "stream": false,
+        "attenuation_distance": 64,
+        "weight": 3
+      },
       {
         "name": "sector0:weapon/m4a1_shot_near_1",
         "stream": false,
@@ -1403,6 +1516,12 @@
   "weapon.m4a1_shot_suppressed": {
     "subtitle": "subtitles.sector0.weapon.m4a1_shot_suppressed",
     "sounds": [
+      {
+        "name": "sector0:weapon/tarkov_m4_silence_3p",
+        "stream": false,
+        "attenuation_distance": 36,
+        "weight": 3
+      },
       {
         "name": "sector0:weapon/m4a1_shot_suppressed_1",
         "stream": false,
@@ -1669,7 +1788,12 @@
     "subtitle": "subtitles.sector0.weapon.mag_out",
     "sounds": [
       {
-        "name": "sector0:weapon/mag_out",
+        "name": "sector0:weapon/tarkov_mag_out_1",
+        "stream": false,
+        "attenuation_distance": 14
+      },
+      {
+        "name": "sector0:weapon/tarkov_mag_out_2",
         "stream": false,
         "attenuation_distance": 14
       }
@@ -1679,7 +1803,12 @@
     "subtitle": "subtitles.sector0.weapon.mag_in",
     "sounds": [
       {
-        "name": "sector0:weapon/mag_in",
+        "name": "sector0:weapon/tarkov_mag_in_1",
+        "stream": false,
+        "attenuation_distance": 14
+      },
+      {
+        "name": "sector0:weapon/tarkov_mag_in_2",
         "stream": false,
         "attenuation_distance": 14
       }
@@ -1689,7 +1818,7 @@
     "subtitle": "subtitles.sector0.weapon.mag_check",
     "sounds": [
       {
-        "name": "sector0:weapon/mag_check",
+        "name": "sector0:weapon/tarkov_mag_check",
         "stream": false,
         "attenuation_distance": 10
       }
@@ -1709,7 +1838,12 @@
     "subtitle": "subtitles.sector0.weapon.ak_bolt_rack",
     "sounds": [
       {
-        "name": "sector0:weapon/ak_bolt_rack",
+        "name": "sector0:weapon/tarkov_ak_bolt_rack_1",
+        "stream": false,
+        "attenuation_distance": 18
+      },
+      {
+        "name": "sector0:weapon/tarkov_ak_bolt_rack_2",
         "stream": false,
         "attenuation_distance": 18
       }
@@ -1719,7 +1853,12 @@
     "subtitle": "subtitles.sector0.weapon.m4_bolt_release",
     "sounds": [
       {
-        "name": "sector0:weapon/m4_bolt_release",
+        "name": "sector0:weapon/tarkov_m4_bolt_release_1",
+        "stream": false,
+        "attenuation_distance": 18
+      },
+      {
+        "name": "sector0:weapon/tarkov_m4_bolt_release_2",
         "stream": false,
         "attenuation_distance": 18
       }
@@ -1729,7 +1868,7 @@
     "subtitle": "subtitles.sector0.weapon.bolt_lock_m4",
     "sounds": [
       {
-        "name": "sector0:weapon/bolt_lock_m4",
+        "name": "sector0:weapon/tarkov_bolt_lock",
         "stream": false,
         "attenuation_distance": 14
       }
@@ -1739,7 +1878,7 @@
     "subtitle": "subtitles.sector0.weapon.dry_fire",
     "sounds": [
       {
-        "name": "sector0:weapon/dry_fire",
+        "name": "sector0:weapon/tarkov_dry_fire",
         "stream": false,
         "attenuation_distance": 12
       }
@@ -1749,7 +1888,7 @@
     "subtitle": "subtitles.sector0.weapon.selector_click",
     "sounds": [
       {
-        "name": "sector0:weapon/selector_click",
+        "name": "sector0:weapon/tarkov_selector_click",
         "stream": false,
         "attenuation_distance": 10
       }

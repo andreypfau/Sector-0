@@ -58,6 +58,10 @@ public final class WeaponClientState {
 	public static final int FOLEY_BOLT_LOCK_M4 = 4;
 	public static final int FOLEY_SELECTOR_CLICK = 5;
 	public static final int FOLEY_TACTICAL_SWITCH = 6;
+	public static final int FOLEY_DRAW = 7;
+	public static final int FOLEY_PUT_AWAY = 8;
+	public static final int FOLEY_MAG_SEAT = 9;
+	public static final int FOLEY_BOLT_CLOSE = 10;
 
 	public static final float RELOAD_DRY_MAG_PHASE_END = 0.62f;
 	public static final float RELOAD_TAC_MAG_PHASE_END = 0.88f;
@@ -228,6 +232,11 @@ public final class WeaponClientState {
 	private long lastShotSentMs;
 	private int pendingLocalPredictedFlashes;
 	private long lastLocalPredictedFlashMs;
+	private long fpMuzzleFlashStartNs;
+	private int fpMuzzleFlashVariant;
+	private float fpMuzzleFlashRollRad;
+	private int fpMuzzleFlashFlipBits;
+	private boolean fpMuzzleFlashSuppressed;
 	private boolean semiTriggerLatched;
 	private boolean dryFireLatched;
 	private long lastObstructionSyncMs;
@@ -392,6 +401,11 @@ public final class WeaponClientState {
 		lastShotSentMs = 0L;
 		pendingLocalPredictedFlashes = 0;
 		lastLocalPredictedFlashMs = 0L;
+		fpMuzzleFlashStartNs = 0L;
+		fpMuzzleFlashVariant = 0;
+		fpMuzzleFlashRollRad = 0.0f;
+		fpMuzzleFlashFlipBits = 0;
+		fpMuzzleFlashSuppressed = false;
 		semiTriggerLatched = false;
 		dryFireLatched = false;
 		lastObstructionSyncMs = 0L;
@@ -1034,6 +1048,14 @@ public final class WeaponClientState {
 		this.ejectPortFlapOpen = true;
 		this.boltKickU = 2.6f;
 		this.triggerPull01 = 1.0f;
+		// Randomized 4-variant fading pixel-art 1P muzzle flash anchored directly to the live weapon muzzle
+		int mix = shotSeq * 0x45D9F3B ^ (int) (nowMs & 0xFFFFL);
+		mix ^= (mix >>> 16);
+		this.fpMuzzleFlashStartNs = com.sector0.client.render.Sector0WorldRenderer.frameTimeNs();
+		this.fpMuzzleFlashVariant = (this.fpMuzzleFlashVariant + 1 + (Math.abs(mix) % 3)) & 3;
+		this.fpMuzzleFlashRollRad = ((mix >>> 4) & 0xFF) * (float) (Math.PI * 2.0 / 256.0);
+		this.fpMuzzleFlashFlipBits = (mix >>> 12) & 3;
+		this.fpMuzzleFlashSuppressed = isCurrentMuzzleSuppressed();
 		boolean wasBoltLocked = this.boltLockedOpen;
 		// Optimistic local ammo decrement so an empty weapon stops firing on the exact last round
 		// without waiting for server round-trip latency (reconciled authoritatively by WeaponStateSync).
@@ -1715,6 +1737,33 @@ public final class WeaponClientState {
 		return Math.clamp(unarmedActionElapsedS / unarmedActionDurationS, 0.0f, 1.0f);
 	}
 
+	public record FirstPersonMuzzleFlashSnapshot(
+		float ageS,
+		float durationS,
+		int variant,
+		float rollRad,
+		boolean flipU,
+		boolean flipV,
+		boolean suppressed
+	) {
+	}
+
+	public synchronized FirstPersonMuzzleFlashSnapshot sampleFirstPersonMuzzleFlash(long nowNs) {
+		if (fpMuzzleFlashStartNs == 0L) {
+			return null;
+		}
+		float durS = fpMuzzleFlashSuppressed ? 0.052f : 0.112f;
+		float ageS = (nowNs - fpMuzzleFlashStartNs) * 1.0e-9f;
+		if (!Float.isFinite(ageS) || ageS < 0.0f || ageS >= durS) {
+			return null;
+		}
+		return new FirstPersonMuzzleFlashSnapshot(
+			ageS, durS, fpMuzzleFlashVariant, fpMuzzleFlashRollRad,
+			(fpMuzzleFlashFlipBits & 1) != 0, (fpMuzzleFlashFlipBits & 2) != 0,
+			fpMuzzleFlashSuppressed
+		);
+	}
+
 	public synchronized void recordLocalPredictedShotFlash(long nowMs) {
 		pendingLocalPredictedFlashes = Math.min(8, pendingLocalPredictedFlashes + 1);
 		lastLocalPredictedFlashMs = nowMs;
@@ -2149,19 +2198,19 @@ public final class WeaponClientState {
 			case "mag_seat" -> {
 				if (!foleyMagSeatFired) {
 					foleyMagSeatFired = true;
-					enqueueFoleyCue(FOLEY_MAG_IN, isM4);
+					enqueueFoleyCue(FOLEY_MAG_SEAT, isM4);
 				}
 			}
 			case "bolt_back", "draw_rack" -> {
 				if (!foleyBoltBackFired) {
 					foleyBoltBackFired = true;
-					enqueueFoleyCue(FOLEY_AK_BOLT_RACK, isM4);
+					enqueueFoleyCue(isM4 ? FOLEY_M4_BOLT_RELEASE : FOLEY_AK_BOLT_RACK, isM4);
 				}
 			}
 			case "bolt_forward" -> {
 				if (!foleyBoltForwardFired) {
 					foleyBoltForwardFired = true;
-					enqueueFoleyCue(FOLEY_AK_BOLT_RACK, isM4);
+					enqueueFoleyCue(FOLEY_BOLT_CLOSE, isM4);
 				}
 			}
 			case "bolt_release" -> {
@@ -2182,7 +2231,11 @@ public final class WeaponClientState {
 					enqueueFoleyCue(FOLEY_TACTICAL_SWITCH, isM4);
 				}
 			}
-			case "inspect_tap", "draw_rustle", "put_away" ->
+			case "draw_rustle" ->
+				enqueueFoleyCue(FOLEY_DRAW, isM4);
+			case "put_away" ->
+				enqueueFoleyCue(FOLEY_PUT_AWAY, isM4);
+			case "inspect_tap" ->
 				enqueueFoleyCue(FOLEY_TACTICAL_SWITCH, isM4);
 			// bash_whoosh is handled directly by SFX_BARREL_BUMP on melee trigger (avoid duplicate switch click).
 			default -> {}
