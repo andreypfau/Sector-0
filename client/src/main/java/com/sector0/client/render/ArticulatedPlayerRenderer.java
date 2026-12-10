@@ -1414,8 +1414,27 @@ public final class ArticulatedPlayerRenderer {
 
 		// NPC yaw_rad uses dir=(sin(y), 0, cos(y)); MC bodyRot uses dir=(-sin(b), 0, cos(b)) => bodyRot = -deg(yaw_rad).
 		float mcBodyYawDeg = -(float) Math.toDegrees(npc.yawRad());
-		float flinchPitch = npc.flinchEnvelope01() * -14.0f;
+		float aimPitchDeg = 0.0f;
+		if ((npc.aiming() || npc.firing()) && holdingFirearm) {
+			Minecraft mcPitch = Minecraft.getInstance();
+			if (mcPitch != null && mcPitch.player != null) {
+				double dxT = mcPitch.player.getX() - npc.x();
+				double dzT = mcPitch.player.getZ() - npc.z();
+				double horizDist = Math.hypot(dxT, dzT);
+				if (horizDist > 0.6 && horizDist < 72.0) {
+					double fwdDot = (dxT * Math.sin(npc.yawRad()) + dzT * Math.cos(npc.yawRad())) / horizDist;
+					if (fwdDot > 0.72) {
+						double npcEyeY = npc.y() + (npc.crouching() ? 1.15 : 1.50);
+						double playerMidY = mcPitch.player.getY() + (mcPitch.player.isCrouching() ? 0.75 : 1.05);
+						aimPitchDeg = (float) Math.clamp(Math.toDegrees(Math.atan2(npcEyeY - playerMidY, horizDist)), -32.0, 32.0);
+					}
+				}
+			}
+		}
+		float flinchPitch = aimPitchDeg + npc.flinchEnvelope01() * -14.0f;
 		float timeSec = (System.nanoTime() % 3_600_000_000_000L) * 1e-9f;
+		boolean npcSprinting = npc.sprinting() && !npc.crouching() && !npc.reloading() && !npc.limping() && !npc.firing();
+		boolean npcAiming = holdingFirearm && (npc.aiming() || npc.firing()) && !npc.reloading() && !npcSprinting;
 		PoseInput input = new PoseInput(
 			npc.walkPos(),
 			npc.walkSpeed01(),
@@ -1425,8 +1444,8 @@ public final class ArticulatedPlayerRenderer {
 			holdingFirearm,
 			false,
 			false,
-			holdingFirearm && npc.aiming() && !npc.reloading(),
-			npc.sprinting() && !npc.crouching() && !npc.reloading() && !npc.limping(),
+			npcAiming,
+			npcSprinting,
 			false,
 			npc.crouching(),
 			false,

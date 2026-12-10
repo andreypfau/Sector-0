@@ -471,15 +471,24 @@ public final class Sector0WorldRenderer {
 		boolean nvgActive = nvgActiveSupplier.getAsBoolean();
 		ClientLevel level = Minecraft.getInstance().level;
 
-		float camNight = computeHeadlightNightFactor(level, cam.x, cam.y, cam.z, partialTick);
 		float rainLvl = level != null ? level.getRainLevel(partialTick) : 0.0f;
 		var skyState = ctx.levelState().skyRenderState;
-		float skyR = (skyState != null && skyState.skyColor != null && Float.isFinite(skyState.skyColor.x()))
+		float rawSkyR = (skyState != null && skyState.skyColor != null && Float.isFinite(skyState.skyColor.x()))
 			? Math.clamp(skyState.skyColor.x(), 0.0f, 1.0f) : 0.54f;
-		float skyG = (skyState != null && skyState.skyColor != null && Float.isFinite(skyState.skyColor.y()))
+		float rawSkyG = (skyState != null && skyState.skyColor != null && Float.isFinite(skyState.skyColor.y()))
 			? Math.clamp(skyState.skyColor.y(), 0.0f, 1.0f) : 0.68f;
-		float skyB = (skyState != null && skyState.skyColor != null && Float.isFinite(skyState.skyColor.z()))
+		float rawSkyB = (skyState != null && skyState.skyColor != null && Float.isFinite(skyState.skyColor.z()))
 			? Math.clamp(skyState.skyColor.z(), 0.0f, 1.0f) : 0.90f;
+		// Step atmosphere FIRST so smoothly-adapted skyExposure01 & sky colors feed Sector0ShaderBridge
+		// (prevents instant warm->cold indoor snaps from single-block unsmoothed LightLayer.SKY queries!).
+		updateAtmosphereFrameState(
+			worldState, assets, skyState, cam, partialTick, frameNs,
+			flirActive, nvgActive, rawSkyR, rawSkyG, rawSkyB, rainLvl, level
+		);
+		Sector0AtmosphereState atmNow = Sector0AtmosphereState.shared();
+		float worldNight = level != null ? Math.clamp(level.getSkyDarken() / 11.0f, 0.0f, 1.0f) : 0.0f;
+		float smoothIndoorShift = (1.0f - atmNow.skyExposure01()) * 0.20f;
+		float camNight = Math.clamp(Math.max(worldNight, smoothIndoorShift), 0.0f, 1.0f);
 		boolean firstPersonOnFoot = camState.isFirstPerson
 			&& worldState.localSeat().isEmpty()
 			&& !UavCameraState.shared().isActive();
@@ -488,17 +497,13 @@ public final class Sector0WorldRenderer {
 			camState.viewRotationMatrix,
 			camNight,
 			rainLvl,
-			skyR, skyG, skyB,
+			atmNow.skyR(), atmNow.skyG(), atmNow.skyB(),
 			firstPersonOnFoot,
 			cam.x, cam.y, cam.z
 		);
 		UavSignalShaderBridge.beginFrame();
 		submitVfxDynamicLights(worldState, assets, cam, partialTick, flirActive, nvgActive, camNight, level);
 		updateWeaponShaderFrameState(worldState, camState.viewRotationMatrix, cam, frameNs, nvgActive, camNight, level);
-		updateAtmosphereFrameState(
-			worldState, assets, skyState, cam, partialTick, frameNs,
-			flirActive, nvgActive, skyR, skyG, skyB, rainLvl, level
-		);
 		Matrix4f viewRotMat = camState.viewRotationMatrix;
 		float camFwdX = viewRotMat != null ? -viewRotMat.m02() : 0.0f;
 		float camFwdY = viewRotMat != null ? -viewRotMat.m12() : 0.0f;

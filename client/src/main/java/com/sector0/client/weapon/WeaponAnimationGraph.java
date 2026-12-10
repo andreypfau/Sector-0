@@ -26,7 +26,7 @@ import java.util.Set;
  * visibility, and emits one-shot {@code sound_effects} cues precisely as playback crosses each timestamp.
  */
 public final class WeaponAnimationGraph {
-	public static final float DEFAULT_CROSSFADE_S = 0.12f;
+	public static final float DEFAULT_CROSSFADE_S = 0.18f;
 	public static final float ADS_CAMERA_DAMP_FACTOR = 0.70f;
 	private static final float UNITS_PER_METER = 32.0f;
 	private static final int MAX_CONCURRENT_ADDITIVES = 6;
@@ -90,6 +90,8 @@ public final class WeaponAnimationGraph {
 	private float baseTimeS = 0.0f;
 	private String prevBaseClip = null;
 	private float prevBaseTimeS = 0.0f;
+	private Map<String, BoneMotion> prevBasePoseSnapshot = null;
+	private Map<String, BoneMotion> lastEvaluatedBasePose = new LinkedHashMap<>();
 	private float baseCrossfadeElapsedS = 0.0f;
 	private float baseCrossfadeDurationS = 0.0f;
 
@@ -114,6 +116,8 @@ public final class WeaponAnimationGraph {
 		baseTimeS = 0.0f;
 		prevBaseClip = null;
 		prevBaseTimeS = 0.0f;
+		prevBasePoseSnapshot = null;
+		lastEvaluatedBasePose.clear();
 		baseCrossfadeElapsedS = 0.0f;
 		baseCrossfadeDurationS = 0.0f;
 		clearActionImmediate();
@@ -202,10 +206,16 @@ public final class WeaponAnimationGraph {
 		if (fade > 1e-4f) {
 			prevBaseClip = baseClip;
 			prevBaseTimeS = baseTimeS;
+			// Snapshot the EXACT rendered base pose (even mid-crossfade!) so rapid strafe/walk/stop/reload
+			// transitions ALWAYS glide smoothly from the current barrel position and NEVER teleport!
+			prevBasePoseSnapshot = lastEvaluatedBasePose.isEmpty()
+				? null
+				: new LinkedHashMap<>(lastEvaluatedBasePose);
 			baseCrossfadeElapsedS = 0.0f;
 			baseCrossfadeDurationS = fade;
 		} else {
 			prevBaseClip = null;
+			prevBasePoseSnapshot = null;
 			baseCrossfadeDurationS = 0.0f;
 		}
 		baseClip = target;
@@ -345,23 +355,31 @@ public final class WeaponAnimationGraph {
 		if (curBaseOpt.isPresent()) {
 			composite.putAll(sampleBaseClipNormalized(curBaseOpt.get(), baseTimeS));
 		}
-		if (prevBaseClip != null && baseCrossfadeDurationS > 1e-4f) {
+		if ((prevBaseClip != null || prevBasePoseSnapshot != null) && baseCrossfadeDurationS > 1e-4f) {
 			prevBaseTimeS += dt;
 			baseCrossfadeElapsedS += dt;
 			float alpha = Math.clamp(baseCrossfadeElapsedS / baseCrossfadeDurationS, 0.0f, 1.0f);
 			float smoothAlpha = alpha * alpha * (3.0f - 2.0f * alpha);
 			if (alpha < 1.0f) {
-				Optional<AnimationClip> prevOpt = resolveClip(clips, prevBaseClip);
-				if (prevOpt.isPresent()) {
-					Map<String, BoneMotion> prevPose = sampleBaseClipNormalized(prevOpt.get(), prevBaseTimeS);
+				Map<String, BoneMotion> prevPose = prevBasePoseSnapshot;
+				if (prevPose == null && prevBaseClip != null) {
+					Optional<AnimationClip> prevOpt = resolveClip(clips, prevBaseClip);
+					if (prevOpt.isPresent()) {
+						prevPose = sampleBaseClipNormalized(prevOpt.get(), prevBaseTimeS);
+					}
+				}
+				if (prevPose != null) {
 					composite = blendPoseMaps(prevPose, composite, smoothAlpha);
 				}
 			} else {
 				prevBaseClip = null;
+				prevBasePoseSnapshot = null;
 				baseCrossfadeDurationS = 0.0f;
 			}
 		}
 
+		lastEvaluatedBasePose.clear();
+		lastEvaluatedBasePose.putAll(composite);
 		lastBaseWeaponBody = composite.getOrDefault("weapon_body", BoneMotion.ZERO);
 
 		// 2) Advance ActionLayer, emit sound cues, and composite onto base.

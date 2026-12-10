@@ -307,38 +307,53 @@ public final class HeadlightProjector {
 		float clearDist = hit != null ? (float) hit.dist() : TACTICAL_FLASHLIGHT_RANGE_M;
 		float volLen = Math.min(TACTICAL_VOLUMETRIC_LEN_M, Math.max(0.25f, clearDist));
 
-		List<LightQuad> out = new ArrayList<>(rasterPoolFallback ? 40 : 12);
-		float coneAlpha = inSmoke ? 0.34f : (0.02f + 0.22f * night);
-		if (coneAlpha > 0.006f && volLen > 0.25f) {
+		List<LightQuad> out = new ArrayList<>(rasterPoolFallback ? 48 : 28);
+		// Smooth 12-segment hollow volumetric frustum (replaces legacy 3 crossed star-blade planes that looked like sharp rays in 1P!).
+		float coneAlpha = inSmoke ? 0.115f : (0.008f + 0.044f * night);
+		if (coneAlpha > 0.004f && volLen > 0.25f) {
 			Vector3f refUp = Math.abs(fwd.y) > 0.95f ? new Vector3f(0.0f, 0.0f, 1.0f) : new Vector3f(0.0f, 1.0f, 0.0f);
 			Vector3f right = fwd.cross(refUp, new Vector3f()).normalize();
 			Vector3f up = right.cross(fwd, new Vector3f()).normalize();
-			float rNear = 0.032f;
-			float rFar = rNear + volLen * (float) Math.tan(Math.toRadians(17.0));
-			int nearCol = argb(coneAlpha, TACTICAL_DIODE_RGB);
+			float rNear = 0.030f;
+			float midLen = Math.min(volLen * 0.28f, 0.85f);
+			float rMid = rNear + midLen * (float) Math.tan(Math.toRadians(15.5));
+			float rFar = rNear + volLen * (float) Math.tan(Math.toRadians(17.5));
+			int nearCol = argb(coneAlpha * 0.35f, TACTICAL_DIODE_RGB);
+			int midCol = argb(coneAlpha, TACTICAL_DIODE_RGB);
 			int farCol = TACTICAL_DIODE_RGB & 0x00FFFFFF; // alpha = 0
+			float mx = ox + fwd.x * midLen;
+			float my = oy + fwd.y * midLen;
+			float mz = oz + fwd.z * midLen;
 			float tx = ox + fwd.x * volLen;
 			float ty = oy + fwd.y * volLen;
 			float tz = oz + fwd.z * volLen;
-			// 3 crossed soft longitudinal volumetric planes (Spec §7.4)
-			for (int i = 0; i < 3; i++) {
-				double ang = (Math.PI * i) / 3.0;
-				float c = (float) Math.cos(ang);
-				float s = (float) Math.sin(ang);
-				float ax = right.x * c + up.x * s;
-				float ay = right.y * c + up.y * s;
-				float az = right.z * c + up.z * s;
+			final int segs = 12;
+			for (int i = 0; i < segs; i++) {
+				double a0 = (Math.PI * 2.0 * i) / segs;
+				double a1 = (Math.PI * 2.0 * (i + 1)) / segs;
+				float c0 = (float) Math.cos(a0);
+				float s0 = (float) Math.sin(a0);
+				float c1 = (float) Math.cos(a1);
+				float s1 = (float) Math.sin(a1);
+				float u0x = right.x * c0 + up.x * s0;
+				float u0y = right.y * c0 + up.y * s0;
+				float u0z = right.z * c0 + up.z * s0;
+				float u1x = right.x * c1 + up.x * s1;
+				float u1y = right.y * c1 + up.y * s1;
+				float u1z = right.z * c1 + up.z * s1;
+				// Near-to-mid soft ramp
 				out.add(new LightQuad(
-					ox - ax * rNear, oy - ay * rNear, oz - az * rNear, nearCol,
-					ox + ax * rNear, oy + ay * rNear, oz + az * rNear, nearCol,
-					tx + ax * rFar, ty + ay * rFar, tz + az * rFar, farCol,
-					tx - ax * rFar, ty - ay * rFar, tz - az * rFar, farCol
+					ox + u0x * rNear, oy + u0y * rNear, oz + u0z * rNear, nearCol,
+					ox + u1x * rNear, oy + u1y * rNear, oz + u1z * rNear, nearCol,
+					mx + u1x * rMid, my + u1y * rMid, mz + u1z * rMid, midCol,
+					mx + u0x * rMid, my + u0y * rMid, mz + u0z * rMid, midCol
 				));
+				// Mid-to-far diffused fadeout
 				out.add(new LightQuad(
-					tx - ax * rFar, ty - ay * rFar, tz - az * rFar, farCol,
-					tx + ax * rFar, ty + ay * rFar, tz + az * rFar, farCol,
-					ox + ax * rNear, oy + ay * rNear, oz + az * rNear, nearCol,
-					ox - ax * rNear, oy - ay * rNear, oz - az * rNear, nearCol
+					mx + u0x * rMid, my + u0y * rMid, mz + u0z * rMid, midCol,
+					mx + u1x * rMid, my + u1y * rMid, mz + u1z * rMid, midCol,
+					tx + u1x * rFar, ty + u1y * rFar, tz + u1z * rFar, farCol,
+					tx + u0x * rFar, ty + u0y * rFar, tz + u0z * rFar, farCol
 				));
 			}
 		}

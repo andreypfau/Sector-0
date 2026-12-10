@@ -39,7 +39,6 @@ use sector0_medical::{
 use sector0_protocol::limits::MAX_RAGDOLL_NPCS;
 use sector0_protocol::messages::{ImpactKind, ModuleDamageDelta, ServerMessage, XRayHitMsg};
 use sector0_radio::{STATION_88_KHZ, is_valid_freq_khz};
-use sector0_vehicle_physics::VoxelSolidQuery;
 
 use crate::ballistics_plugin::detach_vehicle_turret;
 
@@ -980,20 +979,28 @@ fn run_s0_command(
                         (pos, yaw)
                     },
                 );
-            let ground_y = world
+            let origin_pos = caller_session
+                .and_then(|s| world.players.iter().find(|(_, o, _, _, _, _, _)| o.0 == s))
+                .map_or(raw_pos, |(_, _, tf, _, _, _, _)| {
+                    glam::DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z)
+                });
+            let spawn_pos = world
                 .world_view
                 .get(dimension)
                 .zip(world.blocks.as_deref())
-                .and_then(|(dim_view, blocks_ref)| {
+                .map_or(raw_pos, |(dim_view, blocks_ref)| {
                     let query = McrsWorldVoxelQuery {
                         view: &dim_view,
                         blocks: blocks_ref,
                         tick_broken: Some(&world.tick_broken.0),
                     };
-                    query.surface_height_below(raw_pos.x, raw_pos.y + 2.0, raw_pos.z, 8.0)
-                })
-                .unwrap_or(raw_pos.y);
-            let spawn_pos = glam::DVec3::new(raw_pos.x, ground_y, raw_pos.z);
+                    crate::npc_plugin::resolve_safe_npc_spawn_pos(
+                        Some(&query),
+                        origin_pos,
+                        raw_pos.x,
+                        raw_pos.z,
+                    )
+                });
             let npc_id = spawn_tactical_npc(
                 &mut commands,
                 &mut world.next_ids,
@@ -1102,25 +1109,29 @@ fn run_s0_command(
             for (armor, weapon, role, lat_off, fwd_off) in squad_spec {
                 let raw_x = base_pos.x + fwd_x * fwd_off + right_x * lat_off;
                 let raw_z = base_pos.z + fwd_z * fwd_off + right_z * lat_off;
-                let ground_y = world
+                let spawn_pos = world
                     .world_view
                     .get(dimension)
                     .zip(world.blocks.as_deref())
-                    .and_then(|(dim_view, blocks_ref)| {
+                    .map_or(glam::DVec3::new(raw_x, base_pos.y, raw_z), |(dim_view, blocks_ref)| {
                         let query = McrsWorldVoxelQuery {
                             view: &dim_view,
                             blocks: blocks_ref,
                             tick_broken: Some(&world.tick_broken.0),
                         };
-                        query.surface_height_below(raw_x, base_pos.y + 3.0, raw_z, 10.0)
-                    })
-                    .unwrap_or(base_pos.y);
+                        crate::npc_plugin::resolve_safe_npc_spawn_pos(
+                            Some(&query),
+                            base_pos,
+                            raw_x,
+                            raw_z,
+                        )
+                    });
                 spawn_tactical_npc(
                     &mut commands,
                     &mut world.next_ids,
                     &mut world.packets,
                     &sessions,
-                    glam::DVec3::new(raw_x, ground_y, raw_z),
+                    spawn_pos,
                     spawn_yaw,
                     armor,
                     weapon,

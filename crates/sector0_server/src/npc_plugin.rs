@@ -4,6 +4,8 @@ use bevy_ecs::entity::Entity;
 use bevy_ecs::message::MessageWriter;
 use bevy_ecs::prelude::{Added, Commands, IntoScheduleConfigs, Local, Query, Res, Single, With};
 use mcrs_minecraft_block::definition::Blocks;
+use mcrs_minecraft_volume::BlockVolume;
+use mcrs_voxel::{BlockPos, BlockStateId};
 use mcrs_minecraft_engine_player::player_network_id;
 use mcrs_minecraft_engine_shared::OutboundPlayerPacket;
 use mcrs_minecraft_engine_world::entity::physics::Transform;
@@ -255,13 +257,13 @@ impl NpcWeaponPreset {
 
     pub fn base_spread_rad(self) -> f32 {
         match self {
-            Self::None => 0.08,
-            Self::Ak12 => 0.068,
-            Self::M4a1 => 0.060,
-            Self::Awm => 0.028,
-            Self::Svds => 0.038,
-            Self::Glock17 => 0.088,
-            Self::Deagle => 0.074,
+            Self::None => 0.11,
+            Self::Ak12 => 0.098,
+            Self::M4a1 => 0.088,
+            Self::Awm => 0.044,
+            Self::Svds => 0.056,
+            Self::Glock17 => 0.118,
+            Self::Deagle => 0.100,
         }
     }
 
@@ -345,10 +347,10 @@ impl NpcAiRole {
 
     pub fn move_speeds_mps(self) -> (f32, f32) {
         match self {
-            Self::Assault => (2.45, 3.45),
-            Self::Suppressor => (2.05, 2.85),
-            Self::Flanker => (2.65, 3.95),
-            Self::Marksman => (2.15, 3.10),
+            Self::Assault => (3.55, 5.35),
+            Self::Suppressor => (3.10, 4.75),
+            Self::Flanker => (3.85, 5.75),
+            Self::Marksman => (3.30, 5.05),
         }
     }
 
@@ -386,6 +388,8 @@ pub struct NpcAiState {
     pub fire_cooldown_s: f32,
     pub burst_pause_s: f32,
     pub reaction_timer_s: f32,
+    pub aim_settle_s: f32,
+    pub target_crouching: bool,
     pub mag_rounds: u8,
     pub reload_timer_s: f32,
     pub strafe_sign: f32,
@@ -425,8 +429,10 @@ impl NpcAiState {
             hide_timer_s: 0.0,
             burst_remaining: 0,
             fire_cooldown_s: 0.25,
-            burst_pause_s: 0.2,
+            burst_pause_s: 0.35,
             reaction_timer_s: 0.0,
+            aim_settle_s: 0.55,
+            target_crouching: false,
             mag_rounds: weapon.mag_capacity(),
             reload_timer_s: 0.0,
             strafe_sign: if npc_id.is_multiple_of(2) { 1.0 } else { -1.0 },
@@ -574,7 +580,8 @@ impl RagdollNpc {
             return;
         }
         if !self.ai.alerted {
-            self.ai.reaction_timer_s = self.ai.reaction_timer_s.max(0.45);
+            self.ai.reaction_timer_s = self.ai.reaction_timer_s.max(0.65);
+            self.ai.aim_settle_s = self.ai.aim_settle_s.max(0.55);
         }
         self.ai.alerted = true;
         self.ai.hurt_recently_s = 5.5;
@@ -1797,6 +1804,111 @@ fn send_existing_npcs_to_joined_players(
     }
 }
 
+/// Returns the exact top collision surface Y (supporting half-slabs at `+0.5`, stairs, and full blocks
+/// at `+1.0`) for a single block `(bx, by, bz)`, or `None` if passable/air.
+fn block_collision_top_y(q: &McrsWorldVoxelQuery<'_>, bx: i32, by: i32, bz: i32) -> Option<f64> {
+    if q.tick_broken
+        .is_some_and(|set| !set.is_empty() && set.contains(&[bx, by, bz]))
+    {
+        return None;
+    }
+    let state_id = q.view.block(BlockPos::new(bx, by, bz)).ok()?;
+    if state_id == BlockStateId::AIR {
+        return None;
+    }
+    let state = q.blocks.0.state(state_id);
+    let boxes = q.blocks.0.shape(state.collision_shape);
+    if boxes.is_empty() {
+        return None;
+    }
+    let mut max_y = 0.0_f64;
+    for b in boxes {
+        max_y = max_y.max(f64::from(b.max.y));
+    }
+    if max_y > 1e-3 {
+        Some(f64::from(by) + max_y)
+    } else {
+        None
+    }
+}
+
+/// Scans downward at `(x, z)` and 4 small foot-corner offsets (`±0.20 m`) using exact sub-voxel collision
+/// shapes so bots stand cleanly on half-slabs, stairs, and 1-block-thick floors without falling through.
+pub fn npc_ground_height_below(
+    q: &McrsWorldVoxelQuery<'_>,
+    x: f64,
+    y_start: f64,
+    z: f64,
+    max_drop: f64,
+) -> Option<f64> {
+    if !x.is_finite() || !y_start.is_finite() || !z.is_finite() || !max_drop.is_finite() || max_drop < 0.0 {
+        return None;
+    }
+    let probes = [
+        (x, z),
+        (x + 0.20, z + 0.20),
+        (x - 0.20, z + 0.20),
+        (x + 0.20, z - 0.20),
+        (x - 0.20, z - 0.20),
+    ];
+    let top_by = y_start.floor() as i32;
+    let min_by = (y_start - max_drop).floor() as i32;
+    let mut best_y: Option<f64> = None;
+
+    for (px, pz) in probes {
+        let bx = px.floor() as i32;
+        let bz = pz.floor() as i32;
+        for by in (min_by..=top_by).rev() {
+            let Some(surf_y) = block_collision_top_y(q, bx, by, bz) else {
+                continue;
+            };
+            if surf_y > y_start + 0.08 {
+                continue;
+            }
+            if y_start - surf_y > max_drop + 0.08 {
+                break;
+            }
+            // Ensure head/waist clearance above `surf_y` so we don't pick a surface sealed inside a wall.
+            let above_by = (surf_y + 0.25).floor() as i32;
+            let head_by = (surf_y + 1.25).floor() as i32;
+            let above_blocked = above_by != by
+                && block_collision_top_y(q, bx, above_by, bz)
+                    .is_some_and(|ay| ay > surf_y + 0.35);
+            let head_blocked = block_collision_top_y(q, bx, head_by, bz).is_some();
+            if above_blocked || head_blocked {
+                continue;
+            }
+            best_y = Some(best_y.map_or(surf_y, |cur| cur.max(surf_y)));
+            break;
+        }
+    }
+    best_y
+}
+
+/// Resolves a floor-safe, wall-free NPC spawn position near `(target_x, target_z)` stepping back toward
+/// `origin` if blocked or over a void, using exact half-slab/stair ground shapes.
+pub fn resolve_safe_npc_spawn_pos(
+    query: Option<&McrsWorldVoxelQuery<'_>>,
+    origin: glam::DVec3,
+    target_x: f64,
+    target_z: f64,
+) -> glam::DVec3 {
+    let Some(q) = query else {
+        return glam::DVec3::new(target_x, origin.y, target_z);
+    };
+    for frac in [1.0_f64, 0.75, 0.50, 0.25, 0.0] {
+        let cx = origin.x + (target_x - origin.x) * frac;
+        let cz = origin.z + (target_z - origin.z) * frac;
+        if let Some(gy) = npc_ground_height_below(q, cx, origin.y + 1.25, cz, 4.5)
+            && !is_npc_footprint_blocked(q, cx, gy + 0.02, cz, 0.36)
+        {
+            return glam::DVec3::new(cx, gy, cz);
+        }
+    }
+    let gy = npc_ground_height_below(q, origin.x, origin.y + 1.25, origin.z, 4.5).unwrap_or(origin.y);
+    glam::DVec3::new(origin.x, gy, origin.z)
+}
+
 fn integrate_npc_ground_motion(
     npc: &mut RagdollNpc,
     query: Option<&McrsWorldVoxelQuery<'_>>,
@@ -1810,17 +1922,19 @@ fn integrate_npc_ground_motion(
     }
     npc.vel = clamp_vec3_len(npc.vel, MAX_NPC_SPEED_MPS);
     let ground_before =
-        query.and_then(|q| q.surface_height_below(npc.pos.x, npc.pos.y + 0.75, npc.pos.z, 6.0));
-    let grounded = ground_before.is_some_and(|gy| npc.pos.y <= gy + 0.04 && npc.vel.y <= 0.05);
+        query.and_then(|q| npc_ground_height_below(q, npc.pos.x, npc.pos.y + 0.65, npc.pos.z, 6.0));
+    let grounded = ground_before.is_some_and(|gy| npc.pos.y <= gy + 0.06 && npc.vel.y <= 0.05);
 
     if grounded {
         npc.vel.y = 0.0;
-        let damp = (1.0 - friction_per_s * dt).clamp(0.0, 1.0);
-        npc.vel.x *= damp;
-        npc.vel.z *= damp;
-        if npc.vel.x.hypot(npc.vel.z) < 0.05 {
-            npc.vel.x = 0.0;
-            npc.vel.z = 0.0;
+        if !npc.ai.actively_steering {
+            let damp = (1.0 - friction_per_s * dt).clamp(0.0, 1.0);
+            npc.vel.x *= damp;
+            npc.vel.z *= damp;
+            if npc.vel.x.hypot(npc.vel.z) < 0.05 {
+                npc.vel.x = 0.0;
+                npc.vel.z = 0.0;
+            }
         }
     } else {
         npc.vel.y -= GRAVITY_MPS2 * dt;
@@ -1833,15 +1947,21 @@ fn integrate_npc_ground_motion(
 
     if let Some(q) = query {
         let wall_r = NPC_WALL_CLEARANCE_M;
+        let mut stepped_up = false;
+
         let x_blocked = is_npc_footprint_blocked(q, next_x, npc.pos.y, npc.pos.z, wall_r);
         if !x_blocked {
             npc.pos.x = next_x;
         } else if npc.ai.actively_steering
-            && !is_npc_footprint_blocked(q, next_x, npc.pos.y + 1.02, npc.pos.z, wall_r)
+            && let Some(step_gy) = npc_ground_height_below(q, next_x, npc.pos.y + 1.08, npc.pos.z, 1.05)
+            && step_gy > npc.pos.y + 0.04
+            && step_gy <= npc.pos.y + 1.05
+            && !is_npc_footprint_blocked(q, next_x, step_gy + 0.02, npc.pos.z, wall_r)
         {
-            // Clean 1-block step-up over trenches, curbs, and low cover (only when full body clears above!).
             npc.pos.x = next_x;
-            npc.pos.y += 1.02;
+            npc.pos.y = step_gy;
+            npc.vel.y = 0.0;
+            stepped_up = true;
         } else {
             npc.vel.x = 0.0;
         }
@@ -1850,18 +1970,26 @@ fn integrate_npc_ground_motion(
         if !z_blocked {
             npc.pos.z = next_z;
         } else if npc.ai.actively_steering
-            && !is_npc_footprint_blocked(q, npc.pos.x, npc.pos.y + 1.02, next_z, wall_r)
+            && let Some(step_gy) = npc_ground_height_below(q, npc.pos.x, npc.pos.y + 1.08, next_z, 1.05)
+            && step_gy > npc.pos.y + 0.04
+            && step_gy <= npc.pos.y + 1.05
+            && !is_npc_footprint_blocked(q, npc.pos.x, step_gy + 0.02, next_z, wall_r)
         {
             npc.pos.z = next_z;
-            npc.pos.y += 1.02;
+            npc.pos.y = step_gy;
+            npc.vel.y = 0.0;
+            stepped_up = true;
         } else {
             npc.vel.z = 0.0;
         }
-        push_npc_clear_of_walls(q, &mut npc.pos, wall_r);
-        npc.pos.y = next_y.max(npc.pos.y - 0.5);
 
-        if let Some(gy) = q.surface_height_below(npc.pos.x, npc.pos.y + 0.75, npc.pos.z, 6.0) {
-            if npc.pos.y <= gy + 0.02 && npc.vel.y <= 0.0 {
+        push_npc_clear_of_walls(q, &mut npc.pos, wall_r);
+        if !stepped_up {
+            npc.pos.y = next_y;
+        }
+
+        if let Some(gy) = npc_ground_height_below(q, npc.pos.x, npc.pos.y + 0.65, npc.pos.z, 6.0) {
+            if npc.pos.y <= gy + 0.04 && npc.vel.y <= 0.0 {
                 npc.pos.y = gy;
                 npc.vel.y = 0.0;
             } else if npc.pos.y < gy {
@@ -1879,7 +2007,7 @@ fn integrate_npc_ground_motion(
 
 fn clamp_pos_to_ground(npc: &mut RagdollNpc, query: Option<&McrsWorldVoxelQuery<'_>>) {
     if let Some(q) = query
-        && let Some(gy) = q.surface_height_below(npc.pos.x, npc.pos.y + 0.75, npc.pos.z, 6.0)
+        && let Some(gy) = npc_ground_height_below(q, npc.pos.x, npc.pos.y + 0.65, npc.pos.z, 6.0)
     {
         npc.pos.y = gy;
         npc.vel.y = 0.0;
@@ -1891,10 +2019,10 @@ const AI_SQUAD_COMMS_RANGE_M: f64 = 48.0;
 const AI_SQUAD_SEPARATION_M: f64 = 2.35;
 const AI_MEMORY_TIMEOUT_S: f32 = 16.0;
 const AI_RELOAD_DURATION_S: f32 = 2.35;
-const AI_TURN_RATE_RAD_S: f32 = 3.6;
+const AI_TURN_RATE_RAD_S: f32 = 2.7;
 
-/// Full horizontal player-width AABB collision probe (`±radius` at foot, torso, and head) so NPCs
-/// never walk into wall surfaces or let shoulders/weapons clip visually into solid blocks.
+/// Full horizontal player-width AABB collision probe using exact sub-voxel block shapes so bots
+/// smoothly step onto half-slabs & stairs without wedging into walls or floating on stair edges.
 fn is_npc_footprint_blocked(
     q: &McrsWorldVoxelQuery<'_>,
     x: f64,
@@ -1906,15 +2034,13 @@ fn is_npc_footprint_blocked(
     let max_bx = (x + radius).floor() as i32;
     let min_bz = (z - radius).floor() as i32;
     let max_bz = (z + radius).floor() as i32;
-    let y_levels = [
-        (y + 0.18).floor() as i32,
-        (y + 0.95).floor() as i32,
-        (y + 1.65).floor() as i32,
-    ];
-    for &by in &y_levels {
+    // Start foot probe at y + 0.56 so half-slabs/stairs underfoot never falsely wall-block walking up steps.
+    let probe_ys = [y + 0.56, y + 1.05, y + 1.62];
+    for &py in &probe_ys {
+        let by = py.floor() as i32;
         for bx in min_bx..=max_bx {
             for bz in min_bz..=max_bz {
-                if is_block_solid(q.view, q.blocks, q.tick_broken, bx, by, bz) {
+                if block_collision_top_y(q, bx, by, bz).is_some_and(|top_y| top_y > py) {
                     return true;
                 }
             }
@@ -1968,7 +2094,42 @@ fn turn_yaw_toward(current: f32, target: f32, max_step: f32) -> f32 {
     }
 }
 
-/// Fast voxel line-of-sight probe between two world points (respects broken blocks).
+/// Exact sub-voxel point-in-solid check for NPC LOS and muzzle anti-wall-clip guards.
+fn is_point_in_solid_block(q: &McrsWorldVoxelQuery<'_>, p: glam::DVec3) -> bool {
+    let bx = p.x.floor() as i32;
+    let by = p.y.floor() as i32;
+    let bz = p.z.floor() as i32;
+    if q.tick_broken
+        .is_some_and(|set| !set.is_empty() && set.contains(&[bx, by, bz]))
+    {
+        return false;
+    }
+    let Ok(state_id) = q.view.block(BlockPos::new(bx, by, bz)) else {
+        return false;
+    };
+    if state_id == BlockStateId::AIR {
+        return false;
+    }
+    let state = q.blocks.0.state(state_id);
+    let boxes = q.blocks.0.shape(state.collision_shape);
+    if boxes.is_empty() {
+        return false;
+    }
+    let lx = (p.x - f64::from(bx)) as f32;
+    let ly = (p.y - f64::from(by)) as f32;
+    let lz = (p.z - f64::from(bz)) as f32;
+    boxes.iter().any(|b| {
+        lx >= b.min.x
+            && lx <= b.max.x
+            && ly >= b.min.y
+            && ly <= b.max.y
+            && lz >= b.min.z
+            && lz <= b.max.z
+    })
+}
+
+/// Fine-grained sub-voxel line-of-sight probe between two world points (respects broken blocks, slabs,
+/// stairs, closed doors, and thin walls so bots NEVER see or shoot through solid walls).
 pub(crate) fn has_voxel_los(
     query: Option<&McrsWorldVoxelQuery<'_>>,
     from: glam::DVec3,
@@ -1979,23 +2140,16 @@ pub(crate) fn has_voxel_los(
     };
     let delta = to - from;
     let dist = delta.length();
-    if !dist.is_finite() || dist <= 0.35 {
+    if !dist.is_finite() || dist <= 0.12 {
         return true;
     }
     let dir = delta / dist;
-    let step = 0.45_f64;
-    let mut t = 0.45_f64;
-    let max_t = (dist - 0.30).max(0.0);
-    while t < max_t {
+    let step = 0.18_f64;
+    let mut t = 0.14_f64;
+    let max_t = (dist - 0.10).max(0.0);
+    while t <= max_t {
         let p = from + dir * t;
-        if is_block_solid(
-            q.view,
-            q.blocks,
-            q.tick_broken,
-            p.x.floor() as i32,
-            p.y.floor() as i32,
-            p.z.floor() as i32,
-        ) {
+        if is_point_in_solid_block(q, p) {
             return false;
         }
         t += step;
@@ -2180,6 +2334,7 @@ fn fire_npc_bullet(
     packets: &mut MessageWriter<OutboundPlayerPacket>,
     peer_positions: &[(PlayerSession, glam::DVec3)],
     weapon_registry: &WeaponServerRegistry,
+    voxel_query: Option<&McrsWorldVoxelQuery<'_>>,
     npc_entity: Entity,
     npc: &mut RagdollNpc,
     target_world: glam::DVec3,
@@ -2211,8 +2366,19 @@ fn fire_npc_bullet(
         0.0,
         f64::from(npc.yaw_rad.sin()),
     );
-    let muzzle = npc.pos + glam::DVec3::new(0.0, eye_y, 0.0) + fwd * 0.55 + right * 0.14;
-    let aim_target = target_world + glam::DVec3::new(0.0, 1.18, 0.0);
+    let eye = npc.pos + glam::DVec3::new(0.0, eye_y, 0.0);
+    let muzzle = eye + fwd * 0.55 + right * 0.14;
+    // Aim strictly at center/lower torso (NEVER at head height — prevents unfair headshots, especially when crouching!).
+    let aim_y = if npc.ai.target_crouching { 0.58 } else { 0.88 };
+    let aim_target = target_world + glam::DVec3::new(0.0, aim_y, 0.0);
+    // Strict anti-wall-shoot guard: NEVER let a wall-pressed bot poke its muzzle through a wall or fire without clear LOS!
+    if let Some(q) = voxel_query
+        && (is_point_in_solid_block(q, muzzle)
+            || !has_voxel_los(Some(q), eye, muzzle)
+            || !has_voxel_los(Some(q), muzzle, aim_target))
+    {
+        return false;
+    }
     let raw_aim = aim_target - muzzle;
     if raw_aim.length_squared() < 1e-4 {
         return false;
@@ -2220,12 +2386,12 @@ fn fire_npc_bullet(
     let base_dir = raw_aim.normalize();
 
     let role_spread_mult = match npc.ai.role {
-        NpcAiRole::Marksman => 0.68,
-        NpcAiRole::Suppressor => 1.38,
-        NpcAiRole::Flanker => 1.15,
-        NpcAiRole::Assault => 1.05,
+        NpcAiRole::Marksman => 0.72,
+        NpcAiRole::Suppressor => 1.42,
+        NpcAiRole::Flanker => 1.20,
+        NpcAiRole::Assault => 1.10,
     };
-    let crouch_mult = if crouching { 0.80 } else { 1.0 };
+    let crouch_mult = if crouching { 0.84 } else { 1.0 };
     let fatigue_mult = if npc.stamina.arm_exhausted { 1.38 } else { 1.0 };
     let move_mult = if npc.vel.x.hypot(npc.vel.z) > 0.35 {
         1.35
@@ -2251,7 +2417,8 @@ fn fire_npc_bullet(
             * (0.75 + 0.25 * med_recoil_mult),
     );
     let sx = f64::from(npc.ai.range_f32(-1.0, 1.0)) * spread;
-    let sy = f64::from(npc.ai.range_f32(-1.0, 1.0)) * spread * 0.75;
+    // Slight downward vertical spread bias keeps stray rounds off the player's head.
+    let sy = f64::from(npc.ai.range_f32(-0.90, 0.45)) * spread * 0.55;
     let sz = f64::from(npc.ai.range_f32(-1.0, 1.0)) * spread;
     let dir = (base_dir + glam::DVec3::new(sx, sy, sz)).normalize_or(base_dir);
 
@@ -2486,7 +2653,7 @@ pub fn step_npc_tactical_ai(
         // 1) Scan for living Survival-mode players using true vision cone + stealth-respecting hearing.
         let detect_range = npc.ai.role.detect_range_m();
         let eye_pos = npc.pos + glam::DVec3::new(0.0, 1.55, 0.0);
-        let mut direct_target: Option<(glam::DVec3, f64, bool)> = None;
+        let mut direct_target: Option<(glam::DVec3, f64, bool, bool)> = None;
         for &target in &survival_targets {
             let tpos = target.pos;
             let d = (tpos - npc.pos).length();
@@ -2504,20 +2671,24 @@ pub fn step_npc_tactical_ai(
                 target.crouching,
                 target.horiz_speed_mps,
                 has_los,
-            ) && direct_target.is_none_or(|(_, bd, _)| d < bd)
+            ) && direct_target.is_none_or(|(_, bd, _, _)| d < bd)
             {
-                direct_target = Some((tpos, d, has_los));
+                direct_target = Some((tpos, d, has_los, target.crouching));
             }
         }
 
-        if let Some((tpos, _, has_los_now)) = direct_target {
-            if !npc.ai.alerted || npc.ai.last_seen_age_s > 1.5 {
-                // Human startle / target-acquisition reaction time (~0.55..0.95 s) before opening fire.
-                let react = npc.ai.range_f32(0.55, 0.95);
+        if let Some((tpos, _, has_los_now, target_crouch)) = direct_target {
+            if !npc.ai.alerted {
+                // Human startle / target-acquisition reaction time (~0.80..1.30 s) on initial spot.
+                let react = npc.ai.range_f32(0.80, 1.30);
+                npc.ai.reaction_timer_s = npc.ai.reaction_timer_s.max(react);
+            } else if npc.ai.last_seen_age_s > 1.5 {
+                let react = npc.ai.range_f32(0.60, 1.00);
                 npc.ai.reaction_timer_s = npc.ai.reaction_timer_s.max(react);
             }
             npc.ai.alerted = true;
             npc.ai.last_known_target = Some(tpos);
+            npc.ai.target_crouching = target_crouch;
             if has_los_now {
                 npc.ai.last_seen_age_s = 0.0;
             } else {
@@ -2785,7 +2956,7 @@ pub fn step_npc_tactical_ai(
                 0.0,
                 dir_to.x * npc.ai.strafe_sign,
             );
-            let has_los = direct_target.is_some_and(|(_, _, los)| los);
+            let has_los = direct_target.is_some_and(|(_, _, los, _)| los);
 
             // Periodically flip strafe/flank side so movement feels organic.
             if npc.ai.repath_timer_s <= 0.0 {
@@ -2883,14 +3054,22 @@ pub fn step_npc_tactical_ai(
                 turn_yaw_toward(npc.yaw_rad, desired_aim_yaw, AI_TURN_RATE_RAD_S * dt);
             aiming = npc.weapon_preset != NpcWeaponPreset::None;
 
-            // Fire real ballistic rounds according to role burst cadence!
-            let can_suppress_blind =
-                npc.ai.role == NpcAiRole::Suppressor && npc.ai.last_seen_age_s < 2.8;
-            let yaw_aligned = wrap_angle_rad(desired_aim_yaw - npc.yaw_rad).abs() < 0.32;
+            // Fire real ballistic rounds according to role burst cadence — ONLY with clear line-of-sight AND
+            // after turning squarely onto the target (< 5.7 deg) AND settling aim for 0.45..0.78 s!
+            let yaw_aligned = wrap_angle_rad(desired_aim_yaw - npc.yaw_rad).abs() < 0.10;
+            if aiming && yaw_aligned && has_los {
+                // Drop sprint flag while actively shouldering/firing so the bot visually aims straight at target.
+                flags &= !NPC_AI_FLAG_SPRINTING;
+                npc.ai.aim_settle_s = (npc.ai.aim_settle_s - dt).max(0.0);
+            } else {
+                let fresh_settle = npc.ai.range_f32(0.45, 0.78);
+                npc.ai.aim_settle_s = npc.ai.aim_settle_s.max(fresh_settle);
+            }
             if aiming
                 && yaw_aligned
-                && (has_los || can_suppress_blind)
+                && has_los
                 && npc.ai.reaction_timer_s <= 0.0
+                && npc.ai.aim_settle_s <= 0.0
                 && npc.ai.reload_timer_s <= 0.0
                 && npc.ai.burst_pause_s <= 0.0
                 && npc.ai.fire_cooldown_s <= 0.0
@@ -2915,6 +3094,7 @@ pub fn step_npc_tactical_ai(
                             &mut packets,
                             &peer_positions,
                             reg,
+                            voxel_query.as_ref(),
                             npc_entity,
                             &mut npc,
                             threat_pos,
@@ -2977,7 +3157,7 @@ pub fn step_npc_tactical_ai(
         // Step exact same PlayerStaminaState as players (leg drain when sprinting, arm drain when aiming, recovery when resting).
         let is_sprinting_now = (flags & NPC_AI_FLAG_SPRINTING) != 0;
         let is_moving_now = npc.vel.x.hypot(npc.vel.z) > 0.25;
-        let is_aiming_now = (aiming && !crouching) || (aiming && direct_target.is_some());
+        let is_aiming_now = (aiming && !crouching && !is_sprinting_now) || (aiming && direct_target.is_some() && !is_sprinting_now);
         let combat_ads_held = is_aiming_now && npc.ai.reload_timer_s <= 0.0;
         let combat_bleeding = npc.medical.any_bleeding();
         let combat_gear_kg = npc.stamina.total_gear_kg;

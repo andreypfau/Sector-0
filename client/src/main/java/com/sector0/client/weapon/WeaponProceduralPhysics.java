@@ -980,7 +980,7 @@ public final class WeaponProceduralPhysics {
 
 		float normStrafe = Float.isFinite(strafeMps) ? Math.clamp(strafeMps / 4.3f, -1.25f, 1.25f) : 0.0f;
 		float normFwd = Float.isFinite(forwardMps) ? Math.clamp(forwardMps / 5.5f, -1.0f, 1.25f) : 0.0f;
-		float moveAlpha = 1.0f - (float) Math.exp(-dtS / 0.085f);
+		float moveAlpha = 1.0f - (float) Math.exp(-dtS / 0.115f);
 		strafeSmooth += (normStrafe - strafeSmooth) * moveAlpha;
 		forwardSmooth += (normFwd - forwardSmooth) * moveAlpha;
 
@@ -1074,10 +1074,11 @@ public final class WeaponProceduralPhysics {
 		cameraBobOffsetYM = ((cos2Bob - 1.0f) * (0.014f + 0.016f * sprintBlend01) * strideAmp
 			+ (cos2Crawl - 1.0f) * 0.0045f * crawlCamScale
 			+ landingDipYM * 1.25f) * adsDamp;
+		float strafeCamRoll = -strafeSmooth * ((0.95f + 0.60f * adsBobBlend01) * mountDamp * rollDamp);
 		cameraBobRollDeg = (sinBob * (0.46f + 0.72f * sprintBlend01) * strideAmp
-			+ sinCrawl * 1.05f * crawlCamScale
-			- strafeSmooth * (0.95f * mountDamp * rollDamp))
-			* (1.0f - adsBobBlend01 * 0.44f);
+			+ sinCrawl * 1.05f * crawlCamScale)
+			* (1.0f - adsBobBlend01 * 0.44f)
+			+ strafeCamRoll;
 		cameraPitchKickDeg = camPitchKickDeg * (1.0f - adsBobBlend01 * 0.45f) * rollDamp;
 	}
 

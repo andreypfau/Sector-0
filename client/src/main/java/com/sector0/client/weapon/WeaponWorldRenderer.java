@@ -656,11 +656,11 @@ public final class WeaponWorldRenderer {
 		float strafe = phys.strafeSmooth();
 		float fwd = phys.forwardSmooth();
 		float kinMask = (1.0f - custT) * mountScale * (1.0f - crawlT) * (1.0f - proneT * 0.45f);
-		posX -= strafe * Mth.lerp(adsT, 0.023f, 0.0052f) * kinMask;
-		posZ += fwd * Mth.lerp(adsT, 0.012f, 0.0032f) * kinMask;
+		posX -= strafe * Mth.lerp(adsT, 0.023f, 0.0082f) * kinMask;
+		posZ += fwd * Mth.lerp(adsT, 0.012f, 0.0038f) * kinMask;
 		posY += phys.verticalLagYM() * (1.0f - adsT * 0.56f) * (1.0f - custT) * (1.0f - crawlT * 0.90f);
-		rotRoll -= strafe * Mth.lerp(adsT, 4.4f, 1.15f) * kinMask;
-		rotYaw -= strafe * Mth.lerp(adsT, 1.8f, 0.45f) * kinMask;
+		rotRoll -= strafe * Mth.lerp(adsT, 4.4f, 2.85f) * kinMask;
+		rotYaw -= strafe * Mth.lerp(adsT, 1.8f, 0.85f) * kinMask;
 		rotPitch += phys.verticalLagPitchDeg() * (1.0f - adsT * 0.62f) * (1.0f - custT) * (1.0f - crawlT * 0.90f);
 
 		// Spring-damped mouse-turn inertia + organic living idle breathing micro-motion
@@ -1037,19 +1037,27 @@ public final class WeaponWorldRenderer {
 			}
 		}
 
-		// Record world-space muzzle tip & ejection port for server WeaponFireRequest & Phase 6 VFX
-		if (dynamicMuzzleLocalM == null) {
-			Matrix4f baseMuzzleGeo = resolveAnchorFrameGeo(rifleAssets.geo(), rawBaseBones, "muzzle_point");
-			if (baseMuzzleGeo != null) {
-				dynamicMuzzleLocalM = new Vector3f();
-				new Matrix4f(mirrorScale).mul(baseMuzzleGeo).transformPosition(dynamicMuzzleLocalM);
+		// Record world-space muzzle tip, live animated barrel forward axis (tracking run/reload/recoil/retract bone tilts!),
+		// and ejection port for server WeaponFireRequest & tactical flashlight/laser alignment.
+		Matrix4f baseMuzzleGeo = resolveAnchorFrameGeo(rifleAssets.geo(), rawBaseBones, "muzzle_point");
+		if (dynamicMuzzleLocalM == null && baseMuzzleGeo != null) {
+			dynamicMuzzleLocalM = new Vector3f();
+			new Matrix4f(mirrorScale).mul(baseMuzzleGeo).transformPosition(dynamicMuzzleLocalM);
+		}
+		Vector3f muzzleFwdLocal = new Vector3f(0.0f, 0.0f, -1.0f);
+		if (baseMuzzleGeo != null) {
+			new Matrix4f(mirrorScale).mul(baseMuzzleGeo).transformDirection(muzzleFwdLocal);
+			if (muzzleFwdLocal.lengthSquared() > 1e-6f) {
+				muzzleFwdLocal.normalize();
+			} else {
+				muzzleFwdLocal.set(0.0f, 0.0f, -1.0f);
 			}
 		}
 		if (mc != null && mc.gameRenderer != null && mc.gameRenderer.mainCamera() != null) {
 			Camera cam = mc.gameRenderer.mainCamera();
 			float fovRatio = resolveHandToWorldFovRatio(mc);
 			if (dynamicMuzzleLocalM != null) {
-				updateWorldMuzzleFromViewPose(cam, fovRatio, weaponViewPose, dynamicMuzzleLocalM, ws);
+				updateWorldMuzzleFromViewPose(cam, fovRatio, weaponViewPose, dynamicMuzzleLocalM, muzzleFwdLocal, ws);
 			}
 			Matrix4f ejectGeo = resolveAnchorFrameGeo(rifleAssets.geo(), rawBaseBones, "eject_port");
 			if (ejectGeo != null) {
@@ -3504,6 +3512,10 @@ public final class WeaponWorldRenderer {
 		if (phys.sprintBlend01() > 0.25f && !ws.isReloading() && ws.actionAnim() != WeaponActionAnim.BOLT_CYCLE) {
 			return "run_loop";
 		}
+		if (ws.isReloading()) {
+			// Keep base clip steady during reload so direction changes never yank or snap the rifle while procedural bob carries walk sway.
+			return ws.getLocalStance() == PlayerStance.CROUCHING ? "crouch_idle" : "idle";
+		}
 		if (ws.adsProgress01() > 0.5f && phys.walkBobStrength01() > 0.15f) {
 			return "walk_aiming";
 		}
@@ -4350,11 +4362,12 @@ public final class WeaponWorldRenderer {
 		float fovRatio,
 		Matrix4f weaponViewPose,
 		Vector3f muzzleLocalM,
+		Vector3f muzzleFwdLocal,
 		WeaponClientState ws
 	) {
 		Vector3f muzzleView = new Vector3f(muzzleLocalM);
 		weaponViewPose.transformPosition(muzzleView);
-		Vector3f fwdView = new Vector3f(0.0f, 0.0f, -1.0f);
+		Vector3f fwdView = muzzleFwdLocal != null ? new Vector3f(muzzleFwdLocal) : new Vector3f(0.0f, 0.0f, -1.0f);
 		weaponViewPose.transformDirection(fwdView);
 		if (fwdView.lengthSquared() > 1e-6f) {
 			fwdView.normalize();
