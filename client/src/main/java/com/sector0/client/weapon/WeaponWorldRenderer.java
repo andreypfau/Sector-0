@@ -2711,10 +2711,8 @@ public final class WeaponWorldRenderer {
 			: (float) Math.toRadians(-14.0f);
 		motions.put("fire_selector", new BoneMotion(0, 0, 0, selRad, 0, 0));
 
-		// M4 ejection port dust cover opens on first shot
-		if (WeaponAssetRegistry.ID_M4A1_BLOCK2.equals(rifleAssets.id()) && ws.isEjectPortFlapOpen()) {
-			motions.put("eject_port_flap", new BoneMotion(0, 0, 0, 0, 0, (float) Math.toRadians(-110.0f)));
-		}
+		// M4 ejection port dust cover is modeled open downward at rest so the brass bolt stays visible;
+		// fire/draw_first clips apply subtle flutter without swinging it back across the port.
 
 		return motions;
 	}

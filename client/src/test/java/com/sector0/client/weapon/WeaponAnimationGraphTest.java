@@ -1,5 +1,8 @@
 package com.sector0.client.weapon;
 
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.sector0.client.medical.MedicalAssetRegistry.AnimationClip;
 import com.sector0.client.medical.MedicalAssetRegistry.GeoAnimationSet;
 import com.sector0.client.medical.MedicalAssetRegistry.LerpMode;
@@ -340,18 +343,26 @@ final class WeaponAnimationGraphTest {
 				relGraph.triggerActionWithTargetDuration(clipName, 0.06f, clip.lengthSec());
 				boolean sawPrimaryHidden = false;
 				boolean sawExtraVisible = false;
-				for (int step = 0; step < 30; step++) {
-					WeaponAnimationGraph.EvaluatedPose pose = relGraph.stepAndEvaluate(anims, clip.lengthSec() / 30.0f, 0.0f);
+				// Fine-step (10 ms) check ensures zero single-frame dual-mag overlap and clean hand lock
+				int steps = Math.max(40, (int) Math.ceil(clip.lengthSec() / 0.01f));
+				float stepDt = clip.lengthSec() / (float) steps;
+				for (int step = 0; step < steps; step++) {
+					WeaponAnimationGraph.EvaluatedPose pose = relGraph.stepAndEvaluate(anims, stepDt, 0.0f);
 					if (!relGraph.isActionActive()) {
 						break;
 					}
 					float p = relGraph.lastActionProgress01();
 					boolean primaryHidden = WeaponWorldRenderer.isBoneScaleHidden(pose.boneMotions().get("slot_mag"));
+					assertFalse(!primaryHidden && pose.showExtraMag(),
+						rifle + " " + clipName + " dual-visible slot_mag + slot_mag_extra overlap at p=" + p);
 					if (primaryHidden) {
 						sawPrimaryHidden = true;
 					}
 					if (pose.showExtraMag()) {
 						sawExtraVisible = true;
+					}
+					if (step % 10 != 0) {
+						continue;
 					}
 					var rawBones = WeaponWorldRenderer.resolveRawGeoBones(geo, pose.boneMotions());
 					var targets = WeaponWorldRenderer.computeFirstPersonArmTargets(
@@ -390,18 +401,74 @@ final class WeaponAnimationGraphTest {
 		GeoAnimationSet m4Anims = GeoAnimationSet.parse(
 			Files.readString(repoRoot.resolve("assets/weapons/m4a1_block2/m4a1_block2.animation.json"))
 		);
+		GeoAnimationSet akAnims = GeoAnimationSet.parse(
+			Files.readString(repoRoot.resolve("assets/weapons/ak12_2023/ak12_2023.animation.json"))
+		);
+		// Verify 1:1 durations directly against weapons_catalog.json SSOT + [0, lengthSec()] bounds across all clips
+		JsonObject catalog = JsonParser.parseString(
+			Files.readString(repoRoot.resolve("assets/weapons/weapons_catalog.json"))
+		).getAsJsonObject();
+		float m4TacCatalog = 0.0f, m4DryCatalog = 0.0f, akTacCatalog = 0.0f, akDryCatalog = 0.0f;
+		for (JsonElement el : catalog.getAsJsonArray("weapons")) {
+			JsonObject w = el.getAsJsonObject();
+			String id = w.get("id").getAsString();
+			if ("m4a1_block2".equals(id)) {
+				m4TacCatalog = w.get("reload_tactical_s").getAsFloat();
+				m4DryCatalog = w.get("reload_dry_s").getAsFloat();
+			} else if ("ak12_2023".equals(id)) {
+				akTacCatalog = w.get("reload_tactical_s").getAsFloat();
+				akDryCatalog = w.get("reload_dry_s").getAsFloat();
+			}
+		}
+		assertTrue(m4TacCatalog > 0.0f && akDryCatalog > 0.0f, "Catalog reload durations must be present");
 		AnimationClip m4Tac = m4Anims.findClip("reload_tactical").orElseThrow();
-		assertEquals(1.95f, m4Tac.lengthSec(), 0.02f);
+		assertEquals(m4TacCatalog, m4Tac.lengthSec(), 0.02f);
+		assertEquals(m4DryCatalog, m4Anims.findClip("reload_empty").orElseThrow().lengthSec(), 0.02f);
+		assertEquals(akTacCatalog, akAnims.findClip("reload_tactical").orElseThrow().lengthSec(), 0.02f);
+		assertEquals(akDryCatalog, akAnims.findClip("reload_empty").orElseThrow().lengthSec(), 0.02f);
+		for (GeoAnimationSet rifleAnims : new GeoAnimationSet[] { m4Anims, akAnims }) {
+			assertEquals(WeaponClientState.DRAW_DURATION_S, rifleAnims.findClip("draw").orElseThrow().lengthSec(), 0.02f);
+			assertEquals(WeaponClientState.DRAW_FIRST_DURATION_S, rifleAnims.findClip("draw_first").orElseThrow().lengthSec(), 0.02f);
+			assertEquals(WeaponClientState.PUT_AWAY_DURATION_S, rifleAnims.findClip("put_away").orElseThrow().lengthSec(), 0.02f);
+			assertEquals(1.55f, rifleAnims.findClip("mag_check").orElseThrow().lengthSec(), 0.02f);
+			assertEquals(2.40f, rifleAnims.findClip("inspect").orElseThrow().lengthSec(), 0.02f);
+			for (String clipName : rifleAnims.clipNames()) {
+				AnimationClip c = rifleAnims.findClip(clipName).orElseThrow();
+				for (var bEntry : c.bones().entrySet()) {
+					var track = bEntry.getValue();
+					for (var kfs : List.of(track.rotationDeg(), track.position(), track.scale())) {
+						for (var kf : kfs) {
+							assertTrue(kf.timeSec() >= -1e-4f && kf.timeSec() <= c.lengthSec() + 1e-3f,
+								clipName + "." + bEntry.getKey() + " OOB keyframe t=" + kf.timeSec() + " len=" + c.lengthSec());
+						}
+					}
+				}
+				for (var sfx : c.soundEffects()) {
+					assertTrue(sfx.timeSec() >= -1e-4f && sfx.timeSec() <= c.lengthSec() + 1e-3f,
+						clipName + " OOB sound_effect " + sfx.effectId() + " t=" + sfx.timeSec() + " len=" + c.lengthSec());
+				}
+			}
+		}
 
-		// M4A1 tactical reload requested for 1.95 s runs at 1.0x (not distorted by AK-12's 2.15 s)
+		// M4A1 tactical reload: 1:1 native timing (3.65 s) AND dynamic extended-mag scaling (4.23 s, ~1.16x)
 		WeaponAnimationGraph g = new WeaponAnimationGraph();
-		g.triggerActionWithTargetDuration("reload_tactical", 0.06f, 1.95f);
-		for (int i = 0; i < 19; i++) {
+		g.triggerActionWithTargetDuration("reload_tactical", 0.06f, m4TacCatalog);
+		for (int i = 0; i < 36; i++) {
 			g.stepAndEvaluate(m4Anims, 0.10f, 0.0f);
 		}
-		assertTrue(g.isActionActive(), "M4A1 1.95s reload should still be active at 1.90 s");
+		assertTrue(g.isActionActive(), "M4A1 1:1 tactical reload should still be active at 3.60 s");
 		g.stepAndEvaluate(m4Anims, 0.10f, 0.0f);
-		assertFalse(g.isActionActive(), "M4A1 1.95s reload should complete cleanly by 2.00 s");
+		assertFalse(g.isActionActive(), "M4A1 1:1 tactical reload should complete cleanly by 3.70 s");
+
+		WeaponAnimationGraph gExt = new WeaponAnimationGraph();
+		float extReloadS = m4TacCatalog * 1.16f;
+		gExt.triggerActionWithTargetDuration("reload_tactical", 0.06f, extReloadS);
+		for (int i = 0; i < 42; i++) {
+			gExt.stepAndEvaluate(m4Anims, 0.10f, 0.0f);
+		}
+		assertTrue(gExt.isActionActive(), "M4A1 extended-mag reload should still be active at 4.20 s");
+		gExt.stepAndEvaluate(m4Anims, 0.10f, 0.0f);
+		assertFalse(gExt.isActionActive(), "M4A1 extended-mag reload should complete cleanly by 4.30 s");
 
 		// Base locomotion transition clips: idle -> run_start -> run_loop -> tac_sprint_start -> tac_sprint_loop -> run_end -> idle
 		WeaponAnimationGraph loc = new WeaponAnimationGraph();
@@ -433,17 +500,27 @@ final class WeaponAnimationGraphTest {
 		WeaponClientState ws = new WeaponClientState();
 		ws.syncHeldItemFromPlayer("ak12_2023", new String[] {"", "", "", "", "mag_ak12_30"}, 0, 0, 30, false, 1, 1, 9001L);
 		ws.drainPendingFoleyCues();
-		ws.startActionAnim(WeaponClientState.WeaponActionAnim.RELOAD_DRY, 2.85f);
-		GeoAnimationSet akAnims = GeoAnimationSet.parse(
-			Files.readString(repoRoot.resolve("assets/weapons/ak12_2023/ak12_2023.animation.json"))
-		);
+		ws.startActionAnim(WeaponClientState.WeaponActionAnim.RELOAD_DRY, 4.25f);
 		int totalCues = 0;
-		for (int i = 0; i < 60; i++) {
+		for (int i = 0; i < 88; i++) {
 			WeaponAnimationGraph.EvaluatedPose p = ws.animationGraph().stepAndEvaluate(akAnims, 0.05f, 0.0f);
 			ws.updateCameraBoneFromGraph(p);
 			totalCues += ws.drainPendingFoleyCues().size();
 		}
-		assertTrue(totalCues >= 6, "All 6 distinct dry-reload beats (mag_release, mag_out, mag_in, mag_seat, bolt_back, bolt_forward) must emit foley, got " + totalCues);
+		assertTrue(totalCues >= 6, "All 6 distinct AK dry-reload beats (mag_release, mag_out, mag_in, mag_seat, bolt_back, bolt_forward) must emit foley, got " + totalCues);
+
+		// Verify M4A1 dry reload emits all 5 beats including bolt_release
+		WeaponClientState wsM4 = new WeaponClientState();
+		wsM4.syncHeldItemFromPlayer("m4a1_block2", new String[] {"", "", "", "", "mag_pmag_30"}, 0, 0, 30, false, 1, 1, 9002L);
+		wsM4.drainPendingFoleyCues();
+		wsM4.startActionAnim(WeaponClientState.WeaponActionAnim.RELOAD_DRY, m4DryCatalog);
+		int m4Cues = 0;
+		for (int i = 0; i < 86; i++) {
+			WeaponAnimationGraph.EvaluatedPose p = wsM4.animationGraph().stepAndEvaluate(m4Anims, 0.05f, 0.0f);
+			wsM4.updateCameraBoneFromGraph(p);
+			m4Cues += wsM4.drainPendingFoleyCues().size();
+		}
+		assertTrue(m4Cues >= 5, "All 5 distinct M4 dry-reload beats (mag_release, mag_out, mag_in, mag_seat, bolt_release) must emit foley, got " + m4Cues);
 
 		// Held additive transitions (ads_in, wall_retract, cover_mount) must NOT stack on repeated toggles
 		// AND must fade out completely to zero residual weapon_body bias on state exit!
