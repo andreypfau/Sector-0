@@ -10,6 +10,7 @@ members = [
     "crates/sector0_radio",
     "crates/sector0_weapons",
     "crates/sector0_server",
+    "crates/sector0_client",
 ]
 default-members = ["crates/sector0_server"]
 
@@ -132,3 +133,17 @@ mcrs_minecraft_text = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab
 mcrs_minecraft_volume = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
 mcrs_minecraft_wire = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
 mcrs_voxel = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+# Native Rust client spike dependencies (pinned to same mcrs rev, no fork).
+mcrs_minecraft_client = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808", default-features = false }
+mcrs_minecraft_client_world = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_client_gui = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_gui_atlas = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_gui_render = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_gui_screen = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_render = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+mcrs_minecraft_environment = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808", features = ["bevy"] }
+mcrs_minecraft_mesh = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
+bytemuck = { version = "1", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+kira = "0.12"
+wgpu = "30"

@@ -1,0 +1,372 @@
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+
+use bevy::app::ScheduleRunnerPlugin;
+use bevy::asset::AssetPlugin;
+use bevy::asset::io::AssetSourceId;
+use bevy::asset::io::file::FileAssetReader;
+use bevy::log::LogPlugin;
+use bevy::prelude::*;
+use bevy::render::RenderPlugin;
+use bevy::render::render_resource::WgpuFeatures;
+use bevy::render::settings::WgpuSettings;
+use bevy::window::{ExitCondition, MonitorSelection, WindowPosition, WindowResolution};
+use bevy::winit::WinitPlugin;
+use mcrs_minecraft_assets::packs::PackRoots;
+use mcrs_minecraft_client::config::{Knobs, MAX_VIEW_DISTANCE, TerrainLimits};
+use mcrs_minecraft_client::{
+    ClientCorePlugins, ClientPlugins, ClientTerrainPlugin, offscreen, screenshot, sky, vanilla,
+    window_options,
+};
+use mcrs_minecraft_client_world::asset_source::asset_source;
+use mcrs_minecraft_client_world::local_player;
+use mcrs_minecraft_client_world::player;
+use mcrs_minecraft_client_world::registries::ClientRegistriesPlugin;
+use mcrs_minecraft_datapack::DirectoryPacks;
+use mcrs_minecraft_dimension_environment::dimension_type::DimensionTypeFile;
+use mcrs_minecraft_dimension_environment::environment::WeatherLevel;
+use mcrs_minecraft_environment::AdvanceTime;
+use mcrs_minecraft_mesh::SECTION_SIZE;
+use mcrs_minecraft_network::client::{ClientNetworkPlugin, JoinRequest};
+use sector0_client::audio::Sector0AudioPlugin;
+use sector0_client::post_process::Sector0PostProcessPlugin;
+use sector0_client::protocol_bridge::{SECTOR0_GAME_CLIENTBOUND, Sector0ProtocolPlugin};
+use sector0_client::qa_bridge::Sector0QaBridgePlugin;
+use sector0_client::vehicle_render::Sector0VehicleRenderPlugin;
+
+struct CliArgs {
+    server: String,
+    username: String,
+    view_distance: u8,
+    offscreen: Option<UVec2>,
+    qa_port: Option<u16>,
+    muted: bool,
+    look: Option<(f32, f32)>,
+    workspace_root: PathBuf,
+}
+
+impl CliArgs {
+    fn parse() -> Self {
+        let mut server = "127.0.0.1:25565".to_owned();
+        let mut username = "Player375".to_owned();
+        let mut view_distance: u8 = 8;
+        let mut offscreen = None;
+        let mut qa_port = std::env::var("SECTOR0_QA_PORT")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok());
+        let mut muted = false;
+        let mut look = None;
+        let mut workspace_root = detect_workspace_root();
+
+        let mut args = std::env::args().skip(1);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--server" => {
+                    if let Some(v) = args.next() {
+                        server = v;
+                    }
+                }
+                "--username" => {
+                    if let Some(v) = args.next() {
+                        username = v;
+                    }
+                }
+                "--view-distance" => {
+                    if let Some(v) = args.next()
+                        && let Ok(parsed) = v.parse::<u8>()
+                    {
+                        view_distance = parsed.clamp(2, 32);
+                    }
+                }
+                "--offscreen" => {
+                    if let Some(v) = args.next()
+                        && let Some((w, h)) = v.split_once('x')
+                        && let (Ok(w), Ok(h)) = (w.parse::<u32>(), h.parse::<u32>())
+                        && w > 0
+                        && h > 0
+                    {
+                        offscreen = Some(UVec2::new(w, h));
+                    }
+                }
+                "--qa-port" => {
+                    if let Some(v) = args.next()
+                        && let Ok(p) = v.parse::<u16>()
+                    {
+                        qa_port = Some(p);
+                    }
+                }
+                "--muted" => muted = true,
+                "--look" => {
+                    if let Some(v) = args.next()
+                        && let Some((yaw, pitch)) = v.split_once(',')
+                        && let (Ok(yaw), Ok(pitch)) = (yaw.parse::<f32>(), pitch.parse::<f32>())
+                    {
+                        look = Some((yaw, pitch));
+                    }
+                }
+                "--root" => {
+                    if let Some(v) = args.next() {
+                        workspace_root = PathBuf::from(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Self {
+            server,
+            username,
+            view_distance,
+            offscreen,
+            qa_port,
+            muted,
+            look,
+            workspace_root,
+        }
+    }
+}
+
+fn resolve_mcrs_asset_path() -> Option<String> {
+    if let Ok(explicit) = std::env::var("MCRS_ASSETS")
+        && Path::new(&explicit).join("mcrs").is_dir()
+    {
+        return Some(explicit);
+    }
+    if Path::new("assets/mcrs").is_dir() {
+        return None;
+    }
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join(".cargo")))
+        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cargo")));
+    if let Some(checkouts) = cargo_home.map(|h| h.join("git/checkouts"))
+        && let Ok(repos) = std::fs::read_dir(checkouts)
+    {
+        for repo in repos.flatten() {
+            if repo.file_name().to_string_lossy().starts_with("mcrs-")
+                && let Ok(revs) = std::fs::read_dir(repo.path())
+            {
+                for rev in revs.flatten() {
+                    let assets = rev.path().join("assets");
+                    if assets.join("mcrs").is_dir() {
+                        return Some(assets.display().to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn detect_workspace_root() -> PathBuf {
+    if let Ok(cwd) = std::env::current_dir()
+        && cwd.join("assets").join("vehicles").is_dir()
+    {
+        return cwd;
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+}
+
+fn resolve_server_addr(addr: &str) -> Option<SocketAddr> {
+    if let Ok(sock) = addr.parse::<SocketAddr>() {
+        return Some(sock);
+    }
+    addr.to_socket_addrs().ok()?.next()
+}
+
+fn terrain_limits(view_distance: u8) -> TerrainLimits {
+    let vd = view_distance.min(MAX_VIEW_DISTANCE);
+    TerrainLimits {
+        arena_scale: 4,
+        groups: 1 << 23,
+        sections: 1 << 19,
+        tint_span: (2 * (u32::from(vd) + 2) + 1) * SECTION_SIZE as u32,
+    }
+}
+
+fn main() -> AppExit {
+    let cli = CliArgs::parse();
+    let Some(server_addr) = resolve_server_addr(&cli.server) else {
+        eprintln!("error: could not resolve server address '{}'", cli.server);
+        return AppExit::error();
+    };
+
+    let mut knob_pairs: Vec<(String, String)> = vec![
+        ("SERVER".to_owned(), cli.server.clone()),
+        ("USERNAME".to_owned(), cli.username.clone()),
+        ("VIEW_DISTANCE".to_owned(), cli.view_distance.to_string()),
+    ];
+    if let Some(size) = cli.offscreen {
+        knob_pairs.push(("OFFSCREEN".to_owned(), format!("{}x{}", size.x, size.y)));
+    }
+    let knobs = Knobs::new(knob_pairs, false, None);
+
+    let data_pack = match mcrs_minecraft_client_jar::vanilla_data(
+        &mcrs_minecraft_client_jar::ClientJar::InstalledOrDownloaded,
+        None,
+        &mcrs_minecraft_client_jar::Progress::default(),
+    ) {
+        Ok(dir) => dir,
+        Err(err) => {
+            eprintln!("error: vanilla data pack unavailable: {err}");
+            return AppExit::error();
+        }
+    };
+
+    let assets = resolve_mcrs_asset_path().unwrap_or_else(|| AssetPlugin::default().file_path);
+    let wgpu = WgpuSettings {
+        features: WgpuFeatures::TIMESTAMP_QUERY,
+        ..default()
+    };
+
+    let mut app = App::new();
+    app.insert_resource(knobs.clone());
+    app.register_asset_source(
+        AssetSourceId::Default,
+        asset_source(&PackRoots {
+            assets: assets.clone(),
+            vanilla: data_pack.clone(),
+        }),
+    );
+    vanilla::register(&mut app);
+
+    let window_resolution = match cli.offscreen {
+        Some(size) => WindowResolution::new(size.x, size.y).with_scale_factor_override(1.0),
+        None => WindowResolution::new(1280, 720),
+    };
+    let defaults = DefaultPlugins
+        .set(AssetPlugin {
+            file_path: assets.clone(),
+            ..default()
+        })
+        .set(RenderPlugin {
+            render_creation: wgpu.into(),
+            ..default()
+        })
+        .set(LogPlugin::default())
+        .set(WindowPlugin {
+            primary_window: Some(Window {
+                title: format!("Sector-0 Rust Client Spike — {}", cli.server),
+                mode: window_options::window_mode(false),
+                position: WindowPosition::Centered(MonitorSelection::Primary),
+                resolution: window_resolution,
+                present_mode: window_options::present_mode(false),
+                ..default()
+            }),
+            exit_condition: if cli.offscreen.is_some() {
+                ExitCondition::DontExit
+            } else {
+                ExitCondition::OnAllClosed
+            },
+            ..default()
+        });
+
+    if cli.offscreen.is_some() {
+        app.add_plugins(
+            defaults
+                .disable::<WinitPlugin>()
+                .add(ScheduleRunnerPlugin::run_loop(offscreen::OFFSCREEN_FRAME)),
+        );
+    } else {
+        app.add_plugins(defaults);
+    }
+
+    app.add_plugins(
+        ClientPlugins(knobs.clone())
+            .build()
+            .add_before::<sky::SkyPlugin>(
+                mcrs_minecraft_client_gui::slot_icon_plugin::SlotIconPlugin,
+            )
+            .add_before::<sky::SkyPlugin>(knobs.gui())
+            .add_before::<sky::SkyPlugin>(mcrs_minecraft_gui_screen::GuiScreenPlugin)
+            .add_before::<sky::SkyPlugin>(mcrs_minecraft_gui_render::GuiRenderPlugin)
+            .add(screenshot::ScreenshotPlugin),
+    )
+    .init_resource::<mcrs_minecraft_gui_atlas::StitchRequests>()
+    .add_systems(
+        First,
+        mcrs_minecraft_client::show_world.run_if(
+            any_match_filter::<Added<player::Player>>
+                .or_else(any_component_removed::<player::Player>),
+        ),
+    )
+    .add_systems(
+        Update,
+        mcrs_minecraft_client::load_gui_atlas.run_if(not(resource_exists::<
+            mcrs_minecraft_gui_atlas::GuiAtlasLayout,
+        >)),
+    );
+
+    if cli.offscreen.is_some() {
+        app.add_plugins(offscreen::OffscreenPlugin);
+    }
+
+    let join = Some(JoinRequest {
+        server: server_addr,
+        username: cli.username.clone(),
+        profile_id: None,
+        view_distance: cli.view_distance,
+    });
+
+    app.add_plugins(
+        ClientCorePlugins { join }
+            .set(ClientNetworkPlugin {
+                holds_vanilla_pack: true,
+                play: Some(SECTOR0_GAME_CLIENTBOUND),
+            })
+            .set(ClientRegistriesPlugin {
+                defer_definitions: true,
+                local_corpus: Some(DirectoryPacks::new(
+                    FileAssetReader::get_base_path().join(&assets),
+                    data_pack.clone(),
+                )),
+            }),
+    );
+
+    // Minimal HUD only — deliberately omit vanilla health/food/death/mob UI plugins.
+    app.init_resource::<mcrs_minecraft_client_world::screen::Screen>()
+        .add_plugins((
+            mcrs_minecraft_client_gui::hud_visibility::HudVisibilityPlugin,
+            mcrs_minecraft_client_gui::crosshair::CrosshairPlugin,
+            mcrs_minecraft_client_gui::chat_input::ChatScreenPlugin,
+            mcrs_minecraft_client_gui::chat::ChatDrawPlugin,
+        ))
+        .insert_resource(AdvanceTime(true))
+        .insert_resource(WeatherLevel::default())
+        .add_plugins(ClientTerrainPlugin(terrain_limits(cli.view_distance)));
+
+    // Sector-0 native Rust subsystems (zero fork of mcrs!).
+    let assets_root = cli.workspace_root.join("assets");
+    let sounds_root = Path::new(&cli.workspace_root)
+        .join("client")
+        .join("src")
+        .join("main")
+        .join("resources")
+        .join("assets")
+        .join("sector0")
+        .join("sounds");
+
+    app.add_plugins((
+        Sector0ProtocolPlugin,
+        Sector0VehicleRenderPlugin { assets_root },
+        Sector0PostProcessPlugin,
+        Sector0AudioPlugin {
+            sounds_root,
+            muted: cli.muted || cli.offscreen.is_some(),
+        },
+    ));
+
+    if let Some(qa_port) = cli.qa_port {
+        app.add_plugins(Sector0QaBridgePlugin { port: qa_port });
+    }
+    if let Some((yaw, pitch)) = cli.look {
+        app.insert_resource(local_player::LookOverride { yaw, pitch });
+    }
+
+    // Keep compiler aware of DimensionTypeFile import if needed for future env queries.
+    let _ = std::any::TypeId::of::<DimensionTypeFile>();
+
+    app.run()
+}

@@ -1,0 +1,434 @@
+use std::collections::HashMap;
+
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Quat, Vec3};
+use sector0_data::geo::{GeoBone, GeoCube, GeoModel, GeoUv};
+use sector0_data::vehicle::VehicleSpec;
+
+use crate::protocol_bridge::ClientVehicleRecord;
+
+/// Maximum bones per GPU vehicle draw call (fits comfortably in a single uniform buffer).
+pub const MAX_VEHICLE_BONES: usize = 128;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct GeoVertex {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    pub bone_idx: u32,
+    pub deco_bit: i32,
+}
+
+#[derive(Clone, Debug)]
+pub struct BakedBone {
+    pub name: String,
+    pub parent: Option<usize>,
+    pub pivot_m: Vec3,
+    pub rest_rot: Quat,
+}
+
+#[derive(Clone, Debug)]
+pub struct BakedGeoMesh {
+    pub vertices: Vec<GeoVertex>,
+    pub indices: Vec<u32>,
+    pub bones: Vec<BakedBone>,
+    pub bone_by_name: HashMap<String, usize>,
+    pub units_per_meter: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct VehicleBoneRoles {
+    pub turret_yaw_bone: Option<usize>,
+    pub turret_pitch_bone: Option<usize>,
+    pub rcws_yaw_bone: Option<usize>,
+    pub rcws_pitch_bone: Option<usize>,
+}
+
+/// Converts a Bedrock `.geo.json` model into a static GPU vertex/index buffer with bone indices.
+/// Coordinates follow Sector-0 convention (`16 u = 1 m`, forward `-Z`, right `+X`, up `+Y`).
+pub fn bake_geo_model(model: &GeoModel, units_per_meter: f32) -> BakedGeoMesh {
+    let scale = if units_per_meter.is_finite() && units_per_meter > 0.0 {
+        1.0 / units_per_meter
+    } else {
+        1.0 / 16.0
+    };
+    let tex_w = model.texture_width.max(1) as f32;
+    let tex_h = model.texture_height.max(1) as f32;
+
+    let mut bone_by_name = HashMap::with_capacity(model.bones.len());
+    for (idx, bone) in model.bones.iter().enumerate() {
+        bone_by_name.insert(bone.name.clone(), idx);
+    }
+
+    let bones: Vec<BakedBone> = model
+        .bones
+        .iter()
+        .map(|bone| BakedBone {
+            name: bone.name.clone(),
+            parent: bone
+                .parent
+                .as_deref()
+                .and_then(|p| bone_by_name.get(p).copied()),
+            pivot_m: Vec3::new(
+                -bone.pivot[0] * scale,
+                bone.pivot[1] * scale,
+                bone.pivot[2] * scale,
+            ),
+            rest_rot: bone.rotation_quat(),
+        })
+        .collect();
+
+    let deco_cubes = model.collect_destructible_deco_cubes();
+    let mut deco_lookup: HashMap<(&str, i32, i32, i32), i32> = HashMap::new();
+    for deco in &deco_cubes {
+        let key = (
+            deco.parent_bone.as_str(),
+            (deco.center[0] * 10.0).round() as i32,
+            (deco.center[1] * 10.0).round() as i32,
+            (deco.center[2] * 10.0).round() as i32,
+        );
+        deco_lookup.insert(key, i32::from(deco.bit));
+    }
+
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+
+    for (bone_idx, bone) in model.bones.iter().enumerate() {
+        let clamped_bone_idx = bone_idx.min(MAX_VEHICLE_BONES - 1) as u32;
+        for cube in &bone.cubes {
+            let center_u = [
+                cube.origin[0] + cube.size[0] * 0.5,
+                cube.origin[1] + cube.size[1] * 0.5,
+                cube.origin[2] + cube.size[2] * 0.5,
+            ];
+            let deco_bit = deco_lookup
+                .get(&(
+                    bone.name.as_str(),
+                    (center_u[0] * 10.0).round() as i32,
+                    (center_u[1] * 10.0).round() as i32,
+                    (center_u[2] * 10.0).round() as i32,
+                ))
+                .copied()
+                .unwrap_or(-1);
+            emit_cube(
+                bone,
+                cube,
+                scale,
+                tex_w,
+                tex_h,
+                clamped_bone_idx,
+                deco_bit,
+                &mut vertices,
+                &mut indices,
+            );
+        }
+    }
+
+    BakedGeoMesh {
+        vertices,
+        indices,
+        bones,
+        bone_by_name,
+        units_per_meter: if units_per_meter.is_finite() && units_per_meter > 0.0 {
+            units_per_meter
+        } else {
+            16.0
+        },
+    }
+}
+
+pub fn resolve_vehicle_bone_roles(
+    mesh: &BakedGeoMesh,
+    spec: Option<&VehicleSpec>,
+) -> VehicleBoneRoles {
+    let find = |name: &str| mesh.bone_by_name.get(name).copied();
+    if let Some(spec) = spec {
+        VehicleBoneRoles {
+            turret_yaw_bone: find(&spec.turret.yaw_bone),
+            turret_pitch_bone: find(&spec.turret.pitch_bone),
+            rcws_yaw_bone: spec.turret.rcws_yaw_bone.as_deref().and_then(find),
+            rcws_pitch_bone: spec.turret.rcws_pitch_bone.as_deref().and_then(find),
+        }
+    } else {
+        VehicleBoneRoles {
+            turret_yaw_bone: find("turret"),
+            turret_pitch_bone: find("gun_mantlet").or_else(|| find("barrel")),
+            rcws_yaw_bone: find("rcws_mount"),
+            rcws_pitch_bone: find("rcws_gun"),
+        }
+    }
+}
+
+/// Evaluates world-space (relative to vehicle origin) bone transform matrices for a vehicle pose.
+/// Vertex positions in [`BakedGeoMesh`] are stored in bone-rest model space (meters, X mirrored for
+/// Bedrock convention), so each bone matrix transforms from model-rest space to posed model space.
+pub fn evaluate_bone_matrices(
+    mesh: &BakedGeoMesh,
+    roles: &VehicleBoneRoles,
+    record: &ClientVehicleRecord,
+) -> Vec<Mat4> {
+    let count = mesh.bones.len().min(MAX_VEHICLE_BONES);
+    let mut world_mats = vec![Mat4::IDENTITY; count];
+    let mut computed = vec![false; count];
+
+    for idx in 0..count {
+        compute_bone_recursive(idx, mesh, roles, record, &mut world_mats, &mut computed, 0);
+    }
+    world_mats
+}
+
+fn compute_bone_recursive(
+    idx: usize,
+    mesh: &BakedGeoMesh,
+    roles: &VehicleBoneRoles,
+    record: &ClientVehicleRecord,
+    world_mats: &mut [Mat4],
+    computed: &mut [bool],
+    depth: usize,
+) -> Mat4 {
+    if idx >= world_mats.len() || depth > 32 {
+        return Mat4::IDENTITY;
+    }
+    if computed[idx] {
+        return world_mats[idx];
+    }
+    let Some(bone) = mesh.bones.get(idx) else {
+        return Mat4::IDENTITY;
+    };
+
+    let parent_mat = match bone.parent {
+        Some(p) if p < world_mats.len() && p != idx => {
+            compute_bone_recursive(p, mesh, roles, record, world_mats, computed, depth + 1)
+        }
+        _ => Mat4::IDENTITY,
+    };
+
+    let mut anim_rot = Quat::IDENTITY;
+    if roles.turret_yaw_bone == Some(idx) {
+        anim_rot = Quat::from_rotation_y(-record.turret_yaw_rad);
+    } else if roles.turret_pitch_bone == Some(idx) {
+        anim_rot = Quat::from_rotation_x(record.turret_pitch_rad);
+    } else if roles.rcws_yaw_bone == Some(idx) {
+        anim_rot = Quat::from_rotation_y(-record.rcws_yaw_rad);
+    } else if roles.rcws_pitch_bone == Some(idx) {
+        anim_rot = Quat::from_rotation_x(record.rcws_pitch_rad);
+    }
+
+    let local_rot = anim_rot * bone.rest_rot;
+    let pivot = bone.pivot_m;
+    let local_mat =
+        Mat4::from_translation(pivot) * Mat4::from_quat(local_rot) * Mat4::from_translation(-pivot);
+
+    let result = parent_mat * local_mat;
+    world_mats[idx] = result;
+    computed[idx] = true;
+    result
+}
+
+/// Builds the vehicle's hull-to-section-relative transform matrix.
+pub fn vehicle_hull_matrix(record: &ClientVehicleRecord, camera_section: [i32; 3]) -> Mat4 {
+    let rel_pos = Vec3::new(
+        (record.pos[0] - f64::from(camera_section[0]) * 16.0) as f32,
+        (record.pos[1] - f64::from(camera_section[1]) * 16.0) as f32,
+        (record.pos[2] - f64::from(camera_section[2]) * 16.0) as f32,
+    );
+    let hull_rot = Quat::from_rotation_y(-record.yaw_rad)
+        * Quat::from_rotation_x(record.pitch_rad)
+        * Quat::from_rotation_z(record.roll_rad);
+    Mat4::from_rotation_translation(hull_rot, rel_pos)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_cube(
+    _bone: &GeoBone,
+    cube: &GeoCube,
+    scale: f32,
+    tex_w: f32,
+    tex_h: f32,
+    bone_idx: u32,
+    deco_bit: i32,
+    vertices: &mut Vec<GeoVertex>,
+    indices: &mut Vec<u32>,
+) {
+    let inflate = if cube.inflate.is_finite() {
+        cube.inflate
+    } else {
+        0.0
+    };
+    // Bedrock geo X axis is mirrored relative to right-handed +X right, -Z forward.
+    let min_x = -(cube.origin[0] + cube.size[0] + inflate) * scale;
+    let max_x = -(cube.origin[0] - inflate) * scale;
+    let min_y = (cube.origin[1] - inflate) * scale;
+    let max_y = (cube.origin[1] + cube.size[1] + inflate) * scale;
+    let min_z = (cube.origin[2] - inflate) * scale;
+    let max_z = (cube.origin[2] + cube.size[2] + inflate) * scale;
+
+    let cube_rot = cube.rotation_quat();
+    let cube_pivot = cube.pivot.map_or(Vec3::ZERO, |p| {
+        Vec3::new(-p[0] * scale, p[1] * scale, p[2] * scale)
+    });
+    let cube_xform = if cube.rotation.is_some() {
+        Mat4::from_translation(cube_pivot)
+            * Mat4::from_quat(cube_rot)
+            * Mat4::from_translation(-cube_pivot)
+    } else {
+        Mat4::IDENTITY
+    };
+
+    // 8 corners
+    let p000 = Vec3::new(min_x, min_y, min_z);
+    let p100 = Vec3::new(max_x, min_y, min_z);
+    let p010 = Vec3::new(min_x, max_y, min_z);
+    let p110 = Vec3::new(max_x, max_y, min_z);
+    let p001 = Vec3::new(min_x, min_y, max_z);
+    let p101 = Vec3::new(max_x, min_y, max_z);
+    let p011 = Vec3::new(min_x, max_y, max_z);
+    let p111 = Vec3::new(max_x, max_y, max_z);
+
+    // 6 faces in CCW winding order matching Bedrock face names.
+    let faces: [(&str, [Vec3; 4], Vec3); 6] = [
+        ("north", [p110, p010, p000, p100], Vec3::NEG_Z),
+        ("south", [p011, p111, p101, p001], Vec3::Z),
+        ("east", [p010, p011, p001, p000], Vec3::NEG_X),
+        ("west", [p111, p110, p100, p101], Vec3::X),
+        ("up", [p010, p110, p111, p011], Vec3::Y),
+        ("down", [p001, p101, p100, p000], Vec3::NEG_Y),
+    ];
+
+    for (face_name, corners, normal) in faces {
+        let Some([u0, v0, u1, v1]) = resolve_face_uv(cube, face_name, tex_w, tex_h) else {
+            continue;
+        };
+        let base_idx = vertices.len() as u32;
+        let transformed_normal = (cube_rot * normal).normalize_or_zero();
+        let uvs = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+        for (corner, uv) in corners.into_iter().zip(uvs) {
+            let p = cube_xform.transform_point3(corner);
+            vertices.push(GeoVertex {
+                pos: [p.x, p.y, p.z],
+                normal: [
+                    transformed_normal.x,
+                    transformed_normal.y,
+                    transformed_normal.z,
+                ],
+                uv,
+                bone_idx,
+                deco_bit,
+            });
+        }
+        indices.extend_from_slice(&[
+            base_idx,
+            base_idx + 1,
+            base_idx + 2,
+            base_idx,
+            base_idx + 2,
+            base_idx + 3,
+        ]);
+    }
+}
+
+fn resolve_face_uv(cube: &GeoCube, face_name: &str, tex_w: f32, tex_h: f32) -> Option<[f32; 4]> {
+    match cube.uv.as_ref() {
+        Some(GeoUv::Faces(map)) => {
+            let face = map.get(face_name)?;
+            let u0 = face.uv[0] / tex_w;
+            let v0 = face.uv[1] / tex_h;
+            let u1 = (face.uv[0] + face.uv_size[0]) / tex_w;
+            let v1 = (face.uv[1] + face.uv_size[1]) / tex_h;
+            Some([u0, v0, u1, v1])
+        }
+        Some(GeoUv::Box([u, v])) => {
+            let u = *u;
+            let v = *v;
+            let dx = cube.size[0].abs();
+            let dy = cube.size[1].abs();
+            let dz = cube.size[2].abs();
+            let (fu, fv, fw, fh) = match face_name {
+                "north" => (u + dz, v + dz, dx, dy),
+                "south" => (u + dz + dx + dz, v + dz, dx, dy),
+                "east" => (u, v + dz, dz, dy),
+                "west" => (u + dz + dx, v + dz, dz, dy),
+                "up" => (u + dz, v, dx, dz),
+                "down" => (u + dz + dx, v, dx, dz),
+                _ => return None,
+            };
+            Some([fu / tex_w, fv / tex_h, (fu + fw) / tex_w, (fv + fh) / tex_h])
+        }
+        None => Some([0.0, 0.0, 1.0, 1.0]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn bakes_real_abrams_geo_json_with_finite_geometry_and_turret_bones() {
+        let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        let geo_path = workspace_root
+            .join("assets")
+            .join("vehicles")
+            .join("m1a2_sepv3_abrams")
+            .join("m1a2_sepv3_abrams.geo.json");
+        let spec_path = workspace_root
+            .join("assets")
+            .join("vehicles")
+            .join("m1a2_sepv3_abrams")
+            .join("m1a2_sepv3_abrams.sector0.json");
+
+        let geo_raw = std::fs::read_to_string(&geo_path).expect("read abrams geo.json");
+        let model = sector0_data::geo::parse_geo_json(&geo_raw).expect("parse abrams geo.json");
+        let spec_raw = std::fs::read_to_string(&spec_path).expect("read abrams spec");
+        let spec: VehicleSpec = serde_json::from_str(&spec_raw).expect("parse abrams spec");
+
+        let baked = bake_geo_model(&model, spec.units_per_meter);
+        assert!(
+            baked.vertices.len() > 1000,
+            "abrams should have >1000 vertices, got {}",
+            baked.vertices.len()
+        );
+        assert_eq!(baked.indices.len() % 3, 0);
+        for v in &baked.vertices {
+            assert!(v.pos.iter().all(|c| c.is_finite()));
+            assert!(v.normal.iter().all(|c| c.is_finite()));
+            assert!(v.uv.iter().all(|c| c.is_finite()));
+        }
+
+        let roles = resolve_vehicle_bone_roles(&baked, Some(&spec));
+        assert!(
+            roles.turret_yaw_bone.is_some(),
+            "turret bone should resolve"
+        );
+        assert!(
+            roles.turret_pitch_bone.is_some(),
+            "gun_mantlet bone should resolve"
+        );
+
+        let rec = ClientVehicleRecord {
+            vehicle_id: 1,
+            spec_id: spec.id.clone(),
+            pos: [0.0, 64.0, 0.0],
+            vel: [0.0; 3],
+            yaw_rad: 0.0,
+            pitch_rad: 0.0,
+            roll_rad: 0.0,
+            turret_yaw_rad: 1.0,
+            turret_pitch_rad: 0.2,
+            rcws_yaw_rad: 0.0,
+            rcws_pitch_rad: 0.0,
+            destructible_deco_mask: 0,
+            last_tick: 1,
+        };
+        let mats = evaluate_bone_matrices(&baked, &roles, &rec);
+        let turret_idx = roles.turret_yaw_bone.expect("turret idx");
+        assert_ne!(
+            mats[turret_idx],
+            Mat4::IDENTITY,
+            "rotated turret bone matrix should differ from identity"
+        );
+    }
+}
