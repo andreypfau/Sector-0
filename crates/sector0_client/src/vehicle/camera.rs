@@ -5,6 +5,7 @@ use mcrs_minecraft_block::definition::Blocks;
 use mcrs_minecraft_client::camera::{FovOptions, PlayerCamera};
 use mcrs_minecraft_client_world::column_store::ColumnStore;
 use mcrs_minecraft_client_world::player::look_direction;
+use mcrs_minecraft_entity_visual::CameraMode;
 use mcrs_minecraft_render::CameraOrigin;
 use sector0_data::vehicle::{SeatRole, VehicleSpec};
 
@@ -142,14 +143,25 @@ pub fn override_vehicle_camera(
     world_state: Res<Sector0ClientWorldState>,
     catalog: Res<VehicleSpecCatalog>,
     mut ctrl: ResMut<VehicleControlState>,
+    mut cam_mode: Option<ResMut<CameraMode>>,
     mut origin_res: Option<ResMut<CameraOrigin>>,
     mut cam_q: Query<(&mut Transform, &mut GlobalTransform, &mut Projection), With<PlayerCamera>>,
 ) {
     let base_fov = fov_options.map(|o| f32::from(o.fov)).unwrap_or(70.0);
     let Some(vid) = ctrl.seated_vehicle_id else {
+        if let Some(saved) = ctrl.saved_on_foot_camera_mode.take()
+            && let Some(mode) = cam_mode.as_mut()
+        {
+            mode.set_if_neq(saved);
+        }
         ctrl.active_fov_deg = base_fov;
         return;
     };
+    // Lock mcrs CameraMode during PostUpdate too so FixedUpdate F5 presses never leak into on-foot view.
+    if let Some(mode) = cam_mode.as_mut() {
+        let saved = *ctrl.saved_on_foot_camera_mode.get_or_insert(**mode);
+        mode.set_if_neq(saved);
+    }
     let Some(rec) = world_state.vehicles.get(&vid) else {
         ctrl.active_fov_deg = base_fov;
         return;

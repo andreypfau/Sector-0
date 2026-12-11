@@ -10,7 +10,9 @@ use mcrs_minecraft_client_world::joined_game::JoinedGame;
 use mcrs_minecraft_client_world::movement_input::MovementInput;
 use mcrs_minecraft_client_world::player::{Player, look_direction};
 use mcrs_minecraft_client_world::screen::Screen;
+use mcrs_minecraft_engine_item::Selected;
 use mcrs_minecraft_engine_world::entity::physics::{Rotation, Transform as PhysicsTransform};
+use mcrs_minecraft_entity_visual::CameraMode;
 use mcrs_minecraft_gui_screen::ScreenStack;
 use mcrs_minecraft_network::client::ClientConnection;
 use mcrs_minecraft_protocol::WritePacket;
@@ -131,6 +133,10 @@ pub struct VehicleControlState {
     /// Latest camera-relative view-projection matrix computed by vehicle camera for 3P reticle.
     pub last_camera_world_pos: DVec3,
     pub last_camera_forward: Vec3,
+    /// Snapshot of on-foot `mcrs` `CameraMode` preserved across seated `F5` presses.
+    pub saved_on_foot_camera_mode: Option<CameraMode>,
+    /// Snapshot of on-foot hotbar `Selected` slot preserved across seated wheel/`1-4`/`6` inputs.
+    pub saved_on_foot_hotbar_slot: Option<u8>,
     pub qa_drive: QaVehicleDriveOverride,
 }
 
@@ -168,6 +174,8 @@ impl Default for VehicleControlState {
             active_fov_deg: 70.0,
             last_camera_world_pos: DVec3::ZERO,
             last_camera_forward: Vec3::NEG_Z,
+            saved_on_foot_camera_mode: None,
+            saved_on_foot_hotbar_slot: None,
             qa_drive: QaVehicleDriveOverride::default(),
         }
     }
@@ -1002,22 +1010,42 @@ pub fn sync_vehicle_optics_to_renderer(
     }
 }
 
-/// Suppresses `AttackInput` & `MovementInput` early in `FixedPreUpdate` so vanilla block punching
-/// never races with cannon fire.
+/// Suppresses `AttackInput`, `MovementInput`, `Selected` hotbar drift (from wheel / `1-4` / `6`),
+/// and `mcrs` `CameraMode` drift (from `F5`) while seated, restoring exact on-foot state on exit.
 pub fn suppress_on_foot_inputs_when_seated(
-    ctrl: Res<VehicleControlState>,
+    mut ctrl: ResMut<VehicleControlState>,
     mut movement: Option<ResMut<MovementInput>>,
     mut attack: Option<ResMut<AttackInput>>,
+    mut cam_mode: Option<ResMut<CameraMode>>,
+    mut selected_q: Query<&mut Selected, With<Player>>,
 ) {
-    if !ctrl.is_seated() {
-        return;
-    }
-    if let Some(m) = movement.as_mut() {
-        m.set_if_neq(MovementInput::EMPTY);
-    }
-    if let Some(a) = attack.as_mut() {
-        a.down = false;
-        a.presses = 0;
+    if ctrl.is_seated() {
+        if let Some(m) = movement.as_mut() {
+            m.set_if_neq(MovementInput::EMPTY);
+        }
+        if let Some(a) = attack.as_mut() {
+            a.down = false;
+            a.presses = 0;
+        }
+        if let Some(mode) = cam_mode.as_mut() {
+            let saved = *ctrl.saved_on_foot_camera_mode.get_or_insert(**mode);
+            mode.set_if_neq(saved);
+        }
+        if let Some(mut sel) = selected_q.iter_mut().next() {
+            let saved = *ctrl.saved_on_foot_hotbar_slot.get_or_insert(sel.0);
+            sel.set_if_neq(Selected(saved));
+        }
+    } else {
+        if let Some(saved_mode) = ctrl.saved_on_foot_camera_mode.take()
+            && let Some(mode) = cam_mode.as_mut()
+        {
+            mode.set_if_neq(saved_mode);
+        }
+        if let Some(saved_slot) = ctrl.saved_on_foot_hotbar_slot.take()
+            && let Some(mut sel) = selected_q.iter_mut().next()
+        {
+            sel.set_if_neq(Selected(saved_slot));
+        }
     }
 }
 
@@ -1220,5 +1248,48 @@ mod tests {
         assert_eq!(ctrl.sensor_mode, OpticsMode::FlirBlackHot);
         ctrl.cycle_sensor_mode(true, true);
         assert_eq!(ctrl.sensor_mode, OpticsMode::None);
+    }
+
+    #[test]
+    fn f5_and_wheel_hotbar_do_not_leak_across_vehicle_enter_exit() {
+        let mut app = App::new();
+        app.init_resource::<VehicleControlState>()
+            .insert_resource(CameraMode::FirstPerson)
+            .init_resource::<MovementInput>()
+            .init_resource::<AttackInput>()
+            .add_systems(Update, suppress_on_foot_inputs_when_seated);
+
+        let player_ent = app.world_mut().spawn((Player, Selected(2))).id();
+
+        // Board vehicle: snapshot (FirstPerson, slot 2) and lock against seated F5 + wheel drift.
+        app.world_mut()
+            .resource_mut::<VehicleControlState>()
+            .seated_vehicle_id = Some(1);
+        app.update();
+
+        // Simulate mcrs CameraPlugin (F5) and ClientInputPlugin (wheel/hotbar) mutating state while seated.
+        *app.world_mut().resource_mut::<CameraMode>() = CameraMode::ThirdPersonBack;
+        app.world_mut().entity_mut(player_ent).insert(Selected(6));
+        app.update();
+
+        assert_eq!(*app.world().resource::<CameraMode>(), CameraMode::FirstPerson);
+        assert_eq!(app.world().entity(player_ent).get::<Selected>(), Some(&Selected(2)));
+
+        // Exit vehicle: on-foot controls must work freely again.
+        app.world_mut()
+            .resource_mut::<VehicleControlState>()
+            .unseat_and_reset();
+        app.update();
+        assert_eq!(*app.world().resource::<CameraMode>(), CameraMode::FirstPerson);
+        assert_eq!(app.world().entity(player_ent).get::<Selected>(), Some(&Selected(2)));
+
+        *app.world_mut().resource_mut::<CameraMode>() = CameraMode::ThirdPersonBack;
+        app.world_mut().entity_mut(player_ent).insert(Selected(4));
+        app.update();
+        assert_eq!(
+            *app.world().resource::<CameraMode>(),
+            CameraMode::ThirdPersonBack
+        );
+        assert_eq!(app.world().entity(player_ent).get::<Selected>(), Some(&Selected(4)));
     }
 }
