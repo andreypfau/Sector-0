@@ -1,0 +1,1106 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use bevy::core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT;
+use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
+use bevy::prelude::*;
+use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
+use bevy::render::view::{ViewDepthStencilTexture, ViewTarget};
+use bevy::render::{ExtractSchedule, MainWorld, Render, RenderApp, RenderSystems};
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Quat, Vec3};
+use mcrs_minecraft_client_world::column_store::ColumnStore;
+use mcrs_minecraft_render::sky::ExtractedSky;
+use mcrs_minecraft_render::{DEPTH_COMPARE, DeferredFrame, FrameView, GBUFFER_FORMATS, WorldPass};
+use mcrs_minecraft_volume::LightVolume;
+use mcrs_voxel::BlockPos;
+use sector0_data::vehicle::VehicleSpec;
+
+use crate::geo_mesh::{
+    BakedGeoMesh, GeoVertex, MAX_VEHICLE_BONES, VehicleBoneRoles, bake_geo_model,
+    evaluate_bone_matrices, resolve_vehicle_bone_roles, vehicle_hull_matrix,
+};
+use crate::protocol_bridge::{ClientVehicleRecord, Sector0ClientWorldState};
+use crate::render::config::Sector0RenderConfig;
+use crate::render::depth_copy::Sector0DepthCopy;
+use crate::vehicle_render::Sector0AssetsRoot;
+
+const INITIAL_INSTANCE_CAP: usize = 128;
+const INITIAL_BONE_CAP: usize = 128 * MAX_VEHICLE_BONES;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct GeoFrameUniforms {
+    pub clip_from_relative: [[f32; 4]; 4],
+    pub prev_clip_from_relative: [[f32; 4]; 4],
+    pub sun_dir: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct GeoInstanceGpu {
+    pub hull_from_model: [[f32; 4]; 4],
+    pub prev_hull_from_model: [[f32; 4]; 4],
+    pub hull_normal_mat: [[f32; 4]; 4],
+    /// x = bone_offset, y = deco_lo, z = deco_hi, w = caster_id
+    pub meta: [u32; 4],
+    /// x = block_light (0..240), y = sky_light (0..240), z = heat_scale, w = flags
+    pub light_heat: [f32; 4],
+}
+
+/// Full-resolution `R8Unorm` thermal signature mask written by `.geo.json` models in
+/// `WorldPass::Entities` (0.0 = cold/unwritten terrain, 0.5..1.0 = warm armor / hot engine & barrel).
+#[derive(Resource)]
+pub struct EntityHeatTarget {
+    pub texture: wgpu::Texture,
+    pub view: wgpu::TextureView,
+    pub size: UVec2,
+}
+
+impl EntityHeatTarget {
+    pub fn create(device: &wgpu::Device, size: UVec2) -> Self {
+        let size = size.max(UVec2::ONE);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sector0_entity_heat"),
+            size: wgpu::Extent3d {
+                width: size.x,
+                height: size.y,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Self {
+            texture,
+            view,
+            size,
+        }
+    }
+
+    pub fn ensure_size(&mut self, device: &wgpu::Device, size: UVec2) {
+        let size = size.max(UVec2::ONE);
+        if self.size != size {
+            *self = Self::create(device, size);
+        }
+    }
+}
+
+pub struct GpuGeoAsset {
+    pub vertex_buffer: wgpu::Buffer,
+    pub index_buffer: wgpu::Buffer,
+    pub index_count: u32,
+    pub texture_bind_group: wgpu::BindGroup,
+    pub baked: BakedGeoMesh,
+    pub roles: VehicleBoneRoles,
+}
+
+pub struct GeoDrawBatch {
+    pub spec_id: String,
+    pub instance_index: u32,
+    pub caster_id: u32,
+}
+
+/// Shared GPU `.geo.json` registry + bone/instance storage buffers reused by BOTH `geo_gbuffer`
+/// and `shadow_pass` (zero duplicate GPU uploads or CPU triangle collection).
+#[derive(Resource)]
+pub struct GpuGeoRegistry {
+    pub assets: HashMap<String, Option<GpuGeoAsset>>,
+    pub texture_layout: wgpu::BindGroupLayout,
+    pub sampler: wgpu::Sampler,
+    pub frame_buffer: wgpu::Buffer,
+    pub instances_buffer: wgpu::Buffer,
+    pub bones_buffer: wgpu::Buffer,
+    pub instance_cap: usize,
+    pub bone_cap: usize,
+    pub batches: Vec<GeoDrawBatch>,
+    pub prev_hulls: HashMap<u32, Mat4>,
+    pub prev_clip_from_rel: Option<Mat4>,
+}
+
+#[derive(Clone, Debug)]
+struct ExtractedVehicleEntry {
+    record: ClientVehicleRecord,
+    block_light_240: f32,
+    sky_light_240: f32,
+}
+
+#[derive(Resource, Default)]
+struct ExtractedGeoFrame {
+    vehicles: Vec<ExtractedVehicleEntry>,
+    assets_root: PathBuf,
+    config: Sector0RenderConfig,
+}
+
+#[derive(Resource)]
+struct GeoGBufferPipelines {
+    gbuffer_pipeline: wgpu::RenderPipeline,
+    forward_pipeline: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    frame_bgl: wgpu::BindGroupLayout,
+    shader: wgpu::ShaderModule,
+}
+
+#[must_use]
+pub fn geo_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<GeoVertex>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &[
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 0,
+                shader_location: 0,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 12,
+                shader_location: 1,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x2,
+                offset: 24,
+                shader_location: 2,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Uint32,
+                offset: 32,
+                shader_location: 3,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Sint32,
+                offset: 36,
+                shader_location: 4,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32,
+                offset: 40,
+                shader_location: 5,
+            },
+        ],
+    }
+}
+
+/// CPU mirror of `mcrs_minecraft_render::GBUFFER_ENCODE_WGSL` octahedral encoding for tests.
+#[must_use]
+pub fn octahedral_encode_cpu(n: Vec3) -> [f32; 2] {
+    let nn = n.normalize_or_zero();
+    let denom = (nn.x.abs() + nn.y.abs() + nn.z.abs()).max(1e-6);
+    let px = nn.x / denom;
+    let py = nn.y / denom;
+    if nn.z < 0.0 {
+        let sx = if px >= 0.0 { 1.0 } else { -1.0 };
+        let sy = if py >= 0.0 { 1.0 } else { -1.0 };
+        [(1.0 - py.abs()) * sx, (1.0 - px.abs()) * sy]
+    } else {
+        [px, py]
+    }
+}
+
+#[must_use]
+pub fn octahedral_decode_cpu(e: [f32; 2]) -> Vec3 {
+    let z = 1.0 - e[0].abs() - e[1].abs();
+    let (x, y) = if z < 0.0 {
+        let sx = if e[0] >= 0.0 { 1.0 } else { -1.0 };
+        let sy = if e[1] >= 0.0 { 1.0 } else { -1.0 };
+        ((1.0 - e[1].abs()) * sx, (1.0 - e[0].abs()) * sy)
+    } else {
+        (e[0], e[1])
+    };
+    Vec3::new(x, y, z).normalize_or_zero()
+}
+
+/// Pure bone palette packer for multiple vehicles; returns packed instances & concatenated bone matrices.
+#[must_use]
+pub fn pack_vehicle_instances(
+    vehicles: &[(ClientVehicleRecord, f32, f32)],
+    meshes: &HashMap<String, (&BakedGeoMesh, &VehicleBoneRoles)>,
+    prev_hulls: &HashMap<u32, Mat4>,
+    camera_section: [i32; 3],
+) -> (Vec<GeoInstanceGpu>, Vec<[[f32; 4]; 4]>, Vec<GeoDrawBatch>) {
+    let mut instances = Vec::with_capacity(vehicles.len());
+    let mut bones_flat: Vec<[[f32; 4]; 4]> = Vec::new();
+    let mut batches = Vec::with_capacity(vehicles.len());
+
+    for (record, block_l, sky_l) in vehicles {
+        let Some((baked, roles)) = meshes.get(&record.spec_id) else {
+            continue;
+        };
+        let bone_offset = bones_flat.len() as u32;
+        let bone_mats = evaluate_bone_matrices(baked, roles, record);
+        for m in &bone_mats {
+            bones_flat.push(m.to_cols_array_2d());
+        }
+        if bone_mats.is_empty() {
+            bones_flat.push(Mat4::IDENTITY.to_cols_array_2d());
+        }
+
+        let hull_mat = vehicle_hull_matrix(record, camera_section);
+        let prev_hull = prev_hulls
+            .get(&record.vehicle_id)
+            .copied()
+            .unwrap_or(hull_mat);
+        let hull_normal_mat = Mat4::from_quat(
+            Quat::from_rotation_y(-record.yaw_rad)
+                * Quat::from_rotation_x(record.pitch_rad)
+                * Quat::from_rotation_z(record.roll_rad),
+        );
+
+        let inst_idx = instances.len() as u32;
+        instances.push(GeoInstanceGpu {
+            hull_from_model: hull_mat.to_cols_array_2d(),
+            prev_hull_from_model: prev_hull.to_cols_array_2d(),
+            hull_normal_mat: hull_normal_mat.to_cols_array_2d(),
+            meta: [
+                bone_offset,
+                record.destructible_deco_mask as u32,
+                (record.destructible_deco_mask >> 32) as u32,
+                record.vehicle_id,
+            ],
+            light_heat: [block_l.clamp(0.0, 240.0), sky_l.clamp(0.0, 240.0), 1.0, 0.0],
+        });
+        batches.push(GeoDrawBatch {
+            spec_id: record.spec_id.clone(),
+            instance_index: inst_idx,
+            caster_id: record.vehicle_id,
+        });
+    }
+
+    (instances, bones_flat, batches)
+}
+
+pub struct Sector0GeoGBufferPlugin {
+    pub assets_root: PathBuf,
+}
+
+impl Plugin for Sector0GeoGBufferPlugin {
+    fn build(&self, app: &mut App) {
+        app.insert_resource(Sector0AssetsRoot(self.assets_root.clone()));
+
+        let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
+            return;
+        };
+        render_app
+            .init_resource::<ExtractedGeoFrame>()
+            .add_systems(ExtractSchedule, extract_geo_frame)
+            .add_systems(
+                Render,
+                prepare_geo_gpu_buffers.in_set(RenderSystems::Prepare),
+            )
+            .add_systems(
+                Core3d,
+                (
+                    draw_geo_gbuffer.in_set(WorldPass::Entities),
+                    draw_geo_forward_off
+                        .in_set(Core3dSystems::MainPass)
+                        .after(WorldPass::Forward)
+                        .before(mcrs_minecraft_gui_render::draw_gui),
+                ),
+            );
+    }
+}
+
+fn extract_geo_frame(main: Res<MainWorld>, mut extracted: ResMut<ExtractedGeoFrame>) {
+    extracted.vehicles.clear();
+    if let Some(root) = main.get_resource::<Sector0AssetsRoot>() {
+        extracted.assets_root = root.0.clone();
+    }
+    if let Some(cfg) = main.get_resource::<Sector0RenderConfig>() {
+        extracted.config = *cfg;
+    }
+    let columns = main.get_resource::<ColumnStore>();
+    if let Some(world_state) = main.get_resource::<Sector0ClientWorldState>() {
+        let mut records: Vec<&ClientVehicleRecord> = world_state.vehicles.values().collect();
+        records.sort_by_key(|r| r.vehicle_id);
+        for rec in records {
+            let (block_l, sky_l) = sample_voxel_light(columns, rec.pos);
+            extracted.vehicles.push(ExtractedVehicleEntry {
+                record: rec.clone(),
+                block_light_240: block_l,
+                sky_light_240: sky_l,
+            });
+        }
+    }
+}
+
+fn sample_voxel_light(columns: Option<&ColumnStore>, pos: [f64; 3]) -> (f32, f32) {
+    let Some(store) = columns else {
+        return (0.0, 240.0);
+    };
+    let bx = pos[0].floor() as i32;
+    let by = (pos[1] + 1.5).floor() as i32;
+    let bz = pos[2].floor() as i32;
+    match store.light(BlockPos::new(bx, by, bz)) {
+        Ok(packed) => {
+            let sky = f32::from(packed & 0x0f) * 16.0;
+            let block = f32::from(packed >> 4) * 16.0;
+            (block, sky)
+        }
+        Err(_) => (0.0, 240.0),
+    }
+}
+
+fn create_geo_registry(device: &wgpu::Device) -> (GpuGeoRegistry, GeoGBufferPipelines) {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("sector0_geo_gbuffer_wgsl"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/geo_gbuffer.wgsl").into()),
+    });
+
+    let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("sector0_geo_frame_bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    });
+
+    let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("sector0_geo_tex_bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("sector0_geo_gbuffer_layout"),
+        bind_group_layouts: &[Some(&frame_bgl), Some(&texture_layout)],
+        immediate_size: 0,
+    });
+
+    let gbuffer_targets = [
+        Some(wgpu::ColorTargetState {
+            format: GBUFFER_FORMATS[0],
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        }),
+        Some(wgpu::ColorTargetState {
+            format: GBUFFER_FORMATS[1],
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        }),
+        Some(wgpu::ColorTargetState {
+            format: GBUFFER_FORMATS[2],
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        }),
+        Some(wgpu::ColorTargetState {
+            format: wgpu::TextureFormat::R8Unorm,
+            blend: None,
+            write_mask: wgpu::ColorWrites::RED,
+        }),
+    ];
+
+    let gbuffer_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("sector0_geo_gbuffer_pipeline"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(geo_vertex_layout())],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: CORE_3D_DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(DEPTH_COMPARE),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_gbuffer"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &gbuffer_targets,
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("sector0_geo_nearest_sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Nearest,
+        min_filter: wgpu::FilterMode::Nearest,
+        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+        ..Default::default()
+    });
+
+    let frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sector0_geo_frame_uniforms"),
+        size: std::mem::size_of::<GeoFrameUniforms>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    let instances_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sector0_geo_instances_ssbo"),
+        size: (INITIAL_INSTANCE_CAP * std::mem::size_of::<GeoInstanceGpu>()) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    let bones_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sector0_geo_bones_ssbo"),
+        size: (INITIAL_BONE_CAP * std::mem::size_of::<[[f32; 4]; 4]>()) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    (
+        GpuGeoRegistry {
+            assets: HashMap::new(),
+            texture_layout,
+            sampler,
+            frame_buffer,
+            instances_buffer,
+            bones_buffer,
+            instance_cap: INITIAL_INSTANCE_CAP,
+            bone_cap: INITIAL_BONE_CAP,
+            batches: Vec::new(),
+            prev_hulls: HashMap::new(),
+            prev_clip_from_rel: None,
+        },
+        GeoGBufferPipelines {
+            gbuffer_pipeline,
+            forward_pipeline: None,
+            frame_bgl,
+            shader,
+        },
+    )
+}
+
+fn ensure_forward_pipeline(
+    device: &wgpu::Device,
+    pipes: &mut GeoGBufferPipelines,
+    tex_layout: &wgpu::BindGroupLayout,
+    format: wgpu::TextureFormat,
+) {
+    if pipes
+        .forward_pipeline
+        .as_ref()
+        .is_some_and(|(f, _)| *f == format)
+    {
+        return;
+    }
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("sector0_geo_forward_layout"),
+        bind_group_layouts: &[Some(&pipes.frame_bgl), Some(tex_layout)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("sector0_geo_forward_off_pipeline"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &pipes.shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(geo_vertex_layout())],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: CORE_3D_DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(DEPTH_COMPARE),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &pipes.shader,
+            entry_point: Some("fs_forward_off"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+    pipes.forward_pipeline = Some((format, pipeline));
+}
+
+fn load_geo_asset(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture_layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    assets_root: &Path,
+    spec_id: &str,
+) -> Option<GpuGeoAsset> {
+    let dir = assets_root.join("vehicles").join(spec_id);
+    let geo_path = dir.join(format!("{spec_id}.geo.json"));
+    let tex_path = dir.join(format!("{spec_id}.png"));
+    let spec_path = dir.join(format!("{spec_id}.sector0.json"));
+
+    let geo_raw = std::fs::read_to_string(&geo_path).ok()?;
+    let model = sector0_data::geo::parse_geo_json(&geo_raw).ok()?;
+    let spec: Option<VehicleSpec> = std::fs::read_to_string(&spec_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let upm = spec.as_ref().map_or(16.0, |s| s.units_per_meter);
+    let baked = bake_geo_model(&model, upm);
+    if baked.vertices.is_empty() || baked.indices.is_empty() {
+        return None;
+    }
+    let roles = resolve_vehicle_bone_roles(&baked, spec.as_ref());
+
+    let rgba = match image::open(&tex_path) {
+        Ok(img) => img.to_rgba8(),
+        Err(_) => image::RgbaImage::from_pixel(4, 4, image::Rgba([95, 108, 72, 255])),
+    };
+    let (width, height) = rgba.dimensions();
+    // Upload as Rgba8Unorm (sRGB byte values directly) to match mcrs G-buffer targets[0] sRGB space.
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("sector0_geo_texture"),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        rgba.as_raw(),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4 * width.max(1)),
+            rows_per_image: Some(height.max(1)),
+        },
+        wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let texture_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("sector0_geo_tex_bg"),
+        layout: texture_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+
+    let v_bytes = bytemuck::cast_slice(&baked.vertices);
+    let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sector0_geo_vb"),
+        size: v_bytes.len() as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&vertex_buffer, 0, v_bytes);
+
+    let i_bytes = bytemuck::cast_slice(&baked.indices);
+    let index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sector0_geo_ib"),
+        size: i_bytes.len() as u64,
+        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&index_buffer, 0, i_bytes);
+
+    tracing::info!(
+        %spec_id,
+        verts = baked.vertices.len(),
+        tris = baked.indices.len() / 3,
+        bones = baked.bones.len(),
+        "baked .geo.json model into unified GpuGeoRegistry"
+    );
+
+    Some(GpuGeoAsset {
+        vertex_buffer,
+        index_buffer,
+        index_count: baked.indices.len() as u32,
+        texture_bind_group,
+        baked,
+        roles,
+    })
+}
+
+fn sun_dir_from_sky(sky: Option<&ExtractedSky>) -> [f32; 4] {
+    if let Some(sky) = sky {
+        let a = sky.uniform.angles[0];
+        if a.is_finite() {
+            let dir = Vec3::new(-a.sin(), a.cos().max(0.16), 0.18).normalize_or_zero();
+            return [dir.x, dir.y, dir.z, 0.0];
+        }
+    }
+    [0.45, 0.82, 0.35, 0.0]
+}
+
+fn prepare_geo_gpu_buffers(
+    mut commands: Commands,
+    extracted: Res<ExtractedGeoFrame>,
+    frame_view: Option<Res<FrameView>>,
+    sky: Option<Res<ExtractedSky>>,
+    device: Res<RenderDevice>,
+    queue: Res<RenderQueue>,
+    registry_opt: Option<ResMut<GpuGeoRegistry>>,
+) {
+    let wgpu_dev = device.wgpu_device();
+    if registry_opt.is_none() {
+        let (reg, pipes) = create_geo_registry(wgpu_dev);
+        commands.insert_resource(reg);
+        commands.insert_resource(pipes);
+        return;
+    }
+    let Some(mut reg) = registry_opt else {
+        return;
+    };
+    let Some(frame_view) = frame_view else {
+        reg.batches.clear();
+        return;
+    };
+
+    let wgpu_queue: &wgpu::Queue = &queue;
+    for entry in &extracted.vehicles {
+        if !reg.assets.contains_key(&entry.record.spec_id) {
+            let loaded = load_geo_asset(
+                wgpu_dev,
+                wgpu_queue,
+                &reg.texture_layout,
+                &reg.sampler,
+                &extracted.assets_root,
+                &entry.record.spec_id,
+            );
+            reg.assets.insert(entry.record.spec_id.clone(), loaded);
+        }
+    }
+
+    let clip_from_rel = Mat4::from_cols_array(&frame_view.clip_from_relative.to_cols_array());
+    let prev_clip = reg.prev_clip_from_rel.unwrap_or(clip_from_rel);
+    let frame_u = GeoFrameUniforms {
+        clip_from_relative: clip_from_rel.to_cols_array_2d(),
+        prev_clip_from_relative: prev_clip.to_cols_array_2d(),
+        sun_dir: sun_dir_from_sky(sky.as_deref()),
+    };
+    wgpu_queue.write_buffer(&reg.frame_buffer, 0, bytemuck::bytes_of(&frame_u));
+    reg.prev_clip_from_rel = Some(clip_from_rel);
+
+    let cam_sec = [
+        frame_view.camera_section.x,
+        frame_view.camera_section.y,
+        frame_view.camera_section.z,
+    ];
+    let mesh_refs: HashMap<String, (&BakedGeoMesh, &VehicleBoneRoles)> = reg
+        .assets
+        .iter()
+        .filter_map(|(k, v)| v.as_ref().map(|a| (k.clone(), (&a.baked, &a.roles))))
+        .collect();
+    let vehicle_tuples: Vec<(ClientVehicleRecord, f32, f32)> = extracted
+        .vehicles
+        .iter()
+        .map(|e| (e.record.clone(), e.block_light_240, e.sky_light_240))
+        .collect();
+
+    let (instances, bones_flat, batches) =
+        pack_vehicle_instances(&vehicle_tuples, &mesh_refs, &reg.prev_hulls, cam_sec);
+
+    // Update previous hull cache for motion vectors.
+    reg.prev_hulls.clear();
+    for (rec, _, _) in &vehicle_tuples {
+        reg.prev_hulls
+            .insert(rec.vehicle_id, vehicle_hull_matrix(rec, cam_sec));
+    }
+
+    if instances.len() > reg.instance_cap {
+        let new_cap = instances.len().next_power_of_two();
+        reg.instances_buffer = wgpu_dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sector0_geo_instances_ssbo"),
+            size: (new_cap * std::mem::size_of::<GeoInstanceGpu>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        reg.instance_cap = new_cap;
+    }
+    if bones_flat.len() > reg.bone_cap {
+        let new_cap = bones_flat.len().next_power_of_two();
+        reg.bones_buffer = wgpu_dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sector0_geo_bones_ssbo"),
+            size: (new_cap * std::mem::size_of::<[[f32; 4]; 4]>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        reg.bone_cap = new_cap;
+    }
+
+    if !instances.is_empty() {
+        wgpu_queue.write_buffer(&reg.instances_buffer, 0, bytemuck::cast_slice(&instances));
+    }
+    if !bones_flat.is_empty() {
+        wgpu_queue.write_buffer(&reg.bones_buffer, 0, bytemuck::cast_slice(&bones_flat));
+    }
+    reg.batches = batches;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_geo_gbuffer(
+    mut commands: Commands,
+    view: ViewQuery<&ViewDepthStencilTexture>,
+    extracted: Res<ExtractedGeoFrame>,
+    frame: Option<Res<DeferredFrame>>,
+    registry: Option<Res<GpuGeoRegistry>>,
+    pipes: Option<Res<GeoGBufferPipelines>>,
+    heat_opt: Option<ResMut<EntityHeatTarget>>,
+    device: Res<RenderDevice>,
+    mut ctx: RenderContext,
+) {
+    let depth = view.into_inner();
+    let size = UVec2::new(depth.texture().width(), depth.texture().height());
+    let wgpu_dev = device.wgpu_device();
+
+    if heat_opt.is_none() {
+        commands.insert_resource(EntityHeatTarget::create(wgpu_dev, size));
+        return;
+    }
+    let Some(mut heat) = heat_opt else {
+        return;
+    };
+    heat.ensure_size(wgpu_dev, size);
+
+    if !extracted.config.resolve().use_hdr_pipeline {
+        return;
+    }
+    let (Some(frame), Some(reg), Some(pipes)) = (frame, registry, pipes) else {
+        return;
+    };
+
+    // Always clear EntityHeatTarget to 0.0 so FLIR never reads stale heat from prior frames.
+    let color_attachments = [
+        Some(wgpu::RenderPassColorAttachment {
+            view: &frame.targets[0],
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            },
+        }),
+        Some(wgpu::RenderPassColorAttachment {
+            view: &frame.targets[1],
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            },
+        }),
+        Some(wgpu::RenderPassColorAttachment {
+            view: &frame.targets[2],
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            },
+        }),
+        Some(wgpu::RenderPassColorAttachment {
+            view: &heat.view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                store: wgpu::StoreOp::Store,
+            },
+        }),
+    ];
+
+    let frame_bg = wgpu_dev.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("sector0_geo_frame_bg"),
+        layout: &pipes.frame_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: reg.frame_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: reg.instances_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: reg.bones_buffer.as_entire_binding(),
+            },
+        ],
+    });
+
+    let mut pass = ctx
+        .command_encoder()
+        .begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("sector0_geo_gbuffer_pass"),
+            color_attachments: &color_attachments,
+            depth_stencil_attachment: Some(depth.get_attachment(wgpu::StoreOp::Store)),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+
+    if reg.batches.is_empty() {
+        return;
+    }
+
+    pass.set_pipeline(&pipes.gbuffer_pipeline);
+    pass.set_bind_group(0, &frame_bg, &[]);
+    for batch in &reg.batches {
+        let Some(Some(asset)) = reg.assets.get(&batch.spec_id) else {
+            continue;
+        };
+        pass.set_bind_group(1, &asset.texture_bind_group, &[]);
+        pass.set_vertex_buffer(0, asset.vertex_buffer.slice(..));
+        pass.set_index_buffer(asset.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(
+            0..asset.index_count,
+            0,
+            batch.instance_index..(batch.instance_index + 1),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_geo_forward_off(
+    view: ViewQuery<&ViewTarget>,
+    extracted: Res<ExtractedGeoFrame>,
+    depth_copy: Option<Res<Sector0DepthCopy>>,
+    registry: Option<Res<GpuGeoRegistry>>,
+    pipes_opt: Option<ResMut<GeoGBufferPipelines>>,
+    device: Res<RenderDevice>,
+    mut ctx: RenderContext,
+) {
+    if extracted.config.resolve().use_hdr_pipeline {
+        return;
+    }
+    let (Some(depth_copy), Some(reg), Some(mut pipes)) = (depth_copy, registry, pipes_opt) else {
+        return;
+    };
+    if reg.batches.is_empty() {
+        return;
+    }
+    let target = view.into_inner();
+    let format = target.main_texture_format();
+    let wgpu_dev = device.wgpu_device();
+    ensure_forward_pipeline(wgpu_dev, &mut pipes, &reg.texture_layout, format);
+    let Some((_, pipeline)) = pipes.forward_pipeline.as_ref() else {
+        return;
+    };
+
+    let frame_bg = wgpu_dev.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("sector0_geo_forward_bg"),
+        layout: &pipes.frame_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: reg.frame_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: reg.instances_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: reg.bones_buffer.as_entire_binding(),
+            },
+        ],
+    });
+
+    let mut pass = ctx
+        .command_encoder()
+        .begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("sector0_geo_forward_off_pass"),
+            color_attachments: &[Some(target.get_color_attachment())],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_copy.view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, &frame_bg, &[]);
+    for batch in &reg.batches {
+        let Some(Some(asset)) = reg.assets.get(&batch.spec_id) else {
+            continue;
+        };
+        pass.set_bind_group(1, &asset.texture_bind_group, &[]);
+        pass.set_vertex_buffer(0, asset.vertex_buffer.slice(..));
+        pass.set_index_buffer(asset.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(
+            0..asset.index_count,
+            0,
+            batch.instance_index..(batch.instance_index + 1),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geo_mesh::classify_bone_thermal_heat;
+
+    #[test]
+    fn test_octahedral_roundtrip_matches_mcrs_precision() {
+        let samples = [
+            Vec3::X,
+            Vec3::NEG_X,
+            Vec3::Y,
+            Vec3::NEG_Y,
+            Vec3::Z,
+            Vec3::NEG_Z,
+            Vec3::new(0.3, 0.7, -0.6).normalize(),
+            Vec3::new(-0.5, -0.5, -0.7).normalize(),
+        ];
+        for n in samples {
+            let enc = octahedral_encode_cpu(n);
+            let dec = octahedral_decode_cpu(enc);
+            assert!(
+                (dec - n).length() < 1e-3,
+                "octahedral roundtrip failed for {n:?}: got {dec:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_classify_bone_thermal_heat_marks_engine_and_barrel_hot() {
+        assert!(classify_bone_thermal_heat("engine_deck_louver") >= 0.85);
+        assert!(classify_bone_thermal_heat("gun_mantlet") >= 0.85);
+        assert!(classify_bone_thermal_heat("main_barrel") >= 0.85);
+        let hull = classify_bone_thermal_heat("hull_front");
+        assert!((0.45..=0.75).contains(&hull));
+    }
+
+    #[test]
+    fn test_bone_palette_packing_handles_multiple_vehicles_and_caps_safely() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        let geo_raw = std::fs::read_to_string(
+            root.join("assets/vehicles/m1a2_sepv3_abrams/m1a2_sepv3_abrams.geo.json"),
+        )
+        .expect("read geo");
+        let model = sector0_data::geo::parse_geo_json(&geo_raw).expect("parse geo");
+        let baked = bake_geo_model(&model, 16.0);
+        let roles = resolve_vehicle_bone_roles(&baked, None);
+        let mut meshes = HashMap::new();
+        meshes.insert("m1a2_sepv3_abrams".to_owned(), (&baked, &roles));
+
+        let mk = |id: u32, z: f64| {
+            (
+                ClientVehicleRecord {
+                    vehicle_id: id,
+                    spec_id: "m1a2_sepv3_abrams".to_owned(),
+                    pos: [0.0, -60.0, z],
+                    vel: [0.0; 3],
+                    yaw_rad: 0.0,
+                    pitch_rad: 0.0,
+                    roll_rad: 0.0,
+                    turret_yaw_rad: 0.2 * id as f32,
+                    turret_pitch_rad: 0.0,
+                    rcws_yaw_rad: 0.0,
+                    rcws_pitch_rad: 0.0,
+                    destructible_deco_mask: 0,
+                    last_tick: 1,
+                },
+                0.0,
+                240.0,
+            )
+        };
+        let vehicles = vec![mk(1, 8.0), mk(2, -40.0), mk(3, -80.0)];
+        let (insts, bones, batches) =
+            pack_vehicle_instances(&vehicles, &meshes, &HashMap::new(), [0, -4, 0]);
+        assert_eq!(insts.len(), 3);
+        assert_eq!(batches.len(), 3);
+        assert_eq!(bones.len(), 3 * baked.bones.len());
+        assert_eq!(insts[0].meta[0], 0);
+        assert_eq!(insts[1].meta[0], baked.bones.len() as u32);
+        assert_eq!(insts[2].meta[0], (2 * baked.bones.len()) as u32);
+        for m in &bones {
+            for col in m {
+                assert!(col.iter().all(|v| v.is_finite()));
+            }
+        }
+    }
+}

@@ -1,4 +1,6 @@
 pub mod config;
+pub mod depth_copy;
+pub mod geo_gbuffer;
 
 use bevy::prelude::*;
 use mcrs_minecraft_render::{DrawMask, QuadCull};

@@ -18,6 +18,38 @@ pub struct GeoVertex {
     pub uv: [f32; 2],
     pub bone_idx: u32,
     pub deco_bit: i32,
+    pub heat: f32,
+    pub _pad: f32,
+}
+
+/// Classifies per-bone FLIR thermal heat signature in `[0.0, 1.0]` from semantic bone names.
+#[must_use]
+pub fn classify_bone_thermal_heat(bone_name: &str) -> f32 {
+    let lower = bone_name.to_ascii_lowercase();
+    if lower.contains("engine")
+        || lower.contains("exhaust")
+        || lower.contains("louver")
+        || lower.contains("muffler")
+        || lower.contains("grille")
+    {
+        0.95
+    } else if lower.contains("barrel")
+        || lower.contains("muzzle")
+        || lower.contains("mantlet")
+        || lower.contains("gun")
+        || lower.contains("breach")
+    {
+        0.88
+    } else if lower.contains("wheel")
+        || lower.contains("track")
+        || lower.contains("sprocket")
+        || lower.contains("idler")
+        || lower.contains("turret")
+    {
+        0.64
+    } else {
+        0.52
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -96,6 +128,7 @@ pub fn bake_geo_model(model: &GeoModel, units_per_meter: f32) -> BakedGeoMesh {
 
     for (bone_idx, bone) in model.bones.iter().enumerate() {
         let clamped_bone_idx = bone_idx.min(MAX_VEHICLE_BONES - 1) as u32;
+        let bone_heat = classify_bone_thermal_heat(&bone.name);
         for cube in &bone.cubes {
             let center_u = [
                 cube.origin[0] + cube.size[0] * 0.5,
@@ -119,6 +152,7 @@ pub fn bake_geo_model(model: &GeoModel, units_per_meter: f32) -> BakedGeoMesh {
                 tex_h,
                 clamped_bone_idx,
                 deco_bit,
+                bone_heat,
                 &mut vertices,
                 &mut indices,
             );
@@ -248,6 +282,7 @@ fn emit_cube(
     tex_h: f32,
     bone_idx: u32,
     deco_bit: i32,
+    heat: f32,
     vertices: &mut Vec<GeoVertex>,
     indices: &mut Vec<u32>,
 ) {
@@ -315,6 +350,8 @@ fn emit_cube(
                 uv,
                 bone_idx,
                 deco_bit,
+                heat,
+                _pad: 0.0,
             });
         }
         indices.extend_from_slice(&[
