@@ -149,7 +149,7 @@ pub fn override_vehicle_camera(
 ) {
     let base_fov = fov_options.map(|o| f32::from(o.fov)).unwrap_or(70.0);
     let Some(vid) = ctrl.seated_vehicle_id else {
-        if let Some(saved) = ctrl.saved_on_foot_camera_mode.take()
+        if let Some(saved) = ctrl.saved_on_foot_camera_mode
             && let Some(mode) = cam_mode.as_mut()
         {
             mode.set_if_neq(saved);

@@ -64,8 +64,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         dist_m = length(wp - u.camera_offset_pad.xyz);
         world_y = u.camera_world_y_time.x + (wp.y - u.camera_offset_pad.y);
     }
-    // 1.25 m foreground weapon/scope guard (never apply fog, godrays, or shock refraction to 1P viewmodel).
-    let fg_guard = select(0.0, 1.0, dist_m > 1.25);
+    // 1.25 m foreground weapon/scope guard + HDR alpha tag (>2.0) written by 1P viewmodel pass.
+    let raw_scene_a = textureLoad(scene_tex, px, 0).a;
+    let fg_guard = select(0.0, 1.0, dist_m > 1.25 && raw_scene_a < 2.0);
 
     // 1. Depth-guarded shockwave air refraction (up to 4 rings).
     var sample_uv = in.uv;

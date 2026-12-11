@@ -10,6 +10,7 @@ pub mod light_cluster;
 pub mod post_chain;
 pub mod shadow_pass;
 pub mod vfx_pass;
+pub mod viewmodel_pass;
 pub mod water_pass;
 
 use std::path::PathBuf;
@@ -28,6 +29,7 @@ use self::light_cluster::Sector0LightClusterPlugin;
 use self::post_chain::Sector0PostChainPlugin;
 use self::shadow_pass::Sector0ShadowPassPlugin;
 use self::vfx_pass::Sector0VfxPassPlugin;
+use self::viewmodel_pass::Sector0ViewmodelPlugin;
 use self::water_pass::Sector0WaterRenderPlugin;
 
 /// `DrawMask` bits 0..=3 keep opaque + cutout terrain while masking bits 4..=5 (`Pass::Translucent`).
@@ -66,6 +68,7 @@ impl Plugin for Sector0GraphicsPlugin {
             Sector0DecalPassPlugin,
             Sector0WaterRenderPlugin,
             Sector0VfxPassPlugin,
+            Sector0ViewmodelPlugin,
             Sector0PostChainPlugin,
             Sector0Hud2dPlugin,
         ));

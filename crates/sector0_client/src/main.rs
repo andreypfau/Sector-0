@@ -34,6 +34,7 @@ use mcrs_minecraft_environment::AdvanceTime;
 use mcrs_minecraft_mesh::SECTION_SIZE;
 use mcrs_minecraft_network::client::{ClientNetworkPlugin, JoinRequest};
 use sector0_client::audio::Sector0AudioPlugin;
+use sector0_client::infantry::Sector0InfantryPlugin;
 use sector0_client::protocol_bridge::{SECTOR0_GAME_CLIENTBOUND, Sector0ProtocolPlugin};
 use sector0_client::qa_bridge::Sector0QaBridgePlugin;
 use sector0_client::render::Sector0GraphicsPlugin;
@@ -358,6 +359,9 @@ fn main() -> AppExit {
     app.add_plugins((
         Sector0ProtocolPlugin,
         Sector0VehiclePlugin {
+            assets_root: Some(assets_root.clone()),
+        },
+        Sector0InfantryPlugin {
             assets_root: Some(assets_root.clone()),
         },
         Sector0GraphicsPlugin { assets_root },

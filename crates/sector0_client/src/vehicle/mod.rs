@@ -77,6 +77,7 @@ impl Plugin for Sector0VehiclePlugin {
                     .chain(),
             )
             .add_systems(FixedPreUpdate, suppress_on_foot_inputs_when_seated)
+            .add_systems(FixedPostUpdate, suppress_on_foot_inputs_when_seated)
             .add_systems(
                 FixedUpdate,
                 (

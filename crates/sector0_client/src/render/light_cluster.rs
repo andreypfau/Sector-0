@@ -100,6 +100,7 @@ struct LightCullUniforms {
 pub struct Sector0DynamicLights {
     pub test_lights: Vec<DynamicLightInput>,
     pub transient_lights: Vec<DynamicLightInput>,
+    pub infantry_flashlight: Option<DynamicLightInput>,
     pub force_vehicle_headlights: bool,
 }
 
@@ -327,6 +328,11 @@ fn extract_dynamic_lights(main: Res<MainWorld>, mut extracted: ResMut<ExtractedD
     let Some(store) = main.get_resource::<Sector0DynamicLights>() else {
         return;
     };
+    if let Some(fl) = &store.infantry_flashlight
+        && fl.is_finite()
+    {
+        extracted.raw_lights.push(fl.clone());
+    }
     extracted
         .raw_lights
         .extend(store.test_lights.iter().cloned());

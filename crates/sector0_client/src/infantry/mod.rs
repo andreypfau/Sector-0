@@ -1,0 +1,42 @@
+pub mod catalog;
+pub mod control;
+pub mod state;
+
+use bevy::prelude::*;
+
+use crate::infantry::catalog::ClientWeaponCatalog;
+use crate::infantry::control::{
+    handle_infantry_server_events, poll_infantry_controls, register_infantry_camera,
+    suppress_mcrs_attack_when_holding_firearm, sync_infantry_visuals_and_fx,
+};
+use crate::infantry::state::InfantryControlState;
+use crate::vehicle::catalog::default_assets_root;
+use crate::vehicle::control::sync_vehicle_optics_to_renderer;
+
+#[derive(Default)]
+pub struct Sector0InfantryPlugin {
+    pub assets_root: Option<std::path::PathBuf>,
+}
+
+impl Plugin for Sector0InfantryPlugin {
+    fn build(&self, app: &mut App) {
+        let root = self.assets_root.clone().unwrap_or_else(default_assets_root);
+        let catalog = ClientWeaponCatalog::load_from_assets(&root);
+
+        app.insert_resource(catalog)
+            .init_resource::<InfantryControlState>()
+            .add_systems(
+                Update,
+                (
+                    handle_infantry_server_events,
+                    poll_infantry_controls,
+                    sync_infantry_visuals_and_fx,
+                )
+                    .chain()
+                    .after(sync_vehicle_optics_to_renderer),
+            )
+            .add_systems(FixedPreUpdate, suppress_mcrs_attack_when_holding_firearm);
+
+        register_infantry_camera(app);
+    }
+}

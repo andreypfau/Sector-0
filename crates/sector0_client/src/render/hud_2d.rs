@@ -5,6 +5,7 @@ use bevy::render::view::ViewTarget;
 use bevy::render::{ExtractSchedule, MainWorld, RenderApp};
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, Mat4, Vec3};
+use mcrs_minecraft_client_world::joined_game::JoinedGame;
 use mcrs_minecraft_client_world::player::Player;
 use mcrs_minecraft_engine_world::entity::physics::Transform as PhysicsTransform;
 use mcrs_minecraft_render::FrameView;
@@ -12,9 +13,13 @@ use sector0_data::vehicle::{ReticleStyle, VehicleSpec};
 use sector0_protocol::messages::{
     FLAG_BLOWOUT_VENTING, FLAG_BREECH_DISABLED, FLAG_ENGINE_DISABLED, FLAG_ESS_ACTIVE,
     FLAG_FIRE_ACTIVE, FLAG_HEADLIGHTS, FLAG_HUNTER_KILLER, FLAG_OPTICS_DAMAGED, FLAG_REPAIRING,
-    FLAG_STABILIZER, FLAG_TRANSMISSION_DISABLED, FLAG_TURRET_RING_DISABLED,
+    FLAG_STABILIZER, FLAG_TRANSMISSION_DISABLED, FLAG_TURRET_RING_DISABLED, LifeStateKind,
+    MedicalStateMsg,
 };
 
+use crate::infantry::catalog::ClientWeaponCatalog;
+use crate::infantry::control::active_weapon_state;
+use crate::infantry::state::{InfantryControlState, medical_state_should_show_hud};
 use crate::protocol_bridge::{ClientVehicleRecord, Sector0ClientWorldState};
 use crate::render::config::OpticsMode;
 use crate::render::post_chain::run_post_chain;
@@ -75,6 +80,13 @@ struct ExtractedHudState {
     hunter_killer_active: bool,
     optic_smoke_veil_s: f32,
     boarding_prompt: Option<String>,
+    infantry_toast: Option<(String, [f32; 4], f32)>,
+    infantry_mounted_ads: bool,
+    infantry_ads_progress: f32,
+    infantry_optic_id: String,
+    infantry_optic_mag: f32,
+    infantry_nvg_active: bool,
+    infantry_medical: Option<MedicalStateMsg>,
 }
 
 impl Default for ExtractedHudState {
@@ -99,6 +111,13 @@ impl Default for ExtractedHudState {
             hunter_killer_active: false,
             optic_smoke_veil_s: 0.0,
             boarding_prompt: None,
+            infantry_toast: None,
+            infantry_mounted_ads: false,
+            infantry_ads_progress: 0.0,
+            infantry_optic_id: String::new(),
+            infantry_optic_mag: 1.0,
+            infantry_nvg_active: false,
+            infantry_medical: None,
         }
     }
 }
@@ -175,18 +194,28 @@ fn extract_hud_state(main: Res<MainWorld>, mut out: ResMut<ExtractedHudRes>) {
         state.ess_on = ctrl.ess_on;
         state.hunter_killer_active = ctrl.hunter_killer_active;
         state.optic_smoke_veil_s = ctrl.optic_smoke_veil_s;
-    } else if let Some(cat) = catalog {
+    } else {
         // Check if on-foot player is looking at a boardable vehicle.
         let mut ptf_opt = None;
+        let mut local_player_id = None;
         for entity in main.iter_entities() {
-            if entity.contains::<Player>()
-                && let Some(ptf) = entity.get::<PhysicsTransform>()
+            if entity.contains::<Player>() {
+                if let Some(ptf) = entity.get::<PhysicsTransform>() {
+                    ptf_opt = Some(*ptf);
+                }
+                if let Some(j) = entity.get::<JoinedGame>() {
+                    local_player_id = u32::try_from(j.player_id).ok();
+                }
+                if ptf_opt.is_some() && local_player_id.is_some() {
+                    break;
+                }
+            } else if local_player_id.is_none()
+                && let Some(j) = entity.get::<JoinedGame>()
             {
-                ptf_opt = Some(*ptf);
-                break;
+                local_player_id = u32::try_from(j.player_id).ok();
             }
         }
-        if let Some(ptf) = ptf_opt {
+        if let (Some(cat), Some(ptf)) = (catalog, ptf_opt) {
             let ppos = DVec3::new(ptf.translation.x, ptf.translation.y, ptf.translation.z);
             let look = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch());
             if let Some(vid) = find_boardable_vehicle(ppos, look, world_state, cat)
@@ -198,6 +227,26 @@ fn extract_hud_state(main: Res<MainWorld>, mut out: ResMut<ExtractedHudRes>) {
                     .unwrap_or_else(|| rec.spec_id.to_ascii_uppercase());
                 state.boarding_prompt = Some(format!("[E] ENTER {name}"));
             }
+        }
+        if let Some(inf) = main.get_resource::<InfantryControlState>() {
+            if let Some(ref toast) = inf.toast {
+                let alpha = (toast.remaining_s / 0.45).clamp(0.0, 1.0);
+                state.infantry_toast = Some((toast.text.clone(), toast.color, alpha));
+            }
+            state.infantry_mounted_ads = inf.mounted && inf.ads_progress_01 > 0.5;
+            state.infantry_ads_progress = inf.ads_progress_01;
+            state.infantry_nvg_active = inf.infantry_nvg_active;
+            if let Some(ws) = active_weapon_state(world_state, inf) {
+                state.infantry_optic_id = ws.equipped_attachments[0].clone();
+                state.infantry_optic_mag = main
+                    .get_resource::<ClientWeaponCatalog>()
+                    .and_then(|c| c.attachment_def(&state.infantry_optic_id))
+                    .map(|a| a.magnification)
+                    .unwrap_or(1.0);
+            }
+            state.infantry_medical = inf.qa.medical_override.clone().or_else(|| {
+                local_player_id.and_then(|pid| world_state.player_medical.get(&pid).cloned())
+            });
         }
     }
 
@@ -438,18 +487,8 @@ fn build_vehicle_hud_vertices(
     let cy = h * 0.5;
     let mut aperture_u = [cx, cy, compute_optics_circle_radius(w, h), 0.0];
 
-    if let Some(prompt) = &st.boarding_prompt {
-        let pw = prompt.len() as f32 * 12.0 + 24.0;
-        b.rect(cx - pw * 0.5, cy + 44.0, pw, 28.0, [0.04, 0.06, 0.05, 0.78]);
-        b.rect_outline(
-            cx - pw * 0.5,
-            cy + 44.0,
-            pw,
-            28.0,
-            1.5,
-            [0.35, 0.95, 0.55, 0.9],
-        );
-        b.text_centered(cx, cy + 51.0, 2.0, prompt, [0.85, 1.0, 0.9, 1.0]);
+    if st.seated_vehicle.is_none() {
+        draw_infantry_hud_2d(&mut b, st, w, h);
         return (b.verts, aperture_u);
     }
 
@@ -1222,6 +1261,227 @@ fn create_hud_pipeline(
     }
 }
 
+fn draw_infantry_hud_2d(b: &mut HudBatch, st: &ExtractedHudState, w: f32, h: f32) {
+    let cx = w * 0.5;
+    let cy = h * 0.5;
+
+    // 1. Infantry ADS optical reticle (3D/collimator/ocular reticle, NEVER fullscreen black vehicle mask).
+    if st.infantry_ads_progress > 0.55 && !st.infantry_optic_id.is_empty() {
+        let a = ((st.infantry_ads_progress - 0.55) / 0.35).clamp(0.0, 1.0);
+        let ret_col = if st.infantry_nvg_active {
+            [0.35, 1.0, 0.52, 0.92 * a]
+        } else {
+            [1.0, 0.16, 0.14, 0.92 * a]
+        };
+        if st.infantry_optic_mag <= 1.5 {
+            // 1x holographic / collimator reticle (1P87 / EOTech EXPS3): crisp dot + outer circle with 4 ticks.
+            b.rect(cx - 1.5, cy - 1.5, 3.0, 3.0, ret_col);
+            b.arc(
+                cx,
+                cy,
+                19.0,
+                0.0,
+                360.0,
+                32,
+                1.4,
+                [ret_col[0], ret_col[1], ret_col[2], 0.72 * a],
+            );
+            b.line(cx - 24.0, cy, cx - 15.0, cy, 1.4, ret_col);
+            b.line(cx + 15.0, cy, cx + 24.0, cy, 1.4, ret_col);
+            b.line(cx, cy - 24.0, cx, cy - 15.0, 1.4, ret_col);
+            b.line(cx, cy + 15.0, cx, cy + 24.0, 1.4, ret_col);
+        } else {
+            // Magnified rifle optic (ACOG / PSO-1 / PMII / Kashtan): crisp ocular ring + BDC stadia.
+            let r = (h * 0.27).clamp(110.0, 260.0);
+            let dark = [0.05, 0.06, 0.06, 0.88 * a];
+            b.arc(cx, cy, r, 0.0, 360.0, 64, 3.5, dark);
+            b.arc(
+                cx,
+                cy,
+                r + 4.5,
+                0.0,
+                360.0,
+                64,
+                5.0,
+                [0.02, 0.02, 0.02, 0.65 * a],
+            );
+            // Fine horizontal/vertical stadia lines leaving center chevron clear.
+            b.line(cx - r + 6.0, cy, cx - 14.0, cy, 1.5, dark);
+            b.line(cx + 14.0, cy, cx + r - 6.0, cy, 1.5, dark);
+            b.line(cx, cy + 14.0, cx, cy + r - 6.0, 1.5, dark);
+            // Illuminated center chevron + BDC drop ticks.
+            b.line(cx - 7.0, cy + 5.0, cx, cy - 2.0, 1.8, ret_col);
+            b.line(cx, cy - 2.0, cx + 7.0, cy + 5.0, 1.8, ret_col);
+            for (idx, dy) in [24.0_f32, 46.0, 72.0].into_iter().enumerate() {
+                let hw = (10.0 - idx as f32 * 2.0).max(4.0);
+                b.line(cx - hw, cy + dy, cx + hw, cy + dy, 1.3, dark);
+            }
+            let mag_lbl = format!("{:.0}X", st.infantry_optic_mag);
+            b.text(
+                cx + r - 38.0,
+                cy - r + 14.0,
+                1.6,
+                &mag_lbl,
+                [0.85, 0.92, 0.85, 0.78 * a],
+            );
+        }
+    }
+
+    // 2. Top-left 7-zone Tarkov Medical Diagram (shown ONLY when injured/bleeding/fractured/downed/dead).
+    if let Some(med) = st.infantry_medical.as_ref()
+        && medical_state_should_show_hud(med)
+    {
+        let ox = 14.0_f32;
+        let oy = 14.0_f32;
+        let pw = 132.0_f32;
+        let ph = 152.0_f32;
+        b.rect(ox, oy, pw, ph, [0.03, 0.04, 0.04, 0.76]);
+        b.rect_outline(ox, oy, pw, ph, 1.2, [0.28, 0.34, 0.30, 0.85]);
+
+        let zone_rects: [(usize, f32, f32, f32, f32); 7] = [
+            (0, ox + 52.0, oy + 10.0, 28.0, 22.0), // Head
+            (1, ox + 46.0, oy + 36.0, 40.0, 32.0), // Thorax
+            (2, ox + 48.0, oy + 71.0, 36.0, 20.0), // Stomach
+            (3, ox + 22.0, oy + 38.0, 20.0, 46.0), // Left Arm
+            (4, ox + 90.0, oy + 38.0, 20.0, 46.0), // Right Arm
+            (5, ox + 44.0, oy + 95.0, 18.0, 38.0), // Left Leg
+            (6, ox + 70.0, oy + 95.0, 18.0, 38.0), // Right Leg
+        ];
+        let mut any_bleed = false;
+        let mut any_frac = false;
+        for (idx, rx, ry, rw, rh) in zone_rects {
+            let z = med.zones[idx];
+            any_bleed |= z.bleeding;
+            any_frac |= z.fractured;
+            let frac = if z.max_hp > 0.0 {
+                (z.hp / z.max_hp).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let destroyed = z.hp <= 0.01;
+            let (fill, border) = if destroyed {
+                ([0.10, 0.04, 0.04, 0.92], [0.95, 0.18, 0.16, 0.95])
+            } else if frac > 0.75 {
+                ([0.16, 0.48, 0.24, 0.86], [0.42, 0.88, 0.50, 0.90])
+            } else if frac > 0.40 {
+                ([0.62, 0.46, 0.10, 0.88], [0.96, 0.78, 0.24, 0.92])
+            } else {
+                ([0.62, 0.12, 0.10, 0.90], [0.98, 0.30, 0.24, 0.95])
+            };
+            b.rect(rx, ry, rw, rh, fill);
+            b.rect_outline(rx, ry, rw, rh, 1.2, border);
+            if destroyed {
+                b.line(
+                    rx + 2.0,
+                    ry + 2.0,
+                    rx + rw - 2.0,
+                    ry + rh - 2.0,
+                    1.4,
+                    border,
+                );
+                b.line(
+                    rx + rw - 2.0,
+                    ry + 2.0,
+                    rx + 2.0,
+                    ry + rh - 2.0,
+                    1.4,
+                    border,
+                );
+            }
+            if z.bleeding {
+                b.rect(rx + rw - 6.0, ry + 2.0, 4.0, 6.0, [1.0, 0.12, 0.12, 0.98]);
+            }
+            if z.fractured {
+                b.rect(
+                    rx + 2.0,
+                    ry + rh - 5.0,
+                    rw - 4.0,
+                    3.0,
+                    [0.98, 0.85, 0.20, 0.95],
+                );
+            }
+        }
+        let spd_pct = (med.movement_speed_mult.clamp(0.0, 1.5) * 100.0).round() as i32;
+        let status = match (any_bleed, any_frac) {
+            (true, true) => format!("BLD FRC {spd_pct}%"),
+            (true, false) => format!("BLEED {spd_pct}%"),
+            (false, true) => format!("FRAC {spd_pct}%"),
+            (false, false) => format!("MED {spd_pct}%"),
+        };
+        let st_col = if any_bleed {
+            [1.0, 0.32, 0.28, 0.95]
+        } else if any_frac {
+            [0.98, 0.82, 0.28, 0.95]
+        } else {
+            [0.78, 0.88, 0.80, 0.90]
+        };
+        b.text_centered(ox + pw * 0.5, oy + ph - 14.0, 1.4, &status, st_col);
+
+        if med.life_state != LifeStateKind::Alive {
+            let banner = if med.life_state == LifeStateKind::Downed {
+                format!("DOWNED - BLEEDOUT {:.1}S", med.bleedout_s.max(0.0))
+            } else {
+                "KIA".to_owned()
+            };
+            let bw = banner.len() as f32 * 13.0 + 30.0;
+            b.rect(cx - bw * 0.5, 42.0, bw, 32.0, [0.22, 0.03, 0.03, 0.88]);
+            b.rect_outline(cx - bw * 0.5, 42.0, bw, 32.0, 1.8, [1.0, 0.22, 0.18, 0.95]);
+            b.text_centered(cx, 50.0, 2.0, &banner, [1.0, 0.88, 0.85, 1.0]);
+        }
+    }
+
+    // 3. Vehicle boarding prompt if looking at an open vehicle (hidden during ADS).
+    if st.infantry_ads_progress <= 0.35
+        && let Some(prompt) = &st.boarding_prompt
+    {
+        let pw = prompt.len() as f32 * 12.0 + 24.0;
+        b.rect(cx - pw * 0.5, cy + 44.0, pw, 28.0, [0.04, 0.06, 0.05, 0.78]);
+        b.rect_outline(
+            cx - pw * 0.5,
+            cy + 44.0,
+            pw,
+            28.0,
+            1.5,
+            [0.35, 0.95, 0.55, 0.9],
+        );
+        b.text_centered(cx, cy + 51.0, 2.0, prompt, [0.85, 1.0, 0.9, 1.0]);
+    }
+
+    // 4. `[ MOUNT ]` chip when weapon is stabilized on cover & ADS.
+    if st.infantry_mounted_ads {
+        let txt = "[ MOUNT ]";
+        let mw = txt.len() as f32 * 10.0 + 18.0;
+        b.rect(cx - mw * 0.5, h - 94.0, mw, 22.0, [0.04, 0.06, 0.05, 0.78]);
+        b.rect_outline(
+            cx - mw * 0.5,
+            h - 94.0,
+            mw,
+            22.0,
+            1.2,
+            [0.40, 0.95, 0.58, 0.92],
+        );
+        b.text_centered(cx, h - 89.0, 1.6, txt, [0.82, 1.0, 0.86, 1.0]);
+    }
+
+    // 5. Strictly diegetic transient bottom-center toast (mag check, fire mode, tactical, NVG, reject).
+    if let Some((text, accent, alpha)) = &st.infantry_toast
+        && *alpha > 0.01
+    {
+        let tw = (text.len() as f32 * 11.0 + 28.0).max(120.0);
+        let x0 = cx - tw * 0.5;
+        let y0 = h - 58.0;
+        b.rect(x0, y0, tw, 28.0, [0.04, 0.05, 0.05, 0.80 * alpha]);
+        b.rect(
+            x0,
+            y0,
+            tw,
+            2.5,
+            [accent[0], accent[1], accent[2], accent[3] * alpha],
+        );
+        b.text_centered(cx, y0 + 8.0, 1.8, text, [0.92, 0.96, 0.92, *alpha]);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_vehicle_hud_2d(
     mut commands: Commands,
@@ -1233,7 +1493,18 @@ fn draw_vehicle_hud_2d(
     pipe_opt: Option<ResMut<Hud2dPipeline>>,
     mut ctx: RenderContext,
 ) {
-    if extracted.0.seated_vehicle.is_none() && extracted.0.boarding_prompt.is_none() {
+    let has_infantry_hud = extracted.0.infantry_toast.is_some()
+        || extracted.0.infantry_mounted_ads
+        || (extracted.0.infantry_ads_progress > 0.55 && !extracted.0.infantry_optic_id.is_empty())
+        || extracted
+            .0
+            .infantry_medical
+            .as_ref()
+            .is_some_and(medical_state_should_show_hud);
+    if extracted.0.seated_vehicle.is_none()
+        && extracted.0.boarding_prompt.is_none()
+        && !has_infantry_hud
+    {
         return;
     }
     let target = view.into_inner();
@@ -1360,5 +1631,27 @@ mod tests {
         let atlas = build_font_atlas_bytes();
         assert_eq!(atlas.len(), ATLAS_W * ATLAS_H);
         assert!(atlas.iter().filter(|&&b| b == 255).count() > 400);
+    }
+
+    #[test]
+    fn infantry_hud_builds_medical_ads_reticle_and_toast() {
+        let st = ExtractedHudState {
+            infantry_ads_progress: 1.0,
+            infantry_optic_id: "optic_acog_ta31".to_owned(),
+            infantry_optic_mag: 4.0,
+            infantry_mounted_ads: true,
+            infantry_toast: Some(("MAG FULL".to_owned(), [0.9, 0.95, 0.9, 1.0], 1.0)),
+            infantry_medical: Some(crate::infantry::state::sample_injured_medical_state()),
+            ..ExtractedHudState::default()
+        };
+        let (verts, ap) = build_vehicle_hud_vertices(&st, 1280.0, 720.0, None, [0, 0, 0]);
+        assert!(verts.len() > 400);
+        // Infantry ADS never enables the fullscreen black vehicle aperture mask.
+        assert_eq!(ap[3], 0.0);
+        assert!(
+            verts
+                .iter()
+                .all(|v| v.pos_px[0].is_finite() && v.pos_px[1].is_finite())
+        );
     }
 }

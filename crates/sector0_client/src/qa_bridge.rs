@@ -14,16 +14,25 @@ use mcrs_minecraft_client::camera::PlayerCamera;
 use mcrs_minecraft_client_world::column_store::ColumnStore;
 use mcrs_minecraft_client_world::local_player::LookOverride;
 use mcrs_minecraft_client_world::player::Player;
+use mcrs_minecraft_engine_item::Selected;
 use mcrs_minecraft_engine_world::entity::physics::Transform as PhysicsTransform;
+use mcrs_minecraft_entity_visual::CameraMode;
 use mcrs_minecraft_network::client::ClientConnection;
 use mcrs_minecraft_protocol::WritePacket;
 use mcrs_minecraft_protocol_game::serverbound::ServerboundChatCommand;
 use serde::{Deserialize, Serialize};
 
 use sector0_protocol::ClientMessage;
-use sector0_protocol::messages::{LrfPingMsg, SeatActionKind};
+use sector0_protocol::messages::{LrfPingMsg, SeatActionKind, WeaponStateSyncMsg};
+use sector0_weapons::PlayerStance;
 
 use crate::audio::{AudioMetrics, PlaySoundRequest};
+use crate::infantry::catalog::ClientWeaponCatalog;
+use crate::infantry::control::active_weapon_state;
+use crate::infantry::state::{
+    InfantryControlState, medical_state_should_show_hud, sample_injured_medical_state,
+    tactical_mode_from_u8, tactical_mode_label,
+};
 use crate::protocol_bridge::{Sector0ClientWorldState, send_sector0_client_message};
 use crate::render::atmosphere::Sector0AtmosphereState;
 use crate::render::config::{OpticsMode, Sector0RenderConfig, Sector0ShaderPreset};
@@ -122,6 +131,42 @@ enum QaCommand {
         #[serde(default)]
         view_pitch: Option<f32>,
     },
+    SetWeaponPreview {
+        #[serde(default)]
+        weapon_id: Option<String>,
+        #[serde(default)]
+        optic: Option<String>,
+        #[serde(default)]
+        muzzle: Option<String>,
+        #[serde(default)]
+        underbarrel: Option<String>,
+        #[serde(default)]
+        tactical: Option<String>,
+        #[serde(default)]
+        mag: Option<String>,
+        #[serde(default)]
+        ads: Option<bool>,
+        #[serde(default)]
+        mounted: Option<bool>,
+        #[serde(default)]
+        tactical_mode: Option<u8>,
+        #[serde(default)]
+        trigger_shot: Option<bool>,
+        #[serde(default)]
+        toast: Option<String>,
+    },
+    SetMedicalPreview {
+        injured: bool,
+    },
+    SetStance {
+        stance: String,
+    },
+    SimulateF5Wheel {
+        #[serde(default)]
+        f5_presses: u32,
+        #[serde(default)]
+        wheel_notches: i32,
+    },
     Quit,
 }
 
@@ -187,6 +232,14 @@ struct QaStateResponse {
     gear: i8,
     reload_progress: f32,
     lrf_distance_m: Option<f32>,
+    mcrs_camera_mode: String,
+    hotbar_slot: u8,
+    active_weapon_id: Option<String>,
+    ads_progress: f32,
+    stance: String,
+    tactical_mode: String,
+    medical_injured: bool,
+    flashlight_active: bool,
 }
 
 struct PendingQaRequest {
@@ -276,6 +329,14 @@ struct QaRenderParams<'w> {
     atm: ResMut<'w, Sector0AtmosphereState>,
 }
 
+#[derive(SystemParam)]
+struct QaInfantryParams<'w, 's> {
+    inf: ResMut<'w, InfantryControlState>,
+    weapon_catalog: Res<'w, ClientWeaponCatalog>,
+    cam_mode: Option<ResMut<'w, CameraMode>>,
+    selected_q: Query<'w, 's, &'static mut Selected, With<Player>>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_qa_requests(
     mut commands: Commands,
@@ -283,6 +344,7 @@ fn process_qa_requests(
     mut inbox: ResMut<QaBridgeInbox>,
     world_state: Res<Sector0ClientWorldState>,
     mut render: QaRenderParams,
+    mut infantry: QaInfantryParams,
     mut ctrl: ResMut<VehicleControlState>,
     catalog: Res<VehicleSpecCatalog>,
     audio_metrics: Res<AudioMetrics>,
@@ -379,6 +441,24 @@ fn process_qa_requests(
                         .seated_vehicle_id
                         .and_then(|vid| world_state.vehicles.get(&vid))
                         .and_then(|r| r.lrf_distance_m),
+                    mcrs_camera_mode: infantry
+                        .cam_mode
+                        .as_deref()
+                        .map(|m| format!("{m:?}"))
+                        .unwrap_or_else(|| "None".to_owned()),
+                    hotbar_slot: infantry.selected_q.iter().next().map(|s| s.0).unwrap_or(0),
+                    active_weapon_id: active_weapon_state(&world_state, &infantry.inf)
+                        .map(|w| w.weapon_id.clone()),
+                    ads_progress: infantry.inf.ads_progress_01,
+                    stance: format!("{:?}", infantry.inf.stance),
+                    tactical_mode: tactical_mode_label(infantry.inf.tactical_mode).to_owned(),
+                    medical_injured: infantry
+                        .inf
+                        .qa
+                        .medical_override
+                        .as_ref()
+                        .is_some_and(medical_state_should_show_hud),
+                    flashlight_active: lights.infantry_flashlight.is_some(),
                 };
                 serde_json::to_string(&resp)
                     .unwrap_or_else(|_| r#"{"ok":false,"error":"serialize"}"#.to_owned())
@@ -713,6 +793,149 @@ fn process_qa_requests(
                     );
                 }
                 r#"{"ok":true}"#.to_owned()
+            }
+            QaCommand::SetWeaponPreview {
+                weapon_id,
+                optic,
+                muzzle,
+                underbarrel,
+                tactical,
+                mag,
+                ads,
+                mounted,
+                tactical_mode,
+                trigger_shot,
+                toast,
+            } => {
+                if let Some(wid) = weapon_id {
+                    if wid.is_empty() {
+                        infantry.inf.qa.weapon_override = None;
+                        infantry.inf.qa.force_ads = None;
+                        infantry.inf.qa.force_tactical_mode = None;
+                    } else {
+                        let mut ws = infantry.inf.qa.weapon_override.clone().unwrap_or_else(|| {
+                            WeaponStateSyncMsg {
+                                weapon_id: wid.clone(),
+                                equipped_attachments: [
+                                    String::new(),
+                                    String::new(),
+                                    String::new(),
+                                    String::new(),
+                                    String::new(),
+                                ],
+                                mag_id: String::new(),
+                                fire_mode: 1,
+                                tactical_mode: 0,
+                                mag_count: 30,
+                                mag_cap: 30,
+                                chamber_ammo_id: 1,
+                                bolt_locked_open: false,
+                                reload_state: 0,
+                                reload_remaining_ms: 0,
+                                heat_q: 0,
+                                reject_reason: 0,
+                            }
+                        });
+                        ws.weapon_id = wid;
+                        infantry.inf.qa.weapon_override = Some(ws);
+                    }
+                }
+                if let Some(ref mut ws) = infantry.inf.qa.weapon_override {
+                    if let Some(v) = optic {
+                        ws.equipped_attachments[0] = v;
+                    }
+                    if let Some(v) = muzzle {
+                        ws.equipped_attachments[1] = v;
+                    }
+                    if let Some(v) = underbarrel {
+                        ws.equipped_attachments[2] = v;
+                    }
+                    if let Some(v) = tactical {
+                        ws.equipped_attachments[3] = v;
+                    }
+                    if let Some(v) = mag {
+                        ws.equipped_attachments[4] = v;
+                    }
+                }
+                if let Some(a) = ads {
+                    infantry.inf.qa.force_ads = Some(a);
+                    infantry.inf.ads_progress_01 = if a { 1.0 } else { 0.0 };
+                }
+                if let Some(m) = mounted {
+                    infantry.inf.mounted = m;
+                }
+                if let Some(tm) = tactical_mode {
+                    infantry.inf.qa.force_tactical_mode = Some(tm);
+                    infantry.inf.tactical_mode = tactical_mode_from_u8(tm);
+                }
+                if let Some(txt) = toast {
+                    infantry.inf.show_toast(txt, [0.90, 0.96, 0.88, 1.0]);
+                }
+                if trigger_shot == Some(true)
+                    && let Some(wid) = active_weapon_state(&world_state, &infantry.inf)
+                        .map(|w| w.weapon_id.clone())
+                {
+                    infantry
+                        .inf
+                        .trigger_recoil_kick(&wid, &infantry.weapon_catalog, 1.0);
+                    infantry.inf.muzzle_flash_s = 0.08;
+                    sound_requests.write(PlaySoundRequest {
+                        relative_path: "weapon/tarkov_ak_shot_1p_1.ogg".to_owned(),
+                    });
+                }
+                r#"{"ok":true}"#.to_owned()
+            }
+            QaCommand::SetMedicalPreview { injured } => {
+                infantry.inf.qa.medical_override = if injured {
+                    Some(sample_injured_medical_state())
+                } else {
+                    None
+                };
+                if !injured {
+                    render_cfg.medical_desat = 0.0;
+                }
+                r#"{"ok":true}"#.to_owned()
+            }
+            QaCommand::SetStance { stance } => {
+                let st = match stance.to_ascii_lowercase().as_str() {
+                    "prone" => Some(PlayerStance::Prone),
+                    "crouch" => Some(PlayerStance::Crouching),
+                    "stand" => Some(PlayerStance::Standing),
+                    _ => None,
+                };
+                match st {
+                    Some(s) => {
+                        infantry.inf.qa.force_stance = Some(s);
+                        infantry.inf.stance = s;
+                        infantry.inf.smooth_eye_offset_m = s.eye_height_m() - 1.62;
+                        r#"{"ok":true}"#.to_owned()
+                    }
+                    None if stance.eq_ignore_ascii_case("clear") => {
+                        infantry.inf.qa.force_stance = None;
+                        r#"{"ok":true}"#.to_owned()
+                    }
+                    None => qa_err(format!("unknown stance {stance}")),
+                }
+            }
+            QaCommand::SimulateF5Wheel {
+                f5_presses,
+                wheel_notches,
+            } => {
+                if let Some(ref mut mode) = infantry.cam_mode {
+                    for _ in 0..f5_presses.min(12) {
+                        **mode = mode.next();
+                    }
+                }
+                if let Some(mut sel) = infantry.selected_q.iter_mut().next() {
+                    let cur = i32::from(sel.0);
+                    sel.0 = (cur + wheel_notches).rem_euclid(9) as u8;
+                }
+                serde_json::json!({
+                    "ok": true,
+                    "mcrs_camera_mode": infantry.cam_mode.as_deref().map(|m| format!("{m:?}")).unwrap_or_else(|| "None".to_owned()),
+                    "hotbar_slot": infantry.selected_q.iter().next().map(|s| s.0).unwrap_or(0),
+                })
+                .to_string()
             }
             QaCommand::Quit => {
                 exit.write(AppExit::Success);

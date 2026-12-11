@@ -15,7 +15,9 @@ use mcrs_minecraft_protocol_game::table::game_clientbound;
 use mcrs_minecraft_resource::{ResourceLocation, rl};
 use sector0_protocol::messages::{
     FLAG_FIRE_ACTIVE, FLAG_HEADLIGHTS, FLAG_KNOCKED_OUT, FLAG_STABILIZER, FLAG_TURRET_DETACHED,
-    ModuleStatusEntry, TurretDetachMsg,
+    GrenadeEventMsg, MedicalDetailedStateMsg, MedicalStateMsg, ModuleStatusEntry,
+    PlayerStaminaSyncMsg, PlayerStanceSyncMsg, PlayerWeaponVisualSyncMsg, TurretDetachMsg,
+    WeaponHitFeedbackMsg, WeaponStateSyncMsg,
 };
 use sector0_protocol::{
     ClientMessage, ServerMessage, VehicleSpawnMsg, VehicleStateMsg, decode_server, encode_client,
@@ -532,6 +534,22 @@ pub struct Sector0ClientWorldState {
     pub seat_occupancy: HashMap<u32, HashMap<String, u32>>,
     /// Detached turrets blown off by cookoff (`vehicle_id -> DetachedTurretRecord`).
     pub detached_turrets: HashMap<u32, DetachedTurretRecord>,
+    /// Local player's authoritative firearm state (`WeaponStateSync`).
+    pub local_weapon: Option<WeaponStateSyncMsg>,
+    /// Latest hit confirmation telemetry (`WeaponHitFeedback`, never shown as arcade hitmarker).
+    pub latest_hit_feedback: Option<WeaponHitFeedbackMsg>,
+    /// Remote players' visible weapons & attachments (`entity_id -> visual`).
+    pub remote_weapon_visuals: HashMap<u32, PlayerWeaponVisualSyncMsg>,
+    /// Authoritative stance per player (`entity_id -> stance`).
+    pub player_stances: HashMap<u32, PlayerStanceSyncMsg>,
+    /// Local player stamina sync (`PlayerStaminaSync`).
+    pub local_stamina: Option<PlayerStaminaSyncMsg>,
+    /// Basic 7-zone medical state per player (`entity_id -> medical`).
+    pub player_medical: HashMap<u32, MedicalStateMsg>,
+    /// Detailed Tarkov medical state per player (`entity_id -> detailed`).
+    pub player_medical_detailed: HashMap<u32, MedicalDetailedStateMsg>,
+    /// Live thrown grenades tracked by `grenade_entity_id`.
+    pub active_grenades: HashMap<u32, GrenadeEventMsg>,
     pub received_packets_total: u64,
     pub decode_errors_total: u64,
     pub vehicle_states_received: u64,
@@ -637,6 +655,55 @@ impl Sector0ClientWorldState {
                     } else if proj.caliber_mm >= 10.0 {
                         rec.rcws_recoil_elapsed_s = 0.0;
                     }
+                }
+            }
+            ServerMessage::WeaponStateSync(ws) => {
+                self.last_message_kind = format!("WeaponStateSync({})", ws.weapon_id);
+                if ws.weapon_id.is_empty() {
+                    self.local_weapon = None;
+                } else {
+                    self.local_weapon = Some(ws.clone());
+                }
+            }
+            ServerMessage::WeaponHitFeedback(hf) => {
+                self.last_message_kind = format!("WeaponHitFeedback({})", hf.target_entity_id);
+                self.latest_hit_feedback = Some(*hf);
+            }
+            ServerMessage::PlayerWeaponVisualSync(vis) => {
+                self.last_message_kind = format!("PlayerWeaponVisualSync({})", vis.entity_id);
+                if vis.weapon_id.is_empty() {
+                    self.remote_weapon_visuals.remove(&vis.entity_id);
+                } else {
+                    self.remote_weapon_visuals
+                        .insert(vis.entity_id, vis.clone());
+                }
+            }
+            ServerMessage::PlayerStanceSync(st) => {
+                self.last_message_kind = format!("PlayerStanceSync({})", st.entity_id);
+                self.player_stances.insert(st.entity_id, *st);
+            }
+            ServerMessage::PlayerStaminaSync(st) => {
+                self.last_message_kind = "PlayerStaminaSync".to_owned();
+                self.local_stamina = Some(*st);
+            }
+            ServerMessage::MedicalState(med) => {
+                self.last_message_kind = format!("MedicalState({})", med.entity_id);
+                self.player_medical.insert(med.entity_id, med.clone());
+            }
+            ServerMessage::MedicalDetailedState(med) => {
+                self.last_message_kind = format!("MedicalDetailedState({})", med.entity_id);
+                self.player_medical_detailed
+                    .insert(med.entity_id, med.clone());
+            }
+            ServerMessage::GrenadeEvent(g) => {
+                self.last_message_kind = format!(
+                    "GrenadeEvent({}, kind={})",
+                    g.grenade_entity_id, g.event_kind
+                );
+                if g.event_kind == 4 || g.event_kind == 5 || g.event_kind == 6 {
+                    self.active_grenades.remove(&g.grenade_entity_id);
+                } else {
+                    self.active_grenades.insert(g.grenade_entity_id, g.clone());
                 }
             }
             other => {

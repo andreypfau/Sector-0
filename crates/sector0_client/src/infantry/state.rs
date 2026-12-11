@@ -1,0 +1,548 @@
+use bevy::prelude::*;
+use glam::Vec3;
+use sector0_medical::zones::WeaponHandlingModifiers;
+use sector0_protocol::messages::{
+    BodyZone, LifeStateKind, MedicalStateMsg, WeaponStateSyncMsg, ZoneHealthEntry,
+};
+use sector0_weapons::{PlayerStance, RecoilSolverState, TacticalMode, WeaponClass};
+
+use crate::infantry::catalog::ClientWeaponCatalog;
+
+/// Distinguishes infantry tactical flashlight from vehicle headlights in ShadowAtlas exclusion.
+pub const LOCAL_PLAYER_CASTER_ID: u32 = 0xFFFF_FFFE;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParkourActionKind {
+    Vault1B,
+    Mantle1B,
+    Climb2B,
+}
+
+impl ParkourActionKind {
+    pub const fn duration_s(self) -> f32 {
+        match self {
+            Self::Vault1B => 0.50,
+            Self::Mantle1B => 0.42,
+            Self::Climb2B => 0.92,
+        }
+    }
+
+    pub const fn protocol_event_kind(self) -> u8 {
+        match self {
+            Self::Mantle1B => 7,
+            Self::Vault1B => 8,
+            Self::Climb2B => 9,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ActiveParkourAction {
+    pub kind: ParkourActionKind,
+    pub elapsed_s: f32,
+}
+
+impl ActiveParkourAction {
+    pub fn progress_01(&self) -> f32 {
+        (self.elapsed_s / self.kind.duration_s().max(0.05)).clamp(0.0, 1.0)
+    }
+
+    /// Procedural camera `(pitch_deg, roll_deg)` matching `ParkourController.java`.
+    pub fn camera_angles_deg(&self) -> (f32, f32) {
+        let p = self.progress_01();
+        let s = (p * std::f32::consts::PI).sin();
+        match self.kind {
+            ParkourActionKind::Vault1B => (7.5 * s, 13.0 * s),
+            ParkourActionKind::Mantle1B => {
+                (6.5 * s - 2.5 * (p * std::f32::consts::TAU).sin(), -3.8 * s)
+            }
+            ParkourActionKind::Climb2B => (9.0 * s, -4.5 * (p * std::f32::consts::TAU).sin()),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DiegeticToast {
+    pub text: String,
+    pub color: [f32; 4],
+    pub remaining_s: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ViewmodelPose {
+    /// Camera-space translation in meters (+X right, +Y up, -Z forward).
+    pub pos_m: Vec3,
+    /// Local Euler angles in degrees `(pitch_x, yaw_y, roll_z)`.
+    pub rot_deg: Vec3,
+    /// Muzzle flash intensity `[0, 1]` for HDR glow & dynamic light.
+    pub muzzle_flash_01: f32,
+    /// Bolt rearward kick in meters (for visual reciprocating bolt/slide).
+    pub bolt_kick_m: f32,
+    /// Reload dip `[0, 1]`.
+    pub reload_dip_01: f32,
+    /// ADS blend `[0, 1]`.
+    pub ads_t: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct QaInfantryPreview {
+    /// Optional QA preview weapon when testing 1P viewmodel without spawning an item in inventory.
+    pub weapon_override: Option<WeaponStateSyncMsg>,
+    /// Optional QA preview medical state for testing 7-zone Tarkov HUD.
+    pub medical_override: Option<MedicalStateMsg>,
+    pub force_ads: Option<bool>,
+    pub force_tactical_mode: Option<u8>,
+    pub force_stance: Option<PlayerStance>,
+}
+
+#[derive(Resource, Debug)]
+pub struct InfantryControlState {
+    pub stance: PlayerStance,
+    /// Smooth camera eye offset relative to standing `1.62 m` (`0.0` stand, `-0.35` crouch, `-1.20` prone).
+    pub smooth_eye_offset_m: f32,
+    pub parkour: Option<ActiveParkourAction>,
+    pub roll_elapsed_s: Option<f32>,
+    pub roll_cooldown_s: f32,
+    pub ads_held: bool,
+    pub ads_progress_01: f32,
+    pub hold_breath_active: bool,
+    pub hold_breath_s: f32,
+    pub hold_breath_exhaust_s: f32,
+    pub mounted: bool,
+    pub obstruction_01: f32,
+    pub infantry_nvg_active: bool,
+    pub tactical_mode: TacticalMode,
+    pub shot_seq: u32,
+    pub fire_cooldown_s: f32,
+    pub recoil: RecoilSolverState,
+    pub applied_recoil_pitch_deg: f32,
+    pub applied_recoil_yaw_deg: f32,
+    pub tactical_optimistic_s: f32,
+    pub muzzle_flash_s: f32,
+    pub inspect_elapsed_s: Option<f32>,
+    pub melee_elapsed_s: Option<f32>,
+    pub sway_lag_yaw_deg: f32,
+    pub sway_lag_pitch_deg: f32,
+    pub walk_bob_phase: f32,
+    pub breath_phase_s: f32,
+    pub flinch_pitch_deg: f32,
+    pub flinch_roll_deg: f32,
+    pub sync_accum_s: f32,
+    pub was_space_pressed: bool,
+    pub air_space_released: bool,
+    pub active_fov_deg: f32,
+    pub viewmodel_pose: ViewmodelPose,
+    pub toast: Option<DiegeticToast>,
+    pub qa: QaInfantryPreview,
+}
+
+impl Default for InfantryControlState {
+    fn default() -> Self {
+        Self {
+            stance: PlayerStance::Standing,
+            smooth_eye_offset_m: 0.0,
+            parkour: None,
+            roll_elapsed_s: None,
+            roll_cooldown_s: 0.0,
+            ads_held: false,
+            ads_progress_01: 0.0,
+            hold_breath_active: false,
+            hold_breath_s: 0.0,
+            hold_breath_exhaust_s: 0.0,
+            mounted: false,
+            obstruction_01: 0.0,
+            infantry_nvg_active: false,
+            tactical_mode: TacticalMode::Off,
+            shot_seq: 0,
+            fire_cooldown_s: 0.0,
+            recoil: RecoilSolverState::default(),
+            applied_recoil_pitch_deg: 0.0,
+            applied_recoil_yaw_deg: 0.0,
+            tactical_optimistic_s: 0.0,
+            muzzle_flash_s: 0.0,
+            inspect_elapsed_s: None,
+            melee_elapsed_s: None,
+            sway_lag_yaw_deg: 0.0,
+            sway_lag_pitch_deg: 0.0,
+            walk_bob_phase: 0.0,
+            breath_phase_s: 0.0,
+            flinch_pitch_deg: 0.0,
+            flinch_roll_deg: 0.0,
+            sync_accum_s: 0.0,
+            was_space_pressed: false,
+            air_space_released: false,
+            active_fov_deg: 70.0,
+            viewmodel_pose: ViewmodelPose::default(),
+            toast: None,
+            qa: QaInfantryPreview::default(),
+        }
+    }
+}
+
+impl InfantryControlState {
+    pub fn show_toast(&mut self, text: impl Into<String>, color: [f32; 4]) {
+        self.toast = Some(DiegeticToast {
+            text: text.into(),
+            color,
+            remaining_s: 2.2,
+        });
+    }
+
+    pub fn stance_eye_offset_target_m(&self) -> f32 {
+        match self.stance {
+            PlayerStance::Standing => 0.0,
+            PlayerStance::Crouching => -0.35,
+            PlayerStance::Prone => -1.20,
+        }
+    }
+
+    pub fn stance_as_str(&self) -> &'static str {
+        match self.stance {
+            PlayerStance::Standing => "stand",
+            PlayerStance::Crouching => "crouch",
+            PlayerStance::Prone => "prone",
+        }
+    }
+
+    pub fn trigger_recoil_kick(
+        &mut self,
+        weapon_id: &str,
+        catalog: &ClientWeaponCatalog,
+        med_recoil_mult: f32,
+    ) {
+        let med = WeaponHandlingModifiers {
+            recoil_mult: med_recoil_mult.clamp(0.5, 4.0),
+            ..WeaponHandlingModifiers::default()
+        };
+        let rng = ((self.shot_seq.wrapping_mul(2654435761) >> 24) as f32 / 127.5) - 1.0;
+        if let Some(def) = catalog.weapon_def(weapon_id) {
+            self.recoil
+                .on_shot(def, 1.0, 1.0, self.stance, self.mounted, &med, rng);
+        } else {
+            self.recoil.spring_z_m = (self.recoil.spring_z_m + 0.045).min(0.105);
+            self.recoil.spring_pitch_deg += 2.2;
+        }
+        self.muzzle_flash_s = 0.055;
+    }
+}
+
+/// Verbal Tarkov-style mag-check description (no exact round count).
+#[must_use]
+pub fn verbal_mag_fullness(mag_count: u8, mag_cap: u8, chamber_loaded: bool) -> &'static str {
+    if mag_cap == 0 || mag_count == 0 {
+        return if chamber_loaded {
+            "MAG EMPTY (1 IN CHAMBER)"
+        } else {
+            "EMPTY"
+        };
+    }
+    let ratio = f32::from(mag_count) / f32::from(mag_cap);
+    if ratio >= 0.95 {
+        "MAG FULL"
+    } else if ratio >= 0.65 {
+        "MORE THAN HALF"
+    } else if ratio >= 0.40 {
+        "ABOUT HALF"
+    } else if ratio >= 0.15 {
+        "LESS THAN HALF"
+    } else {
+        "ALMOST EMPTY"
+    }
+}
+
+#[must_use]
+pub fn tactical_mode_from_u8(v: u8) -> TacticalMode {
+    match v {
+        1 => TacticalMode::LaserVis,
+        2 => TacticalMode::LaserIr,
+        3 => TacticalMode::Flashlight,
+        4 => TacticalMode::FlashlightLaser,
+        5 => TacticalMode::IrFlood,
+        _ => TacticalMode::Off,
+    }
+}
+
+#[must_use]
+pub fn tactical_mode_to_u8(m: TacticalMode) -> u8 {
+    match m {
+        TacticalMode::Off => 0,
+        TacticalMode::LaserVis => 1,
+        TacticalMode::LaserIr => 2,
+        TacticalMode::Flashlight => 3,
+        TacticalMode::FlashlightLaser => 4,
+        TacticalMode::IrFlood => 5,
+    }
+}
+
+#[must_use]
+pub fn tactical_mode_label(m: TacticalMode) -> &'static str {
+    match m {
+        TacticalMode::Off => "TAC: OFF",
+        TacticalMode::LaserVis => "TAC: LASER VIS",
+        TacticalMode::LaserIr => "TAC: IR LASER",
+        TacticalMode::Flashlight => "TAC: FLASHLIGHT",
+        TacticalMode::FlashlightLaser => "TAC: LIGHT+LASER",
+        TacticalMode::IrFlood => "TAC: IR FLOOD",
+    }
+}
+
+#[must_use]
+pub fn tactical_has_flashlight(m: TacticalMode) -> bool {
+    matches!(
+        m,
+        TacticalMode::Flashlight | TacticalMode::FlashlightLaser | TacticalMode::IrFlood
+    )
+}
+
+#[must_use]
+pub fn weapon_1p_scale(weapon_id: &str, catalog: &ClientWeaponCatalog) -> f32 {
+    if catalog.is_pistol(weapon_id) {
+        1.18
+    } else {
+        1.28
+    }
+}
+
+/// Evaluates 1P camera-space viewmodel pose matching `WeaponWorldRenderer.java` + 3-layer procedural physics.
+#[must_use]
+pub fn compute_viewmodel_pose(
+    weapon_id: &str,
+    optic_id: &str,
+    reload_state: u8,
+    ctrl: &InfantryControlState,
+    catalog: &ClientWeaponCatalog,
+) -> ViewmodelPose {
+    let class = catalog
+        .weapon_def(weapon_id)
+        .map(|w| w.weapon_class)
+        .unwrap_or(WeaponClass::Rifle);
+
+    let (hip_pos, hip_rot) = match class {
+        WeaponClass::Pistol => (Vec3::new(0.145, -0.158, -0.465), Vec3::new(1.0, 2.0, -1.5)),
+        WeaponClass::Sniper => (Vec3::new(0.205, -0.204, -0.390), Vec3::new(1.2, 1.8, -2.0)),
+        WeaponClass::Rifle => (Vec3::new(0.195, -0.196, -0.365), Vec3::new(1.2, 2.1, -2.0)),
+    };
+
+    let scale = weapon_1p_scale(weapon_id, catalog);
+    let inv_u = scale / 32.0;
+    let ads_pos = if let Some(rs) = catalog.render_spec(weapon_id) {
+        if let Some(opt) = catalog.attachment_def(optic_id) {
+            let relief = opt.ads_eye_relief_z_m.clamp(0.085, 0.35);
+            // Slot optic + ~1.05 u vertical ocular center offset in mirrored view space.
+            let eye_local = Vec3::new(
+                -rs.anchors.slot_optic[0] * inv_u,
+                (rs.anchors.slot_optic[1] + 1.05) * inv_u,
+                rs.anchors.slot_optic[2] * inv_u,
+            );
+            Vec3::new(-eye_local.x, -eye_local.y, -relief - eye_local.z)
+        } else {
+            let relief = rs.ads_iron_eye_relief_m.clamp(0.16, 0.52);
+            let eye_local = Vec3::new(
+                -rs.ads_iron_eye_offset_u[0] * inv_u,
+                rs.ads_iron_eye_offset_u[1] * inv_u,
+                rs.ads_iron_eye_offset_u[2] * inv_u,
+            );
+            Vec3::new(-eye_local.x, -eye_local.y, -relief - eye_local.z)
+        }
+    } else {
+        Vec3::new(0.0, -0.125, -0.28)
+    };
+
+    let t = ctrl.ads_progress_01.clamp(0.0, 1.0);
+    let ads_t = t * t * (3.0 - 2.0 * t);
+    let ads_arc = (ads_t * std::f32::consts::PI).sin();
+
+    let mut pos = hip_pos.lerp(ads_pos, ads_t) + Vec3::new(-0.009, -0.014, 0.012) * ads_arc;
+    let mut rot = hip_rot.lerp(Vec3::ZERO, ads_t) + Vec3::new(-1.4, 1.8, -5.5) * ads_arc;
+
+    // Layer 2: Recoil spring kickback into shoulder + pitch kick.
+    let spring_z = ctrl.recoil.spring_z_m.clamp(0.0, 0.105);
+    pos.z += spring_z;
+    pos.y += spring_z * 0.12;
+    rot.x += ctrl.recoil.spring_pitch_deg * (1.0 - ads_t * 0.35);
+    rot.y += ctrl.recoil.camera_yaw_deg.clamp(-4.0, 4.0) * 0.25 * (1.0 - ads_t * 0.45);
+    rot.z += ctrl.recoil.spring_roll_deg;
+
+    // Layer 3: Lissajous breathing + hold-breath damping + mouse sway lag + walk bob.
+    let breath_mult = if ctrl.hold_breath_active { 0.18 } else { 1.0 } * (1.0 - ads_t * 0.55);
+    let bx = (ctrl.breath_phase_s * std::f32::consts::TAU * 0.22).sin() * 0.0032 * breath_mult;
+    let by = (ctrl.breath_phase_s * std::f32::consts::TAU * 0.11).cos() * 0.0042 * breath_mult;
+    pos.x += bx;
+    pos.y += by;
+
+    let sway_scale = 1.0 - ads_t * 0.65;
+    rot.y += ctrl.sway_lag_yaw_deg * sway_scale;
+    rot.x += ctrl.sway_lag_pitch_deg * sway_scale;
+    rot.z -= ctrl.sway_lag_yaw_deg * 0.65 * sway_scale;
+
+    let bob_scale = (1.0 - ads_t * 0.78) * 0.010;
+    pos.x += ctrl.walk_bob_phase.sin() * bob_scale;
+    pos.y += (ctrl.walk_bob_phase * 2.0).cos().abs() * -bob_scale;
+
+    // Wall obstruction straight-back retraction.
+    if ctrl.obstruction_01 > 0.01 {
+        let ob = ctrl.obstruction_01.clamp(0.0, 1.0);
+        pos.z += ob * 0.19;
+        rot.x += ob * 12.0;
+        rot.z -= ob * 9.0;
+    }
+
+    // Reload dip & inspect cant.
+    let reload_dip_01 = if reload_state != 0 { 1.0 } else { 0.0 };
+    if reload_dip_01 > 0.0 {
+        pos.y -= 0.075;
+        rot.x -= 14.0;
+        rot.z += 24.0;
+    }
+    if let Some(ins) = ctrl.inspect_elapsed_s {
+        let s = ((ins / 1.8).clamp(0.0, 1.0) * std::f32::consts::PI).sin();
+        pos += Vec3::new(-0.04, 0.03, 0.05) * s;
+        rot += Vec3::new(14.0, 34.0, -18.0) * s;
+    }
+    if let Some(melee) = ctrl.melee_elapsed_s {
+        let s = ((melee / 0.38).clamp(0.0, 1.0) * std::f32::consts::PI).sin();
+        pos += Vec3::new(-0.08, 0.02, -0.18) * s;
+        rot += Vec3::new(-10.0, 26.0, -28.0) * s;
+    }
+
+    // Near-plane safety clamp so receiver never clips near plane (-0.05 m).
+    let min_clearance = 0.115 * (1.0 - ads_t) + 0.084 * ads_t;
+    if pos.z > -min_clearance {
+        pos.z = -min_clearance;
+    }
+
+    ViewmodelPose {
+        pos_m: pos,
+        rot_deg: rot,
+        muzzle_flash_01: (ctrl.muzzle_flash_s / 0.055).clamp(0.0, 1.0),
+        bolt_kick_m: (spring_z * 0.9).clamp(0.0, 0.08),
+        reload_dip_01,
+        ads_t,
+    }
+}
+
+/// Checks whether a `MedicalStateMsg` represents any injury/debuff warranting the top-left HUD.
+#[must_use]
+pub fn medical_state_should_show_hud(med: &MedicalStateMsg) -> bool {
+    if med.life_state != LifeStateKind::Alive {
+        return true;
+    }
+    med.zones
+        .iter()
+        .any(|z| z.bleeding || z.fractured || z.hp + 0.5 < z.max_hp)
+}
+
+/// Builds a deterministic test/preview injured Tarkov 7-zone state for QA visual verification.
+#[must_use]
+pub fn sample_injured_medical_state() -> MedicalStateMsg {
+    MedicalStateMsg {
+        entity_id: 1,
+        life_state: LifeStateKind::Alive,
+        bleedout_s: 0.0,
+        movement_speed_mult: 0.68,
+        aim_sway_mult: 1.45,
+        zones: [
+            ZoneHealthEntry {
+                zone: BodyZone::Head,
+                hp: 35.0,
+                max_hp: 35.0,
+                fractured: false,
+                bleeding: false,
+            },
+            ZoneHealthEntry {
+                zone: BodyZone::Thorax,
+                hp: 62.0,
+                max_hp: 85.0,
+                fractured: false,
+                bleeding: true,
+            },
+            ZoneHealthEntry {
+                zone: BodyZone::Stomach,
+                hp: 70.0,
+                max_hp: 70.0,
+                fractured: false,
+                bleeding: false,
+            },
+            ZoneHealthEntry {
+                zone: BodyZone::LeftArm,
+                hp: 24.0,
+                max_hp: 60.0,
+                fractured: true,
+                bleeding: false,
+            },
+            ZoneHealthEntry {
+                zone: BodyZone::RightArm,
+                hp: 60.0,
+                max_hp: 60.0,
+                fractured: false,
+                bleeding: false,
+            },
+            ZoneHealthEntry {
+                zone: BodyZone::LeftLeg,
+                hp: 0.0,
+                max_hp: 65.0,
+                fractured: true,
+                bleeding: true,
+            },
+            ZoneHealthEntry {
+                zone: BodyZone::RightLeg,
+                hp: 48.0,
+                max_hp: 65.0,
+                fractured: false,
+                bleeding: false,
+            },
+        ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vehicle::catalog::default_assets_root;
+
+    #[test]
+    fn verbal_mag_fullness_brackets_match_tarkov_bands() {
+        assert_eq!(verbal_mag_fullness(30, 30, true), "MAG FULL");
+        assert_eq!(verbal_mag_fullness(22, 30, true), "MORE THAN HALF");
+        assert_eq!(verbal_mag_fullness(15, 30, true), "ABOUT HALF");
+        assert_eq!(verbal_mag_fullness(8, 30, true), "LESS THAN HALF");
+        assert_eq!(verbal_mag_fullness(2, 30, true), "ALMOST EMPTY");
+        assert_eq!(verbal_mag_fullness(0, 30, true), "MAG EMPTY (1 IN CHAMBER)");
+        assert_eq!(verbal_mag_fullness(0, 30, false), "EMPTY");
+    }
+
+    #[test]
+    fn viewmodel_pose_centers_on_ads_and_recoil_kicks_rearward() {
+        let cat = ClientWeaponCatalog::load_from_assets(&default_assets_root());
+        let mut ctrl = InfantryControlState::default();
+        let hip = compute_viewmodel_pose("ak12_2023", "", 0, &ctrl, &cat);
+        assert!(hip.pos_m.x > 0.15);
+
+        ctrl.ads_progress_01 = 1.0;
+        let ads = compute_viewmodel_pose("ak12_2023", "optic_1p87", 0, &ctrl, &cat);
+        assert!(
+            ads.pos_m.x.abs() < 0.02,
+            "ADS should align optic horizontally: {:?}",
+            ads.pos_m
+        );
+
+        ctrl.trigger_recoil_kick("ak12_2023", &cat, 1.0);
+        ctrl.recoil.step(0.016, true, false, false, false);
+        let kicked = compute_viewmodel_pose("ak12_2023", "optic_1p87", 0, &ctrl, &cat);
+        assert!(kicked.pos_m.z >= ads.pos_m.z);
+        assert!(kicked.muzzle_flash_01 > 0.9);
+    }
+
+    #[test]
+    fn medical_hud_visibility_triggers_only_when_injured() {
+        let injured = sample_injured_medical_state();
+        assert!(medical_state_should_show_hud(&injured));
+        let mut healthy = injured;
+        for z in &mut healthy.zones {
+            z.hp = z.max_hp;
+            z.bleeding = false;
+            z.fractured = false;
+        }
+        assert!(!medical_state_should_show_hud(&healthy));
+    }
+}

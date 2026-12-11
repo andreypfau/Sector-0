@@ -137,6 +137,8 @@ pub struct VehicleControlState {
     pub saved_on_foot_camera_mode: Option<CameraMode>,
     /// Snapshot of on-foot hotbar `Selected` slot preserved across seated wheel/`1-4`/`6` inputs.
     pub saved_on_foot_hotbar_slot: Option<u8>,
+    /// Fixed-tick grace window on vehicle exit so queued `PerspectivePresses` drain harmlessly.
+    pub on_foot_restore_grace_ticks: u8,
     pub qa_drive: QaVehicleDriveOverride,
 }
 
@@ -176,6 +178,7 @@ impl Default for VehicleControlState {
             last_camera_forward: Vec3::NEG_Z,
             saved_on_foot_camera_mode: None,
             saved_on_foot_hotbar_slot: None,
+            on_foot_restore_grace_ticks: 0,
             qa_drive: QaVehicleDriveOverride::default(),
         }
     }
@@ -189,6 +192,7 @@ impl VehicleControlState {
     pub fn unseat_and_reset(&mut self) {
         self.seated_vehicle_id = None;
         self.seated_seat_id = None;
+        self.on_foot_restore_grace_ticks = 2;
         self.pending_confirm_timer_s = 0.0;
         self.camera_mode = VehicleCameraMode::ThirdPersonBack;
         self.first_person_optics = false;
@@ -983,11 +987,14 @@ pub fn poll_vehicle_controls(
     }
 }
 
-/// Syncs `Sector0RenderConfig.optics` and hides vanilla `HudVisibility` crosshair while seated.
+/// Syncs `Sector0RenderConfig.optics`, hides vanilla `HudVisibility` crosshair while seated,
+/// and immediately snapshots/locks `CameraMode` and `Selected` before the next `BeforeFixedMainLoop`.
 pub fn sync_vehicle_optics_to_renderer(
-    ctrl: Res<VehicleControlState>,
+    mut ctrl: ResMut<VehicleControlState>,
     mut render_cfg: ResMut<Sector0RenderConfig>,
     mut hud_vis: Option<ResMut<HudVisibility>>,
+    mut cam_mode: Option<ResMut<CameraMode>>,
+    mut selected_q: Query<&mut Selected, With<Player>>,
     mut was_seated: Local<bool>,
 ) {
     if ctrl.is_seated() {
@@ -1000,12 +1007,22 @@ pub fn sync_vehicle_optics_to_renderer(
         if let Some(vis) = hud_vis.as_mut() {
             vis.set_if_neq(HudVisibility::Hidden);
         }
+        if let Some(mode) = cam_mode.as_mut() {
+            let saved = *ctrl.saved_on_foot_camera_mode.get_or_insert(**mode);
+            mode.set_if_neq(saved);
+        }
+        if let Some(mut sel) = selected_q.iter_mut().next() {
+            let saved = *ctrl.saved_on_foot_hotbar_slot.get_or_insert(sel.0);
+            sel.set_if_neq(Selected(saved));
+        }
+        ctrl.on_foot_restore_grace_ticks = 2;
         *was_seated = true;
     } else if *was_seated {
         render_cfg.optics = OpticsMode::None;
         if let Some(vis) = hud_vis.as_mut() {
             vis.set_if_neq(HudVisibility::Shown);
         }
+        ctrl.on_foot_restore_grace_ticks = ctrl.on_foot_restore_grace_ticks.max(2);
         *was_seated = false;
     }
 }
@@ -1034,6 +1051,22 @@ pub fn suppress_on_foot_inputs_when_seated(
         if let Some(mut sel) = selected_q.iter_mut().next() {
             let saved = *ctrl.saved_on_foot_hotbar_slot.get_or_insert(sel.0);
             sel.set_if_neq(Selected(saved));
+        }
+    } else if ctrl.on_foot_restore_grace_ticks > 0 {
+        ctrl.on_foot_restore_grace_ticks -= 1;
+        if let Some(saved_mode) = ctrl.saved_on_foot_camera_mode
+            && let Some(mode) = cam_mode.as_mut()
+        {
+            mode.set_if_neq(saved_mode);
+        }
+        if let Some(saved_slot) = ctrl.saved_on_foot_hotbar_slot
+            && let Some(mut sel) = selected_q.iter_mut().next()
+        {
+            sel.set_if_neq(Selected(saved_slot));
+        }
+        if ctrl.on_foot_restore_grace_ticks == 0 {
+            ctrl.saved_on_foot_camera_mode = None;
+            ctrl.saved_on_foot_hotbar_slot = None;
         }
     } else {
         if let Some(saved_mode) = ctrl.saved_on_foot_camera_mode.take()
@@ -1272,16 +1305,31 @@ mod tests {
         app.world_mut().entity_mut(player_ent).insert(Selected(6));
         app.update();
 
-        assert_eq!(*app.world().resource::<CameraMode>(), CameraMode::FirstPerson);
-        assert_eq!(app.world().entity(player_ent).get::<Selected>(), Some(&Selected(2)));
+        assert_eq!(
+            *app.world().resource::<CameraMode>(),
+            CameraMode::FirstPerson
+        );
+        assert_eq!(
+            app.world().entity(player_ent).get::<Selected>(),
+            Some(&Selected(2))
+        );
 
-        // Exit vehicle: on-foot controls must work freely again.
+        // Exit vehicle: simulate a queued F5 PerspectivePresses drain on the exit tick;
+        // the 2-tick grace window absorbs it cleanly, then on-foot controls work freely again.
         app.world_mut()
             .resource_mut::<VehicleControlState>()
             .unseat_and_reset();
+        *app.world_mut().resource_mut::<CameraMode>() = CameraMode::ThirdPersonBack;
         app.update();
-        assert_eq!(*app.world().resource::<CameraMode>(), CameraMode::FirstPerson);
-        assert_eq!(app.world().entity(player_ent).get::<Selected>(), Some(&Selected(2)));
+        app.update();
+        assert_eq!(
+            *app.world().resource::<CameraMode>(),
+            CameraMode::FirstPerson
+        );
+        assert_eq!(
+            app.world().entity(player_ent).get::<Selected>(),
+            Some(&Selected(2))
+        );
 
         *app.world_mut().resource_mut::<CameraMode>() = CameraMode::ThirdPersonBack;
         app.world_mut().entity_mut(player_ent).insert(Selected(4));
@@ -1290,6 +1338,9 @@ mod tests {
             *app.world().resource::<CameraMode>(),
             CameraMode::ThirdPersonBack
         );
-        assert_eq!(app.world().entity(player_ent).get::<Selected>(), Some(&Selected(4)));
+        assert_eq!(
+            app.world().entity(player_ent).get::<Selected>(),
+            Some(&Selected(4))
+        );
     }
 }

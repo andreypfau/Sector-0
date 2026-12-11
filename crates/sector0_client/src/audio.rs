@@ -5,9 +5,13 @@ use std::sync::Mutex;
 use bevy::prelude::*;
 use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle};
 use kira::{AudioManager, AudioManagerSettings, Decibels, DefaultBackend, PlaybackRate, Tween};
+use mcrs_minecraft_client_world::joined_game::JoinedGame;
 use sector0_data::vehicle::{ChassisKind, EngineKind};
 use sector0_protocol::ServerMessage;
-use sector0_protocol::messages::{ImpactKind, VehicleCueKind};
+use sector0_protocol::messages::{
+    ImpactKind, VOCAL_EXERTION_BREATH, VOCAL_JUMP_EFFORT, VOCAL_PAIN_BLEED_WEAK, VOCAL_PAIN_BURN,
+    VOCAL_PAIN_FRACTURE, VOCAL_PAIN_SHARP_HIT, VOCAL_PAIN_STOMACH_NAUSEA, VehicleCueKind,
+};
 
 use crate::protocol_bridge::{Sector0ClientWorldState, Sector0ServerEvent};
 use crate::vehicle::catalog::VehicleSpecCatalog;
@@ -124,9 +128,14 @@ fn safe_playback_rate(pitch: f32) -> PlaybackRate {
 fn trigger_server_sounds(
     mut events: MessageReader<Sector0ServerEvent>,
     ctrl: Option<Res<VehicleControlState>>,
+    joined: Query<&JoinedGame>,
     mut requests: MessageWriter<PlaySoundRequest>,
 ) {
     let seated_vid = ctrl.and_then(|c| c.seated_vehicle_id);
+    let local_player_id = joined
+        .iter()
+        .next()
+        .and_then(|j| u32::try_from(j.player_id).ok());
     for ev in events.read() {
         match &ev.message {
             ServerMessage::ProjectileSpawn(proj) => {
@@ -183,6 +192,87 @@ fn trigger_server_sounds(
                         relative_path: p.to_owned(),
                     });
                 }
+            }
+            ServerMessage::WeaponShotBroadcast(shot) => {
+                let is_local = local_player_id == Some(shot.shooter_entity_id);
+                let path = match (shot.weapon_kind, shot.suppressed, is_local) {
+                    (0, true, true) => "weapon/tarkov_ak_silence_1p_1.ogg",
+                    (0, true, false) => "weapon/ak12_shot_suppressed_1.ogg",
+                    (0, false, true) => "weapon/tarkov_ak_shot_1p_1.ogg",
+                    (0, false, false) => "weapon/ak12_shot_near_1.ogg",
+                    (1, true, true) => "weapon/tarkov_m4_silence_1p_1.ogg",
+                    (1, true, false) => "weapon/m4a1_shot_suppressed_1.ogg",
+                    (1, false, true) => "weapon/tarkov_m4_shot_1p_1.ogg",
+                    (1, false, false) => "weapon/m4a1_shot_near_1.ogg",
+                    (2, true, true) => "weapon/awm_silence_1p.ogg",
+                    (2, true, false) => "weapon/awm_silence_3p.ogg",
+                    (2, false, true) => "weapon/awm_shot_1p.ogg",
+                    (2, false, false) => "weapon/awm_shot_3p.ogg",
+                    (3, true, true) => "weapon/svds_silence_1p.ogg",
+                    (3, true, false) => "weapon/svds_silence_3p.ogg",
+                    (3, false, true) => "weapon/svds_shot_1p.ogg",
+                    (3, false, false) => "weapon/svds_shot_3p.ogg",
+                    (4, true, true) => "weapon/glock17_silence_1p.ogg",
+                    (4, true, false) => "weapon/glock17_silence_3p.ogg",
+                    (4, false, true) => "weapon/glock17_shot_1p.ogg",
+                    (4, false, false) => "weapon/glock17_shot_3p.ogg",
+                    (5, true, true) => "weapon/deagle_silence_1p.ogg",
+                    (5, true, false) => "weapon/deagle_silence_3p.ogg",
+                    (5, false, true) => "weapon/deagle_shot_1p.ogg",
+                    (5, false, false) => "weapon/deagle_shot_3p.ogg",
+                    (_, true, _) => "weapon/ak12_shot_suppressed_1.ogg",
+                    (_, false, true) => "weapon/tarkov_ak_shot_1p_1.ogg",
+                    (_, false, false) => "weapon/ak12_shot_near_1.ogg",
+                };
+                requests.write(PlaySoundRequest {
+                    relative_path: path.to_owned(),
+                });
+            }
+            ServerMessage::WeaponBulletImpact(imp) => {
+                let path = match imp.material_class {
+                    0 => "weapon/impact_glass.ogg",
+                    2 => "weapon/impact_wood.ogg",
+                    3 => "weapon/impact_dirt.ogg",
+                    6 => "weapon/impact_metal.ogg",
+                    _ => "weapon/impact_stone.ogg",
+                };
+                requests.write(PlaySoundRequest {
+                    relative_path: path.to_owned(),
+                });
+            }
+            ServerMessage::WeaponBulletBounce(_) => {
+                requests.write(PlaySoundRequest {
+                    relative_path: "weapon/ricochet_metal_1.ogg".to_owned(),
+                });
+            }
+            ServerMessage::GrenadeEvent(g) => {
+                let path = match g.event_kind {
+                    0 => Some("grenade/pin_pull.ogg"),
+                    1 => Some("grenade/spoon_pop.ogg"),
+                    3 => Some("grenade/bounce.ogg"),
+                    4 => Some("grenade/frag_blast.ogg"),
+                    _ => None,
+                };
+                if let Some(p) = path {
+                    requests.write(PlaySoundRequest {
+                        relative_path: p.to_owned(),
+                    });
+                }
+            }
+            ServerMessage::PlayerVocalEvent(v) => {
+                let path = match v.vocal_kind {
+                    VOCAL_PAIN_SHARP_HIT => "med/voice/pain_sharp_hit_1.ogg",
+                    VOCAL_PAIN_FRACTURE => "med/voice/pain_fracture_1.ogg",
+                    VOCAL_PAIN_BLEED_WEAK => "med/voice/pain_bleed_weak_1.ogg",
+                    VOCAL_PAIN_BURN => "med/voice/pain_burn_1.ogg",
+                    VOCAL_PAIN_STOMACH_NAUSEA => "med/voice/pain_stomach_nausea_1.ogg",
+                    VOCAL_EXERTION_BREATH => "player/voice/exertion_breath_1.ogg",
+                    VOCAL_JUMP_EFFORT => "player/voice/jump_effort_1.ogg",
+                    _ => "med/voice/pain_groan_1.ogg",
+                };
+                requests.write(PlaySoundRequest {
+                    relative_path: path.to_owned(),
+                });
             }
             _ => {}
         }
@@ -468,6 +558,24 @@ mod tests {
             .join("abrams")
             .join("cannon_120mm_ext.ogg");
         let clip = StaticSoundData::from_file(&path).expect("decode cannon_120mm_ext.ogg");
+        assert!(clip.duration().as_secs_f64() > 0.1);
+    }
+
+    #[test]
+    fn decodes_real_ak12_shot_ogg_with_kira() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("client")
+            .join("src")
+            .join("main")
+            .join("resources")
+            .join("assets")
+            .join("sector0")
+            .join("sounds")
+            .join("weapon")
+            .join("ak12_shot_near_1.ogg");
+        let clip = StaticSoundData::from_file(&path).expect("decode ak12_shot_near_1.ogg");
         assert!(clip.duration().as_secs_f64() > 0.1);
     }
 
