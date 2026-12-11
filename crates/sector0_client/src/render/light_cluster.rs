@@ -12,7 +12,7 @@ use crate::render::depth_copy::Sector0DepthCopy;
 
 pub const MAX_DYNAMIC_LIGHTS: usize = 256;
 pub const TILE_SIZE: u32 = 16;
-pub const MAX_LIGHTS_PER_TILE: u32 = 32;
+pub const MAX_LIGHTS_PER_TILE: u32 = 64;
 
 #[derive(Clone, Debug)]
 pub struct DynamicLightInput {
@@ -45,7 +45,7 @@ impl DynamicLightInput {
             intensity,
             volumetric_strength: 0.25,
             cast_shadow: false,
-            exclude_caster_id: 0,
+            exclude_caster_id: crate::render::shadow_pass::NO_EXCLUDED_CASTER,
             ttl_sec: None,
             initial_ttl: 0.0,
         }
@@ -285,7 +285,10 @@ impl Plugin for Sector0LightClusterPlugin {
         render_app
             .init_resource::<ExtractedDynamicLights>()
             .add_systems(ExtractSchedule, extract_dynamic_lights)
-            .add_systems(Render, prepare_light_cluster.in_set(RenderSystems::Prepare))
+            .add_systems(
+                Render,
+                prepare_light_cluster.in_set(RenderSystems::PrepareBindGroups),
+            )
             .add_systems(
                 Core3d,
                 run_light_cull
@@ -331,19 +334,19 @@ fn extract_dynamic_lights(main: Res<MainWorld>, mut extracted: ResMut<ExtractedD
         .raw_lights
         .extend(store.transient_lights.iter().cloned());
 
-    if store.force_vehicle_headlights
-        && let Some(world_state) = main.get_resource::<Sector0ClientWorldState>()
-    {
+    if let Some(world_state) = main.get_resource::<Sector0ClientWorldState>() {
         for v in world_state.vehicles.values() {
-            let [l, r] = vehicle_headlights_for_record(
-                v.vehicle_id,
-                v.pos,
-                v.yaw_rad,
-                v.pitch_rad,
-                v.roll_rad,
-            );
-            extracted.raw_lights.push(l);
-            extracted.raw_lights.push(r);
+            if store.force_vehicle_headlights || v.headlights_on {
+                let [l, r] = vehicle_headlights_for_record(
+                    v.vehicle_id,
+                    v.pos,
+                    v.yaw_rad,
+                    v.pitch_rad,
+                    v.roll_rad,
+                );
+                extracted.raw_lights.push(l);
+                extracted.raw_lights.push(r);
+            }
         }
     }
 }

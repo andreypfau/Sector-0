@@ -10,7 +10,7 @@ struct DecalInstanceGpu {
     // xyz = color tint (linear), w = alpha
     color_alpha: vec4<f32>,
     // x = kind (0=track, 1=scorch, 2=bullet_hole, 3=blood, 4=armor_hit), y = seed, zw = reserved
-    meta: vec4<f32>,
+    info: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: DecalFrameUniforms;
@@ -79,7 +79,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let q = floor(duv * 16.0) / 16.0;
     let c = q - vec2<f32>(0.5, 0.5);
     let r = length(c) * 2.0;
-    let kind = u32(d.meta.x + 0.5);
+    let kind = u32(d.info.x + 0.5);
     var mask = 0.0;
     var color = d.color_alpha.rgb;
 
@@ -89,7 +89,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         mask = bar * step(abs(c.x), 0.44);
     } else if (kind == 1u) {
         // ScorchCrater: ragged pixel blast char + subtle ember rim.
-        let n = hash2(q * 16.0 + vec2<f32>(d.meta.y, 1.0));
+        let n = hash2(q * 16.0 + vec2<f32>(d.info.y, 1.0));
         mask = clamp(1.0 - r * (0.85 + 0.35 * n), 0.0, 1.0);
         color = mix(color, vec3<f32>(0.015, 0.012, 0.010), 0.7);
     } else if (kind == 2u || kind == 4u) {
@@ -100,7 +100,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     } else {
         // BloodDecal: pixelated organic splatter.
-        let n = hash2(q * 16.0 + vec2<f32>(d.meta.y, 3.0));
+        let n = hash2(q * 16.0 + vec2<f32>(d.info.y, 3.0));
         mask = step(r + n * 0.45, 0.95);
     }
 

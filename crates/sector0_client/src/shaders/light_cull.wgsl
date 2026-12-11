@@ -68,41 +68,35 @@ fn cs_main(
     let min_d = bitcast<f32>(atomicLoad(&wg_min_depth_bits));
     let max_d = bitcast<f32>(atomicLoad(&wg_max_depth_bits));
 
-    if (max_d <= 0.0 || light_count == 0u) {
-        if (local_idx == 0u) {
-            tile_counts[tile_idx] = 0u;
-        }
-        return;
-    }
+    // Keep workgroupBarrier() unconditional at top level for strict WGSL §15.3 uniformity.
+    if (max_d > 0.0 && light_count > 0u) {
+        let inv_dims = vec2<f32>(1.0 / f32(max(u.dims.x, 1u)), 1.0 / f32(max(u.dims.y, 1u)));
+        let uv0 = vec2<f32>(f32(wg_id.x * 16u), f32(wg_id.y * 16u)) * inv_dims;
+        let uv1 = min(vec2<f32>(f32((wg_id.x + 1u) * 16u), f32((wg_id.y + 1u) * 16u)) * inv_dims, vec2<f32>(1.0));
 
-    // Build conservative tile AABB in section-relative space from the 8 frustum corners of [min_d..max_d].
-    let inv_dims = vec2<f32>(1.0 / f32(max(u.dims.x, 1u)), 1.0 / f32(max(u.dims.y, 1u)));
-    let uv0 = vec2<f32>(f32(wg_id.x * 16u), f32(wg_id.y * 16u)) * inv_dims;
-    let uv1 = min(vec2<f32>(f32((wg_id.x + 1u) * 16u), f32((wg_id.y + 1u) * 16u)) * inv_dims, vec2<f32>(1.0));
+        let c0 = unproject_relative(vec2<f32>(uv0.x, uv0.y), max_d);
+        let c1 = unproject_relative(vec2<f32>(uv1.x, uv0.y), max_d);
+        let c2 = unproject_relative(vec2<f32>(uv0.x, uv1.y), max_d);
+        let c3 = unproject_relative(vec2<f32>(uv1.x, uv1.y), max_d);
+        let c4 = unproject_relative(vec2<f32>(uv0.x, uv0.y), min_d);
+        let c5 = unproject_relative(vec2<f32>(uv1.x, uv0.y), min_d);
+        let c6 = unproject_relative(vec2<f32>(uv0.x, uv1.y), min_d);
+        let c7 = unproject_relative(vec2<f32>(uv1.x, uv1.y), min_d);
 
-    let c0 = unproject_relative(vec2<f32>(uv0.x, uv0.y), max_d);
-    let c1 = unproject_relative(vec2<f32>(uv1.x, uv0.y), max_d);
-    let c2 = unproject_relative(vec2<f32>(uv0.x, uv1.y), max_d);
-    let c3 = unproject_relative(vec2<f32>(uv1.x, uv1.y), max_d);
-    let c4 = unproject_relative(vec2<f32>(uv0.x, uv0.y), min_d);
-    let c5 = unproject_relative(vec2<f32>(uv1.x, uv0.y), min_d);
-    let c6 = unproject_relative(vec2<f32>(uv0.x, uv1.y), min_d);
-    let c7 = unproject_relative(vec2<f32>(uv1.x, uv1.y), min_d);
+        let box_min = min(min(min(c0, c1), min(c2, c3)), min(min(c4, c5), min(c6, c7)));
+        let box_max = max(max(max(c0, c1), max(c2, c3)), max(max(c4, c5), max(c6, c7)));
 
-    let box_min = min(min(min(c0, c1), min(c2, c3)), min(min(c4, c5), min(c6, c7)));
-    let box_max = max(max(max(c0, c1), max(c2, c3)), max(max(c4, c5), max(c6, c7)));
-
-    // Each of the 256 threads tests one light index (supports up to 256 lights in 1 iteration!).
-    if (local_idx < light_count) {
-        let l = lights[local_idx];
-        let p = l.pos_radius.xyz;
-        let r = l.pos_radius.w;
-        let closest = clamp(p, box_min, box_max);
-        let diff = p - closest;
-        if (dot(diff, diff) <= r * r) {
-            let slot = atomicAdd(&wg_tile_count, 1u);
-            if (slot < max_per_tile) {
-                tile_indices[tile_idx * max_per_tile + slot] = local_idx;
+        if (local_idx < light_count) {
+            let l = lights[local_idx];
+            let p = l.pos_radius.xyz;
+            let r = l.pos_radius.w;
+            let closest = clamp(p, box_min, box_max);
+            let diff = p - closest;
+            if (dot(diff, diff) <= r * r) {
+                let slot = atomicAdd(&wg_tile_count, 1u);
+                if (slot < max_per_tile) {
+                    tile_indices[tile_idx * max_per_tile + slot] = local_idx;
+                }
             }
         }
     }

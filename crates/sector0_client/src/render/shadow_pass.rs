@@ -24,6 +24,8 @@ pub const SPOT_TILE_RES: u32 = 512;
 pub const MAX_SHADOW_TILES: usize = 6; // 2 Sun CSM + 4 Spotlights
 const MAX_OCCLUDER_QUADS: usize = 4096;
 
+pub const NO_EXCLUDED_CASTER: u32 = u32::MAX;
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ShadowTileUniforms {
@@ -64,9 +66,11 @@ pub struct ShadowAtlasGpu {
 
 #[derive(Resource, Default)]
 struct LocalShadowOccluders {
-    /// Camera-relative positions `[f32; 3]` (6 vertices per quad) rebuilt on dirty columns / movement.
+    /// Section-relative positions `[f32; 3]` (6 vertices per quad) rebuilt on dirty columns / movement.
     vertices: Vec<[f32; 3]>,
     last_center: Option<IVec3>,
+    last_section: Option<IVec3>,
+    generation: u64,
     dirty: bool,
 }
 
@@ -74,6 +78,7 @@ struct LocalShadowOccluders {
 struct ExtractedShadowState {
     config: Sector0RenderConfig,
     occluder_verts: Vec<[f32; 3]>,
+    generation: u64,
     occluders_updated: bool,
 }
 
@@ -135,7 +140,11 @@ pub fn build_spotlight_vp(pos_rel: Vec3, dir: Vec3, cos_outer: f32, range_m: f32
         Vec3::Y
     };
     let view = Mat4::look_to_rh(pos_rel, forward, up);
-    let half_angle = cos_outer.clamp(0.05, 0.995).acos();
+    let half_angle = if cos_outer.is_finite() {
+        cos_outer.clamp(0.05, 0.995).acos()
+    } else {
+        0.5
+    };
     let fov_y = (half_angle * 2.0).clamp(0.15, std::f32::consts::FRAC_PI_2 * 1.65);
     let far = if range_m.is_finite() && range_m > 1.0 {
         range_m
@@ -237,7 +246,8 @@ fn rebuild_local_block_occluders(
     let moved_far = occluders
         .last_center
         .is_none_or(|c| (c - cam_block).abs().max_element() >= 4);
-    if !occluders.dirty && !moved_far {
+    let section_changed = occluders.last_section != Some(origin.section);
+    if !occluders.dirty && !moved_far && !section_changed {
         return;
     }
 
@@ -326,6 +336,8 @@ fn rebuild_local_block_occluders(
     }
 
     occluders.last_center = Some(cam_block);
+    occluders.last_section = Some(origin.section);
+    occluders.generation = occluders.generation.wrapping_add(1);
     occluders.dirty = false;
 }
 
@@ -334,9 +346,10 @@ fn extract_shadow_state(main: Res<MainWorld>, mut extracted: ResMut<ExtractedSha
         extracted.config = *cfg;
     }
     if let Some(occ) = main.get_resource::<LocalShadowOccluders>()
-        && (extracted.occluder_verts.len() != occ.vertices.len() || occ.dirty)
+        && extracted.generation != occ.generation
     {
         extracted.occluder_verts = occ.vertices.clone();
+        extracted.generation = occ.generation;
         extracted.occluders_updated = true;
     }
 }
@@ -653,7 +666,7 @@ fn raster_shadow_atlas(
             vw: SUN_CASCADE_RES as f32,
             vh: SUN_CASCADE_RES as f32,
             vp: atlas.uniforms.sun_vp[0],
-            exclude: 0,
+            exclude: NO_EXCLUDED_CASTER,
             active: plan.cascade_count >= 1,
         },
         TileConfig {
@@ -662,7 +675,7 @@ fn raster_shadow_atlas(
             vw: SUN_CASCADE_RES as f32,
             vh: SUN_CASCADE_RES as f32,
             vp: atlas.uniforms.sun_vp[1],
-            exclude: 0,
+            exclude: NO_EXCLUDED_CASTER,
             active: plan.cascade_count >= 2,
         },
         TileConfig {
@@ -671,7 +684,9 @@ fn raster_shadow_atlas(
             vw: SPOT_TILE_RES as f32,
             vh: SPOT_TILE_RES as f32,
             vp: spot_vps[0],
-            exclude: spots.first().map_or(0, |s| s.exclude_caster_id),
+            exclude: spots
+                .first()
+                .map_or(NO_EXCLUDED_CASTER, |s| s.exclude_caster_id),
             active: spot_count >= 1,
         },
         TileConfig {
@@ -680,7 +695,9 @@ fn raster_shadow_atlas(
             vw: SPOT_TILE_RES as f32,
             vh: SPOT_TILE_RES as f32,
             vp: spot_vps[1],
-            exclude: spots.get(1).map_or(0, |s| s.exclude_caster_id),
+            exclude: spots
+                .get(1)
+                .map_or(NO_EXCLUDED_CASTER, |s| s.exclude_caster_id),
             active: spot_count >= 2,
         },
         TileConfig {
@@ -689,7 +706,9 @@ fn raster_shadow_atlas(
             vw: SPOT_TILE_RES as f32,
             vh: SPOT_TILE_RES as f32,
             vp: spot_vps[2],
-            exclude: spots.get(2).map_or(0, |s| s.exclude_caster_id),
+            exclude: spots
+                .get(2)
+                .map_or(NO_EXCLUDED_CASTER, |s| s.exclude_caster_id),
             active: spot_count >= 3,
         },
         TileConfig {
@@ -698,7 +717,9 @@ fn raster_shadow_atlas(
             vw: SPOT_TILE_RES as f32,
             vh: SPOT_TILE_RES as f32,
             vp: spot_vps[3],
-            exclude: spots.get(3).map_or(0, |s| s.exclude_caster_id),
+            exclude: spots
+                .get(3)
+                .map_or(NO_EXCLUDED_CASTER, |s| s.exclude_caster_id),
             active: spot_count >= 4,
         },
     ];

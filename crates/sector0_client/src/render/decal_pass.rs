@@ -55,6 +55,9 @@ impl Sector0DecalStore {
                 .iter()
                 .all(|v| v.is_finite() && *v > 0.01)
             || !entry.alpha.is_finite()
+            || !entry.yaw_rad.is_finite()
+            || !entry.seed.is_finite()
+            || !entry.color.iter().all(|v| v.is_finite())
         {
             return;
         }
@@ -458,5 +461,31 @@ mod tests {
         store.prune_unsupported(|b| b.x != 2);
         assert_eq!(store.decals.len(), 1);
         assert_eq!(store.decals[0].pos_world[0], 10.5);
+    }
+
+    #[test]
+    fn test_decal_push_rejects_non_finite_fields() {
+        let mut store = Sector0DecalStore::default();
+        store.push(DecalEntry {
+            pos_world: [0.0, 0.0, 0.0],
+            yaw_rad: f32::NAN,
+            half_extents: [1.0, 0.5, 1.0],
+            kind: DecalKind::ScorchCrater,
+            color: [0.1, 0.1, 0.1],
+            alpha: 0.8,
+            seed: 0.5,
+            support_block: None,
+        });
+        store.push(DecalEntry {
+            pos_world: [0.0, 0.0, 0.0],
+            yaw_rad: 0.0,
+            half_extents: [1.0, 0.5, 1.0],
+            kind: DecalKind::ScorchCrater,
+            color: [f32::INFINITY, 0.1, 0.1],
+            alpha: 0.8,
+            seed: 0.5,
+            support_block: None,
+        });
+        assert!(store.decals.is_empty());
     }
 }

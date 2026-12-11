@@ -122,32 +122,35 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         color = color + bloom * u.weather_combat.w;
     }
 
-    // 4. Optics: FLIR (White-Hot / Black-Hot) or P43 NVG.
+    // 4. Optics: FLIR (White-Hot / Black-Hot) or P43 NVG (encode perceptual -> linear for sRGB ViewTarget).
     if (optics == 1u || optics == 2u) {
         let luma = dot(aces_tonemap(color), vec3<f32>(0.299, 0.587, 0.114));
         let geo_heat = textureLoad(heat_tex, px, 0).r;
         let gb_light = textureLoad(light_gb_tex, px, 0);
         // Vanilla mcrs entities have light.a == 0.0 while opaque terrain has 1.0.
         let vanilla_entity_heat = select(0.0, 0.82, rev_depth > 0.000001 && gb_light.a < 0.5 && geo_heat < 0.01);
-        let sky_cold = select(0.04, 0.14 + luma * 0.22, rev_depth > 0.000001);
+        let sky_cold = select(0.03, 0.12 + luma * 0.20, rev_depth > 0.000001);
         let emissive_heat = clamp((dot(color, vec3<f32>(0.33)) - 1.1) * 0.5, 0.0, 1.0);
         var thermal = max(max(geo_heat, vanilla_entity_heat), max(sky_cold, emissive_heat));
-        let noise = (hash21(in.pos.xy + vec2<f32>(u.camera_world_y_time.z * 60.0, 1.0)) - 0.5) * 0.04;
-        let scan = sin(in.pos.y * 1.5) * 0.015;
+        let noise = (hash21(in.pos.xy + vec2<f32>(u.camera_world_y_time.z * 60.0, 1.0)) - 0.5) * 0.035;
+        let scan = sin(in.pos.y * 1.5) * 0.012;
         thermal = clamp(thermal + noise + scan, 0.0, 1.0);
         if (optics == 2u) {
             thermal = 1.0 - thermal;
         }
-        color = vec3<f32>(thermal * 0.96, thermal * 0.98, thermal);
+        // Convert perceptual thermal gray to linear so hardware sRGB output preserves crisp black sky & bright hot spots.
+        let perc = vec3<f32>(thermal * 0.96, thermal * 0.98, thermal);
+        color = pow(perc, vec3<f32>(2.2));
     } else if (optics == 3u) {
         // P43 phosphor green NVG with low-light amplification + grain + tube vignette.
         let luma = dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
-        let amp = clamp(pow(luma * 2.6 + 0.04, 0.72), 0.0, 1.35);
-        let grain = (hash21(in.pos.xy + vec2<f32>(u.camera_world_y_time.z * 90.0, 3.0)) - 0.5) * 0.09;
+        let amp = clamp(pow(luma * 2.4 + 0.03, 0.75), 0.0, 1.25);
+        let grain = (hash21(in.pos.xy + vec2<f32>(u.camera_world_y_time.z * 90.0, 3.0)) - 0.5) * 0.08;
         let g = clamp(amp + grain, 0.0, 1.0);
         let rad = length((in.uv - vec2<f32>(0.5)) * vec2<f32>(1.55, 1.0));
         let tube = 1.0 - smoothstep(0.55, 0.82, rad);
-        color = vec3<f32>(g * 0.18, g * 1.05, g * 0.36) * tube;
+        let perc = clamp(vec3<f32>(g * 0.16, g * 0.98, g * 0.34) * tube, vec3<f32>(0.0), vec3<f32>(1.0));
+        color = pow(perc, vec3<f32>(2.2));
     }
 
     // 5. Status FX chain: concussion -> weapon_fx -> medical_fx -> uav_signal (strict order).
@@ -155,11 +158,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (conc > 0.001) {
         let dir = in.uv - vec2<f32>(0.5, 0.5);
         let r = textureSampleLevel(scene_tex, linear_sampler, clamp(sample_uv + dir * (0.014 * conc), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).r;
+        let g = textureSampleLevel(scene_tex, linear_sampler, sample_uv, 0.0).g;
         let b = textureSampleLevel(scene_tex, linear_sampler, clamp(sample_uv - dir * (0.014 * conc), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).b;
         if (optics == 0u) {
-            color = mix(color, vec3<f32>(r, color.g, b), clamp(conc * 0.75, 0.0, 0.85));
+            let ca_delta = vec3<f32>(r - g, 0.0, b - g) * clamp(conc * 0.55, 0.0, 0.75);
+            color = max(color + ca_delta, vec3<f32>(0.0));
         }
-        color = mix(color, vec3<f32>(0.45, 0.42, 0.38), u.weather_combat.z * 0.35);
+        color = mix(color, vec3<f32>(0.22, 0.20, 0.17), u.weather_combat.z * 0.35);
     }
 
     // Medical FX: blood-loss desaturation + subtle crimson edge pulse.

@@ -11,7 +11,7 @@ use mcrs_minecraft_render::{CameraOrigin, DeferredFrame, FrameView, WorldPass};
 use crate::render::atmosphere::Sector0AtmosphereState;
 use crate::render::config::{OpticsMode, Sector0RenderConfig};
 use crate::render::depth_copy::Sector0DepthCopy;
-use crate::render::geo_gbuffer::EntityHeatTarget;
+use crate::render::geo_gbuffer::{EntityHeatTarget, draw_geo_forward_off};
 use crate::render::hdr_lighting::{Sector0HdrTarget, run_hdr_lighting};
 use crate::render::shadow_pass::clamp_sun_direction;
 use crate::render::vfx_pass::run_vfx_pass;
@@ -100,6 +100,7 @@ impl Plugin for Sector0PostChainPlugin {
                     .after(run_hdr_lighting)
                     .after(run_water_pass)
                     .after(run_vfx_pass)
+                    .after(draw_geo_forward_off)
                     .before(mcrs_minecraft_gui_render::draw_gui),
             );
     }
@@ -556,13 +557,16 @@ fn run_post_chain(
         } else {
             1.0
         };
+        let clamp_f = |v: f32, lo: f32, hi: f32, fb: f32| {
+            if v.is_finite() { v.clamp(lo, hi) } else { fb }
+        };
         (
             d,
             day,
             [
-                sky.uniform.fog[0].clamp(0.05, 1.0),
-                sky.uniform.fog[1].clamp(0.06, 1.0),
-                sky.uniform.fog[2].clamp(0.08, 1.0),
+                clamp_f(sky.uniform.fog[0], 0.05, 1.0, 0.52),
+                clamp_f(sky.uniform.fog[1], 0.06, 1.0, 0.68),
+                clamp_f(sky.uniform.fog[2], 0.08, 1.0, 0.86),
             ],
         )
     } else {

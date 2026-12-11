@@ -70,7 +70,13 @@ impl Plugin for Sector0DepthCopyPlugin {
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
-        render_app.add_systems(Core3d, copy_depth_in_overlay.in_set(WorldPass::Overlay));
+        render_app.add_systems(
+            Core3d,
+            copy_depth_in_overlay
+                .in_set(WorldPass::Lighting)
+                .after(WorldPass::Entities)
+                .before(WorldPass::Overlay),
+        );
     }
 }
 

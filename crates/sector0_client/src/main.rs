@@ -1,3 +1,8 @@
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 
@@ -99,6 +104,8 @@ impl CliArgs {
                     if let Some(v) = args.next()
                         && let Some((yaw, pitch)) = v.split_once(',')
                         && let (Ok(yaw), Ok(pitch)) = (yaw.parse::<f32>(), pitch.parse::<f32>())
+                        && yaw.is_finite()
+                        && pitch.is_finite()
                     {
                         look = Some((yaw, pitch));
                     }

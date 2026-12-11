@@ -395,14 +395,48 @@ fn consume_server_vfx_events(
             }
             ServerMessage::BlockDecalBatch(batch) => {
                 for d in &batch.decals {
-                    decals.push_scorch(
-                        [
-                            f64::from(d.pos[0]) + 0.5,
-                            f64::from(d.pos[1]) + 1.0,
-                            f64::from(d.pos[2]) + 0.5,
-                        ],
-                        0.85,
-                    );
+                    let pos = [
+                        f64::from(d.pos[0]) + 0.5,
+                        f64::from(d.pos[1]) + 1.0,
+                        f64::from(d.pos[2]) + 0.5,
+                    ];
+                    let support = Some(IVec3::new(d.pos[0], d.pos[1], d.pos[2]));
+                    let (kind, color, half, alpha) = match d.kind {
+                        sector0_protocol::DecalKind::BlastScorch => (
+                            crate::render::decal_pass::DecalKind::ScorchCrater,
+                            [0.025, 0.022, 0.020],
+                            [0.85, 0.45, 0.85],
+                            0.85,
+                        ),
+                        sector0_protocol::DecalKind::ShrapnelChips => (
+                            crate::render::decal_pass::DecalKind::BulletHole,
+                            [0.06, 0.06, 0.06],
+                            [0.40, 0.40, 0.40],
+                            0.80,
+                        ),
+                        sector0_protocol::DecalKind::TrackRut => (
+                            crate::render::decal_pass::DecalKind::TrackMark,
+                            [0.04, 0.035, 0.028],
+                            [0.65, 0.35, 0.65],
+                            0.72,
+                        ),
+                        sector0_protocol::DecalKind::BloodPool => (
+                            crate::render::decal_pass::DecalKind::BloodDecal,
+                            [0.24, 0.012, 0.012],
+                            [0.55, 0.35, 0.55],
+                            0.88,
+                        ),
+                    };
+                    decals.push(crate::render::decal_pass::DecalEntry {
+                        pos_world: pos,
+                        yaw_rad: 0.0,
+                        half_extents: half,
+                        kind,
+                        color,
+                        alpha,
+                        seed: (d.pos[0].wrapping_mul(31) ^ d.pos[2]) as f32 * 0.13,
+                        support_block: support,
+                    });
                 }
             }
             _ => {}
@@ -656,10 +690,8 @@ pub(crate) fn run_vfx_pass(
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &depth_copy.view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                }),
+                // depth_ops: None marks attachment DEPTH_STENCIL_READ so depth_copy can also be sampled.
+                depth_ops: None,
                 stencil_ops: None,
             }),
             timestamp_writes: None,

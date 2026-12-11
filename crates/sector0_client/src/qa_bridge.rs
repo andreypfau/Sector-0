@@ -20,7 +20,7 @@ use crate::protocol_bridge::Sector0ClientWorldState;
 use crate::render::atmosphere::Sector0AtmosphereState;
 use crate::render::config::{OpticsMode, Sector0RenderConfig, Sector0ShaderPreset};
 use crate::render::decal_pass::Sector0DecalStore;
-use crate::render::light_cluster::{DynamicLightInput, Sector0DynamicLights};
+use crate::render::light_cluster::{DynamicLightInput, MAX_DYNAMIC_LIGHTS, Sector0DynamicLights};
 use crate::render::vfx_pass::Sector0VfxPool;
 
 #[derive(Debug, Deserialize)]
@@ -85,6 +85,10 @@ fn default_light_radius() -> f32 {
 }
 fn default_blast_radius() -> f32 {
     4.5
+}
+
+fn qa_err(msg: impl ToString) -> String {
+    serde_json::json!({ "ok": false, "error": msg.to_string() }).to_string()
 }
 
 #[derive(Serialize)]
@@ -176,9 +180,7 @@ impl Plugin for Sector0QaBridgePlugin {
                                             r#"{"ok":false,"error":"client exiting"}"#.to_owned()
                                         }
                                     }
-                                    Err(err) => {
-                                        format!(r#"{{"ok":false,"error":"{err}"}}"#)
-                                    }
+                                    Err(err) => qa_err(err),
                                 };
                                 let _ = writeln!(writer, "{response}");
                                 let _ = writer.flush();
@@ -282,7 +284,7 @@ fn process_qa_requests(
                     };
                     match conn.write_packet_fallible(&pkt) {
                         Ok(()) => r#"{"ok":true}"#.to_owned(),
-                        Err(err) => format!(r#"{{"ok":false,"error":"{err}"}}"#),
+                        Err(err) => qa_err(err),
                     }
                 } else {
                     r#"{"ok":false,"error":"not connected"}"#.to_owned()
@@ -315,14 +317,14 @@ fn process_qa_requests(
                     render_cfg.preset = p;
                     format!(r#"{{"ok":true,"preset":"{}"}}"#, p.as_str())
                 }
-                None => format!(r#"{{"ok":false,"error":"unknown preset {preset}"}}"#),
+                None => qa_err(format!("unknown preset {preset}")),
             },
             QaCommand::SetOptics { optics } => match OpticsMode::parse(&optics) {
                 Some(o) => {
                     render_cfg.optics = o;
                     format!(r#"{{"ok":true,"optics":"{}"}}"#, o.as_str())
                 }
-                None => format!(r#"{{"ok":false,"error":"unknown optics {optics}"}}"#),
+                None => qa_err(format!("unknown optics {optics}")),
             },
             QaCommand::SetStatusFx {
                 concussion,
@@ -346,42 +348,54 @@ fn process_qa_requests(
                 r#"{"ok":true}"#.to_owned()
             }
             QaCommand::SpawnTestLights { pos, count, radius } => {
-                let n = count.clamp(1, 200);
-                let r = radius.clamp(2.0, 60.0);
-                for i in 0..n {
-                    let angle = (i as f64 / n as f64) * std::f64::consts::TAU;
-                    let ring_r = 4.0 + (i % 4) as f64 * 2.5;
-                    let p = [
-                        pos[0] + angle.cos() * ring_r,
-                        pos[1] + 1.8,
-                        pos[2] + angle.sin() * ring_r,
-                    ];
-                    let color = match i % 3 {
-                        0 => [1.0, 0.55, 0.20],
-                        1 => [0.25, 0.72, 1.0],
-                        _ => [1.0, 0.92, 0.65],
-                    };
-                    lights
-                        .test_lights
-                        .push(DynamicLightInput::point(p, r, color, 4.5));
+                if !pos.iter().all(|v| v.is_finite()) || !radius.is_finite() {
+                    qa_err("non-finite light parameters")
+                } else {
+                    let n = count.clamp(1, 200);
+                    let r = radius.clamp(2.0, 60.0);
+                    for i in 0..n {
+                        if lights.test_lights.len() >= MAX_DYNAMIC_LIGHTS {
+                            break;
+                        }
+                        let angle = (i as f64 / n as f64) * std::f64::consts::TAU;
+                        let ring_r = 4.0 + (i % 4) as f64 * 2.5;
+                        let p = [
+                            pos[0] + angle.cos() * ring_r,
+                            pos[1] + 1.8,
+                            pos[2] + angle.sin() * ring_r,
+                        ];
+                        let color = match i % 3 {
+                            0 => [1.0, 0.55, 0.20],
+                            1 => [0.25, 0.72, 1.0],
+                            _ => [1.0, 0.92, 0.65],
+                        };
+                        lights
+                            .test_lights
+                            .push(DynamicLightInput::point(p, r, color, 4.5));
+                    }
+                    format!(
+                        r#"{{"ok":true,"total_test_lights":{}}}"#,
+                        lights.test_lights.len()
+                    )
                 }
-                format!(
-                    r#"{{"ok":true,"total_test_lights":{}}}"#,
-                    lights.test_lights.len()
-                )
             }
             QaCommand::ClearTestLights => {
                 lights.test_lights.clear();
                 r#"{"ok":true}"#.to_owned()
             }
             QaCommand::TriggerBlast { pos, radius } => {
-                vfx.spawn_explosion(pos, radius, Some(&mut lights), Some(&mut decals));
-                atm.push_shock_ring(pos, radius * 2.5);
-                format!(
-                    r#"{{"ok":true,"particles":{},"decals":{}}}"#,
-                    vfx.particles.len(),
-                    decals.decals.len()
-                )
+                if !pos.iter().all(|v| v.is_finite()) || !radius.is_finite() {
+                    qa_err("non-finite blast parameters")
+                } else {
+                    let r = radius.clamp(0.5, 40.0);
+                    vfx.spawn_explosion(pos, r, Some(&mut lights), Some(&mut decals));
+                    atm.push_shock_ring(pos, r * 2.5);
+                    format!(
+                        r#"{{"ok":true,"particles":{},"decals":{}}}"#,
+                        vfx.particles.len(),
+                        decals.decals.len()
+                    )
+                }
             }
             QaCommand::Look { yaw, pitch } => {
                 if yaw.is_finite() && pitch.is_finite() {
@@ -418,5 +432,13 @@ mod tests {
             let parsed: Result<QaCommand, _> = serde_json::from_str(raw);
             assert!(parsed.is_ok(), "failed to parse {raw}: {parsed:?}");
         }
+    }
+
+    #[test]
+    fn qa_err_escapes_quotes_and_newlines() {
+        let raw = qa_err("bad \"quote\"\nline2");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["error"], "bad \"quote\"\nline2");
     }
 }

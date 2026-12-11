@@ -82,7 +82,20 @@ pub struct ClientVehicleRecord {
     pub rcws_yaw_rad: f32,
     pub rcws_pitch_rad: f32,
     pub destructible_deco_mask: u64,
+    pub headlights_on: bool,
     pub last_tick: u32,
+}
+
+fn finite_f32(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+fn finite_pos(pos: [f64; 3]) -> [f64; 3] {
+    if pos.iter().all(|v| v.is_finite()) {
+        pos
+    } else {
+        [0.0; 3]
+    }
 }
 
 impl From<&VehicleSpawnMsg> for ClientVehicleRecord {
@@ -90,16 +103,17 @@ impl From<&VehicleSpawnMsg> for ClientVehicleRecord {
         Self {
             vehicle_id: msg.vehicle_id,
             spec_id: msg.spec_id.clone(),
-            pos: msg.pos,
+            pos: finite_pos(msg.pos),
             vel: [0.0; 3],
-            yaw_rad: msg.yaw_rad,
-            pitch_rad: msg.pitch_rad,
-            roll_rad: msg.roll_rad,
-            turret_yaw_rad: msg.turret_yaw_rad,
-            turret_pitch_rad: msg.turret_pitch_rad,
-            rcws_yaw_rad: msg.rcws_yaw_rad,
-            rcws_pitch_rad: msg.rcws_pitch_rad,
+            yaw_rad: finite_f32(msg.yaw_rad),
+            pitch_rad: finite_f32(msg.pitch_rad),
+            roll_rad: finite_f32(msg.roll_rad),
+            turret_yaw_rad: finite_f32(msg.turret_yaw_rad),
+            turret_pitch_rad: finite_f32(msg.turret_pitch_rad),
+            rcws_yaw_rad: finite_f32(msg.rcws_yaw_rad),
+            rcws_pitch_rad: finite_f32(msg.rcws_pitch_rad),
             destructible_deco_mask: 0,
+            headlights_on: false,
             last_tick: 0,
         }
     }
@@ -135,6 +149,7 @@ impl ClientVehicleRecord {
             self.rcws_pitch_rad = msg.rcws_pitch_rad;
         }
         self.destructible_deco_mask = msg.destroyed_deco_mask;
+        self.headlights_on = (msg.flags & sector0_protocol::FLAG_HEADLIGHTS) != 0;
         self.last_tick = msg.tick;
     }
 }
@@ -173,17 +188,18 @@ impl Sector0ClientWorldState {
                     let mut rec = ClientVehicleRecord {
                         vehicle_id: state.vehicle_id,
                         spec_id: "m1a2_sepv3_abrams".to_owned(),
-                        pos: state.pos,
-                        vel: state.vel,
-                        yaw_rad: state.yaw_rad,
-                        pitch_rad: state.pitch_rad,
-                        roll_rad: state.roll_rad,
-                        turret_yaw_rad: state.turret_yaw_rad,
-                        turret_pitch_rad: state.turret_pitch_rad,
-                        rcws_yaw_rad: state.rcws_yaw_rad,
-                        rcws_pitch_rad: state.rcws_pitch_rad,
-                        destructible_deco_mask: state.destroyed_deco_mask,
-                        last_tick: state.tick,
+                        pos: [0.0; 3],
+                        vel: [0.0; 3],
+                        yaw_rad: 0.0,
+                        pitch_rad: 0.0,
+                        roll_rad: 0.0,
+                        turret_yaw_rad: 0.0,
+                        turret_pitch_rad: 0.0,
+                        rcws_yaw_rad: 0.0,
+                        rcws_pitch_rad: 0.0,
+                        destructible_deco_mask: 0,
+                        headlights_on: false,
+                        last_tick: 0,
                     };
                     rec.apply_state(state);
                     self.vehicles.insert(state.vehicle_id, rec);
@@ -319,5 +335,83 @@ mod tests {
         let rec = world_state.vehicles.get(&42).expect("vehicle stored");
         assert_eq!(rec.spec_id, "m1a2_sepv3_abrams");
         assert_eq!(rec.pos, [10.5, 64.0, -22.25]);
+    }
+
+    #[test]
+    fn sanitizes_non_finite_vehicle_packets_and_tracks_headlights() {
+        let mut world_state = Sector0ClientWorldState::default();
+        let bad_spawn = ServerMessage::VehicleSpawn(VehicleSpawnMsg {
+            vehicle_id: 7,
+            spec_id: "m1a2_sepv3_abrams".to_owned(),
+            pos: [f64::NAN, 64.0, f64::INFINITY],
+            yaw_rad: f32::NAN,
+            pitch_rad: 0.0,
+            roll_rad: 0.0,
+            turret_yaw_rad: f32::INFINITY,
+            turret_pitch_rad: 0.0,
+            rcws_yaw_rad: 0.0,
+            rcws_pitch_rad: 0.0,
+            team_id: 0,
+        });
+        world_state.apply_server_message(&bad_spawn);
+        let rec = world_state.vehicles.get(&7).expect("vehicle stored");
+        assert!(rec.pos.iter().all(|v| v.is_finite()));
+        assert!(rec.yaw_rad.is_finite());
+        assert!(rec.turret_yaw_rad.is_finite());
+        assert!(!rec.headlights_on);
+
+        let state = ServerMessage::VehicleState(VehicleStateMsg {
+            vehicle_id: 7,
+            tick: 10,
+            pos: [1.0, 2.0, 3.0],
+            vel: [0.0; 3],
+            yaw_rad: 0.5,
+            pitch_rad: 0.0,
+            roll_rad: 0.0,
+            turret_yaw_rad: 0.2,
+            turret_pitch_rad: 0.1,
+            rcws_yaw_rad: 0.0,
+            rcws_pitch_rad: 0.0,
+            gear: 1,
+            engine_rpm: 1200.0,
+            left_wheel_offsets: vec![],
+            right_wheel_offsets: vec![],
+            left_track_distance: 0.0,
+            right_track_distance: 0.0,
+            left_slip: 0.0,
+            right_slip: 0.0,
+            barrel_heat: vec![],
+            lrf_distance_m: None,
+            reload_progress: 0.0,
+            crew_swap_timer_s: None,
+            flags: sector0_protocol::FLAG_HEADLIGHTS,
+            selected_ammo_slot: 0,
+            bustle_ammo_count: 10,
+            hull_ammo_count: 0,
+            smoke_charges: 4,
+            fpe_charges: 2,
+            crew_alive_mask: 0x0F,
+            module_health: vec![],
+            loaded_ammo_slot: 0,
+            per_slot_ammo: vec![],
+            mg_mag_ammo: vec![],
+            mg_reserve_ammo: vec![],
+            mg_reload_progress: vec![],
+            era_depleted_mask: 0,
+            repair_progress: 0.0,
+            lrf_zero_m: None,
+            destroyed_deco_mask: 0,
+            ext_flags: 0,
+            deploy_progress: 0.0,
+            steer_angle_rad: 0.0,
+            pod_reload_progress: 0.0,
+            active_charge_index: 0,
+            remaining_salvo_rounds: 0,
+            rocket_tube_mask: 0,
+        });
+        world_state.apply_server_message(&state);
+        let rec = world_state.vehicles.get(&7).expect("vehicle updated");
+        assert!(rec.headlights_on);
+        assert_eq!(rec.pos, [1.0, 2.0, 3.0]);
     }
 }

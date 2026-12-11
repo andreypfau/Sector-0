@@ -1,8 +1,8 @@
 struct HdrLightingUniforms {
     relative_from_clip: mat4x4<f32>,
     camera_offset_time: vec4<f32>, // xyz = camera_offset, w = time_sec
-    viewport_tiles: vec4<u32>,     // x = vp_w, y = vp_h, z = tiles_x, w = max_per_tile
-    light_flags: vec4<u32>,        // x = light_count, y = use_tiled, z = wetness_bits, w = reserved
+    viewport_tiles: vec4<u32>,     // x = vp_w, y = vp_h, z = tiles_x, w = tiles_y
+    light_flags: vec4<u32>,        // x = light_count, y = use_tiled, z = max_per_tile, w = sky_is_srgb
     sun_color_day: vec4<f32>,      // rgb = linear sun color, w = day_factor (0..1)
     sky_ambient: vec4<f32>,        // rgb = linear sky bounce color, w = wetness (0..1)
 };
@@ -87,8 +87,13 @@ fn sample_shadow_tile(
     if (ndc.x < -1.0 || ndc.x > 1.0 || ndc.y < -1.0 || ndc.y > 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
         return 1.0;
     }
+    // Map local_uv into the full un-inset tile rect (matching raster viewport),
+    // then clamp PCF samples against the 1-texel-inset bounds to avoid cross-tile bleed.
+    let one_texel = vec2<f32>(1.0 / 2048.0, 1.0 / 1536.0);
+    let full_min = bounds.xy - one_texel;
+    let full_max = bounds.zw + one_texel;
     let local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    let base_uv = mix(bounds.xy, bounds.zw, local_uv);
+    let base_uv = mix(full_min, full_max, local_uv);
     let cmp_z = clamp(ndc.z - bias, 0.0, 1.0);
 
     let ca = cos(rot_angle);
@@ -258,10 +263,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), dims - vec2<i32>(1));
     let rev_depth = textureLoad(depth_tex, px, 0);
 
-    // Sky & clouds rendered by mcrs into ViewTarget (preserved cleanly + sun peak HDR boost).
+    // Sky & clouds rendered by mcrs into ViewTarget (hardware sRGB target already decodes to linear!).
     if (rev_depth <= 0.000001) {
-        let sky_srgb = textureSampleLevel(sky_view_tex, linear_sampler, in.uv, 0.0).rgb;
-        var sky_lin = srgb_to_linear(sky_srgb);
+        let sky_raw = textureSampleLevel(sky_view_tex, linear_sampler, in.uv, 0.0).rgb;
+        var sky_lin = select(srgb_to_linear(sky_raw), sky_raw, u.light_flags.w > 0u);
         let luma = dot(sky_lin, vec3<f32>(0.2126, 0.7152, 0.0722));
         if (luma > 0.85) {
             sky_lin = sky_lin * (1.0 + (luma - 0.85) * 4.0);
@@ -319,11 +324,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let total_lights = u.light_flags.x;
     if (total_lights > 0u) {
         if (u.light_flags.y > 0u) {
-            let tx = u32(px.x) / 16u;
-            let ty = u32(px.y) / 16u;
+            let tx = min(u32(px.x) / 16u, max(u.viewport_tiles.z, 1u) - 1u);
+            let ty = min(u32(px.y) / 16u, max(u.viewport_tiles.w, 1u) - 1u);
+            let max_per_tile = u.light_flags.z;
             let tile_idx = ty * u.viewport_tiles.z + tx;
-            let count = min(tile_counts[tile_idx], u.viewport_tiles.w);
-            let base = tile_idx * u.viewport_tiles.w;
+            let count = min(tile_counts[tile_idx], max_per_tile);
+            let base = tile_idx * max_per_tile;
             for (var i = 0u; i < count; i = i + 1u) {
                 let l_idx = tile_indices[base + i];
                 if (l_idx < total_lights) {

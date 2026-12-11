@@ -458,6 +458,7 @@ mod tests {
             rcws_yaw_rad: 0.0,
             rcws_pitch_rad: 0.0,
             destructible_deco_mask: 0,
+            headlights_on: false,
             last_tick: 1,
         };
         let mats = evaluate_bone_matrices(&baked, &roles, &rec);

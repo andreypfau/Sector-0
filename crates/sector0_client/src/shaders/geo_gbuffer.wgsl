@@ -9,7 +9,7 @@ struct GeoInstanceGpu {
     prev_hull_from_model: mat4x4<f32>,
     hull_normal_mat: mat4x4<f32>,
     // x = bone_offset, y = deco_lo, z = deco_hi, w = caster_id
-    meta: vec4<u32>,
+    info: vec4<u32>,
     // x = block_light (0..240), y = sky_light (0..240), z = heat_scale, w = flags
     light_heat: vec4<f32>,
 };
@@ -72,7 +72,7 @@ fn is_deco_destroyed(bit: i32, lo: u32, hi: u32) -> bool {
 fn vs_main(v: VertexIn, @builtin(instance_index) inst_idx: u32) -> VertexOut {
     let inst = instances[inst_idx];
     var out: VertexOut;
-    if (is_deco_destroyed(v.deco_bit, inst.meta.y, inst.meta.z)) {
+    if (is_deco_destroyed(v.deco_bit, inst.info.y, inst.info.z)) {
         out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
         out.world_normal = vec3<f32>(0.0, 1.0, 0.0);
         out.uv = v.uv;
@@ -83,7 +83,7 @@ fn vs_main(v: VertexIn, @builtin(instance_index) inst_idx: u32) -> VertexOut {
         return out;
     }
 
-    let bone_mat = bones[inst.meta.x + v.bone_idx];
+    let bone_mat = bones[inst.info.x + v.bone_idx];
     let posed = bone_mat * vec4<f32>(v.pos, 1.0);
     let rel_pos = inst.hull_from_model * posed;
     let prev_rel = inst.prev_hull_from_model * posed;

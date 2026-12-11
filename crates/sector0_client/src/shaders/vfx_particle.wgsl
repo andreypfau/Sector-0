@@ -12,7 +12,7 @@ struct ParticleInstanceGpu {
     // rgb = linear HDR color (> 1.0 triggers bloom!), w = alpha
     color_alpha: vec4<f32>,
     // x = kind (0=smoke, 1=fireball, 2=ring, 3=spark, 4=voxel_clod), y = rot_rad, z = age_01, w = soft_fade_m
-    meta: vec4<f32>,
+    info: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: VfxUniforms;
@@ -23,7 +23,7 @@ struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) color_alpha: vec4<f32>,
-    @location(2) @interpolate(flat) meta: vec4<f32>,
+    @location(2) @interpolate(flat) info: vec4<f32>,
     @location(3) world_rel: vec3<f32>,
 };
 
@@ -39,8 +39,8 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst_idx: u
     );
     let c = corners[vid % 6u];
     let p = particles[inst_idx];
-    let ca = cos(p.meta.y);
-    let sa = sin(p.meta.y);
+    let ca = cos(p.info.y);
+    let sa = sin(p.info.y);
     let rc = vec2<f32>(c.x * ca - c.y * sa, c.x * sa + c.y * ca);
     let world_rel = p.pos_size.xyz + (u.cam_right.xyz * rc.x + u.cam_up.xyz * rc.y) * p.pos_size.w;
 
@@ -48,7 +48,7 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst_idx: u
     out.clip_pos = u.clip_from_relative * vec4<f32>(world_rel, 1.0);
     out.uv = c * 0.5 + vec2<f32>(0.5, 0.5);
     out.color_alpha = p.color_alpha;
-    out.meta = p.meta;
+    out.info = p.info;
     out.world_rel = world_rel;
     return out;
 }
@@ -58,7 +58,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Semi-pixelated 16x16 sprite quantization (Sector-0 pixel-art aesthetic).
     let q = (floor(in.uv * 16.0) + 0.5) / 16.0;
     let d = length((q - vec2<f32>(0.5, 0.5)) * 2.0);
-    let kind = u32(in.meta.x + 0.5);
+    let kind = u32(in.info.x + 0.5);
 
     var shape = 0.0;
     var col = in.color_alpha.rgb;
@@ -87,15 +87,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         discard;
     }
 
-    // Soft depth fade against Sector0DepthCopy (reverse-Z: larger depth = closer to camera).
+    // Soft depth fade in real world meters using inverse projection of Sector0DepthCopy.
     let dims = vec2<i32>(i32(u.viewport.x), i32(u.viewport.y));
     let px = clamp(vec2<i32>(in.clip_pos.xy), vec2<i32>(0), dims - vec2<i32>(1));
     let scene_d = textureLoad(depth_tex, px, 0);
     var soft = 1.0;
-    if (scene_d > 0.00001 && in.meta.w > 0.01) {
-        // Compare linear distance difference conservatively in NDC depth delta.
-        let diff = in.clip_pos.z - scene_d;
-        soft = clamp(diff / 0.0015, 0.0, 1.0);
+    if (scene_d > 0.00001 && in.info.w > 0.01) {
+        let suv = in.clip_pos.xy / max(u.viewport.xy, vec2<f32>(1.0));
+        let sndc = vec2<f32>(suv.x * 2.0 - 1.0, (1.0 - suv.y) * 2.0 - 1.0);
+        let sp = u.relative_from_clip * vec4<f32>(sndc, scene_d, 1.0);
+        let scene_rel = sp.xyz / max(abs(sp.w), 1e-5) * sign(sp.w);
+        let sep_m = length(scene_rel - in.world_rel);
+        soft = clamp(sep_m / max(in.info.w, 0.25), 0.0, 1.0);
     }
 
     let alpha = clamp(shape * in.color_alpha.w * soft, 0.0, 1.0);

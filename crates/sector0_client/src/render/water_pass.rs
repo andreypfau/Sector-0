@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bevy::core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT;
 use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
@@ -114,7 +114,7 @@ pub fn extract_exposed_water_quads(
 #[derive(Resource, Default)]
 struct WaterColumnCache {
     by_column: HashMap<ColumnPos, Vec<WaterQuad>>,
-    dirty_columns: Vec<ColumnPos>,
+    dirty_columns: HashSet<ColumnPos>,
 }
 
 #[derive(Resource, Default)]
@@ -168,17 +168,20 @@ fn track_dirty_water_columns(
 ) {
     for ev in changes.read() {
         match ev {
-            ColumnChange::Arrived(col, _) => cache.dirty_columns.push(*col),
+            ColumnChange::Arrived(col, _) => {
+                cache.dirty_columns.insert(*col);
+            }
             ColumnChange::Departed(col, _) => {
                 cache.by_column.remove(col);
+                cache.dirty_columns.remove(col);
             }
             ColumnChange::Filled(sec) => {
-                cache.dirty_columns.push(ColumnPos::new(sec.x, sec.z));
+                cache.dirty_columns.insert(ColumnPos::new(sec.x, sec.z));
             }
             ColumnChange::Reblocked(pos, _) => {
                 cache
                     .dirty_columns
-                    .push(ColumnPos::new(pos.x.div_euclid(16), pos.z.div_euclid(16)));
+                    .insert(ColumnPos::new(pos.x.div_euclid(16), pos.z.div_euclid(16)));
             }
             _ => {}
         }
@@ -465,13 +468,16 @@ pub(crate) fn run_water_pass(
         } else {
             1.0
         };
+        let clamp_f = |v: f32, lo: f32, hi: f32, fb: f32| {
+            if v.is_finite() { v.clamp(lo, hi) } else { fb }
+        };
         (
             dir,
             d,
             [
-                sky.uniform.sky_light[0].clamp(0.15, 1.0),
-                sky.uniform.sky_light[1].clamp(0.25, 1.0),
-                sky.uniform.sky_light[2].clamp(0.35, 1.2),
+                clamp_f(sky.uniform.sky_light[0], 0.15, 1.0, 0.42),
+                clamp_f(sky.uniform.sky_light[1], 0.25, 1.0, 0.64),
+                clamp_f(sky.uniform.sky_light[2], 0.35, 1.2, 0.92),
             ],
         )
     } else {
@@ -527,10 +533,8 @@ pub(crate) fn run_water_pass(
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &depth_copy.view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                }),
+                // depth_ops: None marks attachment DEPTH_STENCIL_READ so depth_copy can also be sampled.
+                depth_ops: None,
                 stencil_ops: None,
             }),
             timestamp_writes: None,

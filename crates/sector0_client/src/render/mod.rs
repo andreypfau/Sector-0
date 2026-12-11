@@ -3,6 +3,7 @@ pub mod config;
 pub mod decal_pass;
 pub mod depth_copy;
 pub mod geo_gbuffer;
+pub mod gpu_timers;
 pub mod hdr_lighting;
 pub mod light_cluster;
 pub mod post_chain;

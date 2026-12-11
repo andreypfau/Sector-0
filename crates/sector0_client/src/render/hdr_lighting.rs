@@ -357,10 +357,13 @@ pub(crate) fn run_hdr_lighting(
             0.88 + 0.08 * day,
             0.76 + 0.14 * day,
         ];
+        let clamp_f = |v: f32, lo: f32, hi: f32, fb: f32| {
+            if v.is_finite() { v.clamp(lo, hi) } else { fb }
+        };
         let amb = [
-            sky.uniform.sky_light[0].clamp(0.18, 0.90),
-            sky.uniform.sky_light[1].clamp(0.22, 0.95),
-            sky.uniform.sky_light[2].clamp(0.30, 1.05),
+            clamp_f(sky.uniform.sky_light[0], 0.18, 0.90, 0.46),
+            clamp_f(sky.uniform.sky_light[1], 0.22, 0.95, 0.58),
+            clamp_f(sky.uniform.sky_light[2], 0.30, 1.05, 0.78),
         ];
         (warm, amb, day)
     } else {
@@ -379,13 +382,13 @@ pub(crate) fn run_hdr_lighting(
             hdr_target.size.x,
             hdr_target.size.y,
             light_cluster.tile_grid.x,
-            MAX_LIGHTS_PER_TILE,
+            light_cluster.tile_grid.y,
         ],
         light_flags: [
             light_cluster.active_light_count,
             u32::from(plan.use_tiled_culling),
-            0,
-            0,
+            MAX_LIGHTS_PER_TILE,
+            u32::from(target.main_texture_format().is_srgb()),
         ],
         sun_color_day: [sun_color[0], sun_color[1], sun_color[2], day_factor],
         sky_ambient: [sky_amb[0], sky_amb[1], sky_amb[2], env.wetness],

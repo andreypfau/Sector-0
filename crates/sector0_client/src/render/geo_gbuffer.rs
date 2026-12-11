@@ -132,14 +132,14 @@ struct ExtractedVehicleEntry {
 }
 
 #[derive(Resource, Default)]
-struct ExtractedGeoFrame {
+pub(crate) struct ExtractedGeoFrame {
     vehicles: Vec<ExtractedVehicleEntry>,
     assets_root: PathBuf,
     config: Sector0RenderConfig,
 }
 
 #[derive(Resource)]
-struct GeoGBufferPipelines {
+pub(crate) struct GeoGBufferPipelines {
     gbuffer_pipeline: wgpu::RenderPipeline,
     forward_pipeline: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     frame_bgl: wgpu::BindGroupLayout,
@@ -290,7 +290,7 @@ impl Plugin for Sector0GeoGBufferPlugin {
             .add_systems(ExtractSchedule, extract_geo_frame)
             .add_systems(
                 Render,
-                prepare_geo_gpu_buffers.in_set(RenderSystems::Prepare),
+                prepare_geo_gpu_buffers.in_set(RenderSystems::PrepareBindGroups),
             )
             .add_systems(
                 Core3d,
@@ -939,7 +939,7 @@ fn draw_geo_gbuffer(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_geo_forward_off(
+pub(crate) fn draw_geo_forward_off(
     view: ViewQuery<&ViewTarget>,
     extracted: Res<ExtractedGeoFrame>,
     depth_copy: Option<Res<Sector0DepthCopy>>,
@@ -1084,6 +1084,7 @@ mod tests {
                     rcws_yaw_rad: 0.0,
                     rcws_pitch_rad: 0.0,
                     destructible_deco_mask: 0,
+                    headlights_on: false,
                     last_tick: 1,
                 },
                 0.0,
