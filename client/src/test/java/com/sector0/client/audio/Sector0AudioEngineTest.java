@@ -236,10 +236,9 @@ final class Sector0AudioEngineTest {
 		);
 		JsonObject root = JsonParser.parseString(soundsJson).getAsJsonObject();
 
-		// Every single entry in sounds.json must resolve to an existing .ogg file and never reference raw German or raw English crew lines.
+		// Every single entry in sounds.json must resolve to an existing .ogg file.
 		for (Map.Entry<String, JsonElement> entry : root.entrySet()) {
 			String eventKey = entry.getKey();
-			assertFalse(eventKey.startsWith("crew.de."), "raw-German crew.de.* event must not be in sounds.json: " + eventKey);
 			JsonArray soundsArr = entry.getValue().getAsJsonObject().getAsJsonArray("sounds");
 			assertNotNull(soundsArr, "missing sounds array for " + eventKey);
 			assertTrue(soundsArr.size() > 0, "empty sounds array for " + eventKey);
@@ -247,21 +246,15 @@ final class Sector0AudioEngineTest {
 				String name = elem.isJsonPrimitive() ? elem.getAsString() : elem.getAsJsonObject().get("name").getAsString();
 				assertTrue(name.startsWith("sector0:"), "sound must be in sector0 namespace: " + name);
 				String rel = name.substring("sector0:".length());
-				assertFalse(rel.startsWith("crew/de/"), "raw-German asset must not be referenced in sounds.json: " + rel);
-				if (rel.startsWith("crew/usa/")) {
-					assertFalse(
-						rel.endsWith("_1") || rel.endsWith("_2") || rel.endsWith("_3"),
-						"raw-English crew/usa variant must not be referenced in sounds.json: " + rel
-					);
-				}
 				assertTrue(Files.exists(soundsRoot.resolve(rel + ".ogg")),
 					"missing OGG file referenced by sounds.json (" + eventKey + "): " + rel + ".ogg");
 			}
 		}
 
+		// All 3 nations (RU, USA, DE) must route every single CrewVoiceKind exclusively to their own consistent voice pack
+		// with 5 distinct Russian-language accented variants per action (zero cross-nation voice mixing).
 		for (CrewVoiceKind kind : CrewVoiceKind.values()) {
 			String suffix = kind.name().toLowerCase();
-			boolean usaCompliantOnDisk = kind.wireTag() <= 10;
 			SoundEvent usa = Sector0AudioEngine.selectCrewVoiceSound(NationId.USA, kind);
 			SoundEvent ru = Sector0AudioEngine.selectCrewVoiceSound(NationId.RU, kind);
 			SoundEvent de = Sector0AudioEngine.selectCrewVoiceSound(NationId.DE, kind);
@@ -272,27 +265,20 @@ final class Sector0AudioEngineTest {
 			assertEquals("sector0", ru.location().getNamespace());
 			assertEquals("sector0", de.location().getNamespace());
 			assertEquals("crew.ru." + suffix, ru.location().getPath());
-			assertTrue(root.has(ru.location().getPath()), "missing sounds.json key: " + ru.location().getPath());
-			assertTrue(root.has(usa.location().getPath()), "missing sounds.json key: " + usa.location().getPath());
-			assertTrue(root.has(de.location().getPath()), "missing sounds.json key: " + de.location().getPath());
-			if (usaCompliantOnDisk) {
-				assertEquals("crew.usa." + suffix, usa.location().getPath());
-				assertEquals("crew.usa." + suffix, de.location().getPath());
-				assertNotEquals(usa.location(), ru.location());
-				assertTrue(Files.exists(soundsRoot.resolve("crew/usa/" + suffix + ".ogg")),
-					"missing compliant USA OGG file for " + suffix);
-			} else {
-				// 11..17 crew/usa/*_1..3 are raw English -> must route cleanly to compliant Russian crew.ru.*
-				assertEquals("crew.ru." + suffix, usa.location().getPath());
-				assertEquals("crew.ru." + suffix, de.location().getPath());
-				assertFalse(root.has("crew.usa." + suffix),
-					"raw-English crew.usa." + suffix + " must NOT be registered in sounds.json");
-			}
-			assertFalse(de.location().getPath().startsWith("crew.de."),
-				"DE must not route to raw-German crew.de.* assets");
-			for (int variant = 1; variant <= 3; variant++) {
-				assertTrue(Files.exists(soundsRoot.resolve("crew/ru/" + suffix + "_" + variant + ".ogg")),
-					"missing RU OGG file for " + suffix + "_" + variant);
+			assertEquals("crew.usa." + suffix, usa.location().getPath());
+			assertEquals("crew.de." + suffix, de.location().getPath());
+			assertNotEquals(usa.location(), ru.location());
+			assertNotEquals(de.location(), ru.location());
+			assertNotEquals(de.location(), usa.location());
+			for (String nation : new String[] {"ru", "usa", "de"}) {
+				String key = "crew." + nation + "." + suffix;
+				assertTrue(root.has(key), "missing sounds.json key: " + key);
+				assertEquals(5, root.getAsJsonObject(key).getAsJsonArray("sounds").size(),
+					"expected 5 variants for " + key);
+				for (int variant = 1; variant <= 5; variant++) {
+					assertTrue(Files.exists(soundsRoot.resolve("crew/" + nation + "/" + suffix + "_" + variant + ".ogg")),
+						"missing OGG file for crew/" + nation + "/" + suffix + "_" + variant);
+				}
 			}
 		}
 

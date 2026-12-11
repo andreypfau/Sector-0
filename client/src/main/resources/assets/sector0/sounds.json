@@ -354,7 +354,23 @@
   "crew.usa.penetration": {
     "sounds": [
       {
-        "name": "sector0:crew/usa/penetration",
+        "name": "sector0:crew/usa/penetration_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/penetration_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/penetration_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/penetration_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/penetration_5",
         "attenuation_distance": 8
       }
     ]
@@ -362,7 +378,23 @@
   "crew.usa.ricochet": {
     "sounds": [
       {
-        "name": "sector0:crew/usa/ricochet",
+        "name": "sector0:crew/usa/ricochet_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/ricochet_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/ricochet_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/ricochet_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/ricochet_5",
         "attenuation_distance": 8
       }
     ]
@@ -370,7 +402,23 @@
   "crew.usa.non_pen": {
     "sounds": [
       {
-        "name": "sector0:crew/usa/non_pen",
+        "name": "sector0:crew/usa/non_pen_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/non_pen_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/non_pen_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/non_pen_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/non_pen_5",
         "attenuation_distance": 8
       }
     ]
@@ -378,7 +426,23 @@
   "crew.usa.target_destroyed": {
     "sounds": [
       {
-        "name": "sector0:crew/usa/target_destroyed",
+        "name": "sector0:crew/usa/target_destroyed_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/target_destroyed_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/target_destroyed_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/target_destroyed_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/target_destroyed_5",
         "attenuation_distance": 8
       }
     ]
@@ -386,7 +450,23 @@
   "crew.usa.loaded": {
     "sounds": [
       {
-        "name": "sector0:crew/usa/loaded",
+        "name": "sector0:crew/usa/loaded_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/loaded_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/loaded_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/loaded_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/loaded_5",
         "attenuation_distance": 8
       }
     ]
@@ -394,7 +474,23 @@
   "crew.usa.track_broken": {
     "sounds": [
       {
-        "name": "sector0:crew/usa/track_broken",
+        "name": "sector0:crew/usa/track_broken_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/track_broken_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/track_broken_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/track_broken_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/track_broken_5",
         "attenuation_distance": 8
       }
     ]
@@ -402,7 +498,23 @@
   "crew.usa.fire_alert": {
     "sounds": [
       {
-        "name": "sector0:crew/usa/fire_alert",
+        "name": "sector0:crew/usa/fire_alert_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/fire_alert_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/fire_alert_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/fire_alert_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/fire_alert_5",
         "attenuation_distance": 8
       }
     ]
@@ -410,7 +522,23 @@
   "crew.usa.barrel_damaged": {
     "sounds": [
       {
-        "name": "sector0:crew/usa/barrel_damaged",
+        "name": "sector0:crew/usa/barrel_damaged_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/barrel_damaged_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/barrel_damaged_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/barrel_damaged_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/barrel_damaged_5",
         "attenuation_distance": 8
       }
     ]
@@ -418,7 +546,23 @@
   "crew.usa.range_measured": {
     "sounds": [
       {
-        "name": "sector0:crew/usa/range_measured",
+        "name": "sector0:crew/usa/range_measured_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/range_measured_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/range_measured_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/range_measured_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/range_measured_5",
         "attenuation_distance": 8
       }
     ]
@@ -426,7 +570,23 @@
   "crew.usa.repair_started": {
     "sounds": [
       {
-        "name": "sector0:crew/usa/repair_started",
+        "name": "sector0:crew/usa/repair_started_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/repair_started_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/repair_started_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/repair_started_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/repair_started_5",
         "attenuation_distance": 8
       }
     ]
@@ -434,7 +594,23 @@
   "crew.usa.repair_done": {
     "sounds": [
       {
-        "name": "sector0:crew/usa/repair_done",
+        "name": "sector0:crew/usa/repair_done_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/repair_done_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/repair_done_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/repair_done_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/repair_done_5",
         "attenuation_distance": 8
       }
     ]
@@ -452,6 +628,14 @@
       {
         "name": "sector0:crew/ru/penetration_3",
         "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/penetration_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/penetration_5",
+        "attenuation_distance": 8
       }
     ]
   },
@@ -467,6 +651,14 @@
       },
       {
         "name": "sector0:crew/ru/ricochet_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/ricochet_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/ricochet_5",
         "attenuation_distance": 8
       }
     ]
@@ -484,6 +676,14 @@
       {
         "name": "sector0:crew/ru/non_pen_3",
         "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/non_pen_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/non_pen_5",
+        "attenuation_distance": 8
       }
     ]
   },
@@ -499,6 +699,14 @@
       },
       {
         "name": "sector0:crew/ru/target_destroyed_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/target_destroyed_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/target_destroyed_5",
         "attenuation_distance": 8
       }
     ]
@@ -516,6 +724,14 @@
       {
         "name": "sector0:crew/ru/loaded_3",
         "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/loaded_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/loaded_5",
+        "attenuation_distance": 8
       }
     ]
   },
@@ -531,6 +747,14 @@
       },
       {
         "name": "sector0:crew/ru/track_broken_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/track_broken_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/track_broken_5",
         "attenuation_distance": 8
       }
     ]
@@ -548,6 +772,14 @@
       {
         "name": "sector0:crew/ru/fire_alert_3",
         "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/fire_alert_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/fire_alert_5",
+        "attenuation_distance": 8
       }
     ]
   },
@@ -563,6 +795,14 @@
       },
       {
         "name": "sector0:crew/ru/barrel_damaged_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/barrel_damaged_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/barrel_damaged_5",
         "attenuation_distance": 8
       }
     ]
@@ -580,6 +820,14 @@
       {
         "name": "sector0:crew/ru/range_measured_3",
         "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/range_measured_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/range_measured_5",
+        "attenuation_distance": 8
       }
     ]
   },
@@ -595,6 +843,14 @@
       },
       {
         "name": "sector0:crew/ru/repair_started_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/repair_started_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/repair_started_5",
         "attenuation_distance": 8
       }
     ]
@@ -612,6 +868,14 @@
       {
         "name": "sector0:crew/ru/repair_done_3",
         "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/repair_done_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/repair_done_5",
+        "attenuation_distance": 8
       }
     ]
   },
@@ -627,6 +891,14 @@
       },
       {
         "name": "sector0:crew/ru/deploying_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/deploying_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/deploying_5",
         "attenuation_distance": 8
       }
     ]
@@ -644,6 +916,14 @@
       {
         "name": "sector0:crew/ru/deployed_3",
         "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/deployed_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/deployed_5",
+        "attenuation_distance": 8
       }
     ]
   },
@@ -659,6 +939,14 @@
       },
       {
         "name": "sector0:crew/ru/salvo_away_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/salvo_away_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/salvo_away_5",
         "attenuation_distance": 8
       }
     ]
@@ -676,6 +964,14 @@
       {
         "name": "sector0:crew/ru/target_blocked_3",
         "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/target_blocked_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/target_blocked_5",
+        "attenuation_distance": 8
       }
     ]
   },
@@ -691,6 +987,14 @@
       },
       {
         "name": "sector0:crew/ru/cab_hazard_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/cab_hazard_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/cab_hazard_5",
         "attenuation_distance": 8
       }
     ]
@@ -708,6 +1012,14 @@
       {
         "name": "sector0:crew/ru/pod_reloading_3",
         "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/pod_reloading_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/pod_reloading_5",
+        "attenuation_distance": 8
       }
     ]
   },
@@ -723,6 +1035,14 @@
       },
       {
         "name": "sector0:crew/ru/tire_blown_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/tire_blown_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/ru/tire_blown_5",
         "attenuation_distance": 8
       }
     ]
@@ -3022,6 +3342,606 @@
       {
         "name": "sector0:weapon/head_pop",
         "volume": 1.0
+      }
+    ]
+  },
+  "crew.usa.deploying": {
+    "sounds": [
+      {
+        "name": "sector0:crew/usa/deploying_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/deploying_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/deploying_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/deploying_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/deploying_5",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.usa.deployed": {
+    "sounds": [
+      {
+        "name": "sector0:crew/usa/deployed_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/deployed_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/deployed_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/deployed_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/deployed_5",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.usa.salvo_away": {
+    "sounds": [
+      {
+        "name": "sector0:crew/usa/salvo_away_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/salvo_away_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/salvo_away_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/salvo_away_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/salvo_away_5",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.usa.target_blocked": {
+    "sounds": [
+      {
+        "name": "sector0:crew/usa/target_blocked_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/target_blocked_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/target_blocked_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/target_blocked_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/target_blocked_5",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.usa.cab_hazard": {
+    "sounds": [
+      {
+        "name": "sector0:crew/usa/cab_hazard_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/cab_hazard_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/cab_hazard_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/cab_hazard_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/cab_hazard_5",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.usa.pod_reloading": {
+    "sounds": [
+      {
+        "name": "sector0:crew/usa/pod_reloading_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/pod_reloading_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/pod_reloading_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/pod_reloading_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/pod_reloading_5",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.usa.tire_blown": {
+    "sounds": [
+      {
+        "name": "sector0:crew/usa/tire_blown_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/tire_blown_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/tire_blown_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/tire_blown_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/usa/tire_blown_5",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.de.penetration": {
+    "sounds": [
+      {
+        "name": "sector0:crew/de/penetration_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/penetration_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/penetration_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/penetration_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/penetration_5",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.de.ricochet": {
+    "sounds": [
+      {
+        "name": "sector0:crew/de/ricochet_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/ricochet_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/ricochet_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/ricochet_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/ricochet_5",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.de.non_pen": {
+    "sounds": [
+      {
+        "name": "sector0:crew/de/non_pen_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/non_pen_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/non_pen_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/non_pen_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/non_pen_5",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.de.target_destroyed": {
+    "sounds": [
+      {
+        "name": "sector0:crew/de/target_destroyed_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/target_destroyed_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/target_destroyed_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/target_destroyed_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/target_destroyed_5",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.de.loaded": {
+    "sounds": [
+      {
+        "name": "sector0:crew/de/loaded_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/loaded_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/loaded_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/loaded_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/loaded_5",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.de.track_broken": {
+    "sounds": [
+      {
+        "name": "sector0:crew/de/track_broken_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/track_broken_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/track_broken_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/track_broken_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/track_broken_5",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.de.fire_alert": {
+    "sounds": [
+      {
+        "name": "sector0:crew/de/fire_alert_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/fire_alert_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/fire_alert_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/fire_alert_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/fire_alert_5",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.de.barrel_damaged": {
+    "sounds": [
+      {
+        "name": "sector0:crew/de/barrel_damaged_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/barrel_damaged_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/barrel_damaged_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/barrel_damaged_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/barrel_damaged_5",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.de.range_measured": {
+    "sounds": [
+      {
+        "name": "sector0:crew/de/range_measured_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/range_measured_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/range_measured_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/range_measured_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/range_measured_5",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.de.repair_started": {
+    "sounds": [
+      {
+        "name": "sector0:crew/de/repair_started_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/repair_started_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/repair_started_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/repair_started_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/repair_started_5",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.de.repair_done": {
+    "sounds": [
+      {
+        "name": "sector0:crew/de/repair_done_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/repair_done_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/repair_done_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/repair_done_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/repair_done_5",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.de.deploying": {
+    "sounds": [
+      {
+        "name": "sector0:crew/de/deploying_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/deploying_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/deploying_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/deploying_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/deploying_5",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.de.deployed": {
+    "sounds": [
+      {
+        "name": "sector0:crew/de/deployed_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/deployed_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/deployed_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/deployed_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/deployed_5",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.de.salvo_away": {
+    "sounds": [
+      {
+        "name": "sector0:crew/de/salvo_away_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/salvo_away_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/salvo_away_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/salvo_away_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/salvo_away_5",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.de.target_blocked": {
+    "sounds": [
+      {
+        "name": "sector0:crew/de/target_blocked_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/target_blocked_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/target_blocked_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/target_blocked_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/target_blocked_5",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.de.cab_hazard": {
+    "sounds": [
+      {
+        "name": "sector0:crew/de/cab_hazard_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/cab_hazard_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/cab_hazard_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/cab_hazard_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/cab_hazard_5",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.de.pod_reloading": {
+    "sounds": [
+      {
+        "name": "sector0:crew/de/pod_reloading_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/pod_reloading_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/pod_reloading_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/pod_reloading_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/pod_reloading_5",
+        "attenuation_distance": 8
+      }
+    ]
+  },
+  "crew.de.tire_blown": {
+    "sounds": [
+      {
+        "name": "sector0:crew/de/tire_blown_1",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/tire_blown_2",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/tire_blown_3",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/tire_blown_4",
+        "attenuation_distance": 8
+      },
+      {
+        "name": "sector0:crew/de/tire_blown_5",
+        "attenuation_distance": 8
       }
     ]
   }

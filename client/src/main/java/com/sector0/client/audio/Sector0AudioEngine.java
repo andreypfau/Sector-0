@@ -483,8 +483,9 @@ public final class Sector0AudioEngine {
 		DROP
 	}
 
-	private static final Map<CrewVoiceKind, SoundEvent> CREW_USA_SOUNDS = buildCrewVoiceMap("usa", 10);
+	private static final Map<CrewVoiceKind, SoundEvent> CREW_USA_SOUNDS = buildCrewVoiceMap("usa", Integer.MAX_VALUE);
 	private static final Map<CrewVoiceKind, SoundEvent> CREW_RU_SOUNDS = buildCrewVoiceMap("ru", Integer.MAX_VALUE);
+	private static final Map<CrewVoiceKind, SoundEvent> CREW_DE_SOUNDS = buildCrewVoiceMap("de", Integer.MAX_VALUE);
 
 	private static Map<CrewVoiceKind, SoundEvent> buildCrewVoiceMap(String nationFolder, int maxWireTag) {
 		EnumMap<CrewVoiceKind, SoundEvent> map = new EnumMap<>(CrewVoiceKind.class);
@@ -1399,12 +1400,13 @@ public final class Sector0AudioEngine {
 
 	public static SoundEvent selectCrewVoiceSound(NationId nation, CrewVoiceKind kind) {
 		Objects.requireNonNull(kind, "kind");
-		// shortcut: crew/usa/{deploying..tire_blown}_*.ogg are raw English and crew/de/*.ogg are raw German (violates AGENTS.md:16); regenerate in accented Russian and route USA/DE to crew.{usa,de}.*
-		SoundEvent usa = CREW_USA_SOUNDS.get(kind);
-		if (nation == NationId.RU || usa == null) {
-			return CREW_RU_SOUNDS.get(kind);
+		if (nation == NationId.USA) {
+			return CREW_USA_SOUNDS.get(kind);
 		}
-		return usa;
+		if (nation == NationId.DE) {
+			return CREW_DE_SOUNDS.get(kind);
+		}
+		return CREW_RU_SOUNDS.get(kind);
 	}
 
 	public static int crewVoicePriority(CrewVoiceKind kind) {
