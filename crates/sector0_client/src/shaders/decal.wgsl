@@ -1,0 +1,112 @@
+struct DecalFrameUniforms {
+    clip_from_relative: mat4x4<f32>,
+    relative_from_clip: mat4x4<f32>,
+    viewport: vec4<f32>,
+};
+
+struct DecalInstanceGpu {
+    model_from_local: mat4x4<f32>,
+    inv_model: mat4x4<f32>,
+    // xyz = color tint (linear), w = alpha
+    color_alpha: vec4<f32>,
+    // x = kind (0=track, 1=scorch, 2=bullet_hole, 3=blood, 4=armor_hit), y = seed, zw = reserved
+    meta: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: DecalFrameUniforms;
+@group(0) @binding(1) var<storage, read> decals: array<DecalInstanceGpu>;
+@group(0) @binding(2) var depth_tex: texture_depth_2d;
+@group(0) @binding(3) var normal_tex: texture_2d<f32>;
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) @interpolate(flat) inst_idx: u32,
+};
+
+@vertex
+fn vs_main(@location(0) unit_pos: vec3<f32>, @builtin(instance_index) inst_idx: u32) -> VsOut {
+    let d = decals[inst_idx];
+    let rel_pos = d.model_from_local * vec4<f32>(unit_pos, 1.0);
+    var out: VsOut;
+    out.clip_pos = u.clip_from_relative * rel_pos;
+    out.inst_idx = inst_idx;
+    return out;
+}
+
+fn sign_not_zero(v: vec2<f32>) -> vec2<f32> {
+    return select(vec2<f32>(-1.0), vec2<f32>(1.0), v >= vec2<f32>(0.0));
+}
+
+fn octahedral_decode(e: vec2<f32>) -> vec3<f32> {
+    let z = 1.0 - abs(e.x) - abs(e.y);
+    let xy = select(e, (1.0 - abs(e.yx)) * sign_not_zero(e), z < 0.0);
+    return normalize(vec3<f32>(xy, z));
+}
+
+fn hash2(p: vec2<f32>) -> f32 {
+    return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453);
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(i32(u.viewport.x), i32(u.viewport.y));
+    let px = clamp(vec2<i32>(in.clip_pos.xy), vec2<i32>(0), dims - vec2<i32>(1));
+    let rev_depth = textureLoad(depth_tex, px, 0);
+    if (rev_depth <= 0.00001) {
+        discard;
+    }
+
+    let uv = in.clip_pos.xy / max(u.viewport.xy, vec2<f32>(1.0));
+    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0);
+    let p = u.relative_from_clip * vec4<f32>(ndc, rev_depth, 1.0);
+    let world_rel = p.xyz / max(abs(p.w), 1e-5) * sign(p.w);
+
+    let d = decals[in.inst_idx];
+    let local = (d.inv_model * vec4<f32>(world_rel, 1.0)).xyz;
+    if (abs(local.x) > 0.5 || abs(local.y) > 0.5 || abs(local.z) > 0.5) {
+        discard;
+    }
+
+    // Reject steep cliff walls so ground decals never smear vertically.
+    let gnorm = octahedral_decode(textureLoad(normal_tex, px, 0).xy);
+    let decal_up = normalize((d.model_from_local * vec4<f32>(0.0, 1.0, 0.0, 0.0)).xyz);
+    if (dot(gnorm, decal_up) < 0.45) {
+        discard;
+    }
+
+    // Pixel-art quantized 16x16 procedural decal patterns.
+    let duv = local.xz + vec2<f32>(0.5, 0.5);
+    let q = floor(duv * 16.0) / 16.0;
+    let c = q - vec2<f32>(0.5, 0.5);
+    let r = length(c) * 2.0;
+    let kind = u32(d.meta.x + 0.5);
+    var mask = 0.0;
+    var color = d.color_alpha.rgb;
+
+    if (kind == 0u) {
+        // TrackMark: pixel chevron bars.
+        let bar = step(0.35, fract(q.y * 8.0));
+        mask = bar * step(abs(c.x), 0.44);
+    } else if (kind == 1u) {
+        // ScorchCrater: ragged pixel blast char + subtle ember rim.
+        let n = hash2(q * 16.0 + vec2<f32>(d.meta.y, 1.0));
+        mask = clamp(1.0 - r * (0.85 + 0.35 * n), 0.0, 1.0);
+        color = mix(color, vec3<f32>(0.015, 0.012, 0.010), 0.7);
+    } else if (kind == 2u || kind == 4u) {
+        // BulletHole / ArmorHitDecal: dark core + metallic rim.
+        mask = step(r, 0.72);
+        if (r > 0.42) {
+            color = vec3<f32>(0.22, 0.20, 0.18);
+        }
+    } else {
+        // BloodDecal: pixelated organic splatter.
+        let n = hash2(q * 16.0 + vec2<f32>(d.meta.y, 3.0));
+        mask = step(r + n * 0.45, 0.95);
+    }
+
+    let alpha = mask * d.color_alpha.w;
+    if (alpha < 0.04) {
+        discard;
+    }
+    return vec4<f32>(color, alpha);
+}

@@ -1,9 +1,12 @@
 pub mod config;
+pub mod decal_pass;
 pub mod depth_copy;
 pub mod geo_gbuffer;
 pub mod hdr_lighting;
 pub mod light_cluster;
 pub mod shadow_pass;
+pub mod vfx_pass;
+pub mod water_pass;
 
 use bevy::prelude::*;
 use mcrs_minecraft_render::{DrawMask, QuadCull};

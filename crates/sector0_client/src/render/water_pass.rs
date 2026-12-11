@@ -1,0 +1,592 @@
+use std::collections::HashMap;
+
+use bevy::core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT;
+use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
+use bevy::prelude::*;
+use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue};
+use bevy::render::{ExtractSchedule, MainWorld, RenderApp};
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec3};
+use mcrs_minecraft_block::definition::{BlockStateFlags, Blocks};
+use mcrs_minecraft_block::fluid_keys::Fluid;
+use mcrs_minecraft_client_world::client_terrain_set::ClientTerrainSet;
+use mcrs_minecraft_client_world::column_change::ColumnChange;
+use mcrs_minecraft_client_world::column_store::ColumnStore;
+use mcrs_minecraft_dimension_environment::environment::WeatherLevel;
+use mcrs_minecraft_render::sky::ExtractedSky;
+use mcrs_minecraft_render::{CameraOrigin, DEPTH_COMPARE, FrameView, WorldPass};
+use mcrs_minecraft_volume::BlockVolume;
+use mcrs_voxel::{BlockPos, ColumnPos};
+
+use crate::render::config::Sector0RenderConfig;
+use crate::render::depth_copy::Sector0DepthCopy;
+use crate::render::hdr_lighting::{Sector0HdrTarget, run_hdr_lighting};
+use crate::render::shadow_pass::clamp_sun_direction;
+
+const MAX_WATER_VERTS: usize = 65_536;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaterQuad {
+    pub x0: i32,
+    pub z0: i32,
+    pub x1: i32,
+    pub z1: i32,
+    pub y: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct WaterVertex {
+    pos_rel: [f32; 3],
+    world_xz: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct WaterUniforms {
+    clip_from_relative: [[f32; 4]; 4],
+    relative_from_clip: [[f32; 4]; 4],
+    camera_offset_time: [f32; 4],
+    sun_dir_day: [f32; 4],
+    sky_color: [f32; 4],
+    viewport: [f32; 4],
+}
+
+/// Pure greedy exposed water-top quad extractor on a `[0..width) × [0..depth)` horizontal slice at `y`.
+/// Skips submerged water (`!is_air_above`) and merges adjacent exposed water blocks into minimal quads.
+#[must_use]
+pub fn extract_exposed_water_quads(
+    base_x: i32,
+    base_z: i32,
+    y: i32,
+    width: usize,
+    depth: usize,
+    is_water: &dyn Fn(i32, i32, i32) -> bool,
+    is_air_above: &dyn Fn(i32, i32, i32) -> bool,
+) -> Vec<WaterQuad> {
+    let mut mask = vec![false; width * depth];
+    for dz in 0..depth {
+        for dx in 0..width {
+            let wx = base_x + dx as i32;
+            let wz = base_z + dz as i32;
+            if is_water(wx, y, wz) && is_air_above(wx, y + 1, wz) {
+                mask[dz * width + dx] = true;
+            }
+        }
+    }
+
+    let mut quads = Vec::new();
+    for dz in 0..depth {
+        for dx in 0..width {
+            if !mask[dz * width + dx] {
+                continue;
+            }
+            let mut w = 1usize;
+            while dx + w < width && mask[dz * width + dx + w] {
+                w += 1;
+            }
+            let mut h = 1usize;
+            'grow: while dz + h < depth {
+                for ix in 0..w {
+                    if !mask[(dz + h) * width + dx + ix] {
+                        break 'grow;
+                    }
+                }
+                h += 1;
+            }
+            for iz in 0..h {
+                for ix in 0..w {
+                    mask[(dz + iz) * width + dx + ix] = false;
+                }
+            }
+            quads.push(WaterQuad {
+                x0: base_x + dx as i32,
+                z0: base_z + dz as i32,
+                x1: base_x + (dx + w) as i32,
+                z1: base_z + (dz + h) as i32,
+                y,
+            });
+        }
+    }
+    quads
+}
+
+#[derive(Resource, Default)]
+struct WaterColumnCache {
+    by_column: HashMap<ColumnPos, Vec<WaterQuad>>,
+    dirty_columns: Vec<ColumnPos>,
+}
+
+#[derive(Resource, Default)]
+pub(crate) struct ExtractedWater {
+    config: Sector0RenderConfig,
+    quads: Vec<WaterQuad>,
+    rain_level: f32,
+    time_sec: f32,
+}
+
+#[derive(Resource)]
+pub(crate) struct WaterGpuPipeline {
+    pipeline: wgpu::RenderPipeline,
+    bgl: wgpu::BindGroupLayout,
+    uniform_buffer: wgpu::Buffer,
+    vb: wgpu::Buffer,
+}
+
+pub struct Sector0WaterRenderPlugin;
+
+impl Plugin for Sector0WaterRenderPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<WaterColumnCache>().add_systems(
+            Update,
+            (
+                track_dirty_water_columns.after(ClientTerrainSet::Settle),
+                rebuild_dirty_water_columns.after(track_dirty_water_columns),
+            ),
+        );
+
+        let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
+            return;
+        };
+        render_app
+            .init_resource::<ExtractedWater>()
+            .add_systems(ExtractSchedule, extract_water)
+            .add_systems(
+                Core3d,
+                run_water_pass
+                    .in_set(Core3dSystems::MainPass)
+                    .after(WorldPass::Forward)
+                    .after(run_hdr_lighting)
+                    .before(mcrs_minecraft_gui_render::draw_gui),
+            );
+    }
+}
+
+fn track_dirty_water_columns(
+    mut changes: MessageReader<ColumnChange>,
+    mut cache: ResMut<WaterColumnCache>,
+) {
+    for ev in changes.read() {
+        match ev {
+            ColumnChange::Arrived(col, _) => cache.dirty_columns.push(*col),
+            ColumnChange::Departed(col, _) => {
+                cache.by_column.remove(col);
+            }
+            ColumnChange::Filled(sec) => {
+                cache.dirty_columns.push(ColumnPos::new(sec.x, sec.z));
+            }
+            ColumnChange::Reblocked(pos, _) => {
+                cache
+                    .dirty_columns
+                    .push(ColumnPos::new(pos.x.div_euclid(16), pos.z.div_euclid(16)));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn rebuild_dirty_water_columns(
+    columns: Option<Res<ColumnStore>>,
+    blocks: Option<Res<Blocks>>,
+    mut cache: ResMut<WaterColumnCache>,
+) {
+    let (Some(columns), Some(blocks)) = (columns, blocks) else {
+        return;
+    };
+    if cache.dirty_columns.is_empty() {
+        return;
+    }
+    let water_id = Fluid::Water.id();
+    let dirty = std::mem::take(&mut cache.dirty_columns);
+    let is_water = |x: i32, y: i32, z: i32| -> bool {
+        columns
+            .block(BlockPos::new(x, y, z))
+            .is_ok_and(|id| blocks.state(id).fluid.is_some_and(|f| f.fluid == water_id))
+    };
+    let is_air_above = |x: i32, y: i32, z: i32| -> bool {
+        columns.block(BlockPos::new(x, y, z)).is_ok_and(|id| {
+            let st = blocks.state(id);
+            st.flags.contains(BlockStateFlags::IS_AIR)
+                || st.fluid.is_none_or(|f| f.fluid != water_id)
+                    && !st.flags.contains(BlockStateFlags::IS_SOLID_RENDER)
+        })
+    };
+
+    for col_pos in dirty {
+        let Some(col) = columns.get(col_pos) else {
+            cache.by_column.remove(&col_pos);
+            continue;
+        };
+        let mut col_quads = Vec::new();
+        let base_x = col_pos.x * 16;
+        let base_z = col_pos.z * 16;
+        for (sy, sec_opt) in col.sections() {
+            let Some(sec) = sec_opt else {
+                continue;
+            };
+            let has_any_water = sec
+                .states
+                .iter()
+                .any(|&id| blocks.state(id).fluid.is_some_and(|f| f.fluid == water_id));
+            if !has_any_water {
+                continue;
+            }
+            for ly in 0..16 {
+                let wy = sy * 16 + ly;
+                col_quads.extend(extract_exposed_water_quads(
+                    base_x,
+                    base_z,
+                    wy,
+                    16,
+                    16,
+                    &is_water,
+                    &is_air_above,
+                ));
+            }
+        }
+        if col_quads.is_empty() {
+            cache.by_column.remove(&col_pos);
+        } else {
+            cache.by_column.insert(col_pos, col_quads);
+        }
+    }
+}
+
+fn extract_water(main: Res<MainWorld>, mut extracted: ResMut<ExtractedWater>) {
+    extracted.quads.clear();
+    if let Some(cfg) = main.get_resource::<Sector0RenderConfig>() {
+        extracted.config = *cfg;
+    }
+    if let Some(weather) = main.get_resource::<WeatherLevel>() {
+        extracted.rain_level = if weather.rain.is_finite() {
+            weather.rain.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+    if let Some(time) = main.get_resource::<Time>() {
+        extracted.time_sec = time.elapsed_secs();
+    }
+    if !extracted.config.resolve().enable_water_pass {
+        return;
+    }
+    let Some(cache) = main.get_resource::<WaterColumnCache>() else {
+        return;
+    };
+    let cam_sec = main
+        .get_resource::<CameraOrigin>()
+        .map_or(IVec3::ZERO, |o| o.section);
+    let max_chunk_dist = match extracted.config.preset {
+        crate::render::config::Sector0ShaderPreset::High => 10,
+        _ => 6,
+    };
+    for (col, quads) in &cache.by_column {
+        if (col.x - cam_sec.x).abs() <= max_chunk_dist
+            && (col.z - cam_sec.z).abs() <= max_chunk_dist
+        {
+            extracted.quads.extend_from_slice(quads);
+        }
+    }
+}
+
+fn create_water_pipeline(device: &wgpu::Device) -> WaterGpuPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("sector0_water_surface_wgsl"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/water_surface.wgsl").into()),
+    });
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("sector0_water_bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+        ],
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("sector0_water_layout"),
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+    let vb_layout = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<WaterVertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &[
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 0,
+                shader_location: 0,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x2,
+                offset: 12,
+                shader_location: 1,
+            },
+        ],
+    };
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("sector0_water_pipeline"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(vb_layout)],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: CORE_3D_DEPTH_FORMAT,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(DEPTH_COMPARE),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: Sector0HdrTarget::FORMAT,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+    let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sector0_water_uniforms"),
+        size: std::mem::size_of::<WaterUniforms>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let vb = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sector0_water_vb"),
+        size: (MAX_WATER_VERTS * std::mem::size_of::<WaterVertex>()) as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    WaterGpuPipeline {
+        pipeline,
+        bgl,
+        uniform_buffer,
+        vb,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_water_pass(
+    mut commands: Commands,
+    extracted: Res<ExtractedWater>,
+    frame_view: Option<Res<FrameView>>,
+    sky: Option<Res<ExtractedSky>>,
+    depth_copy: Option<Res<Sector0DepthCopy>>,
+    hdr_target: Option<Res<Sector0HdrTarget>>,
+    device: Res<RenderDevice>,
+    queue: Res<RenderQueue>,
+    pipe_opt: Option<Res<WaterGpuPipeline>>,
+    mut ctx: RenderContext,
+) {
+    let wgpu_dev = device.wgpu_device();
+    if pipe_opt.is_none() {
+        commands.insert_resource(create_water_pipeline(wgpu_dev));
+        return;
+    }
+    if !extracted.config.resolve().enable_water_pass || extracted.quads.is_empty() {
+        return;
+    }
+    let (Some(frame_view), Some(depth_copy), Some(hdr_target), Some(pipe)) =
+        (frame_view, depth_copy, hdr_target, pipe_opt)
+    else {
+        return;
+    };
+
+    let sec_base = frame_view.camera_section * 16;
+    let mut verts = Vec::with_capacity((extracted.quads.len() * 6).min(MAX_WATER_VERTS));
+    for q in &extracted.quads {
+        if verts.len() + 6 > MAX_WATER_VERTS {
+            break;
+        }
+        let y = (q.y - sec_base.y) as f32 + 0.88;
+        let x0 = (q.x0 - sec_base.x) as f32;
+        let x1 = (q.x1 - sec_base.x) as f32;
+        let z0 = (q.z0 - sec_base.z) as f32;
+        let z1 = (q.z1 - sec_base.z) as f32;
+        let v00 = WaterVertex {
+            pos_rel: [x0, y, z0],
+            world_xz: [q.x0 as f32, q.z0 as f32],
+        };
+        let v10 = WaterVertex {
+            pos_rel: [x1, y, z0],
+            world_xz: [q.x1 as f32, q.z0 as f32],
+        };
+        let v11 = WaterVertex {
+            pos_rel: [x1, y, z1],
+            world_xz: [q.x1 as f32, q.z1 as f32],
+        };
+        let v01 = WaterVertex {
+            pos_rel: [x0, y, z1],
+            world_xz: [q.x0 as f32, q.z1 as f32],
+        };
+        verts.extend_from_slice(&[v00, v01, v11, v00, v11, v10]);
+    }
+    if verts.is_empty() {
+        return;
+    }
+    queue.write_buffer(&pipe.vb, 0, bytemuck::cast_slice(&verts));
+
+    let clip_from_rel = Mat4::from_cols_array(&frame_view.clip_from_relative.to_cols_array());
+    let (sun_dir, day, sky_rgb) = if let Some(sky) = sky.as_deref() {
+        let a = sky.uniform.angles[0];
+        let dir = clamp_sun_direction(Vec3::new(-a.sin(), a.cos(), 0.18));
+        let d = if a.is_finite() {
+            ((a.cos() + 0.2) / 1.2).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        (
+            dir,
+            d,
+            [
+                sky.uniform.sky_light[0].clamp(0.15, 1.0),
+                sky.uniform.sky_light[1].clamp(0.25, 1.0),
+                sky.uniform.sky_light[2].clamp(0.35, 1.2),
+            ],
+        )
+    } else {
+        (
+            clamp_sun_direction(Vec3::new(0.45, 0.82, 0.35)),
+            1.0,
+            [0.42, 0.64, 0.92],
+        )
+    };
+
+    let u = WaterUniforms {
+        clip_from_relative: clip_from_rel.to_cols_array_2d(),
+        relative_from_clip: clip_from_rel.inverse().to_cols_array_2d(),
+        camera_offset_time: [
+            frame_view.camera_offset.x,
+            frame_view.camera_offset.y,
+            frame_view.camera_offset.z,
+            extracted.time_sec,
+        ],
+        sun_dir_day: [sun_dir.x, sun_dir.y, sun_dir.z, day],
+        sky_color: [sky_rgb[0], sky_rgb[1], sky_rgb[2], extracted.rain_level],
+        viewport: [hdr_target.size.x as f32, hdr_target.size.y as f32, 0.0, 0.0],
+    };
+    queue.write_buffer(&pipe.uniform_buffer, 0, bytemuck::bytes_of(&u));
+
+    let bg = wgpu_dev.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("sector0_water_bg"),
+        layout: &pipe.bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: pipe.uniform_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&depth_copy.view),
+            },
+        ],
+    });
+
+    let mut pass = ctx
+        .command_encoder()
+        .begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("sector0_water_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &hdr_target.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_copy.view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+    pass.set_pipeline(&pipe.pipeline);
+    pass.set_bind_group(0, &bg, &[]);
+    pass.set_vertex_buffer(0, pipe.vb.slice(..));
+    pass.draw(0..verts.len() as u32, 0..1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::config::{OpticsMode, Sector0ShaderPreset};
+
+    #[test]
+    fn test_greedy_water_merges_adjacent_exposed_surface_and_skips_submerged() {
+        let is_water = |x: i32, y: i32, z: i32| {
+            (0..4).contains(&x) && (0..4).contains(&z) && (y == 62 || y == 63)
+        };
+        let is_air_above = |_x: i32, y: i32, _z: i32| y > 63;
+
+        // Top layer y = 63 merges cleanly into 1 quad (4x4).
+        let top = extract_exposed_water_quads(0, 0, 63, 16, 16, &is_water, &is_air_above);
+        assert_eq!(top.len(), 1);
+        assert_eq!(
+            top[0],
+            WaterQuad {
+                x0: 0,
+                z0: 0,
+                x1: 4,
+                z1: 4,
+                y: 63
+            }
+        );
+
+        // Submerged layer y = 62 emits 0 quads.
+        let submerged = extract_exposed_water_quads(0, 0, 62, 16, 16, &is_water, &is_air_above);
+        assert!(submerged.is_empty());
+    }
+
+    #[test]
+    fn test_water_pass_skipped_when_off_or_flir_nvg() {
+        let off = Sector0RenderConfig {
+            preset: Sector0ShaderPreset::Off,
+            ..Default::default()
+        };
+        assert!(!off.resolve().enable_water_pass);
+
+        let flir = Sector0RenderConfig {
+            preset: Sector0ShaderPreset::High,
+            optics: OpticsMode::FlirWhiteHot,
+            ..Default::default()
+        };
+        assert!(!flir.resolve().enable_water_pass);
+    }
+}
