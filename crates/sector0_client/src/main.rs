@@ -38,6 +38,8 @@ use sector0_client::infantry::Sector0InfantryPlugin;
 use sector0_client::protocol_bridge::{SECTOR0_GAME_CLIENTBOUND, Sector0ProtocolPlugin};
 use sector0_client::qa_bridge::Sector0QaBridgePlugin;
 use sector0_client::render::Sector0GraphicsPlugin;
+use sector0_client::tactical::Sector0TacticalPlugin;
+use sector0_client::tactical::radio_ew::Sector0ServerIp;
 use sector0_client::vehicle::Sector0VehiclePlugin;
 
 struct CliArgs {
@@ -356,20 +358,22 @@ fn main() -> AppExit {
         .join("sector0")
         .join("sounds");
 
-    app.add_plugins((
-        Sector0ProtocolPlugin,
-        Sector0VehiclePlugin {
-            assets_root: Some(assets_root.clone()),
-        },
-        Sector0InfantryPlugin {
-            assets_root: Some(assets_root.clone()),
-        },
-        Sector0GraphicsPlugin { assets_root },
-        Sector0AudioPlugin {
-            sounds_root,
-            muted: cli.muted || cli.offscreen.is_some(),
-        },
-    ));
+    app.insert_resource(Sector0ServerIp(server_addr.ip()))
+        .add_plugins((
+            Sector0ProtocolPlugin,
+            Sector0VehiclePlugin {
+                assets_root: Some(assets_root.clone()),
+            },
+            Sector0InfantryPlugin {
+                assets_root: Some(assets_root.clone()),
+            },
+            Sector0TacticalPlugin,
+            Sector0GraphicsPlugin { assets_root },
+            Sector0AudioPlugin {
+                sounds_root,
+                muted: cli.muted || cli.offscreen.is_some(),
+            },
+        ));
 
     if let Some(qa_port) = cli.qa_port {
         app.add_plugins(Sector0QaBridgePlugin { port: qa_port });

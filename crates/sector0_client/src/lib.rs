@@ -9,4 +9,5 @@ pub mod infantry;
 pub mod protocol_bridge;
 pub mod qa_bridge;
 pub mod render;
+pub mod tactical;
 pub mod vehicle;

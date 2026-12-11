@@ -32,6 +32,7 @@ use crate::protocol_bridge::{
     ClientVehicleRecord, Sector0ClientWorldState, Sector0ServerEvent, send_sector0_client_message,
 };
 use crate::render::config::{OpticsMode, Sector0RenderConfig};
+use crate::tactical::TacticalInputGuard;
 use crate::vehicle::catalog::{
     VehicleSpecCatalog, find_optic_for_seat, find_seat, has_hunter_killer, has_ir_spotlight,
     main_ammo_slot_count,
@@ -725,6 +726,7 @@ pub fn poll_vehicle_controls(
     world_state: Res<Sector0ClientWorldState>,
     catalog: Res<VehicleSpecCatalog>,
     mut ctrl: ResMut<VehicleControlState>,
+    tactical: TacticalInputGuard,
     mut sound_requests: MessageWriter<PlaySoundRequest>,
 ) {
     let screen_open = screens.as_ref().is_some_and(|s| !s.is_empty())
@@ -733,7 +735,7 @@ pub fn poll_vehicle_controls(
         .iter()
         .next()
         .is_some_and(|c| c.grab_mode != CursorGrabMode::None);
-    if screen_open || !cursor_grabbed {
+    if screen_open || !cursor_grabbed || tactical.captures_input() {
         ctrl.free_look_active = false;
         wheel.clear();
         return;
@@ -1095,6 +1097,7 @@ pub fn tick_vehicle_input_sender(
     mut attack: Option<ResMut<AttackInput>>,
     mut connections: Query<&mut ClientConnection>,
     world_state: Res<Sector0ClientWorldState>,
+    tactical: TacticalInputGuard,
     mut ctrl: ResMut<VehicleControlState>,
 ) {
     let Some(vid) = ctrl.seated_vehicle_id else {
@@ -1117,7 +1120,7 @@ pub fn tick_vehicle_input_sender(
         return;
     };
 
-    let screen_open = screens.as_ref().is_some_and(|s| !s.is_empty());
+    let screen_open = screens.as_ref().is_some_and(|s| !s.is_empty()) || tactical.captures_input();
     let cursor_grabbed = cursor
         .iter()
         .next()

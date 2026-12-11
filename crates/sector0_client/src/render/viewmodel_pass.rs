@@ -23,6 +23,8 @@ use crate::render::geo_gbuffer::{Sector0AssetsRoot, draw_geo_forward_off, geo_ve
 use crate::render::hdr_lighting::Sector0HdrTarget;
 use crate::render::post_chain::run_post_chain;
 use crate::render::vfx_pass::run_vfx_pass;
+use crate::tactical::artillery::ArtilleryMapState;
+use crate::tactical::uav::UavControlState;
 use crate::vehicle::control::VehicleControlState;
 
 const MAX_VIEWMODEL_DRAWS: usize = 16;
@@ -124,10 +126,16 @@ fn extract_viewmodel_state(main: Res<MainWorld>, mut out: ResMut<ExtractedViewmo
     let seated = main
         .get_resource::<VehicleControlState>()
         .is_some_and(VehicleControlState::is_seated);
+    let tactical_cam_active = main
+        .get_resource::<UavControlState>()
+        .is_some_and(UavControlState::is_live_feed)
+        || main
+            .get_resource::<ArtilleryMapState>()
+            .is_some_and(|a| a.open);
     let first_person = main
         .get_resource::<CameraMode>()
         .is_none_or(|m| *m == CameraMode::FirstPerson);
-    if seated || !first_person {
+    if seated || tactical_cam_active || !first_person {
         out.0 = ex;
         return;
     }

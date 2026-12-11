@@ -24,6 +24,7 @@ use crate::geo_mesh::{
 use crate::protocol_bridge::{ClientVehicleRecord, DetachedTurretRecord, Sector0ClientWorldState};
 use crate::render::config::Sector0RenderConfig;
 use crate::render::depth_copy::Sector0DepthCopy;
+use crate::tactical::uav::UavControlState;
 use crate::vehicle::control::VehicleControlState;
 
 #[derive(Resource, Clone)]
@@ -331,6 +332,9 @@ fn extract_geo_frame(main: Res<MainWorld>, mut extracted: ResMut<ExtractedGeoFra
         .get_resource::<VehicleControlState>()
         .filter(|c| c.first_person_optics)
         .and_then(|c| c.seated_vehicle_id);
+    let active_uav_feed = main
+        .get_resource::<UavControlState>()
+        .and_then(|u| u.live_feed_uav_id);
     let columns = main.get_resource::<ColumnStore>();
     if let Some(world_state) = main.get_resource::<Sector0ClientWorldState>() {
         let mut records: Vec<&ClientVehicleRecord> = world_state.vehicles.values().collect();
@@ -339,6 +343,70 @@ fn extract_geo_frame(main: Res<MainWorld>, mut extracted: ResMut<ExtractedGeoFra
             let (block_l, sky_l) = sample_voxel_light(columns, rec.pos);
             extracted.vehicles.push(ExtractedVehicleEntry {
                 record: rec.clone(),
+                block_light_240: block_l,
+                sky_light_240: sky_l,
+            });
+        }
+        // Live UAVs rendered through the same G-buffer, shadow cascade, and OFF forward passes.
+        let mut uavs: Vec<_> = world_state.uavs.values().collect();
+        uavs.sort_by_key(|u| u.uav_id);
+        for u in uavs {
+            if active_uav_feed == Some(u.uav_id) {
+                continue;
+            }
+            let (block_l, sky_l) = sample_voxel_light(columns, u.pos);
+            extracted.vehicles.push(ExtractedVehicleEntry {
+                record: ClientVehicleRecord {
+                    vehicle_id: 0x4000_0000 | (u.uav_id & 0x0FFF_FFFF),
+                    spec_id: format!("uav:{}", u.spec_id),
+                    pos: u.pos,
+                    prev_pos: u.prev_pos,
+                    yaw_rad: u.yaw_rad,
+                    prev_yaw_rad: u.yaw_rad,
+                    pitch_rad: u.pitch_rad,
+                    prev_pitch_rad: u.pitch_rad,
+                    roll_rad: u.roll_rad,
+                    prev_roll_rad: u.roll_rad,
+                    state_interp_t: 1.0,
+                    ..ClientVehicleRecord::default()
+                },
+                block_light_240: block_l,
+                sky_light_240: sky_l,
+            });
+        }
+        for l in world_state.uav_launchers.values() {
+            let (block_l, sky_l) = sample_voxel_light(columns, l.pos);
+            extracted.vehicles.push(ExtractedVehicleEntry {
+                record: ClientVehicleRecord {
+                    vehicle_id: 0x5000_0000 | (l.launcher_id & 0x0FFF_FFFF),
+                    spec_id: format!("uav:{}", l.spec_id),
+                    pos: l.pos,
+                    prev_pos: l.pos,
+                    yaw_rad: l.yaw_rad,
+                    prev_yaw_rad: l.yaw_rad,
+                    state_interp_t: 1.0,
+                    ..ClientVehicleRecord::default()
+                },
+                block_light_240: block_l,
+                sky_light_240: sky_l,
+            });
+        }
+        for j in world_state.ew_jammers.values() {
+            if j.placement_mode != 1 && j.placement_mode != 2 {
+                continue;
+            }
+            let (block_l, sky_l) = sample_voxel_light(columns, j.pos);
+            extracted.vehicles.push(ExtractedVehicleEntry {
+                record: ClientVehicleRecord {
+                    vehicle_id: 0x6000_0000 | (j.jammer_id & 0x0FFF_FFFF),
+                    spec_id: "equip:ew_jammer_dome".to_owned(),
+                    pos: j.pos,
+                    prev_pos: j.pos,
+                    yaw_rad: j.yaw_rad,
+                    prev_yaw_rad: j.yaw_rad,
+                    state_interp_t: 1.0,
+                    ..ClientVehicleRecord::default()
+                },
                 block_light_240: block_l,
                 sky_light_240: sky_l,
             });
@@ -623,10 +691,16 @@ fn load_geo_asset(
     assets_root: &Path,
     spec_id: &str,
 ) -> Option<GpuGeoAsset> {
-    let dir = assets_root.join("vehicles").join(spec_id);
-    let geo_path = dir.join(format!("{spec_id}.geo.json"));
-    let tex_path = dir.join(format!("{spec_id}.png"));
-    let spec_path = dir.join(format!("{spec_id}.sector0.json"));
+    let (dir, stem) = if let Some(uav_id) = spec_id.strip_prefix("uav:") {
+        (assets_root.join("uav").join(uav_id), uav_id)
+    } else if let Some(eq_id) = spec_id.strip_prefix("equip:") {
+        (assets_root.join("equipment").join(eq_id), eq_id)
+    } else {
+        (assets_root.join("vehicles").join(spec_id), spec_id)
+    };
+    let geo_path = dir.join(format!("{stem}.geo.json"));
+    let tex_path = dir.join(format!("{stem}.png"));
+    let spec_path = dir.join(format!("{stem}.sector0.json"));
 
     let geo_raw = std::fs::read_to_string(&geo_path).ok()?;
     let model = sector0_data::geo::parse_geo_json(&geo_raw).ok()?;

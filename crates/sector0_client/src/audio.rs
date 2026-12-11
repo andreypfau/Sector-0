@@ -140,7 +140,11 @@ fn trigger_server_sounds(
         match &ev.message {
             ServerMessage::ProjectileSpawn(proj) => {
                 let is_local = seated_vid == Some(proj.owner_vehicle_id);
-                let path = if proj.caliber_mm >= 145.0 {
+                let path = if proj.shell_id.contains("227") || proj.shell_id.contains("gmlrs") {
+                    "mlrs/himars_launch.ogg"
+                } else if proj.shell_id.contains("122") || proj.shell_id.contains("grad") {
+                    "mlrs/grad_launch.ogg"
+                } else if proj.caliber_mm >= 145.0 {
                     if is_local {
                         "artillery/howitzer_155_int.ogg"
                     } else {
@@ -162,10 +166,16 @@ fn trigger_server_sounds(
                 });
             }
             ServerMessage::ProjectileImpact(imp) => {
-                let path = match imp.kind {
-                    ImpactKind::Ricochet => "abrams/impact_ricochet.ogg",
-                    ImpactKind::NonPenetration => "abrams/impact_nonpen.ogg",
-                    _ => "abrams/impact_pen.ogg",
+                let path = if imp.caliber_mm >= 145.0 {
+                    "artillery/impact_heavy.ogg"
+                } else if imp.caliber_mm >= 120.0 && imp.kind == ImpactKind::TerrainBlast {
+                    "mlrs/impact_grad.ogg"
+                } else {
+                    match imp.kind {
+                        ImpactKind::Ricochet => "abrams/impact_ricochet.ogg",
+                        ImpactKind::NonPenetration => "abrams/impact_nonpen.ogg",
+                        _ => "abrams/impact_pen.ogg",
+                    }
                 };
                 requests.write(PlaySoundRequest {
                     relative_path: path.to_owned(),
@@ -272,6 +282,47 @@ fn trigger_server_sounds(
                 };
                 requests.write(PlaySoundRequest {
                     relative_path: path.to_owned(),
+                });
+            }
+            ServerMessage::UavSpawn(spawn) => {
+                let path = match spawn.spec_id.as_str() {
+                    "shahed_136" => "uav/rato_launch.ogg",
+                    "lancet_3" => "uav/catapult_launch.ogg",
+                    _ => "ui/uav_launch_beep.ogg",
+                };
+                requests.write(PlaySoundRequest {
+                    relative_path: path.to_owned(),
+                });
+            }
+            ServerMessage::UavDropProjectile(drop) => {
+                let path = if drop.event_kind == 0 {
+                    "uav/drop_servo_click.ogg"
+                } else {
+                    "grenade/frag_blast.ogg"
+                };
+                requests.write(PlaySoundRequest {
+                    relative_path: path.to_owned(),
+                });
+            }
+            ServerMessage::SpotFeedback(fb) => {
+                requests.write(PlaySoundRequest {
+                    relative_path: if fb.hit {
+                        "ui/spot_hit.ogg".to_owned()
+                    } else {
+                        "ui/spot_miss.ogg".to_owned()
+                    },
+                });
+            }
+            ServerMessage::RadioScanResult(scan) if scan.state == 1 => {
+                requests.write(PlaySoundRequest {
+                    relative_path: "radio/button_press.ogg".to_owned(),
+                });
+            }
+            ServerMessage::EwJammerRadioSync(sync)
+                if sync.jammers.iter().any(|j| j.just_destroyed) =>
+            {
+                requests.write(PlaySoundRequest {
+                    relative_path: "ew/destroyed_sparks.ogg".to_owned(),
                 });
             }
             _ => {}
@@ -577,6 +628,31 @@ mod tests {
             .join("ak12_shot_near_1.ogg");
         let clip = StaticSoundData::from_file(&path).expect("decode ak12_shot_near_1.ogg");
         assert!(clip.duration().as_secs_f64() > 0.1);
+    }
+
+    #[test]
+    fn decodes_real_slice4_uav_and_artillery_oggs_with_kira() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("client")
+            .join("src")
+            .join("main")
+            .join("resources")
+            .join("assets")
+            .join("sector0")
+            .join("sounds");
+        for rel in [
+            "uav/mavic_buzz_loop.ogg",
+            "artillery/shell_whistle.ogg",
+            "ew/jammer_hum_loop.ogg",
+            "radio/ptt_click_in.ogg",
+            "gear/backpack_zip_open_1.ogg",
+        ] {
+            let clip = StaticSoundData::from_file(root.join(rel))
+                .unwrap_or_else(|e| panic!("decode {rel}: {e}"));
+            assert!(clip.duration().as_secs_f64() > 0.02);
+        }
     }
 
     #[test]

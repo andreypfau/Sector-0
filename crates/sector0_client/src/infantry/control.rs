@@ -44,6 +44,7 @@ use crate::render::config::{OpticsMode, Sector0RenderConfig};
 use crate::render::decal_pass::{DecalEntry, DecalKind, Sector0DecalStore};
 use crate::render::light_cluster::{DynamicLightInput, Sector0DynamicLights};
 use crate::render::vfx_pass::{Particle, ParticleKind, Sector0VfxPool};
+use crate::tactical::TacticalInputGuard;
 use crate::vehicle::camera::mc_orientation;
 use crate::vehicle::control::{VehicleControlState, mc_look_dir, raycast_solid_voxels};
 
@@ -147,6 +148,7 @@ pub fn poll_infantry_controls(
     catalog: Res<ClientWeaponCatalog>,
     mut inf: ResMut<InfantryControlState>,
     mut world: InfantryWorldParams,
+    tactical: TacticalInputGuard,
     mut sound_requests: MessageWriter<PlaySoundRequest>,
 ) {
     let dt = time.delta_secs().clamp(0.0, 0.1);
@@ -236,7 +238,7 @@ pub fn poll_infantry_controls(
         .iter()
         .next()
         .is_some_and(|c| c.grab_mode != CursorGrabMode::None);
-    let interactive = !screen_open && cursor_grabbed;
+    let interactive = !screen_open && cursor_grabbed && !tactical.captures_input();
 
     // Mouse look sway lag.
     if interactive && mouse_motion.delta.is_finite() {

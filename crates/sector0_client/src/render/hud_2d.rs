@@ -23,6 +23,13 @@ use crate::infantry::state::{InfantryControlState, medical_state_should_show_hud
 use crate::protocol_bridge::{ClientVehicleRecord, Sector0ClientWorldState};
 use crate::render::config::OpticsMode;
 use crate::render::post_chain::run_post_chain;
+use crate::tactical::artillery::{ArtilleryMapState, ArtilleryTheme};
+use crate::tactical::gear_ui::{GearUiState, active_backpack, active_local_gear, active_mag_pack};
+use crate::tactical::hud_draw::{ExtractedTacticalHud, draw_tactical_hud_2d};
+use crate::tactical::radio_ew::RadioEwState;
+use crate::tactical::uav::{
+    UavCameraKind, UavControlState, active_uav_record, active_uav_telemetry,
+};
 use crate::vehicle::camera::{dir_to_mc_yaw_pitch, vehicle_boresight_pose};
 use crate::vehicle::catalog::{
     VehicleSpecCatalog, active_shell_for_slot, find_optic_for_seat, primary_weapon, seat_role_label,
@@ -87,6 +94,7 @@ struct ExtractedHudState {
     infantry_optic_mag: f32,
     infantry_nvg_active: bool,
     infantry_medical: Option<MedicalStateMsg>,
+    tactical: ExtractedTacticalHud,
 }
 
 impl Default for ExtractedHudState {
@@ -118,6 +126,7 @@ impl Default for ExtractedHudState {
             infantry_optic_mag: 1.0,
             infantry_nvg_active: false,
             infantry_medical: None,
+            tactical: ExtractedTacticalHud::default(),
         }
     }
 }
@@ -250,6 +259,103 @@ fn extract_hud_state(main: Res<MainWorld>, mut out: ResMut<ExtractedHudRes>) {
         }
     }
 
+    // Extract Slice 4 Tactical HUD state (UAV, Artillery Map, Radio/EW, Gear/Backpack/MagPack).
+    let mut local_pid = None;
+    for entity in main.iter_entities() {
+        if let Some(j) = entity.get::<JoinedGame>() {
+            local_pid = u32::try_from(j.player_id).ok();
+            break;
+        }
+    }
+    if let Some(uav) = main.get_resource::<UavControlState>() {
+        if let Some(rec) = active_uav_record(world_state, uav) {
+            let kind = UavCameraKind::from_spec_id(&rec.spec_id);
+            state.tactical.uav_live = Some(rec.clone());
+            state.tactical.uav_telemetry = active_uav_telemetry(world_state, uav).cloned();
+            state.tactical.uav_zoom = uav.current_zoom(kind);
+            state.tactical.uav_flir = uav.flir_active;
+            state.tactical.uav_nadir = uav.nadir_active;
+            state.tactical.uav_ground_lock = uav.ground_lock;
+            state.tactical.uav_motors_armed = uav.motors_armed;
+            state.tactical.uav_acro = uav.acro_mode;
+            state.tactical.uav_stick_left = [uav.stick_yaw, uav.stick_throttle];
+            state.tactical.uav_stick_right = [uav.stick_roll, uav.stick_pitch];
+        }
+        state.tactical.uav_impact_static = uav.impact_static_s > 0.0;
+        state.tactical.uav_tablet_open = uav.tablet_open;
+        state.tactical.uav_tablet_spec = uav.tablet_spec_id().to_owned();
+        state.tactical.uav_tablet_terminal_mode = uav.tablet_terminal_mode;
+        state.tactical.uav_tablet_cruise_alt_m = uav.tablet_cruise_alt_m;
+        state.tactical.uav_tablet_wp_count = uav.tablet_waypoints.len();
+    }
+    if let Some(arty) = main.get_resource::<ArtilleryMapState>() {
+        state.tactical.arty_open = arty.open;
+        state.tactical.arty_theme_ru = state
+            .seated_vehicle
+            .as_ref()
+            .is_some_and(|v| ArtilleryTheme::for_spec(&v.spec_id) == ArtilleryTheme::RuAsuno);
+        state.tactical.arty_center_x = arty.center_x;
+        state.tactical.arty_center_z = arty.center_z;
+        state.tactical.arty_altitude_m = arty.altitude_m;
+        state.tactical.arty_charge_index = arty.charge_index;
+        state.tactical.arty_arc = arty.arc;
+        state.tactical.arty_fire_mode = arty.fire_mode;
+        state.tactical.arty_solution = arty
+            .qa
+            .solution
+            .clone()
+            .or_else(|| world_state.indirect_solution.clone());
+        state.tactical.arty_snapshot = arty
+            .qa
+            .snapshot
+            .clone()
+            .or_else(|| world_state.tactical_map.clone());
+        if let Some(ref sample) = arty.qa.sample_tile {
+            state.tactical.arty_sat_tiles.push(sample.clone());
+        } else {
+            let cx = (arty.center_x / 64.0).floor() as i32;
+            let cz = (arty.center_z / 64.0).floor() as i32;
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    if let Some(tile) = world_state.map_tiles.get(&(cx + dx, cz + dz)) {
+                        state.tactical.arty_sat_tiles.push(tile.clone());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(radio) = main.get_resource::<RadioEwState>() {
+        state.tactical.radio_panel_open = radio.radio_panel_open;
+        state.tactical.ew_panel_open = radio.ew_panel_open;
+        state.tactical.radio_power = radio.handheld_power;
+        state.tactical.radio_freq_khz = radio.handheld_freq_khz;
+        state.tactical.radio_vol_01 = radio.handheld_vol_01;
+        state.tactical.radio_ptt = radio.ptt_active;
+        state.tactical.ew_active = radio.ew_active;
+        state.tactical.ew_jam_mode = radio.ew_jam_mode;
+        state.tactical.ew_center_freq_khz = radio.ew_center_freq_khz;
+        state.tactical.ew_bandwidth_khz = radio.ew_bandwidth_khz;
+        state.tactical.radio_spectrum = radio
+            .qa
+            .spectrum
+            .clone()
+            .or_else(|| world_state.radio_spectrum.clone());
+    }
+    if let Some(gear_ui) = main.get_resource::<GearUiState>() {
+        state.tactical.gear_panel = gear_ui.active_panel;
+        state.tactical.gear_selected_row = gear_ui.selected_row;
+        state.tactical.gear_selected_bp_slot = gear_ui.selected_bp_slot;
+        state.tactical.gear_customize_slot = gear_ui.customize_slot;
+        state.tactical.gear = active_local_gear(world_state, gear_ui, local_pid).cloned();
+        state.tactical.backpack = active_backpack(world_state, gear_ui).cloned();
+        state.tactical.mag_pack = active_mag_pack(world_state, gear_ui).cloned();
+        if let Some(inf) = main.get_resource::<InfantryControlState>()
+            && let Some(ws) = active_weapon_state(world_state, inf)
+        {
+            state.tactical.active_weapon_attachments = ws.equipped_attachments.clone();
+        }
+    }
+
     out.0 = state;
 }
 
@@ -328,12 +434,12 @@ fn build_font_atlas_bytes() -> Vec<u8> {
     bytes
 }
 
-struct HudBatch {
-    verts: Vec<HudVertex>,
+pub(crate) struct HudBatch {
+    pub(crate) verts: Vec<HudVertex>,
 }
 
 impl HudBatch {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             verts: Vec::with_capacity(4096),
         }
@@ -381,18 +487,26 @@ impl HudBatch {
         self.verts.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
     }
 
-    fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
+    pub(crate) fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
         self.push_quad(x, y, x + w, y + h, [0.0, 0.0], [0.0, 0.0], color, 0.0);
     }
 
-    fn rect_outline(&mut self, x: f32, y: f32, w: f32, h: f32, t: f32, color: [f32; 4]) {
+    pub(crate) fn rect_outline(&mut self, x: f32, y: f32, w: f32, h: f32, t: f32, color: [f32; 4]) {
         self.rect(x, y, w, t, color);
         self.rect(x, y + h - t, w, t, color);
         self.rect(x, y + t, t, (h - 2.0 * t).max(0.0), color);
         self.rect(x + w - t, y + t, t, (h - 2.0 * t).max(0.0), color);
     }
 
-    fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: [f32; 4]) {
+    pub(crate) fn line(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        thickness: f32,
+        color: [f32; 4],
+    ) {
         if self.verts.len() + 6 > MAX_HUD_VERTS {
             return;
         }
@@ -419,7 +533,7 @@ impl HudBatch {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn arc(
+    pub(crate) fn arc(
         &mut self,
         cx: f32,
         cy: f32,
@@ -449,7 +563,7 @@ impl HudBatch {
         }
     }
 
-    fn text(&mut self, mut x: f32, y: f32, scale: f32, text: &str, color: [f32; 4]) {
+    pub(crate) fn text(&mut self, mut x: f32, y: f32, scale: f32, text: &str, color: [f32; 4]) {
         let adv = 6.0 * scale;
         let gw = 5.0 * scale;
         let gh = 7.0 * scale;
@@ -469,7 +583,14 @@ impl HudBatch {
         }
     }
 
-    fn text_centered(&mut self, cx: f32, y: f32, scale: f32, text: &str, color: [f32; 4]) {
+    pub(crate) fn text_centered(
+        &mut self,
+        cx: f32,
+        y: f32,
+        scale: f32,
+        text: &str,
+        color: [f32; 4],
+    ) {
         let w = text.len() as f32 * 6.0 * scale;
         self.text(cx - w * 0.5, y, scale, text, color);
     }
@@ -487,8 +608,17 @@ fn build_vehicle_hud_vertices(
     let cy = h * 0.5;
     let mut aperture_u = [cx, cy, compute_optics_circle_radius(w, h), 0.0];
 
+    // Slice 4 fullscreen tactical modes (live UAV feed or Artillery Tactical Map) take precedence.
+    if st.tactical.uav_live.is_some() || st.tactical.uav_impact_static || st.tactical.arty_open {
+        draw_tactical_hud_2d(&mut b, &st.tactical, w, h);
+        return (b.verts, aperture_u);
+    }
+
     if st.seated_vehicle.is_none() {
         draw_infantry_hud_2d(&mut b, st, w, h);
+        if st.tactical.has_any_overlay() {
+            draw_tactical_hud_2d(&mut b, &st.tactical, w, h);
+        }
         return (b.verts, aperture_u);
     }
 
@@ -1077,6 +1207,10 @@ fn build_vehicle_hud_vertices(
         },
     );
 
+    if st.tactical.has_any_overlay() {
+        draw_tactical_hud_2d(&mut b, &st.tactical, w, h);
+    }
+
     (b.verts, aperture_u)
 }
 
@@ -1501,9 +1635,11 @@ fn draw_vehicle_hud_2d(
             .infantry_medical
             .as_ref()
             .is_some_and(medical_state_should_show_hud);
+    let has_tactical = extracted.0.tactical.has_any_overlay();
     if extracted.0.seated_vehicle.is_none()
         && extracted.0.boarding_prompt.is_none()
         && !has_infantry_hud
+        && !has_tactical
     {
         return;
     }

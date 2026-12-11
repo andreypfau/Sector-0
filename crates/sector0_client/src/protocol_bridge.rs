@@ -1,6 +1,8 @@
 use std::collections::HashMap;
+use std::io::Read;
 
 use bevy::prelude::*;
+use flate2::read::ZlibDecoder;
 use glam::{DVec3, Vec3};
 use mcrs_minecraft_network::client::ClientConnection;
 use mcrs_minecraft_network::event::{Received, Trigger, Triggers};
@@ -14,10 +16,15 @@ use mcrs_minecraft_protocol_game::serverbound::ServerboundCustomPayload;
 use mcrs_minecraft_protocol_game::table::game_clientbound;
 use mcrs_minecraft_resource::{ResourceLocation, rl};
 use sector0_protocol::messages::{
-    FLAG_FIRE_ACTIVE, FLAG_HEADLIGHTS, FLAG_KNOCKED_OUT, FLAG_STABILIZER, FLAG_TURRET_DETACHED,
-    GrenadeEventMsg, MedicalDetailedStateMsg, MedicalStateMsg, ModuleStatusEntry,
-    PlayerStaminaSyncMsg, PlayerStanceSyncMsg, PlayerWeaponVisualSyncMsg, TurretDetachMsg,
-    WeaponHitFeedbackMsg, WeaponStateSyncMsg,
+    BackpackContentsSyncMsg, CorpseRagdollMsg, EwJammerEntry, FLAG_FIRE_ACTIVE, FLAG_HEADLIGHTS,
+    FLAG_KNOCKED_OUT, FLAG_STABILIZER, FLAG_TURRET_DETACHED, FiberFilamentSyncMsg,
+    FpvLinkTelemetryMsg, FuelFirePatchEntry, GrenadeEventMsg, IndirectSolutionMsg,
+    MagPackSessionSyncMsg, MapTileChunkMsg, MedicalDetailedStateMsg, MedicalStateMsg,
+    ModuleStatusEntry, PeerUavVisualEntry, PlayerGearSyncMsg, PlayerStaminaSyncMsg,
+    PlayerStanceSyncMsg, PlayerWeaponVisualSyncMsg, RadioScanResultMsg, RadioSpectrumSnapshotMsg,
+    RadioStateSyncMsg, RadioUdpSessionMsg, SpotFeedbackMsg, TacticalMapSnapshotMsg,
+    TurretDetachMsg, UavDropProjectileMsg, UavFlightPhase, UavLauncherStateMsg, UavSpawnMsg,
+    UavStateEntry, UavWaypointEntry, WeaponHitFeedbackMsg, WeaponStateSyncMsg,
 };
 use sector0_protocol::{
     ClientMessage, ServerMessage, VehicleSpawnMsg, VehicleStateMsg, decode_server, encode_client,
@@ -74,6 +81,174 @@ pub const SECTOR0_GAME_CLIENTBOUND: PlayTable =
 #[derive(Message, Clone, Debug)]
 pub struct Sector0ServerEvent {
     pub message: ServerMessage,
+}
+
+fn sanitize_f32(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v } else { fallback }
+}
+
+fn sanitize_vec3(v: [f32; 3]) -> [f32; 3] {
+    [
+        sanitize_f32(v[0], 0.0),
+        sanitize_f32(v[1], 0.0),
+        sanitize_f32(v[2], 0.0),
+    ]
+}
+
+fn sanitize_dvec3(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
+    if v.iter().all(|c| c.is_finite()) {
+        v
+    } else {
+        fallback
+    }
+}
+
+/// Client-side tracked UAV (spawned via `UavSpawn`, updated via `UavStateBatch`).
+#[derive(Clone, Debug)]
+pub struct ClientUavRecord {
+    pub uav_id: u32,
+    pub owner_launcher_id: u32,
+    pub owner_entity_id: u32,
+    pub team_id: u8,
+    pub spec_id: String,
+    pub payload_id: String,
+    pub pos: [f64; 3],
+    pub prev_pos: [f64; 3],
+    pub vel: [f32; 3],
+    pub yaw_rad: f32,
+    pub pitch_rad: f32,
+    pub roll_rad: f32,
+    pub gimbal_yaw_rad: f32,
+    pub gimbal_pitch_rad: f32,
+    pub prop_rpm: f32,
+    pub flight_phase: UavFlightPhase,
+    pub flags: u16,
+    pub remaining_fuel_s: f32,
+    pub active_waypoint_idx: u8,
+    pub terminal_mode: u8,
+    pub orbit_radius_m: f32,
+    pub waypoints: Vec<UavWaypointEntry>,
+    pub target_pos: [f64; 3],
+    pub interp_t: f32,
+}
+
+impl From<&UavSpawnMsg> for ClientUavRecord {
+    fn from(m: &UavSpawnMsg) -> Self {
+        let pos = sanitize_dvec3(m.pos, [0.0, 0.0, 0.0]);
+        Self {
+            uav_id: m.uav_id,
+            owner_launcher_id: m.owner_launcher_id,
+            owner_entity_id: m.owner_entity_id,
+            team_id: m.team_id,
+            spec_id: m.spec_id.clone(),
+            payload_id: m.payload_id.clone(),
+            pos,
+            prev_pos: pos,
+            vel: sanitize_vec3(m.vel),
+            yaw_rad: sanitize_f32(m.yaw_rad, 0.0),
+            pitch_rad: sanitize_f32(m.pitch_rad, 0.0),
+            roll_rad: sanitize_f32(m.roll_rad, 0.0),
+            gimbal_yaw_rad: 0.0,
+            gimbal_pitch_rad: -0.35,
+            prop_rpm: 6000.0,
+            flight_phase: UavFlightPhase::Cruise,
+            flags: m.flags,
+            remaining_fuel_s: 300.0,
+            active_waypoint_idx: 0,
+            terminal_mode: m.terminal_mode,
+            orbit_radius_m: sanitize_f32(m.orbit_radius_m, 120.0),
+            waypoints: m.waypoints.clone(),
+            target_pos: sanitize_dvec3(m.target_pos, pos),
+            interp_t: 1.0,
+        }
+    }
+}
+
+impl ClientUavRecord {
+    pub fn apply_entry(&mut self, e: &UavStateEntry) {
+        self.prev_pos = self.pos;
+        self.pos = sanitize_dvec3(e.pos, self.pos);
+        self.vel = sanitize_vec3(e.vel);
+        self.yaw_rad = sanitize_f32(e.yaw_rad, self.yaw_rad);
+        self.pitch_rad = sanitize_f32(e.pitch_rad, self.pitch_rad);
+        self.roll_rad = sanitize_f32(e.roll_rad, self.roll_rad);
+        self.gimbal_yaw_rad = sanitize_f32(e.gimbal_yaw_rad, self.gimbal_yaw_rad);
+        self.gimbal_pitch_rad = sanitize_f32(e.gimbal_pitch_rad, self.gimbal_pitch_rad);
+        self.prop_rpm = sanitize_f32(e.prop_rpm, self.prop_rpm);
+        self.flight_phase = e.flight_phase;
+        self.flags = e.flags;
+        self.remaining_fuel_s = sanitize_f32(e.remaining_fuel_s, self.remaining_fuel_s);
+        self.active_waypoint_idx = e.active_waypoint_idx;
+        self.interp_t = 0.0;
+    }
+}
+
+/// Client-side tracked active artillery/tank projectile for shell whistle & supersonic crack audio.
+#[derive(Clone, Debug)]
+pub struct ClientProjectileRecord {
+    pub projectile_id: u32,
+    pub owner_vehicle_id: u32,
+    pub caliber_mm: f32,
+    pub pos: [f64; 3],
+    pub prev_pos: [f64; 3],
+    pub vel: [f32; 3],
+    pub flight_phase: u8,
+    pub crack_played: bool,
+    pub whistle_played: bool,
+    pub age_s: f32,
+}
+
+/// Decoded 64×64 satellite map tile from `MapTileChunkMsg` (`9 B` per cell).
+#[derive(Clone, Debug)]
+pub struct DecodedSatTile {
+    pub tile_x: i32,
+    pub tile_z: i32,
+    pub revision: u32,
+    pub step_blocks: u8,
+    pub side_cells: u8,
+    /// Row-major `side_cells * side_cells` RGBA pixels (top surface RGB + height-shaded alpha=255).
+    pub rgb: Vec<[u8; 3]>,
+    pub top_y: Vec<i16>,
+    pub surface_flags: Vec<u8>,
+}
+
+/// Decompresses a server `MapTileChunkMsg` zlib payload (`side_cells^2 * 9` bytes).
+#[must_use]
+pub fn decode_map_tile_chunk(msg: &MapTileChunkMsg) -> Option<DecodedSatTile> {
+    let side = msg.side_cells.max(1) as usize;
+    let cells = side.checked_mul(side)?;
+    let expected_bytes = cells.checked_mul(9)?;
+    if expected_bytes > 262_144 {
+        return None;
+    }
+    let decoder = ZlibDecoder::new(msg.zlib_payload.as_slice());
+    let mut raw = Vec::with_capacity(expected_bytes);
+    decoder
+        .take((expected_bytes + 1) as u64)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() != expected_bytes {
+        return None;
+    }
+    let mut rgb = Vec::with_capacity(cells);
+    let mut top_y = Vec::with_capacity(cells);
+    let mut surface_flags = Vec::with_capacity(cells);
+    for chunk in raw.as_chunks::<9>().0 {
+        let y = i16::from_be_bytes([chunk[0], chunk[1]]);
+        top_y.push(y);
+        rgb.push([chunk[2], chunk[3], chunk[4]]);
+        surface_flags.push(chunk[8]);
+    }
+    Some(DecodedSatTile {
+        tile_x: msg.tile_x,
+        tile_z: msg.tile_z,
+        revision: msg.revision,
+        step_blocks: msg.step_blocks.max(1),
+        side_cells: msg.side_cells.max(1),
+        rgb,
+        top_y,
+        surface_flags,
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -550,6 +725,48 @@ pub struct Sector0ClientWorldState {
     pub player_medical_detailed: HashMap<u32, MedicalDetailedStateMsg>,
     /// Live thrown grenades tracked by `grenade_entity_id`.
     pub active_grenades: HashMap<u32, GrenadeEventMsg>,
+    /// Live UAVs (`uav_id -> record`).
+    pub uavs: HashMap<u32, ClientUavRecord>,
+    /// Live UAV launchers (`launcher_id -> state`).
+    pub uav_launchers: HashMap<u32, UavLauncherStateMsg>,
+    /// Active operator FPV/gimbal telemetry (`uav_id == 0` means detached).
+    pub fpv_telemetry: Option<FpvLinkTelemetryMsg>,
+    /// Active dropped UAV ordnance (`drop_id -> msg`).
+    pub uav_drops: HashMap<u32, UavDropProjectileMsg>,
+    /// Active burning fuel patches from downed UAVs/vehicles.
+    pub fuel_fire_patches: Vec<FuelFirePatchEntry>,
+    /// Fiber-optic spool filaments (`uav_id -> nodes`).
+    pub fiber_filaments: HashMap<u32, FiberFilamentSyncMsg>,
+    /// Peer UAV operator visuals (`entity_id -> visual`).
+    pub peer_uav_visuals: HashMap<u32, PeerUavVisualEntry>,
+    /// Latest indirect artillery fire solution.
+    pub indirect_solution: Option<IndirectSolutionMsg>,
+    /// Latest server-authorized tactical map snapshot (strict anti-radar).
+    pub tactical_map: Option<TacticalMapSnapshotMsg>,
+    /// Decoded satellite surface tiles (`(tile_x, tile_z) -> tile`).
+    pub map_tiles: HashMap<(i32, i32), DecodedSatTile>,
+    /// Live artillery/cannon projectiles (`projectile_id -> record`).
+    pub projectiles: HashMap<u32, ClientProjectileRecord>,
+    /// Latest spotter feedback (`X`).
+    pub latest_spot_feedback: Option<SpotFeedbackMsg>,
+    /// Radio devices & peer TX state.
+    pub radio_state: Option<RadioStateSyncMsg>,
+    /// Radio/EW RF spectrum snapshot.
+    pub radio_spectrum: Option<RadioSpectrumSnapshotMsg>,
+    /// Latest radio scanner result.
+    pub radio_scan: Option<RadioScanResultMsg>,
+    /// UDP voice session grant from server.
+    pub radio_udp_session: Option<RadioUdpSessionMsg>,
+    /// Active EW jammers (`jammer_id -> entry`).
+    pub ew_jammers: HashMap<u32, EwJammerEntry>,
+    /// Tactical gear per player (`entity_id -> gear`).
+    pub player_gear: HashMap<u32, PlayerGearSyncMsg>,
+    /// Local backpack contents (`BackpackContentsSync`).
+    pub backpack: Option<BackpackContentsSyncMsg>,
+    /// Active magazine packing session (`MagPackSessionSync`).
+    pub mag_pack: Option<MagPackSessionSyncMsg>,
+    /// Recent ragdoll corpses (`entity_id -> msg`).
+    pub corpses: HashMap<u32, CorpseRagdollMsg>,
     pub received_packets_total: u64,
     pub decode_errors_total: u64,
     pub vehicle_states_received: u64,
@@ -656,6 +873,37 @@ impl Sector0ClientWorldState {
                         rec.rcws_recoil_elapsed_s = 0.0;
                     }
                 }
+                let origin = sanitize_dvec3(proj.origin, [0.0; 3]);
+                self.projectiles.insert(
+                    proj.projectile_id,
+                    ClientProjectileRecord {
+                        projectile_id: proj.projectile_id,
+                        owner_vehicle_id: proj.owner_vehicle_id,
+                        caliber_mm: sanitize_f32(proj.caliber_mm, 120.0),
+                        pos: origin,
+                        prev_pos: origin,
+                        vel: sanitize_vec3(proj.velocity),
+                        flight_phase: 0,
+                        crack_played: false,
+                        whistle_played: false,
+                        age_s: 0.0,
+                    },
+                );
+            }
+            ServerMessage::ProjectileUpdateBatch(batch) => {
+                self.last_message_kind = format!("ProjectileUpdateBatch({})", batch.updates.len());
+                for u in &batch.updates {
+                    if let Some(p) = self.projectiles.get_mut(&u.projectile_id) {
+                        p.prev_pos = p.pos;
+                        p.pos = sanitize_dvec3(u.pos, p.pos);
+                        p.vel = sanitize_vec3(u.vel);
+                        p.flight_phase = u.flight_phase;
+                    }
+                }
+            }
+            ServerMessage::ProjectileImpact(imp) => {
+                self.last_message_kind = format!("ProjectileImpact({})", imp.projectile_id);
+                self.projectiles.remove(&imp.projectile_id);
             }
             ServerMessage::WeaponStateSync(ws) => {
                 self.last_message_kind = format!("WeaponStateSync({})", ws.weapon_id);
@@ -705,6 +953,139 @@ impl Sector0ClientWorldState {
                 } else {
                     self.active_grenades.insert(g.grenade_entity_id, g.clone());
                 }
+            }
+            ServerMessage::UavLauncherState(ls) => {
+                self.last_message_kind = format!("UavLauncherState({})", ls.launcher_id);
+                if ls.state == 4 {
+                    self.uav_launchers.remove(&ls.launcher_id);
+                } else {
+                    self.uav_launchers.insert(ls.launcher_id, ls.clone());
+                }
+            }
+            ServerMessage::UavSpawn(spawn) => {
+                self.last_message_kind = format!("UavSpawn({}, {})", spawn.uav_id, spawn.spec_id);
+                self.uavs.insert(spawn.uav_id, ClientUavRecord::from(spawn));
+            }
+            ServerMessage::UavStateBatch(batch) => {
+                self.last_message_kind = format!("UavStateBatch({})", batch.entries.len());
+                for entry in &batch.entries {
+                    if let Some(uav) = self.uavs.get_mut(&entry.uav_id) {
+                        uav.apply_entry(entry);
+                    }
+                }
+            }
+            ServerMessage::UavDespawn(d) => {
+                self.last_message_kind = format!("UavDespawn({}, reason={})", d.uav_id, d.reason);
+                self.uavs.remove(&d.uav_id);
+                self.fiber_filaments.remove(&d.uav_id);
+            }
+            ServerMessage::UavDropProjectile(drop) => {
+                self.last_message_kind = format!("UavDropProjectile({})", drop.drop_id);
+                if drop.event_kind == 0 {
+                    self.uav_drops.insert(drop.drop_id, drop.clone());
+                } else {
+                    self.uav_drops.remove(&drop.drop_id);
+                }
+            }
+            ServerMessage::FpvLinkTelemetry(tel) => {
+                self.last_message_kind = format!("FpvLinkTelemetry({})", tel.uav_id);
+                if tel.uav_id == 0 {
+                    self.fpv_telemetry = None;
+                } else {
+                    self.fpv_telemetry = Some(tel.clone());
+                }
+            }
+            ServerMessage::FuelFirePatchSync(sync) => {
+                self.last_message_kind = format!("FuelFirePatchSync({})", sync.patches.len());
+                self.fuel_fire_patches = sync.patches.clone();
+            }
+            ServerMessage::FiberFilamentSync(f) => {
+                self.last_message_kind = format!("FiberFilamentSync({})", f.uav_id);
+                self.fiber_filaments.insert(f.uav_id, f.clone());
+            }
+            ServerMessage::PeerUavVisualSync(sync) => {
+                self.last_message_kind = format!("PeerUavVisualSync({})", sync.peers.len());
+                self.peer_uav_visuals.clear();
+                for p in &sync.peers {
+                    self.peer_uav_visuals.insert(p.entity_id, p.clone());
+                }
+            }
+            ServerMessage::IndirectSolution(sol) => {
+                self.last_message_kind = format!(
+                    "IndirectSolution(vid={}, feasible={})",
+                    sol.vehicle_id, sol.feasible
+                );
+                self.indirect_solution = Some(sol.clone());
+            }
+            ServerMessage::TacticalMapSnapshot(snap) => {
+                self.last_message_kind = format!("TacticalMapSnapshot(blips={})", snap.blips.len());
+                self.tactical_map = Some(snap.clone());
+            }
+            ServerMessage::MapTileChunk(chunk) => {
+                self.last_message_kind =
+                    format!("MapTileChunk({}, {})", chunk.tile_x, chunk.tile_z);
+                if let Some(tile) = decode_map_tile_chunk(chunk) {
+                    if self.map_tiles.len() >= 128
+                        && let Some(evict) = self.map_tiles.keys().next().copied()
+                    {
+                        self.map_tiles.remove(&evict);
+                    }
+                    self.map_tiles.insert((tile.tile_x, tile.tile_z), tile);
+                }
+            }
+            ServerMessage::SpotFeedback(fb) => {
+                self.last_message_kind = format!("SpotFeedback(hit={})", fb.hit);
+                self.latest_spot_feedback = Some(*fb);
+            }
+            ServerMessage::RadioUdpSession(sess) => {
+                self.last_message_kind = format!("RadioUdpSession(port={})", sess.udp_port);
+                self.radio_udp_session = Some(*sess);
+            }
+            ServerMessage::RadioStateSync(rs) => {
+                self.last_message_kind = format!("RadioStateSync({}kHz)", rs.handheld_freq_khz);
+                self.radio_state = Some(rs.clone());
+            }
+            ServerMessage::RadioSpectrumSnapshot(spec) => {
+                self.last_message_kind =
+                    format!("RadioSpectrumSnapshot(peaks={})", spec.peaks.len());
+                self.radio_spectrum = Some(spec.clone());
+            }
+            ServerMessage::RadioScanResult(scan) => {
+                self.last_message_kind = format!("RadioScanResult({}kHz)", scan.current_freq_khz);
+                self.radio_scan = Some(*scan);
+            }
+            ServerMessage::EwJammerRadioSync(sync) => {
+                self.last_message_kind = format!("EwJammerRadioSync({})", sync.jammers.len());
+                self.ew_jammers.clear();
+                for j in &sync.jammers {
+                    self.ew_jammers.insert(j.jammer_id, j.clone());
+                }
+            }
+            ServerMessage::PlayerGearSync(g) => {
+                self.last_message_kind = format!("PlayerGearSync({})", g.entity_id);
+                self.player_gear.insert(g.entity_id, g.clone());
+            }
+            ServerMessage::BackpackContentsSync(bp) => {
+                self.last_message_kind =
+                    format!("BackpackContentsSync({}, open={})", bp.backpack_id, bp.open);
+                self.backpack = Some(bp.clone());
+            }
+            ServerMessage::MagPackSessionSync(mp) => {
+                self.last_message_kind = format!("MagPackSessionSync(active={})", mp.active);
+                if mp.active {
+                    self.mag_pack = Some(mp.clone());
+                } else {
+                    self.mag_pack = None;
+                }
+            }
+            ServerMessage::CorpseRagdoll(c) => {
+                self.last_message_kind = format!("CorpseRagdoll({})", c.entity_id);
+                if self.corpses.len() >= 64
+                    && let Some(evict) = self.corpses.keys().next().copied()
+                {
+                    self.corpses.remove(&evict);
+                }
+                self.corpses.insert(c.entity_id, c.clone());
             }
             other => {
                 self.last_message_kind = format!("{:?}", std::mem::discriminant(other));
@@ -910,5 +1291,69 @@ mod tests {
         let rec = world_state.vehicles.get(&7).expect("vehicle updated");
         assert!(rec.headlights_on);
         assert_eq!(rec.pos, [1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn decodes_zlib_map_tile_chunk_and_tracks_uav_lifecycle() {
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+
+        let side = 4u8;
+        let mut raw = Vec::with_capacity((side as usize) * (side as usize) * 9);
+        for i in 0..(side as usize * side as usize) {
+            raw.extend_from_slice(&(-60i16).to_be_bytes());
+            raw.extend_from_slice(&[30, 90, 40]); // top_rgb
+            raw.extend_from_slice(&[20, 60, 25]); // side_rgb
+            raw.push((i % 4) as u8);
+        }
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&raw).expect("zlib write");
+        let compressed = enc.finish().expect("zlib finish");
+
+        let chunk = MapTileChunkMsg {
+            tile_x: -2,
+            tile_z: 3,
+            revision: 5,
+            step_blocks: 1,
+            side_cells: side,
+            zlib_payload: compressed,
+        };
+        let tile = decode_map_tile_chunk(&chunk).expect("decoded tile");
+        assert_eq!(tile.rgb.len(), 16);
+        assert_eq!(tile.top_y[0], -60);
+        assert_eq!(tile.rgb[0], [30, 90, 40]);
+
+        let mut ws = Sector0ClientWorldState::default();
+        ws.apply_server_message(&ServerMessage::UavSpawn(UavSpawnMsg {
+            uav_id: 42,
+            owner_launcher_id: 0,
+            owner_entity_id: 1,
+            team_id: 0,
+            spec_id: "mavic_3t".to_owned(),
+            payload_id: "vog_17_drop".to_owned(),
+            flags: 0,
+            pos: [10.0, 50.0, -20.0],
+            vel: [1.0, 0.0, -2.0],
+            yaw_rad: 0.5,
+            pitch_rad: 0.0,
+            roll_rad: 0.0,
+            terminal_mode: 0,
+            orbit_radius_m: 80.0,
+            waypoints: vec![],
+            target_pos: [10.0, 0.0, -20.0],
+        }));
+        assert!(ws.uavs.contains_key(&42));
+        ws.apply_server_message(&ServerMessage::UavDespawn(
+            sector0_protocol::messages::UavDespawnMsg {
+                uav_id: 42,
+                reason: 0,
+                pos: [10.0, 0.0, -20.0],
+                normal: [0.0, 1.0, 0.0],
+                hit_vehicle_id: None,
+                warhead_detonated: true,
+            },
+        ));
+        assert!(!ws.uavs.contains_key(&42));
     }
 }

@@ -39,6 +39,13 @@ use crate::render::config::{OpticsMode, Sector0RenderConfig, Sector0ShaderPreset
 use crate::render::decal_pass::Sector0DecalStore;
 use crate::render::light_cluster::{DynamicLightInput, MAX_DYNAMIC_LIGHTS, Sector0DynamicLights};
 use crate::render::vfx_pass::Sector0VfxPool;
+use crate::tactical::artillery::{ArtilleryMapState, sample_qa_artillery_preview};
+use crate::tactical::gear_ui::{GearPanelKind, GearUiState, sample_qa_gear_preview};
+use crate::tactical::physics::{CasingKind, PendingBlastWave, SecondaryPhysicsState};
+use crate::tactical::radio_ew::{
+    RadioEwState, clamp_radio_freq_khz, ew_bandwidth_for_mode, sample_qa_radio_spectrum,
+};
+use crate::tactical::uav::{UavControlState, sample_qa_uav_preview};
 use crate::vehicle::catalog::VehicleSpecCatalog;
 use crate::vehicle::control::{
     VehicleControlState, compute_aim_world, pick_entry_seat, pick_next_seat, send_seat_action,
@@ -167,7 +174,48 @@ enum QaCommand {
         #[serde(default)]
         wheel_notches: i32,
     },
+    SetUavPreview {
+        #[serde(default)]
+        spec_id: Option<String>,
+        #[serde(default)]
+        flir: Option<bool>,
+        #[serde(default)]
+        jammer: Option<f32>,
+        #[serde(default)]
+        zoom_idx: Option<u8>,
+        #[serde(default)]
+        tablet: Option<bool>,
+    },
+    SetArtilleryPreview {
+        open: bool,
+        #[serde(default)]
+        altitude_m: Option<f32>,
+    },
+    SetRadioEwPreview {
+        #[serde(default)]
+        panel: Option<String>,
+        #[serde(default)]
+        freq_khz: Option<u32>,
+        #[serde(default)]
+        ew_active: Option<bool>,
+        #[serde(default)]
+        ew_mode: Option<u8>,
+        #[serde(default)]
+        ptt: Option<bool>,
+    },
+    SetGearPreview {
+        panel: String,
+    },
+    TriggerBlastWave {
+        pos: [f64; 3],
+        #[serde(default = "default_blast_tnt")]
+        tnt_kg: f32,
+    },
     Quit,
+}
+
+fn default_blast_tnt() -> f32 {
+    12.0
 }
 
 fn default_seat_step() -> i32 {
@@ -240,6 +288,14 @@ struct QaStateResponse {
     tactical_mode: String,
     medical_injured: bool,
     flashlight_active: bool,
+    uav_count: usize,
+    active_uav_feed_id: Option<u32>,
+    artillery_map_open: bool,
+    radio_freq_khz: u32,
+    ew_active: bool,
+    gear_panel: String,
+    active_casings: usize,
+    delayed_sounds_pending: usize,
 }
 
 struct PendingQaRequest {
@@ -335,6 +391,11 @@ struct QaInfantryParams<'w, 's> {
     weapon_catalog: Res<'w, ClientWeaponCatalog>,
     cam_mode: Option<ResMut<'w, CameraMode>>,
     selected_q: Query<'w, 's, &'static mut Selected, With<Player>>,
+    uav: ResMut<'w, UavControlState>,
+    arty: ResMut<'w, ArtilleryMapState>,
+    radio: ResMut<'w, RadioEwState>,
+    gear_ui: ResMut<'w, GearUiState>,
+    phys: ResMut<'w, SecondaryPhysicsState>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -459,6 +520,20 @@ fn process_qa_requests(
                         .as_ref()
                         .is_some_and(medical_state_should_show_hud),
                     flashlight_active: lights.infantry_flashlight.is_some(),
+                    uav_count: world_state.uavs.len(),
+                    active_uav_feed_id: infantry
+                        .uav
+                        .qa
+                        .active_uav
+                        .as_ref()
+                        .map(|u| u.uav_id)
+                        .or(infantry.uav.live_feed_uav_id),
+                    artillery_map_open: infantry.arty.open,
+                    radio_freq_khz: infantry.radio.handheld_freq_khz,
+                    ew_active: infantry.radio.ew_active,
+                    gear_panel: format!("{:?}", infantry.gear_ui.active_panel),
+                    active_casings: infantry.phys.casings.len(),
+                    delayed_sounds_pending: infantry.phys.delayed_sounds.len(),
                 };
                 serde_json::to_string(&resp)
                     .unwrap_or_else(|_| r#"{"ok":false,"error":"serialize"}"#.to_owned())
@@ -936,6 +1011,137 @@ fn process_qa_requests(
                     "hotbar_slot": infantry.selected_q.iter().next().map(|s| s.0).unwrap_or(0),
                 })
                 .to_string()
+            }
+            QaCommand::SetUavPreview {
+                spec_id,
+                flir,
+                jammer,
+                zoom_idx,
+                tablet,
+            } => {
+                if let Some(tb) = tablet {
+                    infantry.uav.tablet_open = tb;
+                }
+                if let Some(sid) = spec_id {
+                    if sid.is_empty() {
+                        infantry.uav.qa.active_uav = None;
+                        infantry.uav.qa.telemetry = None;
+                        infantry.uav.detach_feed();
+                    } else {
+                        let fl = flir.unwrap_or(false);
+                        let jm = jammer.unwrap_or(0.0);
+                        let (rec, tel) = sample_qa_uav_preview(&sid, fl, jm);
+                        infantry.uav.live_feed_uav_id = Some(rec.uav_id);
+                        infantry.uav.flir_active = fl;
+                        infantry.uav.zoom_index = zoom_idx.unwrap_or(0);
+                        infantry.uav.qa.active_uav = Some(rec);
+                        infantry.uav.qa.telemetry = Some(tel);
+                    }
+                }
+                r#"{"ok":true}"#.to_owned()
+            }
+            QaCommand::SetArtilleryPreview { open, altitude_m } => {
+                infantry.arty.open = open;
+                if open {
+                    infantry.arty.center_x = 0.0;
+                    infantry.arty.center_z = -40.0;
+                    infantry.arty.target_world = [0.0, -60.0, -40.0];
+                    if let Some(alt) = altitude_m
+                        && alt.is_finite()
+                    {
+                        infantry.arty.altitude_m = alt.clamp(80.0, 560.0);
+                    }
+                    infantry.arty.qa = sample_qa_artillery_preview();
+                } else {
+                    infantry.arty.qa = Default::default();
+                }
+                r#"{"ok":true}"#.to_owned()
+            }
+            QaCommand::SetRadioEwPreview {
+                panel,
+                freq_khz,
+                ew_active,
+                ew_mode,
+                ptt,
+            } => {
+                if let Some(f) = freq_khz {
+                    let clamped = clamp_radio_freq_khz(f);
+                    infantry.radio.handheld_freq_khz = clamped;
+                    infantry.radio.ew_center_freq_khz = clamped;
+                }
+                if let Some(em) = ew_mode {
+                    infantry.radio.ew_jam_mode = em.min(2);
+                    infantry.radio.ew_bandwidth_khz = ew_bandwidth_for_mode(em);
+                }
+                if let Some(ea) = ew_active {
+                    infantry.radio.ew_active = ea;
+                }
+                if let Some(p) = ptt {
+                    infantry.radio.ptt_active = p;
+                }
+                if let Some(pan) = panel {
+                    match pan.to_ascii_lowercase().as_str() {
+                        "radio" => {
+                            infantry.radio.radio_panel_open = true;
+                            infantry.radio.ew_panel_open = false;
+                            infantry.radio.qa.spectrum = Some(sample_qa_radio_spectrum(
+                                infantry.radio.handheld_freq_khz,
+                                infantry.radio.ew_active,
+                            ));
+                        }
+                        "ew" => {
+                            infantry.radio.radio_panel_open = false;
+                            infantry.radio.ew_panel_open = true;
+                            infantry.radio.qa.spectrum = Some(sample_qa_radio_spectrum(
+                                infantry.radio.ew_center_freq_khz,
+                                infantry.radio.ew_active,
+                            ));
+                        }
+                        _ => {
+                            infantry.radio.radio_panel_open = false;
+                            infantry.radio.ew_panel_open = false;
+                            infantry.radio.qa.spectrum = None;
+                        }
+                    }
+                }
+                r#"{"ok":true}"#.to_owned()
+            }
+            QaCommand::SetGearPreview { panel } => {
+                let kind = match panel.to_ascii_lowercase().as_str() {
+                    "plate" | "plate_carrier" | "gear" => GearPanelKind::PlateCarrier,
+                    "backpack" | "pack" => GearPanelKind::Backpack,
+                    "customize" => GearPanelKind::WeaponCustomize,
+                    "mag_pack" | "mag" => GearPanelKind::MagPacking,
+                    _ => GearPanelKind::None,
+                };
+                infantry.gear_ui.active_panel = kind;
+                if kind == GearPanelKind::None {
+                    infantry.gear_ui.qa = Default::default();
+                } else {
+                    infantry.gear_ui.qa = sample_qa_gear_preview();
+                }
+                r#"{"ok":true}"#.to_owned()
+            }
+            QaCommand::TriggerBlastWave { pos, tnt_kg } => {
+                if pos.iter().all(|v| v.is_finite()) && tnt_kg.is_finite() {
+                    infantry.phys.pending_blasts.push(PendingBlastWave {
+                        origin: pos,
+                        tnt_eq_kg: tnt_kg.clamp(0.1, 500.0),
+                        max_radius_m: 120.0,
+                        remaining_s: 0.05,
+                    });
+                    infantry.phys.spawn_casing(
+                        glam::DVec3::from_array(pos),
+                        glam::Vec3::new(1.2, 2.0, 0.5),
+                        CasingKind::Artillery152,
+                    );
+                    infantry
+                        .phys
+                        .enqueue_acoustic_sound("artillery/impact_heavy.ogg", 45.0);
+                    r#"{"ok":true}"#.to_owned()
+                } else {
+                    qa_err("non-finite blast wave")
+                }
             }
             QaCommand::Quit => {
                 exit.write(AppExit::Success);
