@@ -1,0 +1,651 @@
+use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
+use bevy::prelude::*;
+use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue};
+use bevy::render::{ExtractSchedule, MainWorld, Render, RenderApp, RenderSystems};
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Quat, Vec3};
+use mcrs_minecraft_render::{FrameView, WorldPass};
+
+use crate::protocol_bridge::Sector0ClientWorldState;
+use crate::render::config::Sector0RenderConfig;
+use crate::render::depth_copy::Sector0DepthCopy;
+
+pub const MAX_DYNAMIC_LIGHTS: usize = 256;
+pub const TILE_SIZE: u32 = 16;
+pub const MAX_LIGHTS_PER_TILE: u32 = 32;
+
+#[derive(Clone, Debug)]
+pub struct DynamicLightInput {
+    pub pos_world: [f64; 3],
+    pub radius: f32,
+    pub dir: [f32; 3],
+    /// `<= -1.5` indicates an omnidirectional point light.
+    pub cos_outer: f32,
+    pub cos_inner: f32,
+    pub color_hdr: [f32; 3],
+    pub intensity: f32,
+    pub volumetric_strength: f32,
+    pub cast_shadow: bool,
+    pub exclude_caster_id: u32,
+    /// `None` = persistent (until cleared); `Some(s)` = decays over `s` seconds.
+    pub ttl_sec: Option<f32>,
+    pub initial_ttl: f32,
+}
+
+impl DynamicLightInput {
+    #[must_use]
+    pub fn point(pos_world: [f64; 3], radius: f32, color_hdr: [f32; 3], intensity: f32) -> Self {
+        Self {
+            pos_world,
+            radius,
+            dir: [0.0, -1.0, 0.0],
+            cos_outer: -2.0,
+            cos_inner: -2.0,
+            color_hdr,
+            intensity,
+            volumetric_strength: 0.25,
+            cast_shadow: false,
+            exclude_caster_id: 0,
+            ttl_sec: None,
+            initial_ttl: 0.0,
+        }
+    }
+
+    #[must_use]
+    pub fn is_finite(&self) -> bool {
+        self.pos_world.iter().all(|v| v.is_finite())
+            && self.radius.is_finite()
+            && self.radius > 0.05
+            && self.dir.iter().all(|v| v.is_finite())
+            && self.cos_outer.is_finite()
+            && self.cos_inner.is_finite()
+            && self.color_hdr.iter().all(|v| v.is_finite() && *v >= 0.0)
+            && self.intensity.is_finite()
+            && self.intensity > 0.001
+            && self.volumetric_strength.is_finite()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ShadowSpotlightInput {
+    pub pos_rel: Vec3,
+    pub dir: Vec3,
+    pub cos_outer: f32,
+    pub range: f32,
+    pub intensity: f32,
+    pub exclude_caster_id: u32,
+    pub light_index: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct DynamicLightGpu {
+    pub pos_radius: [f32; 4],
+    pub dir_cos_outer: [f32; 4],
+    pub color_intensity: [f32; 4],
+    /// x = cos_inner, y = shadow_tile_idx (-1.0 if none), z = volumetric_strength, w = flags
+    pub extra: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LightCullUniforms {
+    view_from_relative: [[f32; 4]; 4],
+    relative_from_clip: [[f32; 4]; 4],
+    dims: [u32; 4],
+    counts: [u32; 4],
+}
+
+#[derive(Resource, Default, Debug)]
+pub struct Sector0DynamicLights {
+    pub test_lights: Vec<DynamicLightInput>,
+    pub transient_lights: Vec<DynamicLightInput>,
+    pub force_vehicle_headlights: bool,
+}
+
+impl Sector0DynamicLights {
+    pub fn push_transient(&mut self, mut light: DynamicLightInput, ttl_sec: f32) {
+        if ttl_sec.is_finite() && ttl_sec > 0.0 && light.is_finite() {
+            light.ttl_sec = Some(ttl_sec);
+            light.initial_ttl = ttl_sec;
+            self.transient_lights.push(light);
+        }
+    }
+}
+
+#[derive(Resource, Default)]
+pub struct ExtractedDynamicLights {
+    pub raw_lights: Vec<DynamicLightInput>,
+    pub config: Sector0RenderConfig,
+}
+
+#[derive(Resource)]
+pub struct GpuLightCluster {
+    pub lights_buffer: wgpu::Buffer,
+    pub tile_counts_buffer: wgpu::Buffer,
+    pub tile_indices_buffer: wgpu::Buffer,
+    pub cull_uniforms: wgpu::Buffer,
+    pub cull_pipeline: wgpu::ComputePipeline,
+    pub cull_bgl: wgpu::BindGroupLayout,
+    pub active_light_count: u32,
+    pub tile_grid: UVec2,
+    pub tile_cap: usize,
+    pub selected_spotlights: Vec<ShadowSpotlightInput>,
+}
+
+#[must_use]
+pub fn tile_grid_dims(viewport: UVec2) -> UVec2 {
+    let w = viewport.x.max(1);
+    let h = viewport.y.max(1);
+    UVec2::new(w.div_ceil(TILE_SIZE), h.div_ceil(TILE_SIZE))
+}
+
+/// Builds twin front headlight spotlights for a vehicle from its live hull pose.
+#[must_use]
+pub fn vehicle_headlights_for_record(
+    vehicle_id: u32,
+    pos: [f64; 3],
+    yaw_rad: f32,
+    pitch_rad: f32,
+    roll_rad: f32,
+) -> [DynamicLightInput; 2] {
+    let rot = Quat::from_rotation_y(-yaw_rad)
+        * Quat::from_rotation_x(pitch_rad)
+        * Quat::from_rotation_z(roll_rad);
+    let forward = (rot * Vec3::NEG_Z).normalize_or_zero();
+    let dir = (forward + Vec3::new(0.0, -0.09, 0.0)).normalize_or_zero();
+    let offsets = [Vec3::new(-1.35, 1.15, -3.5), Vec3::new(1.35, 1.15, -3.5)];
+    offsets.map(|off| {
+        let w = rot * off;
+        DynamicLightInput {
+            pos_world: [
+                pos[0] + f64::from(w.x),
+                pos[1] + f64::from(w.y),
+                pos[2] + f64::from(w.z),
+            ],
+            radius: 42.0,
+            dir: [dir.x, dir.y, dir.z],
+            cos_outer: 34.0_f32.to_radians().cos(),
+            cos_inner: 16.0_f32.to_radians().cos(),
+            color_hdr: [1.0, 0.94, 0.80],
+            intensity: 6.5,
+            volumetric_strength: 0.75,
+            cast_shadow: true,
+            exclude_caster_id: vehicle_id,
+            ttl_sec: None,
+            initial_ttl: 0.0,
+        }
+    })
+}
+
+/// Packs, filters, prioritizes, and caps dynamic lights to `max_lights` (`<= 256`), returning both
+/// GPU structs and prioritized shadow-casting spotlight descriptors (`<= max_spot_shadows`).
+#[must_use]
+pub fn pack_dynamic_lights(
+    inputs: &[DynamicLightInput],
+    camera_section: [i32; 3],
+    camera_offset: Vec3,
+    max_lights: usize,
+    max_spot_shadows: usize,
+) -> (Vec<DynamicLightGpu>, Vec<ShadowSpotlightInput>) {
+    let cap = max_lights.min(MAX_DYNAMIC_LIGHTS);
+    if cap == 0 {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut scored: Vec<(f32, &DynamicLightInput, Vec3)> = inputs
+        .iter()
+        .filter(|l| l.is_finite())
+        .map(|l| {
+            let rel = Vec3::new(
+                (l.pos_world[0] - f64::from(camera_section[0]) * 16.0) as f32,
+                (l.pos_world[1] - f64::from(camera_section[1]) * 16.0) as f32,
+                (l.pos_world[2] - f64::from(camera_section[2]) * 16.0) as f32,
+            );
+            let dist_sq = rel.distance_squared(camera_offset).max(1.0);
+            let score = (l.intensity * l.radius) / dist_sq + if l.cast_shadow { 10.0 } else { 0.0 };
+            (score, l, rel)
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    scored.truncate(cap);
+
+    let mut gpu_lights = Vec::with_capacity(scored.len());
+    let mut spot_candidates: Vec<(f32, ShadowSpotlightInput)> = Vec::new();
+
+    for (idx, (score, l, rel)) in scored.into_iter().enumerate() {
+        let dir = Vec3::from_array(l.dir).normalize_or_zero();
+        let is_spot = l.cos_outer > -1.5 && dir.length_squared() > 0.5;
+        let cos_outer = if is_spot {
+            l.cos_outer.clamp(-0.99, 0.999)
+        } else {
+            -2.0
+        };
+        let cos_inner = if is_spot {
+            l.cos_inner.clamp(cos_outer, 0.9995)
+        } else {
+            -2.0
+        };
+
+        gpu_lights.push(DynamicLightGpu {
+            pos_radius: [rel.x, rel.y, rel.z, l.radius.clamp(0.1, 250.0)],
+            dir_cos_outer: [dir.x, dir.y, dir.z, cos_outer],
+            color_intensity: [
+                l.color_hdr[0].clamp(0.0, 64.0),
+                l.color_hdr[1].clamp(0.0, 64.0),
+                l.color_hdr[2].clamp(0.0, 64.0),
+                l.intensity.clamp(0.0, 128.0),
+            ],
+            extra: [cos_inner, -1.0, l.volumetric_strength.clamp(0.0, 2.0), 0.0],
+        });
+
+        if is_spot && l.cast_shadow {
+            spot_candidates.push((
+                score,
+                ShadowSpotlightInput {
+                    pos_rel: rel,
+                    dir,
+                    cos_outer,
+                    range: l.radius.clamp(1.0, 128.0),
+                    intensity: l.intensity,
+                    exclude_caster_id: l.exclude_caster_id,
+                    light_index: idx,
+                },
+            ));
+        }
+    }
+
+    spot_candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut selected_spots = Vec::with_capacity(max_spot_shadows.min(4));
+    for (tile_idx, (_, spot)) in spot_candidates
+        .into_iter()
+        .take(max_spot_shadows.min(4))
+        .enumerate()
+    {
+        if let Some(g) = gpu_lights.get_mut(spot.light_index) {
+            g.extra[1] = tile_idx as f32;
+        }
+        selected_spots.push(spot);
+    }
+
+    (gpu_lights, selected_spots)
+}
+
+pub struct Sector0LightClusterPlugin;
+
+impl Plugin for Sector0LightClusterPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<Sector0DynamicLights>()
+            .add_systems(Update, decay_transient_lights);
+
+        let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
+            return;
+        };
+        render_app
+            .init_resource::<ExtractedDynamicLights>()
+            .add_systems(ExtractSchedule, extract_dynamic_lights)
+            .add_systems(Render, prepare_light_cluster.in_set(RenderSystems::Prepare))
+            .add_systems(
+                Core3d,
+                run_light_cull
+                    .in_set(Core3dSystems::MainPass)
+                    .after(WorldPass::Forward)
+                    .before(mcrs_minecraft_gui_render::draw_gui),
+            );
+    }
+}
+
+fn decay_transient_lights(time: Res<Time>, mut lights: ResMut<Sector0DynamicLights>) {
+    let dt = time.delta_secs();
+    if !dt.is_finite() || dt <= 0.0 {
+        return;
+    }
+    lights.transient_lights.retain_mut(|l| {
+        if let Some(ttl) = l.ttl_sec.as_mut() {
+            *ttl -= dt;
+            if *ttl <= 0.0 {
+                return false;
+            }
+            if l.initial_ttl > 0.0 {
+                let frac = (*ttl / l.initial_ttl).clamp(0.0, 1.0);
+                l.intensity *= 0.92 + 0.08 * frac;
+            }
+        }
+        true
+    });
+}
+
+fn extract_dynamic_lights(main: Res<MainWorld>, mut extracted: ResMut<ExtractedDynamicLights>) {
+    extracted.raw_lights.clear();
+    if let Some(cfg) = main.get_resource::<Sector0RenderConfig>() {
+        extracted.config = *cfg;
+    }
+    let Some(store) = main.get_resource::<Sector0DynamicLights>() else {
+        return;
+    };
+    extracted
+        .raw_lights
+        .extend(store.test_lights.iter().cloned());
+    extracted
+        .raw_lights
+        .extend(store.transient_lights.iter().cloned());
+
+    if store.force_vehicle_headlights
+        && let Some(world_state) = main.get_resource::<Sector0ClientWorldState>()
+    {
+        for v in world_state.vehicles.values() {
+            let [l, r] = vehicle_headlights_for_record(
+                v.vehicle_id,
+                v.pos,
+                v.yaw_rad,
+                v.pitch_rad,
+                v.roll_rad,
+            );
+            extracted.raw_lights.push(l);
+            extracted.raw_lights.push(r);
+        }
+    }
+}
+
+fn create_light_cluster(device: &wgpu::Device) -> GpuLightCluster {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("sector0_light_cull_wgsl"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/light_cull.wgsl").into()),
+    });
+    let cull_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("sector0_light_cull_bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("sector0_light_cull_layout"),
+        bind_group_layouts: &[Some(&cull_bgl)],
+        immediate_size: 0,
+    });
+    let cull_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("sector0_light_cull_pipeline"),
+        layout: Some(&layout),
+        module: &shader,
+        entry_point: Some("cs_main"),
+        compilation_options: wgpu::PipelineCompilationOptions::default(),
+        cache: None,
+    });
+
+    let lights_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sector0_dynamic_lights_ssbo"),
+        size: (MAX_DYNAMIC_LIGHTS * std::mem::size_of::<DynamicLightGpu>()) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let init_tiles = 80 * 45;
+    let tile_counts_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sector0_tile_counts_ssbo"),
+        size: (init_tiles * std::mem::size_of::<u32>()) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let tile_indices_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sector0_tile_indices_ssbo"),
+        size: (init_tiles * MAX_LIGHTS_PER_TILE as usize * std::mem::size_of::<u32>()) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let cull_uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sector0_light_cull_uniforms"),
+        size: std::mem::size_of::<LightCullUniforms>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    GpuLightCluster {
+        lights_buffer,
+        tile_counts_buffer,
+        tile_indices_buffer,
+        cull_uniforms,
+        cull_pipeline,
+        cull_bgl,
+        active_light_count: 0,
+        tile_grid: UVec2::new(80, 45),
+        tile_cap: init_tiles,
+        selected_spotlights: Vec::new(),
+    }
+}
+
+fn prepare_light_cluster(
+    mut commands: Commands,
+    extracted: Res<ExtractedDynamicLights>,
+    frame_view: Option<Res<FrameView>>,
+    device: Res<RenderDevice>,
+    queue: Res<RenderQueue>,
+    cluster_opt: Option<ResMut<GpuLightCluster>>,
+) {
+    let wgpu_dev = device.wgpu_device();
+    if cluster_opt.is_none() {
+        commands.insert_resource(create_light_cluster(wgpu_dev));
+        return;
+    }
+    let (Some(mut cluster), Some(frame_view)) = (cluster_opt, frame_view) else {
+        return;
+    };
+
+    let plan = extracted.config.resolve();
+    let cam_sec = [
+        frame_view.camera_section.x,
+        frame_view.camera_section.y,
+        frame_view.camera_section.z,
+    ];
+    let cam_off = Vec3::new(
+        frame_view.camera_offset.x,
+        frame_view.camera_offset.y,
+        frame_view.camera_offset.z,
+    );
+
+    let (gpu_lights, spots) = pack_dynamic_lights(
+        &extracted.raw_lights,
+        cam_sec,
+        cam_off,
+        plan.max_dynamic_lights as usize,
+        plan.max_spotlight_shadows as usize,
+    );
+    cluster.active_light_count = gpu_lights.len() as u32;
+    cluster.selected_spotlights = spots;
+    if !gpu_lights.is_empty() {
+        queue.write_buffer(&cluster.lights_buffer, 0, bytemuck::cast_slice(&gpu_lights));
+    }
+
+    let vp = UVec2::new(
+        frame_view.viewport.x.max(1.0) as u32,
+        frame_view.viewport.y.max(1.0) as u32,
+    );
+    let grid = tile_grid_dims(vp);
+    cluster.tile_grid = grid;
+    let total_tiles = (grid.x as usize) * (grid.y as usize);
+    if total_tiles > cluster.tile_cap {
+        let cap = total_tiles.next_power_of_two();
+        cluster.tile_counts_buffer = wgpu_dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sector0_tile_counts_ssbo"),
+            size: (cap * std::mem::size_of::<u32>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        cluster.tile_indices_buffer = wgpu_dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sector0_tile_indices_ssbo"),
+            size: (cap * MAX_LIGHTS_PER_TILE as usize * std::mem::size_of::<u32>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        cluster.tile_cap = cap;
+    }
+
+    let clip_from_rel = Mat4::from_cols_array(&frame_view.clip_from_relative.to_cols_array());
+    let rel_from_clip = clip_from_rel.inverse();
+    let u = LightCullUniforms {
+        view_from_relative: Mat4::IDENTITY.to_cols_array_2d(),
+        relative_from_clip: rel_from_clip.to_cols_array_2d(),
+        dims: [vp.x, vp.y, grid.x, grid.y],
+        counts: [
+            cluster.active_light_count,
+            MAX_LIGHTS_PER_TILE,
+            u32::from(plan.use_tiled_culling),
+            0,
+        ],
+    };
+    queue.write_buffer(&cluster.cull_uniforms, 0, bytemuck::bytes_of(&u));
+}
+
+pub fn run_light_cull(
+    extracted: Res<ExtractedDynamicLights>,
+    depth_copy: Option<Res<Sector0DepthCopy>>,
+    cluster: Option<Res<GpuLightCluster>>,
+    device: Res<RenderDevice>,
+    mut ctx: RenderContext,
+) {
+    let plan = extracted.config.resolve();
+    if !plan.use_hdr_pipeline || !plan.use_tiled_culling {
+        return;
+    }
+    let (Some(depth_copy), Some(cluster)) = (depth_copy, cluster) else {
+        return;
+    };
+    let bg = device
+        .wgpu_device()
+        .create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sector0_light_cull_bg"),
+            layout: &cluster.cull_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: cluster.cull_uniforms.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&depth_copy.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: cluster.lights_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: cluster.tile_counts_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: cluster.tile_indices_buffer.as_entire_binding(),
+                },
+            ],
+        });
+
+    let mut pass = ctx
+        .command_encoder()
+        .begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("sector0_light_cull_pass"),
+            timestamp_writes: None,
+        });
+    pass.set_pipeline(&cluster.cull_pipeline);
+    pass.set_bind_group(0, &bg, &[]);
+    pass.dispatch_workgroups(cluster.tile_grid.x.max(1), cluster.tile_grid.y.max(1), 1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_light_collector_caps_at_256_and_drops_non_finite() {
+        let mut inputs = Vec::new();
+        for i in 0..300 {
+            inputs.push(DynamicLightInput::point(
+                [i as f64 * 0.5, -60.0, 0.0],
+                12.0,
+                [1.0, 0.8, 0.6],
+                3.0,
+            ));
+        }
+        inputs.push(DynamicLightInput::point(
+            [0.0, -60.0, 0.0],
+            f32::NAN,
+            [1.0, 1.0, 1.0],
+            5.0,
+        ));
+        let (gpu, spots) = pack_dynamic_lights(&inputs, [0, -4, 0], Vec3::ZERO, 256, 4);
+        assert_eq!(gpu.len(), 256);
+        assert!(spots.is_empty());
+        for l in &gpu {
+            assert!(l.pos_radius.iter().all(|v| v.is_finite()));
+            assert!(l.color_intensity.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn test_tile_grid_dims_handles_odd_and_tiny_viewports() {
+        assert_eq!(tile_grid_dims(UVec2::new(1280, 720)), UVec2::new(80, 45));
+        assert_eq!(tile_grid_dims(UVec2::new(854, 480)), UVec2::new(54, 30));
+        assert_eq!(tile_grid_dims(UVec2::new(1, 1)), UVec2::new(1, 1));
+        assert_eq!(tile_grid_dims(UVec2::ZERO), UVec2::new(1, 1));
+    }
+
+    #[test]
+    fn test_vehicle_headlights_generate_twin_spotlights_with_caster_id() {
+        let [l, r] = vehicle_headlights_for_record(7, [0.0, -60.0, 8.0], 0.0, 0.0, 0.0);
+        assert_eq!(l.exclude_caster_id, 7);
+        assert_eq!(r.exclude_caster_id, 7);
+        assert!(l.cast_shadow && r.cast_shadow);
+        let (gpu, spots) = pack_dynamic_lights(&[l, r], [0, -4, 0], Vec3::ZERO, 256, 4);
+        assert_eq!(gpu.len(), 2);
+        assert_eq!(spots.len(), 2);
+        assert_eq!(gpu[0].extra[1], 0.0);
+        assert_eq!(gpu[1].extra[1], 1.0);
+    }
+}

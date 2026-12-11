@@ -1,0 +1,483 @@
+use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
+use bevy::prelude::*;
+use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
+use bevy::render::view::ViewTarget;
+use bevy::render::{ExtractSchedule, MainWorld, RenderApp};
+use bytemuck::{Pod, Zeroable};
+use glam::Mat4;
+use mcrs_minecraft_dimension_environment::environment::WeatherLevel;
+use mcrs_minecraft_render::sky::ExtractedSky;
+use mcrs_minecraft_render::{DeferredFrame, FrameView, WorldPass};
+
+use crate::render::config::Sector0RenderConfig;
+use crate::render::depth_copy::Sector0DepthCopy;
+use crate::render::light_cluster::{GpuLightCluster, MAX_LIGHTS_PER_TILE, run_light_cull};
+use crate::render::shadow_pass::ShadowAtlasGpu;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct HdrLightingUniforms {
+    relative_from_clip: [[f32; 4]; 4],
+    camera_offset_time: [f32; 4],
+    viewport_tiles: [u32; 4],
+    light_flags: [u32; 4],
+    sun_color_day: [f32; 4],
+    sky_ambient: [f32; 4],
+}
+
+/// Full-resolution linear `Rgba16Float` HDR scene buffer produced by `hdr_lighting` and consumed
+/// by `decal_pass`, `water_pass`, `vfx_pass`, and `post_chain`.
+#[derive(Resource)]
+pub struct Sector0HdrTarget {
+    pub texture: wgpu::Texture,
+    pub view: wgpu::TextureView,
+    pub size: UVec2,
+}
+
+impl Sector0HdrTarget {
+    pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+    pub fn create(device: &wgpu::Device, size: UVec2) -> Self {
+        let size = size.max(UVec2::ONE);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sector0_hdr_scene"),
+            size: wgpu::Extent3d {
+                width: size.x,
+                height: size.y,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: Self::FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Self {
+            texture,
+            view,
+            size,
+        }
+    }
+
+    pub fn ensure_size(&mut self, device: &wgpu::Device, size: UVec2) {
+        let size = size.max(UVec2::ONE);
+        if self.size != size {
+            *self = Self::create(device, size);
+        }
+    }
+}
+
+#[derive(Resource, Default)]
+pub(crate) struct ExtractedHdrEnv {
+    config: Sector0RenderConfig,
+    wetness: f32,
+    time_sec: f32,
+}
+
+#[derive(Resource)]
+pub(crate) struct HdrLightingPipeline {
+    pipeline: wgpu::RenderPipeline,
+    bgl0: wgpu::BindGroupLayout,
+    bgl1: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    uniform_buffer: wgpu::Buffer,
+}
+
+pub struct Sector0HdrLightingPlugin;
+
+impl Plugin for Sector0HdrLightingPlugin {
+    fn build(&self, app: &mut App) {
+        let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
+            return;
+        };
+        render_app
+            .init_resource::<ExtractedHdrEnv>()
+            .add_systems(ExtractSchedule, extract_hdr_env)
+            .add_systems(
+                Core3d,
+                run_hdr_lighting
+                    .in_set(Core3dSystems::MainPass)
+                    .after(WorldPass::Forward)
+                    .after(run_light_cull)
+                    .before(mcrs_minecraft_gui_render::draw_gui),
+            );
+    }
+}
+
+fn extract_hdr_env(main: Res<MainWorld>, mut extracted: ResMut<ExtractedHdrEnv>) {
+    if let Some(cfg) = main.get_resource::<Sector0RenderConfig>() {
+        extracted.config = *cfg;
+    }
+    if let Some(weather) = main.get_resource::<WeatherLevel>() {
+        extracted.wetness = if weather.rain.is_finite() {
+            weather.rain.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+    if let Some(time) = main.get_resource::<Time>() {
+        extracted.time_sec = time.elapsed_secs();
+    }
+}
+
+fn create_hdr_lighting_pipeline(device: &wgpu::Device) -> HdrLightingPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("sector0_hdr_lighting_wgsl"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/hdr_lighting.wgsl").into()),
+    });
+
+    let tex_2d = |binding: u32, filterable: bool| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    };
+
+    let bgl0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("sector0_hdr_lighting_bgl0"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            tex_2d(2, false),
+            tex_2d(3, false),
+            tex_2d(4, false),
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            tex_2d(6, true),
+            wgpu::BindGroupLayoutEntry {
+                binding: 7,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+
+    let bgl1 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("sector0_hdr_lighting_bgl1"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    });
+
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("sector0_hdr_lighting_layout"),
+        bind_group_layouts: &[Some(&bgl0), Some(&bgl1)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("sector0_hdr_lighting_pipeline"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: Sector0HdrTarget::FORMAT,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("sector0_hdr_sky_sampler"),
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sector0_hdr_lighting_uniforms"),
+        size: std::mem::size_of::<HdrLightingUniforms>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    HdrLightingPipeline {
+        pipeline,
+        bgl0,
+        bgl1,
+        sampler,
+        uniform_buffer,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_hdr_lighting(
+    mut commands: Commands,
+    view: ViewQuery<&ViewTarget>,
+    env: Res<ExtractedHdrEnv>,
+    frame: Option<Res<DeferredFrame>>,
+    frame_view: Option<Res<FrameView>>,
+    sky: Option<Res<ExtractedSky>>,
+    depth_copy: Option<Res<Sector0DepthCopy>>,
+    shadow_atlas: Option<Res<ShadowAtlasGpu>>,
+    light_cluster: Option<Res<GpuLightCluster>>,
+    device: Res<RenderDevice>,
+    queue: Res<RenderQueue>,
+    pipe_opt: Option<Res<HdrLightingPipeline>>,
+    hdr_opt: Option<ResMut<Sector0HdrTarget>>,
+    mut ctx: RenderContext,
+) {
+    let wgpu_dev = device.wgpu_device();
+    let Some(depth_copy) = depth_copy else {
+        return;
+    };
+    if pipe_opt.is_none() || hdr_opt.is_none() {
+        commands.insert_resource(create_hdr_lighting_pipeline(wgpu_dev));
+        commands.insert_resource(Sector0HdrTarget::create(wgpu_dev, depth_copy.size));
+        return;
+    }
+    let plan = env.config.resolve();
+    if !plan.use_hdr_pipeline {
+        return;
+    }
+    let (
+        Some(frame),
+        Some(frame_view),
+        Some(shadow_atlas),
+        Some(light_cluster),
+        Some(pipe),
+        Some(mut hdr_target),
+    ) = (
+        frame,
+        frame_view,
+        shadow_atlas,
+        light_cluster,
+        pipe_opt,
+        hdr_opt,
+    )
+    else {
+        return;
+    };
+
+    hdr_target.ensure_size(wgpu_dev, depth_copy.size);
+    let target = view.into_inner();
+
+    let clip_from_rel = Mat4::from_cols_array(&frame_view.clip_from_relative.to_cols_array());
+    let rel_from_clip = clip_from_rel.inverse();
+
+    let (sun_color, sky_amb, day_factor) = if let Some(sky) = sky.as_deref() {
+        let a = sky.uniform.angles[0];
+        let day = if a.is_finite() {
+            ((a.cos() + 0.20) / 1.20).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let warm = [
+            0.95 + 0.20 * (1.0 - day),
+            0.88 + 0.08 * day,
+            0.76 + 0.14 * day,
+        ];
+        let amb = [
+            sky.uniform.sky_light[0].clamp(0.18, 0.90),
+            sky.uniform.sky_light[1].clamp(0.22, 0.95),
+            sky.uniform.sky_light[2].clamp(0.30, 1.05),
+        ];
+        (warm, amb, day)
+    } else {
+        ([1.05, 0.97, 0.86], [0.46, 0.58, 0.78], 1.0)
+    };
+
+    let u = HdrLightingUniforms {
+        relative_from_clip: rel_from_clip.to_cols_array_2d(),
+        camera_offset_time: [
+            frame_view.camera_offset.x,
+            frame_view.camera_offset.y,
+            frame_view.camera_offset.z,
+            env.time_sec,
+        ],
+        viewport_tiles: [
+            hdr_target.size.x,
+            hdr_target.size.y,
+            light_cluster.tile_grid.x,
+            MAX_LIGHTS_PER_TILE,
+        ],
+        light_flags: [
+            light_cluster.active_light_count,
+            u32::from(plan.use_tiled_culling),
+            0,
+            0,
+        ],
+        sun_color_day: [sun_color[0], sun_color[1], sun_color[2], day_factor],
+        sky_ambient: [sky_amb[0], sky_amb[1], sky_amb[2], env.wetness],
+    };
+    queue.write_buffer(&pipe.uniform_buffer, 0, bytemuck::bytes_of(&u));
+
+    let bg0 = wgpu_dev.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("sector0_hdr_lighting_bg0"),
+        layout: &pipe.bgl0,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: pipe.uniform_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: shadow_atlas.uniform_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(&frame.targets[0]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&frame.targets[1]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(&frame.targets[2]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(&depth_copy.view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(target.main_texture_view()),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::Sampler(&pipe.sampler),
+            },
+        ],
+    });
+
+    let bg1 = wgpu_dev.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("sector0_hdr_lighting_bg1"),
+        layout: &pipe.bgl1,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&shadow_atlas.view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(&shadow_atlas.cmp_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: light_cluster.lights_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: light_cluster.tile_counts_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: light_cluster.tile_indices_buffer.as_entire_binding(),
+            },
+        ],
+    });
+
+    let mut pass = ctx
+        .command_encoder()
+        .begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("sector0_hdr_lighting_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &hdr_target.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+    pass.set_pipeline(&pipe.pipeline);
+    pass.set_bind_group(0, &bg0, &[]);
+    pass.set_bind_group(1, &bg1, &[]);
+    pass.draw(0..3, 0..1);
+}

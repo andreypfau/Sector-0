@@ -1,0 +1,360 @@
+struct HdrLightingUniforms {
+    relative_from_clip: mat4x4<f32>,
+    camera_offset_time: vec4<f32>, // xyz = camera_offset, w = time_sec
+    viewport_tiles: vec4<u32>,     // x = vp_w, y = vp_h, z = tiles_x, w = max_per_tile
+    light_flags: vec4<u32>,        // x = light_count, y = use_tiled, z = wetness_bits, w = reserved
+    sun_color_day: vec4<f32>,      // rgb = linear sun color, w = day_factor (0..1)
+    sky_ambient: vec4<f32>,        // rgb = linear sky bounce color, w = wetness (0..1)
+};
+
+struct ShadowAtlasUniforms {
+    sun_vp: array<mat4x4<f32>, 2>,
+    sun_splits: vec4<f32>,         // x = c0_r, y = c1_r, z = cascade_count, w = spot_count
+    spot_vp: array<mat4x4<f32>, 4>,
+    tile_uv_bounds: array<vec4<f32>, 6>,
+    sun_dir_enabled: vec4<f32>,    // xyz = clamped sun_dir, w = enabled
+};
+
+struct DynamicLightGpu {
+    pos_radius: vec4<f32>,
+    dir_cos_outer: vec4<f32>,
+    color_intensity: vec4<f32>,
+    extra: vec4<f32>, // x = cos_inner, y = shadow_tile_idx, z = volumetric_strength, w = flags
+};
+
+@group(0) @binding(0) var<uniform> u: HdrLightingUniforms;
+@group(0) @binding(1) var<uniform> shadow_u: ShadowAtlasUniforms;
+@group(0) @binding(2) var albedo_ao_tex: texture_2d<f32>;
+@group(0) @binding(3) var normal_motion_tex: texture_2d<f32>;
+@group(0) @binding(4) var light_tex: texture_2d<f32>;
+@group(0) @binding(5) var depth_tex: texture_depth_2d;
+@group(0) @binding(6) var sky_view_tex: texture_2d<f32>;
+@group(0) @binding(7) var linear_sampler: sampler;
+
+@group(1) @binding(0) var shadow_atlas: texture_depth_2d;
+@group(1) @binding(1) var shadow_cmp: sampler_comparison;
+@group(1) @binding(2) var<storage, read> lights: array<DynamicLightGpu>;
+@group(1) @binding(3) var<storage, read> tile_counts: array<u32>;
+@group(1) @binding(4) var<storage, read> tile_indices: array<u32>;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
+    let uv = vec2<f32>(f32((idx << 1u) & 2u), f32(idx & 2u));
+    var out: VsOut;
+    out.pos = vec4<f32>(uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 0.0, 1.0);
+    out.uv = uv;
+    return out;
+}
+
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2));
+}
+
+fn sign_not_zero(v: vec2<f32>) -> vec2<f32> {
+    return select(vec2<f32>(-1.0), vec2<f32>(1.0), v >= vec2<f32>(0.0));
+}
+
+fn octahedral_decode(e: vec2<f32>) -> vec3<f32> {
+    let z = 1.0 - abs(e.x) - abs(e.y);
+    let xy = select(e, (1.0 - abs(e.yx)) * sign_not_zero(e), z < 0.0);
+    return normalize(vec3<f32>(xy, z));
+}
+
+fn unproject_relative(uv: vec2<f32>, rev_depth: f32) -> vec3<f32> {
+    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0);
+    let p = u.relative_from_clip * vec4<f32>(ndc, rev_depth, 1.0);
+    return p.xyz / max(abs(p.w), 1e-5) * sign(p.w);
+}
+
+fn sample_shadow_tile(
+    vp: mat4x4<f32>,
+    bounds: vec4<f32>,
+    world_pos: vec3<f32>,
+    bias: f32,
+    texel_radius: vec2<f32>,
+    rot_angle: f32,
+) -> f32 {
+    let clip = vp * vec4<f32>(world_pos, 1.0);
+    if (clip.w <= 1e-4) {
+        return 1.0;
+    }
+    let ndc = clip.xyz / clip.w;
+    if (ndc.x < -1.0 || ndc.x > 1.0 || ndc.y < -1.0 || ndc.y > 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
+        return 1.0;
+    }
+    let local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let base_uv = mix(bounds.xy, bounds.zw, local_uv);
+    let cmp_z = clamp(ndc.z - bias, 0.0, 1.0);
+
+    let ca = cos(rot_angle);
+    let sa = sin(rot_angle);
+    let offsets = array<vec2<f32>, 9>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(-0.61, 0.24),
+        vec2<f32>(0.53, 0.42),
+        vec2<f32>(-0.22, -0.71),
+        vec2<f32>(0.76, -0.35),
+        vec2<f32>(-0.88, -0.18),
+        vec2<f32>(0.15, 0.86),
+        vec2<f32>(0.40, -0.82),
+        vec2<f32>(-0.46, 0.78),
+    );
+    var sum = 0.0;
+    for (var i = 0u; i < 9u; i = i + 1u) {
+        let o = offsets[i];
+        let r = vec2<f32>(o.x * ca - o.y * sa, o.x * sa + o.y * ca) * texel_radius;
+        let suv = clamp(base_uv + r, bounds.xy, bounds.zw);
+        sum = sum + textureSampleCompareLevel(shadow_atlas, shadow_cmp, suv, cmp_z);
+    }
+    return sum / 9.0;
+}
+
+fn eval_sun_shadow(world_pos: vec3<f32>, n: vec3<f32>, dist_cam: f32, rot_angle: f32) -> f32 {
+    if (shadow_u.sun_dir_enabled.w < 0.5 || shadow_u.sun_splits.z < 0.5) {
+        return 1.0;
+    }
+    let sun_dir = normalize(shadow_u.sun_dir_enabled.xyz);
+    let ndotl = max(dot(n, sun_dir), 0.0);
+    let normal_bias = n * (0.045 + 0.08 * (1.0 - ndotl));
+    let texel = vec2<f32>(1.5 / 2048.0, 1.5 / 1536.0);
+
+    let c0_r = shadow_u.sun_splits.x;
+    let c1_r = shadow_u.sun_splits.y;
+    let cascades = shadow_u.sun_splits.z;
+
+    if (dist_cam < c0_r * 0.92) {
+        let s0 = sample_shadow_tile(
+            shadow_u.sun_vp[0],
+            shadow_u.tile_uv_bounds[0],
+            world_pos + normal_bias,
+            0.0012,
+            texel,
+            rot_angle,
+        );
+        if (cascades >= 1.5 && dist_cam > c0_r * 0.72) {
+            let s1 = sample_shadow_tile(
+                shadow_u.sun_vp[1],
+                shadow_u.tile_uv_bounds[1],
+                world_pos + normal_bias * 2.0,
+                0.0022,
+                texel * 1.4,
+                rot_angle,
+            );
+            let blend = clamp((dist_cam - c0_r * 0.72) / (c0_r * 0.20), 0.0, 1.0);
+            return mix(s0, s1, blend);
+        }
+        return s0;
+    }
+    if (cascades >= 1.5 && dist_cam < c1_r * 0.95) {
+        let s1 = sample_shadow_tile(
+            shadow_u.sun_vp[1],
+            shadow_u.tile_uv_bounds[1],
+            world_pos + normal_bias * 2.0,
+            0.0022,
+            texel * 1.4,
+            rot_angle,
+        );
+        let fade = clamp((dist_cam - c1_r * 0.80) / (c1_r * 0.15), 0.0, 1.0);
+        return mix(s1, 1.0, fade);
+    }
+    return 1.0;
+}
+
+fn eval_spot_shadow(tile_idx: i32, world_pos: vec3<f32>, rot_angle: f32) -> f32 {
+    if (tile_idx < 0 || tile_idx >= 4 || f32(tile_idx) >= shadow_u.sun_splits.w) {
+        return 1.0;
+    }
+    let texel = vec2<f32>(1.2 / 2048.0, 1.2 / 1536.0);
+    return sample_shadow_tile(
+        shadow_u.spot_vp[tile_idx],
+        shadow_u.tile_uv_bounds[2 + tile_idx],
+        world_pos,
+        0.0015,
+        texel,
+        rot_angle,
+    );
+}
+
+fn eval_single_light(
+    l: DynamicLightGpu,
+    world_pos: vec3<f32>,
+    n: vec3<f32>,
+    view_dir: vec3<f32>,
+    albedo: vec3<f32>,
+    wetness: f32,
+    cam_pos: vec3<f32>,
+    rot_angle: f32,
+) -> vec3<f32> {
+    let to_light = l.pos_radius.xyz - world_pos;
+    let dist_sq = dot(to_light, to_light);
+    let radius = l.pos_radius.w;
+    if (dist_sq >= radius * radius || dist_sq < 1e-5) {
+        return vec3<f32>(0.0);
+    }
+    let dist = sqrt(dist_sq);
+    let ldir = to_light / dist;
+
+    let ratio = dist / radius;
+    let win = max(1.0 - ratio * ratio, 0.0);
+    var atten = (win * win) / (1.0 + 0.18 * dist_sq);
+
+    var spot_factor = 1.0;
+    if (l.dir_cos_outer.w > -1.5) {
+        let cos_theta = dot(-ldir, normalize(l.dir_cos_outer.xyz));
+        let cos_outer = l.dir_cos_outer.w;
+        let cos_inner = max(l.extra.x, cos_outer + 0.001);
+        spot_factor = smoothstep(cos_outer, cos_inner, cos_theta);
+        if (spot_factor <= 0.001) {
+            return vec3<f32>(0.0);
+        }
+        atten = atten * spot_factor;
+    }
+
+    let shadow_tile = i32(floor(l.extra.y + 0.5));
+    let shadow = eval_spot_shadow(shadow_tile, world_pos + n * 0.06, rot_angle);
+    let ndotl = max(dot(n, ldir), 0.0);
+    let half_v = normalize(ldir + view_dir);
+    let spec_pow = mix(16.0, 48.0, wetness);
+    let spec = pow(max(dot(n, half_v), 0.0), spec_pow) * mix(0.05, 0.24, wetness);
+
+    var contrib = l.color_intensity.rgb * l.color_intensity.w * atten * shadow * (albedo * ndotl + vec3<f32>(spec));
+
+    // Short shadow-occluded volumetric beam for bright spotlights (headlights / flashlights).
+    if (l.dir_cos_outer.w > -1.5 && l.extra.z > 0.01) {
+        let ray = world_pos - cam_pos;
+        let max_t = min(length(ray), 36.0);
+        let ray_dir = ray / max(length(ray), 1e-4);
+        var vol = 0.0;
+        let steps = 6u;
+        for (var s = 0u; s < steps; s = s + 1u) {
+            let t = ((f32(s) + 0.5) / f32(steps)) * max_t;
+            let sample_p = cam_pos + ray_dir * t;
+            let v_to = sample_p - l.pos_radius.xyz;
+            let vd = length(v_to);
+            if (vd > 0.2 && vd < radius) {
+                let vcos = dot(v_to / vd, normalize(l.dir_cos_outer.xyz));
+                let vspot = smoothstep(l.dir_cos_outer.w, max(l.extra.x, l.dir_cos_outer.w + 0.001), vcos);
+                if (vspot > 0.01) {
+                    let vsh = eval_spot_shadow(shadow_tile, sample_p, rot_angle);
+                    let vr = 1.0 - vd / radius;
+                    vol = vol + vspot * vsh * vr * vr;
+                }
+            }
+        }
+        contrib = contrib + l.color_intensity.rgb * l.color_intensity.w * (vol / f32(steps)) * l.extra.z * 0.09;
+    }
+
+    return contrib;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(i32(u.viewport_tiles.x), i32(u.viewport_tiles.y));
+    let px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), dims - vec2<i32>(1));
+    let rev_depth = textureLoad(depth_tex, px, 0);
+
+    // Sky & clouds rendered by mcrs into ViewTarget (preserved cleanly + sun peak HDR boost).
+    if (rev_depth <= 0.000001) {
+        let sky_srgb = textureSampleLevel(sky_view_tex, linear_sampler, in.uv, 0.0).rgb;
+        var sky_lin = srgb_to_linear(sky_srgb);
+        let luma = dot(sky_lin, vec3<f32>(0.2126, 0.7152, 0.0722));
+        if (luma > 0.85) {
+            sky_lin = sky_lin * (1.0 + (luma - 0.85) * 4.0);
+        }
+        return vec4<f32>(sky_lin, 1.0);
+    }
+
+    let albedo_ao = textureLoad(albedo_ao_tex, px, 0);
+    let norm_mot = textureLoad(normal_motion_tex, px, 0);
+    let light_gb = textureLoad(light_tex, px, 0);
+
+    let albedo = srgb_to_linear(albedo_ao.rgb);
+    let ao = clamp(albedo_ao.a, 0.25, 1.0);
+    let n = octahedral_decode(norm_mot.xy);
+    let block_light = clamp(light_gb.g / 240.0, 0.0, 1.0);
+    let sky_light = clamp(light_gb.b / 240.0, 0.0, 1.0);
+
+    let world_pos = unproject_relative(in.uv, rev_depth);
+    let cam_pos = u.camera_offset_time.xyz;
+    let to_cam = cam_pos - world_pos;
+    let dist_cam = length(to_cam);
+    let view_dir = to_cam / max(dist_cam, 1e-4);
+
+    // Interleaved gradient noise for smooth rotated Poisson PCF without banding.
+    let ign = fract(52.9829189 * fract(dot(in.pos.xy, vec2<f32>(0.06711056, 0.00583715))));
+    let rot_angle = ign * 6.2831853;
+
+    let sun_dir = normalize(shadow_u.sun_dir_enabled.xyz);
+    let day_factor = clamp(u.sun_color_day.w, 0.0, 1.0);
+    let wetness = clamp(u.sky_ambient.w, 0.0, 1.0);
+    let sun_shadow = eval_sun_shadow(world_pos, n, dist_cam, rot_angle);
+
+    let ndotl = max(dot(n, sun_dir), 0.0);
+    let sky_exposure = mix(0.20, 1.0, sky_light * sky_light);
+    let sun_direct = u.sun_color_day.rgb * ndotl * sun_shadow * sky_exposure * mix(0.18, 1.15, day_factor);
+
+    // Hemisphere ambient with cool sky bounce in shadowed areas.
+    let sky_bounce = mix(vec3<f32>(0.14, 0.16, 0.20), u.sky_ambient.rgb, n.y * 0.5 + 0.5);
+    let ambient = sky_bounce * ao * mix(0.22, 0.52, sky_light) * mix(0.32, 1.0, day_factor);
+
+    // Warm voxel block lighting (torches, lamps, fires).
+    let block_glow = vec3<f32>(1.15, 0.84, 0.52) * pow(block_light, 1.7) * 0.95;
+
+    // Subtle wetness-gated sun specular glint (respects pixel-art matte baseline when dry).
+    let half_sun = normalize(sun_dir + view_dir);
+    let sun_spec = pow(max(dot(n, half_sun), 0.0), mix(24.0, 64.0, wetness))
+        * mix(0.03, 0.22, wetness)
+        * sun_shadow
+        * sky_exposure
+        * day_factor;
+
+    var hdr = albedo * (ambient + sun_direct + block_glow) + u.sun_color_day.rgb * sun_spec;
+
+    // Accumulate dynamic lights (tiled compute list on MEDIUM/HIGH, direct loop on LOW).
+    let total_lights = u.light_flags.x;
+    if (total_lights > 0u) {
+        if (u.light_flags.y > 0u) {
+            let tx = u32(px.x) / 16u;
+            let ty = u32(px.y) / 16u;
+            let tile_idx = ty * u.viewport_tiles.z + tx;
+            let count = min(tile_counts[tile_idx], u.viewport_tiles.w);
+            let base = tile_idx * u.viewport_tiles.w;
+            for (var i = 0u; i < count; i = i + 1u) {
+                let l_idx = tile_indices[base + i];
+                if (l_idx < total_lights) {
+                    hdr = hdr + eval_single_light(
+                        lights[l_idx],
+                        world_pos,
+                        n,
+                        view_dir,
+                        albedo,
+                        wetness,
+                        cam_pos,
+                        rot_angle,
+                    );
+                }
+            }
+        } else {
+            let count = min(total_lights, 32u);
+            for (var i = 0u; i < count; i = i + 1u) {
+                hdr = hdr + eval_single_light(
+                    lights[i],
+                    world_pos,
+                    n,
+                    view_dir,
+                    albedo,
+                    wetness,
+                    cam_pos,
+                    rot_angle,
+                );
+            }
+        }
+    }
+
+    return vec4<f32>(max(hdr, vec3<f32>(0.0)), 1.0);
+}
