@@ -398,6 +398,10 @@ pub struct NpcAiState {
     pub repath_timer_s: f32,
     pub hurt_recently_s: f32,
     pub blinded_s: f32,
+    /// Remaining dark-readaptation timer (>0 = eyes adapted to beam, counts down when out of light).
+    pub blind_adapt_s: f32,
+    /// True while currently facing an active dark-room flashlight beam after adapting (mild glare only).
+    pub light_glare_active: bool,
     pub firing_flash_s: f32,
     pub actively_steering: bool,
     pub stuck_timer_s: f32,
@@ -442,6 +446,8 @@ impl NpcAiState {
             repath_timer_s: 0.0,
             hurt_recently_s: 0.0,
             blinded_s: 0.0,
+            blind_adapt_s: 0.0,
+            light_glare_active: false,
             firing_flash_s: 0.0,
             actively_steering: false,
             stuck_timer_s: 0.0,
@@ -2410,7 +2416,13 @@ fn fire_npc_bullet(
     // Broken/blacked arms, pain, head/thorax trauma & dark-room flashlight blinding widen dispersion.
     let med_sway_mult = (1.0 + (npc.medical.weapon_mods.aim_sway_mult - 1.0) * 0.65).clamp(1.0, 3.2);
     let med_recoil_mult = npc.medical.weapon_mods.recoil_mult.clamp(1.0, 2.2);
-    let blind_mult = if npc.ai.blinded_s > 0.0 { 3.6 } else { 1.0 };
+    let blind_mult = if npc.ai.blinded_s > 0.0 {
+        3.6
+    } else if npc.ai.light_glare_active {
+        1.22
+    } else {
+        1.0
+    };
     let spread = f64::from(
         npc.weapon_preset.base_spread_rad()
             * role_spread_mult
@@ -2601,6 +2613,34 @@ pub(crate) fn evaluate_flashlight_blind_on_npc(
     (-horiz).dot(npc_fwd) >= 0.25
 }
 
+/// Tarkov-style transient dark-room flashlight blinding for NPCs:
+/// triggers a sharp ~1.1 s initial blind + aim flinch ONLY when eyes are dark-adapted
+/// (`blind_adapt_s <= 0.0`), then adapts so continuous illumination does not stun forever.
+/// Leaving the beam for `4.5 s` re-adapts the NPC to darkness so a fresh flash can blind again.
+pub(crate) fn step_npc_flashlight_adaptation(
+    ai: &mut NpcAiState,
+    illuminated_in_dark: bool,
+    dt: f32,
+) -> bool {
+    let dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+    ai.blinded_s = (ai.blinded_s - dt).max(0.0);
+    if illuminated_in_dark {
+        ai.light_glare_active = true;
+        if ai.blind_adapt_s <= 0.0 {
+            ai.blinded_s = ai.blinded_s.max(1.10);
+            ai.aim_settle_s = ai.aim_settle_s.max(0.65);
+            ai.burst_pause_s = ai.burst_pause_s.max(0.45);
+            ai.blind_adapt_s = 4.5;
+            return true;
+        }
+        ai.blind_adapt_s = 4.5;
+        return false;
+    }
+    ai.light_glare_active = false;
+    ai.blind_adapt_s = (ai.blind_adapt_s - dt).max(0.0);
+    false
+}
+
 /// Evaluates whether an NPC visually sees OR hears a target without omni-directional wallhack or
 /// detecting silent crouching players behind its back.
 #[allow(clippy::too_many_arguments)]
@@ -2768,7 +2808,6 @@ pub fn step_npc_tactical_ai(
 
         npc.ai.last_seen_age_s = (npc.ai.last_seen_age_s + dt).min(99.0);
         npc.ai.hurt_recently_s = (npc.ai.hurt_recently_s - dt).max(0.0);
-        npc.ai.blinded_s = (npc.ai.blinded_s - dt).max(0.0);
         npc.ai.hide_timer_s = (npc.ai.hide_timer_s - dt).max(0.0);
         npc.ai.fire_cooldown_s = (npc.ai.fire_cooldown_s - dt).max(0.0);
         npc.ai.burst_pause_s = (npc.ai.burst_pause_s - dt).max(0.0);
@@ -2786,7 +2825,8 @@ pub fn step_npc_tactical_ai(
         let detect_range = npc.ai.role.detect_range_m();
         let eye_pos = npc.pos + glam::DVec3::new(0.0, 1.55, 0.0);
 
-        // 0b) Dark-room tactical flashlight blinding: blinds facing NPCs indoors, stalling aim and widening spread 3.6x.
+        // 0b) Tarkov-style transient (~1.1 s) dark-room tactical flashlight blinding with eye adaptation.
+        let mut flash_source_pos: Option<glam::DVec3> = None;
         if !active_flashlights.is_empty() {
             let mut dark_room_checked: Option<bool> = None;
             for beam in &active_flashlights {
@@ -2808,17 +2848,19 @@ pub fn step_npc_tactical_ai(
                     in_dark,
                     has_beam_los,
                 ) {
-                    npc.ai.blinded_s = npc.ai.blinded_s.max(1.50);
-                    npc.ai.aim_settle_s = npc.ai.aim_settle_s.max(0.60);
-                    npc.ai.burst_pause_s = npc.ai.burst_pause_s.max(0.45);
-                    if !npc.ai.alerted {
-                        npc.ai.alerted = true;
-                        npc.ai.last_known_target = Some(beam.foot_pos);
-                        npc.ai.last_seen_age_s = 0.0;
-                    }
+                    flash_source_pos = Some(beam.foot_pos);
                     break;
                 }
             }
+        }
+        let _fresh_flash =
+            step_npc_flashlight_adaptation(&mut npc.ai, flash_source_pos.is_some(), dt);
+        if let Some(beam_foot) = flash_source_pos
+            && !npc.ai.alerted
+        {
+            npc.ai.alerted = true;
+            npc.ai.last_known_target = Some(beam_foot);
+            npc.ai.last_seen_age_s = 0.0;
         }
         let mut direct_target: Option<(glam::DVec3, f64, bool, bool)> = None;
         for &target in &survival_targets {
@@ -4766,5 +4808,42 @@ mod tests {
             ),
             "wall blocking LOS must prevent flashlight blinding"
         );
+    }
+
+    #[test]
+    fn dark_room_flashlight_blinds_npc_transiently_then_adapts() {
+        let mut ai = NpcAiState::new(
+            7,
+            glam::DVec3::ZERO,
+            0.0,
+            true,
+            NpcAiRole::Assault,
+            NpcWeaponPreset::Ak12,
+        );
+        // Initial hit triggers a sharp ~1.1 s blind.
+        assert!(step_npc_flashlight_adaptation(&mut ai, true, 0.05));
+        assert!(ai.blinded_s > 1.0 && ai.blinded_s <= 1.15);
+        assert!(ai.light_glare_active);
+
+        // Continuous beam for 1.5 s must NOT keep NPC permanently blinded; eyes adapt!
+        for _ in 0..30 {
+            assert!(!step_npc_flashlight_adaptation(&mut ai, true, 0.05));
+        }
+        assert_eq!(ai.blinded_s, 0.0, "NPC must adapt and recover after ~1.1 s even under steady beam");
+        assert!(ai.light_glare_active);
+
+        // Short 0.5 s break must not re-blind (prevents strobe cheese).
+        for _ in 0..10 {
+            assert!(!step_npc_flashlight_adaptation(&mut ai, false, 0.05));
+        }
+        assert!(!step_npc_flashlight_adaptation(&mut ai, true, 0.05));
+        assert_eq!(ai.blinded_s, 0.0);
+
+        // After 5.0 s out of the beam, eyes dark-adapt and a fresh flash blinds again for ~1.1 s.
+        for _ in 0..100 {
+            assert!(!step_npc_flashlight_adaptation(&mut ai, false, 0.05));
+        }
+        assert!(step_npc_flashlight_adaptation(&mut ai, true, 0.05));
+        assert!(ai.blinded_s > 1.0);
     }
 }

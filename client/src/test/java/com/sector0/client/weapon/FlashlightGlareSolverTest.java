@@ -223,6 +223,66 @@ final class FlashlightGlareSolverTest {
 		assertFalse(WeaponShaderBridge.shouldApplyOcularScopePostFx(true, false, false, true));
 	}
 
+	@Test
+	void tarkovGlareFlashesSharplyFirstSecondThenAdaptsToSteadyFlashlight() {
+		float dt = 1.0f / 60.0f;
+		float glare = 0.0f;
+		float adapt = 0.0f;
+		float peakFirstQuarterSec = 0.0f;
+
+		// First 0.25 s under continuous dark-room beam: sharp blinding spike (> 0.78).
+		for (int i = 0; i < 15; i++) {
+			var step = FlashlightGlareSolver.stepTarkovAdaptation(glare, adapt, 1.0f, false, dt);
+			glare = step.glare01();
+			adapt = step.adaptation01();
+			peakFirstQuarterSec = Math.max(peakFirstQuarterSec, glare);
+		}
+		assertTrue(peakFirstQuarterSec > 0.78f,
+			"expected sharp initial flash peak > 0.78 in first 0.25 s, got " + peakFirstQuarterSec);
+
+		// Continue holding the flashlight on the victim until t = 1.5 s: eyes adapt down to steady diode (~0.34).
+		for (int i = 0; i < 75; i++) {
+			var step = FlashlightGlareSolver.stepTarkovAdaptation(glare, adapt, 1.0f, false, dt);
+			glare = step.glare01();
+			adapt = step.adaptation01();
+		}
+		assertTrue(glare <= 0.37f && glare >= 0.30f,
+			"after 1.5 s continuous beam glare must settle to steady visible flashlight (0.30..0.37), got " + glare);
+		assertTrue(adapt > 0.95f, "pupils must be adapted > 0.95 after 1.5 s, got " + adapt);
+
+		// Brief 0.4 s flick off/on must NOT re-trigger full flash whiteout (anti-strobe).
+		for (int i = 0; i < 24; i++) {
+			var step = FlashlightGlareSolver.stepTarkovAdaptation(glare, adapt, 0.0f, false, dt);
+			glare = step.glare01();
+			adapt = step.adaptation01();
+		}
+		float strobePeak = 0.0f;
+		for (int i = 0; i < 12; i++) {
+			var step = FlashlightGlareSolver.stepTarkovAdaptation(glare, adapt, 1.0f, false, dt);
+			glare = step.glare01();
+			adapt = step.adaptation01();
+			strobePeak = Math.max(strobePeak, glare);
+		}
+		assertTrue(strobePeak < 0.45f, "brief 0.4 s flicker must stay adapted (< 0.45), got " + strobePeak);
+
+		// After 5.0 s in darkness, pupils dark-adapt and a fresh beam triggers another sharp ~1 s flash!
+		for (int i = 0; i < 300; i++) {
+			var step = FlashlightGlareSolver.stepTarkovAdaptation(glare, adapt, 0.0f, false, dt);
+			glare = step.glare01();
+			adapt = step.adaptation01();
+		}
+		assertEquals(0.0f, adapt, 1e-4f, "pupils must fully dark-adapt after 5 s out of light");
+		float reFlashPeak = 0.0f;
+		for (int i = 0; i < 15; i++) {
+			var step = FlashlightGlareSolver.stepTarkovAdaptation(glare, adapt, 1.0f, false, dt);
+			glare = step.glare01();
+			adapt = step.adaptation01();
+			reFlashPeak = Math.max(reFlashPeak, glare);
+		}
+		assertTrue(reFlashPeak > 0.78f,
+			"fresh beam after dark re-adaptation must trigger a new sharp flash > 0.78, got " + reFlashPeak);
+	}
+
 	private static byte[] readResourceBytes(String path) throws IOException {
 		try (var in = FlashlightGlareSolverTest.class.getResourceAsStream(path)) {
 			assertNotNull(in, "Missing resource: " + path);

@@ -156,6 +156,7 @@ public final class WeaponShaderBridge {
 
 	// Stateful pupil glare & near-miss suppression accumulators
 	private static float smoothedGlare01;
+	private static float pupilAdaptation01;
 	private static float glareScreenU = 0.5f;
 	private static float glareScreenV = 0.5f;
 	private static float suppression01;
@@ -301,7 +302,15 @@ public final class WeaponShaderBridge {
 		float lensRadiusNormY,
 		float chromaticEdge
 	) {
-		smoothedGlare01 = FlashlightGlareSolver.stepPupil(smoothedGlare01, targetGlare01, dtS);
+		FlashlightGlareSolver.PupilAdaptationStep glareStep = FlashlightGlareSolver.stepTarkovAdaptation(
+			smoothedGlare01,
+			pupilAdaptation01,
+			targetGlare01,
+			nvgActive,
+			dtS
+		);
+		smoothedGlare01 = glareStep.glare01();
+		pupilAdaptation01 = glareStep.adaptation01();
 		if (targetGlare01 > ACTIVE_EPS && Float.isFinite(targetScreenU) && Float.isFinite(targetScreenV)) {
 			glareScreenU = Math.clamp(targetScreenU, -0.25f, 1.25f);
 			glareScreenV = Math.clamp(targetScreenV, -0.25f, 1.25f);
@@ -604,6 +613,7 @@ public final class WeaponShaderBridge {
 
 	public static void reset() {
 		smoothedGlare01 = 0.0f;
+		pupilAdaptation01 = 0.0f;
 		glareScreenU = 0.5f;
 		glareScreenV = 0.5f;
 		suppression01 = 0.0f;

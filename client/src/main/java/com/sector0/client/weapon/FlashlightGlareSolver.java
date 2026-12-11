@@ -33,6 +33,20 @@ public final class FlashlightGlareSolver {
 	public static final float NVG_GLARE_BOOST = 2.5f;
 	public static final float PUPIL_ATTACK_S = 0.06f;
 	public static final float PUPIL_RECOVERY_S = 0.48f;
+	/** Instant sharp blinding sting when dark-adapted eyes get hit by a bright beam (~45 ms). */
+	public static final float TARKOV_FLASH_ATTACK_S = 0.045f;
+	/** Smooth decay as constricted pupils settle down to the steady flashlight diode (~0.24 s). */
+	public static final float TARKOV_FLASH_DECAY_S = 0.24f;
+	/** Duration (~0.95 s) of continuous exposure for pupils to adapt out of initial flash whiteout. */
+	public static final float PUPIL_LIGHT_ADAPT_S = 0.95f;
+	/** Duration (~4.5 s) in darkness for eyes to dark-adapt again so a fresh flash can re-blind. */
+	public static final float PUPIL_DARK_READAPT_S = 4.5f;
+	/** Steady localized glare fraction once eyes adapt (visible bright flashlight, no screen whiteout). */
+	public static final float ADAPTED_STEADY_GLARE_FACTOR = 0.34f;
+	/** Slightly stronger localized phosphor bloom under NVG auto-gating. */
+	public static final float ADAPTED_STEADY_NVG_FACTOR = 0.42f;
+	/** Minimum raw glare that triggers pupil constriction instead of ignoring faint daytime glints. */
+	public static final float ADAPT_TRIGGER_THRESHOLD = 0.22f;
 
 	// Calibrated 1000-lumen tactical LED retina saturation gain: yields >0.85 glare at 8 m dark,
 	// <=0.16 at 8 m bright noon daylight, and 1.0 saturation at 15 m under NVG 2.5x boost.
@@ -157,6 +171,14 @@ public final class FlashlightGlareSolver {
 	}
 
 	/**
+	 * Output of one Tarkov-style pupil light/dark adaptation step:
+	 * {@code glare01} drives the shader ({@code >0.36} = transient ~1 s blinding flash veil,
+	 * {@code <=0.36} = steady visible flashlight diode + localized halo), and {@code adaptation01}
+	 * tracks pupil constriction ({@code 0} = dark-adapted, {@code 1} = adapted to beam).
+	 */
+	public record PupilAdaptationStep(float glare01, float adaptation01) {}
+
+	/**
 	 * Asymmetric exponential pupil adaptation: fast {@code 0.06 s} attack when blinded,
 	 * smooth {@code 0.48 s} afterimage decay when turning away or entering cover.
 	 */
@@ -170,6 +192,44 @@ public final class FlashlightGlareSolver {
 		float alpha = 1.0f - (float) Math.exp(-dtS / tau);
 		float next = cur + (tgt - cur) * alpha;
 		return next < 0.001f && tgt <= 0.0f ? 0.0f : Math.clamp(next, 0.0f, 1.0f);
+	}
+
+	/**
+	 * Tarkov-style transient flashlight blinding with real pupil adaptation:
+	 * sudden exposure in darkness triggers a sharp ~1 s blinding flash peak that smoothly decays
+	 * down to a steady visible flashlight glare ({@code ~0.34 * target}) while the beam stays on you.
+	 * Once out of the beam, pupils slowly dark-adapt over {@code ~4.5 s}.
+	 */
+	public static PupilAdaptationStep stepTarkovAdaptation(
+		float currentGlare01,
+		float currentAdapt01,
+		float targetGlare01,
+		boolean nvgActive,
+		float dtS
+	) {
+		float cur = Float.isFinite(currentGlare01) ? Math.clamp(currentGlare01, 0.0f, 1.0f) : 0.0f;
+		float adapt = Float.isFinite(currentAdapt01) ? Math.clamp(currentAdapt01, 0.0f, 1.0f) : 0.0f;
+		float tgt = Float.isFinite(targetGlare01) ? Math.clamp(targetGlare01, 0.0f, 1.0f) : 0.0f;
+		if (!Float.isFinite(dtS) || dtS <= 0.0f) {
+			return new PupilAdaptationStep(cur, adapt);
+		}
+		float clampedDt = Math.min(dtS, 0.25f);
+		float nextAdapt;
+		if (tgt >= ADAPT_TRIGGER_THRESHOLD) {
+			nextAdapt = Math.clamp(adapt + (clampedDt / PUPIL_LIGHT_ADAPT_S) * Math.max(0.65f, tgt), 0.0f, 1.0f);
+		} else {
+			nextAdapt = Math.clamp(adapt - (clampedDt / PUPIL_DARK_READAPT_S), 0.0f, 1.0f);
+		}
+		float steadyFactor = nvgActive ? ADAPTED_STEADY_NVG_FACTOR : ADAPTED_STEADY_GLARE_FACTOR;
+		float flashRemain = (float) Math.pow(1.0f - nextAdapt, 1.6);
+		float effectiveTarget = tgt * (steadyFactor + (1.0f - steadyFactor) * flashRemain);
+		float tau = effectiveTarget > cur ? TARKOV_FLASH_ATTACK_S : TARKOV_FLASH_DECAY_S;
+		float alpha = 1.0f - (float) Math.exp(-clampedDt / tau);
+		float nextGlare = cur + (effectiveTarget - cur) * alpha;
+		if (nextGlare < 0.001f && effectiveTarget <= 0.0f) {
+			nextGlare = 0.0f;
+		}
+		return new PupilAdaptationStep(Math.clamp(nextGlare, 0.0f, 1.0f), nextAdapt);
 	}
 
 	/**

@@ -543,16 +543,19 @@ public final class WeaponOpticReticleRenderer {
 
 		if (glare > WeaponShaderBridge.ACTIVE_EPS) {
 			int baseRgb = nvg ? 0xD8FFE0 : 0xF4FAFF;
-			// Full-screen veiling wash proportional to glare^1.5
-			int washAlpha = Math.clamp(Math.round((float) Math.pow(glare, 1.35) * 0.78f * 255.0f), 0, 225);
+			float steady01 = Math.clamp(glare / 0.36f, 0.0f, 1.0f);
+			float flashT = Math.clamp((glare - 0.36f) / 0.56f, 0.0f, 1.0f);
+			float flash01 = flashT * flashT * (3.0f - 2.0f * flashT);
+			// Full-screen veiling wash ONLY during the initial ~1 s flash before pupil adaptation settles.
+			int washAlpha = Math.clamp(Math.round(flash01 * 0.76f * 255.0f), 0, 215);
 			if (washAlpha > 1) {
 				gfx.fill(0, 0, screenW, screenH, (washAlpha << 24) | baseRgb);
 			}
-			// Intense starburst centered on the projected enemy flashlight lens
+			// Localized bright flashlight starburst (expands during initial flash, settles to compact lens glare).
 			int cx = Math.round(WeaponShaderBridge.glareScreenU() * screenW);
 			int cy = Math.round((1.0f - WeaponShaderBridge.glareScreenV()) * screenH);
-			int starSize = Math.max(48, Math.round(Math.min(screenW, screenH) * (0.35f + 0.95f * glare)));
-			int starAlpha = Math.clamp(Math.round(glare * 255.0f), 0, 255);
+			int starSize = Math.max(40, Math.round(Math.min(screenW, screenH) * (0.18f + 0.20f * steady01 + 0.78f * flash01)));
+			int starAlpha = Math.clamp(Math.round((0.72f * steady01 + 0.28f * flash01) * 255.0f), 0, 255);
 			gfx.blit(
 				GuiPipeline.TEXTURED,
 				GLARE_STARBURST,

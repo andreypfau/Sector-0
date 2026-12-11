@@ -264,24 +264,40 @@ void main() {
         }
     }
 
-    // 5) Tarkov-style blinding flashlight / NVG IR flood radial veiling glare.
+    // 5) Tarkov-style transient ~1 s blinding flashlight flash -> adapted steady localized emitter glare.
+    //    glare <= 0.36 renders only a realistic bright flashlight diode + tight halo (zero screen whiteout);
+    //    glare  > 0.36 adds the sharp first-second retina flash bloom + veiling wash that fades as pupils adapt.
     if (glare > 0.002) {
         vec2 glareCenter = vec2(Glare0.y, Glare0.z);
         vec2 delta = (texCoord - glareCenter) * vec2(aspect, 1.0);
         float d = length(delta);
-
-        float core = exp(-d * d * 7.8);
-        float halo = exp(-d * 1.85) * 0.74;
         float angle = atan(delta.y, delta.x);
-        float streaks = pow(abs(cos(angle * 3.0 + 0.35)), 18.0) * exp(-d * 3.1) * 0.42;
-        float radialMask = clamp(core + halo + streaks, 0.0, 1.25);
+
+        float steady = clamp(glare / 0.36, 0.0, 1.0);
+        float flash = smoothstep(0.36, 0.92, glare);
+
+        // Steady adapted flashlight: crisp bright LED core + tight local halo around enemy muzzle.
+        float steadyCore = exp(-d * d * 42.0);
+        float steadyHalo = exp(-d * 4.4) * 0.36;
+        float steadyStreaks = pow(abs(cos(angle * 3.0 + 0.35)), 24.0) * exp(-d * 5.2) * 0.22;
+        float steadyMask = clamp(steadyCore + steadyHalo + steadyStreaks, 0.0, 1.15);
+
+        // Transient ~1 s initial blinding flash: wide radial flare + screen-wide veiling whiteout.
+        float flashCore = exp(-d * d * 7.2);
+        float flashHalo = exp(-d * 1.55) * 0.86;
+        float flashStreaks = pow(abs(cos(angle * 3.0 + 0.35)), 14.0) * exp(-d * 2.4) * 0.52;
+        float flashRadial = clamp(flashCore + flashHalo + flashStreaks, 0.0, 1.35);
 
         vec3 glareTint = mix(vec3(0.957, 0.980, 1.000), vec3(0.847, 1.000, 0.878), nvgActive);
 
-        // Veiling glare destroys local contrast around the emitter and washes screen floor near 1.0.
-        float veil = clamp(glare * radialMask * 0.92 + glare * glare * 0.38, 0.0, 0.98);
-        vec3 washed = mix(col, glareTint, veil);
-        col = clamp(washed + glareTint * (core * glare * 0.58), 0.0, 1.0);
+        // Brief retina exposure crush during the initial flash spike only.
+        col *= (1.0 - flash * 0.24);
+        float steadyVeil = clamp(steady * steadyMask * 0.72, 0.0, 0.92);
+        float flashVeil = clamp(flash * flashRadial * 0.92 + flash * flash * 0.52, 0.0, 0.97);
+        float totalVeil = clamp(max(steadyVeil, flashVeil), 0.0, 0.98);
+        vec3 washed = mix(col, glareTint, totalVeil);
+        float hotCore = steadyCore * steady * 0.42 + flashCore * flash * 0.55;
+        col = clamp(washed + glareTint * hotCore, 0.0, 1.0);
     }
 
     // 6) Block 5 Infantry Binocular P43 Green-Phosphor Ocular Tube NVG (runs unconditionally even at ShaderTier.OFF
