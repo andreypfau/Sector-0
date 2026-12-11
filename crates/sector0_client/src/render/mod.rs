@@ -1,17 +1,31 @@
+pub mod atmosphere;
 pub mod config;
 pub mod decal_pass;
 pub mod depth_copy;
 pub mod geo_gbuffer;
 pub mod hdr_lighting;
 pub mod light_cluster;
+pub mod post_chain;
 pub mod shadow_pass;
 pub mod vfx_pass;
 pub mod water_pass;
 
+use std::path::PathBuf;
+
 use bevy::prelude::*;
 use mcrs_minecraft_render::{DrawMask, QuadCull};
 
+use self::atmosphere::Sector0AtmospherePlugin;
 use self::config::Sector0RenderConfig;
+use self::decal_pass::Sector0DecalPassPlugin;
+use self::depth_copy::Sector0DepthCopyPlugin;
+use self::geo_gbuffer::Sector0GeoGBufferPlugin;
+use self::hdr_lighting::Sector0HdrLightingPlugin;
+use self::light_cluster::Sector0LightClusterPlugin;
+use self::post_chain::Sector0PostChainPlugin;
+use self::shadow_pass::Sector0ShadowPassPlugin;
+use self::vfx_pass::Sector0VfxPassPlugin;
+use self::water_pass::Sector0WaterRenderPlugin;
 
 /// `DrawMask` bits 0..=3 keep opaque + cutout terrain while masking bits 4..=5 (`Pass::Translucent`).
 pub const DRAW_MASK_OPAQUE_ONLY: u32 = 0x0F;
@@ -25,6 +39,32 @@ impl Plugin for Sector0RenderConfigPlugin {
         app.init_resource::<Sector0RenderConfig>()
             .add_systems(Update, cycle_preset_on_f8)
             .add_systems(PostUpdate, (lock_quad_cull, sync_mcrs_draw_mask));
+    }
+}
+
+/// Complete Slice 1 native Rust `wgpu 30` graphics, shadow, lighting, water, decal, VFX,
+/// and HDR post-processing pipeline layered cleanly onto `PfauLabs/mcrs` with zero fork.
+pub struct Sector0GraphicsPlugin {
+    pub assets_root: PathBuf,
+}
+
+impl Plugin for Sector0GraphicsPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_plugins((
+            Sector0RenderConfigPlugin,
+            Sector0AtmospherePlugin,
+            Sector0DepthCopyPlugin,
+            Sector0GeoGBufferPlugin {
+                assets_root: self.assets_root.clone(),
+            },
+            Sector0LightClusterPlugin,
+            Sector0ShadowPassPlugin,
+            Sector0HdrLightingPlugin,
+            Sector0DecalPassPlugin,
+            Sector0WaterRenderPlugin,
+            Sector0VfxPassPlugin,
+            Sector0PostChainPlugin,
+        ));
     }
 }
 

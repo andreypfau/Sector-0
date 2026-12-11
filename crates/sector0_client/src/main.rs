@@ -29,10 +29,9 @@ use mcrs_minecraft_environment::AdvanceTime;
 use mcrs_minecraft_mesh::SECTION_SIZE;
 use mcrs_minecraft_network::client::{ClientNetworkPlugin, JoinRequest};
 use sector0_client::audio::Sector0AudioPlugin;
-use sector0_client::post_process::Sector0PostProcessPlugin;
 use sector0_client::protocol_bridge::{SECTOR0_GAME_CLIENTBOUND, Sector0ProtocolPlugin};
 use sector0_client::qa_bridge::Sector0QaBridgePlugin;
-use sector0_client::vehicle_render::Sector0VehicleRenderPlugin;
+use sector0_client::render::Sector0GraphicsPlugin;
 
 struct CliArgs {
     server: String,
@@ -350,8 +349,7 @@ fn main() -> AppExit {
 
     app.add_plugins((
         Sector0ProtocolPlugin,
-        Sector0VehicleRenderPlugin { assets_root },
-        Sector0PostProcessPlugin,
+        Sector0GraphicsPlugin { assets_root },
         Sector0AudioPlugin {
             sounds_root,
             muted: cli.muted || cli.offscreen.is_some(),

@@ -16,10 +16,14 @@ use mcrs_minecraft_protocol_game::serverbound::ServerboundChatCommand;
 use serde::{Deserialize, Serialize};
 
 use crate::audio::{AudioMetrics, PlaySoundRequest};
-use crate::post_process::Sector0PostSettings;
 use crate::protocol_bridge::Sector0ClientWorldState;
+use crate::render::atmosphere::Sector0AtmosphereState;
+use crate::render::config::{OpticsMode, Sector0RenderConfig, Sector0ShaderPreset};
+use crate::render::decal_pass::Sector0DecalStore;
+use crate::render::light_cluster::{DynamicLightInput, Sector0DynamicLights};
+use crate::render::vfx_pass::Sector0VfxPool;
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum QaCommand {
     State,
@@ -33,10 +37,35 @@ enum QaCommand {
         #[serde(default = "default_sound")]
         sound: String,
     },
-    SetPostFx {
-        enabled: bool,
+    SetPreset {
+        preset: String,
+    },
+    SetOptics {
+        optics: String,
+    },
+    SetStatusFx {
         #[serde(default)]
         concussion: Option<f32>,
+        #[serde(default)]
+        medical_desat: Option<f32>,
+        #[serde(default)]
+        uav_signal: Option<f32>,
+    },
+    ForceHeadlights {
+        enabled: bool,
+    },
+    SpawnTestLights {
+        pos: [f64; 3],
+        #[serde(default = "default_light_count")]
+        count: usize,
+        #[serde(default = "default_light_radius")]
+        radius: f32,
+    },
+    ClearTestLights,
+    TriggerBlast {
+        pos: [f64; 3],
+        #[serde(default = "default_blast_radius")]
+        radius: f32,
     },
     Look {
         yaw: f32,
@@ -47,6 +76,15 @@ enum QaCommand {
 
 fn default_sound() -> String {
     "abrams/cannon_120mm_ext.ogg".to_owned()
+}
+fn default_light_count() -> usize {
+    12
+}
+fn default_light_radius() -> f32 {
+    16.0
+}
+fn default_blast_radius() -> f32 {
+    4.5
 }
 
 #[derive(Serialize)]
@@ -72,7 +110,12 @@ struct QaStateResponse {
     vehicle_states_received: u64,
     last_message_kind: String,
     vehicles: Vec<QaVehicleSummary>,
-    post_fx_enabled: bool,
+    preset: String,
+    optics: String,
+    active_particles: usize,
+    active_decals: usize,
+    active_test_lights: usize,
+    headlights_forced: bool,
     audio_backend_ready: bool,
     sounds_played_total: u64,
     cached_clips: usize,
@@ -164,7 +207,11 @@ fn process_qa_requests(
     time: Res<Time>,
     mut inbox: ResMut<QaBridgeInbox>,
     world_state: Res<Sector0ClientWorldState>,
-    mut post_fx: ResMut<Sector0PostSettings>,
+    mut render_cfg: ResMut<Sector0RenderConfig>,
+    mut lights: ResMut<Sector0DynamicLights>,
+    mut decals: ResMut<Sector0DecalStore>,
+    mut vfx: ResMut<Sector0VfxPool>,
+    mut atm: ResMut<Sector0AtmosphereState>,
     audio_metrics: Res<AudioMetrics>,
     mut sound_requests: MessageWriter<PlaySoundRequest>,
     mut connections: Query<&mut ClientConnection>,
@@ -214,7 +261,12 @@ fn process_qa_requests(
                     vehicle_states_received: world_state.vehicle_states_received,
                     last_message_kind: world_state.last_message_kind.clone(),
                     vehicles,
-                    post_fx_enabled: post_fx.enabled,
+                    preset: render_cfg.preset.as_str().to_owned(),
+                    optics: render_cfg.optics.as_str().to_owned(),
+                    active_particles: vfx.particles.len(),
+                    active_decals: decals.decals.len(),
+                    active_test_lights: lights.test_lights.len(),
+                    headlights_forced: lights.force_vehicle_headlights,
                     audio_backend_ready: audio_metrics.backend_ready,
                     sounds_played_total: audio_metrics.sounds_played_total,
                     cached_clips: audio_metrics.cached_clips,
@@ -258,17 +310,78 @@ fn process_qa_requests(
                 });
                 r#"{"ok":true}"#.to_owned()
             }
-            QaCommand::SetPostFx {
-                enabled,
-                concussion,
-            } => {
-                post_fx.enabled = enabled;
-                if let Some(c) = concussion
-                    && c.is_finite()
-                {
-                    post_fx.concussion_strength = c.clamp(0.0, 1.0);
+            QaCommand::SetPreset { preset } => match Sector0ShaderPreset::parse(&preset) {
+                Some(p) => {
+                    render_cfg.preset = p;
+                    format!(r#"{{"ok":true,"preset":"{}"}}"#, p.as_str())
                 }
+                None => format!(r#"{{"ok":false,"error":"unknown preset {preset}"}}"#),
+            },
+            QaCommand::SetOptics { optics } => match OpticsMode::parse(&optics) {
+                Some(o) => {
+                    render_cfg.optics = o;
+                    format!(r#"{{"ok":true,"optics":"{}"}}"#, o.as_str())
+                }
+                None => format!(r#"{{"ok":false,"error":"unknown optics {optics}"}}"#),
+            },
+            QaCommand::SetStatusFx {
+                concussion,
+                medical_desat,
+                uav_signal,
+            } => {
+                if let Some(v) = concussion {
+                    render_cfg.concussion_strength = v;
+                }
+                if let Some(v) = medical_desat {
+                    render_cfg.medical_desat = v;
+                }
+                if let Some(v) = uav_signal {
+                    render_cfg.uav_signal_noise = v;
+                }
+                render_cfg.sanitize();
                 r#"{"ok":true}"#.to_owned()
+            }
+            QaCommand::ForceHeadlights { enabled } => {
+                lights.force_vehicle_headlights = enabled;
+                r#"{"ok":true}"#.to_owned()
+            }
+            QaCommand::SpawnTestLights { pos, count, radius } => {
+                let n = count.clamp(1, 200);
+                let r = radius.clamp(2.0, 60.0);
+                for i in 0..n {
+                    let angle = (i as f64 / n as f64) * std::f64::consts::TAU;
+                    let ring_r = 4.0 + (i % 4) as f64 * 2.5;
+                    let p = [
+                        pos[0] + angle.cos() * ring_r,
+                        pos[1] + 1.8,
+                        pos[2] + angle.sin() * ring_r,
+                    ];
+                    let color = match i % 3 {
+                        0 => [1.0, 0.55, 0.20],
+                        1 => [0.25, 0.72, 1.0],
+                        _ => [1.0, 0.92, 0.65],
+                    };
+                    lights
+                        .test_lights
+                        .push(DynamicLightInput::point(p, r, color, 4.5));
+                }
+                format!(
+                    r#"{{"ok":true,"total_test_lights":{}}}"#,
+                    lights.test_lights.len()
+                )
+            }
+            QaCommand::ClearTestLights => {
+                lights.test_lights.clear();
+                r#"{"ok":true}"#.to_owned()
+            }
+            QaCommand::TriggerBlast { pos, radius } => {
+                vfx.spawn_explosion(pos, radius, Some(&mut lights), Some(&mut decals));
+                atm.push_shock_ring(pos, radius * 2.5);
+                format!(
+                    r#"{{"ok":true,"particles":{},"decals":{}}}"#,
+                    vfx.particles.len(),
+                    decals.decals.len()
+                )
             }
             QaCommand::Look { yaw, pitch } => {
                 if yaw.is_finite() && pitch.is_finite() {
@@ -284,5 +397,26 @@ fn process_qa_requests(
             }
         };
         let _ = req.reply.send(reply);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_all_qa_graphics_commands() {
+        let cases = [
+            r#"{"op":"set_preset","preset":"high"}"#,
+            r#"{"op":"set_optics","optics":"flir_whot"}"#,
+            r#"{"op":"force_headlights","enabled":true}"#,
+            r#"{"op":"spawn_test_lights","pos":[0.0,-59.0,8.0],"count":48}"#,
+            r#"{"op":"trigger_blast","pos":[0.0,-60.0,6.0],"radius":5.0}"#,
+            r#"{"op":"set_status_fx","concussion":0.5,"medical_desat":0.3,"uav_signal":0.2}"#,
+        ];
+        for raw in cases {
+            let parsed: Result<QaCommand, _> = serde_json::from_str(raw);
+            assert!(parsed.is_ok(), "failed to parse {raw}: {parsed:?}");
+        }
     }
 }

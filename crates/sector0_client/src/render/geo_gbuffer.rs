@@ -23,7 +23,9 @@ use crate::geo_mesh::{
 use crate::protocol_bridge::{ClientVehicleRecord, Sector0ClientWorldState};
 use crate::render::config::Sector0RenderConfig;
 use crate::render::depth_copy::Sector0DepthCopy;
-use crate::vehicle_render::Sector0AssetsRoot;
+
+#[derive(Resource, Clone)]
+pub struct Sector0AssetsRoot(pub PathBuf);
 
 const INITIAL_INSTANCE_CAP: usize = 128;
 const INITIAL_BONE_CAP: usize = 128 * MAX_VEHICLE_BONES;
