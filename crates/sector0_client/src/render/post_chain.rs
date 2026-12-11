@@ -58,7 +58,7 @@ struct BloomMip {
 }
 
 #[derive(Resource, Default)]
-struct ExtractedPostFrame {
+pub(crate) struct ExtractedPostFrame {
     config: Sector0RenderConfig,
     atm: Sector0AtmosphereState,
     cam_world_y: f32,
@@ -66,7 +66,7 @@ struct ExtractedPostFrame {
 }
 
 #[derive(Resource)]
-struct PostChainGpu {
+pub(crate) struct PostChainGpu {
     bloom_extract_pipe: wgpu::RenderPipeline,
     bloom_down_pipe: wgpu::RenderPipeline,
     bloom_up_pipe: wgpu::RenderPipeline,
@@ -383,7 +383,7 @@ fn ensure_final_pipeline(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_post_chain(
+pub(crate) fn run_post_chain(
     mut commands: Commands,
     view: ViewQuery<&ViewTarget>,
     extracted: Res<ExtractedPostFrame>,

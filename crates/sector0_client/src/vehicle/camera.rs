@@ -1,0 +1,340 @@
+use bevy::camera::CameraUpdateSystems;
+use bevy::prelude::*;
+use glam::{DVec3, Quat, Vec3};
+use mcrs_minecraft_block::definition::Blocks;
+use mcrs_minecraft_client::camera::{FovOptions, PlayerCamera};
+use mcrs_minecraft_client_world::column_store::ColumnStore;
+use mcrs_minecraft_client_world::player::look_direction;
+use mcrs_minecraft_render::CameraOrigin;
+use sector0_data::vehicle::{SeatRole, VehicleSpec};
+
+use crate::protocol_bridge::{ClientVehicleRecord, Sector0ClientWorldState};
+use crate::vehicle::catalog::{VehicleSpecCatalog, find_optic_for_seat, find_seat};
+use crate::vehicle::control::{
+    MAX_GUNNER_LEAD_PITCH_DEG, MAX_GUNNER_LEAD_YAW_DEG, VehicleCameraMode, VehicleControlState,
+    mc_look_dir, raycast_solid_voxels, vehicle_hull_quat,
+};
+
+const PIVOT_DAMPING_HZ: f32 = 16.0;
+const CAMERA_WALL_PULLBACK_M: f32 = 0.28;
+
+/// Converts a unit world-space direction into Minecraft `(yaw_deg, pitch_deg)` matching
+/// `mcrs_minecraft_client_world::player::look_direction`.
+#[must_use]
+pub fn dir_to_mc_yaw_pitch(dir: Vec3) -> (f32, f32) {
+    let d = dir.normalize_or_zero();
+    if d.length_squared() < 1e-6 {
+        return (0.0, 0.0);
+    }
+    let yaw_deg = (-d.x).atan2(d.z).to_degrees();
+    let pitch_deg = (-d.y.clamp(-1.0, 1.0)).asin().to_degrees();
+    (yaw_deg, pitch_deg)
+}
+
+#[must_use]
+pub fn mc_orientation(yaw_deg: f32, pitch_deg: f32, roll_rad: f32) -> bevy::math::Quat {
+    let base = Transform::IDENTITY
+        .looking_to(
+            look_direction(yaw_deg, pitch_deg),
+            look_direction(yaw_deg, pitch_deg - 90.0),
+        )
+        .rotation;
+    if roll_rad.abs() > 1e-5 {
+        base * bevy::math::Quat::from_rotation_z(roll_rad)
+    } else {
+        base
+    }
+}
+
+#[must_use]
+pub fn wrap_deg_180(deg: f32) -> f32 {
+    let mut d = (deg + 180.0).rem_euclid(360.0) - 180.0;
+    if d < -180.0 {
+        d += 360.0;
+    }
+    d
+}
+
+/// Computes live world-space boresight direction and world-space optic origin for a vehicle seat.
+#[must_use]
+pub fn vehicle_boresight_pose(
+    rec: &ClientVehicleRecord,
+    spec: Option<&VehicleSpec>,
+    seat_id: &str,
+    hunter_killer_active: bool,
+) -> (DVec3, Vec3, bool) {
+    let hull_pos = DVec3::from_array(rec.smooth_pos());
+    let hull_rot = vehicle_hull_quat(rec);
+    let u = spec
+        .map(|s| s.units_per_meter)
+        .filter(|u| u.is_finite() && *u > 0.0)
+        .unwrap_or(16.0);
+
+    let seat_role = spec
+        .and_then(|s| find_seat(s, seat_id))
+        .map(|s| s.role)
+        .unwrap_or(SeatRole::DriverMain);
+
+    let is_rcws = seat_role == SeatRole::RcwsMg && !hunter_killer_active;
+    let is_commander = seat_role == SeatRole::CommanderSight || hunter_killer_active;
+
+    let turret_yaw = rec.smooth_turret_yaw_rad();
+    let turret_pitch = rec.smooth_turret_pitch_rad();
+    // World-space right-handed turret rotation matching `sector0_vehicle_physics::turret`.
+    let turret_rel_rot = Quat::from_rotation_y(turret_yaw);
+    let turret_rot = hull_rot * turret_rel_rot;
+    let gun_rot = turret_rot * Quat::from_rotation_x(turret_pitch);
+    // Approximate turret ring pivot in hull-local meters (matching `turret` bone).
+    let turret_pivot_local = Vec3::new(0.0, 1.45, -0.1875);
+
+    if let Some(optic) = spec.and_then(|s| find_optic_for_seat(s, seat_id, hunter_killer_active)) {
+        let local_m = Vec3::new(-optic.pos[0] / u, optic.pos[1] / u, optic.pos[2] / u);
+        let posed_local = turret_pivot_local + turret_rel_rot * (local_m - turret_pivot_local);
+        let pos = hull_pos + (hull_rot * posed_local).as_dvec3();
+        if is_commander {
+            return (pos, turret_rot * Vec3::NEG_Z, false);
+        }
+        if is_rcws {
+            let rcws_rot = turret_rot
+                * Quat::from_rotation_y(rec.smooth_rcws_yaw_rad())
+                * Quat::from_rotation_x(rec.smooth_rcws_pitch_rad());
+            return (pos, rcws_rot * Vec3::NEG_Z, true);
+        }
+        return (pos, gun_rot * Vec3::NEG_Z, true);
+    }
+
+    let fallback_local = Vec3::new(0.0, 2.35, -0.4);
+    let posed_local = turret_pivot_local + turret_rel_rot * (fallback_local - turret_pivot_local);
+    let pos = hull_pos + (hull_rot * posed_local).as_dvec3();
+    let dir = if is_rcws {
+        (turret_rot
+            * Quat::from_rotation_y(rec.smooth_rcws_yaw_rad())
+            * Quat::from_rotation_x(rec.smooth_rcws_pitch_rad()))
+            * Vec3::NEG_Z
+    } else {
+        gun_rot * Vec3::NEG_Z
+    };
+    (pos, dir, !is_commander)
+}
+
+/// Computes deterministic procedural camera shake offsets `(yaw_deg, pitch_deg, roll_rad)` from trauma.
+#[must_use]
+pub fn evaluate_camera_shake(trauma: f32, time_s: f32) -> (f32, f32, f32) {
+    let t = trauma.clamp(0.0, 1.0);
+    let amp = t * t;
+    if amp < 1e-4 {
+        return (0.0, 0.0, 0.0);
+    }
+    let yaw = ((time_s * 37.3).sin() * 0.6 + (time_s * 73.1).cos() * 0.4) * 1.4 * amp;
+    let pitch = ((time_s * 43.7).cos() * 0.65 + (time_s * 89.2).sin() * 0.35) * 1.8 * amp;
+    let roll = ((time_s * 29.5).sin() * 0.7 + (time_s * 61.9).cos() * 0.3) * 0.025 * amp;
+    (yaw, pitch, roll)
+}
+
+/// Overrides `PlayerCamera` strictly after `mcrs::camera::place_camera` and `TransformSystems::Propagate`
+/// (and strictly before `CameraUpdateSystems`) when the local player is seated in a vehicle.
+#[allow(clippy::too_many_arguments)]
+pub fn override_vehicle_camera(
+    time: Res<Time>,
+    fov_options: Option<Res<FovOptions>>,
+    columns: Option<Res<ColumnStore>>,
+    blocks: Option<Res<Blocks>>,
+    world_state: Res<Sector0ClientWorldState>,
+    catalog: Res<VehicleSpecCatalog>,
+    mut ctrl: ResMut<VehicleControlState>,
+    mut origin_res: Option<ResMut<CameraOrigin>>,
+    mut cam_q: Query<(&mut Transform, &mut GlobalTransform, &mut Projection), With<PlayerCamera>>,
+) {
+    let base_fov = fov_options.map(|o| f32::from(o.fov)).unwrap_or(70.0);
+    let Some(vid) = ctrl.seated_vehicle_id else {
+        ctrl.active_fov_deg = base_fov;
+        return;
+    };
+    let Some(rec) = world_state.vehicles.get(&vid) else {
+        ctrl.active_fov_deg = base_fov;
+        return;
+    };
+    let Some((mut tf, mut gtf, mut proj)) = cam_q.iter_mut().next() else {
+        return;
+    };
+
+    let spec = catalog.get(&rec.spec_id);
+    let seat_id = ctrl
+        .seated_seat_id
+        .clone()
+        .unwrap_or_else(|| "driver_main".to_owned());
+    let dt = time.delta_secs().clamp(0.0, 0.1);
+    let (shake_yaw, shake_pitch, shake_roll) =
+        evaluate_camera_shake(ctrl.camera_shake_trauma, ctrl.shake_time_s);
+
+    let (cam_pos, cam_yaw, cam_pitch, cam_roll, out_fov_deg) = if ctrl.first_person_optics {
+        let (optic_pos, bore_dir, boresight_coupled) =
+            vehicle_boresight_pose(rec, spec, &seat_id, ctrl.hunter_killer_active);
+        let zoom = ctrl.current_zoom_factor(&catalog, &rec.spec_id);
+        let fov = (base_fov / zoom.max(1.0)).clamp(1.0, 170.0);
+
+        if boresight_coupled {
+            let (bore_yaw, bore_pitch) = dir_to_mc_yaw_pitch(bore_dir);
+            let lead_y = wrap_deg_180(ctrl.view_yaw_deg - bore_yaw)
+                .clamp(-MAX_GUNNER_LEAD_YAW_DEG, MAX_GUNNER_LEAD_YAW_DEG);
+            let lead_p = (ctrl.view_pitch_deg - bore_pitch)
+                .clamp(-MAX_GUNNER_LEAD_PITCH_DEG, MAX_GUNNER_LEAD_PITCH_DEG);
+            ctrl.gunner_lead_yaw_deg = lead_y;
+            ctrl.gunner_lead_pitch_deg = lead_p;
+            let recoil_deg = ctrl.optic_recoil_kick_rad.to_degrees();
+            (
+                optic_pos,
+                bore_yaw + shake_yaw * 0.35,
+                (bore_pitch - recoil_deg + shake_pitch * 0.35).clamp(-89.0, 89.0),
+                shake_roll * 0.35,
+                fov,
+            )
+        } else {
+            ctrl.gunner_lead_yaw_deg = 0.0;
+            ctrl.gunner_lead_pitch_deg = 0.0;
+            (
+                optic_pos,
+                ctrl.view_yaw_deg + shake_yaw * 0.35,
+                ctrl.view_pitch_deg.clamp(-60.0, 15.0) + shake_pitch * 0.35,
+                shake_roll * 0.35,
+                fov,
+            )
+        }
+    } else if ctrl.camera_mode == VehicleCameraMode::FirstPersonCab {
+        let hull_pos = DVec3::from_array(rec.smooth_pos());
+        let hull_rot = vehicle_hull_quat(rec);
+        let u = spec
+            .map(|s| s.units_per_meter)
+            .filter(|u| u.is_finite() && *u > 0.0)
+            .unwrap_or(16.0);
+        let eye_local = spec
+            .and_then(|s| find_seat(s, &seat_id))
+            .map(|s| Vec3::new(-s.eye_pos[0] / u, s.eye_pos[1] / u, s.eye_pos[2] / u))
+            .unwrap_or(Vec3::new(0.0, 2.0, -1.0));
+        let pos = hull_pos + (hull_rot * eye_local).as_dvec3();
+        let hull_fwd = hull_rot * Vec3::NEG_Z;
+        let (hull_yaw, _) = dir_to_mc_yaw_pitch(hull_fwd);
+        let rel_yaw = wrap_deg_180(ctrl.view_yaw_deg - hull_yaw).clamp(-110.0, 110.0);
+        let rel_rad = rel_yaw.to_radians();
+        let cab_roll = rec.smooth_roll_rad() * rel_rad.cos()
+            - rec.smooth_pitch_rad() * rel_rad.sin()
+            + shake_roll;
+        (
+            pos,
+            hull_yaw + rel_yaw + shake_yaw,
+            ctrl.view_pitch_deg.clamp(-45.0, 50.0) + shake_pitch,
+            cab_roll,
+            base_fov,
+        )
+    } else {
+        // 3P Orbit (Back or Front) with damped pivot + voxel wall pullback.
+        let hull_pos = DVec3::from_array(rec.smooth_pos());
+        let hull_rot = vehicle_hull_quat(rec);
+        let target_pivot = if rec.smooth_roll_rad().abs() > 0.45 {
+            hull_pos + DVec3::Y * 2.6
+        } else {
+            hull_pos + (hull_rot * Vec3::new(0.0, 3.3, 0.0)).as_dvec3()
+        };
+        let pivot = match ctrl.damped_orbit_pivot {
+            Some(prev) if prev.distance_squared(target_pivot) <= 16.0 => {
+                let alpha = f64::from(1.0 - (-PIVOT_DAMPING_HZ * dt).exp());
+                prev.lerp(target_pivot, alpha)
+            }
+            _ => target_pivot,
+        };
+        ctrl.damped_orbit_pivot = Some(pivot);
+
+        let (orbit_yaw, orbit_pitch) = match ctrl.camera_mode {
+            VehicleCameraMode::ThirdPersonFront => (
+                (ctrl.view_yaw_deg + 180.0).rem_euclid(360.0),
+                (-ctrl.view_pitch_deg).clamp(-75.0, 75.0),
+            ),
+            _ => (ctrl.view_yaw_deg, ctrl.view_pitch_deg.clamp(-75.0, 75.0)),
+        };
+        let look = mc_look_dir(orbit_yaw, orbit_pitch).normalize_or_zero();
+        let desired_dist = ctrl.third_person_orbit_dist_m;
+        let back_dir = -look;
+        let clipped_dist = if let (Some(cols), Some(blks)) = (columns.as_deref(), blocks.as_deref())
+        {
+            raycast_solid_voxels(pivot, back_dir, desired_dist, cols, blks)
+                .map(|hit| (hit.distance(pivot) as f32 - CAMERA_WALL_PULLBACK_M).max(1.2))
+                .unwrap_or(desired_dist)
+        } else {
+            desired_dist
+        };
+        let pos = pivot + (back_dir * clipped_dist).as_dvec3();
+        (
+            pos,
+            orbit_yaw + shake_yaw,
+            (orbit_pitch + shake_pitch).clamp(-88.0, 88.0),
+            shake_roll,
+            base_fov,
+        )
+    };
+
+    if !cam_pos.is_finite() || !cam_yaw.is_finite() || !cam_pitch.is_finite() {
+        return;
+    }
+
+    let placed = Transform {
+        translation: bevy::math::Vec3::new(cam_pos.x as f32, cam_pos.y as f32, cam_pos.z as f32),
+        rotation: mc_orientation(cam_yaw, cam_pitch, cam_roll),
+        scale: bevy::math::Vec3::ONE,
+    };
+    *tf = placed;
+    *gtf = GlobalTransform::from(placed);
+    if let Some(ref mut origin) = origin_res {
+        origin.set_if_neq(CameraOrigin::of(bevy::math::DVec3::new(
+            cam_pos.x, cam_pos.y, cam_pos.z,
+        )));
+    }
+    if let Projection::Perspective(ref mut perspective) = *proj {
+        perspective.fov = out_fov_deg.to_radians();
+    }
+
+    ctrl.active_fov_deg = out_fov_deg;
+    ctrl.last_camera_world_pos = cam_pos;
+    ctrl.last_camera_forward = mc_look_dir(cam_yaw, cam_pitch).normalize_or_zero();
+}
+
+pub fn register_vehicle_camera(app: &mut App) {
+    app.add_systems(
+        PostUpdate,
+        override_vehicle_camera
+            .after(TransformSystems::Propagate)
+            .before(CameraUpdateSystems),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dir_to_mc_yaw_pitch_roundtrips_with_mcrs_look_direction() {
+        for (yaw, pitch) in [
+            (0.0_f32, 0.0_f32),
+            (45.0, -15.0),
+            (-120.0, 25.0),
+            (180.0, 0.0),
+            (90.0, -45.0),
+        ] {
+            let dir = mc_look_dir(yaw, pitch).normalize();
+            let (ry, rp) = dir_to_mc_yaw_pitch(dir);
+            let dir2 = mc_look_dir(ry, rp).normalize();
+            assert!(
+                (dir - dir2).length() < 1e-4,
+                "roundtrip mismatch for ({yaw}, {pitch}): {dir:?} vs {dir2:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn camera_shake_is_zero_at_zero_trauma_and_bounded_at_one() {
+        assert_eq!(evaluate_camera_shake(0.0, 1.5), (0.0, 0.0, 0.0));
+        let (y, p, r) = evaluate_camera_shake(1.0, 2.3);
+        assert!(y.abs() <= 1.5);
+        assert!(p.abs() <= 1.9);
+        assert!(r.abs() <= 0.03);
+    }
+}

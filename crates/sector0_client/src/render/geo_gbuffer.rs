@@ -18,11 +18,13 @@ use sector0_data::vehicle::VehicleSpec;
 
 use crate::geo_mesh::{
     BakedGeoMesh, GeoVertex, MAX_VEHICLE_BONES, VehicleBoneRoles, bake_geo_model,
-    evaluate_bone_matrices, resolve_vehicle_bone_roles, vehicle_hull_matrix,
+    evaluate_bone_matrices, evaluate_detached_turret_matrices, resolve_vehicle_bone_roles,
+    vehicle_hull_matrix,
 };
-use crate::protocol_bridge::{ClientVehicleRecord, Sector0ClientWorldState};
+use crate::protocol_bridge::{ClientVehicleRecord, DetachedTurretRecord, Sector0ClientWorldState};
 use crate::render::config::Sector0RenderConfig;
 use crate::render::depth_copy::Sector0DepthCopy;
+use crate::vehicle::control::VehicleControlState;
 
 #[derive(Resource, Clone)]
 pub struct Sector0AssetsRoot(pub PathBuf);
@@ -131,11 +133,21 @@ struct ExtractedVehicleEntry {
     sky_light_240: f32,
 }
 
+#[derive(Clone, Debug)]
+struct ExtractedDetachedTurretEntry {
+    record: DetachedTurretRecord,
+    block_light_240: f32,
+    sky_light_240: f32,
+}
+
 #[derive(Resource, Default)]
 pub(crate) struct ExtractedGeoFrame {
     vehicles: Vec<ExtractedVehicleEntry>,
+    detached_turrets: Vec<ExtractedDetachedTurretEntry>,
     assets_root: PathBuf,
     config: Sector0RenderConfig,
+    /// Local vehicle hidden in 1P optics camera draws (still casts shadows in `shadow_pass`).
+    hidden_1p_vehicle_id: Option<u32>,
 }
 
 #[derive(Resource)]
@@ -245,11 +257,12 @@ pub fn pack_vehicle_instances(
             .get(&record.vehicle_id)
             .copied()
             .unwrap_or(hull_mat);
-        let hull_normal_mat = Mat4::from_quat(
-            Quat::from_rotation_y(-record.yaw_rad)
-                * Quat::from_rotation_x(record.pitch_rad)
-                * Quat::from_rotation_z(record.roll_rad),
-        );
+        let hull_normal_mat = Mat4::from_quat(Quat::from_euler(
+            glam::EulerRot::YXZ,
+            record.smooth_yaw_rad(),
+            record.smooth_pitch_rad(),
+            record.smooth_roll_rad(),
+        ));
 
         let inst_idx = instances.len() as u32;
         instances.push(GeoInstanceGpu {
@@ -307,12 +320,17 @@ impl Plugin for Sector0GeoGBufferPlugin {
 
 fn extract_geo_frame(main: Res<MainWorld>, mut extracted: ResMut<ExtractedGeoFrame>) {
     extracted.vehicles.clear();
+    extracted.detached_turrets.clear();
     if let Some(root) = main.get_resource::<Sector0AssetsRoot>() {
         extracted.assets_root = root.0.clone();
     }
     if let Some(cfg) = main.get_resource::<Sector0RenderConfig>() {
         extracted.config = *cfg;
     }
+    extracted.hidden_1p_vehicle_id = main
+        .get_resource::<VehicleControlState>()
+        .filter(|c| c.first_person_optics)
+        .and_then(|c| c.seated_vehicle_id);
     let columns = main.get_resource::<ColumnStore>();
     if let Some(world_state) = main.get_resource::<Sector0ClientWorldState>() {
         let mut records: Vec<&ClientVehicleRecord> = world_state.vehicles.values().collect();
@@ -324,6 +342,20 @@ fn extract_geo_frame(main: Res<MainWorld>, mut extracted: ResMut<ExtractedGeoFra
                 block_light_240: block_l,
                 sky_light_240: sky_l,
             });
+        }
+        let mut turrets: Vec<&DetachedTurretRecord> =
+            world_state.detached_turrets.values().collect();
+        turrets.sort_by_key(|t| t.vehicle_id);
+        for td in turrets {
+            let pos = [td.state.pos.x, td.state.pos.y, td.state.pos.z];
+            let (block_l, sky_l) = sample_voxel_light(columns, pos);
+            extracted
+                .detached_turrets
+                .push(ExtractedDetachedTurretEntry {
+                    record: td.clone(),
+                    block_light_240: block_l,
+                    sky_light_240: sky_l,
+                });
         }
     }
 }
@@ -735,17 +767,27 @@ fn prepare_geo_gpu_buffers(
     };
 
     let wgpu_queue: &wgpu::Queue = &queue;
-    for entry in &extracted.vehicles {
-        if !reg.assets.contains_key(&entry.record.spec_id) {
+    for spec_id in extracted
+        .vehicles
+        .iter()
+        .map(|e| e.record.spec_id.as_str())
+        .chain(
+            extracted
+                .detached_turrets
+                .iter()
+                .map(|t| t.record.spec_id.as_str()),
+        )
+    {
+        if !reg.assets.contains_key(spec_id) {
             let loaded = load_geo_asset(
                 wgpu_dev,
                 wgpu_queue,
                 &reg.texture_layout,
                 &reg.sampler,
                 &extracted.assets_root,
-                &entry.record.spec_id,
+                spec_id,
             );
-            reg.assets.insert(entry.record.spec_id.clone(), loaded);
+            reg.assets.insert(spec_id.to_owned(), loaded);
         }
     }
 
@@ -775,8 +817,55 @@ fn prepare_geo_gpu_buffers(
         .map(|e| (e.record.clone(), e.block_light_240, e.sky_light_240))
         .collect();
 
-    let (instances, bones_flat, batches) =
+    let (mut instances, mut bones_flat, mut batches) =
         pack_vehicle_instances(&vehicle_tuples, &mesh_refs, &reg.prev_hulls, cam_sec);
+
+    // Append blown-off detached turrets using the exact same baked geo mesh & GPU skinning path.
+    for td_entry in &extracted.detached_turrets {
+        let Some((baked, roles)) = mesh_refs.get(&td_entry.record.spec_id) else {
+            continue;
+        };
+        let bone_mats = evaluate_detached_turret_matrices(baked, roles);
+        let bone_offset = bones_flat.len() as u32;
+        if bone_mats.is_empty() {
+            bones_flat.push(Mat4::IDENTITY.to_cols_array_2d());
+        } else {
+            for m in &bone_mats {
+                bones_flat.push(m.to_cols_array_2d());
+            }
+        }
+        let st = td_entry.record.state;
+        let rel_pos = Vec3::new(
+            (st.pos.x - f64::from(cam_sec[0]) * 16.0) as f32,
+            (st.pos.y - f64::from(cam_sec[1]) * 16.0) as f32,
+            (st.pos.z - f64::from(cam_sec[2]) * 16.0) as f32,
+        );
+        let rot = st.rotation();
+        let hull_mat = Mat4::from_rotation_translation(rot, rel_pos);
+        let inst_idx = instances.len() as u32;
+        instances.push(GeoInstanceGpu {
+            hull_from_model: hull_mat.to_cols_array_2d(),
+            prev_hull_from_model: hull_mat.to_cols_array_2d(),
+            hull_normal_mat: Mat4::from_quat(rot).to_cols_array_2d(),
+            meta: [
+                bone_offset,
+                0,
+                0,
+                td_entry.record.vehicle_id.wrapping_add(100_000),
+            ],
+            light_heat: [
+                td_entry.block_light_240.clamp(0.0, 240.0),
+                td_entry.sky_light_240.clamp(0.0, 240.0),
+                0.35,
+                0.0,
+            ],
+        });
+        batches.push(GeoDrawBatch {
+            spec_id: td_entry.record.spec_id.clone(),
+            instance_index: inst_idx,
+            caster_id: td_entry.record.vehicle_id.wrapping_add(100_000),
+        });
+    }
 
     // Update previous hull cache for motion vectors.
     reg.prev_hulls.clear();
@@ -924,6 +1013,9 @@ fn draw_geo_gbuffer(
     pass.set_pipeline(&pipes.gbuffer_pipeline);
     pass.set_bind_group(0, &frame_bg, &[]);
     for batch in &reg.batches {
+        if extracted.hidden_1p_vehicle_id == Some(batch.caster_id) {
+            continue;
+        }
         let Some(Some(asset)) = reg.assets.get(&batch.spec_id) else {
             continue;
         };
@@ -1004,6 +1096,9 @@ pub(crate) fn draw_geo_forward_off(
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, &frame_bg, &[]);
     for batch in &reg.batches {
+        if extracted.hidden_1p_vehicle_id == Some(batch.caster_id) {
+            continue;
+        }
         let Some(Some(asset)) = reg.assets.get(&batch.spec_id) else {
             continue;
         };
@@ -1075,17 +1170,9 @@ mod tests {
                     vehicle_id: id,
                     spec_id: "m1a2_sepv3_abrams".to_owned(),
                     pos: [0.0, -60.0, z],
-                    vel: [0.0; 3],
-                    yaw_rad: 0.0,
-                    pitch_rad: 0.0,
-                    roll_rad: 0.0,
                     turret_yaw_rad: 0.2 * id as f32,
-                    turret_pitch_rad: 0.0,
-                    rcws_yaw_rad: 0.0,
-                    rcws_pitch_rad: 0.0,
-                    destructible_deco_mask: 0,
-                    headlights_on: false,
                     last_tick: 1,
+                    ..ClientVehicleRecord::default()
                 },
                 0.0,
                 240.0,

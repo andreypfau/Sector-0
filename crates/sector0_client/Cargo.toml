@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 sector0_data.workspace = true
 sector0_protocol.workspace = true
+sector0_vehicle_physics.workspace = true
 glam.workspace = true
 bytes.workspace = true
 serde.workspace = true
@@ -51,6 +52,7 @@ mcrs_minecraft_client_jar.workspace = true
 mcrs_minecraft_client_world.workspace = true
 mcrs_minecraft_datapack.workspace = true
 mcrs_minecraft_dimension_environment.workspace = true
+mcrs_minecraft_engine_world.workspace = true
 mcrs_minecraft_environment.workspace = true
 mcrs_minecraft_gui_atlas.workspace = true
 mcrs_minecraft_gui_render.workspace = true

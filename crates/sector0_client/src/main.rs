@@ -37,6 +37,7 @@ use sector0_client::audio::Sector0AudioPlugin;
 use sector0_client::protocol_bridge::{SECTOR0_GAME_CLIENTBOUND, Sector0ProtocolPlugin};
 use sector0_client::qa_bridge::Sector0QaBridgePlugin;
 use sector0_client::render::Sector0GraphicsPlugin;
+use sector0_client::vehicle::Sector0VehiclePlugin;
 
 struct CliArgs {
     server: String,
@@ -356,6 +357,9 @@ fn main() -> AppExit {
 
     app.add_plugins((
         Sector0ProtocolPlugin,
+        Sector0VehiclePlugin {
+            assets_root: Some(assets_root.clone()),
+        },
         Sector0GraphicsPlugin { assets_root },
         Sector0AudioPlugin {
             sounds_root,

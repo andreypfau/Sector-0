@@ -1,0 +1,1224 @@
+use bevy::input::mouse::{AccumulatedMouseMotion, MouseWheel};
+use bevy::prelude::*;
+use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
+use glam::{DVec3, Quat, Vec3};
+use mcrs_minecraft_block::definition::{BlockStateFlags, Blocks};
+use mcrs_minecraft_client_gui::hud_visibility::HudVisibility;
+use mcrs_minecraft_client_world::attack_input::AttackInput;
+use mcrs_minecraft_client_world::column_store::ColumnStore;
+use mcrs_minecraft_client_world::joined_game::JoinedGame;
+use mcrs_minecraft_client_world::movement_input::MovementInput;
+use mcrs_minecraft_client_world::player::{Player, look_direction};
+use mcrs_minecraft_client_world::screen::Screen;
+use mcrs_minecraft_engine_world::entity::physics::{Rotation, Transform as PhysicsTransform};
+use mcrs_minecraft_gui_screen::ScreenStack;
+use mcrs_minecraft_network::client::ClientConnection;
+use mcrs_minecraft_protocol::WritePacket;
+use mcrs_minecraft_protocol_game::MoveFlags;
+use mcrs_minecraft_protocol_game::serverbound::ServerboundMovePlayerRot;
+use mcrs_minecraft_volume::BlockVolume;
+use mcrs_voxel::BlockPos;
+use sector0_data::vehicle::{SeatRole, VehicleSpec};
+use sector0_protocol::messages::{
+    FLAG_ESS_ACTIVE, FLAG_HEADLIGHTS, FLAG_HUNTER_KILLER, FLAG_IR_SPOTLIGHT, FLAG_STABILIZER,
+    LrfPingMsg, OpticMode, SeatActionKind, SeatActionMsg, VehicleInputMsg,
+};
+use sector0_protocol::{ClientMessage, ServerMessage};
+
+use crate::audio::PlaySoundRequest;
+use crate::protocol_bridge::{
+    ClientVehicleRecord, Sector0ClientWorldState, Sector0ServerEvent, send_sector0_client_message,
+};
+use crate::render::config::{OpticsMode, Sector0RenderConfig};
+use crate::vehicle::catalog::{
+    VehicleSpecCatalog, find_optic_for_seat, find_seat, has_hunter_killer, has_ir_spotlight,
+    main_ammo_slot_count,
+};
+
+pub const ENTER_SURFACE_REACH_M: f64 = 2.95;
+pub const MAX_AIM_DISTANCE_M: f32 = 2000.0;
+pub const THIRD_PERSON_PARALLAX_NEAR_M: f32 = 6.0;
+pub const THIRD_PERSON_PARALLAX_FAR_M: f32 = 18.0;
+pub const MIN_ORBIT_DIST_M: f32 = 4.8;
+pub const MAX_ORBIT_DIST_M: f32 = 12.5;
+pub const DEFAULT_ORBIT_DIST_M: f32 = 8.5;
+pub const MAX_GUNNER_LEAD_YAW_DEG: f32 = 18.0;
+pub const MAX_GUNNER_LEAD_PITCH_DEG: f32 = 12.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VehicleCameraMode {
+    #[default]
+    ThirdPersonBack,
+    ThirdPersonFront,
+    FirstPersonCab,
+}
+
+impl VehicleCameraMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ThirdPersonBack => "third_person_back",
+            Self::ThirdPersonFront => "third_person_front",
+            Self::FirstPersonCab => "first_person_cab",
+        }
+    }
+
+    pub const fn is_non_aiming(self) -> bool {
+        matches!(self, Self::ThirdPersonFront | Self::FirstPersonCab)
+    }
+
+    pub const fn cycle(self, has_cab: bool) -> Self {
+        match self {
+            Self::ThirdPersonBack => Self::ThirdPersonFront,
+            Self::ThirdPersonFront => {
+                if has_cab {
+                    Self::FirstPersonCab
+                } else {
+                    Self::ThirdPersonBack
+                }
+            }
+            Self::FirstPersonCab => Self::ThirdPersonBack,
+        }
+    }
+}
+
+/// Optional QA override for driving/firing/optics in headless automated tests.
+#[derive(Clone, Debug, Default)]
+pub struct QaVehicleDriveOverride {
+    pub active: bool,
+    pub throttle: f32,
+    pub steer: f32,
+    pub brake: bool,
+    pub fire_primary: bool,
+    pub fire_secondary: bool,
+    pub aim_world: Option<[f32; 3]>,
+}
+
+#[derive(Resource, Debug)]
+pub struct VehicleControlState {
+    pub seated_vehicle_id: Option<u32>,
+    pub seated_seat_id: Option<String>,
+    pub pending_confirm_timer_s: f32,
+    pub camera_mode: VehicleCameraMode,
+    pub first_person_optics: bool,
+    pub sensor_mode: OpticsMode,
+    pub zoom_index: u8,
+    pub third_person_orbit_dist_m: f32,
+    /// Player view angles while seated (degrees, MC convention: yaw 0=+Z, pitch negative=up).
+    pub view_yaw_deg: f32,
+    pub view_pitch_deg: f32,
+    /// Gunner lead offset relative to live boresight when in 1P gunner optics.
+    pub gunner_lead_yaw_deg: f32,
+    pub gunner_lead_pitch_deg: f32,
+    pub selected_ammo_slot: u8,
+    pub headlights_on: bool,
+    pub stabilizer_on: bool,
+    pub repair_requested: bool,
+    pub ess_on: bool,
+    pub ir_spotlight_on: bool,
+    pub hunter_killer_active: bool,
+    pub free_look_active: bool,
+    pub last_aim_world: [f32; 3],
+    pub input_seq: u32,
+    pub pending_commander_slew: bool,
+    pub optic_recoil_kick_rad: f32,
+    pub optic_smoke_veil_s: f32,
+    pub camera_shake_trauma: f32,
+    pub shake_time_s: f32,
+    /// Active damped 3P orbit pivot in world coordinates.
+    pub damped_orbit_pivot: Option<DVec3>,
+    /// Live FOV vertical degrees computed by vehicle camera for HUD projection.
+    pub active_fov_deg: f32,
+    /// Latest camera-relative view-projection matrix computed by vehicle camera for 3P reticle.
+    pub last_camera_world_pos: DVec3,
+    pub last_camera_forward: Vec3,
+    pub qa_drive: QaVehicleDriveOverride,
+}
+
+impl Default for VehicleControlState {
+    fn default() -> Self {
+        Self {
+            seated_vehicle_id: None,
+            seated_seat_id: None,
+            pending_confirm_timer_s: 0.0,
+            camera_mode: VehicleCameraMode::ThirdPersonBack,
+            first_person_optics: false,
+            sensor_mode: OpticsMode::None,
+            zoom_index: 0,
+            third_person_orbit_dist_m: DEFAULT_ORBIT_DIST_M,
+            view_yaw_deg: 0.0,
+            view_pitch_deg: 0.0,
+            gunner_lead_yaw_deg: 0.0,
+            gunner_lead_pitch_deg: 0.0,
+            selected_ammo_slot: 0,
+            headlights_on: false,
+            stabilizer_on: true,
+            repair_requested: false,
+            ess_on: false,
+            ir_spotlight_on: false,
+            hunter_killer_active: false,
+            free_look_active: false,
+            last_aim_world: [0.0, 0.0, -200.0],
+            input_seq: 0,
+            pending_commander_slew: false,
+            optic_recoil_kick_rad: 0.0,
+            optic_smoke_veil_s: 0.0,
+            camera_shake_trauma: 0.0,
+            shake_time_s: 0.0,
+            damped_orbit_pivot: None,
+            active_fov_deg: 70.0,
+            last_camera_world_pos: DVec3::ZERO,
+            last_camera_forward: Vec3::NEG_Z,
+            qa_drive: QaVehicleDriveOverride::default(),
+        }
+    }
+}
+
+impl VehicleControlState {
+    pub fn is_seated(&self) -> bool {
+        self.seated_vehicle_id.is_some()
+    }
+
+    pub fn unseat_and_reset(&mut self) {
+        self.seated_vehicle_id = None;
+        self.seated_seat_id = None;
+        self.pending_confirm_timer_s = 0.0;
+        self.camera_mode = VehicleCameraMode::ThirdPersonBack;
+        self.first_person_optics = false;
+        self.sensor_mode = OpticsMode::None;
+        self.zoom_index = 0;
+        self.gunner_lead_yaw_deg = 0.0;
+        self.gunner_lead_pitch_deg = 0.0;
+        self.repair_requested = false;
+        self.hunter_killer_active = false;
+        self.free_look_active = false;
+        self.pending_commander_slew = false;
+        self.damped_orbit_pivot = None;
+        self.qa_drive = QaVehicleDriveOverride::default();
+    }
+
+    pub fn seed_toggles_from_vehicle(&mut self, rec: &ClientVehicleRecord) {
+        self.headlights_on = (rec.flags & FLAG_HEADLIGHTS) != 0;
+        self.stabilizer_on = (rec.flags & FLAG_STABILIZER) != 0;
+        self.ess_on = (rec.flags & FLAG_ESS_ACTIVE) != 0;
+        self.ir_spotlight_on = (rec.flags & FLAG_IR_SPOTLIGHT) != 0;
+        self.hunter_killer_active = (rec.flags & FLAG_HUNTER_KILLER) != 0;
+        self.selected_ammo_slot = rec.selected_ammo_slot;
+    }
+
+    pub fn protocol_optic_mode(&self) -> OpticMode {
+        if !self.first_person_optics {
+            return OpticMode::Normal;
+        }
+        match self.sensor_mode {
+            OpticsMode::None => OpticMode::Normal,
+            OpticsMode::Nvg => OpticMode::Nvg,
+            OpticsMode::FlirWhiteHot | OpticsMode::FlirBlackHot => OpticMode::Flir,
+        }
+    }
+
+    pub fn current_zoom_factor(&self, catalog: &VehicleSpecCatalog, spec_id: &str) -> f32 {
+        if !self.first_person_optics {
+            return 1.0;
+        }
+        let Some(spec) = catalog.get(spec_id) else {
+            return 1.0;
+        };
+        let seat_id = self.seated_seat_id.as_deref().unwrap_or("driver_main");
+        let Some(optic) = find_optic_for_seat(spec, seat_id, self.hunter_killer_active) else {
+            return 1.0;
+        };
+        optic
+            .zoom_levels
+            .get(usize::from(self.zoom_index))
+            .or_else(|| optic.zoom_levels.first())
+            .copied()
+            .filter(|z| z.is_finite() && *z >= 1.0)
+            .unwrap_or(1.0)
+    }
+
+    pub fn sanitize_for_seat(&mut self, spec: Option<&VehicleSpec>) {
+        let seat_id = self.seated_seat_id.as_deref().unwrap_or("driver_main");
+        if let Some(s) = spec {
+            let seat = find_seat(s, seat_id);
+            let is_rcws = seat.is_some_and(|sd| sd.role == SeatRole::RcwsMg);
+            let is_cab = seat.is_some_and(|sd| sd.parent_bone == "cab");
+            if is_rcws {
+                self.hunter_killer_active = false;
+            }
+            if !is_cab && self.camera_mode == VehicleCameraMode::FirstPersonCab {
+                self.camera_mode = VehicleCameraMode::ThirdPersonBack;
+            }
+            if let Some(optic) = find_optic_for_seat(s, seat_id, self.hunter_killer_active) {
+                match self.sensor_mode {
+                    OpticsMode::Nvg if !optic.has_nvg => self.sensor_mode = OpticsMode::None,
+                    OpticsMode::FlirWhiteHot | OpticsMode::FlirBlackHot if !optic.has_flir => {
+                        self.sensor_mode = OpticsMode::None;
+                    }
+                    _ => {}
+                }
+                let max_z = optic.zoom_levels.len().saturating_sub(1) as u8;
+                self.zoom_index = self.zoom_index.min(max_z);
+            }
+        }
+    }
+
+    pub fn cycle_sensor_mode(&mut self, has_nvg: bool, has_flir: bool) {
+        let mut modes = vec![OpticsMode::None];
+        if has_nvg {
+            modes.push(OpticsMode::Nvg);
+        }
+        if has_flir {
+            modes.push(OpticsMode::FlirWhiteHot);
+            modes.push(OpticsMode::FlirBlackHot);
+        }
+        let idx = modes
+            .iter()
+            .position(|m| *m == self.sensor_mode)
+            .map(|i| (i + 1) % modes.len())
+            .unwrap_or(0);
+        self.sensor_mode = modes[idx];
+    }
+}
+
+pub fn vehicle_hull_half_extents_m(spec: Option<&VehicleSpec>) -> Vec3 {
+    if let Some(spec) = spec {
+        let u = if spec.units_per_meter.is_finite() && spec.units_per_meter > 0.0 {
+            spec.units_per_meter
+        } else {
+            16.0
+        };
+        Vec3::new(
+            (spec.mobility.hull_half_extents_u[0] / u).max(1.2),
+            (spec.mobility.hull_half_extents_u[1] / u).max(0.9),
+            (spec.mobility.hull_half_extents_u[2] / u).max(2.0),
+        )
+    } else {
+        Vec3::new(1.85, 1.25, 3.85)
+    }
+}
+
+pub fn vehicle_hull_quat(rec: &ClientVehicleRecord) -> Quat {
+    Quat::from_euler(
+        glam::EulerRot::YXZ,
+        rec.smooth_yaw_rad(),
+        rec.smooth_pitch_rad(),
+        rec.smooth_roll_rad(),
+    )
+}
+
+#[must_use]
+pub fn mc_look_dir(yaw_deg: f32, pitch_deg: f32) -> Vec3 {
+    Vec3::from_array(look_direction(yaw_deg, pitch_deg).to_array())
+}
+
+/// Finds the closest boardable vehicle matching server `SEAT_ENTER_OBB_REACH_M` & forward cone.
+#[must_use]
+pub fn find_boardable_vehicle(
+    player_pos: DVec3,
+    look_dir: Vec3,
+    world_state: &Sector0ClientWorldState,
+    catalog: &VehicleSpecCatalog,
+) -> Option<u32> {
+    let eye = player_pos + DVec3::Y * 1.62;
+    let look = look_dir.normalize_or_zero();
+    let mut best: Option<(u32, f64)> = None;
+
+    for (&vid, rec) in &world_state.vehicles {
+        if rec.is_knocked_out() {
+            continue;
+        }
+        let half = vehicle_hull_half_extents_m(catalog.get(&rec.spec_id));
+        let rot = vehicle_hull_quat(rec);
+        let inv_rot = rot.inverse();
+        let vpos = DVec3::from_array(rec.pos);
+        let p_local = inv_rot * (player_pos - vpos).as_vec3();
+        let obb_min = Vec3::new(-half.x, 0.0, -half.z);
+        let obb_max = Vec3::new(half.x, 2.4, half.z);
+        let closest_local = p_local.clamp(obb_min, obb_max);
+        let surface_dist = f64::from((p_local - closest_local).length());
+        if surface_dist > ENTER_SURFACE_REACH_M {
+            continue;
+        }
+
+        let eye_local = inv_rot * (eye - vpos).as_vec3();
+        let nearest_world = vpos + (rot * eye_local.clamp(obb_min, obb_max)).as_dvec3();
+        let to_target = (nearest_world - eye).as_vec3().normalize_or_zero();
+        if look.dot(to_target) < 0.45 && surface_dist > 1.2 {
+            continue;
+        }
+
+        if best.is_none_or(|(_, d)| surface_dist < d) {
+            best = Some((vid, surface_dist));
+        }
+    }
+    best.map(|(id, _)| id)
+}
+
+/// Picks the preferred unoccupied seat when boarding (`shift_held` prefers `RcwsMg`).
+#[must_use]
+pub fn pick_entry_seat(
+    vehicle_id: u32,
+    spec_id: &str,
+    shift_held: bool,
+    world_state: &Sector0ClientWorldState,
+    catalog: &VehicleSpecCatalog,
+) -> Option<String> {
+    let order = catalog.seat_order(spec_id);
+    let spec = catalog.get(spec_id);
+    let preferred_role = if shift_held {
+        SeatRole::RcwsMg
+    } else {
+        SeatRole::DriverMain
+    };
+
+    if let Some(spec) = spec
+        && let Some(seat) = spec.seats.iter().find(|s| {
+            s.role == preferred_role && world_state.seat_occupant(vehicle_id, &s.id).is_none()
+        })
+    {
+        return Some(seat.id.clone());
+    }
+    order
+        .into_iter()
+        .find(|seat_id| world_state.seat_occupant(vehicle_id, seat_id).is_none())
+        .map(str::to_owned)
+}
+
+/// Picks the next unoccupied seat in `step` (`-1` or `+1`) order without exiting the vehicle.
+#[must_use]
+pub fn pick_next_seat(
+    vehicle_id: u32,
+    spec_id: &str,
+    current_seat_id: &str,
+    step: i32,
+    world_state: &Sector0ClientWorldState,
+    catalog: &VehicleSpecCatalog,
+) -> Option<String> {
+    let order = catalog.seat_order(spec_id);
+    let len = order.len();
+    if len <= 1 {
+        return None;
+    }
+    let cur = order
+        .iter()
+        .position(|s| *s == current_seat_id)
+        .unwrap_or(0);
+    for offset in 1..len {
+        let idx = if step >= 0 {
+            (cur + offset) % len
+        } else {
+            (cur + len - offset) % len
+        };
+        let cand = order[idx];
+        if world_state.seat_occupant(vehicle_id, cand).is_none() {
+            return Some(cand.to_owned());
+        }
+    }
+    None
+}
+
+/// Sends a `ServerboundMovePlayerRot` packet so the server immediately knows the player's
+/// current look angles before validating `SeatAction(Enter)` look-cone checks.
+pub fn sync_player_look_to_server(conn: &mut ClientConnection, yaw_deg: f32, pitch_deg: f32) {
+    if !yaw_deg.is_finite() || !pitch_deg.is_finite() {
+        return;
+    }
+    let rot = Rotation::new(yaw_deg, pitch_deg.clamp(-90.0, 90.0));
+    let _ = conn.write_packet_fallible(&ServerboundMovePlayerRot {
+        look: rot.into(),
+        flags: MoveFlags::new().with_on_ground(true),
+    });
+}
+
+/// Sends a `SeatActionMsg` (Enter / SwitchSeat / Exit) and updates optimistic local seat state.
+#[allow(clippy::too_many_arguments)]
+pub fn send_seat_action(
+    conn: &mut ClientConnection,
+    ctrl: &mut VehicleControlState,
+    world_state: &Sector0ClientWorldState,
+    catalog: &VehicleSpecCatalog,
+    kind: SeatActionKind,
+    vehicle_id: u32,
+    seat_id: String,
+    sound_requests: &mut MessageWriter<PlaySoundRequest>,
+) -> Result<(), String> {
+    if kind == SeatActionKind::Enter {
+        sync_player_look_to_server(conn, ctrl.view_yaw_deg, ctrl.view_pitch_deg);
+    }
+    let msg = ClientMessage::SeatAction(SeatActionMsg {
+        kind,
+        vehicle_id,
+        seat_id: seat_id.clone(),
+    });
+    send_sector0_client_message(conn, &msg)?;
+    let spec = world_state
+        .vehicles
+        .get(&vehicle_id)
+        .and_then(|r| catalog.get(&r.spec_id));
+    match kind {
+        SeatActionKind::Enter => {
+            ctrl.seated_vehicle_id = Some(vehicle_id);
+            ctrl.seated_seat_id = Some(seat_id);
+            ctrl.pending_confirm_timer_s = 0.75;
+            ctrl.camera_mode = VehicleCameraMode::ThirdPersonBack;
+            ctrl.first_person_optics = false;
+            ctrl.sensor_mode = OpticsMode::None;
+            ctrl.zoom_index = 0;
+            if let Some(rec) = world_state.vehicles.get(&vehicle_id) {
+                ctrl.seed_toggles_from_vehicle(rec);
+                let aim_fwd = vehicle_hull_quat(rec) * Vec3::NEG_Z;
+                let p = DVec3::from_array(rec.pos) + DVec3::Y * 2.2 + aim_fwd.as_dvec3() * 400.0;
+                ctrl.last_aim_world = [p.x as f32, p.y as f32, p.z as f32];
+            }
+            ctrl.sanitize_for_seat(spec);
+            sound_requests.write(PlaySoundRequest {
+                relative_path: "abrams/hatch_clank.ogg".to_owned(),
+            });
+        }
+        SeatActionKind::SwitchSeat => {
+            ctrl.seated_vehicle_id = Some(vehicle_id);
+            ctrl.seated_seat_id = Some(seat_id);
+            ctrl.pending_confirm_timer_s = 0.75;
+            ctrl.zoom_index = 0;
+            ctrl.gunner_lead_yaw_deg = 0.0;
+            ctrl.gunner_lead_pitch_deg = 0.0;
+            ctrl.sanitize_for_seat(spec);
+            sound_requests.write(PlaySoundRequest {
+                relative_path: "abrams/hatch_clank.ogg".to_owned(),
+            });
+        }
+        SeatActionKind::Exit => {
+            ctrl.unseat_and_reset();
+            // Hold unseated optimistic state briefly until server broadcasts cleared SeatOccupancy.
+            ctrl.pending_confirm_timer_s = 0.75;
+            sound_requests.write(PlaySoundRequest {
+                relative_path: "abrams/hatch_clank.ogg".to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Raycasts through loaded `ColumnStore` solid blocks up to `max_dist_m`.
+pub fn raycast_solid_voxels(
+    origin: DVec3,
+    dir: Vec3,
+    max_dist_m: f32,
+    columns: &ColumnStore,
+    blocks: &Blocks,
+) -> Option<DVec3> {
+    let d = dir.normalize_or_zero();
+    if d.length_squared() < 1e-6 {
+        return None;
+    }
+    let step = 0.5_f32;
+    let mut t = 0.5_f32;
+    while t <= max_dist_m {
+        let p = origin + (d * t).as_dvec3();
+        let bp = BlockPos::new(p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
+        if columns.block(bp).is_ok_and(|state_id| {
+            let flags = blocks.state(state_id).flags;
+            !flags.contains(BlockStateFlags::IS_AIR)
+                && flags.contains(BlockStateFlags::IS_SOLID_RENDER)
+        }) {
+            return Some(p);
+        }
+        t += step;
+    }
+    None
+}
+
+/// Computes `aim_world` matching `Sector0Keybinds.computeAimWorld` (1P boresight / 3P parallax blend).
+pub fn compute_aim_world(
+    rec: &ClientVehicleRecord,
+    ctrl: &VehicleControlState,
+    columns: Option<&ColumnStore>,
+    blocks: Option<&Blocks>,
+) -> [f32; 3] {
+    let dir = mc_look_dir(ctrl.view_yaw_deg, ctrl.view_pitch_deg).normalize_or_zero();
+    let dir = if dir.length_squared() > 1e-6 {
+        dir
+    } else {
+        Vec3::NEG_Z
+    };
+    let hull_pos = DVec3::from_array(rec.smooth_pos());
+    let hull_rot = vehicle_hull_quat(rec);
+    let turret_pivot = hull_pos + (hull_rot * Vec3::new(0.0, 2.25, 0.0)).as_dvec3();
+
+    if ctrl.first_person_optics {
+        let end = turret_pivot + (dir * MAX_AIM_DISTANCE_M).as_dvec3();
+        return [end.x as f32, end.y as f32, end.z as f32];
+    }
+
+    let orbit_pivot = hull_pos + (hull_rot * Vec3::new(0.0, 3.5, 0.0)).as_dvec3();
+    let hit = if let (Some(cols), Some(blks)) = (columns, blocks) {
+        raycast_solid_voxels(orbit_pivot + (dir * 1.5).as_dvec3(), dir, 400.0, cols, blks)
+    } else {
+        None
+    };
+
+    let aim_dir = if let Some(hit_pos) = hit {
+        let delta = (hit_pos - turret_pivot).as_vec3();
+        let horiz = delta.x.hypot(delta.z);
+        let hit_dir = delta.normalize_or_zero();
+        if hit_dir.length_squared() < 1e-6 || horiz <= THIRD_PERSON_PARALLAX_NEAR_M {
+            dir
+        } else if horiz >= THIRD_PERSON_PARALLAX_FAR_M {
+            hit_dir
+        } else {
+            let u = ((horiz - THIRD_PERSON_PARALLAX_NEAR_M)
+                / (THIRD_PERSON_PARALLAX_FAR_M - THIRD_PERSON_PARALLAX_NEAR_M))
+                .clamp(0.0, 1.0);
+            let s = u * u * (3.0 - 2.0 * u);
+            dir.lerp(hit_dir, s).normalize_or_zero()
+        }
+    } else {
+        dir
+    };
+    let end = turret_pivot + (aim_dir * MAX_AIM_DISTANCE_M).as_dvec3();
+    [end.x as f32, end.y as f32, end.z as f32]
+}
+
+/// Reconciles local seat state with authoritative server `SeatOccupancy` & vehicle lifecycle.
+pub fn reconcile_seat_state(
+    time: Res<Time>,
+    mut ctrl: ResMut<VehicleControlState>,
+    world_state: Res<Sector0ClientWorldState>,
+    joined: Query<&JoinedGame>,
+) {
+    let dt = time.delta_secs().clamp(0.0, 0.25);
+    if ctrl.pending_confirm_timer_s > 0.0 {
+        ctrl.pending_confirm_timer_s = (ctrl.pending_confirm_timer_s - dt).max(0.0);
+    }
+    ctrl.optic_recoil_kick_rad *= (-8.5 * dt).exp();
+    ctrl.optic_smoke_veil_s = (ctrl.optic_smoke_veil_s - dt).max(0.0);
+    ctrl.camera_shake_trauma = (ctrl.camera_shake_trauma - dt * 1.8).max(0.0);
+    ctrl.shake_time_s += dt;
+
+    let Some(local_player_id) = joined
+        .iter()
+        .next()
+        .and_then(|j| u32::try_from(j.player_id).ok())
+    else {
+        return;
+    };
+
+    let auth = world_state
+        .find_player_seat(local_player_id)
+        .filter(|(vid, _)| {
+            world_state
+                .vehicles
+                .get(vid)
+                .is_some_and(|rec| !rec.is_knocked_out())
+        });
+
+    let optimistic_matches_auth = match (
+        &auth,
+        ctrl.seated_vehicle_id,
+        ctrl.seated_seat_id.as_deref(),
+    ) {
+        (Some((av, as_id)), Some(ov), Some(os_id)) => *av == ov && as_id == os_id,
+        (None, None, None) => true,
+        _ => false,
+    };
+
+    if optimistic_matches_auth {
+        ctrl.pending_confirm_timer_s = 0.0;
+    } else if ctrl.pending_confirm_timer_s <= 0.0 {
+        match auth {
+            Some((auth_vid, auth_seat)) => {
+                ctrl.seated_vehicle_id = Some(auth_vid);
+                ctrl.seated_seat_id = Some(auth_seat);
+                if let Some(rec) = world_state.vehicles.get(&auth_vid) {
+                    ctrl.seed_toggles_from_vehicle(rec);
+                }
+            }
+            None => {
+                if ctrl.seated_vehicle_id.is_some() {
+                    ctrl.unseat_and_reset();
+                }
+            }
+        }
+    }
+
+    if let Some(vid) = ctrl.seated_vehicle_id {
+        match world_state.vehicles.get(&vid) {
+            None => ctrl.unseat_and_reset(),
+            Some(rec) if rec.is_knocked_out() => ctrl.unseat_and_reset(),
+            _ => {}
+        }
+    }
+}
+
+/// Handles server combat events that drive camera shake & optic recoil kick.
+pub fn handle_vehicle_feedback_events(
+    mut events: MessageReader<Sector0ServerEvent>,
+    mut ctrl: ResMut<VehicleControlState>,
+    world_state: Res<Sector0ClientWorldState>,
+) {
+    let seated_vid = ctrl.seated_vehicle_id;
+    let listener_pos = seated_vid
+        .and_then(|vid| world_state.vehicles.get(&vid))
+        .map(|v| DVec3::from_array(v.pos));
+
+    for ev in events.read() {
+        match &ev.message {
+            ServerMessage::ProjectileSpawn(proj) => {
+                if seated_vid == Some(proj.owner_vehicle_id) && proj.caliber_mm >= 40.0 {
+                    ctrl.optic_recoil_kick_rad = 0.032;
+                    ctrl.optic_smoke_veil_s = 0.75;
+                    ctrl.camera_shake_trauma = (ctrl.camera_shake_trauma + 0.55).min(1.0);
+                }
+            }
+            ServerMessage::BlastWaveEvent(blast) => {
+                if let Some(lp) = listener_pos {
+                    let dist = lp.distance(DVec3::from_array(blast.origin)) as f32;
+                    let radius = (blast.tnt_eq_kg.max(0.5) * 4.0).clamp(8.0, 90.0);
+                    if dist < radius {
+                        let falloff = (1.0 - dist / radius).clamp(0.0, 1.0);
+                        ctrl.camera_shake_trauma =
+                            (ctrl.camera_shake_trauma + 0.75 * falloff).min(1.0);
+                    }
+                }
+            }
+            ServerMessage::VehicleCue(cue)
+                if seated_vid == Some(cue.vehicle_id)
+                    && matches!(
+                        cue.kind,
+                        sector0_protocol::messages::VehicleCueKind::ConcussionNonPen
+                            | sector0_protocol::messages::VehicleCueKind::EraDetonate
+                    ) =>
+            {
+                ctrl.camera_shake_trauma = (ctrl.camera_shake_trauma + 0.65).min(1.0);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Reads vehicle keybinds, mouse look (with 1P optic zoom sensitivity), wheel zoom, and boarding/seat switching.
+#[allow(clippy::too_many_arguments)]
+pub fn poll_vehicle_controls(
+    keys: Res<ButtonInput<KeyCode>>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    mouse_motion: Res<AccumulatedMouseMotion>,
+    mut wheel: MessageReader<MouseWheel>,
+    screens: Option<Res<ScreenStack>>,
+    screen_state: Option<Res<Screen>>,
+    cursor: Query<&CursorOptions, With<PrimaryWindow>>,
+    columns: Option<Res<ColumnStore>>,
+    blocks: Option<Res<Blocks>>,
+    mut player_q: Query<&mut PhysicsTransform, With<Player>>,
+    mut connections: Query<&mut ClientConnection>,
+    world_state: Res<Sector0ClientWorldState>,
+    catalog: Res<VehicleSpecCatalog>,
+    mut ctrl: ResMut<VehicleControlState>,
+    mut sound_requests: MessageWriter<PlaySoundRequest>,
+) {
+    let screen_open = screens.as_ref().is_some_and(|s| !s.is_empty())
+        || screen_state.as_deref().is_some_and(|s| *s != Screen::None);
+    let cursor_grabbed = cursor
+        .iter()
+        .next()
+        .is_some_and(|c| c.grab_mode != CursorGrabMode::None);
+    if screen_open || !cursor_grabbed {
+        ctrl.free_look_active = false;
+        wheel.clear();
+        return;
+    }
+
+    let Some(mut conn) = connections.iter_mut().next() else {
+        ctrl.free_look_active = false;
+        wheel.clear();
+        return;
+    };
+
+    // Boarding / Exit (`E`).
+    if keys.just_pressed(KeyCode::KeyE) {
+        if let (Some(vid), Some(seat_id)) = (ctrl.seated_vehicle_id, ctrl.seated_seat_id.clone()) {
+            let exit_yaw = ctrl.view_yaw_deg;
+            let exit_pitch = ctrl.view_pitch_deg;
+            let _ = send_seat_action(
+                &mut conn,
+                &mut ctrl,
+                &world_state,
+                &catalog,
+                SeatActionKind::Exit,
+                vid,
+                seat_id,
+                &mut sound_requests,
+            );
+            if let Some(mut ptf) = player_q.iter_mut().next() {
+                ptf.rotation = Rotation::new(exit_yaw, exit_pitch.clamp(-89.0, 89.0));
+            }
+            wheel.clear();
+            return;
+        } else if let Some(ptf) = player_q.iter().next() {
+            let ppos = DVec3::new(ptf.translation.x, ptf.translation.y, ptf.translation.z);
+            let look = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch());
+            if let Some(target_vid) = find_boardable_vehicle(ppos, look, &world_state, &catalog)
+                && let Some(rec) = world_state.vehicles.get(&target_vid)
+            {
+                let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+                if let Some(seat_id) =
+                    pick_entry_seat(target_vid, &rec.spec_id, shift, &world_state, &catalog)
+                {
+                    ctrl.view_yaw_deg = ptf.rotation.yaw();
+                    ctrl.view_pitch_deg = ptf.rotation.pitch();
+                    let _ = send_seat_action(
+                        &mut conn,
+                        &mut ctrl,
+                        &world_state,
+                        &catalog,
+                        SeatActionKind::Enter,
+                        target_vid,
+                        seat_id,
+                        &mut sound_requests,
+                    );
+                }
+            }
+            wheel.clear();
+            return;
+        }
+    }
+
+    let Some(vid) = ctrl.seated_vehicle_id else {
+        wheel.clear();
+        return;
+    };
+    let Some(rec) = world_state.vehicles.get(&vid) else {
+        wheel.clear();
+        return;
+    };
+    let spec = catalog.get(&rec.spec_id);
+    let current_seat = ctrl
+        .seated_seat_id
+        .clone()
+        .unwrap_or_else(|| "driver_main".to_owned());
+
+    // Direct in-vehicle seat switch without exiting (`[` / `]`).
+    let seat_step = if keys.just_pressed(KeyCode::BracketLeft) {
+        -1
+    } else if keys.just_pressed(KeyCode::BracketRight) {
+        1
+    } else {
+        0
+    };
+    if seat_step != 0
+        && let Some(next_seat) = pick_next_seat(
+            vid,
+            &rec.spec_id,
+            &current_seat,
+            seat_step,
+            &world_state,
+            &catalog,
+        )
+    {
+        let _ = send_seat_action(
+            &mut conn,
+            &mut ctrl,
+            &world_state,
+            &catalog,
+            SeatActionKind::SwitchSeat,
+            vid,
+            next_seat,
+            &mut sound_requests,
+        );
+        wheel.clear();
+        return;
+    }
+
+    // Mouse look scaled by optical zoom in 1P optics, clamped to active camera pitch limits.
+    let zoom = ctrl.current_zoom_factor(&catalog, &rec.spec_id);
+    let sens = if ctrl.first_person_optics {
+        0.15 * (0.48 / zoom.max(1.0).powf(0.96))
+    } else {
+        0.15
+    };
+    let delta = mouse_motion.delta;
+    if delta.x.is_finite() && delta.y.is_finite() {
+        let dyaw = (delta.x * sens).clamp(-15.0, 15.0);
+        let dpitch = (delta.y * sens).clamp(-10.0, 10.0);
+        ctrl.view_yaw_deg = (ctrl.view_yaw_deg + dyaw).rem_euclid(360.0);
+        let (min_p, max_p) = if ctrl.hunter_killer_active
+            || spec
+                .and_then(|s| find_seat(s, &current_seat))
+                .is_some_and(|s| s.role == SeatRole::CommanderSight)
+        {
+            (-60.0, 15.0)
+        } else if !ctrl.first_person_optics && ctrl.camera_mode == VehicleCameraMode::FirstPersonCab
+        {
+            (-45.0, 50.0)
+        } else if !ctrl.first_person_optics {
+            (-75.0, 75.0)
+        } else {
+            (-85.0, 85.0)
+        };
+        ctrl.view_pitch_deg = (ctrl.view_pitch_deg + dpitch).clamp(min_p, max_p);
+    }
+
+    // Ammo slot selection (`1`..`4`).
+    let max_slots = spec.map(main_ammo_slot_count).unwrap_or(4);
+    for (slot_idx, key) in [
+        KeyCode::Digit1,
+        KeyCode::Digit2,
+        KeyCode::Digit3,
+        KeyCode::Digit4,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if slot_idx < max_slots && keys.just_pressed(key) {
+            ctrl.selected_ammo_slot = slot_idx as u8;
+        }
+    }
+
+    // 1P Optics toggle (`RMB` or `LShift`).
+    if buttons.just_pressed(MouseButton::Right) || keys.just_pressed(KeyCode::ShiftLeft) {
+        ctrl.first_person_optics = !ctrl.first_person_optics;
+        if !ctrl.first_person_optics {
+            ctrl.sensor_mode = OpticsMode::None;
+        }
+    }
+
+    // Camera mode cycle (`F5`).
+    if keys.just_pressed(KeyCode::F5) {
+        let has_cab = spec
+            .and_then(|s| find_seat(s, &current_seat))
+            .is_some_and(|s| s.parent_bone == "cab");
+        if ctrl.first_person_optics {
+            ctrl.first_person_optics = false;
+            ctrl.sensor_mode = OpticsMode::None;
+        } else {
+            ctrl.camera_mode = ctrl.camera_mode.cycle(has_cab);
+        }
+    }
+
+    // Optic zoom (`Z` cycle + mouse wheel step) / 3P orbit distance (mouse wheel).
+    let active_optic =
+        spec.and_then(|s| find_optic_for_seat(s, &current_seat, ctrl.hunter_killer_active));
+    let zoom_count = active_optic
+        .map(|o| o.zoom_levels.len().max(1))
+        .unwrap_or(1);
+    if keys.just_pressed(KeyCode::KeyZ) && ctrl.first_person_optics {
+        ctrl.zoom_index = ((usize::from(ctrl.zoom_index) + 1) % zoom_count) as u8;
+    }
+    let mut wheel_y = 0.0_f32;
+    for ev in wheel.read() {
+        wheel_y += ev.y;
+    }
+    if wheel_y.abs() > 0.01 {
+        if ctrl.first_person_optics {
+            if wheel_y > 0.0 {
+                ctrl.zoom_index = (usize::from(ctrl.zoom_index) + 1).min(zoom_count - 1) as u8;
+            } else {
+                ctrl.zoom_index = ctrl.zoom_index.saturating_sub(1);
+            }
+        } else {
+            let step = if wheel_y > 0.0 { -0.75 } else { 0.75 };
+            ctrl.third_person_orbit_dist_m =
+                (ctrl.third_person_orbit_dist_m + step).clamp(MIN_ORBIT_DIST_M, MAX_ORBIT_DIST_M);
+        }
+    }
+
+    // Sensor mode (`K` while in 1P optics).
+    if keys.just_pressed(KeyCode::KeyK) && ctrl.first_person_optics {
+        let has_nvg = active_optic.is_none_or(|o| o.has_nvg);
+        let has_flir = active_optic.is_none_or(|o| o.has_flir);
+        ctrl.cycle_sensor_mode(has_nvg, has_flir);
+    }
+
+    // Toggles: Headlights (`L`), Stabilizer (`T`), Repair (`R`), ESS (`H`), HK (`C`), IR (`U`).
+    if keys.just_pressed(KeyCode::KeyL) {
+        ctrl.headlights_on = !ctrl.headlights_on;
+    }
+    if keys.just_pressed(KeyCode::KeyT) {
+        ctrl.stabilizer_on = !ctrl.stabilizer_on;
+    }
+    if keys.just_pressed(KeyCode::KeyR) {
+        ctrl.repair_requested = !ctrl.repair_requested;
+    }
+    if keys.just_pressed(KeyCode::KeyH) && spec.is_some_and(|s| s.mobility.has_ess) {
+        ctrl.ess_on = !ctrl.ess_on;
+    }
+    if keys.just_pressed(KeyCode::KeyC) && spec.is_some_and(has_hunter_killer) {
+        ctrl.hunter_killer_active = !ctrl.hunter_killer_active;
+        ctrl.sanitize_for_seat(spec);
+    }
+    if keys.just_pressed(KeyCode::KeyU) && spec.is_some_and(has_ir_spotlight) {
+        ctrl.ir_spotlight_on = !ctrl.ir_spotlight_on;
+    }
+    ctrl.free_look_active = !ctrl.first_person_optics && keys.pressed(KeyCode::AltRight);
+
+    // One-shot packets: Smoke (`G`), FPE (`6`), LRF (`V`).
+    if keys.just_pressed(KeyCode::KeyG) {
+        let _ = send_sector0_client_message(&mut conn, &ClientMessage::SmokeDeploy);
+    }
+    if keys.just_pressed(KeyCode::Digit6) {
+        let _ = send_sector0_client_message(&mut conn, &ClientMessage::FireExtinguisher);
+    }
+    if keys.just_pressed(KeyCode::KeyV) && active_optic.is_none_or(|o| o.has_lrf) {
+        let live_aim = compute_aim_world(rec, &ctrl, columns.as_deref(), blocks.as_deref());
+        let _ = send_sector0_client_message(
+            &mut conn,
+            &ClientMessage::LrfPing(LrfPingMsg {
+                vehicle_id: vid,
+                aim_world: live_aim,
+            }),
+        );
+        if ctrl.hunter_killer_active {
+            ctrl.pending_commander_slew = true;
+        }
+    }
+    if ctrl.hunter_killer_active && buttons.just_pressed(MouseButton::Left) {
+        ctrl.pending_commander_slew = true;
+    }
+}
+
+/// Syncs `Sector0RenderConfig.optics` and hides vanilla `HudVisibility` crosshair while seated.
+pub fn sync_vehicle_optics_to_renderer(
+    ctrl: Res<VehicleControlState>,
+    mut render_cfg: ResMut<Sector0RenderConfig>,
+    mut hud_vis: Option<ResMut<HudVisibility>>,
+    mut was_seated: Local<bool>,
+) {
+    if ctrl.is_seated() {
+        let target = if ctrl.first_person_optics {
+            ctrl.sensor_mode
+        } else {
+            OpticsMode::None
+        };
+        render_cfg.optics = target;
+        if let Some(vis) = hud_vis.as_mut() {
+            vis.set_if_neq(HudVisibility::Hidden);
+        }
+        *was_seated = true;
+    } else if *was_seated {
+        render_cfg.optics = OpticsMode::None;
+        if let Some(vis) = hud_vis.as_mut() {
+            vis.set_if_neq(HudVisibility::Shown);
+        }
+        *was_seated = false;
+    }
+}
+
+/// Suppresses `AttackInput` & `MovementInput` early in `FixedPreUpdate` so vanilla block punching
+/// never races with cannon fire.
+pub fn suppress_on_foot_inputs_when_seated(
+    ctrl: Res<VehicleControlState>,
+    mut movement: Option<ResMut<MovementInput>>,
+    mut attack: Option<ResMut<AttackInput>>,
+) {
+    if !ctrl.is_seated() {
+        return;
+    }
+    if let Some(m) = movement.as_mut() {
+        m.set_if_neq(MovementInput::EMPTY);
+    }
+    if let Some(a) = attack.as_mut() {
+        a.down = false;
+        a.presses = 0;
+    }
+}
+
+/// Suppresses vanilla foot movement & block punching while seated, and sends 20 Hz `VehicleInputMsg`.
+#[allow(clippy::too_many_arguments)]
+pub fn tick_vehicle_input_sender(
+    keys: Res<ButtonInput<KeyCode>>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    screens: Option<Res<ScreenStack>>,
+    cursor: Query<&CursorOptions, With<PrimaryWindow>>,
+    columns: Option<Res<ColumnStore>>,
+    blocks: Option<Res<Blocks>>,
+    mut movement: Option<ResMut<MovementInput>>,
+    mut attack: Option<ResMut<AttackInput>>,
+    mut connections: Query<&mut ClientConnection>,
+    world_state: Res<Sector0ClientWorldState>,
+    mut ctrl: ResMut<VehicleControlState>,
+) {
+    let Some(vid) = ctrl.seated_vehicle_id else {
+        return;
+    };
+
+    // Suppress vanilla foot movement and block punching while inside a vehicle.
+    if let Some(m) = movement.as_mut() {
+        m.set_if_neq(MovementInput::EMPTY);
+    }
+    if let Some(a) = attack.as_mut() {
+        a.down = false;
+        a.presses = 0;
+    }
+
+    let Some(rec) = world_state.vehicles.get(&vid) else {
+        return;
+    };
+    let Some(mut conn) = connections.iter_mut().next() else {
+        return;
+    };
+
+    let screen_open = screens.as_ref().is_some_and(|s| !s.is_empty());
+    let cursor_grabbed = cursor
+        .iter()
+        .next()
+        .is_some_and(|c| c.grab_mode != CursorGrabMode::None);
+
+    let (throttle, steer, brake, fire_primary, fire_secondary, raw_aim) = if ctrl.qa_drive.active {
+        let aim = ctrl.qa_drive.aim_world.unwrap_or_else(|| {
+            compute_aim_world(rec, &ctrl, columns.as_deref(), blocks.as_deref())
+        });
+        (
+            ctrl.qa_drive.throttle.clamp(-1.0, 1.0),
+            ctrl.qa_drive.steer.clamp(-1.0, 1.0),
+            ctrl.qa_drive.brake,
+            ctrl.qa_drive.fire_primary,
+            ctrl.qa_drive.fire_secondary,
+            aim,
+        )
+    } else if screen_open || !cursor_grabbed {
+        (0.0, 0.0, false, false, false, ctrl.last_aim_world)
+    } else {
+        let t = (if keys.pressed(KeyCode::KeyW) {
+            1.0
+        } else {
+            0.0
+        }) - (if keys.pressed(KeyCode::KeyS) {
+            1.0
+        } else {
+            0.0
+        });
+        let s = (if keys.pressed(KeyCode::KeyD) {
+            1.0
+        } else {
+            0.0
+        }) - (if keys.pressed(KeyCode::KeyA) {
+            1.0
+        } else {
+            0.0
+        });
+        let b = keys.pressed(KeyCode::KeyB);
+        let fp = buttons.pressed(MouseButton::Left);
+        let fs = keys.pressed(KeyCode::Space);
+        let aim = compute_aim_world(rec, &ctrl, columns.as_deref(), blocks.as_deref());
+        (t, s, b, fp, fs, aim)
+    };
+
+    let slew = ctrl.pending_commander_slew;
+    ctrl.pending_commander_slew = false;
+
+    let (aim_world, commander_aim_world, effective_fire_primary) = if ctrl.hunter_killer_active {
+        if slew {
+            ctrl.last_aim_world = raw_aim;
+        }
+        (ctrl.last_aim_world, raw_aim, false)
+    } else if ctrl.free_look_active || ctrl.camera_mode.is_non_aiming() {
+        (ctrl.last_aim_world, ctrl.last_aim_world, fire_primary)
+    } else {
+        ctrl.last_aim_world = raw_aim;
+        (raw_aim, raw_aim, fire_primary)
+    };
+
+    ctrl.input_seq = ctrl.input_seq.wrapping_add(1);
+    let msg = ClientMessage::VehicleInput(VehicleInputMsg {
+        vehicle_id: vid,
+        seq: ctrl.input_seq,
+        throttle,
+        steer,
+        brake,
+        aim_world,
+        fire_primary: effective_fire_primary,
+        fire_secondary,
+        selected_ammo_slot: ctrl.selected_ammo_slot,
+        headlights_on: ctrl.headlights_on,
+        stabilizer_on: ctrl.stabilizer_on,
+        optic_mode: ctrl.protocol_optic_mode(),
+        optic_zoom_index: if ctrl.first_person_optics {
+            ctrl.zoom_index
+        } else {
+            0
+        },
+        repair_requested: ctrl.repair_requested,
+        ess_on: ctrl.ess_on,
+        ir_spotlight_on: ctrl.ir_spotlight_on,
+        hunter_killer_active: ctrl.hunter_killer_active,
+        commander_slew_requested: slew,
+        commander_aim_world,
+    });
+    let _ = send_sector0_client_message(&mut conn, &msg);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vehicle::catalog::default_assets_root;
+
+    #[test]
+    fn seat_switching_cycles_unoccupied_seats_without_exiting() {
+        let catalog = VehicleSpecCatalog::load_from_assets(&default_assets_root());
+        let mut world = Sector0ClientWorldState::default();
+        // Occupy driver_main with player 1 and rcws_mg with player 2.
+        world.seat_occupancy.insert(
+            1,
+            [("driver_main".to_owned(), 101), ("rcws_mg".to_owned(), 202)]
+                .into_iter()
+                .collect(),
+        );
+        let next = pick_next_seat(1, "m1a2_sepv3_abrams", "driver_main", 1, &world, &catalog);
+        assert!(next.is_some());
+        assert_ne!(next.as_deref(), Some("driver_main"));
+        assert_ne!(next.as_deref(), Some("rcws_mg"));
+    }
+
+    #[test]
+    fn find_boardable_vehicle_requires_proximity_and_forward_cone() {
+        let catalog = VehicleSpecCatalog::load_from_assets(&default_assets_root());
+        let mut world = Sector0ClientWorldState::default();
+        world.vehicles.insert(
+            1,
+            ClientVehicleRecord {
+                vehicle_id: 1,
+                spec_id: "m1a2_sepv3_abrams".to_owned(),
+                pos: [0.0, -60.0, 0.0],
+                ..ClientVehicleRecord::default()
+            },
+        );
+        // Standing 1.5m beside hull, looking toward it.
+        let hit = find_boardable_vehicle(
+            DVec3::new(3.2, -60.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+            &world,
+            &catalog,
+        );
+        assert_eq!(hit, Some(1));
+
+        // Too far (10 m away).
+        let miss_far = find_boardable_vehicle(
+            DVec3::new(12.0, -60.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+            &world,
+            &catalog,
+        );
+        assert_eq!(miss_far, None);
+
+        // Looking directly away at 2m surface distance.
+        let miss_away = find_boardable_vehicle(
+            DVec3::new(3.8, -60.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            &world,
+            &catalog,
+        );
+        assert_eq!(miss_away, None);
+    }
+
+    #[test]
+    fn sensor_mode_cycles_respecting_optic_capabilities() {
+        let mut ctrl = VehicleControlState::default();
+        ctrl.cycle_sensor_mode(true, true);
+        assert_eq!(ctrl.sensor_mode, OpticsMode::Nvg);
+        ctrl.cycle_sensor_mode(true, true);
+        assert_eq!(ctrl.sensor_mode, OpticsMode::FlirWhiteHot);
+        ctrl.cycle_sensor_mode(true, true);
+        assert_eq!(ctrl.sensor_mode, OpticsMode::FlirBlackHot);
+        ctrl.cycle_sensor_mode(true, true);
+        assert_eq!(ctrl.sensor_mode, OpticsMode::None);
+    }
+}

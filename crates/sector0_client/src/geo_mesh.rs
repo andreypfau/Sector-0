@@ -22,6 +22,13 @@ pub struct GeoVertex {
     pub _pad: f32,
 }
 
+/// Conjugates a Bedrock `.geo.json` quaternion by X-axis mirror `S = diag(-1, 1, 1)`.
+#[inline]
+#[must_use]
+pub fn mirror_x_quat(q: Quat) -> Quat {
+    Quat::from_xyzw(q.x, -q.y, -q.z, q.w)
+}
+
 /// Classifies per-bone FLIR thermal heat signature in `[0.0, 1.0]` from semantic bone names.
 #[must_use]
 pub fn classify_bone_thermal_heat(bone_name: &str) -> f32 {
@@ -69,12 +76,43 @@ pub struct BakedGeoMesh {
     pub units_per_meter: f32,
 }
 
+#[derive(Clone, Debug)]
+pub struct TrackedSideRoles {
+    pub idler_bone: Option<usize>,
+    pub idler_radius: f32,
+    pub sprocket_bone: Option<usize>,
+    pub sprocket_radius: f32,
+    pub roadwheel_bones: Vec<usize>,
+    pub roadwheel_radius: f32,
+    pub travel_up: f32,
+    pub travel_down: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct WheeledBoneRole {
+    pub bone_idx: usize,
+    pub is_left: bool,
+    pub axle_index: usize,
+    pub radius_u: f32,
+    pub steerable: bool,
+    pub travel_up: f32,
+    pub travel_down: f32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct VehicleBoneRoles {
     pub turret_yaw_bone: Option<usize>,
     pub turret_pitch_bone: Option<usize>,
     pub rcws_yaw_bone: Option<usize>,
     pub rcws_pitch_bone: Option<usize>,
+    pub recoil_barrel_bone: Option<usize>,
+    pub steering_wheel_bone: Option<usize>,
+    pub max_steer_rad: f32,
+    pub tracks_left: Option<TrackedSideRoles>,
+    pub tracks_right: Option<TrackedSideRoles>,
+    pub wheeled: Vec<WheeledBoneRole>,
+    /// True for `turret_yaw_bone` and all its descendants (hidden on hull when detached).
+    pub turret_subtree: Vec<bool>,
 }
 
 /// Converts a Bedrock `.geo.json` model into a static GPU vertex/index buffer with bone indices.
@@ -107,7 +145,7 @@ pub fn bake_geo_model(model: &GeoModel, units_per_meter: f32) -> BakedGeoMesh {
                 bone.pivot[1] * scale,
                 bone.pivot[2] * scale,
             ),
-            rest_rot: bone.rotation_quat(),
+            rest_rot: mirror_x_quat(bone.rotation_quat()),
         })
         .collect();
 
@@ -177,12 +215,59 @@ pub fn resolve_vehicle_bone_roles(
     spec: Option<&VehicleSpec>,
 ) -> VehicleBoneRoles {
     let find = |name: &str| mesh.bone_by_name.get(name).copied();
-    if let Some(spec) = spec {
+    let mut roles = if let Some(spec) = spec {
+        let map_track = |ts: &sector0_data::vehicle::TrackSideDef| TrackedSideRoles {
+            idler_bone: find(&ts.idler_bone),
+            idler_radius: ts.idler_radius.max(0.1),
+            sprocket_bone: find(&ts.sprocket_bone),
+            sprocket_radius: ts.sprocket_radius.max(0.1),
+            roadwheel_bones: ts.roadwheel_bones.iter().filter_map(|n| find(n)).collect(),
+            roadwheel_radius: ts.roadwheel_radius.max(0.1),
+            travel_up: ts.suspension_travel_up.max(0.0),
+            travel_down: ts.suspension_travel_down.max(0.0),
+        };
+        let wheeled: Vec<WheeledBoneRole> = spec
+            .wheeled
+            .as_ref()
+            .map(|wc| {
+                wc.wheels
+                    .iter()
+                    .filter_map(|w| {
+                        find(&w.bone).map(|bone_idx| WheeledBoneRole {
+                            bone_idx,
+                            is_left: w.side == sector0_data::vehicle::WheelSide::Left,
+                            axle_index: usize::from(w.axle_index),
+                            radius_u: w.radius_u.max(0.1),
+                            steerable: w.steerable,
+                            travel_up: w.suspension_travel_up.max(0.0),
+                            travel_down: w.suspension_travel_down.max(0.0),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let recoil_barrel_bone = find("barrel").or_else(|| {
+            spec.weapons
+                .iter()
+                .find(|w| w.role.has_barrel_recoil())
+                .and_then(|w| find(&w.parent_bone))
+        });
         VehicleBoneRoles {
             turret_yaw_bone: find(&spec.turret.yaw_bone),
             turret_pitch_bone: find(&spec.turret.pitch_bone),
             rcws_yaw_bone: spec.turret.rcws_yaw_bone.as_deref().and_then(find),
             rcws_pitch_bone: spec.turret.rcws_pitch_bone.as_deref().and_then(find),
+            recoil_barrel_bone,
+            steering_wheel_bone: find("steering_wheel"),
+            max_steer_rad: spec
+                .wheeled
+                .as_ref()
+                .map(|w| w.max_steer_deg.to_radians().max(0.1))
+                .unwrap_or(0.55),
+            tracks_left: spec.tracks_left.as_ref().map(map_track),
+            tracks_right: spec.tracks_right.as_ref().map(map_track),
+            wheeled,
+            turret_subtree: vec![false; mesh.bones.len()],
         }
     } else {
         VehicleBoneRoles {
@@ -190,7 +275,54 @@ pub fn resolve_vehicle_bone_roles(
             turret_pitch_bone: find("gun_mantlet").or_else(|| find("barrel")),
             rcws_yaw_bone: find("rcws_mount"),
             rcws_pitch_bone: find("rcws_gun"),
+            recoil_barrel_bone: find("barrel"),
+            steering_wheel_bone: find("steering_wheel"),
+            max_steer_rad: 0.55,
+            tracks_left: None,
+            tracks_right: None,
+            wheeled: Vec::new(),
+            turret_subtree: vec![false; mesh.bones.len()],
         }
+    };
+
+    if let Some(root) = roles.turret_yaw_bone {
+        for (i, is_turret) in roles
+            .turret_subtree
+            .iter_mut()
+            .enumerate()
+            .take(mesh.bones.len())
+        {
+            let mut cur = Some(i);
+            let mut hops = 0;
+            while let Some(b) = cur {
+                if b == root {
+                    *is_turret = true;
+                    break;
+                }
+                cur = mesh.bones.get(b).and_then(|bn| bn.parent);
+                hops += 1;
+                if hops > 32 {
+                    break;
+                }
+            }
+        }
+    }
+    roles
+}
+
+/// Evaluates barrel recoil slide in model units (`+Z` back into turret).
+#[must_use]
+pub fn evaluate_recoil_curve(elapsed_s: f32, peak_u: f32, kick_s: f32, return_s: f32) -> f32 {
+    if !elapsed_s.is_finite() || elapsed_s < 0.0 || elapsed_s >= kick_s + return_s {
+        return 0.0;
+    }
+    if elapsed_s < kick_s && kick_s > 1e-4 {
+        peak_u * ((elapsed_s / kick_s) * std::f32::consts::FRAC_PI_2).sin()
+    } else if return_s > 1e-4 {
+        let u = ((elapsed_s - kick_s) / return_s).clamp(0.0, 1.0);
+        peak_u * (1.0 - u) * (1.0 - u) * (-1.2 * u).exp()
+    } else {
+        0.0
     }
 }
 
@@ -205,11 +337,53 @@ pub fn evaluate_bone_matrices(
     let count = mesh.bones.len().min(MAX_VEHICLE_BONES);
     let mut world_mats = vec![Mat4::IDENTITY; count];
     let mut computed = vec![false; count];
+    let detached = record.is_turret_detached();
 
     for idx in 0..count {
         compute_bone_recursive(idx, mesh, roles, record, &mut world_mats, &mut computed, 0);
     }
+    if detached {
+        for (idx, m) in world_mats.iter_mut().enumerate() {
+            if roles.turret_subtree.get(idx).copied().unwrap_or(false) {
+                *m = Mat4::ZERO;
+            }
+        }
+    }
     world_mats
+}
+
+/// Evaluates bone matrices for a detached turret rigid body: renders ONLY the turret subtree
+/// recentered so `turret_yaw_bone.pivot_m` sits at `(0, 0, 0)`.
+pub fn evaluate_detached_turret_matrices(
+    mesh: &BakedGeoMesh,
+    roles: &VehicleBoneRoles,
+) -> Vec<Mat4> {
+    let count = mesh.bones.len().min(MAX_VEHICLE_BONES);
+    let mut raw_mats = vec![Mat4::IDENTITY; count];
+    let mut computed = vec![false; count];
+    let neutral = ClientVehicleRecord::default();
+
+    for idx in 0..count {
+        compute_bone_recursive(idx, mesh, roles, &neutral, &mut raw_mats, &mut computed, 0);
+    }
+
+    let pivot = roles
+        .turret_yaw_bone
+        .and_then(|i| {
+            mesh.bones
+                .get(i)
+                .map(|b| raw_mats[i].transform_point3(b.pivot_m))
+        })
+        .unwrap_or(Vec3::ZERO);
+    let recenter = Mat4::from_translation(-pivot);
+
+    let mut out = vec![Mat4::ZERO; count];
+    for idx in 0..count {
+        if roles.turret_subtree.get(idx).copied().unwrap_or(false) {
+            out[idx] = recenter * raw_mats[idx];
+        }
+    }
+    out
 }
 
 fn compute_bone_recursive(
@@ -238,21 +412,97 @@ fn compute_bone_recursive(
         _ => Mat4::IDENTITY,
     };
 
+    let u_per_m = mesh.units_per_meter.max(1.0);
     let mut anim_rot = Quat::IDENTITY;
+    let mut offset_m = Vec3::ZERO;
+    let mut recoil_z_m = 0.0_f32;
+    let mut post_rot = Quat::IDENTITY;
+
     if roles.turret_yaw_bone == Some(idx) {
-        anim_rot = Quat::from_rotation_y(-record.turret_yaw_rad);
+        anim_rot = Quat::from_rotation_y(record.smooth_turret_yaw_rad());
     } else if roles.turret_pitch_bone == Some(idx) {
-        anim_rot = Quat::from_rotation_x(record.turret_pitch_rad);
+        anim_rot = Quat::from_rotation_x(record.smooth_turret_pitch_rad());
     } else if roles.rcws_yaw_bone == Some(idx) {
-        anim_rot = Quat::from_rotation_y(-record.rcws_yaw_rad);
+        anim_rot = Quat::from_rotation_y(record.smooth_rcws_yaw_rad());
     } else if roles.rcws_pitch_bone == Some(idx) {
-        anim_rot = Quat::from_rotation_x(record.rcws_pitch_rad);
+        anim_rot = Quat::from_rotation_x(record.smooth_rcws_pitch_rad());
+        recoil_z_m = evaluate_recoil_curve(record.rcws_recoil_elapsed_s, 0.6, 0.04, 0.12) / u_per_m;
     }
 
-    let local_rot = anim_rot * bone.rest_rot;
+    if roles.recoil_barrel_bone == Some(idx) {
+        recoil_z_m +=
+            evaluate_recoil_curve(record.main_recoil_elapsed_s, 5.5, 0.06, 0.65) / u_per_m;
+    }
+
+    if roles.steering_wheel_bone == Some(idx) {
+        let ratio = (record.steer_angle_rad / roles.max_steer_rad.max(0.1)).clamp(-1.0, 1.0);
+        post_rot = Quat::from_rotation_z(-ratio * 185.0_f32.to_radians());
+    }
+
+    // Tracked running gear animation (left & right).
+    for (side_roles, track_dist, offsets) in [
+        (
+            roles.tracks_left.as_ref(),
+            record.left_track_distance,
+            record.left_wheel_offsets.as_slice(),
+        ),
+        (
+            roles.tracks_right.as_ref(),
+            record.right_track_distance,
+            record.right_wheel_offsets.as_slice(),
+        ),
+    ] {
+        let Some(tr) = side_roles else {
+            continue;
+        };
+        if tr.idler_bone == Some(idx) {
+            anim_rot = Quat::from_rotation_x(-track_dist / tr.idler_radius.max(0.1));
+        } else if tr.sprocket_bone == Some(idx) {
+            anim_rot = Quat::from_rotation_x(-track_dist / tr.sprocket_radius.max(0.1));
+        } else if let Some(w_idx) = tr.roadwheel_bones.iter().position(|&b| b == idx) {
+            let off_u = offsets
+                .get(w_idx)
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(-tr.travel_down, tr.travel_up);
+            offset_m.y += off_u / u_per_m;
+            anim_rot = Quat::from_rotation_x(-track_dist / tr.roadwheel_radius.max(0.1));
+        }
+    }
+
+    // Wheeled running gear animation (steer Y before spin X).
+    if let Some(wb) = roles.wheeled.iter().find(|w| w.bone_idx == idx) {
+        let (track_dist, offsets) = if wb.is_left {
+            (
+                record.left_track_distance,
+                record.left_wheel_offsets.as_slice(),
+            )
+        } else {
+            (
+                record.right_track_distance,
+                record.right_wheel_offsets.as_slice(),
+            )
+        };
+        let off_u = offsets
+            .get(wb.axle_index)
+            .copied()
+            .unwrap_or(0.0)
+            .clamp(-wb.travel_down, wb.travel_up);
+        offset_m.y += off_u / u_per_m;
+        let steer_y = if wb.steerable {
+            Quat::from_rotation_y(-record.steer_angle_rad)
+        } else {
+            Quat::IDENTITY
+        };
+        let spin_x = Quat::from_rotation_x(-track_dist / wb.radius_u.max(0.1));
+        anim_rot = steer_y * spin_x;
+    }
+
+    let local_rot = anim_rot * bone.rest_rot * post_rot;
     let pivot = bone.pivot_m;
-    let local_mat =
-        Mat4::from_translation(pivot) * Mat4::from_quat(local_rot) * Mat4::from_translation(-pivot);
+    let local_mat = Mat4::from_translation(pivot + offset_m)
+        * Mat4::from_quat(local_rot)
+        * Mat4::from_translation(-pivot + Vec3::new(0.0, 0.0, recoil_z_m));
 
     let result = parent_mat * local_mat;
     world_mats[idx] = result;
@@ -260,16 +510,20 @@ fn compute_bone_recursive(
     result
 }
 
-/// Builds the vehicle's hull-to-section-relative transform matrix.
+/// Builds the vehicle's hull-to-section-relative transform matrix matching `VehicleChassisState::rotation()`.
 pub fn vehicle_hull_matrix(record: &ClientVehicleRecord, camera_section: [i32; 3]) -> Mat4 {
+    let pos = record.smooth_pos();
     let rel_pos = Vec3::new(
-        (record.pos[0] - f64::from(camera_section[0]) * 16.0) as f32,
-        (record.pos[1] - f64::from(camera_section[1]) * 16.0) as f32,
-        (record.pos[2] - f64::from(camera_section[2]) * 16.0) as f32,
+        (pos[0] - f64::from(camera_section[0]) * 16.0) as f32,
+        (pos[1] - f64::from(camera_section[1]) * 16.0) as f32,
+        (pos[2] - f64::from(camera_section[2]) * 16.0) as f32,
     );
-    let hull_rot = Quat::from_rotation_y(-record.yaw_rad)
-        * Quat::from_rotation_x(record.pitch_rad)
-        * Quat::from_rotation_z(record.roll_rad);
+    let hull_rot = Quat::from_euler(
+        glam::EulerRot::YXZ,
+        record.smooth_yaw_rad(),
+        record.smooth_pitch_rad(),
+        record.smooth_roll_rad(),
+    );
     Mat4::from_rotation_translation(hull_rot, rel_pos)
 }
 
@@ -299,7 +553,7 @@ fn emit_cube(
     let min_z = (cube.origin[2] - inflate) * scale;
     let max_z = (cube.origin[2] + cube.size[2] + inflate) * scale;
 
-    let cube_rot = cube.rotation_quat();
+    let cube_rot = mirror_x_quat(cube.rotation_quat());
     let cube_pivot = cube.pivot.map_or(Vec3::ZERO, |p| {
         Vec3::new(-p[0] * scale, p[1] * scale, p[2] * scale)
     });
@@ -449,17 +703,10 @@ mod tests {
             vehicle_id: 1,
             spec_id: spec.id.clone(),
             pos: [0.0, 64.0, 0.0],
-            vel: [0.0; 3],
-            yaw_rad: 0.0,
-            pitch_rad: 0.0,
-            roll_rad: 0.0,
             turret_yaw_rad: 1.0,
             turret_pitch_rad: 0.2,
-            rcws_yaw_rad: 0.0,
-            rcws_pitch_rad: 0.0,
-            destructible_deco_mask: 0,
-            headlights_on: false,
             last_tick: 1,
+            ..ClientVehicleRecord::default()
         };
         let mats = evaluate_bone_matrices(&baked, &roles, &rec);
         let turret_idx = roles.turret_yaw_bone.expect("turret idx");
@@ -467,6 +714,32 @@ mod tests {
             mats[turret_idx],
             Mat4::IDENTITY,
             "rotated turret bone matrix should differ from identity"
+        );
+
+        // Verify recoil peak, roadwheel spin/offset, and detached turret collapse.
+        assert!(evaluate_recoil_curve(0.06, 5.5, 0.06, 0.65) > 5.0);
+        assert_eq!(evaluate_recoil_curve(1.0, 5.5, 0.06, 0.65), 0.0);
+
+        let mut detached_rec = rec.clone();
+        detached_rec.flags |= sector0_protocol::messages::FLAG_TURRET_DETACHED;
+        let det_mats = evaluate_bone_matrices(&baked, &roles, &detached_rec);
+        assert_eq!(
+            det_mats[turret_idx],
+            Mat4::ZERO,
+            "detached turret subtree should collapse on hull"
+        );
+        let td_only = evaluate_detached_turret_matrices(&baked, &roles);
+        assert_ne!(td_only[turret_idx], Mat4::ZERO);
+        // Verify hull ancestor is strictly zeroed and child bone is NOT double-recentered.
+        if let Some(hull_idx) = baked.bone_by_name.get("hull").copied() {
+            assert_eq!(td_only[hull_idx], Mat4::ZERO);
+        }
+        let pitch_idx = roles.turret_pitch_bone.expect("pitch idx");
+        assert_ne!(td_only[pitch_idx], Mat4::ZERO);
+        let td_trans = td_only[pitch_idx].w_axis.truncate();
+        assert!(
+            td_trans.length() < 3.0,
+            "detached turret child bone translation {td_trans:?} looks double-recentered"
         );
     }
 }

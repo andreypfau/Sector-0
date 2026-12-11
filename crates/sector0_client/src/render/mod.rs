@@ -5,6 +5,7 @@ pub mod depth_copy;
 pub mod geo_gbuffer;
 pub mod gpu_timers;
 pub mod hdr_lighting;
+pub mod hud_2d;
 pub mod light_cluster;
 pub mod post_chain;
 pub mod shadow_pass;
@@ -22,6 +23,7 @@ use self::decal_pass::Sector0DecalPassPlugin;
 use self::depth_copy::Sector0DepthCopyPlugin;
 use self::geo_gbuffer::Sector0GeoGBufferPlugin;
 use self::hdr_lighting::Sector0HdrLightingPlugin;
+use self::hud_2d::Sector0Hud2dPlugin;
 use self::light_cluster::Sector0LightClusterPlugin;
 use self::post_chain::Sector0PostChainPlugin;
 use self::shadow_pass::Sector0ShadowPassPlugin;
@@ -65,6 +67,7 @@ impl Plugin for Sector0GraphicsPlugin {
             Sector0WaterRenderPlugin,
             Sector0VfxPassPlugin,
             Sector0PostChainPlugin,
+            Sector0Hud2dPlugin,
         ));
     }
 }

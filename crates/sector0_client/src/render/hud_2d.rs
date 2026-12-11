@@ -1,0 +1,1364 @@
+use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
+use bevy::prelude::*;
+use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
+use bevy::render::view::ViewTarget;
+use bevy::render::{ExtractSchedule, MainWorld, RenderApp};
+use bytemuck::{Pod, Zeroable};
+use glam::{DVec3, Mat4, Vec3};
+use mcrs_minecraft_client_world::player::Player;
+use mcrs_minecraft_engine_world::entity::physics::Transform as PhysicsTransform;
+use mcrs_minecraft_render::FrameView;
+use sector0_data::vehicle::{ReticleStyle, VehicleSpec};
+use sector0_protocol::messages::{
+    FLAG_BLOWOUT_VENTING, FLAG_BREECH_DISABLED, FLAG_ENGINE_DISABLED, FLAG_ESS_ACTIVE,
+    FLAG_FIRE_ACTIVE, FLAG_HEADLIGHTS, FLAG_HUNTER_KILLER, FLAG_OPTICS_DAMAGED, FLAG_REPAIRING,
+    FLAG_STABILIZER, FLAG_TRANSMISSION_DISABLED, FLAG_TURRET_RING_DISABLED,
+};
+
+use crate::protocol_bridge::{ClientVehicleRecord, Sector0ClientWorldState};
+use crate::render::config::OpticsMode;
+use crate::render::post_chain::run_post_chain;
+use crate::vehicle::camera::{dir_to_mc_yaw_pitch, vehicle_boresight_pose};
+use crate::vehicle::catalog::{
+    VehicleSpecCatalog, active_shell_for_slot, find_optic_for_seat, primary_weapon, seat_role_label,
+};
+use crate::vehicle::control::{
+    VehicleCameraMode, VehicleControlState, find_boardable_vehicle, mc_look_dir, vehicle_hull_quat,
+};
+use crate::vehicle::reticle::{
+    RANGE_LADDER_METERS, compute_optics_circle_radius, drop_pixels, project_gunner_lead_pixels,
+    project_relative_to_screen,
+};
+
+const MAX_HUD_VERTS: usize = 32_768;
+const FONT_COLS: usize = 16;
+const FONT_ROWS: usize = 4;
+const CELL_W: usize = 6;
+const CELL_H: usize = 8;
+const ATLAS_W: usize = FONT_COLS * CELL_W;
+const ATLAS_H: usize = FONT_ROWS * CELL_H;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct HudUniforms {
+    viewport: [f32; 4],
+    aperture: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct HudVertex {
+    pub pos_px: [f32; 2],
+    pub uv: [f32; 2],
+    pub color: [f32; 4],
+    pub mode: f32,
+}
+
+#[derive(Clone, Debug)]
+struct ExtractedHudState {
+    seated_vehicle: Option<ClientVehicleRecord>,
+    seated_spec: Option<VehicleSpec>,
+    seated_seat_id: String,
+    camera_mode: VehicleCameraMode,
+    first_person_optics: bool,
+    sensor_mode: OpticsMode,
+    zoom_factor: f32,
+    active_fov_deg: f32,
+    view_yaw_deg: f32,
+    gunner_lead_yaw_deg: f32,
+    gunner_lead_pitch_deg: f32,
+    last_aim_world: [f32; 3],
+    selected_ammo_slot: u8,
+    headlights_on: bool,
+    stabilizer_on: bool,
+    ess_on: bool,
+    hunter_killer_active: bool,
+    optic_smoke_veil_s: f32,
+    boarding_prompt: Option<String>,
+}
+
+impl Default for ExtractedHudState {
+    fn default() -> Self {
+        Self {
+            seated_vehicle: None,
+            seated_spec: None,
+            seated_seat_id: String::new(),
+            camera_mode: VehicleCameraMode::ThirdPersonBack,
+            first_person_optics: false,
+            sensor_mode: OpticsMode::None,
+            zoom_factor: 1.0,
+            active_fov_deg: 70.0,
+            view_yaw_deg: 0.0,
+            gunner_lead_yaw_deg: 0.0,
+            gunner_lead_pitch_deg: 0.0,
+            last_aim_world: [0.0; 3],
+            selected_ammo_slot: 0,
+            headlights_on: false,
+            stabilizer_on: true,
+            ess_on: false,
+            hunter_killer_active: false,
+            optic_smoke_veil_s: 0.0,
+            boarding_prompt: None,
+        }
+    }
+}
+
+#[derive(Resource, Default)]
+struct ExtractedHudRes(ExtractedHudState);
+
+#[derive(Resource)]
+struct Hud2dPipeline {
+    pipeline: wgpu::RenderPipeline,
+    format: wgpu::TextureFormat,
+    bgl: wgpu::BindGroupLayout,
+    uniform_buf: wgpu::Buffer,
+    vb: wgpu::Buffer,
+    font_view: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+}
+
+pub struct Sector0Hud2dPlugin;
+
+impl Plugin for Sector0Hud2dPlugin {
+    fn build(&self, app: &mut App) {
+        let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
+            return;
+        };
+        render_app
+            .init_resource::<ExtractedHudRes>()
+            .add_systems(ExtractSchedule, extract_hud_state)
+            .add_systems(
+                Core3d,
+                draw_vehicle_hud_2d
+                    .in_set(Core3dSystems::MainPass)
+                    .after(run_post_chain)
+                    .before(mcrs_minecraft_gui_render::draw_gui),
+            );
+    }
+}
+
+fn extract_hud_state(main: Res<MainWorld>, mut out: ResMut<ExtractedHudRes>) {
+    let mut state = ExtractedHudState::default();
+    let Some(ctrl) = main.get_resource::<VehicleControlState>() else {
+        out.0 = state;
+        return;
+    };
+    let Some(world_state) = main.get_resource::<Sector0ClientWorldState>() else {
+        out.0 = state;
+        return;
+    };
+    let catalog = main.get_resource::<VehicleSpecCatalog>();
+
+    if let Some(vid) = ctrl.seated_vehicle_id
+        && let Some(rec) = world_state.vehicles.get(&vid)
+    {
+        state.seated_spec = catalog.and_then(|c| c.get(&rec.spec_id).cloned());
+        state.seated_vehicle = Some(rec.clone());
+        state.seated_seat_id = ctrl
+            .seated_seat_id
+            .clone()
+            .unwrap_or_else(|| "driver_main".to_owned());
+        state.camera_mode = ctrl.camera_mode;
+        state.first_person_optics = ctrl.first_person_optics;
+        state.sensor_mode = ctrl.sensor_mode;
+        state.zoom_factor = catalog
+            .map(|c| ctrl.current_zoom_factor(c, &rec.spec_id))
+            .unwrap_or(1.0);
+        state.active_fov_deg = ctrl.active_fov_deg;
+        state.view_yaw_deg = ctrl.view_yaw_deg;
+        state.gunner_lead_yaw_deg = ctrl.gunner_lead_yaw_deg;
+        state.gunner_lead_pitch_deg = ctrl.gunner_lead_pitch_deg;
+        state.last_aim_world = ctrl.last_aim_world;
+        state.selected_ammo_slot = ctrl.selected_ammo_slot;
+        state.headlights_on = ctrl.headlights_on;
+        state.stabilizer_on = ctrl.stabilizer_on;
+        state.ess_on = ctrl.ess_on;
+        state.hunter_killer_active = ctrl.hunter_killer_active;
+        state.optic_smoke_veil_s = ctrl.optic_smoke_veil_s;
+    } else if let Some(cat) = catalog {
+        // Check if on-foot player is looking at a boardable vehicle.
+        let mut ptf_opt = None;
+        for entity in main.iter_entities() {
+            if entity.contains::<Player>()
+                && let Some(ptf) = entity.get::<PhysicsTransform>()
+            {
+                ptf_opt = Some(*ptf);
+                break;
+            }
+        }
+        if let Some(ptf) = ptf_opt {
+            let ppos = DVec3::new(ptf.translation.x, ptf.translation.y, ptf.translation.z);
+            let look = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch());
+            if let Some(vid) = find_boardable_vehicle(ppos, look, world_state, cat)
+                && let Some(rec) = world_state.vehicles.get(&vid)
+            {
+                let name = cat
+                    .get(&rec.spec_id)
+                    .map(|s| s.display_name.to_ascii_uppercase())
+                    .unwrap_or_else(|| rec.spec_id.to_ascii_uppercase());
+                state.boarding_prompt = Some(format!("[E] ENTER {name}"));
+            }
+        }
+    }
+
+    out.0 = state;
+}
+
+/// Compact 5x7 uppercase bitmap font (64 glyphs starting at ASCII 32 `' '`..`95 '_'`).
+fn glyph_rows_5x7(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+        '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x0E, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        ':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+        '%' => [0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13],
+        '[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
+        ']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
+        _ => [0x00; 7],
+    }
+}
+
+fn build_font_atlas_bytes() -> Vec<u8> {
+    let mut bytes = vec![0u8; ATLAS_W * ATLAS_H];
+    for code in 0u8..64u8 {
+        let ch = (code + 32) as char;
+        let rows = glyph_rows_5x7(ch);
+        let col = (code as usize) % FONT_COLS;
+        let row = (code as usize) / FONT_COLS;
+        let ox = col * CELL_W;
+        let oy = row * CELL_H;
+        for (y, &bits) in rows.iter().enumerate() {
+            for x in 0..5 {
+                if (bits & (1 << (4 - x))) != 0 {
+                    bytes[(oy + y) * ATLAS_W + (ox + x)] = 255;
+                }
+            }
+        }
+    }
+    bytes
+}
+
+struct HudBatch {
+    verts: Vec<HudVertex>,
+}
+
+impl HudBatch {
+    fn new() -> Self {
+        Self {
+            verts: Vec::with_capacity(4096),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_quad(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        uv0: [f32; 2],
+        uv1: [f32; 2],
+        color: [f32; 4],
+        mode: f32,
+    ) {
+        if self.verts.len() + 6 > MAX_HUD_VERTS {
+            return;
+        }
+        let v0 = HudVertex {
+            pos_px: [x0, y0],
+            uv: uv0,
+            color,
+            mode,
+        };
+        let v1 = HudVertex {
+            pos_px: [x1, y0],
+            uv: [uv1[0], uv0[1]],
+            color,
+            mode,
+        };
+        let v2 = HudVertex {
+            pos_px: [x1, y1],
+            uv: uv1,
+            color,
+            mode,
+        };
+        let v3 = HudVertex {
+            pos_px: [x0, y1],
+            uv: [uv0[0], uv1[1]],
+            color,
+            mode,
+        };
+        self.verts.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
+    }
+
+    fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
+        self.push_quad(x, y, x + w, y + h, [0.0, 0.0], [0.0, 0.0], color, 0.0);
+    }
+
+    fn rect_outline(&mut self, x: f32, y: f32, w: f32, h: f32, t: f32, color: [f32; 4]) {
+        self.rect(x, y, w, t, color);
+        self.rect(x, y + h - t, w, t, color);
+        self.rect(x, y + t, t, (h - 2.0 * t).max(0.0), color);
+        self.rect(x + w - t, y + t, t, (h - 2.0 * t).max(0.0), color);
+    }
+
+    fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: [f32; 4]) {
+        if self.verts.len() + 6 > MAX_HUD_VERTS {
+            return;
+        }
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let len = dx.hypot(dy);
+        if len < 0.01 {
+            return;
+        }
+        let nx = (-dy / len) * (thickness * 0.5);
+        let ny = (dx / len) * (thickness * 0.5);
+        let p0 = [x0 + nx, y0 + ny];
+        let p1 = [x1 + nx, y1 + ny];
+        let p2 = [x1 - nx, y1 - ny];
+        let p3 = [x0 - nx, y0 - ny];
+        let mk = |pos_px| HudVertex {
+            pos_px,
+            uv: [0.0, 0.0],
+            color,
+            mode: 0.0,
+        };
+        self.verts
+            .extend_from_slice(&[mk(p0), mk(p1), mk(p2), mk(p0), mk(p2), mk(p3)]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn arc(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        start_deg: f32,
+        end_deg: f32,
+        segments: usize,
+        thickness: f32,
+        color: [f32; 4],
+    ) {
+        let segs = segments.max(2);
+        let a0 = start_deg.to_radians();
+        let a1 = end_deg.to_radians();
+        for i in 0..segs {
+            let t0 = i as f32 / segs as f32;
+            let t1 = (i + 1) as f32 / segs as f32;
+            let ang0 = a0 + (a1 - a0) * t0;
+            let ang1 = a0 + (a1 - a0) * t1;
+            self.line(
+                cx + ang0.cos() * radius,
+                cy + ang0.sin() * radius,
+                cx + ang1.cos() * radius,
+                cy + ang1.sin() * radius,
+                thickness,
+                color,
+            );
+        }
+    }
+
+    fn text(&mut self, mut x: f32, y: f32, scale: f32, text: &str, color: [f32; 4]) {
+        let adv = 6.0 * scale;
+        let gw = 5.0 * scale;
+        let gh = 7.0 * scale;
+        for ch in text.chars() {
+            let uc = ch.to_ascii_uppercase() as u32;
+            if (32..96).contains(&uc) && uc != 32 {
+                let code = (uc - 32) as usize;
+                let col = code % FONT_COLS;
+                let row = code / FONT_COLS;
+                let u0 = (col * CELL_W) as f32 / ATLAS_W as f32;
+                let v0 = (row * CELL_H) as f32 / ATLAS_H as f32;
+                let u1 = (col * CELL_W + 5) as f32 / ATLAS_W as f32;
+                let v1 = (row * CELL_H + 7) as f32 / ATLAS_H as f32;
+                self.push_quad(x, y, x + gw, y + gh, [u0, v0], [u1, v1], color, 1.0);
+            }
+            x += adv;
+        }
+    }
+
+    fn text_centered(&mut self, cx: f32, y: f32, scale: f32, text: &str, color: [f32; 4]) {
+        let w = text.len() as f32 * 6.0 * scale;
+        self.text(cx - w * 0.5, y, scale, text, color);
+    }
+}
+
+fn build_vehicle_hud_vertices(
+    st: &ExtractedHudState,
+    w: f32,
+    h: f32,
+    clip_from_rel: Option<Mat4>,
+    cam_sec: [i32; 3],
+) -> (Vec<HudVertex>, [f32; 4]) {
+    let mut b = HudBatch::new();
+    let cx = w * 0.5;
+    let cy = h * 0.5;
+    let mut aperture_u = [cx, cy, compute_optics_circle_radius(w, h), 0.0];
+
+    if let Some(prompt) = &st.boarding_prompt {
+        let pw = prompt.len() as f32 * 12.0 + 24.0;
+        b.rect(cx - pw * 0.5, cy + 44.0, pw, 28.0, [0.04, 0.06, 0.05, 0.78]);
+        b.rect_outline(
+            cx - pw * 0.5,
+            cy + 44.0,
+            pw,
+            28.0,
+            1.5,
+            [0.35, 0.95, 0.55, 0.9],
+        );
+        b.text_centered(cx, cy + 51.0, 2.0, prompt, [0.85, 1.0, 0.9, 1.0]);
+        return (b.verts, aperture_u);
+    }
+
+    let Some(rec) = &st.seated_vehicle else {
+        return (b.verts, aperture_u);
+    };
+    let spec = st.seated_spec.as_ref();
+    let optic =
+        spec.and_then(|s| find_optic_for_seat(s, &st.seated_seat_id, st.hunter_killer_active));
+    let shell = spec.and_then(|s| active_shell_for_slot(s, rec.loaded_ammo_slot));
+    let muzzle_vel = shell.map(|s| s.muzzle_velocity_mps).unwrap_or(1650.0);
+    let drag_coeff = shell.map(|s| s.drag_coeff).unwrap_or(0.00012);
+
+    // 1. 1P Optics Aperture + Ballistic Reticle OR 3P Dual Reticle.
+    if st.first_person_optics {
+        let scan = match st.sensor_mode {
+            OpticsMode::None => 0.0,
+            OpticsMode::Nvg | OpticsMode::FlirWhiteHot | OpticsMode::FlirBlackHot => 0.08,
+        };
+        aperture_u[3] = scan;
+        // Fullscreen aperture mask quad (mode = 2.0).
+        b.push_quad(
+            0.0,
+            0.0,
+            w,
+            h,
+            [0.0, 0.0],
+            [1.0, 1.0],
+            [0.0, 0.0, 0.0, 0.96],
+            2.0,
+        );
+        if st.optic_smoke_veil_s > 0.01 {
+            let a = (st.optic_smoke_veil_s / 0.75).clamp(0.0, 1.0) * 0.38;
+            b.rect(0.0, 0.0, w, h, [0.22, 0.21, 0.19, a]);
+        }
+
+        let style = optic
+            .map(|o| o.reticle_style)
+            .unwrap_or(ReticleStyle::NatoAbrams);
+        let ret_col = match (st.sensor_mode, style) {
+            (OpticsMode::FlirWhiteHot, _) => [0.25, 0.95, 0.45, 0.92],
+            (OpticsMode::FlirBlackHot, _) => [0.95, 0.35, 0.20, 0.92],
+            (_, ReticleStyle::RuSosna | ReticleStyle::RuArtillery) => [1.0, 0.35, 0.15, 0.92],
+            (_, ReticleStyle::NatoLeopard) => [0.95, 0.97, 1.0, 0.90],
+            (_, ReticleStyle::RuTshsm) => [1.0, 0.78, 0.22, 0.92],
+            _ => [0.22, 1.0, 0.42, 0.92],
+        };
+        let ap_r = aperture_u[2];
+        // Horizontal stadia lines & center chevron/cross.
+        b.line(cx - ap_r * 0.65, cy, cx - 14.0, cy, 1.8, ret_col);
+        b.line(cx + 14.0, cy, cx + ap_r * 0.65, cy, 1.8, ret_col);
+        b.line(cx, cy - ap_r * 0.38, cx, cy - 12.0, 1.8, ret_col);
+        // Center aiming chevron
+        b.line(cx - 8.0, cy + 7.0, cx, cy, 2.0, ret_col);
+        b.line(cx + 8.0, cy + 7.0, cx, cy, 2.0, ret_col);
+        // Stadia ticks
+        for m in 1..=4 {
+            let off = m as f32 * 36.0;
+            let th = if m % 2 == 0 { 8.0 } else { 4.5 };
+            b.line(cx - off, cy - th, cx - off, cy + th, 1.5, ret_col);
+            b.line(cx + off, cy - th, cx + off, cy + th, 1.5, ret_col);
+        }
+
+        // Ballistic drop ladder (400..2000m).
+        let ladder_bottom = cy + ap_r * 0.80;
+        let mut last_y = cy + 12.0;
+        for &range_m in &RANGE_LADDER_METERS {
+            let dp = drop_pixels(range_m, muzzle_vel, drag_coeff, st.active_fov_deg, h);
+            let y = cy + dp;
+            if y > cy + 10.0 && y < ladder_bottom {
+                let half_tick = if (range_m as i32) % 800 == 0 {
+                    16.0
+                } else {
+                    10.0
+                };
+                b.line(cx - half_tick, y, cx + half_tick, y, 1.6, ret_col);
+                let label = format!("{}", (range_m / 100.0) as i32);
+                b.text(cx + half_tick + 6.0, y - 5.0, 1.5, &label, ret_col);
+                last_y = y;
+            }
+        }
+        b.line(cx, cy + 8.0, cx, last_y.max(cy + 40.0), 1.4, ret_col);
+
+        // LRF distance marker.
+        if let Some(lrf_m) = rec.lrf_distance_m {
+            let zeroed = rec.lrf_zero_m.is_some();
+            if zeroed {
+                let c = [0.25, 0.92, 1.0, 0.95];
+                b.line(cx - 24.0, cy, cx - 12.0, cy, 2.2, c);
+                b.line(cx + 12.0, cy, cx + 24.0, cy, 2.2, c);
+                b.text(cx + 28.0, cy - 18.0, 1.8, &format!("{:.0}M FCS", lrf_m), c);
+            } else {
+                let ly = (cy + drop_pixels(lrf_m, muzzle_vel, drag_coeff, st.active_fov_deg, h))
+                    .clamp(cy, ladder_bottom);
+                let c = [1.0, 0.78, 0.22, 0.95];
+                b.line(cx - 22.0, ly, cx + 22.0, ly, 2.0, c);
+                b.text(cx + 26.0, ly - 6.0, 1.8, &format!("{:.0}M", lrf_m), c);
+            }
+        }
+
+        // Reload progress arc around center.
+        draw_reload_arc(&mut b, cx, cy, 14.0, rec.reload_progress);
+
+        // Gunner mouse lead indicator ring.
+        let (ldx, ldy) = project_gunner_lead_pixels(
+            st.gunner_lead_yaw_deg,
+            st.gunner_lead_pitch_deg,
+            st.active_fov_deg,
+            w,
+            h,
+        );
+        if ldx.hypot(ldy) > 2.0 {
+            let lc = [1.0, 1.0, 1.0, 0.78];
+            for (a0, a1) in [(20.0, 70.0), (110.0, 160.0), (200.0, 250.0), (290.0, 340.0)] {
+                b.arc(cx + ldx, cy + ldy, 8.0, a0, a1, 5, 1.6, lc);
+            }
+        }
+
+        // Top optics station pill.
+        let optic_name = optic
+            .map(|o| o.id.to_ascii_uppercase())
+            .unwrap_or_else(|| "GUNNER OPTIC".to_owned());
+        let sensor_tag = match st.sensor_mode {
+            OpticsMode::None => "DAY",
+            OpticsMode::Nvg => "NVG",
+            OpticsMode::FlirWhiteHot => "FLIR-W",
+            OpticsMode::FlirBlackHot => "FLIR-B",
+        };
+        let header = format!("{optic_name}  {:.1}X  {sensor_tag}", st.zoom_factor);
+        let hw = header.len() as f32 * 10.0 + 24.0;
+        b.rect(cx - hw * 0.5, 58.0, hw, 24.0, [0.03, 0.05, 0.04, 0.78]);
+        b.rect_outline(cx - hw * 0.5, 58.0, hw, 24.0, 1.2, ret_col);
+        b.text_centered(cx, 64.0, 1.6, &header, ret_col);
+    } else if !st.camera_mode.is_non_aiming() {
+        // 3P Dual Reticle: outer desired-aim ring + inner lagging barrel-boresight ring + reload arc.
+        let aim_pt = clip_from_rel.and_then(|m| {
+            let rel = Vec3::new(
+                (f64::from(st.last_aim_world[0]) - f64::from(cam_sec[0]) * 16.0) as f32,
+                (f64::from(st.last_aim_world[1]) - f64::from(cam_sec[1]) * 16.0) as f32,
+                (f64::from(st.last_aim_world[2]) - f64::from(cam_sec[2]) * 16.0) as f32,
+            );
+            project_relative_to_screen(rel, m, w, h)
+        });
+        if let Some((aim_x, aim_y)) = aim_pt.or(if clip_from_rel.is_none() {
+            Some((cx, cy))
+        } else {
+            None
+        }) {
+            let outer_col = [0.96, 0.98, 1.0, 0.88];
+            for (a0, a1) in [(20.0, 70.0), (110.0, 160.0), (200.0, 250.0), (290.0, 340.0)] {
+                b.arc(aim_x, aim_y, 20.0, a0, a1, 7, 2.0, outer_col);
+            }
+            b.rect(aim_x - 1.5, aim_y - 1.5, 3.0, 3.0, outer_col);
+        }
+
+        let gun_pt = clip_from_rel.and_then(|m| {
+            let (origin, bore_dir, _) =
+                vehicle_boresight_pose(rec, spec, &st.seated_seat_id, st.hunter_killer_active);
+            let target = origin + (bore_dir * 320.0).as_dvec3();
+            let rel = Vec3::new(
+                (target.x - f64::from(cam_sec[0]) * 16.0) as f32,
+                (target.y - f64::from(cam_sec[1]) * 16.0) as f32,
+                (target.z - f64::from(cam_sec[2]) * 16.0) as f32,
+            );
+            project_relative_to_screen(rel, m, w, h)
+        });
+        if let Some((gun_x, gun_y)) = gun_pt.or(if clip_from_rel.is_none() {
+            Some((cx, cy))
+        } else {
+            None
+        }) {
+            let gun_col = [0.35, 1.0, 0.55, 0.92];
+            b.arc(gun_x, gun_y, 9.0, 0.0, 360.0, 18, 1.8, gun_col);
+            b.line(gun_x - 4.0, gun_y, gun_x + 4.0, gun_y, 1.5, gun_col);
+            b.line(gun_x, gun_y - 4.0, gun_x, gun_y + 4.0, 1.5, gun_col);
+            draw_reload_arc(&mut b, gun_x, gun_y, 12.5, rec.reload_progress);
+        }
+    }
+
+    // 2. Top Compass Ribbon (120 deg tape).
+    let bar_w = (w * 0.34).clamp(300.0, 480.0);
+    let bar_x = cx - bar_w * 0.5;
+    let bar_y = 14.0;
+    b.rect(bar_x, bar_y, bar_w, 24.0, [0.04, 0.06, 0.05, 0.72]);
+    b.rect_outline(bar_x, bar_y, bar_w, 24.0, 1.0, [0.35, 0.45, 0.38, 0.7]);
+    let cam_heading = (st.view_yaw_deg + 180.0).rem_euclid(360.0);
+    let px_per_deg = bar_w / 120.0;
+    for deg_i in (0..360).step_by(15) {
+        let mut diff = deg_i as f32 - cam_heading;
+        if diff > 180.0 {
+            diff -= 360.0;
+        } else if diff < -180.0 {
+            diff += 360.0;
+        }
+        if diff.abs() <= 58.0 {
+            let tx = cx + diff * px_per_deg;
+            let major = deg_i % 45 == 0;
+            b.line(
+                tx,
+                bar_y + if major { 2.0 } else { 12.0 },
+                tx,
+                bar_y + 22.0,
+                1.2,
+                [0.75, 0.85, 0.78, 0.85],
+            );
+            if major {
+                let lbl = match deg_i {
+                    0 => "N",
+                    45 => "NE",
+                    90 => "E",
+                    135 => "SE",
+                    180 => "S",
+                    225 => "SW",
+                    270 => "W",
+                    315 => "NW",
+                    _ => "",
+                };
+                let col = if deg_i == 0 {
+                    [1.0, 0.75, 0.2, 1.0]
+                } else {
+                    [0.9, 0.96, 0.92, 0.95]
+                };
+                b.text_centered(tx, bar_y + 4.0, 1.35, lbl, col);
+            }
+        }
+    }
+    // Hull heading chevron on compass.
+    let (hull_mc_yaw, _) = dir_to_mc_yaw_pitch(vehicle_hull_quat(rec) * Vec3::NEG_Z);
+    let hull_heading = (hull_mc_yaw + 180.0).rem_euclid(360.0);
+    let mut hdiff = hull_heading - cam_heading;
+    if hdiff > 180.0 {
+        hdiff -= 360.0;
+    } else if hdiff < -180.0 {
+        hdiff += 360.0;
+    }
+    if hdiff.abs() <= 58.0 {
+        let hx = cx + hdiff * px_per_deg;
+        b.rect(hx - 3.0, bar_y + 18.0, 6.0, 5.0, [0.25, 0.9, 1.0, 0.95]);
+    }
+    // Center lubber needle + numeric heading pill.
+    b.line(
+        cx,
+        bar_y - 2.0,
+        cx,
+        bar_y + 26.0,
+        2.0,
+        [0.3, 1.0, 0.5, 0.95],
+    );
+    b.rect(
+        cx - 22.0,
+        bar_y + 26.0,
+        44.0,
+        16.0,
+        [0.04, 0.06, 0.05, 0.82],
+    );
+    b.text_centered(
+        cx,
+        bar_y + 29.0,
+        1.4,
+        &format!("{:03}", cam_heading.round() as i32 % 360),
+        [0.4, 1.0, 0.6, 1.0],
+    );
+
+    // 3. Bottom-Left Telemetry & Tactical Crew/Module Status Panel (Option A).
+    let panel_x = 18.0;
+    let panel_y = h - 134.0;
+    let panel_w = 278.0;
+    let panel_h = 116.0;
+    b.rect(panel_x, panel_y, panel_w, panel_h, [0.04, 0.06, 0.05, 0.78]);
+    b.rect_outline(
+        panel_x,
+        panel_y,
+        panel_w,
+        panel_h,
+        1.2,
+        [0.3, 0.55, 0.38, 0.75],
+    );
+
+    let gear_str = if rec.gear < 0 {
+        format!("R{}", rec.gear.unsigned_abs())
+    } else if rec.gear == 0 {
+        "N".to_owned()
+    } else {
+        format!("G{}", rec.gear)
+    };
+    let tele = format!(
+        "{:02} KM/H  {}  {:04} RPM",
+        rec.speed_kmh().round() as i32,
+        gear_str,
+        rec.engine_rpm.round() as i32
+    );
+    b.text(
+        panel_x + 10.0,
+        panel_y + 10.0,
+        1.75,
+        &tele,
+        [0.92, 0.98, 0.94, 1.0],
+    );
+
+    let seat_lbl = seat_role_label(spec, &st.seated_seat_id);
+    let seat_line = if let Some(swap_s) = rec.crew_swap_timer_s {
+        format!("{seat_lbl}  SWAP {:.1}S", swap_s)
+    } else {
+        format!("{seat_lbl}  [[/]]")
+    };
+    b.text(
+        panel_x + 10.0,
+        panel_y + 32.0,
+        1.5,
+        &seat_line,
+        [0.55, 0.88, 0.68, 0.95],
+    );
+
+    // Crew alive + module status chips.
+    let crew_alive = (rec.crew_alive_mask & 0x0F).count_ones();
+    let crew_col = match crew_alive {
+        0..=1 => [1.0, 0.25, 0.22, 1.0],
+        2 => [1.0, 0.78, 0.22, 1.0],
+        _ => [0.35, 1.0, 0.55, 1.0],
+    };
+    draw_status_chip(
+        &mut b,
+        panel_x + 10.0,
+        panel_y + 56.0,
+        74.0,
+        &format!("CREW {crew_alive}"),
+        crew_col,
+    );
+    draw_status_chip(
+        &mut b,
+        panel_x + 90.0,
+        panel_y + 56.0,
+        52.0,
+        "ENG",
+        if (rec.flags & FLAG_ENGINE_DISABLED) != 0 {
+            [1.0, 0.25, 0.22, 1.0]
+        } else {
+            [0.35, 0.92, 0.52, 0.9]
+        },
+    );
+    draw_status_chip(
+        &mut b,
+        panel_x + 148.0,
+        panel_y + 56.0,
+        52.0,
+        "TRN",
+        if (rec.flags & FLAG_TRANSMISSION_DISABLED) != 0 {
+            [1.0, 0.25, 0.22, 1.0]
+        } else {
+            [0.35, 0.92, 0.52, 0.9]
+        },
+    );
+    draw_status_chip(
+        &mut b,
+        panel_x + 206.0,
+        panel_y + 56.0,
+        60.0,
+        "GUN",
+        if (rec.flags & (FLAG_BREECH_DISABLED | FLAG_TURRET_RING_DISABLED)) != 0 {
+            [1.0, 0.25, 0.22, 1.0]
+        } else {
+            [0.35, 0.92, 0.52, 0.9]
+        },
+    );
+
+    // Alerts row (FIRE / BLOWOUT / REPAIR / OPTICS DMG).
+    if (rec.flags & FLAG_FIRE_ACTIVE) != 0 {
+        draw_status_chip(
+            &mut b,
+            panel_x + 10.0,
+            panel_y + 84.0,
+            120.0,
+            "FIRE! [6] FPE",
+            [1.0, 0.22, 0.18, 1.0],
+        );
+    } else if (rec.flags & FLAG_BLOWOUT_VENTING) != 0 {
+        draw_status_chip(
+            &mut b,
+            panel_x + 10.0,
+            panel_y + 84.0,
+            120.0,
+            "BLOWOUT VENT",
+            [1.0, 0.55, 0.18, 1.0],
+        );
+    } else if (rec.flags & FLAG_REPAIRING) != 0 {
+        draw_status_chip(
+            &mut b,
+            panel_x + 10.0,
+            panel_y + 84.0,
+            135.0,
+            &format!(
+                "REPAIR {:02}%",
+                (rec.repair_progress * 100.0).round() as i32
+            ),
+            [1.0, 0.82, 0.22, 1.0],
+        );
+    } else if (rec.flags & FLAG_OPTICS_DAMAGED) != 0 {
+        draw_status_chip(
+            &mut b,
+            panel_x + 10.0,
+            panel_y + 84.0,
+            120.0,
+            "OPTICS DMG",
+            [1.0, 0.45, 0.2, 1.0],
+        );
+    } else {
+        b.text(
+            panel_x + 10.0,
+            panel_y + 90.0,
+            1.35,
+            "RMB OPTIC  K FLIR  V LRF  E EXIT",
+            [0.62, 0.72, 0.66, 0.85],
+        );
+    }
+
+    // 4. Bottom-Center Weapon & Systems Bar.
+    let ammo_ids: Vec<&str> = spec
+        .and_then(primary_weapon)
+        .map(|w| w.ammo_ids.iter().map(String::as_str).collect())
+        .unwrap_or_else(|| vec!["APFSDS", "HEAT"]);
+    let slot_count = ammo_ids.len().clamp(1, 4);
+    let slot_w = 88.0;
+    let slot_gap = 6.0;
+    let util_w = 68.0;
+    let total_w = slot_count as f32 * (slot_w + slot_gap) + 2.0 * (util_w + slot_gap);
+    let mut sx = cx - total_w * 0.5;
+    let sy = h - 76.0;
+
+    for (i, ammo_id) in ammo_ids.iter().take(slot_count).enumerate() {
+        let count = rec.per_slot_ammo.get(i).copied().unwrap_or(if i == 0 {
+            rec.bustle_ammo_count
+        } else {
+            0
+        });
+        let is_loaded = usize::from(rec.loaded_ammo_slot) == i;
+        let is_selected = usize::from(st.selected_ammo_slot) == i;
+        let border = if is_loaded {
+            [0.3, 1.0, 0.5, 0.95]
+        } else if is_selected {
+            [1.0, 0.78, 0.22, 0.95]
+        } else {
+            [0.35, 0.45, 0.4, 0.65]
+        };
+        b.rect(sx, sy, slot_w, 46.0, [0.04, 0.06, 0.05, 0.82]);
+        if is_loaded && rec.reload_progress < 0.999 {
+            b.rect(
+                sx + 2.0,
+                sy + 40.0,
+                (slot_w - 4.0) * rec.reload_progress.clamp(0.0, 1.0),
+                4.0,
+                [1.0, 0.72, 0.2, 0.9],
+            );
+        }
+        b.rect_outline(
+            sx,
+            sy,
+            slot_w,
+            46.0,
+            if is_loaded || is_selected { 1.8 } else { 1.0 },
+            border,
+        );
+        let short_name: String = ammo_id
+            .split('_')
+            .next_back()
+            .unwrap_or(ammo_id)
+            .chars()
+            .take(6)
+            .collect();
+        b.text(
+            sx + 6.0,
+            sy + 6.0,
+            1.35,
+            &format!("{} {}", i + 1, short_name),
+            border,
+        );
+        b.text(
+            sx + 6.0,
+            sy + 23.0,
+            1.6,
+            &format!("{:02}", count),
+            [0.95, 0.98, 0.95, 1.0],
+        );
+        sx += slot_w + slot_gap;
+    }
+
+    // Smoke [G] & FPE [6] slots.
+    b.rect(sx, sy, util_w, 46.0, [0.04, 0.06, 0.05, 0.82]);
+    b.rect_outline(sx, sy, util_w, 46.0, 1.2, [0.55, 0.75, 0.85, 0.8]);
+    b.text(sx + 6.0, sy + 6.0, 1.35, "G SMK", [0.7, 0.88, 0.96, 0.95]);
+    b.text(
+        sx + 6.0,
+        sy + 23.0,
+        1.6,
+        &format!("X{}", rec.smoke_charges),
+        [0.95, 0.98, 1.0, 1.0],
+    );
+    sx += util_w + slot_gap;
+
+    let fpe_border = if (rec.flags & FLAG_FIRE_ACTIVE) != 0 {
+        [1.0, 0.22, 0.18, 1.0]
+    } else {
+        [0.85, 0.55, 0.35, 0.8]
+    };
+    b.rect(sx, sy, util_w, 46.0, [0.04, 0.06, 0.05, 0.82]);
+    b.rect_outline(sx, sy, util_w, 46.0, 1.4, fpe_border);
+    b.text(sx + 6.0, sy + 6.0, 1.35, "6 FPE", fpe_border);
+    b.text(
+        sx + 6.0,
+        sy + 23.0,
+        1.6,
+        &format!("X{}", rec.fpe_charges),
+        [1.0, 0.94, 0.9, 1.0],
+    );
+
+    // Status chips row beneath weapon bar.
+    let chip_y = h - 24.0;
+    let mut cx_chip = cx - total_w * 0.5;
+    let on_c = [0.3, 1.0, 0.55, 0.95];
+    let off_c = [0.45, 0.52, 0.48, 0.72];
+    draw_status_chip(
+        &mut b,
+        cx_chip,
+        chip_y,
+        66.0,
+        "T STAB",
+        if st.stabilizer_on || (rec.flags & FLAG_STABILIZER) != 0 {
+            on_c
+        } else {
+            off_c
+        },
+    );
+    cx_chip += 72.0;
+    draw_status_chip(
+        &mut b,
+        cx_chip,
+        chip_y,
+        74.0,
+        "L LIGHT",
+        if st.headlights_on || (rec.flags & FLAG_HEADLIGHTS) != 0 {
+            on_c
+        } else {
+            off_c
+        },
+    );
+    cx_chip += 80.0;
+    draw_status_chip(
+        &mut b,
+        cx_chip,
+        chip_y,
+        58.0,
+        "H ESS",
+        if st.ess_on || (rec.flags & FLAG_ESS_ACTIVE) != 0 {
+            on_c
+        } else {
+            off_c
+        },
+    );
+    cx_chip += 64.0;
+    draw_status_chip(
+        &mut b,
+        cx_chip,
+        chip_y,
+        52.0,
+        "C HK",
+        if st.hunter_killer_active || (rec.flags & FLAG_HUNTER_KILLER) != 0 {
+            [0.25, 0.92, 1.0, 0.98]
+        } else {
+            off_c
+        },
+    );
+    cx_chip += 58.0;
+    let lrf_lbl = match rec.lrf_distance_m {
+        Some(d) => format!("V {:.0}M", d),
+        None => "V LRF".to_owned(),
+    };
+    draw_status_chip(
+        &mut b,
+        cx_chip,
+        chip_y,
+        88.0,
+        &lrf_lbl,
+        if rec.lrf_distance_m.is_some() {
+            [0.25, 0.92, 1.0, 0.98]
+        } else {
+            off_c
+        },
+    );
+
+    (b.verts, aperture_u)
+}
+
+fn draw_reload_arc(b: &mut HudBatch, cx: f32, cy: f32, radius: f32, progress: f32) {
+    let p = progress.clamp(0.0, 1.0);
+    let col = if p >= 0.99 {
+        [0.3, 1.0, 0.5, 0.9]
+    } else if p >= 0.5 {
+        [1.0, 0.72, 0.2, 0.92]
+    } else {
+        [1.0, 0.28, 0.22, 0.92]
+    };
+    if p > 0.01 {
+        b.arc(cx, cy, radius, -90.0, -90.0 + 360.0 * p, 20, 2.2, col);
+    }
+}
+
+fn draw_status_chip(b: &mut HudBatch, x: f32, y: f32, w: f32, label: &str, col: [f32; 4]) {
+    b.rect(x, y, w, 18.0, [0.03, 0.05, 0.04, 0.78]);
+    b.rect_outline(x, y, w, 18.0, 1.0, col);
+    b.text(x + 5.0, y + 4.0, 1.3, label, col);
+}
+
+fn create_hud_pipeline(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    format: wgpu::TextureFormat,
+) -> Hud2dPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("sector0_hud_2d_wgsl"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/hud_2d.wgsl").into()),
+    });
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("sector0_hud_2d_bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("sector0_hud_2d_layout"),
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("sector0_hud_2d_pipeline"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<HudVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &[
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x2,
+                        offset: 0,
+                        shader_location: 0,
+                    },
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x2,
+                        offset: 8,
+                        shader_location: 1,
+                    },
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x4,
+                        offset: 16,
+                        shader_location: 2,
+                    },
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32,
+                        offset: 32,
+                        shader_location: 3,
+                    },
+                ],
+            })],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    let font_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("sector0_hud_font_atlas"),
+        size: wgpu::Extent3d {
+            width: ATLAS_W as u32,
+            height: ATLAS_H as u32,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let atlas_bytes = build_font_atlas_bytes();
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &font_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &atlas_bytes,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(ATLAS_W as u32),
+            rows_per_image: Some(ATLAS_H as u32),
+        },
+        wgpu::Extent3d {
+            width: ATLAS_W as u32,
+            height: ATLAS_H as u32,
+            depth_or_array_layers: 1,
+        },
+    );
+    let font_view = font_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("sector0_hud_font_sampler"),
+        mag_filter: wgpu::FilterMode::Nearest,
+        min_filter: wgpu::FilterMode::Nearest,
+        ..Default::default()
+    });
+    let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sector0_hud_2d_uniforms"),
+        size: std::mem::size_of::<HudUniforms>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let vb = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sector0_hud_2d_vb"),
+        size: (MAX_HUD_VERTS * std::mem::size_of::<HudVertex>()) as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    Hud2dPipeline {
+        pipeline,
+        format,
+        bgl,
+        uniform_buf,
+        vb,
+        font_view,
+        sampler,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_vehicle_hud_2d(
+    mut commands: Commands,
+    view: ViewQuery<&ViewTarget>,
+    extracted: Res<ExtractedHudRes>,
+    frame_view: Option<Res<FrameView>>,
+    device: Res<RenderDevice>,
+    queue: Res<RenderQueue>,
+    pipe_opt: Option<ResMut<Hud2dPipeline>>,
+    mut ctx: RenderContext,
+) {
+    if extracted.0.seated_vehicle.is_none() && extracted.0.boarding_prompt.is_none() {
+        return;
+    }
+    let target = view.into_inner();
+    let format = target.main_texture_format();
+    let size = target.main_texture().size();
+    let w = size.width.max(1) as f32;
+    let h = size.height.max(1) as f32;
+
+    let wgpu_dev = device.wgpu_device();
+    let wgpu_queue: &wgpu::Queue = &queue;
+    if pipe_opt.as_ref().is_none_or(|p| p.format != format) {
+        commands.insert_resource(create_hud_pipeline(wgpu_dev, wgpu_queue, format));
+        return;
+    }
+    let Some(pipe) = pipe_opt else {
+        return;
+    };
+
+    let (clip_from_rel, cam_sec) = match frame_view.as_deref() {
+        Some(fv) => (
+            Some(Mat4::from_cols_array(
+                &fv.clip_from_relative.to_cols_array(),
+            )),
+            [
+                fv.camera_section.x,
+                fv.camera_section.y,
+                fv.camera_section.z,
+            ],
+        ),
+        None => (None, [0, 0, 0]),
+    };
+
+    let (verts, aperture_u) =
+        build_vehicle_hud_vertices(&extracted.0, w, h, clip_from_rel, cam_sec);
+    if verts.is_empty() {
+        return;
+    }
+
+    let u = HudUniforms {
+        viewport: [w, h, 1.0 / w, 1.0 / h],
+        aperture: aperture_u,
+    };
+    wgpu_queue.write_buffer(&pipe.uniform_buf, 0, bytemuck::bytes_of(&u));
+    wgpu_queue.write_buffer(&pipe.vb, 0, bytemuck::cast_slice(&verts));
+
+    let bg = wgpu_dev.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("sector0_hud_2d_bg"),
+        layout: &pipe.bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: pipe.uniform_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&pipe.font_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(&pipe.sampler),
+            },
+        ],
+    });
+
+    let mut pass = ctx
+        .command_encoder()
+        .begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("sector0_vehicle_hud_2d"),
+            color_attachments: &[Some(target.get_color_attachment())],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+    pass.set_pipeline(&pipe.pipeline);
+    pass.set_bind_group(0, &bg, &[]);
+    pass.set_vertex_buffer(
+        0,
+        pipe.vb
+            .slice(0..(verts.len() * std::mem::size_of::<HudVertex>()) as u64),
+    );
+    pass.draw(0..verts.len() as u32, 0..1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hud_builds_non_empty_finite_vertices_for_3p_and_1p_optics() {
+        let mut st = ExtractedHudState {
+            seated_vehicle: Some(ClientVehicleRecord {
+                vehicle_id: 1,
+                spec_id: "m1a2_sepv3_abrams".to_owned(),
+                lrf_distance_m: Some(850.0),
+                reload_progress: 0.65,
+                smoke_charges: 4,
+                fpe_charges: 2,
+                ..ClientVehicleRecord::default()
+            }),
+            seated_seat_id: "driver_main".to_owned(),
+            ..ExtractedHudState::default()
+        };
+
+        let (v3p, _) = build_vehicle_hud_vertices(&st, 1280.0, 720.0, None, [0, 0, 0]);
+        assert!(v3p.len() > 200);
+        assert!(
+            v3p.iter()
+                .all(|v| v.pos_px[0].is_finite() && v.pos_px[1].is_finite())
+        );
+
+        st.first_person_optics = true;
+        st.sensor_mode = OpticsMode::FlirWhiteHot;
+        st.zoom_factor = 4.0;
+        st.active_fov_deg = 17.5;
+        let (v1p, ap) = build_vehicle_hud_vertices(&st, 1280.0, 720.0, None, [0, 0, 0]);
+        assert!(v1p.len() > 300);
+        assert!(ap[2] > 200.0);
+        assert!(ap[3] > 0.0);
+    }
+
+    #[test]
+    fn font_atlas_has_nonzero_pixels_for_alphanumerics() {
+        let atlas = build_font_atlas_bytes();
+        assert_eq!(atlas.len(), ATLAS_W * ATLAS_H);
+        assert!(atlas.iter().filter(|&&b| b == 255).count() > 400);
+    }
+}

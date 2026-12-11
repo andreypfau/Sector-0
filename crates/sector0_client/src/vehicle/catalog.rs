@@ -1,0 +1,171 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use bevy::prelude::*;
+use sector0_data::ammo::ShellDef;
+use sector0_data::vehicle::{
+    OpticDef, SeatDef, SeatRole, VehicleSpec, WeaponMountDef, parse_vehicle_spec,
+};
+
+#[derive(Resource, Clone, Default, Debug)]
+pub struct VehicleSpecCatalog {
+    pub specs: HashMap<String, VehicleSpec>,
+}
+
+impl VehicleSpecCatalog {
+    pub fn load_from_assets(assets_root: &Path) -> Self {
+        let mut specs = HashMap::new();
+        let vehicles_dir = assets_root.join("vehicles");
+        if let Ok(entries) = std::fs::read_dir(&vehicles_dir) {
+            for entry in entries.flatten() {
+                let dir = entry.path();
+                if !dir.is_dir() {
+                    continue;
+                }
+                let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let spec_path = dir.join(format!("{name}.sector0.json"));
+                if !spec_path.is_file() {
+                    continue;
+                }
+                match std::fs::read_to_string(&spec_path)
+                    .ok()
+                    .and_then(|raw| parse_vehicle_spec(&raw).ok())
+                {
+                    Some(spec) => {
+                        specs.insert(spec.id.clone(), spec);
+                    }
+                    None => {
+                        tracing::warn!(path = %spec_path.display(), "failed to parse vehicle spec");
+                    }
+                }
+            }
+        }
+        tracing::info!(count = specs.len(), "loaded client VehicleSpecCatalog");
+        Self { specs }
+    }
+
+    pub fn get(&self, spec_id: &str) -> Option<&VehicleSpec> {
+        self.specs.get(spec_id)
+    }
+
+    pub fn seat_order<'a>(&'a self, spec_id: &str) -> Vec<&'a str> {
+        if let Some(spec) = self.specs.get(spec_id)
+            && !spec.seats.is_empty()
+        {
+            return spec.seats.iter().map(|s| s.id.as_str()).collect();
+        }
+        vec![
+            "driver_main",
+            "rcws_mg",
+            "gunner_override",
+            "commander_sight",
+        ]
+    }
+}
+
+pub fn find_seat<'a>(spec: &'a VehicleSpec, seat_id: &str) -> Option<&'a SeatDef> {
+    spec.seats.iter().find(|s| s.id == seat_id)
+}
+
+pub fn find_optic_for_seat<'a>(
+    spec: &'a VehicleSpec,
+    seat_id: &str,
+    hunter_killer_active: bool,
+) -> Option<&'a OpticDef> {
+    if hunter_killer_active
+        && let Some(cmd_optic) = spec.optics.iter().find(|o| {
+            o.id.contains("commander")
+                || o.id.contains("citv")
+                || o.parent_bone == "commander_sight"
+        })
+    {
+        return Some(cmd_optic);
+    }
+    if let Some(seat) = find_seat(spec, seat_id)
+        && let Some(optic_id) = seat.optic_id.as_deref()
+        && let Some(optic) = spec.optics.iter().find(|o| o.id == optic_id)
+    {
+        return Some(optic);
+    }
+    spec.optics.first()
+}
+
+pub fn has_hunter_killer(spec: &VehicleSpec) -> bool {
+    spec.optics.iter().any(|o| {
+        (o.id.contains("commander") || o.id.contains("citv") || o.parent_bone == "commander_sight")
+            && (o.has_flir || o.has_lrf)
+    })
+}
+
+pub fn has_ir_spotlight(spec: &VehicleSpec) -> bool {
+    spec.optics.iter().any(|o| o.has_ir_spotlight)
+}
+
+pub fn primary_weapon(spec: &VehicleSpec) -> Option<&WeaponMountDef> {
+    spec.weapons.iter().find(|w| w.role.is_primary())
+}
+
+pub fn active_shell_for_slot(spec: &VehicleSpec, slot: u8) -> Option<&ShellDef> {
+    let w = primary_weapon(spec)?;
+    let ammo_id = w
+        .ammo_ids
+        .get(usize::from(slot))
+        .or_else(|| w.ammo_ids.first())?;
+    spec.find_shell(ammo_id)
+}
+
+pub fn main_ammo_slot_count(spec: &VehicleSpec) -> usize {
+    primary_weapon(spec)
+        .map(|w| w.ammo_ids.len().clamp(1, 4))
+        .unwrap_or(1)
+}
+
+pub fn seat_role_label(spec: Option<&VehicleSpec>, seat_id: &str) -> &'static str {
+    if let Some(seat) = spec.and_then(|s| find_seat(s, seat_id)) {
+        match seat.role {
+            SeatRole::DriverMain => "DRIVER/GUNNER",
+            SeatRole::RcwsMg => "RCWS MG",
+            SeatRole::GunnerOverride => "GUNNER",
+            SeatRole::CommanderSight => "COMMANDER",
+        }
+    } else if seat_id.contains("rcws") {
+        "RCWS MG"
+    } else if seat_id.contains("commander") {
+        "COMMANDER"
+    } else if seat_id.contains("gunner") {
+        "GUNNER"
+    } else {
+        "DRIVER/GUNNER"
+    }
+}
+
+pub fn default_assets_root() -> PathBuf {
+    for cand in [
+        PathBuf::from("assets"),
+        PathBuf::from("../../assets"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets"),
+    ] {
+        if cand.join("vehicles").is_dir() {
+            return cand;
+        }
+    }
+    PathBuf::from("assets")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_real_vehicle_specs_from_assets() {
+        let root = default_assets_root();
+        let cat = VehicleSpecCatalog::load_from_assets(&root);
+        let abrams = cat.get("m1a2_sepv3_abrams").expect("abrams spec");
+        assert!(!abrams.seats.is_empty());
+        assert!(!abrams.optics.is_empty());
+        assert!(primary_weapon(abrams).is_some());
+        assert!(active_shell_for_slot(abrams, 0).is_some());
+    }
+}

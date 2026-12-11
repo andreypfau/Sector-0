@@ -3,11 +3,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use bevy::prelude::*;
-use kira::sound::static_sound::StaticSoundData;
-use kira::{AudioManager, AudioManagerSettings, DefaultBackend};
+use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle};
+use kira::{AudioManager, AudioManagerSettings, Decibels, DefaultBackend, PlaybackRate, Tween};
+use sector0_data::vehicle::{ChassisKind, EngineKind};
 use sector0_protocol::ServerMessage;
+use sector0_protocol::messages::{ImpactKind, VehicleCueKind};
 
-use crate::protocol_bridge::Sector0ServerEvent;
+use crate::protocol_bridge::{Sector0ClientWorldState, Sector0ServerEvent};
+use crate::vehicle::catalog::VehicleSpecCatalog;
+use crate::vehicle::control::VehicleControlState;
 
 #[derive(Message, Clone, Debug)]
 pub struct PlaySoundRequest {
@@ -20,7 +24,16 @@ pub struct AudioMetrics {
     pub backend_ready: bool,
     pub sounds_played_total: u64,
     pub cached_clips: usize,
+    pub active_loops: usize,
     pub last_error: Option<String>,
+}
+
+struct VehicleLoopHandles {
+    spec_id: String,
+    engine_idle: Option<StaticSoundHandle>,
+    engine_high: Option<StaticSoundHandle>,
+    tracks_roll: Option<StaticSoundHandle>,
+    turret_traverse: Option<StaticSoundHandle>,
 }
 
 #[derive(Resource)]
@@ -30,6 +43,16 @@ struct KiraAudioInner {
     manager: Option<AudioManager<DefaultBackend>>,
     sounds_root: PathBuf,
     cache: HashMap<String, StaticSoundData>,
+    local_loops: Option<VehicleLoopHandles>,
+}
+
+#[derive(Resource, Default)]
+struct VehicleAudioWatch {
+    last_vehicle_id: Option<u32>,
+    last_lrf_m: Option<f32>,
+    last_reload_progress: f32,
+    traverse_envelope: f32,
+    traverse_active: bool,
 }
 
 pub struct Sector0AudioPlugin {
@@ -59,28 +82,338 @@ impl Plugin for Sector0AudioPlugin {
         };
 
         app.add_message::<PlaySoundRequest>()
+            .init_resource::<VehicleAudioWatch>()
             .insert_resource(metrics)
             .insert_resource(KiraAudioState(Mutex::new(KiraAudioInner {
                 manager,
                 sounds_root: self.sounds_root.clone(),
                 cache: HashMap::new(),
+                local_loops: None,
             })))
             .add_systems(
                 Update,
-                (trigger_server_sounds, drain_sound_requests).chain(),
+                (
+                    trigger_server_sounds,
+                    watch_local_vehicle_audio,
+                    drain_sound_requests,
+                )
+                    .chain(),
             );
     }
 }
 
+#[must_use]
+pub fn linear_gain_to_db(gain: f32) -> f32 {
+    if !gain.is_finite() || gain <= 0.0005 {
+        -60.0
+    } else {
+        (20.0 * gain.clamp(0.0005, 2.0).log10()).clamp(-60.0, 6.0)
+    }
+}
+
+#[must_use]
+fn safe_playback_rate(pitch: f32) -> PlaybackRate {
+    let clamped = if pitch.is_finite() {
+        pitch.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    PlaybackRate(f64::from(clamped))
+}
+
 fn trigger_server_sounds(
     mut events: MessageReader<Sector0ServerEvent>,
+    ctrl: Option<Res<VehicleControlState>>,
     mut requests: MessageWriter<PlaySoundRequest>,
 ) {
+    let seated_vid = ctrl.and_then(|c| c.seated_vehicle_id);
     for ev in events.read() {
-        if matches!(ev.message, ServerMessage::ProjectileSpawn(_)) {
+        match &ev.message {
+            ServerMessage::ProjectileSpawn(proj) => {
+                let is_local = seated_vid == Some(proj.owner_vehicle_id);
+                let path = if proj.caliber_mm >= 145.0 {
+                    if is_local {
+                        "artillery/howitzer_155_int.ogg"
+                    } else {
+                        "artillery/howitzer_155_ext.ogg"
+                    }
+                } else if proj.caliber_mm >= 40.0 {
+                    if is_local {
+                        "abrams/cannon_120mm_int.ogg"
+                    } else {
+                        "abrams/cannon_120mm_ext.ogg"
+                    }
+                } else if proj.caliber_mm <= 9.0 {
+                    "abrams/mg_coax.ogg"
+                } else {
+                    "abrams/mg_crows.ogg"
+                };
+                requests.write(PlaySoundRequest {
+                    relative_path: path.to_owned(),
+                });
+            }
+            ServerMessage::ProjectileImpact(imp) => {
+                let path = match imp.kind {
+                    ImpactKind::Ricochet => "abrams/impact_ricochet.ogg",
+                    ImpactKind::NonPenetration => "abrams/impact_nonpen.ogg",
+                    _ => "abrams/impact_pen.ogg",
+                };
+                requests.write(PlaySoundRequest {
+                    relative_path: path.to_owned(),
+                });
+            }
+            ServerMessage::SmokeCloud(smoke) if smoke.blocks_thermal => {
+                requests.write(PlaySoundRequest {
+                    relative_path: "abrams/smoke_launch.ogg".to_owned(),
+                });
+            }
+            ServerMessage::VehicleCue(cue) => {
+                let path = match cue.kind {
+                    VehicleCueKind::BarrelBlockThud => Some("abrams/barrel_thud.ogg"),
+                    VehicleCueKind::TrackSnap => Some("abrams/track_snap.ogg"),
+                    VehicleCueKind::EraDetonate => Some("abrams/era_detonate.ogg"),
+                    VehicleCueKind::CookoffPop => Some("abrams/cookoff_pop.ogg"),
+                    VehicleCueKind::ConcussionNonPen if seated_vid == Some(cue.vehicle_id) => {
+                        Some("abrams/concussion_ring.ogg")
+                    }
+                    _ => None,
+                };
+                if let Some(p) = path {
+                    requests.write(PlaySoundRequest {
+                        relative_path: p.to_owned(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn load_or_cache_clip(
+    inner: &mut KiraAudioInner,
+    relative_path: &str,
+    metrics: &mut AudioMetrics,
+) -> Option<StaticSoundData> {
+    if let Some(cached) = inner.cache.get(relative_path) {
+        return Some(cached.clone());
+    }
+    let path = resolve_sound_path(&inner.sounds_root, relative_path);
+    match StaticSoundData::from_file(&path) {
+        Ok(data) => {
+            inner.cache.insert(relative_path.to_owned(), data.clone());
+            metrics.cached_clips = inner.cache.len();
+            Some(data)
+        }
+        Err(err) => {
+            metrics.last_error = Some(format!("{}: {err}", path.display()));
+            tracing::warn!(path = %path.display(), %err, "failed to load ogg clip");
+            None
+        }
+    }
+}
+
+fn spawn_loop_handle(
+    inner: &mut KiraAudioInner,
+    relative_path: &str,
+    metrics: &mut AudioMetrics,
+) -> Option<StaticSoundHandle> {
+    let data = load_or_cache_clip(inner, relative_path, metrics)?
+        .loop_region(..)
+        .volume(Decibels(-60.0));
+    let mgr = inner.manager.as_mut()?;
+    match mgr.play(data) {
+        Ok(h) => Some(h),
+        Err(err) => {
+            metrics.last_error = Some(err.to_string());
+            None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn watch_local_vehicle_audio(
+    time: Res<Time>,
+    ctrl: Option<Res<VehicleControlState>>,
+    world_state: Res<Sector0ClientWorldState>,
+    catalog: Option<Res<VehicleSpecCatalog>>,
+    audio_res: Res<KiraAudioState>,
+    mut watch: ResMut<VehicleAudioWatch>,
+    mut metrics: ResMut<AudioMetrics>,
+    mut requests: MessageWriter<PlaySoundRequest>,
+) {
+    let dt = time.delta_secs().clamp(0.0, 0.2);
+    let seated_rec = ctrl
+        .as_deref()
+        .and_then(|c| c.seated_vehicle_id)
+        .and_then(|vid| world_state.vehicles.get(&vid));
+
+    let Some(rec) = seated_rec else {
+        watch.last_vehicle_id = None;
+        watch.last_lrf_m = None;
+        watch.last_reload_progress = 1.0;
+        watch.traverse_envelope = 0.0;
+        watch.traverse_active = false;
+        if let Ok(mut inner) = audio_res.0.lock()
+            && let Some(mut loops) = inner.local_loops.take()
+        {
+            for h in [
+                loops.engine_idle.as_mut(),
+                loops.engine_high.as_mut(),
+                loops.tracks_roll.as_mut(),
+                loops.turret_traverse.as_mut(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                h.stop(Tween::default());
+            }
+            metrics.active_loops = 0;
+        }
+        return;
+    };
+
+    // Seed baseline on first frame in a vehicle so boarding never fires spurious LRF/reload audio.
+    if watch.last_vehicle_id != Some(rec.vehicle_id) {
+        watch.last_vehicle_id = Some(rec.vehicle_id);
+        watch.last_lrf_m = rec.lrf_distance_m;
+        watch.last_reload_progress = rec.reload_progress;
+        watch.traverse_envelope = 0.0;
+        watch.traverse_active = false;
+    } else {
+        // One-shot LRF ping & reload completion lock sounds.
+        if let Some(lrf) = rec.lrf_distance_m
+            && watch
+                .last_lrf_m
+                .is_none_or(|prev| (prev - lrf).abs() > 0.05)
+        {
+            watch.last_lrf_m = Some(lrf);
             requests.write(PlaySoundRequest {
-                relative_path: "abrams/cannon_120mm_ext.ogg".to_owned(),
+                relative_path: "abrams/lrf_ping.ogg".to_owned(),
             });
+        }
+        if watch.last_reload_progress < 0.95 && rec.reload_progress >= 0.95 {
+            requests.write(PlaySoundRequest {
+                relative_path: "abrams/reload_lock.ogg".to_owned(),
+            });
+        }
+        watch.last_reload_progress = rec.reload_progress;
+    }
+
+    // Turret traverse hysteresis envelope matching Java `stepTraverseEnvelope`.
+    let ang_v = rec.turret_angular_vel_rad_s;
+    if ang_v >= 0.11 {
+        watch.traverse_active = true;
+    } else if ang_v <= 0.055 {
+        watch.traverse_active = false;
+    }
+    if watch.traverse_active {
+        watch.traverse_envelope = (watch.traverse_envelope + dt * 5.5).min(1.0);
+    } else {
+        watch.traverse_envelope = (watch.traverse_envelope - dt * 2.6).max(0.0);
+    }
+
+    let Ok(mut inner) = audio_res.0.lock() else {
+        return;
+    };
+    if inner.manager.is_none() {
+        return;
+    }
+
+    let spec = catalog.as_deref().and_then(|c| c.get(&rec.spec_id));
+    let engine_kind = spec
+        .map(|s| s.mobility.engine_kind)
+        .unwrap_or(EngineKind::Turbine);
+    let chassis_kind = spec.map(|s| s.chassis_kind).unwrap_or(ChassisKind::Tracked);
+
+    let needs_init = inner
+        .local_loops
+        .as_ref()
+        .is_none_or(|l| l.spec_id != rec.spec_id);
+    if needs_init {
+        if let Some(mut old) = inner.local_loops.take() {
+            for h in [
+                old.engine_idle.as_mut(),
+                old.engine_high.as_mut(),
+                old.tracks_roll.as_mut(),
+                old.turret_traverse.as_mut(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                h.stop(Tween::default());
+            }
+        }
+        let (idle_p, high_p) = match engine_kind {
+            EngineKind::Turbine => ("abrams/turbine_idle.ogg", "abrams/turbine_high.ogg"),
+            EngineKind::Diesel => ("diesel/diesel_idle.ogg", "diesel/diesel_high.ogg"),
+        };
+        let roll_p = match chassis_kind {
+            ChassisKind::Tracked => "abrams/tracks_roll.ogg",
+            ChassisKind::Wheeled => "wheeled/tires_roll.ogg",
+        };
+        let handles = VehicleLoopHandles {
+            spec_id: rec.spec_id.clone(),
+            engine_idle: spawn_loop_handle(&mut inner, idle_p, &mut metrics),
+            engine_high: spawn_loop_handle(&mut inner, high_p, &mut metrics),
+            tracks_roll: spawn_loop_handle(&mut inner, roll_p, &mut metrics),
+            turret_traverse: spawn_loop_handle(
+                &mut inner,
+                "abrams/turret_traverse.ogg",
+                &mut metrics,
+            ),
+        };
+        metrics.active_loops = [
+            handles.engine_idle.is_some(),
+            handles.engine_high.is_some(),
+            handles.tracks_roll.is_some(),
+            handles.turret_traverse.is_some(),
+        ]
+        .into_iter()
+        .filter(|b| *b)
+        .count();
+        inner.local_loops = Some(handles);
+    }
+
+    if let Some(loops) = inner.local_loops.as_mut() {
+        let rpm_norm = ((rec.engine_rpm - 750.0) / 2250.0).clamp(0.0, 1.0);
+        let interior = 0.55_f32;
+        let idle_vol = 0.85 * (1.0 - 0.72 * rpm_norm) * interior;
+        let idle_pitch = 0.88 + 0.34 * rpm_norm;
+        let high_vol = 0.95 * (0.55 * rpm_norm * rpm_norm + 0.45 * rpm_norm) * interior;
+        let high_pitch = 0.78 + 0.56 * rpm_norm;
+
+        let spd = rec.speed_mps();
+        let slip = rec.left_slip.max(rec.right_slip);
+        let (roll_vol, roll_pitch) = if spd < 0.35 && slip < 0.12 {
+            (0.0, 0.78)
+        } else {
+            let t = (spd / 14.0).max(slip * 0.85).clamp(0.0, 1.0);
+            ((0.18 + 0.78 * t) * interior, 0.78 + 0.52 * t)
+        };
+
+        let trav_norm = ((ang_v - 0.055) / 0.72).clamp(0.0, 1.0);
+        let trav_vol = watch.traverse_envelope * trav_norm.powf(0.76) * 0.42;
+        let trav_pitch = if watch.traverse_active {
+            0.86 + 0.22 * trav_norm
+        } else {
+            0.72
+        };
+
+        if let Some(h) = loops.engine_idle.as_mut() {
+            h.set_volume(Decibels(linear_gain_to_db(idle_vol)), Tween::default());
+            h.set_playback_rate(safe_playback_rate(idle_pitch), Tween::default());
+        }
+        if let Some(h) = loops.engine_high.as_mut() {
+            h.set_volume(Decibels(linear_gain_to_db(high_vol)), Tween::default());
+            h.set_playback_rate(safe_playback_rate(high_pitch), Tween::default());
+        }
+        if let Some(h) = loops.tracks_roll.as_mut() {
+            h.set_volume(Decibels(linear_gain_to_db(roll_vol)), Tween::default());
+            h.set_playback_rate(safe_playback_rate(roll_pitch), Tween::default());
+        }
+        if let Some(h) = loops.turret_traverse.as_mut() {
+            h.set_volume(Decibels(linear_gain_to_db(trav_vol)), Tween::default());
+            h.set_playback_rate(safe_playback_rate(trav_pitch), Tween::default());
         }
     }
 }
@@ -94,24 +427,7 @@ fn drain_sound_requests(
         return;
     };
     for req in requests.read() {
-        let path = resolve_sound_path(&audio.sounds_root, &req.relative_path);
-        let clip = if let Some(cached) = audio.cache.get(&req.relative_path) {
-            Some(cached.clone())
-        } else {
-            match StaticSoundData::from_file(&path) {
-                Ok(data) => {
-                    audio.cache.insert(req.relative_path.clone(), data.clone());
-                    metrics.cached_clips = audio.cache.len();
-                    Some(data)
-                }
-                Err(err) => {
-                    metrics.last_error = Some(format!("{}: {err}", path.display()));
-                    tracing::warn!(path = %path.display(), %err, "failed to load ogg clip");
-                    None
-                }
-            }
-        };
-
+        let clip = load_or_cache_clip(&mut audio, &req.relative_path, &mut metrics);
         if let Some(clip) = clip {
             if let Some(mgr) = audio.manager.as_mut() {
                 if let Err(err) = mgr.play(clip) {
@@ -153,5 +469,13 @@ mod tests {
             .join("cannon_120mm_ext.ogg");
         let clip = StaticSoundData::from_file(&path).expect("decode cannon_120mm_ext.ogg");
         assert!(clip.duration().as_secs_f64() > 0.1);
+    }
+
+    #[test]
+    fn linear_gain_to_db_clamps_safely() {
+        assert_eq!(linear_gain_to_db(0.0), -60.0);
+        assert_eq!(linear_gain_to_db(f32::NAN), -60.0);
+        assert!(linear_gain_to_db(1.0).abs() < 0.01);
+        assert!(linear_gain_to_db(0.5) < -5.5 && linear_gain_to_db(0.5) > -6.5);
     }
 }
