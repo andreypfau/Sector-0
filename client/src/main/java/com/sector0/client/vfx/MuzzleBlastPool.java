@@ -1258,6 +1258,7 @@ public final class MuzzleBlastPool {
 			}
 			case 2 -> { // Wood
 				spawnMaterialDust(p[0], p[1], p[2], n[0], n[1], n[2], 0x9E7A54, 0xB69672, 0.15f, 0.48f, 0.55f, 3);
+				spawnRisingImpactDustWisp(p[0], p[1], p[2], n[0], n[1], n[2], 0xA88862, 0xC4B094, 0.14f, 0.52f, 0.34f, 2);
 				spawnMaterialChips(p[0], p[1], p[2], n[0], n[1], n[2], floorY, 0x8F683E, 6, 0.05f);
 				if (solidEntrySurface) {
 					addBulletHoleDecal(p[0], p[1], p[2], n[0], n[1], n[2], 2);
@@ -1266,6 +1267,9 @@ public final class MuzzleBlastPool {
 			case 3, 7 -> { // Dirt / Sand / Water
 				int rgb = mat == 7 ? 0xB8D8EE : 0x7A6244;
 				spawnMaterialDust(p[0], p[1], p[2], n[0], n[1], n[2], rgb, 0x9C886C, 0.18f, 0.65f, 0.65f, 4);
+				if (mat == 3) {
+					spawnRisingImpactDustWisp(p[0], p[1], p[2], n[0], n[1], n[2], 0x8A7456, 0xB4A286, 0.18f, 0.68f, 0.40f, 3);
+				}
 				spawnMaterialChips(p[0], p[1], p[2], n[0], n[1], n[2], floorY, mat == 7 ? 0xCBE6F8 : 0x5A452C, 5, 0.055f);
 				if (mat == 3 && solidEntrySurface) {
 					addBulletHoleDecal(p[0], p[1], p[2], n[0], n[1], n[2], 3);
@@ -1275,6 +1279,11 @@ public final class MuzzleBlastPool {
 				int dustRgb = mat == 4 ? 0xB46B54 : 0x969A9E;
 				int chipRgb = mat == 4 ? 0x96523E : 0x787C82;
 				spawnMaterialDust(p[0], p[1], p[2], n[0], n[1], n[2], dustRgb, 0xB2B6BA, 0.16f, 0.62f, 0.65f, 4);
+				spawnRisingImpactDustWisp(
+					p[0], p[1], p[2], n[0], n[1], n[2],
+					mat == 4 ? 0xC2826C : 0xA6AAAE, 0xC6C8CC,
+					0.16f, 0.66f, 0.38f, 3
+				);
 				spawnMaterialChips(p[0], p[1], p[2], n[0], n[1], n[2], floorY, chipRgb, 6, 0.048f);
 				if (solidEntrySurface) {
 					addBulletHoleDecal(p[0], p[1], p[2], n[0], n[1], n[2], 5);
@@ -1282,6 +1291,7 @@ public final class MuzzleBlastPool {
 			}
 			case 6 -> { // MetalArmor
 				spawnSmallArmsSparkFan(p[0], p[1], p[2], n[0], n[1], n[2], 12, 7.5f);
+				spawnRisingImpactDustWisp(p[0], p[1], p[2], n[0], n[1], n[2], 0x9A9EA4, 0xBEC2C8, 0.11f, 0.42f, 0.28f, 2);
 				if (solidEntrySurface) {
 					addBulletHoleDecal(p[0], p[1], p[2], n[0], n[1], n[2], 6);
 				}
@@ -1450,6 +1460,35 @@ public final class MuzzleBlastPool {
 				alpha, false, false,
 				SpriteKind.SMOKE,
 				0.55f + nextUnitFloat() * 0.35f
+			);
+		}
+	}
+
+	/**
+	 * Spawns subtle, buoyant surface-tinted dust wisps that gently rise and linger after a bullet/shell hit.
+	 */
+	private void spawnRisingImpactDustWisp(
+		double x, double y, double z,
+		float nx, float ny, float nz,
+		int startRgb, int endRgb,
+		float startR, float endR, float alpha, int count
+	) {
+		for (int i = 0; i < count; i++) {
+			float kick = 0.25f + nextUnitFloat() * 0.45f;
+			spawnBillboard(
+				x + nx * 0.06 + (nextUnitFloat() - 0.5f) * 0.08,
+				y + ny * 0.06 + 0.04 + nextUnitFloat() * 0.06,
+				z + nz * 0.06 + (nextUnitFloat() - 0.5f) * 0.08,
+				nx * kick + (nextUnitFloat() - 0.5f) * 0.36f,
+				Math.max(0.0f, ny * kick) + 0.48f + nextUnitFloat() * 0.48f,
+				nz * kick + (nextUnitFloat() - 0.5f) * 0.36f,
+				1.35f, 0.34f + nextUnitFloat() * 0.14f,
+				startR, endR + nextUnitFloat() * 0.16f,
+				(nextUnitFloat() - 0.5f) * 1.2f,
+				startRgb, endRgb,
+				alpha, false, false,
+				SpriteKind.SMOKE,
+				1.25f + nextUnitFloat() * 0.85f
 			);
 		}
 	}

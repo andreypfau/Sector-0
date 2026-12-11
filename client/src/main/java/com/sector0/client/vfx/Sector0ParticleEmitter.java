@@ -2002,161 +2002,168 @@ public final class Sector0ParticleEmitter {
 		if (terrainBlast) {
 			float effTnt = tnt > 0.0f ? tnt : 3.4f;
 			float s = computeBlastVisualScale(effTnt);
+			boolean heavyRocketBlast = caliber >= 100.0f || effTnt >= 5.0f;
+			float rocketBoost = heavyRocketBlast ? 1.28f : 1.0f;
 
-			// Phase 0 (0..140 ms): Blinding flash + dynamic BlastFlash light + Wilson condensation SHOCK_DOME.
-			float flashRange = Math.clamp(38.0f + 22.0f * s, 28.0f, 95.0f);
-			float flashPeak = Math.clamp(2.2f + 1.4f * s, 2.0f, 5.5f);
-			float flashLife = Math.clamp(0.18f + 0.06f * s, 0.18f, 0.30f);
+			// Phase 0 (0..160 ms): Blinding flash + dynamic BlastFlash light + Wilson condensation SHOCK_DOME.
+			float flashRange = Math.clamp((38.0f + 24.0f * s) * rocketBoost, 28.0f, 118.0f);
+			float flashPeak = Math.clamp((2.2f + 1.5f * s) * rocketBoost, 2.0f, 6.5f);
+			float flashLife = Math.clamp((0.18f + 0.06f * s) * (heavyRocketBlast ? 1.20f : 1.0f), 0.18f, 0.36f);
 			pool.spawnBlastFlash(pos[0], pos[1] + 0.65 * s, pos[2], flashRange, flashPeak, flashLife);
 
-			int flashCount = s >= 1.15f ? 2 : 1;
+			int flashCount = heavyRocketBlast ? 3 : (s >= 1.15f ? 2 : 1);
 			for (int i = 0; i < flashCount; i++) {
 				pool.spawnBillboard(
-					pos[0] + (nextUnit(rng) - 0.5f) * 0.25 * s,
-					pos[1] + 0.30 + i * 0.35 * s,
-					pos[2] + (nextUnit(rng) - 0.5f) * 0.25 * s,
-					(nextUnit(rng) - 0.5f) * 1.2f, 1.4f + i * 1.2f, (nextUnit(rng) - 0.5f) * 1.2f,
-					3.5f, 0.2f,
-					0.65f * s, (1.45f + 0.95f * nextUnit(rng)) * s,
+					pos[0] + (nextUnit(rng) - 0.5f) * 0.30 * s,
+					pos[1] + 0.30 + i * 0.40 * s,
+					pos[2] + (nextUnit(rng) - 0.5f) * 0.30 * s,
+					(nextUnit(rng) - 0.5f) * 1.4f, 1.5f + i * 1.4f, (nextUnit(rng) - 0.5f) * 1.4f,
+					3.4f, 0.25f,
+					0.68f * s * rocketBoost, (1.55f + 1.05f * nextUnit(rng)) * s * rocketBoost,
 					(nextUnit(rng) - 0.5f) * 2.5f,
-					0xFFFCE0, 0xFF9830,
-					0.96f, true, true,
+					0xFFFEE8, 0xFF8C24,
+					0.98f, true, true,
 					SpriteKind.FLASH,
-					0.09f + nextUnit(rng) * 0.06f
+					(0.10f + nextUnit(rng) * 0.07f) * (heavyRocketBlast ? 1.22f : 1.0f)
 				);
 			}
-			if (s >= 0.90f) {
+			if (s >= 0.85f || heavyRocketBlast) {
 				pool.spawnBillboard(
-					pos[0], pos[1] + 0.45 * s, pos[2],
-					0.0f, 0.25f, 0.0f,
+					pos[0], pos[1] + 0.50 * s, pos[2],
+					0.0f, 0.35f, 0.0f,
 					1.0f, 0.0f,
-					0.75f * s, 4.2f * s,
+					0.80f * s, 4.8f * s * rocketBoost,
 					0.0f,
-					0xD8E2EC, 0x9AA8B6,
-					0.48f, false, false,
+					0xDDE6F0, 0x9AA8B6,
+					heavyRocketBlast ? 0.56f : 0.48f, false, false,
 					SpriteKind.SHOCK_DOME,
-					Math.clamp(0.18f + 0.04f * s, 0.18f, 0.28f)
+					Math.clamp(0.20f + 0.05f * s, 0.20f, 0.34f)
 				);
 			}
 
-			// Phase 1 (30..650 ms): Fireball impulse + tall dark ejecta column + ground dust skirt + clods.
-			int fireCount = Math.max(2, Math.round((4.0f + 3.2f * s) * budgetScale));
+			// Phase 1 (30..850 ms): Multi-stage fireball core + tall dark ejecta column + ground shock-dust skirt + clods.
+			int fireCount = Math.max(2, Math.round((4.5f + (heavyRocketBlast ? 5.2f : 3.2f) * s) * budgetScale));
 			for (int i = 0; i < fireCount; i++) {
+				boolean coreFire = heavyRocketBlast && (i % 3 == 0);
 				pool.spawnBillboard(
-					pos[0] + (nextUnit(rng) - 0.5f) * 0.55 * s,
-					pos[1] + 0.25 + nextUnit(rng) * 0.45 * s,
-					pos[2] + (nextUnit(rng) - 0.5f) * 0.55 * s,
-					(nextUnit(rng) - 0.5f) * 3.4f * s,
-					(2.4f + nextUnit(rng) * 3.2f) * s,
-					(nextUnit(rng) - 0.5f) * 3.4f * s,
-					2.6f, 1.1f,
-					0.48f * s, (1.55f + nextUnit(rng) * 0.55f) * s,
-					(nextUnit(rng) - 0.5f) * 2.6f,
-					0xFFF4B4, 0xE63C0A,
-					0.90f, true, true,
+					pos[0] + (nextUnit(rng) - 0.5f) * (coreFire ? 0.45 : 0.72) * s * rocketBoost,
+					pos[1] + 0.28 + nextUnit(rng) * (coreFire ? 0.85 : 0.50) * s,
+					pos[2] + (nextUnit(rng) - 0.5f) * (coreFire ? 0.45 : 0.72) * s * rocketBoost,
+					(nextUnit(rng) - 0.5f) * (coreFire ? 2.2f : 4.0f) * s,
+					(coreFire ? (4.8f + nextUnit(rng) * 4.4f) : (2.6f + nextUnit(rng) * 3.4f)) * s,
+					(nextUnit(rng) - 0.5f) * (coreFire ? 2.2f : 4.0f) * s,
+					coreFire ? 2.1f : 2.6f, coreFire ? 1.65f : 1.15f,
+					(coreFire ? 0.62f : 0.48f) * s * rocketBoost,
+					((coreFire ? 2.05f : 1.60f) + nextUnit(rng) * 0.65f) * s * rocketBoost,
+					(nextUnit(rng) - 0.5f) * 2.8f,
+					coreFire ? 0xFFFAD0 : 0xFFF4B4,
+					coreFire ? 0xF05614 : 0xD83208,
+					0.92f, true, true,
 					SpriteKind.FIRE,
-					0.26f + nextUnit(rng) * 0.26f
+					(coreFire ? 0.42f : 0.28f) + nextUnit(rng) * (heavyRocketBlast ? 0.36f : 0.26f)
 				);
 			}
 
 			// Tall dark earth/soot ejecta spire (negative buoyancy collapses beneath rising buoyant smoke cap).
 			float tiltX = normal.x * 0.85f + inDir.x * 0.15f;
 			float tiltZ = normal.z * 0.85f + inDir.z * 0.15f;
-			int plumeCount = Math.max(3, Math.round((6.0f + 4.0f * s) * budgetScale));
+			int plumeCount = Math.max(3, Math.round(((heavyRocketBlast ? 9.0f : 6.0f) + 4.5f * s) * budgetScale));
 			for (int i = 0; i < plumeCount; i++) {
 				double theta = (2.0 * Math.PI * i) / plumeCount + nextUnit(rng) * 0.35;
-				float spread = (0.7f + nextUnit(rng) * 1.7f) * s;
+				float spread = (0.8f + nextUnit(rng) * 1.9f) * s * rocketBoost;
 				boolean spire = (i % 10) < 7;
-				int startCol = (i % 3 == 0) ? 0x221F1D : blendRgb(0x26221F, prof.dustRgb(), 0.55f);
+				int startCol = (i % 3 == 0) ? 0x201D1B : blendRgb(0x28231F, prof.dustRgb(), 0.58f);
 				pool.spawnBillboard(
-					pos[0] + Math.cos(theta) * 0.28 * s,
-					pos[1] + 0.35 + (i % 3) * 0.25 * s,
-					pos[2] + Math.sin(theta) * 0.28 * s,
-					(float) Math.cos(theta) * spread + tiltX * 2.2f,
-					(6.2f + nextUnit(rng) * 5.8f) * s,
-					(float) Math.sin(theta) * spread + tiltZ * 2.2f,
-					1.35f, -1.45f,
-					(spire ? 0.55f : 0.44f) * s,
-					(spire ? (2.35f + nextUnit(rng) * 0.95f) : (1.75f + nextUnit(rng) * 0.65f)) * s,
+					pos[0] + Math.cos(theta) * 0.30 * s,
+					pos[1] + 0.35 + (i % 3) * 0.28 * s,
+					pos[2] + Math.sin(theta) * 0.30 * s,
+					(float) Math.cos(theta) * spread + tiltX * 2.4f,
+					((heavyRocketBlast ? 8.2f : 6.2f) + nextUnit(rng) * 6.4f) * s,
+					(float) Math.sin(theta) * spread + tiltZ * 2.4f,
+					1.30f, -1.40f,
+					(spire ? 0.58f : 0.46f) * s * rocketBoost,
+					(spire ? (2.55f + nextUnit(rng) * 1.05f) : (1.85f + nextUnit(rng) * 0.70f)) * s * rocketBoost,
 					spire ? 0.0f : (nextUnit(rng) - 0.5f) * 1.4f,
-					startCol, 0x5C5752,
-					0.84f, false, false,
+					startCol, 0x5E5954,
+					0.86f, false, false,
 					spire ? SpriteKind.EJECTA_PLUME : SpriteKind.EJECTA_CLUMP,
-					1.65f + nextUnit(rng) * 1.15f
+					(heavyRocketBlast ? 2.15f : 1.65f) + nextUnit(rng) * 1.25f
 				);
 			}
 
-			// Ground-hugging radial dust skirt.
-			int skirtCount = Math.max(2, Math.round((6.0f + 3.0f * s) * budgetScale));
+			// Ground-hugging radial shock-dust skirt + curling rising dust ring.
+			int skirtCount = Math.max(3, Math.round(((heavyRocketBlast ? 10.0f : 6.0f) + 3.5f * s) * budgetScale));
 			for (int i = 0; i < skirtCount; i++) {
 				double theta = (2.0 * Math.PI * i) / skirtCount + nextUnit(rng) * 0.25;
-				float rSpd = (3.4f + nextUnit(rng) * 3.2f) * s;
+				boolean outerCurl = heavyRocketBlast && (i & 1) == 1;
+				float rSpd = ((outerCurl ? 5.2f : 3.4f) + nextUnit(rng) * 3.6f) * s * rocketBoost;
 				pool.spawnBillboard(
-					pos[0] + Math.cos(theta) * 0.45 * s,
-					pos[1] + 0.25 + nextUnit(rng) * 0.55,
-					pos[2] + Math.sin(theta) * 0.45 * s,
+					pos[0] + Math.cos(theta) * (outerCurl ? 0.85 : 0.45) * s,
+					pos[1] + 0.22 + nextUnit(rng) * 0.55,
+					pos[2] + Math.sin(theta) * (outerCurl ? 0.85 : 0.45) * s,
 					(float) Math.cos(theta) * rSpd,
-					0.55f + nextUnit(rng) * 0.65f,
+					(outerCurl ? 1.15f : 0.65f) + nextUnit(rng) * 0.80f,
 					(float) Math.sin(theta) * rSpd,
-					2.35f, 0.08f,
-					0.55f * s, (2.25f + nextUnit(rng) * 0.90f) * s,
-					(nextUnit(rng) - 0.5f) * 1.2f,
-					prof.dustRgb(), 0x7A7670,
-					0.70f, false, false,
+					outerCurl ? 1.90f : 2.35f, outerCurl ? 0.24f : 0.12f,
+					0.58f * s * rocketBoost, (2.45f + nextUnit(rng) * 1.10f) * s * rocketBoost,
+					(nextUnit(rng) - 0.5f) * 1.3f,
+					prof.dustRgb(), 0x847E76,
+					outerCurl ? 0.62f : 0.72f, false, false,
 					SpriteKind.SMOKE,
-					2.8f + nextUnit(rng) * 2.6f
+					(outerCurl ? 4.2f : 2.9f) + nextUnit(rng) * 2.8f
 				);
 			}
 
-			if (camDistM <= 140.0) {
-				int clodCount = Math.max(4, Math.round((14.0f + 9.0f * s) * budgetScale));
+			if (camDistM <= 145.0) {
+				int clodCount = Math.max(4, Math.round(((heavyRocketBlast ? 20.0f : 14.0f) + 9.0f * s) * budgetScale));
 				for (int i = 0; i < clodCount; i++) {
 					double theta = (2.0 * Math.PI * i) / clodCount + nextUnit(rng) * 0.25;
-					float spd = (4.2f + nextUnit(rng) * 7.8f) * Math.min(s, 1.6f);
+					float spd = (4.5f + nextUnit(rng) * (heavyRocketBlast ? 9.5f : 7.8f)) * Math.min(s, 1.65f);
 					int clodCol = (i & 1) == 0 ? prof.clodRgb() : prof.clodAltRgb();
 					pool.spawnDirtClod(
 						pos[0], pos[1] + 0.18, pos[2],
 						(float) (normal.x * 2.2 + Math.cos(theta) * spd),
-						(4.5f + nextUnit(rng) * 7.5f) * Math.min(s, 1.55f),
+						(5.0f + nextUnit(rng) * (heavyRocketBlast ? 9.2f : 7.5f)) * Math.min(s, 1.60f),
 						(float) (normal.z * 2.2 + Math.sin(theta) * spd),
 						floorY,
-						0.05f + nextUnit(rng) * 0.11f,
+						0.05f + nextUnit(rng) * 0.12f,
 						clodCol,
-						1.05f + nextUnit(rng) * 0.85f
+						1.15f + nextUnit(rng) * 0.90f
 					);
 				}
 			}
 
-			// Phase 2 (0.8..15.5 s): Anchored low-stem + rising battlefield smoke cap + smoldering crater wisps.
-			int smokeCount = Math.max(4, Math.round((10.0f + 5.5f * s) * budgetScale));
+			// Phase 2 (0.8..18.5 s): Anchored low-stem + tall billowing rocket smoke mushroom cap + smoldering crater wisps.
+			int smokeCount = Math.max(4, Math.round(((heavyRocketBlast ? 14.0f : 10.0f) + 6.0f * s) * budgetScale));
 			for (int i = 0; i < smokeCount; i++) {
 				double theta = (2.0 * Math.PI * i) / smokeCount + nextUnit(rng) * 0.30;
-				boolean lowerEmber = i < 3;
+				boolean lowerEmber = i < (heavyRocketBlast ? 4 : 3);
 				boolean lowStem = !lowerEmber && (i % 3 == 1);
-				float rSpd = (lowStem ? (0.65f + nextUnit(rng) * 1.15f) : (1.1f + nextUnit(rng) * 2.1f)) * s;
-				float upSpd = (lowStem ? (0.75f + nextUnit(rng) * 1.15f) : (2.2f + nextUnit(rng) * 2.8f)) * s;
-				float buoyancy = lowStem ? (0.14f + nextUnit(rng) * 0.08f) : (0.38f + nextUnit(rng) * 0.18f);
-				int startCol = lowerEmber ? 0x5A3624 : ((i % 3 == 0) ? 0x24211F : prof.dustRgb());
-				int endCol = (i % 3 == 0) ? 0x66625E : 0x7A7670;
-				float lifeS = Math.clamp(7.5f + 3.2f * s + nextUnit(rng) * 2.4f, 7.5f, 15.5f);
+				float rSpd = (lowStem ? (0.70f + nextUnit(rng) * 1.25f) : (1.25f + nextUnit(rng) * 2.35f)) * s * rocketBoost;
+				float upSpd = (lowStem ? (0.95f + nextUnit(rng) * 1.35f) : ((heavyRocketBlast ? 3.2f : 2.2f) + nextUnit(rng) * 3.1f)) * s;
+				float buoyancy = lowStem ? (0.18f + nextUnit(rng) * 0.10f) : (0.44f + nextUnit(rng) * 0.22f);
+				int startCol = lowerEmber ? 0x6A3A20 : ((i % 3 == 0) ? 0x221F1D : prof.dustRgb());
+				int endCol = (i % 3 == 0) ? 0x66625E : 0x7E7972;
+				float lifeS = Math.clamp((heavyRocketBlast ? 9.5f : 7.5f) + 3.6f * s + nextUnit(rng) * 2.8f, 7.5f, 18.5f);
 				pool.spawnBillboard(
-					pos[0] + Math.cos(theta) * (lowStem ? 0.30 : 0.42) * s,
-					pos[1] + (lowerEmber || lowStem ? 0.35 : (0.65 + nextUnit(rng) * 0.85 * s)),
-					pos[2] + Math.sin(theta) * (lowStem ? 0.30 : 0.42) * s,
+					pos[0] + Math.cos(theta) * (lowStem ? 0.34 : 0.48) * s,
+					pos[1] + (lowerEmber || lowStem ? 0.35 : (0.75 + nextUnit(rng) * 1.05 * s)),
+					pos[2] + Math.sin(theta) * (lowStem ? 0.34 : 0.48) * s,
 					(float) Math.cos(theta) * rSpd,
 					upSpd,
 					(float) Math.sin(theta) * rSpd,
-					0.88f, buoyancy,
-					(lowStem ? 0.72f : 0.65f) * s, (lowStem ? (2.35f + nextUnit(rng) * 0.95f) : (2.8f + nextUnit(rng) * 1.6f)) * s,
+					0.84f, buoyancy,
+					(lowStem ? 0.78f : 0.72f) * s * rocketBoost,
+					(lowStem ? (2.55f + nextUnit(rng) * 1.05f) : (3.15f + nextUnit(rng) * 1.85f)) * s * rocketBoost,
 					(nextUnit(rng) - 0.5f) * 1.0f,
 					startCol, endCol,
-					0.78f, false, true,
+					0.80f, false, true,
 					SpriteKind.SMOKE,
 					lifeS
 				);
 			}
-			if (camDistM <= 160.0) {
-				pool.spawnCraterSmolder(pos[0], floorY + 0.05, pos[2], 1.15f * s, Math.clamp(4.5f + 1.4f * s, 4.5f, 7.5f));
+			if (camDistM <= 170.0) {
+				pool.spawnCraterSmolder(pos[0], floorY + 0.05, pos[2], 1.25f * s * rocketBoost, Math.clamp(5.0f + 1.6f * s, 5.0f, 8.5f));
 			}
 			return;
 		}

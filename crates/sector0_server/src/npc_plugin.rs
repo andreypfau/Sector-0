@@ -36,7 +36,9 @@ use sector0_protocol::messages::{
     RagdollNpcBatchMsg, RagdollNpcEntry, ServerMessage, WeaponShotBroadcastMsg,
 };
 use sector0_vehicle_physics::VoxelSolidQuery;
-use sector0_weapons::{BulletFlightState, PlayerStaminaState, PlayerStance, StaminaStepInput};
+use sector0_weapons::{
+    BulletFlightState, PlayerStaminaState, PlayerStance, StaminaStepInput, TacticalMode,
+};
 
 use crate::add_dimension_scoped_plugin;
 use crate::destruct_plugin::{TickBrokenBlocks, is_block_solid, is_pos_chunk_loaded};
@@ -49,8 +51,8 @@ use crate::vehicle_plugin::{
     vehicle_hull_half_extents_m,
 };
 use crate::weapon_plugin::{
-    ActiveSmallArmsBullet, BULLET_MAX_AGE_S, NpcBulletSource, SHOT_BROADCAST_RANGE_M,
-    WeaponServerRegistry, broadcast_within_range, weapon_kind_wire,
+    ActiveSmallArmsBullet, BULLET_MAX_AGE_S, NpcBulletSource, PlayerWeaponRuntime,
+    SHOT_BROADCAST_RANGE_M, WeaponServerRegistry, broadcast_within_range, weapon_kind_wire,
 };
 
 const FIXED_TICK_DT_S: f32 = 0.05;
@@ -395,6 +397,7 @@ pub struct NpcAiState {
     pub strafe_sign: f32,
     pub repath_timer_s: f32,
     pub hurt_recently_s: f32,
+    pub blinded_s: f32,
     pub firing_flash_s: f32,
     pub actively_steering: bool,
     pub stuck_timer_s: f32,
@@ -438,6 +441,7 @@ impl NpcAiState {
             strafe_sign: if npc_id.is_multiple_of(2) { 1.0 } else { -1.0 },
             repath_timer_s: 0.0,
             hurt_recently_s: 0.0,
+            blinded_s: 0.0,
             firing_flash_s: 0.0,
             actively_steering: false,
             stuck_timer_s: 0.0,
@@ -2403,9 +2407,10 @@ fn fire_npc_bullet(
     } else {
         1.0
     };
-    // Broken/blacked arms, pain & head/thorax trauma widen NPC dispersion just like players.
+    // Broken/blacked arms, pain, head/thorax trauma & dark-room flashlight blinding widen dispersion.
     let med_sway_mult = (1.0 + (npc.medical.weapon_mods.aim_sway_mult - 1.0) * 0.65).clamp(1.0, 3.2);
     let med_recoil_mult = npc.medical.weapon_mods.recoil_mult.clamp(1.0, 2.2);
+    let blind_mult = if npc.ai.blinded_s > 0.0 { 3.6 } else { 1.0 };
     let spread = f64::from(
         npc.weapon_preset.base_spread_rad()
             * role_spread_mult
@@ -2413,6 +2418,7 @@ fn fire_npc_bullet(
             * fatigue_mult
             * move_mult
             * hurt_mult
+            * blind_mult
             * med_sway_mult
             * (0.75 + 0.25 * med_recoil_mult),
     );
@@ -2473,6 +2479,7 @@ type NpcAiPlayerQuery<'w, 's> = Query<
         Option<&'static PlayerGameMode>,
         Option<&'static PlayerMedical>,
         Option<&'static mcrs_minecraft_pose::Pose>,
+        Option<&'static PlayerWeaponRuntime>,
     ),
     With<Player>,
 >;
@@ -2482,6 +2489,116 @@ struct SurvivalTargetInfo {
     pos: glam::DVec3,
     crouching: bool,
     horiz_speed_mps: f32,
+}
+
+#[derive(Clone, Copy)]
+struct FlashlightBeamInfo {
+    eye_pos: glam::DVec3,
+    mc_yaw_deg: f32,
+    foot_pos: glam::DVec3,
+}
+
+pub(crate) fn is_visible_flashlight_flags(tactical_flags: u8) -> bool {
+    matches!(
+        TacticalMode::from_wire_tag(tactical_flags & 0x07),
+        Some(TacticalMode::Flashlight | TacticalMode::FlashlightLaser)
+    )
+}
+
+fn is_artificial_light_block_name(path: &str) -> bool {
+    path.contains("torch")
+        || path.contains("lantern")
+        || path.contains("glowstone")
+        || path.contains("shroomlight")
+        || path.contains("froglight")
+        || path.contains("campfire")
+        || path.contains("redstone_lamp")
+        || matches!(
+            path,
+            "fire" | "soul_fire" | "lava" | "jack_o_lantern" | "end_rod" | "beacon"
+        )
+}
+
+/// Returns true when the NPC stands inside a dark/unlit indoor room (solid roof overhead and
+/// no artificial light blocks within 3 m) so a tactical flashlight blinds them effectively.
+fn is_npc_in_dark_room(
+    voxel_query: Option<&McrsWorldVoxelQuery<'_>>,
+    npc_pos: glam::DVec3,
+) -> bool {
+    let Some(q) = voxel_query else {
+        return false;
+    };
+    let head_y = npc_pos.y + 1.85;
+    let offsets = [
+        (0.0, 0.0),
+        (1.1, 0.0),
+        (-1.1, 0.0),
+        (0.0, 1.1),
+        (0.0, -1.1),
+    ];
+    let mut roof_hits = 0u8;
+    for (ox, oz) in offsets {
+        let start = glam::DVec3::new(npc_pos.x + ox, head_y, npc_pos.z + oz);
+        let sky = glam::DVec3::new(npc_pos.x + ox, head_y + 14.0, npc_pos.z + oz);
+        if !has_voxel_los(Some(q), start, sky) {
+            roof_hits += 1;
+        }
+    }
+    if roof_hits < 3 {
+        return false;
+    }
+    let cx = npc_pos.x.floor() as i32;
+    let cy = npc_pos.y.floor() as i32;
+    let cz = npc_pos.z.floor() as i32;
+    for dy in 0..=3 {
+        for dz in -3..=3 {
+            for dx in -3..=3 {
+                if let Ok(state) = q.view.block(BlockPos::new(cx + dx, cy + dy, cz + dz))
+                    && let Some(owner) = q.blocks.0.owner(state)
+                    && is_artificial_light_block_name(owner.identifier.path())
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Pure geometric evaluator for whether a player's visible weapon flashlight blinds an NPC
+/// in a dark room (requires LOS, <= 22 m, inside +-26 deg beam cone, NPC roughly facing the light).
+pub(crate) fn evaluate_flashlight_blind_on_npc(
+    beam_eye_pos: glam::DVec3,
+    player_mc_yaw_deg: f32,
+    flashlight_active: bool,
+    npc_pos: glam::DVec3,
+    npc_yaw_rad: f32,
+    npc_in_dark_room: bool,
+    has_los: bool,
+) -> bool {
+    if !flashlight_active || !npc_in_dark_room || !has_los {
+        return false;
+    }
+    let npc_eye = npc_pos + glam::DVec3::new(0.0, 1.55, 0.0);
+    let delta = npc_eye - beam_eye_pos;
+    let dist = delta.length();
+    if !dist.is_finite() || !(0.4..=22.0).contains(&dist) {
+        return false;
+    }
+    if (delta.y.abs() / dist) > 0.55 {
+        return false;
+    }
+    let horiz = glam::Vec3::new(delta.x as f32, 0.0, delta.z as f32).normalize_or_zero();
+    if horiz.length_squared() < 1e-4 {
+        return false;
+    }
+    let mc_yaw = player_mc_yaw_deg.to_radians();
+    let player_fwd = glam::Vec3::new(-mc_yaw.sin(), 0.0, mc_yaw.cos());
+    if horiz.dot(player_fwd) < 0.895 {
+        return false;
+    }
+    let npc_fwd = glam::Vec3::new(npc_yaw_rad.sin(), 0.0, npc_yaw_rad.cos());
+    (-horiz).dot(npc_fwd) >= 0.25
 }
 
 /// Evaluates whether an NPC visually sees OR hears a target without omni-directional wallhack or
@@ -2571,9 +2688,10 @@ pub fn step_npc_tactical_ai(
 
     let mut peer_positions: Vec<(PlayerSession, glam::DVec3)> = Vec::new();
     let mut survival_targets: Vec<SurvivalTargetInfo> = Vec::new();
+    let mut active_flashlights: Vec<FlashlightBeamInfo> = Vec::new();
     let mut active_sessions: std::collections::HashSet<PlayerSession> =
         std::collections::HashSet::new();
-    for (owner, tf, gm, med, pose) in &players {
+    for (owner, tf, gm, med, pose, weapon_rt) in &players {
         let p = glam::DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z);
         peer_positions.push((owner.0, p));
         active_sessions.insert(owner.0);
@@ -2587,12 +2705,25 @@ pub fn step_npc_tactical_ai(
             pose,
             Some(mcrs_minecraft_pose::Pose::Crouching | mcrs_minecraft_pose::Pose::Swimming)
         );
-        if is_survival && is_alive && p.is_finite() {
-            survival_targets.push(SurvivalTargetInfo {
-                pos: p,
-                crouching,
-                horiz_speed_mps: speed_mps,
-            });
+        if is_alive && p.is_finite() {
+            if is_survival {
+                survival_targets.push(SurvivalTargetInfo {
+                    pos: p,
+                    crouching,
+                    horiz_speed_mps: speed_mps,
+                });
+            }
+            if let Some(rt) = weapon_rt
+                && !rt.last_held_weapon_id.is_empty()
+                && is_visible_flashlight_flags(rt.last_tactical_flags)
+            {
+                let eye_h = if crouching { 1.15 } else { 1.55 };
+                active_flashlights.push(FlashlightBeamInfo {
+                    eye_pos: p + glam::DVec3::new(0.0, eye_h, 0.0),
+                    mc_yaw_deg: tf.rotation.yaw(),
+                    foot_pos: p,
+                });
+            }
         }
     }
     prev_player_pos.retain(|s, _| active_sessions.contains(s));
@@ -2637,6 +2768,7 @@ pub fn step_npc_tactical_ai(
 
         npc.ai.last_seen_age_s = (npc.ai.last_seen_age_s + dt).min(99.0);
         npc.ai.hurt_recently_s = (npc.ai.hurt_recently_s - dt).max(0.0);
+        npc.ai.blinded_s = (npc.ai.blinded_s - dt).max(0.0);
         npc.ai.hide_timer_s = (npc.ai.hide_timer_s - dt).max(0.0);
         npc.ai.fire_cooldown_s = (npc.ai.fire_cooldown_s - dt).max(0.0);
         npc.ai.burst_pause_s = (npc.ai.burst_pause_s - dt).max(0.0);
@@ -2653,6 +2785,41 @@ pub fn step_npc_tactical_ai(
         // 1) Scan for living Survival-mode players using true vision cone + stealth-respecting hearing.
         let detect_range = npc.ai.role.detect_range_m();
         let eye_pos = npc.pos + glam::DVec3::new(0.0, 1.55, 0.0);
+
+        // 0b) Dark-room tactical flashlight blinding: blinds facing NPCs indoors, stalling aim and widening spread 3.6x.
+        if !active_flashlights.is_empty() {
+            let mut dark_room_checked: Option<bool> = None;
+            for beam in &active_flashlights {
+                if (beam.eye_pos - eye_pos).length_squared() > 22.0 * 22.0 {
+                    continue;
+                }
+                let in_dark = *dark_room_checked
+                    .get_or_insert_with(|| is_npc_in_dark_room(voxel_query.as_ref(), npc.pos));
+                if !in_dark {
+                    break;
+                }
+                let has_beam_los = has_voxel_los(voxel_query.as_ref(), beam.eye_pos, eye_pos);
+                if evaluate_flashlight_blind_on_npc(
+                    beam.eye_pos,
+                    beam.mc_yaw_deg,
+                    true,
+                    npc.pos,
+                    npc.yaw_rad,
+                    in_dark,
+                    has_beam_los,
+                ) {
+                    npc.ai.blinded_s = npc.ai.blinded_s.max(1.50);
+                    npc.ai.aim_settle_s = npc.ai.aim_settle_s.max(0.60);
+                    npc.ai.burst_pause_s = npc.ai.burst_pause_s.max(0.45);
+                    if !npc.ai.alerted {
+                        npc.ai.alerted = true;
+                        npc.ai.last_known_target = Some(beam.foot_pos);
+                        npc.ai.last_seen_age_s = 0.0;
+                    }
+                    break;
+                }
+            }
+        }
         let mut direct_target: Option<(glam::DVec3, f64, bool, bool)> = None;
         for &target in &survival_targets {
             let tpos = target.pos;
@@ -3056,6 +3223,12 @@ pub fn step_npc_tactical_ai(
 
             // Fire real ballistic rounds according to role burst cadence — ONLY with clear line-of-sight AND
             // after turning squarely onto the target (< 7.5 deg) AND settling aim for 0.22..0.40 s!
+            if npc.ai.blinded_s > 0.35 {
+                crouching = true;
+                npc.vel.x *= 0.45;
+                npc.vel.z *= 0.45;
+                flags &= !NPC_AI_FLAG_SPRINTING;
+            }
             let yaw_aligned = wrap_angle_rad(desired_aim_yaw - npc.yaw_rad).abs() < 0.13;
             if aiming && yaw_aligned && has_los {
                 // Drop sprint flag while actively shouldering/firing so the bot visually aims straight at target.
@@ -4519,5 +4692,79 @@ mod tests {
         );
         bot.notify_incoming_fire(behind_10m);
         assert!(bot.ai.reaction_timer_s >= 0.30);
+    }
+
+    #[test]
+    fn dark_room_flashlight_blinds_facing_npc_only_indoors_with_los() {
+        assert!(is_visible_flashlight_flags(TacticalMode::Flashlight.wire_tag()));
+        assert!(is_visible_flashlight_flags(
+            TacticalMode::FlashlightLaser.wire_tag()
+        ));
+        assert!(!is_visible_flashlight_flags(TacticalMode::Off.wire_tag()));
+        assert!(!is_visible_flashlight_flags(TacticalMode::IrFlood.wire_tag()));
+
+        let npc_pos = glam::DVec3::new(0.0, 0.0, 8.0);
+        // NPC faces -Z (toward player at origin -> yaw = PI); player faces +Z (mc_yaw = 0 deg).
+        let player_eye = glam::DVec3::new(0.0, 1.55, 0.0);
+        assert!(
+            evaluate_flashlight_blind_on_npc(
+                player_eye,
+                0.0,
+                true,
+                npc_pos,
+                std::f32::consts::PI,
+                true,
+                true
+            ),
+            "visible flashlight into facing NPC inside dark room must blind"
+        );
+        assert!(
+            !evaluate_flashlight_blind_on_npc(
+                player_eye,
+                0.0,
+                true,
+                npc_pos,
+                std::f32::consts::PI,
+                false,
+                true
+            ),
+            "bright outdoor / lit room must NOT blind NPC"
+        );
+        assert!(
+            !evaluate_flashlight_blind_on_npc(
+                player_eye,
+                0.0,
+                true,
+                npc_pos,
+                0.0,
+                true,
+                true
+            ),
+            "flashlight aimed at NPC's back must NOT blind"
+        );
+        assert!(
+            !evaluate_flashlight_blind_on_npc(
+                player_eye,
+                90.0,
+                true,
+                npc_pos,
+                std::f32::consts::PI,
+                true,
+                true
+            ),
+            "flashlight pointed sideways away from NPC must NOT blind"
+        );
+        assert!(
+            !evaluate_flashlight_blind_on_npc(
+                player_eye,
+                0.0,
+                true,
+                npc_pos,
+                std::f32::consts::PI,
+                true,
+                false
+            ),
+            "wall blocking LOS must prevent flashlight blinding"
+        );
     }
 }

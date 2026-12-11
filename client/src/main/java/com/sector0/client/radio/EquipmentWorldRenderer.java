@@ -830,19 +830,33 @@ public final class EquipmentWorldRenderer {
 
 	public static Map<String, BoneMotion> buildGrenadeHandMotions(float pinPullProgress01) {
 		float p = Float.isFinite(pinPullProgress01) ? Math.clamp(pinPullProgress01, 0.0f, 1.0f) : 0.0f;
-		if (p <= 1e-5f) {
+		// Keep pin_ring fully seated while off-hand reaches in [0..0.36]; micro-tug [0.36..0.50];
+		// pull straight out clear of the fuze collar [0.50..0.72] before seamless handoff to off-hand!
+		if (p <= 0.36f) {
 			return Map.of();
 		}
-		float eased = p * p * (3.0f - 2.0f * p);
+		float slide;
+		float twist;
+		if (p < 0.50f) {
+			float u = (p - 0.36f) / 0.14f;
+			float e = u * u * (3.0f - 2.0f * u);
+			slide = 0.16f * e;
+			twist = 0.25f * e;
+		} else {
+			float u = Math.clamp((p - 0.50f) / 0.22f, 0.0f, 1.0f);
+			float e = u * u * (3.0f - 2.0f * u);
+			slide = 0.16f + 0.84f * e;
+			twist = 0.25f + 0.75f * e;
+		}
 		return Map.of(
 			"pin_ring",
 			new BoneMotion(
-				-5.2f * eased,
-				0.8f * eased * eased,
+				-7.8f * slide,
+				1.1f * slide * slide,
 				0.0f,
 				0.0f,
-				(float) Math.toRadians(-30.0f * eased),
-				(float) Math.toRadians(22.0f * eased)
+				(float) Math.toRadians(-34.0f * twist),
+				(float) Math.toRadians(28.0f * twist)
 			)
 		);
 	}
@@ -3589,8 +3603,9 @@ public final class EquipmentWorldRenderer {
 					spoonOff = true;
 				}
 			}
-			// Keep pin_ring smoothly pulling on the grenade until pinP >= 0.62 so it meets the off-hand cleanly without mid-air teleport!
-			boolean pinDetached = pinP >= 0.62f || spoonOff;
+			// Keep pin_ring seated during reach [0..0.36], sliding visibly out of fuze head [0.36..0.72],
+			// then transfer cleanly onto the off-hand fingertips once pulled free (pinP >= 0.72)!
+			boolean pinDetached = pinP >= 0.72f || spoonOff;
 			boolean showPinInOffHand = pinDetached
 				&& (!isLocal
 					? (bodyActionKind == Sector0Messages.BODY_ACTION_GRENADE_PIN
@@ -3607,11 +3622,16 @@ public final class EquipmentWorldRenderer {
 			Set<String> hidden = spoonOff
 				? Set.of("safety_spoon", "pin_ring")
 				: (pinDetached ? Set.of("pin_ring") : Set.of());
-			float scale = 0.34f;
+			float scale = 0.36f;
 			float pitchDeg = -86.0f;
+			float pinPresent01 = Math.clamp(pinP / 0.36f, 0.0f, 1.0f);
+			float grenYawDeg = sideSign * 14.0f * pinPresent01;
+			float grenRollDeg = sideSign * 18.0f * pinPresent01;
 			Vector3f sock = computeThirdPersonWristSocketLocal(b.halfSpanY(), b.halfSpanZ(), scale, pitchDeg, sideSign);
 			poseStack.translate(sock.x, sock.y, sock.z);
 			poseStack.rotateDegrees(Axis.XP, pitchDeg);
+			poseStack.rotateDegrees(Axis.YP, grenYawDeg);
+			poseStack.rotateDegrees(Axis.ZP, grenRollDeg);
 			poseStack.scale(scale, scale, scale);
 			poseStack.translate(-b.centerX(), -b.centerY(), -b.centerZ());
 			submitGeoEquipmentModel(

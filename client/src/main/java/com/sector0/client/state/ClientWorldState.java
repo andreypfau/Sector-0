@@ -1252,20 +1252,52 @@ public final class ClientWorldState {
 			prevX = x;
 			prevY = y;
 			prevZ = z;
+			boolean restingOnFloor = solidWorld != null && Math.abs(vy) < 0.05f
+				&& solidWorld.isSolid((int) Math.floor(x), (int) Math.floor(y - 0.08), (int) Math.floor(z));
 			float speed = (float) Math.sqrt(vx * vx + vy * vy + vz * vz);
-			float drag = speed > 1e-3f ? 1.0f / (1.0f + 0.005f * speed * dtSeconds) : 1.0f;
+			float drag = speed > 1e-3f ? 1.0f / (1.0f + 0.006f * speed * dtSeconds) : 1.0f;
 			float nextVx = vx * drag;
-			float nextVy = (vy - GRAVITY_MPS2 * dtSeconds) * drag;
+			float nextVy = restingOnFloor ? 0.0f : (vy - GRAVITY_MPS2 * dtSeconds) * drag;
 			float nextVz = vz * drag;
+			if (restingOnFloor) {
+				float damp = Math.clamp(1.0f - 0.32f * dtSeconds * 20.0f, 0.35f, 0.92f);
+				nextVx *= damp;
+				nextVz *= damp;
+				float hSpd = (float) Math.hypot(nextVx, nextVz);
+				float decel = 3.2f * dtSeconds;
+				if (hSpd <= decel || hSpd <= 0.08f) {
+					nextVx = 0.0f;
+					nextVz = 0.0f;
+				} else {
+					float sc = (hSpd - decel) / hSpd;
+					nextVx *= sc;
+					nextVz *= sc;
+				}
+			}
 			double nx = x + (vx + nextVx) * 0.5 * dtSeconds;
 			double ny = y + (vy + nextVy) * 0.5 * dtSeconds;
 			double nz = z + (vz + nextVz) * 0.5 * dtSeconds;
-			if (solidWorld != null && nextVy < 0.0f
-				&& solidWorld.isSolid((int) Math.floor(nx), (int) Math.floor(ny - 0.06), (int) Math.floor(nz))) {
-				ny = Math.floor(ny - 0.06) + 1.06;
-				nextVy = Math.abs(nextVy) < 0.8f ? 0.0f : -nextVy * 0.34f;
-				nextVx *= 0.65f;
-				nextVz *= 0.65f;
+			if (solidWorld != null) {
+				if (Math.abs(nextVx) > 0.05f
+					&& solidWorld.isSolid((int) Math.floor(nx + Math.signum(nextVx) * 0.06), (int) Math.floor(y), (int) Math.floor(z))) {
+					nx = x;
+					nextVx = -nextVx * 0.22f;
+					nextVz *= 0.62f;
+				}
+				if (Math.abs(nextVz) > 0.05f
+					&& solidWorld.isSolid((int) Math.floor(nx), (int) Math.floor(y), (int) Math.floor(nz + Math.signum(nextVz) * 0.06))) {
+					nz = z;
+					nextVz = -nextVz * 0.22f;
+					nextVx *= 0.62f;
+				}
+				if (nextVy < 0.0f
+					&& solidWorld.isSolid((int) Math.floor(nx), (int) Math.floor(ny - 0.06), (int) Math.floor(nz))) {
+					ny = Math.floor(ny - 0.06) + 1.06;
+					float rebound = -nextVy * 0.17f;
+					nextVy = rebound < 1.10f ? 0.0f : rebound;
+					nextVx *= 0.56f;
+					nextVz *= 0.56f;
+				}
 			}
 			x = nx;
 			y = ny;

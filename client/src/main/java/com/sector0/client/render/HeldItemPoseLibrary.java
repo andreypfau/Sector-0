@@ -405,19 +405,48 @@ public final class HeldItemPoseLibrary {
 					false
 				);
 			}
-			// Explicit two-handed pin pull (and smooth reverse on PIN_REINSERTING):
-			// right hand holds grenade at upper-right chest while left hand hooks pin_ring & yanks sharply outward!
-			float yank = smoothstep01(Math.clamp((pinPull01 - 0.12f) / 0.80f, 0.0f, 1.0f));
-			BonePose holdUpper = BonePose.rot(prone ? -116.0f : -54.0f, -sign * 24.0f, sign * 6.0f);
-			BonePose holdLower = BonePose.flex(90.0f);
-			BonePose pullUpper = BonePose.rot(
-				prone ? -116.0f : lerp(-56.0f, -46.0f, yank),
-				sign * lerp(36.0f, -12.0f, yank),
-				-sign * lerp(4.0f, 26.0f, yank)
-			);
-			BonePose pullLower = BonePose.flex(lerp(98.0f, 54.0f, yank));
+			// Explicit 3-stage two-handed pin pull (and smooth reverse on PIN_REINSERTING):
+			// [0..0.36] off-hand reaches straight onto pin_ring while main hand presents grenade clearly in view;
+			// [0..0.36..0.50] tactile resistance tug as cotter legs straighten;
+			// [0.50..1.00] brisk outward yank pulling pin_ring cleanly clear + subtle main-hand pop recoil!
+			// In PRONE (+88 deg torso pitch), rotZ swings arms horizontally across the chest instead of rotY.
+			float reach = smoothstep01(Math.clamp(pinPull01 / 0.36f, 0.0f, 1.0f));
+			float tug = smoothstep01(Math.clamp((pinPull01 - 0.36f) / 0.14f, 0.0f, 1.0f));
+			float yank = smoothstep01(Math.clamp((pinPull01 - 0.50f) / 0.50f, 0.0f, 1.0f));
+			float popRecoil = (float) Math.sin(yank * Math.PI);
+			BonePose holdUpper;
+			BonePose holdLower;
+			BonePose pullUpper;
+			BonePose pullLower;
+			if (prone) {
+				holdUpper = BonePose.rot(
+					lerp(-128.0f, -118.0f, reach) - 3.5f * popRecoil,
+					-sign * lerp(6.0f, 18.0f, reach),
+					sign * (lerp(10.0f, -26.0f, reach) + 3.0f * tug + 10.0f * popRecoil)
+				);
+				holdLower = BonePose.flex(lerp(66.0f, 92.0f, reach) - 4.0f * popRecoil);
+				pullUpper = BonePose.rot(
+					lerp(-134.0f, -118.0f, reach) + 10.0f * yank,
+					sign * lerp(8.0f, 22.0f, reach) - sign * 30.0f * yank,
+					-sign * (lerp(16.0f, -34.0f, reach) + 4.0f * tug + 62.0f * yank)
+				);
+				pullLower = BonePose.flex(lerp(56.0f, 96.0f, reach) - 44.0f * yank);
+			} else {
+				holdUpper = BonePose.rot(
+					lerp(-54.0f, -60.0f, reach) - 3.5f * popRecoil,
+					-sign * (lerp(22.0f, 29.0f, reach) - 2.0f * tug - 6.0f * popRecoil),
+					sign * (lerp(5.0f, 11.0f, reach) + 4.0f * popRecoil)
+				);
+				holdLower = BonePose.flex(lerp(76.0f, 96.0f, reach) - 4.0f * popRecoil);
+				pullUpper = BonePose.rot(
+					lerp(-34.0f, -62.0f, reach) + 14.0f * yank,
+					sign * (lerp(10.0f, 44.0f, reach) - 4.0f * tug - 60.0f * yank),
+					-sign * (lerp(16.0f, 3.0f, reach) + 26.0f * yank)
+				);
+				pullLower = BonePose.flex(lerp(48.0f, 102.0f, reach) - 48.0f * yank);
+			}
 			return new ThirdPersonHeldOverlay(
-				false, prone ? 0.0f : 4.0f, -sign * 6.0f * yank, 0.0f,
+				false, prone ? 0.0f : (3.0f + 2.0f * tug), -sign * 7.0f * yank, 0.0f,
 				prone ? 6.0f : 12.0f, 0.0f, 0.0f,
 				onRight ? holdUpper : pullUpper, onRight ? holdLower : pullLower,
 				onRight ? pullUpper : holdUpper, onRight ? pullLower : holdLower,
@@ -493,7 +522,21 @@ public final class HeldItemPoseLibrary {
 			return null;
 		}
 		if (prone) {
-			return null; // Keep authentic prone army-crawl arms when prone with compact 1H item
+			boolean rightGren = EquipmentAssetRegistry.isGrenadeItemId(ctx.rightItemId());
+			boolean leftGren = EquipmentAssetRegistry.isGrenadeItemId(ctx.leftItemId());
+			if (!rightGren && !leftGren) {
+				return null; // Keep authentic prone army-crawl arms when prone with compact 1H item
+			}
+			// Keep held grenade visibly framed slightly forward-up even while prone idle so pin pull transitions smoothly.
+			return new ThirdPersonHeldOverlay(
+				false, 0.0f, 0.0f, 0.0f,
+				0.0f, 0.0f, 0.0f,
+				rightGren ? BonePose.rot(-128.0f + breath * 1.1f, -6.0f, 10.0f) : null,
+				rightGren ? BonePose.flex(66.0f) : null,
+				leftGren ? BonePose.rot(-128.0f + breath * 1.1f, 6.0f, -10.0f) : null,
+				leftGren ? BonePose.flex(66.0f) : null,
+				false
+			);
 		}
 		float cosW = (float) Math.cos(safe(ctx.walkPos()) * 0.6662f) * Math.min(1.0f, speed);
 		float sprintFrac = Math.clamp((speed - 0.85f) / 0.45f, 0.0f, 1.0f);

@@ -464,4 +464,79 @@ class CombatPolishRegressionTest {
 		mgr.collectNpcSkinLimbs(1.0f, legacyLimbs, null, true);
 		assertEquals(0, legacyLimbs.size(), "standing living NPCs must skip legacy rigid 6-limb boxes");
 	}
+
+	@Test
+	void darkIndoorRoomAtNoonTriggersFullFlashlightBlindingWhileOutdoorsStaysDim() {
+		// Dark indoor room at bright noon (skyLight=0, blockLight=0, celestialNight=0.0):
+		float darkRoomAmb = FlashlightGlareSolver.computeLocalEyeAmbient01(0, 0, 0.0f);
+		float outdoorNoonAmb = FlashlightGlareSolver.computeLocalEyeAmbient01(15, 0, 0.0f);
+		float litRoomAmb = FlashlightGlareSolver.computeLocalEyeAmbient01(0, 15, 0.0f);
+
+		assertEquals(0.0f, darkRoomAmb, 1e-4f);
+		assertEquals(1.0f, outdoorNoonAmb, 1e-4f);
+		assertTrue(litRoomAmb >= 0.70f);
+
+		float glareDarkRoom = FlashlightGlareSolver.evaluate(1.0f, 1.0f, 7.0f, darkRoomAmb, false, false, true);
+		float glareOutdoorNoon = FlashlightGlareSolver.evaluate(1.0f, 1.0f, 7.0f, outdoorNoonAmb, false, false, true);
+		assertTrue(glareDarkRoom >= 0.85f, "dark room at noon must strongly blind player, got " + glareDarkRoom);
+		assertTrue(glareOutdoorNoon <= 0.18f, "bright outdoor noon must suppress flashlight glare, got " + glareOutdoorNoon);
+	}
+
+	@Test
+	void grenadePinPullAnimationReachesHooksAndYanksCleanlyStandingAndProne() {
+		// 1) Pin stays seated during reach [0..0.36], begins micro-tug at 0.45, pulls completely clear by 0.72.
+		assertTrue(com.sector0.client.radio.EquipmentWorldRenderer.buildGrenadeHandMotions(0.25f).isEmpty(),
+			"pin_ring must remain seated while off-hand reaches in");
+		var atTug = com.sector0.client.radio.EquipmentWorldRenderer.buildGrenadeHandMotions(0.45f).get("pin_ring");
+		var atFree = com.sector0.client.radio.EquipmentWorldRenderer.buildGrenadeHandMotions(0.72f).get("pin_ring");
+		assertNotNull(atTug);
+		assertNotNull(atFree);
+		assertTrue(Math.abs(atFree.dx()) > Math.abs(atTug.dx()) * 4.0f,
+			"pin_ring must slide sharply clear of fuze collar during pull-out");
+
+		// 2) Verify actual 3D articulated skeleton wrist motion in BOTH standing and prone!
+		var zero = com.sector0.client.render.ArticulatedPlayerPose.BonePose.ZERO;
+		for (boolean prone : new boolean[] {false, true}) {
+			var reachCtx = com.sector0.client.render.HeldItemPoseLibrary.Context.full(
+				com.sector0.client.radio.EquipmentAssetRegistry.ID_F1_GRENADE, "", true,
+				com.sector0.client.protocol.Sector0Messages.BODY_ACTION_GRENADE_PIN, 0.40f,
+				0, null, 0, 0.0f, false,
+				false, 0.40f, false, false,
+				false, 0.0f, 0.0f, 0.0f, 0.0f, 0.5f,
+				prone, false, false, 0.0f
+			);
+			var yankCtx = com.sector0.client.render.HeldItemPoseLibrary.Context.full(
+				com.sector0.client.radio.EquipmentAssetRegistry.ID_F1_GRENADE, "", true,
+				com.sector0.client.protocol.Sector0Messages.BODY_ACTION_GRENADE_PIN, 1.0f,
+				0, null, 0, 0.0f, false,
+				true, 1.0f, false, false,
+				false, 0.0f, 0.0f, 0.0f, 0.0f, 0.9f,
+				prone, false, false, 0.0f
+			);
+			var reachOv = com.sector0.client.render.HeldItemPoseLibrary.solve(reachCtx);
+			var yankOv = com.sector0.client.render.HeldItemPoseLibrary.solve(yankCtx);
+			assertNotNull(reachOv);
+			assertNotNull(yankOv);
+
+			var pelvis = prone
+				? new com.sector0.client.render.ArticulatedPlayerPose.BonePose(0.0f, -0.58f, 0.0f, 84.0f, 0.0f, 0.0f)
+				: zero;
+			var torso = prone
+				? com.sector0.client.render.ArticulatedPlayerPose.BonePose.rot(4.0f, 0.0f, 0.0f)
+				: zero;
+			Pose11 basePose = new Pose11(pelvis, torso, zero, zero, zero, zero, zero, zero, zero, zero, zero);
+			Pose11 reachPose = com.sector0.client.render.HeldItemPoseLibrary.applyOverlay(basePose, reachOv);
+			Pose11 yankPose = com.sector0.client.render.HeldItemPoseLibrary.applyOverlay(basePose, yankOv);
+			var reachSkel = ArticulatedPlayerRenderer.computeSkeletonMatrices(reachPose, false);
+			var yankSkel = ArticulatedPlayerRenderer.computeSkeletonMatrices(yankPose, false);
+
+			float distAtReach = reachSkel.rightWristPos().distance(reachSkel.leftWristPos());
+			float distAtYank = yankSkel.rightWristPos().distance(yankSkel.leftWristPos());
+			assertTrue(distAtYank - distAtReach >= 0.22f,
+				(prone ? "prone" : "standing") + " pin pull must separate hands cleanly: reachDist="
+					+ distAtReach + " yankDist=" + distAtYank);
+			assertTrue(distAtReach <= 0.36f,
+				(prone ? "prone" : "standing") + " off-hand must reach close to grenade pin ring: reachDist=" + distAtReach);
+		}
+	}
 }

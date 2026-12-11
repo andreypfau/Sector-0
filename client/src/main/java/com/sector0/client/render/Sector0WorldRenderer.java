@@ -5024,11 +5024,13 @@ public final class Sector0WorldRenderer {
 			}
 		}
 
-		// Local ambient light at viewer eyes (0.0 = pitch black night/basement, 1.0 = bright noon sun)
+		// Local ambient light at viewer eyes (0.0 = pitch black night or dark indoor room even at noon, 1.0 = bright noon outdoors)
 		float ambient01 = 1.0f - camNight;
 		if (level != null) {
-			int blockL = level.getBrightness(LightLayer.BLOCK, BlockPos.containing(cam.x, cam.y, cam.z));
-			ambient01 = Math.clamp(Math.max(ambient01, blockL / 15.0f * 0.72f), 0.0f, 1.0f);
+			BlockPos eyePos = BlockPos.containing(cam.x, cam.y, cam.z);
+			int skyL = level.getBrightness(LightLayer.SKY, eyePos);
+			int blockL = level.getBrightness(LightLayer.BLOCK, eyePos);
+			ambient01 = FlashlightGlareSolver.computeLocalEyeAmbient01(skyL, blockL, camNight);
 		}
 
 		// Evaluate Tarkov-style flashlight / NVG IR flood blinding glare from all peers

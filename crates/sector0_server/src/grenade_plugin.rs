@@ -59,13 +59,16 @@ pub const GRENADE_EVENT_DESPAWN: u8 = 5;
 pub const GRENADE_EVENT_PIN_CANCELLED: u8 = 6;
 
 pub const GRENADE_RADIUS_M: f64 = 0.06;
-pub const GRENADE_RESTITUTION: f32 = 0.34;
-pub const GRENADE_FRICTION_HARD: f32 = 0.24;
-pub const GRENADE_FRICTION_SOFT: f32 = 0.52;
+pub const GRENADE_RESTITUTION: f32 = 0.25;
+pub const GRENADE_RESTITUTION_MEDIUM: f32 = 0.17;
+pub const GRENADE_RESTITUTION_SOFT: f32 = 0.10;
+pub const GRENADE_FRICTION_HARD: f32 = 0.30;
+pub const GRENADE_FRICTION_MEDIUM: f32 = 0.42;
+pub const GRENADE_FRICTION_SOFT: f32 = 0.62;
 
 const FIXED_TICK_DT_S: f32 = 0.05;
 const GRENADE_GRAVITY_MPS2: f32 = 9.81;
-const GRENADE_BOUNCE_EVENT_MIN_VN_MPS: f32 = 1.2;
+const GRENADE_BOUNCE_EVENT_MIN_VN_MPS: f32 = 0.85;
 const GRENADE_EYE_TOLERANCE_M: f64 = 2.5;
 const GRENADE_HIGH_THROW_LOFT_RAD: f32 = 5.0_f32.to_radians();
 const FUZE_DETONATE_EPS_S: f32 = 1e-4;
@@ -169,6 +172,7 @@ pub struct ActiveGrenade {
     pub remaining_fuze_s: f32,
     pub last_surface_normal: Vec3,
     pub resting: bool,
+    pub bounce_count: u8,
 }
 
 /// Active live grenades in the dimension world.
@@ -626,6 +630,7 @@ fn handle_throw_grenade_packet(
                 remaining_fuze_s,
                 last_surface_normal: Vec3::Y,
                 resting: false,
+                bounce_count: 0,
             });
             emit_grenade_event(
                 &mut ctx.packets,
@@ -683,6 +688,7 @@ fn spawn_dropped_cooked_grenade(
         remaining_fuze_s: remaining_fuze_s.max(0.0),
         last_surface_normal: Vec3::Y,
         resting: false,
+        bounce_count: 0,
     });
     emit_grenade_event(
         packets,
@@ -1021,12 +1027,28 @@ fn is_pos_airborne(
     .is_none()
 }
 
-fn block_surface_friction(view: &DimensionView<'_>, blocks: &Blocks, voxel: [i32; 3]) -> f32 {
+#[derive(Clone, Copy)]
+struct GrenadeSurfaceMaterial {
+    restitution: f32,
+    friction: f32,
+}
+
+fn block_surface_material(
+    view: &DimensionView<'_>,
+    blocks: &Blocks,
+    voxel: [i32; 3],
+) -> GrenadeSurfaceMaterial {
     let Ok(state) = view.block(BlockPos::new(voxel[0], voxel[1], voxel[2])) else {
-        return GRENADE_FRICTION_HARD;
+        return GrenadeSurfaceMaterial {
+            restitution: GRENADE_RESTITUTION,
+            friction: GRENADE_FRICTION_HARD,
+        };
     };
     let Some(owner) = blocks.0.owner(state) else {
-        return GRENADE_FRICTION_HARD;
+        return GrenadeSurfaceMaterial {
+            restitution: GRENADE_RESTITUTION,
+            friction: GRENADE_FRICTION_HARD,
+        };
     };
     let name = owner.identifier.path();
     if matches!(
@@ -1040,24 +1062,92 @@ fn block_surface_friction(view: &DimensionView<'_>, blocks: &Blocks, voxel: [i32
             | "mycelium"
             | "sand"
             | "red_sand"
-            | "gravel"
-            | "clay"
             | "snow"
             | "snow_block"
             | "moss_block"
             | "farmland"
+            | "hay_block"
     ) || name.contains("leaves")
         || name.contains("wool")
+        || name.contains("carpet")
     {
-        GRENADE_FRICTION_SOFT
+        GrenadeSurfaceMaterial {
+            restitution: GRENADE_RESTITUTION_SOFT,
+            friction: GRENADE_FRICTION_SOFT,
+        }
+    } else if matches!(name, "gravel" | "clay" | "soul_sand" | "soul_soil")
+        || name.contains("planks")
+        || name.contains("log")
+        || name.contains("wood")
+        || name.contains("oak")
+        || name.contains("spruce")
+        || name.contains("birch")
+        || name.contains("jungle")
+        || name.contains("acacia")
+        || name.contains("cherry")
+        || name.contains("mangrove")
+        || name.contains("bamboo")
+    {
+        GrenadeSurfaceMaterial {
+            restitution: GRENADE_RESTITUTION_MEDIUM,
+            friction: GRENADE_FRICTION_MEDIUM,
+        }
     } else {
-        GRENADE_FRICTION_HARD
+        GrenadeSurfaceMaterial {
+            restitution: GRENADE_RESTITUTION,
+            friction: GRENADE_FRICTION_HARD,
+        }
     }
+}
+
+/// Computes realistic heavy cast-iron grenade rebound velocity with surface-dependent restitution,
+/// successive-impact energy loss, grazing spin transfer, and subtle irregular-body tumble deflection.
+pub(crate) fn compute_grenade_bounce_velocity(
+    vel: Vec3,
+    normal: Vec3,
+    restitution: f32,
+    friction: f32,
+    bounce_count: u8,
+    grenade_id: u32,
+) -> Vec3 {
+    let v_n = vel.dot(normal);
+    if v_n >= 0.0 {
+        return vel;
+    }
+    let impact_vn = -v_n;
+    let v_t = vel - normal * v_n;
+    // Heavy steel casing loses vertical rebound energy rapidly across successive bounces and shallow grazing hits.
+    let repeat_decay = (1.0 - 0.18 * f32::from(bounce_count.min(4))).clamp(0.32, 1.0);
+    let low_speed_damp = (impact_vn / 2.2).clamp(0.35, 1.0);
+    let eff_restitution = (restitution * repeat_decay * low_speed_damp).clamp(0.04, 0.30);
+
+    // Extra tangential scrub on steep floor hits (cast-iron ribs/fuse dig into the surface).
+    let steep_ratio = (impact_vn / vel.length().max(0.1)).clamp(0.0, 1.0);
+    let eff_friction = (friction + 0.12 * steep_ratio).clamp(0.15, 0.85);
+    let mut out = v_t * (1.0 - eff_friction) - normal * (eff_restitution * v_n);
+
+    // Subtle deterministic irregular-casing lateral tumble scatter on bounces (never robotic billiard reflection).
+    let h = grenade_id
+        .wrapping_mul(0x9E37_79B9)
+        .wrapping_add(u32::from(bounce_count).wrapping_mul(0x85EB_CA6B));
+    let jitter_a = (((h & 0xFF) as f32) / 127.5) - 1.0;
+    let jitter_b = ((((h >> 8) & 0xFF) as f32) / 127.5) - 1.0;
+    let ref_axis = if normal.y.abs() > 0.9 {
+        Vec3::X
+    } else {
+        Vec3::Y
+    };
+    let t1 = normal.cross(ref_axis).normalize_or_zero();
+    let t2 = normal.cross(t1).normalize_or_zero();
+    let scatter_mag = (impact_vn * 0.055).min(0.45);
+    out += (t1 * jitter_a + t2 * jitter_b) * scatter_mag;
+    out
 }
 
 struct BounceSurfaceHit {
     dist: f64,
     normal: Vec3,
+    restitution: f32,
     friction: f32,
 }
 
@@ -1083,21 +1173,30 @@ fn step_active_grenade_kinematics(
             raycast_voxels(dv, b, Some(tick_broken), g.pos, DVec3::NEG_Y, 0.14).is_some()
         });
         if supported {
-            let mu = view
+            let mat = view
                 .zip(blocks)
                 .and_then(|(dv, b)| {
                     raycast_voxels(dv, b, Some(tick_broken), g.pos, DVec3::NEG_Y, 0.14)
-                        .map(|h| block_surface_friction(dv, b, h.voxel))
+                        .map(|h| block_surface_material(dv, b, h.voxel))
                 })
-                .unwrap_or(GRENADE_FRICTION_HARD);
-            let damp = (1.0 - mu * 0.45).clamp(0.0, 1.0);
+                .unwrap_or(GrenadeSurfaceMaterial {
+                    restitution: GRENADE_RESTITUTION,
+                    friction: GRENADE_FRICTION_HARD,
+                });
+            // Realistic ribbed cast-iron rolling friction + Coulomb stop so grenades settle cleanly.
+            let damp = (1.0 - mat.friction * 0.65).clamp(0.25, 0.85);
             g.vel.x *= damp;
             g.vel.z *= damp;
             g.vel.y = 0.0;
-            if g.vel.length_squared() <= 1e-4 {
+            let horiz_spd = g.vel.x.hypot(g.vel.z);
+            let coulomb_decel = (1.8 + mat.friction * 3.8) * dt;
+            if horiz_spd <= coulomb_decel || horiz_spd <= 0.08 {
                 g.vel = Vec3::ZERO;
                 return;
             }
+            let scale = (horiz_spd - coulomb_decel) / horiz_spd;
+            g.vel.x *= scale;
+            g.vel.z *= scale;
         } else {
             g.resting = false;
         }
@@ -1131,10 +1230,12 @@ fn step_active_grenade_kinematics(
         if let Some((dv, b)) = view.zip(blocks)
             && let Some(vh) = raycast_voxels(dv, b, Some(tick_broken), g.pos, seg_dir, max_dist)
         {
+            let mat = block_surface_material(dv, b, vh.voxel);
             best_hit = Some(BounceSurfaceHit {
                 dist: vh.dist,
                 normal: vh.normal.normalize_or(Vec3::Y),
-                friction: block_surface_friction(dv, b, vh.voxel),
+                restitution: mat.restitution,
+                friction: mat.friction,
             });
         }
 
@@ -1165,10 +1266,25 @@ fn step_active_grenade_kinematics(
         let v_n = g.vel.dot(hit.normal);
         if v_n < 0.0 {
             let impact_vn = -v_n;
-            let v_t = g.vel - hit.normal * v_n;
-            g.vel = v_t * (1.0 - hit.friction) - hit.normal * (GRENADE_RESTITUTION * v_n);
+            g.vel = compute_grenade_bounce_velocity(
+                g.vel,
+                hit.normal,
+                hit.restitution,
+                hit.friction,
+                g.bounce_count,
+                g.id,
+            );
+            g.bounce_count = g.bounce_count.saturating_add(1);
             g.last_surface_normal = hit.normal;
-            if impact_vn > GRENADE_BOUNCE_EVENT_MIN_VN_MPS {
+
+            // Settle onto floor cleanly once post-bounce upward velocity is small (< 1.15 m/s, ~6 cm hop)
+            // instead of bouncing repeatedly like a rubber ball.
+            let settled_now = hit.normal.y > 0.7 && g.vel.y.abs() < 1.15;
+            if settled_now {
+                g.resting = true;
+                g.vel.y = 0.0;
+            }
+            if impact_vn > GRENADE_BOUNCE_EVENT_MIN_VN_MPS || settled_now {
                 emit_grenade_event(
                     packets,
                     sessions,
@@ -1182,9 +1298,7 @@ fn step_active_grenade_kinematics(
                     g.remaining_fuze_s,
                 );
             }
-            if hit.normal.y > 0.7 && g.vel.y.abs() < 0.65 && impact_vn < 1.6 {
-                g.resting = true;
-                g.vel.y = 0.0;
+            if settled_now {
                 break;
             }
         }
@@ -1208,6 +1322,7 @@ fn raycast_vehicle_bounce_surface(
             best = Some(BounceSurfaceHit {
                 dist,
                 normal: hit.normal_world.normalize_or(Vec3::Y),
+                restitution: GRENADE_RESTITUTION,
                 friction: GRENADE_FRICTION_HARD,
             });
         }
@@ -1237,6 +1352,7 @@ fn raycast_vehicle_bounce_surface(
                     best = Some(BounceSurfaceHit {
                         dist,
                         normal: n_world,
+                        restitution: GRENADE_RESTITUTION,
                         friction: GRENADE_FRICTION_HARD,
                     });
                 }
@@ -1318,15 +1434,46 @@ mod tests {
     fn bounce_impulse_distinguishes_hard_armor_and_soft_ground_friction() {
         let incoming = Vec3::new(10.0, -4.0, 0.0);
         let n = Vec3::Y;
-        let v_n = incoming.dot(n);
-        let v_t = incoming - n * v_n;
-        let hard_out = v_t * (1.0 - GRENADE_FRICTION_HARD) - n * (GRENADE_RESTITUTION * v_n);
-        let soft_out = v_t * (1.0 - GRENADE_FRICTION_SOFT) - n * (GRENADE_RESTITUTION * v_n);
+        let hard_out = compute_grenade_bounce_velocity(
+            incoming,
+            n,
+            GRENADE_RESTITUTION,
+            GRENADE_FRICTION_HARD,
+            0,
+            42,
+        );
+        let soft_out = compute_grenade_bounce_velocity(
+            incoming,
+            n,
+            GRENADE_RESTITUTION_SOFT,
+            GRENADE_FRICTION_SOFT,
+            0,
+            42,
+        );
+        let second_hard = compute_grenade_bounce_velocity(
+            incoming,
+            n,
+            GRENADE_RESTITUTION,
+            GRENADE_FRICTION_HARD,
+            2,
+            42,
+        );
 
-        assert!((hard_out.y - 4.0 * 0.34).abs() < 1e-5);
-        assert!((soft_out.y - 4.0 * 0.34).abs() < 1e-5);
-        assert!((hard_out.x - 10.0 * (1.0 - 0.24)).abs() < 1e-5);
-        assert!((soft_out.x - 10.0 * (1.0 - 0.52)).abs() < 1e-5);
-        assert!(soft_out.x < hard_out.x);
+        assert!(
+            soft_out.y < hard_out.y * 0.5,
+            "soft dirt/grass must absorb far more rebound than concrete/steel: soft={} hard={}",
+            soft_out.y,
+            hard_out.y
+        );
+        assert!(
+            hard_out.y < 1.1,
+            "even hard steel/concrete bounce must feel heavy (no rubber-ball rebound), got {}",
+            hard_out.y
+        );
+        assert!(soft_out.x < hard_out.x, "soft ground must slow horizontal roll faster");
+        assert!(
+            second_hard.y < hard_out.y,
+            "successive bounces must dissipate vertical energy"
+        );
     }
 }

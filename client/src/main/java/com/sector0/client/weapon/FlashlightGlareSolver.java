@@ -173,13 +173,25 @@ public final class FlashlightGlareSolver {
 	}
 
 	/**
+	 * Computes true local ambient brightness at the viewer's eyes in {@code [0, 1]} so dark indoor rooms
+	 * blind strongly even at bright noon outdoors (low {@code skyLight} + low {@code blockLight} -> {@code ~0.0}).
+	 */
+	public static float computeLocalEyeAmbient01(int skyLight0to15, int blockLight0to15, float celestialNight01) {
+		float skyFrac = Math.clamp(skyLight0to15 / 15.0f, 0.0f, 1.0f);
+		float blockFrac = Math.clamp(blockLight0to15 / 15.0f, 0.0f, 1.0f);
+		float night = Float.isFinite(celestialNight01) ? Math.clamp(celestialNight01, 0.0f, 1.0f) : 0.0f;
+		float daySky = skyFrac * (1.0f - night);
+		return Math.clamp(Math.max(daySky, blockFrac * 0.72f), 0.0f, 1.0f);
+	}
+
+	/**
 	 * Returns true if the tactical attachment + mode emits a visible flashlight cone.
 	 */
 	public static boolean isVisibleFlashlightActive(String tacticalId, TacticalMode mode) {
 		if (mode == null || (mode != TacticalMode.FLASHLIGHT && mode != TacticalMode.FLASHLIGHT_LASER)) {
 			return false;
 		}
-		return tacticalId == null || tacticalId.isEmpty() || "tac_klesh2ps".equals(tacticalId);
+		return !"tac_peq15".equals(tacticalId);
 	}
 
 	/**
