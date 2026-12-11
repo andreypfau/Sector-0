@@ -257,13 +257,13 @@ impl NpcWeaponPreset {
 
     pub fn base_spread_rad(self) -> f32 {
         match self {
-            Self::None => 0.11,
-            Self::Ak12 => 0.098,
-            Self::M4a1 => 0.088,
-            Self::Awm => 0.044,
-            Self::Svds => 0.056,
-            Self::Glock17 => 0.118,
-            Self::Deagle => 0.100,
+            Self::None => 0.075,
+            Self::Ak12 => 0.062,
+            Self::M4a1 => 0.056,
+            Self::Awm => 0.024,
+            Self::Svds => 0.034,
+            Self::Glock17 => 0.078,
+            Self::Deagle => 0.066,
         }
     }
 
@@ -580,8 +580,8 @@ impl RagdollNpc {
             return;
         }
         if !self.ai.alerted {
-            self.ai.reaction_timer_s = self.ai.reaction_timer_s.max(0.65);
-            self.ai.aim_settle_s = self.ai.aim_settle_s.max(0.55);
+            self.ai.reaction_timer_s = self.ai.reaction_timer_s.max(0.35);
+            self.ai.aim_settle_s = self.ai.aim_settle_s.max(0.28);
         }
         self.ai.alerted = true;
         self.ai.hurt_recently_s = 5.5;
@@ -2019,7 +2019,7 @@ const AI_SQUAD_COMMS_RANGE_M: f64 = 48.0;
 const AI_SQUAD_SEPARATION_M: f64 = 2.35;
 const AI_MEMORY_TIMEOUT_S: f32 = 16.0;
 const AI_RELOAD_DURATION_S: f32 = 2.35;
-const AI_TURN_RATE_RAD_S: f32 = 2.7;
+const AI_TURN_RATE_RAD_S: f32 = 4.2;
 
 /// Full horizontal player-width AABB collision probe using exact sub-voxel block shapes so bots
 /// smoothly step onto half-slabs & stairs without wedging into walls or floating on stair edges.
@@ -2386,12 +2386,12 @@ fn fire_npc_bullet(
     let base_dir = raw_aim.normalize();
 
     let role_spread_mult = match npc.ai.role {
-        NpcAiRole::Marksman => 0.72,
-        NpcAiRole::Suppressor => 1.42,
-        NpcAiRole::Flanker => 1.20,
-        NpcAiRole::Assault => 1.10,
+        NpcAiRole::Marksman => 0.65,
+        NpcAiRole::Suppressor => 1.30,
+        NpcAiRole::Flanker => 1.08,
+        NpcAiRole::Assault => 1.00,
     };
-    let crouch_mult = if crouching { 0.84 } else { 1.0 };
+    let crouch_mult = if crouching { 0.80 } else { 1.0 };
     let fatigue_mult = if npc.stamina.arm_exhausted { 1.38 } else { 1.0 };
     let move_mult = if npc.vel.x.hypot(npc.vel.z) > 0.35 {
         1.35
@@ -2679,11 +2679,11 @@ pub fn step_npc_tactical_ai(
 
         if let Some((tpos, _, has_los_now, target_crouch)) = direct_target {
             if !npc.ai.alerted {
-                // Human startle / target-acquisition reaction time (~0.80..1.30 s) on initial spot.
-                let react = npc.ai.range_f32(0.80, 1.30);
+                // Balanced human target-acquisition delay (~0.40..0.70 s) on initial spot.
+                let react = npc.ai.range_f32(0.40, 0.70);
                 npc.ai.reaction_timer_s = npc.ai.reaction_timer_s.max(react);
             } else if npc.ai.last_seen_age_s > 1.5 {
-                let react = npc.ai.range_f32(0.60, 1.00);
+                let react = npc.ai.range_f32(0.30, 0.55);
                 npc.ai.reaction_timer_s = npc.ai.reaction_timer_s.max(react);
             }
             npc.ai.alerted = true;
@@ -3055,14 +3055,14 @@ pub fn step_npc_tactical_ai(
             aiming = npc.weapon_preset != NpcWeaponPreset::None;
 
             // Fire real ballistic rounds according to role burst cadence — ONLY with clear line-of-sight AND
-            // after turning squarely onto the target (< 5.7 deg) AND settling aim for 0.45..0.78 s!
-            let yaw_aligned = wrap_angle_rad(desired_aim_yaw - npc.yaw_rad).abs() < 0.10;
+            // after turning squarely onto the target (< 7.5 deg) AND settling aim for 0.22..0.40 s!
+            let yaw_aligned = wrap_angle_rad(desired_aim_yaw - npc.yaw_rad).abs() < 0.13;
             if aiming && yaw_aligned && has_los {
                 // Drop sprint flag while actively shouldering/firing so the bot visually aims straight at target.
                 flags &= !NPC_AI_FLAG_SPRINTING;
                 npc.ai.aim_settle_s = (npc.ai.aim_settle_s - dt).max(0.0);
             } else {
-                let fresh_settle = npc.ai.range_f32(0.45, 0.78);
+                let fresh_settle = npc.ai.range_f32(0.22, 0.40);
                 npc.ai.aim_settle_s = npc.ai.aim_settle_s.max(fresh_settle);
             }
             if aiming
@@ -4443,8 +4443,8 @@ mod tests {
             true,
         );
         assert_eq!(bot.medical.limp_mode, sector0_medical::LimpMode::None);
-        assert!(NpcWeaponPreset::Ak12.base_spread_rad() >= 0.06);
-        assert!(NpcWeaponPreset::Awm.base_spread_rad() >= 0.025);
+        assert!(NpcWeaponPreset::Ak12.base_spread_rad() >= 0.055);
+        assert!(NpcWeaponPreset::Awm.base_spread_rad() >= 0.020);
 
         // Black/break right leg + left arm through real apply_anatomical_damage:
         // must trigger limp, slow movement, widen sway/recoil, and slow reload!
@@ -4518,6 +4518,6 @@ mod tests {
             true,
         );
         bot.notify_incoming_fire(behind_10m);
-        assert!(bot.ai.reaction_timer_s >= 0.4);
+        assert!(bot.ai.reaction_timer_s >= 0.30);
     }
 }
