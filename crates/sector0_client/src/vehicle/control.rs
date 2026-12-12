@@ -315,12 +315,7 @@ pub fn vehicle_hull_half_extents_m(spec: Option<&VehicleSpec>) -> Vec3 {
 }
 
 pub fn vehicle_hull_quat(rec: &ClientVehicleRecord) -> Quat {
-    Quat::from_euler(
-        glam::EulerRot::YXZ,
-        rec.smooth_yaw_rad(),
-        rec.smooth_pitch_rad(),
-        rec.smooth_roll_rad(),
-    )
+    rec.smooth_hull_quat()
 }
 
 #[must_use]
@@ -681,10 +676,16 @@ pub fn handle_vehicle_feedback_events(
     for ev in events.read() {
         match &ev.message {
             ServerMessage::ProjectileSpawn(proj) => {
-                if seated_vid == Some(proj.owner_vehicle_id) && proj.caliber_mm >= 40.0 {
-                    ctrl.optic_recoil_kick_rad = 0.032;
-                    ctrl.optic_smoke_veil_s = 0.75;
-                    ctrl.camera_shake_trauma = (ctrl.camera_shake_trauma + 0.55).min(1.0);
+                if seated_vid == Some(proj.owner_vehicle_id) {
+                    if proj.caliber_mm >= 40.0 {
+                        ctrl.optic_recoil_kick_rad = 0.032;
+                        ctrl.optic_smoke_veil_s = 0.75;
+                        ctrl.camera_shake_trauma = (ctrl.camera_shake_trauma + 0.55).min(1.0);
+                    } else {
+                        // Subtle coax / RCWS MG vibration & optic micro-kick.
+                        ctrl.optic_recoil_kick_rad = ctrl.optic_recoil_kick_rad.max(0.0022);
+                        ctrl.camera_shake_trauma = (ctrl.camera_shake_trauma + 0.075).min(0.45);
+                    }
                 }
             }
             ServerMessage::BlastWaveEvent(blast) => {

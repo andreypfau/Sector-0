@@ -449,7 +449,8 @@ fn compute_bone_recursive(
     }
 
     if roles.steering_wheel_bone == Some(idx) {
-        let ratio = (record.steer_angle_rad / roles.max_steer_rad.max(0.1)).clamp(-1.0, 1.0);
+        let ratio =
+            (record.smooth_steer_angle_rad() / roles.max_steer_rad.max(0.1)).clamp(-1.0, 1.0);
         post_rot = Quat::from_rotation_z(-ratio * 185.0_f32.to_radians());
     } else if record.cab_doors_open && roles.door_left_bone == Some(idx) {
         anim_rot = Quat::from_rotation_y(-65.0_f32.to_radians());
@@ -461,13 +462,13 @@ fn compute_bone_recursive(
     for (side_roles, track_dist, offsets) in [
         (
             roles.tracks_left.as_ref(),
-            record.left_track_distance,
-            record.left_wheel_offsets.as_slice(),
+            record.smooth_left_track_distance(),
+            record.smooth_left_wheel_offsets(),
         ),
         (
             roles.tracks_right.as_ref(),
-            record.right_track_distance,
-            record.right_wheel_offsets.as_slice(),
+            record.smooth_right_track_distance(),
+            record.smooth_right_wheel_offsets(),
         ),
     ] {
         let Some(tr) = side_roles else {
@@ -492,13 +493,13 @@ fn compute_bone_recursive(
     if let Some(wb) = roles.wheeled.iter().find(|w| w.bone_idx == idx) {
         let (track_dist, offsets) = if wb.is_left {
             (
-                record.left_track_distance,
-                record.left_wheel_offsets.as_slice(),
+                record.smooth_left_track_distance(),
+                record.smooth_left_wheel_offsets(),
             )
         } else {
             (
-                record.right_track_distance,
-                record.right_wheel_offsets.as_slice(),
+                record.smooth_right_track_distance(),
+                record.smooth_right_wheel_offsets(),
             )
         };
         let off_u = offsets
@@ -508,7 +509,7 @@ fn compute_bone_recursive(
             .clamp(-wb.travel_down, wb.travel_up);
         offset_m.y += off_u / u_per_m;
         let steer_y = if wb.steerable {
-            Quat::from_rotation_y(-record.steer_angle_rad)
+            Quat::from_rotation_y(-record.smooth_steer_angle_rad())
         } else {
             Quat::IDENTITY
         };
@@ -536,18 +537,13 @@ pub fn vehicle_hull_matrix(record: &ClientVehicleRecord, camera_section: [i32; 3
         (pos[1] - f64::from(camera_section[1]) * 16.0) as f32,
         (pos[2] - f64::from(camera_section[2]) * 16.0) as f32,
     );
-    let hull_rot = Quat::from_euler(
-        glam::EulerRot::YXZ,
-        record.smooth_yaw_rad(),
-        record.smooth_pitch_rad(),
-        record.smooth_roll_rad(),
-    );
+    let hull_rot = record.smooth_hull_quat();
     Mat4::from_rotation_translation(hull_rot, rel_pos)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn emit_cube(
-    _bone: &GeoBone,
+    bone: &GeoBone,
     cube: &GeoCube,
     scale: f32,
     tex_w: f32,
@@ -572,7 +568,12 @@ fn emit_cube(
     let max_z = (cube.origin[2] + cube.size[2] + inflate) * scale;
 
     let cube_rot = mirror_x_quat(cube.rotation_quat());
-    let cube_pivot = cube.pivot.map_or(Vec3::ZERO, |p| {
+    let bone_pivot = Vec3::new(
+        -bone.pivot[0] * scale,
+        bone.pivot[1] * scale,
+        bone.pivot[2] * scale,
+    );
+    let cube_pivot = cube.pivot.map_or(bone_pivot, |p| {
         Vec3::new(-p[0] * scale, p[1] * scale, p[2] * scale)
     });
     let cube_xform = if cube.rotation.is_some() {
@@ -593,15 +594,23 @@ fn emit_cube(
     let p011 = Vec3::new(min_x, max_y, max_z);
     let p111 = Vec3::new(max_x, max_y, max_z);
 
-    // 6 faces in CCW winding order matching Bedrock face names.
+    // 6 faces matching Bedrock/GeckoLib face names after X-mirror:
+    // Bedrock +X ("east") mirrors to local -X, Bedrock -X ("west") mirrors to local +X,
+    // wait: in Bedrock geo origin=[ox,oy,oz], min_x = -(ox+sx) is Bedrock +X ("east")?
+    // Check: Blockbench/GeckoLib convention (GeoCubeBuilder.java):
+    //   X is negated from geo -> MC world, so MC -X is geo +X = "west" face in Bedrock UV,
+    //   and MC +X is geo -X = "east" face in Bedrock UV!
+    // Corner order per face: [top-left, top-right, bottom-right, bottom-left] when viewed from outside
+    // so CCW outward triangle indices are [0, 3, 2, 0, 2, 1].
     let faces: [(&str, [Vec3; 4], Vec3); 6] = [
         ("north", [p110, p010, p000, p100], Vec3::NEG_Z),
         ("south", [p011, p111, p101, p001], Vec3::Z),
-        ("east", [p010, p011, p001, p000], Vec3::NEG_X),
-        ("west", [p111, p110, p100, p101], Vec3::X),
+        ("west", [p010, p011, p001, p000], Vec3::NEG_X),
+        ("east", [p111, p110, p100, p101], Vec3::X),
         ("up", [p010, p110, p111, p011], Vec3::Y),
         ("down", [p001, p101, p100, p000], Vec3::NEG_Y),
     ];
+    let is_per_face = matches!(cube.uv.as_ref(), Some(GeoUv::Faces(_)));
 
     for (face_name, corners, normal) in faces {
         let Some([u0, v0, u1, v1]) = resolve_face_uv(cube, face_name, tex_w, tex_h) else {
@@ -609,7 +618,12 @@ fn emit_cube(
         };
         let base_idx = vertices.len() as u32;
         let transformed_normal = (cube_rot * normal).normalize_or_zero();
-        let uvs = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+        // Bedrock/GeckoLib per-face "up" and "down" UVs are stored rotated 180 deg relative to [p010,p110,p111,p011].
+        let uvs = if is_per_face && matches!(face_name, "up" | "down") {
+            [[u1, v1], [u0, v1], [u0, v0], [u1, v0]]
+        } else {
+            [[u0, v0], [u1, v0], [u1, v1], [u0, v1]]
+        };
         for (corner, uv) in corners.into_iter().zip(uvs) {
             let p = cube_xform.transform_point3(corner);
             vertices.push(GeoVertex {
@@ -626,13 +640,14 @@ fn emit_cube(
                 _pad: 0.0,
             });
         }
+        // CCW outward winding for backface culling parity with WebGPU FrontFace::Ccw.
         indices.extend_from_slice(&[
             base_idx,
-            base_idx + 1,
+            base_idx + 3,
             base_idx + 2,
             base_idx,
             base_idx + 2,
-            base_idx + 3,
+            base_idx + 1,
         ]);
     }
 }
@@ -656,13 +671,30 @@ fn resolve_face_uv(cube: &GeoCube, face_name: &str, tex_w: f32, tex_h: f32) -> O
             let (fu, fv, fw, fh) = match face_name {
                 "north" => (u + dz, v + dz, dx, dy),
                 "south" => (u + dz + dx + dz, v + dz, dx, dy),
-                "east" => (u, v + dz, dz, dy),
-                "west" => (u + dz + dx, v + dz, dz, dy),
+                "east" => {
+                    if cube.mirror {
+                        (u + dz + dx, v + dz, dz, dy)
+                    } else {
+                        (u, v + dz, dz, dy)
+                    }
+                }
+                "west" => {
+                    if cube.mirror {
+                        (u, v + dz, dz, dy)
+                    } else {
+                        (u + dz + dx, v + dz, dz, dy)
+                    }
+                }
                 "up" => (u + dz, v, dx, dz),
                 "down" => (u + dz + dx, v, dx, dz),
                 _ => return None,
             };
-            Some([fu / tex_w, fv / tex_h, (fu + fw) / tex_w, (fv + fh) / tex_h])
+            let (u0, u1) = if cube.mirror {
+                ((fu + fw) / tex_w, fu / tex_w)
+            } else {
+                (fu / tex_w, (fu + fw) / tex_w)
+            };
+            Some([u0, fv / tex_h, u1, (fv + fh) / tex_h])
         }
         None => Some([0.0, 0.0, 1.0, 1.0]),
     }
@@ -759,5 +791,61 @@ mod tests {
             td_trans.length() < 3.0,
             "detached turret child bone translation {td_trans:?} looks double-recentered"
         );
+    }
+
+    #[test]
+    fn cube_faces_emit_outward_ccw_triangles_and_correct_east_west_normals() {
+        let json = r#"{
+            "format_version": "1.12.0",
+            "minecraft:geometry": [{
+                "description": {"identifier": "geometry.test", "texture_width": 64, "texture_height": 64},
+                "bones": [{
+                    "name": "root",
+                    "pivot": [0, 0, 0],
+                    "cubes": [{
+                        "origin": [-4, 0, -4],
+                        "size": [8, 8, 8],
+                        "uv": {
+                            "north": {"uv": [0, 0], "uv_size": [8, 8]},
+                            "south": {"uv": [8, 0], "uv_size": [8, 8]},
+                            "east":  {"uv": [16, 0], "uv_size": [8, 8]},
+                            "west":  {"uv": [24, 0], "uv_size": [8, 8]},
+                            "up":    {"uv": [32, 0], "uv_size": [8, 8]},
+                            "down":  {"uv": [40, 0], "uv_size": [8, 8]}
+                        }
+                    }]
+                }]
+            }]
+        }"#;
+        let model = sector0_data::geo::parse_geo_json(json).expect("parse cube");
+        let baked = bake_geo_model(&model, 16.0);
+        assert_eq!(baked.indices.len(), 36);
+        for tri in baked.indices.as_chunks::<3>().0 {
+            let v0 = baked.vertices[tri[0] as usize];
+            let v1 = baked.vertices[tri[1] as usize];
+            let v2 = baked.vertices[tri[2] as usize];
+            let p0 = Vec3::from_array(v0.pos);
+            let p1 = Vec3::from_array(v1.pos);
+            let p2 = Vec3::from_array(v2.pos);
+            let n = Vec3::from_array(v0.normal);
+            let geom_n = (p1 - p0).cross(p2 - p0);
+            assert!(
+                geom_n.dot(n) > 0.0,
+                "triangle winding must be CCW outward for normal {n:?}, got cross {geom_n:?}"
+            );
+        }
+        // Check east (+X) received east UV (u in [16/64..24/64]) and west (-X) received west UV ([24/64..32/64]).
+        let east_v = baked
+            .vertices
+            .iter()
+            .find(|v| v.normal[0] > 0.5)
+            .expect("east face");
+        assert!(east_v.uv[0] >= 16.0 / 64.0 - 1e-4 && east_v.uv[0] <= 24.0 / 64.0 + 1e-4);
+        let west_v = baked
+            .vertices
+            .iter()
+            .find(|v| v.normal[0] < -0.5)
+            .expect("west face");
+        assert!(west_v.uv[0] >= 24.0 / 64.0 - 1e-4 && west_v.uv[0] <= 32.0 / 64.0 + 1e-4);
     }
 }

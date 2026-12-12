@@ -7,9 +7,10 @@ use bytemuck::{Pod, Zeroable};
 use glam::Mat4;
 use mcrs_minecraft_dimension_environment::environment::WeatherLevel;
 use mcrs_minecraft_render::sky::ExtractedSky;
-use mcrs_minecraft_render::{DeferredFrame, FrameView, WorldPass};
+use mcrs_minecraft_render::{CameraOrigin, DeferredFrame, FrameView, WorldPass};
 
-use crate::render::config::Sector0RenderConfig;
+use crate::render::atmosphere::Sector0AtmosphereState;
+use crate::render::config::{OpticsMode, Sector0RenderConfig};
 use crate::render::depth_copy::Sector0DepthCopy;
 use crate::render::light_cluster::{GpuLightCluster, MAX_LIGHTS_PER_TILE, run_light_cull};
 use crate::render::shadow_pass::ShadowAtlasGpu;
@@ -23,6 +24,8 @@ struct HdrLightingUniforms {
     light_flags: [u32; 4],
     sun_color_day: [f32; 4],
     sky_ambient: [f32; 4],
+    fog_color_density: [f32; 4],
+    fog_params: [f32; 4],
 }
 
 /// Full-resolution linear `Rgba16Float` HDR scene buffer produced by `hdr_lighting` and consumed
@@ -74,6 +77,9 @@ pub(crate) struct ExtractedHdrEnv {
     config: Sector0RenderConfig,
     wetness: f32,
     time_sec: f32,
+    cam_world_y: f32,
+    ground_mist_base_y: f32,
+    combat_haze: f32,
 }
 
 #[derive(Resource)]
@@ -116,6 +122,13 @@ fn extract_hdr_env(main: Res<MainWorld>, mut extracted: ResMut<ExtractedHdrEnv>)
         } else {
             0.0
         };
+    }
+    if let Some(atm) = main.get_resource::<Sector0AtmosphereState>() {
+        extracted.ground_mist_base_y = atm.ground_mist_base_y;
+        extracted.combat_haze = atm.combat_haze;
+    }
+    if let Some(origin) = main.get_resource::<CameraOrigin>() {
+        extracted.cam_world_y = (origin.section.y * 16) as f32 + origin.offset.y;
     }
     if let Some(time) = main.get_resource::<Time>() {
         extracted.time_sec = time.elapsed_secs();
@@ -345,7 +358,7 @@ pub(crate) fn run_hdr_lighting(
     let clip_from_rel = Mat4::from_cols_array(&frame_view.clip_from_relative.to_cols_array());
     let rel_from_clip = clip_from_rel.inverse();
 
-    let (sun_color, sky_amb, day_factor) = if let Some(sky) = sky.as_deref() {
+    let (sun_color, sky_amb, fog_rgb, day_factor) = if let Some(sky) = sky.as_deref() {
         let a = sky.uniform.angles[0];
         let day = if a.is_finite() {
             ((a.cos() + 0.20) / 1.20).clamp(0.0, 1.0)
@@ -365,9 +378,24 @@ pub(crate) fn run_hdr_lighting(
             clamp_f(sky.uniform.sky_light[1], 0.22, 0.95, 0.58),
             clamp_f(sky.uniform.sky_light[2], 0.30, 1.05, 0.78),
         ];
-        (warm, amb, day)
+        let fog = [
+            clamp_f(sky.uniform.fog[0], 0.05, 1.0, 0.52),
+            clamp_f(sky.uniform.fog[1], 0.06, 1.0, 0.68),
+            clamp_f(sky.uniform.fog[2], 0.08, 1.0, 0.86),
+        ];
+        (warm, amb, fog, day)
     } else {
-        ([1.05, 0.97, 0.86], [0.46, 0.58, 0.78], 1.0)
+        (
+            [1.05, 0.97, 0.86],
+            [0.46, 0.58, 0.78],
+            [0.52, 0.68, 0.86],
+            1.0,
+        )
+    };
+    let fog_density = if plan.enable_atmosphere && env.config.optics == OpticsMode::None {
+        0.0032
+    } else {
+        0.0
     };
 
     let u = HdrLightingUniforms {
@@ -392,6 +420,13 @@ pub(crate) fn run_hdr_lighting(
         ],
         sun_color_day: [sun_color[0], sun_color[1], sun_color[2], day_factor],
         sky_ambient: [sky_amb[0], sky_amb[1], sky_amb[2], env.wetness],
+        fog_color_density: [fog_rgb[0], fog_rgb[1], fog_rgb[2], fog_density],
+        fog_params: [
+            env.cam_world_y,
+            env.ground_mist_base_y,
+            env.wetness,
+            env.combat_haze,
+        ],
     };
     queue.write_buffer(&pipe.uniform_buffer, 0, bytemuck::bytes_of(&u));
 

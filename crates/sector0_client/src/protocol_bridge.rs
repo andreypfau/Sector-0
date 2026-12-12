@@ -1,9 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
+use std::sync::OnceLock;
+use std::time::Instant;
 
 use bevy::prelude::*;
 use flate2::read::ZlibDecoder;
-use glam::{DVec3, Vec3};
+use glam::{DVec3, Quat, Vec3};
 use mcrs_minecraft_network::client::ClientConnection;
 use mcrs_minecraft_network::event::{Received, Trigger, Triggers};
 use mcrs_minecraft_network::metrics::PlayTable;
@@ -252,6 +254,86 @@ pub fn decode_map_tile_chunk(msg: &MapTileChunkMsg) -> Option<DecodedSatTile> {
     })
 }
 
+/// Java `VehicleClientEntity` snapshot interpolation constants.
+pub const SERVER_TICK_NS: i64 = 50_000_000;
+pub const JITTER_BUFFER_NS: i64 = 85_000_000;
+pub const CLOCK_RESET_THRESHOLD_NS: i64 = 250_000_000;
+pub const CLOCK_DRIFT_GAIN: f64 = 0.05;
+pub const MAX_EXTRAPOLATION_NS: i64 = 45_000_000;
+pub const SNAPSHOT_RING_CAP: usize = 8;
+
+/// Process-wide monotonic nanosecond clock shared between packet ingest and frame sampling.
+#[must_use]
+pub fn monotonic_now_ns() -> i64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    let elapsed = EPOCH.get_or_init(Instant::now).elapsed();
+    elapsed.as_nanos().min(i64::MAX as u128) as i64
+}
+
+#[derive(Clone, Debug)]
+pub struct TimedVehicleSnapshot {
+    pub server_time_ns: i64,
+    pub pos: [f64; 3],
+    pub vel: [f32; 3],
+    pub hull_rot: Quat,
+    pub yaw_rad: f32,
+    pub pitch_rad: f32,
+    pub roll_rad: f32,
+    pub turret_yaw_rad: f32,
+    pub turret_pitch_rad: f32,
+    pub rcws_yaw_rad: f32,
+    pub rcws_pitch_rad: f32,
+    pub left_track_distance: f32,
+    pub right_track_distance: f32,
+    pub left_wheel_offsets: Vec<f32>,
+    pub right_wheel_offsets: Vec<f32>,
+    pub steer_angle_rad: f32,
+    pub deploy_progress: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct SampledVehiclePose {
+    pub valid: bool,
+    pub pos: [f64; 3],
+    pub hull_rot: Quat,
+    pub yaw_rad: f32,
+    pub pitch_rad: f32,
+    pub roll_rad: f32,
+    pub turret_yaw_rad: f32,
+    pub turret_pitch_rad: f32,
+    pub rcws_yaw_rad: f32,
+    pub rcws_pitch_rad: f32,
+    pub left_track_distance: f32,
+    pub right_track_distance: f32,
+    pub left_wheel_offsets: Vec<f32>,
+    pub right_wheel_offsets: Vec<f32>,
+    pub steer_angle_rad: f32,
+    pub deploy_progress: f32,
+}
+
+impl Default for SampledVehiclePose {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            pos: [0.0; 3],
+            hull_rot: Quat::IDENTITY,
+            yaw_rad: 0.0,
+            pitch_rad: 0.0,
+            roll_rad: 0.0,
+            turret_yaw_rad: 0.0,
+            turret_pitch_rad: 0.0,
+            rcws_yaw_rad: 0.0,
+            rcws_pitch_rad: 0.0,
+            left_track_distance: 0.0,
+            right_track_distance: 0.0,
+            left_wheel_offsets: Vec::new(),
+            right_wheel_offsets: Vec::new(),
+            steer_angle_rad: 0.0,
+            deploy_progress: 0.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ClientVehicleRecord {
     pub vehicle_id: u32,
@@ -313,6 +395,9 @@ pub struct ClientVehicleRecord {
     pub main_recoil_elapsed_s: f32,
     pub rcws_recoil_elapsed_s: f32,
     pub turret_angular_vel_rad_s: f32,
+    pub snapshots: VecDeque<TimedVehicleSnapshot>,
+    pub clock_offset_ns: Option<i64>,
+    pub sampled: SampledVehiclePose,
 }
 
 impl Default for ClientVehicleRecord {
@@ -377,6 +462,9 @@ impl Default for ClientVehicleRecord {
             main_recoil_elapsed_s: 10.0,
             rcws_recoil_elapsed_s: 10.0,
             turret_angular_vel_rad_s: 0.0,
+            snapshots: VecDeque::with_capacity(SNAPSHOT_RING_CAP),
+            clock_offset_ns: None,
+            sampled: SampledVehiclePose::default(),
         }
     }
 }
@@ -447,6 +535,10 @@ impl From<&VehicleSpawnMsg> for ClientVehicleRecord {
 
 impl ClientVehicleRecord {
     pub fn apply_state(&mut self, msg: &VehicleStateMsg) {
+        self.apply_state_at(msg, monotonic_now_ns());
+    }
+
+    pub fn apply_state_at(&mut self, msg: &VehicleStateMsg, now_ns: i64) {
         let prev_tyaw = self.turret_yaw_rad;
         let prev_tpitch = self.turret_pitch_rad;
         self.prev_pos = self.pos;
@@ -559,13 +651,182 @@ impl ClientVehicleRecord {
         self.headlights_on = (msg.flags & FLAG_HEADLIGHTS) != 0;
         self.last_tick = msg.tick;
         self.state_interp_t = 0.0;
+
+        let server_time_ns = i64::from(msg.tick).saturating_mul(SERVER_TICK_NS);
+        match self.clock_offset_ns {
+            None => {
+                self.clock_offset_ns = Some(server_time_ns.saturating_sub(now_ns));
+            }
+            Some(offset) => {
+                let est_server_ns = now_ns.saturating_add(offset);
+                let err = server_time_ns.saturating_sub(est_server_ns);
+                if err.abs() > CLOCK_RESET_THRESHOLD_NS {
+                    self.clock_offset_ns = Some(server_time_ns.saturating_sub(now_ns));
+                    self.snapshots.clear();
+                } else {
+                    let drift = (err as f64 * CLOCK_DRIFT_GAIN).round() as i64;
+                    self.clock_offset_ns = Some(offset.saturating_add(drift));
+                }
+            }
+        }
+
+        let hull_rot = Quat::from_euler(
+            glam::EulerRot::YXZ,
+            self.yaw_rad,
+            self.pitch_rad,
+            self.roll_rad,
+        )
+        .normalize();
+        let snap = TimedVehicleSnapshot {
+            server_time_ns,
+            pos: self.pos,
+            vel: self.vel,
+            hull_rot,
+            yaw_rad: self.yaw_rad,
+            pitch_rad: self.pitch_rad,
+            roll_rad: self.roll_rad,
+            turret_yaw_rad: self.turret_yaw_rad,
+            turret_pitch_rad: self.turret_pitch_rad,
+            rcws_yaw_rad: self.rcws_yaw_rad,
+            rcws_pitch_rad: self.rcws_pitch_rad,
+            left_track_distance: self.left_track_distance,
+            right_track_distance: self.right_track_distance,
+            left_wheel_offsets: self.left_wheel_offsets.clone(),
+            right_wheel_offsets: self.right_wheel_offsets.clone(),
+            steer_angle_rad: self.steer_angle_rad,
+            deploy_progress: self.deploy_progress,
+        };
+        if let Some(back) = self.snapshots.back_mut()
+            && back.server_time_ns >= server_time_ns
+        {
+            *back = snap;
+        } else {
+            self.snapshots.push_back(snap);
+            while self.snapshots.len() > SNAPSHOT_RING_CAP {
+                self.snapshots.pop_front();
+            }
+        }
+    }
+
+    /// Samples this vehicle's snapshot ring at a single per-frame monotonic render timestamp so
+    /// camera, hull, turret, suspension and tracks read the exact same frozen pose.
+    pub fn sample_at(&mut self, now_ns: i64) {
+        if self.snapshots.is_empty() {
+            self.sampled.valid = false;
+            return;
+        }
+        let offset = self.clock_offset_ns.unwrap_or(0);
+        let render_server_ns = now_ns
+            .saturating_add(offset)
+            .saturating_sub(JITTER_BUFFER_NS);
+
+        let first = &self.snapshots[0];
+        let last = &self.snapshots[self.snapshots.len() - 1];
+
+        if render_server_ns <= first.server_time_ns || self.snapshots.len() == 1 {
+            self.sampled = Self::sampled_from_snapshot(first, 0.0);
+            return;
+        }
+        if render_server_ns >= last.server_time_ns {
+            let extra_ns = (render_server_ns - last.server_time_ns).clamp(0, MAX_EXTRAPOLATION_NS);
+            self.sampled = Self::sampled_from_snapshot(last, extra_ns as f64 * 1e-9);
+            return;
+        }
+
+        // Find bracketing snapshots [a, b] where a.server_time_ns <= render_server_ns <= b.server_time_ns.
+        let mut idx = 0usize;
+        while idx + 2 < self.snapshots.len()
+            && self.snapshots[idx + 1].server_time_ns <= render_server_ns
+        {
+            idx += 1;
+        }
+        let a = &self.snapshots[idx];
+        let b = &self.snapshots[idx + 1];
+        let span = (b.server_time_ns - a.server_time_ns).max(1) as f64;
+        let alpha_f64 = ((render_server_ns - a.server_time_ns) as f64 / span).clamp(0.0, 1.0);
+        let alpha = alpha_f64 as f32;
+
+        let pos = [
+            a.pos[0] + (b.pos[0] - a.pos[0]) * alpha_f64,
+            a.pos[1] + (b.pos[1] - a.pos[1]) * alpha_f64,
+            a.pos[2] + (b.pos[2] - a.pos[2]) * alpha_f64,
+        ];
+        let b_rot = if a.hull_rot.dot(b.hull_rot) < 0.0 {
+            -b.hull_rot
+        } else {
+            b.hull_rot
+        };
+        let hull_rot = a.hull_rot.slerp(b_rot, alpha).normalize();
+        let lerp_slice = |sa: &[f32], sb: &[f32]| -> Vec<f32> {
+            let n = sa.len().max(sb.len());
+            (0..n)
+                .map(|i| {
+                    let va = sa.get(i).copied().unwrap_or(0.0);
+                    let vb = sb.get(i).copied().unwrap_or(va);
+                    va + (vb - va) * alpha
+                })
+                .collect()
+        };
+
+        self.sampled = SampledVehiclePose {
+            valid: true,
+            pos,
+            hull_rot,
+            yaw_rad: lerp_angle(a.yaw_rad, b.yaw_rad, alpha),
+            pitch_rad: lerp_angle(a.pitch_rad, b.pitch_rad, alpha),
+            roll_rad: lerp_angle(a.roll_rad, b.roll_rad, alpha),
+            turret_yaw_rad: lerp_angle(a.turret_yaw_rad, b.turret_yaw_rad, alpha),
+            turret_pitch_rad: lerp_angle(a.turret_pitch_rad, b.turret_pitch_rad, alpha),
+            rcws_yaw_rad: lerp_angle(a.rcws_yaw_rad, b.rcws_yaw_rad, alpha),
+            rcws_pitch_rad: lerp_angle(a.rcws_pitch_rad, b.rcws_pitch_rad, alpha),
+            left_track_distance: a.left_track_distance
+                + (b.left_track_distance - a.left_track_distance) * alpha,
+            right_track_distance: a.right_track_distance
+                + (b.right_track_distance - a.right_track_distance) * alpha,
+            left_wheel_offsets: lerp_slice(&a.left_wheel_offsets, &b.left_wheel_offsets),
+            right_wheel_offsets: lerp_slice(&a.right_wheel_offsets, &b.right_wheel_offsets),
+            steer_angle_rad: a.steer_angle_rad + (b.steer_angle_rad - a.steer_angle_rad) * alpha,
+            deploy_progress: a.deploy_progress + (b.deploy_progress - a.deploy_progress) * alpha,
+        };
+    }
+
+    fn sampled_from_snapshot(snap: &TimedVehicleSnapshot, extra_s: f64) -> SampledVehiclePose {
+        let speed_sq =
+            snap.vel[0] * snap.vel[0] + snap.vel[1] * snap.vel[1] + snap.vel[2] * snap.vel[2];
+        let pos = if extra_s > 0.0 && speed_sq < 3600.0 {
+            [
+                snap.pos[0] + f64::from(snap.vel[0]) * extra_s,
+                snap.pos[1] + f64::from(snap.vel[1]) * extra_s,
+                snap.pos[2] + f64::from(snap.vel[2]) * extra_s,
+            ]
+        } else {
+            snap.pos
+        };
+        SampledVehiclePose {
+            valid: true,
+            pos,
+            hull_rot: snap.hull_rot,
+            yaw_rad: snap.yaw_rad,
+            pitch_rad: snap.pitch_rad,
+            roll_rad: snap.roll_rad,
+            turret_yaw_rad: snap.turret_yaw_rad,
+            turret_pitch_rad: snap.turret_pitch_rad,
+            rcws_yaw_rad: snap.rcws_yaw_rad,
+            rcws_pitch_rad: snap.rcws_pitch_rad,
+            left_track_distance: snap.left_track_distance,
+            right_track_distance: snap.right_track_distance,
+            left_wheel_offsets: snap.left_wheel_offsets.clone(),
+            right_wheel_offsets: snap.right_wheel_offsets.clone(),
+            steer_angle_rad: snap.steer_angle_rad,
+            deploy_progress: snap.deploy_progress,
+        }
     }
 
     pub fn advance_timers(&mut self, dt_s: f32) {
         if !dt_s.is_finite() || dt_s <= 0.0 {
             return;
         }
-        // Server ticks at 20 Hz (0.05s); advance interpolation fraction smoothly toward 1.0.
+        // Server ticks at 20 Hz (0.05s); advance fallback interpolation fraction toward 1.0.
         self.state_interp_t = (self.state_interp_t + dt_s * 20.0).min(1.0);
         self.main_recoil_elapsed_s = (self.main_recoil_elapsed_s + dt_s).min(10.0);
         self.rcws_recoil_elapsed_s = (self.rcws_recoil_elapsed_s + dt_s).min(10.0);
@@ -578,6 +839,9 @@ impl ClientVehicleRecord {
     }
 
     pub fn smooth_pos(&self) -> [f64; 3] {
+        if self.sampled.valid {
+            return self.sampled.pos;
+        }
         let t = f64::from(self.state_interp_t.clamp(0.0, 1.0));
         [
             self.prev_pos[0] + (self.pos[0] - self.prev_pos[0]) * t,
@@ -586,19 +850,44 @@ impl ClientVehicleRecord {
         ]
     }
 
+    pub fn smooth_hull_quat(&self) -> Quat {
+        if self.sampled.valid {
+            return self.sampled.hull_rot;
+        }
+        Quat::from_euler(
+            glam::EulerRot::YXZ,
+            self.smooth_yaw_rad(),
+            self.smooth_pitch_rad(),
+            self.smooth_roll_rad(),
+        )
+        .normalize()
+    }
+
     pub fn smooth_yaw_rad(&self) -> f32 {
+        if self.sampled.valid {
+            return self.sampled.yaw_rad;
+        }
         lerp_angle(self.prev_yaw_rad, self.yaw_rad, self.state_interp_t)
     }
 
     pub fn smooth_pitch_rad(&self) -> f32 {
+        if self.sampled.valid {
+            return self.sampled.pitch_rad;
+        }
         lerp_angle(self.prev_pitch_rad, self.pitch_rad, self.state_interp_t)
     }
 
     pub fn smooth_roll_rad(&self) -> f32 {
+        if self.sampled.valid {
+            return self.sampled.roll_rad;
+        }
         lerp_angle(self.prev_roll_rad, self.roll_rad, self.state_interp_t)
     }
 
     pub fn smooth_turret_yaw_rad(&self) -> f32 {
+        if self.sampled.valid {
+            return self.sampled.turret_yaw_rad;
+        }
         lerp_angle(
             self.prev_turret_yaw_rad,
             self.turret_yaw_rad,
@@ -607,6 +896,9 @@ impl ClientVehicleRecord {
     }
 
     pub fn smooth_turret_pitch_rad(&self) -> f32 {
+        if self.sampled.valid {
+            return self.sampled.turret_pitch_rad;
+        }
         lerp_angle(
             self.prev_turret_pitch_rad,
             self.turret_pitch_rad,
@@ -615,6 +907,9 @@ impl ClientVehicleRecord {
     }
 
     pub fn smooth_rcws_yaw_rad(&self) -> f32 {
+        if self.sampled.valid {
+            return self.sampled.rcws_yaw_rad;
+        }
         lerp_angle(
             self.prev_rcws_yaw_rad,
             self.rcws_yaw_rad,
@@ -623,11 +918,62 @@ impl ClientVehicleRecord {
     }
 
     pub fn smooth_rcws_pitch_rad(&self) -> f32 {
+        if self.sampled.valid {
+            return self.sampled.rcws_pitch_rad;
+        }
         lerp_angle(
             self.prev_rcws_pitch_rad,
             self.rcws_pitch_rad,
             self.state_interp_t,
         )
+    }
+
+    pub fn smooth_left_track_distance(&self) -> f32 {
+        if self.sampled.valid {
+            self.sampled.left_track_distance
+        } else {
+            self.left_track_distance
+        }
+    }
+
+    pub fn smooth_right_track_distance(&self) -> f32 {
+        if self.sampled.valid {
+            self.sampled.right_track_distance
+        } else {
+            self.right_track_distance
+        }
+    }
+
+    pub fn smooth_left_wheel_offsets(&self) -> &[f32] {
+        if self.sampled.valid {
+            &self.sampled.left_wheel_offsets
+        } else {
+            &self.left_wheel_offsets
+        }
+    }
+
+    pub fn smooth_right_wheel_offsets(&self) -> &[f32] {
+        if self.sampled.valid {
+            &self.sampled.right_wheel_offsets
+        } else {
+            &self.right_wheel_offsets
+        }
+    }
+
+    pub fn smooth_steer_angle_rad(&self) -> f32 {
+        if self.sampled.valid {
+            self.sampled.steer_angle_rad
+        } else {
+            self.steer_angle_rad
+        }
+    }
+
+    pub fn smooth_deploy_progress(&self) -> f32 {
+        if self.sampled.valid {
+            self.sampled.deploy_progress
+        } else {
+            self.deploy_progress
+        }
     }
 
     pub fn speed_mps(&self) -> f32 {
@@ -1403,5 +1749,77 @@ mod tests {
             },
         ));
         assert!(!ws.uavs.contains_key(&42));
+    }
+
+    #[test]
+    fn jitter_buffer_smoothly_interpolates_hull_quat_tracks_and_wheels() {
+        let mut rec = ClientVehicleRecord {
+            vehicle_id: 9,
+            spec_id: "m1a2_sepv3_abrams".to_owned(),
+            ..ClientVehicleRecord::default()
+        };
+        let mk_msg = |tick: u32, z: f64, yaw: f32, track: f32, wheel: f32| VehicleStateMsg {
+            vehicle_id: 9,
+            tick,
+            pos: [0.0, -60.0, z],
+            vel: [0.0, 0.0, -10.0],
+            yaw_rad: yaw,
+            pitch_rad: 0.0,
+            roll_rad: 0.0,
+            turret_yaw_rad: 0.25 * (tick as f32),
+            turret_pitch_rad: 0.0,
+            rcws_yaw_rad: 0.0,
+            rcws_pitch_rad: 0.0,
+            gear: 3,
+            engine_rpm: 2000.0,
+            left_wheel_offsets: vec![wheel],
+            right_wheel_offsets: vec![wheel],
+            left_track_distance: track,
+            right_track_distance: track,
+            left_slip: 0.0,
+            right_slip: 0.0,
+            barrel_heat: vec![],
+            lrf_distance_m: None,
+            lrf_zero_m: None,
+            reload_progress: 1.0,
+            crew_swap_timer_s: None,
+            flags: 0,
+            ext_flags: 0,
+            selected_ammo_slot: 0,
+            loaded_ammo_slot: 0,
+            bustle_ammo_count: 18,
+            hull_ammo_count: 0,
+            per_slot_ammo: vec![18],
+            mg_mag_ammo: vec![],
+            mg_reserve_ammo: vec![],
+            mg_reload_progress: vec![],
+            smoke_charges: 4,
+            fpe_charges: 2,
+            crew_alive_mask: 0x0F,
+            module_health: vec![],
+            repair_progress: 0.0,
+            deploy_progress: 0.0,
+            steer_angle_rad: 0.1 * (tick as f32),
+            pod_reload_progress: 0.0,
+            destroyed_deco_mask: 0,
+            era_depleted_mask: 0,
+            active_charge_index: 0,
+            remaining_salvo_rounds: 0,
+            rocket_tube_mask: 0,
+        };
+        // Feed 4 ticks spaced 50 ms apart starting at t=1.0 s.
+        rec.apply_state_at(&mk_msg(10, 0.0, 0.0, 0.0, 0.0), 1_000_000_000);
+        rec.apply_state_at(&mk_msg(11, -0.5, 0.2, 1.0, 0.4), 1_050_000_000);
+        rec.apply_state_at(&mk_msg(12, -1.0, 0.4, 2.0, 0.8), 1_100_000_000);
+        rec.apply_state_at(&mk_msg(13, -1.5, 0.6, 3.0, 1.2), 1_150_000_000);
+
+        // At now_ns = 1_160_000_000 -> render_server = 13*50ms + 10ms - 85ms = 11.5 * 50ms -> halfway between tick 11 and 12!
+        rec.sample_at(1_160_000_000);
+        assert!(rec.sampled.valid);
+        assert!((rec.smooth_pos()[2] - (-0.75)).abs() < 0.05);
+        assert!((rec.smooth_left_track_distance() - 1.5).abs() < 0.1);
+        assert!((rec.smooth_left_wheel_offsets()[0] - 0.6).abs() < 0.05);
+        let q = rec.smooth_hull_quat();
+        assert!(q.is_normalized());
     }
 }

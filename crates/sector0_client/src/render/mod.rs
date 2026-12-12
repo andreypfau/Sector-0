@@ -12,6 +12,7 @@ pub mod shadow_pass;
 pub mod vfx_pass;
 pub mod viewmodel_pass;
 pub mod water_pass;
+pub mod xray_pip;
 
 use std::path::PathBuf;
 
@@ -31,6 +32,7 @@ use self::shadow_pass::Sector0ShadowPassPlugin;
 use self::vfx_pass::Sector0VfxPassPlugin;
 use self::viewmodel_pass::Sector0ViewmodelPlugin;
 use self::water_pass::Sector0WaterRenderPlugin;
+use self::xray_pip::Sector0XRayPipPlugin;
 
 /// `DrawMask` bits 0..=3 keep opaque + cutout terrain while masking bits 4..=5 (`Pass::Translucent`).
 pub const DRAW_MASK_OPAQUE_ONLY: u32 = 0x0F;
@@ -70,6 +72,7 @@ impl Plugin for Sector0GraphicsPlugin {
             Sector0VfxPassPlugin,
             Sector0ViewmodelPlugin,
             Sector0PostChainPlugin,
+            Sector0XRayPipPlugin,
             Sector0Hud2dPlugin,
         ));
     }

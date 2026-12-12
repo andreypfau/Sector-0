@@ -1,4 +1,4 @@
-// Sector-0 native 2D HUD & military optics reticle shader (1-draw-call batched quads + 5x7 font atlas + aperture).
+// Sector-0 native 2D HUD, military optics reticle & 3D X-Ray / Own-Tank PiP composite shader.
 
 struct HudUniforms {
     viewport: vec4<f32>, // (width, height, inv_w, inv_h)
@@ -9,7 +9,7 @@ struct HudVertex {
     @location(0) pos_px: vec2<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) color: vec4<f32>, // perceptual sRGB RGBA
-    @location(3) mode: f32,        // 0.0 = solid, 1.0 = glyph atlas, 2.0 = circular aperture mask
+    @location(3) mode: f32,        // 0=solid, 1=font, 2=optics aperture, 3=own-tank 3D PiP, 4=X-Ray hitcam 3D PiP
 }
 
 struct VsOut {
@@ -23,6 +23,9 @@ struct VsOut {
 @group(0) @binding(0) var<uniform> u: HudUniforms;
 @group(0) @binding(1) var font_tex: texture_2d<f32>;
 @group(0) @binding(2) var font_samp: sampler;
+@group(0) @binding(3) var own_pip_tex: texture_2d<f32>;
+@group(0) @binding(4) var hit_pip_tex: texture_2d<f32>;
+@group(0) @binding(5) var pip_samp: sampler;
 
 @vertex
 fn vs_main(v: HudVertex) -> VsOut {
@@ -39,24 +42,47 @@ fn vs_main(v: HudVertex) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    if (in.mode > 3.5) {
+        // Mode 4: 3D X-Ray Hitcam offscreen PiP (already linear via Rgba8UnormSrgb).
+        let s = textureSampleLevel(hit_pip_tex, pip_samp, in.uv, 0.0);
+        let a = s.a * in.color.a;
+        if (a <= 0.004) {
+            discard;
+        }
+        return vec4<f32>(s.rgb, a);
+    }
+
+    if (in.mode > 2.5) {
+        // Mode 3: 3D Own-Tank Module Status Hologram offscreen PiP (un-premultiply Fresnel alpha).
+        let s = textureSampleLevel(own_pip_tex, pip_samp, in.uv, 0.0);
+        let a = s.a * in.color.a;
+        if (a <= 0.004) {
+            discard;
+        }
+        return vec4<f32>(s.rgb / max(s.a, 0.001), a);
+    }
+
     let lin_rgb = pow(max(in.color.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
     var alpha = in.color.a;
 
     if (in.mode > 1.5) {
-        // Mode 2: Circular 1P optics black aperture + subtle sensor scanlines inside circle.
+        // Mode 2: 100% opaque jet-black circular optics aperture + crisp metallic housing bevel + scanlines.
         let d = length(in.px - u.aperture.xy);
         let r = u.aperture.z;
-        let edge = smoothstep(r - 2.0, r + 1.5, d);
-        let scan = select(0.0, (sin(in.px.y * 1.57) * 0.5 + 0.5) * u.aperture.w, d < r);
-        let a = clamp(max(edge, scan), 0.0, 1.0) * alpha;
+        let outer_mask = smoothstep(r - 1.2, r + 1.2, d);
+        let bevel = exp(-pow((d - r) * 0.65, 2.0));
+        let scan = select(0.0, (sin(in.px.y * 1.57) * 0.5 + 0.5) * u.aperture.w, d < r - 1.0);
+        let a = clamp(max(max(outer_mask, bevel * 0.92), scan), 0.0, 1.0) * alpha;
         if (a <= 0.002) {
             discard;
         }
-        return vec4<f32>(lin_rgb, a);
+        let bevel_lin = vec3<f32>(0.018, 0.024, 0.032);
+        let rgb = mix(lin_rgb, bevel_lin, bevel * (1.0 - outer_mask * 0.7));
+        return vec4<f32>(rgb, a);
     }
 
     if (in.mode > 0.5) {
-        let cov = textureSample(font_tex, font_samp, in.uv).r;
+        let cov = textureSampleLevel(font_tex, font_samp, in.uv, 0.0).r;
         alpha = alpha * cov;
         if (alpha <= 0.01) {
             discard;

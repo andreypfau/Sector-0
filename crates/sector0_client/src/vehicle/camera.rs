@@ -9,14 +9,13 @@ use mcrs_minecraft_entity_visual::CameraMode;
 use mcrs_minecraft_render::CameraOrigin;
 use sector0_data::vehicle::{SeatRole, VehicleSpec};
 
-use crate::protocol_bridge::{ClientVehicleRecord, Sector0ClientWorldState};
+use crate::protocol_bridge::{ClientVehicleRecord, Sector0ClientWorldState, monotonic_now_ns};
 use crate::vehicle::catalog::{VehicleSpecCatalog, find_optic_for_seat, find_seat};
 use crate::vehicle::control::{
     MAX_GUNNER_LEAD_PITCH_DEG, MAX_GUNNER_LEAD_YAW_DEG, VehicleCameraMode, VehicleControlState,
     mc_look_dir, raycast_solid_voxels, vehicle_hull_quat,
 };
 
-const PIVOT_DAMPING_HZ: f32 = 16.0;
 const CAMERA_WALL_PULLBACK_M: f32 = 0.28;
 
 /// Converts a unit world-space direction into Minecraft `(yaw_deg, pitch_deg)` matching
@@ -132,11 +131,19 @@ pub fn evaluate_camera_shake(trauma: f32, time_s: f32) -> (f32, f32, f32) {
     (yaw, pitch, roll)
 }
 
+/// Freezes all vehicles' jitter-buffered render poses once per frame before camera placement and
+/// render extraction so the camera and hull mesh read the exact same timestamp.
+pub fn sample_vehicles_for_frame(mut world_state: ResMut<Sector0ClientWorldState>) {
+    let now_ns = monotonic_now_ns();
+    for rec in world_state.vehicles.values_mut() {
+        rec.sample_at(now_ns);
+    }
+}
+
 /// Overrides `PlayerCamera` strictly after `mcrs::camera::place_camera` and `TransformSystems::Propagate`
 /// (and strictly before `CameraUpdateSystems`) when the local player is seated in a vehicle.
 #[allow(clippy::too_many_arguments)]
 pub fn override_vehicle_camera(
-    time: Res<Time>,
     fov_options: Option<Res<FovOptions>>,
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
@@ -175,7 +182,6 @@ pub fn override_vehicle_camera(
         .seated_seat_id
         .clone()
         .unwrap_or_else(|| "driver_main".to_owned());
-    let dt = time.delta_secs().clamp(0.0, 0.1);
     let (shake_yaw, shake_pitch, shake_roll) =
         evaluate_camera_shake(ctrl.camera_shake_trauma, ctrl.shake_time_s);
 
@@ -247,20 +253,13 @@ pub fn override_vehicle_camera(
         )
     } else {
         ctrl.prev_cab_hull_yaw_deg = None;
-        // 3P Orbit (Back or Front) with damped pivot + voxel wall pullback.
+        // 3P Orbit anchored directly to the frozen per-frame hull turret pivot (zero relative lag).
         let hull_pos = DVec3::from_array(rec.smooth_pos());
         let hull_rot = vehicle_hull_quat(rec);
-        let target_pivot = if rec.smooth_roll_rad().abs() > 0.45 {
+        let pivot = if rec.smooth_roll_rad().abs() > 0.45 {
             hull_pos + DVec3::Y * 2.6
         } else {
-            hull_pos + (hull_rot * Vec3::new(0.0, 3.3, 0.0)).as_dvec3()
-        };
-        let pivot = match ctrl.damped_orbit_pivot {
-            Some(prev) if prev.distance_squared(target_pivot) <= 16.0 => {
-                let alpha = f64::from(1.0 - (-PIVOT_DAMPING_HZ * dt).exp());
-                prev.lerp(target_pivot, alpha)
-            }
-            _ => target_pivot,
+            hull_pos + (hull_rot * Vec3::new(0.0, 3.35, -0.1875)).as_dvec3()
         };
         ctrl.damped_orbit_pivot = Some(pivot);
 
@@ -320,7 +319,8 @@ pub fn override_vehicle_camera(
 pub fn register_vehicle_camera(app: &mut App) {
     app.add_systems(
         PostUpdate,
-        override_vehicle_camera
+        (sample_vehicles_for_frame, override_vehicle_camera)
+            .chain()
             .after(TransformSystems::Propagate)
             .before(CameraUpdateSystems),
     );

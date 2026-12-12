@@ -1,3 +1,4 @@
+pub mod anim;
 pub mod catalog;
 pub mod control;
 pub mod state;

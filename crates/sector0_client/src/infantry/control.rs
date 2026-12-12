@@ -251,10 +251,14 @@ pub fn poll_infantry_controls(
         inf.tactical_optimistic_s = (inf.tactical_optimistic_s - dt).max(0.0);
     }
     let active_ws = active_weapon_state(&world_state, &inf).cloned();
-    // Weapon draw & reload foley audio on authoritative weapon/reload transitions.
+    // Weapon draw & reload foley audio + animation timelines on authoritative transitions.
+    inf.draw_elapsed_s = (inf.draw_elapsed_s + dt).min(5.0);
+    inf.fire_anim_s = (inf.fire_anim_s + dt).min(5.0);
+    inf.fov_punch_deg *= (-16.0 * dt).exp();
     if let Some(ref ws) = active_ws {
         if ws.weapon_id != inf.last_weapon_id {
             inf.last_weapon_id = ws.weapon_id.clone();
+            inf.draw_elapsed_s = 0.0;
             let draw_sfx = if ws.weapon_id.starts_with("ak") {
                 "weapon/tarkov_ak_draw.ogg"
             } else if ws.weapon_id.starts_with("m4") || ws.weapon_id.starts_with("mk18") {
@@ -273,6 +277,16 @@ pub fn poll_infantry_controls(
             sound_requests.write(PlaySoundRequest {
                 relative_path: draw_sfx.to_owned(),
             });
+        }
+        if ws.reload_state != 0 {
+            if inf.last_reload_state == 0 {
+                inf.reload_elapsed_s = 0.0;
+                inf.reload_is_empty = ws.reload_state == 2 || ws.chamber_ammo_id == 0;
+            } else {
+                inf.reload_elapsed_s = (inf.reload_elapsed_s + dt).min(4.0);
+            }
+        } else {
+            inf.reload_elapsed_s = 0.0;
         }
         if ws.reload_state != inf.last_reload_state {
             let pistol = catalog.is_pistol(&ws.weapon_id);
@@ -305,6 +319,7 @@ pub fn poll_infantry_controls(
     } else {
         inf.last_weapon_id.clear();
         inf.last_reload_state = 0;
+        inf.reload_elapsed_s = 0.0;
     }
 
     if let Some(q_tac) = inf.qa.force_tactical_mode {
@@ -513,20 +528,57 @@ pub fn poll_infantry_controls(
         (*ptf, on_ground)
     });
 
-    // Walk bob phase & prone crawl foley from WASD movement.
-    let moving_wasd = interactive
-        && (keys.pressed(KeyCode::KeyW)
-            || keys.pressed(KeyCode::KeyS)
-            || keys.pressed(KeyCode::KeyA)
-            || keys.pressed(KeyCode::KeyD));
-    if moving_wasd {
-        let speed_mul = if keys.pressed(KeyCode::ControlLeft) {
-            11.0
+    // Walk bob phase, smooth bob strength ramp, sprint cross-chest blend, strafe lean & vertical jump/land lag.
+    let reloading_now = active_ws.as_ref().is_some_and(|w| w.reload_state != 0);
+    let moving_wasd = inf.qa.force_walk
+        || inf.qa.force_sprint
+        || (interactive
+            && (keys.pressed(KeyCode::KeyW)
+                || keys.pressed(KeyCode::KeyS)
+                || keys.pressed(KeyCode::KeyA)
+                || keys.pressed(KeyCode::KeyD)));
+    let want_sprint = inf.qa.force_sprint
+        || (interactive
+            && keys.pressed(KeyCode::KeyW)
+            && keys.pressed(KeyCode::ControlLeft)
+            && inf.stance == PlayerStance::Standing
+            && !reloading_now
+            && !buttons.pressed(MouseButton::Right));
+    let target_bob = if moving_wasd { 1.0 } else { 0.0 };
+    inf.walk_bob_strength += (target_bob - inf.walk_bob_strength) * (1.0 - (-8.5 * dt).exp());
+    let target_sprint = if want_sprint { 1.0 } else { 0.0 };
+    inf.sprint_blend_01 += (target_sprint - inf.sprint_blend_01) * (1.0 - (-9.5 * dt).exp());
+
+    let strafe_input = if interactive {
+        (if keys.pressed(KeyCode::KeyD) {
+            1.0
         } else {
-            7.5
+            0.0
+        }) - (if keys.pressed(KeyCode::KeyA) {
+            1.0
+        } else {
+            0.0
+        })
+    } else {
+        0.0
+    };
+    let target_lean = -strafe_input * 2.8;
+    inf.strafe_lean_deg += (target_lean - inf.strafe_lean_deg) * (1.0 - (-10.0 * dt).exp());
+
+    if let Some((ptf, _)) = player_info {
+        let vy = match inf.prev_player_y {
+            Some(py) if dt > 1e-4 => ((ptf.translation.y - py) as f32 / dt).clamp(-10.0, 10.0),
+            _ => 0.0,
         };
+        inf.prev_player_y = Some(ptf.translation.y);
+        let target_vlag = (-vy * 0.0055).clamp(-0.032, 0.032);
+        inf.vertical_lag_m += (target_vlag - inf.vertical_lag_m) * (1.0 - (-12.0 * dt).exp());
+    }
+
+    if inf.walk_bob_strength > 0.02 {
+        let speed_mul = 7.6 + inf.sprint_blend_01 * 4.2;
         inf.walk_bob_phase = (inf.walk_bob_phase + dt * speed_mul) % std::f32::consts::TAU;
-        if inf.stance == PlayerStance::Prone {
+        if moving_wasd && inf.stance == PlayerStance::Prone {
             inf.crawl_sfx_timer_s -= dt;
             if inf.crawl_sfx_timer_s <= 0.0 {
                 inf.crawl_sfx_timer_s = 0.55;
@@ -952,7 +1004,9 @@ pub fn poll_infantry_controls(
                             obstruction_q: (inf.obstruction_01 * 255.0).round() as u8,
                         }),
                     );
-                    inf.trigger_recoil_kick(&ws.weapon_id, &catalog, 1.0);
+                    let suppressed = !ws.equipped_attachments[1].is_empty()
+                        && ws.equipped_attachments[1].contains("supp");
+                    inf.trigger_recoil_kick_ex(&ws.weapon_id, &catalog, 1.0, suppressed);
                 }
             }
         }
@@ -976,13 +1030,15 @@ pub fn poll_infantry_controls(
 
     // Evaluate 1P viewmodel pose for rendering.
     if let Some(ref ws) = active_ws {
-        inf.viewmodel_pose = compute_viewmodel_pose(
+        let mut pose = compute_viewmodel_pose(
             &ws.weapon_id,
             &ws.equipped_attachments[0],
             ws.reload_state,
             &inf,
             &catalog,
         );
+        pose.anim.fire_mode_auto = ws.fire_mode == 1;
+        inf.viewmodel_pose = pose;
     }
 }
 
@@ -1237,49 +1293,61 @@ pub fn handle_infantry_server_events(
             }
             ServerMessage::WeaponBulletImpact(imp) => {
                 if imp.pos.iter().all(|v| v.is_finite()) {
-                    decals.push(DecalEntry {
-                        pos_world: imp.pos,
-                        yaw_rad: (imp.pos[0] * 2.3 + imp.pos[2] * 3.7) as f32,
-                        normal: imp.normal,
-                        half_extents: [0.10, 0.10, 0.10],
-                        kind: DecalKind::BulletHole,
-                        color: [0.04, 0.04, 0.045],
-                        alpha: 0.85,
-                        seed: 0.5,
-                        support_block: None,
-                    });
-                    let n = Vec3::from_array(imp.normal).normalize_or_zero();
-                    let kind = if imp.material_class == 6 {
-                        ParticleKind::Spark
-                    } else {
-                        ParticleKind::Smoke
-                    };
-                    let col = if imp.material_class == 6 {
-                        [3.5, 2.2, 0.8]
-                    } else {
-                        [0.42, 0.39, 0.34]
-                    };
-                    for i in 0..6 {
-                        let spread = Vec3::new(
-                            ((i as f32 * 1.7).sin()) * 0.45,
-                            0.35 + (i as f32 * 0.12),
-                            ((i as f32 * 2.3).cos()) * 0.45,
-                        );
-                        let vel = (n * 2.4 + spread) * 1.8;
-                        vfx.push(Particle {
+                    // Solid-surface decal guard: NO bullet-hole decals on glass(3), foliage(4), water(7), or flesh(8).
+                    if !matches!(imp.material_class, 3 | 4 | 7 | 8) {
+                        let hole_col = match imp.material_class {
+                            1 => [0.09, 0.06, 0.03],  // wood
+                            2 => [0.05, 0.04, 0.025], // dirt
+                            6 => [0.16, 0.16, 0.18],  // metal dent
+                            _ => [0.035, 0.035, 0.04],
+                        };
+                        decals.push(DecalEntry {
                             pos_world: imp.pos,
-                            vel: [vel.x, vel.y, vel.z],
-                            size: if imp.material_class == 6 { 0.07 } else { 0.28 },
-                            grow_rate: if imp.material_class == 6 { 0.0 } else { 0.35 },
-                            color_hdr: col,
-                            alpha: 0.9,
-                            kind,
-                            rot_rad: (i as f32) * 1.1,
-                            gravity: if imp.material_class == 6 { 9.8 } else { 1.2 },
-                            drag: if imp.material_class == 6 { 0.8 } else { 2.0 },
+                            yaw_rad: (imp.pos[0] * 2.3 + imp.pos[2] * 3.7) as f32,
+                            normal: imp.normal,
+                            half_extents: [0.09, 0.09, 0.09],
+                            kind: DecalKind::BulletHole,
+                            color: hole_col,
+                            alpha: 0.88,
+                            seed: 0.5,
+                            support_block: None,
+                        });
+                    }
+                    let n = Vec3::from_array(imp.normal).normalize_or(Vec3::Y);
+                    spawn_material_impact_vfx(&mut vfx, imp.pos, n, imp.material_class);
+                    if imp.penetrated
+                        && let Some(exit) = imp.exit_pos
+                        && exit.iter().all(|v| v.is_finite())
+                    {
+                        spawn_material_impact_vfx(&mut vfx, exit, -n, imp.material_class);
+                    }
+                }
+            }
+            ServerMessage::WeaponBulletBounce(bounce) => {
+                if bounce.pos.iter().all(|v| v.is_finite()) {
+                    let n = Vec3::from_array(bounce.normal).normalize_or(Vec3::Y);
+                    let out_dir = Vec3::from_array(bounce.new_vel).normalize_or(n);
+                    for i in 0..8 {
+                        let spread = Vec3::new(
+                            ((i as f32 * 2.1).sin()) * 0.55,
+                            0.25 + (i as f32 * 0.09),
+                            ((i as f32 * 2.9).cos()) * 0.55,
+                        );
+                        let vel = (out_dir * 3.8 + n * 1.5 + spread) * 1.6;
+                        vfx.push(Particle {
+                            pos_world: bounce.pos,
+                            vel: vel.to_array(),
+                            size: 0.065,
+                            grow_rate: 0.0,
+                            color_hdr: [5.5, 3.0, 0.85],
+                            alpha: 0.98,
+                            kind: ParticleKind::Spark,
+                            rot_rad: (i as f32) * 0.9,
+                            gravity: 9.8,
+                            drag: 0.7,
                             age: 0.0,
-                            lifetime: if imp.material_class == 6 { 0.25 } else { 0.7 },
-                            soft_fade: 0.8,
+                            lifetime: 0.24 + (i as f32) * 0.02,
+                            soft_fade: 0.2,
                         });
                     }
                 }
@@ -1297,6 +1365,191 @@ pub fn handle_infantry_server_events(
                 }
             }
             _ => {}
+        }
+    }
+}
+
+/// Spawns distinct per-material bullet impact particles across all 9 Sector-0 material classes:
+/// `0=stone/concrete, 1=wood, 2=dirt/grass, 3=glass, 4=foliage, 5=brick, 6=metal, 7=water, 8=flesh`.
+fn spawn_material_impact_vfx(vfx: &mut Sector0VfxPool, pos: [f64; 3], n: Vec3, material_class: u8) {
+    let up_ref = if n.y.abs() > 0.92 { Vec3::X } else { Vec3::Y };
+    let t1 = n.cross(up_ref).normalize_or(Vec3::X);
+    let t2 = n.cross(t1).normalize_or(Vec3::Z);
+
+    match material_class {
+        // Metal: 12 bright incandescent sparks + light smoke wisp.
+        6 => {
+            for i in 0..12 {
+                let a = (i as f32) * 1.9;
+                let spread = (t1 * a.cos() + t2 * a.sin()) * (0.45 + (i % 3) as f32 * 0.25);
+                let vel = (n * 3.2 + spread * 2.4 + Vec3::Y * 0.8) * 1.4;
+                vfx.push(Particle {
+                    pos_world: pos,
+                    vel: vel.to_array(),
+                    size: 0.055,
+                    grow_rate: 0.0,
+                    color_hdr: [5.2, 2.9, 0.85],
+                    alpha: 0.96,
+                    kind: ParticleKind::Spark,
+                    rot_rad: a,
+                    gravity: 9.8,
+                    drag: 0.9,
+                    age: 0.0,
+                    lifetime: 0.22 + (i % 4) as f32 * 0.04,
+                    soft_fade: 0.15,
+                });
+            }
+            vfx.push(Particle {
+                pos_world: pos,
+                vel: (n * 0.8 + Vec3::Y * 0.3).to_array(),
+                size: 0.14,
+                grow_rate: 0.45,
+                color_hdr: [0.55, 0.56, 0.58],
+                alpha: 0.42,
+                kind: ParticleKind::Smoke,
+                rot_rad: 0.4,
+                gravity: -0.2,
+                drag: 2.2,
+                age: 0.0,
+                lifetime: 0.45,
+                soft_fade: 0.5,
+            });
+        }
+        // Glass: pale shimmering shards.
+        3 => {
+            for i in 0..8 {
+                let a = (i as f32) * 2.1;
+                let vel = n * 2.2 + (t1 * a.cos() + t2 * a.sin()) * 1.8 + Vec3::Y * 0.9;
+                vfx.push(Particle {
+                    pos_world: pos,
+                    vel: vel.to_array(),
+                    size: 0.045,
+                    grow_rate: 0.0,
+                    color_hdr: [0.85, 0.95, 1.0],
+                    alpha: 0.88,
+                    kind: ParticleKind::VoxelClod,
+                    rot_rad: a,
+                    gravity: 11.0,
+                    drag: 0.5,
+                    age: 0.0,
+                    lifetime: 0.45,
+                    soft_fade: 0.1,
+                });
+            }
+        }
+        // Foliage: green leaf chips.
+        4 => {
+            for i in 0..7 {
+                let a = (i as f32) * 1.7;
+                let vel = n * 1.4 + (t1 * a.cos() + t2 * a.sin()) * 1.6 + Vec3::Y * 0.8;
+                vfx.push(Particle {
+                    pos_world: pos,
+                    vel: vel.to_array(),
+                    size: 0.055,
+                    grow_rate: 0.0,
+                    color_hdr: [0.16, 0.34, 0.12],
+                    alpha: 0.92,
+                    kind: ParticleKind::VoxelClod,
+                    rot_rad: a,
+                    gravity: 4.5,
+                    drag: 1.8,
+                    age: 0.0,
+                    lifetime: 0.65,
+                    soft_fade: 0.1,
+                });
+            }
+        }
+        // Water: bright splash plume.
+        7 => {
+            for i in 0..8 {
+                let a = (i as f32) * 1.8;
+                let vel =
+                    Vec3::Y * (2.6 + (i % 3) as f32 * 0.9) + (t1 * a.cos() + t2 * a.sin()) * 1.1;
+                vfx.push(Particle {
+                    pos_world: pos,
+                    vel: vel.to_array(),
+                    size: 0.16,
+                    grow_rate: 0.45,
+                    color_hdr: [0.76, 0.86, 0.94],
+                    alpha: 0.65,
+                    kind: ParticleKind::Smoke,
+                    rot_rad: a,
+                    gravity: 5.5,
+                    drag: 1.4,
+                    age: 0.0,
+                    lifetime: 0.55,
+                    soft_fade: 0.6,
+                });
+            }
+        }
+        // Flesh: crimson mist spray.
+        8 => {
+            for i in 0..6 {
+                let a = (i as f32) * 1.6;
+                let vel = n * 1.6 + (t1 * a.cos() + t2 * a.sin()) * 1.0 + Vec3::Y * 0.4;
+                vfx.push(Particle {
+                    pos_world: pos,
+                    vel: vel.to_array(),
+                    size: 0.15,
+                    grow_rate: 0.35,
+                    color_hdr: [0.38, 0.03, 0.03],
+                    alpha: 0.78,
+                    kind: ParticleKind::Smoke,
+                    rot_rad: a,
+                    gravity: 2.8,
+                    drag: 2.2,
+                    age: 0.0,
+                    lifetime: 0.42,
+                    soft_fade: 0.4,
+                });
+            }
+        }
+        // Wood (1), Dirt (2), Brick (5), Stone/Concrete (0): chips + dust puff.
+        _ => {
+            let (chip_col, dust_col) = match material_class {
+                1 => ([0.34, 0.22, 0.11], [0.42, 0.34, 0.24]), // wood
+                2 => ([0.22, 0.16, 0.10], [0.36, 0.29, 0.20]), // dirt
+                5 => ([0.42, 0.19, 0.14], [0.46, 0.32, 0.26]), // brick
+                _ => ([0.38, 0.38, 0.36], [0.50, 0.49, 0.46]), // stone/concrete
+            };
+            for i in 0..5 {
+                let a = (i as f32) * 2.1;
+                let vel = n * 2.4 + (t1 * a.cos() + t2 * a.sin()) * 1.6 + Vec3::Y * 1.0;
+                vfx.push(Particle {
+                    pos_world: pos,
+                    vel: vel.to_array(),
+                    size: 0.045,
+                    grow_rate: 0.0,
+                    color_hdr: chip_col,
+                    alpha: 0.95,
+                    kind: ParticleKind::VoxelClod,
+                    rot_rad: a,
+                    gravity: 11.5,
+                    drag: 0.5,
+                    age: 0.0,
+                    lifetime: 0.48,
+                    soft_fade: 0.1,
+                });
+            }
+            for i in 0..4 {
+                let a = (i as f32) * 1.7 + 0.4;
+                let vel = n * 1.2 + (t1 * a.cos() + t2 * a.sin()) * 0.7 + Vec3::Y * 0.35;
+                vfx.push(Particle {
+                    pos_world: pos,
+                    vel: vel.to_array(),
+                    size: 0.16,
+                    grow_rate: 0.55,
+                    color_hdr: dust_col,
+                    alpha: 0.56,
+                    kind: ParticleKind::Smoke,
+                    rot_rad: a,
+                    gravity: 0.4,
+                    drag: 2.2,
+                    age: 0.0,
+                    lifetime: 0.65,
+                    soft_fade: 0.6,
+                });
+            }
         }
     }
 }
@@ -1375,7 +1628,8 @@ pub fn apply_infantry_camera_effects(
     let t = inf.ads_progress_01.clamp(0.0, 1.0);
     let ads_t = t * t * (3.0 - 2.0 * t);
     let fov_mult = 1.0 + (target_mult - 1.0) * ads_t;
-    let out_fov_deg = (base_fov * fov_mult).clamp(8.0, 120.0);
+    let out_fov_deg =
+        (base_fov * fov_mult + inf.fov_punch_deg * (1.0 - ads_t * 0.65)).clamp(8.0, 120.0);
     if let Projection::Perspective(ref mut perspective) = *proj {
         perspective.fov = out_fov_deg.to_radians();
     }

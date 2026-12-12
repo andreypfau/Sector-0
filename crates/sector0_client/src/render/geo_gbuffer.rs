@@ -1047,7 +1047,7 @@ fn prepare_geo_gpu_buffers(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_geo_gbuffer(
+pub(crate) fn draw_geo_gbuffer(
     mut commands: Commands,
     view: ViewQuery<&ViewDepthStencilTexture>,
     extracted: Res<ExtractedGeoFrame>,

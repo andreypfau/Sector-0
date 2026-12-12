@@ -5,6 +5,8 @@ struct HdrLightingUniforms {
     light_flags: vec4<u32>,        // x = light_count, y = use_tiled, z = max_per_tile, w = sky_is_srgb
     sun_color_day: vec4<f32>,      // rgb = linear sun color, w = day_factor (0..1)
     sky_ambient: vec4<f32>,        // rgb = linear sky bounce color, w = wetness (0..1)
+    fog_color_density: vec4<f32>,  // rgb = linear fog horizon tint, w = base fog density (0 = off)
+    fog_params: vec4<f32>,         // x = cam_world_y, y = ground_mist_base_y, z = rain, w = combat_haze
 };
 
 struct ShadowAtlasUniforms {
@@ -362,5 +364,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    return vec4<f32>(max(hdr, vec3<f32>(0.0)), 1.0);
+    hdr = max(hdr, vec3<f32>(0.0));
+
+    // Apply atmospheric distance + height fog strictly to opaque geometry BEFORE translucent
+    // water/smoke VFX so smoke plumes never get cut at the horizon or ghosted by foreground depth.
+    if (u.fog_color_density.w > 0.00001 && dist_cam > 1.25) {
+        let world_y = u.fog_params.x + (world_pos.y - cam_pos.y);
+        let mist_h = max(world_y - u.fog_params.y, 0.0);
+        let height_factor = exp(-mist_h * 0.085);
+        let base_density = u.fog_color_density.w * (1.0 + u.fog_params.z * 1.4 + u.fog_params.w * 1.8);
+        let fog_amt = clamp((1.0 - exp(-dist_cam * base_density * (0.45 + 0.55 * height_factor))) * 0.82, 0.0, 0.85);
+        let fog_col = mix(u.fog_color_density.rgb, vec3<f32>(0.42, 0.40, 0.37), u.fog_params.w * 0.55);
+        hdr = mix(hdr, fog_col, fog_amt);
+    }
+
+    return vec4<f32>(hdr, 1.0);
 }

@@ -85,19 +85,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var color = textureSampleLevel(scene_tex, linear_sampler, sample_uv, 0.0).rgb;
     let optics = u.optics_flags.x;
 
-    // 2. Living atmosphere: layered height + combat fog + volumetric godrays (suppressed under FLIR/NVG).
+    // 2. Volumetric sun shafts (attenuated by smoke transmittance in scene_tex.a; opaque fog already
+    // ran in hdr_lighting.wgsl BEFORE vfx_pass so smoke never clips at the horizon or ghosts tanks).
+    let smoke_trans = select(clamp(raw_scene_a, 0.0, 1.0), 1.0, raw_scene_a >= 2.0);
     if (u.optics_flags.y > 0u && optics == 0u && u.camera_offset_pad.w > 0.5) {
-        if (rev_depth > 0.000001 && fg_guard > 0.5) {
-            let mist_h = max(world_y - u.camera_world_y_time.y, 0.0);
-            let height_factor = exp(-mist_h * 0.085);
-            let base_density = u.fog_color_density.w * (1.0 + u.weather_combat.x * 1.4 + u.weather_combat.y * 1.8);
-            let fog_amt = clamp((1.0 - exp(-dist_m * base_density * (0.45 + 0.55 * height_factor))) * 0.82, 0.0, 0.85);
-            let fog_col = mix(u.fog_color_density.rgb, vec3<f32>(0.42, 0.40, 0.37), u.weather_combat.y * 0.55);
-            color = mix(color, fog_col, fog_amt);
-        }
-
         // Volumetric sun shafts (12-tap radial sky-occlusion march).
-        let god_str = u.sun_screen_dir.w * u.sun_screen_dir.z * fg_guard;
+        let god_str = u.sun_screen_dir.w * u.sun_screen_dir.z * fg_guard * smoke_trans;
         if (god_str > 0.005) {
             let ray_step = (u.sun_screen_dir.xy - in.uv) / 12.0;
             var march_uv = in.uv;
@@ -126,13 +119,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // 4. Optics: FLIR (White-Hot / Black-Hot) or P43 NVG (encode perceptual -> linear for sRGB ViewTarget).
     if (optics == 1u || optics == 2u) {
         let luma = dot(aces_tonemap(color), vec3<f32>(0.299, 0.587, 0.114));
-        let geo_heat = textureLoad(heat_tex, px, 0).r;
+        let geo_heat = textureLoad(heat_tex, px, 0).r * smoke_trans;
         let gb_light = textureLoad(light_gb_tex, px, 0);
         // Vanilla mcrs entities have light.a == 0.0 while opaque terrain has 1.0.
-        let vanilla_entity_heat = select(0.0, 0.82, rev_depth > 0.000001 && gb_light.a < 0.5 && geo_heat < 0.01);
+        let vanilla_entity_heat = select(0.0, 0.82 * smoke_trans, rev_depth > 0.000001 && gb_light.a < 0.5 && geo_heat < 0.01);
         let sky_cold = select(0.03, 0.12 + luma * 0.20, rev_depth > 0.000001);
         let emissive_heat = clamp((dot(color, vec3<f32>(0.33)) - 1.1) * 0.5, 0.0, 1.0);
-        var thermal = max(max(geo_heat, vanilla_entity_heat), max(sky_cold, emissive_heat));
+        var thermal = max(max(geo_heat, vanilla_entity_heat), max(mix(0.45, sky_cold, smoke_trans), emissive_heat));
         let noise = (hash21(in.pos.xy + vec2<f32>(u.camera_world_y_time.z * 60.0, 1.0)) - 0.5) * 0.035;
         let scan = sin(in.pos.y * 1.5) * 0.012;
         thermal = clamp(thermal + noise + scan, 0.0, 1.0);

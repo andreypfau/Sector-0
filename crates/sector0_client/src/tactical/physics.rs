@@ -1,5 +1,5 @@
 use bevy::prelude::*;
-use glam::{DVec3, Vec3};
+use glam::{DVec3, Quat, Vec3};
 use mcrs_minecraft_block::definition::{BlockStateFlags, Blocks};
 use mcrs_minecraft_client_world::column_store::ColumnStore;
 use mcrs_minecraft_client_world::player::Player;
@@ -43,9 +43,12 @@ impl CasingKind {
 pub struct ShellCasing {
     pub pos: DVec3,
     pub vel: Vec3,
+    pub rot: Quat,
+    pub ang_vel: Vec3,
     pub kind: CasingKind,
     pub age_s: f32,
     pub bounces: u8,
+    pub resting: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -79,12 +82,16 @@ impl SecondaryPhysicsState {
         if self.casings.len() >= MAX_SHELL_CASINGS {
             self.casings.swap_remove(0);
         }
+        let seed = self.casings.len() as f32 * 1.73;
         self.casings.push(ShellCasing {
             pos,
             vel,
+            rot: Quat::from_euler(glam::EulerRot::YXZ, seed, 0.3, 0.2),
+            ang_vel: Vec3::new(14.0 + (seed.sin() * 4.0), 9.0, -18.0 + (seed.cos() * 5.0)),
             kind,
             age_s: 0.0,
             bounces: 0,
+            resting: false,
         });
     }
 
@@ -155,14 +162,26 @@ pub fn handle_secondary_physics_events(
         match &ev.message {
             ServerMessage::WeaponShotBroadcast(shot) => {
                 if shot.muzzle_world.iter().all(|v| v.is_finite()) {
-                    let origin = DVec3::from_array(shot.muzzle_world);
+                    let muzzle = DVec3::from_array(shot.muzzle_world);
+                    let fwd = Vec3::from_array(shot.velocity).normalize_or(Vec3::NEG_Z);
+                    let up_ref = if fwd.y.abs() > 0.92 { Vec3::X } else { Vec3::Y };
+                    let right = fwd.cross(up_ref).normalize_or(Vec3::X);
+                    let up = right.cross(fwd).normalize_or(Vec3::Y);
+                    // Spawn at ejection port (slightly right & back from muzzle toward breech).
+                    let eject_origin = muzzle + (right * 0.08 - fwd * 0.38 - up * 0.04).as_dvec3();
                     let kind = if shot.weapon_kind == 1 {
                         CasingKind::Rifle556
                     } else {
                         CasingKind::Rifle545
                     };
-                    let eject_vel = Vec3::new(1.8, 1.6, 0.4);
-                    phys.spawn_casing(origin, eject_vel, kind);
+                    let jitter = ((phys.casings.len() as f32 * 2.17).sin()) * 0.22;
+                    let eject_vel = match kind {
+                        CasingKind::Rifle545 => {
+                            right * (2.05 + jitter) + up * (1.32 + jitter * 0.5) + fwd * 0.95
+                        }
+                        _ => right * (2.35 + jitter) + up * (1.45 + jitter * 0.5) + fwd * 0.70,
+                    };
+                    phys.spawn_casing(eject_origin, eject_vel, kind);
                 }
             }
             ServerMessage::ProjectileSpawn(proj) if proj.caliber_mm >= 145.0 => {
@@ -253,14 +272,19 @@ pub fn step_secondary_physics(
         .map(|p| DVec3::new(p.translation.x, p.translation.y + 1.62, p.translation.z))
         .unwrap_or(DVec3::ZERO);
 
-    // 1. Step shell casings (`gravity = 9.81 m/s^2` + voxel ground bounce).
+    // 1. Step shell casings (`gravity = 9.81 m/s^2`, quaternion tumble, voxel ground bounce & floor settle).
     let mut bounced_sounds: Vec<&'static str> = Vec::new();
     phys.casings.retain_mut(|c| {
         c.age_s += dt;
         if c.age_s > 15.0 {
             return false;
         }
+        if c.resting {
+            return true;
+        }
         c.vel.y -= 9.81 * dt;
+        let ang_step = Quat::from_scaled_axis(c.ang_vel * dt);
+        c.rot = (ang_step * c.rot).normalize();
         let next = c.pos + (c.vel * dt).as_dvec3();
         let hit_solid = columns
             .as_deref()
@@ -277,11 +301,17 @@ pub fn step_secondary_physics(
                         && f.contains(BlockStateFlags::IS_SOLID_RENDER)
                 })
             });
-        if hit_solid && c.vel.y < -0.4 {
-            c.vel.y = -c.vel.y * 0.42;
-            c.vel.x *= 0.65;
-            c.vel.z *= 0.65;
-            if c.bounces < 2 {
+        if hit_solid && c.vel.y < 0.0 {
+            if c.vel.y.abs() < 0.45 || c.bounces >= 2 {
+                c.vel = Vec3::ZERO;
+                c.ang_vel = Vec3::ZERO;
+                c.pos.y = next.y.floor() + 1.015;
+                c.resting = true;
+            } else {
+                c.vel.y = -c.vel.y * 0.40;
+                c.vel.x *= 0.62;
+                c.vel.z *= 0.62;
+                c.ang_vel *= 0.55;
                 c.bounces += 1;
                 bounced_sounds.push(c.kind.bounce_sound());
             }

@@ -15,7 +15,7 @@ use mcrs_minecraft_client_world::column_store::ColumnStore;
 use mcrs_minecraft_client_world::local_player::LookOverride;
 use mcrs_minecraft_client_world::player::Player;
 use mcrs_minecraft_engine_item::Selected;
-use mcrs_minecraft_engine_world::entity::physics::Transform as PhysicsTransform;
+use mcrs_minecraft_engine_world::entity::physics::{Rotation, Transform as PhysicsTransform};
 use mcrs_minecraft_entity_visual::CameraMode;
 use mcrs_minecraft_network::client::ClientConnection;
 use mcrs_minecraft_protocol::WritePacket;
@@ -61,6 +61,13 @@ enum QaCommand {
     },
     Screenshot {
         path: String,
+    },
+    RecordBurst {
+        dir: String,
+        #[serde(default = "default_burst_count")]
+        count: u32,
+        #[serde(default = "default_burst_every")]
+        every_n_frames: u32,
     },
     PlaySound {
         #[serde(default = "default_sound")]
@@ -161,6 +168,14 @@ enum QaCommand {
         trigger_shot: Option<bool>,
         #[serde(default)]
         toast: Option<String>,
+        #[serde(default)]
+        walk: Option<bool>,
+        #[serde(default)]
+        sprint: Option<bool>,
+        #[serde(default)]
+        reload_state: Option<u8>,
+        #[serde(default)]
+        trigger_draw: Option<bool>,
     },
     SetMedicalPreview {
         injured: bool,
@@ -234,6 +249,12 @@ fn default_light_radius() -> f32 {
 fn default_blast_radius() -> f32 {
     4.5
 }
+fn default_burst_count() -> u32 {
+    30
+}
+fn default_burst_every() -> u32 {
+    2
+}
 
 fn qa_err(msg: impl ToString) -> String {
     serde_json::json!({ "ok": false, "error": msg.to_string() }).to_string()
@@ -303,11 +324,21 @@ struct PendingQaRequest {
     reply: Sender<String>,
 }
 
+#[derive(Clone, Debug)]
+struct ActiveBurstCapture {
+    dir: PathBuf,
+    next_index: u32,
+    remaining: u32,
+    every_n_frames: u32,
+    countdown: u32,
+}
+
 #[derive(Resource)]
 struct QaBridgeInbox {
     rx: Arc<Mutex<Receiver<PendingQaRequest>>>,
     frames_rendered: u64,
     ema_frame_ms: f32,
+    burst: Option<ActiveBurstCapture>,
 }
 
 pub struct Sector0QaBridgePlugin {
@@ -371,6 +402,7 @@ impl Plugin for Sector0QaBridgePlugin {
             rx: Arc::new(Mutex::new(rx)),
             frames_rendered: 0,
             ema_frame_ms: 16.67,
+            burst: None,
         })
         .add_systems(Update, process_qa_requests);
     }
@@ -412,7 +444,7 @@ fn process_qa_requests(
     mut sound_requests: MessageWriter<PlaySoundRequest>,
     mut connections: Query<&mut ClientConnection>,
     cameras: Query<&RenderTarget, With<PlayerCamera>>,
-    player_q: Query<&PhysicsTransform, With<Player>>,
+    mut player_q: Query<&mut PhysicsTransform, With<Player>>,
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
     mut exit: MessageWriter<AppExit>,
@@ -426,6 +458,28 @@ fn process_qa_requests(
     let dt_ms = time.delta_secs() * 1000.0;
     if dt_ms.is_finite() && dt_ms > 0.0 && dt_ms < 500.0 {
         inbox.ema_frame_ms = inbox.ema_frame_ms * 0.9 + dt_ms * 0.1;
+    }
+
+    // Step active sequential PNG burst capture (for smooth high-FPS comparison videos).
+    if let Some(mut burst) = inbox.burst.take() {
+        if burst.countdown == 0 {
+            let target_path = burst.dir.join(format!("frame_{:04}.png", burst.next_index));
+            let mut entity = match cameras.iter().next() {
+                Some(RenderTarget::Image(img)) => {
+                    commands.spawn(Screenshot::image(img.handle.clone()))
+                }
+                _ => commands.spawn(Screenshot::primary_window()),
+            };
+            entity.observe(save_to_disk(target_path));
+            burst.next_index += 1;
+            burst.remaining = burst.remaining.saturating_sub(1);
+            burst.countdown = burst.every_n_frames.saturating_sub(1);
+        } else {
+            burst.countdown -= 1;
+        }
+        if burst.remaining > 0 {
+            inbox.burst = Some(burst);
+        }
     }
 
     let pending: Vec<PendingQaRequest> = match inbox.rx.lock() {
@@ -568,6 +622,24 @@ fn process_qa_requests(
                 entity.observe(save_to_disk(target_path));
                 format!(r#"{{"ok":true,"path":{}}}"#, serde_json::json!(path))
             }
+            QaCommand::RecordBurst {
+                dir,
+                count,
+                every_n_frames,
+            } => {
+                let d = PathBuf::from(&dir);
+                let _ = std::fs::create_dir_all(&d);
+                let c = count.clamp(1, 300);
+                let step = every_n_frames.clamp(1, 30);
+                inbox.burst = Some(ActiveBurstCapture {
+                    dir: d,
+                    next_index: 0,
+                    remaining: c,
+                    every_n_frames: step,
+                    countdown: 0,
+                });
+                format!(r#"{{"ok":true,"count":{c},"every_n_frames":{step}}}"#)
+            }
             QaCommand::PlaySound { sound } => {
                 sound_requests.write(PlaySoundRequest {
                     relative_path: sound,
@@ -662,6 +734,9 @@ fn process_qa_requests(
             QaCommand::Look { yaw, pitch } => {
                 if yaw.is_finite() && pitch.is_finite() {
                     commands.insert_resource(LookOverride { yaw, pitch });
+                    if let Some(mut ptf) = player_q.iter_mut().next() {
+                        ptf.rotation = Rotation::new(yaw, pitch);
+                    }
                     ctrl.view_yaw_deg = yaw;
                     ctrl.view_pitch_deg = pitch;
                     if let Some(mut conn) = connections.iter_mut().next() {
@@ -881,6 +956,10 @@ fn process_qa_requests(
                 tactical_mode,
                 trigger_shot,
                 toast,
+                walk,
+                sprint,
+                reload_state,
+                trigger_draw,
             } => {
                 if let Some(wid) = weapon_id {
                     if wid.is_empty() {
@@ -934,7 +1013,24 @@ fn process_qa_requests(
                 }
                 if let Some(a) = ads {
                     infantry.inf.qa.force_ads = Some(a);
-                    infantry.inf.ads_progress_01 = if a { 1.0 } else { 0.0 };
+                }
+                if let Some(w) = walk {
+                    infantry.inf.qa.force_walk = w;
+                }
+                if let Some(s) = sprint {
+                    infantry.inf.qa.force_sprint = s;
+                }
+                if let Some(rs) = reload_state
+                    && let Some(ref mut ws) = infantry.inf.qa.weapon_override
+                {
+                    ws.reload_state = rs;
+                    if rs != 0 {
+                        infantry.inf.reload_elapsed_s = 0.0;
+                        infantry.inf.reload_is_empty = rs == 2;
+                    }
+                }
+                if trigger_draw == Some(true) {
+                    infantry.inf.draw_elapsed_s = 0.0;
                 }
                 if let Some(m) = mounted {
                     infantry.inf.mounted = m;
@@ -950,10 +1046,70 @@ fn process_qa_requests(
                     && let Some(wid) = active_weapon_state(&world_state, &infantry.inf)
                         .map(|w| w.weapon_id.clone())
                 {
+                    infantry.inf.shot_seq = infantry.inf.shot_seq.wrapping_add(1);
                     infantry
                         .inf
                         .trigger_recoil_kick(&wid, &infantry.weapon_catalog, 1.0);
-                    infantry.inf.muzzle_flash_s = 0.08;
+                    if let Some(ptf) = player_q.iter().next() {
+                        let fwd = crate::vehicle::control::mc_look_dir(
+                            ptf.rotation.yaw(),
+                            ptf.rotation.pitch(),
+                        )
+                        .normalize_or(glam::Vec3::NEG_Z);
+                        let right = fwd.cross(glam::Vec3::Y).normalize_or(glam::Vec3::X);
+                        let up = right.cross(fwd).normalize_or(glam::Vec3::Y);
+                        let eye = glam::DVec3::new(
+                            ptf.translation.x,
+                            ptf.translation.y + 1.62 + f64::from(infantry.inf.smooth_eye_offset_m),
+                            ptf.translation.z,
+                        );
+                        let eject_pos = eye + (right * 0.16 + fwd * 0.25 - up * 0.14).as_dvec3();
+                        let eject_vel = right * 2.05 + up * 1.32 + fwd * 0.95;
+                        infantry
+                            .phys
+                            .spawn_casing(eject_pos, eject_vel, CasingKind::Rifle545);
+                        if let (Some(cols), Some(blks)) = (columns.as_deref(), blocks.as_deref())
+                            && let Some(hit) = crate::vehicle::control::raycast_solid_voxels(
+                                eye + (fwd * 0.5).as_dvec3(),
+                                fwd,
+                                90.0,
+                                cols,
+                                blks,
+                            )
+                        {
+                            decals.push(crate::render::decal_pass::DecalEntry {
+                                pos_world: [hit.x, hit.y, hit.z],
+                                yaw_rad: 0.0,
+                                normal: [-fwd.x, -fwd.y, -fwd.z],
+                                half_extents: [0.09, 0.09, 0.09],
+                                kind: crate::render::decal_pass::DecalKind::BulletHole,
+                                color: [0.035, 0.035, 0.04],
+                                alpha: 0.88,
+                                seed: 0.5,
+                                support_block: None,
+                            });
+                            for i in 0..5 {
+                                let a = (i as f32) * 1.8;
+                                let v =
+                                    -fwd * 2.2 + right * a.cos() * 1.2 + up * (a.sin() * 1.0 + 0.5);
+                                vfx.push(crate::render::vfx_pass::Particle {
+                                    pos_world: [hit.x, hit.y, hit.z],
+                                    vel: v.to_array(),
+                                    size: 0.15,
+                                    grow_rate: 0.45,
+                                    color_hdr: [0.48, 0.46, 0.43],
+                                    alpha: 0.62,
+                                    kind: crate::render::vfx_pass::ParticleKind::Smoke,
+                                    rot_rad: a,
+                                    gravity: 0.5,
+                                    drag: 2.0,
+                                    age: 0.0,
+                                    lifetime: 0.6,
+                                    soft_fade: 0.5,
+                                });
+                            }
+                        }
+                    }
                     sound_requests.write(PlaySoundRequest {
                         relative_path: "weapon/tarkov_ak_shot_1p_1.ogg".to_owned(),
                     });

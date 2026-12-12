@@ -13,7 +13,10 @@ use mcrs_minecraft_entity_visual::CameraMode;
 use mcrs_minecraft_render::{DEPTH_COMPARE, WorldPass};
 use sector0_data::geo::parse_geo_json;
 
-use crate::geo_mesh::{GeoVertex, bake_geo_model};
+use crate::geo_mesh::{BakedGeoMesh, GeoVertex, bake_geo_model};
+use crate::infantry::anim::{
+    MAX_WEAPON_BONES, WeaponAnimSet, evaluate_weapon_bones, load_weapon_animation_set,
+};
 use crate::infantry::catalog::{ClientWeaponCatalog, WeaponRenderSpec};
 use crate::infantry::control::active_weapon_state;
 use crate::infantry::state::{InfantryControlState, ViewmodelPose, weapon_1p_scale};
@@ -28,6 +31,10 @@ use crate::tactical::uav::UavControlState;
 use crate::vehicle::control::VehicleControlState;
 
 const MAX_VIEWMODEL_DRAWS: usize = 16;
+const ARM_MAX_VERTS: usize = 256;
+const ARM_MAX_INDICES: usize = 384;
+const FLASH_MAX_VERTS: usize = 16;
+const FLASH_MAX_INDICES: usize = 24;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -36,7 +43,7 @@ struct ViewmodelUniforms {
     normal_from_model: [[f32; 4]; 4],
     sun_dir_light: [f32; 4],
     tint_emissive: [f32; 4],
-    bolt_anim: [f32; 4],
+    flags: [f32; 4],
 }
 
 #[derive(Clone, Debug)]
@@ -74,24 +81,36 @@ struct BakedGpuMesh {
     ib: wgpu::Buffer,
     index_count: u32,
     tex_bg: wgpu::BindGroup,
-    bolt_bone_idx: i32,
+    baked: Option<BakedGeoMesh>,
+    anims: WeaponAnimSet,
 }
 
 #[derive(Resource)]
 struct ViewmodelGpuState {
     hdr_pipe: wgpu::RenderPipeline,
-    off_pipe: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    flash_hdr_pipe: wgpu::RenderPipeline,
+    off_pipe: Option<(
+        wgpu::TextureFormat,
+        wgpu::RenderPipeline,
+        wgpu::RenderPipeline,
+    )>,
     shader: wgpu::ShaderModule,
     u_bgl: wgpu::BindGroupLayout,
     tex_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     u_buf: wgpu::Buffer,
+    bones_buf: wgpu::Buffer,
     depth_tex: wgpu::Texture,
     depth_view: wgpu::TextureView,
     depth_size: UVec2,
     meshes: HashMap<String, Option<BakedGpuMesh>>,
-    unit_arm_mesh: BakedGpuMesh,
-    flash_mesh: BakedGpuMesh,
+    arms_vb: wgpu::Buffer,
+    arms_ib: wgpu::Buffer,
+    arms_tex_bg: wgpu::BindGroup,
+    flash_vb: wgpu::Buffer,
+    flash_ib: wgpu::Buffer,
+    flash_tex_bg: wgpu::BindGroup,
+    flash_loaded_from_disk: bool,
 }
 
 pub struct Sector0ViewmodelPlugin;
@@ -194,21 +213,174 @@ pub fn solve_two_bone_ik(
     shoulder + dir * (upper_len * cos_a) + bend_dir * (upper_len * sin_a)
 }
 
-/// Builds a box transform aligning local `+Z` (`[-0.5..+0.5]`) along segment `a -> b` with cross-section `(w, h)`.
-#[must_use]
-fn segment_box_matrix(a: Vec3, b: Vec3, width: f32, height: f32) -> Mat4 {
-    let delta = b - a;
-    let len = delta.length().max(0.02);
-    let fwd = delta / len;
-    let up_hint = if fwd.y.abs() > 0.92 { Vec3::X } else { Vec3::Y };
-    let right = up_hint.cross(fwd).normalize_or_zero();
-    let up = fwd.cross(right).normalize_or_zero();
-    Mat4::from_cols(
-        (right * width).extend(0.0),
-        (up * height).extend(0.0),
-        (fwd * len).extend(0.0),
-        ((a + b) * 0.5).extend(1.0),
-    )
+/// Emits a continuous 3-ring lofted tactical arm (`shoulder -> elbow -> wrist`) matching Java
+/// `FirstPersonArmRenderer.java`: Classic 4x4 px thickness (`0.155 m` hip / `0.130 m` ADS),
+/// forearm wrist roll, seamless elbow bend, combat sleeve + cuff + dark tactical glove UVs.
+#[allow(clippy::too_many_arguments)]
+fn emit_connected_limb(
+    verts: &mut Vec<GeoVertex>,
+    idxs: &mut Vec<u32>,
+    shoulder: Vec3,
+    elbow: Vec3,
+    wrist: Vec3,
+    half_w: f32,
+    wrist_roll_rad: f32,
+) {
+    let dir0 = (elbow - shoulder).normalize_or(Vec3::NEG_Z);
+    let dir1 = (wrist - elbow).normalize_or(dir0);
+    let elbow_dir = (dir0 + dir1).normalize_or(dir1);
+
+    let frame = |fwd: Vec3, roll: f32| -> (Vec3, Vec3) {
+        let up_ref = if fwd.y.abs() > 0.92 { Vec3::X } else { Vec3::Y };
+        let r0 = fwd.cross(up_ref).normalize_or(Vec3::X);
+        let u0 = r0.cross(fwd).normalize_or(Vec3::Y);
+        let q = Quat::from_axis_angle(fwd, roll);
+        (q * r0, q * u0)
+    };
+
+    let (r0, u0) = frame(dir0, wrist_roll_rad * 0.25);
+    let (r1, u1) = frame(elbow_dir, wrist_roll_rad * 0.65);
+    let (r2, u2) = frame(dir1, wrist_roll_rad);
+    // Extend gloved fist slightly past wrist pivot so fingers wrap cleanly around grip/handguard.
+    let fist_tip = wrist + dir1 * (half_w * 0.85);
+
+    let ring_pts = |center: Vec3, r: Vec3, u: Vec3, hw: f32, hh: f32| -> [Vec3; 4] {
+        [
+            center - r * hw - u * hh, // bottom-left
+            center + r * hw - u * hh, // bottom-right
+            center + r * hw + u * hh, // top-right
+            center - r * hw + u * hh, // top-left
+        ]
+    };
+
+    let rings: [([Vec3; 4], f32); 4] = [
+        (
+            ring_pts(shoulder, r0, u0, half_w * 1.04, half_w * 1.04),
+            0.0,
+        ),
+        (ring_pts(elbow, r1, u1, half_w * 0.96, half_w * 0.96), 0.48),
+        (ring_pts(wrist, r2, u2, half_w * 0.86, half_w * 0.84), 0.82),
+        (
+            ring_pts(fist_tip, r2, u2, half_w * 0.78, half_w * 0.74),
+            1.0,
+        ),
+    ];
+
+    // Emit 4 crisp flat-shaded sides per segment (matching Minecraft Classic boxy arm aesthetic).
+    for seg in 0..3 {
+        let (p_a, va) = rings[seg];
+        let (p_b, vb) = rings[seg + 1];
+        for side in 0..4 {
+            let next = (side + 1) % 4;
+            let a0 = p_a[side];
+            let a1 = p_a[next];
+            let b1 = p_b[next];
+            let b0 = p_b[side];
+            // Outward normal for CCW winding [a0, b0, b1, a1]:
+            let n = (b0 - a0).cross(b1 - a0).normalize_or(Vec3::Y);
+            let u0_s = side as f32 * 0.25;
+            let u1_s = (side + 1) as f32 * 0.25;
+            let base = verts.len() as u32;
+            let quad = [
+                (a0, [u0_s, va]),
+                (b0, [u0_s, vb]),
+                (b1, [u1_s, vb]),
+                (a1, [u1_s, va]),
+            ];
+            for (pt, uv) in quad {
+                verts.push(GeoVertex {
+                    pos: pt.to_array(),
+                    normal: n.to_array(),
+                    uv,
+                    bone_idx: 0,
+                    deco_bit: -1,
+                    heat: 0.72,
+                    _pad: 0.0,
+                });
+            }
+            idxs.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+    }
+    // Cap gloved fist end so front of hand never shows hollow inside.
+    let (cap, vc) = rings[3];
+    let cap_n = dir1;
+    let base = verts.len() as u32;
+    for (pt, uv) in [
+        (cap[0], [0.2, vc]),
+        (cap[1], [0.8, vc]),
+        (cap[2], [0.8, 0.95]),
+        (cap[3], [0.2, 0.95]),
+    ] {
+        verts.push(GeoVertex {
+            pos: pt.to_array(),
+            normal: cap_n.to_array(),
+            uv,
+            bone_idx: 0,
+            deco_bit: -1,
+            heat: 0.72,
+            _pad: 0.0,
+        });
+    }
+    idxs.extend_from_slice(&[base, base + 3, base + 2, base, base + 2, base + 1]);
+}
+
+/// Builds 2 expanding view-aligned pixel-art muzzle flash quads from a 2x2 sprite atlas.
+fn emit_muzzle_flash_quads(
+    verts: &mut Vec<GeoVertex>,
+    idxs: &mut Vec<u32>,
+    center: Vec3,
+    size_outer: f32,
+    variant: u32,
+) {
+    let to_cam = (-center).normalize_or(Vec3::Z);
+    let up_ref = if to_cam.y.abs() > 0.92 {
+        Vec3::X
+    } else {
+        Vec3::Y
+    };
+    let right = up_ref.cross(to_cam).normalize_or(Vec3::X);
+    let up = to_cam.cross(right).normalize_or(Vec3::Y);
+
+    let emit_quad = |verts: &mut Vec<GeoVertex>,
+                     idxs: &mut Vec<u32>,
+                     r_axis: Vec3,
+                     u_axis: Vec3,
+                     half: f32,
+                     cell: u32| {
+        let cx = (cell % 2) as f32 * 0.5;
+        let cy = ((cell / 2) % 2) as f32 * 0.5;
+        let pts = [
+            (center - r_axis * half - u_axis * half, [cx, cy + 0.5]),
+            (center + r_axis * half - u_axis * half, [cx + 0.5, cy + 0.5]),
+            (center + r_axis * half + u_axis * half, [cx + 0.5, cy]),
+            (center - r_axis * half + u_axis * half, [cx, cy]),
+        ];
+        let base = verts.len() as u32;
+        for (p, uv) in pts {
+            verts.push(GeoVertex {
+                pos: p.to_array(),
+                normal: to_cam.to_array(),
+                uv,
+                bone_idx: 0,
+                deco_bit: -1,
+                heat: 1.0,
+                _pad: 0.0,
+            });
+        }
+        idxs.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    };
+
+    // Quad 1: outer amber muzzle star.
+    emit_quad(verts, idxs, right, up, size_outer, variant % 4);
+    // Quad 2: rotated +90 deg inner bright core.
+    emit_quad(
+        verts,
+        idxs,
+        up,
+        -right,
+        size_outer * 0.68,
+        (variant + 1) % 4,
+    );
 }
 
 /// Builds a reverse-Z infinite-far RH perspective matrix matching `mcrs` `DEPTH_COMPARE` (`GreaterEqual`).
@@ -244,126 +416,19 @@ fn create_depth_target(device: &wgpu::Device, size: UVec2) -> (wgpu::Texture, wg
     (tex, view)
 }
 
-fn build_unit_box_mesh(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    tex_bgl: &wgpu::BindGroupLayout,
-    sampler: &wgpu::Sampler,
-    rgba_4x4: &[u8],
-) -> BakedGpuMesh {
-    let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
-        (
-            [0.0, 0.0, 1.0],
-            [
-                [-0.5, -0.5, 0.5],
-                [0.5, -0.5, 0.5],
-                [0.5, 0.5, 0.5],
-                [-0.5, 0.5, 0.5],
-            ],
-        ),
-        (
-            [0.0, 0.0, -1.0],
-            [
-                [0.5, -0.5, -0.5],
-                [-0.5, -0.5, -0.5],
-                [-0.5, 0.5, -0.5],
-                [0.5, 0.5, -0.5],
-            ],
-        ),
-        (
-            [1.0, 0.0, 0.0],
-            [
-                [0.5, -0.5, 0.5],
-                [0.5, -0.5, -0.5],
-                [0.5, 0.5, -0.5],
-                [0.5, 0.5, 0.5],
-            ],
-        ),
-        (
-            [-1.0, 0.0, 0.0],
-            [
-                [-0.5, -0.5, -0.5],
-                [-0.5, -0.5, 0.5],
-                [-0.5, 0.5, 0.5],
-                [-0.5, 0.5, -0.5],
-            ],
-        ),
-        (
-            [0.0, 1.0, 0.0],
-            [
-                [-0.5, 0.5, 0.5],
-                [0.5, 0.5, 0.5],
-                [0.5, 0.5, -0.5],
-                [-0.5, 0.5, -0.5],
-            ],
-        ),
-        (
-            [0.0, -1.0, 0.0],
-            [
-                [-0.5, -0.5, -0.5],
-                [0.5, -0.5, -0.5],
-                [0.5, -0.5, 0.5],
-                [-0.5, -0.5, 0.5],
-            ],
-        ),
-    ];
-    let mut verts = Vec::with_capacity(24);
-    let mut idxs = Vec::with_capacity(36);
-    let uvs = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
-    for (n, corners) in faces {
-        let base = verts.len() as u32;
-        for (c, uv) in corners.into_iter().zip(uvs) {
-            verts.push(GeoVertex {
-                pos: c,
-                normal: n,
-                uv,
-                bone_idx: 0,
-                deco_bit: -1,
-                heat: 0.7,
-                _pad: 0.0,
-            });
-        }
-        idxs.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-    }
-    upload_geo_mesh_gpu(
-        device, queue, tex_bgl, sampler, &verts, &idxs, rgba_4x4, 4, 4,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
-fn upload_geo_mesh_gpu(
+fn create_texture_bind_group(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     tex_bgl: &wgpu::BindGroupLayout,
     sampler: &wgpu::Sampler,
-    verts: &[GeoVertex],
-    idxs: &[u32],
     rgba: &[u8],
     tw: u32,
     th: u32,
-) -> BakedGpuMesh {
-    let vb_bytes = bytemuck::cast_slice(verts);
-    let vb = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("sector0_viewmodel_vb"),
-        size: vb_bytes.len().max(4) as u64,
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    if !vb_bytes.is_empty() {
-        queue.write_buffer(&vb, 0, vb_bytes);
-    }
-    let ib_bytes = bytemuck::cast_slice(idxs);
-    let ib = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("sector0_viewmodel_ib"),
-        size: ib_bytes.len().max(4) as u64,
-        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    if !ib_bytes.is_empty() {
-        queue.write_buffer(&ib, 0, ib_bytes);
-    }
+    label: &str,
+) -> wgpu::BindGroup {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("sector0_viewmodel_tex"),
+        label: Some(label),
         size: wgpu::Extent3d {
             width: tw.max(1),
             height: th.max(1),
@@ -396,8 +461,8 @@ fn upload_geo_mesh_gpu(
         },
     );
     let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-    let tex_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("sector0_viewmodel_tex_bg"),
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
         layout: tex_bgl,
         entries: &[
             wgpu::BindGroupEntry {
@@ -409,16 +474,161 @@ fn upload_geo_mesh_gpu(
                 resource: wgpu::BindingResource::Sampler(sampler),
             },
         ],
+    })
+}
+
+/// Procedural 32x64 combat sleeve + Velcro wrist cuff + dark charcoal tactical glove texture.
+fn build_tactical_arm_texture() -> (Vec<u8>, u32, u32) {
+    let (w, h) = (32u32, 64u32);
+    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        let v = y as f32 / (h - 1) as f32;
+        for x in 0..w {
+            let hash = ((x.wrapping_mul(73) ^ y.wrapping_mul(151)) & 15) as i32;
+            let px: [u8; 4] = if v < 0.70 {
+                // EMR / ranger-olive military combat uniform camo sleeve.
+                let base = match hash % 5 {
+                    0 => [66, 76, 54],
+                    1 => [54, 64, 46],
+                    2 => [78, 86, 62],
+                    3 => [48, 56, 40],
+                    _ => [60, 70, 50],
+                };
+                let fold = if (y % 8) == 0 { -6 } else { 0 };
+                [
+                    (base[0] + fold).clamp(20, 220) as u8,
+                    (base[1] + fold).clamp(20, 220) as u8,
+                    (base[2] + fold).clamp(20, 220) as u8,
+                    255,
+                ]
+            } else if v < 0.77 {
+                // Dark reinforced wrist cuff / watch strap band.
+                [34, 37, 33, 255]
+            } else {
+                // Dark charcoal/tan tactical Mechanix glove + knuckle armor strip.
+                let knuckle = v > 0.87 && v < 0.93 && (x % 8) < 6;
+                if knuckle {
+                    [56, 54, 48, 255]
+                } else {
+                    let g = (40 + (hash % 3) * 4) as u8;
+                    [g + 2, g + 1, g, 255]
+                }
+            };
+            out.extend_from_slice(&px);
+        }
+    }
+    (out, w, h)
+}
+
+/// Procedural fallback 64x64 2x2 pixel-art muzzle flash atlas if disk PNG is missing.
+fn build_fallback_flash_atlas() -> (Vec<u8>, u32, u32) {
+    let (w, h) = (64u32, 64u32);
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    for cell in 0..4u32 {
+        let ox = (cell % 2) * 32;
+        let oy = (cell / 2) * 32;
+        let rot = cell as f32 * 0.42;
+        for ly in 0..32u32 {
+            for lx in 0..32u32 {
+                let px = (lx as f32 + 0.5) / 16.0 - 1.0;
+                let py = (ly as f32 + 0.5) / 16.0 - 1.0;
+                let d = px.hypot(py);
+                let ang = py.atan2(px) + rot;
+                let spikes = 0.55 + 0.45 * (ang * 4.0).cos().abs().powf(2.2);
+                let val = ((1.0 - d / spikes).max(0.0)).powf(1.3);
+                if val > 0.05 {
+                    let idx = (((oy + ly) * w + (ox + lx)) * 4) as usize;
+                    out[idx] = 255;
+                    out[idx + 1] = (180.0 + 75.0 * val).min(255.0) as u8;
+                    out[idx + 2] = (70.0 + 185.0 * val * val).min(255.0) as u8;
+                    out[idx + 3] = (val * 255.0).min(255.0) as u8;
+                }
+            }
+        }
+    }
+    (out, w, h)
+}
+
+fn load_muzzle_flash_atlas(assets_root: &Path) -> Option<(Vec<u8>, u32, u32)> {
+    let candidates = [
+        assets_root.join("vfx").join("muzzle_flash_pixel_atlas.png"),
+        assets_root
+            .join("..")
+            .join("client")
+            .join("src")
+            .join("main")
+            .join("resources")
+            .join("assets")
+            .join("sector0")
+            .join("textures")
+            .join("vfx")
+            .join("muzzle_flash_pixel_atlas.png"),
+    ];
+    for path in candidates {
+        if let Ok(img) = image::open(&path) {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            return Some((rgba.into_raw(), w, h));
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_geo_mesh_gpu(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    tex_bgl: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    verts: &[GeoVertex],
+    idxs: &[u32],
+    rgba: &[u8],
+    tw: u32,
+    th: u32,
+    baked: Option<BakedGeoMesh>,
+    anims: WeaponAnimSet,
+) -> BakedGpuMesh {
+    let vb_bytes = bytemuck::cast_slice(verts);
+    let vb = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sector0_viewmodel_vb"),
+        size: vb_bytes.len().max(4) as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
     });
+    if !vb_bytes.is_empty() {
+        queue.write_buffer(&vb, 0, vb_bytes);
+    }
+    let ib_bytes = bytemuck::cast_slice(idxs);
+    let ib = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sector0_viewmodel_ib"),
+        size: ib_bytes.len().max(4) as u64,
+        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    if !ib_bytes.is_empty() {
+        queue.write_buffer(&ib, 0, ib_bytes);
+    }
+    let tex_bg = create_texture_bind_group(
+        device,
+        queue,
+        tex_bgl,
+        sampler,
+        rgba,
+        tw,
+        th,
+        "sector0_viewmodel_tex",
+    );
     BakedGpuMesh {
         vb,
         ib,
         index_count: idxs.len() as u32,
         tex_bg,
-        bolt_bone_idx: -1,
+        baked,
+        anims,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_weapon_or_attach_mesh(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -427,6 +637,7 @@ fn load_weapon_or_attach_mesh(
     assets_root: &Path,
     rel_dir: &str,
     id: &str,
+    is_weapon: bool,
 ) -> Option<BakedGpuMesh> {
     let dir = assets_root.join(rel_dir).join(id);
     let geo_raw = std::fs::read_to_string(dir.join(format!("{id}.geo.json"))).ok()?;
@@ -443,45 +654,43 @@ fn load_weapon_or_attach_mesh(
             let (w, h) = buf.dimensions();
             (buf.into_raw(), w, h)
         }
-        None => (vec![110, 114, 108, 255], 1, 1),
+        None => (vec![74, 78, 76, 255], 1, 1),
     };
-    let bolt_bone_idx = baked
-        .bones
-        .iter()
-        .position(|b| {
-            let n = b.name.to_ascii_lowercase();
-            n.contains("bolt") || n.contains("slide") || n.contains("carrier")
-        })
-        .map(|i| i as i32)
-        .unwrap_or(-1);
-    let mut gpu_mesh = upload_geo_mesh_gpu(
+    let anims = if is_weapon {
+        load_weapon_animation_set(assets_root, id)
+    } else {
+        WeaponAnimSet::default()
+    };
+    let verts = baked.vertices.clone();
+    let idxs = baked.indices.clone();
+    Some(upload_geo_mesh_gpu(
         device,
         queue,
         tex_bgl,
         sampler,
-        &baked.vertices,
-        &baked.indices,
+        &verts,
+        &idxs,
         &rgba,
         tw,
         th,
-    );
-    gpu_mesh.bolt_bone_idx = bolt_bone_idx;
-    Some(gpu_mesh)
+        Some(baked),
+        anims,
+    ))
 }
 
-fn create_viewmodel_pipeline(
+fn create_viewmodel_pipelines(
     device: &wgpu::Device,
     shader: &wgpu::ShaderModule,
     u_bgl: &wgpu::BindGroupLayout,
     tex_bgl: &wgpu::BindGroupLayout,
     format: wgpu::TextureFormat,
-) -> wgpu::RenderPipeline {
+) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("sector0_viewmodel_layout"),
         bind_group_layouts: &[Some(u_bgl), Some(tex_bgl)],
         immediate_size: 0,
     });
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let opaque = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("sector0_viewmodel_pipeline"),
         layout: Some(&layout),
         vertex: wgpu::VertexState {
@@ -493,7 +702,7 @@ fn create_viewmodel_pipeline(
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
             front_face: wgpu::FrontFace::Ccw,
-            cull_mode: None,
+            cull_mode: Some(wgpu::Face::Back),
             ..Default::default()
         },
         depth_stencil: Some(wgpu::DepthStencilState {
@@ -516,7 +725,55 @@ fn create_viewmodel_pipeline(
         }),
         multiview_mask: None,
         cache: None,
-    })
+    });
+    let flash = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("sector0_viewmodel_flash_pipeline"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(geo_vertex_layout())],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: CORE_3D_DEPTH_FORMAT,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(DEPTH_COMPARE),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::SrcAlpha,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::Zero,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+    (opaque, flash)
 }
 
 fn create_viewmodel_gpu(
@@ -530,16 +787,28 @@ fn create_viewmodel_gpu(
     });
     let u_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("sector0_viewmodel_u_bgl"),
-        entries: &[wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: true,
-                min_binding_size: None,
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: None,
+                },
+                count: None,
             },
-            count: None,
-        }],
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
     });
     let tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("sector0_viewmodel_tex_bgl"),
@@ -568,7 +837,7 @@ fn create_viewmodel_gpu(
         min_filter: wgpu::FilterMode::Nearest,
         ..Default::default()
     });
-    let hdr_pipe = create_viewmodel_pipeline(
+    let (hdr_pipe, flash_hdr_pipe) = create_viewmodel_pipelines(
         device,
         &shader,
         &u_bgl,
@@ -581,40 +850,94 @@ fn create_viewmodel_gpu(
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
+    let bones_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sector0_viewmodel_bones"),
+        size: (MAX_WEAPON_BONES * std::mem::size_of::<[[f32; 4]; 4]>()) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
     let (depth_tex, depth_view) = create_depth_target(device, size);
 
-    // Tactical olive camo pixel sleeve texture (4x4 RGBA).
-    let mut sleeve_rgba = Vec::with_capacity(64);
-    for i in 0..16 {
-        let c = match i % 4 {
-            0 => [74, 86, 62, 255],
-            1 => [64, 74, 54, 255],
-            2 => [82, 92, 68, 255],
-            _ => [58, 66, 48, 255],
-        };
-        sleeve_rgba.extend_from_slice(&c);
-    }
-    let unit_arm_mesh = build_unit_box_mesh(device, queue, &tex_bgl, &sampler, &sleeve_rgba);
+    let (arm_rgba, aw, ah) = build_tactical_arm_texture();
+    let arms_tex_bg = create_texture_bind_group(
+        device,
+        queue,
+        &tex_bgl,
+        &sampler,
+        &arm_rgba,
+        aw,
+        ah,
+        "sector0_viewmodel_arm_tex",
+    );
+    let arms_vb = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sector0_viewmodel_arms_vb"),
+        size: (ARM_MAX_VERTS * std::mem::size_of::<GeoVertex>()) as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let arms_ib = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sector0_viewmodel_arms_ib"),
+        size: (ARM_MAX_INDICES * std::mem::size_of::<u32>()) as u64,
+        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
 
-    // Bright muzzle-flash core pixel texture (4x4 RGBA).
-    let flash_rgba = [255u8, 232, 160, 220].repeat(16);
-    let flash_mesh = build_unit_box_mesh(device, queue, &tex_bgl, &sampler, &flash_rgba);
+    let (flash_rgba, fw, fh) = build_fallback_flash_atlas();
+    let flash_tex_bg = create_texture_bind_group(
+        device,
+        queue,
+        &tex_bgl,
+        &sampler,
+        &flash_rgba,
+        fw,
+        fh,
+        "sector0_viewmodel_flash_tex",
+    );
+    let flash_vb = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sector0_viewmodel_flash_vb"),
+        size: (FLASH_MAX_VERTS * std::mem::size_of::<GeoVertex>()) as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let flash_ib = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sector0_viewmodel_flash_ib"),
+        size: (FLASH_MAX_INDICES * std::mem::size_of::<u32>()) as u64,
+        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
 
     ViewmodelGpuState {
         hdr_pipe,
+        flash_hdr_pipe,
         off_pipe: None,
         shader,
         u_bgl,
         tex_bgl,
         sampler,
         u_buf,
+        bones_buf,
         depth_tex,
         depth_view,
         depth_size: size.max(UVec2::ONE),
         meshes: HashMap::new(),
-        unit_arm_mesh,
-        flash_mesh,
+        arms_vb,
+        arms_ib,
+        arms_tex_bg,
+        flash_vb,
+        flash_ib,
+        flash_tex_bg,
+        flash_loaded_from_disk: false,
     }
+}
+
+fn bone_world_pos(
+    baked: &BakedGeoMesh,
+    bone_mats: &[Mat4; MAX_WEAPON_BONES],
+    name: &str,
+) -> Option<Vec3> {
+    let idx = baked.bone_by_name.get(name).copied()?;
+    let bone = baked.bones.get(idx)?;
+    Some(bone_mats[idx.min(MAX_WEAPON_BONES - 1)].transform_point3(bone.pivot_m))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -656,12 +979,28 @@ fn draw_viewmodel_1p(
         gpu.depth_view = dv;
         gpu.depth_size = size;
     }
+    if !gpu.flash_loaded_from_disk {
+        gpu.flash_loaded_from_disk = true;
+        if let Some((rgba, fw, fh)) = load_muzzle_flash_atlas(&extracted.0.assets_root) {
+            gpu.flash_tex_bg = create_texture_bind_group(
+                wgpu_dev,
+                wgpu_queue,
+                &gpu.tex_bgl,
+                &gpu.sampler,
+                &rgba,
+                fw,
+                fh,
+                "sector0_viewmodel_flash_atlas_png",
+            );
+        }
+    }
 
     if !use_hdr {
         let fmt = target.main_texture_format();
-        if gpu.off_pipe.as_ref().is_none_or(|(f, _)| *f != fmt) {
-            let p = create_viewmodel_pipeline(wgpu_dev, &gpu.shader, &gpu.u_bgl, &gpu.tex_bgl, fmt);
-            gpu.off_pipe = Some((fmt, p));
+        if gpu.off_pipe.as_ref().is_none_or(|(f, _, _)| *f != fmt) {
+            let (p, fp) =
+                create_viewmodel_pipelines(wgpu_dev, &gpu.shader, &gpu.u_bgl, &gpu.tex_bgl, fmt);
+            gpu.off_pipe = Some((fmt, p, fp));
         }
     }
 
@@ -676,6 +1015,7 @@ fn draw_viewmodel_1p(
             &extracted.0.assets_root,
             "weapons",
             &extracted.0.weapon_id,
+            true,
         );
         gpu.meshes.insert(wkey.clone(), loaded);
     }
@@ -693,13 +1033,26 @@ fn draw_viewmodel_1p(
                 &extracted.0.assets_root,
                 "weapons/attachments",
                 att,
+                false,
             );
             gpu.meshes.insert(akey, loaded);
         }
     }
 
+    // Evaluate 48-bone Bedrock animation palette for the active firearm.
+    let bone_mats: [Mat4; MAX_WEAPON_BONES] = if let Some(Some(wmesh)) = gpu.meshes.get(&wkey)
+        && let Some(ref baked) = wmesh.baked
+    {
+        evaluate_weapon_bones(baked, &wmesh.anims, extracted.0.pose.anim)
+    } else {
+        [Mat4::IDENTITY; MAX_WEAPON_BONES]
+    };
+    let flat_bones: [[[f32; 4]; 4]; MAX_WEAPON_BONES] = bone_mats.map(|m| m.to_cols_array_2d());
+    wgpu_queue.write_buffer(&gpu.bones_buf, 0, bytemuck::cast_slice(&flat_bones));
+
+    // Java FirstPersonArmRenderer uses 70.0 deg vertical hand FOV.
     let aspect = size.x as f32 / size.y as f32;
-    let proj = reverse_z_perspective_rh(62.0_f32.to_radians(), aspect, 0.03);
+    let proj = reverse_z_perspective_rh(70.0_f32.to_radians(), aspect, 0.03);
     let pose = extracted.0.pose;
     let weapon_rot = Quat::from_euler(
         EulerRot::YXZ,
@@ -713,137 +1066,240 @@ fn draw_viewmodel_1p(
         pose.pos_m,
     );
 
-    let mut draw_list: Vec<(String, Mat4, [f32; 4])> = Vec::with_capacity(MAX_VIEWMODEL_DRAWS);
-    draw_list.push((wkey, weapon_model, [1.0, 1.0, 1.0, 0.0]));
+    // Each draw entry: (key, model_mat, tint_emissive, flags)
+    let mut draw_list: Vec<(String, Mat4, [f32; 4], [f32; 4])> =
+        Vec::with_capacity(MAX_VIEWMODEL_DRAWS);
+    draw_list.push((
+        wkey.clone(),
+        weapon_model,
+        [1.0, 1.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+    ));
 
-    // Mount equipped attachments at exact `.sector0.json` anchor pivots.
+    let weapon_baked = gpu
+        .meshes
+        .get(&wkey)
+        .and_then(|o| o.as_ref())
+        .and_then(|m| m.baked.as_ref());
+
+    let mut arms_index_count = 0u32;
+    let mut flash_index_count = 0u32;
+    let mut flash_slot: Option<usize> = None;
+
     if let Some(ref rs) = extracted.0.render_spec {
         let upm = rs.units_per_meter.max(1.0);
-        let slot_anchors = [
-            rs.anchors.slot_optic,
-            rs.anchors.slot_muzzle,
-            rs.anchors.slot_underbarrel,
-            rs.anchors.slot_tactical_side,
-            rs.anchors.slot_mag,
+        let slot_defs: [(&str, [f32; 3]); 5] = [
+            ("slot_optic", rs.anchors.slot_optic),
+            ("slot_muzzle", rs.anchors.slot_muzzle),
+            ("slot_underbarrel", rs.anchors.slot_underbarrel),
+            ("slot_tactical_side", rs.anchors.slot_tactical_side),
+            ("slot_mag", rs.anchors.slot_mag),
         ];
-        for (att_id, anchor_u) in extracted.0.attachments.iter().zip(slot_anchors) {
+        for (att_id, (bone_name, anchor_u)) in extracted.0.attachments.iter().zip(slot_defs) {
             if att_id.is_empty() {
                 continue;
             }
             let local_m = Vec3::new(-anchor_u[0] / upm, anchor_u[1] / upm, anchor_u[2] / upm);
-            let m = weapon_model * Mat4::from_translation(local_m);
-            draw_list.push((format!("attach:{att_id}"), m, [1.0, 1.0, 1.0, 0.0]));
+            let slot_mat = if let Some(baked) = weapon_baked
+                && let Some(&bidx) = baked.bone_by_name.get(bone_name)
+                && let Some(bone) = baked.bones.get(bidx)
+            {
+                bone_mats[bidx.min(MAX_WEAPON_BONES - 1)] * Mat4::from_translation(bone.pivot_m)
+            } else {
+                Mat4::from_translation(local_m)
+            };
+            let m = weapon_model * slot_mat;
+            draw_list.push((
+                format!("attach:{att_id}"),
+                m,
+                [1.0, 1.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0],
+            ));
         }
 
-        // 2-bone IK tactical forearms & hands anchored to weapon grip/handguard.
-        let r_hand_local = Vec3::new(
-            -rs.anchors.hand_right_ik[0] / upm,
-            rs.anchors.hand_right_ik[1] / upm,
-            rs.anchors.hand_right_ik[2] / upm,
-        );
-        let l_hand_local = Vec3::new(
-            -rs.anchors.hand_left_ik[0] / upm,
-            rs.anchors.hand_left_ik[1] / upm,
-            rs.anchors.hand_left_ik[2] / upm,
-        );
-        let r_hand = weapon_model.transform_point3(r_hand_local);
-        let l_hand = weapon_model.transform_point3(l_hand_local);
-        let ads = pose.ads_t;
-        let r_shoulder = Vec3::new(0.28, -0.34, -0.04).lerp(Vec3::new(0.21, -0.31, -0.10), ads);
-        let l_shoulder = Vec3::new(-0.26, -0.35, -0.12).lerp(Vec3::new(-0.18, -0.32, -0.28), ads);
-        let r_elbow = solve_two_bone_ik(
-            r_shoulder,
-            r_hand,
-            r_shoulder + Vec3::new(0.18, -0.35, -0.05),
-            0.30,
-            0.29,
-        );
-        let l_elbow = solve_two_bone_ik(
-            l_shoulder,
-            l_hand,
-            l_shoulder + Vec3::new(-0.18, -0.38, -0.05),
-            0.30,
-            0.29,
-        );
-        // Tactical olive sleeves (upper arms) + dark tactical gloves (forearms).
-        draw_list.push((
-            "__arm".to_owned(),
-            segment_box_matrix(r_shoulder, r_elbow, 0.088, 0.088),
-            [0.95, 1.0, 0.90, 0.0],
-        ));
-        draw_list.push((
-            "__arm".to_owned(),
-            segment_box_matrix(r_elbow, r_hand, 0.074, 0.074),
-            [0.36, 0.35, 0.32, 0.0],
-        ));
-        draw_list.push((
-            "__arm".to_owned(),
-            segment_box_matrix(l_shoulder, l_elbow, 0.088, 0.088),
-            [0.95, 1.0, 0.90, 0.0],
-        ));
-        draw_list.push((
-            "__arm".to_owned(),
-            segment_box_matrix(l_elbow, l_hand, 0.074, 0.074),
-            [0.36, 0.35, 0.32, 0.0],
-        ));
-
-        // HDR muzzle flash star when firing!
-        if pose.muzzle_flash_01 > 0.05 {
-            let muzzle_local = Vec3::new(
-                -rs.anchors.muzzle_point[0] / upm,
-                rs.anchors.muzzle_point[1] / upm,
-                rs.anchors.muzzle_point[2] / upm - 0.06,
-            );
-            let muzzle_view = weapon_model.transform_point3(muzzle_local);
-            let s = 0.08 + 0.09 * pose.muzzle_flash_01;
-            let fm = Mat4::from_scale_rotation_translation(
-                Vec3::new(s, s, s * 2.2),
-                weapon_rot,
-                muzzle_view,
-            );
-            draw_list.push((
-                "__flash".to_owned(),
-                fm,
-                [1.0, 0.72, 0.28, 9.0 * pose.muzzle_flash_01],
+        // Continuous 3-ring skinned tactical arms matching Java FirstPersonArmRenderer proportions & grip.
+        let r_base_local = weapon_baked
+            .and_then(|b| bone_world_pos(b, &bone_mats, "hand_right_ik"))
+            .unwrap_or(Vec3::new(
+                -rs.anchors.hand_right_ik[0] / upm,
+                rs.anchors.hand_right_ik[1] / upm,
+                rs.anchors.hand_right_ik[2] / upm,
             ));
+        let mut l_base_local = weapon_baked
+            .and_then(|b| bone_world_pos(b, &bone_mats, "hand_left_ik"))
+            .unwrap_or(Vec3::new(
+                -rs.anchors.hand_left_ik[0] / upm,
+                rs.anchors.hand_left_ik[1] / upm,
+                rs.anchors.hand_left_ik[2] / upm,
+            ));
+
+        // During reload, drive left hand to follow animated magazine (and charging handle on dry reload!).
+        if pose.reload_progress_01 > 0.02
+            && let Some(baked) = weapon_baked
+        {
+            let rp = pose.reload_progress_01;
+            if rp < 0.72
+                && let Some(mag_p) = bone_world_pos(baked, &bone_mats, "slot_mag")
+            {
+                let w = ((rp / 0.12).min(1.0) * ((0.72 - rp) / 0.10).min(1.0)).clamp(0.0, 1.0);
+                l_base_local = l_base_local.lerp(mag_p + Vec3::new(-0.02, -0.055, 0.015), w);
+            } else if pose.reload_is_empty
+                && (0.72..=0.96).contains(&rp)
+                && let Some(ch_p) = bone_world_pos(baked, &bone_mats, "charging_handle")
+            {
+                let w =
+                    (((rp - 0.72) / 0.08).min(1.0) * ((0.96 - rp) / 0.08).min(1.0)).clamp(0.0, 1.0);
+                l_base_local = l_base_local.lerp(ch_p + Vec3::new(0.01, -0.015, 0.015), w);
+            }
+        }
+
+        let ads = pose.ads_t;
+        // Exact Java weapon-space grip offsets so left hand cradles under handguard (zero clipping!).
+        let r_hand = weapon_model.transform_point3(r_base_local + Vec3::new(0.004, -0.012, 0.008));
+        let l_hand = weapon_model
+            .transform_point3(l_base_local + Vec3::new(-0.034, -0.044 - 0.003 * ads, 0.010));
+
+        let recoil_push = Vec3::new(0.0, 0.0, pose.recoil_z_m * 0.55);
+        let r_shoulder =
+            Vec3::new(0.27, -0.35, 0.06).lerp(Vec3::new(0.20, -0.32, 0.02), ads) + recoil_push;
+        let l_shoulder =
+            Vec3::new(-0.27, -0.36, 0.02).lerp(Vec3::new(-0.19, -0.33, -0.04), ads) + recoil_push;
+
+        let arm_scale = 0.62 * (1.0 - ads) + 0.52 * ads;
+        let half_w = 0.125 * arm_scale; // 0.155 m hip / 0.130 m ADS full thickness!
+        let r_seg = (0.375 * arm_scale).max(r_shoulder.distance(r_hand) * 0.54);
+        let l_seg = (0.375 * arm_scale).max(l_shoulder.distance(l_hand) * 0.54);
+
+        // Weapon-space +Z REARWARD elbow poles (fixing inverted forward poles).
+        let r_pole = r_shoulder + weapon_rot * Vec3::new(0.24, -0.34, 0.38);
+        let l_pole = l_shoulder + weapon_rot * Vec3::new(-0.24, -0.38, 0.36);
+        let r_elbow = solve_two_bone_ik(r_shoulder, r_hand, r_pole, r_seg, r_seg);
+        let l_elbow = solve_two_bone_ik(l_shoulder, l_hand, l_pole, l_seg, l_seg);
+
+        let mut arm_verts = Vec::with_capacity(128);
+        let mut arm_idxs = Vec::with_capacity(256);
+        emit_connected_limb(
+            &mut arm_verts,
+            &mut arm_idxs,
+            r_shoulder,
+            r_elbow,
+            r_hand,
+            half_w,
+            (-16.0_f32).to_radians(),
+        );
+        emit_connected_limb(
+            &mut arm_verts,
+            &mut arm_idxs,
+            l_shoulder,
+            l_elbow,
+            l_hand,
+            half_w,
+            (38.0_f32).to_radians(),
+        );
+        if !arm_verts.is_empty()
+            && arm_verts.len() <= ARM_MAX_VERTS
+            && arm_idxs.len() <= ARM_MAX_INDICES
+        {
+            wgpu_queue.write_buffer(&gpu.arms_vb, 0, bytemuck::cast_slice(&arm_verts));
+            wgpu_queue.write_buffer(&gpu.arms_ib, 0, bytemuck::cast_slice(&arm_idxs));
+            arms_index_count = arm_idxs.len() as u32;
+            draw_list.push((
+                "__arms".to_owned(),
+                Mat4::IDENTITY,
+                [1.0, 1.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0],
+            ));
+        }
+
+        // Authentic 2-quad pixel-art muzzle flash at live muzzle tip!
+        if pose.muzzle_flash_01 > 0.02 {
+            let mut muzzle_local = weapon_baked
+                .and_then(|b| bone_world_pos(b, &bone_mats, "muzzle_point"))
+                .unwrap_or(Vec3::new(
+                    -rs.anchors.muzzle_point[0] / upm,
+                    rs.anchors.muzzle_point[1] / upm,
+                    rs.anchors.muzzle_point[2] / upm,
+                ));
+            // Extend muzzle tip forward if a muzzle brake/suppressor attachment is mounted.
+            if !extracted.0.attachments[1].is_empty() {
+                let extra = if extracted.0.attachments[1].contains("supp") {
+                    0.18
+                } else {
+                    0.09
+                };
+                muzzle_local.z -= extra;
+            }
+            let muzzle_view = weapon_model.transform_point3(muzzle_local);
+            let expand = 1.0 - pose.muzzle_flash_01;
+            let suppressed = extracted.0.attachments[1].contains("supp");
+            let outer_half = if suppressed {
+                0.055 + 0.04 * expand
+            } else {
+                0.115 + 0.095 * expand
+            };
+            let mut f_verts = Vec::with_capacity(8);
+            let mut f_idxs = Vec::with_capacity(12);
+            emit_muzzle_flash_quads(
+                &mut f_verts,
+                &mut f_idxs,
+                muzzle_view,
+                outer_half,
+                pose.flash_variant,
+            );
+            if !f_verts.is_empty()
+                && f_verts.len() <= FLASH_MAX_VERTS
+                && f_idxs.len() <= FLASH_MAX_INDICES
+            {
+                wgpu_queue.write_buffer(&gpu.flash_vb, 0, bytemuck::cast_slice(&f_verts));
+                wgpu_queue.write_buffer(&gpu.flash_ib, 0, bytemuck::cast_slice(&f_idxs));
+                flash_index_count = f_idxs.len() as u32;
+                flash_slot = Some(draw_list.len());
+                let alpha = pose.muzzle_flash_01.powf(0.65);
+                draw_list.push((
+                    "__flash".to_owned(),
+                    Mat4::IDENTITY,
+                    [1.0, 0.84, 0.56, if suppressed { 2.8 } else { 5.4 }],
+                    [0.0, 1.0, alpha, 0.0],
+                ));
+            }
         }
     }
 
     draw_list.truncate(MAX_VIEWMODEL_DRAWS);
-    for (slot, (key, model_mat, tint)) in draw_list.iter().enumerate() {
+    for (slot, (_, model_mat, tint, flags)) in draw_list.iter().enumerate() {
         let clip_from_model = proj * *model_mat;
         let normal_mat = Mat4::from_mat3(glam::Mat3::from_mat4(*model_mat).inverse().transpose());
-        let bolt_idx = if key.starts_with("weapon:") {
-            gpu.meshes
-                .get(key)
-                .and_then(|o| o.as_ref())
-                .map(|m| m.bolt_bone_idx)
-                .unwrap_or(-1)
-        } else {
-            -1
-        };
         let u = ViewmodelUniforms {
             clip_from_model: clip_from_model.to_cols_array_2d(),
             normal_from_model: normal_mat.to_cols_array_2d(),
             sun_dir_light: [0.35, 0.85, 0.40, 0.92],
             tint_emissive: *tint,
-            bolt_anim: [bolt_idx as f32, pose.bolt_kick_m, 0.0, 0.0],
+            flags: *flags,
         };
         wgpu_queue.write_buffer(&gpu.u_buf, (slot * 256) as u64, bytemuck::bytes_of(&u));
     }
 
-    let u_bg = wgpu_dev.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("sector0_viewmodel_u_bg"),
-        layout: &gpu.u_bgl,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer: &gpu.u_buf,
-                offset: 0,
-                size: std::num::NonZeroU64::new(std::mem::size_of::<ViewmodelUniforms>() as u64),
-            }),
-        }],
-    });
+    let u_bg =
+        wgpu_dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sector0_viewmodel_u_bg"),
+            layout: &gpu.u_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &gpu.u_buf,
+                        offset: 0,
+                        size: std::num::NonZeroU64::new(
+                            std::mem::size_of::<ViewmodelUniforms>() as u64
+                        ),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: gpu.bones_buf.as_entire_binding(),
+                },
+            ],
+        });
 
     let color_att = if let (true, Some(hdr)) = (use_hdr, hdr_target.as_deref()) {
         wgpu::RenderPassColorAttachment {
@@ -859,10 +1315,10 @@ fn draw_viewmodel_1p(
         target.get_color_attachment()
     };
 
-    let pipe = if use_hdr {
-        &gpu.hdr_pipe
-    } else if let Some((_, ref p)) = gpu.off_pipe {
-        p
+    let (opaque_pipe, flash_pipe) = if use_hdr {
+        (&gpu.hdr_pipe, &gpu.flash_hdr_pipe)
+    } else if let Some((_, ref p, ref fp)) = gpu.off_pipe {
+        (p, fp)
     } else {
         return;
     };
@@ -884,15 +1340,24 @@ fn draw_viewmodel_1p(
             occlusion_query_set: None,
             multiview_mask: None,
         });
-    pass.set_pipeline(pipe);
 
-    for (slot, (key, _, _)) in draw_list.iter().enumerate() {
-        let mesh = match key.as_str() {
-            "__arm" => Some(&gpu.unit_arm_mesh),
-            "__flash" => Some(&gpu.flash_mesh),
-            other => gpu.meshes.get(other).and_then(|o| o.as_ref()),
-        };
-        let Some(mesh) = mesh else {
+    // 1. Opaque pass: skinned weapon, attachments, continuous 3-ring tactical arms.
+    pass.set_pipeline(opaque_pipe);
+    for (slot, (key, _, _, _)) in draw_list.iter().enumerate() {
+        if key == "__flash" {
+            continue;
+        }
+        if key == "__arms" {
+            if arms_index_count > 0 {
+                pass.set_bind_group(0, &u_bg, &[(slot * 256) as u32]);
+                pass.set_bind_group(1, &gpu.arms_tex_bg, &[]);
+                pass.set_vertex_buffer(0, gpu.arms_vb.slice(..));
+                pass.set_index_buffer(gpu.arms_ib.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..arms_index_count, 0, 0..1);
+            }
+            continue;
+        }
+        let Some(mesh) = gpu.meshes.get(key).and_then(|o| o.as_ref()) else {
             continue;
         };
         pass.set_bind_group(0, &u_bg, &[(slot * 256) as u32]);
@@ -900,6 +1365,18 @@ fn draw_viewmodel_1p(
         pass.set_vertex_buffer(0, mesh.vb.slice(..));
         pass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
         pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+    }
+
+    // 2. Additive translucent pass: 2-quad pixel-art muzzle flash at muzzle tip.
+    if let Some(fslot) = flash_slot
+        && flash_index_count > 0
+    {
+        pass.set_pipeline(flash_pipe);
+        pass.set_bind_group(0, &u_bg, &[(fslot * 256) as u32]);
+        pass.set_bind_group(1, &gpu.flash_tex_bg, &[]);
+        pass.set_vertex_buffer(0, gpu.flash_vb.slice(..));
+        pass.set_index_buffer(gpu.flash_ib.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..flash_index_count, 0, 0..1);
     }
 }
 
@@ -909,12 +1386,12 @@ mod tests {
 
     #[test]
     fn two_bone_ik_preserves_segment_lengths() {
-        let shoulder = Vec3::new(0.28, -0.34, -0.04);
+        let shoulder = Vec3::new(0.28, -0.34, 0.04);
         let hand = Vec3::new(0.18, -0.22, -0.36);
         let elbow = solve_two_bone_ik(
             shoulder,
             hand,
-            shoulder + Vec3::new(0.2, -0.4, 0.0),
+            shoulder + Vec3::new(0.2, -0.4, 0.35),
             0.30,
             0.29,
         );
@@ -924,10 +1401,34 @@ mod tests {
 
     #[test]
     fn reverse_z_perspective_maps_near_to_one_and_far_toward_zero() {
-        let proj = reverse_z_perspective_rh(62.0_f32.to_radians(), 16.0 / 9.0, 0.03);
+        let proj = reverse_z_perspective_rh(70.0_f32.to_radians(), 16.0 / 9.0, 0.03);
         let near_p = proj * glam::Vec4::new(0.0, 0.0, -0.03, 1.0);
         let far_p = proj * glam::Vec4::new(0.0, 0.0, -10.0, 1.0);
         assert!((near_p.z / near_p.w - 1.0).abs() < 1e-4);
         assert!(far_p.z / far_p.w > 0.0 && far_p.z / far_p.w < 0.01);
+    }
+
+    #[test]
+    fn skinned_limb_emits_finite_ccw_geometry_and_flash_emits_two_quads() {
+        let mut verts = Vec::new();
+        let mut idxs = Vec::new();
+        emit_connected_limb(
+            &mut verts,
+            &mut idxs,
+            Vec3::new(0.27, -0.35, 0.06),
+            Vec3::new(0.29, -0.44, -0.14),
+            Vec3::new(0.16, -0.22, -0.36),
+            0.0775,
+            -0.28,
+        );
+        assert!(!verts.is_empty());
+        assert_eq!(idxs.len() % 3, 0);
+        assert!(verts.iter().all(|v| v.pos.iter().all(|x| x.is_finite())));
+
+        let mut fv = Vec::new();
+        let mut fi = Vec::new();
+        emit_muzzle_flash_quads(&mut fv, &mut fi, Vec3::new(0.1, -0.1, -0.8), 0.14, 2);
+        assert_eq!(fv.len(), 8);
+        assert_eq!(fi.len(), 12);
     }
 }

@@ -6,6 +6,7 @@ use sector0_protocol::messages::{
 };
 use sector0_weapons::{PlayerStance, RecoilSolverState, TacticalMode, WeaponClass};
 
+use crate::infantry::anim::{ActiveWeaponClip, WeaponAnimPlayback};
 use crate::infantry::catalog::ClientWeaponCatalog;
 
 /// Distinguishes infantry tactical flashlight from vehicle headlights in ShadowAtlas exclusion.
@@ -74,14 +75,24 @@ pub struct ViewmodelPose {
     pub pos_m: Vec3,
     /// Local Euler angles in degrees `(pitch_x, yaw_y, roll_z)`.
     pub rot_deg: Vec3,
-    /// Muzzle flash intensity `[0, 1]` for HDR glow & dynamic light.
+    /// Muzzle flash intensity `[0, 1]` for HDR glow & pixel-atlas quads.
     pub muzzle_flash_01: f32,
+    /// Shot sequence index for rotating 2x2 muzzle-flash pixel atlas cells.
+    pub flash_variant: u32,
     /// Bolt rearward kick in meters (for visual reciprocating bolt/slide).
     pub bolt_kick_m: f32,
     /// Reload dip `[0, 1]`.
     pub reload_dip_01: f32,
+    /// Active reload progress `[0, 1]` (`0` when not reloading).
+    pub reload_progress_01: f32,
+    /// True during empty reload (triggers bolt-rack hand tracking).
+    pub reload_is_empty: bool,
     /// ADS blend `[0, 1]`.
     pub ads_t: f32,
+    /// Recoil shoulder pushback along `+Z` (meters) for 1P arm compression.
+    pub recoil_z_m: f32,
+    /// Active Bedrock `.animation.json` playback state.
+    pub anim: WeaponAnimPlayback,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -93,6 +104,8 @@ pub struct QaInfantryPreview {
     pub force_ads: Option<bool>,
     pub force_tactical_mode: Option<u8>,
     pub force_stance: Option<PlayerStance>,
+    pub force_walk: bool,
+    pub force_sprint: bool,
 }
 
 #[derive(Resource, Debug)]
@@ -119,6 +132,17 @@ pub struct InfantryControlState {
     pub applied_recoil_yaw_deg: f32,
     pub tactical_optimistic_s: f32,
     pub muzzle_flash_s: f32,
+    pub muzzle_flash_dur_s: f32,
+    pub fov_punch_deg: f32,
+    pub draw_elapsed_s: f32,
+    pub fire_anim_s: f32,
+    pub reload_elapsed_s: f32,
+    pub reload_is_empty: bool,
+    pub walk_bob_strength: f32,
+    pub sprint_blend_01: f32,
+    pub strafe_lean_deg: f32,
+    pub vertical_lag_m: f32,
+    pub prev_player_y: Option<f64>,
     pub inspect_elapsed_s: Option<f32>,
     pub melee_elapsed_s: Option<f32>,
     pub sway_lag_yaw_deg: f32,
@@ -167,6 +191,17 @@ impl Default for InfantryControlState {
             applied_recoil_yaw_deg: 0.0,
             tactical_optimistic_s: 0.0,
             muzzle_flash_s: 0.0,
+            muzzle_flash_dur_s: 0.112,
+            fov_punch_deg: 0.0,
+            draw_elapsed_s: 1.0,
+            fire_anim_s: 1.0,
+            reload_elapsed_s: 0.0,
+            reload_is_empty: false,
+            walk_bob_strength: 0.0,
+            sprint_blend_01: 0.0,
+            strafe_lean_deg: 0.0,
+            vertical_lag_m: 0.0,
+            prev_player_y: None,
             inspect_elapsed_s: None,
             melee_elapsed_s: None,
             sway_lag_yaw_deg: 0.0,
@@ -224,19 +259,35 @@ impl InfantryControlState {
         catalog: &ClientWeaponCatalog,
         med_recoil_mult: f32,
     ) {
+        self.trigger_recoil_kick_ex(weapon_id, catalog, med_recoil_mult, false);
+    }
+
+    pub fn trigger_recoil_kick_ex(
+        &mut self,
+        weapon_id: &str,
+        catalog: &ClientWeaponCatalog,
+        med_recoil_mult: f32,
+        suppressed: bool,
+    ) {
         let med = WeaponHandlingModifiers {
             recoil_mult: med_recoil_mult.clamp(0.5, 4.0),
             ..WeaponHandlingModifiers::default()
         };
         let rng = ((self.shot_seq.wrapping_mul(2654435761) >> 24) as f32 / 127.5) - 1.0;
         if let Some(def) = catalog.weapon_def(weapon_id) {
-            self.recoil
+            let imp = self
+                .recoil
                 .on_shot(def, 1.0, 1.0, self.stance, self.mounted, &med, rng);
+            self.fov_punch_deg = (self.fov_punch_deg + imp.fov_punch_deg.clamp(0.4, 2.2)).min(3.0);
         } else {
-            self.recoil.spring_z_m = (self.recoil.spring_z_m + 0.045).min(0.105);
+            self.recoil.spring_z_m = (self.recoil.spring_z_m + 0.048).min(0.11);
             self.recoil.spring_pitch_deg += 2.2;
+            self.fov_punch_deg = (self.fov_punch_deg + 1.2).min(3.0);
         }
-        self.muzzle_flash_s = 0.055;
+        let flash_dur = if suppressed { 0.052 } else { 0.112 };
+        self.muzzle_flash_dur_s = flash_dur;
+        self.muzzle_flash_s = flash_dur;
+        self.fire_anim_s = 0.0;
     }
 }
 
@@ -383,7 +434,7 @@ pub fn compute_viewmodel_pose(
     rot.y += ctrl.recoil.camera_yaw_deg.clamp(-4.0, 4.0) * 0.25 * (1.0 - ads_t * 0.45);
     rot.z += ctrl.recoil.spring_roll_deg;
 
-    // Layer 3: Lissajous breathing + hold-breath damping + mouse sway lag + walk bob.
+    // Layer 3: Lissajous breathing + hold-breath damping + mouse sway lag + smooth walk/sprint bob.
     let breath_mult = if ctrl.hold_breath_active { 0.18 } else { 1.0 } * (1.0 - ads_t * 0.55);
     let bx = (ctrl.breath_phase_s * std::f32::consts::TAU * 0.22).sin() * 0.0032 * breath_mult;
     let by = (ctrl.breath_phase_s * std::f32::consts::TAU * 0.11).cos() * 0.0042 * breath_mult;
@@ -394,10 +445,37 @@ pub fn compute_viewmodel_pose(
     rot.y += ctrl.sway_lag_yaw_deg * sway_scale;
     rot.x += ctrl.sway_lag_pitch_deg * sway_scale;
     rot.z -= ctrl.sway_lag_yaw_deg * 0.65 * sway_scale;
+    // Strafe roll lean + vertical jump/land lag.
+    rot.z += ctrl.strafe_lean_deg * (1.0 - ads_t * 0.72);
+    pos.y += ctrl.vertical_lag_m * (1.0 - ads_t * 0.65);
 
-    let bob_scale = (1.0 - ads_t * 0.78) * 0.010;
-    pos.x += ctrl.walk_bob_phase.sin() * bob_scale;
-    pos.y += (ctrl.walk_bob_phase * 2.0).cos().abs() * -bob_scale;
+    // Smooth figure-8 walk bob scaled cleanly by walk_bob_strength (decays to 0 on stop!).
+    let sprint_b = ctrl.sprint_blend_01.clamp(0.0, 1.0) * (1.0 - ads_t);
+    let walk_s = ctrl.walk_bob_strength.clamp(0.0, 1.0);
+    let bob_amp = (1.0 - ads_t * 0.78) * walk_s * (1.0 + sprint_b * 0.85);
+    let ph = ctrl.walk_bob_phase;
+    pos.x += ph.sin() * 0.0115 * bob_amp;
+    pos.y += (ph * 2.0).cos().abs() * -0.0125 * bob_amp;
+    pos.z += (ph * 2.0).sin() * 0.0045 * bob_amp;
+    rot.z += ph.sin() * 1.45 * bob_amp;
+    rot.x += (ph * 2.0).cos() * 0.85 * bob_amp;
+    rot.y += ph.cos() * 0.65 * bob_amp;
+
+    // Cross-chest low-ready sprint pose matching Java WeaponWorldRenderer.
+    if sprint_b > 0.005 {
+        let s = sprint_b * sprint_b * (3.0 - 2.0 * sprint_b);
+        pos += Vec3::new(-0.048, -0.052, 0.018) * s;
+        rot += Vec3::new(-14.5, 34.0, -18.0) * s;
+    }
+
+    // Stowed-to-ready weapon draw curve (`0.70 s`).
+    if ctrl.draw_elapsed_s < 0.70 {
+        let p = (ctrl.draw_elapsed_s / 0.70).clamp(0.0, 1.0);
+        let ease = 1.0 - (1.0 - p).powi(3);
+        let inv = 1.0 - ease;
+        pos += Vec3::new(0.04, -0.22, 0.06) * inv;
+        rot += Vec3::new(-32.0, -14.0, 18.0) * inv;
+    }
 
     // Wall obstruction straight-back retraction.
     if ctrl.obstruction_01 > 0.01 {
@@ -407,12 +485,19 @@ pub fn compute_viewmodel_pose(
         rot.z -= ob * 9.0;
     }
 
-    // Reload dip & inspect cant.
+    // Active reload & inspect/melee clip selection (driven by real Bedrock .animation.json!).
     let reload_dip_01 = if reload_state != 0 { 1.0 } else { 0.0 };
+    let reload_dur = if ctrl.reload_is_empty { 2.60 } else { 2.15 };
+    let reload_progress_01 = if reload_state != 0 {
+        (ctrl.reload_elapsed_s / reload_dur).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     if reload_dip_01 > 0.0 {
-        pos.y -= 0.075;
-        rot.x -= 14.0;
-        rot.z += 24.0;
+        // Smooth cant envelope so magazine well tilts naturally toward camera during mag swap.
+        let env = (reload_progress_01 * std::f32::consts::PI).sin().powf(0.55);
+        pos += Vec3::new(-0.024, -0.032, 0.016) * env;
+        rot += Vec3::new(8.0, 12.0, 18.0) * env;
     }
     if let Some(ins) = ctrl.inspect_elapsed_s {
         let s = ((ins / 1.8).clamp(0.0, 1.0) * std::f32::consts::PI).sin();
@@ -432,13 +517,60 @@ pub fn compute_viewmodel_pose(
         pos.z = max_pos_z;
     }
 
+    // Select active Bedrock .animation.json clip with strict priority order.
+    let (clip, anim_time_s) = if reload_state != 0 {
+        if ctrl.reload_is_empty || reload_state == 2 {
+            (ActiveWeaponClip::ReloadEmpty, ctrl.reload_elapsed_s)
+        } else {
+            (ActiveWeaponClip::ReloadTactical, ctrl.reload_elapsed_s)
+        }
+    } else if let Some(melee_t) = ctrl.melee_elapsed_s {
+        (ActiveWeaponClip::MeleeBash, melee_t)
+    } else if let Some(ins_t) = ctrl.inspect_elapsed_s {
+        (ActiveWeaponClip::Inspect, ins_t)
+    } else if ctrl.draw_elapsed_s < 0.70 {
+        (ActiveWeaponClip::Draw, ctrl.draw_elapsed_s)
+    } else if ctrl.fire_anim_s < 0.18 {
+        if ads_t > 0.5 {
+            (ActiveWeaponClip::FireAds, ctrl.fire_anim_s)
+        } else {
+            (ActiveWeaponClip::Fire, ctrl.fire_anim_s)
+        }
+    } else {
+        (ActiveWeaponClip::Idle, ctrl.breath_phase_s)
+    };
+
+    // Crisp bolt & charging handle blowback (+2.9 u = 0.0906 m peak, snappy return over 0.09 s).
+    let bolt_pulse = if ctrl.fire_anim_s < 0.095 {
+        let f = (ctrl.fire_anim_s / 0.095).clamp(0.0, 1.0);
+        if f < 0.28 {
+            f / 0.28
+        } else {
+            1.0 - (f - 0.28) / 0.72
+        }
+    } else {
+        0.0
+    };
+    let bolt_kick_m = ((2.9 / 32.0) * bolt_pulse).max((spring_z * 0.72).clamp(0.0, 0.085));
+
     ViewmodelPose {
         pos_m: pos,
         rot_deg: rot,
-        muzzle_flash_01: (ctrl.muzzle_flash_s / 0.055).clamp(0.0, 1.0),
-        bolt_kick_m: (spring_z * 0.9).clamp(0.0, 0.08),
+        muzzle_flash_01: (ctrl.muzzle_flash_s / ctrl.muzzle_flash_dur_s.max(0.01)).clamp(0.0, 1.0),
+        flash_variant: ctrl.shot_seq,
+        bolt_kick_m,
         reload_dip_01,
+        reload_progress_01,
+        reload_is_empty: ctrl.reload_is_empty || reload_state == 2,
         ads_t,
+        recoil_z_m: spring_z * (1.0 - ads_t * 0.55),
+        anim: WeaponAnimPlayback {
+            clip,
+            time_s: anim_time_s,
+            bolt_kick_m,
+            fire_mode_auto: true,
+            has_optic: !optic_id.is_empty(),
+        },
     }
 }
 
