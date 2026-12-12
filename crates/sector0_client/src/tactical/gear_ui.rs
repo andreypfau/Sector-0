@@ -1,4 +1,6 @@
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
+use bevy::window::PrimaryWindow;
 use mcrs_minecraft_client_world::joined_game::JoinedGame;
 use mcrs_minecraft_client_world::player::Player;
 use mcrs_minecraft_client_world::screen::Screen;
@@ -8,11 +10,12 @@ use mcrs_minecraft_network::client::ClientConnection;
 use sector0_protocol::ClientMessage;
 use sector0_protocol::messages::{
     BackpackContentsSyncMsg, BackpackSlotEntry, GEAR_ACTION_BACKPACK_MOVE,
-    GEAR_ACTION_CLOSE_BACKPACK, GEAR_ACTION_OPEN_BACKPACK, GEAR_ACTION_REMOVE_BACK_PLATE,
-    GEAR_ACTION_REMOVE_FRONT_PLATE, GEAR_ACTION_TOGGLE_NVG, GEAR_ACTION_UNEQUIP_BACKPACK,
-    GEAR_ACTION_UNEQUIP_HELMET, GEAR_ACTION_UNEQUIP_VEST, GEAR_FLAG_NVG_ACTIVE,
-    GearActionRequestMsg, MagPackActionMsg, MagPackSessionSyncMsg, PlayerGearSyncMsg,
-    WeaponActionRequestMsg, WeaponAttachSwapRequestMsg,
+    GEAR_ACTION_CLOSE_BACKPACK, GEAR_ACTION_EQUIP_BACKPACK, GEAR_ACTION_EQUIP_HELMET,
+    GEAR_ACTION_EQUIP_VEST, GEAR_ACTION_OPEN_BACKPACK, GEAR_ACTION_REMOVE_BACK_PLATE,
+    GEAR_ACTION_REMOVE_FRONT_PLATE, GEAR_ACTION_SWAP_BACK_PLATE, GEAR_ACTION_SWAP_FRONT_PLATE,
+    GEAR_ACTION_TOGGLE_NVG, GEAR_ACTION_UNEQUIP_BACKPACK, GEAR_ACTION_UNEQUIP_HELMET,
+    GEAR_ACTION_UNEQUIP_VEST, GEAR_FLAG_NVG_ACTIVE, GearActionRequestMsg, MagPackActionMsg,
+    MagPackSessionSyncMsg, PlayerGearSyncMsg, WeaponActionRequestMsg, WeaponAttachSwapRequestMsg,
 };
 
 use crate::audio::PlaySoundRequest;
@@ -47,7 +50,22 @@ pub struct GearUiState {
     pub selected_row: usize,
     pub selected_bp_slot: usize,
     pub customize_slot: u8,
+    /// Candidate inventory slot (`0..=35`) for mounting/swapping weapon attachments in `WeaponCustomize`.
+    pub customize_candidate_slot: u8,
+    /// Client-side cursor for `MagPackAction(SwitchBoxSlot)` so `Tab` advances through all 36 slots cleanly.
+    pub mag_pack_candidate_box_slot: u8,
     pub qa: QaGearPreview,
+}
+
+#[derive(SystemParam)]
+pub struct GearUiGuard<'w> {
+    screens: Option<Res<'w, ScreenStack>>,
+    screen_state: Option<Res<'w, Screen>>,
+    vehicle_ctrl: Res<'w, VehicleControlState>,
+    inf: Res<'w, InfantryControlState>,
+    uav: Res<'w, UavControlState>,
+    arty: Res<'w, ArtilleryMapState>,
+    radio: Res<'w, RadioEwState>,
 }
 
 impl GearUiState {
@@ -195,14 +213,10 @@ fn send_panel_close_packet(panel: GearPanelKind, conn: &mut ClientConnection) {
 #[allow(clippy::too_many_arguments)]
 pub fn poll_gear_ui_controls(
     keys: Res<ButtonInput<KeyCode>>,
-    screens: Option<Res<ScreenStack>>,
-    screen_state: Option<Res<Screen>>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    window_q: Query<&Window, With<PrimaryWindow>>,
+    guard: GearUiGuard,
     world_state: Res<Sector0ClientWorldState>,
-    vehicle_ctrl: Res<VehicleControlState>,
-    inf: Res<InfantryControlState>,
-    uav: Res<UavControlState>,
-    arty: Res<ArtilleryMapState>,
-    radio: Res<RadioEwState>,
     joined: Query<&JoinedGame>,
     selected_q: Query<&Selected, With<Player>>,
     mut connections: Query<&mut ClientConnection>,
@@ -216,15 +230,20 @@ pub fn poll_gear_ui_controls(
         gear_ui.active_panel = GearPanelKind::MagPacking;
     }
 
-    let screen_open = screens.as_ref().is_some_and(|s| !s.is_empty())
-        || screen_state.as_deref().is_some_and(|s| *s != Screen::None);
+    let screen_open = guard.screens.as_ref().is_some_and(|s| !s.is_empty())
+        || guard
+            .screen_state
+            .as_deref()
+            .is_some_and(|s| *s != Screen::None);
     if screen_open
-        || vehicle_ctrl.is_seated()
-        || uav.is_live_feed()
-        || uav.tablet_open
-        || arty.open
-        || radio.radio_panel_open
-        || radio.ew_panel_open
+        || guard.vehicle_ctrl.is_seated()
+        || guard.uav.is_live_feed()
+        || guard.uav.tablet_open
+        || guard.uav.launcher_panel_open
+        || guard.arty.open
+        || guard.radio.radio_panel_open
+        || guard.radio.ew_panel_open
+        || guard.inf.med_inspect_open
     {
         return;
     }
@@ -235,6 +254,37 @@ pub fn poll_gear_ui_controls(
         .and_then(|j| u32::try_from(j.player_id).ok());
 
     let held_slot = selected_q.iter().next().map(|s| s.0.min(8)).unwrap_or(0);
+    let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+
+    // `Shift+R` — Open/close Magazine Packing session directly from client for held magazine slot.
+    if shift && keys.just_pressed(KeyCode::KeyR) {
+        let prev = gear_ui.active_panel;
+        let opening = prev != GearPanelKind::MagPacking;
+        if let Some(mut conn) = connections.iter_mut().next() {
+            if opening {
+                send_panel_close_packet(prev, &mut conn);
+                let _ = send_sector0_client_message(
+                    &mut conn,
+                    &ClientMessage::MagPackAction(MagPackActionMsg {
+                        op: 0, // Open
+                        mag_slot: held_slot,
+                        box_slot: 255,
+                    }),
+                );
+            } else {
+                send_panel_close_packet(GearPanelKind::MagPacking, &mut conn);
+            }
+        }
+        gear_ui.active_panel = if opening {
+            GearPanelKind::MagPacking
+        } else {
+            GearPanelKind::None
+        };
+        sound_requests.write(PlaySoundRequest {
+            relative_path: "weapon/ammo_box_open.ogg".to_owned(),
+        });
+        return;
+    }
 
     // `G` — Plate Carrier / Tactical Gear panel (on foot).
     if keys.just_pressed(KeyCode::KeyG) {
@@ -292,7 +342,7 @@ pub fn poll_gear_ui_controls(
     }
 
     // `C` — Diegetic Weapon Customize Callout when holding a firearm.
-    if keys.just_pressed(KeyCode::KeyC) && active_weapon_state(&world_state, &inf).is_some() {
+    if keys.just_pressed(KeyCode::KeyC) && active_weapon_state(&world_state, &guard.inf).is_some() {
         let prev = gear_ui.active_panel;
         let opening = prev != GearPanelKind::WeaponCustomize;
         if let Some(mut conn) = connections.iter_mut().next() {
@@ -335,13 +385,77 @@ pub fn poll_gear_ui_controls(
         return;
     };
 
+    let (win_w, win_h, cursor_px) = window_q
+        .iter()
+        .next()
+        .map(|w| {
+            (
+                w.physical_width() as f32,
+                w.physical_height() as f32,
+                w.physical_cursor_position(),
+            )
+        })
+        .unwrap_or((1280.0, 720.0, None));
+    let lmb_just = buttons.just_pressed(MouseButton::Left);
+    let rmb_just = buttons.just_pressed(MouseButton::Right);
+
     match gear_ui.active_panel {
         GearPanelKind::PlateCarrier => {
+            // Mouse row hover/click hitboxes matching `draw_plate_carrier_panel`.
+            let pw = 290.0_f32;
+            let ph = 312.0_f32;
+            let ox = win_w - pw - 20.0;
+            let oy = (win_h - ph) * 0.5;
+            let mut mouse_equip = false;
+            let mut mouse_unequip = false;
+            if let Some(cp) = cursor_px
+                && cp.x >= ox + 10.0
+                && cp.x <= ox + pw - 10.0
+            {
+                for idx in 0..6 {
+                    let ry = oy + 40.0 + idx as f32 * 38.0;
+                    if cp.y >= ry && cp.y <= ry + 32.0 {
+                        if lmb_just {
+                            gear_ui.selected_row = idx;
+                            mouse_equip = true;
+                        } else if rmb_just {
+                            gear_ui.selected_row = idx;
+                            mouse_unequip = true;
+                        }
+                    }
+                }
+            }
             if keys.just_pressed(KeyCode::ArrowDown) {
                 gear_ui.selected_row = (gear_ui.selected_row + 1) % 6;
             } else if keys.just_pressed(KeyCode::ArrowUp) {
                 gear_ui.selected_row = (gear_ui.selected_row + 5) % 6;
-            } else if keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::Space) {
+            } else if keys.just_pressed(KeyCode::Enter) || mouse_equip {
+                // Equip / swap from held hotbar slot (or toggle NVG).
+                let action_kind = match gear_ui.selected_row {
+                    0 => GEAR_ACTION_EQUIP_HELMET,
+                    1 => GEAR_ACTION_EQUIP_VEST,
+                    2 => GEAR_ACTION_SWAP_FRONT_PLATE,
+                    3 => GEAR_ACTION_SWAP_BACK_PLATE,
+                    4 => GEAR_ACTION_EQUIP_BACKPACK,
+                    _ => GEAR_ACTION_TOGGLE_NVG,
+                };
+                let _ = send_sector0_client_message(
+                    &mut conn,
+                    &ClientMessage::GearActionRequest(GearActionRequestMsg {
+                        action_kind,
+                        param_a: held_slot,
+                        param_b: 0,
+                        flags: 0,
+                    }),
+                );
+                sound_requests.write(PlaySoundRequest {
+                    relative_path: "gear/plate_slide_ceramic_1.ogg".to_owned(),
+                });
+            } else if keys.just_pressed(KeyCode::Backspace)
+                || keys.just_pressed(KeyCode::Space)
+                || mouse_unequip
+            {
+                // Unequip / remove plate.
                 let action_kind = match gear_ui.selected_row {
                     0 => GEAR_ACTION_UNEQUIP_HELMET,
                     1 => GEAR_ACTION_UNEQUIP_VEST,
@@ -366,13 +480,54 @@ pub fn poll_gear_ui_controls(
         }
         GearPanelKind::Backpack => {
             let cap = active_backpack(&world_state, &gear_ui)
-                .map(|b| usize::from(b.capacity.max(1)))
+                .map(|b| usize::from(b.capacity.clamp(6, 24)))
                 .unwrap_or(18);
+            let cols = 6usize;
+            let cell = 76.0_f32;
+            let gap = 6.0_f32;
+            let pw = cols as f32 * (cell + gap) + 24.0;
+            let ox = (win_w - pw) * 0.5;
+            let oy = 20.0;
+            let mut mouse_take = false;
+            let mut mouse_deposit = false;
+            if let Some(cp) = cursor_px {
+                for slot in 0..cap {
+                    let r = slot / cols;
+                    let c = slot % cols;
+                    let sx = ox + 12.0 + c as f32 * (cell + gap);
+                    let sy = oy + 36.0 + r as f32 * (38.0 + gap);
+                    if cp.x >= sx && cp.x <= sx + cell && cp.y >= sy && cp.y <= sy + 38.0 {
+                        if lmb_just {
+                            gear_ui.selected_bp_slot = slot;
+                            mouse_take = true;
+                        } else if rmb_just {
+                            gear_ui.selected_bp_slot = slot;
+                            mouse_deposit = true;
+                        }
+                    }
+                }
+            }
             if keys.just_pressed(KeyCode::ArrowRight) {
                 gear_ui.selected_bp_slot = (gear_ui.selected_bp_slot + 1) % cap;
             } else if keys.just_pressed(KeyCode::ArrowLeft) {
                 gear_ui.selected_bp_slot = (gear_ui.selected_bp_slot + cap - 1) % cap;
-            } else if keys.just_pressed(KeyCode::Enter) {
+            } else if keys.just_pressed(KeyCode::ArrowDown) {
+                gear_ui.selected_bp_slot = (gear_ui.selected_bp_slot + cols) % cap;
+            } else if keys.just_pressed(KeyCode::ArrowUp) {
+                gear_ui.selected_bp_slot = (gear_ui.selected_bp_slot + cap - cols.min(cap)) % cap;
+            } else if (keys.just_pressed(KeyCode::Enter) && shift) || mouse_deposit {
+                // Deposit held hotbar slot -> backpack (`flags = 0`).
+                let _ = send_sector0_client_message(
+                    &mut conn,
+                    &ClientMessage::GearActionRequest(GearActionRequestMsg {
+                        action_kind: GEAR_ACTION_BACKPACK_MOVE,
+                        param_a: held_slot,
+                        param_b: gear_ui.selected_bp_slot.min(29) as u8,
+                        flags: 0, // inv -> bp
+                    }),
+                );
+            } else if keys.just_pressed(KeyCode::Enter) || mouse_take {
+                // Take backpack slot -> held hotbar slot (`flags = 1`).
                 let _ = send_sector0_client_message(
                     &mut conn,
                     &ClientMessage::GearActionRequest(GearActionRequestMsg {
@@ -389,7 +544,23 @@ pub fn poll_gear_ui_controls(
                 gear_ui.customize_slot = (gear_ui.customize_slot + 1) % 5;
             } else if keys.just_pressed(KeyCode::ArrowUp) {
                 gear_ui.customize_slot = (gear_ui.customize_slot + 4) % 5;
-            } else if keys.just_pressed(KeyCode::Backspace) {
+            } else if keys.just_pressed(KeyCode::ArrowRight) {
+                gear_ui.customize_candidate_slot = (gear_ui.customize_candidate_slot + 1) % 36;
+            } else if keys.just_pressed(KeyCode::ArrowLeft) {
+                gear_ui.customize_candidate_slot = (gear_ui.customize_candidate_slot + 35) % 36;
+            } else if keys.just_pressed(KeyCode::Enter) || lmb_just {
+                let _ = send_sector0_client_message(
+                    &mut conn,
+                    &ClientMessage::WeaponAttachSwapRequest(WeaponAttachSwapRequestMsg {
+                        weapon_slot: held_slot,
+                        slot_kind: gear_ui.customize_slot,
+                        target_inv_slot: gear_ui.customize_candidate_slot as i8,
+                    }),
+                );
+                sound_requests.write(PlaySoundRequest {
+                    relative_path: "weapon/attach_click.ogg".to_owned(),
+                });
+            } else if keys.just_pressed(KeyCode::Backspace) || rmb_just {
                 let _ = send_sector0_client_message(
                     &mut conn,
                     &ClientMessage::WeaponAttachSwapRequest(WeaponAttachSwapRequestMsg {
@@ -404,26 +575,48 @@ pub fn poll_gear_ui_controls(
             }
         }
         GearPanelKind::MagPacking => {
-            if let Some(mp) = active_mag_pack(&world_state, &gear_ui) {
-                if keys.just_pressed(KeyCode::Space) || keys.just_pressed(KeyCode::Enter) {
+            if let Some((mag_slot, box_slot)) =
+                active_mag_pack(&world_state, &gear_ui).map(|m| (m.mag_slot, m.box_slot))
+            {
+                if keys.just_pressed(KeyCode::Tab) {
+                    let mut next = (gear_ui.mag_pack_candidate_box_slot + 1) % 36;
+                    if next == mag_slot {
+                        next = (next + 1) % 36;
+                    }
+                    gear_ui.mag_pack_candidate_box_slot = next;
+                    let _ = send_sector0_client_message(
+                        &mut conn,
+                        &ClientMessage::MagPackAction(MagPackActionMsg {
+                            op: 2, // SwitchBoxSlot
+                            mag_slot,
+                            box_slot: next,
+                        }),
+                    );
+                    sound_requests.write(PlaySoundRequest {
+                        relative_path: "weapon/ammo_box_open.ogg".to_owned(),
+                    });
+                } else if keys.just_pressed(KeyCode::Space)
+                    || keys.just_pressed(KeyCode::Enter)
+                    || lmb_just
+                {
                     let _ = send_sector0_client_message(
                         &mut conn,
                         &ClientMessage::MagPackAction(MagPackActionMsg {
                             op: 3, // LoadOne
-                            mag_slot: mp.mag_slot,
-                            box_slot: mp.box_slot,
+                            mag_slot,
+                            box_slot,
                         }),
                     );
                     sound_requests.write(PlaySoundRequest {
                         relative_path: "weapon/mag_load_click.ogg".to_owned(),
                     });
-                } else if keys.just_pressed(KeyCode::Backspace) {
+                } else if keys.just_pressed(KeyCode::Backspace) || rmb_just {
                     let _ = send_sector0_client_message(
                         &mut conn,
                         &ClientMessage::MagPackAction(MagPackActionMsg {
                             op: 4, // UnloadOne
-                            mag_slot: mp.mag_slot,
-                            box_slot: mp.box_slot,
+                            mag_slot,
+                            box_slot,
                         }),
                     );
                 }

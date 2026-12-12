@@ -1,6 +1,8 @@
 use bevy::camera::CameraUpdateSystems;
+use bevy::ecs::system::SystemParam;
 use bevy::input::mouse::MouseWheel;
 use bevy::prelude::*;
+use bevy::window::PrimaryWindow;
 use glam::DVec3;
 use mcrs_minecraft_client::camera::PlayerCamera;
 use mcrs_minecraft_client_gui::hud_visibility::HudVisibility;
@@ -15,18 +17,35 @@ use mcrs_minecraft_render::CameraOrigin;
 use sector0_protocol::ClientMessage;
 use sector0_protocol::messages::{
     DeployToggleMsg, IndirectAimRequestMsg, IndirectFireOrderMsg, IndirectSolutionMsg,
-    LaserSpotBlip, MapBlip, MapTileRequestEntry, MapTilesRequestMsg, SpotTargetRequestMsg,
-    StrategicViewCenterMsg, TacticalMapSnapshotMsg,
+    LaserSpotBlip, ManualQuadrantInputMsg, MapBlip, MapTileRequestEntry, MapTilesRequestMsg,
+    SpotTargetRequestMsg, StrategicViewCenterMsg, TacticalMapSnapshotMsg,
 };
 
 use crate::audio::PlaySoundRequest;
 use crate::infantry::control::apply_infantry_camera_effects;
+use crate::infantry::state::InfantryControlState;
 use crate::protocol_bridge::{
     DecodedSatTile, Sector0ClientWorldState, send_sector0_client_message,
 };
+use crate::tactical::cursor_to_ground_plane;
+use crate::tactical::gear_ui::GearUiState;
+use crate::tactical::radio_ew::RadioEwState;
 use crate::tactical::uav::{UavControlState, override_uav_camera};
-use crate::vehicle::camera::{mc_orientation, override_vehicle_camera};
+use crate::vehicle::camera::{dir_to_mc_yaw_pitch, mc_orientation, override_vehicle_camera};
+use crate::vehicle::catalog::VehicleSpecCatalog;
 use crate::vehicle::control::{VehicleControlState, mc_look_dir};
+
+#[derive(SystemParam)]
+pub struct ArtilleryUiGuard<'w> {
+    screens: Option<Res<'w, ScreenStack>>,
+    screen_state: Option<Res<'w, Screen>>,
+    vehicle_ctrl: Res<'w, VehicleControlState>,
+    catalog: Res<'w, VehicleSpecCatalog>,
+    uav: Res<'w, UavControlState>,
+    radio: Res<'w, RadioEwState>,
+    gear_ui: Res<'w, GearUiState>,
+    inf: Res<'w, InfantryControlState>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArtilleryTheme {
@@ -83,7 +102,14 @@ pub struct ArtilleryMapState {
     pub altitude_m: f32,
     /// Cursor aim target `(x, y, z)`.
     pub target_world: [f64; 3],
-    /// `0=SpgPoint, 1=SpgMrsi, 2=MlrsArea, 3=MlrsCreepingLine`.
+    /// Optional secondary endpoint for MLRS Creeping Line (`mode == 3`).
+    pub target_b: Option<[f64; 3]>,
+    /// Multi-target pins for MLRS Multi-Target (`mode == 4`, up to 6).
+    pub extra_targets: Vec<[f64; 3]>,
+    /// `false` = top-down Strategic (84°), `true` = oblique Trajectory (35°) preview (`G`).
+    pub trajectory_view: bool,
+    pub last_rmb_cursor: Option<Vec2>,
+    /// `0=SpgPoint, 1=SpgMrsi, 2=MlrsArea, 3=MlrsCreepingLine, 4=MlrsMultiTarget`.
     pub fire_mode: u8,
     /// `0=Low, 1=High`.
     pub arc: u8,
@@ -107,6 +133,10 @@ impl Default for ArtilleryMapState {
             center_z: 0.0,
             altitude_m: 180.0,
             target_world: [0.0, -60.0, -80.0],
+            target_b: None,
+            extra_targets: Vec::new(),
+            trajectory_view: false,
+            last_rmb_cursor: None,
             fire_mode: 0,
             arc: 0,
             charge_index: 0xFF,
@@ -233,12 +263,11 @@ pub fn sample_qa_artillery_preview() -> QaArtilleryPreview {
 pub fn poll_artillery_controls(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
+    buttons: Res<ButtonInput<MouseButton>>,
     mut wheel: MessageReader<MouseWheel>,
-    screens: Option<Res<ScreenStack>>,
-    screen_state: Option<Res<Screen>>,
+    window_q: Query<&Window, With<PrimaryWindow>>,
+    guard: ArtilleryUiGuard,
     world_state: Res<Sector0ClientWorldState>,
-    vehicle_ctrl: Res<VehicleControlState>,
-    uav: Res<UavControlState>,
     player_q: Query<&PhysicsTransform, With<Player>>,
     mut connections: Query<&mut ClientConnection>,
     mut arty: ResMut<ArtilleryMapState>,
@@ -250,7 +279,7 @@ pub fn poll_artillery_controls(
     let wheel_y: f32 = wheel.read().map(|e| e.y).sum();
 
     // Keep deployed state synchronized with live vehicle state.
-    if let Some(vid) = vehicle_ctrl.seated_vehicle_id
+    if let Some(vid) = guard.vehicle_ctrl.seated_vehicle_id
         && let Some(rec) = world_state.vehicles.get(&vid)
     {
         arty.deployed = rec.deploy_progress > 0.5;
@@ -261,21 +290,36 @@ pub fn poll_artillery_controls(
         }
         *hid_crosshair = true;
     } else if *hid_crosshair {
-        if !vehicle_ctrl.is_seated()
-            && !uav.is_live_feed()
+        if !guard.vehicle_ctrl.is_seated()
+            && !guard.uav.is_live_feed()
             && let Some(vis) = hud_vis.as_mut()
         {
             vis.set_if_neq(HudVisibility::Shown);
         }
         *hid_crosshair = false;
     }
-    let screen_open = screens.as_ref().is_some_and(|s| !s.is_empty())
-        || screen_state.as_deref().is_some_and(|s| *s != Screen::None);
-    if screen_open || uav.is_live_feed() || uav.tablet_open {
+    let screen_open = guard.screens.as_ref().is_some_and(|s| !s.is_empty())
+        || guard
+            .screen_state
+            .as_deref()
+            .is_some_and(|s| *s != Screen::None);
+    if screen_open
+        || guard.uav.is_live_feed()
+        || guard.uav.tablet_open
+        || guard.uav.launcher_panel_open
+        || guard.radio.radio_panel_open
+        || guard.radio.ew_panel_open
+        || guard.gear_ui.is_open()
+        || guard.inf.med_inspect_open
+    {
         return;
     }
 
-    let seated_vid = vehicle_ctrl.seated_vehicle_id;
+    let seated_vid = guard.vehicle_ctrl.seated_vehicle_id;
+    let is_indirect_vehicle = seated_vid
+        .and_then(|vid| world_state.vehicles.get(&vid))
+        .and_then(|rec| guard.catalog.get(&rec.spec_id))
+        .is_some_and(|s| s.indirect_fire.is_some());
 
     // Spot target (`X`) works both on foot and inside a vehicle.
     if keys.just_pressed(KeyCode::KeyX)
@@ -357,11 +401,48 @@ pub fn poll_artillery_controls(
     }
 
     if !arty.open {
+        arty.last_rmb_cursor = None;
+        // Direct manual quadrant elevation/azimuth input (Arrow keys ONLY when seated in indirect-fire artillery).
+        if is_indirect_vehicle
+            && let (Some(vid), Some(mut conn)) = (seated_vid, connections.iter_mut().next())
+        {
+            let az_step = (if keys.pressed(KeyCode::ArrowRight) {
+                1.0
+            } else if keys.pressed(KeyCode::ArrowLeft) {
+                -1.0
+            } else {
+                0.0
+            }) * 0.25
+                * dt;
+            let el_step = (if keys.pressed(KeyCode::ArrowUp) {
+                1.0
+            } else if keys.pressed(KeyCode::ArrowDown) {
+                -1.0
+            } else {
+                0.0
+            }) * 0.25
+                * dt;
+            if az_step.abs() > 1e-5 || el_step.abs() > 1e-5 {
+                let _ = send_sector0_client_message(
+                    &mut conn,
+                    &ClientMessage::ManualQuadrantInput(ManualQuadrantInputMsg {
+                        vehicle_id: vid,
+                        charge_index: arty.charge_index,
+                        arc: arty.arc,
+                        salvo_count: arty.salvo_count,
+                        azimuth_delta_rad: az_step,
+                        elevation_delta_rad: el_step,
+                    }),
+                );
+            }
+        }
         return;
     }
 
     if keys.just_pressed(KeyCode::Escape) {
         arty.open = false;
+        arty.trajectory_view = false;
+        arty.last_rmb_cursor = None;
         if let Some(mut conn) = connections.iter_mut().next() {
             let _ = send_sector0_client_message(
                 &mut conn,
@@ -377,7 +458,7 @@ pub fn poll_artillery_controls(
         return;
     }
 
-    // Pan strategic map (`WASD` / arrows) and zoom altitude (scroll / `=` / `-`).
+    // Pan strategic map (`WASD` / arrows / `RMB` drag) and zoom altitude (scroll / `=` / `-`).
     let pan_speed = f64::from(arty.altitude_m) * 0.65 * f64::from(dt);
     if keys.pressed(KeyCode::KeyW) || keys.pressed(KeyCode::ArrowUp) {
         arty.center_z -= pan_speed;
@@ -400,10 +481,53 @@ pub fn poll_artillery_controls(
     if keys.pressed(KeyCode::Minus) {
         arty.altitude_m = (arty.altitude_m + 120.0 * dt).clamp(80.0, 560.0);
     }
-    arty.target_world[0] = arty.center_x;
-    arty.target_world[2] = arty.center_z;
 
-    // Charge (`Y`), Arc (`J`), Fire Mode (`Tab`).
+    // Cursor raycast to ground plane & RMB pan drag.
+    let mut cursor_hit: Option<[f64; 3]> = None;
+    if let Some(win) = window_q.iter().next()
+        && let Some(cpos) = win.cursor_position()
+    {
+        if buttons.pressed(MouseButton::Right) {
+            if let Some(prev) = arty.last_rmb_cursor {
+                let d = cpos - prev;
+                let world_per_px =
+                    f64::from(arty.altitude_m) * 1.15 / f64::from(win.height().max(1.0));
+                arty.center_x -= f64::from(d.x) * world_per_px;
+                arty.center_z -= f64::from(d.y) * world_per_px;
+            }
+            arty.last_rmb_cursor = Some(cpos);
+        } else {
+            arty.last_rmb_cursor = None;
+        }
+        let cam_pos = DVec3::new(
+            arty.center_x,
+            arty.target_world[1] + f64::from(arty.altitude_m),
+            arty.center_z + 18.0,
+        );
+        let cam_rot = mc_orientation(180.0, 84.0, 0.0);
+        if !arty.trajectory_view {
+            cursor_hit = cursor_to_ground_plane(
+                cpos,
+                Vec2::new(win.width(), win.height()),
+                cam_pos,
+                cam_rot,
+                52.0_f32.to_radians(),
+                arty.target_world[1],
+            );
+        }
+    } else {
+        arty.last_rmb_cursor = None;
+    }
+
+    if let Some(hit) = cursor_hit {
+        arty.target_world[0] = hit[0];
+        arty.target_world[2] = hit[2];
+    } else {
+        arty.target_world[0] = arty.center_x;
+        arty.target_world[2] = arty.center_z;
+    }
+
+    // Charge (`Y`), Arc (`J`), Fire Mode (`Tab`), Trajectory View (`G`).
     if keys.just_pressed(KeyCode::KeyY) {
         arty.charge_index = if arty.charge_index == 0xFF {
             0
@@ -417,15 +541,41 @@ pub fn poll_artillery_controls(
         arty.arc ^= 1;
     }
     if keys.just_pressed(KeyCode::Tab) {
-        arty.fire_mode = (arty.fire_mode + 1) % 4;
+        arty.fire_mode = (arty.fire_mode + 1) % 5;
+    }
+    if keys.just_pressed(KeyCode::KeyG) {
+        arty.trajectory_view = !arty.trajectory_view;
     }
 
     let Some(mut conn) = connections.iter_mut().next() else {
         return;
     };
 
-    // Execute Fire Mission (`Space` or `Enter`).
-    if (keys.just_pressed(KeyCode::Space) || keys.just_pressed(KeyCode::Enter))
+    // Cancel Fire Mission (`Backspace`) + clear multi-target / creeping pins.
+    if keys.just_pressed(KeyCode::Backspace) {
+        arty.target_b = None;
+        arty.extra_targets.clear();
+        if let Some(vid) = seated_vid {
+            let _ = send_sector0_client_message(
+                &mut conn,
+                &ClientMessage::IndirectFireOrder(IndirectFireOrderMsg {
+                    vehicle_id: vid,
+                    action: 1, // Cancel
+                }),
+            );
+        }
+    }
+
+    // LMB pin / Fire Mission (`Space`, `Enter`, or `LMB`).
+    let lmb_click = buttons.just_pressed(MouseButton::Left) && cursor_hit.is_some();
+    if lmb_click && arty.fire_mode == 3 {
+        arty.target_b = Some(arty.target_world);
+    } else if lmb_click && arty.fire_mode == 4 {
+        if arty.extra_targets.len() < 6 {
+            let tgt = arty.target_world;
+            arty.extra_targets.push(tgt);
+        }
+    } else if (keys.just_pressed(KeyCode::Space) || keys.just_pressed(KeyCode::Enter) || lmb_click)
         && let Some(vid) = seated_vid
     {
         let _ = send_sector0_client_message(
@@ -454,8 +604,8 @@ pub fn poll_artillery_controls(
                 salvo_count: arty.salvo_count,
                 zone_radius_m: arty.zone_radius_m,
                 target_a: arty.target_world,
-                target_b: None,
-                extra_targets: vec![],
+                target_b: arty.target_b,
+                extra_targets: arty.extra_targets.clone(),
             }),
         );
     }
@@ -516,10 +666,12 @@ pub fn suppress_foot_input_during_artillery_map(
     }
 }
 
-/// Top-down 3D strategic artillery camera when `ArtilleryMapState::open` (and not in live UAV feed).
+/// Top-down 3D strategic artillery camera (`84°`) or oblique Trajectory view (`35°` on `G`).
 pub fn override_artillery_strategic_camera(
     arty: Res<ArtilleryMapState>,
     uav: Res<UavControlState>,
+    world_state: Res<Sector0ClientWorldState>,
+    vehicle_ctrl: Res<VehicleControlState>,
     mut origin_res: Option<ResMut<CameraOrigin>>,
     mut cam_q: Query<(&mut Transform, &mut GlobalTransform, &mut Projection), With<PlayerCamera>>,
 ) {
@@ -529,17 +681,52 @@ pub fn override_artillery_strategic_camera(
     let Some((mut tf, mut gtf, mut proj)) = cam_q.iter_mut().next() else {
         return;
     };
-    let cam_pos = DVec3::new(
-        arty.center_x,
-        arty.target_world[1] + f64::from(arty.altitude_m),
-        arty.center_z + 18.0,
-    );
+    let (cam_pos, cam_rot) = if arty.trajectory_view {
+        let tgt = DVec3::from_array(arty.target_world);
+        let gun = vehicle_ctrl
+            .seated_vehicle_id
+            .and_then(|vid| world_state.vehicles.get(&vid))
+            .map(|r| DVec3::from_array(r.pos))
+            .unwrap_or(tgt + DVec3::new(0.0, 0.0, 120.0));
+        let mid = (gun + tgt) * 0.5;
+        let to_tgt = (tgt - gun).as_vec3();
+        let side = Vec3::new(-to_tgt.z, 0.0, to_tgt.x).normalize_or_zero();
+        let side = if side.length_squared() > 0.1 {
+            side
+        } else {
+            Vec3::X
+        };
+        let span = to_tgt.length().clamp(80.0, 380.0);
+        let pos = mid
+            + DVec3::new(
+                f64::from(side.x * span * 0.65),
+                f64::from(span * 0.45),
+                f64::from(side.z * span * 0.65),
+            );
+        let look = glam::Vec3::new(
+            (mid.x - pos.x) as f32,
+            (mid.y - pos.y) as f32,
+            (mid.z - pos.z) as f32,
+        )
+        .normalize_or_zero();
+        let (yaw, pitch) = dir_to_mc_yaw_pitch(look);
+        (pos, mc_orientation(yaw, pitch.clamp(-10.0, 75.0), 0.0))
+    } else {
+        (
+            DVec3::new(
+                arty.center_x,
+                arty.target_world[1] + f64::from(arty.altitude_m),
+                arty.center_z + 18.0,
+            ),
+            mc_orientation(180.0, 84.0, 0.0),
+        )
+    };
     let origin = CameraOrigin::of(bevy::math::DVec3::new(cam_pos.x, cam_pos.y, cam_pos.z));
     if let Some(ref mut o) = origin_res {
         o.set_if_neq(origin);
     }
     tf.translation = Vec3::new(origin.offset.x, origin.offset.y, origin.offset.z);
-    tf.rotation = mc_orientation(180.0, 84.0, 0.0);
+    tf.rotation = cam_rot;
     if let Projection::Perspective(ref mut perspective) = *proj {
         perspective.fov = 52.0_f32.to_radians();
     }

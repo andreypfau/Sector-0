@@ -7,8 +7,11 @@ use glam::{Mat4, Quat, Vec3};
 use mcrs_minecraft_render::{FrameView, WorldPass};
 
 use crate::protocol_bridge::Sector0ClientWorldState;
-use crate::render::config::Sector0RenderConfig;
+use crate::render::config::{OpticsMode, Sector0RenderConfig};
 use crate::render::depth_copy::Sector0DepthCopy;
+use crate::vehicle::catalog::VehicleSpecCatalog;
+use sector0_data::vehicle::VehicleSpec;
+use sector0_protocol::messages::FLAG_IR_SPOTLIGHT;
 
 pub const MAX_DYNAMIC_LIGHTS: usize = 256;
 pub const TILE_SIZE: u32 = 16;
@@ -141,7 +144,7 @@ pub fn tile_grid_dims(viewport: UVec2) -> UVec2 {
     UVec2::new(w.div_ceil(TILE_SIZE), h.div_ceil(TILE_SIZE))
 }
 
-/// Builds twin front headlight spotlights for a vehicle from its live hull pose.
+/// Builds forward headlight spotlights for a vehicle from its live hull pose and optional `VehicleSpec`.
 #[must_use]
 pub fn vehicle_headlights_for_record(
     vehicle_id: u32,
@@ -150,9 +153,7 @@ pub fn vehicle_headlights_for_record(
     pitch_rad: f32,
     roll_rad: f32,
 ) -> [DynamicLightInput; 2] {
-    let rot = Quat::from_rotation_y(-yaw_rad)
-        * Quat::from_rotation_x(pitch_rad)
-        * Quat::from_rotation_z(roll_rad);
+    let rot = Quat::from_euler(glam::EulerRot::YXZ, yaw_rad, pitch_rad, roll_rad);
     let forward = (rot * Vec3::NEG_Z).normalize_or_zero();
     let dir = (forward + Vec3::new(0.0, -0.09, 0.0)).normalize_or_zero();
     let offsets = [Vec3::new(-1.35, 1.15, -3.5), Vec3::new(1.35, 1.15, -3.5)];
@@ -177,6 +178,59 @@ pub fn vehicle_headlights_for_record(
             initial_ttl: 0.0,
         }
     })
+}
+
+/// Builds spec-accurate headlight spotlights (falling back to default twin headlights if spec omits them).
+#[must_use]
+pub fn vehicle_headlights_for_spec(
+    vehicle_id: u32,
+    pos: [f64; 3],
+    yaw_rad: f32,
+    pitch_rad: f32,
+    roll_rad: f32,
+    spec: Option<&VehicleSpec>,
+) -> Vec<DynamicLightInput> {
+    let Some(s) = spec.filter(|s| !s.headlights.is_empty()) else {
+        return vehicle_headlights_for_record(vehicle_id, pos, yaw_rad, pitch_rad, roll_rad)
+            .to_vec();
+    };
+    let rot = Quat::from_euler(glam::EulerRot::YXZ, yaw_rad, pitch_rad, roll_rad);
+    let upm = s.units_per_meter.max(1.0);
+    s.headlights
+        .iter()
+        .map(|hl| {
+            let local_m = Vec3::new(-hl.pos[0] / upm, hl.pos[1] / upm, hl.pos[2] / upm);
+            let local_dir = Vec3::new(-hl.dir[0], hl.dir[1], hl.dir[2]).normalize_or_zero();
+            let wpos = rot * local_m;
+            let wdir = (rot
+                * if local_dir.length_squared() > 1e-4 {
+                    local_dir
+                } else {
+                    Vec3::NEG_Z
+                })
+            .normalize_or_zero();
+            let outer = (hl.cone_deg.clamp(8.0, 75.0) * 0.5).to_radians();
+            let inner = (outer * 0.55).max(0.05);
+            DynamicLightInput {
+                pos_world: [
+                    pos[0] + f64::from(wpos.x),
+                    pos[1] + f64::from(wpos.y),
+                    pos[2] + f64::from(wpos.z),
+                ],
+                radius: hl.range_m.clamp(8.0, 90.0),
+                dir: [wdir.x, wdir.y, wdir.z],
+                cos_outer: outer.cos(),
+                cos_inner: inner.cos(),
+                color_hdr: [1.0, 0.94, 0.80],
+                intensity: 6.5,
+                volumetric_strength: 0.75,
+                cast_shadow: true,
+                exclude_caster_id: vehicle_id,
+                ttl_sec: None,
+                initial_ttl: 0.0,
+            }
+        })
+        .collect()
 }
 
 /// Packs, filters, prioritizes, and caps dynamic lights to `max_lights` (`<= 256`), returning both
@@ -340,18 +394,43 @@ fn extract_dynamic_lights(main: Res<MainWorld>, mut extracted: ResMut<ExtractedD
         .raw_lights
         .extend(store.transient_lights.iter().cloned());
 
+    let catalog = main.get_resource::<VehicleSpecCatalog>();
+    let nvg_active = extracted.config.optics == OpticsMode::Nvg;
     if let Some(world_state) = main.get_resource::<Sector0ClientWorldState>() {
         for v in world_state.vehicles.values() {
+            let spec = catalog.and_then(|c| c.get(&v.spec_id));
             if store.force_vehicle_headlights || v.headlights_on {
-                let [l, r] = vehicle_headlights_for_record(
+                extracted.raw_lights.extend(vehicle_headlights_for_spec(
                     v.vehicle_id,
                     v.pos,
-                    v.yaw_rad,
-                    v.pitch_rad,
-                    v.roll_rad,
+                    v.smooth_yaw_rad(),
+                    v.smooth_pitch_rad(),
+                    v.smooth_roll_rad(),
+                    spec,
+                ));
+            }
+            if nvg_active && (v.flags & FLAG_IR_SPOTLIGHT) != 0 {
+                let rot = Quat::from_euler(
+                    glam::EulerRot::YXZ,
+                    v.smooth_yaw_rad() + v.smooth_turret_yaw_rad(),
+                    v.smooth_turret_pitch_rad(),
+                    0.0,
                 );
-                extracted.raw_lights.push(l);
-                extracted.raw_lights.push(r);
+                let dir = (rot * Vec3::NEG_Z).normalize_or_zero();
+                extracted.raw_lights.push(DynamicLightInput {
+                    pos_world: [v.pos[0], v.pos[1] + 2.2, v.pos[2]],
+                    radius: 75.0,
+                    dir: [dir.x, dir.y, dir.z],
+                    cos_outer: 16.0_f32.to_radians().cos(),
+                    cos_inner: 8.0_f32.to_radians().cos(),
+                    color_hdr: [0.70, 1.0, 0.78],
+                    intensity: 7.5,
+                    volumetric_strength: 0.65,
+                    cast_shadow: true,
+                    exclude_caster_id: v.vehicle_id,
+                    ttl_sec: None,
+                    initial_ttl: 0.0,
+                });
             }
         }
     }
@@ -656,5 +735,19 @@ mod tests {
         assert_eq!(spots.len(), 2);
         assert_eq!(gpu[0].extra[1], 0.0);
         assert_eq!(gpu[1].extra[1], 1.0);
+
+        // Positive yaw (+90 deg CCW around +Y) turns forward (-Z) to (-X), matching vehicle_hull_quat.
+        let [rot_l, _] = vehicle_headlights_for_record(
+            7,
+            [0.0, -60.0, 8.0],
+            std::f32::consts::FRAC_PI_2,
+            0.0,
+            0.0,
+        );
+        assert!(
+            rot_l.dir[0] < -0.9,
+            "rotated headlight must point along -X, got {:?}",
+            rot_l.dir
+        );
     }
 }

@@ -15,6 +15,7 @@ use mcrs_minecraft_render::{DEPTH_COMPARE, DeferredFrame, FrameView, GBUFFER_FOR
 use mcrs_minecraft_volume::LightVolume;
 use mcrs_voxel::BlockPos;
 use sector0_data::vehicle::VehicleSpec;
+use sector0_protocol::messages::{FLAG_FIRE_ACTIVE, FLAG_KNOCKED_OUT};
 
 use crate::geo_mesh::{
     BakedGeoMesh, GeoVertex, MAX_VEHICLE_BONES, VehicleBoneRoles, bake_geo_model,
@@ -265,6 +266,18 @@ pub fn pack_vehicle_instances(
             record.smooth_roll_rad(),
         ));
 
+        let heat_scale = if (record.flags & FLAG_FIRE_ACTIVE) != 0 {
+            1.45
+        } else if (record.flags & FLAG_KNOCKED_OUT) != 0 {
+            0.18
+        } else {
+            1.0
+        };
+        let charred = if (record.flags & FLAG_KNOCKED_OUT) != 0 {
+            1.0
+        } else {
+            0.0
+        };
         let inst_idx = instances.len() as u32;
         instances.push(GeoInstanceGpu {
             hull_from_model: hull_mat.to_cols_array_2d(),
@@ -276,7 +289,12 @@ pub fn pack_vehicle_instances(
                 (record.destructible_deco_mask >> 32) as u32,
                 record.vehicle_id,
             ],
-            light_heat: [block_l.clamp(0.0, 240.0), sky_l.clamp(0.0, 240.0), 1.0, 0.0],
+            light_heat: [
+                block_l.clamp(0.0, 240.0),
+                sky_l.clamp(0.0, 240.0),
+                heat_scale,
+                charred,
+            ],
         });
         batches.push(GeoDrawBatch {
             spec_id: record.spec_id.clone(),
@@ -404,6 +422,54 @@ fn extract_geo_frame(main: Res<MainWorld>, mut extracted: ResMut<ExtractedGeoFra
                     prev_pos: j.pos,
                     yaw_rad: j.yaw_rad,
                     prev_yaw_rad: j.yaw_rad,
+                    state_interp_t: 1.0,
+                    ..ClientVehicleRecord::default()
+                },
+                block_light_240: block_l,
+                sky_light_240: sky_l,
+            });
+        }
+        for g in world_state.active_grenades.values() {
+            if !g.pos.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let (block_l, sky_l) = sample_voxel_light(columns, g.pos);
+            let stem = if g.grenade_id.contains("f1") {
+                "f1_frag_grenade"
+            } else {
+                "m67_frag_grenade"
+            };
+            extracted.vehicles.push(ExtractedVehicleEntry {
+                record: ClientVehicleRecord {
+                    vehicle_id: 0x7000_0000 | (g.grenade_entity_id & 0x0FFF_FFFF),
+                    spec_id: format!("ordnance:{stem}"),
+                    pos: g.pos,
+                    prev_pos: g.pos,
+                    state_interp_t: 1.0,
+                    ..ClientVehicleRecord::default()
+                },
+                block_light_240: block_l,
+                sky_light_240: sky_l,
+            });
+        }
+        for dr in world_state.uav_drops.values() {
+            if !dr.pos.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let (block_l, sky_l) = sample_voxel_light(columns, dr.pos);
+            let stem = if dr.ordnance_id.contains("pg7") {
+                "pg7vl_warhead"
+            } else if dr.ordnance_id.contains("og7") {
+                "og7v_warhead"
+            } else {
+                "hedp_drop_mun"
+            };
+            extracted.vehicles.push(ExtractedVehicleEntry {
+                record: ClientVehicleRecord {
+                    vehicle_id: 0x7100_0000 | (dr.drop_id & 0x0FFF_FFFF),
+                    spec_id: format!("ordnance:{stem}"),
+                    pos: dr.pos,
+                    prev_pos: dr.pos,
                     state_interp_t: 1.0,
                     ..ClientVehicleRecord::default()
                 },
@@ -695,6 +761,8 @@ fn load_geo_asset(
         (assets_root.join("uav").join(uav_id), uav_id)
     } else if let Some(eq_id) = spec_id.strip_prefix("equip:") {
         (assets_root.join("equipment").join(eq_id), eq_id)
+    } else if let Some(ord_id) = spec_id.strip_prefix("ordnance:") {
+        (assets_root.join("ordnance").join(ord_id), ord_id)
     } else {
         (assets_root.join("vehicles").join(spec_id), spec_id)
     };
@@ -923,15 +991,15 @@ fn prepare_geo_gpu_buffers(
             hull_normal_mat: Mat4::from_quat(rot).to_cols_array_2d(),
             meta: [
                 bone_offset,
-                0,
-                0,
+                td_entry.record.destroyed_deco_mask as u32,
+                (td_entry.record.destroyed_deco_mask >> 32) as u32,
                 td_entry.record.vehicle_id.wrapping_add(100_000),
             ],
             light_heat: [
                 td_entry.block_light_240.clamp(0.0, 240.0),
                 td_entry.sky_light_240.clamp(0.0, 240.0),
                 0.35,
-                0.0,
+                1.0,
             ],
         });
         batches.push(GeoDrawBatch {

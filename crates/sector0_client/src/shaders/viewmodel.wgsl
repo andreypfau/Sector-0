@@ -6,6 +6,7 @@ struct ViewmodelUniforms {
     normal_from_model: mat4x4<f32>,
     sun_dir_light: vec4<f32>, // xyz = sun_dir_view, w = sky_light_01
     tint_emissive: vec4<f32>, // rgb = tint, w = emissive_boost (HDR muzzle flash / tritium)
+    bolt_anim: vec4<f32>,     // x = bolt_bone_idx (<0 disabled), y = bolt_kick_m (+Z rear), zw = 0
 }
 
 struct GeoVertexIn {
@@ -30,7 +31,11 @@ struct VsOut {
 @vertex
 fn vs_main(v: GeoVertexIn) -> VsOut {
     var out: VsOut;
-    out.clip_pos = u.clip_from_model * vec4<f32>(v.pos, 1.0);
+    var local_pos = v.pos;
+    if (u.bolt_anim.x >= 0.0 && abs(f32(v.bone_idx) - u.bolt_anim.x) < 0.25) {
+        local_pos.z += u.bolt_anim.y;
+    }
+    out.clip_pos = u.clip_from_model * vec4<f32>(local_pos, 1.0);
     out.uv = v.uv;
     out.view_normal = normalize((u.normal_from_model * vec4<f32>(v.normal, 0.0)).xyz);
     return out;

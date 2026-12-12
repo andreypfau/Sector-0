@@ -168,6 +168,21 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         color = mix(color, vec3<f32>(0.22, 0.20, 0.17), u.weather_combat.z * 0.35);
     }
 
+    // Peripheral magnified-scope bokeh DoF (`status_fx.w`, depth-guarded outside ocular circle, day optics only).
+    let scope_dof = u.status_fx.w;
+    if (optics == 0u && scope_dof > 0.001 && fg_guard > 0.5) {
+        let rad = length((in.uv - vec2<f32>(0.5)) * vec2<f32>(1.65, 1.0));
+        let blur_w = smoothstep(0.30, 0.62, rad) * scope_dof;
+        if (blur_w > 0.01) {
+            let px_step = (1.0 / max(vec2<f32>(u.optics_flags.zw), vec2<f32>(1.0))) * (3.5 * blur_w);
+            let b0 = textureSampleLevel(scene_tex, linear_sampler, clamp(sample_uv + vec2<f32>(px_step.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
+            let b1 = textureSampleLevel(scene_tex, linear_sampler, clamp(sample_uv - vec2<f32>(px_step.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
+            let b2 = textureSampleLevel(scene_tex, linear_sampler, clamp(sample_uv + vec2<f32>(0.0, px_step.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
+            let b3 = textureSampleLevel(scene_tex, linear_sampler, clamp(sample_uv - vec2<f32>(0.0, px_step.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
+            color = mix(color, (b0 + b1 + b2 + b3) * 0.25, blur_w * 0.72);
+        }
+    }
+
     // Medical FX: blood-loss desaturation + subtle crimson edge pulse.
     let med = u.status_fx.y;
     if (med > 0.001) {

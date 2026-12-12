@@ -95,6 +95,12 @@ fn advance_vehicle_timers(time: Res<Time>, mut world_state: ResMut<Sector0Client
     for rec in world_state.vehicles.values_mut() {
         rec.advance_timers(dt);
     }
+    if let Some((_, ttl)) = world_state.latest_xray_hit.as_mut() {
+        *ttl -= dt;
+        if *ttl <= 0.0 {
+            world_state.latest_xray_hit = None;
+        }
+    }
 }
 
 fn step_client_detached_turrets(
@@ -140,9 +146,15 @@ fn project_vehicle_hit_decals(
                 }
                 _ => (DecalKind::BulletHole, [0.06, 0.06, 0.065]),
             };
+            let world_norm = (rot * Vec3::from_array(hit.local_normal)).normalize_or_zero();
             decals.push(DecalEntry {
                 pos_world: [world_pos.x, world_pos.y, world_pos.z],
                 yaw_rad: rec.yaw_rad,
+                normal: if world_norm.length_squared() > 0.25 {
+                    [world_norm.x, world_norm.y, world_norm.z]
+                } else {
+                    [0.0, 1.0, 0.0]
+                },
                 half_extents: [radius, radius, radius],
                 kind,
                 color,

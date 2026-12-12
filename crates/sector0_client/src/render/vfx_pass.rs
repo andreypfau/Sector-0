@@ -11,14 +11,16 @@ use mcrs_minecraft_render::{DEPTH_COMPARE, FrameView, WorldPass};
 use mcrs_minecraft_volume::BlockVolume;
 use mcrs_voxel::BlockPos;
 use sector0_protocol::ServerMessage;
+use sector0_protocol::messages::{FLAG_BLOWOUT_VENTING, FLAG_FIRE_ACTIVE, ImpactKind};
 
-use crate::protocol_bridge::Sector0ServerEvent;
-use crate::render::config::Sector0RenderConfig;
+use crate::protocol_bridge::{Sector0ClientWorldState, Sector0ServerEvent};
+use crate::render::config::{OpticsMode, Sector0RenderConfig};
 use crate::render::decal_pass::Sector0DecalStore;
 use crate::render::depth_copy::Sector0DepthCopy;
 use crate::render::hdr_lighting::{Sector0HdrTarget, run_hdr_lighting};
 use crate::render::light_cluster::{DynamicLightInput, Sector0DynamicLights};
 use crate::render::water_pass::run_water_pass;
+use crate::tactical::physics::SecondaryPhysicsState;
 
 pub const MAX_PARTICLES: usize = 16_384;
 
@@ -48,9 +50,21 @@ pub struct Particle {
     pub soft_fade: f32,
 }
 
+#[derive(Clone, Debug)]
+pub struct ActiveSmokeCloud {
+    pub center: [f64; 3],
+    pub velocity: [f32; 3],
+    pub radius_m: f32,
+    pub remaining_s: f32,
+    pub blocks_thermal: bool,
+    pub emit_accum_s: f32,
+}
+
 #[derive(Resource, Default, Debug)]
 pub struct Sector0VfxPool {
     pub particles: Vec<Particle>,
+    pub smoke_clouds: Vec<ActiveSmokeCloud>,
+    pub vehicle_fire_accum_s: f32,
     rng_state: u64,
 }
 
@@ -377,10 +391,44 @@ fn consume_server_vfx_events(
     for ev in events.read() {
         match &ev.message {
             ServerMessage::ProjectileSpawn(p) => {
-                pool.spawn_muzzle_blast(p.origin, Some(&mut lights));
+                if p.caliber_mm >= 35.0 {
+                    pool.spawn_muzzle_blast(p.origin, Some(&mut lights));
+                } else if p.caliber_mm >= 12.0 {
+                    lights.push_transient(
+                        DynamicLightInput::point(p.origin, 8.0, [1.0, 0.72, 0.35], 3.0),
+                        0.06,
+                    );
+                }
             }
             ServerMessage::ProjectileImpact(imp) => {
-                pool.spawn_explosion(imp.pos, 2.8, Some(&mut lights), Some(&mut decals));
+                if matches!(imp.kind, ImpactKind::Ricochet | ImpactKind::NonPenetration) {
+                    // Ricochet / non-penetration: bright sparks only, no scorch crater!
+                    for _ in 0..10 {
+                        let part = Particle {
+                            pos_world: imp.pos,
+                            vel: [
+                                imp.normal[0] * 4.0 + pool.rand_signed() * 3.5,
+                                imp.normal[1] * 4.0 + 1.5 + pool.next_rand() * 3.5,
+                                imp.normal[2] * 4.0 + pool.rand_signed() * 3.5,
+                            ],
+                            size: 0.08,
+                            grow_rate: 0.0,
+                            color_hdr: [4.5, 2.6, 0.8],
+                            alpha: 0.95,
+                            kind: ParticleKind::Spark,
+                            rot_rad: 0.0,
+                            gravity: 9.8,
+                            drag: 0.6,
+                            age: 0.0,
+                            lifetime: 0.45,
+                            soft_fade: 0.4,
+                        };
+                        pool.push(part);
+                    }
+                } else {
+                    let r = (imp.caliber_mm / 45.0).clamp(1.2, 5.5);
+                    pool.spawn_explosion(imp.pos, r, Some(&mut lights), Some(&mut decals));
+                }
             }
             ServerMessage::BlastWaveEvent(blast) => {
                 pool.spawn_explosion(
@@ -392,13 +440,31 @@ fn consume_server_vfx_events(
             }
             ServerMessage::SmokeCloud(smoke) => {
                 pool.spawn_smoke_cloud(smoke.center, smoke.radius_m);
+                if pool.smoke_clouds.len() < 24 && smoke.center.iter().all(|v| v.is_finite()) {
+                    pool.smoke_clouds.push(ActiveSmokeCloud {
+                        center: smoke.center,
+                        velocity: smoke.velocity,
+                        radius_m: smoke.radius_m.clamp(2.0, 22.0),
+                        remaining_s: smoke.duration_s.clamp(2.0, 35.0),
+                        blocks_thermal: smoke.blocks_thermal,
+                        emit_accum_s: 0.0,
+                    });
+                }
             }
             ServerMessage::BlockDecalBatch(batch) => {
                 for d in &batch.decals {
+                    let (off, normal) = match d.face {
+                        0 => ([0.5, 0.0, 0.5], [0.0, -1.0, 0.0]),
+                        2 => ([0.5, 0.5, 0.0], [0.0, 0.0, -1.0]),
+                        3 => ([0.5, 0.5, 1.0], [0.0, 0.0, 1.0]),
+                        4 => ([0.0, 0.5, 0.5], [-1.0, 0.0, 0.0]),
+                        5 => ([1.0, 0.5, 0.5], [1.0, 0.0, 0.0]),
+                        _ => ([0.5, 1.0, 0.5], [0.0, 1.0, 0.0]),
+                    };
                     let pos = [
-                        f64::from(d.pos[0]) + 0.5,
-                        f64::from(d.pos[1]) + 1.0,
-                        f64::from(d.pos[2]) + 0.5,
+                        f64::from(d.pos[0]) + off[0],
+                        f64::from(d.pos[1]) + off[1],
+                        f64::from(d.pos[2]) + off[2],
                     ];
                     let support = Some(IVec3::new(d.pos[0], d.pos[1], d.pos[2]));
                     let (kind, color, half, alpha) = match d.kind {
@@ -430,6 +496,7 @@ fn consume_server_vfx_events(
                     decals.push(crate::render::decal_pass::DecalEntry {
                         pos_world: pos,
                         yaw_rad: 0.0,
+                        normal,
                         half_extents: half,
                         kind,
                         color,
@@ -448,9 +515,164 @@ fn step_vfx_pool(
     time: Res<Time>,
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
+    world_state: Option<Res<Sector0ClientWorldState>>,
+    render_cfg: Option<Res<Sector0RenderConfig>>,
+    mut lights: Option<ResMut<Sector0DynamicLights>>,
     mut pool: ResMut<Sector0VfxPool>,
 ) {
-    pool.step(time.delta_secs(), |b| {
+    let dt = time.delta_secs().clamp(0.0, 0.15);
+    let flir_active = render_cfg.as_deref().is_some_and(|c| {
+        matches!(
+            c.optics,
+            OpticsMode::FlirWhiteHot | OpticsMode::FlirBlackHot
+        )
+    });
+
+    // Step sustained smoke clouds (`duration_s`, `velocity`, thermal-blocking opacity).
+    let mut new_smoke = Vec::new();
+    pool.smoke_clouds.retain_mut(|sc| {
+        sc.remaining_s -= dt;
+        if sc.remaining_s <= 0.0 {
+            return false;
+        }
+        sc.center[0] += f64::from(sc.velocity[0] * dt);
+        sc.center[1] += f64::from(sc.velocity[1] * dt);
+        sc.center[2] += f64::from(sc.velocity[2] * dt);
+        sc.emit_accum_s += dt;
+        if sc.emit_accum_s >= 0.45 {
+            sc.emit_accum_s = 0.0;
+            new_smoke.push((sc.center, sc.radius_m, sc.blocks_thermal));
+        }
+        true
+    });
+    for (c, r, blocks_th) in new_smoke {
+        let alpha = if flir_active && !blocks_th {
+            0.12
+        } else {
+            0.72
+        };
+        let col = if flir_active && blocks_th {
+            [1.6, 1.6, 1.6]
+        } else {
+            [0.36, 0.35, 0.33]
+        };
+        let p = Particle {
+            pos_world: [
+                c[0] + f64::from(pool.rand_signed() * r * 0.45),
+                c[1] + f64::from(pool.next_rand() * r * 0.35),
+                c[2] + f64::from(pool.rand_signed() * r * 0.45),
+            ],
+            vel: [pool.rand_signed() * 0.4, 0.35, pool.rand_signed() * 0.4],
+            size: r * 0.65,
+            grow_rate: 0.45,
+            color_hdr: col,
+            alpha,
+            kind: ParticleKind::Smoke,
+            rot_rad: pool.next_rand() * std::f32::consts::TAU,
+            gravity: -0.06,
+            drag: 1.0,
+            age: 0.0,
+            lifetime: 2.2,
+            soft_fade: 1.0,
+        };
+        pool.push(p);
+    }
+
+    // Periodic burning-wreck flames, vertical ammo-blowout jets, and detached turret smoke trails.
+    pool.vehicle_fire_accum_s += dt;
+    if pool.vehicle_fire_accum_s >= 0.14
+        && let Some(ws) = world_state.as_deref()
+    {
+        pool.vehicle_fire_accum_s = 0.0;
+        for v in ws.vehicles.values() {
+            if (v.flags & FLAG_FIRE_ACTIVE) != 0 {
+                let p = Particle {
+                    pos_world: [v.pos[0], v.pos[1] + 1.85, v.pos[2]],
+                    vel: [pool.rand_signed() * 0.4, 2.2, pool.rand_signed() * 0.4],
+                    size: 0.95,
+                    grow_rate: 0.9,
+                    color_hdr: [3.8, 1.5, 0.25],
+                    alpha: 0.90,
+                    kind: ParticleKind::Fireball,
+                    rot_rad: pool.next_rand() * std::f32::consts::TAU,
+                    gravity: -0.8,
+                    drag: 1.2,
+                    age: 0.0,
+                    lifetime: 0.75,
+                    soft_fade: 0.8,
+                };
+                pool.push(p);
+                let s = Particle {
+                    pos_world: [v.pos[0], v.pos[1] + 2.4, v.pos[2]],
+                    vel: [pool.rand_signed() * 0.6, 2.8, pool.rand_signed() * 0.6],
+                    size: 1.35,
+                    grow_rate: 1.4,
+                    color_hdr: [0.09, 0.085, 0.08],
+                    alpha: 0.78,
+                    kind: ParticleKind::Smoke,
+                    rot_rad: pool.next_rand() * std::f32::consts::TAU,
+                    gravity: -0.35,
+                    drag: 0.8,
+                    age: 0.0,
+                    lifetime: 2.4,
+                    soft_fade: 1.0,
+                };
+                pool.push(s);
+                if let Some(ref mut l) = lights {
+                    l.push_transient(
+                        DynamicLightInput::point(
+                            [v.pos[0], v.pos[1] + 2.2, v.pos[2]],
+                            16.0,
+                            [1.0, 0.45, 0.12],
+                            3.2,
+                        ),
+                        0.18,
+                    );
+                }
+            }
+            if (v.flags & FLAG_BLOWOUT_VENTING) != 0 {
+                // High-velocity vertical blowout flame plume above turret bustle.
+                let jet = Particle {
+                    pos_world: [v.pos[0], v.pos[1] + 2.6, v.pos[2]],
+                    vel: [pool.rand_signed() * 0.35, 9.5, pool.rand_signed() * 0.35],
+                    size: 1.25,
+                    grow_rate: 1.8,
+                    color_hdr: [5.5, 2.4, 0.45],
+                    alpha: 0.95,
+                    kind: ParticleKind::Fireball,
+                    rot_rad: pool.next_rand() * std::f32::consts::TAU,
+                    gravity: -1.5,
+                    drag: 0.6,
+                    age: 0.0,
+                    lifetime: 0.55,
+                    soft_fade: 0.6,
+                };
+                pool.push(jet);
+            }
+        }
+        for td in ws.detached_turrets.values() {
+            if !td.state.resting {
+                let puff = Particle {
+                    pos_world: [td.state.pos.x, td.state.pos.y + 0.5, td.state.pos.z],
+                    vel: [0.0, 1.2, 0.0],
+                    size: 1.1,
+                    grow_rate: 1.2,
+                    color_hdr: [0.14, 0.13, 0.12],
+                    alpha: 0.72,
+                    kind: ParticleKind::Smoke,
+                    rot_rad: 0.0,
+                    gravity: -0.2,
+                    drag: 1.0,
+                    age: 0.0,
+                    lifetime: 1.6,
+                    soft_fade: 0.9,
+                };
+                pool.push(puff);
+            }
+        }
+    }
+
+    pool.step(dt, |b| {
         if let (Some(columns), Some(blocks)) = (columns.as_deref(), blocks.as_deref()) {
             columns.block(BlockPos::new(b.x, b.y, b.z)).is_ok_and(|id| {
                 let flags = blocks.state(id).flags;
@@ -470,6 +692,64 @@ fn extract_vfx(main: Res<MainWorld>, mut extracted: ResMut<ExtractedVfx>) {
     }
     if let Some(pool) = main.get_resource::<Sector0VfxPool>() {
         extracted.particles.extend(pool.particles.iter().cloned());
+    }
+    // Live 3D projectile HDR tracers + rocket plumes.
+    if let Some(ws) = main.get_resource::<Sector0ClientWorldState>() {
+        for p in ws.projectiles.values() {
+            extracted.particles.push(Particle {
+                pos_world: p.pos,
+                vel: [0.0; 3],
+                size: if p.caliber_mm >= 100.0 { 0.45 } else { 0.18 },
+                grow_rate: 0.0,
+                color_hdr: [6.0, 2.8, 0.75],
+                alpha: 0.98,
+                kind: ParticleKind::Fireball,
+                rot_rad: 0.0,
+                gravity: 0.0,
+                drag: 0.0,
+                age: 0.0,
+                lifetime: 1.0,
+                soft_fade: 0.2,
+            });
+        }
+        // Visual corpse markers for downed/ragdolled bodies.
+        for c in ws.corpses.values() {
+            extracted.particles.push(Particle {
+                pos_world: [c.pos[0], c.pos[1] + 0.25, c.pos[2]],
+                vel: [0.0; 3],
+                size: 0.52,
+                grow_rate: 0.0,
+                color_hdr: [0.30, 0.34, 0.26],
+                alpha: 0.92,
+                kind: ParticleKind::VoxelClod,
+                rot_rad: 0.0,
+                gravity: 0.0,
+                drag: 0.0,
+                age: 0.0,
+                lifetime: 1.0,
+                soft_fade: 0.1,
+            });
+        }
+    }
+    // Visual tumbled brass shell casings.
+    if let Some(phys) = main.get_resource::<SecondaryPhysicsState>() {
+        for c in phys.casings.iter().take(128) {
+            extracted.particles.push(Particle {
+                pos_world: [c.pos.x, c.pos.y, c.pos.z],
+                vel: [0.0; 3],
+                size: 0.065,
+                grow_rate: 0.0,
+                color_hdr: [1.4, 1.05, 0.28],
+                alpha: 0.95,
+                kind: ParticleKind::Spark,
+                rot_rad: c.age_s * 12.0,
+                gravity: 0.0,
+                drag: 0.0,
+                age: 0.0,
+                lifetime: 1.0,
+                soft_fade: 0.1,
+            });
+        }
     }
 }
 

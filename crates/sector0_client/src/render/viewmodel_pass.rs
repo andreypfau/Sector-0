@@ -36,6 +36,7 @@ struct ViewmodelUniforms {
     normal_from_model: [[f32; 4]; 4],
     sun_dir_light: [f32; 4],
     tint_emissive: [f32; 4],
+    bolt_anim: [f32; 4],
 }
 
 #[derive(Clone, Debug)]
@@ -73,6 +74,7 @@ struct BakedGpuMesh {
     ib: wgpu::Buffer,
     index_count: u32,
     tex_bg: wgpu::BindGroup,
+    bolt_bone_idx: i32,
 }
 
 #[derive(Resource)]
@@ -413,6 +415,7 @@ fn upload_geo_mesh_gpu(
         ib,
         index_count: idxs.len() as u32,
         tex_bg,
+        bolt_bone_idx: -1,
     }
 }
 
@@ -442,7 +445,16 @@ fn load_weapon_or_attach_mesh(
         }
         None => (vec![110, 114, 108, 255], 1, 1),
     };
-    Some(upload_geo_mesh_gpu(
+    let bolt_bone_idx = baked
+        .bones
+        .iter()
+        .position(|b| {
+            let n = b.name.to_ascii_lowercase();
+            n.contains("bolt") || n.contains("slide") || n.contains("carrier")
+        })
+        .map(|i| i as i32)
+        .unwrap_or(-1);
+    let mut gpu_mesh = upload_geo_mesh_gpu(
         device,
         queue,
         tex_bgl,
@@ -452,7 +464,9 @@ fn load_weapon_or_attach_mesh(
         &rgba,
         tw,
         th,
-    ))
+    );
+    gpu_mesh.bolt_bone_idx = bolt_bone_idx;
+    Some(gpu_mesh)
 }
 
 fn create_viewmodel_pipeline(
@@ -796,14 +810,24 @@ fn draw_viewmodel_1p(
     }
 
     draw_list.truncate(MAX_VIEWMODEL_DRAWS);
-    for (slot, (_, model_mat, tint)) in draw_list.iter().enumerate() {
+    for (slot, (key, model_mat, tint)) in draw_list.iter().enumerate() {
         let clip_from_model = proj * *model_mat;
         let normal_mat = Mat4::from_mat3(glam::Mat3::from_mat4(*model_mat).inverse().transpose());
+        let bolt_idx = if key.starts_with("weapon:") {
+            gpu.meshes
+                .get(key)
+                .and_then(|o| o.as_ref())
+                .map(|m| m.bolt_bone_idx)
+                .unwrap_or(-1)
+        } else {
+            -1
+        };
         let u = ViewmodelUniforms {
             clip_from_model: clip_from_model.to_cols_array_2d(),
             normal_from_model: normal_mat.to_cols_array_2d(),
             sun_dir_light: [0.35, 0.85, 0.40, 0.92],
             tint_emissive: *tint,
+            bolt_anim: [bolt_idx as f32, pose.bolt_kick_m, 0.0, 0.0],
         };
         wgpu_queue.write_buffer(&gpu.u_buf, (slot * 256) as u64, bytemuck::bytes_of(&u));
     }

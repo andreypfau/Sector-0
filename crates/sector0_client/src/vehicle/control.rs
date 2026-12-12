@@ -20,7 +20,7 @@ use mcrs_minecraft_protocol_game::MoveFlags;
 use mcrs_minecraft_protocol_game::serverbound::ServerboundMovePlayerRot;
 use mcrs_minecraft_volume::BlockVolume;
 use mcrs_voxel::BlockPos;
-use sector0_data::vehicle::{SeatRole, VehicleSpec};
+use sector0_data::vehicle::{ChassisKind, SeatRole, VehicleSpec};
 use sector0_protocol::messages::{
     FLAG_ESS_ACTIVE, FLAG_HEADLIGHTS, FLAG_HUNTER_KILLER, FLAG_IR_SPOTLIGHT, FLAG_STABILIZER,
     LrfPingMsg, OpticMode, SeatActionKind, SeatActionMsg, VehicleInputMsg,
@@ -109,6 +109,8 @@ pub struct VehicleControlState {
     /// Player view angles while seated (degrees, MC convention: yaw 0=+Z, pitch negative=up).
     pub view_yaw_deg: f32,
     pub view_pitch_deg: f32,
+    /// Previous hull yaw (degrees) while in `FirstPersonCab` so turning rotates the cab view with the hull.
+    pub prev_cab_hull_yaw_deg: Option<f32>,
     /// Gunner lead offset relative to live boresight when in 1P gunner optics.
     pub gunner_lead_yaw_deg: f32,
     pub gunner_lead_pitch_deg: f32,
@@ -156,6 +158,7 @@ impl Default for VehicleControlState {
             third_person_orbit_dist_m: DEFAULT_ORBIT_DIST_M,
             view_yaw_deg: 0.0,
             view_pitch_deg: 0.0,
+            prev_cab_hull_yaw_deg: None,
             gunner_lead_yaw_deg: 0.0,
             gunner_lead_pitch_deg: 0.0,
             selected_ammo_slot: 0,
@@ -199,6 +202,7 @@ impl VehicleControlState {
         self.first_person_optics = false;
         self.sensor_mode = OpticsMode::None;
         self.zoom_index = 0;
+        self.prev_cab_hull_yaw_deg = None;
         self.gunner_lead_yaw_deg = 0.0;
         self.gunner_lead_pitch_deg = 0.0;
         self.repair_requested = false;
@@ -723,7 +727,7 @@ pub fn poll_vehicle_controls(
     blocks: Option<Res<Blocks>>,
     mut player_q: Query<&mut PhysicsTransform, With<Player>>,
     mut connections: Query<&mut ClientConnection>,
-    world_state: Res<Sector0ClientWorldState>,
+    mut world_state: ResMut<Sector0ClientWorldState>,
     catalog: Res<VehicleSpecCatalog>,
     mut ctrl: ResMut<VehicleControlState>,
     tactical: TacticalInputGuard,
@@ -869,6 +873,25 @@ pub fn poll_vehicle_controls(
             (-85.0, 85.0)
         };
         ctrl.view_pitch_deg = (ctrl.view_pitch_deg + dpitch).clamp(min_p, max_p);
+
+        // Clamp boresight-coupled 1P gunner/RCWS lead around live boresight so view angles never wind up.
+        if ctrl.first_person_optics {
+            let (_, bore_dir, coupled) = crate::vehicle::camera::vehicle_boresight_pose(
+                rec,
+                spec,
+                &current_seat,
+                ctrl.hunter_killer_active,
+            );
+            if coupled {
+                let (bore_y, bore_p) = crate::vehicle::camera::dir_to_mc_yaw_pitch(bore_dir);
+                let dy = crate::vehicle::camera::wrap_deg_180(ctrl.view_yaw_deg - bore_y)
+                    .clamp(-MAX_GUNNER_LEAD_YAW_DEG, MAX_GUNNER_LEAD_YAW_DEG);
+                let dp = (ctrl.view_pitch_deg - bore_p)
+                    .clamp(-MAX_GUNNER_LEAD_PITCH_DEG, MAX_GUNNER_LEAD_PITCH_DEG);
+                ctrl.view_yaw_deg = (bore_y + dy).rem_euclid(360.0);
+                ctrl.view_pitch_deg = (bore_p + dp).clamp(min_p, max_p);
+            }
+        }
     }
 
     // Ammo slot selection (`1`..`4`).
@@ -890,7 +913,21 @@ pub fn poll_vehicle_controls(
     // 1P Optics toggle (`RMB` or `LShift`).
     if buttons.just_pressed(MouseButton::Right) || keys.just_pressed(KeyCode::ShiftLeft) {
         ctrl.first_person_optics = !ctrl.first_person_optics;
-        if !ctrl.first_person_optics {
+        if ctrl.first_person_optics {
+            let (_, bore_dir, coupled) = crate::vehicle::camera::vehicle_boresight_pose(
+                rec,
+                spec,
+                &current_seat,
+                ctrl.hunter_killer_active,
+            );
+            if coupled {
+                let (bore_y, bore_p) = crate::vehicle::camera::dir_to_mc_yaw_pitch(bore_dir);
+                ctrl.view_yaw_deg = bore_y.rem_euclid(360.0);
+                ctrl.view_pitch_deg = bore_p.clamp(-85.0, 85.0);
+                ctrl.gunner_lead_yaw_deg = 0.0;
+                ctrl.gunner_lead_pitch_deg = 0.0;
+            }
+        } else {
             ctrl.sensor_mode = OpticsMode::None;
         }
     }
@@ -986,6 +1023,17 @@ pub fn poll_vehicle_controls(
     }
     if ctrl.hunter_killer_active && buttons.just_pressed(MouseButton::Left) {
         ctrl.pending_commander_slew = true;
+    }
+
+    // Wheeled vehicle cab door toggle (`F`).
+    if keys.just_pressed(KeyCode::KeyF)
+        && spec.is_some_and(|s| s.chassis_kind == ChassisKind::Wheeled)
+        && let Some(rec_mut) = world_state.vehicles.get_mut(&vid)
+    {
+        rec_mut.cab_doors_open = !rec_mut.cab_doors_open;
+        sound_requests.write(PlaySoundRequest {
+            relative_path: "abrams/hatch_clank.ogg".to_owned(),
+        });
     }
 }
 

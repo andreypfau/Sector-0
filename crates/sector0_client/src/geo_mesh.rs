@@ -107,6 +107,8 @@ pub struct VehicleBoneRoles {
     pub rcws_pitch_bone: Option<usize>,
     pub recoil_barrel_bone: Option<usize>,
     pub steering_wheel_bone: Option<usize>,
+    pub door_left_bone: Option<usize>,
+    pub door_right_bone: Option<usize>,
     pub max_steer_rad: f32,
     pub tracks_left: Option<TrackedSideRoles>,
     pub tracks_right: Option<TrackedSideRoles>,
@@ -259,6 +261,12 @@ pub fn resolve_vehicle_bone_roles(
             rcws_pitch_bone: spec.turret.rcws_pitch_bone.as_deref().and_then(find),
             recoil_barrel_bone,
             steering_wheel_bone: find("steering_wheel"),
+            door_left_bone: find("door_left")
+                .or_else(|| find("cab_door_left"))
+                .or_else(|| find("door_l")),
+            door_right_bone: find("door_right")
+                .or_else(|| find("cab_door_right"))
+                .or_else(|| find("door_r")),
             max_steer_rad: spec
                 .wheeled
                 .as_ref()
@@ -277,6 +285,12 @@ pub fn resolve_vehicle_bone_roles(
             rcws_pitch_bone: find("rcws_gun"),
             recoil_barrel_bone: find("barrel"),
             steering_wheel_bone: find("steering_wheel"),
+            door_left_bone: find("door_left")
+                .or_else(|| find("cab_door_left"))
+                .or_else(|| find("door_l")),
+            door_right_bone: find("door_right")
+                .or_else(|| find("cab_door_right"))
+                .or_else(|| find("door_r")),
             max_steer_rad: 0.55,
             tracks_left: None,
             tracks_right: None,
@@ -437,6 +451,10 @@ fn compute_bone_recursive(
     if roles.steering_wheel_bone == Some(idx) {
         let ratio = (record.steer_angle_rad / roles.max_steer_rad.max(0.1)).clamp(-1.0, 1.0);
         post_rot = Quat::from_rotation_z(-ratio * 185.0_f32.to_radians());
+    } else if record.cab_doors_open && roles.door_left_bone == Some(idx) {
+        anim_rot = Quat::from_rotation_y(-65.0_f32.to_radians());
+    } else if record.cab_doors_open && roles.door_right_bone == Some(idx) {
+        anim_rot = Quat::from_rotation_y(65.0_f32.to_radians());
     }
 
     // Tracked running gear animation (left & right).

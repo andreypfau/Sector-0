@@ -133,6 +133,13 @@ pub struct InfantryControlState {
     pub active_fov_deg: f32,
     pub viewmodel_pose: ViewmodelPose,
     pub toast: Option<DiegeticToast>,
+    pub med_inspect_open: bool,
+    pub med_selected_zone: usize,
+    pub med_selected_item_idx: usize,
+    pub grenade_pin_pulled: bool,
+    pub crawl_sfx_timer_s: f32,
+    pub last_weapon_id: String,
+    pub last_reload_state: u8,
     pub qa: QaInfantryPreview,
 }
 
@@ -174,6 +181,13 @@ impl Default for InfantryControlState {
             active_fov_deg: 70.0,
             viewmodel_pose: ViewmodelPose::default(),
             toast: None,
+            med_inspect_open: false,
+            med_selected_zone: 1,
+            med_selected_item_idx: 0,
+            grenade_pin_pulled: false,
+            crawl_sfx_timer_s: 0.0,
+            last_weapon_id: String::new(),
+            last_reload_state: 0,
             qa: QaInfantryPreview::default(),
         }
     }
@@ -325,15 +339,20 @@ pub fn compute_viewmodel_pose(
 
     let scale = weapon_1p_scale(weapon_id, catalog);
     let inv_u = scale / 32.0;
+    let mut ads_eye_z_local = 0.0_f32;
     let ads_pos = if let Some(rs) = catalog.render_spec(weapon_id) {
         if let Some(opt) = catalog.attachment_def(optic_id) {
             let relief = opt.ads_eye_relief_z_m.clamp(0.085, 0.35);
-            // Slot optic + ~1.05 u vertical ocular center offset in mirrored view space.
+            let anchor = catalog
+                .optic_eye_anchor(optic_id)
+                .unwrap_or([0.0, 1.05, 0.0]);
+            // Exact Bedrock `eye_anchor` bone pivot mounted onto `slot_optic` in mirrored view space.
             let eye_local = Vec3::new(
-                -rs.anchors.slot_optic[0] * inv_u,
-                (rs.anchors.slot_optic[1] + 1.05) * inv_u,
-                rs.anchors.slot_optic[2] * inv_u,
+                -(rs.anchors.slot_optic[0] + anchor[0]) * inv_u,
+                (rs.anchors.slot_optic[1] + anchor[1]) * inv_u,
+                (rs.anchors.slot_optic[2] + anchor[2]) * inv_u,
             );
+            ads_eye_z_local = eye_local.z;
             Vec3::new(-eye_local.x, -eye_local.y, -relief - eye_local.z)
         } else {
             let relief = rs.ads_iron_eye_relief_m.clamp(0.16, 0.52);
@@ -342,6 +361,7 @@ pub fn compute_viewmodel_pose(
                 rs.ads_iron_eye_offset_u[1] * inv_u,
                 rs.ads_iron_eye_offset_u[2] * inv_u,
             );
+            ads_eye_z_local = eye_local.z;
             Vec3::new(-eye_local.x, -eye_local.y, -relief - eye_local.z)
         }
     } else {
@@ -355,9 +375,9 @@ pub fn compute_viewmodel_pose(
     let mut pos = hip_pos.lerp(ads_pos, ads_t) + Vec3::new(-0.009, -0.014, 0.012) * ads_arc;
     let mut rot = hip_rot.lerp(Vec3::ZERO, ads_t) + Vec3::new(-1.4, 1.8, -5.5) * ads_arc;
 
-    // Layer 2: Recoil spring kickback into shoulder + pitch kick.
+    // Layer 2: Recoil spring kickback into shoulder + pitch kick (damped in ADS so ocular stays clear of near plane).
     let spring_z = ctrl.recoil.spring_z_m.clamp(0.0, 0.105);
-    pos.z += spring_z;
+    pos.z += spring_z * (1.0 - ads_t * 0.58);
     pos.y += spring_z * 0.12;
     rot.x += ctrl.recoil.spring_pitch_deg * (1.0 - ads_t * 0.35);
     rot.y += ctrl.recoil.camera_yaw_deg.clamp(-4.0, 4.0) * 0.25 * (1.0 - ads_t * 0.45);
@@ -405,10 +425,11 @@ pub fn compute_viewmodel_pose(
         rot += Vec3::new(-10.0, 26.0, -28.0) * s;
     }
 
-    // Near-plane safety clamp so receiver never clips near plane (-0.05 m).
+    // Near-plane safety clamp so receiver and rear optic eyepiece never clip near plane (-0.03 m).
     let min_clearance = 0.115 * (1.0 - ads_t) + 0.084 * ads_t;
-    if pos.z > -min_clearance {
-        pos.z = -min_clearance;
+    let max_pos_z = (-min_clearance).min(-0.048 - ads_eye_z_local * ads_t);
+    if pos.z > max_pos_z {
+        pos.z = max_pos_z;
     }
 
     ViewmodelPose {

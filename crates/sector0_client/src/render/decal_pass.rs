@@ -32,6 +32,8 @@ pub enum DecalKind {
 pub struct DecalEntry {
     pub pos_world: [f64; 3],
     pub yaw_rad: f32,
+    /// Unit surface normal (`[0, 1, 0]` for ground, wall/armor normal for vertical surfaces).
+    pub normal: [f32; 3],
     pub half_extents: [f32; 3],
     pub kind: DecalKind,
     pub color: [f32; 3],
@@ -80,6 +82,7 @@ impl Sector0DecalStore {
         self.push(DecalEntry {
             pos_world,
             yaw_rad: (pos_world[0] * 1.7 + pos_world[2] * 3.1) as f32,
+            normal: [0.0, 1.0, 0.0],
             half_extents: [r, 0.65, r],
             kind: DecalKind::ScorchCrater,
             color: [0.025, 0.022, 0.020],
@@ -376,8 +379,17 @@ fn run_decal_pass(
             d.half_extents[1] * 2.0,
             d.half_extents[2] * 2.0,
         );
-        let model =
-            Mat4::from_scale_rotation_translation(scale, Quat::from_rotation_y(d.yaw_rad), rel);
+        let n = Vec3::from_array(d.normal).normalize_or_zero();
+        let align = if n.length_squared() > 0.25 {
+            Quat::from_rotation_arc(Vec3::Y, n)
+        } else {
+            Quat::IDENTITY
+        };
+        let model = Mat4::from_scale_rotation_translation(
+            scale,
+            align * Quat::from_rotation_y(d.yaw_rad),
+            rel,
+        );
         gpu_decals.push(DecalInstanceGpu {
             model_from_local: model.to_cols_array_2d(),
             inv_model: model.inverse().to_cols_array_2d(),
@@ -469,6 +481,7 @@ mod tests {
         store.push(DecalEntry {
             pos_world: [0.0, 0.0, 0.0],
             yaw_rad: f32::NAN,
+            normal: [0.0, 1.0, 0.0],
             half_extents: [1.0, 0.5, 1.0],
             kind: DecalKind::ScorchCrater,
             color: [0.1, 0.1, 0.1],
@@ -479,6 +492,7 @@ mod tests {
         store.push(DecalEntry {
             pos_world: [0.0, 0.0, 0.0],
             yaw_rad: 0.0,
+            normal: [0.0, 1.0, 0.0],
             half_extents: [1.0, 0.5, 1.0],
             kind: DecalKind::ScorchCrater,
             color: [f32::INFINITY, 0.1, 0.1],

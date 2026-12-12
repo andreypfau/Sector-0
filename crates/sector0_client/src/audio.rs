@@ -1,19 +1,30 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use bevy::prelude::*;
-use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle};
-use kira::{AudioManager, AudioManagerSettings, Decibels, DefaultBackend, PlaybackRate, Tween};
+use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle, StaticSoundSettings};
+use kira::{
+    AudioManager, AudioManagerSettings, Decibels, DefaultBackend, Frame, PlaybackRate, Tween,
+};
 use mcrs_minecraft_client_world::joined_game::JoinedGame;
-use sector0_data::vehicle::{ChassisKind, EngineKind};
+use sector0_data::vehicle::{ChassisKind, EngineKind, NationId};
 use sector0_protocol::ServerMessage;
 use sector0_protocol::messages::{
-    ImpactKind, VOCAL_EXERTION_BREATH, VOCAL_JUMP_EFFORT, VOCAL_PAIN_BLEED_WEAK, VOCAL_PAIN_BURN,
-    VOCAL_PAIN_FRACTURE, VOCAL_PAIN_SHARP_HIT, VOCAL_PAIN_STOMACH_NAUSEA, VehicleCueKind,
+    ARMOR_IMPACT_RICOCHETED, CrewVoiceKind, ImpactKind, LifeStateKind, VOCAL_EXERTION_BREATH,
+    VOCAL_JUMP_EFFORT, VOCAL_PAIN_BLEED_WEAK, VOCAL_PAIN_BURN, VOCAL_PAIN_FRACTURE,
+    VOCAL_PAIN_SHARP_HIT, VOCAL_PAIN_STOMACH_NAUSEA, VehicleCueKind,
 };
+use sector0_radio::adpcm::decode_frame_640;
+use sector0_radio::udp_wire::decode_udp;
+use sector0_radio::{AUDIO_SAMPLE_RATE_HZ, UdpPacketKind};
 
+use crate::infantry::state::InfantryControlState;
 use crate::protocol_bridge::{Sector0ClientWorldState, Sector0ServerEvent};
+use crate::tactical::radio_ew::RadioEwState;
+use crate::tactical::uav::{
+    UavControlState, active_uav_record, active_uav_telemetry, compute_uav_signal_noise,
+};
 use crate::vehicle::catalog::VehicleSpecCatalog;
 use crate::vehicle::control::VehicleControlState;
 
@@ -21,6 +32,61 @@ use crate::vehicle::control::VehicleControlState;
 pub struct PlaySoundRequest {
     /// Relative path under `sounds/`, e.g. `"abrams/cannon_120mm_ext.ogg"`.
     pub relative_path: String,
+}
+
+/// Decoded 16 kHz mono PCM frame (e.g. incoming UDP radio/voice RX) for direct `kira` playback.
+#[derive(Message, Clone, Debug)]
+pub struct PlayPcmFrameRequest {
+    pub samples: Vec<i16>,
+    pub sample_rate_hz: u32,
+    pub gain: f32,
+}
+
+/// Maps all 18 `CrewVoiceKind` variants × `NationId` (`usa`/`ru`/`de`) to exact `.ogg` clip paths.
+#[must_use]
+pub fn crew_voice_clip_path(nation: NationId, kind: CrewVoiceKind, variant_seed: u32) -> String {
+    let dir = match nation {
+        NationId::Usa => "usa",
+        NationId::Ru => "ru",
+        NationId::De => "de",
+    };
+    let stem = match kind {
+        CrewVoiceKind::Penetration => "penetration",
+        CrewVoiceKind::Ricochet => "ricochet",
+        CrewVoiceKind::NonPen => "non_pen",
+        CrewVoiceKind::TargetDestroyed => "target_destroyed",
+        CrewVoiceKind::Loaded => "loaded",
+        CrewVoiceKind::TrackBroken => "track_broken",
+        CrewVoiceKind::FireAlert => "fire_alert",
+        CrewVoiceKind::BarrelDamaged => "barrel_damaged",
+        CrewVoiceKind::RangeMeasured => "range_measured",
+        CrewVoiceKind::RepairStarted => "repair_started",
+        CrewVoiceKind::RepairDone => "repair_done",
+        CrewVoiceKind::Deploying => "deploying",
+        CrewVoiceKind::Deployed => "deployed",
+        CrewVoiceKind::SalvoAway => "salvo_away",
+        CrewVoiceKind::TargetBlocked => "target_blocked",
+        CrewVoiceKind::CabHazard => "cab_hazard",
+        CrewVoiceKind::PodReloading => "pod_reloading",
+        CrewVoiceKind::TireBlown => "tire_blown",
+    };
+    let idx = (variant_seed % 5) + 1;
+    format!("crew/{dir}/{stem}_{idx}.ogg")
+}
+
+/// Decodes a `ServerRadioRx` UDP datagram (`S0` v1 + 320-byte IMA-ADPCM) into 640 PCM samples + linear gain.
+#[must_use]
+pub fn decode_udp_radio_rx_frame(bytes: &[u8]) -> Option<(Vec<i16>, f32)> {
+    let pkt = decode_udp(bytes).ok()?;
+    if pkt.packet_kind != UdpPacketKind::ServerRadioRx {
+        return None;
+    }
+    let payload = pkt.adpcm_payload.as_ref()?;
+    let samples = decode_frame_640(payload, pkt.adpcm_predictor, pkt.adpcm_step_index).ok()?;
+    let sig_q = f32::from(pkt.signal_q_u8) / 255.0;
+    let jam = f32::from(pkt.jammer_u8) / 255.0;
+    let gain = (sig_q * (1.0 - jam * 0.7)).clamp(0.0, 1.0);
+    Some((samples.to_vec(), gain))
 }
 
 #[derive(Resource, Default, Debug)]
@@ -40,6 +106,17 @@ struct VehicleLoopHandles {
     turret_traverse: Option<StaticSoundHandle>,
 }
 
+#[derive(Default)]
+struct TacticalLoopHandles {
+    uav_spec: String,
+    uav_prop: Option<StaticSoundHandle>,
+    ew_hum: Option<StaticSoundHandle>,
+    radio_static: Option<StaticSoundHandle>,
+    nvg_hum: Option<StaticSoundHandle>,
+    med_heartbeat: Option<StaticSoundHandle>,
+    med_breath: Option<StaticSoundHandle>,
+}
+
 #[derive(Resource)]
 struct KiraAudioState(Mutex<KiraAudioInner>);
 
@@ -48,6 +125,7 @@ struct KiraAudioInner {
     sounds_root: PathBuf,
     cache: HashMap<String, StaticSoundData>,
     local_loops: Option<VehicleLoopHandles>,
+    tactical_loops: TacticalLoopHandles,
 }
 
 #[derive(Resource, Default)]
@@ -86,6 +164,7 @@ impl Plugin for Sector0AudioPlugin {
         };
 
         app.add_message::<PlaySoundRequest>()
+            .add_message::<PlayPcmFrameRequest>()
             .init_resource::<VehicleAudioWatch>()
             .insert_resource(metrics)
             .insert_resource(KiraAudioState(Mutex::new(KiraAudioInner {
@@ -93,12 +172,14 @@ impl Plugin for Sector0AudioPlugin {
                 sounds_root: self.sounds_root.clone(),
                 cache: HashMap::new(),
                 local_loops: None,
+                tactical_loops: TacticalLoopHandles::default(),
             })))
             .add_systems(
                 Update,
                 (
                     trigger_server_sounds,
                     watch_local_vehicle_audio,
+                    watch_tactical_and_medical_loops,
                     drain_sound_requests,
                 )
                     .chain(),
@@ -128,7 +209,10 @@ fn safe_playback_rate(pitch: f32) -> PlaybackRate {
 fn trigger_server_sounds(
     mut events: MessageReader<Sector0ServerEvent>,
     ctrl: Option<Res<VehicleControlState>>,
+    world_state: Res<Sector0ClientWorldState>,
+    catalog: Option<Res<VehicleSpecCatalog>>,
     joined: Query<&JoinedGame>,
+    mut voice_counter: Local<u32>,
     mut requests: MessageWriter<PlaySoundRequest>,
 ) {
     let seated_vid = ctrl.and_then(|c| c.seated_vehicle_id);
@@ -186,22 +270,60 @@ fn trigger_server_sounds(
                     relative_path: "abrams/smoke_launch.ogg".to_owned(),
                 });
             }
-            ServerMessage::VehicleCue(cue) => {
-                let path = match cue.kind {
-                    VehicleCueKind::BarrelBlockThud => Some("abrams/barrel_thud.ogg"),
-                    VehicleCueKind::TrackSnap => Some("abrams/track_snap.ogg"),
-                    VehicleCueKind::EraDetonate => Some("abrams/era_detonate.ogg"),
-                    VehicleCueKind::CookoffPop => Some("abrams/cookoff_pop.ogg"),
-                    VehicleCueKind::ConcussionNonPen if seated_vid == Some(cue.vehicle_id) => {
-                        Some("abrams/concussion_ring.ogg")
-                    }
-                    _ => None,
-                };
-                if let Some(p) = path {
+            ServerMessage::VehicleCue(cue) => match cue.kind {
+                VehicleCueKind::BarrelBlockThud => {
                     requests.write(PlaySoundRequest {
-                        relative_path: p.to_owned(),
+                        relative_path: "abrams/barrel_thud.ogg".to_owned(),
                     });
                 }
+                VehicleCueKind::TrackSnap => {
+                    requests.write(PlaySoundRequest {
+                        relative_path: "abrams/track_snap.ogg".to_owned(),
+                    });
+                }
+                VehicleCueKind::EraDetonate => {
+                    requests.write(PlaySoundRequest {
+                        relative_path: "abrams/era_detonate.ogg".to_owned(),
+                    });
+                }
+                VehicleCueKind::CookoffPop => {
+                    requests.write(PlaySoundRequest {
+                        relative_path: "abrams/cookoff_pop.ogg".to_owned(),
+                    });
+                }
+                VehicleCueKind::ConcussionNonPen if seated_vid == Some(cue.vehicle_id) => {
+                    requests.write(PlaySoundRequest {
+                        relative_path: "abrams/concussion_ring.ogg".to_owned(),
+                    });
+                }
+                VehicleCueKind::CrewVoice(cv) if seated_vid == Some(cue.vehicle_id) => {
+                    let nation = world_state
+                        .vehicles
+                        .get(&cue.vehicle_id)
+                        .and_then(|r| catalog.as_deref().and_then(|c| c.get(&r.spec_id)))
+                        .map(|s| s.nation)
+                        .unwrap_or(NationId::Usa);
+                    *voice_counter = voice_counter.wrapping_add(1);
+                    requests.write(PlaySoundRequest {
+                        relative_path: crew_voice_clip_path(nation, cv, *voice_counter),
+                    });
+                    if cv == CrewVoiceKind::TireBlown {
+                        requests.write(PlaySoundRequest {
+                            relative_path: "wheeled/tire_blowout.ogg".to_owned(),
+                        });
+                    }
+                }
+                _ => {}
+            },
+            ServerMessage::ArmorImpactEvent(ai) => {
+                let path = if ai.outcome == ARMOR_IMPACT_RICOCHETED {
+                    "gear/ricochet_helmet_1.ogg"
+                } else {
+                    "gear/plate_slide_ceramic_1.ogg"
+                };
+                requests.write(PlaySoundRequest {
+                    relative_path: path.to_owned(),
+                });
             }
             ServerMessage::WeaponShotBroadcast(shot) => {
                 let is_local = local_player_id == Some(shot.shooter_entity_id);
@@ -433,8 +555,20 @@ fn watch_local_vehicle_audio(
             });
         }
         if watch.last_reload_progress < 0.95 && rec.reload_progress >= 0.95 {
+            let has_human_loader = catalog
+                .as_deref()
+                .and_then(|c| c.get(&rec.spec_id))
+                .is_none_or(|s| {
+                    s.modules
+                        .iter()
+                        .any(|m| m.id.contains("loader") && !m.id.contains("auto"))
+                });
             requests.write(PlaySoundRequest {
-                relative_path: "abrams/reload_lock.ogg".to_owned(),
+                relative_path: if has_human_loader {
+                    "abrams/reload_lock.ogg".to_owned()
+                } else {
+                    "abrams/reload_autoloader.ogg".to_owned()
+                },
             });
         }
         watch.last_reload_progress = rec.reload_progress;
@@ -559,8 +693,190 @@ fn watch_local_vehicle_audio(
     }
 }
 
+fn update_optional_loop(
+    inner: &mut KiraAudioInner,
+    handle_slot: &mut Option<StaticSoundHandle>,
+    path: &str,
+    target_gain: f32,
+    pitch: f32,
+    metrics: &mut AudioMetrics,
+) {
+    if target_gain <= 0.002 {
+        if let Some(mut h) = handle_slot.take() {
+            h.stop(Tween::default());
+        }
+        return;
+    }
+    if handle_slot.is_none() {
+        *handle_slot = spawn_loop_handle(inner, path, metrics);
+    }
+    if let Some(h) = handle_slot.as_mut() {
+        h.set_volume(Decibels(linear_gain_to_db(target_gain)), Tween::default());
+        h.set_playback_rate(safe_playback_rate(pitch), Tween::default());
+    }
+}
+
+/// Manages continuous UAV propulsion, EW hum, RF static, NVG hum, and medical heartbeat/breathing loops.
+#[allow(clippy::too_many_arguments)]
+fn watch_tactical_and_medical_loops(
+    world_state: Res<Sector0ClientWorldState>,
+    uav: Option<Res<UavControlState>>,
+    radio: Option<Res<RadioEwState>>,
+    inf: Option<Res<InfantryControlState>>,
+    joined: Query<&JoinedGame>,
+    audio_res: Res<KiraAudioState>,
+    mut metrics: ResMut<AudioMetrics>,
+) {
+    let Ok(mut inner) = audio_res.0.lock() else {
+        return;
+    };
+    if inner.manager.is_none() {
+        return;
+    }
+
+    // 1. UAV propulsion + RF static loops.
+    let (uav_spec, uav_gain, uav_pitch, static_gain) = if let Some(u) = uav.as_deref()
+        && u.is_live_feed()
+        && let Some(rec) = active_uav_record(&world_state, u)
+    {
+        let tel = active_uav_telemetry(&world_state, u);
+        let noise = compute_uav_signal_noise(tel, u.impact_static_s);
+        let rpm_n = (rec.prop_rpm / 9000.0).clamp(0.4, 1.45);
+        (
+            rec.spec_id.clone(),
+            0.22,
+            rpm_n,
+            (noise * 0.45).clamp(0.0, 0.5),
+        )
+    } else {
+        (String::new(), 0.0, 1.0, 0.0)
+    };
+    if inner.tactical_loops.uav_spec != uav_spec {
+        if let Some(mut old) = inner.tactical_loops.uav_prop.take() {
+            old.stop(Tween::default());
+        }
+        inner.tactical_loops.uav_spec = uav_spec.clone();
+    }
+    let uav_clip = match uav_spec.as_str() {
+        "fpv_quad_10" => "uav/fpv_scream_loop.ogg",
+        "mavic_3t" => "uav/mavic_buzz_loop.ogg",
+        "rq20_puma" => "uav/puma_motor_loop.ogg",
+        _ => "uav/shahed_engine_loop.ogg",
+    };
+    let mut uav_h = inner.tactical_loops.uav_prop.take();
+    update_optional_loop(
+        &mut inner,
+        &mut uav_h,
+        uav_clip,
+        uav_gain,
+        uav_pitch,
+        &mut metrics,
+    );
+    inner.tactical_loops.uav_prop = uav_h;
+
+    let mut static_h = inner.tactical_loops.radio_static.take();
+    update_optional_loop(
+        &mut inner,
+        &mut static_h,
+        "ew/radio_static_loop.ogg",
+        static_gain,
+        1.0,
+        &mut metrics,
+    );
+    inner.tactical_loops.radio_static = static_h;
+
+    // 2. Active EW Jammer hum.
+    let ew_gain = if radio.as_deref().is_some_and(|r| r.ew_active) {
+        0.18
+    } else {
+        0.0
+    };
+    let mut ew_h = inner.tactical_loops.ew_hum.take();
+    update_optional_loop(
+        &mut inner,
+        &mut ew_h,
+        "ew/jammer_hum_loop.ogg",
+        ew_gain,
+        1.0,
+        &mut metrics,
+    );
+    inner.tactical_loops.ew_hum = ew_h;
+
+    // 3. Infantry NVG transformer hum.
+    let nvg_gain = if inf.as_deref().is_some_and(|i| i.infantry_nvg_active) {
+        0.14
+    } else {
+        0.0
+    };
+    let mut nvg_h = inner.tactical_loops.nvg_hum.take();
+    update_optional_loop(
+        &mut inner,
+        &mut nvg_h,
+        "gear/nvg_hum_loop.ogg",
+        nvg_gain,
+        1.0,
+        &mut metrics,
+    );
+    inner.tactical_loops.nvg_hum = nvg_h;
+
+    // 4. Medical heartbeat & heavy breathing loops when injured/bleeding.
+    let local_id = joined
+        .iter()
+        .next()
+        .and_then(|j| u32::try_from(j.player_id).ok());
+    let med = inf
+        .as_deref()
+        .and_then(|i| i.qa.medical_override.as_ref())
+        .or_else(|| local_id.and_then(|pid| world_state.player_medical.get(&pid)));
+    let (hb_gain, hb_pitch, breath_gain) = if let Some(m) = med {
+        if m.life_state == LifeStateKind::Dead {
+            (0.0, 1.0, 0.0)
+        } else {
+            let hp: f32 = m.zones.iter().map(|z| z.hp.max(0.0)).sum();
+            let max_hp: f32 = m.zones.iter().map(|z| z.max_hp.max(1.0)).sum();
+            let loss = (1.0 - hp / max_hp).clamp(0.0, 1.0);
+            let bleeding = m.zones.iter().any(|z| z.bleeding);
+            let hb = if loss > 0.35 || bleeding || m.life_state == LifeStateKind::Downed {
+                (loss * 0.45 + if bleeding { 0.15 } else { 0.0 }).clamp(0.0, 0.55)
+            } else {
+                0.0
+            };
+            let br = if loss > 0.25 || bleeding {
+                (loss * 0.35 + if bleeding { 0.1 } else { 0.0 }).clamp(0.0, 0.42)
+            } else {
+                0.0
+            };
+            (hb, 0.9 + loss * 0.55, br)
+        }
+    } else {
+        (0.0, 1.0, 0.0)
+    };
+    let mut hb_h = inner.tactical_loops.med_heartbeat.take();
+    update_optional_loop(
+        &mut inner,
+        &mut hb_h,
+        "med/voice/heartbeat_loop.ogg",
+        hb_gain,
+        hb_pitch,
+        &mut metrics,
+    );
+    inner.tactical_loops.med_heartbeat = hb_h;
+
+    let mut br_h = inner.tactical_loops.med_breath.take();
+    update_optional_loop(
+        &mut inner,
+        &mut br_h,
+        "med/voice/heavy_breath_loop.ogg",
+        breath_gain,
+        1.0,
+        &mut metrics,
+    );
+    inner.tactical_loops.med_breath = br_h;
+}
+
 fn drain_sound_requests(
     mut requests: MessageReader<PlaySoundRequest>,
+    mut pcm_requests: MessageReader<PlayPcmFrameRequest>,
     audio_res: Res<KiraAudioState>,
     mut metrics: ResMut<AudioMetrics>,
 ) {
@@ -582,6 +898,26 @@ fn drain_sound_requests(
                 metrics.sounds_played_total = metrics.sounds_played_total.saturating_add(1);
             }
         }
+    }
+    for pcm in pcm_requests.read() {
+        if pcm.samples.is_empty() {
+            continue;
+        }
+        let frames: Arc<[Frame]> = pcm
+            .samples
+            .iter()
+            .map(|&s| Frame::from_mono(f32::from(s) / 32768.0))
+            .collect();
+        let data = StaticSoundData {
+            sample_rate: pcm.sample_rate_hz.max(u32::from(AUDIO_SAMPLE_RATE_HZ)),
+            frames,
+            settings: StaticSoundSettings::new().volume(Decibels(linear_gain_to_db(pcm.gain))),
+            slice: None,
+        };
+        if let Some(mgr) = audio.manager.as_mut() {
+            let _ = mgr.play(data);
+        }
+        metrics.sounds_played_total = metrics.sounds_played_total.saturating_add(1);
     }
 }
 
@@ -653,6 +989,52 @@ mod tests {
                 .unwrap_or_else(|e| panic!("decode {rel}: {e}"));
             assert!(clip.duration().as_secs_f64() > 0.02);
         }
+    }
+
+    #[test]
+    fn crew_voice_paths_resolve_real_files_and_udp_radio_rx_decodes_adpcm() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("client")
+            .join("src")
+            .join("main")
+            .join("resources")
+            .join("assets")
+            .join("sector0")
+            .join("sounds");
+        for (nat, kind) in [
+            (NationId::Usa, CrewVoiceKind::Penetration),
+            (NationId::Ru, CrewVoiceKind::Loaded),
+            (NationId::De, CrewVoiceKind::TireBlown),
+        ] {
+            let rel = crew_voice_clip_path(nat, kind, 0);
+            assert!(root.join(&rel).is_file(), "missing crew clip {rel}");
+        }
+
+        let mut enc_state = sector0_radio::adpcm::ImaAdpcmState::default();
+        let src = [1200i16; sector0_radio::AUDIO_FRAME_SAMPLES];
+        let (adpcm, pred, step) = sector0_radio::adpcm::encode_frame_640(&src, &mut enc_state);
+        let pkt = sector0_radio::udp_wire::UdpAudioPacket {
+            packet_kind: UdpPacketKind::ServerRadioRx,
+            session_token: 42,
+            stream_id: 1,
+            seq: 7,
+            freq_khz: 88_000,
+            signal_q_u8: 230,
+            detune_u8: 0,
+            jammer_u8: 0,
+            source_flags: 0,
+            receiver_kind: sector0_radio::ReceiverKind::OwnHandheld,
+            adpcm_step_index: step,
+            adpcm_predictor: pred,
+            receiver_id: 0,
+            adpcm_payload: Some(adpcm),
+        };
+        let wire = sector0_radio::udp_wire::encode_udp(&pkt).expect("encode_udp");
+        let (pcm, gain) = decode_udp_radio_rx_frame(&wire).expect("decode rx");
+        assert_eq!(pcm.len(), sector0_radio::AUDIO_FRAME_SAMPLES);
+        assert!(gain > 0.8);
     }
 
     #[test]

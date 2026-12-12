@@ -13,6 +13,7 @@ use mcrs_minecraft_client_world::joined_game::JoinedGame;
 use mcrs_minecraft_client_world::local_motion::{self, LocalMotion};
 use mcrs_minecraft_client_world::player::Player;
 use mcrs_minecraft_client_world::screen::Screen;
+use mcrs_minecraft_engine_item::Selected;
 use mcrs_minecraft_engine_world::entity::physics::{Rotation, Transform as PhysicsTransform};
 use mcrs_minecraft_entity_visual::CameraMode;
 use mcrs_minecraft_gui_screen::ScreenStack;
@@ -21,7 +22,9 @@ use mcrs_minecraft_render::CameraOrigin;
 use mcrs_minecraft_volume::BlockVolume;
 use mcrs_voxel::BlockPos;
 use sector0_protocol::messages::{
-    LifeStateKind, PlayerMovementEventMsg, PlayerStanceRequestMsg, WeaponActionRequestMsg,
+    BodyZone, GEAR_ACTION_TOGGLE_NVG, GearActionRequestMsg, LifeStateKind, MedicalActionCommitMsg,
+    MedicalInspectQueryMsg, MedicalSessionRequestMsg, PlayerMovementEventMsg,
+    PlayerStanceRequestMsg, ProvisionConsumeActionMsg, ThrowGrenadeMsg, WeaponActionRequestMsg,
     WeaponFireRequestMsg, WeaponObstructionSyncMsg, WeaponStateSyncMsg,
 };
 use sector0_protocol::{ClientMessage, ServerMessage};
@@ -48,12 +51,23 @@ use crate::tactical::TacticalInputGuard;
 use crate::vehicle::camera::mc_orientation;
 use crate::vehicle::control::{VehicleControlState, mc_look_dir, raycast_solid_voxels};
 
+pub const MED_TREATMENT_ITEMS: [&str; 7] = [
+    "aseptic_bandage",
+    "tourniquet_cat",
+    "ifak_medkit",
+    "alu_splint",
+    "cms_kit",
+    "analgin_blister",
+    "morphine_syringe",
+];
+
 #[derive(SystemParam)]
 pub struct InfantryWorldParams<'w, 's> {
     columns: Option<Res<'w, ColumnStore>>,
     blocks: Option<Res<'w, Blocks>>,
     player_q:
         Query<'w, 's, (&'static PhysicsTransform, Option<&'static LocalMotion>), With<Player>>,
+    selected_q: Query<'w, 's, &'static Selected, With<Player>>,
     connections: Query<'w, 's, &'static mut ClientConnection>,
     joined: Query<'w, 's, &'static JoinedGame>,
 }
@@ -68,6 +82,19 @@ pub fn active_weapon_state<'a>(
         .weapon_override
         .as_ref()
         .or(world_state.local_weapon.as_ref())
+}
+
+fn body_zone_by_index(idx: usize) -> BodyZone {
+    const ZONES: [BodyZone; 7] = [
+        BodyZone::Head,
+        BodyZone::Thorax,
+        BodyZone::Stomach,
+        BodyZone::LeftArm,
+        BodyZone::RightArm,
+        BodyZone::LeftLeg,
+        BodyZone::RightLeg,
+    ];
+    ZONES[idx.min(6)]
 }
 
 fn is_solid_voxel(columns: &ColumnStore, blocks: &Blocks, x: i32, y: i32, z: i32) -> bool {
@@ -224,6 +251,62 @@ pub fn poll_infantry_controls(
         inf.tactical_optimistic_s = (inf.tactical_optimistic_s - dt).max(0.0);
     }
     let active_ws = active_weapon_state(&world_state, &inf).cloned();
+    // Weapon draw & reload foley audio on authoritative weapon/reload transitions.
+    if let Some(ref ws) = active_ws {
+        if ws.weapon_id != inf.last_weapon_id {
+            inf.last_weapon_id = ws.weapon_id.clone();
+            let draw_sfx = if ws.weapon_id.starts_with("ak") {
+                "weapon/tarkov_ak_draw.ogg"
+            } else if ws.weapon_id.starts_with("m4") || ws.weapon_id.starts_with("mk18") {
+                "weapon/tarkov_m4_draw.ogg"
+            } else if ws.weapon_id.contains("awm") {
+                "weapon/awm_draw.ogg"
+            } else if ws.weapon_id.contains("svd") {
+                "weapon/svds_draw.ogg"
+            } else if ws.weapon_id.contains("deagle") {
+                "weapon/deagle_draw.ogg"
+            } else if catalog.is_pistol(&ws.weapon_id) {
+                "weapon/glock17_draw.ogg"
+            } else {
+                "weapon/tarkov_ak_draw.ogg"
+            };
+            sound_requests.write(PlaySoundRequest {
+                relative_path: draw_sfx.to_owned(),
+            });
+        }
+        if ws.reload_state != inf.last_reload_state {
+            let pistol = catalog.is_pistol(&ws.weapon_id);
+            // Server `RELOAD_STATE`: 0=IDLE, 1=TACTICAL, 2=DRY.
+            let sfx = match (inf.last_reload_state, ws.reload_state) {
+                (0, 1 | 2) => Some(if pistol {
+                    "weapon/pistol_mag_out.ogg"
+                } else {
+                    "weapon/mag_out.ogg"
+                }),
+                (1, 0) => Some(if pistol {
+                    "weapon/pistol_mag_in.ogg"
+                } else {
+                    "weapon/mag_in.ogg"
+                }),
+                (2, 0) => Some(if pistol {
+                    "weapon/pistol_slide_release.ogg"
+                } else {
+                    "weapon/ak_bolt_rack.ogg"
+                }),
+                _ => None,
+            };
+            if let Some(path) = sfx {
+                sound_requests.write(PlaySoundRequest {
+                    relative_path: path.to_owned(),
+                });
+            }
+            inf.last_reload_state = ws.reload_state;
+        }
+    } else {
+        inf.last_weapon_id.clear();
+        inf.last_reload_state = 0;
+    }
+
     if let Some(q_tac) = inf.qa.force_tactical_mode {
         inf.tactical_mode = tactical_mode_from_u8(q_tac);
     } else if inf.tactical_optimistic_s <= 0.0
@@ -232,13 +315,187 @@ pub fn poll_infantry_controls(
         inf.tactical_mode = tactical_mode_from_u8(ws.tactical_mode);
     }
 
+    // KIA respawn (`Enter` / `Space` when dead) — never soft-lock!
+    let local_dead = local_id
+        .and_then(|pid| world_state.player_medical.get(&pid))
+        .is_some_and(|m| m.life_state == LifeStateKind::Dead);
+    if local_dead
+        && (keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::Space))
+        && let Some(mut conn) = world.connections.iter_mut().next()
+    {
+        let _ = send_sector0_client_message(&mut conn, &ClientMessage::MedicalRespawnRequest);
+        inf.med_inspect_open = false;
+        inf.show_toast("RESPAWNING...", [0.45, 0.92, 1.0, 1.0]);
+    }
+
+    // Medical Inspection & Treatment overlay (`Backquote` / `` ` ``).
     let screen_open = screens.as_ref().is_some_and(|s| !s.is_empty())
         || screen_state.as_deref().is_some_and(|s| *s != Screen::None);
+    if !screen_open
+        && !tactical.captures_input()
+        && keys.just_pressed(KeyCode::Backquote)
+        && let Some(mut conn) = world.connections.iter_mut().next()
+    {
+        inf.med_inspect_open = !inf.med_inspect_open;
+        let zone = body_zone_by_index(inf.med_selected_zone);
+        if inf.med_inspect_open {
+            let _ = send_sector0_client_message(
+                &mut conn,
+                &ClientMessage::MedicalSessionRequest(MedicalSessionRequestMsg {
+                    action: 0, // OpenInspect
+                    target_kind: 0,
+                    target_id: local_id.unwrap_or(0),
+                    zone,
+                    wound_id: 0,
+                    item_slot: 0,
+                    item_id: String::new(),
+                }),
+            );
+            if let Some(pid) = local_id {
+                let _ = send_sector0_client_message(
+                    &mut conn,
+                    &ClientMessage::MedicalInspectQuery(MedicalInspectQueryMsg {
+                        target_kind: 1,
+                        target_id: pid,
+                    }),
+                );
+            }
+        } else {
+            let _ = send_sector0_client_message(
+                &mut conn,
+                &ClientMessage::MedicalSessionRequest(MedicalSessionRequestMsg {
+                    action: 1, // Close
+                    target_kind: 0,
+                    target_id: local_id.unwrap_or(0),
+                    zone,
+                    wound_id: 0,
+                    item_slot: 0,
+                    item_id: String::new(),
+                }),
+            );
+        }
+    }
+    if inf.med_inspect_open && !screen_open {
+        if keys.just_pressed(KeyCode::Escape) {
+            inf.med_inspect_open = false;
+            if let Some(mut conn) = world.connections.iter_mut().next() {
+                let _ = send_sector0_client_message(
+                    &mut conn,
+                    &ClientMessage::MedicalSessionRequest(MedicalSessionRequestMsg {
+                        action: 1,
+                        target_kind: 0,
+                        target_id: local_id.unwrap_or(0),
+                        zone: body_zone_by_index(inf.med_selected_zone),
+                        wound_id: 0,
+                        item_slot: 0,
+                        item_id: String::new(),
+                    }),
+                );
+            }
+        } else if let Some(mut conn) = world.connections.iter_mut().next() {
+            for (idx, k) in [
+                KeyCode::Digit1,
+                KeyCode::Digit2,
+                KeyCode::Digit3,
+                KeyCode::Digit4,
+                KeyCode::Digit5,
+                KeyCode::Digit6,
+                KeyCode::Digit7,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if keys.just_pressed(k) {
+                    inf.med_selected_zone = idx;
+                }
+            }
+            let zone = body_zone_by_index(inf.med_selected_zone);
+            let held_slot = world
+                .selected_q
+                .iter()
+                .next()
+                .map(|s| s.0.min(8))
+                .unwrap_or(0);
+            if keys.just_pressed(KeyCode::ArrowRight) {
+                inf.med_selected_item_idx =
+                    (inf.med_selected_item_idx + 1) % MED_TREATMENT_ITEMS.len();
+            } else if keys.just_pressed(KeyCode::ArrowLeft) {
+                inf.med_selected_item_idx = (inf.med_selected_item_idx + MED_TREATMENT_ITEMS.len()
+                    - 1)
+                    % MED_TREATMENT_ITEMS.len();
+            }
+            let item_id =
+                MED_TREATMENT_ITEMS[inf.med_selected_item_idx % MED_TREATMENT_ITEMS.len()];
+            if keys.just_pressed(KeyCode::Enter) {
+                if let Some(sess) = world_state.active_medical_session {
+                    let _ = send_sector0_client_message(
+                        &mut conn,
+                        &ClientMessage::MedicalActionCommit(MedicalActionCommitMsg {
+                            session_id: sess.session_id,
+                            step_kind: 0,
+                            step_index: sess.completed_steps,
+                            param_u8: 50,
+                            zone,
+                            wound_id: 0,
+                        }),
+                    );
+                    sound_requests.write(PlaySoundRequest {
+                        relative_path: "med/fx/bandage_wrap_step.ogg".to_owned(),
+                    });
+                } else {
+                    let _ = send_sector0_client_message(
+                        &mut conn,
+                        &ClientMessage::MedicalSessionRequest(MedicalSessionRequestMsg {
+                            action: 2, // StartProcedure
+                            target_kind: 0,
+                            target_id: local_id.unwrap_or(0),
+                            zone,
+                            wound_id: 0,
+                            item_slot: held_slot,
+                            item_id: item_id.to_owned(),
+                        }),
+                    );
+                    sound_requests.write(PlaySoundRequest {
+                        relative_path: "med/fx/ifak_zip.ogg".to_owned(),
+                    });
+                }
+            }
+            if keys.just_pressed(KeyCode::KeyF) {
+                let prov_id =
+                    if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
+                        "canteen_water"
+                    } else {
+                        "mre_ration"
+                    };
+                let _ = send_sector0_client_message(
+                    &mut conn,
+                    &ClientMessage::ProvisionConsumeAction(ProvisionConsumeActionMsg {
+                        action: 0, // Start
+                        item_slot: held_slot,
+                        item_id: prov_id.to_owned(),
+                    }),
+                );
+                let _ = send_sector0_client_message(
+                    &mut conn,
+                    &ClientMessage::ProvisionConsumeAction(ProvisionConsumeActionMsg {
+                        action: 1, // CommitPortion
+                        item_slot: held_slot,
+                        item_id: prov_id.to_owned(),
+                    }),
+                );
+                sound_requests.write(PlaySoundRequest {
+                    relative_path: "med/fx/canteen_open.ogg".to_owned(),
+                });
+            }
+        }
+    }
+
     let cursor_grabbed = cursor
         .iter()
         .next()
         .is_some_and(|c| c.grab_mode != CursorGrabMode::None);
-    let interactive = !screen_open && cursor_grabbed && !tactical.captures_input();
+    let interactive =
+        !screen_open && cursor_grabbed && !tactical.captures_input() && !inf.med_inspect_open;
 
     // Mouse look sway lag.
     if interactive && mouse_motion.delta.is_finite() {
@@ -256,19 +513,30 @@ pub fn poll_infantry_controls(
         (*ptf, on_ground)
     });
 
-    // Walk bob phase from WASD movement.
-    if interactive
+    // Walk bob phase & prone crawl foley from WASD movement.
+    let moving_wasd = interactive
         && (keys.pressed(KeyCode::KeyW)
             || keys.pressed(KeyCode::KeyS)
             || keys.pressed(KeyCode::KeyA)
-            || keys.pressed(KeyCode::KeyD))
-    {
+            || keys.pressed(KeyCode::KeyD));
+    if moving_wasd {
         let speed_mul = if keys.pressed(KeyCode::ControlLeft) {
             11.0
         } else {
             7.5
         };
         inf.walk_bob_phase = (inf.walk_bob_phase + dt * speed_mul) % std::f32::consts::TAU;
+        if inf.stance == PlayerStance::Prone {
+            inf.crawl_sfx_timer_s -= dt;
+            if inf.crawl_sfx_timer_s <= 0.0 {
+                inf.crawl_sfx_timer_s = 0.55;
+                sound_requests.write(PlaySoundRequest {
+                    relative_path: "player/crawl_dirt_1.ogg".to_owned(),
+                });
+            }
+        }
+    } else {
+        inf.crawl_sfx_timer_s = inf.crawl_sfx_timer_s.min(0.15);
     }
 
     // Wall obstruction raycast from eye along look direction.
@@ -469,9 +737,18 @@ pub fn poll_infantry_controls(
             });
         }
 
-        // Infantry NVG (`K`).
+        // Infantry NVG (`K`) — syncs local optics + authoritative server helmet NVG flip state.
         if keys.just_pressed(KeyCode::KeyK) {
             inf.infantry_nvg_active = !inf.infantry_nvg_active;
+            let _ = send_sector0_client_message(
+                &mut conn,
+                &ClientMessage::GearActionRequest(GearActionRequestMsg {
+                    action_kind: GEAR_ACTION_TOGGLE_NVG,
+                    param_a: 0,
+                    param_b: 0,
+                    flags: 0,
+                }),
+            );
             let nvg_lbl = if inf.infantry_nvg_active {
                 "NVG: ON"
             } else {
@@ -487,10 +764,58 @@ pub fn poll_infantry_controls(
             });
         }
 
+        // Frag grenade pin-pull (`N` press -> action 0) and high throw (`N` release -> action 2).
+        // Avoids `KeyT` (mcrs Chat) and satisfies server `HandGrenadePhase::PinPulled` state machine.
+        if keys.just_pressed(KeyCode::KeyN)
+            && !inf.grenade_pin_pulled
+            && let Some((ptf, _)) = player_info
+        {
+            let dir = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch()).normalize_or_zero();
+            let eye = DVec3::new(
+                ptf.translation.x,
+                ptf.translation.y + 1.62 + f64::from(inf.smooth_eye_offset_m),
+                ptf.translation.z,
+            );
+            let _ = send_sector0_client_message(
+                &mut conn,
+                &ClientMessage::ThrowGrenade(ThrowGrenadeMsg {
+                    grenade_id: "m67_frag_grenade".to_owned(),
+                    action: 0, // StartPinPull
+                    eye_pos: [eye.x, eye.y, eye.z],
+                    throw_dir: [dir.x, dir.y, dir.z],
+                }),
+            );
+            inf.grenade_pin_pulled = true;
+            sound_requests.write(PlaySoundRequest {
+                relative_path: "grenade/pin_pull.ogg".to_owned(),
+            });
+        } else if keys.just_released(KeyCode::KeyN)
+            && inf.grenade_pin_pulled
+            && let Some((ptf, _)) = player_info
+        {
+            let dir = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch()).normalize_or_zero();
+            let eye = DVec3::new(
+                ptf.translation.x,
+                ptf.translation.y + 1.62 + f64::from(inf.smooth_eye_offset_m),
+                ptf.translation.z,
+            );
+            let _ = send_sector0_client_message(
+                &mut conn,
+                &ClientMessage::ThrowGrenade(ThrowGrenadeMsg {
+                    grenade_id: "m67_frag_grenade".to_owned(),
+                    action: 2, // ThrowHigh
+                    eye_pos: [eye.x, eye.y, eye.z],
+                    throw_dir: [dir.x, dir.y, dir.z],
+                }),
+            );
+            inf.grenade_pin_pulled = false;
+        }
+
         // Weapon actions when holding a firearm.
+        let shift_held = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
         if let Some(ref ws) = active_ws {
-            // Reload (`R`).
-            if keys.just_pressed(KeyCode::KeyR) {
+            // Reload (`R` without Shift — `Shift+R` opens Magazine Packing).
+            if keys.just_pressed(KeyCode::KeyR) && !shift_held {
                 let _ = send_sector0_client_message(
                     &mut conn,
                     &ClientMessage::WeaponActionRequest(WeaponActionRequestMsg {
@@ -661,16 +986,19 @@ pub fn poll_infantry_controls(
     }
 }
 
-/// Syncs infantry tactical flashlight into `Sector0DynamicLights` and medical/optics/DoF into `Sector0RenderConfig`.
+/// Syncs infantry tactical flashlight/laser into `Sector0DynamicLights`/`Sector0VfxPool` and medical/optics/DoF into `Sector0RenderConfig`.
 #[allow(clippy::too_many_arguments)]
 pub fn sync_infantry_visuals_and_fx(
     vehicle_ctrl: Res<VehicleControlState>,
     world_state: Res<Sector0ClientWorldState>,
     catalog: Res<ClientWeaponCatalog>,
     inf: Res<InfantryControlState>,
+    columns: Option<Res<ColumnStore>>,
+    blocks: Option<Res<Blocks>>,
     joined: Query<&JoinedGame>,
     player_q: Query<&PhysicsTransform, With<Player>>,
     mut lights: ResMut<Sector0DynamicLights>,
+    mut vfx: ResMut<Sector0VfxPool>,
     mut render_cfg: ResMut<Sector0RenderConfig>,
     mut hud_vis: Option<ResMut<HudVisibility>>,
     mut hid_crosshair: Local<bool>,
@@ -739,6 +1067,78 @@ pub fn sync_infantry_visuals_and_fx(
         lights.infantry_flashlight = None;
     }
 
+    // 1b. Tactical Laser beam & impact dot (visible green/red or NVG-only IR laser).
+    let has_vis_laser = matches!(
+        inf.tactical_mode,
+        TacticalMode::LaserVis | TacticalMode::FlashlightLaser
+    );
+    let has_ir_laser =
+        matches!(inf.tactical_mode, TacticalMode::LaserIr) && inf.infantry_nvg_active;
+    if active_ws.is_some()
+        && (has_vis_laser || has_ir_laser)
+        && let Some(ptf) = player_q.iter().next()
+    {
+        let dir = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch()).normalize_or_zero();
+        let eye = DVec3::new(
+            ptf.translation.x,
+            ptf.translation.y + 1.62 + f64::from(inf.smooth_eye_offset_m),
+            ptf.translation.z,
+        );
+        let max_len = 120.0_f32;
+        let hit_pos = if let (Some(cols), Some(blks)) = (columns.as_deref(), blocks.as_deref()) {
+            raycast_solid_voxels(eye + (dir * 0.4).as_dvec3(), dir, max_len, cols, blks)
+        } else {
+            None
+        };
+        let end = hit_pos.unwrap_or(eye + (dir * max_len).as_dvec3());
+        let laser_col = if has_ir_laser {
+            [1.6, 5.2, 2.0]
+        } else {
+            [0.6, 5.5, 0.9]
+        };
+        // Crisp emissive target dot + 3 near-muzzle beam glints (1-frame lifetime).
+        let dot_pos = end - (dir * 0.06).as_dvec3();
+        vfx.push(Particle {
+            pos_world: [dot_pos.x, dot_pos.y, dot_pos.z],
+            vel: [0.0; 3],
+            size: 0.09,
+            grow_rate: 0.0,
+            color_hdr: laser_col,
+            alpha: 0.95,
+            kind: ParticleKind::Spark,
+            rot_rad: 0.0,
+            gravity: 0.0,
+            drag: 0.0,
+            age: 0.0,
+            lifetime: 0.04,
+            soft_fade: 0.1,
+        });
+        for step_m in [2.5_f32, 6.0, 12.0] {
+            let p = eye + (dir * step_m).as_dvec3();
+            if p.distance_squared(eye) < end.distance_squared(eye) {
+                vfx.push(Particle {
+                    pos_world: [p.x, p.y, p.z],
+                    vel: [0.0; 3],
+                    size: 0.03,
+                    grow_rate: 0.0,
+                    color_hdr: [
+                        laser_col[0] * 0.45,
+                        laser_col[1] * 0.45,
+                        laser_col[2] * 0.45,
+                    ],
+                    alpha: 0.45,
+                    kind: ParticleKind::Spark,
+                    rot_rad: 0.0,
+                    gravity: 0.0,
+                    drag: 0.0,
+                    age: 0.0,
+                    lifetime: 0.035,
+                    soft_fade: 0.2,
+                });
+            }
+        }
+    }
+
     // 2. Infantry NVG & magnified scope peripheral DoF into Slice 1 post_chain.
     if inf.infantry_nvg_active {
         render_cfg.optics = OpticsMode::Nvg;
@@ -793,6 +1193,40 @@ pub fn handle_infantry_server_events(
 ) {
     for ev in events.read() {
         match &ev.message {
+            ServerMessage::WeaponStateSync(ws) if ws.reject_reason != 0 => {
+                // Exact server `weapon_plugin.rs` `REJECT_*` constants.
+                let msg = match ws.reject_reason {
+                    1 => "CANNOT FIRE",
+                    2 => "CHAMBER EMPTY",
+                    3 => "WALL OBSTRUCTED",
+                    4 => "STANCE LOCKOUT",
+                    5 => "RELOADING",
+                    6 => "INVALID WEAPON",
+                    7 => "INCOMPATIBLE ATTACH",
+                    8 => "INVENTORY FULL",
+                    9 => "INVALID SLOT",
+                    10 => "NO SPARE MAG",
+                    _ => "ACTION REJECTED",
+                };
+                inf.show_toast(msg, [1.0, 0.42, 0.26, 1.0]);
+            }
+            ServerMessage::MagPackSessionSync(mp) if mp.reject_reason != 0 => {
+                // Exact server `weapon_plugin.rs` `PACK_REJECT_*` constants.
+                let msg = match mp.reject_reason {
+                    1 => "SESSION CLOSED",
+                    2 => "TOO FAST",
+                    3 => "SLOT CHANGED",
+                    4 => "WRONG CALIBER",
+                    5 => "MAG FULL",
+                    6 => "AMMO BOX EMPTY",
+                    7 => "MAG EMPTY",
+                    8 => "AMMO BOX FULL",
+                    9 => "AMMO MISMATCH",
+                    10 => "INVALID SLOT",
+                    _ => "PACK REJECTED",
+                };
+                inf.show_toast(msg, [1.0, 0.42, 0.26, 1.0]);
+            }
             ServerMessage::WeaponShotBroadcast(shot) => {
                 if !shot.suppressed && shot.muzzle_world.iter().all(|v| v.is_finite()) {
                     lights.push_transient(
@@ -806,6 +1240,7 @@ pub fn handle_infantry_server_events(
                     decals.push(DecalEntry {
                         pos_world: imp.pos,
                         yaw_rad: (imp.pos[0] * 2.3 + imp.pos[2] * 3.7) as f32,
+                        normal: imp.normal,
                         half_extents: [0.10, 0.10, 0.10],
                         kind: DecalKind::BulletHole,
                         color: [0.04, 0.04, 0.045],

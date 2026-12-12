@@ -17,22 +17,24 @@ use mcrs_minecraft_render::CameraOrigin;
 use sector0_protocol::messages::{
     FPV_INPUT_FLAG_DETONATE_MANUAL, FPV_INPUT_FLAG_MOTORS_ARMED, FPV_INPUT_FLAG_RTH_REQUEST,
     FpvControlInputMsg, FpvLinkTelemetryMsg, SpotTargetRequestMsg, UAV_FLAG_FLIR_FEED,
-    UavCameraSwitchMsg, UavCommandMsg, UavFlightPhase, UavGimbalControlMsg, UavLaunchOrderMsg,
-    UavPayloadDropMsg, UavWaypointEntry,
+    UavCameraSwitchMsg, UavCommandMsg, UavEquipmentActionMsg, UavFlightPhase, UavGimbalControlMsg,
+    UavLaunchOrderMsg, UavLauncherInteractMsg, UavPayloadDropMsg, UavWaypointEntry,
 };
 use sector0_protocol::{ClientMessage, ServerMessage};
 
 use crate::audio::PlaySoundRequest;
 use crate::infantry::control::apply_infantry_camera_effects;
+use crate::infantry::state::InfantryControlState;
 use crate::protocol_bridge::{
     ClientUavRecord, Sector0ClientWorldState, Sector0ServerEvent, send_sector0_client_message,
 };
 use crate::render::config::{OpticsMode, Sector0RenderConfig};
 use crate::tactical::artillery::ArtilleryMapState;
+use crate::tactical::cursor_to_ground_plane;
 use crate::tactical::gear_ui::GearUiState;
 use crate::tactical::radio_ew::RadioEwState;
 use crate::vehicle::camera::{dir_to_mc_yaw_pitch, mc_orientation, override_vehicle_camera};
-use crate::vehicle::control::VehicleControlState;
+use crate::vehicle::control::{VehicleControlState, mc_look_dir};
 
 /// Server UAV / gimbal forward direction (`uav_plugin.rs`: yaw=0 -> -Z, +yaw -> CCW/left).
 #[must_use]
@@ -131,7 +133,14 @@ pub struct UavControlState {
     pub tablet_spec_idx: usize,
     pub tablet_terminal_mode: u8,
     pub tablet_cruise_alt_m: f32,
+    pub tablet_center_x: f64,
+    pub tablet_center_z: f64,
+    pub tablet_ground_y: f64,
+    pub tablet_target_pos: Option<[f64; 3]>,
     pub tablet_waypoints: Vec<UavWaypointEntry>,
+    /// Ground Launcher Control Deck (`E` when aiming at a deployed launcher).
+    pub launcher_panel_open: bool,
+    pub active_launcher_id: Option<u32>,
     pub qa: QaUavPreview,
 }
 
@@ -159,7 +168,13 @@ impl Default for UavControlState {
             tablet_spec_idx: 0,
             tablet_terminal_mode: 1,
             tablet_cruise_alt_m: 100.0,
+            tablet_center_x: 0.0,
+            tablet_center_z: 0.0,
+            tablet_ground_y: -60.0,
+            tablet_target_pos: None,
             tablet_waypoints: Vec::new(),
+            launcher_panel_open: false,
+            active_launcher_id: None,
             qa: QaUavPreview::default(),
         }
     }
@@ -326,6 +341,7 @@ pub struct UavOtherUiGuard<'w> {
     arty: Res<'w, ArtilleryMapState>,
     radio: Res<'w, RadioEwState>,
     gear_ui: Res<'w, GearUiState>,
+    inf: Res<'w, InfantryControlState>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -337,7 +353,7 @@ pub fn poll_uav_controls(
     mut wheel: MessageReader<MouseWheel>,
     screens: Option<Res<ScreenStack>>,
     screen_state: Option<Res<Screen>>,
-    cursor: Query<&CursorOptions, With<PrimaryWindow>>,
+    window_q: Query<(&Window, &CursorOptions), With<PrimaryWindow>>,
     world_state: Res<Sector0ClientWorldState>,
     other_ui: UavOtherUiGuard,
     player_q: Query<&PhysicsTransform, With<Player>>,
@@ -359,29 +375,196 @@ pub fn poll_uav_controls(
         || other_ui.radio.radio_panel_open
         || other_ui.radio.ew_panel_open
         || other_ui.gear_ui.is_open()
+        || other_ui.inf.med_inspect_open
     {
         return;
     }
 
-    let cursor_grabbed = cursor
+    let (cursor_grabbed, cursor_pos, viewport_px) = window_q
         .iter()
         .next()
-        .is_some_and(|c| c.grab_mode != CursorGrabMode::None);
+        .map(|(w, c)| {
+            (
+                c.grab_mode != CursorGrabMode::None,
+                w.cursor_position(),
+                Vec2::new(w.width(), w.height()),
+            )
+        })
+        .unwrap_or((false, None, Vec2::new(1280.0, 720.0)));
+
+    // On-foot interaction (`E`) with nearby UAV Launchers or grounded recoverable UAVs.
+    if !uav.is_live_feed()
+        && !uav.tablet_open
+        && !uav.launcher_panel_open
+        && cursor_grabbed
+        && keys.just_pressed(KeyCode::KeyE)
+        && let Some(ptf) = player_q.iter().next()
+        && let Some(mut conn) = connections.iter_mut().next()
+    {
+        let eye = DVec3::new(
+            ptf.translation.x,
+            ptf.translation.y + 1.62,
+            ptf.translation.z,
+        );
+        let look = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch()).normalize_or_zero();
+        let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+
+        // Check nearby launcher within 5.5 m & look cone.
+        let aimed_launcher = world_state
+            .uav_launchers
+            .values()
+            .filter_map(|l| {
+                let lp = DVec3::from_array(l.pos) + DVec3::Y * 0.6;
+                let d = eye.distance(lp);
+                let dot = look.dot((lp - eye).as_vec3().normalize_or_zero());
+                (d <= 5.5 && dot > 0.72).then_some((l.launcher_id, l.yaw_rad, d))
+            })
+            .min_by(|a, b| a.2.total_cmp(&b.2));
+
+        if let Some((lid, lyaw, _)) = aimed_launcher {
+            if shift {
+                let _ = send_sector0_client_message(
+                    &mut conn,
+                    &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+                        launcher_id: lid,
+                        action: 3, // PackUp
+                        target_yaw_rad: lyaw,
+                    }),
+                );
+            } else {
+                let _ = send_sector0_client_message(
+                    &mut conn,
+                    &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+                        launcher_id: lid,
+                        action: 0, // OpenTablet / Inspect Deck
+                        target_yaw_rad: lyaw,
+                    }),
+                );
+                uav.launcher_panel_open = true;
+                uav.active_launcher_id = Some(lid);
+            }
+            sound_requests.write(PlaySoundRequest {
+                relative_path: "ui/uav_launch_beep.ogg".to_owned(),
+            });
+            return;
+        }
+
+        // Check nearby grounded UAV within 5.5 m for field recovery (`RecoverUav = 4`).
+        let aimed_grounded = world_state
+            .uavs
+            .values()
+            .filter(|r| r.flight_phase == UavFlightPhase::GroundedIdle)
+            .filter_map(|r| {
+                let up = DVec3::from_array(r.pos);
+                let d = eye.distance(up);
+                let dot = look.dot((up - eye).as_vec3().normalize_or_zero());
+                (d <= 5.5 && dot > 0.72).then_some((r.uav_id, r.spec_id.clone(), d))
+            })
+            .min_by(|a, b| a.2.total_cmp(&b.2));
+
+        if let Some((uid, spec_id, _)) = aimed_grounded {
+            let _ = send_sector0_client_message(
+                &mut conn,
+                &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+                    action: 4, // RecoverUav
+                    target_uav_id: uid,
+                    eye_pos: [eye.x, eye.y, eye.z],
+                    look_dir: [look.x, look.y, look.z],
+                    drone_id: spec_id,
+                    battery_installed: false,
+                    payload_id: String::new(),
+                    fiber_spool: false,
+                }),
+            );
+            sound_requests.write(PlaySoundRequest {
+                relative_path: "ui/uav_launch_beep.ogg".to_owned(),
+            });
+            return;
+        }
+    }
+
+    // Ground Launcher Control Deck interactions.
+    if uav.launcher_panel_open {
+        if keys.just_pressed(KeyCode::Escape) {
+            uav.launcher_panel_open = false;
+            return;
+        }
+        if let Some(lid) = uav.active_launcher_id
+            && let Some(launcher) = world_state.uav_launchers.get(&lid)
+            && let Some(mut conn) = connections.iter_mut().next()
+        {
+            let step = 15.0_f32.to_radians();
+            if keys.just_pressed(KeyCode::ArrowLeft) {
+                let _ = send_sector0_client_message(
+                    &mut conn,
+                    &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+                        launcher_id: lid,
+                        action: 1, // RotateYaw
+                        target_yaw_rad: launcher.yaw_rad - step,
+                    }),
+                );
+            } else if keys.just_pressed(KeyCode::ArrowRight) {
+                let _ = send_sector0_client_message(
+                    &mut conn,
+                    &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+                        launcher_id: lid,
+                        action: 1, // RotateYaw
+                        target_yaw_rad: launcher.yaw_rad + step,
+                    }),
+                );
+            } else if keys.just_pressed(KeyCode::KeyR) {
+                let _ = send_sector0_client_message(
+                    &mut conn,
+                    &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+                        launcher_id: lid,
+                        action: 2, // ReloadDrone
+                        target_yaw_rad: launcher.yaw_rad,
+                    }),
+                );
+            } else if keys.just_pressed(KeyCode::KeyP) {
+                let _ = send_sector0_client_message(
+                    &mut conn,
+                    &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+                        launcher_id: lid,
+                        action: 3, // PackUp
+                        target_yaw_rad: launcher.yaw_rad,
+                    }),
+                );
+                uav.launcher_panel_open = false;
+                uav.active_launcher_id = None;
+            } else if keys.just_pressed(KeyCode::Enter) {
+                uav.launcher_panel_open = false;
+                uav.tablet_open = true;
+                uav.tablet_center_x = launcher.pos[0];
+                uav.tablet_center_z = launcher.pos[2] - 80.0;
+                uav.tablet_ground_y = launcher.pos[1];
+            }
+        } else {
+            uav.launcher_panel_open = false;
+        }
+        return;
+    }
 
     // Toggle UAV Mission Tablet (`P`).
     if keys.just_pressed(KeyCode::KeyP) {
         uav.tablet_open = !uav.tablet_open;
-        if uav.tablet_open
-            && let Some(uid) = uav.live_feed_uav_id.take()
-            && let Some(mut conn) = connections.iter_mut().next()
-        {
-            let _ = send_sector0_client_message(
-                &mut conn,
-                &ClientMessage::UavCameraSwitch(UavCameraSwitchMsg {
-                    action: 1,
-                    uav_id: uid,
-                }),
-            );
+        if uav.tablet_open {
+            if let Some(ptf) = player_q.iter().next() {
+                uav.tablet_center_x = ptf.translation.x;
+                uav.tablet_center_z = ptf.translation.z - 80.0;
+                uav.tablet_ground_y = ptf.translation.y;
+            }
+            if let Some(uid) = uav.live_feed_uav_id.take()
+                && let Some(mut conn) = connections.iter_mut().next()
+            {
+                let _ = send_sector0_client_message(
+                    &mut conn,
+                    &ClientMessage::UavCameraSwitch(UavCameraSwitchMsg {
+                        action: 1,
+                        uav_id: uid,
+                    }),
+                );
+            }
         }
         sound_requests.write(PlaySoundRequest {
             relative_path: "ui/uav_launch_beep.ogg".to_owned(),
@@ -389,11 +572,57 @@ pub fn poll_uav_controls(
         return;
     }
 
-    // Mission Tablet interactions (`P` overlay).
+    // Mission Tablet interactions (`P` overlay with live overhead camera + mouse waypoint clicks).
     if uav.tablet_open {
         if keys.just_pressed(KeyCode::Escape) {
             uav.tablet_open = false;
             return;
+        }
+        let pan = 110.0 * f64::from(dt);
+        if keys.pressed(KeyCode::KeyW) {
+            uav.tablet_center_z -= pan;
+        }
+        if keys.pressed(KeyCode::KeyS) {
+            uav.tablet_center_z += pan;
+        }
+        if keys.pressed(KeyCode::KeyA) {
+            uav.tablet_center_x -= pan;
+        }
+        if keys.pressed(KeyCode::KeyD) {
+            uav.tablet_center_x += pan;
+        }
+        if let Some(cpos) = cursor_pos {
+            let cam_pos = DVec3::new(
+                uav.tablet_center_x,
+                uav.tablet_ground_y + 160.0,
+                uav.tablet_center_z + 16.0,
+            );
+            let cam_rot = mc_orientation(180.0, 84.0, 0.0);
+            if let Some(world_pt) = cursor_to_ground_plane(
+                cpos,
+                viewport_px,
+                cam_pos,
+                cam_rot,
+                52.0_f32.to_radians(),
+                uav.tablet_ground_y,
+            ) {
+                if buttons.just_pressed(MouseButton::Left) && uav.tablet_waypoints.len() < 8 {
+                    let alt = uav.tablet_cruise_alt_m;
+                    uav.tablet_waypoints.push(UavWaypointEntry {
+                        x: world_pt[0],
+                        z: world_pt[2],
+                        cruise_alt_m: alt,
+                    });
+                    sound_requests.write(PlaySoundRequest {
+                        relative_path: "radio/button_press.ogg".to_owned(),
+                    });
+                } else if buttons.just_pressed(MouseButton::Right) {
+                    uav.tablet_target_pos = Some(world_pt);
+                    sound_requests.write(PlaySoundRequest {
+                        relative_path: "ui/spot_hit.ogg".to_owned(),
+                    });
+                }
+            }
         }
         if keys.just_pressed(KeyCode::Tab) {
             uav.tablet_spec_idx = (uav.tablet_spec_idx + 1) % TABLET_DRONE_SPECS.len();
@@ -419,15 +648,12 @@ pub fn poll_uav_controls(
                 .map(|p| [p.translation.x, p.translation.y, p.translation.z])
                 .unwrap_or([0.0, -60.0, 0.0]);
             let target = uav
-                .tablet_waypoints
-                .last()
-                .map(|w| [w.x, ppos[1], w.z])
-                .unwrap_or([ppos[0], ppos[1], ppos[2] - 120.0]);
-            let launcher_id = world_state
-                .uav_launchers
-                .keys()
-                .next()
-                .copied()
+                .tablet_target_pos
+                .or_else(|| uav.tablet_waypoints.last().map(|w| [w.x, ppos[1], w.z]))
+                .unwrap_or([uav.tablet_center_x, ppos[1], uav.tablet_center_z]);
+            let launcher_id = uav
+                .active_launcher_id
+                .or_else(|| world_state.uav_launchers.keys().next().copied())
                 .unwrap_or(0);
             let _ = send_sector0_client_message(
                 &mut conn,
@@ -834,10 +1060,28 @@ pub fn override_uav_camera(
     mut origin_res: Option<ResMut<CameraOrigin>>,
     mut cam_q: Query<(&mut Transform, &mut GlobalTransform, &mut Projection), With<PlayerCamera>>,
 ) {
-    let Some(rec) = active_uav_record(&world_state, &uav) else {
+    let Some((mut tf, mut gtf, mut proj)) = cam_q.iter_mut().next() else {
         return;
     };
-    let Some((mut tf, mut gtf, mut proj)) = cam_q.iter_mut().next() else {
+    let Some(rec) = active_uav_record(&world_state, &uav) else {
+        if uav.tablet_open {
+            let cam_pos = DVec3::new(
+                uav.tablet_center_x,
+                uav.tablet_ground_y + 160.0,
+                uav.tablet_center_z + 16.0,
+            );
+            let origin = CameraOrigin::of(bevy::math::DVec3::new(cam_pos.x, cam_pos.y, cam_pos.z));
+            if let Some(ref mut o) = origin_res {
+                o.set_if_neq(origin);
+            }
+            tf.translation =
+                bevy::math::Vec3::new(origin.offset.x, origin.offset.y, origin.offset.z);
+            tf.rotation = mc_orientation(180.0, 84.0, 0.0);
+            if let Projection::Perspective(ref mut perspective) = *proj {
+                perspective.fov = 52.0_f32.to_radians();
+            }
+            *gtf = GlobalTransform::from(*tf);
+        }
         return;
     };
     let kind = UavCameraKind::from_spec_id(&rec.spec_id);

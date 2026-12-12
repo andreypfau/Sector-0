@@ -206,6 +206,7 @@ pub fn handle_secondary_physics_events(
                     decals.push(DecalEntry {
                         pos_world: c.pos,
                         yaw_rad: (c.entity_id as f32 * 1.37) % std::f32::consts::TAU,
+                        normal: [0.0, 1.0, 0.0],
                         half_extents: [0.55, 0.15, 0.55],
                         kind: DecalKind::BloodDecal,
                         color: [0.22, 0.02, 0.02],

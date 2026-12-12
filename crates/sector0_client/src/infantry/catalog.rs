@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use bevy::prelude::*;
+use sector0_data::geo::parse_geo_json;
 use sector0_weapons::{AttachmentDef, WeaponCatalog, WeaponClass, WeaponDef};
 use serde::Deserialize;
 
@@ -70,6 +71,8 @@ fn default_relief() -> f32 {
 pub struct ClientWeaponCatalog {
     pub catalog: Option<WeaponCatalog>,
     pub render_specs: HashMap<String, WeaponRenderSpec>,
+    /// Parsed `eye_anchor` bone pivot `[x, y, z]` in model units (32 u = 1 m) per optic attachment.
+    pub optic_eye_anchors: HashMap<String, [f32; 3]>,
 }
 
 impl ClientWeaponCatalog {
@@ -104,14 +107,39 @@ impl ClientWeaponCatalog {
                 }
             }
         }
+        let mut optic_eye_anchors = HashMap::new();
+        let attach_dir = weapons_dir.join("attachments");
+        if let Ok(entries) = std::fs::read_dir(&attach_dir) {
+            for entry in entries.flatten() {
+                let dir = entry.path();
+                if !dir.is_dir() {
+                    continue;
+                }
+                let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let geo_path = dir.join(format!("{name}.geo.json"));
+                if !geo_path.is_file() {
+                    continue;
+                }
+                if let Ok(raw) = std::fs::read_to_string(&geo_path)
+                    && let Ok(model) = parse_geo_json(&raw)
+                    && let Some(eye_bone) = model.bones.iter().find(|b| b.name == "eye_anchor")
+                {
+                    optic_eye_anchors.insert(name.to_owned(), eye_bone.pivot);
+                }
+            }
+        }
         tracing::info!(
             weapons = catalog.as_ref().map(|c| c.weapons.len()).unwrap_or(0),
             render_specs = render_specs.len(),
+            optic_eye_anchors = optic_eye_anchors.len(),
             "loaded ClientWeaponCatalog"
         );
         Self {
             catalog,
             render_specs,
+            optic_eye_anchors,
         }
     }
 
@@ -128,6 +156,10 @@ impl ClientWeaponCatalog {
 
     pub fn render_spec(&self, id: &str) -> Option<&WeaponRenderSpec> {
         self.render_specs.get(id)
+    }
+
+    pub fn optic_eye_anchor(&self, id: &str) -> Option<[f32; 3]> {
+        self.optic_eye_anchors.get(id).copied()
     }
 
     pub fn is_pistol(&self, id: &str) -> bool {
@@ -151,5 +183,16 @@ mod tests {
         assert!(rs.anchors.muzzle_point[2] < -15.0);
         let acog = cat.attachment_def("optic_acog_ta31").expect("acog");
         assert!(acog.magnification >= 3.5);
+        let acog_eye = cat
+            .optic_eye_anchor("optic_acog_ta31")
+            .expect("acog eye_anchor");
+        assert!(acog_eye[1] > 1.0 && acog_eye[2] > 1.0);
+        let pm2_eye = cat
+            .optic_eye_anchor("optic_pm2_8x")
+            .expect("pm2 eye_anchor");
+        assert!(
+            pm2_eye[2] > 3.5,
+            "pm2_8x ocular should sit far rearward: {pm2_eye:?}"
+        );
     }
 }

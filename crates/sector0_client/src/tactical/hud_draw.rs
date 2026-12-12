@@ -1,6 +1,8 @@
+use glam::{Mat4, Vec3};
 use sector0_protocol::messages::{
     BackpackContentsSyncMsg, FpvLinkTelemetryMsg, GEAR_FLAG_NVG_ACTIVE, IndirectSolutionMsg,
     MagPackSessionSyncMsg, PlayerGearSyncMsg, RadioSpectrumSnapshotMsg, TacticalMapSnapshotMsg,
+    UavLauncherStateMsg,
 };
 
 use crate::protocol_bridge::{ClientUavRecord, DecodedSatTile};
@@ -9,6 +11,7 @@ use crate::tactical::artillery::ArtilleryTheme;
 use crate::tactical::gear_ui::GearPanelKind;
 use crate::tactical::radio_ew::ew_mode_label;
 use crate::tactical::uav::UavCameraKind;
+use crate::vehicle::reticle::project_relative_to_screen;
 
 /// Extracted Slice 4 tactical HUD & screen state passed into the single `wgpu` 2D HUD pass.
 #[derive(Clone, Debug, Default)]
@@ -30,11 +33,16 @@ pub struct ExtractedTacticalHud {
     pub uav_tablet_terminal_mode: u8,
     pub uav_tablet_cruise_alt_m: f32,
     pub uav_tablet_wp_count: usize,
+    pub uav_launcher_open: bool,
+    pub uav_launcher: Option<UavLauncherStateMsg>,
+    pub uav_fiber_nodes: Vec<[f32; 3]>,
     // Artillery tactical map.
     pub arty_open: bool,
     pub arty_theme_ru: bool,
+    pub arty_trajectory_view: bool,
     pub arty_center_x: f64,
     pub arty_center_z: f64,
+    pub arty_target_world: [f64; 3],
     pub arty_altitude_m: f32,
     pub arty_charge_index: u8,
     pub arty_arc: u8,
@@ -46,6 +54,7 @@ pub struct ExtractedTacticalHud {
     pub radio_panel_open: bool,
     pub ew_panel_open: bool,
     pub radio_power: bool,
+    pub radio_squelch: bool,
     pub radio_freq_khz: u32,
     pub radio_vol_01: f32,
     pub radio_ptt: bool,
@@ -59,6 +68,7 @@ pub struct ExtractedTacticalHud {
     pub gear_selected_row: usize,
     pub gear_selected_bp_slot: usize,
     pub gear_customize_slot: u8,
+    pub gear_customize_candidate_slot: u8,
     pub gear: Option<PlayerGearSyncMsg>,
     pub backpack: Option<BackpackContentsSyncMsg>,
     pub mag_pack: Option<MagPackSessionSyncMsg>,
@@ -71,6 +81,8 @@ impl ExtractedTacticalHud {
         self.uav_live.is_some()
             || self.uav_impact_static
             || self.uav_tablet_open
+            || self.uav_launcher_open
+            || !self.uav_fiber_nodes.is_empty()
             || self.arty_open
             || self.radio_panel_open
             || self.ew_panel_open
@@ -80,20 +92,49 @@ impl ExtractedTacticalHud {
 }
 
 /// Renders active Slice 4 tactical HUDs and screens into the shared `wgpu` 2D `HudBatch`.
-pub(crate) fn draw_tactical_hud_2d(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h: f32) {
+pub(crate) fn draw_tactical_hud_2d(
+    b: &mut HudBatch,
+    t: &ExtractedTacticalHud,
+    w: f32,
+    h: f32,
+    clip_from_rel: Option<Mat4>,
+    cam_sec: [i32; 3],
+) {
+    // Translucent 3D-projected fiber-optic filament polyline (visible both in-world and in UAV feed).
+    if let Some(m) = clip_from_rel
+        && t.uav_fiber_nodes.len() >= 2
+    {
+        let mut prev: Option<(f32, f32)> = None;
+        for pt in &t.uav_fiber_nodes {
+            let rel = Vec3::new(
+                (f64::from(pt[0]) - f64::from(cam_sec[0]) * 16.0) as f32,
+                (f64::from(pt[1]) - f64::from(cam_sec[1]) * 16.0) as f32,
+                (f64::from(pt[2]) - f64::from(cam_sec[2]) * 16.0) as f32,
+            );
+            let cur = project_relative_to_screen(rel, m, w, h);
+            if let (Some((x0, y0)), Some((x1, y1))) = (prev, cur) {
+                b.line(x0, y0, x1, y1, 1.3, [0.85, 0.96, 1.0, 0.42]);
+            }
+            prev = cur;
+        }
+    }
+
     if t.uav_impact_static {
         draw_uav_signal_lost(b, w, h);
         return;
     }
     if let Some(ref uav) = t.uav_live {
-        draw_uav_live_hud(b, t, uav, w, h);
+        draw_uav_live_hud(b, t, uav, w, h, clip_from_rel, cam_sec);
         return;
+    }
+    if t.uav_launcher_open {
+        draw_uav_launcher_panel(b, t, w, h);
     }
     if t.uav_tablet_open {
         draw_uav_mission_tablet(b, t, w, h);
     }
     if t.arty_open {
-        draw_artillery_tactical_map(b, t, w, h);
+        draw_artillery_tactical_map(b, t, w, h, clip_from_rel, cam_sec);
     }
     if t.radio_panel_open {
         draw_radio_panel(b, t, w, h);
@@ -144,6 +185,8 @@ fn draw_uav_live_hud(
     uav: &ClientUavRecord,
     w: f32,
     h: f32,
+    clip_from_rel: Option<Mat4>,
+    cam_sec: [i32; 3],
 ) {
     let cx = w * 0.5;
     let cy = h * 0.5;
@@ -173,28 +216,79 @@ fn draw_uav_live_hud(
     b.line(cx, cy - 28.0, cx, cy - 8.0, 1.5, col);
     b.line(cx, cy + 8.0, cx, cy + 28.0, 1.5, col);
 
+    // 3D screen-projected recon target boxes for server-authorized spotted ground units (anti-radar safe).
+    if let (Some(m), Some(snap)) = (clip_from_rel, t.arty_snapshot.as_ref()) {
+        let mut drawn = 0usize;
+        for blip in &snap.blips {
+            if blip.unit_kind > 3 || drawn >= 12 {
+                continue;
+            }
+            let rel = Vec3::new(
+                (blip.pos[0] - f64::from(cam_sec[0]) * 16.0) as f32,
+                (blip.pos[1] + 1.4 - f64::from(cam_sec[1]) * 16.0) as f32,
+                (blip.pos[2] - f64::from(cam_sec[2]) * 16.0) as f32,
+            );
+            if let Some((sx, sy)) = project_relative_to_screen(rel, m, w, h)
+                && sx > 36.0
+                && sx < w - 36.0
+                && sy > 36.0
+                && sy < h - 36.0
+            {
+                let dist = ((blip.pos[0] - uav.pos[0]).powi(2)
+                    + (blip.pos[1] - uav.pos[1]).powi(2)
+                    + (blip.pos[2] - uav.pos[2]).powi(2))
+                .sqrt();
+                let bcol = match blip.team {
+                    1 => [0.25, 0.90, 1.0, 0.85],
+                    2 => [1.0, 0.28, 0.20, 0.92],
+                    _ => [0.90, 0.90, 0.75, 0.82],
+                };
+                b.rect_outline(sx - 14.0, sy - 14.0, 28.0, 28.0, 1.4, bcol);
+                let tag = match blip.unit_kind {
+                    0 => "MBT",
+                    1 => "SPG",
+                    2 => "MLRS",
+                    _ => "INF",
+                };
+                b.text(
+                    sx + 16.0,
+                    sy - 12.0,
+                    1.15,
+                    &format!("{tag} {:.0}M", dist),
+                    bcol,
+                );
+                drawn += 1;
+            }
+        }
+    }
+
     if let Some(ref tel) = t.uav_telemetry {
         if kind == UavCameraKind::MavicGimbal && tel.remaining_drops > 0 {
-            // Drift-lead impact ring rotated into UAV heading frame (`lead = vel * tFall * 0.88`).
-            let cyaw = uav.yaw_rad.cos();
-            let syaw = uav.yaw_rad.sin();
-            let local_right = uav.vel[0] * cyaw - uav.vel[2] * syaw;
-            let local_fwd = -uav.vel[0] * syaw - uav.vel[2] * cyaw;
-            let dx = (local_right * tel.drop_fall_time_s * 0.88 * 2.2).clamp(-140.0, 140.0);
-            let dy = (-local_fwd * tel.drop_fall_time_s * 0.88 * 2.2).clamp(-110.0, 110.0);
-            b.arc(
-                cx + dx,
-                cy + dy,
-                16.0,
-                0.0,
-                360.0,
-                24,
-                1.6,
-                [1.0, 0.78, 0.18, 0.92],
-            );
+            // True 3D Mavic drift-lead projection onto ground (`pos + vel * tFall * 0.88`), fallback to heading-rotated screen offset.
+            let proj_lead = clip_from_rel.and_then(|m| {
+                let impact_x = uav.pos[0] + f64::from(uav.vel[0] * tel.drop_fall_time_s * 0.88);
+                let impact_y = uav.pos[1] - f64::from(tel.agl_altitude_m.max(1.0));
+                let impact_z = uav.pos[2] + f64::from(uav.vel[2] * tel.drop_fall_time_s * 0.88);
+                let rel = Vec3::new(
+                    (impact_x - f64::from(cam_sec[0]) * 16.0) as f32,
+                    (impact_y - f64::from(cam_sec[1]) * 16.0) as f32,
+                    (impact_z - f64::from(cam_sec[2]) * 16.0) as f32,
+                );
+                project_relative_to_screen(rel, m, w, h)
+            });
+            let (lx, ly) = proj_lead.unwrap_or_else(|| {
+                let cyaw = uav.yaw_rad.cos();
+                let syaw = uav.yaw_rad.sin();
+                let local_right = uav.vel[0] * cyaw - uav.vel[2] * syaw;
+                let local_fwd = -uav.vel[0] * syaw - uav.vel[2] * cyaw;
+                let dx = (local_right * tel.drop_fall_time_s * 0.88 * 2.2).clamp(-140.0, 140.0);
+                let dy = (-local_fwd * tel.drop_fall_time_s * 0.88 * 2.2).clamp(-110.0, 110.0);
+                (cx + dx, cy + dy)
+            });
+            b.arc(lx, ly, 16.0, 0.0, 360.0, 24, 1.6, [1.0, 0.78, 0.18, 0.92]);
             b.text_centered(
-                cx + dx,
-                cy + dy + 22.0,
+                lx,
+                ly + 22.0,
                 1.3,
                 &format!("TOF {:.1}S", tel.drop_fall_time_s),
                 [1.0, 0.86, 0.42, 0.90],
@@ -285,11 +379,79 @@ fn draw_uav_live_hud(
     b.text_centered(cx, h - 48.0, 1.4, &foot, [0.85, 0.95, 0.88, 0.88]);
 }
 
-fn draw_uav_mission_tablet(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h: f32) {
+fn draw_uav_launcher_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h: f32) {
+    let pw = 360.0_f32;
+    let ph = 188.0_f32;
+    let ox = (w - pw) * 0.5;
+    let oy = h - ph - 36.0;
+    let accent = [0.32, 0.92, 0.62, 0.95];
+    b.rect(ox, oy, pw, ph, [0.03, 0.05, 0.04, 0.90]);
+    b.rect_outline(ox, oy, pw, ph, 1.6, accent);
+    b.text(ox + 12.0, oy + 10.0, 1.6, "UAV LAUNCHER DECK", accent);
+    if let Some(ref l) = t.uav_launcher {
+        let st_lbl = match l.state {
+            0 => "ARMED",
+            1 => "FIRING",
+            2 => "RELOADING",
+            3 => "EMPTY",
+            _ => "OFFLINE",
+        };
+        b.text(
+            ox + 14.0,
+            oy + 38.0,
+            1.45,
+            &format!("{}  STATE: {st_lbl}", l.spec_id.to_ascii_uppercase()),
+            [0.92, 0.98, 0.94, 0.95],
+        );
+        b.text(
+            ox + 14.0,
+            oy + 64.0,
+            1.45,
+            &format!(
+                "YAW {:.0} DEG   RESERVE: {}",
+                l.yaw_rad.to_degrees().rem_euclid(360.0),
+                l.reserve_drones
+            ),
+            [0.82, 0.94, 0.86, 0.92],
+        );
+        if l.state == 2 {
+            b.rect(
+                ox + 14.0,
+                oy + 94.0,
+                pw - 28.0,
+                10.0,
+                [0.12, 0.14, 0.13, 0.9],
+            );
+            b.rect(
+                ox + 14.0,
+                oy + 94.0,
+                (pw - 28.0) * l.reload_progress.clamp(0.0, 1.0),
+                10.0,
+                [1.0, 0.78, 0.22, 0.95],
+            );
+        }
+    }
+    b.text_centered(
+        ox + pw * 0.5,
+        oy + ph - 44.0,
+        1.3,
+        "[L/R] ROTATE 15D   [R] RELOAD   [P] PACK UP",
+        [0.82, 0.92, 0.86, 0.92],
+    );
+    b.text_centered(
+        ox + pw * 0.5,
+        oy + ph - 22.0,
+        1.3,
+        "[ENTER] MISSION TABLET   [ESC] CLOSE",
+        accent,
+    );
+}
+
+fn draw_uav_mission_tablet(b: &mut HudBatch, t: &ExtractedTacticalHud, _w: f32, h: f32) {
     let pw = 420.0_f32;
     let ph = 248.0_f32;
-    let ox = (w - pw) * 0.5;
-    let oy = (h - ph) * 0.5;
+    let ox = 20.0;
+    let oy = h - ph - 24.0;
     let accent = [0.32, 0.92, 0.62, 0.95];
     b.rect(ox, oy, pw, ph, [0.03, 0.05, 0.04, 0.88]);
     b.rect_outline(ox, oy, pw, ph, 1.8, accent);
@@ -347,13 +509,20 @@ fn draw_uav_mission_tablet(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h
     b.text_centered(
         ox + pw * 0.5,
         oy + ph - 22.0,
-        1.3,
-        "[ESC] CLOSE TABLET",
+        1.25,
+        "[LMB] ADD WP  [RMB] TARGET  [WASD] PAN  [ESC] CLOSE",
         [0.65, 0.75, 0.70, 0.85],
     );
 }
 
-fn draw_artillery_tactical_map(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h: f32) {
+fn draw_artillery_tactical_map(
+    b: &mut HudBatch,
+    t: &ExtractedTacticalHud,
+    w: f32,
+    h: f32,
+    clip_from_rel: Option<Mat4>,
+    cam_sec: [i32; 3],
+) {
     let theme = if t.arty_theme_ru {
         ArtilleryTheme::RuAsuno
     } else {
@@ -479,33 +648,82 @@ fn draw_artillery_tactical_map(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f3
         }
     }
 
-    // Center strategic reticle + ballistic dispersion ellipse.
-    let (ell_rx, ell_ry, feasible) = if let Some(ref sol) = t.arty_solution {
+    // Strategic reticle + true rotated elliptical ballistic dispersion + obstacle warning.
+    let (ell_lat, ell_long, yaw_rad, feasible, obstacle) = if let Some(ref sol) = t.arty_solution {
         (
-            (sol.disp_lat_m * 2.5).clamp(18.0, 120.0),
-            (sol.disp_long_m * 2.5).clamp(24.0, 150.0),
+            (sol.disp_lat_m * 2.5).clamp(14.0, 120.0),
+            (sol.disp_long_m * 2.5).clamp(20.0, 160.0),
+            sol.target_yaw_rad,
             sol.feasible,
+            sol.obstacle_hit,
         )
     } else {
-        (28.0, 44.0, true)
+        (24.0, 42.0, 0.0, true, None)
     };
     let ret_col = if feasible {
         accent
     } else {
         [1.0, 0.25, 0.20, 0.95]
     };
-    b.arc(
-        cx,
-        cy,
-        (ell_rx + ell_ry) * 0.5,
-        0.0,
-        360.0,
-        48,
-        2.0,
-        ret_col,
-    );
-    b.line(cx - 22.0, cy, cx + 22.0, cy, 1.4, ret_col);
-    b.line(cx, cy - 22.0, cx, cy + 22.0, 1.4, ret_col);
+    let (rx, ry) = clip_from_rel
+        .and_then(|m| {
+            let rel = Vec3::new(
+                (t.arty_target_world[0] - f64::from(cam_sec[0]) * 16.0) as f32,
+                (t.arty_target_world[1] - f64::from(cam_sec[1]) * 16.0) as f32,
+                (t.arty_target_world[2] - f64::from(cam_sec[2]) * 16.0) as f32,
+            );
+            project_relative_to_screen(rel, m, w, h)
+        })
+        .unwrap_or((cx, cy));
+    let segs = 48usize;
+    let cyaw = yaw_rad.cos();
+    let syaw = yaw_rad.sin();
+    for i in 0..segs {
+        let a0 = (i as f32 / segs as f32) * std::f32::consts::TAU;
+        let a1 = ((i + 1) as f32 / segs as f32) * std::f32::consts::TAU;
+        let lx0 = a0.cos() * ell_lat;
+        let ly0 = a0.sin() * ell_long;
+        let lx1 = a1.cos() * ell_lat;
+        let ly1 = a1.sin() * ell_long;
+        // Server `target_world_yaw_rad = (-dx).atan2(-dz)`: longitudinal axis points along (-sin(yaw), -cos(yaw)) in (X, Z) -> (-sin, -cos) in screen (X, Y).
+        let px0 = rx + lx0 * cyaw + ly0 * syaw;
+        let py0 = ry - lx0 * syaw + ly0 * cyaw;
+        let px1 = rx + lx1 * cyaw + ly1 * syaw;
+        let py1 = ry - lx1 * syaw + ly1 * cyaw;
+        b.line(px0, py0, px1, py1, 2.0, ret_col);
+    }
+    b.line(rx - 22.0, ry, rx + 22.0, ry, 1.4, ret_col);
+    b.line(rx, ry - 22.0, rx, ry + 22.0, 1.4, ret_col);
+    if let Some(obs) = obstacle {
+        let (ox_px, oy_px) = clip_from_rel
+            .and_then(|m| {
+                let rel = Vec3::new(
+                    (obs[0] - f64::from(cam_sec[0]) * 16.0) as f32,
+                    (obs[1] - f64::from(cam_sec[1]) * 16.0) as f32,
+                    (obs[2] - f64::from(cam_sec[2]) * 16.0) as f32,
+                );
+                project_relative_to_screen(rel, m, w, h)
+            })
+            .unwrap_or((rx, ry - 36.0));
+        let warn = [1.0, 0.20, 0.16, 0.96];
+        b.line(
+            ox_px - 10.0,
+            oy_px - 10.0,
+            ox_px + 10.0,
+            oy_px + 10.0,
+            2.2,
+            warn,
+        );
+        b.line(
+            ox_px + 10.0,
+            oy_px - 10.0,
+            ox_px - 10.0,
+            oy_px + 10.0,
+            2.2,
+            warn,
+        );
+        b.text_centered(ox_px, oy_px - 24.0, 1.35, "CREST BLOCKED", warn);
+    }
 
     // Top-left fire-control solution card.
     b.rect(18.0, 18.0, 310.0, 114.0, [0.03, 0.04, 0.04, 0.84]);
@@ -527,15 +745,21 @@ fn draw_artillery_tactical_map(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f3
         0 => "SPG POINT",
         1 => "SPG MRSI",
         2 => "MLRS AREA",
-        _ => "CREEP LINE",
+        3 => "CREEP LINE",
+        _ => "MULTI TGT",
+    };
+    let view_lbl = if t.arty_trajectory_view {
+        "TRAJ"
+    } else {
+        "MAP"
     };
     b.text(
         28.0,
         48.0,
         1.5,
         &format!(
-            "TGT X:{:.0} Z:{:.0}  ALT:{:.0}M",
-            t.arty_center_x, t.arty_center_z, t.arty_altitude_m
+            "TGT X:{:.0} Z:{:.0}  ALT:{:.0}M  {view_lbl}",
+            t.arty_target_world[0], t.arty_target_world[2], t.arty_altitude_m
         ),
         [0.90, 0.95, 0.92, 0.92],
     );
@@ -575,8 +799,8 @@ fn draw_artillery_tactical_map(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f3
     b.text_centered(
         cx,
         h - 24.0,
-        1.5,
-        "[WASD] PAN  [SCROLL] ALT  [Y] CHG  [J] ARC  [TAB] MODE  [SPACE] FIRE  [M/ESC] EXIT",
+        1.35,
+        "[LMB] FIRE/PIN  [RMB] PAN  [G] TRAJ  [Y] CHG  [J] ARC  [TAB] MODE  [BKSP] CANCEL  [M/ESC] EXIT",
         [0.88, 0.95, 0.92, 0.92],
     );
 }
@@ -602,7 +826,11 @@ fn draw_radio_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h: f32) 
         ox + 14.0,
         oy + 66.0,
         1.45,
-        &format!("VOL {:.0}%  SQL ON  PTT [LALT]", t.radio_vol_01 * 100.0),
+        &format!(
+            "VOL {:.0}%  SQL {}  PTT [LALT]",
+            t.radio_vol_01 * 100.0,
+            if t.radio_squelch { "ON" } else { "OFF" }
+        ),
         [0.78, 0.90, 0.82, 0.90],
     );
     draw_spectrum_widget(
@@ -618,8 +846,8 @@ fn draw_radio_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h: f32) 
     b.text_centered(
         ox + pw * 0.5,
         oy + ph - 24.0,
-        1.35,
-        "[L/R] TUNE  [U/D] VOL  [SPACE] PWR  [S] SCAN  [ESC] CLOSE",
+        1.25,
+        "[CLICK/L/R] TUNE  [Q] SQL  [SPACE] PWR  [S] SCAN  [ESC] CLOSE",
         [0.72, 0.82, 0.76, 0.88],
     );
 }
@@ -832,8 +1060,8 @@ fn draw_plate_carrier_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, 
     b.text(
         ox + 12.0,
         oy + ph - 20.0,
-        1.25,
-        "[U/D] SEL  [ENTER] ACT  [B] PACK  [ESC] EXIT",
+        1.15,
+        "[LMB/ENT] EQUIP  [RMB/BKSP] REMOVE  [B] PACK",
         [0.70, 0.80, 0.74, 0.86],
     );
 }
@@ -918,8 +1146,8 @@ fn draw_backpack_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, _h: f
     b.text_centered(
         ox + pw * 0.5,
         oy + ph - 18.0,
-        1.25,
-        "[L/R] SELECT  [ENTER] TRANSFER  [B/ESC] CLOSE",
+        1.2,
+        "[LMB/ENT] TAKE  [RMB/SHF+ENT] DEPOSIT  [B/ESC] CLOSE",
         [0.72, 0.82, 0.76, 0.86],
     );
 }
@@ -967,8 +1195,11 @@ fn draw_weapon_customize_callout(b: &mut HudBatch, t: &ExtractedTacticalHud, w: 
     b.text(
         ox + 12.0,
         oy + ph - 20.0,
-        1.2,
-        "[F/U/D] SLOT  [BKSP] DETACH  [C/ESC] DONE",
+        1.1,
+        &format!(
+            "[L/R] INV#{}  [ENT] SWAP  [BKSP] DETACH",
+            t.gear_customize_candidate_slot
+        ),
         [0.72, 0.78, 0.74, 0.86],
     );
 }
@@ -1024,8 +1255,8 @@ fn draw_mag_packing_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h:
     b.text_centered(
         ox + pw * 0.5,
         oy + ph - 26.0,
-        1.35,
-        "[SPACE] LOAD ROUND   [BKSP] UNLOAD   [ESC] FINISH",
+        1.25,
+        "[SPACE/LMB] LOAD  [BKSP/RMB] UNLOAD  [TAB] BOX  [ESC] DONE",
         [0.80, 0.86, 0.82, 0.90],
     );
 }
@@ -1050,7 +1281,7 @@ mod tests {
             uav_flir: true,
             ..Default::default()
         };
-        draw_tactical_hud_2d(&mut b, &st_uav, 1280.0, 720.0);
+        draw_tactical_hud_2d(&mut b, &st_uav, 1280.0, 720.0, None, [0, 0, 0]);
         assert!(b.verts.len() > 200);
 
         // 2. Artillery tactical map with sat tile & anti-radar blips.
@@ -1064,7 +1295,7 @@ mod tests {
             arty_sat_tiles: arty.sample_tile.into_iter().collect(),
             ..Default::default()
         };
-        draw_tactical_hud_2d(&mut b2, &st_arty, 1280.0, 720.0);
+        draw_tactical_hud_2d(&mut b2, &st_arty, 1280.0, 720.0, None, [0, 0, 0]);
         assert!(b2.verts.len() > 400);
 
         // 3. EW Jammer + Gear + Backpack + Mag Packing.
@@ -1080,7 +1311,7 @@ mod tests {
             gear: gp.gear,
             ..Default::default()
         };
-        draw_tactical_hud_2d(&mut b3, &st_ew_gear, 1280.0, 720.0);
+        draw_tactical_hud_2d(&mut b3, &st_ew_gear, 1280.0, 720.0, None, [0, 0, 0]);
         assert!(b3.verts.len() > 300);
         assert!(
             b3.verts

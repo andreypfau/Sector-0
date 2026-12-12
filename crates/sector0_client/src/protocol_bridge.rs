@@ -19,12 +19,13 @@ use sector0_protocol::messages::{
     BackpackContentsSyncMsg, CorpseRagdollMsg, EwJammerEntry, FLAG_FIRE_ACTIVE, FLAG_HEADLIGHTS,
     FLAG_KNOCKED_OUT, FLAG_STABILIZER, FLAG_TURRET_DETACHED, FiberFilamentSyncMsg,
     FpvLinkTelemetryMsg, FuelFirePatchEntry, GrenadeEventMsg, IndirectSolutionMsg,
-    MagPackSessionSyncMsg, MapTileChunkMsg, MedicalDetailedStateMsg, MedicalStateMsg,
-    ModuleStatusEntry, PeerUavVisualEntry, PlayerGearSyncMsg, PlayerStaminaSyncMsg,
-    PlayerStanceSyncMsg, PlayerWeaponVisualSyncMsg, RadioScanResultMsg, RadioSpectrumSnapshotMsg,
-    RadioStateSyncMsg, RadioUdpSessionMsg, SpotFeedbackMsg, TacticalMapSnapshotMsg,
-    TurretDetachMsg, UavDropProjectileMsg, UavFlightPhase, UavLauncherStateMsg, UavSpawnMsg,
-    UavStateEntry, UavWaypointEntry, WeaponHitFeedbackMsg, WeaponStateSyncMsg,
+    MagPackSessionSyncMsg, MapTileChunkMsg, MedicalDetailedStateMsg, MedicalInspectSnapshotMsg,
+    MedicalSessionAckMsg, MedicalStateMsg, ModuleStatusEntry, PeerUavVisualEntry,
+    PlayerGearSyncMsg, PlayerStaminaSyncMsg, PlayerStanceSyncMsg, PlayerWeaponVisualSyncMsg,
+    RadioScanResultMsg, RadioSpectrumSnapshotMsg, RadioStateSyncMsg, RadioUdpSessionMsg,
+    RagdollNpcEntry, SpotFeedbackMsg, TacticalMapSnapshotMsg, TurretDetachMsg,
+    UavDropProjectileMsg, UavFlightPhase, UavLauncherStateMsg, UavSpawnMsg, UavStateEntry,
+    UavWaypointEntry, WeaponHitFeedbackMsg, WeaponStateSyncMsg, XRayHitMsg,
 };
 use sector0_protocol::{
     ClientMessage, ServerMessage, VehicleSpawnMsg, VehicleStateMsg, decode_server, encode_client,
@@ -306,6 +307,7 @@ pub struct ClientVehicleRecord {
     pub pod_reload_progress: f32,
     pub destructible_deco_mask: u64,
     pub headlights_on: bool,
+    pub cab_doors_open: bool,
     pub last_tick: u32,
     pub state_interp_t: f32,
     pub main_recoil_elapsed_s: f32,
@@ -369,6 +371,7 @@ impl Default for ClientVehicleRecord {
             pod_reload_progress: 0.0,
             destructible_deco_mask: 0,
             headlights_on: false,
+            cab_doors_open: false,
             last_tick: 0,
             state_interp_t: 1.0,
             main_recoil_elapsed_s: 10.0,
@@ -652,15 +655,17 @@ impl ClientVehicleRecord {
 pub struct DetachedTurretRecord {
     pub vehicle_id: u32,
     pub spec_id: String,
+    pub destroyed_deco_mask: u64,
     pub state: DetachedTurretState,
 }
 
 impl DetachedTurretRecord {
-    pub fn from_msg(msg: &TurretDetachMsg, spec_id: String) -> Self {
+    pub fn from_msg(msg: &TurretDetachMsg, spec_id: String, destroyed_deco_mask: u64) -> Self {
         let pos = finite_pos(msg.pos);
         Self {
             vehicle_id: msg.vehicle_id,
             spec_id,
+            destroyed_deco_mask,
             state: DetachedTurretState {
                 pos: DVec3::new(pos[0], pos[1], pos[2]),
                 linear_vel: Vec3::new(
@@ -767,6 +772,14 @@ pub struct Sector0ClientWorldState {
     pub mag_pack: Option<MagPackSessionSyncMsg>,
     /// Recent ragdoll corpses (`entity_id -> msg`).
     pub corpses: HashMap<u32, CorpseRagdollMsg>,
+    /// Active ragdoll NPCs (`npc_id -> entry`).
+    pub ragdoll_npcs: HashMap<u32, RagdollNpcEntry>,
+    /// Latest armor penetration X-Ray hitcam payload with remaining display TTL (s).
+    pub latest_xray_hit: Option<(XRayHitMsg, f32)>,
+    /// Latest medical inspection snapshot (self or ally/NPC).
+    pub latest_medical_inspect: Option<MedicalInspectSnapshotMsg>,
+    /// Active medical treatment session acknowledgement.
+    pub active_medical_session: Option<MedicalSessionAckMsg>,
     pub received_packets_total: u64,
     pub decode_errors_total: u64,
     pub vehicle_states_received: u64,
@@ -848,20 +861,40 @@ impl Sector0ClientWorldState {
             }
             ServerMessage::TurretDetach(td) => {
                 self.last_message_kind = format!("TurretDetach({})", td.vehicle_id);
-                let spec_id = self
+                let (spec_id, deco_mask) = self
                     .vehicles
                     .get(&td.vehicle_id)
-                    .map(|v| v.spec_id.clone())
-                    .unwrap_or_else(|| "m1a2_sepv3_abrams".to_owned());
+                    .map(|v| (v.spec_id.clone(), v.destructible_deco_mask))
+                    .unwrap_or_else(|| ("m1a2_sepv3_abrams".to_owned(), 0));
                 if let Some(rec) = self.vehicles.get_mut(&td.vehicle_id) {
                     rec.flags |= FLAG_TURRET_DETACHED;
                 }
                 if let Some(existing) = self.detached_turrets.get_mut(&td.vehicle_id) {
+                    existing.destroyed_deco_mask = deco_mask;
                     existing.sync_from_msg(td);
                 } else {
-                    self.detached_turrets
-                        .insert(td.vehicle_id, DetachedTurretRecord::from_msg(td, spec_id));
+                    self.detached_turrets.insert(
+                        td.vehicle_id,
+                        DetachedTurretRecord::from_msg(td, spec_id, deco_mask),
+                    );
                 }
+            }
+            ServerMessage::XRayHit(xray) => {
+                self.last_message_kind = format!(
+                    "XRayHit(vid={}, {:?})",
+                    xray.target_vehicle_id, xray.impact_kind
+                );
+                self.latest_xray_hit = Some((xray.clone(), 5.5));
+            }
+            ServerMessage::RagdollNpcBatch(batch) => {
+                self.last_message_kind = format!("RagdollNpcBatch({})", batch.npcs.len());
+                for npc in &batch.npcs {
+                    self.ragdoll_npcs.insert(npc.npc_id, *npc);
+                }
+            }
+            ServerMessage::RagdollNpcDespawn(npc_id) => {
+                self.last_message_kind = format!("RagdollNpcDespawn({npc_id})");
+                self.ragdoll_npcs.remove(npc_id);
             }
             ServerMessage::ProjectileSpawn(proj) => {
                 self.projectile_spawns_received = self.projectile_spawns_received.saturating_add(1);
@@ -942,6 +975,21 @@ impl Sector0ClientWorldState {
                 self.last_message_kind = format!("MedicalDetailedState({})", med.entity_id);
                 self.player_medical_detailed
                     .insert(med.entity_id, med.clone());
+            }
+            ServerMessage::MedicalInspectSnapshot(snap) => {
+                self.last_message_kind = format!("MedicalInspectSnapshot({})", snap.target_id);
+                self.latest_medical_inspect = Some(snap.clone());
+            }
+            ServerMessage::MedicalSessionAck(ack) => {
+                self.last_message_kind = format!(
+                    "MedicalSessionAck({}, status={})",
+                    ack.session_id, ack.status
+                );
+                if matches!(ack.status, 0 | 1) {
+                    self.active_medical_session = Some(*ack);
+                } else {
+                    self.active_medical_session = None;
+                }
             }
             ServerMessage::GrenadeEvent(g) => {
                 self.last_message_kind = format!(

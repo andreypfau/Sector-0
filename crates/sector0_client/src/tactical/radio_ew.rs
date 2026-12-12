@@ -1,6 +1,10 @@
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 
+use bevy::ecs::system::SystemParam;
+use bevy::input::mouse::MouseWheel;
 use bevy::prelude::*;
+use bevy::window::PrimaryWindow;
+use glam::DVec3;
 use mcrs_minecraft_client_world::joined_game::JoinedGame;
 use mcrs_minecraft_client_world::player::Player;
 use mcrs_minecraft_client_world::screen::Screen;
@@ -14,13 +18,26 @@ use sector0_protocol::messages::{
     RadioSpectrumSnapshotMsg, RadioUdpAuthRequestMsg, SpectrumPeak,
 };
 use sector0_radio::udp_wire::{UdpAudioPacket, encode_udp};
-use sector0_radio::{ReceiverKind, UdpPacketKind};
+use sector0_radio::{AUDIO_SAMPLE_RATE_HZ, MAX_UDP_AUDIO_PACKET, ReceiverKind, UdpPacketKind};
 
-use crate::audio::PlaySoundRequest;
+use crate::audio::{PlayPcmFrameRequest, PlaySoundRequest, decode_udp_radio_rx_frame};
+use crate::infantry::state::InfantryControlState;
 use crate::protocol_bridge::{Sector0ClientWorldState, send_sector0_client_message};
 use crate::tactical::artillery::ArtilleryMapState;
+use crate::tactical::gear_ui::GearUiState;
 use crate::tactical::uav::UavControlState;
 use crate::vehicle::control::{VehicleControlState, mc_look_dir};
+
+#[derive(SystemParam)]
+pub struct RadioUiGuard<'w> {
+    screens: Option<Res<'w, ScreenStack>>,
+    screen_state: Option<Res<'w, Screen>>,
+    vehicle_ctrl: Res<'w, VehicleControlState>,
+    uav: Res<'w, UavControlState>,
+    arty: Res<'w, ArtilleryMapState>,
+    gear_ui: Res<'w, GearUiState>,
+    inf: Res<'w, InfantryControlState>,
+}
 
 /// Server IP address stored by `main.rs` so Radio UDP keepalives work against remote hosts.
 #[derive(Resource, Clone, Copy, Debug)]
@@ -150,20 +167,21 @@ pub fn sample_qa_radio_spectrum(center_khz: u32, ew_active: bool) -> RadioSpectr
 pub fn poll_radio_ew_controls(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
-    screens: Option<Res<ScreenStack>>,
-    screen_state: Option<Res<Screen>>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    mut wheel: MessageReader<MouseWheel>,
+    window_q: Query<&Window, With<PrimaryWindow>>,
+    guard: RadioUiGuard,
     world_state: Res<Sector0ClientWorldState>,
-    vehicle_ctrl: Res<VehicleControlState>,
-    uav: Res<UavControlState>,
-    arty: Res<ArtilleryMapState>,
     player_q: Query<&PhysicsTransform, With<Player>>,
     joined: Query<&JoinedGame>,
     server_ip: Option<Res<Sector0ServerIp>>,
     mut connections: Query<&mut ClientConnection>,
     mut radio: ResMut<RadioEwState>,
     mut sound_requests: MessageWriter<PlaySoundRequest>,
+    mut pcm_requests: MessageWriter<PlayPcmFrameRequest>,
 ) {
     let dt = time.delta_secs().clamp(0.0, 0.25);
+    let wheel_y: f32 = wheel.read().map(|e| e.y).sum();
     let local_id = joined
         .iter()
         .next()
@@ -208,10 +226,21 @@ pub fn poll_radio_ew_controls(
         .map(|s| s.0)
         .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
     tick_radio_udp_keepalive(dt, ip, &world_state, &mut radio);
+    drain_radio_udp_rx(&mut radio, &mut pcm_requests);
 
-    let screen_open = screens.as_ref().is_some_and(|s| !s.is_empty())
-        || screen_state.as_deref().is_some_and(|s| *s != Screen::None);
-    if screen_open || uav.is_live_feed() || uav.tablet_open || arty.open {
+    let screen_open = guard.screens.as_ref().is_some_and(|s| !s.is_empty())
+        || guard
+            .screen_state
+            .as_deref()
+            .is_some_and(|s| *s != Screen::None);
+    if screen_open
+        || guard.uav.is_live_feed()
+        || guard.uav.tablet_open
+        || guard.uav.launcher_panel_open
+        || guard.arty.open
+        || guard.gear_ui.is_open()
+        || guard.inf.med_inspect_open
+    {
         return;
     }
 
@@ -237,7 +266,7 @@ pub fn poll_radio_ew_controls(
     }
 
     // Quick-toggle carried EW Jammer (`;`, on foot only — avoids double-toggling server state).
-    if keys.just_pressed(KeyCode::Semicolon) && !vehicle_ctrl.is_seated() {
+    if keys.just_pressed(KeyCode::Semicolon) && !guard.vehicle_ctrl.is_seated() {
         radio.ew_active = !radio.ew_active;
         if let Some(mut conn) = connections.iter_mut().next()
             && let Some(ptf) = player_q.iter().next()
@@ -260,6 +289,64 @@ pub fn poll_radio_ew_controls(
         }
         sound_requests.write(PlaySoundRequest {
             relative_path: "radio/toggle_clunk.ogg".to_owned(),
+        });
+    }
+
+    // On-foot EW Jammer mount / ground-place / pickup (`Shift+F` so it never steals normal keys).
+    if !guard.vehicle_ctrl.is_seated()
+        && !radio.radio_panel_open
+        && !radio.ew_panel_open
+        && keys.just_pressed(KeyCode::KeyF)
+        && (keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight))
+        && let Some(ptf) = player_q.iter().next()
+        && let Some(mut conn) = connections.iter_mut().next()
+    {
+        let eye = DVec3::new(
+            ptf.translation.x,
+            ptf.translation.y + 1.62,
+            ptf.translation.z,
+        );
+        let look = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch()).normalize_or_zero();
+        let aimed_jammer = world_state
+            .ew_jammers
+            .values()
+            .filter(|j| j.placement_mode != 0)
+            .filter_map(|j| {
+                let jp = DVec3::from_array(j.pos);
+                let d = eye.distance(jp);
+                let dot = look.dot((jp - eye).as_vec3().normalize_or_zero());
+                (d <= 5.5 && dot > 0.72).then_some((j.jammer_id, d))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        let aimed_veh = world_state
+            .vehicles
+            .values()
+            .filter_map(|v| {
+                let vp = DVec3::from_array(v.pos) + DVec3::Y * 1.4;
+                let d = eye.distance(vp);
+                let dot = look.dot((vp - eye).as_vec3().normalize_or_zero());
+                (d <= 6.0 && dot > 0.65).then_some((v.vehicle_id, d))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        let (action, target_jammer_id, vehicle_id) = if let Some((jid, _)) = aimed_jammer {
+            (2, jid, 0) // Pickup
+        } else if let Some((vid, _)) = aimed_veh {
+            (0, 0, vid) // MountVehicle
+        } else {
+            (1, 0, 0) // PlaceGround
+        };
+        let _ = send_sector0_client_message(
+            &mut conn,
+            &ClientMessage::EwJammerMountAction(EwJammerMountActionMsg {
+                action,
+                target_jammer_id,
+                vehicle_id,
+                eye_pos: [eye.x, eye.y, eye.z],
+                look_dir: [look.x, look.y, look.z],
+            }),
+        );
+        sound_requests.write(PlaySoundRequest {
+            relative_path: "ew/mag_clamp.ogg".to_owned(),
         });
     }
 
@@ -300,16 +387,53 @@ pub fn poll_radio_ew_controls(
     } else {
         100
     };
+    let wheel_delta = if wheel_y.abs() > 0.01 {
+        if wheel_y > 0.0 { step_khz } else { -step_khz }
+    } else {
+        0
+    };
     let freq_delta = if keys.just_pressed(KeyCode::ArrowRight) {
         step_khz
     } else if keys.just_pressed(KeyCode::ArrowLeft) {
         -step_khz
     } else {
-        0
+        wheel_delta
     };
+    let (win_w, win_h, cursor_px) = window_q
+        .iter()
+        .next()
+        .map(|w| {
+            (
+                w.physical_width() as f32,
+                w.physical_height() as f32,
+                w.physical_cursor_position(),
+            )
+        })
+        .unwrap_or((1280.0, 720.0, None));
+    let lmb_just = buttons.just_pressed(MouseButton::Left);
 
     if radio.radio_panel_open {
         let mut changed = false;
+        let pw = 384.0_f32;
+        let ph = 228.0_f32;
+        let ox = (win_w - pw) * 0.5;
+        let oy = win_h - ph - 32.0;
+        // Mouse click directly on spectrum bar tunes frequency (30..108 MHz).
+        if lmb_just
+            && let Some(cp) = cursor_px
+            && cp.x >= ox + 14.0
+            && cp.x <= ox + pw - 14.0
+            && cp.y >= oy + 92.0
+            && cp.y <= oy + 180.0
+        {
+            let u = ((cp.x - (ox + 14.0)) / (pw - 28.0)).clamp(0.0, 1.0);
+            let target_khz = (30_000.0 + u * 78_000.0).round() as u32;
+            radio.handheld_freq_khz = clamp_radio_freq_khz((target_khz / 50) * 50);
+            changed = true;
+            sound_requests.write(PlaySoundRequest {
+                relative_path: "radio/knob_tick.ogg".to_owned(),
+            });
+        }
         if freq_delta != 0 {
             let next = (radio.handheld_freq_khz as i32 + freq_delta)
                 .clamp(RADIO_FREQ_MIN_KHZ as i32, RADIO_FREQ_MAX_KHZ as i32)
@@ -328,6 +452,13 @@ pub fn poll_radio_ew_controls(
             radio.handheld_vol_01 = (radio.handheld_vol_01 - 0.1).clamp(0.0, 1.0);
             changed = true;
         }
+        if keys.just_pressed(KeyCode::KeyQ) {
+            radio.handheld_squelch = !radio.handheld_squelch;
+            changed = true;
+            sound_requests.write(PlaySoundRequest {
+                relative_path: "radio/button_press.ogg".to_owned(),
+            });
+        }
         let mut scan_req = false;
         if keys.just_pressed(KeyCode::Space) {
             radio.handheld_power = !radio.handheld_power;
@@ -345,12 +476,12 @@ pub fn poll_radio_ew_controls(
             changed = true;
         }
         if changed && let Some(mut conn) = connections.iter_mut().next() {
-            let target = u8::from(vehicle_ctrl.is_seated());
+            let target = u8::from(guard.vehicle_ctrl.is_seated());
             let _ = send_sector0_client_message(
                 &mut conn,
                 &ClientMessage::RadioDeviceControl(RadioDeviceControlMsg {
                     target,
-                    vehicle_id: vehicle_ctrl.seated_vehicle_id.unwrap_or(0),
+                    vehicle_id: guard.vehicle_ctrl.seated_vehicle_id.unwrap_or(0),
                     power_on: radio.handheld_power,
                     freq_khz: radio.handheld_freq_khz,
                     volume_01: radio.handheld_vol_01,
@@ -361,6 +492,25 @@ pub fn poll_radio_ew_controls(
         }
     } else if radio.ew_panel_open {
         let mut changed = false;
+        let pw = 396.0_f32;
+        let ph = 236.0_f32;
+        let ox = (win_w - pw) * 0.5;
+        let oy = win_h - ph - 32.0;
+        if lmb_just
+            && let Some(cp) = cursor_px
+            && cp.x >= ox + 14.0
+            && cp.x <= ox + pw - 14.0
+            && cp.y >= oy + 90.0
+            && cp.y <= oy + 186.0
+        {
+            let u = ((cp.x - (ox + 14.0)) / (pw - 28.0)).clamp(0.0, 1.0);
+            let target_khz = (30_000.0 + u * 78_000.0).round() as u32;
+            radio.ew_center_freq_khz = clamp_radio_freq_khz((target_khz / 50) * 50);
+            changed = true;
+            sound_requests.write(PlaySoundRequest {
+                relative_path: "radio/knob_tick.ogg".to_owned(),
+            });
+        }
         if freq_delta != 0 {
             let next = (radio.ew_center_freq_khz as i32 + freq_delta)
                 .clamp(RADIO_FREQ_MIN_KHZ as i32, RADIO_FREQ_MAX_KHZ as i32)
@@ -387,10 +537,36 @@ pub fn poll_radio_ew_controls(
             });
         }
         if changed && let Some(mut conn) = connections.iter_mut().next() {
+            // If looking directly at a world/vehicle EW jammer within 6 m, edit that jammer_id; else carried (0).
+            let target_jammer_id = player_q
+                .iter()
+                .next()
+                .and_then(|ptf| {
+                    let eye = DVec3::new(
+                        ptf.translation.x,
+                        ptf.translation.y + 1.62,
+                        ptf.translation.z,
+                    );
+                    let look =
+                        mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch()).normalize_or_zero();
+                    world_state
+                        .ew_jammers
+                        .values()
+                        .filter(|j| j.placement_mode != 0)
+                        .filter_map(|j| {
+                            let jp = DVec3::from_array(j.pos);
+                            let d = eye.distance(jp);
+                            let dot = look.dot((jp - eye).as_vec3().normalize_or_zero());
+                            (d <= 6.0 && dot > 0.72).then_some((j.jammer_id, d))
+                        })
+                        .min_by(|a, b| a.1.total_cmp(&b.1))
+                        .map(|(id, _)| id)
+                })
+                .unwrap_or(0);
             let _ = send_sector0_client_message(
                 &mut conn,
                 &ClientMessage::EwJammerConfig(EwJammerConfigMsg {
-                    jammer_id: 0,
+                    jammer_id: target_jammer_id,
                     active: radio.ew_active,
                     jam_mode: radio.ew_jam_mode,
                     center_freq_khz: radio.ew_center_freq_khz,
@@ -443,6 +619,44 @@ fn tick_radio_udp_keepalive(
     };
     if let Ok(bytes) = encode_udp(&pkt) {
         let _ = sock.send_to(&bytes, (server_ip, sess.udp_port));
+    }
+}
+
+fn drain_radio_udp_rx(
+    radio: &mut RadioEwState,
+    pcm_requests: &mut MessageWriter<PlayPcmFrameRequest>,
+) {
+    let Some(ref sock) = radio.udp_socket else {
+        return;
+    };
+    let mut buf = [0u8; MAX_UDP_AUDIO_PACKET];
+    let mut combined_samples: Vec<i16> = Vec::new();
+    let mut peak_gain = 0.0_f32;
+    for _ in 0..16 {
+        let Ok((len, _)) = sock.recv_from(&mut buf) else {
+            break;
+        };
+        if !radio.handheld_power {
+            continue;
+        }
+        if let Some((samples, sig_gain)) = decode_udp_radio_rx_frame(&buf[..len]) {
+            if radio.handheld_squelch && sig_gain < 0.15 {
+                continue;
+            }
+            let gain = (sig_gain * radio.handheld_vol_01).clamp(0.0, 1.0);
+            if gain > 0.01 {
+                combined_samples.extend_from_slice(&samples);
+                peak_gain = peak_gain.max(gain);
+            }
+        }
+    }
+    // Concatenate burst UDP frames received in the same tick into one sequential PCM clip (no overlapping playback).
+    if !combined_samples.is_empty() && peak_gain > 0.01 {
+        pcm_requests.write(PlayPcmFrameRequest {
+            samples: combined_samples,
+            sample_rate_hz: u32::from(AUDIO_SAMPLE_RATE_HZ),
+            gain: peak_gain,
+        });
     }
 }
 

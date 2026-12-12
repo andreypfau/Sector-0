@@ -180,6 +180,7 @@ pub fn override_vehicle_camera(
         evaluate_camera_shake(ctrl.camera_shake_trauma, ctrl.shake_time_s);
 
     let (cam_pos, cam_yaw, cam_pitch, cam_roll, out_fov_deg) = if ctrl.first_person_optics {
+        ctrl.prev_cab_hull_yaw_deg = None;
         let (optic_pos, bore_dir, boresight_coupled) =
             vehicle_boresight_pose(rec, spec, &seat_id, ctrl.hunter_killer_active);
         let zoom = ctrl.current_zoom_factor(&catalog, &rec.spec_id);
@@ -226,7 +227,13 @@ pub fn override_vehicle_camera(
         let pos = hull_pos + (hull_rot * eye_local).as_dvec3();
         let hull_fwd = hull_rot * Vec3::NEG_Z;
         let (hull_yaw, _) = dir_to_mc_yaw_pitch(hull_fwd);
+        if let Some(prev_hy) = ctrl.prev_cab_hull_yaw_deg {
+            let d_hull = wrap_deg_180(hull_yaw - prev_hy);
+            ctrl.view_yaw_deg = (ctrl.view_yaw_deg + d_hull).rem_euclid(360.0);
+        }
+        ctrl.prev_cab_hull_yaw_deg = Some(hull_yaw);
         let rel_yaw = wrap_deg_180(ctrl.view_yaw_deg - hull_yaw).clamp(-110.0, 110.0);
+        ctrl.view_yaw_deg = (hull_yaw + rel_yaw).rem_euclid(360.0);
         let rel_rad = rel_yaw.to_radians();
         let cab_roll = rec.smooth_roll_rad() * rel_rad.cos()
             - rec.smooth_pitch_rad() * rel_rad.sin()
@@ -239,6 +246,7 @@ pub fn override_vehicle_camera(
             base_fov,
         )
     } else {
+        ctrl.prev_cab_hull_yaw_deg = None;
         // 3P Orbit (Back or Front) with damped pivot + voxel wall pullback.
         let hull_pos = DVec3::from_array(rec.smooth_pos());
         let hull_rot = vehicle_hull_quat(rec);

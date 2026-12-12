@@ -37,6 +37,7 @@ struct VertexOut {
     @location(3) heat: f32,
     @location(4) cur_ndc: vec2<f32>,
     @location(5) prev_ndc: vec2<f32>,
+    @location(6) charred: f32,
 };
 
 struct GBufferHeatOut {
@@ -80,6 +81,7 @@ fn vs_main(v: VertexIn, @builtin(instance_index) inst_idx: u32) -> VertexOut {
         out.heat = 0.0;
         out.cur_ndc = vec2<f32>(0.0);
         out.prev_ndc = vec2<f32>(0.0);
+        out.charred = 0.0;
         return out;
     }
 
@@ -100,6 +102,7 @@ fn vs_main(v: VertexIn, @builtin(instance_index) inst_idx: u32) -> VertexOut {
     out.heat = clamp(v.heat * inst.light_heat.z, 0.0, 1.0);
     out.cur_ndc = clip.xy / max(abs(clip.w), 1e-5);
     out.prev_ndc = prev_clip.xy / max(abs(prev_clip.w), 1e-5);
+    out.charred = clamp(inst.light_heat.w, 0.0, 1.0);
     return out;
 }
 
@@ -111,8 +114,9 @@ fn fs_gbuffer(in: VertexOut) -> GBufferHeatOut {
         discard;
     }
     let motion = (in.cur_ndc - in.prev_ndc) * 0.5;
+    let charred_rgb = mix(albedo.rgb, vec3<f32>(0.07, 0.065, 0.06), in.charred * 0.76);
     var out: GBufferHeatOut;
-    out.albedo_ao = vec4<f32>(albedo.rgb, 1.0);
+    out.albedo_ao = vec4<f32>(charred_rgb, 1.0);
     out.normal_motion = vec4<f32>(octahedral_encode(in.world_normal), motion.x, motion.y);
     // Entity mark: a = 0.0 (terrain uses 1.0 in mcrs).
     out.light = vec4<f32>(0.0, in.light_xy.x, in.light_xy.y, 0.0);
@@ -126,7 +130,8 @@ fn fs_forward_off(in: VertexOut) -> @location(0) vec4<f32> {
     if (srgb.a < 0.1) {
         discard;
     }
-    let linear_albedo = pow(srgb.rgb, vec3<f32>(2.2));
+    let charred_srgb = mix(srgb.rgb, vec3<f32>(0.07, 0.065, 0.06), in.charred * 0.76);
+    let linear_albedo = pow(charred_srgb, vec3<f32>(2.2));
     let n = normalize(in.world_normal);
     let l = normalize(frame.sun_dir.xyz);
     let ndotl = max(dot(n, l), 0.0);
