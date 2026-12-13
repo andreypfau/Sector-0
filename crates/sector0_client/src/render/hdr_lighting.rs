@@ -421,6 +421,10 @@ pub(crate) fn run_hdr_lighting(
         0.0
     };
 
+    let strategic_map_flag =
+        u32::from(env.tactical_overhead_active && env.config.optics == OpticsMode::None);
+    let flags_w = u32::from(target.main_texture_format().is_srgb()) | (strategic_map_flag << 1);
+
     let u = HdrLightingUniforms {
         relative_from_clip: rel_from_clip.to_cols_array_2d(),
         camera_offset_time: [
@@ -439,7 +443,7 @@ pub(crate) fn run_hdr_lighting(
             light_cluster.active_light_count,
             u32::from(plan.use_tiled_culling),
             MAX_LIGHTS_PER_TILE,
-            u32::from(target.main_texture_format().is_srgb()),
+            flags_w,
         ],
         sun_color_day: [sun_color[0], sun_color[1], sun_color[2], day_factor],
         sky_ambient: [sky_amb[0], sky_amb[1], sky_amb[2], env.wetness],

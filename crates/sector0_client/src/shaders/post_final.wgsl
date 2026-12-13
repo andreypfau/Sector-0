@@ -6,7 +6,7 @@ struct PostFinalUniforms {
     fog_color_density: vec4<f32>,   // rgb = linear fog horizon tint, w = fog_strength
     weather_combat: vec4<f32>,      // x = rain, y = combat_haze, z = blast_dust_veil, w = bloom_strength
     status_fx: vec4<f32>,           // x = concussion, y = medical_desat, z = uav_signal, w = scope_dof
-    optics_flags: vec4<u32>,        // x = optics_mode (0=none,1=flir_w,2=flir_b,3=nvg), y = enable_atm, z = vp_w, w = vp_h
+    optics_flags: vec4<u32>,        // x = optics_mode (0=none,1=flir_w,2=flir_b,3=nvg), y = bit0:enable_atm | bit1:strategic_map, z = vp_w, w = vp_h
     shock_rings: array<vec4<f32>, 4>, // xy = screen_uv, z = radius_uv, w = strength
 };
 
@@ -87,8 +87,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     // 2. Volumetric sun shafts (attenuated by smoke transmittance in scene_tex.a; opaque fog already
     // ran in hdr_lighting.wgsl BEFORE vfx_pass so smoke never clips at the horizon or ghosts tanks).
+    let enable_atm = (u.optics_flags.y & 1u) != 0u;
+    let strategic_map = (u.optics_flags.y & 2u) != 0u;
     let smoke_trans = select(clamp(raw_scene_a, 0.0, 1.0), 1.0, raw_scene_a >= 2.0);
-    if (u.optics_flags.y > 0u && optics == 0u && u.camera_offset_pad.w > 0.5) {
+    if (enable_atm && !strategic_map && optics == 0u && u.camera_offset_pad.w > 0.5) {
         // Volumetric sun shafts (12-tap radial sky-occlusion march).
         let god_str = u.sun_screen_dir.w * u.sun_screen_dir.z * fg_guard * smoke_trans;
         if (god_str > 0.005) {
@@ -195,10 +197,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     // 6. Tactical vignette + ACES Filmic Tonemap (only when HDR or optics == 0).
+    // In strategic M/G/P views, match Java's OpticsProfile.SUPPRESSED (zero vignette) and
+    // calibrate linear exposure (0.62) so overhead grass & bright vehicles match Java s0_atmosphere
+    // without blowing out highlights or dimming HUD overlays (drawn after this pass).
     if (optics == 0u && u.camera_offset_pad.w > 0.5) {
-        let centered = (in.uv - vec2<f32>(0.5)) * vec2<f32>(1.5, 1.0);
-        let vig = clamp(1.0 - dot(centered, centered) * 0.16, 0.65, 1.0);
-        color = aces_tonemap(color * vig);
+        if (strategic_map) {
+            color = aces_tonemap(color * 0.58);
+        } else {
+            let centered = (in.uv - vec2<f32>(0.5)) * vec2<f32>(1.5, 1.0);
+            let vig = clamp(1.0 - dot(centered, centered) * 0.16, 0.65, 1.0);
+            color = aces_tonemap(color * vig);
+        }
     } else {
         color = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
     }

@@ -36,7 +36,10 @@ use crate::protocol_bridge::{
 use crate::tactical::gear_ui::GearUiState;
 use crate::tactical::radio_ew::RadioEwState;
 use crate::tactical::uav::{UavControlState, override_uav_camera};
-use crate::tactical::{UiBtnStyle, UiRect, cursor_to_ground_plane, world_to_screen_px};
+use crate::tactical::{
+    UiBtnStyle, UiRect, compute_required_stream_radius_chunks, cursor_to_ground_plane,
+    resolve_strategic_pitch_deg, world_to_screen_px,
+};
 use crate::vehicle::camera::{dir_to_mc_yaw_pitch, mc_orientation, override_vehicle_camera};
 use crate::vehicle::catalog::{VehicleSpecCatalog, active_shell_for_slot};
 use crate::vehicle::control::{VehicleControlState, mc_look_dir};
@@ -361,7 +364,7 @@ pub struct ArtilleryMapState {
     pub aim_throttle_s: f32,
     pub force_aim_sync: bool,
     pub tile_req_throttle_s: f32,
-    pub last_center_sent: Option<(i32, i32)>,
+    pub last_center_sent: Option<(i32, i32, u8)>,
     pub saved_plans: HashMap<(u32, String), SavedArtyPlan>,
     pub qa: QaArtilleryPreview,
 }
@@ -700,8 +703,9 @@ pub fn compute_artillery_camera(
         let (yaw, pitch) = dir_to_mc_yaw_pitch(look);
         (pos, mc_orientation(yaw, pitch.clamp(8.0, 72.0), 0.0))
     } else {
-        let pitch_rad = ARTY_STRATEGIC_PITCH_DEG.to_radians();
         let alt = altitude_m.clamp(ARTY_ALT_MIN_M, ARTY_ALT_MAX_M);
+        let pitch_deg = resolve_strategic_pitch_deg(alt);
+        let pitch_rad = pitch_deg.to_radians();
         let back_dist = alt / pitch_rad.tan();
         let yaw_rad = cam_yaw_deg.to_radians();
         // MC yaw: forward = (-sin(yaw), 0, cos(yaw)); offset camera opposite forward so center sits at screen center.
@@ -712,10 +716,7 @@ pub fn compute_artillery_camera(
             ground_y + f64::from(alt),
             center_z - f64::from(fwd_z * back_dist),
         );
-        (
-            pos,
-            mc_orientation(cam_yaw_deg, ARTY_STRATEGIC_PITCH_DEG, 0.0),
-        )
+        (pos, mc_orientation(cam_yaw_deg, pitch_deg, 0.0))
     }
 }
 
@@ -2151,24 +2152,33 @@ pub fn poll_artillery_controls(
         let _ = send_sector0_client_message(&mut conn, &ClientMessage::IndirectAimRequest(aim));
     }
 
-    // Request visible satellite tiles + strategic chunk view center every 0.5 s.
+    // Request visible satellite tiles + strategic chunk view center immediately on open/change and every 0.5 s.
     arty.tile_req_throttle_s += dt;
+    let cx = (arty.center_x / 16.0).floor() as i32;
+    let cz = (arty.center_z / 16.0).floor() as i32;
+    let pitch_deg = if arty.trajectory_view {
+        34.0
+    } else {
+        resolve_strategic_pitch_deg(arty.altitude_m)
+    };
+    let aspect = viewport_px.x / viewport_px.y.max(1.0);
+    let stream_radius = compute_required_stream_radius_chunks(arty.altitude_m, pitch_deg, aspect);
+    if arty.last_center_sent != Some((cx, cz, stream_radius))
+        && (arty.last_center_sent.is_none() || arty.tile_req_throttle_s >= 0.35)
+    {
+        arty.last_center_sent = Some((cx, cz, stream_radius));
+        let _ = send_sector0_client_message(
+            &mut conn,
+            &ClientMessage::StrategicViewCenter(StrategicViewCenterMsg {
+                active: true,
+                chunk_x: cx,
+                chunk_z: cz,
+                radius: stream_radius,
+            }),
+        );
+    }
     if arty.tile_req_throttle_s >= 0.50 {
         arty.tile_req_throttle_s = 0.0;
-        let cx = (arty.center_x / 16.0).floor() as i32;
-        let cz = (arty.center_z / 16.0).floor() as i32;
-        if arty.last_center_sent != Some((cx, cz)) {
-            arty.last_center_sent = Some((cx, cz));
-            let _ = send_sector0_client_message(
-                &mut conn,
-                &ClientMessage::StrategicViewCenter(StrategicViewCenterMsg {
-                    active: true,
-                    chunk_x: cx,
-                    chunk_z: cz,
-                    radius: 4,
-                }),
-            );
-        }
         let coords = visible_sat_tile_coords(arty.center_x, arty.center_z, 1);
         let reqs: Vec<MapTileRequestEntry> = coords
             .into_iter()

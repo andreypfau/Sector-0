@@ -270,12 +270,25 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let rev_depth = textureLoad(depth_tex, px, 0);
 
     // Sky & clouds rendered by mcrs into ViewTarget (hardware sRGB target already decodes to linear!).
+    let sky_is_srgb = (u.light_flags.w & 1u) != 0u;
+    let strategic_map = (u.light_flags.w & 2u) != 0u;
     if (rev_depth <= 0.000001) {
         let sky_raw = textureSampleLevel(sky_view_tex, linear_sampler, in.uv, 0.0).rgb;
-        var sky_lin = select(srgb_to_linear(sky_raw), sky_raw, u.light_flags.w > 0u);
-        let luma = dot(sky_lin, vec3<f32>(0.2126, 0.7152, 0.0722));
-        if (luma > 0.85) {
-            sky_lin = sky_lin * (1.0 + (luma - 0.85) * 4.0);
+        var sky_lin = select(srgb_to_linear(sky_raw), sky_raw, sky_is_srgb);
+        if (strategic_map) {
+            // In strategic M/G/P views, replace bright sky void behind unloaded chunks on downward
+            // rays with a neutral muted map backdrop (matching Java's dark unloaded tile margin).
+            let far_pos = unproject_relative(in.uv, 0.0001);
+            let ray_dir = normalize(far_pos - u.camera_offset_time.xyz);
+            let below_horizon = smoothstep(0.02, -0.05, ray_dir.y);
+            let day_f = clamp(u.sun_color_day.w, 0.0, 1.0);
+            let void_col = vec3<f32>(0.028, 0.044, 0.016) * mix(0.18, 1.0, day_f);
+            sky_lin = mix(sky_lin, void_col, below_horizon);
+        } else {
+            let luma = dot(sky_lin, vec3<f32>(0.2126, 0.7152, 0.0722));
+            if (luma > 0.85) {
+                sky_lin = sky_lin * (1.0 + (luma - 0.85) * 4.0);
+            }
         }
         return vec4<f32>(sky_lin, 1.0);
     }
@@ -325,13 +338,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Warm voxel block lighting (torches, lamps, fires).
     let block_glow = vec3<f32>(1.15, 0.84, 0.52) * pow(block_light, 1.7) * 0.95;
 
-    // Subtle wetness-gated sun specular glint (respects pixel-art matte baseline when dry).
+    // Subtle wetness-gated sun specular glint (suppressed in strategic map to match Java Optics0.z=0).
     let half_sun = normalize(sun_dir + view_dir);
-    let sun_spec = pow(max(dot(n, half_sun), 0.0), mix(24.0, 64.0, wetness))
-        * mix(0.03, 0.22, wetness)
-        * sun_shadow
-        * sky_exposure
-        * day_factor;
+    let sun_spec = select(
+        pow(max(dot(n, half_sun), 0.0), mix(24.0, 64.0, wetness))
+            * mix(0.03, 0.22, wetness)
+            * sun_shadow
+            * sky_exposure
+            * day_factor,
+        0.0,
+        strategic_map,
+    );
 
     var hdr = albedo * (ambient + sun_direct + block_glow) + u.sun_color_day.rgb * sun_spec;
 

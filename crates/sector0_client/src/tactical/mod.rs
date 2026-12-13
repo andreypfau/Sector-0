@@ -80,8 +80,61 @@ pub fn world_to_screen_px(
 }
 use mcrs_minecraft_client_world::attack_input::AttackInput;
 use mcrs_minecraft_client_world::movement_input::MovementInput;
+use mcrs_minecraft_client_world::player_view::RequestedViewDistance;
 use mcrs_minecraft_client_world::screen::Screen;
 use mcrs_minecraft_gui_screen::ScreenStack;
+
+/// Matches Java `ArtilleryStrategicCamera.resolveStrategicPitchDeg`: smoothly steepens
+/// overhead camera pitch from `58°` (at `<= 72 m`) up to `85°` (at `340 m+`) so zoomed-out
+/// map/tablet views stay compact and covered by loaded chunks without horizon void corners.
+#[must_use]
+pub fn resolve_strategic_pitch_deg(altitude_m: f32) -> f32 {
+    if !altitude_m.is_finite() || altitude_m <= 72.0 {
+        return 58.0;
+    }
+    let u = ((altitude_m - 72.0) / 268.0).clamp(0.0, 1.0);
+    let smooth = u * u * (3.0 - 2.0 * u);
+    58.0 + (85.0 - 58.0) * smooth
+}
+
+/// Matches Java `ArtilleryStrategicCamera.computeRequiredStreamRadiusChunks`: computes the
+/// chunk radius (+3 chunk safety margin) needed to keep all four strategic viewport corners
+/// covered by loaded terrain at the given altitude, pitch, and aspect ratio.
+#[must_use]
+pub fn compute_required_stream_radius_chunks(altitude_m: f32, pitch_deg: f32, aspect: f32) -> u8 {
+    let alt = if altitude_m.is_finite() {
+        altitude_m.max(24.0)
+    } else {
+        64.0
+    };
+    let pitch_rad = if pitch_deg.is_finite() {
+        pitch_deg.clamp(20.0, 89.0).to_radians()
+    } else {
+        58.0_f32.to_radians()
+    };
+    let asp = if aspect.is_finite() {
+        aspect.clamp(1.0, 2.5)
+    } else {
+        16.0 / 9.0
+    };
+    let sin_p = pitch_rad.sin();
+    let cos_p = pitch_rad.cos();
+    let tan_half_v = (55.0_f32 * 0.5).to_radians().tan();
+    let tan_half_h = tan_half_v * asp;
+    let top_ray_y = -sin_p + tan_half_v * cos_p;
+    let top_ray_z = cos_p + tan_half_v * sin_p;
+    let t = alt / (-top_ray_y).max(0.10);
+    let horiz_from_cam = t * tan_half_h.hypot(top_ray_z);
+    let cam_back = if sin_p > 1e-4 {
+        alt * cos_p / sin_p
+    } else {
+        0.0
+    };
+    let horiz_from_focus = (t * tan_half_h).hypot(t * top_ray_z - cam_back);
+    let worst_horiz_m = horiz_from_cam.max(horiz_from_focus);
+    let chunks = (worst_horiz_m / 16.0).ceil() as i32 + 3;
+    chunks.clamp(12, 32) as u8
+}
 
 use crate::infantry::control::sync_infantry_visuals_and_fx;
 use crate::infantry::state::InfantryControlState;
@@ -236,6 +289,55 @@ fn suppress_foot_input_during_modals(
     }
 }
 
+/// Temporarily raises `RequestedViewDistance` while `M` or `P` strategic view is open
+/// (matching Java `ensureStrategicClientRenderDistance`) and restores the user's setting on close.
+fn sync_strategic_view_distance(
+    uav: Res<UavControlState>,
+    arty: Res<ArtilleryMapState>,
+    win_q: Query<&Window, With<PrimaryWindow>>,
+    mut req_vd: Option<ResMut<RequestedViewDistance>>,
+    mut saved_vd: Local<Option<u8>>,
+) {
+    let Some(ref mut req_vd) = req_vd else {
+        return;
+    };
+    let strategic_alt = if arty.open {
+        Some((
+            arty.altitude_m,
+            if arty.trajectory_view {
+                34.0
+            } else {
+                resolve_strategic_pitch_deg(arty.altitude_m)
+            },
+        ))
+    } else if uav.tablet_open {
+        Some((
+            uav.tablet_cam_alt_m,
+            resolve_strategic_pitch_deg(uav.tablet_cam_alt_m),
+        ))
+    } else {
+        None
+    };
+
+    if let Some((alt, pitch)) = strategic_alt {
+        let aspect = win_q
+            .iter()
+            .next()
+            .map(|w| w.width() / w.height().max(1.0))
+            .unwrap_or(16.0 / 9.0);
+        let needed = compute_required_stream_radius_chunks(alt, pitch, aspect);
+        let base = *saved_vd.get_or_insert(req_vd.0);
+        let target = base.max(needed).min(32);
+        if req_vd.0 < target {
+            req_vd.0 = target;
+        }
+    } else if let Some(prev) = saved_vd.take()
+        && req_vd.0 != prev
+    {
+        req_vd.0 = prev;
+    }
+}
+
 pub struct Sector0TacticalPlugin;
 
 impl Plugin for Sector0TacticalPlugin {
@@ -256,6 +358,7 @@ impl Plugin for Sector0TacticalPlugin {
                     handle_secondary_physics_events,
                     step_secondary_physics,
                     sync_uav_render_fx,
+                    sync_strategic_view_distance,
                 )
                     .chain()
                     .after(sync_infantry_visuals_and_fx),
@@ -297,5 +400,18 @@ mod tests {
         assert!((hit[0] - 10.0).abs() < 1e-2);
         assert!((hit[1] - (-60.0)).abs() < 1e-4);
         assert!((hit[2] - (-20.0)).abs() < 1e-2);
+    }
+
+    #[test]
+    fn strategic_pitch_steepens_and_stream_radius_covers_viewport() {
+        assert!((resolve_strategic_pitch_deg(64.0) - 58.0).abs() < 1e-4);
+        let p_185 = resolve_strategic_pitch_deg(185.0);
+        assert!(p_185 > 65.0 && p_185 < 75.0);
+        assert!((resolve_strategic_pitch_deg(400.0) - 85.0).abs() < 1e-4);
+
+        let r_low = compute_required_stream_radius_chunks(64.0, 58.0, 16.0 / 9.0);
+        let r_high = compute_required_stream_radius_chunks(185.0, p_185, 16.0 / 9.0);
+        assert!(r_low >= 12);
+        assert!(r_high >= r_low && r_high <= 32);
     }
 }

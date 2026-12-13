@@ -37,7 +37,10 @@ use crate::render::config::{OpticsMode, Sector0RenderConfig};
 use crate::tactical::artillery::{ArtilleryMapState, sample_sat_tile_ground_y};
 use crate::tactical::gear_ui::GearUiState;
 use crate::tactical::radio_ew::RadioEwState;
-use crate::tactical::{UiBtnStyle, UiRect, cursor_to_ground_plane, world_to_screen_px};
+use crate::tactical::{
+    UiBtnStyle, UiRect, compute_required_stream_radius_chunks, cursor_to_ground_plane,
+    resolve_strategic_pitch_deg, world_to_screen_px,
+};
 use crate::vehicle::camera::{dir_to_mc_yaw_pitch, mc_orientation, override_vehicle_camera};
 use crate::vehicle::control::{VehicleControlState, mc_look_dir};
 
@@ -350,7 +353,7 @@ pub struct UavControlState {
     pub opened_from_launcher_id: Option<u32>,
     pub saved_plans: HashMap<UavTabletSelection, SavedUavPlan>,
     pub view_center_throttle_s: f32,
-    pub last_view_center: Option<(i32, i32)>,
+    pub last_view_center: Option<(i32, i32, u8)>,
     pub carries_rq20_puma: bool,
     pub carries_uav_tablet: bool,
     /// Ground Launcher Control Deck (`E` when aiming at a deployed launcher).
@@ -673,8 +676,9 @@ pub fn compute_uav_tablet_camera(
     cam_yaw_deg: f32,
     cam_alt_m: f32,
 ) -> (DVec3, bevy::math::Quat) {
-    let pitch_rad = UAV_TABLET_PITCH_DEG.to_radians();
     let alt = cam_alt_m.clamp(UAV_TABLET_ALT_MIN_M, UAV_TABLET_ALT_MAX_M);
+    let pitch_deg = resolve_strategic_pitch_deg(alt);
+    let pitch_rad = pitch_deg.to_radians();
     let back_dist = alt / pitch_rad.tan();
     let yaw_rad = cam_yaw_deg.to_radians();
     let fwd_x = -yaw_rad.sin();
@@ -684,7 +688,7 @@ pub fn compute_uav_tablet_camera(
         ground_y + f64::from(alt),
         center_z - f64::from(fwd_z * back_dist),
     );
-    (pos, mc_orientation(cam_yaw_deg, UAV_TABLET_PITCH_DEG, 0.0))
+    (pos, mc_orientation(cam_yaw_deg, pitch_deg, 0.0))
 }
 
 /// Returns human-readable Russian disabled reason for launching the selected pre-launch UAV, or `None` if ready.
@@ -2363,24 +2367,28 @@ pub fn poll_uav_controls(
                 );
             }
 
-            // Stream chunks around strategic tablet view every 0.5s.
+            // Stream chunks around strategic tablet view immediately on open and on pan/zoom.
             uav.view_center_throttle_s += dt;
-            if uav.view_center_throttle_s >= 0.50 {
+            let cx = (uav.tablet_center_x / 16.0).floor() as i32;
+            let cz = (uav.tablet_center_z / 16.0).floor() as i32;
+            let pitch_deg = resolve_strategic_pitch_deg(uav.tablet_cam_alt_m);
+            let aspect = viewport_px.x / viewport_px.y.max(1.0);
+            let stream_radius =
+                compute_required_stream_radius_chunks(uav.tablet_cam_alt_m, pitch_deg, aspect);
+            if uav.last_view_center != Some((cx, cz, stream_radius))
+                && (uav.last_view_center.is_none() || uav.view_center_throttle_s >= 0.35)
+            {
                 uav.view_center_throttle_s = 0.0;
-                let cx = (uav.tablet_center_x / 16.0).floor() as i32;
-                let cz = (uav.tablet_center_z / 16.0).floor() as i32;
-                if uav.last_view_center != Some((cx, cz)) {
-                    uav.last_view_center = Some((cx, cz));
-                    let _ = send_sector0_client_message(
-                        &mut conn,
-                        &ClientMessage::StrategicViewCenter(StrategicViewCenterMsg {
-                            active: true,
-                            chunk_x: cx,
-                            chunk_z: cz,
-                            radius: 4,
-                        }),
-                    );
-                }
+                uav.last_view_center = Some((cx, cz, stream_radius));
+                let _ = send_sector0_client_message(
+                    &mut conn,
+                    &ClientMessage::StrategicViewCenter(StrategicViewCenterMsg {
+                        active: true,
+                        chunk_x: cx,
+                        chunk_z: cz,
+                        radius: stream_radius,
+                    }),
+                );
             }
         }
         return;

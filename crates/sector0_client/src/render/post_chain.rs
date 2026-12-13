@@ -68,6 +68,20 @@ pub(crate) struct ExtractedPostFrame {
     cam_world_y: f32,
     time_sec: f32,
     world_shown: bool,
+    strategic_map_active: bool,
+}
+
+/// Computes `optics_flags.y` bitmask (`bit0: enable_atm`, `bit1: strategic_map`).
+/// Strictly disables strategic map correction whenever any optics (FLIR/NVG) are active.
+#[inline]
+#[must_use]
+pub(crate) fn pack_post_optics_flags_y(
+    enable_atmosphere: bool,
+    strategic_map_active: bool,
+    optics: OpticsMode,
+) -> u32 {
+    let strategic_bit = u32::from(strategic_map_active && optics == OpticsMode::None);
+    u32::from(enable_atmosphere) | (strategic_bit << 1)
 }
 
 #[derive(Resource)]
@@ -115,6 +129,12 @@ fn extract_post_frame(main: Res<MainWorld>, mut extracted: ResMut<ExtractedPostF
     extracted.world_shown = main
         .get_resource::<mcrs_minecraft_gui_screen::WorldShown>()
         .is_none_or(|w| *w == mcrs_minecraft_gui_screen::WorldShown::Shown);
+    extracted.strategic_map_active = main
+        .get_resource::<crate::tactical::artillery::ArtilleryMapState>()
+        .is_some_and(|a| a.open)
+        || main
+            .get_resource::<crate::tactical::uav::UavControlState>()
+            .is_some_and(|u| u.tablet_open);
     if let Some(cfg) = main.get_resource::<Sector0RenderConfig>() {
         extracted.config = *cfg;
     }
@@ -458,9 +478,13 @@ pub(crate) fn run_post_chain(
     let target_format = target.main_texture_format();
     ensure_final_pipeline(wgpu_dev, &mut gpu, target_format);
 
+    let strategic_map =
+        extracted.strategic_map_active && extracted.config.optics == OpticsMode::None;
+
     // 1. Run true HDR Dual-Kawase bloom passes if enabled and HDR scene target is active.
     if plan.use_hdr_pipeline
         && plan.enable_bloom
+        && !strategic_map
         && let Some(hdr) = hdr_target.as_deref()
         && gpu.bloom_mips.len() == BLOOM_MIPS
     {
@@ -666,24 +690,40 @@ pub(crate) fn run_post_chain(
             sun_uv[0],
             sun_uv[1],
             sun_vis,
-            if plan.enable_godrays { 1.0 } else { 0.0 },
+            if plan.enable_godrays && !strategic_map {
+                1.0
+            } else {
+                0.0
+            },
         ],
         fog_color_density: [fog_rgb[0], fog_rgb[1], fog_rgb[2], 0.0032],
         weather_combat: [
             extracted.atm.rain_level,
             extracted.atm.combat_haze,
             extracted.atm.blast_dust_veil,
-            if plan.enable_bloom { 0.20 } else { 0.0 },
+            if plan.enable_bloom && !strategic_map {
+                0.20
+            } else {
+                0.0
+            },
         ],
-        status_fx: [
-            extracted.config.concussion_strength,
-            extracted.config.medical_desat,
-            extracted.config.uav_signal_noise,
-            extracted.config.scope_dof_strength,
-        ],
+        status_fx: if strategic_map {
+            [0.0; 4]
+        } else {
+            [
+                extracted.config.concussion_strength,
+                extracted.config.medical_desat,
+                extracted.config.uav_signal_noise,
+                extracted.config.scope_dof_strength,
+            ]
+        },
         optics_flags: [
             optics_code,
-            u32::from(plan.enable_atmosphere),
+            pack_post_optics_flags_y(
+                plan.enable_atmosphere,
+                extracted.strategic_map_active,
+                extracted.config.optics,
+            ),
             depth_copy.size.x,
             depth_copy.size.y,
         ],
@@ -827,5 +867,19 @@ mod tests {
         for s in tiny {
             assert!(s.x >= 1 && s.y >= 1);
         }
+    }
+
+    #[test]
+    fn test_strategic_map_post_flag_never_leaks_to_normal_or_flir() {
+        assert_eq!(
+            pack_post_optics_flags_y(true, false, OpticsMode::None),
+            0b01
+        );
+        assert_eq!(pack_post_optics_flags_y(true, true, OpticsMode::None), 0b11);
+        assert_eq!(
+            pack_post_optics_flags_y(true, true, OpticsMode::FlirWhiteHot),
+            0b01
+        );
+        assert_eq!(pack_post_optics_flags_y(true, true, OpticsMode::Nvg), 0b01);
     }
 }
