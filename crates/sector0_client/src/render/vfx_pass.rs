@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use bevy::core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT;
 use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
 use bevy::prelude::*;
@@ -11,8 +13,13 @@ use mcrs_minecraft_render::sky::ExtractedSky;
 use mcrs_minecraft_render::{DEPTH_COMPARE, FrameView, WorldPass};
 use mcrs_minecraft_volume::BlockVolume;
 use mcrs_voxel::BlockPos;
+use sector0_data::ModuleKind;
+use sector0_data::vehicle::EngineKind;
 use sector0_protocol::ServerMessage;
-use sector0_protocol::messages::{FLAG_BLOWOUT_VENTING, FLAG_FIRE_ACTIVE, ImpactKind};
+use sector0_protocol::messages::{
+    FLAG_BLOWOUT_VENTING, FLAG_ENGINE_DISABLED, FLAG_ESS_ACTIVE, FLAG_FIRE_ACTIVE,
+    FLAG_KNOCKED_OUT, FLAG_TURRET_DETACHED, ImpactKind,
+};
 
 use crate::protocol_bridge::{Sector0ClientWorldState, Sector0ServerEvent};
 use crate::render::atmosphere::Sector0AtmosphereState;
@@ -23,6 +30,7 @@ use crate::render::hdr_lighting::{Sector0HdrTarget, run_hdr_lighting};
 use crate::render::light_cluster::{DynamicLightInput, Sector0DynamicLights};
 use crate::render::water_pass::run_water_pass;
 use crate::tactical::physics::SecondaryPhysicsState;
+use crate::vehicle::catalog::VehicleSpecCatalog;
 
 pub const MAX_PARTICLES: usize = 16_384;
 
@@ -64,10 +72,32 @@ pub struct ActiveSmokeCloud {
     pub emit_accum_s: f32,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct VehicleVfxTrack {
+    pub prev_rpm: f32,
+    pub prev_vy: f32,
+    pub exhaust_accum_s: f32,
+    pub track_accum_s: f32,
+    pub fire_accum_s: f32,
+    pub wheel_cursor: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct BoreWispEmitter {
+    pub pos_world: [f64; 3],
+    pub dir: [f32; 3],
+    pub remaining_s: f32,
+    pub total_s: f32,
+    pub accum_s: f32,
+    pub is_cannon: bool,
+}
+
 #[derive(Resource, Default, Debug)]
 pub struct Sector0VfxPool {
     pub particles: Vec<Particle>,
     pub smoke_clouds: Vec<ActiveSmokeCloud>,
+    pub bore_wisps: Vec<BoreWispEmitter>,
+    pub vehicle_tracks: HashMap<u32, VehicleVfxTrack>,
     pub vehicle_fire_accum_s: f32,
     rng_state: u64,
 }
@@ -107,110 +137,141 @@ impl Sector0VfxPool {
         lights: Option<&mut Sector0DynamicLights>,
         decals: Option<&mut Sector0DecalStore>,
     ) {
-        let r = radius.clamp(0.8, 14.0);
-        // Bright HDR fireball core (values > 2.5 drive strong Kawase bloom!).
-        for _ in 0..14 {
-            let spread = r * 0.35;
+        let s = (radius / 2.5).clamp(0.55, 2.45);
+        // 1. Crisp pixelated fireball core (Java Sector0ParticleEmitter proportions, moderate HDR).
+        let fire_cnt = ((4.5 + 3.2 * s).round() as usize).clamp(4, 12);
+        for _ in 0..fire_cnt {
+            let spread = 0.55 * s;
             let part = Particle {
                 pos_world: [
                     pos[0] + f64::from(self.rand_signed() * spread),
-                    pos[1] + 0.6 + f64::from(self.next_rand() * spread),
+                    pos[1] + 0.45 + f64::from(self.next_rand() * spread * 0.9),
                     pos[2] + f64::from(self.rand_signed() * spread),
                 ],
                 vel: [
-                    self.rand_signed() * 2.4,
-                    1.5 + self.next_rand() * 3.5,
-                    self.rand_signed() * 2.4,
+                    self.rand_signed() * 2.2 * s,
+                    1.6 + self.next_rand() * 3.2 * s,
+                    self.rand_signed() * 2.2 * s,
                 ],
-                size: 0.7 + self.next_rand() * (r * 0.45),
-                grow_rate: 1.8,
-                color_hdr: [4.2, 1.9, 0.45],
-                alpha: 0.95,
+                size: (0.46 + self.next_rand() * 0.24) * s,
+                grow_rate: 1.65 * s,
+                color_hdr: [2.45, 1.05, 0.22],
+                alpha: 0.92,
                 kind: ParticleKind::Fireball,
                 rot_rad: self.next_rand() * std::f32::consts::TAU,
-                gravity: -0.6,
-                drag: 2.0,
+                gravity: -0.7,
+                drag: 2.4,
                 age: 0.0,
-                lifetime: 0.45 + self.next_rand() * 0.45,
-                soft_fade: 1.0,
+                lifetime: 0.28 + self.next_rand() * 0.24,
+                soft_fade: 0.8,
             };
             self.push(part);
         }
-        // Expanding shockwave ring
+        // 2. Expanding pixel-stepped shockwave ring.
         self.push(Particle {
-            pos_world: [pos[0], pos[1] + 0.5, pos[2]],
-            vel: [0.0, 0.2, 0.0],
-            size: r * 0.5,
-            grow_rate: r * 6.0,
-            color_hdr: [1.4, 1.25, 1.05],
-            alpha: 0.72,
+            pos_world: [pos[0], pos[1] + 0.45, pos[2]],
+            vel: [0.0, 0.15, 0.0],
+            size: 0.52 * s,
+            grow_rate: 7.5 * s,
+            color_hdr: [1.25, 1.12, 0.92],
+            alpha: 0.58,
             kind: ParticleKind::ShockRing,
             rot_rad: 0.0,
             gravity: 0.0,
             drag: 0.0,
             age: 0.0,
-            lifetime: 0.40,
-            soft_fade: 1.0,
+            lifetime: 0.36,
+            soft_fade: 0.8,
         });
-        // Billowing smoke plume
-        for _ in 0..24 {
+        // 3. Dark vertical ejecta plumes (Java: dark charcoal dirt/soot columns falling back down).
+        let ejecta_cnt = ((5.0 + 3.5 * s).round() as usize).clamp(5, 14);
+        for _ in 0..ejecta_cnt {
             let part = Particle {
                 pos_world: [
-                    pos[0] + f64::from(self.rand_signed() * r * 0.5),
-                    pos[1] + 0.8 + f64::from(self.next_rand() * r * 0.4),
-                    pos[2] + f64::from(self.rand_signed() * r * 0.5),
+                    pos[0] + f64::from(self.rand_signed() * 0.55 * s),
+                    pos[1] + 0.35,
+                    pos[2] + f64::from(self.rand_signed() * 0.55 * s),
                 ],
                 vel: [
-                    self.rand_signed() * 1.8,
-                    1.2 + self.next_rand() * 2.6,
-                    self.rand_signed() * 1.8,
+                    self.rand_signed() * 2.8 * s,
+                    (4.8 + self.next_rand() * 4.5) * s.sqrt(),
+                    self.rand_signed() * 2.8 * s,
                 ],
-                size: 0.9 + self.next_rand() * 1.1,
-                grow_rate: 1.4,
-                color_hdr: [0.14, 0.13, 0.12],
+                size: (0.48 + self.next_rand() * 0.35) * s,
+                grow_rate: 1.05 * s,
+                color_hdr: [0.11, 0.095, 0.08],
                 alpha: 0.82,
                 kind: ParticleKind::Smoke,
                 rot_rad: self.next_rand() * std::f32::consts::TAU,
-                gravity: -0.35,
-                drag: 1.1,
+                gravity: 2.2,
+                drag: 1.25,
                 age: 0.0,
-                lifetime: 2.2 + self.next_rand() * 2.0,
+                lifetime: 1.65 + self.next_rand() * 1.15,
+                soft_fade: 0.9,
+            };
+            self.push(part);
+        }
+        // 4. Rising dark-grey mushroom smoke plume (long lifetime, ease-out growth).
+        let smoke_cnt = ((9.0 + 5.0 * s).round() as usize).clamp(9, 20);
+        for _ in 0..smoke_cnt {
+            let shade = 0.09 + self.next_rand() * 0.07;
+            let part = Particle {
+                pos_world: [
+                    pos[0] + f64::from(self.rand_signed() * 0.8 * s),
+                    pos[1] + 0.75 + f64::from(self.next_rand() * 0.65 * s),
+                    pos[2] + f64::from(self.rand_signed() * 0.8 * s),
+                ],
+                vel: [
+                    self.rand_signed() * 1.4 * s,
+                    1.3 + self.next_rand() * 2.2 * s.sqrt(),
+                    self.rand_signed() * 1.4 * s,
+                ],
+                size: (0.68 + self.next_rand() * 0.42) * s,
+                grow_rate: 1.25 * s,
+                color_hdr: [shade, shade * 0.96, shade * 0.92],
+                alpha: 0.80,
+                kind: ParticleKind::Smoke,
+                rot_rad: self.next_rand() * std::f32::consts::TAU,
+                gravity: -0.35,
+                drag: 1.15,
+                age: 0.0,
+                lifetime: 4.5 + self.next_rand() * 3.5,
                 soft_fade: 1.0,
             };
             self.push(part);
         }
-        // Sparks + voxel dirt clods
-        for _ in 0..18 {
+        // 5. Ground dust skirt + sparks + voxel dirt clods.
+        for _ in 0..12 {
             let part = Particle {
-                pos_world: [pos[0], pos[1] + 0.4, pos[2]],
+                pos_world: [pos[0], pos[1] + 0.35, pos[2]],
                 vel: [
-                    self.rand_signed() * 8.5,
-                    4.0 + self.next_rand() * 8.0,
-                    self.rand_signed() * 8.5,
+                    self.rand_signed() * 7.5 * s.sqrt(),
+                    3.5 + self.next_rand() * 6.5 * s.sqrt(),
+                    self.rand_signed() * 7.5 * s.sqrt(),
                 ],
-                size: 0.22 + self.next_rand() * 0.18,
+                size: 0.14 + self.next_rand() * 0.12,
                 grow_rate: 0.0,
-                color_hdr: [5.5, 2.8, 0.8],
-                alpha: 1.0,
+                color_hdr: [2.8, 1.6, 0.45],
+                alpha: 0.95,
                 kind: ParticleKind::Spark,
                 rot_rad: self.next_rand() * std::f32::consts::TAU,
-                gravity: 14.0,
-                drag: 0.5,
+                gravity: 13.0,
+                drag: 0.6,
                 age: 0.0,
-                lifetime: 0.6 + self.next_rand() * 0.7,
+                lifetime: 0.45 + self.next_rand() * 0.45,
                 soft_fade: 0.0,
             };
             self.push(part);
         }
         for _ in 0..14 {
             let part = Particle {
-                pos_world: [pos[0], pos[1] + 0.3, pos[2]],
+                pos_world: [pos[0], pos[1] + 0.25, pos[2]],
                 vel: [
-                    self.rand_signed() * 5.5,
-                    3.5 + self.next_rand() * 6.5,
-                    self.rand_signed() * 5.5,
+                    self.rand_signed() * 5.2 * s.sqrt(),
+                    3.5 + self.next_rand() * 6.2 * s.sqrt(),
+                    self.rand_signed() * 5.2 * s.sqrt(),
                 ],
-                size: 0.14 + self.next_rand() * 0.12,
+                size: 0.10 + self.next_rand() * 0.09,
                 grow_rate: 0.0,
                 color_hdr: [0.16, 0.12, 0.08],
                 alpha: 1.0,
@@ -219,7 +280,7 @@ impl Sector0VfxPool {
                 gravity: 18.0,
                 drag: 0.2,
                 age: 0.0,
-                lifetime: 1.8 + self.next_rand() * 1.2,
+                lifetime: 1.4 + self.next_rand() * 1.0,
                 soft_fade: 0.0,
             };
             self.push(part);
@@ -228,16 +289,204 @@ impl Sector0VfxPool {
         if let Some(lights) = lights {
             lights.push_transient(
                 DynamicLightInput::point(
-                    [pos[0], pos[1] + 1.4, pos[2]],
-                    r * 6.5,
-                    [1.0, 0.58, 0.20],
-                    14.0,
+                    [pos[0], pos[1] + 1.2, pos[2]],
+                    (18.0 + 12.0 * s).clamp(16.0, 48.0),
+                    [1.0, 0.56, 0.18],
+                    6.5 + 3.0 * s,
                 ),
-                0.75,
+                0.28,
             );
         }
         if let Some(decals) = decals {
-            decals.push_scorch(pos, r * 0.85);
+            decals.push_scorch(pos, (radius * 0.8).clamp(0.8, 6.0));
+        }
+    }
+
+    /// Kinetic (non-HE) impact: APFSDS dart geyser/armor flash or compact MG dust/spark puff.
+    pub fn spawn_kinetic_impact(
+        &mut self,
+        pos: [f64; 3],
+        normal_raw: [f32; 3],
+        caliber_mm: f32,
+        hit_vehicle: bool,
+        lights: Option<&mut Sector0DynamicLights>,
+    ) {
+        let n = Vec3::from_array(normal_raw).normalize_or(Vec3::Y);
+        if caliber_mm < 20.0 {
+            // 7.62mm / 12.7mm coax & RCWS MG: tiny compact dust/spark puff only (never an explosion!).
+            let s = (caliber_mm / 12.7).clamp(0.55, 1.15);
+            for _ in 0..2 {
+                let p = Particle {
+                    pos_world: pos,
+                    vel: [
+                        n.x * 1.4 + self.rand_signed() * 0.9,
+                        n.y * 1.4 + 0.5 + self.next_rand() * 0.8,
+                        n.z * 1.4 + self.rand_signed() * 0.9,
+                    ],
+                    size: 0.16 * s,
+                    grow_rate: 0.55 * s,
+                    color_hdr: if hit_vehicle {
+                        [0.32, 0.31, 0.30]
+                    } else {
+                        [0.36, 0.31, 0.24]
+                    },
+                    alpha: 0.52,
+                    kind: ParticleKind::Smoke,
+                    rot_rad: self.next_rand() * std::f32::consts::TAU,
+                    gravity: 0.8,
+                    drag: 2.2,
+                    age: 0.0,
+                    lifetime: 0.55 + self.next_rand() * 0.35,
+                    soft_fade: 0.35,
+                };
+                self.push(p);
+            }
+            for _ in 0..(if hit_vehicle { 6 } else { 3 }) {
+                let p = Particle {
+                    pos_world: pos,
+                    vel: [
+                        n.x * 3.8 + self.rand_signed() * 2.6,
+                        n.y * 3.8 + 1.2 + self.next_rand() * 2.2,
+                        n.z * 3.8 + self.rand_signed() * 2.6,
+                    ],
+                    size: 0.055 * s,
+                    grow_rate: 0.0,
+                    color_hdr: [2.8, 1.85, 0.55],
+                    alpha: 0.92,
+                    kind: ParticleKind::Spark,
+                    rot_rad: self.next_rand() * std::f32::consts::TAU,
+                    gravity: 11.0,
+                    drag: 0.9,
+                    age: 0.0,
+                    lifetime: 0.18 + self.next_rand() * 0.16,
+                    soft_fade: 0.1,
+                };
+                self.push(p);
+            }
+            return;
+        }
+
+        // >= 20mm kinetic (e.g. 120mm M829A4 APFSDS): crisp armor flash + sparks on vehicle,
+        // or zero-fire dirt geyser + clods on terrain (matching Java Sector0ParticleEmitter).
+        let big = caliber_mm >= 40.0;
+        if hit_vehicle {
+            let part = Particle {
+                pos_world: pos,
+                vel: (n * 0.6).to_array(),
+                size: if big { 0.42 } else { 0.24 },
+                grow_rate: if big { 1.4 } else { 0.8 },
+                color_hdr: [2.4, 1.45, 0.45],
+                alpha: 0.92,
+                kind: ParticleKind::Fireball,
+                rot_rad: self.next_rand() * std::f32::consts::TAU,
+                gravity: 0.0,
+                drag: 3.0,
+                age: 0.0,
+                lifetime: if big { 0.16 } else { 0.11 },
+                soft_fade: 0.4,
+            };
+            self.push(part);
+            for _ in 0..(if big { 14 } else { 8 }) {
+                let p = Particle {
+                    pos_world: pos,
+                    vel: [
+                        n.x * 6.5 + self.rand_signed() * 4.5,
+                        n.y * 6.5 + 1.8 + self.next_rand() * 4.0,
+                        n.z * 6.5 + self.rand_signed() * 4.5,
+                    ],
+                    size: if big { 0.09 } else { 0.06 },
+                    grow_rate: 0.0,
+                    color_hdr: [3.0, 1.9, 0.55],
+                    alpha: 0.95,
+                    kind: ParticleKind::Spark,
+                    rot_rad: self.next_rand() * std::f32::consts::TAU,
+                    gravity: 11.0,
+                    drag: 0.7,
+                    age: 0.0,
+                    lifetime: 0.28 + self.next_rand() * 0.26,
+                    soft_fade: 0.15,
+                };
+                self.push(p);
+            }
+            for _ in 0..(if big { 6 } else { 3 }) {
+                let p = Particle {
+                    pos_world: pos,
+                    vel: [
+                        n.x * 1.6 + self.rand_signed() * 1.4,
+                        1.0 + self.next_rand() * 1.8,
+                        n.z * 1.6 + self.rand_signed() * 1.4,
+                    ],
+                    size: if big { 0.36 } else { 0.22 },
+                    grow_rate: if big { 0.95 } else { 0.55 },
+                    color_hdr: [0.16, 0.15, 0.14],
+                    alpha: 0.72,
+                    kind: ParticleKind::Smoke,
+                    rot_rad: self.next_rand() * std::f32::consts::TAU,
+                    gravity: -0.25,
+                    drag: 1.4,
+                    age: 0.0,
+                    lifetime: 1.5 + self.next_rand() * 1.0,
+                    soft_fade: 0.7,
+                };
+                self.push(p);
+            }
+            if big && let Some(lights) = lights {
+                lights.push_transient(
+                    DynamicLightInput::point(pos, 14.0, [1.0, 0.68, 0.28], 5.0),
+                    0.14,
+                );
+            }
+        } else {
+            // Kinetic terrain hit (zero fireball): dirt geyser + dust + flying clods.
+            let geyser_cnt = if big { 6 } else { 4 };
+            for _ in 0..geyser_cnt {
+                let p = Particle {
+                    pos_world: [
+                        pos[0] + f64::from(self.rand_signed() * 0.35),
+                        pos[1] + 0.25,
+                        pos[2] + f64::from(self.rand_signed() * 0.35),
+                    ],
+                    vel: [
+                        n.x * 2.0 + self.rand_signed() * 1.8,
+                        (if big { 4.2 } else { 2.4 }) + self.next_rand() * 2.8,
+                        n.z * 2.0 + self.rand_signed() * 1.8,
+                    ],
+                    size: if big { 0.42 } else { 0.26 },
+                    grow_rate: if big { 0.95 } else { 0.55 },
+                    color_hdr: [0.24, 0.19, 0.13],
+                    alpha: 0.68,
+                    kind: ParticleKind::Smoke,
+                    rot_rad: self.next_rand() * std::f32::consts::TAU,
+                    gravity: 2.2,
+                    drag: 1.4,
+                    age: 0.0,
+                    lifetime: 1.4 + self.next_rand() * 0.9,
+                    soft_fade: 0.7,
+                };
+                self.push(p);
+            }
+            for _ in 0..(if big { 12 } else { 6 }) {
+                let p = Particle {
+                    pos_world: [pos[0], pos[1] + 0.2, pos[2]],
+                    vel: [
+                        n.x * 3.5 + self.rand_signed() * 3.8,
+                        2.8 + self.next_rand() * 4.5,
+                        n.z * 3.5 + self.rand_signed() * 3.8,
+                    ],
+                    size: 0.08 + self.next_rand() * 0.06,
+                    grow_rate: 0.0,
+                    color_hdr: [0.18, 0.13, 0.09],
+                    alpha: 1.0,
+                    kind: ParticleKind::VoxelClod,
+                    rot_rad: self.next_rand() * std::f32::consts::TAU,
+                    gravity: 16.0,
+                    drag: 0.25,
+                    age: 0.0,
+                    lifetime: 1.1 + self.next_rand() * 0.7,
+                    soft_fade: 0.0,
+                };
+                self.push(p);
+            }
         }
     }
 
@@ -285,255 +534,318 @@ impl Sector0VfxPool {
         let rot = self.next_rand() * std::f32::consts::TAU;
 
         if caliber_mm >= 35.0 {
-            let scale = (caliber_mm / 120.0).clamp(0.55, 1.45);
-            // 1. Directional forward cannon flame jet (additive, zero rectangular slab).
+            let scale = (caliber_mm / 120.0).clamp(0.55, 1.35);
+            // 1. Crisp directional cannon flame jet (Java proportions: compact, controlled HDR so bloom doesn't white-out).
             let jet_pos = [
-                pos[0] + f64::from(dir.x * 1.35 * scale),
-                pos[1] + f64::from(dir.y * 1.35 * scale),
-                pos[2] + f64::from(dir.z * 1.35 * scale),
+                pos[0] + f64::from(dir.x * 0.95 * scale),
+                pos[1] + f64::from(dir.y * 0.95 * scale),
+                pos[2] + f64::from(dir.z * 0.95 * scale),
             ];
             self.push(Particle {
                 pos_world: jet_pos,
-                vel: (dir * (1.8 * scale)).to_array(),
-                size: 0.58 * scale,
-                grow_rate: 1.4 * scale,
-                color_hdr: [6.2, 3.2, 0.9],
-                alpha: 0.95,
+                vel: (dir * (1.55 * scale)).to_array(),
+                size: 0.34 * scale,
+                grow_rate: 0.75 * scale,
+                color_hdr: [2.35, 1.28, 0.32],
+                alpha: 0.94,
                 kind: ParticleKind::FlameJet,
                 rot_rad: rot,
                 gravity: 0.0,
-                drag: 2.0,
+                drag: 2.4,
                 age: 0.0,
-                lifetime: 0.11,
-                soft_fade: 0.6,
+                lifetime: 0.12,
+                soft_fade: 0.45,
             });
-            // 2. Two angled side muzzle-brake flame petals (left & right).
+            // 2. Two angled side muzzle-brake petals (left & right, Java sideFinRadiusM).
             for sign in [-1.0_f32, 1.0_f32] {
                 let petal_dir = (right * sign * 0.92 + dir * 0.39).normalize_or(right * sign);
                 let p_pos = [
-                    pos[0] + f64::from(petal_dir.x * 0.72 * scale),
-                    pos[1] + f64::from(petal_dir.y * 0.72 * scale),
-                    pos[2] + f64::from(petal_dir.z * 0.72 * scale),
+                    pos[0] + f64::from((dir * 0.32 + petal_dir * 0.48).x * scale),
+                    pos[1] + f64::from((dir * 0.32 + petal_dir * 0.48).y * scale),
+                    pos[2] + f64::from((dir * 0.32 + petal_dir * 0.48).z * scale),
                 ];
                 self.push(Particle {
                     pos_world: p_pos,
-                    vel: (petal_dir * (1.15 * scale)).to_array(),
-                    size: 0.36 * scale,
-                    grow_rate: 1.1 * scale,
-                    color_hdr: [5.0, 2.2, 0.55],
+                    vel: (petal_dir * (0.95 * scale)).to_array(),
+                    size: 0.24 * scale,
+                    grow_rate: 0.65 * scale,
+                    color_hdr: [2.05, 0.96, 0.22],
                     alpha: 0.88,
                     kind: ParticleKind::FlameJet,
                     rot_rad: rot + sign * 1.3,
                     gravity: 0.0,
-                    drag: 2.5,
+                    drag: 2.6,
                     age: 0.0,
-                    lifetime: 0.09,
-                    soft_fade: 0.5,
+                    lifetime: 0.10,
+                    soft_fade: 0.4,
                 });
             }
-            // 3. Compact hot incandescent throat glow at muzzle exit.
+            // 3. Compact incandescent throat flash + 3 forward pixel fireballs (Java 0.26..0.44m, 0.12..0.18s).
+            self.push(Particle {
+                pos_world: [
+                    pos[0] + f64::from(dir.x * 0.30 * scale),
+                    pos[1] + f64::from(dir.y * 0.30 * scale),
+                    pos[2] + f64::from(dir.z * 0.30 * scale),
+                ],
+                vel: (dir * 1.0).to_array(),
+                size: 0.28 * scale,
+                grow_rate: 0.95 * scale,
+                color_hdr: [2.25, 1.32, 0.38],
+                alpha: 0.88,
+                kind: ParticleKind::Fireball,
+                rot_rad: rot,
+                gravity: 0.0,
+                drag: 3.8,
+                age: 0.0,
+                lifetime: 0.11,
+                soft_fade: 0.35,
+            });
+            for i in 0..3 {
+                let d_off = (0.36 + i as f32 * 0.30) * scale;
+                let part = Particle {
+                    pos_world: [
+                        pos[0] + f64::from(dir.x * d_off),
+                        pos[1] + f64::from(dir.y * d_off),
+                        pos[2] + f64::from(dir.z * d_off),
+                    ],
+                    vel: (dir * (4.2 + self.next_rand() * 2.8) + right * self.rand_signed() * 0.65)
+                        .to_array(),
+                    size: (0.20 + self.next_rand() * 0.10) * scale,
+                    grow_rate: 0.95 * scale,
+                    color_hdr: [2.05, 0.88, 0.20],
+                    alpha: 0.80,
+                    kind: ParticleKind::Fireball,
+                    rot_rad: self.next_rand() * std::f32::consts::TAU,
+                    gravity: 0.0,
+                    drag: 4.5,
+                    age: 0.0,
+                    lifetime: 0.13 + self.next_rand() * 0.06,
+                    soft_fade: 0.4,
+                };
+                self.push(part);
+            }
+            // 4. Compact expanding shockwave ring (Java 0.32 -> 1.8m, 0.18s).
+            self.push(Particle {
+                pos_world: [
+                    pos[0] + f64::from(dir.x * 0.50 * scale),
+                    pos[1] + f64::from(dir.y * 0.50 * scale),
+                    pos[2] + f64::from(dir.z * 0.50 * scale),
+                ],
+                vel: (dir * 1.2).to_array(),
+                size: 0.30 * scale,
+                grow_rate: 6.4 * scale,
+                color_hdr: [1.15, 1.02, 0.84],
+                alpha: 0.38,
+                kind: ParticleKind::ShockRing,
+                rot_rad: 0.0,
+                gravity: 0.0,
+                drag: 1.8,
+                age: 0.0,
+                lifetime: 0.18,
+                soft_fade: 0.45,
+            });
+            // 5. 10 compact radial+forward voxel gunsmoke puffs (Java: ~0.26 -> ~1.05m radius = ~2.1m diameter).
+            for i in 0..10 {
+                let ang = (i as f32 / 10.0) * std::f32::consts::TAU + self.rand_signed() * 0.22;
+                let radial = right * ang.cos() + up * ang.sin();
+                let v =
+                    dir * (2.2 + self.next_rand() * 2.8) + radial * (1.8 + self.next_rand() * 1.4);
+                let s_pos = [
+                    pos[0] + f64::from((dir * 0.35 + radial * 0.22).x * scale),
+                    pos[1] + f64::from((dir * 0.35 + radial * 0.22).y * scale),
+                    pos[2] + f64::from((dir * 0.35 + radial * 0.22).z * scale),
+                ];
+                let shade = 0.36 + self.next_rand() * 0.14;
+                let part = Particle {
+                    pos_world: s_pos,
+                    vel: v.to_array(),
+                    size: (0.24 + self.next_rand() * 0.12) * scale,
+                    grow_rate: 0.52 * scale,
+                    color_hdr: [shade * 1.04, shade, shade * 0.94],
+                    alpha: 0.56,
+                    kind: ParticleKind::Smoke,
+                    rot_rad: self.next_rand() * std::f32::consts::TAU,
+                    gravity: -0.35,
+                    drag: 2.55,
+                    age: 0.0,
+                    lifetime: 1.35 + self.next_rand() * 0.65,
+                    soft_fade: 0.70,
+                };
+                self.push(part);
+            }
+            // 6. Ground overpressure dust ring + dirt clods kicked up below barrel.
+            for i in 0..8 {
+                let ang = (i as f32 / 8.0) * std::f32::consts::TAU + self.rand_signed() * 0.25;
+                let out = Vec3::new(ang.cos(), 0.14, ang.sin());
+                let d_pos = [
+                    pos[0] + f64::from(dir.x * 1.4 + out.x * 0.85),
+                    pos[1] - 1.55,
+                    pos[2] + f64::from(dir.z * 1.4 + out.z * 0.85),
+                ];
+                let part = Particle {
+                    pos_world: d_pos,
+                    vel: (out * (3.2 + self.next_rand() * 2.2) + Vec3::Y * 0.50).to_array(),
+                    size: (0.28 + self.next_rand() * 0.12) * scale,
+                    grow_rate: 0.48 * scale,
+                    color_hdr: [0.34, 0.28, 0.21],
+                    alpha: 0.44,
+                    kind: ParticleKind::Smoke,
+                    rot_rad: self.next_rand() * std::f32::consts::TAU,
+                    gravity: -0.12,
+                    drag: 2.0,
+                    age: 0.0,
+                    lifetime: 1.20 + self.next_rand() * 0.55,
+                    soft_fade: 0.75,
+                };
+                self.push(part);
+            }
+            for _ in 0..8 {
+                let ang = self.next_rand() * std::f32::consts::TAU;
+                let p = Particle {
+                    pos_world: [
+                        pos[0] + f64::from(dir.x * 1.3 + ang.cos() * 0.8),
+                        pos[1] - 1.45,
+                        pos[2] + f64::from(dir.z * 1.3 + ang.sin() * 0.8),
+                    ],
+                    vel: [
+                        ang.cos() * (3.2 + self.next_rand() * 2.8),
+                        2.0 + self.next_rand() * 3.0,
+                        ang.sin() * (3.2 + self.next_rand() * 2.8),
+                    ],
+                    size: 0.07 + self.next_rand() * 0.04,
+                    grow_rate: 0.0,
+                    color_hdr: [0.19, 0.14, 0.09],
+                    alpha: 1.0,
+                    kind: ParticleKind::VoxelClod,
+                    rot_rad: self.next_rand() * std::f32::consts::TAU,
+                    gravity: 16.0,
+                    drag: 0.25,
+                    age: 0.0,
+                    lifetime: 0.9 + self.next_rand() * 0.5,
+                    soft_fade: 0.0,
+                };
+                self.push(p);
+            }
+            // 7. Hot propellant embers + queue 2.5s post-shot bore-evacuator wisps.
+            for _ in 0..6 {
+                let v = dir * (8.5 + self.next_rand() * 7.5)
+                    + right * (self.rand_signed() * 3.0)
+                    + up * (self.rand_signed() * 2.2 + 0.7);
+                let part = Particle {
+                    pos_world: pos,
+                    vel: v.to_array(),
+                    size: 0.11 + self.next_rand() * 0.08,
+                    grow_rate: 0.0,
+                    color_hdr: [2.8, 1.55, 0.45],
+                    alpha: 0.94,
+                    kind: ParticleKind::Spark,
+                    rot_rad: self.next_rand() * std::f32::consts::TAU,
+                    gravity: 9.0,
+                    drag: 1.2,
+                    age: 0.0,
+                    lifetime: 0.25 + self.next_rand() * 0.22,
+                    soft_fade: 0.2,
+                };
+                self.push(part);
+            }
+            if self.bore_wisps.len() < 16 {
+                self.bore_wisps.push(BoreWispEmitter {
+                    pos_world: pos,
+                    dir: dir.to_array(),
+                    remaining_s: 2.5,
+                    total_s: 2.5,
+                    accum_s: 0.0,
+                    is_cannon: true,
+                });
+            }
+            if let Some(lights) = lights {
+                lights.push_transient(
+                    DynamicLightInput::point(pos, 22.0 * scale, [1.0, 0.68, 0.28], 7.5),
+                    0.13,
+                );
+            }
+        } else {
+            // Coaxial / RCWS MG (7.62mm / 12.7mm / 14.5mm): compact crisp pixel flash + 1 wisp + sparks.
+            let mg_scale = if caliber_mm >= 10.0 { 1.12 } else { 0.85 };
+            let jet_pos = [
+                pos[0] + f64::from(dir.x * 0.28 * mg_scale),
+                pos[1] + f64::from(dir.y * 0.28 * mg_scale),
+                pos[2] + f64::from(dir.z * 0.28 * mg_scale),
+            ];
+            self.push(Particle {
+                pos_world: jet_pos,
+                vel: (dir * (0.42 * mg_scale)).to_array(),
+                size: 0.14 * mg_scale,
+                grow_rate: 0.35,
+                color_hdr: [2.45, 1.45, 0.42],
+                alpha: 0.94,
+                kind: ParticleKind::FlameJet,
+                rot_rad: rot,
+                gravity: 0.0,
+                drag: 2.2,
+                age: 0.0,
+                lifetime: 0.08,
+                soft_fade: 0.18,
+            });
             self.push(Particle {
                 pos_world: pos,
-                vel: (dir * 0.4).to_array(),
-                size: 0.62 * scale,
-                grow_rate: 2.0 * scale,
-                color_hdr: [5.8, 2.9, 0.85],
+                vel: (dir * 0.18).to_array(),
+                size: 0.20 * mg_scale,
+                grow_rate: 1.6 * mg_scale,
+                color_hdr: [2.4, 1.35, 0.38],
                 alpha: 0.92,
                 kind: ParticleKind::Fireball,
                 rot_rad: rot,
                 gravity: 0.0,
                 drag: 3.0,
                 age: 0.0,
-                lifetime: 0.11,
-                soft_fade: 0.5,
+                lifetime: 0.095,
+                soft_fade: 0.18,
             });
-            // 4. Expanding blast shockwave ring around muzzle.
-            self.push(Particle {
-                pos_world: [
-                    pos[0] + f64::from(dir.x * 0.45 * scale),
-                    pos[1] + f64::from(dir.y * 0.45 * scale),
-                    pos[2] + f64::from(dir.z * 0.45 * scale),
-                ],
-                vel: (dir * 1.5).to_array(),
-                size: 0.45 * scale,
-                grow_rate: 11.5 * scale,
-                color_hdr: [1.35, 1.18, 0.95],
-                alpha: 0.48,
-                kind: ParticleKind::ShockRing,
-                rot_rad: 0.0,
-                gravity: 0.0,
-                drag: 1.5,
-                age: 0.0,
-                lifetime: 0.18,
-                soft_fade: 0.6,
-            });
-            // 5. 10 radial gunsmoke puffs expanding sideways & forward from barrel exit.
-            for i in 0..10 {
-                let ang = (i as f32 / 10.0) * std::f32::consts::TAU + self.rand_signed() * 0.25;
-                let radial = right * ang.cos() + up * ang.sin();
-                let v =
-                    dir * (2.6 + self.next_rand() * 2.8) + radial * (1.8 + self.next_rand() * 1.6);
-                let s_pos = [
-                    pos[0] + f64::from((dir * 0.5 + radial * 0.35).x * scale),
-                    pos[1] + f64::from((dir * 0.5 + radial * 0.35).y * scale),
-                    pos[2] + f64::from((dir * 0.5 + radial * 0.35).z * scale),
-                ];
-                let shade = 0.34 + self.next_rand() * 0.12;
-                let part = Particle {
-                    pos_world: s_pos,
-                    vel: v.to_array(),
-                    size: (0.52 + self.next_rand() * 0.35) * scale,
-                    grow_rate: 1.45 * scale,
-                    color_hdr: [shade * 1.04, shade, shade * 0.95],
-                    alpha: 0.54,
-                    kind: ParticleKind::Smoke,
-                    rot_rad: self.next_rand() * std::f32::consts::TAU,
-                    gravity: -0.22,
-                    drag: 1.85,
-                    age: 0.0,
-                    lifetime: 0.95 + self.next_rand() * 0.75,
-                    soft_fade: 0.9,
-                };
-                self.push(part);
-            }
-            // 6. Ground overpressure dust ring kicked up below barrel.
-            for i in 0..6 {
-                let ang = (i as f32 / 6.0) * std::f32::consts::TAU + self.rand_signed() * 0.3;
-                let out = Vec3::new(ang.cos(), 0.15, ang.sin());
-                let d_pos = [
-                    pos[0] + f64::from(dir.x * 1.6 + out.x * 1.4),
-                    pos[1] - 1.55,
-                    pos[2] + f64::from(dir.z * 1.6 + out.z * 1.4),
-                ];
-                let part = Particle {
-                    pos_world: d_pos,
-                    vel: (out * (2.4 + self.next_rand() * 1.8) + Vec3::Y * 0.6).to_array(),
-                    size: (0.85 + self.next_rand() * 0.45) * scale,
-                    grow_rate: 1.25 * scale,
-                    color_hdr: [0.42, 0.38, 0.31],
-                    alpha: 0.36,
-                    kind: ParticleKind::Smoke,
-                    rot_rad: self.next_rand() * std::f32::consts::TAU,
-                    gravity: -0.08,
-                    drag: 1.5,
-                    age: 0.0,
-                    lifetime: 1.3 + self.next_rand() * 0.85,
-                    soft_fade: 1.1,
-                };
-                self.push(part);
-            }
-            // 7. Hot propellant embers.
-            for _ in 0..6 {
-                let v = dir * (9.0 + self.next_rand() * 8.0)
-                    + right * (self.rand_signed() * 3.5)
-                    + up * (self.rand_signed() * 2.5 + 0.8);
-                let part = Particle {
-                    pos_world: pos,
-                    vel: v.to_array(),
-                    size: 0.14 + self.next_rand() * 0.10,
-                    grow_rate: 0.0,
-                    color_hdr: [6.0, 3.0, 0.85],
-                    alpha: 0.95,
-                    kind: ParticleKind::Spark,
-                    rot_rad: self.next_rand() * std::f32::consts::TAU,
-                    gravity: 9.0,
-                    drag: 1.2,
-                    age: 0.0,
-                    lifetime: 0.28 + self.next_rand() * 0.25,
-                    soft_fade: 0.2,
-                };
-                self.push(part);
-            }
-            if let Some(lights) = lights {
-                lights.push_transient(
-                    DynamicLightInput::point(pos, 24.0 * scale, [1.0, 0.70, 0.30], 11.0),
-                    0.14,
-                );
-            }
-        } else {
-            // Coaxial / RCWS MG (7.62mm / 12.7mm / 14.5mm): crisp flash fin + wisp + sparks.
-            let mg_scale = (caliber_mm / 12.7).clamp(0.55, 1.35);
-            let jet_pos = [
-                pos[0] + f64::from(dir.x * 0.32 * mg_scale),
-                pos[1] + f64::from(dir.y * 0.32 * mg_scale),
-                pos[2] + f64::from(dir.z * 0.32 * mg_scale),
-            ];
-            self.push(Particle {
-                pos_world: jet_pos,
-                vel: (dir * (0.48 * mg_scale)).to_array(),
-                size: 0.16 * mg_scale,
-                grow_rate: 0.4,
-                color_hdr: [5.8, 3.2, 0.95],
-                alpha: 0.95,
-                kind: ParticleKind::FlameJet,
-                rot_rad: rot,
-                gravity: 0.0,
-                drag: 2.0,
-                age: 0.0,
-                lifetime: 0.055,
-                soft_fade: 0.2,
-            });
-            self.push(Particle {
+            let s_vel = dir * (1.2 + self.next_rand() * 0.8)
+                + right * (self.rand_signed() * 0.45)
+                + Vec3::Y * 0.35;
+            let part = Particle {
                 pos_world: pos,
-                vel: (dir * 0.2).to_array(),
-                size: 0.19 * mg_scale,
-                grow_rate: 0.5,
-                color_hdr: [5.2, 2.8, 0.85],
-                alpha: 0.88,
-                kind: ParticleKind::Fireball,
-                rot_rad: rot,
-                gravity: 0.0,
-                drag: 3.0,
+                vel: s_vel.to_array(),
+                size: 0.16 * mg_scale,
+                grow_rate: 0.92 * mg_scale,
+                color_hdr: [0.44, 0.43, 0.41],
+                alpha: 0.46,
+                kind: ParticleKind::Smoke,
+                rot_rad: self.next_rand() * std::f32::consts::TAU,
+                gravity: -0.22,
+                drag: 2.2,
                 age: 0.0,
-                lifetime: 0.05,
-                soft_fade: 0.2,
-            });
+                lifetime: 0.65,
+                soft_fade: 0.4,
+            };
+            self.push(part);
             for _ in 0..2 {
-                let s_vel = dir * (1.2 + self.next_rand() * 0.8)
-                    + right * (self.rand_signed() * 0.5)
-                    + Vec3::Y * 0.35;
-                let part = Particle {
-                    pos_world: pos,
-                    vel: s_vel.to_array(),
-                    size: 0.16 * mg_scale,
-                    grow_rate: 0.65,
-                    color_hdr: [0.46, 0.45, 0.43],
-                    alpha: 0.34,
-                    kind: ParticleKind::Smoke,
-                    rot_rad: self.next_rand() * std::f32::consts::TAU,
-                    gravity: -0.18,
-                    drag: 2.2,
-                    age: 0.0,
-                    lifetime: 0.42 + self.next_rand() * 0.25,
-                    soft_fade: 0.4,
-                };
-                self.push(part);
-            }
-            for _ in 0..2 {
-                let v = dir * (6.0 + self.next_rand() * 4.0)
+                let v = dir * (6.5 + self.next_rand() * 4.5)
                     + right * (self.rand_signed() * 1.4)
                     + up * (self.rand_signed() * 1.2);
                 let part = Particle {
                     pos_world: pos,
                     vel: v.to_array(),
-                    size: 0.06,
+                    size: 0.055,
                     grow_rate: 0.0,
-                    color_hdr: [5.5, 3.0, 0.9],
+                    color_hdr: [2.8, 1.8, 0.55],
                     alpha: 0.95,
                     kind: ParticleKind::Spark,
                     rot_rad: rot,
                     gravity: 9.5,
                     drag: 1.0,
                     age: 0.0,
-                    lifetime: 0.14 + self.next_rand() * 0.10,
+                    lifetime: 0.14 + self.next_rand() * 0.06,
                     soft_fade: 0.1,
                 };
                 self.push(part);
             }
             if let Some(lights) = lights {
                 lights.push_transient(
-                    DynamicLightInput::point(pos, 8.5 * mg_scale, [1.0, 0.72, 0.35], 3.8),
-                    0.055,
+                    DynamicLightInput::point(pos, 7.5 * mg_scale, [1.0, 0.72, 0.35], 3.2),
+                    0.075,
                 );
             }
         }
@@ -566,7 +878,14 @@ impl Sector0VfxPool {
             } else {
                 p.pos_world = [nx, ny, nz];
             }
-            p.size = (p.size + p.grow_rate * dt).max(0.04);
+            // Ease-out radius expansion for smoke (matches Java Sector0VfxRenderer 1-(1-t)^2).
+            let grow_scale = if p.kind == ParticleKind::Smoke {
+                let age_01 = (p.age / p.lifetime).clamp(0.0, 1.0);
+                (2.0 * (1.0 - age_01)).clamp(0.15, 2.0)
+            } else {
+                1.0
+            };
+            p.size = (p.size + p.grow_rate * grow_scale * dt).max(0.04);
             true
         });
     }
@@ -651,40 +970,47 @@ fn consume_server_vfx_events(
             ServerMessage::ProjectileImpact(imp) => {
                 if matches!(imp.kind, ImpactKind::Ricochet | ImpactKind::NonPenetration) {
                     // Ricochet / non-penetration: bright sparks only, no scorch crater!
-                    for _ in 0..10 {
+                    let spark_cnt = if imp.caliber_mm >= 40.0 { 12 } else { 5 };
+                    for _ in 0..spark_cnt {
                         let part = Particle {
                             pos_world: imp.pos,
                             vel: [
-                                imp.normal[0] * 4.0 + pool.rand_signed() * 3.5,
-                                imp.normal[1] * 4.0 + 1.5 + pool.next_rand() * 3.5,
-                                imp.normal[2] * 4.0 + pool.rand_signed() * 3.5,
+                                imp.normal[0] * 4.0 + pool.rand_signed() * 3.2,
+                                imp.normal[1] * 4.0 + 1.5 + pool.next_rand() * 3.2,
+                                imp.normal[2] * 4.0 + pool.rand_signed() * 3.2,
                             ],
-                            size: 0.08,
+                            size: if imp.caliber_mm >= 40.0 { 0.08 } else { 0.05 },
                             grow_rate: 0.0,
-                            color_hdr: [4.5, 2.6, 0.8],
-                            alpha: 0.95,
+                            color_hdr: [2.8, 1.75, 0.50],
+                            alpha: 0.94,
                             kind: ParticleKind::Spark,
                             rot_rad: 0.0,
                             gravity: 9.8,
                             drag: 0.6,
                             age: 0.0,
-                            lifetime: 0.45,
-                            soft_fade: 0.4,
+                            lifetime: 0.36,
+                            soft_fade: 0.3,
                         };
                         pool.push(part);
                     }
-                } else {
-                    let r = (imp.caliber_mm / 45.0).clamp(1.2, 5.5);
+                } else if imp.tnt_eq_kg > 0.01 {
+                    let r = (imp.tnt_eq_kg.cbrt() * 1.9).clamp(1.2, 8.5);
                     pool.spawn_explosion(imp.pos, r, Some(&mut lights), Some(&mut decals));
+                } else {
+                    pool.spawn_kinetic_impact(
+                        imp.pos,
+                        imp.normal,
+                        imp.caliber_mm,
+                        imp.hit_vehicle_id.is_some(),
+                        Some(&mut lights),
+                    );
                 }
             }
-            ServerMessage::BlastWaveEvent(blast) => {
-                pool.spawn_explosion(
-                    blast.origin,
-                    blast.max_radius_m.clamp(1.5, 12.0),
-                    Some(&mut lights),
-                    Some(&mut decals),
-                );
+            ServerMessage::BlastWaveEvent(_blast) => {
+                // Acoustic/overpressure blast wave: refraction ring & shake are handled by
+                // `Sector0AtmosphereState` and `vehicle/control`; never double-spawn a full
+                // explosion fireball/mushroom cloud at the cannon muzzle (matches Java
+                // `Sector0ClientMod.java:1640`, which only feeds `BlastWaveScheduler`).
             }
             ServerMessage::SmokeCloud(smoke) => {
                 pool.spawn_smoke_cloud(smoke.center, smoke.radius_m);
@@ -759,11 +1085,13 @@ fn consume_server_vfx_events(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step_vfx_pool(
     time: Res<Time>,
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
     world_state: Option<Res<Sector0ClientWorldState>>,
+    catalog: Option<Res<VehicleSpecCatalog>>,
     render_cfg: Option<Res<Sector0RenderConfig>>,
     mut lights: Option<ResMut<Sector0DynamicLights>>,
     mut pool: ResMut<Sector0VfxPool>,
@@ -826,96 +1154,545 @@ fn step_vfx_pool(
         pool.push(p);
     }
 
-    // Periodic burning-wreck flames, vertical ammo-blowout jets, and detached turret smoke trails.
-    pool.vehicle_fire_accum_s += dt;
-    if pool.vehicle_fire_accum_s >= 0.14
-        && let Some(ws) = world_state.as_deref()
-    {
-        pool.vehicle_fire_accum_s = 0.0;
-        for v in ws.vehicles.values() {
-            if (v.flags & FLAG_FIRE_ACTIVE) != 0 {
-                let p = Particle {
-                    pos_world: [v.pos[0], v.pos[1] + 1.85, v.pos[2]],
-                    vel: [pool.rand_signed() * 0.4, 2.2, pool.rand_signed() * 0.4],
-                    size: 0.95,
-                    grow_rate: 0.9,
-                    color_hdr: [3.8, 1.5, 0.25],
-                    alpha: 0.90,
-                    kind: ParticleKind::Fireball,
-                    rot_rad: pool.next_rand() * std::f32::consts::TAU,
-                    gravity: -0.8,
-                    drag: 1.2,
-                    age: 0.0,
-                    lifetime: 0.75,
-                    soft_fade: 0.8,
+    // Step post-shot bore-evacuator wisps (2.5s @ 10 Hz matching Java Sector0ParticleEmitter).
+    let mut wisp_spawns = Vec::new();
+    pool.bore_wisps.retain_mut(|bw| {
+        bw.remaining_s -= dt;
+        if bw.remaining_s <= 0.0 {
+            return false;
+        }
+        bw.accum_s += dt;
+        let interval = if bw.is_cannon { 0.10 } else { 0.15 };
+        if bw.accum_s >= interval {
+            bw.accum_s -= interval;
+            let fade = (bw.remaining_s / bw.total_s.max(0.1)).clamp(0.0, 1.0);
+            wisp_spawns.push((bw.pos_world, bw.dir, fade, bw.is_cannon));
+        }
+        true
+    });
+    for (pos, dir, fade, is_cannon) in wisp_spawns {
+        let s = if is_cannon { 1.0 } else { 0.55 };
+        let part = Particle {
+            pos_world: pos,
+            vel: [
+                dir[0] * 0.55 + pool.rand_signed() * 0.15,
+                0.38 + pool.next_rand() * 0.25,
+                dir[2] * 0.55 + pool.rand_signed() * 0.15,
+            ],
+            size: 0.11 * s,
+            grow_rate: 0.36 * s,
+            color_hdr: [0.46, 0.45, 0.43],
+            alpha: (0.40 * fade * s).clamp(0.05, 0.42),
+            kind: ParticleKind::Smoke,
+            rot_rad: pool.next_rand() * std::f32::consts::TAU,
+            gravity: -0.25,
+            drag: 1.5,
+            age: 0.0,
+            lifetime: if is_cannon { 1.05 } else { 0.72 },
+            soft_fade: 0.45,
+        };
+        pool.push(part);
+    }
+
+    // Permanent & conditional vehicle particles: rear exhaust (RPM/turbine/diesel/damaged/ESS),
+    // roadwheel track dust + clods + landing bursts, hull-anchored fire & knocked-out smoke.
+    if let Some(ws) = world_state.as_deref() {
+        let active_ids: Vec<u32> = ws.vehicles.keys().copied().collect();
+        pool.vehicle_tracks.retain(|id, _| active_ids.contains(id));
+
+        // Collect per-vehicle spawn work first so we can mutate `pool` cleanly.
+        struct ExhaustJob {
+            pos: [f64; 3],
+            dir: Vec3,
+            rpm_norm: f32,
+            is_turbine: bool,
+            throttle_spike: bool,
+            engine_damaged: bool,
+            ess_active: bool,
+        }
+        let mut exhaust_jobs: Vec<ExhaustJob> = Vec::new();
+        let mut deck_smoke_jobs: Vec<([f64; 3], bool, bool)> = Vec::new();
+        let mut track_jobs: Vec<([f64; 3], Vec3, f32, bool)> = Vec::new();
+        let mut landing_jobs: Vec<([f64; 3], f32)> = Vec::new();
+        let mut light_jobs: Vec<[f64; 3]> = Vec::new();
+
+        for (&vid, v) in &ws.vehicles {
+            let spec = catalog.as_deref().and_then(|c| c.get(&v.spec_id));
+            let pos = v.smooth_pos();
+            let q = v.smooth_hull_quat();
+            let speed_mps = v.vel[0].hypot(v.vel[2]);
+            let rpm_norm = (v.engine_rpm / 3000.0).clamp(0.1, 1.0);
+            let knocked_out = (v.flags & FLAG_KNOCKED_OUT) != 0;
+            let on_fire = (v.flags & FLAG_FIRE_ACTIVE) != 0;
+            let ess_active = (v.flags & FLAG_ESS_ACTIVE) != 0;
+            let engine_hp = v
+                .module_health
+                .iter()
+                .find(|m| m.id.contains("engine"))
+                .map(|m| m.hp_ratio)
+                .unwrap_or(1.0);
+            let engine_damaged = (v.flags & FLAG_ENGINE_DISABLED) != 0 || engine_hp < 0.5;
+            let is_turbine = spec
+                .map(|s| s.mobility.engine_kind == EngineKind::Turbine)
+                .unwrap_or(false);
+
+            let tr = pool.vehicle_tracks.entry(vid).or_default();
+            let throttle_spike = (v.engine_rpm - tr.prev_rpm) > 90.0 || v.engine_rpm > 2100.0;
+            if tr.prev_vy < -2.1 && v.vel[1] > -0.6 {
+                landing_jobs.push((pos, (-tr.prev_vy).clamp(2.0, 9.0)));
+            }
+            tr.prev_rpm = v.engine_rpm;
+            tr.prev_vy = v.vel[1];
+
+            // A. Rear exhaust anchored to `spec.exhausts` (or rear-hull fallback).
+            if !knocked_out {
+                let cadence_s = if engine_damaged || ess_active {
+                    0.05 // 20 Hz
+                } else if throttle_spike || rpm_norm > 0.55 {
+                    0.10 // 10 Hz
+                } else {
+                    0.15 // 6.7 Hz idle
                 };
-                pool.push(p);
-                let s = Particle {
-                    pos_world: [v.pos[0], v.pos[1] + 2.4, v.pos[2]],
-                    vel: [pool.rand_signed() * 0.6, 2.8, pool.rand_signed() * 0.6],
-                    size: 1.35,
-                    grow_rate: 1.4,
-                    color_hdr: [0.09, 0.085, 0.08],
-                    alpha: 0.78,
-                    kind: ParticleKind::Smoke,
-                    rot_rad: pool.next_rand() * std::f32::consts::TAU,
-                    gravity: -0.35,
-                    drag: 0.8,
-                    age: 0.0,
-                    lifetime: 2.4,
-                    soft_fade: 1.0,
-                };
-                pool.push(s);
-                if let Some(ref mut l) = lights {
-                    l.push_transient(
-                        DynamicLightInput::point(
-                            [v.pos[0], v.pos[1] + 2.2, v.pos[2]],
-                            16.0,
-                            [1.0, 0.45, 0.12],
-                            3.2,
-                        ),
-                        0.18,
-                    );
+                tr.exhaust_accum_s += dt;
+                if tr.exhaust_accum_s >= cadence_s {
+                    tr.exhaust_accum_s %= cadence_s;
+                    let mut emitted_any = false;
+                    if let Some(sp) = spec {
+                        let scale = 1.0 / sp.units_per_meter.max(1.0);
+                        for ex in &sp.exhausts {
+                            let local =
+                                Vec3::new(-ex.pos[0] * scale, ex.pos[1] * scale, ex.pos[2] * scale);
+                            let local_dir =
+                                Vec3::new(-ex.dir[0], ex.dir[1], ex.dir[2]).normalize_or(Vec3::Z);
+                            let w_off = q * local;
+                            let w_dir = (q * local_dir).normalize_or(Vec3::Z);
+                            exhaust_jobs.push(ExhaustJob {
+                                pos: [
+                                    pos[0] + f64::from(w_off.x),
+                                    pos[1] + f64::from(w_off.y),
+                                    pos[2] + f64::from(w_off.z),
+                                ],
+                                dir: w_dir,
+                                rpm_norm,
+                                is_turbine,
+                                throttle_spike,
+                                engine_damaged,
+                                ess_active,
+                            });
+                            emitted_any = true;
+                        }
+                    }
+                    if !emitted_any {
+                        let w_off = q * Vec3::new(0.0, 1.16, 3.98);
+                        let w_dir = (q * Vec3::new(0.0, 0.1, 1.0)).normalize_or(Vec3::Z);
+                        exhaust_jobs.push(ExhaustJob {
+                            pos: [
+                                pos[0] + f64::from(w_off.x),
+                                pos[1] + f64::from(w_off.y),
+                                pos[2] + f64::from(w_off.z),
+                            ],
+                            dir: w_dir,
+                            rpm_norm,
+                            is_turbine,
+                            throttle_spike,
+                            engine_damaged,
+                            ess_active,
+                        });
+                    }
+                    // When engine is damaged, also rise thick dark soot directly from the engine deck!
+                    if engine_damaged {
+                        let deck_local = spec
+                            .and_then(|sp| {
+                                let sc = 1.0 / sp.units_per_meter.max(1.0);
+                                sp.modules
+                                    .iter()
+                                    .find(|m| m.kind == ModuleKind::Engine)
+                                    .map(|m| {
+                                        Vec3::new(
+                                            -m.center[0] * sc,
+                                            (m.center[1] + m.half_extents[1] + 2.5) * sc,
+                                            m.center[2] * sc,
+                                        )
+                                    })
+                            })
+                            .unwrap_or(Vec3::new(0.0, 1.69, 3.0));
+                        let w_off = q * deck_local;
+                        deck_smoke_jobs.push((
+                            [
+                                pos[0] + f64::from(w_off.x),
+                                pos[1] + f64::from(w_off.y),
+                                pos[2] + f64::from(w_off.z),
+                            ],
+                            false,
+                            false,
+                        ));
+                    }
                 }
             }
-            if (v.flags & FLAG_BLOWOUT_VENTING) != 0 {
-                // High-velocity vertical blowout flame plume above turret bustle.
-                let jet = Particle {
-                    pos_world: [v.pos[0], v.pos[1] + 2.6, v.pos[2]],
-                    vel: [pool.rand_signed() * 0.35, 9.5, pool.rand_signed() * 0.35],
-                    size: 1.25,
-                    grow_rate: 1.8,
-                    color_hdr: [5.5, 2.4, 0.45],
-                    alpha: 0.95,
-                    kind: ParticleKind::Fireball,
-                    rot_rad: pool.next_rand() * std::f32::consts::TAU,
-                    gravity: -1.5,
-                    drag: 0.6,
-                    age: 0.0,
-                    lifetime: 0.55,
-                    soft_fade: 0.6,
+
+            // B. Track dust & clods from roadwheel ground contact points.
+            let max_slip = v.left_slip.abs().max(v.right_slip.abs());
+            if speed_mps >= 0.65 || max_slip >= 0.16 {
+                let heavy_spin = max_slip > 0.35;
+                let t_cadence = if heavy_spin || speed_mps > 2.2 {
+                    0.05
+                } else {
+                    0.10
                 };
-                pool.push(jet);
+                tr.track_accum_s += dt;
+                if tr.track_accum_s >= t_cadence {
+                    tr.track_accum_s %= t_cadence;
+                    let samples = if heavy_spin {
+                        3
+                    } else if speed_mps > 5.0 {
+                        2
+                    } else {
+                        1
+                    };
+                    let vel_vec = Vec3::from_array(v.vel);
+                    if let Some(sp) = spec {
+                        let sc = 1.0 / sp.units_per_meter.max(1.0);
+                        let sides = [
+                            (sp.tracks_left.as_ref(), v.smooth_left_wheel_offsets()),
+                            (sp.tracks_right.as_ref(), v.smooth_right_wheel_offsets()),
+                        ];
+                        for (side_opt, offsets) in sides {
+                            let Some(side) = side_opt else {
+                                continue;
+                            };
+                            let n_w = side.roadwheel_centers.len();
+                            if n_w == 0 {
+                                continue;
+                            }
+                            for s_i in 0..samples {
+                                let wi = (tr.wheel_cursor + s_i * 2) % n_w;
+                                let c = side.roadwheel_centers[wi];
+                                let w_off_y = offsets.get(wi).copied().unwrap_or(0.0);
+                                let local = Vec3::new(
+                                    -c[0] * sc,
+                                    (c[1] - side.roadwheel_radius) * sc + w_off_y + 0.08,
+                                    c[2] * sc,
+                                );
+                                let w_off = q * local;
+                                track_jobs.push((
+                                    [
+                                        pos[0] + f64::from(w_off.x),
+                                        pos[1] + f64::from(w_off.y),
+                                        pos[2] + f64::from(w_off.z),
+                                    ],
+                                    vel_vec,
+                                    speed_mps,
+                                    heavy_spin,
+                                ));
+                            }
+                        }
+                    }
+                    tr.wheel_cursor = tr.wheel_cursor.wrapping_add(1);
+                }
+            }
+
+            // C. Active fire, blowout venting & knocked-out wreck smoke (hull-rotated anchor).
+            if on_fire || knocked_out || (v.flags & FLAG_BLOWOUT_VENTING) != 0 {
+                tr.fire_accum_s += dt;
+                if tr.fire_accum_s >= 0.10 {
+                    tr.fire_accum_s %= 0.10;
+                    let turret_off = (v.flags & FLAG_TURRET_DETACHED) != 0;
+                    let anchor_local = if turret_off {
+                        Vec3::new(0.0, 1.85, -0.18)
+                    } else {
+                        Vec3::new(0.0, 1.72, 2.95)
+                    };
+                    let w_off = q * anchor_local;
+                    let w_pos = [
+                        pos[0] + f64::from(w_off.x),
+                        pos[1] + f64::from(w_off.y),
+                        pos[2] + f64::from(w_off.z),
+                    ];
+                    if on_fire || knocked_out {
+                        deck_smoke_jobs.push((w_pos, on_fire || turret_off, turret_off));
+                        if on_fire {
+                            light_jobs.push(w_pos);
+                        }
+                    }
+                    if (v.flags & FLAG_BLOWOUT_VENTING) != 0 {
+                        let bust = q * Vec3::new(0.0, 2.55, 1.15);
+                        deck_smoke_jobs.push((
+                            [
+                                pos[0] + f64::from(bust.x),
+                                pos[1] + f64::from(bust.y),
+                                pos[2] + f64::from(bust.z),
+                            ],
+                            true,
+                            true,
+                        ));
+                    }
+                }
             }
         }
-        for td in ws.detached_turrets.values() {
-            if !td.state.resting {
-                let puff = Particle {
-                    pos_world: [td.state.pos.x, td.state.pos.y + 0.5, td.state.pos.z],
-                    vel: [0.0, 1.2, 0.0],
-                    size: 1.1,
-                    grow_rate: 1.2,
-                    color_hdr: [0.14, 0.13, 0.12],
-                    alpha: 0.72,
-                    kind: ParticleKind::Smoke,
-                    rot_rad: 0.0,
-                    gravity: -0.2,
-                    drag: 1.0,
+
+        // Emit rear exhaust particles (preserving clear distinction: subtle turbine haze vs diesel vs dark damaged smoke vs ESS).
+        for ExhaustJob {
+            pos: epos,
+            dir: edir,
+            rpm_norm,
+            is_turbine,
+            throttle_spike,
+            engine_damaged,
+            ess_active,
+        } in exhaust_jobs
+        {
+            let (col, alpha, start_r, grow, life, speed, drag, grav) = if ess_active {
+                (
+                    [0.72, 0.74, 0.70],
+                    if flir_active { 0.85 } else { 0.74 },
+                    0.42,
+                    0.75,
+                    2.8 + pool.next_rand() * 0.9,
+                    2.6 + rpm_norm * 2.2,
+                    0.85,
+                    -0.30,
+                )
+            } else if engine_damaged {
+                // Damaged engine: dense, dark, long-lived charcoal soot smoke!
+                (
+                    if flir_active {
+                        [1.35, 1.35, 1.35]
+                    } else {
+                        [0.08, 0.075, 0.07]
+                    },
+                    0.72,
+                    0.24,
+                    0.62,
+                    1.85,
+                    1.5 + rpm_norm * 2.2,
+                    1.35,
+                    -0.65,
+                )
+            } else if is_turbine {
+                // Healthy Abrams AGT1500 turbine: clean, lighter translucent grey-silver heat exhaust reacting to RPM!
+                let base_a = 0.22 + rpm_norm * 0.16 + if throttle_spike { 0.10 } else { 0.0 };
+                (
+                    if flir_active {
+                        [1.45, 1.45, 1.45]
+                    } else {
+                        [0.44, 0.46, 0.50]
+                    },
+                    base_a.clamp(0.18, 0.48),
+                    0.16 + rpm_norm * 0.08,
+                    0.50 + rpm_norm * 0.28,
+                    0.95 + rpm_norm * 0.35,
+                    1.6 + rpm_norm * 2.8,
+                    1.35,
+                    -0.55,
+                )
+            } else if throttle_spike {
+                (
+                    [0.10, 0.095, 0.09],
+                    (0.48 + rpm_norm * 0.22).clamp(0.45, 0.72),
+                    0.22,
+                    0.62,
+                    1.65,
+                    1.7 + rpm_norm * 2.6,
+                    1.35,
+                    -0.60,
+                )
+            } else {
+                (
+                    [0.18, 0.175, 0.17],
+                    (0.30 + rpm_norm * 0.16).clamp(0.28, 0.50),
+                    0.16,
+                    0.48,
+                    1.20 + rpm_norm * 0.35,
+                    1.6 + rpm_norm * 2.4,
+                    1.35,
+                    -0.55,
+                )
+            };
+            let vel = [
+                edir.x * speed + pool.rand_signed() * 0.18,
+                edir.y * speed + 0.45 + pool.next_rand() * 0.25,
+                edir.z * speed + pool.rand_signed() * 0.18,
+            ];
+            let part = Particle {
+                pos_world: epos,
+                vel,
+                size: start_r,
+                grow_rate: grow,
+                color_hdr: col,
+                alpha,
+                kind: ParticleKind::Smoke,
+                rot_rad: pool.next_rand() * std::f32::consts::TAU,
+                gravity: grav,
+                drag,
+                age: 0.0,
+                lifetime: life,
+                soft_fade: 0.55,
+            };
+            pool.push(part);
+        }
+
+        // Emit engine-deck damaged smoke / active fire / knocked-out plumes.
+        for (dpos, with_flame, heavy_jet) in deck_smoke_jobs {
+            if with_flame {
+                let fpart = Particle {
+                    pos_world: dpos,
+                    vel: [
+                        pool.rand_signed() * 0.35,
+                        if heavy_jet {
+                            4.2
+                        } else {
+                            1.8 + pool.next_rand() * 1.0
+                        },
+                        pool.rand_signed() * 0.35,
+                    ],
+                    size: if heavy_jet { 0.55 } else { 0.28 },
+                    grow_rate: if heavy_jet { 1.1 } else { 0.75 },
+                    color_hdr: [2.4, 1.05, 0.20],
+                    alpha: 0.88,
+                    kind: ParticleKind::Fireball,
+                    rot_rad: pool.next_rand() * std::f32::consts::TAU,
+                    gravity: -0.9,
+                    drag: 1.4,
                     age: 0.0,
-                    lifetime: 1.6,
-                    soft_fade: 0.9,
+                    lifetime: 0.44 + pool.next_rand() * 0.18,
+                    soft_fade: 0.55,
                 };
-                pool.push(puff);
+                pool.push(fpart);
+            }
+            let spart = Particle {
+                pos_world: [dpos[0], dpos[1] + 0.18, dpos[2]],
+                vel: [
+                    pool.rand_signed() * 0.45,
+                    1.6 + pool.next_rand() * 1.1,
+                    pool.rand_signed() * 0.45,
+                ],
+                size: if with_flame { 0.42 } else { 0.28 },
+                grow_rate: if with_flame { 0.85 } else { 0.62 },
+                color_hdr: if with_flame {
+                    [0.06, 0.055, 0.05]
+                } else {
+                    [0.09, 0.085, 0.08]
+                },
+                alpha: if with_flame { 0.76 } else { 0.66 },
+                kind: ParticleKind::Smoke,
+                rot_rad: pool.next_rand() * std::f32::consts::TAU,
+                gravity: -0.45,
+                drag: 0.95,
+                age: 0.0,
+                lifetime: if with_flame { 2.6 } else { 1.95 },
+                soft_fade: 0.85,
+            };
+            pool.push(spart);
+        }
+        for lpos in light_jobs {
+            if let Some(ref mut l) = lights {
+                l.push_transient(
+                    DynamicLightInput::point(lpos, 14.0, [1.0, 0.45, 0.12], 3.0),
+                    0.16,
+                );
+            }
+        }
+
+        // Emit track dust & flying dirt clods behind moving roadwheels.
+        for (tpos, vvel, speed_mps, heavy_spin) in track_jobs {
+            let extra = (speed_mps * 0.04).min(0.55) + if heavy_spin { 0.35 } else { 0.0 };
+            let dust = Particle {
+                pos_world: tpos,
+                vel: [
+                    -vvel.x * 0.18 + pool.rand_signed() * 0.65,
+                    0.45 + pool.next_rand() * 0.55 + if heavy_spin { 0.35 } else { 0.0 },
+                    -vvel.z * 0.18 + pool.rand_signed() * 0.65,
+                ],
+                size: 0.24 + pool.next_rand() * 0.08,
+                grow_rate: 0.65 + extra * 0.5,
+                color_hdr: [0.24, 0.19, 0.13],
+                alpha: if heavy_spin { 0.58 } else { 0.46 },
+                kind: ParticleKind::Smoke,
+                rot_rad: pool.next_rand() * std::f32::consts::TAU,
+                gravity: -0.22,
+                drag: 1.75,
+                age: 0.0,
+                lifetime: 0.85 + pool.next_rand() * 0.50,
+                soft_fade: 0.6,
+            };
+            pool.push(dust);
+            // Kick up small dirt clods when moving briskly or spinning tracks.
+            if heavy_spin || speed_mps > 2.5 {
+                let clod = Particle {
+                    pos_world: tpos,
+                    vel: [
+                        -vvel.x * 0.25 + pool.rand_signed() * 1.4,
+                        1.4 + pool.next_rand() * 1.8,
+                        -vvel.z * 0.25 + pool.rand_signed() * 1.4,
+                    ],
+                    size: 0.055 + pool.next_rand() * 0.04,
+                    grow_rate: 0.0,
+                    color_hdr: [0.18, 0.13, 0.09],
+                    alpha: 1.0,
+                    kind: ParticleKind::VoxelClod,
+                    rot_rad: pool.next_rand() * std::f32::consts::TAU,
+                    gravity: 14.0,
+                    drag: 0.3,
+                    age: 0.0,
+                    lifetime: 0.65 + pool.next_rand() * 0.45,
+                    soft_fade: 0.0,
+                };
+                pool.push(clod);
+            }
+        }
+        for (lpos, impact_spd) in landing_jobs {
+            for i in 0..8 {
+                let a = (i as f32 / 8.0) * std::f32::consts::TAU;
+                let ldust = Particle {
+                    pos_world: [
+                        lpos[0] + f64::from(a.cos() * 1.6),
+                        lpos[1] + 0.15,
+                        lpos[2] + f64::from(a.sin() * 1.6),
+                    ],
+                    vel: [
+                        a.cos() * (1.8 + impact_spd * 0.35),
+                        0.6 + pool.next_rand() * 0.5,
+                        a.sin() * (1.8 + impact_spd * 0.35),
+                    ],
+                    size: 0.35,
+                    grow_rate: 0.95,
+                    color_hdr: [0.25, 0.20, 0.14],
+                    alpha: 0.56,
+                    kind: ParticleKind::Smoke,
+                    rot_rad: pool.next_rand() * std::f32::consts::TAU,
+                    gravity: -0.15,
+                    drag: 1.8,
+                    age: 0.0,
+                    lifetime: 1.15,
+                    soft_fade: 0.7,
+                };
+                pool.push(ldust);
+            }
+        }
+
+        // Detached flying turrets leave dark smoke trails.
+        pool.vehicle_fire_accum_s += dt;
+        if pool.vehicle_fire_accum_s >= 0.12 {
+            pool.vehicle_fire_accum_s = 0.0;
+            for td in ws.detached_turrets.values() {
+                if !td.state.resting {
+                    let tsmoke = Particle {
+                        pos_world: [td.state.pos.x, td.state.pos.y + 0.5, td.state.pos.z],
+                        vel: [0.0, 1.2, 0.0],
+                        size: 0.85,
+                        grow_rate: 1.0,
+                        color_hdr: [0.10, 0.095, 0.09],
+                        alpha: 0.72,
+                        kind: ParticleKind::Smoke,
+                        rot_rad: pool.next_rand() * std::f32::consts::TAU,
+                        gravity: -0.25,
+                        drag: 1.0,
+                        age: 0.0,
+                        lifetime: 1.6,
+                        soft_fade: 0.8,
+                    };
+                    pool.push(tsmoke);
+                }
             }
         }
     }
@@ -1222,7 +1999,23 @@ pub(crate) fn run_vfx_pass(
             (p.pos_world[2] - f64::from(cam_sec.z) * 16.0) as f32,
         );
         let age_01 = (p.age / p.lifetime).clamp(0.0, 1.0);
-        let fade = (1.0 - age_01 * age_01).clamp(0.0, 1.0);
+        // Java Sector0VfxRenderer lifecycle curves: smooth fade-in & gradual organic fade-out.
+        let fade = match p.kind {
+            ParticleKind::Smoke => {
+                let fi = (age_01 / 0.10).clamp(0.0, 1.0);
+                let fade_in = fi * fi * (3.0 - 2.0 * fi);
+                let fade_out = ((1.0 - age_01) / 0.85).clamp(0.0, 1.0).powf(1.85);
+                fade_in * fade_out
+            }
+            ParticleKind::Fireball | ParticleKind::FlameJet => {
+                let fi = (age_01 / 0.14).clamp(0.0, 1.0);
+                let fade_in = fi * fi * (3.0 - 2.0 * fi);
+                let fo = ((age_01 - 0.25) / 0.75).clamp(0.0, 1.0);
+                let fade_out = 1.0 - fo * fo * (3.0 - 2.0 * fo);
+                fade_in * fade_out
+            }
+            _ => (1.0 - age_01 * age_01).clamp(0.0, 1.0),
+        };
         let axis_len = match p.kind {
             ParticleKind::Tracer => {
                 let v = Vec3::from_array(p.vel);

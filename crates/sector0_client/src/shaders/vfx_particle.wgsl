@@ -74,6 +74,29 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst_idx: u
     return out;
 }
 
+fn voxel_hash21(p: vec2<f32>) -> f32 {
+    let p3 = fract(vec3<f32>(p.xyx) * 0.1031);
+    let d = dot(p3, p3.yzx + vec3<f32>(33.33));
+    return fract((p3.x + p3.y) * d);
+}
+
+fn voxel_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = voxel_hash21(i);
+    let b = voxel_hash21(i + vec2<f32>(1.0, 0.0));
+    let c = voxel_hash21(i + vec2<f32>(0.0, 1.0));
+    let d = voxel_hash21(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn voxel_fbm(p: vec2<f32>) -> f32 {
+    return voxel_noise(p * 3.1) * 0.55
+        + voxel_noise(p * 6.4 + vec2<f32>(11.3, 7.1)) * 0.30
+        + voxel_noise(p * 12.0 + vec2<f32>(4.7, 19.2)) * 0.15;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let kind = u32(in.info.x + 0.5);
@@ -86,68 +109,99 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var col = in.color_alpha.rgb;
 
     if (kind == 0u) {
-        // Smooth organic multi-lobe volumetric smoke puff (no blocky 16x16 stair-steps).
-        let ang = atan2(p.y, p.x);
-        let lobe = 1.0
-            + 0.14 * sin(ang * 3.0 + rot * 1.3)
-            + 0.09 * cos(ang * 5.0 - rot * 1.9 + age_01 * 2.5)
-            + 0.06 * sin((p.x + p.y) * 4.5 + rot);
-        let rd = d / max(lobe, 0.65);
-        let radial = smoothstep(1.0, 0.12, rd);
-        let core_wisp = 0.84 + 0.16 * sin(p.x * 5.2 + rot) * cos(p.y * 4.7 - rot);
-        shape = clamp(radial * radial * core_wisp, 0.0, 1.0);
-        // Subtle directional top-lit shading so overlapping smoke puffs read volumetrically.
-        let top_shade = mix(0.76, 1.14, clamp(in.uv.y * 0.85 + 0.15, 0.0, 1.0));
-        col = col * top_shade;
+        // Java-style pixelated 16x16 voxel-grain smoke puff (9 alpha steps, 7 top-left shade steps).
+        let cell_uv = (floor(in.uv * 16.0) + vec2<f32>(0.5)) / 16.0;
+        let q = (cell_uv - vec2<f32>(0.5)) * 2.0;
+        let qd = length(q);
+        let ang = atan2(q.y, q.x);
+        let seed_off = vec2<f32>(sin(rot * 3.7) * 4.3, cos(rot * 2.9) * 4.3);
+        let n = voxel_fbm(cell_uv + seed_off);
+        let lobe = clamp(
+            0.72
+                + 0.12 * sin(ang * 3.0 + rot * 1.3)
+                + 0.08 * cos(ang * 5.0 - rot * 1.9)
+                + (n - 0.5) * 0.24,
+            0.48,
+            0.94,
+        );
+        let rd = qd / lobe;
+        if (rd >= 1.0) {
+            discard;
+        }
+        let raw_a = clamp(smoothstep(1.0, 0.14, rd) * (0.74 + 0.36 * n), 0.0, 0.88);
+        shape = round(raw_a * 9.0) / 9.0;
+        // Top-left directional luminance quantized to 7 discrete voxel levels (0.60..1.05).
+        let dir_lit = clamp(0.68 + (0.5 - cell_uv.x) * 0.24 + (cell_uv.y - 0.5) * 0.36 + (n - 0.5) * 0.20, 0.60, 1.05);
+        let q_lit = 0.60 + round(((dir_lit - 0.60) / 0.45) * 6.0) / 6.0 * 0.45;
+        col = col * q_lit;
 
         // Analytical per-particle atmospheric fog (continuous across horizon & terrain).
         if (u.fog_color_density.w > 0.00001) {
             let part_dist = length(in.world_rel - u.cam_pos_time.xyz);
-            let fog_amt = clamp((1.0 - exp(-part_dist * u.fog_color_density.w)) * 0.80, 0.0, 0.82);
+            let fog_amt = clamp((1.0 - exp(-part_dist * u.fog_color_density.w)) * 0.78, 0.0, 0.80);
             col = mix(col, u.fog_color_density.rgb, fog_amt);
         }
     } else if (kind == 1u) {
-        // Additive smooth organic fireball / muzzle core glow (no rectangular edges).
-        let ang = atan2(p.y, p.x);
-        let petals = 1.0 + 0.18 * sin(ang * 5.0 + rot) * cos(ang * 3.0 - rot * 1.4);
-        let rd = d / max(petals, 0.72);
+        // Java-style 24x24 jagged pixel flame / explosion core (7 alpha steps, 6 luminance steps).
+        let cell_uv = (floor(in.uv * 24.0) + vec2<f32>(0.5)) / 24.0;
+        let q = (cell_uv - vec2<f32>(0.5)) * 2.0;
+        let qd = length(q);
+        let ang = atan2(q.y, q.x);
+        let seed_off = vec2<f32>(cos(rot * 4.1) * 3.1, sin(rot * 3.3) * 3.1);
+        let n = voxel_fbm(cell_uv * 1.4 + seed_off);
+        let petals = clamp(
+            0.72
+                + 0.14 * sin(ang * 5.0 + rot)
+                + 0.09 * cos(ang * 7.0 - rot * 1.6)
+                + (n - 0.5) * 0.22,
+            0.48,
+            0.94,
+        );
+        let rd = qd / petals;
         if (rd >= 1.0) {
             discard;
         }
-        let edge_fade = smoothstep(1.0, 0.0, rd);
-        shape = exp(-rd * rd * 3.4) * edge_fade;
-        let hot_core = exp(-rd * rd * 10.0);
-        col = mix(col, vec3<f32>(1.9, 1.65, 1.15) * max(col.r * 0.55, 1.0), hot_core);
+        let raw_a = clamp(smoothstep(1.0, 0.08, rd) * (0.78 + 0.32 * n), 0.0, 1.0);
+        shape = round(raw_a * 7.0) / 7.0;
+        let hot_core = round(clamp(smoothstep(0.68, 0.05, rd), 0.0, 1.0) * 5.0) / 5.0;
+        col = mix(col, vec3<f32>(1.45, 1.25, 0.82) * max(col.r * 0.58, 0.9), hot_core);
     } else if (kind == 2u) {
-        // Smooth expanding Gaussian shockwave ring (additive).
-        let ring = exp(-pow((d - 0.76) * 7.2, 2.0)) * smoothstep(1.0, 0.82, d);
-        shape = clamp(ring, 0.0, 1.0);
+        // 24x24 pixel-stepped expanding shockwave ring (stays strictly inside qd < 0.92 so quad corners never clip).
+        let cell_uv = (floor(in.uv * 24.0) + vec2<f32>(0.5)) / 24.0;
+        let qd = length((cell_uv - vec2<f32>(0.5)) * 2.0);
+        if (qd >= 0.92) {
+            discard;
+        }
+        let ring = exp(-pow((qd - 0.68) * 9.5, 2.0)) * smoothstep(0.92, 0.78, qd);
+        shape = round(clamp(ring, 0.0, 1.0) * 6.0) / 6.0;
     } else if (kind == 3u) {
-        // Smooth hot propellant spark streak (additive).
+        // Crisp hot propellant spark streak (additive).
         let ax = abs(p.x);
         let ay = abs(p.y);
-        shape = exp(-ax * ax * 10.0) * exp(-ay * ay * 3.2) * smoothstep(1.0, 0.75, max(ax, ay));
+        shape = exp(-ax * ax * 12.0) * exp(-ay * ay * 3.6) * smoothstep(1.0, 0.72, max(ax, ay));
     } else if (kind == 5u) {
         // Velocity-aligned tracer needle (u along flight axis, v across width).
         let v_off = abs(in.uv.y - 0.5) * 2.0;
         let along = smoothstep(0.0, 0.22, in.uv.x) * smoothstep(1.0, 0.72, in.uv.x);
-        let core = exp(-v_off * v_off * 9.0);
+        let core = exp(-v_off * v_off * 10.0);
         shape = along * core * smoothstep(1.0, 0.65, v_off);
-        col = mix(col, vec3<f32>(2.4, 2.1, 1.5) * max(col.r * 0.45, 1.0), exp(-v_off * v_off * 24.0) * along);
+        col = mix(col, vec3<f32>(1.85, 1.62, 1.12) * max(col.r * 0.45, 0.9), exp(-v_off * v_off * 24.0) * along);
     } else if (kind == 6u) {
-        // Directional muzzle flame jet / brake petal (teardrop plume along u=0..1, additive).
-        let u_pos = in.uv.x;
-        let v_off = abs(in.uv.y - 0.5) * 2.0;
-        // Width envelope peaks near muzzle throat (u ~ 0.24) and tapers cleanly to tip (u = 1.0).
-        let env = smoothstep(0.0, 0.16, u_pos) * pow(max(1.0 - u_pos, 0.0), 0.72);
-        let flutter = 1.0 + 0.14 * sin(u_pos * 12.0 + rot) * sin(v_off * 4.0 - rot);
+        // Java-style 24x24 pixelated directional muzzle flame jet / brake fin (crisp tapered silhouette).
+        let cell_uv = (floor(in.uv * 24.0) + vec2<f32>(0.5)) / 24.0;
+        let u_pos = cell_uv.x;
+        let v_off = abs(cell_uv.y - 0.5) * 2.0;
+        let n = voxel_noise(cell_uv * 9.0 + vec2<f32>(rot * 2.3, rot * 1.7));
+        let env = smoothstep(0.0, 0.14, u_pos) * pow(max(1.0 - u_pos, 0.0), 0.95);
+        let flutter = 0.88 + 0.28 * n;
         let cross_w = v_off / max(env * flutter, 0.04);
         if (cross_w >= 1.0) {
             discard;
         }
-        shape = exp(-cross_w * cross_w * 3.2) * smoothstep(1.0, 0.15, cross_w) * smoothstep(0.0, 0.10, u_pos);
-        let hot = exp(-cross_w * cross_w * 11.0) * smoothstep(0.68, 0.08, u_pos);
-        col = mix(col, vec3<f32>(2.2, 1.9, 1.3) * max(col.r * 0.5, 1.0), hot);
+        let raw_a = smoothstep(1.0, 0.12, cross_w) * smoothstep(0.0, 0.08, u_pos);
+        shape = round(clamp(raw_a, 0.0, 1.0) * 6.0) / 6.0;
+        let hot = round(clamp(smoothstep(0.62, 0.04, cross_w) * smoothstep(0.58, 0.06, u_pos), 0.0, 1.0) * 5.0) / 5.0;
+        col = mix(col, vec3<f32>(1.55, 1.38, 0.92) * max(col.r * 0.55, 0.95), hot);
     } else {
         // Voxel dirt/debris clod: crisp pixel cube silhouette with subtle top shade.
         let edge = max(abs(p.x), abs(p.y));

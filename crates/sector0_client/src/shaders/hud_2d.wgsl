@@ -26,6 +26,8 @@ struct VsOut {
 @group(0) @binding(3) var own_pip_tex: texture_2d<f32>;
 @group(0) @binding(4) var hit_pip_tex: texture_2d<f32>;
 @group(0) @binding(5) var pip_samp: sampler;
+@group(0) @binding(6) var med_pip_tex: texture_2d<f32>;
+@group(0) @binding(7) var med_icons_tex: texture_2d<f32>;
 
 @vertex
 fn vs_main(v: HudVertex) -> VsOut {
@@ -42,6 +44,26 @@ fn vs_main(v: HudVertex) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    if (in.mode > 5.5) {
+        // Mode 6: Original Java pixel-art medical status icons (`med_icons.png`, nearest sampled).
+        let s = textureSampleLevel(med_icons_tex, font_samp, in.uv, 0.0);
+        let a = s.a * in.color.a;
+        if (a <= 0.01) {
+            discard;
+        }
+        return vec4<f32>(s.rgb * pow(max(in.color.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)), a);
+    }
+
+    if (in.mode > 4.5) {
+        // Mode 5: Original Java 3D Player Medical X-Ray offscreen PiP (un-premultiply Fresnel alpha).
+        let s = textureSampleLevel(med_pip_tex, pip_samp, in.uv, 0.0);
+        let a = s.a * in.color.a;
+        if (a <= 0.004) {
+            discard;
+        }
+        return vec4<f32>(s.rgb / max(s.a, 0.001), a);
+    }
+
     if (in.mode > 3.5) {
         // Mode 4: 3D X-Ray Hitcam offscreen PiP (already linear via Rgba8UnormSrgb).
         let s = textureSampleLevel(hit_pip_tex, pip_samp, in.uv, 0.0);

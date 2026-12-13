@@ -141,6 +141,8 @@ enum QaCommand {
         #[serde(default)]
         lrf_ping: Option<bool>,
         #[serde(default)]
+        ammo_slot: Option<u8>,
+        #[serde(default)]
         view_yaw: Option<f32>,
         #[serde(default)]
         view_pitch: Option<f32>,
@@ -308,6 +310,10 @@ struct QaStateResponse {
     stance: String,
     tactical_mode: String,
     medical_injured: bool,
+    player_pos: Option<[f64; 3]>,
+    medical_detailed_count: usize,
+    medical_total_hp: Option<f32>,
+    xray_active: bool,
     flashlight_active: bool,
     uav_count: usize,
     active_uav_feed_id: Option<u32>,
@@ -572,7 +578,24 @@ fn process_qa_requests(
                         .qa
                         .medical_override
                         .as_ref()
-                        .is_some_and(medical_state_should_show_hud),
+                        .is_some_and(medical_state_should_show_hud)
+                        || world_state.player_medical_detailed.values().any(|d| {
+                            d.life_state != sector0_protocol::LifeStateKind::Alive
+                                || d.zones
+                                    .iter()
+                                    .any(|z| !z.wounds.is_empty() || z.hp + 0.5 < z.base_max_hp)
+                        }),
+                    player_pos: player_q
+                        .iter()
+                        .next()
+                        .map(|ptf| [ptf.translation.x, ptf.translation.y, ptf.translation.z]),
+                    medical_detailed_count: world_state.player_medical_detailed.len(),
+                    medical_total_hp: world_state
+                        .player_medical_detailed
+                        .values()
+                        .next()
+                        .map(|d| d.zones.iter().map(|z| z.hp.max(0.0)).sum::<f32>()),
+                    xray_active: world_state.latest_xray_hit.is_some(),
                     flashlight_active: lights.infantry_flashlight.is_some(),
                     uav_count: world_state.uavs.len(),
                     active_uav_feed_id: infantry
@@ -869,6 +892,7 @@ fn process_qa_requests(
                 sensor,
                 zoom_idx,
                 lrf_ping,
+                ammo_slot,
                 view_yaw,
                 view_pitch,
             } => {
@@ -912,6 +936,9 @@ fn process_qa_requests(
                 }
                 if let Some(z) = zoom_idx {
                     ctrl.zoom_index = z;
+                }
+                if let Some(slot) = ammo_slot {
+                    ctrl.selected_ammo_slot = slot.min(2);
                 }
                 if let Some(y) = view_yaw
                     && y.is_finite()

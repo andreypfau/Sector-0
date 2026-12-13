@@ -5,16 +5,21 @@ use bevy::render::view::ViewTarget;
 use bevy::render::{ExtractSchedule, MainWorld, RenderApp};
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, Mat4, Vec3};
+use mcrs_minecraft_client_gui::health_hud::HealthLayer;
+use mcrs_minecraft_client_gui::hotbar::HotbarLayer;
 use mcrs_minecraft_client_world::joined_game::JoinedGame;
 use mcrs_minecraft_client_world::player::Player;
+use mcrs_minecraft_engine_item::{Selected, Slots};
 use mcrs_minecraft_engine_world::entity::physics::Transform as PhysicsTransform;
+use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
+use mcrs_minecraft_gui_scene::{GuiLayer, GuiPhase};
+use mcrs_minecraft_item_component::{Count, CustomData, Kind};
 use mcrs_minecraft_render::FrameView;
+use sector0_data::ShellKind;
 use sector0_data::vehicle::{ReticleStyle, VehicleSpec};
 use sector0_protocol::messages::{
-    FLAG_BLOWOUT_VENTING, FLAG_BREECH_DISABLED, FLAG_ENGINE_DISABLED, FLAG_ESS_ACTIVE,
-    FLAG_FIRE_ACTIVE, FLAG_HEADLIGHTS, FLAG_HUNTER_KILLER, FLAG_OPTICS_DAMAGED, FLAG_REPAIRING,
-    FLAG_STABILIZER, FLAG_TRANSMISSION_DISABLED, FLAG_TURRET_RING_DISABLED, ImpactKind,
-    LifeStateKind, MedicalInspectSnapshotMsg, MedicalSessionAckMsg, MedicalStateMsg, XRayHitMsg,
+    FLAG_FIRE_ACTIVE, ImpactKind, LifeStateKind, MedicalDetailedStateMsg,
+    MedicalInspectSnapshotMsg, MedicalSessionAckMsg, MedicalStateMsg, XRayHitMsg,
 };
 
 use crate::infantry::catalog::ClientWeaponCatalog;
@@ -23,7 +28,7 @@ use crate::infantry::state::{InfantryControlState, medical_state_should_show_hud
 use crate::protocol_bridge::{ClientVehicleRecord, Sector0ClientWorldState};
 use crate::render::config::OpticsMode;
 use crate::render::post_chain::run_post_chain;
-use crate::render::xray_pip::XRayPipTargets;
+use crate::render::xray_pip::{XRayPipTargets, has_any_body_injury};
 use crate::tactical::artillery::{ArtilleryMapState, ArtilleryTheme};
 use crate::tactical::gear_ui::{GearUiState, active_backpack, active_local_gear, active_mag_pack};
 use crate::tactical::hud_draw::{ExtractedTacticalHud, draw_tactical_hud_2d};
@@ -31,12 +36,12 @@ use crate::tactical::radio_ew::RadioEwState;
 use crate::tactical::uav::{
     UavCameraKind, UavControlState, active_uav_record, active_uav_telemetry,
 };
-use crate::vehicle::camera::{dir_to_mc_yaw_pitch, vehicle_boresight_pose};
+use crate::vehicle::camera::vehicle_boresight_pose;
 use crate::vehicle::catalog::{
-    VehicleSpecCatalog, active_shell_for_slot, find_optic_for_seat, primary_weapon, seat_role_label,
+    VehicleSpecCatalog, active_shell_for_slot, find_optic_for_seat, primary_weapon,
 };
 use crate::vehicle::control::{
-    VehicleCameraMode, VehicleControlState, find_boardable_vehicle, mc_look_dir, vehicle_hull_quat,
+    VehicleCameraMode, VehicleControlState, find_boardable_vehicle, mc_look_dir,
 };
 use crate::vehicle::reticle::{
     RANGE_LADDER_METERS, compute_optics_circle_radius, drop_pixels, project_gunner_lead_pixels,
@@ -45,11 +50,33 @@ use crate::vehicle::reticle::{
 
 const MAX_HUD_VERTS: usize = 32_768;
 const FONT_COLS: usize = 16;
-const FONT_ROWS: usize = 4;
+const FONT_ROWS: usize = 8;
 const CELL_W: usize = 6;
 const CELL_H: usize = 8;
 const ATLAS_W: usize = FONT_COLS * CELL_W;
 const ATLAS_H: usize = FONT_ROWS * CELL_H;
+const MED_ICONS_PNG: &[u8] = include_bytes!(
+    "../../../../client/src/main/resources/assets/sector0/textures/hud/med_icons.png"
+);
+
+// Approved tactical olive military HUD palette (`01-tank-approved.png` & `02-infantry-bottom-hud-only.png`).
+const OLIVE_BG: [f32; 4] = [0.145, 0.165, 0.092, 0.84];
+const OLIVE_BG_DARK: [f32; 4] = [0.095, 0.112, 0.064, 0.88];
+const OLIVE_BG_SEL: [f32; 4] = [0.225, 0.252, 0.148, 0.90];
+const OLIVE_BORDER: [f32; 4] = [0.54, 0.59, 0.42, 0.92];
+const OLIVE_BORDER_SEL: [f32; 4] = [0.86, 0.89, 0.74, 1.0];
+const OLIVE_DIVIDER: [f32; 4] = [0.46, 0.51, 0.36, 0.80];
+const CREAM_TEXT: [f32; 4] = [0.95, 0.95, 0.89, 1.0];
+const CREAM_MUTED: [f32; 4] = [0.76, 0.78, 0.67, 0.94];
+const XRAY_TERRACOTTA: [f32; 4] = [0.90, 0.36, 0.22, 1.0];
+
+#[derive(Clone, Debug)]
+struct HotbarSlotVisual {
+    item_id: String,
+    count: u8,
+    mag_rounds: Option<i32>,
+    med_charges: Option<i32>,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -95,11 +122,16 @@ struct ExtractedHudState {
     infantry_optic_mag: f32,
     infantry_nvg_active: bool,
     infantry_medical: Option<MedicalStateMsg>,
+    infantry_medical_detailed: Option<MedicalDetailedStateMsg>,
     infantry_med_inspect_open: bool,
     infantry_med_selected_zone: usize,
     infantry_med_selected_item_idx: usize,
     infantry_med_inspect: Option<MedicalInspectSnapshotMsg>,
     infantry_med_session: Option<MedicalSessionAckMsg>,
+    hotbar_slots: [Option<HotbarSlotVisual>; 9],
+    selected_hotbar_slot: u8,
+    player_connected: bool,
+    is_spectator: bool,
     latest_xray_hit: Option<(XRayHitMsg, f32)>,
     tactical: ExtractedTacticalHud,
 }
@@ -133,11 +165,16 @@ impl Default for ExtractedHudState {
             infantry_optic_mag: 1.0,
             infantry_nvg_active: false,
             infantry_medical: None,
+            infantry_medical_detailed: None,
             infantry_med_inspect_open: false,
             infantry_med_selected_zone: 1,
             infantry_med_selected_item_idx: 0,
             infantry_med_inspect: None,
             infantry_med_session: None,
+            hotbar_slots: std::array::from_fn(|_| None),
+            selected_hotbar_slot: 0,
+            player_connected: false,
+            is_spectator: false,
             latest_xray_hit: None,
             tactical: ExtractedTacticalHud::default(),
         }
@@ -155,16 +192,27 @@ pub(crate) struct Hud2dPipeline {
     uniform_buf: wgpu::Buffer,
     vb: wgpu::Buffer,
     font_view: wgpu::TextureView,
+    med_icons_view: wgpu::TextureView,
     sampler: wgpu::Sampler,
     pip_sampler: wgpu::Sampler,
     empty_pip_view: wgpu::TextureView,
     _empty_pip_tex: wgpu::Texture,
+    _med_icons_tex: wgpu::Texture,
 }
 
 pub struct Sector0Hud2dPlugin;
 
 impl Plugin for Sector0Hud2dPlugin {
     fn build(&self, app: &mut App) {
+        // Suppress vanilla mcrs hearts/hotbar so Sector-0 olive infantry bottom HUD owns them
+        // cleanly without disabling crosshair or chat.
+        app.add_systems(
+            PostUpdate,
+            suppress_vanilla_mcrs_hud
+                .after(GuiPhase::Draw)
+                .before(GuiPhase::Batch),
+        );
+
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
@@ -178,6 +226,14 @@ impl Plugin for Sector0Hud2dPlugin {
                     .after(run_post_chain)
                     .before(mcrs_minecraft_gui_render::draw_gui),
             );
+    }
+}
+
+type VanillaHudLayerFilter = Or<(With<HotbarLayer>, With<HealthLayer>)>;
+
+fn suppress_vanilla_mcrs_hud(mut layers: Query<&mut GuiLayer, VanillaHudLayerFilter>) {
+    for mut layer in &mut layers {
+        layer.redraw();
     }
 }
 
@@ -195,6 +251,15 @@ fn extract_hud_state(main: Res<MainWorld>, mut out: ResMut<ExtractedHudRes>) {
     state.latest_xray_hit = world_state.latest_xray_hit.clone();
     state.infantry_med_inspect = world_state.latest_medical_inspect.clone();
     state.infantry_med_session = world_state.active_medical_session;
+
+    // Resolve local player network id once (lives on the Connection entity, not the Player entity).
+    let mut local_pid = None;
+    for entity in main.iter_entities() {
+        if let Some(j) = entity.get::<JoinedGame>() {
+            local_pid = u32::try_from(j.player_id).ok();
+            break;
+        }
+    }
 
     if let Some(vid) = ctrl.seated_vehicle_id
         && let Some(rec) = world_state.vehicles.get(&vid)
@@ -223,24 +288,56 @@ fn extract_hud_state(main: Res<MainWorld>, mut out: ResMut<ExtractedHudRes>) {
         state.hunter_killer_active = ctrl.hunter_killer_active;
         state.optic_smoke_veil_s = ctrl.optic_smoke_veil_s;
     } else {
-        // Check if on-foot player is looking at a boardable vehicle.
+        // On-foot player state: boarding prompt, real 9-slot hotbar inventory, medical X-Ray & metabolism.
         let mut ptf_opt = None;
-        let mut local_player_id = None;
         for entity in main.iter_entities() {
             if entity.contains::<Player>() {
+                state.player_connected = true;
                 if let Some(ptf) = entity.get::<PhysicsTransform>() {
                     ptf_opt = Some(*ptf);
                 }
-                if let Some(j) = entity.get::<JoinedGame>() {
-                    local_player_id = u32::try_from(j.player_id).ok();
+                if let Some(sel) = entity.get::<Selected>() {
+                    state.selected_hotbar_slot = sel.0.min(8);
                 }
-                if ptf_opt.is_some() && local_player_id.is_some() {
-                    break;
+                if let Some(gm) = entity.get::<PlayerGameMode>() {
+                    state.is_spectator = gm.0 == GameMode::Spectator;
                 }
-            } else if local_player_id.is_none()
-                && let Some(j) = entity.get::<JoinedGame>()
-            {
-                local_player_id = u32::try_from(j.player_id).ok();
+                if let Some(slots) = entity.get::<Slots>() {
+                    for (i, slot_out) in state.hotbar_slots.iter_mut().enumerate() {
+                        if let Some(stack_ent) = slots.get(i)
+                            && let Ok(ent_ref) = main.get_entity(stack_ent)
+                        {
+                            let count = ent_ref.get::<Count>().map_or(1, |c| c.get());
+                            let kind_id = ent_ref.get::<Kind>().map_or(0, |k| k.0);
+                            let mut item_id = String::new();
+                            let mut mag_rounds = None;
+                            let mut med_charges = None;
+                            if let Some(cd) = ent_ref.get::<CustomData>() {
+                                if let Some(s) = cd.0.get_string("sector0_item_id") {
+                                    item_id = s.to_owned();
+                                }
+                                if let Some(r) = cd.0.get_int("sector0_mag_rounds") {
+                                    mag_rounds = Some(r);
+                                }
+                                if let Some(ch) = cd.0.get_int("sector0_med_charges") {
+                                    med_charges = Some(ch);
+                                }
+                            }
+                            if item_id.is_empty() && kind_id != 0 {
+                                item_id = format!("vanilla_{kind_id}");
+                            }
+                            if !item_id.is_empty() {
+                                *slot_out = Some(HotbarSlotVisual {
+                                    item_id,
+                                    count,
+                                    mag_rounds,
+                                    med_charges,
+                                });
+                            }
+                        }
+                    }
+                }
+                break;
             }
         }
         if let (Some(cat), Some(ptf)) = (catalog, ptf_opt) {
@@ -276,19 +373,14 @@ fn extract_hud_state(main: Res<MainWorld>, mut out: ResMut<ExtractedHudRes>) {
                     .unwrap_or(1.0);
             }
             state.infantry_medical = inf.qa.medical_override.clone().or_else(|| {
-                local_player_id.and_then(|pid| world_state.player_medical.get(&pid).cloned())
+                local_pid.and_then(|pid| world_state.player_medical.get(&pid).cloned())
             });
+            state.infantry_medical_detailed =
+                local_pid.and_then(|pid| world_state.player_medical_detailed.get(&pid).cloned());
         }
     }
 
     // Extract Slice 4 Tactical HUD state (UAV, Artillery Map, Radio/EW, Gear/Backpack/MagPack).
-    let mut local_pid = None;
-    for entity in main.iter_entities() {
-        if let Some(j) = entity.get::<JoinedGame>() {
-            local_pid = u32::try_from(j.player_id).ok();
-            break;
-        }
-    }
     if let Some(uav) = main.get_resource::<UavControlState>() {
         if let Some(rec) = active_uav_record(world_state, uav) {
             let kind = UavCameraKind::from_spec_id(&rec.spec_id);
@@ -396,35 +488,84 @@ fn extract_hud_state(main: Res<MainWorld>, mut out: ResMut<ExtractedHudRes>) {
     out.0 = state;
 }
 
-/// Compact 5x7 uppercase bitmap font (64 glyphs starting at ASCII 32 `' '`..`95 '_'`).
+/// Maps ASCII `32..96`, Cyrillic `'А'..='Я'`, `'Ё'`, `'°'`, `'—'` into the 16×8 glyph atlas.
+fn glyph_index(ch: char) -> Option<usize> {
+    let up = match ch {
+        'a'..='z' => ch.to_ascii_uppercase(),
+        'а'..='я' => char::from_u32(ch as u32 - 32).unwrap_or(ch),
+        'ё' => 'Ё',
+        other => other,
+    };
+    let u = up as u32;
+    if (32..96).contains(&u) {
+        Some((u - 32) as usize)
+    } else if ('А'..='Я').contains(&up) {
+        Some(64 + (u - 'А' as u32) as usize)
+    } else if up == 'Ё' {
+        Some(96)
+    } else if up == '°' {
+        Some(97)
+    } else if up == '—' || up == '–' {
+        Some(98)
+    } else {
+        None
+    }
+}
+
+/// Compact 5x7 uppercase bitmap font (ASCII + Cyrillic `'А'..='Я'`, `'Ё'`, `'°'`, `'—'`).
 fn glyph_rows_5x7(ch: char) -> [u8; 7] {
-    match ch.to_ascii_uppercase() {
-        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
-        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+    match ch {
+        'A' | 'А' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' | 'В' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' | 'С' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
         'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
-        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'E' | 'Е' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'Ё' => [0x0A, 0x1F, 0x10, 0x1E, 0x10, 0x10, 0x1F],
         'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
         'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
-        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'H' | 'Н' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
         'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
         'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
-        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'K' | 'К' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
         'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
-        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'M' | 'М' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
         'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
-        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'O' | 'О' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' | 'Р' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
         'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
         'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
         'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
-        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'T' | 'Т' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
         'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
         'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
         'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
-        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'X' | 'Х' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
         'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
         'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        // Cyrillic-specific letters
+        'Б' => [0x1F, 0x10, 0x10, 0x1E, 0x11, 0x11, 0x1E],
+        'Г' => [0x1F, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10],
+        'Д' => [0x06, 0x0A, 0x0A, 0x0A, 0x0A, 0x1F, 0x11],
+        'Ж' => [0x15, 0x15, 0x0E, 0x04, 0x0E, 0x15, 0x15],
+        'З' => [0x0E, 0x11, 0x01, 0x06, 0x01, 0x11, 0x0E],
+        'И' => [0x11, 0x11, 0x13, 0x15, 0x19, 0x11, 0x11],
+        'Й' => [0x0A, 0x04, 0x11, 0x13, 0x15, 0x19, 0x11],
+        'Л' => [0x07, 0x09, 0x09, 0x09, 0x09, 0x09, 0x11],
+        'П' => [0x1F, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11],
+        'У' => [0x11, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        'Ф' => [0x04, 0x0E, 0x15, 0x15, 0x15, 0x0E, 0x04],
+        'Ц' => [0x12, 0x12, 0x12, 0x12, 0x12, 0x1F, 0x01],
+        'Ч' => [0x11, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x01],
+        'Ш' => [0x15, 0x15, 0x15, 0x15, 0x15, 0x15, 0x1F],
+        'Щ' => [0x15, 0x15, 0x15, 0x15, 0x15, 0x1F, 0x01],
+        'Ъ' => [0x18, 0x08, 0x08, 0x0E, 0x09, 0x09, 0x0E],
+        'Ы' => [0x11, 0x11, 0x11, 0x1D, 0x13, 0x13, 0x1D],
+        'Ь' => [0x10, 0x10, 0x10, 0x1E, 0x11, 0x11, 0x1E],
+        'Э' => [0x0E, 0x11, 0x01, 0x07, 0x01, 0x11, 0x0E],
+        'Ю' => [0x16, 0x19, 0x19, 0x1D, 0x19, 0x19, 0x16],
+        'Я' => [0x0F, 0x11, 0x11, 0x0F, 0x05, 0x09, 0x11],
+        '°' => [0x0C, 0x12, 0x12, 0x0C, 0x00, 0x00, 0x00],
+        '—' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
         '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
         '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
         '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
@@ -453,11 +594,10 @@ fn glyph_rows_5x7(ch: char) -> [u8; 7] {
 
 fn build_font_atlas_bytes() -> Vec<u8> {
     let mut bytes = vec![0u8; ATLAS_W * ATLAS_H];
-    for code in 0u8..64u8 {
-        let ch = (code + 32) as char;
+    let mut blit = |code: usize, ch: char| {
         let rows = glyph_rows_5x7(ch);
-        let col = (code as usize) % FONT_COLS;
-        let row = (code as usize) / FONT_COLS;
+        let col = code % FONT_COLS;
+        let row = code / FONT_COLS;
         let ox = col * CELL_W;
         let oy = row * CELL_H;
         for (y, &bits) in rows.iter().enumerate() {
@@ -467,7 +607,16 @@ fn build_font_atlas_bytes() -> Vec<u8> {
                 }
             }
         }
+    };
+    for code in 0u8..64u8 {
+        blit(code as usize, (code + 32) as char);
     }
+    for (i, ch) in ('А'..='Я').enumerate() {
+        blit(64 + i, ch);
+    }
+    blit(96, 'Ё');
+    blit(97, '°');
+    blit(98, '—');
     bytes
 }
 
@@ -600,14 +749,73 @@ impl HudBatch {
         }
     }
 
+    fn push_tri(&mut self, p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], color: [f32; 4]) {
+        if self.verts.len() + 3 > MAX_HUD_VERTS {
+            return;
+        }
+        let mk = |pos_px| HudVertex {
+            pos_px,
+            uv: [0.0, 0.0],
+            color,
+            mode: 0.0,
+        };
+        self.verts.extend_from_slice(&[mk(p0), mk(p1), mk(p2)]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn chamfered_panel(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        cut: f32,
+        fill: [f32; 4],
+        border: [f32; 4],
+        border_w: f32,
+    ) {
+        let c = cut.min(w * 0.35).min(h * 0.35).max(0.0);
+        // Octagonal chamfered fill: center band + top/bottom strips + 4 corner triangles.
+        self.rect(x, y + c, w, (h - 2.0 * c).max(0.0), fill);
+        if c > 0.2 {
+            self.rect(x + c, y, (w - 2.0 * c).max(0.0), c, fill);
+            self.rect(x + c, y + h - c, (w - 2.0 * c).max(0.0), c, fill);
+            self.push_tri([x + c, y], [x + c, y + c], [x, y + c], fill);
+            self.push_tri([x + w - c, y], [x + w, y + c], [x + w - c, y + c], fill);
+            self.push_tri([x, y + h - c], [x + c, y + h - c], [x + c, y + h], fill);
+            self.push_tri(
+                [x + w - c, y + h - c],
+                [x + w, y + h - c],
+                [x + w - c, y + h],
+                fill,
+            );
+        }
+        // Crisp chamfered perimeter border.
+        let pts = [
+            [x + c, y],
+            [x + w - c, y],
+            [x + w, y + c],
+            [x + w, y + h - c],
+            [x + w - c, y + h],
+            [x + c, y + h],
+            [x, y + h - c],
+            [x, y + c],
+        ];
+        for i in 0..8 {
+            let a = pts[i];
+            let b = pts[(i + 1) % 8];
+            self.line(a[0], a[1], b[0], b[1], border_w, border);
+        }
+    }
+
     pub(crate) fn text(&mut self, mut x: f32, y: f32, scale: f32, text: &str, color: [f32; 4]) {
         let adv = 6.0 * scale;
         let gw = 5.0 * scale;
         let gh = 7.0 * scale;
         for ch in text.chars() {
-            let uc = ch.to_ascii_uppercase() as u32;
-            if (32..96).contains(&uc) && uc != 32 {
-                let code = (uc - 32) as usize;
+            if ch != ' '
+                && let Some(code) = glyph_index(ch)
+            {
                 let col = code % FONT_COLS;
                 let row = code / FONT_COLS;
                 let u0 = (col * CELL_W) as f32 / ATLAS_W as f32;
@@ -620,24 +828,6 @@ impl HudBatch {
         }
     }
 
-    pub(crate) fn text_shadowed(
-        &mut self,
-        x: f32,
-        y: f32,
-        scale: f32,
-        text: &str,
-        color: [f32; 4],
-    ) {
-        self.text(
-            x + 1.2,
-            y + 1.2,
-            scale,
-            text,
-            [0.02, 0.03, 0.02, color[3] * 0.85],
-        );
-        self.text(x, y, scale, text, color);
-    }
-
     pub(crate) fn text_centered(
         &mut self,
         cx: f32,
@@ -646,11 +836,237 @@ impl HudBatch {
         text: &str,
         color: [f32; 4],
     ) {
-        let w = text.len() as f32 * 6.0 * scale;
+        let w = text.chars().count() as f32 * 6.0 * scale;
         self.text(cx - w * 0.5, y, scale, text, color);
+    }
+
+    pub(crate) fn text_right(&mut self, rx: f32, y: f32, scale: f32, text: &str, color: [f32; 4]) {
+        let w = text.chars().count() as f32 * 6.0 * scale;
+        self.text(rx - w, y, scale, text, color);
     }
 }
 
+fn localize_module_ru(id: &str) -> &'static str {
+    let lo = id.to_ascii_lowercase();
+    if lo.contains("right_track") {
+        "ПРАВАЯ ГУСЕНИЦА"
+    } else if lo.contains("left_track") {
+        "ЛЕВАЯ ГУСЕНИЦА"
+    } else if lo.contains("track") {
+        "ГУСЕНИЦА"
+    } else if lo.contains("engine") {
+        "ДВИГАТЕЛЬ"
+    } else if lo.contains("transmission") {
+        "ТРАНСМИССИЯ"
+    } else if lo.contains("breech") {
+        "КАЗЕННИК"
+    } else if lo.contains("barrel") {
+        "СТВОЛ"
+    } else if lo.contains("turret_ring") || lo.contains("turret_drive") {
+        "ПОГОН БАШНИ"
+    } else if lo.contains("ammo") {
+        "БОЕУКЛАДКА"
+    } else if lo.contains("fuel") {
+        "ТОПЛИВНЫЙ БАК"
+    } else if lo.contains("gunner") {
+        "НАВОДЧИК"
+    } else if lo.contains("driver") {
+        "МЕХВОД"
+    } else if lo.contains("commander") {
+        "КОМАНДИР"
+    } else if lo.contains("loader") {
+        "ЗАРЯЖАЮЩИЙ"
+    } else if lo.contains("optic") || lo.contains("sight") {
+        "ОПТИКА"
+    } else {
+        "МОДУЛЬ"
+    }
+}
+
+fn format_vehicle_short_name(spec_id: &str) -> String {
+    match spec_id {
+        "m1a2_sepv3_abrams" => "M1A2 SEP V3".to_owned(),
+        "t90m_proryv" => "Т-90М".to_owned(),
+        "leopard_2a7v" => "LEOPARD 2A7V".to_owned(),
+        "bradley_m2a4" => "M2A4 BRADLEY".to_owned(),
+        "bmp3m" => "БМП-3М".to_owned(),
+        _ => spec_id.replace('_', " ").to_ascii_uppercase(),
+    }
+}
+
+fn draw_icon_speedo(b: &mut HudBatch, cx: f32, cy: f32, col: [f32; 4]) {
+    b.arc(cx, cy + 2.0, 8.0, 195.0, 345.0, 10, 1.5, col);
+    b.line(cx, cy + 2.0, cx + 5.0, cy - 3.5, 1.5, col);
+    b.rect(cx - 1.5, cy + 0.5, 3.0, 3.0, col);
+}
+
+fn draw_icon_gear(b: &mut HudBatch, cx: f32, cy: f32, col: [f32; 4]) {
+    b.line(cx - 5.0, cy - 5.0, cx - 5.0, cy + 5.0, 1.4, col);
+    b.line(cx, cy - 5.0, cx, cy + 5.0, 1.4, col);
+    b.line(cx + 5.0, cy - 5.0, cx + 5.0, cy + 2.0, 1.4, col);
+    b.line(cx - 5.0, cy, cx + 5.0, cy, 1.4, col);
+    b.rect(cx - 1.5, cy - 6.5, 3.0, 3.0, col);
+}
+
+fn draw_icon_crew(b: &mut HudBatch, cx: f32, cy: f32, col: [f32; 4]) {
+    // Twin crew silhouettes matching 01-tank-approved.png.
+    for dx in [-4.0_f32, 3.5_f32] {
+        b.rect(cx + dx - 2.0, cy - 5.5, 4.0, 4.0, col);
+        b.rect(cx + dx - 3.5, cy - 0.5, 7.0, 6.0, col);
+    }
+}
+
+fn draw_icon_shell(b: &mut HudBatch, x: f32, cy: f32, kind: ShellKind, col: [f32; 4]) {
+    match kind {
+        ShellKind::Apfsds => {
+            // Saboted fin-stabilized dart silhouette.
+            b.rect(x, cy - 2.5, 14.0, 5.0, col);
+            b.rect(x + 14.0, cy - 3.5, 7.0, 7.0, col);
+            b.rect(x + 21.0, cy - 1.5, 11.0, 3.0, col);
+            b.push_tri(
+                [x + 32.0, cy - 1.8],
+                [x + 38.0, cy],
+                [x + 32.0, cy + 1.8],
+                col,
+            );
+        }
+        ShellKind::Heat => {
+            // Finned shaped-charge probe round.
+            b.rect(x, cy - 3.0, 12.0, 6.0, col);
+            b.rect(x + 12.0, cy - 4.0, 14.0, 8.0, col);
+            b.push_tri(
+                [x + 26.0, cy - 4.0],
+                [x + 33.0, cy - 1.2],
+                [x + 26.0, cy + 4.0],
+                col,
+            );
+            b.rect(x + 31.0, cy - 1.0, 6.0, 2.0, col);
+        }
+        _ => {
+            // High-explosive ogive shell.
+            b.rect(x, cy - 4.0, 24.0, 8.0, col);
+            b.push_tri(
+                [x + 24.0, cy - 4.0],
+                [x + 36.0, cy],
+                [x + 24.0, cy + 4.0],
+                col,
+            );
+        }
+    }
+}
+
+fn draw_icon_smoke(b: &mut HudBatch, cx: f32, cy: f32, col: [f32; 4]) {
+    b.rect(cx - 7.0, cy - 3.0, 14.0, 7.0, col);
+    b.rect(cx - 4.0, cy - 6.5, 9.0, 5.0, col);
+    b.rect(cx - 9.0, cy - 1.0, 5.0, 5.0, col);
+    b.rect(cx + 4.0, cy - 1.0, 5.0, 5.0, col);
+    for dx in [-4.5_f32, 0.0, 4.5] {
+        b.rect(cx + dx - 1.0, cy + 6.0, 2.2, 2.2, col);
+    }
+}
+
+fn draw_icon_fpe(b: &mut HudBatch, cx: f32, cy: f32, col: [f32; 4]) {
+    b.rect(cx - 4.5, cy - 3.0, 9.0, 12.0, col);
+    b.rect(cx - 3.0, cy - 6.0, 6.0, 3.0, col);
+    b.rect(cx - 1.5, cy - 8.5, 3.0, 2.5, col);
+    b.line(cx + 1.5, cy - 7.5, cx + 6.5, cy - 9.0, 1.5, col);
+    b.line(cx - 4.5, cy - 5.0, cx - 8.0, cy + 1.0, 1.5, col);
+}
+
+fn draw_icon_water(b: &mut HudBatch, cx: f32, cy: f32, col: [f32; 4]) {
+    b.push_tri(
+        [cx, cy - 7.0],
+        [cx + 5.0, cy + 1.0],
+        [cx - 5.0, cy + 1.0],
+        col,
+    );
+    b.rect(cx - 4.5, cy + 0.5, 9.0, 4.5, col);
+    b.rect(cx - 3.0, cy + 4.5, 6.0, 2.0, col);
+}
+
+fn draw_icon_food(b: &mut HudBatch, cx: f32, cy: f32, col: [f32; 4]) {
+    b.rect(cx - 6.0, cy - 5.0, 12.0, 3.0, col);
+    b.rect(cx - 6.0, cy - 1.0, 12.0, 3.0, col);
+    b.rect(cx - 6.0, cy + 3.0, 12.0, 3.0, col);
+}
+
+fn draw_hotbar_item_icon(b: &mut HudBatch, cx: f32, cy: f32, item_id: &str, col: [f32; 4]) {
+    let lo = item_id.to_ascii_lowercase();
+    // Match magazines and ammo boxes before weapon prefixes (e.g. `mag_ak12_30` contains `ak12`).
+    if lo.contains("mag_") || lo.contains("magazine") {
+        // Curved tactical magazine silhouette.
+        b.line(cx + 2.0, cy - 10.0, cx + 0.5, cy + 1.0, 5.5, col);
+        b.line(cx + 0.5, cy + 1.0, cx - 3.5, cy + 10.0, 5.5, col);
+    } else if lo.contains("ammo") {
+        // Ammo box silhouette.
+        b.rect(cx - 9.0, cy - 4.5, 18.0, 12.0, col);
+        b.rect(cx - 5.0, cy - 7.0, 10.0, 2.5, col);
+        b.rect(cx - 5.5, cy - 0.5, 11.0, 2.0, OLIVE_BG_DARK);
+    } else if lo.contains("ak12")
+        || lo.contains("m4a1")
+        || lo.contains("awm")
+        || lo.contains("svds")
+    {
+        // Assault / sniper rifle silhouette.
+        b.rect(cx - 14.0, cy - 2.0, 22.0, 4.0, col);
+        b.rect(cx + 8.0, cy - 1.0, 10.0, 2.0, col);
+        b.rect(cx - 18.0, cy - 1.5, 5.0, 5.5, col);
+        b.line(cx - 3.0, cy + 2.0, cx - 5.5, cy + 8.0, 2.6, col);
+        b.line(cx + 2.5, cy + 2.0, cx + 5.0, cy + 9.0, 3.0, col);
+        b.rect(cx - 4.0, cy - 4.5, 6.0, 2.5, col);
+    } else if lo.contains("glock") || lo.contains("deagle") || lo.contains("pistol") {
+        b.rect(cx - 8.0, cy - 4.0, 16.0, 4.5, col);
+        b.line(cx - 5.0, cy + 0.5, cx - 7.5, cy + 8.5, 3.6, col);
+    } else if lo.contains("ifak")
+        || lo.contains("med")
+        || lo.contains("cms")
+        || lo.contains("bandage")
+        || lo.contains("tourniquet")
+        || lo.contains("splint")
+        || lo.contains("morphine")
+        || lo.contains("analgin")
+        || lo.contains("adrenaline")
+        || lo.contains("plaster")
+    {
+        // Tactical medkit pouch with carved cross.
+        b.rect(cx - 10.0, cy - 6.0, 20.0, 13.0, col);
+        b.rect(cx - 4.0, cy - 9.0, 8.0, 3.0, col);
+        b.rect(cx - 1.5, cy - 3.5, 3.0, 8.0, OLIVE_BG_DARK);
+        b.rect(cx - 4.0, cy - 1.0, 8.0, 3.0, OLIVE_BG_DARK);
+    } else if lo.contains("water") || lo.contains("canteen") || lo.contains("drink") {
+        // Military water canteen silhouette.
+        b.rect(cx - 6.5, cy - 3.5, 13.0, 12.5, col);
+        b.rect(cx - 3.0, cy - 8.0, 6.0, 4.5, col);
+        b.rect(cx - 4.0, cy - 9.5, 8.0, 2.0, col);
+    } else if lo.contains("mre")
+        || lo.contains("ration")
+        || lo.contains("tushonka")
+        || lo.contains("bar")
+    {
+        // MRE / field ration pouch silhouette.
+        b.line(cx - 9.0, cy + 4.0, cx + 9.0, cy - 4.0, 9.0, col);
+        b.line(cx - 6.0, cy + 2.5, cx + 6.0, cy - 2.5, 1.5, OLIVE_BG_DARK);
+    } else if lo.contains("radio")
+        || lo.contains("jammer")
+        || lo.contains("uav")
+        || lo.contains("fpv")
+    {
+        // Tactical radio / controller with tall antenna.
+        b.rect(cx - 5.5, cy - 3.0, 11.0, 13.0, col);
+        b.rect(cx + 2.0, cy - 14.0, 2.2, 11.0, col);
+        b.rect(cx - 3.5, cy - 0.5, 7.0, 4.0, OLIVE_BG_DARK);
+    } else if lo.contains("grenade") || lo.contains("m67") || lo.contains("f1_") {
+        b.rect(cx - 5.0, cy - 3.0, 10.0, 11.0, col);
+        b.rect(cx - 2.5, cy - 7.5, 5.0, 4.5, col);
+        b.line(cx + 2.5, cy - 6.0, cx + 6.5, cy + 1.0, 1.6, col);
+    } else {
+        // Generic item / block silhouette.
+        b.rect(cx - 7.5, cy - 7.5, 15.0, 15.0, col);
+        b.rect_outline(cx - 7.5, cy - 7.5, 15.0, 15.0, 1.4, OLIVE_BG_DARK);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_vehicle_hud_vertices(
     st: &ExtractedHudState,
     w: f32,
@@ -659,6 +1075,7 @@ fn build_vehicle_hud_vertices(
     cam_sec: [i32; 3],
     own_pip_active: bool,
     hit_pip_active: bool,
+    med_pip_active: bool,
 ) -> (Vec<HudVertex>, [f32; 4]) {
     let mut b = HudBatch::new();
     let cx = w * 0.5;
@@ -672,7 +1089,7 @@ fn build_vehicle_hud_vertices(
     }
 
     if st.seated_vehicle.is_none() {
-        draw_infantry_hud_2d(&mut b, st, w, h);
+        draw_infantry_hud_2d(&mut b, st, w, h, med_pip_active);
         if st.tactical.has_any_overlay() {
             draw_tactical_hud_2d(&mut b, &st.tactical, w, h, clip_from_rel, cam_sec);
         }
@@ -868,94 +1285,27 @@ fn build_vehicle_hud_vertices(
         }
     }
 
-    // 2. Top Compass Ribbon (120 deg tape).
-    let bar_w = (w * 0.34).clamp(300.0, 480.0);
-    let bar_x = cx - bar_w * 0.5;
-    let bar_y = 14.0;
-    b.rect(bar_x, bar_y, bar_w, 24.0, [0.04, 0.06, 0.05, 0.72]);
-    b.rect_outline(bar_x, bar_y, bar_w, 24.0, 1.0, [0.35, 0.45, 0.38, 0.7]);
+    // 2. Top-Center Compact Numeric Heading Badge (`01-tank-approved.png`: `335°`).
     let cam_heading = (st.view_yaw_deg + 180.0).rem_euclid(360.0);
-    let px_per_deg = bar_w / 120.0;
-    for deg_i in (0..360).step_by(15) {
-        let mut diff = deg_i as f32 - cam_heading;
-        if diff > 180.0 {
-            diff -= 360.0;
-        } else if diff < -180.0 {
-            diff += 360.0;
-        }
-        if diff.abs() <= 58.0 {
-            let tx = cx + diff * px_per_deg;
-            let major = deg_i % 45 == 0;
-            b.line(
-                tx,
-                bar_y + if major { 2.0 } else { 12.0 },
-                tx,
-                bar_y + 22.0,
-                1.2,
-                [0.75, 0.85, 0.78, 0.85],
-            );
-            if major {
-                let lbl = match deg_i {
-                    0 => "N",
-                    45 => "NE",
-                    90 => "E",
-                    135 => "SE",
-                    180 => "S",
-                    225 => "SW",
-                    270 => "W",
-                    315 => "NW",
-                    _ => "",
-                };
-                let col = if deg_i == 0 {
-                    [1.0, 0.75, 0.2, 1.0]
-                } else {
-                    [0.9, 0.96, 0.92, 0.95]
-                };
-                b.text_centered(tx, bar_y + 4.0, 1.35, lbl, col);
-            }
-        }
-    }
-    // Hull heading chevron on compass.
-    let (hull_mc_yaw, _) = dir_to_mc_yaw_pitch(vehicle_hull_quat(rec) * Vec3::NEG_Z);
-    let hull_heading = (hull_mc_yaw + 180.0).rem_euclid(360.0);
-    let mut hdiff = hull_heading - cam_heading;
-    if hdiff > 180.0 {
-        hdiff -= 360.0;
-    } else if hdiff < -180.0 {
-        hdiff += 360.0;
-    }
-    if hdiff.abs() <= 58.0 {
-        let hx = cx + hdiff * px_per_deg;
-        b.rect(hx - 3.0, bar_y + 18.0, 6.0, 5.0, [0.25, 0.9, 1.0, 0.95]);
-    }
-    // Center lubber needle + numeric heading pill.
-    b.line(
-        cx,
-        bar_y - 2.0,
-        cx,
-        bar_y + 26.0,
-        2.0,
-        [0.3, 1.0, 0.5, 0.95],
-    );
-    b.rect(
-        cx - 22.0,
-        bar_y + 26.0,
-        44.0,
-        16.0,
-        [0.04, 0.06, 0.05, 0.82],
-    );
-    b.text_centered(
-        cx,
-        bar_y + 29.0,
+    let hdg_txt = format!("{:03}°", cam_heading.round() as i32 % 360);
+    let badge_w = 78.0;
+    let badge_h = 30.0;
+    b.chamfered_panel(
+        cx - badge_w * 0.5,
+        12.0,
+        badge_w,
+        badge_h,
+        6.0,
+        OLIVE_BG,
+        OLIVE_BORDER,
         1.4,
-        &format!("{:03}", cam_heading.round() as i32 % 360),
-        [0.4, 1.0, 0.6, 1.0],
     );
+    b.text_centered(cx, 20.0, 2.0, &hdg_txt, CREAM_TEXT);
 
-    // 3. Bottom-Left 3D Own-Tank Module Status Hologram + Frameless Shadowed Java Telemetry.
-    let holo_size = (h * 0.26).clamp(156.0, 210.0);
-    let holo_x = 14.0;
-    let holo_y = h - holo_size - 64.0;
+    // 3. Bottom-Left: 3D Own-Tank Olive Hologram + Compact Telemetry Pill (`19 КМ/Ч | 2 | 4/4`).
+    let holo_size = (h * 0.255).clamp(152.0, 204.0);
+    let holo_x = 16.0;
+    let holo_y = h - holo_size - 52.0;
     if own_pip_active {
         b.push_quad(
             holo_x,
@@ -970,157 +1320,77 @@ fn build_vehicle_hud_vertices(
     }
 
     let tele_x = 18.0;
-    let tele_y = h - 62.0;
+    let tele_y = h - 54.0;
+    let tele_w = 278.0;
+    let tele_h = 38.0;
+    b.chamfered_panel(
+        tele_x,
+        tele_y,
+        tele_w,
+        tele_h,
+        6.0,
+        OLIVE_BG,
+        OLIVE_BORDER,
+        1.4,
+    );
+    let mid_y = tele_y + tele_h * 0.5;
+    draw_icon_speedo(&mut b, tele_x + 20.0, mid_y, CREAM_MUTED);
+    let spd_val = format!("{:02}", rec.speed_kmh().round() as i32);
+    b.text(tele_x + 36.0, tele_y + 11.0, 2.2, &spd_val, CREAM_TEXT);
+    b.text(tele_x + 68.0, tele_y + 16.0, 1.35, "КМ/Ч", CREAM_MUTED);
+
+    // Divider 1
+    b.rect(
+        tele_x + 112.0,
+        tele_y + 9.0,
+        1.2,
+        tele_h - 18.0,
+        OLIVE_DIVIDER,
+    );
+    draw_icon_gear(&mut b, tele_x + 132.0, mid_y, CREAM_MUTED);
     let gear_str = if rec.gear < 0 {
         format!("R{}", rec.gear.unsigned_abs())
     } else if rec.gear == 0 {
         "N".to_owned()
     } else {
-        format!("G{}", rec.gear)
+        format!("{}", rec.gear)
     };
-    let tele = format!(
-        "{:02} KM/H   {}   {:04} RPM",
-        rec.speed_kmh().round() as i32,
-        gear_str,
-        rec.engine_rpm.round() as i32
+    b.text(tele_x + 148.0, tele_y + 11.0, 2.2, &gear_str, CREAM_TEXT);
+
+    // Divider 2
+    b.rect(
+        tele_x + 186.0,
+        tele_y + 9.0,
+        1.2,
+        tele_h - 18.0,
+        OLIVE_DIVIDER,
     );
-    b.text_shadowed(tele_x, tele_y, 1.65, &tele, [0.94, 0.98, 0.95, 1.0]);
-
-    let seat_lbl = seat_role_label(spec, &st.seated_seat_id);
-    let crew_alive = (rec.crew_alive_mask & 0x0F).count_ones();
-    let seat_line = if let Some(swap_s) = rec.crew_swap_timer_s {
-        format!("{seat_lbl}   SWAP {:.1}S", swap_s)
-    } else {
-        format!("{seat_lbl}   CREW {crew_alive}/4")
-    };
-    b.text_shadowed(
-        tele_x,
-        tele_y + 20.0,
-        1.35,
-        &seat_line,
-        [0.62, 0.88, 0.72, 0.96],
+    draw_icon_crew(&mut b, tele_x + 206.0, mid_y, CREAM_MUTED);
+    let crew_total = spec
+        .map(|s| s.modules.iter().filter(|m| m.kind.is_crew()).count().max(1))
+        .unwrap_or(4);
+    let crew_alive = ((rec.crew_alive_mask & 0x0F).count_ones() as usize).min(crew_total);
+    b.text(
+        tele_x + 224.0,
+        tele_y + 12.0,
+        1.9,
+        &format!("{crew_alive}/{crew_total}"),
+        CREAM_TEXT,
     );
 
-    // Compact system health & active alerts row right below seat line.
-    if (rec.flags & FLAG_FIRE_ACTIVE) != 0 {
-        draw_status_chip(
-            &mut b,
-            tele_x,
-            tele_y + 38.0,
-            122.0,
-            "FIRE! [6] FPE",
-            [1.0, 0.22, 0.18, 1.0],
-        );
-    } else if (rec.flags & FLAG_BLOWOUT_VENTING) != 0 {
-        draw_status_chip(
-            &mut b,
-            tele_x,
-            tele_y + 38.0,
-            122.0,
-            "BLOWOUT VENT",
-            [1.0, 0.55, 0.18, 1.0],
-        );
-    } else if (rec.flags & FLAG_REPAIRING) != 0 {
-        draw_status_chip(
-            &mut b,
-            tele_x,
-            tele_y + 38.0,
-            135.0,
-            &format!(
-                "REPAIR {:02}%",
-                (rec.repair_progress * 100.0).round() as i32
-            ),
-            [1.0, 0.82, 0.22, 1.0],
-        );
-    } else if (rec.flags & FLAG_OPTICS_DAMAGED) != 0 {
-        draw_status_chip(
-            &mut b,
-            tele_x,
-            tele_y + 38.0,
-            118.0,
-            "OPTICS DMG",
-            [1.0, 0.45, 0.2, 1.0],
-        );
-    } else {
-        let eng_c = if (rec.flags & FLAG_ENGINE_DISABLED) != 0 {
-            [1.0, 0.25, 0.22, 1.0]
-        } else {
-            [0.38, 0.90, 0.54, 0.92]
-        };
-        let trn_c = if (rec.flags & FLAG_TRANSMISSION_DISABLED) != 0 {
-            [1.0, 0.25, 0.22, 1.0]
-        } else {
-            [0.38, 0.90, 0.54, 0.92]
-        };
-        let gun_c = if (rec.flags & (FLAG_BREECH_DISABLED | FLAG_TURRET_RING_DISABLED)) != 0 {
-            [1.0, 0.25, 0.22, 1.0]
-        } else {
-            [0.38, 0.90, 0.54, 0.92]
-        };
-        draw_status_chip(&mut b, tele_x, tele_y + 38.0, 48.0, "ENG", eng_c);
-        draw_status_chip(&mut b, tele_x + 54.0, tele_y + 38.0, 48.0, "TRN", trn_c);
-        draw_status_chip(&mut b, tele_x + 108.0, tele_y + 38.0, 48.0, "GUN", gun_c);
-    }
-
-    // Compact damaged-module legend beside the 3D hologram whenever own modules take damage.
-    let damaged_mods: Vec<(&str, f32)> = rec
-        .module_health
-        .iter()
-        .filter(|m| m.destroyed || m.hp_ratio < 0.99)
-        .take(5)
-        .map(|m| {
-            (
-                m.id.as_str(),
-                if m.destroyed {
-                    0.0
-                } else {
-                    m.hp_ratio.clamp(0.0, 1.0)
-                },
-            )
-        })
-        .collect();
-    if !damaged_mods.is_empty() {
-        let lx = holo_x + holo_size + 4.0;
-        let ly = h - 72.0 - damaged_mods.len() as f32 * 14.0;
-        for (idx, (mid, ratio)) in damaged_mods.iter().enumerate() {
-            let ry = ly + idx as f32 * 14.0;
-            let mc = if *ratio <= 0.01 {
-                [1.0, 0.22, 0.20, 1.0]
-            } else if *ratio < 0.50 {
-                [1.0, 0.58, 0.16, 1.0]
-            } else {
-                [1.0, 0.88, 0.28, 1.0]
-            };
-            let short_id: String = mid.to_ascii_uppercase().chars().take(12).collect();
-            b.text_shadowed(
-                lx,
-                ry,
-                1.15,
-                &format!("{short_id} {:02}%", (*ratio * 100.0).round() as i32),
-                mc,
-            );
-        }
-    }
-
-    // 4. Bottom-Center Weapon & Systems Bar (Java compact layout).
+    // 4. Bottom-Center: Exactly 3 Selectable Ammo Slots (`1`–`3`) with Shell Pictogram, Type,
+    // Remaining Count, Highlighted Selection, and Thin Readiness/Reload Bar (`01-tank-approved.png`).
     let ammo_ids: Vec<&str> = spec
         .and_then(primary_weapon)
         .map(|w| w.ammo_ids.iter().map(String::as_str).collect())
-        .unwrap_or_else(|| vec!["APFSDS", "HEAT"]);
-    let slot_count = ammo_ids.len().clamp(1, 4);
-    let slot_w = 84.0;
-    let slot_gap = 5.0;
-    let has_mg = !rec.mg_mag_ammo.is_empty();
-    let mg_w = if has_mg { 86.0 } else { 0.0 };
-    let util_w = 64.0;
-    let div_w = 9.0;
-    let total_w = slot_count as f32 * (slot_w + slot_gap)
-        + if has_mg { mg_w + slot_gap } else { 0.0 }
-        + div_w
-        + 2.0 * (util_w + slot_gap)
-        - slot_gap;
-    let mut sx = cx - total_w * 0.5;
-    let sy = h - 74.0;
+        .unwrap_or_else(|| vec!["m829a4", "m830a1", "m908_he"]);
+    let slot_count = ammo_ids.len().clamp(1, 3);
+    let slot_w = (w * 0.145).clamp(156.0, 192.0);
+    let slot_h = 44.0;
+    let slot_gap = 8.0;
+    let ammo_total_w = slot_count as f32 * slot_w + (slot_count - 1) as f32 * slot_gap;
+    let mut sx = cx - ammo_total_w * 0.5;
+    let sy = h - 58.0;
 
     for (i, ammo_id) in ammo_ids.iter().take(slot_count).enumerate() {
         let count = rec.per_slot_ammo.get(i).copied().unwrap_or(if i == 0 {
@@ -1128,192 +1398,153 @@ fn build_vehicle_hud_vertices(
         } else {
             0
         });
-        let is_loaded = usize::from(rec.loaded_ammo_slot) == i;
-        let is_selected = usize::from(st.selected_ammo_slot) == i;
-        let border = if is_loaded {
-            [0.30, 1.0, 0.50, 0.95]
-        } else if is_selected {
-            [1.0, 0.78, 0.22, 0.95]
+        let is_selected = usize::from(st.selected_ammo_slot) == i
+            || (usize::from(st.selected_ammo_slot) >= slot_count
+                && usize::from(rec.loaded_ammo_slot) == i);
+        let shell_def = spec.and_then(|s| s.find_shell(ammo_id));
+        let shell_kind = shell_def.map(|s| s.kind).unwrap_or(match i {
+            0 => ShellKind::Apfsds,
+            1 => ShellKind::Heat,
+            _ => ShellKind::He,
+        });
+        let short_name: String = if ammo_id.to_ascii_lowercase().ends_with("_he") {
+            "HE".to_owned()
         } else {
-            [0.32, 0.42, 0.38, 0.62]
+            ammo_id
+                .split('_')
+                .next()
+                .unwrap_or(ammo_id)
+                .to_ascii_uppercase()
+                .chars()
+                .take(8)
+                .collect()
         };
-        b.rect(sx, sy, slot_w, 44.0, [0.03, 0.05, 0.04, 0.80]);
-        if is_loaded && rec.reload_progress < 0.999 {
-            b.rect(
-                sx + 2.0,
-                sy + 38.0,
-                (slot_w - 4.0) * rec.reload_progress.clamp(0.0, 1.0),
-                4.0,
-                [1.0, 0.72, 0.20, 0.92],
-            );
-        }
-        b.rect_outline(
-            sx,
-            sy,
-            slot_w,
-            44.0,
-            if is_loaded || is_selected { 1.6 } else { 1.0 },
-            border,
+
+        let fill = if is_selected { OLIVE_BG_SEL } else { OLIVE_BG };
+        let border = if is_selected {
+            OLIVE_BORDER_SEL
+        } else {
+            OLIVE_BORDER
+        };
+        let bw = if is_selected { 2.0 } else { 1.3 };
+        b.chamfered_panel(sx, sy, slot_w, slot_h, 6.0, fill, border, bw);
+
+        // Top-left boxed keycap `[1]`..`[3]`.
+        b.rect_outline(sx + 7.0, sy + 7.0, 16.0, 16.0, 1.1, border);
+        b.text_centered(
+            sx + 15.0,
+            sy + 10.5,
+            1.35,
+            &format!("{}", i + 1),
+            CREAM_TEXT,
         );
-        let short_name: String = ammo_id
-            .split('_')
-            .next_back()
-            .unwrap_or(ammo_id)
-            .chars()
-            .take(6)
-            .collect();
-        b.text(
-            sx + 6.0,
-            sy + 6.0,
-            1.3,
-            &format!("{} {}", i + 1, short_name),
-            border,
+
+        // Horizontal shell pictogram.
+        draw_icon_shell(
+            &mut b,
+            sx + 30.0,
+            sy + 19.0,
+            shell_kind,
+            if count > 0 { CREAM_TEXT } else { CREAM_MUTED },
         );
+
+        // Shell type + right-aligned remaining count.
         b.text(
-            sx + 6.0,
-            sy + 22.0,
-            1.55,
+            sx + 74.0,
+            sy + 14.0,
+            1.65,
+            &short_name,
+            if count > 0 { CREAM_TEXT } else { CREAM_MUTED },
+        );
+        b.text_right(
+            sx + slot_w - 10.0,
+            sy + 13.0,
+            1.85,
             &format!("{:02}", count),
-            [0.95, 0.98, 0.95, 1.0],
+            if count > 0 {
+                CREAM_TEXT
+            } else {
+                XRAY_TERRACOTTA
+            },
         );
+
+        // Thin readiness / reload progress bar along the bottom edge of the selected slot.
+        if is_selected {
+            let track_x = sx + 10.0;
+            let track_w = slot_w - 20.0;
+            let track_y = sy + slot_h - 6.5;
+            b.rect(track_x, track_y, track_w, 3.0, [0.06, 0.08, 0.04, 0.78]);
+            let prog = rec.reload_progress.clamp(0.0, 1.0);
+            let bar_col = if prog >= 0.99 {
+                [0.93, 0.94, 0.84, 0.98]
+            } else {
+                [0.96, 0.78, 0.28, 0.96]
+            };
+            b.rect(track_x, track_y, track_w * prog, 3.0, bar_col);
+        }
         sx += slot_w + slot_gap;
     }
 
-    if let Some(&mg_mag) = rec.mg_mag_ammo.first() {
-        let mg_res = rec.mg_reserve_ammo.first().copied().unwrap_or(0);
-        let mg_rel = rec.mg_reload_progress.first().copied().unwrap_or(1.0);
-        b.rect(sx, sy, mg_w, 44.0, [0.03, 0.05, 0.04, 0.80]);
-        b.rect_outline(sx, sy, mg_w, 44.0, 1.1, [0.78, 0.84, 0.42, 0.82]);
-        b.text(
-            sx + 6.0,
-            sy + 6.0,
-            1.25,
-            "COAX/MG",
-            [0.85, 0.92, 0.55, 0.95],
-        );
-        b.text(
-            sx + 6.0,
-            sy + 22.0,
-            1.4,
-            &format!("{mg_mag}/{mg_res}"),
-            [0.98, 0.98, 0.92, 1.0],
-        );
-        if mg_rel < 0.99 {
-            b.rect(
-                sx + 2.0,
-                sy + 38.0,
-                (mg_w - 4.0) * mg_rel.clamp(0.0, 1.0),
-                4.0,
-                [1.0, 0.72, 0.20, 0.92],
-            );
-        }
-        sx += mg_w + slot_gap;
-    }
+    // 5. Bottom-Right: ONLY Smoke (`[G]`) and Fire Extinguisher (`[6]`) Cards (`01-tank-approved.png`).
+    let fpe_w = 94.0;
+    let smk_w = 104.0;
+    let util_h = 44.0;
+    let util_y = h - 58.0;
+    let fpe_x = w - fpe_w - 18.0;
+    let smk_x = fpe_x - smk_w - 8.0;
 
-    // Crisp vertical divider between weapons & defensive countermeasures.
-    b.rect(sx + 2.0, sy + 4.0, 1.5, 36.0, [0.42, 0.52, 0.48, 0.65]);
-    sx += div_w;
-
-    b.rect(sx, sy, util_w, 44.0, [0.03, 0.05, 0.04, 0.80]);
-    b.rect_outline(sx, sy, util_w, 44.0, 1.1, [0.55, 0.75, 0.85, 0.80]);
-    b.text(sx + 6.0, sy + 6.0, 1.3, "G SMK", [0.70, 0.88, 0.96, 0.95]);
-    b.text(
-        sx + 6.0,
-        sy + 22.0,
-        1.55,
-        &format!("X{}", rec.smoke_charges),
-        [0.95, 0.98, 1.0, 1.0],
+    // Smoke card [G]
+    b.chamfered_panel(
+        smk_x,
+        util_y,
+        smk_w,
+        util_h,
+        6.0,
+        OLIVE_BG,
+        OLIVE_BORDER,
+        1.4,
     );
-    sx += util_w + slot_gap;
+    b.rect_outline(smk_x + 8.0, util_y + 8.0, 16.0, 16.0, 1.1, OLIVE_BORDER);
+    b.text_centered(smk_x + 16.0, util_y + 11.5, 1.35, "G", CREAM_TEXT);
+    draw_icon_smoke(&mut b, smk_x + 48.0, util_y + 22.0, CREAM_TEXT);
+    b.text_right(
+        smk_x + smk_w - 10.0,
+        util_y + 14.0,
+        1.9,
+        &format!("{}", rec.smoke_charges),
+        CREAM_TEXT,
+    );
 
-    let fpe_border = if (rec.flags & FLAG_FIRE_ACTIVE) != 0 {
-        [1.0, 0.22, 0.18, 1.0]
+    // FPE card [6]
+    let fpe_fire = (rec.flags & FLAG_FIRE_ACTIVE) != 0;
+    let fpe_border = if fpe_fire {
+        [1.0, 0.30, 0.22, 1.0]
     } else {
-        [0.85, 0.55, 0.35, 0.80]
+        OLIVE_BORDER
     };
-    b.rect(sx, sy, util_w, 44.0, [0.03, 0.05, 0.04, 0.80]);
-    b.rect_outline(sx, sy, util_w, 44.0, 1.3, fpe_border);
-    b.text(sx + 6.0, sy + 6.0, 1.3, "6 FPE", fpe_border);
-    b.text(
-        sx + 6.0,
-        sy + 22.0,
-        1.55,
-        &format!("X{}", rec.fpe_charges),
-        [1.0, 0.94, 0.90, 1.0],
-    );
-
-    // Status chips row beneath weapon bar.
-    let chip_y = h - 24.0;
-    let mut cx_chip = cx - total_w * 0.5;
-    let on_c = [0.3, 1.0, 0.55, 0.95];
-    let off_c = [0.45, 0.52, 0.48, 0.72];
-    draw_status_chip(
-        &mut b,
-        cx_chip,
-        chip_y,
-        66.0,
-        "T STAB",
-        if st.stabilizer_on || (rec.flags & FLAG_STABILIZER) != 0 {
-            on_c
+    b.chamfered_panel(
+        fpe_x,
+        util_y,
+        fpe_w,
+        util_h,
+        6.0,
+        if fpe_fire {
+            [0.34, 0.08, 0.06, 0.90]
         } else {
-            off_c
+            OLIVE_BG
         },
+        fpe_border,
+        if fpe_fire { 2.0 } else { 1.4 },
     );
-    cx_chip += 72.0;
-    draw_status_chip(
-        &mut b,
-        cx_chip,
-        chip_y,
-        74.0,
-        "L LIGHT",
-        if st.headlights_on || (rec.flags & FLAG_HEADLIGHTS) != 0 {
-            on_c
-        } else {
-            off_c
-        },
-    );
-    cx_chip += 80.0;
-    draw_status_chip(
-        &mut b,
-        cx_chip,
-        chip_y,
-        58.0,
-        "H ESS",
-        if st.ess_on || (rec.flags & FLAG_ESS_ACTIVE) != 0 {
-            on_c
-        } else {
-            off_c
-        },
-    );
-    cx_chip += 64.0;
-    draw_status_chip(
-        &mut b,
-        cx_chip,
-        chip_y,
-        52.0,
-        "C HK",
-        if st.hunter_killer_active || (rec.flags & FLAG_HUNTER_KILLER) != 0 {
-            [0.25, 0.92, 1.0, 0.98]
-        } else {
-            off_c
-        },
-    );
-    cx_chip += 58.0;
-    let lrf_lbl = match rec.lrf_distance_m {
-        Some(d) => format!("V {:.0}M", d),
-        None => "V LRF".to_owned(),
-    };
-    draw_status_chip(
-        &mut b,
-        cx_chip,
-        chip_y,
-        88.0,
-        &lrf_lbl,
-        if rec.lrf_distance_m.is_some() {
-            [0.25, 0.92, 1.0, 0.98]
-        } else {
-            off_c
-        },
+    b.rect_outline(fpe_x + 8.0, util_y + 8.0, 16.0, 16.0, 1.1, fpe_border);
+    b.text_centered(fpe_x + 16.0, util_y + 11.5, 1.35, "6", CREAM_TEXT);
+    draw_icon_fpe(&mut b, fpe_x + 46.0, util_y + 22.0, CREAM_TEXT);
+    b.text_right(
+        fpe_x + fpe_w - 10.0,
+        util_y + 14.0,
+        1.9,
+        &format!("{}", rec.fpe_charges),
+        CREAM_TEXT,
     );
 
     if let Some((ref xray, ttl)) = st.latest_xray_hit {
@@ -1335,48 +1566,61 @@ fn draw_xray_hitcam_card(
     hit_pip_active: bool,
 ) {
     let alpha = (ttl / 0.55).clamp(0.0, 1.0);
-    let pip_w = 320.0;
-    let pip_h = if hit_pip_active { 164.0 } else { 0.0 };
-    let rows = xray.module_deltas.len().min(4);
-    let cw = pip_w + 16.0;
-    let ch = 64.0 + pip_h + rows as f32 * 14.0;
+    let pip_w = 340.0;
+    let pip_h = if hit_pip_active { 166.0 } else { 0.0 };
+    let cw = pip_w + 18.0;
+    let ch = 60.0 + pip_h;
     let x = w - cw - 16.0;
-    let y = 46.0;
+    let y = 14.0;
     let (verdict, vcol) = if xray.target_knocked_out {
-        ("TARGET DESTROYED", [1.0, 0.25, 0.20, alpha])
+        ("УНИЧТОЖЕН", [1.0, 0.34, 0.24, alpha])
     } else if xray.overpressure_kill {
-        ("OVERPRESSURE", [1.0, 0.52, 0.18, alpha])
+        ("ИЗБ. ДАВЛЕНИЕ", [1.0, 0.56, 0.22, alpha])
     } else {
         match xray.impact_kind {
             ImpactKind::Penetration | ImpactKind::Blowout | ImpactKind::TurretToss => {
-                ("PENETRATION", [0.35, 1.0, 0.55, alpha])
+                ("ПРОБИТИЕ", [0.88, 0.92, 0.78, alpha])
             }
-            ImpactKind::Ricochet => ("RICOCHET", [1.0, 0.82, 0.25, alpha]),
-            ImpactKind::NonPenetration => ("NON-PENETRATION", [0.85, 0.62, 0.35, alpha]),
-            _ => ("HIT", [0.85, 0.90, 0.88, alpha]),
+            ImpactKind::Ricochet => ("РИКОШЕТ", [0.96, 0.82, 0.30, alpha]),
+            ImpactKind::NonPenetration => ("НЕ ПРОБИТО", [0.92, 0.64, 0.30, alpha]),
+            _ => ("ПОПАДАНИЕ", [0.88, 0.90, 0.80, alpha]),
         }
     };
-    b.rect(x, y, cw, ch, [0.025, 0.038, 0.048, 0.86 * alpha]);
-    b.rect_outline(x, y, cw, ch, 1.4, vcol);
-    b.text(x + 10.0, y + 7.0, 1.4, verdict, vcol);
-    let target_lbl: String = xray
-        .target_spec_id
-        .to_ascii_uppercase()
-        .chars()
-        .take(18)
-        .collect();
-    b.text(
-        x + cw - 10.0 - target_lbl.len() as f32 * 6.9,
-        y + 8.0,
-        1.15,
+    b.chamfered_panel(
+        x,
+        y,
+        cw,
+        ch,
+        8.0,
+        [
+            OLIVE_BG_DARK[0],
+            OLIVE_BG_DARK[1],
+            OLIVE_BG_DARK[2],
+            0.90 * alpha,
+        ],
+        [
+            OLIVE_BORDER[0],
+            OLIVE_BORDER[1],
+            OLIVE_BORDER[2],
+            0.95 * alpha,
+        ],
+        1.6,
+    );
+    // Header: verdict left, target vehicle name right (`ПРОБИТИЕ   M1A2 SEP V3`).
+    b.text(x + 12.0, y + 10.0, 1.55, verdict, vcol);
+    let target_lbl = format_vehicle_short_name(&xray.target_spec_id);
+    b.text_right(
+        x + cw - 12.0,
+        y + 10.0,
+        1.45,
         &target_lbl,
-        [0.78, 0.88, 0.92, alpha],
+        [CREAM_MUTED[0], CREAM_MUTED[1], CREAM_MUTED[2], alpha],
     );
 
     // 3D X-Ray Hitcam viewport (mode = 4.0).
-    let mut cur_y = y + 26.0;
+    let mut cur_y = y + 28.0;
     if hit_pip_active {
-        let px = x + 8.0;
+        let px = x + 9.0;
         b.push_quad(
             px,
             cur_y,
@@ -1387,52 +1631,54 @@ fn draw_xray_hitcam_card(
             [1.0, 1.0, 1.0, alpha],
             4.0,
         );
-        b.rect_outline(
-            px,
-            cur_y,
-            pip_w,
-            pip_h,
-            1.0,
-            [0.28, 0.44, 0.56, 0.72 * alpha],
-        );
-        cur_y += pip_h + 6.0;
+        cur_y += pip_h + 7.0;
     }
 
+    // Bottom footer: `710 / 32 ММ` left, primary damaged module + % right in terracotta-red.
     b.text(
-        x + 10.0,
+        x + 12.0,
         cur_y,
-        1.15,
+        1.45,
         &format!(
-            "PEN {:.0}MM   ARM {:.0}MM   SPALL {}",
-            xray.penetration_mm,
-            xray.effective_armor_mm,
-            xray.spall_rays.len()
+            "{:.0} / {:.0} ММ",
+            xray.penetration_mm, xray.effective_armor_mm
         ),
-        [0.74, 0.88, 0.86, alpha],
+        [CREAM_TEXT[0], CREAM_TEXT[1], CREAM_TEXT[2], alpha],
     );
-    cur_y += 16.0;
-    for (idx, m) in xray.module_deltas.iter().take(4).enumerate() {
-        let ry = cur_y + idx as f32 * 14.0;
-        let mc = if m.destroyed || m.new_hp <= 0.01 {
-            [1.0, 0.24, 0.20, alpha]
-        } else if m.max_hp > 0.0 && m.new_hp / m.max_hp < 0.5 {
-            [1.0, 0.56, 0.16, alpha]
+    if let Some(m) = xray.module_deltas.iter().min_by(|a, b| {
+        let ra = if a.max_hp > 0.01 {
+            a.new_hp / a.max_hp
         } else {
-            [1.0, 0.86, 0.26, alpha]
+            0.0
         };
-        let short_m: String = m.id.to_ascii_uppercase().chars().take(18).collect();
-        let pct = if m.max_hp > 0.0 {
+        let rb = if b.max_hp > 0.01 {
+            b.new_hp / b.max_hp
+        } else {
+            0.0
+        };
+        ra.total_cmp(&rb)
+    }) {
+        let pct = if m.destroyed || m.new_hp <= 0.01 {
+            0
+        } else if m.max_hp > 0.01 {
             ((m.new_hp / m.max_hp).clamp(0.0, 1.0) * 100.0).round() as i32
         } else {
             0
         };
-        b.text(
-            x + 10.0,
-            ry,
-            1.15,
-            &format!("{short_m:<18} {:02}%", pct),
-            mc,
-        );
+        let m_col = if pct <= 0 {
+            [
+                XRAY_TERRACOTTA[0],
+                XRAY_TERRACOTTA[1],
+                XRAY_TERRACOTTA[2],
+                alpha,
+            ]
+        } else if pct < 50 {
+            [0.98, 0.56, 0.20, alpha]
+        } else {
+            [0.96, 0.84, 0.30, alpha]
+        };
+        let label = format!("{} {}%", localize_module_ru(&m.id), pct);
+        b.text_right(x + cw - 12.0, cur_y, 1.4, &label, m_col);
     }
 }
 
@@ -1450,12 +1696,6 @@ fn draw_reload_arc(b: &mut HudBatch, cx: f32, cy: f32, radius: f32, progress: f3
     }
 }
 
-fn draw_status_chip(b: &mut HudBatch, x: f32, y: f32, w: f32, label: &str, col: [f32; 4]) {
-    b.rect(x, y, w, 18.0, [0.03, 0.05, 0.04, 0.78]);
-    b.rect_outline(x, y, w, 18.0, 1.0, col);
-    b.text(x + 5.0, y + 4.0, 1.3, label, col);
-}
-
 fn create_hud_pipeline(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -1465,6 +1705,16 @@ fn create_hud_pipeline(
         label: Some("sector0_hud_2d_wgsl"),
         source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/hud_2d.wgsl").into()),
     });
+    let tex_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    };
     let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("sector0_hud_2d_bgl"),
         entries: &[
@@ -1478,48 +1728,23 @@ fn create_hud_pipeline(
                 },
                 count: None,
             },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
+            tex_entry(1),
             wgpu::BindGroupLayoutEntry {
                 binding: 2,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 4,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
+            tex_entry(3),
+            tex_entry(4),
             wgpu::BindGroupLayoutEntry {
                 binding: 5,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
+            tex_entry(6),
+            tex_entry(7),
         ],
     });
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1659,6 +1884,50 @@ fn create_hud_pipeline(
         },
     );
     let empty_pip_view = empty_pip_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    // Decode original Java `med_icons.png` (100x10 strip of ten 10x10 pixel-art injury sprites).
+    let (icon_w, icon_h, icon_rgba) = image::load_from_memory(MED_ICONS_PNG)
+        .map(|img| {
+            let rgba = img.to_rgba8();
+            let (iw, ih) = rgba.dimensions();
+            (iw.max(1), ih.max(1), rgba.into_raw())
+        })
+        .unwrap_or_else(|_| (1, 1, vec![0u8, 0, 0, 0]));
+    let med_icons_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("sector0_hud_med_icons"),
+        size: wgpu::Extent3d {
+            width: icon_w,
+            height: icon_h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &med_icons_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &icon_rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(icon_w * 4),
+            rows_per_image: Some(icon_h),
+        },
+        wgpu::Extent3d {
+            width: icon_w,
+            height: icon_h,
+            depth_or_array_layers: 1,
+        },
+    );
+    let med_icons_view = med_icons_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
     let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("sector0_hud_2d_uniforms"),
         size: std::mem::size_of::<HudUniforms>() as u64,
@@ -1679,14 +1948,22 @@ fn create_hud_pipeline(
         uniform_buf,
         vb,
         font_view,
+        med_icons_view,
         sampler,
         pip_sampler,
         empty_pip_view,
         _empty_pip_tex: empty_pip_tex,
+        _med_icons_tex: med_icons_tex,
     }
 }
 
-fn draw_infantry_hud_2d(b: &mut HudBatch, st: &ExtractedHudState, w: f32, h: f32) {
+fn draw_infantry_hud_2d(
+    b: &mut HudBatch,
+    st: &ExtractedHudState,
+    w: f32,
+    h: f32,
+    med_pip_active: bool,
+) {
     let cx = w * 0.5;
     let cy = h * 0.5;
 
@@ -1752,106 +2029,304 @@ fn draw_infantry_hud_2d(b: &mut HudBatch, st: &ExtractedHudState, w: f32, h: f32
         }
     }
 
-    // 2. Top-left 7-zone Tarkov Medical Diagram (shown ONLY when injured/bleeding/fractured/downed/dead).
-    if let Some(med) = st.infantry_medical.as_ref()
-        && medical_state_should_show_hud(med)
+    // 2. Top-left Original Java 3D Player Medical X-Ray (`03-java-original-player-xray.png`).
+    // Shown strictly when injured/wounded/dressed/downed (hidden while healthy or during inspect).
+    if !st.infantry_med_inspect_open
+        && let Some(det) = st.infantry_medical_detailed.as_ref()
+        && has_any_body_injury(det)
     {
-        let ox = 14.0_f32;
-        let oy = 14.0_f32;
-        let pw = 132.0_f32;
-        let ph = 152.0_f32;
-        b.rect(ox, oy, pw, ph, [0.03, 0.04, 0.04, 0.76]);
-        b.rect_outline(ox, oy, pw, ph, 1.2, [0.28, 0.34, 0.30, 0.85]);
+        let gui_scale = (h / 360.0).clamp(1.5, 3.0);
+        let holo_w = 62.0 * gui_scale;
+        let holo_h = 88.0 * gui_scale;
+        let x0 = (6.0 * gui_scale).max(10.0);
+        let y0 = (6.0 * gui_scale).max(10.0);
 
-        let zone_rects: [(usize, f32, f32, f32, f32); 7] = [
-            (0, ox + 52.0, oy + 10.0, 28.0, 22.0), // Head
-            (1, ox + 46.0, oy + 36.0, 40.0, 32.0), // Thorax
-            (2, ox + 48.0, oy + 71.0, 36.0, 20.0), // Stomach
-            (3, ox + 22.0, oy + 38.0, 20.0, 46.0), // Left Arm
-            (4, ox + 90.0, oy + 38.0, 20.0, 46.0), // Right Arm
-            (5, ox + 44.0, oy + 95.0, 18.0, 38.0), // Left Leg
-            (6, ox + 70.0, oy + 95.0, 18.0, 38.0), // Right Leg
-        ];
-        let mut any_bleed = false;
-        let mut any_frac = false;
-        for (idx, rx, ry, rw, rh) in zone_rects {
-            let z = med.zones[idx];
-            any_bleed |= z.bleeding;
-            any_frac |= z.fractured;
-            let frac = if z.max_hp > 0.0 {
-                (z.hp / z.max_hp).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let destroyed = z.hp <= 0.01;
-            let (fill, border) = if destroyed {
-                ([0.10, 0.04, 0.04, 0.92], [0.95, 0.18, 0.16, 0.95])
-            } else if frac > 0.75 {
-                ([0.16, 0.48, 0.24, 0.86], [0.42, 0.88, 0.50, 0.90])
-            } else if frac > 0.40 {
-                ([0.62, 0.46, 0.10, 0.88], [0.96, 0.78, 0.24, 0.92])
-            } else {
-                ([0.62, 0.12, 0.10, 0.90], [0.98, 0.30, 0.24, 0.95])
-            };
-            b.rect(rx, ry, rw, rh, fill);
-            b.rect_outline(rx, ry, rw, rh, 1.2, border);
-            if destroyed {
-                b.line(
-                    rx + 2.0,
-                    ry + 2.0,
-                    rx + rw - 2.0,
-                    ry + rh - 2.0,
-                    1.4,
-                    border,
-                );
-                b.line(
-                    rx + rw - 2.0,
-                    ry + 2.0,
-                    rx + 2.0,
-                    ry + rh - 2.0,
-                    1.4,
-                    border,
-                );
+        if med_pip_active {
+            b.push_quad(
+                x0,
+                y0,
+                x0 + holo_w,
+                y0 + holo_h,
+                [0.0, 0.0],
+                [1.0, 1.0],
+                [1.0, 1.0, 1.0, 1.0],
+                5.0,
+            );
+        }
+
+        // Original Java `med_icons.png` priority icon grid (2 columns × up to 4 rows, 10x10 GUI px).
+        let mut has_heavy = false;
+        let mut has_light = false;
+        let mut has_frac = false;
+        let mut has_shrap = false;
+        let mut has_burn = false;
+        let mut has_dress = false;
+        for z in &det.zones {
+            if z.dressings_mask != 0 {
+                has_dress = true;
             }
-            if z.bleeding {
-                b.rect(rx + rw - 6.0, ry + 2.0, 4.0, 6.0, [1.0, 0.12, 0.12, 0.98]);
-            }
-            if z.fractured {
-                b.rect(
-                    rx + 2.0,
-                    ry + rh - 5.0,
-                    rw - 4.0,
-                    3.0,
-                    [0.98, 0.85, 0.20, 0.95],
-                );
+            for wnd in &z.wounds {
+                match wnd.kind {
+                    0 => has_light = true,
+                    1 => has_heavy = true,
+                    2 => has_frac = true,
+                    3 => has_shrap = true,
+                    4 => has_burn = true,
+                    _ => {}
+                }
             }
         }
-        let spd_pct = (med.movement_speed_mult.clamp(0.0, 1.5) * 100.0).round() as i32;
-        let status = match (any_bleed, any_frac) {
-            (true, true) => format!("BLD FRC {spd_pct}%"),
-            (true, false) => format!("BLEED {spd_pct}%"),
-            (false, true) => format!("FRAC {spd_pct}%"),
-            (false, false) => format!("MED {spd_pct}%"),
-        };
-        let st_col = if any_bleed {
-            [1.0, 0.32, 0.28, 0.95]
-        } else if any_frac {
-            [0.98, 0.82, 0.28, 0.95]
-        } else {
-            [0.78, 0.88, 0.80, 0.90]
-        };
-        b.text_centered(ox + pw * 0.5, oy + ph - 14.0, 1.4, &status, st_col);
+        let mut icon_indices: Vec<usize> = Vec::with_capacity(8);
+        let candidates = [
+            (has_heavy, 1usize),
+            (has_light, 0),
+            (has_frac, 2),
+            (has_shrap, 3),
+            (has_burn, 4),
+            (det.effective_pain_01 >= 0.15, 5),
+            (det.painkiller_s > 0.1, 6),
+            (det.adrenaline_s > 0.1, 7),
+            (det.nausea_01 >= 0.15, 8),
+            (has_dress, 9),
+        ];
+        for (active, idx) in candidates {
+            if active && icon_indices.len() < 8 {
+                icon_indices.push(idx);
+            }
+        }
+        let icon_sz = 10.0 * gui_scale;
+        let icon_step = 12.0 * gui_scale;
+        let ix_base = x0 + holo_w + 2.0 * gui_scale;
+        for (i, sprite_idx) in icon_indices.iter().enumerate() {
+            let ix = ix_base + (i % 2) as f32 * icon_step;
+            let iy = y0 + 6.0 * gui_scale + (i / 2) as f32 * icon_step;
+            let u0 = (*sprite_idx as f32) / 10.0;
+            let u1 = ((*sprite_idx + 1) as f32) / 10.0;
+            b.push_quad(
+                ix,
+                iy,
+                ix + icon_sz,
+                iy + icon_sz,
+                [u0, 0.0],
+                [u1, 1.0],
+                [1.0, 1.0, 1.0, 1.0],
+                6.0,
+            );
+        }
 
-        if med.life_state != LifeStateKind::Alive {
-            let banner = if med.life_state == LifeStateKind::Downed {
-                format!("DOWNED - BLEEDOUT {:.1}S", med.bleedout_s.max(0.0))
+        if det.life_state != LifeStateKind::Alive {
+            let title = if det.life_state == LifeStateKind::Downed {
+                "НОКАУТ — ТРЕБУЕТСЯ ПОМОЩЬ"
             } else {
-                "KIA  [ENTER] RESPAWN".to_owned()
+                "ПОГИБ  [ENTER] ВОЗРОДИТЬСЯ"
             };
-            let bw = banner.len() as f32 * 13.0 + 30.0;
-            b.rect(cx - bw * 0.5, 42.0, bw, 32.0, [0.22, 0.03, 0.03, 0.88]);
-            b.rect_outline(cx - bw * 0.5, 42.0, bw, 32.0, 1.8, [1.0, 0.22, 0.18, 0.95]);
-            b.text_centered(cx, 50.0, 2.0, &banner, [1.0, 0.88, 0.85, 1.0]);
+            let sub = format!("КРОВОПОТЕРЯ: {:.1} С", det.bleedout_s.max(0.0));
+            let bw = 320.0;
+            let bh = 46.0;
+            b.rect(cx - bw * 0.5, cy - 96.0, bw, bh, [0.18, 0.03, 0.03, 0.84]);
+            b.rect_outline(
+                cx - bw * 0.5,
+                cy - 96.0,
+                bw,
+                bh,
+                1.6,
+                [0.92, 0.26, 0.26, 0.96],
+            );
+            b.text_centered(cx, cy - 88.0, 1.5, title, [1.0, 0.88, 0.86, 1.0]);
+            if det.life_state == LifeStateKind::Downed {
+                b.text_centered(cx, cy - 68.0, 1.35, &sub, [1.0, 0.56, 0.42, 1.0]);
+            }
+        }
+    } else if !st.infantry_med_inspect_open
+        && let Some(med) = st.infantry_medical.as_ref()
+        && medical_state_should_show_hud(med)
+        && med.life_state != LifeStateKind::Alive
+    {
+        let banner = if med.life_state == LifeStateKind::Downed {
+            format!("НОКАУТ — КРОВОПОТЕРЯ {:.1} С", med.bleedout_s.max(0.0))
+        } else {
+            "ПОГИБ  [ENTER] ВОЗРОДИТЬСЯ".to_owned()
+        };
+        let bw = banner.chars().count() as f32 * 12.0 + 30.0;
+        b.rect(cx - bw * 0.5, 42.0, bw, 32.0, [0.22, 0.03, 0.03, 0.88]);
+        b.rect_outline(cx - bw * 0.5, 42.0, bw, 32.0, 1.8, [1.0, 0.22, 0.18, 0.95]);
+        b.text_centered(cx, 50.0, 1.8, &banner, [1.0, 0.88, 0.85, 1.0]);
+    }
+
+    // 2c. Bottom Infantry HUD (`02-infantry-bottom-hud-only.png`): single olive container with
+    // shared status row (HP bar + hydration + energy) directly above one compact row of 9 hotbar slots.
+    if st.player_connected && !st.is_spectator && !st.infantry_med_inspect_open {
+        let slot_sz = (w * 0.044).clamp(48.0, 58.0);
+        let panel_w = slot_sz * 9.0;
+        let status_h = 28.0;
+        let slots_h = slot_sz;
+        let panel_h = status_h + slots_h;
+        let px0 = cx - panel_w * 0.5;
+        let py0 = h - panel_h - 14.0;
+
+        b.chamfered_panel(px0, py0, panel_w, panel_h, 7.0, OLIVE_BG, OLIVE_BORDER, 1.5);
+        // Horizontal separator between status bar and 9 hotbar slots.
+        b.rect(px0 + 1.5, py0 + status_h, panel_w - 3.0, 1.2, OLIVE_DIVIDER);
+
+        // Compute real HP / Hydration / Energy from MedicalDetailedStateMsg (or safe defaults).
+        let (total_hp, cap_hp, hydration, energy) =
+            if let Some(det) = st.infantry_medical_detailed.as_ref() {
+                let hp: f32 = det.zones.iter().map(|z| z.hp.max(0.0)).sum();
+                let cap: f32 = det.zones.iter().map(|z| z.max_hp_cap.max(0.0)).sum();
+                let base: f32 = det.zones.iter().map(|z| z.base_max_hp.max(1.0)).sum();
+                (
+                    hp.round() as i32,
+                    cap.max(base).round().max(1.0) as i32,
+                    det.hydration.clamp(0.0, 100.0).round() as i32,
+                    det.energy.clamp(0.0, 100.0).round() as i32,
+                )
+            } else if let Some(med) = st.infantry_medical.as_ref() {
+                let hp: f32 = med.zones.iter().map(|z| z.hp.max(0.0)).sum();
+                let max: f32 = med.zones.iter().map(|z| z.max_hp.max(1.0)).sum();
+                (hp.round() as i32, max.round().max(1.0) as i32, 100, 100)
+            } else {
+                (440, 440, 100, 100)
+            };
+
+        let hp_col_w = panel_w * 0.56;
+        let water_col_w = panel_w * 0.22;
+        let water_x = px0 + hp_col_w;
+        let food_x = water_x + water_col_w;
+
+        // Vertical dividers inside status strip.
+        b.rect(water_x, py0 + 4.0, 1.2, status_h - 8.0, OLIVE_DIVIDER);
+        b.rect(food_x, py0 + 4.0, 1.2, status_h - 8.0, OLIVE_DIVIDER);
+
+        // Health bar (left section of status strip).
+        let bar_x = px0 + 12.0;
+        let bar_y = py0 + 6.5;
+        let bar_w = hp_col_w - 24.0;
+        let bar_h = 15.0;
+        let hp_ratio = (total_hp as f32 / cap_hp.max(1) as f32).clamp(0.0, 1.0);
+        b.rect(bar_x, bar_y, bar_w, bar_h, [0.08, 0.10, 0.05, 0.85]);
+        let hp_fill = if hp_ratio < 0.30 {
+            [0.86, 0.24, 0.22, 0.96]
+        } else if hp_ratio < 0.65 {
+            [0.88, 0.72, 0.22, 0.96]
+        } else {
+            [0.42, 0.68, 0.34, 0.96]
+        };
+        b.rect(bar_x, bar_y, bar_w * hp_ratio, bar_h, hp_fill);
+        b.text_centered(
+            bar_x + bar_w * 0.5,
+            bar_y + 2.5,
+            1.45,
+            &format!("{total_hp}/{cap_hp}"),
+            CREAM_TEXT,
+        );
+
+        // Hydration (middle section: water droplet + number).
+        let water_col = if hydration < 20 {
+            [0.95, 0.28, 0.24, 1.0]
+        } else {
+            [0.42, 0.78, 0.94, 1.0]
+        };
+        draw_icon_water(b, water_x + 28.0, py0 + status_h * 0.5, water_col);
+        b.text(
+            water_x + 42.0,
+            py0 + 8.5,
+            1.65,
+            &format!("{hydration}"),
+            if hydration < 20 {
+                water_col
+            } else {
+                CREAM_TEXT
+            },
+        );
+
+        // Energy / Food (right section: ration icon + number).
+        let food_col = if energy < 20 {
+            [0.95, 0.28, 0.24, 1.0]
+        } else {
+            [0.90, 0.86, 0.64, 1.0]
+        };
+        draw_icon_food(b, food_x + 28.0, py0 + status_h * 0.5, food_col);
+        b.text(
+            food_x + 42.0,
+            py0 + 8.5,
+            1.65,
+            &format!("{energy}"),
+            if energy < 20 { food_col } else { CREAM_TEXT },
+        );
+
+        // 9 Hotbar Slots (`1`–`9`) with real inventory items, counts & active selection highlight.
+        let sy = py0 + status_h + 1.0;
+        for i in 0..9usize {
+            let sx = px0 + i as f32 * slot_sz;
+            let selected = usize::from(st.selected_hotbar_slot) == i;
+            if selected {
+                b.rect(
+                    sx + 1.0,
+                    sy + 1.0,
+                    slot_sz - 2.0,
+                    slots_h - 3.0,
+                    OLIVE_BG_SEL,
+                );
+                b.rect_outline(
+                    sx + 1.0,
+                    sy + 1.0,
+                    slot_sz - 2.0,
+                    slots_h - 2.5,
+                    1.6,
+                    OLIVE_BORDER_SEL,
+                );
+                // Crisp bottom accent bar on selected slot matching 02-infantry-bottom-hud-only.png.
+                b.rect(
+                    sx + 6.0,
+                    sy + slots_h - 6.0,
+                    slot_sz - 12.0,
+                    3.0,
+                    [0.94, 0.94, 0.84, 0.98],
+                );
+            } else if i > 0 {
+                b.rect(sx, sy + 2.0, 1.0, slots_h - 5.0, OLIVE_DIVIDER);
+            }
+            // Top-left slot keycap digit `1`..`9`.
+            b.text(
+                sx + 5.0,
+                sy + 4.0,
+                1.25,
+                &format!("{}", i + 1),
+                if selected { CREAM_TEXT } else { CREAM_MUTED },
+            );
+
+            if let Some(ref slot) = st.hotbar_slots[i] {
+                let icon_col = if selected {
+                    [0.98, 0.96, 0.86, 1.0]
+                } else {
+                    [0.88, 0.88, 0.78, 0.95]
+                };
+                draw_hotbar_item_icon(
+                    b,
+                    sx + slot_sz * 0.5,
+                    sy + slots_h * 0.52,
+                    &slot.item_id,
+                    icon_col,
+                );
+                let qty = if let Some(rounds) = slot.mag_rounds {
+                    Some(rounds)
+                } else if let Some(ch) = slot.med_charges {
+                    if ch > 1 { Some(ch) } else { None }
+                } else if slot.count > 1 {
+                    Some(i32::from(slot.count))
+                } else {
+                    None
+                };
+                if let Some(q) = qty {
+                    b.text_right(
+                        sx + slot_sz - 4.0,
+                        sy + slots_h - 15.0,
+                        1.2,
+                        &format!("{q}"),
+                        CREAM_TEXT,
+                    );
+                }
+            }
         }
     }
 
@@ -1964,43 +2439,56 @@ fn draw_infantry_hud_2d(b: &mut HudBatch, st: &ExtractedHudState, w: f32, h: f32
     if st.infantry_ads_progress <= 0.35
         && let Some(prompt) = &st.boarding_prompt
     {
-        let pw = prompt.len() as f32 * 12.0 + 24.0;
-        b.rect(cx - pw * 0.5, cy + 44.0, pw, 28.0, [0.04, 0.06, 0.05, 0.78]);
-        b.rect_outline(
+        let pw = prompt.chars().count() as f32 * 12.0 + 24.0;
+        b.chamfered_panel(
             cx - pw * 0.5,
             cy + 44.0,
             pw,
             28.0,
-            1.5,
-            [0.35, 0.95, 0.55, 0.9],
+            5.0,
+            OLIVE_BG,
+            OLIVE_BORDER,
+            1.4,
         );
-        b.text_centered(cx, cy + 51.0, 2.0, prompt, [0.85, 1.0, 0.9, 1.0]);
+        b.text_centered(cx, cy + 51.0, 1.9, prompt, CREAM_TEXT);
     }
 
     // 4. `[ MOUNT ]` chip when weapon is stabilized on cover & ADS.
     if st.infantry_mounted_ads {
         let txt = "[ MOUNT ]";
-        let mw = txt.len() as f32 * 10.0 + 18.0;
-        b.rect(cx - mw * 0.5, h - 94.0, mw, 22.0, [0.04, 0.06, 0.05, 0.78]);
-        b.rect_outline(
+        let mw = txt.chars().count() as f32 * 10.0 + 18.0;
+        b.chamfered_panel(
             cx - mw * 0.5,
-            h - 94.0,
+            h - 134.0,
             mw,
             22.0,
+            4.0,
+            OLIVE_BG,
+            OLIVE_BORDER_SEL,
             1.2,
-            [0.40, 0.95, 0.58, 0.92],
         );
-        b.text_centered(cx, h - 89.0, 1.6, txt, [0.82, 1.0, 0.86, 1.0]);
+        b.text_centered(cx, h - 129.0, 1.5, txt, CREAM_TEXT);
     }
 
-    // 5. Strictly diegetic transient bottom-center toast (mag check, fire mode, tactical, NVG, reject).
+    // 5. Strictly diegetic transient bottom-center toast (positioned cleanly above olive hotbar).
     if let Some((text, accent, alpha)) = &st.infantry_toast
         && *alpha > 0.01
     {
-        let tw = (text.len() as f32 * 11.0 + 28.0).max(120.0);
+        let tw = (text.chars().count() as f32 * 11.0 + 28.0).max(120.0);
         let x0 = cx - tw * 0.5;
-        let y0 = h - 58.0;
-        b.rect(x0, y0, tw, 28.0, [0.04, 0.05, 0.05, 0.80 * alpha]);
+        let y0 = h - 134.0;
+        b.rect(
+            x0,
+            y0,
+            tw,
+            28.0,
+            [
+                OLIVE_BG_DARK[0],
+                OLIVE_BG_DARK[1],
+                OLIVE_BG_DARK[2],
+                0.84 * alpha,
+            ],
+        );
         b.rect(
             x0,
             y0,
@@ -2008,7 +2496,13 @@ fn draw_infantry_hud_2d(b: &mut HudBatch, st: &ExtractedHudState, w: f32, h: f32
             2.5,
             [accent[0], accent[1], accent[2], accent[3] * alpha],
         );
-        b.text_centered(cx, y0 + 8.0, 1.8, text, [0.92, 0.96, 0.92, *alpha]);
+        b.text_centered(
+            cx,
+            y0 + 8.0,
+            1.75,
+            text,
+            [CREAM_TEXT[0], CREAM_TEXT[1], CREAM_TEXT[2], *alpha],
+        );
     }
 }
 
@@ -2024,10 +2518,16 @@ pub(crate) fn draw_vehicle_hud_2d(
     pipe_opt: Option<ResMut<Hud2dPipeline>>,
     mut ctx: RenderContext,
 ) {
-    let has_infantry_hud = extracted.0.infantry_toast.is_some()
+    let has_infantry_hud = (extracted.0.player_connected && !extracted.0.is_spectator)
+        || extracted.0.infantry_toast.is_some()
         || extracted.0.infantry_mounted_ads
         || extracted.0.infantry_med_inspect_open
         || (extracted.0.infantry_ads_progress > 0.55 && !extracted.0.infantry_optic_id.is_empty())
+        || extracted
+            .0
+            .infantry_medical_detailed
+            .as_ref()
+            .is_some_and(has_any_body_injury)
         || extracted
             .0
             .infantry_medical
@@ -2073,6 +2573,7 @@ pub(crate) fn draw_vehicle_hud_2d(
 
     let own_pip_active = xray_pip.as_deref().is_some_and(|p| p.own_active);
     let hit_pip_active = xray_pip.as_deref().is_some_and(|p| p.hit_active);
+    let med_pip_active = xray_pip.as_deref().is_some_and(|p| p.med_active);
     let (verts, aperture_u) = build_vehicle_hud_vertices(
         &extracted.0,
         w,
@@ -2081,6 +2582,7 @@ pub(crate) fn draw_vehicle_hud_2d(
         cam_sec,
         own_pip_active,
         hit_pip_active,
+        med_pip_active,
     );
     if verts.is_empty() {
         return;
@@ -2100,6 +2602,10 @@ pub(crate) fn draw_vehicle_hud_2d(
     let hit_view = xray_pip
         .as_deref()
         .map(|p| &p.hit_view)
+        .unwrap_or(&pipe.empty_pip_view);
+    let med_view = xray_pip
+        .as_deref()
+        .map(|p| &p.med_view)
         .unwrap_or(&pipe.empty_pip_view);
 
     let bg = wgpu_dev.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2129,6 +2635,14 @@ pub(crate) fn draw_vehicle_hud_2d(
             wgpu::BindGroupEntry {
                 binding: 5,
                 resource: wgpu::BindingResource::Sampler(&pipe.pip_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(med_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::TextureView(&pipe.med_icons_view),
             },
         ],
     });
@@ -2173,7 +2687,8 @@ mod tests {
             ..ExtractedHudState::default()
         };
 
-        let (v3p, _) = build_vehicle_hud_vertices(&st, 1280.0, 720.0, None, [0, 0, 0], true, false);
+        let (v3p, _) =
+            build_vehicle_hud_vertices(&st, 1280.0, 720.0, None, [0, 0, 0], true, false, false);
         assert!(v3p.len() > 200);
         assert!(
             v3p.iter()
@@ -2185,22 +2700,28 @@ mod tests {
         st.zoom_factor = 4.0;
         st.active_fov_deg = 17.5;
         let (v1p, ap) =
-            build_vehicle_hud_vertices(&st, 1280.0, 720.0, None, [0, 0, 0], true, false);
+            build_vehicle_hud_vertices(&st, 1280.0, 720.0, None, [0, 0, 0], true, false, false);
         assert!(v1p.len() > 300);
         assert!(ap[2] > 200.0);
         assert!(ap[3] > 0.0);
     }
 
     #[test]
-    fn font_atlas_has_nonzero_pixels_for_alphanumerics() {
+    fn font_atlas_has_nonzero_pixels_for_ascii_cyrillic_and_degree() {
         let atlas = build_font_atlas_bytes();
         assert_eq!(atlas.len(), ATLAS_W * ATLAS_H);
-        assert!(atlas.iter().filter(|&&b| b == 255).count() > 400);
+        assert!(atlas.iter().filter(|&&b| b == 255).count() > 600);
+        assert!(glyph_index('П').is_some());
+        assert!(glyph_index('я').is_some());
+        assert!(glyph_index('Ё').is_some());
+        assert!(glyph_index('°').is_some());
     }
 
     #[test]
-    fn infantry_hud_builds_medical_ads_reticle_and_toast() {
-        let st = ExtractedHudState {
+    fn infantry_hud_builds_bottom_hotbar_and_java_3d_medical_xray() {
+        let mut st = ExtractedHudState {
+            player_connected: true,
+            selected_hotbar_slot: 0,
             infantry_ads_progress: 1.0,
             infantry_optic_id: "optic_acog_ta31".to_owned(),
             infantry_optic_mag: 4.0,
@@ -2209,8 +2730,20 @@ mod tests {
             infantry_medical: Some(crate::infantry::state::sample_injured_medical_state()),
             ..ExtractedHudState::default()
         };
+        st.hotbar_slots[0] = Some(HotbarSlotVisual {
+            item_id: "ak12_2023".to_owned(),
+            count: 1,
+            mag_rounds: None,
+            med_charges: None,
+        });
+        st.hotbar_slots[1] = Some(HotbarSlotVisual {
+            item_id: "mag_ak12_30".to_owned(),
+            count: 1,
+            mag_rounds: Some(30),
+            med_charges: None,
+        });
         let (verts, ap) =
-            build_vehicle_hud_vertices(&st, 1280.0, 720.0, None, [0, 0, 0], false, false);
+            build_vehicle_hud_vertices(&st, 1280.0, 720.0, None, [0, 0, 0], false, false, true);
         assert!(verts.len() > 400);
         // Infantry ADS never enables the fullscreen black vehicle aperture mask.
         assert_eq!(ap[3], 0.0);

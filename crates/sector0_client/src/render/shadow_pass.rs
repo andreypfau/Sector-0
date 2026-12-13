@@ -22,7 +22,7 @@ pub const SHADOW_ATLAS_HEIGHT: u32 = 1536;
 pub const SUN_CASCADE_RES: u32 = 1024;
 pub const SPOT_TILE_RES: u32 = 512;
 pub const MAX_SHADOW_TILES: usize = 6; // 2 Sun CSM + 4 Spotlights
-const MAX_OCCLUDER_QUADS: usize = 4096;
+const MAX_OCCLUDER_QUADS: usize = 32_768;
 
 pub const NO_EXCLUDED_CASTER: u32 = u32::MAX;
 
@@ -95,6 +95,28 @@ pub fn clamp_sun_direction(raw: Vec3) -> Vec3 {
     n
 }
 
+/// Unified Sun/Moon light direction from `mcrs` `ExtractedSky` (angled Z tilt matching Java
+/// so midday vehicles and walls cast clear, readable diagonal shadows onto the ground).
+#[must_use]
+pub(crate) fn compute_sky_light_dir(sky: Option<&ExtractedSky>) -> Vec3 {
+    if let Some(sky) = sky {
+        let sun_a = sky.uniform.angles[0];
+        let raw = if sun_a.is_finite() && sun_a.cos() >= -0.15 {
+            Vec3::new(-sun_a.sin(), sun_a.cos(), 0.48)
+        } else {
+            let moon_a = sky.uniform.angles[1];
+            if moon_a.is_finite() {
+                Vec3::new(-moon_a.sin(), moon_a.cos(), 0.42)
+            } else {
+                Vec3::new(0.48, 0.78, 0.44)
+            }
+        };
+        clamp_sun_direction(raw)
+    } else {
+        clamp_sun_direction(Vec3::new(0.48, 0.78, 0.44))
+    }
+}
+
 /// Computes a texel-snapped orthographic light View-Projection matrix for a Sun/Moon CSM cascade.
 /// Standard-Z `[0..1]` (`Mat4::orthographic_rh`) matches WebGPU/Vulkan shadow depth testing.
 #[must_use]
@@ -121,9 +143,11 @@ pub fn build_texel_snapped_cascade_vp(
         .inverse()
         .transform_point3(Vec3::new(snapped_x, snapped_y, cam_ls.z));
 
-    let eye = center_ws + dir * (r * 1.5);
+    // Bounded depth span (84m for c0, 192m for c1) keeps NDC bias tight and prevents Peter-Panning.
+    let half_depth = (r * 1.15).clamp(42.0, 96.0);
+    let eye = center_ws + dir * half_depth;
     let view = Mat4::look_at_rh(eye, center_ws, up);
-    let proj = Mat4::orthographic_rh(-r, r, -r, r, 0.5, r * 3.5);
+    let proj = Mat4::orthographic_rh(-r, r, -r, r, 0.5, half_depth * 2.0 + 0.5);
     proj * view
 }
 
@@ -243,9 +267,10 @@ fn rebuild_local_block_occluders(
         origin.section.y * 16 + origin.offset.y.floor() as i32,
         origin.section.z * 16 + origin.offset.z.floor() as i32,
     );
-    let moved_far = occluders
-        .last_center
-        .is_none_or(|c| (c - cam_block).abs().max_element() >= 4);
+    let moved_far = occluders.last_center.is_none_or(|c| {
+        let d = (c - cam_block).abs();
+        d.x >= 8 || d.z >= 8 || d.y >= 12
+    });
     let section_changed = occluders.last_section != Some(origin.section);
     if !occluders.dirty && !moved_far && !section_changed {
         return;
@@ -261,11 +286,12 @@ fn rebuild_local_block_occluders(
     };
 
     let sec_base = origin.section * 16;
-    let r_xz = 24;
-    let r_y = 12;
+    let r_xz = 38;
+    let r_y = 14;
     let mut quads = 0usize;
 
-    'outer: for y in (cam_block.y - r_y)..=(cam_block.y + r_y) {
+    // Scan top-down so elevated roofs/walls are always captured first before hitting the quad cap.
+    'outer: for y in ((cam_block.y - r_y)..=(cam_block.y + r_y)).rev() {
         for z in (cam_block.z - r_xz)..=(cam_block.z + r_xz) {
             for x in (cam_block.x - r_xz)..=(cam_block.x + r_xz) {
                 if !is_solid(x, y, z) {
@@ -274,11 +300,12 @@ fn rebuild_local_block_occluders(
                 // Skip pure flat floor blocks whose 4 horizontal neighbors are also solid and
                 // have air above (reduces vertex count by >90% while keeping all walls/obstacles!).
                 let above_solid = is_solid(x, y + 1, z);
+                let below_solid = is_solid(x, y - 1, z);
                 let nx = is_solid(x - 1, y, z);
                 let px = is_solid(x + 1, y, z);
                 let nz = is_solid(x, y, z - 1);
                 let pz = is_solid(x, y, z + 1);
-                if nx && px && nz && pz && !above_solid {
+                if nx && px && nz && pz && !above_solid && below_solid {
                     continue;
                 }
                 let rx = (x - sec_base.x) as f32;
@@ -294,6 +321,14 @@ fn rebuild_local_block_occluders(
                         [rx, ry + 1.0, rz + 1.0],
                         [rx + 1.0, ry + 1.0, rz + 1.0],
                         [rx + 1.0, ry + 1.0, rz],
+                    );
+                }
+                if !below_solid {
+                    push_quad(
+                        [rx, ry, rz + 1.0],
+                        [rx, ry, rz],
+                        [rx + 1.0, ry, rz],
+                        [rx + 1.0, ry, rz + 1.0],
                     );
                 }
                 if !nx {
@@ -467,8 +502,8 @@ fn create_shadow_atlas(device: &wgpu::Device) -> ShadowAtlasGpu {
             depth_compare: Some(wgpu::CompareFunction::LessEqual),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState {
-                constant: 2,
-                slope_scale: 2.0,
+                constant: 1,
+                slope_scale: 1.0,
                 clamp: 0.0,
             },
         }),
@@ -512,8 +547,8 @@ fn create_shadow_atlas(device: &wgpu::Device) -> ShadowAtlasGpu {
             depth_compare: Some(wgpu::CompareFunction::LessEqual),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState {
-                constant: 2,
-                slope_scale: 2.0,
+                constant: 1,
+                slope_scale: 1.0,
                 clamp: 0.0,
             },
         }),
@@ -589,12 +624,7 @@ fn raster_shadow_atlas(
     };
 
     let plan = extracted.config.resolve();
-    let sun_dir = if let Some(sky) = sky.as_deref() {
-        let a = sky.uniform.angles[0];
-        clamp_sun_direction(Vec3::new(-a.sin(), a.cos(), 0.18))
-    } else {
-        clamp_sun_direction(Vec3::new(0.45, 0.82, 0.35))
-    };
+    let sun_dir = compute_sky_light_dir(sky.as_deref());
 
     let cam_off = Vec3::new(
         frame_view.camera_offset.x,

@@ -60,10 +60,15 @@ mcrs_minecraft_engine_item.workspace = true
 mcrs_minecraft_engine_world.workspace = true
 mcrs_minecraft_entity_visual = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
 mcrs_minecraft_environment.workspace = true
+mcrs_minecraft_game_mode.workspace = true
 mcrs_minecraft_gui_atlas.workspace = true
 mcrs_minecraft_gui_render.workspace = true
+mcrs_minecraft_gui_scene = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
 mcrs_minecraft_gui_screen.workspace = true
+mcrs_minecraft_item_component.workspace = true
+mcrs_minecraft_item_table.workspace = true
 mcrs_minecraft_mesh.workspace = true
+mcrs_minecraft_nbt.workspace = true
 mcrs_minecraft_network.workspace = true
 mcrs_minecraft_protocol.workspace = true
 mcrs_minecraft_protocol_game.workspace = true

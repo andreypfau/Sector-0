@@ -127,8 +127,12 @@ fn eval_sun_shadow(world_pos: vec3<f32>, n: vec3<f32>, dist_cam: f32, rot_angle:
     }
     let sun_dir = normalize(shadow_u.sun_dir_enabled.xyz);
     let ndotl = max(dot(n, sun_dir), 0.0);
-    let normal_bias = n * (0.045 + 0.08 * (1.0 - ndotl));
-    let texel = vec2<f32>(1.5 / 2048.0, 1.5 / 1536.0);
+    let slope = 1.0 - ndotl;
+    let normal_bias_c0 = n * (0.018 + 0.028 * slope);
+    let normal_bias_c1 = n * (0.040 + 0.055 * slope);
+    let bias_c0 = (0.035 + 0.065 * slope) / 84.0;
+    let bias_c1 = (0.080 + 0.135 * slope) / 192.0;
+    let texel = vec2<f32>(1.35 / 2048.0, 1.35 / 1536.0);
 
     let c0_r = shadow_u.sun_splits.x;
     let c1_r = shadow_u.sun_splits.y;
@@ -138,8 +142,8 @@ fn eval_sun_shadow(world_pos: vec3<f32>, n: vec3<f32>, dist_cam: f32, rot_angle:
         let s0 = sample_shadow_tile(
             shadow_u.sun_vp[0],
             shadow_u.tile_uv_bounds[0],
-            world_pos + normal_bias,
-            0.0012,
+            world_pos + normal_bias_c0,
+            bias_c0,
             texel,
             rot_angle,
         );
@@ -147,9 +151,9 @@ fn eval_sun_shadow(world_pos: vec3<f32>, n: vec3<f32>, dist_cam: f32, rot_angle:
             let s1 = sample_shadow_tile(
                 shadow_u.sun_vp[1],
                 shadow_u.tile_uv_bounds[1],
-                world_pos + normal_bias * 2.0,
-                0.0022,
-                texel * 1.4,
+                world_pos + normal_bias_c1,
+                bias_c1,
+                texel * 1.35,
                 rot_angle,
             );
             let blend = clamp((dist_cam - c0_r * 0.72) / (c0_r * 0.20), 0.0, 1.0);
@@ -161,9 +165,9 @@ fn eval_sun_shadow(world_pos: vec3<f32>, n: vec3<f32>, dist_cam: f32, rot_angle:
         let s1 = sample_shadow_tile(
             shadow_u.sun_vp[1],
             shadow_u.tile_uv_bounds[1],
-            world_pos + normal_bias * 2.0,
-            0.0022,
-            texel * 1.4,
+            world_pos + normal_bias_c1,
+            bias_c1,
+            texel * 1.35,
             rot_angle,
         );
         let fade = clamp((dist_cam - c1_r * 0.80) / (c1_r * 0.15), 0.0, 1.0);
@@ -301,13 +305,22 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let wetness = clamp(u.sky_ambient.w, 0.0, 1.0);
     let sun_shadow = eval_sun_shadow(world_pos, n, dist_cam, rot_angle);
 
-    let ndotl = max(dot(n, sun_dir), 0.0);
-    let sky_exposure = mix(0.20, 1.0, sky_light * sky_light);
-    let sun_direct = u.sun_color_day.rgb * ndotl * sun_shadow * sky_exposure * mix(0.18, 1.15, day_factor);
+    let ndotl_raw = dot(n, sun_dir);
+    let ndotl = max(ndotl_raw, 0.0);
+    // Keep low-angle sun direct contribution readable (matches Java Sector0ShadowBridge contrast).
+    let sun_lit_gate = smoothstep(-0.18, 0.22, ndotl_raw);
+    let sky_exposure = mix(0.22, 1.0, sky_light * sky_light);
+    let sun_direct = u.sun_color_day.rgb
+        * mix(0.45, 1.0, ndotl)
+        * sun_lit_gate
+        * sun_shadow
+        * sky_exposure
+        * mix(0.32, 1.48, day_factor);
 
-    // Hemisphere ambient with cool sky bounce in shadowed areas.
-    let sky_bounce = mix(vec3<f32>(0.14, 0.16, 0.20), u.sky_ambient.rgb, n.y * 0.5 + 0.5);
-    let ambient = sky_bounce * ao * mix(0.22, 0.52, sky_light) * mix(0.32, 1.0, day_factor);
+    // Hemisphere ambient with cool sky bounce in shadowed areas (~4.5:1 lit:shadow linear contrast).
+    let sky_bounce = mix(vec3<f32>(0.10, 0.12, 0.16), u.sky_ambient.rgb, n.y * 0.5 + 0.5);
+    let shadow_cool = mix(vec3<f32>(0.84, 0.90, 1.06), vec3<f32>(1.0), sun_shadow);
+    let ambient = sky_bounce * shadow_cool * ao * mix(0.18, 0.36, sky_light) * mix(0.35, 1.0, day_factor);
 
     // Warm voxel block lighting (torches, lamps, fires).
     let block_glow = vec3<f32>(1.15, 0.84, 0.52) * pow(block_light, 1.7) * 0.95;

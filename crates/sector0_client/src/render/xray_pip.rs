@@ -6,9 +6,13 @@ use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue};
 use bevy::render::{ExtractSchedule, MainWorld, RenderApp};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3};
+use mcrs_minecraft_client_world::joined_game::JoinedGame;
 use sector0_data::armor::ModuleKind;
 use sector0_data::vehicle::VehicleSpec;
-use sector0_protocol::messages::{ModuleDamageDelta, ModuleStatusEntry, XRayHitMsg};
+use sector0_protocol::messages::{
+    BodyZone, DetailedZoneEntry, LifeStateKind, MedicalDetailedStateMsg, ModuleDamageDelta,
+    ModuleStatusEntry, XRayHitMsg,
+};
 
 use crate::geo_mesh::{BakedGeoMesh, MAX_VEHICLE_BONES, evaluate_bone_matrices};
 use crate::protocol_bridge::{ClientVehicleRecord, Sector0ClientWorldState};
@@ -21,6 +25,8 @@ use crate::vehicle::control::{VehicleControlState, vehicle_hull_quat};
 pub const OWN_PIP_SIZE: u32 = 256;
 pub const HIT_PIP_W: u32 = 368;
 pub const HIT_PIP_H: u32 = 188;
+pub const MED_PIP_W: u32 = 128;
+pub const MED_PIP_H: u32 = 184;
 pub const XRAY_REPLAY_DURATION_S: f32 = 4.0;
 
 const MAX_SOLID_VERTS: usize = 24_576;
@@ -51,35 +57,45 @@ struct ExtractedXRayPip {
     cam_yaw_deg: f32,
     xray_hit: Option<(XRayHitMsg, f32)>,
     hit_spec: Option<VehicleSpec>,
+    medical_detailed: Option<MedicalDetailedStateMsg>,
+    time_sec: f32,
 }
 
 #[derive(Resource, Default)]
 pub(crate) struct ExtractedXRayPipRes(ExtractedXRayPip);
 
-/// Persistent offscreen 3D PiP targets sampled by `hud_2d.wgsl` (`mode = 3.0 / 4.0`).
+/// Persistent offscreen 3D PiP targets sampled by `hud_2d.wgsl` (`mode = 3.0 / 4.0 / 5.0`).
 #[derive(Resource)]
 pub struct XRayPipTargets {
     pub own_view: wgpu::TextureView,
     pub hit_view: wgpu::TextureView,
+    pub med_view: wgpu::TextureView,
     pub own_active: bool,
     pub hit_active: bool,
+    pub med_active: bool,
     own_depth_view: wgpu::TextureView,
     hit_depth_view: wgpu::TextureView,
+    med_depth_view: wgpu::TextureView,
     shell_pipeline: wgpu::RenderPipeline,
     solid_opaque_pipeline: wgpu::RenderPipeline,
     solid_outline_pipeline: wgpu::RenderPipeline,
+    solid_translucent_pipeline: wgpu::RenderPipeline,
     solid_additive_pipeline: wgpu::RenderPipeline,
     bgl: wgpu::BindGroupLayout,
     own_u_buf: wgpu::Buffer,
     hit_u_buf: wgpu::Buffer,
+    med_u_buf: wgpu::Buffer,
     own_bones_buf: wgpu::Buffer,
     hit_bones_buf: wgpu::Buffer,
     own_solid_vb: wgpu::Buffer,
     hit_solid_vb: wgpu::Buffer,
+    med_solid_vb: wgpu::Buffer,
     _own_tex: wgpu::Texture,
     _hit_tex: wgpu::Texture,
+    _med_tex: wgpu::Texture,
     _own_depth: wgpu::Texture,
     _hit_depth: wgpu::Texture,
+    _med_depth: wgpu::Texture,
 }
 
 pub struct Sector0XRayPipPlugin;
@@ -102,14 +118,29 @@ impl Plugin for Sector0XRayPipPlugin {
     }
 }
 
+/// Exact Java `Sector0HudRenderer.hasAnyBodyInjury` visibility gate for top-left medical X-Ray.
+#[must_use]
+pub fn has_any_body_injury(det: &MedicalDetailedStateMsg) -> bool {
+    if det.life_state != LifeStateKind::Alive {
+        return true;
+    }
+    det.zones
+        .iter()
+        .any(|z| !z.wounds.is_empty() || z.dressings_mask != 0 || z.hp < z.base_max_hp - 0.5)
+}
+
 fn extract_xray_pip(main: Res<MainWorld>, mut out: ResMut<ExtractedXRayPipRes>) {
     let mut state = ExtractedXRayPip::default();
+    if let Some(t) = main.get_resource::<Time>() {
+        state.time_sec = t.elapsed_secs();
+    }
     let Some(world_state) = main.get_resource::<Sector0ClientWorldState>() else {
         out.0 = state;
         return;
     };
     let catalog = main.get_resource::<VehicleSpecCatalog>();
 
+    let mut seated = false;
     if let Some(ctrl) = main.get_resource::<VehicleControlState>() {
         state.cam_yaw_deg = ctrl.view_yaw_deg;
         if let Some(vid) = ctrl.seated_vehicle_id
@@ -117,11 +148,27 @@ fn extract_xray_pip(main: Res<MainWorld>, mut out: ResMut<ExtractedXRayPipRes>) 
         {
             state.own_spec = catalog.and_then(|c| c.get(&rec.spec_id).cloned());
             state.own_vehicle = Some(rec.clone());
+            seated = true;
         }
     }
     if let Some((ref hit, ttl)) = world_state.latest_xray_hit {
         state.hit_spec = catalog.and_then(|c| c.get(&hit.target_spec_id).cloned());
         state.xray_hit = Some((hit.clone(), ttl));
+    }
+    if !seated {
+        let mut local_pid = None;
+        for entity in main.iter_entities() {
+            if let Some(j) = entity.get::<JoinedGame>() {
+                local_pid = u32::try_from(j.player_id).ok();
+                break;
+            }
+        }
+        if let Some(pid) = local_pid
+            && let Some(det) = world_state.player_medical_detailed.get(&pid)
+            && has_any_body_injury(det)
+        {
+            state.medical_detailed = Some(det.clone());
+        }
     }
     out.0 = state;
 }
@@ -330,6 +377,13 @@ fn create_xray_pip_targets(device: &wgpu::Device) -> XRayPipTargets {
         wgpu::CompareFunction::LessEqual,
         Some(wgpu::BlendState::ALPHA_BLENDING),
     );
+    let solid_translucent_pipeline = mk_solid(
+        "sector0_xray_solid_translucent",
+        Some(wgpu::Face::Back),
+        false,
+        wgpu::CompareFunction::LessEqual,
+        Some(wgpu::BlendState::ALPHA_BLENDING),
+    );
     let solid_additive_pipeline = mk_solid(
         "sector0_xray_solid_additive",
         None,
@@ -353,6 +407,8 @@ fn create_xray_pip_targets(device: &wgpu::Device) -> XRayPipTargets {
         create_pip_color_and_depth(device, "sector0_own_tank_pip", OWN_PIP_SIZE, OWN_PIP_SIZE);
     let (hit_tex, hit_view, hit_depth, hit_depth_view) =
         create_pip_color_and_depth(device, "sector0_xray_hit_pip", HIT_PIP_W, HIT_PIP_H);
+    let (med_tex, med_view, med_depth, med_depth_view) =
+        create_pip_color_and_depth(device, "sector0_medical_xray_pip", MED_PIP_W, MED_PIP_H);
 
     let mk_u = |lbl| {
         device.create_buffer(&wgpu::BufferDescriptor {
@@ -382,25 +438,33 @@ fn create_xray_pip_targets(device: &wgpu::Device) -> XRayPipTargets {
     XRayPipTargets {
         own_view,
         hit_view,
+        med_view,
         own_active: false,
         hit_active: false,
+        med_active: false,
         own_depth_view,
         hit_depth_view,
+        med_depth_view,
         shell_pipeline,
         solid_opaque_pipeline,
         solid_outline_pipeline,
+        solid_translucent_pipeline,
         solid_additive_pipeline,
         bgl,
         own_u_buf: mk_u("sector0_xray_own_u"),
         hit_u_buf: mk_u("sector0_xray_hit_u"),
+        med_u_buf: mk_u("sector0_xray_med_u"),
         own_bones_buf: mk_bones("sector0_xray_own_bones"),
         hit_bones_buf: mk_bones("sector0_xray_hit_bones"),
         own_solid_vb: mk_vb("sector0_xray_own_vb"),
         hit_solid_vb: mk_vb("sector0_xray_hit_vb"),
+        med_solid_vb: mk_vb("sector0_xray_med_vb"),
         _own_tex: own_tex,
         _hit_tex: hit_tex,
+        _med_tex: med_tex,
         _own_depth: own_depth,
         _hit_depth: hit_depth,
+        _med_depth: med_depth,
     }
 }
 
@@ -526,14 +590,201 @@ fn module_status_colors(
         );
     }
     let intact = match kind {
-        ModuleKind::AmmoRack => [0.64, 0.58, 0.38, 1.0],
-        ModuleKind::FuelTank => [0.46, 0.58, 0.44, 1.0],
-        ModuleKind::Engine | ModuleKind::Transmission => [0.52, 0.57, 0.62, 1.0],
-        ModuleKind::Breech | ModuleKind::CannonBarrel => [0.58, 0.63, 0.68, 1.0],
-        k if k.is_crew() => [0.56, 0.64, 0.72, 1.0],
-        _ => [0.48, 0.54, 0.60, 1.0],
+        ModuleKind::AmmoRack => [0.54, 0.62, 0.42, 1.0],
+        ModuleKind::FuelTank => [0.46, 0.58, 0.38, 1.0],
+        ModuleKind::Engine | ModuleKind::Transmission => [0.48, 0.56, 0.40, 1.0],
+        ModuleKind::Breech | ModuleKind::CannonBarrel => [0.54, 0.62, 0.46, 1.0],
+        k if k.is_crew() => [0.52, 0.62, 0.44, 1.0],
+        _ => [0.44, 0.52, 0.36, 1.0],
     };
     (srgb_to_lin(intact), None)
+}
+
+fn lerp_srgb4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+        a[3] + (b[3] - a[3]) * t,
+    ]
+}
+
+fn is_zone_injured(z: &DetailedZoneEntry) -> bool {
+    !z.wounds.is_empty() || z.dressings_mask != 0 || z.hp < z.base_max_hp - 0.5
+}
+
+fn medical_zone_colors(
+    z: &DetailedZoneEntry,
+    time_s: f32,
+) -> (Option<[f32; 4]>, [f32; 4], [f32; 4]) {
+    let injured = is_zone_injured(z);
+    if !injured {
+        // Java MedicalInspectionPipRenderer healthy: cyan outline 0x99345A6E, shell 0xFF7CB4CC @ 0.34.
+        return (
+            None,
+            srgb_to_lin([0.204, 0.353, 0.431, 0.60]),
+            srgb_to_lin([0.486, 0.706, 0.800, 0.34]),
+        );
+    }
+
+    let has_heavy = z.wounds.iter().any(|w| w.kind == 1);
+    let has_light = z.wounds.iter().any(|w| w.kind == 0);
+    let has_frac = z.wounds.iter().any(|w| w.kind == 2);
+    let has_other_wound = z.wounds.iter().any(|w| w.kind >= 3);
+    let ratio = if z.base_max_hp > 0.01 {
+        (z.hp / z.base_max_hp).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let (core_srgb, rim_srgb) = if z.hp <= 0.01 {
+        let p = 0.5 + 0.5 * (time_s * 5.0).sin();
+        (
+            lerp_srgb4([0.243, 0.071, 0.094, 1.0], [0.667, 0.118, 0.157, 1.0], p),
+            [0.910, 0.212, 0.243, 0.90],
+        )
+    } else if has_heavy {
+        let p = 0.5 + 0.5 * (time_s * 6.5).sin();
+        (
+            lerp_srgb4([0.851, 0.149, 0.180, 1.0], [1.0, 0.322, 0.322, 1.0], p),
+            [0.941, 0.227, 0.259, 0.88],
+        )
+    } else if has_light {
+        let p = 0.5 + 0.5 * (time_s * 4.5).sin();
+        (
+            lerp_srgb4([0.839, 0.196, 0.196, 1.0], [1.0, 0.408, 0.290, 1.0], p),
+            [0.941, 0.227, 0.259, 0.88],
+        )
+    } else if has_frac {
+        // Fracture gold/amber: matches Java 0xFFF2BE38 core + 0xDCF4C642 rim (7-block fall!).
+        ([0.949, 0.745, 0.220, 1.0], [0.957, 0.776, 0.259, 0.86])
+    } else if has_other_wound {
+        ([0.910, 0.408, 0.196, 1.0], [0.910, 0.541, 0.220, 0.86])
+    } else if ratio < 0.99 {
+        let c = if ratio > 0.70 {
+            [0.329, 0.408, 0.471, 1.0]
+        } else if ratio > 0.35 {
+            [0.941, 0.808, 0.220, 1.0]
+        } else {
+            [0.949, 0.478, 0.133, 1.0]
+        };
+        (c, [c[0], c[1], c[2], 0.82])
+    } else {
+        // Dressed / recovering at full HP: mint green 0xFF56C88A.
+        ([0.337, 0.784, 0.541, 1.0], [0.337, 0.784, 0.541, 0.78])
+    };
+
+    let shell_srgb = lerp_srgb4([0.549, 0.769, 0.863, 0.42], core_srgb, 0.40);
+    (
+        Some(srgb_to_lin(core_srgb)),
+        srgb_to_lin(rim_srgb),
+        srgb_to_lin([shell_srgb[0], shell_srgb[1], shell_srgb[2], 0.42]),
+    )
+}
+
+/// Builds exact Java `MedicalInspectionPipRenderer` 3-pass 7-zone 3D blocky player body geometry:
+/// Pass 0 opaque internal damage cores, Pass 1 inverted-hull rims, Pass 2 translucent Fresnel shell.
+pub fn emit_medical_body_geometry(
+    det: &MedicalDetailedStateMsg,
+    time_s: f32,
+    opaque_verts: &mut Vec<SolidVert>,
+    outline_verts: &mut Vec<SolidVert>,
+    shell_verts: &mut Vec<SolidVert>,
+) {
+    let downed = det.life_state == LifeStateKind::Downed;
+    let limp = det.limp_mode;
+
+    // Exact Java MedicalInspectionPipRenderer 7-zone box geometry (meters: center, full size).
+    let defs: [(BodyZone, Vec3, Vec3); 7] = [
+        (
+            BodyZone::Head,
+            Vec3::new(0.0, 1.69, 0.0),
+            Vec3::new(0.48, 0.48, 0.48),
+        ),
+        (
+            BodyZone::Thorax,
+            Vec3::new(0.0, 1.24, 0.0),
+            Vec3::new(0.50, 0.42, 0.25),
+        ),
+        (
+            BodyZone::Stomach,
+            Vec3::new(0.0, 0.88, 0.0),
+            Vec3::new(0.50, 0.30, 0.25),
+        ),
+        (
+            BodyZone::LeftArm,
+            Vec3::new(-0.385, 1.09, 0.0),
+            Vec3::new(0.25, 0.72, 0.24),
+        ),
+        (
+            BodyZone::RightArm,
+            Vec3::new(0.385, 1.09, 0.0),
+            Vec3::new(0.25, 0.72, 0.24),
+        ),
+        (
+            BodyZone::LeftLeg,
+            Vec3::new(-0.13, 0.36, 0.0),
+            Vec3::new(0.24, 0.72, 0.24),
+        ),
+        (
+            BodyZone::RightLeg,
+            Vec3::new(0.13, 0.36, 0.0),
+            Vec3::new(0.24, 0.72, 0.24),
+        ),
+    ];
+
+    for (zone_kind, base_center, full_size) in defs {
+        let entry = det
+            .zones
+            .iter()
+            .find(|z| z.zone == zone_kind)
+            .cloned()
+            .unwrap_or(DetailedZoneEntry {
+                zone: zone_kind,
+                hp: 65.0,
+                max_hp_cap: 65.0,
+                base_max_hp: 65.0,
+                dressings_mask: 0,
+                wounds: Vec::new(),
+            });
+        let (core_opt, rim_lin, shell_lin) = medical_zone_colors(&entry, time_s);
+        let half = full_size * 0.5;
+
+        let mut center = base_center;
+        let mut rot = Quat::IDENTITY;
+        if downed {
+            match zone_kind {
+                BodyZone::Head => rot = Quat::from_rotation_x(16.0_f32.to_radians()),
+                BodyZone::LeftArm => rot = Quat::from_rotation_z(-14.0_f32.to_radians()),
+                BodyZone::RightArm => rot = Quat::from_rotation_z(14.0_f32.to_radians()),
+                _ => {}
+            }
+        } else {
+            match (limp, zone_kind) {
+                (1, BodyZone::LeftLeg) | (2, BodyZone::RightLeg) => {
+                    rot = Quat::from_rotation_x(-14.0_f32.to_radians());
+                    center += Vec3::new(0.0, 0.03, -0.04);
+                }
+                (3, BodyZone::LeftLeg | BodyZone::RightLeg) => {
+                    rot = Quat::from_rotation_x(-10.0_f32.to_radians());
+                }
+                _ => {}
+            }
+        }
+        let xform = Mat4::from_rotation_translation(rot, center);
+
+        // Pass 0: Solid damage core for injured zones (scaled 0.78 x 0.84 x 0.78).
+        if let Some(core_lin) = core_opt {
+            let core_half = Vec3::new(half.x * 0.78, half.y * 0.84, half.z * 0.78);
+            push_obb(opaque_verts, xform, core_half, core_lin, 0.0);
+        }
+        // Pass 1: Inverted-hull silhouette rim (+0.024 healthy, +0.042 injured).
+        let pad = if core_opt.is_some() { 0.042 } else { 0.024 };
+        push_obb(outline_verts, xform, half + Vec3::splat(pad), rim_lin, 1.0);
+        // Pass 2: Translucent Fresnel exterior body shell (unlit=2.0 invokes Java Fresnel shader).
+        push_obb(shell_verts, xform, half, shell_lin, 2.0);
+    }
 }
 
 fn bone_matrix_for_name(
@@ -913,6 +1164,7 @@ pub(crate) fn run_xray_pip_pass(
 
     pip.own_active = false;
     pip.hit_active = false;
+    pip.med_active = false;
 
     // 1. Render Own-Tank 3D Module Status Hologram (`256x256`, transparent background).
     if let (Some(rec), Some(spec)) = (&extracted.0.own_vehicle, &extracted.0.own_spec) {
@@ -955,8 +1207,8 @@ pub(crate) fn run_xray_pip_pass(
             wgpu::Color::TRANSPARENT,
             view_proj,
             view,
-            [0.24, 0.44, 0.62, 0.08],
-            [0.40, 0.72, 0.96, 1.15],
+            [0.24, 0.36, 0.16, 0.10],
+            [0.36, 0.54, 0.24, 1.35],
             false,
             &health_map,
             Some(rec.crew_alive_mask),
@@ -1033,21 +1285,131 @@ pub(crate) fn run_xray_pip_pass(
             &pip.hit_bones_buf,
             &pip.hit_solid_vb,
             wgpu::Color {
-                r: 0.012,
-                g: 0.018,
-                b: 0.026,
-                a: 0.90,
+                r: 0.018,
+                g: 0.024,
+                b: 0.013,
+                a: 0.92,
             },
             view_proj,
             view,
-            [0.26, 0.42, 0.56, 0.07],
-            [0.34, 0.58, 0.78, 1.05],
+            [0.26, 0.32, 0.22, 0.08],
+            [0.36, 0.43, 0.31, 1.12],
             true,
             &health_map,
             None,
             Some((hit, elapsed_s)),
         );
         pip.hit_active = true;
+    }
+
+    // 3. Render Java Original 3D Player Medical X-Ray (`128x184`, transparent background, top-left).
+    if let Some(det) = &extracted.0.medical_detailed {
+        let yaw = (-16.0_f32 + (extracted.0.time_sec * 0.7).sin() * 5.0).to_radians();
+        let pitch = 6.0_f32.to_radians();
+        let center = Vec3::new(0.0, 0.94, 0.0);
+        let dist = 4.5_f32;
+        let eye = center
+            + Vec3::new(
+                yaw.sin() * pitch.cos() * dist,
+                pitch.sin() * dist,
+                yaw.cos() * pitch.cos() * dist,
+            );
+        let view = Mat4::look_at_rh(eye, center, Vec3::Y);
+        let half_h = 1.88 / (2.0 * 0.86);
+        let aspect = MED_PIP_W as f32 / MED_PIP_H as f32;
+        let half_w = half_h * aspect;
+        let proj = Mat4::orthographic_rh(-half_w, half_w, -half_h, half_h, 0.2, 16.0);
+        let view_proj = proj * view;
+
+        let uniforms = XRayUniforms {
+            view_proj: view_proj.to_cols_array_2d(),
+            view: view.to_cols_array_2d(),
+            tint_hull: [0.0; 4],
+            tint_turret: [0.0; 4],
+            turret_bone_range: [u32::MAX; 4],
+        };
+        wgpu_queue.write_buffer(&pip.med_u_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        let mut opaque_v = Vec::with_capacity(512);
+        let mut outline_v = Vec::with_capacity(512);
+        let mut shell_v = Vec::with_capacity(512);
+        emit_medical_body_geometry(
+            det,
+            extracted.0.time_sec,
+            &mut opaque_v,
+            &mut outline_v,
+            &mut shell_v,
+        );
+        let op_n = opaque_v.len() as u32;
+        let out_n = outline_v.len() as u32;
+        let sh_n = shell_v.len() as u32;
+        let mut flat = Vec::with_capacity((op_n + out_n + sh_n) as usize);
+        flat.extend(opaque_v);
+        flat.extend(outline_v);
+        flat.extend(shell_v);
+        if !flat.is_empty() {
+            let cap = flat.len().min(MAX_SOLID_VERTS);
+            wgpu_queue.write_buffer(&pip.med_solid_vb, 0, bytemuck::cast_slice(&flat[..cap]));
+        }
+
+        let bg = wgpu_dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sector0_med_xray_pip_bg"),
+            layout: &pip.bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: pip.med_u_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: pip.own_bones_buf.as_entire_binding(),
+                },
+            ],
+        });
+        let mut pass = ctx
+            .command_encoder()
+            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("sector0_medical_xray_pip"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &pip.med_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &pip.med_depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        pass.set_bind_group(0, &bg, &[]);
+        if op_n > 0 {
+            pass.set_pipeline(&pip.solid_opaque_pipeline);
+            pass.set_vertex_buffer(0, pip.med_solid_vb.slice(..));
+            pass.draw(0..op_n, 0..1);
+        }
+        let out_end = (op_n + out_n).min(MAX_SOLID_VERTS as u32);
+        if out_end > op_n {
+            pass.set_pipeline(&pip.solid_outline_pipeline);
+            pass.set_vertex_buffer(0, pip.med_solid_vb.slice(..));
+            pass.draw(op_n..out_end, 0..1);
+        }
+        let sh_end = (out_end + sh_n).min(MAX_SOLID_VERTS as u32);
+        if sh_end > out_end {
+            pass.set_pipeline(&pip.solid_translucent_pipeline);
+            pass.set_vertex_buffer(0, pip.med_solid_vb.slice(..));
+            pass.draw(out_end..sh_end, 0..1);
+        }
+        pip.med_active = true;
     }
 }
 
@@ -1095,5 +1457,79 @@ mod tests {
             assert!(!verts.is_empty());
             assert!(verts.iter().all(|v| v.pos.iter().all(|x| x.is_finite())));
         }
+    }
+
+    #[test]
+    fn medical_body_xray_builds_finite_geometry_for_7_block_fall() {
+        use sector0_protocol::messages::{WeaponModsWire, WoundWireEntry};
+        let mk_zone = |zone: BodyZone, hp: f32, base: f32, frac: bool| DetailedZoneEntry {
+            zone,
+            hp,
+            max_hp_cap: base,
+            base_max_hp: base,
+            dressings_mask: 0,
+            wounds: if frac {
+                vec![WoundWireEntry {
+                    wound_id: 1,
+                    kind: 2, // Fracture
+                    severity_01: 0.7,
+                    surface_side: 0,
+                    surface_u: 0.5,
+                    surface_v: 0.5,
+                }]
+            } else {
+                Vec::new()
+            },
+        };
+        let det = MedicalDetailedStateMsg {
+            entity_id: 1,
+            life_state: LifeStateKind::Alive,
+            bleedout_s: 0.0,
+            death_elapsed_s: 0.0,
+            posture: 0,
+            knockdown_impulse: [0.0; 3],
+            energy: 100.0,
+            hydration: 100.0,
+            pain_01: 0.5,
+            effective_pain_01: 0.5,
+            painkiller_s: 0.0,
+            painkiller_strength: 0.0,
+            toxicity_01: 0.0,
+            nausea_01: 0.0,
+            adrenaline_s: 0.0,
+            vomit_event_seq: 0,
+            cough_event_seq: 0,
+            limp_mode: 3,
+            movement_speed_mult: 0.55,
+            weapon_mods: WeaponModsWire {
+                aim_sway_mult: 1.0,
+                recoil_mult: 1.0,
+                ads_speed_mult: 1.0,
+                reload_speed_mult: 1.0,
+                med_procedure_speed_mult: 1.0,
+                impaired_arm_flags: 0,
+            },
+            zones: [
+                mk_zone(BodyZone::Head, 35.0, 35.0, false),
+                mk_zone(BodyZone::Thorax, 85.0, 85.0, false),
+                mk_zone(BodyZone::Stomach, 70.0, 70.0, false),
+                mk_zone(BodyZone::LeftArm, 60.0, 60.0, false),
+                mk_zone(BodyZone::RightArm, 60.0, 60.0, false),
+                mk_zone(BodyZone::LeftLeg, 35.0, 65.0, true),
+                mk_zone(BodyZone::RightLeg, 35.0, 65.0, true),
+            ],
+        };
+        assert!(has_any_body_injury(&det));
+        let (mut op, mut out, mut sh) = (Vec::new(), Vec::new(), Vec::new());
+        emit_medical_body_geometry(&det, 1.25, &mut op, &mut out, &mut sh);
+        assert_eq!(op.len(), 72); // 2 fractured leg cores * 36 verts
+        assert_eq!(out.len(), 7 * 36);
+        assert_eq!(sh.len(), 7 * 36);
+        assert!(
+            op.iter()
+                .chain(&out)
+                .chain(&sh)
+                .all(|v| v.pos.iter().all(|x| x.is_finite()))
+        );
     }
 }

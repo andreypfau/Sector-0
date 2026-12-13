@@ -5,15 +5,19 @@ use bevy::render::view::ViewTarget;
 use bevy::render::{ExtractSchedule, MainWorld, RenderApp};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
+use mcrs_minecraft_client_world::joined_game::JoinedGame;
 use mcrs_minecraft_render::sky::ExtractedSky;
 use mcrs_minecraft_render::{CameraOrigin, DeferredFrame, FrameView, WorldPass};
 
+use sector0_protocol::messages::LifeStateKind;
+
+use crate::protocol_bridge::Sector0ClientWorldState;
 use crate::render::atmosphere::Sector0AtmosphereState;
 use crate::render::config::{OpticsMode, Sector0RenderConfig};
 use crate::render::depth_copy::Sector0DepthCopy;
 use crate::render::geo_gbuffer::{EntityHeatTarget, draw_geo_forward_off};
 use crate::render::hdr_lighting::{Sector0HdrTarget, run_hdr_lighting};
-use crate::render::shadow_pass::clamp_sun_direction;
+use crate::render::shadow_pass::compute_sky_light_dir;
 use crate::render::vfx_pass::run_vfx_pass;
 use crate::render::water_pass::run_water_pass;
 
@@ -109,6 +113,31 @@ impl Plugin for Sector0PostChainPlugin {
 fn extract_post_frame(main: Res<MainWorld>, mut extracted: ResMut<ExtractedPostFrame>) {
     if let Some(cfg) = main.get_resource::<Sector0RenderConfig>() {
         extracted.config = *cfg;
+    }
+    if let Some(ws) = main.get_resource::<Sector0ClientWorldState>() {
+        let mut local_pid = None;
+        for entity in main.iter_entities() {
+            if let Some(j) = entity.get::<JoinedGame>() {
+                local_pid = u32::try_from(j.player_id).ok();
+                break;
+            }
+        }
+        if let Some(pid) = local_pid
+            && let Some(det) = ws.player_medical_detailed.get(&pid)
+        {
+            let total_hp: f32 = det.zones.iter().map(|z| z.hp.max(0.0)).sum();
+            let total_max: f32 = det.zones.iter().map(|z| z.base_max_hp.max(1.0)).sum();
+            let hp_frac = (total_hp / total_max.max(1.0)).clamp(0.0, 1.0);
+            let low_hp = ((0.65 - hp_frac) / 0.60).clamp(0.0, 1.0);
+            let downed = if det.life_state == LifeStateKind::Downed {
+                0.85
+            } else {
+                0.0
+            };
+            let med_fx = (low_hp.max(downed) * 0.85 + det.effective_pain_01.clamp(0.0, 1.0) * 0.55)
+                .clamp(0.0, 1.0);
+            extracted.config.medical_desat = extracted.config.medical_desat.max(med_fx);
+        }
     }
     if let Some(atm) = main.get_resource::<Sector0AtmosphereState>() {
         extracted.atm = atm.clone();
@@ -501,14 +530,14 @@ pub(crate) fn run_post_chain(
             pass.draw(0..3, 0..1);
         };
 
-        // Extract -> mip[0]
+        // Extract -> mip[0] (higher threshold keeps pixelated muzzle flashes crisp without huge blur halo).
         run_bloom_step(
             &gpu.bloom_extract_pipe,
             &hdr.view,
             &gpu.bloom_mips[0].view,
             hdr.size,
             0,
-            1.05,
+            1.35,
             1.0,
             true,
         );
@@ -534,7 +563,7 @@ pub(crate) fn run_post_chain(
                 gpu.bloom_mips[i + 1].size,
                 BLOOM_MIPS + i,
                 0.0,
-                1.2,
+                0.95,
                 false,
             );
         }
@@ -551,7 +580,7 @@ pub(crate) fn run_post_chain(
 
     let (sun_dir, day_factor, fog_rgb) = if let Some(sky) = sky.as_deref() {
         let a = sky.uniform.angles[0];
-        let d = clamp_sun_direction(Vec3::new(-a.sin(), a.cos(), 0.18));
+        let d = compute_sky_light_dir(Some(sky));
         let day = if a.is_finite() {
             ((a.cos() + 0.20) / 1.20).clamp(0.0, 1.0)
         } else {
@@ -570,11 +599,7 @@ pub(crate) fn run_post_chain(
             ],
         )
     } else {
-        (
-            clamp_sun_direction(Vec3::new(0.45, 0.82, 0.35)),
-            1.0,
-            [0.52, 0.68, 0.86],
-        )
+        (compute_sky_light_dir(None), 1.0, [0.52, 0.68, 0.86])
     };
 
     let sun_clip = clip_from_rel * (cam_off + sun_dir * 400.0).extend(1.0);
@@ -644,7 +669,7 @@ pub(crate) fn run_post_chain(
             extracted.atm.rain_level,
             extracted.atm.combat_haze,
             extracted.atm.blast_dust_veil,
-            if plan.enable_bloom { 0.34 } else { 0.0 },
+            if plan.enable_bloom { 0.20 } else { 0.0 },
         ],
         status_fx: [
             extracted.config.concussion_strength,

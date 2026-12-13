@@ -98,14 +98,26 @@ fn vs_solid(v: SolidVert) -> SolidVsOut {
 
 @fragment
 fn fs_solid(in: SolidVsOut) -> @location(0) vec4<f32> {
+    if (in.unlit > 1.5) {
+        // Mode 2: Java MedicalInspectionPipRenderer translucent Fresnel body shell.
+        let n = normalize(in.view_normal);
+        let key = max(dot(n, normalize(vec3<f32>(-0.40, 0.65, 0.64))), 0.0) * 0.42;
+        let fill = max(dot(n, normalize(vec3<f32>(0.60, 0.25, 0.76))), 0.0) * 0.22;
+        let fresnel_base = clamp(1.0 - abs(n.z), 0.0, 1.0);
+        let rim = fresnel_base * fresnel_base * 0.14;
+        let intensity = clamp(0.56 + key + fill + rim, 0.46, 1.15);
+        let fresnel = pow(fresnel_base, 1.45);
+        let alpha = clamp(in.color.a * (0.55 + 1.35 * fresnel), 0.12, 0.76);
+        return vec4<f32>(in.color.rgb * intensity, alpha);
+    }
     if (in.unlit > 0.5) {
         return in.color;
     }
     let n = normalize(in.view_normal);
-    // 3-point tactical studio lighting matching VehicleXRayPipRenderer.
+    // 3-point tactical studio lighting matching VehicleXRayPipRenderer & MedicalInspectionPipRenderer.
     let key = max(dot(n, normalize(vec3<f32>(0.42, 0.78, 0.46))), 0.0);
     let fill = max(dot(n, normalize(vec3<f32>(-0.65, 0.25, 0.55))), 0.0);
     let rim = max(dot(n, normalize(vec3<f32>(0.0, 0.35, -0.92))), 0.0);
-    let shade = 0.32 + key * 0.68 + fill * 0.22 + rim * 0.26;
+    let shade = 0.34 + key * 0.66 + fill * 0.22 + rim * 0.26;
     return vec4<f32>(in.color.rgb * shade, in.color.a);
 }
