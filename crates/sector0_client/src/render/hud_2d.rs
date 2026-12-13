@@ -28,7 +28,7 @@ use sector0_protocol::messages::{
 use crate::infantry::catalog::ClientWeaponCatalog;
 use crate::infantry::control::{MED_TREATMENT_ITEMS, active_weapon_state};
 use crate::infantry::state::{InfantryControlState, medical_state_should_show_hud};
-use crate::menu::{MenuFocusField, Sector0MenuState};
+use crate::menu::{MenuAction, MenuFocusField, Sector0MenuState, build_menu_layout};
 use crate::protocol_bridge::{ClientVehicleRecord, Sector0ClientWorldState};
 use crate::render::config::OpticsMode;
 use crate::render::post_chain::run_post_chain;
@@ -105,6 +105,9 @@ struct ExtractedMenuHud {
     view_distance: u8,
     focus_server: bool,
     status_text: String,
+    status_is_error: bool,
+    connecting: bool,
+    hovered: Option<MenuAction>,
 }
 
 #[derive(Clone, Debug)]
@@ -239,6 +242,7 @@ impl Plugin for Sector0Hud2dPlugin {
                 draw_vehicle_hud_2d
                     .in_set(Core3dSystems::MainPass)
                     .after(run_post_chain)
+                    .after(mcrs_minecraft_render::PanoramaPass)
                     .before(mcrs_minecraft_gui_render::draw_gui),
             );
     }
@@ -271,6 +275,9 @@ fn extract_hud_state(main: Res<MainWorld>, mut out: ResMut<ExtractedHudRes>) {
                 view_distance: vd,
                 focus_server: menu.focus == MenuFocusField::Server,
                 status_text: menu.status_text.clone(),
+                status_is_error: menu.status_is_error,
+                connecting: menu.connecting,
+                hovered: menu.hovered,
             });
         }
         out.0 = state;
@@ -1181,49 +1188,48 @@ fn build_vehicle_hud_vertices(
     let mut aperture_u = [cx, cy, compute_optics_circle_radius(w, h), 0.0];
 
     // Title / Multiplayer Connect Menu overlay rendered directly into the 2D HUD pass over the
-    // mcrs panorama whenever the world is hidden and no server connection is active.
+    // mcrs panorama whenever the world is hidden. Uses `build_menu_layout(w, h)` 1:1 with `menu.rs`.
     if let Some(ref m) = st.menu_overlay {
-        let pw = 520.0_f32.min(w - 40.0);
-        let ph = 290.0_f32;
-        let ox = (w - pw) * 0.5;
-        let oy = (h - ph) * 0.5;
+        let layout = build_menu_layout(w, h);
+        let p = layout.panel;
         b.chamfered_panel(
-            ox,
-            oy,
-            pw,
-            ph,
+            p.x,
+            p.y,
+            p.w,
+            p.h,
             10.0,
-            [0.10, 0.12, 0.08, 0.92],
+            [0.085, 0.105, 0.068, 0.90],
             OLIVE_BORDER_SEL,
             2.0,
         );
         b.text_centered(
-            cx,
-            oy + 20.0,
+            p.x + p.w * 0.5,
+            p.y + 18.0,
             2.1,
             "SECTOR-0 // MULTIPLAYER CONNECT",
             CREAM_TEXT,
         );
-        b.rect(ox + 20.0, oy + 46.0, pw - 40.0, 1.4, OLIVE_DIVIDER);
+        b.rect(p.x + 20.0, p.y + 44.0, p.w - 40.0, 1.5, OLIVE_DIVIDER);
 
-        let srv_border = if m.focus_server {
+        // Server input field
+        let sf = layout.server_field;
+        let srv_hovered = m.hovered == Some(MenuAction::FocusServer);
+        let srv_bg = if m.focus_server {
+            [0.12, 0.15, 0.085, 0.95]
+        } else if srv_hovered {
+            [0.11, 0.13, 0.08, 0.92]
+        } else {
+            OLIVE_BG_DARK
+        };
+        let srv_border = if m.focus_server || srv_hovered {
             OLIVE_BORDER_SEL
         } else {
             OLIVE_BORDER
         };
-        b.chamfered_panel(
-            ox + 24.0,
-            oy + 62.0,
-            pw - 48.0,
-            38.0,
-            5.0,
-            OLIVE_BG_DARK,
-            srv_border,
-            1.5,
-        );
+        b.chamfered_panel(sf.x, sf.y, sf.w, sf.h, 5.0, srv_bg, srv_border, 1.6);
         b.text(
-            ox + 36.0,
-            oy + 74.0,
+            sf.x + 12.0,
+            sf.y + 13.0,
             1.65,
             &format!(
                 "SERVER: {}{}",
@@ -1233,24 +1239,25 @@ fn build_vehicle_hud_vertices(
             CREAM_TEXT,
         );
 
-        let usr_border = if !m.focus_server {
+        // Callsign input field
+        let uf = layout.username_field;
+        let usr_hovered = m.hovered == Some(MenuAction::FocusUsername);
+        let usr_bg = if !m.focus_server {
+            [0.12, 0.15, 0.085, 0.95]
+        } else if usr_hovered {
+            [0.11, 0.13, 0.08, 0.92]
+        } else {
+            OLIVE_BG_DARK
+        };
+        let usr_border = if !m.focus_server || usr_hovered {
             OLIVE_BORDER_SEL
         } else {
             OLIVE_BORDER
         };
-        b.chamfered_panel(
-            ox + 24.0,
-            oy + 110.0,
-            pw - 48.0,
-            38.0,
-            5.0,
-            OLIVE_BG_DARK,
-            usr_border,
-            1.5,
-        );
+        b.chamfered_panel(uf.x, uf.y, uf.w, uf.h, 5.0, usr_bg, usr_border, 1.6);
         b.text(
-            ox + 36.0,
-            oy + 122.0,
+            uf.x + 12.0,
+            uf.y + 13.0,
             1.65,
             &format!(
                 "CALLSIGN: {}{}",
@@ -1260,42 +1267,150 @@ fn build_vehicle_hud_vertices(
             CREAM_TEXT,
         );
 
-        b.chamfered_panel(
-            ox + 24.0,
-            oy + 158.0,
-            pw - 48.0,
-            36.0,
-            5.0,
-            OLIVE_BG,
-            OLIVE_BORDER,
-            1.3,
-        );
+        // Render distance row + interactive buttons (-, +, 12, 32, 50)
+        let cr = layout.chunks_row;
+        b.chamfered_panel(cr.x, cr.y, cr.w, cr.h, 5.0, OLIVE_BG, OLIVE_BORDER, 1.3);
         b.text(
-            ox + 36.0,
-            oy + 170.0,
-            1.6,
-            &format!("RENDER DISTANCE: {} CHUNKS  (MAX 96)", m.view_distance),
+            cr.x + 12.0,
+            cr.y + 13.0,
+            1.55,
+            &format!("CHUNKS: {} (MAX 96)", m.view_distance),
+            CREAM_TEXT,
+        );
+        for btn in &layout.chunk_buttons {
+            let active_preset =
+                matches!(btn.action, MenuAction::SetViewDist(v) if v == m.view_distance);
+            let hovered = m.hovered == Some(btn.action);
+            let bg = if active_preset {
+                OLIVE_BG_SEL
+            } else if hovered {
+                [0.20, 0.24, 0.14, 0.95]
+            } else {
+                OLIVE_BG_DARK
+            };
+            let border = if active_preset || hovered {
+                OLIVE_BORDER_SEL
+            } else {
+                OLIVE_BORDER
+            };
+            b.chamfered_panel(
+                btn.rect.x, btn.rect.y, btn.rect.w, btn.rect.h, 3.0, bg, border, 1.3,
+            );
+            b.text_centered(
+                btn.rect.x + btn.rect.w * 0.5,
+                btn.rect.y + 9.0,
+                1.45,
+                btn.label,
+                CREAM_TEXT,
+            );
+        }
+
+        // Primary CONNECT button & QUIT button
+        let cb = layout.connect_btn;
+        let c_hovered = m.hovered == Some(MenuAction::Connect);
+        let c_bg = if m.connecting {
+            [0.26, 0.24, 0.11, 0.95]
+        } else if c_hovered {
+            [0.28, 0.36, 0.19, 0.98]
+        } else {
+            [0.22, 0.30, 0.15, 0.95]
+        };
+        b.chamfered_panel(
+            cb.x,
+            cb.y,
+            cb.w,
+            cb.h,
+            6.0,
+            c_bg,
+            OLIVE_BORDER_SEL,
+            if c_hovered { 2.2 } else { 1.7 },
+        );
+        b.text_centered(
+            cb.x + cb.w * 0.5,
+            cb.y + 14.0,
+            1.8,
+            if m.connecting {
+                "CONNECTING..."
+            } else {
+                "CONNECT [ENTER]"
+            },
             CREAM_TEXT,
         );
 
-        b.chamfered_panel(
-            ox + 24.0,
-            oy + 206.0,
-            pw - 48.0,
-            40.0,
-            6.0,
-            OLIVE_BG_SEL,
-            OLIVE_BORDER_SEL,
-            1.8,
-        );
+        let qb = layout.quit_btn;
+        let q_hovered = m.hovered == Some(MenuAction::Quit);
+        let q_bg = if q_hovered {
+            [0.34, 0.16, 0.12, 0.96]
+        } else {
+            OLIVE_BG_DARK
+        };
+        let q_border = if q_hovered {
+            XRAY_TERRACOTTA
+        } else {
+            OLIVE_BORDER
+        };
+        b.chamfered_panel(qb.x, qb.y, qb.w, qb.h, 6.0, q_bg, q_border, 1.5);
         b.text_centered(
-            cx,
-            oy + 219.0,
-            1.8,
-            "[ENTER] CONNECT TO SERVER   [TAB] SWITCH FIELD",
-            CREAM_TEXT,
+            qb.x + qb.w * 0.5,
+            qb.y + 14.0,
+            1.7,
+            "QUIT",
+            if q_hovered { CREAM_TEXT } else { CREAM_MUTED },
         );
-        b.text_centered(cx, oy + 260.0, 1.3, &m.status_text, CREAM_MUTED);
+
+        // Status / Error banner (2-line wrap so long network errors stay inside the panel)
+        let sb = layout.status_box;
+        let status_bg = if m.status_is_error {
+            [0.22, 0.08, 0.06, 0.92]
+        } else {
+            [0.07, 0.09, 0.055, 0.86]
+        };
+        let status_border = if m.status_is_error {
+            XRAY_TERRACOTTA
+        } else {
+            OLIVE_DIVIDER
+        };
+        let status_col = if m.status_is_error {
+            [0.98, 0.56, 0.44, 1.0]
+        } else if m.connecting {
+            [0.95, 0.86, 0.48, 1.0]
+        } else {
+            CREAM_MUTED
+        };
+        b.chamfered_panel(sb.x, sb.y, sb.w, sb.h, 4.0, status_bg, status_border, 1.2);
+        let max_chars = ((sb.w - 20.0) / (6.0 * 1.3)).floor().max(24.0) as usize;
+        let status_chars: Vec<char> = m.status_text.chars().collect();
+        if status_chars.len() <= max_chars {
+            b.text_centered(
+                sb.x + sb.w * 0.5,
+                sb.y + 18.0,
+                1.3,
+                &m.status_text,
+                status_col,
+            );
+        } else {
+            let split = status_chars[..max_chars]
+                .iter()
+                .rposition(|&c| c == ' ')
+                .unwrap_or(max_chars);
+            let line1: String = status_chars[..split].iter().collect();
+            let rest_start = if split < status_chars.len() && status_chars[split] == ' ' {
+                split + 1
+            } else {
+                split
+            };
+            let line2: String = status_chars[rest_start..].iter().take(max_chars).collect();
+            b.text_centered(sb.x + sb.w * 0.5, sb.y + 10.0, 1.25, &line1, status_col);
+            b.text_centered(sb.x + sb.w * 0.5, sb.y + 27.0, 1.25, &line2, status_col);
+        }
+
+        b.text_centered(
+            p.x + p.w * 0.5,
+            p.y + p.h - 22.0,
+            1.25,
+            "[TAB] SWITCH FIELD   [ENTER] CONNECT   [DEL] CLEAR",
+            CREAM_MUTED,
+        );
         return (b.verts, aperture_u);
     }
 
@@ -3088,5 +3203,34 @@ mod tests {
                 .iter()
                 .all(|v| v.pos_px[0].is_finite() && v.pos_px[1].is_finite())
         );
+    }
+
+    #[test]
+    fn start_menu_overlay_builds_finite_in_bounds_vertices() {
+        let st = ExtractedHudState {
+            menu_overlay: Some(ExtractedMenuHud {
+                server_input: "127.0.0.1:25593".to_owned(),
+                username_input: "QaBot1".to_owned(),
+                view_distance: 50,
+                focus_server: true,
+                status_text: "CONNECT FAILED: connection refused — ready to retry".to_owned(),
+                status_is_error: true,
+                connecting: false,
+                hovered: Some(MenuAction::Connect),
+            }),
+            ..ExtractedHudState::default()
+        };
+        let (verts, ap) =
+            build_vehicle_hud_vertices(&st, 1280.0, 720.0, None, [0, 0, 0], false, false, false);
+        assert!(verts.len() > 400);
+        assert_eq!(ap[3], 0.0);
+        assert!(verts.iter().all(|v| {
+            v.pos_px[0].is_finite()
+                && v.pos_px[1].is_finite()
+                && v.pos_px[0] >= 0.0
+                && v.pos_px[0] <= 1280.0
+                && v.pos_px[1] >= 0.0
+                && v.pos_px[1] <= 720.0
+        }));
     }
 }

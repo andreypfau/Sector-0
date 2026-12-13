@@ -8,6 +8,8 @@ use std::thread;
 
 use bevy::camera::RenderTarget;
 use bevy::ecs::system::SystemParam;
+use bevy::input::ButtonState;
+use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
@@ -23,9 +25,10 @@ use mcrs_minecraft_client_world::player_view::RequestedViewDistance;
 use mcrs_minecraft_engine_item::{Selected, Slots};
 use mcrs_minecraft_engine_world::entity::physics::{Rotation, Transform as PhysicsTransform};
 use mcrs_minecraft_entity_visual::CameraMode;
+use mcrs_minecraft_gui_screen::{ScreenStack, close_top_screen};
 use mcrs_minecraft_item_component::{Count, CustomData, Kind};
 use mcrs_minecraft_nbt::tag::NbtTag;
-use mcrs_minecraft_network::client::ClientConnection;
+use mcrs_minecraft_network::client::{ClientConnection, LeaveRequest};
 use mcrs_minecraft_protocol::WritePacket;
 use mcrs_minecraft_protocol_game::serverbound::{
     ServerboundChatCommand, ServerboundSetCarriedItem,
@@ -328,6 +331,9 @@ enum QaCommand {
         #[serde(default)]
         shift: bool,
     },
+    TypeText {
+        text: String,
+    },
     InjectMouse {
         action: String,
         #[serde(default)]
@@ -399,6 +405,15 @@ struct QaStateResponse {
     ok: bool,
     connected: bool,
     menu_visible: bool,
+    menu_server_input: String,
+    menu_username_input: String,
+    menu_focus: String,
+    menu_status_text: String,
+    menu_status_is_error: bool,
+    menu_connecting: bool,
+    screen_stack_len: usize,
+    window_physical_size: [u32; 2],
+    window_scale_factor: f32,
     frames_rendered: u64,
     avg_frame_ms: f32,
     fps_estimate: f32,
@@ -583,7 +598,9 @@ impl Plugin for Sector0QaBridgePlugin {
         })
         .add_systems(
             Update,
-            process_qa_requests.before(crate::tactical::uav::poll_uav_controls),
+            process_qa_requests
+                .before(crate::tactical::uav::poll_uav_controls)
+                .before(close_top_screen),
         );
     }
 }
@@ -617,6 +634,7 @@ struct QaWorldExtraParams<'w, 's> {
     options: Option<ResMut<'w, ClientOptions>>,
     req_vd: Option<ResMut<'w, RequestedViewDistance>>,
     menu: Option<ResMut<'w, Sector0MenuState>>,
+    screen_stack: Option<Res<'w, ScreenStack>>,
     joined: Query<'w, 's, &'static JoinedGame>,
     player_slots: Query<'w, 's, &'static Slots, With<Player>>,
     stacks: Query<
@@ -629,8 +647,11 @@ struct QaWorldExtraParams<'w, 's> {
         ),
     >,
     keys: ResMut<'w, ButtonInput<KeyCode>>,
+    key_events: MessageWriter<'w, KeyboardInput>,
+    leave_requests: MessageWriter<'w, LeaveRequest>,
     mouse_buttons: ResMut<'w, ButtonInput<MouseButton>>,
-    primary_win: Query<'w, 's, (&'static mut Window, &'static CursorOptions), With<PrimaryWindow>>,
+    primary_win:
+        Query<'w, 's, (Entity, &'static mut Window, &'static CursorOptions), With<PrimaryWindow>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -795,10 +816,31 @@ fn process_qa_requests(
                 let seated_rec = ctrl
                     .seated_vehicle_id
                     .and_then(|vid| world_state.vehicles.get(&vid));
+                let (win_phys, win_sf) = extra
+                    .primary_win
+                    .iter()
+                    .next()
+                    .map(|(_, w, _)| ([w.physical_width(), w.physical_height()], w.scale_factor()))
+                    .unwrap_or(([1280, 720], 1.0));
+                let menu_ref = extra.menu.as_deref();
                 let resp = QaStateResponse {
                     ok: true,
                     connected: !connections.is_empty(),
-                    menu_visible: extra.menu.as_deref().is_some_and(|m| m.visible),
+                    menu_visible: menu_ref.is_some_and(|m| m.visible),
+                    menu_server_input: menu_ref
+                        .map_or_else(String::new, |m| m.server_input.clone()),
+                    menu_username_input: menu_ref
+                        .map_or_else(String::new, |m| m.username_input.clone()),
+                    menu_focus: menu_ref.map_or_else(String::new, |m| m.focus.as_str().to_owned()),
+                    menu_status_text: menu_ref.map_or_else(String::new, |m| m.status_text.clone()),
+                    menu_status_is_error: menu_ref.is_some_and(|m| m.status_is_error),
+                    menu_connecting: menu_ref.is_some_and(|m| m.connecting),
+                    screen_stack_len: extra
+                        .screen_stack
+                        .as_deref()
+                        .map_or(0, |s| s.iter().count()),
+                    window_physical_size: win_phys,
+                    window_scale_factor: win_sf,
                     frames_rendered: inbox.frames_rendered,
                     avg_frame_ms: inbox.ema_frame_ms,
                     fps_estimate: fps,
@@ -908,7 +950,7 @@ fn process_qa_requests(
                         .primary_win
                         .iter()
                         .next()
-                        .is_some_and(|(_, c)| c.grab_mode != CursorGrabMode::None),
+                        .is_some_and(|(_, _, c)| c.grab_mode != CursorGrabMode::None),
                     radio_freq_khz: infantry.radio.handheld_freq_khz,
                     radio_power: infantry.radio.handheld_power,
                     radio_mic_ready: infantry.radio.mic_device_name.is_some(),
@@ -1675,11 +1717,8 @@ fn process_qa_requests(
                 }
             }
             QaCommand::Disconnect => {
-                let mut disconnected = 0u32;
-                for (ent, _) in connections.iter() {
-                    commands.entity(ent).despawn();
-                    disconnected += 1;
-                }
+                let disconnected = connections.iter().count() as u32;
+                extra.leave_requests.write(LeaveRequest);
                 ctrl.unseat_and_reset();
                 format!(r#"{{"ok":true,"disconnected":{disconnected}}}"#)
             }
@@ -2096,10 +2135,58 @@ fn process_qa_requests(
                     }
                     extra.keys.press(kc);
                     inbox.pending_key_releases.push(kc);
+                    if let Some((win_ent, _, _)) = extra.primary_win.iter().next() {
+                        let logical_opt = match kc {
+                            KeyCode::Backspace => Some(Key::Backspace),
+                            KeyCode::Escape => Some(Key::Escape),
+                            _ => None,
+                        };
+                        if let Some(logical_key) = logical_opt {
+                            extra.key_events.write(KeyboardInput {
+                                key_code: kc,
+                                logical_key,
+                                state: ButtonState::Pressed,
+                                text: None,
+                                repeat: false,
+                                window: win_ent,
+                            });
+                        }
+                    }
                     r#"{"ok":true}"#.to_owned()
                 } else {
                     qa_err(format!("unknown key {key}"))
                 }
+            }
+            QaCommand::TypeText { text } => {
+                let win_ent = extra
+                    .primary_win
+                    .iter()
+                    .next()
+                    .map(|(e, _, _)| e)
+                    .unwrap_or(Entity::PLACEHOLDER);
+                for ch in text.chars() {
+                    let (key_code, logical_key, text_val) = if ch == '\x08' {
+                        (KeyCode::Backspace, Key::Backspace, None)
+                    } else {
+                        let s = ch.to_string();
+                        (
+                            KeyCode::Unidentified(
+                                bevy::input::keyboard::NativeKeyCode::Unidentified,
+                            ),
+                            Key::Character(s.as_str().into()),
+                            Some(s.as_str().into()),
+                        )
+                    };
+                    extra.key_events.write(KeyboardInput {
+                        key_code,
+                        logical_key,
+                        state: ButtonState::Pressed,
+                        text: text_val,
+                        repeat: false,
+                        window: win_ent,
+                    });
+                }
+                r#"{"ok":true}"#.to_owned()
             }
             QaCommand::InjectMouse {
                 action,
@@ -2108,7 +2195,7 @@ fn process_qa_requests(
                 y,
                 shift,
             } => {
-                if let Some((mut win, _)) = extra.primary_win.iter_mut().next() {
+                if let Some((_, mut win, _)) = extra.primary_win.iter_mut().next() {
                     let sf = f64::from(win.scale_factor());
                     win.set_physical_cursor_position(Some(bevy::math::DVec2::new(
                         f64::from(x) * sf,

@@ -417,6 +417,7 @@ fn main() -> AppExit {
                     .clone()
                     .unwrap_or_else(|| "127.0.0.1:25565".to_owned()),
                 default_username: cli.username.clone(),
+                auto_connect: server_addr.is_some(),
             },
             Sector0ProtocolPlugin,
             Sector0VehiclePlugin {
