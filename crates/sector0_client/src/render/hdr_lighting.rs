@@ -82,6 +82,7 @@ pub(crate) struct ExtractedHdrEnv {
     combat_haze: f32,
     world_shown: bool,
     view_distance_chunks: f32,
+    tactical_overhead_active: bool,
 }
 
 #[derive(Resource)]
@@ -122,6 +123,12 @@ fn extract_hdr_env(main: Res<MainWorld>, mut extracted: ResMut<ExtractedHdrEnv>)
         .get_resource::<mcrs_minecraft_client_world::player_view::RequestedViewDistance>()
         .map(|r| f32::from(r.0))
         .unwrap_or(16.0);
+    extracted.tactical_overhead_active = main
+        .get_resource::<crate::tactical::artillery::ArtilleryMapState>()
+        .is_some_and(|a| a.open)
+        || main
+            .get_resource::<crate::tactical::uav::UavControlState>()
+            .is_some_and(|u| u.tablet_open);
     if let Some(cfg) = main.get_resource::<Sector0RenderConfig>() {
         extracted.config = *cfg;
     }
@@ -403,7 +410,10 @@ pub(crate) fn run_hdr_lighting(
             1.0,
         )
     };
-    let fog_density = if plan.enable_atmosphere && env.config.optics == OpticsMode::None {
+    let fog_density = if plan.enable_atmosphere
+        && env.config.optics == OpticsMode::None
+        && !env.tactical_overhead_active
+    {
         // Scale atmospheric fog gently with render distance so 50-chunk vistas stay readable.
         let vd = env.view_distance_chunks.max(12.0);
         (0.0032 * (14.0 / vd).powf(0.75)).clamp(0.00065, 0.0032)

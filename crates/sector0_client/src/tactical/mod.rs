@@ -9,6 +9,75 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 use glam::DVec3;
+
+/// Screen-space rectangle shared between interactive tactical hit-testing and `HudBatch` rendering.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UiRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl UiRect {
+    #[inline]
+    #[must_use]
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn contains(self, p: Vec2) -> bool {
+        p.x >= self.x && p.x <= self.x + self.w && p.y >= self.y && p.y <= self.y + self.h
+    }
+}
+
+/// Visual tone for clickable tactical buttons shared by M map, P UAV tablet, and Launcher Deck.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiBtnStyle {
+    Normal,
+    Selected,
+    PrimaryAmber,
+    PrimaryGreen,
+    Danger,
+    Disabled,
+}
+
+/// Projects a world point `[x, y, z]` to screen pixels using the tactical camera's `cam_pos/rot/fov`.
+#[must_use]
+pub fn world_to_screen_px(
+    world_pt: [f64; 3],
+    cam_pos: DVec3,
+    cam_rot: bevy::math::Quat,
+    fov_y_rad: f32,
+    viewport_px: Vec2,
+) -> Option<Vec2> {
+    if viewport_px.x < 1.0 || viewport_px.y < 1.0 {
+        return None;
+    }
+    let rel = bevy::math::Vec3::new(
+        (world_pt[0] - cam_pos.x) as f32,
+        (world_pt[1] - cam_pos.y) as f32,
+        (world_pt[2] - cam_pos.z) as f32,
+    );
+    let view = bevy::math::Mat4::from_quat(cam_rot).transpose();
+    let vp_pt = view.transform_vector3(rel);
+    if vp_pt.z >= -0.25 {
+        return None;
+    }
+    let aspect = viewport_px.x / viewport_px.y;
+    let tan_half = (fov_y_rad * 0.5).tan();
+    let ndc_x = vp_pt.x / (-vp_pt.z * aspect * tan_half);
+    let ndc_y = vp_pt.y / (-vp_pt.z * tan_half);
+    if !ndc_x.is_finite() || !ndc_y.is_finite() {
+        return None;
+    }
+    Some(Vec2::new(
+        (ndc_x * 0.5 + 0.5) * viewport_px.x,
+        (0.5 - ndc_y * 0.5) * viewport_px.y,
+    ))
+}
 use mcrs_minecraft_client_world::attack_input::AttackInput;
 use mcrs_minecraft_client_world::movement_input::MovementInput;
 use mcrs_minecraft_client_world::screen::Screen;
@@ -98,15 +167,21 @@ fn sync_tactical_cursor_grab(
     gear_ui: Res<GearUiState>,
     inf: Option<Res<InfantryControlState>>,
     screens: Option<Res<ScreenStack>>,
-    screen_state: Option<Res<Screen>>,
-    mut cursor_q: Query<&mut CursorOptions, With<PrimaryWindow>>,
+    mut screen_state: Option<ResMut<Screen>>,
+    mut cursor_q: Query<(&Window, &mut CursorOptions), With<PrimaryWindow>>,
     mut was_modal: Local<bool>,
 ) {
+    let tactical_modal_open = uav.tablet_open || uav.launcher_panel_open || arty.open;
+    if *was_modal
+        && tactical_modal_open
+        && let Some(ref mut st) = screen_state
+        && **st != Screen::None
+    {
+        **st = Screen::None;
+    }
     let vanilla_screen = screens.as_ref().is_some_and(|s| !s.is_empty())
         || screen_state.as_deref().is_some_and(|s| *s != Screen::None);
-    let modal_open = uav.tablet_open
-        || uav.launcher_panel_open
-        || arty.open
+    let modal_open = tactical_modal_open
         || radio.radio_panel_open
         || radio.ew_panel_open
         || gear_ui.is_open()
@@ -117,7 +192,7 @@ fn sync_tactical_cursor_grab(
         return;
     }
     if modal_open {
-        if let Some(mut cur) = cursor_q.iter_mut().next() {
+        if let Some((_, mut cur)) = cursor_q.iter_mut().next() {
             if cur.grab_mode != CursorGrabMode::None {
                 cur.grab_mode = CursorGrabMode::None;
             }
@@ -127,7 +202,9 @@ fn sync_tactical_cursor_grab(
         }
         *was_modal = true;
     } else if *was_modal {
-        if let Some(mut cur) = cursor_q.iter_mut().next() {
+        if let Some((win, mut cur)) = cursor_q.iter_mut().next()
+            && win.focused
+        {
             cur.grab_mode = CursorGrabMode::Locked;
             cur.visible = false;
         }

@@ -441,10 +441,49 @@ fn extract_hud_state(main: Res<MainWorld>, mut out: ResMut<ExtractedHudRes>) {
         }
         state.tactical.uav_impact_static = uav.impact_static_s > 0.0;
         state.tactical.uav_tablet_open = uav.tablet_open;
-        state.tactical.uav_tablet_spec = uav.tablet_spec_id().to_owned();
+        state.tactical.uav_tablet_selection = uav.tablet_selection;
+        state.tactical.uav_tablet_entries =
+            crate::tactical::uav::build_uav_selector_entries(world_state, uav.carries_rq20_puma);
+        state.tactical.uav_tablet_spec = uav
+            .tablet_selection
+            .and_then(|sel| {
+                state
+                    .tactical
+                    .uav_tablet_entries
+                    .iter()
+                    .find(|e| e.selection == sel)
+                    .map(|e| e.spec_id.clone())
+            })
+            .unwrap_or_else(|| uav.tablet_spec_id().to_owned());
         state.tactical.uav_tablet_terminal_mode = uav.tablet_terminal_mode;
         state.tactical.uav_tablet_cruise_alt_m = uav.tablet_cruise_alt_m;
-        state.tactical.uav_tablet_wp_count = uav.tablet_waypoints.len();
+        state.tactical.uav_tablet_orbit_radius_m = uav.tablet_orbit_radius_m;
+        state.tactical.uav_tablet_cam_alt_m = uav.tablet_cam_alt_m;
+        state.tactical.uav_tablet_ground_y = uav.tablet_ground_y;
+        state.tactical.uav_tablet_waypoints = uav.tablet_waypoints.clone();
+        state.tactical.uav_tablet_selected_wp = uav.selected_wp;
+        state.tactical.uav_tablet_target_pos = uav.tablet_target_pos;
+        state.tactical.uav_tablet_place_target = uav.place_target_next;
+        state.tactical.uav_tablet_from_launcher = uav.opened_from_launcher_id.is_some();
+        state.tactical.uav_tablet_cursor_px = uav.last_cursor_px;
+        state.tactical.uav_tablet_carries_puma = uav.carries_rq20_puma;
+        for entity in main.iter_entities() {
+            if entity.contains::<mcrs_minecraft_client_world::player::Player>()
+                && let Some(ptf) =
+                    entity.get::<mcrs_minecraft_engine_world::entity::physics::Transform>()
+            {
+                state.tactical.uav_tablet_player_pos =
+                    [ptf.translation.x, ptf.translation.y, ptf.translation.z];
+                break;
+            }
+        }
+        state.tactical.uav_all_launchers = world_state.uav_launchers.values().cloned().collect();
+        state.tactical.uav_all_strategic = world_state
+            .uavs
+            .values()
+            .filter(|r| r.team_id == 1 && crate::tactical::uav::is_strategic_uav_spec(&r.spec_id))
+            .cloned()
+            .collect();
         state.tactical.uav_launcher_open = uav.launcher_panel_open;
         state.tactical.uav_launcher = uav
             .active_launcher_id
@@ -459,6 +498,12 @@ fn extract_hud_state(main: Res<MainWorld>, mut out: ResMut<ExtractedHudRes>) {
     }
     if let Some(arty) = main.get_resource::<ArtilleryMapState>() {
         state.tactical.arty_open = arty.open;
+        if let (Some(rec), Some(spec)) = (&state.seated_vehicle, &state.seated_spec)
+            && let Some(caps) =
+                crate::tactical::artillery::ArtyCapabilities::from_vehicle(spec, rec)
+        {
+            state.tactical.arty_caps = caps;
+        }
         state.tactical.arty_theme_ru = state
             .seated_vehicle
             .as_ref()
@@ -467,10 +512,17 @@ fn extract_hud_state(main: Res<MainWorld>, mut out: ResMut<ExtractedHudRes>) {
         state.tactical.arty_center_x = arty.center_x;
         state.tactical.arty_center_z = arty.center_z;
         state.tactical.arty_target_world = arty.target_world;
+        state.tactical.arty_target_a = arty.target_a;
+        state.tactical.arty_target_b = arty.target_b;
+        state.tactical.arty_extra_targets = arty.extra_targets.clone();
         state.tactical.arty_altitude_m = arty.altitude_m;
         state.tactical.arty_charge_index = arty.charge_index;
         state.tactical.arty_arc = arty.arc;
         state.tactical.arty_fire_mode = arty.fire_mode;
+        state.tactical.arty_mrsi_rounds = arty.mrsi_rounds;
+        state.tactical.arty_salvo_count = arty.salvo_count;
+        state.tactical.arty_zone_radius_m = arty.zone_radius_m;
+        state.tactical.arty_cursor_px = arty.last_cursor_px;
         state.tactical.arty_solution = arty
             .qa
             .solution
@@ -1247,8 +1299,12 @@ fn build_vehicle_hud_vertices(
         return (b.verts, aperture_u);
     }
 
-    // Slice 4 fullscreen tactical modes (live UAV feed or Artillery Tactical Map) take precedence.
-    if st.tactical.uav_live.is_some() || st.tactical.uav_impact_static || st.tactical.arty_open {
+    // Slice 4 fullscreen tactical modes (live UAV feed, UAV Mission Tablet, or Artillery Map) take precedence.
+    if st.tactical.uav_live.is_some()
+        || st.tactical.uav_impact_static
+        || st.tactical.arty_open
+        || st.tactical.uav_tablet_open
+    {
         draw_tactical_hud_2d(&mut b, &st.tactical, w, h, clip_from_rel, cam_sec);
         return (b.verts, aperture_u);
     }

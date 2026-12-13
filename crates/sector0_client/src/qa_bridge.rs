@@ -10,6 +10,7 @@ use bevy::camera::RenderTarget;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
+use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 use mcrs_minecraft_block::definition::Blocks;
 use mcrs_minecraft_client::camera::PlayerCamera;
 use mcrs_minecraft_client::config::MAX_VIEW_DISTANCE;
@@ -322,6 +323,20 @@ enum QaCommand {
         #[serde(default)]
         fiber_spool: Option<bool>,
     },
+    InjectKey {
+        key: String,
+        #[serde(default)]
+        shift: bool,
+    },
+    InjectMouse {
+        action: String,
+        #[serde(default)]
+        button: Option<String>,
+        x: f32,
+        y: f32,
+        #[serde(default)]
+        shift: bool,
+    },
     Quit,
 }
 
@@ -439,9 +454,17 @@ struct QaStateResponse {
     uav_count: usize,
     uav_ids: Vec<u32>,
     active_uav_feed_id: Option<u32>,
+    uav_tablet_open: bool,
+    uav_tablet_spec: String,
+    uav_tablet_wp_count: usize,
+    uav_tablet_target_set: bool,
     artillery_map_open: bool,
+    artillery_fire_mode: u8,
+    artillery_target_count: usize,
+    artillery_trajectory_view: bool,
     artillery_tiles_cached: usize,
     artillery_solution_feasible: Option<bool>,
+    cursor_grabbed: bool,
     radio_freq_khz: u32,
     radio_power: bool,
     radio_mic_ready: bool,
@@ -487,6 +510,8 @@ struct QaBridgeInbox {
     frame_ms_ring: VecDeque<f32>,
     burst: Option<ActiveBurstCapture>,
     qa_shot_seq: u32,
+    pending_key_releases: Vec<KeyCode>,
+    pending_mouse_releases: Vec<MouseButton>,
 }
 
 pub struct Sector0QaBridgePlugin {
@@ -553,8 +578,13 @@ impl Plugin for Sector0QaBridgePlugin {
             frame_ms_ring: VecDeque::with_capacity(600),
             burst: None,
             qa_shot_seq: 1,
+            pending_key_releases: Vec::new(),
+            pending_mouse_releases: Vec::new(),
         })
-        .add_systems(Update, process_qa_requests);
+        .add_systems(
+            Update,
+            process_qa_requests.before(crate::tactical::uav::poll_uav_controls),
+        );
     }
 }
 
@@ -598,6 +628,9 @@ struct QaWorldExtraParams<'w, 's> {
             Option<&'static CustomData>,
         ),
     >,
+    keys: ResMut<'w, ButtonInput<KeyCode>>,
+    mouse_buttons: ResMut<'w, ButtonInput<MouseButton>>,
+    primary_win: Query<'w, 's, (&'static mut Window, &'static CursorOptions), With<PrimaryWindow>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -626,6 +659,12 @@ fn process_qa_requests(
     let vfx = &mut render.vfx;
     let atm = &mut render.atm;
     inbox.frames_rendered = inbox.frames_rendered.saturating_add(1);
+    for kc in inbox.pending_key_releases.drain(..) {
+        extra.keys.release(kc);
+    }
+    for mb in inbox.pending_mouse_releases.drain(..) {
+        extra.mouse_buttons.release(mb);
+    }
     let dt_ms = time.delta_secs() * 1000.0;
     if dt_ms.is_finite() && dt_ms > 0.0 && dt_ms < 500.0 {
         inbox.ema_frame_ms = inbox.ema_frame_ms * 0.9 + dt_ms * 0.1;
@@ -851,12 +890,25 @@ fn process_qa_requests(
                         .as_ref()
                         .map(|u| u.uav_id)
                         .or(infantry.uav.live_feed_uav_id),
+                    uav_tablet_open: infantry.uav.tablet_open,
+                    uav_tablet_spec: infantry.uav.tablet_spec_id().to_owned(),
+                    uav_tablet_wp_count: infantry.uav.tablet_waypoints.len(),
+                    uav_tablet_target_set: infantry.uav.tablet_target_pos.is_some(),
                     artillery_map_open: infantry.arty.open,
+                    artillery_fire_mode: infantry.arty.fire_mode,
+                    artillery_target_count: usize::from(infantry.arty.target_a.is_some())
+                        + infantry.arty.extra_targets.len(),
+                    artillery_trajectory_view: infantry.arty.trajectory_view,
                     artillery_tiles_cached: world_state.map_tiles.len(),
                     artillery_solution_feasible: world_state
                         .indirect_solution
                         .as_ref()
                         .map(|s| s.feasible),
+                    cursor_grabbed: extra
+                        .primary_win
+                        .iter()
+                        .next()
+                        .is_some_and(|(_, c)| c.grab_mode != CursorGrabMode::None),
                     radio_freq_khz: infantry.radio.handheld_freq_khz,
                     radio_power: infantry.radio.handheld_power,
                     radio_mic_ready: infantry.radio.mic_device_name.is_some(),
@@ -2007,6 +2059,83 @@ fn process_qa_requests(
                     Ok(()) => r#"{"ok":true}"#.to_owned(),
                     Err(e) => qa_err(e),
                 }
+            }
+            QaCommand::InjectKey { key, shift } => {
+                let parsed = match key.to_ascii_uppercase().as_str() {
+                    "M" => Some(KeyCode::KeyM),
+                    "P" => Some(KeyCode::KeyP),
+                    "G" => Some(KeyCode::KeyG),
+                    "J" => Some(KeyCode::KeyJ),
+                    "Q" => Some(KeyCode::KeyQ),
+                    "E" => Some(KeyCode::KeyE),
+                    "N" => Some(KeyCode::KeyN),
+                    "C" => Some(KeyCode::KeyC),
+                    "I" => Some(KeyCode::KeyI),
+                    "Y" => Some(KeyCode::KeyY),
+                    "TAB" => Some(KeyCode::Tab),
+                    "SPACE" => Some(KeyCode::Space),
+                    "ENTER" => Some(KeyCode::Enter),
+                    "ESC" | "ESCAPE" => Some(KeyCode::Escape),
+                    "BKSP" | "BACKSPACE" => Some(KeyCode::Backspace),
+                    "DEL" | "DELETE" => Some(KeyCode::Delete),
+                    "1" => Some(KeyCode::Digit1),
+                    "2" => Some(KeyCode::Digit2),
+                    "3" => Some(KeyCode::Digit3),
+                    "4" => Some(KeyCode::Digit4),
+                    "5" => Some(KeyCode::Digit5),
+                    _ => None,
+                };
+                if let Some(kc) = parsed {
+                    if shift {
+                        extra.keys.press(KeyCode::ShiftLeft);
+                        inbox.pending_key_releases.push(KeyCode::ShiftLeft);
+                    }
+                    extra.keys.press(kc);
+                    inbox.pending_key_releases.push(kc);
+                    r#"{"ok":true}"#.to_owned()
+                } else {
+                    qa_err(format!("unknown key {key}"))
+                }
+            }
+            QaCommand::InjectMouse {
+                action,
+                button,
+                x,
+                y,
+                shift,
+            } => {
+                if let Some((mut win, _)) = extra.primary_win.iter_mut().next() {
+                    let sf = f64::from(win.scale_factor());
+                    win.set_physical_cursor_position(Some(bevy::math::DVec2::new(
+                        f64::from(x) * sf,
+                        f64::from(y) * sf,
+                    )));
+                }
+                let mb = match button.as_deref().unwrap_or("left") {
+                    "right" => MouseButton::Right,
+                    "middle" => MouseButton::Middle,
+                    _ => MouseButton::Left,
+                };
+                if shift {
+                    extra.keys.press(KeyCode::ShiftLeft);
+                    inbox.pending_key_releases.push(KeyCode::ShiftLeft);
+                }
+                match action.as_str() {
+                    "move" => {}
+                    "down" => extra.mouse_buttons.press(mb),
+                    "up" => extra.mouse_buttons.release(mb),
+                    "click" => {
+                        extra.mouse_buttons.press(mb);
+                        inbox.pending_mouse_releases.push(mb);
+                    }
+                    other => {
+                        let _ = req
+                            .reply
+                            .send(qa_err(format!("unknown mouse action {other}")));
+                        continue;
+                    }
+                }
+                r#"{"ok":true}"#.to_owned()
             }
             QaCommand::Quit => {
                 exit.write(AppExit::Success);

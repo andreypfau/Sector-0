@@ -1,17 +1,44 @@
+use bevy::math::Vec2;
 use glam::{Mat4, Vec3};
+use sector0_data::vehicle::MlrsFireMode;
 use sector0_protocol::messages::{
     BackpackContentsSyncMsg, FpvLinkTelemetryMsg, GEAR_FLAG_NVG_ACTIVE, IndirectSolutionMsg,
     MagPackSessionSyncMsg, PlayerGearSyncMsg, RadioSpectrumSnapshotMsg, TacticalMapSnapshotMsg,
-    UavLauncherStateMsg,
+    UavLauncherStateMsg, UavWaypointEntry,
 };
 
 use crate::protocol_bridge::{ClientUavRecord, DecodedSatTile};
 use crate::render::hud_2d::HudBatch;
-use crate::tactical::artillery::ArtilleryTheme;
+use crate::tactical::artillery::{
+    ArtyCapabilities, artillery_disabled_reason, build_artillery_bar_buttons,
+    build_artillery_top_chips, sample_ballistic_arc,
+};
 use crate::tactical::gear_ui::GearPanelKind;
 use crate::tactical::radio_ew::ew_mode_label;
-use crate::tactical::uav::UavCameraKind;
+use crate::tactical::uav::{
+    UavCameraKind, UavProfile, UavSelectorEntry, UavTabletSelection, build_launcher_deck_layout,
+    build_uav_tablet_layout, detect_sharp_turn_indices, uav_launch_disabled_reason,
+};
+use crate::tactical::{UiBtnStyle, UiRect};
 use crate::vehicle::reticle::project_relative_to_screen;
+
+const TAC_OLIVE_BG: [f32; 4] = [0.12, 0.14, 0.08, 0.86];
+const TAC_OLIVE_DARK: [f32; 4] = [0.08, 0.10, 0.06, 0.90];
+const TAC_OLIVE_BORDER: [f32; 4] = [0.62, 0.66, 0.48, 0.84];
+const TAC_OLIVE_SEL_BG: [f32; 4] = [0.24, 0.28, 0.16, 0.94];
+const TAC_OLIVE_SEL_BORDER: [f32; 4] = [0.88, 0.92, 0.72, 0.98];
+const TAC_CREAM: [f32; 4] = [0.93, 0.95, 0.84, 0.98];
+const TAC_CREAM_MUTED: [f32; 4] = [0.74, 0.78, 0.64, 0.86];
+const TAC_AMBER_BG: [f32; 4] = [0.88, 0.64, 0.18, 0.96];
+const TAC_AMBER_BORDER: [f32; 4] = [0.99, 0.88, 0.52, 0.98];
+const TAC_DARK_TEXT: [f32; 4] = [0.10, 0.11, 0.06, 1.0];
+const TAC_GREEN_BG: [f32; 4] = [0.18, 0.34, 0.14, 0.94];
+const TAC_GREEN_BORDER: [f32; 4] = [0.54, 0.88, 0.34, 0.98];
+const TAC_DANGER_BG: [f32; 4] = [0.44, 0.14, 0.10, 0.92];
+const TAC_DANGER_BORDER: [f32; 4] = [0.96, 0.38, 0.26, 0.98];
+const TAC_DISABLED_BG: [f32; 4] = [0.09, 0.11, 0.07, 0.62];
+const TAC_DISABLED_BORDER: [f32; 4] = [0.34, 0.36, 0.28, 0.55];
+const TAC_DISABLED_TEXT: [f32; 4] = [0.52, 0.54, 0.46, 0.72];
 
 /// Extracted Slice 4 tactical HUD & screen state passed into the single `wgpu` 2D HUD pass.
 #[derive(Clone, Debug, Default)]
@@ -29,24 +56,46 @@ pub struct ExtractedTacticalHud {
     pub uav_stick_right: [f32; 2],
     pub uav_impact_static: bool,
     pub uav_tablet_open: bool,
+    pub uav_tablet_selection: Option<UavTabletSelection>,
+    pub uav_tablet_entries: Vec<UavSelectorEntry>,
     pub uav_tablet_spec: String,
     pub uav_tablet_terminal_mode: u8,
     pub uav_tablet_cruise_alt_m: f32,
-    pub uav_tablet_wp_count: usize,
+    pub uav_tablet_orbit_radius_m: f32,
+    pub uav_tablet_cam_alt_m: f32,
+    pub uav_tablet_ground_y: f64,
+    pub uav_tablet_waypoints: Vec<UavWaypointEntry>,
+    pub uav_tablet_selected_wp: Option<usize>,
+    pub uav_tablet_target_pos: Option<[f64; 3]>,
+    pub uav_tablet_place_target: bool,
+    pub uav_tablet_from_launcher: bool,
+    pub uav_tablet_cursor_px: Option<Vec2>,
+    pub uav_tablet_player_pos: [f64; 3],
+    pub uav_tablet_carries_puma: bool,
+    pub uav_all_launchers: Vec<UavLauncherStateMsg>,
+    pub uav_all_strategic: Vec<ClientUavRecord>,
     pub uav_launcher_open: bool,
     pub uav_launcher: Option<UavLauncherStateMsg>,
     pub uav_fiber_nodes: Vec<[f32; 3]>,
     // Artillery tactical map.
     pub arty_open: bool,
+    pub arty_caps: ArtyCapabilities,
     pub arty_theme_ru: bool,
     pub arty_trajectory_view: bool,
     pub arty_center_x: f64,
     pub arty_center_z: f64,
     pub arty_target_world: [f64; 3],
+    pub arty_target_a: Option<[f64; 3]>,
+    pub arty_target_b: Option<[f64; 3]>,
+    pub arty_extra_targets: Vec<[f64; 3]>,
     pub arty_altitude_m: f32,
     pub arty_charge_index: u8,
     pub arty_arc: u8,
     pub arty_fire_mode: u8,
+    pub arty_mrsi_rounds: u8,
+    pub arty_salvo_count: u8,
+    pub arty_zone_radius_m: f32,
+    pub arty_cursor_px: Option<Vec2>,
     pub arty_solution: Option<IndirectSolutionMsg>,
     pub arty_snapshot: Option<TacticalMapSnapshotMsg>,
     pub arty_sat_tiles: Vec<DecodedSatTile>,
@@ -135,10 +184,12 @@ pub(crate) fn draw_tactical_hud_2d(
         draw_uav_launcher_panel(b, t, w, h);
     }
     if t.uav_tablet_open {
-        draw_uav_mission_tablet(b, t, w, h);
+        draw_uav_mission_tablet(b, t, w, h, clip_from_rel, cam_sec);
+        return;
     }
     if t.arty_open {
         draw_artillery_tactical_map(b, t, w, h, clip_from_rel, cam_sec);
+        return;
     }
     if t.radio_panel_open {
         draw_radio_panel(b, t, w, h);
@@ -459,142 +510,756 @@ fn draw_uav_live_hud(
     b.text_centered(cx, h - 48.0, 1.4, &foot, [0.85, 0.95, 0.88, 0.88]);
 }
 
-fn draw_uav_launcher_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h: f32) {
-    let pw = 360.0_f32;
-    let ph = 188.0_f32;
-    let ox = (w - pw) * 0.5;
-    let oy = h - ph - 36.0;
-    let accent = [0.32, 0.92, 0.62, 0.95];
-    b.rect(ox, oy, pw, ph, [0.03, 0.05, 0.04, 0.90]);
-    b.rect_outline(ox, oy, pw, ph, 1.6, accent);
-    b.text(ox + 12.0, oy + 10.0, 1.6, "UAV LAUNCHER DECK", accent);
-    if let Some(ref l) = t.uav_launcher {
-        let st_lbl = match l.state {
-            0 => "ARMED",
-            1 => "FIRING",
-            2 => "RELOADING",
-            3 => "EMPTY",
-            _ => "OFFLINE",
+fn project_world_pt(
+    pt: [f64; 3],
+    clip_from_rel: Option<Mat4>,
+    cam_sec: [i32; 3],
+    w: f32,
+    h: f32,
+) -> Option<(f32, f32)> {
+    let m = clip_from_rel?;
+    let rel = Vec3::new(
+        (pt[0] - f64::from(cam_sec[0]) * 16.0) as f32,
+        (pt[1] - f64::from(cam_sec[1]) * 16.0) as f32,
+        (pt[2] - f64::from(cam_sec[2]) * 16.0) as f32,
+    );
+    project_relative_to_screen(rel, m, w, h)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_dashed_line(
+    b: &mut HudBatch,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    dash_px: f32,
+    gap_px: f32,
+    thickness: f32,
+    color: [f32; 4],
+) {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len = dx.hypot(dy);
+    if len < 1.0 {
+        return;
+    }
+    let step = (dash_px + gap_px).max(2.0);
+    let mut t = 0.0_f32;
+    while t < len {
+        let t1 = (t + dash_px).min(len);
+        let f0 = t / len;
+        let f1 = t1 / len;
+        b.line(
+            x0 + dx * f0,
+            y0 + dy * f0,
+            x0 + dx * f1,
+            y0 + dy * f1,
+            thickness,
+            color,
+        );
+        t += step;
+    }
+}
+
+fn draw_corner_bracket(
+    b: &mut HudBatch,
+    cx: f32,
+    cy: f32,
+    half: f32,
+    arm: f32,
+    thick: f32,
+    col: [f32; 4],
+) {
+    let (l, r, t, bt) = (cx - half, cx + half, cy - half, cy + half);
+    b.line(l, t, l + arm, t, thick, col);
+    b.line(l, t, l, t + arm, thick, col);
+    b.line(r, t, r - arm, t, thick, col);
+    b.line(r, t, r, t + arm, thick, col);
+    b.line(l, bt, l + arm, bt, thick, col);
+    b.line(l, bt, l, bt - arm, thick, col);
+    b.line(r, bt, r - arm, bt, thick, col);
+    b.line(r, bt, r, bt - arm, thick, col);
+}
+
+fn draw_tactical_button(
+    b: &mut HudBatch,
+    rect: UiRect,
+    label: &str,
+    sub_or_hint: &str,
+    style: UiBtnStyle,
+    hovered: bool,
+) {
+    let (mut bg, mut border, text_col) = match style {
+        UiBtnStyle::Normal => (TAC_OLIVE_DARK, TAC_OLIVE_BORDER, TAC_CREAM),
+        UiBtnStyle::Selected => (TAC_OLIVE_SEL_BG, TAC_OLIVE_SEL_BORDER, TAC_CREAM),
+        UiBtnStyle::PrimaryAmber => (TAC_AMBER_BG, TAC_AMBER_BORDER, TAC_DARK_TEXT),
+        UiBtnStyle::PrimaryGreen => (TAC_GREEN_BG, TAC_GREEN_BORDER, TAC_CREAM),
+        UiBtnStyle::Danger => (TAC_DANGER_BG, TAC_DANGER_BORDER, TAC_CREAM),
+        UiBtnStyle::Disabled => (TAC_DISABLED_BG, TAC_DISABLED_BORDER, TAC_DISABLED_TEXT),
+    };
+    if hovered && style != UiBtnStyle::Disabled {
+        bg[0] = (bg[0] + 0.07).min(1.0);
+        bg[1] = (bg[1] + 0.08).min(1.0);
+        bg[2] = (bg[2] + 0.04).min(1.0);
+        border = [
+            (border[0] + 0.10).min(1.0),
+            (border[1] + 0.10).min(1.0),
+            (border[2] + 0.08).min(1.0),
+            1.0,
+        ];
+    }
+    let chamfer = (rect.h * 0.18).clamp(3.0, 6.0);
+    b.chamfered_panel(rect.x, rect.y, rect.w, rect.h, chamfer, bg, border, 1.4);
+
+    let cx = rect.x + rect.w * 0.5;
+    let label_scale = if rect.w < 54.0 {
+        1.35
+    } else if rect.h >= 34.0 {
+        1.45
+    } else {
+        1.25
+    };
+    if sub_or_hint.is_empty() {
+        b.text_centered(
+            cx,
+            rect.y + (rect.h - 7.0 * label_scale) * 0.5,
+            label_scale,
+            label,
+            text_col,
+        );
+    } else if rect.h >= 32.0 {
+        b.text_centered(cx, rect.y + 5.0, label_scale, label, text_col);
+        let hint_col = if style == UiBtnStyle::PrimaryAmber {
+            [0.20, 0.18, 0.08, 0.92]
+        } else {
+            TAC_CREAM_MUTED
         };
+        b.text_centered(cx, rect.y + rect.h - 11.5, 1.0, sub_or_hint, hint_col);
+    } else {
         b.text(
-            ox + 14.0,
-            oy + 38.0,
-            1.45,
-            &format!("{}  STATE: {st_lbl}", l.spec_id.to_ascii_uppercase()),
-            [0.92, 0.98, 0.94, 0.95],
+            rect.x + 8.0,
+            rect.y + (rect.h - 8.5) * 0.5,
+            1.2,
+            label,
+            text_col,
         );
+        let right_x = rect.x + rect.w - (sub_or_hint.chars().count() as f32 * 6.8 + 8.0);
         b.text(
-            ox + 14.0,
-            oy + 64.0,
-            1.45,
-            &format!(
-                "YAW {:.0} DEG   RESERVE: {}",
-                l.yaw_rad.to_degrees().rem_euclid(360.0),
-                l.reserve_drones
-            ),
-            [0.82, 0.94, 0.86, 0.92],
+            right_x,
+            rect.y + (rect.h - 8.5) * 0.5,
+            1.15,
+            sub_or_hint,
+            TAC_CREAM_MUTED,
         );
-        if l.state == 2 {
-            b.rect(
-                ox + 14.0,
-                oy + 94.0,
-                pw - 28.0,
-                10.0,
-                [0.12, 0.14, 0.13, 0.9],
-            );
-            b.rect(
-                ox + 14.0,
-                oy + 94.0,
-                (pw - 28.0) * l.reload_progress.clamp(0.0, 1.0),
-                10.0,
-                [1.0, 0.78, 0.22, 0.95],
+    }
+}
+
+fn draw_recon_blips_3d(
+    b: &mut HudBatch,
+    snap: &TacticalMapSnapshotMsg,
+    clip_from_rel: Option<Mat4>,
+    cam_sec: [i32; 3],
+    w: f32,
+    h: f32,
+    min_x: f32,
+) {
+    for blip in &snap.blips {
+        let Some((bx, by)) = project_world_pt(blip.pos, clip_from_rel, cam_sec, w, h) else {
+            continue;
+        };
+        if bx < min_x || bx > w - 12.0 || by < 48.0 || by > h - 72.0 {
+            continue;
+        }
+        let bcol = match blip.team {
+            1 => [0.45, 0.92, 0.72, 0.95],
+            2 => [0.98, 0.34, 0.24, 0.96],
+            _ => TAC_CREAM,
+        };
+        draw_corner_bracket(b, bx, by, 9.0, 4.0, 1.6, bcol);
+        b.rect(bx - 2.5, by - 2.5, 5.0, 5.0, bcol);
+        let kind_tag = match blip.unit_kind {
+            0 => "ТАНК",
+            1 => "САУ",
+            2 => "РСЗО",
+            3 => "ПЕХ",
+            4 | 5 => "БПЛА",
+            _ => "РЭБ",
+        };
+        let label = if blip.team == 2 && blip.remaining_s > 0.5 {
+            format!("{kind_tag} {:.0}С", blip.remaining_s)
+        } else {
+            kind_tag.to_owned()
+        };
+        b.text(bx + 12.0, by - 5.0, 1.15, &label, bcol);
+        if blip.unit_kind == 6 {
+            b.arc(bx, by, 26.0, 0.0, 360.0, 28, 1.3, [0.98, 0.42, 0.22, 0.60]);
+        }
+    }
+    for spot in &snap.laser_spots {
+        let Some((sx, sy)) = project_world_pt(spot.pos, clip_from_rel, cam_sec, w, h) else {
+            continue;
+        };
+        if sx < min_x || sx > w - 12.0 || sy < 48.0 || sy > h - 72.0 {
+            continue;
+        }
+        let col = [1.0, 0.26, 0.20, 0.96];
+        b.arc(sx, sy, 10.0, 0.0, 360.0, 20, 1.8, col);
+        b.text(
+            sx + 12.0,
+            sy - 5.0,
+            1.15,
+            &format!("ЛАЗЕР {:.0}С", spot.remaining_s),
+            col,
+        );
+    }
+}
+
+fn draw_uav_launcher_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h: f32) {
+    let Some(ref l) = t.uav_launcher else {
+        return;
+    };
+    let (panel, btns) = build_launcher_deck_layout(
+        w,
+        h,
+        l,
+        t.uav_tablet_cruise_alt_m,
+        t.uav_tablet_terminal_mode,
+    );
+    b.chamfered_panel(
+        panel.x,
+        panel.y,
+        panel.w,
+        panel.h,
+        8.0,
+        TAC_OLIVE_BG,
+        TAC_OLIVE_BORDER,
+        1.8,
+    );
+    let title = format!(
+        "ПУЛЬТ ПУСКОВОЙ #{} - {}",
+        l.launcher_id,
+        l.spec_id.to_ascii_uppercase()
+    );
+    b.text(panel.x + 14.0, panel.y + 12.0, 1.45, &title, TAC_CREAM);
+    let (st_lbl, st_col) = match l.state {
+        0 => ("ГОТОВА К ПУСКУ", TAC_GREEN_BORDER),
+        1 => ("ПУСК...", TAC_AMBER_BORDER),
+        2 => ("ПЕРЕЗАРЯДКА", TAC_AMBER_BORDER),
+        3 => ("ПУСТАЯ", TAC_DANGER_BORDER),
+        _ => ("НЕДОСТУПНА", TAC_DISABLED_TEXT),
+    };
+    b.text(
+        panel.x + 14.0,
+        panel.y + 38.0,
+        1.35,
+        &format!("СТАТУС: {st_lbl}"),
+        st_col,
+    );
+    b.text(
+        panel.x + 14.0,
+        panel.y + 60.0,
+        1.3,
+        &format!(
+            "АЗИМУТ: {:.0}°   ВЫСОТА: {:.0}М   РЕЗЕРВ: {}",
+            l.yaw_rad.to_degrees().rem_euclid(360.0),
+            t.uav_tablet_cruise_alt_m,
+            l.reserve_drones
+        ),
+        TAC_CREAM_MUTED,
+    );
+    if l.state == 2 {
+        let bx = panel.x + 14.0;
+        let by = panel.y + 84.0;
+        let bw = panel.w - 28.0;
+        b.rect(bx, by, bw, 10.0, TAC_OLIVE_DARK);
+        b.rect(
+            bx,
+            by,
+            bw * l.reload_progress.clamp(0.0, 1.0),
+            10.0,
+            TAC_AMBER_BG,
+        );
+    }
+    for btn in &btns {
+        let hovered = t.uav_tablet_cursor_px.is_some_and(|p| btn.rect.contains(p));
+        draw_tactical_button(b, btn.rect, &btn.label, "", btn.style, hovered);
+    }
+}
+
+/// Variant-3 UAV Mission Tablet (`P`): Top olive header, Left interactive waypoint/settings sidebar,
+/// Right free overhead 3D map with projected launchers, UAVs, numbered waypoints, orbit ring & blips.
+fn draw_uav_mission_tablet(
+    b: &mut HudBatch,
+    t: &ExtractedTacticalHud,
+    w: f32,
+    h: f32,
+    clip_from_rel: Option<Mat4>,
+    cam_sec: [i32; 3],
+) {
+    let profile = UavProfile::for_spec(&t.uav_tablet_spec);
+    let selected_launcher = match t.uav_tablet_selection {
+        Some(UavTabletSelection::Launcher(lid)) => {
+            t.uav_all_launchers.iter().find(|l| l.launcher_id == lid)
+        }
+        _ => None,
+    };
+    let active_flight_uav = match t.uav_tablet_selection {
+        Some(UavTabletSelection::ActiveUav(uid)) => {
+            t.uav_all_strategic.iter().find(|r| r.uav_id == uid)
+        }
+        _ => None,
+    };
+    let is_in_flight = active_flight_uav.is_some();
+
+    let (sidebar, btns) = build_uav_tablet_layout(
+        h,
+        &t.uav_tablet_entries,
+        t.uav_tablet_selection,
+        profile,
+        &t.uav_tablet_waypoints,
+        t.uav_tablet_selected_wp,
+        t.uav_tablet_target_pos,
+        t.uav_tablet_cruise_alt_m,
+        t.uav_tablet_orbit_radius_m,
+        t.uav_tablet_terminal_mode,
+        t.uav_tablet_place_target,
+        t.uav_tablet_from_launcher,
+        selected_launcher,
+        t.uav_tablet_player_pos,
+        t.uav_tablet_carries_puma,
+    );
+
+    let map_min_x = sidebar.x + sidebar.w + 8.0;
+
+    // 1. Right-side 3D Map Overlays (projected onto live overhead terrain!).
+    if let Some(ref snap) = t.arty_snapshot {
+        draw_recon_blips_3d(b, snap, clip_from_rel, cam_sec, w, h, map_min_x);
+    }
+
+    // Draw all friendly launchers on the map.
+    for l in &t.uav_all_launchers {
+        if let Some((lx, ly)) = project_world_pt(l.pos, clip_from_rel, cam_sec, w, h)
+            && lx >= map_min_x
+        {
+            let is_sel =
+                t.uav_tablet_selection == Some(UavTabletSelection::Launcher(l.launcher_id));
+            let col = if is_sel { TAC_GREEN_BORDER } else { TAC_CREAM };
+            draw_corner_bracket(b, lx, ly, 12.0, 5.0, 1.8, col);
+            b.text(
+                lx + 15.0,
+                ly - 6.0,
+                1.2,
+                &format!("ПУ #{}", l.launcher_id),
+                col,
             );
         }
     }
-    b.text_centered(
-        ox + pw * 0.5,
-        oy + ph - 44.0,
-        1.3,
-        "[L/R] ROTATE 15D   [R] RELOAD   [P] PACK UP",
-        [0.82, 0.92, 0.86, 0.92],
-    );
-    b.text_centered(
-        ox + pw * 0.5,
-        oy + ph - 22.0,
-        1.3,
-        "[ENTER] MISSION TABLET   [ESC] CLOSE",
-        accent,
-    );
-}
 
-fn draw_uav_mission_tablet(b: &mut HudBatch, t: &ExtractedTacticalHud, _w: f32, h: f32) {
-    let pw = 420.0_f32;
-    let ph = 248.0_f32;
-    let ox = 20.0;
-    let oy = h - ph - 24.0;
-    let accent = [0.32, 0.92, 0.62, 0.95];
-    b.rect(ox, oy, pw, ph, [0.03, 0.05, 0.04, 0.88]);
-    b.rect_outline(ox, oy, pw, ph, 1.8, accent);
-    b.rect(ox, oy, pw, 28.0, [0.07, 0.14, 0.10, 0.92]);
-    b.text(ox + 12.0, oy + 8.0, 1.7, "UAV MISSION TABLET [P]", accent);
+    // Draw all active friendly strategic UAVs on the map.
+    for r in &t.uav_all_strategic {
+        if let Some((ux, uy)) = project_world_pt(r.pos, clip_from_rel, cam_sec, w, h)
+            && ux >= map_min_x
+        {
+            let is_sel = t.uav_tablet_selection == Some(UavTabletSelection::ActiveUav(r.uav_id));
+            let col = if is_sel {
+                TAC_GREEN_BORDER
+            } else {
+                [0.45, 0.90, 0.96, 0.95]
+            };
+            draw_corner_bracket(b, ux, uy, 11.0, 4.5, 1.8, col);
+            b.rect(ux - 3.0, uy - 3.0, 6.0, 6.0, col);
+            let prof = UavProfile::for_spec(&r.spec_id);
+            b.text(
+                ux + 14.0,
+                uy - 6.0,
+                1.2,
+                &format!(
+                    "{} #{} H{:.0}М",
+                    prof.display_name,
+                    r.uav_id,
+                    r.pos[1] - t.uav_tablet_ground_y
+                ),
+                col,
+            );
+        }
+    }
 
-    let term = if t.uav_tablet_terminal_mode == 0 {
-        "DIRECT DIVE"
+    // Route origin: active launcher, active UAV, or player position.
+    let origin_world = selected_launcher
+        .map(|l| l.pos)
+        .or_else(|| active_flight_uav.map(|r| r.pos))
+        .unwrap_or(t.uav_tablet_player_pos);
+    let sharp_turns = detect_sharp_turn_indices(
+        Some(origin_world),
+        &t.uav_tablet_waypoints,
+        t.uav_tablet_target_pos,
+    );
+
+    // Dashed route polyline: origin -> WP1 -> WP2 -> ... -> Target.
+    let mut route_world: Vec<[f64; 3]> = Vec::with_capacity(t.uav_tablet_waypoints.len() + 2);
+    route_world.push(origin_world);
+    for wp in &t.uav_tablet_waypoints {
+        route_world.push([wp.x, t.uav_tablet_ground_y + 0.5, wp.z]);
+    }
+    if let Some(tgt) = t.uav_tablet_target_pos {
+        route_world.push(tgt);
+    }
+    let route_col = [0.64, 0.92, 0.44, 0.90];
+    for pair in route_world.windows(2) {
+        if let (Some((x0, y0)), Some((x1, y1))) = (
+            project_world_pt(pair[0], clip_from_rel, cam_sec, w, h),
+            project_world_pt(pair[1], clip_from_rel, cam_sec, w, h),
+        ) {
+            draw_dashed_line(b, x0, y0, x1, y1, 9.0, 6.0, 2.0, route_col);
+        }
+    }
+
+    // Numbered waypoint markers on map (Variant 3 style: green halo on selected WP!).
+    for (idx, wp) in t.uav_tablet_waypoints.iter().enumerate() {
+        if let Some((wx, wy)) = project_world_pt(
+            [wp.x, t.uav_tablet_ground_y + 0.5, wp.z],
+            clip_from_rel,
+            cam_sec,
+            w,
+            h,
+        ) && wx >= map_min_x
+        {
+            let is_sel = t.uav_tablet_selected_wp == Some(idx);
+            let is_sharp = sharp_turns.iter().any(|(wi, _)| *wi == idx);
+            if is_sel {
+                b.arc(wx, wy, 18.0, 0.0, 360.0, 24, 2.0, [0.54, 0.88, 0.34, 0.72]);
+            }
+            let dot_col = if is_sharp {
+                TAC_AMBER_BORDER
+            } else {
+                TAC_GREEN_BORDER
+            };
+            b.arc(wx, wy, 6.5, 0.0, 360.0, 16, 2.0, dot_col);
+            b.rect(wx - 2.0, wy - 2.0, 4.0, 4.0, TAC_CREAM);
+            let tag = format!("{}", idx + 1);
+            b.chamfered_panel(
+                wx - 11.0,
+                wy - 28.0,
+                22.0,
+                18.0,
+                3.0,
+                if is_sel { TAC_GREEN_BG } else { TAC_OLIVE_DARK },
+                dot_col,
+                1.3,
+            );
+            b.text_centered(wx, wy - 23.0, 1.2, &tag, TAC_CREAM);
+            b.text(
+                wx + 12.0,
+                wy - 5.0,
+                1.05,
+                &format!("{:.0}М", wp.cruise_alt_m),
+                TAC_CREAM_MUTED,
+            );
+        }
+    }
+
+    // Target pin + optional orbit circle (3D projected!).
+    if let Some(tgt) = t.uav_tablet_target_pos
+        && let Some((tx, ty)) = project_world_pt(tgt, clip_from_rel, cam_sec, w, h)
+        && tx >= map_min_x
+    {
+        let is_orbit = !profile.supports_direct_dive || t.uav_tablet_terminal_mode == 1;
+        let tcol = if is_orbit {
+            TAC_GREEN_BORDER
+        } else {
+            TAC_AMBER_BORDER
+        };
+        draw_corner_bracket(b, tx, ty, 12.0, 5.0, 2.0, tcol);
+        b.line(tx - 6.0, ty, tx + 6.0, ty, 1.6, tcol);
+        b.line(tx, ty - 6.0, tx, ty + 6.0, 1.6, tcol);
+        if is_orbit {
+            let r = f64::from(t.uav_tablet_orbit_radius_m);
+            let segs = 36usize;
+            for i in 0..segs {
+                let a0 = (i as f64 / segs as f64) * std::f64::consts::TAU;
+                let a1 = ((i + 1) as f64 / segs as f64) * std::f64::consts::TAU;
+                let p0 = [tgt[0] + a0.cos() * r, tgt[1] + 0.5, tgt[2] + a0.sin() * r];
+                let p1 = [tgt[0] + a1.cos() * r, tgt[1] + 0.5, tgt[2] + a1.sin() * r];
+                if let (Some((x0, y0)), Some((x1, y1))) = (
+                    project_world_pt(p0, clip_from_rel, cam_sec, w, h),
+                    project_world_pt(p1, clip_from_rel, cam_sec, w, h),
+                ) && x0 >= map_min_x
+                    && x1 >= map_min_x
+                {
+                    b.line(x0, y0, x1, y1, 1.7, [tcol[0], tcol[1], tcol[2], 0.78]);
+                }
+            }
+            b.text(
+                tx + 15.0,
+                ty - 6.0,
+                1.2,
+                &format!("ОРБИТА R{:.0}М", t.uav_tablet_orbit_radius_m),
+                tcol,
+            );
+        } else {
+            b.text(tx + 15.0, ty - 6.0, 1.2, "ЦЕЛЬ УДАРА", tcol);
+        }
+    }
+
+    // 2. Top olive header bar (Variant 3 full-width header!).
+    b.chamfered_panel(
+        12.0,
+        10.0,
+        w - 24.0,
+        36.0,
+        6.0,
+        TAC_OLIVE_BG,
+        TAC_OLIVE_BORDER,
+        1.5,
+    );
+    let header_title = format!("ПЛАНШЕТ БПЛА  -  {}", profile.display_name);
+    b.text(26.0, 21.0, 1.55, &header_title, TAC_CREAM);
+    let status_txt = if let Some(u) = active_flight_uav {
+        format!(
+            "В ПОЛЁТЕ  ТОПЛИВО {:.0}С  H {:.0}М",
+            u.remaining_fuel_s.max(0.0),
+            (u.pos[1] - t.uav_tablet_ground_y).max(0.0)
+        )
+    } else if let Some(l) = selected_launcher {
+        match l.state {
+            0 => format!(
+                "ПУ #{} ГОТОВА  WP {}/{}",
+                l.launcher_id,
+                t.uav_tablet_waypoints.len(),
+                profile.max_waypoints
+            ),
+            1 => format!("ПУ #{} ПУСК...", l.launcher_id),
+            2 => format!(
+                "ПУ #{} ЗАРЯДКА {:.0}%",
+                l.launcher_id,
+                l.reload_progress * 100.0
+            ),
+            _ => format!("ПУ #{} ПУСТА", l.launcher_id),
+        }
     } else {
-        "LOITER ORBIT"
+        format!(
+            "РУЧНОЙ ЗАПУСК  WP {}/{}",
+            t.uav_tablet_waypoints.len(),
+            profile.max_waypoints
+        )
     };
+    b.text_centered(w * 0.56, 22.0, 1.3, &status_txt, TAC_GREEN_BORDER);
+    let close_hint = format!("H {:.0}М  [P/ESC]", t.uav_tablet_cam_alt_m);
     b.text(
-        ox + 16.0,
-        oy + 46.0,
-        1.6,
-        &format!("PLATFORM: {} [TAB]", t.uav_tablet_spec.to_ascii_uppercase()),
-        [0.92, 0.98, 0.94, 0.95],
-    );
-    b.text(
-        ox + 16.0,
-        oy + 74.0,
-        1.6,
-        &format!("TERMINAL: {term} [M]"),
-        [0.88, 0.94, 0.88, 0.92],
-    );
-    b.text(
-        ox + 16.0,
-        oy + 102.0,
-        1.6,
-        &format!("CRUISE ALT: {:.0}M [UP/DN]", t.uav_tablet_cruise_alt_m),
-        [0.88, 0.94, 0.88, 0.92],
-    );
-    b.text(
-        ox + 16.0,
-        oy + 130.0,
-        1.6,
-        &format!("WAYPOINTS: {}/8 [BKSP POP]", t.uav_tablet_wp_count),
-        [0.88, 0.94, 0.88, 0.92],
-    );
-    b.rect(
-        ox + 16.0,
-        oy + 174.0,
-        pw - 32.0,
-        32.0,
-        [0.10, 0.24, 0.14, 0.92],
-    );
-    b.rect_outline(ox + 16.0, oy + 174.0, pw - 32.0, 32.0, 1.4, accent);
-    b.text_centered(
-        ox + pw * 0.5,
-        oy + 183.0,
-        1.7,
-        "[ENTER] TRANSMIT LAUNCH ORDER",
-        accent,
-    );
-    b.text_centered(
-        ox + pw * 0.5,
-        oy + ph - 22.0,
+        w - (close_hint.chars().count() as f32 * 8.2 + 24.0),
+        22.0,
         1.25,
-        "[LMB] ADD WP  [RMB] TARGET  [WASD] PAN  [ESC] CLOSE",
-        [0.65, 0.75, 0.70, 0.85],
+        &close_hint,
+        TAC_CREAM_MUTED,
     );
+
+    // 3. Left olive translucent sidebar (Variant 3!).
+    b.chamfered_panel(
+        sidebar.x,
+        sidebar.y,
+        sidebar.w,
+        sidebar.h,
+        7.0,
+        TAC_OLIVE_BG,
+        TAC_OLIVE_BORDER,
+        1.6,
+    );
+    let inner_x = sidebar.x + 12.0;
+    let inner_w = sidebar.w - 24.0;
+    let mut lbl_y = sidebar.y + 10.0;
+    if t.uav_tablet_from_launcher {
+        lbl_y += 30.0;
+    }
+    if t.uav_tablet_entries.len() > 1
+        || matches!(
+            t.uav_tablet_selection,
+            Some(UavTabletSelection::Launcher(_) | UavTabletSelection::ActiveUav(_))
+        )
+    {
+        b.text(inner_x, lbl_y, 1.1, "АППАРАТ / ПУСКОВАЯ", TAC_CREAM_MUTED);
+        lbl_y += 14.0 + (t.uav_tablet_entries.len().min(5) as f32) * 25.0 + 4.0;
+    }
+
+    if is_in_flight {
+        b.text(
+            inner_x,
+            lbl_y + 4.0,
+            1.25,
+            "УПРАВЛЕНИЕ В ПОЛЁТЕ",
+            TAC_GREEN_BORDER,
+        );
+        if let Some(u) = active_flight_uav {
+            b.text(
+                inner_x,
+                lbl_y + 26.0,
+                1.2,
+                &format!("ФАЗА: {:?}", u.flight_phase),
+                TAC_CREAM,
+            );
+            b.text(
+                inner_x,
+                lbl_y + 46.0,
+                1.15,
+                &format!("ТОЧЕК МАРШРУТА: {}", u.waypoints.len()),
+                TAC_CREAM_MUTED,
+            );
+            b.text(
+                inner_x,
+                lbl_y + 66.0,
+                1.15,
+                if profile.supports_camera {
+                    "КАМЕРА: ДОСТУПНА [I]"
+                } else {
+                    "КАМЕРА: НЕТ НА ЭТОМ БПЛА"
+                },
+                if profile.supports_camera {
+                    TAC_GREEN_BORDER
+                } else {
+                    TAC_CREAM_MUTED
+                },
+            );
+            b.text(
+                inner_x,
+                lbl_y + 92.0,
+                1.05,
+                "ЛКМ ПО КАРТЕ: НОВАЯ ЦЕЛЬ/ОРБИТА",
+                TAC_CREAM_MUTED,
+            );
+        }
+    } else {
+        b.text(
+            inner_x,
+            lbl_y,
+            1.1,
+            &format!(
+                "МАРШРУТ ({}/{})",
+                t.uav_tablet_waypoints.len(),
+                profile.max_waypoints
+            ),
+            TAC_CREAM_MUTED,
+        );
+        let max_rows = 5usize.min(profile.max_waypoints);
+        let vis_wps = t.uav_tablet_waypoints.len().min(max_rows);
+        let mut alt_y = lbl_y + 16.0 + vis_wps as f32 * 27.0;
+        if t.uav_tablet_target_pos.is_some() {
+            alt_y += 28.0;
+        }
+        let alt_hdr = if let Some(i) = t.uav_tablet_selected_wp {
+            format!("ВЫСОТА ТОЧКИ {} [Q/E]", i + 1)
+        } else {
+            "ВЫСОТА МАРШРУТА [Q/E]".to_owned()
+        };
+        b.text(inner_x, alt_y + 2.0, 1.1, &alt_hdr, TAC_CREAM_MUTED);
+        let edited_alt = t
+            .uav_tablet_selected_wp
+            .and_then(|i| t.uav_tablet_waypoints.get(i))
+            .map_or(t.uav_tablet_cruise_alt_m, |w| w.cruise_alt_m);
+        b.chamfered_panel(
+            inner_x + 38.0,
+            alt_y + 18.0,
+            inner_w - 76.0,
+            28.0,
+            4.0,
+            TAC_OLIVE_DARK,
+            TAC_OLIVE_BORDER,
+            1.2,
+        );
+        b.text_centered(
+            inner_x + inner_w * 0.5,
+            alt_y + 26.0,
+            1.4,
+            &format!("{:.0} М", edited_alt),
+            TAC_CREAM,
+        );
+
+        let show_orbit_stepper = !profile.supports_direct_dive
+            || (t.uav_tablet_terminal_mode == 1
+                && (profile.max_orbit_r_m - profile.min_orbit_r_m) > 1.0);
+        if show_orbit_stepper {
+            let oy = alt_y + 54.0;
+            b.text(
+                inner_x,
+                oy,
+                1.1,
+                "РАДИУС ОРБИТЫ [SHFT+КОЛ]",
+                TAC_CREAM_MUTED,
+            );
+            b.chamfered_panel(
+                inner_x + 38.0,
+                oy + 16.0,
+                inner_w - 76.0,
+                26.0,
+                4.0,
+                TAC_OLIVE_DARK,
+                TAC_OLIVE_BORDER,
+                1.2,
+            );
+            b.text_centered(
+                inner_x + inner_w * 0.5,
+                oy + 23.0,
+                1.35,
+                &format!("{:.0} М", t.uav_tablet_orbit_radius_m),
+                TAC_CREAM,
+            );
+        }
+
+        // Readiness / warning banner directly above bottom launch button.
+        let has_any = t.uav_tablet_target_pos.is_some() || !t.uav_tablet_waypoints.is_empty();
+        let warn_txt = uav_launch_disabled_reason(
+            t.uav_tablet_selection,
+            selected_launcher,
+            t.uav_tablet_player_pos,
+            has_any,
+            t.uav_tablet_carries_puma,
+        )
+        .or_else(|| (!sharp_turns.is_empty()).then_some("ВНИМАНИЕ: ОСТРЫЙ ПОВОРОТ <45°"));
+        if let Some(msg) = warn_txt {
+            let wy = sidebar.y + sidebar.h - 76.0;
+            b.chamfered_panel(
+                inner_x,
+                wy,
+                inner_w,
+                22.0,
+                4.0,
+                [0.24, 0.14, 0.06, 0.88],
+                TAC_AMBER_BORDER,
+                1.2,
+            );
+            b.text_centered(
+                inner_x + inner_w * 0.5,
+                wy + 6.5,
+                1.0,
+                msg,
+                TAC_AMBER_BORDER,
+            );
+        }
+    }
+
+    // Draw all interactive sidebar buttons!
+    for btn in &btns {
+        let hovered = t.uav_tablet_cursor_px.is_some_and(|p| btn.rect.contains(p));
+        draw_tactical_button(b, btn.rect, &btn.label, &btn.sub_label, btn.style, hovered);
+    }
+
+    // Compact bottom-right map key hint strip.
+    let hint = "ЛКМ: ТОЧКА/ПЕРЕТАСК.  SHIFT+ЛКМ: ЦЕЛЬ  ПКМ: УДАЛ./ПОВОРОТ  КОЛЕСО: МАСШТАБ";
+    let hw = (hint.chars().count() as f32 * 6.8 + 20.0).min(w - map_min_x - 20.0);
+    b.chamfered_panel(
+        w - hw - 14.0,
+        h - 32.0,
+        hw,
+        22.0,
+        4.0,
+        TAC_OLIVE_DARK,
+        TAC_OLIVE_BORDER,
+        1.1,
+    );
+    b.text_centered(w - hw * 0.5 - 14.0, h - 25.5, 1.0, hint, TAC_CREAM_MUTED);
 }
 
+/// Variant-2 Artillery Tactical Map (`M`): Free overhead 3D world map, top olive vehicle/mode header,
+/// projected ballistic arc + CEP + recon blips + HIMARS/Grad patterns, compact bottom olive control bar.
 fn draw_artillery_tactical_map(
     b: &mut HudBatch,
     t: &ExtractedTacticalHud,
@@ -603,286 +1268,363 @@ fn draw_artillery_tactical_map(
     clip_from_rel: Option<Mat4>,
     cam_sec: [i32; 3],
 ) {
-    let theme = if t.arty_theme_ru {
-        ArtilleryTheme::RuAsuno
-    } else {
-        ArtilleryTheme::NatoSuo
-    };
-    let accent = theme.accent_rgba();
+    let caps = &t.arty_caps;
+    let sol_ref = t.arty_solution.as_ref();
     let cx = w * 0.5;
     let cy = h * 0.5;
 
-    // Top-right satellite surface tile minimap card (from decoded zlib `MapTileChunkMsg`).
-    let map_sz = 220.0_f32;
-    let mx = w - map_sz - 18.0;
-    let my = 18.0;
-    b.rect(mx, my, map_sz, map_sz + 24.0, [0.03, 0.04, 0.04, 0.86]);
-    b.rect_outline(mx, my, map_sz, map_sz + 24.0, 1.5, accent);
-    b.text(
-        mx + 8.0,
-        my + 5.0,
-        1.4,
-        &format!("SAT ATLAS ({})", theme.label()),
-        accent,
-    );
-    let inner_y = my + 22.0;
-    let world_span = (t.arty_altitude_m * 1.4).max(120.0);
-    for tile in &t.arty_sat_tiles {
-        let side = usize::from(tile.side_cells.max(1));
-        let tile_world_span =
-            f64::from(tile.side_cells.max(1)) * f64::from(tile.step_blocks.max(1));
-        let stride = (side / 16).max(1);
-        let grid = (side / stride).max(1);
-        let cell_world = tile_world_span / grid as f64;
-        let cell_px = (cell_world as f32 / world_span) * map_sz;
-        let tile_x0 = f64::from(tile.tile_x) * 64.0;
-        let tile_z0 = f64::from(tile.tile_z) * 64.0;
-        for gz in 0..grid {
-            for gx in 0..grid {
-                let wx = tile_x0 + gx as f64 * cell_world;
-                let wz = tile_z0 + gz as f64 * cell_world;
-                let rx = (wx - t.arty_center_x) as f32 / world_span;
-                let rz = (wz - t.arty_center_z) as f32 / world_span;
-                if rx < -0.52 || rx > 0.50 || rz < -0.52 || rz > 0.50 {
-                    continue;
-                }
-                let px0 = (mx + (0.5 + rx) * map_sz).clamp(mx, mx + map_sz);
-                let py0 = (inner_y + (0.5 + rz) * map_sz).clamp(inner_y, inner_y + map_sz);
-                let px1 = (px0 + cell_px + 0.5).min(mx + map_sz);
-                let py1 = (py0 + cell_px + 0.5).min(inner_y + map_sz);
-                let idx = (gz * stride) * side + (gx * stride);
-                if let Some(rgb) = tile.rgb.get(idx)
-                    && px1 > px0
-                    && py1 > py0
-                {
-                    b.rect(
-                        px0,
-                        py0,
-                        px1 - px0,
-                        py1 - py0,
-                        [
-                            f32::from(rgb[0]) / 255.0,
-                            f32::from(rgb[1]) / 255.0,
-                            f32::from(rgb[2]) / 255.0,
-                            0.92,
-                        ],
-                    );
-                }
-            }
-        }
-    }
-    // Grid lines over minimap.
-    for i in 1..4 {
-        let off = map_sz * (i as f32 / 4.0);
-        b.line(
-            mx + off,
-            inner_y,
-            mx + off,
-            inner_y + map_sz,
-            1.0,
-            [accent[0], accent[1], accent[2], 0.28],
-        );
-        b.line(
-            mx,
-            inner_y + off,
-            mx + map_sz,
-            inner_y + off,
-            1.0,
-            [accent[0], accent[1], accent[2], 0.28],
-        );
-    }
-
-    // Strict anti-radar: render ONLY server-authorized TacticalMapSnapshot blips & laser spots.
-    // Team IDs match server `intel_plugin.rs`: 0=Neutral, 1=Friendly, 2=Enemy.
+    // 1. 3D-projected recon markers & laser spots directly over the free map!
     if let Some(ref snap) = t.arty_snapshot {
-        for blip in &snap.blips {
-            let rx = ((blip.pos[0] - t.arty_center_x) as f32 / world_span).clamp(-0.48, 0.48);
-            let rz = ((blip.pos[2] - t.arty_center_z) as f32 / world_span).clamp(-0.48, 0.48);
-            let bx = mx + (0.5 + rx) * map_sz;
-            let by = inner_y + (0.5 + rz) * map_sz;
-            let bcol = match blip.team {
-                1 => [0.25, 0.90, 1.0, 0.95],  // Friendly cyan
-                2 => [1.0, 0.26, 0.20, 0.95],  // Enemy red
-                _ => [0.85, 0.85, 0.78, 0.90], // Neutral
-            };
-            b.rect(bx - 4.0, by - 4.0, 8.0, 8.0, bcol);
-            let tag = match blip.unit_kind {
-                0 => "MBT",
-                1 => "SPG",
-                2 => "MLRS",
-                3 => "INF",
-                4 | 5 => "UAV",
-                _ => "EW",
-            };
-            b.text(bx + 6.0, by - 4.0, 1.1, tag, bcol);
-            if blip.unit_kind == 6 {
-                b.arc(bx, by, 22.0, 0.0, 360.0, 24, 1.2, [1.0, 0.35, 0.20, 0.65]);
-            }
-        }
-        for spot in &snap.laser_spots {
-            let rx = ((spot.pos[0] - t.arty_center_x) as f32 / world_span).clamp(-0.48, 0.48);
-            let rz = ((spot.pos[2] - t.arty_center_z) as f32 / world_span).clamp(-0.48, 0.48);
-            let sx = mx + (0.5 + rx) * map_sz;
-            let sy = inner_y + (0.5 + rz) * map_sz;
-            b.arc(sx, sy, 9.0, 0.0, 360.0, 16, 1.6, [1.0, 0.18, 0.18, 0.95]);
+        draw_recon_blips_3d(b, snap, clip_from_rel, cam_sec, w, h, 14.0);
+    }
+
+    // 2. Own vehicle marker on map.
+    if let Some((vx, vy)) = project_world_pt(caps.own_pos, clip_from_rel, cam_sec, w, h) {
+        draw_corner_bracket(b, vx, vy, 14.0, 5.5, 2.0, TAC_OLIVE_SEL_BORDER);
+        let tag = match caps.mlrs_mode {
+            MlrsFireMode::None => "САУ",
+            _ => "РСЗО",
+        };
+        b.text_centered(vx, vy + 18.0, 1.2, tag, TAC_CREAM);
+    }
+
+    // 3. Ballistic trajectory arc (3D parabolic curve + ground reference dashed line).
+    let feasible = sol_ref.is_none_or(|s| s.feasible);
+    let ret_col = if feasible {
+        TAC_AMBER_BORDER
+    } else {
+        TAC_DANGER_BORDER
+    };
+    let aim_target = t.arty_target_a.unwrap_or(t.arty_target_world);
+    let apex_opt = sol_ref.map(|s| f64::from(s.apex_y));
+    let arc_pts = sample_ballistic_arc(caps.own_pos, aim_target, apex_opt, t.arty_arc == 1, 28);
+    if let (Some((gx, gy)), Some((tx, ty))) = (
+        project_world_pt(caps.own_pos, clip_from_rel, cam_sec, w, h),
+        project_world_pt(aim_target, clip_from_rel, cam_sec, w, h),
+    ) {
+        draw_dashed_line(b, gx, gy, tx, ty, 8.0, 6.0, 1.5, [0.85, 0.90, 0.72, 0.45]);
+    }
+    for seg in arc_pts.windows(2) {
+        if let (Some((x0, y0)), Some((x1, y1))) = (
+            project_world_pt(seg[0], clip_from_rel, cam_sec, w, h),
+            project_world_pt(seg[1], clip_from_rel, cam_sec, w, h),
+        ) {
+            b.line(
+                x0,
+                y0,
+                x1,
+                y1,
+                2.2,
+                [ret_col[0], ret_col[1], ret_col[2], 0.88],
+            );
         }
     }
 
-    // Strategic reticle + true rotated elliptical ballistic dispersion + obstacle warning.
-    let (ell_lat, ell_long, yaw_rad, feasible, obstacle) = if let Some(ref sol) = t.arty_solution {
+    // 4. World-projected CEP dispersion ellipse (scaled by live aim_bloom!).
+    let (disp_lat, disp_long, yaw_rad, obstacle) = if let Some(sol) = sol_ref {
+        let bloom_mult = 1.0 + sol.aim_bloom.clamp(0.0, 2.5);
         (
-            (sol.disp_lat_m * 2.5).clamp(14.0, 120.0),
-            (sol.disp_long_m * 2.5).clamp(20.0, 160.0),
-            sol.target_yaw_rad,
-            sol.feasible,
+            f64::from((sol.disp_lat_m * bloom_mult).clamp(3.0, 95.0)),
+            f64::from((sol.disp_long_m * bloom_mult).clamp(4.0, 140.0)),
+            f64::from(sol.target_yaw_rad),
             sol.obstacle_hit,
         )
     } else {
-        (24.0, 42.0, 0.0, true, None)
+        (10.0, 16.0, 0.0, None)
     };
-    let ret_col = if feasible {
-        accent
-    } else {
-        [1.0, 0.25, 0.20, 0.95]
-    };
-    let (rx, ry) = clip_from_rel
-        .and_then(|m| {
-            let rel = Vec3::new(
-                (t.arty_target_world[0] - f64::from(cam_sec[0]) * 16.0) as f32,
-                (t.arty_target_world[1] - f64::from(cam_sec[1]) * 16.0) as f32,
-                (t.arty_target_world[2] - f64::from(cam_sec[2]) * 16.0) as f32,
-            );
-            project_relative_to_screen(rel, m, w, h)
-        })
-        .unwrap_or((cx, cy));
-    let segs = 48usize;
+    let segs = 40usize;
     let cyaw = yaw_rad.cos();
     let syaw = yaw_rad.sin();
+    let mut projected_any_cep = false;
     for i in 0..segs {
-        let a0 = (i as f32 / segs as f32) * std::f32::consts::TAU;
-        let a1 = ((i + 1) as f32 / segs as f32) * std::f32::consts::TAU;
-        let lx0 = a0.cos() * ell_lat;
-        let ly0 = a0.sin() * ell_long;
-        let lx1 = a1.cos() * ell_lat;
-        let ly1 = a1.sin() * ell_long;
-        // Server `target_world_yaw_rad = (-dx).atan2(-dz)`: longitudinal axis points along (-sin(yaw), -cos(yaw)) in (X, Z) -> (-sin, -cos) in screen (X, Y).
-        let px0 = rx + lx0 * cyaw + ly0 * syaw;
-        let py0 = ry - lx0 * syaw + ly0 * cyaw;
-        let px1 = rx + lx1 * cyaw + ly1 * syaw;
-        let py1 = ry - lx1 * syaw + ly1 * cyaw;
-        b.line(px0, py0, px1, py1, 2.0, ret_col);
-    }
-    b.line(rx - 22.0, ry, rx + 22.0, ry, 1.4, ret_col);
-    b.line(rx, ry - 22.0, rx, ry + 22.0, 1.4, ret_col);
-    if let Some(obs) = obstacle {
-        let (ox_px, oy_px) = clip_from_rel
-            .and_then(|m| {
-                let rel = Vec3::new(
-                    (obs[0] - f64::from(cam_sec[0]) * 16.0) as f32,
-                    (obs[1] - f64::from(cam_sec[1]) * 16.0) as f32,
-                    (obs[2] - f64::from(cam_sec[2]) * 16.0) as f32,
+        let a0 = (i as f64 / segs as f64) * std::f64::consts::TAU;
+        let a1 = ((i + 1) as f64 / segs as f64) * std::f64::consts::TAU;
+        let lx0 = a0.cos() * disp_lat;
+        let lz0 = a0.sin() * disp_long;
+        let lx1 = a1.cos() * disp_lat;
+        let lz1 = a1.sin() * disp_long;
+        let p0 = [
+            aim_target[0] + lx0 * cyaw - lz0 * syaw,
+            aim_target[1] + 0.4,
+            aim_target[2] + lx0 * syaw + lz0 * cyaw,
+        ];
+        let p1 = [
+            aim_target[0] + lx1 * cyaw - lz1 * syaw,
+            aim_target[1] + 0.4,
+            aim_target[2] + lx1 * syaw + lz1 * cyaw,
+        ];
+        if let (Some((x0, y0)), Some((x1, y1))) = (
+            project_world_pt(p0, clip_from_rel, cam_sec, w, h),
+            project_world_pt(p1, clip_from_rel, cam_sec, w, h),
+        ) {
+            projected_any_cep = true;
+            if i % 2 == 0 {
+                b.line(
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    2.0,
+                    [ret_col[0], ret_col[1], ret_col[2], 0.90],
                 );
-                project_relative_to_screen(rel, m, w, h)
-            })
-            .unwrap_or((rx, ry - 36.0));
-        let warn = [1.0, 0.20, 0.16, 0.96];
-        b.line(
-            ox_px - 10.0,
-            oy_px - 10.0,
-            ox_px + 10.0,
-            oy_px + 10.0,
-            2.2,
-            warn,
-        );
-        b.line(
-            ox_px + 10.0,
-            oy_px - 10.0,
-            ox_px - 10.0,
-            oy_px + 10.0,
-            2.2,
-            warn,
-        );
-        b.text_centered(ox_px, oy_px - 24.0, 1.35, "CREST BLOCKED", warn);
+            }
+        }
+    }
+    let (rx, ry) = project_world_pt(aim_target, clip_from_rel, cam_sec, w, h).unwrap_or((cx, cy));
+    if !projected_any_cep {
+        b.arc(rx, ry, 28.0, 0.0, 360.0, 32, 2.0, ret_col);
     }
 
-    // Top-left fire-control solution card.
-    b.rect(18.0, 18.0, 310.0, 114.0, [0.03, 0.04, 0.04, 0.84]);
-    b.rect_outline(18.0, 18.0, 310.0, 114.0, 1.5, accent);
-    b.text(
-        28.0,
-        26.0,
+    // Target crosshair + live distance / TOF / readiness pill.
+    draw_corner_bracket(b, rx, ry, 13.0, 5.0, 2.2, ret_col);
+    b.line(rx - 7.0, ry, rx + 7.0, ry, 1.6, ret_col);
+    b.line(rx, ry - 7.0, rx, ry + 7.0, 1.6, ret_col);
+    let dist_m = (aim_target[0] - caps.own_pos[0]).hypot(aim_target[2] - caps.own_pos[2]);
+    let conv_pct = sol_ref
+        .map(|s| ((1.0 - s.aim_bloom.clamp(0.0, 1.0)) * 100.0).round() as u32)
+        .unwrap_or(100);
+    let state_word = if !feasible {
+        "НЕТ РЕШ."
+    } else if caps.reload_progress < 0.99 && caps.mlrs_mode == MlrsFireMode::None {
+        "ПЕРЕЗАР."
+    } else if conv_pct < 92 {
+        "СВЕДЕНИЕ"
+    } else {
+        "ГОТОВ"
+    };
+    let ret_tag = if let Some(sol) = sol_ref {
+        format!("{dist_m:.0}М  {:.1}С  {state_word}", sol.flight_time_s)
+    } else {
+        format!("{dist_m:.0}М  {state_word}")
+    };
+    let tag_w = ret_tag.chars().count() as f32 * 7.8 + 16.0;
+    b.chamfered_panel(
+        rx - tag_w * 0.5,
+        ry + 20.0,
+        tag_w,
+        20.0,
+        4.0,
+        TAC_OLIVE_DARK,
+        ret_col,
+        1.2,
+    );
+    b.text_centered(rx, ry + 25.0, 1.15, &ret_tag, TAC_CREAM);
+
+    // 5. Platform-specific pattern overlays: Grad Area circle, Grad Line A->B, HIMARS numbered pins!
+    if caps.mlrs_mode == MlrsFireMode::AreaCreepingSalvo {
+        if t.arty_fire_mode == 2 {
+            // Grad Area circle (`zone_radius_m`).
+            let r = f64::from(t.arty_zone_radius_m);
+            for i in 0..36usize {
+                let a0 = (i as f64 / 36.0) * std::f64::consts::TAU;
+                let a1 = ((i + 1) as f64 / 36.0) * std::f64::consts::TAU;
+                let p0 = [
+                    aim_target[0] + a0.cos() * r,
+                    aim_target[1] + 0.5,
+                    aim_target[2] + a0.sin() * r,
+                ];
+                let p1 = [
+                    aim_target[0] + a1.cos() * r,
+                    aim_target[1] + 0.5,
+                    aim_target[2] + a1.sin() * r,
+                ];
+                if let (Some((x0, y0)), Some((x1, y1))) = (
+                    project_world_pt(p0, clip_from_rel, cam_sec, w, h),
+                    project_world_pt(p1, clip_from_rel, cam_sec, w, h),
+                ) {
+                    b.line(x0, y0, x1, y1, 1.8, [0.95, 0.78, 0.28, 0.72]);
+                }
+            }
+        } else if t.arty_fire_mode == 3
+            && let Some(pa) = t.arty_target_a
+        {
+            let pb = t.arty_target_b.unwrap_or(t.arty_target_world);
+            if let (Some((ax, ay)), Some((bx, by))) = (
+                project_world_pt(pa, clip_from_rel, cam_sec, w, h),
+                project_world_pt(pb, clip_from_rel, cam_sec, w, h),
+            ) {
+                draw_dashed_line(b, ax, ay, bx, by, 10.0, 6.0, 2.6, TAC_AMBER_BORDER);
+                b.chamfered_panel(
+                    ax - 12.0,
+                    ay - 26.0,
+                    24.0,
+                    18.0,
+                    3.0,
+                    TAC_AMBER_BG,
+                    TAC_AMBER_BORDER,
+                    1.2,
+                );
+                b.text_centered(ax, ay - 21.0, 1.2, "А", TAC_DARK_TEXT);
+                b.chamfered_panel(
+                    bx - 12.0,
+                    by - 26.0,
+                    24.0,
+                    18.0,
+                    3.0,
+                    TAC_AMBER_BG,
+                    TAC_AMBER_BORDER,
+                    1.2,
+                );
+                b.text_centered(bx, by - 21.0, 1.2, "Б", TAC_DARK_TEXT);
+            }
+        }
+    } else if caps.mlrs_mode == MlrsFireMode::MultiTargetGmlrs {
+        let mut pins = Vec::new();
+        if let Some(a) = t.arty_target_a {
+            pins.push(a);
+            pins.extend_from_slice(&t.arty_extra_targets);
+        }
+        for (i, pt) in pins.iter().enumerate() {
+            if let Some((px, py)) = project_world_pt(*pt, clip_from_rel, cam_sec, w, h) {
+                draw_corner_bracket(b, px, py, 10.0, 4.0, 1.8, TAC_AMBER_BORDER);
+                let tag = format!("#{}", i + 1);
+                b.chamfered_panel(
+                    px - 14.0,
+                    py - 26.0,
+                    28.0,
+                    18.0,
+                    3.0,
+                    TAC_OLIVE_SEL_BG,
+                    TAC_AMBER_BORDER,
+                    1.2,
+                );
+                b.text_centered(px, py - 21.0, 1.2, &tag, TAC_CREAM);
+            }
+        }
+    }
+
+    // Crest obstacle warning marker.
+    if let Some(obs) = obstacle {
+        let (ox_px, oy_px) =
+            project_world_pt(obs, clip_from_rel, cam_sec, w, h).unwrap_or((rx, ry - 40.0));
+        b.line(
+            ox_px - 10.0,
+            oy_px - 10.0,
+            ox_px + 10.0,
+            oy_px + 10.0,
+            2.4,
+            TAC_DANGER_BORDER,
+        );
+        b.line(
+            ox_px + 10.0,
+            oy_px - 10.0,
+            ox_px - 10.0,
+            oy_px + 10.0,
+            2.4,
+            TAC_DANGER_BORDER,
+        );
+        b.text_centered(
+            ox_px,
+            oy_px - 24.0,
+            1.3,
+            "ПЕРЕКРЫТО РЕЛЬЕФОМ",
+            TAC_DANGER_BORDER,
+        );
+    }
+
+    // 6. Top olive header bar + platform-gated mode chips (Variant 2 top bar!).
+    let hdr_txt = format!(
+        "{}  -  {} ШТ  -  {}  -  H {:.0}М",
+        caps.display_name, caps.ammo_remaining, caps.shell_name, t.arty_altitude_m
+    );
+    let hdr_w = (hdr_txt.chars().count() as f32 * 8.8 + 36.0).clamp(360.0, w - 40.0);
+    b.chamfered_panel(
+        (w - hdr_w) * 0.5,
+        10.0,
+        hdr_w,
+        30.0,
+        6.0,
+        TAC_OLIVE_BG,
+        TAC_OLIVE_BORDER,
+        1.5,
+    );
+    b.text_centered(cx, 19.0, 1.35, &hdr_txt, TAC_CREAM);
+
+    let top_chips = build_artillery_top_chips(w, caps, t.arty_fire_mode);
+    for chip in &top_chips {
+        let hovered = t.arty_cursor_px.is_some_and(|p| chip.rect.contains(p));
+        draw_tactical_button(b, chip.rect, &chip.label, "", chip.style, hovered);
+    }
+
+    // 7. Compact Variant-2 bottom olive bar + disabled reason banner directly above it!
+    let target_count = usize::from(t.arty_target_a.is_some()) + t.arty_extra_targets.len();
+    let (bar_rect, bar_btns) = build_artillery_bar_buttons(
+        w,
+        h,
+        caps,
+        t.arty_fire_mode,
+        t.arty_arc,
+        t.arty_charge_index,
+        t.arty_mrsi_rounds,
+        t.arty_salvo_count,
+        t.arty_zone_radius_m,
+        t.arty_trajectory_view,
+        target_count,
+        t.arty_target_a.is_some(),
+        t.arty_target_b.is_some(),
+        sol_ref,
+    );
+
+    if let Some(reason) = artillery_disabled_reason(
+        caps,
+        t.arty_fire_mode,
+        t.arty_target_a.is_some(),
+        t.arty_target_b.is_some(),
+        sol_ref,
+    ) {
+        let rw = (reason.chars().count() as f32 * 8.2 + 28.0).clamp(220.0, bar_rect.w);
+        let rx0 = (w - rw) * 0.5;
+        let ry0 = bar_rect.y - 28.0;
+        b.chamfered_panel(
+            rx0,
+            ry0,
+            rw,
+            22.0,
+            4.0,
+            TAC_DANGER_BG,
+            TAC_DANGER_BORDER,
+            1.3,
+        );
+        b.text_centered(cx, ry0 + 6.0, 1.15, reason, TAC_CREAM);
+    } else if let Some(sol) = sol_ref {
+        let info = format!(
+            "АЗМ {:.1}°  УГЛ {:.1}°  ПОЛЁТ {:.1}С  ВЕРШ. {:.0}М  РАСС. {:.0}X{:.0}М",
+            sol.target_yaw_rad.to_degrees(),
+            sol.target_pitch_rad.to_degrees(),
+            sol.flight_time_s,
+            sol.apex_y,
+            sol.disp_long_m,
+            sol.disp_lat_m
+        );
+        let iw = (info.chars().count() as f32 * 7.2 + 24.0).min(bar_rect.w);
+        let iy = bar_rect.y - 26.0;
+        b.chamfered_panel(
+            (w - iw) * 0.5,
+            iy,
+            iw,
+            20.0,
+            4.0,
+            TAC_OLIVE_DARK,
+            TAC_OLIVE_BORDER,
+            1.1,
+        );
+        b.text_centered(cx, iy + 5.5, 1.05, &info, TAC_CREAM_MUTED);
+    }
+
+    b.chamfered_panel(
+        bar_rect.x,
+        bar_rect.y,
+        bar_rect.w,
+        bar_rect.h,
+        7.0,
+        TAC_OLIVE_BG,
+        TAC_OLIVE_BORDER,
         1.6,
-        &format!("FIRE CONTROL - {}", theme.label()),
-        accent,
     );
-    let chg = if t.arty_charge_index == 0xFF {
-        "AUTO".to_owned()
-    } else {
-        format!("CHG {}", t.arty_charge_index)
-    };
-    let arc = if t.arty_arc == 0 { "LOW" } else { "HIGH" };
-    let fmode = match t.arty_fire_mode {
-        0 => "SPG POINT",
-        1 => "SPG MRSI",
-        2 => "MLRS AREA",
-        3 => "CREEP LINE",
-        _ => "MULTI TGT",
-    };
-    let view_lbl = if t.arty_trajectory_view {
-        "TRAJ"
-    } else {
-        "MAP"
-    };
-    b.text(
-        28.0,
-        48.0,
-        1.5,
-        &format!(
-            "TGT X:{:.0} Z:{:.0}  ALT:{:.0}M  {view_lbl}",
-            t.arty_target_world[0], t.arty_target_world[2], t.arty_altitude_m
-        ),
-        [0.90, 0.95, 0.92, 0.92],
-    );
-    b.text(
-        28.0,
-        68.0,
-        1.5,
-        &format!("{fmode}  {chg}  ARC:{arc}"),
-        [0.88, 0.94, 0.90, 0.92],
-    );
-    if let Some(ref sol) = t.arty_solution {
-        let sol_line = if sol.feasible {
-            format!(
-                "TOF {:.1}S  APEX {:.0}M  DISP {:.0}X{:.0}M",
-                sol.flight_time_s, sol.apex_y, sol.disp_long_m, sol.disp_lat_m
-            )
-        } else {
-            format!("BLOCKED / REJECT CODE {}", sol.reject_reason)
-        };
-        b.text(28.0, 90.0, 1.45, &sol_line, ret_col);
-        b.text(
-            28.0,
-            108.0,
-            1.35,
-            &format!(
-                "AZ {:.1} DEG  EL {:.1} DEG",
-                sol.target_yaw_rad.to_degrees(),
-                sol.target_pitch_rad.to_degrees()
-            ),
-            [0.78, 0.86, 0.82, 0.90],
-        );
+    for btn in &bar_btns {
+        let hovered = t.arty_cursor_px.is_some_and(|p| btn.rect.contains(p));
+        draw_tactical_button(b, btn.rect, &btn.label, &btn.key_hint, btn.style, hovered);
     }
-
-    // Bottom 36 px tactical bar.
-    b.rect(0.0, h - 36.0, w, 36.0, [0.02, 0.03, 0.03, 0.88]);
-    b.rect(0.0, h - 36.0, w, 2.0, accent);
-    b.text_centered(
-        cx,
-        h - 24.0,
-        1.35,
-        "[LMB] FIRE/PIN  [RMB] PAN  [G] TRAJ  [Y] CHG  [J] ARC  [TAB] MODE  [BKSP] CANCEL  [M/ESC] EXIT",
-        [0.88, 0.95, 0.92, 0.92],
-    );
 }
 
 fn draw_radio_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h: f32) {
