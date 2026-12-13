@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
 use bevy::prelude::*;
@@ -18,16 +18,16 @@ use crate::geo_mesh::{BakedGeoMesh, MAX_VEHICLE_BONES, evaluate_bone_matrices};
 use crate::protocol_bridge::{ClientVehicleRecord, Sector0ClientWorldState};
 use crate::render::geo_gbuffer::{GpuGeoRegistry, draw_geo_gbuffer, geo_vertex_layout};
 use crate::render::hud_2d::draw_vehicle_hud_2d;
-use crate::vehicle::camera::dir_to_mc_yaw_pitch;
 use crate::vehicle::catalog::VehicleSpecCatalog;
-use crate::vehicle::control::{VehicleControlState, vehicle_hull_quat};
+use crate::vehicle::control::VehicleControlState;
 
-pub const OWN_PIP_SIZE: u32 = 256;
+pub const OWN_PIP_W: u32 = 360;
+pub const OWN_PIP_H: u32 = 236;
 pub const HIT_PIP_W: u32 = 368;
 pub const HIT_PIP_H: u32 = 188;
 pub const MED_PIP_W: u32 = 128;
 pub const MED_PIP_H: u32 = 184;
-pub const XRAY_REPLAY_DURATION_S: f32 = 4.0;
+pub const XRAY_REPLAY_DURATION_S: f32 = 5.5;
 
 const MAX_SOLID_VERTS: usize = 24_576;
 
@@ -54,7 +54,6 @@ pub struct SolidVert {
 struct ExtractedXRayPip {
     own_vehicle: Option<ClientVehicleRecord>,
     own_spec: Option<VehicleSpec>,
-    cam_yaw_deg: f32,
     xray_hit: Option<(XRayHitMsg, f32)>,
     hit_spec: Option<VehicleSpec>,
     medical_detailed: Option<MedicalDetailedStateMsg>,
@@ -77,7 +76,10 @@ pub struct XRayPipTargets {
     hit_depth_view: wgpu::TextureView,
     med_depth_view: wgpu::TextureView,
     shell_pipeline: wgpu::RenderPipeline,
+    shell_wire_pipeline: wgpu::RenderPipeline,
+    wire_cache: HashMap<String, (wgpu::Buffer, u32)>,
     solid_opaque_pipeline: wgpu::RenderPipeline,
+    hit_module_pipeline: wgpu::RenderPipeline,
     solid_outline_pipeline: wgpu::RenderPipeline,
     solid_translucent_pipeline: wgpu::RenderPipeline,
     solid_additive_pipeline: wgpu::RenderPipeline,
@@ -141,15 +143,13 @@ fn extract_xray_pip(main: Res<MainWorld>, mut out: ResMut<ExtractedXRayPipRes>) 
     let catalog = main.get_resource::<VehicleSpecCatalog>();
 
     let mut seated = false;
-    if let Some(ctrl) = main.get_resource::<VehicleControlState>() {
-        state.cam_yaw_deg = ctrl.view_yaw_deg;
-        if let Some(vid) = ctrl.seated_vehicle_id
-            && let Some(rec) = world_state.vehicles.get(&vid)
-        {
-            state.own_spec = catalog.and_then(|c| c.get(&rec.spec_id).cloned());
-            state.own_vehicle = Some(rec.clone());
-            seated = true;
-        }
+    if let Some(ctrl) = main.get_resource::<VehicleControlState>()
+        && let Some(vid) = ctrl.seated_vehicle_id
+        && let Some(rec) = world_state.vehicles.get(&vid)
+    {
+        state.own_spec = catalog.and_then(|c| c.get(&rec.spec_id).cloned());
+        state.own_vehicle = Some(rec.clone());
+        seated = true;
     }
     if let Some((ref hit, ttl)) = world_state.latest_xray_hit {
         state.hit_spec = catalog.and_then(|c| c.get(&hit.target_spec_id).cloned());
@@ -296,6 +296,42 @@ fn create_xray_pip_targets(device: &wgpu::Device) -> XRayPipTargets {
         },
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: Some(wgpu::Face::Back),
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: depth_fmt,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_shell"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_fmt,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    let shell_wire_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("sector0_xray_shell_wire_pipeline"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_shell_wire"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(geo_vertex_layout())],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::LineList,
             cull_mode: None,
             ..Default::default()
         },
@@ -309,7 +345,7 @@ fn create_xray_pip_targets(device: &wgpu::Device) -> XRayPipTargets {
         multisample: wgpu::MultisampleState::default(),
         fragment: Some(wgpu::FragmentState {
             module: &shader,
-            entry_point: Some("fs_shell"),
+            entry_point: Some("fs_shell_wire"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: color_fmt,
@@ -370,6 +406,13 @@ fn create_xray_pip_targets(device: &wgpu::Device) -> XRayPipTargets {
         wgpu::CompareFunction::LessEqual,
         None,
     );
+    let hit_module_pipeline = mk_solid(
+        "sector0_xray_hit_modules",
+        Some(wgpu::Face::Back),
+        true,
+        wgpu::CompareFunction::LessEqual,
+        Some(wgpu::BlendState::ALPHA_BLENDING),
+    );
     let solid_outline_pipeline = mk_solid(
         "sector0_xray_solid_outline",
         Some(wgpu::Face::Front),
@@ -404,7 +447,7 @@ fn create_xray_pip_targets(device: &wgpu::Device) -> XRayPipTargets {
     );
 
     let (own_tex, own_view, own_depth, own_depth_view) =
-        create_pip_color_and_depth(device, "sector0_own_tank_pip", OWN_PIP_SIZE, OWN_PIP_SIZE);
+        create_pip_color_and_depth(device, "sector0_own_tank_pip", OWN_PIP_W, OWN_PIP_H);
     let (hit_tex, hit_view, hit_depth, hit_depth_view) =
         create_pip_color_and_depth(device, "sector0_xray_hit_pip", HIT_PIP_W, HIT_PIP_H);
     let (med_tex, med_view, med_depth, med_depth_view) =
@@ -446,7 +489,10 @@ fn create_xray_pip_targets(device: &wgpu::Device) -> XRayPipTargets {
         hit_depth_view,
         med_depth_view,
         shell_pipeline,
+        shell_wire_pipeline,
+        wire_cache: HashMap::new(),
         solid_opaque_pipeline,
+        hit_module_pipeline,
         solid_outline_pipeline,
         solid_translucent_pipeline,
         solid_additive_pipeline,
@@ -573,29 +619,30 @@ fn module_status_colors(
 ) -> ([f32; 4], Option<[f32; 4]>) {
     if destroyed || hp_ratio <= 0.01 {
         return (
-            srgb_to_lin([0.78, 0.12, 0.14, 1.0]),
-            Some(srgb_to_lin([1.0, 0.20, 0.22, 0.92])),
+            srgb_to_lin([0.84, 0.24, 0.16, 1.0]),
+            Some(srgb_to_lin([1.0, 0.42, 0.24, 0.94])),
         );
     }
     if hp_ratio < 0.50 {
         return (
-            srgb_to_lin([0.98, 0.52, 0.12, 1.0]),
-            Some(srgb_to_lin([1.0, 0.62, 0.18, 0.85])),
+            srgb_to_lin([0.94, 0.46, 0.16, 1.0]),
+            Some(srgb_to_lin([1.0, 0.60, 0.22, 0.88])),
         );
     }
     if hp_ratio < 0.99 {
         return (
-            srgb_to_lin([0.97, 0.85, 0.24, 1.0]),
-            Some(srgb_to_lin([1.0, 0.92, 0.34, 0.78])),
+            srgb_to_lin([0.96, 0.80, 0.24, 1.0]),
+            Some(srgb_to_lin([1.0, 0.90, 0.34, 0.80])),
         );
     }
     let intact = match kind {
-        ModuleKind::AmmoRack => [0.54, 0.62, 0.42, 1.0],
-        ModuleKind::FuelTank => [0.46, 0.58, 0.38, 1.0],
-        ModuleKind::Engine | ModuleKind::Transmission => [0.48, 0.56, 0.40, 1.0],
-        ModuleKind::Breech | ModuleKind::CannonBarrel => [0.54, 0.62, 0.46, 1.0],
-        k if k.is_crew() => [0.52, 0.62, 0.44, 1.0],
-        _ => [0.44, 0.52, 0.36, 1.0],
+        ModuleKind::AmmoRack => [0.44, 0.52, 0.34, 1.0],
+        ModuleKind::FuelTank => [0.38, 0.48, 0.30, 1.0],
+        ModuleKind::Engine | ModuleKind::Transmission => [0.40, 0.48, 0.32, 1.0],
+        ModuleKind::Breech | ModuleKind::CannonBarrel => [0.46, 0.54, 0.38, 1.0],
+        // Healthy crew: crisp pale-olive matching tank-own-xray-variant-3.png markers.
+        k if k.is_crew() => [0.72, 0.85, 0.56, 1.0],
+        _ => [0.38, 0.46, 0.30, 1.0],
     };
     (srgb_to_lin(intact), None)
 }
@@ -803,13 +850,68 @@ fn bone_matrix_for_name(
         .unwrap_or(Mat4::IDENTITY)
 }
 
+/// Builds deduplicated `LineList` contour indices from every quad face of a baked `.geo.json` mesh.
+pub(crate) fn build_wire_indices(baked: &BakedGeoMesh) -> Vec<u32> {
+    let mut seen: HashSet<(u32, [i32; 3], [i32; 3])> = HashSet::with_capacity(baked.indices.len());
+    let mut out: Vec<u32> = Vec::with_capacity(baked.indices.len());
+    let qpos = |p: [f32; 3]| -> [i32; 3] {
+        [
+            (p[0] * 200.0).round() as i32,
+            (p[1] * 200.0).round() as i32,
+            (p[2] * 200.0).round() as i32,
+        ]
+    };
+    for tri2 in baked.indices.as_chunks::<6>().0 {
+        // `geo_mesh::emit_cube` emits quad `(v0, v1, v2, v3)` as `[v0, v3, v2, v0, v2, v1]`.
+        let quad = [tri2[0], tri2[5], tri2[2], tri2[1]];
+        let edges = [
+            (quad[0], quad[1]),
+            (quad[1], quad[2]),
+            (quad[2], quad[3]),
+            (quad[3], quad[0]),
+        ];
+        for (a, b) in edges {
+            let (Some(va), Some(vb)) = (
+                baked.vertices.get(a as usize),
+                baked.vertices.get(b as usize),
+            ) else {
+                continue;
+            };
+            let d0 = vb.pos[0] - va.pos[0];
+            let d1 = vb.pos[1] - va.pos[1];
+            let d2 = vb.pos[2] - va.pos[2];
+            if d0 * d0 + d1 * d1 + d2 * d2 < 0.01 {
+                continue;
+            }
+            let pa = qpos(va.pos);
+            let pb = qpos(vb.pos);
+            if pa == pb {
+                continue;
+            }
+            let key = if pa < pb {
+                (va.bone_idx, pa, pb)
+            } else {
+                (va.bone_idx, pb, pa)
+            };
+            if seen.insert(key) {
+                out.push(a);
+                out.push(b);
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_module_boxes(
     spec: &VehicleSpec,
     baked: Option<&BakedGeoMesh>,
     bone_mats: &[Mat4],
     health_map: &HashMap<&str, (f32, bool)>,
     crew_alive_mask: Option<u8>,
-    opaque_verts: &mut Vec<SolidVert>,
+    is_hitcam: bool,
+    ghost_verts: &mut Vec<SolidVert>,
+    prominent_verts: &mut Vec<SolidVert>,
     outline_verts: &mut Vec<SolidVert>,
 ) {
     let u = if spec.units_per_meter.is_finite() && spec.units_per_meter > 0.0 {
@@ -839,7 +941,30 @@ fn emit_module_boxes(
             (1.0, false)
         };
 
-        let (fill_col, outline_col) = module_status_colors(m.kind, hp_ratio, destroyed);
+        let (mut fill_col, outline_col) = module_status_colors(m.kind, hp_ratio, destroyed);
+        let damaged = outline_col.is_some();
+        let is_prominent = if is_hitcam {
+            // Hitcam: ONLY damaged/destroyed modules stay bold; intact internals stay very transparent.
+            fill_col[3] = if damaged { 0.90 } else { 0.13 };
+            damaged
+        } else {
+            // Own-tank Variant 3: damaged modules & live crew stand out cleanly; intact hardware stays faint.
+            if damaged {
+                fill_col[3] = 0.56;
+                true
+            } else if m.kind.is_crew() {
+                fill_col = srgb_to_lin([0.78, 0.90, 0.62, 0.98]);
+                true
+            } else {
+                fill_col[3] = 0.08;
+                false
+            }
+        };
+        let target_verts = if is_prominent {
+            &mut *prominent_verts
+        } else {
+            &mut *ghost_verts
+        };
         let bone_mat = bone_matrix_for_name(baked, bone_mats, &m.parent_bone);
         if bone_mat.determinant().abs() < 1e-6 {
             continue;
@@ -855,20 +980,36 @@ fn emit_module_boxes(
         let xform = bone_mat * Mat4::from_rotation_translation(rot, center_m);
 
         if m.kind.is_crew() {
-            // Stylized seated crewman (torso + helmeted head) for instant silhouette clarity.
-            let torso_half = Vec3::new(half_m.x * 0.78, half_m.y * 0.58, half_m.z * 0.72);
-            let head_r = (half_m.x.min(half_m.z) * 0.56).clamp(0.11, 0.18);
-            let torso_xf = xform * Mat4::from_translation(Vec3::new(0.0, -half_m.y * 0.22, 0.0));
-            let head_xf = xform * Mat4::from_translation(Vec3::new(0.0, half_m.y * 0.56, 0.0));
-            push_obb(opaque_verts, torso_xf, torso_half, fill_col, 0.0);
-            push_obb(opaque_verts, head_xf, Vec3::splat(head_r), fill_col, 0.0);
-            if let Some(oc) = outline_col {
-                let pad = Vec3::splat(0.04);
-                push_obb(outline_verts, torso_xf, torso_half + pad, oc, 1.0);
-                push_obb(outline_verts, head_xf, Vec3::splat(head_r) + pad, oc, 1.0);
+            if !is_hitcam {
+                // Compact crisp pale-olive crew marker at live seat position matching Variant 3 reference.
+                let marker_half = Vec3::splat(0.125);
+                let marker_xf =
+                    xform * Mat4::from_translation(Vec3::new(0.0, half_m.y * 0.28, 0.0));
+                push_obb(target_verts, marker_xf, marker_half, fill_col, 1.0);
+                let rim = outline_col.unwrap_or_else(|| srgb_to_lin([0.10, 0.14, 0.07, 0.94]));
+                push_obb(
+                    outline_verts,
+                    marker_xf,
+                    marker_half + Vec3::splat(0.028),
+                    rim,
+                    1.0,
+                );
+            } else {
+                let torso_half = Vec3::new(half_m.x * 0.78, half_m.y * 0.58, half_m.z * 0.72);
+                let head_r = (half_m.x.min(half_m.z) * 0.56).clamp(0.11, 0.18);
+                let torso_xf =
+                    xform * Mat4::from_translation(Vec3::new(0.0, -half_m.y * 0.22, 0.0));
+                let head_xf = xform * Mat4::from_translation(Vec3::new(0.0, half_m.y * 0.56, 0.0));
+                push_obb(target_verts, torso_xf, torso_half, fill_col, 0.0);
+                push_obb(target_verts, head_xf, Vec3::splat(head_r), fill_col, 0.0);
+                if let Some(oc) = outline_col {
+                    let pad = Vec3::splat(0.04);
+                    push_obb(outline_verts, torso_xf, torso_half + pad, oc, 1.0);
+                    push_obb(outline_verts, head_xf, Vec3::splat(head_r) + pad, oc, 1.0);
+                }
             }
         } else {
-            push_obb(opaque_verts, xform, half_m, fill_col, 0.0);
+            push_obb(target_verts, xform, half_m, fill_col, 0.0);
             if let Some(oc) = outline_col {
                 push_obb(outline_verts, xform, half_m + Vec3::splat(0.042), oc, 1.0);
             }
@@ -892,30 +1033,26 @@ pub fn emit_hitcam_ballistics(hit: &XRayHitMsg, elapsed_s: f32, verts: &mut Vec<
         .unwrap_or_else(|| entry * 0.5);
     let in_dir = (second - entry).normalize_or(Vec3::NEG_Z);
 
-    // 1. Incoming shell streak (0.00..0.38s) flying in from 2.4 m outside armor to entry_point.
-    let approach_t = (elapsed_s / 0.24).clamp(0.0, 1.0);
-    let tail = entry - in_dir * (2.6 * (1.0 - approach_t * 0.65));
-    let head = entry - in_dir * (2.6 * (1.0 - approach_t));
-    let in_alpha = (1.0 - ((elapsed_s - 0.35) / 0.65).clamp(0.0, 1.0)) * 0.95;
-    if in_alpha > 0.04 {
-        push_segment_beam(verts, tail, head, 0.048, [0.45, 0.95, 1.0, in_alpha]);
-        push_segment_beam(verts, tail, head, 0.022, [1.0, 1.0, 0.92, in_alpha]);
+    // 1. Incoming shell trajectory line flying into entry_point and remaining cleanly readable.
+    let approach_t = (elapsed_s / 0.18).clamp(0.0, 1.0);
+    let tail = entry - in_dir * 2.45;
+    let head = entry - in_dir * (2.45 * (1.0 - approach_t));
+    let in_alpha = (0.94 - ((elapsed_s - 0.60) / 4.2).clamp(0.0, 0.26)).max(0.68);
+    push_segment_beam(verts, tail, head, 0.028, [1.0, 0.82, 0.42, in_alpha * 0.70]);
+    push_segment_beam(verts, tail, head, 0.014, [1.0, 0.98, 0.86, in_alpha]);
+
+    // 2. Entry impact starburst flash (flares on impact, stays clearly readable across replay).
+    if elapsed_s >= 0.08 {
+        let flash_t = ((elapsed_s - 0.08) / 0.75).clamp(0.0, 1.0);
+        let f_alpha = (0.98 - flash_t * 0.28).max(0.68);
+        let r = 0.22 + (1.0 - flash_t) * 0.20;
+        push_starburst(verts, entry, r, [1.0, 0.76, 0.24, f_alpha * 0.82]);
+        push_starburst(verts, entry, r * 0.54, [1.0, 0.98, 0.86, f_alpha]);
     }
 
-    // 2. Entry starburst flash (0.14..1.4s).
-    if elapsed_s >= 0.14 {
-        let flash_t = ((elapsed_s - 0.14) / 0.85).clamp(0.0, 1.0);
-        let f_alpha = (1.0 - flash_t * flash_t) * 0.95;
-        if f_alpha > 0.04 {
-            let r = 0.22 + flash_t * 0.36;
-            push_starburst(verts, entry, r, [1.0, 0.72, 0.18, f_alpha]);
-            push_starburst(verts, entry, r * 0.55, [1.0, 0.98, 0.82, f_alpha]);
-        }
-    }
-
-    // 3. Penetration path lance (0.20..4.0s).
-    if elapsed_s >= 0.20 && hit.path_points.len() >= 2 {
-        let path_prog = ((elapsed_s - 0.20) / 0.38).clamp(0.0, 1.0);
+    // 3. Penetration path lance (0.14..5.5s).
+    if elapsed_s >= 0.14 && hit.path_points.len() >= 2 {
+        let path_prog = ((elapsed_s - 0.14) / 0.30).clamp(0.0, 1.0);
         let segs = hit.path_points.len() - 1;
         for i in 0..segs {
             let a = Vec3::from_array(hit.path_points[i]);
@@ -930,14 +1067,14 @@ pub fn emit_hitcam_ballistics(hit: &XRayHitMsg, elapsed_s: f32, verts: &mut Vec<
             }
             let frac = ((path_prog - s0) / (s1 - s0).max(1e-4)).clamp(0.0, 1.0);
             let cur_b = a.lerp(b, frac);
-            push_segment_beam(verts, a, cur_b, 0.044, [1.0, 0.42, 0.08, 0.92]);
-            push_segment_beam(verts, a, cur_b, 0.020, [1.0, 0.92, 0.65, 0.98]);
+            push_segment_beam(verts, a, cur_b, 0.034, [1.0, 0.50, 0.12, 0.88]);
+            push_segment_beam(verts, a, cur_b, 0.016, [1.0, 0.96, 0.78, 0.96]);
         }
     }
 
-    // 4. Conical spall shrapnel rays (0.28..4.0s).
-    if elapsed_s >= 0.28 {
-        let spall_prog = ((elapsed_s - 0.28) / 0.42).clamp(0.0, 1.0);
+    // 4. Conical spall shrapnel rays (0.20..5.5s).
+    if elapsed_s >= 0.20 {
+        let spall_prog = ((elapsed_s - 0.20) / 0.35).clamp(0.0, 1.0);
         for ray in hit.spall_rays.iter().take(48) {
             let o = Vec3::from_array(ray.origin);
             let e = Vec3::from_array(ray.end);
@@ -945,7 +1082,7 @@ pub fn emit_hitcam_ballistics(hit: &XRayHitMsg, elapsed_s: f32, verts: &mut Vec<
                 continue;
             }
             let cur_e = o.lerp(e, spall_prog);
-            push_segment_beam(verts, o, cur_e, 0.020, [1.0, 0.64, 0.14, 0.82]);
+            push_segment_beam(verts, o, cur_e, 0.014, [1.0, 0.82, 0.38, 0.86]);
         }
     }
 
@@ -1032,7 +1169,8 @@ fn render_single_pip(
     };
     queue.write_buffer(u_buf, 0, bytemuck::bytes_of(&uniforms));
 
-    let mut opaque_verts: Vec<SolidVert> = Vec::with_capacity(2048);
+    let mut ghost_verts: Vec<SolidVert> = Vec::with_capacity(2048);
+    let mut prominent_verts: Vec<SolidVert> = Vec::with_capacity(1024);
     let mut outline_verts: Vec<SolidVert> = Vec::with_capacity(512);
     let mut additive_verts: Vec<SolidVert> = Vec::with_capacity(1024);
 
@@ -1042,19 +1180,23 @@ fn render_single_pip(
         &bone_mats,
         health_map,
         crew_alive_mask,
-        &mut opaque_verts,
+        is_hitcam,
+        &mut ghost_verts,
+        &mut prominent_verts,
         &mut outline_verts,
     );
     if let Some((hit, elapsed_s)) = ballistic_hit {
         emit_hitcam_ballistics(hit, elapsed_s, &mut additive_verts);
     }
 
-    let opaque_n = opaque_verts.len() as u32;
+    let ghost_n = ghost_verts.len() as u32;
+    let prom_n = prominent_verts.len() as u32;
     let outline_n = outline_verts.len() as u32;
     let add_n = additive_verts.len() as u32;
 
-    let mut all_solid = Vec::with_capacity((opaque_n + outline_n + add_n) as usize);
-    all_solid.extend(opaque_verts);
+    let mut all_solid = Vec::with_capacity((ghost_n + prom_n + outline_n + add_n) as usize);
+    all_solid.extend(ghost_verts);
+    all_solid.extend(prominent_verts);
     all_solid.extend(outline_verts);
     all_solid.extend(additive_verts);
     if !all_solid.is_empty() {
@@ -1077,20 +1219,76 @@ fn render_single_pip(
         ],
     });
 
+    // Sub-pass A: Exterior .geo.json vehicle shell (writes frontmost depth) + depth-occluded
+    // contour wireframe so hidden rear/interior edges never clutter the silhouette.
+    {
+        let mut shell_pass = ctx
+            .command_encoder()
+            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(if is_hitcam {
+                    "sector0_xray_hitcam_shell"
+                } else {
+                    "sector0_own_tank_shell"
+                }),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(clear_color),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+
+        shell_pass.set_bind_group(0, &bg, &[]);
+        if let Some(asset) = gpu_asset
+            && asset.index_count > 0
+        {
+            shell_pass.set_pipeline(&pip.shell_pipeline);
+            shell_pass.set_vertex_buffer(0, asset.vertex_buffer.slice(..));
+            shell_pass.set_index_buffer(asset.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            shell_pass.draw_indexed(0..asset.index_count, 0, 0..1);
+
+            if let Some((wire_ib, wire_count)) = pip.wire_cache.get(&spec.id)
+                && *wire_count > 0
+            {
+                shell_pass.set_pipeline(&pip.shell_wire_pipeline);
+                shell_pass.set_vertex_buffer(0, asset.vertex_buffer.slice(..));
+                shell_pass.set_index_buffer(wire_ib.slice(..), wgpu::IndexFormat::Uint32);
+                shell_pass.draw_indexed(0..*wire_count, 0, 0..1);
+            }
+        }
+    }
+
+    // Sub-pass B: Clear depth while preserving exterior shell color so X-Ray internals (subtle
+    // intact bones, vivid damaged modules, live crew markers) and additive ballistics render
+    // cleanly through the outer armor with accurate module-to-module depth sorting.
     let mut pass = ctx
         .command_encoder()
         .begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(if is_hitcam {
-                "sector0_xray_hitcam_pip"
+                "sector0_xray_hitcam_internals"
             } else {
-                "sector0_own_tank_pip"
+                "sector0_own_tank_internals"
             }),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: color_view,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(clear_color),
+                    load: wgpu::LoadOp::Load,
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -1109,39 +1307,32 @@ fn render_single_pip(
 
     pass.set_bind_group(0, &bg, &[]);
 
-    // Order 0: Opaque 3-point studio-lit internal modules & crewmen.
-    if opaque_n > 0 {
-        pass.set_pipeline(&pip.solid_opaque_pipeline);
+    let ghost_end = ghost_n.min(MAX_SOLID_VERTS as u32);
+    if ghost_end > 0 {
+        pass.set_pipeline(&pip.solid_translucent_pipeline);
         pass.set_vertex_buffer(0, solid_vb.slice(..));
-        pass.draw(0..opaque_n, 0..1);
+        pass.draw(0..ghost_end, 0..1);
     }
 
-    // Order 1: Glowing inverted-hull outline on damaged/hit modules.
-    let outline_start = opaque_n;
-    let outline_end = (outline_start + outline_n).min(MAX_SOLID_VERTS as u32);
-    if outline_end > outline_start {
+    let prom_end = (ghost_end + prom_n).min(MAX_SOLID_VERTS as u32);
+    if prom_end > ghost_end {
+        pass.set_pipeline(&pip.hit_module_pipeline);
+        pass.set_vertex_buffer(0, solid_vb.slice(..));
+        pass.draw(ghost_end..prom_end, 0..1);
+    }
+
+    let outline_end = (prom_end + outline_n).min(MAX_SOLID_VERTS as u32);
+    if outline_end > prom_end {
         pass.set_pipeline(&pip.solid_outline_pipeline);
         pass.set_vertex_buffer(0, solid_vb.slice(..));
-        pass.draw(outline_start..outline_end, 0..1);
+        pass.draw(prom_end..outline_end, 0..1);
     }
 
-    // Order 2: Fresnel translucent .geo.json exterior vehicle shell.
-    if let Some(asset) = gpu_asset
-        && asset.index_count > 0
-    {
-        pass.set_pipeline(&pip.shell_pipeline);
-        pass.set_vertex_buffer(0, asset.vertex_buffer.slice(..));
-        pass.set_index_buffer(asset.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..asset.index_count, 0, 0..1);
-    }
-
-    // Order 3: Additive 3D ballistics (hitcam penetration lance, entry burst, spall cone).
-    let add_start = outline_end;
-    let add_end = (add_start + add_n).min(MAX_SOLID_VERTS as u32);
-    if add_end > add_start {
+    let add_end = (outline_end + add_n).min(MAX_SOLID_VERTS as u32);
+    if add_end > outline_end {
         pass.set_pipeline(&pip.solid_additive_pipeline);
         pass.set_vertex_buffer(0, solid_vb.slice(..));
-        pass.draw(add_start..add_end, 0..1);
+        pass.draw(outline_end..add_end, 0..1);
     }
 }
 
@@ -1166,23 +1357,59 @@ pub(crate) fn run_xray_pip_pass(
     pip.hit_active = false;
     pip.med_active = false;
 
-    // 1. Render Own-Tank 3D Module Status Hologram (`256x256`, transparent background).
+    // Lazily populate cached wireframe LineList index buffers for active own/hit tank specs.
+    if let Some(reg) = geo_reg.as_deref() {
+        for spec_id in extracted
+            .0
+            .own_spec
+            .as_ref()
+            .map(|s| s.id.as_str())
+            .into_iter()
+            .chain(extracted.0.hit_spec.as_ref().map(|s| s.id.as_str()))
+        {
+            if !pip.wire_cache.contains_key(spec_id)
+                && let Some(Some(asset)) = reg.assets.get(spec_id)
+            {
+                let wire_idx = build_wire_indices(&asset.baked);
+                let count = wire_idx.len() as u32;
+                let bytes = bytemuck::cast_slice(&wire_idx);
+                let ib = wgpu_dev.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("sector0_xray_wire_ib"),
+                    size: bytes.len().max(4) as u64,
+                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                if !bytes.is_empty() {
+                    wgpu_queue.write_buffer(&ib, 0, bytes);
+                }
+                pip.wire_cache.insert(spec_id.to_owned(), (ib, count));
+            }
+        }
+    }
+
+    // 1. Render Own-Tank 3D Module Status Hologram (Variant 3: 3/4 rear-right isometric silhouette,
+    //    crisp thin light-olive contours, live turret pose + live crew/module damage).
     if let (Some(rec), Some(spec)) = (&extracted.0.own_vehicle, &extracted.0.own_spec) {
         let (center, radius) = vehicle_bounds_radius(spec);
-        let (hull_mc_yaw, _) = dir_to_mc_yaw_pitch(vehicle_hull_quat(rec) * Vec3::NEG_Z);
-        // Rotate camera around hull by -(cam_yaw - hull_yaw) so tank nose points UP when camera aligns
-        // with hull and panning right orbits the hologram in the matching compass direction.
-        let rel_yaw = -(extracted.0.cam_yaw_deg - hull_mc_yaw).to_radians();
-        let pitch = 43.5_f32.to_radians();
-        let dist = radius * 2.55;
-        let eye = center
+        // Fixed 3/4 rear-right angle matching tank-own-xray-variant-3.png: rear deck bottom-left,
+        // flank along bottom-right, turret/gun pointing up-right while rotating live with rec.
+        let az = 38.0_f32.to_radians();
+        let pitch = 31.0_f32.to_radians();
+        let dist = radius * 2.04;
+        let target = center + Vec3::new(0.0, -0.06, -0.10);
+        let eye = target
             + Vec3::new(
-                rel_yaw.sin() * pitch.cos() * dist,
+                az.sin() * pitch.cos() * dist,
                 pitch.sin() * dist,
-                rel_yaw.cos() * pitch.cos() * dist,
+                az.cos() * pitch.cos() * dist,
             );
-        let view = Mat4::look_at_rh(eye, center, Vec3::Y);
-        let proj = Mat4::perspective_rh(34.0_f32.to_radians(), 1.0, 0.2, 60.0);
+        let view = Mat4::look_at_rh(eye, target, Vec3::Y);
+        let proj = Mat4::perspective_rh(
+            30.0_f32.to_radians(),
+            OWN_PIP_W as f32 / OWN_PIP_H as f32,
+            0.2,
+            60.0,
+        );
         let view_proj = proj * view;
 
         let health_map: HashMap<&str, (f32, bool)> = rec
@@ -1207,8 +1434,8 @@ pub(crate) fn run_xray_pip_pass(
             wgpu::Color::TRANSPARENT,
             view_proj,
             view,
-            [0.24, 0.36, 0.16, 0.10],
-            [0.36, 0.54, 0.24, 1.35],
+            [0.10, 0.15, 0.07, 0.56],
+            [0.14, 0.20, 0.10, 0.44],
             false,
             &health_map,
             Some(rec.crew_alive_mask),
@@ -1292,8 +1519,8 @@ pub(crate) fn run_xray_pip_pass(
             },
             view_proj,
             view,
-            [0.26, 0.32, 0.22, 0.08],
-            [0.36, 0.43, 0.31, 1.12],
+            [0.20, 0.26, 0.16, 0.04],
+            [0.30, 0.36, 0.25, 0.40],
             true,
             &health_map,
             None,
@@ -1531,5 +1758,39 @@ mod tests {
                 .chain(&sh)
                 .all(|v| v.pos.iter().all(|x| x.is_finite()))
         );
+    }
+
+    #[test]
+    fn wire_indices_deduplicate_shared_quad_edges() {
+        use crate::geo_mesh::GeoVertex;
+        let mk_v = |p: [f32; 3]| GeoVertex {
+            pos: p,
+            normal: [0.0, 1.0, 0.0],
+            uv: [0.0, 0.0],
+            bone_idx: 0,
+            deco_bit: 0,
+            heat: 0.5,
+            _pad: 0.0,
+        };
+        // Two adjacent quads sharing edge (1,0,0)-(1,0,1), encoded as [v0, v3, v2, v0, v2, v1].
+        let baked = BakedGeoMesh {
+            vertices: vec![
+                mk_v([0.0, 0.0, 0.0]),
+                mk_v([1.0, 0.0, 0.0]),
+                mk_v([1.0, 0.0, 1.0]),
+                mk_v([0.0, 0.0, 1.0]),
+                mk_v([1.0, 0.0, 0.0]),
+                mk_v([2.0, 0.0, 0.0]),
+                mk_v([2.0, 0.0, 1.0]),
+                mk_v([1.0, 0.0, 1.0]),
+            ],
+            indices: vec![0, 3, 2, 0, 2, 1, 4, 7, 6, 4, 6, 5],
+            bones: Vec::new(),
+            bone_by_name: HashMap::new(),
+            units_per_meter: 16.0,
+        };
+        let wire = build_wire_indices(&baked);
+        // 2 quads * 4 edges - 1 shared edge = 7 unique edges = 14 indices, no diagonals.
+        assert_eq!(wire.len(), 14);
     }
 }

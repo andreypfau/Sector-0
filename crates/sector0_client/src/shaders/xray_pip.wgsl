@@ -61,13 +61,62 @@ fn fs_shell(in: ShellVsOut) -> @location(0) vec4<f32> {
     let n = normalize(in.view_normal);
     let view_dir = normalize(-in.view_pos);
     let ndotv = abs(dot(n, view_dir));
-    let fresnel = pow(clamp(1.0 - ndotv, 0.0, 1.0), 1.85);
+    let fresnel = pow(clamp(1.0 - ndotv, 0.0, 1.0), 1.75);
     let key = max(dot(n, normalize(vec3<f32>(0.45, 0.80, 0.35))), 0.0);
 
     let base_rgb = mix(u.tint_hull.rgb, u.tint_turret.rgb, in.is_turret);
-    let rim_col = base_rgb * (0.55 + 0.55 * key + fresnel * u.tint_turret.a);
-    let alpha = clamp(u.tint_hull.a + fresnel * 0.54, 0.05, 0.72);
+    if (u.turret_bone_range.w != 0u) {
+        // Hitcam: keep exterior shell clearly translucent so damaged modules and trajectory dominate.
+        let rim_col = base_rgb * (0.48 + 0.42 * key + fresnel * u.tint_turret.a);
+        let alpha = clamp(u.tint_hull.a + fresnel * 0.18, 0.03, 0.22);
+        return vec4<f32>(rim_col, alpha);
+    }
+    // Own-tank Variant 3: rich dark smoked-olive fill under crisp thin light-olive contours.
+    let rim_col = base_rgb * (0.44 + 0.42 * key + fresnel * u.tint_turret.a);
+    let alpha = clamp(u.tint_hull.a + fresnel * 0.22, 0.48, 0.78);
     return vec4<f32>(rim_col, alpha);
+}
+
+// ---------- Pass A2: Crisp Thin Light-Olive Contour Wireframe on Live .geo.json Bones ----------
+
+struct WireVsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) @interpolate(flat) is_turret: f32,
+};
+
+@vertex
+fn vs_shell_wire(v: ShellVert) -> WireVsOut {
+    let max_idx = max(arrayLength(&bones), 1u) - 1u;
+    let b = bones[min(v.bone_idx, max_idx)];
+    let local_p = (b * vec4<f32>(v.pos, 1.0)).xyz;
+    var clip = u.view_proj * vec4<f32>(local_p, 1.0);
+    // Tight depth pull so only front-visible armor edges clear shell depth without interior clutter.
+    clip.z = clip.z - 0.00055 * clip.w;
+    let is_t = select(
+        0.0,
+        1.0,
+        v.bone_idx == u.turret_bone_range.x
+            || v.bone_idx == u.turret_bone_range.y
+            || v.bone_idx == u.turret_bone_range.z
+    );
+    var out: WireVsOut;
+    out.clip_pos = clip;
+    out.is_turret = is_t;
+    return out;
+}
+
+@fragment
+fn fs_shell_wire(in: WireVsOut) -> @location(0) vec4<f32> {
+    if (u.turret_bone_range.w != 0u) {
+        // Delicate low-alpha hitcam contours keeping internals & ballistics clearly readable.
+        return vec4<f32>(0.46, 0.54, 0.38, 0.18);
+    }
+    // Crisp thin light-olive contour matching tank-own-xray-variant-3.png over dark smoked-olive shell.
+    let hull_col = vec3<f32>(0.70, 0.78, 0.54);
+    let turret_col = vec3<f32>(0.78, 0.86, 0.62);
+    let col = mix(hull_col, turret_col, in.is_turret);
+    let alpha = mix(0.64, 0.74, in.is_turret);
+    return vec4<f32>(col, alpha);
 }
 
 // ---------- Pass B: Opaque Internal Modules, Crewmen, Outlines & 3D Ballistics ----------

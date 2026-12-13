@@ -1480,27 +1480,47 @@ fn build_vehicle_hud_vertices(
     );
     b.text_centered(cx, 20.0, 2.0, &hdg_txt, CREAM_TEXT);
 
-    // 3. Bottom-Left: 3D Own-Tank Olive Hologram + Compact Telemetry Pill (`19 КМ/Ч | 2 | 4/4`).
-    let holo_size = (h * 0.255).clamp(152.0, 204.0);
-    let holo_x = 16.0;
-    let holo_y = h - holo_size - 52.0;
+    // 3. Bottom-Left: 3D Own-Tank Olive Hologram (Variant 3) + Compact Telemetry Pill.
+    let tele_x = 18.0;
+    let tele_y = h - 54.0;
+    let tele_w = 278.0;
+    let tele_h = 38.0;
     if own_pip_active {
+        let holo_w = (h * 0.335).clamp(216.0, 264.0);
+        let holo_h = holo_w * (236.0 / 360.0);
+        let holo_x = tele_x + 8.0;
+        let holo_y = tele_y - holo_h + 12.0;
+        // Soft-feathered dark semi-transparent backing directly behind the 3/4 silhouette (no hard box).
+        b.push_quad(
+            holo_x - 14.0,
+            holo_y - 4.0,
+            holo_x + holo_w + 14.0,
+            tele_y + 10.0,
+            [0.0, 0.0],
+            [1.0, 1.0],
+            [0.04, 0.06, 0.02, 0.72],
+            7.0,
+        );
+        // Subtle vertical left-edge hairline rising from telemetry corner (Variant 3 framing).
+        b.line(
+            tele_x,
+            tele_y - 2.0,
+            tele_x,
+            tele_y - holo_h * 0.54,
+            1.2,
+            [OLIVE_BORDER[0], OLIVE_BORDER[1], OLIVE_BORDER[2], 0.58],
+        );
         b.push_quad(
             holo_x,
             holo_y,
-            holo_x + holo_size,
-            holo_y + holo_size,
+            holo_x + holo_w,
+            holo_y + holo_h,
             [0.0, 0.0],
             [1.0, 1.0],
             [1.0, 1.0, 1.0, 1.0],
             3.0,
         );
     }
-
-    let tele_x = 18.0;
-    let tele_y = h - 54.0;
-    let tele_w = 278.0;
-    let tele_h = 38.0;
     b.chamfered_panel(
         tele_x,
         tele_y,

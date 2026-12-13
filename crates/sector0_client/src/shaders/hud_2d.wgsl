@@ -44,6 +44,19 @@ fn vs_main(v: HudVertex) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    if (in.mode > 6.5) {
+        // Mode 7: Soft-feathered dark semi-transparent backing behind bottom-left own-tank X-Ray.
+        let p = (in.uv - vec2<f32>(0.48, 0.58)) * vec2<f32>(2.05, 2.05);
+        let d = length(p);
+        let falloff = 1.0 - smoothstep(0.40, 1.0, d);
+        let a = in.color.a * pow(falloff, 1.25);
+        if (a <= 0.003) {
+            discard;
+        }
+        let lin_rgb = pow(max(in.color.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
+        return vec4<f32>(lin_rgb, a);
+    }
+
     if (in.mode > 5.5) {
         // Mode 6: Original Java pixel-art medical status icons (`med_icons.png`, nearest sampled).
         let s = textureSampleLevel(med_icons_tex, font_samp, in.uv, 0.0);
@@ -75,13 +88,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     if (in.mode > 2.5) {
-        // Mode 3: 3D Own-Tank Module Status Hologram offscreen PiP (un-premultiply Fresnel alpha).
+        // Mode 3: 3D Own-Tank Module Status Hologram offscreen PiP (un-premultiply cleanly).
         let s = textureSampleLevel(own_pip_tex, pip_samp, in.uv, 0.0);
         let a = s.a * in.color.a;
         if (a <= 0.004) {
             discard;
         }
-        return vec4<f32>(s.rgb / max(s.a, 0.001), a);
+        let rgb = clamp(s.rgb / max(s.a, 0.001), vec3<f32>(0.0), vec3<f32>(1.0));
+        return vec4<f32>(rgb, a);
     }
 
     let lin_rgb = pow(max(in.color.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
