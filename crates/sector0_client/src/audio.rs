@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use bevy::prelude::*;
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle, StaticSoundSettings};
 use kira::{
     AudioManager, AudioManagerSettings, Decibels, DefaultBackend, Frame, PlaybackRate, Tween,
@@ -74,19 +75,221 @@ pub fn crew_voice_clip_path(nation: NationId, kind: CrewVoiceKind, variant_seed:
     format!("crew/{dir}/{stem}_{idx}.ogg")
 }
 
-/// Decodes a `ServerRadioRx` UDP datagram (`S0` v1 + 320-byte IMA-ADPCM) into 640 PCM samples + linear gain.
+/// Full decoded UDP radio RX frame including DSP-processed PCM, signal quality, and EW jammer level.
+#[derive(Debug, Clone)]
+pub struct DecodedRadioRx {
+    pub samples: Vec<i16>,
+    pub gain: f32,
+    pub signal_q: f32,
+    pub jammer_01: f32,
+    pub receiver_kind: sector0_radio::ReceiverKind,
+    pub stream_id: u32,
+}
+
+/// Decodes a `ServerRadioRx` UDP datagram (`S0` v1 + 320-byte IMA-ADPCM), applies radio DSP
+/// soft-clipping and EW jamming static/crackle (including `JAMMER_NOISE_STREAM_ID` packets where
+/// `signal_q == 0 && jammer > 0`), and returns the processed frame.
 #[must_use]
-pub fn decode_udp_radio_rx_frame(bytes: &[u8]) -> Option<(Vec<i16>, f32)> {
+pub fn decode_udp_radio_rx_frame_ex(bytes: &[u8], rng_seed: &mut u32) -> Option<DecodedRadioRx> {
     let pkt = decode_udp(bytes).ok()?;
     if pkt.packet_kind != UdpPacketKind::ServerRadioRx {
         return None;
     }
     let payload = pkt.adpcm_payload.as_ref()?;
-    let samples = decode_frame_640(payload, pkt.adpcm_predictor, pkt.adpcm_step_index).ok()?;
+    let mut samples = decode_frame_640(payload, pkt.adpcm_predictor, pkt.adpcm_step_index)
+        .ok()?
+        .to_vec();
     let sig_q = f32::from(pkt.signal_q_u8) / 255.0;
     let jam = f32::from(pkt.jammer_u8) / 255.0;
-    let gain = (sig_q * (1.0 - jam * 0.7)).clamp(0.0, 1.0);
-    Some((samples.to_vec(), gain))
+    let detune = f32::from(pkt.detune_u8) / 255.0;
+
+    // Apply radio DSP: soft saturation + weak-signal/detune hiss + EW jamming broadband crackle.
+    let voice_att = (sig_q * (1.0 - jam * 0.72) * (1.0 - detune * 0.55)).clamp(0.0, 1.0);
+    let static_amp =
+        (jam * 0.42 + (1.0 - sig_q) * sig_q.min(0.25) * 0.25 + detune * 0.22).clamp(0.0, 0.55);
+    let mut s = (*rng_seed).max(1);
+    for (i, sample) in samples.iter_mut().enumerate() {
+        let v = (f32::from(*sample) / 32768.0) * 1.15;
+        let sat = v.tanh() * voice_att;
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        let white = ((s & 0xFFFF) as f32 / 32768.0) - 1.0;
+        let pulse = if jam > 0.25 && ((i / 32) % 3 == 0) {
+            1.35
+        } else {
+            0.75
+        };
+        let mixed = (sat + white * static_amp * pulse).clamp(-0.98, 0.98);
+        *sample = (mixed * 32767.0) as i16;
+    }
+    *rng_seed = s;
+
+    let gain = voice_att.max(if jam >= 0.12 {
+        (jam * 0.75).clamp(0.15, 0.85)
+    } else {
+        0.0
+    });
+    Some(DecodedRadioRx {
+        samples,
+        gain,
+        signal_q: sig_q,
+        jammer_01: jam,
+        receiver_kind: pkt.receiver_kind,
+        stream_id: pkt.stream_id,
+    })
+}
+
+/// Decodes a `ServerRadioRx` UDP datagram (`S0` v1 + 320-byte IMA-ADPCM) into 640 PCM samples + linear gain.
+#[must_use]
+pub fn decode_udp_radio_rx_frame(bytes: &[u8]) -> Option<(Vec<i16>, f32)> {
+    let mut seed = 0x5E04_1234;
+    let dec = decode_udp_radio_rx_frame_ex(bytes, &mut seed)?;
+    Some((dec.samples, dec.gain))
+}
+
+/// Lightweight 16 kHz mono microphone ring-buffer capture backed by `cpal` on a background thread.
+/// Fails gracefully with `Err` when no input audio device is available on the host.
+pub struct MicCaptureHandle {
+    pub device_name: String,
+    ring: Arc<Mutex<VecDeque<i16>>>,
+}
+
+impl std::fmt::Debug for MicCaptureHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MicCaptureHandle")
+            .field("device_name", &self.device_name)
+            .finish()
+    }
+}
+
+impl MicCaptureHandle {
+    pub fn try_start_default() -> Result<Self, String> {
+        let host = cpal::default_host();
+        let device = host
+            .default_input_device()
+            .ok_or_else(|| "no default input audio device".to_owned())?;
+        let device_name = device
+            .description()
+            .map(|d| d.name().to_owned())
+            .unwrap_or_else(|_| "default_mic".to_owned());
+        let supported = device
+            .default_input_config()
+            .map_err(|e| format!("default_input_config: {e}"))?;
+        let channels = usize::from(supported.channels().max(1));
+        let in_rate = supported.sample_rate().max(8_000);
+        let sample_format = supported.sample_format();
+        let config: cpal::StreamConfig = supported.into();
+        let ring = Arc::new(Mutex::new(VecDeque::<i16>::with_capacity(6400)));
+        let ring_bg = Arc::clone(&ring);
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        std::thread::Builder::new()
+            .name("sector0-mic-capture".to_owned())
+            .spawn(move || {
+                let target_rate = u32::from(AUDIO_SAMPLE_RATE_HZ);
+                let step = f64::from(in_rate) / f64::from(target_rate);
+                let mut frac = 0.0_f64;
+                let mut push_mono = move |mono: f32| {
+                    frac += 1.0;
+                    if frac >= step {
+                        frac -= step;
+                        let s16 = (mono.clamp(-1.0, 1.0) * 32767.0) as i16;
+                        if let Ok(mut q) = ring_bg.lock() {
+                            if q.len() >= 6400 {
+                                let _ = q.pop_front();
+                            }
+                            q.push_back(s16);
+                        }
+                    }
+                };
+                let err_cb = |err| {
+                    tracing::warn!("sector0 mic stream error: {err}");
+                };
+                let stream_res = match sample_format {
+                    cpal::SampleFormat::F32 => device.build_input_stream(
+                        config,
+                        move |data: &[f32], _| {
+                            for frame in data.chunks(channels) {
+                                let sum: f32 = frame.iter().copied().sum();
+                                push_mono(sum / channels as f32);
+                            }
+                        },
+                        err_cb,
+                        None,
+                    ),
+                    cpal::SampleFormat::I16 => device.build_input_stream(
+                        config,
+                        move |data: &[i16], _| {
+                            for frame in data.chunks(channels) {
+                                let sum: f32 = frame.iter().map(|&v| f32::from(v) / 32768.0).sum();
+                                push_mono(sum / channels as f32);
+                            }
+                        },
+                        err_cb,
+                        None,
+                    ),
+                    cpal::SampleFormat::U16 => device.build_input_stream(
+                        config,
+                        move |data: &[u16], _| {
+                            for frame in data.chunks(channels) {
+                                let sum: f32 = frame
+                                    .iter()
+                                    .map(|&v| (f32::from(v) - 32768.0) / 32768.0)
+                                    .sum();
+                                push_mono(sum / channels as f32);
+                            }
+                        },
+                        err_cb,
+                        None,
+                    ),
+                    other => {
+                        let _ = ready_tx.send(Err(format!("unsupported mic format: {other:?}")));
+                        return;
+                    }
+                };
+                match stream_res {
+                    Ok(stream) => {
+                        if let Err(e) = stream.play() {
+                            let _ = ready_tx.send(Err(format!("mic stream.play: {e}")));
+                            return;
+                        }
+                        let _ = ready_tx.send(Ok(()));
+                        loop {
+                            std::thread::sleep(std::time::Duration::from_secs(60));
+                            let _ = &stream;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(format!("build_input_stream: {e}")));
+                    }
+                }
+            })
+            .map_err(|e| format!("spawn mic thread: {e}"))?;
+
+        match ready_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(Ok(())) => Ok(Self { device_name, ring }),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err("mic init timed out".to_owned()),
+        }
+    }
+
+    pub fn drain_into(&self, dst: &mut Vec<i16>, max_samples: usize) {
+        if let Ok(mut q) = self.ring.lock() {
+            let take = q.len().min(max_samples);
+            for _ in 0..take {
+                if let Some(s) = q.pop_front() {
+                    dst.push(s);
+                }
+            }
+        }
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut q) = self.ring.lock() {
+            q.clear();
+        }
+    }
 }
 
 #[derive(Resource, Default, Debug)]

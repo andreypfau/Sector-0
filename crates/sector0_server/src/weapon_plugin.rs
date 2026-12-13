@@ -49,29 +49,28 @@ use sector0_protocol::messages::{
     ArmorImpactEventMsg, BODY_ACTION_CLIMB_2B, BODY_ACTION_CUSTOMIZE, BODY_ACTION_DRAW,
     BODY_ACTION_DRAW_FIRST, BODY_ACTION_FIRE_MODE, BODY_ACTION_GOGGLES_TOGGLE,
     BODY_ACTION_GRENADE_COOK, BODY_ACTION_GRENADE_PIN, BODY_ACTION_GRENADE_WINDUP_UNDERHAND,
-    BODY_ACTION_HOLSTER,
-    BODY_ACTION_INSPECT, BODY_ACTION_ITEM_PLACE, BODY_ACTION_ITEM_RECOVER, BODY_ACTION_ITEM_THROW,
-    BODY_ACTION_MAG_CHECK, BODY_ACTION_MAG_PACK, BODY_ACTION_MANTLE_1B, BODY_ACTION_MELEE_BASH,
-    BODY_ACTION_MINE_BLOCK, BODY_ACTION_NONE, BODY_ACTION_PUNCH_AIR_L, BODY_ACTION_PUNCH_AIR_R,
-    BODY_ACTION_PUNCH_HIT, BODY_ACTION_RELOAD_DRY, BODY_ACTION_RELOAD_TAC, BODY_ACTION_TAC_TOGGLE,
-    BODY_FLAG_ADS, BODY_FLAG_AIRBORNE, BODY_FLAG_CRAWLING, BODY_FLAG_CROUCHING,
-    BODY_FLAG_LIMP_SHIFT, BODY_FLAG_MOVING, BODY_FLAG_PRONE, BODY_FLAG_ROLL_PRONE,
-    BODY_FLAG_ROLLING, BODY_FLAG_SPRINTING, BODY_FLAG_TAC_SPRINTING, ClientMessage,
-    MOVEMENT_EVENT_CLIMB_2B, MOVEMENT_EVENT_DRAW_START, MOVEMENT_EVENT_GRENADE_CANCEL,
-    MOVEMENT_EVENT_GRENADE_COOK, MOVEMENT_EVENT_GRENADE_PIN, MOVEMENT_EVENT_HOLSTER_START,
-    MOVEMENT_EVENT_INSPECT,
-    MOVEMENT_EVENT_JUMP, MOVEMENT_EVENT_MANTLE_1B, MOVEMENT_EVENT_MELEE_BASH,
-    MOVEMENT_EVENT_MINE_BLOCK, MOVEMENT_EVENT_PUNCH_AIR, MOVEMENT_EVENT_PUNCH_HIT,
-    MOVEMENT_EVENT_ROLL, MOVEMENT_EVENT_VAULT_1B, MOVEMENT_FLAG_ADS_HELD,
-    MOVEMENT_FLAG_HOLD_BREATH, MOVEMENT_FLAG_MOUNTED, MOVEMENT_FLAG_SPRINTING,
-    MOVEMENT_FLAG_TAC_SPRINTING, MagPackActionMsg, MagPackSessionSyncMsg, NpcPosture,
-    PlayerBodyAnimSyncMsg, PlayerCombatFlinchMsg, PlayerMovementEventMsg, PlayerStaminaSyncMsg,
-    PlayerStanceRequestMsg, PlayerStanceSyncMsg, PlayerVocalEventMsg, PlayerWeaponVisualSyncMsg,
-    STAMINA_FLAG_ARM_EXHAUSTED, STAMINA_FLAG_CREATIVE_EXEMPT, STAMINA_FLAG_EXERTION_HEAVY,
-    STAMINA_FLAG_LEG_EXHAUSTED, ServerMessage, VOCAL_EXERTION_BREATH, VOCAL_JUMP_EFFORT,
-    VOCAL_PAIN_FRACTURE, WeaponActionRequestMsg, WeaponAttachSwapRequestMsg,
-    WeaponBulletBounceMsg, WeaponBulletImpactMsg, WeaponFireRequestMsg, WeaponHitFeedbackMsg,
-    WeaponObstructionSyncMsg, WeaponShotBroadcastMsg, WeaponStateSyncMsg,
+    BODY_ACTION_HOLSTER, BODY_ACTION_INSPECT, BODY_ACTION_ITEM_PLACE, BODY_ACTION_ITEM_RECOVER,
+    BODY_ACTION_ITEM_THROW, BODY_ACTION_MAG_CHECK, BODY_ACTION_MAG_PACK, BODY_ACTION_MANTLE_1B,
+    BODY_ACTION_MELEE_BASH, BODY_ACTION_MINE_BLOCK, BODY_ACTION_NONE, BODY_ACTION_PUNCH_AIR_L,
+    BODY_ACTION_PUNCH_AIR_R, BODY_ACTION_PUNCH_HIT, BODY_ACTION_RELOAD_DRY, BODY_ACTION_RELOAD_TAC,
+    BODY_ACTION_TAC_TOGGLE, BODY_FLAG_ADS, BODY_FLAG_AIRBORNE, BODY_FLAG_CRAWLING,
+    BODY_FLAG_CROUCHING, BODY_FLAG_LIMP_SHIFT, BODY_FLAG_MOVING, BODY_FLAG_PRONE,
+    BODY_FLAG_ROLL_PRONE, BODY_FLAG_ROLLING, BODY_FLAG_SPRINTING, BODY_FLAG_TAC_SPRINTING,
+    ClientMessage, MOVEMENT_EVENT_CLIMB_2B, MOVEMENT_EVENT_DRAW_START,
+    MOVEMENT_EVENT_GRENADE_CANCEL, MOVEMENT_EVENT_GRENADE_COOK, MOVEMENT_EVENT_GRENADE_PIN,
+    MOVEMENT_EVENT_HOLSTER_START, MOVEMENT_EVENT_INSPECT, MOVEMENT_EVENT_JUMP,
+    MOVEMENT_EVENT_MANTLE_1B, MOVEMENT_EVENT_MELEE_BASH, MOVEMENT_EVENT_MINE_BLOCK,
+    MOVEMENT_EVENT_PUNCH_AIR, MOVEMENT_EVENT_PUNCH_HIT, MOVEMENT_EVENT_ROLL,
+    MOVEMENT_EVENT_VAULT_1B, MOVEMENT_FLAG_ADS_HELD, MOVEMENT_FLAG_HOLD_BREATH,
+    MOVEMENT_FLAG_MOUNTED, MOVEMENT_FLAG_SPRINTING, MOVEMENT_FLAG_TAC_SPRINTING, MagPackActionMsg,
+    MagPackSessionSyncMsg, NpcPosture, PlayerBodyAnimSyncMsg, PlayerCombatFlinchMsg,
+    PlayerMovementEventMsg, PlayerStaminaSyncMsg, PlayerStanceRequestMsg, PlayerStanceSyncMsg,
+    PlayerVocalEventMsg, PlayerWeaponVisualSyncMsg, STAMINA_FLAG_ARM_EXHAUSTED,
+    STAMINA_FLAG_CREATIVE_EXEMPT, STAMINA_FLAG_EXERTION_HEAVY, STAMINA_FLAG_LEG_EXHAUSTED,
+    ServerMessage, VOCAL_EXERTION_BREATH, VOCAL_JUMP_EFFORT, VOCAL_PAIN_FRACTURE,
+    WeaponActionRequestMsg, WeaponAttachSwapRequestMsg, WeaponBulletBounceMsg,
+    WeaponBulletImpactMsg, WeaponFireRequestMsg, WeaponHitFeedbackMsg, WeaponObstructionSyncMsg,
+    WeaponShotBroadcastMsg, WeaponStateSyncMsg,
 };
 use sector0_weapons::{
     ActiveMagPackSession, AmmoDef, AttachSlotKind, BulletFlightState, FireReject, MAX_MAG_CAPACITY,
@@ -609,11 +608,7 @@ pub trait SmallArmsVoxelQuery {
     /// Returns `true` if world point `p` lies strictly inside a solid collision AABB (not in the
     /// open upper/side half of a half-slab or stair block).
     fn is_point_in_solid_collider(&self, p: DVec3) -> bool {
-        let voxel = [
-            p.x.floor() as i32,
-            p.y.floor() as i32,
-            p.z.floor() as i32,
-        ];
+        let voxel = [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32];
         self.is_solid_collider(voxel)
     }
 }
@@ -747,8 +742,18 @@ impl SmallArmsVoxelQuery for McrsSmallArmsVoxelQuery<'_> {
         let base = DVec3::new(f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]));
         let mut best: Option<(f64, Vec3)> = None;
         for aabb in boxes {
-            let min_b = base + DVec3::new(f64::from(aabb.min.x), f64::from(aabb.min.y), f64::from(aabb.min.z));
-            let max_b = base + DVec3::new(f64::from(aabb.max.x), f64::from(aabb.max.y), f64::from(aabb.max.z));
+            let min_b = base
+                + DVec3::new(
+                    f64::from(aabb.min.x),
+                    f64::from(aabb.min.y),
+                    f64::from(aabb.min.z),
+                );
+            let max_b = base
+                + DVec3::new(
+                    f64::from(aabb.max.x),
+                    f64::from(aabb.max.y),
+                    f64::from(aabb.max.z),
+                );
             if let Some((ht, hn)) =
                 ray_intersect_aabb(origin, dir, min_b, max_b, t_enter, t_exit, entry_normal)
                 && best.is_none_or(|(prev_t, _)| ht < prev_t)
@@ -760,11 +765,7 @@ impl SmallArmsVoxelQuery for McrsSmallArmsVoxelQuery<'_> {
     }
 
     fn is_point_in_solid_collider(&self, p: DVec3) -> bool {
-        let pos = [
-            p.x.floor() as i32,
-            p.y.floor() as i32,
-            p.z.floor() as i32,
-        ];
+        let pos = [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32];
         if self
             .tick_broken
             .is_some_and(|set| !set.is_empty() && set.contains(&pos))
@@ -1295,7 +1296,14 @@ pub(crate) fn estimate_armor_graze_angle_deg(
     };
     let dir_n = incoming_dir.normalize_or_zero();
     let cos_inc = (-dir_n).dot(normal).clamp(0.0, 1.0);
-    (cos_inc.asin().to_degrees(), if normal.length_squared() > 1e-4 { normal } else { -dir_n })
+    (
+        cos_inc.asin().to_degrees(),
+        if normal.length_squared() > 1e-4 {
+            normal
+        } else {
+            -dir_n
+        },
+    )
 }
 
 fn broadcast_armor_impact_event(
@@ -1319,7 +1327,13 @@ fn broadcast_armor_impact_event(
         pos: hit_pos.to_array(),
         normal: normal.to_array(),
     });
-    broadcast_within_range(packets, hit_pos, IMPACT_BROADCAST_RANGE_M, peer_positions, &msg);
+    broadcast_within_range(
+        packets,
+        hit_pos,
+        IMPACT_BROADCAST_RANGE_M,
+        peer_positions,
+        &msg,
+    );
 }
 
 /// Broadcasts armor-aware bullet impact VFX/audio/blood-stain packets for Player & `RagdollNpc` hits:
@@ -2004,55 +2018,55 @@ pub(crate) fn process_weapon_client_packets(
                     &mut med_damage,
                 );
             }
-            ClientMessage::ThrowGrenade(req) => {
-                match req.action {
-                    0 => trigger_synced_item_body_action(
-                        sender_entity,
-                        &mut players,
-                        BODY_ACTION_GRENADE_PIN,
-                        0.40,
-                    ),
-                    1 => {
-                        let cook_dur = if req.grenade_id == crate::equipment_items::ITEM_ID_F1_FRAG_GRENADE {
+            ClientMessage::ThrowGrenade(req) => match req.action {
+                0 => trigger_synced_item_body_action(
+                    sender_entity,
+                    &mut players,
+                    BODY_ACTION_GRENADE_PIN,
+                    0.40,
+                ),
+                1 => {
+                    let cook_dur =
+                        if req.grenade_id == crate::equipment_items::ITEM_ID_F1_FRAG_GRENADE {
                             3.80
                         } else {
                             4.20
                         };
-                        if let Ok((_, _, _, _, _, med, posture, occ, _, _, mut runtime, _)) =
-                            players.get_mut(sender_entity)
-                            && med.0.life_state == LifeState::Alive
-                            && !posture.is_immobilized()
-                            && occ.is_none()
-                        {
-                            let kind = if runtime.active_action_kind == BODY_ACTION_GRENADE_WINDUP_UNDERHAND {
+                    if let Ok((_, _, _, _, _, med, posture, occ, _, _, mut runtime, _)) =
+                        players.get_mut(sender_entity)
+                        && med.0.life_state == LifeState::Alive
+                        && !posture.is_immobilized()
+                        && occ.is_none()
+                    {
+                        let kind =
+                            if runtime.active_action_kind == BODY_ACTION_GRENADE_WINDUP_UNDERHAND {
                                 BODY_ACTION_GRENADE_WINDUP_UNDERHAND
                             } else {
                                 BODY_ACTION_GRENADE_COOK
                             };
-                            runtime.start_body_action(kind, cook_dur);
-                        }
+                        runtime.start_body_action(kind, cook_dur);
                     }
-                    2 | 3 => {
-                        let underhand = req.action == 3;
-                        if let Ok((_, _, _, _, _, med, posture, occ, _, _, mut runtime, _)) =
-                            players.get_mut(sender_entity)
-                            && med.0.life_state == LifeState::Alive
-                            && !posture.is_immobilized()
-                            && occ.is_none()
-                        {
-                            runtime.start_body_action(BODY_ACTION_ITEM_THROW, 0.32);
-                            runtime.throw_underhand = underhand;
-                        }
-                    }
-                    4 => trigger_synced_item_body_action(
-                        sender_entity,
-                        &mut players,
-                        BODY_ACTION_NONE,
-                        0.0,
-                    ),
-                    _ => {}
                 }
-            }
+                2 | 3 => {
+                    let underhand = req.action == 3;
+                    if let Ok((_, _, _, _, _, med, posture, occ, _, _, mut runtime, _)) =
+                        players.get_mut(sender_entity)
+                        && med.0.life_state == LifeState::Alive
+                        && !posture.is_immobilized()
+                        && occ.is_none()
+                    {
+                        runtime.start_body_action(BODY_ACTION_ITEM_THROW, 0.32);
+                        runtime.throw_underhand = underhand;
+                    }
+                }
+                4 => trigger_synced_item_body_action(
+                    sender_entity,
+                    &mut players,
+                    BODY_ACTION_NONE,
+                    0.0,
+                ),
+                _ => {}
+            },
             ClientMessage::UavEquipmentAction(req) => {
                 let act = match req.action {
                     0 | 2 => Some((BODY_ACTION_ITEM_THROW, 0.65)),
@@ -3877,7 +3891,8 @@ fn handle_player_movement_event(
                 }
             }
             MOVEMENT_EVENT_MANTLE_1B | MOVEMENT_EVENT_VAULT_1B | MOVEMENT_EVENT_CLIMB_2B => {
-                if let Some(pk_kind) = crate::parkour::ParkourMoveKind::from_movement_event(req.event_kind)
+                if let Some(pk_kind) =
+                    crate::parkour::ParkourMoveKind::from_movement_event(req.event_kind)
                     && !stance.is_rolling()
                     && stance.controller.current != PlayerStance::Prone
                 {
@@ -4601,11 +4616,16 @@ pub(crate) fn tick_weapon_runtimes(
                 &vis,
             );
             runtime.last_visual_broadcast_tick = clock.tick;
-        } else if clock.tick.saturating_sub(runtime.last_visual_broadcast_tick) >= 20 {
+        } else if clock
+            .tick
+            .saturating_sub(runtime.last_visual_broadcast_tick)
+            >= 20
+        {
             // 1 Hz peer-only visual refresh (including empty/holstered state) ensures late-tracking peers
             // see accurate optics/mags and never retain ghost firearms without sending self-packets.
             let max_sq = VISUAL_BROADCAST_RANGE_M * VISUAL_BROADCAST_RANGE_M;
             let mut vis_msg: Option<ServerMessage> = None;
+            let mut stance_msg: Option<ServerMessage> = None;
             for &(peer_stream, peer_pos) in &peer_positions {
                 if peer_stream == owner.0 {
                     continue;
@@ -4619,6 +4639,15 @@ pub(crate) fn tick_weapon_runtimes(
                         ))
                     });
                     send_sector0_to_player(&mut packets, peer_stream, msg);
+                    let st_msg = stance_msg.get_or_insert_with(|| {
+                        ServerMessage::PlayerStanceSync(PlayerStanceSyncMsg {
+                            entity_id: net_id,
+                            stance: stance.controller.current.wire_tag(),
+                            transition_ms: 0,
+                            crawling: stance.controller.crawling,
+                        })
+                    });
+                    send_sector0_to_player(&mut packets, peer_stream, st_msg);
                 }
             }
             runtime.last_visual_broadcast_tick = clock.tick;
@@ -4731,7 +4760,10 @@ pub(crate) fn tick_weapon_runtimes(
                 && stance.controller.current != PlayerStance::Prone
                 && stance.last_horiz_speed_mps > 1.0
                 && med.0.meta.effective_pain_01 >= 0.20
-                && clock.tick.wrapping_sub(stance.last_fracture_step_vocal_tick) >= 56
+                && clock
+                    .tick
+                    .wrapping_sub(stance.last_fracture_step_vocal_tick)
+                    >= 56
             {
                 stance.last_fracture_step_vocal_tick = clock.tick;
                 let intensity_q =
@@ -5380,8 +5412,7 @@ pub(crate) fn step_small_arms_bullets(
                     let penetrated_armor = eval.surface == ArmorSurfaceResult::PenetratedArmor;
                     let zone_hp_before = med.0.zone(anat.zone).hp;
                     let target_downed = eval.surface != ArmorSurfaceResult::RicochetedOffArmor
-                        && ((anat.zone.is_vital()
-                            && eval.effective_damage >= zone_hp_before)
+                        && ((anat.zone.is_vital() && eval.effective_damage >= zone_hp_before)
                             || (matches!(med.0.life_state, LifeState::Downed { .. })
                                 && (anat.zone.is_vital()
                                     || eval.effective_damage >= zone_hp_before
@@ -5389,7 +5420,11 @@ pub(crate) fn step_small_arms_bullets(
                             || eval.effective_damage >= med.0.total_hp());
 
                     if eval.surface == ArmorSurfaceResult::RicochetedOffArmor {
-                        let ric_strength = if anat.zone == BodyZone::Head { 0.58 } else { 0.38 };
+                        let ric_strength = if anat.zone == BodyZone::Head {
+                            0.58
+                        } else {
+                            0.38
+                        };
                         send_sector0_to_player(
                             &mut packets,
                             target_owner.0,
@@ -5441,7 +5476,9 @@ pub(crate) fn step_small_arms_bullets(
                             ammo.ammo_id,
                             eval,
                         );
-                    } else if eval.surface == ArmorSurfaceResult::PenetratedArmor && !eval.exit_armored {
+                    } else if eval.surface == ArmorSurfaceResult::PenetratedArmor
+                        && !eval.exit_armored
+                    {
                         let exit_pos = (hit_pos + seg_dir * 0.34).to_array();
                         let exit_msg = ServerMessage::WeaponBulletImpact(WeaponBulletImpactMsg {
                             pos: exit_pos,
@@ -7700,7 +7737,11 @@ mod tests {
         assert_eq!(weapon_kind_wire(ITEM_ID_DEAGLE_50), 5);
 
         let (mut app, _, _) = setup_inventory_test_app();
-        let catalog = app.world().resource::<WeaponServerRegistry>().catalog().clone();
+        let catalog = app
+            .world()
+            .resource::<WeaponServerRegistry>()
+            .catalog()
+            .clone();
         let ammo_338 = catalog.ammo(AMMO_ID_338_FMJ).expect("338_fmj");
         let ammo_54r = catalog.ammo(AMMO_ID_762X54_LPS).expect("762x54_lps");
 
@@ -7879,7 +7920,10 @@ mod tests {
 
         let bare_npc_after = app.world().get::<RagdollNpc>(bare_npc).unwrap();
         assert_eq!(bare_npc_after.posture, NpcPosture::DeadTornOpen);
-        assert_ne!(bare_npc_after.destroyed_zones_mask & BodyZone::Head.bit(), 0);
+        assert_ne!(
+            bare_npc_after.destroyed_zones_mask & BodyZone::Head.bit(),
+            0
+        );
 
         let helm_npc_after = app.world().get::<RagdollNpc>(helm_npc).unwrap();
         assert_eq!(

@@ -57,7 +57,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), dims - vec2<i32>(1));
     let rev_depth = textureLoad(depth_tex, px, 0);
 
-    var dist_m = 512.0;
+    var dist_m = 2048.0;
     var world_y = u.camera_world_y_time.x;
     if (rev_depth > 0.000001) {
         let wp = unproject_relative(in.uv, rev_depth);
@@ -126,7 +126,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let sky_cold = select(0.03, 0.12 + luma * 0.20, rev_depth > 0.000001);
         let emissive_heat = clamp((dot(color, vec3<f32>(0.33)) - 1.1) * 0.5, 0.0, 1.0);
         var thermal = max(max(geo_heat, vanilla_entity_heat), max(mix(0.45, sky_cold, smoke_trans), emissive_heat));
-        let noise = (hash21(in.pos.xy + vec2<f32>(u.camera_world_y_time.z * 60.0, 1.0)) - 0.5) * 0.035;
+        let noise = (hash21(in.pos.xy + vec2<f32>(u.camera_world_y_time.z * 60.0, 1.0)) - 0.5) * 0.022;
         let scan = sin(in.pos.y * 1.5) * 0.012;
         thermal = clamp(thermal + noise + scan, 0.0, 1.0);
         if (optics == 2u) {
@@ -142,7 +142,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let grain = (hash21(in.pos.xy + vec2<f32>(u.camera_world_y_time.z * 90.0, 3.0)) - 0.5) * 0.08;
         let g = clamp(amp + grain, 0.0, 1.0);
         let rad = length((in.uv - vec2<f32>(0.5)) * vec2<f32>(1.55, 1.0));
-        let tube = 1.0 - smoothstep(0.55, 0.82, rad);
+        let tube = 1.0 - smoothstep(0.70, 1.02, rad);
         let perc = clamp(vec3<f32>(g * 0.16, g * 0.98, g * 0.34) * tube, vec3<f32>(0.0), vec3<f32>(1.0));
         color = pow(perc, vec3<f32>(2.2));
     }

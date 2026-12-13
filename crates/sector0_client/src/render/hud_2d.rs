@@ -7,13 +7,16 @@ use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, Mat4, Vec3};
 use mcrs_minecraft_client_gui::health_hud::HealthLayer;
 use mcrs_minecraft_client_gui::hotbar::HotbarLayer;
+use mcrs_minecraft_client_options::{ClientOptions, VIEW_DISTANCE_DEFAULT};
 use mcrs_minecraft_client_world::joined_game::JoinedGame;
 use mcrs_minecraft_client_world::player::Player;
 use mcrs_minecraft_engine_item::{Selected, Slots};
 use mcrs_minecraft_engine_world::entity::physics::Transform as PhysicsTransform;
 use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
 use mcrs_minecraft_gui_scene::{GuiLayer, GuiPhase};
+use mcrs_minecraft_gui_screen::WorldShown;
 use mcrs_minecraft_item_component::{Count, CustomData, Kind};
+use mcrs_minecraft_nbt::tag::NbtTag;
 use mcrs_minecraft_render::FrameView;
 use sector0_data::ShellKind;
 use sector0_data::vehicle::{ReticleStyle, VehicleSpec};
@@ -25,6 +28,7 @@ use sector0_protocol::messages::{
 use crate::infantry::catalog::ClientWeaponCatalog;
 use crate::infantry::control::{MED_TREATMENT_ITEMS, active_weapon_state};
 use crate::infantry::state::{InfantryControlState, medical_state_should_show_hud};
+use crate::menu::{MenuFocusField, Sector0MenuState};
 use crate::protocol_bridge::{ClientVehicleRecord, Sector0ClientWorldState};
 use crate::render::config::OpticsMode;
 use crate::render::post_chain::run_post_chain;
@@ -95,7 +99,17 @@ pub struct HudVertex {
 }
 
 #[derive(Clone, Debug)]
+struct ExtractedMenuHud {
+    server_input: String,
+    username_input: String,
+    view_distance: u8,
+    focus_server: bool,
+    status_text: String,
+}
+
+#[derive(Clone, Debug)]
 struct ExtractedHudState {
+    menu_overlay: Option<ExtractedMenuHud>,
     seated_vehicle: Option<ClientVehicleRecord>,
     seated_spec: Option<VehicleSpec>,
     seated_seat_id: String,
@@ -139,6 +153,7 @@ struct ExtractedHudState {
 impl Default for ExtractedHudState {
     fn default() -> Self {
         Self {
+            menu_overlay: None,
             seated_vehicle: None,
             seated_spec: None,
             seated_seat_id: String::new(),
@@ -239,6 +254,28 @@ fn suppress_vanilla_mcrs_hud(mut layers: Query<&mut GuiLayer, VanillaHudLayerFil
 
 fn extract_hud_state(main: Res<MainWorld>, mut out: ResMut<ExtractedHudRes>) {
     let mut state = ExtractedHudState::default();
+    if main
+        .get_resource::<WorldShown>()
+        .is_some_and(|s| *s != WorldShown::Shown)
+    {
+        if let Some(menu) = main.get_resource::<Sector0MenuState>()
+            && menu.visible
+        {
+            let vd = main
+                .get_resource::<ClientOptions>()
+                .and_then(|o| o.view_distance)
+                .unwrap_or(VIEW_DISTANCE_DEFAULT);
+            state.menu_overlay = Some(ExtractedMenuHud {
+                server_input: menu.server_input.clone(),
+                username_input: menu.username_input.clone(),
+                view_distance: vd,
+                focus_server: menu.focus == MenuFocusField::Server,
+                status_text: menu.status_text.clone(),
+            });
+        }
+        out.0 = state;
+        return;
+    }
     let Some(ctrl) = main.get_resource::<VehicleControlState>() else {
         out.0 = state;
         return;
@@ -316,7 +353,14 @@ fn extract_hud_state(main: Res<MainWorld>, mut out: ResMut<ExtractedHudRes>) {
                                 if let Some(s) = cd.0.get_string("sector0_item_id") {
                                     item_id = s.to_owned();
                                 }
-                                if let Some(r) = cd.0.get_int("sector0_mag_rounds") {
+                                if let Some(NbtTag::ByteArray(bytes)) =
+                                    cd.0.get("sector0_mag_rounds")
+                                {
+                                    mag_rounds =
+                                        Some(bytes.iter().filter(|&&b| b > 0).count() as i32);
+                                } else if let Some(r) = cd.0.get_int("sector0_mag_rounds") {
+                                    mag_rounds = Some(r);
+                                } else if let Some(r) = cd.0.get_int("sector0_ammo_count") {
                                     mag_rounds = Some(r);
                                 }
                                 if let Some(ch) = cd.0.get_int("sector0_med_charges") {
@@ -459,6 +503,8 @@ fn extract_hud_state(main: Res<MainWorld>, mut out: ResMut<ExtractedHudRes>) {
         state.tactical.radio_freq_khz = radio.handheld_freq_khz;
         state.tactical.radio_vol_01 = radio.handheld_vol_01;
         state.tactical.radio_ptt = radio.ptt_active;
+        state.tactical.radio_rx_active = radio.rx_active_s > 0.0;
+        state.tactical.radio_jammer_01 = radio.rx_jammer_01;
         state.tactical.ew_active = radio.ew_active;
         state.tactical.ew_jam_mode = radio.ew_jam_mode;
         state.tactical.ew_center_freq_khz = radio.ew_center_freq_khz;
@@ -1082,6 +1128,125 @@ fn build_vehicle_hud_vertices(
     let cy = h * 0.5;
     let mut aperture_u = [cx, cy, compute_optics_circle_radius(w, h), 0.0];
 
+    // Title / Multiplayer Connect Menu overlay rendered directly into the 2D HUD pass over the
+    // mcrs panorama whenever the world is hidden and no server connection is active.
+    if let Some(ref m) = st.menu_overlay {
+        let pw = 520.0_f32.min(w - 40.0);
+        let ph = 290.0_f32;
+        let ox = (w - pw) * 0.5;
+        let oy = (h - ph) * 0.5;
+        b.chamfered_panel(
+            ox,
+            oy,
+            pw,
+            ph,
+            10.0,
+            [0.10, 0.12, 0.08, 0.92],
+            OLIVE_BORDER_SEL,
+            2.0,
+        );
+        b.text_centered(
+            cx,
+            oy + 20.0,
+            2.1,
+            "SECTOR-0 // MULTIPLAYER CONNECT",
+            CREAM_TEXT,
+        );
+        b.rect(ox + 20.0, oy + 46.0, pw - 40.0, 1.4, OLIVE_DIVIDER);
+
+        let srv_border = if m.focus_server {
+            OLIVE_BORDER_SEL
+        } else {
+            OLIVE_BORDER
+        };
+        b.chamfered_panel(
+            ox + 24.0,
+            oy + 62.0,
+            pw - 48.0,
+            38.0,
+            5.0,
+            OLIVE_BG_DARK,
+            srv_border,
+            1.5,
+        );
+        b.text(
+            ox + 36.0,
+            oy + 74.0,
+            1.65,
+            &format!(
+                "SERVER: {}{}",
+                m.server_input,
+                if m.focus_server { "_" } else { "" }
+            ),
+            CREAM_TEXT,
+        );
+
+        let usr_border = if !m.focus_server {
+            OLIVE_BORDER_SEL
+        } else {
+            OLIVE_BORDER
+        };
+        b.chamfered_panel(
+            ox + 24.0,
+            oy + 110.0,
+            pw - 48.0,
+            38.0,
+            5.0,
+            OLIVE_BG_DARK,
+            usr_border,
+            1.5,
+        );
+        b.text(
+            ox + 36.0,
+            oy + 122.0,
+            1.65,
+            &format!(
+                "CALLSIGN: {}{}",
+                m.username_input,
+                if !m.focus_server { "_" } else { "" }
+            ),
+            CREAM_TEXT,
+        );
+
+        b.chamfered_panel(
+            ox + 24.0,
+            oy + 158.0,
+            pw - 48.0,
+            36.0,
+            5.0,
+            OLIVE_BG,
+            OLIVE_BORDER,
+            1.3,
+        );
+        b.text(
+            ox + 36.0,
+            oy + 170.0,
+            1.6,
+            &format!("RENDER DISTANCE: {} CHUNKS  (MAX 96)", m.view_distance),
+            CREAM_TEXT,
+        );
+
+        b.chamfered_panel(
+            ox + 24.0,
+            oy + 206.0,
+            pw - 48.0,
+            40.0,
+            6.0,
+            OLIVE_BG_SEL,
+            OLIVE_BORDER_SEL,
+            1.8,
+        );
+        b.text_centered(
+            cx,
+            oy + 219.0,
+            1.8,
+            "[ENTER] CONNECT TO SERVER   [TAB] SWITCH FIELD",
+            CREAM_TEXT,
+        );
+        b.text_centered(cx, oy + 260.0, 1.3, &m.status_text, CREAM_MUTED);
+        return (b.verts, aperture_u);
+    }
+
     // Slice 4 fullscreen tactical modes (live UAV feed or Artillery Tactical Map) take precedence.
     if st.tactical.uav_live.is_some() || st.tactical.uav_impact_static || st.tactical.arty_open {
         draw_tactical_hud_2d(&mut b, &st.tactical, w, h, clip_from_rel, cam_sec);
@@ -1117,7 +1282,13 @@ fn build_vehicle_hud_vertices(
         // area outside the sight circle stays 100% jet-black even right after firing!
         if st.optic_smoke_veil_s > 0.01 {
             let a = (st.optic_smoke_veil_s / 0.75).clamp(0.0, 1.0) * 0.34;
-            b.rect(0.0, 0.0, w, h, [0.22, 0.21, 0.19, a]);
+            let veil_col = match st.sensor_mode {
+                OpticsMode::FlirWhiteHot => [0.58, 0.60, 0.62, a * 0.85],
+                OpticsMode::FlirBlackHot => [0.14, 0.15, 0.16, a * 0.85],
+                OpticsMode::Nvg => [0.06, 0.34, 0.12, a * 0.90],
+                OpticsMode::None => [0.22, 0.21, 0.19, a],
+            };
+            b.rect(0.0, 0.0, w, h, veil_col);
         }
         // Fullscreen 100% opaque jet-black circular aperture mask (mode = 2.0, #020305).
         b.push_quad(
@@ -1154,13 +1325,20 @@ fn build_vehicle_hud_vertices(
             b.line(bx, by, bx - sx * br_l, by, 1.4, br_col);
             b.line(bx, by, bx, by - sy * br_l, 1.4, br_col);
         }
-        // Horizontal stadia lines & center chevron/cross.
+        // Horizontal stadia lines & center reticle (Abrams GPS uses open center cross, matching Java).
         b.line(cx - ap_r * 0.65, cy, cx - 14.0, cy, 1.8, ret_col);
         b.line(cx + 14.0, cy, cx + ap_r * 0.65, cy, 1.8, ret_col);
         b.line(cx, cy - ap_r * 0.38, cx, cy - 12.0, 1.8, ret_col);
-        // Center aiming chevron
-        b.line(cx - 8.0, cy + 7.0, cx, cy, 2.0, ret_col);
-        b.line(cx + 8.0, cy + 7.0, cx, cy, 2.0, ret_col);
+        if matches!(style, ReticleStyle::NatoAbrams | ReticleStyle::NatoLeopard) {
+            b.line(cx - 10.0, cy, cx - 3.5, cy, 1.8, ret_col);
+            b.line(cx + 3.5, cy, cx + 10.0, cy, 1.8, ret_col);
+            b.line(cx, cy - 10.0, cx, cy - 3.5, 1.8, ret_col);
+            b.line(cx, cy + 3.5, cx, cy + 10.0, 1.8, ret_col);
+        } else {
+            // Russian / generic central aiming chevron.
+            b.line(cx - 8.0, cy + 7.0, cx, cy, 2.0, ret_col);
+            b.line(cx + 8.0, cy + 7.0, cx, cy, 2.0, ret_col);
+        }
         // Stadia ticks
         for m in 1..=4 {
             let off = m as f32 * 36.0;
@@ -1546,6 +1724,87 @@ fn build_vehicle_hud_vertices(
         &format!("{}", rec.fpe_charges),
         CREAM_TEXT,
     );
+
+    // Authoritative secondary MG ammo pill (compact olive strip directly above [G]/[6], keeping
+    // the exact 01-tank-approved.png 3-slot cannon & utility layout intact).
+    let mg_idx = if rec.mg_mag_ammo.len() > 2
+        && (st.seated_seat_id == "rcws_mg"
+            || rec.mg_mag_ammo[2] > 0
+            || rec.mg_reserve_ammo.get(2).copied().unwrap_or(0) > 0)
+    {
+        Some(2usize)
+    } else if rec.mg_mag_ammo.len() > 1
+        && (rec.mg_mag_ammo[1] > 0 || rec.mg_reserve_ammo.get(1).copied().unwrap_or(0) > 0)
+    {
+        Some(1usize)
+    } else {
+        None
+    };
+    if let Some(idx) = mg_idx {
+        let mag = rec.mg_mag_ammo.get(idx).copied().unwrap_or(0);
+        let res = rec.mg_reserve_ammo.get(idx).copied().unwrap_or(0);
+        let mg_prog = rec
+            .mg_reload_progress
+            .get(idx)
+            .copied()
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0);
+        let mg_label = spec
+            .and_then(|s| s.weapons.get(idx))
+            .map(|w| {
+                let lo = w.id.to_ascii_lowercase();
+                if lo.contains("m2") || lo.contains("crows") {
+                    "M2HB"
+                } else if lo.contains("kord") || lo.contains("nsvt") {
+                    "KORD"
+                } else if lo.contains("pkt") {
+                    "PKT"
+                } else {
+                    "MG"
+                }
+            })
+            .unwrap_or("MG");
+        let mg_w = smk_w + 8.0 + fpe_w;
+        let mg_h = 26.0;
+        let mg_y = util_y - mg_h - 6.0;
+        let active_rcws = st.seated_seat_id == "rcws_mg";
+        b.chamfered_panel(
+            smk_x,
+            mg_y,
+            mg_w,
+            mg_h,
+            5.0,
+            if active_rcws { OLIVE_BG_SEL } else { OLIVE_BG },
+            if active_rcws {
+                OLIVE_BORDER_SEL
+            } else {
+                OLIVE_BORDER
+            },
+            if active_rcws { 1.8 } else { 1.2 },
+        );
+        b.text(smk_x + 10.0, mg_y + 7.0, 1.4, mg_label, CREAM_MUTED);
+        let count_txt = format!("{mag:03}/{res:03}");
+        let count_col = if mag == 0 && res == 0 {
+            XRAY_TERRACOTTA
+        } else if mg_prog < 0.99 {
+            [0.96, 0.78, 0.28, 0.98]
+        } else {
+            CREAM_TEXT
+        };
+        b.text_right(smk_x + mg_w - 10.0, mg_y + 6.5, 1.55, &count_txt, count_col);
+        if mg_prog < 0.99 {
+            let tx = smk_x + 10.0;
+            let tw = mg_w - 20.0;
+            b.rect(tx, mg_y + mg_h - 4.0, tw, 2.5, [0.06, 0.08, 0.04, 0.80]);
+            b.rect(
+                tx,
+                mg_y + mg_h - 4.0,
+                tw * mg_prog,
+                2.5,
+                [0.96, 0.78, 0.28, 0.96],
+            );
+        }
+    }
 
     if let Some((ref xray, ttl)) = st.latest_xray_hit {
         draw_xray_hitcam_card(&mut b, xray, ttl, w, hit_pip_active);
@@ -2534,7 +2793,8 @@ pub(crate) fn draw_vehicle_hud_2d(
             .as_ref()
             .is_some_and(medical_state_should_show_hud);
     let has_tactical = extracted.0.tactical.has_any_overlay();
-    if extracted.0.seated_vehicle.is_none()
+    if extracted.0.menu_overlay.is_none()
+        && extracted.0.seated_vehicle.is_none()
         && extracted.0.boarding_prompt.is_none()
         && !has_infantry_hud
         && !has_tactical

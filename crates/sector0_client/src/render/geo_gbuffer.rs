@@ -9,7 +9,11 @@ use bevy::render::view::{ViewDepthStencilTexture, ViewTarget};
 use bevy::render::{ExtractSchedule, MainWorld, Render, RenderApp, RenderSystems};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3};
+use mcrs_minecraft_client_entity::NetworkEntities;
 use mcrs_minecraft_client_world::column_store::ColumnStore;
+use mcrs_minecraft_client_world::joined_game::JoinedGame;
+use mcrs_minecraft_engine_world::entity::physics::Transform as PhysicsTransform;
+use mcrs_minecraft_entity_visual::Motion as EntityMotion;
 use mcrs_minecraft_render::sky::ExtractedSky;
 use mcrs_minecraft_render::{DEPTH_COMPARE, DeferredFrame, FrameView, GBUFFER_FORMATS, WorldPass};
 use mcrs_minecraft_volume::LightVolume;
@@ -270,8 +274,20 @@ pub fn pack_vehicle_instances(
             1.45
         } else if (record.flags & FLAG_KNOCKED_OUT) != 0 {
             0.18
+        } else if record.spec_id.starts_with("weapon:") || record.spec_id.starts_with("gear:") {
+            // Infantry gear/weapons stay warm body-adjacent contrast in FLIR without glowing like tank engines.
+            0.65
         } else {
-            1.0
+            // Modulate live FLIR thermal intensity from engine RPM and barrel heat (matches Java).
+            let rpm_boost = (record.engine_rpm / 2200.0).clamp(0.0, 1.0) * 0.25;
+            let barrel_boost = record
+                .barrel_heat
+                .iter()
+                .copied()
+                .fold(0.0_f32, f32::max)
+                .clamp(0.0, 1.0)
+                * 0.35;
+            (0.72 + rpm_boost + barrel_boost).clamp(0.65, 1.35)
         };
         let charred = if (record.flags & FLAG_KNOCKED_OUT) != 0 {
             1.0
@@ -490,6 +506,164 @@ fn extract_geo_frame(main: Res<MainWorld>, mut extracted: ResMut<ExtractedGeoFra
                     block_light_240: block_l,
                     sky_light_240: sky_l,
                 });
+        }
+
+        // Remote players' 3P weapons (with ADS/sprint/reload/stance pose) and 3D armor/gear
+        // (helmet, plate carrier vest, backpack) rendered through the shared G-buffer & shadows.
+        let mut local_pid = None;
+        for entity in main.iter_entities() {
+            if let Some(j) = entity.get::<JoinedGame>() {
+                local_pid = u32::try_from(j.player_id).ok();
+                break;
+            }
+        }
+        if let Some(net_entities) = main.get_resource::<NetworkEntities>() {
+            let mut peer_ids: Vec<u32> = world_state
+                .remote_weapon_visuals
+                .keys()
+                .chain(world_state.player_gear.keys())
+                .copied()
+                .filter(|eid| Some(*eid) != local_pid)
+                .collect();
+            peer_ids.sort_unstable();
+            peer_ids.dedup();
+            for eid in peer_ids {
+                let Some(ent) = net_entities.get(eid as i32) else {
+                    continue;
+                };
+                let Ok(ent_ref) = main.get_entity(ent) else {
+                    continue;
+                };
+                let (base_pos, yaw_deg, pitch_deg) = if let Some(m) = ent_ref.get::<EntityMotion>()
+                {
+                    let p = m.current.position;
+                    ([p.x, p.y, p.z], m.current.yaw, m.current.pitch)
+                } else if let Some(ptf) = ent_ref.get::<PhysicsTransform>() {
+                    (
+                        [ptf.translation.x, ptf.translation.y, ptf.translation.z],
+                        ptf.rotation.yaw(),
+                        ptf.rotation.pitch(),
+                    )
+                } else {
+                    continue;
+                };
+                // Model -Z is forward; Quat::from_rotation_y(PI - mc_yaw) aligns -Z with Minecraft look dir.
+                let yaw_rad = std::f32::consts::PI - yaw_deg.to_radians();
+                let pitch_rad = -pitch_deg.to_radians();
+                let fwd = Vec3::new(-yaw_deg.to_radians().sin(), 0.0, yaw_deg.to_radians().cos());
+                let right = Vec3::new(-fwd.z, 0.0, fwd.x);
+                let stance = world_state
+                    .player_stances
+                    .get(&eid)
+                    .map(|s| s.stance)
+                    .unwrap_or(0);
+                // Vertical offsets matching Standing (0), Crouch (1), Prone (2).
+                let (torso_y, head_y, prone_pitch) = match stance {
+                    1 => (0.98_f64, 1.32_f64, 0.0_f32),
+                    2 => (0.30_f64, 0.42_f64, -0.25_f32),
+                    _ => (1.24_f64, 1.62_f64, 0.0_f32),
+                };
+                let (block_l, sky_l) = sample_voxel_light(columns, base_pos);
+
+                if let Some(vis) = world_state.remote_weapon_visuals.get(&eid)
+                    && !vis.weapon_id.is_empty()
+                {
+                    let ads_01 = f32::from(vis.ads_01_q) / 255.0;
+                    let ob_01 = f32::from(vis.obstruction_q) / 255.0;
+                    let reload_roll = if vis.bolt_locked_open { 0.32_f32 } else { 0.0 };
+                    let reload_pitch = if vis.bolt_locked_open { -0.22_f32 } else { 0.0 };
+                    let side_off = 0.24 * (1.0 - ads_01 * 0.55);
+                    let fwd_off = 0.36 - ob_01 * 0.18;
+                    let up_off = torso_y - 0.10 + f64::from(ads_01 * 0.14);
+                    let wpos = [
+                        base_pos[0] + f64::from(fwd.x * fwd_off + right.x * side_off),
+                        base_pos[1] + up_off,
+                        base_pos[2] + f64::from(fwd.z * fwd_off + right.z * side_off),
+                    ];
+                    extracted.vehicles.push(ExtractedVehicleEntry {
+                        record: ClientVehicleRecord {
+                            vehicle_id: 0x7200_0000 | (eid & 0x00FF_FFFF),
+                            spec_id: format!("weapon:{}", vis.weapon_id),
+                            pos: wpos,
+                            prev_pos: wpos,
+                            yaw_rad,
+                            prev_yaw_rad: yaw_rad,
+                            pitch_rad: pitch_rad + reload_pitch + prone_pitch,
+                            prev_pitch_rad: pitch_rad + reload_pitch + prone_pitch,
+                            roll_rad: reload_roll,
+                            prev_roll_rad: reload_roll,
+                            state_interp_t: 1.0,
+                            ..ClientVehicleRecord::default()
+                        },
+                        block_light_240: block_l,
+                        sky_light_240: sky_l,
+                    });
+                }
+
+                if let Some(gear) = world_state.player_gear.get(&eid) {
+                    if !gear.helmet_id.is_empty() {
+                        let hpos = [base_pos[0], base_pos[1] + head_y - 0.24, base_pos[2]];
+                        extracted.vehicles.push(ExtractedVehicleEntry {
+                            record: ClientVehicleRecord {
+                                vehicle_id: 0x7300_0000 | (eid & 0x00FF_FFFF),
+                                spec_id: format!("gear:{}", gear.helmet_id),
+                                pos: hpos,
+                                prev_pos: hpos,
+                                yaw_rad,
+                                prev_yaw_rad: yaw_rad,
+                                pitch_rad: pitch_rad * 0.85,
+                                prev_pitch_rad: pitch_rad * 0.85,
+                                state_interp_t: 1.0,
+                                ..ClientVehicleRecord::default()
+                            },
+                            block_light_240: block_l,
+                            sky_light_240: sky_l,
+                        });
+                    }
+                    if !gear.vest_id.is_empty() {
+                        let vpos = [base_pos[0], base_pos[1] + torso_y - 0.56, base_pos[2]];
+                        extracted.vehicles.push(ExtractedVehicleEntry {
+                            record: ClientVehicleRecord {
+                                vehicle_id: 0x7400_0000 | (eid & 0x00FF_FFFF),
+                                spec_id: format!("gear:{}", gear.vest_id),
+                                pos: vpos,
+                                prev_pos: vpos,
+                                yaw_rad,
+                                prev_yaw_rad: yaw_rad,
+                                pitch_rad: prone_pitch,
+                                prev_pitch_rad: prone_pitch,
+                                state_interp_t: 1.0,
+                                ..ClientVehicleRecord::default()
+                            },
+                            block_light_240: block_l,
+                            sky_light_240: sky_l,
+                        });
+                    }
+                    if !gear.backpack_id.is_empty() {
+                        let bpos = [
+                            base_pos[0] - f64::from(fwd.x * 0.22),
+                            base_pos[1] + torso_y - 0.58,
+                            base_pos[2] - f64::from(fwd.z * 0.22),
+                        ];
+                        extracted.vehicles.push(ExtractedVehicleEntry {
+                            record: ClientVehicleRecord {
+                                vehicle_id: 0x7500_0000 | (eid & 0x00FF_FFFF),
+                                spec_id: format!("gear:{}", gear.backpack_id),
+                                pos: bpos,
+                                prev_pos: bpos,
+                                yaw_rad,
+                                prev_yaw_rad: yaw_rad,
+                                pitch_rad: prone_pitch,
+                                prev_pitch_rad: prone_pitch,
+                                state_interp_t: 1.0,
+                                ..ClientVehicleRecord::default()
+                            },
+                            block_light_240: block_l,
+                            sky_light_240: sky_l,
+                        });
+                    }
+                }
+            }
         }
     }
 }
@@ -763,6 +937,10 @@ fn load_geo_asset(
         (assets_root.join("equipment").join(eq_id), eq_id)
     } else if let Some(ord_id) = spec_id.strip_prefix("ordnance:") {
         (assets_root.join("ordnance").join(ord_id), ord_id)
+    } else if let Some(wpn_id) = spec_id.strip_prefix("weapon:") {
+        (assets_root.join("weapons").join(wpn_id), wpn_id)
+    } else if let Some(gear_id) = spec_id.strip_prefix("gear:") {
+        (assets_root.join("gear").join(gear_id), gear_id)
     } else {
         (assets_root.join("vehicles").join(spec_id), spec_id)
     };
@@ -775,7 +953,15 @@ fn load_geo_asset(
     let spec: Option<VehicleSpec> = std::fs::read_to_string(&spec_path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
-    let upm = spec.as_ref().map_or(16.0, |s| s.units_per_meter);
+    // Gear & weapons are authored at ~2.25x Bedrock pixel density relative to 16 u/m blocks.
+    let default_upm = if spec_id.starts_with("gear:") {
+        36.0
+    } else if spec_id.starts_with("weapon:") {
+        38.0
+    } else {
+        16.0
+    };
+    let upm = spec.as_ref().map_or(default_upm, |s| s.units_per_meter);
     let baked = bake_geo_model(&model, upm);
     if baked.vertices.is_empty() || baked.indices.is_empty() {
         return None;

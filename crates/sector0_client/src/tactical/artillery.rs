@@ -522,6 +522,19 @@ pub fn poll_artillery_controls(
     if let Some(hit) = cursor_hit {
         arty.target_world[0] = hit[0];
         arty.target_world[2] = hit[2];
+        // Sample decoded tactical map tile elevation (`top_y`) when available instead of flat Y.
+        let bx = hit[0].floor() as i32;
+        let bz = hit[2].floor() as i32;
+        let cx = bx.div_euclid(16);
+        let cz = bz.div_euclid(16);
+        if let Some(tile) = world_state.map_tiles.get(&(cx, cz)) {
+            let lx = (bx - cx * 16).clamp(0, 15) as usize;
+            let lz = (bz - cz * 16).clamp(0, 15) as usize;
+            let idx = lz * 16 + lx;
+            if let Some(&ty) = tile.top_y.get(idx) {
+                arty.target_world[1] = f64::from(ty) + 1.0;
+            }
+        }
     } else {
         arty.target_world[0] = arty.center_x;
         arty.target_world[2] = arty.center_z;

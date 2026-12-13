@@ -6,6 +6,7 @@
 pub mod audio;
 pub mod geo_mesh;
 pub mod infantry;
+pub mod menu;
 pub mod protocol_bridge;
 pub mod qa_bridge;
 pub mod render;

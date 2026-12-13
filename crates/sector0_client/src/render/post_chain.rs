@@ -67,6 +67,7 @@ pub(crate) struct ExtractedPostFrame {
     atm: Sector0AtmosphereState,
     cam_world_y: f32,
     time_sec: f32,
+    world_shown: bool,
 }
 
 #[derive(Resource)]
@@ -111,6 +112,9 @@ impl Plugin for Sector0PostChainPlugin {
 }
 
 fn extract_post_frame(main: Res<MainWorld>, mut extracted: ResMut<ExtractedPostFrame>) {
+    extracted.world_shown = main
+        .get_resource::<mcrs_minecraft_gui_screen::WorldShown>()
+        .is_none_or(|w| *w == mcrs_minecraft_gui_screen::WorldShown::Shown);
     if let Some(cfg) = main.get_resource::<Sector0RenderConfig>() {
         extracted.config = *cfg;
     }
@@ -436,7 +440,7 @@ pub(crate) fn run_post_chain(
         return;
     }
     let plan = extracted.config.resolve();
-    if !plan.run_post_chain {
+    if !extracted.world_shown || !plan.run_post_chain {
         return;
     }
     let (Some(mut gpu), Some(frame), Some(frame_view), Some(heat_target)) =

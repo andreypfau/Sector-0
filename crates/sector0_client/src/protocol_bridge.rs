@@ -6,7 +6,7 @@ use std::time::Instant;
 use bevy::prelude::*;
 use flate2::read::ZlibDecoder;
 use glam::{DVec3, Quat, Vec3};
-use mcrs_minecraft_network::client::ClientConnection;
+use mcrs_minecraft_network::client::{ClientConnection, ConnectionEnded};
 use mcrs_minecraft_network::event::{Received, Trigger, Triggers};
 use mcrs_minecraft_network::metrics::PlayTable;
 use mcrs_minecraft_protocol::packets::common;
@@ -14,6 +14,7 @@ use mcrs_minecraft_protocol::packets::table::{Decoded, Row, Visit, row_of};
 use mcrs_minecraft_protocol::{
     Bounded, ConnectionState, Decode, Packet, PacketSide, RawBytes, WritePacket,
 };
+use mcrs_minecraft_protocol_game::clientbound::{ClientboundLogin, ClientboundRemoveEntities};
 use mcrs_minecraft_protocol_game::serverbound::ServerboundCustomPayload;
 use mcrs_minecraft_protocol_game::table::game_clientbound;
 use mcrs_minecraft_resource::{ResourceLocation, rl};
@@ -22,10 +23,10 @@ use sector0_protocol::messages::{
     FLAG_KNOCKED_OUT, FLAG_STABILIZER, FLAG_TURRET_DETACHED, FiberFilamentSyncMsg,
     FpvLinkTelemetryMsg, FuelFirePatchEntry, GrenadeEventMsg, IndirectSolutionMsg,
     MagPackSessionSyncMsg, MapTileChunkMsg, MedicalDetailedStateMsg, MedicalInspectSnapshotMsg,
-    MedicalSessionAckMsg, MedicalStateMsg, ModuleStatusEntry, PeerUavVisualEntry,
-    PlayerGearSyncMsg, PlayerStaminaSyncMsg, PlayerStanceSyncMsg, PlayerWeaponVisualSyncMsg,
-    RadioScanResultMsg, RadioSpectrumSnapshotMsg, RadioStateSyncMsg, RadioUdpSessionMsg,
-    RagdollNpcEntry, SpotFeedbackMsg, TacticalMapSnapshotMsg, TurretDetachMsg,
+    MedicalSessionAckMsg, MedicalStateMsg, ModuleStatusEntry, PeerMedicalVisualSyncMsg,
+    PeerUavVisualEntry, PlayerGearSyncMsg, PlayerStaminaSyncMsg, PlayerStanceSyncMsg,
+    PlayerWeaponVisualSyncMsg, RadioScanResultMsg, RadioSpectrumSnapshotMsg, RadioStateSyncMsg,
+    RadioUdpSessionMsg, RagdollNpcEntry, SpotFeedbackMsg, TacticalMapSnapshotMsg, TurretDetachMsg,
     UavDropProjectileMsg, UavFlightPhase, UavLauncherStateMsg, UavSpawnMsg, UavStateEntry,
     UavWaypointEntry, WeaponHitFeedbackMsg, WeaponStateSyncMsg, XRayHitMsg,
 };
@@ -1074,6 +1075,8 @@ pub struct Sector0ClientWorldState {
     pub player_medical: HashMap<u32, MedicalStateMsg>,
     /// Detailed Tarkov medical state per player (`entity_id -> detailed`).
     pub player_medical_detailed: HashMap<u32, MedicalDetailedStateMsg>,
+    /// Peer medical visual animations/dressings (`entity_id -> peer medical visual`).
+    pub peer_medical_visuals: HashMap<u32, PeerMedicalVisualSyncMsg>,
     /// Live thrown grenades tracked by `grenade_entity_id`.
     pub active_grenades: HashMap<u32, GrenadeEventMsg>,
     /// Live UAVs (`uav_id -> record`).
@@ -1481,6 +1484,10 @@ impl Sector0ClientWorldState {
                 }
                 self.corpses.insert(c.entity_id, c.clone());
             }
+            ServerMessage::PeerMedicalVisualSync(pm) => {
+                self.last_message_kind = format!("PeerMedicalVisualSync({})", pm.entity_id);
+                self.peer_medical_visuals.insert(pm.entity_id, pm.clone());
+            }
             other => {
                 self.last_message_kind = format!("{:?}", std::mem::discriminant(other));
             }
@@ -1508,7 +1515,44 @@ impl Plugin for Sector0ProtocolPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Sector0ClientWorldState>()
             .add_message::<Sector0ServerEvent>()
-            .add_observer(on_clientbound_custom_payload);
+            .add_observer(on_clientbound_custom_payload)
+            .add_observer(on_clientbound_login_reset_world)
+            .add_observer(on_clientbound_remove_entities_prune)
+            .add_systems(Update, reset_world_on_connection_ended);
+    }
+}
+
+fn on_clientbound_login_reset_world(
+    _event: On<Received<ClientboundLogin>>,
+    mut world_state: ResMut<Sector0ClientWorldState>,
+) {
+    *world_state = Sector0ClientWorldState::default();
+}
+
+fn reset_world_on_connection_ended(
+    mut ended: MessageReader<ConnectionEnded>,
+    mut world_state: ResMut<Sector0ClientWorldState>,
+) {
+    if ended.read().next().is_some() {
+        *world_state = Sector0ClientWorldState::default();
+    }
+}
+
+fn on_clientbound_remove_entities_prune(
+    event: On<Received<ClientboundRemoveEntities>>,
+    mut world_state: ResMut<Sector0ClientWorldState>,
+) {
+    let Some(pkt) = event.packet() else {
+        return;
+    };
+    for raw_id in &pkt.entity_ids {
+        if let Ok(eid) = u32::try_from(raw_id.0) {
+            world_state.remote_weapon_visuals.remove(&eid);
+            world_state.player_stances.remove(&eid);
+            world_state.player_gear.remove(&eid);
+            world_state.player_medical.remove(&eid);
+            world_state.peer_medical_visuals.remove(&eid);
+        }
     }
 }
 

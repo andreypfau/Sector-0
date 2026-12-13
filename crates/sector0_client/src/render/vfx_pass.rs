@@ -967,6 +967,14 @@ fn consume_server_vfx_events(
             ServerMessage::ProjectileSpawn(p) => {
                 pool.spawn_muzzle_blast(p.origin, p.velocity, p.caliber_mm, Some(&mut lights));
             }
+            ServerMessage::WeaponShotBroadcast(shot) => {
+                // 3P infantry muzzle flash & propellant wisp visible to remote observers.
+                let cal = if shot.suppressed { 5.45 } else { 9.0 };
+                let dir = Vec3::from_array(shot.velocity)
+                    .normalize_or(Vec3::NEG_Z)
+                    .to_array();
+                pool.spawn_muzzle_blast(shot.muzzle_world, dir, cal, Some(&mut lights));
+            }
             ServerMessage::ProjectileImpact(imp) => {
                 if matches!(imp.kind, ImpactKind::Ricochet | ImpactKind::NonPenetration) {
                     // Ricochet / non-penetration: bright sparks only, no scorch crater!
@@ -2039,13 +2047,24 @@ pub(crate) fn run_vfx_pass(
             }
             _ => [0.0, 0.0, 0.0, 0.0],
         };
+        let flir_active = matches!(
+            extracted.config.optics,
+            OpticsMode::FlirWhiteHot | OpticsMode::FlirBlackHot
+        );
+        // Light dust/exhaust plumes stay partially transparent in FLIR while dense multispectral
+        // smoke screens (alpha >= 0.80) stay opaque and block thermal signatures.
+        let flir_alpha_scale = if flir_active && p.kind == ParticleKind::Smoke && p.alpha < 0.80 {
+            0.42
+        } else {
+            1.0
+        };
         let inst = ParticleInstanceGpu {
             pos_size: [rel.x, rel.y, rel.z, p.size],
             color_alpha: [
                 p.color_hdr[0],
                 p.color_hdr[1],
                 p.color_hdr[2],
-                (p.alpha * fade).clamp(0.0, 1.0),
+                (p.alpha * fade * flir_alpha_scale).clamp(0.0, 1.0),
             ],
             meta: [p.kind as u32 as f32, p.rot_rad, age_01, p.soft_fade],
             axis_len,

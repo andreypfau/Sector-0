@@ -80,6 +80,8 @@ pub(crate) struct ExtractedHdrEnv {
     cam_world_y: f32,
     ground_mist_base_y: f32,
     combat_haze: f32,
+    world_shown: bool,
+    view_distance_chunks: f32,
 }
 
 #[derive(Resource)]
@@ -113,6 +115,13 @@ impl Plugin for Sector0HdrLightingPlugin {
 }
 
 fn extract_hdr_env(main: Res<MainWorld>, mut extracted: ResMut<ExtractedHdrEnv>) {
+    extracted.world_shown = main
+        .get_resource::<mcrs_minecraft_gui_screen::WorldShown>()
+        .is_none_or(|w| *w == mcrs_minecraft_gui_screen::WorldShown::Shown);
+    extracted.view_distance_chunks = main
+        .get_resource::<mcrs_minecraft_client_world::player_view::RequestedViewDistance>()
+        .map(|r| f32::from(r.0))
+        .unwrap_or(16.0);
     if let Some(cfg) = main.get_resource::<Sector0RenderConfig>() {
         extracted.config = *cfg;
     }
@@ -330,7 +339,7 @@ pub(crate) fn run_hdr_lighting(
         return;
     }
     let plan = env.config.resolve();
-    if !plan.use_hdr_pipeline {
+    if !env.world_shown || !plan.use_hdr_pipeline {
         return;
     }
     let (
@@ -395,7 +404,9 @@ pub(crate) fn run_hdr_lighting(
         )
     };
     let fog_density = if plan.enable_atmosphere && env.config.optics == OpticsMode::None {
-        0.0032
+        // Scale atmospheric fog gently with render distance so 50-chunk vistas stay readable.
+        let vd = env.view_distance_chunks.max(12.0);
+        (0.0032 * (14.0 / vd).powf(0.75)).clamp(0.00065, 0.0032)
     } else {
         0.0
     };

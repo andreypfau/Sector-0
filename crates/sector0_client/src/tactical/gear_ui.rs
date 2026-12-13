@@ -439,11 +439,16 @@ pub fn poll_gear_ui_controls(
                     4 => GEAR_ACTION_EQUIP_BACKPACK,
                     _ => GEAR_ACTION_TOGGLE_NVG,
                 };
+                let param_a = if action_kind == GEAR_ACTION_TOGGLE_NVG {
+                    0
+                } else {
+                    held_slot
+                };
                 let _ = send_sector0_client_message(
                     &mut conn,
                     &ClientMessage::GearActionRequest(GearActionRequestMsg {
                         action_kind,
-                        param_a: held_slot,
+                        param_a,
                         param_b: 0,
                         flags: 0,
                     }),
@@ -480,7 +485,7 @@ pub fn poll_gear_ui_controls(
         }
         GearPanelKind::Backpack => {
             let cap = active_backpack(&world_state, &gear_ui)
-                .map(|b| usize::from(b.capacity.clamp(6, 24)))
+                .map(|b| usize::from(b.capacity.clamp(6, 30)))
                 .unwrap_or(18);
             let cols = 6usize;
             let cell = 76.0_f32;

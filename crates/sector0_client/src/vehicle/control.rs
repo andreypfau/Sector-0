@@ -269,7 +269,11 @@ impl VehicleControlState {
                 match self.sensor_mode {
                     OpticsMode::Nvg if !optic.has_nvg => self.sensor_mode = OpticsMode::None,
                     OpticsMode::FlirWhiteHot | OpticsMode::FlirBlackHot if !optic.has_flir => {
-                        self.sensor_mode = OpticsMode::None;
+                        self.sensor_mode = if optic.has_nvg {
+                            OpticsMode::Nvg
+                        } else {
+                            OpticsMode::None
+                        };
                     }
                     _ => {}
                 }
@@ -489,12 +493,25 @@ pub fn send_seat_action(
         }
         SeatActionKind::SwitchSeat => {
             ctrl.seated_vehicle_id = Some(vehicle_id);
-            ctrl.seated_seat_id = Some(seat_id);
+            ctrl.seated_seat_id = Some(seat_id.clone());
             ctrl.pending_confirm_timer_s = 0.75;
             ctrl.zoom_index = 0;
             ctrl.gunner_lead_yaw_deg = 0.0;
             ctrl.gunner_lead_pitch_deg = 0.0;
             ctrl.sanitize_for_seat(spec);
+            if ctrl.first_person_optics
+                && let Some(rec) = world_state.vehicles.get(&vehicle_id)
+            {
+                let (_, bore_dir, _) = crate::vehicle::camera::vehicle_boresight_pose(
+                    rec,
+                    spec,
+                    &seat_id,
+                    ctrl.hunter_killer_active,
+                );
+                let (by, bp) = crate::vehicle::camera::dir_to_mc_yaw_pitch(bore_dir);
+                ctrl.view_yaw_deg = by;
+                ctrl.view_pitch_deg = bp;
+            }
             sound_requests.write(PlaySoundRequest {
                 relative_path: "abrams/hatch_clank.ogg".to_owned(),
             });
@@ -596,6 +613,7 @@ pub fn reconcile_seat_state(
     time: Res<Time>,
     mut ctrl: ResMut<VehicleControlState>,
     world_state: Res<Sector0ClientWorldState>,
+    catalog: Res<VehicleSpecCatalog>,
     joined: Query<&JoinedGame>,
 ) {
     let dt = time.delta_secs().clamp(0.0, 0.25);
@@ -643,6 +661,7 @@ pub fn reconcile_seat_state(
                 ctrl.seated_seat_id = Some(auth_seat);
                 if let Some(rec) = world_state.vehicles.get(&auth_vid) {
                     ctrl.seed_toggles_from_vehicle(rec);
+                    ctrl.sanitize_for_seat(catalog.get(&rec.spec_id));
                 }
             }
             None => {
@@ -717,7 +736,7 @@ pub fn handle_vehicle_feedback_events(
 /// Reads vehicle keybinds, mouse look (with 1P optic zoom sensitivity), wheel zoom, and boarding/seat switching.
 #[allow(clippy::too_many_arguments)]
 pub fn poll_vehicle_controls(
-    keys: Res<ButtonInput<KeyCode>>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
     buttons: Res<ButtonInput<MouseButton>>,
     mouse_motion: Res<AccumulatedMouseMotion>,
     mut wheel: MessageReader<MouseWheel>,
@@ -752,7 +771,8 @@ pub fn poll_vehicle_controls(
         return;
     };
 
-    // Boarding / Exit (`E`).
+    // Boarding / Exit (`E`). Consume `KeyE` only when a vehicle action triggers so
+    // pressing `E` on foot in open space cleanly opens the 36-slot player inventory.
     if keys.just_pressed(KeyCode::KeyE) {
         if let (Some(vid), Some(seat_id)) = (ctrl.seated_vehicle_id, ctrl.seated_seat_id.clone()) {
             let exit_yaw = ctrl.view_yaw_deg;
@@ -770,6 +790,7 @@ pub fn poll_vehicle_controls(
             if let Some(mut ptf) = player_q.iter_mut().next() {
                 ptf.rotation = Rotation::new(exit_yaw, exit_pitch.clamp(-89.0, 89.0));
             }
+            keys.clear_just_pressed(KeyCode::KeyE);
             wheel.clear();
             return;
         } else if let Some(ptf) = player_q.iter().next() {
@@ -794,10 +815,11 @@ pub fn poll_vehicle_controls(
                         seat_id,
                         &mut sound_requests,
                     );
+                    keys.clear_just_pressed(KeyCode::KeyE);
+                    wheel.clear();
+                    return;
                 }
             }
-            wheel.clear();
-            return;
         }
     }
 

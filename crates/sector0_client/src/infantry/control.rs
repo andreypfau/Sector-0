@@ -969,11 +969,12 @@ pub fn poll_infantry_controls(
             };
             if trigger_fire
                 && inf.fire_cooldown_s <= 0.0
+                && inf.draw_elapsed_s >= 0.70
                 && !reloading
                 && !is_obstruction_fire_blocked(inf.obstruction_01)
                 && let Some((ptf, _)) = player_info
             {
-                if ws.chamber_ammo_id == 0 && ws.mag_count == 0 {
+                if ws.chamber_ammo_id == 0 {
                     inf.fire_cooldown_s = 0.25;
                     inf.show_toast("CLICK — EMPTY", [1.0, 0.35, 0.28, 1.0]);
                     sound_requests.write(PlaySoundRequest {

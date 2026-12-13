@@ -3,7 +3,7 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 
 use bevy::app::ScheduleRunnerPlugin;
@@ -15,14 +15,19 @@ use bevy::prelude::*;
 use bevy::render::RenderPlugin;
 use bevy::render::render_resource::WgpuFeatures;
 use bevy::render::settings::WgpuSettings;
-use bevy::window::{ExitCondition, MonitorSelection, WindowPosition, WindowResolution};
+use bevy::window::{
+    CompositeAlphaMode, ExitCondition, MonitorSelection, WindowPosition, WindowResolution,
+};
 use bevy::winit::WinitPlugin;
 use mcrs_minecraft_assets::packs::PackRoots;
 use mcrs_minecraft_client::config::{Knobs, MAX_VIEW_DISTANCE, TerrainLimits};
+use mcrs_minecraft_client::game_directory::{GameDirectory, Platform};
 use mcrs_minecraft_client::{
     ClientCorePlugins, ClientPlugins, ClientTerrainPlugin, offscreen, screenshot, sky, vanilla,
     window_options,
 };
+use mcrs_minecraft_client_gui::menu_plugin::MenuPlugin;
+use mcrs_minecraft_client_gui::menu_screens_plugin::MenuScreensPlugin;
 use mcrs_minecraft_client_world::asset_source::asset_source;
 use mcrs_minecraft_client_world::local_player;
 use mcrs_minecraft_client_world::player;
@@ -35,6 +40,7 @@ use mcrs_minecraft_mesh::SECTION_SIZE;
 use mcrs_minecraft_network::client::{ClientNetworkPlugin, JoinRequest};
 use sector0_client::audio::Sector0AudioPlugin;
 use sector0_client::infantry::Sector0InfantryPlugin;
+use sector0_client::menu::Sector0MenuPlugin;
 use sector0_client::protocol_bridge::{SECTOR0_GAME_CLIENTBOUND, Sector0ProtocolPlugin};
 use sector0_client::qa_bridge::Sector0QaBridgePlugin;
 use sector0_client::render::Sector0GraphicsPlugin;
@@ -43,9 +49,10 @@ use sector0_client::tactical::radio_ew::Sector0ServerIp;
 use sector0_client::vehicle::Sector0VehiclePlugin;
 
 struct CliArgs {
-    server: String,
+    server: Option<String>,
     username: String,
-    view_distance: u8,
+    view_distance: Option<u8>,
+    options_file: Option<PathBuf>,
     offscreen: Option<UVec2>,
     qa_port: Option<u16>,
     muted: bool,
@@ -55,9 +62,10 @@ struct CliArgs {
 
 impl CliArgs {
     fn parse() -> Self {
-        let mut server = "127.0.0.1:25565".to_owned();
+        let mut server = None;
         let mut username = "Player375".to_owned();
-        let mut view_distance: u8 = 8;
+        let mut view_distance: Option<u8> = None;
+        let mut options_file = None;
         let mut offscreen = None;
         let mut qa_port = std::env::var("SECTOR0_QA_PORT")
             .ok()
@@ -71,7 +79,7 @@ impl CliArgs {
             match arg.as_str() {
                 "--server" => {
                     if let Some(v) = args.next() {
-                        server = v;
+                        server = Some(v);
                     }
                 }
                 "--username" => {
@@ -83,7 +91,12 @@ impl CliArgs {
                     if let Some(v) = args.next()
                         && let Ok(parsed) = v.parse::<u8>()
                     {
-                        view_distance = parsed.clamp(2, 32);
+                        view_distance = Some(parsed.clamp(2, MAX_VIEW_DISTANCE));
+                    }
+                }
+                "--options-file" => {
+                    if let Some(v) = args.next() {
+                        options_file = Some(PathBuf::from(v));
                     }
                 }
                 "--offscreen" => {
@@ -127,6 +140,7 @@ impl CliArgs {
             server,
             username,
             view_distance,
+            options_file,
             offscreen,
             qa_port,
             muted,
@@ -196,22 +210,38 @@ fn terrain_limits(view_distance: u8) -> TerrainLimits {
     }
 }
 
+fn default_options_file() -> Option<PathBuf> {
+    GameDirectory::pick(Platform::current(), |key| std::env::var_os(key))
+        .map(|gd| gd.options_file())
+}
+
 fn main() -> AppExit {
     let cli = CliArgs::parse();
-    let Some(server_addr) = resolve_server_addr(&cli.server) else {
-        eprintln!("error: could not resolve server address '{}'", cli.server);
-        return AppExit::error();
+    let server_addr = match cli.server.as_deref() {
+        Some(raw) => match resolve_server_addr(raw) {
+            Some(addr) => Some(addr),
+            None => {
+                eprintln!("error: could not resolve server address '{raw}'");
+                return AppExit::error();
+            }
+        },
+        None => None,
     };
 
-    let mut knob_pairs: Vec<(String, String)> = vec![
-        ("SERVER".to_owned(), cli.server.clone()),
-        ("USERNAME".to_owned(), cli.username.clone()),
-        ("VIEW_DISTANCE".to_owned(), cli.view_distance.to_string()),
-    ];
+    let options_file = cli.options_file.clone().or_else(default_options_file);
+    let mut knob_pairs: Vec<(String, String)> = vec![("USERNAME".to_owned(), cli.username.clone())];
+    if let Some(ref srv) = cli.server {
+        knob_pairs.push(("SERVER".to_owned(), srv.clone()));
+    }
+    // Pass `VIEW` (not `VIEW_DISTANCE`) only when explicitly requested on CLI so persisted
+    // `options.json` view distance (including 50 chunks) is respected across restarts.
+    if let Some(vd) = cli.view_distance {
+        knob_pairs.push(("VIEW".to_owned(), vd.to_string()));
+    }
     if let Some(size) = cli.offscreen {
         knob_pairs.push(("OFFSCREEN".to_owned(), format!("{}x{}", size.x, size.y)));
     }
-    let knobs = Knobs::new(knob_pairs, false, None);
+    let knobs = Knobs::new(knob_pairs, false, options_file);
 
     let data_pack = match mcrs_minecraft_client_jar::vanilla_data(
         &mcrs_minecraft_client_jar::ClientJar::InstalledOrDownloaded,
@@ -258,11 +288,15 @@ fn main() -> AppExit {
         .set(LogPlugin::default())
         .set(WindowPlugin {
             primary_window: Some(Window {
-                title: format!("Sector-0 Rust Client Spike — {}", cli.server),
-                mode: window_options::window_mode(false),
+                title: match cli.server.as_deref() {
+                    Some(s) => format!("Sector-0 Rust Client — {s}"),
+                    None => "Sector-0 Rust Client".to_owned(),
+                },
+                mode: window_options::window_mode(knobs.fullscreen()),
                 position: WindowPosition::Centered(MonitorSelection::Primary),
                 resolution: window_resolution,
-                present_mode: window_options::present_mode(false),
+                present_mode: window_options::present_mode(knobs.vsync()),
+                composite_alpha_mode: CompositeAlphaMode::Opaque,
                 ..default()
             }),
             exit_condition: if cli.offscreen.is_some() {
@@ -313,11 +347,15 @@ fn main() -> AppExit {
         app.add_plugins(offscreen::OffscreenPlugin);
     }
 
-    let join = Some(JoinRequest {
-        server: server_addr,
+    let effective_vd = cli
+        .view_distance
+        .unwrap_or_else(|| knobs.view_distance())
+        .clamp(2, MAX_VIEW_DISTANCE);
+    let join = server_addr.map(|server| JoinRequest {
+        server,
         username: cli.username.clone(),
         profile_id: None,
-        view_distance: cli.view_distance,
+        view_distance: effective_vd,
     });
 
     app.add_plugins(
@@ -335,17 +373,27 @@ fn main() -> AppExit {
             }),
     );
 
-    // Minimal HUD only — deliberately omit vanilla health/food/death/mob UI plugins.
+    // Enable native mcrs pause/options/video/controls menus + 36-slot inventory screen,
+    // while keeping Sector-0's custom HUD instead of vanilla hearts/food.
     app.init_resource::<mcrs_minecraft_client_world::screen::Screen>()
         .add_plugins((
             mcrs_minecraft_client_gui::hud_visibility::HudVisibilityPlugin,
             mcrs_minecraft_client_gui::crosshair::CrosshairPlugin,
+            mcrs_minecraft_client_gui::inventory_clicks::InventoryClicksPlugin,
+            mcrs_minecraft_client_gui::creative_screen_plugin::CreativeScreenPlugin,
+            mcrs_minecraft_client_gui::inventory_figure::InventoryFigurePlugin,
             mcrs_minecraft_client_gui::chat_input::ChatScreenPlugin,
             mcrs_minecraft_client_gui::chat::ChatDrawPlugin,
+            MenuPlugin,
+            MenuScreensPlugin {
+                preselected_world: None,
+                utc_offset: time::UtcOffset::UTC,
+                singleplayer: false,
+            },
         ))
         .insert_resource(AdvanceTime(true))
         .insert_resource(WeatherLevel::default())
-        .add_plugins(ClientTerrainPlugin(terrain_limits(cli.view_distance)));
+        .add_plugins(ClientTerrainPlugin(terrain_limits(MAX_VIEW_DISTANCE)));
 
     // Sector-0 native Rust subsystems (zero fork of mcrs!).
     let assets_root = cli.workspace_root.join("assets");
@@ -358,8 +406,18 @@ fn main() -> AppExit {
         .join("sector0")
         .join("sounds");
 
-    app.insert_resource(Sector0ServerIp(server_addr.ip()))
+    let initial_ip = server_addr
+        .map(|s| s.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    app.insert_resource(Sector0ServerIp(initial_ip))
         .add_plugins((
+            Sector0MenuPlugin {
+                default_server: cli
+                    .server
+                    .clone()
+                    .unwrap_or_else(|| "127.0.0.1:25565".to_owned()),
+                default_username: cli.username.clone(),
+            },
             Sector0ProtocolPlugin,
             Sector0VehiclePlugin {
                 assets_root: Some(assets_root.clone()),

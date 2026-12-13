@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -11,19 +12,32 @@ use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 use mcrs_minecraft_block::definition::Blocks;
 use mcrs_minecraft_client::camera::PlayerCamera;
+use mcrs_minecraft_client::config::MAX_VIEW_DISTANCE;
+use mcrs_minecraft_client_options::ClientOptions;
 use mcrs_minecraft_client_world::column_store::ColumnStore;
+use mcrs_minecraft_client_world::joined_game::JoinedGame;
 use mcrs_minecraft_client_world::local_player::LookOverride;
 use mcrs_minecraft_client_world::player::Player;
-use mcrs_minecraft_engine_item::Selected;
+use mcrs_minecraft_client_world::player_view::RequestedViewDistance;
+use mcrs_minecraft_engine_item::{Selected, Slots};
 use mcrs_minecraft_engine_world::entity::physics::{Rotation, Transform as PhysicsTransform};
 use mcrs_minecraft_entity_visual::CameraMode;
+use mcrs_minecraft_item_component::{Count, CustomData, Kind};
+use mcrs_minecraft_nbt::tag::NbtTag;
 use mcrs_minecraft_network::client::ClientConnection;
 use mcrs_minecraft_protocol::WritePacket;
-use mcrs_minecraft_protocol_game::serverbound::ServerboundChatCommand;
+use mcrs_minecraft_protocol_game::serverbound::{
+    ServerboundChatCommand, ServerboundSetCarriedItem,
+};
 use serde::{Deserialize, Serialize};
 
 use sector0_protocol::ClientMessage;
-use sector0_protocol::messages::{LrfPingMsg, SeatActionKind, WeaponStateSyncMsg};
+use sector0_protocol::messages::{
+    DeployToggleMsg, EwJammerConfigMsg, GearActionRequestMsg, IndirectAimRequestMsg,
+    IndirectFireOrderMsg, LrfPingMsg, MapTileRequestEntry, MapTilesRequestMsg,
+    RadioDeviceControlMsg, RadioPttStateMsg, SeatActionKind, UavCameraSwitchMsg,
+    UavEquipmentActionMsg, WeaponActionRequestMsg, WeaponFireRequestMsg, WeaponStateSyncMsg,
+};
 use sector0_weapons::PlayerStance;
 
 use crate::audio::{AudioMetrics, PlaySoundRequest};
@@ -33,6 +47,7 @@ use crate::infantry::state::{
     InfantryControlState, medical_state_should_show_hud, sample_injured_medical_state,
     tactical_mode_from_u8, tactical_mode_label,
 };
+use crate::menu::Sector0MenuState;
 use crate::protocol_bridge::{Sector0ClientWorldState, send_sector0_client_message};
 use crate::render::atmosphere::Sector0AtmosphereState;
 use crate::render::config::{OpticsMode, Sector0RenderConfig, Sector0ShaderPreset};
@@ -228,7 +243,90 @@ enum QaCommand {
         #[serde(default = "default_blast_tnt")]
         tnt_kg: f32,
     },
+    ResetFrameStats,
+    ConnectServer {
+        server: String,
+        #[serde(default)]
+        username: Option<String>,
+        #[serde(default)]
+        view_distance: Option<u8>,
+    },
+    Disconnect,
+    SetViewDistance {
+        chunks: u8,
+    },
+    SelectSlot {
+        slot: u8,
+    },
+    WeaponFire {
+        #[serde(default)]
+        ads: Option<bool>,
+    },
+    WeaponAction {
+        action: u8,
+        #[serde(default = "default_neg_one")]
+        preferred_mag_slot: i8,
+    },
+    RadioControl {
+        #[serde(default)]
+        freq_khz: Option<u32>,
+        #[serde(default)]
+        power: Option<bool>,
+        #[serde(default)]
+        ptt: Option<bool>,
+        #[serde(default)]
+        test_tone_hz: Option<f32>,
+        #[serde(default)]
+        ew_active: Option<bool>,
+        #[serde(default)]
+        ew_mode: Option<u8>,
+        #[serde(default)]
+        ew_freq_khz: Option<u32>,
+    },
+    GearAction {
+        action_kind: u8,
+        #[serde(default)]
+        param_a: u8,
+        #[serde(default)]
+        param_b: u8,
+        #[serde(default)]
+        flags: u8,
+        #[serde(default)]
+        open_panel: Option<String>,
+    },
+    ArtilleryAction {
+        action: String,
+        #[serde(default)]
+        vehicle_id: Option<u32>,
+        #[serde(default)]
+        target: Option<[f64; 3]>,
+        #[serde(default)]
+        charge_index: Option<u8>,
+        #[serde(default)]
+        arc: Option<u8>,
+        #[serde(default)]
+        mode: Option<u8>,
+    },
+    UavAction {
+        action: String,
+        #[serde(default)]
+        drone_id: Option<String>,
+        #[serde(default)]
+        uav_id: Option<u32>,
+        #[serde(default)]
+        flir: Option<bool>,
+        #[serde(default)]
+        zoom_idx: Option<u8>,
+        #[serde(default)]
+        payload_id: Option<String>,
+        #[serde(default)]
+        fiber_spool: Option<bool>,
+    },
     Quit,
+}
+
+fn default_neg_one() -> i8 {
+    -1
 }
 
 fn default_blast_tnt() -> f32 {
@@ -274,12 +372,28 @@ struct QaVehicleSummary {
 }
 
 #[derive(Serialize)]
+struct QaHotbarSlotSummary {
+    slot: u8,
+    item_id: String,
+    count: u8,
+    mag_rounds: Option<i32>,
+}
+
+#[derive(Serialize)]
 struct QaStateResponse {
     ok: bool,
     connected: bool,
+    menu_visible: bool,
     frames_rendered: u64,
     avg_frame_ms: f32,
     fps_estimate: f32,
+    frame_samples: usize,
+    frame_ms_mean: f32,
+    frame_ms_p99: f32,
+    fps_mean: f32,
+    fps_1pct_low: f32,
+    loaded_chunks: usize,
+    requested_view_distance: u8,
     sector0_packets_total: u64,
     sector0_decode_errors: u64,
     vehicle_states_received: u64,
@@ -303,9 +417,16 @@ struct QaStateResponse {
     gear: i8,
     reload_progress: f32,
     lrf_distance_m: Option<f32>,
+    mg_mag_ammo: Vec<u16>,
+    mg_reserve_ammo: Vec<u16>,
+    mg_reload_progress: Vec<f32>,
     mcrs_camera_mode: String,
     hotbar_slot: u8,
+    hotbar_items: Vec<QaHotbarSlotSummary>,
     active_weapon_id: Option<String>,
+    weapon_mag_count: u16,
+    weapon_chamber: u8,
+    weapon_reload_state: u8,
     ads_progress: f32,
     stance: String,
     tactical_mode: String,
@@ -316,11 +437,30 @@ struct QaStateResponse {
     xray_active: bool,
     flashlight_active: bool,
     uav_count: usize,
+    uav_ids: Vec<u32>,
     active_uav_feed_id: Option<u32>,
     artillery_map_open: bool,
+    artillery_tiles_cached: usize,
+    artillery_solution_feasible: Option<bool>,
     radio_freq_khz: u32,
+    radio_power: bool,
+    radio_mic_ready: bool,
+    radio_mic_device: Option<String>,
+    radio_tx_packets: u64,
+    radio_rx_packets: u64,
+    radio_rx_voice_packets: u64,
+    radio_rx_jammer_packets: u64,
+    radio_rx_samples_played: u64,
+    radio_rx_active: bool,
+    radio_jammer_01: f32,
     ew_active: bool,
     gear_panel: String,
+    worn_helmet: String,
+    worn_vest: String,
+    worn_backpack: String,
+    backpack_items: usize,
+    remote_weapons_count: usize,
+    remote_gear_count: usize,
     active_casings: usize,
     delayed_sounds_pending: usize,
 }
@@ -344,7 +484,9 @@ struct QaBridgeInbox {
     rx: Arc<Mutex<Receiver<PendingQaRequest>>>,
     frames_rendered: u64,
     ema_frame_ms: f32,
+    frame_ms_ring: VecDeque<f32>,
     burst: Option<ActiveBurstCapture>,
+    qa_shot_seq: u32,
 }
 
 pub struct Sector0QaBridgePlugin {
@@ -408,7 +550,9 @@ impl Plugin for Sector0QaBridgePlugin {
             rx: Arc::new(Mutex::new(rx)),
             frames_rendered: 0,
             ema_frame_ms: 16.67,
+            frame_ms_ring: VecDeque::with_capacity(600),
             burst: None,
+            qa_shot_seq: 1,
         })
         .add_systems(Update, process_qa_requests);
     }
@@ -436,6 +580,26 @@ struct QaInfantryParams<'w, 's> {
     phys: ResMut<'w, SecondaryPhysicsState>,
 }
 
+#[derive(SystemParam)]
+struct QaWorldExtraParams<'w, 's> {
+    columns: Option<Res<'w, ColumnStore>>,
+    blocks: Option<Res<'w, Blocks>>,
+    options: Option<ResMut<'w, ClientOptions>>,
+    req_vd: Option<ResMut<'w, RequestedViewDistance>>,
+    menu: Option<ResMut<'w, Sector0MenuState>>,
+    joined: Query<'w, 's, &'static JoinedGame>,
+    player_slots: Query<'w, 's, &'static Slots, With<Player>>,
+    stacks: Query<
+        'w,
+        's,
+        (
+            Option<&'static Count>,
+            Option<&'static Kind>,
+            Option<&'static CustomData>,
+        ),
+    >,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_qa_requests(
     mut commands: Commands,
@@ -448,13 +612,14 @@ fn process_qa_requests(
     catalog: Res<VehicleSpecCatalog>,
     audio_metrics: Res<AudioMetrics>,
     mut sound_requests: MessageWriter<PlaySoundRequest>,
-    mut connections: Query<&mut ClientConnection>,
+    mut connections: Query<(Entity, &mut ClientConnection)>,
     cameras: Query<&RenderTarget, With<PlayerCamera>>,
     mut player_q: Query<&mut PhysicsTransform, With<Player>>,
-    columns: Option<Res<ColumnStore>>,
-    blocks: Option<Res<Blocks>>,
+    mut extra: QaWorldExtraParams,
     mut exit: MessageWriter<AppExit>,
 ) {
+    let columns = &extra.columns;
+    let blocks = &extra.blocks;
     let render_cfg = &mut render.render_cfg;
     let lights = &mut render.lights;
     let decals = &mut render.decals;
@@ -464,6 +629,10 @@ fn process_qa_requests(
     let dt_ms = time.delta_secs() * 1000.0;
     if dt_ms.is_finite() && dt_ms > 0.0 && dt_ms < 500.0 {
         inbox.ema_frame_ms = inbox.ema_frame_ms * 0.9 + dt_ms * 0.1;
+        if inbox.frame_ms_ring.len() >= 600 {
+            inbox.frame_ms_ring.pop_front();
+        }
+        inbox.frame_ms_ring.push_back(dt_ms);
     }
 
     // Step active sequential PNG burst capture (for smooth high-FPS comparison videos).
@@ -514,12 +683,93 @@ fn process_qa_requests(
                 } else {
                     0.0
                 };
+                let (frame_ms_mean, frame_ms_p99, fps_mean, fps_1pct_low) =
+                    if inbox.frame_ms_ring.is_empty() {
+                        (inbox.ema_frame_ms, inbox.ema_frame_ms, fps, fps)
+                    } else {
+                        let mut sorted: Vec<f32> = inbox.frame_ms_ring.iter().copied().collect();
+                        sorted.sort_by(|a, b| a.total_cmp(b));
+                        let mean = sorted.iter().sum::<f32>() / sorted.len() as f32;
+                        let p99_idx = ((sorted.len() as f32 * 0.99).ceil() as usize)
+                            .saturating_sub(1)
+                            .min(sorted.len() - 1);
+                        let p99 = sorted[p99_idx];
+                        let worst_n = (sorted.len() / 100).max(1);
+                        let worst_mean =
+                            sorted[sorted.len() - worst_n..].iter().sum::<f32>() / worst_n as f32;
+                        (
+                            mean,
+                            p99,
+                            if mean > 0.001 { 1000.0 / mean } else { 0.0 },
+                            if worst_mean > 0.001 {
+                                1000.0 / worst_mean
+                            } else {
+                                0.0
+                            },
+                        )
+                    };
+                let mut hotbar_items = Vec::new();
+                if let Some(slots) = extra.player_slots.iter().next() {
+                    for i in 0..9usize {
+                        if let Some(ent) = slots.get(i)
+                            && let Ok((cnt, kind, cd)) = extra.stacks.get(ent)
+                        {
+                            let mut item_id = String::new();
+                            let mut mag_rounds = None;
+                            if let Some(cd) = cd {
+                                if let Some(s) = cd.0.get_string("sector0_item_id") {
+                                    item_id = s.to_owned();
+                                }
+                                if let Some(NbtTag::ByteArray(bytes)) =
+                                    cd.0.get("sector0_mag_rounds")
+                                {
+                                    mag_rounds =
+                                        Some(bytes.iter().filter(|&&b| b > 0).count() as i32);
+                                } else if let Some(r) = cd.0.get_int("sector0_ammo_count") {
+                                    mag_rounds = Some(r);
+                                }
+                            }
+                            if item_id.is_empty()
+                                && let Some(k) = kind
+                                && k.0 != 0
+                            {
+                                item_id = format!("vanilla_{}", k.0);
+                            }
+                            if !item_id.is_empty() {
+                                hotbar_items.push(QaHotbarSlotSummary {
+                                    slot: i as u8,
+                                    item_id,
+                                    count: cnt.map_or(1, |c| c.get()),
+                                    mag_rounds,
+                                });
+                            }
+                        }
+                    }
+                }
+                let local_pid = extra
+                    .joined
+                    .iter()
+                    .next()
+                    .and_then(|j| u32::try_from(j.player_id).ok());
+                let local_gear = local_pid.and_then(|pid| world_state.player_gear.get(&pid));
+                let active_ws = active_weapon_state(&world_state, &infantry.inf);
+                let seated_rec = ctrl
+                    .seated_vehicle_id
+                    .and_then(|vid| world_state.vehicles.get(&vid));
                 let resp = QaStateResponse {
                     ok: true,
                     connected: !connections.is_empty(),
+                    menu_visible: extra.menu.as_deref().is_some_and(|m| m.visible),
                     frames_rendered: inbox.frames_rendered,
                     avg_frame_ms: inbox.ema_frame_ms,
                     fps_estimate: fps,
+                    frame_samples: inbox.frame_ms_ring.len(),
+                    frame_ms_mean,
+                    frame_ms_p99,
+                    fps_mean,
+                    fps_1pct_low,
+                    loaded_chunks: columns.as_deref().map_or(0, |c| c.len()),
+                    requested_view_distance: extra.req_vd.as_deref().map_or(0, |v| v.0),
                     sector0_packets_total: world_state.received_packets_total,
                     sector0_decode_errors: world_state.decode_errors_total,
                     vehicle_states_received: world_state.vehicle_states_received,
@@ -538,38 +788,33 @@ fn process_qa_requests(
                     seated_seat_id: ctrl.seated_seat_id.clone(),
                     camera_mode: ctrl.camera_mode.as_str().to_owned(),
                     first_person_optics: ctrl.first_person_optics,
-                    zoom_factor: ctrl
-                        .seated_vehicle_id
-                        .and_then(|vid| world_state.vehicles.get(&vid))
+                    zoom_factor: seated_rec
                         .map(|r| ctrl.current_zoom_factor(&catalog, &r.spec_id))
                         .unwrap_or(1.0),
-                    speed_kmh: ctrl
-                        .seated_vehicle_id
-                        .and_then(|vid| world_state.vehicles.get(&vid))
-                        .map(|r| r.speed_kmh())
-                        .unwrap_or(0.0),
-                    gear: ctrl
-                        .seated_vehicle_id
-                        .and_then(|vid| world_state.vehicles.get(&vid))
-                        .map(|r| r.gear)
-                        .unwrap_or(0),
-                    reload_progress: ctrl
-                        .seated_vehicle_id
-                        .and_then(|vid| world_state.vehicles.get(&vid))
-                        .map(|r| r.reload_progress)
-                        .unwrap_or(1.0),
-                    lrf_distance_m: ctrl
-                        .seated_vehicle_id
-                        .and_then(|vid| world_state.vehicles.get(&vid))
-                        .and_then(|r| r.lrf_distance_m),
+                    speed_kmh: seated_rec.map(|r| r.speed_kmh()).unwrap_or(0.0),
+                    gear: seated_rec.map(|r| r.gear).unwrap_or(0),
+                    reload_progress: seated_rec.map(|r| r.reload_progress).unwrap_or(1.0),
+                    lrf_distance_m: seated_rec.and_then(|r| r.lrf_distance_m),
+                    mg_mag_ammo: seated_rec
+                        .map(|r| r.mg_mag_ammo.clone())
+                        .unwrap_or_default(),
+                    mg_reserve_ammo: seated_rec
+                        .map(|r| r.mg_reserve_ammo.clone())
+                        .unwrap_or_default(),
+                    mg_reload_progress: seated_rec
+                        .map(|r| r.mg_reload_progress.clone())
+                        .unwrap_or_default(),
                     mcrs_camera_mode: infantry
                         .cam_mode
                         .as_deref()
                         .map(|m| format!("{m:?}"))
                         .unwrap_or_else(|| "None".to_owned()),
                     hotbar_slot: infantry.selected_q.iter().next().map(|s| s.0).unwrap_or(0),
-                    active_weapon_id: active_weapon_state(&world_state, &infantry.inf)
-                        .map(|w| w.weapon_id.clone()),
+                    hotbar_items,
+                    active_weapon_id: active_ws.map(|w| w.weapon_id.clone()),
+                    weapon_mag_count: active_ws.map_or(0, |w| u16::from(w.mag_count)),
+                    weapon_chamber: active_ws.map_or(0, |w| w.chamber_ammo_id),
+                    weapon_reload_state: active_ws.map_or(0, |w| w.reload_state),
                     ads_progress: infantry.inf.ads_progress_01,
                     stance: format!("{:?}", infantry.inf.stance),
                     tactical_mode: tactical_mode_label(infantry.inf.tactical_mode).to_owned(),
@@ -598,6 +843,7 @@ fn process_qa_requests(
                     xray_active: world_state.latest_xray_hit.is_some(),
                     flashlight_active: lights.infantry_flashlight.is_some(),
                     uav_count: world_state.uavs.len(),
+                    uav_ids: world_state.uavs.keys().copied().collect(),
                     active_uav_feed_id: infantry
                         .uav
                         .qa
@@ -606,9 +852,30 @@ fn process_qa_requests(
                         .map(|u| u.uav_id)
                         .or(infantry.uav.live_feed_uav_id),
                     artillery_map_open: infantry.arty.open,
+                    artillery_tiles_cached: world_state.map_tiles.len(),
+                    artillery_solution_feasible: world_state
+                        .indirect_solution
+                        .as_ref()
+                        .map(|s| s.feasible),
                     radio_freq_khz: infantry.radio.handheld_freq_khz,
+                    radio_power: infantry.radio.handheld_power,
+                    radio_mic_ready: infantry.radio.mic_device_name.is_some(),
+                    radio_mic_device: infantry.radio.mic_device_name.clone(),
+                    radio_tx_packets: infantry.radio.tx_packets_sent,
+                    radio_rx_packets: infantry.radio.rx_packets_received,
+                    radio_rx_voice_packets: infantry.radio.rx_voice_packets,
+                    radio_rx_jammer_packets: infantry.radio.rx_jammer_packets,
+                    radio_rx_samples_played: infantry.radio.rx_samples_played,
+                    radio_rx_active: infantry.radio.rx_active_s > 0.0,
+                    radio_jammer_01: infantry.radio.rx_jammer_01,
                     ew_active: infantry.radio.ew_active,
                     gear_panel: format!("{:?}", infantry.gear_ui.active_panel),
+                    worn_helmet: local_gear.map_or_else(String::new, |g| g.helmet_id.clone()),
+                    worn_vest: local_gear.map_or_else(String::new, |g| g.vest_id.clone()),
+                    worn_backpack: local_gear.map_or_else(String::new, |g| g.backpack_id.clone()),
+                    backpack_items: world_state.backpack.as_ref().map_or(0, |b| b.slots.len()),
+                    remote_weapons_count: world_state.remote_weapon_visuals.len(),
+                    remote_gear_count: world_state.player_gear.len(),
                     active_casings: infantry.phys.casings.len(),
                     delayed_sounds_pending: infantry.phys.delayed_sounds.len(),
                 };
@@ -617,7 +884,7 @@ fn process_qa_requests(
             }
             QaCommand::Command { cmd } => {
                 let clean = cmd.trim_start_matches('/').to_owned();
-                if let Some(mut conn) = connections.iter_mut().next() {
+                if let Some((_, mut conn)) = connections.iter_mut().next() {
                     let pkt = ServerboundChatCommand {
                         command: clean.as_str().into(),
                     };
@@ -762,7 +1029,7 @@ fn process_qa_requests(
                     }
                     ctrl.view_yaw_deg = yaw;
                     ctrl.view_pitch_deg = pitch;
-                    if let Some(mut conn) = connections.iter_mut().next() {
+                    if let Some((_, mut conn)) = connections.iter_mut().next() {
                         sync_player_look_to_server(&mut conn, yaw, pitch);
                     }
                     r#"{"ok":true}"#.to_owned()
@@ -774,7 +1041,7 @@ fn process_qa_requests(
                 vehicle_id,
                 seat_id,
             } => {
-                if let Some(mut conn) = connections.iter_mut().next() {
+                if let Some((_, mut conn)) = connections.iter_mut().next() {
                     if let Some(ptf) = player_q.iter().next() {
                         ctrl.view_yaw_deg = ptf.rotation.yaw();
                         ctrl.view_pitch_deg = ptf.rotation.pitch();
@@ -810,7 +1077,7 @@ fn process_qa_requests(
                 }
             }
             QaCommand::SwitchSeat { step, seat_id } => {
-                if let Some(mut conn) = connections.iter_mut().next() {
+                if let Some((_, mut conn)) = connections.iter_mut().next() {
                     let Some(vid) = ctrl.seated_vehicle_id else {
                         let _ = req.reply.send(qa_err("not seated in vehicle"));
                         continue;
@@ -857,7 +1124,7 @@ fn process_qa_requests(
                 }
             }
             QaCommand::ExitVehicle => {
-                if let Some(mut conn) = connections.iter_mut().next() {
+                if let Some((_, mut conn)) = connections.iter_mut().next() {
                     if let (Some(vid), Some(seat)) =
                         (ctrl.seated_vehicle_id, ctrl.seated_seat_id.clone())
                     {
@@ -951,7 +1218,7 @@ fn process_qa_requests(
                     ctrl.view_pitch_deg = p.clamp(-85.0, 85.0);
                 }
                 if lrf_ping == Some(true)
-                    && let (Some(vid), Some(mut conn)) =
+                    && let (Some(vid), Some((_, mut conn))) =
                         (ctrl.seated_vehicle_id, connections.iter_mut().next())
                 {
                     let live_aim = world_state
@@ -1324,6 +1591,421 @@ fn process_qa_requests(
                     r#"{"ok":true}"#.to_owned()
                 } else {
                     qa_err("non-finite blast wave")
+                }
+            }
+            QaCommand::ResetFrameStats => {
+                inbox.frame_ms_ring.clear();
+                r#"{"ok":true}"#.to_owned()
+            }
+            QaCommand::ConnectServer {
+                server,
+                username,
+                view_distance,
+            } => {
+                if let Some(vd) = view_distance {
+                    let clamped = vd.clamp(2, MAX_VIEW_DISTANCE);
+                    if let Some(opts) = extra.options.as_mut() {
+                        opts.view_distance = Some(clamped);
+                    }
+                    if let Some(req_vd) = extra.req_vd.as_mut() {
+                        req_vd.0 = clamped;
+                    }
+                }
+                if let Some(menu) = extra.menu.as_mut() {
+                    menu.server_input = server;
+                    if let Some(u) = username {
+                        menu.username_input = u;
+                    }
+                    menu.connect_requested = true;
+                    r#"{"ok":true}"#.to_owned()
+                } else {
+                    qa_err("menu state missing")
+                }
+            }
+            QaCommand::Disconnect => {
+                let mut disconnected = 0u32;
+                for (ent, _) in connections.iter() {
+                    commands.entity(ent).despawn();
+                    disconnected += 1;
+                }
+                ctrl.unseat_and_reset();
+                format!(r#"{{"ok":true,"disconnected":{disconnected}}}"#)
+            }
+            QaCommand::SetViewDistance { chunks } => {
+                let clamped = chunks.clamp(2, MAX_VIEW_DISTANCE);
+                if let Some(opts) = extra.options.as_mut() {
+                    opts.view_distance = Some(clamped);
+                }
+                if let Some(req_vd) = extra.req_vd.as_mut() {
+                    req_vd.0 = clamped;
+                }
+                format!(r#"{{"ok":true,"view_distance":{clamped}}}"#)
+            }
+            QaCommand::SelectSlot { slot } => {
+                let s = slot.min(8);
+                if let Some(mut sel) = infantry.selected_q.iter_mut().next() {
+                    sel.0 = s;
+                }
+                if let Some((_, mut conn)) = connections.iter_mut().next() {
+                    let _ = conn
+                        .write_packet_fallible(&ServerboundSetCarriedItem { slot: u16::from(s) });
+                }
+                format!(r#"{{"ok":true,"slot":{s}}}"#)
+            }
+            QaCommand::WeaponFire { ads } => {
+                if let Some(a) = ads {
+                    infantry.inf.ads_held = a;
+                    infantry.inf.qa.force_ads = Some(a);
+                    infantry.inf.ads_progress_01 = if a { 1.0 } else { 0.0 };
+                }
+                if let Some((_, mut conn)) = connections.iter_mut().next() {
+                    let (eye, dir) = player_q
+                        .iter()
+                        .next()
+                        .map(|ptf| {
+                            let eye = [
+                                ptf.translation.x,
+                                ptf.translation.y + 1.62,
+                                ptf.translation.z,
+                            ];
+                            let d = crate::vehicle::control::mc_look_dir(
+                                ptf.rotation.yaw(),
+                                ptf.rotation.pitch(),
+                            )
+                            .normalize_or(glam::Vec3::NEG_Z);
+                            (eye, [d.x, d.y, d.z])
+                        })
+                        .unwrap_or(([0.0, 0.0, 0.0], [0.0, 0.0, -1.0]));
+                    inbox.qa_shot_seq = inbox.qa_shot_seq.wrapping_add(1);
+                    let msg = ClientMessage::WeaponFireRequest(WeaponFireRequestMsg {
+                        shot_seq: inbox.qa_shot_seq,
+                        muzzle_world: eye,
+                        aim_dir: dir,
+                        ads_active: infantry.inf.ads_held || infantry.inf.ads_progress_01 > 0.5,
+                        mounted: infantry.inf.mounted,
+                        obstruction_q: 0,
+                    });
+                    match send_sector0_client_message(&mut conn, &msg) {
+                        Ok(()) => r#"{"ok":true}"#.to_owned(),
+                        Err(e) => qa_err(e),
+                    }
+                } else {
+                    qa_err("not connected")
+                }
+            }
+            QaCommand::WeaponAction {
+                action,
+                preferred_mag_slot,
+            } => {
+                if let Some((_, mut conn)) = connections.iter_mut().next() {
+                    let msg = ClientMessage::WeaponActionRequest(WeaponActionRequestMsg {
+                        action,
+                        preferred_mag_slot,
+                    });
+                    match send_sector0_client_message(&mut conn, &msg) {
+                        Ok(()) => r#"{"ok":true}"#.to_owned(),
+                        Err(e) => qa_err(e),
+                    }
+                } else {
+                    qa_err("not connected")
+                }
+            }
+            QaCommand::RadioControl {
+                freq_khz,
+                power,
+                ptt,
+                test_tone_hz,
+                ew_active,
+                ew_mode,
+                ew_freq_khz,
+            } => {
+                let mut radio_dirty = false;
+                if let Some(f) = freq_khz {
+                    infantry.radio.handheld_freq_khz = clamp_radio_freq_khz(f);
+                    radio_dirty = true;
+                }
+                if let Some(p) = power {
+                    infantry.radio.handheld_power = p;
+                    radio_dirty = true;
+                }
+                if let Some(hz) = test_tone_hz {
+                    infantry.radio.qa_test_tone_hz = if hz > 20.0 { Some(hz) } else { None };
+                }
+                if let Some(tx) = ptt {
+                    infantry.radio.qa_ptt_override = Some(tx);
+                }
+                let mut ew_dirty = false;
+                if let Some(em) = ew_mode {
+                    infantry.radio.ew_jam_mode = em.min(2);
+                    infantry.radio.ew_bandwidth_khz = ew_bandwidth_for_mode(em);
+                    ew_dirty = true;
+                }
+                if let Some(ef) = ew_freq_khz {
+                    infantry.radio.ew_center_freq_khz = clamp_radio_freq_khz(ef);
+                    ew_dirty = true;
+                }
+                if let Some(ea) = ew_active {
+                    infantry.radio.ew_active = ea;
+                    ew_dirty = true;
+                }
+                if let Some((_, mut conn)) = connections.iter_mut().next() {
+                    if radio_dirty {
+                        let _ = send_sector0_client_message(
+                            &mut conn,
+                            &ClientMessage::RadioDeviceControl(RadioDeviceControlMsg {
+                                target: 0,
+                                vehicle_id: 0,
+                                power_on: infantry.radio.handheld_power,
+                                freq_khz: infantry.radio.handheld_freq_khz,
+                                volume_01: infantry.radio.handheld_vol_01,
+                                squelch_on: infantry.radio.handheld_squelch,
+                                scan_request: false,
+                            }),
+                        );
+                    }
+                    if let Some(tx) = ptt {
+                        let _ = send_sector0_client_message(
+                            &mut conn,
+                            &ClientMessage::RadioPttState(RadioPttStateMsg { transmitting: tx }),
+                        );
+                    }
+                    if ew_dirty {
+                        let _ = send_sector0_client_message(
+                            &mut conn,
+                            &ClientMessage::EwJammerConfig(EwJammerConfigMsg {
+                                jammer_id: 0,
+                                active: infantry.radio.ew_active,
+                                jam_mode: infantry.radio.ew_jam_mode,
+                                center_freq_khz: infantry.radio.ew_center_freq_khz,
+                                bandwidth_khz: infantry.radio.ew_bandwidth_khz,
+                            }),
+                        );
+                    }
+                }
+                r#"{"ok":true}"#.to_owned()
+            }
+            QaCommand::GearAction {
+                action_kind,
+                param_a,
+                param_b,
+                flags,
+                open_panel,
+            } => {
+                if let Some(pan) = open_panel {
+                    infantry.gear_ui.active_panel = match pan.to_ascii_lowercase().as_str() {
+                        "plate" | "gear" => GearPanelKind::PlateCarrier,
+                        "backpack" | "pack" => GearPanelKind::Backpack,
+                        _ => GearPanelKind::None,
+                    };
+                    infantry.gear_ui.qa = Default::default();
+                }
+                if let Some((_, mut conn)) = connections.iter_mut().next() {
+                    let msg = ClientMessage::GearActionRequest(GearActionRequestMsg {
+                        action_kind,
+                        param_a,
+                        param_b,
+                        flags,
+                    });
+                    match send_sector0_client_message(&mut conn, &msg) {
+                        Ok(()) => r#"{"ok":true}"#.to_owned(),
+                        Err(e) => qa_err(e),
+                    }
+                } else {
+                    qa_err("not connected")
+                }
+            }
+            QaCommand::ArtilleryAction {
+                action,
+                vehicle_id,
+                target,
+                charge_index,
+                arc,
+                mode,
+            } => {
+                let vid = vehicle_id.or(ctrl.seated_vehicle_id).unwrap_or(0);
+                if let Some(t) = target {
+                    infantry.arty.target_world = t;
+                    infantry.arty.center_x = t[0];
+                    infantry.arty.center_z = t[2];
+                }
+                if let Some(c) = charge_index {
+                    infantry.arty.charge_index = c;
+                }
+                if let Some(a) = arc {
+                    infantry.arty.arc = a;
+                }
+                if let Some(m) = mode {
+                    infantry.arty.fire_mode = m;
+                }
+                let Some((_, mut conn)) = connections.iter_mut().next() else {
+                    let _ = req.reply.send(qa_err("not connected"));
+                    continue;
+                };
+                let res = match action.as_str() {
+                    "open_map" => {
+                        infantry.arty.open = true;
+                        infantry.arty.qa = Default::default();
+                        let cx = (infantry.arty.center_x / 64.0).floor() as i32;
+                        let cz = (infantry.arty.center_z / 64.0).floor() as i32;
+                        let mut tiles = Vec::new();
+                        for dz in -1..=1 {
+                            for dx in -1..=1 {
+                                tiles.push(MapTileRequestEntry {
+                                    tile_x: cx + dx,
+                                    tile_z: cz + dz,
+                                    known_revision: 0,
+                                });
+                            }
+                        }
+                        send_sector0_client_message(
+                            &mut conn,
+                            &ClientMessage::MapTilesRequest(MapTilesRequestMsg { tiles }),
+                        )
+                    }
+                    "close_map" => {
+                        infantry.arty.open = false;
+                        Ok(())
+                    }
+                    "deploy" => send_sector0_client_message(
+                        &mut conn,
+                        &ClientMessage::DeployToggle(DeployToggleMsg {
+                            vehicle_id: vid,
+                            deploy: true,
+                        }),
+                    ),
+                    "aim" => send_sector0_client_message(
+                        &mut conn,
+                        &ClientMessage::IndirectAimRequest(IndirectAimRequestMsg {
+                            vehicle_id: vid,
+                            mode: infantry.arty.fire_mode,
+                            arc: infantry.arty.arc,
+                            charge_index: infantry.arty.charge_index,
+                            mrsi_rounds: 3,
+                            salvo_count: 2,
+                            zone_radius_m: 15.0,
+                            target_a: infantry.arty.target_world,
+                            target_b: None,
+                            extra_targets: Vec::new(),
+                        }),
+                    ),
+                    "execute" => send_sector0_client_message(
+                        &mut conn,
+                        &ClientMessage::IndirectFireOrder(IndirectFireOrderMsg {
+                            vehicle_id: vid,
+                            action: 0,
+                        }),
+                    ),
+                    "cancel" => send_sector0_client_message(
+                        &mut conn,
+                        &ClientMessage::IndirectFireOrder(IndirectFireOrderMsg {
+                            vehicle_id: vid,
+                            action: 1,
+                        }),
+                    ),
+                    other => Err(format!("unknown artillery action {other}")),
+                };
+                match res {
+                    Ok(()) => r#"{"ok":true}"#.to_owned(),
+                    Err(e) => qa_err(e),
+                }
+            }
+            QaCommand::UavAction {
+                action,
+                drone_id,
+                uav_id,
+                flir,
+                zoom_idx,
+                payload_id,
+                fiber_spool,
+            } => {
+                if let Some(fl) = flir {
+                    infantry.uav.flir_active = fl;
+                }
+                if let Some(z) = zoom_idx {
+                    infantry.uav.zoom_index = z;
+                }
+                let Some((_, mut conn)) = connections.iter_mut().next() else {
+                    let _ = req.reply.send(qa_err("not connected"));
+                    continue;
+                };
+                let (eye, dir) = player_q
+                    .iter()
+                    .next()
+                    .map(|ptf| {
+                        let d = crate::vehicle::control::mc_look_dir(
+                            ptf.rotation.yaw(),
+                            ptf.rotation.pitch(),
+                        )
+                        .normalize_or(glam::Vec3::NEG_Z);
+                        (
+                            [
+                                ptf.translation.x,
+                                ptf.translation.y + 1.62,
+                                ptf.translation.z,
+                            ],
+                            [d.x, d.y, d.z],
+                        )
+                    })
+                    .unwrap_or(([0.0, -58.0, 0.0], [0.0, 0.0, -1.0]));
+                let res = match action.as_str() {
+                    "hand_launch_puma" => send_sector0_client_message(
+                        &mut conn,
+                        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+                            action: 2,
+                            target_uav_id: 0,
+                            eye_pos: eye,
+                            look_dir: dir,
+                            drone_id: drone_id.unwrap_or_else(|| "rq20_puma".to_owned()),
+                            battery_installed: true,
+                            payload_id: payload_id.unwrap_or_default(),
+                            fiber_spool: fiber_spool.unwrap_or(false),
+                        }),
+                    ),
+                    "launch_quad" => send_sector0_client_message(
+                        &mut conn,
+                        &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+                            action: 3,
+                            target_uav_id: 0,
+                            eye_pos: eye,
+                            look_dir: dir,
+                            drone_id: drone_id.unwrap_or_else(|| "mavic_3t".to_owned()),
+                            battery_installed: true,
+                            payload_id: payload_id.unwrap_or_default(),
+                            fiber_spool: fiber_spool.unwrap_or(false),
+                        }),
+                    ),
+                    "attach_feed" => {
+                        let target = uav_id.or_else(|| world_state.uavs.keys().next().copied());
+                        if let Some(id) = target {
+                            infantry.uav.qa = Default::default();
+                            infantry.uav.live_feed_uav_id = Some(id);
+                            send_sector0_client_message(
+                                &mut conn,
+                                &ClientMessage::UavCameraSwitch(UavCameraSwitchMsg {
+                                    action: 0,
+                                    uav_id: id,
+                                }),
+                            )
+                        } else {
+                            Err("no active UAV to attach".to_owned())
+                        }
+                    }
+                    "detach_feed" => {
+                        let prev = infantry.uav.live_feed_uav_id.unwrap_or(0);
+                        infantry.uav.detach_feed();
+                        send_sector0_client_message(
+                            &mut conn,
+                            &ClientMessage::UavCameraSwitch(UavCameraSwitchMsg {
+                                action: 1,
+                                uav_id: prev,
+                            }),
+                        )
+                    }
+                    other => Err(format!("unknown uav action {other}")),
+                };
+                match res {
+                    Ok(()) => r#"{"ok":true}"#.to_owned(),
+                    Err(e) => qa_err(e),
                 }
             }
             QaCommand::Quit => {

@@ -71,7 +71,8 @@ impl Plugin for Sector0VehiclePlugin {
                     reconcile_seat_state,
                     handle_vehicle_feedback_events,
                     project_vehicle_hit_decals,
-                    poll_vehicle_controls,
+                    poll_vehicle_controls
+                        .before(mcrs_minecraft_client_gui::click_state::InventoryClickSystems),
                     sync_vehicle_optics_to_renderer,
                 )
                     .chain(),

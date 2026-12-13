@@ -58,6 +58,8 @@ pub struct ExtractedTacticalHud {
     pub radio_freq_khz: u32,
     pub radio_vol_01: f32,
     pub radio_ptt: bool,
+    pub radio_rx_active: bool,
+    pub radio_jammer_01: f32,
     pub ew_active: bool,
     pub ew_jam_mode: u8,
     pub ew_center_freq_khz: u32,
@@ -87,6 +89,8 @@ impl ExtractedTacticalHud {
             || self.radio_panel_open
             || self.ew_panel_open
             || self.radio_ptt
+            || self.radio_rx_active
+            || self.radio_jammer_01 > 0.05
             || self.gear_panel != GearPanelKind::None
     }
 }
@@ -148,12 +152,88 @@ pub(crate) fn draw_tactical_hud_2d(
         GearPanelKind::MagPacking => draw_mag_packing_panel(b, t, w, h),
         GearPanelKind::None => {}
     }
+    let mut badge_y = 16.0_f32;
+    let badge_right_pad = if t.arty_open { 244.0 } else { 16.0 };
     if t.radio_ptt {
         let txt = format!("TX {:.3} MHZ", t.radio_freq_khz as f32 / 1000.0);
         let pw = txt.len() as f32 * 10.5 + 22.0;
-        b.rect(w - pw - 16.0, 16.0, pw, 26.0, [0.18, 0.04, 0.03, 0.86]);
-        b.rect_outline(w - pw - 16.0, 16.0, pw, 26.0, 1.5, [1.0, 0.30, 0.22, 0.95]);
-        b.text(w - pw - 6.0, 23.0, 1.6, &txt, [1.0, 0.88, 0.84, 1.0]);
+        b.rect(
+            w - pw - badge_right_pad,
+            badge_y,
+            pw,
+            26.0,
+            [0.18, 0.04, 0.03, 0.86],
+        );
+        b.rect_outline(
+            w - pw - badge_right_pad,
+            badge_y,
+            pw,
+            26.0,
+            1.5,
+            [1.0, 0.30, 0.22, 0.95],
+        );
+        b.text(
+            w - pw - badge_right_pad + 10.0,
+            badge_y + 7.0,
+            1.6,
+            &txt,
+            [1.0, 0.88, 0.84, 1.0],
+        );
+        badge_y += 32.0;
+    }
+    if t.radio_rx_active {
+        let txt = format!("RX {:.3} MHZ", t.radio_freq_khz as f32 / 1000.0);
+        let pw = txt.len() as f32 * 10.5 + 22.0;
+        b.rect(
+            w - pw - badge_right_pad,
+            badge_y,
+            pw,
+            26.0,
+            [0.05, 0.16, 0.08, 0.86],
+        );
+        b.rect_outline(
+            w - pw - badge_right_pad,
+            badge_y,
+            pw,
+            26.0,
+            1.5,
+            [0.34, 0.94, 0.48, 0.95],
+        );
+        b.text(
+            w - pw - badge_right_pad + 10.0,
+            badge_y + 7.0,
+            1.6,
+            &txt,
+            [0.88, 1.0, 0.90, 1.0],
+        );
+        badge_y += 32.0;
+    }
+    if t.radio_jammer_01 > 0.05 {
+        let pct = (t.radio_jammer_01.clamp(0.0, 1.0) * 100.0).round() as u32;
+        let txt = format!("EW JAM {pct}%");
+        let pw = txt.len() as f32 * 10.5 + 22.0;
+        b.rect(
+            w - pw - badge_right_pad,
+            badge_y,
+            pw,
+            26.0,
+            [0.20, 0.13, 0.03, 0.88],
+        );
+        b.rect_outline(
+            w - pw - badge_right_pad,
+            badge_y,
+            pw,
+            26.0,
+            1.5,
+            [1.0, 0.72, 0.18, 0.96],
+        );
+        b.text(
+            w - pw - badge_right_pad + 10.0,
+            badge_y + 7.0,
+            1.6,
+            &txt,
+            [1.0, 0.92, 0.72, 1.0],
+        );
     }
 }
 
@@ -1073,7 +1153,7 @@ fn draw_backpack_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, _h: f
     let cap = t
         .backpack
         .as_ref()
-        .map(|bp| usize::from(bp.capacity.clamp(6, 24)))
+        .map(|bp| usize::from(bp.capacity.clamp(6, 30)))
         .unwrap_or(18);
     let rows = cap.div_ceil(cols);
     let pw = cols as f32 * (cell + gap) + 24.0;

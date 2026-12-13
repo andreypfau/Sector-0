@@ -17,10 +17,15 @@ use sector0_protocol::messages::{
     EwJammerConfigMsg, EwJammerMountActionMsg, JammedBand, RadioDeviceControlMsg, RadioPttStateMsg,
     RadioSpectrumSnapshotMsg, RadioUdpAuthRequestMsg, SpectrumPeak,
 };
+use sector0_radio::adpcm::{ImaAdpcmState, encode_frame_640};
 use sector0_radio::udp_wire::{UdpAudioPacket, encode_udp};
-use sector0_radio::{AUDIO_SAMPLE_RATE_HZ, MAX_UDP_AUDIO_PACKET, ReceiverKind, UdpPacketKind};
+use sector0_radio::{
+    AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE_HZ, MAX_UDP_AUDIO_PACKET, ReceiverKind, UdpPacketKind,
+};
 
-use crate::audio::{PlayPcmFrameRequest, PlaySoundRequest, decode_udp_radio_rx_frame};
+use crate::audio::{
+    MicCaptureHandle, PlayPcmFrameRequest, PlaySoundRequest, decode_udp_radio_rx_frame_ex,
+};
 use crate::infantry::state::InfantryControlState;
 use crate::protocol_bridge::{Sector0ClientWorldState, send_sector0_client_message};
 use crate::tactical::artillery::ArtilleryMapState;
@@ -72,6 +77,23 @@ pub struct RadioEwState {
     pub udp_keepalive_s: f32,
     pub udp_seq: u32,
     udp_socket: Option<UdpSocket>,
+    mic: Option<MicCaptureHandle>,
+    pub mic_init_attempted: bool,
+    pub mic_device_name: Option<String>,
+    pub mic_error: Option<String>,
+    tx_pcm_buf: Vec<i16>,
+    adpcm_tx: ImaAdpcmState,
+    pub tx_packets_sent: u64,
+    pub rx_packets_received: u64,
+    pub rx_voice_packets: u64,
+    pub rx_jammer_packets: u64,
+    pub rx_samples_played: u64,
+    pub rx_active_s: f32,
+    pub rx_jammer_01: f32,
+    pub qa_ptt_override: Option<bool>,
+    pub qa_test_tone_hz: Option<f32>,
+    qa_tone_phase: f32,
+    rx_rng_seed: u32,
     pub qa: QaRadioEwPreview,
 }
 
@@ -90,11 +112,35 @@ impl Default for RadioEwState {
             ew_center_freq_khz: 88_000,
             ew_bandwidth_khz: 1_000,
             udp_auth_sent: false,
-            udp_keepalive_s: 0.0,
+            udp_keepalive_s: 2.0,
             udp_seq: 0,
             udp_socket: None,
+            mic: None,
+            mic_init_attempted: false,
+            mic_device_name: None,
+            mic_error: None,
+            tx_pcm_buf: Vec::with_capacity(AUDIO_FRAME_SAMPLES * 4),
+            adpcm_tx: ImaAdpcmState::default(),
+            tx_packets_sent: 0,
+            rx_packets_received: 0,
+            rx_voice_packets: 0,
+            rx_jammer_packets: 0,
+            rx_samples_played: 0,
+            rx_active_s: 0.0,
+            rx_jammer_01: 0.0,
+            qa_ptt_override: None,
+            qa_test_tone_hz: None,
+            qa_tone_phase: 0.0,
+            rx_rng_seed: 0x5E04_7711,
             qa: QaRadioEwPreview::default(),
         }
+    }
+}
+
+impl RadioEwState {
+    #[must_use]
+    pub fn mic_ready(&self) -> bool {
+        self.mic.is_some()
     }
 }
 
@@ -187,14 +233,61 @@ pub fn poll_radio_ew_controls(
         .next()
         .and_then(|j| u32::try_from(j.player_id).ok());
 
-    // Sync authoritative handheld radio & carried EW jammer state when not actively editing panels.
+    // Decay HUD RX/jammer indicators smoothly.
+    radio.rx_active_s = (radio.rx_active_s - dt).max(0.0);
+    if radio.rx_active_s <= 0.01 {
+        let spec_jam = world_state
+            .radio_spectrum
+            .as_ref()
+            .map(|s| s.jammer_01.clamp(0.0, 1.0))
+            .unwrap_or(0.0);
+        radio.rx_jammer_01 = spec_jam;
+    }
+
+    // Lazily initialize default host microphone once connected.
+    if local_id.is_some() && !radio.mic_init_attempted {
+        radio.mic_init_attempted = true;
+        match MicCaptureHandle::try_start_default() {
+            Ok(mic) => {
+                tracing::info!("sector0 radio microphone initialized: {}", mic.device_name);
+                radio.mic_device_name = Some(mic.device_name.clone());
+                radio.mic = Some(mic);
+            }
+            Err(err) => {
+                tracing::warn!("sector0 radio microphone unavailable: {err}");
+                radio.mic_error = Some(err);
+            }
+        }
+    }
+
+    // Sync authoritative handheld or vehicle radio & carried EW jammer state when not editing panels.
+    let seated_vid = guard.vehicle_ctrl.seated_vehicle_id;
+    let mut seated_vehicle_has_radio = false;
     if let Some(ref rs) = world_state.radio_state
         && !radio.radio_panel_open
     {
-        radio.handheld_power = rs.handheld_power;
-        radio.handheld_freq_khz = clamp_radio_freq_khz(rs.handheld_freq_khz);
-        radio.handheld_vol_01 = rs.handheld_vol.clamp(0.0, 1.0);
-        radio.handheld_squelch = rs.handheld_squelch;
+        if let Some(vid) = seated_vid
+            && let Some(vr) = rs
+                .nearby_vehicle_radios
+                .iter()
+                .find(|v| v.vehicle_id == vid)
+        {
+            seated_vehicle_has_radio = true;
+            radio.handheld_power = vr.power_on;
+            radio.handheld_freq_khz = clamp_radio_freq_khz(vr.freq_khz);
+            radio.handheld_vol_01 = vr.vol_01.clamp(0.0, 1.0);
+        } else {
+            radio.handheld_power = rs.handheld_power;
+            radio.handheld_freq_khz = clamp_radio_freq_khz(rs.handheld_freq_khz);
+            radio.handheld_vol_01 = rs.handheld_vol.clamp(0.0, 1.0);
+            radio.handheld_squelch = rs.handheld_squelch;
+        }
+    }
+    if let Some(ref scan) = world_state.radio_scan
+        && scan.state == 1
+        && radio.radio_panel_open
+    {
+        radio.handheld_freq_khz = clamp_radio_freq_khz(scan.current_freq_khz);
     }
     if !radio.ew_panel_open
         && let Some(pid) = local_id
@@ -228,26 +321,39 @@ pub fn poll_radio_ew_controls(
     tick_radio_udp_keepalive(dt, ip, &world_state, &mut radio);
     drain_radio_udp_rx(&mut radio, &mut pcm_requests);
 
+    // Push-To-Talk (`LeftAlt` or QA override) + full mic/tone -> IMA-ADPCM -> UDP ClientVoiceTx.
     let screen_open = guard.screens.as_ref().is_some_and(|s| !s.is_empty())
         || guard
             .screen_state
             .as_deref()
             .is_some_and(|s| *s != Screen::None);
-    if screen_open
+    let modal_blocked = screen_open
         || guard.uav.is_live_feed()
         || guard.uav.tablet_open
         || guard.uav.launcher_panel_open
         || guard.arty.open
         || guard.gear_ui.is_open()
-        || guard.inf.med_inspect_open
-    {
-        return;
-    }
+        || guard.inf.med_inspect_open;
 
-    // Push-To-Talk (`LeftAlt`).
-    let want_ptt = keys.pressed(KeyCode::AltLeft) && radio.handheld_power;
+    let radio_present = world_state.radio_state.as_ref().is_none_or(|rs| {
+        if seated_vehicle_has_radio {
+            true
+        } else {
+            rs.handheld_present
+        }
+    });
+    let key_ptt = !modal_blocked && keys.pressed(KeyCode::AltLeft);
+    let want_ptt =
+        (radio.qa_ptt_override.unwrap_or(key_ptt)) && radio.handheld_power && radio_present;
     if want_ptt != radio.ptt_active {
         radio.ptt_active = want_ptt;
+        if want_ptt {
+            radio.tx_pcm_buf.clear();
+            radio.adpcm_tx = ImaAdpcmState::default();
+            if let Some(ref mic) = radio.mic {
+                mic.clear();
+            }
+        }
         if let Some(mut conn) = connections.iter_mut().next() {
             let _ = send_sector0_client_message(
                 &mut conn,
@@ -263,6 +369,13 @@ pub fn poll_radio_ew_controls(
                 "radio/ptt_click_out.ogg".to_owned()
             },
         });
+    }
+    if radio.ptt_active {
+        tick_radio_udp_tx(dt, ip, &world_state, &mut radio);
+    }
+
+    if modal_blocked {
+        return;
     }
 
     // Quick-toggle carried EW Jammer (`;`, on foot only — avoids double-toggling server state).
@@ -577,6 +690,15 @@ pub fn poll_radio_ew_controls(
     }
 }
 
+fn ensure_udp_socket(radio: &mut RadioEwState) {
+    if radio.udp_socket.is_none()
+        && let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
+    {
+        let _ = sock.set_nonblocking(true);
+        radio.udp_socket = Some(sock);
+    }
+}
+
 fn tick_radio_udp_keepalive(
     dt: f32,
     server_ip: IpAddr,
@@ -586,17 +708,12 @@ fn tick_radio_udp_keepalive(
     let Some(sess) = world_state.radio_udp_session else {
         return;
     };
+    ensure_udp_socket(radio);
     radio.udp_keepalive_s += dt;
-    if radio.udp_keepalive_s < 2.0 {
+    if radio.udp_keepalive_s < 1.5 {
         return;
     }
     radio.udp_keepalive_s = 0.0;
-    if radio.udp_socket.is_none()
-        && let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
-    {
-        let _ = sock.set_nonblocking(true);
-        radio.udp_socket = Some(sock);
-    }
     let Some(ref sock) = radio.udp_socket else {
         return;
     };
@@ -622,6 +739,65 @@ fn tick_radio_udp_keepalive(
     }
 }
 
+fn tick_radio_udp_tx(
+    dt: f32,
+    server_ip: IpAddr,
+    world_state: &Sector0ClientWorldState,
+    radio: &mut RadioEwState,
+) {
+    let Some(sess) = world_state.radio_udp_session else {
+        return;
+    };
+    ensure_udp_socket(radio);
+    if let Some(tone_hz) = radio.qa_test_tone_hz {
+        // Deterministic synthetic PCM voice test tone when exercising automated 2-client voice tests.
+        let sr = f32::from(AUDIO_SAMPLE_RATE_HZ);
+        let n = ((dt * sr).round() as usize).clamp(160, AUDIO_FRAME_SAMPLES * 2);
+        let step = std::f32::consts::TAU * tone_hz.clamp(150.0, 3200.0) / sr;
+        for _ in 0..n {
+            let v = (radio.qa_tone_phase.sin() * 14_000.0) as i16;
+            radio.qa_tone_phase = (radio.qa_tone_phase + step) % std::f32::consts::TAU;
+            radio.tx_pcm_buf.push(v);
+        }
+    } else if let Some(ref mic) = radio.mic {
+        mic.drain_into(&mut radio.tx_pcm_buf, AUDIO_FRAME_SAMPLES * 4);
+    }
+
+    while radio.tx_pcm_buf.len() >= AUDIO_FRAME_SAMPLES {
+        let mut frame = [0_i16; AUDIO_FRAME_SAMPLES];
+        for (dst, src) in frame
+            .iter_mut()
+            .zip(radio.tx_pcm_buf.drain(..AUDIO_FRAME_SAMPLES))
+        {
+            *dst = src;
+        }
+        let (adpcm, predictor, step_index) = encode_frame_640(&frame, &mut radio.adpcm_tx);
+        radio.udp_seq = radio.udp_seq.wrapping_add(1);
+        let pkt = UdpAudioPacket {
+            packet_kind: UdpPacketKind::ClientVoiceTx,
+            session_token: sess.session_token,
+            stream_id: 0,
+            seq: radio.udp_seq,
+            freq_khz: radio.handheld_freq_khz,
+            signal_q_u8: 255,
+            detune_u8: 0,
+            jammer_u8: 0,
+            source_flags: 0,
+            receiver_kind: ReceiverKind::OwnHandheld,
+            adpcm_step_index: step_index,
+            adpcm_predictor: predictor,
+            receiver_id: 0,
+            adpcm_payload: Some(adpcm),
+        };
+        if let Some(ref sock) = radio.udp_socket
+            && let Ok(bytes) = encode_udp(&pkt)
+            && sock.send_to(&bytes, (server_ip, sess.udp_port)).is_ok()
+        {
+            radio.tx_packets_sent = radio.tx_packets_sent.saturating_add(1);
+        }
+    }
+}
+
 fn drain_radio_udp_rx(
     radio: &mut RadioEwState,
     pcm_requests: &mut MessageWriter<PlayPcmFrameRequest>,
@@ -632,26 +808,45 @@ fn drain_radio_udp_rx(
     let mut buf = [0u8; MAX_UDP_AUDIO_PACKET];
     let mut combined_samples: Vec<i16> = Vec::new();
     let mut peak_gain = 0.0_f32;
+    let mut rx_any = false;
     for _ in 0..16 {
         let Ok((len, _)) = sock.recv_from(&mut buf) else {
             break;
         };
-        if !radio.handheld_power {
+        let Some(dec) = decode_udp_radio_rx_frame_ex(&buf[..len], &mut radio.rx_rng_seed) else {
+            continue;
+        };
+        // Gate only OwnHandheld on handheld power; VehicleCab and PeerHandheld play independently.
+        if dec.receiver_kind == ReceiverKind::OwnHandheld && !radio.handheld_power {
             continue;
         }
-        if let Some((samples, sig_gain)) = decode_udp_radio_rx_frame(&buf[..len]) {
-            if radio.handheld_squelch && sig_gain < 0.15 {
-                continue;
-            }
-            let gain = (sig_gain * radio.handheld_vol_01).clamp(0.0, 1.0);
-            if gain > 0.01 {
-                combined_samples.extend_from_slice(&samples);
-                peak_gain = peak_gain.max(gain);
+        radio.rx_packets_received = radio.rx_packets_received.saturating_add(1);
+        if dec.jammer_01 >= 0.12 {
+            radio.rx_jammer_01 = radio.rx_jammer_01.max(dec.jammer_01);
+            if dec.signal_q < 0.05 {
+                radio.rx_jammer_packets = radio.rx_jammer_packets.saturating_add(1);
             }
         }
+        if dec.signal_q >= 0.05 {
+            radio.rx_voice_packets = radio.rx_voice_packets.saturating_add(1);
+        }
+        if radio.handheld_squelch && dec.signal_q < 0.15 && dec.jammer_01 < 0.15 {
+            continue;
+        }
+        let gain = (dec.gain * radio.handheld_vol_01).clamp(0.0, 1.0);
+        if gain > 0.01 {
+            combined_samples.extend_from_slice(&dec.samples);
+            peak_gain = peak_gain.max(gain);
+            rx_any = true;
+        }
     }
-    // Concatenate burst UDP frames received in the same tick into one sequential PCM clip (no overlapping playback).
+    if rx_any {
+        radio.rx_active_s = 0.35;
+    }
     if !combined_samples.is_empty() && peak_gain > 0.01 {
+        radio.rx_samples_played = radio
+            .rx_samples_played
+            .saturating_add(combined_samples.len() as u64);
         pcm_requests.write(PlayPcmFrameRequest {
             samples: combined_samples,
             sample_rate_hz: u32::from(AUDIO_SAMPLE_RATE_HZ),

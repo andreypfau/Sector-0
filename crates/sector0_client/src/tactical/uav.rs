@@ -224,7 +224,9 @@ pub fn compute_uav_signal_noise(tel: Option<&FpvLinkTelemetryMsg>, impact_static
         return 0.0;
     };
     if t.fiber_optic {
-        return 0.0;
+        // Intact fiber-optic stays immune to RF jamming, but a snapped filament (`link_q < 0.05`)
+        // must immediately drop to full link-lost static (matches Java & server `uav_plugin.rs:1820`).
+        return if t.link_q < 0.05 { 1.0 } else { 0.0 };
     }
     let link_loss = (1.0 - t.link_q.clamp(0.0, 1.0)).clamp(0.0, 1.0);
     let jam = t.jammer_intensity.clamp(0.0, 1.0);
@@ -651,15 +653,20 @@ pub fn poll_uav_controls(
                 .tablet_target_pos
                 .or_else(|| uav.tablet_waypoints.last().map(|w| [w.x, ppos[1], w.z]))
                 .unwrap_or([uav.tablet_center_x, ppos[1], uav.tablet_center_z]);
-            let launcher_id = uav
-                .active_launcher_id
-                .or_else(|| world_state.uav_launchers.keys().next().copied())
-                .unwrap_or(0);
+            let spec_id = uav.tablet_spec_id();
+            // Hand-launched Puma requires `launcher_id == 0` on server (`uav_plugin.rs:3761`).
+            let launcher_id = if spec_id == "rq20_puma" {
+                0
+            } else {
+                uav.active_launcher_id
+                    .or_else(|| world_state.uav_launchers.keys().next().copied())
+                    .unwrap_or(0)
+            };
             let _ = send_sector0_client_message(
                 &mut conn,
                 &ClientMessage::UavLaunchOrder(UavLaunchOrderMsg {
                     launcher_id,
-                    uav_spec_id: uav.tablet_spec_id().to_owned(),
+                    uav_spec_id: spec_id.to_owned(),
                     terminal_mode: uav.tablet_terminal_mode,
                     default_cruise_alt_m: uav.tablet_cruise_alt_m,
                     dive_angle_deg: 35.0,
@@ -691,7 +698,12 @@ pub fn poll_uav_controls(
                 uav.detach_feed();
                 uav.qa.active_uav = None;
                 uav.qa.telemetry = None;
-            } else if let Some((&first_id, rec)) = world_state.uavs.iter().next() {
+            } else if let Some((&first_id, rec)) = world_state
+                .uavs
+                .iter()
+                .find(|(_, r)| !r.spec_id.contains("shahed"))
+                .or_else(|| world_state.uavs.iter().next())
+            {
                 let _ = send_sector0_client_message(
                     &mut conn,
                     &ClientMessage::UavCameraSwitch(UavCameraSwitchMsg {

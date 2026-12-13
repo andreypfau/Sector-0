@@ -485,9 +485,18 @@ pub fn compute_viewmodel_pose(
         rot.z -= ob * 9.0;
     }
 
-    // Active reload & inspect/melee clip selection (driven by real Bedrock .animation.json!).
+    // Active reload & inspect/melee clip selection (driven by real Bedrock .animation.json & catalog timings!).
     let reload_dip_01 = if reload_state != 0 { 1.0 } else { 0.0 };
-    let reload_dur = if ctrl.reload_is_empty { 2.60 } else { 2.15 };
+    let reload_dur = catalog
+        .weapon_def(weapon_id)
+        .map(|d| {
+            if ctrl.reload_is_empty {
+                d.reload_dry_s.max(0.5)
+            } else {
+                d.reload_tactical_s.max(0.5)
+            }
+        })
+        .unwrap_or(if ctrl.reload_is_empty { 2.60 } else { 2.15 });
     let reload_progress_01 = if reload_state != 0 {
         (ctrl.reload_elapsed_s / reload_dur).clamp(0.0, 1.0)
     } else {
