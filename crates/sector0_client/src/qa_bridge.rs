@@ -98,6 +98,16 @@ impl TryFrom<[f64; 4]> for FlatCameraPose {
     }
 }
 
+/// Only installed by the local offscreen probe. Normal clients use Full.
+#[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum QaFoliage {
+    Off,
+    Static,
+    #[default]
+    Full,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum QaCommand {
@@ -142,6 +152,9 @@ enum QaCommand {
     PlaySound {
         #[serde(default = "default_sound")]
         sound: String,
+    },
+    Foliage {
+        mode: QaFoliage,
     },
     SetPreset {
         preset: String,
@@ -1382,6 +1395,14 @@ fn process_qa_requests(
                     relative_path: sound,
                 });
                 r#"{"ok":true}"#.to_owned()
+            }
+            QaCommand::Foliage { mode } => {
+                if extra.pose_probe.is_none() {
+                    qa_err("requires the local offscreen debug probe")
+                } else {
+                    commands.insert_resource(mode);
+                    r#"{"ok":true}"#.to_owned()
+                }
             }
             QaCommand::SetPreset { preset } => match Sector0ShaderPreset::parse(&preset) {
                 Some(p) => {

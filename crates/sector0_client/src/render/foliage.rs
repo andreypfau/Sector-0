@@ -21,6 +21,7 @@ use mcrs_minecraft_render::{CameraOrigin, WorldPass};
 use mcrs_minecraft_volume::{BlockVolume, LightVolume};
 use mcrs_voxel::{BlockPos, ColumnPos, LocalPos};
 
+use crate::qa_bridge::QaFoliage;
 use super::atmosphere::Sector0AtmosphereState;
 use super::config::{Sector0RenderConfig, Sector0ShaderPreset};
 
@@ -263,6 +264,7 @@ fn rebuild(
 
 #[derive(Resource, Default)]
 struct Extracted {
+    static_preview: bool,
     mask: Vec<u32>,
     cards: Vec<Card>,
     center: IVec3,
@@ -273,6 +275,15 @@ struct Extracted {
 }
 
 impl Extracted {
+    fn preview(&mut self, mode: QaFoliage) {
+        self.static_preview = mode == QaFoliage::Static;
+        match mode {
+            QaFoliage::Off => self.range = 0.,
+            QaFoliage::Static => self.wind = 0.,
+            QaFoliage::Full => {}
+        }
+    }
+
     fn pack(&mut self, cache: &Cache) {
         self.cards.clear();
         self.mask.clear();
@@ -326,11 +337,28 @@ fn extract(main: Res<MainWorld>, mut out: ResMut<Extracted>) {
         main.get_resource::<Sector0AtmosphereState>()
             .map_or(1., |a| 1. + 0.35 * a.rain_level + 0.3 * a.thunder_level)
     };
+    out.preview(main.get_resource::<QaFoliage>().copied().unwrap_or_default());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previews_isolate_foliage_without_changing_the_preset_or_rebuilding_cards() {
+        let mut out = Extracted { range: 46., wind: 1.2, revision: 3, ..Default::default() };
+        out.preview(QaFoliage::default());
+        assert_eq!((out.range, out.wind, out.static_preview), (46., 1.2, false));
+        out.preview(QaFoliage::Static);
+        assert_eq!((out.range, out.wind, out.static_preview), (46., 0., true));
+        out.preview(QaFoliage::Off);
+        assert_eq!(out.range, 0.);
+        assert_eq!(out.revision, 3);
+        out.range = 34.;
+        out.wind = 1.;
+        out.preview(QaFoliage::Full);
+        assert_eq!((out.range, out.wind, out.static_preview), (34., 1., false));
+    }
 
     #[test]
     fn adjacent_negative_sections_pack_to_unique_cells_and_eviction_clears_the_mask() {

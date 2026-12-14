@@ -38,6 +38,7 @@ pub(in crate::render) struct FoliageGpu {
     revision: u64,
     count: u32,
     active: bool,
+    static_preview: bool,
 }
 
 pub(super) fn shader_source() -> String {
@@ -248,6 +249,7 @@ impl FoliageGpu {
             revision: 0,
             count: 0,
             active: false,
+            static_preview: false,
         }
     }
 
@@ -269,7 +271,7 @@ impl FoliageGpu {
         tile: usize,
         vp: [[f32; 4]; 4],
     ) {
-        if !self.active || self.count == 0 || tile >= MAX_SHADOW_TILES {
+        if !self.active || self.static_preview || self.count == 0 || tile >= MAX_SHADOW_TILES {
             return;
         }
         let offset = STRIDE * (1 + tile as u32);
@@ -301,6 +303,7 @@ pub(super) fn prepare(
         return;
     };
     gpu.active = false;
+    gpu.static_preview = data.static_preview;
     let Some(view) = view.filter(|_| active) else {
         return;
     };
