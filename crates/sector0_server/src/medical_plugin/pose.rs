@@ -154,6 +154,7 @@ type PosePlayers<'w, 's> = Query<
     With<Player>,
 >;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn sample(
     runtime: Res<MedicalRuntimeState>,
     mut bodies: ResMut<TreatmentBodies>,
@@ -162,6 +163,10 @@ pub(super) fn sample(
     blocks: Option<Res<Blocks>>,
     broken: Res<TickBrokenBlocks>,
     players: PosePlayers<'_, '_>,
+    subscribed: Query<(&Owner, &Transform), With<crate::net_bridge::AidSubscriber>>,
+    mut packets: bevy_ecs::message::MessageWriter<
+        mcrs_minecraft_engine_shared::OutboundPlayerPacket,
+    >,
 ) {
     let tick = runtime.sync_tick;
     bodies.tick = tick;
@@ -260,6 +265,28 @@ pub(super) fn sample(
                     .motion
                     .patient_face(&body, pos - feet, frame.base.yaw, base.yaw);
             }
+        }
+        // Send only the sampled helper-local contact, never a client-supplied
+        // target. No packets for self-care, released holds or legacy clients.
+        if stop.is_none()
+            && let (Some(patient), Some(face)) = (patient, frame.face)
+            && let Some(&(pos, ..)) = poses.get(&patient)
+            && !subscribed.is_empty()
+        {
+            let frame = sector0_protocol::aid_pose::AidPose {
+                actor,
+                patient,
+                session,
+                elapsed: task.elapsed_ticks(tick),
+                surface: face.w_axis.truncate().to_array(),
+                rotation: glam::Quat::from_mat4(&face).normalize().to_array(),
+                feet_delta: (pos - feet).as_vec3().to_array(),
+            };
+            let nearby = subscribed.iter().filter_map(|(owner, tf)| {
+                let p = glam::DVec3::from_array(tf.translation.to_array());
+                (p.distance_squared(feet) <= super::PEER_VISUAL_RANGE_M.powi(2)).then_some(owner.0)
+            });
+            crate::net_bridge::broadcast_aid(&mut packets, nearby, frame);
         }
         let _sampled = bodies.store(actor, session, frame);
         #[cfg(debug_assertions)]

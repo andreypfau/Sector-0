@@ -1123,6 +1123,7 @@ pub struct MedicalPose<'a> {
 #[derive(Debug)]
 pub struct MedicalTimeline {
     sync: sector0_protocol::MedicalHoldSyncMsg,
+    contact: aid_pose::Track,
     received_ns: i64,
     // Preserve the last visible phase when the previous pair of ticks
     // arrived early. Pay it back within the next two ticks.
@@ -1285,6 +1286,12 @@ impl Sector0ClientWorldState {
         let ahead = (age as f32 / SERVER_TICK_NS as f32).min(2.);
         let elapsed =
             f32::from(m.elapsed_ticks) + ahead + timeline.carried_ticks * (1. - 0.5 * ahead);
+        // The arm and its contact point must use exactly the same presentation tick.
+        let elapsed = if m.target_kind == 1 {
+            self.contact_at(id, now).map_or(elapsed, |s| s.elapsed)
+        } else {
+            elapsed
+        };
         let (fade_age, progress) = match timeline.stopped {
             Some(stop) => (stop.age(now), stop.progress?),
             None => (
@@ -1383,10 +1390,22 @@ impl Sector0ClientWorldState {
             progress: if m.status == 1 { Some(1.) } else { shown },
             settle_ns: 0,
         });
+        let contact = self
+            .medical_timelines
+            .get(&m.entity_id)
+            .filter(|t| {
+                t.sync.session_id == m.session_id
+                    && t.sync.target_id == m.target_id
+                    && t.sync.target_kind == m.target_kind
+                    && t.sync.request_id == m.request_id
+            })
+            .map(|t| t.contact)
+            .unwrap_or_default();
         self.medical_timelines.insert(
             m.entity_id,
             MedicalTimeline {
                 sync: m.clone(),
+                contact,
                 received_ns: now,
                 carried_ticks,
                 stopped,
@@ -1819,6 +1838,8 @@ pub fn send_sector0_client_message(
         .map_err(|err| format!("write ServerboundCustomPayload: {err}"))
 }
 
+mod aid_pose;
+
 pub struct Sector0ProtocolPlugin;
 
 impl Plugin for Sector0ProtocolPlugin {
@@ -1827,6 +1848,7 @@ impl Plugin for Sector0ProtocolPlugin {
             .add_message::<Sector0ServerEvent>()
             .add_observer(on_clientbound_custom_payload)
             .add_observer(on_clientbound_login_reset_world)
+            .add_systems(PostUpdate, aid_pose::subscribe)
             .add_observer(on_respawn_npc_dimension)
             .add_observer(on_clientbound_remove_entities_prune)
             .add_systems(Update, reset_world_on_connection_ended);
@@ -1835,20 +1857,24 @@ impl Plugin for Sector0ProtocolPlugin {
 
 fn on_clientbound_login_reset_world(
     event: On<Received<ClientboundLogin>>,
+    mut commands: Commands,
     mut world_state: ResMut<Sector0ClientWorldState>,
 ) {
     *world_state = Sector0ClientWorldState::default();
     if let Some(pkt) = event.packet() {
         world_state.npc_dimension = pkt.player_spawn_info.dimension.as_str().to_owned();
+        commands.entity(event.entity).insert(aid_pose::Subscribe);
     }
 }
 
 fn on_respawn_npc_dimension(
     event: On<Received<ClientboundRespawn>>,
+    mut commands: Commands,
     mut world_state: ResMut<Sector0ClientWorldState>,
 ) {
     if let Some(pkt) = event.packet() {
         world_state.set_npc_dimension(pkt.player_spawn_info.dimension.as_str());
+        commands.entity(event.entity).insert(aid_pose::Subscribe);
     }
 }
 
@@ -1893,6 +1919,14 @@ fn on_clientbound_custom_payload(
     else {
         return;
     };
+    if raw.channel == aid_pose::CHANNEL {
+        if let Some(frame) = sector0_protocol::aid_pose::AidPose::decode(raw.data.0.0) {
+            state.receive_aid(frame, monotonic_now_ns());
+        } else {
+            state.decode_errors_total = state.decode_errors_total.saturating_add(1);
+        }
+        return;
+    }
     if raw.channel != SECTOR0_CHANNEL {
         return;
     }

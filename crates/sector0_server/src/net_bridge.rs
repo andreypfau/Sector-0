@@ -26,6 +26,11 @@ use sector0_protocol::{ClientMessage, ServerMessage, decode_client, encode_serve
 
 use crate::add_dimension_scoped_plugin;
 
+const AID_CHANNEL: ResourceLocation<'static> = rl!("sector0:aid_pose_v1");
+
+#[derive(bevy_ecs::prelude::Component)]
+pub(crate) struct AidSubscriber;
+
 const SECTOR0_CHANNEL: ResourceLocation<'static> = rl!("sector0:v1");
 
 #[derive(Message, Clone, Debug)]
@@ -92,17 +97,22 @@ pub fn filter_pre_game_all_players_packets(
 fn on_serverbound_custom_payload(
     on: On<Received<ServerboundCustomPayload<'static>>>,
     owners: Query<&Owner>,
+    mut commands: bevy_ecs::prelude::Commands,
     mut writer: MessageWriter<Sector0ClientPacket>,
 ) {
     let Some(ServerboundCustomPayload(common::serverbound::Payload::Raw(raw))) = on.packet() else {
         return;
     };
-    if raw.channel != SECTOR0_CHANNEL {
-        return;
-    }
     let Ok(&Owner(session)) = owners.get(on.entity) else {
         return;
     };
+    if raw.channel == AID_CHANNEL && raw.data.0.0 == sector0_protocol::aid_pose::SUBSCRIBE {
+        commands.entity(on.entity).insert(AidSubscriber);
+        return;
+    }
+    if raw.channel != SECTOR0_CHANNEL {
+        return;
+    }
     match decode_client(raw.data.0.0) {
         Ok(message) => {
             writer.write(Sector0ClientPacket {
@@ -120,12 +130,6 @@ fn on_serverbound_custom_payload(
 static CUSTOM_PAYLOAD_PACKET_ID: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
 
 fn encode_play_custom_payload(msg: &ServerMessage) -> Option<Bytes> {
-    let Some(custom_payload_id) = *CUSTOM_PAYLOAD_PACKET_ID
-        .get_or_init(|| row_of(game_clientbound::NAMES, "custom_payload"))
-    else {
-        bevy_log::error!("clientbound custom_payload packet ID missing");
-        return None;
-    };
     let s0_bytes = match encode_server(msg) {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -133,9 +137,32 @@ fn encode_play_custom_payload(msg: &ServerMessage) -> Option<Bytes> {
             return None;
         }
     };
+    wrap_payload(SECTOR0_CHANNEL, &s0_bytes)
+}
+
+pub(crate) fn broadcast_aid(
+    writer: &mut MessageWriter<OutboundPlayerPacket>,
+    sessions: impl IntoIterator<Item = PlayerSession>,
+    frame: sector0_protocol::aid_pose::AidPose,
+) {
+    let Some(body) = frame.encode().and_then(|b| wrap_payload(AID_CHANNEL, &b)) else {
+        return;
+    };
+    for session in sessions {
+        writer.write(to(session, PacketPayload::OwnEntityState(body.clone())));
+    }
+}
+
+fn wrap_payload(channel: ResourceLocation<'static>, bytes: &[u8]) -> Option<Bytes> {
+    let Some(custom_payload_id) =
+        *CUSTOM_PAYLOAD_PACKET_ID.get_or_init(|| row_of(game_clientbound::NAMES, "custom_payload"))
+    else {
+        bevy_log::error!("clientbound custom_payload packet ID missing");
+        return None;
+    };
     let payload = common::clientbound::Payload::Raw(common::clientbound::CustomPayload {
-        channel: SECTOR0_CHANNEL,
-        data: Bounded(Cow::Owned(RawBytes(&s0_bytes))),
+        channel,
+        data: Bounded(Cow::Owned(RawBytes(bytes))),
     });
     let mut out = BytesMut::new();
     if let Err(err) = VarInt(custom_payload_id).encode((&mut out).writer()) {

@@ -3,6 +3,7 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+pub mod aid_pose;
 pub mod codec;
 pub mod limits;
 pub mod messages;
