@@ -13,11 +13,11 @@ use sector0_protocol::messages::LifeStateKind;
 
 use crate::protocol_bridge::Sector0ClientWorldState;
 use crate::render::atmosphere::Sector0AtmosphereState;
-use crate::render::config::{OpticsMode, Sector0RenderConfig};
+use crate::render::config::{OpticsMode, Sector0RenderConfig, Sector0ShaderPreset};
 use crate::render::depth_copy::Sector0DepthCopy;
 use crate::render::geo_gbuffer::{EntityHeatTarget, draw_geo_forward_off};
 use crate::render::hdr_lighting::{Sector0HdrTarget, run_hdr_lighting};
-use crate::render::shadow_pass::compute_sky_light_dir;
+use crate::render::shadow_pass::ShadowAtlasGpu;
 use crate::render::vfx_pass::run_vfx_pass;
 use crate::render::water_pass::run_water_pass;
 use crate::tactical::uav::{
@@ -47,6 +47,8 @@ fn feed_params(world: &Sector0ClientWorldState, uav: &UavControlState) -> [f32; 
     [mode, loss, tel.jammer_intensity.clamp(0.0, 1.0), 0.0]
 }
 
+mod shafts;
+
 const BLOOM_MIPS: usize = 4;
 
 #[repr(C)]
@@ -62,6 +64,7 @@ struct PostFinalUniforms {
     camera_world_y_time: [f32; 4],
     camera_offset_pad: [f32; 4],
     sun_screen_dir: [f32; 4],
+    sun_shape: [f32; 4],
     feed_horizon: [f32; 4],
     weather_combat: [f32; 4],
     status_fx: [f32; 4],
@@ -118,6 +121,7 @@ pub(crate) fn pack_post_optics_flags_y(
 
 #[derive(Resource)]
 pub(crate) struct PostChainGpu {
+    shafts: shafts::Shafts,
     capillaries: wgpu::TextureView,
     bloom_extract_pipe: wgpu::RenderPipeline,
     bloom_down_pipe: wgpu::RenderPipeline,
@@ -588,6 +592,16 @@ fn create_post_chain_gpu(device: &wgpu::Device, queue: &wgpu::Queue, base: UVec2
                 },
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 8,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
         ],
     });
 
@@ -611,6 +625,7 @@ fn create_post_chain_gpu(device: &wgpu::Device, queue: &wgpu::Queue, base: UVec2
     });
 
     PostChainGpu {
+        shafts: shafts::Shafts::new(device, base),
         capillaries,
         bloom_extract_pipe: mk_bloom("fs_extract", false),
         bloom_down_pipe: mk_bloom("fs_down", false),
@@ -680,6 +695,7 @@ pub(super) fn run_post_chain(
     depth_copy: Option<Res<Sector0DepthCopy>>,
     hdr_target: Option<Res<Sector0HdrTarget>>,
     heat_target: Option<Res<EntityHeatTarget>>,
+    atlas: Option<Res<ShadowAtlasGpu>>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     gpu_opt: Option<ResMut<PostChainGpu>>,
@@ -704,6 +720,7 @@ pub(super) fn run_post_chain(
     };
 
     if gpu.bloom_base_size != depth_copy.size {
+        gpu.shafts.view = shafts::Shafts::target(wgpu_dev, depth_copy.size);
         gpu.bloom_mips = create_bloom_mips(wgpu_dev, depth_copy.size);
         gpu.bloom_base_size = depth_copy.size;
     }
@@ -841,7 +858,15 @@ pub(super) fn run_post_chain(
     );
 
     let (sun_dir, day_factor) = if let Some(sky) = sky.as_deref() {
-        let d = compute_sky_light_dir(Some(sky));
+        let (sin, cos) = sky.uniform.angles[0].sin_cos();
+        let d = if sky
+            .effects
+            .contains(mcrs_minecraft_render::sky::SkyEffects::CELESTIAL)
+        {
+            Vec3::new(-sin, cos, 0.)
+        } else {
+            Vec3::ZERO
+        };
         let day = if !extracted.config.optics.is_active() {
             super::atmosphere::field_daylight(sky.uniform.angles[0], sky.uniform.sky_light[3])
         } else {
@@ -849,22 +874,39 @@ pub(super) fn run_post_chain(
         };
         (d, day)
     } else {
-        (compute_sky_light_dir(None), 1.0)
+        (Vec3::ZERO, 1.0)
     };
 
-    let sun_clip = clip_from_rel * (cam_off + sun_dir * 400.0).extend(1.0);
-    let (sun_uv, sun_vis) = if sun_clip.w > 0.01 {
+    let sun_clip = clip_from_rel * sun_dir.extend(0.);
+    let mut sun_screen_dir = [0.; 4];
+    let mut sun_shape = [0.; 4];
+    if plan.enable_godrays
+        && plan.use_hdr_pipeline
+        && !strategic_map
+        && sun_clip.w > 0.01
+        && atlas.is_some()
+    {
         let ndc = sun_clip.truncate() / sun_clip.w;
         let uv = [ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5];
-        let vis = if (-0.3..=1.3).contains(&uv[0]) && (-0.3..=1.3).contains(&uv[1]) {
-            day_factor
-        } else {
-            0.0
-        };
-        (uv, vis)
-    } else {
-        ([0.5, 0.2], 0.0)
-    };
+        let energy = shafts::strength(
+            uv,
+            sun_dir.y,
+            extracted.atm.rain_level,
+            extracted.atm.wetness,
+        );
+        sun_screen_dir = [uv[0], uv[1], energy, sun_dir.y];
+        let scale = 0.0375 / sun_clip.w;
+        sun_shape = [
+            clip_from_rel.row(0).truncate().length() * scale,
+            clip_from_rel.row(1).truncate().length() * scale,
+            if extracted.config.preset == Sector0ShaderPreset::High {
+                1.
+            } else {
+                0.
+            },
+            0.,
+        ];
+    }
 
     let mut shock_rings = [[0.0_f32; 4]; 4];
     for (slot, ring) in extracted.atm.shock_rings.iter().take(4).enumerate() {
@@ -910,16 +952,8 @@ pub(super) fn run_post_chain(
             cam_off.z,
             if use_hdr_src { 1.0 } else { 0.0 },
         ],
-        sun_screen_dir: [
-            sun_uv[0],
-            sun_uv[1],
-            sun_vis,
-            if plan.enable_godrays && !strategic_map {
-                1.0
-            } else {
-                0.0
-            },
-        ],
+        sun_screen_dir,
+        sun_shape,
         feed_horizon: super::hdr_lighting::feed_horizon(extracted.view_distance_chunks),
         weather_combat: [
             extracted.atm.rain_level,
@@ -956,6 +990,18 @@ pub(super) fn run_post_chain(
     };
     queue.write_buffer(&gpu.final_u_buf, 0, bytemuck::bytes_of(&u));
 
+    if sun_screen_dir[2] > 0.0001
+        && let (Some(hdr), Some(shadows)) = (hdr_target.as_deref(), atlas.as_deref())
+    {
+        gpu.shafts.draw(
+            wgpu_dev,
+            ctx.command_encoder(),
+            &gpu.final_u_buf,
+            &depth_copy.view,
+            &hdr.view,
+            shadows,
+        );
+    }
     let Some((_, final_pipe)) = gpu.final_pipe.as_ref() else {
         return;
     };
@@ -999,6 +1045,10 @@ pub(super) fn run_post_chain(
                 wgpu::BindGroupEntry {
                     binding: 7,
                     resource: wgpu::BindingResource::TextureView(&gpu.capillaries),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(&gpu.shafts.view),
                 },
             ],
         });
@@ -1053,6 +1103,10 @@ pub(super) fn run_post_chain(
                 wgpu::BindGroupEntry {
                     binding: 7,
                     resource: wgpu::BindingResource::TextureView(&gpu.capillaries),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(&gpu.shafts.view),
                 },
             ],
         });

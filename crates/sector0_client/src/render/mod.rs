@@ -145,6 +145,7 @@ mod tests {
             ("lighting", include_str!("../shaders/hdr_lighting.wgsl")),
             ("viewmodel", include_str!("../shaders/viewmodel.wgsl")),
             ("post", post),
+            ("shafts", include_str!("../shaders/shafts.wgsl")),
         ] {
             let module = wgpu::naga::front::wgsl::parse_str(source)
                 .unwrap_or_else(|e| panic!("{name} shader\n{}", e.emit_to_string(source)));

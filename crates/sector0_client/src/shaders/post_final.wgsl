@@ -2,7 +2,8 @@ struct PostFinalUniforms {
     relative_from_clip: mat4x4<f32>,
     camera_world_y_time: vec4<f32>, // x = cam_world_y, y = ground_mist_base_y, z = time_sec, w = day_factor
     camera_offset_pad: vec4<f32>,   // xyz = camera_offset, w = input_is_hdr (1.0 or 0.0)
-    sun_screen_dir: vec4<f32>,      // xy = sun_screen_uv, z = sun_vis (0..1), w = godrays_strength
+    sun_screen_dir: vec4<f32>,      // xy = sun_screen_uv, z = energy, w = elevation
+    sun_shape: vec4<f32>,
     feed_horizon: vec4<f32>,        // xy = horizontal fade interval in blocks
     weather_combat: vec4<f32>,      // x = rain, y = combat_haze, z = blast_dust_veil, w = bloom_strength
     status_fx: vec4<f32>,           // x = concussion, y = medical_desat, z = uav_signal, w = scope_dof
@@ -22,6 +23,7 @@ struct PostFinalUniforms {
 @group(0) @binding(5) var heat_tex: texture_2d<f32>;
 @group(0) @binding(6) var linear_sampler: sampler;
 @group(0) @binding(7) var capillary_tex: texture_2d<f32>;
+@group(0) @binding(8) var shafts_tex: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -185,24 +187,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     let smoke_trans = select(clamp(raw_scene_a, 0.0, 1.0), 1.0, raw_scene_a >= 2.0);
     if (enable_atm && !strategic_map && optics == 0u && u.camera_offset_pad.w > 0.5) {
-        // Volumetric sun shafts (12-tap radial sky-occlusion march).
-        let god_str = u.sun_screen_dir.w * u.sun_screen_dir.z * fg_guard * smoke_trans;
-        if (god_str > 0.005) {
-            let ray_step = (u.sun_screen_dir.xy - in.uv) / 12.0;
-            var march_uv = in.uv;
-            var shaft = 0.0;
-            var decay = 1.0;
-            for (var s = 0u; s < 12u; s = s + 1u) {
-                march_uv = march_uv + ray_step;
-                if (march_uv.x >= 0.0 && march_uv.x <= 1.0 && march_uv.y >= 0.0 && march_uv.y <= 1.0) {
-                    let spx = clamp(vec2<i32>(march_uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
-                    let sd = textureLoad(depth_tex, spx, 0);
-                    shaft = shaft + select(0.0, 1.0, sd <= 0.000001) * decay;
-                }
-                decay = decay * 0.88;
-            }
-            let sun_tint = vec3<f32>(1.15, 0.96, 0.72) * u.camera_world_y_time.w;
-            color = color + sun_tint * (shaft / 12.0) * god_str * 0.36;
+        let energy = u.sun_screen_dir.z;
+        if (energy > 0.0001 && fg_guard > 0.5) {
+            let beam = textureSampleLevel(shafts_tex, linear_sampler, sample_uv, 0.0).r;
+            let tint = mix(vec3<f32>(1.0,0.63,0.35), vec3<f32>(1.0,0.92,0.78), smoothstep(0.06,0.74,u.sun_screen_dir.w));
+            let path = smoothstep(1.25, 16.0, dist_m);
+            color += tint * (beam * energy * path * smoke_trans * 0.34);
         }
     }
 
