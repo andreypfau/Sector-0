@@ -1702,6 +1702,7 @@ pub(crate) fn unloaded_ground_hit(
 
 #[derive(SystemParam)]
 pub struct BallisticsAuxParams<'w> {
+    treatment_bodies: Option<Res<'w, crate::medical_plugin::pose::TreatmentBodies>>,
     intel: Option<Res<'w, TacticalIntelState>>,
     map_atlas: Option<ResMut<'w, MapSurfaceAtlas>>,
     smoke_clouds: Option<ResMut<'w, SmokeClouds>>,
@@ -1955,36 +1956,47 @@ pub fn step_projectiles(
         } else {
             0.0
         };
+        let mut posed_surface = None;
         let mut best_player: Option<(Entity, f64, glam::DVec3, f32, bool)> = None;
-        for (p_entity, _, tf, med, _) in &unseated_players {
+        for (p_entity, owner, tf, med, _) in &unseated_players {
             if med.0.life_state == LifeState::Dead {
                 continue;
             }
             let downed = matches!(med.0.life_state, LifeState::Downed { .. });
             let h = if downed { 0.65 } else { 1.8 };
-            let hit_t = if proj.is_fragment {
-                ray_segment_swept_capsule_hit(
-                    proj.state.prev_pos,
-                    seg_dir,
-                    seg_len,
-                    tf.translation,
-                    h,
-                    0.38,
-                    frag_radius,
-                )
-            } else {
-                ray_segment_capsule_hit(
-                    proj.state.prev_pos,
-                    seg_dir,
-                    seg_len,
-                    tf.translation,
-                    h,
-                    0.38,
-                )
-            };
-            if let Some(t) = hit_t
+            let contact = crate::medical_plugin::pose::avatar_contact(
+                aux.treatment_bodies.as_deref().filter(|_| !downed),
+                player_network_id(owner.0) as u32,
+                glam::DVec3::from_array(tf.translation.to_array()),
+                proj.state.prev_pos,
+                proj.state.pos,
+                || {
+                    if proj.is_fragment {
+                        ray_segment_swept_capsule_hit(
+                            proj.state.prev_pos,
+                            seg_dir,
+                            seg_len,
+                            tf.translation,
+                            h,
+                            0.38,
+                            frag_radius,
+                        )
+                    } else {
+                        ray_segment_capsule_hit(
+                            proj.state.prev_pos,
+                            seg_dir,
+                            seg_len,
+                            tf.translation,
+                            h,
+                            0.38,
+                        )
+                    }
+                },
+            );
+            if let Some((t, surface)) = contact
                 && best_player.as_ref().is_none_or(|(_, pt, _, _, _)| t < *pt)
             {
+                posed_surface = surface;
                 best_player = Some((
                     p_entity,
                     t,
@@ -2229,17 +2241,19 @@ pub fn step_projectiles(
                         let hit_pos = proj.state.prev_pos + seg_dir * t_hit;
                         let (frag_dmg, rha_pen) = calc_frag_dmg_and_pen(t_hit, &mut rng);
                         let s0_yaw = s0_yaw_from_mc_yaw_deg(p_yaw_deg);
-                        let anat = resolve_anatomical_hit_for_stance(
-                            p_foot.to_array(),
-                            s0_yaw,
-                            if p_downed {
-                                PlayerStance::Prone
-                            } else {
-                                PlayerStance::Standing
-                            },
-                            hit_pos.to_array(),
-                            seg_dir.as_vec3().to_array(),
-                        );
+                        let anat = posed_surface.unwrap_or_else(|| {
+                            resolve_anatomical_hit_for_stance(
+                                p_foot.to_array(),
+                                s0_yaw,
+                                if p_downed {
+                                    PlayerStance::Prone
+                                } else {
+                                    PlayerStance::Standing
+                                },
+                                hit_pos.to_array(),
+                                seg_dir.as_vec3().to_array(),
+                            )
+                        });
                         let ball_input = BallisticHitInput {
                             zone: anat.zone,
                             surface_side: anat.surface_side,
@@ -3011,17 +3025,19 @@ pub fn step_projectiles(
             if let Some((p_entity, t_hit, p_foot, p_yaw_deg, p_downed)) = best_player {
                 let hit_pos = proj.state.prev_pos + seg_dir * t_hit;
                 let s0_yaw = s0_yaw_from_mc_yaw_deg(p_yaw_deg);
-                let anat_hit = resolve_anatomical_hit_for_stance(
-                    p_foot.to_array(),
-                    s0_yaw,
-                    if p_downed {
-                        PlayerStance::Prone
-                    } else {
-                        PlayerStance::Standing
-                    },
-                    hit_pos.to_array(),
-                    seg_dir.as_vec3().to_array(),
-                );
+                let anat_hit = posed_surface.unwrap_or_else(|| {
+                    resolve_anatomical_hit_for_stance(
+                        p_foot.to_array(),
+                        s0_yaw,
+                        if p_downed {
+                            PlayerStance::Prone
+                        } else {
+                            PlayerStance::Standing
+                        },
+                        hit_pos.to_array(),
+                        seg_dir.as_vec3().to_array(),
+                    )
+                });
                 // Players must NEVER die or get downed from 1 single MG bullet (even Head = 35 HP
                 // or a simultaneous Coax 7.62 + CROWS 12.7 tap on Thorax = 85 HP); 20mm+ cannons stay lethal.
                 let base_dmg = if proj.shell.caliber_mm >= 20.0 {

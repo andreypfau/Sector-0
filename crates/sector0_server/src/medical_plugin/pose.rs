@@ -63,14 +63,14 @@ impl TreatmentFrame {
 #[derive(Resource, Default)]
 pub struct TreatmentBodies {
     pub tick: u32,
-    pub players: HashMap<u32, TreatmentFrame>,
+    players: HashMap<u32, (TreatmentFrame, Frames)>,
 }
 
 impl TreatmentBodies {
     fn store(&mut self, actor: u32, session: u32, mut frame: TreatmentFrame) -> TreatmentFrame {
         frame.session = session;
         frame.tick = self.tick;
-        if let Some(prev) = self.players.get(&actor)
+        if let Some((prev, _)) = self.players.get(&actor)
             && prev.session == session
             && prev.tick.wrapping_add(1) == self.tick
         {
@@ -85,9 +85,42 @@ impl TreatmentBodies {
                 + (prev.base.crouch - frame.crouch_target)
                     * (-sector0_medical::body_pose::TREATMENT_CROUCH_RATE * dt).exp();
         }
-        self.players.insert(actor, frame);
+        // The standard skin defines the interaction surface for both arm widths.
+        self.players.insert(actor, (frame, frame.frames(false)));
         frame
     }
+}
+
+pub(crate) fn avatar_contact(
+    bodies: Option<&TreatmentBodies>,
+    actor: u32,
+    feet: glam::DVec3,
+    start: glam::DVec3,
+    end: glam::DVec3,
+    rest: impl FnOnce() -> Option<f64>,
+) -> Option<(f64, Option<sector0_medical::AnatomicalHit>)> {
+    // Each dimension publishes a complete pose once per simulation tick.
+    // The world movement envelope remains untouched. A miss in an active
+    // pose must not be re-tested against the stationary avatar.
+    let Some((frame, skin)) =
+        bodies.and_then(|b| b.players.get(&actor).filter(|(f, _)| f.tick == b.tick))
+    else {
+        return rest().map(|t| (t, None));
+    };
+    if frame.feet.distance_squared(feet) > 4. {
+        return rest().map(|t| (t, None));
+    }
+    let from = start - feet;
+    let to = end - feet;
+    let nearest = from.min(to);
+    let farthest = from.max(to);
+    if nearest.max_element() > 3. || farthest.min_element() < -3. {
+        return None;
+    }
+    // Keep the large world offset out of the f32 skin calculation.
+    let (t, hit) =
+        sector0_medical::body_pose::skin_contact(skin, false, from.as_vec3(), to.as_vec3())?;
+    Some((f64::from(t), Some(hit)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -146,13 +179,47 @@ pub(super) fn sample(
             let _ = writeln!(std::io::stdout().lock(), "S0_POSE {data}");
         }
     }
-    bodies.players.retain(|_, frame| frame.tick == tick);
+    bodies.players.retain(|_, (frame, _)| frame.tick == tick);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use sector0_medical::{BodyZone, MedItemKind};
+    #[test]
+    fn use_current_skin_instead_of_rest_bounds_and_expire_it() {
+        let task = TimedTreatment {
+            started_tick: 10,
+            duration_ticks: 60,
+            item: MedItemKind::AsepticBandage,
+            zone: BodyZone::LeftArm,
+            other: false,
+        };
+        let mut bodies = TreatmentBodies {
+            tick: 40,
+            ..Default::default()
+        };
+        let feet = glam::DVec3::new(1_000_000.6, -60., -1_000_000.25);
+        let frame =
+            TreatmentFrame::at(feet, 0., 0., PlayerStance::Prone, task, 40, |_, _, _| false);
+        bodies.store(8, 2, frame);
+        let test = |b: &TreatmentBodies, id, point: glam::DVec3| {
+            avatar_contact(Some(b), id, feet, point - glam::DVec3::X, point, || {
+                Some(0.7)
+            })
+        };
+        let high = feet + glam::DVec3::Y * 1.6;
+        assert!(test(&bodies, 8, high).is_none());
+        let frames = frame.frames(false);
+        let face = feet + (frames[0].w_axis + frames[1].w_axis).truncate().as_dvec3() * 0.5;
+        let (distance, hit) = test(&bodies, 8, face).expect("animated surface");
+        assert!((0.3..1.).contains(&distance));
+        assert_eq!(hit.expect("zone").zone, BodyZone::Head);
+        assert_eq!(test(&bodies, 9, high), Some((0.7, None)));
+        bodies.tick += 1;
+        assert_eq!(test(&bodies, 8, high), Some((0.7, None)));
+    }
+
     #[test]
     fn stance_change_blends_for_same_session_only() {
         let task = TimedTreatment {

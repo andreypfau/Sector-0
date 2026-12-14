@@ -4953,6 +4953,7 @@ struct CachedSmallArmsVehicle {
 
 #[derive(SystemParam)]
 pub(crate) struct SmallArmsWorldAccess<'w, 's> {
+    treatment_bodies: Option<Res<'w, crate::medical_plugin::pose::TreatmentBodies>>,
     dimension: Option<Single<'w, 's, Entity, With<Dimension>>>,
     world: WorldView<'w, 's>,
     blocks: Option<Res<'w, Blocks>>,
@@ -5147,8 +5148,9 @@ pub(crate) fn step_small_arms_bullets(
             }
 
             // 3) Nearest unseated player hit (honoring Prone horizontal OBB & Creative/Spectator guard).
+            let mut posed_surface = None;
             let mut best_player: Option<(Entity, f64)> = None;
-            for (p_entity, _, gm, tf, med, stance, _) in &unseated_players {
+            for (p_entity, owner, gm, tf, med, stance, _) in &unseated_players {
                 if p_entity == bullet.shooter
                     || med.0.life_state == LifeState::Dead
                     || is_invulnerable_gamemode(gm)
@@ -5156,20 +5158,40 @@ pub(crate) fn step_small_arms_bullets(
                     continue;
                 }
                 let foot = DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z);
-                let hit_t = if stance.controller.current == PlayerStance::Prone {
-                    let s0_yaw = s0_yaw_from_mc_yaw_deg(tf.rotation.yaw());
-                    ray_segment_prone_obb_hit(seg_start, seg_dir, seg_len, foot, s0_yaw)
-                } else {
-                    let h = if matches!(med.0.life_state, LifeState::Downed { .. }) {
-                        0.60
-                    } else {
-                        f64::from(stance.controller.current.hitbox_height_m())
-                    };
-                    ray_segment_capsule_hit(seg_start, seg_dir, seg_len, tf.translation, h, 0.36)
-                };
-                if let Some(t) = hit_t
+                let contact = crate::medical_plugin::pose::avatar_contact(
+                    world_access
+                        .treatment_bodies
+                        .as_deref()
+                        .filter(|_| med.0.life_state == LifeState::Alive),
+                    player_network_id(owner.0) as u32,
+                    foot,
+                    seg_start,
+                    seg_end,
+                    || {
+                        if stance.controller.current == PlayerStance::Prone {
+                            let s0_yaw = s0_yaw_from_mc_yaw_deg(tf.rotation.yaw());
+                            ray_segment_prone_obb_hit(seg_start, seg_dir, seg_len, foot, s0_yaw)
+                        } else {
+                            let h = if matches!(med.0.life_state, LifeState::Downed { .. }) {
+                                0.60
+                            } else {
+                                f64::from(stance.controller.current.hitbox_height_m())
+                            };
+                            ray_segment_capsule_hit(
+                                seg_start,
+                                seg_dir,
+                                seg_len,
+                                tf.translation,
+                                h,
+                                0.36,
+                            )
+                        }
+                    },
+                );
+                if let Some((t, surface)) = contact
                     && best_player.is_none_or(|(_, bt)| t < bt)
                 {
+                    posed_surface = surface;
                     best_player = Some((p_entity, t));
                 }
             }
@@ -5379,13 +5401,15 @@ pub(crate) fn step_small_arms_bullets(
                     let hit_pos = seg_start + seg_dir * t_hit;
                     let foot = [tf.translation.x, tf.translation.y, tf.translation.z];
                     let s0_yaw = s0_yaw_from_mc_yaw_deg(tf.rotation.yaw());
-                    let anat = resolve_anatomical_hit_for_stance(
-                        foot,
-                        s0_yaw,
-                        stance.controller.current,
-                        hit_pos.to_array(),
-                        seg_dir.as_vec3().to_array(),
-                    );
+                    let anat = posed_surface.unwrap_or_else(|| {
+                        resolve_anatomical_hit_for_stance(
+                            foot,
+                            s0_yaw,
+                            stance.controller.current,
+                            hit_pos.to_array(),
+                            seg_dir.as_vec3().to_array(),
+                        )
+                    });
                     let ball_input = to_medical_hit_input(
                         &bullet.state,
                         ammo,

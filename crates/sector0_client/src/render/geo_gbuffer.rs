@@ -10,6 +10,7 @@ pub(crate) use fall::npc::Actors as NpcActors;
 mod local;
 mod medicine;
 mod peer;
+pub(crate) use peer::Rig as PeerRig;
 mod peer_draw;
 mod pose;
 

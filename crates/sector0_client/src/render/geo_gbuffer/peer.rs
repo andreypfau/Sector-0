@@ -242,12 +242,12 @@ fn find_lip(
 }
 
 #[derive(Component)]
-pub(super) struct Rig {
+pub(crate) struct Rig {
     pub eid: u32,
     weapon: String,
-    pub skin: Skin,
-    pub pose: Pose,
-    pub stumble: super::fall::Stumble,
+    pub(super) skin: Skin,
+    pub(super) pose: Pose,
+    pub(super) stumble: super::fall::Stumble,
     feet: Footwork,
     lip: Option<glam::DVec3>,
     palm_side: glam::Vec3,
@@ -259,6 +259,30 @@ pub(super) struct Rig {
 }
 
 impl Rig {
+    /// Called only on Shift + inspect, for nearby players. Return None for a
+    /// native skin whose palette isn't available to this renderer.
+    pub(crate) fn inspection_skin(&self, yaw: f32) -> Option<(super::avatar::Palette, bool)> {
+        let p = self.pose;
+        let slim = self.skin.slim;
+        if let Some(body) = self.stumble.palette(yaw, slim) {
+            // Stumble produces frames that already include world rotation.
+            return Some((*body, slim));
+        }
+        let body = if let Some(action) = p.treatment {
+            action.solve(p, slim).0
+        } else if let Some(item) = p.item {
+            super::pose::using_item(p, slim, item).0
+        } else if let Some(device) = p.operator.held {
+            super::pose::carrying_device(p, slim, device).0
+        } else if self.empty_hands() && !p.native_body {
+            super::pose::unarmed(p, slim)
+        } else {
+            return None;
+        };
+        let turn = glam::Mat4::from_rotation_y(yaw);
+        Some((body.map(|m| turn * m), slim))
+    }
+
     pub fn empty_hands(&self) -> bool {
         self.weapon.is_empty()
             && self.pose.item.is_none()

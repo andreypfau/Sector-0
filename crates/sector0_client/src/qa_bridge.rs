@@ -569,6 +569,7 @@ struct QaStateResponse {
     medical_detailed_count: usize,
     medical_actions: Vec<serde_json::Value>,
     medical_inspection: bool,
+    medical_inspected_actor: Option<(u8, u32)>,
     medical_local_masks: Option<[u8; 7]>,
     medical_total_hp: Option<f32>,
     xray_active: bool,
@@ -1202,6 +1203,8 @@ fn process_qa_requests(
                             "completed":m.completed,"duration_ticks":m.duration_ticks,"session":m.session_id}))
                     }).collect(),
                     medical_inspection: infantry.inf.med_inspect_open,
+                    medical_inspected_actor: infantry.inf.med_inspect_target
+                        .filter(|&target| world_state.medical_inspect_for(target).is_some()),
                     medical_local_masks: local_pid.and_then(|pid|world_state.player_medical_detailed.get(&pid))
                         .map(|s|std::array::from_fn(|i|s.zones[i].dressings_mask)),
                     medical_total_hp: world_state

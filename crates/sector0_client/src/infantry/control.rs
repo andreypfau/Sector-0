@@ -134,9 +134,17 @@ pub struct InfantryWorldParams<'w, 's> {
     selected_q: Query<'w, 's, &'static Selected, With<Player>>,
     slots: Query<'w, 's, &'static Slots, With<Player>>,
     data: Query<'w, 's, &'static CustomData>,
-    peers: Query<'w, 's, (&'static ClientEntity, &'static EntityMotion), With<PlayerPoseTicks>>,
+    peers: Query<
+        'w,
+        's,
+        (Entity, &'static ClientEntity, &'static EntityMotion),
+        With<PlayerPoseTicks>,
+    >,
+    peer_rigs: Query<'w, 's, &'static crate::render::geo_gbuffer::PeerRig>,
+    peer_clock: Option<Res<'w, mcrs_minecraft_entity_render::EntityClock>>,
     menu: Option<Res<'w, crate::menu::Sector0MenuState>>,
     medical: Local<'s, MedicalInput>,
+    crouch_sent: Local<'s, bool>,
     focus: MessageReader<'w, 's, bevy::window::WindowFocused>,
     camera_mode: Option<Res<'w, CameraMode>>,
     connections: Query<'w, 's, &'static mut ClientConnection>,
@@ -161,9 +169,21 @@ fn inspect_ally(
         .zip(world.blocks.as_deref())
         .and_then(|(columns, blocks)| raycast_solid_voxels(eye, dir, 3.5, columns, blocks))
         .map_or(3.5, |p| eye.distance(p));
-    let people = world.peers.iter().filter_map(|(e, m)| {
+    let partial = world.peer_clock.as_deref().map_or(1., |c| c.partial_tick);
+    let fallback = |pos: DVec3| {
+        let delta = pos - eye;
+        let along =
+            delta.xz().dot(dir.as_dvec3().xz()) / dir.xz().length_squared().max(0.001) as f64;
+        let t = along.clamp(0.1, limit.max(0.1));
+        let offset = eye + dir.as_dvec3() * t - pos;
+        let error = offset.xz().length_squared() + (offset.y - offset.y.clamp(0.2, 1.65)).powi(2);
+        (error <= 0.48 * 0.48 && along <= limit + 0.25).then_some(t)
+    };
+    let people = world.peers.iter().filter_map(|(entity, e, m)| {
         let id = u32::try_from(e.network_id).ok()?;
+        let pos = DVec3::from_array(m.frame_position(partial).to_array());
         if id == local
+            || feet.distance_squared(pos) > 2.5 * 2.5
             || state
                 .player_medical
                 .get(&id)
@@ -171,34 +191,40 @@ fn inspect_ally(
         {
             return None;
         }
-        Some(((1, id), DVec3::from_array(m.frame_position(1.).to_array())))
+        let dy = (m.current.yaw - m.previous.yaw + 180.).rem_euclid(360.) - 180.;
+        let yaw = std::f32::consts::PI - (m.previous.yaw + dy * partial).to_radians();
+        let skin = world
+            .peer_rigs
+            .get(entity)
+            .ok()
+            .filter(|r| r.eid == id)
+            .and_then(|r| r.inspection_skin(yaw));
+        let t = if let Some((frames, slim)) = skin {
+            let from = (eye - pos).as_vec3();
+            // A miss against an available skin is final, even above a prone player.
+            let (distance, _) = sector0_medical::body_pose::skin_contact(
+                &frames,
+                slim,
+                from,
+                from + dir * limit as f32,
+            )?;
+            f64::from(distance)
+        } else {
+            fallback(pos)?
+        };
+        Some(((1, id), t))
     });
-    let npcs = state
-        .ragdoll_npcs
-        .values()
-        .filter(|n| (n.posture as u8) < 4)
-        .map(|n| ((2, n.npc_id), DVec3::from_array(n.pos)));
+    let npcs = state.ragdoll_npcs.values().filter_map(|n| {
+        let pos = DVec3::from_array(n.pos);
+        if (n.posture as u8) >= 4 || feet.distance_squared(pos) > 2.5 * 2.5 {
+            return None;
+        }
+        Some(((2, n.npc_id), fallback(pos)?))
+    });
     people
         .chain(npcs)
-        .filter_map(|(target, pos)| {
-            if feet.distance_squared(pos) > 2.5 * 2.5 {
-                return None;
-            }
-            let delta = pos - eye;
-            let along =
-                delta.xz().dot(dir.as_dvec3().xz()) / dir.xz().length_squared().max(0.001) as f64;
-            let t = along.clamp(0.1, limit.max(0.1));
-            let offset = eye + dir.as_dvec3() * t - pos;
-            let error =
-                offset.xz().length_squared() + (offset.y - offset.y.clamp(0.2, 1.65)).powi(2);
-            (error <= 0.48 * 0.48 && along <= limit + 0.25).then_some((target, error, t))
-        })
-        .min_by(|a, b| {
-            a.1.total_cmp(&b.1)
-                .then(a.2.total_cmp(&b.2))
-                .then(a.0.cmp(&b.0))
-        })
-        .map(|(target, _, _)| target)
+        .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
+        .map(|(target, _)| target)
 }
 
 /// Returns the active local firearm state (live server `WeaponStateSync` or QA preview override).
@@ -1129,10 +1155,30 @@ pub fn poll_infantry_controls(
     let breath_held = inf.hold_breath_active;
     inf.recoil.step(dt, ads_aiming, breath_held, false, false);
 
+    // Release even when the response to a short press is still in flight
+    // or an inspection has captured keyboard input since the press.
+    if *world.crouch_sent && !keys.pressed(KeyCode::ShiftLeft) {
+        *world.crouch_sent = false;
+        if local_id.is_some()
+            && !local_dead
+            && inf.stance != PlayerStance::Prone
+            && let Some(mut conn) = world.connections.iter_mut().next()
+        {
+            let _ = send_sector0_client_message(
+                &mut conn,
+                &ClientMessage::PlayerStanceRequest(PlayerStanceRequestMsg {
+                    target_stance: PlayerStance::Standing as u8,
+                    from_sprint: false,
+                }),
+            );
+        }
+    }
+
     // Interactive keyboard & mouse actions when cursor is locked on foot.
     if interactive && let Some(mut conn) = world.connections.iter_mut().next() {
         // Prone toggle (`Z`) & Crouch (`LShift`).
         if keys.just_pressed(KeyCode::KeyZ) {
+            *world.crouch_sent = false;
             let next = if inf.stance == PlayerStance::Prone {
                 PlayerStance::Standing
             } else {
@@ -1151,19 +1197,15 @@ pub fn poll_infantry_controls(
                     relative_path: "player/prone_drop.ogg".to_owned(),
                 });
             }
-        } else if keys.just_pressed(KeyCode::ShiftLeft) && inf.stance != PlayerStance::Prone {
+        } else if !inspect_toggle
+            && keys.just_pressed(KeyCode::ShiftLeft)
+            && inf.stance != PlayerStance::Prone
+        {
+            *world.crouch_sent = true;
             let _ = send_sector0_client_message(
                 &mut conn,
                 &ClientMessage::PlayerStanceRequest(PlayerStanceRequestMsg {
                     target_stance: PlayerStance::Crouching as u8,
-                    from_sprint: false,
-                }),
-            );
-        } else if keys.just_released(KeyCode::ShiftLeft) && inf.stance == PlayerStance::Crouching {
-            let _ = send_sector0_client_message(
-                &mut conn,
-                &ClientMessage::PlayerStanceRequest(PlayerStanceRequestMsg {
-                    target_stance: PlayerStance::Standing as u8,
                     from_sprint: false,
                 }),
             );

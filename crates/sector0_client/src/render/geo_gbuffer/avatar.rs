@@ -121,6 +121,51 @@ pub(super) fn add_part(
 mod tests {
     use super::*;
     #[test]
+    fn medical_surfaces_match_the_skin_mesh_on_both_triangle_diagonals() {
+        use sector0_medical::body_pose::{BaseMotion, TreatmentMotion, skin_contact};
+        use sector0_medical::{BodyZone, MedItemKind};
+        for slim in [false, true] {
+            let skin = skin_mesh(slim);
+            let mut checked = 0;
+            for prone in [0., 1.] {
+                let body = BaseMotion {
+                    slim,
+                    prone,
+                    yaw: 0.91,
+                    ..Default::default()
+                }
+                .solve(Some(TreatmentMotion {
+                    zone: BodyZone::RightLeg,
+                    item: MedItemKind::AsepticBandage,
+                    progress: 0.45,
+                    weight: 1.,
+                    other: false,
+                }));
+                // Base mesh alternating with the inflated decorative layer.
+                let mut skip = 0;
+                for faces in [6, 10, 10, 10, 10, 10] {
+                    let n = faces * 6;
+                    for tri in skin.indices[skip..skip + n].chunks_exact(3) {
+                        let corner = |idx: u32| {
+                            let v = &skin.vertices[idx as usize];
+                            body[v.bone_idx as usize].transform_point3(Vec3::from_array(v.pos))
+                        };
+                        let (a, b, c) = (corner(tri[0]), corner(tri[1]), corner(tri[2]));
+                        let center = (a + b + c) / 3.;
+                        let normal = (b - a).cross(c - a).normalize() * 0.0005;
+                        let (t, _) = skin_contact(&body, slim, center - normal, center + normal)
+                            .expect("skin triangle");
+                        assert!((t - 0.0005).abs() < 0.00001, "{t} at {center:?}");
+                        checked += 1;
+                    }
+                    skip += n * 2;
+                }
+            }
+            assert_eq!(checked, 224);
+        }
+    }
+
+    #[test]
     fn first_person_has_a_torso_and_legs_and_exactly_one_pair_of_arms() {
         for slim in [false, true] {
             for arms in [false, true] {

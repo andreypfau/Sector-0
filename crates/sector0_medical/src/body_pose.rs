@@ -1,9 +1,11 @@
 mod rig;
 mod space;
-pub use space::BodySpace;
+mod surface;
 use crate::{BodyZone, MedItemKind};
 use glam::{Quat, Vec3};
 pub use rig::*;
+pub use space::BodySpace;
+pub use surface::skin_contact;
 /// Deterministic local-space joints for a timed item action. Y up, forward -Z.
 /// The caller owns world-space rotation, action start tick and cancellation.
 #[derive(Clone, Copy, Debug)]
