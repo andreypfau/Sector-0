@@ -7,7 +7,7 @@ struct HdrLightingUniforms {
     sky_ambient: vec4<f32>,        // rgb = linear sky bounce color, w = wetness (0..1)
     fog_color_density: vec4<f32>,  // rgb = linear fog horizon tint, w = base fog density (0 = off)
     fog_params: vec4<f32>,         // x = cam_world_y, y = ground_mist_base_y, z = rain, w = combat_haze
-    feed_horizon: vec4<f32>,       // xy = horizontal haze start/end in blocks
+    feed_horizon: vec4<f32>,       // xy = feed haze start/end, zw = overcast, storm
     stars: vec4<f32>,              // rotation, star brightness and quality
     cover: vec4<f32>,              // camera xz with cloud drift, height above camera, range
     moon: vec4<f32>,               // moon direction
@@ -493,6 +493,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (rev_depth <= 0.000001) {
         let sky_raw = textureSampleLevel(sky_view_tex, linear_sampler, in.uv, 0.0).rgb;
         var sky_lin = select(srgb_to_linear(sky_raw), sky_raw, sky_is_srgb);
+        // Keep the native clouds' pixel edges. Attenuate daylight in linear
+        // space before blending the horizon, never grade the ground twice.
+        let overcast = u.feed_horizon.z;
+        if (overcast > 0.0001) {
+            let luma = dot(sky_lin, vec3<f32>(0.2126, 0.7152, 0.0722));
+            let deck = vec3<f32>(0.88, 0.93, 1.0) * luma;
+            sky_lin = mix(sky_lin, deck, 0.91 * overcast)
+                * (1.0 - 0.23 * overcast - 0.19 * u.feed_horizon.w);
+        }
         if (strategic_map) {
             // In strategic M/G/P views, replace bright sky void behind unloaded chunks on downward
             // rays with a neutral muted map backdrop (matching Java's dark unloaded tile margin).

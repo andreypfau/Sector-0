@@ -92,6 +92,7 @@ pub(crate) struct ExtractedHdrEnv {
     config: Sector0RenderConfig,
     wetness: f32,
     rain: f32,
+    thunder: f32,
     pane_rain: f32,
     blizzard_haze: f32,
     time_sec: f32,
@@ -140,10 +141,24 @@ impl ExtractedHdrEnv {
     fn read_atmosphere(&mut self, atm: &Sector0AtmosphereState) {
         self.wetness = atm.wetness;
         self.rain = atm.rain_level;
+        self.thunder = atm.thunder_level;
         self.pane_rain = atm.liquid_precipitation();
         self.blizzard_haze = atm.blizzard_haze;
         self.ground_mist_base_y = atm.ground_mist_base_y;
         self.combat_haze = atm.combat_haze;
+    }
+
+    /// Overhead cloud cover remains visible through windows and under roofs.
+    /// Sensor palettes and the tactical map own their own backdrop.
+    fn sky_veil(&self) -> [f32; 2] {
+        if self.tactical_overhead_active
+            || !self.field_lighting()
+            || self.config.preset == Sector0ShaderPreset::Off
+        {
+            return [0., 0.];
+        }
+        let rain = self.rain.clamp(0., 1.);
+        [rain, rain * self.thunder.clamp(0., 1.)]
     }
 
     fn field_lighting(&self) -> bool {
@@ -592,10 +607,14 @@ pub(crate) fn run_hdr_lighting(
         sun_color_day: [sun_color[0], sun_color[1], sun_color[2], day_factor],
         sky_ambient: [sky_amb[0], sky_amb[1], sky_amb[2], env.wetness],
         fog_color_density: [fog_rgb[0], fog_rgb[1], fog_rgb[2], fog_density],
-        feed_horizon: if env.live_feed && fog_density > 0.0 {
-            feed_horizon(env.view_distance_chunks)
-        } else {
-            [0.0; 4]
+        feed_horizon: {
+            let [start, end, ..] = if env.live_feed && fog_density > 0.0 {
+                feed_horizon(env.view_distance_chunks)
+            } else {
+                [0.0; 4]
+            };
+            let [veil, storm] = env.sky_veil();
+            [start, end, veil, storm]
         },
         fog_params: [
             env.cam_world_y,
@@ -736,6 +755,34 @@ mod tests {
         mode = cfg;
         mode.optics = OpticsMode::FlirWhiteHot;
         assert!(night_sky(&mode, angles, 0.).is_none());
+    }
+
+    #[test]
+    fn rain_tints_normal_sky_and_live_views_without_fog_or_a_wet_camera_lens() {
+        let mut env = ExtractedHdrEnv::default();
+        let mut sky = Sector0AtmosphereState::default();
+        sky.set_rain_cover_target(0.);
+        for (rain, storm) in [(0., 0.), (0.5, 0.), (1., 0.), (1., 1.), (0., 1.)] {
+            for _ in 0..65 {
+                sky.step(0.1, rain, storm, None);
+            }
+            env.read_atmosphere(&sky);
+            for live in [false, true] {
+                env.live_feed = live;
+                let [r, t] = env.sky_veil();
+                assert!((r - rain).abs() < 0.001 && (t - rain * storm).abs() < 0.001);
+            }
+        }
+        sky.step(1., 1., 1., None);
+        env.read_atmosphere(&sky);
+        env.tactical_overhead_active = true;
+        assert_eq!(env.sky_veil(), [0., 0.]);
+        env.tactical_overhead_active = false;
+        env.config.optics = OpticsMode::FlirWhiteHot;
+        assert_eq!(env.sky_veil(), [0., 0.]);
+        env.config.optics = OpticsMode::None;
+        env.config.preset = Sector0ShaderPreset::Off;
+        assert_eq!(env.sky_veil(), [0., 0.]);
     }
 
     #[test]
