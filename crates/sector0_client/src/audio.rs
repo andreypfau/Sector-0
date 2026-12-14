@@ -412,6 +412,8 @@ pub struct AudioMetrics {
     pub room_dsp_us: f32,
     pub backend_ready: bool,
     pub sounds_played_total: u64,
+    pub fall_sounds_started: u64,
+    pub last_fall_sound: Option<&'static str>,
     pub npc_voices_started: u64,
     pub npc_voices_cancelled: u64,
     pub npc_voices_active: usize,
@@ -1491,6 +1493,10 @@ fn drain_sound_requests(
                     .and_then(|mut track| track.play(clip).map_err(|e| e.to_string()));
                 match result {
                     Ok(handle) => {
+                        if event.clip.starts_with("player/feedback/fall_") {
+                            metrics.fall_sounds_started = metrics.fall_sounds_started.saturating_add(1);
+                            metrics.last_fall_sound = Some(event.clip);
+                        }
                         if let Some(key) = event.npc_fall {
                             voices.insert(key, handle);
                             metrics.npc_voices_started =

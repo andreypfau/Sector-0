@@ -8,6 +8,8 @@ use mcrs_minecraft_block::fluid_keys::Fluid;
 
 #[derive(Default)]
 pub(super) struct Landing {
+    previous_origin: Option<DVec3>,
+    surface_y: Option<f64>,
     cooldown_until: f32,
     last_was_water: bool,
 }
@@ -87,11 +89,20 @@ pub(super) fn wet(cols: &ColumnStore, blocks: &Blocks, point: DVec3) -> bool {
 impl Landing {
     // A shoulder following the hip is part of the same fall. Crossing into
     // water after hitting a bank is a separate event, even a frame later.
-    fn accept(&mut self, ground: Ground, age: f32) -> bool {
+    fn accept(&mut self, ground: Ground, age: f32, y: f64) -> bool {
         let water = ground == Ground::Water;
+        // A brief brace or twitch can produce another impulse on the same
+        // floor long after the cooldown. Only rearm after a change of level
+        // or a transition between the bank and the water.
+        if self.last_was_water == water
+            && self.surface_y.is_some_and(|last| (last - y).abs() < 0.25)
+        {
+            return false;
+        }
         if age < self.cooldown_until && (!water || self.last_was_water) {
             return false;
         }
+        self.surface_y = Some(y);
         self.cooldown_until = age + 0.85;
         self.last_was_water = water;
         true
@@ -107,24 +118,34 @@ impl Landing {
         dt: f32,
     ) -> Option<Hit> {
         let contact = body.impact.take();
-        if dt <= 0. || body.settled() || (body.age < self.cooldown_until && self.last_was_water) {
+        // Server motion can carry the whole resting pose through a water
+        // surface. Never sweep a teleport or a newly visible actor.
+        let previous = self
+            .previous_origin
+            .replace(origin)
+            .filter(|old| old.distance_squared(origin) <= 4.)
+            .unwrap_or(origin);
+        if dt <= 0.
+            || (body.settled() && previous.y <= origin.y)
+            || (body.age < self.cooldown_until && self.last_was_water)
+        {
             return None;
         }
         // Sweep across the surface even if one rendered frame spans several physics steps.
         for (i, (a, b)) in before.into_iter().zip(body.landing_points()).enumerate() {
-            let speed = (a.y - b.y) / dt;
+            let speed = ((previous.y - origin.y) as f32 + a.y - b.y) / dt;
             if speed < 0.62 {
                 continue;
             }
             let radius = [0.16, 0.16, 0.137, 0.137, 0.25][i];
-            let top = origin + a.as_dvec3() - DVec3::Y * radius;
+            let top = previous + a.as_dvec3() - DVec3::Y * radius;
             let bottom = origin + b.as_dvec3() - DVec3::Y * radius;
             let y = top.y.floor();
             if bottom.y <= y && top.y > bottom.y {
                 let crossing = top.lerp(bottom, (top.y - y) / (top.y - bottom.y)).with_y(y);
                 if wet(cols, blocks, crossing - DVec3::Y * 0.02)
                     && !wet(cols, blocks, crossing + DVec3::Y * 0.02)
-                    && self.accept(Ground::Water, body.age)
+                    && self.accept(Ground::Water, body.age, y)
                 {
                     return Some(Hit {
                         at: crossing,
@@ -143,7 +164,7 @@ impl Landing {
         let id = cols.block(BlockPos::new(v.x, v.y, v.z)).ok()?;
         let state = blocks.owner(id)?;
         let ground = Ground::from_name(state.identifier.path());
-        self.accept(ground, body.age)
+        self.accept(ground, body.age, at.y)
             .then_some(Hit { at, ground, speed })
     }
 }
@@ -224,12 +245,23 @@ mod tests {
     #[test]
     fn sliding_over_the_edge_can_splash_during_ground_cooldown() {
         let mut landing = Landing::default();
-        assert!(landing.accept(Ground::Earth, 1.));
-        assert!(!landing.accept(Ground::Earth, 1.54));
-        assert!(landing.accept(Ground::Water, 1.55));
-        assert!(!landing.accept(Ground::Water, 1.72));
-        assert!(!landing.accept(Ground::Rock, 1.75));
-        assert!(landing.accept(Ground::Rock, 2.67));
+        assert!(landing.accept(Ground::Earth, 1., 0.));
+        assert!(!landing.accept(Ground::Earth, 1.54, 0.));
+        assert!(landing.accept(Ground::Water, 1.55, 0.));
+        assert!(!landing.accept(Ground::Water, 1.72, 0.));
+        assert!(!landing.accept(Ground::Rock, 1.75, 0.));
+        assert!(landing.accept(Ground::Rock, 2.67, 0.));
+    }
+
+    #[test]
+    fn shoulder_reactions_do_not_replay_a_fall_but_a_lower_floor_does() {
+        let mut landing = Landing::default();
+        assert!(landing.accept(Ground::Boards, 1., 0.));
+        assert!(!landing.accept(Ground::Boards, 2.8, 0.));
+        assert!(!landing.accept(Ground::Boards, 4.7, 0.));
+        assert!(!landing.accept(Ground::Boards, 7.1, 0.));
+        assert!(landing.accept(Ground::Boards, 8.5, -0.5));
+        assert!(landing.accept(Ground::Earth, 9.5, -4.));
     }
 
     #[test]

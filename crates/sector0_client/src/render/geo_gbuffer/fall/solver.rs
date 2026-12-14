@@ -27,6 +27,7 @@ struct Brace {
 
 pub(super) struct Body {
     brace: Option<Brace>,
+    solved_head: Option<Quat>,
     p: Points,
     last: Points,
     start: Points,
@@ -90,6 +91,7 @@ impl Body {
                 .map(|k| (k % 3) as usize),
             impulse,
             brace: None,
+            solved_head: None,
             resting: 0,
             supports: 0,
             follow_root: false,
@@ -127,6 +129,7 @@ impl Body {
 
     pub fn resume_at(&mut self, palette: &Palette) {
         let at = |i: usize| palette[i].w_axis.truncate();
+        self.solved_head = None;
         self.p[0] = at(4);
         self.p[1] = at(2);
         self.p[2] = (at(0) + at(1)) * 0.5;
@@ -383,6 +386,7 @@ impl Body {
                 } else {
                     self.last = self.p;
                     self.p = target;
+                    self.solved_head = None;
                 }
                 if self.age + 1e-5 >= RELEASE[k] {
                     let tip = [
@@ -515,6 +519,7 @@ impl Body {
             }
         }
         let w = self.width;
+        self.solved_head = None;
         for _ in 0..7 {
             let p = &mut self.p;
             link(p, 0, 1, 0.75);
@@ -560,6 +565,11 @@ impl Body {
                 }
             }
             constrain_legs(p, w);
+            // A trapped knee can compress the two hip attachments while
+            // the weight shifts. Restore their width before world contacts.
+            if p[9].distance_squared(p[12]) < 0.245 * 0.245 {
+                link(p, 9, 12, 0.245);
+            }
             if self.follow_root {
                 // World translation (including drops over a ledge) already
                 // belongs to the server. Keep local rotation and articulation.
@@ -594,6 +604,9 @@ impl Body {
             if !solids.is_empty() {
                 let rot = basis(p);
                 let head = head_rotation(p, rot);
+                // Translating the box changes the neck vector. Rendering with
+                // a recomputed rotation would push a corner back into the wall.
+                self.solved_head = Some(head);
                 for s in solids {
                     for j in [2, 3, 6] {
                         let before = p[j];
@@ -663,7 +676,7 @@ impl Body {
         let p = &self.p;
         let mut out = [Mat4::IDENTITY; avatar::RINGS];
         let rot = basis(p);
-        let head = head_rotation(p, rot);
+        let head = self.solved_head.unwrap_or_else(|| head_rotation(p, rot));
         out[0] = frame(p[2] + head * Vec3::Y * 0.25, head);
         out[1] = frame(p[2] - head * Vec3::Y * 0.25, head);
         out[2] = frame(p[1], rot);
@@ -718,7 +731,7 @@ fn constrain_legs(p: &mut Points, width: f32) {
         for elbow in [4, 7] {
             if p[elbow + 1].distance_squared(p[knee]) < 1.1 * 1.1 {
                 for leg in [hip, knee] {
-                    separate_sleeve(p, elbow, leg, width - 0.085, outward);
+                    separate_sleeve(p, elbow, leg, width - 0.070, outward);
                 }
             }
         }
@@ -1111,6 +1124,106 @@ mod tests {
         );
         assert!(p.x <= -0.3534 && p.x >= -0.355);
         assert_eq!(p.y, 1.);
+    }
+
+    #[test]
+    fn terrain_matrix_sleeps_and_releases_without_crossing_limbs() {
+        let slab = |z, end, y| Solid::new(Vec3::new(-8., -3., z), Vec3::new(8., y, end));
+        let flat = slab(-8., 8., 0.);
+        let bottom = slab(-8., 8., -2.);
+        let ledge = slab(-8., 0.21, 0.);
+        let wall = Solid::new(Vec3::new(-8., 0., 0.49), Vec3::new(8., 4., 1.49));
+        let side = Solid::new(Vec3::new(0.54, 0., -8.), Vec3::new(1.54, 4., 0.49));
+        let mut slope = vec![bottom, ledge];
+        for i in 0..15 {
+            let at = 0.21 + i as f32 * 0.25;
+            slope.push(slab(at, at + 0.25, -(i as f32 + 1.) * 0.125));
+        }
+        let mut failures = Vec::new();
+        for (name, solids) in [
+            ("flat", vec![flat]),
+            ("wall", vec![flat, wall]),
+            ("corner", vec![flat, wall, side]),
+            ("edge", vec![bottom, ledge]),
+            (
+                "stairs",
+                vec![
+                    bottom,
+                    ledge,
+                    slab(0.21, 0.71, -0.5),
+                    slab(0.71, 1.21, -1.),
+                    slab(1.21, 1.71, -1.5),
+                ],
+            ),
+            ("slope", slope),
+        ] {
+            for (variant, angle) in [0., -0.18, 0.34, 0.58, -0.63].into_iter().enumerate() {
+                let pose = Pose {
+                    crouch: f32::from(variant == 3),
+                    sprint: f32::from(variant == 4),
+                    moving: f32::from(variant == 4),
+                    phase: angle,
+                    ..Default::default()
+                };
+                let mut b = Body::new(
+                    pose,
+                    variant % 2 == 1,
+                    std::f32::consts::PI + angle,
+                    Some(variant as u32),
+                    Vec3::Y * 2.,
+                );
+                let mut gap = [f32::INFINITY; 3];
+                let mut head = 0_f32;
+                for i in 0..650 {
+                    b.advance_on(DT, &solids);
+                    if i < 19 {
+                        continue;
+                    }
+                    if b.resting == 32 {
+                        break;
+                    }
+                    for (g, x) in gap.iter_mut().zip(leg_clearances(&b.p)) {
+                        *g = g.min(x);
+                    }
+                    let rendered = Quat::from_mat4(&b.palette()[0]);
+                    for s in &solids {
+                        let mut p = b.p[2];
+                        s.resolve_box(&mut p, rendered, Vec3::splat(0.25));
+                        head = head.max(p.distance(b.p[2]));
+                    }
+                }
+                let old = b.p;
+                for _ in 0..200 {
+                    b.advance_on(DT, &solids);
+                }
+                let drift = old
+                    .iter()
+                    .zip(b.p)
+                    .map(|(x, y)| x.distance(y))
+                    .fold(0., f32::max);
+                let rest = b.resting == 32;
+                let y = b.chest().y;
+                for _ in 0..60 {
+                    b.advance_on(DT, &[]);
+                }
+                let drop = y - b.chest().y;
+                let stats = format!(
+                    "{name} {variant}: {gap:.3?} head {head:.4} rest {rest} drift {drift:.4} drop {drop:.3}"
+                );
+                assert!(b.p.iter().all(|p| p.is_finite()), "{stats}");
+                if !rest
+                    || drift > 0.001
+                    || drop < 0.6
+                    || head > 0.005
+                    || gap[0] < 0.14
+                    || gap[1] < 0.24
+                    || gap[2] < 0.24
+                {
+                    failures.push(stats);
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]

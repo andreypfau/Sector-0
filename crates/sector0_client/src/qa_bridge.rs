@@ -531,6 +531,10 @@ struct QaStateResponse {
     room_tail: f32,
     room_dsp_us: f32,
     sounds_played_total: u64,
+    fall_sounds_started: u64,
+    last_fall_sound: Option<&'static str>,
+    voxel_clods: usize,
+    blood_decals: usize,
     npc_voices_started: u64,
     npc_voices_cancelled: u64,
     npc_voices_active: usize,
@@ -1117,6 +1121,14 @@ fn process_qa_requests(
                     room_tail: audio_metrics.room_tail,
                     room_dsp_us: audio_metrics.room_dsp_us,
                     sounds_played_total: audio_metrics.sounds_played_total,
+                    fall_sounds_started: audio_metrics.fall_sounds_started,
+                    last_fall_sound: audio_metrics.last_fall_sound,
+                    voxel_clods: vfx.particles.iter().filter(|p| {
+                        p.kind == crate::render::vfx_pass::ParticleKind::VoxelClod
+                    }).count(),
+                    blood_decals: decals.decals.iter().filter(|d| {
+                        d.kind == crate::render::decal_pass::DecalKind::BloodDecal
+                    }).count(),
                     npc_voices_started: audio_metrics.npc_voices_started,
                     npc_voices_cancelled: audio_metrics.npc_voices_cancelled,
                     npc_voices_active: audio_metrics.npc_voices_active,
