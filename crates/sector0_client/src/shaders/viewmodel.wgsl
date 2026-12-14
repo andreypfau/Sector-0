@@ -102,9 +102,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let base = select(pow((texel.rgb + 0.055) / 1.055, vec3<f32>(2.4)),
             texel.rgb / 12.92, texel.rgb <= vec3<f32>(0.04045)) * u.tint_emissive.rgb;
         let day = smoothstep(0.0, 0.82, u.sun_dir_light.w);
-        let sky = mix(vec3<f32>(0.31, 0.40, 0.50), vec3<f32>(1.02, 1.00, 0.94), day);
+        let sky = mix(vec3<f32>(0.24, 0.30, 0.38), vec3<f32>(1.02, 1.00, 0.94), day);
         let bounce = mix(vec3<f32>(0.48, 0.46, 0.43), vec3<f32>(0.82, 0.85, 0.82), hemi);
-        let diffuse = bounce + vec3<f32>(0.50, 0.48, 0.44) * ndl;
+        let diffuse = bounce + vec3<f32>(0.50, 0.48, 0.44) * ndl * (0.22 + 0.78 * day);
         let edge = 1.0 - clamp(abs(n.z), 0.0, 1.0);
         let luma = dot(base, vec3<f32>(0.2126, 0.7152, 0.0722));
         let dark = 1.0 - smoothstep(0.025, 0.17, luma);

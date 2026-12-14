@@ -9,11 +9,14 @@ use bevy::render::view::ViewTarget;
 use bevy::render::{Extract, ExtractSchedule, MainWorld, RenderApp};
 use bytemuck::{Pod, Zeroable};
 use glam::{EulerRot, Mat4, Quat, Vec3};
+use mcrs_minecraft_client_world::column_store::ColumnStore;
 use mcrs_minecraft_client_world::player::Player;
 use mcrs_minecraft_entity_visual::CameraMode;
 use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
 use mcrs_minecraft_render::sky::ExtractedSky;
-use mcrs_minecraft_render::{DEPTH_COMPARE, WorldPass};
+use mcrs_minecraft_render::{CameraOrigin, DEPTH_COMPARE, WorldPass};
+use mcrs_minecraft_volume::LightVolume;
+use mcrs_voxel::BlockPos;
 use sector0_data::geo::parse_geo_json;
 
 use crate::geo_mesh::{BakedGeoMesh, GeoVertex, bake_geo_model};
@@ -84,6 +87,8 @@ struct ExtractedViewmodel {
     optic_mag: f32,
     visual_tip: [f32; 3],
     lens_motion: Vec2,
+    local_sky_light: f32,
+    local_block_light: f32,
     assets_root: PathBuf,
     config: Sector0RenderConfig,
 }
@@ -104,10 +109,42 @@ impl Default for ExtractedViewmodel {
             optic_mag: 0.,
             visual_tip: [0.; 3],
             lens_motion: Vec2::ZERO,
+            local_sky_light: 1.0,
+            local_block_light: 0.0,
             assets_root: PathBuf::from("assets"),
             config: Sector0RenderConfig::default(),
         }
     }
+}
+
+/// Blends world daylight with the player's local voxel sky/block light so 1P hands and items
+/// dim naturally inside dark rooms while preserving torchlight and interactive UI legibility.
+#[must_use]
+pub(crate) fn compute_viewmodel_light(
+    daylight: f32,
+    sky_light_01: f32,
+    block_light_01: f32,
+    ui_focus: bool,
+) -> f32 {
+    let day = if daylight.is_finite() {
+        daylight.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let sky = if sky_light_01.is_finite() {
+        sky_light_01.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let block = if block_light_01.is_finite() {
+        block_light_01.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let indoor_dim = 0.24 + 0.76 * sky;
+    let combined = (day * indoor_dim).max(block * 0.92);
+    let floor = if ui_focus { 0.42 } else { 0.14 };
+    combined.clamp(floor, 1.0)
 }
 
 #[derive(Resource, Default)]
@@ -210,6 +247,23 @@ pub(super) fn extract_viewmodel_state(
     }
     if let Some(cfg) = main.get_resource::<Sector0RenderConfig>() {
         ex.config = *cfg;
+    }
+    if let (Some(columns), Some(origin)) = (
+        main.get_resource::<ColumnStore>(),
+        main.get_resource::<CameraOrigin>(),
+    ) {
+        let eye = origin.section.as_dvec3() * 16.0 + origin.offset.as_dvec3();
+        if eye.is_finite() {
+            let bp = BlockPos::new(
+                eye.x.floor() as i32,
+                eye.y.floor() as i32,
+                eye.z.floor() as i32,
+            );
+            if let Ok(packed) = columns.light(bp) {
+                ex.local_sky_light = f32::from(packed & 0x0f) / 15.0;
+                ex.local_block_light = f32::from(packed >> 4) / 15.0;
+            }
+        }
     }
     if let Some(pose) = main
         .get_resource::<crate::tactical::radio_ew::RadioEwState>()
@@ -1829,13 +1883,19 @@ fn draw_viewmodel_1p(
     let daylight = sky.as_deref().map_or(1.0, |sky| {
         super::atmosphere::field_daylight(sky.uniform.angles[0], sky.uniform.sky_light[3])
     });
+    let vm_light = compute_viewmodel_light(
+        daylight,
+        extracted.0.local_sky_light,
+        extracted.0.local_block_light,
+        radio.is_some() || tray.is_some(),
+    );
     for (slot, (key, model_mat, tint, flags)) in draw_list.iter().enumerate() {
         let clip_from_model = proj * *model_mat;
         let normal_mat = Mat4::from_mat3(glam::Mat3::from_mat4(*model_mat).inverse().transpose());
         let u = ViewmodelUniforms {
             clip_from_model: clip_from_model.to_cols_array_2d(),
             normal_from_model: normal_mat.to_cols_array_2d(),
-            sun_dir_light: [0.35, 0.85, 0.40, if field { daylight } else { 0.92 }],
+            sun_dir_light: [0.35, 0.85, 0.40, if field { vm_light } else { 0.92 }],
             tint_emissive: *tint,
             flags: [
                 flags[0],
@@ -2344,5 +2404,23 @@ mod tests {
         emit_muzzle_flash_quads(&mut fv, &mut fi, Vec3::new(0.1, -0.1, -0.8), 0.14, 2);
         assert_eq!(fv.len(), 8);
         assert_eq!(fi.len(), 12);
+    }
+
+    #[test]
+    fn viewmodel_lighting_dims_indoors_preserves_torchlight_and_keeps_ui_legible() {
+        let outdoor_day = compute_viewmodel_light(1.0, 1.0, 0.0, false);
+        let indoor_dark = compute_viewmodel_light(1.0, 0.0, 0.0, false);
+        let indoor_torch = compute_viewmodel_light(0.0, 0.0, 14.0 / 15.0, false);
+        let dark_ui = compute_viewmodel_light(0.0, 0.0, 0.0, true);
+        let nan_safe = compute_viewmodel_light(f32::NAN, f32::INFINITY, -5.0, false);
+
+        assert!(outdoor_day >= 0.95, "outdoor_day={outdoor_day}");
+        assert!(
+            (0.18..=0.35).contains(&indoor_dark),
+            "indoor hands must dim inside dark rooms: {indoor_dark}"
+        );
+        assert!(indoor_torch >= 0.80, "indoor torchlight={indoor_torch}");
+        assert!(dark_ui >= 0.40, "interactive radio/workbench floor={dark_ui}");
+        assert!(nan_safe.is_finite() && (0.14..=1.0).contains(&nan_safe));
     }
 }

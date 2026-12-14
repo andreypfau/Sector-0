@@ -505,14 +505,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         * sky_exposure
         * mix(0.32, 1.48, day_factor);
 
-    // Hemisphere ambient with cool sky bounce in shadowed areas (~4.5:1 lit:shadow linear contrast).
-    let sky_bounce = mix(vec3<f32>(0.10, 0.12, 0.16), u.sky_ambient.rgb, n.y * 0.5 + 0.5);
+    // Hemisphere ambient with cool sky bounce and readable indoor/shaded dark-face fill.
+    let sky_bounce = mix(vec3<f32>(0.18, 0.20, 0.24), u.sky_ambient.rgb, n.y * 0.5 + 0.5);
     let shadow_cool = mix(vec3<f32>(0.84, 0.90, 1.06), vec3<f32>(1.0), sun_shadow);
     // Skin and native entity surfaces get diffuse daylight even when turned
     // away from the sun. Keep terrain, equipment, indoor and night contrast.
     let character = light_gb.a < 0.5 && light_gb.r < 0.5;
     let skin_fill = select(0.0, 0.18 * sky_light * day_factor * (1.0 - sun_lit_gate * sun_shadow), character);
-    let ambient = sky_bounce * shadow_cool * ao * mix(0.18, 0.36, sky_light) * mix(0.35, 1.0, day_factor) + vec3<f32>(skin_fill);
+    let indoor_fill = (1.0 - sky_light) * day_factor * 0.10;
+    let ambient = (sky_bounce * shadow_cool * mix(0.32, 0.44, sky_light) * mix(0.35, 1.0, day_factor)
+        + vec3<f32>(indoor_fill)) * ao
+        + vec3<f32>(skin_fill);
 
     // Warm voxel block lighting (torches, lamps, fires).
     let block_glow = vec3<f32>(1.15, 0.84, 0.52) * pow(block_light, 1.7) * 0.95;
@@ -525,7 +528,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let grazing = 1.0 - clamp(dot(n, view_dir), 0.0, 1.0);
     let wet_lobe = up_wet * (0.025 + 0.14 * grazing * grazing) * (1.0 - 0.72 * rain);
     let luminance = dot(albedo_ao.rgb, vec3<f32>(0.299, 0.587, 0.114));
-    let dry_glint = smoothstep(0.30, 0.85, luminance) * 0.12 * (1.0 - wetness);
+    // Preserve texture headroom on high-albedo snow/white planes so midday sun never clips or blooms white.
+    let bright_albedo = smoothstep(0.68, 0.96, luminance);
+    let dry_glint = smoothstep(0.30, 0.85, luminance) * 0.12 * (1.0 - wetness) * (1.0 - 0.65 * bright_albedo);
     let sun_spec = select(
         pow(max(dot(n, half_sun), 0.0), mix(42.0, 18.0, up_wet))
             * (dry_glint + wet_lobe)
@@ -552,7 +557,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let paint = field && equipment;
     let cloud_cover = select(0.0, rain * day_factor, field);
     let direct = sun_direct * select(1.0, select(0.45, 0.34, field), equipment)
-        * (1.0 - 0.33 * cloud_cover);
+        * (1.0 - 0.33 * cloud_cover)
+        * (1.0 - 0.28 * bright_albedo);
     let gloss = select(1.0, mix(0.18, 0.46, up_wet), paint);
     let moon = mix(vec3<f32>(1.0), vec3<f32>(0.64, 0.78, 0.98), night);
     let skylight = ambient * (1.0 + 0.34 * cloud_cover + 0.35 * night);

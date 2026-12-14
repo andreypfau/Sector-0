@@ -735,4 +735,39 @@ mod tests {
             assert!(!env.field_lighting());
         }
     }
+
+    #[test]
+    fn g5_lighting_shaders_preserve_snow_headroom_dark_face_detail_and_single_tonemap() {
+        use wgpu::naga::{
+            front::wgsl,
+            valid::{Capabilities, ValidationFlags, Validator},
+        };
+        let hdr_src = include_str!("../shaders/hdr_lighting.wgsl");
+        let vm_src = include_str!("../shaders/viewmodel.wgsl");
+        let post_src = format!(
+            "{}\n{}",
+            include_str!("../shaders/camera_feed.wgsl"),
+            include_str!("../shaders/post_final.wgsl")
+        );
+        for (name, src) in [
+            ("hdr_lighting.wgsl", hdr_src),
+            ("viewmodel.wgsl", vm_src),
+            ("post_final+camera_feed.wgsl", post_src.as_str()),
+        ] {
+            let module = wgsl::parse_str(src)
+                .unwrap_or_else(|e| panic!("{name}:\n{}", e.emit_to_string(src)));
+            Validator::new(ValidationFlags::all(), Capabilities::all())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{name}:\n{}", e.emit_to_string(src)));
+        }
+        assert!(
+            hdr_src.contains("bright_albedo"),
+            "hdr_lighting.wgsl must protect bright snow/white planes from bloom blowout"
+        );
+        assert_eq!(
+            post_src.matches("field_tonemap(").count(),
+            2,
+            "post_final.wgsl must apply field_tonemap strictly once"
+        );
+    }
 }
