@@ -2078,7 +2078,7 @@ fn process_qa_requests(
                 }
             }
             QaCommand::PoseFrame => match extra.pose_probe.as_deref() {
-                Some(probe) => serde_json::json!({"ok":true,"actors":probe.snapshot()}).to_string(),
+                Some(probe) => serde_json::json!({"ok":true,"actors":probe.snapshot(),"movement":probe.movement()}).to_string(),
                 None => qa_err(
                     "pose capture requires a local offscreen debug session with SECTOR0_QA_POSE=1",
                 ),

@@ -1,5 +1,6 @@
 //! Server-side avatar samples for active treatments. The frames are relative
 //! to the feet and already include yaw. They do not replace movement bounds.
+pub(super) mod moving;
 mod patient;
 use super::{MedicalRuntimeState, TickBrokenBlocks};
 use crate::weapon_plugin::PlayerStanceServerState;
@@ -82,6 +83,7 @@ pub struct TreatmentBodies {
     pub tick: u32,
     players: HashMap<u32, (TreatmentFrame, Frames)>,
     falls: patient::Falls,
+    travel: HashMap<u32, moving::Track>,
 }
 
 impl TreatmentBodies {
@@ -120,12 +122,19 @@ pub(crate) fn avatar_contact(
     // Each dimension publishes a complete pose once per simulation tick.
     // The world movement envelope remains untouched. A miss in an active
     // pose must not be re-tested against the stationary avatar.
-    let Some((frame, skin)) =
-        bodies.and_then(|b| b.players.get(&actor).filter(|(f, _)| f.tick == b.tick))
-    else {
+    let Some((anchor, skin)) = bodies.and_then(|b| {
+        b.players
+            .get(&actor)
+            .filter(|(f, _)| f.tick == b.tick)
+            .map(|(f, skin)| (f.feet, skin))
+            .or_else(|| {
+                let t = b.travel.get(&actor)?;
+                (t.last.tick == b.tick).then_some((glam::DVec3::from_array(t.last.feet), &t.body))
+            })
+    }) else {
         return rest().map(|t| (t, None));
     };
-    if frame.feet.distance_squared(feet) > 4. {
+    if anchor.distance_squared(feet) > 4. {
         return rest().map(|t| (t, None));
     }
     let from = start - feet;

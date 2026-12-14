@@ -69,14 +69,17 @@ impl Roll {
     pub fn lateral(self) -> bool {
         self.prone || self.side.abs() > self.forward.abs() * 1.25
     }
+    pub fn turn(self) -> sector0_medical::body_pose::locomotion::Turn {
+        sector0_medical::body_pose::locomotion::Turn::from_local(
+            self.progress(),
+            self.prone,
+            self.side,
+            self.forward,
+        )
+    }
+
     pub fn rotation(self) -> Quat {
-        let t = self.progress();
-        let angle = std::f32::consts::TAU * t * t * (3. - 2. * t);
-        if self.lateral() {
-            Quat::from_rotation_z(-self.side.signum() * angle)
-        } else {
-            Quat::from_rotation_x(-self.forward.signum() * angle)
-        }
+        self.turn().rotation
     }
     pub fn arch(self) -> f32 {
         (std::f32::consts::PI * self.progress()).sin()

@@ -23,6 +23,7 @@ pub(super) struct ProbeInfo {
 
 struct Sample {
     info: ProbeInfo,
+    stamp: Option<super::movement::Stamp>,
     id: u32,
     phase: f32,
     weight: f32,
@@ -54,9 +55,11 @@ impl PoseProbe {
         };
         samples.clear();
         for peer in peers {
-            let Some(action) = peer.pose.treatment else {
+            let action = peer.pose.treatment;
+            let stamp = peer.pose.stamp;
+            if (action.is_none() && stamp.is_none()) || peer.fallen.is_some() {
                 continue;
-            };
+            }
             if peer
                 .local
                 .as_ref()
@@ -80,8 +83,9 @@ impl PoseProbe {
             samples.push(Sample {
                 info,
                 id: peer.entity,
-                phase: action.motion.progress,
-                weight: action.motion.weight,
+                stamp,
+                phase: action.map_or(peer.pose.phase, |a| a.motion.progress),
+                weight: action.map_or(peer.pose.progress, |a| a.motion.weight),
                 section,
                 matrix: clip,
                 capture,
@@ -96,7 +100,7 @@ impl PoseProbe {
         let Ok(samples) = self.0.lock() else {
             return serde_json::Value::Null;
         };
-        serde_json::Value::Array(samples.iter().map(|s| {
+        serde_json::Value::Array(samples.iter().filter(|s|s.stamp.is_none()).map(|s| {
             let origin=glam::DVec3::from_array(s.section.map(f64::from))*16.;
             serde_json::json!({
                 "clip":s.matrix.to_cols_array(), "section":s.section, "slim":s.capture.slim,
@@ -112,9 +116,26 @@ impl PoseProbe {
         }).collect())
     }
 
+    pub(crate) fn movement(&self) -> serde_json::Value {
+        let Ok(samples) = self.0.lock() else {
+            return serde_json::Value::Null;
+        };
+        serde_json::Value::Array(samples.iter().filter_map(|s| {
+            let time=s.stamp?;
+            let origin=s.capture.root.w_axis.truncate();
+            let world=glam::DVec3::from_array(s.section.map(f64::from))*16.;
+            Some(serde_json::json!({
+                "actor":s.id,"from":time.from,"tick":time.tick,"alpha":time.blend,
+                "action":time.action,"phase":s.phase,"progress":s.weight,"slim":s.capture.slim,
+                "feet":(world+origin.as_dvec3()).to_array(),
+                "points":s.capture.joints.map(|p|(p-origin).to_array())
+            }))
+        }).collect())
+    }
+
     pub(crate) fn draw(&self, batch: &mut HudBatch, w: f32, h: f32) {
         let Ok(samples) = self.0.lock() else { return };
-        for s in samples.iter() {
+        for s in samples.iter().filter(|s| s.stamp.is_none()) {
             s.capture.draw(batch, s.matrix, w, h);
         }
     }

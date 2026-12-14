@@ -33,6 +33,11 @@ const AID_CHANNEL: ResourceLocation<'static> = rl!("sector0:aid_pose_v1");
 #[derive(bevy_ecs::prelude::Component)]
 pub(crate) struct AidSubscriber;
 
+const MOTION_CHANNEL: ResourceLocation<'static> = rl!("sector0:motion_v1");
+
+#[derive(bevy_ecs::prelude::Component)]
+pub(crate) struct MotionSubscriber;
+
 const SECTOR0_CHANNEL: ResourceLocation<'static> = rl!("sector0:v1");
 
 #[derive(Message, Clone, Debug)]
@@ -120,6 +125,10 @@ fn on_serverbound_custom_payload(
         }
         return;
     }
+    if raw.channel == MOTION_CHANNEL && raw.data.0.0 == sector0_protocol::motion::SUBSCRIBE {
+        commands.entity(on.entity).insert(MotionSubscriber);
+        return;
+    }
     if raw.channel == AID_CHANNEL && raw.data.0.0 == sector0_protocol::aid_pose::SUBSCRIBE {
         commands.entity(on.entity).insert(AidSubscriber);
         return;
@@ -152,6 +161,22 @@ fn encode_play_custom_payload(msg: &ServerMessage) -> Option<Bytes> {
         }
     };
     wrap_payload(SECTOR0_CHANNEL, &s0_bytes)
+}
+
+pub(crate) fn broadcast_motion(
+    writer: &mut MessageWriter<OutboundPlayerPacket>,
+    sessions: impl IntoIterator<Item = PlayerSession>,
+    frame: sector0_protocol::motion::Motion,
+) {
+    let Some(body) = frame
+        .encode()
+        .and_then(|b| wrap_payload(MOTION_CHANNEL, &b))
+    else {
+        return;
+    };
+    for session in sessions {
+        writer.write(to(session, PacketPayload::OwnEntityState(body.clone())));
+    }
 }
 
 pub(crate) fn broadcast_aid(

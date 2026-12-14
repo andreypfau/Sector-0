@@ -1180,6 +1180,7 @@ pub struct Sector0ClientWorldState {
     /// Peer medical visual animations/dressings (`entity_id -> peer medical visual`).
     pub peer_medical_visuals: HashMap<u32, PeerMedicalVisualSyncMsg>,
     pub medical_timelines: HashMap<u32, MedicalTimeline>,
+    pub(crate) motion_poses: HashMap<u32, motion::Track>,
     pub released_medical_request: Option<(u32, u32)>,
     /// Live thrown grenades tracked by `grenade_entity_id`.
     pub active_grenades: HashMap<u32, GrenadeEventMsg>,
@@ -1848,6 +1849,7 @@ pub fn send_sector0_client_message(
 
 mod aid_pose;
 pub(crate) mod environment;
+pub(crate) mod motion;
 pub(crate) mod trails;
 
 pub struct Sector0ProtocolPlugin;
@@ -1858,7 +1860,14 @@ impl Plugin for Sector0ProtocolPlugin {
             .add_message::<Sector0ServerEvent>()
             .add_observer(on_clientbound_custom_payload)
             .add_observer(on_clientbound_login_reset_world)
-            .add_systems(PostUpdate, (aid_pose::subscribe, environment::subscribe))
+            .add_systems(
+                PostUpdate,
+                (
+                    aid_pose::subscribe,
+                    environment::subscribe,
+                    motion::subscribe,
+                ),
+            )
             .add_observer(on_respawn_npc_dimension)
             .add_observer(on_clientbound_remove_entities_prune)
             .add_systems(Update, reset_world_on_connection_ended);
@@ -1874,7 +1883,11 @@ fn on_clientbound_login_reset_world(
     if let Some(pkt) = event.packet() {
         world_state.npc_dimension = pkt.player_spawn_info.dimension.as_str().to_owned();
         let generation = world_state.environment.begin();
-        commands.entity(event.entity).insert((aid_pose::Subscribe, environment::Subscribe(generation)));
+        commands.entity(event.entity).insert((
+            aid_pose::Subscribe,
+            motion::Subscribe,
+            environment::Subscribe(generation),
+        ));
     }
 }
 
@@ -1885,9 +1898,14 @@ fn on_respawn_npc_dimension(
 ) {
     if let Some(pkt) = event.packet() {
         world_state.set_npc_dimension(pkt.player_spawn_info.dimension.as_str());
+        world_state.motion_poses.clear();
         world_state.trails = trails::TrailState::default();
         let generation = world_state.environment.begin();
-        commands.entity(event.entity).insert((aid_pose::Subscribe, environment::Subscribe(generation)));
+        commands.entity(event.entity).insert((
+            aid_pose::Subscribe,
+            motion::Subscribe,
+            environment::Subscribe(generation),
+        ));
     }
 }
 
@@ -1915,6 +1933,7 @@ fn on_clientbound_remove_entities_prune(
             world_state.player_medical.remove(&eid);
             world_state.peer_medical_visuals.remove(&eid);
             world_state.medical_timelines.remove(&eid);
+            world_state.motion_poses.remove(&eid);
             if world_state.expected_medical_inspect == Some((1, eid)) {
                 world_state.expect_medical_inspection(None);
             }
@@ -1944,6 +1963,14 @@ fn on_clientbound_custom_payload(
         match sector0_protocol::codec::environment::decode(raw.data.0.0) {
             Ok(snapshot) => { state.environment.accept(snapshot); }
             Err(_) => state.decode_errors_total = state.decode_errors_total.saturating_add(1),
+        }
+        return;
+    }
+    if raw.channel == motion::CHANNEL {
+        if let Some(frame) = sector0_protocol::motion::Motion::decode(raw.data.0.0) {
+            state.receive_motion(frame, monotonic_now_ns());
+        } else {
+            state.decode_errors_total = state.decode_errors_total.saturating_add(1);
         }
         return;
     }

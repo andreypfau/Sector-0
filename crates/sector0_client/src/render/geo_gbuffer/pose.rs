@@ -6,12 +6,16 @@ use crate::infantry::anim::{
 };
 use crate::render::viewmodel_pass::solve_two_bone_ik;
 use glam::{EulerRot, Mat4, Quat, Vec3};
+use sector0_medical::body_pose::{
+    locomotion::{articulate, fit_core, roll_floor, roll_pose},
+    plant_palms, supported_limb,
+};
 use sector0_protocol::messages::{BODY_ACTION_CLIMB_2B, BODY_ACTION_MANTLE_1B};
 use sector0_protocol::messages::{
     BODY_ACTION_INSPECT, BODY_ACTION_RELOAD_DRY, BODY_ACTION_RELOAD_TAC,
 };
 
-fn base_motion(p: Pose, slim: bool) -> sector0_medical::body_pose::BaseMotion {
+pub(super) fn base_motion(p: Pose, slim: bool) -> sector0_medical::body_pose::BaseMotion {
     sector0_medical::body_pose::BaseMotion {
         yaw: 0.,
         pitch: p.pitch,
@@ -19,11 +23,7 @@ fn base_motion(p: Pose, slim: bool) -> sector0_medical::body_pose::BaseMotion {
         prone: p.prone,
         slim,
         wall: p.treatment_wall,
-        space: if p.roll.is_none() && p.ledge.is_none() {
-            p.space
-        } else {
-            Default::default()
-        },
+        space: p.space,
         sprint: p.sprint,
         ads: p.ads,
         moving: p.moving,
@@ -34,10 +34,6 @@ fn base_motion(p: Pose, slim: bool) -> sector0_medical::body_pose::BaseMotion {
         ledge: p.ledge,
         free_hand: p.free_hand,
     }
-}
-
-fn reach(p: Pose) -> f32 {
-    base_motion(p, false).reach()
 }
 
 pub(super) struct Solved {
@@ -85,20 +81,23 @@ pub(super) fn carrying_device(
             tip = tip.lerp(temple, reach * reach * (3. - 2. * reach));
         }
         let pole = shoulder + q * Vec3::new(side * 0.42, -0.75, 0.05);
-        let elbow = solve_two_bone_ik(shoulder, tip, pole, 0.375, 0.375);
-        body[index..index + 3].copy_from_slice(&limb(shoulder, elbow, tip));
+        let arm = supported_limb(shoulder, tip, pole, 0.142);
+        if let Some(dst) = body.get_mut(index..index + 3) {
+            dst.copy_from_slice(&limb(shoulder, arm.mid, arm.tip));
+        }
     }
     let turn = p.roll.map_or(Mat4::IDENTITY, |roll| {
-        let turn = roll_pose(&mut body, roll, slim);
+        let turn = roll_pose(&mut body, roll.turn(), slim);
         let lift = 0.003 - roll_floor(&body, slim);
         for ring in &mut body {
             ring.w_axis.y += lift;
         }
         Mat4::from_translation(Vec3::Y * lift) * turn
     });
+    let wall = fit_core(&mut body, base_motion(p, slim), p.roll.is_some());
     (
         body,
-        turn * tilt * base * Mat4::from_scale(Vec3::splat(0.5)),
+        wall * turn * tilt * base * Mat4::from_scale(Vec3::splat(0.5)),
     )
 }
 
@@ -107,127 +106,15 @@ pub(super) fn using_item(
     slim: bool,
     item: crate::infantry::item_use::Use,
 ) -> (Palette, Mat4) {
-    let mut body = body_pose(p);
-    let eye = body[1].w_axis.truncate() + Vec3::Y * 0.19;
-    let (prop, right, left) = item.pose(eye, false);
-    for (side, hand, i) in [(1., right, 5), (-1., left, 8)] {
-        let shoulder = body[2].w_axis.truncate() + Vec3::X * side * if slim { 0.33 } else { 0.37 };
-        let pole = shoulder + Vec3::new(side * 0.47, -1., 0.04);
-        let elbow = solve_two_bone_ik(shoulder, hand, pole, 0.375, 0.375);
-        let grip = hand + Vec3::new(side * 0.048, -0.065, 0.025);
-        body[i..i + 3].copy_from_slice(&limb(shoulder, elbow, grip));
-    }
-    (body, prop)
-}
-
-fn plant_palms(body: &mut Palette, p: Pose, slim: bool) {
-    let Some(edge) = p.ledge else {
-        return;
-    };
-    let w = reach(p);
-    if w <= 0. {
-        return;
-    }
-    let span = p.palm_side.unwrap_or(Vec3::X);
-    let flat = Quat::from_rotation_arc(Vec3::X, span);
-    let neck = body[2].w_axis.truncate();
-    for (side, start) in [(1., 5), (-1., 8)] {
-        let target = edge + span * (0.28 * side);
-        let arm = &mut body[start..start + 3];
-        let shoulder = arm[0]
-            .w_axis
-            .truncate()
-            .lerp(neck + Vec3::X * side * if slim { 0.344 } else { 0.375 }, w);
-        let hand = arm[2].w_axis.truncate().lerp(target, w);
-        let pole = shoulder + Vec3::new(side * 0.64, 0.16, 0.72);
-        let mut elbow = solve_two_bone_ik(shoulder, hand, pole, 0.375, 0.375);
-        elbow.y = elbow.y.max(hand.y + 0.145 * w);
-        let [a, b, c] = limb(shoulder, elbow, hand);
-        let wrist = Quat::from_mat4(&c).slerp(flat, w);
-        arm.copy_from_slice(&[a, b, frame(hand, wrist)]);
-    }
-}
-
-// Tuck first, rotate the compact silhouette and then extend into the
-// original stance. A prone player rolls about the long axis of the body.
-fn roll_pose(body: &mut Palette, r: crate::infantry::roll::Roll, slim: bool) -> Mat4 {
-    let t = r.progress();
-    let tuck = ease(t / 0.29) * ease((1. - t) / 0.31);
-    let mut curled = *body;
-    let pelvis = if r.prone {
-        Vec3::new(0., 0.24, 0.31)
-    } else {
-        Vec3::new(0., 0.47, 0.27)
-    };
-    let spine = Quat::from_rotation_x(if r.prone { -1.53 } else { -0.94 });
-    let neck = pelvis + spine * Vec3::Y * 0.70;
-    let nod = Quat::from_rotation_x(if r.prone { -1.18 } else { -1.92 });
-    let head = neck + nod * Vec3::Y * 0.22;
-    curled[0] = frame(head + nod * Vec3::Y * 0.25, nod);
-    curled[1] = frame(head - nod * Vec3::Y * 0.25, nod);
-    curled[2] = frame(neck, spine);
-    curled[3] = frame(neck.lerp(pelvis, 0.5), spine);
-    curled[4] = frame(pelvis, spine);
-    for (s, a, l) in [(1., 5, 11), (-1., 8, 14)] {
-        let shoulder = neck + Vec3::X * s * if slim { 0.326 } else { 0.355 };
-        let elbow = shoulder + Vec3::new(0.028 * s, -0.305, 0.19);
-        let palm = elbow + Vec3::new(-0.219 * s, 0.015, -0.293);
-        curled[a..a + 3].copy_from_slice(&limb(shoulder, elbow, palm));
-        let hip = pelvis + Vec3::X * (0.133 * s);
-        let knee = hip
-            + if r.prone {
-                Vec3::new(0.02 * s, -0.06, 0.366)
-            } else {
-                Vec3::new(0.03 * s, -0.087, -0.36)
-            };
-        let foot = knee
-            + if r.prone {
-                Vec3::new(0., 0.122, 0.345)
-            } else {
-                Vec3::new(0., -0.234, 0.286)
-            };
-        curled[l..l + 3].copy_from_slice(&limb(hip, knee, foot));
-    }
-    let rotate = r.rotation();
-    let center = Vec3::Y * if r.prone { 0.24 } else { 0.68 };
-    for (orig, goal) in body.iter_mut().zip(curled) {
-        let at = orig.w_axis.truncate().lerp(goal.w_axis.truncate(), tuck);
-        let q = Quat::from_mat4(orig).slerp(Quat::from_mat4(&goal), tuck);
-        *orig = frame(center + rotate * (at - center), rotate * q);
-    }
-    frame(center - rotate * center, rotate)
-}
-
-fn roll_floor(body: &Palette, slim: bool) -> f32 {
-    let mut low = f32::MAX;
-    for (i, orig) in body.iter().enumerate() {
-        // Extent along world Y of the actual rotated skin cross-section,
-        // including the outer skin layer (hat, sleeves, trousers).
-        let (x, z, extra) = match i {
-            0 | 1 => (4., 4., 0.5),
-            2..=4 => (4., 2., 0.25),
-            5..=10 if slim => (1.5, 2., 0.25),
-            _ => (2., 2., 0.25),
-        };
-        let rim = orig.x_axis.y.abs() * (x + extra)
-            + orig.z_axis.y.abs() * (z + extra)
-            + extra * orig.y_axis.y.abs();
-        low = low.min(orig.w_axis.y - rim / 16.);
-    }
-    low
+    item.kind.shared().solve(item.elapsed, base_motion(p, slim))
 }
 
 pub(super) fn unarmed(p: Pose, slim: bool) -> Palette {
-    let mut body = base_motion(p, slim).solve(None);
-    plant_palms(&mut body, p, slim);
-    if let Some(r) = p.roll {
-        roll_pose(&mut body, r, slim);
-        let lift = 0.003 - roll_floor(&body, slim);
-        for ring in &mut body {
-            ring.w_axis.y += lift;
-        }
-    }
-    body
+    articulate(
+        base_motion(p, slim),
+        p.roll.map(crate::infantry::roll::Roll::turn),
+        p.palm_side,
+    )
 }
 
 fn placement(p: Pose, neck: Vec3, scale: f32, rear: f32, cant: f32) -> (Mat4, Quat) {
@@ -417,7 +304,7 @@ pub(super) fn solve(
     }
     let mut fx_held = fx_held;
     if let Some(roll) = p.roll {
-        let turn = roll_pose(&mut body, roll, slim);
+        let turn = roll_pose(&mut body, roll.turn(), slim);
         let t = roll.progress();
         let tuck = ease(t / 0.24) * ease((1. - t) / 0.24);
         let chest = body[3];
@@ -469,7 +356,7 @@ pub(super) fn solve(
         }
         fx_held = held;
     } else {
-        plant_palms(&mut body, p, slim);
+        plant_palms(&mut body, base_motion(p, slim), p.palm_side);
     }
     Solved {
         body,
@@ -487,6 +374,73 @@ mod tests {
         geo_mesh::bake_geo_model, infantry::anim::load_weapon_animation_set,
         vehicle::catalog::default_assets_root,
     };
+
+    #[test]
+    fn supported_palms_and_carrying_a_ration_never_stretch_a_forearm() {
+        let mut item =
+            crate::infantry::item_use::Use::new(crate::infantry::item_use::Kind::Meal, 0);
+        for slim in [false, true] {
+            for i in 0..=45 {
+                let t = i as f32 / 45.;
+                let edge = Vec3::new(0.5, 1.94 - t * 1.80, -0.81);
+                let body = unarmed(
+                    Pose {
+                        ledge: Some(edge),
+                        action: BODY_ACTION_CLIMB_2B,
+                        progress: t,
+                        ..Default::default()
+                    },
+                    slim,
+                );
+                item.elapsed = t * item.kind.duration();
+                let (meal, _) = using_item(Pose::default(), slim, item);
+                for (idx, actor) in [body, meal].iter().enumerate() {
+                    for &[a, b] in &[[5, 6], [6, 7], [8, 9], [9, 10]] {
+                        let span = actor[a].w_axis.distance(actor[b].w_axis);
+                        assert!((span - 0.375).abs() < 0.0003, "{i} {idx} {a}: {span}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn turning_over_and_drinking_next_to_a_wall_keep_the_head_clear() {
+        use crate::infantry::{
+            item_use::{Kind, Use},
+            roll::Roll,
+        };
+        let base = Pose {
+            space: sector0_medical::body_pose::BodySpace::sample(
+                glam::DVec3::new(0.50, 0., 0.31),
+                0.,
+                |_, _, z| z < 0,
+            ),
+            ..Default::default()
+        };
+        for prone in [true, false] {
+            for i in 0..=40 {
+                let t = i as f32 / 40.;
+                let mut r = Roll::from_input(Vec3::NEG_Z, 0., 0., prone);
+                r.elapsed = t * Roll::DURATION;
+                let p = Pose {
+                    prone: f32::from(prone),
+                    ..base
+                };
+                let mut item = Use::new(Kind::Water, 0);
+                item.elapsed = t * item.kind.duration();
+                for actor in [
+                    unarmed(Pose { roll: Some(r), ..p }, false),
+                    using_item(p, false, item).0,
+                ] {
+                    for m in actor.iter().take(2) {
+                        let near = m.w_axis.z - 0.25 * (m.x_axis.z.abs() + m.z_axis.z.abs());
+                        assert!(near >= -0.305, "{prone} {i} {near}");
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn both_palms_land_flat_on_the_lip_while_the_body_rises() {
         let root = default_assets_root();

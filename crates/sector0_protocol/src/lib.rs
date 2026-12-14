@@ -7,6 +7,7 @@ pub mod aid_pose;
 pub mod codec;
 pub mod limits;
 pub mod messages;
+pub mod motion;
 pub mod parkour;
 
 /// Custom payload channel identifier registered by Sector-0 server and client.

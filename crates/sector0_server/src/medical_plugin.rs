@@ -1,5 +1,6 @@
 mod persistence;
 pub mod pose;
+mod provisions;
 
 use std::collections::{HashMap, HashSet};
 
@@ -282,6 +283,8 @@ struct PeerVisualEntry {
     target_kind: u8,
     target_id: u32,
     expires_at_s: Option<f32>,
+    started_tick: u32,
+    portion: Option<provisions::Portion>,
     event_seq: u16,
 }
 
@@ -293,6 +296,8 @@ impl Default for PeerVisualEntry {
             target_kind: 0,
             target_id: 0,
             expires_at_s: None,
+            started_tick: 0,
+            portion: None,
             event_seq: 0,
         }
     }
@@ -365,6 +370,8 @@ impl MedicalRuntimeState {
     ) -> u16 {
         let now = self.sim_time_s;
         let entry = self.peer_visuals.entry(entity_id).or_default();
+        entry.started_tick = self.sync_tick;
+        entry.portion = None;
         entry.anim_kind = anim_kind;
         entry.held_item_id = held_item_id.into();
         entry.target_kind = target_kind;
@@ -382,6 +389,7 @@ impl MedicalRuntimeState {
             return false;
         }
         entry.anim_kind = ANIM_NONE;
+        entry.portion = None;
         entry.held_item_id.clear();
         entry.target_kind = 0;
         entry.target_id = 0;
@@ -502,6 +510,7 @@ impl Plugin for Sector0MedicalPlugin {
                     step_medical_simulation,
                     advance_medical_holds,
                     pose::sample,
+                    pose::moving::sample,
                     publish_medical_holds,
                 )
                     .chain()
@@ -1019,6 +1028,7 @@ fn clamp_impaired_player_movement(mut players: ImpairedPlayerQuery<'_, '_>) {
 
 #[derive(SystemParam)]
 struct MedPacketInventory<'w, 's> {
+    action: Query<'w, 's, &'static crate::weapon_plugin::PlayerWeaponRuntime>,
     selected: Query<'w, 's, &'static mcrs_minecraft_engine_item::Selected>,
     custom_data: Query<'w, 's, &'static CustomData>,
     counts: Query<'w, 's, &'static Count>,
@@ -1769,148 +1779,110 @@ fn process_medical_client_packets(
                 let sender_pos = tf.translation;
                 let posture_val = *posture;
                 let (cab_ctx, cab_hazard) = resolve_cab_context(occ, &vehicles, &catalog);
-                match prov.action {
-                    0 => {
-                        // Start eating/drinking
-                        if med.0.life_state != LifeState::Alive
-                            || posture_val.is_immobilized()
-                            || cab_hazard
-                        {
-                            continue;
-                        }
+                let notify = match prov.action {
+                    0 | 1 => {
                         let Some(kind) = provision_kind_from_id(&prov.item_id) else {
                             continue;
                         };
-                        if matches!(
-                            cab_ctx,
-                            CabContext::EnclosedVehicle { speed_mps } if speed_mps >= 0.5
-                        ) && matches!(
-                            kind,
-                            sector0_medical::ProvisionKind::MreRation
-                                | sector0_medical::ProvisionKind::TushonkaCan
-                        ) {
-                            continue;
-                        }
-                        let has_item = is_invulnerable_gamemode(gm)
-                            || slots
-                                .and_then(|s| {
-                                    read_slot_medical_item(
-                                        s,
-                                        u16::from(prov.item_slot),
-                                        &inv.custom_data,
-                                    )
-                                })
-                                .is_some_and(|(id, charges, _)| id == prov.item_id && charges >= 1);
-                        if !has_item {
-                            continue;
-                        }
-                        runtime.set_peer_visual(
-                            sender_net_id,
-                            ANIM_SELF_EAT_DRINK,
-                            prov.item_id,
-                            0,
-                            sender_net_id,
-                            Some(3.0),
-                        );
-                        let vis = build_peer_visual_msg(
-                            sender_net_id,
-                            &med.0,
-                            posture_val,
-                            runtime.peer_visuals.get(&sender_net_id),
-                        );
-                        broadcast_peer_visual_within_range(
-                            &mut packets,
-                            sender_pos,
-                            &peer_positions,
-                            &vis,
-                        );
-                    }
-                    1 => {
-                        // CommitPortion
                         if med.0.life_state != LifeState::Alive
                             || posture_val.is_immobilized()
                             || cab_hazard
+                            || matches!(gm, Some(PlayerGameMode(GameMode::Spectator)))
+                            || stances.get(sender_entity).is_ok_and(|s| s.is_rolling())
+                            || inv.action.get(sender_entity).is_ok_and(|p| {
+                                matches!(
+                                    p.active_action_kind,
+                                    sector0_protocol::motion::MANTLE
+                                        | sector0_protocol::motion::VAULT
+                                        | sector0_protocol::motion::CLIMB
+                                )
+                            })
+                            || (matches!(
+                                cab_ctx,
+                                CabContext::EnclosedVehicle { speed_mps } if speed_mps >= 0.5
+                            ) && matches!(
+                                kind,
+                                sector0_medical::ProvisionKind::MreRation
+                                    | sector0_medical::ProvisionKind::TushonkaCan
+                            ))
                         {
                             continue;
                         }
-                        let Some(kind) = provision_kind_from_id(&prov.item_id) else {
+                        let Some(slots) = slots else { continue };
+                        let slot = prov.item_slot;
+                        let Some(stack) = slots.get(usize::from(slot)) else {
                             continue;
                         };
-                        if matches!(
-                            cab_ctx,
-                            CabContext::EnclosedVehicle { speed_mps } if speed_mps >= 0.5
-                        ) && matches!(
-                            kind,
-                            sector0_medical::ProvisionKind::MreRation
-                                | sector0_medical::ProvisionKind::TushonkaCan
-                        ) {
+                        if slot > 8
+                            || inv.selected.get(sender_entity).map(|s| s.0).ok() != Some(slot)
+                            || !read_slot_medical_item(slots, u16::from(slot), &inv.custom_data)
+                                .is_some_and(|(id, count, _)| id == prov.item_id && count > 0)
+                        {
                             continue;
                         }
-                        if !is_invulnerable_gamemode(gm) {
-                            let Some(slots_ref) = slots else {
-                                continue;
-                            };
-                            let matches_id = read_slot_medical_item(
-                                slots_ref,
-                                u16::from(prov.item_slot),
-                                &inv.custom_data,
-                            )
-                            .is_some_and(|(id, c, _)| id == prov.item_id && c >= 1);
-                            if !matches_id {
-                                continue;
-                            }
-                            if !consume_slot_charges(
-                                sender_entity,
-                                u16::from(prov.item_slot),
-                                1,
-                                None,
-                                slots_ref,
-                                gm,
-                                &inv.custom_data,
-                                &inv.counts,
-                                inv.table.as_deref(),
-                                vanilla_present,
-                                fallback_src,
-                                &mut commands,
-                            ) {
-                                continue;
-                            }
-                        }
-                        apply_provision_portion(&mut med.0, kind);
-                        runtime.set_peer_visual(
-                            sender_net_id,
-                            ANIM_SELF_EAT_DRINK,
-                            prov.item_id,
-                            0,
-                            sender_net_id,
-                            Some(3.0),
-                        );
-                        send_sector0_to_player(
-                            &mut packets,
-                            sender_session,
-                            &ServerMessage::MedicalDetailedState(build_detailed_state_msg(
+                        if prov.action == 0 {
+                            runtime.begin_portion(
                                 sender_net_id,
-                                &med.0,
-                                posture_val,
-                                kin.dead_elapsed_s,
-                            )),
-                        );
+                                &prov.item_id,
+                                slot,
+                                stack.to_bits(),
+                            )
+                        } else {
+                            if !runtime.portion_ready(
+                                sender_net_id,
+                                &prov.item_id,
+                                slot,
+                                stack.to_bits(),
+                            ) || (!is_invulnerable_gamemode(gm)
+                                && !consume_slot_charges(
+                                    sender_entity,
+                                    u16::from(slot),
+                                    1,
+                                    None,
+                                    slots,
+                                    gm,
+                                    &inv.custom_data,
+                                    &inv.counts,
+                                    inv.table.as_deref(),
+                                    vanilla_present,
+                                    fallback_src,
+                                    &mut commands,
+                                ))
+                            {
+                                continue;
+                            }
+                            runtime.finish_portion(sender_net_id);
+                            apply_provision_portion(&mut med.0, kind);
+                            send_sector0_to_player(
+                                &mut packets,
+                                sender_session,
+                                &ServerMessage::MedicalDetailedState(build_detailed_state_msg(
+                                    sender_net_id,
+                                    &med.0,
+                                    posture_val,
+                                    kin.dead_elapsed_s,
+                                )),
+                            );
+                            // Same timeline after contact, no second start event.
+                            false
+                        }
                     }
-                    2 if runtime.clear_peer_visual(sender_net_id) => {
-                        let vis = build_peer_visual_msg(
-                            sender_net_id,
-                            &med.0,
-                            posture_val,
-                            runtime.peer_visuals.get(&sender_net_id),
-                        );
-                        broadcast_peer_visual_within_range(
-                            &mut packets,
-                            sender_pos,
-                            &peer_positions,
-                            &vis,
-                        );
-                    }
-                    _ => {}
+                    2 => runtime.cancel_portion(sender_net_id, &prov.item_id, prov.item_slot),
+                    _ => false,
+                };
+                if notify {
+                    let vis = build_peer_visual_msg(
+                        sender_net_id,
+                        &med.0,
+                        posture_val,
+                        runtime.peer_visuals.get(&sender_net_id),
+                    );
+                    broadcast_peer_visual_within_range(
+                        &mut packets,
+                        sender_pos,
+                        &peer_positions,
+                        &vis,
+                    );
                 }
             }
             ClientMessage::MedicalInspectQuery(q) => {
@@ -2240,6 +2212,9 @@ pub(crate) fn step_medical_simulation(
     runtime
         .last_hold_request
         .retain(|id, _| entity_by_net.contains_key(id));
+    runtime
+        .peer_visuals
+        .retain(|id, _| entity_by_net.contains_key(id));
     // 0) Expire timed peer animations (vomit bend, quick pills/inject) and prune expired vocal cooldowns.
     let now_s = runtime.sim_time_s;
     if runtime.sync_tick.is_multiple_of(200) {
@@ -2250,7 +2225,17 @@ pub(crate) fn step_medical_simulation(
     let expired_visual_ids: Vec<u32> = runtime
         .peer_visuals
         .iter()
-        .filter_map(|(&nid, e)| e.expires_at_s.filter(|&t| now_s >= t).map(|_| nid))
+        .filter_map(|(&nid, e)| {
+            let interrupted = e.portion.is_some()
+                && entity_by_net.get(&nid).is_some_and(|&entity| {
+                    players
+                        .get(entity)
+                        .is_ok_and(|(_, _, _, _, _, _, med, posture, _, _)| {
+                            med.0.life_state != LifeState::Alive || posture.is_immobilized()
+                        })
+                });
+            (interrupted || e.expires_at_s.is_some_and(|t| now_s >= t)).then_some(nid)
+        })
         .collect();
     for nid in expired_visual_ids {
         if runtime.clear_peer_visual(nid)

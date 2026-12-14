@@ -162,12 +162,125 @@ fn reach(p: BaseMotion) -> f32 {
         && p.climbing
     {
         // Release as the hips clear the lip, not at a fixed time in a clip.
-        ease(p.progress / 0.14)
+        // A low obstacle can come back to sole height on landing. End
+        // contact at the first push-off, even for a slow horizontal step.
+        let band = 0.16 + 0.26 * ease((p.progress - 0.41) / 0.30);
+        let release = ease((p.progress - 0.22) / 0.30) * ease(1. - at.y / band);
+        // A one-block vault can clear the lip in the first three ticks.
+        // Set the hands during takeoff, keep them through the push, and
+        // retain the longer reach-in when approaching a higher obstacle.
+        let takeoff = 0.067 + 0.073 * ease((at.y - 1.) / 0.28);
+        ease(p.progress / takeoff)
             * ease((1. - p.progress) / 0.22)
-            * ease((at.y + 0.22) / 0.38)
+            * ease((at.y + 0.25) / 0.22)
             * ease((0.16 - at.z) / 0.32)
+            * (1. - release)
     } else {
         0.
+    }
+}
+
+const SEGMENT: f32 = 0.375;
+const EXTENSION: f32 = 2. * SEGMENT;
+
+fn horizontal(length: f32, height: f32) -> f32 {
+    (length * length - height * height).max(0.).sqrt()
+}
+
+/// Two equal skin segments with a horizontal support plane for the middle
+/// joint. All points, including the pole, are in the same model space.
+/// Keep contact height first, then the requested horizontal position. Use
+/// the returned tip as well as the joint when the contact is out of reach.
+#[must_use]
+pub fn supported_limb(root: Vec3, target: Vec3, pole: Vec3, joint_floor: f32) -> Limb {
+    let root = if root.is_finite() { root } else { Vec3::ZERO };
+    let delta = target - root;
+    let delta = if delta.is_finite() {
+        delta
+    } else {
+        Vec3::NEG_Y * EXTENSION
+    };
+    let floor = (joint_floor - root.y).clamp(-SEGMENT, SEGMENT);
+    let floor = if floor.is_finite() { floor } else { -SEGMENT };
+    let dy = delta.y.clamp(floor - SEGMENT, EXTENSION);
+    let flat = delta.with_y(0.);
+    let forward = flat.normalize_or(Vec3::NEG_Z);
+    // If even a straight limb would put the joint below its support,
+    // the two segments meet on the plane. Their horizontal projections
+    // bound the annulus in which the wrist or ankle can still land.
+    let (near, far) = if floor > 0.5 * dy {
+        let upper = horizontal(SEGMENT, floor);
+        let lower = horizontal(SEGMENT, dy - floor);
+        ((upper - lower).abs(), upper + lower)
+    } else {
+        (0., horizontal(EXTENSION, dy))
+    };
+    let distance = flat.length().clamp(near, far);
+    let line = forward * distance + Vec3::Y * dy;
+    let half = line * 0.5;
+    let radius = horizontal(SEGMENT, half.length());
+    // The joint lives on a circle around the root-to-tip axis. Intersect
+    // this circle with the floor, never translate the joint on its own.
+    let up = (Vec3::Y * distance - forward * dy).normalize_or(Vec3::Y);
+    let side = forward.cross(Vec3::Y);
+    let hint = pole - root;
+    let bend = (up * hint.dot(up) + side * hint.dot(side)).normalize_or(up);
+    let mut offset = bend * radius;
+    if half.y + offset.y < floor && up.y > 0. {
+        let rise = ((floor - half.y) / up.y).clamp(-radius, radius);
+        let across = horizontal(radius, rise).copysign(hint.dot(side));
+        offset = up * rise + side * across;
+    }
+    Limb {
+        root,
+        mid: root + half + offset,
+        tip: root + line,
+    }
+}
+
+/// Plant the palms on the shared lip in local model space, before yaw.
+pub fn plant_palms(body: &mut Frames, motion: BaseMotion, palm_side: Option<Vec3>) {
+    let Some(edge) = motion.ledge.filter(|at| at.is_finite()) else {
+        return;
+    };
+    let w = reach(motion);
+    if w <= 0. {
+        return;
+    }
+    let span = palm_side
+        .unwrap_or(Vec3::X)
+        .with_y(0.)
+        .normalize_or(Vec3::X);
+    let flat = Quat::from_rotation_arc(Vec3::X, span);
+    let [_, _, neck, ..] = body;
+    let neck = neck.w_axis.truncate();
+    for (side, start) in [(1., 5), (-1., 8)] {
+        let target = edge + span * (0.28 * side);
+        let Some([a, b, c]) = body.get_mut(start..start + 3) else {
+            continue;
+        };
+        let shoulder = a.w_axis.truncate().lerp(
+            neck + Vec3::X * side * if motion.slim { 0.344 } else { 0.375 },
+            w,
+        );
+        let hand = c.w_axis.truncate().lerp(target, w);
+        // Lead the palm outwards, so that meeting the top of the block
+        // does not snap the elbow from behind the torso to its side.
+        let pole = b
+            .w_axis
+            .truncate()
+            .lerp(shoulder + Vec3::new(side * 0.76, 0.37, 0.31), w);
+        // A high lip may be above the shoulder. Keep the elbow as high
+        // as the joint circle permits without breaking a reachable grip.
+        let line = (hand - shoulder).clamp_length_max(EXTENSION);
+        let half = line.length() * 0.5;
+        let lift = line.normalize_or(Vec3::NEG_Z).with_y(0.).length();
+        let ceiling = shoulder.y + line.y * 0.5 + horizontal(SEGMENT, half) * lift;
+        let floor = mix(0.142, edge.y + 0.145, w).min(ceiling).max(0.142);
+        let arm = supported_limb(shoulder, shoulder + line, pole, floor);
+        [*a, *b, *c] = limb(shoulder, arm.mid, arm.tip);
+        let wrist = Quat::from_mat4(c).slerp(flat, w);
+        *c = frame(arm.tip, wrist);
     }
 }
 
@@ -227,6 +340,31 @@ fn body_pose(p: BaseMotion) -> Frames {
         pelvis = pelvis.lerp(neck - tilt * Vec3::Y * 0.75, weight);
         spine = spine.slerp(tilt, weight);
     }
+    let [right, left] = p.steps;
+    let legs = [(1., 11, right), (-1., 14, left)].map(|(side, start, stride)| {
+        let tuck = (0.5 + 0.5 * phase.cos() * side) * moving;
+        let lead = if side > 0. { 1. - rise } else { rise };
+        let step = Vec3::new(side * 0.13, 0.016, 0.) + stride * (1. - brace);
+        let foot = (step + Vec3::new(0., 0.06 + 0.27 * lead, 0.19 - 0.37 * lead) * brace).lerp(
+            Vec3::new(
+                side * (0.18 + 0.11 * tuck),
+                0.145 + 0.055 * tuck,
+                1.095 - 0.18 * tuck,
+            ),
+            prone,
+        );
+        (side, start, stride, foot)
+    });
+    // Give both planted boots the same pelvis correction. Cap the dip
+    // for stale anchors and leave the torso on its path over a ledge.
+    let mut drop = 0_f32;
+    for (side, _, _, foot) in legs {
+        let hip = pelvis + Vec3::X * (0.125 * side);
+        let span = (foot - hip).with_y(0.).length();
+        let height = horizontal(EXTENSION - 0.001, span);
+        drop = drop.max(hip.y - foot.y - height);
+    }
+    pelvis.y -= drop.min(0.13) * (1. - prone) * (1. - reach(p));
     let neck = pelvis + spine * Vec3::Y * 0.75;
     let head_rot = Quat::from_rotation_x(pitch * mix(0.74, 0.35, prone));
     let head = neck
@@ -244,57 +382,21 @@ fn body_pose(p: BaseMotion) -> Frames {
         spine.slerp(Quat::from_rotation_x(-1.47 * prone), 0.65),
     );
 
-    for (i, (side, start)) in [(1., 11), (-1., 14)].into_iter().enumerate() {
+    for (side, start, stride, foot) in legs {
         let hip = pelvis + Vec3::X * 0.125 * side;
-        // Alternating knee tuck drives the hip shift during crawling.
-        let tuck = (0.5 + 0.5 * phase.cos() * side) * moving;
-        let stride = p.steps.get(i).copied().unwrap_or_default();
-        let lead = if side > 0. { 1. - rise } else { rise };
-        let step = Vec3::new(side * 0.13, 0.016, 0.) + stride * (1. - brace);
-        let foot = (step + Vec3::new(0., 0.06 + 0.27 * lead, 0.19 - 0.37 * lead) * brace).lerp(
-            Vec3::new(
-                side * (0.18 + 0.11 * tuck),
-                0.145 + 0.055 * tuck,
-                1.095 - 0.18 * tuck,
-            ),
-            prone,
-        );
         let pole = hip + Vec3::NEG_Z.lerp(Vec3::new(side, -0.18, 0.), prone);
-        let mut knee = solve_two_bone_ik(hip, foot, pole, 0.375, 0.375);
-        knee.y = knee.y.max(0.147);
-        let [a, b, mut c] = limb(hip, knee, foot);
+        let leg = supported_limb(hip, foot, pole, 0.147);
+        let [a, b, mut c] = limb(leg.root, leg.mid, leg.tip);
         // The end ring is the sole. A planted foot must stay level even
         // when the shin is oblique, or the boot clips through the floor.
         let flex = prone.max(brace).max(ease(stride.y / 0.16));
-        c = frame(foot, Quat::IDENTITY.slerp(Quat::from_mat4(&c), flex));
+        c = frame(leg.tip, Quat::IDENTITY.slerp(Quat::from_mat4(&c), flex));
         if let Some(slice) = body.get_mut(start..start + 3) {
             slice.copy_from_slice(&[a, b, c]);
         }
     }
 
     body
-}
-
-// The elbow moves on a circle perpendicular to the shoulder-wrist axis.
-// Project to the intersection with the floor on the same side of the arm.
-fn supported_arm(root: Vec3, tip: Vec3, pole: Vec3) -> Limb {
-    let mut arm = super::bend(root, tip, pole - root);
-    const FLOOR: f32 = 0.142;
-    if arm.mid.y >= FLOOR {
-        return arm;
-    }
-    let center = root.lerp(arm.tip, 0.5);
-    let radius = center.distance(arm.mid);
-    let axis = (arm.tip - root).normalize_or(Vec3::NEG_Y);
-    let up = Vec3::Y - axis * axis.y;
-    if let Some(vertical) = up.try_normalize() {
-        let lateral = axis.cross(vertical);
-        let rise = ((FLOOR - center.y) / up.length()).clamp(-radius, radius);
-        let run = (radius * radius - rise * rise).max(0.).sqrt();
-        let side = (arm.mid - center).dot(lateral);
-        arm.mid = center + vertical * rise + lateral * run.copysign(side);
-    }
-    arm
 }
 
 fn unarmed(p: BaseMotion, slim: bool) -> Frames {
@@ -337,9 +439,8 @@ fn unarmed(p: BaseMotion, slim: bool) -> Frames {
         } else {
             hand
         };
-        let hand = shoulder + (hand - shoulder).clamp_length_max(0.75);
         let pole = shoulder + Vec3::new(side * (0.30 + p.prone), -0.7, 0.7);
-        let arm = supported_arm(shoulder, hand, pole);
+        let arm = supported_limb(shoulder, hand, pole, 0.142);
         let arm = if p.prone < 0.01 {
             clear_cuff(arm, body[3], slim, side)
         } else {
@@ -553,6 +654,272 @@ mod tests {
             duration_ticks: 60,
         }
     }
+
+    fn check_segments(body: &Frames, phase: f32) {
+        for joint in [6, 9, 12, 15] {
+            let mid = body[joint].w_axis;
+            for end in [joint - 1, joint + 1] {
+                let length = mid.distance(body[end].w_axis);
+                assert!(
+                    (length - 0.375).abs() < 0.00001,
+                    "phase={phase} joint={joint} end={end} length={length}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn support_keeps_an_exactly_reachable_palm_and_lifts_the_elbow() {
+        let shoulder = Vec3::new(0.37, 0.19, 0.1);
+        for distance in [0., 0.52, 0.7496, 0.75] {
+            let hand = shoulder + Vec3::NEG_Z * distance;
+            let arm = supported_limb(shoulder, hand, shoulder + Vec3::new(0.4, -1., 0.), 0.142);
+            assert!(arm.tip.distance(hand) < 0.00001, "{distance} {arm:?}");
+            assert!(arm.mid.y >= 0.14199);
+            assert!((arm.mid.distance(arm.root) - 0.375).abs() < 0.00001);
+            assert!((arm.mid.distance(arm.tip) - 0.375).abs() < 0.00001);
+        }
+    }
+
+    #[test]
+    fn support_keeps_the_planted_foot_through_a_full_stride() {
+        let body = BaseMotion {
+            moving: 1.,
+            phase: std::f32::consts::FRAC_PI_2,
+            steps: [Vec3::Z * 0.30, Vec3::NEG_Z * 0.30],
+            ..Default::default()
+        }
+        .solve(None);
+        for (i, side) in [(13, 1.), (16, -1.)] {
+            let sole = Vec3::new(0.13 * side, 0.016, 0.30 * side);
+            assert!(body[i].w_axis.truncate().distance(sole) < 0.00001);
+            assert!(body[i].y_axis.y > 0.999);
+        }
+        check_segments(&body, 0.25);
+    }
+
+    #[test]
+    fn support_rejects_an_unreachable_step_without_detaching_the_hip() {
+        let body = BaseMotion {
+            steps: [Vec3::Z * 1.2, Vec3::ZERO],
+            ..Default::default()
+        }
+        .solve(None);
+        assert!(body[4].w_axis.y > 0.6);
+        assert!(body[11].w_axis.distance(body[4].w_axis) < 0.126);
+        assert!(body[13].w_axis.z < 0.75);
+        assert!((body[13].w_axis.y - 0.016).abs() < 0.00001);
+        check_segments(&body, 0.);
+    }
+
+    #[test]
+    fn support_preserves_lengths_across_the_entire_gait_and_climb() {
+        for n in 0..=120 {
+            let progress = n as f32 / 120.;
+            let phase = progress * std::f32::consts::TAU;
+            let step = Vec3::Z * (0.32 * phase.sin());
+            for slim in [false, true] {
+                for (prone, climbing) in [(0., false), (0.5, false), (1., false), (0., true)] {
+                    let motion = BaseMotion {
+                        slim,
+                        prone,
+                        moving: 1.,
+                        steps: [step, -step],
+                        phase,
+                        progress,
+                        climbing,
+                        ledge: climbing.then_some(Vec3::new(0., 1.45 - 1.65 * progress, -0.51)),
+                        ..Default::default()
+                    };
+                    let mut body = motion.solve(None);
+                    plant_palms(&mut body, motion, None);
+                    check_segments(&body, progress);
+                    for knee in [12, 15] {
+                        assert!(body[knee].w_axis.y >= 0.14699, "{progress} {knee}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn support_keeps_both_palms_flat_on_a_turned_ledge_and_releases() {
+        let span = Quat::from_rotation_y(0.23) * Vec3::X;
+        for slim in [false, true] {
+            for (progress, height, distance) in
+                [(0.22, 1.05, 0.62), (0.32, 0.57, 0.49), (0.41, 0.18, 0.38)]
+            {
+                let edge = Vec3::new(0.03, height, -distance);
+                let motion = BaseMotion {
+                    slim,
+                    progress,
+                    climbing: true,
+                    ledge: Some(edge),
+                    ..Default::default()
+                };
+                let mut body = motion.solve(None);
+                plant_palms(&mut body, motion, Some(span));
+                for (idx, side) in [(7, 1.), (10, -1.)] {
+                    let goal = edge + span * (0.28 * side);
+                    assert!(body[idx].w_axis.truncate().distance(goal) < 0.00001);
+                    assert!(body[idx].y_axis.y > 0.99999);
+                    assert!(body[idx - 1].w_axis.y >= height + 0.14499);
+                }
+                check_segments(&body, progress);
+                let before = body;
+                plant_palms(
+                    &mut body,
+                    BaseMotion {
+                        progress: 1.,
+                        ..motion
+                    },
+                    Some(span),
+                );
+                assert_eq!(body, before);
+            }
+        }
+    }
+
+    #[test]
+    fn support_keeps_reachable_contacts_through_a_turn_at_the_edge() {
+        for dir in [Vec3::X, Vec3::Z, Vec3::NEG_X, Vec3::NEG_Z] {
+            for h in [0.18, 0.62, 1., 1.36, 1.51, 1.82, 2.] {
+                let edge = Vec3::new(0.1, h, -0.46);
+                let p = BaseMotion {
+                    climbing: true,
+                    progress: 0.35,
+                    ledge: Some(edge),
+                    ..Default::default()
+                };
+                let mut body = p.solve(None);
+                plant_palms(&mut body, p, Some(dir));
+                for (i, sign) in [(7, 1.), (10, -1.)] {
+                    let at = edge + dir * (0.28 * sign);
+                    let shoulder = body[i - 2].w_axis.truncate();
+                    if at.distance(shoulder) <= 0.75 {
+                        assert!(
+                            body[i].w_axis.truncate().distance(at) < 0.00001,
+                            "height={h} dir={dir:?} shoulder={shoulder:?} goal={at:?} actual={:?}",
+                            body[i].w_axis
+                        );
+                    }
+                    assert!(body[i].y_axis.y > 0.99999, "{h} {dir:?}");
+                }
+                check_segments(&body, h);
+            }
+        }
+    }
+
+    #[test]
+    fn support_keeps_the_elbows_on_the_same_side_approaching_the_lip() {
+        let mut previous = None::<Frames>;
+        let mut worst = (0., 0., 0);
+        for n in 0..=240 {
+            let t = n as f32 / 240.;
+            let motion = BaseMotion {
+                climbing: true,
+                progress: t,
+                ledge: Some(Vec3::new(0., 1.45 - 1.65 * t, -0.51)),
+                ..Default::default()
+            };
+            let mut body = motion.solve(None);
+            plant_palms(&mut body, motion, None);
+            if let Some(last) = previous {
+                for i in [6, 9] {
+                    let gap = body[i].w_axis.distance(last[i].w_axis);
+                    if gap > worst.0 {
+                        worst = (gap, t, i);
+                    }
+                }
+            }
+            previous = Some(body);
+        }
+        assert!(worst.0 < 0.0625, "{worst:?}");
+    }
+
+    #[test]
+    fn supported_vault_has_time_to_touch_before_the_first_jump_apex() {
+        // Recorded camera and observer offsets during the first 150 ms.
+        for (t, y, z) in [
+            (0.0716, 0.189, 0.45),
+            (0.137, -0.022, 0.43),
+            (0.0714, 0.935, 0.51),
+            (0.203, -0.014, 0.41),
+        ] {
+            let at = Vec3::new(0., y, -z);
+            let p = BaseMotion {
+                progress: t,
+                ledge: Some(at),
+                climbing: true,
+                moving: 0.6,
+                ..Default::default()
+            };
+            let mut body = p.solve(None);
+            plant_palms(&mut body, p, None);
+            check_segments(&body, t);
+            for (i, sign) in [(7, 1.), (10, -1.)] {
+                let gap = body[i]
+                    .w_axis
+                    .truncate()
+                    .distance(at + Vec3::X * (0.28 * sign));
+                assert!(gap < 0.002, "t={t} y={y} gap={gap}");
+            }
+        }
+    }
+
+    #[test]
+    fn palms_release_once_when_landing_on_a_low_ledge() {
+        // A running jump reaches its apex above the lip, then drops back
+        // onto it. Returning to the height of the feet is not another grip.
+        for samples in [
+            [
+                (0.147, 0.580),
+                (0.368, -0.166),
+                (0.515, -0.252),
+                (0.662, -0.024),
+                (0.735, 0.0),
+                (0.809, 0.0),
+            ],
+            [
+                (0.132, 0.247),
+                (0.263, -0.166),
+                (0.395, -0.252),
+                (0.526, -0.024),
+                (0.592, 0.0),
+                (0.658, 0.0),
+            ],
+        ] {
+            let weight = samples.map(|(progress, height)| {
+                BaseMotion {
+                    climbing: true,
+                    progress,
+                    ledge: Some(Vec3::new(0., height, -0.42)),
+                    ..Default::default()
+                }
+                .reach()
+            });
+            assert!(weight[0] > 0.98);
+            assert!(weight[2] == 0.);
+            assert!(weight[3..].iter().all(|w| *w < 0.01), "{weight:?}");
+        }
+    }
+
+    #[test]
+    fn support_does_not_stretch_to_a_ledge_above_the_shoulders() {
+        let p = BaseMotion {
+            climbing: true,
+            progress: 0.3,
+            ledge: Some(Vec3::new(0., 2.3, -0.5)),
+            ..Default::default()
+        };
+        let mut body = p.solve(None);
+        plant_palms(&mut body, p, None);
+        check_segments(&body, p.progress);
+        for shoulder in [5, 8] {
+            assert!(body[shoulder].w_axis.distance(body[shoulder + 2].w_axis) <= 0.75001);
+        }
+    }
+
     #[test]
     fn prone_elbows_keep_both_lengths_when_they_rest_on_the_floor() {
         for slim in [false, true] {

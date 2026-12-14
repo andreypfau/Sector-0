@@ -1,7 +1,10 @@
 mod assist;
 pub mod balance;
 pub mod fall;
+pub mod footwork;
 pub mod gait;
+pub mod locomotion;
+pub mod prop;
 mod rig;
 mod space;
 mod surface;

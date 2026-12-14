@@ -275,6 +275,10 @@ pub(super) fn animate(
             _ => (BODY_ACTION_NONE, 0.),
         }
     };
+    let sample = world
+        .motion_pose(id, treatment_ns)
+        .filter(|_| !impaired && inf.preview_speed().is_none());
+    p.playback(sample, body.pos, body.yaw, true);
     body.stumble.advance(
         balance,
         *p,

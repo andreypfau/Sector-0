@@ -285,6 +285,7 @@ pub struct PlayerWeaponRuntime {
     pub active_action_kind: u8,
     pub active_action_elapsed_s: f32,
     pub active_action_duration_s: f32,
+    pub parkour_support: Option<(DVec3, f32)>,
     pub throw_underhand: bool,
     pub fire_seq: u16,
     pub last_body_sync_tick: u32,
@@ -294,6 +295,7 @@ pub struct PlayerWeaponRuntime {
 
 impl PlayerWeaponRuntime {
     pub fn start_body_action(&mut self, action_kind: u8, duration_s: f32) {
+        self.parkour_support = None;
         self.active_action_kind = action_kind;
         self.active_action_elapsed_s = 0.0;
         self.active_action_duration_s = duration_s.max(0.05);
@@ -320,6 +322,7 @@ pub struct PlayerStanceServerState {
     pub rolling_elapsed_s: f32,
     pub rolling_duration_s: f32,
     pub roll_prone: bool,
+    pub roll_heading: f32,
     pub roll_dir_x_q: i8,
     pub roll_dir_z_q: i8,
     pub roll_cooldown_s: f32,
@@ -1085,10 +1088,20 @@ pub fn measure_ceiling_clearance_m(query: &dyn SmallArmsVoxelQuery, foot_pos: DV
         let bx = (foot_pos.x + ox).floor() as i32;
         let bz = (foot_pos.z + oz).floor() as i32;
         for by in start_by..=max_by {
-            if query.is_solid_collider([bx, by, bz]) {
-                let block_bottom = f64::from(by);
-                let clearance = (block_bottom - base_y).max(0.0) as f32;
-                min_clearance = min_clearance.min(clearance);
+            let cell = [bx, by, bz];
+            if !query.is_solid_collider(cell) {
+                continue;
+            }
+            // The feet can rest inside the support voxel on a path, snow
+            // layer or lower slab. Only material *above* the sole counts.
+            let origin = foot_pos + DVec3::new(ox, 0., oz);
+            let start = (f64::from(by) - base_y).max(0.001);
+            let end = (f64::from(by) + 1. - base_y).min(f64::from(min_clearance));
+            if start <= end
+                && let Some((height, _)) =
+                    query.intersect_voxel_shape(cell, origin, DVec3::Y, start, end, Vec3::NEG_Y)
+            {
+                min_clearance = min_clearance.min(height as f32);
                 break;
             }
         }
@@ -3827,6 +3840,7 @@ fn handle_player_movement_event(
                     stance.controller.crawling = false;
                     stance.controller.crawl_ready_delay_s = 0.0;
                     stance.roll_prone = stance.controller.current == PlayerStance::Prone;
+                    stance.roll_heading = std::f32::consts::PI - tf.rotation.yaw().to_radians();
                     stance.roll_dir_x_q = req.roll_dir_x_q;
                     stance.roll_dir_z_q = req.roll_dir_z_q;
                     if runtime.reload.take().is_some() {
@@ -3899,7 +3913,7 @@ fn handle_player_movement_event(
                 {
                     let dir_x = f64::from(req.roll_dir_x_q) / 127.0;
                     let dir_z = f64::from(req.roll_dir_z_q) / 127.0;
-                    let geometry_ok = voxel_query.is_none_or(|vq| {
+                    let platform = voxel_query.and_then(|vq| {
                         crate::parkour::validate_parkour_request(
                             pk_kind,
                             actor_pos.x,
@@ -3909,8 +3923,8 @@ fn handle_player_movement_event(
                             dir_z,
                             vq,
                         )
-                        .is_some()
                     });
+                    let geometry_ok = voxel_query.is_none() || platform.is_some();
                     let (leg_cost, arm_cost) = pk_kind.stamina_costs();
                     if geometry_ok && stance.stamina.try_consume_parkour(leg_cost, arm_cost) {
                         if runtime.reload.take().is_some() {
@@ -3921,6 +3935,20 @@ fn handle_player_movement_event(
                             pk_kind.body_action_kind(),
                             pk_kind.duration_with_gear_kg(gear_kg),
                         );
+                        // Retain the actual contact for later observers even
+                        // once the player's feet have passed the block face.
+                        runtime.parkour_support = platform.map(|v| {
+                            let [x, _, z] = v.block;
+                            let f = DVec3::new(dir_x, 0., dir_z).normalize_or_zero();
+                            let at = sector0_medical::body_pose::footwork::palm_center(
+                                actor_pos,
+                                f,
+                                x,
+                                v.ledge_top_y,
+                                z,
+                            );
+                            (at, (-f.x).atan2(-f.z) as f32)
+                        });
                         should_broadcast = true;
                         should_sync_stamina = true;
                     }
@@ -6549,6 +6577,69 @@ mod tests {
         );
         assert!(bullet.proj.alive, "bullet remains alive after 1st ricochet");
         assert_eq!(bullet.bounces_used, 1);
+    }
+
+    #[test]
+    fn headroom_uses_partial_support_and_ceiling_shapes_at_negative_heights() {
+        struct Room {
+            floor: f64,
+            ceiling: Option<f64>,
+        }
+        impl SmallArmsVoxelQuery for Room {
+            fn sample_ballistic(&self, _: [i32; 3]) -> Option<(VoxelMaterialClass, f32)> {
+                None
+            }
+
+            fn is_solid_collider(&self, [_, y, _]: [i32; 3]) -> bool {
+                y == -61 || (y == -59 && self.ceiling.is_some())
+            }
+
+            fn intersect_voxel_shape(
+                &self,
+                [_, y, _]: [i32; 3],
+                origin: DVec3,
+                dir: DVec3,
+                start: f64,
+                end: f64,
+                normal: Vec3,
+            ) -> Option<(f64, Vec3)> {
+                let (lo, hi) = if y == -61 {
+                    (0., self.floor)
+                } else {
+                    (self.ceiling?, 1.)
+                };
+                ray_intersect_aabb(
+                    origin,
+                    dir,
+                    DVec3::new(0., f64::from(y) + lo, 0.),
+                    DVec3::new(1., f64::from(y) + hi, 1.),
+                    start,
+                    end,
+                    normal,
+                )
+            }
+        }
+
+        for floor in [0.125, 0.5, 0.9375, 1.] {
+            let at = DVec3::new(0.5, -61. + floor, 0.5);
+            let room = Room {
+                floor,
+                ceiling: None,
+            };
+            assert_eq!(measure_ceiling_clearance_m(&room, at), 2.5);
+            for h in [0., 0.5] {
+                let room = Room {
+                    floor,
+                    ceiling: Some(h),
+                };
+                let expected = 2. + h - floor;
+                let measured = measure_ceiling_clearance_m(&room, at);
+                assert!(
+                    (f64::from(measured) - expected).abs() < 0.0001,
+                    "{floor} {h} {measured}"
+                );
+            }
+        }
     }
 
     #[test]

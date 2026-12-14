@@ -574,7 +574,18 @@ pub fn poll_infantry_controls(
         if inf.med_inspect_target.take().is_some() {
             world_state.expect_medical_inspection(None);
         }
-        inf.using = None;
+        if let Some(action) = inf.using.take()
+            && let Some(mut conn) = world.connections.iter_mut().next()
+        {
+            let _ = send_sector0_client_message(
+                &mut conn,
+                &ClientMessage::ProvisionConsumeAction(ProvisionConsumeActionMsg {
+                    action: 2,
+                    item_slot: action.slot,
+                    item_id: action.kind.id().to_owned(),
+                }),
+            );
+        }
         inf.ads_held = false;
         inf.ads_progress_01 = 0.0;
         inf.hold_breath_active = false;
@@ -754,6 +765,26 @@ pub fn poll_infantry_controls(
     let local_dead = local_id
         .and_then(|pid| world_state.player_medical.get(&pid))
         .is_some_and(|m| m.life_state == LifeStateKind::Dead);
+    let incapacitated = local_id.is_some_and(|id| {
+        world_state
+            .player_medical
+            .get(&id)
+            .is_some_and(|m| m.life_state != LifeStateKind::Alive)
+            || world_state
+                .player_medical_detailed
+                .get(&id)
+                .is_some_and(|m| m.life_state != LifeStateKind::Alive || m.posture != 0)
+            || world_state
+                .peer_medical_visuals
+                .get(&id)
+                .is_some_and(|m| m.posture != 0)
+    });
+    if incapacitated {
+        inf.parkour = None;
+        inf.roll = None;
+        inf.roll_facing = None;
+        inf.melee_elapsed_s = None;
+    }
     if local_dead
         && (keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::Space))
         && let Some(mut conn) = world.connections.iter_mut().next()
@@ -818,11 +849,20 @@ pub fn poll_infantry_controls(
         }
     }
     let held_slot = world.selected_q.iter().next().map_or(0, |s| s.0);
-    if inf.med_inspect_open
-        && !modal
-        && focused
-        && let Some(mut conn) = world.connections.iter_mut().next()
-    {
+    let stack = world
+        .slots
+        .iter()
+        .next()
+        .and_then(|s| s.get(usize::from(held_slot)));
+    let data = stack.and_then(|id| world.data.get(id).ok());
+    let item = stack.zip(data).and_then(|(id, entry)| {
+        Some((
+            held_slot,
+            id.to_bits(),
+            entry.0.get_string("sector0_item_id")?,
+        ))
+    });
+    if inf.med_inspect_open && !modal && focused {
         // The QA bridge can also inject a shortcut after PreUpdate.
         let locked = world.medical.held.is_some();
         capture_zone(&mut keys, &mut inf, locked);
@@ -838,25 +878,60 @@ pub fn poll_infantry_controls(
                 % 7;
             inf.med_zone_explicit = true;
         }
-        if keys.just_pressed(KeyCode::KeyF)
-            && inf.using.is_none()
-            && world_state.active_medical_session.is_none()
-        {
-            let prov_id = if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
-                "canteen_water"
-            } else {
-                "mre_ration"
-            };
-            let _ = send_sector0_client_message(
-                &mut conn,
-                &ClientMessage::ProvisionConsumeAction(ProvisionConsumeActionMsg {
-                    action: 0, // Start
-                    item_slot: held_slot,
-                    item_id: prov_id.to_owned(),
-                }),
-            );
-            inf.using = Kind::from_id(prov_id).map(|k| Use::new(k, held_slot));
-        }
+    }
+
+    // Inspection shortcuts remain available. Direct use requires an actual
+    // selected provision, a new press, and a continuous hold until contact.
+    let can_use = focused
+        && !modal
+        && !escape
+        && !inspect_toggle
+        && (cursor_grabbed || inf.med_inspect_open)
+        && local_id.is_some()
+        && !incapacitated
+        && inf.parkour.is_none()
+        && inf.roll.is_none()
+        && inf.melee_elapsed_s.is_none()
+        && world.medical.held.is_none()
+        && world_state.active_medical_session.is_none()
+        && !buttons.pressed(MouseButton::Left)
+        && !keys.any_just_pressed([
+            KeyCode::Space,
+            KeyCode::CapsLock,
+            KeyCode::KeyZ,
+            KeyCode::KeyQ,
+            KeyCode::KeyE,
+            KeyCode::KeyV,
+            KeyCode::KeyG,
+        ]);
+    let right = buttons.pressed(MouseButton::Right) && !buttons.just_released(MouseButton::Right);
+    let direct = !inf.med_inspect_open && right && buttons.just_pressed(MouseButton::Right);
+    let shortcut = inf.med_inspect_open && keys.just_pressed(KeyCode::KeyF);
+    if can_use
+        && inf.using.is_none()
+        && (direct || shortcut)
+        && let Some((_, stack, name)) = item
+        && let Some(k @ (Kind::Meal | Kind::Water)) = Kind::from_id(name)
+        && data
+            .and_then(|v| v.0.get_int("sector0_med_charges"))
+            .is_some_and(|n| n > 0)
+        && (direct
+            || (k == Kind::Water)
+                == (keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight)))
+        && let Some(mut conn) = world.connections.iter_mut().next()
+    {
+        let _ = send_sector0_client_message(
+            &mut conn,
+            &ClientMessage::ProvisionConsumeAction(ProvisionConsumeActionMsg {
+                action: 0,
+                item_slot: held_slot,
+                item_id: k.id().to_owned(),
+            }),
+        );
+        let mut action = Use::new(k, held_slot);
+        action.source = Some(stack);
+        action.direct = direct;
+        inf.using = Some(action);
     }
 
     if let Some(mut action) = inf.using.take()
@@ -870,13 +945,13 @@ pub fn poll_infantry_controls(
                 item_id: k.id().to_owned(),
             })
         };
-        let cancel = keys.just_pressed(KeyCode::Escape)
-            || !inf.med_inspect_open
-            || world
-                .selected_q
-                .iter()
-                .next()
-                .is_none_or(|s| s.0 != action.slot);
+        let cancel = !can_use
+            || action.slot != held_slot
+            || (!action.direct && !inf.med_inspect_open)
+            || (action.direct && !right && !action.committed)
+            || (!action.committed
+                && item
+                    .is_none_or(|(_, stack, name)| action.source != Some(stack) || name != k.id()));
         let before = action.elapsed;
         action.elapsed += dt;
         if (!action.accepted && action.elapsed >= 1.5) || cancel || action.elapsed >= k.duration() {
@@ -913,23 +988,6 @@ pub fn poll_infantry_controls(
     {
         world.medical.held = None;
     }
-    let item = world
-        .slots
-        .iter()
-        .next()
-        .and_then(|s| s.get(usize::from(held_slot)))
-        .and_then(|stack| {
-            Some((
-                held_slot,
-                stack.to_bits(),
-                world
-                    .data
-                    .get(stack)
-                    .ok()?
-                    .0
-                    .get_string("sector0_item_id")?,
-            ))
-        });
     let target = inf.med_inspect_target.unwrap_or((0, local_id.unwrap_or(0)));
     let inspected = target.0 == 0 || world_state.medical_inspect_for(target).is_some();
     let enabled = focused
@@ -938,7 +996,7 @@ pub fn poll_infantry_controls(
         && !inspect_toggle
         && (cursor_grabbed || inf.med_inspect_open)
         && local_id.is_some()
-        && !local_dead
+        && !incapacitated
         && inspected
         && inf.using.is_none()
         && inf.parkour.is_none()
@@ -976,8 +1034,12 @@ pub fn poll_infantry_controls(
             let _ = send_sector0_client_message(&mut conn, &ClientMessage::MedicalHold(request));
         }
     }
-    let interactive =
-        !screen_open && cursor_grabbed && !tactical.captures_input() && !inf.med_inspect_open;
+    let interactive = !screen_open
+        && cursor_grabbed
+        && !tactical.captures_input()
+        && !inf.med_inspect_open
+        && !incapacitated
+        && inf.using.is_none();
 
     // Follow the effective view angle, including user sensitivity and zoom.
     let look = world

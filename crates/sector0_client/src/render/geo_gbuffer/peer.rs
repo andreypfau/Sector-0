@@ -1,6 +1,7 @@
 //! Remote presentation is a client-side replacement for the world view only.
 //! Gameplay, collisions and the inventory figure stay with the native entity.
 use super::{EntityMotion, JoinedGame, NetworkEntities, Sector0ClientWorldState};
+#[cfg(test)]
 use crate::infantry::camera::stride_rate;
 use crate::infantry::catalog::ClientWeaponCatalog;
 use crate::infantry::roll::Roll;
@@ -68,6 +69,7 @@ impl Skin {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Pose {
+    pub stamp: Option<super::movement::Stamp>,
     pub cab: Option<super::cab::Rider>,
     pub operator: crate::tactical::presentation::Operator,
     pub device_time: f32,
@@ -106,15 +108,10 @@ pub(super) fn approach(x: &mut f32, target: f32, dt: f32, rate: f32) {
     *x += (target - *x) * (1. - (-dt * rate).exp());
 }
 
-// Cache planted feet in absolute coordinates. Use the same interpolated root
-// as extraction, so a render frame between server ticks doesn't drag a boot.
 #[derive(Default)]
 pub(super) struct Footwork {
-    last: Option<glam::DVec3>,
-    contact: [Option<glam::DVec3>; 2],
-    travel: glam::Vec3,
-    travel_speed: f32,
     preview: bool,
+    common: sector0_medical::body_pose::footwork::Footwork,
 }
 
 impl Footwork {
@@ -141,11 +138,13 @@ impl Footwork {
         }
         if let Some(speed) = preview_speed {
             let forward = glam::Quat::from_rotation_y(yaw) * glam::Vec3::NEG_Z;
-            let next = self.last.unwrap_or(pos) + (forward * speed * dt).as_dvec3();
+            let next = self.common.last().unwrap_or(pos) + (forward * speed * dt).as_dvec3();
             self.step(p, next, yaw, speed, dt, Some(phase));
             return;
         }
-        let delta = (pos - self.last.unwrap_or(pos)).as_vec3().with_y(0.);
+        let delta = (pos - self.common.last().unwrap_or(pos))
+            .as_vec3()
+            .with_y(0.);
         let speed = (delta.length() / dt.max(0.0001)).min(7.);
         self.step(p, pos, yaw, speed, dt, Some(phase));
     }
@@ -159,80 +158,10 @@ impl Footwork {
         dt: f32,
         phase: Option<f32>,
     ) {
-        use std::f32::consts::{PI, TAU};
-        let last = self.last.replace(pos).unwrap_or(pos);
-        let delta = (pos - last).as_vec3();
-        // A position correction can span many short render frames. Reject
-        // the tick displacement even when each visual delta looks plausible.
-        let correction = phase.is_none() && speed >= 20.;
-        if correction || !delta.is_finite() || delta.length_squared() > 1.44 {
-            // Rebase on the first normal tick, which can still contain the
-            // remaining fraction of the interpolation from a correction.
-            self.last = None;
-            self.contact = [None; 2];
-            self.travel = glam::Vec3::ZERO;
-            self.travel_speed = 0.;
-            p.steps = [glam::Vec3::ZERO; 2];
-            return;
-        }
-        let flat = delta.with_y(0.);
-        let facing = glam::Quat::from_rotation_y(yaw);
-        // A remote root moves across render frames even when the last pair
-        // of packets reported no delta. Count the distance exactly once and
-        // smooth only the speed used to cap cadence on fast strides.
-        let speed = if phase.is_none() {
-            let measured = (flat.length() / dt.max(0.0001)).min(12.);
-            approach(&mut self.travel_speed, measured, dt, 10.);
-            self.travel_speed
-        } else {
-            speed
-        };
-        let cadence_speed = speed.max(0.2);
-        let rate = stride_rate(cadence_speed, p.prone);
-        if let Some(dir) = flat.try_normalize() {
-            self.travel = self.travel.lerp(dir, 1. - (-16. * dt).exp());
-        }
-        // A reversal must pass through zero. Normalising a near-zero vector
-        // used to move the swinging boot across its entire arc in one frame.
-        let dir = facing.inverse() * self.travel;
-        let radians_per_metre = rate / cadence_speed;
-        p.phase = phase
-            .unwrap_or(p.phase + flat.length() * radians_per_metre)
-            .rem_euclid(TAU);
-        let reach = (0.28 + 0.065 * p.sprint - 0.09 * p.crouch) * p.moving;
-        let limit = reach * radians_per_metre;
-        for (i, foot) in p.steps.iter_mut().enumerate() {
-            let a = (p.phase + PI * (i as f32 + 1.)).rem_euclid(TAU) - PI;
-            let side = if i == 0 { 1. } else { -1. };
-            let hip = glam::Vec3::X * (0.13 * side);
-            let t = ((a.abs() - limit) / (PI - limit)).clamp(0., 1.);
-            let swing = (t * PI * 0.5).sin();
-            let extent = reach * (t * PI * 0.5).cos();
-            let travel = -a.signum() * extent * dir;
-            let mut target = travel.with_y(swing * swing * (0.105 + p.sprint * 0.10) * p.moving);
-            let Some(contact) = self.contact.get_mut(i) else {
-                continue;
-            };
-            if a.abs() <= limit && speed > 0.1 && p.prone < 0.1 && delta.y.abs() < 0.05 {
-                let at = hip - dir * (a / radians_per_metre.max(0.01));
-                let anchor = contact.get_or_insert_with(|| pos + (facing * at).as_dvec3());
-                target = (facing.inverse() * (*anchor - pos).as_vec3() - hip).with_y(0.);
-                if target.length() > 0.42 {
-                    *contact = None;
-                    target = travel;
-                }
-            } else {
-                *contact = None;
-            }
-            // Settle a stopped foot without snapping it to the opposite end
-            // of its arc; narrow lateral steps so the boots cannot cross.
-            target.x = target.x.clamp(-0.094, 0.094);
-            *foot = if speed <= 0.1 {
-                *foot * (-15. * dt).exp()
-            } else {
-                *foot + (target - *foot).clamp_length_max(10. * dt)
-            };
-        }
+        let mut sample = super::pose::base_motion(*p, false);
+        self.common.step(&mut sample, pos, yaw, speed, dt, phase);
+        p.phase = sample.phase;
+        p.steps = sample.steps;
     }
 }
 
@@ -493,15 +422,9 @@ impl Rig {
         self.feet.update(p, pos, yaw, tick_speed, dt);
         (p.treatment_wall, p.space) =
             super::medicine::body_space(pos, yaw, terrain, p.treatment.is_some());
-        self.stumble.advance(
-            super::fall::Stumble::state(world, self.eid),
-            *p,
-            self.skin.slim,
-            pos,
-            yaw,
-            dt,
-            terrain,
-        );
+        let balance = super::fall::Stumble::state(world, self.eid);
+        self.stumble
+            .advance(balance, *p, self.skin.slim, pos, yaw, dt, terrain);
         let duration = sector0_protocol::parkour::Move::from_body_action(p.action).map(|kind| {
             let kg = world
                 .player_gear
@@ -546,6 +469,23 @@ impl Rig {
             self.correction -= delta;
             p.progress = (p.progress + (dt / duration.max(0.1) + delta).max(0.)).min(1.);
         }
+        let sample = world
+            .motion_pose(self.eid, p.treatment_ns)
+            .filter(|_| balance.0 == 0 && !self.stumble.active());
+        // A native remote transform usually lags the custom pose stream.
+        // Use the same timestamp for the body, lip, wall constraint and feet.
+        let sample = sample.filter(|s| {
+            !p.native_body
+                && self.aid_shift.length_squared() < 1e-8
+                && glam::DVec3::from_array(s.packet.feet).distance_squared(pos) <= 4.
+        });
+        let (at, turn) = sample.map_or((pos, yaw), |s| {
+            (glam::DVec3::from_array(s.packet.feet), s.packet.yaw)
+        });
+        if sample.is_some() && p.treatment.is_none() {
+            (p.treatment_wall, p.space) = super::medicine::body_space(at, turn, terrain, false);
+        }
+        p.playback(sample, at, turn, false);
     }
 }
 
@@ -710,7 +650,6 @@ pub(super) fn animate(
                         rig.pose.item = None;
                     }
                 }
-                show_item = rig.pose.item.is_some();
                 if slim != rig.skin.slim
                     || rig.generation != assets.generation
                     || skin.as_ref().is_some_and(|s| s.is_changed())
@@ -745,6 +684,7 @@ pub(super) fn animate(
                     )
                 };
                 rig.advance(dt, motion, partial, terrain, &world, &catalog);
+                show_item = rig.pose.item.is_some() || rig.pose.ledge.is_some();
             } else {
                 let Some(skin) = Skin::resolve(&assets, skin.as_deref(), slim) else {
                     continue;
@@ -777,11 +717,11 @@ pub(super) fn animate(
                 if let Some(msg) = updates.get(&eid) {
                     rig.receive(msg, &catalog, motion.current.yaw);
                 }
-                rig.advance(dt, motion, partial, terrain, &world, &catalog);
                 rig.pose.operator.advance(device, visual, dt);
-                carrying = rig.pose.operator.held.is_some();
                 rig.pose.item = uses.get(&eid).copied().flatten();
-                show_item = rig.pose.item.is_some();
+                rig.advance(dt, motion, partial, terrain, &world, &catalog);
+                carrying = rig.pose.operator.held.is_some();
+                show_item = rig.pose.item.is_some() || rig.pose.ledge.is_some();
                 commands.entity(entity).insert(rig);
             }
             // Only mask the mesh upload. EntityViews also controls labels and

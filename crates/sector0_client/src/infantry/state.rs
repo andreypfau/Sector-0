@@ -24,24 +24,7 @@ fn shot_follow_through(age: f32) -> f32 {
 
 pub use sector0_protocol::parkour::Move as ParkourActionKind;
 
-/// A block supports the complete palm pair, even when approaching a corner.
-pub(crate) fn palm_center(
-    feet: glam::DVec3,
-    forward: glam::DVec3,
-    x: i32,
-    top: i32,
-    z: i32,
-) -> glam::DVec3 {
-    let edge = |from: f64, cell: i32, side: f64| {
-        let inset = 0.15 + 0.28 * side.abs().min(1.);
-        from.clamp(f64::from(cell) + inset, f64::from(cell) + 1. - inset)
-    };
-    glam::DVec3::new(
-        edge(feet.x, x, forward.z),
-        f64::from(top),
-        edge(feet.z, z, forward.x),
-    )
-}
+pub(crate) use sector0_medical::body_pose::footwork::palm_center;
 
 /// Project the world-space contact into the independently rendered 70 degree
 /// arm layer. Keep the division in camera space after subtracting the origin.

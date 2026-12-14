@@ -9,6 +9,7 @@ pub(crate) use fall::Bodies as PlayerBodies;
 pub(crate) use fall::npc::Actors as NpcActors;
 mod local;
 mod medicine;
+mod movement;
 mod peer;
 pub(crate) use peer::Rig as PeerRig;
 mod peer_draw;
@@ -707,6 +708,12 @@ fn extract_geo_frame(
                 } else {
                     continue;
                 };
+                let (base_pos, yaw_deg) = ent_ref
+                    .get::<peer::Rig>()
+                    .and_then(|r| r.pose.stamp?.remote)
+                    .map_or((base_pos, yaw_deg), |(feet, turn)| {
+                        (feet.to_array(), (std::f32::consts::PI - turn).to_degrees())
+                    });
                 // Model -Z is forward; Quat::from_rotation_y(PI - mc_yaw) aligns -Z with Minecraft look dir.
                 let yaw_rad = std::f32::consts::PI - yaw_deg.to_radians();
                 let pitch_rad = -pitch_deg.to_radians();
