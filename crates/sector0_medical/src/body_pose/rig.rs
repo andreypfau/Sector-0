@@ -402,8 +402,20 @@ fn body_pose(p: BaseMotion) -> Frames {
 fn unarmed(p: BaseMotion, slim: bool) -> Frames {
     let mut body = body_pose(p);
     let neck = body[2].w_axis.truncate();
+    let raise = if p.free_hand.is_some() {
+        (1. - ease((-p.pitch - 0.12) / 0.88)) * (1. - p.prone)
+    } else {
+        0.
+    };
     for (i, (side, start)) in [(1., 5), (-1., 8)].into_iter().enumerate() {
-        let shoulder = neck + Vec3::X * side * if slim { 0.344 } else { 0.375 };
+        let mut offset = Vec3::X * side * if slim { 0.344 } else { 0.375 };
+        if side > 0. && p.sprint > 0. && raise > 0. {
+            // In the free first-person pose, let the shoulder follow the
+            // stride on an arc so the elbow need not lock to reach the palm.
+            let turn = (0.395 + 0.065 * p.moving * p.phase.sin()) * p.sprint * raise;
+            offset = Quat::from_rotation_y(turn) * offset;
+        }
+        let shoulder = neck + offset;
         // The elbow follows the opposite foot even while walking backwards.
         let swing = (p.steps.get(i).map_or(0., |v| v.z) / 0.30).clamp(-1., 1.);
         let bend = 0.13 + p.sprint * 0.88;
@@ -424,7 +436,7 @@ fn unarmed(p: BaseMotion, slim: bool) -> Frames {
         let hand = if side > 0.
             && let Some(target) = p.free_hand
         {
-            let amount = (1. - ease((-p.pitch - 0.12) / 0.88)) * (1. - p.prone);
+            let amount = raise;
             let from = hand - shoulder;
             let to = target - shoulder;
             if amount > 0.

@@ -427,13 +427,32 @@ pub(super) fn extract(
         draw.pose.operator = Default::default();
         draw.pose.item = None;
         draw.flinch = None;
+        // Motion packets and the local footsteps arrive on different clocks.
+        // On an ordinary stride, move the free wrist with the predicted
+        // camera between packets. Keep the world pose and its shadow intact.
+        let free = !owns_arms && pose.roll.is_none() && pose.ledge.is_none();
+        if free
+            && pose
+                .stamp
+                .is_some_and(|s| s.action == sector0_protocol::motion::IDLE)
+            && pose.prone < 0.01
+            && pose.crouch < 0.01
+            && let Some(input) = main.get_resource::<InfantryControlState>()
+        {
+            draw.pose.phase = input.walk_bob_phase;
+            draw.pose.moving = input.walk_bob_strength;
+            draw.pose.sprint = input.sprint_blend_01;
+        }
+        let pose = draw.pose;
         // Keep the near plane ahead of the chest as the shoulders roll forward.
         // Move only the visible skin, never the camera or the collision box.
         let mut rear = 0.39 + 0.14 * pose.sprint + 0.36 * pose.prone + 0.065 * body.vest;
-        if !owns_arms && pose.roll.is_none() && pose.ledge.is_none() {
+        if free {
             // As the shoulders settle on the floor the near plane clears
             // the chest earlier. Bring the full skin forward together, so
             // the extended hand is visible without lengthening either arm.
+            let run = pose.sprint * (1. - pose.prone);
+            rear -= 0.07 * run;
             let low = ((pose.prone - 0.7) / 0.3).clamp(0., 1.);
             rear += (0.48 + 0.065 * body.vest - rear) * low * low * (3. - 2. * low);
             // The same upper arm, elbow and wrist remain connected to the
@@ -447,6 +466,17 @@ pub(super) fn extract(
                 0.315 + 0.019 * swing,
                 -0.258 + 0.016 * lift + 0.011 * swing,
                 -0.388 - 0.021 * swing,
+            );
+            // The hand comes forward and inward on the leading step. Let
+            // the elbow trail it, with a small lag in the vertical arc.
+            let lead = pose.moving * (pose.phase - 0.32).sin();
+            let rest = rest.lerp(
+                Vec3::new(
+                    0.318 - 0.032 * swing,
+                    -0.214 + 0.041 * lead + 0.007 * lift,
+                    -0.518 - 0.040 * swing + 0.022 * body.vest,
+                ),
+                run,
             );
             draw.pose.free_hand = Some(
                 Vec3::new(0., eye, -rear)
@@ -682,6 +712,140 @@ mod tests {
         assert_eq!(
             super::super::pose::unarmed(out[1].pose, false),
             super::super::pose::unarmed(p, false)
+        );
+    }
+
+    #[test]
+    fn free_wrist_uses_camera_time_between_network_updates_only_in_first_person() {
+        let mut world = world_with_body();
+        let state = Sector0ClientWorldState::default();
+        let packet = Pose {
+            phase: 6.03,
+            moving: 0.9,
+            sprint: 0.45,
+            stamp: Some(super::super::movement::Stamp {
+                from: 341,
+                tick: 342,
+                blend: 0.1,
+                action: sector0_protocol::motion::IDLE,
+                remote: None,
+            }),
+            ..Default::default()
+        };
+        world.resource_mut::<Body>().pose = packet;
+        let mut hand = None;
+        for phase in [0.2, 0.56, 0.92] {
+            let mut input = world.resource_mut::<InfantryControlState>();
+            input.sprint_blend_01 = 0.99;
+            input.walk_bob_strength = 1.;
+            input.walk_bob_phase = phase;
+            let mut out = vec![];
+            extract(&world, &state, 23, false, &mut out);
+            assert_eq!(out[0].pose.phase, packet.phase);
+            assert_eq!(out[0].pose.sprint, packet.sprint);
+            let arm = out[1].pose;
+            assert_eq!(arm.phase, phase);
+            assert_eq!(arm.sprint, 0.99);
+            assert_eq!(arm.moving, 1.);
+            assert_ne!(arm.free_hand, hand);
+            hand = arm.free_hand;
+        }
+        let mut out = vec![];
+        extract(&world, &state, 23, true, &mut out);
+        assert!(out[1].pose.free_hand.is_none());
+        assert_eq!(out[1].pose.phase, packet.phase);
+        assert_eq!(out[1].pose.sprint, packet.sprint);
+        world.insert_resource(CameraMode::ThirdPersonFront);
+        out.clear();
+        extract(&world, &state, 23, false, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].pose.phase, packet.phase);
+        assert_eq!(out[0].pose.sprint, packet.sprint);
+    }
+
+    #[test]
+    fn sprint_swings_the_whole_forearm_into_view_without_stretching_or_moving_the_shadow() {
+        let mut world = world_with_body();
+        let state = Sector0ClientWorldState::default();
+        for slim in [false, true] {
+            let mut range = (f32::MAX, f32::MIN);
+            for i in 0..=48 {
+                let pose = Pose {
+                    moving: 1.,
+                    sprint: 1.,
+                    phase: i as f32 * std::f32::consts::TAU / 48.,
+                    ..Default::default()
+                };
+                world.resource_mut::<Body>().pose = pose;
+                let mut out = vec![];
+                extract(&world, &state, 23, false, &mut out);
+                assert!(out[0].pose.free_hand.is_none());
+                let rear = (out[1].pos[2] - out[0].pos[2]) as f32;
+                let bones = super::super::pose::unarmed(out[1].pose, slim);
+                let wrist = bones[7].w_axis.truncate() + Vec3::new(0., -1.62, rear);
+                let screen = wrist.truncate() / (-wrist.z * 35_f32.to_radians().tan());
+                assert!(
+                    wrist.z < -0.40
+                        && (0.50..1.35).contains(&screen.x)
+                        && (-0.86..-0.31).contains(&screen.y),
+                    "slim={slim} frame={i} wrist={wrist:?} screen={screen:?}"
+                );
+                range.0 = range.0.min(wrist.z);
+                range.1 = range.1.max(wrist.z);
+                for k in [5, 6] {
+                    let len = bones[k].w_axis.distance(bones[k + 1].w_axis);
+                    assert!(
+                        (len - 0.375).abs() < 0.001,
+                        "slim={slim} frame={i} length={len}"
+                    );
+                }
+            }
+            assert!(range.1 - range.0 > 0.045, "{range:?}");
+        }
+    }
+
+    #[test]
+    fn sprint_preserves_a_bent_elbow_and_a_visible_forearm_even_at_peak_extension() {
+        let mut world = world_with_body();
+        let state = Sector0ClientWorldState::default();
+        for slim in [false, true] {
+            for i in 0..=48 {
+                let pose = Pose {
+                    moving: 1.,
+                    sprint: 1.,
+                    phase: i as f32 * std::f32::consts::TAU / 48.,
+                    ..Default::default()
+                };
+                world.resource_mut::<Body>().pose = pose;
+                let mut out = vec![];
+                extract(&world, &state, 23, false, &mut out);
+                let eye = super::super::pose::unarmed(out[1].pose, slim);
+                let shadow = super::super::pose::unarmed(out[0].pose, slim);
+                let at = |i: usize| eye[i].w_axis.truncate();
+                let reach = at(5).distance(at(7));
+                assert!(
+                    (0.55..0.725).contains(&reach),
+                    "slim={slim} frame={i} reach={reach}"
+                );
+                let collar = at(5) - at(2);
+                assert!(collar.z < -0.09 && collar.z > -0.174);
+                assert!((collar.length() - if slim { 0.344 } else { 0.375 }).abs() < 0.001);
+                assert_eq!(&eye[8..], &shadow[8..]);
+                assert_eq!(&eye[..5], &shadow[..5]);
+            }
+        }
+        let pose = Pose {
+            moving: 1.,
+            sprint: 1.,
+            pitch: -1.32,
+            ..Default::default()
+        };
+        world.resource_mut::<Body>().pose = pose;
+        let mut out = vec![];
+        extract(&world, &state, 23, false, &mut out);
+        assert_eq!(
+            super::super::pose::unarmed(out[1].pose, false),
+            super::super::pose::unarmed(pose, false)
         );
     }
 

@@ -11,6 +11,35 @@ pub(super) fn skin_mesh(slim: bool) -> BakedGeoMesh {
 }
 
 pub(super) fn visible_skin(slim: bool, first_person_arms: Option<bool>) -> BakedGeoMesh {
+    build_skin(slim, first_person_arms, None)
+}
+
+/// At cab distances two offset layers visibly split at tight bends. Flatten
+/// only the clothing at upload time. Keep the hat and the on-foot skin intact.
+pub(super) fn seated_skin(slim: bool, first: bool, pixels: &mut image::RgbaImage) -> BakedGeoMesh {
+    if first {
+        // With the head omitted the eye can see straight into the shirt's
+        // normally hidden 8×4 neckline. Extend each shoulder's edge texel
+        // under it, then apply any jacket detailing over that fabric.
+        for y in 16..20 {
+            for x in 21..27 {
+                let edge = if x < 24 { 20 } else { 27 };
+                if let Some(color) = pixels.get_pixel_checked(edge, y).copied()
+                    && let Some(base) = pixels.get_pixel_mut_checked(x, y)
+                {
+                    *base = color;
+                }
+            }
+        }
+    }
+    build_skin(slim, first.then_some(true), Some(pixels))
+}
+
+fn build_skin(
+    slim: bool,
+    first_person_arms: Option<bool>,
+    mut seated: Option<&mut image::RgbaImage>,
+) -> BakedGeoMesh {
     let mut mesh = BakedGeoMesh {
         vertices: vec![],
         indices: vec![],
@@ -31,6 +60,12 @@ pub(super) fn visible_skin(slim: bool, first_person_arms: Option<bool>) -> Baked
             continue;
         }
         add_part(&mut mesh, first, dim, uv, 0.);
+        if first != 0
+            && let Some(pixels) = seated.as_deref_mut()
+        {
+            fold_clothing(pixels, dim, uv, overlay);
+            continue;
+        }
         add_part(
             &mut mesh,
             first,
@@ -42,7 +77,31 @@ pub(super) fn visible_skin(slim: bool, first_person_arms: Option<bool>) -> Baked
     mesh
 }
 
-pub(super) fn add_part(
+fn fold_clothing(pixels: &mut image::RgbaImage, dim: [f32; 3], uv: [f32; 2], overlay: [f32; 2]) {
+    let [w, h, d] = dim.map(|n| n as u32);
+    let [u, v] = uv.map(|n| n as u32);
+    let [ou, ov] = overlay.map(|n| n as u32);
+    for y in 0..d + h {
+        // Only the two end faces occupy the short rows above the sides.
+        let span = if y < d { d..d + 2 * w } else { 0..2 * (w + d) };
+        for x in span {
+            let Some(&image::Rgba([r, g, b, a])) = pixels.get_pixel_checked(ou + x, ov + y) else {
+                continue;
+            };
+            let Some(base) = pixels.get_pixel_mut_checked(u + x, v + y) else {
+                continue;
+            };
+            let [br, bg, bb, _] = base.0;
+            let a = u16::from(a);
+            let mix = |under: u8, top: u8| {
+                ((u16::from(under) * (255 - a) + u16::from(top) * a + 127) / 255) as u8
+            };
+            *base = image::Rgba([mix(br, r), mix(bg, g), mix(bb, b), 255]);
+        }
+    }
+}
+
+fn add_part(
     mesh: &mut BakedGeoMesh,
     first: u32,
     [w, h, d]: [f32; 3],
@@ -164,6 +223,86 @@ mod tests {
                 }
             }
             assert_eq!(checked, 224);
+        }
+    }
+
+    #[test]
+    fn seated_clothes_preserve_the_pattern_on_each_arm_and_leave_the_hat_alone() {
+        use image::{Rgba, RgbaImage};
+        for slim in [false, true] {
+            for first in [false, true] {
+                let mut pixels = RgbaImage::new(64, 64);
+                let base = Rgba([22, 32, 132, 255]);
+                let jacket = Rgba([222, 222, 12, 255]);
+                let translucent = Rgba([222, 222, 12, 128]);
+                for (u, v, ou, ov) in [
+                    (16, 16, 16, 32),
+                    (40, 16, 40, 32),
+                    (32, 48, 48, 48),
+                    (0, 16, 0, 32),
+                    (16, 48, 0, 48),
+                ] {
+                    pixels.put_pixel(u + 4, v, base);
+                    pixels.put_pixel(u + 6, v + 7, base);
+                    pixels.put_pixel(ou + 6, ov + 7, translucent);
+                    pixels.put_pixel(ou + 4, ov + 15, jacket);
+                }
+                pixels.put_pixel(44, 4, translucent);
+                pixels.put_pixel(55, 36, jacket);
+                let mesh = seated_skin(slim, first, &mut pixels);
+                assert_eq!(
+                    mesh.vertices.iter().filter(|v| v.bone_idx < 2).count(),
+                    if first { 0 } else { 48 }
+                );
+                for (u, v) in [(16, 16), (40, 16), (32, 48), (0, 16), (16, 48)] {
+                    assert_eq!(*pixels.get_pixel(u + 4, v), base);
+                    assert_eq!(*pixels.get_pixel(u + 6, v + 7), Rgba([122, 127, 72, 255]));
+                    assert_eq!(*pixels.get_pixel(u + 4, v + 15), jacket);
+                }
+                assert_eq!(*pixels.get_pixel(44, 4), translucent);
+                assert_eq!(*pixels.get_pixel(12, 4), Rgba([0; 4]));
+                assert_eq!(
+                    *pixels.get_pixel(55, 20),
+                    if slim { Rgba([0; 4]) } else { jacket }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn headless_cab_pass_closes_the_neckline_below_the_camera_only() {
+        use image::{Rgba, RgbaImage};
+        let collar = Rgba([110, 82, 71, 255]);
+        let left = Rgba([24, 132, 140, 255]);
+        let right = Rgba([27, 128, 132, 255]);
+        let detail = Rgba([245, 220, 22, 255]);
+        let mut original = RgbaImage::new(64, 64);
+        for y in 16..20 {
+            for x in 20..28 {
+                original.put_pixel(
+                    x,
+                    y,
+                    match x {
+                        20 => left,
+                        27 => right,
+                        _ => collar,
+                    },
+                );
+            }
+        }
+        original.put_pixel(22, 33, detail);
+        let mut world = original.clone();
+        let mut eye = original;
+        seated_skin(false, false, &mut world);
+        seated_skin(false, true, &mut eye);
+        assert_eq!(*world.get_pixel(23, 16), collar);
+        assert_eq!(*eye.get_pixel(23, 16), left);
+        assert_eq!(*eye.get_pixel(24, 18), right);
+        assert_eq!(*eye.get_pixel(22, 17), detail);
+        for (x, y, pixel) in eye.enumerate_pixels() {
+            if !(20..28).contains(&x) || !(16..20).contains(&y) {
+                assert_eq!(pixel, world.get_pixel(x, y));
+            }
         }
     }
 

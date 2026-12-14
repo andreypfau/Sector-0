@@ -30,17 +30,18 @@ impl PeerDraw {
         root: &Path,
     ) {
         if !reg.assets.contains_key(&self.skin.key) {
-            let Some(rgba) = image::RgbaImage::from_raw(64, 64, self.skin.pixels.to_vec()) else {
+            let Some(mut rgba) = image::RgbaImage::from_raw(64, 64, self.skin.pixels.to_vec())
+            else {
                 return;
             };
             let mesh = match self.local.as_deref().map(|l| l.view) {
-                Some(local::View::First { .. }) if self.pose.cab.is_some_and(|r| r.driver_view) => {
-                    super::cab::driver_skin(self.skin.slim)
+                view if self.pose.cab.is_some() => {
+                    let first = matches!(view, Some(local::View::First { .. }));
+                    avatar::seated_skin(self.skin.slim, first, &mut rgba)
                 }
                 Some(local::View::First { arms }) => {
                     avatar::visible_skin(self.skin.slim, Some(arms))
                 }
-                _ if self.pose.cab.is_some() => super::cab::skin_mesh(self.skin.slim),
                 _ => avatar::skin_mesh(self.skin.slim),
             };
             let gpu = upload_geo_asset(

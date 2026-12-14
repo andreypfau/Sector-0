@@ -380,17 +380,20 @@ impl Rider {
             let z = back + (self.eye_z - 0.1 - back) * t;
             cab * Mat4::from_translation(Vec3::new(seat.x, y, z) / u) * chest
         };
-        let mut neck = Vec3::new(seat.x, eye - 3.2, back - 0.15) / u;
+        // Pivot on the top ring of the shirt. A small tuck on nods keeps
+        // the lower face in contact without adding a separate neck block.
+        let nod = (self.head * Vec3::Z).y.abs();
+        let mut head_base = Vec3::new(seat.x, eye - 4.32 - 0.6 * nod, back - 0.15) / u;
         if let Some([lo, hi]) = roles.cab_walls_x {
             // A turned, nodding head projects further toward the door. Lean
             // inward by just the excess of its padded skin box, leaving the
             // camera and the player's full range of free look untouched.
             let lateral = self.head.inverse() * Vec3::X;
             let half = lateral.abs().dot(Vec3::new(3.06, 3.22, 3.06)) / u;
-            let center = neck.x + lateral.y * 2.72 / u;
-            neck.x += center.max(lo + half + 0.001).min(hi - half - 0.001) - center;
+            let center = head_base.x + lateral.y * 2.72 / u;
+            head_base.x += center.max(lo + half + 0.001).min(hi - half - 0.001) - center;
         }
-        let head = cab * avatar::frame(neck, self.head);
+        let head = cab * avatar::frame(head_base, self.head);
         let size = scale(5.44 / 8., 5.44 / 8.);
         let head_top = head * Mat4::from_translation(Vec3::Y * (5.44 / u)) * size;
         let head_bottom = head * size;
@@ -412,7 +415,7 @@ impl Rider {
             let pole = shoulder + Vec3::new(0.08 * side, -0.94, 0.33);
             let mut elbow = solve_two_bone_ik(shoulder, grip, pole, 0.255, 0.255);
             if let Some([lo, hi]) = roles.cab_walls_x {
-                // Reserve the sleeve diagonal, including the raised second skin layer.
+                // Leave a margin for the rotated sleeve near the door.
                 let clearance = 2.65 * std::f32::consts::FRAC_1_SQRT_2 / u + 0.04;
                 let wall_x = elbow.x.max(lo + clearance).min(hi - clearance);
                 if (wall_x - elbow.x).abs() > 1e-6 {
@@ -420,7 +423,16 @@ impl Rider {
                 }
             }
             let sleeve = scale(if slim { 2.15 / 3. } else { 2.65 / 4. }, 2.65 / 4.);
-            avatar::limb(shoulder, elbow, grip).map(|m| cab * m * sleeve)
+            let mut arm = avatar::limb(shoulder, elbow, grip);
+            if self.driver_view
+                && let Some(root) = arm.first_mut()
+            {
+                // In the eye pass the collar recedes to clear the dashboard.
+                // Sew the sleeve's existing top ring into that same surface.
+                // Keep the elbow, forearm and contact exactly as in the world.
+                *root = Mat4::from_translation(point(side * 2.9, eye - 5.75, self.eye_z - 0.6));
+            }
+            arm.map(|m| cab * m * sleeve)
         };
         let legs = |side: f32| {
             let hip = point(1.55 * side, eye - 11.8, back + 0.35);
@@ -470,47 +482,6 @@ fn tuck_elbow(shoulder: Vec3, grip: Vec3, elbow: Vec3, wall_x: f32) -> Vec3 {
     let along = ((wall_x - center.x) / x.x.max(1e-6)).clamp(-radius, radius);
     let across = (radius * radius - along * along).max(0.).sqrt();
     center + x * along + tangent * across.copysign(radial.dot(tangent))
-}
-
-/// Bridge the recessed collar to the original shoulder joints with short
-/// sleeve caps. The arm IK and rim contacts remain identical in both passes.
-pub(super) fn driver_skin(slim: bool) -> BakedGeoMesh {
-    let mut mesh = avatar::visible_skin(slim, Some(true));
-    let width = if slim { 3. } else { 4. };
-    for (side, uv) in [(1., [40., 16.]), (-1., [32., 48.])] {
-        let start = mesh.vertices.len();
-        avatar::add_part(&mut mesh, 0, [width, 3., 4.], uv, 0.);
-        for v in mesh.vertices.iter_mut().skip(start) {
-            let [x, _, z] = v.pos;
-            let y = if v.bone_idx == 0 { 0.45 } else { -0.75 };
-            v.pos = [
-                (side * 2.55 / 16. + x * 1.2 / width) / CHEST_X,
-                y / 16.,
-                (z * 3. / 4. - 2.45 / 16.) / CHEST_Z,
-            ];
-            v.bone_idx = 2;
-        }
-    }
-    mesh
-}
-
-/// The seated head pivots above the collar. Attach a short neck to the top
-/// torso ring, leaving it out of the eye pass with the head.
-pub(super) fn skin_mesh(slim: bool) -> BakedGeoMesh {
-    let mut mesh = avatar::skin_mesh(slim);
-    let start = mesh.vertices.len();
-    avatar::add_part(&mut mesh, 0, [4., 4., 4.], [8., 8.], 0.);
-    for v in mesh.vertices.iter_mut().skip(start) {
-        let [x, _, z] = v.pos;
-        let y = if v.bone_idx == 0 { 1.35 } else { -0.1 };
-        v.pos = [
-            x * 2.3 / 4. / CHEST_X,
-            y / 16.,
-            (z * 2.3 / 4. - 0.15 / 16.) / CHEST_Z,
-        ];
-        v.bone_idx = 2;
-    }
-    mesh
 }
 
 #[derive(Clone, Copy)]
@@ -761,9 +732,13 @@ mod tests {
         }
     }
 
+    fn seated_mesh(slim: bool, first: bool) -> BakedGeoMesh {
+        avatar::seated_skin(slim, first, &mut image::RgbaImage::new(64, 64))
+    }
+
     #[test]
-    fn driver_collar_clears_the_wheel_view_without_moving_the_arms_or_the_world_skin() {
-        let visible = avatar::visible_skin(false, Some(true));
+    fn driver_sleeves_meet_the_recessed_shirt_without_moving_the_elbows_hands_or_world_skin() {
+        let visible = seated_mesh(false, true);
         for id in ["bm21_grad", "m142_himars"] {
             let (spec, mesh, roles) = fixture(id);
             let bones = evaluate_steered_bone_matrices(&mesh, &roles, &Default::default(), 118.);
@@ -798,13 +773,22 @@ mod tests {
                     panic!("missing cab pass")
                 };
                 assert_eq!(shadow, world);
-                assert_eq!(&first[5..], &world[5..]);
+                assert_eq!(&first[6..8], &world[6..8]);
+                assert_eq!(&first[9..], &world[9..]);
                 if seat.role != SeatRole::DriverMain {
                     assert_eq!(first, world);
                     continue;
                 }
-                // Elevation of the nearest projected torso edge including the
-                // outer skin layer. The QA shot looks down 28° at 70° vFOV.
+                for shoulder in [5, 8] {
+                    let top = first[2]
+                        .inverse()
+                        .transform_point3(first[shoulder].w_axis.truncate());
+                    assert!(
+                        top.x.abs() < 0.25 && top.z.abs() < 0.125 && (-0.08..0.).contains(&top.y),
+                        "{id} seam must sit inside the shirt {top:?}"
+                    );
+                }
+                // Elevation of the nearest projected shirt edge in the cab.
                 let edge = |body: &avatar::Palette| {
                     visible
                         .vertices
@@ -826,15 +810,20 @@ mod tests {
                     edge(first) < 85.,
                     "torso should still be visible looking down"
                 );
-                // The added sleeve caps must not fill that opening. At the
-                // tested 1280×720 framing keep the central 240 pixels clear.
-                let driver = driver_skin(false);
-                let caps = &driver.vertices[visible.vertices.len()..];
-                assert!(!caps.is_empty());
-                for v in caps {
+                // The actual shoulder joints must also clear the central 240
+                // pixels of the driver's 1280×720 view at 28° down.
+                for v in visible
+                    .vertices
+                    .iter()
+                    .filter(|v| matches!(v.bone_idx, 5 | 8))
+                {
                     let r = first[v.bone_idx as usize].transform_point3(v.pos.into()) - eye;
-                    let depth = -r.dot(Quat::from_rotation_x(-28_f32.to_radians()) * Vec3::Z);
-                    let offset = 360. * r.x.abs() / (depth * 35_f32.to_radians().tan());
+                    let view = Quat::from_rotation_x(28_f32.to_radians()) * r;
+                    let half = -view.z * 35_f32.to_radians().tan();
+                    if view.y.abs() >= half {
+                        continue;
+                    }
+                    let offset = 360. * view.x.abs() / half;
                     assert!(offset > 120., "{id} shoulder at {offset} px from center");
                 }
             }
@@ -894,8 +883,53 @@ mod tests {
     }
 
     #[test]
+    fn seated_skin_has_no_neck_block_or_extra_shoulder_caps() {
+        for slim in [false, true] {
+            for skin in [seated_mesh(slim, false), seated_mesh(slim, true)] {
+                let count = |start, stop| {
+                    skin.vertices
+                        .iter()
+                        .filter(|v| (start..stop).contains(&v.bone_idx))
+                        .count()
+                };
+                assert_eq!(count(2, 5), 40, "only the shirt, no neck or shoulder boxes");
+                assert_eq!(count(5, 8), 40, "right sleeve has one continuous surface");
+                assert_eq!(count(8, 11), 40, "left sleeve has one continuous surface");
+            }
+        }
+    }
+
+    #[test]
+    fn head_meets_the_shirt_in_both_cabs_without_a_spacer() {
+        for id in ["bm21_grad", "m142_himars"] {
+            let (spec, mesh, roles) = fixture(id);
+            let bones = evaluate_steered_bone_matrices(&mesh, &roles, &Default::default(), 0.);
+            let cab = bones[mesh.bone_by_name["cab"]].inverse();
+            for seat in spec.seats.iter().filter(|s| s.parent_bone == "cab") {
+                for yaw in [-70_f32, 0., 70.] {
+                    for pitch in [-35_f32, 0., 30.] {
+                        let head = Quat::from_rotation_y(yaw.to_radians())
+                            * Quat::from_rotation_x(pitch.to_radians());
+                        let pose = Rider::new(1, seat, 0., head)
+                            .pose(&mesh, &roles, |i| bones.get(i).copied(), false)
+                            .unwrap();
+                        let offset = cab.transform_vector3(
+                            pose[1].w_axis.truncate() - pose[2].w_axis.truncate(),
+                        ) * mesh.units_per_meter;
+                        assert!(
+                            (-0.65..=0.).contains(&offset.y),
+                            "{id} {yaw} {pitch} {offset:?}"
+                        );
+                        assert!(offset.x.abs() < 3. && offset.z.abs() < 1.);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn head_turns_stay_in_the_cab_even_with_the_outer_skin_layer() {
-        let skin = skin_mesh(false);
+        let skin = seated_mesh(false, false);
         for id in ["bm21_grad", "m142_himars"] {
             let (spec, mesh, roles) = fixture(id);
             let [lo, hi] = roles.cab_walls_x.unwrap();
@@ -936,7 +970,7 @@ mod tests {
                 .filter(|v| v.bone_idx as usize == cab)
                 .map(|v| v.pos[0].abs())
                 .fold(0., f32::max);
-            let skins = [skin_mesh(false), skin_mesh(true)];
+            let skins = [seated_mesh(false, false), seated_mesh(true, false)];
             for seat in spec.seats.iter().filter(|s| s.parent_bone == "cab") {
                 let driver = seat.role == SeatRole::DriverMain;
                 let mut rest = None;
@@ -955,7 +989,7 @@ mod tests {
                     assert!(body.iter().all(|m| m.is_finite()));
                     let at_rest = rest.get_or_insert(body);
                     assert!(seat.eye_pos[1] / u - center(2).y > 0.20);
-                    assert!(center(1).y > center(2).y + 0.04);
+                    assert!((-0.65..=0.).contains(&((center(1).y - center(2).y) * u)));
                     assert!(center(13).z < center(11).z - 0.25);
                     assert!(center(16).z < center(14).z - 0.25);
                     for (shoulder, elbow, hand) in [(5, 6, 7), (8, 9, 10)] {

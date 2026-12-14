@@ -3,6 +3,7 @@
 use super::{BaseMotion, Frames, PlayerStance, PlayerStanceServerState};
 use crate::weapon_plugin::PlayerWeaponRuntime;
 use glam::{DVec3, Quat, Vec3};
+use mcrs_minecraft_engine_player::PlayerSprinting;
 use sector0_medical::body_pose::{
     BodySpace,
     footwork::Footwork,
@@ -17,6 +18,9 @@ pub(super) struct Track {
     pub last: Motion,
     pub body: Frames,
     pub base: BaseMotion,
+    recent_speed: [f32; 8],
+    running: bool,
+    slowing: bool,
     sampled: bool,
     send: bool,
 }
@@ -29,6 +33,7 @@ struct Input {
     pitch: f32,
     prone: bool,
     crouch: bool,
+    sprint: bool,
     action: u8,
     progress: f32,
     anchor: Vec3,
@@ -45,6 +50,8 @@ impl Track {
             || shifted.length_squared() > 1.44;
         if reset {
             self.feet = Footwork::default();
+            self.recent_speed.fill(0.);
+            self.running = false;
             self.base = BaseMotion {
                 prone: f32::from(p.prone),
                 crouch: f32::from(p.crouch),
@@ -54,8 +61,38 @@ impl Track {
         let speed = if reset {
             0.
         } else {
-            (shifted.with_y(0.).length() as f32 * 20.).min(12.)
+            shifted.with_y(0.).length() as f32 * 20.
         };
+        // A 30 Hz client often delivers two positions in one tick, then
+        // none in the next. Keep the pose through two gaps but advance the
+        // feet only by the actual displacement in this tick.
+        self.recent_speed.rotate_right(1);
+        self.recent_speed[0] = speed;
+        let [now, last, older, ..] = self.recent_speed;
+        let pace = now.max(last).max(older);
+        // Some clients run without setting PlayerSprinting. Count six
+        // ticks of travel. If the oldest displacement is a batch, include
+        // the adjacent gap so that three walking steps cannot start a run.
+        let gaps = self.recent_speed[6..]
+            .iter()
+            .take_while(|&&v| v < 0.001)
+            .count();
+        let mean = self.recent_speed[..6].iter().sum::<f32>() / (6 + gaps) as f32;
+        let ordinary_run = |v: f32| (5.2..6.4).contains(&v);
+        // A regular stride and another fast update can lead the average.
+        let quick = ordinary_run(now) && (ordinary_run(last) || now + last + older > 3. * 5.2);
+        if p.prone || p.crouch || pace <= 2.2 {
+            self.running = false;
+            self.slowing = false;
+        } else if p.sprint || mean > 5.2 || quick {
+            self.running = true;
+            self.slowing = false;
+        } else if self.running && now > 0.001 {
+            // A gap while accelerating can briefly pull the mean below
+            // walking speed. Confirm a slowdown on two actual updates.
+            self.running = !self.slowing || mean > 4.5;
+            self.slowing = mean <= 4.5;
+        }
         let m = &mut self.base;
         let smooth = |x: &mut f32, target: f32, rate: f32| {
             *x += (target - *x) * (1. - (-0.05 * rate).exp());
@@ -70,10 +107,10 @@ impl Track {
         smooth(&mut m.crouch, f32::from(p.crouch), 8.);
         smooth(
             &mut m.moving,
-            sector0_medical::body_pose::gait::strength(speed, m.prone),
+            sector0_medical::body_pose::gait::strength(pace, m.prone),
             14.,
         );
-        smooth(&mut m.sprint, f32::from(speed > 5.2 && !p.prone), 12.);
+        smooth(&mut m.sprint, f32::from(self.running), 12.);
         m.climbing = matches!(p.action, wire::MANTLE | wire::VAULT | wire::CLIMB);
         m.progress = p.progress;
         let local = Quat::from_rotation_y(-p.yaw);
@@ -94,7 +131,7 @@ impl Track {
             }
             _ => None,
         };
-        self.feet.step(m, p.pos, p.yaw, speed, 0.05, None);
+        self.feet.step(m, p.pos, p.yaw, speed.min(12.), 0.05, None);
         let prop = match p.action {
             wire::MEAL => Some(Provision::Meal),
             wire::WATER => Some(Provision::Water),
@@ -164,6 +201,7 @@ type Walkers<'w, 's> = Query<
         Option<&'static PlayerWeaponRuntime>,
         &'static PlayerMedical,
         &'static PlayerPostureState,
+        Option<&'static PlayerSprinting>,
     ),
     (With<Player>, Without<VehicleOccupant>),
 >;
@@ -252,7 +290,7 @@ pub(crate) fn sample(
     };
     #[cfg(debug_assertions)]
     let trace = std::env::var("SECTOR0_QA_GAIT").as_deref() == Ok("1");
-    for (owner, tf, stance, state, medical, posture) in &players {
+    for (owner, tf, stance, state, medical, posture, sprint) in &players {
         let actor = player_network_id(owner.0) as u32;
         if medical.0.life_state != sector0_medical::LifeState::Alive
             || posture.is_immobilized()
@@ -287,6 +325,8 @@ pub(crate) fn sample(
             pos,
             yaw,
             pitch,
+            sprint: sprint.is_some_and(|s| s.0)
+                || stance.is_some_and(PlayerStanceServerState::is_tac_sprinting),
             space,
             ..Default::default()
         };
@@ -313,7 +353,8 @@ pub(crate) fn sample(
             let data = serde_json::json!({"actor":actor,"tick":tick,"feet":pos.to_array(),"yaw":yaw,
                 "phase":track.last.phase,"action":track.last.action,"progress":track.last.progress,
                 "steps":track.last.steps,"prone":track.last.prone,"crouch":track.last.crouch,
-                "moving":track.last.moving,"anchor":track.last.anchor,"points":xyz});
+                "moving":track.last.moving,"sprint":track.last.sprint,"intent":p.sprint,
+                "anchor":track.last.anchor,"points":xyz});
             let _ = writeln!(std::io::stdout().lock(), "S0_GAIT {data}");
         }
     }
@@ -332,6 +373,177 @@ pub(crate) fn sample(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_late_position_does_not_fold_the_running_arms_or_add_distance() {
+        let mut track = Track::default();
+        let mut z = 0.;
+        let mut phase = 0.;
+        for tick in 0..=48 {
+            let count = if tick < 14 {
+                1
+            } else {
+                [1, 0, 2, 1, 1, 0, 0, 3][tick % 8]
+            };
+            z += 0.28 * f64::from(count);
+            track.sample(Input {
+                actor: 2,
+                tick: tick as u32,
+                pos: -DVec3::Z * z,
+                ..Default::default()
+            });
+            if tick > 12 {
+                assert!(
+                    track.last.sprint > 0.98 && track.last.moving > 0.98,
+                    "tick {tick}, sprint {}, gait {}",
+                    track.last.sprint,
+                    track.last.moving
+                );
+                if count == 0 {
+                    assert_eq!(track.last.phase, phase);
+                }
+            }
+            phase = track.last.phase;
+        }
+        let mut stopped = Input {
+            actor: 2,
+            pos: -DVec3::Z * z,
+            ..Default::default()
+        };
+        for tick in 49..=58 {
+            stopped.tick = tick;
+            track.sample(stopped);
+        }
+        assert!(track.last.sprint < 0.02 && track.last.moving < 0.02);
+        assert_eq!(track.last.phase, phase);
+    }
+
+    #[test]
+    fn paired_walk_updates_stay_a_walk_and_stopped_input_cannot_run_in_place() {
+        let mut track = Track::default();
+        for tick in 0..=35 {
+            track.sample(Input {
+                actor: 2,
+                tick,
+                pos: -DVec3::Z * (f64::from(tick / 2) * 0.432),
+                sprint: false,
+                ..Default::default()
+            });
+            assert_eq!(track.last.sprint, 0.);
+            if tick > 10 {
+                assert!(track.last.moving > 0.98);
+            }
+        }
+        let mut sample = Input {
+            actor: 2,
+            sprint: true,
+            pos: DVec3::X * 50.,
+            ..Default::default()
+        };
+        for tick in 36..=44 {
+            sample.tick = tick;
+            track.sample(sample);
+            assert_eq!(track.last.sprint, 0.);
+            assert_eq!(track.last.moving, 0.);
+        }
+        for tick in 45..=60 {
+            sample.tick = tick;
+            sample.pos.z -= 0.2;
+            track.sample(sample);
+        }
+        assert!(track.last.sprint > 0.98);
+        sample.sprint = false;
+        for tick in 61..=70 {
+            sample.tick = tick;
+            sample.pos.z -= 0.2;
+            track.sample(sample);
+        }
+        assert!(track.last.sprint < 0.01);
+        assert!(track.last.moving > 0.99);
+    }
+
+    #[test]
+    fn captured_30_hz_stride_is_continuous_even_without_a_sprint_command() {
+        // Number of position increments per server tick on a 30 Hz
+        // offscreen traversal. The ordinary client sent no sprint flag.
+        let cadence = b"101210121012101210121012101201120121012101210121012101210121012011201";
+        for (dz, run) in [(0.2159, false), (0.2806, true)] {
+            let mut track = Track::default();
+            let mut z = 0.;
+            for (tick, n) in cadence.iter().enumerate() {
+                z += f64::from(n - b'0') * dz;
+                track.sample(Input {
+                    actor: 2,
+                    tick: tick as u32,
+                    pos: DVec3::Z * z,
+                    sprint: false,
+                    ..Default::default()
+                });
+                if !run {
+                    assert_eq!(track.last.sprint, 0., "walk became a sprint at {tick}");
+                } else if tick >= 14 {
+                    assert!(
+                        track.last.sprint > 0.98,
+                        "tick {tick}, sprint {}",
+                        track.last.sprint
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_sparse_window_during_acceleration_cannot_reverse_the_arm_swing() {
+        // Consecutive horizontal speeds measured in the front-view capture.
+        let mut track = Track::default();
+        let speeds = [
+            0., 4.2, 0., 4.25, 8.58, 4.31, 0., 4.31, 4.31, 8.63, 0., 4.90, 10.63, 5.50, 0., 5.55,
+            11.17, 5.60, 0., 5.61, 11.22, 5.61,
+        ];
+        let mut z = 0.;
+        let mut last = 0.;
+        for (i, speed) in speeds.into_iter().enumerate() {
+            z += speed * 0.05;
+            track.sample(Input {
+                actor: 2,
+                tick: i as u32,
+                pos: DVec3::Z * z,
+                ..Default::default()
+            });
+            let next = track.last.sprint;
+            if i < 12 {
+                assert_eq!(next, 0.);
+            }
+            assert!(next >= last, "sample {i}, {last} -> {next}");
+            last = next;
+        }
+        assert!(last > 0.99);
+        for i in 0..20 {
+            z += if i % 2 == 0 { 0.432 } else { 0. };
+            track.sample(Input {
+                actor: 2,
+                tick: speeds.len() as u32 + i,
+                pos: DVec3::Z * z,
+                ..Default::default()
+            });
+        }
+        assert!(track.last.sprint < 0.01 && track.last.moving > 0.99);
+    }
+
+    #[test]
+    fn a_three_step_walk_batch_does_not_start_a_run_as_the_gap_leaves_the_window() {
+        let mut track = Track::default();
+        for tick in 0..=30 {
+            let at = if matches!(tick, 11 | 12) { 10 } else { tick };
+            track.sample(Input {
+                actor: 2,
+                tick,
+                pos: DVec3::Z * (f64::from(at) * 0.216),
+                ..Default::default()
+            });
+            assert_eq!(track.last.sprint, 0., "tick {tick}");
+        }
+    }
+
     #[test]
     fn walking_uses_corrected_distance_and_does_not_drag_after_teleport() {
         let mut track = Track::default();
