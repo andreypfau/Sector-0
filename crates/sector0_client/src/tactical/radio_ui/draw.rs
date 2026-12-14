@@ -207,14 +207,29 @@ fn mini_wave(
     }
 }
 
-fn digits(b: &mut HudBatch, center: f32, y: f32, scale: f32, freq: u32, color: Color) {
+// Java's little LCD is composited in display RGB. Our HUD shader raises
+// each channel to 2.2 before writing to an sRGB attachment.
+fn lcd_rgb(rgb: [u8; 3]) -> Color {
+    let [r, g, b] = rgb.map(|channel| {
+        let v = f32::from(channel) / 255.;
+        let linear = if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        };
+        linear.powf(1. / 2.2)
+    });
+    [r, g, b, 1.]
+}
+
+fn lcd_digits(b: &mut HudBatch, freq: u32, lit: Color, inactive: Color) {
     let mhz = freq as f32 / 1000.;
     let label = if freq.is_multiple_of(100) {
         format!("{mhz:.1}")
     } else {
         format!("{mhz:.2}")
     };
-    digits_str(b, center, y, scale, &label, color, alpha(color, 0.13));
+    digits_str(b, 33., 7., 2., &label, lit, inactive);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -329,7 +344,7 @@ impl Display {
     fn lcd(&self, b: &mut HudBatch) {
         let s = &self.station;
         if !s.tune.power {
-            b.rect(0., 0., 66., 32., [0.07, 0.10, 0.08, 1.]);
+            b.rect(0., 0., 66., 32., lcd_rgb([19, 25, 20]));
             for i in 0..6 {
                 b.rect(
                     2. + i as f32 * 2.,
@@ -343,18 +358,13 @@ impl Display {
         }
         let jammer = s.spectrum.as_ref().map_or(0., |s| s.jammer_01);
         let jam = jammer >= 0.4;
-        let color = if jam { AMBER } else { GREEN };
-        b.rect(
-            0.,
-            0.,
-            66.,
-            32.,
-            if jam {
-                [0.13, 0.10, 0.06, 1.]
-            } else {
-                [0.09, 0.17, 0.10, 1.]
-            },
-        );
+        let (glass, phosphor) = if jam {
+            ([34, 26, 16], [255, 178, 64])
+        } else {
+            ([23, 43, 25], [164, 248, 114])
+        };
+        let color = lcd_rgb(phosphor);
+        b.rect(0., 0., 66., 32., lcd_rgb(glass));
         b.rect_outline(0., 0., 66., 32., 0.6, DARK);
         let rx = s.receiving();
         let status = if self.tx {
@@ -383,14 +393,18 @@ impl Display {
         if s.vol_timer > 0. {
             bar(b, 39., 2., 3., 4., s.tune.volume, color);
         }
-        digits(
-            b,
-            33.,
-            7.5,
-            1.9,
-            s.tune.freq,
-            if self.tx { RED } else { color },
-        );
+        // Precompose the inactive segments once. Blending red over the glass
+        // in linear space made the unlit strokes of a 7 look powered.
+        let mut inactive = glass;
+        for (dim, light) in inactive.iter_mut().zip(phosphor) {
+            *dim = (0.84 * f32::from(*dim) + 0.16 * f32::from(light)).round() as u8;
+        }
+        let lit = if self.tx {
+            lcd_rgb([255, 104, 76])
+        } else {
+            color
+        };
+        lcd_digits(b, s.tune.freq, lit, lcd_rgb(inactive));
         mini_wave(b, s, 3., 26., 44., 3.4, self.tx, jammer, self.time, color);
         let q = s.spectrum.as_ref().map_or(0., |s| s.signal_q);
         let lit_bars = if self.tx {
@@ -899,6 +913,44 @@ mod tests {
                 p.is_finite() && p.min_element() >= 0. && p.cmple(size).all()
             }));
         }
+    }
+
+    #[test]
+    fn transmitting_changes_lit_digits_without_lighting_inactive_segments() {
+        let readout = |tx| {
+            let mut station = Station::default();
+            station.tune.power = true;
+            station.tune.freq = 77_550;
+            let display = Display {
+                station,
+                panel: Panel::new(None, false, false),
+                model: None,
+                tx,
+                time: 0.,
+            };
+            let mut b = HudBatch::new();
+            display.lcd(&mut b);
+            b.verts.iter().filter(|v| {
+                (7.0..=21.).contains(&v.pos_px[1]) && (4.0..62.).contains(&v.pos_px[0])
+            }).map(|v| v.color).collect::<Vec<_>>()
+        };
+        let idle = readout(false);
+        let transmitting = readout(true);
+        assert_eq!(idle.len(), transmitting.len());
+        let mut lit = 0;
+        let mut unlit = 0;
+        for (off, on) in idle.into_iter().zip(transmitting) {
+            if off[1] > 0.8 && off[3] == 1. {
+                assert!(on[0] > 0.95 && on[1] < 0.5);
+                lit += 1;
+            } else {
+                assert_eq!(off, on, "inactive LCD segments should retain the glass tint");
+                assert!(on[1] < 0.38 && on[0] < 0.23);
+                unlit += 1;
+            }
+        }
+        // 77.55 has 16 active segments, one decimal point and 12 unlit segments.
+        assert_eq!((lit, unlit), (17 * 6, 12 * 6));
     }
 
     #[test]
