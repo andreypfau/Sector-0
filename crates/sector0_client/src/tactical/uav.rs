@@ -1238,7 +1238,15 @@ pub fn active_uav_telemetry<'a>(
     world: &'a Sector0ClientWorldState,
     uav: &'a UavControlState,
 ) -> Option<&'a FpvLinkTelemetryMsg> {
-    uav.qa.telemetry.as_ref().or(world.fpv_telemetry.as_ref())
+    // A feed change can precede its first telemetry packet. Keep previews
+    // isolated even if a real entity happens to have the same numeric id.
+    let rec = active_uav_record(world, uav)?;
+    let sample = if uav.qa.active_uav.is_some() {
+        uav.qa.telemetry.as_ref()
+    } else {
+        world.fpv_telemetry.as_ref()
+    };
+    sample.filter(|tel| tel.uav_id != 0 && tel.uav_id == rec.uav_id)
 }
 
 /// Sample QA UAV record + telemetry for automated Vulkan GPU verification.
@@ -3096,6 +3104,33 @@ mod tests {
         assert!(pos.distance(tilted_pos) < 1e-6);
         assert!(rot.dot(tilted_rot).abs() > 0.99999);
         assert!((pos.y - rec.pos[1] - 1.25 / 16.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn camera_uses_only_the_current_feed_and_never_blends_preview_data() {
+        let mut world = Sector0ClientWorldState::default();
+        let mut view = UavControlState::default();
+        let (rec, tel) = sample_qa_uav_preview("mavic_3t", false, 0.);
+        let id = rec.uav_id;
+        world.uavs.insert(id, rec.clone());
+        world.fpv_telemetry = Some(tel.clone());
+        assert!(active_uav_telemetry(&world, &view).is_none());
+        view.live_feed_uav_id = Some(id);
+        assert_eq!(active_uav_telemetry(&world, &view), Some(&tel));
+        let mut other = rec.clone();
+        other.uav_id += 1;
+        view.live_feed_uav_id = Some(other.uav_id);
+        world.uavs.insert(other.uav_id, other);
+        assert!(active_uav_telemetry(&world, &view).is_none());
+        view.qa.active_uav = Some(rec);
+        assert!(active_uav_telemetry(&world, &view).is_none());
+        view.qa.telemetry = Some(tel.clone());
+        assert_eq!(active_uav_telemetry(&world, &view), Some(&tel));
+        view.qa.active_uav = None;
+        assert!(active_uav_telemetry(&world, &view).is_none());
+        view.live_feed_uav_id = Some(id);
+        world.uavs.remove(&id);
+        assert!(active_uav_telemetry(&world, &view).is_none());
     }
 
     #[test]

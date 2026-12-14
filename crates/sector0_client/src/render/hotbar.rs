@@ -6,7 +6,7 @@ use bevy::prelude::*;
 use mcrs_minecraft_client_gui::hud_visibility::HudVisibility;
 use mcrs_minecraft_client_gui::{health_hud::HealthLayer, hotbar::HotbarLayer};
 use mcrs_minecraft_gui_render::{GuiBatch, GuiDraw, GuiDrawKind};
-use mcrs_minecraft_gui_scene::GuiLayer;
+use mcrs_minecraft_gui_scene::{GuiLayer, GuiQuad, GuiSize};
 use mcrs_minecraft_gui_screen::ScreenStack;
 use mcrs_minecraft_item_icon::{GuiVertex, IconMeshes};
 
@@ -254,6 +254,71 @@ pub(super) fn replace_hud(mut layers: Query<&mut GuiLayer, Layers>) {
     }
 }
 
+// Only reposition a newly drawn passive log. The native editor must retain
+// its exact mouse targets, and cached chat must not creep up on every frame.
+pub(super) fn place_passive_chat(
+    gui: Res<GuiSize>,
+    screens: Res<ScreenStack>,
+    mut layers: Query<
+        &mut GuiLayer,
+        (
+            With<mcrs_minecraft_client_gui::chat::ChatLayer>,
+            Changed<GuiLayer>,
+        ),
+    >,
+    mut scratch: Local<Vec<GuiQuad>>,
+) {
+    if !screens.is_empty() {
+        return;
+    }
+    let scale = gui.scale.max(1) as f32;
+    let layout = Layout::new(
+        gui.width as f32 * scale,
+        gui.height as f32 * scale,
+        gui.scale,
+    );
+    let left = (layout.cx - 4.5 * layout.pitch) / scale;
+    let bottom = ((layout.top - 0.62 * layout.pitch) / scale).floor() as i32 - 4;
+    for mut layer in &mut layers {
+        if !layer.icons().is_empty() {
+            continue;
+        }
+        let Some(dy) = layer
+            .quads()
+            .iter()
+            .filter_map(|q| match q {
+                GuiQuad::Fill { rect, .. } if rect.max.x as f32 >= left && rect.max.y > bottom => {
+                    Some(bottom - rect.max.y)
+                }
+                _ => None,
+            })
+            .min()
+        else {
+            continue;
+        };
+        scratch.extend_from_slice(layer.quads());
+        layer.redraw();
+        for mut quad in scratch.drain(..) {
+            match &mut quad {
+                GuiQuad::Glyph { pen, .. } => pen.y += dy as f32,
+                GuiQuad::Sprite { rect, .. }
+                | GuiQuad::Fill { rect, .. }
+                | GuiQuad::Texels { rect, .. }
+                | GuiQuad::FillGradient { rect, .. }
+                | GuiQuad::Highlight { rect, .. }
+                | GuiQuad::Clip { rect }
+                | GuiQuad::Figure { rect }
+                | GuiQuad::InvertedSprite { rect, .. } => {
+                    rect.min.y += dy;
+                    rect.max.y += dy;
+                }
+                GuiQuad::Icon { .. } | GuiQuad::EndClip => {}
+            }
+            layer.push(quad);
+        }
+    }
+}
+
 // GuiFade skips icons. Keep our tinted vertices in a single trailing draw.
 // On a cached frame, remove that exact draw before updating or hiding it.
 // When mcrs extracts a fresh batch, all its existing draws belong to mcrs.
@@ -383,6 +448,42 @@ mod tests {
         assert!(extract(&world, &mut st).is_some());
         st.is_spectator = true;
         assert!(extract(&world, &mut st).is_none());
+    }
+
+    #[test]
+    fn hotbar_reserves_passive_chat_space_once_per_redraw() {
+        use mcrs_minecraft_client_gui::chat::ChatLayer;
+        use mcrs_minecraft_gui_screen::{GuiScreenPlugin, ScreenEntry};
+        let mut app = App::new();
+        app.add_plugins(GuiScreenPlugin)
+            .insert_resource(GuiSize::of(UVec2::new(640, 360), 1))
+            .add_systems(PostUpdate, place_passive_chat);
+        let chat = app.world_mut().spawn(ChatLayer).id();
+        let draw = |app: &mut App| {
+            let mut layer = app.world_mut().get_mut::<GuiLayer>(chat).unwrap();
+            layer.redraw();
+            layer.push(GuiQuad::Fill {
+                rect: IRect::new(0, 311, 320, 320),
+                color: u32::MAX,
+            });
+        };
+        let bottom = |app: &App| match app.world().get::<GuiLayer>(chat).unwrap().quads().first() {
+            Some(GuiQuad::Fill { rect, .. }) => rect.max.y,
+            _ => panic!("missing passive chat"),
+        };
+        draw(&mut app);
+        app.world_mut().run_schedule(PostUpdate);
+        let shifted = bottom(&app);
+        assert!(shifted < 283);
+        app.world_mut().run_schedule(PostUpdate);
+        assert_eq!(bottom(&app), shifted);
+        draw(&mut app);
+        app.world_mut().run_schedule(PostUpdate);
+        assert_eq!(bottom(&app), shifted);
+        app.world_mut().spawn(ScreenEntry::default());
+        draw(&mut app);
+        app.world_mut().run_schedule(PostUpdate);
+        assert_eq!(bottom(&app), 320);
     }
 
     #[test]

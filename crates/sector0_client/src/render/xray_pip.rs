@@ -6,7 +6,6 @@ use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue};
 use bevy::render::{ExtractSchedule, MainWorld, RenderApp};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3};
-use mcrs_minecraft_client_world::joined_game::JoinedGame;
 use sector0_data::armor::ModuleKind;
 use sector0_data::vehicle::VehicleSpec;
 use sector0_protocol::messages::{
@@ -56,7 +55,6 @@ struct ExtractedXRayPip {
     own_spec: Option<VehicleSpec>,
     xray_hit: Option<(XRayHitMsg, f32)>,
     hit_spec: Option<VehicleSpec>,
-    medical_detailed: Option<MedicalDetailedStateMsg>,
     time_sec: f32,
 }
 
@@ -142,33 +140,16 @@ fn extract_xray_pip(main: Res<MainWorld>, mut out: ResMut<ExtractedXRayPipRes>) 
     };
     let catalog = main.get_resource::<VehicleSpecCatalog>();
 
-    let mut seated = false;
     if let Some(ctrl) = main.get_resource::<VehicleControlState>()
         && let Some(vid) = ctrl.seated_vehicle_id
         && let Some(rec) = world_state.vehicles.get(&vid)
     {
         state.own_spec = catalog.and_then(|c| c.get(&rec.spec_id).cloned());
         state.own_vehicle = Some(rec.clone());
-        seated = true;
     }
     if let Some((ref hit, ttl)) = world_state.latest_xray_hit {
         state.hit_spec = catalog.and_then(|c| c.get(&hit.target_spec_id).cloned());
         state.xray_hit = Some((hit.clone(), ttl));
-    }
-    if !seated {
-        let mut local_pid = None;
-        for entity in main.iter_entities() {
-            if let Some(j) = entity.get::<JoinedGame>() {
-                local_pid = u32::try_from(j.player_id).ok();
-                break;
-            }
-        }
-        if let Some(pid) = local_pid
-            && let Some(det) = world_state.player_medical_detailed.get(&pid)
-            && has_any_body_injury(det)
-        {
-            state.medical_detailed = Some(det.clone());
-        }
     }
     out.0 = state;
 }
@@ -730,10 +711,26 @@ fn medical_zone_colors(
     )
 }
 
-/// Builds exact Java `MedicalInspectionPipRenderer` 3-pass 7-zone 3D blocky player body geometry:
-/// Pass 0 opaque internal damage cores, Pass 1 inverted-hull rims, Pass 2 translucent Fresnel shell.
-pub fn emit_medical_body_geometry(
-    det: &MedicalDetailedStateMsg,
+/// The same seven zones drive the injury overlay and the inspection screen.
+pub(super) struct MedicalBody<'a> {
+    pub zones: &'a [DetailedZoneEntry; 7],
+    pub life_state: LifeStateKind,
+    pub limp_mode: u8,
+}
+
+impl<'a> From<&'a MedicalDetailedStateMsg> for MedicalBody<'a> {
+    fn from(det: &'a MedicalDetailedStateMsg) -> Self {
+        Self {
+            zones: &det.zones,
+            life_state: det.life_state,
+            limp_mode: det.limp_mode,
+        }
+    }
+}
+
+/// Original three passes for cores, inverted-hull rims and translucent shells.
+fn emit_medical_body_geometry(
+    det: MedicalBody<'_>,
     time_s: f32,
     opaque_verts: &mut Vec<SolidVert>,
     outline_verts: &mut Vec<SolidVert>,
@@ -1340,6 +1337,7 @@ fn render_single_pip(
 pub(crate) fn run_xray_pip_pass(
     mut commands: Commands,
     extracted: Res<ExtractedXRayPipRes>,
+    hud: Res<super::hud_2d::ExtractedHudRes>,
     geo_reg: Option<Res<GpuGeoRegistry>>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
@@ -1530,7 +1528,7 @@ pub(crate) fn run_xray_pip_pass(
     }
 
     // 3. Render Java Original 3D Player Medical X-Ray (`128x184`, transparent background, top-left).
-    if let Some(det) = &extracted.0.medical_detailed {
+    if let Some(det) = hud.medical_body() {
         let yaw = (-16.0_f32 + (extracted.0.time_sec * 0.7).sin() * 5.0).to_radians();
         let pitch = 6.0_f32.to_radians();
         let center = Vec3::new(0.0, 0.94, 0.0);
@@ -1748,7 +1746,7 @@ mod tests {
         };
         assert!(has_any_body_injury(&det));
         let (mut op, mut out, mut sh) = (Vec::new(), Vec::new(), Vec::new());
-        emit_medical_body_geometry(&det, 1.25, &mut op, &mut out, &mut sh);
+        emit_medical_body_geometry((&det).into(), 1.25, &mut op, &mut out, &mut sh);
         assert_eq!(op.len(), 72); // 2 fractured leg cores * 36 verts
         assert_eq!(out.len(), 7 * 36);
         assert_eq!(sh.len(), 7 * 36);

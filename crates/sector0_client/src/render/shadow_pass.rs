@@ -1566,7 +1566,10 @@ mod tests {
         let (rec, tel) = crate::tactical::uav::sample_qa_uav_preview("rq20_puma", false, 0.0);
         uav.live_feed_uav_id = Some(rec.uav_id);
         uav.qa.telemetry = Some(tel);
+        assert_eq!(shadow_focus(&origin, &map, &uav, &world).y, 4.0);
+        uav.qa.active_uav = Some(rec);
         assert_eq!(shadow_focus(&origin, &map, &uav, &world).y, -24.0);
+        uav.qa.active_uav = None;
         uav.detach_feed();
         assert_eq!(shadow_focus(&origin, &map, &uav, &world).y, 4.0);
         map.open = true;

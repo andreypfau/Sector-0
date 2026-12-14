@@ -217,6 +217,29 @@ impl Default for ExtractedHudState {
 #[derive(Resource, Default)]
 pub(crate) struct ExtractedHudRes(ExtractedHudState);
 
+impl ExtractedHudRes {
+    // The text and the PIP must use the same snapshot. In particular, never
+    // show the operator's body while waiting for the inspected player.
+    pub(super) fn medical_body(&self) -> Option<super::xray_pip::MedicalBody<'_>> {
+        let st = &self.0;
+        if st.seated_vehicle.is_some() || st.infantry_med_inspect_waiting {
+            return None;
+        }
+        if st.infantry_med_inspect_open
+            && let Some(target) = &st.infantry_med_inspect
+        {
+            return Some(super::xray_pip::MedicalBody {
+                zones: &target.zones,
+                life_state: target.life_state,
+                // On-demand inspection packets don't carry gait information.
+                limp_mode: 0,
+            });
+        }
+        let det = st.infantry_medical_detailed.as_ref()?;
+        (st.infantry_med_inspect_open || has_any_body_injury(det)).then(|| det.into())
+    }
+}
+
 #[derive(Resource)]
 pub(crate) struct Hud2dPipeline {
     pipeline: wgpu::RenderPipeline,
@@ -241,7 +264,7 @@ impl Plugin for Sector0Hud2dPlugin {
         // Suppress vanilla hearts/hotbar without disabling the crosshair or chat.
         app.add_systems(
             PostUpdate,
-            hotbar::replace_hud
+            (hotbar::replace_hud, hotbar::place_passive_chat)
                 .after(GuiPhase::Draw)
                 .before(GuiPhase::Batch),
         );
@@ -2561,12 +2584,27 @@ fn draw_infantry_hud_2d(
         }
     }
     if st.infantry_med_inspect_open {
-        let pw = 360.0;
-        let ph = 260.0;
-        let x0 = cx - pw * 0.5;
+        let first = b.verts.len();
+        let pw = 360.;
+        let ph = 260.;
+        let width = pw + 136.;
+        let x0 = cx - width * 0.5;
         let y0 = cy - ph * 0.5;
-        b.rect(x0, y0, pw, ph, [0.03, 0.045, 0.04, 0.90]);
-        b.rect_outline(x0, y0, pw, ph, 1.6, [0.42, 0.92, 0.58, 0.92]);
+        b.rect(x0, y0, width, ph, [0.03, 0.045, 0.04, 0.90]);
+        b.rect_outline(x0, y0, width, ph, 1.6, [0.42, 0.92, 0.58, 0.92]);
+        b.rect(x0 + pw, y0 + 14., 1., ph - 28., [0.42, 0.92, 0.58, 0.25]);
+        if med_pip_active && !st.infantry_med_inspect_waiting {
+            b.push_quad(
+                x0 + pw + 4.,
+                cy - 92.,
+                x0 + pw + 132.,
+                cy + 92.,
+                [0., 0.],
+                [1., 1.],
+                [1.; 4],
+                5.,
+            );
+        }
         b.text(
             x0 + 12.0,
             y0 + 10.0,
@@ -2660,6 +2698,14 @@ fn draw_infantry_hud_2d(
             "[0] АВТО   [1-7] ВЫБОР ЗОНЫ   [ESC] ЗАКРЫТЬ",
             [0.72, 0.79, 0.72, 0.95],
         );
+        let fit = ((w - 12.) / width).min((h - 12.) / ph).clamp(0., 1.);
+        if fit < 1. {
+            for vertex in b.verts.iter_mut().skip(first) {
+                let [x, y] = vertex.pos_px;
+                vertex.pos_px = [cx + (x - cx) * fit, cy + (y - cy) * fit];
+            }
+        }
+        return;
     }
 
     // 3. Vehicle boarding prompt if looking at an open vehicle (hidden during ADS).
@@ -3004,6 +3050,66 @@ mod tests {
             state.infantry_toast = Some(("status".into(), [1.; 4], 1.));
             assert!(top(&state) + 28. <= y);
         }
+    }
+
+    #[test]
+    fn inspect_fits_the_original_xray_and_preempts_boarding() {
+        let mut st = ExtractedHudState {
+            player_connected: true,
+            infantry_med_inspect_open: true,
+            ..default()
+        };
+        for (w, h) in [(320., 240.), (640., 360.), (1280., 720.), (2520., 1080.)] {
+            let draw = |st: &ExtractedHudState| {
+                build_vehicle_hud_vertices(st, w, h, None, [0; 3], false, false, true).0
+            };
+            let vertices = draw(&st);
+            assert_eq!(vertices.iter().filter(|v| v.mode == 5.).count(), 6);
+            assert!(
+                vertices
+                    .iter()
+                    .all(|v| (0.0..=w).contains(&v.pos_px[0]) && (0.0..=h).contains(&v.pos_px[1]))
+            );
+            st.boarding_prompt = Some("[E] ENTER".into());
+            assert_eq!(draw(&st).len(), vertices.len());
+            st.boarding_prompt = None;
+            st.infantry_med_inspect_waiting = true;
+            assert!(draw(&st).iter().all(|v| v.mode != 5.));
+            st.infantry_med_inspect_waiting = false;
+        }
+    }
+
+    #[test]
+    fn inspect_xray_borrows_the_displayed_ally_snapshot_only() {
+        let mut hud = ExtractedHudRes::default();
+        hud.0.infantry_med_inspect_open = true;
+        hud.0.infantry_med_inspect = Some(MedicalInspectSnapshotMsg {
+            target_kind: 1,
+            target_id: 7,
+            life_state: LifeStateKind::Downed,
+            bleedout_s: 4.,
+            pain_01: 0.,
+            toxicity_01: 0.,
+            zones: std::array::from_fn(|i| sector0_protocol::DetailedZoneEntry {
+                zone: sector0_protocol::BodyZone::try_from(i as u8).unwrap(),
+                hp: 40.,
+                max_hp_cap: 60.,
+                base_max_hp: 60.,
+                dressings_mask: 0,
+                wounds: Vec::new(),
+            }),
+        });
+        let body = hud.medical_body().unwrap();
+        assert_eq!(body.life_state, LifeStateKind::Downed);
+        assert!(std::ptr::eq(
+            body.zones,
+            &hud.0.infantry_med_inspect.as_ref().unwrap().zones,
+        ));
+        hud.0.infantry_med_inspect_waiting = true;
+        assert!(hud.medical_body().is_none());
+        hud.0.infantry_med_inspect_waiting = false;
+        hud.0.infantry_med_inspect_open = false;
+        assert!(hud.medical_body().is_none());
     }
 
     #[test]

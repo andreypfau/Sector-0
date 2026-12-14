@@ -258,6 +258,8 @@ enum QaCommand {
         zoom_idx: Option<u8>,
         #[serde(default)]
         tablet: Option<bool>,
+        #[serde(default)]
+        hide_telemetry: bool,
     },
     SetArtilleryPreview {
         open: bool,
@@ -1908,6 +1910,7 @@ fn process_qa_requests(
                 jammer,
                 zoom_idx,
                 tablet,
+                hide_telemetry,
             } => {
                 if let Some(tb) = tablet {
                     infantry.uav.tablet_open = tb;
@@ -1925,7 +1928,7 @@ fn process_qa_requests(
                         infantry.uav.flir_active = fl;
                         infantry.uav.zoom_index = zoom_idx.unwrap_or(0);
                         infantry.uav.qa.active_uav = Some(rec);
-                        infantry.uav.qa.telemetry = Some(tel);
+                        infantry.uav.qa.telemetry = (!hide_telemetry).then_some(tel);
                     }
                 }
                 r#"{"ok":true}"#.to_owned()
@@ -2502,6 +2505,32 @@ fn process_qa_requests(
                 match res {
                     Ok(()) => r#"{"ok":true}"#.to_owned(),
                     Err(e) => qa_err(e),
+                }
+            }
+            // Chat runs in PreUpdate, inventory in Update. Queue a complete
+            // tap for the next input pass so both see the native key event.
+            QaCommand::InjectKey { key, shift: false }
+                if extra.pose_probe.is_some() && matches!(key.as_str(), "CHAT" | "INVENTORY") =>
+            {
+                let (key_code, letter) = if key == "CHAT" {
+                    (KeyCode::KeyT, "t")
+                } else {
+                    (KeyCode::KeyE, "e")
+                };
+                if let Some((window, _, _)) = extra.primary_win.iter().next() {
+                    for state in [ButtonState::Pressed, ButtonState::Released] {
+                        extra.key_events.write(KeyboardInput {
+                            key_code,
+                            logical_key: Key::Character(letter.into()),
+                            state,
+                            text: None,
+                            repeat: false,
+                            window,
+                        });
+                    }
+                    r#"{"ok":true}"#.to_owned()
+                } else {
+                    qa_err("no primary QA window")
                 }
             }
             QaCommand::InjectKey { key, shift } => {
