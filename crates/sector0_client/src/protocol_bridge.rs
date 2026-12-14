@@ -1127,7 +1127,24 @@ pub struct MedicalTimeline {
     // Preserve the last visible phase when the previous pair of ticks
     // arrived early. Pay it back within the next two ticks.
     carried_ticks: f32,
-    stopped: Option<(i64, f32)>,
+    stopped: Option<MedicalStop>,
+}
+
+/// The owner freezes the action immediately. Give the observer at most
+/// 40 ms to catch up while the hands start to relax at 10% speed. After
+/// acknowledgement both play the same return curve. Worst case 246 ms.
+#[derive(Debug, Clone, Copy)]
+struct MedicalStop {
+    at: i64,
+    progress: Option<f32>,
+    settle_ns: i64,
+}
+impl MedicalStop {
+    const SETTLE_NS: i64 = 40_000_000;
+    fn age(self, now: i64) -> i64 {
+        let age = now.saturating_sub(self.at).max(0);
+        age - age.min(self.settle_ns) * 9 / 10
+    }
 }
 
 #[derive(Resource, Default, Debug)]
@@ -1263,7 +1280,7 @@ impl Sector0ClientWorldState {
         let elapsed =
             f32::from(m.elapsed_ticks) + ahead + timeline.carried_ticks * (1. - 0.5 * ahead);
         let (fade_age, progress) = match timeline.stopped {
-            Some((time, progress)) => (now.saturating_sub(time), progress),
+            Some(stop) => (stop.age(now), stop.progress?),
             None => (
                 age - 600_000_000,
                 (elapsed / f32::from(m.duration_ticks.max(1))).min(1.),
@@ -1314,12 +1331,25 @@ impl Sector0ClientWorldState {
             && t.stopped.is_none()
             && let Some(progress) = progress
         {
-            t.stopped = Some((now, progress));
+            t.stopped = Some(MedicalStop {
+                at: now,
+                progress: Some(progress),
+                settle_ns: MedicalStop::SETTLE_NS,
+            });
         }
     }
 
     fn update_medical_hold(&mut self, m: &sector0_protocol::MedicalHoldSyncMsg, now: i64) {
         if m.status != 1 && self.medical_request_released(m.entity_id, m.request_id) {
+            if m.status == 2
+                && let Some(local) = self.medical_timelines.get_mut(&m.entity_id)
+                && local.sync.request_id == m.request_id
+                && local.sync.session_id == m.session_id
+                && let Some(stop) = local.stopped.as_mut()
+            {
+                // A duplicate or late acknowledgement must never restart the fade.
+                stop.settle_ns = stop.settle_ns.min(now.saturating_sub(stop.at).max(0));
+            }
             return;
         }
         if let Some(prev) = self.medical_timelines.get(&m.entity_id) {
@@ -1335,15 +1365,18 @@ impl Sector0ClientWorldState {
         let shown = self
             .sample_medical_pose(m.entity_id, now)
             .filter(|p| p.session_id == m.session_id)
-            .map_or(0., |p| p.progress_01);
+            .map(|p| p.progress_01);
         let duration = f32::from(m.duration_ticks.max(1));
         let elapsed = f32::from(m.elapsed_ticks);
-        let carried_ticks = (shown * duration - elapsed).clamp(0., 2.);
-        let stopped = match m.status {
-            0 => None,
-            1 => Some((now, 1.)),
-            _ => Some((now, shown.max(elapsed / duration).min(1.))),
-        };
+        let carried_ticks = (shown.unwrap_or_default() * duration - elapsed).clamp(0., 2.);
+        // Stop on the displayed frame. A cancellation can be the very
+        // first packet seen by a late observer. Keep its sequence number
+        // to reject stale starts without inventing a visible animation.
+        let stopped = (m.status != 0).then_some(MedicalStop {
+            at: now,
+            progress: if m.status == 1 { Some(1.) } else { shown },
+            settle_ns: 0,
+        });
         self.medical_timelines.insert(
             m.entity_id,
             MedicalTimeline {
@@ -1880,6 +1913,98 @@ mod tests {
     use sector0_protocol::encode_server;
 
     #[test]
+    fn cancellation_uses_relay_time_without_restarting_or_advancing_either_pose() {
+        let mut sync = sector0_protocol::MedicalHoldSyncMsg {
+            entity_id: 21,
+            session_id: 42,
+            request_id: 6,
+            status: 0,
+            target_kind: 0,
+            target_id: 21,
+            zone: sector0_protocol::BodyZone::RightLeg,
+            elapsed_ticks: 30,
+            duration_ticks: 60,
+            steps: 4,
+            item_id: "aseptic_bandage".into(),
+        };
+        let mut owner = Sector0ClientWorldState::default();
+        let mut peer = Sector0ClientWorldState::default();
+        for w in [&mut owner, &mut peer] {
+            w.update_medical_hold(&sync, 0);
+        }
+        owner.release_medical_pose(21, 6, 12_000_000);
+        let frozen = owner
+            .sample_medical_pose(21, 12_000_000)
+            .unwrap()
+            .progress_01;
+        assert_eq!(owner.hold_running(21, 6), Some(false));
+        let witnessed = peer
+            .sample_medical_pose(21, 47_000_000)
+            .unwrap()
+            .progress_01;
+        sync.status = 2;
+        sync.elapsed_ticks = 32;
+        for w in [&mut owner, &mut peer] {
+            w.update_medical_hold(&sync, 47_000_000);
+            w.update_medical_hold(&sync, 94_000_000);
+        }
+        for ms in [50, 70, 100, 150, 200, 248] {
+            let a = owner.sample_medical_pose(21, ms * 1_000_000).unwrap();
+            let b = peer.sample_medical_pose(21, ms * 1_000_000).unwrap();
+            assert!(
+                (a.weight_01 - b.weight_01).abs() < 0.025,
+                "{ms} {} {}",
+                a.weight_01,
+                b.weight_01
+            );
+            assert_eq!(a.progress_01, frozen);
+            assert_eq!(b.progress_01, witnessed);
+        }
+        assert!(owner.sample_medical_pose(21, 262_000_000).is_none());
+        assert!(peer.sample_medical_pose(21, 262_000_000).is_none());
+    }
+
+    #[test]
+    fn cancellation_late_relay_does_not_resurrect_a_finished_pose() {
+        let mut sync = sector0_protocol::MedicalHoldSyncMsg {
+            entity_id: 21,
+            session_id: 42,
+            request_id: 6,
+            status: 0,
+            target_kind: 0,
+            target_id: 21,
+            zone: sector0_protocol::BodyZone::RightLeg,
+            elapsed_ticks: 30,
+            duration_ticks: 60,
+            steps: 4,
+            item_id: "aseptic_bandage".into(),
+        };
+        let mut owner = Sector0ClientWorldState::default();
+        owner.update_medical_hold(&sync, 0);
+        owner.release_medical_pose(21, 6, 0);
+        let before = owner
+            .sample_medical_pose(21, 177_000_000)
+            .unwrap()
+            .weight_01;
+        sync.status = 2;
+        owner.update_medical_hold(&sync, 178_000_000);
+        assert!(
+            owner
+                .sample_medical_pose(21, 180_000_000)
+                .unwrap()
+                .weight_01
+                < before
+        );
+        assert!(owner.sample_medical_pose(21, 250_000_000).is_none());
+        let mut late = Sector0ClientWorldState::default();
+        late.update_medical_hold(&sync, 0);
+        assert!(late.sample_medical_pose(21, 1).is_none());
+        sync.status = 0;
+        late.update_medical_hold(&sync, 4);
+        assert!(late.sample_medical_pose(21, 10).is_none());
+    }
+
+    #[test]
     fn medical_observer_never_rewinds_on_an_uneven_tick_or_cancellation() {
         let mut world = Sector0ClientWorldState::default();
         let mut sync = sector0_protocol::MedicalHoldSyncMsg {
@@ -1949,9 +2074,13 @@ mod tests {
         world.release_medical_pose(32, 6, 50_000_000);
         sync.elapsed_ticks = 41;
         world.update_medical_hold(&sync, 90_000_000);
-        let fading = world.sample_medical_pose(32, 155_000_000).unwrap();
+        // No acknowledgement. The frozen pose still relaxes immediately,
+        // reaches half weight after 141 ms and clears within 250 ms.
+        let early = world.sample_medical_pose(32, 60_000_000).unwrap();
+        assert!(early.weight_01 < 1. && early.weight_01 > 0.99);
+        let fading = world.sample_medical_pose(32, 191_000_000).unwrap();
         assert_eq!((fading.progress_01, fading.weight_01), (41. / 80., 0.5));
-        assert!(world.sample_medical_pose(32, 261_000_000).is_none());
+        assert!(world.sample_medical_pose(32, 297_000_000).is_none());
         sync.status = 1;
         sync.elapsed_ticks = 80;
         world.update_medical_hold(&sync, 270_000_000);
