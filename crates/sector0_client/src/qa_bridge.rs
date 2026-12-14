@@ -1,15 +1,13 @@
+mod connections;
 mod frame_window;
 mod sway_replay;
 pub(crate) mod weather;
 use sway_replay::SwayReplay;
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::thread;
 
 use bevy::camera::RenderTarget;
 use bevy::ecs::system::SystemParam;
@@ -867,53 +865,24 @@ impl Plugin for Sector0QaBridgePlugin {
         }
         let (tx, rx) = mpsc::channel::<PendingQaRequest>();
         let port = self.port;
-        match TcpListener::bind(("127.0.0.1", port)) {
-            Ok(listener) => {
-                tracing::info!(port, "sector0_client QA TCP bridge listening on 127.0.0.1");
-                thread::spawn(move || {
-                    for stream in listener.incoming().flatten() {
-                        let tx = tx.clone();
-                        thread::spawn(move || {
-                            let Ok(mut writer) = stream.try_clone() else {
-                                return;
-                            };
-                            let reader = BufReader::new(stream);
-                            for line in reader.lines().map_while(Result::ok) {
-                                let trimmed = line.trim();
-                                if trimmed.is_empty() {
-                                    continue;
-                                }
-                                let parsed: Result<QaCommand, _> = serde_json::from_str(trimmed);
-                                let response = match parsed {
-                                    Ok(cmd) => {
-                                        let (reply_tx, reply_rx) = mpsc::channel();
-                                        if tx
-                                            .send(PendingQaRequest {
-                                                cmd,
-                                                reply: reply_tx,
-                                            })
-                                            .is_ok()
-                                        {
-                                            reply_rx.recv().unwrap_or_else(|_| {
-                                                r#"{"ok":false,"error":"channel closed"}"#
-                                                    .to_owned()
-                                            })
-                                        } else {
-                                            r#"{"ok":false,"error":"client exiting"}"#.to_owned()
-                                        }
-                                    }
-                                    Err(err) => qa_err(err),
-                                };
-                                let _ = writeln!(writer, "{response}");
-                                let _ = writer.flush();
-                            }
-                        });
-                    }
-                });
+        let status = connections::listen(port, move |line| {
+            let cmd = match serde_json::from_str::<QaCommand>(line) {
+                Ok(cmd) => cmd,
+                Err(err) => return qa_err(err),
+            };
+            let (reply, result) = mpsc::channel();
+            if tx.send(PendingQaRequest { cmd, reply }).is_err() {
+                return qa_err("client exiting");
             }
-            Err(err) => {
-                tracing::warn!(port, %err, "failed to bind QA TCP bridge");
+            match result.recv_timeout(std::time::Duration::from_secs(30)) {
+                Ok(response) => response,
+                Err(mpsc::RecvTimeoutError::Disconnected) => qa_err("channel closed"),
+                Err(mpsc::RecvTimeoutError::Timeout) => qa_err("client reply timeout"),
             }
+        });
+        match status {
+            Ok(()) => tracing::info!(port, "sector0_client QA TCP bridge listening on 127.0.0.1"),
+            Err(err) => tracing::warn!(port, %err, "could not start QA TCP bridge"),
         }
 
         let gpu = crate::render::gpu_timers::GpuSamples::default();
