@@ -6,6 +6,7 @@ mod crawl;
 pub(crate) mod item_use;
 pub(crate) mod roll;
 pub mod state;
+mod support;
 mod sway;
 
 use bevy::prelude::*;
@@ -46,7 +47,9 @@ impl Plugin for Sector0InfantryPlugin {
             .init_resource::<InfantryControlState>()
             .init_resource::<crawl::Override>()
             .add_systems(FixedPreUpdate, crawl::prepare.after(control::climb_step))
-            .add_systems(FixedPostUpdate, crawl::finish)
+            .init_resource::<support::LastContact>()
+            .add_systems(FixedPreUpdate, support::settle.after(crawl::prepare))
+            .add_systems(FixedPostUpdate, (crawl::finish, support::remember).chain())
             .add_observer(reset_sway_on_teleport)
             .add_systems(
                 PreUpdate,
