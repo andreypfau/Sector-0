@@ -231,6 +231,7 @@ pub struct MedicalRuntimeState {
     pub sim_time_s: f32,
     next_corpse_id: u32,
     peer_visuals: HashMap<u32, PeerVisualEntry>,
+    impaired_postures: HashMap<u32, u8>,
     vocal_cooldowns_s: HashMap<(u32, u8), f32>,
     sync_tick: u32,
     last_hold_request: HashMap<u32, u32>,
@@ -252,6 +253,16 @@ pub(crate) fn is_point_in_vehicle_track_band(local: glam::Vec3, half: glam::Vec3
 }
 
 impl MedicalRuntimeState {
+    // Commands and other systems can set the posture outside the damage tick.
+    // Send transitions immediately and repeat active states for new observers.
+    fn posture_update(&mut self, id: u32, posture: u8, periodic: bool) -> bool {
+        if posture == POSTURE_NORMAL {
+            self.impaired_postures.remove(&id).is_some()
+        } else {
+            self.impaired_postures.insert(id, posture) != Some(posture) || periodic
+        }
+    }
+
     pub fn alloc_corpse_id(&mut self) -> u32 {
         self.next_corpse_id = self.next_corpse_id.wrapping_add(1).max(1);
         self.next_corpse_id
@@ -2110,6 +2121,9 @@ pub(crate) fn step_medical_simulation(
     let mut dirty_visuals: Vec<Entity> = Vec::new();
 
     runtime
+        .impaired_postures
+        .retain(|id, _| entity_by_net.contains_key(id));
+    runtime
         .last_hold_request
         .retain(|id, _| entity_by_net.contains_key(id));
     // 0) Expire timed peer animations (vomit bend, quick pills/inject) and prune expired vocal cooldowns.
@@ -2981,8 +2995,13 @@ pub(crate) fn step_medical_simulation(
         .sync_tick
         .is_multiple_of(DETAILED_PERIODIC_SYNC_TICKS);
     for (entity, owner, gm, _, _, kin, med, posture, _, _) in &players {
-        let is_dirty = dirty_players.contains(&entity);
         let net_id = player_network_id(owner.0) as u32;
+        let refresh =
+            runtime.posture_update(net_id, posture.wire_posture_and_impulse().0, periodic_sync);
+        if refresh && !dirty_visuals.contains(&entity) {
+            dirty_visuals.push(entity);
+        }
+        let is_dirty = refresh || dirty_players.contains(&entity);
         if is_dirty {
             broadcast_sector0(
                 &mut packets,
@@ -3057,6 +3076,19 @@ fn override_downed_pose(
 #[cfg(test)]
 mod fall_threshold_tests {
     use super::*;
+
+    #[test]
+    fn posture_updates_reach_the_peer_even_for_an_external_knockdown() {
+        let mut runtime = MedicalRuntimeState::default();
+        assert!(!runtime.posture_update(7, 0, false));
+        assert!(runtime.posture_update(7, 1, false));
+        assert!(!runtime.posture_update(7, 1, false));
+        assert!(runtime.posture_update(7, 1, true));
+        assert!(!runtime.posture_update(8, 0, true));
+        assert!(runtime.posture_update(7, 2, false));
+        assert!(runtime.posture_update(7, 0, false));
+        assert!(!runtime.posture_update(7, 0, true));
+    }
 
     #[test]
     fn normal_jump_and_short_drop_never_trigger_leg_fracture() {

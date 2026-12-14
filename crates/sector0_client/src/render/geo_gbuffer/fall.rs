@@ -4,6 +4,8 @@ mod landing;
 pub(super) mod npc;
 mod sequence;
 mod solver;
+mod temporary;
+pub(super) use temporary::Stumble;
 #[cfg(test)]
 pub(super) fn starting_palette(p: Pose) -> super::avatar::Palette {
     solver::Body::new(p, false, 0., None, Vec3::ZERO).palette()

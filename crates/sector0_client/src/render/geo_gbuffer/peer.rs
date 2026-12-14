@@ -245,6 +245,7 @@ pub(super) struct Rig {
     weapon: String,
     pub skin: Skin,
     pub pose: Pose,
+    pub stumble: super::fall::Stumble,
     feet: Footwork,
     lip: Option<glam::DVec3>,
     palm_side: glam::Vec3,
@@ -377,6 +378,15 @@ impl Rig {
         p.treatment_wall = p
             .treatment
             .map_or(0., |_| super::medicine::wall_weight(pos, yaw, terrain));
+        self.stumble.advance(
+            super::fall::Stumble::state(world, self.eid),
+            *p,
+            self.skin.slim,
+            pos,
+            yaw,
+            dt,
+            terrain,
+        );
         let duration = sector0_protocol::parkour::Move::from_body_action(p.action).map(|kind| {
             let kg = world
                 .player_gear
@@ -508,6 +518,7 @@ pub(super) fn animate(
                 }
                 if let Ok((_, mut rig)) = rigs.get_mut(entity) {
                     rig.pose.native_body = false;
+                    rig.stumble = Default::default();
                 }
                 keep.insert(entity);
                 continue;
@@ -531,9 +542,12 @@ pub(super) fn animate(
                 });
             let treatment = super::medicine::for_entity(&world, eid);
             let dressings = super::medicine::dressings(&world, eid);
-            let native = data.is_swimming()
-                || data.is_fall_flying()
-                || equipment.is_some_and(|e| *e != Default::default());
+            let impaired = super::fall::Stumble::state(&world, eid).0 != 0
+                || rigs.get(entity).is_ok_and(|(_, r)| r.stumble.active());
+            let native = !impaired
+                && (data.is_swimming()
+                    || data.is_fall_flying()
+                    || equipment.is_some_and(|e| *e != Default::default()));
             let mut was_shadow_only = true;
             let carrying;
             let show_item;
@@ -598,6 +612,7 @@ pub(super) fn animate(
                     eid,
                     skin,
                     feet: Footwork::default(),
+                    stumble: Default::default(),
                     lip: None,
                     palm_side: glam::Vec3::X,
                     generation: assets.generation,

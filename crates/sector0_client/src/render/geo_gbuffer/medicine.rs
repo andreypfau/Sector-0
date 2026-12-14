@@ -8,8 +8,8 @@ use std::path::Path;
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Action {
     pub motion: TreatmentMotion,
-    duration: f32,
-    steps: u8,
+    pub(super) duration: f32,
+    pub(super) steps: u8,
 }
 
 #[cfg(test)]

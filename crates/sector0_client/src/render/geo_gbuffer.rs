@@ -698,6 +698,26 @@ fn extract_geo_frame(
                     .and_then(|b| b.flinch(eid));
 
                 if let Some(rig) = ent_ref.get::<peer::Rig>()
+                    && let Some(bones) = rig.stumble.palette(yaw_rad, rig.skin.slim)
+                {
+                    extracted.peers.push(peer_draw::PeerDraw {
+                        local: None,
+                        flinch: None,
+                        fallen: Some(bones),
+                        skin: rig.skin.clone(),
+                        pose: peer::Pose {
+                            dressings: rig.pose.dressings,
+                            ..Default::default()
+                        },
+                        entity: eid,
+                        pos: base_pos,
+                        yaw: 0.,
+                        weapon: String::new(),
+                        attachments: Default::default(),
+                        light: [block_l, sky_l],
+                        length: 0.,
+                    });
+                } else if let Some(rig) = ent_ref.get::<peer::Rig>()
                     && rig.pose.treatment.is_none()
                     && let Some(device) = rig.pose.operator.held.filter(|_| rig.pose.item.is_none())
                 {

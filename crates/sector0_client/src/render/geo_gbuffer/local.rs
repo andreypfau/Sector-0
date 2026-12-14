@@ -36,6 +36,7 @@ pub(super) struct Body {
     vest: f32,
     pose: Pose,
     feet: Footwork,
+    stumble: super::fall::Stumble,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -112,7 +113,10 @@ pub(super) fn animate(
     let held = active_weapon_state(&world, &inf).filter(|w| !w.weapon_id.is_empty());
     let device = uav.as_deref().and_then(|u| u.held_display);
     let treatment = super::medicine::for_entity(&world, id);
-    let native_item = treatment.is_none()
+    let balance = super::fall::Stumble::state(&world, id);
+    let impaired = balance.0 != 0 || body.stumble.active();
+    let native_item = !impaired
+        && treatment.is_none()
         && equipment.is_some_and(|e| *e != Default::default())
         && held.is_none()
         && device.is_none()
@@ -121,7 +125,7 @@ pub(super) fn animate(
     if dead
         || data.is_dying()
         || data.is_invisible()
-        || data.is_swimming()
+        || (data.is_swimming() && !impaired)
         || data.is_fall_flying()
         || mode.is_some_and(|mode| mode.0 == GameMode::Spectator)
         || vehicle
@@ -133,6 +137,7 @@ pub(super) fn animate(
         || !frame.pitch.is_finite()
     {
         body.active = None;
+        body.stumble = Default::default();
         mask_native(dead);
         return;
     }
@@ -247,6 +252,15 @@ pub(super) fn animate(
             _ => (BODY_ACTION_NONE, 0.),
         }
     };
+    body.stumble.advance(
+        balance,
+        *p,
+        slim,
+        body.pos,
+        body.yaw,
+        dt,
+        columns.as_deref().zip(blocks.as_deref()),
+    );
 }
 
 pub(super) fn extract(
@@ -347,6 +361,14 @@ pub(super) fn extract(
         light: [block, sky],
         length,
     };
+    if let Some(bones) = body.stumble.palette(body.yaw, skin.slim) {
+        draw.fallen = Some(bones);
+        draw.yaw = 0.;
+        draw.weapon.clear();
+        draw.pose.treatment = None;
+        out.push(draw);
+        return;
+    }
     if first {
         // Keep the unshifted, complete avatar for the sun and spotlights.
         // The eye pass draws only skin not already covered by the viewmodel.
