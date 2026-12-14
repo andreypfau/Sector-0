@@ -1,6 +1,7 @@
 //! Presentation-only motion shared by the camera, held item and first-person body.
 pub(crate) mod front;
-use super::state::{CRAWL_PHASE, InfantryControlState, RUN_PHASE, WALK_PHASE};
+use super::state::InfantryControlState;
+pub(crate) use sector0_medical::body_pose::gait::stride_rate;
 use crate::tactical::TacticalInputGuard;
 use crate::vehicle::control::VehicleControlState;
 use bevy::input::mouse::AccumulatedMouseMotion;
@@ -40,11 +41,6 @@ pub(super) fn scale_zoom_input(
     }
     let base = fov.map_or(70., |options| f32::from(options.fov));
     motion.delta *= zoom_ratio(base, state.active_fov_deg);
-}
-
-pub(crate) fn stride_rate(speed: f32, prone: f32) -> f32 {
-    let upright = (speed * (WALK_PHASE / 4.3)).min(RUN_PHASE);
-    upright + ((speed * 1.23).min(CRAWL_PHASE) - upright) * prone
 }
 
 pub(super) fn advance_gait(s: &mut InfantryControlState, speed: f32, sprint: bool, dt: f32) {

@@ -23,7 +23,7 @@ pub fn decode_subscription(bytes: &[u8]) -> Result<u32, ProtocolError> {
     Ok(value)
 }
 
-fn read_generation(r: &mut Reader<'_>) -> Result<u32, ProtocolError> {
+pub(super) fn read_generation(r: &mut Reader<'_>) -> Result<u32, ProtocolError> {
     let version = r.read_u8()?;
     if version != VERSION {
         return Err(ProtocolError::UnsupportedVersion {

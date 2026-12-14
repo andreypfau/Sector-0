@@ -1,6 +1,7 @@
 mod assist;
 pub mod balance;
 pub mod fall;
+pub mod gait;
 mod rig;
 mod space;
 mod surface;

@@ -11,6 +11,8 @@ public final class Sector0Limits {
 	public static final int MAX_CLIENTBOUND_FRAME = 262_144;
 	public static final String ENVIRONMENT_CHANNEL = "sector0:environment_v1";
 	public static final int MAX_ENVIRONMENT_CLOUDS = 48;
+	public static final int MAX_FOOTPRINTS = 512;
+	public static final int MAX_TRAIL_BYTES = 18 + (41 + 4) * MAX_FOOTPRINTS;
 	public static final int DENSITY_CELLS = 8 * 8 * 8;
 	public static final int MAX_ENVIRONMENT_BYTES = 14 + (56 + DENSITY_CELLS) * MAX_ENVIRONMENT_CLOUDS;
 

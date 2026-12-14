@@ -1,4 +1,5 @@
 pub mod environment;
+pub mod trails;
 
 use thiserror::Error;
 

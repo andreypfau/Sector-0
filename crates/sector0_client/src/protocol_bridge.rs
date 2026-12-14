@@ -1157,6 +1157,7 @@ impl MedicalStop {
 #[derive(Resource, Default, Debug)]
 pub struct Sector0ClientWorldState {
     pub(crate) environment: environment::EnvironmentState,
+    pub(crate) trails: trails::TrailState,
     pub vehicles: HashMap<u32, ClientVehicleRecord>,
     /// `vehicle_id -> (seat_id -> player_entity_id)` from authoritative `SeatOccupancy` packets.
     pub seat_occupancy: HashMap<u32, HashMap<String, u32>>,
@@ -1847,6 +1848,7 @@ pub fn send_sector0_client_message(
 
 mod aid_pose;
 pub(crate) mod environment;
+pub(crate) mod trails;
 
 pub struct Sector0ProtocolPlugin;
 
@@ -1883,6 +1885,7 @@ fn on_respawn_npc_dimension(
 ) {
     if let Some(pkt) = event.packet() {
         world_state.set_npc_dimension(pkt.player_spawn_info.dimension.as_str());
+        world_state.trails = trails::TrailState::default();
         let generation = world_state.environment.begin();
         commands.entity(event.entity).insert((aid_pose::Subscribe, environment::Subscribe(generation)));
     }
@@ -1929,6 +1932,14 @@ fn on_clientbound_custom_payload(
     else {
         return;
     };
+    if raw.channel == trails::CHANNEL {
+        let (generation, _) = state.environment.stamp();
+        match sector0_protocol::codec::trails::decode(raw.data.0.0) {
+            Ok(frame) => { state.trails.apply(generation, frame); }
+            Err(_) => state.decode_errors_total = state.decode_errors_total.saturating_add(1),
+        }
+        return;
+    }
     if raw.channel == environment::CHANNEL {
         match sector0_protocol::codec::environment::decode(raw.data.0.0) {
             Ok(snapshot) => { state.environment.accept(snapshot); }

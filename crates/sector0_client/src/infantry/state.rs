@@ -12,11 +12,8 @@ use crate::infantry::catalog::ClientWeaponCatalog;
 /// Distinguishes infantry tactical flashlight from vehicle headlights in ShadowAtlas exclusion.
 pub const LOCAL_PLAYER_CASTER_ID: u32 = 0xFFFF_FFFE;
 
-// Animation cadence in radians per second. Physics and movement packets
-// keep their existing timing. Two foot contacts occur in a complete cycle.
-pub(crate) const WALK_PHASE: f32 = 8.6;
-pub(crate) const RUN_PHASE: f32 = 11.6;
-pub(crate) const CRAWL_PHASE: f32 = 2.90;
+#[cfg(test)]
+pub(crate) use sector0_medical::body_pose::gait::{CRAWL_PHASE, RUN_PHASE};
 
 // A presentation-only follow-through. The simulation spring is very short,
 // so the first-person model otherwise looks idle between two captured frames.

@@ -2225,7 +2225,8 @@ fn process_qa_requests(
                     .filter(|d| d.kind == crate::render::decal_pass::DecalKind::SnowFootprint)
                     .map(|d| (d.pos_world, d.yaw_rad, d.is_right_foot(), d.alpha))
                     .collect::<Vec<_>>();
-                serde_json::json!({"ok":true,"boots":boots}).to_string()
+                serde_json::json!({"ok":true,"boots":boots, "authority":world_state.trails.sequence,
+                    "clock":world_state.trails.clock, "received":world_state.trails.entries.len()}).to_string()
             }
             QaCommand::GpuTiming { enabled } => {
                 inbox.gpu.restart(enabled);

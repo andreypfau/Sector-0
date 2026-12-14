@@ -6,6 +6,8 @@ pub const MAX_CLIENTBOUND_FRAME: usize = 262_144;
 
 /// Optional environment snapshots are bounded independently of sector0:v1.
 pub const MAX_ENVIRONMENT_CLOUDS: usize = 48;
+pub const MAX_FOOTPRINTS: usize = 512;
+pub const MAX_TRAIL_BYTES: usize = 18 + (41 + 4) * MAX_FOOTPRINTS;
 pub const DENSITY_SIDE: usize = 8;
 pub const DENSITY_CELLS: usize = DENSITY_SIDE * DENSITY_SIDE * DENSITY_SIDE;
 pub const MAX_ENVIRONMENT_BYTES: usize = 14 + (56 + DENSITY_CELLS) * MAX_ENVIRONMENT_CLOUDS;

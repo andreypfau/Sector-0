@@ -108,7 +108,7 @@ impl Pace {
         let advance = (phase - before).rem_euclid(TAU);
         pos.distance_squared(last) < 1.44
             && advance < PI
-            && (before + 0.44).rem_euclid(PI) + advance >= PI
+            && (before + sector0_medical::body_pose::gait::TOUCHDOWN).rem_euclid(PI) + advance >= PI
     }
 
     fn pick(&mut self, surface: Surface, prone: bool, seed: u32) -> Option<&'static str> {

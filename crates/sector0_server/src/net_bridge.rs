@@ -1,6 +1,7 @@
 pub(crate) mod environment;
 mod join_clock;
 mod teleport;
+pub(crate) mod trails;
 
 use std::borrow::Cow;
 
@@ -107,6 +108,12 @@ fn on_serverbound_custom_payload(
     let Ok(&Owner(session)) = owners.get(on.entity) else {
         return;
     };
+    if raw.channel == trails::CHANNEL {
+        if let Ok(generation) = sector0_protocol::codec::environment::decode_subscription(raw.data.0.0) {
+            commands.entity(on.entity).insert(trails::TrailSubscriber::new(generation));
+        }
+        return;
+    }
     if raw.channel == environment::CHANNEL {
         if let Ok(generation) = sector0_protocol::codec::environment::decode_subscription(raw.data.0.0) {
             commands.entity(on.entity).insert(environment::Subscriber::new(generation));

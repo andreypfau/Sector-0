@@ -1563,6 +1563,18 @@ public final class Sector0Messages {
 		}
 	}
 
+	public record Footprint(int id, double x, double y, double z, float yaw,
+			int groundY, boolean right, boolean partial, int born) {
+	}
+
+	public record TrailDelta(int generation, int sequence, int clock, boolean reset,
+			List<Footprint> add, List<Integer> remove) {
+		public TrailDelta {
+			add = List.copyOf(add);
+			remove = List.copyOf(remove);
+		}
+	}
+
 	/** Optional channel. Not a sector0:v1 message or action. */
 	public record EnvironmentSnapshot(int generation, int sequence, int decor, List<EnvironmentCloud> clouds) {
 		public EnvironmentSnapshot {

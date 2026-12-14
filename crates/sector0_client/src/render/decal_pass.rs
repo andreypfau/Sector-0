@@ -27,10 +27,9 @@ use crate::render::water_pass::run_water_pass;
 use crate::vehicle::control::VehicleControlState;
 
 pub const MAX_DECALS: usize = 2048;
-pub const MAX_FOOTPRINTS: usize = 512;
+pub const MAX_FOOTPRINTS: usize = sector0_protocol::limits::MAX_FOOTPRINTS;
 pub const FOOTPRINT_LIFETIME_S: f32 = 45.0;
 const FOOTPRINT_BASE_ALPHA: f32 = 0.78;
-const FOOTPRINT_STRIDE_M: f32 = 0.72;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecalKind {
@@ -104,6 +103,66 @@ impl Sector0DecalStore {
         }
     }
 
+    fn footprint(
+        pos_world: [f64; 3],
+        yaw_rad: f32,
+        partial_step: bool,
+        seed: f32,
+        support_block: IVec3,
+        age: f32,
+    ) -> DecalEntry {
+        DecalEntry {
+            pos_world,
+            yaw_rad,
+            normal: [0.0, 1.0, 0.0],
+            half_extents: [0.16, if partial_step { 0.11 } else { 0.18 }, 0.24],
+            kind: DecalKind::SnowFootprint,
+            color: [0.32, 0.40, 0.54],
+            alpha: Self::opacity(age),
+            seed,
+            support_block: Some(support_block),
+        }
+    }
+
+    fn opacity(age: f32) -> f32 {
+        let frac = (age / FOOTPRINT_LIFETIME_S).clamp(0., 1.);
+        FOOTPRINT_BASE_ALPHA * (1. - ((frac - 0.55) / 0.45).clamp(0., 1.))
+    }
+
+    /// Reconcile the small visible set in one linear pass without touching
+    /// scorch, decals or the slot cursor used by other effects.
+    fn hydrate(&mut self, clock: u32, footprints: &[sector0_protocol::Footprint]) {
+        self.decals.retain(|d| d.kind != DecalKind::SnowFootprint);
+        self.footprint_ages.clear();
+        let limit = MAX_FOOTPRINTS.min(MAX_DECALS.saturating_sub(self.decals.len()));
+        for stamp in footprints
+            .iter()
+            .skip(footprints.len().saturating_sub(limit))
+        {
+            let age = clock.wrapping_sub(stamp.born) as f32 * 0.025;
+            if age >= FOOTPRINT_LIFETIME_S {
+                continue;
+            }
+            let [x, _, z] = stamp.pos;
+            let block = IVec3::new(x.floor() as i32, stamp.ground_y, z.floor() as i32);
+            let seed = if stamp.right {
+                stamp.id as f32
+            } else {
+                -(stamp.id as f32)
+            };
+            // Only legacy, locally predicted steps own a local clock.
+            // Network stamps are retired by the common server clock.
+            self.decals.push(Self::footprint(
+                stamp.pos,
+                stamp.yaw,
+                stamp.partial,
+                seed,
+                block,
+                age,
+            ));
+        }
+    }
+
     pub fn push_snow_footprint(
         &mut self,
         pos_world: [f64; 3],
@@ -120,6 +179,9 @@ impl Sector0DecalStore {
             .iter()
             .filter(|d| d.kind == DecalKind::SnowFootprint)
             .count();
+        if fp_count == 0 && self.decals.len() >= MAX_DECALS {
+            return;
+        }
         if fp_count >= MAX_FOOTPRINTS
             && let Some(oldest_idx) = self
                 .decals
@@ -131,23 +193,9 @@ impl Sector0DecalStore {
         }
         let id = self.next_footprint_id.max(1);
         self.next_footprint_id = if id >= 8_000_000 { 1 } else { id + 1 };
-        let seed = if right_foot {
-            id as f32
-        } else {
-            -(id as f32)
-        };
+        let seed = if right_foot { id as f32 } else { -(id as f32) };
         self.footprint_ages.insert(id, 0.0);
-        let entry = DecalEntry {
-            pos_world,
-            yaw_rad,
-            normal: [0.0, 1.0, 0.0],
-            half_extents: [0.16, if partial_step { 0.11 } else { 0.18 }, 0.24],
-            kind: DecalKind::SnowFootprint,
-            color: [0.32, 0.40, 0.54],
-            alpha: FOOTPRINT_BASE_ALPHA,
-            seed,
-            support_block: Some(support_block),
-        };
+        let entry = Self::footprint(pos_world, yaw_rad, partial_step, seed, support_block, 0.);
         if self.decals.len() < MAX_DECALS {
             self.decals.push(entry);
         } else if let Some(oldest_fp) = self
@@ -177,15 +225,15 @@ impl Sector0DecalStore {
                 return true;
             }
             let key = Self::footprint_key(d);
-            let age = ages.entry(key).or_insert(0.0);
+            let Some(age) = ages.get_mut(&key) else {
+                return true;
+            };
             *age += age_step;
             if *age >= FOOTPRINT_LIFETIME_S {
                 ages.remove(&key);
                 return false;
             }
-            let frac = (*age / FOOTPRINT_LIFETIME_S).clamp(0.0, 1.0);
-            let fade = 1.0 - ((frac - 0.55) / 0.45).clamp(0.0, 1.0);
-            d.alpha = FOOTPRINT_BASE_ALPHA * fade;
+            d.alpha = Self::opacity(*age);
             true
         });
     }
@@ -232,71 +280,37 @@ pub(crate) struct SnowFootSurface {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FootprintWalker {
-    last_pos: Option<glam::DVec3>,
-    step_anchor: Option<glam::DVec3>,
-    next_right: bool,
+    stride: sector0_medical::body_pose::gait::Stride,
+    last: Option<glam::DVec3>,
+    dt: f32,
 }
 
 impl FootprintWalker {
-    pub(crate) fn advance(
+    /// Local fallback for previous servers. The render copy of the local
+    /// player is explicitly excluded by network id in the caller.
+    fn advance(
         &mut self,
         pos: glam::DVec3,
-        fallback_yaw_rad: f32,
-        surface: Option<SnowFootSurface>,
+        yaw: f32,
+        dt: f32,
+        surface: impl FnOnce(glam::DVec3) -> Option<SnowFootSurface>,
         store: &mut Sector0DecalStore,
     ) {
-        if !pos.is_finite() {
+        self.dt = (self.dt + dt).min(0.1);
+        if self.last == Some(pos) {
             return;
         }
-        let Some(prev) = self.last_pos else {
-            self.last_pos = Some(pos);
-            self.step_anchor = Some(pos);
-            return;
-        };
-        let delta = pos - prev;
-        let step_jump = (delta.x * delta.x + delta.z * delta.z).sqrt();
-        self.last_pos = Some(pos);
-        // Ignore teleports and large server corrections so no phantom trail spans across jumps.
-        if step_jump > 2.5 || delta.y.abs() > 2.5 {
-            self.step_anchor = Some(pos);
-            return;
-        }
-        let Some(surf) = surface else {
-            self.step_anchor = Some(pos);
-            return;
-        };
-        if (pos.y - surf.surface_y).abs() > 0.42 {
-            self.step_anchor = Some(pos);
-            return;
-        }
-        let anchor = self.step_anchor.unwrap_or(pos);
-        let travel = pos - anchor;
-        let horiz = (travel.x * travel.x + travel.z * travel.z).sqrt();
-        if horiz >= f64::from(FOOTPRINT_STRIDE_M) {
-            self.step_anchor = Some(pos);
-            let yaw_rad = if horiz > 0.01 {
-                (travel.x as f32).atan2(travel.z as f32)
-            } else if fallback_yaw_rad.is_finite() {
-                fallback_yaw_rad
-            } else {
-                0.0
-            };
-            let right_x = -yaw_rad.cos();
-            let right_z = yaw_rad.sin();
-            let lat = if self.next_right { 0.14_f64 } else { -0.14_f64 };
-            let foot_pos = [
-                pos.x + f64::from(right_x) * lat,
-                surf.surface_y,
-                pos.z + f64::from(right_z) * lat,
-            ];
+        self.last = Some(pos);
+        if let Some(step) = self.stride.advance(pos, yaw, std::mem::take(&mut self.dt))
+            && let Some(surf) = surface(step.sole)
+        {
             store.push_snow_footprint(
-                foot_pos,
-                yaw_rad,
-                self.next_right,
+                step.sole.with_y(surf.surface_y).to_array(),
+                step.yaw,
+                step.right,
                 surf.support_block,
                 surf.partial_step,
             );
-            self.next_right = !self.next_right;
         }
     }
 }
@@ -309,19 +323,12 @@ fn block_foot_height(
 ) -> (f32, bool) {
     let (_, snow_layer_h) = is_snowy_block(blocks, id);
     let shape = blocks.shape(blocks.state(id).collision_shape);
-    let mut local_h = 0.0_f32;
-    let mut any_h = 0.0_f32;
-    for b in shape {
-        any_h = any_h.max(b.max.y);
-        if local_x >= b.min.x - 0.12
-            && local_x <= b.max.x + 0.12
-            && local_z >= b.min.z - 0.12
-            && local_z <= b.max.z + 0.12
-        {
-            local_h = local_h.max(b.max.y);
-        }
-    }
-    let h = if local_h > 0.0 { local_h } else { any_h }.max(snow_layer_h);
+    let h = sector0_medical::body_pose::gait::sole_height(
+        local_x,
+        local_z,
+        shape.iter().map(|b| (b.min.to_array(), b.max.to_array())),
+    )
+    .max(snow_layer_h);
     let is_partial = h > 0.0 && h < 0.995 || shape.len() > 1;
     (h, is_partial)
 }
@@ -348,7 +355,6 @@ fn resolve_snow_foot_surface(
     columns: &ColumnStore,
     blocks: &Blocks,
     pos: glam::DVec3,
-    snowfall_active: bool,
 ) -> Option<SnowFootSurface> {
     let bx = pos.x.floor() as i32;
     let bz = pos.z.floor() as i32;
@@ -369,8 +375,7 @@ fn resolve_snow_foot_surface(
             continue;
         }
         let bp = IVec3::new(bx, by, bz);
-        let qualifies = snowy
-            || (partial_step && (snowfall_active || has_adjacent_snow(columns, blocks, bp)));
+        let qualifies = snowy || (partial_step && has_adjacent_snow(columns, blocks, bp));
         if !qualifies {
             continue;
         }
@@ -477,6 +482,17 @@ fn prune_decals_on_chunk_change(
     });
 }
 
+type Peers<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static EntityMotion,
+        &'static mcrs_minecraft_entity_visual::ClientEntity,
+    ),
+    (With<PlayerModel>, Without<Player>),
+>;
+
 #[allow(clippy::too_many_arguments)]
 fn emit_and_tick_snow_footprints(
     time: Res<Time>,
@@ -485,7 +501,10 @@ fn emit_and_tick_snow_footprints(
     atmosphere: Option<Res<Sector0AtmosphereState>>,
     vehicle_ctrl: Option<Res<VehicleControlState>>,
     local_player: Query<&PhysicsTransform, With<Player>>,
-    remote_players: Query<(Entity, &EntityMotion), (With<PlayerModel>, Without<Player>)>,
+    joined: Query<&mcrs_minecraft_client_world::joined_game::JoinedGame>,
+    remote_players: Peers<'_, '_>,
+    state: Option<Res<crate::protocol_bridge::Sector0ClientWorldState>>,
+    mut last: Local<(u32, Option<u32>)>,
     mut walkers: Local<HashMap<u64, FootprintWalker>>,
     mut store: ResMut<Sector0DecalStore>,
 ) {
@@ -494,39 +513,52 @@ fn emit_and_tick_snow_footprints(
         .as_deref()
         .map_or(0.0, |a| a.rain_level * a.snow_cover);
     store.tick_footprints(dt, snowfall_intensity);
-
+    if let Some(state) = state {
+        let stamp = (state.environment.stamp().0, state.trails.sequence);
+        if *last != stamp {
+            walkers.clear();
+            store.hydrate(state.trails.clock, &state.trails.entries);
+            *last = stamp;
+        }
+        if stamp.1.is_some() {
+            return;
+        }
+    }
     let (Some(columns), Some(blocks)) = (columns, blocks) else {
         return;
     };
-    let snowfall_active = snowfall_intensity > 0.08;
+    let surface = |at| resolve_snow_foot_surface(&columns, &blocks, at);
     let mut seen = HashSet::new();
-
     if !vehicle_ctrl.as_deref().is_some_and(|v| v.is_seated())
         && let Some(tf) = local_player.iter().next()
     {
         seen.insert(0_u64);
-        let pos = glam::DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z);
-        let yaw_rad = -tf.rotation.yaw().to_radians();
-        let surf = resolve_snow_foot_surface(&columns, &blocks, pos, snowfall_active);
-        walkers
-            .entry(0_u64)
-            .or_default()
-            .advance(pos, yaw_rad, surf, &mut store);
+        let pos = glam::DVec3::from_array(tf.translation.to_array());
+        walkers.entry(0_u64).or_default().advance(
+            pos,
+            -tf.rotation.yaw().to_radians(),
+            dt,
+            surface,
+            &mut store,
+        );
     }
-
-    for (entity, motion) in &remote_players {
+    let local_id = joined.iter().next().map(|p| p.player_id);
+    for (entity, motion, network) in &remote_players {
+        if local_id == Some(network.network_id) {
+            continue;
+        }
         let key = entity.to_bits();
         seen.insert(key);
         let p = motion.current.position;
         let pos = glam::DVec3::new(p.x, p.y, p.z);
-        let yaw_rad = -motion.current.yaw.to_radians();
-        let surf = resolve_snow_foot_surface(&columns, &blocks, pos, snowfall_active);
-        walkers
-            .entry(key)
-            .or_default()
-            .advance(pos, yaw_rad, surf, &mut store);
+        walkers.entry(key).or_default().advance(
+            pos,
+            -motion.current.yaw.to_radians(),
+            dt,
+            surface,
+            &mut store,
+        );
     }
-
     walkers.retain(|k, _| seen.contains(k));
 }
 
@@ -853,22 +885,69 @@ mod tests {
     }
 
     #[test]
+    fn published_contacts_replace_predictions_keep_other_marks_and_fade_from_server_time() {
+        let mut store = Sector0DecalStore::default();
+        store.push_scorch([2., 3., 1.], 1.);
+        store.push_snow_footprint([0., 0., 0.], 0., false, IVec3::ZERO, false);
+        let sample = sector0_protocol::Footprint {
+            id: 9,
+            pos: [-0.1, 2.5, 4.1],
+            yaw: 0.33,
+            ground_y: 2,
+            right: true,
+            partial: true,
+            born: u32::MAX - 1499,
+        };
+        for _ in 0..2 {
+            store.hydrate(0, &[sample]);
+            assert_eq!(store.decals.len(), 2);
+            let d = store
+                .decals
+                .iter()
+                .find(|d| d.kind == DecalKind::SnowFootprint)
+                .unwrap();
+            assert_eq!(d.support_block, Some(IVec3::new(-1, 2, 4)));
+            assert_eq!(d.pos_world, sample.pos);
+            assert!(d.is_right_foot());
+            assert!(d.alpha > 0. && d.alpha < 0.4);
+            let opacity = d.alpha;
+            // Rendering more frames or looking into a blizzard must not
+            // independently age or delete an authoritative contact.
+            store.tick_footprints(0.1, 1.);
+            assert_eq!(
+                store
+                    .decals
+                    .iter()
+                    .find(|f| f.kind == DecalKind::SnowFootprint)
+                    .map(|f| f.alpha),
+                Some(opacity)
+            );
+        }
+        store.hydrate(0, &[]);
+        assert_eq!(store.decals.len(), 1);
+        assert!(store.footprint_ages.is_empty());
+    }
+
+    #[test]
     fn snow_footprints_alternate_feet_fade_faster_in_snow_prune_and_cap_without_evicting_scorch() {
         let mut store = Sector0DecalStore::default();
         store.push_scorch([50.5, -60.0, 50.5], 2.0);
         let mut walker = FootprintWalker::default();
 
-        // Walk 3.0m along +Z on snow at y=-60.0 -> alternating left/right prints aligned with +Z.
-        for i in 0..=30 {
+        // Walk 6.2m along +Z on snow at y=-60.0 -> alternating left/right prints aligned with +Z.
+        for i in 0..=62 {
             let z = i as f64 * 0.1;
             walker.advance(
                 glam::DVec3::new(10.5, -60.0, z),
                 0.0,
-                Some(SnowFootSurface {
-                    surface_y: -60.0,
-                    support_block: IVec3::new(10, -61, z.floor() as i32),
-                    partial_step: false,
-                }),
+                0.05,
+                |_| {
+                    Some(SnowFootSurface {
+                        surface_y: -60.0,
+                        support_block: IVec3::new(10, -61, z.floor() as i32),
+                        partial_step: false,
+                    })
+                },
                 &mut store,
             );
         }
@@ -877,7 +956,11 @@ mod tests {
             .iter()
             .filter(|d| d.kind == DecalKind::SnowFootprint)
             .collect();
-        assert!(prints.len() >= 3 && prints.len() <= 5, "prints={}", prints.len());
+        assert!(
+            prints.len() >= 3 && prints.len() <= 5,
+            "prints={}",
+            prints.len()
+        );
         // Alternating right_foot and opposite X offsets around x=10.5.
         assert_ne!(prints[0].is_right_foot(), prints[1].is_right_foot());
         assert!(
@@ -888,30 +971,40 @@ mod tests {
         // Micro-jitter in place must never emit overlapping tank-tread footprints.
         let before_jitter = store.decals.len();
         for i in 0..80 {
-            let jz = 3.0 + if i % 2 == 0 { 0.04 } else { -0.04 };
+            let jz = 6.2 + if i % 2 == 0 { 0.04 } else { -0.04 };
             walker.advance(
                 glam::DVec3::new(10.5, -60.0, jz),
                 0.0,
-                Some(SnowFootSurface {
-                    surface_y: -60.0,
-                    support_block: IVec3::new(10, -61, 3),
-                    partial_step: false,
-                }),
+                0.05,
+                |_| {
+                    Some(SnowFootSurface {
+                        surface_y: -60.0,
+                        support_block: IVec3::new(10, -61, 6),
+                        partial_step: false,
+                    })
+                },
                 &mut store,
             );
         }
-        assert_eq!(store.decals.len(), before_jitter, "jitter must not spam footprints");
+        assert_eq!(
+            store.decals.len(),
+            before_jitter,
+            "jitter must not spam footprints"
+        );
 
         // Teleport > 3m must not stamp phantom trail.
         let before_tp = store.decals.len();
         walker.advance(
             glam::DVec3::new(25.5, -60.0, 25.0),
             0.0,
-            Some(SnowFootSurface {
-                surface_y: -60.0,
-                support_block: IVec3::new(25, -61, 25),
-                partial_step: false,
-            }),
+            0.05,
+            |_| {
+                Some(SnowFootSurface {
+                    surface_y: -60.0,
+                    support_block: IVec3::new(25, -61, 25),
+                    partial_step: false,
+                })
+            },
             &mut store,
         );
         assert_eq!(store.decals.len(), before_tp);
@@ -919,12 +1012,21 @@ mod tests {
         // Snowfall accelerates footprint aging > 3x compared to clear weather.
         let mut clear_store = Sector0DecalStore::default();
         let mut snow_store = Sector0DecalStore::default();
-        clear_store.push_snow_footprint([0.5, -60.0, 0.5], 0.0, false, IVec3::new(0, -61, 0), false);
+        clear_store.push_snow_footprint(
+            [0.5, -60.0, 0.5],
+            0.0,
+            false,
+            IVec3::new(0, -61, 0),
+            false,
+        );
         snow_store.push_snow_footprint([0.5, -60.0, 0.5], 0.0, false, IVec3::new(0, -61, 0), false);
         clear_store.tick_footprints(12.0, 0.0);
         snow_store.tick_footprints(12.0, 1.0);
         assert_eq!(clear_store.decals.len(), 1);
-        assert!(snow_store.decals.is_empty(), "footprint should expire faster under snowfall");
+        assert!(
+            snow_store.decals.is_empty(),
+            "footprint should expire faster under snowfall"
+        );
 
         // Breaking support block immediately removes the footprint.
         clear_store.prune_unsupported(|b| b != IVec3::new(0, -61, 0));
@@ -947,7 +1049,10 @@ mod tests {
             .count();
         assert_eq!(fp_count, MAX_FOOTPRINTS);
         assert!(
-            store.decals.iter().any(|d| d.kind == DecalKind::ScorchCrater),
+            store
+                .decals
+                .iter()
+                .any(|d| d.kind == DecalKind::ScorchCrater),
             "scorch crater must not be evicted by footprint cap"
         );
     }

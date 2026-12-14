@@ -64,13 +64,17 @@ pub(super) fn subscribe(
         let Ok(bytes) = encode_subscription(sub.0) else {
             continue;
         };
-        let payload = common::serverbound::Payload::Raw(common::serverbound::CustomPayload {
-            channel: CHANNEL,
-            data: Bounded(RawBytes(&bytes)),
-        });
-        if conn
-            .write_packet_fallible(&ServerboundCustomPayload(payload))
-            .is_ok()
+        if [CHANNEL, super::trails::CHANNEL]
+            .into_iter()
+            .all(|channel| {
+                let payload =
+                    common::serverbound::Payload::Raw(common::serverbound::CustomPayload {
+                        channel,
+                        data: Bounded(RawBytes(&bytes)),
+                    });
+                conn.write_packet_fallible(&ServerboundCustomPayload(payload))
+                    .is_ok()
+            })
         {
             commands.entity(entity).remove::<Subscribe>();
         }

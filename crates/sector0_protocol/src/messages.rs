@@ -713,6 +713,29 @@ pub struct TurretDetachMsg {
     pub roll_rad: f32,
 }
 
+/// Visible snow contacts without any player identity. Time is a wrapping
+/// server clock in fade units. A new subscription always starts with reset.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrailDelta {
+    pub generation: u32,
+    pub sequence: u32,
+    pub clock: u32,
+    pub reset: bool,
+    pub add: Vec<Footprint>,
+    pub remove: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Footprint {
+    pub id: u32,
+    pub pos: [f64; 3],
+    pub yaw: f32,
+    pub ground_y: i32,
+    pub right: bool,
+    pub partial: bool,
+    pub born: u32,
+}
+
 /// Optional sector0:environment_v1 snapshot, not a sector0:v1 discriminant.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EnvironmentSnapshot {

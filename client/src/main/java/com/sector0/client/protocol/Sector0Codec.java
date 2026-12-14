@@ -94,6 +94,8 @@ import com.sector0.client.protocol.Sector0Messages.SeatActionKind;
 import com.sector0.client.protocol.Sector0Messages.SeatOccupancy;
 import com.sector0.client.protocol.Sector0Messages.SeatOccupantEntry;
 import com.sector0.client.protocol.Sector0Messages.ServerMessage;
+import com.sector0.client.protocol.Sector0Messages.Footprint;
+import com.sector0.client.protocol.Sector0Messages.TrailDelta;
 import com.sector0.client.protocol.Sector0Messages.EnvironmentCloud;
 import com.sector0.client.protocol.Sector0Messages.EnvironmentSnapshot;
 import com.sector0.client.protocol.Sector0Messages.SmokeCloud;
@@ -165,6 +167,69 @@ public final class Sector0Codec {
 	private static final int MAX_EW_BONE_LEN = 64;
 
 	private Sector0Codec() {
+	}
+
+	private static void validateTrail(TrailDelta m) throws Sector0ProtocolException {
+		if (m.generation() == 0 || m.add().size() > Sector0Limits.MAX_FOOTPRINTS
+				|| m.remove().size() > Sector0Limits.MAX_FOOTPRINTS || (m.reset() && !m.remove().isEmpty())) {
+			throw new Sector0ProtocolException("invalid trail bounds");
+		}
+		var ids = new java.util.HashSet<Integer>();
+		for (Footprint f : m.add()) {
+			double height = f.y() - f.groundY();
+			if (f.id() < 1 || f.id() > 8_000_000 || !ids.add(f.id())
+					|| Integer.compareUnsigned(m.clock() - f.born(), 1800) >= 0
+					|| !(height > 0 && height <= 1.5 && Math.abs(f.yaw()) <= (float)Math.PI
+						&& Math.abs(f.x()) <= 32_000_000 && Math.abs(f.z()) <= 32_000_000
+						&& Math.abs(f.y()) <= 32_000_000)) {
+				throw new Sector0ProtocolException("invalid footprint");
+			}
+		}
+		for (int id : m.remove()) {
+			if (id < 1 || id > 8_000_000 || !ids.add(id)) throw new Sector0ProtocolException("invalid removal");
+		}
+	}
+
+	public static byte[] encodeTrail(TrailDelta m) throws Sector0ProtocolException {
+		validateTrail(m);
+		Writer w = new Writer(Sector0Limits.MAX_TRAIL_BYTES);
+		w.out.writeBytes(environmentSubscribe(m.generation()));
+		w.writeU32(m.sequence());
+		w.writeU32(m.clock());
+		w.writeBool(m.reset());
+		w.writeList("footprints", m.add(), Sector0Limits.MAX_FOOTPRINTS, (writer, f) -> {
+			writer.writeU32(f.id());
+			writer.writeF64("x", f.x());
+			writer.writeF64("y", f.y());
+			writer.writeF64("z", f.z());
+			writer.writeF32("yaw", f.yaw());
+			writer.writeU32(f.groundY());
+			writer.writeU8((f.right() ? 1 : 0) | (f.partial() ? 2 : 0));
+			writer.writeU32(f.born());
+		});
+		w.writeList("removed", m.remove(), Sector0Limits.MAX_FOOTPRINTS, Writer::writeU32);
+		return w.finish();
+	}
+
+	public static TrailDelta decodeTrail(byte[] bytes) throws Sector0ProtocolException {
+		Reader r = new Reader(bytes, Sector0Limits.MAX_TRAIL_BYTES);
+		if (r.readU8() != 1) throw new Sector0ProtocolException("invalid trail version");
+		int generation = r.readU32(), sequence = r.readU32(), clock = r.readU32();
+		boolean reset = r.readBool("reset");
+		var add = r.readList("footprints", Sector0Limits.MAX_FOOTPRINTS, reader -> {
+			int id = reader.readU32();
+			double x = reader.readF64("x"), y = reader.readF64("y"), z = reader.readF64("z");
+			float yaw = reader.readF32("yaw");
+			int groundY = reader.readU32();
+			int flags = reader.readU8();
+			if (flags > 3) throw new Sector0ProtocolException("invalid footprint flags");
+			return new Footprint(id, x, y, z, yaw, groundY, (flags & 1) != 0, (flags & 2) != 0, reader.readU32());
+		});
+		var remove = r.readList("removed", Sector0Limits.MAX_FOOTPRINTS, Reader::readU32);
+		r.finish();
+		var frame = new TrailDelta(generation, sequence, clock, reset, add, remove);
+		validateTrail(frame);
+		return frame;
 	}
 
 	private static void writeCloud(Writer w, SmokeCloud m) throws Sector0ProtocolException {
