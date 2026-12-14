@@ -949,6 +949,7 @@ fn extract_geo_frame(
                 }
             }
         }
+        medicine::assist::pair(&mut extracted.peers, world_state);
     }
 }
 

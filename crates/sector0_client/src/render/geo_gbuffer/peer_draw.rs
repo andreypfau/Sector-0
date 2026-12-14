@@ -232,7 +232,11 @@ impl PeerDraw {
                     &asset.clips,
                     action.clip(),
                 );
-                let prop = action.held_prop(&body, self.skin.slim, prop, &asset.baked, &bones);
+                let prop = if let Some(face) = self.pose.aid {
+                    action.on_surface(&body, prop, &asset.baked, &bones, face)
+                } else {
+                    action.held_prop(&body, self.skin.slim, prop, &asset.baked, &bones)
+                };
                 push(&self.weapon, 0x8200_0000, root * prop, &bones);
             }
             return None;

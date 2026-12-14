@@ -15,6 +15,9 @@ impl Action {
     ) -> Mat4 {
         use MedItemKind::*;
         let m = self.motion;
+        if m.central_dressing() {
+            return self.central_prop(body, prop, mesh, bones);
+        }
         if m.other || m.item == AsepticBandage || m.weight <= 0. {
             return prop;
         }

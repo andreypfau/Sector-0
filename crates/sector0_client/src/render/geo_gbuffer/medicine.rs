@@ -1,4 +1,6 @@
+pub(super) mod assist;
 mod contact;
+mod front;
 pub(super) mod wrap;
 use super::{avatar, peer::Pose, pose};
 use crate::infantry::anim::{
@@ -395,6 +397,9 @@ impl Action {
 
     pub fn eye_offset(self, p: Pose, slim: bool) -> Vec3 {
         let blend = self.motion.sample(p.crouch, p.prone, slim).blend;
+        if self.motion.other {
+            return Vec3::Z * 0.39 * (1. - blend);
+        }
         // Move the entire close-up, including the prop and cloth, along
         // the eye ray. Keep the world rig and its shadow at their feet.
         let working = if self.motion.item.is_blister() {
@@ -411,6 +416,9 @@ impl Action {
     /// Keep the chest behind the near plane in the local eye pass only. The
     /// authoritative wrists, knees, prop, shadow and observer never move here.
     pub fn fit_to_eye(self, body: &mut avatar::Palette, p: Pose) {
+        if self.motion.central_dressing() {
+            return self.fit_front(body, p);
+        }
         let w = self.motion.sample(p.crouch, p.prone, false).blend;
         let sleeve = self.motion.sleeve_offset(p.prone, p.treatment_wall);
         for ring in &mut body[2..5] {
@@ -461,6 +469,13 @@ impl Action {
         let tool_right = self
             .motion
             .apply_to(&mut body, p.crouch, p.prone, slim, p.treatment_wall);
+        if let Some(face) = p.aid {
+            self.reach_patient(
+                &mut body,
+                face,
+                self.motion.sample(p.crouch, p.prone, slim).blend,
+            );
+        }
         let pass = self.grip_fraction(tool_right);
         let direction = 2. * pass - 1.;
         let rotation = Quat::from_rotation_y(direction * 0.94)
@@ -534,6 +549,28 @@ pub(super) fn layer_frame(
     w: f32,
     slim: bool,
 ) -> Mat4 {
+    if let Some(face) = front::surface(body, zone) {
+        if key == PATCH {
+            let x = if zone == 0 { 0.094 } else { 0. };
+            return face
+                * Mat4::from_rotation_translation(
+                    Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+                    Vec3::new(x, 0., -0.004),
+                );
+        }
+        if key == BODY_WRAP {
+            let depth = if zone == 0 { 4.5 / 16. } else { 2.25 / 16. };
+            let width = if zone == 0 { 4.5 / 16. } else { 4.25 / 16. };
+            let height = 0.235 * w;
+            return face
+                * Mat4::from_translation(Vec3::new(0., -height * 0.5, depth))
+                * Mat4::from_scale(Vec3::new(
+                    (width + 0.006) * 16. / 2.18,
+                    height * 16. / 4.8,
+                    (depth + 0.006) * 16. / 2.18,
+                ));
+        }
+    }
     let (a, b) = match zone {
         0 => (0, 1),
         1 => (2, 3),
@@ -950,6 +987,187 @@ mod tests {
             crate::geo_mesh::bake_geo_model(&geometry, 24.),
             load_clips(&dir, id),
         )
+    }
+
+    #[test]
+    fn assisting_player_tracks_nearby_chest_and_does_not_stretch_to_a_distant_one() {
+        for item in [MedItemKind::AsepticBandage, MedItemKind::FieldPlaster] {
+            let (mesh, set) = material(item);
+            let wrap = item == MedItemKind::AsepticBandage;
+            let act = Action {
+                motion: TreatmentMotion {
+                    item,
+                    zone: BodyZone::Thorax,
+                    progress: 0.6,
+                    weight: 1.,
+                    other: true,
+                },
+                duration: if wrap { 3.05 } else { 1.2 },
+                steps: if wrap { 4 } else { 1 },
+            };
+            for distance in [0.83, 1.05, 2.4] {
+                let face = Mat4::from_rotation_translation(
+                    Quat::from_rotation_y(std::f32::consts::PI),
+                    Vec3::new(0., 1.28, -distance + 0.14),
+                );
+                let pose = Pose {
+                    aid: Some(face),
+                    ..Default::default()
+                };
+                let (body, prop) = act.solve(pose, false);
+                let bones = crate::infantry::anim::evaluate_weapon_bones(&mesh, &set, act.clip());
+                let held = act.on_surface(&body, prop, &mesh, &bones, face);
+                let (bone, point) = if wrap {
+                    ("roll_core", ROLL_CORE)
+                } else {
+                    ("pad_body", Vec3::Y * (0.11 / 24.))
+                };
+                let center = (held * bones[mesh.bone_by_name[bone]]).transform_point3(point);
+                let gap = center.distance(body[7].w_axis.truncate());
+                assert!(gap <= 0.20, "{distance} {item:?} floating {gap}");
+                for (i, j) in [(5, 6), (6, 7), (8, 9), (9, 10)] {
+                    assert!(((body[i].w_axis - body[j].w_axis).length() - 0.375).abs() < 0.001);
+                }
+                if distance < 1.1 {
+                    let local = face.inverse().transform_point3(center);
+                    let d = if wrap { 0.062 } else { 0.004 };
+                    assert!((local.z + d).abs() < 0.005, "{distance} {item:?} {local:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn torso_closeup_stays_in_frame_when_the_camera_limits_its_dip() {
+        for zone in [BodyZone::Thorax, BodyZone::Stomach] {
+            let action = Action {
+                motion: TreatmentMotion {
+                    item: MedItemKind::FieldPlaster,
+                    zone,
+                    progress: 0.65,
+                    weight: 1.,
+                    other: false,
+                },
+                duration: 1.2,
+                steps: 1,
+            };
+            for (crouch, prone) in [(0., 0.), (1., 0.), (0., 1.)] {
+                for pitch in [0_f32, 35., 80.] {
+                    let p = Pose {
+                        crouch,
+                        prone,
+                        pitch: -pitch.to_radians(),
+                        ..Default::default()
+                    };
+                    let (mut body, _) = action.solve(p, false);
+                    action.fit_to_eye(&mut body, p);
+                    let stance = -0.35 * crouch - 1.20 * prone;
+                    let dip = crate::infantry::camera::treatment_view(
+                        zone.wire_index(),
+                        true,
+                        pitch,
+                        0.65,
+                        1.,
+                        stance,
+                    )
+                    .0;
+                    let point = layer_frame(&body, zone.wire_index() as usize, PATCH, 1., false)
+                        .w_axis
+                        .truncate();
+                    let ray = Quat::from_rotation_x((pitch + dip).to_radians())
+                        * (point + action.eye_offset(p, false) - Vec3::Y * (1.62 + stance));
+                    assert!(
+                        ray.z < -0.24 && ray.y.abs() < -ray.z * 0.35,
+                        "{zone:?} {prone} {crouch} {pitch}: {ray:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn central_dressings_follow_front_skin_and_the_applying_hand() {
+        for item in [MedItemKind::AsepticBandage, MedItemKind::FieldPlaster] {
+            let (mesh, set) = material(item);
+            let wrap = item == MedItemKind::AsepticBandage;
+            for (zone, i) in [
+                (BodyZone::Head, 0),
+                (BodyZone::Thorax, 2),
+                (BodyZone::Stomach, 3),
+            ] {
+                for (crouch, prone) in [(0., 0.), (1., 0.), (0., 1.)] {
+                    for first in [false, true] {
+                        for progress in [0.55, 0.65, 0.76] {
+                            let action = Action {
+                                motion: TreatmentMotion {
+                                    item,
+                                    zone,
+                                    progress,
+                                    weight: 1.,
+                                    other: false,
+                                },
+                                duration: if wrap { 3.05 } else { 1.2 },
+                                steps: if wrap { 4 } else { 1 },
+                            };
+                            let pose = Pose {
+                                crouch,
+                                prone,
+                                ..Default::default()
+                            };
+                            let (mut body, prop) = action.solve(pose, false);
+                            if first {
+                                action.fit_to_eye(&mut body, pose);
+                            }
+                            let bones = crate::infantry::anim::evaluate_weapon_bones(
+                                &mesh,
+                                &set,
+                                action.clip(),
+                            );
+                            let held = action.held_prop(&body, false, prop, &mesh, &bones);
+                            let k = zone.wire_index() as usize;
+                            let overlay = layer_frame(
+                                &body,
+                                k,
+                                if wrap { BODY_WRAP } else { PATCH },
+                                1.,
+                                false,
+                            );
+                            let (bone, point) = if wrap {
+                                ("roll_core", ROLL_CORE)
+                            } else {
+                                ("pad_body", Vec3::Y * (0.11 / 24.))
+                            };
+                            let center =
+                                (held * bones[mesh.bone_by_name[bone]]).transform_point3(point);
+                            // Measure against the real front triangle. The hip has
+                            // a different rotation to the waist in prone poses.
+                            let depth = if i == 0 { 4.5 / 16. } else { 2.25 / 16. };
+                            let a = body[i].transform_point3(Vec3::new(0.25, 0., -depth));
+                            let b = body[i].transform_point3(Vec3::new(-0.25, 0., -depth));
+                            let c = body[i + 1].transform_point3(Vec3::new(-0.25, 0., -depth));
+                            let n = (b - c).cross(a - b).normalize();
+                            let margin = n.dot(center - b);
+                            let gap = center.distance(body[7].w_axis.truncate());
+                            assert!(
+                                gap < 0.205,
+                                "{zone:?} {item:?} {progress} {prone} gap {gap}"
+                            );
+                            if wrap {
+                                assert!((0.045..0.085).contains(&margin), "{zone:?} roll {margin}");
+                                let edge = overlay.transform_point3(Vec3::NEG_Z * (2.18 / 16.));
+                                assert!(n.dot(edge - b) > 0., "{zone:?} buried");
+                            } else {
+                                assert!(margin.abs() < 0.008, "{zone:?} adhesive {margin}");
+                                assert!(
+                                    center.distance(overlay.w_axis.truncate()) < 0.006,
+                                    "{zone:?} patch moved"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

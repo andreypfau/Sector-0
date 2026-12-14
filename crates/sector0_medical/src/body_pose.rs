@@ -125,9 +125,16 @@ impl TreatmentMotion {
     /// Timing of the working hand. Zero presents the item, one establishes
     /// contact. Most actions include a short pause against the selected limb.
     pub fn contact(self) -> f32 {
+        self.contact_phase() * unit(self.weight)
+    }
+
+    /// The rigid joint solver already fades from the sampled pose to rest.
+    /// Releasing the button must not seek within the clip while fading.
+    pub fn contact_phase(self) -> f32 {
         use MedItemKind::*;
         let t = unit(self.progress);
         let (start, press, lift, away) = match self.item {
+            AsepticBandage if self.other || self.central_dressing() => (0.14, 0.27, 0.82, 0.935),
             FieldPlaster => (0.31, 0.54, 0.78, 0.91),
             AdrenalineSyringe | MorphineSyringe => (0.43, 0.64, 0.83, 0.95),
             TourniquetCat => (0.13, 0.28, 0.83, 0.94),
@@ -135,7 +142,66 @@ impl TreatmentMotion {
             IfakMedkit | CmsKit => (0.26, 0.45, 0.66, 0.82),
             _ => return 0.,
         };
-        ease((t - start) / (press - start)) * ease((away - t) / (away - lift)) * unit(self.weight)
+        ease((t - start) / (press - start)) * ease((away - t) / (away - lift))
+    }
+
+    /// Front face of the receiver's skin. The roll passes across the cloth
+    /// twice while the free hand holds the other end in place.
+    pub fn central_dressing(self) -> bool {
+        !self.other
+            && !self.zone.is_limb()
+            && matches!(
+                self.item,
+                MedItemKind::AsepticBandage | MedItemKind::FieldPlaster
+            )
+    }
+
+    pub fn dressing_x(self) -> f32 {
+        if self.item == MedItemKind::AsepticBandage {
+            let turn = Winding::progress(self.progress) * std::f32::consts::TAU;
+            0.045 - 0.123 * turn.cos()
+        } else if self.zone == BodyZone::Head {
+            0.094
+        } else {
+            0.
+        }
+    }
+
+    fn applying_hand(self, neck: Vec3, spine: Quat, look: Quat, x: f32) -> Vec3 {
+        let head = self.zone == BodyZone::Head;
+        let (origin, rot) = if head {
+            (neck + look * Vec3::new(0., 0.215, -0.01), look)
+        } else {
+            (
+                neck - spine
+                    * Vec3::Y
+                    * if self.zone == BodyZone::Thorax {
+                        0.195
+                    } else {
+                        0.57
+                    },
+                spine,
+            )
+        };
+        let open = 1. - self.contact_phase();
+        let working = x > 0.;
+        let side = if working {
+            self.dressing_x() + 0.12 + 0.045 * open
+        } else {
+            -0.185 - 0.04 * open
+        };
+        let height = if head {
+            0.093 - 0.24 * open
+        } else {
+            0.06 * open
+        };
+        let depth = if head { 4.5 / 16. } else { 2.25 / 16. };
+        let clearance = if working && self.item == MedItemKind::AsepticBandage {
+            0.148
+        } else {
+            0.119
+        };
+        origin + rot * Vec3::new(side, height, -depth - clearance - 0.12 * open)
     }
 
     pub fn presents_arm(self) -> bool {
@@ -216,13 +282,21 @@ impl TreatmentMotion {
         let (s, c) = phase.sin_cos();
         let lower = if legs {
             1.
+        } else if self.other && self.zone.is_leg() {
+            0.96
         } else if self.other {
             0.45
         } else {
             0.
         };
         let winding = self.item == AsepticBandage && !self.other;
-        let knee_bend = if legs { 0.083 } else { 0. };
+        let knee_bend = if legs {
+            0.083
+        } else if self.other && self.zone.is_leg() {
+            0.134
+        } else {
+            0.
+        };
         let hip = Vec3::new(
             -side * lower * 0.045,
             0.753 - 0.19 * crouch - 0.21 * lower * (1. - crouch) - knee_bend,
@@ -305,6 +379,8 @@ impl TreatmentMotion {
                 } else {
                     neck + Vec3::new(x * (0.18 + 0.07 * raise), -0.29 - 0.05 * raise, -0.47)
                 }
+            } else if self.central_dressing() {
+                self.applying_hand(neck, spine, look, x)
             } else if let Some(raised) = sleeve {
                 if held_side {
                     raised.tip
@@ -319,7 +395,7 @@ impl TreatmentMotion {
                         _ => 0.365,
                     };
                     let anchor = raised.mid.lerp(raised.tip, self.contact_along());
-                    let lift = 1. - self.contact();
+                    let lift = 1. - self.contact_phase();
                     anchor + normal * (reach + 0.115 * lift) + axis * 0.083 * lift
                 } else {
                     let [_, elbow, wrist] = raised.rotations();
@@ -346,7 +422,8 @@ impl TreatmentMotion {
                 if held_side {
                     anchor + Vec3::new(0.215 * x, 0.03, -0.048)
                 } else {
-                    anchor + self.working_normal(axis) * (0.27 + 0.075 * (1. - self.contact()))
+                    anchor
+                        + self.working_normal(axis) * (0.27 + 0.075 * (1. - self.contact_phase()))
                 }
             } else {
                 let lift = match self.zone {
@@ -370,7 +447,15 @@ impl TreatmentMotion {
             } else {
                 Vec3::new(x * 0.52, -1. + prone, 0.22)
             };
-            bend(shoulder, goal.lerp(low, prone), pole)
+            bend(
+                shoulder,
+                if self.central_dressing() {
+                    goal
+                } else {
+                    goal.lerp(low, prone)
+                },
+                pole,
+            )
         };
         TreatmentPose {
             blend,
@@ -598,6 +683,27 @@ mod tests {
         }
         assert!(leg.left.tip.distance(leg.right.tip) > 0.21);
     }
+    #[test]
+    fn release_keeps_both_wrist_targets_for_each_dressing_zone() {
+        for zone in BodyZone::ALL {
+            for item in [MedItemKind::AsepticBandage, MedItemKind::FieldPlaster] {
+                let active = TreatmentMotion {
+                    item,
+                    ..action(zone, 0.66)
+                };
+                let before = active.sample(0., 0., false);
+                let during = TreatmentMotion {
+                    weight: 0.35,
+                    ..active
+                }
+                .sample(0., 0., false);
+                assert_eq!(before.left.tip, during.left.tip);
+                assert_eq!(before.right.tip, during.right.tip);
+                assert!(during.blend < before.blend);
+            }
+        }
+    }
+
     #[test]
     fn fade_cancels_without_a_phase_jump_or_invalid_samples() {
         let mut a = action(BodyZone::Thorax, 0.48);

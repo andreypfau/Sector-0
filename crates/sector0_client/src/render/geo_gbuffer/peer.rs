@@ -74,6 +74,7 @@ pub(super) struct Pose {
     pub item: Option<crate::infantry::item_use::Use>,
     pub treatment: Option<super::medicine::Action>,
     pub treatment_wall: f32,
+    pub aid: Option<glam::Mat4>,
     pub dressings: [u8; 7],
     /// Camera-relative rest target in model space, only for the free right arm.
     pub free_hand: Option<glam::Vec3>,

@@ -77,10 +77,21 @@ pub(super) fn step(s: &InfantryControlState) -> (f32, f32, f32) {
     )
 }
 
+/// A patient is in front of the player. Keep a shallower angle than
+/// when looking down at one's own shin and leave the eye height unchanged.
+pub(super) fn assisted_leg_view(pitch: f32, t: f32, weight: f32, eye_offset: f32) -> (f32, f32) {
+    let u = (t / 0.23).min((1. - t) / 0.2).clamp(0., 1.);
+    let w = u * u * (3. - 2. * u) * weight.clamp(0., 1.);
+    let height = (1.62 + eye_offset - 0.21).max(0.);
+    let target = height.atan2(1.15).to_degrees();
+    ((target - pitch).clamp(0., target) * w, 0.)
+}
+
 /// Ease the eye toward the action without overriding a deeper manual look.
 /// Both ends return to the exact input rotation, including release mid-action.
-pub(super) fn treatment_view(
+pub(crate) fn treatment_view(
     zone: u8,
+    dressing: bool,
     pitch: f32,
     t: f32,
     weight: f32,
@@ -91,6 +102,7 @@ pub(super) fn treatment_view(
     let (to, drop) = match zone {
         5 | 6 => (71., 0.28),
         3 | 4 => (31., 0.025),
+        1 | 2 if dressing => (68., 0.),
         2 => (38., 0.028),
         _ => (18., 0.0),
     };
@@ -119,21 +131,48 @@ mod tests {
                 } else {
                     pose.left_leg
                 };
-                let (angle, drop) = treatment_view(zone.wire_index(), 0., t, 1., 0.);
+                let (angle, drop) = treatment_view(zone.wire_index(), false, 0., t, 1., 0.);
                 for point in [leg.mid, leg.mid.lerp(leg.tip, 0.45)] {
                     let sight = (1.62 - drop - point.y).atan2(-point.z - 0.045).to_degrees();
                     assert!((sight - angle).abs() < 11., "{angle} vs {sight}");
                 }
             }
         }
-        let start = treatment_view(6, 0., 0.005, 1., 0.);
+        let start = treatment_view(6, false, 0., 0.005, 1., 0.);
         assert!(start.0 < 0.25 && start.1 < 0.001);
-        assert_eq!(treatment_view(6, 0., 1., 1., 0.), (0., 0.));
+        assert_eq!(treatment_view(6, false, 0., 1., 1., 0.), (0., 0.));
+    }
+
+    #[test]
+    fn assisting_leg_view_includes_both_near_and_far_shins_and_respects_release() {
+        for eye in [0., -0.35, -1.2] {
+            for distance in [0.85_f32, 1.05, 2.4] {
+                let (angle, drop) = assisted_leg_view(8., 0.6, 1., eye);
+                let sight = (1.62 + eye - 0.21).atan2(distance).to_degrees();
+                assert!((sight - angle - 8.).abs() < 23.);
+                assert_eq!(drop, 0.);
+            }
+            assert_eq!(assisted_leg_view(8., 0.5, 0., eye), (0., 0.));
+            assert_eq!(assisted_leg_view(8., 1., 1., eye), (0., 0.));
+            assert_eq!(assisted_leg_view(75., 0.5, 1., eye), (0., 0.));
+        }
+    }
+
+    #[test]
+    fn only_a_torso_dressing_looks_down_at_the_chest() {
+        for zone in [1, 2] {
+            let view = |dressing, pitch, t| treatment_view(zone, dressing, pitch, t, 1., 0.).0;
+            assert_eq!(view(true, 0., 0.5), 68.);
+            assert_eq!(view(true, 78., 0.5), 0.);
+            assert_eq!(view(true, 0., 0.), 0.);
+            assert_eq!(view(true, 0., 1.), 0.);
+            assert!(view(false, 0., 0.5) <= 38.);
+        }
     }
 
     #[test]
     fn treatment_camera_respects_manual_downward_look_and_cancel() {
-        let angle = |pitch: f32, weight: f32| treatment_view(6, pitch, 0.5, weight, 0.);
+        let angle = |pitch: f32, weight: f32| treatment_view(6, false, pitch, 0.5, weight, 0.);
         assert!(angle(0., 1.).0 > 48.);
         assert_eq!(angle(80., 1.).0, 0.);
         assert_eq!(angle(0., 0.), (0., 0.));

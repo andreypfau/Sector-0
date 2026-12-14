@@ -2235,14 +2235,25 @@ pub fn apply_infantry_camera_effects(
             .and_then(|j| u32::try_from(j.player_id).ok())
             .and_then(|id| world_state.medical_pose(id))
             .filter(|m| {
-                m.target_kind == 0
-                    && !inf.med_inspect_open
+                ((m.target_kind == 0 && !inf.med_inspect_open)
+                    || (m.target_kind == 1
+                        && matches!(m.zone as u8, 5 | 6)
+                        && matches!(m.item_id, "aseptic_bandage" | "field_plaster")))
                     && inf.roll.is_none()
                     && inf.parkour.is_none()
             })
             .map_or((0., 0.), |m| {
+                if m.target_kind == 1 {
+                    return super::camera::assisted_leg_view(
+                        pitch,
+                        m.progress_01,
+                        m.weight_01,
+                        inf.smooth_eye_offset_m,
+                    );
+                }
                 super::camera::treatment_view(
                     m.zone as u8,
+                    matches!(m.item_id, "aseptic_bandage" | "field_plaster"),
                     pitch,
                     m.progress_01,
                     m.weight_01,

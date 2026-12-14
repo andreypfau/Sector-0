@@ -460,6 +460,11 @@ fn extract_hud_state(
             state.infantry_med_motion = local_pid
                 .and_then(|pid| world_state.medical_pose(pid))
                 .map(|a| (a.zone as usize, a.progress_01, a.weight_01));
+            // Keep selection and the inspected target alive. During the hold
+            // only the compact progress strip belongs in front of the hands.
+            if state.infantry_med_motion.is_some() {
+                state.infantry_med_inspect_open = false;
+            }
             if let Some(ws) = active_weapon_state(world_state, inf) {
                 state.infantry_optic_id = ws.equipped_attachments[0].clone();
                 state.infantry_optic_mag = main
