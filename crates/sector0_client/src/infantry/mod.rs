@@ -5,6 +5,7 @@ pub mod control;
 pub(crate) mod item_use;
 pub(crate) mod roll;
 pub mod state;
+mod sway;
 
 use bevy::prelude::*;
 

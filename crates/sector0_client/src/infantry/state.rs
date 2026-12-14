@@ -213,6 +213,8 @@ pub struct InfantryControlState {
     pub viewmodel_pose: ViewmodelPose,
     pub toast: Option<DiegeticToast>,
     pub med_inspect_open: bool,
+    /// (target kind, network id) persists while waiting for the server.
+    pub med_inspect_target: Option<(u8, u32)>,
     pub med_selected_zone: usize,
     pub med_zone_explicit: bool,
     pub grenade_pin_pulled: bool,
@@ -276,6 +278,7 @@ impl Default for InfantryControlState {
             viewmodel_pose: ViewmodelPose::default(),
             toast: None,
             med_inspect_open: false,
+            med_inspect_target: None,
             med_selected_zone: 1,
             med_zone_explicit: false,
             grenade_pin_pulled: false,
@@ -542,7 +545,7 @@ pub fn compute_viewmodel_pose(
     let sway_scale = 1.0 - ads_t * 0.65;
     rot.y += ctrl.sway_lag_yaw_deg * sway_scale;
     rot.x += ctrl.sway_lag_pitch_deg * sway_scale;
-    rot.z -= ctrl.sway_lag_yaw_deg * 0.65 * sway_scale;
+    rot.z -= ctrl.sway_lag_yaw_deg * 0.31 * sway_scale;
     // Strafe roll lean + vertical jump/land lag.
     rot.z += ctrl.strafe_lean_deg * (1.0 - ads_t * 0.72);
     pos.y += ctrl.vertical_lag_m * (1.0 - ads_t * 0.65);

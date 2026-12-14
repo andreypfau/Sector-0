@@ -1197,6 +1197,8 @@ pub struct Sector0ClientWorldState {
     pub ragdoll_npcs: HashMap<u32, RagdollNpcEntry>,
     /// Latest armor penetration X-Ray hitcam payload with remaining display TTL (s).
     pub latest_xray_hit: Option<(XRayHitMsg, f32)>,
+    /// Only the target of an outstanding inspection can supply HUD data.
+    pub expected_medical_inspect: Option<(u8, u32)>,
     /// Latest medical inspection snapshot (self or ally/NPC).
     pub latest_medical_inspect: Option<MedicalInspectSnapshotMsg>,
     /// Active medical treatment session acknowledgement.
@@ -1209,6 +1211,20 @@ pub struct Sector0ClientWorldState {
 }
 
 impl Sector0ClientWorldState {
+    pub(crate) fn expect_medical_inspection(&mut self, target: Option<(u8, u32)>) {
+        self.expected_medical_inspect = target;
+        self.latest_medical_inspect = None;
+    }
+
+    pub(crate) fn medical_inspect_for(
+        &self,
+        target: (u8, u32),
+    ) -> Option<&MedicalInspectSnapshotMsg> {
+        self.latest_medical_inspect
+            .as_ref()
+            .filter(|snap| (snap.target_kind, snap.target_id) == target)
+    }
+
     pub fn medical_pose(&self, entity_id: u32) -> Option<MedicalPose<'_>> {
         self.sample_medical_pose(entity_id, monotonic_now_ns())
     }
@@ -1241,7 +1257,17 @@ impl Sector0ClientWorldState {
         })
     }
 
+    // Requests are a wrapping sequence per local actor. A later release
+    // supersedes all earlier ones, even if neither start has arrived yet.
+    fn medical_request_released(&self, id: u32, request: u32) -> bool {
+        self.released_medical_request
+            .is_some_and(|(actor, last)| actor == id && (request.wrapping_sub(last) as i32) <= 0)
+    }
+
     pub(crate) fn hold_running(&self, id: u32, request: u32) -> Option<bool> {
+        if self.medical_request_released(id, request) {
+            return Some(false);
+        }
         self.medical_timelines
             .get(&id)
             .filter(|t| t.sync.request_id == request)
@@ -1249,10 +1275,13 @@ impl Sector0ClientWorldState {
     }
 
     pub(crate) fn release_medical_pose(&mut self, id: u32, request: u32, now: i64) {
+        if self.medical_request_released(id, request) {
+            return;
+        }
         self.released_medical_request = Some((id, request));
         let progress = self.sample_medical_pose(id, now).map(|p| p.progress_01);
         if let Some(t) = self.medical_timelines.get_mut(&id)
-            && t.sync.request_id == request
+            && (t.sync.request_id.wrapping_sub(request) as i32) <= 0
             && t.stopped.is_none()
             && let Some(progress) = progress
         {
@@ -1261,7 +1290,7 @@ impl Sector0ClientWorldState {
     }
 
     fn update_medical_hold(&mut self, m: &sector0_protocol::MedicalHoldSyncMsg, now: i64) {
-        if m.status != 1 && self.released_medical_request == Some((m.entity_id, m.request_id)) {
+        if m.status != 1 && self.medical_request_released(m.entity_id, m.request_id) {
             return;
         }
         if let Some(prev) = self.medical_timelines.get(&m.entity_id) {
@@ -1399,6 +1428,9 @@ impl Sector0ClientWorldState {
             ServerMessage::RagdollNpcDespawn(npc_id) => {
                 self.last_message_kind = format!("RagdollNpcDespawn({npc_id})");
                 self.ragdoll_npcs.remove(npc_id);
+                if self.expected_medical_inspect == Some((2, *npc_id)) {
+                    self.expect_medical_inspection(None);
+                }
             }
             ServerMessage::ProjectileSpawn(proj) => {
                 self.projectile_spawns_received = self.projectile_spawns_received.saturating_add(1);
@@ -1482,7 +1514,9 @@ impl Sector0ClientWorldState {
             }
             ServerMessage::MedicalInspectSnapshot(snap) => {
                 self.last_message_kind = format!("MedicalInspectSnapshot({})", snap.target_id);
-                self.latest_medical_inspect = Some(snap.clone());
+                if self.expected_medical_inspect == Some((snap.target_kind, snap.target_id)) {
+                    self.latest_medical_inspect = Some(snap.clone());
+                }
             }
             ServerMessage::MedicalHoldSync(sync) => {
                 self.update_medical_hold(sync, monotonic_now_ns());
@@ -1710,6 +1744,9 @@ fn on_clientbound_remove_entities_prune(
             world_state.player_medical.remove(&eid);
             world_state.peer_medical_visuals.remove(&eid);
             world_state.medical_timelines.remove(&eid);
+            if world_state.expected_medical_inspect == Some((1, eid)) {
+                world_state.expect_medical_inspection(None);
+            }
             world_state.player_medical_detailed.remove(&eid);
         }
     }
@@ -1802,8 +1839,83 @@ mod tests {
         );
         let mut world = Sector0ClientWorldState::default();
         world.release_medical_pose(32, 6, 0);
-        world.update_medical_hold(&sync, 40_000_000);
-        assert!(world.sample_medical_pose(32, 50_000_000).is_none());
+        world.release_medical_pose(32, 7, 40_000_000);
+        world.update_medical_hold(&sync, 90_000_000);
+        assert!(world.sample_medical_pose(32, 90_000_000).is_none());
+        assert_ne!(world.hold_running(32, 6), Some(true));
+
+        let mut world = Sector0ClientWorldState::default();
+        sync.request_id = u32::MAX;
+        world.release_medical_pose(32, u32::MAX, 0);
+        world.release_medical_pose(32, 1, 1);
+        world.release_medical_pose(32, u32::MAX, 2);
+        world.update_medical_hold(&sync, 3);
+        assert!(world.sample_medical_pose(32, 3).is_none());
+        sync.request_id = 1;
+        world.update_medical_hold(&sync, 4);
+        assert!(world.sample_medical_pose(32, 4).is_none());
+        sync.status = 1;
+        world.update_medical_hold(&sync, 5);
+        assert!(world.sample_medical_pose(32, 5).unwrap().completed);
+        sync.status = 0;
+        sync.request_id = 2;
+        sync.session_id = 2;
+        world.update_medical_hold(&sync, 6);
+        assert_eq!(world.hold_running(32, 2), Some(true));
+    }
+
+    #[test]
+    fn medical_inspect_drops_unrequested_snapshots() {
+        let mut world = Sector0ClientWorldState::default();
+        world.apply_server_message(&inspect_snapshot(1, 4));
+        assert!(world.latest_medical_inspect.is_none());
+
+        world.expect_medical_inspection(Some((1, 4)));
+        world.apply_server_message(&inspect_snapshot(1, 4));
+        assert!(world.medical_inspect_for((1, 4)).is_some());
+        // NPCs and players can share the same numeric id.
+        world.expect_medical_inspection(Some((2, 4)));
+        assert!(world.medical_inspect_for((1, 4)).is_none());
+        for other in [
+            inspect_snapshot(1, 4),
+            inspect_snapshot(2, 7),
+            inspect_snapshot(0, 4),
+        ] {
+            world.apply_server_message(&other);
+            assert!(world.latest_medical_inspect.is_none());
+        }
+        world.apply_server_message(&inspect_snapshot(2, 4));
+        world.apply_server_message(&inspect_snapshot(1, 4));
+        assert!(world.medical_inspect_for((2, 4)).is_some());
+        assert!(world.medical_inspect_for((1, 4)).is_none());
+        world.apply_server_message(&ServerMessage::RagdollNpcDespawn(4));
+        world.apply_server_message(&inspect_snapshot(2, 4));
+        assert!(world.latest_medical_inspect.is_none());
+        world.expect_medical_inspection(Some((0, 5)));
+        world.apply_server_message(&inspect_snapshot(0, 5));
+        assert!(world.medical_inspect_for((0, 5)).is_some());
+        world.expect_medical_inspection(None);
+        world.apply_server_message(&inspect_snapshot(0, 5));
+        assert!(world.latest_medical_inspect.is_none());
+    }
+
+    fn inspect_snapshot(target_kind: u8, target_id: u32) -> ServerMessage {
+        ServerMessage::MedicalInspectSnapshot(MedicalInspectSnapshotMsg {
+            target_kind,
+            target_id,
+            life_state: sector0_protocol::LifeStateKind::Alive,
+            bleedout_s: 0.,
+            pain_01: 0.,
+            toxicity_01: 0.,
+            zones: std::array::from_fn(|i| sector0_protocol::DetailedZoneEntry {
+                zone: sector0_protocol::BodyZone::try_from(i as u8).unwrap(),
+                hp: 40.,
+                max_hp_cap: 60.,
+                base_max_hp: 60.,
+                dressings_mask: 0,
+                wounds: Vec::new(),
+            }),
+        })
     }
 
     #[test]

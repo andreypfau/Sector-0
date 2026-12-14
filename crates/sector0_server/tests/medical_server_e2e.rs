@@ -1379,3 +1379,86 @@ fn concurrent_holds_on_different_zones_preserve_both_effects_and_debit_each_medi
         );
     }
 }
+
+#[test]
+fn incompatible_medical_counters_are_rejected_before_inventory_mutation() {
+    use mcrs_minecraft_item_component::Count;
+    use sector0_server::medical_items::{SECTOR0_MED_CHARGES_KEY, SECTOR0_MED_MAX_CHARGES_KEY};
+    use sector0_server::medical_plugin::ACK_REJECTED_INVALID_ITEM;
+    let mut server = TestServer::start();
+    let (a, s) = server.join_player(ALICE_UUID, "Alice", DVec3::new(0., -60., 2.));
+    server.give_medkit(a);
+    let (slot, _) = server.find_med_slot(a, ITEM_ID_ASEPTIC_BANDAGE).unwrap();
+    server.select_item(a, slot);
+    let stack = server
+        .dim_world()
+        .get::<Slots>(a)
+        .unwrap()
+        .get(usize::from(slot))
+        .unwrap();
+    let mut data = server.dim_world().get::<CustomData>(stack).unwrap().clone();
+    let zone = BodyZone::RightArm;
+    server
+        .dim_world()
+        .get_mut::<PlayerMedical>(a)
+        .unwrap()
+        .0
+        .zone_mut(zone)
+        .add_wound(sector0_medical::WoundInstance {
+            kind: WoundKind::LightBleed,
+            wound_id: 1,
+            severity_01: 0.35,
+            surface_side: 0,
+            surface_u: 0.5,
+            surface_v: 0.5,
+        });
+    for (index, (charges, max, count)) in [(4, 4, 1), (3, 2, 1), (-1, 2, 1), (1, 0, 1), (2, 2, 4)]
+        .into_iter()
+        .enumerate()
+    {
+        data.0.put_int(SECTOR0_MED_CHARGES_KEY, charges);
+        data.0.put_int(SECTOR0_MED_MAX_CHARGES_KEY, max);
+        server
+            .dim_world()
+            .entity_mut(stack)
+            .insert((data.clone(), Count::new(count).unwrap()));
+        let request_id = (index + 1) as u32;
+        server.send_sector0(
+            s,
+            &ClientMessage::MedicalHold(MedicalHoldMsg {
+                request_id,
+                action: 0,
+                pulse: 0,
+                target_kind: 0,
+                target_id: player_network_id(s) as u32,
+                zone: Some(ProtoBodyZone::RightArm),
+                item_slot: slot,
+                item_id: ITEM_ID_ASEPTIC_BANDAGE.into(),
+            }),
+        );
+        let msgs = decode_for_session(&server.ticks_all(1), s);
+        for pulse in 1..=34 {
+            server.hold_signal(s, request_id, 1, pulse);
+            server.ticks_all(2);
+        }
+        let world = server.dim_world();
+        assert_eq!(
+            world.get::<Slots>(a).unwrap().get(usize::from(slot)),
+            Some(stack),
+            "{charges}/{max} x {count}"
+        );
+        assert_eq!(world.get::<Count>(stack).unwrap().get(), count);
+        let after = world.get::<CustomData>(stack).unwrap();
+        assert_eq!(after.0.get_int(SECTOR0_MED_CHARGES_KEY), Some(charges));
+        assert_eq!(after.0.get_int(SECTOR0_MED_MAX_CHARGES_KEY), Some(max));
+        assert!(
+            world
+                .get::<PlayerMedical>(a)
+                .unwrap()
+                .0
+                .zone(zone)
+                .has_wound(WoundKind::LightBleed)
+        );
+        assert!(msgs.iter().any(|m|matches!(m,ServerMessage::MedicalSessionAck(a) if a.status==ACK_REJECTED_INVALID_ITEM)));
+    }
+}

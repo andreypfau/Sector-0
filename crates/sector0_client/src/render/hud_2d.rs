@@ -150,6 +150,7 @@ struct ExtractedHudState {
     infantry_medical: Option<MedicalStateMsg>,
     infantry_medical_detailed: Option<MedicalDetailedStateMsg>,
     infantry_med_inspect_open: bool,
+    infantry_med_inspect_waiting: bool,
     infantry_med_selected_zone: usize,
     infantry_med_zone_explicit: bool,
     infantry_med_inspect: Option<MedicalInspectSnapshotMsg>,
@@ -195,6 +196,7 @@ impl Default for ExtractedHudState {
             infantry_medical: None,
             infantry_medical_detailed: None,
             infantry_med_inspect_open: false,
+            infantry_med_inspect_waiting: false,
             infantry_med_selected_zone: 1,
             infantry_med_zone_explicit: false,
             infantry_med_inspect: None,
@@ -310,7 +312,6 @@ fn extract_hud_state(
     };
     let catalog = main.get_resource::<VehicleSpecCatalog>();
     state.latest_xray_hit = world_state.latest_xray_hit.clone();
-    state.infantry_med_inspect = world_state.latest_medical_inspect.clone();
     state.infantry_med_motion = None;
 
     // Resolve local player network id once (lives on the Connection entity, not the Player entity).
@@ -447,6 +448,13 @@ fn extract_hud_state(
             state.infantry_nvg_active = inf.infantry_nvg_active;
             state.infantry_med_inspect_open =
                 inf.med_inspect_open && inf.using.is_none_or(|u| !u.accepted || !u.commit);
+            state.infantry_med_inspect = inf
+                .med_inspect_target
+                .and_then(|target| world_state.medical_inspect_for(target))
+                .cloned();
+            state.infantry_med_inspect_waiting =
+                inf.med_inspect_target.is_some_and(|(kind, _)| kind != 0)
+                    && state.infantry_med_inspect.is_none();
             state.infantry_med_selected_zone = inf.med_selected_zone;
             state.infantry_med_zone_explicit = inf.med_zone_explicit;
             state.infantry_med_motion = local_pid
@@ -600,10 +608,11 @@ fn extract_hud_state(
     if let Some(radio) = main.get_resource::<RadioEwState>() {
         state.tactical.radio_panel_open = radio.radio_panel_open;
         state.tactical.ew_panel_open = radio.ew_panel_open;
-        state.tactical.radio_power = radio.handheld_power;
-        state.tactical.radio_squelch = radio.handheld_squelch;
+        state.tactical.radio_display = radio.display(
+            main.get_resource::<Time>()
+                .map_or(0., |time| time.elapsed_secs()),
+        );
         state.tactical.radio_freq_khz = radio.handheld_freq_khz;
-        state.tactical.radio_vol_01 = radio.handheld_vol_01;
         state.tactical.radio_ptt = radio.ptt_active;
         state.tactical.radio_rx_active = radio.rx_active_s > 0.0;
         state.tactical.radio_jammer_01 = radio.rx_jammer_01;
@@ -849,7 +858,7 @@ impl HudBatch {
     }
 
     // Share endpoints between adjacent segments so thick rings have no radial gaps.
-    fn annulus(&mut self, center: [f32; 2], inner: f32, outer: f32, color: [f32; 4]) {
+    pub(crate) fn annulus(&mut self, center: [f32; 2], inner: f32, outer: f32, color: [f32; 4]) {
         const STEPS: usize = 96;
         if self.verts.len() + 6 * STEPS > MAX_HUD_VERTS {
             return;
@@ -1269,6 +1278,10 @@ fn build_vehicle_hud_vertices(
     }
     if let Some(view) = st.tactical.bench {
         view.draw(&mut b, w, h);
+        return (b.verts, aperture_u);
+    }
+    if let Some(display) = &st.tactical.radio_display {
+        display.draw(&mut b, w, h);
         return (b.verts, aperture_u);
     }
     // Slice 4 fullscreen tactical modes (live UAV feed, UAV Mission Tablet, or Artillery Map) take precedence.
@@ -2510,7 +2523,9 @@ fn draw_infantry_hud_2d(
                     [0.16, 0.30, 0.20, 0.72],
                 );
             }
-            let (hp_str, col) = if let Some(ref snap) = st.infantry_med_inspect {
+            let (hp_str, col) = if st.infantry_med_inspect_waiting {
+                ("—".to_owned(), [0.72, 0.79, 0.72, 0.95])
+            } else if let Some(ref snap) = st.infantry_med_inspect {
                 let z = &snap.zones[i];
                 let w_cnt = z.wounds.len();
                 let c = if z.hp <= 0.01 {
@@ -2551,7 +2566,9 @@ fn draw_infantry_hud_2d(
                 col,
             );
         }
-        let hint = if let Some((_, progress, _)) = st.infantry_med_motion {
+        let hint = if st.infantry_med_inspect_waiting {
+            "ОЖИДАНИЕ ДАННЫХ ОСМОТРА"
+        } else if let Some((_, progress, _)) = st.infantry_med_motion {
             b.rect(
                 x0 + 12.,
                 y0 + ph - 52.,
@@ -2870,6 +2887,26 @@ mod tests {
         assert!(glyph_index('я').is_some());
         assert!(glyph_index('Ё').is_some());
         assert!(glyph_index('°').is_some());
+    }
+
+    #[test]
+    fn medical_inspect_waiting_for_ally_never_draws_local_health() {
+        let mut st = ExtractedHudState {
+            player_connected: true,
+            infantry_med_inspect_open: true,
+            infantry_med_inspect_waiting: true,
+            ..ExtractedHudState::default()
+        };
+        let draw = |st: &ExtractedHudState| {
+            let (vertices, _) =
+                build_vehicle_hud_vertices(st, 1280., 720., None, [0; 3], false, false, false);
+            bytemuck::cast_slice::<HudVertex, u8>(&vertices).to_vec()
+        };
+        let waiting = draw(&st);
+        st.infantry_medical = Some(crate::infantry::state::sample_injured_medical_state());
+        assert!(draw(&st) == waiting);
+        st.infantry_med_inspect_waiting = false;
+        assert!(draw(&st) != waiting);
     }
 
     #[test]

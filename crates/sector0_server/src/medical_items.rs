@@ -369,6 +369,33 @@ pub fn read_slot_medical_item(
     read_medical_charges_from_custom_data(data)
 }
 
+// Inventory reads can display legacy values. A debit must round-trip exactly
+// through build_medical_template, which otherwise clamps incompatible counters.
+fn checked_charge_stack(
+    entity: Entity,
+    custom_data: &Query<&CustomData>,
+    counts: &Query<&Count>,
+) -> Option<(&'static str, u16, u8, Option<u8>)> {
+    let data = &custom_data.get(entity).ok()?.0;
+    let id = canonical_medical_or_provision_id(data.get_string(SECTOR0_ITEM_TAG_KEY)?)?;
+    let charges = u16::try_from(data.get_int(SECTOR0_MED_CHARGES_KEY)?).ok()?;
+    let max = u16::try_from(data.get_int(SECTOR0_MED_MAX_CHARGES_KEY)?).ok()?;
+    let count = counts.get(entity).ok()?.get();
+    if max != default_initial_charges(id) || charges > max || count > medical_item_max_stack(id) {
+        return None;
+    }
+    let cells = if let Some(full) = default_blister_mask(id) {
+        let mask = data.get_byte(SECTOR0_BLISTER_MASK_KEY)? as u8;
+        if mask & !full != 0 || mask.count_ones() != u32::from(charges) {
+            return None;
+        }
+        Some(mask)
+    } else {
+        None
+    };
+    Some((id, charges, count, cells))
+}
+
 /// Bind a hold to the actual selected stack, including its ECS generation.
 /// Stack identity stays server-side, so two visually identical items cannot be swapped.
 pub(crate) fn held_medical_item(
@@ -382,17 +409,12 @@ pub(crate) fn held_medical_item(
         return None;
     }
     let entity = slots.get(usize::from(slot))?;
-    let data = custom_data.get(entity).ok()?;
-    let (id, charges, _) = read_medical_charges_from_custom_data(data)?;
-    let cells = read_blister_mask_from_custom_data(data);
-    if cells.is_some_and(|mask| mask.count_ones() != u32::from(charges)) {
-        return None;
-    }
+    let (id, charges, count, cells) = checked_charge_stack(entity, custom_data, counts)?;
     Some(sector0_medical::treatment::HeldMedicalItem {
         kind: med_item_kind_from_id(id)?,
         slot,
         stack: entity.to_bits(),
-        count: counts.get(entity).ok()?.get(),
+        count,
         charges,
         cells,
     })
@@ -464,19 +486,14 @@ pub fn consume_slot_charges(
     let Some(stack_ent) = slots.get(usize::from(slot)) else {
         return false;
     };
-    let Ok(data) = custom_data.get(stack_ent) else {
-        return false;
-    };
-    let Some((item_id, current_charges, _max_charges)) =
-        read_medical_charges_from_custom_data(data)
+    let Some((item_id, current_charges, stack_count, current_mask)) =
+        checked_charge_stack(stack_ent, custom_data, counts)
     else {
         return false;
     };
     let Some(next_charges) = compute_charge_consumption(item_id, current_charges, amount) else {
         return false;
     };
-    let stack_count = counts.get(stack_ent).map_or(1, |c| c.get()).max(1);
-    let current_mask = read_blister_mask_from_custom_data(data);
 
     let replacement = match next_charges {
         None => {

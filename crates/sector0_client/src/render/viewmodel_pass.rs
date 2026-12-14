@@ -66,6 +66,7 @@ struct ViewmodelUniforms {
 
 #[derive(Clone, Debug)]
 struct ExtractedViewmodel {
+    radio: Option<crate::tactical::radio_ui::model::Pose>,
     bench: Option<crate::tactical::bench::Bench>,
     display: Option<(
         crate::tactical::presentation::Device,
@@ -91,6 +92,7 @@ impl Default for ExtractedViewmodel {
     fn default() -> Self {
         Self {
             display: None,
+            radio: None,
             bench: None,
             item: None,
             active: false,
@@ -209,6 +211,18 @@ pub(super) fn extract_viewmodel_state(
     if let Some(cfg) = main.get_resource::<Sector0RenderConfig>() {
         ex.config = *cfg;
     }
+    if let Some(pose) = main
+        .get_resource::<crate::tactical::radio_ew::RadioEwState>()
+        .and_then(|radio| radio.inspection_pose())
+    {
+        *stow = None;
+        *carry = Default::default();
+        ex.active = true;
+        ex.weapon_id = "tactical_radio".to_owned();
+        ex.radio = Some(pose);
+        out.0 = ex;
+        return;
+    }
     if let Some(view) = main
         .get_resource::<crate::tactical::gear_ui::GearUiState>()
         .and_then(|g| g.bench)
@@ -286,6 +300,7 @@ pub(super) fn extract_viewmodel_state(
     }
     if out.0.active
         && out.0.bench.is_none()
+        && out.0.radio.is_none()
         && out.0.display.is_none()
         && out.0.item.is_none()
         && current.is_none_or(|ws| ws.weapon_id != out.0.weapon_id)
@@ -1450,7 +1465,10 @@ fn draw_viewmodel_1p(
     // Ensure main weapon & equipped attachments are baked and cached on GPU.
     let item = extracted.0.item;
     let bench = extracted.0.bench;
-    let folder = if let Some(v) = bench {
+    let radio = extracted.0.radio;
+    let folder = if radio.is_some() {
+        "equipment"
+    } else if let Some(v) = bench {
         v.folder()
     } else if let Some((device, ..)) = extracted.0.display {
         device.folder()
@@ -1516,7 +1534,9 @@ fn draw_viewmodel_1p(
     let mut bone_mats: [Mat4; MAX_WEAPON_BONES] = if let Some(Some(wmesh)) = gpu.meshes.get(&wkey)
         && let Some(ref baked) = wmesh.baked
     {
-        if let Some(view) = bench {
+        if let Some(pose) = radio {
+            pose.bones(baked)
+        } else if let Some(view) = bench {
             let mut mats = evaluate_weapon_bones(baked, &wmesh.anims, extracted.0.pose.anim);
             crate::tactical::presentation::Motion {
                 phase: view.phase,
@@ -1546,7 +1566,9 @@ fn draw_viewmodel_1p(
 
     // Java FirstPersonArmRenderer uses 70.0 deg vertical hand FOV.
     let aspect = size.x as f32 / size.y as f32;
-    let proj = if let Some((_, l)) = tray {
+    let proj = if radio.is_some() {
+        crate::tactical::radio_ui::model::Pose::projection(aspect)
+    } else if let Some((_, l)) = tray {
         Mat4::orthographic_rh(
             -l.w * 0.5,
             l.w * 0.5,
@@ -1579,7 +1601,9 @@ fn draw_viewmodel_1p(
     let weapon_model = item_pose.map_or(weapon_model, |p| p.0);
     let active_model = gpu.meshes.get(&wkey).and_then(|o| o.as_ref());
     let weapon_baked = active_model.and_then(|m| m.baked.as_ref());
-    let weapon_model = if let Some((t, l)) = tray {
+    let weapon_model = if let Some(pose) = radio {
+        pose.model
+    } else if let Some((t, l)) = tray {
         t.model(l)
     } else {
         bench
@@ -1588,9 +1612,10 @@ fn draw_viewmodel_1p(
                 view.transform(mesh.bounds, aspect)
             })
     };
-    let highlight = bench
-        .zip(weapon_baked)
-        .map_or(0., |(view, baked)| view.highlight(baked));
+    let highlight = bench.zip(weapon_baked).map_or_else(
+        || radio.map_or(0., |pose| pose.highlight),
+        |(view, baked)| view.highlight(baked),
+    );
 
     // Each draw entry: (key, model_mat, tint_emissive, flags)
     let mut draw_list: Vec<(String, Mat4, [f32; 4], [f32; 4])> =

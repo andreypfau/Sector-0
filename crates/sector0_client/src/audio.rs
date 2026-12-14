@@ -96,6 +96,7 @@ pub struct DecodedRadioRx {
     pub signal_q: f32,
     pub jammer_01: f32,
     pub receiver_kind: sector0_radio::ReceiverKind,
+    pub receiver_id: u32,
     pub stream_id: u32,
 }
 
@@ -159,6 +160,7 @@ pub(crate) fn decode_radio_rx_for_session(
         signal_q: sig_q,
         jammer_01: jam,
         receiver_kind: pkt.receiver_kind,
+        receiver_id: pkt.receiver_id,
         stream_id: pkt.stream_id,
     })
 }

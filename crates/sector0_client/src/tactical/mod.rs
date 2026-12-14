@@ -5,6 +5,7 @@ pub mod hud_draw;
 pub mod physics;
 pub(crate) mod presentation;
 pub mod radio_ew;
+pub(crate) mod radio_ui;
 pub mod uav;
 
 use bevy::ecs::system::SystemParam;
@@ -349,18 +350,26 @@ impl Plugin for Sector0TacticalPlugin {
             .init_resource::<RadioEwState>()
             .init_resource::<GearUiState>()
             .init_resource::<SecondaryPhysicsState>()
+            // Claim a dashboard right-click before vehicle optics and a held
+            // radio click before other item actions see the same input.
+            .add_systems(
+                Update,
+                poll_radio_ew_controls
+                    .after(crate::vehicle::control::reconcile_seat_state)
+                    .before(crate::vehicle::control::poll_vehicle_controls),
+            )
             .add_systems(
                 Update,
                 (
                     handle_uav_server_events,
                     poll_uav_controls,
                     poll_artillery_controls,
-                    poll_radio_ew_controls,
                     poll_gear_ui_controls,
                     handle_secondary_physics_events,
                     step_secondary_physics,
                     uav::advance_lens,
                     sync_uav_render_fx,
+                    radio_ew::radio_crosshair,
                     sync_strategic_view_distance,
                 )
                     .chain()

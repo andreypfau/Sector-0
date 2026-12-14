@@ -189,6 +189,20 @@ impl Default for VehicleControlState {
 }
 
 impl VehicleControlState {
+    pub(crate) fn view_pitch_limits(&self, commander: bool) -> (f32, f32) {
+        // Both front seats need the actual cab view arc to look down at the
+        // dashboard. The independent camera limits only apply outside that view.
+        if !self.first_person_optics && self.camera_mode == VehicleCameraMode::FirstPersonCab {
+            (-45.0, 50.0)
+        } else if self.hunter_killer_active || commander {
+            (-60.0, 15.0)
+        } else if !self.first_person_optics {
+            (-75.0, 75.0)
+        } else {
+            (-85.0, 85.0)
+        }
+    }
+
     pub fn is_seated(&self) -> bool {
         self.seated_vehicle_id.is_some()
     }
@@ -881,20 +895,10 @@ pub fn poll_vehicle_controls(
         let dyaw = (delta.x * sens).clamp(-15.0, 15.0);
         let dpitch = (delta.y * sens).clamp(-10.0, 10.0);
         ctrl.view_yaw_deg = (ctrl.view_yaw_deg + dyaw).rem_euclid(360.0);
-        let (min_p, max_p) = if ctrl.hunter_killer_active
-            || spec
-                .and_then(|s| find_seat(s, &current_seat))
-                .is_some_and(|s| s.role == SeatRole::CommanderSight)
-        {
-            (-60.0, 15.0)
-        } else if !ctrl.first_person_optics && ctrl.camera_mode == VehicleCameraMode::FirstPersonCab
-        {
-            (-45.0, 50.0)
-        } else if !ctrl.first_person_optics {
-            (-75.0, 75.0)
-        } else {
-            (-85.0, 85.0)
-        };
+        let (min_p, max_p) = ctrl.view_pitch_limits(
+            spec.and_then(|s| find_seat(s, &current_seat))
+                .is_some_and(|s| s.role == SeatRole::CommanderSight),
+        );
         ctrl.view_pitch_deg = (ctrl.view_pitch_deg + dpitch).clamp(min_p, max_p);
 
         // Clamp boresight-coupled 1P gunner/RCWS lead around live boresight so view angles never wind up.

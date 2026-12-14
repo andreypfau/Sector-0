@@ -5,6 +5,7 @@ use bevy::input::mouse::MouseWheel;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use glam::DVec3;
+use mcrs_minecraft_client_gui::hud_visibility::HudVisibility;
 use mcrs_minecraft_client_world::joined_game::JoinedGame;
 use mcrs_minecraft_client_world::player::Player;
 use mcrs_minecraft_client_world::screen::Screen;
@@ -14,7 +15,7 @@ use mcrs_minecraft_network::client::ClientConnection;
 use sector0_protocol::ClientMessage;
 use sector0_protocol::limits::{RADIO_FREQ_MAX_KHZ, RADIO_FREQ_MIN_KHZ};
 use sector0_protocol::messages::{
-    EwJammerConfigMsg, EwJammerMountActionMsg, JammedBand, RadioDeviceControlMsg, RadioPttStateMsg,
+    EwJammerConfigMsg, EwJammerMountActionMsg, JammedBand, RadioPttStateMsg,
     RadioSpectrumSnapshotMsg, RadioUdpAuthRequestMsg, RadioUdpSessionMsg, SpectrumPeak,
 };
 use sector0_radio::adpcm::{ImaAdpcmState, encode_frame_640};
@@ -23,6 +24,8 @@ use sector0_radio::{
     AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE_HZ, MAX_UDP_AUDIO_PACKET, ReceiverKind, UdpPacketKind,
 };
 
+pub use super::radio_ui::RadioPointer;
+use super::radio_ui::{Frame, RadioUi};
 use crate::audio::{
     MicCaptureHandle, PlayPcmFrameRequest, PlaySoundRequest, decode_radio_rx_for_session,
 };
@@ -34,7 +37,14 @@ use crate::tactical::uav::UavControlState;
 use crate::vehicle::control::{VehicleControlState, mc_look_dir};
 
 #[derive(SystemParam)]
-pub struct RadioUiGuard<'w> {
+pub struct RadioUiGuard<'w, 's> {
+    events: MessageReader<'w, 's, crate::protocol_bridge::Sector0ServerEvent>,
+    camera: Query<'w, 's, &'static Transform, With<mcrs_minecraft_client::camera::PlayerCamera>>,
+    slots: Query<'w, 's, &'static mcrs_minecraft_engine_item::Slots, With<Player>>,
+    selected: Query<'w, 's, &'static mcrs_minecraft_engine_item::Selected, With<Player>>,
+    custom: Query<'w, 's, &'static mcrs_minecraft_item_component::CustomData>,
+    assets: Option<Res<'w, crate::render::geo_gbuffer::Sector0AssetsRoot>>,
+    catalog: Res<'w, crate::vehicle::catalog::VehicleSpecCatalog>,
     screens: Option<Res<'w, ScreenStack>>,
     screen_state: Option<Res<'w, Screen>>,
     vehicle_ctrl: Res<'w, VehicleControlState>,
@@ -42,6 +52,27 @@ pub struct RadioUiGuard<'w> {
     arty: Res<'w, ArtilleryMapState>,
     gear_ui: Res<'w, GearUiState>,
     inf: Res<'w, InfantryControlState>,
+}
+
+/// Keep the native crosshair off the LCD throughout the complete lift and
+/// return. A HUD already hidden by the user or a vehicle is not ours to show.
+pub(super) fn radio_crosshair(
+    radio: Res<RadioEwState>,
+    vehicle: Res<VehicleControlState>,
+    hud: Option<ResMut<HudVisibility>>,
+    mut restore: Local<bool>,
+) {
+    let Some(mut hud) = hud else {
+        return;
+    };
+    if radio.radio_panel_open {
+        if *hud == HudVisibility::Shown {
+            *restore = true;
+            *hud = HudVisibility::Hidden;
+        }
+    } else if std::mem::take(&mut *restore) && !vehicle.is_seated() {
+        hud.set_if_neq(HudVisibility::Shown);
+    }
 }
 
 /// Server IP address stored by `main.rs` so Radio UDP keepalives work against remote hosts.
@@ -81,6 +112,8 @@ impl std::fmt::Debug for RadioLink {
 
 #[derive(Resource, Debug)]
 pub struct RadioEwState {
+    pub qa_input: Option<RadioPointer>,
+    ui: RadioUi,
     pub radio_panel_open: bool,
     pub ew_panel_open: bool,
     pub handheld_power: bool,
@@ -122,6 +155,8 @@ impl Default for RadioEwState {
     fn default() -> Self {
         Self {
             radio_panel_open: false,
+            qa_input: None,
+            ui: RadioUi::default(),
             ew_panel_open: false,
             handheld_power: true,
             handheld_freq_khz: 88_000,
@@ -160,6 +195,18 @@ impl Default for RadioEwState {
 }
 
 impl RadioEwState {
+    pub(crate) fn display(&self, time: f32) -> Option<super::radio_ui::Display> {
+        self.ui.display(self.ptt_active, time)
+    }
+
+    pub(crate) fn inspection_pose(&self) -> Option<super::radio_ui::model::Pose> {
+        self.ui.pose()
+    }
+
+    pub fn qa_panel(&self) -> serde_json::Value {
+        self.ui.status()
+    }
+
     #[must_use]
     pub fn mic_ready(&self) -> bool {
         self.mic_device_name.is_some()
@@ -275,7 +322,7 @@ pub fn poll_radio_ew_controls(
     buttons: Res<ButtonInput<MouseButton>>,
     mut wheel: MessageReader<MouseWheel>,
     window_q: Query<&Window, With<PrimaryWindow>>,
-    guard: RadioUiGuard,
+    mut guard: RadioUiGuard,
     world_state: Res<Sector0ClientWorldState>,
     player_q: Query<&PhysicsTransform, With<Player>>,
     joined: Query<&JoinedGame>,
@@ -308,35 +355,32 @@ pub fn poll_radio_ew_controls(
         radio.udp_socket = None;
         radio.ptt_active = false;
         radio.update_mic(false);
+        radio.radio_panel_open = false;
+        radio.ew_panel_open = false;
+        radio.ui = RadioUi::default();
+        radio.ui.block_ptt = keys.pressed(KeyCode::AltLeft);
+        radio.qa_input = None;
+        guard.events.clear();
         return;
     }
 
-    // Sync authoritative handheld or vehicle radio & carried EW jammer state when not editing panels.
-    let seated_vid = guard.vehicle_ctrl.seated_vehicle_id;
-    if let Some(ref rs) = world_state.radio_state
-        && !radio.radio_panel_open
-    {
-        if let Some(vid) = seated_vid
-            && let Some(vr) = rs
-                .nearby_vehicle_radios
-                .iter()
-                .find(|v| v.vehicle_id == vid)
-        {
-            radio.handheld_power = vr.power_on;
-            radio.handheld_freq_khz = clamp_radio_freq_khz(vr.freq_khz);
-            radio.handheld_vol_01 = vr.vol_01.clamp(0.0, 1.0);
-        } else {
-            radio.handheld_power = rs.handheld_power;
-            radio.handheld_freq_khz = clamp_radio_freq_khz(rs.handheld_freq_khz);
-            radio.handheld_vol_01 = rs.handheld_vol.clamp(0.0, 1.0);
-            radio.handheld_squelch = rs.handheld_squelch;
-        }
+    let preview = radio.radio_panel_open && radio.qa.spectrum.is_some();
+    let seat = guard.vehicle_ctrl.seated_vehicle_id;
+    if !radio.radio_panel_open {
+        radio.ui.panel = None;
     }
-    if let Some(ref scan) = world_state.radio_scan
-        && scan.state == 1
-        && radio.radio_panel_open
+    if let Some(rs) = &world_state.radio_state
+        && !preview
     {
-        radio.handheld_freq_khz = clamp_radio_freq_khz(scan.current_freq_khz);
+        radio.ui.sync(rs, dt);
+    } else {
+        radio.ui.hand.tune.power = radio.handheld_power;
+        radio.ui.hand.tune.freq = radio.handheld_freq_khz;
+        radio.ui.hand.tune.volume = radio.handheld_vol_01;
+        radio.ui.hand.tune.squelch = radio.handheld_squelch;
+    }
+    for event in guard.events.read() {
+        radio.ui.packet(&event.message, seat);
     }
     if !radio.ew_panel_open
         && let Some(pid) = local_id
@@ -390,9 +434,94 @@ pub fn poll_radio_ew_controls(
         .radio_state
         .as_ref()
         .is_some_and(|rs| rs.handheld_present && rs.handheld_power);
-    let key_ptt = !modal_blocked && keys.pressed(KeyCode::AltLeft);
-    let request_ptt =
-        radio.qa_ptt_override.unwrap_or(key_ptt) && radio_present && radio.udp_socket.is_some();
+    let window = window_q.iter().next();
+    let size = window.map_or(Vec2::new(1280., 720.), |w| {
+        w.physical_size().as_vec2().max(Vec2::ONE)
+    });
+    let automated = radio.qa_input.is_some() || preview;
+    let focused = window.is_some_and(|w| w.focused) || automated;
+    let alive = local_id
+        .and_then(|id| world_state.player_medical.get(&id))
+        .is_none_or(|m| m.life_state == sector0_protocol::messages::LifeStateKind::Alive);
+    let held_hand = guard.slots.iter().next().and_then(|slots| {
+        let is_radio = |slot| {
+            slots
+                .get(slot)
+                .and_then(|e| guard.custom.get(e).ok())
+                .is_some_and(|data| data.0.get_string("sector0_item_id") == Some("tactical_radio"))
+        };
+        if guard
+            .selected
+            .iter()
+            .next()
+            .is_some_and(|s| is_radio(usize::from(s.0)))
+        {
+            Some(false)
+        } else {
+            is_radio(40).then_some(true)
+        }
+    });
+    let pointer = radio.qa_input.unwrap_or_else(|| RadioPointer {
+        cursor: window
+            .and_then(Window::physical_cursor_position)
+            .unwrap_or(size * 0.5),
+        left: buttons.pressed(MouseButton::Left) || buttons.just_pressed(MouseButton::Left),
+        right: buttons.pressed(MouseButton::Right) || buttons.just_pressed(MouseButton::Right),
+        shift: keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight),
+        wheel: wheel_y,
+    });
+    if let Some(p) = &mut radio.qa_input {
+        p.wheel = 0.;
+    }
+    let blocked = modal_blocked || radio.ew_panel_open || !focused || !alive;
+    let frame = Frame {
+        dt,
+        time: time.elapsed_secs(),
+        size,
+        pointer,
+        blocked,
+        preview,
+        left_hand: held_hand,
+        tx: radio.ptt_active,
+        asset_root: guard.assets.as_ref().map(|r| r.0.as_path()),
+        ctrl: &guard.vehicle_ctrl,
+        world: &world_state,
+        catalog: &guard.catalog,
+        camera: guard
+            .camera
+            .iter()
+            .next()
+            .map_or(Quat::IDENTITY, |tf| tf.rotation),
+    };
+    if let Some(feedback) = radio.ui.update(frame, &mut keys) {
+        sound_requests.write(PlaySoundRequest {
+            relative_path: feedback.sound.to_owned(),
+        });
+        if let Some(cmd) = feedback.command
+            && let Some(mut conn) = connections.iter_mut().next()
+        {
+            let _ = send_sector0_client_message(&mut conn, &ClientMessage::RadioDeviceControl(cmd));
+        }
+    }
+    radio.radio_panel_open = radio.ui.panel.is_some();
+    if preview && !radio.radio_panel_open {
+        radio.qa.spectrum = None;
+    }
+    let tune = radio.ui.hand.tune;
+    radio.handheld_power = tune.power;
+    radio.handheld_freq_khz = tune.freq;
+    radio.handheld_vol_01 = tune.volume;
+    radio.handheld_squelch = tune.squelch;
+    let requested = radio
+        .qa_ptt_override
+        .unwrap_or_else(|| keys.pressed(KeyCode::AltLeft));
+    let test_tone = radio.qa_test_tone_hz.is_some();
+    let enabled =
+        (!blocked || (test_tone && alive && !modal_blocked)) && (radio_present || preview);
+    let request_ptt = radio.ui.wants_ptt(requested, enabled)
+        && radio_present
+        && radio.udp_socket.is_some()
+        && (test_tone || (!automated && radio.qa_ptt_override.is_none()));
     radio.update_mic(request_ptt);
     let want_ptt = request_ptt && (radio.mic_ready() || radio.qa_test_tone_hz.is_some());
     if want_ptt != radio.ptt_active {
@@ -421,7 +550,7 @@ pub fn poll_radio_ew_controls(
         tick_radio_udp_tx(dt, &mut radio);
     }
 
-    if modal_blocked {
+    if modal_blocked || radio.radio_panel_open || !focused || !alive {
         return;
     }
 
@@ -510,21 +639,7 @@ pub fn poll_radio_ew_controls(
         });
     }
 
-    // Open/close Radio panel (`F6`) and EW Jammer panel (`F7`).
-    let use_handheld = !guard.vehicle_ctrl.is_seated()
-        && !radio.ew_panel_open
-        && guard.uav.held_display == Some(super::presentation::Device::Radio)
-        && buttons.just_pressed(MouseButton::Right);
-    if keys.just_pressed(KeyCode::F6) || use_handheld {
-        radio.radio_panel_open = !radio.radio_panel_open;
-        if radio.radio_panel_open {
-            radio.ew_panel_open = false;
-        }
-        sound_requests.write(PlaySoundRequest {
-            relative_path: "radio/button_press.ogg".to_owned(),
-        });
-        return;
-    }
+    // The handheld and cab share one modal. F7 belongs to the EW panel.
     if keys.just_pressed(KeyCode::F7) {
         radio.ew_panel_open = !radio.ew_panel_open;
         if radio.ew_panel_open {
@@ -577,85 +692,7 @@ pub fn poll_radio_ew_controls(
         .unwrap_or((1280.0, 720.0, None));
     let lmb_just = buttons.just_pressed(MouseButton::Left);
 
-    if radio.radio_panel_open {
-        let mut changed = false;
-        let pw = 384.0_f32;
-        let ph = 228.0_f32;
-        let ox = (win_w - pw) * 0.5;
-        let oy = radio_panel_top(win_h, ph);
-        // Mouse click directly on spectrum bar tunes frequency (30..108 MHz).
-        if lmb_just
-            && let Some(cp) = cursor_px
-            && cp.x >= ox + 14.0
-            && cp.x <= ox + pw - 14.0
-            && cp.y >= oy + 92.0
-            && cp.y <= oy + 180.0
-        {
-            let u = ((cp.x - (ox + 14.0)) / (pw - 28.0)).clamp(0.0, 1.0);
-            let target_khz = (30_000.0 + u * 78_000.0).round() as u32;
-            radio.handheld_freq_khz = clamp_radio_freq_khz((target_khz / 50) * 50);
-            changed = true;
-            sound_requests.write(PlaySoundRequest {
-                relative_path: "radio/knob_tick.ogg".to_owned(),
-            });
-        }
-        if freq_delta != 0 {
-            let next = (radio.handheld_freq_khz as i32 + freq_delta)
-                .clamp(RADIO_FREQ_MIN_KHZ as i32, RADIO_FREQ_MAX_KHZ as i32)
-                as u32;
-            radio.handheld_freq_khz = next;
-            changed = true;
-            sound_requests.write(PlaySoundRequest {
-                relative_path: "radio/knob_tick.ogg".to_owned(),
-            });
-        }
-        if keys.just_pressed(KeyCode::ArrowUp) {
-            radio.handheld_vol_01 = (radio.handheld_vol_01 + 0.1).clamp(0.0, 1.0);
-            changed = true;
-        }
-        if keys.just_pressed(KeyCode::ArrowDown) {
-            radio.handheld_vol_01 = (radio.handheld_vol_01 - 0.1).clamp(0.0, 1.0);
-            changed = true;
-        }
-        if keys.just_pressed(KeyCode::KeyQ) {
-            radio.handheld_squelch = !radio.handheld_squelch;
-            changed = true;
-            sound_requests.write(PlaySoundRequest {
-                relative_path: "radio/button_press.ogg".to_owned(),
-            });
-        }
-        let mut scan_req = false;
-        if keys.just_pressed(KeyCode::Space) {
-            radio.handheld_power = !radio.handheld_power;
-            changed = true;
-            sound_requests.write(PlaySoundRequest {
-                relative_path: if radio.handheld_power {
-                    "radio/power_on.ogg".to_owned()
-                } else {
-                    "radio/power_off.ogg".to_owned()
-                },
-            });
-        }
-        if keys.just_pressed(KeyCode::KeyS) {
-            scan_req = true;
-            changed = true;
-        }
-        if changed && let Some(mut conn) = connections.iter_mut().next() {
-            let target = u8::from(guard.vehicle_ctrl.is_seated());
-            let _ = send_sector0_client_message(
-                &mut conn,
-                &ClientMessage::RadioDeviceControl(RadioDeviceControlMsg {
-                    target,
-                    vehicle_id: guard.vehicle_ctrl.seated_vehicle_id.unwrap_or(0),
-                    power_on: radio.handheld_power,
-                    freq_khz: radio.handheld_freq_khz,
-                    volume_01: radio.handheld_vol_01,
-                    squelch_on: radio.handheld_squelch,
-                    scan_request: scan_req,
-                }),
-            );
-        }
-    } else if radio.ew_panel_open {
+    if radio.ew_panel_open {
         let mut changed = false;
         let pw = 396.0_f32;
         let ph = 236.0_f32;
@@ -875,7 +912,6 @@ fn drain_radio_udp_rx(
     };
     let mut buf = [0u8; MAX_UDP_AUDIO_PACKET];
     let mut combined_samples: Vec<i16> = Vec::new();
-    let mut peak_gain = 0.0_f32;
     let mut rx_any = false;
     for _ in 0..16 {
         let Ok(len) = sock.socket.recv(&mut buf) else {
@@ -900,27 +936,25 @@ fn drain_radio_udp_rx(
         if dec.signal_q >= 0.05 {
             radio.rx_voice_packets = radio.rx_voice_packets.saturating_add(1);
         }
-        if radio.handheld_squelch && dec.signal_q < 0.15 && dec.jammer_01 < 0.15 {
-            continue;
-        }
-        let gain = (dec.gain * radio.handheld_vol_01).clamp(0.0, 1.0);
+        // The same UDP batch may contain different cabs and a handheld.
+        // Scale each PCM frame independently before the shared playback request.
+        let gain = radio.ui.gain(&dec);
         if gain > 0.01 {
-            combined_samples.extend_from_slice(&dec.samples);
-            peak_gain = peak_gain.max(gain);
+            combined_samples.extend(dec.samples.iter().map(|s| (f32::from(*s) * gain) as i16));
             rx_any = true;
         }
     }
     if rx_any {
         radio.rx_active_s = 0.35;
     }
-    if !combined_samples.is_empty() && peak_gain > 0.01 {
+    if !combined_samples.is_empty() {
         radio.rx_samples_played = radio
             .rx_samples_played
             .saturating_add(combined_samples.len() as u64);
         pcm_requests.write(PlayPcmFrameRequest {
             samples: combined_samples,
             sample_rate_hz: u32::from(AUDIO_SAMPLE_RATE_HZ),
-            gain: peak_gain,
+            gain: 1.,
         });
     }
 }
@@ -928,6 +962,31 @@ fn drain_radio_udp_rx(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn radio_hides_crosshair_until_closed_and_preserves_a_hidden_hud() {
+        for before in [HudVisibility::Shown, HudVisibility::Hidden] {
+            let mut app = App::new();
+            app.insert_resource(before)
+                .insert_resource(RadioEwState {
+                    radio_panel_open: true,
+                    ..Default::default()
+                })
+                .init_resource::<VehicleControlState>()
+                .add_systems(Update, radio_crosshair);
+            app.update();
+            app.update();
+            assert_eq!(
+                *app.world().resource::<HudVisibility>(),
+                HudVisibility::Hidden
+            );
+            app.world_mut()
+                .resource_mut::<RadioEwState>()
+                .radio_panel_open = false;
+            app.update();
+            assert_eq!(*app.world().resource::<HudVisibility>(), before);
+        }
+    }
 
     #[test]
     fn spectrum_does_not_cover_the_toolbar() {

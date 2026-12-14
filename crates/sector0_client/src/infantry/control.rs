@@ -1,6 +1,5 @@
 use bevy::camera::CameraUpdateSystems;
 use bevy::ecs::system::SystemParam;
-use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 use glam::{DVec3, Vec3, Vec3Swizzles};
@@ -138,7 +137,6 @@ pub struct InfantryWorldParams<'w, 's> {
     peers: Query<'w, 's, (&'static ClientEntity, &'static EntityMotion), With<PlayerPoseTicks>>,
     menu: Option<Res<'w, crate::menu::Sector0MenuState>>,
     medical: Local<'s, MedicalInput>,
-    inspect_target: Local<'s, Option<(u8, u32)>>,
     connections: Query<'w, 's, &'static mut ClientConnection>,
     joined: Query<'w, 's, &'static JoinedGame>,
 }
@@ -410,7 +408,7 @@ pub fn poll_infantry_controls(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     buttons: Res<ButtonInput<MouseButton>>,
-    mouse_motion: Res<AccumulatedMouseMotion>,
+    mut look_lag: Local<super::sway::LookLag>,
     screens: Option<Res<ScreenStack>>,
     screen_state: Option<Res<Screen>>,
     cursor: Query<(&Window, &CursorOptions), With<PrimaryWindow>>,
@@ -455,6 +453,7 @@ pub fn poll_infantry_controls(
 
     // Do nothing while seated inside a vehicle (Slice 2 owns all controls & optics).
     if vehicle_ctrl.is_seated() {
+        *look_lag = Default::default();
         if world.medical.held.take().is_some()
             && let Some(mut conn) = world.connections.iter_mut().next()
         {
@@ -476,7 +475,9 @@ pub fn poll_infantry_controls(
             }
         }
         inf.med_inspect_open = false;
-        *world.inspect_target = None;
+        if inf.med_inspect_target.take().is_some() {
+            world_state.expect_medical_inspection(None);
+        }
         inf.using = None;
         inf.ads_held = false;
         inf.ads_progress_01 = 0.0;
@@ -684,7 +685,9 @@ pub fn poll_infantry_controls(
     let escape = keys.just_pressed(KeyCode::Escape);
     if local_id.is_none() || local_dead || escape || (inspect_toggle && inf.med_inspect_open) {
         inf.med_inspect_open = false;
-        *world.inspect_target = None;
+        if inf.med_inspect_target.take().is_some() {
+            world_state.expect_medical_inspection(None);
+        }
     } else if focused
         && !modal
         && inspect_toggle
@@ -700,8 +703,8 @@ pub fn poll_infantry_controls(
             && let Some(mut conn) = world.connections.iter_mut().next()
         {
             inf.med_inspect_open = true;
-            *world.inspect_target = target;
-            world_state.latest_medical_inspect = None;
+            inf.med_inspect_target = target;
+            world_state.expect_medical_inspection(target);
             let _ = send_sector0_client_message(
                 &mut conn,
                 &ClientMessage::MedicalSessionRequest(MedicalSessionRequestMsg {
@@ -845,12 +848,8 @@ pub fn poll_infantry_controls(
                     .get_string("sector0_item_id")?,
             ))
         });
-    let target = world.inspect_target.unwrap_or((0, local_id.unwrap_or(0)));
-    let inspected = target.0 == 0
-        || world_state
-            .latest_medical_inspect
-            .as_ref()
-            .is_some_and(|s| (s.target_kind, s.target_id) == target);
+    let target = inf.med_inspect_target.unwrap_or((0, local_id.unwrap_or(0)));
+    let inspected = target.0 == 0 || world_state.medical_inspect_for(target).is_some();
     let enabled = focused
         && !modal
         && !escape
@@ -898,16 +897,16 @@ pub fn poll_infantry_controls(
     let interactive =
         !screen_open && cursor_grabbed && !tactical.captures_input() && !inf.med_inspect_open;
 
-    // Mouse look sway lag.
-    if interactive && mouse_motion.delta.is_finite() {
-        inf.sway_lag_yaw_deg =
-            (inf.sway_lag_yaw_deg - mouse_motion.delta.x * 0.045).clamp(-4.5, 4.5);
-        inf.sway_lag_pitch_deg =
-            (inf.sway_lag_pitch_deg - mouse_motion.delta.y * 0.045).clamp(-3.5, 3.5);
-    }
-    let lag_decay = (-10.0 * dt).exp();
-    inf.sway_lag_yaw_deg *= lag_decay;
-    inf.sway_lag_pitch_deg *= lag_decay;
+    // Follow the effective view angle, including user sensitivity and zoom.
+    let look = world
+        .player_q
+        .iter()
+        .next()
+        .filter(|_| interactive && focused && !local_dead)
+        .map(|(tf, _)| [tf.rotation.yaw(), tf.rotation.pitch()]);
+    let [yaw_lag, pitch_lag] = look_lag.update(look, time.delta_secs());
+    inf.sway_lag_yaw_deg = yaw_lag;
+    inf.sway_lag_pitch_deg = pitch_lag;
 
     let player_info = world.player_q.iter().next().map(|(ptf, lm)| {
         let on_ground = lm.is_none_or(|m| m.0.body.flags.on_ground);

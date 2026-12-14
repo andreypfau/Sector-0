@@ -105,10 +105,8 @@ pub struct ExtractedTacticalHud {
     // Radio & EW.
     pub radio_panel_open: bool,
     pub ew_panel_open: bool,
-    pub radio_power: bool,
-    pub radio_squelch: bool,
+    pub(crate) radio_display: Option<super::radio_ui::Display>,
     pub radio_freq_khz: u32,
-    pub radio_vol_01: f32,
     pub radio_ptt: bool,
     pub radio_rx_active: bool,
     pub radio_jammer_01: f32,
@@ -196,9 +194,7 @@ pub(crate) fn draw_tactical_hud_2d(
         draw_artillery_tactical_map(b, t, w, h, clip_from_rel, cam_sec);
         return;
     }
-    if t.radio_panel_open {
-        draw_radio_panel(b, t, w, h);
-    } else if t.ew_panel_open {
+    if t.ew_panel_open {
         draw_ew_jammer_panel(b, t, w, h);
     }
     match t.gear_panel {
@@ -1766,66 +1762,6 @@ fn draw_artillery_tactical_map(
         let hovered = t.arty_cursor_px.is_some_and(|p| btn.rect.contains(p));
         draw_tactical_button(b, btn.rect, &btn.label, &btn.key_hint, btn.style, hovered);
     }
-}
-
-fn draw_radio_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h: f32) {
-    let pw = 384.0_f32;
-    let ph = 228.0_f32;
-    let ox = (w - pw) * 0.5;
-    let oy = super::radio_ew::radio_panel_top(h, ph);
-    let accent = [0.36, 0.96, 0.54, 0.95];
-    b.rect(ox, oy, pw, ph, [0.04, 0.05, 0.04, 0.90]);
-    b.rect_outline(ox, oy, pw, ph, 1.8, accent);
-    b.text(
-        ox + 14.0,
-        oy + 12.0,
-        1.7,
-        "ТАКТИЧЕСКАЯ РАЦИЯ    [F6]",
-        accent,
-    );
-    let pwr = if t.radio_power { "ВКЛ" } else { "ВЫКЛ" };
-    b.text(
-        ox + 14.0,
-        oy + 38.0,
-        2.1,
-        &format!("{:.3} МГЦ    {}", t.radio_freq_khz as f32 / 1000.0, pwr),
-        [0.90, 1.0, 0.86, 0.98],
-    );
-    b.text(
-        ox + 14.0,
-        oy + 66.0,
-        1.45,
-        &format!(
-            "ЗВУК {:.0}%  SQL {}  ГОВОРИТЬ [LALT]",
-            t.radio_vol_01 * 100.0,
-            if t.radio_squelch { "ON" } else { "OFF" }
-        ),
-        [0.78, 0.90, 0.82, 0.90],
-    );
-    draw_spectrum_widget(
-        b,
-        ox + 14.0,
-        oy + 92.0,
-        pw - 28.0,
-        88.0,
-        t.radio_spectrum.as_ref(),
-        t.radio_freq_khz,
-        accent,
-    );
-    b.text_centered(
-        ox + pw * 0.5,
-        oy + ph - 38.0,
-        1.25,
-        "[ЛКМ] ЧАСТОТА    [ПРОБЕЛ] ПИТАНИЕ",
-        [0.82, 0.94, 0.85, 0.98],
-    );
-    b.text_centered(
-        ox + pw * 0.5,
-        oy + ph - 21.0,
-        1.15,
-        "[Q] SQL    [S] СКАН    [ESC] ЗАКРЫТЬ",
-        [0.72, 0.82, 0.76, 0.88],
-    );
 }
 
 fn draw_ew_jammer_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h: f32) {

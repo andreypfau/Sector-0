@@ -294,6 +294,18 @@ enum QaCommand {
         #[serde(default = "default_neg_one")]
         preferred_mag_slot: i8,
     },
+    RadioPointer {
+        #[serde(default)]
+        cursor: Option<[f32;2]>,
+        #[serde(default)]
+        left: bool,
+        #[serde(default)]
+        right: bool,
+        #[serde(default)]
+        shift: bool,
+        #[serde(default)]
+        wheel: f32,
+    },
     RadioControl {
         #[serde(default)]
         freq_khz: Option<u32>,
@@ -520,6 +532,7 @@ struct QaStateResponse {
     artillery_tiles_cached: usize,
     artillery_solution_feasible: Option<bool>,
     cursor_grabbed: bool,
+    radio_panel: serde_json::Value,
     radio_freq_khz: u32,
     radio_power: bool,
     radio_mic_ready: bool,
@@ -1115,6 +1128,7 @@ fn process_qa_requests(
                         .iter()
                         .next()
                         .is_some_and(|(_, _, c)| c.grab_mode != CursorGrabMode::None),
+                    radio_panel: infantry.radio.qa_panel(),
                     radio_freq_khz: infantry.radio.handheld_freq_khz,
                     radio_power: infantry.radio.handheld_power,
                     radio_mic_ready: infantry.radio.mic_device_name.is_some(),
@@ -2015,6 +2029,16 @@ fn process_qa_requests(
                     }
                 } else {
                     qa_err("not connected")
+                }
+            }
+            QaCommand::RadioPointer { cursor, left, right, shift, wheel } => {
+                if !wheel.is_finite() || cursor.is_some_and(|p| !Vec2::from_array(p).is_finite()) {
+                    qa_err("non-finite radio input".to_owned())
+                } else {
+                    infantry.radio.qa_input=cursor.map(|xy| crate::tactical::radio_ew::RadioPointer {
+                        cursor: Vec2::from_array(xy), left, right, shift, wheel: wheel.clamp(-120.,120.),
+                    });
+                    r#"{"ok":true}"#.to_owned()
                 }
             }
             QaCommand::RadioControl {
