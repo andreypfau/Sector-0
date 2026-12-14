@@ -174,7 +174,11 @@ impl Cache {
         if self.sampled.is_none_or(|(last, time)| {
             let age = now - time;
             !(0.0..0.5).contains(&age)
-                || (age >= 0.06 && (self.dirty || last.distance_squared(ear) > 0.16))
+                // An ear can clear a doorway or a low wall in less than 40 cm.
+                || (age >= 0.06
+                    && (self.dirty
+                        || last.floor() != ear.floor()
+                        || last.distance_squared(ear) > 0.16))
         }) {
             self.room = probe(ear, yaw, material);
             self.sampled = Some((ear, now));
@@ -441,6 +445,9 @@ impl Effect for Response {
 }
 
 #[cfg(test)]
+mod passage;
+
+#[cfg(test)]
 mod tests {
     use super::super::*;
     use super::propagation::capture::Capture;
@@ -494,6 +501,19 @@ mod tests {
         assert!(small.tail > soft.tail && small.taps[0].gain > soft.taps[0].gain);
         assert!(hangar.feedback > small.feedback && hangar.feedback < 1.);
         assert!(small.taps.iter().map(|t| t.gain).sum::<f32>() < 0.45);
+    }
+
+    #[test]
+    fn short_step_past_a_door_jamb_refreshes_the_probe_after_the_budget_interval() {
+        let mut cache = Cache::default();
+        let jamb = |p: IVec3| (p.x == 3 && p.z == 0).then_some("stone");
+        let outside = DVec3::new(0.5, 1.5, 0.96);
+        let inside = DVec3::new(0.5, 1.5, 1.04);
+        let closed = cache.sample(0., outside, 0., jamb);
+        assert!(closed.taps[0].gain > 0.);
+        cache.sample(0.02, inside, 0., |_| panic!("probe exceeded budget"));
+        let clear = cache.sample(0.07, inside, 0., jamb);
+        assert_eq!(clear.taps[0].gain, 0.);
     }
 
     #[test]

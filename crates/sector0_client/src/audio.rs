@@ -1,4 +1,5 @@
 mod environment;
+mod listener;
 mod propagation;
 
 use mcrs_minecraft_block::definition::Blocks;
@@ -1191,15 +1192,10 @@ fn watch_tactical_and_medical_loops(
     mut changes: MessageReader<mcrs_minecraft_client_world::column_change::ColumnChange>,
     preview: Option<Res<AcousticPreview>>,
     mut field: Local<propagation::Field>,
-    listeners: Query<
-        &mcrs_minecraft_engine_world::entity::physics::Transform,
-        With<mcrs_minecraft_client_world::player::Player>,
-    >,
-    ctrl: Option<Res<VehicleControlState>>,
+    ears: listener::Listener,
     world_state: Res<Sector0ClientWorldState>,
     uav: Option<Res<UavControlState>>,
     radio: Option<Res<RadioEwState>>,
-    inf: Option<Res<InfantryControlState>>,
     joined: Query<&JoinedGame>,
     audio_res: Res<KiraAudioState>,
     mut metrics: ResMut<AudioMetrics>,
@@ -1245,14 +1241,7 @@ fn watch_tactical_and_medical_loops(
         &mut metrics,
     );
     inner.tactical_loops.uav_prop = uav_h;
-    let listener = listeners
-        .iter()
-        .next()
-        .filter(|_| uav_spec.is_empty() && !joined.is_empty())
-        .map(|tf| {
-            let p = tf.translation;
-            (glam::DVec3::new(p.x, p.y + 1.62, p.z), tf.rotation.yaw())
-        });
+    let listener = ears.pose().filter(|_| uav_spec.is_empty() && !joined.is_empty());
     let terrain = propagation::Terrain(columns.as_deref().zip(blocks.as_deref()));
     let now = time.elapsed_secs_f64();
     if let Some(room) = &mut inner.room {
@@ -1291,7 +1280,7 @@ fn watch_tactical_and_medical_loops(
             now,
             ear,
             yaw,
-            ctrl.as_deref().is_some_and(VehicleControlState::is_seated),
+            ears.seated(),
             |a, b| terrain.cover(a, b),
         )
     } else {
@@ -1329,6 +1318,7 @@ fn watch_tactical_and_medical_loops(
     inner.tactical_loops.ew_hum = ew_h;
 
     // 3. Infantry NVG transformer hum.
+    let inf = ears.infantry;
     let nvg_gain = if inf.as_deref().is_some_and(|i| i.infantry_nvg_active) {
         0.14
     } else {
@@ -1406,12 +1396,8 @@ fn drain_sound_requests(
     mut voices: Local<HashMap<(u32, u16), StaticSoundHandle>>,
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
-    ctrl: Option<Res<VehicleControlState>>,
+    ears: listener::Listener,
     mut spatial: MessageReader<SpatialSound>,
-    listeners: Query<
-        &mcrs_minecraft_engine_world::entity::physics::Transform,
-        With<mcrs_minecraft_client_world::player::Player>,
-    >,
     mut requests: MessageReader<PlaySoundRequest>,
     mut pcm_requests: MessageReader<PlayPcmFrameRequest>,
     audio_res: Res<KiraAudioState>,
@@ -1446,28 +1432,22 @@ fn drain_sound_requests(
         {
             continue;
         }
-        let Some(tf) = listeners.iter().next() else {
+        let Some((ear, yaw)) = ears.pose() else {
             continue;
         };
-        let p = tf.translation;
-        let offset = event.pos - glam::DVec3::new(p.x, p.y + 1.62, p.z);
+        let offset = event.pos - ear;
         let d = offset.length() as f32;
         if d >= 28.
             || !d.is_finite()
-            || !tf.rotation.yaw().is_finite()
             || !event.gain.is_finite()
             || event.gain <= 0.
         {
             continue;
         }
-        let pan = propagation::pan(offset, tf.rotation.yaw());
+        let pan = propagation::pan(offset, yaw);
         let terrain = propagation::Terrain(columns.as_deref().zip(blocks.as_deref()));
-        let cover = terrain.cover(event.pos - offset, event.pos);
-        let mix = propagation::path(
-            d,
-            cover,
-            ctrl.as_deref().is_some_and(VehicleControlState::is_seated),
-        );
+        let cover = terrain.cover(ear, event.pos);
+        let mix = propagation::path(d, cover, ears.seated());
         let gain = event.gain * mix.gain * (1. - d / 28.).powi(2);
         if let Some(clip) = load_or_cache_clip(&mut audio, event.clip, &mut metrics) {
             let clip = clip
