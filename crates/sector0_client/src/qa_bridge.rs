@@ -75,6 +75,29 @@ use crate::vehicle::control::{
     sync_player_look_to_server,
 };
 
+/// Optional local flat-world preview, in blocks above the test ground at -60.
+/// No network messages or changes to the player's position.
+#[derive(Debug, Deserialize)]
+#[serde(try_from = "[f64; 4]")]
+struct FlatCameraPose([f64; 4]);
+
+impl TryFrom<[f64; 4]> for FlatCameraPose {
+    type Error = &'static str;
+
+    fn try_from(pose: [f64; 4]) -> Result<Self, Self::Error> {
+        let [x, height, z, down] = pose;
+        if x.abs() <= 256.
+            && z.abs() <= 256.
+            && (1.0..=256.).contains(&height)
+            && (0.0..=89.9).contains(&down)
+        {
+            Ok(Self(pose))
+        } else {
+            Err("invalid flat preview pose [x, height, z, downward degrees]")
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum QaCommand {
@@ -260,6 +283,8 @@ enum QaCommand {
         tablet: Option<bool>,
         #[serde(default)]
         hide_telemetry: bool,
+        #[serde(default)]
+        flat_pose: Option<FlatCameraPose>,
     },
     SetArtilleryPreview {
         open: bool,
@@ -1917,6 +1942,7 @@ fn process_qa_requests(
                 zoom_idx,
                 tablet,
                 hide_telemetry,
+                flat_pose,
             } => {
                 if let Some(tb) = tablet {
                     infantry.uav.tablet_open = tb;
@@ -1929,7 +1955,15 @@ fn process_qa_requests(
                     } else {
                         let fl = flir.unwrap_or(false);
                         let jm = jammer.unwrap_or(0.0);
-                        let (rec, tel) = sample_qa_uav_preview(&sid, fl, jm);
+                        let (mut rec, mut tel) = sample_qa_uav_preview(&sid, fl, jm);
+                        if let Some(FlatCameraPose([x, height, z, down])) = flat_pose {
+                            rec.pos = [x, height - 60., z];
+                            rec.prev_pos = rec.pos;
+                            rec.vel = [0.; 3];
+                            rec.gimbal_pitch_rad = -(down as f32).to_radians();
+                            tel.agl_altitude_m = height as f32;
+                            tel.optical_lock_vehicle_id = 0;
+                        }
                         infantry.uav.live_feed_uav_id = Some(rec.uav_id);
                         infantry.uav.flir_active = fl;
                         infantry.uav.zoom_index = zoom_idx.unwrap_or(0);
@@ -2712,6 +2746,20 @@ mod tests {
             assert!((total - 24_f32).abs() < 0.002);
             assert!(trace.rows.len().abs_diff(4 * hz) <= 1);
             assert!(trace.done());
+        }
+    }
+
+    #[test]
+    fn flat_camera_fixture_rejects_out_of_scene_poses() {
+        for pose in ["[0,-1,0,45]", "[600,8,2,20]", "[0,2,0,180]", "[0,3]"] {
+            let msg = format!(r#"{{"op":"set_uav_preview","spec_id":"mavic_3t","flat_pose":{pose}}}"#);
+            assert!(serde_json::from_str::<QaCommand>(&msg).is_err(), "{pose}");
+        }
+        for msg in [
+            r#"{"op":"set_uav_preview","spec_id":"mavic_3t"}"#,
+            r#"{"op":"set_uav_preview","spec_id":"mavic_3t","flat_pose":[32.2,75,-12,89]}"#,
+        ] {
+            assert!(serde_json::from_str::<QaCommand>(msg).is_ok());
         }
     }
 
