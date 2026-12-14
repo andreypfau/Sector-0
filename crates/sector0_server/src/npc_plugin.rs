@@ -27,9 +27,9 @@ use sector0_medical::{
 };
 use sector0_protocol::limits::MAX_RAGDOLL_NPCS;
 use sector0_protocol::messages::{
-    NPC_AI_FLAG_AIMING, NPC_AI_FLAG_CROUCHING, NPC_AI_FLAG_FIRING, NPC_AI_FLAG_LIMPING,
-    NPC_AI_FLAG_RELOADING, NPC_AI_FLAG_SPRINTING, NPC_HELMET_VISUAL_6B47, NPC_HELMET_VISUAL_FAST,
-    NPC_HELMET_VISUAL_NONE,
+    NPC_AI_FLAG_AIMING, NPC_AI_FLAG_CROUCHING, NPC_AI_FLAG_DOWNED, NPC_AI_FLAG_FIRING,
+    NPC_AI_FLAG_LIMPING, NPC_AI_FLAG_RELOADING, NPC_AI_FLAG_SPRINTING, NPC_HELMET_VISUAL_6B47,
+    NPC_HELMET_VISUAL_FAST, NPC_HELMET_VISUAL_NONE,
     NPC_VEST_VISUAL_6B45, NPC_VEST_VISUAL_JPC, NPC_VEST_VISUAL_NONE, NPC_WEAPON_VISUAL_AK12,
     NPC_WEAPON_VISUAL_AWM, NPC_WEAPON_VISUAL_DEAGLE, NPC_WEAPON_VISUAL_GLOCK17,
     NPC_WEAPON_VISUAL_M4A1, NPC_WEAPON_VISUAL_NONE, NPC_WEAPON_VISUAL_SVDS, NpcPosture,
@@ -44,7 +44,7 @@ use crate::add_dimension_scoped_plugin;
 use crate::destruct_plugin::{TickBrokenBlocks, is_block_solid, is_pos_chunk_loaded};
 use crate::intel_plugin::TEAM_ENEMY;
 use crate::medical_plugin::PlayerMedical;
-use crate::net_bridge::{broadcast_sector0, send_sector0_to_player};
+use crate::net_bridge::broadcast_sector0;
 use crate::vehicle_plugin::{
     BARREL_COLLISION_RADIUS_M, BARREL_ENTITY_HALF_Y_M, BarrelSweepSegment, McrsWorldVoxelQuery,
     NextIds, Vehicle, VehicleCatalog, closest_point_on_segment_xz, vehicle_barrel_sweep_segment,
@@ -54,6 +54,8 @@ use crate::weapon_plugin::{
     ActiveSmallArmsBullet, BULLET_MAX_AGE_S, NpcBulletSource, PlayerWeaponRuntime,
     SHOT_BROADCAST_RANGE_M, WeaponServerRegistry, broadcast_within_range, weapon_kind_wire,
 };
+
+mod fall;
 
 const FIXED_TICK_DT_S: f32 = 0.05;
 const GRAVITY_MPS2: f32 = 9.81;
@@ -607,6 +609,10 @@ impl RagdollNpc {
         matches!(self.medical.life_state, LifeState::Downed { .. })
     }
 
+    fn can_steer(&self) -> bool {
+        self.posture == NpcPosture::Standing && self.medical.life_state == LifeState::Alive
+    }
+
     pub fn is_dead(&self) -> bool {
         self.medical.life_state == LifeState::Dead
             || matches!(
@@ -626,9 +632,12 @@ impl RagdollNpc {
                 }
             }
             LifeState::Downed { .. } => {
-                if !self.is_dead() && self.posture != NpcPosture::KnockedDown {
-                    self.posture = NpcPosture::KnockedDown;
-                    self.anim_progress = 0.0;
+                // A temporary knockdown can become medically Downed without a pose change.
+                if !self.is_dead()
+                    && (self.posture != NpcPosture::KnockedDown
+                        || self.ai_flags & NPC_AI_FLAG_DOWNED == 0)
+                {
+                    self.set_fallen_posture(NpcPosture::KnockedDown);
                     self.bump_event();
                 }
             }
@@ -637,9 +646,7 @@ impl RagdollNpc {
                     self.posture,
                     NpcPosture::DeadIntact | NpcPosture::DeadCrushed | NpcPosture::DeadTornOpen
                 ) {
-                    self.posture = NpcPosture::DeadIntact;
-                    self.anim_progress = 0.0;
-                    self.corpse_age_s = 0.0;
+                    self.set_fallen_posture(NpcPosture::DeadIntact);
                     self.bump_event();
                 }
             }
@@ -664,7 +671,24 @@ impl RagdollNpc {
     }
 
     pub fn bump_event(&mut self) {
+        if self.can_steer() {
+            // A revive or debug heal reuses this entity. Only a new life resets its clocks.
+            self.anim_progress = 0.0;
+            self.corpse_age_s = 0.0;
+            self.ai_flags &= !NPC_AI_FLAG_DOWNED;
+        } else {
+            self.ai.actively_steering = false;
+            self.ai_flags = self.downed_flag();
+        }
         self.event_seq = self.event_seq.wrapping_add(1);
+    }
+
+    fn downed_flag(&self) -> u8 {
+        if self.posture == NpcPosture::KnockedDown && self.npc_is_downed() {
+            NPC_AI_FLAG_DOWNED
+        } else {
+            0
+        }
     }
 
     pub fn to_entry(&self) -> RagdollNpcEntry {
@@ -698,10 +722,10 @@ impl RagdollNpc {
             } else {
                 self.weapon_visual_id
             },
-            ai_flags: if self.posture == NpcPosture::Standing && !self.is_dead() {
-                self.ai_flags
+            ai_flags: if self.can_steer() {
+                self.ai_flags & !NPC_AI_FLAG_DOWNED
             } else {
-                0
+                self.downed_flag()
             },
         }
     }
@@ -715,11 +739,7 @@ impl Plugin for Sector0NpcPlugin {
         add_dimension_scoped_plugin(app, self.clone(), |sub_app| {
             sub_app.add_systems(
                 FixedUpdate,
-                (
-                    send_existing_npcs_to_joined_players,
-                    step_npc_tactical_ai,
-                    step_ragdoll_npcs,
-                )
+                (step_npc_tactical_ai, step_ragdoll_npcs)
                     .chain()
                     .in_set(TickSet::Simulate)
                     .after(crate::destruct_plugin::process_explosions),
@@ -1027,7 +1047,6 @@ pub fn apply_projectile_hit_to_npc(
         npc.lean_dir_rad = angle_of_xz(final_dir);
         npc.impulse = impulse;
         npc.vel = impulse;
-        npc.corpse_age_s = 0.0;
         npc.bump_event();
         return;
     }
@@ -1153,7 +1172,6 @@ pub fn apply_projectile_hit_to_npc(
         npc.lean_dir_rad = angle_of_xz(final_dir);
         npc.impulse = impulse;
         npc.vel = impulse;
-        npc.corpse_age_s = 0.0;
         npc.bump_event();
         return;
     }
@@ -1238,7 +1256,6 @@ pub fn apply_projectile_hit_to_npc(
     npc.vel = clamp_vec3_len(npc.vel + impulse, 3.5);
     match outcome.life_state {
         LifeState::Dead => {
-            npc.corpse_age_s = 0.0;
             npc.lean_dir_rad = angle_of_xz(final_fall_dir);
             if !npc.is_dead()
                 || !matches!(
@@ -1246,14 +1263,12 @@ pub fn apply_projectile_hit_to_npc(
                     NpcPosture::DeadIntact | NpcPosture::DeadCrushed | NpcPosture::DeadTornOpen
                 )
             {
-                npc.posture = NpcPosture::DeadIntact;
-                npc.anim_progress = 0.0;
+                npc.set_fallen_posture(NpcPosture::DeadIntact);
             }
         }
         LifeState::Downed { .. } => {
-            npc.posture = NpcPosture::KnockedDown;
+            npc.set_fallen_posture(NpcPosture::KnockedDown);
             npc.lean_dir_rad = angle_of_xz(final_fall_dir);
-            npc.anim_progress = 0.0;
         }
         LifeState::Alive => {}
     }
@@ -1408,14 +1423,11 @@ pub fn apply_shrapnel_hit_to_npc_armored(
     npc.vel = clamp_vec3_len(npc.vel + impulse, 3.5);
     match outcome.life_state {
         LifeState::Dead => {
-            npc.posture = NpcPosture::DeadIntact;
-            npc.anim_progress = 0.0;
+            npc.set_fallen_posture(NpcPosture::DeadIntact);
             npc.lean_dir_rad = angle_of_xz(final_fall_dir);
-            npc.corpse_age_s = 0.0;
         }
         LifeState::Downed { .. } => {
-            npc.posture = NpcPosture::KnockedDown;
-            npc.anim_progress = 0.0;
+            npc.set_fallen_posture(NpcPosture::KnockedDown);
             npc.lean_dir_rad = angle_of_xz(final_fall_dir);
         }
         LifeState::Alive => {}
@@ -1523,7 +1535,6 @@ pub fn apply_blast_splash_to_npc_with_tnt(
         npc.lean_dir_rad = angle_of_xz(horiz_dir);
         npc.impulse = impulse;
         npc.vel = impulse;
-        npc.corpse_age_s = 0.0;
         npc.bump_event();
     } else if tnt_eq_kg.is_some()
         && occluding_voxels == 0
@@ -1551,13 +1562,11 @@ pub fn apply_blast_splash_to_npc_with_tnt(
         };
         npc.medical.life_state = LifeState::Dead;
         npc.medical.recompute_modifiers();
-        npc.posture = NpcPosture::DeadTornOpen;
+        npc.set_fallen_posture(NpcPosture::DeadTornOpen);
         npc.destroyed_zones_mask |= sever_mask;
-        npc.anim_progress = 0.0;
         npc.lean_dir_rad = angle_of_xz(horiz_dir);
         npc.impulse = impulse;
         npc.vel = impulse;
-        npc.corpse_age_s = 0.0;
         npc.bump_event();
     } else if eff_dist < mid_radius {
         let t = 1.0 - (eff_dist / mid_radius.max(0.1)).clamp(0.0, 1.0);
@@ -1569,9 +1578,7 @@ pub fn apply_blast_splash_to_npc_with_tnt(
         npc.lean_dir_rad = angle_of_xz(horiz_dir);
         npc.impulse = impulse;
         npc.vel = impulse;
-        if npc.is_dead() {
-            npc.corpse_age_s = 0.0;
-        } else {
+        if !npc.is_dead() {
             let total_dmg = (blast_power * (22.0 + 42.0 * t) * los_mult).clamp(15.0, 260.0);
             const SHARES: [(BodyZone, f32); 6] = [
                 (BodyZone::LeftLeg, 0.10),
@@ -1597,7 +1604,7 @@ pub fn apply_blast_splash_to_npc_with_tnt(
             );
             match outcome.life_state {
                 LifeState::Dead => {
-                    npc.posture = match outcome.ragdoll {
+                    let posture = match outcome.ragdoll {
                         Some(DismembermentKind::Crushed) => NpcPosture::DeadCrushed,
                         Some(DismembermentKind::ZoneDestroyed(z)) => {
                             npc.destroyed_zones_mask |= 1_u8 << z.wire_index();
@@ -1609,13 +1616,11 @@ pub fn apply_blast_splash_to_npc_with_tnt(
                         }
                         _ => NpcPosture::DeadIntact,
                     };
-                    npc.anim_progress = 0.0;
-                    npc.corpse_age_s = 0.0;
+                    npc.set_fallen_posture(posture);
                 }
                 LifeState::Downed { .. } | LifeState::Alive => {
-                    npc.posture = NpcPosture::KnockedDown;
+                    npc.set_fallen_posture(NpcPosture::KnockedDown);
                     npc.get_up_timer_s = KNOCKDOWN_GET_UP_DELAY_S;
-                    npc.anim_progress = 0.0;
                 }
             }
         }
@@ -1784,32 +1789,6 @@ impl VehicleFootprint {
             (horiz + glam::Vec3::Y * 0.28).normalize()
         } else {
             glam::Vec3::new(if is_left_track { -1.0 } else { 1.0 }, 0.28, 0.0).normalize()
-        }
-    }
-}
-
-fn send_existing_npcs_to_joined_players(
-    joined: Query<&Owner, (With<Player>, Added<Player>)>,
-    npcs: Query<&RagdollNpc>,
-    mut packets: MessageWriter<OutboundPlayerPacket>,
-) {
-    if joined.is_empty() {
-        return;
-    }
-    let mut entries: Vec<RagdollNpcEntry> = npcs.iter().map(RagdollNpc::to_entry).collect();
-    if entries.is_empty() {
-        return;
-    }
-    entries.sort_by_key(|e| e.npc_id);
-    for &Owner(session) in &joined {
-        for chunk in entries.chunks(MAX_RAGDOLL_NPCS) {
-            send_sector0_to_player(
-                &mut packets,
-                session,
-                &ServerMessage::RagdollNpcBatch(RagdollNpcBatchMsg {
-                    npcs: chunk.to_vec(),
-                }),
-            );
         }
     }
 }
@@ -2777,7 +2756,7 @@ pub fn step_npc_tactical_ai(
     }
     let mut allies: Vec<AllySnap> = Vec::new();
     for (_, npc) in &npcs {
-        if npc.is_dead() || !npc.ai.enabled {
+        if !npc.can_steer() || !npc.ai.enabled {
             continue;
         }
         let shared = npc
@@ -2795,8 +2774,9 @@ pub fn step_npc_tactical_ai(
 
     for (npc_entity, mut npc) in &mut npcs {
         npc.ai.actively_steering = false;
-        if !npc.ai.enabled || npc.is_dead() || npc.posture != NpcPosture::Standing {
-            npc.ai_flags = 0;
+        if !npc.ai.enabled || !npc.can_steer() {
+            // Clear steering actions but retain the last announced medical state.
+            npc.ai_flags &= NPC_AI_FLAG_DOWNED;
             continue;
         }
         if !view
@@ -3421,6 +3401,7 @@ pub fn step_ragdoll_npcs(
     // Strictly immutable Vehicle query enforces one-way mass coupling: NPCs NEVER alter tank physics.
     vehicles: Query<&Vehicle>,
     players: Query<&Owner, With<Player>>,
+    joined: Query<(), (With<Owner>, Added<Player>)>,
     mut npcs: Query<(Entity, &mut RagdollNpc)>,
     mut commands: Commands,
     mut packets: MessageWriter<OutboundPlayerPacket>,
@@ -3479,15 +3460,13 @@ pub fn step_ragdoll_npcs(
     let mut active_entries: Vec<RagdollNpcEntry> = Vec::new();
 
     for (entity, mut npc) in &mut npcs {
-        // Freeze NPCs over unloaded chunks so they never fall into the void when players fly away.
-        if !view
+        let loaded = view
             .as_ref()
-            .is_some_and(|v| is_pos_chunk_loaded(v, npc.pos))
-        {
-            active_entries.push(npc.to_entry());
-            continue;
+            .is_some_and(|v| is_pos_chunk_loaded(v, npc.pos));
+        if npc.medical.life_state != LifeState::Alive {
+            npc.sync_posture_from_medical();
         }
-        if !npc.is_dead() {
+        if !npc.is_dead() && (loaded || npc.npc_is_downed()) {
             let prev_life = npc.medical.life_state;
             let activity = if (npc.ai_flags & NPC_AI_FLAG_SPRINTING) != 0 {
                 ActivityLevel::Sprint
@@ -3505,20 +3484,33 @@ pub fn step_ragdoll_npcs(
                 }
             });
             if let Some(kind) = died_kind {
-                npc.corpse_age_s = 0.0;
-                npc.posture = match kind {
+                let posture = match kind {
                     DismembermentKind::IntactRagdoll => NpcPosture::DeadIntact,
                     DismembermentKind::Crushed => NpcPosture::DeadCrushed,
                     DismembermentKind::ZoneDestroyed(_) | DismembermentKind::FullBlastScatter => {
                         NpcPosture::DeadTornOpen
                     }
                 };
-                npc.anim_progress = 0.0;
+                npc.set_fallen_posture(posture);
                 npc.bump_event();
             } else if npc.medical.life_state != prev_life {
                 npc.sync_posture_from_medical();
             }
         }
+        // Freeze movement in unloaded chunks, but keep the existing downed and despawn clocks.
+        if npc.is_dead() {
+            npc.corpse_age_s += dt;
+            if npc.corpse_age_s >= CORPSE_LIFETIME_S {
+                despawned_ids.push(npc.npc_id);
+                commands.entity(entity).despawn();
+                continue;
+            }
+        }
+        if !loaded {
+            active_entries.push(npc.to_entry());
+            continue;
+        }
+        let probe_support = blocks_broken || periodic_ground_probe || !footprints.is_empty();
         match npc.posture {
             NpcPosture::Standing | NpcPosture::Leaning => {
                 let needs_motion = npc.posture == NpcPosture::Leaning
@@ -3787,7 +3779,7 @@ pub fn step_ragdoll_npcs(
                 }
             }
             NpcPosture::KnockedDown => {
-                let ground_y = integrate_npc_ground_motion(&mut npc, voxel_query.as_ref(), dt, 6.5);
+                let ground_y = npc.step_fallen_root(voxel_query.as_ref(), probe_support, dt);
                 let dir = lean_dir_vec(npc.lean_dir_rad);
                 let head_world = npc.pos + (dir * HEAD_OFFSET_ALONG_LEAN_M).as_dvec3();
                 let torso_world = npc.pos + (dir * TORSO_OFFSET_ALONG_LEAN_M).as_dvec3();
@@ -3930,16 +3922,7 @@ pub fn step_ragdoll_npcs(
                 }
             }
             NpcPosture::DeadIntact | NpcPosture::DeadCrushed | NpcPosture::DeadTornOpen => {
-                let needs_dead_motion = npc.vel.length_squared() > 1e-4
-                    || npc.corpse_age_s < 1.5
-                    || !footprints.is_empty()
-                    || blocks_broken
-                    || periodic_ground_probe;
-                let ground_y = if needs_dead_motion {
-                    integrate_npc_ground_motion(&mut npc, voxel_query.as_ref(), dt, 7.5)
-                } else {
-                    Some(npc.pos.y)
-                };
+                let ground_y = npc.step_fallen_root(voxel_query.as_ref(), probe_support, dt);
                 let head_intact = (npc.destroyed_zones_mask & ZONE_BIT_HEAD) == 0;
                 let torso_intact =
                     (npc.destroyed_zones_mask & (ZONE_BIT_THORAX | ZONE_BIT_STOMACH)) == 0;
@@ -4040,13 +4023,6 @@ pub fn step_ragdoll_npcs(
                         }
                     }
                 }
-
-                npc.corpse_age_s += dt;
-                if npc.corpse_age_s >= CORPSE_LIFETIME_S {
-                    despawned_ids.push(npc.npc_id);
-                    commands.entity(entity).despawn();
-                    continue;
-                }
             }
         }
 
@@ -4092,7 +4068,8 @@ pub fn step_ragdoll_npcs(
         }
         let changed = h != *last_batch_hash;
         let heartbeat_due = tick_seq.is_multiple_of(20);
-        if changed || heartbeat_due {
+        // A join (including re-entering this dimension) gets the same post-step snapshot once.
+        if changed || heartbeat_due || !joined.is_empty() {
             *last_batch_hash = h;
             for chunk in active_entries.chunks(MAX_RAGDOLL_NPCS) {
                 broadcast_sector0(
@@ -4106,6 +4083,9 @@ pub fn step_ragdoll_npcs(
         }
     }
 }
+
+#[cfg(test)]
+mod motion_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4325,9 +4305,13 @@ mod tests {
         let mut corpse = RagdollNpc::new(41, glam::DVec3::new(5.0, -60.0, 0.0), 0.0);
         corpse.medical.life_state = LifeState::Dead;
         corpse.posture = NpcPosture::DeadIntact;
+        corpse.corpse_age_s = 12.0;
+        corpse.anim_progress = 1.0;
         corpse.event_seq = 4;
         apply_blast_splash_to_npc(&mut corpse, center, 6.0, 3.5, 0);
         assert_eq!(corpse.posture, NpcPosture::DeadIntact);
+        assert_eq!(corpse.corpse_age_s, 12.0);
+        assert_eq!(corpse.anim_progress, 1.0);
         assert_eq!(corpse.event_seq, 5);
         assert!(corpse.impulse.length() >= 5.0);
     }

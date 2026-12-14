@@ -157,10 +157,6 @@ impl PeerDraw {
             push(&self.skin.key, 0x8100_0000, hull, &body);
             return None;
         }
-        if let Some(bones) = &self.fallen {
-            push(&self.skin.key, 0x8c00_0000, root, bones.as_ref());
-            return None;
-        }
         let operator = self.pose.operator;
         let mut equipment = |body: &avatar::Palette| {
             super::medicine::visit_layers(self.pose, |zone, key, w| {
@@ -202,6 +198,11 @@ impl PeerDraw {
                 );
             }
         };
+        if let Some(bones) = &self.fallen {
+            equipment(bones);
+            push(&self.skin.key, 0x8c00_0000, root, bones.as_ref());
+            return None;
+        }
         if let Some(action) = self.pose.treatment {
             let (mut body, prop) = action.solve(self.pose, self.skin.slim);
             if matches!(view, local::View::First { .. }) {

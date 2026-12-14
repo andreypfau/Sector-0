@@ -1,0 +1,666 @@
+//! Server NPCs never enter the native player entity table. Keep a single rig
+//! per NPC, including during recovery, to avoid a standing duplicate.
+use super::super::{avatar, local, peer, pose};
+use super::{
+    PeerDraw, Pose, Sector0ClientWorldState, Skin, landing, sample_voxel_light, solver, terrain,
+};
+use crate::infantry::catalog::ClientWeaponCatalog;
+use crate::render::vfx_pass::Sector0VfxPool;
+use bevy::prelude::{MessageWriter, Res, ResMut, Resource, Time};
+use glam::{DVec3, Mat4, Quat, Vec3};
+use mcrs_minecraft_block::definition::Blocks;
+use mcrs_minecraft_client_world::column_store::ColumnStore;
+use mcrs_minecraft_volume::BlockVolume;
+use mcrs_voxel::BlockPos;
+use sector0_protocol::messages::{
+    NPC_AI_FLAG_AIMING, NPC_AI_FLAG_CROUCHING, NPC_AI_FLAG_DOWNED, NPC_AI_FLAG_LIMPING,
+    NPC_AI_FLAG_SPRINTING, NPC_HELMET_VISUAL_6B47, NPC_HELMET_VISUAL_FAST, NPC_VEST_VISUAL_6B45,
+    NPC_VEST_VISUAL_JPC, NPC_WEAPON_VISUAL_AK12, NPC_WEAPON_VISUAL_AWM, NPC_WEAPON_VISUAL_DEAGLE,
+    NPC_WEAPON_VISUAL_GLOCK17, NPC_WEAPON_VISUAL_M4A1, NPC_WEAPON_VISUAL_SVDS, NpcPosture,
+    RagdollNpcEntry,
+};
+use std::collections::BTreeMap;
+use std::f32::consts::{PI, TAU};
+
+#[derive(Resource, Default)]
+pub(crate) struct Actors {
+    live: BTreeMap<u32, Actor>,
+    skin: Option<Skin>,
+    dimension: String,
+}
+
+struct Actor {
+    msg: RagdollNpcEntry,
+    pos: DVec3,
+    yaw: f32,
+    visible: bool,
+    pose: Pose,
+    feet: peer::Footwork,
+    fall: Option<Fall>,
+    generation: u32,
+}
+
+struct Fall {
+    body: solver::Body,
+    landing: landing::Landing,
+    downed: bool,
+    next_reaction: u8,
+    late: bool,
+    recovering: Option<avatar::Palette>,
+    rise: f32,
+}
+
+fn uniform() -> Option<Skin> {
+    let bytes = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../client/src/main/resources/assets/sector0/textures/entity/npc_soldier_military.png"
+    ));
+    let image = image::load_from_memory(bytes).ok()?.into_rgba8();
+    (image.dimensions() == (64, 64)).then(|| Skin {
+        slim: false,
+        key: "skin:sector0:npc_soldier_military".into(),
+        pixels: image.into_raw().into(),
+    })
+}
+
+fn display_keys(e: &RagdollNpcEntry) -> ([String; 3], &'static str) {
+    let helmet = match e.helmet_visual_id {
+        NPC_HELMET_VISUAL_6B47 => "gear:helmet_6b47",
+        NPC_HELMET_VISUAL_FAST => "gear:helmet_opscore_fast",
+        _ => "",
+    };
+    let vest = match e.vest_visual_id {
+        NPC_VEST_VISUAL_6B45 => "gear:vest_6b45",
+        NPC_VEST_VISUAL_JPC => "gear:vest_jpc_avs",
+        _ => "",
+    };
+    let held = match e.weapon_visual_id {
+        NPC_WEAPON_VISUAL_AK12 => "ak12_2023",
+        NPC_WEAPON_VISUAL_M4A1 => "m4a1_block2",
+        NPC_WEAPON_VISUAL_AWM => "awm_338",
+        NPC_WEAPON_VISUAL_SVDS => "svds",
+        NPC_WEAPON_VISUAL_GLOCK17 => "glock17",
+        NPC_WEAPON_VISUAL_DEAGLE => "deagle_50",
+        _ => "",
+    };
+    ([helmet.into(), vest.into(), String::new()], held)
+}
+
+fn is_dead(e: &RagdollNpcEntry) -> bool {
+    matches!(
+        e.posture,
+        NpcPosture::DeadIntact | NpcPosture::DeadCrushed | NpcPosture::DeadTornOpen
+    )
+}
+
+impl Actor {
+    fn new(msg: RagdollNpcEntry) -> Self {
+        Self {
+            pos: DVec3::from_array(msg.pos),
+            yaw: PI + msg.yaw_rad,
+            msg,
+            pose: Pose::default(),
+            visible: false,
+            feet: Default::default(),
+            fall: None,
+            generation: 0,
+        }
+    }
+    fn update(&mut self, e: RagdollNpcEntry, dt: f32, visible: bool) {
+        let target = DVec3::from_array(e.pos);
+        let last = self.msg;
+        let interrupted = if (is_dead(&e) || e.posture == NpcPosture::KnockedDown)
+            && self.fall.as_ref().is_some_and(|f| f.recovering.is_some())
+        {
+            self.palette()
+        } else {
+            None
+        };
+        self.msg = e;
+        let old = self.pos;
+        let jump = !self.visible || old.distance_squared(target) > 16.;
+        self.visible = visible;
+        let t = if jump { 1. } else { 1. - (-dt * 21.).exp() };
+        self.pos = old.lerp(target, f64::from(t));
+        // Server heading is atan2(dx, dz). The skin faces local -Z.
+        let dy = (e.yaw_rad - self.yaw).rem_euclid(TAU) - PI;
+        self.yaw = (self.yaw + dy * t).rem_euclid(TAU);
+        if !visible {
+            if e.posture != last.posture || e.event_seq != last.event_seq {
+                self.fall = None;
+            }
+            return;
+        }
+        if jump && e.anim_progress >= 0.6 && self.fall.as_ref().is_some_and(|f| !f.body.settled()) {
+            self.fall = None;
+        }
+        if is_dead(&e) || matches!(e.posture, NpcPosture::KnockedDown | NpcPosture::GettingUp) {
+            let downed =
+                e.posture == NpcPosture::KnockedDown && e.ai_flags & NPC_AI_FLAG_DOWNED != 0;
+            let impulse = Vec3::from_array(e.impulse).clamp_length_max(3.);
+            let f = self.fall.get_or_insert_with(|| {
+                let late = jump && (e.anim_progress > 0.6 || e.posture == NpcPosture::GettingUp);
+                let pattern = (!late && (downed || is_dead(&e)) && impulse.length() < 1.8)
+                    .then_some(e.npc_id.wrapping_add(self.generation) % 3);
+                let mut p = self.pose;
+                if late {
+                    p.prone = 1.;
+                }
+                let mut body = solver::Body::new(p, false, self.yaw, pattern, impulse);
+                body.follow_server_root(late);
+                Fall {
+                    body,
+                    downed,
+                    next_reaction: 0,
+                    late,
+                    landing: Default::default(),
+                    recovering: None,
+                    rise: 0.,
+                }
+            });
+            if e.posture == NpcPosture::GettingUp {
+                f.recovering.get_or_insert_with(|| f.body.palette());
+                f.rise = e.anim_progress.clamp(0., 1.);
+            } else {
+                if let Some(palette) = interrupted {
+                    f.body.resume_at(&palette);
+                    f.body.kick(impulse.clamp_length_max(0.65));
+                }
+                f.recovering = None;
+                f.rise = 0.;
+                if (is_dead(&last) || last.posture == NpcPosture::KnockedDown)
+                    && e.event_seq != last.event_seq
+                    && impulse.length_squared() > 0.0001
+                    && (last.impulse != e.impulse
+                        || (last.posture == e.posture && downed == f.downed))
+                {
+                    f.body.kick(impulse.clamp_length_max(0.8));
+                }
+                if is_dead(&e) && f.downed {
+                    f.body.release();
+                }
+            }
+            f.downed = downed;
+            return;
+        }
+        // A medical revive can jump straight to Standing with no GettingUp sample.
+        if !jump
+            && let Some(f) = &mut self.fall
+            && f.rise < 1.
+        {
+            f.downed = false;
+            f.recovering.get_or_insert_with(|| f.body.palette());
+            f.rise = (f.rise + dt / 0.64).min(1.);
+            if f.rise < 1. {
+                return;
+            }
+        }
+        if self.fall.take().is_some() || jump {
+            self.feet = Default::default();
+            self.pose = Pose::default();
+        }
+        let speed = if jump {
+            0.
+        } else {
+            ((self.pos - old).as_vec3().with_y(0.).length() / dt.max(1e-4)).min(7.)
+        };
+        let p = &mut self.pose;
+        let flag = |bit| f32::from(e.ai_flags & bit != 0);
+        peer::approach(&mut p.ads, flag(NPC_AI_FLAG_AIMING), dt, 16.);
+        peer::approach(&mut p.sprint, flag(NPC_AI_FLAG_SPRINTING), dt, 12.);
+        peer::approach(&mut p.crouch, flag(NPC_AI_FLAG_CROUCHING), dt, 14.);
+        peer::approach(&mut p.moving, (speed / 3.6).min(1.), dt, 14.);
+        let lean = if e.posture == NpcPosture::Leaning {
+            0.38 * (PI * e.anim_progress.clamp(0., 1.)).sin()
+        } else {
+            0.
+        };
+        peer::approach(
+            &mut p.pitch,
+            -lean - 0.09 * flag(NPC_AI_FLAG_LIMPING),
+            dt,
+            14.,
+        );
+        self.feet.update(p, self.pos, self.yaw, speed, dt);
+    }
+
+    fn palette(&self) -> Option<Box<avatar::Palette>> {
+        let f = self.fall.as_ref()?;
+        let Some(from) = f.recovering else {
+            return Some(Box::new(f.body.palette()));
+        };
+        let k = f.rise;
+        let p = Pose {
+            crouch: (k * PI).sin(),
+            ..Default::default()
+        };
+        let mut to = pose::unarmed(p, false);
+        for (i, (a, b)) in from.iter().zip(to.iter_mut()).enumerate() {
+            let delay = if i >= 11 { 0.12 } else { 0. };
+            let t = ((k - delay) / (1. - delay)).clamp(0., 1.);
+            let t = t * t * (3. - 2. * t);
+            let world = Mat4::from_rotation_y(self.yaw) * *b;
+            let q = Quat::from_mat4(a).slerp(Quat::from_mat4(&world), t);
+            *b = avatar::frame(a.w_axis.truncate().lerp(world.w_axis.truncate(), t), q);
+        }
+        Some(Box::new(to))
+    }
+}
+
+impl Actors {
+    fn sync(&mut self, world: &Sector0ClientWorldState, dt: f32, visible: impl Fn(DVec3) -> bool) {
+        if self.dimension != world.npc_dimension {
+            self.dimension.clone_from(&world.npc_dimension);
+            self.live.clear();
+        }
+        self.live
+            .retain(|id, _| world.ragdoll_npcs.contains_key(id));
+        if !world.ragdoll_npcs.is_empty() && self.skin.is_none() {
+            self.skin = uniform();
+        }
+        for (&id, &e) in &world.ragdoll_npcs {
+            let draw = e.destroyed_zones_mask & 128 == 0 && visible(DVec3::from_array(e.pos));
+            let actor = self.live.entry(id).or_insert_with(|| Actor::new(e));
+            let generation = world.npc_falls.get(&id).copied().unwrap_or_default();
+            if actor.generation != generation {
+                if actor.fall.as_ref().is_some_and(|f| f.recovering.is_none()) {
+                    actor.fall = None;
+                }
+                actor.generation = generation;
+            }
+            actor.update(e, dt, draw);
+        }
+    }
+
+    pub(in crate::render::geo_gbuffer) fn extract(
+        &self,
+        columns: Option<&ColumnStore>,
+        catalog: Option<&ClientWeaponCatalog>,
+        out: &mut Vec<PeerDraw>,
+    ) {
+        let Some(skin) = &self.skin else {
+            return;
+        };
+        for (&id, a) in &self.live {
+            if !a.visible {
+                continue;
+            }
+            let (block, sky) = sample_voxel_light(columns, a.pos.to_array());
+            let (gear, held) = display_keys(&a.msg);
+            let held = if a.fall.is_some() { "" } else { held };
+            let length = catalog
+                .and_then(|c| c.render_spec(held))
+                .map_or(1., |spec| spec.length_m);
+            out.push(PeerDraw {
+                local: Some(Box::new(local::Appearance {
+                    gear,
+                    view: local::View::World,
+                })),
+                flinch: None,
+                fallen: a.palette(),
+                skin: skin.clone(),
+                pose: a.pose,
+                // The renderer masks ids to 24 bits. Keep ordinary NPC and
+                // player shadows distinct even if their server ids match.
+                entity: 0x0080_0000 | (id & 0x007f_ffff),
+                pos: a.pos.to_array(),
+                yaw: if a.fall.is_some() { 0. } else { a.yaw },
+                weapon: if held.is_empty() {
+                    String::new()
+                } else {
+                    format!("weapon:{held}")
+                },
+                attachments: Default::default(),
+                light: [block, sky],
+                length,
+            });
+        }
+    }
+
+    pub(crate) fn report(&self) -> Vec<serde_json::Value> {
+        self.live
+            .iter()
+            .map(|(id, a)| {
+                serde_json::json!({
+                    "id":id,"pos":a.pos.to_array(),"server_pos":a.msg.pos,
+                    "seq":a.msg.event_seq,"posture":a.msg.posture as u8,
+                    "draw":a.visible && self.skin.is_some(),
+                    "age":a.fall.as_ref().map(|f| f.body.age),
+                    "chest":a.palette().map(|p| (a.pos+p[4].w_axis.truncate().lerp(p[2].w_axis.truncate(),0.61).as_dvec3()).to_array()),
+                    "settled":a.fall.as_ref().is_some_and(|f|f.body.settled()),
+                    "downed":a.fall.as_ref().is_some_and(|f|f.downed)
+                })
+            })
+            .collect()
+    }
+}
+
+pub(in crate::render::geo_gbuffer) fn step(
+    time: Res<Time>,
+    mut actors: ResMut<Actors>,
+    world: Res<Sector0ClientWorldState>,
+    columns: Option<Res<ColumnStore>>,
+    blocks: Option<Res<Blocks>>,
+    mut vfx: ResMut<Sector0VfxPool>,
+    mut sounds: MessageWriter<crate::audio::FallSound>,
+) {
+    let dt = time.delta_secs();
+    let terrain = columns.as_deref().zip(blocks.as_deref());
+    actors.sync(&world, dt, |pos| {
+        terrain.is_some_and(|(cols, _)| {
+            let p = pos.floor().as_ivec3();
+            cols.block(BlockPos::new(p.x, p.y, p.z)).is_ok()
+        })
+    });
+    let Some((cols, blocks)) = terrain else {
+        return;
+    };
+    let mut solids = Vec::new();
+    for (&id, a) in &mut actors.live {
+        let Some(f) = &mut a.fall else {
+            continue;
+        };
+        if !a.visible || f.recovering.is_some() {
+            continue;
+        }
+        solids.clear();
+        terrain::collect(cols, blocks, a.pos, f.body.bounds(dt), &mut solids);
+        if f.late {
+            // No replay of the impact when entering range of a resting body.
+            for _ in 0..10 {
+                f.body.advance_on(0.1, &solids);
+                if f.body.settled() {
+                    break;
+                }
+            }
+            f.body.impact = None;
+            f.late = false;
+            f.next_reaction = 3;
+        }
+        let before = f.body.landing_points();
+        if f.downed && f.next_reaction < 3 {
+            let i = f.next_reaction;
+            let seed = id.wrapping_mul(0x9e37_79b9).rotate_right(u32::from(i) * 9);
+            let at = [2.1, 3.8, 6.2][i as usize] + (seed % 97) as f32 * 0.009;
+            if f.body.age >= at {
+                if seed % 5 != 0 {
+                    f.body.brace(seed & 1 == 0, [1., 0.74, 0.38][i as usize]);
+                }
+                f.next_reaction += 1;
+            }
+        }
+        f.body.advance_on(dt, &solids);
+        if let Some(hit) = f
+            .landing
+            .detect(cols, blocks, a.pos, &mut f.body, before, dt)
+        {
+            sounds.write(hit.emit(id, &mut vfx));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sector0_protocol::messages::{RagdollNpcBatchMsg, ServerMessage};
+
+    fn entry(seq: u16, posture: NpcPosture) -> RagdollNpcEntry {
+        RagdollNpcEntry {
+            npc_id: 7,
+            pos: [1., 2., 3.],
+            vel: [0.; 3],
+            yaw_rad: 0.,
+            posture,
+            lean_dir_rad: 0.,
+            anim_progress: 0.,
+            destroyed_zones_mask: 0,
+            impulse: [0.; 3],
+            event_seq: seq,
+            helmet_visual_id: 0,
+            vest_visual_id: 0,
+            weapon_visual_id: 0,
+            ai_flags: 0,
+        }
+    }
+
+    fn send(w: &mut Sector0ClientWorldState, e: RagdollNpcEntry) {
+        w.apply_server_message(&ServerMessage::RagdollNpcBatch(RagdollNpcBatchMsg {
+            npcs: vec![e],
+        }));
+    }
+
+    #[test]
+    fn old_pose_cannot_revive_a_fallen_npc_or_undo_despawn() {
+        let mut world = Sector0ClientWorldState::default();
+        let walking = entry(u16::MAX, NpcPosture::Standing);
+        let down = entry(0, NpcPosture::KnockedDown);
+        send(&mut world, walking);
+        send(&mut world, down);
+        send(&mut world, walking);
+        assert_eq!(world.ragdoll_npcs.get(&7), Some(&down));
+        let shift = RagdollNpcEntry {
+            pos: [2., 2., 3.],
+            ..down
+        };
+        send(&mut world, shift);
+        assert_eq!(world.ragdoll_npcs.get(&7), Some(&shift));
+        world.apply_server_message(&ServerMessage::RagdollNpcDespawn(7));
+        send(&mut world, down);
+        assert!(world.ragdoll_npcs.is_empty());
+        let mut joined = Sector0ClientWorldState::default();
+        send(&mut joined, walking);
+        assert_eq!(joined.ragdoll_npcs.get(&7), Some(&walking));
+    }
+
+    #[test]
+    fn one_draw_per_npc_with_continuous_pose_and_distinct_shadow_id() {
+        let mut actors = Actors::default();
+        let walking = entry(1, NpcPosture::Standing);
+        let mut down = entry(2, NpcPosture::KnockedDown);
+        down.ai_flags = NPC_AI_FLAG_DOWNED;
+        let dead = entry(3, NpcPosture::DeadIntact);
+        let mut w = Sector0ClientWorldState::default();
+        for (i, e) in [walking, down, down, dead, dead].into_iter().enumerate() {
+            send(&mut w, e);
+            actors.sync(&w, 0.016, |_| true);
+            let mut out = Vec::new();
+            actors.extract(None, None, &mut out);
+            assert_eq!(out.len(), 1);
+            assert_ne!(out[0].entity & 0x00ff_ffff, e.npc_id);
+            assert_eq!(out[0].fallen.is_some(), i > 0);
+            assert_eq!(out[0].skin.pixels.len(), 16384);
+            let a = actors.live.get_mut(&7).unwrap();
+            if i > 0 {
+                let b = a.fall.as_mut().unwrap();
+                assert!((b.body.age - (i - 1) as f32 * 0.1).abs() < 0.001);
+                assert_eq!(b.downed, i < 3);
+                b.body.advance(0.1, |_| Some(0.));
+            }
+        }
+        actors.sync(&w, 0.016, |_| false);
+        let mut hidden = Vec::new();
+        actors.extract(None, None, &mut hidden);
+        assert!(hidden.is_empty());
+        actors.sync(&w, 0.016, |_| true);
+        actors.extract(None, None, &mut hidden);
+        assert_eq!(hidden.len(), 1);
+        assert!(actors.live[&7].fall.as_ref().unwrap().body.age > 0.39);
+        w.apply_server_message(&ServerMessage::RagdollNpcDespawn(7));
+        actors.sync(&w, 0.016, |_| true);
+        assert!(actors.live.is_empty());
+    }
+
+    #[test]
+    fn recovery_blends_the_last_body_into_a_single_standing_pose() {
+        let mut actors = Actors::default();
+        let mut w = Sector0ClientWorldState::default();
+        send(&mut w, entry(1, NpcPosture::KnockedDown));
+        actors.sync(&w, 0.02, |_| true);
+        let b = &mut actors.live.get_mut(&7).unwrap().fall.as_mut().unwrap().body;
+        for _ in 0..15 {
+            b.advance(0.1, |_| Some(0.));
+        }
+        let start = b.palette();
+        for f in [0., 0.4, 1.] {
+            send(
+                &mut w,
+                RagdollNpcEntry {
+                    anim_progress: f,
+                    ..entry(2, NpcPosture::GettingUp)
+                },
+            );
+            actors.sync(&w, 0.02, |_| true);
+            let mut out = Vec::new();
+            actors.extract(None, None, &mut out);
+            let p = out[0].fallen.as_ref().unwrap();
+            if f == 0. {
+                assert!((p[2].w_axis - start[2].w_axis).length() < 1e-4);
+            }
+            if f == 1. {
+                assert!(p[2].w_axis.y > 1.3);
+            }
+            assert!(p.iter().all(|m| (m.determinant() - 1.).abs() < 1e-3));
+        }
+        send(&mut w, entry(3, NpcPosture::Standing));
+        actors.sync(&w, 0.02, |_| true);
+        assert!(actors.live[&7].fall.is_none());
+    }
+    #[test]
+    fn offscreen_death_and_a_full_life_between_frames_do_not_replay_an_old_fall() {
+        let mut a = Actors::default();
+        let mut w = Sector0ClientWorldState::default();
+        send(&mut w, entry(1, NpcPosture::Standing));
+        a.sync(&w, 0.01, |_| true);
+        send(&mut w, entry(2, NpcPosture::KnockedDown));
+        a.sync(&w, 0.01, |_| true);
+        a.sync(&w, 0.01, |_| false);
+        send(
+            &mut w,
+            RagdollNpcEntry {
+                anim_progress: 1.,
+                ..entry(3, NpcPosture::DeadIntact)
+            },
+        );
+        a.sync(&w, 0.01, |_| false);
+        a.sync(&w, 0.01, |_| true);
+        let b = a.live.get_mut(&7).unwrap().fall.as_mut().unwrap();
+        assert!(b.late);
+        b.body.advance(0.2, |_| Some(0.));
+        send(&mut w, entry(4, NpcPosture::Standing));
+        send(&mut w, entry(5, NpcPosture::KnockedDown));
+        a.sync(&w, 0.01, |_| true);
+        let b = a.live[&7].fall.as_ref().unwrap();
+        assert!(!b.late && b.body.age < 0.01);
+    }
+
+    #[test]
+    fn revived_npc_gets_up_gradually_even_without_an_explicit_getting_up_message() {
+        let mut a = Actors::default();
+        let mut w = Sector0ClientWorldState::default();
+        send(&mut w, entry(1, NpcPosture::KnockedDown));
+        a.sync(&w, 0.01, |_| true);
+        let f = a.live.get_mut(&7).unwrap().fall.as_mut().unwrap();
+        for _ in 0..15 {
+            f.body.advance(0.1, |_| Some(0.));
+        }
+        let before = f.body.palette()[2].w_axis;
+        send(&mut w, entry(2, NpcPosture::Standing));
+        a.sync(&w, 0.01, |_| true);
+        assert!(a.live[&7].fall.is_some());
+        assert!((a.live[&7].palette().unwrap()[2].w_axis - before).length() < 0.03);
+        for _ in 0..90 {
+            a.sync(&w, 0.01, |_| true);
+        }
+        assert!(a.live[&7].fall.is_none());
+    }
+
+    #[test]
+    fn interruption_starts_from_the_visible_recovery_pose() {
+        let mut a = Actors::default();
+        let mut w = Sector0ClientWorldState::default();
+        send(&mut w, entry(1, NpcPosture::KnockedDown));
+        a.sync(&w, 0.01, |_| true);
+        let f = a.live.get_mut(&7).unwrap().fall.as_mut().unwrap();
+        for _ in 0..15 {
+            f.body.advance(0.1, |_| Some(0.));
+        }
+        send(
+            &mut w,
+            RagdollNpcEntry {
+                anim_progress: 0.87,
+                ..entry(2, NpcPosture::GettingUp)
+            },
+        );
+        a.sync(&w, 0.01, |_| true);
+        let before = a.live[&7].palette().unwrap()[2].w_axis;
+        send(&mut w, entry(3, NpcPosture::KnockedDown));
+        a.sync(&w, 0.01, |_| true);
+        let after = a.live[&7].palette().unwrap()[2].w_axis;
+        assert!((before - after).length() < 0.03);
+    }
+
+    #[test]
+    fn body_stays_near_the_network_root_when_the_floor_disappears() {
+        let mut a = Actors::default();
+        let mut w = Sector0ClientWorldState::default();
+        send(&mut w, entry(1, NpcPosture::DeadIntact));
+        a.sync(&w, 0.01, |_| true);
+        let b = &mut a.live.get_mut(&7).unwrap().fall.as_mut().unwrap().body;
+        for _ in 0..35 {
+            b.advance(0.1, |_| Some(0.));
+        }
+        // The game uses a 0.52-block radius for fallen actors.
+        assert!(b.chest().with_y(0.).length() < 0.52);
+        for _ in 0..12 {
+            b.advance(0.1, |_| None);
+        }
+        assert!(b.chest().y > -0.36);
+    }
+    #[test]
+    fn dimension_change_releases_only_the_previous_world_and_reordered_progress_is_ignored() {
+        let mut w = Sector0ClientWorldState::default();
+        w.set_npc_dimension("level:a");
+        let p = RagdollNpcEntry {
+            anim_progress: 0.85,
+            ..entry(1, NpcPosture::GettingUp)
+        };
+        send(&mut w, p);
+        send(
+            &mut w,
+            RagdollNpcEntry {
+                anim_progress: 0.15,
+                ..p
+            },
+        );
+        assert_eq!(w.ragdoll_npcs.get(&7), Some(&p));
+        w.set_npc_dimension("level:a");
+        assert_eq!(w.ragdoll_npcs.get(&7), Some(&p));
+        w.apply_server_message(&ServerMessage::RagdollNpcDespawn(7));
+        send(&mut w, RagdollNpcEntry { npc_id: 10, ..p });
+        w.set_npc_dimension("level:b");
+        assert!(w.ragdoll_npcs.is_empty());
+        send(&mut w, p);
+        assert!(w.ragdoll_npcs.contains_key(&7));
+    }
+    #[test]
+    fn invalid_coordinates_never_replace_a_valid_model() {
+        let mut world = Sector0ClientWorldState::default();
+        let walking = entry(3, NpcPosture::Standing);
+        send(&mut world, walking);
+        send(
+            &mut world,
+            RagdollNpcEntry {
+                pos: [f64::NAN, 0., 0.],
+                ..walking
+            },
+        );
+        send(
+            &mut world,
+            RagdollNpcEntry {
+                yaw_rad: f32::INFINITY,
+                ..walking
+            },
+        );
+        assert_eq!(world.ragdoll_npcs.get(&7), Some(&walking));
+    }
+}

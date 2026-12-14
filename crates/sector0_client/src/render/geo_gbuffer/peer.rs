@@ -112,7 +112,7 @@ pub(super) struct Footwork {
 }
 
 impl Footwork {
-    fn update(&mut self, p: &mut Pose, pos: glam::DVec3, yaw: f32, speed: f32, dt: f32) {
+    pub(super) fn update(&mut self, p: &mut Pose, pos: glam::DVec3, yaw: f32, speed: f32, dt: f32) {
         self.step(p, pos, yaw, speed, dt, None);
     }
 

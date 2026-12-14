@@ -3,6 +3,7 @@ mod cab;
 mod fx;
 pub(crate) use fx::FxSockets;
 mod fall;
+pub(crate) use fall::npc::Actors as NpcActors;
 mod local;
 mod medicine;
 mod peer;
@@ -381,6 +382,7 @@ impl Plugin for Sector0GeoGBufferPlugin {
 
         if app.get_sub_app(RenderApp).is_some() {
             app.init_resource::<fall::Bodies>()
+                .init_resource::<NpcActors>()
                 .init_resource::<local::Body>()
                 .init_resource::<cab::Cabins>()
                 .add_systems(
@@ -388,6 +390,7 @@ impl Plugin for Sector0GeoGBufferPlugin {
                     (
                         cab::restore,
                         fall::step,
+                        fall::npc::step,
                         peer::animate,
                         local::animate,
                         cab::animate.after(crate::vehicle::camera::override_vehicle_camera),
@@ -450,6 +453,9 @@ fn extract_geo_frame(
     let columns = main.get_resource::<ColumnStore>();
     if let Some(bodies) = main.get_resource::<fall::Bodies>() {
         bodies.extract(columns, &mut extracted.peers);
+    }
+    if let Some(npcs) = main.get_resource::<NpcActors>() {
+        npcs.extract(columns, main.get_resource(), &mut extracted.peers);
     }
     if let Some(world_state) = main.get_resource::<Sector0ClientWorldState>() {
         let mut records: Vec<&ClientVehicleRecord> = world_state.vehicles.values().collect();

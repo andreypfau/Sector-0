@@ -464,6 +464,7 @@ struct QaStateResponse {
     requested_view_distance: u8,
     sector0_packets_total: u64,
     sector0_decode_errors: u64,
+    npcs: Vec<serde_json::Value>,
     vehicle_states_received: u64,
     last_message_kind: String,
     vehicles: Vec<QaVehicleSummary>,
@@ -744,6 +745,7 @@ struct QaInfantryParams<'w, 's> {
 
 #[derive(SystemParam)]
 struct QaWorldExtraParams<'w, 's> {
+    npcs: Option<Res<'w, crate::render::geo_gbuffer::NpcActors>>,
     columns: Option<Res<'w, ColumnStore>>,
     blocks: Option<Res<'w, Blocks>>,
     options: Option<ResMut<'w, ClientOptions>>,
@@ -979,6 +981,7 @@ fn process_qa_requests(
                     requested_view_distance: extra.req_vd.as_deref().map_or(0, |v| v.0),
                     sector0_packets_total: world_state.received_packets_total,
                     sector0_decode_errors: world_state.decode_errors_total,
+                    npcs: extra.npcs.as_ref().map(|n| n.report()).unwrap_or_default(),
                     vehicle_states_received: world_state.vehicle_states_received,
                     last_message_kind: world_state.last_message_kind.clone(),
                     vehicles,

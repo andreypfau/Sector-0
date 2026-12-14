@@ -14,7 +14,9 @@ use mcrs_minecraft_protocol::packets::table::{Decoded, Row, Visit, row_of};
 use mcrs_minecraft_protocol::{
     Bounded, ConnectionState, Decode, Packet, PacketSide, RawBytes, WritePacket,
 };
-use mcrs_minecraft_protocol_game::clientbound::{ClientboundLogin, ClientboundRemoveEntities};
+use mcrs_minecraft_protocol_game::clientbound::{
+    ClientboundLogin, ClientboundRemoveEntities, ClientboundRespawn,
+};
 use mcrs_minecraft_protocol_game::serverbound::ServerboundCustomPayload;
 use mcrs_minecraft_protocol_game::table::game_clientbound;
 use mcrs_minecraft_resource::{ResourceLocation, rl};
@@ -1195,6 +1197,13 @@ pub struct Sector0ClientWorldState {
     pub mag_pack: Option<MagPackSessionSyncMsg>,
     /// Active ragdoll NPCs (`npc_id -> entry`).
     pub ragdoll_npcs: HashMap<u32, RagdollNpcEntry>,
+    /// NPC ids are monotonic for one connection. A delayed batch must not
+    /// bring back an evicted actor. Reset together with the world.
+    pub(crate) removed_npcs: VecDeque<u32>,
+    pub(crate) npc_dimension: String,
+    /// Count transitions on receipt so multiple snapshots in one frame
+    /// cannot carry a previous life's skeleton into a new fall.
+    pub(crate) npc_falls: HashMap<u32, u32>,
     /// Latest armor penetration X-Ray hitcam payload with remaining display TTL (s).
     pub latest_xray_hit: Option<(XRayHitMsg, f32)>,
     /// Only the target of an outstanding inspection can supply HUD data.
@@ -1211,6 +1220,19 @@ pub struct Sector0ClientWorldState {
 }
 
 impl Sector0ClientWorldState {
+    pub(crate) fn set_npc_dimension(&mut self, dimension: &str) {
+        if self.npc_dimension == dimension {
+            return;
+        }
+        self.npc_dimension = dimension.to_owned();
+        self.ragdoll_npcs.clear();
+        self.removed_npcs.clear();
+        self.npc_falls.clear();
+        if matches!(self.expected_medical_inspect, Some((2, _))) {
+            self.expect_medical_inspection(None);
+        }
+    }
+
     pub(crate) fn expect_medical_inspection(&mut self, target: Option<(u8, u32)>) {
         self.expected_medical_inspect = target;
         self.latest_medical_inspect = None;
@@ -1422,12 +1444,46 @@ impl Sector0ClientWorldState {
             ServerMessage::RagdollNpcBatch(batch) => {
                 self.last_message_kind = format!("RagdollNpcBatch({})", batch.npcs.len());
                 for npc in &batch.npcs {
-                    self.ragdoll_npcs.insert(npc.npc_id, *npc);
+                    if self.removed_npcs.contains(&npc.npc_id)
+                        || !npc.pos.iter().all(|v| v.is_finite() && v.abs() < 32_000_000.)
+                        || !npc.yaw_rad.is_finite()
+                        || !npc.lean_dir_rad.is_finite()
+                        || !npc.anim_progress.is_finite()
+                        || !npc.vel.iter().chain(&npc.impulse).all(|v| v.is_finite())
+                    {
+                        continue;
+                    }
+                    // Ordinary updates within an event share its sequence.
+                    if self.ragdoll_npcs.get(&npc.npc_id).is_some_and(|prev| {
+                        use sector0_protocol::messages::NpcPosture::*;
+                        npc.event_seq.wrapping_sub(prev.event_seq) >= 0x8000
+                            || (npc.event_seq == prev.event_seq
+                                && matches!(npc.posture, KnockedDown | GettingUp | DeadIntact | DeadCrushed | DeadTornOpen)
+                                && npc.posture == prev.posture
+                                && npc.anim_progress < prev.anim_progress)
+                    }) {
+                        continue;
+                    }
+                    use sector0_protocol::messages::NpcPosture::{Standing, Leaning};
+                    let old = self.ragdoll_npcs.insert(npc.npc_id, *npc);
+                    if !matches!(npc.posture, Standing | Leaning)
+                        && old.is_none_or(|p| matches!(p.posture, Standing | Leaning))
+                    {
+                        let count = self.npc_falls.entry(npc.npc_id).or_default();
+                        *count = count.wrapping_add(1);
+                    }
                 }
             }
             ServerMessage::RagdollNpcDespawn(npc_id) => {
                 self.last_message_kind = format!("RagdollNpcDespawn({npc_id})");
                 self.ragdoll_npcs.remove(npc_id);
+                self.npc_falls.remove(npc_id);
+                if !self.removed_npcs.contains(npc_id) {
+                    if self.removed_npcs.len() >= 4 * sector0_protocol::limits::MAX_RAGDOLL_NPCS {
+                        self.removed_npcs.pop_front();
+                    }
+                    self.removed_npcs.push_back(*npc_id);
+                }
                 if self.expected_medical_inspect == Some((2, *npc_id)) {
                     self.expect_medical_inspection(None);
                 }
@@ -1708,16 +1764,29 @@ impl Plugin for Sector0ProtocolPlugin {
             .add_message::<Sector0ServerEvent>()
             .add_observer(on_clientbound_custom_payload)
             .add_observer(on_clientbound_login_reset_world)
+            .add_observer(on_respawn_npc_dimension)
             .add_observer(on_clientbound_remove_entities_prune)
             .add_systems(Update, reset_world_on_connection_ended);
     }
 }
 
 fn on_clientbound_login_reset_world(
-    _event: On<Received<ClientboundLogin>>,
+    event: On<Received<ClientboundLogin>>,
     mut world_state: ResMut<Sector0ClientWorldState>,
 ) {
     *world_state = Sector0ClientWorldState::default();
+    if let Some(pkt) = event.packet() {
+        world_state.npc_dimension = pkt.player_spawn_info.dimension.as_str().to_owned();
+    }
+}
+
+fn on_respawn_npc_dimension(
+    event: On<Received<ClientboundRespawn>>,
+    mut world_state: ResMut<Sector0ClientWorldState>,
+) {
+    if let Some(pkt) = event.packet() {
+        world_state.set_npc_dimension(pkt.player_spawn_info.dimension.as_str());
+    }
 }
 
 fn reset_world_on_connection_ended(

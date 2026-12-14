@@ -312,6 +312,32 @@ pub(super) fn layer_frame(
 mod tests {
     use super::*;
     #[test]
+    fn falling_player_keeps_the_current_treatment_pose() {
+        for zone in [BodyZone::RightLeg, BodyZone::LeftArm] {
+            let action = Action {
+                motion: TreatmentMotion {
+                    item: MedItemKind::AsepticBandage,
+                    zone,
+                    progress: 0.54,
+                    weight: 1.,
+                    other: false,
+                },
+                duration: 3.,
+                steps: 3,
+            };
+            let p = Pose {
+                treatment: Some(action),
+                ..Default::default()
+            };
+            let expected = action.solve(p, false).0;
+            let fallen = super::super::fall::starting_palette(p);
+            for joint in [2, 4, 7, 10, 13, 16] {
+                assert!((expected[joint].w_axis - fallen[joint].w_axis).length() < 0.0001);
+            }
+        }
+    }
+
+    #[test]
     fn short_cms_session_skips_the_unused_clip() {
         let q = Action {
             motion: TreatmentMotion {

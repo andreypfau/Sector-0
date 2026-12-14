@@ -28,6 +28,7 @@ pub(super) struct Body {
     impulse: Vec3,
     resting: u16,
     supports: u16,
+    follow_root: bool,
     pub impact: Option<(Vec3, f32)>,
 }
 
@@ -45,7 +46,11 @@ fn basis(p: &Points) -> Quat {
 
 impl Body {
     pub fn new(pose: Pose, slim: bool, yaw: f32, pattern: Option<u32>, impulse: Vec3) -> Self {
-        let mesh = pose::unarmed(pose, slim);
+        let mesh = if let Some(action) = pose.treatment {
+            action.solve(pose, slim).0
+        } else {
+            pose::unarmed(pose, slim)
+        };
         let impulse = if impulse.is_finite() {
             impulse
         } else {
@@ -74,12 +79,52 @@ impl Body {
             impulse,
             resting: 0,
             supports: 0,
+            follow_root: false,
             impact: None,
         };
         if b.pattern.is_none() {
             b.kick(impulse + yaw * Vec3::new(0.13, 0., -0.44));
         }
         b
+    }
+
+    pub fn follow_server_root(&mut self, late: bool) {
+        self.follow_root = true;
+        if late {
+            self.last = self.p;
+            self.impulse = Vec3::ZERO;
+        }
+    }
+
+    pub fn resume_at(&mut self, palette: &Palette) {
+        let at = |i: usize| palette[i].w_axis.truncate();
+        self.p[0] = at(4);
+        self.p[1] = at(2);
+        self.p[2] = (at(0) + at(1)) * 0.5;
+        for (i, point) in self.p.iter_mut().enumerate().skip(3) {
+            *point = at(i + 2);
+        }
+        self.last = self.p;
+        self.resting = 0;
+        self.pattern = None;
+    }
+
+    pub fn release(&mut self) {
+        self.pattern = None;
+    }
+
+    // Only the forearm, shoulder and chest try to move. Contact resolution
+    // remains in the ordinary solver, including when a hand meets a wall.
+    pub fn brace(&mut self, right: bool, strength: f32) {
+        if self.pattern.is_some() {
+            return;
+        }
+        let arm = if right { 3 } else { 6 };
+        self.resting = 0;
+        for (i, s) in [(arm, 0.62), (arm + 1, 0.96), (arm + 2, 0.68), (1, 0.48)] {
+            let delta = (DT * s * strength - (self.p[i].y - self.last[i].y)).clamp(0., DT);
+            self.last[i].y -= delta;
+        }
     }
 
     pub fn kick(&mut self, impulse: Vec3) {
@@ -393,6 +438,23 @@ impl Body {
                 }
             }
             constrain_legs(p, w);
+            if self.follow_root {
+                // World translation (including drops over a ledge) already
+                // belongs to the server. Keep local rotation and articulation.
+                // Apply the same offset to the history to avoid adding velocity.
+                let pelvis = p[0];
+                // The torso is the interaction point. Keeping only the hip
+                // centred lets the chest leave the 0.52-block radius.
+                let centre = pelvis.lerp(p[1], 0.61).with_y(0.);
+                let correction =
+                    (centre.clamp_length_max(0.435) - centre).with_y((0.115 - pelvis.y).max(0.));
+                if correction != Vec3::ZERO {
+                    for (v, last) in p.iter_mut().zip(self.last.iter_mut()) {
+                        *v += correction;
+                        *last += correction;
+                    }
+                }
+            }
             // The long torso also needs a contact between pelvis and neck.
             let center = p[0].lerp(p[1], 0.5);
             let mut projected = center;

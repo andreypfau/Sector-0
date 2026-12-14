@@ -1,7 +1,13 @@
 //! A body owns a frozen copy of the peer's skin. The network entity may
 //! respawn or leave while the original body is still in view.
 mod landing;
+pub(super) mod npc;
+mod sequence;
 mod solver;
+#[cfg(test)]
+pub(super) fn starting_palette(p: Pose) -> super::avatar::Palette {
+    solver::Body::new(p, false, 0., None, Vec3::ZERO).palette()
+}
 mod terrain;
 use super::{
     ColumnStore, EntityMotion, NetworkEntities, Sector0ClientWorldState,
@@ -95,18 +101,27 @@ struct Fallen {
     cover: Cover,
     id: u32,
     owner: u32,
-    seq: u16,
+    seq: u32,
+    last_direct: Option<(BodyZone, u8, f32)>,
+    elapsed: f32,
     origin: DVec3,
     skin: Skin,
     body: solver::Body,
     pool: Pool,
     splatter: Option<DVec3>,
 }
+struct Snapshot {
+    pose: Pose,
+    skin: Skin,
+    yaw: f32,
+    cover: Cover,
+}
 struct Pending {
     rag: CorpseRagdollMsg,
     cue: Option<PlayerFallCueMsg>,
     id: Option<u32>,
     wait: f32,
+    snapshot: Option<Snapshot>,
 }
 #[derive(Resource, Default)]
 pub(super) struct Bodies {
@@ -114,6 +129,7 @@ pub(super) struct Bodies {
     cues: HashMap<u32, (PlayerFallCueMsg, f32)>,
     pending: VecDeque<Pending>,
     list: VecDeque<Fallen>,
+    sequence: sequence::Sequence,
 }
 
 pub(super) fn dead(world: &Sector0ClientWorldState, eid: u32) -> bool {
@@ -171,17 +187,8 @@ impl Bodies {
                             },
                         );
                     }
-                } else if let Some(f) = self
-                    .list
-                    .iter_mut()
-                    .find(|f| f.id == *corpse_id && f.owner == *entity_id)
-                    && (*event_seq == 0 || *event_seq > f.seq)
-                {
-                    // Consume the matching global impulse even when protected.
-                    f.seq = f.seq.max(*event_seq);
-                    if !f.cover.protects(*zone) {
-                        f.body.twitch(*zone, *side);
-                    }
+                } else {
+                    self.impact(*entity_id, *corpse_id, *event_seq, *zone, *side);
                 }
             }
             ServerMessage::PlayerFallCue(c) => {
@@ -189,42 +196,65 @@ impl Bodies {
                     self.cues.insert(c.entity_id, (*c, 0.));
                 }
             }
-            ServerMessage::CorpseRagdoll(c) => {
-                self.flinches.remove(&c.entity_id);
-                let cue = self.cues.remove(&c.entity_id).map(|p| p.0);
-                if !c.pos.iter().all(|v| v.is_finite() && v.abs() < 32_000_000.) {
-                    return;
-                }
-                if self.pending.len() >= LIMIT {
-                    self.pending.pop_front();
-                }
-                self.pending.push_back(Pending {
-                    rag: c.clone(),
-                    cue,
-                    id: None,
-                    wait: 0.,
-                });
-            }
-            ServerMessage::CorpsePostMortemUpdate(u) => {
-                if u.destroyed_zones_mask & 128 != 0 {
-                    self.list.retain(|f| f.id != u.corpse_id);
-                    self.pending.retain(|p| p.id != Some(u.corpse_id));
-                } else if u.event_seq == 1 {
-                    if let Some(p) = self
-                        .pending
-                        .iter_mut()
-                        .find(|p| p.rag.entity_id == u.owner_entity_id && p.id.is_none())
-                    {
-                        p.id = Some(u.corpse_id);
-                    }
-                } else if let Some(f) = self.list.iter_mut().find(|f| {
-                    f.owner == u.owner_entity_id && f.id == u.corpse_id && u.event_seq > f.seq
-                }) {
-                    f.seq = u.event_seq;
-                    f.body.kick(Vec3::from_array(u.impulse));
-                }
-            }
+            ServerMessage::CorpseRagdoll(c) => self.ragdoll(c),
+            ServerMessage::CorpsePostMortemUpdate(u) => self.update(*u),
             _ => {}
+        }
+    }
+
+    fn spawn_ready(&mut self, vfx: &mut Sector0VfxPool) {
+        for _ in 0..self.pending.len() {
+            let Some(mut pending) = self.pending.pop_front() else {
+                break;
+            };
+            let Some(id) = pending.id else {
+                self.pending.push_back(pending);
+                continue;
+            };
+            let Some(Snapshot {
+                pose,
+                mut skin,
+                yaw,
+                cover,
+            }) = pending.snapshot.take()
+            else {
+                self.pending.push_back(pending);
+                continue;
+            };
+            let c = pending.rag;
+            let origin = DVec3::from_array(c.pos);
+            let pattern = reaction(pending.cue, pose, id);
+            let body =
+                solver::Body::new(pose, skin.slim, yaw, pattern, Vec3::from_array(c.impulse));
+            let splatter = pending.cue.map(|cue| {
+                stain(&mut skin, cue);
+                let point = origin + body.contact(cue.zone, cue.side).as_dvec3();
+                drops(vfx, point, id);
+                point
+            });
+            let mut fallen = Fallen {
+                landing: landing::Landing::default(),
+                cover,
+                id,
+                owner: c.entity_id,
+                seq: 1,
+                last_direct: None,
+                elapsed: pending.wait,
+                origin,
+                skin,
+                body,
+                pool: if c.spawn_blood_pool {
+                    Pool::Waiting
+                } else {
+                    Pool::Done
+                },
+                splatter,
+            };
+            self.sequence.replay(&mut fallen);
+            if self.list.len() >= LIMIT {
+                self.list.pop_front();
+            }
+            self.list.push_back(fallen);
         }
     }
 }
@@ -264,6 +294,7 @@ pub(super) fn step(
         return;
     }
     let dt = time.delta_secs();
+    bodies.age(dt);
     bodies.cues.retain(|_, (_, age)| {
         *age += dt;
         *age < 0.5
@@ -278,19 +309,12 @@ pub(super) fn step(
     let Some(assets) = assets else {
         return;
     };
-    for _ in 0..bodies.pending.len() {
-        let Some(mut pending) = bodies.pending.pop_front() else {
-            break;
-        };
-        // The following packet assigns a server-wide corpse id. Allow it to
-        // arrive across a frame boundary without losing the originating pose.
-        if pending.id.is_none() && pending.wait < 0.12 {
-            pending.wait += dt;
-            bodies.pending.push_back(pending);
+    // Freeze the original peer even if confirmation comes after a respawn.
+    for pending in &mut bodies.pending {
+        if pending.snapshot.is_some() {
             continue;
         }
-        let c = pending.rag;
-        let id = pending.id.unwrap_or(c.entity_id);
+        let c = &pending.rag;
         let peer = network
             .as_ref()
             .and_then(|n| n.get(c.entity_id as i32))
@@ -298,7 +322,7 @@ pub(super) fn step(
         let rig = peer.and_then(|p| p.1);
         let yaw = std::f32::consts::PI - peer.map_or(0., |p| p.0.current.yaw.to_radians());
         let slim = matches!(peer.and_then(|p| p.3), Some(PlayerModel::Slim));
-        let Some(mut skin) = rig
+        let Some(skin) = rig
             .map(|r| r.skin.clone())
             .or_else(|| Skin::resolve(&assets, peer.and_then(|p| p.2), slim))
         else {
@@ -310,35 +334,14 @@ pub(super) fn step(
             Some(1) => pose.crouch = 1.,
             _ => {}
         }
-        let origin = DVec3::from_array(c.pos);
-        let pattern = reaction(pending.cue, pose, id);
-        let body = solver::Body::new(pose, skin.slim, yaw, pattern, Vec3::from_array(c.impulse));
-        let splatter = pending.cue.map(|cue| {
-            stain(&mut skin, cue);
-            let point = origin + body.contact(cue.zone, cue.side).as_dvec3();
-            drops(&mut vfx, point, id);
-            point
-        });
-        if bodies.list.len() >= LIMIT {
-            bodies.list.pop_front();
-        }
-        bodies.list.push_back(Fallen {
-            landing: landing::Landing::default(),
+        pending.snapshot = Some(Snapshot {
             cover: Cover::capture(&world, c.entity_id),
-            id,
-            owner: c.entity_id,
-            seq: 1,
-            origin,
             skin,
-            body,
-            pool: if c.spawn_blood_pool {
-                Pool::Waiting
-            } else {
-                Pool::Done
-            },
-            splatter,
+            pose,
+            yaw,
         });
     }
+    bodies.spawn_ready(&mut vfx);
     let terrain = columns.as_deref().zip(blocks.as_deref());
     let mut solids = Vec::new();
     for f in &mut bodies.list {
@@ -387,9 +390,7 @@ pub(super) fn step(
         }
         f.pool.tick(&mut decals, f.id, dt, landing);
     }
-    bodies
-        .list
-        .retain(|f| f.body.age < 60. && f.body.chest().y > -256.);
+    bodies.list.retain(|f| f.body.chest().y > -256.);
 }
 
 // Paint only a body-local copy, including the optional outer skin layer.
@@ -553,6 +554,8 @@ mod tests {
             id: 45,
             owner: 7,
             seq: 1,
+            last_direct: None,
+            elapsed: 0.,
             origin: DVec3::ZERO,
             skin: Skin {
                 key: "skin:qa".into(),

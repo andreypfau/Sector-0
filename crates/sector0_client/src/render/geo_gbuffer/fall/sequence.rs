@@ -1,0 +1,505 @@
+//! The server splits a death across two messages. Only the second carries
+//! the unique corpse id. Both carry the same owner and sanitized impulse.
+use super::{Bodies, BodyZone, CorpseRagdollMsg, Fallen, LIMIT, Pending, Vec3, VecDeque};
+use sector0_protocol::messages::CorpsePostMortemUpdateMsg as Update;
+
+const PAIR_TIMEOUT: f32 = 5.;
+const LIFETIME: f32 = 60.;
+const REMOVED: u8 = 0x80;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Key {
+    owner: u32,
+    id: u32,
+}
+
+#[derive(Clone, Copy)]
+enum Effect {
+    Cue(BodyZone, u8),
+    Kick(Vec3),
+}
+
+#[derive(Clone, Copy)]
+struct Impulse {
+    key: Key,
+    seq: u16,
+    effect: Effect,
+}
+
+#[derive(Default)]
+pub(super) struct Sequence {
+    confirmations: VecDeque<(Update, f32)>,
+    impulses: VecDeque<(Impulse, f32)>,
+    // alloc_corpse_id is a global wrapping counter. Keep individual keys
+    // for reordering, then reject anything older than the evicted window.
+    seen: VecDeque<(Key, Option<[f64; 3]>)>,
+    through: Option<u32>,
+}
+
+fn push<T>(queue: &mut VecDeque<T>, item: T) {
+    if queue.len() >= LIMIT {
+        queue.pop_front();
+    }
+    queue.push_back(item);
+}
+
+fn matches(rag: &CorpseRagdollMsg, u: &Update) -> bool {
+    rag.entity_id == u.owner_entity_id && rag.impulse == u.impulse
+}
+
+impl Fallen {
+    fn key(&self) -> Key {
+        Key {
+            owner: self.owner,
+            id: self.id,
+        }
+    }
+
+    fn newer(&self, seq: u16) -> bool {
+        (seq.wrapping_sub(self.seq as u16) as i16) > 0
+    }
+
+    fn apply(&mut self, hit: Impulse) {
+        if self.newer(hit.seq) {
+            // Count through 65535 -> 0 -> 1. Consume the matching global
+            // impulse even when a protected zone suppressed the local cue.
+            self.seq = self
+                .seq
+                .wrapping_add(u32::from(hit.seq.wrapping_sub(self.seq as u16)));
+        } else if let Effect::Cue(zone, side) = hit.effect
+            && hit.seq == 0
+            && self.seq < 32768
+        {
+            // Direct medical cues are unnumbered. Coalesce immediate retries
+            // without treating the real sequence rollover as an extra cue.
+            if self
+                .last_direct
+                .is_some_and(|(z, s, t)| z == zone && s == side && self.elapsed - t < 0.12)
+            {
+                return;
+            }
+            self.last_direct = Some((zone, side, self.elapsed));
+        } else {
+            return;
+        }
+        match hit.effect {
+            Effect::Cue(zone, side) if !self.cover.protects(zone) => self.body.twitch(zone, side),
+            Effect::Kick(v) => self.body.kick(v),
+            _ => {}
+        }
+    }
+}
+
+impl Sequence {
+    fn seen(&self, key: Key) -> bool {
+        self.through
+            .is_some_and(|id| key.id.wrapping_sub(id) as i32 <= 0)
+            || self.seen.iter().any(|(k, _)| *k == key)
+    }
+
+    fn remember(&mut self, key: Key, origin: Option<[f64; 3]>) {
+        if self.seen(key) {
+            return;
+        }
+        if self.seen.len() >= LIMIT
+            && let Some((old, _)) = self.seen.pop_front()
+            && self
+                .through
+                .is_none_or(|id| old.id.wrapping_sub(id) as i32 > 0)
+        {
+            self.through = Some(old.id);
+        }
+        self.seen.push_back((key, origin));
+    }
+
+    pub(super) fn replay(&mut self, fallen: &mut Fallen) {
+        self.impulses.retain(|(hit, _)| {
+            if hit.key != fallen.key() {
+                return true;
+            }
+            fallen.apply(*hit);
+            false
+        });
+    }
+}
+
+impl Bodies {
+    pub(super) fn age(&mut self, dt: f32) {
+        self.list.retain_mut(|f| {
+            f.elapsed += dt;
+            f.elapsed < LIFETIME
+        });
+        self.pending.retain_mut(|p| {
+            p.wait += dt;
+            p.wait < PAIR_TIMEOUT
+        });
+        self.sequence.confirmations.retain_mut(|(_, age)| {
+            *age += dt;
+            *age < PAIR_TIMEOUT
+        });
+        self.sequence.impulses.retain_mut(|(_, age)| {
+            *age += dt;
+            *age < PAIR_TIMEOUT
+        });
+    }
+
+    pub(super) fn ragdoll(&mut self, rag: &CorpseRagdollMsg) {
+        if !rag
+            .pos
+            .iter()
+            .all(|v| v.is_finite() && v.abs() < 32_000_000.)
+            || !rag.impulse.iter().all(|v| v.is_finite())
+        {
+            return;
+        }
+        self.flinches.remove(&rag.entity_id);
+        let cue = self.cues.remove(&rag.entity_id).map(|p| p.0);
+        if self.pending.iter().any(|p| p.id.is_none() && p.rag == *rag) {
+            return;
+        }
+        push(
+            &mut self.pending,
+            Pending {
+                rag: rag.clone(),
+                cue,
+                id: None,
+                wait: 0.,
+                snapshot: None,
+            },
+        );
+        let ids = &mut self.sequence.confirmations;
+        if let Some(i) = ids.iter().position(|(u, _)| matches(rag, u))
+            && let Some((u, age)) = ids.remove(i)
+        {
+            self.confirm(u, age);
+        }
+    }
+
+    fn confirm(&mut self, u: Update, age: f32) {
+        let key = Key {
+            owner: u.owner_entity_id,
+            id: u.corpse_id,
+        };
+        // A replay of an old confirmation must not eat the next death of
+        // the same player at a different position (often both impulses are zero).
+        if self.sequence.seen(key) {
+            if let Some((_, origin)) = self.sequence.seen.iter().find(|(k, _)| *k == key)
+                && let Some(i) = self.pending.iter().position(|p| {
+                    p.id.is_none()
+                        && matches(&p.rag, &u)
+                        && origin.is_none_or(|pos| pos == p.rag.pos)
+                })
+            {
+                self.pending.remove(i);
+            }
+            return;
+        }
+        if self.list.iter().any(|f| f.id == key.id)
+            || self.pending.iter().any(|p| p.id == Some(key.id))
+        {
+            return;
+        }
+        if let Some(p) = self
+            .pending
+            .iter_mut()
+            .find(|p| p.id.is_none() && matches(&p.rag, &u))
+        {
+            p.id = Some(key.id);
+            p.wait = p.wait.max(age);
+            self.sequence.remember(key, Some(p.rag.pos));
+        } else if !self
+            .sequence
+            .confirmations
+            .iter()
+            .any(|(c, _)| c.corpse_id == key.id)
+        {
+            push(&mut self.sequence.confirmations, (u, 0.));
+        }
+    }
+
+    pub(super) fn update(&mut self, u: Update) {
+        let key = Key {
+            owner: u.owner_entity_id,
+            id: u.corpse_id,
+        };
+        if key.id == 0 {
+            return;
+        }
+        if u.destroyed_zones_mask & REMOVED != 0 {
+            self.list.retain(|f| f.key() != key);
+            self.pending
+                .retain(|p| p.id != Some(key.id) || p.rag.entity_id != key.owner);
+            self.sequence
+                .confirmations
+                .retain(|(c, _)| c.corpse_id != key.id || c.owner_entity_id != key.owner);
+            self.sequence.impulses.retain(|(hit, _)| hit.key != key);
+            self.sequence.remember(key, None);
+            if u.event_seq == 1 {
+                self.confirm(u, 0.);
+            }
+            return;
+        }
+        if !u.impulse.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        if u.event_seq == 1 && !self.list.iter().any(|f| f.key() == key && f.newer(1)) {
+            self.confirm(u, 0.);
+        } else {
+            self.impulse(Impulse {
+                key,
+                seq: u.event_seq,
+                effect: Effect::Kick(Vec3::from_array(u.impulse)),
+            });
+        }
+    }
+
+    pub(super) fn impact(&mut self, owner: u32, id: u32, seq: u16, zone: BodyZone, side: u8) {
+        self.impulse(Impulse {
+            key: Key { owner, id },
+            seq,
+            effect: Effect::Cue(zone, side),
+        });
+    }
+
+    fn impulse(&mut self, hit: Impulse) {
+        if let Some(f) = self.list.iter_mut().find(|f| f.key() == hit.key) {
+            f.apply(hit);
+        } else if !self.sequence.seen(hit.key)
+            || self
+                .pending
+                .iter()
+                .any(|p| p.id == Some(hit.key.id) && p.rag.entity_id == hit.key.owner)
+        {
+            push(&mut self.sequence.impulses, (hit, 0.));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::*;
+    use sector0_protocol::messages::{CorpsePostMortemUpdateMsg, DismembermentKind, NpcPosture};
+
+    fn rag(x: f64) -> ServerMessage {
+        ServerMessage::CorpseRagdoll(CorpseRagdollMsg {
+            entity_id: 7,
+            pos: [x, 0., 0.],
+            impulse: [x as f32, 0., 0.],
+            dismemberment: DismembermentKind::IntactRagdoll,
+            destroyed_zone: None,
+            spawn_blood_pool: false,
+        })
+    }
+
+    fn update(id: u32, seq: u16, x: f32, removed: bool) -> ServerMessage {
+        ServerMessage::CorpsePostMortemUpdate(CorpsePostMortemUpdateMsg {
+            owner_entity_id: 7,
+            corpse_id: id,
+            posture: NpcPosture::DeadIntact,
+            destroyed_zones_mask: if removed { 128 } else { 0 },
+            impulse: [x, 0., 0.],
+            event_seq: seq,
+        })
+    }
+
+    fn receive(events: &[ServerMessage]) -> Bodies {
+        let world = Sector0ClientWorldState::default();
+        let mut bodies = Bodies::default();
+        for event in events {
+            bodies.receive(event, &world);
+        }
+        bodies
+    }
+
+    fn draw(bodies: &mut Bodies, skin: &str) -> Vec<PeerDraw> {
+        for p in &mut bodies.pending {
+            p.snapshot.get_or_insert_with(|| Snapshot {
+                pose: Pose::default(),
+                skin: Skin {
+                    key: skin.into(),
+                    pixels: vec![255; 64 * 64 * 4].into(),
+                    slim: false,
+                },
+                yaw: 0.,
+                cover: Cover::default(),
+            });
+        }
+        bodies.spawn_ready(&mut Sector0VfxPool::default());
+        let mut draws = Vec::new();
+        bodies.extract(None, &mut draws);
+        draws
+    }
+
+    #[test]
+    fn late_id_uses_the_captured_skin_and_respawn_leaves_the_first_body_alone() {
+        let world = Sector0ClientWorldState::default();
+        let mut bodies = receive(&[rag(1.)]);
+        assert!(draw(&mut bodies, "before").is_empty());
+        bodies.age(0.35);
+        assert!(draw(&mut bodies, "after").is_empty());
+        bodies.receive(&update(41, 1, 1., false), &world);
+        let draws = draw(&mut bodies, "after");
+        assert_eq!(draws.len(), 1);
+        assert_eq!(draws[0].entity, 41);
+        assert_eq!(draws[0].skin.key, "before");
+        // A second death may have exactly the same owner, position and impulse.
+        bodies.receive(&rag(1.), &world);
+        bodies.receive(&update(42, 1, 1., false), &world);
+        let draws = draw(&mut bodies, "after");
+        assert_eq!(draws.len(), 2);
+        assert_eq!(draws[1].entity, 42);
+        assert_eq!(draws[1].skin.key, "after");
+        let mut foreign = update(42, 2, 0., true);
+        if let ServerMessage::CorpsePostMortemUpdate(u) = &mut foreign {
+            u.owner_entity_id = 8;
+        }
+        bodies.receive(&foreign, &world);
+        bodies.receive(&update(41, 2, 0., true), &world);
+        bodies.receive(&rag(1.), &world);
+        bodies.receive(&update(41, 1, 1., false), &world);
+        let draws = draw(&mut bodies, "replay");
+        assert_eq!(draws.len(), 1);
+        assert_eq!(draws[0].entity, 42);
+    }
+
+    #[test]
+    fn early_and_wrapping_impulses_replay_once_without_restarting_the_fall() {
+        let world = Sector0ClientWorldState::default();
+        let mut once = receive(&[rag(1.), update(41, 1, 1., false)]);
+        let mut replayed = receive(&[
+            update(41, 2, 2., false),
+            rag(1.),
+            update(41, 1, 1., false),
+            update(41, 2, 2., false),
+        ]);
+        draw(&mut once, "first");
+        draw(&mut replayed, "first");
+        once.receive(&update(41, 2, 2., false), &world);
+        for bodies in [&mut once, &mut replayed] {
+            bodies.list[0].body.advance(0.1, |_| None);
+            bodies.list[0].seq = u32::from(u16::MAX);
+            bodies.impact(7, 41, 0, BodyZone::RightArm, 1);
+        }
+        replayed.receive(&update(41, 0, 3., false), &world);
+        replayed.impact(7, 41, 0, BodyZone::RightArm, 1);
+        for bodies in [&mut once, &mut replayed] {
+            bodies.receive(&update(41, 1, 1., false), &world);
+        }
+        replayed.receive(&update(41, 1, 1., false), &world);
+        replayed.receive(&update(41, u16::MAX, 4., false), &world);
+        for bodies in [&mut once, &mut replayed] {
+            assert_eq!(bodies.list[0].seq, 65537);
+            assert!(bodies.list[0].body.age > 0.);
+            bodies.list[0].body.advance(0.1, |_| None);
+        }
+        assert_eq!(once.list[0].body.chest(), replayed.list[0].body.chest());
+    }
+
+    #[test]
+    fn expiry_and_capacity_eviction_reject_replays_until_connection_reset() {
+        let world = Sector0ClientWorldState::default();
+        let mut bodies = Bodies::default();
+        for id in 1..=3 * LIMIT as u32 {
+            bodies.receive(&rag(1.), &world);
+            bodies.receive(&update(id, 1, 1., false), &world);
+            bodies.spawn_ready(&mut Sector0VfxPool::default());
+        }
+        assert_eq!(draw(&mut bodies, "first").len(), LIMIT);
+        bodies.age(60.);
+        for id in [1, 3 * LIMIT as u32] {
+            bodies.receive(&rag(1.), &world);
+            bodies.receive(&update(id, 1, 1., false), &world);
+        }
+        assert!(draw(&mut bodies, "replay").is_empty());
+        bodies = Bodies::default();
+        bodies.receive(&rag(1.), &world);
+        bodies.receive(&update(1, 1, 1., false), &world);
+        assert_eq!(draw(&mut bodies, "reset").len(), 1);
+    }
+
+    #[test]
+    fn stale_confirmation_cannot_swallow_a_new_position_with_the_same_impulse() {
+        let world = Sector0ClientWorldState::default();
+        let mut bodies = receive(&[rag(1.), update(41, 1, 1., false)]);
+        draw(&mut bodies, "first");
+        let mut next = rag(1.);
+        if let ServerMessage::CorpseRagdoll(c) = &mut next {
+            c.pos = [3., 0., 0.];
+        }
+        bodies.receive(&next, &world);
+        bodies.receive(&update(41, 1, 1., false), &world);
+        bodies.receive(&update(42, 1, 1., false), &world);
+        let draws = draw(&mut bodies, "second");
+        assert_eq!(draws.len(), 2);
+        assert_eq!(draws[1].pos, [3., 0., 0.]);
+    }
+
+    #[test]
+    fn global_ids_wrap_past_zero_without_reviving_old_ids() {
+        let world = Sector0ClientWorldState::default();
+        let mut bodies = Bodies::default();
+        for id in (u32::MAX - LIMIT as u32..=u32::MAX).chain([1, 2]) {
+            bodies.receive(&rag(1.), &world);
+            bodies.receive(&update(id, 1, 1., false), &world);
+        }
+        let draws = draw(&mut bodies, "wrapped");
+        assert_eq!(draws.last().unwrap().entity, 2);
+        bodies.age(60.);
+        bodies.receive(&rag(1.), &world);
+        bodies.receive(&update(u32::MAX - LIMIT as u32, 1, 1., false), &world);
+        assert!(draw(&mut bodies, "old").is_empty());
+    }
+
+    #[test]
+    fn unmatched_packets_are_bounded_and_expire_even_without_assets() {
+        let world = Sector0ClientWorldState::default();
+        let mut bodies = Bodies::default();
+        for id in 1..=2 * LIMIT as u32 {
+            bodies.receive(&rag(id as f64), &world);
+            bodies.receive(&update(id, 1, -1., false), &world);
+            bodies.receive(&update(id, 2, 1., false), &world);
+        }
+        assert_eq!(bodies.pending.len(), LIMIT);
+        assert_eq!(bodies.sequence.confirmations.len(), LIMIT);
+        assert_eq!(bodies.sequence.impulses.len(), LIMIT);
+        bodies.age(6.);
+        assert!(bodies.pending.is_empty());
+        assert!(bodies.sequence.confirmations.is_empty());
+        assert!(bodies.sequence.impulses.is_empty());
+    }
+
+    #[test]
+    fn repeating_the_creation_pair_does_not_duplicate_a_body() {
+        let bodies = receive(&[
+            rag(1.),
+            update(41, 1, 1., false),
+            rag(1.),
+            update(41, 1, 1., false),
+        ]);
+        assert_eq!(bodies.pending.len(), 1);
+        assert_eq!(bodies.pending[0].id, Some(41));
+    }
+
+    #[test]
+    fn reversed_creation_and_a_second_death_keep_both_authoritative_ids() {
+        let bodies = receive(&[
+            update(41, 1, 1., false),
+            rag(2.),
+            update(42, 1, 2., false),
+            rag(1.),
+        ]);
+        assert_eq!(bodies.pending.len(), 2);
+        assert_eq!(bodies.pending[0].id, Some(42));
+        assert_eq!(bodies.pending[1].id, Some(41));
+    }
+
+    #[test]
+    fn removal_can_be_the_very_first_update_or_arrive_before_creation() {
+        for events in [
+            [rag(1.), update(41, 1, 1., true), update(41, 1, 1., false)],
+            [update(41, 2, 2., true), rag(1.), update(41, 1, 1., false)],
+        ] {
+            assert!(receive(&events).pending.is_empty());
+        }
+    }
+}
