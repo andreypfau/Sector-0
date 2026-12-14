@@ -36,6 +36,12 @@ const RED: Color = [1., 0.29, 0.15, 1.];
 const CYAN: Color = [0.37, 0.92, 1., 1.];
 const LABEL: Color = [0.77, 0.80, 0.74, 1.];
 
+const LED_IDLE: Color = [0.180, 0.784, 0.345, 1.];
+const LED_RX: Color = [0.361, 1.0, 0.518, 1.];
+const LED_TX: Color = [1.0, 0.204, 0.165, 1.];
+const LED_JAM_HI: Color = [1.0, 0.596, 0.125, 1.];
+const LED_JAM_LO: Color = [0.392, 0.204, 0.031, 1.];
+
 fn alpha([r, g, b, _]: Color, a: f32) -> Color {
     [r, g, b, a]
 }
@@ -72,6 +78,41 @@ fn wave(
             y - (sample * 2.7).clamp(-1., 1.) * factor * h,
         );
         b.line(prev.x, prev.y, next.x, next.y, thickness, color);
+        prev = next;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mini_wave(
+    b: &mut HudBatch,
+    s: &Station,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    tx: bool,
+    jammer_01: f32,
+    time: f32,
+    primary: Color,
+) {
+    let trace = if jammer_01 >= 0.35 || tx { RED } else { primary };
+    b.rect(x, y - 0.3, w, 0.6, alpha(primary, 0.22));
+    let factor = (s.rx * 10.).clamp(0., 1.);
+    let count = s.wave.len();
+    let mut prev = Vec2::new(x, y);
+    for i in 0..count {
+        let mut sample = if tx {
+            0.55 * (time * 28. + i as f32 * 0.42).sin()
+                + 0.25 * (time * 67. + i as f32 * 0.9).sin()
+        } else {
+            (s.wave[i] * 2.7).clamp(-1., 1.) * factor
+        };
+        if jammer_01 >= 0.25 {
+            let saw = (((i as i32 * 7 + (time * 45.) as i32) & 7) as f32 / 3.5) - 1.;
+            sample = (sample * (1. - jammer_01 * 0.45) + saw * jammer_01 * 0.7).clamp(-1., 1.);
+        }
+        let next = Vec2::new(x + (i + 1) as f32 * w / count as f32, y - sample * h);
+        b.line(prev.x, prev.y, next.x, next.y, 0.75, trace);
         prev = next;
     }
 }
@@ -159,12 +200,23 @@ impl Display {
                 && self.station.tune.power
             {
                 let r = h / 190. * p.zoom;
-                let color = if self.tx {
-                    RED
-                } else if self.station.rx > 0. {
-                    GREEN
+                let jam = self
+                    .station
+                    .spectrum
+                    .as_ref()
+                    .is_some_and(|s| s.jammer_01 >= 0.35);
+                let color = if jam {
+                    if ((self.time / 0.18) as u32) & 1 == 0 {
+                        LED_JAM_HI
+                    } else {
+                        LED_JAM_LO
+                    }
+                } else if self.tx {
+                    LED_TX
+                } else if self.station.receiving() {
+                    LED_RX
                 } else {
-                    AMBER
+                    LED_IDLE
                 };
                 b.rect(pt.x - r, pt.y - r, 2. * r, 2. * r, color);
             }
@@ -186,7 +238,8 @@ impl Display {
             }
             return;
         }
-        let jam = s.spectrum.as_ref().is_some_and(|s| s.jammer_01 >= 0.4);
+        let jammer = s.spectrum.as_ref().map_or(0., |s| s.jammer_01);
+        let jam = jammer >= 0.4;
         let color = if jam { AMBER } else { GREEN };
         b.rect(
             0.,
@@ -200,9 +253,10 @@ impl Display {
             },
         );
         b.rect_outline(0., 0., 66., 32., 0.6, DARK);
+        let rx = s.receiving();
         let status = if self.tx {
             "TX"
-        } else if s.rx > 0. {
+        } else if rx {
             "RX"
         } else {
             "--"
@@ -234,8 +288,24 @@ impl Display {
             s.tune.freq,
             if self.tx { RED } else { color },
         );
-        wave(b, s, 3., 26., 44., 3.8, 0.7, color);
+        mini_wave(b, s, 3., 26., 44., 3.4, self.tx, jammer, self.time, color);
         let q = s.spectrum.as_ref().map_or(0., |s| s.signal_q);
+        let lit_bars = if self.tx {
+            5
+        } else if jammer >= 0.55 {
+            if ((self.time * 6.) as u32) & 1 == 0 {
+                5
+            } else {
+                1
+            }
+        } else {
+            (q * 5.).round().clamp(0., 5.) as usize
+        };
+        let bar_col = if self.tx || jammer >= 0.45 {
+            RED
+        } else {
+            color
+        };
         for i in 0..5 {
             let h = 2. + i as f32 * 1.4;
             b.rect(
@@ -243,7 +313,11 @@ impl Display {
                 30. - h,
                 2.,
                 h,
-                alpha(color, if q * 5. > i as f32 { 1. } else { 0.15 }),
+                if i < lit_bars {
+                    bar_col
+                } else {
+                    alpha(color, 0.15)
+                },
             );
         }
     }
@@ -535,5 +609,75 @@ mod tests {
                 p.is_finite() && p.min_element() >= 0. && p.cmple(size).all()
             }));
         }
+    }
+
+    #[test]
+    fn lcd_tx_draws_live_red_wave_and_full_s_meter_and_idle_led_is_green() {
+        let size = Vec2::new(1280., 720.);
+        let model = Arc::new(
+            model::Model::load(&crate::vehicle::catalog::default_assets_root()).unwrap(),
+        );
+        let mut panel = Panel::new(None, false, false);
+        panel.phase = 1.;
+        panel.pose.place(&model, size, false, 1., Vec2::ZERO, 1.);
+
+        // 1. Powered idle LED must be steady green (not amber).
+        let mut idle_station = Station::default();
+        idle_station.tune.power = true;
+        let idle_disp = Display {
+            panel,
+            model: Some(model.clone()),
+            station: idle_station,
+            tx: false,
+            time: 1.0,
+        };
+        let mut idle_batch = HudBatch::new();
+        idle_disp.draw(&mut idle_batch, size.x, size.y);
+        let led_pt = panel.pose.led(&model, size).unwrap();
+        let led_vert = idle_batch
+            .verts
+            .iter()
+            .find(|v| (Vec2::from(v.pos_px) - led_pt).length() < 8.0)
+            .expect("led vertex emitted");
+        assert!(
+            led_vert.color[1] > 0.65 && led_vert.color[0] < 0.35,
+            "powered idle LED should be green, got {:?}",
+            led_vert.color
+        );
+
+        // 2. TX mode with zero RX samples must draw non-flat red waveform + 5 lit red S-meter bars.
+        let mut tx_station = Station::default();
+        tx_station.tune.power = true;
+        let tx_disp = Display {
+            panel,
+            model: Some(model),
+            station: tx_station,
+            tx: true,
+            time: 1.25,
+        };
+        let mut lcd_batch = HudBatch::new();
+        tx_disp.lcd(&mut lcd_batch);
+        let wave_ys: Vec<f32> = lcd_batch
+            .verts
+            .iter()
+            .filter(|v| v.pos_px[0] >= 2.5 && v.pos_px[0] <= 47.5 && v.pos_px[1] >= 21.0 && v.pos_px[1] <= 31.0 && v.color[0] > 0.85 && v.color[1] < 0.45)
+            .map(|v| v.pos_px[1])
+            .collect();
+        let y_min = wave_ys.iter().copied().fold(f32::INFINITY, f32::min);
+        let y_max = wave_ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            !wave_ys.is_empty() && (y_max - y_min) > 2.0,
+            "TX mini-LCD wave must oscillate in red (y span = {})",
+            y_max - y_min
+        );
+        let red_smeter_verts = lcd_batch
+            .verts
+            .iter()
+            .filter(|v| v.pos_px[0] >= 48.0 && v.pos_px[1] >= 20.0 && v.color[0] > 0.85 && v.color[1] < 0.45 && v.color[3] > 0.9)
+            .count();
+        assert!(
+            red_smeter_verts >= 20,
+            "TX must light all 5 S-meter bars in red, got {red_smeter_verts} verts"
+        );
     }
 }

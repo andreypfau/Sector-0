@@ -39,6 +39,7 @@ use crate::vehicle::control::{VehicleControlState, mc_look_dir};
 #[derive(SystemParam)]
 pub struct RadioUiGuard<'w, 's> {
     events: MessageReader<'w, 's, crate::protocol_bridge::Sector0ServerEvent>,
+    focus: MessageReader<'w, 's, bevy::window::WindowFocused>,
     camera: Query<'w, 's, &'static Transform, With<mcrs_minecraft_client::camera::PlayerCamera>>,
     slots: Query<'w, 's, &'static mcrs_minecraft_engine_item::Slots, With<Player>>,
     selected: Query<'w, 's, &'static mcrs_minecraft_engine_item::Selected, With<Player>>,
@@ -321,7 +322,7 @@ pub fn poll_radio_ew_controls(
     mut keys: ResMut<ButtonInput<KeyCode>>,
     buttons: Res<ButtonInput<MouseButton>>,
     mut wheel: MessageReader<MouseWheel>,
-    window_q: Query<&Window, With<PrimaryWindow>>,
+    window_q: Query<(Entity, &Window), With<PrimaryWindow>>,
     mut guard: RadioUiGuard,
     world_state: Res<Sector0ClientWorldState>,
     player_q: Query<&PhysicsTransform, With<Player>>,
@@ -361,6 +362,7 @@ pub fn poll_radio_ew_controls(
         radio.ui.block_ptt = keys.pressed(KeyCode::AltLeft);
         radio.qa_input = None;
         guard.events.clear();
+        guard.focus.clear();
         return;
     }
 
@@ -374,6 +376,7 @@ pub fn poll_radio_ew_controls(
     {
         radio.ui.sync(rs, dt);
     } else {
+        radio.ui.tick_timers(dt);
         radio.ui.hand.tune.power = radio.handheld_power;
         radio.ui.hand.tune.freq = radio.handheld_freq_khz;
         radio.ui.hand.tune.volume = radio.handheld_vol_01;
@@ -434,12 +437,19 @@ pub fn poll_radio_ew_controls(
         .radio_state
         .as_ref()
         .is_some_and(|rs| rs.handheld_present && rs.handheld_power);
-    let window = window_q.iter().next();
+    let primary = window_q.iter().next();
+    let window = primary.map(|(_, w)| w);
     let size = window.map_or(Vec2::new(1280., 720.), |w| {
         w.physical_size().as_vec2().max(Vec2::ONE)
     });
+    let lost_focus = primary.is_some_and(|(id, _)| {
+        guard
+            .focus
+            .read()
+            .any(|ev| ev.window == id && !ev.focused)
+    });
     let automated = radio.qa_input.is_some() || preview;
-    let focused = window.is_some_and(|w| w.focused) || automated;
+    let focused = window.is_none_or(|w| w.focused) && !lost_focus;
     let alive = local_id
         .and_then(|id| world_state.player_medical.get(&id))
         .is_none_or(|m| m.life_state == sector0_protocol::messages::LifeStateKind::Alive);
@@ -516,8 +526,7 @@ pub fn poll_radio_ew_controls(
         .qa_ptt_override
         .unwrap_or_else(|| keys.pressed(KeyCode::AltLeft));
     let test_tone = radio.qa_test_tone_hz.is_some();
-    let enabled =
-        (!blocked || (test_tone && alive && !modal_blocked)) && (radio_present || preview);
+    let enabled = !blocked && (radio_present || preview);
     let request_ptt = radio.ui.wants_ptt(requested, enabled)
         && radio_present
         && radio.udp_socket.is_some()
@@ -682,7 +691,7 @@ pub fn poll_radio_ew_controls(
     let (win_w, win_h, cursor_px) = window_q
         .iter()
         .next()
-        .map(|w| {
+        .map(|(_, w)| {
             (
                 w.physical_width() as f32,
                 w.physical_height() as f32,
@@ -1061,5 +1070,101 @@ mod tests {
         assert_eq!(clamp_radio_freq_khz(88_500), 88_500);
         assert_eq!(ew_bandwidth_for_mode(1), 1_000);
         assert_eq!(ew_bandwidth_for_mode(2), 24_000);
+    }
+
+    #[test]
+    fn focus_loss_drops_ptt_even_with_synthetic_test_tone_and_qa_pointer() {
+        use bevy::input::mouse::MouseWheel;
+        use bevy::window::{PrimaryWindow, WindowFocused};
+        use sector0_protocol::messages::{RadioStateSyncMsg, RadioUdpSessionMsg};
+
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp_port = server.local_addr().unwrap().port();
+        let mut world_state = Sector0ClientWorldState::default();
+        world_state.radio_state = Some(RadioStateSyncMsg {
+            handheld_present: true,
+            handheld_power: true,
+            handheld_freq_khz: 88_000,
+            handheld_vol: 0.75,
+            handheld_squelch: true,
+            handheld_tx: false,
+            handheld_scanning: false,
+            nearby_vehicle_radios: vec![],
+            active_peers_tx: vec![],
+        });
+        world_state.radio_udp_session = Some(RadioUdpSessionMsg {
+            udp_port,
+            session_token: 42,
+            sample_rate_hz: AUDIO_SAMPLE_RATE_HZ,
+            frame_ms: sector0_radio::AUDIO_FRAME_MS,
+        });
+
+        let mut app = App::new();
+        app.insert_resource(Time::<()>::default())
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .add_message::<MouseWheel>()
+            .add_message::<WindowFocused>()
+            .add_message::<crate::protocol_bridge::Sector0ServerEvent>()
+            .add_message::<PlaySoundRequest>()
+            .add_message::<PlayPcmFrameRequest>()
+            .insert_resource(world_state)
+            .init_resource::<crate::vehicle::catalog::VehicleSpecCatalog>()
+            .init_resource::<VehicleControlState>()
+            .init_resource::<UavControlState>()
+            .init_resource::<ArtilleryMapState>()
+            .init_resource::<GearUiState>()
+            .init_resource::<InfantryControlState>()
+            .insert_resource(RadioEwState {
+                qa_test_tone_hz: Some(440.),
+                qa_ptt_override: Some(true),
+                qa_input: Some(RadioPointer::default()),
+                ..Default::default()
+            })
+            .add_systems(Update, poll_radio_ew_controls);
+        let win_entity = app
+            .world_mut()
+            .spawn((Window::default(), PrimaryWindow))
+            .id();
+        app.world_mut().spawn(JoinedGame {
+            player_id: 7,
+            dimensions: vec![],
+        });
+
+        // Frame 1: focused -> PTT activates cleanly with synthetic test tone.
+        app.update();
+        assert!(app.world().resource::<RadioEwState>().ptt_active);
+
+        // Frame 2: single-frame focus loss event (even if window.focused restored to true) MUST drop PTT!
+        app.world_mut()
+            .write_message(WindowFocused {
+                window: win_entity,
+                focused: false,
+            });
+        app.world_mut()
+            .write_message(WindowFocused {
+                window: win_entity,
+                focused: true,
+            });
+        app.update();
+        assert!(
+            !app.world().resource::<RadioEwState>().ptt_active,
+            "focus loss must immediately drop PTT even with qa_test_tone_hz/qa_input"
+        );
+
+        // Frame 3: still focused, override still true -> must NOT auto-restart until released.
+        app.update();
+        assert!(!app.world().resource::<RadioEwState>().ptt_active);
+
+        // Frame 4-5: release and re-press -> TX resumes.
+        app.world_mut()
+            .resource_mut::<RadioEwState>()
+            .qa_ptt_override = Some(false);
+        app.update();
+        app.world_mut()
+            .resource_mut::<RadioEwState>()
+            .qa_ptt_override = Some(true);
+        app.update();
+        assert!(app.world().resource::<RadioEwState>().ptt_active);
     }
 }

@@ -168,11 +168,10 @@ impl RadioUi {
             };
             view.needle = normalized(t.freq);
             view.knob_vol = t.volume;
+            if view.cab.is_none() {
+                view.pose.snap(t, frame.tx);
+            }
             self.panel = Some(view);
-            feedback = Some(Feedback {
-                sound: "radio/button_press.ogg",
-                command: None,
-            });
         }
         let view = self.panel.as_mut()?;
         if let Some(cab) = view.cab {
@@ -216,7 +215,7 @@ impl RadioUi {
                     view.reset();
                 }
                 let unit = layout.map_or((self.size.y / 480.).max(1.), |l| l.scale);
-                let mut action = view.gesture(p, prev, view.hover, unit);
+                let mut action = view.gesture(p, prev, hit, view.hover, unit);
                 if action.is_none() && view.capture.is_none() {
                     action = [
                         (KeyCode::Space, Control::Power, 1),
@@ -270,7 +269,18 @@ impl RadioUi {
             && let Some(model) = self.model.as_deref()
         {
             let tx = !view.closing && (frame.tx || matches!(view.capture, Some(Capture::Ptt)));
-            view.pose.animate(station.tune, tx, frame.time, dt);
+            let cursor_norm = (p.cursor / self.size.max(Vec2::ONE)) * 2. - Vec2::ONE;
+            let orbiting = matches!(view.capture, Some(Capture::Orbit { moved: true, .. }));
+            view.pose.animate_with_motion(
+                station.tune,
+                tx,
+                frame.time,
+                dt,
+                view.lift(),
+                view.orbit,
+                cursor_norm,
+                orbiting,
+            );
             view.pose.place(
                 model,
                 self.size,
@@ -324,7 +334,7 @@ impl RadioUi {
         json!({"open":true, "vehicle":p.vehicle(), "left_hand":p.left_hand, "closing":p.closing,
             "orbit":p.orbit.to_array(),"zoom":p.zoom, "phase":p.phase,"buttons":points,
             "power":t.power,"freq_khz":t.freq,"volume":t.volume,"sql":t.squelch,"scanning":t.scanning,
-            "locked":station.is_some_and(Station::locked), "rx":station.is_some_and(|s| s.rx>0.),
+            "locked":station.is_some_and(Station::locked), "rx":station.is_some_and(Station::receiving),
             "hover":p.hover.map(|h| format!("{h:?}")), "ptt_held":matches!(p.capture,Some(Capture::Ptt))})
     }
 }
@@ -430,6 +440,7 @@ impl Panel {
         &mut self,
         p: RadioPointer,
         prev: RadioPointer,
+        raw_hit: Option<Control>,
         hit: Option<Control>,
         scale: f32,
     ) -> Option<(Control, i32)> {
@@ -482,7 +493,7 @@ impl Panel {
             } else {
                 return Some((part, if part == Control::Minus { -1 } else { 1 }));
             }
-        } else if (right || down) && self.cab.is_none() {
+        } else if (right || (down && raw_hit.is_none())) && self.cab.is_none() {
             if down && self.reset_window > 0. {
                 self.reset();
             } else if down {
@@ -510,6 +521,13 @@ impl Panel {
 impl RadioUi {
     pub fn pose(&self) -> Option<model::Pose> {
         self.panel.filter(|p| p.cab.is_none()).map(|p| p.pose)
+    }
+
+    pub fn tick_timers(&mut self, dt: f32) {
+        self.hand.tick_timers(dt);
+        for cab in self.cabs.values_mut() {
+            cab.tick_timers(dt);
+        }
     }
 
     pub fn sync(&mut self, incoming: &RadioStateSyncMsg, dt: f32) {
@@ -666,10 +684,23 @@ impl Station {
                 || self.spectrum.as_deref().is_some_and(signal_locked))
     }
 
-    fn sync(&mut self, mut incoming: Tuning, dragging: bool, dt: f32) {
+    fn receiving(&self) -> bool {
+        self.tune.power
+            && (self.rx > 0.
+                || self
+                    .spectrum
+                    .as_deref()
+                    .is_some_and(|s| s.rx_kind != 0 && s.signal_q >= 0.08))
+    }
+
+    fn tick_timers(&mut self, dt: f32) {
         self.hold = (self.hold - dt).max(0.);
         self.vol_timer = (self.vol_timer - dt).max(0.);
         self.rx = (self.rx - dt).max(0.);
+    }
+
+    fn sync(&mut self, mut incoming: Tuning, dragging: bool, dt: f32) {
+        self.tick_timers(dt);
         if dragging || self.hold > 0. {
             return;
         }
@@ -859,11 +890,11 @@ mod tests {
         p.target = Vec2::new(72., 32.);
         let up = RadioPointer::default();
         let down = RadioPointer { left: true, ..up };
-        p.gesture(down, up, None, 1.);
+        p.gesture(down, up, None, None, 1.);
         p.advance(0.06);
-        p.gesture(up, down, None, 1.);
+        p.gesture(up, down, None, None, 1.);
         p.advance(0.05);
-        p.gesture(down, up, None, 1.);
+        p.gesture(down, up, None, None, 1.);
         assert_eq!(p.target, Vec2::ZERO);
         assert_eq!(p.target_zoom, 1.);
     }
@@ -919,23 +950,23 @@ mod tests {
             right: true,
             ..Default::default()
         };
-        panel.gesture(p, RadioPointer::default(), None, 1.);
+        panel.gesture(p, RadioPointer::default(), None, None, 1.);
         let previous = p;
         p.cursor.x += 60.;
-        panel.gesture(p, previous, None, 1.);
+        panel.gesture(p, previous, None, None, 1.);
         let previous = p;
         p.right = false;
-        panel.gesture(p, previous, None, 1.);
+        panel.gesture(p, previous, None, None, 1.);
         assert!(!panel.closing && panel.target.x > 0.);
         let orbit = panel.target;
         let previous = p;
         p.left = true;
-        panel.gesture(p, previous, Some(Control::Volume), 1.);
+        panel.gesture(p, previous, Some(Control::Volume), Some(Control::Volume), 1.);
         let previous = p;
         p.cursor.y -= 13.;
         p.right = true;
         assert_eq!(
-            panel.gesture(p, previous, None, 1.),
+            panel.gesture(p, previous, None, None, 1.),
             Some((Control::Volume, 2))
         );
         assert_eq!(panel.target, orbit);
@@ -1021,5 +1052,55 @@ mod tests {
         assert_eq!(station.tune.volume, 0.5);
         station.sync(remote, false, 0.4);
         assert_eq!(station.tune.volume, 0.35);
+    }
+
+    #[test]
+    fn clicking_disabled_button_when_off_does_not_start_orbit() {
+        let root = crate::vehicle::catalog::default_assets_root();
+        let world = crate::protocol_bridge::Sector0ClientWorldState::default();
+        let ctrl = crate::vehicle::control::VehicleControlState::default();
+        let catalog = crate::vehicle::catalog::VehicleSpecCatalog::default();
+        let mut keys = ButtonInput::default();
+        let mut ui = RadioUi::default();
+        ui.hand.tune.power = false;
+        let frame = |pointer| Frame {
+            dt: 0.1,
+            time: 1.,
+            size: Vec2::new(1280., 720.),
+            pointer,
+            blocked: false,
+            left_hand: Some(false),
+            preview: false,
+            tx: false,
+            asset_root: Some(&root),
+            ctrl: &ctrl,
+            world: &world,
+            catalog: &catalog,
+            camera: Quat::IDENTITY,
+        };
+        let mut p = RadioPointer {
+            right: true,
+            ..Default::default()
+        };
+        ui.update(frame(p), &mut keys);
+        p.right = false;
+        for _ in 0..5 {
+            ui.update(frame(p), &mut keys);
+        }
+        let panel = ui.panel.unwrap();
+        let plus = panel
+            .pose
+            .button_position(ui.model.as_ref().unwrap(), ui.size, Control::Plus)
+            .unwrap();
+        p.cursor = plus;
+        p.left = true;
+        ui.update(frame(p), &mut keys);
+        p.cursor.x += 80.;
+        ui.update(frame(p), &mut keys);
+        assert_eq!(
+            ui.panel.unwrap().target,
+            Vec2::ZERO,
+            "dragging over disabled front button while powered off must not orbit"
+        );
     }
 }

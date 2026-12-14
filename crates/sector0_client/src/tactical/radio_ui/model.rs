@@ -50,16 +50,17 @@ impl Model {
         let (body_min, body_max) = bounds("antenna", false)?;
         let (lo, hi) = bounds("screen_glass", true)?;
         let (led_lo, led_hi) = bounds("led_status", true)?;
+        let inset = 0.02 / 32.;
         Some(Self {
             mesh,
             center: Vec3::Y * ((body_min.y + body_max.y) / 2.),
             height: body_max.y - body_min.y,
             glass: [
-                Vec3::new(hi.x, hi.y, lo.z),
-                Vec3::new(lo.x, hi.y, lo.z),
-                Vec3::new(hi.x, lo.y, lo.z),
+                Vec3::new(hi.x - inset, hi.y - inset, lo.z),
+                Vec3::new(lo.x + inset, hi.y - inset, lo.z),
+                Vec3::new(hi.x - inset, lo.y + inset, lo.z),
             ],
-            led: Vec3::new((led_lo.x + led_hi.x) / 2., led_hi.y, led_lo.z),
+            led: Vec3::new((led_lo.x + led_hi.x) / 2., led_hi.y, (led_lo.z + led_hi.z) / 2.),
         })
     }
 
@@ -69,21 +70,61 @@ impl Model {
     }
 }
 
+fn step_button_spring(current: f32, target: f32, dt: f32) -> f32 {
+    if !dt.is_finite() || dt <= 0. {
+        return current.clamp(0., 1.);
+    }
+    let cur = current.clamp(0., 1.);
+    let tgt = target.clamp(0., 1.);
+    if tgt > cur {
+        (cur + dt / 0.065).min(tgt)
+    } else if tgt < cur {
+        (cur - dt / 0.095).max(tgt)
+    } else {
+        cur
+    }
+}
+
 #[derive(Clone, Copy, Default, Debug)]
 pub(crate) struct Pose {
     pub model: Mat4,
     pub highlight: f32,
+    pub dim: f32,
     knobs: Vec2,
-    press: Option<Control>,
-    depth: f32,
-    ptt: f32,
+    power_press: f32,
+    ptt_press: f32,
+    minus_press: f32,
+    plus_press: f32,
+    scan_press: f32,
+    squelch_press: f32,
+    minus_hold: f32,
+    plus_hold: f32,
+    scan_hold: f32,
+    squelch_hold: f32,
+    parallax: Vec2,
+    roll_deg: f32,
+    breath_deg: f32,
+    antenna_deg: f32,
+    antenna_vel: f32,
+    prev_lift: f32,
+    prev_yaw: f32,
     sway: f32,
-    latches: Tuning,
 }
 
 impl Pose {
     pub(crate) fn projection(aspect: f32) -> Mat4 {
         Mat4::orthographic_rh(-aspect * 0.5, aspect * 0.5, -0.5, 0.5, 3., -3.)
+    }
+
+    pub(super) fn snap(&mut self, t: Tuning, ptt: bool) {
+        self.knobs = Vec2::new(
+            16. * PI * normalized(t.freq),
+            (-135. + 270. * t.volume).to_radians(),
+        );
+        self.power_press = f32::from(t.power);
+        self.ptt_press = f32::from(t.power && ptt);
+        self.scan_press = if t.power && t.scanning { 0.68 } else { 0. };
+        self.squelch_press = if t.power && t.squelch { 0.68 } else { 0. };
     }
 
     pub(super) fn place(
@@ -97,13 +138,16 @@ impl Pose {
     ) {
         let side = if left { -1. } else { 1. };
         let pos = Vec3::new(0.349 * side * (1. - t), -0.332 + 0.192 * t, 0.);
-        let yaw = -18. * side * (1. - t) + (-6. + orbit.x) * t;
-        let pitch = -10. * (1. - t) + (3. + orbit.y) * t;
+        let yaw = -18. * side * (1. - t) + (-6. + orbit.x + self.parallax.x) * t;
+        let pitch = (-10. * (1. - t) + (3. + orbit.y + self.parallax.y + self.breath_deg) * t)
+            .clamp(-80., 80.);
+        let roll = -8. * side * (1. - t) + self.roll_deg * t;
         let rot = Quat::from_rotation_x(pitch.to_radians())
             * Quat::from_rotation_y(PI + yaw.to_radians())
-            * Quat::from_rotation_z((-8. * side * (1. - t)).to_radians());
+            * Quat::from_rotation_z(roll.to_radians());
         let scale = 0.58 * (0.561 + (zoom - 0.561) * t) / model.height;
         let scale = scale * (size.x / size.y).min(1.);
+        self.dim = 0.56 * t;
         self.model = Mat4::from_scale_rotation_translation(
             Vec3::splat(scale),
             rot,
@@ -111,22 +155,99 @@ impl Pose {
         );
     }
 
+    #[cfg(test)]
     pub(super) fn animate(&mut self, t: Tuning, ptt: bool, time: f32, dt: f32) {
+        self.animate_with_motion(t, ptt, time, dt, 1., Vec2::ZERO, Vec2::ZERO, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn animate_with_motion(
+        &mut self,
+        t: Tuning,
+        ptt: bool,
+        time: f32,
+        dt: f32,
+        lift: f32,
+        orbit: Vec2,
+        cursor_norm: Vec2,
+        orbiting: bool,
+    ) {
+        let dt = if dt.is_finite() {
+            dt.clamp(0., 0.05)
+        } else {
+            0.016
+        };
         let target = Vec2::new(
             16. * PI * normalized(t.freq),
             (-135. + 270. * t.volume).to_radians(),
         );
-        let k = 1. - (-dt * 22.).exp();
-        self.knobs = self.knobs.lerp(target, k);
-        self.ptt += (f32::from(ptt) - self.ptt) * k;
-        self.depth = (self.depth - dt * 6.).max(0.);
-        self.sway = (time * 2.4).sin() * 0.02;
-        self.latches = t;
+        let knob_k = 1. - (-dt / 0.035).exp();
+        self.knobs = self.knobs.lerp(target, knob_k);
+
+        let par_target = if orbiting {
+            Vec2::ZERO
+        } else {
+            Vec2::new(cursor_norm.x.clamp(-1., 1.) * 5., -cursor_norm.y.clamp(-1., 1.) * 3.)
+        };
+        let par_k = 1. - (-dt / 0.08).exp();
+        self.parallax = self.parallax.lerp(par_target, par_k);
+        self.roll_deg = (time * 1.35).sin() * 0.65;
+        self.breath_deg = (time * 1.85).cos() * 0.45;
+
+        let total_yaw = (self.parallax.x + orbit.x) * lift;
+        if dt > 1e-4 {
+            let lift_vel = (lift - self.prev_lift) / dt;
+            let yaw_vel = (total_yaw - self.prev_yaw) / dt;
+            self.antenna_vel += (-lift_vel * 18. - yaw_vel * 0.22) * dt;
+            let accel = -95. * self.antenna_deg - 7.5 * self.antenna_vel;
+            self.antenna_vel += accel * dt;
+            self.antenna_deg = (self.antenna_deg + self.antenna_vel * dt).clamp(-14., 14.);
+        }
+        self.prev_lift = lift;
+        self.prev_yaw = total_yaw;
+        self.sway = (self.antenna_deg + (time * 2.4).sin() * 1.15).to_radians();
+
+        self.minus_hold = (self.minus_hold - dt).max(0.);
+        self.plus_hold = (self.plus_hold - dt).max(0.);
+        self.scan_hold = (self.scan_hold - dt).max(0.);
+        self.squelch_hold = (self.squelch_hold - dt).max(0.);
+
+        self.power_press = step_button_spring(self.power_press, f32::from(t.power), dt);
+        self.ptt_press = step_button_spring(self.ptt_press, f32::from(t.power && ptt), dt);
+        self.minus_press = step_button_spring(self.minus_press, f32::from(self.minus_hold > 0.), dt);
+        self.plus_press = step_button_spring(self.plus_press, f32::from(self.plus_hold > 0.), dt);
+        self.scan_press = step_button_spring(
+            self.scan_press,
+            if self.scan_hold > 0. {
+                1.
+            } else if t.power && t.scanning {
+                0.68
+            } else {
+                0.
+            },
+            dt,
+        );
+        self.squelch_press = step_button_spring(
+            self.squelch_press,
+            if self.squelch_hold > 0. {
+                1.
+            } else if t.power && t.squelch {
+                0.68
+            } else {
+                0.
+            },
+            dt,
+        );
     }
 
     pub(super) fn press(&mut self, part: Control) {
-        self.press = Some(part);
-        self.depth = 1.;
+        match part {
+            Control::Minus => self.minus_hold = 0.065,
+            Control::Plus => self.plus_hold = 0.065,
+            Control::Scan => self.scan_hold = 0.065,
+            Control::Squelch => self.squelch_hold = 0.065,
+            _ => {}
+        }
     }
 
     pub(super) fn hover(&mut self, model: &Model, part: Option<Control>) {
@@ -140,13 +261,6 @@ impl Pose {
     pub(crate) fn bones(&self, mesh: &BakedGeoMesh) -> [Mat4; MAX_WEAPON_BONES] {
         let mut mats = [Mat4::IDENTITY; MAX_WEAPON_BONES];
         let u = 1. / mesh.units_per_meter;
-        let pressed = |part| {
-            if self.press == Some(part) {
-                self.depth
-            } else {
-                0.
-            }
-        };
         for (mat, bone) in mats.iter_mut().zip(&mesh.bones) {
             let pivot = bone.pivot_m;
             let turn = |q: Quat| Mat4::from_rotation_translation(q, pivot - q * pivot);
@@ -155,21 +269,14 @@ impl Pose {
                 "knob_freq" => turn(Quat::from_rotation_y(-self.knobs.x)),
                 "knob_vol" => turn(Quat::from_rotation_y(-self.knobs.y)),
                 "antenna" => turn(Quat::from_rotation_z(self.sway)),
-                "btn_power_side" => Mat4::from_translation(
-                    Vec3::NEG_X
-                        * u
-                        * 0.12
-                        * pressed(Control::Power).max(0.32 * f32::from(self.latches.power)),
-                ),
-                "btn_ptt_side" => Mat4::from_translation(Vec3::X * u * 0.12 * self.ptt),
-                "btn_step_minus" => front(pressed(Control::Minus)),
-                "btn_step_plus" => front(pressed(Control::Plus)),
-                "btn_scan" => {
-                    front(pressed(Control::Scan).max(0.35 * f32::from(self.latches.scanning)))
+                "btn_power_side" => {
+                    Mat4::from_translation(Vec3::NEG_X * u * 0.12 * self.power_press)
                 }
-                "btn_squelch" => {
-                    front(pressed(Control::Squelch).max(0.35 * f32::from(self.latches.squelch)))
-                }
+                "btn_ptt_side" => Mat4::from_translation(Vec3::X * u * 0.12 * self.ptt_press),
+                "btn_step_minus" => front(self.minus_press),
+                "btn_step_plus" => front(self.plus_press),
+                "btn_scan" => front(self.scan_press),
+                "btn_squelch" => front(self.squelch_press),
                 _ => Mat4::IDENTITY,
             };
         }
@@ -311,5 +418,71 @@ mod tests {
             pose.place(&model, size, left, 1., Vec2::ZERO, 1.);
             assert!(pose.model.transform_point3(model.center).x.abs() < 0.0001);
         }
+    }
+
+    #[test]
+    fn latches_match_java_depths_and_independent_springs_do_not_snap() {
+        let model = Model::load(&crate::vehicle::catalog::default_assets_root()).unwrap();
+        let u = 1. / model.mesh.units_per_meter;
+        let idx = |name: &str| model.mesh.bone_by_name[name];
+
+        // Powered OFF with squelch=true must NOT depress btn_squelch or btn_power_side.
+        let mut pose = Pose::default();
+        let off = Tuning {
+            power: false,
+            squelch: true,
+            scanning: false,
+            ..Default::default()
+        };
+        for _ in 0..20 {
+            pose.animate(off, false, 0., 0.05);
+        }
+        let mats = pose.bones(&model.mesh);
+        assert!(
+            mats[idx("btn_squelch")].w_axis.z.abs() < 1e-6,
+            "squelch must not latch while powered off"
+        );
+        assert!(mats[idx("btn_power_side")].w_axis.x.abs() < 1e-6);
+
+        // Powered ON with squelch + scan: power latches to full 1.0 (0.12 u), scan/squelch to 0.68 (0.07 u).
+        let on = Tuning {
+            power: true,
+            squelch: true,
+            scanning: true,
+            ..Default::default()
+        };
+        for _ in 0..25 {
+            pose.animate(on, false, 0., 0.02);
+        }
+        let mats = pose.bones(&model.mesh);
+        assert!(
+            (mats[idx("btn_power_side")].w_axis.x + 0.12 * u).abs() < 1e-4,
+            "power latch depth expected -0.12 u, got {}",
+            mats[idx("btn_power_side")].w_axis.x / u
+        );
+        assert!(
+            (mats[idx("btn_scan")].w_axis.z - 0.68 * 0.07 * u).abs() < 1e-4,
+            "scan latch depth expected 0.68*0.07 u, got {}",
+            mats[idx("btn_scan")].w_axis.z / (0.07 * u)
+        );
+        assert!(
+            (mats[idx("btn_squelch")].w_axis.z - 0.68 * 0.07 * u).abs() < 1e-4,
+            "squelch latch depth expected 0.68*0.07 u, got {}",
+            mats[idx("btn_squelch")].w_axis.z / (0.07 * u)
+        );
+
+        // Independent springs: pressing Minus then Plus keeps Minus depressed instead of snapping to 0.
+        pose.press(Control::Minus);
+        pose.animate(on, false, 0.02, 0.02);
+        let minus_before = pose.bones(&model.mesh)[idx("btn_step_minus")].w_axis.z;
+        assert!(minus_before > 0.01 * u);
+        pose.press(Control::Plus);
+        pose.animate(on, false, 0.04, 0.02);
+        let mats = pose.bones(&model.mesh);
+        assert!(
+            mats[idx("btn_step_minus")].w_axis.z > 0.01 * u,
+            "pressing Plus must not snap Minus back to 0"
+        );
+        assert!(mats[idx("btn_step_plus")].w_axis.z > 0.01 * u);
     }
 }

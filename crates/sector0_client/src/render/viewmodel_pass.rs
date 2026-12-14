@@ -1845,6 +1845,8 @@ fn draw_viewmodel_1p(
             ],
             lens: if let Some((t, l)) = tray {
                 [l.panel.x, l.panel.y, l.s, t.shade()]
+            } else if let Some(pose) = radio {
+                [0., 0., 0., pose.dim]
             } else if key.strip_prefix("attach:") == Some(extracted.0.attachments[0].as_str()) {
                 // Clear only the glass assembly. Cutting a disk out of every
                 // draw erased foreground geometry, hands and effects.
@@ -1931,7 +1933,7 @@ fn draw_viewmodel_1p(
             multiview_mask: None,
         });
 
-    if tray.is_some() {
+    if tray.is_some() || radio.is_some_and(|p| p.dim > 1e-4) {
         pass.set_pipeline(backdrop);
         pass.set_bind_group(0, &u_bg, &[0]);
         pass.set_bind_group(1, &gpu.flash_tex_bg, &[]);

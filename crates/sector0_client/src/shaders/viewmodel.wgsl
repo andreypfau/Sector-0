@@ -91,7 +91,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ndl = max(dot(n, sun_dir), 0.0);
     // The non-flash draw uses flags.z for one highlighted part (one-based).
     if (u.flags.y >= 0.0 && u.flags.z > 0.5 && in.bone + 1u == u32(max(u.flags.z,0.0))) {
-        return vec4<f32>(mix(albedo, vec3<f32>(0.95, 0.53, 0.10), 0.65) * (0.72 + 0.38 * ndl), 1.0);
+        return vec4<f32>(mix(albedo, vec3<f32>(0.95, 0.53, 0.10), 0.65) * (0.72 + 0.38 * ndl), 4.0);
     }
     let hemi = 0.50 + 0.50 * n.y;
     let sky_l = clamp(u.sun_dir_light.w, 0.14, 1.0);
@@ -134,7 +134,7 @@ fn fs_glass(@builtin(position) pos:vec4<f32>) -> @location(0) vec4<f32> {
     var transmission=pow(1.-u.lens.w,2.2);
     var color=vec3<f32>(0.);
     let panel_height=-u.flags.w;
-    if (all(p>=vec2<f32>(0.)) && p.x<64. && p.y<panel_height) {
+    if (u.lens.z > 0.0 && all(p>=vec2<f32>(0.)) && p.x<64. && p.y<panel_height) {
         transmission*=0.616;
         color=vec3<f32>(0.002,0.004,0.006);
         if (p.x>=8. && p.x<56. && p.y>=20. && (p.y-20.)%53.<48. && p.y<panel_height-8.) {
