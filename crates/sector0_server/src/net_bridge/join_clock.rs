@@ -12,7 +12,16 @@ use mcrs_minecraft_protocol_game::clientbound::{ClientboundSetTime, ClockUpdate}
 use std::collections::HashMap;
 
 pub(super) fn install(app: &mut App) {
-    app.add_systems(FixedUpdate, send_join_clocks.after(GameTickSystems));
+    // Headless protocol and medical worlds run the bridge without the
+    // environment plugin. Wait for the real clock resources on a host.
+    app.add_systems(
+        FixedUpdate,
+        send_join_clocks
+            .after(GameTickSystems)
+            .run_if(resource_exists::<WorldClocks>)
+            .run_if(resource_exists::<AdvanceTime>)
+            .run_if(resource_exists::<GameTime>),
+    );
 }
 
 // The host broadcasts edits and pause changes, but a new play connection
@@ -88,6 +97,21 @@ mod tests {
                 (s, packet)
             })
             .collect()
+    }
+
+    #[test]
+    fn bridge_can_tick_before_environment_initialization() {
+        let mut app = App::new();
+        app.add_message::<OutboundPlayerPacket>();
+        install(&mut app);
+        app.world_mut().run_schedule(FixedUpdate);
+        app.insert_resource(WorldClocks::default());
+        app.world_mut().run_schedule(FixedUpdate);
+        assert!(
+            app.world()
+                .resource::<Messages<OutboundPlayerPacket>>()
+                .is_empty()
+        );
     }
 
     #[test]
