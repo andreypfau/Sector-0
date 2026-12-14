@@ -1,6 +1,7 @@
 //! Remote presentation is a client-side replacement for the world view only.
 //! Gameplay, collisions and the inventory figure stay with the native entity.
 use super::{EntityMotion, JoinedGame, NetworkEntities, Sector0ClientWorldState};
+use crate::infantry::camera::stride_rate;
 use crate::infantry::catalog::ClientWeaponCatalog;
 use crate::infantry::roll::Roll;
 use crate::protocol_bridge::Sector0ServerEvent;
@@ -25,7 +26,11 @@ pub(super) struct Skin {
     pub slim: bool,
 }
 impl Skin {
-    pub(super) fn resolve(assets: &EntityAssets, skin: Option<&PlayerSkin>, slim: bool) -> Option<Self> {
+    pub(super) fn resolve(
+        assets: &EntityAssets,
+        skin: Option<&PlayerSkin>,
+        slim: bool,
+    ) -> Option<Self> {
         let pixels: Arc<[u8]> = if let Some(s) = skin {
             s.0.rgba().into()
         } else {
@@ -66,10 +71,13 @@ pub(super) struct Pose {
     pub operator: crate::tactical::presentation::Operator,
     pub device_time: f32,
     pub item: Option<crate::infantry::item_use::Use>,
+    /// Camera-relative rest target in model space, only for the free right arm.
+    pub free_hand: Option<glam::Vec3>,
     pub ads: f32,
     pub crouch: f32,
     pub prone: f32,
     pub sprint: f32,
+    pub carry_sprint: Option<f32>,
     pub moving: f32,
     pub phase: f32,
     pub steps: [glam::Vec3; 2],
@@ -86,27 +94,62 @@ pub(super) struct Pose {
     pub lower: f32,
 }
 
-fn approach(x: &mut f32, target: f32, dt: f32, rate: f32) {
+pub(super) fn approach(x: &mut f32, target: f32, dt: f32, rate: f32) {
     *x += (target - *x) * (1. - (-dt * rate).exp());
-}
-
-fn stride_rate(speed: f32, prone: f32) -> f32 {
-    use crate::infantry::state::{CRAWL_PHASE, RUN_PHASE, WALK_PHASE};
-    let upright = (speed * (WALK_PHASE / 4.3)).min(RUN_PHASE);
-    upright + ((speed * 1.23).min(CRAWL_PHASE) - upright) * prone
 }
 
 // Cache planted feet in absolute coordinates. Use the same interpolated root
 // as extraction, so a render frame between server ticks doesn't drag a boot.
 #[derive(Default)]
-struct Footwork {
+pub(super) struct Footwork {
     last: Option<glam::DVec3>,
     contact: [Option<glam::DVec3>; 2],
     travel: glam::Vec3,
+    preview: bool,
 }
 
 impl Footwork {
     fn update(&mut self, p: &mut Pose, pos: glam::DVec3, yaw: f32, speed: f32, dt: f32) {
+        self.step(p, pos, yaw, speed, dt, None);
+    }
+
+    pub(super) fn local(
+        &mut self,
+        p: &mut Pose,
+        pos: glam::DVec3,
+        yaw: f32,
+        dt: f32,
+        phase: f32,
+        preview_speed: Option<f32>,
+    ) {
+        // The QA preview exercises the same contacts on a moving reference
+        // frame while the local player stays in place.
+        if self.preview != preview_speed.is_some() {
+            *self = Self {
+                preview: preview_speed.is_some(),
+                ..Default::default()
+            };
+        }
+        if let Some(speed) = preview_speed {
+            let forward = glam::Quat::from_rotation_y(yaw) * glam::Vec3::NEG_Z;
+            let next = self.last.unwrap_or(pos) + (forward * speed * dt).as_dvec3();
+            self.step(p, next, yaw, speed, dt, Some(phase));
+            return;
+        }
+        let delta = (pos - self.last.unwrap_or(pos)).as_vec3().with_y(0.);
+        let speed = (delta.length() / dt.max(0.0001)).min(7.);
+        self.step(p, pos, yaw, speed, dt, Some(phase));
+    }
+
+    fn step(
+        &mut self,
+        p: &mut Pose,
+        pos: glam::DVec3,
+        yaw: f32,
+        speed: f32,
+        dt: f32,
+        phase: Option<f32>,
+    ) {
         use std::f32::consts::{PI, TAU};
         let last = self.last.replace(pos).unwrap_or(pos);
         let delta = (pos - last).as_vec3();
@@ -122,9 +165,13 @@ impl Footwork {
         if let Some(dir) = flat.try_normalize() {
             self.travel = self.travel.lerp(dir, 1. - (-16. * dt).exp());
         }
-        let dir = facing.inverse() * self.travel.normalize_or_zero();
+        // A reversal must pass through zero. Normalising a near-zero vector
+        // used to move the swinging boot across its entire arc in one frame.
+        let dir = facing.inverse() * self.travel;
         let radians_per_metre = rate / speed.max(0.2);
-        p.phase = (p.phase + flat.length() * radians_per_metre).rem_euclid(TAU);
+        p.phase = phase
+            .unwrap_or(p.phase + flat.length() * radians_per_metre)
+            .rem_euclid(TAU);
         let reach = (0.28 + 0.065 * p.sprint - 0.09 * p.crouch) * p.moving;
         let limit = reach * radians_per_metre;
         for (i, foot) in p.steps.iter_mut().enumerate() {
@@ -136,7 +183,9 @@ impl Footwork {
             let extent = reach * (t * PI * 0.5).cos();
             let travel = -a.signum() * extent * dir;
             let mut target = travel.with_y(swing * swing * (0.105 + p.sprint * 0.10) * p.moving);
-            let contact = &mut self.contact[i];
+            let Some(contact) = self.contact.get_mut(i) else {
+                continue;
+            };
             if a.abs() <= limit && speed > 0.1 && p.prone < 0.1 && delta.y.abs() < 0.05 {
                 let at = hip - dir * (a / radians_per_metre.max(0.01));
                 let anchor = contact.get_or_insert_with(|| pos + (facing * at).as_dvec3());
@@ -154,7 +203,7 @@ impl Footwork {
             *foot = if speed <= 0.1 {
                 *foot * (-15. * dt).exp()
             } else {
-                target
+                *foot + (target - *foot).clamp_length_max(10. * dt)
             };
         }
     }
@@ -318,15 +367,13 @@ impl Rig {
         let dy = (motion.current.yaw - motion.previous.yaw + 180.).rem_euclid(360.) - 180.;
         let yaw = std::f32::consts::PI - (motion.previous.yaw + dy * partial).to_radians();
         self.feet.update(p, pos, yaw, speed, dt);
-        use sector0_protocol::messages::{
-            BODY_ACTION_CLIMB_2B, BODY_ACTION_MANTLE_1B, BODY_ACTION_VAULT_1B,
-        };
-        let duration = match p.action {
-            BODY_ACTION_MANTLE_1B => Some(0.42),
-            BODY_ACTION_VAULT_1B => Some(0.50),
-            BODY_ACTION_CLIMB_2B => Some(0.92),
-            _ => None,
-        };
+        let duration = sector0_protocol::parkour::Move::from_body_action(p.action).map(|kind| {
+            let kg = world
+                .player_gear
+                .get(&self.eid)
+                .map_or(0., |g| f32::from(g.total_gear_kg_q) * 0.01);
+            kind.duration_with_gear_kg(kg)
+        });
         p.ledge = None;
         p.palm_side = None;
         if let Some(duration) = duration {
@@ -689,10 +736,56 @@ mod tests {
         assert!(min_x < -0.06 && max_x > 0.06);
     }
     #[test]
+    fn preview_walk_uses_the_same_foot_phase_without_moving_the_player() {
+        let mut gait = Footwork::default();
+        let mut pose = Pose {
+            moving: 1.,
+            ..Default::default()
+        };
+        let origin = glam::DVec3::new(1_000_000., 63., -2_000_000.);
+        let mut max_stride = 0_f32;
+        for frame in 0..120 {
+            let phase =
+                (frame as f32 * stride_rate(4.3, 0.) / 60.).rem_euclid(std::f32::consts::TAU);
+            gait.local(&mut pose, origin, 0., 1. / 60., phase, Some(4.3));
+            assert!((pose.phase - phase).abs() < 0.0001);
+            max_stride = max_stride.max((pose.steps[0] - pose.steps[1]).length());
+        }
+        assert!(max_stride > 0.3);
+        for _ in 0..30 {
+            gait.local(&mut pose, origin, 0., 1. / 60., 0., None);
+        }
+        assert!(pose.steps.iter().all(|f| f.length() < 0.001));
+    }
+
+    #[test]
+    fn reversing_direction_does_not_teleport_the_swing_foot() {
+        let mut gait = Footwork::default();
+        let mut pose = Pose {
+            moving: 1.,
+            ..Default::default()
+        };
+        let mut pos = glam::DVec3::ZERO;
+        for i in 0..180 {
+            let previous = pose.steps;
+            pos.z += if i % 45 < 23 { -0.025 } else { 0.025 };
+            gait.update(&mut pose, pos, 0., 3.6, 1. / 144.);
+            if i > 5 {
+                for (foot, last) in pose.steps.iter().zip(previous) {
+                    assert!(
+                        foot.distance(last) < 0.080,
+                        "frame {i}: {last:?} to {foot:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn movement_cycles_are_bounded_and_stop_at_rest() {
         for speed in [0., 1., 3., 5., 7., 50.] {
-            assert!(stride_rate(speed, 1.) <= 2.95);
-            assert!(stride_rate(speed, 0.) <= 7.3);
+            assert!(stride_rate(speed, 1.) <= crate::infantry::state::CRAWL_PHASE);
+            assert!(stride_rate(speed, 0.) <= crate::infantry::state::RUN_PHASE);
         }
         assert_eq!(stride_rate(0., 0.5), 0.);
     }

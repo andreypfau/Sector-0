@@ -14,8 +14,8 @@ pub const LOCAL_PLAYER_CASTER_ID: u32 = 0xFFFF_FFFE;
 
 // Animation cadence in radians per second. Physics and movement packets
 // keep their existing timing. Two foot contacts occur in a complete cycle.
-pub(crate) const WALK_PHASE: f32 = 5.85;
-pub(crate) const RUN_PHASE: f32 = 7.25;
+pub(crate) const WALK_PHASE: f32 = 8.6;
+pub(crate) const RUN_PHASE: f32 = 11.6;
 pub(crate) const CRAWL_PHASE: f32 = 2.90;
 
 // A presentation-only follow-through. The simulation spring is very short,
@@ -25,30 +25,7 @@ fn shot_follow_through(age: f32) -> f32 {
     1. - t * t * (3. - 2. * t)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ParkourActionKind {
-    Vault1B,
-    Mantle1B,
-    Climb2B,
-}
-
-impl ParkourActionKind {
-    pub const fn duration_s(self) -> f32 {
-        match self {
-            Self::Vault1B => 0.50,
-            Self::Mantle1B => 0.42,
-            Self::Climb2B => 0.92,
-        }
-    }
-
-    pub const fn protocol_event_kind(self) -> u8 {
-        match self {
-            Self::Mantle1B => 7,
-            Self::Vault1B => 8,
-            Self::Climb2B => 9,
-        }
-    }
-}
+pub use sector0_protocol::parkour::Move as ParkourActionKind;
 
 /// A block supports the complete palm pair, even when approaching a corner.
 pub(crate) fn palm_center(
@@ -104,6 +81,7 @@ fn projected_hand_follows_the_block_in_camera_space() {
 pub struct ActiveParkourAction {
     pub kind: ParkourActionKind,
     pub elapsed_s: f32,
+    pub duration_s: f32,
     pub ledge: Option<(f64, Vec3)>,
     pub palms: [glam::DVec3; 2],
     pub confirmed: bool,
@@ -111,7 +89,7 @@ pub struct ActiveParkourAction {
 
 impl ActiveParkourAction {
     pub fn progress_01(&self) -> f32 {
-        (self.elapsed_s / self.kind.duration_s().max(0.05)).clamp(0.0, 1.0)
+        (self.elapsed_s / self.duration_s.max(0.05)).clamp(0.0, 1.0)
     }
 
     /// Procedural camera `(pitch_deg, roll_deg)` matching `ParkourController.java`.
@@ -155,6 +133,8 @@ pub struct ViewmodelPose {
     pub reload_is_empty: bool,
     /// ADS blend `[0, 1]`.
     pub ads_t: f32,
+    /// Blend out the clip's global camera motion once the eye reaches the sight.
+    pub eye_lock: f32,
     /// Recoil shoulder pushback along `+Z` (meters) for 1P arm compression.
     pub recoil_z_m: f32,
     /// Active Bedrock `.animation.json` playback state.
@@ -210,12 +190,14 @@ pub struct InfantryControlState {
     pub draw_elapsed_s: f32,
     pub fire_anim_s: f32,
     pub reload_elapsed_s: f32,
+    pub(crate) reload_playback_rate: f32,
     pub reload_is_empty: bool,
     pub walk_bob_strength: f32,
     pub sprint_blend_01: f32,
+    /// Upper body only. Hand actions may interrupt the carry without stopping the legs.
+    pub carry_sprint: f32,
     pub strafe_lean_deg: f32,
     pub vertical_lag_m: f32,
-    pub prev_player_y: Option<f64>,
     pub inspect_elapsed_s: Option<f32>,
     pub melee_elapsed_s: Option<f32>,
     pub sway_lag_yaw_deg: f32,
@@ -272,12 +254,13 @@ impl Default for InfantryControlState {
             draw_elapsed_s: 1.0,
             fire_anim_s: 1.0,
             reload_elapsed_s: 0.0,
+            reload_playback_rate: 1.0,
             reload_is_empty: false,
             walk_bob_strength: 0.0,
             sprint_blend_01: 0.0,
+            carry_sprint: 0.0,
             strafe_lean_deg: 0.0,
             vertical_lag_m: 0.0,
-            prev_player_y: None,
             inspect_elapsed_s: None,
             melee_elapsed_s: None,
             sway_lag_yaw_deg: 0.0,
@@ -305,6 +288,26 @@ impl Default for InfantryControlState {
 }
 
 impl InfantryControlState {
+    pub(crate) fn preview_speed(&self) -> Option<f32> {
+        if self.qa.force_sprint {
+            Some(5.6)
+        } else if self.qa.force_walk {
+            Some(if self.stance == PlayerStance::Prone {
+                2.4
+            } else {
+                4.3
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn blend_carry(&mut self, action: bool, dt: f32) {
+        let carry = if action { 0. } else { self.sprint_blend_01 };
+        let rate = if action { 42. } else { 10. };
+        self.carry_sprint += (carry - self.carry_sprint) * (1. - (-rate * dt).exp());
+    }
+
     pub fn show_toast(&mut self, text: impl Into<String>, color: [f32; 4]) {
         self.toast = Some(DiegeticToast {
             text: text.into(),
@@ -473,7 +476,10 @@ pub fn compute_viewmodel_pose(
         }
     }
     let scale = weapon_1p_scale(weapon_id, catalog);
-    let inv_u = scale / 32.0;
+    let inv_u = scale
+        / catalog
+            .render_spec(weapon_id)
+            .map_or(32., |s| s.units_per_meter.max(1.));
     let mut ads_eye_z_local = 0.0_f32;
     let ads_pos = if let Some(rs) = catalog.render_spec(weapon_id) {
         if let Some(opt) = catalog.attachment_def(optic_id) {
@@ -542,7 +548,7 @@ pub fn compute_viewmodel_pose(
     pos.y += ctrl.vertical_lag_m * (1.0 - ads_t * 0.65);
 
     // Smooth figure-8 walk bob scaled cleanly by walk_bob_strength (decays to 0 on stop!).
-    let sprint_b = ctrl.sprint_blend_01.clamp(0.0, 1.0) * (1.0 - ads_t);
+    let sprint_b = ctrl.carry_sprint.clamp(0.0, 1.0) * (1.0 - ads_t);
     let walk_s = ctrl.walk_bob_strength.clamp(0.0, 1.0);
     let bob_amp = (1.0 - ads_t * 0.78) * walk_s * (1.0 + sprint_b * 0.85);
     let ph = ctrl.walk_bob_phase;
@@ -590,20 +596,7 @@ pub fn compute_viewmodel_pose(
 
     // Active reload & inspect/melee clip selection (driven by real Bedrock .animation.json & catalog timings!).
     let reload_dip_01 = if reload_state != 0 { 1.0 } else { 0.0 };
-    let reload_dur = catalog
-        .weapon_def(weapon_id)
-        .map(|d| {
-            if ctrl.reload_is_empty || reload_state == 2 {
-                d.reload_dry_s.max(0.5)
-            } else {
-                d.reload_tactical_s.max(0.5)
-            }
-        })
-        .unwrap_or(if ctrl.reload_is_empty || reload_state == 2 {
-            2.60
-        } else {
-            2.15
-        });
+    let reload_dur = catalog.reload_duration(weapon_id, ctrl.reload_is_empty || reload_state == 2);
     let reload_progress_01 = if reload_state != 0 {
         (ctrl.reload_elapsed_s / reload_dur).clamp(0.0, 1.0)
     } else {
@@ -614,8 +607,7 @@ pub fn compute_viewmodel_pose(
         // The clip already turns the model. Pull it into view without
         // adding a second competing rotation or a singular end tangent.
         let env = (reload_progress_01 * std::f32::consts::PI).sin().powi(2);
-        pos += Vec3::new(-0.038, 0.064, -0.12) * env;
-        rot += Vec3::new(-6.0, -4.0, 4.0) * env;
+        pos += Vec3::new(-0.025, 0.035, 0.032) * env;
     }
     if let Some(ins) = ctrl.inspect_elapsed_s
         && !catalog.authored_inspections.contains_key(weapon_id)
@@ -660,6 +652,14 @@ pub fn compute_viewmodel_pose(
         (ActiveWeaponClip::Idle, ctrl.breath_phase_s)
     };
 
+    // At full zoom the reticle and the viewmodel share a single projection
+    // center. The world camera already carries the action's angular motion.
+    // Applying a second camera-space impulse exposes the side of the lens.
+    let lock = ((ads_t - 0.48) / 0.46).clamp(0., 1.);
+    let eye_lock = lock * lock * (3. - 2. * lock);
+    pos = pos.lerp(ads_pos, eye_lock);
+    rot *= 1. - eye_lock;
+
     // Crisp bolt & charging handle blowback (+2.9 u = 0.0906 m peak, snappy return over 0.09 s).
     let bolt_pulse = if ctrl.fire_anim_s < 0.095 {
         let f = (ctrl.fire_anim_s / 0.095).clamp(0.0, 1.0);
@@ -679,18 +679,23 @@ pub fn compute_viewmodel_pose(
         pos = pos.lerp(Vec3::new(0.115, -0.197, -0.44), w);
         rot = rot.lerp(Vec3::new(1.0, 53., -14.), w);
     }
+    // The effect belongs to the raised pose. Fade it in over the last part
+    // of the arm swing without delaying input or changing simulation state.
+    let up = ((0.30 - sprint_b) / 0.16).clamp(0., 1.);
+    let flash = (ctrl.muzzle_flash_s / ctrl.muzzle_flash_dur_s.max(0.01)).clamp(0., 1.);
     ViewmodelPose {
         parkour: ctrl.parkour.as_ref().map(ActiveParkourAction::progress_01),
         palms: None,
         pos_m: pos,
         rot_deg: rot,
-        muzzle_flash_01: (ctrl.muzzle_flash_s / ctrl.muzzle_flash_dur_s.max(0.01)).clamp(0.0, 1.0),
+        muzzle_flash_01: flash * up * up * (3. - 2. * up),
         flash_variant: ctrl.shot_seq,
         bolt_kick_m,
         reload_dip_01,
         reload_progress_01,
         reload_is_empty: ctrl.reload_is_empty || reload_state == 2,
         ads_t,
+        eye_lock,
         recoil_z_m: spring_z * (1.0 - ads_t * 0.55),
         anim: WeaponAnimPlayback {
             clip,
@@ -780,6 +785,63 @@ pub fn sample_injured_medical_state() -> MedicalStateMsg {
 mod tests {
     use super::*;
     use crate::vehicle::catalog::default_assets_root;
+
+    #[test]
+    fn visual_motion_leaves_time_to_brace_before_crossing_a_ledge() {
+        let mantle = ParkourActionKind::Mantle1B.duration_s();
+        let vault = ParkourActionKind::Vault1B.duration_s();
+        let climb = ParkourActionKind::Climb2B.duration_s();
+        assert!(mantle >= 0.6 && vault > mantle && climb > vault + 0.4);
+    }
+
+    #[test]
+    fn visual_motion_zoomed_frame_stays_centered_during_a_step() {
+        let cat = ClientWeaponCatalog::load_from_assets(&default_assets_root());
+        for (id, optic) in [("ak12_2023", "optic_1p87"), ("awm_338", "optic_pm2_8x")] {
+            let mut ctrl = InfantryControlState {
+                ads_progress_01: 1.,
+                ..Default::default()
+            };
+            let still = compute_viewmodel_pose(id, optic, 0, &ctrl, &cat);
+            ctrl.walk_bob_strength = 1.;
+            ctrl.strafe_lean_deg = 2.8;
+            ctrl.sway_lag_yaw_deg = 4.;
+            ctrl.vertical_lag_m = 0.032;
+            for frame in 0..=48 {
+                ctrl.walk_bob_phase = frame as f32 * std::f32::consts::TAU / 48.;
+                let moving = compute_viewmodel_pose(id, optic, 0, &ctrl, &cat);
+                assert!(
+                    moving.pos_m.distance(still.pos_m) < 0.002,
+                    "{id} at {frame}"
+                );
+                assert!(
+                    moving.rot_deg.distance(still.rot_deg) < 0.25,
+                    "{id} at {frame}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn visual_motion_action_supersedes_the_sprint_carry_pose() {
+        let cat = ClientWeaponCatalog::load_from_assets(&default_assets_root());
+        let mut ctrl = InfantryControlState {
+            sprint_blend_01: 1.,
+            carry_sprint: 1.,
+            fire_anim_s: 0.04,
+            muzzle_flash_s: 0.07,
+            ..Default::default()
+        };
+        let initial = compute_viewmodel_pose("ak12_2023", "", 0, &ctrl, &cat);
+        assert_eq!(initial.muzzle_flash_01, 0.);
+        for _ in 0..6 {
+            ctrl.blend_carry(true, 1. / 144.);
+        }
+        assert_eq!(ctrl.sprint_blend_01, 1.);
+        let active = compute_viewmodel_pose("ak12_2023", "", 0, &ctrl, &cat);
+        assert!(active.muzzle_flash_01 > 0.4);
+        assert!(active.rot_deg.y.abs() < 7., "{:?}", active.rot_deg);
+    }
 
     #[test]
     fn ak12_reload_hand_tracks_exit_and_return_without_a_jump() {

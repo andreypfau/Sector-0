@@ -1111,6 +1111,34 @@ fn udp_relay_rejects_bad_token_and_rate_limits_above_35_pps_and_routes_with_opaq
         "missing PeerHandheld route for nearby Charlie: {routes:?}"
     );
 
+    // Standing beside Bob and the powered cab must not loop the sender's own
+    // voice back through their speakers. Bob must continue receiving her.
+    server
+        .dim_world()
+        .get_mut::<Transform>(alice_ent)
+        .unwrap()
+        .translation = DVec3::new(18.0, ground_y, 8.0);
+    server.ticks_all(2);
+    alice_sock
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let mut speech = decode_udp(&good_pkt).unwrap();
+    speech.seq += 1;
+    alice_sock
+        .send_to(&encode_udp(&speech).unwrap(), ("127.0.0.1", udp_port))
+        .unwrap();
+    let (len, _) = bob_sock
+        .recv_from(&mut buf)
+        .expect("nearby listener still receives voice");
+    let rx = decode_udp(&buf[..len]).unwrap();
+    assert_eq!(rx.session_token, bob_udp.session_token);
+    assert_ne!(rx.source_flags & SOURCE_FLAG_HANDHELD_VOICE, 0);
+    assert!(
+        matches!(alice_sock.recv_from(&mut buf), Err(err)
+            if matches!(err.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)),
+        "sender must not hear their own voice via peer or cab"
+    );
+
     // 3) Burst 60 packets (> 35 pkt/s) -> server rate-limits cleanly above 35 pkt/s.
     std::thread::sleep(Duration::from_millis(1050)); // fresh 1s window
     while bob_sock.recv_from(&mut buf).is_ok() {

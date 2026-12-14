@@ -1,4 +1,5 @@
 pub mod anim;
+pub(crate) mod camera;
 pub mod catalog;
 pub mod control;
 pub(crate) mod item_use;
@@ -28,6 +29,10 @@ impl Plugin for Sector0InfantryPlugin {
 
         app.insert_resource(catalog)
             .init_resource::<InfantryControlState>()
+            .add_systems(
+                PreUpdate,
+                camera::scale_zoom_input.after(bevy::input::InputSystems),
+            )
             .add_systems(
                 Update,
                 (

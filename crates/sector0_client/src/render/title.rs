@@ -142,14 +142,27 @@ pub(super) fn draw(b: &mut HudBatch, w: f32, h: f32, m: &ExtractedMenuHud) {
             if active { GOLD } else { EDGE },
         );
         let scale = 2.35 * s;
-        let text: String = value
-            .chars()
-            .skip(value.chars().count().saturating_sub(26))
-            .collect();
+        let edit = if focus { m.edit } else { Default::default() };
+        let scroll = edit.scroll(value);
+        let text: String = value.chars().skip(scroll).take(26).collect();
+        if active {
+            let selected = edit.range(value);
+            let lo = selected.start.saturating_sub(scroll).min(26);
+            let hi = selected.end.saturating_sub(scroll).min(26);
+            if hi > lo {
+                b.rect(
+                    r.x + 16. * s + 6. * scale * lo as f32,
+                    r.y + 14. * s,
+                    6. * scale * (hi - lo) as f32,
+                    23. * s,
+                    [0.44, 0.36, 0.15, 0.95],
+                );
+            }
+        }
         b.text(r.x + 16. * s, r.y + 17. * s, scale, &text, IVORY);
         if active {
             b.rect(
-                r.x + 18. * s + 6. * scale * text.chars().count() as f32,
+                r.x + 16. * s + 6. * scale * (edit.position(value) - scroll) as f32,
                 r.y + 15. * s,
                 2. * s,
                 20. * s,

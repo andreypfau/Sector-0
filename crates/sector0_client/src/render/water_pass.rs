@@ -6,7 +6,7 @@ use bevy::prelude::*;
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue};
 use bevy::render::{ExtractSchedule, MainWorld, RenderApp};
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::Mat4;
 use mcrs_minecraft_block::definition::{BlockStateFlags, Blocks};
 use mcrs_minecraft_block::fluid_keys::Fluid;
 use mcrs_minecraft_client_world::client_terrain_set::ClientTerrainSet;
@@ -21,7 +21,7 @@ use mcrs_voxel::{BlockPos, ColumnPos};
 use crate::render::config::Sector0RenderConfig;
 use crate::render::depth_copy::Sector0DepthCopy;
 use crate::render::hdr_lighting::{Sector0HdrTarget, run_hdr_lighting};
-use crate::render::shadow_pass::clamp_sun_direction;
+use crate::render::shadow_pass::compute_sky_light_dir;
 
 const MAX_WATER_VERTS: usize = 65_536;
 
@@ -462,7 +462,7 @@ pub(crate) fn run_water_pass(
     let clip_from_rel = Mat4::from_cols_array(&frame_view.clip_from_relative.to_cols_array());
     let (sun_dir, day, sky_rgb) = if let Some(sky) = sky.as_deref() {
         let a = sky.uniform.angles[0];
-        let dir = clamp_sun_direction(Vec3::new(-a.sin(), a.cos(), 0.18));
+        let dir = compute_sky_light_dir(Some(sky));
         let d = super::atmosphere::field_daylight(a, sky.uniform.sky_light[3]);
         let clamp_f = |v: f32, lo: f32, hi: f32, fb: f32| {
             if v.is_finite() { v.clamp(lo, hi) } else { fb }
@@ -477,11 +477,7 @@ pub(crate) fn run_water_pass(
             ],
         )
     } else {
-        (
-            clamp_sun_direction(Vec3::new(0.45, 0.82, 0.35)),
-            1.0,
-            [0.42, 0.64, 0.92],
-        )
+        (compute_sky_light_dir(None), 1.0, [0.42, 0.64, 0.92])
     };
 
     let u = WaterUniforms {

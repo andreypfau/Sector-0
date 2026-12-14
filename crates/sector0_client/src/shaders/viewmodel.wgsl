@@ -75,6 +75,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (texel.a < 0.5) {
         discard;
     }
+    if (u.flags.y < -1.5) {
+        let pixel = vec2<u32>(in.clip_pos.xy);
+        let rim = pow(1.0 - abs(normalize(in.view_normal).z), 1.8);
+        let stripe = pixel.y % 8u < 2u;
+        if (!stripe && rim < 0.55 && (pixel.x + pixel.y) % 2u == 0u) {
+            discard;
+        }
+        let intensity = 0.45 + 0.65 * rim + select(0.0, 0.58, stripe);
+        return vec4<f32>(u.tint_emissive.rgb * intensity, 4.0);
+    }
     let albedo = pow(max(texel.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)) * u.tint_emissive.rgb;
     let n = normalize(in.view_normal);
     let sun_dir = normalize(u.sun_dir_light.xyz);

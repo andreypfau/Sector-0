@@ -245,6 +245,13 @@ fn main() -> AppExit {
     if let Some(size) = cli.offscreen {
         knob_pairs.push(("OFFSCREEN".to_owned(), format!("{}x{}", size.x, size.y)));
     }
+    let shots = std::env::var_os("MCRS_SCREENSHOT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| cli.workspace_root.join("screenshots"));
+    knob_pairs.push((
+        "SCREENSHOT_DIR".to_owned(),
+        shots.to_string_lossy().into_owned(),
+    ));
     let knobs = Knobs::new(knob_pairs, false, options_file);
 
     let data_pack = match mcrs_minecraft_client_jar::vanilla_data(
@@ -275,6 +282,7 @@ fn main() -> AppExit {
         }),
     );
     vanilla::register(&mut app);
+    sector0_client::item_pack::install(&mut app);
 
     let window_resolution = match cli.offscreen {
         Some(size) => WindowResolution::new(size.x, size.y).with_scale_factor_override(1.0),
@@ -399,6 +407,7 @@ fn main() -> AppExit {
         .insert_resource(WeatherLevel::default())
         .add_plugins(ClientTerrainPlugin(terrain_limits(MAX_VIEW_DISTANCE)));
 
+    sector0_client::creative::install(&mut app, &FileAssetReader::get_base_path().join(&assets));
     // Sector-0 native Rust subsystems (zero fork of mcrs!).
     let assets_root = cli.workspace_root.join("assets");
     let sounds_root = Path::new(&cli.workspace_root)

@@ -1,0 +1,673 @@
+//! LocalPlayerBody is a frame-posed host entity. Its network id is a sentinel,
+//! and its current position has already been interpolated by the camera.
+use super::peer::{Footwork, Pose, Skin, approach};
+use super::peer_draw::PeerDraw;
+use super::{
+    EntityMotion, JoinedGame, Sector0ClientWorldState, UavControlState, VehicleControlState,
+};
+use crate::infantry::{
+    anim::ActiveWeaponClip,
+    catalog::ClientWeaponCatalog,
+    control::active_weapon_state,
+    state::{InfantryControlState, ParkourActionKind},
+};
+use crate::tactical::gear_ui::{GearUiState, active_local_gear};
+use bevy::prelude::*;
+use glam::{DVec3, Quat, Vec3};
+use mcrs_minecraft_client::local_player_body::LocalPlayerBody;
+use mcrs_minecraft_client_world::player::Player;
+use mcrs_minecraft_entity_render::{
+    EntityAssets, EntitySlot, EntityViews, PlayerModel, PlayerSkin, SlotArena,
+};
+use mcrs_minecraft_entity_visual::{CameraMode, Equipment, SyncedData};
+use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
+use sector0_protocol::messages::{
+    BODY_ACTION_CLIMB_2B, BODY_ACTION_INSPECT, BODY_ACTION_MANTLE_1B, BODY_ACTION_NONE,
+    BODY_ACTION_RELOAD_DRY, BODY_ACTION_RELOAD_TAC, BODY_ACTION_VAULT_1B,
+};
+use sector0_weapons::PlayerStance;
+
+#[derive(Resource, Default)]
+pub(super) struct Body {
+    skin: Option<(Entity, u32, Skin)>,
+    active: Option<u32>,
+    pos: DVec3,
+    yaw: f32,
+    vest: f32,
+    pose: Pose,
+    feet: Footwork,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum View {
+    World,
+    Shadow,
+    First { arms: bool },
+}
+
+#[derive(Clone)]
+pub(super) struct Appearance {
+    pub view: View,
+    pub gear: [String; 3],
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(super) fn animate(
+    time: Res<Time>,
+    mut body: ResMut<Body>,
+    mut arena: ResMut<SlotArena>,
+    assets: Option<Res<EntityAssets>>,
+    world: Res<Sector0ClientWorldState>,
+    inf: Res<InfantryControlState>,
+    catalog: Res<ClientWeaponCatalog>,
+    vehicle: Option<Res<VehicleControlState>>,
+    gear: Option<Res<GearUiState>>,
+    uav: Option<Res<UavControlState>>,
+    joined: Query<&JoinedGame>,
+    players: Query<(&SyncedData, Option<&PlayerGameMode>), With<Player>>,
+    hosts: Query<
+        (
+            Entity,
+            &EntityMotion,
+            Option<Ref<PlayerSkin>>,
+            Option<&PlayerModel>,
+            Option<&EntitySlot>,
+            &EntityViews,
+            Option<&Equipment>,
+        ),
+        With<LocalPlayerBody>,
+    >,
+) {
+    let Ok((host, motion, skin, model, slot, views, equipment)) = hosts.single() else {
+        *body = Body::default();
+        return;
+    };
+    // Only change the host's world bit. Restore it on fallback, even if mcrs
+    // skipped writing this unchanged host this frame. Inventory figures have
+    // a separate entity and never pass the LocalPlayerBody filter.
+    let mut mask_native = |replace: bool| {
+        if let Some(slot) = slot
+            && let Some(mut cull) = arena.cull(slot.slot).copied()
+        {
+            let bit = EntityViews::WORLD.cull_flags();
+            cull.flags &= !bit;
+            if !replace {
+                cull.flags |= views.cull_flags() & bit;
+            }
+            arena.write_cull(slot.slot, cull);
+        }
+    };
+    let id = joined
+        .iter()
+        .next()
+        .and_then(|j| u32::try_from(j.player_id).ok());
+    let (Some(id), Some(assets), Ok((data, mode))) = (id, assets, players.single()) else {
+        *body = Body::default();
+        mask_native(false);
+        return;
+    };
+    let dead = super::fall::dead(&world, id);
+    let held = active_weapon_state(&world, &inf).filter(|w| !w.weapon_id.is_empty());
+    let device = uav.as_deref().and_then(|u| u.held_display);
+    let native_item = equipment.is_some_and(|e| *e != Default::default())
+        && held.is_none()
+        && device.is_none()
+        && inf.using.is_none();
+    let frame = motion.current;
+    if dead
+        || data.is_dying()
+        || data.is_invisible()
+        || data.is_swimming()
+        || data.is_fall_flying()
+        || mode.is_some_and(|mode| mode.0 == GameMode::Spectator)
+        || vehicle
+            .as_deref()
+            .is_some_and(VehicleControlState::is_seated)
+        || native_item
+        || !frame.position.is_finite()
+        || !frame.yaw.is_finite()
+        || !frame.pitch.is_finite()
+    {
+        body.active = None;
+        mask_native(dead);
+        return;
+    }
+    let slim = matches!(model, Some(PlayerModel::Slim));
+    if body.active != Some(id)
+        || body
+            .skin
+            .as_ref()
+            .is_none_or(|(entity, _, _)| *entity != host)
+    {
+        *body = Body::default();
+    }
+    if body.skin.as_ref().is_none_or(|(_, generation, current)| {
+        *generation != assets.generation || slim != current.slim
+    }) || skin.as_ref().is_some_and(|s| s.is_changed())
+    {
+        let Some(resolved) = Skin::resolve(&assets, skin.as_deref(), slim) else {
+            body.active = None;
+            mask_native(false);
+            return;
+        };
+        body.skin = Some((host, assets.generation, resolved));
+    }
+    mask_native(true);
+    let dt = time.delta_secs().min(0.1);
+    let body = &mut *body;
+    body.active = Some(id);
+    body.pos = DVec3::from_array(frame.position.to_array());
+    body.yaw = std::f32::consts::PI - frame.yaw.to_radians();
+    let has_vest = gear
+        .as_deref()
+        .and_then(|ui| active_local_gear(&world, ui, Some(id)))
+        .or_else(|| world.player_gear.get(&id))
+        .is_some_and(|g| !g.vest_id.is_empty());
+    approach(&mut body.vest, f32::from(has_vest), dt, 18.);
+    let p = &mut body.pose;
+    approach(
+        &mut p.prone,
+        f32::from(inf.stance == PlayerStance::Prone),
+        dt,
+        6.7,
+    );
+    approach(
+        &mut p.crouch,
+        f32::from(inf.stance == PlayerStance::Crouching),
+        dt,
+        15.,
+    );
+    approach(&mut p.pitch, -frame.pitch.to_radians(), dt, 30.);
+    approach(&mut p.blocked, inf.obstruction_01, dt, 18.);
+    p.sprint = inf.sprint_blend_01;
+    p.carry_sprint = Some(inf.carry_sprint);
+    p.moving = inf.walk_bob_strength;
+    body.feet.local(
+        p,
+        body.pos,
+        body.yaw,
+        dt,
+        inf.walk_bob_phase,
+        inf.preview_speed(),
+    );
+    p.operator
+        .advance(device, world.peer_uav_visuals.get(&id), dt);
+    if let Some((_, progress)) = uav.as_deref().and_then(|u| u.camera_press) {
+        p.operator.press = progress;
+    }
+    p.device_time = time.elapsed_secs();
+    p.item = inf.using.filter(|u| u.accepted);
+    p.roll = inf.roll;
+    let vm = inf.viewmodel_pose;
+    p.ads = vm.ads_t;
+    p.lower = (1. - inf.draw_elapsed_s / 0.70).clamp(0., 1.).powi(3);
+    p.kick = (vm.bolt_kick_m / 0.09).clamp(0., 1.);
+    p.ready = (-inf.fire_anim_s * 3.2).exp().min(1.);
+    p.ledge = None;
+    p.palm_side = None;
+    (p.action, p.progress) = if let Some(action) = &inf.parkour {
+        let [right, left] = action.palms;
+        let inv = Quat::from_rotation_y(-body.yaw);
+        p.ledge = Some(inv * ((right + left) * 0.5 - body.pos).as_vec3());
+        p.palm_side = Some(inv * (right - left).as_vec3().normalize_or_zero());
+        p.operator.held = None;
+        let kind = match action.kind {
+            ParkourActionKind::Climb2B => BODY_ACTION_CLIMB_2B,
+            ParkourActionKind::Vault1B => BODY_ACTION_VAULT_1B,
+            ParkourActionKind::Mantle1B => BODY_ACTION_MANTLE_1B,
+        };
+        (kind, action.progress_01())
+    } else {
+        match vm.anim.clip {
+            ActiveWeaponClip::ReloadTactical => (BODY_ACTION_RELOAD_TAC, vm.reload_progress_01),
+            ActiveWeaponClip::ReloadEmpty => (BODY_ACTION_RELOAD_DRY, vm.reload_progress_01),
+            ActiveWeaponClip::Inspect => {
+                let duration = held
+                    .and_then(|w| catalog.authored_inspections.get(&w.weapon_id))
+                    .copied()
+                    .unwrap_or(1.8);
+                (
+                    BODY_ACTION_INSPECT,
+                    (vm.anim.time_s / duration.max(0.1)).clamp(0., 1.),
+                )
+            }
+            _ => (BODY_ACTION_NONE, 0.),
+        }
+    };
+}
+
+pub(super) fn extract(
+    main: &World,
+    world: &Sector0ClientWorldState,
+    id: u32,
+    owns_arms: bool,
+    out: &mut Vec<PeerDraw>,
+) {
+    let Some(body) = main.get_resource::<Body>().filter(|b| b.active == Some(id)) else {
+        return;
+    };
+    let Some((_, _, skin)) = &body.skin else {
+        return;
+    };
+    let camera = main
+        .get_resource::<CameraMode>()
+        .copied()
+        .unwrap_or_default();
+    let first = camera.is_first_person()
+        && !main
+            .get_resource::<UavControlState>()
+            .is_some_and(UavControlState::is_live_feed)
+        && !main
+            .get_resource::<crate::tactical::artillery::ArtilleryMapState>()
+            .is_some_and(|map| map.open);
+    let pose = body.pose;
+    let mut attachments = Default::default();
+    let mut length = 0.;
+    let weapon = if let Some(item) = pose.item {
+        format!("item:{}", item.kind.id())
+    } else if let Some(device) = pose.operator.held {
+        let prefix = if device.folder() == "uav" {
+            "uav"
+        } else {
+            "equip"
+        };
+        format!("{prefix}:{}", device.id())
+    } else if let Some(inf) = main.get_resource::<InfantryControlState>()
+        && let Some(held) = active_weapon_state(world, inf)
+        && let Some(spec) = main
+            .get_resource::<ClientWeaponCatalog>()
+            .and_then(|cat| cat.render_spec(&held.weapon_id))
+    {
+        length = spec.length_m;
+        let mut keys = held.equipped_attachments.clone();
+        if !held.mag_id.is_empty()
+            && inf.qa.weapon_override.is_none()
+            && let Some(slot) = keys.last_mut()
+        {
+            slot.clone_from(&held.mag_id);
+        }
+        attachments = keys.map(|s| {
+            if s.is_empty() {
+                s
+            } else {
+                format!("attach:{s}")
+            }
+        });
+        format!("weapon:{}", held.weapon_id)
+    } else {
+        String::new()
+    };
+    let gear = main
+        .get_resource::<GearUiState>()
+        .and_then(|ui| active_local_gear(world, ui, Some(id)))
+        .or_else(|| world.player_gear.get(&id))
+        .map(|gear| {
+            [&gear.helmet_id, &gear.vest_id, &gear.backpack_id].map(|key| {
+                if key.is_empty() {
+                    String::new()
+                } else {
+                    format!("gear:{key}")
+                }
+            })
+        })
+        .unwrap_or_default();
+    let (block, sky) = super::sample_voxel_light(main.get_resource(), body.pos.to_array());
+    let flinch = main
+        .get_resource::<super::fall::Bodies>()
+        .and_then(|b| b.flinch(id));
+    let mut draw = PeerDraw {
+        local: Some(Box::new(Appearance {
+            view: if first { View::Shadow } else { View::World },
+            gear,
+        })),
+        flinch,
+        fallen: None,
+        skin: skin.clone(),
+        pose,
+        entity: id,
+        pos: body.pos.to_array(),
+        yaw: body.yaw,
+        weapon,
+        attachments,
+        light: [block, sky],
+        length,
+    };
+    if first {
+        // Keep the unshifted, complete avatar for the sun and spotlights.
+        // The eye pass draws only skin not already covered by the viewmodel.
+        out.push(draw.clone());
+        if let Some(local) = &mut draw.local {
+            local.view = View::First { arms: !owns_arms };
+            let [helmet, _, pack] = &mut local.gear;
+            helmet.clear();
+            pack.clear();
+        }
+        draw.skin
+            .key
+            .push_str(if owns_arms { ":legs" } else { ":arms" });
+        draw.weapon.clear();
+        draw.pose.operator = Default::default();
+        draw.pose.item = None;
+        draw.flinch = None;
+        // Keep the near plane ahead of the chest as the shoulders roll forward.
+        // Move only the visible skin, never the camera or the collision box.
+        let rear = 0.39 + 0.14 * pose.sprint + 0.36 * pose.prone + 0.065 * body.vest;
+        if !owns_arms && pose.roll.is_none() && pose.ledge.is_none() {
+            // The same upper arm, elbow and wrist remain connected to the
+            // shoulder. Leave the opposite arm free to counter the stride.
+            let eye = main
+                .get_resource::<InfantryControlState>()
+                .map_or(1.62, |inf| 1.62 + inf.smooth_eye_offset_m);
+            let swing = pose.moving * pose.phase.sin();
+            let lift = pose.moving * (2. * pose.phase).cos();
+            let rest = Vec3::new(
+                0.315 + 0.019 * swing,
+                -0.258 + 0.016 * lift + 0.011 * swing,
+                -0.388 - 0.021 * swing,
+            );
+            draw.pose.free_hand = Some(
+                Vec3::new(0., eye, -rear)
+                    + Quat::from_rotation_x(pose.pitch.clamp(-0.4, 0.6)) * rest,
+            );
+        }
+        draw.pos =
+            (body.pos + (Quat::from_rotation_y(body.yaw) * Vec3::Z * rear).as_dvec3()).to_array();
+    }
+    out.push(draw);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tactical::presentation::Device;
+
+    #[test]
+    fn host_is_already_interpolated_and_native_slot_recovers_on_fallback() {
+        use mcrs_minecraft_entity_render::{CULL_VALID, CullRecord, SkinImage};
+        use mcrs_minecraft_entity_visual::Placement;
+        let mut app = App::new();
+        let mut arena = SlotArena::default();
+        let slot = arena.allocate();
+        let flags = CULL_VALID | EntityViews::WORLD.cull_flags() | EntityViews::FIGURE.cull_flags();
+        arena.write_cull(
+            slot,
+            CullRecord {
+                flags,
+                ..Default::default()
+            },
+        );
+        app.insert_resource(arena)
+            .init_resource::<Time>()
+            .init_resource::<EntityAssets>()
+            .init_resource::<Sector0ClientWorldState>()
+            .init_resource::<ClientWeaponCatalog>()
+            .init_resource::<InfantryControlState>()
+            .init_resource::<Body>()
+            .add_systems(PostUpdate, animate);
+        let world = app.world_mut();
+        world.spawn(JoinedGame {
+            player_id: 57,
+            dimensions: vec![],
+        });
+        world.spawn((Player, SyncedData::default()));
+        let mut motion = EntityMotion::new(Placement::default(), Default::default());
+        let pos = DVec3::new(300_000.037, 64., -210.203);
+        motion.current.position = pos.to_array().into();
+        motion.current.yaw = 90.;
+        let skin = SkinImage::from_rgba(64, 64, vec![255; 64 * 64 * 4]).unwrap();
+        world.spawn((
+            LocalPlayerBody,
+            motion,
+            PlayerSkin(skin),
+            PlayerModel::Slim,
+            EntitySlot {
+                slot,
+                definition: 0,
+            },
+            EntityViews::WORLD,
+        ));
+        world.resource_mut::<InfantryControlState>().walk_bob_phase = 1.22;
+        app.update();
+        let body = app.world().resource::<Body>();
+        assert_eq!(body.active, Some(57));
+        assert_eq!(body.pos, pos);
+        assert_eq!(body.pose.phase, 1.22);
+        assert!((body.yaw - std::f32::consts::FRAC_PI_2).abs() < 0.001);
+        assert!(body.skin.as_ref().unwrap().2.slim);
+        let host_flags = |app: &App| {
+            app.world()
+                .resource::<SlotArena>()
+                .cull(slot)
+                .unwrap()
+                .flags
+        };
+        assert_eq!(host_flags(&app), flags & !EntityViews::WORLD.cull_flags());
+        app.world_mut().remove_resource::<EntityAssets>();
+        app.update();
+        assert_eq!(host_flags(&app), flags);
+        assert_eq!(app.world().resource::<Body>().active, None);
+    }
+
+    fn equipped_state() -> Sector0ClientWorldState {
+        use sector0_protocol::messages::WeaponStateSyncMsg;
+        Sector0ClientWorldState {
+            local_weapon: Some(WeaponStateSyncMsg {
+                weapon_id: "ak12_2023".into(),
+                mag_id: "current".into(),
+                equipped_attachments: ["optic", "", "", "", "old"].map(String::from),
+                chamber_ammo_id: 1,
+                mag_count: 15,
+                mag_cap: 30,
+                fire_mode: 1,
+                tactical_mode: 0,
+                bolt_locked_open: false,
+                heat_q: 0,
+                reload_state: 0,
+                reload_remaining_ms: 0,
+                reject_reason: 0,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn first_person_particle_origins_follow_camera_bob_across_sections() {
+        use mcrs_minecraft_client::camera::PlayerCamera;
+        use mcrs_minecraft_render::CameraOrigin;
+        let mut world = world_with_body();
+        world.insert_resource(ClientWeaponCatalog::load_from_assets(
+            &crate::vehicle::catalog::default_assets_root(),
+        ));
+        world.spawn((
+            PlayerCamera,
+            Transform::from_rotation(bevy::math::Quat::from_rotation_x(0.27)),
+        ));
+        let state = equipped_state();
+        let eye = bevy::math::DVec3::new(1_000_000.1, 63.99, -34.34);
+        world.insert_resource(CameraOrigin::of(eye));
+        let before = super::super::fx::local(&world, &state).unwrap();
+        world.insert_resource(CameraOrigin::of(eye + bevy::math::DVec3::Y * 0.02));
+        let after = super::super::fx::local(&world, &state).unwrap();
+        assert!((after.flash - before.flash).abs_diff_eq(DVec3::Y * 0.02, 0.000002));
+        assert!((after.casing - before.casing).abs_diff_eq(DVec3::Y * 0.02, 0.000002));
+        world.insert_resource(CameraMode::ThirdPersonBack);
+        assert!(super::super::fx::local(&world, &state).is_none());
+    }
+
+    #[test]
+    fn f5_uses_local_assets_and_current_magazine_even_without_a_peer() {
+        let mut world = world_with_body();
+        world.insert_resource(CameraMode::ThirdPersonBack);
+        world.insert_resource(ClientWeaponCatalog::load_from_assets(
+            &crate::vehicle::catalog::default_assets_root(),
+        ));
+        let state = equipped_state();
+        let mut out = vec![];
+        extract(&world, &state, 23, false, &mut out);
+        assert_eq!(out.len(), 1);
+        let actor = &out[0];
+        assert_eq!(actor.weapon, "weapon:ak12_2023");
+        assert_eq!(actor.attachments[0], "attach:optic");
+        assert_eq!(actor.attachments[4], "attach:current");
+        assert!(actor.length > 0.);
+    }
+
+    fn world_with_body() -> World {
+        let mut world = World::new();
+        let host = world.spawn(LocalPlayerBody).id();
+        world.insert_resource(Body {
+            active: Some(23),
+            skin: Some((
+                host,
+                0,
+                Skin {
+                    slim: false,
+                    key: "skin:wide".into(),
+                    pixels: vec![255; 64 * 64 * 4].into(),
+                },
+            )),
+            pos: DVec3::new(1_000_000.1, 62., -34.34),
+            ..Default::default()
+        });
+        world.insert_resource(InfantryControlState::default());
+        world.insert_resource(ClientWeaponCatalog::default());
+        world
+    }
+
+    #[test]
+    fn both_f5_modes_render_the_held_device_without_network_echo() {
+        let mut world = world_with_body();
+        world.resource_mut::<Body>().pose.operator.held = Some(Device::Tablet);
+        for mode in [CameraMode::ThirdPersonFront, CameraMode::ThirdPersonBack] {
+            world.insert_resource(mode);
+            let mut out = vec![];
+            extract(
+                &world,
+                &Sector0ClientWorldState::default(),
+                23,
+                false,
+                &mut out,
+            );
+            assert_eq!(out.len(), 1);
+            let actor = &out[0];
+            assert_eq!(actor.weapon, "equip:uav_tablet");
+            assert_eq!(actor.pos, world.resource::<Body>().pos.to_array());
+            assert_eq!(actor.local.as_ref().unwrap().view, View::World);
+        }
+    }
+
+    #[test]
+    fn empty_hand_enters_the_bottom_right_of_the_level_view_and_relaxes_on_look_down() {
+        let mut world = world_with_body();
+        let state = Sector0ClientWorldState::default();
+        for slim in [false, true] {
+            for frame in 0..=24 {
+                let phase = frame as f32 * std::f32::consts::TAU / 24.;
+                let p = Pose {
+                    moving: 1.,
+                    phase,
+                    ..Default::default()
+                };
+                world.resource_mut::<Body>().pose = p;
+                let mut out = vec![];
+                extract(&world, &state, 23, false, &mut out);
+                let rear = (out[1].pos[2] - out[0].pos[2]) as f32;
+                let bones = super::super::pose::unarmed(out[1].pose, slim);
+                let wrist = bones[7].w_axis.truncate() + Vec3::new(0., -1.62, rear);
+                let screen = wrist.truncate() / (-wrist.z * 35_f32.to_radians().tan());
+                assert!(
+                    wrist.z < -0.27
+                        && (0.76..1.55).contains(&screen.x)
+                        && (-1.25..-0.53).contains(&screen.y),
+                    "phase={phase} wrist={wrist:?} screen={screen:?}"
+                );
+                assert!(bones[6].w_axis.distance(bones[7].w_axis) < 0.39);
+                assert_eq!(&bones[8..], &super::super::pose::unarmed(p, slim)[8..]);
+            }
+        }
+        let p = Pose {
+            pitch: -1.49,
+            ..Default::default()
+        };
+        world.resource_mut::<Body>().pose = p;
+        let mut out = vec![];
+        extract(&world, &state, 23, false, &mut out);
+        assert_eq!(
+            super::super::pose::unarmed(out[1].pose, false),
+            super::super::pose::unarmed(p, false)
+        );
+    }
+
+    #[test]
+    fn first_person_camera_clears_the_chest_during_stance_changes() {
+        let mut world = world_with_body();
+        let state = Sector0ClientWorldState::default();
+        let mesh = super::super::avatar::visible_skin(false, Some(true));
+        for i in 0..=32 {
+            for sprint in [0., 1.] {
+                let p = Pose {
+                    moving: 1.,
+                    phase: i as f32 * 0.41,
+                    prone: i as f32 / 32.,
+                    sprint,
+                    ..Default::default()
+                };
+                world.resource_mut::<Body>().pose = p;
+                let mut out = vec![];
+                extract(&world, &state, 23, false, &mut out);
+                let rear = (out[1].pos[2] - out[0].pos[2]) as f32;
+                let bones = super::super::pose::unarmed(p, false);
+                for v in mesh
+                    .vertices
+                    .iter()
+                    .filter(|v| (2..=4).contains(&v.bone_idx))
+                {
+                    let at = bones[v.bone_idx as usize].transform_point3(v.pos.into());
+                    assert!(
+                        at.is_finite() && at.z + rear >= 0.05,
+                        "p={i} sprint={sprint} z={}",
+                        at.z + rear
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn viewmodel_takes_over_only_the_arms_and_keeps_a_whole_shadow() {
+        let mut world = world_with_body();
+        world.insert_resource(CameraMode::FirstPerson);
+        for overlay in [true, false] {
+            let mut out = vec![];
+            extract(
+                &world,
+                &Sector0ClientWorldState::default(),
+                23,
+                overlay,
+                &mut out,
+            );
+            assert_eq!(out.len(), 2);
+            let [shadow, body] = [&out[0], &out[1]];
+            assert_eq!(shadow.local.as_ref().unwrap().view, View::Shadow);
+            assert_eq!(
+                body.local.as_ref().unwrap().view,
+                View::First { arms: !overlay }
+            );
+            assert!(body.weapon.is_empty());
+            assert_eq!(body.pose.free_hand.is_some(), !overlay);
+            assert!(shadow.pose.free_hand.is_none());
+            assert_ne!(body.skin.key, shadow.skin.key);
+            assert_eq!(body.pos[1], shadow.pos[1]);
+            assert!(body.pos[2] > shadow.pos[2]);
+        }
+        let mut out = vec![];
+        extract(
+            &world,
+            &Sector0ClientWorldState::default(),
+            24,
+            false,
+            &mut out,
+        );
+        assert!(out.is_empty());
+    }
+}

@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 
 use bevy::ecs::system::SystemParam;
 use bevy::input::mouse::MouseWheel;
@@ -15,7 +15,7 @@ use sector0_protocol::ClientMessage;
 use sector0_protocol::limits::{RADIO_FREQ_MAX_KHZ, RADIO_FREQ_MIN_KHZ};
 use sector0_protocol::messages::{
     EwJammerConfigMsg, EwJammerMountActionMsg, JammedBand, RadioDeviceControlMsg, RadioPttStateMsg,
-    RadioSpectrumSnapshotMsg, RadioUdpAuthRequestMsg, SpectrumPeak,
+    RadioSpectrumSnapshotMsg, RadioUdpAuthRequestMsg, RadioUdpSessionMsg, SpectrumPeak,
 };
 use sector0_radio::adpcm::{ImaAdpcmState, encode_frame_640};
 use sector0_radio::udp_wire::{UdpAudioPacket, encode_udp};
@@ -24,7 +24,7 @@ use sector0_radio::{
 };
 
 use crate::audio::{
-    MicCaptureHandle, PlayPcmFrameRequest, PlaySoundRequest, decode_udp_radio_rx_frame_ex,
+    MicCaptureHandle, PlayPcmFrameRequest, PlaySoundRequest, decode_radio_rx_for_session,
 };
 use crate::infantry::state::InfantryControlState;
 use crate::protocol_bridge::{Sector0ClientWorldState, send_sector0_client_message};
@@ -48,6 +48,12 @@ pub struct RadioUiGuard<'w> {
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct Sector0ServerIp(pub IpAddr);
 
+impl Sector0ServerIp {
+    fn radio_endpoint(self, session: RadioUdpSessionMsg) -> SocketAddr {
+        SocketAddr::new(self.0, session.udp_port)
+    }
+}
+
 impl Default for Sector0ServerIp {
     fn default() -> Self {
         Self(IpAddr::V4(Ipv4Addr::LOCALHOST))
@@ -57,6 +63,20 @@ impl Default for Sector0ServerIp {
 #[derive(Clone, Debug, Default)]
 pub struct QaRadioEwPreview {
     pub spectrum: Option<RadioSpectrumSnapshotMsg>,
+}
+
+struct RadioLink {
+    socket: UdpSocket,
+    peer: SocketAddr,
+    token: u64,
+}
+
+impl std::fmt::Debug for RadioLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RadioLink")
+            .field("peer", &self.peer)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Resource, Debug)]
@@ -76,7 +96,7 @@ pub struct RadioEwState {
     pub udp_auth_sent: bool,
     pub udp_keepalive_s: f32,
     pub udp_seq: u32,
-    udp_socket: Option<UdpSocket>,
+    udp_socket: Option<RadioLink>,
     mic: Option<MicCaptureHandle>,
     pub mic_init_attempted: bool,
     pub mic_device_name: Option<String>,
@@ -93,6 +113,7 @@ pub struct RadioEwState {
     pub qa_ptt_override: Option<bool>,
     pub qa_test_tone_hz: Option<f32>,
     qa_tone_phase: f32,
+    qa_tone_fraction: f32,
     rx_rng_seed: u32,
     pub qa: QaRadioEwPreview,
 }
@@ -131,6 +152,7 @@ impl Default for RadioEwState {
             qa_ptt_override: None,
             qa_test_tone_hz: None,
             qa_tone_phase: 0.0,
+            qa_tone_fraction: 0.0,
             rx_rng_seed: 0x5E04_7711,
             qa: QaRadioEwPreview::default(),
         }
@@ -140,8 +162,45 @@ impl Default for RadioEwState {
 impl RadioEwState {
     #[must_use]
     pub fn mic_ready(&self) -> bool {
-        self.mic.is_some()
+        self.mic_device_name.is_some()
     }
+
+    fn update_mic(&mut self, transmitting: bool) {
+        if !transmitting || self.qa_test_tone_hz.is_some() {
+            self.mic = None;
+            self.mic_device_name = None;
+            self.mic_init_attempted = false;
+            return;
+        }
+        if !self.mic_init_attempted {
+            self.mic_init_attempted = true;
+            self.mic_error = None;
+            match MicCaptureHandle::try_start_default() {
+                Ok(mic) => self.mic = Some(mic),
+                Err(err) => {
+                    tracing::warn!("sector0 radio microphone unavailable: {err}");
+                    self.mic_error = Some(err);
+                }
+            }
+        }
+        if let Some(mic) = &self.mic {
+            if let Some(err) = mic.error() {
+                tracing::warn!("sector0 radio microphone unavailable: {err}");
+                self.mic_error = Some(err.to_owned());
+                self.mic = None;
+                self.mic_device_name = None;
+            } else if self.mic_device_name.is_none() {
+                self.mic_device_name = mic.device_name().map(str::to_owned);
+            }
+        }
+    }
+}
+
+/// Keep both the spectrum and its hit region above the infantry hotbar.
+pub(super) fn radio_panel_top(height: f32, panel_height: f32) -> f32 {
+    // A native 16-unit slot model scales with the GUI on high-DPI displays.
+    let clearance = (18. * (height / 240.).floor() + 64.).max(120.);
+    (height - panel_height - clearance).max(4.)
 }
 
 #[must_use]
@@ -244,25 +303,16 @@ pub fn poll_radio_ew_controls(
         radio.rx_jammer_01 = spec_jam;
     }
 
-    // Lazily initialize default host microphone once connected.
-    if local_id.is_some() && !radio.mic_init_attempted {
-        radio.mic_init_attempted = true;
-        match MicCaptureHandle::try_start_default() {
-            Ok(mic) => {
-                tracing::info!("sector0 radio microphone initialized: {}", mic.device_name);
-                radio.mic_device_name = Some(mic.device_name.clone());
-                radio.mic = Some(mic);
-            }
-            Err(err) => {
-                tracing::warn!("sector0 radio microphone unavailable: {err}");
-                radio.mic_error = Some(err);
-            }
-        }
+    if local_id.is_none() {
+        radio.udp_auth_sent = false;
+        radio.udp_socket = None;
+        radio.ptt_active = false;
+        radio.update_mic(false);
+        return;
     }
 
     // Sync authoritative handheld or vehicle radio & carried EW jammer state when not editing panels.
     let seated_vid = guard.vehicle_ctrl.seated_vehicle_id;
-    let mut seated_vehicle_has_radio = false;
     if let Some(ref rs) = world_state.radio_state
         && !radio.radio_panel_open
     {
@@ -272,7 +322,6 @@ pub fn poll_radio_ew_controls(
                 .iter()
                 .find(|v| v.vehicle_id == vid)
         {
-            seated_vehicle_has_radio = true;
             radio.handheld_power = vr.power_on;
             radio.handheld_freq_khz = clamp_radio_freq_khz(vr.freq_khz);
             radio.handheld_vol_01 = vr.vol_01.clamp(0.0, 1.0);
@@ -302,8 +351,8 @@ pub fn poll_radio_ew_controls(
     }
 
     // Request UDP voice session once Play-state `JoinedGame` exists; only latch on `Ok(())`.
-    if local_id.is_some()
-        && !radio.udp_auth_sent
+    if !radio.udp_auth_sent
+        && world_state.radio_udp_session.is_none()
         && let Some(mut conn) = connections.iter_mut().next()
         && send_sector0_client_message(
             &mut conn,
@@ -335,24 +384,22 @@ pub fn poll_radio_ew_controls(
         || guard.gear_ui.is_open()
         || guard.inf.med_inspect_open;
 
-    let radio_present = world_state.radio_state.as_ref().is_none_or(|rs| {
-        if seated_vehicle_has_radio {
-            true
-        } else {
-            rs.handheld_present
-        }
-    });
+    // The server accepts voice only from a powered handheld. Cab radios
+    // independently receive audio and must never implicitly open a microphone.
+    let radio_present = world_state
+        .radio_state
+        .as_ref()
+        .is_some_and(|rs| rs.handheld_present && rs.handheld_power);
     let key_ptt = !modal_blocked && keys.pressed(KeyCode::AltLeft);
-    let want_ptt =
-        (radio.qa_ptt_override.unwrap_or(key_ptt)) && radio.handheld_power && radio_present;
+    let request_ptt =
+        radio.qa_ptt_override.unwrap_or(key_ptt) && radio_present && radio.udp_socket.is_some();
+    radio.update_mic(request_ptt);
+    let want_ptt = request_ptt && (radio.mic_ready() || radio.qa_test_tone_hz.is_some());
     if want_ptt != radio.ptt_active {
         radio.ptt_active = want_ptt;
         if want_ptt {
             radio.tx_pcm_buf.clear();
             radio.adpcm_tx = ImaAdpcmState::default();
-            if let Some(ref mic) = radio.mic {
-                mic.clear();
-            }
         }
         if let Some(mut conn) = connections.iter_mut().next() {
             let _ = send_sector0_client_message(
@@ -371,7 +418,7 @@ pub fn poll_radio_ew_controls(
         });
     }
     if radio.ptt_active {
-        tick_radio_udp_tx(dt, ip, &world_state, &mut radio);
+        tick_radio_udp_tx(dt, &mut radio);
     }
 
     if modal_blocked {
@@ -464,7 +511,11 @@ pub fn poll_radio_ew_controls(
     }
 
     // Open/close Radio panel (`F6`) and EW Jammer panel (`F7`).
-    if keys.just_pressed(KeyCode::F6) {
+    let use_handheld = !guard.vehicle_ctrl.is_seated()
+        && !radio.ew_panel_open
+        && guard.uav.held_display == Some(super::presentation::Device::Radio)
+        && buttons.just_pressed(MouseButton::Right);
+    if keys.just_pressed(KeyCode::F6) || use_handheld {
         radio.radio_panel_open = !radio.radio_panel_open;
         if radio.radio_panel_open {
             radio.ew_panel_open = false;
@@ -531,7 +582,7 @@ pub fn poll_radio_ew_controls(
         let pw = 384.0_f32;
         let ph = 228.0_f32;
         let ox = (win_w - pw) * 0.5;
-        let oy = win_h - ph - 32.0;
+        let oy = radio_panel_top(win_h, ph);
         // Mouse click directly on spectrum bar tunes frequency (30..108 MHz).
         if lmb_just
             && let Some(cp) = cursor_px
@@ -609,7 +660,7 @@ pub fn poll_radio_ew_controls(
         let pw = 396.0_f32;
         let ph = 236.0_f32;
         let ox = (win_w - pw) * 0.5;
-        let oy = win_h - ph - 32.0;
+        let oy = radio_panel_top(win_h, ph);
         if lmb_just
             && let Some(cp) = cursor_px
             && cp.x >= ox + 14.0
@@ -691,13 +742,19 @@ pub fn poll_radio_ew_controls(
     }
 }
 
-fn ensure_udp_socket(radio: &mut RadioEwState) {
-    if radio.udp_socket.is_none()
-        && let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
-    {
-        let _ = sock.set_nonblocking(true);
-        radio.udp_socket = Some(sock);
-    }
+fn open_radio_link(peer: SocketAddr, token: u64) -> std::io::Result<RadioLink> {
+    let socket = UdpSocket::bind(if peer.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    })?;
+    socket.connect(peer)?;
+    socket.set_nonblocking(true)?;
+    Ok(RadioLink {
+        socket,
+        peer,
+        token,
+    })
 }
 
 fn tick_radio_udp_keepalive(
@@ -707,9 +764,24 @@ fn tick_radio_udp_keepalive(
     radio: &mut RadioEwState,
 ) {
     let Some(sess) = world_state.radio_udp_session else {
+        if radio.udp_socket.take().is_some() {
+            radio.udp_auth_sent = false;
+        }
         return;
     };
-    ensure_udp_socket(radio);
+    let peer = Sector0ServerIp(server_ip).radio_endpoint(sess);
+    if radio
+        .udp_socket
+        .as_ref()
+        .is_none_or(|link| link.peer != peer || link.token != sess.session_token)
+    {
+        radio.udp_socket = open_radio_link(peer, sess.session_token).ok();
+        radio.udp_keepalive_s = 1.5;
+        radio.udp_seq = 0;
+        radio.tx_pcm_buf.clear();
+        radio.adpcm_tx = ImaAdpcmState::default();
+        radio.update_mic(false);
+    }
     radio.udp_keepalive_s += dt;
     if radio.udp_keepalive_s < 1.5 {
         return;
@@ -736,24 +808,20 @@ fn tick_radio_udp_keepalive(
         adpcm_payload: None,
     };
     if let Ok(bytes) = encode_udp(&pkt) {
-        let _ = sock.send_to(&bytes, (server_ip, sess.udp_port));
+        let _ = sock.socket.send(&bytes);
     }
 }
 
-fn tick_radio_udp_tx(
-    dt: f32,
-    server_ip: IpAddr,
-    world_state: &Sector0ClientWorldState,
-    radio: &mut RadioEwState,
-) {
-    let Some(sess) = world_state.radio_udp_session else {
+fn tick_radio_udp_tx(dt: f32, radio: &mut RadioEwState) {
+    let Some(link) = radio.udp_socket.as_ref() else {
         return;
     };
-    ensure_udp_socket(radio);
     if let Some(tone_hz) = radio.qa_test_tone_hz {
         // Deterministic synthetic PCM voice test tone when exercising automated 2-client voice tests.
         let sr = f32::from(AUDIO_SAMPLE_RATE_HZ);
-        let n = ((dt * sr).round() as usize).clamp(160, AUDIO_FRAME_SAMPLES * 2);
+        let samples = dt * sr + radio.qa_tone_fraction;
+        radio.qa_tone_fraction = samples.fract();
+        let n = (samples as usize).min(AUDIO_FRAME_SAMPLES * 4);
         let step = std::f32::consts::TAU * tone_hz.clamp(150.0, 3200.0) / sr;
         for _ in 0..n {
             let v = (radio.qa_tone_phase.sin() * 14_000.0) as i16;
@@ -776,7 +844,7 @@ fn tick_radio_udp_tx(
         radio.udp_seq = radio.udp_seq.wrapping_add(1);
         let pkt = UdpAudioPacket {
             packet_kind: UdpPacketKind::ClientVoiceTx,
-            session_token: sess.session_token,
+            session_token: link.token,
             stream_id: 0,
             seq: radio.udp_seq,
             freq_khz: radio.handheld_freq_khz,
@@ -790,9 +858,8 @@ fn tick_radio_udp_tx(
             receiver_id: 0,
             adpcm_payload: Some(adpcm),
         };
-        if let Some(ref sock) = radio.udp_socket
-            && let Ok(bytes) = encode_udp(&pkt)
-            && sock.send_to(&bytes, (server_ip, sess.udp_port)).is_ok()
+        if let Ok(bytes) = encode_udp(&pkt)
+            && link.socket.send(&bytes).is_ok()
         {
             radio.tx_packets_sent = radio.tx_packets_sent.saturating_add(1);
         }
@@ -811,10 +878,12 @@ fn drain_radio_udp_rx(
     let mut peak_gain = 0.0_f32;
     let mut rx_any = false;
     for _ in 0..16 {
-        let Ok((len, _)) = sock.recv_from(&mut buf) else {
+        let Ok(len) = sock.socket.recv(&mut buf) else {
             break;
         };
-        let Some(dec) = decode_udp_radio_rx_frame_ex(&buf[..len], &mut radio.rx_rng_seed) else {
+        let Some(dec) =
+            decode_radio_rx_for_session(&buf[..len], &mut radio.rx_rng_seed, Some(sock.token))
+        else {
             continue;
         };
         // Gate only OwnHandheld on handheld power; VehicleCab and PeerHandheld play independently.
@@ -859,6 +928,72 @@ fn drain_radio_udp_rx(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spectrum_does_not_cover_the_toolbar() {
+        for h in [360., 480., 720., 1080., 1440., 2160.] {
+            for panel in [228., 236.] {
+                let top = radio_panel_top(h, panel);
+                let bar = (18. * (h / 240.).floor() + 48.).max(112.);
+                assert!(top > 0. && top + panel <= h - bar);
+            }
+        }
+    }
+
+    #[test]
+    fn radio_uses_menu_server_ip_and_port_from_server_handshake() {
+        let game = crate::menu::resolve_socket_addr("203.0.113.51:25565").unwrap();
+        let server = Sector0ServerIp(game.ip());
+        let mut world = Sector0ClientWorldState::default();
+        for port in [25_565, 25_566, 49_125] {
+            world.apply_server_message(&sector0_protocol::ServerMessage::RadioUdpSession(
+                RadioUdpSessionMsg {
+                    udp_port: port,
+                    session_token: 7,
+                    sample_rate_hz: AUDIO_SAMPLE_RATE_HZ,
+                    frame_ms: sector0_radio::AUDIO_FRAME_MS,
+                },
+            ));
+            let peer = server.radio_endpoint(world.radio_udp_session.unwrap());
+            assert_eq!(peer, SocketAddr::from(([203, 0, 113, 51], port)));
+        }
+    }
+
+    #[test]
+    fn radio_tx_clock_and_keepalive_track_the_active_session() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        let ip = server.local_addr().unwrap().ip();
+        let mut world = Sector0ClientWorldState::default();
+        let mut radio = RadioEwState {
+            qa_test_tone_hz: Some(440.),
+            ..Default::default()
+        };
+        let mut data = [0; MAX_UDP_AUDIO_PACKET];
+        for token in [123, 456] {
+            world.radio_udp_session = Some(sector0_protocol::messages::RadioUdpSessionMsg {
+                udp_port: server.local_addr().unwrap().port(),
+                session_token: token,
+                sample_rate_hz: AUDIO_SAMPLE_RATE_HZ,
+                frame_ms: sector0_radio::AUDIO_FRAME_MS,
+            });
+            tick_radio_udp_keepalive(0., ip, &world, &mut radio);
+            let size = server.recv(&mut data).unwrap();
+            let packet = sector0_radio::udp_wire::decode_udp(&data[..size]).unwrap();
+            assert_eq!(packet.packet_kind, UdpPacketKind::KeepAlive);
+            assert_eq!(packet.session_token, token);
+        }
+        for _ in 0..200 {
+            tick_radio_udp_tx(0.005, &mut radio);
+        }
+        assert_eq!(radio.tx_packets_sent, 25);
+        assert!(!radio.mic_ready());
+        world.radio_udp_session = None;
+        tick_radio_udp_keepalive(0., ip, &world, &mut radio);
+        assert!(radio.udp_socket.is_none());
+    }
 
     #[test]
     fn radio_freq_clamps_to_30_108_mhz_and_ew_bw_matches_mode() {

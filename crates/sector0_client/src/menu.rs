@@ -1,3 +1,5 @@
+pub(crate) mod editor;
+use bevy::clipboard::{Clipboard, ClipboardRead};
 use std::net::{SocketAddr, ToSocketAddrs};
 
 use bevy::input::keyboard::{Key, KeyboardInput};
@@ -160,6 +162,7 @@ pub use pause::pause_layout;
 
 #[derive(Resource, Debug, Clone)]
 pub struct Sector0MenuState {
+    pub(crate) edit: editor::Editor,
     pub server_input: String,
     pub username_input: String,
     pub focus: MenuFocusField,
@@ -180,6 +183,7 @@ pub struct Sector0MenuState {
 impl Default for Sector0MenuState {
     fn default() -> Self {
         Self {
+            edit: editor::Editor::default(),
             server_input: "127.0.0.1:25565".to_owned(),
             username_input: "Player375".to_owned(),
             focus: MenuFocusField::Server,
@@ -466,9 +470,32 @@ fn handle_menu_pointer_input(
 
     if buttons.just_pressed(MouseButton::Left)
         && let Some(action) = menu.hovered
-        && dispatch(action, &mut menu, options.as_mut())
     {
-        exit.write(AppExit::Success);
+        if let Some(pos) = cursor_px
+            && matches!(action, MenuAction::FocusServer | MenuAction::FocusUsername)
+        {
+            let layout = build_menu_layout(w, h);
+            let server = action == MenuAction::FocusServer;
+            let (field, value) = if server {
+                (layout.server_field, &menu.server_input)
+            } else {
+                (layout.username_field, &menu.username_input)
+            };
+            let scale = layout.panel.w / 410.;
+            let current = if server == (menu.focus == MenuFocusField::Server) {
+                menu.edit
+            } else {
+                editor::Editor::default()
+            };
+            let offset = ((pos.x - field.x - 16. * scale) / (6. * 2.35 * scale))
+                .round()
+                .max(0.) as usize;
+            let target = (offset + current.scroll(value)).min(value.chars().count());
+            menu.edit.go(target, false);
+        }
+        if dispatch(action, &mut menu, options.as_mut()) {
+            exit.write(AppExit::Success);
+        }
     }
 }
 
@@ -490,6 +517,7 @@ fn dispatch(
 }
 
 fn handle_menu_keyboard_input(
+    mut clipboard: Option<ResMut<Clipboard>>,
     mut options: Option<ResMut<ClientOptions>>,
     mut key_events: MessageReader<KeyboardInput>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -517,6 +545,7 @@ fn handle_menu_keyboard_input(
         return;
     }
     if keys.just_pressed(KeyCode::Tab) {
+        menu.edit = editor::Editor::default();
         menu.focus = match menu.focus {
             MenuFocusField::Server => MenuFocusField::Username,
             MenuFocusField::Username => MenuFocusField::Server,
@@ -527,35 +556,73 @@ fn handle_menu_keyboard_input(
         key_events.clear();
         return;
     }
-    let ctrl_held = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
-    if keys.just_pressed(KeyCode::Delete) || (ctrl_held && keys.just_pressed(KeyCode::Backspace)) {
-        match menu.focus {
-            MenuFocusField::Server => menu.server_input.clear(),
-            MenuFocusField::Username => menu.username_input.clear(),
-        }
-        key_events.clear();
-        return;
-    }
-    for ev in key_events.read() {
-        if !ev.state.is_pressed() {
-            continue;
-        }
-        let target = match menu.focus {
-            MenuFocusField::Server => &mut menu.server_input,
-            MenuFocusField::Username => &mut menu.username_input,
-        };
-        match &ev.logical_key {
-            Key::Backspace => {
-                target.pop();
-            }
-            Key::Character(text) => {
-                for ch in text.chars() {
-                    if !ch.is_control() && target.len() < 48 {
-                        target.push(ch);
+    let ctrl = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
+    let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    let menu = &mut *menu;
+    let text = match menu.focus {
+        MenuFocusField::Server => &mut menu.server_input,
+        MenuFocusField::Username => &mut menu.username_input,
+    };
+    let edit = &mut menu.edit;
+    for ev in key_events.read().filter(|e| e.state.is_pressed()) {
+        let n = text.chars().count();
+        let pos = edit.position(text);
+        if ctrl {
+            match ev.key_code {
+                KeyCode::KeyA => edit.select_all(text),
+                KeyCode::KeyC | KeyCode::KeyX if !edit.range(text).is_empty() => {
+                    if let Some(cb) = clipboard.as_deref_mut() {
+                        let copied = cb.set_text(edit.selected(text).to_owned()).is_ok();
+                        if copied && ev.key_code == KeyCode::KeyX {
+                            edit.replace(text, "");
+                        }
                     }
                 }
+                KeyCode::KeyV if !ev.repeat => {
+                    if let Some(cb) = clipboard.as_deref_mut()
+                        && let ClipboardRead::Ready(Ok(paste)) = cb.fetch_text()
+                    {
+                        if edit.range(text).is_empty() && text == "127.0.0.1:25565" {
+                            edit.select_all(text);
+                        }
+                        edit.replace(text, paste.lines().next().unwrap_or_default().trim());
+                    }
+                }
+                KeyCode::Backspace => {
+                    edit.select_all(text);
+                    edit.replace(text, "");
+                }
+                KeyCode::ArrowLeft | KeyCode::ArrowRight => {
+                    edit.caret = Some(pos);
+                    edit.go(
+                        if ev.key_code == KeyCode::ArrowLeft {
+                            0
+                        } else {
+                            n
+                        },
+                        shift,
+                    );
+                }
+                _ => {}
             }
-            _ => {}
+            continue;
+        }
+        match ev.key_code {
+            KeyCode::ArrowLeft | KeyCode::ArrowRight => {
+                edit.step(text, ev.key_code == KeyCode::ArrowLeft, shift)
+            }
+            KeyCode::Home | KeyCode::End => {
+                edit.caret = Some(pos);
+                edit.go(if ev.key_code == KeyCode::Home { 0 } else { n }, shift);
+            }
+            KeyCode::Backspace | KeyCode::Delete => {
+                edit.remove(text, ev.key_code == KeyCode::Backspace)
+            }
+            _ => {
+                if let Key::Character(chars) = &ev.logical_key {
+                    edit.replace(text, chars)
+                }
+            }
         }
     }
 }

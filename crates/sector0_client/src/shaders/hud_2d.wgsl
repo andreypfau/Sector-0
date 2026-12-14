@@ -29,6 +29,7 @@ struct VsOut {
 @group(0) @binding(6) var med_pip_tex: texture_2d<f32>;
 @group(0) @binding(7) var med_icons_tex: texture_2d<f32>;
 @group(0) @binding(8) var title_tex: texture_2d<f32>;
+@group(0) @binding(9) var item_tex: texture_2d<f32>;
 
 @vertex
 fn vs_main(v: HudVertex) -> VsOut {
@@ -45,6 +46,12 @@ fn vs_main(v: HudVertex) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    if (in.mode > 8.5) {
+        let pixel = textureSampleLevel(item_tex, font_samp, in.uv, 0.0);
+        if (pixel.a < 0.02) { discard; }
+        // Lift dark outlines just enough to read against the olive tray.
+        return vec4<f32>(pixel.rgb * 1.15 + vec3<f32>(0.034), pixel.a * in.color.a);
+    }
     if (in.mode > 7.5) {
         // Cover the viewport, preserving the silhouette of the tower on narrow screens.
         let size = vec2<f32>(textureDimensions(title_tex));

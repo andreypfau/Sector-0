@@ -46,25 +46,21 @@ impl ParkourMoveKind {
         }
     }
 
-    pub fn duration_s(self) -> f32 {
+    fn animation(self) -> sector0_protocol::parkour::Move {
+        use sector0_protocol::parkour::Move;
         match self {
-            Self::Mantle1B => 0.42,
-            Self::Vault1B => 0.50,
-            Self::Climb2B => 0.92,
+            Self::Mantle1B => Move::Mantle1B,
+            Self::Vault1B => Move::Vault1B,
+            Self::Climb2B => Move::Climb2B,
         }
     }
 
+    pub fn duration_s(self) -> f32 {
+        self.animation().duration_s()
+    }
+
     pub fn duration_with_gear_kg(self, total_gear_kg: f32) -> f32 {
-        let safe_kg = if total_gear_kg.is_finite() {
-            total_gear_kg.clamp(0.0, 35.0)
-        } else {
-            0.0
-        };
-        let scale = match self {
-            Self::Climb2B => 1.0 + (safe_kg / 26.0).clamp(0.0, 0.22),
-            Self::Mantle1B | Self::Vault1B => 1.0 + (safe_kg / 45.0).clamp(0.0, 0.10),
-        };
-        self.duration_s() * scale
+        self.animation().duration_with_gear_kg(total_gear_kg)
     }
 
     pub fn stamina_costs(self) -> (f32, f32) {
@@ -348,8 +344,18 @@ mod tests {
 
     #[test]
     fn parkour_durations_match_client_and_animations_exact() {
-        assert!((ParkourMoveKind::Mantle1B.duration_s() - 0.42).abs() < 1e-6);
-        assert!((ParkourMoveKind::Vault1B.duration_s() - 0.50).abs() < 1e-6);
-        assert!((ParkourMoveKind::Climb2B.duration_s() - 0.92).abs() < 1e-6);
+        use sector0_protocol::parkour::Move;
+        for local in [Move::Mantle1B, Move::Vault1B, Move::Climb2B] {
+            let server = ParkourMoveKind::from_movement_event(local.protocol_event_kind()).unwrap();
+            let peer = Move::from_body_action(server.body_action_kind()).unwrap();
+            assert_eq!(local, peer);
+            assert_eq!(local.duration_s(), server.duration_s());
+            for kg in [0., 4., 25., f32::NAN] {
+                assert_eq!(
+                    local.duration_with_gear_kg(kg),
+                    server.duration_with_gear_kg(kg)
+                );
+            }
+        }
     }
 }

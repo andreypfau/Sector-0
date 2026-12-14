@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bevy_app::{App, FixedUpdate, Plugin};
@@ -19,6 +20,7 @@ use mcrs_minecraft_engine_world::session::{Owner, PlayerSession};
 use mcrs_minecraft_engine_world::tick::TickSet;
 use mcrs_minecraft_engine_world::world::dimension::Dimension;
 use mcrs_minecraft_engine_world::world::storage::view::{DimensionView, WorldView};
+use mcrs_minecraft_engine_world::world::sub_app::DimensionLabel;
 use mcrs_minecraft_item_component::CustomData;
 use rand::Rng;
 use sector0_data::vehicle::CabRadioStyle;
@@ -251,51 +253,66 @@ impl RadioServerState {
 #[derive(Clone, Default)]
 pub struct Sector0RadioPlugin;
 
+// The host clones this plugin for every dimension. Keep the socket and station
+// clock on the host while each world owns (and revokes) its own routing table.
+#[derive(Clone)]
+struct DimensionRadioPlugin(Option<Arc<RadioUdpHandle>>);
+
 impl Plugin for Sector0RadioPlugin {
     fn build(&self, app: &mut App) {
-        add_dimension_scoped_plugin(app, self.clone(), |sub_app| {
-            let (bind_port, explicit_port) = env_radio_udp_port();
-            let stations_dir = env_radio_stations_dir();
-            let udp_handle = match start_radio_udp_runtime(bind_port, stations_dir.clone()) {
-                Ok(h) => Some(h),
-                Err(err) if !explicit_port && err.kind() == std::io::ErrorKind::AddrInUse => {
-                    bevy_log::warn!(
-                        port = bind_port,
-                        "radio UDP port already in use; falling back to ephemeral port 0"
-                    );
-                    start_radio_udp_runtime(0, stations_dir)
-                        .map_err(|e| {
-                            bevy_log::error!(%e, "failed to bind fallback radio UDP socket");
-                            e
-                        })
-                        .ok()
-                }
-                Err(err) => {
-                    bevy_log::error!(port = bind_port, %err, "failed to bind radio UDP socket");
-                    None
-                }
-            };
-            sub_app.insert_resource(RadioServerState {
-                udp_handle,
-                ..Default::default()
-            });
-            sub_app.add_systems(
-                FixedUpdate,
-                process_radio_client_packets
-                    .in_set(TickSet::Simulate)
-                    .after(auto_grant_spawned_equipment)
-                    .after(process_movement),
-            );
-            sub_app.add_systems(
-                FixedUpdate,
-                step_radio_simulation
-                    .in_set(TickSet::Simulate)
-                    .after(process_radio_client_packets)
-                    .after(crate::medical_plugin::step_medical_simulation)
-                    .after(crate::ew_jammer_plugin::step_ew_jammers)
-                    .after(crate::vehicle_plugin::step_vehicles),
-            );
+        let (bind_port, explicit_port) = env_radio_udp_port();
+        let stations_dir = env_radio_stations_dir();
+        let udp_handle = match start_radio_udp_runtime(bind_port, stations_dir.clone()) {
+            Ok(h) => Some(h),
+            Err(err) if !explicit_port && err.kind() == std::io::ErrorKind::AddrInUse => {
+                bevy_log::warn!(
+                    port = bind_port,
+                    "radio UDP port already in use; falling back to ephemeral port 0"
+                );
+                start_radio_udp_runtime(0, stations_dir)
+                    .map_err(|e| {
+                        bevy_log::error!(%e, "failed to bind fallback radio UDP socket");
+                        e
+                    })
+                    .ok()
+            }
+            Err(err) => {
+                bevy_log::error!(port = bind_port, %err, "failed to bind radio UDP socket");
+                None
+            }
+        };
+        let plugin = DimensionRadioPlugin(udp_handle.map(Arc::new));
+        add_dimension_scoped_plugin(app, plugin.clone(), |world| plugin.build(world));
+    }
+}
+
+impl Plugin for DimensionRadioPlugin {
+    fn build(&self, sub_app: &mut App) {
+        let udp_handle = self
+            .0
+            .as_ref()
+            .zip(sub_app.world().get_resource::<DimensionLabel>())
+            .map(|(host, label)| host.for_dimension(label.0));
+        sub_app.insert_resource(RadioServerState {
+            udp_handle,
+            ..Default::default()
         });
+        sub_app.add_systems(
+            FixedUpdate,
+            process_radio_client_packets
+                .in_set(TickSet::Simulate)
+                .after(auto_grant_spawned_equipment)
+                .after(process_movement),
+        );
+        sub_app.add_systems(
+            FixedUpdate,
+            step_radio_simulation
+                .in_set(TickSet::Simulate)
+                .after(process_radio_client_packets)
+                .after(crate::medical_plugin::step_medical_simulation)
+                .after(crate::ew_jammer_plugin::step_ew_jammers)
+                .after(crate::vehicle_plugin::step_vehicles),
+        );
     }
 }
 
@@ -1694,4 +1711,117 @@ fn count_overhead_voxels(
         }
     }
     hits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_app::SubApp;
+    use mcrs_minecraft_engine_world::world::sub_app::{DimensionLabel, DimensionPlugins};
+    use mcrs_minecraft_resource::{ResourceKeyBuf, rl};
+    use sector0_radio::UdpPacketKind;
+    use sector0_radio::udp_wire::{UdpAudioPacket, decode_udp, encode_udp};
+    use std::net::UdpSocket;
+    use std::time::Instant;
+
+    #[test]
+    fn radio_dimensions_share_a_port_but_never_mix_their_audio() {
+        let mut host = App::new();
+        host.add_plugins(Sector0RadioPlugin);
+        let plugins = host.world().resource::<DimensionPlugins>();
+        let dimension = |id| {
+            let mut app = SubApp::new();
+            app.insert_resource(DimensionLabel(Entity::from_raw_u32(id).unwrap()));
+            plugins.build(
+                &ResourceKeyBuf::from_location(rl!("minecraft:overworld").into()),
+                &mut app,
+            );
+            app
+        };
+        let first = dimension(1);
+        let second = dimension(2);
+        let a = first
+            .world()
+            .resource::<RadioServerState>()
+            .udp_handle()
+            .unwrap();
+        let b = second
+            .world()
+            .resource::<RadioServerState>()
+            .udp_handle()
+            .unwrap();
+        assert_eq!(a.udp_port(), b.udp_port());
+        let radio = |token, stream| RadioRoutingSnapshot {
+            players: vec![PlayerRoutingSnapshot {
+                entity: Entity::from_raw_u32(7).unwrap(),
+                net_id: 7,
+                session_token: token,
+                stream_id: stream + 1,
+                pos: DVec3::ZERO,
+                alive: true,
+                can_receive: true,
+                handheld_present: true,
+                handheld_power: true,
+                handheld_freq_khz: 47_300,
+                handheld_vol: 0.75,
+                handheld_squelch: true,
+                ptt_active: false,
+                enclosure_mult: 1.0,
+                seated_vehicle_id: None,
+                overhead_voxels: 0,
+                j_rx_handheld: 0.0,
+                j_tx: 0.0,
+            }],
+            test_tx_beacons: vec![TestTxBeaconSnapshot {
+                freq_khz: 47_300,
+                stream_id: stream,
+                pos: DVec3::X,
+                j_tx: 0.0,
+            }],
+            ..Default::default()
+        };
+        a.update_routing_snapshot(radio(123, 10_000));
+        b.update_routing_snapshot(radio(456, 20_000));
+        let wait_for = |count| {
+            let until = Instant::now() + Duration::from_secs(2);
+            while a.status().active_sessions != count && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(a.status().active_sessions, count);
+        };
+        wait_for(2);
+        for (token, stream) in [(123, 10_000), (456, 20_000)] {
+            let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let packet = UdpAudioPacket {
+                packet_kind: UdpPacketKind::KeepAlive,
+                session_token: token,
+                seq: 1,
+                stream_id: 0,
+                freq_khz: 47_300,
+                signal_q_u8: 0,
+                detune_u8: 0,
+                jammer_u8: 0,
+                source_flags: 0,
+                receiver_kind: ReceiverKind::OwnHandheld,
+                adpcm_step_index: 0,
+                adpcm_predictor: 0,
+                receiver_id: 0,
+                adpcm_payload: None,
+            };
+            client
+                .send_to(&encode_udp(&packet).unwrap(), ("127.0.0.1", a.udp_port()))
+                .unwrap();
+            let mut data = [0; 512];
+            for _ in 0..3 {
+                let (size, _) = client.recv_from(&mut data).unwrap();
+                let rx = decode_udp(&data[..size]).unwrap();
+                assert_eq!((rx.session_token, rx.stream_id), (token, stream));
+            }
+        }
+        drop(second);
+        wait_for(1);
+    }
 }

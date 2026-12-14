@@ -11,6 +11,7 @@ struct PostFinalUniforms {
     feed: vec4<f32>, // x = camera profile, y = loss, z = interference, w = clean fiber
     medical: vec4<f32>, // low health, effective pain, tunnel, analgesic
     stimulant: vec4<f32>, // adrenaline, nausea
+    scope: vec4<f32>, // aperture radius in screen heights, signed XY lag, lag magnitude
 };
 
 @group(0) @binding(0) var<uniform> u: PostFinalUniforms;
@@ -254,19 +255,31 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         color = mix(color, vec3<f32>(0.22, 0.20, 0.17), u.weather_combat.z * 0.35);
     }
 
-    // Peripheral magnified-scope bokeh DoF (`status_fx.w`, depth-guarded outside ocular circle, day optics only).
+    // Measure against the same physical aperture as the HUD and viewmodel.
+    // Only the shadow shifts with the eye. The image stays fixed at center.
     let scope_dof = u.status_fx.w;
-    if (optics == 0u && scope_dof > 0.001 && fg_guard > 0.5) {
-        let rad = length((in.uv - vec2<f32>(0.5)) * vec2<f32>(1.65, 1.0));
-        let blur_w = smoothstep(0.30, 0.62, rad) * scope_dof;
+    if (optics == 0u && !strategic_map && u.feed.x < 0.5 && scope_dof > 0.001 && u.scope.x > 0.0) {
+        let size = vec2<f32>(dims);
+        let lens = centered * size / max(u.scope.x * size.y, 1.);
+        let rad = length(lens);
+        let outside = smoothstep(1.025, 1.22, rad);
+        let blur_w = outside * scope_dof;
         if (blur_w > 0.01) {
-            let px_step = (1.0 / max(vec2<f32>(u.optics_flags.zw), vec2<f32>(1.0))) * (3.5 * blur_w);
-            let b0 = textureSampleLevel(scene_tex, linear_sampler, clamp(sample_uv + vec2<f32>(px_step.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
-            let b1 = textureSampleLevel(scene_tex, linear_sampler, clamp(sample_uv - vec2<f32>(px_step.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
-            let b2 = textureSampleLevel(scene_tex, linear_sampler, clamp(sample_uv + vec2<f32>(0.0, px_step.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
-            let b3 = textureSampleLevel(scene_tex, linear_sampler, clamp(sample_uv - vec2<f32>(0.0, px_step.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
-            color = mix(color, (b0 + b1 + b2 + b3) * 0.25, blur_w * 0.72);
+            let px_step = clamp(size.y * 0.0048, 2., 7.) * blur_w / size;
+            let offsets = array<vec2<f32>, 8>(
+                vec2<f32>(1.,0.), vec2<f32>(-1.,0.), vec2<f32>(0.,1.), vec2<f32>(0.,-1.),
+                vec2<f32>(0.4,0.4), vec2<f32>(-0.4,0.4), vec2<f32>(0.4,-0.4), vec2<f32>(-0.4,-0.4)
+            );
+            var sum = vec3<f32>(0.);
+            for (var i = 0u; i < 8u; i++) {
+                let uv = clamp(sample_uv + offsets[i] * px_step, vec2<f32>(0.), vec2<f32>(1.));
+                sum += textureSampleLevel(scene_tex, linear_sampler, uv, 0.).rgb;
+            }
+            color = mix(color, sum * 0.125, blur_w * 0.91);
         }
+        let crescent = smoothstep(0.79, 1.01, length(lens + u.scope.yz * 0.30));
+        let shade = mix((0.42 + 0.49 * u.scope.w) * crescent, 0.51, outside);
+        color *= 1. - shade * scope_dof;
     }
 
     // Medical FX: blood-loss desaturation + subtle crimson edge pulse.

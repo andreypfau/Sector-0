@@ -682,6 +682,7 @@ impl Plugin for Sector0QaBridgePlugin {
         .add_systems(
             Update,
             process_qa_requests
+                .before(crate::creative::select_group)
                 .before(crate::tactical::uav::poll_uav_controls)
                 .before(close_top_screen),
         )
@@ -734,6 +735,10 @@ struct QaWorldExtraParams<'w, 's> {
     key_events: MessageWriter<'w, KeyboardInput>,
     leave_requests: MessageWriter<'w, LeaveRequest>,
     mouse_buttons: ResMut<'w, ButtonInput<MouseButton>>,
+    gui_pointer: ResMut<'w,mcrs_minecraft_gui_scene::GuiPointer>,
+    gui_size: Res<'w,mcrs_minecraft_gui_scene::GuiSize>,
+    cursor_events: MessageWriter<'w, bevy::window::CursorMoved>,
+    mouse_events: MessageWriter<'w, bevy::input::mouse::MouseButtonInput>,
     primary_win:
         Query<'w, 's, (Entity, &'static mut Window, &'static CursorOptions), With<PrimaryWindow>>,
 }
@@ -769,6 +774,9 @@ fn process_qa_requests(
     }
     for mb in inbox.pending_mouse_releases.drain(..) {
         extra.mouse_buttons.release(mb);
+        if let Some((window,_,_))=extra.primary_win.iter().next(){
+            extra.mouse_events.write(bevy::input::mouse::MouseButtonInput{window,button:mb,state:ButtonState::Released});
+        }
     }
     let dt_ms = time.delta_secs() * 1000.0;
     if dt_ms.is_finite() && dt_ms > 0.0 && dt_ms < 500.0 {
@@ -2300,6 +2308,7 @@ fn process_qa_requests(
                     "G" => Some(KeyCode::KeyG),
                     "J" => Some(KeyCode::KeyJ),
                     "Q" => Some(KeyCode::KeyQ),
+                    "F6"=>Some(KeyCode::F6),
                     "E" => Some(KeyCode::KeyE),
                     "F" => Some(KeyCode::KeyF),
                     "BACKQUOTE" | "`" => Some(KeyCode::Backquote),
@@ -2394,8 +2403,11 @@ fn process_qa_requests(
                 y,
                 shift,
             } => {
-                if let Some((_, mut win, _)) = extra.primary_win.iter_mut().next() {
+                if let Some((window, mut win, _)) = extra.primary_win.iter_mut().next() {
+                    extra.cursor_events.write(bevy::window::CursorMoved{window, position:Vec2::new(x,y),delta:None});
                     let sf = f64::from(win.scale_factor());
+                    let logical=Vec2::new(x,y).as_dvec2()*sf/f64::from(extra.gui_size.scale.max(1));
+                    *extra.gui_pointer=mcrs_minecraft_gui_scene::GuiPointer::new(logical);
                     win.set_physical_cursor_position(Some(bevy::math::DVec2::new(
                         f64::from(x) * sf,
                         f64::from(y) * sf,
@@ -2409,6 +2421,13 @@ fn process_qa_requests(
                 if shift {
                     extra.keys.press(KeyCode::ShiftLeft);
                     inbox.pending_key_releases.push(KeyCode::ShiftLeft);
+                }
+                // Native inventory listens to messages, custom HUD reads ButtonInput.
+                if matches!(action.as_str(),"down"|"click"|"up")
+                    && extra.screen_stack.as_deref().is_some_and(|s|s.iter().next().is_some())
+                    && let Some((window,_,_))=extra.primary_win.iter().next(){
+                    let state=if action=="up"{ButtonState::Released}else{ButtonState::Pressed};
+                    extra.mouse_events.write(bevy::input::mouse::MouseButtonInput{window,button:mb,state});
                 }
                 match action.as_str() {
                     "move" => {}

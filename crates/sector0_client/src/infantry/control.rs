@@ -11,7 +11,9 @@ use mcrs_minecraft_client_world::attack_input::AttackInput;
 use mcrs_minecraft_client_world::column_store::ColumnStore;
 use mcrs_minecraft_client_world::joined_game::JoinedGame;
 use mcrs_minecraft_client_world::local_motion::{self, LocalMotion};
+use mcrs_minecraft_client_world::local_player::Sprint;
 use mcrs_minecraft_client_world::player::Player;
+use mcrs_minecraft_client_world::previous_position::PreviousPosition;
 use mcrs_minecraft_client_world::screen::Screen;
 use mcrs_minecraft_engine_item::Selected;
 use mcrs_minecraft_engine_world::entity::physics::{Rotation, Transform as PhysicsTransform};
@@ -69,6 +71,8 @@ pub struct InfantryWorldParams<'w, 's> {
     blocks: Option<Res<'w, Blocks>>,
     player_q:
         Query<'w, 's, (&'static PhysicsTransform, Option<&'static LocalMotion>), With<Player>>,
+    movement: Query<'w, 's, (&'static PreviousPosition, &'static Sprint), With<Player>>,
+    fixed: Res<'w, Time<Fixed>>,
     selected_q: Query<'w, 's, &'static Selected, With<Player>>,
     connections: Query<'w, 's, &'static mut ClientConnection>,
     joined: Query<'w, 's, &'static JoinedGame>,
@@ -210,7 +214,7 @@ fn first_jump_tick_keeps_the_takeoff_for_the_low_ledge_probe() {
 
 fn climb_velocity(remaining: f64, vertical: f64, distance: f64) -> f64 {
     if remaining > 0. {
-        vertical.max((remaining * 0.48 + 0.035).min(0.205))
+        vertical.max((remaining * 0.34 + 0.021).min(0.115))
     } else if distance > 0.27 && remaining >= -0.085 {
         // Collision resolves Y before X/Z. Give the front of the player's
         // box one step to cross the edge before letting gravity settle it.
@@ -260,7 +264,7 @@ pub(super) fn climb_step(
     };
     let body = &mut motion.0.body;
     let remaining = top - body.position.y;
-    if !(-0.3..=1.85).contains(&remaining) || action.elapsed_s > 0.72 {
+    if !(-0.3..=1.85).contains(&remaining) || action.progress_01() > 0.9 {
         action.ledge = None;
         return;
     }
@@ -314,7 +318,7 @@ pub fn poll_infantry_controls(
     }
     if let Some(ref mut pk) = inf.parkour {
         pk.elapsed_s += dt;
-        if pk.elapsed_s >= pk.kind.duration_s() {
+        if pk.elapsed_s >= pk.duration_s {
             inf.parkour = None;
         }
     }
@@ -411,9 +415,19 @@ pub fn poll_infantry_controls(
         if ws.reload_state != 0 {
             if inf.last_reload_state != ws.reload_state {
                 inf.reload_elapsed_s = 0.0;
-                inf.reload_is_empty = ws.reload_state == 2 || ws.chamber_ammo_id == 0;
+                inf.reload_is_empty = ws.reload_state == 2;
+                // Snapshot the server's duration once. Client clips and sound
+                // markers then advance continuously on the same render clock.
+                let clip = catalog.reload_duration(&ws.weapon_id, inf.reload_is_empty);
+                let time_left = f32::from(ws.reload_remaining_ms) * 0.001;
+                inf.reload_playback_rate = if time_left >= 0.4 {
+                    clip / time_left
+                } else {
+                    1.
+                };
             } else {
-                inf.reload_elapsed_s = (inf.reload_elapsed_s + dt).min(4.0);
+                inf.reload_elapsed_s =
+                    (inf.reload_elapsed_s + dt * inf.reload_playback_rate).min(8.0);
             }
         } else {
             inf.reload_elapsed_s = 0.0;
@@ -775,26 +789,33 @@ pub fn poll_infantry_controls(
         inf.last_ground = Some(DVec3::from_array(ptf.translation.to_array()));
     }
 
-    // Walk bob phase, smooth bob strength ramp, sprint cross-chest blend, strafe lean & vertical jump/land lag.
-    let reloading_now = active_ws.as_ref().is_some_and(|w| w.reload_state != 0);
-    let moving_wasd = inf.qa.force_walk
-        || inf.qa.force_sprint
-        || (interactive
-            && (keys.pressed(KeyCode::KeyW)
-                || keys.pressed(KeyCode::KeyS)
-                || keys.pressed(KeyCode::KeyA)
-                || keys.pressed(KeyCode::KeyD)));
-    let want_sprint = inf.qa.force_sprint
-        || (interactive
-            && keys.pressed(KeyCode::KeyW)
-            && keys.pressed(KeyCode::ControlLeft)
-            && inf.stance == PlayerStance::Standing
-            && !reloading_now
-            && !buttons.pressed(MouseButton::Right));
-    let target_bob = if moving_wasd { 1.0 } else { 0.0 };
-    inf.walk_bob_strength += (target_bob - inf.walk_bob_strength) * (1.0 - (-8.5 * dt).exp());
-    let target_sprint = if want_sprint { 1.0 } else { 0.0 };
-    inf.sprint_blend_01 += (target_sprint - inf.sprint_blend_01) * (1.0 - (-9.5 * dt).exp());
+    // Sample the fixed-step displacement that mcrs interpolates for this frame.
+    // A held movement key against a wall is not a stride. Never divide a full
+    // physics tick by the render delta, which used to kick the hands at 20 Hz.
+    let (velocity, sprinting) = player_info.zip(world.movement.iter().next()).map_or(
+        (Vec3::ZERO, false),
+        |((ptf, _), (prev, sprint))| {
+            let delta = Vec3::from_array((ptf.translation - **prev).as_vec3().to_array());
+            let v = delta / world.fixed.timestep().as_secs_f32().max(0.001);
+            (
+                if v.is_finite() && v.length_squared() < 400. {
+                    v
+                } else {
+                    Vec3::ZERO
+                },
+                sprint.active,
+            )
+        },
+    );
+    let speed = if let Some(preview) = inf.preview_speed() {
+        preview
+    } else if player_info.is_some_and(|(_, grounded)| grounded) {
+        velocity.x.hypot(velocity.z)
+    } else {
+        0.
+    };
+    let run = inf.qa.force_sprint || (sprinting && inf.stance == PlayerStance::Standing);
+    super::camera::advance_gait(&mut inf, speed, run, dt);
 
     let strafe_input = if interactive {
         (if keys.pressed(KeyCode::KeyD) {
@@ -812,25 +833,12 @@ pub fn poll_infantry_controls(
     let target_lean = -strafe_input * 2.8;
     inf.strafe_lean_deg += (target_lean - inf.strafe_lean_deg) * (1.0 - (-10.0 * dt).exp());
 
-    if let Some((ptf, _)) = player_info {
-        let vy = match inf.prev_player_y {
-            Some(py) if dt > 1e-4 => ((ptf.translation.y - py) as f32 / dt).clamp(-10.0, 10.0),
-            _ => 0.0,
-        };
-        inf.prev_player_y = Some(ptf.translation.y);
-        let target_vlag = (-vy * 0.0055).clamp(-0.032, 0.032);
-        inf.vertical_lag_m += (target_vlag - inf.vertical_lag_m) * (1.0 - (-12.0 * dt).exp());
-    }
+    let target_vlag = (-velocity.y * 0.0055).clamp(-0.032, 0.032);
+    inf.vertical_lag_m += (target_vlag - inf.vertical_lag_m) * (1.0 - (-12.0 * dt).exp());
 
     if inf.walk_bob_strength > 0.02 {
-        use super::state::{CRAWL_PHASE, RUN_PHASE, WALK_PHASE};
-        let speed_mul = if inf.stance == PlayerStance::Prone {
-            CRAWL_PHASE
-        } else {
-            WALK_PHASE + inf.sprint_blend_01 * (RUN_PHASE - WALK_PHASE)
-        };
-        inf.walk_bob_phase = (inf.walk_bob_phase + dt * speed_mul) % std::f32::consts::TAU;
-        if moving_wasd && inf.stance == PlayerStance::Prone {
+        use super::state::CRAWL_PHASE;
+        if speed > 0.05 && inf.stance == PlayerStance::Prone {
             inf.crawl_sfx_timer_s -= dt;
             if inf.crawl_sfx_timer_s <= 0.0 {
                 inf.crawl_sfx_timer_s = std::f32::consts::PI / CRAWL_PHASE;
@@ -1023,6 +1031,11 @@ pub fn poll_infantry_controls(
                         palms: [center + span, center - span],
                         kind: pk_kind,
                         elapsed_s: 0.0,
+                        duration_s: pk_kind.duration_with_gear_kg(
+                            world_state
+                                .local_stamina
+                                .map_or(0., |s| f32::from(s.total_weight_kg_q) * 0.01),
+                        ),
                         ledge,
                         confirmed: false,
                     });
@@ -1326,6 +1339,11 @@ pub fn poll_infantry_controls(
     }
 
     // Evaluate 1P viewmodel pose for rendering.
+    let action = reloading
+        || inf.inspect_elapsed_s.is_some()
+        || inf.fire_anim_s < 0.32
+        || (interactive && buttons.pressed(MouseButton::Left));
+    inf.blend_carry(action, dt);
     if let Some(ref ws) = active_ws {
         let mut pose = compute_viewmodel_pose(
             &ws.weapon_id,
@@ -1342,6 +1360,7 @@ pub fn poll_infantry_controls(
 /// Syncs infantry tactical flashlight/laser into `Sector0DynamicLights`/`Sector0VfxPool` and medical/optics/DoF into `Sector0RenderConfig`.
 #[allow(clippy::too_many_arguments)]
 pub fn sync_infantry_visuals_and_fx(
+    camera: Option<Res<CameraMode>>,
     vehicle_ctrl: Res<VehicleControlState>,
     world_state: Res<Sector0ClientWorldState>,
     catalog: Res<ClientWeaponCatalog>,
@@ -1366,7 +1385,10 @@ pub fn sync_infantry_visuals_and_fx(
     }
 
     // Hide vanilla `+` crosshair cleanly while aiming down sights on foot.
-    let want_hide = inf.ads_progress_01 > 0.35;
+    let first_person = camera
+        .as_deref()
+        .is_none_or(|m| *m == CameraMode::FirstPerson);
+    let want_hide = first_person && inf.ads_progress_01 > 0.35;
     if want_hide {
         if let Some(vis) = hud_vis.as_mut() {
             vis.set_if_neq(HudVisibility::Hidden);
@@ -1505,8 +1527,8 @@ pub fn sync_infantry_visuals_and_fx(
         .and_then(|ws| catalog.attachment_def(&ws.equipped_attachments[0]))
         .map(|a| a.magnification)
         .unwrap_or(1.0);
-    render_cfg.scope_dof_strength = if optic_mag > 1.5 && inf.ads_progress_01 > 0.25 {
-        ((inf.ads_progress_01 - 0.25) / 0.75).clamp(0.0, 1.0) * 0.85
+    render_cfg.scope_dof_strength = if first_person && optic_mag > 1.5 {
+        inf.viewmodel_pose.eye_lock
     } else {
         0.0
     };
@@ -1934,12 +1956,20 @@ pub fn suppress_mcrs_attack_when_holding_firearm(
 #[allow(clippy::too_many_arguments)]
 pub fn apply_infantry_camera_effects(
     fov_options: Option<Res<FovOptions>>,
+    fixed: Res<Time<Fixed>>,
     cam_mode: Option<Res<CameraMode>>,
     vehicle_ctrl: Res<VehicleControlState>,
     world_state: Res<Sector0ClientWorldState>,
     catalog: Res<ClientWeaponCatalog>,
     mut inf: ResMut<InfantryControlState>,
-    mut player_q: Query<(&mut PhysicsTransform, Option<&LocalMotion>), With<Player>>,
+    mut player_q: Query<
+        (
+            &mut PhysicsTransform,
+            Option<&LocalMotion>,
+            Option<&PreviousPosition>,
+        ),
+        With<Player>,
+    >,
     mut origin_res: Option<ResMut<CameraOrigin>>,
     mut cam_q: Query<(&mut Transform, &mut GlobalTransform, &mut Projection), With<PlayerCamera>>,
 ) {
@@ -1963,14 +1993,22 @@ pub fn apply_infantry_camera_effects(
     inf.applied_recoil_pitch_deg = inf.recoil.camera_pitch_deg;
     inf.applied_recoil_yaw_deg = inf.recoil.camera_yaw_deg;
     let mut player_rot_and_eye: Option<(f32, f32, f32)> = None;
-    if let Some((mut ptf, lm)) = player_q.iter_mut().next() {
+    if let Some((mut ptf, lm, prev)) = player_q.iter_mut().next() {
         if d_pitch.is_finite() && d_yaw.is_finite() && (d_pitch.abs() > 1e-4 || d_yaw.abs() > 1e-4)
         {
             let new_yaw = ptf.rotation.yaw() + d_yaw;
             let new_pitch = (ptf.rotation.pitch() - d_pitch).clamp(-89.0, 89.0);
             ptf.rotation = Rotation::new(new_yaw, new_pitch);
         }
-        let mcrs_eye = local_motion::eye_height(lm);
+        // The base camera smooths eye height over several ticks. Subtract the
+        // rendered height instead of applying the current crouch step twice.
+        let mcrs_eye = prev.zip(origin_res.as_deref()).map_or_else(
+            || local_motion::eye_height(lm),
+            |(prev, origin)| {
+                let feet = prev.lerp(ptf.translation, fixed.overstep_fraction_f64());
+                (f64::from(origin.section.y) * 16. + f64::from(origin.offset.y) - feet.y) as f32
+            },
+        );
         player_rot_and_eye = Some((ptf.rotation.yaw(), ptf.rotation.pitch(), mcrs_eye));
     }
 
@@ -1987,8 +2025,7 @@ pub fn apply_infantry_camera_effects(
     let t = inf.ads_progress_01.clamp(0.0, 1.0);
     let ads_t = t * t * (3.0 - 2.0 * t);
     let fov_mult = 1.0 + (target_mult - 1.0) * ads_t;
-    let out_fov_deg =
-        (base_fov * fov_mult + inf.fov_punch_deg * (1.0 - ads_t * 0.65)).clamp(8.0, 120.0);
+    let out_fov_deg = (base_fov * fov_mult + inf.fov_punch_deg * (1.0 - ads_t)).clamp(8.0, 120.0);
     if let Projection::Perspective(ref mut perspective) = *proj {
         perspective.fov = out_fov_deg.to_radians();
     }
@@ -2015,9 +2052,10 @@ pub fn apply_infantry_camera_effects(
                     let y = f64::from(origin.section.y) * 16. + f64::from(origin.offset.y);
                     ((y - action.palms[0].y) as f32 - 0.68).clamp(0., 0.74)
                 });
-        let target_eye = 1.62 + inf.smooth_eye_offset_m + dip - drop * brace;
+        let (step_y, step_pitch, step_roll) = super::camera::step(&inf);
+        let target_eye = 1.62 + inf.smooth_eye_offset_m + dip - drop * brace + step_y;
         let residual_y = target_eye - mcrs_eye;
-        if residual_y.abs() > 1e-3 {
+        if residual_y.abs() > 1e-6 {
             tf.translation.y += residual_y;
             if let Some(ref mut origin) = origin_res {
                 let world_y = f64::from(origin.section.y * 16)
@@ -2036,8 +2074,9 @@ pub fn apply_infantry_camera_effects(
             .as_ref()
             .map(ActiveParkourAction::camera_angles_deg)
             .unwrap_or((0.0, 0.0));
-        let extra_pitch = pk_pitch + inf.flinch_pitch_deg + (32. - pitch).clamp(0., 32.) * brace;
-        let extra_roll_rad = (pk_roll + inf.flinch_roll_deg).to_radians();
+        let extra_pitch =
+            pk_pitch + inf.flinch_pitch_deg + step_pitch + (25. - pitch).clamp(0., 25.) * brace;
+        let extra_roll_rad = (pk_roll + inf.flinch_roll_deg + step_roll).to_radians();
         if extra_pitch.abs() > 1e-3
             || extra_roll_rad.abs() > 1e-4
             || d_pitch.abs() > 1e-4

@@ -1,13 +1,15 @@
 //! Render-only sockets. Snapshot the last submitted pose, never feed it into simulation.
-use super::{MainWorld, PhysicsTransform, Sector0ClientWorldState};
+use super::Sector0ClientWorldState;
 use crate::infantry::{
     catalog::ClientWeaponCatalog,
     control::active_weapon_state,
     state::{InfantryControlState, weapon_1p_scale},
 };
-use bevy::prelude::Resource;
+use bevy::prelude::{Resource, Transform, World};
 use glam::{DVec3, EulerRot, Quat, Vec3};
-use mcrs_minecraft_client_world::player::Player;
+use mcrs_minecraft_client::camera::PlayerCamera;
+use mcrs_minecraft_entity_visual::CameraMode;
+use mcrs_minecraft_render::CameraOrigin;
 use sector0_protocol::messages::WeaponShotBroadcastMsg;
 use std::{
     collections::HashMap,
@@ -41,24 +43,30 @@ impl FxSockets {
     }
 }
 
-pub(super) fn local(main: &MainWorld, world: &Sector0ClientWorldState) -> Option<Origins> {
+pub(super) fn local(main: &World, world: &Sector0ClientWorldState) -> Option<Origins> {
+    // Both F5 modes take their sockets from the posed world mesh.
+    if main
+        .get_resource::<CameraMode>()
+        .is_some_and(|mode| !mode.is_first_person())
+    {
+        return None;
+    }
     let inf = main.get_resource::<InfantryControlState>()?;
     let cat = main.get_resource::<ClientWeaponCatalog>()?;
     let ws = active_weapon_state(world, inf)?;
     let spec = cat.render_spec(&ws.weapon_id)?;
-    let player = main.iter_entities().find(|e| e.contains::<Player>())?;
-    let tf = player.get::<PhysicsTransform>()?;
-    let eye = DVec3::new(
-        tf.translation.x,
-        tf.translation.y + 1.62 + f64::from(inf.smooth_eye_offset_m),
-        tf.translation.z,
-    );
-    let view = Quat::from_euler(
-        EulerRot::YXZ,
-        std::f32::consts::PI - tf.rotation.yaw().to_radians(),
-        -tf.rotation.pitch().to_radians(),
-        0.,
-    );
+    // CameraOrigin already includes the interpolated root, stance and step.
+    // Preserve its section precision even far from spawn.
+    let origin = main.get_resource::<CameraOrigin>()?;
+    let camera = main
+        .iter_entities()
+        .find(|e| e.contains::<PlayerCamera>())?;
+    let view = Quat::from_array(camera.get::<Transform>()?.rotation.to_array());
+    let eye = DVec3::from_array(origin.section.as_dvec3().to_array()) * 16.
+        + DVec3::from_array(origin.offset.as_dvec3().to_array());
+    if !eye.is_finite() || !view.is_finite() {
+        return None;
+    }
     let pose = inf.viewmodel_pose;
     let r = pose.rot_deg;
     let local = Quat::from_euler(
@@ -72,7 +80,7 @@ pub(super) fn local(main: &MainWorld, world: &Sector0ClientWorldState) -> Option
         eye + (view * (pose.pos_m + local * Vec3::new(-x, y, z) * scale)).as_dvec3()
     };
     Some(Origins {
-        flash: point(spec.anchors.muzzle_point),
+        flash: point(cat.visual_tip(spec, &ws.equipped_attachments[1])),
         casing: point(spec.anchors.eject_port),
     })
 }

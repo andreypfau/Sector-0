@@ -1,11 +1,13 @@
 use super::{
-    GeoDrawBatch, GeoInstanceGpu, GpuGeoRegistry, VehicleBoneRoles, avatar, load_geo_asset, peer,
-    pose, upload_geo_asset,
+    GeoDrawBatch, GeoInstanceGpu, GpuGeoRegistry, VehicleBoneRoles, avatar, load_geo_asset, local,
+    peer, pose, upload_geo_asset,
 };
 use glam::{Mat4, Quat, Vec3};
 use std::path::Path;
 
+#[derive(Clone)]
 pub(super) struct PeerDraw {
+    pub local: Option<Box<local::Appearance>>,
     pub flinch: Option<super::fall::Flinch>,
     pub fallen: Option<Box<avatar::Palette>>,
     pub skin: peer::Skin,
@@ -31,7 +33,12 @@ impl PeerDraw {
             let Some(rgba) = image::RgbaImage::from_raw(64, 64, self.skin.pixels.to_vec()) else {
                 return;
             };
-            let mesh = avatar::skin_mesh(self.skin.slim);
+            let mesh = match self.local.as_deref().map(|l| l.view) {
+                Some(local::View::First { arms }) => {
+                    avatar::visible_skin(self.skin.slim, Some(arms))
+                }
+                _ => avatar::skin_mesh(self.skin.slim),
+            };
             let gpu = upload_geo_asset(
                 device,
                 queue,
@@ -49,12 +56,11 @@ impl PeerDraw {
             let asset = load_geo_asset(device, queue, &reg.texture_layout, &reg.sampler, root, key);
             reg.assets.insert(key.to_owned(), asset);
         }
-        if self.weapon.is_empty() {
-            return;
-        }
-        for key in
-            std::iter::once(&self.weapon).chain(self.attachments.iter().filter(|s| !s.is_empty()))
-        {
+        let gear = self.local.iter().flat_map(|l| l.gear.iter());
+        let held = std::iter::once(&self.weapon)
+            .chain(&self.attachments)
+            .filter(|_| !self.weapon.is_empty());
+        for key in gear.chain(held).filter(|s| !s.is_empty()) {
             if !reg.assets.contains_key(key) {
                 let gpu =
                     load_geo_asset(device, queue, &reg.texture_layout, &reg.sampler, root, key);
@@ -77,6 +83,11 @@ impl PeerDraw {
             (self.pos[2] - f64::from(section[2]) * 16.) as f32,
         );
         let root = Mat4::from_rotation_translation(Quat::from_rotation_y(self.yaw), pos);
+        let view = self
+            .local
+            .as_deref()
+            .map(|l| l.view)
+            .unwrap_or(local::View::World);
         let mut push =
             |key: &str, id: u32, model: Mat4, bones: &[Mat4]| {
                 let Some(asset) = reg.assets.get(key).and_then(Option::as_ref) else {
@@ -102,13 +113,28 @@ impl PeerDraw {
                     hull_from_model: m,
                     prev_hull_from_model: prev.to_cols_array_2d(),
                     hull_normal_mat: m,
-                    meta: [offset, 0, 0, caster_id],
+                    // The intact shadow model must not block the player's own
+                    // spotlight. Visible skin keeps the usual material id.
+                    meta: [
+                        offset,
+                        0,
+                        0,
+                        if view == local::View::Shadow {
+                            crate::infantry::state::LOCAL_PLAYER_CASTER_ID
+                        } else {
+                            caster_id
+                        },
+                    ],
                     light_heat: [self.light[0], self.light[1], 0.74, 0.],
                 });
                 batches.push(GeoDrawBatch {
                     spec_id: key.to_owned(),
                     instance_index,
-                    caster_id,
+                    caster_id: match view {
+                        local::View::World => caster_id,
+                        local::View::Shadow => 0x8000_0000 | (caster_id & 0x00ff_ffff),
+                        local::View::First { .. } => 0x8d00_0000 | (caster_id & 0x00ff_ffff),
+                    },
                 });
             };
         if let Some(bones) = &self.fallen {
@@ -116,7 +142,23 @@ impl PeerDraw {
             return None;
         }
         let operator = self.pose.operator;
-        let mut goggles = |neck: Mat4| {
+        let mut equipment = |body: &avatar::Palette| {
+            let neck = body[1];
+            if let Some(local) = &self.local {
+                let chest = body[2] * Mat4::from_translation(Vec3::NEG_Y * 0.75);
+                let anchors = [neck, chest, chest * Mat4::from_translation(Vec3::Z * 0.22)];
+                for ((key, anchor), id) in
+                    local
+                        .gear
+                        .iter()
+                        .zip(anchors)
+                        .zip([0x7300_0000, 0x7400_0000, 0x7500_0000])
+                {
+                    if !key.is_empty() {
+                        push(key, id, root * anchor, &[]);
+                    }
+                }
+            }
             let key = "equip:fpv_goggles";
             if operator.worn > 0.001
                 && let Some(asset) = reg.assets.get(key).and_then(Option::as_ref)
@@ -131,7 +173,7 @@ impl PeerDraw {
         };
         if self.weapon.is_empty() {
             let body = pose::unarmed(self.pose, self.skin.slim);
-            goggles(body[1]);
+            equipment(&body);
             push(
                 &self.skin.key,
                 if self.pose.native_body {
@@ -146,7 +188,7 @@ impl PeerDraw {
         }
         if let Some(device) = operator.held.filter(|_| self.pose.item.is_none()) {
             let (body, prop) = pose::carrying_device(self.pose, self.skin.slim, device);
-            goggles(body[1]);
+            equipment(&body);
             push(&self.skin.key, 0x8100_0000, root, &body);
             if let Some(asset) = reg.assets.get(&self.weapon).and_then(Option::as_ref) {
                 let rest = operator.bones(&asset.baked);
@@ -154,10 +196,15 @@ impl PeerDraw {
             }
             return None;
         }
-        let gun = reg.assets.get(&self.weapon)?.as_ref()?;
+        let Some(gun) = reg.assets.get(&self.weapon).and_then(Option::as_ref) else {
+            let body = pose::unarmed(self.pose, self.skin.slim);
+            equipment(&body);
+            push(&self.skin.key, 0x8100_0000, root, &body);
+            return None;
+        };
         if let Some(action) = self.pose.item {
             let (body, prop) = pose::using_item(self.pose, self.skin.slim, action);
-            goggles(body[1]);
+            equipment(&body);
             let bones = action.bones(&gun.baked, &gun.clips);
             push(&self.skin.key, 0x8100_0000, root, &body);
             push(&self.weapon, 0x8200_0000, root * prop, &bones);
@@ -173,7 +220,7 @@ impl PeerDraw {
             scale,
             gun.rear,
         );
-        goggles(solved.body[1]);
+        equipment(&solved.body);
         push(&self.skin.key, 0x8100_0000, root, &solved.body);
         use sector0_protocol::messages::{BODY_ACTION_CLIMB_2B, BODY_ACTION_MANTLE_1B};
         if self.pose.roll.is_none()
@@ -194,6 +241,9 @@ impl PeerDraw {
                     &[],
                 );
             }
+        }
+        if view == local::View::Shadow {
+            return None;
         }
         let world_point = |name: &str| {
             let idx = *gun.baked.bone_by_name.get(name)?;

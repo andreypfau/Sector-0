@@ -1,0 +1,123 @@
+//! Presentation-only motion shared by the camera, held item and first-person body.
+use super::state::{CRAWL_PHASE, InfantryControlState, RUN_PHASE, WALK_PHASE};
+use crate::tactical::TacticalInputGuard;
+use crate::vehicle::control::VehicleControlState;
+use bevy::input::mouse::AccumulatedMouseMotion;
+use bevy::prelude::*;
+use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
+use mcrs_minecraft_client::camera::FovOptions;
+use mcrs_minecraft_entity_visual::CameraMode;
+
+fn zoom_ratio(base: f32, zoom: f32) -> f32 {
+    if !(1.0..170.).contains(&base) || !(1.0..170.).contains(&zoom) {
+        return 1.;
+    }
+    ((0.5 * zoom.to_radians()).tan() / (0.5 * base.to_radians()).tan()).min(1.)
+}
+
+// mcrs consumes the accumulated delta in Update. Scale the current frame once,
+// using the projection the player actually saw, without modifying saved options.
+pub(super) fn scale_zoom_input(
+    state: Res<InfantryControlState>,
+    vehicle: Res<VehicleControlState>,
+    tactical: TacticalInputGuard,
+    cursor: Query<&CursorOptions, With<PrimaryWindow>>,
+    camera: Option<Res<CameraMode>>,
+    fov: Option<Res<FovOptions>>,
+    mut motion: ResMut<AccumulatedMouseMotion>,
+) {
+    if state.ads_progress_01 <= 0.
+        || state.med_inspect_open
+        || vehicle.is_seated()
+        || tactical.captures_input()
+        || camera
+            .as_deref()
+            .is_some_and(|m| *m != CameraMode::FirstPerson)
+        || !cursor.iter().any(|c| c.grab_mode != CursorGrabMode::None)
+    {
+        return;
+    }
+    let base = fov.map_or(70., |options| f32::from(options.fov));
+    motion.delta *= zoom_ratio(base, state.active_fov_deg);
+}
+
+pub(crate) fn stride_rate(speed: f32, prone: f32) -> f32 {
+    let upright = (speed * (WALK_PHASE / 4.3)).min(RUN_PHASE);
+    upright + ((speed * 1.23).min(CRAWL_PHASE) - upright) * prone
+}
+
+pub(super) fn advance_gait(s: &mut InfantryControlState, speed: f32, sprint: bool, dt: f32) {
+    let speed = if speed.is_finite() && s.roll.is_none() && s.parkour.is_none() {
+        speed.clamp(0., 8.)
+    } else {
+        0.
+    };
+    let prone = ((-s.smooth_eye_offset_m - 0.35) / 0.85).clamp(0., 1.);
+    let moving = (speed / (3.15 - prone * 2.45)).min(1.);
+    let run = if sprint { moving } else { 0. };
+    s.walk_bob_strength += (moving - s.walk_bob_strength) * (1. - (-11. * dt).exp());
+    s.sprint_blend_01 += (run - s.sprint_blend_01) * (1. - (-10. * dt).exp());
+    s.walk_bob_phase =
+        (s.walk_bob_phase + dt * stride_rate(speed, prone)).rem_euclid(std::f32::consts::TAU);
+}
+
+/// Vertical displacement (m), pitch and roll (degrees), sampled in the same
+/// phase as the feet. Two contacts and one weight transfer per stride.
+pub(super) fn step(s: &InfantryControlState) -> (f32, f32, f32) {
+    let strength = s.walk_bob_strength
+        * (1. - s.ads_progress_01).powi(2)
+        * (1. + 0.58 * s.smooth_eye_offset_m).clamp(0., 1.);
+    let run = s.sprint_blend_01;
+    let p = s.walk_bob_phase;
+    (
+        -(2. * p).cos() * (0.009 + 0.011 * run) * strength,
+        (2. * p - 0.25).sin() * (0.09 + 0.16 * run) * strength,
+        p.sin() * (0.24 + 0.38 * run) * strength,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visual_motion_step_height_and_cadence_follow_ground_speed() {
+        let run = |hz: u32| {
+            let mut s = InfantryControlState::default();
+            for _ in 0..hz {
+                advance_gait(&mut s, 5.6, true, 1. / hz as f32);
+            }
+            s
+        };
+        let mut s = run(60);
+        assert!((s.walk_bob_phase - run(144).walk_bob_phase).abs() < 0.001);
+        assert!(s.sprint_blend_01 > 0.99);
+        s.walk_bob_phase = 0.;
+        let a = step(&s);
+        s.walk_bob_phase = std::f32::consts::FRAC_PI_2;
+        let b = step(&s);
+        assert!((a.0 - b.0).abs() > 0.025 && b.2.abs() > 0.4);
+        s.ads_progress_01 = 1.;
+        assert!(step(&s).0.abs() < 0.002);
+        s.ads_progress_01 = 0.;
+        let phase = s.walk_bob_phase;
+        for _ in 0..60 {
+            advance_gait(&mut s, 0., true, 1. / 60.);
+        }
+        assert_eq!(s.walk_bob_phase, phase);
+        assert!(step(&s).0.abs() < 0.0001);
+    }
+
+    #[test]
+    fn visual_motion_lens_preserves_center_pixel_speed_at_varied_fov() {
+        for base in [55_f32, 70., 105.] {
+            assert_eq!(zoom_ratio(base, base), 1.);
+            for zoom in [10., 21., 40.] {
+                let speed = zoom_ratio(base, zoom);
+                let pixel_scale = |fov: f32| 1. / (fov * 0.5).to_radians().tan();
+                assert!((speed * pixel_scale(zoom) - pixel_scale(base)).abs() < 1e-5);
+            }
+        }
+        assert_eq!(zoom_ratio(f32::NAN, 9.), 1.);
+    }
+}

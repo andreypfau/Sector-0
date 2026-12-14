@@ -24,6 +24,10 @@ pub(super) fn limb(a: Vec3, b: Vec3, c: Vec3) -> [Mat4; 3] {
 }
 
 pub(super) fn skin_mesh(slim: bool) -> BakedGeoMesh {
+    visible_skin(slim, None)
+}
+
+pub(super) fn visible_skin(slim: bool, first_person_arms: Option<bool>) -> BakedGeoMesh {
     let mut mesh = BakedGeoMesh {
         vertices: vec![],
         indices: vec![],
@@ -40,6 +44,9 @@ pub(super) fn skin_mesh(slim: bool) -> BakedGeoMesh {
         (11, [4., 12., 4.], [0., 16.], [0., 32.]),
         (14, [4., 12., 4.], [16., 48.], [0., 48.]),
     ] {
+        if first_person_arms.is_some_and(|arms| first == 0 || (!arms && matches!(first, 5 | 8))) {
+            continue;
+        }
         add_part(&mut mesh, first, dim, uv, 0.);
         add_part(
             &mut mesh,
@@ -132,6 +139,23 @@ fn add_part(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn first_person_has_a_torso_and_legs_and_exactly_one_pair_of_arms() {
+        for slim in [false, true] {
+            for arms in [false, true] {
+                let mesh = visible_skin(slim, Some(arms));
+                for ring in 0..RINGS as u32 {
+                    let visible = mesh.vertices.iter().any(|v| v.bone_idx == ring);
+                    assert_eq!(visible, ring >= 2 && (arms || !(5..=10).contains(&ring)));
+                }
+                assert!(
+                    mesh.indices
+                        .iter()
+                        .all(|index| (*index as usize) < mesh.vertices.len())
+                );
+            }
+        }
+    }
     #[test]
     fn both_skin_formats_have_bounded_uvs_and_connected_elbows() {
         for slim in [false, true] {

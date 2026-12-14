@@ -2,7 +2,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::net::{SocketAddr, UdpSocket as StdUdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -131,14 +130,21 @@ struct SharedMetrics {
     bound_clients: usize,
 }
 
+type DimensionRoutes = HashMap<Entity, Arc<RadioRoutingSnapshot>>;
+type RecentTransmissions = Arc<Mutex<HashMap<(Entity, u32), Instant>>>;
+
 pub struct RadioUdpHandle {
+    dimension: Entity,
+    shared: Arc<RadioUdpRuntime>,
+}
+
+struct RadioUdpRuntime {
     udp_port: u16,
     stations_dir: PathBuf,
-    routing_tx: watch::Sender<Arc<RadioRoutingSnapshot>>,
+    routing_tx: watch::Sender<DimensionRoutes>,
     reload_tx: mpsc::UnboundedSender<ReloadRequest>,
     metrics: Arc<RwLock<SharedMetrics>>,
-    recent_tx: Arc<Mutex<HashMap<u32, Instant>>>,
-    shutdown_flag: Arc<AtomicBool>,
+    recent_tx: RecentTransmissions,
     shutdown_tx: watch::Sender<bool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -146,15 +152,23 @@ pub struct RadioUdpHandle {
 impl std::fmt::Debug for RadioUdpHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RadioUdpHandle")
-            .field("udp_port", &self.udp_port)
-            .field("stations_dir", &self.stations_dir)
+            .field("dimension", &self.dimension)
+            .field("udp_port", &self.shared.udp_port)
+            .field("stations_dir", &self.shared.stations_dir)
             .finish()
     }
 }
 
 impl Drop for RadioUdpHandle {
     fn drop(&mut self) {
-        self.shutdown_flag.store(true, Ordering::Relaxed);
+        self.shared.routing_tx.send_modify(|routes| {
+            routes.remove(&self.dimension);
+        });
+    }
+}
+
+impl Drop for RadioUdpRuntime {
+    fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
@@ -163,21 +177,31 @@ impl Drop for RadioUdpHandle {
 }
 
 impl RadioUdpHandle {
+    pub(crate) fn for_dimension(&self, dimension: Entity) -> Self {
+        Self {
+            dimension,
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
     pub fn udp_port(&self) -> u16 {
-        self.udp_port
+        self.shared.udp_port
     }
 
     pub fn update_routing_snapshot(&self, snapshot: RadioRoutingSnapshot) {
-        let _ = self.routing_tx.send(Arc::new(snapshot));
+        self.shared.routing_tx.send_modify(|routes| {
+            routes.insert(self.dimension, Arc::new(snapshot));
+        });
     }
 
     pub fn trigger_reload(&self) {
-        let _ = self.reload_tx.send(ReloadRequest { reply: None });
+        let _ = self.shared.reload_tx.send(ReloadRequest { reply: None });
     }
 
     pub fn reload_blocking(&self) -> Result<Vec<StationStatus>, String> {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        self.reload_tx
+        self.shared
+            .reload_tx
             .send(ReloadRequest { reply: Some(tx) })
             .map_err(|_| "radio runtime stopped".to_owned())?;
         rx.recv_timeout(Duration::from_secs(15))
@@ -185,14 +209,14 @@ impl RadioUdpHandle {
     }
 
     pub fn status(&self) -> RadioUdpStatus {
-        let guard = self.metrics.read().ok();
+        let guard = self.shared.metrics.read().ok();
         let (stations, active_sessions, bound_clients) = guard.map_or_else(
             || (Vec::new(), 0, 0),
             |m| (m.stations.clone(), m.active_sessions, m.bound_clients),
         );
         RadioUdpStatus {
-            udp_port: self.udp_port,
-            stations_dir: self.stations_dir.clone(),
+            udp_port: self.shared.udp_port,
+            stations_dir: self.shared.stations_dir.clone(),
             stations,
             active_sessions,
             bound_clients,
@@ -201,11 +225,13 @@ impl RadioUdpHandle {
 
     pub fn recent_udp_tx_net_ids(&self, max_age: Duration) -> HashSet<u32> {
         let now = Instant::now();
-        let Ok(mut map) = self.recent_tx.lock() else {
+        let Ok(mut map) = self.shared.recent_tx.lock() else {
             return HashSet::new();
         };
         map.retain(|_, ts| now.saturating_duration_since(*ts) <= max_age);
-        map.keys().copied().collect()
+        map.keys()
+            .filter_map(|&(dimension, id)| (dimension == self.dimension).then_some(id))
+            .collect()
     }
 }
 
@@ -267,7 +293,7 @@ pub fn start_radio_udp_runtime(
         "radio UDP runtime started"
     );
 
-    let (routing_tx, routing_rx) = watch::channel(Arc::new(RadioRoutingSnapshot::default()));
+    let (routing_tx, routing_rx) = watch::channel(DimensionRoutes::default());
     let (reload_tx, reload_rx) = mpsc::unbounded_channel();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -277,7 +303,6 @@ pub fn start_radio_udp_runtime(
         bound_clients: 0,
     }));
     let recent_tx = Arc::new(Mutex::new(HashMap::new()));
-    let shutdown_flag = Arc::new(AtomicBool::new(false));
 
     let metrics_bg = Arc::clone(&metrics);
     let recent_bg = Arc::clone(&recent_tx);
@@ -306,15 +331,17 @@ pub fn start_radio_udp_runtime(
         })?;
 
     Ok(RadioUdpHandle {
-        udp_port,
-        stations_dir,
-        routing_tx,
-        reload_tx,
-        metrics,
-        recent_tx,
-        shutdown_flag,
-        shutdown_tx,
-        thread: Some(thread),
+        dimension: Entity::PLACEHOLDER,
+        shared: Arc::new(RadioUdpRuntime {
+            udp_port,
+            stations_dir,
+            routing_tx,
+            reload_tx,
+            metrics,
+            recent_tx,
+            shutdown_tx,
+            thread: Some(thread),
+        }),
     })
 }
 
@@ -568,6 +595,7 @@ struct QueuedVoiceFrame {
 }
 
 struct SessionRuntime {
+    dimension: Entity,
     entity: Entity,
     net_id: u32,
     stream_id: u32,
@@ -583,11 +611,11 @@ async fn run_radio_udp_loop(
     std_sock: StdUdpSocket,
     stations_dir: PathBuf,
     mut stations: Vec<StationRuntime>,
-    mut routing_rx: watch::Receiver<Arc<RadioRoutingSnapshot>>,
+    mut routing_rx: watch::Receiver<DimensionRoutes>,
     mut reload_rx: mpsc::UnboundedReceiver<ReloadRequest>,
     mut shutdown_rx: watch::Receiver<bool>,
     metrics: Arc<RwLock<SharedMetrics>>,
-    recent_tx: Arc<Mutex<HashMap<u32, Instant>>>,
+    recent_tx: RecentTransmissions,
 ) {
     let sock = match TokioUdpSocket::from_std(std_sock) {
         Ok(s) => s,
@@ -598,13 +626,14 @@ async fn run_radio_udp_loop(
     };
 
     let mut sessions_by_token: HashMap<u64, SessionRuntime> = HashMap::new();
-    let mut beacon_states: HashMap<u32, SyntheticVoiceBeaconState> = HashMap::new();
+    let mut beacon_states: HashMap<(Entity, u32), SyntheticVoiceBeaconState> = HashMap::new();
     let mut route_seqs: HashMap<(u64, u8, u32, u32), u32> = HashMap::new();
     let mut silence_adpcm = ImaAdpcmState::default();
     let (silent_payload, silent_pred, silent_step) =
         encode_frame_640(&[0_i16; AUDIO_FRAME_SAMPLES], &mut silence_adpcm);
 
-    let mut routing = routing_rx.borrow().clone();
+    let mut routes = routing_rx.borrow_and_update().clone();
+    sync_sessions(&routes, &mut sessions_by_token, &mut route_seqs);
     let mut recv_buf = [0_u8; MAX_UDP_AUDIO_PACKET + 128];
     let frame_step = Duration::from_millis(u64::from(AUDIO_FRAME_MS));
     let mut next_frame_at = tokio::time::Instant::now() + frame_step;
@@ -618,8 +647,8 @@ async fn run_radio_udp_loop(
             }
             changed = routing_rx.changed() => {
                 if changed.is_ok() {
-                    routing = routing_rx.borrow_and_update().clone();
-                    sync_sessions(&routing, &mut sessions_by_token, &mut route_seqs);
+                    routes = routing_rx.borrow_and_update().clone();
+                    sync_sessions(&routes, &mut sessions_by_token, &mut route_seqs);
                     if !sessions_by_token.is_empty() {
                         for st in &mut stations {
                             st.pump_decode();
@@ -690,6 +719,7 @@ async fn run_radio_udp_loop(
                 if pkt.packet_kind == UdpPacketKind::ClientVoiceTx
                     && let Some(payload) = pkt.adpcm_payload
                 {
+                    let Some(routing) = routes.get(&sess.dimension) else { continue };
                     let speaker_ok = routing.players.iter().any(|p| {
                         p.session_token == pkt.session_token
                             && p.alive
@@ -711,7 +741,7 @@ async fn run_radio_udp_loop(
                         payload,
                     });
                     if let Ok(mut map) = recent_tx.lock() {
-                        map.insert(sess.net_id, now);
+                        map.insert((sess.dimension, sess.net_id), now);
                     }
                 }
             }
@@ -732,8 +762,8 @@ async fn run_radio_udp_loop(
                 }
 
                 if routing_rx.has_changed().unwrap_or(false) {
-                    routing = routing_rx.borrow_and_update().clone();
-                    sync_sessions(&routing, &mut sessions_by_token, &mut route_seqs);
+                    routes = routing_rx.borrow_and_update().clone();
+                    sync_sessions(&routes, &mut sessions_by_token, &mut route_seqs);
                 }
 
                 let now = Instant::now();
@@ -747,27 +777,10 @@ async fn run_radio_udp_loop(
                 update_shared_metrics(&metrics, &stations, &sessions_by_token);
 
                 let has_sessions = !sessions_by_token.is_empty();
-                beacon_states.retain(|sid, _| {
-                    routing.test_tx_beacons.iter().any(|b| b.stream_id == *sid)
+                beacon_states.retain(|(dimension, sid), _| {
+                    routes.get(dimension).is_some_and(|r| r.test_tx_beacons.iter().any(|b| b.stream_id == *sid))
                 });
-
-                let mut drained_speakers: Vec<(&PlayerRoutingSnapshot, Vec<QueuedVoiceFrame>)> =
-                    Vec::new();
-                for sp in &routing.players {
-                    let Some(sess) = sessions_by_token.get_mut(&sp.session_token) else {
-                        continue;
-                    };
-                    if !sp.alive || !sp.handheld_present || !sp.handheld_power {
-                        sess.tx_queue.clear();
-                        continue;
-                    }
-                    if !sess.tx_queue.is_empty() {
-                        let frames: Vec<QueuedVoiceFrame> = sess.tx_queue.drain(..).collect();
-                        drained_speakers.push((sp, frames));
-                    }
-                }
-
-                for frame_idx in 0..frames_due {
+                for _ in 0..frames_due {
                     let station_frames: Vec<EncodedRadioFrame> = if has_sessions {
                         stations
                             .iter_mut()
@@ -780,105 +793,135 @@ async fn run_radio_udp_loop(
                         Vec::new()
                     };
 
-                    let mut beacon_frames: Vec<(&TestTxBeaconSnapshot, EncodedRadioFrameMeta)> =
-                        Vec::with_capacity(routing.test_tx_beacons.len());
-                    for b in &routing.test_tx_beacons {
-                        let st = beacon_states.entry(b.stream_id).or_default();
-                        beacon_frames.push((b, st.next_encoded_frame()));
-                    }
-
-                    let frame_speakers: &[(&PlayerRoutingSnapshot, Vec<QueuedVoiceFrame>)] =
-                        if frame_idx == 0 {
-                            &drained_speakers
-                        } else {
-                            &[]
-                        };
-
-                    // Fan out ServerRadioRx frames to every active receiver sink.
-                    for rx_player in &routing.players {
-                        if !rx_player.can_receive {
-                            continue;
-                        }
-                        let Some(peer_addr) = sessions_by_token
-                            .get(&rx_player.session_token)
-                            .and_then(|s| s.peer_addr)
-                        else {
-                            continue;
-                        };
-
-                        let mut sinks: Vec<ReceiverSinkSpec> = Vec::new();
-                        if rx_player.handheld_present && rx_player.handheld_power {
-                            sinks.push(ReceiverSinkSpec {
-                                kind: ReceiverKind::OwnHandheld,
-                                receiver_id: 0,
-                                pos_key: RadioSinkPosKey::Player(rx_player.net_id),
-                                pos: rx_player.pos,
-                                freq_khz: rx_player.handheld_freq_khz,
-                                enclosure_mult: rx_player.enclosure_mult,
-                                overhead_voxels: rx_player.overhead_voxels,
-                                j_rx: rx_player.j_rx_handheld,
-                                owner_entity: Some(rx_player.entity),
-                            });
-                        }
-                        for cab in &routing.vehicle_cabs {
-                            let in_range = rx_player.seated_vehicle_id == Some(cab.vehicle_id)
-                                || cab.pos.distance(rx_player.pos) <= 16.0;
-                            if in_range {
-                                sinks.push(ReceiverSinkSpec {
-                                    kind: ReceiverKind::VehicleCab,
-                                    receiver_id: cab.vehicle_id,
-                                    pos_key: RadioSinkPosKey::Vehicle(cab.vehicle_id),
-                                    pos: cab.pos,
-                                    freq_khz: cab.freq_khz,
-                                    enclosure_mult: 1.0,
-                                    overhead_voxels: cab.overhead_voxels,
-                                    j_rx: cab.j_rx,
-                                    owner_entity: None,
-                                });
-                            }
-                        }
-                        for peer in &routing.players {
-                            if peer.entity == rx_player.entity
-                                || !peer.alive
-                                || !peer.handheld_present
-                                || !peer.handheld_power
-                                || peer.handheld_vol <= 0.35
-                            {
-                                continue;
-                            }
-                            if peer.pos.distance(rx_player.pos) <= 7.0 {
-                                sinks.push(ReceiverSinkSpec {
-                                    kind: ReceiverKind::PeerHandheld,
-                                    receiver_id: peer.net_id,
-                                    pos_key: RadioSinkPosKey::Player(peer.net_id),
-                                    pos: peer.pos,
-                                    freq_khz: peer.handheld_freq_khz,
-                                    enclosure_mult: peer.enclosure_mult,
-                                    overhead_voxels: peer.overhead_voxels,
-                                    j_rx: peer.j_rx_handheld,
-                                    owner_entity: Some(peer.entity),
-                                });
-                            }
-                        }
-
-                        for sink in &sinks {
-                            route_sink_frames(
-                                &sock,
-                                peer_addr,
-                                rx_player.session_token,
-                                sink,
-                                &routing,
-                                &station_frames,
-                                &beacon_frames,
-                                frame_speakers,
-                                (&silent_payload, silent_pred, silent_step),
-                                &mut route_seqs,
-                            )
-                            .await;
-                        }
+                    for (&dimension, routing) in &routes {
+                        route_dimension_frame(
+                            &sock, dimension, routing, &mut sessions_by_token,
+                            &station_frames, &mut beacon_states,
+                            (&silent_payload, silent_pred, silent_step), &mut route_seqs,
+                        ).await;
                     }
                 }
             }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn route_dimension_frame(
+    sock: &TokioUdpSocket,
+    dimension: Entity,
+    routing: &RadioRoutingSnapshot,
+    sessions_by_token: &mut HashMap<u64, SessionRuntime>,
+    station_frames: &[EncodedRadioFrame],
+    beacon_states: &mut HashMap<(Entity, u32), SyntheticVoiceBeaconState>,
+    silent_frame: (&[u8; ADPCM_FRAME_BYTES], i16, u8),
+    route_seqs: &mut HashMap<(u64, u8, u32, u32), u32>,
+) {
+    let mut frame_speakers = Vec::new();
+    for sp in &routing.players {
+        let Some(sess) = sessions_by_token
+            .get_mut(&sp.session_token)
+            .filter(|s| s.dimension == dimension)
+        else {
+            continue;
+        };
+        if !sp.alive || !sp.handheld_present || !sp.handheld_power {
+            sess.tx_queue.clear();
+            continue;
+        }
+        if !sess.tx_queue.is_empty() {
+            frame_speakers.push((sp, sess.tx_queue.drain(..).collect()));
+        }
+    }
+    let mut beacon_frames: Vec<(&TestTxBeaconSnapshot, EncodedRadioFrameMeta)> =
+        Vec::with_capacity(routing.test_tx_beacons.len());
+    for b in &routing.test_tx_beacons {
+        let st = beacon_states.entry((dimension, b.stream_id)).or_default();
+        beacon_frames.push((b, st.next_encoded_frame()));
+    }
+
+    // Fan out ServerRadioRx frames to every active receiver sink.
+    for rx_player in &routing.players {
+        if !rx_player.can_receive {
+            continue;
+        }
+        let Some(peer_addr) = sessions_by_token
+            .get(&rx_player.session_token)
+            .filter(|s| s.dimension == dimension)
+            .and_then(|s| s.peer_addr)
+        else {
+            continue;
+        };
+
+        let mut sinks: Vec<ReceiverSinkSpec> = Vec::new();
+        if rx_player.handheld_present && rx_player.handheld_power {
+            sinks.push(ReceiverSinkSpec {
+                kind: ReceiverKind::OwnHandheld,
+                receiver_id: 0,
+                pos_key: RadioSinkPosKey::Player(rx_player.net_id),
+                pos: rx_player.pos,
+                freq_khz: rx_player.handheld_freq_khz,
+                enclosure_mult: rx_player.enclosure_mult,
+                overhead_voxels: rx_player.overhead_voxels,
+                j_rx: rx_player.j_rx_handheld,
+                owner_entity: Some(rx_player.entity),
+            });
+        }
+        for cab in &routing.vehicle_cabs {
+            let in_range = rx_player.seated_vehicle_id == Some(cab.vehicle_id)
+                || cab.pos.distance(rx_player.pos) <= 16.0;
+            if in_range {
+                sinks.push(ReceiverSinkSpec {
+                    kind: ReceiverKind::VehicleCab,
+                    receiver_id: cab.vehicle_id,
+                    pos_key: RadioSinkPosKey::Vehicle(cab.vehicle_id),
+                    pos: cab.pos,
+                    freq_khz: cab.freq_khz,
+                    enclosure_mult: 1.0,
+                    overhead_voxels: cab.overhead_voxels,
+                    j_rx: cab.j_rx,
+                    owner_entity: None,
+                });
+            }
+        }
+        for peer in &routing.players {
+            if peer.entity == rx_player.entity
+                || !peer.alive
+                || !peer.handheld_present
+                || !peer.handheld_power
+                || peer.handheld_vol <= 0.35
+            {
+                continue;
+            }
+            if peer.pos.distance(rx_player.pos) <= 7.0 {
+                sinks.push(ReceiverSinkSpec {
+                    kind: ReceiverKind::PeerHandheld,
+                    receiver_id: peer.net_id,
+                    pos_key: RadioSinkPosKey::Player(peer.net_id),
+                    pos: peer.pos,
+                    freq_khz: peer.handheld_freq_khz,
+                    enclosure_mult: peer.enclosure_mult,
+                    overhead_voxels: peer.overhead_voxels,
+                    j_rx: peer.j_rx_handheld,
+                    owner_entity: Some(peer.entity),
+                });
+            }
+        }
+
+        for sink in &sinks {
+            route_sink_frames(
+                sock,
+                peer_addr,
+                rx_player.session_token,
+                sink,
+                routing,
+                station_frames,
+                &beacon_frames,
+                &frame_speakers,
+                silent_frame,
+                route_seqs,
+            )
+            .await;
         }
     }
 }
@@ -989,7 +1032,9 @@ async fn route_sink_frames(
     }
 
     for (sp, frames) in speakers {
-        if sink.owner_entity == Some(sp.entity) {
+        // A listener can also hear a nearby radio or vehicle speaker. Never
+        // send their own transmission back through any of those routes.
+        if sp.session_token == rx_token || sink.owner_entity == Some(sp.entity) {
             continue;
         }
         if sink.freq_khz.abs_diff(sp.handheld_freq_khz) > 240 {
@@ -1139,41 +1184,51 @@ fn unit_to_u8(v: f32) -> u8 {
 }
 
 fn sync_sessions(
-    routing: &RadioRoutingSnapshot,
+    routes: &DimensionRoutes,
     sessions: &mut HashMap<u64, SessionRuntime>,
     route_seqs: &mut HashMap<(u64, u8, u32, u32), u32>,
 ) {
-    let valid_tokens: HashSet<u64> = routing
-        .players
+    let active: HashSet<_> = routes
         .iter()
-        .filter(|p| p.can_receive)
-        .map(|p| p.session_token)
+        .flat_map(|(&dimension, routing)| {
+            routing
+                .players
+                .iter()
+                .filter(|p| p.can_receive)
+                .map(move |p| (dimension, p.session_token))
+        })
         .collect();
-    sessions.retain(|tok, _| valid_tokens.contains(tok));
-    route_seqs.retain(|(tok, _, _, _), _| valid_tokens.contains(tok));
+    sessions.retain(|&token, session| active.contains(&(session.dimension, token)));
+    route_seqs.retain(|(tok, _, _, _), _| sessions.contains_key(tok));
 
     let now = Instant::now();
-    for p in &routing.players {
-        if !p.can_receive {
-            continue;
+    for (&dimension, routing) in routes {
+        for p in &routing.players {
+            if !p.can_receive {
+                continue;
+            }
+            sessions
+                .entry(p.session_token)
+                .and_modify(|s| {
+                    if s.dimension != dimension {
+                        return;
+                    }
+                    s.entity = p.entity;
+                    s.net_id = p.net_id;
+                    s.stream_id = p.stream_id;
+                })
+                .or_insert_with(|| SessionRuntime {
+                    dimension,
+                    entity: p.entity,
+                    net_id: p.net_id,
+                    stream_id: p.stream_id,
+                    peer_addr: None,
+                    last_seen: now,
+                    rate_window_start: now,
+                    rate_window_count: 0,
+                    tx_queue: VecDeque::new(),
+                });
         }
-        sessions
-            .entry(p.session_token)
-            .and_modify(|s| {
-                s.entity = p.entity;
-                s.net_id = p.net_id;
-                s.stream_id = p.stream_id;
-            })
-            .or_insert_with(|| SessionRuntime {
-                entity: p.entity,
-                net_id: p.net_id,
-                stream_id: p.stream_id,
-                peer_addr: None,
-                last_seen: now,
-                rate_window_start: now,
-                rate_window_count: 0,
-                tx_queue: VecDeque::new(),
-            });
     }
 }
 

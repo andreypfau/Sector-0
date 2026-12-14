@@ -2,6 +2,7 @@ mod avatar;
 mod fx;
 pub(crate) use fx::FxSockets;
 mod fall;
+mod local;
 mod peer;
 mod peer_draw;
 mod pose;
@@ -370,12 +371,14 @@ impl Plugin for Sector0GeoGBufferPlugin {
         app.insert_resource(sockets.clone());
 
         if app.get_sub_app(RenderApp).is_some() {
-            app.init_resource::<fall::Bodies>().add_systems(
-                PostUpdate,
-                (fall::step, peer::animate)
-                    .chain()
-                    .after(mcrs_minecraft_entity_render::EntitySlotSystems),
-            );
+            app.init_resource::<fall::Bodies>()
+                .init_resource::<local::Body>()
+                .add_systems(
+                    PostUpdate,
+                    (fall::step, peer::animate, local::animate)
+                        .chain()
+                        .after(mcrs_minecraft_entity_render::EntitySlotSystems),
+                );
         }
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
@@ -385,7 +388,10 @@ impl Plugin for Sector0GeoGBufferPlugin {
                 sockets,
                 ..Default::default()
             })
-            .add_systems(ExtractSchedule, extract_geo_frame)
+            .add_systems(
+                ExtractSchedule,
+                extract_geo_frame.after(super::viewmodel_pass::extract_viewmodel_state),
+            )
             .add_systems(
                 Render,
                 prepare_geo_gpu_buffers.in_set(RenderSystems::PrepareBindGroups),
@@ -403,7 +409,11 @@ impl Plugin for Sector0GeoGBufferPlugin {
     }
 }
 
-fn extract_geo_frame(main: Res<MainWorld>, mut extracted: ResMut<ExtractedGeoFrame>) {
+fn extract_geo_frame(
+    main: Res<MainWorld>,
+    mut extracted: ResMut<ExtractedGeoFrame>,
+    viewmodel: Option<Res<super::viewmodel_pass::ExtractedViewmodelRes>>,
+) {
     extracted.peers.clear();
     extracted.local_fx = None;
     extracted.vehicles.clear();
@@ -587,6 +597,13 @@ fn extract_geo_frame(main: Res<MainWorld>, mut extracted: ResMut<ExtractedGeoFra
         }
         if let Some(id) = local_pid {
             extracted.local_fx = fx::local(&main, world_state).map(|fx| (id, fx));
+            local::extract(
+                &main,
+                world_state,
+                id,
+                viewmodel.is_some_and(|v| v.owns_arms()),
+                &mut extracted.peers,
+            );
         }
         if let Some(net_entities) = main.get_resource::<NetworkEntities>() {
             let mut peer_ids: Vec<u32> = world_state
@@ -650,12 +667,15 @@ fn extract_geo_frame(main: Res<MainWorld>, mut extracted: ResMut<ExtractedGeoFra
                     _ => (1.24_f64, 1.62_f64, 0.0_f32),
                 };
                 let (block_l, sky_l) = sample_voxel_light(columns, base_pos);
-                let flinch = main.get_resource::<fall::Bodies>().and_then(|b| b.flinch(eid));
+                let flinch = main
+                    .get_resource::<fall::Bodies>()
+                    .and_then(|b| b.flinch(eid));
 
                 if let Some(rig) = ent_ref.get::<peer::Rig>()
                     && let Some(device) = rig.pose.operator.held.filter(|_| rig.pose.item.is_none())
                 {
                     extracted.peers.push(peer_draw::PeerDraw {
+                        local: None,
                         flinch,
                         fallen: None,
                         skin: rig.skin.clone(),
@@ -680,6 +700,7 @@ fn extract_geo_frame(main: Res<MainWorld>, mut extracted: ResMut<ExtractedGeoFra
                     && let Some(item) = rig.pose.item
                 {
                     extracted.peers.push(peer_draw::PeerDraw {
+                        local: None,
                         flinch,
                         fallen: None,
                         skin: rig.skin.clone(),
@@ -696,6 +717,7 @@ fn extract_geo_frame(main: Res<MainWorld>, mut extracted: ResMut<ExtractedGeoFra
                     && rig.empty_hands()
                 {
                     extracted.peers.push(peer_draw::PeerDraw {
+                        local: None,
                         flinch,
                         fallen: None,
                         skin: rig.skin.clone(),
@@ -715,6 +737,7 @@ fn extract_geo_frame(main: Res<MainWorld>, mut extracted: ResMut<ExtractedGeoFra
                         .and_then(|c| c.render_spec(&vis.weapon_id))
                 {
                     extracted.peers.push(peer_draw::PeerDraw {
+                        local: None,
                         flinch,
                         fallen: None,
                         skin: rig.skin.clone(),
@@ -1284,17 +1307,6 @@ fn upload_geo_asset(
     })
 }
 
-fn sun_dir_from_sky(sky: Option<&ExtractedSky>) -> [f32; 4] {
-    if let Some(sky) = sky {
-        let a = sky.uniform.angles[0];
-        if a.is_finite() {
-            let dir = Vec3::new(-a.sin(), a.cos().max(0.16), 0.18).normalize_or_zero();
-            return [dir.x, dir.y, dir.z, 0.0];
-        }
-    }
-    [0.45, 0.82, 0.35, 0.0]
-}
-
 fn prepare_geo_gpu_buffers(
     mut commands: Commands,
     extracted: Res<ExtractedGeoFrame>,
@@ -1356,7 +1368,9 @@ fn prepare_geo_gpu_buffers(
     let frame_u = GeoFrameUniforms {
         clip_from_relative: clip_from_rel.to_cols_array_2d(),
         prev_clip_from_relative: prev_clip.to_cols_array_2d(),
-        sun_dir: sun_dir_from_sky(sky.as_deref()),
+        sun_dir: super::shadow_pass::compute_sky_light_dir(sky.as_deref())
+            .extend(0.)
+            .to_array(),
     };
     wgpu_queue.write_buffer(&reg.frame_buffer, 0, bytemuck::bytes_of(&frame_u));
     reg.prev_clip_from_rel = Some(clip_from_rel);

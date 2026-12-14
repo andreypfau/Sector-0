@@ -16,7 +16,7 @@ struct ShadowAtlasUniforms {
     spot_vp: array<mat4x4<f32>, 4>,
     tile_uv_bounds: array<vec4<f32>, 6>,
     sun_dir_enabled: vec4<f32>,    // xyz = clamped sun_dir, w = enabled
-    focus_relative: vec4<f32>,     // ground focus for elevated cameras
+    focus_relative: vec4<f32>,     // xyz = ground focus, w = cached terrain coverage
 };
 
 struct DynamicLightGpu {
@@ -130,15 +130,21 @@ fn eval_sun_shadow(world_pos: vec3<f32>, n: vec3<f32>, dist_cam: f32, rot_angle:
     let sun_dir = normalize(shadow_u.sun_dir_enabled.xyz);
     let ndotl = max(dot(n, sun_dir), 0.0);
     let slope = 1.0 - ndotl;
-    let normal_bias_c0 = n * (0.018 + 0.028 * slope);
-    let normal_bias_c1 = n * (0.040 + 0.055 * slope);
-    let bias_c0 = (0.035 + 0.065 * slope) / 84.0;
-    let bias_c1 = (0.080 + 0.135 * slope) / 192.0;
-    let texel = vec2<f32>(1.35 / 2048.0, 1.35 / 1536.0);
-
     let c0_r = shadow_u.sun_splits.x;
     let c1_r = shadow_u.sun_splits.y;
     let cascades = shadow_u.sun_splits.z;
+    // Scale world-space offsets gently with texel size, then use the exact
+    // orthographic depth span from cascade_for_section for the comparison.
+    let c0_scale = sqrt(c0_r / 32.0);
+    let c1_scale = sqrt(c1_r / 128.0);
+    let normal_bias_c0 = n * ((0.018 + 0.028 * slope) * c0_scale);
+    let normal_bias_c1 = n * ((0.040 + 0.055 * slope) * c1_scale);
+    let bias_c0 = (0.035 + 0.065 * slope) * c0_scale / max(84.0, c0_r * 2.3);
+    let bias_c1 = (0.080 + 0.135 * slope) * c1_scale / max(84.0, c1_r * 2.3);
+    let texel = vec2<f32>(1.35 / 2048.0, 1.35 / 1536.0);
+    let outer_filter = texel * clamp(128.0 / c1_r, 0.70, 1.35);
+    let outer_radius = min(c1_r, shadow_u.focus_relative.w);
+    let fade = smoothstep(outer_radius * 0.76, outer_radius * 0.95, dist_cam);
 
     if (dist_cam < c0_r * 0.92) {
         let s0 = sample_shadow_tile(
@@ -155,27 +161,26 @@ fn eval_sun_shadow(world_pos: vec3<f32>, n: vec3<f32>, dist_cam: f32, rot_angle:
                 shadow_u.tile_uv_bounds[1],
                 world_pos + normal_bias_c1,
                 bias_c1,
-                texel * 1.35,
+                outer_filter,
                 rot_angle,
             );
-            let blend = clamp((dist_cam - c0_r * 0.72) / (c0_r * 0.20), 0.0, 1.0);
-            return mix(s0, s1, blend);
+            let blend = smoothstep(c0_r * 0.72, c0_r * 0.92, dist_cam);
+            return mix(s0, mix(s1, 1.0, fade), blend);
         }
         if (cascades < 1.5) {
             return mix(s0, 1.0, smoothstep(c0_r * 0.75, c0_r * 0.92, dist_cam));
         }
         return s0;
     }
-    if (cascades >= 1.5 && dist_cam < c1_r * 0.95) {
+    if (cascades >= 1.5 && dist_cam < outer_radius * 0.95) {
         let s1 = sample_shadow_tile(
             shadow_u.sun_vp[1],
             shadow_u.tile_uv_bounds[1],
             world_pos + normal_bias_c1,
             bias_c1,
-            texel * 1.35,
+            outer_filter,
             rot_angle,
         );
-        let fade = clamp((dist_cam - c1_r * 0.80) / (c1_r * 0.15), 0.0, 1.0);
         return mix(s1, 1.0, fade);
     }
     return 1.0;

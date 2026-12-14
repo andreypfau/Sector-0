@@ -81,6 +81,8 @@ pub struct ClientWeaponCatalog {
     pub render_specs: HashMap<String, WeaponRenderSpec>,
     /// Parsed `eye_anchor` bone pivot `[x, y, z]` in model units (32 u = 1 m) per optic attachment.
     pub optic_eye_anchors: HashMap<String, [f32; 3]>,
+    /// Render-only offsets exported with attachment meshes, in model units.
+    visual_tips: HashMap<String, [f32; 3]>,
 }
 
 impl ClientWeaponCatalog {
@@ -116,6 +118,7 @@ impl ClientWeaponCatalog {
             }
         }
         let mut optic_eye_anchors = HashMap::new();
+        let mut visual_tips = HashMap::new();
         let attach_dir = weapons_dir.join("attachments");
         if let Ok(entries) = std::fs::read_dir(&attach_dir) {
             for entry in entries.flatten() {
@@ -132,9 +135,21 @@ impl ClientWeaponCatalog {
                 }
                 if let Ok(raw) = std::fs::read_to_string(&geo_path)
                     && let Ok(model) = parse_geo_json(&raw)
-                    && let Some(eye_bone) = model.bones.iter().find(|b| b.name == "eye_anchor")
                 {
-                    optic_eye_anchors.insert(name.to_owned(), eye_bone.pivot);
+                    for bone in &model.bones {
+                        if !bone.pivot.iter().all(|v| v.is_finite()) {
+                            continue;
+                        }
+                        match bone.name.as_str() {
+                            "eye_anchor" => {
+                                optic_eye_anchors.insert(name.to_owned(), bone.pivot);
+                            }
+                            "muzzle_tip" => {
+                                visual_tips.insert(name.to_owned(), bone.pivot);
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
         }
@@ -179,11 +194,24 @@ impl ClientWeaponCatalog {
             catalog,
             render_specs,
             optic_eye_anchors,
+            visual_tips,
         }
     }
 
     pub fn weapon_def(&self, id: &str) -> Option<&WeaponDef> {
         self.catalog.as_ref()?.weapon(id)
+    }
+
+    pub(crate) fn reload_duration(&self, id: &str, empty: bool) -> f32 {
+        self.weapon_def(id)
+            .map_or(if empty { 2.60 } else { 2.15 }, |def| {
+                if empty {
+                    def.reload_dry_s
+                } else {
+                    def.reload_tactical_s
+                }
+            })
+            .max(0.5)
     }
 
     pub fn attachment_def(&self, id: &str) -> Option<&AttachmentDef> {
@@ -201,6 +229,14 @@ impl ClientWeaponCatalog {
         self.optic_eye_anchors.get(id).copied()
     }
 
+    pub(crate) fn visual_tip(&self, spec: &WeaponRenderSpec, attachment: &str) -> [f32; 3] {
+        self.visual_tips
+            .get(attachment)
+            .map_or(spec.anchors.muzzle_point, |offset| {
+                std::array::from_fn(|i| spec.anchors.slot_muzzle[i] + offset[i])
+            })
+    }
+
     pub fn is_pistol(&self, id: &str) -> bool {
         self.weapon_def(id)
             .is_some_and(|w| w.weapon_class == WeaponClass::Pistol)
@@ -211,6 +247,30 @@ impl ClientWeaponCatalog {
 mod tests {
     use super::*;
     use crate::vehicle::catalog::default_assets_root;
+
+    #[test]
+    fn visual_motion_effect_tracks_the_attached_mesh_socket() {
+        use glam::Vec3;
+        let root = default_assets_root();
+        let cat = ClientWeaponCatalog::load_from_assets(&root);
+        let spec = cat.render_spec("awm_338").unwrap();
+        assert_eq!(cat.visual_tip(spec, ""), spec.anchors.muzzle_point);
+        for id in ["muzzle_awm_brake", "muzzle_awm_suppressor"] {
+            let raw = std::fs::read_to_string(
+                root.join(format!("weapons/attachments/{id}/{id}.geo.json")),
+            )
+            .unwrap();
+            let mesh = crate::geo_mesh::bake_geo_model(
+                &parse_geo_json(&raw).unwrap(),
+                spec.units_per_meter,
+            );
+            let local = mesh.bones[mesh.bone_by_name["muzzle_tip"]].pivot_m;
+            let tip = Vec3::from_array(cat.visual_tip(spec, id));
+            let anchor = Vec3::from_array(spec.anchors.slot_muzzle);
+            let offset = (tip - anchor) * Vec3::new(-1., 1., 1.) / spec.units_per_meter;
+            assert!(offset.abs_diff_eq(local, 1e-5), "{id}: {offset:?}");
+        }
+    }
 
     #[test]
     fn loads_real_weapon_catalog_and_ak12_anchors() {

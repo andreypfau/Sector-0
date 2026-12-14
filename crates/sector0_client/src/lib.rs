@@ -4,8 +4,10 @@
 )]
 
 pub mod audio;
+pub mod creative;
 pub mod geo_mesh;
 pub mod infantry;
+pub mod item_pack;
 pub mod menu;
 pub mod protocol_bridge;
 pub mod qa_bridge;

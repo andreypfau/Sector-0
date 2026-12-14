@@ -5,15 +5,15 @@ use bevy::render::view::ViewTarget;
 use bevy::render::{ExtractSchedule, MainWorld, RenderApp};
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, Mat4, Vec3};
-use mcrs_minecraft_client_gui::health_hud::HealthLayer;
-use mcrs_minecraft_client_gui::hotbar::HotbarLayer;
+#[path = "hotbar.rs"]
+mod hotbar;
 use mcrs_minecraft_client_options::{ClientOptions, VIEW_DISTANCE_DEFAULT};
 use mcrs_minecraft_client_world::joined_game::JoinedGame;
 use mcrs_minecraft_client_world::player::Player;
 use mcrs_minecraft_engine_item::{Selected, Slots};
 use mcrs_minecraft_engine_world::entity::physics::Transform as PhysicsTransform;
 use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
-use mcrs_minecraft_gui_scene::{GuiLayer, GuiPhase};
+use mcrs_minecraft_gui_scene::GuiPhase;
 use mcrs_minecraft_gui_screen::WorldShown;
 use mcrs_minecraft_item_component::{Count, CustomData, Kind};
 use mcrs_minecraft_nbt::tag::NbtTag;
@@ -108,6 +108,7 @@ struct ExtractedMenuHud {
     username_input: String,
     view_distance: u8,
     focus_server: bool,
+    edit: crate::menu::editor::Editor,
     status_text: String,
     status_is_error: bool,
     connecting: bool,
@@ -149,6 +150,7 @@ struct ExtractedHudState {
     infantry_med_selected_item_idx: usize,
     infantry_med_inspect: Option<MedicalInspectSnapshotMsg>,
     infantry_med_session: Option<MedicalSessionAckMsg>,
+    native_icons: hotbar::NativeIcons,
     hotbar_slots: [Option<HotbarSlotVisual>; 9],
     selected_hotbar_slot: u8,
     player_connected: bool,
@@ -193,6 +195,7 @@ impl Default for ExtractedHudState {
             infantry_med_selected_item_idx: 0,
             infantry_med_inspect: None,
             infantry_med_session: None,
+            native_icons: default(),
             hotbar_slots: std::array::from_fn(|_| None),
             selected_hotbar_slot: 0,
             player_connected: false,
@@ -214,6 +217,7 @@ pub(crate) struct Hud2dPipeline {
     uniform_buf: wgpu::Buffer,
     vb: wgpu::Buffer,
     font_view: wgpu::TextureView,
+    item_icons_view: wgpu::TextureView,
     med_icons_view: wgpu::TextureView,
     title_view: wgpu::TextureView,
     sampler: wgpu::Sampler,
@@ -228,9 +232,13 @@ impl Plugin for Sector0Hud2dPlugin {
     fn build(&self, app: &mut App) {
         // Suppress vanilla mcrs hearts/hotbar so Sector-0 olive infantry bottom HUD owns them
         // cleanly without disabling crosshair or chat.
+        app.init_resource::<hotbar::NativeIcons>().add_systems(
+            Startup,
+            mcrs_minecraft_gui_scene::spawn_layer::<hotbar::ItemLayer>,
+        );
         app.add_systems(
             PostUpdate,
-            suppress_vanilla_mcrs_hud
+            hotbar::replace_hud
                 .after(GuiPhase::Draw)
                 .before(GuiPhase::Batch),
         );
@@ -252,16 +260,11 @@ impl Plugin for Sector0Hud2dPlugin {
     }
 }
 
-type VanillaHudLayerFilter = Or<(With<HotbarLayer>, With<HealthLayer>)>;
-
-fn suppress_vanilla_mcrs_hud(mut layers: Query<&mut GuiLayer, VanillaHudLayerFilter>) {
-    for mut layer in &mut layers {
-        layer.redraw();
-    }
-}
-
 fn extract_hud_state(main: Res<MainWorld>, mut out: ResMut<ExtractedHudRes>) {
-    let mut state = ExtractedHudState::default();
+    let mut state = ExtractedHudState {
+        native_icons: main.get_resource::<hotbar::NativeIcons>().copied().unwrap_or_default(),
+        ..default()
+    };
     let active_menu = main
         .get_resource::<Sector0MenuState>()
         .filter(|m| m.visible || m.paused);
@@ -282,6 +285,7 @@ fn extract_hud_state(main: Res<MainWorld>, mut out: ResMut<ExtractedHudRes>) {
                 username_input: menu.username_input.clone(),
                 view_distance: vd,
                 focus_server: menu.focus == MenuFocusField::Server,
+                edit: menu.edit,
                 status_text: menu.status_text.clone(),
                 status_is_error: menu.status_is_error,
                 connecting: menu.connecting,
@@ -418,7 +422,14 @@ fn extract_hud_state(main: Res<MainWorld>, mut out: ResMut<ExtractedHudRes>) {
                 state.infantry_toast = Some((toast.text.clone(), toast.color, alpha));
             }
             state.infantry_mounted_ads = inf.mounted && inf.ads_progress_01 > 0.5;
-            state.infantry_ads_progress = inf.ads_progress_01;
+            state.infantry_ads_progress = if main
+                .get_resource::<mcrs_minecraft_entity_visual::CameraMode>()
+                .is_none_or(|m| *m == mcrs_minecraft_entity_visual::CameraMode::FirstPerson)
+            {
+                inf.ads_progress_01
+            } else {
+                0.
+            };
             state.infantry_nvg_active = inf.infantry_nvg_active;
             state.infantry_med_inspect_open =
                 inf.med_inspect_open && inf.using.is_none_or(|u| !u.accepted || !u.commit);
@@ -609,6 +620,7 @@ fn extract_hud_state(main: Res<MainWorld>, mut out: ResMut<ExtractedHudRes>) {
                 (_, Some(d)) if matches!(d.id(), "mavic_rc" | "fpv_controller") => {
                     Some("[ПКМ] КАМЕРА    [E] ЗАБРАТЬ")
                 }
+                (_, Some(d)) if d.id() == "tactical_radio" => Some("[ПКМ / F6]  РАЦИЯ"),
                 (_, Some(_)) => Some("[C]  3D-ОСМОТР"),
                 _ => None,
             });
@@ -1156,75 +1168,58 @@ fn draw_icon_food(b: &mut HudBatch, cx: f32, cy: f32, col: [f32; 4]) {
     b.rect(cx - 6.0, cy + 3.0, 12.0, 3.0, col);
 }
 
+// Keep the authored icons at a common integer texel scale, independent of GUI scale.
+const ICON_COLS: u32 = 16;
+const ICON_SIZE: u32 = 32;
+fn hotbar_atlas() -> image::RgbaImage {
+    let rows = (crate::item_pack::ICONS.len() as u32).div_ceil(ICON_COLS);
+    let mut atlas = image::RgbaImage::new(ICON_COLS * ICON_SIZE, rows * ICON_SIZE);
+    for (i, (id, bytes)) in crate::item_pack::ICONS.iter().enumerate() {
+        let Ok(src) = image::load_from_memory(bytes) else {
+            tracing::warn!(id, "Invalid hotbar sprite");
+            continue;
+        };
+        let resized = src.resize_exact(ICON_SIZE, ICON_SIZE, image::imageops::FilterType::Nearest);
+        let index = i as u32;
+        image::imageops::replace(
+            &mut atlas,
+            &resized,
+            i64::from(index % ICON_COLS * ICON_SIZE),
+            i64::from(index / ICON_COLS * ICON_SIZE),
+        );
+    }
+    atlas
+}
+
 fn draw_hotbar_item_icon(b: &mut HudBatch, cx: f32, cy: f32, item_id: &str, col: [f32; 4]) {
-    let lo = item_id.to_ascii_lowercase();
-    // Match magazines and ammo boxes before weapon prefixes (e.g. `mag_ak12_30` contains `ak12`).
-    if lo.contains("mag_") || lo.contains("magazine") {
-        // Curved tactical magazine silhouette.
-        b.line(cx + 2.0, cy - 10.0, cx + 0.5, cy + 1.0, 5.5, col);
-        b.line(cx + 0.5, cy + 1.0, cx - 3.5, cy + 10.0, 5.5, col);
-    } else if lo.contains("ammo") {
-        // Ammo box silhouette.
-        b.rect(cx - 9.0, cy - 4.5, 18.0, 12.0, col);
-        b.rect(cx - 5.0, cy - 7.0, 10.0, 2.5, col);
-        b.rect(cx - 5.5, cy - 0.5, 11.0, 2.0, OLIVE_BG_DARK);
-    } else if lo.contains("ak12")
-        || lo.contains("m4a1")
-        || lo.contains("awm")
-        || lo.contains("svds")
-    {
-        // Assault / sniper rifle silhouette.
-        b.rect(cx - 14.0, cy - 2.0, 22.0, 4.0, col);
-        b.rect(cx + 8.0, cy - 1.0, 10.0, 2.0, col);
-        b.rect(cx - 18.0, cy - 1.5, 5.0, 5.5, col);
-        b.line(cx - 3.0, cy + 2.0, cx - 5.5, cy + 8.0, 2.6, col);
-        b.line(cx + 2.5, cy + 2.0, cx + 5.0, cy + 9.0, 3.0, col);
-        b.rect(cx - 4.0, cy - 4.5, 6.0, 2.5, col);
-    } else if lo.contains("glock") || lo.contains("deagle") || lo.contains("pistol") {
-        b.rect(cx - 8.0, cy - 4.0, 16.0, 4.5, col);
-        b.line(cx - 5.0, cy + 0.5, cx - 7.5, cy + 8.5, 3.6, col);
-    } else if lo.contains("ifak")
-        || lo.contains("med")
-        || lo.contains("cms")
-        || lo.contains("bandage")
-        || lo.contains("tourniquet")
-        || lo.contains("splint")
-        || lo.contains("morphine")
-        || lo.contains("analgin")
-        || lo.contains("adrenaline")
-        || lo.contains("plaster")
-    {
-        // Tactical medkit pouch with carved cross.
-        b.rect(cx - 10.0, cy - 6.0, 20.0, 13.0, col);
-        b.rect(cx - 4.0, cy - 9.0, 8.0, 3.0, col);
-        b.rect(cx - 1.5, cy - 3.5, 3.0, 8.0, OLIVE_BG_DARK);
-        b.rect(cx - 4.0, cy - 1.0, 8.0, 3.0, OLIVE_BG_DARK);
-    } else if lo.contains("water") || lo.contains("canteen") || lo.contains("drink") {
-        // Military water canteen silhouette.
-        b.rect(cx - 6.5, cy - 3.5, 13.0, 12.5, col);
-        b.rect(cx - 3.0, cy - 8.0, 6.0, 4.5, col);
-        b.rect(cx - 4.0, cy - 9.5, 8.0, 2.0, col);
-    } else if lo.contains("mre")
-        || lo.contains("ration")
-        || lo.contains("tushonka")
-        || lo.contains("bar")
-    {
-        // MRE / field ration pouch silhouette.
-        b.line(cx - 9.0, cy + 4.0, cx + 9.0, cy - 4.0, 9.0, col);
-        b.line(cx - 6.0, cy + 2.5, cx + 6.0, cy - 2.5, 1.5, OLIVE_BG_DARK);
-    } else if lo.contains("radio")
-        || lo.contains("jammer")
-        || lo.contains("uav")
-        || lo.contains("fpv")
-    {
+    let icons = crate::item_pack::ICONS;
+    if let Ok(index) = icons.binary_search_by(|(id, _)| id.cmp(&item_id)) {
+        let rows = (icons.len() as u32).div_ceil(ICON_COLS) as f32;
+        let x = (index as u32 % ICON_COLS) as f32;
+        let y = (index as u32 / ICON_COLS) as f32;
+        let cols = ICON_COLS as f32;
+        let (cx, cy) = (cx.round(), cy.round());
+        b.push_quad(
+            cx - 16.,
+            cy - 16.,
+            cx + 16.,
+            cy + 16.,
+            [x / cols, y / rows],
+            [(x + 1.) / cols, (y + 1.) / rows],
+            col,
+            9.,
+        );
+    } else if item_id == "ew_jammer_dome" {
+        for offset in [-9., 0., 9.] {
+            b.rect(cx + offset - 3., cy - 7., 6., 13., col);
+            b.rect(cx + offset - 1., cy - 10., 2., 4., col);
+        }
+        b.rect(cx - 14., cy + 6., 28., 4., col);
+    } else if item_id == "tactical_radio" {
         // Tactical radio / controller with tall antenna.
         b.rect(cx - 5.5, cy - 3.0, 11.0, 13.0, col);
         b.rect(cx + 2.0, cy - 14.0, 2.2, 11.0, col);
         b.rect(cx - 3.5, cy - 0.5, 7.0, 4.0, OLIVE_BG_DARK);
-    } else if lo.contains("grenade") || lo.contains("m67") || lo.contains("f1_") {
-        b.rect(cx - 5.0, cy - 3.0, 10.0, 11.0, col);
-        b.rect(cx - 2.5, cy - 7.5, 5.0, 4.5, col);
-        b.line(cx + 2.5, cy - 6.0, cx + 6.5, cy + 1.0, 1.6, col);
     } else {
         // Generic item / block silhouette.
         b.rect(cx - 7.5, cy - 7.5, 15.0, 15.0, col);
@@ -1257,6 +1252,8 @@ fn build_vehicle_hud_vertices(
         return (b.verts, aperture_u);
     }
     if let Some(hint) = st.tactical.inspect_hint
+        && !st.is_spectator
+        && !st.tactical.radio_panel_open
         && st.seated_vehicle.is_none()
         && !st.tactical.arty_open
     {
@@ -1264,7 +1261,7 @@ fn build_vehicle_hud_vertices(
         b.rect(
             24. * s,
             h - 59. * s,
-            190. * s,
+            (24. + hint.chars().count() as f32 * 6. * 1.9) * s,
             35. * s,
             [0.05, 0.07, 0.06, 0.82],
         );
@@ -2053,6 +2050,7 @@ fn create_hud_pipeline(
             tex_entry(6),
             tex_entry(7),
             tex_entry(8),
+            tex_entry(9),
         ],
     });
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -2193,10 +2191,12 @@ fn create_hud_pipeline(
     );
     let empty_pip_view = empty_pip_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-    let upload_srgb = |label: &str, bytes: &[u8]| {
-        let rgba = image::load_from_memory(bytes)
+    let load_png = |bytes: &[u8]| {
+        image::load_from_memory(bytes)
             .map(|img| img.into_rgba8())
-            .unwrap_or_else(|_| image::RgbaImage::new(1, 1));
+            .unwrap_or_else(|_| image::RgbaImage::new(1, 1))
+    };
+    let upload_srgb = |label: &str, rgba: image::RgbaImage| {
         let (width, height) = rgba.dimensions();
         let size = wgpu::Extent3d {
             width,
@@ -2225,10 +2225,11 @@ fn create_hud_pipeline(
         );
         texture.create_view(&wgpu::TextureViewDescriptor::default())
     };
-    let med_icons_view = upload_srgb("sector0_hud_med_icons", MED_ICONS_PNG);
+    let item_icons_view = upload_srgb("sector0_hotbar_icons", hotbar_atlas());
+    let med_icons_view = upload_srgb("sector0_hud_med_icons", load_png(MED_ICONS_PNG));
     let title_view = upload_srgb(
         "sector0_outpost",
-        include_bytes!("../../../../assets/ui/outpost.png"),
+        load_png(include_bytes!("../../../../assets/ui/outpost.png")),
     );
 
     let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2252,6 +2253,7 @@ fn create_hud_pipeline(
         vb,
         font_view,
         med_icons_view,
+        item_icons_view,
         sampler,
         pip_sampler,
         empty_pip_view,
@@ -2271,8 +2273,9 @@ fn draw_infantry_hud_2d(
     let cy = h * 0.5;
 
     // 1. Infantry ADS optical reticle (3D/collimator/ocular reticle, NEVER fullscreen black vehicle mask).
-    if st.infantry_ads_progress > 0.55 && !st.infantry_optic_id.is_empty() {
-        let a = ((st.infantry_ads_progress - 0.55) / 0.35).clamp(0.0, 1.0);
+    if st.infantry_ads_progress > 0.73 && !st.infantry_optic_id.is_empty() {
+        let fade = ((st.infantry_ads_progress - 0.73) / 0.18).clamp(0.0, 1.0);
+        let a = fade * fade * (3. - 2. * fade);
         let ret_col = if st.infantry_nvg_active {
             [0.35, 1.0, 0.52, 0.92 * a]
         } else {
@@ -2450,7 +2453,7 @@ fn draw_infantry_hud_2d(
     // 2c. Bottom Infantry HUD (`02-infantry-bottom-hud-only.png`): single olive container with
     // shared status row (HP bar + hydration + energy) directly above one compact row of 9 hotbar slots.
     if st.player_connected && !st.is_spectator && !st.infantry_med_inspect_open {
-        let slot_sz = (w * 0.044).clamp(48.0, 58.0);
+        let slot_sz = st.native_icons.slot_size(w);
         let panel_w = slot_sz * 9.0;
         let status_h = 28.0;
         let slots_h = slot_sz;
@@ -2589,7 +2592,9 @@ fn draw_infantry_hud_2d(
                 if selected { CREAM_TEXT } else { CREAM_MUTED },
             );
 
-            if let Some(ref slot) = st.hotbar_slots[i] {
+            if let Some(ref slot) = st.hotbar_slots[i]
+                && !st.native_icons.slots[i]
+            {
                 let icon_col = if selected {
                     [0.98, 0.96, 0.86, 1.0]
                 } else {
@@ -2816,7 +2821,7 @@ pub(crate) fn draw_vehicle_hud_2d(
         || extracted.0.infantry_toast.is_some()
         || extracted.0.infantry_mounted_ads
         || extracted.0.infantry_med_inspect_open
-        || (extracted.0.infantry_ads_progress > 0.55 && !extracted.0.infantry_optic_id.is_empty())
+        || (extracted.0.infantry_ads_progress > 0.73 && !extracted.0.infantry_optic_id.is_empty())
         || extracted
             .0
             .infantry_medical_detailed
@@ -2943,6 +2948,10 @@ pub(crate) fn draw_vehicle_hud_2d(
                 binding: 8,
                 resource: wgpu::BindingResource::TextureView(&pipe.title_view),
             },
+            wgpu::BindGroupEntry {
+                binding: 9,
+                resource: wgpu::BindingResource::TextureView(&pipe.item_icons_view),
+            },
         ],
     });
 
@@ -3054,6 +3063,22 @@ mod tests {
     }
 
     #[test]
+    fn hotbar_sprites_have_distinct_cells_and_visible_pixels() {
+        let atlas = hotbar_atlas();
+        let items = crate::item_pack::ICONS;
+        assert!(items.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        for (i, (id, _)) in items.iter().enumerate() {
+            let row = i as u32 / ICON_COLS;
+            let col = i as u32 % ICON_COLS;
+            assert!(
+                (0..ICON_SIZE).any(|x| (0..ICON_SIZE)
+                    .any(|y| atlas.get_pixel(col * ICON_SIZE + x, row * ICON_SIZE + y)[3] > 0)),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
     fn start_menu_overlay_builds_finite_in_bounds_vertices() {
         let st = ExtractedHudState {
             menu_overlay: Some(ExtractedMenuHud {
@@ -3063,6 +3088,7 @@ mod tests {
                 username_input: "QaBot1".to_owned(),
                 view_distance: 50,
                 focus_server: true,
+                edit: Default::default(),
                 status_text: "CONNECT FAILED: connection refused — ready to retry".to_owned(),
                 status_is_error: true,
                 connecting: false,

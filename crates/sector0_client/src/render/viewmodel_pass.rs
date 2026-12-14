@@ -6,10 +6,12 @@ use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
 use bevy::prelude::*;
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
 use bevy::render::view::ViewTarget;
-use bevy::render::{ExtractSchedule, MainWorld, RenderApp};
+use bevy::render::{Extract, ExtractSchedule, MainWorld, RenderApp};
 use bytemuck::{Pod, Zeroable};
 use glam::{EulerRot, Mat4, Quat, Vec3};
+use mcrs_minecraft_client_world::player::Player;
 use mcrs_minecraft_entity_visual::CameraMode;
+use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
 use mcrs_minecraft_render::sky::ExtractedSky;
 use mcrs_minecraft_render::{DEPTH_COMPARE, WorldPass};
 use sector0_data::geo::parse_geo_json;
@@ -42,7 +44,7 @@ pub(super) fn scope_radius(height: f32, mag: f32) -> f32 {
 }
 
 fn lens_aperture(w: f32, h: f32, mag: f32, ads: f32) -> [f32; 4] {
-    let t = ((ads - 0.72) / 0.26).clamp(0., 1.);
+    let t = ((ads - 0.68) / 0.19).clamp(0., 1.);
     let radius = if mag > 1.5 { scope_radius(h, mag) } else { 0. };
     [w * 0.5, h * 0.5, radius * t * t * (3. - 2. * t), 0.]
 }
@@ -79,6 +81,8 @@ struct ExtractedViewmodel {
     pose: ViewmodelPose,
     scale_1p: f32,
     optic_mag: f32,
+    visual_tip: [f32; 3],
+    lens_motion: Vec2,
     assets_root: PathBuf,
     config: Sector0RenderConfig,
 }
@@ -96,6 +100,8 @@ impl Default for ExtractedViewmodel {
             pose: ViewmodelPose::default(),
             scale_1p: 1.28,
             optic_mag: 0.,
+            visual_tip: [0.; 3],
+            lens_motion: Vec2::ZERO,
             assets_root: PathBuf::from("assets"),
             config: Sector0RenderConfig::default(),
         }
@@ -103,7 +109,27 @@ impl Default for ExtractedViewmodel {
 }
 
 #[derive(Resource, Default)]
-struct ExtractedViewmodelRes(ExtractedViewmodel);
+pub(super) struct ExtractedViewmodelRes(ExtractedViewmodel);
+
+impl ExtractedViewmodelRes {
+    pub(super) fn owns_arms(&self) -> bool {
+        self.0.active
+    }
+
+    pub(super) fn scope_params(&self) -> [f32; 4] {
+        let ex = &self.0;
+        if !ex.active || ex.optic_mag <= 1.5 || ex.pose.ads_t <= 0. {
+            return [0.; 4];
+        }
+        let drift = ex.lens_motion.clamp_length_max(1.);
+        [
+            scope_radius(1., ex.optic_mag),
+            drift.x,
+            drift.y,
+            drift.length(),
+        ]
+    }
+}
 
 struct BakedGpuMesh {
     bounds: crate::tactical::bench::Bounds,
@@ -169,8 +195,9 @@ impl Plugin for Sector0ViewmodelPlugin {
     }
 }
 
-fn extract_viewmodel_state(
+pub(super) fn extract_viewmodel_state(
     main: Res<MainWorld>,
+    mode: Extract<Query<&PlayerGameMode, With<Player>>>,
     mut out: ResMut<ExtractedViewmodelRes>,
     mut stow: Local<Option<(ViewmodelPose, f32)>>,
     mut carry: Local<crate::tactical::presentation::Operator>,
@@ -206,7 +233,8 @@ fn extract_viewmodel_state(
     let first_person = main
         .get_resource::<CameraMode>()
         .is_none_or(|m| *m == CameraMode::FirstPerson);
-    if seated || tactical_cam_active || !first_person {
+    let spectator = mode.single().is_ok_and(|m| m.0 == GameMode::Spectator);
+    if seated || tactical_cam_active || !first_person || spectator {
         *stow = None;
         *carry = Default::default();
         out.0 = ex;
@@ -291,10 +319,21 @@ fn extract_viewmodel_state(
         ex.optic_mag = cat
             .attachment_def(&ex.attachments[0])
             .map_or(0., |a| a.magnification);
+        ex.lens_motion = Vec2::new(
+            inf.sway_lag_yaw_deg * 0.65
+                + inf.strafe_lean_deg * 0.17
+                + inf.walk_bob_phase.sin() * inf.walk_bob_strength * 0.33,
+            inf.sway_lag_pitch_deg * 0.65
+                + inf.vertical_lag_m * 19.
+                + (2. * inf.walk_bob_phase).cos() * inf.walk_bob_strength * 0.22,
+        );
         if !ws.mag_id.is_empty() && inf.qa.weapon_override.is_none() {
             ex.attachments[4].clone_from(&ws.mag_id);
         }
         ex.render_spec = cat.render_spec(&ws.weapon_id).cloned();
+        if let Some(spec) = &ex.render_spec {
+            ex.visual_tip = cat.visual_tip(spec, &ex.attachments[1]);
+        }
         ex.pose = inf.viewmodel_pose;
         ex.scale_1p = weapon_1p_scale(&ws.weapon_id, cat);
     }
@@ -1108,6 +1147,29 @@ fn create_viewmodel_gpu(
     }
 }
 
+fn stabilize_view_frame(mats: &mut [Mat4; MAX_WEAPON_BONES], mesh: &BakedGeoMesh, lock: f32) {
+    let Some(frame) = mesh
+        .bone_by_name
+        .get("weapon_body")
+        .and_then(|&i| mats.get(i))
+        .copied()
+    else {
+        return;
+    };
+    let rotation = Quat::from_mat4(&frame);
+    if !rotation.is_finite() || !rotation.is_normalized() || !frame.is_finite() {
+        return;
+    }
+    let remove = Mat4::from_rotation_translation(
+        Quat::IDENTITY.slerp(rotation, lock),
+        frame.w_axis.truncate() * lock,
+    )
+    .inverse();
+    for m in mats {
+        *m = remove * *m;
+    }
+}
+
 fn bone_world_pos(
     baked: &BakedGeoMesh,
     bone_mats: &[Mat4; MAX_WEAPON_BONES],
@@ -1185,6 +1247,27 @@ fn place_glove(
     (wrist, roll)
 }
 
+fn animated_left_wrist(
+    mesh: &BakedGeoMesh,
+    mats: &[Mat4; MAX_WEAPON_BONES],
+    pose: ViewmodelPose,
+    frame: Mat4,
+    rest: Vec3,
+) -> Vec3 {
+    let inv = frame.inverse();
+    let slot = |name| {
+        bone_world_pos(mesh, mats, name).map(|p| Mat4::from_translation(inv.transform_point3(p)))
+    };
+    let wrist = crate::infantry::anim::fallback_wrist(
+        inv.transform_point3(rest),
+        slot("slot_mag"),
+        slot("charging_handle"),
+        pose.anim.clip,
+        pose.reload_progress_01,
+    );
+    frame.transform_point3(wrist)
+}
+
 fn first_person_arms(
     pose: ViewmodelPose,
     weapon_rot: Quat,
@@ -1259,7 +1342,7 @@ fn first_person_arms(
             l_shoulder,
             l_bend,
             half_w,
-            prop.transform_point3(Vec3::new(l.x - 0.010, c.bottom, l.z + 0.033)),
+            prop.transform_point3(Vec3::new(l.x - 0.010, c.bottom, l.z + 0.020 + tuck * 0.77)),
             -prop.y_axis.truncate().normalize_or(Vec3::Y),
             true,
         );
@@ -1430,7 +1513,7 @@ fn draw_viewmodel_1p(
     }
 
     // Evaluate 48-bone Bedrock animation palette for the active firearm.
-    let bone_mats: [Mat4; MAX_WEAPON_BONES] = if let Some(Some(wmesh)) = gpu.meshes.get(&wkey)
+    let mut bone_mats: [Mat4; MAX_WEAPON_BONES] = if let Some(Some(wmesh)) = gpu.meshes.get(&wkey)
         && let Some(ref baked) = wmesh.baked
     {
         if let Some(view) = bench {
@@ -1449,6 +1532,15 @@ fn draw_viewmodel_1p(
     } else {
         [Mat4::IDENTITY; MAX_WEAPON_BONES]
     };
+    if extracted.0.pose.eye_lock > 0.
+        && let Some(baked) = gpu
+            .meshes
+            .get(&wkey)
+            .and_then(|m| m.as_ref())
+            .and_then(|m| m.baked.as_ref())
+    {
+        stabilize_view_frame(&mut bone_mats, baked, extracted.0.pose.eye_lock);
+    }
     let flat_bones: [[[f32; 4]; 4]; MAX_WEAPON_BONES] = bone_mats.map(|m| m.to_cols_array_2d());
     wgpu_queue.write_buffer(&gpu.bones_buf, 0, bytemuck::cast_slice(&flat_bones));
 
@@ -1531,6 +1623,27 @@ fn draw_viewmodel_1p(
             } else {
                 0.
             };
+            if let Some((target, ready)) = t.ghost(l)
+                && target == i
+            {
+                let model = if i == 0 {
+                    t.model(l)
+                } else {
+                    t.mounted_item(l, mesh.bounds)
+                };
+                let tint = if ready {
+                    [0.08, 1.0, 0.42, 0.]
+                } else {
+                    [0.12, 0.74, 1.0, 0.]
+                };
+                // Screen-door transparency keeps the same HDR/depth path as the workbench.
+                draw_list.push((
+                    key.clone(),
+                    Mat4::from_translation(Vec3::Z * l.h * 0.52) * model,
+                    tint,
+                    [0., -2., filter, 0.],
+                ));
+            }
             let flags = [0., -1., filter, 0.];
             let white = [1., 1., 1., 0.];
             let shade = if t.available(i) || t.installed(i) {
@@ -1545,7 +1658,12 @@ fn draw_viewmodel_1p(
                 flags,
             ));
             if t.carry == Some(i) {
-                draw_list.push((key, t.miniature(l, i, mesh.bounds, true), white, flags));
+                let tint = if t.ghost(l) == Some((i, true)) {
+                    [0.60, 1.35, 0.84, 0.48]
+                } else {
+                    white
+                };
+                draw_list.push((key, t.miniature(l, i, mesh.bounds, true), tint, flags));
             } else if i != 0 && t.installed(i) {
                 draw_list.push((key, t.mounted_item(l, mesh.bounds), white, flags));
             }
@@ -1606,35 +1724,18 @@ fn draw_viewmodel_1p(
                 rs.anchors.hand_left_ik[2] / upm,
             ));
 
-        // During reload, drive left hand to follow animated magazine (and charging handle on dry reload!).
-        if !drives_wrist
-            && pose.reload_progress_01 > 0.02
-            && let Some(baked) = weapon_baked
-        {
-            let rp = pose.reload_progress_01;
-            if rp < 0.72
-                && let Some(mag_p) = bone_world_pos(baked, &bone_mats, "slot_mag")
-            {
-                let w = ((rp / 0.12).min(1.0) * ((0.72 - rp) / 0.10).min(1.0)).clamp(0.0, 1.0);
-                let w = w * w * (3.0 - 2.0 * w);
-                l_base_local = l_base_local.lerp(mag_p + Vec3::new(-0.02, -0.055, 0.015), w);
-            } else if pose.reload_is_empty
-                && (0.72..=0.96).contains(&rp)
-                && let Some(ch_p) = bone_world_pos(baked, &bone_mats, "charging_handle")
-            {
-                let w =
-                    (((rp - 0.72) / 0.08).min(1.0) * ((0.96 - rp) / 0.08).min(1.0)).clamp(0.0, 1.0);
-                l_base_local = l_base_local.lerp(ch_p + Vec3::new(0.01, -0.015, 0.015), w);
-            }
-        }
-
         let contacts = active_model.and_then(|m| m.contacts);
         let frame = weapon_baked
-            .filter(|_| drives_wrist || contacts.is_some())
             .and_then(|m| m.bone_by_name.get("weapon_body"))
             .and_then(|i| bone_mats.get(*i))
             .copied()
             .unwrap_or(Mat4::IDENTITY);
+        if !drives_wrist
+            && pose.reload_progress_01 > 0.
+            && let Some(baked) = weapon_baked
+        {
+            l_base_local = animated_left_wrist(baked, &bone_mats, pose, frame, l_base_local);
+        }
         let (arm_verts, arm_idxs) = first_person_arms(
             pose,
             weapon_rot,
@@ -1661,22 +1762,8 @@ fn draw_viewmodel_1p(
 
         // Authentic 2-quad pixel-art muzzle flash at live muzzle tip!
         if pose.muzzle_flash_01 > 0.02 {
-            let mut muzzle_local = weapon_baked
-                .and_then(|b| bone_world_pos(b, &bone_mats, "muzzle_point"))
-                .unwrap_or(Vec3::new(
-                    -rs.anchors.muzzle_point[0] / upm,
-                    rs.anchors.muzzle_point[1] / upm,
-                    rs.anchors.muzzle_point[2] / upm,
-                ));
-            // Extend muzzle tip forward if a muzzle brake/suppressor attachment is mounted.
-            if !extracted.0.attachments[1].is_empty() {
-                let extra = if extracted.0.attachments[1].contains("supp") {
-                    0.18
-                } else {
-                    0.09
-                };
-                muzzle_local.z -= extra;
-            }
+            let [x, y, z] = extracted.0.visual_tip;
+            let muzzle_local = frame.transform_point3(Vec3::new(-x, y, z) / upm);
             let muzzle_view = weapon_model.transform_point3(muzzle_local);
             let expand = 1.0 - pose.muzzle_flash_01;
             let suppressed = extracted.0.attachments[1].contains("supp");
@@ -1747,7 +1834,7 @@ fn draw_viewmodel_1p(
     let daylight = sky.as_deref().map_or(1.0, |sky| {
         super::atmosphere::field_daylight(sky.uniform.angles[0], sky.uniform.sky_light[3])
     });
-    for (slot, (_, model_mat, tint, flags)) in draw_list.iter().enumerate() {
+    for (slot, (key, model_mat, tint, flags)) in draw_list.iter().enumerate() {
         let clip_from_model = proj * *model_mat;
         let normal_mat = Mat4::from_mat3(glam::Mat3::from_mat4(*model_mat).inverse().transpose());
         let u = ViewmodelUniforms {
@@ -1763,13 +1850,17 @@ fn draw_viewmodel_1p(
             ],
             lens: if let Some((t, l)) = tray {
                 [l.panel.x, l.panel.y, l.s, t.shade()]
-            } else {
+            } else if key.strip_prefix("attach:") == Some(extracted.0.attachments[0].as_str()) {
+                // Clear only the glass assembly. Cutting a disk out of every
+                // draw erased foreground geometry, hands and effects.
                 lens_aperture(
                     size.x as f32,
                     size.y as f32,
                     extracted.0.optic_mag,
                     pose.ads_t,
                 )
+            } else {
+                [0.; 4]
             },
         };
         wgpu_queue.write_buffer(&gpu.u_buf, (slot * 256) as u64, bytemuck::bytes_of(&u));
@@ -1893,6 +1984,158 @@ fn draw_viewmodel_1p(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visual_motion_retains_the_lens_center_across_the_whole_clip() {
+        let root = crate::vehicle::catalog::default_assets_root();
+        let catalog = ClientWeaponCatalog::load_from_assets(&root);
+        for id in ["ak12_2023", "awm_338"] {
+            let raw =
+                std::fs::read_to_string(root.join(format!("weapons/{id}/{id}.geo.json"))).unwrap();
+            let mesh = bake_geo_model(&parse_geo_json(&raw).unwrap(), 32.);
+            let clips = load_weapon_animation_set(&root, id);
+            for optic in catalog.optic_eye_anchors.keys() {
+                let mut initial = None;
+                for i in 0..50 {
+                    let ctrl = InfantryControlState {
+                        ads_progress_01: 1.,
+                        fire_anim_s: i as f32 / 144.,
+                        breath_phase_s: i as f32 * 0.04,
+                        ..Default::default()
+                    };
+                    let pose = crate::infantry::state::compute_viewmodel_pose(
+                        id, optic, 0, &ctrl, &catalog,
+                    );
+                    let mut mats = evaluate_weapon_bones(&mesh, &clips, pose.anim);
+                    stabilize_view_frame(&mut mats, &mesh, pose.eye_lock);
+                    let slot = bone_world_pos(&mesh, &mats, "slot_optic").unwrap();
+                    let at = pose.pos_m + slot * weapon_1p_scale(id, &catalog);
+                    let start = *initial.get_or_insert(at);
+                    assert!(at.distance(start) < 0.0001, "{id} {optic}, frame {i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn visual_motion_shadow_moves_but_the_aperture_matches_the_hud() {
+        let mut frame = ExtractedViewmodelRes::default();
+        frame.0.active = true;
+        frame.0.pose.ads_t = 1.;
+        frame.0.lens_motion = Vec2::new(-1., 2.);
+        for mag in [1., 2.8, 4., 8.] {
+            frame.0.optic_mag = mag;
+            let params = frame.scope_params();
+            if mag == 1. {
+                assert_eq!(params, [0.; 4]);
+            } else {
+                assert!(params[1] < 0. && params[2] > 0. && params[3] <= 1.);
+                assert_eq!(params[0] * 1080., scope_radius(1080., mag));
+            }
+        }
+    }
+
+    #[test]
+    fn visual_motion_reload_limits_reach_and_keeps_wrist_outside_the_prop() {
+        let root = crate::vehicle::catalog::default_assets_root();
+        let catalog = ClientWeaponCatalog::load_from_assets(&root);
+        for id in [
+            "ak12_2023",
+            "m4a1_block2",
+            "awm_338",
+            "svds",
+            "glock17",
+            "deagle_50",
+        ] {
+            let raw =
+                std::fs::read_to_string(root.join(format!("weapons/{id}/{id}.geo.json"))).unwrap();
+            let mesh = bake_geo_model(&parse_geo_json(&raw).unwrap(), 32.);
+            let clips = load_weapon_animation_set(&root, id);
+            let contacts = PalmContacts::from_mesh(&mesh);
+            let mut max_reach = 0_f32;
+            let mut max_crossing = f32::NEG_INFINITY;
+            let mut max_delta = 0_f32;
+            for kind in [1, 2] {
+                let clip = if kind == 2 {
+                    "reload_empty"
+                } else {
+                    "reload_tactical"
+                };
+                let duration = clips.clips[clip].length_s;
+                assert_eq!(
+                    duration,
+                    catalog.reload_duration(id, kind == 2),
+                    "{id} {clip}"
+                );
+                let mut last = None;
+                for i in 0..=(duration * 144.).ceil() as usize {
+                    let ctrl = InfantryControlState {
+                        reload_elapsed_s: i as f32 / 144.,
+                        reload_is_empty: kind == 2,
+                        ..Default::default()
+                    };
+                    let pose = crate::infantry::state::compute_viewmodel_pose(
+                        id, "", kind, &ctrl, &catalog,
+                    );
+                    let mats = evaluate_weapon_bones(&mesh, &clips, pose.anim);
+                    let rot = Quat::from_euler(
+                        EulerRot::YXZ,
+                        pose.rot_deg.y.to_radians(),
+                        pose.rot_deg.x.to_radians(),
+                        pose.rot_deg.z.to_radians(),
+                    );
+                    let model = Mat4::from_scale_rotation_translation(
+                        Vec3::splat(weapon_1p_scale(id, &catalog)),
+                        rot,
+                        pose.pos_m,
+                    );
+                    let frame = mats[mesh.bone_by_name["weapon_body"]];
+                    let at = |name| bone_world_pos(&mesh, &mats, name).unwrap();
+                    let mut left = at("hand_left_ik");
+                    if !clips.drives_left_wrist(pose.anim.clip) {
+                        left = animated_left_wrist(&mesh, &mats, pose, frame, left);
+                    }
+                    let (verts, _) = first_person_arms(
+                        pose,
+                        rot,
+                        model,
+                        frame,
+                        at("hand_right_ik"),
+                        left,
+                        contacts,
+                    );
+                    let (_, left) = verts.split_at(verts.len() / 2);
+                    let center = |start: usize| {
+                        (0..4)
+                            .map(|k| Vec3::from_array(left[start + k * 4].pos))
+                            .sum::<Vec3>()
+                            * 0.25
+                    };
+                    let wrist = center(17);
+                    assert!(left.iter().all(|v| Vec3::from_array(v.pos).is_finite()));
+                    if let Some(previous) = last {
+                        max_delta = max_delta.max(wrist.distance(previous));
+                    }
+                    last = Some(wrist);
+                    max_reach = max_reach.max(center(0).distance(wrist));
+                    if id == "ak12_2023"
+                        && kind == 2
+                        && (0.66..0.87).contains(&pose.reload_progress_01)
+                    {
+                        let local = (model * frame).inverse();
+                        for vert in &left[32..] {
+                            max_crossing =
+                                max_crossing.max(local.transform_point3(vert.pos.into()).x);
+                        }
+                    }
+                }
+            }
+            assert!(
+                max_crossing < -0.018 && max_delta < 0.045 && max_reach < 0.92,
+                "{id} reach={max_reach} crossing={max_crossing} delta={max_delta}"
+            );
+        }
+    }
 
     #[test]
     fn sleeve_does_not_twist_at_vertical() {

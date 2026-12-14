@@ -69,6 +69,7 @@ struct PostFinalUniforms {
     shock_rings: [[f32; 4]; 4],
     feed: [f32; 4],
     medical: [[f32; 4]; 2],
+    scope: [f32; 4],
 }
 
 /// Computes half-resolution Dual-Kawase bloom mip chain sizes, guaranteed `>= 1×1` for any viewport.
@@ -664,10 +665,11 @@ fn ensure_final_pipeline(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_post_chain(
+pub(super) fn run_post_chain(
     mut commands: Commands,
     view: ViewQuery<&ViewTarget>,
     extracted: Res<ExtractedPostFrame>,
+    viewmodel: Option<Res<super::viewmodel_pass::ExtractedViewmodelRes>>,
     frame: Option<Res<DeferredFrame>>,
     frame_view: Option<Res<FrameView>>,
     sky: Option<Res<ExtractedSky>>,
@@ -901,6 +903,7 @@ pub(crate) fn run_post_chain(
     let use_hdr_src = plan.use_hdr_pipeline && hdr_target.is_some();
     let u = PostFinalUniforms {
         medical: extracted.medical,
+        scope: viewmodel.as_deref().map_or([0.; 4], |v| v.scope_params()),
         relative_from_clip: rel_from_clip.to_cols_array_2d(),
         camera_world_y_time: [
             extracted.cam_world_y,

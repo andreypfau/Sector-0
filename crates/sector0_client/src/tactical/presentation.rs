@@ -96,6 +96,7 @@ pub(crate) enum Device {
     Controller,
     Remote,
     Goggles,
+    Radio,
 }
 impl Device {
     pub fn folder(self) -> &'static str {
@@ -113,6 +114,7 @@ impl Device {
             "fpv_controller" => Self::Controller,
             "mavic_rc" => Self::Remote,
             "fpv_goggles" => Self::Goggles,
+            "tactical_radio" => Self::Radio,
             _ => return None,
         })
     }
@@ -125,6 +127,7 @@ impl Device {
             Self::Controller => "fpv_controller",
             Self::Remote => "mavic_rc",
             Self::Goggles => "fpv_goggles",
+            Self::Radio => "tactical_radio",
         }
     }
     pub fn pose(
@@ -142,9 +145,13 @@ impl Device {
             Self::Controller => (3., 5.42, 2.1, -0.63),
             Self::Remote => (3.7, 5.55, 2.3, -0.55),
             Self::Goggles => (2.6, 4.92, 2.0, -0.15),
+            Self::Radio => (4.5, 2.2, 1.8, -0.12),
         };
         let sway = (time * 1.9).sin() * 0.005 + walking * (time * 9.).sin() * 0.012;
-        let center = if first_person {
+        let center = if first_person && self == Self::Radio {
+            // Keep the antenna clear of the center of the screen and the open radio panel.
+            Vec3::new(0.178 + sway, -0.143 + sway * 0.52, -0.51)
+        } else if first_person {
             let y = if self == Self::Tablet { -0.078 } else { -0.112 };
             Vec3::new(0.008 + sway, y + sway * 0.52, -0.51)
         } else {
@@ -447,6 +454,17 @@ mod tests {
                 assert!(mats[i].transform_point3(p).distance(p) < 1e-5);
                 assert!(mats[i].transform_vector3(Vec3::Z).distance(Vec3::Z) > 0.1);
             }
+        }
+    }
+
+    #[test]
+    fn radio_is_carried_to_the_side_only_in_first_person() {
+        for step in 0..50 {
+            let time = step as f32 * 0.1;
+            let (m, r, l) = Device::Radio.pose(Vec3::ZERO, true, time, 1.);
+            assert!(m.w_axis.x > 0.14 && r.x > l.x && l.x > 0.);
+            let (other, _, _) = Device::Radio.pose(Vec3::ZERO, false, time, 1.);
+            assert!(other.w_axis.x.abs() < 0.02);
         }
     }
 

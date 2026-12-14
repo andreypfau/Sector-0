@@ -48,13 +48,20 @@ impl Catalog {
             crate::geo_mesh::bake_geo_model(&sector0_data::geo::parse_geo_json(&raw).ok()?, 32.);
         let body = Bounds::of(&baked);
         let battery_bone = *baked.bone_by_name.get("battery")?;
-        let socket = if id == "mavic_3t" {
-            baked
-                .bones
-                .get(*baked.bone_by_name.get("drop_mount")?)?
-                .pivot_m
-        } else {
-            body.center
+        let socket = match id {
+            "mavic_3t" => {
+                baked
+                    .bones
+                    .get(*baked.bone_by_name.get("drop_mount")?)?
+                    .pivot_m
+            }
+            "fpv_quad_10" => {
+                baked
+                    .bones
+                    .get(*baked.bone_by_name.get("payload_mount")?)?
+                    .pivot_m
+            }
+            _ => body.center,
         };
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
@@ -83,9 +90,10 @@ impl Catalog {
             }
             .into(),
         }];
-        if id == "mavic_3t" {
+        if matches!(id, "mavic_3t" | "fpv_quad_10") {
             let spec: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(dir.join("mavic_3t.uav.json")).ok()?).ok()?;
+                serde_json::from_slice(&std::fs::read(dir.join(format!("{id}.uav.json"))).ok()?)
+                    .ok()?;
             for id in spec
                 .pointer("/quad/compatible_payloads")?
                 .as_array()?
@@ -282,7 +290,7 @@ impl Tray {
             * Mat4::from_translation(-self.catalog.body.center)
     }
     fn accessible(self, i: usize) -> bool {
-        if self.catalog.id != "mavic_3t" {
+        if i == 0 && self.catalog.id != "mavic_3t" {
             return wrap(self.pose.y).abs() < 85.;
         }
         if i == 0 {
@@ -342,7 +350,7 @@ impl Tray {
             self.drift = Vec2::ZERO;
             self.velocity = Vec2::ZERO;
             if !self.accessible(i) {
-                let target = if self.catalog.id != "mavic_3t" {
+                let target = if i == 0 && self.catalog.id != "mavic_3t" {
                     Vec2::new(self.pose.x, 35.)
                 } else if i == 0 {
                     Vec2::new(148., 14.)
@@ -491,9 +499,12 @@ impl Tray {
                 let m = (1. - p.distance(a) / (42. * l.s)).clamp(0.35, 1.);
                 xy = xy.lerp(a, ease(m));
                 rot = rot.slerp(self.rotation(), m);
-                if i == 0 {
-                    scale += (self.scale(l) - scale) * m;
-                }
+                let target = if i == 0 {
+                    self.scale(l)
+                } else {
+                    self.scale(l) * self.catalog.body.span * 0.17 / b.span
+                };
+                scale += (target - scale) * m;
             }
         }
         let pos = Vec3::new(
@@ -509,6 +520,16 @@ impl Tray {
             * Mat4::from_translation(self.catalog.socket)
             * Mat4::from_scale(Vec3::splat(self.catalog.body.span * 0.17 / bounds.span))
             * Mat4::from_translation(-bounds.center)
+    }
+    /// One projected target supplies the mesh and the drop-state tint.
+    pub fn ghost(self, l: Layout) -> Option<(usize, bool)> {
+        let i = self
+            .carry
+            .or_else(|| self.pointer.and_then(|p| self.occupied_at(p, l)))?;
+        self.accessible(i).then_some((
+            i,
+            self.carry.is_some() && self.pointer.is_some_and(|p| self.near(i, p, l)),
+        ))
     }
     pub fn confirmed(&mut self, load: Load) {
         self.load = load;
@@ -607,7 +628,7 @@ impl Tray {
                     tx + 6. * s,
                     ty + 15. * s,
                     s,
-                    if self.catalog.id != "mavic_3t" {
+                    if i == 0 && self.catalog.id != "mavic_3t" {
                         "ОТСЕК  /  ВЕРХ"
                     } else if i == 0 {
                         "ОТСЕК  /  ХВОСТ"
@@ -623,21 +644,6 @@ impl Tray {
                     &state.to_uppercase(),
                     if installed { green } else { muted },
                 );
-            }
-        }
-        if let Some(i) = self
-            .carry
-            .or_else(|| cursor.and_then(|p| self.occupied_at(p, l)))
-            && self.accessible(i)
-        {
-            let a = self.anchor(i, l);
-            let ready = cursor.is_some_and(|p| self.near(i, p, l));
-            let color = if ready { green } else { amber };
-            for j in 0..32 {
-                let v = |k: f32| a + Vec2::from_angle(k * std::f32::consts::TAU / 32.) * (19. * s);
-                let p = v(j as f32);
-                let q = v((j + 1) as f32);
-                b.line(p.x, p.y, q.x, q.y, s * 1.2, color);
             }
         }
         let hint = if self.carry.is_some() {
@@ -664,6 +670,34 @@ mod tests {
         t.clock = 1.;
         t
     }
+    #[test]
+    fn tray_matches_the_selected_game_catalog_and_ghost_tracks_its_model() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        for id in ["fpv_quad_10", "mavic_3t", "rq20_puma"] {
+            let spec: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(dir.join(format!("uav/{id}/{id}.uav.json"))).unwrap(),
+            )
+            .unwrap();
+            let expected = spec
+                .pointer("/quad/compatible_payloads")
+                .and_then(|v| v.as_array())
+                .map_or(0, Vec::len);
+            let mut t = Tray::open_for(&dir, id).unwrap();
+            assert_eq!(t.catalog.items.len(), 1 + expected);
+            t.open = 1.;
+            let l = t.layout(1280., 720.);
+            t.pointer = None;
+            assert!(t.ghost(l).is_none());
+            t.carry = Some(0);
+            t.pose = Vec2::new(148., 14.);
+            assert_eq!(t.ghost(l), Some((0, false)));
+            t.pointer = Some(t.anchor(0, l));
+            assert_eq!(t.ghost(l), Some((0, true)));
+            t.pose.y = 150.;
+            assert!(t.ghost(l).is_none());
+        }
+    }
+
     #[test]
     fn camera_benches_use_projected_battery_positions() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");

@@ -279,6 +279,46 @@ fn mirror_x_quat(q: Quat) -> Quat {
     Quat::from_xyzw(q.x, -q.y, -q.z, q.w).normalize()
 }
 
+/// Shared bind-space path for older clips without wrist keys. Blend directly
+/// between contacts instead of making a round trip to rest in two frames.
+pub(crate) fn fallback_wrist(
+    rest: Vec3,
+    first: Option<Mat4>,
+    second: Option<Mat4>,
+    clip: ActiveWeaponClip,
+    phase: f32,
+) -> Vec3 {
+    let blend = |start: f32, end: f32| {
+        let t = ((phase - start) / (end - start)).clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    };
+    let mut target = first.map_or(rest, |m| {
+        m.w_axis.truncate() + Vec3::new(-0.027, -0.035, 0.015)
+    });
+    if clip == ActiveWeaponClip::ReloadEmpty
+        && let Some(m) = second
+    {
+        let outside = m.w_axis.truncate().with_x(-0.074);
+        target = target.lerp(outside, blend(0.58, 0.78));
+    }
+    let out = if clip == ActiveWeaponClip::ReloadEmpty {
+        0.82
+    } else {
+        0.68
+    };
+    rest.lerp(target, blend(0., 0.16) * (1. - blend(out, 0.99)))
+}
+
+fn reload_track(track: &[AnimKeyframe], t: f32, duration: f32) -> Vec3 {
+    let sample = |at: f32| sample_channel(track, at.clamp(0., duration));
+    // Five samples over a short shutter soften the fastest authored keys.
+    // Shrink the window at both ends so the bind pose and clip length match.
+    let radius = t.min(duration - t).clamp(0., 0.096);
+    let inner = sample(t - radius * 0.5) + sample(t + radius * 0.5);
+    let outer = sample(t - radius) + sample(t + radius);
+    (sample(t) * 6. + inner * 4. + outer) / 16.
+}
+
 /// Evaluates up to `MAX_WEAPON_BONES` hierarchical bone matrices in mirrored weapon-local meters
 /// from a `.geo.json` skeleton and `.animation.json` clip playback state.
 #[must_use]
@@ -378,13 +418,51 @@ fn eval_bone_rec(
         if matches!(playback.clip, ActiveWeaponClip::Use(_)) && !track.scale.is_empty() {
             anim_scale = sample_channel(&track.scale, sample_t).clamp(Vec3::ZERO, Vec3::splat(4.));
         }
+        let reload = matches!(
+            playback.clip,
+            ActiveWeaponClip::ReloadTactical | ActiveWeaponClip::ReloadEmpty
+        );
+        let duration = clip.map_or(1., |c| c.length_s.max(0.01));
+        let sample = |keys: &[AnimKeyframe]| {
+            if reload
+                && matches!(
+                    bone.name.as_str(),
+                    "weapon_body" | "hand_left_ik" | "slot_mag" | "slot_mag_extra"
+                )
+            {
+                reload_track(keys, sample_t, duration)
+            } else {
+                sample_channel(keys, sample_t)
+            }
+        };
         if !track.position.is_empty() {
-            let p_u = sample_channel(&track.position, sample_t);
+            let mut p_u = sample(&track.position);
+            if playback.clip == ActiveWeaponClip::ReloadEmpty && bone.name == "hand_left_ik" {
+                // Point-like authored contacts cross the prop center on the
+                // return arc. Leave space for the actual square glove.
+                let phase = sample_t / duration;
+                let u = ((phase - 0.55) / 0.11)
+                    .min((0.97 - phase) / 0.10)
+                    .clamp(0., 1.);
+                let side = u * u * (3. - 2. * u);
+                p_u.x += (2.35 - p_u.x).max(0.) * side;
+                p_u.y -= p_u.y.max(0.) * 0.45 * side;
+            }
+            if reload
+                && matches!(
+                    bone.name.as_str(),
+                    "hand_left_ik" | "slot_mag" | "slot_mag_extra"
+                )
+            {
+                // Compress off-screen travel smoothly past the lower frame edge.
+                let below = (-p_u.y - 7.).max(0.);
+                p_u.y += below - 6. * (below / 6.).tanh();
+            }
             // Bedrock bone animation position: X is mirrored into weapon-local right-handed meters.
             pos_m += Vec3::new(-p_u.x / u_per_m, p_u.y / u_per_m, p_u.z / u_per_m);
         }
         if !track.rotation.is_empty() {
-            let r_deg = sample_channel(&track.rotation, sample_t);
+            let r_deg = sample(&track.rotation);
             anim_rot = mirror_x_quat(bedrock_rotation_to_quat([r_deg.x, r_deg.y, r_deg.z]));
         }
     }

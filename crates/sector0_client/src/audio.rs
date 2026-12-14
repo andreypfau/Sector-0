@@ -104,8 +104,18 @@ pub struct DecodedRadioRx {
 /// `signal_q == 0 && jammer > 0`), and returns the processed frame.
 #[must_use]
 pub fn decode_udp_radio_rx_frame_ex(bytes: &[u8], rng_seed: &mut u32) -> Option<DecodedRadioRx> {
+    decode_radio_rx_for_session(bytes, rng_seed, None)
+}
+
+pub(crate) fn decode_radio_rx_for_session(
+    bytes: &[u8],
+    rng_seed: &mut u32,
+    token: Option<u64>,
+) -> Option<DecodedRadioRx> {
     let pkt = decode_udp(bytes).ok()?;
-    if pkt.packet_kind != UdpPacketKind::ServerRadioRx {
+    if pkt.packet_kind != UdpPacketKind::ServerRadioRx
+        || token.is_some_and(|t| t != pkt.session_token)
+    {
         return None;
     }
     let payload = pkt.adpcm_payload.as_ref()?;
@@ -161,28 +171,143 @@ pub fn decode_udp_radio_rx_frame(bytes: &[u8]) -> Option<(Vec<i16>, f32)> {
     Some((dec.samples, dec.gain))
 }
 
-/// Lightweight 16 kHz mono microphone ring-buffer capture backed by `cpal` on a background thread.
-/// Fails gracefully with `Err` when no input audio device is available on the host.
+const MIC_CAPACITY: usize = sector0_radio::AUDIO_FRAME_SAMPLES * 4;
+
+#[derive(Debug)]
+struct MicBuffer {
+    rate: u32,
+    phase: u32,
+    sum: f32,
+    reset_partial: bool,
+    samples: VecDeque<i16>,
+}
+
+impl MicBuffer {
+    fn new(rate: u32) -> Self {
+        Self {
+            rate: rate.max(8_000),
+            phase: 0,
+            sum: 0.,
+            reset_partial: false,
+            samples: VecDeque::with_capacity(MIC_CAPACITY),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.reset_partial = true;
+        self.samples.clear();
+        self.phase = 0;
+        self.sum = 0.;
+    }
+
+    // Integrate each mono input sample over its share of a 16 kHz sample.
+    // Integer phase keeps the packet clock exact across arbitrary callback sizes.
+    fn push<T: Copy>(&mut self, data: &[T], channels: usize, convert: impl Fn(T) -> f32) {
+        for frame in data.chunks_exact(channels.max(1)) {
+            let mono = frame.iter().copied().map(&convert).sum::<f32>() / frame.len() as f32;
+            let mono = if mono.is_finite() {
+                mono.clamp(-1., 1.)
+            } else {
+                0.
+            };
+            let mut left = u32::from(AUDIO_SAMPLE_RATE_HZ);
+            while left != 0 {
+                let part = left.min(self.rate - self.phase);
+                self.sum += mono * part as f32;
+                self.phase += part;
+                left -= part;
+                if self.phase == self.rate {
+                    if self.samples.len() >= MIC_CAPACITY {
+                        self.samples.pop_front();
+                        self.reset_partial = true;
+                    }
+                    self.samples
+                        .push_back((self.sum / self.rate as f32 * 32767.) as i16);
+                    self.sum = 0.;
+                    self.phase = 0;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct MicStreamState {
+    buffer: Mutex<Option<MicBuffer>>,
+    device_name: std::sync::OnceLock<String>,
+    error: std::sync::OnceLock<String>,
+    discontinuity: std::sync::atomic::AtomicBool,
+}
+
+impl MicStreamState {
+    // Never block the audio callback on the game thread or lock per sample.
+    fn capture<T: Copy>(&self, data: &[T], channels: usize, convert: impl Fn(T) -> f32) {
+        use std::sync::atomic::Ordering;
+        let Ok(mut guard) = self.buffer.try_lock() else {
+            self.discontinuity.store(true, Ordering::Relaxed);
+            return;
+        };
+        if let Some(buffer) = guard.as_mut() {
+            if self.discontinuity.swap(false, Ordering::Relaxed) {
+                buffer.reset();
+            }
+            buffer.push(data, channels, convert);
+        }
+    }
+
+    fn on_error(&self, err: cpal::Error) {
+        match err.kind() {
+            cpal::ErrorKind::Xrun | cpal::ErrorKind::DeviceChanged => {
+                self.discontinuity
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            cpal::ErrorKind::RealtimeDenied => tracing::debug!("microphone: {err}"),
+            _ => {
+                let _ = self.error.set(err.to_string());
+            }
+        }
+    }
+}
+
+/// Opening an input device can take hundreds of milliseconds. The worker owns
+/// the stream only while push-to-talk is held and never blocks the game loop.
 pub struct MicCaptureHandle {
-    pub device_name: String,
-    ring: Arc<Mutex<VecDeque<i16>>>,
+    state: Arc<MicStreamState>,
+    _lifetime: std::sync::mpsc::Sender<()>,
 }
 
 impl std::fmt::Debug for MicCaptureHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MicCaptureHandle")
-            .field("device_name", &self.device_name)
-            .finish()
+            .field("device_name", &self.device_name())
+            .finish_non_exhaustive()
     }
 }
 
 impl MicCaptureHandle {
     pub fn try_start_default() -> Result<Self, String> {
-        let host = cpal::default_host();
-        let device = host
+        let state = Arc::new(MicStreamState::default());
+        let worker = Arc::clone(&state);
+        let (lifetime, stop) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("sector0-mic-capture".to_owned())
+            .spawn(move || {
+                if let Err(error) = Self::run(&worker, stop) {
+                    let _ = worker.error.set(error);
+                }
+            })
+            .map_err(|e| format!("spawn mic thread: {e}"))?;
+        Ok(Self {
+            state,
+            _lifetime: lifetime,
+        })
+    }
+
+    fn run(state: &Arc<MicStreamState>, stop: std::sync::mpsc::Receiver<()>) -> Result<(), String> {
+        let device = cpal::default_host()
             .default_input_device()
             .ok_or_else(|| "no default input audio device".to_owned())?;
-        let device_name = device
+        let name = device
             .description()
             .map(|d| d.name().to_owned())
             .unwrap_or_else(|_| "default_mic".to_owned());
@@ -190,117 +315,79 @@ impl MicCaptureHandle {
             .default_input_config()
             .map_err(|e| format!("default_input_config: {e}"))?;
         let channels = usize::from(supported.channels().max(1));
-        let in_rate = supported.sample_rate().max(8_000);
-        let sample_format = supported.sample_format();
+        let format = supported.sample_format();
+        state
+            .buffer
+            .lock()
+            .map_err(|_| "mic buffer unavailable")?
+            .replace(MicBuffer::new(supported.sample_rate()));
         let config: cpal::StreamConfig = supported.into();
-        let ring = Arc::new(Mutex::new(VecDeque::<i16>::with_capacity(6400)));
-        let ring_bg = Arc::clone(&ring);
-
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
-        std::thread::Builder::new()
-            .name("sector0-mic-capture".to_owned())
-            .spawn(move || {
-                let target_rate = u32::from(AUDIO_SAMPLE_RATE_HZ);
-                let step = f64::from(in_rate) / f64::from(target_rate);
-                let mut frac = 0.0_f64;
-                let mut push_mono = move |mono: f32| {
-                    frac += 1.0;
-                    if frac >= step {
-                        frac -= step;
-                        let s16 = (mono.clamp(-1.0, 1.0) * 32767.0) as i16;
-                        if let Ok(mut q) = ring_bg.lock() {
-                            if q.len() >= 6400 {
-                                let _ = q.pop_front();
-                            }
-                            q.push_back(s16);
-                        }
-                    }
-                };
-                let err_cb = |err| {
-                    tracing::warn!("sector0 mic stream error: {err}");
-                };
-                let stream_res = match sample_format {
-                    cpal::SampleFormat::F32 => device.build_input_stream(
-                        config,
-                        move |data: &[f32], _| {
-                            for frame in data.chunks(channels) {
-                                let sum: f32 = frame.iter().copied().sum();
-                                push_mono(sum / channels as f32);
-                            }
-                        },
-                        err_cb,
-                        None,
-                    ),
-                    cpal::SampleFormat::I16 => device.build_input_stream(
-                        config,
-                        move |data: &[i16], _| {
-                            for frame in data.chunks(channels) {
-                                let sum: f32 = frame.iter().map(|&v| f32::from(v) / 32768.0).sum();
-                                push_mono(sum / channels as f32);
-                            }
-                        },
-                        err_cb,
-                        None,
-                    ),
-                    cpal::SampleFormat::U16 => device.build_input_stream(
-                        config,
-                        move |data: &[u16], _| {
-                            for frame in data.chunks(channels) {
-                                let sum: f32 = frame
-                                    .iter()
-                                    .map(|&v| (f32::from(v) - 32768.0) / 32768.0)
-                                    .sum();
-                                push_mono(sum / channels as f32);
-                            }
-                        },
-                        err_cb,
-                        None,
-                    ),
-                    other => {
-                        let _ = ready_tx.send(Err(format!("unsupported mic format: {other:?}")));
-                        return;
-                    }
-                };
-                match stream_res {
-                    Ok(stream) => {
-                        if let Err(e) = stream.play() {
-                            let _ = ready_tx.send(Err(format!("mic stream.play: {e}")));
-                            return;
-                        }
-                        let _ = ready_tx.send(Ok(()));
-                        loop {
-                            std::thread::sleep(std::time::Duration::from_secs(60));
-                            let _ = &stream;
-                        }
-                    }
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(format!("build_input_stream: {e}")));
-                    }
-                }
-            })
-            .map_err(|e| format!("spawn mic thread: {e}"))?;
-
-        match ready_rx.recv_timeout(std::time::Duration::from_secs(2)) {
-            Ok(Ok(())) => Ok(Self { device_name, ring }),
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err("mic init timed out".to_owned()),
+        let data_state = Arc::clone(state);
+        let error_state = Arc::clone(state);
+        let err_cb = move |err| error_state.on_error(err);
+        let stream = match format {
+            cpal::SampleFormat::F32 => device.build_input_stream(
+                config,
+                move |data: &[f32], _| data_state.capture(data, channels, |v| v),
+                err_cb,
+                None,
+            ),
+            cpal::SampleFormat::I16 => device.build_input_stream(
+                config,
+                move |data: &[i16], _| {
+                    data_state.capture(data, channels, |v| f32::from(v) / 32768.)
+                },
+                err_cb,
+                None,
+            ),
+            cpal::SampleFormat::U16 => device.build_input_stream(
+                config,
+                move |data: &[u16], _| {
+                    data_state.capture(data, channels, |v| (f32::from(v) - 32768.) / 32768.)
+                },
+                err_cb,
+                None,
+            ),
+            other => return Err(format!("unsupported mic format: {other:?}")),
         }
+        .map_err(|e| format!("build_input_stream: {e}"))?;
+        if matches!(
+            stop.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ) {
+            return Ok(());
+        }
+        stream.play().map_err(|e| format!("mic stream.play: {e}"))?;
+        let _ = state.device_name.set(name);
+        let _ = stop.recv();
+        drop(stream);
+        Ok(())
+    }
+
+    pub fn device_name(&self) -> Option<&str> {
+        self.state.device_name.get().map(String::as_str)
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.state.error.get().map(String::as_str)
     }
 
     pub fn drain_into(&self, dst: &mut Vec<i16>, max_samples: usize) {
-        if let Ok(mut q) = self.ring.lock() {
-            let take = q.len().min(max_samples);
-            for _ in 0..take {
-                if let Some(s) = q.pop_front() {
-                    dst.push(s);
-                }
+        if let Ok(mut slot) = self.state.buffer.lock()
+            && let Some(buffer) = slot.as_mut()
+        {
+            if self
+                .state
+                .discontinuity
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                buffer.reset();
             }
-        }
-    }
-
-    pub fn clear(&self) {
-        if let Ok(mut q) = self.ring.lock() {
-            q.clear();
+            if std::mem::take(&mut buffer.reset_partial) {
+                dst.clear();
+            }
+            let take = buffer.samples.len().min(max_samples);
+            dst.extend(buffer.samples.drain(..take));
         }
     }
 }
@@ -1381,6 +1468,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn radio_mic_callback_is_bounded_and_recovers_after_a_discontinuity() {
+        for rate in [8_000, 16_000, 44_100, 48_000] {
+            let mut capture = MicBuffer::new(rate);
+            for _ in 0..4 {
+                let data = vec![0.5_f32; (rate as usize / 100) * 2];
+                capture.push(&data, 2, |v| v);
+            }
+            assert_eq!(capture.samples.len(), sector0_radio::AUDIO_FRAME_SAMPLES);
+            assert!(capture.samples.iter().all(|&s| (s - 16_383).abs() <= 1));
+            let overflow = vec![-0.5_f32; rate as usize];
+            capture.push(&overflow, 1, |v| v);
+            assert!(capture.samples.len() <= sector0_radio::AUDIO_FRAME_SAMPLES * 4);
+            assert!(capture.samples.iter().all(|&s| s < 0));
+            capture.reset();
+            assert!(capture.samples.is_empty());
+        }
+    }
+
+    #[test]
+    fn radio_mic_recovers_from_xrun_and_releases_the_worker_on_drop() {
+        let state = Arc::new(MicStreamState {
+            buffer: Mutex::new(Some(MicBuffer::new(16_000))),
+            ..Default::default()
+        });
+        let (lifetime, stop) = std::sync::mpsc::channel();
+        let handle = MicCaptureHandle {
+            state: Arc::clone(&state),
+            _lifetime: lifetime,
+        };
+        state.capture(&[0.2; 100], 1, |v| v);
+        state.on_error(cpal::ErrorKind::Xrun.into());
+        state.capture(&[-0.2; 100], 1, |v| v);
+        let mut out = vec![1; 16];
+        handle.drain_into(&mut out, MIC_CAPACITY);
+        assert_eq!(out.len(), 100);
+        assert!(out.iter().all(|&sample| sample < 0));
+        assert!(handle.error().is_none());
+        state.on_error(cpal::ErrorKind::DeviceNotAvailable.into());
+        assert!(handle.error().is_some());
+        drop(handle);
+        assert!(matches!(
+            stop.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
     fn armor_events_route_to_the_local_listener_and_throttle_each_cue_separately() {
         let mut app = App::new();
         app.add_message::<Sector0ServerEvent>()
@@ -1584,6 +1718,9 @@ mod tests {
             adpcm_payload: Some(adpcm),
         };
         let wire = sector0_radio::udp_wire::encode_udp(&pkt).expect("encode_udp");
+        let mut seed = 12;
+        assert!(decode_radio_rx_for_session(&wire, &mut seed, Some(41)).is_none());
+        assert!(decode_radio_rx_for_session(&wire, &mut seed, Some(42)).is_some());
         let (pcm, gain) = decode_udp_radio_rx_frame(&wire).expect("decode rx");
         assert_eq!(pcm.len(), sector0_radio::AUDIO_FRAME_SAMPLES);
         assert!(gain > 0.8);

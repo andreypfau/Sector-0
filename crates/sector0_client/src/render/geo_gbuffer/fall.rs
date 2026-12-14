@@ -132,6 +132,7 @@ impl Bodies {
             let center = f.origin + f.body.chest().as_dvec3();
             let (block, sky) = sample_voxel_light(columns, center.to_array());
             out.push(PeerDraw {
+                local: None,
                 flinch: None,
                 fallen: Some(Box::new(f.body.palette())),
                 skin: f.skin.clone(),

@@ -322,6 +322,26 @@ pub(super) fn unarmed(p: Pose, slim: bool) -> Palette {
             ),
             p.prone,
         );
+        // Lower the raised wrist along an arc as the player looks down.
+        // A straight lerp would shorten the arm and flare out the elbow.
+        let hand = if side > 0.
+            && let Some(target) = p.free_hand
+        {
+            let amount = (1. - ease((-p.pitch - 0.12) / 0.88)) * (1. - p.prone);
+            let from = hand - shoulder;
+            let to = target - shoulder;
+            if amount > 0.
+                && let Some(a) = from.try_normalize()
+                && let Some(b) = to.try_normalize()
+            {
+                let turn = Quat::IDENTITY.slerp(Quat::from_rotation_arc(a, b), amount);
+                shoulder + turn * a * mix(from.length(), to.length(), amount)
+            } else {
+                hand
+            }
+        } else {
+            hand
+        };
         let hand = shoulder + (hand - shoulder).clamp_length_max(0.75);
         let pole = shoulder + Vec3::new(side * (0.30 + p.prone), -0.7, 0.7);
         let mut elbow = solve_two_bone_ik(shoulder, hand, pole, 0.375, 0.375);
@@ -351,7 +371,7 @@ fn placement(p: Pose, neck: Vec3, scale: f32, rear: f32, cant: f32) -> (Mat4, Qu
     let bounce = phase.cos().powi(2) * moving;
     let pitch = p.pitch.clamp(-1.25, 1.25);
     let ready = ease(p.ready * 1.65);
-    let run = p.sprint * (1. - ads) * (1. - prone) * (1. - ready);
+    let run = p.carry_sprint.unwrap_or(p.sprint) * (1. - ads) * (1. - prone) * (1. - ready);
     let down = run * 0.34 + 0.55 * p.lower + p.blocked * 0.31;
     let swing = 0.026 * stride * (1. - ads);
     let rot = Quat::from_euler(
@@ -462,18 +482,8 @@ pub(super) fn solve(
     .map(bone);
     let r = bone("hand_right_ik").map_or(Vec3::ZERO, |m| m.w_axis.truncate());
     let mut l = bone("hand_left_ik").map_or(r, |m| m.w_axis.truncate());
-    let procedural_reach = reload && !authored_reload;
-    if procedural_reach && let Some(m) = slots[4] {
-        l = l.lerp(
-            m.transform_point3(Vec3::new(0., -0.05, 0.)),
-            pulse(t, 0., 0.14, 0.78),
-        );
-    }
-    if procedural_reach
-        && clip == ActiveWeaponClip::ReloadEmpty
-        && let Some(m) = bone("charging_handle")
-    {
-        l = l.lerp(m.w_axis.truncate(), pulse(t, 0.70, 0.82, 1.));
+    if reload && !authored_reload {
+        l = crate::infantry::anim::fallback_wrist(l, slots[4], bone("charging_handle"), clip, t);
     }
     // On short props both wrist targets used to collapse onto the shoulder.
     // Use the rest pose so moving tracks never push the whole item around.

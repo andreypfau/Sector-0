@@ -345,6 +345,11 @@ pub fn canonical_equipment_id(raw: &str) -> Option<&'static str> {
     lookup_meta(raw).map(|meta| meta.id)
 }
 
+/// Vanilla carrier for generated creative inventory entries.
+pub fn equipment_proxy(item_id: &str) -> Option<ResourceLocation<'static>> {
+    lookup_meta(item_id).map(|meta| meta.vanilla_item)
+}
+
 pub fn equipment_display_name(item_id: &str) -> &'static str {
     lookup_meta(item_id).map_or("Снаряжение Sector-0", |meta| meta.display_name)
 }
