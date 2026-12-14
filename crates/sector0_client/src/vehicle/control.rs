@@ -102,6 +102,8 @@ pub struct VehicleControlState {
     pub seated_seat_id: Option<String>,
     pub pending_confirm_timer_s: f32,
     pub camera_mode: VehicleCameraMode,
+    /// Cab view temporarily suspended while outside this vehicle's cabin.
+    pub(crate) suspended_cab: Option<u32>,
     pub first_person_optics: bool,
     pub sensor_mode: OpticsMode,
     pub zoom_index: u8,
@@ -152,6 +154,7 @@ impl Default for VehicleControlState {
             seated_seat_id: None,
             pending_confirm_timer_s: 0.0,
             camera_mode: VehicleCameraMode::ThirdPersonBack,
+            suspended_cab: None,
             first_person_optics: false,
             sensor_mode: OpticsMode::None,
             zoom_index: 0,
@@ -207,12 +210,18 @@ impl VehicleControlState {
         self.seated_vehicle_id.is_some()
     }
 
+    fn cycle_camera(&mut self, has_cab: bool) {
+        self.suspended_cab = None;
+        self.camera_mode = self.camera_mode.cycle(has_cab);
+    }
+
     pub fn unseat_and_reset(&mut self) {
         self.seated_vehicle_id = None;
         self.seated_seat_id = None;
         self.on_foot_restore_grace_ticks = 2;
         self.pending_confirm_timer_s = 0.0;
         self.camera_mode = VehicleCameraMode::ThirdPersonBack;
+        self.suspended_cab = None;
         self.first_person_optics = false;
         self.sensor_mode = OpticsMode::None;
         self.zoom_index = 0;
@@ -276,8 +285,18 @@ impl VehicleControlState {
             if is_rcws {
                 self.hunter_killer_active = false;
             }
-            if !is_cab && self.camera_mode == VehicleCameraMode::FirstPersonCab {
+            if is_cab {
+                if let Some(vehicle) = self.suspended_cab.take()
+                    && self.seated_vehicle_id == Some(vehicle)
+                    && self.camera_mode == VehicleCameraMode::ThirdPersonBack
+                {
+                    self.camera_mode = VehicleCameraMode::FirstPersonCab;
+                }
+            } else if self.camera_mode == VehicleCameraMode::FirstPersonCab {
+                self.suspended_cab = self.seated_vehicle_id;
                 self.camera_mode = VehicleCameraMode::ThirdPersonBack;
+            } else if self.suspended_cab != self.seated_vehicle_id {
+                self.suspended_cab = None;
             }
             if let Some(optic) = find_optic_for_seat(s, seat_id, self.hunter_killer_active) {
                 match self.sensor_mode {
@@ -491,6 +510,7 @@ pub fn send_seat_action(
             ctrl.seated_seat_id = Some(seat_id);
             ctrl.pending_confirm_timer_s = 0.75;
             ctrl.camera_mode = VehicleCameraMode::ThirdPersonBack;
+            ctrl.suspended_cab = None;
             ctrl.first_person_optics = false;
             ctrl.sensor_mode = OpticsMode::None;
             ctrl.zoom_index = 0;
@@ -968,7 +988,7 @@ pub fn poll_vehicle_controls(
             ctrl.first_person_optics = false;
             ctrl.sensor_mode = OpticsMode::None;
         } else {
-            ctrl.camera_mode = ctrl.camera_mode.cycle(has_cab);
+            ctrl.cycle_camera(has_cab);
         }
     }
 
@@ -1289,6 +1309,66 @@ pub fn tick_vehicle_input_sender(
 mod tests {
     use super::*;
     use crate::vehicle::catalog::default_assets_root;
+
+    #[test]
+    fn temporary_exterior_seat_preserves_the_cab_view_for_this_vehicle_only() {
+        use VehicleCameraMode::{FirstPersonCab, ThirdPersonBack, ThirdPersonFront};
+        let catalog = VehicleSpecCatalog::load_from_assets(&default_assets_root());
+        let spec = catalog.get("bm21_grad");
+        assert!(spec.is_some());
+        for (next_vehicle, explicit, expected) in [
+            (17, None, FirstPersonCab),
+            (17, Some(ThirdPersonFront), ThirdPersonFront),
+            (18, None, ThirdPersonBack),
+        ] {
+            let mut state = VehicleControlState {
+                seated_vehicle_id: Some(17),
+                seated_seat_id: Some("driver_main".into()),
+                camera_mode: FirstPersonCab,
+                ..Default::default()
+            };
+            state.sanitize_for_seat(spec);
+            state.seated_seat_id = Some("gunner_override".into());
+            state.sanitize_for_seat(spec);
+            state.sanitize_for_seat(spec);
+            assert_eq!(state.camera_mode, ThirdPersonBack);
+            if let Some(chosen) = explicit {
+                state.camera_mode = chosen;
+            }
+            state.seated_vehicle_id = Some(next_vehicle);
+            for name in ["commander_sight", "driver_main"] {
+                state.seated_seat_id = Some(name.into());
+                state.sanitize_for_seat(spec);
+                assert_eq!(state.camera_mode, expected);
+            }
+            state.seated_seat_id = Some("gunner_override".into());
+            state.sanitize_for_seat(spec);
+            state.unseat_and_reset();
+            state.seated_vehicle_id = Some(next_vehicle);
+            state.seated_seat_id = Some("driver_main".into());
+            state.sanitize_for_seat(spec);
+            assert_eq!(state.camera_mode, ThirdPersonBack);
+        }
+    }
+
+    #[test]
+    fn intentional_view_cycle_outside_cancels_the_suspended_view() {
+        let catalog = VehicleSpecCatalog::load_from_assets(&default_assets_root());
+        let spec = catalog.get("bm21_grad");
+        let mut state = VehicleControlState {
+            seated_vehicle_id: Some(12),
+            seated_seat_id: Some("gunner_override".into()),
+            camera_mode: VehicleCameraMode::FirstPersonCab,
+            ..Default::default()
+        };
+        state.sanitize_for_seat(spec);
+        assert_eq!(state.suspended_cab, Some(12));
+        state.cycle_camera(false);
+        state.cycle_camera(false);
+        state.seated_seat_id = Some("driver_main".into());
+        state.sanitize_for_seat(spec);
+        assert_eq!(state.camera_mode, VehicleCameraMode::ThirdPersonBack);
+    }
 
     #[test]
     fn seat_switching_cycles_unoccupied_seats_without_exiting() {

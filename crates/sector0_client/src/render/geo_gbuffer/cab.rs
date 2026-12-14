@@ -530,7 +530,9 @@ fn hand_target(spin: f32, left: bool) -> Hand {
             ..mirrored
         };
     }
-    const PERIOD: f32 = 122.;
+    // The last transfer ends at 183.96°. Both hands are planted before
+    // the wheel stops at 185°, including when the driver holds full lock.
+    const PERIOD: f32 = 78.;
     const LOCKED: f32 = 0.68;
     let base = if left { -88. } else { 88. };
     let start = 42. + if left { PERIOD * 0.5 } else { 0. };
@@ -546,7 +548,7 @@ fn hand_target(spin: f32, left: bool) -> Hand {
         let t = phase / (1. - LOCKED);
         Hand {
             clock: release - PERIOD * LOCKED * t * t * (3. - 2. * t),
-            lift: 2.2 * (std::f32::consts::PI * t).sin(),
+            lift: 1.15 * (std::f32::consts::PI * t).sin(),
         }
     } else {
         Hand {
@@ -991,6 +993,23 @@ mod tests {
     }
 
     #[test]
+    fn regrips_clear_the_centreline_and_finish_before_the_wheel_stops() {
+        for step in -1850..=1850 {
+            let degrees = step as f32 * 0.1;
+            let right = hand_target(degrees, false);
+            let left = hand_target(degrees, true);
+            assert!(
+                left.clock <= -4. && right.clock >= 4.,
+                "wrists at {degrees}"
+            );
+            assert!(left.lift.max(right.lift) <= 1.2, "reach at {degrees}");
+            if degrees.abs() >= 184. {
+                assert_eq!((right.lift, left.lift), (0., 0.), "at full lock {degrees}");
+            }
+        }
+    }
+
+    #[test]
     fn alternating_hands_are_continuous_and_retrace_on_reversal() {
         let mut last = [hand_target(-185., false), hand_target(-185., true)];
         for step in (-1850..=1850).chain((-1850..=1850).rev()) {
@@ -999,7 +1018,7 @@ mod tests {
             let [right, left] = hands;
             assert!(left.lift == 0. || right.lift == 0.);
             if left.lift == 0. && right.lift == 0. {
-                assert!((right.clock - left.clock).abs() >= 53.9);
+                assert!((right.clock - left.clock).abs() >= 97.9);
             }
             if deg.abs() <= 42. {
                 assert_eq!((right.clock, left.clock), (88. + deg, -88. + deg));
@@ -1014,9 +1033,9 @@ mod tests {
             }
             last = hands;
         }
-        for (start, left) in [(42., false), (103., true), (164., false)] {
+        for (start, left) in [(42., false), (81., true), (120., false), (159., true)] {
             assert_eq!(hand_target(start, left).lift, 0.);
-            assert!((hand_target(start + 19.52, left).lift - 2.2).abs() < 0.001);
+            assert!((hand_target(start + 12.48, left).lift - 1.15).abs() < 0.001);
         }
     }
 
