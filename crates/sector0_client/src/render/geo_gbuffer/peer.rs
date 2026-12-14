@@ -73,6 +73,7 @@ pub(super) struct Pose {
     pub device_time: f32,
     pub item: Option<crate::infantry::item_use::Use>,
     pub treatment: Option<super::medicine::Action>,
+    pub treatment_ns: i64,
     pub treatment_wall: f32,
     pub space: sector0_medical::body_pose::BodySpace,
     pub aid: Option<glam::Mat4>,
@@ -630,7 +631,8 @@ pub(super) fn animate(
                 .and_then(|visual| {
                     crate::tactical::presentation::Device::for_id(&visual.held_item_id)
                 });
-            let treatment = super::medicine::for_entity(&world, eid);
+            let treatment_ns = crate::protocol_bridge::monotonic_now_ns();
+            let treatment = super::medicine::for_entity(&world, eid, treatment_ns);
             let dressings = super::medicine::dressings(&world, eid);
             let impaired = super::fall::Stumble::state(&world, eid).0 != 0
                 || rigs.get(entity).is_ok_and(|(_, r)| r.stumble.active());
@@ -645,6 +647,7 @@ pub(super) fn animate(
                 was_shadow_only = rig.empty_hands() && rig.pose.native_body;
                 rig.pose.native_body = native && treatment.is_none();
                 rig.pose.treatment = treatment;
+                rig.pose.treatment_ns = treatment_ns;
                 rig.pose.dressings = dressings;
                 rig.pose.operator.advance(device, visual, dt);
                 if !weapon.is_empty() {
@@ -729,6 +732,7 @@ pub(super) fn animate(
                         device_time: time.elapsed_secs(),
                         native_body: native && treatment.is_none(),
                         treatment,
+                        treatment_ns,
                         dressings,
                         lower: 1.,
                         ..Default::default()

@@ -189,8 +189,9 @@ use sector0_medical::body_pose::{BodySpace, front_obstruction};
 pub(super) fn for_entity(
     world: &crate::protocol_bridge::Sector0ClientWorldState,
     id: u32,
+    at: i64,
 ) -> Option<Action> {
-    let state = world.medical_pose(id)?;
+    let state = world.sample_medical_pose(id, at)?;
     let item = MedItemKind::from_item_id(state.item_id)?;
     let zone = *BodyZone::ALL.get(state.zone as usize)?;
     Some(Action {

@@ -1278,7 +1278,7 @@ impl Sector0ClientWorldState {
         self.sample_medical_pose(entity_id, monotonic_now_ns())
     }
 
-    fn sample_medical_pose(&self, id: u32, now: i64) -> Option<MedicalPose<'_>> {
+    pub(crate) fn sample_medical_pose(&self, id: u32, now: i64) -> Option<MedicalPose<'_>> {
         let timeline = self.medical_timelines.get(&id)?;
         let m = &timeline.sync;
         let age = now.saturating_sub(timeline.received_ns).max(0);

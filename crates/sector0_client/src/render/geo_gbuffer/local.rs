@@ -123,7 +123,8 @@ pub(super) fn animate(
     let dead = super::fall::dead(&world, id);
     let held = active_weapon_state(&world, &inf).filter(|w| !w.weapon_id.is_empty());
     let device = uav.as_deref().and_then(|u| u.held_display);
-    let treatment = super::medicine::for_entity(&world, id);
+    let treatment_ns = crate::protocol_bridge::monotonic_now_ns();
+    let treatment = super::medicine::for_entity(&world, id, treatment_ns);
     let balance = super::fall::Stumble::state(&world, id);
     let impaired = balance.0 != 0 || body.stumble.active();
     let native_item = !impaired
@@ -229,6 +230,7 @@ pub(super) fn animate(
     p.device_time = time.elapsed_secs();
     p.item = inf.using.filter(|u| u.accepted);
     p.treatment = treatment;
+    p.treatment_ns = treatment_ns;
     (p.treatment_wall, p.space) = super::medicine::body_space(
         body.pos,
         body.yaw,

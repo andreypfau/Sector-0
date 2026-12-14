@@ -16,14 +16,15 @@ pub(in crate::render::geo_gbuffer) fn pair(
         let Some(action) = actor.pose.treatment.filter(|a| a.motion.assists_player()) else {
             continue;
         };
-        let Some(sync) = world
-            .medical_pose(actor.entity)
-            .filter(|s| s.target_kind == 1)
-        else {
+        let Some((patient_id, sample)) = world.assisted_pose_at(
+            actor.entity,
+            actor.pose.treatment_ns,
+            action.motion.progress,
+        ) else {
             continue;
         };
         let Some(patient) = peers.iter().find(|p| {
-            p.entity == sync.target_id
+            p.entity == patient_id
                 && !p
                     .local
                     .as_ref()
@@ -33,10 +34,7 @@ pub(in crate::render::geo_gbuffer) fn pair(
         };
         // Keep the eye pass in the same world location as the complete
         // shadow body. Its render origin is offset to clear the near plane.
-        if let Some(sample) = world.aid_contact(
-            actor.entity,
-            action.motion.progress * f32::from(sync.duration_ticks),
-        ) {
+        if let Some(sample) = sample {
             let first = actor
                 .local
                 .as_ref()
@@ -67,7 +65,7 @@ pub(in crate::render::geo_gbuffer) fn pair(
                 && patient.fallen.is_none()
                 && patient.pose.treatment.is_none()
                 && target.distance_squared(DVec3::from_array(patient.pos)) < 0.55 * 0.55
-                && let Some(other) = peers.iter_mut().find(|p| p.entity == sync.target_id)
+                && let Some(other) = peers.iter_mut().find(|p| p.entity == patient_id)
             {
                 other.pos = target.to_array();
             }

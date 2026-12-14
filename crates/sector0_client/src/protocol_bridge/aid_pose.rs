@@ -76,8 +76,19 @@ impl Sector0ClientWorldState {
         t.contact.current = Some(next);
     }
 
-    pub(crate) fn aid_contact(&self, id: u32, elapsed: f32) -> Option<Contact> {
-        self.sample_contact(id, monotonic_now_ns(), Some(elapsed))
+    // A long frame can cross the stale-packet deadline between animation
+    // and extraction. Use the same timestamp for the arm and its target.
+    pub(crate) fn assisted_pose_at(
+        &self,
+        id: u32,
+        at: i64,
+        phase: f32,
+    ) -> Option<(u32, Option<Contact>)> {
+        let sync = self
+            .sample_medical_pose(id, at)
+            .filter(|s| s.target_kind == 1)?;
+        let elapsed = phase * f32::from(sync.duration_ticks);
+        Some((sync.target_id, self.sample_contact(id, at, Some(elapsed))))
     }
 
     pub(super) fn contact_at(&self, id: u32, now: i64) -> Option<Contact> {
@@ -185,11 +196,28 @@ mod tests {
         world.update_medical_hold(&message(), now - SERVER_TICK_NS * 2);
         world.receive_aid(sample(20, 0.), now - SERVER_TICK_NS * 2);
         world.receive_aid(sample(21, 0.2), now - SERVER_TICK_NS);
-        let c = world.aid_contact(21, 20.25).unwrap();
+        let (_, contact) = world.assisted_pose_at(21, now, 20.25 / 60.).unwrap();
+        let c = contact.unwrap();
         assert!((c.face.w_axis.x - 0.05).abs() < 0.001);
         assert!((c.step.travel.x - 0.2).abs() < 0.001);
         assert!((c.step.fraction - 0.25).abs() < 0.001);
         assert!((c.feet_delta.x + 0.05).abs() < 0.001);
+    }
+
+    #[test]
+    fn frame_that_stalls_between_animation_and_draw_keeps_its_patient() {
+        let mut world = Sector0ClientWorldState::default();
+        let now = monotonic_now_ns();
+        let at = now - 1_320_000_000;
+        world.update_medical_hold(&message(), at - SERVER_TICK_NS);
+        world.receive_aid(sample(20, 0.), at - SERVER_TICK_NS);
+        world.receive_aid(sample(21, 0.2), at - SERVER_TICK_NS / 4);
+        let phase = world.sample_medical_pose(21, at).unwrap().progress_01;
+        assert!(world.medical_pose(21).is_none());
+        let (target, contact) = world.assisted_pose_at(21, at, phase).unwrap();
+        assert_eq!(target, 4);
+        assert!((contact.unwrap().face.w_axis.x - 0.05).abs() < 0.0001);
+        assert!(world.assisted_pose_at(21, now, phase).is_none());
     }
 
     #[test]
