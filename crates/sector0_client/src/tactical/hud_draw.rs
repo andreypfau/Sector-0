@@ -22,6 +22,8 @@ use crate::tactical::uav::{
 use crate::tactical::{UiBtnStyle, UiRect};
 use crate::vehicle::reticle::project_relative_to_screen;
 
+mod camera;
+
 const TAC_OLIVE_BG: [f32; 4] = [0.12, 0.14, 0.08, 0.86];
 const TAC_OLIVE_DARK: [f32; 4] = [0.08, 0.10, 0.06, 0.90];
 const TAC_OLIVE_BORDER: [f32; 4] = [0.62, 0.66, 0.48, 0.84];
@@ -176,7 +178,7 @@ pub(crate) fn draw_tactical_hud_2d(
     }
 
     if t.uav_impact_static {
-        draw_uav_signal_lost(b, w, h);
+        camera::draw_uav_signal_lost(b, w, h);
         return;
     }
     if let Some(ref uav) = t.uav_live {
@@ -289,28 +291,6 @@ pub(crate) fn draw_tactical_hud_2d(
     }
 }
 
-fn draw_uav_signal_lost(b: &mut HudBatch, w: f32, h: f32) {
-    b.rect(0.0, 0.0, w, h, [0.04, 0.04, 0.05, 0.55]);
-    let msg = "NO VIDEO SIGNAL - LINK LOST";
-    let bw = msg.len() as f32 * 13.0 + 36.0;
-    b.rect(
-        w * 0.5 - bw * 0.5,
-        h * 0.5 - 20.0,
-        bw,
-        40.0,
-        [0.16, 0.03, 0.03, 0.90],
-    );
-    b.rect_outline(
-        w * 0.5 - bw * 0.5,
-        h * 0.5 - 20.0,
-        bw,
-        40.0,
-        1.8,
-        [1.0, 0.24, 0.20, 0.96],
-    );
-    b.text_centered(w * 0.5, h * 0.5 - 7.0, 2.0, msg, [1.0, 0.88, 0.86, 1.0]);
-}
-
 fn draw_uav_live_hud(
     b: &mut HudBatch,
     t: &ExtractedTacticalHud,
@@ -323,102 +303,7 @@ fn draw_uav_live_hud(
     let cx = w * 0.5;
     let cy = h * 0.5;
     let kind = UavCameraKind::from_spec_id(&uav.spec_id);
-    let col = if t.uav_flir {
-        [0.92, 0.96, 0.92, 0.90]
-    } else {
-        [0.36, 0.98, 0.58, 0.92]
-    };
-    let dim = [0.03, 0.05, 0.04, 0.70];
-
-    let s = (w / 1180.).min(h / 690.);
-    let m = 24. * s;
-    let l = 26. * s;
-    for (x, dx) in [(m, l), (w - m, -l)] {
-        for (y, dy) in [(m, l), (h - m, -l)] {
-            b.line(x, y, x + dx, y, 2. * s, col);
-            b.line(x, y, x, y + dy, 2. * s, col);
-        }
-    }
-    let pos = uav.render_pose().pos;
-    let fg = [0.89, 0.96, 0.87, 1.];
-    let amber = [1., 0.78, 0.31, 1.];
-    let x = m + 12. * s;
-    let y = m + 10. * s;
-    let mode = match kind {
-        UavCameraKind::FpvQuad => {
-            if t.uav_acro {
-                "ACRO"
-            } else {
-                "STAB"
-            }
-        }
-        UavCameraKind::PumaGimbal | UavCameraKind::MavicGimbal => {
-            if t.uav_nadir {
-                "НАДИР"
-            } else if t.uav_ground_lock {
-                "ФИКСАЦИЯ"
-            } else {
-                "СВОБОДНАЯ КАМЕРА"
-            }
-        }
-        _ => "БОРТОВАЯ КАМЕРА",
-    };
-    b.rect(x, y, 304. * s, 31. * s, dim);
-    b.text(x + 10. * s, y + 8. * s, 2.1 * s, kind.label(), fg);
-    b.text_right(
-        x + 295. * s,
-        y + 8. * s,
-        2. * s,
-        &format!(
-            "{:.1}X {}",
-            t.uav_zoom,
-            if t.uav_flir { "FLIR" } else { "EO" }
-        ),
-        col,
-    );
-    b.rect(x, y + 36. * s, 211. * s, 25. * s, dim);
-    b.text(x + 10. * s, y + 42. * s, 1.72 * s, mode, fg);
-    b.rect(cx - 165. * s, y, 330. * s, 32. * s, dim);
-    let hdg = t.heading;
-    let first = (hdg / 5.).round() as i32;
-    for tick in first - 8..=first + 8 {
-        let v = (tick * 5).rem_euclid(360);
-        let px = cx + (tick as f32 * 5. - hdg) * 3.76 * s;
-        b.rect(
-            px,
-            y + 23. * s,
-            1.4 * s,
-            if v % 15 == 0 { 9. * s } else { 5. * s },
-            fg,
-        );
-        if v % 45 == 0 {
-            let card = ["С", "СВ", "В", "ЮВ", "Ю", "ЮЗ", "З", "СЗ"]
-                .get((v / 45) as usize)
-                .copied()
-                .unwrap_or("");
-            b.text_centered(
-                px,
-                y + 6. * s,
-                1.85 * s,
-                card,
-                if v == 0 { amber } else { fg },
-            );
-        }
-    }
-    b.rect(cx - 1.5 * s, y + 19. * s, 3. * s, 17. * s, amber);
-    b.rect(cx - 34. * s, y + 36. * s, 68. * s, 26. * s, dim);
-    b.text_centered(
-        cx,
-        y + 42. * s,
-        2. * s,
-        &format!("{:03}°", hdg.round() as i32 % 360),
-        fg,
-    );
-    let rx = w - x;
-    let grid = format!("XYZ  {:.0}  {:.0}  {:.0}", pos.x, pos.y, pos.z);
-    let tw = (grid.len() as f32 * 10.8 + 22.).max(216.) * s;
-    b.rect(rx - tw, y, tw, 28. * s, dim);
-    b.text_right(rx - 9. * s, y + 8. * s, 1.8 * s, &grid, fg);
+    let col = camera::accent(t, uav);
 
     // Center tactical crosshair + Mavic drift-lead drop ring.
     b.line(cx - 28.0, cy, cx - 8.0, cy, 1.5, col);
@@ -472,160 +357,41 @@ fn draw_uav_live_hud(
         }
     }
 
-    if let Some(ref tel) = t.uav_telemetry {
-        if kind == UavCameraKind::MavicGimbal && tel.remaining_drops > 0 {
-            // True 3D Mavic drift-lead projection onto ground (`pos + vel * tFall * 0.88`), fallback to heading-rotated screen offset.
-            let proj_lead = clip_from_rel.and_then(|m| {
-                let impact_x = uav.pos[0] + f64::from(uav.vel[0] * tel.drop_fall_time_s * 0.88);
-                let impact_y = uav.pos[1] - f64::from(tel.agl_altitude_m.max(1.0));
-                let impact_z = uav.pos[2] + f64::from(uav.vel[2] * tel.drop_fall_time_s * 0.88);
-                let rel = Vec3::new(
-                    (impact_x - f64::from(cam_sec[0]) * 16.0) as f32,
-                    (impact_y - f64::from(cam_sec[1]) * 16.0) as f32,
-                    (impact_z - f64::from(cam_sec[2]) * 16.0) as f32,
-                );
-                project_relative_to_screen(rel, m, w, h)
-            });
-            let (lx, ly) = proj_lead.unwrap_or_else(|| {
-                let cyaw = uav.yaw_rad.cos();
-                let syaw = uav.yaw_rad.sin();
-                let local_right = uav.vel[0] * cyaw - uav.vel[2] * syaw;
-                let local_fwd = -uav.vel[0] * syaw - uav.vel[2] * cyaw;
-                let dx = (local_right * tel.drop_fall_time_s * 0.88 * 2.2).clamp(-140.0, 140.0);
-                let dy = (-local_fwd * tel.drop_fall_time_s * 0.88 * 2.2).clamp(-110.0, 110.0);
-                (cx + dx, cy + dy)
-            });
-            b.arc(lx, ly, 16.0, 0.0, 360.0, 24, 1.6, [1.0, 0.78, 0.18, 0.92]);
-            b.text_centered(
-                lx,
-                ly + 22.0,
-                1.3,
-                &format!("TOF {:.1}S", tel.drop_fall_time_s),
-                [1.0, 0.86, 0.42, 0.90],
+    if let Some(ref tel) = t.uav_telemetry
+        && kind == UavCameraKind::MavicGimbal
+        && tel.remaining_drops > 0
+    {
+        // True 3D Mavic drift-lead projection onto ground (`pos + vel * tFall * 0.88`), fallback to heading-rotated screen offset.
+        let proj_lead = clip_from_rel.and_then(|m| {
+            let impact_x = uav.pos[0] + f64::from(uav.vel[0] * tel.drop_fall_time_s * 0.88);
+            let impact_y = uav.pos[1] - f64::from(tel.agl_altitude_m.max(1.0));
+            let impact_z = uav.pos[2] + f64::from(uav.vel[2] * tel.drop_fall_time_s * 0.88);
+            let rel = Vec3::new(
+                (impact_x - f64::from(cam_sec[0]) * 16.0) as f32,
+                (impact_y - f64::from(cam_sec[1]) * 16.0) as f32,
+                (impact_z - f64::from(cam_sec[2]) * 16.0) as f32,
             );
-        }
-
-        let spd = uav.vel[0].hypot(uav.vel[2]) * 3.6;
-        b.rect(rx - 236. * s, y + 33. * s, 236. * s, 28. * s, dim);
-        b.text_right(
-            rx - 10. * s,
-            y + 41. * s,
-            1.8 * s,
-            &format!("{:.0} М   {:.0} КМ/Ч", tel.agl_altitude_m.max(0.), spd),
-            fg,
+            project_relative_to_screen(rel, m, w, h)
+        });
+        let (lx, ly) = proj_lead.unwrap_or_else(|| {
+            let cyaw = uav.yaw_rad.cos();
+            let syaw = uav.yaw_rad.sin();
+            let local_right = uav.vel[0] * cyaw - uav.vel[2] * syaw;
+            let local_fwd = -uav.vel[0] * syaw - uav.vel[2] * cyaw;
+            let dx = (local_right * tel.drop_fall_time_s * 0.88 * 2.2).clamp(-140.0, 140.0);
+            let dy = (-local_fwd * tel.drop_fall_time_s * 0.88 * 2.2).clamp(-110.0, 110.0);
+            (cx + dx, cy + dy)
+        });
+        b.arc(lx, ly, 16.0, 0.0, 360.0, 24, 1.6, [1.0, 0.78, 0.18, 0.92]);
+        b.text_centered(
+            lx,
+            ly + 22.0,
+            1.3,
+            &format!("TOF {:.1}S", tel.drop_fall_time_s),
+            [1.0, 0.86, 0.42, 0.90],
         );
-        let link = if tel.fiber_optic {
-            "КАБЕЛЬ"
-        } else {
-            "СВЯЗЬ"
-        };
-        let battery_y = h - if kind == UavCameraKind::FpvQuad {
-            220. * s
-        } else {
-            130. * s
-        };
-        for (idx, (caption, amount)) in [(link, tel.link_q), ("ЗАРЯД", tel.battery_ratio)]
-            .into_iter()
-            .enumerate()
-        {
-            let v = amount.clamp(0., 1.);
-            let tone = if v < 0.17 {
-                [1., 0.34, 0.2, 1.]
-            } else if v < 0.35 {
-                amber
-            } else {
-                col
-            };
-            let yy = battery_y + idx as f32 * 36. * s;
-            b.rect(x, yy, 206. * s, 32. * s, dim);
-            b.text(x + 9. * s, yy + 6. * s, 1.8 * s, caption, fg);
-            b.text_right(
-                x + 198. * s,
-                yy + 6. * s,
-                1.8 * s,
-                &format!("{:.0}%", 100. * v),
-                tone,
-            );
-            for k in 0..20 {
-                b.rect(
-                    x + (9. + k as f32 * 9.5) * s,
-                    yy + 23. * s,
-                    8. * s,
-                    4. * s,
-                    if (k as f32) < v * 20. {
-                        tone
-                    } else {
-                        [0.41, 0.5, 0.41, 0.6]
-                    },
-                );
-            }
-        }
-        let status = if tel.fiber_optic {
-            format!("КАБЕЛЬ {:.0} М", tel.fiber_used_m)
-        } else {
-            format!("ПОМЕХИ {:.0}%", 100. * tel.jammer_intensity)
-        };
-        b.rect(rx - 236. * s, y + 66. * s, 236. * s, 26. * s, dim);
-        b.text_right(
-            rx - 9. * s,
-            y + 73. * s,
-            1.65 * s,
-            &format!("{}   ОСТ. {}", status, tel.remaining_drops),
-            if tel.jammer_intensity > 0.35 {
-                amber
-            } else {
-                col
-            },
-        );
-        if tel.optical_lock_vehicle_id != 0 {
-            b.rect(
-                cx - 118. * s,
-                y + 74. * s,
-                236. * s,
-                24. * s,
-                [0.15, 0.045, 0.018, 0.84],
-            );
-            b.text_centered(
-                cx,
-                y + 80. * s,
-                1.64 * s,
-                &format!("ФИКСАЦИЯ #{}", tel.optical_lock_vehicle_id),
-                amber,
-            );
-        }
-        if kind == UavCameraKind::FpvQuad {
-            for (bx, stick) in [(x, t.uav_stick_left), (rx - 78. * s, t.uav_stick_right)] {
-                let by = h - 142. * s;
-                b.rect(bx, by, 78. * s, 78. * s, dim);
-                b.rect_outline(bx, by, 78. * s, 78. * s, s, col);
-                b.rect(bx + 39. * s, by, s, 78. * s, [0.58, 0.72, 0.59, 0.48]);
-                b.rect(bx, by + 39. * s, 78. * s, s, [0.58, 0.72, 0.59, 0.48]);
-                b.rect(
-                    bx + (35. + stick[0].clamp(-1., 1.) * 32.) * s,
-                    by + (35. - stick[1].clamp(-1., 1.) * 32.) * s,
-                    8. * s,
-                    8. * s,
-                    amber,
-                );
-            }
-        }
     }
-    let hint = match kind {
-        UavCameraKind::FpvQuad => {
-            if t.uav_motors_armed {
-                "[I] ВЫХОД    FPV   /   АКТИВЕН"
-            } else {
-                "[I] ВЫХОД    FPV   /   ОЖИДАНИЕ"
-            }
-        }
-        UavCameraKind::MavicGimbal | UavCameraKind::PumaGimbal => {
-            "[I] ВЫХОД    [Z] МАСШТАБ    [K] ТЕПЛОВИЗОР"
-        }
-        _ => "[I] ВЫХОД    [Z] МАСШТАБ",
-    };
-    let strip = (hint.chars().count() as f32 * 10.2 + 32.) * s;
-    b.rect(cx - strip * 0.5, h - 52. * s, strip, 28. * s, dim);
-    b.text_centered(cx, h - 44. * s, 1.7 * s, hint, fg);
+    camera::draw_panels(b, t, uav, w, h);
 }
 
 fn project_world_pt(
@@ -705,6 +471,37 @@ fn fitted_font(label: &str, preferred: f32, width: f32) -> f32 {
     preferred.min(width.max(1.) / (6. * label.chars().count().max(1) as f32))
 }
 
+// Conserve the real hit boxes. Split captions at a word boundary before
+// resorting to a font smaller than the native 5x7 bitmap.
+fn map_caption(b: &mut HudBatch, rect: UiRect, label: &str, preferred: f32, color: [f32; 4]) {
+    let cx = rect.x + rect.w * 0.5;
+    let cy = rect.y + rect.h * 0.5;
+    let scale = fitted_font(label, preferred, rect.w);
+    if scale >= 1.0 {
+        b.text_centered(cx, cy - 3.5 * scale, scale, label, color);
+        return;
+    }
+    let len = label.chars().count();
+    let split = label
+        .char_indices()
+        .enumerate()
+        .filter(|(_, (_, ch))| *ch == ' ')
+        .min_by_key(|(i, _)| i.abs_diff(len / 2))
+        .map(|(_, (i, _))| i)
+        .or_else(|| label.char_indices().nth(len.div_ceil(2)).map(|(i, _)| i));
+    if let Some((a, z)) = split.and_then(|idx| label.split_at_checked(idx)) {
+        let rows = [a.trim_end(), z.trim_start()];
+        let scale = rows.iter().fold(preferred.min(rect.h / 17.), |s, row| {
+            fitted_font(row, s, rect.w)
+        });
+        for (text, offset) in rows.into_iter().zip([-8., 1.]) {
+            b.text_centered(cx, cy + offset * scale, scale, text, color);
+        }
+    } else {
+        b.text_centered(cx, cy - 3.5 * scale, scale, label, color);
+    }
+}
+
 fn draw_tactical_button(
     b: &mut HudBatch,
     rect: UiRect,
@@ -732,6 +529,8 @@ fn draw_tactical_button(
             1.0,
         ];
     }
+    // Saturated lines in the map must not bleed into the bitmap captions.
+    bg[3] = 1.;
     let chamfer = (rect.h * 0.18).clamp(3.0, 6.0);
     b.chamfered_panel(rect.x, rect.y, rect.w, rect.h, chamfer, bg, border, 1.4);
 
@@ -760,8 +559,8 @@ fn draw_tactical_button(
             TAC_CREAM_MUTED
         };
         b.text_centered(
-            cx,
-            rect.y + rect.h - 11.5,
+            cx.round(),
+            (rect.y + rect.h - 11.5).round(),
             fitted_font(sub_or_hint, 1., rect.w - 4.),
             sub_or_hint,
             hint_col,
@@ -1513,7 +1312,9 @@ fn draw_artillery_tactical_map(
     let conv_pct = sol_ref
         .map(|s| ((1.0 - s.aim_bloom.clamp(0.0, 1.0)) * 100.0).round() as u32)
         .unwrap_or(100);
-    let state_word = if !feasible {
+    let state_word = if sol_ref.is_none() {
+        "—"
+    } else if !feasible {
         "НЕТ РЕШ."
     } else if caps.reload_progress < 0.99 && caps.mlrs_mode == MlrsFireMode::None {
         "ПЕРЕЗАР."
@@ -1527,18 +1328,6 @@ fn draw_artillery_tactical_map(
     } else {
         format!("{dist_m:.0}М  {state_word}")
     };
-    let tag_w = ret_tag.chars().count() as f32 * 7.8 + 16.0;
-    b.chamfered_panel(
-        rx - tag_w * 0.5,
-        ry + 20.0,
-        tag_w,
-        20.0,
-        4.0,
-        TAC_OLIVE_DARK,
-        ret_col,
-        1.2,
-    );
-    b.text_centered(rx, ry + 25.0, 1.15, &ret_tag, TAC_CREAM);
 
     // 5. Platform-specific pattern overlays: Grad Area circle, Grad Line A->B, HIMARS numbered pins!
     if caps.mlrs_mode == MlrsFireMode::AreaCreepingSalvo {
@@ -1660,18 +1449,26 @@ fn draw_artillery_tactical_map(
     let hdr_w = (hdr_txt.chars().count() as f32 * 8.8 + 36.0)
         .max(360.0)
         .min((w - 24.0).max(1.0));
+    let mut backing = TAC_OLIVE_BG;
+    backing[3] = 1.;
     b.chamfered_panel(
         (w - hdr_w) * 0.5,
         10.0,
         hdr_w,
         30.0,
         6.0,
-        TAC_OLIVE_BG,
+        backing,
         TAC_OLIVE_BORDER,
         1.5,
     );
-    let scale = fitted_font(&hdr_txt, 1.35, hdr_w - 16.);
-    b.text_centered(cx, 25.0 - 3.5 * scale, scale, &hdr_txt, TAC_CREAM);
+    let title_w = hdr_w - 16.;
+    map_caption(
+        b,
+        UiRect::new(cx - title_w * 0.5, 10., title_w, 30.),
+        &hdr_txt,
+        1.35,
+        TAC_CREAM,
+    );
 
     let top_chips = build_artillery_top_chips(w, caps, t.arty_fire_mode);
     for chip in &top_chips {
@@ -1698,6 +1495,28 @@ fn draw_artillery_tactical_map(
         sol_ref,
     );
 
+    // Keep the caption in the map area, clear of the header and status banner.
+    let header_end = top_chips
+        .iter()
+        .map(|chip| chip.rect.y + chip.rect.h)
+        .fold(40., f32::max);
+    let banner_top = bar_rect.y - 28.;
+    let tag_w = ret_tag.chars().count() as f32 * 7.8 + 16.;
+    let tag_y = if ry + 44. <= banner_top {
+        ry + 20.
+    } else {
+        ry - 40.
+    };
+    if tag_y >= header_end + 4.
+        && tag_y + 24. <= banner_top
+        && (0.0..=w).contains(&rx)
+        && tag_w + 8. <= w
+    {
+        let tag_x = (rx - tag_w * 0.5).clamp(4., w - tag_w - 4.);
+        b.chamfered_panel(tag_x, tag_y, tag_w, 20., 4., TAC_OLIVE_DARK, ret_col, 1.2);
+        b.text_centered(tag_x + tag_w * 0.5, tag_y + 5., 1.15, &ret_tag, TAC_CREAM);
+    }
+
     if let Some(reason) = artillery_disabled_reason(
         caps,
         t.arty_fire_mode,
@@ -1709,7 +1528,7 @@ fn draw_artillery_tactical_map(
             .max(220.0)
             .min(bar_rect.w);
         let rx0 = (w - rw) * 0.5;
-        let ry0 = bar_rect.y - 28.0;
+        let ry0 = banner_top;
         b.chamfered_panel(
             rx0,
             ry0,
@@ -1744,8 +1563,14 @@ fn draw_artillery_tactical_map(
             TAC_OLIVE_BORDER,
             1.1,
         );
-        let scale = fitted_font(&info, 1.05, iw - 12.);
-        b.text_centered(cx, iy + 10.0 - 3.5 * scale, scale, &info, TAC_CREAM_MUTED);
+        let width = iw - 12.;
+        map_caption(
+            b,
+            UiRect::new(cx - width * 0.5, iy, width, 20.),
+            &info,
+            1.05,
+            TAC_CREAM_MUTED,
+        );
     }
 
     b.chamfered_panel(
@@ -1760,7 +1585,44 @@ fn draw_artillery_tactical_map(
     );
     for btn in &bar_btns {
         let hovered = t.arty_cursor_px.is_some_and(|p| btn.rect.contains(p));
-        draw_tactical_button(b, btn.rect, &btn.label, &btn.key_hint, btn.style, hovered);
+        let r = btn.rect;
+        if fitted_font(&btn.label, 1., r.w - 6.) >= 1.
+            && fitted_font(&btn.key_hint, 1., r.w - 4.) >= 1.
+        {
+            draw_tactical_button(b, r, &btn.label, &btn.key_hint, btn.style, hovered);
+            continue;
+        }
+        draw_tactical_button(b, r, "", "", btn.style, hovered);
+        let ink = if btn.style == UiBtnStyle::PrimaryAmber {
+            TAC_DARK_TEXT
+        } else {
+            TAC_CREAM
+        };
+        let hint = btn.key_hint.as_str();
+        let height = if hint.is_empty() { r.h } else { r.h - 10. };
+        // A 6 px advance includes the final blank pixel. Leave one pixel
+        // between the actual 5 px glyphs and each edge on compressed buttons.
+        map_caption(
+            b,
+            UiRect::new(r.x + 1., r.y, r.w - 1., height),
+            &btn.label,
+            1.,
+            ink,
+        );
+        if !hint.is_empty() {
+            let hint = if hint == "ПРОБЕЛ" && r.w < 40. {
+                "ПРБ"
+            } else {
+                hint
+            };
+            b.text_centered(
+                (r.x + r.w * 0.5).round(),
+                (r.y + r.h - 10.).round(),
+                1.,
+                hint,
+                ink,
+            );
+        }
     }
 }
 
@@ -2172,6 +2034,9 @@ fn draw_mag_packing_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h:
         [0.80, 0.86, 0.82, 0.90],
     );
 }
+
+#[cfg(test)]
+mod screen_tests;
 
 #[cfg(test)]
 mod tests {
