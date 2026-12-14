@@ -1,15 +1,18 @@
 use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
 use bevy::prelude::*;
+use bevy::render::render_asset::RenderAssets;
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
+use bevy::render::texture::GpuImage;
 use bevy::render::view::ViewTarget;
 use bevy::render::{ExtractSchedule, MainWorld, RenderApp};
+use bevy::render::{Render, RenderSystems};
 use bytemuck::{Pod, Zeroable};
 use glam::Mat4;
-use mcrs_minecraft_render::sky::ExtractedSky;
+use mcrs_minecraft_render::sky::{ExtractedSky, SkyEffects};
 use mcrs_minecraft_render::{CameraOrigin, DeferredFrame, FrameView, WorldPass};
 
 use crate::render::atmosphere::Sector0AtmosphereState;
-use crate::render::config::{OpticsMode, Sector0RenderConfig};
+use crate::render::config::{OpticsMode, Sector0RenderConfig, Sector0ShaderPreset};
 use crate::render::depth_copy::Sector0DepthCopy;
 use crate::render::light_cluster::{GpuLightCluster, MAX_LIGHTS_PER_TILE, run_light_cull};
 use crate::render::shadow_pass::ShadowAtlasGpu;
@@ -26,6 +29,9 @@ struct HdrLightingUniforms {
     fog_color_density: [f32; 4],
     fog_params: [f32; 4],
     feed_horizon: [f32; 4],
+    stars: [f32; 4],
+    cover: [f32; 4],
+    moon: [f32; 4],
 }
 
 /// Fade before the rectangular edge of the streamed world in either palette.
@@ -91,6 +97,7 @@ pub(crate) struct ExtractedHdrEnv {
     view_distance_chunks: f32,
     tactical_overhead_active: bool,
     live_feed: bool,
+    stars: [f32; 4],
 }
 
 #[derive(Resource)]
@@ -116,6 +123,39 @@ impl ExtractedHdrEnv {
         !self.config.optics.is_active()
     }
 }
+
+/// xy rotates the direction into the same celestial frame as the native sky.
+/// z tracks the dimension's own twilight curve. The clock may be paused.
+fn night_sky(cfg: &Sector0RenderConfig, angles: [f32; 4], rain: f32) -> Option<[f32; 4]> {
+    let [_, _, angle, light] = angles;
+    if cfg.optics.is_active() || !angle.is_finite() || !light.is_finite() || !rain.is_finite() {
+        return None;
+    }
+    let level = match cfg.preset {
+        Sector0ShaderPreset::Off => return None,
+        Sector0ShaderPreset::Low => 1.,
+        Sector0ShaderPreset::Medium => 2.,
+        Sector0ShaderPreset::High => 3.,
+    };
+    let (sin, cos) = angle.sin_cos();
+    let visibility = (light / 0.6).clamp(0., 1.).powi(2) * (1. - rain.clamp(0., 1.)).powi(2);
+    Some([cos, sin, visibility, level])
+}
+
+// The renderer extracts a fresh copy each frame. Skip the native star draw
+// only while replacing it, retaining all other sky layers and the Off path.
+fn prepare_night_sky(mut env: ResMut<ExtractedHdrEnv>, sky: Option<ResMut<ExtractedSky>>) {
+    env.stars = [0.; 4];
+    let Some(mut sky) = sky else { return };
+    if env.world_shown
+        && sky.effects.contains(SkyEffects::STARS)
+        && let Some(field) = night_sky(&env.config, sky.uniform.angles, env.rain)
+    {
+        env.stars = field;
+        sky.uniform.angles[3] = 0.;
+    }
+}
+
 impl Plugin for Sector0HdrLightingPlugin {
     fn build(&self, app: &mut App) {
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
@@ -123,6 +163,7 @@ impl Plugin for Sector0HdrLightingPlugin {
         };
         render_app
             .init_resource::<ExtractedHdrEnv>()
+            .add_systems(Render, prepare_night_sky.before(RenderSystems::Prepare))
             .add_systems(ExtractSchedule, extract_hdr_env)
             .add_systems(
                 Core3d,
@@ -220,6 +261,7 @@ fn create_hdr_lighting_pipeline(device: &wgpu::Device) -> HdrLightingPipeline {
                 count: None,
             },
             tex_2d(6, true),
+            tex_2d(8, false),
             wgpu::BindGroupLayoutEntry {
                 binding: 7,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -342,6 +384,7 @@ pub(crate) fn run_hdr_lighting(
     frame: Option<Res<DeferredFrame>>,
     frame_view: Option<Res<FrameView>>,
     sky: Option<Res<ExtractedSky>>,
+    images: Res<RenderAssets<GpuImage>>,
     depth_copy: Option<Res<Sector0DepthCopy>>,
     shadow_atlas: Option<Res<ShadowAtlasGpu>>,
     light_cluster: Option<Res<GpuLightCluster>>,
@@ -441,7 +484,37 @@ pub(crate) fn run_hdr_lighting(
         | (strategic_map_flag << 1)
         | (u32::from(env.field_lighting()) << 2);
 
+    let cloud_image = sky
+        .as_deref()
+        .filter(|s| s.effects.contains(SkyEffects::CLOUDS))
+        .and_then(|s| images.get(s.clouds));
+    // Keep block precision for the cloud mask at large world coordinates.
+    let mut cover = [0.; 4];
+    let mut moon = [0.; 4];
+    if let Some(sky) = sky.as_deref() {
+        let (s, c) = sky.uniform.angles[1].sin_cos();
+        moon = [-s, c, 0., 0.];
+        if let Some(img) = cloud_image {
+            let sec = frame_view.camera_section;
+            let off = frame_view.camera_offset;
+            let [height, drift, range, _] = sky.uniform.cloud;
+            let periodic = |n: i32, delta: f32, drift: f32, dimension: u32| {
+                (f64::from(n) * 16. + f64::from(delta) + f64::from(drift))
+                    .rem_euclid(12. * f64::from(dimension.max(1))) as f32
+            };
+            cover = [
+                periodic(sec.x, off.x, drift, img.texture_descriptor.size.width),
+                periodic(sec.z, off.z, 3.96, img.texture_descriptor.size.height),
+                height - (sec.y as f32 * 16. + off.y),
+                range,
+            ];
+        }
+    }
+
     let u = HdrLightingUniforms {
+        stars: env.stars,
+        cover,
+        moon,
         relative_from_clip: rel_from_clip.to_cols_array_2d(),
         camera_offset_time: [
             frame_view.camera_offset.x,
@@ -514,6 +587,12 @@ pub(crate) fn run_hdr_lighting(
                 binding: 7,
                 resource: wgpu::BindingResource::Sampler(&pipe.sampler),
             },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: wgpu::BindingResource::TextureView(
+                    cloud_image.map_or(target.main_texture_view(), |img| &img.texture_view),
+                ),
+            },
         ],
     });
 
@@ -571,6 +650,33 @@ pub(crate) fn run_hdr_lighting(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn night_sky_follows_the_world_clock_and_fades_without_randomness() {
+        let cfg = Sector0RenderConfig::default();
+        let angles = [3., 0., 0.8, 0.6];
+        let field = night_sky(&cfg, angles, 0.).unwrap();
+        assert!((field[0] - 0.8_f32.cos()).abs() < 1e-5);
+        assert!((field[1] - 0.8_f32.sin()).abs() < 1e-5);
+        assert!(field[2] > 0.8);
+        let dusk = night_sky(&cfg, [3., 0., 0.8, 0.3], 0.).unwrap();
+        assert!((dusk[2] - 0.25).abs() < 0.001);
+        let cloudy = night_sky(&cfg, angles, 0.5).unwrap();
+        assert!(cloudy[2] < field[2] && cloudy[2] > 0.);
+        assert_eq!(night_sky(&cfg, angles, 1.).unwrap()[2], 0.);
+        assert_eq!(night_sky(&cfg, [0.; 4], 0.).unwrap()[2], 0.);
+        for invalid in [f32::NAN, f32::INFINITY] {
+            assert!(night_sky(&cfg, [0., 0., invalid, 0.5], 0.).is_none());
+        }
+        let mut mode = cfg;
+        mode.preset = Sector0ShaderPreset::Medium;
+        assert!(night_sky(&mode, angles, 0.).unwrap()[3] < field[3]);
+        mode.preset = Sector0ShaderPreset::Off;
+        assert!(night_sky(&mode, angles, 0.).is_none());
+        mode = cfg;
+        mode.optics = OpticsMode::FlirWhiteHot;
+        assert!(night_sky(&mode, angles, 0.).is_none());
+    }
 
     #[test]
     fn wet_stone_outlasts_the_rain_but_not_the_dry_interval() {

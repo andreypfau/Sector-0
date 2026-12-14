@@ -8,6 +8,9 @@ struct HdrLightingUniforms {
     fog_color_density: vec4<f32>,  // rgb = linear fog horizon tint, w = base fog density (0 = off)
     fog_params: vec4<f32>,         // x = cam_world_y, y = ground_mist_base_y, z = rain, w = combat_haze
     feed_horizon: vec4<f32>,       // xy = horizontal haze start/end in blocks
+    stars: vec4<f32>,              // rotation, star brightness and quality
+    cover: vec4<f32>,              // camera xz with cloud drift, height above camera, range
+    moon: vec4<f32>,               // moon direction
 };
 
 struct ShadowAtlasUniforms {
@@ -34,6 +37,7 @@ struct DynamicLightGpu {
 @group(0) @binding(5) var depth_tex: texture_depth_2d;
 @group(0) @binding(6) var sky_view_tex: texture_2d<f32>;
 @group(0) @binding(7) var linear_sampler: sampler;
+@group(0) @binding(8) var sky_clouds: texture_2d<f32>;
 
 @group(1) @binding(0) var shadow_atlas: texture_depth_2d;
 @group(1) @binding(1) var shadow_cmp: sampler_comparison;
@@ -277,6 +281,136 @@ fn eval_single_light(
     return contrib;
 }
 
+// The cell lives on a cube around the celestial sphere. No frame counter,
+// pixel coordinate, world seed change or translation enters the star hash.
+fn sky_hash(cell: vec3<i32>) -> u32 {
+    let v = bitcast<vec3<u32>>(cell);
+    var n = (v.x * 1597334677u) ^ (v.y * 3812015801u) ^ (v.z * 2798796415u);
+    n = (n ^ (n >> 16u)) * 2246822519u;
+    return n ^ (n >> 13u);
+}
+
+fn dust_sample(p: vec3<i32>) -> f32 {
+    return f32(sky_hash(p) & 255u) / 255.0;
+}
+
+fn sky_dust(p: vec3<f32>) -> f32 {
+    let a = vec3<i32>(floor(p));
+    let f = smoothstep(vec3<f32>(0.0), vec3<f32>(1.0), fract(p));
+    let x = vec3<i32>(1,0,0);
+    let y = vec3<i32>(0,1,0);
+    let b = a + vec3<i32>(0,0,1);
+    let lo = mix(mix(dust_sample(a), dust_sample(a+x), f.x), mix(dust_sample(a+y), dust_sample(a+x+y), f.x), f.y);
+    let hi = mix(mix(dust_sample(b), dust_sample(b+x), f.x), mix(dust_sample(b+y), dust_sample(b+x+y), f.x), f.y);
+    return mix(lo, hi, f.z);
+}
+
+// Intersect the actual moving cloud layer, including the sides of each voxel.
+// Only upward rays with a visible star or dust to draw reach this function.
+fn clear_sky(ray: vec3<f32>) -> f32 {
+    if (u.cover.w <= 0.0 || u.cover.z <= -4.0) { return 1.0; }
+    let bottom = max(u.cover.z, 0.0);
+    // The sky pass interpolates a world-space quad, while here we reconstruct
+    // a ray. Cover sub-pixel rounding at entry, exit and shared voxel corners.
+    let margin = 0.02;
+    let t = max(0.0, bottom / ray.y - margin);
+    if (t >= u.cover.w) { return 1.0; }
+    let a = (u.cover.xy + ray.xz * t) / 12.0;
+    let leave = min((u.cover.z + 4.0) / ray.y + margin, u.cover.w);
+    let end = (u.cover.xy + ray.xz * leave) / 12.0;
+    let mask = vec2<i32>(textureDimensions(sky_clouds)) - 1;
+    var cell = vec2<i32>(floor(a));
+    let last = vec2<i32>(floor(end));
+    let step_dir = vec2<i32>(sign(ray.xz));
+    let per = vec2<f32>(12.0) / max(abs(ray.xz), vec2<f32>(0.00001));
+    var gap = select(fract(a), 1.0 - fract(a), ray.xz > vec2<f32>(0.0)) * per;
+    // At the lower elevation cutoff a ray crosses at most 8 boundaries.
+    for (var i = 0; i < 10; i++) {
+        if (textureLoad(sky_clouds, cell & mask, 0).a >= 0.0392) { return 0.0; }
+        if (all(cell == last)) { break; }
+        if (abs(gap.x - gap.y) < margin && all(cell != last)) {
+            let other = cell + select(vec2<i32>(step_dir.x, 0), vec2<i32>(0, step_dir.y), gap.x < gap.y);
+            if (textureLoad(sky_clouds, other & mask, 0).a >= 0.0392) { return 0.0; }
+        }
+        if (gap.x < gap.y) {
+            gap.x += per.x;
+            cell.x += step_dir.x;
+        } else {
+            gap.y += per.y;
+            cell.y += step_dir.y;
+        }
+    }
+    return 1.0;
+}
+
+fn night_emission(uv: vec2<f32>) -> vec3<f32> {
+    let p = u.relative_from_clip * vec4<f32>(uv * vec2<f32>(2.0,-2.0) + vec2<f32>(-1.0,1.0), 0.0, 1.0);
+    let dir = p.xyz - u.camera_offset_time.xyz * p.w;
+    let ray = normalize(dir);
+    if (ray.y <= 0.08) { return vec3<f32>(0.0); }
+    let moon_clear = 1.0 - smoothstep(0.983, 0.997, dot(ray, u.moon.xyz));
+    let sky = u.stars.z * smoothstep(0.08, 0.34, ray.y) * moon_clear;
+    if (sky < 0.0001) { return vec3<f32>(0.0); }
+
+    let c = u.stars.x;
+    let s = u.stars.y;
+    let d = vec3<f32>(ray.z, c * ray.y - s * ray.x, -s * ray.y - c * ray.x);
+    let major = max(max(abs(d.x), abs(d.y)), abs(d.z));
+    var q = d.xy;
+    var face = select(51, 52, d.z > 0.0);
+    if (abs(d.x) == major) {
+        q = d.yz;
+        face = select(53, 54, d.x > 0.0);
+    } else if (abs(d.y) == major) {
+        q = d.zx;
+        face = select(55, 56, d.y > 0.0);
+    }
+    let grid = atan(q / major) * 48.3831 + 38.0;
+    let cell = vec2<i32>(floor(grid));
+    let h = sky_hash(vec3<i32>(cell,face));
+    let random = vec2<f32>(f32(h & 255u),f32((h >> 8u) & 255u)) / 255.0;
+    let offset = abs(fract(grid) - (0.18 + 0.64 * random));
+    let plane = dot(d, normalize(vec3<f32>(0.45, -0.58, 0.68)));
+    var field = vec3<f32>(0.0);
+    var density = select(0.14, 0.069, u.stars.w < 1.5);
+    if (u.stars.w >= 1.5) {
+        let group = cell / 7;
+        let cluster = sky_hash(vec3<i32>(group,face+100));
+        if ((cluster & 63u) < 3u) {
+            let r = length(vec2<f32>(cell - group * 7) - 3.0);
+            density += (1.0 - smoothstep(0.3, 3.7, r)) * 0.66;
+        }
+    }
+    if (u.stars.w > 2.5 && abs(plane) < 0.32) {
+        // A faint, broken lane of light with an irregular darker centre.
+        let broad = sky_dust(d * 10.0);
+        let fine = sky_dust(d * 41.0);
+        let latitude = abs(plane + (broad - 0.5) * 0.095);
+        let band = (1.0 - smoothstep(0.02, 0.27, latitude)) * (0.33 + 0.67 * broad);
+        let split = smoothstep(0.003, 0.05, latitude) * 0.63 + 0.37;
+        let dust = band * split * (0.22 + 0.78 * fine);
+        field = vec3<f32>(0.016, 0.022, 0.034) * dust;
+        density += dust * 0.78;
+    }
+    if (f32(h >> 24u) < density * 256.0) {
+        let rank = f32((h >> 16u) & 255u) / 255.0;
+        let bright = rank * rank * rank;
+        // A square silhouette with a one-pixel coverage ramp. Account for
+        // projection and zoom instead of rounding the point to the screen.
+        let dy = u.relative_from_clip[1];
+        let pixel = length(dy.xyz - dy.w * u.camera_offset_time.xyz) * 96.7662
+            / (f32(u.viewport_tiles.y) * length(dir));
+        let footprint = max(vec2<f32>(pixel) / sqrt(major * major + q * q), vec2<f32>(0.0001));
+        let half_size = 0.032 + 0.061 * bright;
+        let edge = clamp((half_size - offset) / footprint + 0.5, vec2<f32>(0.0), vec2<f32>(1.0));
+        let tint = mix(vec3<f32>(0.62,0.79,1.0), vec3<f32>(1.0,0.85,0.65), random.x);
+        field += tint * edge.x * edge.y * (0.042 + bright * 0.54);
+    }
+    if (max(field.x,field.z) < 0.0001) { return vec3<f32>(0.0); }
+    // Keep the low-energy dusk ramp, but expose small emitters before tone mapping.
+    return field * (6.0 * sky * clear_sky(ray));
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let dims = vec2<i32>(i32(u.viewport_tiles.x), i32(u.viewport_tiles.y));
@@ -307,6 +441,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             if (luma > 0.85) {
                 sky_lin = sky_lin * (1.0 + (luma - 0.85) * 4.0);
             }
+        }
+        if (u.stars.z > 0.0001 && !strategic_map) {
+            sky_lin += night_emission(in.uv);
         }
         return vec4<f32>(sky_lin, 1.0);
     }
