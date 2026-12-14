@@ -154,6 +154,7 @@ struct ExtractedHudState {
     infantry_med_selected_zone: usize,
     infantry_med_zone_explicit: bool,
     infantry_med_inspect: Option<MedicalInspectSnapshotMsg>,
+    infantry_med_preparing: bool,
     infantry_med_motion: Option<(usize, f32, f32)>,
     foot: Option<hotbar::FootHud>,
     hotbar_slots: [Option<HotbarSlotVisual>; 9],
@@ -200,6 +201,7 @@ impl Default for ExtractedHudState {
             infantry_med_selected_zone: 1,
             infantry_med_zone_explicit: false,
             infantry_med_inspect: None,
+            infantry_med_preparing: false,
             infantry_med_motion: None,
             foot: None,
             hotbar_slots: std::array::from_fn(|_| None),
@@ -457,9 +459,11 @@ fn extract_hud_state(
                     && state.infantry_med_inspect.is_none();
             state.infantry_med_selected_zone = inf.med_selected_zone;
             state.infantry_med_zone_explicit = inf.med_zone_explicit;
-            state.infantry_med_motion = local_pid
-                .and_then(|pid| world_state.medical_pose(pid))
-                .map(|a| (a.zone as usize, a.progress_01, a.weight_01));
+            let motion = local_pid.and_then(|pid| world_state.medical_pose(pid));
+            state.infantry_med_preparing =
+                motion.is_some_and(|a| preparing(a.progress_01, a.duration_ticks));
+            state.infantry_med_motion =
+                motion.map(|a| (a.zone as usize, a.progress_01, a.weight_01));
             // Keep selection and the inspected target alive. During the hold
             // only the compact progress strip belongs in front of the hands.
             if state.infantry_med_motion.is_some() {
@@ -2283,6 +2287,48 @@ fn create_hud_pipeline(
     }
 }
 
+// Show the authoritative selection during the initial opening clip. This is
+// part of the server timeline, never an extra wait on the local clock.
+fn preparing(progress: f32, duration_ticks: u16) -> bool {
+    progress * f32::from(duration_ticks) < 8.
+}
+
+fn injury_label(kinds: impl IntoIterator<Item = u8>, mask: u8) -> String {
+    use sector0_medical::{
+        DRESS_BANDAGE, DRESS_PLASTER, DRESS_SPLINT, DRESS_STAPLES, DRESS_TAMPONADE,
+        DRESS_TOURNIQUET,
+    };
+    let mut count = 0;
+    let top = kinds
+        .into_iter()
+        .inspect(|_| count += 1)
+        .min_by_key(|k| match k {
+            1 => 0,
+            0 => 1,
+            _ => *k,
+        });
+    let text = match top {
+        Some(1) => "СИЛ. КРОВЬ",
+        Some(0) => "КРОВОТЕЧ.",
+        Some(2) => "ПЕРЕЛОМ",
+        Some(3) => "ОСКОЛОК",
+        Some(4) => "ОЖОГ",
+        Some(_) => "РАНА",
+        None if mask & DRESS_TOURNIQUET != 0 => "ЖГУТ",
+        None if mask & DRESS_SPLINT != 0 => "ШИНА",
+        None if mask & DRESS_STAPLES != 0 => "СКОБЫ",
+        None if mask & DRESS_TAMPONADE != 0 => "ТАМПОНАДА",
+        None if mask & DRESS_BANDAGE != 0 => "БИНТ",
+        None if mask & DRESS_PLASTER != 0 => "ПЛАСТЫРЬ",
+        None => "",
+    };
+    if count > 1 {
+        format!("{text} +{}", count - 1)
+    } else {
+        text.to_owned()
+    }
+}
+
 fn draw_infantry_hud_2d(
     b: &mut HudBatch,
     st: &ExtractedHudState,
@@ -2500,7 +2546,19 @@ fn draw_infantry_hud_2d(
             [0.74, 0.83, 0.60, alpha],
         );
         let text = zone_names.get(zone).copied().unwrap_or("ПОМОЩЬ");
-        b.text_centered(cx, y + 5., 1.24, text, [0.95, 0.94, 0.84, alpha]);
+        if st.infantry_med_preparing {
+            b.rect(cx - 74., y, 3., 20., [0.94, 0.78, 0.41, alpha]);
+            b.text_centered(cx, y + 4., 1.6, text, [1., 0.88, 0.59, alpha]);
+            b.text_centered(
+                cx,
+                y - 14.,
+                1.22,
+                "ОТПУСТИТЕ ПКМ ДЛЯ ОТМЕНЫ",
+                [0.98, 0.97, 0.89, alpha],
+            );
+        } else {
+            b.text_centered(cx, y + 5., 1.24, text, [0.95, 0.94, 0.84, alpha]);
+        }
     }
     if st.infantry_med_inspect_open {
         let pw = 360.0;
@@ -2533,17 +2591,21 @@ fn draw_infantry_hud_2d(
             }
             let (hp_str, col) = if st.infantry_med_inspect_waiting {
                 ("—".to_owned(), [0.72, 0.79, 0.72, 0.95])
-            } else if let Some(ref snap) = st.infantry_med_inspect {
-                let z = &snap.zones[i];
-                let w_cnt = z.wounds.len();
-                let c = if z.hp <= 0.01 {
-                    [1.0, 0.25, 0.22, 1.0]
-                } else if w_cnt > 0 {
-                    [1.0, 0.72, 0.22, 1.0]
+            } else if let Some(z) = st
+                .infantry_med_inspect
+                .as_ref()
+                .and_then(|s| s.zones.get(i))
+                .or_else(|| st.infantry_medical_detailed.as_ref()?.zones.get(i))
+            {
+                let status = injury_label(z.wounds.iter().map(|w| w.kind), z.dressings_mask);
+                let c = if z.hp <= 0.01 || z.wounds.iter().any(|w| w.kind == 1) {
+                    [1.0, 0.38, 0.29, 1.0]
+                } else if !z.wounds.is_empty() {
+                    [1.0, 0.75, 0.36, 1.0]
                 } else {
                     [0.72, 0.94, 0.78, 0.95]
                 };
-                (format!("{:.0}/{:.0}  РАН {}", z.hp, z.max_hp_cap, w_cnt), c)
+                (format!("{:.0}/{:.0}  {status}", z.hp, z.max_hp_cap), c)
             } else if let Some(ref m) = st.infantry_medical {
                 let z = m.zones[i];
                 let c = if z.hp <= 0.01 {
@@ -2900,6 +2962,20 @@ mod tests {
         assert!(glyph_index('я').is_some());
         assert!(glyph_index('Ё').is_some());
         assert!(glyph_index('°').is_some());
+    }
+
+    #[test]
+    fn treatment_preview_uses_server_ticks_and_status_fits_the_row() {
+        for duration in [24, 73, 100] {
+            assert!(preparing(7.5 / f32::from(duration), duration));
+            assert!(!preparing(8.5 / f32::from(duration), duration));
+        }
+        assert_eq!(injury_label([1, 0, 3], 0), "СИЛ. КРОВЬ +2");
+        assert_eq!(injury_label([2, 0], 0), "КРОВОТЕЧ. +1");
+        assert_eq!(injury_label([2], 0), "ПЕРЕЛОМ");
+        assert_eq!(injury_label([], 0), "");
+        assert_eq!(injury_label([], 1), "ПЛАСТЫРЬ");
+        assert!(injury_label([7; 255], 0).chars().count() <= 15);
     }
 
     #[test]

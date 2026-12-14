@@ -32,7 +32,8 @@ impl Plugin for Sector0InfantryPlugin {
             .init_resource::<InfantryControlState>()
             .add_systems(
                 PreUpdate,
-                camera::scale_zoom_input.after(bevy::input::InputSystems),
+                (camera::scale_zoom_input, control::reserve_inspection_digits)
+                    .after(bevy::input::InputSystems),
             )
             .add_systems(
                 Update,

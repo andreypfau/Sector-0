@@ -402,11 +402,66 @@ pub(super) fn climb_step(
     }
 }
 
+/// Consume the zone shortcut before mcrs reads hotbar digits in RunFixedMainLoop.
+/// Keep any held button state intact so that release still reaches the owner.
+fn capture_zone(keys: &mut ButtonInput<KeyCode>, inf: &mut InfantryControlState, locked: bool) {
+    if !inf.med_inspect_open {
+        return;
+    }
+    for (number, code) in [
+        KeyCode::Digit0,
+        KeyCode::Digit1,
+        KeyCode::Digit2,
+        KeyCode::Digit3,
+        KeyCode::Digit4,
+        KeyCode::Digit5,
+        KeyCode::Digit6,
+        KeyCode::Digit7,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if keys.clear_just_pressed(code) && !locked {
+            inf.med_zone_explicit = number != 0;
+            if let Some(idx) = number.checked_sub(1) {
+                inf.med_selected_zone = idx;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn reserve_inspection_digits(
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    mut inf: ResMut<InfantryControlState>,
+    screens: Option<Res<ScreenStack>>,
+    screen: Option<Res<Screen>>,
+    menu: Option<Res<crate::menu::Sector0MenuState>>,
+    tactical: TacticalInputGuard,
+    window: Query<&Window, With<PrimaryWindow>>,
+) {
+    if !inf.med_inspect_open
+        || screens.as_ref().is_some_and(|s| !s.is_empty())
+        || screen.as_deref().is_some_and(|s| *s != Screen::None)
+        || menu.as_deref().is_some_and(|m| m.visible || m.paused)
+        || tactical.captures_input()
+        || !window.iter().any(|w| w.focused)
+    {
+        return;
+    }
+    capture_zone(
+        &mut keys,
+        &mut inf,
+        buttons.pressed(MouseButton::Right) && !buttons.just_pressed(MouseButton::Right),
+    );
+}
+
 /// Polls infantry weapon, stance, parkour, tactical, NVG, and medical inputs when on foot.
 #[allow(clippy::too_many_arguments)]
 pub fn poll_infantry_controls(
     time: Res<Time>,
-    keys: Res<ButtonInput<KeyCode>>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
     buttons: Res<ButtonInput<MouseButton>>,
     mut look_lag: Local<super::sway::LookLag>,
     screens: Option<Res<ScreenStack>>,
@@ -722,58 +777,44 @@ pub fn poll_infantry_controls(
         }
     }
     let held_slot = world.selected_q.iter().next().map_or(0, |s| s.0);
-    if inf.med_inspect_open && !modal && focused {
-        if let Some(mut conn) = world.connections.iter_mut().next() {
-            for (idx, k) in [
-                KeyCode::Digit1,
-                KeyCode::Digit2,
-                KeyCode::Digit3,
-                KeyCode::Digit4,
-                KeyCode::Digit5,
-                KeyCode::Digit6,
-                KeyCode::Digit7,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if keys.just_pressed(k) {
-                    inf.med_selected_zone = idx;
-                    inf.med_zone_explicit = true;
-                }
-            }
-            if keys.just_pressed(KeyCode::Digit0) {
-                inf.med_zone_explicit = false;
-            }
-            if keys.just_pressed(KeyCode::ArrowRight) || keys.just_pressed(KeyCode::ArrowLeft) {
-                inf.med_selected_zone = (inf.med_selected_zone
-                    + if keys.just_pressed(KeyCode::ArrowLeft) {
-                        6
-                    } else {
-                        1
-                    })
-                    % 7;
-                inf.med_zone_explicit = true;
-            }
-            if keys.just_pressed(KeyCode::KeyF)
-                && inf.using.is_none()
-                && world_state.active_medical_session.is_none()
-            {
-                let prov_id =
-                    if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
-                        "canteen_water"
-                    } else {
-                        "mre_ration"
-                    };
-                let _ = send_sector0_client_message(
-                    &mut conn,
-                    &ClientMessage::ProvisionConsumeAction(ProvisionConsumeActionMsg {
-                        action: 0, // Start
-                        item_slot: held_slot,
-                        item_id: prov_id.to_owned(),
-                    }),
-                );
-                inf.using = Kind::from_id(prov_id).map(|k| Use::new(k, held_slot));
-            }
+    if inf.med_inspect_open
+        && !modal
+        && focused
+        && let Some(mut conn) = world.connections.iter_mut().next()
+    {
+        // The QA bridge can also inject a shortcut after PreUpdate.
+        let locked = world.medical.held.is_some();
+        capture_zone(&mut keys, &mut inf, locked);
+        if !locked
+            && (keys.just_pressed(KeyCode::ArrowRight) || keys.just_pressed(KeyCode::ArrowLeft))
+        {
+            inf.med_selected_zone = (inf.med_selected_zone
+                + if keys.just_pressed(KeyCode::ArrowLeft) {
+                    6
+                } else {
+                    1
+                })
+                % 7;
+            inf.med_zone_explicit = true;
+        }
+        if keys.just_pressed(KeyCode::KeyF)
+            && inf.using.is_none()
+            && world_state.active_medical_session.is_none()
+        {
+            let prov_id = if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
+                "canteen_water"
+            } else {
+                "mre_ration"
+            };
+            let _ = send_sector0_client_message(
+                &mut conn,
+                &ClientMessage::ProvisionConsumeAction(ProvisionConsumeActionMsg {
+                    action: 0, // Start
+                    item_slot: held_slot,
+                    item_id: prov_id.to_owned(),
+                }),
+            );
+            inf.using = Kind::from_id(prov_id).map(|k| Use::new(k, held_slot));
         }
     }
 
@@ -1485,6 +1526,15 @@ pub fn poll_infantry_controls(
     }
 }
 
+fn update_crosshair(visibility: &mut HudVisibility, owns: &mut bool, hide: bool) {
+    if hide {
+        *owns |= *visibility == HudVisibility::Shown;
+        *visibility = HudVisibility::Hidden;
+    } else if std::mem::take(owns) {
+        *visibility = HudVisibility::Shown;
+    }
+}
+
 /// Syncs infantry tactical flashlight/laser into `Sector0DynamicLights`/`Sector0VfxPool` and medical/optics/DoF into `Sector0RenderConfig`.
 #[allow(clippy::too_many_arguments)]
 pub fn sync_infantry_visuals_and_fx(
@@ -1512,21 +1562,20 @@ pub fn sync_infantry_visuals_and_fx(
         return;
     }
 
-    // Hide vanilla `+` crosshair cleanly while aiming down sights on foot.
+    let local_id = joined
+        .iter()
+        .next()
+        .and_then(|j| u32::try_from(j.player_id).ok());
     let first_person = camera
         .as_deref()
         .is_none_or(|m| *m == CameraMode::FirstPerson);
-    let want_hide = first_person && inf.ads_progress_01 > 0.35;
-    if want_hide {
-        if let Some(vis) = hud_vis.as_mut() {
-            vis.set_if_neq(HudVisibility::Hidden);
-        }
-        *hid_crosshair = true;
-    } else if *hid_crosshair {
-        if let Some(vis) = hud_vis.as_mut() {
-            vis.set_if_neq(HudVisibility::Shown);
-        }
-        *hid_crosshair = false;
+    if let Some(vis) = hud_vis.as_mut() {
+        let hide = inf.med_inspect_open
+            || (first_person && inf.ads_progress_01 > 0.35)
+            || local_id.is_some_and(|id| world_state.medical_pose(id).is_some());
+        let mut next = **vis;
+        update_crosshair(&mut next, &mut hid_crosshair, hide);
+        vis.set_if_neq(next);
     }
 
     // 1. Tactical flashlight spotlight -> Slice 1 Shadow Atlas + volumetric beam!
@@ -1662,10 +1711,6 @@ pub fn sync_infantry_visuals_and_fx(
     };
 
     // 3. Medical FX bridge (desaturation + pain concussion from live or QA preview medical state).
-    let local_id = joined
-        .iter()
-        .next()
-        .and_then(|j| u32::try_from(j.player_id).ok());
     let med = inf
         .qa
         .medical_override
@@ -2235,7 +2280,7 @@ pub fn apply_infantry_camera_effects(
             .and_then(|j| u32::try_from(j.player_id).ok())
             .and_then(|id| world_state.medical_pose(id))
             .filter(|m| {
-                ((m.target_kind == 0 && !inf.med_inspect_open)
+                (m.target_kind == 0
                     || (m.target_kind == 1
                         && matches!(m.zone as u8, 5 | 6)
                         && matches!(m.item_id, "aseptic_bandage" | "field_plaster")))
@@ -2327,6 +2372,43 @@ pub fn register_infantry_camera(app: &mut App) {
 #[cfg(test)]
 mod medical_input_tests {
     use super::*;
+    #[test]
+    fn inspection_restores_only_the_crosshair_it_hid() {
+        for initial in [HudVisibility::Hidden, HudVisibility::Shown] {
+            let mut current = initial;
+            let mut owns = false;
+            for _ in 0..3 {
+                update_crosshair(&mut current, &mut owns, true);
+                assert_eq!(current, HudVisibility::Hidden);
+            }
+            update_crosshair(&mut current, &mut owns, false);
+            assert_eq!(current, initial);
+            assert!(!owns);
+        }
+    }
+
+    #[test]
+    fn inspect_digits_do_not_reach_the_hotbar_or_change_an_active_hold() {
+        let mut keys = ButtonInput::default();
+        let mut inf = InfantryControlState::default();
+        keys.press(KeyCode::Digit6);
+        capture_zone(&mut keys, &mut inf, false);
+        assert!(keys.just_pressed(KeyCode::Digit6));
+        inf.med_inspect_open = true;
+        capture_zone(&mut keys, &mut inf, false);
+        assert!(!keys.just_pressed(KeyCode::Digit6));
+        assert_eq!((inf.med_selected_zone, inf.med_zone_explicit), (5, true));
+        keys.press(KeyCode::Digit3);
+        keys.press(KeyCode::Digit9);
+        capture_zone(&mut keys, &mut inf, true);
+        assert_eq!(inf.med_selected_zone, 5);
+        assert!(!keys.just_pressed(KeyCode::Digit3));
+        assert!(keys.just_pressed(KeyCode::Digit9));
+        keys.press(KeyCode::Digit0);
+        capture_zone(&mut keys, &mut inf, false);
+        assert!(!inf.med_zone_explicit);
+    }
+
     #[test]
     fn medical_hold_press_release_focus_loss_and_slot_identity() {
         let mut input = MedicalInput::default();
