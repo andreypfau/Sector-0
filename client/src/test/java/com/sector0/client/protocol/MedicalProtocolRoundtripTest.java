@@ -25,6 +25,21 @@ import java.util.List;
 import org.junit.jupiter.api.Test;
 
 final class MedicalProtocolRoundtripTest {
+	@Test
+	void keyedBodyMatchesRustAndRejectsBadAgeAndId() throws Exception {
+		var m = new Sector0Messages.CorpseRagdoll(7, new double[3], new float[3],
+			DismembermentKind.INTACT_RAGDOLL, java.util.Optional.empty(), false,
+			java.util.Optional.of(new Sector0Messages.CorpseBinding(42, 12500, 2, 1f, true, 0)));
+		var bytes = java.util.HexFormat.of().parseHex("0002420000002a30d400023f800000010000000007" + "00".repeat(39));
+		assertArrayEquals(bytes, Sector0Codec.encodeServer(m));
+		assertEquals(m, Sector0Codec.decodeServer(bytes));
+		bytes[6] = 0;
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(bytes));
+		bytes[6] = 42;
+		bytes[7] = -1;
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(bytes));
+	}
+
 	private static List<DetailedZoneEntry> sampleZones() {
 		return List.of(
 			new DetailedZoneEntry(BodyZone.HEAD, 35.0f, 35.0f, 35.0f, 0, List.of()),

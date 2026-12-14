@@ -767,8 +767,21 @@ pub struct PlayerFallCueMsg {
     pub upright: bool,
 }
 
+/// Atomic player body identity on wire tag 0x42. Age 0 is a fresh event,
+/// 1..59999 a late snapshot and 60000 a terminal removal.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CorpseBinding {
+    pub corpse_id: u32,
+    pub age_ms: u16,
+    pub event_seq: u16,
+    pub yaw_rad: f32,
+    pub prone: bool,
+    pub destroyed_mask: u8,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CorpseRagdollMsg {
+    pub binding: Option<CorpseBinding>,
     pub entity_id: u32,
     pub pos: [f64; 3],
     pub impulse: [f32; 3],

@@ -7198,6 +7198,7 @@ mod tests {
         let corpse_ent = app
             .world_mut()
             .spawn(PlayerCorpseEntity {
+                birth: None,
                 corpse_id: 55,
                 owner_entity_id: 999,
                 pos: BevyDVec3::new(-4.0, 0.0, 5.0),

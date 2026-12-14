@@ -99,6 +99,8 @@ impl Flinch {
 }
 
 struct Fallen {
+    visible: bool,
+    resume: bool,
     landing: landing::Landing,
     cover: Cover,
     id: u32,
@@ -126,7 +128,7 @@ struct Pending {
     snapshot: Option<Snapshot>,
 }
 #[derive(Resource, Default)]
-pub(super) struct Bodies {
+pub(crate) struct Bodies {
     flinches: HashMap<u32, Flinch>,
     cues: HashMap<u32, (PlayerFallCueMsg, f32)>,
     pending: VecDeque<Pending>,
@@ -142,11 +144,24 @@ pub(super) fn dead(world: &Sector0ClientWorldState, eid: u32) -> bool {
 }
 
 impl Bodies {
-    pub fn flinch(&self, id: u32) -> Option<Flinch> {
+    pub(crate) fn report(&self) -> Vec<serde_json::Value> {
+        self.list
+            .iter()
+            .map(|f| {
+                serde_json::json!({
+                    "id":f.id,"owner":f.owner,"seq":f.seq,"draw":f.visible,
+                    "elapsed":f.elapsed,"motion":f.body.age,"pos":f.origin.to_array(),
+                    "chest":(f.origin+f.body.chest().as_dvec3()).to_array(),
+                    "settled":f.body.settled(),
+                })
+            })
+            .collect()
+    }
+    pub(super) fn flinch(&self, id: u32) -> Option<Flinch> {
         self.flinches.get(&id).copied()
     }
-    pub fn extract(&self, columns: Option<&ColumnStore>, out: &mut Vec<PeerDraw>) {
-        for f in &self.list {
+    pub(super) fn extract(&self, columns: Option<&ColumnStore>, out: &mut Vec<PeerDraw>) {
+        for f in self.list.iter().filter(|f| f.visible) {
             let center = f.origin + f.body.chest().as_dvec3();
             let (block, sky) = sample_voxel_light(columns, center.to_array());
             out.push(PeerDraw {
@@ -225,9 +240,27 @@ impl Bodies {
             };
             let c = pending.rag;
             let origin = DVec3::from_array(c.pos);
+            let mut pose = pose;
+            let mut yaw = yaw;
+            let mut age = pending.wait;
+            let mut seq = 1;
+            if let Some(b) = c.binding {
+                yaw = b.yaw_rad;
+                age += f32::from(b.age_ms) / 1000.;
+                seq = u32::from(b.event_seq);
+                if b.age_ms > 0 {
+                    pose = Pose::default();
+                }
+                if b.prone {
+                    pose.prone = 1.;
+                }
+            }
             let pattern = reaction(pending.cue, pose, id);
-            let body =
+            let mut body =
                 solver::Body::new(pose, skin.slim, yaw, pattern, Vec3::from_array(c.impulse));
+            if c.binding.is_some() {
+                body.follow_server_root(false);
+            }
             let splatter = pending.cue.map(|cue| {
                 stain(&mut skin, cue);
                 let point = origin + body.contact(cue.zone, cue.side).as_dvec3();
@@ -235,13 +268,15 @@ impl Bodies {
                 point
             });
             let mut fallen = Fallen {
+                visible: true,
+                resume: age > 0.1,
                 landing: landing::Landing::default(),
                 cover,
                 id,
                 owner: c.entity_id,
-                seq: 1,
+                seq,
                 last_direct: None,
-                elapsed: pending.wait,
+                elapsed: age,
                 origin,
                 skin,
                 body,
@@ -348,7 +383,35 @@ pub(super) fn step(
     let mut solids = Vec::new();
     for f in &mut bodies.list {
         let at = f.origin;
+        // Never feed an unloaded chunk to the solver as empty air. A peer can
+        // cross the tracking boundary several times during a body's lifetime.
+        f.visible = terrain.is_some_and(|(cols, _)| {
+            let p = at.floor().as_ivec3();
+            [-2, 2].into_iter().all(|x| {
+                [-2, 2]
+                    .into_iter()
+                    .all(|z| cols.block(BlockPos::new(p.x + x, p.y, p.z + z)).is_ok())
+            })
+        });
+        if !f.visible {
+            f.resume = true;
+            continue;
+        }
         if let Some((cols, blocks)) = terrain {
+            if f.resume {
+                // Recover a settled pose on first sight, silently and without
+                // applying the current live player's post-respawn movement.
+                let mut missing = (f.elapsed - f.body.age).clamp(0., 2.);
+                while missing > 0.001 && !f.body.settled() {
+                    let step = missing.min(0.1);
+                    solids.clear();
+                    terrain::collect(cols, blocks, at, f.body.bounds(step), &mut solids);
+                    f.body.advance_on(step, &solids);
+                    missing -= step;
+                }
+                f.body.impact = None;
+                f.resume = false;
+            }
             solids.clear();
             terrain::collect(cols, blocks, at, f.body.bounds(dt), &mut solids);
             let before = f.body.landing_points();
@@ -548,6 +611,8 @@ mod tests {
         }
         let original = body.chest();
         bodies.list.push_back(Fallen {
+            visible: true,
+            resume: false,
             landing: landing::Landing::default(),
             cover: Cover {
                 head: true,

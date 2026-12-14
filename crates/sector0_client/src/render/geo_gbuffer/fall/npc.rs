@@ -140,14 +140,16 @@ impl Actor {
             let impulse = Vec3::from_array(e.impulse).clamp_length_max(3.);
             let f = self.fall.get_or_insert_with(|| {
                 let late = jump && (e.anim_progress > 0.6 || e.posture == NpcPosture::GettingUp);
-                let pattern = (!late && (downed || is_dead(&e)) && impulse.length() < 1.8)
+                let pattern = ((downed || is_dead(&e)) && impulse.length() < 1.8)
                     .then_some(e.npc_id.wrapping_add(self.generation) % 3);
-                let mut p = self.pose;
-                if late {
+                // Reconstruct a normal fall before the first draw. Starting every
+                // late arrival prone mirrored the torso for two of the variants.
+                let mut p = if late { Pose::default() } else { self.pose };
+                if late && pattern.is_none() {
                     p.prone = 1.;
                 }
                 let mut body = solver::Body::new(p, false, self.yaw, pattern, impulse);
-                body.follow_server_root(late);
+                body.follow_server_root(late && pattern.is_none());
                 Fall {
                     body,
                     downed,
@@ -428,11 +430,11 @@ pub(in crate::render::geo_gbuffer) fn step(
         if !a.visible || f.recovering.is_some() {
             continue;
         }
-        solids.clear();
-        terrain::collect(cols, blocks, a.pos, f.body.bounds(dt), &mut solids);
         if f.late {
-            // No replay of the impact when entering range of a resting body.
-            for _ in 0..10 {
+            // Refresh contacts as the body tips, without replaying landing cues.
+            for _ in 0..25 {
+                solids.clear();
+                terrain::collect(cols, blocks, a.pos, f.body.bounds(0.1), &mut solids);
                 f.body.advance_on(0.1, &solids);
                 if f.body.settled() {
                     break;
@@ -442,6 +444,8 @@ pub(in crate::render::geo_gbuffer) fn step(
             f.late = false;
             f.next_reaction = 3;
         }
+        solids.clear();
+        terrain::collect(cols, blocks, a.pos, f.body.bounds(dt), &mut solids);
         let before = f.body.landing_points();
         if f.downed && f.next_reaction < 3 {
             let i = f.next_reaction;
@@ -492,6 +496,42 @@ mod tests {
         w.apply_server_message(&ServerMessage::RagdollNpcBatch(RagdollNpcBatchMsg {
             npcs: vec![e],
         }));
+    }
+
+    #[test]
+    fn late_observer_recovers_the_same_resting_npc_on_flat_ground() {
+        let floor = terrain::Solid::new(Vec3::new(-8., -1., -8.), Vec3::new(8., 0., 8.));
+        for id in 6..9 {
+            let standing = RagdollNpcEntry {
+                npc_id: id,
+                ..entry(1, NpcPosture::Standing)
+            };
+            let mut first = Actor::new(standing);
+            first.update(standing, 0.01, true);
+            let down = RagdollNpcEntry {
+                npc_id: id,
+                ai_flags: NPC_AI_FLAG_DOWNED,
+                ..entry(2, NpcPosture::KnockedDown)
+            };
+            first.generation = 1;
+            first.update(down, 0.01, true);
+            let old = RagdollNpcEntry {
+                anim_progress: 1.,
+                ..down
+            };
+            let mut joined = Actor::new(old);
+            joined.generation = 1;
+            joined.update(old, 0.01, true);
+            let settle = |mut a: Actor| {
+                let fall = a.fall.as_mut().unwrap();
+                for _ in 0..30 {
+                    fall.body.advance_on(0.1, std::slice::from_ref(&floor));
+                }
+                fall.body.chest()
+            };
+            let delta = settle(first).distance(settle(joined));
+            assert!(delta < 0.04, "NPC {id} changed position by {delta}");
+        }
     }
 
     #[test]

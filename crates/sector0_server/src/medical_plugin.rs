@@ -40,10 +40,11 @@ use sector0_medical::{
     recompute_pain, step_physiology,
 };
 use sector0_protocol::messages::{
-    ArmorImpactEventMsg, BodyZone as ProtoBodyZone, ClientMessage, CorpsePostMortemUpdateMsg,
-    CorpseRagdollMsg, DetailedZoneEntry, DismembermentKind as ProtoDismember, LifeStateKind,
-    MedicalDetailedStateMsg, MedicalHoldSyncMsg, MedicalInspectSnapshotMsg, MedicalSessionAckMsg,
-    MedicalStateMsg, NpcPosture, PeerMedicalVisualSyncMsg, PlayerVocalEventMsg, ServerMessage,
+    ArmorImpactEventMsg, BodyZone as ProtoBodyZone, ClientMessage, CorpseBinding,
+    CorpsePostMortemUpdateMsg, CorpseRagdollMsg, DetailedZoneEntry,
+    DismembermentKind as ProtoDismember, LifeStateKind, MedicalDetailedStateMsg,
+    MedicalHoldSyncMsg, MedicalInspectSnapshotMsg, MedicalSessionAckMsg, MedicalStateMsg,
+    NpcPosture, PeerMedicalVisualSyncMsg, PlayerVocalEventMsg, ServerMessage,
     VOCAL_PAIN_BLEED_WEAK, VOCAL_PAIN_BURN, VOCAL_PAIN_FRACTURE, VOCAL_PAIN_SHARP_HIT,
     VOCAL_PAIN_STOMACH_NAUSEA, WeaponModsWire, WoundWireEntry, ZoneHealthEntry,
 };
@@ -194,6 +195,7 @@ pub fn step_fall_impact_blocks(
 /// respawned live player.
 #[derive(Component, Debug, Clone)]
 pub struct PlayerCorpseEntity {
+    pub(crate) birth: Option<CorpseRagdollMsg>,
     pub corpse_id: u32,
     pub owner_entity_id: u32,
     pub pos: DVec3,
@@ -202,6 +204,24 @@ pub struct PlayerCorpseEntity {
     pub destroyed_zones_mask: u8,
     pub lifetime_s: f32,
     pub event_seq: u16,
+}
+
+impl PlayerCorpseEntity {
+    fn snapshot(&self) -> Option<CorpseRagdollMsg> {
+        let mut frame = self.birth.clone()?;
+        let key = frame.binding.as_mut()?;
+        key.age_ms = if self.lifetime_s <= 0. {
+            60_000
+        } else {
+            ((PLAYER_CORPSE_LIFETIME_S - self.lifetime_s) * 1000.)
+                .round()
+                .clamp(1., 59_999.) as u16
+        };
+        key.event_seq = self.event_seq;
+        key.destroyed_mask = self.destroyed_zones_mask;
+        frame.pos = self.pos.to_array();
+        Some(frame)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -234,6 +254,7 @@ pub struct MedicalRuntimeState {
     pub ledger: TreatmentLedger,
     pub sim_time_s: f32,
     next_corpse_id: u32,
+    body_viewers: HashMap<Entity, u8>,
     peer_visuals: HashMap<u32, PeerVisualEntry>,
     impaired_postures: HashMap<u32, u8>,
     vocal_cooldowns_s: HashMap<(u32, u8), f32>,
@@ -652,6 +673,7 @@ fn build_corpse_ragdoll_msg(
         DismembermentKind::Crushed => (ProtoDismember::Crushed, None),
     };
     CorpseRagdollMsg {
+        binding: None,
         entity_id,
         pos: pos.to_array(),
         impulse,
@@ -1977,23 +1999,13 @@ fn build_and_broadcast_player_corpse(
     packets: &mut MessageWriter<OutboundPlayerPacket>,
     sessions: &[PlayerSession],
     owner_entity_id: u32,
+    facing: (f32, bool),
     pos: DVec3,
     impulse: [f32; 3],
     kind: DismembermentKind,
     spawn_blood_pool: bool,
 ) -> PlayerCorpseEntity {
     let safe_imp = sanitize_impulse(impulse);
-    broadcast_sector0(
-        packets,
-        sessions.iter().copied(),
-        &ServerMessage::CorpseRagdoll(build_corpse_ragdoll_msg(
-            owner_entity_id,
-            pos,
-            safe_imp,
-            kind,
-            spawn_blood_pool,
-        )),
-    );
     let corpse_id = runtime.alloc_corpse_id();
     let (posture, mask) = dismember_to_corpse_posture(kind);
     let lean_dir_rad = if safe_imp[0] * safe_imp[0] + safe_imp[2] * safe_imp[2] > 1e-4 {
@@ -2001,7 +2013,28 @@ fn build_and_broadcast_player_corpse(
     } else {
         0.0
     };
+    let mut birth =
+        build_corpse_ragdoll_msg(owner_entity_id, pos, safe_imp, kind, spawn_blood_pool);
+    let (yaw, prone) = facing;
+    birth.binding = Some(CorpseBinding {
+        corpse_id,
+        age_ms: 0,
+        event_seq: 1,
+        yaw_rad: if yaw.is_finite() {
+            std::f32::consts::PI - yaw.to_radians()
+        } else {
+            0.
+        },
+        prone,
+        destroyed_mask: mask,
+    });
+    broadcast_sector0(
+        packets,
+        sessions.iter().copied(),
+        &ServerMessage::CorpseRagdoll(birth.clone()),
+    );
     let corpse = PlayerCorpseEntity {
+        birth: Some(birth),
         corpse_id,
         owner_entity_id,
         pos,
@@ -2033,6 +2066,7 @@ fn spawn_player_corpse(
     packets: &mut MessageWriter<OutboundPlayerPacket>,
     sessions: &[PlayerSession],
     owner_entity_id: u32,
+    facing: (f32, bool),
     pos: DVec3,
     impulse: [f32; 3],
     kind: DismembermentKind,
@@ -2043,6 +2077,7 @@ fn spawn_player_corpse(
         packets,
         sessions,
         owner_entity_id,
+        facing,
         pos,
         impulse,
         kind,
@@ -2442,6 +2477,10 @@ pub(crate) fn step_medical_simulation(
                     &mut packets,
                     &sessions,
                     net_id,
+                    (
+                        transform.rotation.yaw(),
+                        prev_life != LifeState::Alive || prev_posture.is_immobilized(),
+                    ),
                     ragdoll_pos,
                     ev.impulse,
                     kind,
@@ -2830,6 +2869,7 @@ pub(crate) fn step_medical_simulation(
                 &mut packets,
                 &sessions,
                 net_id,
+                (transform.rotation.yaw(), prev_life != LifeState::Alive),
                 ragdoll_pos,
                 [0.0, 0.5, 0.0],
                 kind,
@@ -2957,8 +2997,35 @@ pub(crate) fn step_medical_simulation(
     }
 
     // 4) Step `PlayerCorpseEntity` lifetimes & moving-vehicle track crush post-mortem updates.
+    // Send existing bodies once as the viewer joins, then once after
+    // initial world loading. Replays are keyed, never new deaths.
+    runtime.body_viewers.retain(|e, _| net_ids.contains_key(e));
+    let mut joining = Vec::new();
+    for (e, id) in &net_ids {
+        let wait = runtime.body_viewers.entry(*e).or_default();
+        if (*wait == 0 || *wait == 20)
+            && let Some(viewer) = session_by_net.get(id)
+        {
+            joining.push(*viewer);
+        }
+        *wait = wait.saturating_add(1);
+    }
     for (c_ent, mut corpse) in &mut corpses {
         corpse.lifetime_s -= dt;
+        if (!joining.is_empty() || corpse.lifetime_s <= 0.)
+            && let Some(snapshot) = corpse.snapshot()
+        {
+            let viewers = if corpse.lifetime_s <= 0. {
+                &sessions
+            } else {
+                &joining
+            };
+            broadcast_sector0(
+                &mut packets,
+                viewers.iter().copied(),
+                &ServerMessage::CorpseRagdoll(snapshot),
+            );
+        }
         if corpse.lifetime_s <= 0.0 {
             commands.entity(c_ent).despawn();
             continue;
@@ -3102,6 +3169,46 @@ mod fall_threshold_tests {
         assert!(runtime.posture_update(7, 2, false));
         assert!(runtime.posture_update(7, 0, false));
         assert!(!runtime.posture_update(7, 0, true));
+    }
+
+    #[test]
+    fn restored_body_carries_current_age_identity_and_single_expiry() {
+        let mut corpse = PlayerCorpseEntity {
+            corpse_id: 8,
+            owner_entity_id: 3,
+            pos: DVec3::ZERO,
+            lean_dir_rad: 0.,
+            posture: NpcPosture::DeadIntact,
+            destroyed_zones_mask: 2,
+            lifetime_s: 48.5,
+            event_seq: 4,
+            birth: Some(build_corpse_ragdoll_msg(
+                3,
+                DVec3::ZERO,
+                [0.; 3],
+                DismembermentKind::IntactRagdoll,
+                true,
+            )),
+        };
+        let birth = corpse.birth.as_mut().unwrap();
+        birth.binding = Some(CorpseBinding {
+            corpse_id: 8,
+            age_ms: 0,
+            event_seq: 1,
+            yaw_rad: 0.6,
+            prone: true,
+            destroyed_mask: 0,
+        });
+        let a = corpse.snapshot().unwrap();
+        let k = a.binding.unwrap();
+        assert_eq!(
+            (k.corpse_id, k.age_ms, k.event_seq, k.destroyed_mask),
+            (8, 11500, 4, 2)
+        );
+        assert!(k.prone);
+        assert_eq!(a, corpse.snapshot().unwrap());
+        corpse.lifetime_s = 0.;
+        assert_eq!(corpse.snapshot().unwrap().binding.unwrap().age_ms, 60000);
     }
 
     #[test]

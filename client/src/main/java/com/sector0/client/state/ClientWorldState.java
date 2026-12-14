@@ -1665,7 +1665,9 @@ public final class ClientWorldState {
 				// Optional presentation cue. Java keeps its own ragdoll timing.
 			}
 			case CorpseRagdoll m -> {
-				deadEntitiesWithCorpse.add(m.entityId());
+				if (m.binding().isEmpty() || m.binding().get().ageMs() == 0) {
+					deadEntitiesWithCorpse.add(m.entityId());
+				}
 				pushBounded(pendingRagdolls, m, MAX_PENDING_EVENTS);
 			}
 			case SeatOccupancy m -> applySeatOccupancy(m);

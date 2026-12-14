@@ -801,7 +801,18 @@ public final class Sector0Codec {
 				w.writeBool(m.upright());
 			}
 			case CorpseRagdoll m -> {
-				w.writeU8(0x0B);
+				if (m.binding().isPresent()) {
+					var b = checkedBinding(m.binding().orElseThrow());
+					w.writeU8(0x42);
+					w.writeU32(b.corpseId());
+					w.writeU16(b.ageMs());
+					w.writeU16(b.eventSeq());
+					w.writeF32("corpse_yaw", b.yawRad());
+					w.writeBool(b.prone());
+					w.writeU8(b.destroyedMask());
+				} else {
+					w.writeU8(0x0B);
+				}
 				w.writeU32(m.entityId());
 				w.writeVec3d("pos", m.pos());
 				w.writeVec3f("impulse", m.impulse());
@@ -1239,6 +1250,15 @@ public final class Sector0Codec {
 		return w.finish();
 	}
 
+	private static Sector0Messages.CorpseBinding checkedBinding(Sector0Messages.CorpseBinding b)
+			throws Sector0ProtocolException {
+		if (b.corpseId() == 0 || b.ageMs() < 0 || b.ageMs() > 60000
+				|| b.eventSeq() < 0 || b.eventSeq() > 65535 || b.destroyedMask() < 0 || b.destroyedMask() > 255) {
+			throw new Sector0ProtocolException("invalid corpse_binding");
+		}
+		return b;
+	}
+
 	public static ServerMessage decodeServer(byte[] bytes) throws Sector0ProtocolException {
 		Reader r = new Reader(bytes, Sector0Limits.MAX_CLIENTBOUND_FRAME);
 		readAndVerifyVersion(r);
@@ -1315,14 +1335,17 @@ public final class Sector0Codec {
 			case 0x41 -> new PlayerImpactCue(r.readU32(), r.readU32(), r.readU16(), BodyZone.fromWire(r.readU8()), r.readU8());
 			case 0x40 -> new PlayerFallCue(r.readU32(), BodyZone.fromWire(r.readU8()), r.readU8(),
 				r.readU8(), r.readU8(), r.readBool("upright"));
-			case 0x0B -> new CorpseRagdoll(
-				r.readU32(),
-				r.readVec3d("pos"),
-				r.readVec3f("impulse"),
-				DismembermentKind.fromWire(r.readU8()),
-				r.readOpt("destroyed_zone", reader -> BodyZone.fromWire(reader.readU8())),
-				r.readBool("spawn_blood_pool")
-			);
+			case 0x0B, 0x42 -> {
+				Optional<Sector0Messages.CorpseBinding> binding = disc == 0x42
+					? Optional.of(checkedBinding(new Sector0Messages.CorpseBinding(r.readU32(), r.readU16(),
+						r.readU16(), r.readF32("corpse_yaw"), r.readBool("corpse_prone"), r.readU8())))
+					: Optional.empty();
+				yield new CorpseRagdoll(
+					r.readU32(), r.readVec3d("pos"), r.readVec3f("impulse"),
+					DismembermentKind.fromWire(r.readU8()),
+					r.readOpt("destroyed_zone", reader -> BodyZone.fromWire(reader.readU8())),
+					r.readBool("spawn_blood_pool"), binding);
+			}
 			case 0x0C -> new SeatOccupancy(
 				r.readU32(),
 				r.readList("occupants", MAX_SEAT_OCCUPANTS, reader -> new SeatOccupantEntry(

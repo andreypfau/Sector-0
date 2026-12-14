@@ -1016,7 +1016,8 @@ public final class HumanoidRagdollSolver {
 	}
 
 	public static final class CorpseEntry {
-		int corpseId; // 0 until bound by CorpsePostMortemUpdate
+		int corpseId; // Legacy 0x0B frames wait for CorpsePostMortemUpdate.
+		float catchUp;
 		final int ownerEntityId;
 		NpcPosture posture;
 		int destroyedZonesMask;
@@ -1236,9 +1237,26 @@ public final class HumanoidRagdollSolver {
 		double py = (p != null && p.length == 3 && Double.isFinite(p[1])) ? p[1] : 0.0;
 		double pz = (p != null && p.length == 3 && Double.isFinite(p[2])) ? p[2] : 0.0;
 
+		var binding = msg.binding().orElse(null);
+		if (binding != null) {
+			if (binding.ageMs() >= 60000 || (binding.destroyedMask() & 128) != 0) {
+				corpses.removeIf(c -> c.corpseId == binding.corpseId() && c.ownerEntityId == msg.entityId());
+				return Optional.empty();
+			}
+			for (CorpseEntry c : corpses) {
+				if (c.corpseId == binding.corpseId()) return Optional.empty();
+			}
+		}
 		CorpseEntry entry = new CorpseEntry(
 			msg.entityId(), px, py, pz, msg.impulse(), msg.dismemberment(), msg.destroyedZone(), skinTextureId, slim
 		);
+		if (binding != null) {
+			entry.corpseId = binding.corpseId();
+			entry.ageSeconds = binding.ageMs() / 1000f;
+			entry.catchUp = Math.min(entry.ageSeconds, 2f);
+			entry.lastEventSeq = binding.eventSeq();
+			entry.destroyedZonesMask |= binding.destroyedMask();
+		}
 		while (corpses.size() >= MAX_CORPSES) {
 			corpses.pollFirst();
 		}
@@ -1700,6 +1718,11 @@ public final class HumanoidRagdollSolver {
 			if (c.ageSeconds >= CORPSE_LIFETIME_S) {
 				it.remove();
 				continue;
+			}
+			while (c.catchUp > 0f) {
+				float advance = Math.min(c.catchUp, 0.05f);
+				c.skeleton.step(advance, world, vehicleObbs);
+				c.catchUp -= advance;
 			}
 			c.skeleton.step(dt, world, vehicleObbs);
 			for (GibCube g : c.gibs) {

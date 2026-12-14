@@ -254,6 +254,9 @@ public final class Sector0ParticleEmitter {
 				}
 			}
 			ragdollSolver.spawnCorpse(ragdoll, skinTex, slim).ifPresent(worldState::addDecal);
+			if (ragdoll.binding().isPresent() && ragdoll.binding().get().ageMs() > 0) {
+				continue;
+			}
 			if (ragdoll.dismemberment() == com.sector0.client.protocol.Sector0Messages.DismembermentKind.ZONE_DESTROYED
 				&& ragdoll.destroyedZone().orElse(null) == com.sector0.client.protocol.Sector0Messages.BodyZone.HEAD) {
 				double hx = ragdoll.pos()[0];

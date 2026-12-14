@@ -449,6 +449,7 @@ fn roundtrips_every_server_message_variant() {
             ],
         }),
         ServerMessage::CorpseRagdoll(CorpseRagdollMsg {
+            binding: None,
             entity_id: 101,
             pos: [10.0, 64.0, -818.0],
             impulse: [0.0, 6.0, 12.0],
@@ -1263,6 +1264,7 @@ fn rejects_invalid_tags_and_invalid_utf8() {
 
     // Invalid Option tag on CorpseRagdoll.destroyed_zone (second-to-last byte when None)
     let mut ragdoll_bytes = encode_server(&ServerMessage::CorpseRagdoll(CorpseRagdollMsg {
+        binding: None,
         entity_id: 1,
         pos: [0.0; 3],
         impulse: [0.0; 3],
@@ -5119,4 +5121,40 @@ fn uav_ecosystem_bounds_and_golden_hex_fixtures() {
         decode_server(&golden_telemetry_bytes).unwrap(),
         golden_telemetry
     );
+}
+
+#[test]
+fn keyed_corpse_matches_java_and_rejects_bad_age_and_id() {
+    let msg = ServerMessage::CorpseRagdoll(CorpseRagdollMsg {
+        binding: Some(CorpseBinding {
+            corpse_id: 42,
+            age_ms: 12500,
+            event_seq: 2,
+            yaw_rad: 1.,
+            prone: true,
+            destroyed_mask: 0,
+        }),
+        entity_id: 7,
+        pos: [0.; 3],
+        impulse: [0.; 3],
+        dismemberment: DismembermentKind::IntactRagdoll,
+        destroyed_zone: None,
+        spawn_blood_pool: false,
+    });
+    let bytes = encode_server(&msg).unwrap();
+    let mut expected = vec![
+        0, 2, 0x42, 0, 0, 0, 42, 0x30, 0xd4, 0, 2, 0x3f, 0x80, 0, 0, 1, 0, 0, 0, 0, 7,
+    ];
+    expected.extend([0; 39]);
+    assert_eq!(bytes, expected);
+    assert_eq!(decode_server(&bytes), Ok(msg));
+    for (index, value) in [(6, 0), (7, 255), (11, 0x7f), (15, 2)] {
+        let mut bad = bytes.clone();
+        bad[index] = value;
+        if index == 11 {
+            bad[12] = 0x80;
+        }
+        assert!(decode_server(&bad).is_err());
+    }
+    assert!(decode_server(&bytes[..bytes.len() - 1]).is_err());
 }

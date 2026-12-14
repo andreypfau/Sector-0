@@ -7,6 +7,15 @@ use crate::messages::*;
 const MAX_EW_BW_KHZ: u16 = 24_000;
 const MAX_EW_BONE_LEN: usize = 64;
 
+fn validate_corpse_binding(binding: CorpseBinding) -> Result<CorpseBinding, ProtocolError> {
+    if binding.corpse_id == 0 || binding.age_ms > 60_000 {
+        return Err(ProtocolError::OutOfRange {
+            field: "corpse_binding",
+        });
+    }
+    Ok(binding)
+}
+
 /// Errors returned while encoding or decoding `sector0:v1` frames.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ProtocolError {
@@ -811,7 +820,18 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
             w.write_bool(m.upright);
         }
         ServerMessage::CorpseRagdoll(m) => {
-            w.write_u8(0x0B);
+            if let Some(b) = m.binding {
+                validate_corpse_binding(b)?;
+                w.write_u8(0x42);
+                w.write_u32(b.corpse_id);
+                w.write_u16(b.age_ms);
+                w.write_u16(b.event_seq);
+                w.write_f32("corpse_yaw", b.yaw_rad)?;
+                w.write_bool(b.prone);
+                w.write_u8(b.destroyed_mask);
+            } else {
+                w.write_u8(0x0B);
+            }
             w.write_u32(m.entity_id);
             w.write_vec3_f64("pos", m.pos)?;
             w.write_vec3_f32("impulse", m.impulse)?;
@@ -1427,7 +1447,19 @@ pub fn decode_server(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
             v: r.read_u8()?,
             upright: r.read_bool("upright")?,
         }),
-        0x0B => ServerMessage::CorpseRagdoll(CorpseRagdollMsg {
+        0x0B | 0x42 => ServerMessage::CorpseRagdoll(CorpseRagdollMsg {
+            binding: if disc == 0x42 {
+                Some(validate_corpse_binding(CorpseBinding {
+                    corpse_id: r.read_u32()?,
+                    age_ms: r.read_u16()?,
+                    event_seq: r.read_u16()?,
+                    yaw_rad: r.read_f32("corpse_yaw")?,
+                    prone: r.read_bool("corpse_prone")?,
+                    destroyed_mask: r.read_u8()?,
+                })?)
+            } else {
+                None
+            },
             entity_id: r.read_u32()?,
             pos: r.read_vec3_f64("pos")?,
             impulse: r.read_vec3_f32("impulse")?,

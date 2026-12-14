@@ -1,5 +1,5 @@
-//! The server splits a death across two messages. Only the second carries
-//! the unique corpse id. Both carry the same owner and sanitized impulse.
+//! New frames identify the body at birth. Legacy 0x0B frames wait for
+//! an owner/impulse match from 0x2C before entering the draw list.
 use super::{Bodies, BodyZone, CorpseRagdollMsg, Fallen, LIMIT, Pending, Vec3, VecDeque};
 use sector0_protocol::messages::CorpsePostMortemUpdateMsg as Update;
 
@@ -131,7 +131,9 @@ impl Bodies {
         });
         self.pending.retain_mut(|p| {
             p.wait += dt;
-            p.wait < PAIR_TIMEOUT
+            p.rag.binding.map_or(p.wait < PAIR_TIMEOUT, |b| {
+                p.wait + f32::from(b.age_ms) / 1000. < LIFETIME
+            })
         });
         self.sequence.confirmations.retain_mut(|(_, age)| {
             *age += dt;
@@ -150,6 +152,53 @@ impl Bodies {
             .all(|v| v.is_finite() && v.abs() < 32_000_000.)
             || !rag.impulse.iter().all(|v| v.is_finite())
         {
+            return;
+        }
+        if let Some(b) = rag.binding {
+            let key = Key {
+                owner: rag.entity_id,
+                id: b.corpse_id,
+            };
+            if key.id == 0 || !b.yaw_rad.is_finite() {
+                return;
+            }
+            if b.age_ms >= 60_000 || b.destroyed_mask & REMOVED != 0 {
+                self.update(Update {
+                    corpse_id: key.id,
+                    owner_entity_id: key.owner,
+                    posture: sector0_protocol::messages::NpcPosture::DeadIntact,
+                    destroyed_zones_mask: REMOVED,
+                    impulse: [0.; 3],
+                    event_seq: b.event_seq,
+                });
+                return;
+            }
+            if self.sequence.seen(key)
+                || self.pending.iter().any(|p| p.id == Some(key.id))
+                || self.list.iter().any(|f| f.id == key.id)
+            {
+                return;
+            }
+            let cue = if b.age_ms == 0 {
+                self.flinches.remove(&key.owner);
+                self.cues.remove(&key.owner).map(|p| p.0)
+            } else {
+                None
+            };
+            self.sequence.remember(key, Some(rag.pos));
+            self.sequence
+                .confirmations
+                .retain(|(m, _)| m.corpse_id != key.id);
+            push(
+                &mut self.pending,
+                Pending {
+                    rag: rag.clone(),
+                    cue,
+                    id: Some(key.id),
+                    wait: 0.,
+                    snapshot: None,
+                },
+            );
             return;
         }
         self.flinches.remove(&rag.entity_id);
@@ -282,6 +331,7 @@ mod tests {
 
     fn rag(x: f64) -> ServerMessage {
         ServerMessage::CorpseRagdoll(CorpseRagdollMsg {
+            binding: None,
             entity_id: 7,
             pos: [x, 0., 0.],
             impulse: [x as f32, 0., 0.],
@@ -328,6 +378,35 @@ mod tests {
         let mut draws = Vec::new();
         bodies.extract(None, &mut draws);
         draws
+    }
+
+    #[test]
+    fn keyed_birth_distinguishes_identical_falls_and_does_not_refresh_on_replay() {
+        let keyed = |id, age_ms| {
+            let ServerMessage::CorpseRagdoll(mut c) = rag(0.) else {
+                unreachable!()
+            };
+            c.binding = Some(sector0_protocol::messages::CorpseBinding {
+                corpse_id: id,
+                age_ms,
+                event_seq: 3,
+                yaw_rad: 1.,
+                prone: true,
+                destroyed_mask: 0,
+            });
+            ServerMessage::CorpseRagdoll(c)
+        };
+        let mut b = receive(&[keyed(42, 12000), keyed(41, 0), keyed(42, 0)]);
+        assert_eq!(draw(&mut b, "original").len(), 2);
+        b.age(1.);
+        b.receive(&keyed(42, 0), &Default::default());
+        assert_eq!(draw(&mut b, "respawn").len(), 2);
+        let f = b.list.iter().find(|f| f.id == 42).unwrap();
+        assert_eq!((f.elapsed, f.seq), (13., 3));
+        b.receive(&keyed(42, 60000), &Default::default());
+        b.receive(&keyed(42, 13000), &Default::default());
+        assert_eq!(draw(&mut b, "late").len(), 1);
+        assert_eq!(b.list[0].id, 41);
     }
 
     #[test]

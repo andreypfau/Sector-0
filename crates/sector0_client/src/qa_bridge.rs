@@ -507,6 +507,8 @@ struct QaStateResponse {
     sector0_packets_total: u64,
     sector0_decode_errors: u64,
     npcs: Vec<serde_json::Value>,
+    player_bodies: Vec<serde_json::Value>,
+    life_states: Vec<serde_json::Value>,
     vehicle_states_received: u64,
     last_message_kind: String,
     vehicles: Vec<QaVehicleSummary>,
@@ -818,6 +820,7 @@ struct QaInfantryParams<'w, 's> {
 struct QaWorldExtraParams<'w, 's> {
     pose_probe: Option<Res<'w, crate::render::geo_gbuffer::PoseProbe>>,
     npcs: Option<Res<'w, crate::render::geo_gbuffer::NpcActors>>,
+    bodies: Option<Res<'w, crate::render::geo_gbuffer::PlayerBodies>>,
     columns: Option<Res<'w, ColumnStore>>,
     blocks: Option<Res<'w, Blocks>>,
     options: Option<ResMut<'w, ClientOptions>>,
@@ -1075,6 +1078,10 @@ fn process_qa_requests(
                     sector0_packets_total: world_state.received_packets_total,
                     sector0_decode_errors: world_state.decode_errors_total,
                     npcs: extra.npcs.as_ref().map(|n| n.report()).unwrap_or_default(),
+                    player_bodies: extra.bodies.as_ref().map(|b| b.report()).unwrap_or_default(),
+                    life_states: world_state.player_medical.iter().map(|(id,m)|serde_json::json!({
+                        "id":id,"state":format!("{:?}",m.life_state),"local":local_pid==Some(*id),
+                    })).collect(),
                     vehicle_states_received: world_state.vehicle_states_received,
                     last_message_kind: world_state.last_message_kind.clone(),
                     vehicles,

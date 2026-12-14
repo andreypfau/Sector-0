@@ -1658,15 +1658,25 @@ public final class Sector0Messages {
 	public record PlayerImpactCue(int entityId, int corpseId, int eventSeq, BodyZone zone, int side) implements ServerMessage {}
 	public record PlayerFallCue(int entityId, BodyZone zone, int side, int u, int v, boolean upright) implements ServerMessage {}
 
+	/** Snapshot ages are milliseconds. 60000 removes the exact body. */
+	public record CorpseBinding(int corpseId, int ageMs, int eventSeq, float yawRad, boolean prone, int destroyedMask) {}
+
 	public record CorpseRagdoll(
 		int entityId,
 		double[] pos,
 		float[] impulse,
 		DismembermentKind dismemberment,
 		Optional<BodyZone> destroyedZone,
-		boolean spawnBloodPool
+		boolean spawnBloodPool,
+		Optional<CorpseBinding> binding
 	) implements ServerMessage {
+		public CorpseRagdoll(int entityId, double[] pos, float[] impulse, DismembermentKind kind,
+			Optional<BodyZone> zone, boolean pool) {
+			this(entityId, pos, impulse, kind, zone, pool, Optional.empty());
+		}
+
 		public CorpseRagdoll {
+			Objects.requireNonNull(binding, "binding");
 			pos = copyVec3(pos, "pos");
 			impulse = copyVec3(impulse, "impulse");
 			Objects.requireNonNull(dismemberment, "dismemberment");
@@ -1681,14 +1691,14 @@ public final class Sector0Messages {
 				&& Arrays.equals(impulse, other.impulse)
 				&& dismemberment == other.dismemberment
 				&& destroyedZone.equals(other.destroyedZone)
-				&& spawnBloodPool == other.spawnBloodPool;
+				&& spawnBloodPool == other.spawnBloodPool && binding.equals(other.binding);
 		}
 
 		@Override
 		public int hashCode() {
 			return Objects.hash(
 				entityId, Arrays.hashCode(pos), Arrays.hashCode(impulse),
-				dismemberment, destroyedZone, spawnBloodPool
+				dismemberment, destroyedZone, spawnBloodPool, binding
 			);
 		}
 
