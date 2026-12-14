@@ -113,8 +113,14 @@ impl Cab {
     }
 
     pub(super) fn layout(self, size: Vec2, t: f32) -> Layout {
-        let expanded = (size / PANEL).min_element() * 0.8;
-        let scale = expanded * t + (1. - t) * self.size * size.y / PANEL.x;
+        // Use the physical height at the dashboard anchor. The horizontal
+        // foreshortening relaxes while the panel approaches the viewer.
+        let expanded = (size * Vec2::new(0.84, 0.72) / PANEL)
+            .min_element()
+            .max(0.001);
+        let anchor = (self.size * size.y / PANEL.y).clamp(0.1 * expanded, 0.45 * expanded);
+        let settle = 0.92 + 0.08 * (t / 0.7).clamp(0., 1.);
+        let scale = Vec2::new(settle, 1.) * (anchor + (expanded - anchor) * t);
         let center = self.anchor.lerp(Vec2::splat(0.5), t) * size;
         Layout {
             origin: center - 0.5 * PANEL * scale,
@@ -126,7 +132,7 @@ impl Cab {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Layout {
     pub origin: Vec2,
-    pub scale: f32,
+    pub scale: Vec2,
 }
 
 impl Layout {
@@ -148,7 +154,7 @@ impl Layout {
             }
         }
         for (c, center, radius) in KNOBS {
-            if p.distance(center) <= radius + 3. {
+            if p.distance(center) <= radius + 6. {
                 return Some(c);
             }
         }
@@ -207,6 +213,36 @@ mod tests {
                 assert_eq!(cab.style, style);
             }
         }
+    }
+
+    #[test]
+    fn opened_cab_keeps_java_margins_and_usable_rim_on_all_displays() {
+        let cab = Cab {
+            id: 8,
+            style: CabRadioStyle::RuAnalogAmber,
+            anchor: Vec2::new(0.65, 0.83),
+            size: 0.20,
+            aimed: true,
+        };
+        for size in [
+            Vec2::new(1280., 720.),
+            Vec2::new(1080., 1200.),
+            Vec2::new(3440., 1440.),
+        ] {
+            let layout = cab.layout(size, 1.);
+            let extent = layout.screen(PANEL) - layout.screen(Vec2::ZERO);
+            let scale = (0.84 * size.x / PANEL.x).min(0.72 * size.y / PANEL.y);
+            assert!((extent - PANEL * scale).length() < 0.001, "{extent:?}");
+            for (part, center, radius) in KNOBS {
+                let edge = |extra| layout.screen(center + Vec2::X * (radius + extra));
+                assert_eq!(layout.hit(edge(5.5)), Some(part));
+                assert_ne!(layout.hit(edge(6.5)), Some(part));
+            }
+        }
+        let start = cab.layout(Vec2::new(1280., 720.), 0.);
+        let extent = start.screen(PANEL) - start.screen(Vec2::ZERO);
+        assert!((extent.y - 144.0).abs() < 0.001);
+        assert!((extent.x * PANEL.y / (extent.y * PANEL.x) - 0.92).abs() < 0.001);
     }
 
     #[test]

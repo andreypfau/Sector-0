@@ -49,6 +49,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (in.mode > 8.5) {
         let pixel = textureSampleLevel(item_tex, font_samp, in.uv, 0.0);
         if (pixel.a < 0.02) { discard; }
+        // Cabinet material already carries directional light and a contact shadow.
+        if (in.mode > 9.5) {
+            return vec4<f32>(pixel.rgb, pixel.a * in.color.a);
+        }
         // Lift dark outlines just enough to read against the olive tray.
         return vec4<f32>(pixel.rgb * 1.15 + vec3<f32>(0.034), pixel.a * in.color.a);
     }

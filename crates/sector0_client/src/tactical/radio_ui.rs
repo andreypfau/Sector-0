@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 mod cab;
 mod draw;
+pub(crate) mod hardware;
 pub(crate) mod model;
 pub(crate) use draw::Display;
 
@@ -214,7 +215,7 @@ impl RadioUi {
                 if keys.clear_just_pressed(KeyCode::KeyR) {
                     view.reset();
                 }
-                let unit = layout.map_or((self.size.y / 480.).max(1.), |l| l.scale);
+                let unit = layout.map_or((self.size.y / 480.).max(1.), |l| l.scale.y);
                 let mut action = view.gesture(p, prev, hit, view.hover, unit);
                 if action.is_none() && view.capture.is_none() {
                     action = [
@@ -653,7 +654,7 @@ pub(super) struct Station {
     vol_timer: f32,
     lock: Option<u32>,
     spectrum: Option<Arc<RadioSpectrumSnapshotMsg>>,
-    wave: [f32; 64],
+    wave: [f32; 128],
     pub(super) rx: f32,
 }
 
@@ -666,7 +667,7 @@ impl Default for Station {
             vol_timer: 0.,
             lock: None,
             spectrum: None,
-            wave: [0.; 64],
+            wave: [0.; 128],
             rx: 0.,
         }
     }
@@ -770,8 +771,15 @@ impl Station {
     }
 
     pub(super) fn receive(&mut self, samples: &[i16]) {
+        if samples.is_empty() {
+            return;
+        }
         self.rx = 0.35;
-        for (v, s) in self.wave.iter_mut().zip(samples.iter().step_by(4)) {
+        // Match the Java oscilloscope. Render the newest consecutive samples,
+        // keeping the previous tail if the decoder delivers a short fragment.
+        let count = self.wave.len().min(samples.len());
+        self.wave.rotate_left(count);
+        for (v, s) in self.wave.iter_mut().rev().zip(samples.iter().rev()) {
             *v = f32::from(*s) / 32768.;
         }
     }
@@ -915,6 +923,21 @@ mod tests {
         assert!(!ui.wants_ptt(true, true));
         ui.panel = None;
         assert!(!ui.wants_ptt(true, true));
+    }
+
+    #[test]
+    fn radio_scope_keeps_the_last_128_consecutive_samples_across_packets() {
+        let mut station = Station::default();
+        let samples: Vec<i16> = (0..640).collect();
+        station.receive(&samples);
+        station.receive(&[-32768, 0, 16384]);
+        station.receive(&[]);
+        let expected: Vec<f32> = (515..640)
+            .map(|s| s as f32 / 32768.)
+            .chain([-1., 0., 0.5])
+            .collect();
+        assert_eq!(station.wave.len(), expected.len());
+        assert_eq!(&station.wave[..], &expected[..]);
     }
 
     #[test]

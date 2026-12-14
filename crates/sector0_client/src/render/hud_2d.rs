@@ -1218,9 +1218,11 @@ fn draw_icon_fpe(b: &mut HudBatch, cx: f32, cy: f32, col: [f32; 4]) {
 // All authored items occupy a 32x32 tile in the HUD atlas.
 const ICON_COLS: u32 = 16;
 const ICON_SIZE: u32 = 32;
+const ITEM_STRIP: u32 = (crate::item_pack::ICONS.len() as u32).div_ceil(ICON_COLS) * ICON_SIZE;
+const HUD_ATLAS_HEIGHT: u32 = ITEM_STRIP + crate::tactical::radio_ui::hardware::HEIGHT;
+
 fn hotbar_atlas() -> image::RgbaImage {
-    let rows = (crate::item_pack::ICONS.len() as u32).div_ceil(ICON_COLS);
-    let mut atlas = image::RgbaImage::new(ICON_COLS * ICON_SIZE, rows * ICON_SIZE);
+    let mut atlas = image::RgbaImage::new(ICON_COLS * ICON_SIZE, HUD_ATLAS_HEIGHT);
     for (i, (id, bytes)) in crate::item_pack::ICONS.iter().enumerate() {
         let Ok(src) = image::load_from_memory(bytes) else {
             tracing::warn!(id, "Invalid hotbar sprite");
@@ -1235,7 +1237,37 @@ fn hotbar_atlas() -> image::RgbaImage {
             i64::from(index / ICON_COLS * ICON_SIZE),
         );
     }
+    let dials = crate::tactical::radio_ui::hardware::dial_strip();
+    image::imageops::replace(&mut atlas, &dials, 0, i64::from(ITEM_STRIP));
     atlas
+}
+
+impl HudBatch {
+    pub(crate) fn hardware_sprite(
+        &mut self,
+        [x, y]: [f32; 2],
+        [w, h]: [f32; 2],
+        [u, v]: [u32; 2],
+        [sw, sh]: [u32; 2],
+        alpha: f32,
+    ) {
+        let uv = |a: u32, b: u32| {
+            [
+                a as f32 / (ICON_COLS * ICON_SIZE) as f32,
+                (b + ITEM_STRIP) as f32 / HUD_ATLAS_HEIGHT as f32,
+            ]
+        };
+        self.push_quad(
+            x,
+            y,
+            x + w,
+            y + h,
+            uv(u, v),
+            uv(u + sw, v + sh),
+            [1., 1., 1., alpha],
+            10.,
+        );
+    }
 }
 
 fn draw_hotbar_item_icon(
@@ -1248,7 +1280,7 @@ fn draw_hotbar_item_icon(
 ) {
     let icons = crate::item_pack::ICONS;
     if let Ok(index) = icons.binary_search_by(|(id, _)| id.cmp(&item_id)) {
-        let rows = (icons.len() as u32).div_ceil(ICON_COLS) as f32;
+        let rows = HUD_ATLAS_HEIGHT as f32 / ICON_SIZE as f32;
         let x = (index as u32 % ICON_COLS) as f32;
         let y = (index as u32 / ICON_COLS) as f32;
         let cols = ICON_COLS as f32;

@@ -67,20 +67,20 @@ fn lerp_color(a: Color, b: Color, t: f32) -> Color {
 }
 
 fn bar(b: &mut HudBatch, x: f32, y: f32, w: f32, h: f32, ratio: f32, color: Color) {
-    bar_warn(b, x, y, w, h, ratio, color, None);
+    level_bar(b, [x, y, w, h], ratio, color, Face::Lcd);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn bar_warn(
-    b: &mut HudBatch,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    ratio: f32,
-    color: Color,
-    warn: Option<Color>,
-) {
+#[derive(Clone, Copy, PartialEq)]
+enum Face {
+    Lcd,
+    Dashboard,
+}
+
+fn level_bar(b: &mut HudBatch, [x, y, w, h]: [f32; 4], ratio: f32, color: Color, face: Face) {
+    let (gap, spill, off, warn) = match face {
+        Face::Lcd => (1.5, 0.8, OFF, color),
+        Face::Dashboard => (2., 1., lcd_rgb([27, 32, 36]), lcd_rgb([255, 74, 42])),
+    };
     let r = if ratio.is_finite() {
         ratio.clamp(0., 1.)
     } else {
@@ -94,13 +94,23 @@ fn bar_warn(
     for i in 0..6 {
         let lit = i < lit_count;
         let seg_col = if lit {
-            if i == 5 { warn.unwrap_or(color) } else { color }
+            if i == 5 { warn } else { color }
         } else {
-            OFF
+            off
         };
-        let sx = x + i as f32 * (w + 1.5);
+        let sx = x + i as f32 * (w + gap);
         if lit {
-            b.rect(sx - 0.8, y - 0.8, w + 1.6, h + 1.6, alpha(seg_col, 0.24));
+            b.rect(
+                sx - spill,
+                y - spill,
+                w + 2. * spill,
+                h + 2. * spill,
+                if face == Face::Dashboard {
+                    lerp_color(lcd_rgb([12, 14, 16]), seg_col, 0.24)
+                } else {
+                    alpha(seg_col, 0.24)
+                },
+            );
         }
         b.rect(sx, y, w, h, seg_col);
     }
@@ -136,13 +146,13 @@ fn cab_oscilloscope(
     } else {
         0.
     };
-    let count = s.wave.len();
-    let mut pts = [Vec2::ZERO; 65];
-    pts[0] = Vec2::new(x, y);
-    for i in 0..count {
-        let norm_x = i as f32 / (count - 1).max(1) as f32;
+    let columns = w as usize;
+    let mut previous = y;
+    for i in 0..columns {
+        let norm_x = i as f32 / columns.saturating_sub(1).max(1) as f32;
         let mut sample = if rms > 0.008 {
-            (s.wave[i] * 2.5).clamp(-1., 1.) * factor
+            let index = (norm_x * (s.wave.len() - 1) as f32).round() as usize;
+            (s.wave.get(index).copied().unwrap_or_default() * 1.45).clamp(-1., 1.) * factor
         } else if signal_q > 0.15 && detune_01 > 0.05 {
             let beat = (norm_x * std::f32::consts::PI * (2. + detune_01 * 5.) - time * 8.).cos();
             0.58 * beat * (norm_x * 42. - time * 24.).sin()
@@ -158,17 +168,15 @@ fn cab_oscilloscope(
             let saw = (norm_x * 9. + time * 5.5).fract() * 2. - 1.;
             sample = (sample * (1. - jammer_01 * 0.45) + saw * jammer_01 * 0.85).clamp(-1., 1.);
         }
-        pts[i + 1] = Vec2::new(
-            x + (i + 1) as f32 * w / count as f32,
-            y - sample.clamp(-1., 1.) * h,
-        );
-    }
-    let glow = alpha(wave_col, 0.22);
-    for pair in pts.windows(2) {
-        b.line(pair[0].x, pair[0].y, pair[1].x, pair[1].y, 2.7, glow);
-    }
-    for pair in pts.windows(2) {
-        b.line(pair[0].x, pair[0].y, pair[1].x, pair[1].y, 1.0, wave_col);
+        // Draw integer columns with no gaps even on large transients. Avoid
+        // overlap between glows on neighbouring columns in a linear HUD.
+        let next = y - (sample.clamp(-1., 1.) * h).round();
+        let top = next.min(previous);
+        let height = (next - previous).abs() + 1.;
+        let left = x + i as f32;
+        b.rect(left, top - 1., 1., height + 2., alpha(wave_col, 0.055));
+        b.rect(left, top, 1., height, alpha(wave_col, 0.87));
+        previous = next;
     }
 }
 
@@ -190,12 +198,12 @@ fn mini_wave(
     let factor = (s.rx * 10.).clamp(0., 1.);
     let count = s.wave.len();
     let mut prev = Vec2::new(x, y);
-    for i in 0..count {
+    for (i, &amplitude) in s.wave.iter().enumerate() {
         let mut sample = if tx {
             0.55 * (time * 28. + i as f32 * 0.42).sin()
                 + 0.25 * (time * 67. + i as f32 * 0.9).sin()
         } else {
-            (s.wave[i] * 2.7).clamp(-1., 1.) * factor
+            (amplitude * 2.7).clamp(-1., 1.) * factor
         };
         if jammer_01 >= 0.25 {
             let saw = (((i as i32 * 7 + (time * 45.) as i32) & 7) as f32 / 3.5) - 1.;
@@ -229,25 +237,43 @@ fn lcd_digits(b: &mut HudBatch, freq: u32, lit: Color, inactive: Color) {
     } else {
         format!("{mhz:.2}")
     };
-    digits_str(b, 33., 7., 2., &label, lit, inactive);
+    digits_str(b, Face::Lcd, &label, lit, inactive);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn digits_str(
-    b: &mut HudBatch,
-    center: f32,
-    y: f32,
-    scale: f32,
-    label: &str,
-    lit_color: Color,
-    dim_color: Color,
-) {
+fn digits_str(b: &mut HudBatch, face: Face, label: &str, lit_color: Color, dim_color: Color) {
+    // The handheld model has a compact printed LCD. The cab face uses integer
+    // coordinates and a wider decimal cell, including the disabled readout.
+    let (center, y, scale, dot_stride) = match face {
+        Face::Lcd => (33., 7., 2., 2.),
+        Face::Dashboard if label.len() >= 5 => (329., 41., 2., 3.),
+        Face::Dashboard => (329., 37., 3., 3.),
+    };
     let width = label
         .chars()
-        .map(|ch| if ch == '.' { 2. } else { 5. })
+        .map(|ch| if ch == '.' { dot_stride } else { 5. })
         .sum::<f32>()
         - 1.;
-    let mut x = center - width * scale * 0.5;
+    let mut x = (center - width * scale * 0.5).floor();
+    let segments = match face {
+        Face::Lcd => [
+            (0.5, 0., 3., 0.9),
+            (3., 0.5, 0.9, 2.8),
+            (3., 3.7, 0.9, 2.8),
+            (0.5, 6.1, 3., 0.9),
+            (0., 3.7, 0.9, 2.8),
+            (0., 0.5, 0.9, 2.8),
+            (0.5, 3.05, 3., 0.9),
+        ],
+        Face::Dashboard => [
+            (1., 0., 2., 1.),
+            (3., 1., 1., 2.),
+            (3., 4., 1., 2.),
+            (1., 6., 2., 1.),
+            (0., 4., 1., 2.),
+            (0., 1., 1., 2.),
+            (1., 3., 2., 1.),
+        ],
+    };
     for ch in label.chars() {
         let mask: u8 = match ch {
             '0' => 0x3f,
@@ -262,19 +288,10 @@ fn digits_str(
             '9' => 0x6f,
             _ => {
                 b.rect(x, y + 6. * scale, scale, scale, lit_color);
-                x += scale * 2.;
+                x += scale * dot_stride;
                 continue;
             }
         };
-        let segments = [
-            (0.5, 0., 3., 0.9),
-            (3., 0.5, 0.9, 2.8),
-            (3., 3.7, 0.9, 2.8),
-            (0.5, 6.1, 3., 0.9),
-            (0., 3.7, 0.9, 2.8),
-            (0., 0.5, 0.9, 2.8),
-            (0.5, 3.05, 3., 0.9),
-        ];
         for (i, (dx, dy, w, h)) in segments.into_iter().enumerate() {
             let ink = if mask & (1 << i) != 0 {
                 lit_color
@@ -301,11 +318,18 @@ impl Display {
         let size = Vec2::new(w, h);
         let t = p.lift();
         if let Some(cab) = p.cab {
-            b.rect(0., 0., w, h, [0., 0., 0., t * 0.52]);
+            b.rect(0., 0., w, h, [0., 0., 0., t * 0.46]);
             let layout = cab.layout(size, t);
             let base = b.verts.len();
             self.dashboard(b, cab.style);
             transform(b, base, |v| layout.screen(v));
+            if t < 1.
+                && let Some(vertices) = b.verts.get_mut(base..)
+            {
+                for vertex in vertices {
+                    vertex.color[3] *= 0.35 + t * 0.65;
+                }
+            }
         } else if let Some(model) = self.model.as_deref() {
             if let Some([a, c, d]) = p.pose.lcd(model, size) {
                 let base = b.verts.len();
@@ -479,7 +503,7 @@ impl Display {
                     [0.310, 0.333, 0.365, 1.],
                     [0.063, 0.071, 0.082, 1.],
                     [0.204, 0.220, 0.243, 0.42],
-                    [0.071, 0.051, 0.027, 1.],
+                    lcd_rgb([18, 13, 7]),
                     [0.243, 0.227, 0.200, 1.],
                     [0.722, 0.706, 0.659, 1.],
                 )
@@ -491,7 +515,7 @@ impl Display {
                     [0.263, 0.314, 0.275, 1.],
                     [0.055, 0.075, 0.063, 1.],
                     [0.176, 0.216, 0.188, 0.42],
-                    [0.031, 0.067, 0.043, 1.],
+                    lcd_rgb([8, 17, 11]),
                     [0.184, 0.243, 0.204, 1.],
                     [0.706, 0.769, 0.714, 1.],
                 )
@@ -545,8 +569,8 @@ impl Display {
         }
         b.rect(294., 19., 5., 5., lock_col);
         b.text(303., 18., 1., "LOCK", label_col);
-        b.rect(289., 30., 80., 36., bevel_shadow);
         b.rect(290., 31., 78., 34., glass_bg);
+        b.rect_outline(290., 31., 78., 34., 1., lcd_rgb([6, 8, 9]));
         b.rect(290., 64., 78., 1., rim);
         if t.power {
             let mhz = t.freq as f32 / 1000.;
@@ -555,15 +579,11 @@ impl Display {
             } else {
                 format!("{mhz:.2}")
             };
-            let seg_scale = if freq_txt.len() >= 5 { 2.05 } else { 2.4 };
-            let seg_y = if freq_txt.len() >= 5 { 41. } else { 39.5 };
             // Precompose inactive segments in display RGB so the HUD gamma-2.2 pass
             // matches Java's 0.14 sRGB overlay instead of glowing at ~41% brightness.
             digits_str(
                 b,
-                329.,
-                seg_y,
-                seg_scale,
+                Face::Dashboard,
                 &freq_txt,
                 color,
                 lerp_color(glass_bg, color, 0.14),
@@ -571,163 +591,38 @@ impl Display {
         } else {
             digits_str(
                 b,
-                329.,
-                41.,
-                2.05,
+                Face::Dashboard,
                 "888.8",
                 [0.141, 0.169, 0.157, 1.],
                 lerp_color(glass_bg, color, 0.05),
             );
         }
-        b.text_centered(
-            329.,
-            71.,
-            1.05,
-            if analog { "МГЦ" } else { "MHZ" },
-            label_col,
-        );
         // Recessed 6-segment volume LED bar with red top warning segment (Java drawLedLevelBar).
-        b.rect(19., 139., 48., 11., [0.047, 0.055, 0.063, 1.]);
-        b.rect_outline(19., 139., 48., 11., 1., [0.180, 0.204, 0.227, 1.]);
-        bar_warn(
+        b.rect(20., 140., 50., 10., lcd_rgb([12, 14, 16]));
+        b.rect_outline(20., 140., 50., 10., 1., lcd_rgb([46, 52, 58]));
+        level_bar(
             b,
-            21.,
-            141.,
-            6.,
-            7.,
+            [22., 142., 6., 6.],
             if t.power { t.volume } else { 0. },
             color,
-            Some(RED),
+            Face::Dashboard,
         );
-        for (c, x, y, w, h) in cab::BUTTONS {
-            let (label, on, accent) = match c {
-                Control::Power => ("PWR", t.power, color),
-                Control::Minus => ("", false, color),
-                Control::Plus => ("", false, color),
-                Control::Scan => ("SCAN", t.power && t.scanning, CYAN),
-                Control::Mute => ("MUTE", t.power && t.volume <= 0.005, AMBER),
-                _ => continue,
-            };
-            let depth = if self.panel.last_press == Some(c) {
-                self.panel.press_depth
-            } else {
-                0.
-            };
-            let drop = depth * 2.5 + f32::from(on);
-            let bright = if self.panel.hover == Some(c) {
-                label_col
-            } else if on {
-                accent
-            } else {
-                bevel_light
-            };
-            b.rect(x - 1., y - 1., w + 2., h + 4., bevel_shadow);
-            b.rect(x, y + drop, w, h - 2., bright);
-            b.rect(
-                x + 1.,
-                y + 1. + drop,
-                w - 2.,
-                h - 4.,
-                if on {
-                    lerp_color(plate_dark, accent, 0.16)
-                } else {
-                    plate_dark
-                },
-            );
-            let lit = if on {
-                accent
-            } else if t.power || c == Control::Power {
-                label_col
-            } else {
-                rim
-            };
-            if on {
-                b.rect(x + 6., y + 3. + drop, w - 12., 2., alpha(accent, 0.92));
-            }
-            if matches!(c, Control::Minus | Control::Plus) {
-                let cx = x + w * 0.5;
-                let cy = y + (h - 2.) * 0.5 + drop;
-                let dir = if c == Control::Plus { 1. } else { -1. };
-                for step in 0..5 {
-                    let half_h = (5 - step) as f32;
-                    let sx = cx + dir * (step as f32 - 2.5);
-                    b.rect(sx, cy - half_h, 1.2, half_h * 2., lit);
-                }
-            } else {
-                b.text_centered(
-                    x + w * 0.5,
-                    y + if on { 8. } else { 6. } + drop,
-                    1.3,
-                    label,
-                    lit,
-                );
-            }
-            b.rect(
-                x + w * 0.5 - 5.,
-                y + h - 6. + drop,
-                10.,
-                2.,
-                if on { accent } else { OFF },
-            );
-        }
-        for (part, center, radius) in cab::KNOBS {
-            let value = if part == Control::Volume {
-                self.panel.knob_vol
-            } else {
-                self.panel.needle
-            };
-            let outline = if self.panel.hover == Some(part) {
-                color
-            } else {
-                rim
-            };
-            for i in 0..=12 {
-                let frac = i as f32 / 12.;
-                let dir = Vec2::from_angle((135. + frac * 270.).to_radians());
-                let p = center + dir * (radius + 3.);
-                let q = center + dir * (radius + if i % 3 == 0 { 7. } else { 5. });
-                let tick_col = if t.power && frac <= value + 0.02 {
-                    color
-                } else {
-                    alpha(label_col, 0.45)
-                };
-                b.line(p.x, p.y, q.x, q.y, 1.3, tick_col);
-            }
-            let x = center.x;
-            let y = center.y;
-            b.annulus([x, y + 2.], 0., radius + 1.5, bevel_shadow);
-            b.annulus([x, y], 0., radius, outline);
-            b.annulus([x, y], 0., radius - 1.6, [0.085, 0.094, 0.085, 1.]);
-            b.annulus([x, y], 0., radius - 6., [0.17, 0.185, 0.17, 1.]);
-            b.annulus([x, y + 0.9], 0., radius - 7., [0.12, 0.132, 0.12, 1.]);
-            for i in 0..24 {
-                let dir = Vec2::from_angle((i as f32 * 15. + value * 270.).to_radians());
-                let at = center + dir * (radius - 4.);
-                b.rect(at.x - 0.8, at.y - 0.8, 1.6, 1.6, rim);
-            }
-            let dir = Vec2::from_angle((135. + value * 270.).to_radians());
-            let p = center + dir * 3.;
-            let q = center + dir * (radius - 2.);
-            b.line(
-                p.x,
-                p.y,
-                q.x,
-                q.y,
-                2.1,
-                if t.power { color } else { label_col },
-            );
-            b.text_centered(
-                x,
-                y + radius + 7.,
-                1.1,
-                if part == Control::Volume {
-                    "VOL"
-                } else {
-                    "FREQ"
-                },
-                label_col,
-            );
-        }
+        hardware::keys(
+            b,
+            self.panel,
+            hardware::KeyColors {
+                plate,
+                dark: plate_dark,
+                light: bevel_light,
+                edge: bevel_shadow,
+                accent: color,
+            },
+            t.power,
+            t.scanning,
+            t.volume <= 0.005,
+            self.time,
+        );
+        hardware::knobs(b, self.panel, analog, t.power, color, label_col);
     }
 
     fn analyzer(
@@ -754,27 +649,28 @@ impl Display {
                 17.,
                 1.,
                 (24. - fi).max(2.),
-                [1., 1., 1., 0.06],
+                [0.12, 0.13, 0.14, 0.7],
             );
         }
         // Vertical graticule + etched scale divider + oscilloscope center hairline.
         let grid_col = [0.122, 0.157, 0.137, 0.45];
         for i in 0..=10 {
             let gx = 92. + 18. * i as f32;
-            b.rect(gx, 21., 0.6, 57., grid_col);
-            b.rect(gx, 100., 0.6, 52., grid_col);
+            b.rect(gx, 21., 1., 58., grid_col);
+            b.rect(gx, 92., 1., 62., grid_col);
         }
-        b.rect(88., 96., 188., 1., alpha(rim, 0.72));
-        b.rect(92., 125., 180., 0.6, [0.157, 0.204, 0.176, 0.55]);
+        b.rect(88., 89., 188., 1., alpha(rim, 0.7));
+        b.rect(92., 123., 180., 1., [0.157, 0.204, 0.176, 0.55]);
 
         // Exact Java frequency scale marks: 30 50 70 88 108 (always visible, dim when OFF).
         let label_alpha = if power { 0.88 } else { 0.42 };
         for (khz, lbl) in SCALE_MARKS {
             let mx = 92. + 180. * normalized(khz);
-            b.rect(mx - 0.4, 75., 0.8, 5., alpha(label_col, 0.75));
-            let lx = mx.clamp(96., 266.);
+            b.rect(mx.round(), 76., 1., 5., alpha(label_col, 0.75));
+            let half = 3. * lbl.len() as f32;
+            let lx = mx.round().clamp(87. + half, 277. - half);
             let col = if khz == 88_000 { color } else { label_col };
-            b.text_centered(lx, 83., 0.85, lbl, alpha(col, label_alpha));
+            b.text_centered(lx, 80., 1., lbl, alpha(col, label_alpha));
         }
 
         let jammer_01 = s.spectrum.as_ref().map_or(0., |v| v.jammer_01);
@@ -821,28 +717,11 @@ impl Display {
                 }
             }
 
-            // Layer 2: Live phosphor oscilloscope + S-meter + status tag.
-            cab_oscilloscope(b, s, 92., 125., 180., 20., self.time, color);
-            let signal = s.spectrum.as_ref().map_or(0., |v| v.signal_q);
-            bar(b, 92., 147., 5., 3., signal, color);
-            b.text_right(
-                272.,
-                144.,
-                0.85,
-                if s.tune.scanning {
-                    "SCAN"
-                } else if self.locked() {
-                    "LOCK"
-                } else if s.rx > 0. {
-                    "RX"
-                } else {
-                    "---"
-                },
-                color,
-            );
+            // The lock lamp and the volume bar are outside the glass.
+            cab_oscilloscope(b, s, 92., 123., 180., 58. * 0.46, self.time, color);
         } else {
             // Unpowered faint flat oscilloscope center line.
-            b.rect(92., 125., 180., 1., [0.471, 0.518, 0.541, 0.22]);
+            b.rect(92., 123., 180., 1., [0.471, 0.518, 0.541, 0.22]);
         }
 
         // Layer 3: Spring-damped glowing dial needle + compact carriage LOCK LED.
@@ -1023,6 +902,61 @@ mod tests {
             red_smeter_verts >= 20,
             "TX must light all 5 S-meter bars in red, got {red_smeter_verts} verts"
         );
+    }
+
+    #[test]
+    fn dashboard_draws_two_material_dials_and_moves_the_rim_with_the_pointer() {
+        let render = |style, value| {
+            let mut panel = Panel::new(
+                Some(Cab {
+                    id: 5,
+                    style,
+                    anchor: Vec2::splat(0.5),
+                    size: 0.15,
+                    aimed: true,
+                }),
+                false,
+                false,
+            );
+            panel.needle = value;
+            panel.knob_vol = value;
+            panel.phase = 1.;
+            let mut station = Station::default();
+            station.tune.power = true;
+            let mut ui = HudBatch::new();
+            Display {
+                panel,
+                station,
+                tx: false,
+                model: None,
+                time: 1.,
+            }
+            .dashboard(&mut ui, style);
+            assert!(ui.verts.len() < 16_000);
+            ui.verts
+                .into_iter()
+                .filter(|v| v.mode == 10.)
+                .map(|v| (v.pos_px, v.uv))
+                .collect::<Vec<_>>()
+        };
+        let a = render(CabRadioStyle::RuAnalogAmber, 0.5);
+        let b = render(CabRadioStyle::UsaTacticalGreen, 0.5);
+        let c = render(CabRadioStyle::RuAnalogAmber, 0.51);
+        assert_eq!(a.len(), 12, "two sprite quads, no flat annuli");
+        for (i, dial) in a.chunks_exact(6).enumerate() {
+            let min_y = dial.iter().map(|(p, _)| p[1]).fold(f32::INFINITY, f32::min);
+            let max_y = dial
+                .iter()
+                .map(|(p, _)| p[1])
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert!(max_y + min_y > 2. * cab::KNOBS[i].1.y + 6.);
+            assert!(
+                dial.iter()
+                    .all(|(_, uv)| uv.iter().all(|v| (0.0..=1.0).contains(v)))
+            );
+            assert_ne!(dial[0].1[1], b[6 * i].1[1]);
+            assert_ne!(dial[0].1[0], c[6 * i].1[0]);
+        }
     }
 
     #[test]
@@ -1217,6 +1151,21 @@ mod tests {
     }
 
     #[test]
+    fn cab_trace_draws_every_display_column_and_stays_behind_the_bezel() {
+        let mut station = Station::default();
+        station.receive(&[32767, -32768].repeat(320));
+        let mut b = HudBatch::new();
+        cab_oscilloscope(&mut b, &station, 92., 123., 180., 26.68, 1., AMBER);
+        assert_eq!(b.verts.len(), 180 * 2 * 6);
+        for (i, column) in b.verts.chunks_exact(12).enumerate() {
+            let x = 92. + i as f32;
+            assert!(column.iter().all(|v| {
+                (x..=x + 1.).contains(&v.pos_px[0]) && (92.0..=154.0).contains(&v.pos_px[1])
+            }));
+        }
+    }
+
+    #[test]
     fn cab_dashboard_inactive_7seg_segments_are_precomposed_not_linear_alpha() {
         for (style, lit_ch) in [
             (CabRadioStyle::RuAnalogAmber, 0usize),
@@ -1246,6 +1195,32 @@ mod tests {
                 time: 0.,
             }
             .dashboard(&mut batch, style);
+
+            // The cab uses Java's integer 3x face, 3-cell decimal spacing and 6x6 LEDs.
+            // Check the whole ink box (including inactive bars), not just the label string.
+            let mut corners = [
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+            ];
+            for v in &batch.verts {
+                let [x, y] = v.pos_px;
+                if (293.0..366.0).contains(&x) && (34.0..62.0).contains(&y) {
+                    corners = [
+                        corners[0].min(x),
+                        corners[1].min(y),
+                        corners[2].max(x),
+                        corners[3].max(y),
+                    ];
+                }
+            }
+            assert_eq!(corners, [303., 37., 354., 58.]);
+            for i in 0..6 {
+                let x = 22. + 8. * i as f32;
+                assert!(batch.verts.iter().any(|v| v.pos_px == [x, 142.]));
+                assert!(batch.verts.iter().any(|v| v.pos_px == [x + 6., 148.]));
+            }
 
             // Vertices strictly inside the recessed 7-seg glass (290..368, 31..64)
             // excluding the full-width glass rectangle itself.
