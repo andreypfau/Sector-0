@@ -76,6 +76,7 @@ pub(super) struct Pose {
     pub treatment_wall: f32,
     pub space: sector0_medical::body_pose::BodySpace,
     pub aid: Option<glam::Mat4>,
+    pub aid_step: sector0_medical::body_pose::PatientStep,
     pub dressings: [u8; 7],
     /// Camera-relative rest target in model space, only for the free right arm.
     pub free_hand: Option<glam::Vec3>,

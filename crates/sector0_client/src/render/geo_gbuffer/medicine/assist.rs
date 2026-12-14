@@ -73,6 +73,7 @@ pub(in crate::render::geo_gbuffer) fn pair(
             }
             if let Some(draw) = peers.get_mut(i) {
                 draw.pose.aid = Some(face);
+                draw.pose.aid_step = sample.step;
             }
             continue;
         }

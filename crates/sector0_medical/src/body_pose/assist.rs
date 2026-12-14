@@ -129,6 +129,29 @@ fn lower_to_patient(body: &mut Frames, point: Vec3, blend: f32) {
     }
 }
 
+/// Translation of the contact surface between consecutive server ticks,
+/// in the helper's local space. The face is already at `fraction`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PatientStep {
+    pub travel: Vec3,
+    pub fraction: f32,
+}
+
+impl PatientStep {
+    fn wrist(self, offset: Vec3) -> Vec3 {
+        let reachable = |v: Vec3| v.normalize_or(Vec3::NEG_Z) * v.length().clamp(0.055, 0.745);
+        if self.travel == Vec3::ZERO || !self.travel.is_finite() {
+            return reachable(offset);
+        }
+        // Clamping the interpolated goal creates a kink if only one
+        // endpoint is in reach. Interpolate the reachable goals, then
+        // solve the elbow once so neither bone changes length.
+        let t = super::unit(self.fraction);
+        let from = offset - self.travel * t;
+        reachable(reachable(from).lerp(reachable(from + self.travel), t))
+    }
+}
+
 impl TreatmentMotion {
     pub fn assists_player(self) -> bool {
         self.other
@@ -172,6 +195,16 @@ impl TreatmentMotion {
     }
 
     pub fn reach_patient(self, body: &mut Frames, face: Mat4, blend: f32) {
+        self.reach_moving_patient(body, face, blend, PatientStep::default());
+    }
+
+    pub fn reach_moving_patient(
+        self,
+        body: &mut Frames,
+        face: Mat4,
+        blend: f32,
+        step: PatientStep,
+    ) {
         if blend <= 0. {
             return;
         }
@@ -196,8 +229,7 @@ impl TreatmentMotion {
                 0.208
             };
             let target = face.transform_point3(Vec3::new(x, -0.062, -0.091 - 0.09 * (1. - t)));
-            let v = target - shoulder;
-            let hand = shoulder + v.normalize_or(Vec3::NEG_Z) * v.length().clamp(0.055, 0.745);
+            let hand = shoulder + step.wrist(target - shoulder);
             let pole = shoulder + Vec3::new(side * 0.68, -0.92, 0.25);
             let elbow = solve_two_bone_ik(shoulder, hand, pole, 0.375, 0.375);
             // The resting elbow has its own support plane. Carry both bone
@@ -215,6 +247,57 @@ impl TreatmentMotion {
 mod tests {
     use super::*;
     use crate::{BodyZone, body_pose::BaseMotion};
+
+    // Recorded lateral step, ticks 17 and 18 of an assisted bandage.
+    // The wrist leaves the reachable sphere part way through this tick.
+    #[test]
+    fn fast_patient_crossing_reach_limit_follows_server_wrists() {
+        let start = Mat4::from_cols_array(&[
+            -0.998536, -0.054090, -0.000029, 0., -0.054013, 0.997131, -0.053026, 0., 0.002897,
+            -0.052947, -0.998593, 0., 0.481207, 0.942635, -0.737402, 1.,
+        ]);
+        let delta = Vec3::X * 0.5289064;
+        for slim in [false, true] {
+            let base = BaseMotion {
+                slim,
+                ..Default::default()
+            };
+            let motion = |t: f32| TreatmentMotion {
+                zone: BodyZone::LeftArm,
+                item: MedItemKind::AsepticBandage,
+                progress: (17. + t) / 61.,
+                weight: 1.,
+                other: true,
+            };
+            let surface = |t: f32| Mat4::from_translation(delta * t) * start;
+            let a = base.solve_with_patient(Some(motion(0.)), Some(surface(0.)));
+            let b = base.solve_with_patient(Some(motion(1.)), Some(surface(1.)));
+            for i in 0..=100 {
+                let t = i as f32 * 0.01;
+                let m = motion(t);
+                let mut pose = base.core();
+                m.apply_to(&mut pose, 0., 0., slim, 0.);
+                m.reach_moving_patient(
+                    &mut pose,
+                    surface(t),
+                    m.sample(0., 0., slim).blend,
+                    PatientStep {
+                        travel: delta,
+                        fraction: t,
+                    },
+                );
+                for j in [7, 10] {
+                    let want = a[j].w_axis.lerp(b[j].w_axis, t);
+                    let err = want.distance(pose[j].w_axis);
+                    assert!(err < 1. / 16., "t={t} joint={j} error={err}");
+                    for k in [j - 2, j - 1] {
+                        let len = pose[k].w_axis.distance(pose[k + 1].w_axis);
+                        assert!((len - 0.375).abs() < 0.0001, "{len}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn both_arms_keep_their_length_through_release_when_the_patient_turns() {

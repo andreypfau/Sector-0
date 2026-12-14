@@ -5,7 +5,7 @@ mod rig;
 mod space;
 mod surface;
 use crate::{BodyZone, MedItemKind};
-pub use assist::front_surface;
+pub use assist::{PatientStep, front_surface};
 use glam::{Quat, Vec3};
 pub use rig::*;
 pub use space::{BodySpace, above_support};

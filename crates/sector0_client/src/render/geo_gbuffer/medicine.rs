@@ -502,10 +502,11 @@ impl Action {
             .motion
             .apply_to(&mut body, p.crouch, p.prone, slim, p.treatment_wall);
         if let Some(face) = p.aid {
-            self.motion.reach_patient(
+            self.motion.reach_moving_patient(
                 &mut body,
                 face,
                 self.motion.sample(p.crouch, p.prone, slim).blend,
+                p.aid_step,
             );
         }
         space.constrain(&mut body, p.prone);

@@ -43,6 +43,7 @@ pub(super) struct Track {
 
 pub(crate) struct Contact {
     pub face: glam::Mat4,
+    pub step: sector0_medical::body_pose::PatientStep,
     pub feet_delta: DVec3,
     pub elapsed: f32,
 }
@@ -109,6 +110,10 @@ impl Sector0ClientWorldState {
                 rot(a).slerp(rot(b), alpha),
                 pos(a).lerp(pos(b), alpha),
             ),
+            step: sector0_medical::body_pose::PatientStep {
+                travel: pos(b) - pos(a),
+                fraction: alpha,
+            },
             feet_delta: delta(a).lerp(delta(b), f64::from(alpha)),
             elapsed: f32::from(a.elapsed) + alpha * f32::from(b.elapsed - a.elapsed),
         })
@@ -182,6 +187,8 @@ mod tests {
         world.receive_aid(sample(21, 0.2), now - SERVER_TICK_NS);
         let c = world.aid_contact(21, 20.25).unwrap();
         assert!((c.face.w_axis.x - 0.05).abs() < 0.001);
+        assert!((c.step.travel.x - 0.2).abs() < 0.001);
+        assert!((c.step.fraction - 0.25).abs() < 0.001);
         assert!((c.feet_delta.x + 0.05).abs() < 0.001);
     }
 
