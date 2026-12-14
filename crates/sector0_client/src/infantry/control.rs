@@ -2346,50 +2346,55 @@ pub fn apply_infantry_camera_effects(
                 });
         let (step_y, step_pitch, step_roll) = super::camera::step(&inf);
         // Visual offset only. Never feed an item's look offset back into the player's orientation.
-        let (treat_pitch, treat_drop) = joined
+        let (treat_pitch, treat_drop, reach) = joined
             .iter()
             .next()
             .and_then(|j| u32::try_from(j.player_id).ok())
             .and_then(|id| world_state.medical_pose(id))
-            .filter(|m| {
-                (m.target_kind == 0
-                    || (m.target_kind == 1
-                        && matches!(m.zone as u8, 5 | 6)
-                        && matches!(m.item_id, "aseptic_bandage" | "field_plaster")))
-                    && inf.roll.is_none()
-                    && inf.parkour.is_none()
-            })
-            .map_or((0., 0.), |m| {
-                if m.target_kind == 1 {
-                    return super::camera::assisted_leg_view(
-                        pitch,
-                        m.progress_01,
-                        m.weight_01,
-                        inf.smooth_eye_offset_m,
-                    );
+            .filter(|_| inf.roll.is_none() && inf.parkour.is_none())
+            .map_or((0., 0., 0.), |m| {
+                let dressing = matches!(m.item_id, "aseptic_bandage" | "field_plaster");
+                let args = (m.progress_01, m.weight_01, inf.smooth_eye_offset_m);
+                if m.target_kind == 1 && dressing {
+                    let fallen = world_state
+                        .player_medical
+                        .get(&m.target_id)
+                        .is_some_and(|s| s.life_state == LifeStateKind::Downed);
+                    if fallen {
+                        return super::camera::assisted_ground_view(pitch, args.0, args.1, args.2);
+                    }
+                    if matches!(m.zone as u8, 5 | 6) {
+                        let (angle, drop) =
+                            super::camera::assisted_leg_view(pitch, args.0, args.1, args.2);
+                        return (angle, drop, 0.);
+                    }
                 }
-                super::camera::treatment_view(
+                if m.target_kind != 0 {
+                    return (0., 0., 0.);
+                }
+                let (angle, drop) = super::camera::treatment_view(
                     m.zone as u8,
-                    matches!(m.item_id, "aseptic_bandage" | "field_plaster"),
+                    dressing,
                     pitch,
-                    m.progress_01,
-                    m.weight_01,
-                    inf.smooth_eye_offset_m,
-                )
+                    args.0,
+                    args.1,
+                    args.2,
+                );
+                (angle, drop, 0.)
             });
         let target_eye = 1.62 + inf.smooth_eye_offset_m + dip - drop * brace + step_y - treat_drop;
-        let residual_y = target_eye - mcrs_eye;
-        if residual_y.abs() > 1e-6 {
-            tf.translation.y += residual_y;
+        let delta = mc_look_dir(yaw, 0.) * reach + glam::Vec3::Y * (target_eye - mcrs_eye);
+        if delta.length_squared() > 1e-12 {
+            tf.translation += bevy::math::Vec3::from_array(delta.to_array());
             if let Some(ref mut origin) = origin_res {
-                let world_y = f64::from(origin.section.y * 16)
-                    + f64::from(origin.offset.y)
-                    + f64::from(residual_y);
-                let world_x = f64::from(origin.section.x * 16) + f64::from(origin.offset.x);
-                let world_z = f64::from(origin.section.z * 16) + f64::from(origin.offset.z);
-                origin.set_if_neq(CameraOrigin::of(bevy::math::DVec3::new(
-                    world_x, world_y, world_z,
-                )));
+                let position = bevy::math::DVec3::new(
+                    f64::from(origin.section.x * 16) + f64::from(origin.offset.x),
+                    f64::from(origin.section.y * 16) + f64::from(origin.offset.y),
+                    f64::from(origin.section.z * 16) + f64::from(origin.offset.z),
+                );
+                origin.set_if_neq(CameraOrigin::of(
+                    position + bevy::math::DVec3::from_array(delta.as_dvec3().to_array()),
+                ));
             }
         }
 

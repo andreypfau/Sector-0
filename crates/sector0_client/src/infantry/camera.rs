@@ -77,6 +77,19 @@ pub(super) fn step(s: &InfantryControlState) -> (f32, f32, f32) {
     )
 }
 
+/// Follow the bend without crossing the horizontal movement envelope.
+/// The view returns with the hands and never writes to the input rotation.
+pub(super) fn assisted_ground_view(
+    pitch: f32,
+    t: f32,
+    weight: f32,
+    eye_offset: f32,
+) -> (f32, f32, f32) {
+    let u = (t / 0.18).min((1. - t) / 0.16).clamp(0., 1.);
+    let w = u * u * (3. - 2. * u) * weight.clamp(0., 1.) * (1. + eye_offset).clamp(0., 1.);
+    ((52. - pitch).clamp(0., 52.) * w, 0.39 * w, 0.24 * w)
+}
+
 /// A patient is in front of the player. Keep a shallower angle than
 /// when looking down at one's own shin and leave the eye height unchanged.
 pub(super) fn assisted_leg_view(pitch: f32, t: f32, weight: f32, eye_offset: f32) -> (f32, f32) {
@@ -168,6 +181,19 @@ mod tests {
             assert_eq!(view(true, 0., 1.), 0.);
             assert!(view(false, 0., 0.5) <= 38.);
         }
+    }
+
+    #[test]
+    fn kneeling_view_returns_on_release_and_respects_deeper_look() {
+        let view = |t, w| assisted_ground_view(55., t, w, 0.);
+        for t in [0., 1.] {
+            assert_eq!(view(t, 1.), (0., 0., 0.));
+        }
+        assert_eq!(view(0.5, 0.), (0., 0., 0.));
+        assert_eq!(view(0.5, 1.), (0., 0.39, 0.24));
+        assert_eq!(view(0.5, 0.5), (0., 0.195, 0.12));
+        assert_eq!(assisted_ground_view(22., 0.5, 1., 0.).0, 30.);
+        assert_eq!(assisted_ground_view(22., 0.5, 1., -1.2), (0., 0., 0.));
     }
 
     #[test]
