@@ -109,7 +109,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let luma = dot(base, vec3<f32>(0.2126, 0.7152, 0.0722));
         let dark = 1.0 - smoothstep(0.025, 0.17, luma);
         let fill = vec3<f32>(0.99, 1.0, 0.95) * (0.0025 + 0.005 * hemi + 0.004 * edge * edge);
-        let shaded = (base * diffuse + dark * fill) * sky;
+        // The soft fill on dark texels is bounced local light too. Leaving it
+        // untinted made hands and objects stay blue in a torch-lit room.
+        let shaded = (base * diffuse + dark * fill * u.tint_emissive.rgb) * sky;
         return vec4<f32>(shaded + base * u.tint_emissive.w, 4.0);
     }
 

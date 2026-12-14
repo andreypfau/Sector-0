@@ -9,13 +9,14 @@ use bevy::render::view::ViewTarget;
 use bevy::render::{Extract, ExtractSchedule, MainWorld, RenderApp};
 use bytemuck::{Pod, Zeroable};
 use glam::{EulerRot, Mat4, Quat, Vec3};
+use mcrs_minecraft_block::definition::{BlockStateFlags, Blocks};
 use mcrs_minecraft_client_world::column_store::ColumnStore;
 use mcrs_minecraft_client_world::player::Player;
 use mcrs_minecraft_entity_visual::CameraMode;
 use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
 use mcrs_minecraft_render::sky::ExtractedSky;
 use mcrs_minecraft_render::{CameraOrigin, DEPTH_COMPARE, WorldPass};
-use mcrs_minecraft_volume::LightVolume;
+use mcrs_minecraft_volume::{BlockVolume, LightVolume};
 use mcrs_voxel::BlockPos;
 use sector0_data::geo::parse_geo_json;
 
@@ -117,6 +118,54 @@ impl Default for ExtractedViewmodel {
     }
 }
 
+/// Follow local illumination over a small, frame-rate-independent interval.
+/// Do not carry the old light across a teleport, a pause or a world change.
+#[derive(Default)]
+pub(super) struct EyeAdaptation(Option<(bevy::math::DVec3, Vec2)>);
+
+impl EyeAdaptation {
+    fn step(&mut self, p: bevy::math::DVec3, light: Vec2, dt: f32) -> Vec2 {
+        let v = match self.0 {
+            Some((last, v)) if p.distance_squared(last) < 4. && (0.0..0.25).contains(&dt) => {
+                v.lerp(light, 1. - (-dt / 0.095).exp())
+            }
+            _ => light,
+        };
+        self.0 = Some((p, v));
+        v
+    }
+}
+
+/// Voxel lights live at block centres. Interpolate sky and block channels
+/// separately before computing illumination. Missing neighbors at the edge
+/// of a streamed section must not pull the sample towards darkness.
+fn eye_light(eye: bevy::math::DVec3, sample: impl Fn(BlockPos) -> Option<u8>) -> Option<Vec2> {
+    if !eye.is_finite() {
+        return None;
+    }
+    let grid = eye - bevy::math::DVec3::splat(0.5);
+    let cell = grid.floor();
+    let t = (grid - cell).as_vec3();
+    let first = cell.as_ivec3();
+    let at = BlockPos::new(first.x, first.y, first.z);
+    let mut total = Vec2::ZERO;
+    let mut weight = 0.;
+    for (dx, wx) in [(0, 1. - t.x), (1, t.x)] {
+        for (dy, wy) in [(0, 1. - t.y), (1, t.y)] {
+            for (dz, wz) in [(0, 1. - t.z), (1, t.z)] {
+                let w = wx * wy * wz;
+                if w > 0.
+                    && let Some(b) = sample(at.offset(dx, dy, dz))
+                {
+                    total += Vec2::new(f32::from(b & 15), f32::from(b >> 4)) * w;
+                    weight += w;
+                }
+            }
+        }
+    }
+    (weight > 0.).then(|| total / (15. * weight))
+}
+
 /// Blends world daylight with the player's local voxel sky/block light so 1P hands and items
 /// dim naturally inside dark rooms while preserving torchlight and interactive UI legibility.
 #[must_use]
@@ -176,16 +225,16 @@ pub(crate) fn compute_viewmodel_tint(
     } else {
         0.0
     };
-    let torch_term = block.powf(1.7) * 0.92;
-    if torch_term <= 0.01 {
-        return [1.0, 1.0, 1.0];
-    }
-    let sky_term = day * (0.20 + 0.80 * sky * sky);
-    let warm = (torch_term / (torch_term + sky_term * 1.15 + 0.04)).clamp(0.0, 1.0);
+    // Fade weak spill continuously to neutral under open sky.
+    let torch_term = (block.powf(1.7) * 0.92 - 0.012).max(0.);
+    // The readability floor isn't incoming light. Count only sky reaching
+    // this cell, so changing time outside a windowless room cannot cool it.
+    let sky_term = day * sky * sky;
+    let warm = (torch_term / (torch_term + sky_term * 0.68 + 0.06)).clamp(0.0, 1.0);
     [
-        1.0 + 0.22 * warm,
-        1.0 - 0.16 * warm,
-        1.0 - 0.50 * warm,
+        1.0 + 0.25 * warm,
+        1.0 - 0.15 * warm,
+        1.0 - 0.53 * warm,
     ]
 }
 
@@ -282,6 +331,7 @@ pub(super) fn extract_viewmodel_state(
     mut out: ResMut<ExtractedViewmodelRes>,
     mut stow: Local<Option<(ViewmodelPose, f32)>>,
     mut carry: Local<crate::tactical::presentation::Operator>,
+    mut adaptation: Local<EyeAdaptation>,
 ) {
     let mut ex = ExtractedViewmodel::default();
     if let Some(root) = main.get_resource::<Sector0AssetsRoot>() {
@@ -295,17 +345,32 @@ pub(super) fn extract_viewmodel_state(
         main.get_resource::<CameraOrigin>(),
     ) {
         let eye = origin.section.as_dvec3() * 16.0 + origin.offset.as_dvec3();
-        if eye.is_finite() {
-            let bp = BlockPos::new(
-                eye.x.floor() as i32,
-                eye.y.floor() as i32,
-                eye.z.floor() as i32,
-            );
-            if let Ok(packed) = columns.light(bp) {
-                ex.local_sky_light = f32::from(packed & 0x0f) / 15.0;
-                ex.local_block_light = f32::from(packed >> 4) / 15.0;
+        let blocks = main.get_resource::<Blocks>();
+        let sample = |bp| {
+            let b = columns.light(bp).ok()?;
+            // A full wall has no air sample. Counting it as black makes the
+            // hands suddenly go dark when the camera approaches the wall.
+            if b == 0
+                && let Some(states) = blocks
+                && states
+                    .state(columns.block(bp).ok()?)
+                    .flags
+                    .contains(BlockStateFlags::IS_SOLID_RENDER)
+            {
+                return None;
             }
+            Some(b)
+        };
+        if let Some(target) = eye_light(eye, sample) {
+            let dt = main.get_resource::<Time>().map_or(1., Time::delta_secs);
+            let light = adaptation.step(eye, target, dt);
+            ex.local_sky_light = light.x;
+            ex.local_block_light = light.y;
+        } else {
+            adaptation.0 = None;
         }
+    } else {
+        adaptation.0 = None;
     }
     if let Some(pose) = main
         .get_resource::<crate::tactical::radio_ew::RadioEwState>()
@@ -2487,6 +2552,72 @@ mod tests {
         assert!(indoor_torch >= 0.80, "indoor torchlight={indoor_torch}");
         assert!(dark_ui >= 0.40, "interactive radio/workbench floor={dark_ui}");
         assert!(nan_safe.is_finite() && (0.14..=1.0).contains(&nan_safe));
+    }
+
+    #[test]
+    fn eye_light_interpolates_both_channels_across_cell_and_section_boundaries() {
+        use bevy::math::DVec3;
+        let sample = |p: BlockPos| Some(if p.x < -16 { 0x0f } else { 0xf0 });
+        let at = |x: f64| eye_light(DVec3::new(x, -58.2, 0.1), sample).unwrap();
+        assert_eq!(at(-16.5), Vec2::X);
+        assert!(at(-16.).abs_diff_eq(Vec2::splat(0.5), 1e-6));
+        assert_eq!(at(-15.5), Vec2::Y);
+        assert!(at(-16.001).abs_diff_eq(at(-15.999), 0.003));
+        let corner = eye_light(DVec3::ZERO, |p| {
+            Some(if p == BlockPos::new(-1, -1, -1) {
+                0xf0
+            } else {
+                0x00
+            })
+        })
+        .unwrap();
+        assert!(corner.abs_diff_eq(Vec2::new(0., 0.125), 1e-6));
+    }
+
+    #[test]
+    fn eye_light_never_counts_unloaded_cells_as_a_bright_or_dark_voxel() {
+        use bevy::math::DVec3;
+        let p = DVec3::new(16., -58.2, -16.);
+        let partial = eye_light(p, |b| (b.x < 16).then_some(0x96)).unwrap();
+        assert!(partial.abs_diff_eq(Vec2::new(0.4, 0.6), 1e-6));
+        assert!(eye_light(p, |_| None).is_none());
+        assert!(eye_light(DVec3::NAN, |_| Some(15)).is_none());
+        assert!(
+            eye_light(p, |_| Some(0))
+                .unwrap()
+                .abs_diff_eq(Vec2::ZERO, 1e-6)
+        );
+    }
+
+    #[test]
+    fn adaptation_is_frame_independent_and_starts_fresh_at_a_new_location() {
+        use bevy::math::DVec3;
+        let mut mid = vec![];
+        for fps in [30, 60, 120, 144] {
+            let dt = 1. / fps as f32;
+            let mut eye = EyeAdaptation::default();
+            let start = DVec3::new(1_090_822., -58.2, -11_290_442.);
+            assert_eq!(eye.step(start, Vec2::X, dt), Vec2::X);
+            let mut v = Vec2::X;
+            for k in 1..=fps / 6 {
+                let p = start + DVec3::X * (k as f64 * 8. / fps as f64);
+                v = eye.step(p, Vec2::Y, dt);
+            }
+            assert!(v.y > 0.68 && v.y < 0.93, "{v:?}");
+            mid.push(v);
+            assert_eq!(eye.step(start + DVec3::X * 65., Vec2::X, dt), Vec2::X);
+            assert_eq!(eye.step(start + DVec3::X * 65., Vec2::Y, f32::NAN), Vec2::Y);
+        }
+        assert!(mid.windows(2).all(|p| p[0].abs_diff_eq(p[1], 0.0001)));
+    }
+
+    #[test]
+    fn warm_surface_tint_is_not_diluted_by_the_visibility_floor_in_a_roofed_room() {
+        let day = compute_viewmodel_tint(1., 0., 10. / 15., false);
+        let night = compute_viewmodel_tint(0., 0., 10. / 15., false);
+        assert!(Vec3::from(day).abs_diff_eq(Vec3::from(night), 0.005));
+        let outside = compute_viewmodel_tint(1., 1., 2. / 15., false);
+        assert!(Vec3::from(outside).abs_diff_eq(Vec3::ONE, 0.02));
     }
 
     #[test]
