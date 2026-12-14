@@ -449,6 +449,14 @@ fn main() -> AppExit {
         ));
 
     if let Some(qa_port) = cli.qa_port {
+        if cfg!(debug_assertions)
+            && cli.offscreen.is_some()
+            && server_addr.is_some()
+            && initial_ip.is_loopback()
+            && std::env::var("SECTOR0_QA_POSE").as_deref() == Ok("1")
+        {
+            app.init_resource::<sector0_client::render::geo_gbuffer::PoseProbe>();
+        }
         app.add_plugins(Sector0QaBridgePlugin { port: qa_port });
     }
     if let Some((yaw, pitch)) = cli.look {

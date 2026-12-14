@@ -215,6 +215,7 @@ enum QaCommand {
         #[serde(default)]
         trigger_draw: Option<bool>,
     },
+    PoseFrame,
     SetMedicalPreview {
         injured: bool,
     },
@@ -746,6 +747,7 @@ struct QaInfantryParams<'w, 's> {
 
 #[derive(SystemParam)]
 struct QaWorldExtraParams<'w, 's> {
+    pose_probe: Option<Res<'w, crate::render::geo_gbuffer::PoseProbe>>,
     npcs: Option<Res<'w, crate::render::geo_gbuffer::NpcActors>>,
     columns: Option<Res<'w, ColumnStore>>,
     blocks: Option<Res<'w, Blocks>>,
@@ -1712,6 +1714,12 @@ fn process_qa_requests(
                 }
                 r#"{"ok":true}"#.to_owned()
             }
+            QaCommand::PoseFrame => match extra.pose_probe.as_deref() {
+                Some(probe) => serde_json::json!({"ok":true,"actors":probe.snapshot()}).to_string(),
+                None => qa_err(
+                    "pose capture requires a local offscreen debug session with SECTOR0_QA_POSE=1",
+                ),
+            },
             QaCommand::SetMedicalPreview { injured } => {
                 infantry.inf.qa.medical_override = if injured {
                     Some(sample_injured_medical_state())

@@ -1,4 +1,6 @@
 mod avatar;
+mod diagnostics;
+pub use diagnostics::PoseProbe;
 mod cab;
 mod fx;
 pub(crate) use fx::FxSockets;
@@ -163,6 +165,8 @@ struct ExtractedDetachedTurretEntry {
 
 #[derive(Resource, Default)]
 pub(crate) struct ExtractedGeoFrame {
+    pub(crate) probe: Option<PoseProbe>,
+    probe_stances: HashMap<u32, u8>,
     wheels: HashMap<u32, f32>,
     aircraft: HashMap<u32, crate::tactical::presentation::Motion>,
     sockets: FxSockets,
@@ -434,6 +438,15 @@ fn extract_geo_frame(
     viewmodel: Option<Res<super::viewmodel_pass::ExtractedViewmodelRes>>,
 ) {
     extracted.peers.clear();
+    extracted.probe = main.get_resource::<PoseProbe>().cloned();
+    extracted.probe_stances.clear();
+    if extracted.probe.is_some()
+        && let Some(state) = main.get_resource::<Sector0ClientWorldState>()
+    {
+        extracted
+            .probe_stances
+            .extend(state.player_stances.iter().map(|(id, s)| (*id, s.stance)));
+    }
     extracted.local_fx = None;
     extracted.vehicles.clear();
     extracted.detached_turrets.clear();
@@ -1546,6 +1559,16 @@ fn prepare_geo_gpu_buffers(
         {
             fx.insert(peer.entity, origins);
         }
+    }
+    if let Some(probe) = &extracted.probe {
+        probe.record(
+            &extracted.peers,
+            instances.get(first_peer..).unwrap_or_default(),
+            &bones_flat,
+            clip_from_rel,
+            cam_sec,
+            &extracted.probe_stances,
+        );
     }
     extracted.sockets.replace(fx);
     // Update previous hull cache for motion vectors.

@@ -2678,6 +2678,7 @@ pub(crate) fn draw_vehicle_hud_2d(
     extracted: Res<ExtractedHudRes>,
     frame_view: Option<Res<FrameView>>,
     xray_pip: Option<Res<XRayPipTargets>>,
+    geometry: Option<Res<super::geo_gbuffer::ExtractedGeoFrame>>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     pipe_opt: Option<ResMut<Hud2dPipeline>>,
@@ -2740,7 +2741,7 @@ pub(crate) fn draw_vehicle_hud_2d(
     let own_pip_active = xray_pip.as_deref().is_some_and(|p| p.own_active);
     let hit_pip_active = xray_pip.as_deref().is_some_and(|p| p.hit_active);
     let med_pip_active = xray_pip.as_deref().is_some_and(|p| p.med_active);
-    let (verts, aperture_u) = build_vehicle_hud_vertices(
+    let (mut verts, aperture_u) = build_vehicle_hud_vertices(
         &extracted.0,
         w,
         h,
@@ -2750,6 +2751,11 @@ pub(crate) fn draw_vehicle_hud_2d(
         hit_pip_active,
         med_pip_active,
     );
+    if let Some(probe) = geometry.as_deref().and_then(|geo| geo.probe.as_ref()) {
+        let mut batch = HudBatch { verts };
+        probe.draw(&mut batch, w, h);
+        verts = batch.verts;
+    }
     if verts.is_empty() {
         return;
     }
