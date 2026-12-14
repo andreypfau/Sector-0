@@ -113,6 +113,7 @@ pub(super) struct Footwork {
     last: Option<glam::DVec3>,
     contact: [Option<glam::DVec3>; 2],
     travel: glam::Vec3,
+    travel_speed: f32,
     preview: bool,
 }
 
@@ -161,22 +162,40 @@ impl Footwork {
         use std::f32::consts::{PI, TAU};
         let last = self.last.replace(pos).unwrap_or(pos);
         let delta = (pos - last).as_vec3();
-        if !delta.is_finite() || delta.length_squared() > 1.44 {
+        // A position correction can span many short render frames. Reject
+        // the tick displacement even when each visual delta looks plausible.
+        let correction = phase.is_none() && speed >= 20.;
+        if correction || !delta.is_finite() || delta.length_squared() > 1.44 {
+            // Rebase on the first normal tick, which can still contain the
+            // remaining fraction of the interpolation from a correction.
+            self.last = None;
             self.contact = [None; 2];
             self.travel = glam::Vec3::ZERO;
+            self.travel_speed = 0.;
             p.steps = [glam::Vec3::ZERO; 2];
             return;
         }
         let flat = delta.with_y(0.);
         let facing = glam::Quat::from_rotation_y(yaw);
-        let rate = stride_rate(speed, p.prone);
+        // A remote root moves across render frames even when the last pair
+        // of packets reported no delta. Count the distance exactly once and
+        // smooth only the speed used to cap cadence on fast strides.
+        let speed = if phase.is_none() {
+            let measured = (flat.length() / dt.max(0.0001)).min(12.);
+            approach(&mut self.travel_speed, measured, dt, 10.);
+            self.travel_speed
+        } else {
+            speed
+        };
+        let cadence_speed = speed.max(0.2);
+        let rate = stride_rate(cadence_speed, p.prone);
         if let Some(dir) = flat.try_normalize() {
             self.travel = self.travel.lerp(dir, 1. - (-16. * dt).exp());
         }
         // A reversal must pass through zero. Normalising a near-zero vector
         // used to move the swinging boot across its entire arc in one frame.
         let dir = facing.inverse() * self.travel;
-        let radians_per_metre = rate / speed.max(0.2);
+        let radians_per_metre = rate / cadence_speed;
         p.phase = phase
             .unwrap_or(p.phase + flat.length() * radians_per_metre)
             .rem_euclid(TAU);
@@ -309,6 +328,14 @@ fn assisted_shift(previous: glam::DVec3, gap: glam::DVec3, aided: bool, dt: f32)
 }
 
 impl Rig {
+    pub(crate) fn stride_audio(&self) -> (f32, f32, bool) {
+        let p = &self.pose;
+        let walking = p.roll.is_none()
+            && !self.stumble.active()
+            && sector0_protocol::parkour::Move::from_body_action(p.action).is_none();
+        (p.phase, p.sprint, walking)
+    }
+
     /// Called only on Shift + inspect, for nearby players. Return None for a
     /// native skin whose palette isn't available to this renderer.
     pub(crate) fn inspection_skin(&self, yaw: f32) -> Option<(super::avatar::Palette, bool)> {
@@ -407,7 +434,12 @@ impl Rig {
         let p = &mut self.pose;
         Roll::advance(&mut p.roll, dt);
         let stance = world.player_stances.get(&self.eid).map_or(0, |s| s.stance);
-        let speed = (motion.movement().xz().length() as f32 * 20.).min(7.);
+        let tick_speed = motion.movement().xz().length() as f32 * 20.;
+        let speed = if tick_speed >= 20. {
+            0.
+        } else {
+            tick_speed.min(7.)
+        };
         approach(&mut p.prone, f32::from(stance == 2), dt, 6.7);
         approach(
             &mut p.crouch,
@@ -458,7 +490,7 @@ impl Rig {
         let dy = (motion.current.yaw - motion.previous.yaw + 180.).rem_euclid(360.) - 180.;
         let yaw = std::f32::consts::PI
             - (motion.previous.yaw + dy * partial + self.aid_turn).to_radians();
-        self.feet.update(p, pos, yaw, speed, dt);
+        self.feet.update(p, pos, yaw, tick_speed, dt);
         (p.treatment_wall, p.space) =
             super::medicine::body_space(pos, yaw, terrain, p.treatment.is_some());
         self.stumble.advance(
@@ -878,6 +910,43 @@ mod tests {
         assert!((12.42..=12.58).contains(&edge.x));
         assert_eq!(edge.y, 56.);
     }
+    #[test]
+    fn interpolated_teleport_is_not_a_burst_of_steps() {
+        let mut gait = Footwork::default();
+        let mut p = Pose::default();
+        for frame in 0..24 {
+            let pos = glam::DVec3::Z * (f64::from(frame) * 0.6);
+            gait.update(&mut p, pos, 0., 72., 1. / 120.);
+        }
+        // The last fraction of interpolation is sampled with a stationary tick.
+        gait.update(&mut p, glam::DVec3::Z * 14.4, 0., 0., 1. / 120.);
+        assert_eq!(p.phase, 0.);
+        assert_eq!(p.steps, [glam::Vec3::ZERO; 2]);
+    }
+
+    #[test]
+    fn uneven_packet_velocity_keeps_the_same_stride_over_a_walk() {
+        for hz in [30, 60, 144] {
+            let mut gait = Footwork::default();
+            let mut p = Pose {
+                moving: 1.,
+                ..Default::default()
+            };
+            for i in 0..=hz * 4 {
+                // A visual root can still move between updates with zero tick velocity.
+                let pos = glam::DVec3::Z * (4.3 * f64::from(i) / f64::from(hz));
+                let packet_speed = if (i * 20 / hz) % 2 == 0 { 0. } else { 7. };
+                gait.update(&mut p, pos, 0., packet_speed, 1. / hz as f32);
+            }
+            let expected = (stride_rate(4.3, 0.) * 4.).rem_euclid(std::f32::consts::TAU);
+            assert!(
+                (p.phase - expected).abs() < 0.01,
+                "{} vs {expected}",
+                p.phase
+            );
+        }
+    }
+
     #[test]
     fn planted_boot_holds_world_contact_and_resets_on_teleport() {
         let mut gait = Footwork::default();

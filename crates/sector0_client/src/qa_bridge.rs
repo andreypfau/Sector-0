@@ -533,6 +533,8 @@ struct QaStateResponse {
     sounds_played_total: u64,
     fall_sounds_started: u64,
     last_fall_sound: Option<&'static str>,
+    steps_started: u64,
+    last_step: Option<&'static str>,
     voxel_clods: usize,
     blood_decals: usize,
     npc_voices_started: u64,
@@ -1124,6 +1126,8 @@ fn process_qa_requests(
                     sounds_played_total: audio_metrics.sounds_played_total,
                     fall_sounds_started: audio_metrics.fall_sounds_started,
                     last_fall_sound: audio_metrics.last_fall_sound,
+                    steps_started: audio_metrics.steps_started,
+                    last_step: audio_metrics.last_step,
                     voxel_clods: vfx.particles.iter().filter(|p| {
                         p.kind == crate::render::vfx_pass::ParticleKind::VoxelClod
                     }).count(),

@@ -540,6 +540,17 @@ mod tests {
         continuous: bool,
         changes: &[(usize, Room)],
     ) -> (Vec<f32>, f32) {
+        let db = if changes.is_empty() { 0. } else { -9. };
+        render_at_level(clip, room, continuous, changes, db)
+    }
+
+    fn render_at_level(
+        clip: &str,
+        room: Option<Room>,
+        continuous: bool,
+        changes: &[(usize, Room)],
+        db: f32,
+    ) -> (Vec<f32>, f32) {
         let mut manager = AudioManager::<Capture>::new(AudioManagerSettings::default()).unwrap();
         let mut bus = Bus::install(&mut manager).unwrap();
         let mut builder = TrackBuilder::new()
@@ -556,7 +567,7 @@ mod tests {
             .join(clip);
         let mut data = StaticSoundData::from_file(path)
             .unwrap()
-            .volume(Decibels(if changes.is_empty() { 0. } else { -9. }));
+            .volume(Decibels(db));
         if !changes.is_empty() {
             data = data.loop_region(..);
         }
@@ -598,6 +609,54 @@ mod tests {
             assert!(samples[end + 2000..].iter().any(|v| v.abs() > 0.000001));
         }
         (samples, peak_us)
+    }
+
+    #[test]
+    fn compare_recorded_world_sources_in_field_at_wall_and_indoors() {
+        let field = probe(EAR, 0., |_| None);
+        let wall = probe(EAR, 0., |p| (p.x == 5).then_some("stone"));
+        let house = enclosed(3, "stone");
+        let environments = [("field", field), ("wall", wall), ("house", house)];
+        for (name, clip, gain) in [
+            ("step", "player/steps/stone_2.ogg", 0.49),
+            ("drop", "grenade/bounce.ogg", OBJECT_CONTACT_GAIN),
+            ("npc", "player/voice/exertion_breath_1.ogg", 0.66),
+            ("flyby", "", 1.),
+        ] {
+            let play = |room| {
+                if name == "flyby" {
+                    propagation::capture::passage("mavic_3t", 6600., true, |bus| bus.profile(room))
+                } else {
+                    render_at_level(clip, Some(room), false, &[], linear_gain_to_db(gain)).0
+                }
+            };
+            let mut reference = Vec::new();
+            for (scene, profile) in environments {
+                let pcm = play(profile);
+                if reference.is_empty() {
+                    reference = pcm.clone();
+                } else {
+                    let onset = |samples: &[f32]| samples.iter().position(|v| v.abs() > 0.000001);
+                    assert_eq!(onset(&pcm), onset(&reference));
+                    assert!(
+                        pcm.iter()
+                            .zip(&reference)
+                            .any(|(a, b)| (a - b).abs() > 0.00001)
+                    );
+                }
+                if let Some(dir) = std::env::var_os("SECTOR0_QA_AUDIO_DIR") {
+                    let file =
+                        std::path::Path::new(&dir).join(format!("compare_{name}_{scene}.f32le"));
+                    std::fs::write(
+                        file,
+                        pcm.into_iter()
+                            .flat_map(f32::to_le_bytes)
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap();
+                }
+            }
+        }
     }
 
     #[test]

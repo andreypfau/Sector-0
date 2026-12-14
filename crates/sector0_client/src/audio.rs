@@ -1,6 +1,7 @@
 mod environment;
 mod listener;
 mod propagation;
+mod steps;
 
 use mcrs_minecraft_block::definition::Blocks;
 use mcrs_minecraft_client_world::column_store::ColumnStore;
@@ -52,6 +53,10 @@ pub(crate) struct SpatialSound {
     pub rate: f32,
 }
 pub(crate) use SpatialSound as FallSound;
+
+// The decoded object contact peaks above full scale. Keep headroom for
+// spatial panning and the room return, without rewriting the recording.
+const OBJECT_CONTACT_GAIN: f32 = 0.5;
 
 /// Decoded 16 kHz mono PCM frame (e.g. incoming UDP radio/voice RX) for direct `kira` playback.
 #[derive(Message, Clone, Debug)]
@@ -415,6 +420,8 @@ pub struct AudioMetrics {
     pub sounds_played_total: u64,
     pub fall_sounds_started: u64,
     pub last_fall_sound: Option<&'static str>,
+    pub steps_started: u64,
+    pub last_step: Option<&'static str>,
     pub npc_voices_started: u64,
     pub npc_voices_cancelled: u64,
     pub npc_voices_active: usize,
@@ -520,6 +527,7 @@ impl Plugin for Sector0AudioPlugin {
                     trigger_server_sounds,
                     watch_local_vehicle_audio,
                     watch_tactical_and_medical_loops,
+                    steps::emit.after(crate::infantry::control::poll_infantry_controls),
                     drain_sound_requests,
                 )
                     .chain(),
@@ -748,7 +756,7 @@ fn trigger_server_sounds(
                             npc_fall: None,
                             clip: "grenade/bounce.ogg",
                             pos: glam::DVec3::from_array(g.pos),
-                            gain: 1.,
+                            gain: OBJECT_CONTACT_GAIN,
                             rate: 1.,
                         });
                         None
@@ -1473,6 +1481,12 @@ fn drain_sound_requests(
                     .and_then(|mut track| track.play(clip).map_err(|e| e.to_string()));
                 match result {
                     Ok(handle) => {
+                        if event.clip.starts_with("player/steps/")
+                            || event.clip.starts_with("player/crawl_")
+                        {
+                            metrics.steps_started = metrics.steps_started.saturating_add(1);
+                            metrics.last_step = Some(event.clip);
+                        }
                         if event.clip.starts_with("player/feedback/fall_") {
                             metrics.fall_sounds_started = metrics.fall_sounds_started.saturating_add(1);
                             metrics.last_fall_sound = Some(event.clip);

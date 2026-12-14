@@ -1061,21 +1061,6 @@ pub fn poll_infantry_controls(
     let target_vlag = (-velocity.y * 0.0055).clamp(-0.032, 0.032);
     inf.vertical_lag_m += (target_vlag - inf.vertical_lag_m) * (1.0 - (-12.0 * dt).exp());
 
-    if inf.walk_bob_strength > 0.02 {
-        use super::state::CRAWL_PHASE;
-        if speed > 0.05 && inf.stance == PlayerStance::Prone {
-            inf.crawl_sfx_timer_s -= dt;
-            if inf.crawl_sfx_timer_s <= 0.0 {
-                inf.crawl_sfx_timer_s = std::f32::consts::PI / CRAWL_PHASE;
-                sound_requests.write(PlaySoundRequest {
-                    relative_path: "player/crawl_dirt_1.ogg".to_owned(),
-                });
-            }
-        }
-    } else {
-        inf.crawl_sfx_timer_s = inf.crawl_sfx_timer_s.min(0.15);
-    }
-
     // Wall obstruction raycast from eye along look direction.
     if let (Some((ptf, _)), Some(ws), Some(cols), Some(blks)) = (
         player_info,
