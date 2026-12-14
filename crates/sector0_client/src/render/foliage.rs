@@ -1,8 +1,8 @@
-//! Sparse voxel colour mask and small wind-blown details for native terrain.
-//! The pinned mesher exposes SectionDrawn but no per-block model replacement.
-//! Keep the native silhouette in every preset and never duplicate a plant.
+//! Voxel tint, anchored foliage details and wind on resource-pack cutouts.
+//! Leave untouched terrain drawable for presets without wind.
 mod gpu;
 mod growth;
+mod stems;
 
 use std::collections::{HashMap, HashSet};
 
@@ -21,9 +21,9 @@ use mcrs_minecraft_render::{CameraOrigin, WorldPass};
 use mcrs_minecraft_volume::{BlockVolume, LightVolume};
 use mcrs_voxel::{BlockPos, ColumnPos, LocalPos};
 
-use crate::qa_bridge::QaFoliage;
 use super::atmosphere::Sector0AtmosphereState;
 use super::config::{Sector0RenderConfig, Sector0ShaderPreset};
+use crate::qa_bridge::QaFoliage;
 
 pub(super) use gpu::FoliageGpu;
 
@@ -42,11 +42,14 @@ impl Plugin for FoliagePlugin {
         };
         render
             .init_resource::<Extracted>()
-            .add_systems(ExtractSchedule, extract)
+            .init_resource::<stems::Stream>()
+            .add_systems(ExtractSchedule, (extract, stems::extract).chain())
             .add_systems(
                 Core3d,
                 (
-                    gpu::prepare.in_set(WorldPass::Upload),
+                    gpu::prepare
+                        .after(WorldPass::Upload)
+                        .before(WorldPass::Cull),
                     gpu::draw
                         .in_set(WorldPass::Entities)
                         .before(super::geo_gbuffer::draw_geo_gbuffer),
@@ -164,6 +167,7 @@ struct Cache {
     center: IVec3,
     revision: u64,
     live: HashSet<IVec3>,
+    replaced: Vec<IVec3>,
     pending: HashSet<IVec3>,
     patches: HashMap<IVec3, Patch>,
 }
@@ -179,7 +183,15 @@ fn rebuild(
     state: Option<Res<crate::protocol_bridge::Sector0ClientWorldState>>,
     mut cache: ResMut<Cache>,
 ) {
+    cache.replaced.clear();
     let (Some(columns), Some(blocks)) = (columns, blocks) else {
+        if !cache.live.is_empty() || !cache.patches.is_empty() {
+            let revision = cache.revision.wrapping_add(1);
+            *cache = Cache {
+                revision,
+                ..Default::default()
+            };
+        }
         return;
     };
     let cache = &mut *cache;
@@ -214,6 +226,7 @@ fn rebuild(
         match *msg {
             SectionDrawn::Laid { section, .. } => {
                 let at = IVec3::from_array(section);
+                cache.replaced.push(at);
                 cache.live.insert(at);
                 if slot(at - center).is_some() {
                     cache.pending.insert(at);
@@ -221,6 +234,7 @@ fn rebuild(
             }
             SectionDrawn::Forgotten { section } => {
                 let at = IVec3::from_array(section);
+                cache.replaced.push(at);
                 cache.live.remove(&at);
                 cache.pending.remove(&at);
                 changed |= cache.patches.remove(&at).is_some();
@@ -341,7 +355,11 @@ fn extract(main: Res<MainWorld>, mut out: ResMut<Extracted>) {
         main.get_resource::<Sector0AtmosphereState>()
             .map_or(1., |a| 1. + 0.35 * a.rain_level + 0.3 * a.thunder_level)
     };
-    out.preview(main.get_resource::<QaFoliage>().copied().unwrap_or_default());
+    out.preview(
+        main.get_resource::<QaFoliage>()
+            .copied()
+            .unwrap_or_default(),
+    );
 }
 
 #[cfg(test)]
@@ -350,7 +368,12 @@ mod tests {
 
     #[test]
     fn previews_isolate_foliage_without_changing_the_preset_or_rebuilding_cards() {
-        let mut out = Extracted { range: 46., wind: 1.2, revision: 3, ..Default::default() };
+        let mut out = Extracted {
+            range: 46.,
+            wind: 1.2,
+            revision: 3,
+            ..Default::default()
+        };
         out.preview(QaFoliage::default());
         assert_eq!((out.range, out.wind, out.static_preview), (46., 1.2, false));
         out.preview(QaFoliage::Static);

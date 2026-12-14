@@ -1,20 +1,6 @@
-// Uses the native G-buffer encoder. The overlay never samples the albedo target.
-struct Scene {
-    clip: mat4x4<f32>,
-    inverse: mat4x4<f32>,
-    eye_time: vec4<f32>,
-    origin: vec4<i32>, // camera origin in blocks, cache radius in sections
-    grid: vec4<i32>,   // offset of camera section from mask centre
-    wind: vec4<f32>,   // xz direction, strength, detail range
-}
-@group(0) @binding(0) var<uniform> scene: Scene;
 @group(1) @binding(0) var depth: texture_depth_2d;
 @group(1) @binding(1) var light: texture_2d<f32>;
 @group(1) @binding(2) var<storage, read> mask: array<u32>;
-
-const LEAF = 1u;
-const TURF = 2u;
-const WHEAT = 6u;
 
 @vertex
 fn vs_screen(@builtin(vertex_index) n: u32) -> @builtin(position) vec4<f32> {
@@ -58,13 +44,7 @@ fn fs_tint(@builtin(position) pos: vec4<f32>) -> TintOut {
     let cell = lookup(vec3<i32>(floor(inside)));
     let kind = cell & 7u;
     if kind == 0u || (kind == TURF && fract(inside.y) < 0.80) { discard; }
-    let t = f32(cell >> 3u) / 31.0;
-    var tint = mix(vec3<f32>(0.88, 0.97, 1.02), vec3<f32>(1.15, 1.03, 0.82), t);
-    if kind == LEAF {
-        tint = mix(vec3<f32>(0.82, 0.90, 0.94), vec3<f32>(1.20, 1.18, 0.94), t);
-    } else if kind == WHEAT {
-        tint = mix(vec3<f32>(0.86, 0.80, 0.64), vec3<f32>(1.16, 1.12, 0.92), t);
-    }
+    let tint = patch_colour(cell);
     // At a section boundary the nearest evicted plane is radius * 16
     // blocks from the eye. Fade on world axes before that plane, keeping
     // diagonal colour patches beyond it until the radial fade takes over.
@@ -124,14 +104,15 @@ fn vs_detail(
     let width = select(height * 1.18, 0.28, wheat);
     var p = anchor + size * (axis * height * uv.y + across * width * (uv.x - 0.5));
 
-    // A phase in integer world pixels avoids a wind jump on render-origin shifts.
-    // The gust travels in +wind, with a damped high-frequency response for leaves.
-    let phase = f32((root.x * 4 + root.z * 3) & 2047) * (6.2831853 / 2048.0);
-    let t = scene.eye_time.w;
-    let gust = 0.48 + 0.40 * sin(phase - 1.65 * t);
-    let flutter = 0.16 * sin(phase * 3.0 - t * select(4.5, 2.3, leaf) + random);
-    let sway = (gust + flutter) * scene.wind.z * uv.y * size * select(0.10, 0.041, leaf);
-    p += vec3<f32>(scene.wind.x, 0.0, scene.wind.y) * sway;
+    if kind == 3u || kind == 5u || wheat {
+        let tall = kind == 5u;
+        let cell = (root >> vec3<u32>(4u)) - vec3<i32>(0, select(0, 1, tall), 0);
+        let above = p.y - f32(cell.y - scene.origin.y);
+        p += stem_offset(cell, above, tall);
+    } else {
+        let sway = wind_at(root, random, leaf) * uv.y * size * select(0.10, 0.041, leaf);
+        p += vec3<f32>(scene.wind.x, 0.0, scene.wind.y) * sway;
+    }
     out.pos = scene.clip * vec4<f32>(p, 1.0);
     out.uv = uv;
     out.kind = kind;

@@ -1,6 +1,7 @@
 use super::{Card, Extracted, HEADER, MAX_CARDS, RADIUS, SECTION_WORDS};
 use bevy::core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT;
 use bevy::prelude::*;
+use bevy::render::render_resource::PipelineCache as BevyPipelines;
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
 use bevy::render::view::ViewDepthStencilTexture;
 use bytemuck::{Pod, Zeroable};
@@ -10,6 +11,8 @@ use mcrs_minecraft_render::{
 use wgpu::*;
 
 use super::super::shadow_pass::MAX_SHADOW_TILES;
+use super::stems::{Native, Stream};
+use mcrs_minecraft_render::Terrain;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -26,6 +29,8 @@ const STRIDE: u32 = size_of::<Scene>().div_ceil(256) as u32 * 256;
 
 #[derive(Resource)]
 pub(in crate::render) struct FoliageGpu {
+    global: BindGroupLayout,
+    native: Option<Native>,
     detail: RenderPipeline,
     shadow: RenderPipeline,
     tint: RenderPipeline,
@@ -45,6 +50,7 @@ pub(super) fn shader_source() -> String {
     [
         GBUFFER_ENCODE_WGSL,
         "\n",
+        include_str!("../../shaders/foliage_wind.wgsl"),
         include_str!("../../shaders/foliage.wgsl"),
     ]
     .concat()
@@ -237,6 +243,8 @@ impl FoliageGpu {
             false,
         );
         Self {
+            global,
+            native: None,
             detail,
             shadow,
             tint,
@@ -253,7 +261,21 @@ impl FoliageGpu {
         }
     }
 
+    pub(super) fn can_animate(&self) -> bool {
+        self.native.is_some()
+    }
+
+    fn has_faces(&self) -> bool {
+        self.count != 0 || self.native.as_ref().is_some_and(Native::visible)
+    }
+
     fn draw_cards(&self, pass: &mut RenderPass<'_>, offset: u32) {
+        if let Some(native) = &self.native {
+            native.draw(pass, &self.shared, offset);
+        }
+        if self.count == 0 {
+            return;
+        }
         pass.set_pipeline(if offset == 0 {
             &self.detail
         } else {
@@ -271,7 +293,7 @@ impl FoliageGpu {
         tile: usize,
         vp: [[f32; 4]; 4],
     ) {
-        if !self.active || self.static_preview || self.count == 0 || tile >= MAX_SHADOW_TILES {
+        if !self.active || self.static_preview || !self.has_faces() || tile >= MAX_SHADOW_TILES {
             return;
         }
         let offset = STRIDE * (1 + tile as u32);
@@ -294,6 +316,7 @@ pub(super) fn prepare(
     data: Res<Extracted>,
     view: Option<Res<FrameView>>,
     gpu: Option<ResMut<FoliageGpu>>,
+    (terrain, pipelines, stream): (Option<Res<Terrain>>, Res<BevyPipelines>, Res<Stream>),
 ) {
     let active = data.range > 0. && data.mask.len() > HEADER;
     let Some(mut gpu) = gpu else {
@@ -303,6 +326,21 @@ pub(super) fn prepare(
         return;
     };
     gpu.active = false;
+    if let Some(terrain) = terrain.filter(|terrain| terrain.path().is_full()) {
+        if gpu.native.is_none() && active {
+            gpu.native = Some(Native::new(
+                device.wgpu_device(),
+                &pipelines,
+                &gpu.global,
+                &terrain,
+            ));
+        }
+        if let Some(stems) = &mut gpu.native {
+            stems.prepare(&queue, &stream, &terrain);
+        }
+    } else {
+        gpu.native = None;
+    }
     gpu.static_preview = data.static_preview;
     let Some(view) = view.filter(|_| active) else {
         return;
@@ -342,10 +380,12 @@ pub(super) fn draw(
     view: ViewQuery<&ViewDepthStencilTexture>,
     frame: Option<Res<DeferredFrame>>,
     gpu: Option<Res<FoliageGpu>>,
-    device: Res<RenderDevice>,
-    queue: Res<RenderQueue>,
+    (device, queue): (Res<RenderDevice>, Res<RenderQueue>),
     timings: Option<Res<crate::render::gpu_timers::GpuSamples>>,
-    mut clocks: Local<(crate::render::gpu_timers::PassClock, crate::render::gpu_timers::PassClock)>,
+    mut clocks: Local<(
+        crate::render::gpu_timers::PassClock,
+        crate::render::gpu_timers::PassClock,
+    )>,
     mut ctx: RenderContext,
 ) {
     let (Some(frame), Some(gpu)) = (frame, gpu.filter(|g| g.active)) else {
@@ -388,7 +428,9 @@ pub(super) fn draw(
             },
         })
     };
-    let colour = clocks.0.start(timings.as_deref(), device.wgpu_device(), "foliage_colour");
+    let colour = clocks
+        .0
+        .start(timings.as_deref(), device.wgpu_device(), "foliage_colour");
     {
         let mut pass = ctx
             .command_encoder()
@@ -406,8 +448,10 @@ pub(super) fn draw(
     if let Some(sample) = colour {
         sample.finish(ctx.command_encoder(), queue.get_timestamp_period());
     }
-    if gpu.count != 0 {
-        let detail = clocks.1.start(timings.as_deref(), device.wgpu_device(), "foliage_detail");
+    if gpu.has_faces() {
+        let detail = clocks
+            .1
+            .start(timings.as_deref(), device.wgpu_device(), "foliage_detail");
         let mut pass = ctx
             .command_encoder()
             .begin_render_pass(&RenderPassDescriptor {

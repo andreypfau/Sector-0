@@ -21,7 +21,7 @@ fn hash([x, y, z]: [i32; 3], seed: u32) -> u32 {
 
 // Interpolate broad 12 m colour patches in world space, with one shade
 // of local variation. Keep the lattice continuous through negative chunks.
-fn tone([x, y, z]: [i32; 3], seed: u32) -> u8 {
+pub(super) fn tone([x, y, z]: [i32; 3], seed: u32) -> u8 {
     let cell = |v: i32| v.div_euclid(12);
     let blend = |v: i32, a: f32, b: f32| {
         let t = v.rem_euclid(12) as f32 / 12.;
@@ -44,6 +44,7 @@ pub(super) enum Plant {
     Lower,
     Tall,
     Wheat,
+    Young,
 }
 
 pub(super) fn plant(name: &str, ripe: bool, upper: bool) -> Plant {
@@ -52,6 +53,7 @@ pub(super) fn plant(name: &str, ripe: bool, upper: bool) -> Plant {
         "tall_grass" if upper => Plant::Tall,
         "tall_grass" => Plant::Lower,
         "wheat" if ripe => Plant::Wheat,
+        "wheat" => Plant::Young,
         "grass_block" => Plant::Turf,
         id if id.ends_with("_leaves") => Plant::Leaf,
         _ => Plant::Other,
@@ -164,7 +166,14 @@ mod tests {
 
     #[test]
     fn cover_and_unripe_crops_get_no_decorations() {
-        assert_eq!(plant("minecraft:wheat", false, false), Plant::Other);
+        let young = plant("minecraft:wheat", false, false);
+        assert_ne!(young, Plant::Other, "young stems must follow the wind");
+        assert_ne!(young, Plant::Wheat, "only mature wheat has ears");
+        let mut tips = Vec::new();
+        for x in -32..32 {
+            grow(young, [x, 0, 0], 91, |_| true, |card| tips.push(card));
+        }
+        assert!(tips.is_empty());
         assert_eq!(plant("minecraft:wheat", true, false), Plant::Wheat);
         assert_eq!(plant("minecraft:tall_grass", false, false), Plant::Lower);
         assert_eq!(plant("minecraft:tall_grass", false, true), Plant::Tall);
