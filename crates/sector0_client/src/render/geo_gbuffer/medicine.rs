@@ -197,11 +197,19 @@ impl Action {
             let rot = Quat::from_mat4(m).slerp(Quat::from_mat4(&b), a.blend);
             *m = avatar::frame(m.w_axis.truncate().lerp(b.w_axis.truncate(), a.blend), rot);
         }
-        let hand = if a.tool_right { body[7] } else { body[10] };
+        let tip = if a.tool_right { 7 } else { 10 };
+        let hand = body[tip].w_axis.truncate();
         let direction = if a.tool_right { 1. } else { -1. };
-        let prop = hand.w_axis.truncate() + Vec3::new(-direction * 0.068, 0.064, -0.058);
         let rotation = Quat::from_rotation_y(direction * 0.94)
             * Quat::from_rotation_x(-0.2 + 0.2 * (self.motion.progress * 12.).sin());
+        let prop = if self.motion.item == MedItemKind::AsepticBandage {
+            // The geo origin is at the pouch base. Keep roll_core at the
+            // fingertips even while the arm blends back to its resting pose.
+            let forward = (hand - body[tip - 1].w_axis.truncate()).normalize_or(Vec3::NEG_Y);
+            hand + forward * 0.043 - rotation * Vec3::Y * (1.38 / 24.)
+        } else {
+            hand + Vec3::new(-direction * 0.068, 0.064, -0.058)
+        };
         (body, Mat4::from_rotation_translation(rotation, prop))
     }
 }
@@ -311,6 +319,46 @@ pub(super) fn layer_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bandage_core_stays_in_the_working_hand_through_wrap_and_release() {
+        for slim in [false, true] {
+            for zone in [
+                BodyZone::RightLeg,
+                BodyZone::LeftLeg,
+                BodyZone::RightArm,
+                BodyZone::LeftArm,
+            ] {
+                for (progress, weight) in [(0.22, 1.), (0.54, 1.), (0.72, 1.), (0.72, 0.4)] {
+                    let action = Action {
+                        motion: TreatmentMotion {
+                            item: MedItemKind::AsepticBandage,
+                            zone,
+                            progress,
+                            weight,
+                            other: false,
+                        },
+                        duration: 3.,
+                        steps: 3,
+                    };
+                    let (body, prop) = action.solve(Pose::default(), slim);
+                    let tip = if action.motion.sample(0., 0., slim).tool_right {
+                        7
+                    } else {
+                        10
+                    };
+                    let hand = body[tip].w_axis.truncate();
+                    let centre = prop.transform_point3(Vec3::Y * (1.38 / 24.));
+                    let reach = centre.distance(hand);
+                    assert!(
+                        (0.025..=0.055).contains(&reach),
+                        "{zone:?} wrist gap {reach}"
+                    );
+                    assert!((centre - hand).dot(hand - body[tip - 1].w_axis.truncate()) > 0.);
+                }
+            }
+        }
+    }
+
     #[test]
     fn falling_player_keeps_the_current_treatment_pose() {
         for zone in [BodyZone::RightLeg, BodyZone::LeftArm] {
