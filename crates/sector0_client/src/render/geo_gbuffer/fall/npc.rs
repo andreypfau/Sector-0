@@ -234,14 +234,63 @@ impl Actor {
             crouch: (k * PI).sin(),
             ..Default::default()
         };
-        let mut to = pose::unarmed(p, false);
-        for (i, (a, b)) in from.iter().zip(to.iter_mut()).enumerate() {
-            let delay = if i >= 11 { 0.12 } else { 0. };
-            let t = ((k - delay) / (1. - delay)).clamp(0., 1.);
-            let t = t * t * (3. - 2. * t);
-            let world = Mat4::from_rotation_y(self.yaw) * *b;
-            let q = Quat::from_mat4(a).slerp(Quat::from_mat4(&world), t);
-            *b = avatar::frame(a.w_axis.truncate().lerp(world.w_axis.truncate(), t), q);
+        if k <= 0. {
+            return Some(Box::new(from));
+        }
+        let mut to = pose::unarmed(p, false).map(|m| Mat4::from_rotation_y(self.yaw) * m);
+        if k >= 1. {
+            return Some(Box::new(to));
+        }
+        let t = k * k * (3. - 2. * k);
+        let at = |b: &avatar::Palette, i: usize| b[i].w_axis.truncate();
+        let base = Quat::from_rotation_y(self.yaw);
+        let goal = to;
+        let blend = |i: usize| Quat::from_mat4(&from[i]).slerp(Quat::from_mat4(&goal[i]), t);
+        let pelvis = at(&from, 4).lerp(at(&goal, 4), t);
+        // Keep the spine and head rigid. Interpolating all ring centres
+        // independently shortens the torso halfway through a quarter turn.
+        let spine = blend(2);
+        let neck = pelvis + spine * Vec3::Y * 0.75;
+        let head = blend(0);
+        let mid = neck + head * Vec3::Y * (0.235 - 0.02 * t);
+        to[0] = avatar::frame(mid + head * Vec3::Y * 0.25, head);
+        to[1] = avatar::frame(mid - head * Vec3::Y * 0.25, head);
+        to[2] = avatar::frame(neck, spine);
+        to[3] = avatar::frame(pelvis.lerp(neck, 0.5), spine);
+        to[4] = avatar::frame(pelvis, blend(4));
+        let transverse = Quat::from_mat4(&from[2]).slerp(base, t);
+        for (i, side) in [(5, 1.), (8, -1.), (11, 1.), (14, -1.)] {
+            let leg = i >= 11;
+            let root = if leg { pelvis } else { neck }
+                + transverse * Vec3::X * side * if leg { 0.125 } else { 0.375 };
+            let delay = if leg { 0.10 } else { 0. };
+            let f = ((k - delay) / (1. - delay)).clamp(0., 1.);
+            let f = f * f * (3. - 2. * f);
+            let mut end = at(&from, i + 2).lerp(at(&goal, i + 2), f);
+            let mut pole = at(&from, i + 1).lerp(at(&goal, i + 1), f);
+            let arc = (PI * f).sin();
+            if leg {
+                pole += base * Vec3::new(side * 0.10, 0.18, -0.36) * arc;
+                end.y += 0.038 * arc;
+            } else {
+                // Brace on the floor before releasing the hands to the sides.
+                end.y = (end.y - 0.33 * arc).max(0.135);
+                end += base * Vec3::new(side * 0.10, 0., -0.16) * arc;
+                pole += base * Vec3::new(side * 0.30, 0.07, 0.12) * arc;
+            }
+            let delta = end - root;
+            end = root + delta.normalize_or(Vec3::NEG_Y) * delta.length().clamp(0.13, 0.745);
+            let joint =
+                crate::render::viewmodel_pass::solve_two_bone_ik(root, end, pole, 0.375, 0.375);
+            let local = transverse.inverse();
+            let rings = avatar::limb(local * root, local * joint, local * end);
+            for (dst, m) in to[i..i + 3].iter_mut().zip(rings) {
+                *dst = Mat4::from_quat(transverse) * m;
+            }
+            if leg {
+                let boot = Quat::from_mat4(&to[i + 2]).slerp(base, t);
+                to[i + 2] = avatar::frame(end, boot);
+            }
         }
         Some(Box::new(to))
     }
@@ -501,7 +550,7 @@ mod tests {
             b.advance(0.1, |_| Some(0.));
         }
         let start = b.palette();
-        for f in [0., 0.4, 1.] {
+        for f in [0., 0.1, 0.25, 0.4, 0.57, 0.74, 0.91, 1.] {
             send(
                 &mut w,
                 RagdollNpcEntry {
@@ -520,6 +569,26 @@ mod tests {
                 assert!(p[2].w_axis.y > 1.3);
             }
             assert!(p.iter().all(|m| (m.determinant() - 1.).abs() < 1e-3));
+            if f > 0. && f < 1. {
+                for (u, v, target) in [
+                    (0, 1, 0.5),
+                    (2, 4, 0.75),
+                    (5, 6, 0.375),
+                    (6, 7, 0.375),
+                    (8, 9, 0.375),
+                    (9, 10, 0.375),
+                    (11, 12, 0.375),
+                    (12, 13, 0.375),
+                    (14, 15, 0.375),
+                    (15, 16, 0.375),
+                ] {
+                    let actual = (p[u].w_axis - p[v].w_axis).length();
+                    assert!(
+                        (actual - target).abs() < 0.035,
+                        "joints {u}-{v} at {f}: {actual}"
+                    );
+                }
+            }
         }
         send(&mut w, entry(3, NpcPosture::Standing));
         actors.sync(&w, 0.02, |_| true);
