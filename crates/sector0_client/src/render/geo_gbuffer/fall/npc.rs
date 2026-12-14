@@ -135,6 +135,7 @@ impl Actor {
             self.fall = None;
         }
         if is_dead(&e) || matches!(e.posture, NpcPosture::KnockedDown | NpcPosture::GettingUp) {
+            self.pos.y = super::follow_height(self.pos.y, target.y);
             let downed =
                 e.posture == NpcPosture::KnockedDown && e.ai_flags & NPC_AI_FLAG_DOWNED != 0;
             let impulse = Vec3::from_array(e.impulse).clamp_length_max(3.);
@@ -160,6 +161,9 @@ impl Actor {
                     rise: 0.,
                 }
             });
+            if !jump && f.recovering.is_none() {
+                f.body.carry_root((self.pos - old).as_vec3());
+            }
             if e.posture == NpcPosture::GettingUp {
                 f.recovering.get_or_insert_with(|| f.body.palette());
                 f.rise = e.anim_progress.clamp(0., 1.);
@@ -496,6 +500,20 @@ mod tests {
         w.apply_server_message(&ServerMessage::RagdollNpcBatch(RagdollNpcBatchMsg {
             npcs: vec![e],
         }));
+    }
+
+    #[test]
+    fn moving_root_stays_close_during_a_two_tick_drop() {
+        let start = entry(4, NpcPosture::KnockedDown);
+        let mut a = Actor::new(start);
+        a.update(start, 0.01, true);
+        let mut next = start;
+        next.pos[1] -= 0.74;
+        a.update(next, 0.01, true);
+        assert!((0.0..=0.32).contains(&(a.pos.y - next.pos[1])));
+        let y = a.pos.y;
+        a.update(next, 0.01, true);
+        assert!(a.pos.y < y && a.pos.y >= next.pos[1]);
     }
 
     #[test]

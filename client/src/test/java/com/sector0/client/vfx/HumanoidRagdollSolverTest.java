@@ -21,6 +21,24 @@ import java.util.OptionalDouble;
 import org.junit.jupiter.api.Test;
 
 final class HumanoidRagdollSolverTest {
+	@Test
+	void newerBodyPositionMovesOnlyTheBoundBodyWithoutRestartingIt() {
+		HumanoidRagdollSolver solver = new HumanoidRagdollSolver();
+		java.util.function.BiFunction<Integer, Double, CorpseRagdoll> frame = (age, x) ->
+			new CorpseRagdoll(7, new double[]{x, 0, -5}, new float[3],
+				DismembermentKind.INTACT_RAGDOLL, java.util.Optional.empty(), true,
+				java.util.Optional.of(new com.sector0.client.protocol.Sector0Messages.CorpseBinding(101, age, 1, 0f, false, 0)));
+		solver.spawnCorpse(frame.apply(0, 10.0), null, false);
+		CorpseEntry original = solver.activeCorpses().getFirst();
+		double x = original.skeleton.x[0];
+		assertTrue(solver.spawnCorpse(frame.apply(100, 10.4), null, false).isEmpty());
+		solver.spawnCorpse(frame.apply(50, 10.2), null, false);
+		assertEquals(1, solver.activeCorpseCount());
+		assertSame(original, solver.activeCorpses().getFirst());
+		assertEquals(x + 0.4, original.skeleton.x[0], 1e-6);
+		assertEquals(0f, original.ageSeconds);
+	}
+
 	private static final SolidBlockQuery FLAT_FLOOR = new SolidBlockQuery() {
 		@Override
 		public boolean isSolid(int x, int y, int z) {

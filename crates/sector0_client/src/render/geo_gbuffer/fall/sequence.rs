@@ -127,6 +127,13 @@ impl Bodies {
     pub(super) fn age(&mut self, dt: f32) {
         self.list.retain_mut(|f| {
             f.elapsed += dt;
+            if f.blend_left > 0. {
+                let t = (dt / f.blend_left).clamp(0., 1.);
+                let next = f.origin.lerp(f.root_target, f64::from(t));
+                f.body.carry_root((next - f.origin).as_vec3());
+                f.origin = next;
+                f.blend_left = (f.blend_left - dt).max(0.);
+            }
             f.elapsed < LIFETIME
         });
         self.pending.retain_mut(|p| {
@@ -173,10 +180,29 @@ impl Bodies {
                 });
                 return;
             }
-            if self.sequence.seen(key)
-                || self.pending.iter().any(|p| p.id == Some(key.id))
-                || self.list.iter().any(|f| f.id == key.id)
-            {
+            // The same birth frame carries root motion at 20 Hz. Age orders
+            // positions independently of impacts and never extends the lifetime.
+            if let Some(f) = self.list.iter_mut().find(|f| f.id == key.id) {
+                if f.owner == key.owner && b.age_ms > f.root_ms {
+                    f.root_target = super::DVec3::from_array(rag.pos);
+                    f.root_ms = b.age_ms;
+                    f.origin.y = super::follow_height(f.origin.y, f.root_target.y);
+                    f.blend_left = 0.05;
+                }
+                return;
+            }
+            if let Some(p) = self.pending.iter_mut().find(|p| p.id == Some(key.id)) {
+                if p.rag.entity_id == key.owner
+                    && let Some(old) = &mut p.rag.binding
+                    && b.age_ms > old.age_ms
+                {
+                    p.wait = (p.wait - f32::from(b.age_ms - old.age_ms) / 1000.).max(0.);
+                    old.age_ms = b.age_ms;
+                    p.rag.pos = rag.pos;
+                }
+                return;
+            }
+            if self.sequence.seen(key) {
                 return;
             }
             let cue = if b.age_ms == 0 {
@@ -378,6 +404,46 @@ mod tests {
         let mut draws = Vec::new();
         bodies.extract(None, &mut draws);
         draws
+    }
+
+    #[test]
+    fn root_tracks_removed_support_without_replaying_or_rewinding() {
+        let frame = |owner, age_ms, y| {
+            let ServerMessage::CorpseRagdoll(mut c) = rag(0.) else {
+                unreachable!()
+            };
+            c.entity_id = owner;
+            c.pos[1] = y;
+            c.binding = Some(sector0_protocol::messages::CorpseBinding {
+                corpse_id: 42,
+                age_ms,
+                event_seq: 1,
+                yaw_rad: 1.,
+                prone: true,
+                destroyed_mask: 0,
+            });
+            ServerMessage::CorpseRagdoll(c)
+        };
+        let mut b = receive(&[frame(7, 0, 3.), frame(7, 50, 2.9)]);
+        assert_eq!(draw(&mut b, "original")[0].pos[1], 2.9);
+        let world = Sector0ClientWorldState::default();
+        for msg in [frame(7, 100, 2.8), frame(7, 50, 2.9), frame(8, 200, 8.)] {
+            b.receive(&msg, &world);
+        }
+        b.age(0.025);
+        assert!((b.list[0].origin.y - 2.85).abs() < 0.001);
+        b.age(0.025);
+        assert!((b.list[0].origin.y - 2.8).abs() < 0.001);
+        assert_eq!(b.list.len(), 1);
+        assert_eq!(b.list[0].seq, 1);
+        assert!((b.list[0].elapsed - 0.1).abs() < 0.001);
+        b.receive(&frame(7, 200, 2.06), &world);
+        assert!((2.06..=2.38).contains(&b.list[0].origin.y));
+        let before = b.list[0].origin.y;
+        b.age(0.025);
+        assert!(b.list[0].origin.y < before && b.list[0].origin.y > 2.06);
+        b.age(0.025);
+        assert!((b.list[0].origin.y - 2.06).abs() < 0.001);
     }
 
     #[test]

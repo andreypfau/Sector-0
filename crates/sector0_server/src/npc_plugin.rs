@@ -55,7 +55,7 @@ use crate::weapon_plugin::{
     SHOT_BROADCAST_RANGE_M, WeaponServerRegistry, broadcast_within_range, weapon_kind_wire,
 };
 
-mod fall;
+pub(crate) mod fall;
 
 const FIXED_TICK_DT_S: f32 = 0.05;
 const GRAVITY_MPS2: f32 = 9.81;

@@ -147,9 +147,38 @@ pub(crate) struct LastTrackedPos(pub Option<DVec3>);
 #[derive(Component, Debug, Clone, Copy, Default)]
 pub struct LastVerticalVelocity {
     pub prev_sim_pos: Option<DVec3>,
+    last_step: glam::Vec3,
     pub fall_distance_m: f32,
     pub steady_ground_ticks: u8,
     pub dead_elapsed_s: f32,
+}
+
+impl LastVerticalVelocity {
+    fn track_step(&mut self, current: DVec3) {
+        self.last_step = self.sample_step(current).with_y(0.);
+        self.prev_sim_pos = Some(current);
+    }
+
+    fn entry_velocity(&self, current: DVec3) -> glam::Vec3 {
+        // Input can arrive one tick later than the medical event. Bridge only
+        // a single missing sample, never a correction or a change of seat.
+        if self.prev_sim_pos == Some(current) && current.is_finite() {
+            return self.last_step;
+        }
+        self.sample_step(current)
+    }
+
+    fn sample_step(&self, current: DVec3) -> glam::Vec3 {
+        let Some(previous) = self.prev_sim_pos else {
+            return glam::Vec3::ZERO;
+        };
+        let delta = current - previous;
+        // A teleport or a correction must not become a launch velocity.
+        if !delta.is_finite() || delta.x.hypot(delta.z) > 0.8 || delta.y.abs() > 1.5 {
+            return glam::Vec3::ZERO;
+        }
+        glam::Vec3::from_array(delta.as_vec3().to_array()) / FIXED_TICK_DT_S
+    }
 }
 
 /// Tracks continuous vertical descent in blocks and returns `Some(fall_blocks)` only upon landing
@@ -196,6 +225,8 @@ pub fn step_fall_impact_blocks(
 #[derive(Component, Debug, Clone)]
 pub struct PlayerCorpseEntity {
     pub(crate) birth: Option<CorpseRagdollMsg>,
+    pub(crate) velocity: glam::Vec3,
+    pub(crate) fall_progress: f32,
     pub corpse_id: u32,
     pub owner_entity_id: u32,
     pub pos: DVec3,
@@ -207,6 +238,26 @@ pub struct PlayerCorpseEntity {
 }
 
 impl PlayerCorpseEntity {
+    fn advance(
+        &mut self,
+        world: Option<&crate::vehicle_plugin::McrsWorldVoxelQuery<'_>>,
+        probe: bool,
+        dt: f32,
+    ) -> bool {
+        let old = self.pos;
+        let mut position = glam::DVec3::from_array(old.to_array());
+        crate::npc_plugin::fall::step_root(
+            &mut position,
+            &mut self.velocity,
+            &mut self.fall_progress,
+            world,
+            probe,
+            dt,
+        );
+        self.pos = DVec3::from_array(position.to_array());
+        self.pos != old
+    }
+
     fn snapshot(&self) -> Option<CorpseRagdollMsg> {
         let mut frame = self.birth.clone()?;
         let key = frame.binding.as_mut()?;
@@ -1908,6 +1959,7 @@ fn process_medical_client_packets(
                 *tf = tf.with_translation(respawn_pos);
                 last_pos.0 = Some(respawn_pos);
                 kin.prev_sim_pos = Some(respawn_pos);
+                kin.last_step = glam::Vec3::ZERO;
                 runtime.ledger.release_medic(sender_net_id);
                 let _ = runtime.clear_peer_visual(sender_net_id);
 
@@ -2000,6 +2052,7 @@ fn build_and_broadcast_player_corpse(
     sessions: &[PlayerSession],
     owner_entity_id: u32,
     facing: (f32, bool),
+    velocity: glam::Vec3,
     pos: DVec3,
     impulse: [f32; 3],
     kind: DismembermentKind,
@@ -2035,6 +2088,8 @@ fn build_and_broadcast_player_corpse(
     );
     let corpse = PlayerCorpseEntity {
         birth: Some(birth),
+        velocity: if prone { glam::Vec3::ZERO } else { velocity },
+        fall_progress: 0.,
         corpse_id,
         owner_entity_id,
         pos,
@@ -2067,6 +2122,7 @@ fn spawn_player_corpse(
     sessions: &[PlayerSession],
     owner_entity_id: u32,
     facing: (f32, bool),
+    velocity: glam::Vec3,
     pos: DVec3,
     impulse: [f32; 3],
     kind: DismembermentKind,
@@ -2078,6 +2134,7 @@ fn spawn_player_corpse(
         sessions,
         owner_entity_id,
         facing,
+        velocity,
         pos,
         impulse,
         kind,
@@ -2431,6 +2488,11 @@ pub(crate) fn step_medical_simulation(
             }
         }
         if let Some(kind) = outcome.ragdoll {
+            let velocity = if occupant.is_none() {
+                kin.entry_velocity(actor_pos)
+            } else {
+                glam::Vec3::ZERO
+            };
             let ragdoll_pos = unseat_player(
                 &mut commands,
                 &catalog,
@@ -2481,6 +2543,7 @@ pub(crate) fn step_medical_simulation(
                         transform.rotation.yaw(),
                         prev_life != LifeState::Alive || prev_posture.is_immobilized(),
                     ),
+                    velocity,
                     ragdoll_pos,
                     ev.impulse,
                     kind,
@@ -2641,16 +2704,23 @@ pub(crate) fn step_medical_simulation(
                 }
             }
             kin.prev_sim_pos = Some(transform.translation);
+            kin.last_step = glam::Vec3::ZERO;
             continue;
         }
         let net_id = player_network_id(owner.0) as u32;
 
+        let entry_velocity = if occupant.is_none() {
+            kin.entry_velocity(transform.translation)
+        } else {
+            glam::Vec3::ZERO
+        };
         // Track fall impact & horizontal sprint activity when unseated and alive.
         let mut activity = ActivityLevel::Idle;
         if occupant.is_some() {
             kin.fall_distance_m = 0.0;
             kin.steady_ground_ticks = 0;
             kin.prev_sim_pos = None;
+            kin.last_step = glam::Vec3::ZERO;
         } else {
             if let Some(prev_pos) = kin.prev_sim_pos
                 && med.0.life_state == LifeState::Alive
@@ -2721,7 +2791,7 @@ pub(crate) fn step_medical_simulation(
                 kin.fall_distance_m = 0.0;
                 kin.steady_ground_ticks = 0;
             }
-            kin.prev_sim_pos = Some(transform.translation);
+            kin.track_step(transform.translation);
         }
 
         // Advance KnockedDown -> GettingUp -> Normal posture state machine.
@@ -2870,6 +2940,7 @@ pub(crate) fn step_medical_simulation(
                 &sessions,
                 net_id,
                 (transform.rotation.yaw(), prev_life != LifeState::Alive),
+                entry_velocity,
                 ragdoll_pos,
                 [0.0, 0.5, 0.0],
                 kind,
@@ -3010,12 +3081,23 @@ pub(crate) fn step_medical_simulation(
         }
         *wait = wait.saturating_add(1);
     }
+    let terrain = view.as_ref().zip(blocks.as_deref()).map(|(view, blocks)| {
+        crate::vehicle_plugin::McrsWorldVoxelQuery {
+            view,
+            blocks,
+            tick_broken: Some(&tick_broken.0),
+        }
+    });
+    let probe = !tick_broken.0.is_empty() || runtime.sync_tick.is_multiple_of(10);
     for (c_ent, mut corpse) in &mut corpses {
         corpse.lifetime_s -= dt;
-        if (!joining.is_empty() || corpse.lifetime_s <= 0.)
+        let moved = corpse.lifetime_s > 0.
+            && corpse.destroyed_zones_mask & ZONE_BIT_OBLITERATED == 0
+            && corpse.advance(terrain.as_ref(), probe, dt);
+        if (moved || !joining.is_empty() || corpse.lifetime_s <= 0.)
             && let Some(snapshot) = corpse.snapshot()
         {
-            let viewers = if corpse.lifetime_s <= 0. {
+            let viewers = if moved || corpse.lifetime_s <= 0. {
                 &sessions
             } else {
                 &joining
@@ -3172,8 +3254,37 @@ mod fall_threshold_tests {
     }
 
     #[test]
+    fn carry_player_step_into_fall_but_ignore_teleports_and_lulls() {
+        let start = DVec3::new(1.0, 2.0, 3.0);
+        let motion = LastVerticalVelocity {
+            prev_sim_pos: Some(start),
+            ..Default::default()
+        };
+        let next = start + DVec3::new(0.18, 0., -0.24);
+        assert!((motion.entry_velocity(next).length() - 6.).abs() < 0.001);
+        assert_eq!(motion.entry_velocity(start), glam::Vec3::ZERO);
+        assert_eq!(
+            motion.entry_velocity(next + DVec3::X * 50.),
+            glam::Vec3::ZERO
+        );
+        assert_eq!(motion.entry_velocity(DVec3::NAN), glam::Vec3::ZERO);
+        let mut history = motion;
+        history.track_step(next);
+        assert!((history.entry_velocity(next).length() - 6.).abs() < 0.001);
+        history.track_step(next);
+        assert_eq!(history.entry_velocity(next), glam::Vec3::ZERO);
+        history.track_step(next + DVec3::Z * 40.);
+        assert_eq!(
+            history.entry_velocity(next + DVec3::Z * 40.),
+            glam::Vec3::ZERO
+        );
+    }
+
+    #[test]
     fn restored_body_carries_current_age_identity_and_single_expiry() {
         let mut corpse = PlayerCorpseEntity {
+            velocity: glam::Vec3::ZERO,
+            fall_progress: 0.,
             corpse_id: 8,
             owner_entity_id: 3,
             pos: DVec3::ZERO,

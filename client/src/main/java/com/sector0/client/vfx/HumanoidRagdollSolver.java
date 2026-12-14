@@ -1018,6 +1018,8 @@ public final class HumanoidRagdollSolver {
 	public static final class CorpseEntry {
 		int corpseId; // Legacy 0x0B frames wait for CorpsePostMortemUpdate.
 		float catchUp;
+		int rootAgeMs;
+		double rootX, rootZ;
 		final int ownerEntityId;
 		NpcPosture posture;
 		int destroyedZonesMask;
@@ -1244,7 +1246,27 @@ public final class HumanoidRagdollSolver {
 				return Optional.empty();
 			}
 			for (CorpseEntry c : corpses) {
-				if (c.corpseId == binding.corpseId()) return Optional.empty();
+				if (c.corpseId != binding.corpseId()) continue;
+				if (c.ownerEntityId == msg.entityId() && binding.ageMs() > c.rootAgeMs) {
+					// The Java solver already integrates gravity and wakes when
+					// support disappears. Only carry horizontal server motion.
+					double dx = px - c.rootX, dz = pz - c.rootZ;
+					c.rootAgeMs = binding.ageMs();
+					c.rootX = px;
+					c.rootZ = pz;
+					if (dx != 0 || dz != 0) {
+						PbdSkeleton s = c.skeleton;
+						s.resting = false;
+						s.lowEnergyTimerS = 0f;
+						for (int i = 0; i < NODE_COUNT; i++) {
+							s.x[i] += dx;
+							s.z[i] += dz;
+							s.prevX[i] += dx;
+							s.prevZ[i] += dz;
+						}
+					}
+				}
+				return Optional.empty();
 			}
 		}
 		CorpseEntry entry = new CorpseEntry(
@@ -1252,6 +1274,9 @@ public final class HumanoidRagdollSolver {
 		);
 		if (binding != null) {
 			entry.corpseId = binding.corpseId();
+			entry.rootAgeMs = binding.ageMs();
+			entry.rootX = px;
+			entry.rootZ = pz;
 			entry.ageSeconds = binding.ageMs() / 1000f;
 			entry.catchUp = Math.min(entry.ageSeconds, 2f);
 			entry.lastEventSeq = binding.eventSeq();

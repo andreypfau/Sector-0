@@ -30,48 +30,67 @@ impl RagdollNpc {
         probe_support: bool,
         dt: f32,
     ) -> Option<f64> {
-        let q = query?;
-        if !self.pos.is_finite() {
-            return None;
-        }
-        let progress = finite_f32(self.anim_progress).clamp(0.0, 1.0);
-        if progress == 1.0 && self.vel == Vec3::ZERO && !probe_support {
-            return Some(self.pos.y);
-        }
-
-        self.anim_progress = (progress + dt / FALL_DURATION_S).min(1.0);
-        // A quadratic speed curve stops at the end of the fall, even over an edge.
-        // Later impulses get a short, damped slide without rewinding the original event.
-        let damp = if progress < 1.0 {
-            ((1.0 - self.anim_progress) / (1.0 - progress)).powi(2)
-        } else {
-            (1.0 - 10.0 * dt).max(0.0)
-        };
-        let start = clamp_vec3_len(self.vel.with_y(0.0), MAX_GLIDE_MPS);
-        let mut end = start * damp;
-        if end.length_squared() < 0.05 * 0.05 {
-            end = Vec3::ZERO;
-        }
-        let step = (start + end) * (0.5 * dt);
-        self.vel = end.with_y(
-            (finite_f32(self.vel.y) - GRAVITY_MPS2 * dt)
-                .clamp(-MAX_NPC_SPEED_MPS, MAX_NPC_SPEED_MPS),
-        );
-
-        // Clip each axis independently, preserving the component along a wall.
-        if sweep(q, &mut self.pos, DVec3::X, f64::from(step.x)) {
-            self.vel.x = 0.0;
-        }
-        if sweep(q, &mut self.pos, DVec3::Z, f64::from(step.z)) {
-            self.vel.z = 0.0;
-        }
-        if sweep(q, &mut self.pos, DVec3::Y, f64::from(self.vel.y * dt)) {
-            let grounded = self.vel.y < 0.0;
-            self.vel.y = 0.0;
-            return grounded.then_some(self.pos.y);
-        }
-        None
+        step_root(
+            &mut self.pos,
+            &mut self.vel,
+            &mut self.anim_progress,
+            query,
+            probe_support,
+            dt,
+        )
     }
+}
+
+/// Both player and NPC roots use the same sweep. Never move into an unloaded
+/// column or through a thin collision shape, even between two network ticks.
+pub(crate) fn step_root(
+    pos: &mut DVec3,
+    vel: &mut Vec3,
+    phase: &mut f32,
+    query: Option<&McrsWorldVoxelQuery<'_>>,
+    probe_support: bool,
+    dt: f32,
+) -> Option<f64> {
+    let q = query?;
+    if !pos.is_finite() {
+        return None;
+    }
+    let progress = finite_f32(*phase).clamp(0.0, 1.0);
+    if progress == 1.0 && *vel == Vec3::ZERO && !probe_support {
+        return Some(pos.y);
+    }
+
+    *phase = (progress + dt / FALL_DURATION_S).min(1.0);
+    // A quadratic speed curve stops at the end of the fall, even over an edge.
+    // Later impulses get a short, damped slide without rewinding the original event.
+    let damp = if progress < 1.0 {
+        ((1.0 - *phase) / (1.0 - progress)).powi(2)
+    } else {
+        (1.0 - 10.0 * dt).max(0.0)
+    };
+    let start = clamp_vec3_len(vel.with_y(0.0), MAX_GLIDE_MPS);
+    let mut end = start * damp;
+    if end.length_squared() < 0.05 * 0.05 {
+        end = Vec3::ZERO;
+    }
+    let step = (start + end) * (0.5 * dt);
+    *vel = end.with_y(
+        (finite_f32(vel.y) - GRAVITY_MPS2 * dt).clamp(-MAX_NPC_SPEED_MPS, MAX_NPC_SPEED_MPS),
+    );
+
+    // Clip each axis independently, preserving the component along a wall.
+    if sweep(q, pos, DVec3::X, f64::from(step.x)) {
+        vel.x = 0.0;
+    }
+    if sweep(q, pos, DVec3::Z, f64::from(step.z)) {
+        vel.z = 0.0;
+    }
+    if sweep(q, pos, DVec3::Y, f64::from(vel.y * dt)) {
+        let grounded = vel.y < 0.0;
+        vel.y = 0.0;
+        return grounded.then_some(pos.y);
+    }
+    None
 }
 
 /// Sweep the low root box, without walking step-up or standing headroom probes.

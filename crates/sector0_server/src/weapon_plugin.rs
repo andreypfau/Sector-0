@@ -7199,6 +7199,8 @@ mod tests {
             .world_mut()
             .spawn(PlayerCorpseEntity {
                 birth: None,
+                velocity: glam::Vec3::ZERO,
+                fall_progress: 0.,
                 corpse_id: 55,
                 owner_entity_id: 999,
                 pos: BevyDVec3::new(-4.0, 0.0, 5.0),

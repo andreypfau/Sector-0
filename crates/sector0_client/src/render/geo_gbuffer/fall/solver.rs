@@ -29,6 +29,8 @@ pub(super) struct Body {
     resting: u16,
     supports: u16,
     follow_root: bool,
+    travel: Vec3,
+    support: usize,
     pub impact: Option<(Vec3, f32)>,
 }
 
@@ -80,12 +82,28 @@ impl Body {
             resting: 0,
             supports: 0,
             follow_root: false,
+            travel: Vec3::ZERO,
+            support: if (p[11].y - p[14].y).abs() > 0.02 {
+                usize::from(p[14].y < p[11].y)
+            } else {
+                usize::from(pose.phase.cos() < 0.)
+            },
             impact: None,
         };
         if b.pattern.is_none() {
             b.kick(impulse + yaw * Vec3::new(0.13, 0., -0.44));
         }
         b
+    }
+
+    pub fn feet(&self) -> [Vec3; 2] {
+        [self.p[11], self.p[14]]
+    }
+
+    pub fn carry_root(&mut self, delta: Vec3) {
+        if self.pattern.is_some() && self.age < 0.7 && delta.is_finite() {
+            self.travel += self.yaw.inverse() * delta.with_y(0.);
+        }
     }
 
     pub fn follow_server_root(&mut self, late: bool) {
@@ -222,6 +240,49 @@ impl Body {
         let blend = ease(t, 0., 0.19);
         for (i, v) in p.iter_mut().enumerate() {
             *v = self.start[i].lerp(self.yaw * *v, blend);
+        }
+        // Keep the loaded sole fixed in world space. Land the opposite boot
+        // half a step ahead, then alternate by distance, not by render frames.
+        let distance = self.travel.length();
+        if distance > 0.0001 && t < 0.70 {
+            let dir = self.travel / distance;
+            let stride = 0.46 - 0.19 * dir.x.abs();
+            let phase = distance / stride;
+            let weight = 1. - ease(t, 0.36, 0.70);
+            for (i, side) in [1., -1.].into_iter().enumerate() {
+                let l = 9 + i * 3;
+                let start = self.yaw.inverse() * self.start[l + 2];
+                let lead = i != self.support;
+                let offset = if lead { 0.5 } else { -0.5 };
+                let cycle = ((phase - offset) / 2.).floor().max(0.);
+                let landed = offset + cycle * 2.;
+                let swing = (phase - landed - 1.).clamp(0., 1.);
+                let at = |s: f32| Vec3::new(0.13 * side, 0.016, 0.) + dir * (s * stride);
+                let mut foot = if lead && phase < 0.5 {
+                    let u = phase * 2.;
+                    let mut q = start.lerp(at(1.), ease(u, 0., 1.));
+                    q.y += 0.075 * (std::f32::consts::PI * u).sin();
+                    q
+                } else {
+                    let anchor = if landed < 0. { start } else { at(landed + 0.5) };
+                    let mut q = anchor.lerp(at(landed + 2.5), ease(swing, 0., 1.));
+                    q.y += 0.125 * (std::f32::consts::PI * swing).sin();
+                    q
+                };
+                foot -= self.travel;
+                foot.x = side * (side * foot.x).clamp(0.046, 0.32);
+                let hip = p[l];
+                let target = p[l + 2].lerp(self.yaw * foot, weight);
+                let target = hip + (target - hip).clamp_length_max(0.75);
+                p[l + 1] = solve_two_bone_ik(
+                    hip,
+                    target,
+                    hip + self.yaw * Vec3::new(side * 0.26, 0., -1.),
+                    0.375,
+                    0.375,
+                );
+                p[l + 2] = target;
+            }
         }
         p
     }
@@ -719,6 +780,44 @@ mod tests {
                     b.p[0].distance(at_rest) < 0.04,
                     "drift after settling, variant {pattern}, slim={slim}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn early_fall_plants_the_loaded_boot_while_the_other_takes_a_step() {
+        for (loaded, phase) in [(0, 0.), (1, std::f32::consts::PI)] {
+            for yaw in [0., 1.7] {
+                let mut pose = Pose {
+                    moving: 1.,
+                    sprint: 1.,
+                    phase,
+                    ..Default::default()
+                };
+                pose.steps[1 - loaded] = Vec3::new(0., 0.13, 0.09);
+                let mut b = Body::new(pose, false, yaw, Some(1), Vec3::ZERO);
+                let boot = 11 + loaded * 3;
+                let other = 25 - boot;
+                let anchor = b.p[boot];
+                let delta = Quat::from_rotation_y(yaw) * Vec3::NEG_Z * 0.035;
+                for i in 1..=5 {
+                    b.carry_root(delta);
+                    b.advance(0.01, |_| Some(0.));
+                    let at = b.p[boot] + delta * i as f32;
+                    assert!(anchor.distance(at) < 0.015, "sliding foot {loaded}: {at:?}");
+                }
+                assert!(b.p[other].y > b.p[boot].y + 0.04);
+                for _ in 0..28 {
+                    b.carry_root(delta);
+                    b.advance(0.01, |_| Some(0.));
+                    for i in [9, 12] {
+                        assert!(b.p[i].distance(b.p[i + 2]) < 0.79);
+                    }
+                }
+                for _ in 0..40 {
+                    b.advance(0.1, |_| Some(0.));
+                }
+                assert!(b.settled());
             }
         }
     }

@@ -39,6 +39,17 @@ pub(super) struct Body {
     stumble: super::fall::Stumble,
 }
 
+impl Body {
+    // The local host has a sentinel entity ID. Capture the previous frame
+    // before animate clears the active pose on the first frame of death.
+    pub(super) fn fall_pose(&self, id: u32) -> Option<(Pose, f32, Skin)> {
+        if self.active != Some(id) {
+            return None;
+        }
+        Some((self.pose, self.yaw, self.skin.as_ref()?.2.clone()))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum View {
     World,
@@ -494,6 +505,10 @@ mod tests {
         assert_eq!(body.active, Some(57));
         assert_eq!(body.pos, pos);
         assert_eq!(body.pose.phase, 1.22);
+        let (pose, _, skin) = body.fall_pose(57).unwrap();
+        assert_eq!(pose.phase, 1.22);
+        assert!(skin.slim);
+        assert!(body.fall_pose(56).is_none());
         assert!((body.yaw - std::f32::consts::FRAC_PI_2).abs() < 0.001);
         assert!(body.skin.as_ref().unwrap().2.slim);
         let host_flags = |app: &App| {

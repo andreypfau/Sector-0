@@ -98,6 +98,17 @@ impl Flinch {
     }
 }
 
+// A client may receive several 20 Hz updates in the same frame. Preserve
+// small corrections and smoothly bound the interpolation lag on steep drops.
+fn follow_height(current: f64, target: f64) -> f64 {
+    let d = current - target;
+    let excess = d.abs() - 0.10;
+    if excess <= 0. {
+        return current;
+    }
+    target + d.signum() * (0.10 + 0.21 * excess / (0.21 + excess))
+}
+
 struct Fallen {
     visible: bool,
     resume: bool,
@@ -109,6 +120,9 @@ struct Fallen {
     last_direct: Option<(BodyZone, u8, f32)>,
     elapsed: f32,
     origin: DVec3,
+    root_target: DVec3,
+    root_ms: u16,
+    blend_left: f32,
     skin: Skin,
     body: solver::Body,
     pool: Pool,
@@ -151,7 +165,9 @@ impl Bodies {
                 serde_json::json!({
                     "id":f.id,"owner":f.owner,"seq":f.seq,"draw":f.visible,
                     "elapsed":f.elapsed,"motion":f.body.age,"pos":f.origin.to_array(),
+                    "server_pos":f.root_target.to_array(),"server_ms":f.root_ms,
                     "chest":(f.origin+f.body.chest().as_dvec3()).to_array(),
+                    "feet":f.body.feet().map(|p| (f.origin+p.as_dvec3()).to_array()),
                     "settled":f.body.settled(),
                 })
             })
@@ -278,6 +294,9 @@ impl Bodies {
                 last_direct: None,
                 elapsed: age,
                 origin,
+                root_target: origin,
+                root_ms: c.binding.map_or(0, |b| b.age_ms),
+                blend_left: 0.,
                 skin,
                 body,
                 pool: if c.spawn_blood_pool {
@@ -309,6 +328,7 @@ pub(super) fn step(
     mut events: MessageReader<Sector0ServerEvent>,
     mut ended: MessageReader<ConnectionEnded>,
     mut bodies: ResMut<Bodies>,
+    local: Res<super::local::Body>,
     network: Option<Res<NetworkEntities>>,
     assets: Option<Res<EntityAssets>>,
     world: Res<Sector0ClientWorldState>,
@@ -352,6 +372,17 @@ pub(super) fn step(
             continue;
         }
         let c = &pending.rag;
+        if c.binding.is_none_or(|b| b.age_ms == 0)
+            && let Some((pose, yaw, skin)) = local.fall_pose(c.entity_id)
+        {
+            pending.snapshot = Some(Snapshot {
+                cover: Cover::capture(&world, c.entity_id),
+                skin,
+                pose,
+                yaw,
+            });
+            continue;
+        }
         let peer = network
             .as_ref()
             .and_then(|n| n.get(c.entity_id as i32))
@@ -624,6 +655,9 @@ mod tests {
             last_direct: None,
             elapsed: 0.,
             origin: DVec3::ZERO,
+            root_target: DVec3::ZERO,
+            root_ms: 0,
+            blend_left: 0.,
             skin: Skin {
                 key: "skin:qa".into(),
                 pixels: vec![255; 64 * 64 * 4].into(),
