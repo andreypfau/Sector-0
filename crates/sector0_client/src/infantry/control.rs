@@ -2103,6 +2103,8 @@ pub fn apply_infantry_camera_effects(
         ),
         With<Player>,
     >,
+    columns: Option<Res<ColumnStore>>,
+    blocks: Option<Res<Blocks>>,
     mut origin_res: Option<ResMut<CameraOrigin>>,
     mut cam_q: Query<(&mut Transform, &mut GlobalTransform, &mut Projection), With<PlayerCamera>>,
 ) {
@@ -2125,6 +2127,7 @@ pub fn apply_infantry_camera_effects(
     let d_yaw = inf.recoil.camera_yaw_deg - inf.applied_recoil_yaw_deg;
     inf.applied_recoil_pitch_deg = inf.recoil.camera_pitch_deg;
     inf.applied_recoil_yaw_deg = inf.recoil.camera_yaw_deg;
+    let mut frame_feet = None;
     let mut player_rot_and_eye: Option<(f32, f32, f32)> = None;
     if let Some((mut ptf, lm, prev)) = player_q.iter_mut().next() {
         if d_pitch.is_finite() && d_yaw.is_finite() && (d_pitch.abs() > 1e-4 || d_yaw.abs() > 1e-4)
@@ -2142,6 +2145,9 @@ pub fn apply_infantry_camera_effects(
                 (f64::from(origin.section.y) * 16. + f64::from(origin.offset.y) - feet.y) as f32
             },
         );
+        frame_feet = Some(prev.map_or(ptf.translation, |p| {
+            p.lerp(ptf.translation, fixed.overstep_fraction_f64())
+        }));
         player_rot_and_eye = Some((ptf.rotation.yaw(), ptf.rotation.pitch(), mcrs_eye));
     }
 
@@ -2163,6 +2169,42 @@ pub fn apply_infantry_camera_effects(
         perspective.fov = out_fov_deg.to_radians();
     }
     inf.active_fov_deg = out_fov_deg;
+
+    // Front F5 can be pressed into the head by a wall. Move only the
+    // presentation camera, preserving the player's input and server pose.
+    if cam_mode.as_deref() == Some(&CameraMode::ThirdPersonFront)
+        && let (Some(origin), Some(feet), Some(columns), Some(blocks)) = (
+            origin_res.as_mut(),
+            frame_feet,
+            columns.as_deref(),
+            blocks.as_deref(),
+        )
+    {
+        let camera = bevy::math::DVec3::new(
+            f64::from(origin.section.x) * 16. + f64::from(origin.offset.x),
+            f64::from(origin.section.y) * 16. + f64::from(origin.offset.y),
+            f64::from(origin.section.z) * 16. + f64::from(origin.offset.z),
+        );
+        let forward = tf.forward().as_dvec3();
+        if let Some((anchor, side, focus, w)) =
+            super::camera::front::placement(feet, camera, forward, |x, y, z| {
+                columns
+                    .block(BlockPos::new(x, y, z))
+                    .is_ok_and(|id| blocks.state(id).flags.contains(BlockStateFlags::IS_AIR))
+            })
+        {
+            // Follow the subject throughout the move. Slerping the final
+            // portrait angle loses the head for the first half of the sweep.
+            let position = anchor.lerp(side, f64::from(w));
+            let pivot = anchor + forward * (anchor - feet).with_y(0.).length().max(0.1);
+            let axis = (pivot.lerp(focus, f64::from(w)) - position).as_vec3();
+            tf.rotation = Transform::IDENTITY
+                .looking_to(axis, bevy::math::Vec3::Y)
+                .rotation;
+            tf.translation = position.as_vec3();
+            origin.set_if_neq(CameraOrigin::of(position));
+        }
+    }
 
     // 3. Stance eye-height residual (avoid double-lowering on top of mcrs Pose::Crouching/Swimming)
     // and first-person parkour/flinch camera angles.

@@ -1,4 +1,5 @@
 //! Presentation-only motion shared by the camera, held item and first-person body.
+pub(crate) mod front;
 use super::state::{CRAWL_PHASE, InfantryControlState, RUN_PHASE, WALK_PHASE};
 use crate::tactical::TacticalInputGuard;
 use crate::vehicle::control::VehicleControlState;
