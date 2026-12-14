@@ -476,7 +476,7 @@ impl Action {
             .motion
             .apply_to(&mut body, p.crouch, p.prone, slim, p.treatment_wall);
         if let Some(face) = p.aid {
-            self.reach_patient(
+            self.motion.reach_patient(
                 &mut body,
                 face,
                 self.motion.sample(p.crouch, p.prone, slim).blend,

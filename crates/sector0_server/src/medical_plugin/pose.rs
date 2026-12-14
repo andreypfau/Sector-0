@@ -21,11 +21,21 @@ pub struct TreatmentFrame {
     session: u32,
     tick: u32,
     crouch_target: f32,
+    stop: Option<u32>,
+    task: TimedTreatment,
+    patient: Option<u32>,
+    face: Option<glam::Mat4>,
     pub feet: glam::DVec3,
     pub base: BaseMotion,
     pub motion: TreatmentMotion,
 }
 impl TreatmentFrame {
+    fn release(&self, now: u32) -> Option<(TimedTreatment, u32)> {
+        let stop = self.stop.unwrap_or(now);
+        (self.tick.wrapping_add(1) == now && self.task.sample(now, 0., Some(stop)).weight > 0.)
+            .then_some((self.task, stop))
+    }
+
     fn at(
         feet: glam::DVec3,
         yaw_deg: f32,
@@ -47,6 +57,10 @@ impl TreatmentFrame {
         };
         Self {
             session: 0,
+            stop: None,
+            task,
+            patient: None,
+            face: None,
             tick,
             crouch_target: base.crouch,
             feet,
@@ -55,7 +69,7 @@ impl TreatmentFrame {
         }
     }
     pub fn frames(self, slim: bool) -> Frames {
-        BaseMotion { slim, ..self.base }.solve(Some(self.motion))
+        BaseMotion { slim, ..self.base }.solve_with_patient(Some(self.motion), self.face)
     }
 }
 
@@ -123,7 +137,19 @@ pub(crate) fn avatar_contact(
     Some((f64::from(t), Some(hit)))
 }
 
-#[allow(clippy::too_many_arguments)]
+type PosePlayers<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Owner,
+        &'static Transform,
+        Option<&'static PlayerStanceServerState>,
+        &'static super::PlayerMedical,
+        &'static super::PlayerPostureState,
+    ),
+    With<Player>,
+>;
+
 pub(super) fn sample(
     runtime: Res<MedicalRuntimeState>,
     mut bodies: ResMut<TreatmentBodies>,
@@ -131,36 +157,80 @@ pub(super) fn sample(
     world: WorldView,
     blocks: Option<Res<Blocks>>,
     broken: Res<TickBrokenBlocks>,
-    players: Query<(&Owner, &Transform, Option<&PlayerStanceServerState>), With<Player>>,
+    players: PosePlayers<'_, '_>,
 ) {
     let tick = runtime.sync_tick;
     bodies.tick = tick;
-    if runtime.holds.is_empty() {
-        bodies.players.clear();
+    if runtime.holds.is_empty() && bodies.players.is_empty() {
         return;
     }
     let view = world.get(*dimension);
-    for (owner, tf, stance) in &players {
-        let actor = player_network_id(owner.0) as u32;
-        let Some(hold) = runtime.holds.get(&actor) else {
-            continue;
-        };
-        let Some(task) = hold.session.timed_treatment() else {
-            continue;
-        };
-        let feet = glam::DVec3::from_array(tf.translation.to_array());
-        let yaw = tf.rotation.yaw();
-        let pitch = tf.rotation.pitch();
-        if !feet.is_finite() || !yaw.is_finite() || !pitch.is_finite() {
+    let solid = |x, y, z| {
+        view.as_ref()
+            .zip(blocks.as_deref())
+            .is_some_and(|(v, b)| is_block_solid(v, b, Some(&broken.0), x, y, z))
+    };
+    let poses: HashMap<_, _> = players
+        .iter()
+        .filter_map(|(owner, tf, stance, medical, posture)| {
+            let feet = glam::DVec3::from_array(tf.translation.to_array());
+            let yaw = tf.rotation.yaw();
+            let pitch = tf.rotation.pitch();
+            if !feet.is_finite() || !yaw.is_finite() || !pitch.is_finite() {
+                return None;
+            }
+            let stance = stance.map_or(PlayerStance::Standing, |s| s.controller.current);
+            let mobile = medical.0.life_state == sector0_medical::LifeState::Alive
+                && !posture.is_immobilized();
+            Some((
+                player_network_id(owner.0) as u32,
+                (feet, yaw, pitch, stance, mobile),
+            ))
+        })
+        .collect();
+    for (&actor, &(feet, yaw, pitch, stance, mobile)) in &poses {
+        if !mobile {
             continue;
         }
-        let stance = stance.map_or(PlayerStance::Standing, |s| s.controller.current);
-        let frame = TreatmentFrame::at(feet, yaw, pitch, stance, task, tick, |x, y, z| {
-            view.as_ref()
-                .zip(blocks.as_deref())
-                .is_some_and(|(v, b)| is_block_solid(v, b, Some(&broken.0), x, y, z))
-        });
-        let _sampled = bodies.store(actor, hold.session.session_id, frame);
+        let (session, task, patient, stop) = if let Some(h) = runtime.holds.get(&actor) {
+            let Some(task) = h.session.timed_treatment() else {
+                continue;
+            };
+            let patient = match h.session.target {
+                sector0_medical::TargetRef::AllyPlayer(id) => Some(id),
+                _ => None,
+            };
+            (h.session.session_id, task, patient, None)
+        } else {
+            // Release only an already visible session. A late join or an
+            // interruption by a fall must never spawn a new hand animation.
+            let Some((prev, _)) = bodies.players.get(&actor) else {
+                continue;
+            };
+            let Some((task, stop)) = prev.release(tick) else {
+                continue;
+            };
+            if prev.feet.distance_squared(feet) > 4. {
+                continue;
+            }
+            (prev.session, task, prev.patient, Some(stop))
+        };
+        let mut frame = TreatmentFrame::at(feet, yaw, pitch, stance, task, tick, solid);
+        frame.patient = patient;
+        frame.stop = stop;
+        frame.motion = task.sample(tick, 0., stop);
+        if frame.motion.assists_player()
+            && let Some(&(pos, yaw, pitch, stance, true)) = patient.and_then(|id| poses.get(&id))
+        {
+            // Compute independently from the patient's own aid target, so
+            // simultaneous treatments cannot depend on query iteration order.
+            let base = TreatmentFrame::at(pos, yaw, pitch, stance, task, tick, solid).base;
+            let body = BaseMotion { yaw: 0., ..base }.solve(None);
+            frame.face = frame
+                .motion
+                .patient_face(&body, pos - feet, frame.base.yaw, base.yaw);
+        }
+        let _sampled = bodies.store(actor, session, frame);
         #[cfg(debug_assertions)]
         if std::env::var("SECTOR0_QA_POSE").as_deref() == Ok("1") {
             // Trace both skin widths. The skin is presentation metadata
@@ -172,11 +242,16 @@ pub(super) fn sample(
                     .frames(slim)
                     .map(|m| (feet + m.w_axis.truncate().as_dvec3()).to_array())
             };
-            let data = serde_json::json!({"actor":actor,"session":hold.session.session_id,
+            let data = serde_json::json!({"actor":actor,"session":session, "weight":frame.motion.weight, "patient":frame.patient, "progress":frame.motion.progress,
                 "tick":tick,"start":task.started_tick,"elapsed":task.elapsed_ticks(tick),
                 "duration":task.duration_ticks,"stance":stance.wire_tag(),"wall":frame.base.wall,
                 "standard":points(false),"slim":points(true)});
-            let _ = writeln!(std::io::stdout().lock(), "S0_POSE {data}");
+            let label = if stop.is_some() {
+                "S0_RELEASE"
+            } else {
+                "S0_POSE"
+            };
+            let _ = writeln!(std::io::stdout().lock(), "{label} {data}");
         }
     }
     bodies.players.retain(|_, (frame, _)| frame.tick == tick);
@@ -218,6 +293,40 @@ mod tests {
         assert_eq!(test(&bodies, 9, high), Some((0.7, None)));
         bodies.tick += 1;
         assert_eq!(test(&bodies, 8, high), Some((0.7, None)));
+    }
+
+    #[test]
+    fn release_tracks_the_cancelled_phase_for_210_ms_across_tick_wrap() {
+        let task = TimedTreatment {
+            started_tick: u32::MAX - 31,
+            duration_ticks: 60,
+            item: MedItemKind::AsepticBandage,
+            zone: BodyZone::RightArm,
+            other: false,
+        };
+        let at = |tick| {
+            TreatmentFrame::at(
+                glam::DVec3::ZERO,
+                0.,
+                0.,
+                PlayerStance::Standing,
+                task,
+                tick,
+                |_, _, _| false,
+            )
+        };
+        let mut frame = at(u32::MAX - 2);
+        assert!(frame.release(1).is_none());
+        for age in 0..5 {
+            let tick = (u32::MAX - 1).wrapping_add(age);
+            let (action, stop) = frame.release(tick).expect("still blending");
+            frame = at(tick);
+            frame.stop = Some(stop);
+            frame.motion = action.sample(tick, 0., Some(stop));
+            assert_eq!(frame.motion.progress, 0.5);
+            assert!((frame.motion.weight - (1. - age as f32 / 4.2)).abs() < 0.00001);
+        }
+        assert!(frame.release(3).is_none());
     }
 
     #[test]

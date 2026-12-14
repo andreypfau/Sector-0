@@ -690,7 +690,9 @@ fn extract_geo_frame(
                     let dy = (m.current.yaw - m.previous.yaw + 180.).rem_euclid(360.) - 180.;
                     (
                         [p.x, p.y, p.z],
-                        m.previous.yaw + dy * t,
+                        m.previous.yaw
+                            + dy * t
+                            + ent_ref.get::<peer::Rig>().map_or(0., |r| r.aid_turn),
                         m.previous.pitch + (m.current.pitch - m.previous.pitch) * t,
                     )
                 } else if let Some(ptf) = ent_ref.get::<PhysicsTransform>() {

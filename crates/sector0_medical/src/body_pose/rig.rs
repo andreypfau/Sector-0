@@ -382,9 +382,24 @@ fn clear_cuff(mut arm: Limb, chest: Mat4, slim: bool, side: f32) -> Limb {
 impl BaseMotion {
     /// Resolve all 17 frames including the constrained entry and exit poses.
     pub fn solve(self, action: Option<TreatmentMotion>) -> Frames {
+        self.solve_with_patient(action, None)
+    }
+
+    pub fn solve_with_patient(
+        self,
+        action: Option<TreatmentMotion>,
+        patient: Option<Mat4>,
+    ) -> Frames {
         let mut body = unarmed(self, self.slim);
         if let Some(action) = action {
             action.apply_to(&mut body, self.crouch, self.prone, self.slim, self.wall);
+            if let Some(face) = patient.filter(|_| action.assists_player()) {
+                action.reach_patient(
+                    &mut body,
+                    face,
+                    action.sample(self.crouch, self.prone, self.slim).blend,
+                );
+            }
         }
         self.space.constrain(&mut body, self.prone);
         if self.yaw != 0. {
@@ -405,7 +420,7 @@ impl BaseMotion {
 
 /// Interpolate segment direction along an arc. Interpolating endpoints
 /// independently makes the elbow collapse as the forearm swings past it.
-fn steer(from: Vec3, to: Vec3, weight: f32) -> Vec3 {
+pub(super) fn steer(from: Vec3, to: Vec3, weight: f32) -> Vec3 {
     let a = from.normalize_or(Vec3::NEG_Y);
     let b = to.normalize_or(a);
     let turn = Quat::IDENTITY.slerp(Quat::from_rotation_arc(a, b), weight);

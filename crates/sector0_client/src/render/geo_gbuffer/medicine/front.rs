@@ -2,27 +2,7 @@ use super::{Action, BodyZone, MedItemKind, ROLL_CORE, avatar};
 use crate::geo_mesh::BakedGeoMesh;
 use glam::{Mat4, Quat, Vec3};
 
-/// The torso and head use the front face of the base skin. Wrist and shin
-/// rings have their own surface solver in contact.rs.
-pub(super) fn surface(body: &avatar::Palette, zone: usize) -> Option<Mat4> {
-    let (a, b, along, depth) = match zone {
-        0 => (0, 1, 0.31, 4.5 / 16.),
-        1 => (2, 3, 0.52, 2.25 / 16.),
-        2 => (3, 4, 0.52, 2.25 / 16.),
-        _ => return None,
-    };
-    let start = *body.get(a)?;
-    let end = *body.get(b)?;
-    let point = Vec3::NEG_Z * depth;
-    let pos = start
-        .transform_point3(point)
-        .lerp(end.transform_point3(point), along);
-    let up = (start.transform_point3(point) - end.transform_point3(point)).try_normalize()?;
-    let lateral = start.x_axis.truncate().lerp(end.x_axis.truncate(), along);
-    let back = lateral.cross(up).try_normalize()?;
-    let rot = Quat::from_mat3(&glam::Mat3::from_cols(up.cross(back), up, back));
-    Some(Mat4::from_rotation_translation(rot, pos))
-}
+pub(super) use sector0_medical::body_pose::front_surface as surface;
 
 impl Action {
     pub(super) fn fit_front(self, body: &mut avatar::Palette, p: super::Pose) {

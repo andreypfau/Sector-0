@@ -244,6 +244,7 @@ fn find_lip(
 #[derive(Component)]
 pub(crate) struct Rig {
     pub eid: u32,
+    pub(super) aid_turn: f32,
     weapon: String,
     pub(super) skin: Skin,
     pub(super) pose: Pose,
@@ -258,11 +259,29 @@ pub(crate) struct Rig {
     generation: u32,
 }
 
+// During assisted treatment a second full interpolation delay can put the
+// rendered sleeve behind the helper's hands. Ease toward the last received
+// angle without predicting past it. Keep the change local to this interaction.
+fn aid_turn(previous: f32, shown: f32, received: f32, aided: bool, dt: f32) -> f32 {
+    if !shown.is_finite() || !received.is_finite() || !dt.is_finite() {
+        return 0.;
+    }
+    let gap = (received - shown + 180.).rem_euclid(360.) - 180.;
+    let target = if aided { gap.clamp(-12., 12.) } else { 0. };
+    let mut next = previous;
+    approach(&mut next, target, dt.clamp(0., 0.1), 29.);
+    if aided {
+        next = next.clamp(gap.min(0.), gap.max(0.));
+    }
+    if next.abs() < 0.0001 { 0. } else { next }
+}
+
 impl Rig {
     /// Called only on Shift + inspect, for nearby players. Return None for a
     /// native skin whose palette isn't available to this renderer.
     pub(crate) fn inspection_skin(&self, yaw: f32) -> Option<(super::avatar::Palette, bool)> {
         let p = self.pose;
+        let yaw = yaw - self.aid_turn.to_radians();
         let slim = self.skin.slim;
         if let Some(body) = self.stumble.palette(yaw, slim) {
             // Stumble produces frames that already include world rotation.
@@ -404,7 +423,8 @@ impl Rig {
         }
         let pos = glam::DVec3::from_array(motion.frame_position(partial).to_array());
         let dy = (motion.current.yaw - motion.previous.yaw + 180.).rem_euclid(360.) - 180.;
-        let yaw = std::f32::consts::PI - (motion.previous.yaw + dy * partial).to_radians();
+        let yaw = std::f32::consts::PI
+            - (motion.previous.yaw + dy * partial + self.aid_turn).to_radians();
         self.feet.update(p, pos, yaw, speed, dt);
         (p.treatment_wall, p.space) =
             super::medicine::body_space(pos, yaw, terrain, p.treatment.is_some());
@@ -517,6 +537,14 @@ pub(super) fn animate(
     let dt = time.delta_secs().min(0.1);
     let partial = clock.as_deref().map_or(1., |c| c.partial_tick);
     let terrain = columns.as_deref().zip(blocks.as_deref());
+    // Resolve each active timeline once, including its release. Stopped
+    // timeline records are kept for sequencing and must not affect rotation.
+    let patients: std::collections::HashSet<_> = world
+        .medical_timelines
+        .iter()
+        .filter(|(_, timeline)| timeline.snapshot().target_kind == 1)
+        .filter_map(|(&id, _)| world.medical_pose(id).map(|p| p.target_id))
+        .collect();
     let mut keep = std::collections::HashSet::new();
     if let (Some(assets), Some(network)) = (assets, network) {
         // A newly joined, empty-handed peer might not have sent any Sector-0
@@ -633,6 +661,11 @@ pub(super) fn animate(
                 if shots.contains(&eid) {
                     rig.pose.kick = 1.;
                 }
+                let aided = patients.contains(&eid) && !impaired && !rig.pose.native_body;
+                let dy = (motion.current.yaw - motion.previous.yaw + 180.).rem_euclid(360.) - 180.;
+                let shown = motion.previous.yaw + dy * partial;
+                let received = motion.interpolation.reference(motion.current).yaw;
+                rig.aid_turn = aid_turn(rig.aid_turn, shown, received, aided, dt);
                 rig.advance(dt, motion, partial, terrain, &world, &catalog);
             } else {
                 let Some(skin) = Skin::resolve(&assets, skin.as_deref(), slim) else {
@@ -640,6 +673,7 @@ pub(super) fn animate(
                 };
                 let mut rig = Rig {
                     eid,
+                    aid_turn: 0.,
                     skin,
                     feet: Footwork::default(),
                     stumble: Default::default(),
@@ -700,6 +734,30 @@ pub(super) fn animate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn assisted_rotation_uses_short_arc_releases_and_never_overshoots() {
+        for fps in [30, 60, 144] {
+            let frame = 1. / fps as f32;
+            let mut offset = 0.;
+            for _ in 0..fps / 2 {
+                offset = aid_turn(offset, 179., -176., true, frame);
+                assert!((0. ..=5.).contains(&offset));
+            }
+            assert!(offset > 4.99);
+            assert_eq!(aid_turn(offset, 181., -179., true, frame), 0.);
+            let mut negative = 0.;
+            for _ in 0..fps / 2 {
+                negative = aid_turn(negative, 20., -100., true, frame);
+            }
+            assert!((-12. ..-11.9).contains(&negative));
+            for _ in 0..fps / 2 {
+                negative = aid_turn(negative, 20., -100., false, frame);
+            }
+            assert_eq!(negative, 0.);
+            assert_eq!(aid_turn(0., 10., 20., false, frame), 0.);
+        }
+    }
+
     #[test]
     fn approach_skips_level_ground_before_the_raised_lip() {
         let feet = glam::DVec3::new(37.5, -60., 38.14);

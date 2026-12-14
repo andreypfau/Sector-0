@@ -1,8 +1,10 @@
+mod assist;
 mod rig;
 mod space;
 mod surface;
 use crate::{BodyZone, MedItemKind};
 use glam::{Quat, Vec3};
+pub use assist::front_surface;
 pub use rig::*;
 pub use space::BodySpace;
 pub use surface::skin_contact;
