@@ -2,6 +2,7 @@ pub mod atmosphere;
 pub mod config;
 pub mod decal_pass;
 pub mod depth_copy;
+mod foliage;
 pub mod geo_gbuffer;
 pub mod gpu_timers;
 pub mod hdr_lighting;
@@ -61,6 +62,7 @@ impl Plugin for Sector0GraphicsPlugin {
             Sector0RenderConfigPlugin,
             Sector0AtmospherePlugin,
             Sector0DepthCopyPlugin,
+            foliage::FoliagePlugin,
             Sector0GeoGBufferPlugin {
                 assets_root: self.assets_root.clone(),
             },

@@ -286,6 +286,7 @@ impl Plugin for Sector0ShadowPassPlugin {
                 Core3d,
                 raster_shadow_atlas
                     .in_set(Core3dSystems::MainPass)
+                    .after(WorldPass::Upload)
                     .before(WorldPass::Entities),
             );
     }
@@ -1149,6 +1150,7 @@ fn raster_shadow_atlas(
     frame_view: Option<Res<FrameView>>,
     sky: Option<Res<ExtractedSky>>,
     geo_reg: Option<Res<GpuGeoRegistry>>,
+    foliage: Option<Res<super::foliage::FoliageGpu>>,
     light_cluster: Option<Res<GpuLightCluster>>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
@@ -1422,6 +1424,10 @@ fn raster_shadow_atlas(
                     0..1,
                 );
             }
+        }
+
+        if let Some(leaves) = &foliage {
+            leaves.cast(&mut pass, &queue, idx, cfg.vp);
         }
 
         if let (Some(reg), Some(bg)) = (geo_reg.as_deref(), geo_bg.as_ref())

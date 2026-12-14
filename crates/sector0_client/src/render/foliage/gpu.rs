@@ -1,0 +1,388 @@
+use super::{Card, Extracted, HEADER, MAX_CARDS, RADIUS, SECTION_WORDS};
+use bevy::core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT;
+use bevy::prelude::*;
+use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
+use bevy::render::view::ViewDepthStencilTexture;
+use bytemuck::{Pod, Zeroable};
+use mcrs_minecraft_render::{
+    DEPTH_COMPARE, DeferredFrame, FrameView, GBUFFER_ENCODE_WGSL, GBUFFER_FORMATS,
+};
+use wgpu::*;
+
+use super::super::shadow_pass::MAX_SHADOW_TILES;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Scene {
+    clip: [[f32; 4]; 4],
+    inverse: [[f32; 4]; 4],
+    eye_time: [f32; 4],
+    origin: [i32; 4],
+    grid: [i32; 4],
+    wind: [f32; 4],
+}
+
+const STRIDE: u32 = size_of::<Scene>().div_ceil(256) as u32 * 256;
+
+#[derive(Resource)]
+pub(in crate::render) struct FoliageGpu {
+    detail: RenderPipeline,
+    shadow: RenderPipeline,
+    tint: RenderPipeline,
+    tint_layout: BindGroupLayout,
+    uniforms: Buffer,
+    shared: BindGroup,
+    cards: Buffer,
+    mask: Buffer,
+    scene: Scene,
+    revision: u64,
+    count: u32,
+    active: bool,
+}
+
+pub(super) fn shader_source() -> String {
+    [
+        GBUFFER_ENCODE_WGSL,
+        "\n",
+        include_str!("../../shaders/foliage.wgsl"),
+    ]
+    .concat()
+}
+
+impl FoliageGpu {
+    fn new(device: &Device) -> Self {
+        let shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("foliage"),
+            source: ShaderSource::Wgsl(shader_source().into()),
+        });
+        let buffer = |label, size, usage| {
+            device.create_buffer(&BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: usage | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let cards = buffer(
+            "foliage cards",
+            (MAX_CARDS * size_of::<Card>()) as u64,
+            BufferUsages::VERTEX,
+        );
+        let mask = buffer(
+            "foliage mask",
+            (HEADER * (1 + SECTION_WORDS) * 4) as u64,
+            BufferUsages::STORAGE,
+        );
+        let uniforms = buffer(
+            "foliage uniforms",
+            u64::from(STRIDE) * (1 + MAX_SHADOW_TILES as u64),
+            BufferUsages::UNIFORM,
+        );
+        let layout = |label, entries: &[BindGroupLayoutEntry]| {
+            device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+                label: Some(label),
+                entries,
+            })
+        };
+        let size = BufferSize::new(size_of::<Scene>() as u64);
+        let global = layout(
+            "foliage scene",
+            &[BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::VERTEX_FRAGMENT,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: size,
+                },
+                count: None,
+            }],
+        );
+        let shared = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("foliage scene"),
+            layout: &global,
+            entries: &[BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::Buffer(BufferBinding {
+                    buffer: &uniforms,
+                    offset: 0,
+                    size,
+                }),
+            }],
+        });
+        let tex = |binding, sample_type| BindGroupLayoutEntry {
+            binding,
+            visibility: ShaderStages::FRAGMENT,
+            ty: BindingType::Texture {
+                sample_type,
+                view_dimension: TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let tint_layout = layout(
+            "foliage tint",
+            &[
+                tex(0, TextureSampleType::Depth),
+                tex(1, TextureSampleType::Float { filterable: false }),
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        );
+        let attrs = vertex_attr_array![0=>Sint32x3,1=>Uint8x4,2=>Sint8x4,3=>Uint32];
+        let card = [Some(VertexBufferLayout {
+            array_stride: size_of::<Card>() as u64,
+            step_mode: VertexStepMode::Instance,
+            attributes: &attrs,
+        })];
+        let pipeline = |entry,
+                        targets: &[Option<ColorTargetState>],
+                        compare: Option<CompareFunction>,
+                        shadow: bool| {
+            let screen = compare.is_none();
+            let only_global = [Some(&global)];
+            let groups = [Some(&global), Some(&tint_layout)];
+            let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+                label: Some(entry),
+                bind_group_layouts: if screen { &groups } else { &only_global },
+                immediate_size: 0,
+            });
+            device.create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&pipeline_layout),
+                vertex: VertexState {
+                    module: &shader,
+                    entry_point: Some(if screen { "vs_screen" } else { "vs_detail" }),
+                    compilation_options: default(),
+                    buffers: if screen { &[] } else { &card },
+                },
+                primitive: PrimitiveState {
+                    cull_mode: None,
+                    ..default()
+                },
+                depth_stencil: compare.map(|cmp| DepthStencilState {
+                    format: CORE_3D_DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(cmp),
+                    stencil: default(),
+                    bias: if shadow {
+                        DepthBiasState {
+                            constant: 1,
+                            slope_scale: 1.,
+                            clamp: 0.,
+                        }
+                    } else {
+                        default()
+                    },
+                }),
+                multisample: default(),
+                fragment: Some(FragmentState {
+                    module: &shader,
+                    entry_point: Some(entry),
+                    compilation_options: default(),
+                    targets,
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let detail = pipeline(
+            "fs_detail",
+            &GBUFFER_FORMATS.map(|format| Some(format.into())),
+            Some(DEPTH_COMPARE),
+            false,
+        );
+        let shadow = pipeline("fs_shadow", &[], Some(CompareFunction::LessEqual), true);
+        let [albedo, _, _] = GBUFFER_FORMATS;
+        // Multiply existing albedo by (src.rgb + 1 - src.a). AO stays untouched.
+        let tint = pipeline(
+            "fs_tint",
+            &[Some(ColorTargetState {
+                format: albedo,
+                blend: Some(BlendState {
+                    color: BlendComponent {
+                        src_factor: BlendFactor::Dst,
+                        dst_factor: BlendFactor::OneMinusSrcAlpha,
+                        operation: BlendOperation::Add,
+                    },
+                    alpha: BlendComponent::REPLACE,
+                }),
+                write_mask: ColorWrites::COLOR,
+            })],
+            None,
+            false,
+        );
+        Self {
+            detail,
+            shadow,
+            tint,
+            tint_layout,
+            uniforms,
+            shared,
+            cards,
+            mask,
+            scene: Scene::zeroed(),
+            revision: 0,
+            count: 0,
+            active: false,
+        }
+    }
+
+    fn draw_cards(&self, pass: &mut RenderPass<'_>, offset: u32) {
+        pass.set_pipeline(if offset == 0 {
+            &self.detail
+        } else {
+            &self.shadow
+        });
+        pass.set_bind_group(0, &self.shared, &[offset]);
+        pass.set_vertex_buffer(0, self.cards.slice(..));
+        pass.draw(0..12, 0..self.count);
+    }
+
+    pub(in crate::render) fn cast(
+        &self,
+        pass: &mut RenderPass<'_>,
+        queue: &RenderQueue,
+        tile: usize,
+        vp: [[f32; 4]; 4],
+    ) {
+        if !self.active || self.count == 0 || tile >= MAX_SHADOW_TILES {
+            return;
+        }
+        let offset = STRIDE * (1 + tile as u32);
+        queue.write_buffer(
+            &self.uniforms,
+            u64::from(offset),
+            bytemuck::bytes_of(&Scene {
+                clip: vp,
+                ..self.scene
+            }),
+        );
+        self.draw_cards(pass, offset);
+    }
+}
+
+pub(super) fn prepare(
+    mut commands: Commands,
+    device: Res<RenderDevice>,
+    queue: Res<RenderQueue>,
+    data: Res<Extracted>,
+    view: Option<Res<FrameView>>,
+    gpu: Option<ResMut<FoliageGpu>>,
+) {
+    let active = data.range > 0. && data.mask.len() > HEADER;
+    let Some(mut gpu) = gpu else {
+        if active {
+            commands.insert_resource(FoliageGpu::new(device.wgpu_device()));
+        }
+        return;
+    };
+    gpu.active = false;
+    let Some(view) = view.filter(|_| active) else {
+        return;
+    };
+    let inverse = view.clip_from_relative.inverse();
+    if !inverse.is_finite() || !view.camera_offset.is_finite() {
+        return;
+    }
+    if gpu.revision != data.revision {
+        queue.write_buffer(&gpu.mask, 0, bytemuck::cast_slice(&data.mask));
+        if !data.cards.is_empty() {
+            queue.write_buffer(&gpu.cards, 0, bytemuck::cast_slice(&data.cards));
+        }
+        gpu.count = data.cards.len() as u32;
+        gpu.revision = data.revision;
+    }
+    let base = view.camera_section * 16;
+    gpu.scene = Scene {
+        clip: view.clip_from_relative.to_cols_array_2d(),
+        inverse: inverse.to_cols_array_2d(),
+        eye_time: view.camera_offset.extend(data.time).to_array(),
+        origin: base.extend(RADIUS).to_array(),
+        grid: (view.camera_section - data.center).extend(0).to_array(),
+        wind: [0.8, 0.6, data.wind, data.range],
+    };
+    queue.write_buffer(&gpu.uniforms, 0, bytemuck::bytes_of(&gpu.scene));
+    gpu.active = true;
+}
+
+pub(super) fn draw(
+    view: ViewQuery<&ViewDepthStencilTexture>,
+    frame: Option<Res<DeferredFrame>>,
+    gpu: Option<Res<FoliageGpu>>,
+    device: Res<RenderDevice>,
+    mut ctx: RenderContext,
+) {
+    let (Some(frame), Some(gpu)) = (frame, gpu.filter(|g| g.active)) else {
+        return;
+    };
+    let depth = view.into_inner();
+    let [albedo, normal, light] = &frame.targets;
+    let src = depth.texture().create_view(&TextureViewDescriptor {
+        aspect: TextureAspect::DepthOnly,
+        ..default()
+    });
+    let tint = device
+        .wgpu_device()
+        .create_bind_group(&BindGroupDescriptor {
+            label: Some("foliage tint"),
+            layout: &gpu.tint_layout,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::TextureView(&src),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::TextureView(light),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: gpu.mask.as_entire_binding(),
+                },
+            ],
+        });
+    let attachment = |view| {
+        Some(RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: Operations {
+                load: LoadOp::Load,
+                store: StoreOp::Store,
+            },
+        })
+    };
+    {
+        let mut pass = ctx
+            .command_encoder()
+            .begin_render_pass(&RenderPassDescriptor {
+                label: Some("foliage colour"),
+                color_attachments: &[attachment(albedo)],
+                ..default()
+            });
+        pass.set_pipeline(&gpu.tint);
+        pass.set_bind_group(0, &gpu.shared, &[0]);
+        pass.set_bind_group(1, &tint, &[]);
+        pass.draw(0..3, 0..1);
+    }
+    if gpu.count != 0 {
+        let mut pass = ctx
+            .command_encoder()
+            .begin_render_pass(&RenderPassDescriptor {
+                label: Some("foliage detail"),
+                color_attachments: &[attachment(albedo), attachment(normal), attachment(light)],
+                depth_stencil_attachment: Some(depth.get_attachment(StoreOp::Store)),
+                ..default()
+            });
+        gpu.draw_cards(&mut pass, 0);
+    }
+}
