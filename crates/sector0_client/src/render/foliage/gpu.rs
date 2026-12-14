@@ -201,22 +201,37 @@ impl FoliageGpu {
             false,
         );
         let shadow = pipeline("fs_shadow", &[], Some(CompareFunction::LessEqual), true);
-        let [albedo, _, _] = GBUFFER_FORMATS;
+        let [albedo, normal_fmt, _] = GBUFFER_FORMATS;
         // Multiply existing albedo by (src.rgb + 1 - src.a). AO stays untouched.
+        // Second target optionally overrides octahedral normal.rg for thin crop/grass planes.
         let tint = pipeline(
             "fs_tint",
-            &[Some(ColorTargetState {
-                format: albedo,
-                blend: Some(BlendState {
-                    color: BlendComponent {
-                        src_factor: BlendFactor::Dst,
-                        dst_factor: BlendFactor::OneMinusSrcAlpha,
-                        operation: BlendOperation::Add,
-                    },
-                    alpha: BlendComponent::REPLACE,
+            &[
+                Some(ColorTargetState {
+                    format: albedo,
+                    blend: Some(BlendState {
+                        color: BlendComponent {
+                            src_factor: BlendFactor::Dst,
+                            dst_factor: BlendFactor::OneMinusSrcAlpha,
+                            operation: BlendOperation::Add,
+                        },
+                        alpha: BlendComponent::REPLACE,
+                    }),
+                    write_mask: ColorWrites::COLOR,
                 }),
-                write_mask: ColorWrites::COLOR,
-            })],
+                Some(ColorTargetState {
+                    format: normal_fmt,
+                    blend: Some(BlendState {
+                        color: BlendComponent {
+                            src_factor: BlendFactor::SrcAlpha,
+                            dst_factor: BlendFactor::OneMinusSrcAlpha,
+                            operation: BlendOperation::Add,
+                        },
+                        alpha: BlendComponent::REPLACE,
+                    }),
+                    write_mask: ColorWrites::RED | ColorWrites::GREEN,
+                }),
+            ],
             None,
             false,
         );
@@ -300,6 +315,12 @@ pub(super) fn prepare(
         }
         gpu.count = data.cards.len() as u32;
         gpu.revision = data.revision;
+        tracing::info!(
+            cards = gpu.count,
+            mask_words = data.mask.len(),
+            range = data.range,
+            "foliage_gpu_upload"
+        );
     }
     let base = view.camera_section * 16;
     gpu.scene = Scene {
@@ -366,7 +387,7 @@ pub(super) fn draw(
             .command_encoder()
             .begin_render_pass(&RenderPassDescriptor {
                 label: Some("foliage colour"),
-                color_attachments: &[attachment(albedo)],
+                color_attachments: &[attachment(albedo), attachment(normal)],
                 ..default()
             });
         pass.set_pipeline(&gpu.tint);

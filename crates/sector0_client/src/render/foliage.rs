@@ -378,4 +378,17 @@ mod tests {
             assert!(module.entry_points.iter().any(|e| e.name == name));
         }
     }
+
+    #[test]
+    fn foliage_tint_lifts_botanical_crop_normals_and_preserves_distant_patches() {
+        let src = gpu::shader_source();
+        assert!(
+            src.contains("struct TintOut") && src.contains("@location(1) normal: vec4<f32>"),
+            "fs_tint must emit a second G-buffer normal target for botanical wheat/grass upward shading"
+        );
+        assert!(
+            src.contains("smoothstep(96.0, 148.0, dist)"),
+            "fs_tint must preserve broad foliage/wheat patch tones across aerial distances"
+        );
+    }
 }

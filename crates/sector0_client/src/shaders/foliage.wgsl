@@ -36,8 +36,13 @@ fn lookup(cell: vec3<i32>) -> u32 {
     return (mask[start + (i >> 2u)] >> (8u * (i & 3u))) & 255u;
 }
 
+struct TintOut {
+    @location(0) albedo: vec4<f32>,
+    @location(1) normal: vec4<f32>,
+}
+
 @fragment
-fn fs_tint(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+fn fs_tint(@builtin(position) pos: vec4<f32>) -> TintOut {
     let pixel = vec2<i32>(pos.xy);
     let d = textureLoad(depth, pixel, 0);
     if d <= 0.0 || textureLoad(light, pixel, 0).a < 0.5 { discard; }
@@ -47,20 +52,27 @@ fn fs_tint(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let hit = h.xyz / max(h.w, 1e-6);
     let ray = hit - scene.eye_time.xyz;
     let dist = length(ray);
-    if dist > 78.0 { discard; }
+    if dist > 148.0 { discard; }
     // Sample just inside the surface so touching blocks have unambiguous ownership.
     let inside = hit + ray * (0.004 / max(dist, 0.001));
     let cell = lookup(vec3<i32>(floor(inside)));
     let kind = cell & 7u;
     if kind == 0u || (kind == TURF && fract(inside.y) < 0.80) { discard; }
     let t = f32(cell >> 3u) / 31.0;
-    var tint = mix(vec3<f32>(0.87, 0.96, 1.02), vec3<f32>(1.16, 1.02, 0.83), t);
+    var tint = mix(vec3<f32>(0.88, 0.97, 1.02), vec3<f32>(1.15, 1.03, 0.82), t);
     if kind == LEAF {
-        tint = mix(vec3<f32>(0.72, 0.79, 0.86), vec3<f32>(1.12, 1.10, 0.94), t);
+        tint = mix(vec3<f32>(0.82, 0.90, 0.94), vec3<f32>(1.20, 1.18, 0.94), t);
     } else if kind == WHEAT {
-        tint = mix(vec3<f32>(0.91, 0.92, 0.83), vec3<f32>(1.07, 1.05, 0.98), t);
+        tint = mix(vec3<f32>(0.86, 0.80, 0.64), vec3<f32>(1.16, 1.12, 0.92), t);
     }
-    return vec4<f32>((tint - 1.0) * (1.0 - smoothstep(56.0, 78.0, dist)) + 0.5, 0.5);
+    let fade = 1.0 - smoothstep(96.0, 148.0, dist);
+    // Vertical crop and grass planes transmit sunlight from both sides; orient their
+    // G-buffer normal upward so side-lit fields stay golden and match swaying detail tips.
+    let crop_up = kind >= 3u;
+    var out: TintOut;
+    out.albedo = vec4<f32>((tint - 1.0) * fade + 0.5, 0.5);
+    out.normal = vec4<f32>(octahedral_encode(vec3<f32>(0.0, 1.0, 0.0)), 0.0, select(0.0, 1.0, crop_up));
+    return out;
 }
 
 struct Sprout {
@@ -103,7 +115,7 @@ fn vs_detail(
     let across = vec3<f32>(cos(angle), 0.0, sin(angle));
     let axis = vec3<f32>(face.xyz) + select(vec3<f32>(0), vec3<f32>(0,-0.5,0), face.y == 0);
     let height = f32(style.y) / 16.0;
-    let width = select(height * 1.18, 0.24, wheat);
+    let width = select(height * 1.18, 0.28, wheat);
     var p = anchor + size * (axis * height * uv.y + across * width * (uv.x - 0.5));
 
     // A phase in integer world pixels avoids a wind jump on render-origin shifts.
@@ -122,9 +134,9 @@ fn vs_detail(
     // Match the native grass value in sunlight. Darken the second
     // crossed plane to keep its individual blades readable up close.
     var rgb = select(vec3<f32>(0.30, 0.46, 0.115), vec3<f32>(0.49, 0.45, 0.18), style.w != 0u);
-    if leaf { rgb = vec3<f32>(0.145, 0.295, 0.082); }
-    if wheat { rgb = vec3<f32>(0.74, 0.57, 0.23); }
-    out.rgb = rgb * (0.82 + random * 0.26) * select(1.0, 0.71, face.y < 0) * select(1.,0.78,second);
+    if leaf { rgb = vec3<f32>(0.20, 0.36, 0.11); }
+    if wheat { rgb = vec3<f32>(0.78, 0.63, 0.25); }
+    out.rgb = rgb * (0.82 + random * 0.26) * select(1.0, 0.74, face.y < 0) * select(1.,0.78,second);
     return out;
 }
 
