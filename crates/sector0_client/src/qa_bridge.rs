@@ -98,6 +98,25 @@ impl TryFrom<[f64; 4]> for FlatCameraPose {
     }
 }
 
+/// Constrained to the isolated flat-world visual test area.
+#[derive(Debug, Deserialize)]
+#[serde(try_from = "[f64; 4]")]
+struct PreviewCloud([f64; 4]);
+
+impl TryFrom<[f64; 4]> for PreviewCloud {
+    type Error = &'static str;
+
+    fn try_from([x, y, z, radius]: [f64; 4]) -> Result<Self, Self::Error> {
+        if x.abs() <= 512. && z.abs() <= 512. && (-64.0..=256.).contains(&y)
+            && (2.0..=10.).contains(&radius)
+        {
+            Ok(Self([x, y, z, radius]))
+        } else {
+            Err("invalid visual test cloud [x,y,z,radius]")
+        }
+    }
+}
+
 /// Only installed by the local offscreen probe. Normal clients use Full.
 #[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -113,6 +132,7 @@ pub(crate) enum QaFoliage {
 enum QaCommand {
     State,
     SwayReplay,
+    SmokePreview { cloud: PreviewCloud },
     CameraSweep {
         degrees_per_s: f32,
         seconds: f32,
@@ -534,6 +554,7 @@ struct QaStateResponse {
     preset: String,
     optics: String,
     active_particles: usize,
+    active_clouds: usize,
     active_decals: usize,
     active_test_lights: usize,
     headlights_forced: bool,
@@ -837,6 +858,7 @@ struct QaRenderParams<'w> {
     lights: ResMut<'w, Sector0DynamicLights>,
     decals: ResMut<'w, Sector0DecalStore>,
     vfx: ResMut<'w, Sector0VfxPool>,
+    visual_events: MessageWriter<'w, crate::protocol_bridge::Sector0ServerEvent>,
     atm: ResMut<'w, Sector0AtmosphereState>,
 }
 
@@ -1134,6 +1156,7 @@ fn process_qa_requests(
                     preset: render_cfg.preset.as_str().to_owned(),
                     optics: render_cfg.optics.as_str().to_owned(),
                     active_particles: vfx.particles.len(),
+                    active_clouds: vfx.smoke_clouds.len(),
                     active_decals: decals.decals.len(),
                     active_test_lights: lights.test_lights.len(),
                     headlights_forced: lights.force_vehicle_headlights,
@@ -1888,6 +1911,29 @@ fn process_qa_requests(
                     });
                 }
                 r#"{"ok":true}"#.to_owned()
+            }
+            QaCommand::SmokePreview { cloud: PreviewCloud([x, y, z, radius]) } => {
+                if extra.pose_probe.is_none() {
+                    qa_err("requires the local offscreen debug probe")
+                } else if vfx.smoke_clouds.len() >= 12 {
+                    qa_err("visual test cloud limit reached")
+                } else {
+                    // Exercise the same presentation path as an incoming event.
+                    // Never send the fixture to the server.
+                    let msg = sector0_protocol::messages::SmokeCloudMsg {
+                        cloud_id: 0x8000_0000 | (inbox.frames_rendered as u32),
+                        vehicle_id: 0,
+                        center: [x, y, z],
+                        velocity: [0.; 3],
+                        radius_m: radius as f32,
+                        duration_s: 25.,
+                        blocks_thermal: false,
+                    };
+                    render.visual_events.write(crate::protocol_bridge::Sector0ServerEvent {
+                        message: sector0_protocol::ServerMessage::SmokeCloud(msg),
+                    });
+                    r#"{"ok":true}"#.to_owned()
+                }
             }
             QaCommand::SwayReplay => {
                 if extra.pose_probe.is_none() {
@@ -2849,6 +2895,18 @@ mod tests {
             assert!((total - 24_f32).abs() < 0.002);
             assert!(trace.rows.len().abs_diff(4 * hz) <= 1);
             assert!(trace.done());
+        }
+    }
+
+    #[test]
+    fn smoke_fixture_rejects_unbounded_arrays_and_out_of_scene_values() {
+        for cloud in ["[40,-59,8,4]", "[0,0,0,2]", "[0,4,0,10]"] {
+            let req = format!(r#"{{"op":"smoke_preview","cloud":{cloud}}}"#);
+            assert!(serde_json::from_str::<QaCommand>(&req).is_ok(), "{cloud}");
+        }
+        for cloud in ["[513,2,2,4]", "[0,-65,0,4]", "[0,1,1,0]", "[1,2,3,11]", "[1,2,3]"] {
+            let req = format!(r#"{{"op":"smoke_preview","cloud":{cloud}}}"#);
+            assert!(serde_json::from_str::<QaCommand>(&req).is_err(), "{cloud}");
         }
     }
 
