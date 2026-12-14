@@ -9,6 +9,10 @@ public final class Sector0Limits {
 
 	public static final int MAX_SERVERBOUND_FRAME = 32_767;
 	public static final int MAX_CLIENTBOUND_FRAME = 262_144;
+	public static final String ENVIRONMENT_CHANNEL = "sector0:environment_v1";
+	public static final int MAX_ENVIRONMENT_CLOUDS = 48;
+	public static final int DENSITY_CELLS = 8 * 8 * 8;
+	public static final int MAX_ENVIRONMENT_BYTES = 14 + (56 + DENSITY_CELLS) * MAX_ENVIRONMENT_CLOUDS;
 
 	public static final int MAX_STR_LEN = 128;
 	public static final int MAX_WHEELS_PER_SIDE = 16;

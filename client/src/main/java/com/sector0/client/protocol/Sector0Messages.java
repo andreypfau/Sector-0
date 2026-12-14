@@ -1563,6 +1563,25 @@ public final class Sector0Messages {
 		}
 	}
 
+	/** Optional channel. Not a sector0:v1 message or action. */
+	public record EnvironmentSnapshot(int generation, int sequence, int decor, List<EnvironmentCloud> clouds) {
+		public EnvironmentSnapshot {
+			clouds = List.copyOf(clouds);
+		}
+	}
+
+	public record EnvironmentCloud(SmokeCloud event, int ageTicks, Optional<byte[]> density) {
+		public EnvironmentCloud {
+			Objects.requireNonNull(event);
+			density = density.map(byte[]::clone);
+		}
+
+		@Override
+		public Optional<byte[]> density() {
+			return density.map(byte[]::clone);
+		}
+	}
+
 	public record SmokeCloud(
 		int cloudId,
 		int vehicleId,

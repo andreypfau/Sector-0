@@ -94,6 +94,8 @@ import com.sector0.client.protocol.Sector0Messages.SeatActionKind;
 import com.sector0.client.protocol.Sector0Messages.SeatOccupancy;
 import com.sector0.client.protocol.Sector0Messages.SeatOccupantEntry;
 import com.sector0.client.protocol.Sector0Messages.ServerMessage;
+import com.sector0.client.protocol.Sector0Messages.EnvironmentCloud;
+import com.sector0.client.protocol.Sector0Messages.EnvironmentSnapshot;
 import com.sector0.client.protocol.Sector0Messages.SmokeCloud;
 import com.sector0.client.protocol.Sector0Messages.SmokeDeploy;
 import com.sector0.client.protocol.Sector0Messages.SpallRay;
@@ -163,6 +165,101 @@ public final class Sector0Codec {
 	private static final int MAX_EW_BONE_LEN = 64;
 
 	private Sector0Codec() {
+	}
+
+	private static void writeCloud(Writer w, SmokeCloud m) throws Sector0ProtocolException {
+		w.writeU32(m.cloudId());
+		w.writeU32(m.vehicleId());
+		w.writeVec3d("center", m.center());
+		w.writeVec3f("velocity", m.velocity());
+		w.writeF32("radius_m", m.radiusM());
+		w.writeF32("duration_s", m.durationS());
+		w.writeBool(m.blocksThermal());
+	}
+
+	private static SmokeCloud readCloud(Reader r) throws Sector0ProtocolException {
+		return new SmokeCloud(
+			r.readU32(),
+			r.readU32(),
+			r.readVec3d("center"),
+			r.readVec3f("velocity"),
+			r.readF32("radius_m"),
+			r.readF32("duration_s"),
+			r.readBool("blocks_thermal")
+		);
+	}
+
+	public static byte[] environmentSubscribe(int generation) throws Sector0ProtocolException {
+		if (generation == 0) throw new Sector0ProtocolException("zero environment generation");
+		Writer w = new Writer(5);
+		w.writeU8(1);
+		w.writeU32(generation);
+		return w.finish();
+	}
+
+	private static void validateClouds(List<EnvironmentCloud> clouds) throws Sector0ProtocolException {
+		if (clouds.size() > Sector0Limits.MAX_ENVIRONMENT_CLOUDS) {
+			throw new Sector0ProtocolException("too many clouds");
+		}
+		for (int i = 0; i < clouds.size(); i++) {
+			EnvironmentCloud c = clouds.get(i);
+			SmokeCloud m = c.event();
+			for (int k = 0; k < i; k++) {
+				if (clouds.get(k).event().cloudId() == m.cloudId()) {
+					throw new Sector0ProtocolException("duplicate cloud");
+				}
+			}
+			if (!(m.radiusM() > 0 && m.radiusM() <= 64 && c.ageTicks() >= 0
+					&& m.durationS() > c.ageTicks() * .05f && m.durationS() <= 300)
+					|| c.density().filter(d -> d.length != Sector0Limits.DENSITY_CELLS).isPresent()) {
+				throw new Sector0ProtocolException("invalid environment cloud");
+			}
+			for (double v : m.center()) if (Math.abs(v) > 32_000_000) throw new Sector0ProtocolException("invalid centre");
+			for (float v : m.velocity()) if (Math.abs(v) > 1024) throw new Sector0ProtocolException("invalid velocity");
+		}
+	}
+
+	public static byte[] encodeEnvironment(EnvironmentSnapshot m) throws Sector0ProtocolException {
+		validateClouds(m.clouds());
+		Writer w = new Writer(Sector0Limits.MAX_ENVIRONMENT_BYTES);
+		w.out.writeBytes(environmentSubscribe(m.generation()));
+		w.writeU32(m.sequence());
+		w.writeU32(m.decor());
+		w.writeU8(m.clouds().size());
+		for (EnvironmentCloud c : m.clouds()) {
+			writeCloud(w, c.event());
+			w.writeU16(c.ageTicks());
+			w.writeBool(c.density().isPresent());
+			c.density().ifPresent(w.out::writeBytes);
+		}
+		return w.finish();
+	}
+
+	public static EnvironmentSnapshot decodeEnvironment(byte[] bytes) throws Sector0ProtocolException {
+		Reader r = new Reader(bytes, Sector0Limits.MAX_ENVIRONMENT_BYTES);
+		if (r.readU8() != 1) throw new Sector0ProtocolException("unknown environment version");
+		int generation = r.readU32();
+		if (generation == 0) throw new Sector0ProtocolException("invalid environment generation");
+		int sequence = r.readU32();
+		int decor = r.readU32();
+		int count = r.readU8();
+		if (count > Sector0Limits.MAX_ENVIRONMENT_CLOUDS) throw new Sector0ProtocolException("too many clouds");
+		List<EnvironmentCloud> clouds = new ArrayList<>(count);
+		for (int i = 0; i < count; i++) {
+			SmokeCloud m = readCloud(r);
+			int age = r.readU16();
+			Optional<byte[]> density = Optional.empty();
+			if (r.readBool("density_mode")) {
+				r.require(Sector0Limits.DENSITY_CELLS);
+				byte[] cells = new byte[Sector0Limits.DENSITY_CELLS];
+				r.buf.get(cells);
+				density = Optional.of(cells);
+			}
+			clouds.add(new EnvironmentCloud(m, age, density));
+		}
+		r.finish();
+		validateClouds(clouds);
+		return new EnvironmentSnapshot(generation, sequence, decor, clouds);
 	}
 
 	public static byte[] encodeClient(ClientMessage msg) throws Sector0ProtocolException {
@@ -763,13 +860,7 @@ public final class Sector0Codec {
 			}
 			case SmokeCloud m -> {
 				w.writeU8(0x08);
-				w.writeU32(m.cloudId());
-				w.writeU32(m.vehicleId());
-				w.writeVec3d("center", m.center());
-				w.writeVec3f("velocity", m.velocity());
-				w.writeF32("radius_m", m.radiusM());
-				w.writeF32("duration_s", m.durationS());
-				w.writeBool(m.blocksThermal());
+				writeCloud(w, m);
 			}
 			case BlockDecalBatch m -> {
 				w.writeU8(0x09);
@@ -1316,15 +1407,7 @@ public final class Sector0Codec {
 				r.readF32("pitch_rad"),
 				r.readF32("roll_rad")
 			);
-			case 0x08 -> new SmokeCloud(
-				r.readU32(),
-				r.readU32(),
-				r.readVec3d("center"),
-				r.readVec3f("velocity"),
-				r.readF32("radius_m"),
-				r.readF32("duration_s"),
-				r.readBool("blocks_thermal")
-			);
+			case 0x08 -> readCloud(r);
 			case 0x09 -> new BlockDecalBatch(r.readList(
 				"decals",
 				Sector0Limits.MAX_DECAL_BATCH,

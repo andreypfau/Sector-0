@@ -1,3 +1,5 @@
+pub mod environment;
+
 use thiserror::Error;
 
 use crate::PROTOCOL_VERSION;
@@ -767,13 +769,7 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
         }
         ServerMessage::SmokeCloud(m) => {
             w.write_u8(0x08);
-            w.write_u32(m.cloud_id);
-            w.write_u32(m.vehicle_id);
-            w.write_vec3_f64("center", m.center)?;
-            w.write_vec3_f32("velocity", m.velocity)?;
-            w.write_f32("radius_m", m.radius_m)?;
-            w.write_f32("duration_s", m.duration_s)?;
-            w.write_bool(m.blocks_thermal);
+            environment::write_cloud(&mut w, m)?;
         }
         ServerMessage::BlockDecalBatch(m) => {
             w.write_u8(0x09);
@@ -1417,15 +1413,7 @@ pub fn decode_server(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
             pitch_rad: r.read_f32("pitch_rad")?,
             roll_rad: r.read_f32("roll_rad")?,
         }),
-        0x08 => ServerMessage::SmokeCloud(SmokeCloudMsg {
-            cloud_id: r.read_u32()?,
-            vehicle_id: r.read_u32()?,
-            center: r.read_vec3_f64("center")?,
-            velocity: r.read_vec3_f32("velocity")?,
-            radius_m: r.read_f32("radius_m")?,
-            duration_s: r.read_f32("duration_s")?,
-            blocks_thermal: r.read_bool("blocks_thermal")?,
-        }),
+        0x08 => ServerMessage::SmokeCloud(environment::read_cloud(&mut r)?),
         0x09 => ServerMessage::BlockDecalBatch(BlockDecalBatchMsg {
             decals: r.read_vec("decals", MAX_DECAL_BATCH, |r| {
                 Ok(BlockDecalEntry {

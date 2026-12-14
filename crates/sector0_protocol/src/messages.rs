@@ -713,6 +713,24 @@ pub struct TurretDetachMsg {
     pub roll_rad: f32,
 }
 
+/// Optional sector0:environment_v1 snapshot, not a sector0:v1 discriminant.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnvironmentSnapshot {
+    pub generation: u32,
+    pub sequence: u32,
+    pub decor: u32,
+    pub clouds: Vec<EnvironmentCloud>,
+}
+
+/// The event carries the current centre/velocity and the original duration.
+/// A missing density multiplier is uniform 255. X is the fastest axis.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnvironmentCloud {
+    pub event: SmokeCloudMsg,
+    pub age_ticks: u16,
+    pub density: Option<Box<[u8; crate::limits::DENSITY_CELLS]>>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SmokeCloudMsg {
     pub cloud_id: u32,
