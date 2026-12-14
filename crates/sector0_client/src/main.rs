@@ -55,6 +55,7 @@ struct CliArgs {
     options_file: Option<PathBuf>,
     offscreen: Option<UVec2>,
     qa_port: Option<u16>,
+    qa_benchmark_seconds: Option<u32>,
     muted: bool,
     qa_audio: bool,
     look: Option<(f32, f32)>,
@@ -71,6 +72,7 @@ impl CliArgs {
         let mut qa_port = std::env::var("SECTOR0_QA_PORT")
             .ok()
             .and_then(|v| v.parse::<u16>().ok());
+        let mut qa_benchmark_seconds = None;
         let mut muted = false;
         let mut qa_audio = false;
         let mut look = None;
@@ -118,6 +120,10 @@ impl CliArgs {
                         qa_port = Some(p);
                     }
                 }
+                "--qa-benchmark-seconds" => {
+                    qa_benchmark_seconds =
+                        Some(args.next().and_then(|s| s.parse().ok()).unwrap_or_default());
+                }
                 "--muted" => muted = true,
                 "--qa-audio" => qa_audio = true,
                 "--look" => {
@@ -146,6 +152,7 @@ impl CliArgs {
             options_file,
             offscreen,
             qa_port,
+            qa_benchmark_seconds,
             muted,
             qa_audio,
             look,
@@ -229,6 +236,24 @@ fn qa_frame_interval(local_debug: bool, value: Option<&str>) -> std::time::Durat
 }
 
 #[test]
+fn benchmark_profile_requires_isolated_settings_and_a_local_session() {
+    let local: SocketAddr = ([127, 0, 0, 1], 12345).into();
+    let other: SocketAddr = ([192, 0, 2, 1], 12345).into();
+    let tmp = Path::new("tmp/qa-display.json");
+    for (addr, port, opts, seconds) in [
+        (None, Some(1), Some(tmp), 200),
+        (Some(other), Some(1), Some(tmp), 200),
+        (Some(local), None, Some(tmp), 200),
+        (Some(local), Some(1), None, 200),
+        (Some(local), Some(1), Some(tmp), 0),
+        (Some(local), Some(1), Some(tmp), 3601),
+    ] {
+        assert!(!benchmark_permitted(addr, port, opts, seconds));
+    }
+    assert!(benchmark_permitted(Some(local), Some(1), Some(tmp), 200));
+}
+
+#[test]
 fn frame_interval_override_only_accepts_local_qa_rates() {
     for rate in [30_u32, 60, 144] {
         let value = rate.to_string();
@@ -246,6 +271,20 @@ fn frame_interval_override_only_accepts_local_qa_rates() {
     }
 }
 
+fn benchmark_permitted(
+    address: Option<SocketAddr>,
+    port: Option<u16>,
+    options: Option<&Path>,
+    seconds: u32,
+) -> bool {
+    address.is_some_and(|s| s.ip().is_loopback())
+        && port.is_some_and(|p| p > 0)
+        && options
+            .and_then(Path::file_name)
+            .is_some_and(|file| file == "qa-display.json")
+        && (1..=3600).contains(&seconds)
+}
+
 fn main() -> AppExit {
     let cli = CliArgs::parse();
     let server_addr = match cli.server.as_deref() {
@@ -258,6 +297,21 @@ fn main() -> AppExit {
         },
         None => None,
     };
+
+    if let Some(seconds) = cli.qa_benchmark_seconds
+        && (!cfg!(debug_assertions)
+            || cli.offscreen.is_some()
+            || std::env::var("SECTOR0_QA_LOCAL").as_deref() != Ok("1")
+            || !benchmark_permitted(
+                server_addr,
+                cli.qa_port,
+                cli.options_file.as_deref(),
+                seconds,
+            ))
+    {
+        eprintln!("error: benchmark needs a local debug QA session and separate qa-display.json");
+        return AppExit::error();
+    }
 
     let options_file = cli.options_file.clone().or_else(default_options_file);
     let mut knob_pairs: Vec<(String, String)> = vec![("USERNAME".to_owned(), cli.username.clone())];
@@ -328,6 +382,9 @@ fn main() -> AppExit {
         .set(WindowPlugin {
             primary_window: Some(Window {
                 title: match cli.server.as_deref() {
+                    _ if cli.qa_benchmark_seconds.is_some() => {
+                        "Sector-0 · QA · Замер кадров".to_owned()
+                    }
                     Some(s) => format!("Sector-0 Rust Client — {s}"),
                     None => "Sector-0 Rust Client".to_owned(),
                 },
@@ -482,6 +539,9 @@ fn main() -> AppExit {
             },
         ));
 
+    if let Some(seconds) = cli.qa_benchmark_seconds {
+        sector0_client::qa_bridge::install_benchmark(&mut app, seconds);
+    }
     if let Some(qa_port) = cli.qa_port {
         if local_debug {
             app.init_resource::<sector0_client::render::geo_gbuffer::PoseProbe>();

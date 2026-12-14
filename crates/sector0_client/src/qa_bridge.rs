@@ -532,6 +532,14 @@ struct QaStateResponse {
     screen_stack_len: usize,
     window_physical_size: [u32; 2],
     window_scale_factor: f32,
+    foreground: Option<bool>,
+    gui_scale: u32,
+    gui_size: [i32; 2],
+    base_fov_deg: Option<u8>,
+    render_fov_deg: Option<f32>,
+    vsync: Option<bool>,
+    max_framerate: Option<u16>,
+    benchmark_window: bool,
     frames_rendered: u64,
     avg_frame_ms: f32,
     fps_estimate: f32,
@@ -693,6 +701,7 @@ pub(crate) struct QaBridgeInbox {
     frame_ms_ring: VecDeque<f32>,
     run: frame_window::Window,
     burst_times_ms: Vec<f64>,
+    burst_view: Vec<serde_json::Value>,
     burst: Option<ActiveBurstCapture>,
     qa_shot_seq: u32,
     pending_key_releases: Vec<KeyCode>,
@@ -749,6 +758,41 @@ fn drive_qa_motion(
     if !input.0.contains(&true) {
         commands.remove_resource::<QaMotion>();
     }
+}
+
+/// A non-interactive, time-bounded window for foreground measurements.
+/// Only installed in a local debug process. Never simulate window focus.
+#[derive(Resource)]
+struct LocalBenchmark;
+
+pub fn install_benchmark(app: &mut App, seconds: u32) {
+    app.insert_resource(LocalBenchmark)
+        .add_systems(
+            PreUpdate,
+            (|mut keys: ResMut<ButtonInput<KeyCode>>,
+              mut mouse: ResMut<ButtonInput<MouseButton>>,
+              mut movement: ResMut<bevy::input::mouse::AccumulatedMouseMotion>| {
+                keys.reset_all();
+                mouse.reset_all();
+                movement.delta = Vec2::ZERO;
+            })
+            .after(bevy::input::InputSystems)
+            .before(drive_qa_motion),
+        )
+        .add_systems(
+            Last,
+            move |clock: Res<Time<Real>>,
+                  mut cursor: Query<&mut CursorOptions, With<PrimaryWindow>>,
+                  mut exit: MessageWriter<AppExit>| {
+                for mut c in &mut cursor {
+                    c.grab_mode = bevy::window::CursorGrabMode::None;
+                    c.visible = true;
+                }
+                if clock.elapsed_secs_f64() >= f64::from(seconds) {
+                    exit.write(AppExit::Success);
+                }
+            },
+        );
 }
 
 pub struct Sector0QaBridgePlugin {
@@ -839,6 +883,7 @@ impl Plugin for Sector0QaBridgePlugin {
             frame_ms_ring: VecDeque::with_capacity(600),
             run: frame_window::Window::default(),
             burst_times_ms: Vec::new(),
+            burst_view: Vec::new(),
             burst: None,
             qa_shot_seq: 1,
             pending_key_releases: Vec::new(),
@@ -890,6 +935,8 @@ struct QaInfantryParams<'w, 's> {
 #[derive(SystemParam)]
 struct QaWorldExtraParams<'w, 's> {
     pose_probe: Option<Res<'w, crate::render::geo_gbuffer::PoseProbe>>,
+    benchmark: Option<Res<'w, LocalBenchmark>>,
+    projections: Query<'w, 's, &'static Projection, With<PlayerCamera>>,
     npcs: Option<Res<'w, crate::render::geo_gbuffer::NpcActors>>,
     bodies: Option<Res<'w, crate::render::geo_gbuffer::PlayerBodies>>,
     columns: Option<Res<'w, ColumnStore>>,
@@ -979,7 +1026,15 @@ fn process_qa_requests(
     }
     // Virtual time clamps long frames and may pause when a menu opens.
     let dt = render.real_clock.delta_secs_f64() * 1_000.;
-    inbox.run.push(dt);
+    let focus = match cameras.iter().next() {
+        Some(RenderTarget::Window(_)) => extra.primary_win.iter().next().map(|(_, win, _)| win.focused),
+        _ => None,
+    };
+    let fov = extra.projections.iter().find_map(|p| match p {
+        Projection::Perspective(lens) => Some(lens.fov.to_degrees()),
+        _ => None,
+    });
+    inbox.run.observe(dt, focus);
     let dt_ms = dt as f32;
     if dt_ms.is_finite() && dt_ms > 0.0 {
         inbox.ema_frame_ms = inbox.ema_frame_ms * 0.9 + dt_ms * 0.1;
@@ -993,6 +1048,17 @@ fn process_qa_requests(
     if let Some(mut burst) = inbox.burst.take() {
         if burst.countdown == 0 {
             inbox.burst_times_ms.push(render.real_clock.elapsed_secs_f64() * 1_000.);
+            let player = player_q.iter().next();
+            let frame = inbox.frames_rendered;
+            inbox.burst_view.push(serde_json::json!({
+                "frame":frame, "game_tick":render.game_time.as_deref().and_then(|t| t.0),
+                "unix_us": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                    .ok().map(|v| v.as_micros()),
+                "pos":player.map(|p| p.translation.to_array()),
+                "look":player.map(|p| [p.rotation.yaw(), p.rotation.pitch()]),
+                "fov":fov, "focus":focus,
+                "environment":vfx.cloud_stamp,
+            }));
             let target_path = burst.dir.join(format!("frame_{:04}.png", burst.next_index));
             let mut entity = match cameras.iter().next() {
                 Some(RenderTarget::Image(img)) => {
@@ -1137,6 +1203,14 @@ fn process_qa_requests(
                         .map_or(0, |s| s.iter().count()),
                     window_physical_size: win_phys,
                     window_scale_factor: win_sf,
+                    foreground: focus,
+                    gui_scale: extra.gui_size.scale,
+                    gui_size: [extra.gui_size.width, extra.gui_size.height],
+                    base_fov_deg: extra.options.as_deref().map(|o| o.fov),
+                    render_fov_deg: fov,
+                    vsync: extra.options.as_deref().map(|o| o.vsync),
+                    max_framerate: extra.options.as_deref().map(|o| o.max_framerate),
+                    benchmark_window: extra.benchmark.is_some(),
                     frames_rendered: inbox.frames_rendered,
                     avg_frame_ms: inbox.ema_frame_ms,
                     fps_estimate: fps,
@@ -1431,6 +1505,7 @@ fn process_qa_requests(
                 let c = count.clamp(1, 300);
                 let step = every_n_frames.clamp(1, 30);
                 inbox.burst_times_ms.clear();
+                inbox.burst_view.clear();
                 inbox.burst = Some(ActiveBurstCapture {
                     dir: d,
                     next_index: 0,
@@ -1968,9 +2043,13 @@ fn process_qa_requests(
                 degrees_per_s,
                 seconds,
             } => {
-                if extra.pose_probe.is_none() {
-                    qa_err("requires the local offscreen debug probe")
-                } else if let Some(sweep) = CameraSweep::new(degrees_per_s, seconds) {
+                if extra.pose_probe.is_none() && extra.benchmark.is_none() {
+                    qa_err("requires local debug QA")
+                } else if let Some(sweep) = CameraSweep::new(degrees_per_s, seconds).or_else(|| {
+                    (extra.benchmark.is_some() && degrees_per_s.abs() <= 120.
+                        && (5.0..=120.).contains(&seconds))
+                        .then_some(CameraSweep { speed: degrees_per_s, remaining: seconds })
+                }) {
                     inbox.replay = None;
                     inbox.sweep = Some(sweep);
                     r#"{"ok":true}"#.to_owned()
@@ -2120,8 +2199,8 @@ fn process_qa_requests(
                 altitude_m,
                 ground_y,
             } => {
-                infantry.arty.open = open;
                 if open {
+                    infantry.arty.open = true;
                     infantry.arty.center_x = 0.0;
                     infantry.arty.center_z = -40.0;
                     // QA may run on normal terrain as well as the flat test world.
@@ -2134,6 +2213,12 @@ fn process_qa_requests(
                     }
                     infantry.arty.qa = sample_qa_artillery_preview();
                 } else {
+                    if infantry.arty.open || infantry.arty.last_center_sent.is_some() {
+                        // Closing the test view must release the server's expanded cache
+                        // just as M does. Otherwise subsequent timings include that area.
+                        let mut conn = connections.iter_mut().next().map(|(_, c)| c);
+                        crate::tactical::artillery::close_artillery_map(&mut infantry.arty, conn.as_deref_mut());
+                    }
                     infantry.arty.qa = Default::default();
                 }
                 r#"{"ok":true}"#.to_owned()
@@ -2242,6 +2327,10 @@ fn process_qa_requests(
                     "discarded": r.dropped,
                     "duration_ms": r.elapsed,
                     "frame_ms_median": r.p50,
+                    "fps_median": r.median_fps(),
+                    "foreground": r.foreground(),
+                    "unfocused": r.unfocused,
+                    "offscreen": r.offscreen,
                     "frame_ms_p95": r.p95,
                     "frame_ms_p99": r.p99,
                     "worst_frame_ms": r.worst,
@@ -2249,11 +2338,14 @@ fn process_qa_requests(
                     "mean_fps": r.avg_fps,
                     "fps_1pct_low": r.low,
                 }));
+                let (gpu, lost) = inbox.gpu.report();
                 serde_json::json!({
                     "ok": true,
                     "run": report,
-                    "gpu_ms": inbox.gpu.snapshot(),
+                    "gpu_ms": gpu,
+                    "gpu_lost": lost,
                     "burst_ms": &inbox.burst_times_ms,
+                    "burst_view": &inbox.burst_view,
                     "capturing": inbox.burst.is_some(),
                     "sway": inbox.replay.as_ref().map(|trace| &trace.rows),
                 }).to_string()
@@ -2557,7 +2649,9 @@ fn process_qa_requests(
                         )
                     }
                     "close_map" => {
-                        infantry.arty.open = false;
+                        if infantry.arty.open || infantry.arty.last_center_sent.is_some() {
+                            crate::tactical::artillery::close_artillery_map(&mut infantry.arty, Some(&mut conn));
+                        }
                         Ok(())
                     }
                     "deploy" => send_sector0_client_message(

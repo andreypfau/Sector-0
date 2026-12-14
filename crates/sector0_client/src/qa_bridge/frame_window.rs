@@ -8,6 +8,8 @@ const MAX_SAMPLES: usize = 131_072;
 pub(super) struct Window {
     durations: VecDeque<f64>,
     dropped: usize,
+    unfocused: usize,
+    offscreen: usize,
 }
 
 pub(super) struct Report {
@@ -21,11 +23,33 @@ pub(super) struct Report {
     pub slow: usize,
     pub avg_fps: f64,
     pub low: f64,
+    pub unfocused: usize,
+    pub offscreen: usize,
+}
+
+impl Report {
+    pub fn foreground(&self) -> bool {
+        self.unfocused == 0 && self.offscreen == 0 && self.dropped == 0
+    }
+
+    pub fn median_fps(&self) -> f64 {
+        1000. / self.p50
+    }
 }
 
 impl Window {
-    pub fn push(&mut self, ms: f64) {
+    #[cfg(test)]
+    fn push(&mut self, ms: f64) {
+        self.observe(ms, None);
+    }
+
+    pub fn observe(&mut self, ms: f64, focus: Option<bool>) {
         if ms.is_finite() && ms > 0. {
+            match focus {
+                None => self.offscreen = self.offscreen.saturating_add(1),
+                Some(false) => self.unfocused = self.unfocused.saturating_add(1),
+                Some(true) => {}
+            }
             if self.durations.len() == MAX_SAMPLES {
                 self.durations.pop_front();
                 self.dropped = self.dropped.saturating_add(1);
@@ -37,6 +61,8 @@ impl Window {
     pub fn clear(&mut self) {
         self.durations.clear();
         self.dropped = 0;
+        self.unfocused = 0;
+        self.offscreen = 0;
     }
 
     pub fn report(&self) -> Option<Report> {
@@ -52,6 +78,8 @@ impl Window {
         Some(Report {
             samples: n,
             dropped: self.dropped,
+            unfocused: self.unfocused,
+            offscreen: self.offscreen,
             elapsed,
             p50: percentile(50),
             p95: percentile(95),
@@ -67,6 +95,23 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_real_focused_window_counts_as_a_foreground_run() {
+        let mut run = Window::default();
+        for focus in [Some(true), None, Some(false), Some(true)] {
+            run.observe(12., focus);
+        }
+        run.observe(0., Some(false));
+        let r = run.report().unwrap();
+        assert_eq!((r.samples, r.unfocused, r.offscreen), (4, 1, 1));
+        assert!(!r.foreground());
+        run.clear();
+        run.observe(9., Some(true));
+        let r = run.report().unwrap();
+        assert!(r.foreground());
+        assert_eq!(r.median_fps(), 1000. / 9.);
+    }
 
     #[test]
     fn keeps_long_frames_and_uses_the_entire_run() {

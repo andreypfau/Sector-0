@@ -161,6 +161,8 @@ fn serve() -> AppExit {
         app.add_dimension_plugin(sector0_server::proving_ground::EnableProvingGroundQaEwPlugin);
     }
     forward_shutdown_signal(&mut app);
+    #[cfg(debug_assertions)]
+    sector0_server::qa_local::telemetry::install(&mut app);
     mcrs_minecraft_engine_server::run_server_loop_with(app, |world| {
         log_console_answers(world);
         if let Err(error) =
@@ -168,6 +170,8 @@ fn serve() -> AppExit {
         {
             bevy_log::warn!("failed to filter pre-game outbound packets: {error}");
         }
+        #[cfg(debug_assertions)]
+        sector0_server::qa_local::telemetry::after_tick(world);
     })
 }
 

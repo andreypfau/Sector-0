@@ -6,6 +6,8 @@ use bevy_ecs::prelude::{Local, Query, ResMut, With};
 use glam::{DVec3, Vec3};
 use std::net::{IpAddr, Ipv4Addr};
 
+pub mod telemetry;
+
 #[derive(Default)]
 pub struct Config {
     local: bool,

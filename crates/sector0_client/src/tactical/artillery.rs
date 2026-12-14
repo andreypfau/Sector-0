@@ -1248,7 +1248,7 @@ pub fn sample_qa_artillery_preview() -> QaArtilleryPreview {
     }
 }
 
-fn close_artillery_map(arty: &mut ArtilleryMapState, conn: Option<&mut ClientConnection>) {
+pub(crate) fn close_artillery_map(arty: &mut ArtilleryMapState, conn: Option<&mut ClientConnection>) {
     arty.save_current_plan();
     arty.open = false;
     arty.trajectory_view = false;

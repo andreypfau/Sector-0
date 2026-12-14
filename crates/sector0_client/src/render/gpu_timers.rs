@@ -30,14 +30,32 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-const MAX_SAMPLES: usize = 2048;
+// Same horizon as qa_bridge::frame_window. The old 2048-value tail
+// could hide slow frames at the start of an otherwise valid long run.
+const MAX_SAMPLES: usize = 131_072;
 type Samples = BTreeMap<&'static str, VecDeque<f32>>;
+
+#[derive(Default, Debug, Clone, Copy, Serialize)]
+pub(crate) struct PassLoss {
+    busy: usize,
+    unsupported: usize,
+    invalid: usize,
+    evicted: usize,
+}
+type Losses = BTreeMap<&'static str, PassLoss>;
+
+enum Miss {
+    Pending,
+    Unsupported,
+    Invalid,
+}
 
 #[derive(Default)]
 struct Window {
     serial: u64,
     enabled: bool,
     rows: Samples,
+    losses: Losses,
 }
 
 /// Shared by the local QA bridge and render world. A late readback belongs
@@ -51,6 +69,7 @@ impl GpuSamples {
             w.serial = w.serial.wrapping_add(1);
             w.enabled = enabled;
             w.rows.clear();
+            w.losses.clear();
         }
     }
 
@@ -59,8 +78,23 @@ impl GpuSamples {
         w.enabled.then_some(w.serial)
     }
 
+    fn missed(&self, serial: u64, pass: &'static str, why: Miss) {
+        let Ok(mut w) = self.0.lock() else { return };
+        if !w.enabled || w.serial != serial {
+            return;
+        }
+        let counts = w.losses.entry(pass).or_default();
+        let value = match why {
+            Miss::Pending => &mut counts.busy,
+            Miss::Unsupported => &mut counts.unsupported,
+            Miss::Invalid => &mut counts.invalid,
+        };
+        *value = value.saturating_add(1);
+    }
+
     fn record(&self, serial: u64, pass: &'static str, ms: f32) {
         if !(ms.is_finite() && ms > 0.) {
+            self.missed(serial, pass, Miss::Invalid);
             return;
         }
         let Ok(mut w) = self.0.lock() else { return };
@@ -68,12 +102,25 @@ impl GpuSamples {
             return;
         }
         let row = w.rows.entry(pass).or_default();
-        if row.len() == MAX_SAMPLES {
+        let full = row.len() == MAX_SAMPLES;
+        if full {
             row.pop_front();
         }
         row.push_back(ms);
+        if full {
+            let losses = w.losses.entry(pass).or_default();
+            losses.evicted = losses.evicted.saturating_add(1);
+        }
     }
 
+    pub(crate) fn report(&self) -> (Samples, Losses) {
+        self.0
+            .lock()
+            .map(|w| (w.rows.clone(), w.losses.clone()))
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
     pub(crate) fn snapshot(&self) -> Samples {
         self.0.lock().map(|w| w.rows.clone()).unwrap_or_default()
     }
@@ -108,6 +155,7 @@ impl PassClock {
         let log = log?;
         let epoch = log.epoch()?;
         if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            log.missed(epoch, label, Miss::Unsupported);
             return None;
         }
         let buffers = self.0.get_or_insert_with(|| {
@@ -132,6 +180,7 @@ impl PassClock {
             }
         });
         if buffers.busy.load(Ordering::Acquire) {
+            log.missed(epoch, label, Miss::Pending);
             return None;
         }
         Some(Sample {
@@ -170,8 +219,12 @@ impl Sample<'_> {
                     && let Ok([start, end]) = bytemuck::try_pod_read_unaligned::<[u64; 2]>(&data)
                 {
                     log.record(epoch, label, ticks_to_ms(start, end, period));
+                } else {
+                    log.missed(epoch, label, Miss::Invalid);
                 }
                 staging.unmap();
+            } else {
+                log.missed(epoch, label, Miss::Invalid);
             }
             busy.store(false, Ordering::Release);
         });
@@ -181,6 +234,29 @@ impl Sample<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_loss_and_covers_a_full_minute_above_144_hz() {
+        let log = GpuSamples::default();
+        log.restart(true);
+        let epoch = log.epoch().unwrap();
+        for _ in 0..18_000 {
+            log.record(epoch, "sky", 0.1);
+        }
+        log.missed(epoch, "sky", Miss::Pending);
+        log.missed(epoch, "sky", Miss::Unsupported);
+        log.record(epoch, "sky", f32::NAN);
+        let (samples, counts) = log.report();
+        assert_eq!(samples["sky"].len(), 18_000);
+        let row = &counts["sky"];
+        assert_eq!(
+            (row.busy, row.unsupported, row.invalid, row.evicted),
+            (1, 1, 1, 0)
+        );
+        log.restart(true);
+        log.missed(epoch, "sky", Miss::Pending);
+        assert!(log.report().1.is_empty());
+    }
 
     #[test]
     fn late_maps_cannot_pollute_a_new_window_and_samples_are_bounded() {
@@ -201,6 +277,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows["tint"].len(), MAX_SAMPLES);
         assert!(rows["tint"][0] > 1.);
+        assert_eq!(log.report().1["tint"].evicted, 1);
         log.restart(false);
         log.record(current, "detail", 1.);
         assert!(log.snapshot().is_empty());
