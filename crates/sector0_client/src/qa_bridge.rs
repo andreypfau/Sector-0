@@ -327,6 +327,7 @@ enum QaCommand {
         tnt_kg: f32,
     },
     ResetFrameStats,
+    GpuTiming { enabled: bool },
     FrameReport,
     ConnectServer {
         server: String,
@@ -654,6 +655,7 @@ struct ActiveBurstCapture {
 
 #[derive(Resource)]
 pub(crate) struct QaBridgeInbox {
+    gpu: crate::render::gpu_timers::GpuSamples,
     rx: Arc<Mutex<Receiver<PendingQaRequest>>>,
     frames_rendered: u64,
     ema_frame_ms: f32,
@@ -793,7 +795,12 @@ impl Plugin for Sector0QaBridgePlugin {
             }
         }
 
+        let gpu = crate::render::gpu_timers::GpuSamples::default();
+        if let Some(render) = app.get_sub_app_mut(bevy::render::RenderApp) {
+            render.insert_resource(gpu.clone());
+        }
         app.insert_resource(QaBridgeInbox {
+            gpu,
             rx: Arc::new(Mutex::new(rx)),
             frames_rendered: 0,
             ema_frame_ms: 16.67,
@@ -2151,6 +2158,10 @@ fn process_qa_requests(
                     qa_err("non-finite blast wave")
                 }
             }
+            QaCommand::GpuTiming { enabled } => {
+                inbox.gpu.restart(enabled);
+                r#"{"ok":true}"#.to_owned()
+            }
             QaCommand::FrameReport => {
                 let report = inbox.run.report().map(|r| serde_json::json!({
                     "samples": r.samples,
@@ -2167,6 +2178,7 @@ fn process_qa_requests(
                 serde_json::json!({
                     "ok": true,
                     "run": report,
+                    "gpu_ms": inbox.gpu.snapshot(),
                     "burst_ms": &inbox.burst_times_ms,
                     "capturing": inbox.burst.is_some(),
                     "sway": inbox.replay.as_ref().map(|trace| &trace.rows),

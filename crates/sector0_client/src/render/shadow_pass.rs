@@ -1156,6 +1156,8 @@ fn raster_shadow_atlas(
     queue: Res<RenderQueue>,
     atlas_opt: Option<ResMut<ShadowAtlasGpu>>,
     mut trace_tick: Local<u32>,
+    timings: Option<Res<super::gpu_timers::GpuSamples>>,
+    mut timer: Local<super::gpu_timers::PassClock>,
     mut ctx: RenderContext,
 ) {
     let wgpu_dev = device.wgpu_device();
@@ -1381,6 +1383,7 @@ fn raster_shadow_atlas(
         }],
     });
 
+    let sample = timer.start(timings.as_deref(), wgpu_dev, "shadow_atlas");
     let mut pass = ctx
         .command_encoder()
         .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1394,7 +1397,7 @@ fn raster_shadow_atlas(
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: None,
+            timestamp_writes: sample.as_ref().map(|s| s.writes()),
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -1452,6 +1455,10 @@ fn raster_shadow_atlas(
                 );
             }
         }
+    }
+    drop(pass);
+    if let Some(sample) = sample {
+        sample.finish(ctx.command_encoder(), queue.get_timestamp_period());
     }
 }
 

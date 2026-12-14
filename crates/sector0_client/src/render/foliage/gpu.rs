@@ -343,6 +343,9 @@ pub(super) fn draw(
     frame: Option<Res<DeferredFrame>>,
     gpu: Option<Res<FoliageGpu>>,
     device: Res<RenderDevice>,
+    queue: Res<RenderQueue>,
+    timings: Option<Res<crate::render::gpu_timers::GpuSamples>>,
+    mut clocks: Local<(crate::render::gpu_timers::PassClock, crate::render::gpu_timers::PassClock)>,
     mut ctx: RenderContext,
 ) {
     let (Some(frame), Some(gpu)) = (frame, gpu.filter(|g| g.active)) else {
@@ -385,11 +388,13 @@ pub(super) fn draw(
             },
         })
     };
+    let colour = clocks.0.start(timings.as_deref(), device.wgpu_device(), "foliage_colour");
     {
         let mut pass = ctx
             .command_encoder()
             .begin_render_pass(&RenderPassDescriptor {
                 label: Some("foliage colour"),
+                timestamp_writes: colour.as_ref().map(|s| s.writes()),
                 color_attachments: &[attachment(albedo), attachment(normal)],
                 ..default()
             });
@@ -398,15 +403,24 @@ pub(super) fn draw(
         pass.set_bind_group(1, &tint, &[]);
         pass.draw(0..3, 0..1);
     }
+    if let Some(sample) = colour {
+        sample.finish(ctx.command_encoder(), queue.get_timestamp_period());
+    }
     if gpu.count != 0 {
+        let detail = clocks.1.start(timings.as_deref(), device.wgpu_device(), "foliage_detail");
         let mut pass = ctx
             .command_encoder()
             .begin_render_pass(&RenderPassDescriptor {
                 label: Some("foliage detail"),
+                timestamp_writes: detail.as_ref().map(|s| s.writes()),
                 color_attachments: &[attachment(albedo), attachment(normal), attachment(light)],
                 depth_stencil_attachment: Some(depth.get_attachment(StoreOp::Store)),
                 ..default()
             });
         gpu.draw_cards(&mut pass, 0);
+        drop(pass);
+        if let Some(sample) = detail {
+            sample.finish(ctx.command_encoder(), queue.get_timestamp_period());
+        }
     }
 }
