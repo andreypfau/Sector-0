@@ -41,7 +41,8 @@ impl TreatmentFrame {
             pitch: -pitch_deg.to_radians(),
             crouch: f32::from(stance == PlayerStance::Crouching),
             prone: f32::from(stance == PlayerStance::Prone),
-            wall: front_obstruction(feet, yaw, solid),
+            wall: front_obstruction(feet, yaw, &solid),
+            space: sector0_medical::body_pose::BodySpace::sample(feet, yaw, solid),
             ..Default::default()
         };
         Self {

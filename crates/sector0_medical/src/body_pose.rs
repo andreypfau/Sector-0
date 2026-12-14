@@ -1,4 +1,6 @@
 mod rig;
+mod space;
+pub use space::BodySpace;
 use crate::{BodyZone, MedItemKind};
 use glam::{Quat, Vec3};
 pub use rig::*;

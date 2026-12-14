@@ -229,13 +229,12 @@ pub(super) fn animate(
     p.device_time = time.elapsed_secs();
     p.item = inf.using.filter(|u| u.accepted);
     p.treatment = treatment;
-    p.treatment_wall = treatment.map_or(0., |_| {
-        super::medicine::wall_weight(
-            body.pos,
-            body.yaw,
-            columns.as_deref().zip(blocks.as_deref()),
-        )
-    });
+    (p.treatment_wall, p.space) = super::medicine::body_space(
+        body.pos,
+        body.yaw,
+        columns.as_deref().zip(blocks.as_deref()),
+        treatment.is_some(),
+    );
     p.dressings = super::medicine::dressings(&world, id);
     p.roll = inf.roll;
     let vm = inf.viewmodel_pose;

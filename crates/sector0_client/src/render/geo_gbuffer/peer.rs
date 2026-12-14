@@ -74,6 +74,7 @@ pub(super) struct Pose {
     pub item: Option<crate::infantry::item_use::Use>,
     pub treatment: Option<super::medicine::Action>,
     pub treatment_wall: f32,
+    pub space: sector0_medical::body_pose::BodySpace,
     pub aid: Option<glam::Mat4>,
     pub dressings: [u8; 7],
     /// Camera-relative rest target in model space, only for the free right arm.
@@ -381,9 +382,8 @@ impl Rig {
         let dy = (motion.current.yaw - motion.previous.yaw + 180.).rem_euclid(360.) - 180.;
         let yaw = std::f32::consts::PI - (motion.previous.yaw + dy * partial).to_radians();
         self.feet.update(p, pos, yaw, speed, dt);
-        p.treatment_wall = p
-            .treatment
-            .map_or(0., |_| super::medicine::wall_weight(pos, yaw, terrain));
+        (p.treatment_wall, p.space) =
+            super::medicine::body_space(pos, yaw, terrain, p.treatment.is_some());
         self.stumble.advance(
             super::fall::Stumble::state(world, self.eid),
             *p,

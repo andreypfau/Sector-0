@@ -103,6 +103,9 @@ impl PoseProbe {
                 "session":s.info.session, "snapshot_tick":s.info.elapsed, "duration":s.info.duration,
                 "actor":s.id,"phase":s.phase,"weight":s.weight,"stance":s.capture.stance.wire_tag(),
                 "world":s.capture.joints.map(|p|(origin+p.as_dvec3()).to_array()),
+                "core_axes":s.capture.frames.iter().take(5).map(|m|
+                    [m.x_axis.truncate().to_array(),m.z_axis.truncate().to_array()]
+                ).collect::<Vec<_>>(),
                 "screen_uv":s.capture.joints.map(|p|project(p,s.matrix,1.,1.)),
                 "feet":(origin+s.capture.root.w_axis.truncate().as_dvec3()).to_array()
             })

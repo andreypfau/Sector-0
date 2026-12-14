@@ -156,23 +156,28 @@ fn finish_track(clip: &mut crate::infantry::anim::WeaponAnimClip, part: &str, re
 
 /// Probe the loaded cells in the swept space in front of the chest. Keep
 /// world coordinates in f64 until the small relative offset is known.
-pub(super) fn wall_weight(
+pub(super) fn body_space(
     feet: glam::DVec3,
     yaw: f32,
     terrain: Option<(
         &mcrs_minecraft_client_world::column_store::ColumnStore,
         &mcrs_minecraft_block::definition::Blocks,
     )>,
-) -> f32 {
+    treating: bool,
+) -> (f32, BodySpace) {
     let Some((columns, blocks)) = terrain else {
-        return 0.;
+        return (0., BodySpace::default());
     };
-    front_obstruction(feet, yaw, |x, y, z| {
-        crate::infantry::control::is_solid_voxel(columns, blocks, x, y, z)
-    })
+    let solid = |x, y, z| crate::infantry::control::is_solid_voxel(columns, blocks, x, y, z);
+    let wall = if treating {
+        front_obstruction(feet, yaw, solid)
+    } else {
+        0.
+    };
+    (wall, BodySpace::sample(feet, yaw, solid))
 }
 
-use sector0_medical::body_pose::front_obstruction;
+use sector0_medical::body_pose::{BodySpace, front_obstruction};
 
 pub(super) fn for_entity(
     world: &crate::protocol_bridge::Sector0ClientWorldState,
@@ -465,6 +470,7 @@ impl Action {
 
     pub fn solve(self, mut p: Pose, slim: bool) -> (avatar::Palette, Mat4) {
         p.free_hand = None;
+        let space = std::mem::take(&mut p.space);
         let mut body = pose::unarmed(p, slim);
         let tool_right = self
             .motion
@@ -476,6 +482,7 @@ impl Action {
                 self.motion.sample(p.crouch, p.prone, slim).blend,
             );
         }
+        space.constrain(&mut body, p.prone);
         let pass = self.grip_fraction(tool_right);
         let direction = 2. * pass - 1.;
         let rotation = Quat::from_rotation_y(direction * 0.94)

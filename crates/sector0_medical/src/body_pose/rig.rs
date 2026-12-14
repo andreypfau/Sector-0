@@ -62,6 +62,7 @@ pub struct BaseMotion {
     pub prone: f32,
     pub slim: bool,
     pub wall: f32,
+    pub space: super::BodySpace,
     pub sprint: f32,
     pub ads: f32,
     pub moving: f32,
@@ -274,6 +275,28 @@ fn body_pose(p: BaseMotion) -> Frames {
     body
 }
 
+// The elbow moves on a circle perpendicular to the shoulder-wrist axis.
+// Project to the intersection with the floor on the same side of the arm.
+fn supported_arm(root: Vec3, tip: Vec3, pole: Vec3) -> Limb {
+    let mut arm = super::bend(root, tip, pole - root);
+    const FLOOR: f32 = 0.142;
+    if arm.mid.y >= FLOOR {
+        return arm;
+    }
+    let center = root.lerp(arm.tip, 0.5);
+    let radius = center.distance(arm.mid);
+    let axis = (arm.tip - root).normalize_or(Vec3::NEG_Y);
+    let up = Vec3::Y - axis * axis.y;
+    if let Some(vertical) = up.try_normalize() {
+        let lateral = axis.cross(vertical);
+        let rise = ((FLOOR - center.y) / up.length()).clamp(-radius, radius);
+        let run = (radius * radius - rise * rise).max(0.).sqrt();
+        let side = (arm.mid - center).dot(lateral);
+        arm.mid = center + vertical * rise + lateral * run.copysign(side);
+    }
+    arm
+}
+
 fn unarmed(p: BaseMotion, slim: bool) -> Frames {
     let mut body = body_pose(p);
     let neck = body[2].w_axis.truncate();
@@ -316,13 +339,7 @@ fn unarmed(p: BaseMotion, slim: bool) -> Frames {
         };
         let hand = shoulder + (hand - shoulder).clamp_length_max(0.75);
         let pole = shoulder + Vec3::new(side * (0.30 + p.prone), -0.7, 0.7);
-        let mut elbow = solve_two_bone_ik(shoulder, hand, pole, 0.375, 0.375);
-        elbow.y = elbow.y.max(0.142);
-        let arm = Limb {
-            root: shoulder,
-            mid: elbow,
-            tip: hand,
-        };
+        let arm = supported_arm(shoulder, hand, pole);
         let arm = if p.prone < 0.01 {
             clear_cuff(arm, body[3], slim, side)
         } else {
@@ -369,6 +386,7 @@ impl BaseMotion {
         if let Some(action) = action {
             action.apply_to(&mut body, self.crouch, self.prone, self.slim, self.wall);
         }
+        self.space.constrain(&mut body, self.prone);
         if self.yaw != 0. {
             let turn = Mat4::from_rotation_y(self.yaw);
             for f in &mut body {
@@ -497,24 +515,7 @@ impl TreatmentMotion {
             let limit = -1.24 + 0.97 * unit(wall);
             let retreat = (limit - front(body[7]).min(front(body[10]))).max(0.);
             if retreat > 0. {
-                for joint in body.iter_mut().take(11) {
-                    joint.w_axis.z += retreat;
-                }
-                for [a, b, c] in body
-                    .get_mut(11..)
-                    .unwrap_or_default()
-                    .as_chunks_mut::<3>()
-                    .0
-                {
-                    let hip = a.w_axis.truncate();
-                    let foot = c.w_axis.truncate();
-                    let adjusted =
-                        super::bend(hip + Vec3::Z * retreat, foot, b.w_axis.truncate() - hip);
-                    let [upper, joint, _] = limb(adjusted.root, adjusted.mid, adjusted.tip);
-                    *a = upper;
-                    *b = joint;
-                    c.w_axis = adjusted.tip.extend(1.);
-                }
+                super::space::shift_core(body, Vec3::Z * retreat, prone);
             }
         }
         a.tool_right
@@ -537,6 +538,81 @@ mod tests {
             duration_ticks: 60,
         }
     }
+    #[test]
+    fn prone_elbows_keep_both_lengths_when_they_rest_on_the_floor() {
+        for slim in [false, true] {
+            for i in 0..64 {
+                for moving in [0., 1.] {
+                    let p = BaseMotion {
+                        slim,
+                        prone: 1.,
+                        phase: i as f32 * 0.1,
+                        moving,
+                        ..Default::default()
+                    };
+                    let body = p.solve(None);
+                    for elbow in [6, 9] {
+                        let mid = body[elbow].w_axis;
+                        assert!(mid.y >= 0.14199);
+                        for end in [elbow - 1, elbow + 1] {
+                            let len = mid.distance(body[end].w_axis);
+                            assert!((len - 0.375).abs() < 0.00001, "segment {end} length {len}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn head_and_torso_clear_a_wall_through_the_entire_turn() {
+        let feet = glam::DVec3::new(0.5, 0., 0.301);
+        let mut worst = 0_f32;
+        let mut failed = 0;
+        let mut info = None;
+        for degrees in [-80_f32, -55., -35., 0., 35., 55., 80.] {
+            let yaw = degrees.to_radians();
+            for crouch in [0., 1.] {
+                for prone in [0., 1.] {
+                    if prone > 0. && crouch > 0. {
+                        continue;
+                    }
+                    let base = BaseMotion {
+                        yaw,
+                        crouch,
+                        prone,
+                        wall: front_obstruction(feet, yaw, |_, _, z| z < 0),
+                        space: super::super::BodySpace::sample(feet, yaw, |_, _, z| z < 0),
+                        ..Default::default()
+                    };
+                    for zone in [BodyZone::LeftArm, BodyZone::RightLeg, BodyZone::Thorax] {
+                        let task = action(zone);
+                        for tick in 0..=60 {
+                            let motion =
+                                task.sample(task.started_tick.wrapping_add(tick), 0., None);
+                            let frames = base.solve(Some(motion));
+                            for (i, frame) in frames.iter().take(5).enumerate() {
+                                let half = if i < 2 { 0.25 } else { 0.125 };
+                                let front = frame.w_axis.z
+                                    - 0.25 * frame.x_axis.z.abs()
+                                    - half * frame.z_axis.z.abs();
+                                let depth = -front - feet.z as f32;
+                                if depth > 0.001 {
+                                    failed += 1;
+                                }
+                                if depth > worst {
+                                    worst = depth;
+                                    info = Some((degrees, crouch, prone, zone, tick, i));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(failed, 0, "worst={worst}, sample={info:?}");
+    }
+
     #[test]
     fn stance_midpoint_stays_within_one_skin_pixel_of_the_previous_frame() {
         for zone in [

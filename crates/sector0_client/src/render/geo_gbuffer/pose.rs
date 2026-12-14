@@ -19,6 +19,11 @@ fn base_motion(p: Pose, slim: bool) -> sector0_medical::body_pose::BaseMotion {
         prone: p.prone,
         slim,
         wall: p.treatment_wall,
+        space: if p.roll.is_none() && p.ledge.is_none() {
+            p.space
+        } else {
+            Default::default()
+        },
         sprint: p.sprint,
         ads: p.ads,
         moving: p.moving,

@@ -1778,7 +1778,7 @@ type WeaponPacketPlayerQuery<'w, 's> = Query<
         &'static Owner,
         Option<&'static PlayerGameMode>,
         &'static mut Transform,
-        Option<&'static mut TeleportState>,
+        Option<&'static TeleportState>,
         &'static PlayerMedical,
         &'static PlayerPostureState,
         Option<&'static VehicleOccupant>,
@@ -3544,7 +3544,7 @@ fn handle_player_stance_request(
     let Some(target) = PlayerStance::from_wire_tag(req.target_stance) else {
         return;
     };
-    let Ok((_, _, _, mut tf, mut tp_state, med, posture, occ, _, _, _, mut stance)) =
+    let Ok((_, _, _, mut tf, tp_state, med, posture, occ, _, _, _, mut stance)) =
         players.get_mut(sender_entity)
     else {
         return;
@@ -3583,11 +3583,12 @@ fn handle_player_stance_request(
                         (pushed.y + 0.25).floor() as i32,
                         pushed.z.floor() as i32,
                     ];
-                    if !q.is_solid_collider(dest_voxel) {
+                    if !q.is_solid_collider(dest_voxel)
+                        && tp_state.is_none_or(|tp| tp.pending().is_none())
+                    {
+                        // Leave synced_transform untouched. FixedPostUpdate sends
+                        // the correction to the owner and waits for acknowledgement.
                         tf.set_if_neq(tf.with_translation(pushed));
-                        if let Some(tp) = tp_state.as_deref_mut() {
-                            tp.sync(*tf);
-                        }
                     }
                 }
             }
@@ -4183,7 +4184,7 @@ type ProneMovementQuery<'w, 's> = Query<
     's,
     (
         &'static mut Transform,
-        Option<&'static mut TeleportState>,
+        Option<&'static TeleportState>,
         &'static PlayerMedical,
         &'static PlayerPostureState,
         Option<&'static VehicleOccupant>,
@@ -4211,7 +4212,7 @@ fn step_prone_movement_and_pushback(
         _ => None,
     };
 
-    for (mut tf, mut tp_state, med, posture, occ, mut stance) in &mut players {
+    for (mut tf, tp_state, med, posture, occ, mut stance) in &mut players {
         if occ.is_some() || med.0.life_state != LifeState::Alive || posture.is_immobilized() {
             if stance.controller.current != PlayerStance::Standing {
                 stance.controller.current = PlayerStance::Standing;
@@ -4266,11 +4267,12 @@ fn step_prone_movement_and_pushback(
                     (pushed.y + 0.25).floor() as i32,
                     pushed.z.floor() as i32,
                 ];
-                if !q.is_solid_collider(dest_voxel) {
+                if !q.is_solid_collider(dest_voxel)
+                    && tp_state.is_none_or(|tp| tp.pending().is_none())
+                {
+                    // Leave synced_transform untouched. FixedPostUpdate sends
+                    // the correction to the owner and waits for acknowledgement.
                     tf.set_if_neq(tf.with_translation(pushed));
-                    if let Some(tp) = tp_state.as_deref_mut() {
-                        tp.sync(*tf);
-                    }
                 }
             }
         }
