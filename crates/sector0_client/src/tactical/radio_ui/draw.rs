@@ -557,6 +557,8 @@ impl Display {
             };
             let seg_scale = if freq_txt.len() >= 5 { 2.05 } else { 2.4 };
             let seg_y = if freq_txt.len() >= 5 { 41. } else { 39.5 };
+            // Precompose inactive segments in display RGB so the HUD gamma-2.2 pass
+            // matches Java's 0.14 sRGB overlay instead of glowing at ~41% brightness.
             digits_str(
                 b,
                 329.,
@@ -564,7 +566,7 @@ impl Display {
                 seg_scale,
                 &freq_txt,
                 color,
-                alpha(color, 0.14),
+                lerp_color(glass_bg, color, 0.14),
             );
         } else {
             digits_str(
@@ -574,7 +576,7 @@ impl Display {
                 2.05,
                 "888.8",
                 [0.141, 0.169, 0.157, 1.],
-                alpha(color, 0.05),
+                lerp_color(glass_bg, color, 0.05),
             );
         }
         b.text_centered(
@@ -1211,6 +1213,77 @@ mod tests {
                 icon_verts >= 16,
                 "Step button at x={bx} must render visible triangle icon, got {icon_verts} verts"
             );
+        }
+    }
+
+    #[test]
+    fn cab_dashboard_inactive_7seg_segments_are_precomposed_not_linear_alpha() {
+        for (style, lit_ch) in [
+            (CabRadioStyle::RuAnalogAmber, 0usize),
+            (CabRadioStyle::UsaTacticalGreen, 1usize),
+        ] {
+            let mut panel = Panel::new(
+                Some(Cab {
+                    id: 7,
+                    style,
+                    anchor: Vec2::splat(0.5),
+                    size: 0.25,
+                    aimed: true,
+                }),
+                false,
+                false,
+            );
+            panel.phase = 1.;
+            let mut station = Station::default();
+            station.tune.power = true;
+            station.tune.freq = 91_100; // "91.1" has both lit and unlit segments.
+            let mut batch = HudBatch::new();
+            Display {
+                panel,
+                model: None,
+                station,
+                tx: false,
+                time: 0.,
+            }
+            .dashboard(&mut batch, style);
+
+            // Vertices strictly inside the recessed 7-seg glass (290..368, 31..64)
+            // excluding the full-width glass rectangle itself.
+            let seg_verts: Vec<Color> = batch
+                .verts
+                .iter()
+                .filter(|v| {
+                    v.pos_px[0] > 292.0
+                        && v.pos_px[0] < 366.0
+                        && v.pos_px[1] > 33.0
+                        && v.pos_px[1] < 62.0
+                })
+                .map(|v| v.color)
+                .collect();
+            assert!(!seg_verts.is_empty(), "7-seg display must emit vertices for {style:?}");
+
+            let mut lit = 0usize;
+            let mut dim = 0usize;
+            for c in seg_verts {
+                if c[lit_ch] > 0.85 && c[3] > 0.99 {
+                    lit += 1;
+                } else {
+                    assert!(
+                        c[3] >= 0.99,
+                        "inactive cab 7-seg segment for {style:?} must be precomposed opaque over glass_bg (not linear alpha {:?}), otherwise gamma 2.2 washes digits into '88.8'",
+                        c
+                    );
+                    let peak = c[0].max(c[1]).max(c[2]);
+                    assert!(
+                        peak <= 0.25,
+                        "inactive cab 7-seg segment for {style:?} too bright ({peak:.3}) in display RGB: {:?}",
+                        c
+                    );
+                    dim += 1;
+                }
+            }
+            // "91.1": '9' has 6 lit + 1 dim, each '1' has 2 lit + 5 dim, '.' has 1 lit => 11 lit + 11 dim quads (6 verts each).
+            assert_eq!((lit, dim), (11 * 6, 11 * 6), "unexpected lit/dim segment counts for {style:?}");
         }
     }
 }
