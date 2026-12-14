@@ -429,8 +429,13 @@ pub(super) fn extract(
         draw.flinch = None;
         // Keep the near plane ahead of the chest as the shoulders roll forward.
         // Move only the visible skin, never the camera or the collision box.
-        let rear = 0.39 + 0.14 * pose.sprint + 0.36 * pose.prone + 0.065 * body.vest;
+        let mut rear = 0.39 + 0.14 * pose.sprint + 0.36 * pose.prone + 0.065 * body.vest;
         if !owns_arms && pose.roll.is_none() && pose.ledge.is_none() {
+            // As the shoulders settle on the floor the near plane clears
+            // the chest earlier. Bring the full skin forward together, so
+            // the extended hand is visible without lengthening either arm.
+            let low = ((pose.prone - 0.7) / 0.3).clamp(0., 1.);
+            rear += (0.48 + 0.065 * body.vest - rear) * low * low * (3. - 2. * low);
             // The same upper arm, elbow and wrist remain connected to the
             // shoulder. Leave the opposite arm free to counter the stride.
             let eye = main
@@ -678,6 +683,48 @@ mod tests {
             super::super::pose::unarmed(out[1].pose, false),
             super::super::pose::unarmed(p, false)
         );
+    }
+
+    #[test]
+    fn prone_camera_keeps_the_leading_palm_in_view_without_moving_the_shadow() {
+        let mut world = world_with_body();
+        world.insert_resource(CameraMode::FirstPerson);
+        world
+            .resource_mut::<InfantryControlState>()
+            .smooth_eye_offset_m = -1.20;
+        let state = Sector0ClientWorldState::default();
+        for slim in [false, true] {
+            let mesh = super::super::avatar::visible_skin(slim, Some(true));
+            for i in 0..=48 {
+                let pose = Pose {
+                    moving: if i == 0 { 0. } else { 1. },
+                    phase: i as f32 * std::f32::consts::TAU / 48.,
+                    prone: 1.,
+                    ..Default::default()
+                };
+                world.resource_mut::<Body>().pose = pose;
+                let mut out = vec![];
+                extract(&world, &state, 23, false, &mut out);
+                assert!(out[0].pose.free_hand.is_none());
+                let rear = (out[1].pos[2] - out[0].pos[2]) as f32;
+                let bones = super::super::pose::unarmed(out[1].pose, slim);
+                let eye = Vec3::new(0., 0.42, -rear);
+                for tip in [7, 10] {
+                    let pull = if tip == 7 { 1. } else { -1. } * pose.moving * pose.phase.cos();
+                    if pull > 0.02 {
+                        continue;
+                    }
+                    // Straight ahead, 70-degree vertical FOV. A useful corner
+                    // must be inside both axes with a margin, not just at z<0.
+                    let has_palm = mesh.vertices.iter().filter(|v| v.bone_idx == tip).any(|v| {
+                        let at = bones[tip as usize].transform_point3(v.pos.into()) - eye;
+                        let half = -at.z * 35_f32.to_radians().tan();
+                        half > 0.05 && at.x.abs() < half * 1.55 && at.y.abs() < half * 0.84
+                    });
+                    assert!(has_palm, "slim={slim} frame={i} tip={tip} rear={rear}");
+                }
+            }
+        }
     }
 
     #[test]
