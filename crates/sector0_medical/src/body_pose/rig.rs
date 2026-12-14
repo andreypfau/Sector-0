@@ -439,11 +439,32 @@ impl TreatmentMotion {
             let mid = root + steer(pos(i + 1) - pos(i), l.mid - l.root, w);
             let tip = mid + steer(pos(i + 2) - pos(i + 1), l.tip - l.mid, w);
             let mut segment = Limb { root, mid, tip };
+            let support = self.item == MedItemKind::AsepticBandage
+                && !self.other
+                && matches!(
+                    (self.zone, i),
+                    (BodyZone::LeftLeg, 11) | (BodyZone::RightLeg, 14)
+                )
+                && prone < 0.01;
+            if support {
+                // A step pivots about the knee, not the standing hip. Give
+                // the sole a small lift and plant it level at both ends.
+                let ankle = pos(i + 2).lerp(l.tip, w) + Vec3::Y * (0.055 * 4. * w * (1. - w));
+                segment = super::bend(root, ankle, mid - root);
+            }
             if i < 11 && self.item == MedItemKind::AsepticBandage && !self.other && prone < 0.01 {
                 // Swing past the outside of the rib cage on the way to
                 // the other limb. Rotate the whole arm about its shoulder.
                 let side = if i == 5 { 1. } else { -1. };
-                let swing = Quat::from_rotation_z(side * 0.215 * 4. * w * (1. - w));
+                let swing = Quat::from_rotation_z(
+                    side * (if matches!(self.zone, BodyZone::LeftArm | BodyZone::RightArm) {
+                        0.36
+                    } else {
+                        0.215
+                    }) * 4.
+                        * w
+                        * (1. - w),
+                );
                 segment.mid = root + swing * (mid - root);
                 segment.tip = root + swing * (tip - root);
                 segment = clear_cuff(segment, body[3], slim, side);
@@ -453,8 +474,13 @@ impl TreatmentMotion {
                 if i >= 11 {
                     // Preserve the planted sole's independent rotation.
                     if let Some(sole) = old.get(i + 2) {
-                        let rot = Quat::from_mat4(sole).slerp(l.rotations()[2], w);
-                        frames[2] = frame(tip, rot);
+                        let target = if support {
+                            Quat::IDENTITY
+                        } else {
+                            l.rotations()[2]
+                        };
+                        let rot = Quat::from_mat4(sole).slerp(target, w);
+                        frames[2] = frame(segment.tip, rot);
                     }
                 }
                 part.copy_from_slice(&frames);
@@ -600,33 +626,128 @@ mod tests {
 
     #[test]
     fn wrist_path_through_approach_and_return_is_continuous() {
-        for zone in [BodyZone::LeftLeg, BodyZone::RightLeg] {
-            let mut last = None::<Vec3>;
-            let mut worst = (0, 0.);
-            for step in 0..=300 {
-                let t = step as f32 / 300.;
-                let motion = TreatmentMotion {
-                    progress: t,
-                    ..action(zone).sample(0, 0., None)
-                };
-                let pose = BaseMotion::default().solve(Some(motion));
-                let grip = |i: usize| {
-                    let wrist = pose[i].w_axis.truncate();
-                    wrist
-                        + (wrist - pose[i - 1].w_axis.truncate()).normalize_or(Vec3::NEG_Y) * 0.043
-                };
-                let at =
-                    crate::body_pose::Winding::at(zone, crate::body_pose::Winding::progress(t));
-                let pass = 0.5 + 0.5 * (at.corner.x * std::f32::consts::FRAC_PI_2).sin();
-                let center = grip(10).lerp(grip(7), pass);
-                if let Some(p) = last
-                    && center.distance(p) > worst.1
-                {
-                    worst = (step, center.distance(p));
+        for zone in [
+            BodyZone::LeftLeg,
+            BodyZone::RightLeg,
+            BodyZone::LeftArm,
+            BodyZone::RightArm,
+        ] {
+            for slim in [false, true] {
+                let mut last = None::<Vec3>;
+                let mut worst = (0, 0.);
+                for step in 0..=300 {
+                    let t = step as f32 / 300.;
+                    let motion = TreatmentMotion {
+                        progress: t,
+                        ..action(zone).sample(0, 0., None)
+                    };
+                    let pose = BaseMotion {
+                        slim,
+                        ..Default::default()
+                    }
+                    .solve(Some(motion));
+                    let grip = |i: usize| {
+                        let wrist = pose[i].w_axis.truncate();
+                        wrist
+                            + (wrist - pose[i - 1].w_axis.truncate()).normalize_or(Vec3::NEG_Y)
+                                * 0.043
+                    };
+                    let at =
+                        crate::body_pose::Winding::at(zone, crate::body_pose::Winding::progress(t));
+                    let pass = 0.5 + 0.5 * (at.corner.x * std::f32::consts::FRAC_PI_2).sin();
+                    let center = match zone {
+                        BodyZone::LeftArm => grip(7),
+                        BodyZone::RightArm => grip(10),
+                        _ => grip(10).lerp(grip(7), pass),
+                    };
+                    if let Some(p) = last
+                        && center.distance(p) > worst.1
+                    {
+                        worst = (step, center.distance(p));
+                    }
+                    last = Some(center);
                 }
-                last = Some(center);
+                let limit = if matches!(zone, BodyZone::LeftArm | BodyZone::RightArm) {
+                    0.044
+                } else {
+                    0.036
+                };
+                assert!(worst.1 < limit, "{zone:?} slim={slim} worst gap={worst:?}");
             }
-            assert!(worst.1 < 0.036, "{zone:?} worst gap={worst:?}");
+        }
+    }
+
+    #[test]
+    fn planted_boot_clears_the_floor_while_the_other_leg_is_wrapped() {
+        for (zone, foot) in [(BodyZone::LeftLeg, 13), (BodyZone::RightLeg, 16)] {
+            for wall in [0., 1.] {
+                for crouch in [0., 1.] {
+                    for step in 0..=60 {
+                        let motion = TreatmentMotion {
+                            weight: step as f32 / 60.,
+                            ..action(zone).sample(0, 0., None)
+                        };
+                        let f = BaseMotion {
+                            wall,
+                            crouch,
+                            ..Default::default()
+                        }
+                        .solve(Some(motion));
+                        let sole = f[foot];
+                        let low = sole.w_axis.y
+                            - (sole.x_axis.y.abs() + sole.z_axis.y.abs()) * 2.25 / 16.;
+                        assert!(
+                            low >= -0.001 && sole.w_axis.y < 0.091,
+                            "{zone:?} crouch={crouch} wall={wall} step={step} lowest={low} height={}",
+                            sole.w_axis.y
+                        );
+                        for i in [foot - 2, foot - 1] {
+                            assert!((f[i].w_axis.distance(f[i + 1].w_axis) - 0.375).abs() < 0.001);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn passing_hand_stays_out_of_the_other_leg() {
+        for (zone, wrist, thigh) in [(BodyZone::LeftLeg, 7, 11), (BodyZone::RightLeg, 10, 14)] {
+            for slim in [false, true] {
+                for crouch in [0., 0.5, 1.] {
+                    for wall in [0., 1.] {
+                        let mut worst = (1., 0, 0);
+                        for step in 0..=180 {
+                            let motion = TreatmentMotion {
+                                progress: 0.22 + step as f32 / 180. * 0.62,
+                                ..action(zone).sample(0, 0., None)
+                            };
+                            let body = BaseMotion {
+                                slim,
+                                crouch,
+                                wall,
+                                ..Default::default()
+                            }
+                            .solve(Some(motion));
+                            let tip = body[wrist].w_axis.truncate();
+                            for bone in [thigh, thigh + 1] {
+                                let a = body[bone].w_axis.truncate();
+                                let line = body[bone + 1].w_axis.truncate() - a;
+                                let closest = a + line
+                                    * ((tip - a).dot(line) / line.length_squared()).clamp(0., 1.);
+                                let gap = closest.distance(tip);
+                                if gap < worst.0 {
+                                    worst = (gap, step, bone)
+                                }
+                            }
+                        }
+                        assert!(
+                            worst.0 >= 0.25,
+                            "{zone:?} slim={slim} crouch={crouch} wall={wall} near={worst:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 

@@ -8,6 +8,7 @@ use sector0_medical::{BodyZone, body_pose::Winding};
 
 pub(in crate::render::geo_gbuffer) const KEY: &str = "dressing:limb_bandage";
 const STEPS: usize = Winding::EDGES * 2;
+const LEAD: usize = 3;
 pub(in crate::render::geo_gbuffer) fn mesh() -> BakedGeoMesh {
     let mut mesh = BakedGeoMesh {
         vertices: Vec::with_capacity(STEPS * 8),
@@ -66,15 +67,57 @@ pub(in crate::render::geo_gbuffer) fn mesh() -> BakedGeoMesh {
             }
         }
     }
+    // The slack between the last laid edge and the rolling core shares
+    // the same woven swatch and draw call. It has no turned-under edges.
+    let patch = mesh.vertices.get(..4).unwrap_or_default().to_vec();
+    for i in 0..LEAD {
+        let start = mesh.vertices.len() as u32;
+        for mut v in patch.iter().copied() {
+            v.bone_idx += (STEPS + i) as u32;
+            mesh.vertices.push(v);
+        }
+        mesh.indices
+            .extend([0, 1, 2, 0, 2, 3, 2, 1, 0, 3, 2, 0].map(|i| start + i));
+    }
     mesh
 }
 
-pub(in crate::render::geo_gbuffer) fn frames(
+pub(in crate::render::geo_gbuffer) fn draw_frames(
     body: &avatar::Palette,
     zone: usize,
     w: f32,
     slim: bool,
-) -> Option<[Mat4; STEPS + 1]> {
+    roll: Option<(usize, Vec3, f32)>,
+) -> Option<[Mat4; STEPS + 1 + LEAD]> {
+    let strip = frames(body, zone, w, slim)?;
+    let edge = strip[STEPS];
+    let mut draw = [edge; STEPS + 1 + LEAD];
+    draw[..=STEPS].copy_from_slice(&strip);
+    if let Some((_, center, weight)) = roll.filter(|(id, _, _)| *id == zone) {
+        let start = edge.w_axis.truncate();
+        let delta = center - start;
+        let reach = delta.length();
+        // Let the strip fall away as a cancelled action unravels. Never
+        // draw a long ribbon across the player on the way back to rest.
+        let tension = weight * ((0.49 - reach) / 0.11).clamp(0., 1.);
+        if tension <= 0. || reach <= 0.032 {
+            return Some(draw);
+        }
+        let pull = delta.normalize_or_zero() * (reach - 0.032).max(0.) * tension;
+        let across = edge.y_axis.truncate();
+        let bend =
+            (edge.z_axis.truncate() * 0.03 - Vec3::Y * 0.02) * pull.length().min(0.12) / 0.12;
+        for (i, frame) in draw.iter_mut().skip(STEPS + 1).enumerate() {
+            let t = (i + 1) as f32 / LEAD as f32;
+            let position = start + pull * t + bend * (4. * t * (1. - t));
+            frame.w_axis = position.extend(1.);
+            frame.y_axis = (across * (1. - 0.25 * t * tension)).extend(0.);
+        }
+    }
+    Some(draw)
+}
+
+fn frames(body: &avatar::Palette, zone: usize, w: f32, slim: bool) -> Option<[Mat4; STEPS + 1]> {
     let zone = *BodyZone::ALL.get(zone)?;
     let (a, b, arm) = match zone {
         BodyZone::LeftArm => (9, 10, true),
@@ -134,7 +177,7 @@ mod tests {
     #[test]
     fn strip_stays_on_the_sleeve_and_only_the_free_end_moves() {
         let surface = mesh();
-        assert_eq!(surface.vertices.len(), STEPS * 8);
+        assert_eq!(surface.vertices.len(), STEPS * 8 + LEAD * 4);
         for slim in [false, true] {
             for zone in 3..=6 {
                 let mut body = [Mat4::IDENTITY; avatar::RINGS];
@@ -146,6 +189,23 @@ mod tests {
                     ));
                 }
                 let done = frames(&body, zone, 1., slim).unwrap();
+                let rest = draw_frames(&body, zone, 1., slim, None).unwrap();
+                assert!(rest[STEPS..].iter().all(|m| *m == done[STEPS]));
+                let edge = done[STEPS].w_axis.truncate();
+                let center = edge + Vec3::X * 0.2;
+                let active = draw_frames(&body, zone, 1., slim, Some((zone, center, 1.))).unwrap();
+                assert_eq!(active[..=STEPS], done);
+                assert!(
+                    (active[STEPS + LEAD].w_axis.truncate().distance(center) - 0.032).abs()
+                        < 0.0001
+                );
+                for tip in [
+                    (zone + 1, center, 1.),
+                    (zone, center, 0.),
+                    (zone, center + Vec3::Y, 1.),
+                ] {
+                    assert_eq!(draw_frames(&body, zone, 1., slim, Some(tip)).unwrap(), rest);
+                }
                 for step in 0..=STEPS {
                     let part = frames(&body, zone, step as f32 / STEPS as f32, slim).unwrap();
                     assert_eq!(part[..=step], done[..=step]);
@@ -157,7 +217,7 @@ mod tests {
                 }
                 for v in &surface.vertices {
                     assert!(v.uv.iter().all(|x| (0.0..=1.).contains(x)));
-                    let m = done[v.bone_idx as usize];
+                    let m = rest[v.bone_idx as usize];
                     let pos = m.transform_point3(Vec3::from_array(v.pos));
                     assert!(pos.is_finite());
                     assert!(pos.x.abs() <= 0.16);

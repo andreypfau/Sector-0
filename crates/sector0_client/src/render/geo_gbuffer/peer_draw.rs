@@ -158,7 +158,7 @@ impl PeerDraw {
             return None;
         }
         let operator = self.pose.operator;
-        let mut equipment = |body: &avatar::Palette| {
+        let mut equipment = |body: &avatar::Palette, roll: Option<(usize, Vec3, f32)>| {
             super::medicine::visit_layers(self.pose, |zone, key, w| {
                 if matches!(view, local::View::First { .. })
                     && (zone == 0
@@ -170,7 +170,7 @@ impl PeerDraw {
                 let id = 0x5100_0000 + ((zone as u32) << 24);
                 if key == super::medicine::wrap::KEY {
                     if let Some(strip) =
-                        super::medicine::wrap::frames(body, zone, w, self.skin.slim)
+                        super::medicine::wrap::draw_frames(body, zone, w, self.skin.slim, roll)
                     {
                         push(key, id, root, &strip);
                     }
@@ -213,16 +213,18 @@ impl PeerDraw {
             }
         };
         if let Some(bones) = &self.fallen {
-            equipment(bones);
+            equipment(bones, None);
             push(&self.skin.key, 0x8c00_0000, root, bones.as_ref());
             return None;
         }
         if let Some(action) = self.pose.treatment {
-            let (mut body, prop) = action.solve(self.pose, self.skin.slim);
+            let (mut body, mut prop) = action.solve(self.pose, self.skin.slim);
             if matches!(view, local::View::First { .. }) {
                 action.fit_to_eye(&mut body, self.pose);
+                action.present_knee(&mut body, &mut prop, self.pose, self.skin.slim);
+                prop = action.eye_prop(&body, self.pose, self.skin.slim, prop);
             }
-            equipment(&body);
+            equipment(&body, action.roll(prop));
             push(&self.skin.key, 0x8100_0000, root, &body);
             if let Some(asset) = reg.assets.get(&self.weapon).and_then(Option::as_ref) {
                 let bones = crate::infantry::anim::evaluate_weapon_bones(
@@ -236,7 +238,7 @@ impl PeerDraw {
         }
         if self.weapon.is_empty() {
             let body = pose::unarmed(self.pose, self.skin.slim);
-            equipment(&body);
+            equipment(&body, None);
             push(
                 &self.skin.key,
                 if self.pose.native_body {
@@ -251,7 +253,7 @@ impl PeerDraw {
         }
         if let Some(device) = operator.held.filter(|_| self.pose.item.is_none()) {
             let (body, prop) = pose::carrying_device(self.pose, self.skin.slim, device);
-            equipment(&body);
+            equipment(&body, None);
             push(&self.skin.key, 0x8100_0000, root, &body);
             if let Some(asset) = reg.assets.get(&self.weapon).and_then(Option::as_ref) {
                 let rest = operator.bones(&asset.baked);
@@ -261,13 +263,13 @@ impl PeerDraw {
         }
         let Some(gun) = reg.assets.get(&self.weapon).and_then(Option::as_ref) else {
             let body = pose::unarmed(self.pose, self.skin.slim);
-            equipment(&body);
+            equipment(&body, None);
             push(&self.skin.key, 0x8100_0000, root, &body);
             return None;
         };
         if let Some(action) = self.pose.item {
             let (body, prop) = pose::using_item(self.pose, self.skin.slim, action);
-            equipment(&body);
+            equipment(&body, None);
             let bones = action.bones(&gun.baked, &gun.clips);
             push(&self.skin.key, 0x8100_0000, root, &body);
             push(&self.weapon, 0x8200_0000, root * prop, &bones);
@@ -283,7 +285,7 @@ impl PeerDraw {
             scale,
             gun.rear,
         );
-        equipment(&solved.body);
+        equipment(&solved.body, None);
         push(&self.skin.key, 0x8100_0000, root, &solved.body);
         use sector0_protocol::messages::{BODY_ACTION_CLIMB_2B, BODY_ACTION_MANTLE_1B};
         if self.pose.roll.is_none()

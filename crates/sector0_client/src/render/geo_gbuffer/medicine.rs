@@ -115,7 +115,107 @@ pub(super) fn dressings(
         .map_or([0; 7], |s| s.zone_dressings)
 }
 
+const ROLL_CORE: Vec3 = Vec3::new(0., 1.38 / 24., 0.);
 impl Action {
+    fn grip_fraction(self, tool_right: bool) -> f32 {
+        if self.motion.item == MedItemKind::AsepticBandage
+            && !self.motion.other
+            && matches!(self.motion.zone, BodyZone::LeftLeg | BodyZone::RightLeg)
+        {
+            let at = Winding::at(self.motion.zone, Winding::progress(self.motion.progress));
+            // Move across both palms before releasing the first one. Keep
+            // this continuous when the discrete tool hand changes sides.
+            0.5 + 0.5 * (at.corner.x * std::f32::consts::FRAC_PI_2).sin()
+        } else if tool_right {
+            1.
+        } else {
+            0.
+        }
+    }
+
+    fn own_wrap(self) -> bool {
+        !self.motion.other
+            && self.motion.item == MedItemKind::AsepticBandage
+            && matches!(
+                self.motion.zone,
+                BodyZone::LeftArm | BodyZone::RightArm | BodyZone::LeftLeg | BodyZone::RightLeg
+            )
+    }
+
+    /// The local elbow changes the wrist basis. Place the core against the
+    /// eye-facing rim of that same palm instead of the centre of its far face.
+    pub(super) fn eye_prop(
+        self,
+        body: &avatar::Palette,
+        p: Pose,
+        slim: bool,
+        mut prop: Mat4,
+    ) -> Mat4 {
+        if !self.own_wrap() {
+            return prop;
+        }
+        let sample = self.motion.sample(p.crouch, p.prone, slim);
+        let pass = self.grip_fraction(sample.tool_right);
+        let stance = -0.35 * p.crouch - 1.20 * p.prone;
+        let drop = if self.raised_wrap() { 0.025 } else { 0.28 };
+        let eye = Vec3::Y * (1.62 + stance - drop * (1. + stance).clamp(0., 1.))
+            - self.eye_offset(p, slim);
+        let grip = |hand: Mat4| {
+            let view = hand.inverse().transform_point3(eye);
+            let edge = Vec3::new(view.x, 0., view.z);
+            let radius = if slim { 0.094 } else { 0.12 };
+            let rim = edge * radius / (edge.length_squared() + 0.014).sqrt();
+            hand.transform_point3(rim - Vec3::Y * 0.042)
+        };
+        let center = grip(body[10]).lerp(grip(body[7]), pass);
+        let delta = center - prop.transform_point3(ROLL_CORE);
+        prop.w_axis += (delta * sample.blend).extend(0.);
+        prop
+    }
+
+    /// Pivot the whole close-up around the raised knee. Looking straight
+    /// down the shin hides the far side of the wrap behind the thigh.
+    pub(super) fn present_knee(
+        self,
+        body: &mut avatar::Palette,
+        prop: &mut Mat4,
+        p: Pose,
+        slim: bool,
+    ) {
+        if !self.own_wrap() || self.raised_wrap() {
+            return;
+        }
+        let (index, side) = if self.motion.zone == BodyZone::LeftLeg {
+            (15, -1.)
+        } else {
+            (12, 1.)
+        };
+        let w = self.motion.sample(p.crouch, p.prone, slim).blend * (1. - p.prone);
+        let pivot = body[index].w_axis.truncate();
+        let rot = Quat::from_rotation_x(0.65 * w) * Quat::from_rotation_z(0.33 * w * side);
+        let shift = Vec3::new(-side * 0.095, -0.05, 0.12) * w;
+        let local = Mat4::from_rotation_translation(rot, pivot + shift - rot * pivot);
+        *prop = local * *prop;
+        for frame in body.iter_mut() {
+            *frame = local * *frame;
+        }
+    }
+
+    pub(super) fn roll(self, prop: Mat4) -> Option<(usize, Vec3, f32)> {
+        if !self.own_wrap() {
+            return None;
+        }
+        let progress = Winding::progress(self.motion.progress);
+        let weight = (progress.min(1. - progress) * 18.).clamp(0., 1.) * self.motion.weight;
+        (weight > 0.).then(|| {
+            (
+                usize::from(self.motion.zone.wire_index()),
+                prop.transform_point3(ROLL_CORE),
+                weight,
+            )
+        })
+    }
+
     pub fn id(self) -> &'static str {
         item_id(self.motion.item)
     }
@@ -217,7 +317,13 @@ impl Action {
             let diff = (0.051 + sleeve.z - original.z).max(0.) * w;
             let root = original + Vec3::new(0., -0.09 * diff, diff);
             let wrist = body[i + 2].w_axis.truncate();
-            let pole = root + Vec3::new(if i == 5 { 0.52 } else { -0.52 }, -1., 0.18);
+            let side = if i == 5 { 1. } else { -1. };
+            let pole = root
+                + if self.own_wrap() && !self.raised_wrap() {
+                    Vec3::new(side * 1.52, -0.36, -0.38)
+                } else {
+                    Vec3::new(side * 0.52, -1., 0.18)
+                };
             let mid =
                 crate::render::viewmodel_pass::solve_two_bone_ik(root, wrist, pole, 0.375, 0.375);
             let mid = body[i + 1].w_axis.truncate().lerp(mid, w);
@@ -244,19 +350,7 @@ impl Action {
         let tool_right = self
             .motion
             .apply_to(&mut body, p.crouch, p.prone, slim, p.treatment_wall);
-        let pass = if self.motion.item == MedItemKind::AsepticBandage
-            && !self.motion.other
-            && matches!(self.motion.zone, BodyZone::LeftLeg | BodyZone::RightLeg)
-        {
-            let at = Winding::at(self.motion.zone, Winding::progress(self.motion.progress));
-            // Move across both palms before releasing the first one. Keep
-            // this continuous when the discrete tool hand changes sides.
-            0.5 + 0.5 * (at.corner.x * std::f32::consts::FRAC_PI_2).sin()
-        } else if tool_right {
-            1.
-        } else {
-            0.
-        };
+        let pass = self.grip_fraction(tool_right);
         let direction = 2. * pass - 1.;
         let rotation = Quat::from_rotation_y(direction * 0.94)
             * Quat::from_rotation_x(-0.2 + 0.2 * (self.motion.progress * 12.).sin());
@@ -266,7 +360,7 @@ impl Action {
                 let forward = (wrist - body[i - 1].w_axis.truncate()).normalize_or(Vec3::NEG_Y);
                 wrist + forward * 0.043
             };
-            grip(10).lerp(grip(7), pass) - rotation * Vec3::Y * (1.38 / 24.)
+            grip(10).lerp(grip(7), pass) - rotation * ROLL_CORE
         } else {
             let hand = body[if tool_right { 7 } else { 10 }].w_axis.truncate();
             hand + Vec3::new(-direction * 0.068, 0.064, -0.058)
@@ -397,6 +491,76 @@ mod tests {
         assert_eq!(wall(24.62, toward / 2.), 0.);
         assert!((0.2..0.8).contains(&wall(24.2, toward)));
         assert_eq!(wall(23.8, toward), 0.);
+    }
+
+    #[test]
+    fn roll_sits_on_the_visible_edge_of_the_fitted_palm_during_winding() {
+        for zone in [
+            BodyZone::LeftArm,
+            BodyZone::RightArm,
+            BodyZone::LeftLeg,
+            BodyZone::RightLeg,
+        ] {
+            for slim in [false, true] {
+                let mut last = None::<Vec3>;
+                for step in 0..=300 {
+                    let t = step as f32 / 300.;
+                    let action = Action {
+                        motion: TreatmentMotion {
+                            item: MedItemKind::AsepticBandage,
+                            zone,
+                            progress: t,
+                            weight: 1.,
+                            other: false,
+                        },
+                        duration: 3.05,
+                        steps: 3,
+                    };
+                    let pose = Pose::default();
+                    let (mut body, mut prop) = action.solve(pose, slim);
+                    action.fit_to_eye(&mut body, pose);
+                    action.present_knee(&mut body, &mut prop, pose, slim);
+                    let center = action
+                        .eye_prop(&body, pose, slim, prop)
+                        .transform_point3(ROLL_CORE);
+                    if let Some(prev) = last {
+                        assert!(
+                            prev.distance(center) < 0.05,
+                            "{zone:?} jump at {t}: {}",
+                            prev.distance(center)
+                        );
+                    }
+                    last = Some(center);
+                    if !(0.26..=0.8).contains(&t) {
+                        continue;
+                    }
+                    let pass = action.grip_fraction(action.motion.sample(0., 0., slim).tool_right);
+                    if pass > 0.02 && pass < 0.98 {
+                        continue;
+                    }
+                    let hand = if pass >= 0.5 { body[7] } else { body[10] };
+                    let local = hand.inverse().transform_point3(center);
+                    let eye = hand.inverse().transform_point3(
+                        Vec3::Y * (if action.raised_wrap() { 1.595 } else { 1.34 })
+                            - action.eye_offset(pose, slim),
+                    );
+                    let toward = Vec3::new(eye.x, 0., eye.z);
+                    if toward.length() > 0.25 {
+                        assert!(
+                            local.dot(toward.normalize()) > 0.069,
+                            "{zone:?} palm hides roll at {t}: {local:?}"
+                        );
+                    }
+                    assert!(
+                        local.y < 0.
+                            && local.y >= -0.058
+                            && local.x.abs() <= (if slim { 0.10 } else { 0.13 })
+                            && local.z.abs() < 0.13,
+                        "{zone:?} lost contact at {t}: {local:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -208,13 +208,23 @@ impl TreatmentMotion {
         });
         let foot = |x: f32| {
             let forward = if x == side && legs { 0.29 } else { 0. };
+            // Step the supporting foot back and turn its knee out before
+            // passing the roll behind the opposite shin.
+            let support = if winding && legs && x != side {
+                1. - prone
+            } else {
+                0.
+            };
             let goal = Vec3::new(0.14 * x, 0.014, -forward)
                 .lerp(Vec3::new(0.14 * x, 0.014 + forward * 0.46, 0.05), tuck)
-                .lerp(Vec3::new(0.18 * x, 0.14, 1.095), prone);
+                .lerp(Vec3::new(0.18 * x, 0.14, 1.095), prone)
+                + Vec3::new(0.21 * x, 0., 0.26) * support;
             bend(
                 pelvis + Vec3::X * (0.125 * x),
                 goal,
-                Vec3::new(x * 0.36 * tuck, 0., -1.).lerp(Vec3::new(x, -0.1, 0.), prone),
+                Vec3::new(x * 0.36 * tuck, 0., -1.)
+                    .lerp(Vec3::new(x, -0.1, 0.), prone)
+                    .lerp(Vec3::new(x, 0., -0.1), support),
             )
         };
         let right_leg = foot(1.);
