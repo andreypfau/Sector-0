@@ -439,8 +439,7 @@ impl TreatmentMotion {
             let mid = root + steer(pos(i + 1) - pos(i), l.mid - l.root, w);
             let tip = mid + steer(pos(i + 2) - pos(i + 1), l.tip - l.mid, w);
             let mut segment = Limb { root, mid, tip };
-            let support = self.item == MedItemKind::AsepticBandage
-                && !self.other
+            let support = self.presents_leg()
                 && matches!(
                     (self.zone, i),
                     (BodyZone::LeftLeg, 11) | (BodyZone::RightLeg, 14)
@@ -452,7 +451,7 @@ impl TreatmentMotion {
                 let ankle = pos(i + 2).lerp(l.tip, w) + Vec3::Y * (0.055 * 4. * w * (1. - w));
                 segment = super::bend(root, ankle, mid - root);
             }
-            if i < 11 && self.item == MedItemKind::AsepticBandage && !self.other && prone < 0.01 {
+            if i < 11 && (self.presents_arm() || self.presents_leg()) && prone < 0.01 {
                 // Swing past the outside of the rib cage on the way to
                 // the other limb. Rotate the whole arm about its shoulder.
                 let side = if i == 5 { 1. } else { -1. };
@@ -489,7 +488,7 @@ impl TreatmentMotion {
         // If a wrist grazes a close wall, lean back as one unit. Pulling
         // just the wrist would press it into the chest again. Keep both
         // boots planted and solve the knees from the shifted hips.
-        if wall > 0. && self.item == MedItemKind::AsepticBandage && !self.other {
+        if wall > 0. && (self.presents_arm() || self.presents_leg()) {
             let front = |m: Mat4| {
                 m.w_axis.z
                     - m.x_axis.z.abs() * (if slim { 0.09375 } else { 0.125 })
