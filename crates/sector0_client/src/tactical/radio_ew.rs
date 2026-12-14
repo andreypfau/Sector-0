@@ -209,6 +209,19 @@ impl RadioEwState {
     }
 
     #[must_use]
+    pub fn active_rx_freq_khz(&self) -> u32 {
+        if self.ui.hand.tune.power && self.ui.hand.rx > 0.0 {
+            return self.ui.hand.tune.freq;
+        }
+        self.ui
+            .cabs
+            .values()
+            .filter(|c| c.tune.power && c.rx > 0.0)
+            .max_by(|a, b| a.rx.total_cmp(&b.rx))
+            .map_or(self.handheld_freq_khz, |c| c.tune.freq)
+    }
+
+    #[must_use]
     pub fn mic_ready(&self) -> bool {
         self.mic_device_name.is_some()
     }
@@ -1166,5 +1179,29 @@ mod tests {
             .qa_ptt_override = Some(true);
         app.update();
         assert!(app.world().resource::<RadioEwState>().ptt_active);
+    }
+
+    #[test]
+    fn hud_rx_frequency_tracks_active_cab_radio_not_unowned_handheld() {
+        let mut radio = RadioEwState::default();
+        radio.handheld_power = false;
+        radio.handheld_freq_khz = 88_000;
+        let cab = radio.ui.cabs.entry(4).or_default();
+        cab.tune.power = true;
+        cab.tune.freq = 94_200;
+        cab.tune.volume = 0.75;
+
+        let pkt = crate::audio::DecodedRadioRx {
+            stream_id: 1,
+            signal_q: 0.9,
+            jammer_01: 0.0,
+            gain: 0.8,
+            receiver_kind: ReceiverKind::VehicleCab,
+            receiver_id: 4,
+            samples: vec![2000; 64],
+        };
+        let gain = radio.ui.gain(&pkt);
+        assert!(gain > 0.1);
+        assert_eq!(radio.active_rx_freq_khz(), 94_200);
     }
 }

@@ -654,7 +654,7 @@ pub(super) struct Station {
     lock: Option<u32>,
     spectrum: Option<Arc<RadioSpectrumSnapshotMsg>>,
     wave: [f32; 64],
-    rx: f32,
+    pub(super) rx: f32,
 }
 
 impl Default for Station {

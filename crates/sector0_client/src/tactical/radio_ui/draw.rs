@@ -30,11 +30,21 @@ impl RadioUi {
 type Color = [f32; 4];
 const DARK: Color = [0.025, 0.035, 0.032, 1.];
 const OFF: Color = [0.10, 0.14, 0.115, 1.];
-const GREEN: Color = [0.64, 0.97, 0.45, 1.];
-const AMBER: Color = [1., 0.70, 0.25, 1.];
+const GREEN: Color = [0.329, 0.949, 0.471, 1.];
+const AMBER: Color = [1., 0.698, 0.220, 1.];
 const RED: Color = [1., 0.29, 0.15, 1.];
-const CYAN: Color = [0.37, 0.92, 1., 1.];
+const CYAN: Color = [0.259, 0.941, 1., 1.];
 const LABEL: Color = [0.77, 0.80, 0.74, 1.];
+const VOICE_WAVE: Color = [0.337, 0.965, 0.816, 1.];
+const LOCK_RED: Color = [1., 0.204, 0.157, 1.];
+const LOCK_OFF: Color = [0.157, 0.188, 0.165, 1.];
+const SCALE_MARKS: [(u32, &str); 5] = [
+    (30_000, "30"),
+    (50_000, "50"),
+    (70_000, "70"),
+    (88_000, "88"),
+    (108_000, "108"),
+];
 
 const LED_IDLE: Color = [0.180, 0.784, 0.345, 1.];
 const LED_RX: Color = [0.361, 1.0, 0.518, 1.];
@@ -46,39 +56,119 @@ fn alpha([r, g, b, _]: Color, a: f32) -> Color {
     [r, g, b, a]
 }
 
+fn lerp_color(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0., 1.);
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+        a[3] + (b[3] - a[3]) * t,
+    ]
+}
+
 fn bar(b: &mut HudBatch, x: f32, y: f32, w: f32, h: f32, ratio: f32, color: Color) {
+    bar_warn(b, x, y, w, h, ratio, color, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bar_warn(
+    b: &mut HudBatch,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    ratio: f32,
+    color: Color,
+    warn: Option<Color>,
+) {
+    let r = if ratio.is_finite() {
+        ratio.clamp(0., 1.)
+    } else {
+        0.
+    };
+    let lit_count = if r <= 0.01 {
+        0
+    } else {
+        (r * 6.).round().max(1.) as usize
+    };
     for i in 0..6 {
-        let lit = (ratio * 6.).round() > i as f32;
-        b.rect(
-            x + i as f32 * (w + 1.),
-            y,
-            w,
-            h,
-            if lit { color } else { OFF },
-        );
+        let lit = i < lit_count;
+        let seg_col = if lit {
+            if i == 5 { warn.unwrap_or(color) } else { color }
+        } else {
+            OFF
+        };
+        let sx = x + i as f32 * (w + 1.5);
+        if lit {
+            b.rect(sx - 0.8, y - 0.8, w + 1.6, h + 1.6, alpha(seg_col, 0.24));
+        }
+        b.rect(sx, y, w, h, seg_col);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn wave(
+fn cab_oscilloscope(
     b: &mut HudBatch,
     s: &Station,
     x: f32,
     y: f32,
     w: f32,
     h: f32,
-    thickness: f32,
-    color: Color,
+    time: f32,
+    primary: Color,
 ) {
+    let (signal_q, detune_01, jammer_01, rx_kind) = s
+        .spectrum
+        .as_ref()
+        .map_or((0., 0., 0., 0), |v| {
+            (v.signal_q, v.detune_01, v.jammer_01, v.rx_kind)
+        });
+    let base_col = if rx_kind == 2 { VOICE_WAVE } else { primary };
+    let wave_col = if jammer_01 >= 0.22 {
+        lerp_color(base_col, RED, jammer_01)
+    } else {
+        base_col
+    };
     let factor = (s.rx * 10.).clamp(0., 1.);
-    let mut prev = Vec2::new(x, y);
-    for (i, sample) in s.wave.iter().enumerate() {
-        let next = Vec2::new(
-            x + (i + 1) as f32 * w / s.wave.len() as f32,
-            y - (sample * 2.7).clamp(-1., 1.) * factor * h,
+    let rms = if factor > 0.05 {
+        let sum_sq: f32 = s.wave.iter().map(|v| v * v).sum();
+        (sum_sq / s.wave.len() as f32).sqrt() * factor
+    } else {
+        0.
+    };
+    let count = s.wave.len();
+    let mut pts = [Vec2::ZERO; 65];
+    pts[0] = Vec2::new(x, y);
+    for i in 0..count {
+        let norm_x = i as f32 / (count - 1).max(1) as f32;
+        let mut sample = if rms > 0.008 {
+            (s.wave[i] * 2.5).clamp(-1., 1.) * factor
+        } else if signal_q > 0.15 && detune_01 > 0.05 {
+            let beat = (norm_x * std::f32::consts::PI * (2. + detune_01 * 5.) - time * 8.).cos();
+            0.58 * beat * (norm_x * 42. - time * 24.).sin()
+        } else {
+            let hash = ((i as u32)
+                .wrapping_mul(1_103_515_245)
+                .wrapping_add(((time * 36.) as u32).wrapping_mul(12_345))
+                >> 16)
+                & 0xFF;
+            ((hash as f32 / 127.5) - 1.) * (0.14 + detune_01 * 0.28)
+        };
+        if jammer_01 >= 0.20 {
+            let saw = (norm_x * 9. + time * 5.5).fract() * 2. - 1.;
+            sample = (sample * (1. - jammer_01 * 0.45) + saw * jammer_01 * 0.85).clamp(-1., 1.);
+        }
+        pts[i + 1] = Vec2::new(
+            x + (i + 1) as f32 * w / count as f32,
+            y - sample.clamp(-1., 1.) * h,
         );
-        b.line(prev.x, prev.y, next.x, next.y, thickness, color);
-        prev = next;
+    }
+    let glow = alpha(wave_col, 0.22);
+    for pair in pts.windows(2) {
+        b.line(pair[0].x, pair[0].y, pair[1].x, pair[1].y, 2.7, glow);
+    }
+    for pair in pts.windows(2) {
+        b.line(pair[0].x, pair[0].y, pair[1].x, pair[1].y, 1.0, wave_col);
     }
 }
 
@@ -124,6 +214,19 @@ fn digits(b: &mut HudBatch, center: f32, y: f32, scale: f32, freq: u32, color: C
     } else {
         format!("{mhz:.2}")
     };
+    digits_str(b, center, y, scale, &label, color, alpha(color, 0.13));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn digits_str(
+    b: &mut HudBatch,
+    center: f32,
+    y: f32,
+    scale: f32,
+    label: &str,
+    lit_color: Color,
+    dim_color: Color,
+) {
     let width = label
         .chars()
         .map(|ch| if ch == '.' { 2. } else { 5. })
@@ -143,7 +246,7 @@ fn digits(b: &mut HudBatch, center: f32, y: f32, scale: f32, freq: u32, color: C
             '8' => 0x7f,
             '9' => 0x6f,
             _ => {
-                b.rect(x, y + 6. * scale, scale, scale, color);
+                b.rect(x, y + 6. * scale, scale, scale, lit_color);
                 x += scale * 2.;
                 continue;
             }
@@ -159,9 +262,9 @@ fn digits(b: &mut HudBatch, center: f32, y: f32, scale: f32, freq: u32, color: C
         ];
         for (i, (dx, dy, w, h)) in segments.into_iter().enumerate() {
             let ink = if mask & (1 << i) != 0 {
-                color
+                lit_color
             } else {
-                alpha(color, 0.13)
+                dim_color
             };
             b.rect(x + dx * scale, y + dy * scale, w * scale, h * scale, ink);
         }
@@ -326,79 +429,167 @@ impl Display {
         self.station.locked()
     }
 
-    fn dashboard(&self, b: &mut HudBatch, style: CabRadioStyle) {
+    fn lock_led_color(&self) -> (Color, bool) {
         let t = self.station.tune;
-        let analog = style == CabRadioStyle::RuAnalogAmber;
-        let (color, plate, rim) = if analog {
-            (AMBER, [0.22, 0.235, 0.18, 1.], [0.44, 0.45, 0.33, 1.])
-        } else {
-            (GREEN, [0.12, 0.15, 0.15, 1.], [0.27, 0.33, 0.32, 1.])
-        };
-        b.rect(4., 6., 384., 228., [0., 0., 0., 0.55]);
-        b.rect(0., 0., 384., 228., DARK);
-        b.rect(2., 2., 380., 222., rim);
-        b.rect(4., 4., 376., 218., plate);
-        b.rect_outline(6., 6., 372., 214., 1., alpha(DARK, 0.42));
-        for x in [9., 375.] {
-            for y in [9., 219.] {
-                b.rect(x - 3., y - 3., 6., 7., DARK);
-                b.rect(x - 2., y - 2., 4., 4., rim);
-                b.line(x - 2., y + 1., x + 2., y - 1., 1., DARK);
-            }
+        if !t.power {
+            return (DARK, false);
         }
-        for i in 0..6 {
-            b.rect(19., 164. + i as f32 * 6., 54., 3., DARK);
-            b.rect(19., 167. + i as f32 * 6., 54., 1., rim);
-        }
-        self.analyzer(b, color, analog);
         let jam = self
             .station
             .spectrum
             .as_ref()
             .is_some_and(|s| s.jammer_01 >= 0.45);
-        b.rect(
-            294.,
-            19.,
-            5.,
-            5.,
-            if !t.power {
-                DARK
-            } else if jam {
-                RED
-            } else if self.locked() {
-                CYAN
+        if jam {
+            return (LOCK_RED, true);
+        }
+        if self.locked() {
+            let is_voice = self
+                .station
+                .spectrum
+                .as_ref()
+                .is_some_and(|s| s.rx_kind == 2);
+            return (if is_voice { CYAN } else { GREEN }, true);
+        }
+        (LOCK_OFF, false)
+    }
+
+    fn dashboard(&self, b: &mut HudBatch, style: CabRadioStyle) {
+        let t = self.station.tune;
+        let analog = style == CabRadioStyle::RuAnalogAmber;
+        let (color, plate, plate_dark, bevel_light, bevel_shadow, grain, glass_bg, rim, label_col) =
+            if analog {
+                (
+                    AMBER,
+                    [0.169, 0.180, 0.200, 1.],
+                    [0.114, 0.122, 0.137, 1.],
+                    [0.310, 0.333, 0.365, 1.],
+                    [0.063, 0.071, 0.082, 1.],
+                    [0.204, 0.220, 0.243, 0.42],
+                    [0.071, 0.051, 0.027, 1.],
+                    [0.243, 0.227, 0.200, 1.],
+                    [0.722, 0.706, 0.659, 1.],
+                )
             } else {
-                OFF
-            },
-        );
-        b.text(304., 18., 1., "LOCK", LABEL);
-        b.rect(289., 30., 80., 36., DARK);
-        b.rect(291., 32., 76., 32., alpha(color, 0.045));
-        digits(
-            b,
+                (
+                    GREEN,
+                    [0.145, 0.176, 0.153, 1.],
+                    [0.098, 0.122, 0.106, 1.],
+                    [0.263, 0.314, 0.275, 1.],
+                    [0.055, 0.075, 0.063, 1.],
+                    [0.176, 0.216, 0.188, 0.42],
+                    [0.031, 0.067, 0.043, 1.],
+                    [0.184, 0.243, 0.204, 1.],
+                    [0.706, 0.769, 0.714, 1.],
+                )
+            };
+
+        // Side protective rack grab handles distinguish USA_TACTICAL_GREEN (M142 HIMARS).
+        if !analog {
+            for (hx, left_side) in [(-9., true), (384., false)] {
+                let hy = 26.;
+                let hw = 9.;
+                let hh = 176.;
+                let mount_h = 12.;
+                let bar_w = 4.;
+                let bar_x = if left_side { hx } else { hx + hw - bar_w };
+                b.rect(hx, hy, hw, mount_h, plate_dark);
+                b.rect(hx, hy + hh - mount_h, hw, mount_h, plate_dark);
+                b.rect(hx, hy, hw, 1., bevel_light);
+                b.rect(hx, hy + hh - mount_h, hw, 1., bevel_light);
+                b.rect(bar_x, hy + 2., bar_w, hh - 4., alpha(bevel_light, 0.92));
+                b.rect(bar_x, hy + 2., 1., hh - 4., [0.439, 0.486, 0.447, 1.]);
+                b.rect(bar_x + bar_w - 1., hy + 2., 1., hh - 4., bevel_shadow);
+            }
+        }
+
+        b.rect(4., 6., 385., 229., [0., 0., 0., 0.48]);
+        b.rect(0., 0., 384., 228., bevel_shadow);
+        b.rect(1., 1., 382., 226., bevel_light);
+        b.rect(2., 2., 380., 224., plate);
+        // Subtle horizontal brushed-metal bands matching Java Pseudo3DUiToolkit.drawHardwareChassis.
+        let mut gy = 4.;
+        while gy < 224. {
+            b.rect(4., gy, 376., 2., grain);
+            gy += 6.;
+        }
+        b.rect(6., 6., 372., 216., alpha(plate_dark, 0.48));
+        b.rect_outline(6., 6., 372., 216., 1., alpha(bevel_shadow, 0.85));
+        for x in [11., 373.] {
+            for y in [11., 217.] {
+                b.rect(x - 4., y - 4., 9., 9., bevel_shadow);
+                b.rect(x - 3., y - 3., 7., 7., [0.337, 0.361, 0.392, 1.]);
+                b.rect(x - 3., y - 3., 6., 1., [0.533, 0.565, 0.596, 1.]);
+                b.rect(x - 3., y - 3., 1., 6., [0.502, 0.533, 0.565, 1.]);
+                b.rect(x - 2., y, 5., 1., [0.082, 0.094, 0.110, 1.]);
+                b.rect(x, y - 2., 1., 5., [0.082, 0.094, 0.110, 1.]);
+            }
+        }
+        self.analyzer(b, color, glass_bg, rim, label_col);
+        let (lock_col, lock_glow) = self.lock_led_color();
+        if lock_glow {
+            b.rect(292., 17., 9., 9., alpha(lock_col, 0.30));
+        }
+        b.rect(294., 19., 5., 5., lock_col);
+        b.text(303., 18., 1., "LOCK", label_col);
+        b.rect(289., 30., 80., 36., bevel_shadow);
+        b.rect(290., 31., 78., 34., glass_bg);
+        b.rect(290., 64., 78., 1., rim);
+        if t.power {
+            let mhz = t.freq as f32 / 1000.;
+            let freq_txt = if t.freq.is_multiple_of(100) {
+                format!("{mhz:.1}")
+            } else {
+                format!("{mhz:.2}")
+            };
+            let seg_scale = if freq_txt.len() >= 5 { 2.05 } else { 2.4 };
+            let seg_y = if freq_txt.len() >= 5 { 41. } else { 39.5 };
+            digits_str(
+                b,
+                329.,
+                seg_y,
+                seg_scale,
+                &freq_txt,
+                color,
+                alpha(color, 0.14),
+            );
+        } else {
+            digits_str(
+                b,
+                329.,
+                41.,
+                2.05,
+                "888.8",
+                [0.141, 0.169, 0.157, 1.],
+                alpha(color, 0.05),
+            );
+        }
+        b.text_centered(
             329.,
-            39.,
-            2.4,
-            if t.power { t.freq } else { 88_800 },
-            if t.power { color } else { OFF },
+            71.,
+            1.05,
+            if analog { "МГЦ" } else { "MHZ" },
+            label_col,
         );
-        b.text_centered(329., 72., 1.1, if analog { "МГЦ" } else { "MHZ" }, LABEL);
-        bar(
+        // Recessed 6-segment volume LED bar with red top warning segment (Java drawLedLevelBar).
+        b.rect(19., 139., 48., 11., [0.047, 0.055, 0.063, 1.]);
+        b.rect_outline(19., 139., 48., 11., 1., [0.180, 0.204, 0.227, 1.]);
+        bar_warn(
             b,
-            20.,
-            140.,
+            21.,
+            141.,
             6.,
-            8.,
+            7.,
             if t.power { t.volume } else { 0. },
             color,
+            Some(RED),
         );
         for (c, x, y, w, h) in cab::BUTTONS {
-            let (label, on) = match c {
-                Control::Power => ("PWR", t.power),
-                Control::Minus => ("-", false),
-                Control::Plus => ("+", false),
-                Control::Scan => ("SCAN", t.power && t.scanning),
-                Control::Mute => ("MUTE", t.power && t.volume <= 0.005),
+            let (label, on, accent) = match c {
+                Control::Power => ("PWR", t.power, color),
+                Control::Minus => ("", false, color),
+                Control::Plus => ("", false, color),
+                Control::Scan => ("SCAN", t.power && t.scanning, CYAN),
+                Control::Mute => ("MUTE", t.power && t.volume <= 0.005, AMBER),
                 _ => continue,
             };
             let depth = if self.panel.last_press == Some(c) {
@@ -408,33 +599,59 @@ impl Display {
             };
             let drop = depth * 2.5 + f32::from(on);
             let bright = if self.panel.hover == Some(c) {
-                LABEL
+                label_col
+            } else if on {
+                accent
             } else {
-                rim
+                bevel_light
             };
-            b.rect(x - 1., y - 1., w + 2., h + 4., DARK);
+            b.rect(x - 1., y - 1., w + 2., h + 4., bevel_shadow);
             b.rect(x, y + drop, w, h - 2., bright);
             b.rect(
                 x + 1.,
                 y + 1. + drop,
                 w - 2.,
                 h - 4.,
-                [0.09, 0.11, 0.10, 1.],
+                if on {
+                    lerp_color(plate_dark, accent, 0.16)
+                } else {
+                    plate_dark
+                },
             );
             let lit = if on {
-                color
+                accent
             } else if t.power || c == Control::Power {
-                LABEL
+                label_col
             } else {
                 rim
             };
-            b.text_centered(x + w * 0.5, y + 6. + drop, 1.38, label, lit);
+            if on {
+                b.rect(x + 6., y + 3. + drop, w - 12., 2., alpha(accent, 0.92));
+            }
+            if matches!(c, Control::Minus | Control::Plus) {
+                let cx = x + w * 0.5;
+                let cy = y + (h - 2.) * 0.5 + drop;
+                let dir = if c == Control::Plus { 1. } else { -1. };
+                for step in 0..5 {
+                    let half_h = (5 - step) as f32;
+                    let sx = cx + dir * (step as f32 - 2.5);
+                    b.rect(sx, cy - half_h, 1.2, half_h * 2., lit);
+                }
+            } else {
+                b.text_centered(
+                    x + w * 0.5,
+                    y + if on { 8. } else { 6. } + drop,
+                    1.3,
+                    label,
+                    lit,
+                );
+            }
             b.rect(
                 x + w * 0.5 - 5.,
                 y + h - 6. + drop,
                 10.,
                 2.,
-                if on { color } else { OFF },
+                if on { accent } else { OFF },
             );
         }
         for (part, center, radius) in cab::KNOBS {
@@ -448,15 +665,21 @@ impl Display {
             } else {
                 rim
             };
-            for i in 0..=18 {
-                let dir = Vec2::from_angle((135. + i as f32 * 15.).to_radians());
+            for i in 0..=12 {
+                let frac = i as f32 / 12.;
+                let dir = Vec2::from_angle((135. + frac * 270.).to_radians());
                 let p = center + dir * (radius + 3.);
                 let q = center + dir * (radius + if i % 3 == 0 { 7. } else { 5. });
-                b.line(p.x, p.y, q.x, q.y, 1., LABEL);
+                let tick_col = if t.power && frac <= value + 0.02 {
+                    color
+                } else {
+                    alpha(label_col, 0.45)
+                };
+                b.line(p.x, p.y, q.x, q.y, 1.3, tick_col);
             }
             let x = center.x;
             let y = center.y;
-            b.annulus([x, y + 2.], 0., radius + 1.5, DARK);
+            b.annulus([x, y + 2.], 0., radius + 1.5, bevel_shadow);
             b.annulus([x, y], 0., radius, outline);
             b.annulus([x, y], 0., radius - 1.6, [0.085, 0.094, 0.085, 1.]);
             b.annulus([x, y], 0., radius - 6., [0.17, 0.185, 0.17, 1.]);
@@ -469,7 +692,14 @@ impl Display {
             let dir = Vec2::from_angle((135. + value * 270.).to_radians());
             let p = center + dir * 3.;
             let q = center + dir * (radius - 2.);
-            b.line(p.x, p.y, q.x, q.y, 2.1, if t.power { color } else { LABEL });
+            b.line(
+                p.x,
+                p.y,
+                q.x,
+                q.y,
+                2.1,
+                if t.power { color } else { label_col },
+            );
             b.text_centered(
                 x,
                 y + radius + 7.,
@@ -479,90 +709,150 @@ impl Display {
                 } else {
                     "FREQ"
                 },
-                LABEL,
+                label_col,
             );
         }
     }
 
-    fn analyzer(&self, b: &mut HudBatch, color: Color, analog: bool) {
+    fn analyzer(
+        &self,
+        b: &mut HudBatch,
+        color: Color,
+        glass_bg: Color,
+        rim: Color,
+        label_col: Color,
+    ) {
         let s = &self.station;
-        b.rect(82., 14., 200., 146., DARK);
-        b.rect_outline(84., 16., 196., 142., 1., alpha(LABEL, 0.28));
-        if !s.tune.power {
-            return;
-        }
-        b.rect(86., 18., 192., 138., alpha(color, 0.05));
-        for i in 0..11 {
-            b.rect(92. + 18. * i as f32, 23., 0.45, 125., alpha(color, 0.18));
-        }
-        for i in 0..8 {
-            b.rect(92., 23. + 18. * i as f32, 180., 0.45, alpha(color, 0.18));
-        }
-        if let Some(snapshot) = &s.spectrum {
-            for band in &snapshot.jammed_bands {
-                let x = 92.
-                    + normalized(band.center_khz.saturating_sub(u32::from(band.half_bw_khz)))
-                        * 180.;
-                let end = 92.
-                    + normalized(band.center_khz.saturating_add(u32::from(band.half_bw_khz)))
-                        * 180.;
-                b.rect(
-                    x,
-                    23.,
-                    end - x,
-                    51.,
-                    alpha(RED, 0.35 * f32::from(band.intensity_u8) / 255.),
-                );
-            }
-            for peak in &snapshot.peaks {
-                let x = 92. + 180. * normalized(peak.freq_khz);
-                let h = 48. * f32::from(peak.strength_u8) / 255.;
-                b.rect(x - 2., 74. - h * 0.7, 4., h * 0.7, alpha(color, 0.24));
-                b.rect(x - 0.7, 74. - h, 1.4, h, color);
-            }
-        }
-        let needle = 92. + 180. * self.panel.needle;
-        b.rect(92., 74., 180., 1., color);
-        for i in 0..=40 {
+        let power = s.tune.power;
+        b.rect(83., 15., 198., 144., [0.039, 0.051, 0.055, 1.]);
+        b.rect(84., 16., 196., 142., glass_bg);
+        b.rect(84., 16., 196., 1., [0.016, 0.024, 0.027, 1.]);
+        b.rect(84., 16., 1., 142., [0.016, 0.024, 0.027, 1.]);
+        b.rect(84., 157., 196., 1., rim);
+        b.rect(279., 16., 1., 142., rim);
+        // Subtle top-left glass glare diagonal.
+        for i in (0..24).step_by(2) {
+            let fi = i as f32;
             b.rect(
-                92. + i as f32 * 4.5,
-                75.,
-                0.65,
-                if i % 5 == 0 { 6. } else { 3. },
-                color,
+                86. + fi,
+                17.,
+                1.,
+                (24. - fi).max(2.),
+                [1., 1., 1., 0.06],
             );
         }
-        for (x, label) in [
-            (92., "30"),
-            (137., "49.5"),
-            (182., "69"),
-            (227., "88.5"),
-            (272., "108"),
-        ] {
-            b.text_centered(x, 84., 0.85, label, color);
+        // Vertical graticule + etched scale divider + oscilloscope center hairline.
+        let grid_col = [0.122, 0.157, 0.137, 0.45];
+        for i in 0..=10 {
+            let gx = 92. + 18. * i as f32;
+            b.rect(gx, 21., 0.6, 57., grid_col);
+            b.rect(gx, 100., 0.6, 52., grid_col);
         }
-        b.rect(needle - 0.7, 21., 1.4, 61., if analog { RED } else { CYAN });
-        b.rect(needle - 2.5, 21., 5., 2., if analog { RED } else { CYAN });
-        b.rect(92., 97., 180., 0.7, alpha(color, 0.7));
-        wave(b, s, 92., 123., 180., 20., 2.7, alpha(color, 0.18));
-        wave(b, s, 92., 123., 180., 20., 0.9, color);
-        let signal = s.spectrum.as_ref().map_or(0., |v| v.signal_q);
-        bar(b, 92., 146., 5., 3., signal, color);
-        b.text_right(
-            272.,
-            143.,
-            0.85,
-            if s.tune.scanning {
-                "SCAN"
-            } else if self.locked() {
-                "LOCK"
-            } else if s.rx > 0. {
-                "RX"
-            } else {
-                "---"
-            },
-            color,
+        b.rect(88., 96., 188., 1., alpha(rim, 0.72));
+        b.rect(92., 125., 180., 0.6, [0.157, 0.204, 0.176, 0.55]);
+
+        // Exact Java frequency scale marks: 30 50 70 88 108 (always visible, dim when OFF).
+        let label_alpha = if power { 0.88 } else { 0.42 };
+        for (khz, lbl) in SCALE_MARKS {
+            let mx = 92. + 180. * normalized(khz);
+            b.rect(mx - 0.4, 75., 0.8, 5., alpha(label_col, 0.75));
+            let lx = mx.clamp(96., 266.);
+            let col = if khz == 88_000 { color } else { label_col };
+            b.text_centered(lx, 83., 0.85, lbl, alpha(col, label_alpha));
+        }
+
+        let jammer_01 = s.spectrum.as_ref().map_or(0., |v| v.jammer_01);
+        if power {
+            // Layer 1: Subtle ambient RF floor ripple + EW jam curtains + voice(cyan)/station(amber) peaks.
+            for px in (0..180).step_by(3) {
+                let n = ((px * 31 + (self.time * 14.) as i32) & 3) as f32;
+                if n > 0. {
+                    b.rect(92. + px as f32, 78. - n, 2., n, alpha(color, 0.16));
+                }
+            }
+            if let Some(snapshot) = &s.spectrum {
+                for band in &snapshot.jammed_bands {
+                    let x0 = 92.
+                        + normalized(band.center_khz.saturating_sub(u32::from(band.half_bw_khz)))
+                            * 180.;
+                    let x1 = (92.
+                        + normalized(band.center_khz.saturating_add(u32::from(band.half_bw_khz)))
+                            * 180.)
+                        .max(x0 + 4.);
+                    let intensity = (f32::from(band.intensity_u8) / 255.).clamp(0.1, 1.);
+                    b.rect(x0, 22., x1 - x0, 56., alpha(LOCK_RED, 0.24 * intensity));
+                    b.rect(x0, 22., x1 - x0, 1., alpha(RED, 0.85 * intensity));
+                    b.rect(x0, 22., 1., 56., alpha(RED, 0.72 * intensity));
+                    b.rect(x1 - 1., 22., 1., 56., alpha(RED, 0.72 * intensity));
+                }
+                for peak in &snapshot.peaks {
+                    let px = 92. + 180. * normalized(peak.freq_khz);
+                    let mut strength = (f32::from(peak.strength_u8) / 255.).clamp(0.05, 1.);
+                    let is_voice = peak.kind == 2;
+                    if is_voice {
+                        strength = (strength
+                            * (0.78 + 0.22 * (self.time * 9.5 + peak.freq_khz as f32 * 0.01).sin()))
+                            .clamp(0.08, 1.);
+                    }
+                    let peak_col = if is_voice { CYAN } else { AMBER };
+                    let peak_h = (strength * 52.).max(3.);
+                    let side_h = (peak_h * 0.56).max(2.);
+                    let outer_h = (peak_h * 0.28).max(1.);
+                    b.rect(px - 3., 78. - outer_h, 7., outer_h, alpha(peak_col, 0.30));
+                    b.rect(px - 2., 78. - side_h, 5., side_h, alpha(peak_col, 0.58));
+                    b.rect(px - 1., 78. - peak_h, 3., peak_h, alpha(peak_col, 0.94));
+                    b.rect(px - 0.5, 78. - peak_h, 1.2, 2., [1., 1., 1., 0.65]);
+                }
+            }
+
+            // Layer 2: Live phosphor oscilloscope + S-meter + status tag.
+            cab_oscilloscope(b, s, 92., 125., 180., 20., self.time, color);
+            let signal = s.spectrum.as_ref().map_or(0., |v| v.signal_q);
+            bar(b, 92., 147., 5., 3., signal, color);
+            b.text_right(
+                272.,
+                144.,
+                0.85,
+                if s.tune.scanning {
+                    "SCAN"
+                } else if self.locked() {
+                    "LOCK"
+                } else if s.rx > 0. {
+                    "RX"
+                } else {
+                    "---"
+                },
+                color,
+            );
+        } else {
+            // Unpowered faint flat oscilloscope center line.
+            b.rect(92., 125., 180., 1., [0.471, 0.518, 0.541, 0.22]);
+        }
+
+        // Layer 3: Spring-damped glowing dial needle + compact carriage LOCK LED.
+        let needle = 92. + 180. * self.panel.needle;
+        let needle_col = if power {
+            if jammer_01 >= 0.35 { RED } else { color }
+        } else {
+            [0.353, 0.384, 0.408, 1.]
+        };
+        b.rect(needle + 2., 21., 1., 59., [0., 0., 0., 0.40]);
+        if power {
+            b.rect(needle - 1.5, 21., 3., 58., alpha(needle_col, 0.25));
+        }
+        b.rect(
+            needle - 0.6,
+            21.,
+            1.2,
+            58.,
+            alpha(needle_col, if power { 0.96 } else { 0.45 }),
         );
+        b.rect(needle - 2.5, 21., 5., 2., needle_col);
+        let (lock_col, lock_glow) = self.lock_led_color();
+        if lock_glow && power {
+            b.rect(needle - 3.5, 74., 7., 6., alpha(lock_col, 0.32));
+        }
+        b.rect(needle - 1.5, 76., 3., 3., lock_col);
     }
 }
 
@@ -679,5 +969,196 @@ mod tests {
             red_smeter_verts >= 20,
             "TX must light all 5 S-meter bars in red, got {red_smeter_verts} verts"
         );
+    }
+
+    #[test]
+    fn cab_dashboard_matches_java_scale_themes_led_and_off_state() {
+        use sector0_protocol::messages::SpectrumPeak;
+
+        let make_panel = |style| {
+            let mut p = Panel::new(
+                Some(Cab {
+                    id: 12,
+                    style,
+                    anchor: Vec2::splat(0.5),
+                    size: 0.25,
+                    aimed: true,
+                }),
+                false,
+                false,
+            );
+            p.phase = 1.;
+            p.needle = normalized(88_000);
+            p
+        };
+
+        // 1. HIMARS emits side grab handles (x < 0 and x > 388); Grad does not.
+        let mut grad_off = HudBatch::new();
+        Display {
+            panel: make_panel(CabRadioStyle::RuAnalogAmber),
+            model: None,
+            station: Station::default(),
+            tx: false,
+            time: 1.0,
+        }
+        .dashboard(&mut grad_off, CabRadioStyle::RuAnalogAmber);
+
+        let mut himars_off = HudBatch::new();
+        Display {
+            panel: make_panel(CabRadioStyle::UsaTacticalGreen),
+            model: None,
+            station: Station::default(),
+            tx: false,
+            time: 1.0,
+        }
+        .dashboard(&mut himars_off, CabRadioStyle::UsaTacticalGreen);
+
+        assert!(
+            !grad_off.verts.iter().any(|v| v.pos_px[0] < -1.0),
+            "Grad RuAnalogAmber must not draw left side grab handle"
+        );
+        assert!(
+            himars_off.verts.iter().any(|v| v.pos_px[0] <= -8.0)
+                && himars_off.verts.iter().any(|v| v.pos_px[0] >= 390.0),
+            "HIMARS UsaTacticalGreen must draw left and right protective side grab handles"
+        );
+
+        // 2. Unpowered analyzer still renders dim scale ticks, flat osc center line & needle (not blank black).
+        let analyzer_detail_verts = grad_off
+            .verts
+            .iter()
+            .filter(|v| {
+                v.pos_px[0] >= 88.0
+                    && v.pos_px[0] <= 276.0
+                    && v.pos_px[1] >= 20.0
+                    && v.pos_px[1] <= 150.0
+                    && (v.color[0] > 0.08 || v.color[1] > 0.08 || v.color[2] > 0.08)
+            })
+            .count();
+        assert!(
+            analyzer_detail_verts >= 60,
+            "Unpowered dashboard analyzer must render dim scale, flat osc line & needle, got {analyzer_detail_verts} verts"
+        );
+
+        // 3. Unpowered 7-seg readout renders 4 digits ("888.8") spanning > 34 local units wide.
+        let seg_xs: Vec<f32> = grad_off
+            .verts
+            .iter()
+            .filter(|v| {
+                v.pos_px[0] >= 292.0
+                    && v.pos_px[0] <= 366.0
+                    && v.pos_px[1] >= 34.0
+                    && v.pos_px[1] <= 61.0
+            })
+            .map(|v| v.pos_px[0])
+            .collect();
+        let seg_span = seg_xs.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+            - seg_xs.iter().copied().fold(f32::INFINITY, f32::min);
+        assert!(
+            seg_span >= 40.0,
+            "Unpowered 7-seg must render 4-digit ghost '888.8' (span={seg_span:.1})"
+        );
+
+        // 4. Station lock LED is GREEN (not cyan), voice lock LED is CYAN, and HIMARS peaks keep amber station vs cyan voice.
+        let mut st_station = Station::default();
+        st_station.tune.power = true;
+        st_station.tune.freq = 88_000;
+        st_station.spectrum = Some(Arc::new(RadioSpectrumSnapshotMsg {
+            device_kind: 1,
+            signal_q: 0.9,
+            detune_01: 0.0,
+            jammer_01: 0.0,
+            rx_kind: 1,
+            peaks: vec![
+                SpectrumPeak {
+                    freq_khz: 50_000,
+                    strength_u8: 220,
+                    kind: 1,
+                },
+                SpectrumPeak {
+                    freq_khz: 94_200,
+                    strength_u8: 220,
+                    kind: 2,
+                },
+            ],
+            jammed_bands: vec![],
+        }));
+        let mut himars_on = HudBatch::new();
+        Display {
+            panel: make_panel(CabRadioStyle::UsaTacticalGreen),
+            model: None,
+            station: st_station,
+            tx: false,
+            time: 1.0,
+        }
+        .dashboard(&mut himars_on, CabRadioStyle::UsaTacticalGreen);
+
+        // Top-right LOCK LED center is (296.5, 21.5): rx_kind == 1 (station) must be GREEN (g > 0.75, b < 0.65).
+        let lock_led = himars_on
+            .verts
+            .iter()
+            .filter(|v| {
+                v.pos_px[0] >= 293.9
+                    && v.pos_px[0] <= 299.1
+                    && v.pos_px[1] >= 18.9
+                    && v.pos_px[1] <= 24.1
+                    && v.color[3] > 0.85
+            })
+            .next()
+            .expect("LOCK LED vertex");
+        assert!(
+            lock_led.color[1] > 0.75 && lock_led.color[2] < 0.65,
+            "Station lock LED must be GREEN, got {:?}",
+            lock_led.color
+        );
+
+        // Peak at 50 MHz (x = 92 + 180 * 20/78 = 138.15) is kind=1 -> AMBER even on HIMARS green theme!
+        let x50 = 92. + 180. * normalized(50_000);
+        let has_amber_peak = himars_on.verts.iter().any(|v| {
+            (v.pos_px[0] - x50).abs() <= 2.5
+                && v.pos_px[1] >= 25.0
+                && v.pos_px[1] <= 73.0
+                && v.color[0] > 0.85
+                && v.color[1] > 0.55
+                && v.color[2] < 0.40
+        });
+        assert!(
+            has_amber_peak,
+            "Station spectrum peak (kind=1) must render AMBER even on HIMARS theme"
+        );
+
+        // Peak at 94.2 MHz (x = 92 + 180 * 64.2/78 = 240.15) is kind=2 -> CYAN!
+        let x942 = 92. + 180. * normalized(94_200);
+        let has_cyan_peak = himars_on.verts.iter().any(|v| {
+            (v.pos_px[0] - x942).abs() <= 2.5
+                && v.pos_px[1] >= 25.0
+                && v.pos_px[1] <= 73.0
+                && v.color[2] > 0.85
+                && v.color[1] > 0.75
+                && v.color[0] < 0.45
+        });
+        assert!(
+            has_cyan_peak,
+            "Voice spectrum peak (kind=2) must render CYAN"
+        );
+
+        // Step buttons (< / >) must emit visible icon geometry inside their button interiors.
+        for bx in [84.0_f32, 124.0_f32] {
+            let icon_verts = himars_on
+                .verts
+                .iter()
+                .filter(|v| {
+                    v.pos_px[0] >= bx + 6.0
+                        && v.pos_px[0] <= bx + 28.0
+                        && v.pos_px[1] >= 178.0
+                        && v.pos_px[1] <= 192.0
+                        && v.color[1] > 0.65
+                })
+                .count();
+            assert!(
+                icon_verts >= 16,
+                "Step button at x={bx} must render visible triangle icon, got {icon_verts} verts"
+            );
+        }
     }
 }

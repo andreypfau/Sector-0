@@ -109,6 +109,7 @@ pub struct ExtractedTacticalHud {
     pub ew_panel_open: bool,
     pub(crate) radio_display: Option<super::radio_ui::Display>,
     pub radio_freq_khz: u32,
+    pub radio_rx_freq_khz: u32,
     pub radio_ptt: bool,
     pub radio_rx_active: bool,
     pub radio_jammer_01: f32,
@@ -244,7 +245,12 @@ pub(crate) fn draw_tactical_hud_2d(
         badge_y += 32.0;
     }
     if t.radio_rx_active {
-        let txt = format!("RX {:.3} MHZ", t.radio_freq_khz as f32 / 1000.0);
+        let rx_khz = if t.radio_rx_freq_khz > 0 {
+            t.radio_rx_freq_khz
+        } else {
+            t.radio_freq_khz
+        };
+        let txt = format!("RX {:.3} MHZ", rx_khz as f32 / 1000.0);
         let pw = txt.len() as f32 * 10.5 + 22.0;
         b.rect(
             w - pw - badge_right_pad,

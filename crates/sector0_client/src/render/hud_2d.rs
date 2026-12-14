@@ -645,6 +645,7 @@ fn extract_hud_state(
                 .map_or(0., |time| time.elapsed_secs()),
         );
         state.tactical.radio_freq_khz = radio.handheld_freq_khz;
+        state.tactical.radio_rx_freq_khz = radio.active_rx_freq_khz();
         state.tactical.radio_ptt = radio.ptt_active;
         state.tactical.radio_rx_active = radio.rx_active_s > 0.0;
         state.tactical.radio_jammer_01 = radio.rx_jammer_01;
