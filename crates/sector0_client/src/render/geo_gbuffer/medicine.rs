@@ -168,7 +168,14 @@ pub(super) fn body_space(
     let Some((columns, blocks)) = terrain else {
         return (0., BodySpace::default());
     };
-    let solid = |x, y, z| crate::infantry::control::is_solid_voxel(columns, blocks, x, y, z);
+    use mcrs_minecraft_volume::BlockVolume;
+    use mcrs_voxel::BlockPos;
+    let solid = |x, y, z| {
+        columns.block(BlockPos::new(x, y, z)).is_ok_and(|id| {
+            let shapes = blocks.shape(blocks.state(id).collision_shape);
+            sector0_medical::body_pose::above_support(feet.y, y, shapes.iter().map(|b| b.max.y))
+        })
+    };
     let wall = if treating {
         front_obstruction(feet, yaw, solid)
     } else {
@@ -451,6 +458,25 @@ impl Action {
             let mid =
                 crate::render::viewmodel_pass::solve_two_bone_ik(root, wrist, pole, 0.375, 0.375);
             let mid = body[i + 1].w_axis.truncate().lerp(mid, w);
+            if p.aid.is_some() {
+                // In the close-up the shoulder can be more than two bone
+                // lengths from the patient. Fit from the fixed wrist back
+                // toward the camera instead of stretching the forearm.
+                let lower = (mid - wrist).normalize_or(Vec3::Y);
+                let low = w * ((1.05 - wrist.y) / 0.49).clamp(0., 1.);
+                let lower = lower
+                    .lerp(Vec3::new(side * 0.68, 0.16, 0.76), low)
+                    .normalize_or(lower);
+                let elbow = wrist + lower * 0.375;
+                let upper = (root - elbow).normalize_or(lower);
+                let shoulder = elbow
+                    + upper
+                        .lerp(Vec3::new(side * 0.26, -0.23, 0.94), low)
+                        .normalize_or(upper)
+                        * 0.375;
+                body[i..i + 3].copy_from_slice(&avatar::limb(shoulder, elbow, wrist));
+                continue;
+            }
             // The first-person shoulder must leave the image through its
             // lower edge. Pivot the upper arm around the solved elbow,
             // keeping both the hand contact and rigid segment length.
@@ -994,6 +1020,46 @@ mod tests {
             crate::geo_mesh::bake_geo_model(&geometry, 24.),
             load_clips(&dir, id),
         )
+    }
+
+    #[test]
+    fn assisting_at_ground_level_keeps_eye_pass_forearms_rigid() {
+        for slim in [false, true] {
+            for i in 0..=100 {
+                let act = Action {
+                    motion: TreatmentMotion {
+                        zone: BodyZone::LeftArm,
+                        item: MedItemKind::AsepticBandage,
+                        other: true,
+                        progress: i as f32 / 100.,
+                        weight: 1.,
+                    },
+                    duration: 3.05,
+                    steps: 4,
+                };
+                let face = Mat4::from_rotation_translation(
+                    Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
+                    Vec3::new(0.01, 0.28, -0.87),
+                );
+                let pose = Pose {
+                    aid: Some(face),
+                    ..Default::default()
+                };
+                let (mut body, _) = act.solve(pose, slim);
+                let old = body;
+                act.fit_to_eye(&mut body, pose);
+                for j in [5, 6, 8, 9] {
+                    let len = body[j].w_axis.distance(body[j + 1].w_axis);
+                    assert!(
+                        (len - 0.375).abs() < 0.0001,
+                        "phase {i} ring {j} length {len}"
+                    );
+                }
+                for j in [7, 10] {
+                    assert_eq!(body[j].w_axis, old[j].w_axis);
+                }
+            }
+        }
     }
 
     #[test]

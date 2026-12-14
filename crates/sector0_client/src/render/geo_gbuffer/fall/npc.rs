@@ -1,17 +1,18 @@
 //! Server NPCs never enter the native player entity table. Keep a single rig
 //! per NPC, including during recovery, to avoid a standing duplicate.
-use super::super::{avatar, local, peer, pose};
+use super::super::{avatar, local, peer};
 use super::{
     PeerDraw, Pose, Sector0ClientWorldState, Skin, landing, sample_voxel_light, solver, terrain,
 };
 use crate::infantry::catalog::ClientWeaponCatalog;
 use crate::render::vfx_pass::Sector0VfxPool;
 use bevy::prelude::{MessageWriter, Res, ResMut, Resource, Time};
-use glam::{DVec3, Mat4, Quat, Vec3};
+use glam::{DVec3, Vec3};
 use mcrs_minecraft_block::definition::Blocks;
 use mcrs_minecraft_client_world::column_store::ColumnStore;
 use mcrs_minecraft_volume::BlockVolume;
 use mcrs_voxel::BlockPos;
+use sector0_medical::body_pose::balance::recovery;
 use sector0_protocol::messages::{
     NPC_AI_FLAG_AIMING, NPC_AI_FLAG_CROUCHING, NPC_AI_FLAG_DOWNED, NPC_AI_FLAG_LIMPING,
     NPC_AI_FLAG_SPRINTING, NPC_HELMET_VISUAL_6B47, NPC_HELMET_VISUAL_FAST, NPC_VEST_VISUAL_6B45,
@@ -203,7 +204,7 @@ impl Actor {
                 if late && pattern.is_none() {
                     p.prone = 1.;
                 }
-                let mut body = solver::Body::new(p, false, self.yaw, pattern, impulse);
+                let mut body = solver::start(p, false, self.yaw, pattern, impulse);
                 body.follow_server_root(late && pattern.is_none());
                 Fall {
                     generation: e.fall.map_or(0, |f| f.generation),
@@ -241,7 +242,10 @@ impl Actor {
                 {
                     f.body.kick(impulse.clamp_length_max(0.8));
                 }
-                if jump && e.fall.is_some_and(|s| f32::from(s.age_ms) * 0.001 > f.body.age + 0.15) {
+                if jump
+                    && e.fall
+                        .is_some_and(|s| f32::from(s.age_ms) * 0.001 > f.body.age + 0.15)
+                {
                     f.late = true;
                 }
                 if is_dead(&e) && f.downed {
@@ -299,85 +303,6 @@ impl Actor {
         };
         Some(recovery(from, f.rise, self.yaw, false))
     }
-}
-
-pub(super) fn recovery(
-    from: avatar::Palette,
-    k: f32,
-    yaw: f32,
-    slim: bool,
-) -> Box<avatar::Palette> {
-    let p = Pose {
-        crouch: (k * PI).sin(),
-        ..Default::default()
-    };
-    if k <= 0. {
-        return Box::new(from);
-    }
-    let mut to = pose::unarmed(p, slim).map(|m| Mat4::from_rotation_y(yaw) * m);
-    if k >= 1. {
-        return Box::new(to);
-    }
-    let t = k * k * (3. - 2. * k);
-    let at = |b: &avatar::Palette, i: usize| b[i].w_axis.truncate();
-    let base = Quat::from_rotation_y(yaw);
-    let goal = to;
-    let blend = |i: usize| Quat::from_mat4(&from[i]).slerp(Quat::from_mat4(&goal[i]), t);
-    let pelvis = at(&from, 4).lerp(at(&goal, 4), t);
-    // Keep the spine and head rigid. Interpolating all ring centres
-    // independently shortens the torso halfway through a quarter turn.
-    let spine = blend(2);
-    let neck = pelvis + spine * Vec3::Y * 0.75;
-    let head = blend(0);
-    let mid = neck + head * Vec3::Y * (0.235 - 0.02 * t);
-    to[0] = avatar::frame(mid + head * Vec3::Y * 0.25, head);
-    to[1] = avatar::frame(mid - head * Vec3::Y * 0.25, head);
-    to[2] = avatar::frame(neck, spine);
-    to[3] = avatar::frame(pelvis.lerp(neck, 0.5), spine);
-    to[4] = avatar::frame(pelvis, blend(4));
-    let transverse = Quat::from_mat4(&from[2]).slerp(base, t);
-    for (i, side) in [(5, 1.), (8, -1.), (11, 1.), (14, -1.)] {
-        let leg = i >= 11;
-        let root = if leg { pelvis } else { neck }
-            + transverse
-                * Vec3::X
-                * side
-                * if leg {
-                    0.125
-                } else if slim {
-                    0.344
-                } else {
-                    0.375
-                };
-        let delay = if leg { 0.10 } else { 0. };
-        let f = ((k - delay) / (1. - delay)).clamp(0., 1.);
-        let f = f * f * (3. - 2. * f);
-        let mut end = at(&from, i + 2).lerp(at(&goal, i + 2), f);
-        let mut pole = at(&from, i + 1).lerp(at(&goal, i + 1), f);
-        let arc = (PI * f).sin();
-        if leg {
-            pole += base * Vec3::new(side * 0.10, 0.18, -0.36) * arc;
-            end.y += 0.038 * arc;
-        } else {
-            // Brace on the floor before releasing the hands to the sides.
-            end.y = (end.y - 0.33 * arc).max(0.135);
-            end += base * Vec3::new(side * 0.10, 0., -0.16) * arc;
-            pole += base * Vec3::new(side * 0.30, 0.07, 0.12) * arc;
-        }
-        let delta = end - root;
-        end = root + delta.normalize_or(Vec3::NEG_Y) * delta.length().clamp(0.13, 0.745);
-        let joint = crate::render::viewmodel_pass::solve_two_bone_ik(root, end, pole, 0.375, 0.375);
-        let local = transverse.inverse();
-        let rings = avatar::limb(local * root, local * joint, local * end);
-        for (dst, m) in to[i..i + 3].iter_mut().zip(rings) {
-            *dst = Mat4::from_quat(transverse) * m;
-        }
-        if leg {
-            let boot = Quat::from_mat4(&to[i + 2]).slerp(base, t);
-            to[i + 2] = avatar::frame(end, boot);
-        }
-    }
-    Box::new(to)
 }
 
 impl Actors {

@@ -23,6 +23,44 @@ pub fn front_surface(body: &Frames, zone: usize) -> Option<Mat4> {
 }
 
 fn receiver(body: &Frames, zone: usize) -> Option<Mat4> {
+    // In a prone or fallen pose the anatomical front may be against
+    // the floor. Find the exposed side of this rectangular cross-section.
+    if body[2].y_axis.y.abs() < 0.62 {
+        let i = match zone {
+            0 => 0,
+            1 => 2,
+            2 => 3,
+            3 => 9,
+            4 => 6,
+            5 => 15,
+            6 => 12,
+            _ => return None,
+        };
+        let (a, b) = (body[i], body[i + 1]);
+        let along = if zone == 0 { 0.31 } else { 0.52 };
+        let center = a.w_axis.truncate().lerp(b.w_axis.truncate(), along);
+        let up = (a.w_axis - b.w_axis).truncate().try_normalize()?;
+        if let Some(right) = up.cross(Vec3::NEG_Y).try_normalize() {
+            let back = right.cross(up);
+            let half = if zone == 0 { 4.5 / 16. } else { 2.25 / 16. };
+            let width = if matches!(zone, 1 | 2) {
+                4.25 / 16.
+            } else {
+                half
+            };
+            let rotation = Quat::from_mat4(&a).slerp(Quat::from_mat4(&b), along);
+            let local = rotation.inverse() * back;
+            let depth = 1.
+                / (local.x.abs() / width)
+                    .max(local.z.abs() / half)
+                    .max(1. / width);
+            let axes = glam::Mat3::from_cols(right, up, back);
+            return Some(Mat4::from_rotation_translation(
+                Quat::from_mat3(&axes),
+                center - back * depth,
+            ));
+        }
+    }
     if let Some(face) = front_surface(body, zone) {
         return Some(face);
     }
@@ -42,6 +80,53 @@ fn receiver(body: &Frames, zone: usize) -> Option<Mat4> {
         Quat::from_mat4(&a).slerp(Quat::from_mat4(&b), 0.52),
         center,
     ))
+}
+
+/// Lower the hips and hinge the spine before reaching. The ankles stay on
+/// their supports, and the head follows only part of the torso rotation.
+fn lower_to_patient(body: &mut Frames, point: Vec3, blend: f32) {
+    let old = *body;
+    let pos = |i: usize| old[i].w_axis.truncate();
+    let w = blend * super::ease((1.05 - point.y) / 0.55) * super::ease((pos(2).y - 0.58) / 0.3);
+    if w <= 0. {
+        return;
+    }
+    let lateral = point.x.clamp(-0.2, 0.2);
+    let hip = pos(4).lerp(Vec3::new(lateral * 0.25, 0.394, 0.034), w);
+    let old_spine = Quat::from_mat4(&old[2]);
+    let tilt = Quat::from_rotation_y(-lateral * 0.95) * Quat::from_rotation_x(-1.087);
+    let spine = old_spine.slerp(tilt, w);
+    let turn = spine * old_spine.inverse();
+    let neck = hip + spine * Vec3::Y * 0.75;
+    let head = Quat::from_mat4(&old[0]).slerp(Quat::from_rotation_x(-0.88), w);
+    let head_pos =
+        neck + (0.5 * (pos(0) + pos(1)) - pos(2)).lerp(head * Vec3::new(0., 0.215, -0.01), w);
+    body[0] = super::frame(head_pos + head * Vec3::Y * 0.25, head);
+    body[1] = super::frame(head_pos - head * Vec3::Y * 0.25, head);
+    body[2] = super::frame(neck, spine);
+    body[3] = super::frame(neck.lerp(hip, 0.5), spine);
+    body[4] = super::frame(
+        hip,
+        Quat::from_mat4(&old[4]).slerp(Quat::from_rotation_x(-0.35), w),
+    );
+    for i in [5, 8] {
+        let delta = neck + turn * (pos(i) - pos(2)) - pos(i);
+        for m in &mut body[i..i + 3] {
+            m.w_axis += delta.extend(0.);
+        }
+    }
+    for (i, side) in [(11, 1.), (14, -1.)] {
+        let root = hip + pos(i) - pos(4);
+        let ankle = pos(i + 2).lerp(Vec3::new(side * 0.18, 0.014, 0.095), w);
+        let pole = (pos(i + 1) - pos(i)).lerp(Vec3::new(side * 0.46, 0., -0.84), w);
+        let leg = super::bend(root, ankle, pole);
+        let mut rings = limb(root, leg.mid, leg.tip);
+        rings[2] = super::frame(
+            leg.tip,
+            Quat::from_mat4(&old[i + 2]).slerp(Quat::IDENTITY, w),
+        );
+        body[i..i + 3].copy_from_slice(&rings);
+    }
 }
 
 impl TreatmentMotion {
@@ -72,7 +157,17 @@ impl TreatmentMotion {
         let surface = receiver(body, usize::from(self.zone.wire_index()))?;
         let relative = Mat4::from_rotation_y(-yaw)
             * Mat4::from_rotation_translation(Quat::from_rotation_y(patient_yaw), delta.as_vec3());
-        let target = relative * surface;
+        let mut target = relative * surface;
+        // A supine patient can be approached from either side. Use the
+        // medic's transverse axis on the exposed plane, so the two cuffs
+        // never swap places when the patient is facing the other way.
+        if body[2].y_axis.y.abs() < 0.62 {
+            let back = target.z_axis.truncate().try_normalize()?;
+            if let Some(up) = back.cross(Vec3::NEG_X).try_normalize() {
+                target.x_axis = up.cross(back).extend(0.);
+                target.y_axis = up.extend(0.);
+            }
+        }
         target.is_finite().then_some(target)
     }
 
@@ -80,6 +175,7 @@ impl TreatmentMotion {
         if blend <= 0. {
             return;
         }
+        lower_to_patient(body, face.w_axis.truncate(), blend);
         let t = self.contact_phase();
         for (start, side) in [(5, 1.), (8, -1.)] {
             let Some(rings) = body.get_mut(start..start + 3) else {
@@ -87,7 +183,14 @@ impl TreatmentMotion {
             };
             let [a, mid, b] = rings else { continue };
             let shoulder = a.w_axis.truncate();
-            let x = if side > 0. {
+            let x = if face.z_axis.y < -0.65 {
+                let sign = face.x_axis.x.signum();
+                if side > 0. {
+                    sign * (self.dressing_x() * sign + 0.144).max(0.074)
+                } else {
+                    -sign * 0.243
+                }
+            } else if side > 0. {
                 self.dressing_x() - 0.144
             } else {
                 0.208
@@ -151,6 +254,107 @@ mod tests {
                         }
                         prev = Some(body);
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prone_patient_exposes_the_upper_surface_instead_of_the_floor() {
+        let skin = BaseMotion {
+            prone: 1.,
+            ..Default::default()
+        }
+        .solve(None);
+        let m = TreatmentMotion {
+            zone: BodyZone::Thorax,
+            item: MedItemKind::AsepticBandage,
+            other: true,
+            progress: 0.54,
+            weight: 1.,
+        };
+        let face = m.patient_face(&skin, DVec3::NEG_Z, 0., 0.).unwrap();
+        assert!(
+            face.w_axis.y > skin[2].w_axis.y && face.z_axis.y < -0.8,
+            "{face}"
+        );
+    }
+
+    #[test]
+    fn fallen_arm_does_not_cross_the_helpers_wrists() {
+        let patient = BaseMotion {
+            prone: 1.,
+            ..Default::default()
+        }
+        .solve(None);
+        for j in 0..24 {
+            for i in 20..81 {
+                let m = TreatmentMotion {
+                    zone: BodyZone::LeftArm,
+                    item: MedItemKind::AsepticBandage,
+                    other: true,
+                    progress: i as f32 / 100.,
+                    weight: 1.,
+                };
+                let mut face = m
+                    .patient_face(
+                        &patient,
+                        DVec3::NEG_Z,
+                        0.,
+                        j as f32 * std::f32::consts::TAU / 24.,
+                    )
+                    .unwrap();
+                face.w_axis = Vec3::new(0., 0.28, -0.79).extend(1.);
+                let body = BaseMotion::default().solve_with_patient(Some(m), Some(face));
+                let gap = body[7].w_axis.x - body[10].w_axis.x;
+                assert!(gap >= 0.26, "heading {j} phase {i} gap {gap}");
+            }
+        }
+    }
+
+    #[test]
+    fn lower_to_a_fallen_patient_without_stretching_or_floating() {
+        for slim in [false, true] {
+            for crouch in [0., 1.] {
+                let base = BaseMotion {
+                    slim,
+                    crouch,
+                    ..Default::default()
+                };
+                let face = Mat4::from_rotation_translation(
+                    Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
+                    Vec3::new(0.01, 0.28, -0.87),
+                );
+                let mut last: Option<Frames> = None;
+                for i in 0..=100 {
+                    let motion = TreatmentMotion {
+                        zone: BodyZone::Thorax,
+                        item: MedItemKind::AsepticBandage,
+                        other: true,
+                        progress: 0.54,
+                        weight: i as f32 / 100.,
+                    };
+                    let body = base.solve_with_patient(Some(motion), Some(face));
+                    if i == 100 {
+                        let target =
+                            face.transform_point3(Vec3::new(motion.dressing_x(), 0., -0.062));
+                        let gap = body[7].w_axis.truncate().distance(target);
+                        assert!(gap < 0.185, "wrist too far from dressing {gap}");
+                        assert!(body[2].w_axis.y < 0.94);
+                        assert!(body[13].w_axis.y.abs() < 0.03 && body[16].w_axis.y.abs() < 0.03);
+                    }
+                    for j in [5, 6, 8, 9, 11, 12, 14, 15] {
+                        assert!(
+                            (body[j].w_axis.distance(body[j + 1].w_axis) - 0.375).abs() < 0.0001
+                        );
+                    }
+                    if let Some(old) = last {
+                        for j in 0..17 {
+                            let d = body[j].w_axis.distance(old[j].w_axis);
+                            assert!(d < 0.05, "{i} {j} {d}");
+                        }
+                    }
+                    last = Some(body);
                 }
             }
         }

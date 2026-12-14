@@ -1,12 +1,14 @@
 mod assist;
+pub mod balance;
+pub mod fall;
 mod rig;
 mod space;
 mod surface;
 use crate::{BodyZone, MedItemKind};
-use glam::{Quat, Vec3};
 pub use assist::front_surface;
+use glam::{Quat, Vec3};
 pub use rig::*;
-pub use space::BodySpace;
+pub use space::{BodySpace, above_support};
 pub use surface::skin_contact;
 /// Deterministic local-space joints for a timed item action. Y up, forward -Z.
 /// The caller owns world-space rotation, action start tick and cancellation.

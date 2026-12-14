@@ -8,7 +8,7 @@ mod temporary;
 pub(super) use temporary::Stumble;
 #[cfg(test)]
 pub(super) fn starting_palette(p: Pose) -> super::avatar::Palette {
-    solver::Body::new(p, false, 0., None, Vec3::ZERO).palette()
+    solver::start(p, false, 0., None, Vec3::ZERO).palette()
 }
 mod terrain;
 use super::{
@@ -280,13 +280,13 @@ impl Bodies {
                 .map(u32::from)
                 .or_else(|| reaction(pending.cue, pose, id));
             let mut body =
-                solver::Body::new(pose, skin.slim, yaw, pattern, Vec3::from_array(c.impulse));
+                solver::start(pose, skin.slim, yaw, pattern, Vec3::from_array(c.impulse));
             if c.binding.is_some() {
                 body.follow_server_root(false);
             }
             let splatter = pending.cue.map(|cue| {
                 stain(&mut skin, cue);
-                let point = origin + body.contact(cue.zone, cue.side).as_dvec3();
+                let point = origin + body.contact(solver::zone(cue.zone), cue.side).as_dvec3();
                 drops(vfx, point, id);
                 point
             });
@@ -644,7 +644,7 @@ mod tests {
         use sector0_protocol::messages::{CorpsePostMortemUpdateMsg, NpcPosture};
         let world = Sector0ClientWorldState::default();
         let mut bodies = Bodies::default();
-        let mut body = solver::Body::new(Default::default(), false, 0., None, Vec3::ZERO);
+        let mut body = solver::start(Default::default(), false, 0., None, Vec3::ZERO);
         for _ in 0..500 {
             body.advance(0.01, |_| Some(0.));
         }

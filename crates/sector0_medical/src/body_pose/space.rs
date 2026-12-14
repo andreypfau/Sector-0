@@ -14,6 +14,25 @@ pub struct BodySpace {
 
 const AXES: [Vec3; 4] = [Vec3::NEG_X, Vec3::X, Vec3::NEG_Z, Vec3::Z];
 
+/// A slab or snow layer touching the soles is support, not a wall.
+/// Input heights are the local upper bounds of the voxel's collision boxes.
+pub fn above_support(feet_y: f64, cell_y: i32, mut tops: impl Iterator<Item = f32>) -> bool {
+    let floor = (feet_y - f64::from(cell_y)) as f32;
+    tops.any(|top| top > floor + 0.001)
+}
+
+#[test]
+fn slabs_and_stair_treads_only_block_above_the_soles() {
+    for h in [0.125_f32, 0.5, 0.875, 1.] {
+        let feet = -60. + f64::from(h);
+        assert!(!above_support(feet, -60, [h].into_iter()));
+        assert!(above_support(feet - 0.1, -60, [h].into_iter()));
+        assert!(above_support(feet, -59, [h].into_iter()));
+    }
+    assert!(above_support(-59.5, -60, [0.5, 1.].into_iter()));
+    assert!(!above_support(-59.5, -60, [].into_iter()));
+}
+
 impl BodySpace {
     pub fn sample(feet: DVec3, yaw: f32, solid: impl Fn(i32, i32, i32) -> bool) -> Self {
         if !feet.is_finite() || !yaw.is_finite() || feet.abs().max_element() > 32_000_000. {

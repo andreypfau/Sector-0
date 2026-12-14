@@ -1,6 +1,7 @@
 //! Server-side avatar samples for active treatments. The frames are relative
 //! to the feet and already include yaw. They do not replace movement bounds.
-use super::{MedicalRuntimeState, TickBrokenBlocks, is_block_solid};
+mod patient;
+use super::{MedicalRuntimeState, TickBrokenBlocks};
 use crate::weapon_plugin::PlayerStanceServerState;
 use bevy_ecs::prelude::{Entity, Query, Res, ResMut, Resource, Single, With};
 use mcrs_minecraft_block::definition::Blocks;
@@ -10,6 +11,8 @@ use mcrs_minecraft_engine_world::{
     session::Owner,
     world::{dimension::Dimension, storage::view::WorldView},
 };
+use mcrs_minecraft_volume::BlockVolume;
+use mcrs_voxel::BlockPos;
 use sector0_medical::body_pose::{
     BaseMotion, Frames, TimedTreatment, TreatmentMotion, front_obstruction,
 };
@@ -78,6 +81,7 @@ impl TreatmentFrame {
 pub struct TreatmentBodies {
     pub tick: u32,
     players: HashMap<u32, (TreatmentFrame, Frames)>,
+    falls: patient::Falls,
 }
 
 impl TreatmentBodies {
@@ -161,14 +165,30 @@ pub(super) fn sample(
 ) {
     let tick = runtime.sync_tick;
     bodies.tick = tick;
+    let view = world.get(*dimension);
+    let state = &mut *bodies;
+    state.falls.update(
+        tick,
+        &players,
+        &state.players,
+        view.as_ref().zip(blocks.as_deref()),
+        &broken,
+    );
     if runtime.holds.is_empty() && bodies.players.is_empty() {
         return;
     }
-    let view = world.get(*dimension);
-    let solid = |x, y, z| {
-        view.as_ref()
-            .zip(blocks.as_deref())
-            .is_some_and(|(v, b)| is_block_solid(v, b, Some(&broken.0), x, y, z))
+    let obstacle = |feet_y: f64, x, y, z| {
+        view.as_ref().zip(blocks.as_deref()).is_some_and(|(v, b)| {
+            !broken.0.contains(&[x, y, z])
+                && v.block(BlockPos::new(x, y, z)).is_ok_and(|id| {
+                    let shapes = b.0.shape(b.0.state(id).collision_shape);
+                    sector0_medical::body_pose::above_support(
+                        feet_y,
+                        y,
+                        shapes.iter().map(|b| b.max.y),
+                    )
+                })
+        })
     };
     let poses: HashMap<_, _> = players
         .iter()
@@ -215,20 +235,31 @@ pub(super) fn sample(
             }
             (prev.session, task, prev.patient, Some(stop))
         };
-        let mut frame = TreatmentFrame::at(feet, yaw, pitch, stance, task, tick, solid);
+        let mut frame = TreatmentFrame::at(feet, yaw, pitch, stance, task, tick, |x, y, z| {
+            obstacle(feet.y, x, y, z)
+        });
         frame.patient = patient;
         frame.stop = stop;
         frame.motion = task.sample(tick, 0., stop);
         if frame.motion.assists_player()
-            && let Some(&(pos, yaw, pitch, stance, true)) = patient.and_then(|id| poses.get(&id))
+            && let Some(id) = patient
+            && let Some(&(pos, yaw, pitch, stance, awake)) = poses.get(&id)
         {
-            // Compute independently from the patient's own aid target, so
-            // simultaneous treatments cannot depend on query iteration order.
-            let base = TreatmentFrame::at(pos, yaw, pitch, stance, task, tick, solid).base;
-            let body = BaseMotion { yaw: 0., ..base }.solve(None);
-            frame.face = frame
-                .motion
-                .patient_face(&body, pos - feet, frame.base.yaw, base.yaw);
+            if let Some(skin) = bodies.falls.frames(id) {
+                frame.face = frame
+                    .motion
+                    .patient_face(&skin, pos - feet, frame.base.yaw, 0.);
+            } else if awake {
+                // Simultaneous treatments must not depend on query iteration order.
+                let base = TreatmentFrame::at(pos, yaw, pitch, stance, task, tick, |x, y, z| {
+                    obstacle(pos.y, x, y, z)
+                })
+                .base;
+                let body = BaseMotion { yaw: 0., ..base }.solve(None);
+                frame.face = frame
+                    .motion
+                    .patient_face(&body, pos - feet, frame.base.yaw, base.yaw);
+            }
         }
         let _sampled = bodies.store(actor, session, frame);
         #[cfg(debug_assertions)]
@@ -244,7 +275,7 @@ pub(super) fn sample(
             };
             let data = serde_json::json!({"actor":actor,"session":session, "weight":frame.motion.weight, "patient":frame.patient, "progress":frame.motion.progress,
                 "tick":tick,"start":task.started_tick,"elapsed":task.elapsed_ticks(tick),
-                "duration":task.duration_ticks,"stance":stance.wire_tag(),"wall":frame.base.wall,
+                "face":frame.face.map(|f| f.to_cols_array()),"duration":task.duration_ticks,"stance":stance.wire_tag(),"wall":frame.base.wall,
                 "standard":points(false),"slim":points(true)});
             let label = if stop.is_some() {
                 "S0_RELEASE"

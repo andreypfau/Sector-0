@@ -83,7 +83,9 @@ impl Fallen {
             return;
         }
         match hit.effect {
-            Effect::Cue(zone, side) if !self.cover.protects(zone) => self.body.twitch(zone, side),
+            Effect::Cue(zone, side) if !self.cover.protects(zone) => {
+                self.body.twitch(super::solver::zone(zone), side)
+            }
             Effect::Kick(v) => self.body.kick(v),
             _ => {}
         }

@@ -2,7 +2,9 @@
 //! an elbow or knee, so even deep bends cannot open a seam in the sleeve.
 use super::{BakedGeoMesh, GeoVertex};
 use glam::Vec3;
-pub(super) use sector0_medical::body_pose::{Frames as Palette, RINGS, frame, limb};
+#[cfg(test)]
+pub(super) use sector0_medical::body_pose::RINGS;
+pub(super) use sector0_medical::body_pose::{Frames as Palette, frame, limb};
 
 pub(super) fn skin_mesh(slim: bool) -> BakedGeoMesh {
     visible_skin(slim, None)

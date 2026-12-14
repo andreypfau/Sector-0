@@ -1,18 +1,13 @@
 //! A temporary loss of balance belongs to the living avatar. The server
 //! still owns position and recovery, so there is no second entity or corpse.
 use super::super::avatar::Palette;
-use super::{ColumnStore, Pose, Sector0ClientWorldState, npc, solver, terrain};
+use super::{ColumnStore, Pose, Sector0ClientWorldState, solver, terrain};
 use glam::{DVec3, Vec3};
 use mcrs_minecraft_block::definition::Blocks;
 use sector0_protocol::messages::LifeStateKind;
 
 #[derive(Default)]
-pub(in crate::render::geo_gbuffer) struct Stumble(Option<Box<Motion>>);
-
-struct Motion {
-    body: solver::Body,
-    recovery: Option<(Palette, f32)>,
-}
+pub(in crate::render::geo_gbuffer) struct Stumble(sector0_medical::body_pose::balance::Balance);
 
 impl Stumble {
     pub fn state(world: &Sector0ClientWorldState, id: u32) -> (u8, Vec3) {
@@ -38,15 +33,11 @@ impl Stumble {
     }
 
     pub fn active(&self) -> bool {
-        self.0.is_some()
+        self.0.active()
     }
 
     pub fn palette(&self, yaw: f32, slim: bool) -> Option<Box<Palette>> {
-        let m = self.0.as_ref()?;
-        Some(match m.recovery {
-            Some((from, k)) => npc::recovery(from, k, yaw, slim),
-            None => Box::new(m.body.palette()),
-        })
+        self.0.palette(yaw, slim)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -60,42 +51,23 @@ impl Stumble {
         dt: f32,
         terrain: Option<(&ColumnStore, &Blocks)>,
     ) {
-        let (phase, impulse) = state;
-        let dt = dt.clamp(0., 0.1);
-        if phase == 1 {
-            if let Some(m) = self.0.as_mut() {
-                if let Some((from, k)) = m.recovery.take() {
-                    m.body.resume_at(&npc::recovery(from, k, yaw, slim));
-                    if impulse.is_finite() {
-                        m.body.kick(impulse);
-                    }
-                }
-            } else {
-                let mut body = solver::Body::new(pose, slim, yaw, None, impulse);
-                body.follow_server_root(false);
-                self.0 = Some(Box::new(Motion {
-                    body,
-                    recovery: None,
-                }));
-            }
-            if let Some(m) = self.0.as_mut()
-                && let Some((cols, blocks)) = terrain
-            {
+        self.0.advance(
+            state,
+            yaw,
+            slim,
+            dt,
+            || solver::start(pose, slim, yaw, None, state.1),
+            |body, dt| {
+                let Some((cols, blocks)) = terrain else {
+                    return;
+                };
                 let mut solids = Vec::new();
-                terrain::collect(cols, blocks, pos, m.body.bounds(dt), &mut solids);
+                terrain::collect(cols, blocks, pos, body.bounds(dt), &mut solids);
                 if !solids.is_empty() {
-                    m.body.advance_on(dt, &solids);
+                    body.advance_on(dt, &solids);
                 }
-            }
-        } else if let Some(m) = self.0.as_mut() {
-            let (_, k) = m.recovery.get_or_insert_with(|| (m.body.palette(), 0.));
-            // Match the server's 1.1 s rise. If healing skipped the rise
-            // message, leave the last pose smoothly instead of snapping.
-            *k = (*k + dt / if phase == 2 { 1.1 } else { 0.35 }).min(1.);
-            if *k >= 1. && phase != 2 {
-                self.0 = None;
-            }
-        }
+            },
+        );
     }
 }
 
@@ -131,7 +103,14 @@ mod tests {
             assert!((first[i].w_axis - expected[i].w_axis).length() < 0.001);
         }
         for _ in 0..15 {
-            s.0.as_mut().unwrap().body.advance(0.1, |_| Some(0.));
+            s.0.advance(
+                (1, Vec3::ZERO),
+                0.,
+                false,
+                0.1,
+                || unreachable!(),
+                |body, dt| body.advance(dt, |_| Some(0.)),
+            );
         }
         advance(&mut s, 1, 0.);
         assert!(s.palette(0., false).unwrap()[2].w_axis.y < 0.65);
