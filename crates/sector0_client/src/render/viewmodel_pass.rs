@@ -141,10 +141,52 @@ pub(crate) fn compute_viewmodel_light(
     } else {
         0.0
     };
-    let indoor_dim = 0.24 + 0.76 * sky;
-    let combined = (day * indoor_dim).max(block * 0.92);
+    // Match hdr_lighting.wgsl nonlinear sky^2 attenuation and block^1.7 torch falloff.
+    let sky_term = day * (0.20 + 0.80 * sky * sky);
+    let torch_term = block.powf(1.7) * 0.92;
+    let combined = sky_term.max(torch_term);
     let floor = if ui_focus { 0.42 } else { 0.14 };
     combined.clamp(floor, 1.0)
+}
+
+/// Applies warm block-light coloration to 1P hands and weapons when voxel torchlight dominates
+/// local sky illumination, keeping outdoor daylight and interactive UI neutral.
+#[must_use]
+pub(crate) fn compute_viewmodel_tint(
+    daylight: f32,
+    sky_light_01: f32,
+    block_light_01: f32,
+    ui_focus: bool,
+) -> [f32; 3] {
+    if ui_focus {
+        return [1.0, 1.0, 1.0];
+    }
+    let day = if daylight.is_finite() {
+        daylight.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let sky = if sky_light_01.is_finite() {
+        sky_light_01.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let block = if block_light_01.is_finite() {
+        block_light_01.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let torch_term = block.powf(1.7) * 0.92;
+    if torch_term <= 0.01 {
+        return [1.0, 1.0, 1.0];
+    }
+    let sky_term = day * (0.20 + 0.80 * sky * sky);
+    let warm = (torch_term / (torch_term + sky_term * 1.15 + 0.04)).clamp(0.0, 1.0);
+    [
+        1.0 + 0.22 * warm,
+        1.0 - 0.16 * warm,
+        1.0 - 0.50 * warm,
+    ]
 }
 
 #[derive(Resource, Default)]
@@ -1883,20 +1925,37 @@ fn draw_viewmodel_1p(
     let daylight = sky.as_deref().map_or(1.0, |sky| {
         super::atmosphere::field_daylight(sky.uniform.angles[0], sky.uniform.sky_light[3])
     });
+    let ui_focus = radio.is_some() || tray.is_some();
     let vm_light = compute_viewmodel_light(
         daylight,
         extracted.0.local_sky_light,
         extracted.0.local_block_light,
-        radio.is_some() || tray.is_some(),
+        ui_focus,
+    );
+    let vm_tint = compute_viewmodel_tint(
+        daylight,
+        extracted.0.local_sky_light,
+        extracted.0.local_block_light,
+        ui_focus,
     );
     for (slot, (key, model_mat, tint, flags)) in draw_list.iter().enumerate() {
         let clip_from_model = proj * *model_mat;
         let normal_mat = Mat4::from_mat3(glam::Mat3::from_mat4(*model_mat).inverse().transpose());
+        let tint_emissive = if field && flags[1] >= 0.0 && flags[1] <= 0.5 {
+            [
+                tint[0] * vm_tint[0],
+                tint[1] * vm_tint[1],
+                tint[2] * vm_tint[2],
+                tint[3],
+            ]
+        } else {
+            *tint
+        };
         let u = ViewmodelUniforms {
             clip_from_model: clip_from_model.to_cols_array_2d(),
             normal_from_model: normal_mat.to_cols_array_2d(),
             sun_dir_light: [0.35, 0.85, 0.40, if field { vm_light } else { 0.92 }],
-            tint_emissive: *tint,
+            tint_emissive,
             flags: [
                 flags[0],
                 flags[1],
@@ -2422,5 +2481,26 @@ mod tests {
         assert!(indoor_torch >= 0.80, "indoor torchlight={indoor_torch}");
         assert!(dark_ui >= 0.40, "interactive radio/workbench floor={dark_ui}");
         assert!(nan_safe.is_finite() && (0.14..=1.0).contains(&nan_safe));
+    }
+
+    #[test]
+    fn viewmodel_torchlight_applies_warm_tint_and_nonlinear_falloff() {
+        let out_tint = compute_viewmodel_tint(1.0, 1.0, 0.0, false);
+        let dark_tint = compute_viewmodel_tint(1.0, 0.0, 0.0, false);
+        let torch_tint = compute_viewmodel_tint(1.0, 0.0, 11.0 / 15.0, false);
+        let ui_tint = compute_viewmodel_tint(1.0, 0.0, 14.0 / 15.0, true);
+        let mid_torch_l = compute_viewmodel_light(1.0, 0.0, 11.0 / 15.0, false);
+
+        assert_eq!(out_tint, [1.0, 1.0, 1.0]);
+        assert_eq!(dark_tint, [1.0, 1.0, 1.0]);
+        assert_eq!(ui_tint, [1.0, 1.0, 1.0]);
+        assert!(
+            torch_tint[0] > 1.08 && torch_tint[2] < 0.78 && torch_tint[0] > torch_tint[2] * 1.4,
+            "indoor torch must apply warm tint matching world block_glow: {torch_tint:?}"
+        );
+        assert!(
+            mid_torch_l < 0.62,
+            "3-block torch must dim noticeably below outdoor midday: {mid_torch_l}"
+        );
     }
 }
