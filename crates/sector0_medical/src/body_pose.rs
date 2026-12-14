@@ -58,7 +58,79 @@ fn bend(root: Vec3, goal: Vec3, pole: Vec3) -> Limb {
     }
 }
 
+/// Two turns around the four faces of a block-style limb. The renderer and
+/// arm solver use the same path, including the direction on mirrored limbs.
+#[derive(Clone, Copy, Debug)]
+pub struct Winding {
+    pub corner: Vec3,
+    pub along: f32,
+}
+
+impl Winding {
+    pub const EDGES: usize = 8;
+    pub fn progress(t: f32) -> f32 {
+        // Short ease-in/out with a nearly constant speed through both passes.
+        let u = unit((t - 0.22) / 0.62);
+        let ramp = u.min(1. - u);
+        let d = if ramp < 0.12 {
+            ramp * ramp / 0.24
+        } else {
+            ramp - 0.06
+        };
+        if u < 0.5 { d / 0.88 } else { 1. - d / 0.88 }
+    }
+
+    pub fn at(zone: BodyZone, progress: f32) -> Self {
+        let p = unit(progress);
+        let turn = p * Self::EDGES as f32;
+        let mirror = if matches!(zone, BodyZone::LeftArm | BodyZone::LeftLeg) {
+            1.
+        } else {
+            -1.
+        };
+        let u = turn.fract() * 2. - 1.;
+        let (x, z) = match turn as u8 % 4 {
+            0 => (1., u),
+            1 => (-u, 1.),
+            2 => (-1., -u),
+            _ => (u, -1.),
+        };
+        let leg = matches!(zone, BodyZone::LeftLeg | BodyZone::RightLeg);
+        Self {
+            corner: Vec3::new(mirror * x, 0., z),
+            along: if leg {
+                0.53 - 0.34 * p
+            } else {
+                0.75 - 0.52 * p
+            },
+        }
+    }
+}
+
+impl Limb {
+    /// Parallel transport the section through the joint. The skin and
+    /// bandage share these frames even for a sharply flexed elbow.
+    pub fn rotations(self) -> [Quat; 3] {
+        let u = (self.mid - self.root).normalize_or(Vec3::NEG_Y);
+        let v = (self.tip - self.mid).normalize_or(u);
+        let upper = Quat::from_rotation_arc(Vec3::NEG_Y, u);
+        let lower = Quat::from_rotation_arc(u, v) * upper;
+        [upper, upper.slerp(lower, 0.5), lower]
+    }
+}
+
 impl TreatmentMotion {
+    pub fn sleeve_offset(self, prone: f32, wall: f32) -> Vec3 {
+        if self.item == MedItemKind::AsepticBandage
+            && !self.other
+            && matches!(self.zone, BodyZone::LeftArm | BodyZone::RightArm)
+        {
+            Vec3::new(0., -0.165, -0.158) * (1. - unit(wall)) * (1. - unit(prone))
+        } else {
+            Vec3::ZERO
+        }
+    }
+
     pub fn sample(self, crouching: f32, prone: f32, slim: bool) -> TreatmentPose {
         self.sample_in_space(crouching, prone, slim, 0.)
     }
@@ -99,9 +171,11 @@ impl TreatmentMotion {
         } else {
             0.
         };
+        let winding = self.item == AsepticBandage && !self.other;
+        let knee_bend = if winding && legs { 0.083 } else { 0. };
         let hip = Vec3::new(
             -side * lower * 0.045,
-            0.753 - 0.19 * crouch - 0.21 * lower * (1. - crouch),
+            0.753 - 0.19 * crouch - 0.21 * lower * (1. - crouch) - knee_bend,
             0.11 * crouch + 0.12 * lower,
         );
         let tuck = unit(wall);
@@ -115,9 +189,21 @@ impl TreatmentMotion {
             .lerp(Vec3::new(0., 0.19, 0.38), prone);
         let lean = -0.07 - 0.16 * crouch - lower * (0.95 - 0.12 * crouch);
         let lean = lean + ((if legs { -0.23 } else { -0.12 }) - lean) * tuck;
-        let spine = Quat::from_rotation_x(lean + (-1.47 - lean) * prone);
+        let reach = if winding && arms {
+            -side * 0.3 * (1. - tuck) * (1. - prone)
+        } else {
+            0.
+        };
+        let tilt = -side * knee_bend * (1. - tuck) * (1. - prone);
+        let spine = Quat::from_rotation_z(tilt)
+            * Quat::from_rotation_x(lean + (-1.47 - lean) * prone)
+            * Quat::from_rotation_y(reach);
         let neck = pelvis + spine * Vec3::Y * 0.75;
-        let look = Quat::from_rotation_x(-0.2 - (0.6 - 0.32 * tuck) * lower - 0.55 * prone);
+        let look = Quat::from_rotation_x(if winding && arms {
+            -0.03 - 0.72 * prone
+        } else {
+            -0.2 - (0.6 - 0.32 * tuck) * lower - 0.55 * prone
+        });
         let foot = |x: f32| {
             let forward = if x == side && legs { 0.29 } else { 0. };
             let goal = Vec3::new(0.14 * x, 0.014, -forward)
@@ -137,8 +223,23 @@ impl TreatmentMotion {
             right_leg.mid
         };
         let span = if slim { 0.33 } else { 0.37 };
+        // Let the shoulders roll forward and down as the player presents the
+        // sleeve. Winding up at neck height would intersect the chin.
+        let working = neck + self.sleeve_offset(prone, tuck);
+        let shoulder_of = |x: f32| working + spine * Vec3::X * (x * span);
+        let path = Winding::at(self.zone, Winding::progress(t));
+        let sleeve = if winding && arms {
+            // Present the forearm diagonally across the chest so the working
+            // wrist can reach the far side without stretching the shoulder.
+            let shoulder = shoulder_of(side);
+            let mut wrist = working + Vec3::new(-side * 0.056, -0.25, -0.465);
+            wrist.z = wrist.z.max(-0.98 + 0.9 * tuck);
+            Some(bend(shoulder, wrist, Vec3::new(side * 0.16, -1., 0.)))
+        } else {
+            None
+        };
         let hand = |x: f32| {
-            let shoulder = neck + Vec3::X * (x * span);
+            let shoulder = shoulder_of(x);
             let held_side = x == side;
             let goal = if self.other {
                 neck + Vec3::new(0.15 * x, -0.22 + 0.04 * s * x, -0.57 - 0.04 * c * x)
@@ -149,6 +250,27 @@ impl TreatmentMotion {
                 } else {
                     neck + Vec3::new(-0.18, -0.29, -0.47)
                 }
+            } else if let Some(raised) = sleeve {
+                if held_side {
+                    raised.tip
+                } else {
+                    let [_, elbow, wrist] = raised.rotations();
+                    let around = (elbow * path.corner).lerp(wrist * path.corner, path.along);
+                    let axis = (raised.tip - raised.mid).normalize_or(Vec3::NEG_Y);
+                    let radial = (around - axis * around.dot(axis)).normalize_or(Vec3::X * x);
+                    raised.mid.lerp(raised.tip, path.along) + radial * 0.25
+                }
+            } else if winding && legs {
+                let shin = if left_side { left_leg } else { right_leg };
+                let axis = (shin.tip - shin.mid).normalize_or(Vec3::NEG_Y);
+                let front = axis.cross(Vec3::X).normalize_or(Vec3::Z);
+                // Both hands take the cloth at the middle of the front and
+                // back faces. The free hand stays outside the opposite edge.
+                let side_reach = (path.corner.x * x).max(0.);
+                let contact = shin.mid.lerp(shin.tip, path.along);
+                contact
+                    + Vec3::X * x * (0.132 + 0.092 * side_reach)
+                    + front * (0.184 * path.corner.z)
             } else if arms {
                 if held_side {
                     neck + Vec3::new(0.035 * side, -0.24, -0.64)
@@ -183,11 +305,12 @@ impl TreatmentMotion {
                     -0.028 + 0.023 * s * x * side,
                     -0.48 - 0.09 * c * x * side,
                 );
-            bend(
-                shoulder,
-                goal.lerp(low, prone),
-                Vec3::new(x * 0.52, -1. + prone, 0.22),
-            )
+            let pole = if sleeve.is_some() && held_side {
+                Vec3::new(x * 0.16, -1., 0.).lerp(Vec3::X * x, prone)
+            } else {
+                Vec3::new(x * 0.52, -1. + prone, 0.22)
+            };
+            bend(shoulder, goal.lerp(low, prone), pole)
         };
         TreatmentPose {
             blend,
@@ -199,7 +322,11 @@ impl TreatmentMotion {
             left: hand(-1.),
             right_leg,
             left_leg,
-            tool_right: !arms || left_side,
+            tool_right: if winding && legs {
+                path.corner.x >= 0.
+            } else {
+                !arms || left_side
+            },
         }
     }
 }
@@ -262,6 +389,89 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn roll_passes_between_both_hands_and_advances_up_the_shin() {
+        for zone in [BodyZone::LeftLeg, BodyZone::RightLeg] {
+            let mut passes = 0;
+            let mut previous = None;
+            let mut highest = 0_f32;
+            let mut lowest = 1_f32;
+            for step in 22..=84 {
+                let pose = action(zone, step as f32 * 0.01).sample(0., 0., false);
+                let leg = if zone == BodyZone::LeftLeg {
+                    pose.left_leg
+                } else {
+                    pose.right_leg
+                };
+                let wrist = if pose.tool_right {
+                    pose.right.tip
+                } else {
+                    pose.left.tip
+                };
+                let along = (wrist - leg.mid).dot((leg.tip - leg.mid).normalize()) / 0.375;
+                highest = highest.max(along);
+                lowest = lowest.min(along);
+                if previous.is_some_and(|p| p != pose.tool_right) {
+                    passes += 1;
+                }
+                previous = Some(pose.tool_right);
+                assert!(pose.left.tip.distance(pose.right.tip) > 0.21);
+            }
+            assert!(passes >= 4, "one hand held the roll: {passes}");
+            assert!(highest > 0.33 && lowest < 0.24, "{lowest} {highest}");
+        }
+    }
+
+    #[test]
+    fn working_wrist_goes_around_the_raised_sleeve_without_crossing_its_axis() {
+        for slim in [false, true] {
+            for crouch in [0., 1.] {
+                let mut last: Option<Vec3> = None;
+                let mut angle = 0.;
+                for step in 0..=120 {
+                    let p = action(BodyZone::LeftArm, 0.22 + 0.62 * step as f32 / 120.)
+                        .sample(crouch, 0., slim);
+                    let axis = (p.left.tip - p.left.mid).normalize();
+                    let delta = p.right.tip - p.left.mid;
+                    let radius = delta - axis * delta.dot(axis);
+                    assert!(radius.length() > 0.193, "{step} radius {}", radius.length());
+                    let radial = radius.normalize();
+                    if let Some(v) = last {
+                        angle += axis.dot(v.cross(radial)).atan2(v.dot(radial));
+                    }
+                    last = Some(radial);
+                }
+                assert!(
+                    (angle.abs() - std::f32::consts::TAU * 2.).abs() < 0.2,
+                    "angle {angle}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wrapping_hands_clear_the_face_in_the_observer_view() {
+        for slim in [false, true] {
+            for zone in [BodyZone::LeftArm, BodyZone::RightArm] {
+                for crouch in [0., 1.] {
+                    for step in 0..=120 {
+                        let p =
+                            action(zone, 0.22 + step as f32 / 120. * 0.62).sample(crouch, 0., slim);
+                        let head = p.neck + p.look * Vec3::new(0., 0.215, -0.01);
+                        for hand in [p.left, p.right] {
+                            let in_face = p.look.inverse() * (hand.tip - head);
+                            let gap = (in_face.abs() - Vec3::splat(0.25)).max(Vec3::ZERO).length();
+                            assert!(
+                                gap >= 0.15,
+                                "{zone:?} step {step}, face clearance {gap} at {in_face:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn arm_reaches_out_and_leg_uses_two_hands() {
         let arm = action(BodyZone::LeftArm, 0.5).sample(0., 0., false);

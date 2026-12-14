@@ -1200,6 +1200,19 @@ fn load_geo_asset(
     } else if let Some(id) = spec_id.strip_prefix("medicine:") {
         sector0_medical::MedItemKind::from_item_id(id)?;
         (assets_root.join("medical").join(id), id)
+    } else if spec_id == medicine::wrap::KEY {
+        let path = assets_root.join("medical/_overlays/applied_bandage_wrap.png");
+        let texture = image::open(path).ok()?.to_rgba8();
+        return upload_geo_asset(
+            device,
+            queue,
+            texture_layout,
+            sampler,
+            spec_id,
+            medicine::wrap::mesh(),
+            VehicleBoneRoles::default(),
+            texture,
+        );
     } else if let Some(id) = spec_id.strip_prefix("dressing:") {
         (assets_root.join("medical/_overlays"), id)
     } else if let Some(id) = spec_id.strip_prefix("item:") {

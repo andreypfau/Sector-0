@@ -167,8 +167,17 @@ impl PeerDraw {
                 {
                     return;
                 }
-                let anchor = super::medicine::layer_frame(body, zone, key, w, self.skin.slim);
-                push(key, 0x5100_0000 + ((zone as u32) << 24), root * anchor, &[]);
+                let id = 0x5100_0000 + ((zone as u32) << 24);
+                if key == super::medicine::wrap::KEY {
+                    if let Some(strip) =
+                        super::medicine::wrap::frames(body, zone, w, self.skin.slim)
+                    {
+                        push(key, id, root, &strip);
+                    }
+                } else {
+                    let anchor = super::medicine::layer_frame(body, zone, key, w, self.skin.slim);
+                    push(key, id, root * anchor, &[]);
+                }
             });
             let neck = body[1];
             if let Some(local) = &self.local {

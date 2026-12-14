@@ -387,15 +387,7 @@ pub(super) fn extract(
             // The same mesh and prop are visible to the observer. Only omit
             // the head and keep the near plane clear during the forward bend.
             draw.skin.key.push_str(":arms");
-            let blend = action
-                .motion
-                .sample(pose.crouch, pose.prone, draw.skin.slim)
-                .blend;
-            let offset = Vec3::new(
-                0.,
-                0.,
-                0.39 * (1. - blend) + 0.045 * blend + 0.36 * pose.prone,
-            );
+            let offset = action.eye_offset(pose, draw.skin.slim);
             draw.pos =
                 (body.pos + (Quat::from_rotation_y(body.yaw) * offset).as_dvec3()).to_array();
             out.push(draw);

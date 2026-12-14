@@ -10,17 +10,13 @@ pub(super) fn frame(center: Vec3, rot: Quat) -> Mat4 {
 }
 
 pub(super) fn limb(a: Vec3, b: Vec3, c: Vec3) -> [Mat4; 3] {
-    // Parallel transport the section instead of rebuilding its orientation
-    // from a world axis at the pole. Upright bind pose points down.
-    let u = (b - a).try_normalize().unwrap_or(Vec3::NEG_Y);
-    let v = (c - b).try_normalize().unwrap_or(u);
-    let upper = Quat::from_rotation_arc(Vec3::NEG_Y, u);
-    let lower = Quat::from_rotation_arc(u, v) * upper;
-    [
-        frame(a, upper),
-        frame(b, upper.slerp(lower, 0.5)),
-        frame(c, lower),
-    ]
+    let [upper, joint, lower] = sector0_medical::body_pose::Limb {
+        root: a,
+        mid: b,
+        tip: c,
+    }
+    .rotations();
+    [frame(a, upper), frame(b, joint), frame(c, lower)]
 }
 
 pub(super) fn skin_mesh(slim: bool) -> BakedGeoMesh {

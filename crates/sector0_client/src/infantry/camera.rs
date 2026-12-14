@@ -88,7 +88,7 @@ pub(super) fn treatment_view(
     let u = (t / 0.23).min((1. - t) / 0.2).clamp(0., 1.);
     let w = u * u * (3. - 2. * u) * weight.clamp(0., 1.) * (1. + eye_offset).clamp(0., 1.);
     let (to, drop) = match zone {
-        5 | 6 => (59., 0.26),
+        5 | 6 => (71., 0.28),
         3 | 4 => (31., 0.025),
         2 => (38., 0.028),
         _ => (18., 0.0),
@@ -99,6 +99,36 @@ pub(super) fn treatment_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knee_and_wrap_are_framed_at_eye_level_without_an_instant_camera_snap() {
+        use sector0_medical::{BodyZone, MedItemKind, body_pose::TreatmentMotion};
+        for zone in [BodyZone::RightLeg, BodyZone::LeftLeg] {
+            for t in [0.26, 0.44, 0.61, 0.78] {
+                let pose = TreatmentMotion {
+                    zone,
+                    item: MedItemKind::AsepticBandage,
+                    progress: t,
+                    weight: 1.,
+                    other: false,
+                }
+                .sample(0., 0., false);
+                let leg = if zone == BodyZone::RightLeg {
+                    pose.right_leg
+                } else {
+                    pose.left_leg
+                };
+                let (angle, drop) = treatment_view(zone.wire_index(), 0., t, 1., 0.);
+                for point in [leg.mid, leg.mid.lerp(leg.tip, 0.45)] {
+                    let sight = (1.62 - drop - point.y).atan2(-point.z - 0.045).to_degrees();
+                    assert!((sight - angle).abs() < 11., "{angle} vs {sight}");
+                }
+            }
+        }
+        let start = treatment_view(6, 0., 0.005, 1., 0.);
+        assert!(start.0 < 0.25 && start.1 < 0.001);
+        assert_eq!(treatment_view(6, 0., 1., 1., 0.), (0., 0.));
+    }
 
     #[test]
     fn treatment_camera_respects_manual_downward_look_and_cancel() {
