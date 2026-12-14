@@ -2588,21 +2588,23 @@ fn process_qa_requests(
                     Err(e) => qa_err(e),
                 }
             }
-            // Chat runs in PreUpdate, inventory in Update. Queue a complete
-            // tap for the next input pass so both see the native key event.
+            // The HUD toggle can run before this system in Update. Send a
+            // complete native tap through the next input pass just like chat.
             QaCommand::InjectKey { key, shift: false }
-                if extra.pose_probe.is_some() && matches!(key.as_str(), "CHAT" | "INVENTORY") =>
+                if key.eq_ignore_ascii_case("F1")
+                    || (extra.pose_probe.is_some()
+                        && matches!(key.as_str(), "CHAT" | "INVENTORY")) =>
             {
-                let (key_code, letter) = if key == "CHAT" {
-                    (KeyCode::KeyT, "t")
-                } else {
-                    (KeyCode::KeyE, "e")
+                let (key_code, logical_key) = match key.as_str() {
+                    "CHAT" => (KeyCode::KeyT, Key::Character("t".into())),
+                    "INVENTORY" => (KeyCode::KeyE, Key::Character("e".into())),
+                    _ => (KeyCode::F1, Key::F1),
                 };
                 if let Some((window, _, _)) = extra.primary_win.iter().next() {
                     for state in [ButtonState::Pressed, ButtonState::Released] {
                         extra.key_events.write(KeyboardInput {
                             key_code,
-                            logical_key: Key::Character(letter.into()),
+                            logical_key: logical_key.clone(),
                             state,
                             text: None,
                             repeat: false,
