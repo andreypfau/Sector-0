@@ -4,6 +4,7 @@
 )]
 
 pub mod armor_hook;
+pub mod body_pose;
 pub mod damage;
 pub mod metabolism;
 pub mod treatment;

@@ -9173,6 +9173,9 @@ version = "0.1.0"
 [[package]]
 name = "sector0_medical"
 version = "0.1.0"
+dependencies = [
+ "glam 0.30.10",
+]
 
 [[package]]
 name = "sector0_protocol"
