@@ -1,6 +1,7 @@
 mod environment;
 mod listener;
 mod propagation;
+pub mod qa_mix;
 mod steps;
 
 use mcrs_minecraft_block::definition::Blocks;
@@ -417,6 +418,9 @@ pub struct AudioMetrics {
     /// Average time in the room effect per 10 ms of audio.
     pub room_dsp_us: f32,
     pub backend_ready: bool,
+    /// Mono samples accepted by the mixer, distinct from received UDP frames.
+    pub pcm_submitted: u64,
+    pub pcm_skipped: u64,
     pub sounds_played_total: u64,
     pub fall_sounds_started: u64,
     pub last_fall_sound: Option<&'static str>,
@@ -483,7 +487,11 @@ impl Plugin for Sector0AudioPlugin {
             tracing::info!("sector0 audio initialized in muted mode");
             None
         } else {
-            match AudioManager::<DefaultBackend>::new(AudioManagerSettings::default()) {
+            let mut settings = AudioManagerSettings::default();
+            if let Some(probe) = app.world().get_resource::<qa_mix::Probe>() {
+                settings.main_track_builder.add_built_effect(probe.effect());
+            }
+            match AudioManager::<DefaultBackend>::new(settings) {
                 Ok(mgr) => {
                     metrics.backend_ready = true;
                     tracing::info!("kira audio backend initialized");
@@ -1548,10 +1556,19 @@ fn drain_sound_requests(
             settings: StaticSoundSettings::new().volume(Decibels(linear_gain_to_db(pcm.gain))),
             slice: None,
         };
-        if let Some(mgr) = audio.manager.as_mut() {
-            let _ = mgr.play(data);
+        let count = pcm.samples.len() as u64;
+        match audio.manager.as_mut().map(|mgr| mgr.play(data)) {
+            Some(Ok(_)) => {
+                metrics.pcm_submitted = metrics.pcm_submitted.saturating_add(count);
+                metrics.sounds_played_total = metrics.sounds_played_total.saturating_add(1);
+            }
+            other => {
+                metrics.pcm_skipped = metrics.pcm_skipped.saturating_add(count);
+                if let Some(Err(err)) = other {
+                    metrics.last_error = Some(err.to_string());
+                }
+            }
         }
-        metrics.sounds_played_total = metrics.sounds_played_total.saturating_add(1);
     }
 }
 

@@ -513,6 +513,13 @@ fn main() -> AppExit {
     let initial_ip = server_addr
         .map(|s| s.ip())
         .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    if local_debug
+        && cli.qa_audio
+        && !cli.muted
+        && let Some(path) = cli.options_file.as_deref()
+    {
+        sector0_client::audio::qa_mix::install(&mut app, path);
+    }
     app.insert_resource(Sector0ServerIp(initial_ip))
         .add_plugins((
             Sector0MenuPlugin {

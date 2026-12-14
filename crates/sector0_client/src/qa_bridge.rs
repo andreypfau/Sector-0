@@ -388,6 +388,12 @@ enum QaCommand {
         omit: Omit,
     },
     FrameReport,
+    BeginMix {
+        max_seconds: u32,
+    },
+    FinishMix {
+        tag: String,
+    },
     ConnectServer {
         server: String,
         #[serde(default)]
@@ -614,6 +620,9 @@ struct QaStateResponse {
     active_test_lights: usize,
     headlights_forced: bool,
     audio_backend_ready: bool,
+    qa_mix_ready: bool,
+    pcm_submitted: u64,
+    pcm_skipped: u64,
     observer_loops: usize,
     loudest_observer_gain: f32,
     loudest_observer_pan: f32,
@@ -973,6 +982,8 @@ struct QaInfantryParams<'w, 's> {
 struct QaWorldExtraParams<'w, 's> {
     pose_probe: Option<Res<'w, crate::render::geo_gbuffer::PoseProbe>>,
     benchmark: Option<Res<'w, LocalBenchmark>>,
+    mix: Option<Res<'w, crate::audio::qa_mix::Probe>>,
+    server_ip: Option<Res<'w, crate::tactical::radio_ew::Sector0ServerIp>>,
     projections: Query<'w, 's, &'static Projection, With<PlayerCamera>>,
     npcs: Option<Res<'w, crate::render::geo_gbuffer::NpcActors>>,
     bodies: Option<Res<'w, crate::render::geo_gbuffer::PlayerBodies>>,
@@ -1032,6 +1043,15 @@ fn process_qa_requests(
     let decals = &mut render.decals;
     let vfx = &mut render.vfx;
     let atm = &mut render.atm;
+    let mix = extra.mix.as_deref().filter(|probe| {
+        let local = extra.server_ip.as_ref().is_some_and(|s| s.0.is_loopback())
+            && extra.joined.single().is_ok()
+            && audio_metrics.backend_ready;
+        if !local {
+            probe.discard();
+        }
+        local
+    });
     inbox.frames_rendered = inbox.frames_rendered.saturating_add(1);
     if let Some(trace) = &mut inbox.replay
         && !trace.done()
@@ -1292,6 +1312,9 @@ fn process_qa_requests(
                     active_test_lights: lights.test_lights.len(),
                     headlights_forced: lights.force_vehicle_headlights,
                     audio_backend_ready: audio_metrics.backend_ready,
+                    qa_mix_ready: mix.is_some(),
+                    pcm_submitted: audio_metrics.pcm_submitted,
+                    pcm_skipped: audio_metrics.pcm_skipped,
                     observer_loops: audio_metrics.observer_loops,
                     loudest_observer_gain: audio_metrics.loudest_observer_gain,
                     loudest_observer_pan: audio_metrics.loudest_observer_pan,
@@ -2353,6 +2376,20 @@ fn process_qa_requests(
                     .collect::<Vec<_>>();
                 serde_json::json!({"ok":true,"boots":boots, "authority":world_state.trails.sequence,
                     "clock":world_state.trails.clock, "received":world_state.trails.entries.len()}).to_string()
+            }
+            QaCommand::BeginMix { max_seconds } => {
+                match mix.ok_or("local game mixer unavailable").and_then(|m| m.begin(max_seconds)) {
+                    Ok(rate) => serde_json::json!({"ok":true,"sample_rate":rate,"channels":2}).to_string(),
+                    Err(msg) => qa_err(msg),
+                }
+            }
+            QaCommand::FinishMix { tag } => {
+                match mix.ok_or("local game mixer unavailable").and_then(|m| m.finish(&tag)) {
+                    Ok((rate, frames)) => serde_json::json!({
+                        "ok":true,"sample_rate":rate,"channels":2,"frames":frames,"tag":tag
+                    }).to_string(),
+                    Err(msg) => qa_err(msg),
+                }
             }
             QaCommand::ProfileEffects { omit } => {
                 if extra.pose_probe.is_none() && extra.benchmark.is_none() {
