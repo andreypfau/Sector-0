@@ -98,6 +98,20 @@ fn slots(b: &mut HudBatch, st: &ExtractedHudState, l: &Layout) {
             b.rect(x, y, size, line, [0.88, 0.91, 0.91, 0.16]);
         }
         if let Some(slot) = slot {
+            // The dark device mesh loses its outline against graphite.
+            // Fade a cool highlight to zero at the edges, below the icon.
+            if matches!(slot.item_id.as_str(), "tactical_radio" | "ew_jammer_dome") {
+                let x1 = x + size;
+                let y1 = y + l.height;
+                let corners = [[x, y], [x1, y], [x1, y1], [x, y1], [x, y]];
+                for (a, c) in corners.into_iter().zip(corners.into_iter().skip(1)) {
+                    let start = b.verts.len();
+                    b.push_tri(center.to_array(), a, c, [0.71, 0.79, 0.82, 0.]);
+                    if let Some(v) = b.verts.get_mut(start) {
+                        v.color[3] = 0.46;
+                    }
+                }
+            }
             if let Some(native) = &slot.native {
                 if let Some(wear) = native.overlay.durability.filter(|d| d.max_damage > 0) {
                     let ratio = (1. - wear.damage as f32 / wear.max_damage as f32).clamp(0., 1.);
@@ -350,6 +364,29 @@ mod tests {
                 assert_eq!(a.color[3], b.color[3] * 0.5);
             }
         }
+    }
+
+    #[test]
+    fn dark_radio_has_a_light_backdrop_confined_to_its_slot() {
+        let mut st = ExtractedHudState::default();
+        let layout = Layout::new(1280., 720., 2);
+        let center = layout.center(1);
+        st.hotbar_slots[1] = Some(HotbarSlotVisual {
+            item_id: "tactical_radio".into(),
+            ..Default::default()
+        });
+        let mut batch = HudBatch::new();
+        slots(&mut batch, &st, &layout);
+        let lit = batch.verts.iter().filter(|v| {
+            v.pos_px == center.to_array() && v.mode == 0. && v.color[0] > 0.6 && v.color[3] > 0.3
+        });
+        assert!(lit.count() >= 4);
+        assert!(
+            !batch
+                .verts
+                .iter()
+                .any(|v| v.pos_px == layout.center(0).to_array())
+        );
     }
 
     #[test]
