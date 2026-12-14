@@ -37,6 +37,7 @@ pub enum MenuAction {
     FocusUsername,
     Settings,
     Adjust(Setting, i16),
+    BindPtt,
     Defaults,
     Apply,
     Cancel,
@@ -297,18 +298,27 @@ pub fn apply_menu_action(
             menu.settings = options.copied().map(|client| SettingsDraft {
                 client,
                 hud: menu.hud,
+                binding_ptt: false,
             });
             menu.hovered = None;
             false
         }
+        MenuAction::BindPtt => {
+            if let Some(draft) = &mut menu.settings {
+                draft.binding_ptt ^= true;
+            }
+            false
+        }
         MenuAction::Adjust(field, delta) => {
             if let Some(draft) = &mut menu.settings {
+                draft.binding_ptt = false;
                 field.adjust(draft, delta);
             }
             false
         }
         MenuAction::Defaults => {
             if let Some(draft) = &mut menu.settings {
+                draft.binding_ptt = false;
                 draft.hud = HudOptions::default();
                 let draft = &mut draft.client;
                 let defaults = ClientOptions::default();
@@ -555,6 +565,11 @@ fn handle_menu_keyboard_input(
         return;
     }
     let enter = keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter);
+    if let Some(draft) = menu.settings.as_mut().filter(|d| d.binding_ptt) {
+        draft.capture_key(&keys);
+        key_events.clear();
+        return;
+    }
     if menu.settings.is_some() || menu.connecting {
         if keys.just_pressed(KeyCode::Escape) {
             dispatch(MenuAction::Cancel, &mut menu, options.as_mut());
@@ -736,6 +751,49 @@ mod tests {
             apply_menu_action(action, &mut menu, Some(&mut client));
         }
         assert_eq!(HudOptions::read(&path), HudOptions::default());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn ptt_capture_can_cancel_clear_or_commit_without_changing_other_options() {
+        let path = std::env::temp_dir().join(format!("sector0-key-{}.json", std::process::id()));
+        std::fs::write(&path, r#"{"heading":false,"hotbar":"always"}"#).unwrap();
+        let mut menu = Sector0MenuState {
+            hud: HudOptions::read(&path),
+            hud_path: Some(path.clone()),
+            ..default()
+        };
+        let mut options = ClientOptions::default();
+        let mut action = |menu: &mut Sector0MenuState, a| {
+            apply_menu_action(a, menu, Some(&mut options));
+        };
+        let capture = |menu: &mut Sector0MenuState, code| {
+            let mut keys = ButtonInput::default();
+            keys.press(code);
+            menu.settings.as_mut().unwrap().capture_key(&keys);
+            assert!(!menu.settings.unwrap().binding_ptt);
+        };
+        assert_eq!(menu.hud.radio_ptt, settings::PttKey::AltLeft);
+        action(&mut menu, MenuAction::Settings);
+        action(&mut menu, MenuAction::BindPtt);
+        capture(&mut menu, KeyCode::Numpad4);
+        assert_eq!(menu.settings.unwrap().hud.radio_ptt.label(), "NUM 4");
+        assert_eq!(HudOptions::read(&path), menu.hud);
+        action(&mut menu, MenuAction::BindPtt);
+        capture(&mut menu, KeyCode::Escape);
+        action(&mut menu, MenuAction::Apply);
+        let saved = HudOptions::read(&path);
+        assert_eq!(saved.radio_ptt, settings::PttKey::Numpad4);
+        assert!(!saved.heading && saved.hotbar == HotbarMode::Always);
+        action(&mut menu, MenuAction::Settings);
+        action(&mut menu, MenuAction::Defaults);
+        action(&mut menu, MenuAction::Cancel);
+        assert_eq!(menu.hud, saved);
+        action(&mut menu, MenuAction::Settings);
+        action(&mut menu, MenuAction::BindPtt);
+        capture(&mut menu, KeyCode::Delete);
+        action(&mut menu, MenuAction::Apply);
+        assert_eq!(HudOptions::read(&path).radio_ptt, settings::PttKey::Unbound);
         std::fs::remove_file(path).unwrap();
     }
 

@@ -1,4 +1,5 @@
 use super::{ClientOptions, MenuAction, MenuButton, MenuRect, VIEW_DISTANCE_DEFAULT};
+use bevy::prelude::{ButtonInput, KeyCode};
 use mcrs_minecraft_client_options::{
     FOV_RANGE, MAX_FRAMERATE_RANGE, MAX_FRAMERATE_STEP, VIEW_DISTANCE_RANGE,
 };
@@ -18,6 +19,7 @@ pub enum HotbarMode {
 pub struct HudOptions {
     pub hotbar: HotbarMode,
     pub heading: bool,
+    pub radio_ptt: PttKey,
 }
 
 impl Default for HudOptions {
@@ -25,6 +27,7 @@ impl Default for HudOptions {
         Self {
             hotbar: HotbarMode::Auto,
             heading: true,
+            radio_ptt: PttKey::AltLeft,
         }
     }
 }
@@ -57,6 +60,83 @@ impl HudOptions {
 pub struct SettingsDraft {
     pub client: ClientOptions,
     pub hud: HudOptions,
+    pub binding_ptt: bool,
+}
+
+// Store physical keys so switching between Russian and Latin layouts
+// doesn't change the binding. Unknown names never start transmission.
+macro_rules! ptt_keys {
+    ($($key:ident => $name:literal),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        pub enum PttKey {
+            $($key,)+
+            #[serde(other)]
+            Unbound,
+        }
+
+        impl PttKey {
+            pub fn label(self) -> &'static str {
+                match self {
+                    $(Self::$key => $name,)+
+                    Self::Unbound => "НЕТ",
+                }
+            }
+
+            fn from_code(code: KeyCode) -> Option<Self> {
+                match code {
+                    $(KeyCode::$key => Some(Self::$key),)+
+                    KeyCode::Delete | KeyCode::Backspace => Some(Self::Unbound),
+                    _ => None,
+                }
+            }
+
+            pub(crate) fn held(self, keys: &ButtonInput<KeyCode>) -> bool {
+                match self {
+                    $(Self::$key => keys.pressed(KeyCode::$key),)+
+                    Self::Unbound => false,
+                }
+            }
+        }
+    };
+}
+
+ptt_keys! {
+    AltLeft => "ЛЕВЫЙ ALT", AltRight => "ПРАВЫЙ ALT",
+    ControlLeft => "ЛЕВЫЙ CTRL", ControlRight => "ПРАВЫЙ CTRL",
+    ShiftLeft => "ЛЕВЫЙ SHIFT", ShiftRight => "ПРАВЫЙ SHIFT",
+    CapsLock => "CAPS LOCK", Tab => "TAB", Space => "ПРОБЕЛ",
+    Home => "HOME", End => "END", PageUp => "PAGE UP", PageDown => "PAGE DOWN",
+    ArrowUp => "ВВЕРХ", ArrowDown => "ВНИЗ", ArrowLeft => "ВЛЕВО", ArrowRight => "ВПРАВО",
+    Insert => "INSERT", Pause => "PAUSE", ScrollLock => "SCROLL LOCK",
+    Backquote => "Ё", Backslash => "BACKSLASH", BracketLeft => "[", BracketRight => "]",
+    Comma => ",", Period => ".", Slash => "/", Minus => "-", Equal => "=",
+    Quote => "'", Semicolon => ";", NumpadAdd => "NUM +", NumpadSubtract => "NUM -",
+    NumpadMultiply => "NUM *", NumpadDivide => "NUM /", NumpadDecimal => "NUM .",
+    KeyA => "A", KeyB => "B", KeyC => "C", KeyD => "D", KeyE => "E", KeyF => "F",
+    KeyG => "G", KeyH => "H", KeyI => "I", KeyJ => "J", KeyK => "K", KeyL => "L",
+    KeyM => "M", KeyN => "N", KeyO => "O", KeyP => "P", KeyQ => "Q", KeyR => "R",
+    KeyS => "S", KeyT => "T", KeyU => "U", KeyV => "V", KeyW => "W", KeyX => "X",
+    KeyY => "Y", KeyZ => "Z",
+    Digit0 => "0", Digit1 => "1", Digit2 => "2", Digit3 => "3", Digit4 => "4",
+    Digit5 => "5", Digit6 => "6", Digit7 => "7", Digit8 => "8", Digit9 => "9",
+    Numpad0 => "NUM 0", Numpad1 => "NUM 1", Numpad2 => "NUM 2", Numpad3 => "NUM 3",
+    Numpad4 => "NUM 4", Numpad5 => "NUM 5", Numpad6 => "NUM 6", Numpad7 => "NUM 7",
+    Numpad8 => "NUM 8", Numpad9 => "NUM 9",
+    F1 => "F1", F2 => "F2", F3 => "F3", F4 => "F4", F5 => "F5", F6 => "F6",
+    F7 => "F7", F8 => "F8", F9 => "F9", F10 => "F10", F11 => "F11", F12 => "F12",
+    F13 => "F13", F14 => "F14", F15 => "F15", F16 => "F16", F17 => "F17", F18 => "F18",
+    F19 => "F19", F20 => "F20", F21 => "F21", F22 => "F22", F23 => "F23", F24 => "F24",
+}
+
+impl SettingsDraft {
+    pub(super) fn capture_key(&mut self, keys: &ButtonInput<KeyCode>) {
+        if keys.just_pressed(KeyCode::Escape) {
+            self.binding_ptt = false;
+        } else if let Some(key) = keys.get_just_pressed().copied().find_map(PttKey::from_code) {
+            self.hud.radio_ptt = key;
+            self.binding_ptt = false;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,7 +284,7 @@ impl SettingsLayout {
 pub fn settings_layout(w: f32, h: f32) -> SettingsLayout {
     let s = (w / 1040.).min(h / 720.);
     let ox = ((w - 960. * s) * 0.5).round();
-    let oy = ((h - 602. * s) * 0.5).round();
+    let oy = ((h - 662. * s) * 0.5).round();
     let rect = |x: f32, y: f32, width: f32, height: f32| {
         MenuRect::new(ox + x * s, oy + y * s, width * s, height * s)
     };
@@ -232,19 +312,24 @@ pub fn settings_layout(w: f32, h: f32) -> SettingsLayout {
         }
         row
     });
+    buttons.push(MenuButton {
+        rect: rect(34., 504., 892., 48.),
+        label: "",
+        action: MenuAction::BindPtt,
+    });
     for (x, width, label, action) in [
         (34., 166., "НАЗАД", MenuAction::Cancel),
         (212., 220., "ПО УМОЛЧАНИЮ", MenuAction::Defaults),
         (684., 242., "ПРИМЕНИТЬ", MenuAction::Apply),
     ] {
         buttons.push(MenuButton {
-            rect: rect(x, 521., width, 50.),
+            rect: rect(x, 581., width, 50.),
             label,
             action,
         });
     }
     SettingsLayout {
-        panel: rect(0., 0., 960., 602.),
+        panel: rect(0., 0., 960., 662.),
         rows,
         buttons,
     }

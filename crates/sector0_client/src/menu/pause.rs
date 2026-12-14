@@ -42,6 +42,10 @@ pub(super) fn open(
     }
     if !pauses.is_empty() {
         keys.clear_just_pressed(KeyCode::Escape);
+        if let Some(draft) = menu.settings.as_mut().filter(|d| d.binding_ptt) {
+            draft.binding_ptt = false;
+            return;
+        }
         if menu.settings.take().is_none() {
             menu.pause_request = Some(MenuAction::Resume);
         }

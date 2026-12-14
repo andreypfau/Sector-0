@@ -46,6 +46,8 @@ pub struct RadioUiGuard<'w, 's> {
     custom: Query<'w, 's, &'static mcrs_minecraft_item_component::CustomData>,
     assets: Option<Res<'w, crate::render::geo_gbuffer::Sector0AssetsRoot>>,
     catalog: Res<'w, crate::vehicle::catalog::VehicleSpecCatalog>,
+    menu: Option<Res<'w, crate::menu::Sector0MenuState>>,
+    qa_bridge: Option<Res<'w, crate::qa_bridge::QaBridgeInbox>>,
     screens: Option<Res<'w, ScreenStack>>,
     screen_state: Option<Res<'w, Screen>>,
     vehicle_ctrl: Res<'w, VehicleControlState>,
@@ -364,6 +366,12 @@ pub fn poll_radio_ew_controls(
         radio.rx_jammer_01 = spec_jam;
     }
 
+    let binding = guard
+        .menu
+        .as_deref()
+        .map_or_else(crate::menu::HudOptions::default, |m| m.hud)
+        .radio_ptt;
+    let key_held = binding.held(&keys);
     if local_id.is_none() {
         radio.udp_auth_sent = false;
         radio.udp_socket = None;
@@ -372,7 +380,7 @@ pub fn poll_radio_ew_controls(
         radio.radio_panel_open = false;
         radio.ew_panel_open = false;
         radio.ui = RadioUi::default();
-        radio.ui.block_ptt = keys.pressed(KeyCode::AltLeft);
+        radio.ui.block_ptt = key_held;
         radio.qa_input = None;
         guard.events.clear();
         guard.focus.clear();
@@ -430,7 +438,7 @@ pub fn poll_radio_ew_controls(
     tick_radio_udp_keepalive(dt, ip, &world_state, &mut radio);
     drain_radio_udp_rx(&mut radio, &mut pcm_requests);
 
-    // Push-To-Talk (`LeftAlt` or QA override) + full mic/tone -> IMA-ADPCM -> UDP ClientVoiceTx.
+    // Push-to-talk uses the applied binding, never a draft from the settings menu.
     let screen_open = guard.screens.as_ref().is_some_and(|s| !s.is_empty())
         || guard
             .screen_state
@@ -461,7 +469,7 @@ pub fn poll_radio_ew_controls(
             .read()
             .any(|ev| ev.window == id && !ev.focused)
     });
-    let automated = radio.qa_input.is_some() || preview;
+    let automated = guard.qa_bridge.is_some() || radio.qa_input.is_some() || preview;
     let focused = window.is_none_or(|w| w.focused) && !lost_focus;
     let alive = local_id
         .and_then(|id| world_state.player_medical.get(&id))
@@ -535,9 +543,7 @@ pub fn poll_radio_ew_controls(
     radio.handheld_freq_khz = tune.freq;
     radio.handheld_vol_01 = tune.volume;
     radio.handheld_squelch = tune.squelch;
-    let requested = radio
-        .qa_ptt_override
-        .unwrap_or_else(|| keys.pressed(KeyCode::AltLeft));
+    let requested = radio.qa_ptt_override.unwrap_or(key_held);
     let test_tone = radio.qa_test_tone_hz.is_some();
     let enabled = !blocked && (radio_present || preview);
     let request_ptt = radio.ui.wants_ptt(requested, enabled)
@@ -1085,8 +1091,7 @@ mod tests {
         assert_eq!(ew_bandwidth_for_mode(2), 24_000);
     }
 
-    #[test]
-    fn focus_loss_drops_ptt_even_with_synthetic_test_tone_and_qa_pointer() {
+    fn radio_with_test_audio() -> (App, Entity, UdpSocket) {
         use bevy::input::mouse::MouseWheel;
         use bevy::window::{PrimaryWindow, WindowFocused};
         use sector0_protocol::messages::{RadioStateSyncMsg, RadioUdpSessionMsg};
@@ -1144,6 +1149,40 @@ mod tests {
             dimensions: vec![],
         });
 
+        (app, win_entity, server)
+    }
+
+    #[test]
+    fn saved_binding_replaces_alt_and_can_be_cleared() {
+        use crate::menu::Sector0MenuState;
+        let (mut app, _, _server) = radio_with_test_audio();
+        app.world_mut()
+            .resource_mut::<RadioEwState>()
+            .qa_ptt_override = None;
+        let mut menu = Sector0MenuState::default();
+        menu.hud = serde_json::from_str(r#"{"radio_ptt":"KeyK"}"#).unwrap();
+        app.insert_resource(menu);
+        let tx = |app: &App| app.world().resource::<RadioEwState>().ptt_active;
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::AltLeft);
+        app.update();
+        assert!(!tx(&app), "old key must not open the microphone");
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyK);
+        app.update();
+        assert!(tx(&app));
+        app.world_mut().resource_mut::<Sector0MenuState>().hud =
+            serde_json::from_str(r#"{"radio_ptt":"Unbound"}"#).unwrap();
+        app.update();
+        assert!(!tx(&app));
+    }
+
+    #[test]
+    fn focus_loss_drops_ptt_even_with_synthetic_test_tone_and_qa_pointer() {
+        use bevy::window::WindowFocused;
+        let (mut app, win_entity, _server) = radio_with_test_audio();
         // Frame 1: focused -> PTT activates cleanly with synthetic test tone.
         app.update();
         assert!(app.world().resource::<RadioEwState>().ptt_active);

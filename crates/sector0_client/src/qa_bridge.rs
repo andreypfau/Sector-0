@@ -408,6 +408,8 @@ enum QaCommand {
     InjectKey {
         key: String,
         #[serde(default)]
+        down: Option<bool>,
+        #[serde(default)]
         shift: bool,
     },
     TypeText {
@@ -638,7 +640,7 @@ struct ActiveBurstCapture {
 }
 
 #[derive(Resource)]
-struct QaBridgeInbox {
+pub(crate) struct QaBridgeInbox {
     rx: Arc<Mutex<Receiver<PendingQaRequest>>>,
     frames_rendered: u64,
     ema_frame_ms: f32,
@@ -861,6 +863,7 @@ struct QaWorldExtraParams<'w, 's> {
     gui_size: Res<'w,mcrs_minecraft_gui_scene::GuiSize>,
     cursor_events: MessageWriter<'w, bevy::window::CursorMoved>,
     mouse_events: MessageWriter<'w, bevy::input::mouse::MouseButtonInput>,
+    wheel_events: MessageWriter<'w, bevy::input::mouse::MouseWheel>,
     focus_events: MessageWriter<'w, bevy::window::WindowFocused>,
     primary_win:
         Query<'w, 's, (Entity, &'static mut Window, &'static CursorOptions), With<PrimaryWindow>>,
@@ -2594,7 +2597,7 @@ fn process_qa_requests(
             }
             // The HUD toggle can run before this system in Update. Send a
             // complete native tap through the next input pass just like chat.
-            QaCommand::InjectKey { key, shift: false }
+            QaCommand::InjectKey { key, shift: false, down: None }
                 if key.eq_ignore_ascii_case("F1")
                     || (extra.pose_probe.is_some()
                         && matches!(key.as_str(), "CHAT" | "INVENTORY")) =>
@@ -2620,7 +2623,7 @@ fn process_qa_requests(
                     qa_err("no primary QA window")
                 }
             }
-            QaCommand::InjectKey { key, shift } => {
+            QaCommand::InjectKey { key, shift, down } => {
                 let parsed = match key.to_ascii_uppercase().as_str() {
                     "M" => Some(KeyCode::KeyM),
                     "P" => Some(KeyCode::KeyP),
@@ -2636,6 +2639,8 @@ fn process_qa_requests(
                     "C" => Some(KeyCode::KeyC),
                     "I" => Some(KeyCode::KeyI),
                     "K" => Some(KeyCode::KeyK),
+                    "NUMPAD4" => Some(KeyCode::Numpad4),
+                    "LALT" => Some(KeyCode::AltLeft),
                     "R" => Some(KeyCode::KeyR),
                     "X" => Some(KeyCode::KeyX),
                     "Z" => Some(KeyCode::KeyZ),
@@ -2659,7 +2664,14 @@ fn process_qa_requests(
                     "7" => Some(KeyCode::Digit7),
                     _ => None,
                 };
-                if let Some(kc) = parsed {
+                if let (Some(kc), Some(held)) = (parsed, down) {
+                    if held {
+                        extra.keys.press(kc);
+                    } else {
+                        extra.keys.release(kc);
+                    }
+                    r#"{"ok":true}"#.to_owned()
+                } else if let Some(kc) = parsed {
                     if shift {
                         extra.keys.press(KeyCode::ShiftLeft);
                         inbox.pending_key_releases.push(KeyCode::ShiftLeft);
@@ -2754,6 +2766,17 @@ fn process_qa_requests(
                 }
                 match action.as_str() {
                     "move" => {}
+                    "wheel_up" | "wheel_down" => {
+                        if let Some((window, _, _)) = extra.primary_win.iter().next() {
+                            extra.wheel_events.write(bevy::input::mouse::MouseWheel {
+                                unit: bevy::input::mouse::MouseScrollUnit::Line,
+                                phase: bevy::input::touch::TouchPhase::Moved,
+                                x: 0.,
+                                y: if action == "wheel_up" { 1. } else { -1. },
+                                window,
+                            });
+                        }
+                    }
                     "down" => extra.mouse_buttons.press(mb),
                     "up" => extra.mouse_buttons.release(mb),
                     "click" => {

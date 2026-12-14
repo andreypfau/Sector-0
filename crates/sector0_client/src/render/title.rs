@@ -322,6 +322,36 @@ fn settings(b: &mut HudBatch, w: f32, h: f32, m: &ExtractedMenuHud, options: &Se
     }
     for btn in &layout.buttons {
         let hover = m.hovered == Some(btn.action);
+        if btn.action == MenuAction::BindPtt {
+            let r = btn.rect;
+            let active = options.binding_ptt;
+            b.rect(
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                if active || hover {
+                    HOVER
+                } else {
+                    [0.162, 0.181, 0.130, 0.88]
+                },
+            );
+            let baseline = r.y + 17. * s;
+            b.text(r.x + 14. * s, baseline, 1.9 * s, "ПЕРЕДАЧА ПО РАЦИИ", IVORY);
+            let hint = if active {
+                "DEL  СНЯТЬ     ESC  ОТМЕНА"
+            } else {
+                "УДЕРЖИВАТЬ ДЛЯ СВЯЗИ"
+            };
+            b.text(r.x + 276. * s, baseline + s, 1.6 * s, hint, MUTED);
+            let key = if active {
+                "НАЖМИТЕ КЛАВИШУ"
+            } else {
+                options.hud.radio_ptt.label()
+            };
+            b.text_right(r.x + r.w - 16. * s, baseline, 1.9 * s, key, GOLD);
+            continue;
+        }
         if btn.label.is_empty() {
             continue;
         }
