@@ -408,6 +408,15 @@ mod tests {
     }
 
     #[test]
+    fn both_tint_and_crop_lighting_fade_before_the_cache_edge() {
+        let src = gpu::shader_source();
+        assert!(src.contains("let limit = f32(scene.origin.w) * 16.0;"));
+        assert!(src.contains("smoothstep(limit - 16.0, limit, extent)"));
+        assert!(src.contains("let fade = edge_fade *"));
+        assert!(src.contains("select(0.0, fade, crop_up)"));
+    }
+
+    #[test]
     fn foliage_tint_lifts_botanical_crop_normals_and_preserves_distant_patches() {
         let src = gpu::shader_source();
         assert!(

@@ -65,13 +65,19 @@ fn fs_tint(@builtin(position) pos: vec4<f32>) -> TintOut {
     } else if kind == WHEAT {
         tint = mix(vec3<f32>(0.86, 0.80, 0.64), vec3<f32>(1.16, 1.12, 0.92), t);
     }
-    let fade = 1.0 - smoothstep(96.0, 148.0, dist);
+    // At a section boundary the nearest evicted plane is radius * 16
+    // blocks from the eye. Fade on world axes before that plane, keeping
+    // diagonal colour patches beyond it until the radial fade takes over.
+    let limit = f32(scene.origin.w) * 16.0;
+    let extent = max(max(abs(ray.x), abs(ray.y)), abs(ray.z));
+    let edge_fade = 1.0 - smoothstep(limit - 16.0, limit, extent);
+    let fade = edge_fade * (1.0 - smoothstep(96.0, 148.0, dist));
     // Vertical crop and grass planes transmit sunlight from both sides; orient their
     // G-buffer normal upward so side-lit fields stay golden and match swaying detail tips.
     let crop_up = kind >= 3u;
     var out: TintOut;
     out.albedo = vec4<f32>((tint - 1.0) * fade + 0.5, 0.5);
-    out.normal = vec4<f32>(octahedral_encode(vec3<f32>(0.0, 1.0, 0.0)), 0.0, select(0.0, 1.0, crop_up));
+    out.normal = vec4<f32>(octahedral_encode(vec3<f32>(0.0, 1.0, 0.0)), 0.0, select(0.0, fade, crop_up));
     return out;
 }
 
