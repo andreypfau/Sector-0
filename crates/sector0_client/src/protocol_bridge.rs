@@ -1269,7 +1269,9 @@ impl Sector0ClientWorldState {
                 (elapsed / f32::from(m.duration_ticks.max(1))).min(1.),
             ),
         };
-        let weight = (1. - fade_age.max(0) as f32 / 210_000_000.).clamp(0., 1.);
+        let weight = sector0_medical::body_pose::release_weight(
+            fade_age.max(0) as f32 / SERVER_TICK_NS as f32,
+        );
         (weight > 0.).then_some(MedicalPose {
             item_id: &m.item_id,
             zone: m.zone,

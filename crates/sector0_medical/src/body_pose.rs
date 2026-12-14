@@ -1,5 +1,7 @@
+mod rig;
 use crate::{BodyZone, MedItemKind};
 use glam::{Quat, Vec3};
+pub use rig::*;
 /// Deterministic local-space joints for a timed item action. Y up, forward -Z.
 /// The caller owns world-space rotation, action start tick and cancellation.
 #[derive(Clone, Copy, Debug)]

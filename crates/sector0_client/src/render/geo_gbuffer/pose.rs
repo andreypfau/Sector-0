@@ -1,4 +1,4 @@
-use super::avatar::{Palette, RINGS, frame, limb};
+use super::avatar::{Palette, frame, limb};
 use super::peer::Pose;
 use crate::geo_mesh::BakedGeoMesh;
 use crate::infantry::anim::{
@@ -11,18 +11,28 @@ use sector0_protocol::messages::{
     BODY_ACTION_INSPECT, BODY_ACTION_RELOAD_DRY, BODY_ACTION_RELOAD_TAC,
 };
 
-fn reach(p: Pose) -> f32 {
-    if let Some(at) = p.ledge
-        && (BODY_ACTION_MANTLE_1B..=BODY_ACTION_CLIMB_2B).contains(&p.action)
-    {
-        // Release as the hips clear the lip, not at a fixed time in a clip.
-        ease(p.progress / 0.14)
-            * ease((1. - p.progress) / 0.22)
-            * ease((at.y + 0.22) / 0.38)
-            * ease((0.16 - at.z) / 0.32)
-    } else {
-        0.
+fn base_motion(p: Pose, slim: bool) -> sector0_medical::body_pose::BaseMotion {
+    sector0_medical::body_pose::BaseMotion {
+        yaw: 0.,
+        pitch: p.pitch,
+        crouch: p.crouch,
+        prone: p.prone,
+        slim,
+        wall: p.treatment_wall,
+        sprint: p.sprint,
+        ads: p.ads,
+        moving: p.moving,
+        phase: p.phase,
+        steps: p.steps,
+        climbing: (BODY_ACTION_MANTLE_1B..=BODY_ACTION_CLIMB_2B).contains(&p.action),
+        progress: p.progress,
+        ledge: p.ledge,
+        free_hand: p.free_hand,
     }
+}
+
+fn reach(p: Pose) -> f32 {
+    base_motion(p, false).reach()
 }
 
 pub(super) struct Solved {
@@ -45,107 +55,7 @@ fn pulse(t: f32, start: f32, peak: f32, end: f32) -> f32 {
 }
 
 fn body_pose(p: Pose) -> Palette {
-    let mut body = [Mat4::IDENTITY; RINGS];
-    let Pose {
-        prone,
-        crouch,
-        ads,
-        phase,
-        moving,
-        ..
-    } = p;
-    let run = p.sprint * (1. - ads) * (1. - prone);
-    let stride = phase.sin() * moving;
-    let bounce = phase.cos().powi(2) * moving;
-    let transfer = phase.cos() * moving;
-    let crawl = prone * moving;
-    let brace = if (BODY_ACTION_MANTLE_1B..=BODY_ACTION_CLIMB_2B).contains(&p.action) {
-        ease(p.progress / 0.18) * ease((1. - p.progress) / 0.24)
-    } else {
-        0.
-    };
-    let rise = ease((p.progress - 0.22) / 0.56);
-    let pitch = p.pitch.clamp(-1.25, 1.25);
-    let lean = mix(
-        -0.09 - 0.18 * crouch - 0.19 * run - (0.28 + 0.18 * rise) * brace,
-        -1.47 + 0.024 * crawl * (phase * 2.).sin(),
-        prone,
-    );
-    let mut spine = Quat::from_euler(
-        EulerRot::YXZ,
-        -0.23 * (1. - prone) + 0.055 * stride + 0.075 * transfer * prone,
-        lean,
-        0.046 * transfer + 0.055 * stride * prone,
-    );
-    let mut pelvis = Vec3::new(
-        (0.032 + prone * 0.032) * transfer,
-        mix(
-            0.757 - 0.20 * crouch - (0.052 + 0.036 * run) * bounce - 0.16 * brace,
-            0.185 + 0.017 * crawl * phase.sin().powi(2),
-            prone,
-        ),
-        0.11 * crouch + 0.38 * prone + brace * (0.08 - rise * 0.12),
-    );
-    if let Some(edge) = p.ledge {
-        // Move the torso over the hands before solving the arms. Keeping the
-        // shoulders upright here used to force IK to stop short of the block.
-        let weight = reach(p);
-        let high = ease((edge.y - 0.10) / 0.93);
-        let tilt = Quat::from_rotation_x(mix(-1.22, -0.36, high));
-        let neck = Vec3::new(
-            edge.x * 0.78,
-            (edge.y + 0.605).clamp(0.58, 1.43),
-            edge.z + mix(0.02, 0.245, high),
-        );
-        pelvis = pelvis.lerp(neck - tilt * Vec3::Y * 0.75, weight);
-        spine = spine.slerp(tilt, weight);
-    }
-    let neck = pelvis + spine * Vec3::Y * 0.75;
-    let head_rot = Quat::from_rotation_x(pitch * mix(0.74, 0.35, prone));
-    let head = neck
-        + Vec3::new(
-            -0.035 * ads - 0.115 * prone,
-            mix(0.215, 0.105, prone),
-            -0.245 * prone,
-        );
-    body[0] = frame(head + head_rot * Vec3::Y * 0.25, head_rot);
-    body[1] = frame(head - head_rot * Vec3::Y * 0.25, head_rot);
-    body[2] = frame(neck, spine);
-    body[3] = frame(pelvis.lerp(neck, 0.5), spine);
-    body[4] = frame(
-        pelvis,
-        spine.slerp(Quat::from_rotation_x(-1.47 * prone), 0.65),
-    );
-
-    for (i, (side, start)) in [(1., 11), (-1., 14)].into_iter().enumerate() {
-        let hip = pelvis + Vec3::X * 0.125 * side;
-        // Alternating knee tuck drives the hip shift during crawling.
-        let tuck = (0.5 + 0.5 * phase.cos() * side) * moving;
-        let stride = p.steps[i];
-        let lead = if side > 0. { 1. - rise } else { rise };
-        let step = Vec3::new(side * 0.13, 0.016, 0.) + stride * (1. - brace);
-        let foot = (step + Vec3::new(0., 0.06 + 0.27 * lead, 0.19 - 0.37 * lead) * brace).lerp(
-            Vec3::new(
-                side * (0.18 + 0.11 * tuck),
-                0.145 + 0.055 * tuck,
-                1.095 - 0.18 * tuck,
-            ),
-            prone,
-        );
-        let pole = hip + Vec3::NEG_Z.lerp(Vec3::new(side, -0.18, 0.), prone);
-        let mut knee = solve_two_bone_ik(hip, foot, pole, 0.375, 0.375);
-        knee.y = knee.y.max(0.147);
-        let [a, b, mut c] = limb(hip, knee, foot);
-        // The end ring is the sole. A planted foot must stay level even
-        // when the shin is oblique, or the boot clips through the floor.
-        let flex = prone.max(brace).max(ease(stride.y / 0.16));
-        c = frame(foot, Quat::IDENTITY.slerp(Quat::from_mat4(&c), flex));
-        if let Some(slice) = body.get_mut(start..start + 3) {
-            slice.copy_from_slice(&[a, b, c]);
-        }
-    }
-
-    body
+    base_motion(p, false).core()
 }
 
 pub(super) fn carrying_device(
@@ -303,51 +213,7 @@ fn roll_floor(body: &Palette, slim: bool) -> f32 {
 }
 
 pub(super) fn unarmed(p: Pose, slim: bool) -> Palette {
-    let mut body = body_pose(p);
-    let neck = body[2].w_axis.truncate();
-    for (i, (side, start)) in [(1., 5), (-1., 8)].into_iter().enumerate() {
-        let shoulder = neck + Vec3::X * side * if slim { 0.344 } else { 0.375 };
-        // The elbow follows the opposite foot even while walking backwards.
-        let swing = (p.steps[i].z / 0.30).clamp(-1., 1.);
-        let bend = 0.13 + p.sprint * 0.88;
-        let pitch = (0.50 + 0.21 * p.sprint) * swing - bend * 0.40;
-        let elbow = shoulder + Quat::from_rotation_x(pitch) * Vec3::NEG_Y * 0.375;
-        let hand = elbow + Quat::from_rotation_x(pitch + bend) * Vec3::NEG_Y * 0.375;
-        let pull = p.phase.cos() * p.moving * side;
-        let hand = hand.lerp(
-            Vec3::new(
-                side * 0.39,
-                0.155 + 0.06 * pull.max(0.),
-                -0.90 + pull * 0.148,
-            ),
-            p.prone,
-        );
-        // Lower the raised wrist along an arc as the player looks down.
-        // A straight lerp would shorten the arm and flare out the elbow.
-        let hand = if side > 0.
-            && let Some(target) = p.free_hand
-        {
-            let amount = (1. - ease((-p.pitch - 0.12) / 0.88)) * (1. - p.prone);
-            let from = hand - shoulder;
-            let to = target - shoulder;
-            if amount > 0.
-                && let Some(a) = from.try_normalize()
-                && let Some(b) = to.try_normalize()
-            {
-                let turn = Quat::IDENTITY.slerp(Quat::from_rotation_arc(a, b), amount);
-                shoulder + turn * a * mix(from.length(), to.length(), amount)
-            } else {
-                hand
-            }
-        } else {
-            hand
-        };
-        let hand = shoulder + (hand - shoulder).clamp_length_max(0.75);
-        let pole = shoulder + Vec3::new(side * (0.30 + p.prone), -0.7, 0.7);
-        let mut elbow = solve_two_bone_ik(shoulder, hand, pole, 0.375, 0.375);
-        elbow.y = elbow.y.max(0.142);
-        body[start..start + 3].copy_from_slice(&limb(shoulder, elbow, hand));
-    }
+    let mut body = base_motion(p, slim).solve(None);
     plant_palms(&mut body, p, slim);
     if let Some(r) = p.roll {
         roll_pose(&mut body, r, slim);

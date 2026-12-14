@@ -265,32 +265,9 @@ impl Action {
     pub fn solve(self, mut p: Pose, slim: bool) -> (avatar::Palette, Mat4) {
         p.free_hand = None;
         let mut body = pose::unarmed(p, slim);
-        let a = self
+        let tool_right = self
             .motion
-            .sample_in_space(p.crouch, p.prone, slim, p.treatment_wall);
-        let head = a.neck + a.look * Vec3::new(0., 0.215, -0.01);
-        let mut goal = body;
-        goal[0] = avatar::frame(head + a.look * Vec3::Y * 0.25, a.look);
-        goal[1] = avatar::frame(head - a.look * Vec3::Y * 0.25, a.look);
-        goal[2] = avatar::frame(a.neck, a.spine);
-        goal[3] = avatar::frame(a.pelvis.lerp(a.neck, 0.5), a.spine);
-        goal[4] = avatar::frame(a.pelvis, a.spine.slerp(Quat::IDENTITY, 0.5));
-        for (i, l) in [
-            (5, a.right),
-            (8, a.left),
-            (11, a.right_leg),
-            (14, a.left_leg),
-        ] {
-            if let Some(part) = goal.get_mut(i..i + 3) {
-                part.copy_from_slice(&avatar::limb(l.root, l.mid, l.tip));
-            }
-        }
-        // Rotate the rigid sections and blend their pivots separately. A direct
-        // matrix lerp would shrink the sleeve at large wrist angles.
-        for (m, b) in body.iter_mut().zip(goal) {
-            let rot = Quat::from_mat4(m).slerp(Quat::from_mat4(&b), a.blend);
-            *m = avatar::frame(m.w_axis.truncate().lerp(b.w_axis.truncate(), a.blend), rot);
-        }
+            .apply_to(&mut body, p.crouch, p.prone, slim, p.treatment_wall);
         let pass = if self.motion.item == MedItemKind::AsepticBandage
             && !self.motion.other
             && matches!(self.motion.zone, BodyZone::LeftLeg | BodyZone::RightLeg)
@@ -299,7 +276,7 @@ impl Action {
             // Move across both palms before releasing the first one. Keep
             // this continuous when the discrete tool hand changes sides.
             0.5 + 0.5 * (at.corner.x * std::f32::consts::FRAC_PI_2).sin()
-        } else if a.tool_right {
+        } else if tool_right {
             1.
         } else {
             0.
@@ -315,7 +292,7 @@ impl Action {
             };
             grip(10).lerp(grip(7), pass) - rotation * Vec3::Y * (1.38 / 24.)
         } else {
-            let hand = body[if a.tool_right { 7 } else { 10 }].w_axis.truncate();
+            let hand = body[if tool_right { 7 } else { 10 }].w_axis.truncate();
             hand + Vec3::new(-direction * 0.068, 0.064, -0.058)
         };
         (body, Mat4::from_rotation_translation(rotation, prop))
@@ -738,6 +715,45 @@ mod tests {
                     "{item} t={}",
                     playback.time_s
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn cancellation_keeps_rigid_segments_through_crouch_and_standing() {
+        for zone in [
+            BodyZone::RightArm,
+            BodyZone::LeftArm,
+            BodyZone::RightLeg,
+            BodyZone::LeftLeg,
+        ] {
+            for slim in [false, true] {
+                for step in 0..=20 {
+                    let t = step as f32 / 20.;
+                    let p = Pose {
+                        crouch: t,
+                        ..Default::default()
+                    };
+                    let a = Action {
+                        motion: TreatmentMotion {
+                            item: MedItemKind::AsepticBandage,
+                            zone,
+                            progress: 0.54,
+                            weight: 1. - t,
+                            other: false,
+                        },
+                        duration: 3.05,
+                        steps: 4,
+                    };
+                    let (body, _) = a.solve(p, slim);
+                    for i in [5, 6, 8, 9, 11, 12, 14, 15] {
+                        let length = body[i].w_axis.distance(body[i + 1].w_axis);
+                        assert!(
+                            (length - 0.375).abs() < 0.006,
+                            "{zone:?} slim={slim} step={step} segment {i} length {length}"
+                        );
+                    }
+                }
             }
         }
     }

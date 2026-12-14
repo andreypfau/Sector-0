@@ -233,9 +233,16 @@ impl ActiveSession {
     }
 
     pub fn elapsed_ticks(&self, tick: u32) -> u16 {
-        self.hold.map_or(0, |h| {
-            tick.wrapping_sub(h.started_tick)
-                .min(u32::from(self.duration_ticks())) as u16
+        self.timed_treatment().map_or(0, |t| t.elapsed_ticks(tick))
+    }
+
+    pub fn timed_treatment(&self) -> Option<crate::body_pose::TimedTreatment> {
+        self.hold.map(|h| crate::body_pose::TimedTreatment {
+            started_tick: h.started_tick,
+            duration_ticks: self.duration_ticks(),
+            zone: self.zone,
+            item: self.item,
+            other: !self.target.is_self(),
         })
     }
 

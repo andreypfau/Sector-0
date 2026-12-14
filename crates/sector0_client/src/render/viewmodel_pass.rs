@@ -355,37 +355,7 @@ pub(super) fn extract_viewmodel_state(
     out.0 = ex;
 }
 
-/// Analytic law-of-cosines 2-bone IK solver for 1P tactical arms (`shoulder -> elbow -> hand`).
-#[must_use]
-pub fn solve_two_bone_ik(
-    shoulder: Vec3,
-    hand: Vec3,
-    pole_hint: Vec3,
-    upper_len: f32,
-    forearm_len: f32,
-) -> Vec3 {
-    let to_hand = hand - shoulder;
-    let max_reach = (upper_len + forearm_len - 0.005).max(0.05);
-    let min_reach = (upper_len - forearm_len).abs().max(0.05);
-    let d = to_hand.length().clamp(min_reach, max_reach);
-    let dir = to_hand.normalize_or_zero();
-    if dir.length_squared() < 1e-6 {
-        return shoulder + Vec3::new(0.0, -upper_len, 0.0);
-    }
-    let cos_a = ((upper_len * upper_len + d * d - forearm_len * forearm_len)
-        / (2.0 * upper_len * d))
-        .clamp(-1.0, 1.0);
-    let sin_a = (1.0 - cos_a * cos_a).max(0.0).sqrt();
-
-    let pole_vec = pole_hint - shoulder;
-    let bend_dir = (pole_vec - dir * pole_vec.dot(dir)).normalize_or_zero();
-    let bend_dir = if bend_dir.length_squared() > 1e-4 {
-        bend_dir
-    } else {
-        Vec3::NEG_Y
-    };
-    shoulder + dir * (upper_len * cos_a) + bend_dir * (upper_len * sin_a)
-}
+pub use sector0_medical::body_pose::solve_two_bone_ik;
 
 /// Solve the visible forearm at its authored length. The virtual root is
 /// only for IK: the mesh continues to the real shoulder behind the camera,

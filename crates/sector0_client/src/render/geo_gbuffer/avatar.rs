@@ -1,23 +1,8 @@
 //! A skin is a regular geo draw. Rings share the same bone on each side of
 //! an elbow or knee, so even deep bends cannot open a seam in the sleeve.
 use super::{BakedGeoMesh, GeoVertex};
-use glam::{Mat4, Quat, Vec3};
-pub(super) const RINGS: usize = 17;
-pub(super) type Palette = [Mat4; RINGS];
-
-pub(super) fn frame(center: Vec3, rot: Quat) -> Mat4 {
-    Mat4::from_rotation_translation(rot, center)
-}
-
-pub(super) fn limb(a: Vec3, b: Vec3, c: Vec3) -> [Mat4; 3] {
-    let [upper, joint, lower] = sector0_medical::body_pose::Limb {
-        root: a,
-        mid: b,
-        tip: c,
-    }
-    .rotations();
-    [frame(a, upper), frame(b, joint), frame(c, lower)]
-}
+use glam::Vec3;
+pub(super) use sector0_medical::body_pose::{Frames as Palette, RINGS, frame, limb};
 
 pub(super) fn skin_mesh(slim: bool) -> BakedGeoMesh {
     visible_skin(slim, None)
