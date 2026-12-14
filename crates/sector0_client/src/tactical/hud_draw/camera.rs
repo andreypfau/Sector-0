@@ -26,16 +26,43 @@ pub(super) fn accent(t: &ExtractedTacticalHud, rec: &ClientUavRecord) -> Color {
     }
 }
 
-pub(super) fn draw_uav_signal_lost(b: &mut HudBatch, w: f32, h: f32) {
-    b.rect(0., 0., w, h, [0.015, 0.02, 0.025, 0.6]);
-    let msg = "НЕТ ВИДЕОСИГНАЛА";
+pub(super) fn draw_uav_signal_lost(b: &mut HudBatch, w: f32, h: f32, waiting: bool) {
+    // Opaque even with the post chain disabled. Never show the terrain,
+    // a stale marker, or the player's view behind an interrupted stream.
+    b.rect(0., 0., w, h, [0.009, 0.014, 0.018, 1.]);
     let s = font_scale(w, h);
-    let width = (msg.chars().count() as f32 * 6. + 24.) * s;
-    let x = ((w - width) * 0.5).round();
-    let y = ((h - 23. * s) * 0.5).round();
-    b.rect(x, y, width, 23. * s, INK);
-    b.rect(x, y, 2. * s, 23. * s, RED);
-    b.text(x + 12. * s, y + 8. * s, s, msg, WHITE);
+    let mid = (w * 0.5).round();
+    let y = (h * 0.5 - 12. * s).round();
+    let width = 148. * s;
+    let x = mid - width * 0.5;
+    b.rect(x, y, width, 24. * s, [0.026, 0.039, 0.046, 1.]);
+    b.rect(x, y, 2. * s, 24. * s, RED);
+    for i in 0..4 {
+        let bar = (i + 1) as f32 * 2.;
+        b.rect(
+            x + (12. + 4. * i as f32) * s,
+            y + (16. - bar) * s,
+            2. * s,
+            bar * s,
+            RED,
+        );
+    }
+    b.text(x + 38. * s, y + 8. * s, s, "НЕТ ВИДЕОСИГНАЛА", WHITE);
+    if waiting {
+        let mut screen = Screen {
+            batch: b,
+            left: 0.,
+            right: w,
+            s,
+        };
+        screen.label(
+            Edge::Middle,
+            y + 28. * s,
+            "ОЖИДАНИЕ СВЯЗИ",
+            [0.56, 0.66, 0.69, 1.],
+        );
+        screen.label(Edge::Middle, h - 26. * s, "[I] ВЫХОД", WHITE);
+    }
 }
 
 // One logical pixel per atlas texel, even on a 320x240 display.

@@ -547,6 +547,7 @@ struct QaStateResponse {
     uav_render_tilt: Option<f32>,
     uav_ids: Vec<u32>,
     active_uav_feed_id: Option<u32>,
+    camera_link: Option<f32>,
     uav_tablet_open: bool,
     uav_tablet_spec: String,
     uav_tablet_wp_count: usize,
@@ -1196,6 +1197,11 @@ fn process_qa_requests(
                         .uav
                         .is_live_feed()
                         .then_some(infantry.uav.lens.tilt),
+                    camera_link: crate::tactical::uav::active_uav_telemetry(
+                        &world_state,
+                        &infantry.uav,
+                    )
+                    .map(|tel| tel.link_q),
                     uav_ids: world_state.uavs.keys().copied().collect(),
                     active_uav_feed_id: infantry
                         .uav

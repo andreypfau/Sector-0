@@ -93,6 +93,43 @@ fn camera_mode_matches_feed_and_missing_values_are_never_invented() {
 }
 
 #[test]
+fn zero_quality_hides_the_entire_scene_until_a_current_sample_arrives() {
+    for spec in [
+        "rq20_puma",
+        "mavic_3t",
+        "fpv_quad_10",
+        "lancet_3",
+        "shahed_136",
+    ] {
+        let (rec, mut tel) = sample_qa_uav_preview(spec, false, 0.);
+        tel.link_q = 0.0;
+        let mut hud = ExtractedTacticalHud {
+            uav_live: Some(rec),
+            uav_telemetry: Some(tel),
+            ..Default::default()
+        };
+        for (w, h) in [(320., 240.), (1280., 720.), (2016., 864.)] {
+            let txt = text_vertices(&hud, w, h);
+            assert_legible(&txt, w, h);
+            assert!(find_label(&txt, "НЕТ ВИДЕОСИГНАЛА").is_some(), "{spec}");
+            assert!(find_label(&txt, "%").is_none());
+            assert!(find_label(&txt, "XYZ").is_none());
+            assert!(find_label(&txt, "[I]").is_some());
+            let mut batch = HudBatch::new();
+            draw_tactical_hud_2d(&mut batch, &hud, w, h, None, [0; 3]);
+            assert_eq!(batch.verts[0].pos_px, [0., 0.]);
+            assert_eq!(batch.verts[2].pos_px, [w, h]);
+            assert_eq!(batch.verts[0].color[3], 1.);
+        }
+        let tel = hud.uav_telemetry.as_mut().unwrap();
+        tel.link_q = 0.05;
+        let restored = text_vertices(&hud, 1280., 720.);
+        assert!(find_label(&restored, "НЕТ ВИДЕОСИГНАЛА").is_none());
+        assert!(find_label(&restored, "5%").is_some());
+    }
+}
+
+#[test]
 fn temporary_loss_masks_the_feed_and_restores_current_status() {
     let (rec, tel) = sample_qa_uav_preview("fpv_quad_10", false, 0.);
     let mut hud = ExtractedTacticalHud {

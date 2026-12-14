@@ -158,6 +158,18 @@ pub(crate) fn draw_tactical_hud_2d(
     clip_from_rel: Option<Mat4>,
     cam_sec: [i32; 3],
 ) {
+    // Match UavHudOverlay.renderRfLinkWarnings. A poor sample belongs
+    // to the current camera only. Missing data on entry isn't signal loss.
+    let interrupted = t
+        .uav_live
+        .as_ref()
+        .zip(t.uav_telemetry.as_ref())
+        .is_some_and(|(rec, tel)| rec.uav_id == tel.uav_id && tel.link_q < 0.05);
+    if t.uav_impact_static || interrupted {
+        camera::draw_uav_signal_lost(b, w, h, !t.uav_impact_static);
+        return;
+    }
+
     // Translucent 3D-projected fiber-optic filament polyline (visible both in-world and in UAV feed).
     if let Some(m) = clip_from_rel
         && t.uav_fiber_nodes.len() >= 2
@@ -177,10 +189,6 @@ pub(crate) fn draw_tactical_hud_2d(
         }
     }
 
-    if t.uav_impact_static {
-        camera::draw_uav_signal_lost(b, w, h);
-        return;
-    }
     if let Some(ref uav) = t.uav_live {
         draw_uav_live_hud(b, t, uav, w, h, clip_from_rel, cam_sec);
         return;
