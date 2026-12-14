@@ -81,6 +81,7 @@ mcrs_minecraft_item_table.workspace = true
 mcrs_minecraft_mesh.workspace = true
 mcrs_minecraft_nbt.workspace = true
 mcrs_minecraft_network.workspace = true
+mcrs_minecraft_pose.workspace = true
 mcrs_minecraft_protocol.workspace = true
 mcrs_minecraft_protocol_game.workspace = true
 mcrs_minecraft_render.workspace = true

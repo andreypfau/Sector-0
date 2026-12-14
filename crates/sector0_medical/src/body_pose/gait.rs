@@ -9,12 +9,21 @@ pub const CRAWL_PHASE: f32 = 2.90;
 pub const TOUCHDOWN: f32 = 0.44;
 pub const HALF_STANCE: f32 = 0.13;
 
+/// Motion intensity for the shared rig and the predicted first-person camera.
+/// A player at full crawl speed still transfers weight between both arms.
+pub fn strength(speed: f32, prone: f32) -> f32 {
+    if !speed.is_finite() || !prone.is_finite() {
+        return 0.;
+    }
+    (speed / (3.15 - prone.clamp(0., 1.) * 2.45)).clamp(0., 1.)
+}
+
 pub fn stride_rate(speed: f32, prone: f32) -> f32 {
     if !speed.is_finite() || speed <= 0. || !prone.is_finite() {
         return 0.;
     }
     let upright = (speed * PHASE_PER_BLOCK).min(RUN_PHASE);
-    upright + ((speed * 1.23).min(CRAWL_PHASE) - upright) * prone.clamp(0., 1.)
+    upright + ((speed * 2.5).min(CRAWL_PHASE) - upright) * prone.clamp(0., 1.)
 }
 
 #[derive(Clone, Copy, Debug)]

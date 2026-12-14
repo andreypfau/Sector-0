@@ -1,7 +1,6 @@
 //! Presentation-only motion shared by the camera, held item and first-person body.
 pub(crate) mod front;
 use super::state::InfantryControlState;
-pub(crate) use sector0_medical::body_pose::gait::stride_rate;
 use crate::tactical::TacticalInputGuard;
 use crate::vehicle::control::VehicleControlState;
 use bevy::input::mouse::AccumulatedMouseMotion;
@@ -9,6 +8,7 @@ use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 use mcrs_minecraft_client::camera::FovOptions;
 use mcrs_minecraft_entity_visual::CameraMode;
+pub(crate) use sector0_medical::body_pose::gait::stride_rate;
 
 fn zoom_ratio(base: f32, zoom: f32) -> f32 {
     if !(1.0..170.).contains(&base) || !(1.0..170.).contains(&zoom) {
@@ -50,7 +50,7 @@ pub(super) fn advance_gait(s: &mut InfantryControlState, speed: f32, sprint: boo
         0.
     };
     let prone = ((-s.smooth_eye_offset_m - 0.35) / 0.85).clamp(0., 1.);
-    let moving = (speed / (3.15 - prone * 2.45)).min(1.);
+    let moving = sector0_medical::body_pose::gait::strength(speed, prone);
     let run = if sprint { moving } else { 0. };
     s.walk_bob_strength += (moving - s.walk_bob_strength) * (1. - (-11. * dt).exp());
     s.sprint_blend_01 += (run - s.sprint_blend_01) * (1. - (-10. * dt).exp());

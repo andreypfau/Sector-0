@@ -1,0 +1,165 @@
+//! Apply the Sector-0 prone pace for the duration of a native walk tick.
+//! The collision solver retains ownership of position, gravity and friction.
+use super::state::InfantryControlState;
+use crate::{protocol_bridge::Sector0ClientWorldState, vehicle::control::VehicleControlState};
+use bevy::prelude::*;
+use mcrs_minecraft_client_world::{
+    joined_game::JoinedGame, local_motion::LocalMotion, player::Player,
+};
+use mcrs_minecraft_pose::Pose;
+use sector0_weapons::{PlayerStance, StanceControllerState};
+
+#[derive(Default, Resource)]
+pub(super) struct Override(Option<(Entity, Pace)>);
+
+struct Pace {
+    previous: f64,
+    limited: f64,
+    jump_delay: u8,
+}
+
+impl Pace {
+    fn apply(motion: &mut LocalMotion, health: f32, diagonal: bool) -> Self {
+        let p = &mut motion.0;
+        // The server already uses the native 0.6-block prone shape. Start the
+        // collision sweep with the same shape, even before entering a tunnel.
+        // Leave the actual water state and final native pose selection intact.
+        p.pose = Pose::Swimming;
+        p.sprint0 = false;
+        p.sprint_timer = 0;
+        let crawl = StanceControllerState::default().effective_crawl_speed_mps(health);
+        // Ground drag retains 0.6 * 0.91 per tick. The walk solver scales
+        // analog input by 0.98, then projects the stick on a square for
+        // diagonal input. Limit just the low-pose input, never body velocity.
+        let axis_scale = if diagonal {
+            std::f64::consts::SQRT_2
+        } else {
+            1.
+        };
+        let walk = p.attributes.movement_speed.max(f64::from(0.1_f32));
+        let previous = p.attributes.sneaking_speed;
+        let limited =
+            previous.min(f64::from(crawl) * (1. - 0.6 * 0.91) / (20. * 0.98 * walk * axis_scale));
+        p.attributes.sneaking_speed = limited;
+        let jump_delay = p.jump_delay;
+        // mcrs decrements the delay before evaluating the jump edge.
+        p.jump_delay = jump_delay.max(2);
+        Self {
+            previous,
+            limited,
+            jump_delay,
+        }
+    }
+
+    fn restore(self, motion: &mut LocalMotion) {
+        let p = &mut motion.0;
+        // Preserve attribute updates that arrived inside the movement tick.
+        if p.attributes.sneaking_speed == self.limited {
+            p.attributes.sneaking_speed = self.previous;
+        }
+        if self.jump_delay < 2 {
+            match p.jump_delay {
+                1 => p.jump_delay = 0,
+                2 => p.jump_delay = self.jump_delay, // player loading, walk skipped
+                _ => {}
+            }
+        }
+    }
+}
+
+pub(super) fn prepare(
+    state: Res<InfantryControlState>,
+    vehicle: Res<VehicleControlState>,
+    world: Res<Sector0ClientWorldState>,
+    joined: Query<&JoinedGame>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut player: Query<(Entity, &mut LocalMotion), With<Player>>,
+    mut backup: ResMut<Override>,
+) {
+    if state.stance != PlayerStance::Prone || state.parkour.is_some() || vehicle.is_seated() {
+        return;
+    }
+    let Ok((entity, mut motion)) = player.single_mut() else {
+        return;
+    };
+    if motion.0.flight0
+        || motion.0.swimming
+        || !matches!(
+            motion.0.pose,
+            Pose::Standing | Pose::Crouching | Pose::Swimming
+        )
+    {
+        return;
+    }
+    let health = joined
+        .iter()
+        .next()
+        .and_then(|j| u32::try_from(j.player_id).ok())
+        .and_then(|id| world.player_medical.get(&id))
+        .map_or(1., |m| m.movement_speed_mult);
+    let diagonal = (keys.pressed(KeyCode::KeyW) != keys.pressed(KeyCode::KeyS))
+        && (keys.pressed(KeyCode::KeyA) != keys.pressed(KeyCode::KeyD));
+    backup.0 = Some((entity, Pace::apply(&mut motion, health, diagonal)));
+}
+
+pub(super) fn finish(
+    mut player: Query<&mut LocalMotion, With<Player>>,
+    mut backup: ResMut<Override>,
+) {
+    if let Some((id, edit)) = backup.0.take()
+        && let Ok(mut motion) = player.get_mut(id)
+    {
+        edit.restore(&mut motion);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn prone_input_uses_the_server_collider_without_starting_a_swim_or_sprint() {
+        let mut motion = LocalMotion(Default::default());
+        motion.0.pose = Pose::Standing;
+        motion.0.attributes.movement_speed = 0.1;
+        motion.0.sprint_speed.0 = 0.13;
+        motion.0.sprint0 = true;
+        motion.0.sprint_timer = 5;
+        let base = motion.0.attributes.sneaking_speed;
+        for _ in 0..100 {
+            let edit = Pace::apply(&mut motion, 1., false);
+            assert_eq!(motion.0.pose, Pose::Swimming);
+            assert!(!motion.0.swimming && !motion.0.sprint0 && motion.0.sprint_timer == 0);
+            assert!((motion.0.attributes.sneaking_speed - 0.26638).abs() < 0.00001);
+            motion.0.jump_delay -= 1;
+            assert!(motion.0.jump_delay > 0);
+            edit.restore(&mut motion);
+            assert_eq!(motion.0.jump_delay, 0);
+            assert_eq!(motion.0.attributes.sneaking_speed, base);
+            assert_eq!(motion.0.attributes.movement_speed, 0.1);
+            assert_eq!(motion.0.sprint_speed.0, 0.13);
+        }
+    }
+    #[test]
+    fn diagonals_keep_the_same_travel_and_ongoing_modifiers_survive() {
+        let mut motion = LocalMotion(Default::default());
+        for health in [1., 0.75, 0.4] {
+            let axis = Pace::apply(&mut motion, health, false);
+            let limit = axis.limited;
+            axis.restore(&mut motion);
+            assert_eq!(motion.0.jump_delay, 0);
+            let diag = Pace::apply(&mut motion, health, true);
+            assert!((limit - diag.limited * std::f64::consts::SQRT_2).abs() < 1e-6);
+            diag.restore(&mut motion);
+        }
+        let edit = Pace::apply(&mut motion, 0.4, false);
+        assert!(motion.0.attributes.sneaking_speed < 0.16);
+        motion.0.attributes.sneaking_speed = 0.25;
+        edit.restore(&mut motion);
+        assert_eq!(motion.0.attributes.sneaking_speed, 0.25);
+        motion.0.jump_delay = 6;
+        let edit = Pace::apply(&mut motion, 1., false);
+        motion.0.jump_delay -= 1;
+        edit.restore(&mut motion);
+        assert_eq!(motion.0.jump_delay, 5);
+    }
+}

@@ -376,7 +376,12 @@ impl Rig {
             dt,
             super::medicine::crouch_rate(p.treatment),
         );
-        approach(&mut p.moving, (speed / 3.8).min(1.), dt, 14.);
+        approach(
+            &mut p.moving,
+            sector0_medical::body_pose::gait::strength(speed, p.prone),
+            dt,
+            14.,
+        );
         approach(
             &mut p.sprint,
             f32::from(self.running || speed > 5.2),

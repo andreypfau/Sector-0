@@ -2,6 +2,7 @@ pub mod anim;
 pub(crate) mod camera;
 pub mod catalog;
 pub mod control;
+mod crawl;
 pub(crate) mod item_use;
 pub(crate) mod roll;
 pub mod state;
@@ -43,6 +44,9 @@ impl Plugin for Sector0InfantryPlugin {
 
         app.insert_resource(catalog)
             .init_resource::<InfantryControlState>()
+            .init_resource::<crawl::Override>()
+            .add_systems(FixedPreUpdate, crawl::prepare.after(control::climb_step))
+            .add_systems(FixedPostUpdate, crawl::finish)
             .add_observer(reset_sway_on_teleport)
             .add_systems(
                 PreUpdate,

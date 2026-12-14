@@ -68,7 +68,11 @@ impl Track {
         m.yaw = p.yaw;
         smooth(&mut m.prone, f32::from(p.prone), 6.7);
         smooth(&mut m.crouch, f32::from(p.crouch), 8.);
-        smooth(&mut m.moving, (speed / 3.8).min(1.), 14.);
+        smooth(
+            &mut m.moving,
+            sector0_medical::body_pose::gait::strength(speed, m.prone),
+            14.,
+        );
         smooth(&mut m.sprint, f32::from(speed > 5.2 && !p.prone), 12.);
         m.climbing = matches!(p.action, wire::MANTLE | wire::VAULT | wire::CLIMB);
         m.progress = p.progress;
@@ -381,6 +385,28 @@ mod tests {
         assert_eq!(track.last.crouch, 1.);
         assert!(track.publish());
     }
+    #[test]
+    fn prone_gait_keeps_full_weight_transfer_at_the_project_crawl_speed() {
+        let mut track = Track::default();
+        for tick in 1..=31 {
+            track.sample(Input {
+                tick,
+                prone: true,
+                pos: -DVec3::Z
+                    * (f64::from(tick)
+                        * f64::from(sector0_weapons::PRONE_BASE_CRAWL_SPEED_MPS)
+                        * 0.05),
+                ..Default::default()
+            });
+        }
+        assert!(track.last.moving > 0.99, "{:?}", track.last);
+        assert!(
+            track.last.phase > 3.8 && track.last.phase < 4.5,
+            "{:?}",
+            track.last
+        );
+    }
+
     #[test]
     fn turn_and_climb_follow_the_same_supports_as_an_observer() {
         let mut track = Track::default();
