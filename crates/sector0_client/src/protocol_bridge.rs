@@ -1527,7 +1527,9 @@ impl Sector0ClientWorldState {
                     }
                     use sector0_protocol::messages::NpcPosture::{Leaning, Standing};
                     let old = self.ragdoll_npcs.insert(npc.npc_id, *npc);
-                    if !matches!(npc.posture, Standing | Leaning)
+                    if let Some(f) = npc.fall {
+                        self.npc_falls.insert(npc.npc_id, u32::from(f.generation));
+                    } else if !matches!(npc.posture, Standing | Leaning)
                         && old.is_none_or(|p| matches!(p.posture, Standing | Leaning))
                     {
                         let count = self.npc_falls.entry(npc.npc_id).or_default();

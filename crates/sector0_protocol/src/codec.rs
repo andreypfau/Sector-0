@@ -855,8 +855,9 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
             })?;
         }
         ServerMessage::RagdollNpcBatch(m) => {
-            w.write_u8(0x0D);
-            encode_ragdoll_npc_batch(&mut w, m)?;
+            let extended = m.npcs.iter().any(|e| e.fall.is_some());
+            w.write_u8(if extended { 0x44 } else { 0x0D });
+            encode_ragdoll_npc_batch(&mut w, m, extended)?;
         }
         ServerMessage::RagdollNpcDespawn(npc_id) => {
             w.write_u8(0x0E);
@@ -1480,7 +1481,9 @@ pub fn decode_server(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
                 })
             })?,
         }),
-        0x0D => ServerMessage::RagdollNpcBatch(decode_ragdoll_npc_batch(&mut r)?),
+        0x0D | 0x44 => {
+            ServerMessage::RagdollNpcBatch(decode_ragdoll_npc_batch(&mut r, disc == 0x44)?)
+        }
         0x0E => ServerMessage::RagdollNpcDespawn(r.read_u32()?),
         0x0F => ServerMessage::VehicleHitDecal(VehicleHitDecalMsg {
             vehicle_id: r.read_u32()?,
@@ -2951,7 +2954,11 @@ fn decode_tactical_map_snapshot(
     })
 }
 
-fn encode_ragdoll_npc_batch(w: &mut Writer, m: &RagdollNpcBatchMsg) -> Result<(), ProtocolError> {
+fn encode_ragdoll_npc_batch(
+    w: &mut Writer,
+    m: &RagdollNpcBatchMsg,
+    extended: bool,
+) -> Result<(), ProtocolError> {
     let len = m.npcs.len();
     if len > MAX_RAGDOLL_NPCS {
         return Err(ProtocolError::LimitExceeded {
@@ -3000,11 +3007,28 @@ fn encode_ragdoll_npc_batch(w: &mut Writer, m: &RagdollNpcBatchMsg) -> Result<()
         w.write_u8(entry.vest_visual_id);
         w.write_u8(entry.weapon_visual_id);
         w.write_u8(entry.ai_flags);
+        if extended {
+            if let Some(f) = entry.fall {
+                if f.generation == 0 || f.stagger.is_some_and(|k| k > 2) {
+                    return Err(ProtocolError::OutOfRange { field: "npc_fall" });
+                }
+                w.write_u16(f.generation);
+                w.write_u16(f.age_ms);
+                w.write_u8(f.stagger.map_or(0, |k| k + 1));
+            } else {
+                w.write_u16(0);
+                w.write_u16(0);
+                w.write_u8(0);
+            }
+        }
     }
     Ok(())
 }
 
-fn decode_ragdoll_npc_batch(r: &mut Reader<'_>) -> Result<RagdollNpcBatchMsg, ProtocolError> {
+fn decode_ragdoll_npc_batch(
+    r: &mut Reader<'_>,
+    extended: bool,
+) -> Result<RagdollNpcBatchMsg, ProtocolError> {
     let count = usize::from(r.read_u8()?);
     if count > MAX_RAGDOLL_NPCS {
         return Err(ProtocolError::LimitExceeded {
@@ -3047,7 +3071,23 @@ fn decode_ragdoll_npc_batch(r: &mut Reader<'_>) -> Result<RagdollNpcBatchMsg, Pr
             });
         }
         let ai_flags = r.read_u8()?;
+        let fall = if extended {
+            let generation = r.read_u16()?;
+            let age_ms = r.read_u16()?;
+            let code = r.read_u8()?;
+            if code > 3 || (generation == 0 && (age_ms != 0 || code != 0)) {
+                return Err(ProtocolError::OutOfRange { field: "npc_fall" });
+            }
+            (generation != 0).then_some(NpcFall {
+                generation,
+                age_ms,
+                stagger: code.checked_sub(1),
+            })
+        } else {
+            None
+        };
         npcs.push(RagdollNpcEntry {
+            fall,
             npc_id,
             pos,
             vel,

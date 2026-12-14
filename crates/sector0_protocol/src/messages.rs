@@ -832,8 +832,17 @@ pub const NPC_AI_FLAG_LIMPING: u8 = 1 << 5;
 /// Distinguishes a medical downed state from an ordinary recoverable fall.
 pub const NPC_AI_FLAG_DOWNED: u8 = 1 << 6;
 
+/// Stable across follow-up impulses and Downed -> Dead. Age saturates at u16::MAX.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NpcFall {
+    pub generation: u16,
+    pub age_ms: u16,
+    pub stagger: Option<u8>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RagdollNpcEntry {
+    pub fall: Option<NpcFall>,
     pub npc_id: u32,
     pub pos: [f64; 3],
     pub vel: [f32; 3],

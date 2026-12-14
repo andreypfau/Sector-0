@@ -493,6 +493,9 @@ pub struct RagdollNpc {
     pub destroyed_zones_mask: u8,
     pub impulse: glam::Vec3,
     pub event_seq: u16,
+    fall_count: u16,
+    last_stagger: Option<u8>,
+    fall: Option<sector0_protocol::messages::NpcFall>,
     pub medical: PlayerMedicalState,
     pub armor: ArmorLoadout,
     pub helmet_visual_id: u8,
@@ -572,6 +575,9 @@ impl RagdollNpc {
             destroyed_zones_mask: 0,
             impulse: glam::Vec3::ZERO,
             event_seq: 0,
+            fall_count: 0,
+            last_stagger: None,
+            fall: None,
             medical: PlayerMedicalState::new(),
             armor,
             helmet_visual_id,
@@ -670,7 +676,32 @@ impl RagdollNpc {
         }
     }
 
+    // A follow-up event changes event_seq, but not the identity or age of
+    // the current fall. Only a return to the upright state ends that fall.
+    fn sync_fall(&mut self) {
+        if matches!(self.posture, NpcPosture::Standing | NpcPosture::Leaning) {
+            self.fall = None;
+        } else if self.fall.is_none() {
+            self.fall_count = self.fall_count.wrapping_add(1).max(1);
+            let stagger = ((self.npc_is_downed() || self.is_dead()) && self.impulse.length() < 1.8)
+                .then(|| {
+                    let k = self.last_stagger.map_or_else(
+                        || (self.npc_id.wrapping_add(u32::from(self.fall_count)) % 3) as u8,
+                        |prev| (prev + 1) % 3,
+                    );
+                    self.last_stagger = Some(k);
+                    k
+                });
+            self.fall = Some(sector0_protocol::messages::NpcFall {
+                generation: self.fall_count,
+                age_ms: 0,
+                stagger,
+            });
+        }
+    }
+
     pub fn bump_event(&mut self) {
+        self.sync_fall();
         if self.can_steer() {
             // A revive or debug heal reuses this entity. Only a new life resets its clocks.
             self.anim_progress = 0.0;
@@ -693,6 +724,7 @@ impl RagdollNpc {
 
     pub fn to_entry(&self) -> RagdollNpcEntry {
         RagdollNpcEntry {
+            fall: self.fall,
             npc_id: self.npc_id,
             pos: [
                 finite_f64(self.pos.x),
@@ -3460,6 +3492,9 @@ pub fn step_ragdoll_npcs(
     let mut active_entries: Vec<RagdollNpcEntry> = Vec::new();
 
     for (entity, mut npc) in &mut npcs {
+        if let Some(f) = &mut npc.fall {
+            f.age_ms = f.age_ms.saturating_add((dt * 1000.).round() as u16);
+        }
         let loaded = view
             .as_ref()
             .is_some_and(|v| is_pos_chunk_loaded(v, npc.pos));

@@ -617,6 +617,26 @@ class Sector0CodecTest {
 	}
 
 	@Test
+	void roundTripsNpcFallIdentity() throws Exception {
+		var bytes = new byte[81];
+		bytes[1] = 2;
+		bytes[2] = 0x44;
+		bytes[3] = 1;
+		bytes[7] = 1;
+		bytes[48] = 6;
+		bytes[77] = 7;
+		bytes[78] = 0x12;
+		bytes[79] = 0x34;
+		bytes[80] = 3;
+		assertArrayEquals(bytes, Sector0Codec.encodeServer(Sector0Codec.decodeServer(bytes)));
+		bytes[80] = 4;
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(bytes));
+		bytes[77] = 0;
+		bytes[80] = 3;
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(bytes));
+	}
+
+	@Test
 	void matchesRustGoldenWireBytes() throws Exception {
 		assertArrayEquals(
 			new byte[] {0x00, 0x02, 0x04},

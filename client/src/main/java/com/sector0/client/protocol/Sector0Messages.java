@@ -1752,6 +1752,8 @@ public final class Sector0Messages {
 	public static final int NPC_AI_FLAG_LIMPING = 1 << 5;
 	public static final int NPC_AI_FLAG_DOWNED = 1 << 6;
 
+	public record NpcFall(int generation, int ageMs, int stagger) {}
+
 	public record RagdollNpcEntry(
 		int npcId,
 		double[] pos,
@@ -1766,8 +1768,16 @@ public final class Sector0Messages {
 		int helmetVisualId,
 		int vestVisualId,
 		int weaponVisualId,
-		int aiFlags
+		int aiFlags,
+		Optional<NpcFall> fall
 	) {
+		public RagdollNpcEntry(int npcId, double[] pos, float[] vel, float yawRad, NpcPosture posture,
+				float leanDirRad, float animProgress, int destroyedZonesMask, float[] impulse, int eventSeq,
+				int helmetVisualId, int vestVisualId, int weaponVisualId, int aiFlags) {
+			this(npcId, pos, vel, yawRad, posture, leanDirRad, animProgress, destroyedZonesMask,
+				impulse, eventSeq, helmetVisualId, vestVisualId, weaponVisualId, aiFlags, Optional.empty());
+		}
+
 		public RagdollNpcEntry(
 			int npcId,
 			double[] pos,
@@ -1801,6 +1811,7 @@ public final class Sector0Messages {
 		}
 
 		public RagdollNpcEntry {
+			Objects.requireNonNull(fall, "fall");
 			pos = copyVec3(pos, "pos");
 			vel = copyVec3(vel, "vel");
 			Objects.requireNonNull(posture, "posture");

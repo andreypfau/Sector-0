@@ -209,6 +209,7 @@ impl Hit {
             }
         }
         FallSound {
+            npc_fall: None,
             clip: self.ground.clip(),
             pos: self.at,
             gain: 0.42 + 0.50 * scale,

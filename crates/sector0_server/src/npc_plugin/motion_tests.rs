@@ -94,6 +94,35 @@ fn loss_of_balance_disables_steering_immediately_and_keeps_momentum() {
 }
 
 #[test]
+fn repeated_fall_identifiers_survive_reimpulse_and_death() {
+    let mut npc = RagdollNpc::new(1, glam::DVec3::ZERO, 0.0);
+    let mut prev = None;
+    for generation in 1..=5 {
+        npc.medical.life_state = LifeState::Downed { bleedout_s: 20.0 };
+        npc.sync_posture_from_medical();
+        let initial = npc.to_entry().fall.unwrap();
+        assert_eq!(initial.generation, generation);
+        assert!(initial.stagger.is_some());
+        assert_ne!(initial.stagger, prev);
+        prev = initial.stagger;
+        npc.impulse = glam::Vec3::X * 2.;
+        npc.bump_event();
+        assert_eq!(npc.to_entry().fall, Some(initial));
+        npc.medical.life_state = LifeState::Dead;
+        npc.sync_posture_from_medical();
+        npc.corpse_age_s = 17.;
+        npc.bump_event();
+        assert_eq!(npc.corpse_age_s, 17.);
+        assert_eq!(npc.to_entry().fall, Some(initial));
+        npc.medical.life_state = LifeState::Alive;
+        npc.posture = NpcPosture::Standing;
+        npc.impulse = glam::Vec3::ZERO;
+        npc.bump_event();
+        assert_eq!(npc.to_entry().fall, None);
+    }
+}
+
+#[test]
 fn temporary_knockdown_is_not_medical_downed() {
     let mut npc = RagdollNpc::new(1, glam::DVec3::ZERO, 0.0);
     npc.posture = NpcPosture::KnockedDown;

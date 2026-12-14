@@ -44,6 +44,7 @@ pub struct PlaySoundRequest {
 /// Spatial one-shot, emitted at its world position and delayed once at playback.
 #[derive(Message, Clone, Copy)]
 pub(crate) struct SpatialSound {
+    pub npc_fall: Option<(u32, u16)>,
     pub clip: &'static str,
     pub pos: glam::DVec3,
     pub gain: f32,
@@ -411,6 +412,9 @@ pub struct AudioMetrics {
     pub room_dsp_us: f32,
     pub backend_ready: bool,
     pub sounds_played_total: u64,
+    pub npc_voices_started: u64,
+    pub npc_voices_cancelled: u64,
+    pub npc_voices_active: usize,
     pub cached_clips: usize,
     pub active_loops: usize,
     pub last_error: Option<String>,
@@ -738,6 +742,7 @@ fn trigger_server_sounds(
                     1 => Some("grenade/spoon_pop.ogg"),
                     3 => {
                         spatial.write(SpatialSound {
+                            npc_fall: None,
                             clip: "grenade/bounce.ogg",
                             pos: glam::DVec3::from_array(g.pos),
                             gain: 1.,
@@ -771,6 +776,7 @@ fn trigger_server_sounds(
                     });
                 } else {
                     spatial.write(SpatialSound {
+                        npc_fall: None,
                         clip: path,
                         pos: glam::DVec3::from_array(v.pos),
                         gain: f32::from(v.intensity_q) / 255.,
@@ -1394,6 +1400,8 @@ fn watch_tactical_and_medical_loops(
 
 #[allow(clippy::too_many_arguments)]
 fn drain_sound_requests(
+    world: Res<Sector0ClientWorldState>,
+    mut voices: Local<HashMap<(u32, u16), StaticSoundHandle>>,
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
     ctrl: Option<Res<VehicleControlState>>,
@@ -1410,7 +1418,32 @@ fn drain_sound_requests(
     let Ok(mut audio) = audio_res.0.lock() else {
         return;
     };
+    let current = |(id, generation): (u32, u16)| {
+        use sector0_protocol::messages::{NPC_AI_FLAG_DOWNED, NpcPosture};
+        world.ragdoll_npcs.get(&id).is_some_and(|e| {
+            e.posture == NpcPosture::KnockedDown
+                && e.ai_flags & NPC_AI_FLAG_DOWNED != 0
+                && e.fall.is_some_and(|f| f.generation == generation)
+        })
+    };
+    voices.retain(|key, handle| {
+        if handle.state() == kira::sound::PlaybackState::Stopped {
+            return false;
+        }
+        if current(*key) {
+            return true;
+        }
+        handle.stop(Tween::default());
+        metrics.npc_voices_cancelled = metrics.npc_voices_cancelled.saturating_add(1);
+        false
+    });
     for event in spatial.read() {
+        if event
+            .npc_fall
+            .is_some_and(|key| !current(key) || voices.contains_key(&key))
+        {
+            continue;
+        }
         let Some(tf) = listeners.iter().next() else {
             continue;
         };
@@ -1456,14 +1489,24 @@ fn drain_sound_requests(
                     .add_sub_track(builder)
                     .map_err(|e| e.to_string())
                     .and_then(|mut track| track.play(clip).map_err(|e| e.to_string()));
-                if let Err(e) = result {
-                    metrics.last_error = Some(e);
-                    continue;
+                match result {
+                    Ok(handle) => {
+                        if let Some(key) = event.npc_fall {
+                            voices.insert(key, handle);
+                            metrics.npc_voices_started =
+                                metrics.npc_voices_started.saturating_add(1);
+                        }
+                    }
+                    Err(e) => {
+                        metrics.last_error = Some(e);
+                        continue;
+                    }
                 }
             }
             metrics.sounds_played_total = metrics.sounds_played_total.saturating_add(1);
         }
     }
+    metrics.npc_voices_active = voices.len();
     for req in requests.read() {
         let clip = load_or_cache_clip(&mut audio, &req.relative_path, &mut metrics);
         if let Some(clip) = clip {

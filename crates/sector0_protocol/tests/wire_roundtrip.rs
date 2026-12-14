@@ -477,6 +477,7 @@ fn roundtrips_every_server_message_variant() {
         ServerMessage::RagdollNpcBatch(RagdollNpcBatchMsg {
             npcs: vec![
                 RagdollNpcEntry {
+                    fall: None,
                     npc_id: 1,
                     pos: [0.0, -60.0, -5.0],
                     vel: [0.0, 0.0, 0.0],
@@ -493,6 +494,7 @@ fn roundtrips_every_server_message_variant() {
                     ai_flags: NPC_AI_FLAG_AIMING,
                 },
                 RagdollNpcEntry {
+                    fall: None,
                     npc_id: 2,
                     pos: [4.5, -60.0, -10.0],
                     vel: [1.5, 0.0, -2.5],
@@ -509,6 +511,7 @@ fn roundtrips_every_server_message_variant() {
                     ai_flags: NPC_AI_FLAG_CROUCHING | NPC_AI_FLAG_FIRING,
                 },
                 RagdollNpcEntry {
+                    fall: None,
                     npc_id: 3,
                     pos: [-5.5, -60.0, -22.0],
                     vel: [0.0, 2.5, -9.5],
@@ -776,6 +779,7 @@ fn golden_bytes_match_big_endian_header_for_java_parity() {
     // Server RagdollNpcBatch(0x0D): version=2, disc=0x0D, u8 count=1, exact 68-byte BE entry
     let npc_batch = encode_server(&ServerMessage::RagdollNpcBatch(RagdollNpcBatchMsg {
         npcs: vec![RagdollNpcEntry {
+            fall: None,
             npc_id: 5,
             pos: [1.0, -60.0, -5.0],
             vel: [0.5, 0.0, -2.0],
@@ -816,6 +820,16 @@ fn golden_bytes_match_big_endian_header_for_java_parity() {
     expected_npc.push(NPC_AI_FLAG_CROUCHING | NPC_AI_FLAG_AIMING);
     assert_eq!(npc_batch.len(), 76);
     assert_eq!(npc_batch, expected_npc);
+    let mut extended = expected_npc;
+    extended[2] = 0x44;
+    extended.extend([0, 7, 0x12, 0x34, 3]);
+    let restored = decode_server(&extended).unwrap();
+    assert_eq!(encode_server(&restored).unwrap(), extended);
+    for (i, v) in [(77, 0), (80, 4)] {
+        let mut bad = extended.clone();
+        bad[i] = v;
+        assert!(decode_server(&bad).is_err());
+    }
 
     // Server VehicleHitDecal(0x0F): version=2, disc=0x0F, vid=9, bone="tu", pos=[1,2,-3], norm=[0,0,-1], cal=120.0, kind=Ricochet(1), local_dir=[0.5,0,-0.866], shell_style=0
     let decal_bytes = encode_server(&ServerMessage::VehicleHitDecal(VehicleHitDecalMsg {
@@ -882,6 +896,7 @@ fn golden_bytes_match_big_endian_header_for_java_parity() {
 #[test]
 fn validates_ragdoll_npc_batch_limits_tags_and_floats() {
     let valid_entry = RagdollNpcEntry {
+        fall: None,
         npc_id: 7,
         pos: [0.0, -60.0, -5.0],
         vel: [0.0, 0.0, 0.0],

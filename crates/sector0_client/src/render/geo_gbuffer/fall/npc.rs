@@ -45,9 +45,57 @@ struct Fall {
     landing: landing::Landing,
     downed: bool,
     next_reaction: u8,
+    generation: u16,
+    variant: Option<usize>,
+    reactions: u8,
+    voices: u8,
     late: bool,
     recovering: Option<avatar::Palette>,
     rise: f32,
+}
+
+impl Fall {
+    fn react(&mut self, id: u32, origin: DVec3) -> Option<crate::audio::FallSound> {
+        if !self.downed {
+            return None;
+        }
+        let (base, strength) = match self.next_reaction {
+            0 => (2.0, 1.),
+            1 => (4.1, 0.70),
+            2 => (6.6, 0.38),
+            _ => return None,
+        };
+        let seed = (id.wrapping_mul(0x9e37_79b9)
+            ^ u32::from(self.generation).wrapping_mul(0x85eb_ca6b))
+        .rotate_right(u32::from(self.next_reaction) * 9);
+        let at = base + (seed % 79) as f32 * 0.01;
+        if self.body.age < at {
+            return None;
+        }
+        self.next_reaction += 1;
+        if seed.is_multiple_of(5) {
+            return None;
+        }
+        self.reactions += 1;
+        self.body.brace(seed & 1 == 0, strength);
+        if self.generation == 0 || (seed >> 8) % 10 >= 8 - u32::from(self.next_reaction) * 2 {
+            return None;
+        }
+        let clip = match (seed >> 16) % 5 {
+            0 => "player/voice/exertion_breath_1.ogg",
+            1 => "player/voice/exertion_breath_2.ogg",
+            2 => "player/voice/exertion_breath_3.ogg",
+            3 => "player/voice/exertion_breath_4.ogg",
+            _ => "player/voice/exertion_breath_5.ogg",
+        };
+        Some(crate::audio::FallSound {
+            clip,
+            pos: origin + self.body.chest().as_dvec3(),
+            gain: 0.66 * strength,
+            rate: 0.94 + 0.06 * f32::from(self.next_reaction),
+            npc_fall: Some((id, self.generation)),
+        })
+    }
 }
 
 fn uniform() -> Option<Skin> {
@@ -140,9 +188,15 @@ impl Actor {
                 e.posture == NpcPosture::KnockedDown && e.ai_flags & NPC_AI_FLAG_DOWNED != 0;
             let impulse = Vec3::from_array(e.impulse).clamp_length_max(3.);
             let f = self.fall.get_or_insert_with(|| {
-                let late = jump && (e.anim_progress > 0.6 || e.posture == NpcPosture::GettingUp);
-                let pattern = ((downed || is_dead(&e)) && impulse.length() < 1.8)
-                    .then_some(e.npc_id.wrapping_add(self.generation) % 3);
+                let late = jump
+                    && (e.anim_progress > 0.6
+                        || e.posture == NpcPosture::GettingUp
+                        || e.fall.is_some_and(|f| f.age_ms > 150));
+                let pattern = match e.fall {
+                    Some(f) => f.stagger.map(u32::from),
+                    None => ((downed || is_dead(&e)) && impulse.length() < 1.8)
+                        .then_some(e.npc_id.wrapping_add(self.generation) % 3),
+                };
                 // Reconstruct a normal fall before the first draw. Starting every
                 // late arrival prone mirrored the torso for two of the variants.
                 let mut p = if late { Pose::default() } else { self.pose };
@@ -152,6 +206,10 @@ impl Actor {
                 let mut body = solver::Body::new(p, false, self.yaw, pattern, impulse);
                 body.follow_server_root(late && pattern.is_none());
                 Fall {
+                    generation: e.fall.map_or(0, |f| f.generation),
+                    variant: body.variant(),
+                    reactions: 0,
+                    voices: 0,
                     body,
                     downed,
                     next_reaction: 0,
@@ -175,12 +233,16 @@ impl Actor {
                 f.recovering = None;
                 f.rise = 0.;
                 if (is_dead(&last) || last.posture == NpcPosture::KnockedDown)
+                    && e.fall.map(|f| f.generation) == last.fall.map(|f| f.generation)
                     && e.event_seq != last.event_seq
                     && impulse.length_squared() > 0.0001
                     && (last.impulse != e.impulse
                         || (last.posture == e.posture && downed == f.downed))
                 {
                     f.body.kick(impulse.clamp_length_max(0.8));
+                }
+                if jump && e.fall.is_some_and(|s| f32::from(s.age_ms) * 0.001 > f.body.age + 0.15) {
+                    f.late = true;
                 }
                 if is_dead(&e) && f.downed {
                     f.body.release();
@@ -332,7 +394,10 @@ impl Actors {
         for (&id, &e) in &world.ragdoll_npcs {
             let draw = e.destroyed_zones_mask & 128 == 0 && visible(DVec3::from_array(e.pos));
             let actor = self.live.entry(id).or_insert_with(|| Actor::new(e));
-            let generation = world.npc_falls.get(&id).copied().unwrap_or_default();
+            let generation = e.fall.map_or_else(
+                || world.npc_falls.get(&id).copied().unwrap_or_default(),
+                |f| u32::from(f.generation),
+            );
             if actor.generation != generation {
                 if actor.fall.as_ref().is_some_and(|f| f.recovering.is_none()) {
                     actor.fall = None;
@@ -395,6 +460,12 @@ impl Actors {
                 serde_json::json!({
                     "id":id,"pos":a.pos.to_array(),"server_pos":a.msg.pos,
                     "seq":a.msg.event_seq,"posture":a.msg.posture as u8,
+                    "generation":a.msg.fall.map(|f| f.generation),
+                    "server_ms":a.msg.fall.map(|f| f.age_ms),
+                    "variant":a.fall.as_ref().and_then(|f|f.variant),
+                    "reactions":a.fall.as_ref().map(|f|f.reactions),
+                    "voices":a.fall.as_ref().map(|f|f.voices),
+                    "joints":a.fall.as_ref().map(|f|f.body.joints().map(|p| (a.pos+p.as_dvec3()).to_array())),
                     "draw":a.visible && self.skin.is_some(),
                     "age":a.fall.as_ref().map(|f| f.body.age),
                     "chest":a.palette().map(|p| (a.pos+p[4].w_axis.truncate().lerp(p[2].w_axis.truncate(),0.61).as_dvec3()).to_array()),
@@ -435,32 +506,33 @@ pub(in crate::render::geo_gbuffer) fn step(
             continue;
         }
         if f.late {
-            // Refresh contacts as the body tips, without replaying landing cues.
-            for _ in 0..25 {
+            // Recover only elapsed motion, including past gestures, silently.
+            // A heartbeat carries age even after anim_progress has stopped.
+            let elapsed = a.msg.fall.map_or(2.5, |m| f32::from(m.age_ms) * 0.001);
+            let mut remaining = (elapsed.min(10.) - f.body.age).max(0.);
+            while remaining > 0.001 {
+                let step = remaining.min(0.05);
                 solids.clear();
-                terrain::collect(cols, blocks, a.pos, f.body.bounds(0.1), &mut solids);
-                f.body.advance_on(0.1, &solids);
-                if f.body.settled() {
+                terrain::collect(cols, blocks, a.pos, f.body.bounds(step), &mut solids);
+                let _ = f.react(id, a.pos);
+                f.body.advance_on(step, &solids);
+                remaining -= step;
+                if f.body.settled() && (!f.downed || f.next_reaction >= 3) {
                     break;
                 }
             }
             f.body.impact = None;
             f.late = false;
-            f.next_reaction = 3;
+            if a.msg.fall.is_none() {
+                f.next_reaction = 3;
+            }
         }
         solids.clear();
         terrain::collect(cols, blocks, a.pos, f.body.bounds(dt), &mut solids);
         let before = f.body.landing_points();
-        if f.downed && f.next_reaction < 3 {
-            let i = f.next_reaction;
-            let seed = id.wrapping_mul(0x9e37_79b9).rotate_right(u32::from(i) * 9);
-            let at = [2.1, 3.8, 6.2][i as usize] + (seed % 97) as f32 * 0.009;
-            if f.body.age >= at {
-                if seed % 5 != 0 {
-                    f.body.brace(seed & 1 == 0, [1., 0.74, 0.38][i as usize]);
-                }
-                f.next_reaction += 1;
-            }
+        if let Some(s) = f.react(id, a.pos) {
+            sounds.write(s);
+            f.voices += 1;
         }
         f.body.advance_on(dt, &solids);
         if let Some(hit) = f
@@ -479,6 +551,7 @@ mod tests {
 
     fn entry(seq: u16, posture: NpcPosture) -> RagdollNpcEntry {
         RagdollNpcEntry {
+            fall: None,
             npc_id: 7,
             pos: [1., 2., 3.],
             vel: [0.; 3],
@@ -500,6 +573,99 @@ mod tests {
         w.apply_server_message(&ServerMessage::RagdollNpcBatch(RagdollNpcBatchMsg {
             npcs: vec![e],
         }));
+    }
+
+    #[test]
+    fn repeated_fall_uses_shared_variant_without_resetting_contacts() {
+        let mut world = Sector0ClientWorldState::default();
+        let mut actors = Actors::default();
+        let mut e = entry(53, NpcPosture::KnockedDown);
+        e.ai_flags = NPC_AI_FLAG_DOWNED;
+        e.fall = Some(sector0_protocol::messages::NpcFall {
+            generation: 7,
+            age_ms: 0,
+            stagger: Some(1),
+        });
+        send(&mut world, e);
+        actors.sync(&world, 0.01, |_| true);
+        let f = actors.live.get_mut(&7).unwrap().fall.as_mut().unwrap();
+        assert_eq!(f.body.variant(), Some(1));
+        f.next_reaction = 2;
+        for _ in 0..30 {
+            f.body.advance_on(
+                0.1,
+                &[terrain::Solid::new(Vec3::splat(-5.), Vec3::new(5., 0., 5.))],
+            );
+        }
+        let joints = f.body.joints();
+        let age = f.body.age;
+        e.event_seq += 1;
+        e.impulse = [0.1, 0., 0.];
+        e.fall.as_mut().unwrap().age_ms = 3000;
+        send(&mut world, e);
+        actors.sync(&world, 0.01, |_| true);
+        let f = actors.live[&7].fall.as_ref().unwrap();
+        assert_eq!(f.body.age, age);
+        assert_eq!(f.body.joints(), joints);
+        assert_eq!(f.next_reaction, 2);
+        let mut joined = Actors::default();
+        joined.sync(&world, 0.01, |_| true);
+        let copy = joined.live[&7].fall.as_ref().unwrap();
+        assert_eq!(copy.body.variant(), Some(1));
+        assert!(copy.late);
+        e.event_seq += 2;
+        e.fall = Some(sector0_protocol::messages::NpcFall {
+            generation: 8,
+            age_ms: 0,
+            stagger: Some(2),
+        });
+        send(&mut world, e);
+        actors.sync(&world, 0.01, |_| true);
+        let next = actors.live[&7].fall.as_ref().unwrap();
+        assert_eq!(next.body.variant(), Some(2));
+        assert_eq!(next.body.age, 0.);
+    }
+
+    #[test]
+    fn reactions_are_finite_fade_and_do_not_repeat_on_death() {
+        let mut silent = false;
+        let mut voiced = false;
+        for generation in 1..=64 {
+            let mut e = entry(3, NpcPosture::KnockedDown);
+            e.ai_flags = NPC_AI_FLAG_DOWNED;
+            e.fall = Some(sector0_protocol::messages::NpcFall {
+                generation,
+                age_ms: 0,
+                stagger: Some(0),
+            });
+            let mut a = Actor::new(e);
+            a.update(e, 0.01, true);
+            let f = a.fall.as_mut().unwrap();
+            let mut count = 0;
+            let mut prev_t = 0.;
+            let mut gain = 1.;
+            for t in 0..1000 {
+                f.body.age = t as f32 * 0.01;
+                if let Some(s) = f.react(e.npc_id, a.pos) {
+                    assert!(s.gain < gain && f.body.age - prev_t > 1.2 && f.body.age < 8.);
+                    assert_eq!(s.npc_fall, Some((7, generation)));
+                    gain = s.gain;
+                    prev_t = f.body.age;
+                    count += 1;
+                }
+            }
+            assert!(count <= 3 && f.next_reaction == 3);
+            silent |= count == 0;
+            voiced |= count > 0;
+            f.next_reaction = 0;
+            f.body.age = 2.8;
+            e.posture = NpcPosture::DeadIntact;
+            e.ai_flags = 0;
+            e.event_seq += 1;
+            a.update(e, 0.01, true);
+            assert!(a.fall.as_mut().unwrap().react(7, a.pos).is_none());
+        }
+        assert!(silent && voiced);
     }
 
     #[test]

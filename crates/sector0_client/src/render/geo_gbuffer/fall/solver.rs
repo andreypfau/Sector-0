@@ -16,7 +16,17 @@ const RELEASE: [f32; 3] = [1.04, 1.29, 0.93];
 type Points = [Vec3; 15];
 const CHAIN: [usize; 4] = [3, 6, 9, 12];
 
+struct Brace {
+    arm: usize,
+    since: f32,
+    strength: f32,
+    shoulder: Vec3,
+    elbow: Vec3,
+    glove: Vec3,
+}
+
 pub(super) struct Body {
+    brace: Option<Brace>,
     p: Points,
     last: Points,
     start: Points,
@@ -79,6 +89,7 @@ impl Body {
                 .filter(|_| pose.prone < 0.25)
                 .map(|k| (k % 3) as usize),
             impulse,
+            brace: None,
             resting: 0,
             supports: 0,
             follow_root: false,
@@ -128,21 +139,26 @@ impl Body {
     }
 
     pub fn release(&mut self) {
+        self.brace = None;
         self.pattern = None;
     }
 
-    // Only the forearm, shoulder and chest try to move. Contact resolution
-    // remains in the ordinary solver, including when a hand meets a wall.
+    // A brief attempt to lift a shoulder and draw the glove inward.
+    // The usual joint and terrain constraints still run after this drive.
     pub fn brace(&mut self, right: bool, strength: f32) {
-        if self.pattern.is_some() {
+        if self.pattern.is_some() || !self.settled() || !strength.is_finite() {
             return;
         }
         let arm = if right { 3 } else { 6 };
+        self.brace = Some(Brace {
+            arm,
+            since: self.age,
+            strength: strength.clamp(0., 1.),
+            shoulder: self.p[arm],
+            elbow: self.p[arm + 1],
+            glove: self.p[arm + 2],
+        });
         self.resting = 0;
-        for (i, s) in [(arm, 0.62), (arm + 1, 0.96), (arm + 2, 0.68), (1, 0.48)] {
-            let delta = (DT * s * strength - (self.p[i].y - self.last[i].y)).clamp(0., DT);
-            self.last[i].y -= delta;
-        }
     }
 
     pub fn kick(&mut self, impulse: Vec3) {
@@ -150,6 +166,7 @@ impl Body {
             return;
         }
         self.pattern = None;
+        self.brace = None;
         self.resting = 0;
         let impulse = impulse.clamp_length_max(3.) * DT;
         for (i, point) in self.last.iter_mut().enumerate() {
@@ -449,12 +466,32 @@ impl Body {
     ) {
         let up = (self.p[1] - self.p[0]).normalize_or(Vec3::Y);
         let previous = self.p;
+        if self
+            .brace
+            .as_ref()
+            .is_some_and(|b| self.age - b.since >= 0.15 + 0.29 * b.strength)
+        {
+            self.brace = None;
+        }
         let mut radii = [0.; 15];
         let mut floors = [f32::NEG_INFINITY; 15];
         for (i, p) in self.p.iter_mut().enumerate() {
             let velocity = (*p - self.last[i]) * 0.988;
             self.last[i] = *p;
             *p += velocity - Vec3::Y * (9.81 * DT * DT);
+            if let Some(b) = &self.brace
+                && (b.arm..=b.arm + 2).contains(&i)
+            {
+                let t = (self.age - b.since) / (0.15 + 0.29 * b.strength);
+                let lift = ease(t, 0., 0.4) * (1. - ease(t, 0.42, 1.)) * b.strength;
+                let curl = (b.shoulder - b.glove).normalize_or_zero();
+                let (base, delta) = match i - b.arm {
+                    0 => (b.shoulder, Vec3::Y * 0.058),
+                    1 => (b.elbow, Vec3::Y * 0.145),
+                    _ => (b.glove, Vec3::Y * 0.074 + curl * 0.09),
+                };
+                *p = p.lerp(base + delta * lift, 0.44 * (1. - ease(t, 0.68, 1.)));
+            }
             if let Some((target, end)) = &drive {
                 // Knees and boots lose support first. The arms keep trying to
                 // brace while the pelvis and upper body transfer to gravity.
@@ -612,7 +649,7 @@ impl Body {
         // Keep fast moving extremities awake, even with a stationary torso.
         let quiet =
             speed < 0.0038 * 0.0038 || (core_speed < 0.0015 * 0.0015 && speed < 0.008 * 0.008);
-        self.resting = if drive.is_none() && supported && quiet {
+        self.resting = if self.brace.is_none() && drive.is_none() && supported && quiet {
             self.resting + 1
         } else {
             0
@@ -907,6 +944,34 @@ mod tests {
                 landed && rebound < 0.43,
                 "variant {i}: peak after contact {rebound}"
             );
+        }
+    }
+
+    #[test]
+    fn supported_brace_flexes_the_arm_then_releases_without_moving_the_root() {
+        for k in 0..3 {
+            for right in [true, false] {
+                for (strength, min_lift) in [(0.70, 0.038), (0.38, 0.012)] {
+                    let mut b = simulated(k, 100, 6.);
+                    assert!(b.settled());
+                    let start = b.joints();
+                    let elbow = if right { 4 } else { 7 };
+                    let mut motion = 0_f32;
+                    b.brace(right, strength);
+                    for _ in 0..150 {
+                        b.advance(0.01, |_| Some(0.));
+                        motion = motion
+                            .max(b.p[elbow].distance(start[elbow]))
+                            .max(b.p[elbow + 1].distance(start[elbow + 1]));
+                        assert!(b.p[0].distance(start[0]) < 0.13);
+                    }
+                    assert!(
+                        (min_lift..0.24).contains(&motion),
+                        "variant {k}, right={right}, strength={strength}, reach={motion}"
+                    );
+                    assert!(b.settled());
+                }
+            }
         }
     }
 
