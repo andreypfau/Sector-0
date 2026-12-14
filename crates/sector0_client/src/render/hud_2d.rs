@@ -575,8 +575,10 @@ fn extract_hud_state(
             .cloned()
             .collect();
         state.tactical.uav_launcher_open = uav.launcher_panel_open;
+        state.tactical.uav_launcher_anim = uav.launcher_deck_anim;
         state.tactical.uav_launcher = uav
             .active_launcher_id
+            .or(uav.launcher_deck_anim.last_launcher_id)
             .and_then(|id| world_state.uav_launchers.get(&id).cloned());
         if let Some(ref live) = state.tactical.uav_live
             && let Some(fib) = world_state.fiber_filaments.get(&live.uav_id)

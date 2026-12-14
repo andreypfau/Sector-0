@@ -16,13 +16,14 @@ use crate::tactical::artillery::{
 use crate::tactical::gear_ui::GearPanelKind;
 use crate::tactical::radio_ew::ew_mode_label;
 use crate::tactical::uav::{
-    UavCameraKind, UavProfile, UavSelectorEntry, UavTabletSelection, build_launcher_deck_layout,
-    build_uav_tablet_layout, detect_sharp_turn_indices, uav_launch_disabled_reason,
+    UavCameraKind, UavProfile, UavSelectorEntry, UavTabletSelection, build_uav_tablet_layout,
+    detect_sharp_turn_indices, uav_launch_disabled_reason,
 };
 use crate::tactical::{UiBtnStyle, UiRect};
 use crate::vehicle::reticle::project_relative_to_screen;
 
 mod camera;
+pub(crate) mod launcher_deck;
 
 const TAC_OLIVE_BG: [f32; 4] = [0.12, 0.14, 0.08, 0.86];
 const TAC_OLIVE_DARK: [f32; 4] = [0.08, 0.10, 0.06, 0.90];
@@ -81,6 +82,7 @@ pub struct ExtractedTacticalHud {
     pub uav_all_strategic: Vec<ClientUavRecord>,
     pub uav_launcher_open: bool,
     pub uav_launcher: Option<UavLauncherStateMsg>,
+    pub uav_launcher_anim: launcher_deck::LauncherDeckAnim,
     pub uav_fiber_nodes: Vec<[f32; 3]>,
     // Artillery tactical map.
     pub arty_open: bool,
@@ -137,6 +139,7 @@ impl ExtractedTacticalHud {
             || self.uav_impact_static
             || self.uav_tablet_open
             || self.uav_launcher_open
+            || self.uav_launcher_anim.phase > 0.005
             || !self.uav_fiber_nodes.is_empty()
             || self.arty_open
             || self.radio_panel_open
@@ -194,7 +197,7 @@ pub(crate) fn draw_tactical_hud_2d(
         draw_uav_live_hud(b, t, uav, w, h, clip_from_rel, cam_sec);
         return;
     }
-    if t.uav_launcher_open {
+    if t.uav_launcher_open || t.uav_launcher_anim.phase > 0.005 {
         draw_uav_launcher_panel(b, t, w, h);
     }
     if t.uav_tablet_open {
@@ -662,72 +665,22 @@ fn draw_uav_launcher_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h
     let Some(ref l) = t.uav_launcher else {
         return;
     };
-    let (panel, btns) = build_launcher_deck_layout(
+    let mut anim = t.uav_launcher_anim;
+    if t.uav_launcher_open && !anim.closing && anim.phase <= 0.005 {
+        anim.phase = 1.0;
+        anim.smooth_azm_deg = launcher_deck::launcher_compass_deg(l.yaw_rad);
+        anim.smooth_alt_m = t.uav_tablet_cruise_alt_m;
+    }
+    launcher_deck::draw(
+        b,
         w,
         h,
         l,
         t.uav_tablet_cruise_alt_m,
         t.uav_tablet_terminal_mode,
+        t.uav_tablet_cursor_px,
+        anim,
     );
-    b.chamfered_panel(
-        panel.x,
-        panel.y,
-        panel.w,
-        panel.h,
-        8.0,
-        TAC_OLIVE_BG,
-        TAC_OLIVE_BORDER,
-        1.8,
-    );
-    let title = format!(
-        "ПУЛЬТ ПУСКОВОЙ #{} - {}",
-        l.launcher_id,
-        l.spec_id.to_ascii_uppercase()
-    );
-    b.text(panel.x + 14.0, panel.y + 12.0, 1.45, &title, TAC_CREAM);
-    let (st_lbl, st_col) = match l.state {
-        0 => ("ГОТОВА К ПУСКУ", TAC_GREEN_BORDER),
-        1 => ("ПУСК...", TAC_AMBER_BORDER),
-        2 => ("ПЕРЕЗАРЯДКА", TAC_AMBER_BORDER),
-        3 => ("ПУСТАЯ", TAC_DANGER_BORDER),
-        _ => ("НЕДОСТУПНА", TAC_DISABLED_TEXT),
-    };
-    b.text(
-        panel.x + 14.0,
-        panel.y + 38.0,
-        1.35,
-        &format!("СТАТУС: {st_lbl}"),
-        st_col,
-    );
-    b.text(
-        panel.x + 14.0,
-        panel.y + 60.0,
-        1.3,
-        &format!(
-            "АЗИМУТ: {:.0}°   ВЫСОТА: {:.0}М   РЕЗЕРВ: {}",
-            l.yaw_rad.to_degrees().rem_euclid(360.0),
-            t.uav_tablet_cruise_alt_m,
-            l.reserve_drones
-        ),
-        TAC_CREAM_MUTED,
-    );
-    if l.state == 2 {
-        let bx = panel.x + 14.0;
-        let by = panel.y + 84.0;
-        let bw = panel.w - 28.0;
-        b.rect(bx, by, bw, 10.0, TAC_OLIVE_DARK);
-        b.rect(
-            bx,
-            by,
-            bw * l.reload_progress.clamp(0.0, 1.0),
-            10.0,
-            TAC_AMBER_BG,
-        );
-    }
-    for btn in &btns {
-        let hovered = t.uav_tablet_cursor_px.is_some_and(|p| btn.rect.contains(p));
-        draw_tactical_button(b, btn.rect, &btn.label, "", btn.style, hovered);
-    }
 }
 
 /// Variant-3 UAV Mission Tablet (`P`): Top olive header, Left interactive waypoint/settings sidebar,
