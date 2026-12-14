@@ -1,0 +1,331 @@
+//! Sustained clouds are depth-clipped volumes. Transient dust stays in the VFX pool.
+use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
+use bevy::prelude::*;
+use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
+use bevy::render::view::ViewTarget;
+use bevy::render::{ExtractSchedule, MainWorld, RenderApp};
+use bytemuck::{Pod, Zeroable};
+use mcrs_minecraft_render::{FrameView, WorldPass, sky::ExtractedSky};
+use sector0_protocol::messages::SmokeCloudMsg;
+use wgpu::{self as w, util::DeviceExt};
+
+use super::{
+    config::Sector0RenderConfig, depth_copy::Sector0DepthCopy, hdr_lighting::Sector0HdrTarget,
+    vfx_pass::Sector0VfxPool,
+};
+
+const LIMIT: usize = 24;
+const SHADER: &str = include_str!("../shaders/smoke.wgsl");
+
+#[derive(Clone, Debug)]
+pub struct ActiveSmokeCloud {
+    event: SmokeCloudMsg,
+    age: f32,
+}
+
+impl ActiveSmokeCloud {
+    pub(super) fn advance(&mut self, dt: f32) -> bool {
+        self.age += dt.max(0.);
+        self.age < self.event.duration_s
+    }
+}
+
+pub(super) fn receive(list: &mut Vec<ActiveSmokeCloud>, m: &SmokeCloudMsg) {
+    if list.len() >= LIMIT
+        || list.iter().any(|c| c.event.cloud_id == m.cloud_id)
+        || !m.center.iter().all(|x| x.is_finite())
+        || !m.velocity.iter().all(|v| v.is_finite())
+        || !m.radius_m.is_finite()
+        || m.radius_m <= 0.
+        || !m.duration_s.is_finite()
+        || m.duration_s <= 0.
+    {
+        return;
+    }
+    let mut event = m.clone();
+    event.radius_m = event.radius_m.min(22.);
+    event.duration_s = event.duration_s.min(35.);
+    list.push(ActiveSmokeCloud { event, age: 0. });
+}
+
+// Match step_smoke_clouds' damped displacement at 20 Hz. Evaluate the geometric
+// sum from age instead of accumulating an error at each display refresh.
+fn travel(t: f32) -> f32 {
+    let ticks = t * 20.;
+    let damping = 1.0_f32 - 1.2 * 0.05;
+    let speed = damping.powf(ticks.floor());
+    0.05 * ((1. - speed) / (1. - damping) + ticks.fract() * speed)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Layer {
+    sphere: [f32; 4],
+    shape: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Uniform {
+    inverse: [[f32; 4]; 4],
+    eye: [f32; 4],
+    info: [f32; 4],
+    clouds: [Layer; LIMIT],
+}
+
+#[derive(Resource, Default)]
+struct Frame {
+    clouds: Vec<ActiveSmokeCloud>,
+    cfg: Sector0RenderConfig,
+}
+
+pub(super) struct SmokePlugin;
+impl Plugin for SmokePlugin {
+    fn build(&self, app: &mut App) {
+        let Some(render) = app.get_sub_app_mut(RenderApp) else {
+            return;
+        };
+        render
+            .init_resource::<Frame>()
+            .add_systems(ExtractSchedule, extract)
+            .add_systems(
+                Core3d,
+                draw.in_set(Core3dSystems::MainPass)
+                    .after(WorldPass::Forward)
+                    .after(super::hdr_lighting::run_hdr_lighting)
+                    .after(super::water_pass::run_water_pass)
+                    .after(super::geo_gbuffer::draw_geo_forward_off)
+                    .before(super::vfx_pass::run_vfx_pass),
+            );
+    }
+}
+
+fn extract(main: Res<MainWorld>, mut frame: ResMut<Frame>) {
+    frame.clouds.clear();
+    if let Some(pool) = main.get_resource::<Sector0VfxPool>() {
+        frame.clouds.clone_from(&pool.smoke_clouds);
+    }
+    if let Some(cfg) = main.get_resource::<Sector0RenderConfig>() {
+        frame.cfg = *cfg;
+    }
+}
+
+struct Pipeline {
+    format: w::TextureFormat,
+    pipeline: w::RenderPipeline,
+    buffer: w::Buffer,
+}
+
+impl Pipeline {
+    fn new(device: &w::Device, format: w::TextureFormat) -> Self {
+        let shader = device.create_shader_module(w::ShaderModuleDescriptor {
+            label: Some("smoke volume"),
+            source: w::ShaderSource::Wgsl(SHADER.into()),
+        });
+        let buffer = device.create_buffer_init(&w::util::BufferInitDescriptor {
+            label: Some("clouds"),
+            contents: bytemuck::bytes_of(&Uniform::zeroed()),
+            usage: w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
+        });
+        let pipeline = device.create_render_pipeline(&w::RenderPipelineDescriptor {
+            label: Some("smoke volume"),
+            layout: None,
+            vertex: w::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: default(),
+                buffers: &[],
+            },
+            primitive: w::PrimitiveState {
+                cull_mode: None,
+                ..default()
+            },
+            depth_stencil: None,
+            multisample: default(),
+            fragment: Some(w::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: default(),
+                targets: &[Some(w::ColorTargetState {
+                    format,
+                    blend: Some(w::BlendState {
+                        color: w::BlendComponent {
+                            src_factor: w::BlendFactor::SrcAlpha,
+                            dst_factor: w::BlendFactor::OneMinusSrcAlpha,
+                            operation: w::BlendOperation::Add,
+                        },
+                        alpha: w::BlendComponent {
+                            src_factor: w::BlendFactor::Zero,
+                            dst_factor: w::BlendFactor::OneMinusSrcAlpha,
+                            operation: w::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: w::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self {
+            format,
+            pipeline,
+            buffer,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw(
+    view: ViewQuery<&ViewTarget>,
+    frame: Res<Frame>,
+    camera: Option<Res<FrameView>>,
+    sky: Option<Res<ExtractedSky>>,
+    depth: Option<Res<Sector0DepthCopy>>,
+    hdr: Option<Res<Sector0HdrTarget>>,
+    device: Res<RenderDevice>,
+    queue: Res<RenderQueue>,
+    mut state: Local<Option<Pipeline>>,
+    times: Option<Res<super::gpu_timers::GpuSamples>>,
+    mut clock: Local<super::gpu_timers::PassClock>,
+    mut ctx: RenderContext,
+) {
+    if frame.clouds.is_empty() {
+        return;
+    }
+    let (Some(camera), Some(depth)) = (camera, depth) else {
+        return;
+    };
+    let inverse = camera.clip_from_relative.inverse();
+    if !inverse.is_finite() {
+        return;
+    }
+    let eye = camera.camera_offset;
+    let origin = (camera.camera_section * 16).as_dvec3();
+    let mut u = Uniform::zeroed();
+    u.inverse = inverse.to_cols_array_2d();
+    u.eye = eye.extend(0.).to_array();
+    let day = sky.as_deref().map_or(1., |s| {
+        super::atmosphere::field_daylight(s.uniform.angles[0], s.uniform.sky_light[3])
+    });
+    let thermal = frame.cfg.optics.is_flir();
+    let use_hdr = frame.cfg.resolve().use_hdr_pipeline;
+    let mut count = 0;
+    for (c, dst) in frame.clouds.iter().zip(u.clouds.iter_mut()) {
+        let m = &c.event;
+        let center = (bevy::math::DVec3::from_array(m.center) - origin).as_vec3()
+            + Vec3::from_array(m.velocity) * travel(c.age);
+        if !center.is_finite() {
+            continue;
+        }
+        let remaining = m.duration_s - c.age;
+        let weight = (c.age * 3.).min(1.) * (remaining * 1.6).clamp(0., 1.);
+        let radius = m.radius_m * (0.35 + 0.65 * (1. - (-1.6 * c.age).exp()));
+        dst.sphere = center.extend(radius).to_array();
+        let phase = (m.cloud_id.wrapping_mul(2654435761) >> 24) as f32;
+        dst.shape = [
+            weight
+                * if thermal && !m.blocks_thermal {
+                    0.1
+                } else {
+                    1.
+                },
+            phase,
+            c.age,
+            0.,
+        ];
+        count += 1;
+    }
+    if count == 0 {
+        return;
+    }
+    u.info = [count as f32, day, if use_hdr { 1. } else { 0. }, 0.];
+    let target = view.into_inner();
+    let (attachment, format) = if use_hdr {
+        let Some(hdr) = hdr.as_deref() else {
+            return;
+        };
+        (
+            w::RenderPassColorAttachment {
+                view: &hdr.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: w::Operations {
+                    load: w::LoadOp::Load,
+                    store: w::StoreOp::Store,
+                },
+            },
+            Sector0HdrTarget::FORMAT,
+        )
+    } else {
+        (target.get_color_attachment(), target.main_texture_format())
+    };
+    let dev = device.wgpu_device();
+    if state.as_ref().is_none_or(|p| p.format != format) {
+        *state = Some(Pipeline::new(dev, format));
+    }
+    let Some(p) = state.as_ref() else {
+        return;
+    };
+    queue.write_buffer(&p.buffer, 0, bytemuck::bytes_of(&u));
+    let group = dev.create_bind_group(&w::BindGroupDescriptor {
+        label: Some("cloud depth"),
+        layout: &p.pipeline.get_bind_group_layout(0),
+        entries: &[
+            w::BindGroupEntry {
+                binding: 0,
+                resource: p.buffer.as_entire_binding(),
+            },
+            w::BindGroupEntry {
+                binding: 1,
+                resource: w::BindingResource::TextureView(&depth.view),
+            },
+        ],
+    });
+    let sample = clock.start(times.as_deref(), dev, "cloud_volume");
+    let mut pass = ctx
+        .command_encoder()
+        .begin_render_pass(&w::RenderPassDescriptor {
+            label: Some("cloud volume"),
+            color_attachments: &[Some(attachment)],
+            timestamp_writes: sample.as_ref().map(|s| s.writes()),
+            ..default()
+        });
+    pass.set_pipeline(&p.pipeline);
+    pass.set_bind_group(0, &group, &[]);
+    pass.draw(0..3, 0..1);
+    drop(pass);
+    if let Some(s) = sample {
+        s.finish(ctx.command_encoder(), queue.get_timestamp_period());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn drag_matches_the_server_at_every_tick_and_interpolates_in_between() {
+        let mut x = 0.0;
+        let mut v = 1.0_f32;
+        for i in 0..700 {
+            let time = i as f32 * 0.05;
+            assert!((travel(time) - x).abs() < 0.00001);
+            assert!((travel(time + 0.025) - x - 0.025 * v).abs() < 0.00001);
+            x += v * 0.05;
+            v *= 1.0 - 1.2 * 0.05;
+        }
+    }
+
+    #[test]
+    fn volume_layout_and_shader_are_valid() {
+        use wgpu::naga::{
+            front::wgsl,
+            valid::{Capabilities, ValidationFlags, Validator},
+        };
+        assert_eq!(size_of::<Uniform>(), 96 + 32 * LIMIT);
+        let module =
+            wgsl::parse_str(SHADER).unwrap_or_else(|e| panic!("{}", e.emit_to_string(SHADER)));
+        Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(SHADER)));
+    }
+}

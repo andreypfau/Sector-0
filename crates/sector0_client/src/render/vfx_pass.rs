@@ -67,15 +67,7 @@ pub struct Particle {
     pub soft_fade: f32,
 }
 
-#[derive(Clone, Debug)]
-pub struct ActiveSmokeCloud {
-    pub center: [f64; 3],
-    pub velocity: [f32; 3],
-    pub radius_m: f32,
-    pub remaining_s: f32,
-    pub blocks_thermal: bool,
-    pub emit_accum_s: f32,
-}
+pub use super::smoke::ActiveSmokeCloud;
 
 #[derive(Clone, Debug, Default)]
 pub struct VehicleVfxTrack {
@@ -492,36 +484,6 @@ impl Sector0VfxPool {
                 };
                 self.push(p);
             }
-        }
-    }
-
-    pub fn spawn_smoke_cloud(&mut self, pos: [f64; 3], radius: f32) {
-        let r = radius.clamp(1.0, 10.0);
-        for _ in 0..12 {
-            let part = Particle {
-                pos_world: [
-                    pos[0] + f64::from(self.rand_signed() * r * 0.5),
-                    pos[1] + f64::from(self.next_rand() * r * 0.4),
-                    pos[2] + f64::from(self.rand_signed() * r * 0.5),
-                ],
-                vel: [
-                    self.rand_signed() * 0.5,
-                    0.4 + self.next_rand() * 0.6,
-                    self.rand_signed() * 0.5,
-                ],
-                size: 1.1 + self.next_rand() * 0.9,
-                grow_rate: 0.6,
-                color_hdr: [0.42, 0.44, 0.45],
-                alpha: 0.72,
-                kind: ParticleKind::Smoke,
-                rot_rad: self.next_rand() * std::f32::consts::TAU,
-                gravity: -0.1,
-                drag: 0.8,
-                age: 0.0,
-                lifetime: 4.5 + self.next_rand() * 2.5,
-                soft_fade: 1.0,
-            };
-            self.push(part);
         }
     }
 
@@ -1044,17 +1006,7 @@ fn consume_server_vfx_events(
                 // `Sector0ClientMod.java:1640`, which only feeds `BlastWaveScheduler`).
             }
             ServerMessage::SmokeCloud(smoke) => {
-                pool.spawn_smoke_cloud(smoke.center, smoke.radius_m);
-                if pool.smoke_clouds.len() < 24 && smoke.center.iter().all(|v| v.is_finite()) {
-                    pool.smoke_clouds.push(ActiveSmokeCloud {
-                        center: smoke.center,
-                        velocity: smoke.velocity,
-                        radius_m: smoke.radius_m.clamp(2.0, 22.0),
-                        remaining_s: smoke.duration_s.clamp(2.0, 35.0),
-                        blocks_thermal: smoke.blocks_thermal,
-                        emit_accum_s: 0.0,
-                    });
-                }
+                super::smoke::receive(&mut pool.smoke_clouds, smoke);
             }
             ServerMessage::BlockDecalBatch(batch) => {
                 for d in &batch.decals {
@@ -1135,55 +1087,7 @@ fn step_vfx_pool(
         )
     });
 
-    // Step sustained smoke clouds (`duration_s`, `velocity`, thermal-blocking opacity).
-    let mut new_smoke = Vec::new();
-    pool.smoke_clouds.retain_mut(|sc| {
-        sc.remaining_s -= dt;
-        if sc.remaining_s <= 0.0 {
-            return false;
-        }
-        sc.center[0] += f64::from(sc.velocity[0] * dt);
-        sc.center[1] += f64::from(sc.velocity[1] * dt);
-        sc.center[2] += f64::from(sc.velocity[2] * dt);
-        sc.emit_accum_s += dt;
-        if sc.emit_accum_s >= 0.45 {
-            sc.emit_accum_s = 0.0;
-            new_smoke.push((sc.center, sc.radius_m, sc.blocks_thermal));
-        }
-        true
-    });
-    for (c, r, blocks_th) in new_smoke {
-        let alpha = if flir_active && !blocks_th {
-            0.12
-        } else {
-            0.72
-        };
-        let col = if flir_active && blocks_th {
-            [1.6, 1.6, 1.6]
-        } else {
-            [0.36, 0.35, 0.33]
-        };
-        let p = Particle {
-            pos_world: [
-                c[0] + f64::from(pool.rand_signed() * r * 0.45),
-                c[1] + f64::from(pool.next_rand() * r * 0.35),
-                c[2] + f64::from(pool.rand_signed() * r * 0.45),
-            ],
-            vel: [pool.rand_signed() * 0.4, 0.35, pool.rand_signed() * 0.4],
-            size: r * 0.65,
-            grow_rate: 0.45,
-            color_hdr: col,
-            alpha,
-            kind: ParticleKind::Smoke,
-            rot_rad: pool.next_rand() * std::f32::consts::TAU,
-            gravity: -0.06,
-            drag: 1.0,
-            age: 0.0,
-            lifetime: 2.2,
-            soft_fade: 1.0,
-        };
-        pool.push(p);
-    }
+    pool.smoke_clouds.retain_mut(|cloud| cloud.advance(time.delta_secs()));
 
     // Step post-shot bore-evacuator wisps (2.5s @ 10 Hz matching Java Sector0ParticleEmitter).
     let mut wisp_spawns = Vec::new();

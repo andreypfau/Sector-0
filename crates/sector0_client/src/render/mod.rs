@@ -10,6 +10,7 @@ pub mod hud_2d;
 pub mod light_cluster;
 pub mod post_chain;
 pub mod shadow_pass;
+mod smoke;
 pub mod vfx_pass;
 pub mod viewmodel_pass;
 pub mod water_pass;
@@ -71,7 +72,7 @@ impl Plugin for Sector0GraphicsPlugin {
             Sector0HdrLightingPlugin,
             Sector0DecalPassPlugin,
             Sector0WaterRenderPlugin,
-            Sector0VfxPassPlugin,
+            (Sector0VfxPassPlugin, smoke::SmokePlugin),
             Sector0ViewmodelPlugin,
             Sector0PostChainPlugin,
             Sector0XRayPipPlugin,
