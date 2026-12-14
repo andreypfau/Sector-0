@@ -1,5 +1,6 @@
 mod frame_window;
 mod sway_replay;
+pub(crate) mod weather;
 use sway_replay::SwayReplay;
 
 use std::collections::VecDeque;
@@ -347,6 +348,7 @@ enum QaCommand {
         tnt_kg: f32,
     },
     ResetFrameStats,
+    SnowFootprints,
     GpuTiming { enabled: bool },
     FrameReport,
     ConnectServer {
@@ -556,6 +558,9 @@ struct QaStateResponse {
     active_particles: usize,
     active_clouds: usize,
     active_decals: usize,
+    weather_particles: weather::WeatherFrame,
+    snow_footprints_lr: [usize; 2],
+    weather_levels: [f32; 4],
     active_test_lights: usize,
     headlights_forced: bool,
     audio_backend_ready: bool,
@@ -820,6 +825,7 @@ impl Plugin for Sector0QaBridgePlugin {
         if let Some(render) = app.get_sub_app_mut(bevy::render::RenderApp) {
             render.insert_resource(gpu.clone());
         }
+        app.init_resource::<weather::WeatherProbe>();
         app.insert_resource(QaBridgeInbox {
             gpu,
             rx: Arc::new(Mutex::new(rx)),
@@ -858,6 +864,7 @@ struct QaRenderParams<'w> {
     lights: ResMut<'w, Sector0DynamicLights>,
     decals: ResMut<'w, Sector0DecalStore>,
     vfx: ResMut<'w, Sector0VfxPool>,
+    weather: Res<'w, weather::WeatherProbe>,
     visual_events: MessageWriter<'w, crate::protocol_bridge::Sector0ServerEvent>,
     atm: ResMut<'w, Sector0AtmosphereState>,
 }
@@ -1158,6 +1165,9 @@ fn process_qa_requests(
                     active_particles: vfx.particles.len(),
                     active_clouds: vfx.smoke_clouds.len(),
                     active_decals: decals.decals.len(),
+                    weather_particles: render.weather.snapshot(),
+                    snow_footprints_lr: weather::footprints(decals),
+                    weather_levels: [atm.rain_level, atm.thunder_level, atm.snow_cover, atm.blizzard_haze],
                     active_test_lights: lights.test_lights.len(),
                     headlights_forced: lights.force_vehicle_headlights,
                     audio_backend_ready: audio_metrics.backend_ready,
@@ -2203,6 +2213,13 @@ fn process_qa_requests(
                 } else {
                     qa_err("non-finite blast wave")
                 }
+            }
+            QaCommand::SnowFootprints => {
+                let boots = decals.decals.iter()
+                    .filter(|d| d.kind == crate::render::decal_pass::DecalKind::SnowFootprint)
+                    .map(|d| (d.pos_world, d.yaw_rad, d.is_right_foot(), d.alpha))
+                    .collect::<Vec<_>>();
+                serde_json::json!({"ok":true,"boots":boots}).to_string()
             }
             QaCommand::GpuTiming { enabled } => {
                 inbox.gpu.restart(enabled);

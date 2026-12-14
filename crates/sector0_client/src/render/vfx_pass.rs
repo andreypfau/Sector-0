@@ -1735,6 +1735,9 @@ fn extract_vfx(main: Res<MainWorld>, mut extracted: ResMut<ExtractedVfx>) {
     }
     // Ambient weather only borrows unused capacity after gameplay particles.
     rain::emit(&main, &mut extracted);
+    if let Some(probe) = main.get_resource::<crate::qa_bridge::weather::WeatherProbe>() {
+        probe.publish(&extracted.particles, extracted.particles.capacity());
+    }
 }
 
 fn create_vfx_pipeline(device: &wgpu::Device) -> VfxGpuPipeline {
