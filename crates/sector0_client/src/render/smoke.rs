@@ -6,7 +6,11 @@ use bevy::render::view::ViewTarget;
 use bevy::render::{ExtractSchedule, MainWorld, RenderApp};
 use bytemuck::{Pod, Zeroable};
 use mcrs_minecraft_render::{FrameView, WorldPass, sky::ExtractedSky};
-use sector0_protocol::messages::SmokeCloudMsg;
+use sector0_protocol::{
+    limits::{DENSITY_CELLS, DENSITY_SIDE},
+    messages::SmokeCloudMsg,
+};
+use std::sync::Arc;
 use wgpu::{self as w, util::DeviceExt};
 
 use super::{
@@ -22,12 +26,40 @@ pub struct ActiveSmokeCloud {
     event: SmokeCloudMsg,
     age: f32,
     anchor_age: f32,
+    density: Option<Arc<[u8; DENSITY_CELLS]>>,
 }
 
 impl ActiveSmokeCloud {
     pub(super) fn from_snapshot(c: &sector0_protocol::EnvironmentCloud) -> Self {
         let age = f32::from(c.age_ticks) * 0.05;
-        Self { event: c.event.clone(), age, anchor_age: age }
+        Self {
+            event: c.event.clone(),
+            age,
+            anchor_age: age,
+            density: c.density.as_deref().copied().map(Arc::new),
+        }
+    }
+
+    fn append_mask(&self, out: &mut Vec<u8>) -> bool {
+        if let Some(grid) = self.density.as_deref() {
+            out.extend_from_slice(grid);
+            return true;
+        }
+        out.resize(out.len() + DENSITY_CELLS, 255);
+        false
+    }
+
+    pub(crate) fn density_info(&self) -> (u32, u32, u32, usize) {
+        let map = self.density.as_deref().unwrap_or(&[255; DENSITY_CELLS]);
+        let hash = map.iter().fold(0x811c9dc5_u32, |h, &v| {
+            (h ^ u32::from(v)).wrapping_mul(16777619)
+        });
+        (
+            self.event.cloud_id,
+            hash,
+            map.iter().map(|&v| u32::from(v)).sum(),
+            map.iter().filter(|&&v| v == 0).count(),
+        )
     }
 
     fn drift(&self) -> f32 {
@@ -61,7 +93,12 @@ pub(super) fn receive(list: &mut Vec<ActiveSmokeCloud>, m: &SmokeCloudMsg) {
     let mut event = m.clone();
     event.radius_m = event.radius_m.min(22.);
     event.duration_s = event.duration_s.min(35.);
-    list.push(ActiveSmokeCloud { event, age: 0., anchor_age: 0. });
+    list.push(ActiveSmokeCloud {
+        event,
+        age: 0.,
+        anchor_age: 0.,
+        density: None,
+    });
 }
 
 // Match step_smoke_clouds' damped displacement at 20 Hz. Evaluate the geometric
@@ -92,6 +129,7 @@ struct Uniform {
 #[derive(Resource, Default)]
 struct Frame {
     clouds: Vec<ActiveSmokeCloud>,
+    mask: Vec<u8>,
     cfg: Sector0RenderConfig,
 }
 
@@ -117,9 +155,13 @@ impl Plugin for SmokePlugin {
 }
 
 fn extract(main: Res<MainWorld>, mut frame: ResMut<Frame>) {
+    frame.mask.clear();
     frame.clouds.clear();
     if let Some(pool) = main.get_resource::<Sector0VfxPool>() {
         frame.clouds.clone_from(&pool.smoke_clouds);
+        for cloud in pool.smoke_clouds.iter().take(LIMIT) {
+            cloud.append_mask(&mut frame.mask);
+        }
     }
     if let Some(cfg) = main.get_resource::<Sector0RenderConfig>() {
         frame.cfg = *cfg;
@@ -130,6 +172,10 @@ struct Pipeline {
     format: w::TextureFormat,
     pipeline: w::RenderPipeline,
     buffer: w::Buffer,
+    volume: w::Texture,
+    grid: w::TextureView,
+    sampler: w::Sampler,
+    uploaded: Vec<u8>,
 }
 
 impl Pipeline {
@@ -182,10 +228,35 @@ impl Pipeline {
             multiview_mask: None,
             cache: None,
         });
+        let volume = device.create_texture(&w::TextureDescriptor {
+            label: Some("voxel smoke multipliers"),
+            size: w::Extent3d {
+                width: DENSITY_SIDE as u32,
+                height: DENSITY_SIDE as u32,
+                depth_or_array_layers: (DENSITY_SIDE * LIMIT) as u32,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D3,
+            format: w::TextureFormat::R8Unorm,
+            usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let grid = volume.create_view(&w::TextureViewDescriptor::default());
+        let sampler = device.create_sampler(&w::SamplerDescriptor {
+            label: Some("smoke lattice"),
+            mag_filter: w::FilterMode::Linear,
+            min_filter: w::FilterMode::Linear,
+            ..Default::default()
+        });
         Self {
             format,
             pipeline,
             buffer,
+            volume,
+            grid,
+            sampler,
+            uploaded: Vec::new(),
         }
     }
 }
@@ -226,7 +297,7 @@ fn draw(
     let thermal = frame.cfg.optics.is_flir();
     let use_hdr = frame.cfg.resolve().use_hdr_pipeline;
     let mut count = 0;
-    for (c, dst) in frame.clouds.iter().zip(u.clouds.iter_mut()) {
+    for (index, c) in frame.clouds.iter().take(LIMIT).enumerate() {
         let m = &c.event;
         let center = (bevy::math::DVec3::from_array(m.center) - origin).as_vec3()
             + Vec3::from_array(m.velocity) * c.drift();
@@ -236,6 +307,9 @@ fn draw(
         let remaining = m.duration_s - c.age;
         let weight = (c.age * 3.).min(1.) * (remaining * 1.6).clamp(0., 1.);
         let radius = m.radius_m * (0.35 + 0.65 * (1. - (-1.6 * c.age).exp()));
+        let Some(dst) = u.clouds.get_mut(count) else {
+            break;
+        };
         dst.sphere = center.extend(radius).to_array();
         let phase = (m.cloud_id.wrapping_mul(2654435761) >> 24) as f32;
         dst.shape = [
@@ -247,14 +321,23 @@ fn draw(
                 },
             phase,
             c.age,
-            0.,
+            if c.density.is_some() {
+                index as f32 + 1.
+            } else {
+                0.
+            },
         ];
         count += 1;
     }
     if count == 0 {
         return;
     }
-    u.info = [count as f32, day, if use_hdr { 1. } else { 0. }, 0.];
+    let detail = match frame.cfg.preset {
+        super::config::Sector0ShaderPreset::High => 1.,
+        super::config::Sector0ShaderPreset::Medium => 0.55,
+        _ => 0.,
+    };
+    u.info = [count as f32, day, if use_hdr { 1. } else { 0. }, detail];
     let target = view.into_inner();
     let (attachment, format) = if use_hdr {
         let Some(hdr) = hdr.as_deref() else {
@@ -279,9 +362,32 @@ fn draw(
     if state.as_ref().is_none_or(|p| p.format != format) {
         *state = Some(Pipeline::new(dev, format));
     }
-    let Some(p) = state.as_ref() else {
+    let Some(p) = state.as_mut() else {
         return;
     };
+    if p.uploaded != frame.mask && !frame.mask.is_empty() {
+        let side = DENSITY_SIDE as u32;
+        queue.write_texture(
+            w::TexelCopyTextureInfo {
+                texture: &p.volume,
+                mip_level: 0,
+                origin: w::Origin3d::ZERO,
+                aspect: w::TextureAspect::All,
+            },
+            &frame.mask,
+            w::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(side),
+                rows_per_image: Some(side),
+            },
+            w::Extent3d {
+                width: side,
+                height: side,
+                depth_or_array_layers: (frame.mask.len() / DENSITY_CELLS) as u32 * side,
+            },
+        );
+        p.uploaded.clone_from(&frame.mask);
+    }
     queue.write_buffer(&p.buffer, 0, bytemuck::bytes_of(&u));
     let group = dev.create_bind_group(&w::BindGroupDescriptor {
         label: Some("cloud depth"),
@@ -294,6 +400,14 @@ fn draw(
             w::BindGroupEntry {
                 binding: 1,
                 resource: w::BindingResource::TextureView(&depth.view),
+            },
+            w::BindGroupEntry {
+                binding: 2,
+                resource: w::BindingResource::TextureView(&p.grid),
+            },
+            w::BindGroupEntry {
+                binding: 3,
+                resource: w::BindingResource::Sampler(&p.sampler),
             },
         ],
     });
@@ -319,20 +433,51 @@ fn draw(
 mod tests {
     use super::*;
     #[test]
+    fn snapshot_preserves_density_and_empty_layers_never_reuse_the_previous_mask() {
+        let mut v = sector0_protocol::EnvironmentCloud {
+            event: SmokeCloudMsg {
+                cloud_id: 9,
+                vehicle_id: 0,
+                center: [2., 0., 0.],
+                velocity: [0., 0., 0.],
+                radius_m: 2.,
+                duration_s: 6.,
+                blocks_thermal: false,
+            },
+            age_ticks: 2,
+            density: Some(Box::new(std::array::from_fn(|i| (i % 251) as u8))),
+        };
+        let mut staging = Vec::new();
+        let cloud = ActiveSmokeCloud::from_snapshot(&v);
+        assert!(cloud.append_mask(&mut staging));
+        assert_eq!(&staging[..], v.density.as_deref().unwrap());
+        v.density = None;
+        let plain = ActiveSmokeCloud::from_snapshot(&v);
+        assert!(!plain.append_mask(&mut staging));
+        assert_eq!(staging.len(), 1024);
+        assert!(staging[512..].iter().all(|&b| b == 255));
+    }
+
+    #[test]
     fn joining_a_mature_cloud_does_not_repeat_the_initial_drift_or_its_lifetime() {
         let snapshot = sector0_protocol::EnvironmentCloud {
             event: SmokeCloudMsg {
-                cloud_id: 1, vehicle_id: 0, center: [2., 0., 0.],
-                velocity: [0.5, 0., 0.], radius_m: 2., duration_s: 6., blocks_thermal: true,
+                cloud_id: 1,
+                vehicle_id: 0,
+                center: [2., 0., 0.],
+                velocity: [0.5, 0., 0.],
+                radius_m: 2.,
+                duration_s: 6.,
+                blocks_thermal: true,
             },
             age_ticks: 100,
             density: None,
         };
-        let mut cloud=ActiveSmokeCloud::from_snapshot(&snapshot);
+        let mut cloud = ActiveSmokeCloud::from_snapshot(&snapshot);
         assert_eq!(cloud.age, 5.);
         assert_eq!(cloud.drift(), 0.);
         assert!(cloud.advance(0.05));
-        assert!((cloud.drift()-0.05).abs()<0.00001);
+        assert!((cloud.drift() - 0.05).abs() < 0.00001);
         assert!(!cloud.advance(0.95));
     }
 

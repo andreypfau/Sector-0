@@ -1,15 +1,25 @@
 //! Per-dimension visual state. No client can create or relocate a cloud here.
+mod voxel_fog;
 use super::wrap_payload;
+use crate::destruct_plugin::BlastWaveNotification;
 use crate::vehicle_plugin::SmokeClouds;
+use bevy_ecs::message::{MessageCursor, Messages};
 use bevy_ecs::prelude::{Component, MessageWriter, Query, Res, ResMut, Resource};
+use bevy_ecs::prelude::{Entity, Local, Single, With};
+use glam::IVec3;
+use mcrs_minecraft_block::definition::{BlockStateFlags, Blocks};
 use mcrs_minecraft_engine_shared::{OutboundPlayerPacket, PacketPayload, to};
+use mcrs_minecraft_engine_world::world::{dimension::Dimension, storage::view::WorldView};
 use mcrs_minecraft_engine_world::{session::Owner, world_seed::WorldSeed};
 use mcrs_minecraft_resource::{ResourceLocation, rl};
+use mcrs_minecraft_volume::BlockVolume;
+use mcrs_voxel::{BlockPos, BlockStateId};
 use sector0_protocol::codec::environment::encode;
 use sector0_protocol::{
     EnvironmentCloud, EnvironmentSnapshot, SmokeCloudMsg, limits::MAX_ENVIRONMENT_CLOUDS,
 };
 use std::collections::HashMap;
+use voxel_fog::{Ripple, Volume};
 
 pub(super) const CHANNEL: ResourceLocation<'static> = rl!("sector0:environment_v1");
 
@@ -52,6 +62,7 @@ pub(crate) struct EnvironmentClock {
     tick: u32,
     revision: u32,
     ages: HashMap<u32, u16>,
+    fields: HashMap<u32, Volume>,
 }
 
 impl EnvironmentClock {
@@ -70,6 +81,56 @@ impl EnvironmentClock {
             *age = age.saturating_add(1);
         }
         if before != retained || retained != self.ages.len() {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    fn refresh(
+        &mut self,
+        raw: &SmokeClouds,
+        mut solid: impl FnMut(IVec3) -> bool,
+        ripples: &[Ripple],
+        preview: bool,
+    ) {
+        self.fields.retain(|id, _| self.ages.contains_key(id));
+        let mut changed = false;
+        for c in raw.0.iter().take(MAX_ENVIRONMENT_CLOUDS) {
+            let Some(&age) = self.ages.get(&c.cloud_id) else {
+                continue;
+            };
+            let v = self
+                .fields
+                .entry(c.cloud_id)
+                .or_insert_with(|| Volume::new(c.center));
+            v.recover();
+            // Phase the small neighbourhood queries so a whole group does not
+            // keep refreshing on the same tick.
+            if age == 1 || self.tick.wrapping_add(c.cloud_id).is_multiple_of(6) {
+                v.terrain(c.center, c.radius_m, &mut solid);
+            }
+            for &ripple in ripples {
+                changed |= v.imprint(c.center, c.radius_m, ripple);
+            }
+            #[cfg(debug_assertions)]
+            if preview {
+                // Visual pulses in the private QA scene. No gameplay action
+                // is synthesized, and these cannot be triggered by a client.
+                if age == 120 {
+                    let p = c.center;
+                    changed |= v.imprint(
+                        p,
+                        c.radius_m,
+                        Ripple::Streak(p - 5. * glam::DVec3::Z, p + 5. * glam::DVec3::Z),
+                    );
+                }
+                if age == 200 {
+                    changed |= v.imprint(c.center, c.radius_m, Ripple::Burst(c.center));
+                }
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = preview;
+        if changed {
             self.revision = self.revision.wrapping_add(1);
         }
     }
@@ -93,7 +154,11 @@ impl EnvironmentClock {
                 Some(EnvironmentCloud {
                     event,
                     age_ticks,
-                    density: None,
+                    density: self
+                        .fields
+                        .get(&c.cloud_id)
+                        .and_then(Volume::grid)
+                        .map(|g| Box::new(*g)),
                 })
             })
             .collect();
@@ -106,14 +171,58 @@ impl EnvironmentClock {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn publish(
     seed: Option<Res<WorldSeed>>,
+    world: WorldView,
+    dimension: Option<Single<Entity, With<Dimension>>>,
+    blocks: Option<Res<Blocks>>,
+    bursts: Option<Res<Messages<BlastWaveNotification>>>,
+    mut cursor: Local<MessageCursor<BlastWaveNotification>>,
+    transients: Query<&crate::weapon_plugin::ActiveSmallArmsBullet>,
+    mut seen: Local<HashMap<IVec3, bool>>,
     raw: Res<SmokeClouds>,
     mut clock: ResMut<EnvironmentClock>,
     mut subs: Query<(&Owner, &mut Subscriber)>,
     mut writer: MessageWriter<OutboundPlayerPacket>,
 ) {
     clock.advance(&raw);
+    let mut ripples = Vec::new();
+    if let Some(bursts) = bursts {
+        for event in cursor.read(&bursts) {
+            if !clock.ages.is_empty() && ripples.len() < 64 {
+                ripples.push(Ripple::Burst(event.origin));
+            }
+        }
+    }
+    if !clock.ages.is_empty() {
+        for trail in transients.iter().take(128) {
+            let sample = &trail.state.proj;
+            ripples.push(Ripple::Streak(sample.prev_pos, sample.pos));
+        }
+    }
+    let view = dimension.and_then(|d| world.get(*d));
+    seen.clear();
+    let solid = |p: IVec3| -> bool {
+        *seen.entry(p).or_insert_with(|| {
+            let (Some(view), Some(blocks)) = (view.as_ref(), blocks.as_deref()) else {
+                return false;
+            };
+            let Ok(id) = view.block(BlockPos::new(p.x, p.y, p.z)) else {
+                return true;
+            };
+            id != BlockStateId::AIR
+                && blocks
+                    .state(id)
+                    .flags
+                    .contains(BlockStateFlags::IS_SOLID_RENDER)
+        })
+    };
+    #[cfg(debug_assertions)]
+    let preview = !raw.0.is_empty() && crate::qa_local::Config::from_env().clouds > 0;
+    #[cfg(not(debug_assertions))]
+    let preview = false;
+    clock.refresh(&raw, solid, &ripples, preview);
     let mut bodies = HashMap::new();
     for (&Owner(session), mut sub) in &mut subs {
         if !sub.due(&clock) {
@@ -179,6 +288,47 @@ mod tests {
         assert!(sub.due(&clock));
         assert!(clock.snapshot(&raw, 9, 123).clouds.is_empty());
         assert!(!sub.due(&clock));
+    }
+
+    #[test]
+    fn published_grid_survives_late_join_and_disappears_with_its_source() {
+        let mut clock = EnvironmentClock::default();
+        let mut raw = SmokeClouds::default();
+        let p = DVec3::splat(0.5);
+        raw.0.push(SmokeCloudEntry {
+            cloud_id: 17,
+            vehicle_id: 0,
+            center: p,
+            velocity: Vec3::ZERO,
+            radius_m: 4.,
+            remaining_s: 12.,
+            blocks_thermal: true,
+        });
+        clock.advance(&raw);
+        clock.refresh(&raw, |_| false, &[Ripple::Burst(p)], false);
+        let one = clock.snapshot(&raw, 3, 7);
+        let late = clock.snapshot(&raw, 4, 7);
+        assert!(one.clouds[0].density.is_some());
+        assert_eq!(one.clouds, late.clouds);
+        assert_eq!(
+            sector0_protocol::codec::environment::decode(&encode(&late).unwrap()).unwrap(),
+            late
+        );
+        let mut sub = Subscriber::new(1);
+        assert!(sub.due(&clock));
+        clock.advance(&raw);
+        clock.refresh(
+            &raw,
+            |_| false,
+            &[Ripple::Streak(p - 3. * DVec3::Z, p + 3. * DVec3::Z)],
+            false,
+        );
+        assert!(sub.due(&clock));
+        raw.0.clear();
+        clock.advance(&raw);
+        clock.refresh(&raw, |_| false, &[], false);
+        assert!(clock.fields.is_empty());
+        assert!(clock.snapshot(&raw, 4, 7).clouds.is_empty());
     }
 
     #[test]

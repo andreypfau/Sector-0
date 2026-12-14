@@ -94,6 +94,7 @@ pub struct BoreWispEmitter {
 pub struct Sector0VfxPool {
     pub particles: Vec<Particle>,
     pub smoke_clouds: Vec<ActiveSmokeCloud>,
+    pub(crate) cloud_stamp: (u32, Option<u32>),
     pub bore_wisps: Vec<BoreWispEmitter>,
     pub vehicle_tracks: HashMap<u32, VehicleVfxTrack>,
     pub vehicle_fire_accum_s: f32,
@@ -101,6 +102,25 @@ pub struct Sector0VfxPool {
 }
 
 impl Sector0VfxPool {
+    fn apply_cloud_frame(
+        &mut self,
+        generation: u32,
+        snapshot: Option<&sector0_protocol::EnvironmentSnapshot>,
+    ) {
+        // The network may already have the next sample while QA observes the
+        // previous render frame. Label the data when we actually consume it.
+        let stamp = (generation, snapshot.map(|frame| frame.sequence));
+        if self.cloud_stamp == stamp {
+            return;
+        }
+        self.smoke_clouds.clear();
+        if let Some(frame) = snapshot {
+            self.smoke_clouds
+                .extend(frame.clouds.iter().map(ActiveSmokeCloud::from_snapshot));
+        }
+        self.cloud_stamp = stamp;
+    }
+
     fn next_rand(&mut self) -> f32 {
         self.rng_state = self
             .rng_state
@@ -930,7 +950,6 @@ impl Plugin for Sector0VfxPassPlugin {
 fn consume_server_vfx_events(
     mut events: MessageReader<Sector0ServerEvent>,
     state: Option<Res<Sector0ClientWorldState>>,
-    mut last: Local<(u32, Option<u32>)>,
     sockets: Option<Res<super::geo_gbuffer::FxSockets>>,
     mut pool: ResMut<Sector0VfxPool>,
     mut lights: ResMut<Sector0DynamicLights>,
@@ -938,13 +957,7 @@ fn consume_server_vfx_events(
 ) {
     let authoritative = state.as_deref().and_then(|s| s.environment.latest.as_ref());
     let stamp = state.as_deref().map_or((0, None), |s| s.environment.stamp());
-    if *last != stamp {
-        *last = stamp;
-        pool.smoke_clouds.clear();
-        if let Some(snapshot) = authoritative {
-            pool.smoke_clouds.extend(snapshot.clouds.iter().map(ActiveSmokeCloud::from_snapshot));
-        }
-    }
+    pool.apply_cloud_frame(stamp.0, authoritative);
     for ev in events.read() {
         match &ev.message {
             ServerMessage::ProjectileSpawn(p) => {
@@ -2154,6 +2167,40 @@ pub(crate) fn run_vfx_pass(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_samples_only_advertise_the_frame_already_applied_to_the_pool() {
+        let mut pool = Sector0VfxPool::default();
+        let mut snapshot = sector0_protocol::EnvironmentSnapshot {
+            generation: 5,
+            sequence: 42,
+            decor: 12,
+            clouds: vec![sector0_protocol::EnvironmentCloud {
+                event: sector0_protocol::SmokeCloudMsg {
+                    cloud_id: 1,
+                    vehicle_id: 0,
+                    center: [0.; 3],
+                    velocity: [0.; 3],
+                    radius_m: 3.,
+                    duration_s: 20.,
+                    blocks_thermal: true,
+                },
+                age_ticks: 40,
+                density: Some(Box::new([192; 512])),
+            }],
+        };
+        pool.apply_cloud_frame(5, Some(&snapshot));
+        snapshot.sequence += 4;
+        snapshot.clouds[0].density = None;
+        assert_eq!(pool.cloud_stamp, (5, Some(42)));
+        assert_eq!(pool.smoke_clouds[0].density_info().2, 192 * 512);
+        pool.apply_cloud_frame(5, Some(&snapshot));
+        assert_eq!(pool.cloud_stamp, (5, Some(46)));
+        assert_eq!(pool.smoke_clouds[0].density_info().2, 255 * 512);
+        pool.apply_cloud_frame(6, None);
+        assert!(pool.smoke_clouds.is_empty());
+        assert_eq!(pool.cloud_stamp, (6, None));
+    }
 
     #[test]
     fn test_vfx_pool_enforces_16384_cap_and_finite_physics() {

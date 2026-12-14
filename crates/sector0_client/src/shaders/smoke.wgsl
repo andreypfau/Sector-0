@@ -9,6 +9,17 @@ struct Scene {
 }
 @group(0) @binding(0) var<uniform> u: Scene;
 @group(0) @binding(1) var depth_tex: texture_depth_2d;
+@group(0) @binding(2) var volumes: texture_3d<f32>;
+@group(0) @binding(3) var lattice: sampler;
+
+// Each slot owns exactly eight slices. Filtering can reach the centre of
+// the last texel, never the first value of another cloud.
+fn multiplier(p: vec3<f32>, slot: f32, growth: f32) -> f32 {
+    if slot <= 0.0 { return 1.0; }
+    let texel = clamp(p * (4.0 * growth) + 4.0, vec3<f32>(0.5), vec3<f32>(7.5));
+    let coord = (texel + vec3<f32>(0.,0.,8.*(slot-1.))) / vec3<f32>(textureDimensions(volumes));
+    return textureSampleLevel(volumes, lattice, coord, 0.).r;
+}
 
 @vertex
 fn vs(@builtin(vertex_index) n: u32) -> @builtin(position) vec4<f32> {
@@ -47,18 +58,25 @@ fn fs(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> {
         let last = min(mid + half_len, limit);
         if last <= first { continue; }
         let step_len = (last-first)/8.0;
+        let growth = 1.0 - 0.65 * exp(-1.6*c.shape.z);
+        let phase = c.shape.y + c.shape.z * 0.61;
         // Pixels remain anchored to the cloud, including when the camera is inside.
         for (var j=0u; j<8u; j++) {
             let at = first + (f32(j)+0.5)*step_len;
             let p = (dir * at - to)/r;
             let cell = floor(p * 7.0);
             let variation = grain(cell, c.shape.y);
-            let curl = sin(dot(p,vec3<f32>(4.5,2.4,-3.6)) - c.shape.z * 0.73 + c.shape.y);
-            let edge = 0.78 + variation*0.18 + 0.05*curl;
-            let density = 1.0-smoothstep(0.39,edge,length(p));
+            let curl = sin(dot(p,vec3<f32>(4.5,2.4,-3.6)) - phase);
+            let roll = sin(dot(p,vec3<f32>(-3.8,5.1,2.9)) + phase*0.64);
+            // Shared silhouette. Presets affect lighting detail only.
+            let edge = 0.82 + (variation-0.5)*0.20 + 0.102*curl + 0.068*roll;
+            let puffy = vec3<f32>(p.x - 0.085 * p.y, p.y * 1.04, p.z - 0.05 * p.y);
+            let falloff = 1.0-smoothstep(0.37,edge,length(puffy));
+            let density = falloff * multiplier(p, c.shape.w, growth);
             let amount = c.shape.x * density * (0.62+0.38*variation) * step_len;
+            let rim = u.info.w * (0.08*roll + 0.07*curl + 0.10*(0.5-falloff));
             tau += amount;
-            light += amount * (0.74 + 0.21*p.y + 0.16*variation + 0.07*curl);
+            light += amount * (0.74 + 0.21*p.y + 0.16*variation + rim);
         }
     }
     if tau < 0.001 { discard; }
