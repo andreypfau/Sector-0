@@ -60,6 +60,9 @@ fn fs(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> {
         let step_len = (last-first)/8.0;
         let growth = 1.0 - 0.65 * exp(-1.6*c.shape.z);
         let phase = c.shape.y + c.shape.z * 0.61;
+        let wind_phase = u.eye.w + dot(c.sphere.xz, vec2<f32>(4., 3.)) * (6.2831853 / 128.);
+        let gust = 0.48 + 0.40 * sin(wind_phase);
+        let lean = vec2<f32>(0.8, 0.6) * (0.075 + 0.135 * gust);
         // Pixels remain anchored to the cloud, including when the camera is inside.
         for (var j=0u; j<8u; j++) {
             let at = first + (f32(j)+0.5)*step_len;
@@ -70,7 +73,10 @@ fn fs(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> {
             let roll = sin(dot(p,vec3<f32>(-3.8,5.1,2.9)) + phase*0.64);
             // Shared silhouette. Presets affect lighting detail only.
             let edge = 0.82 + (variation-0.5)*0.20 + 0.102*curl + 0.068*roll;
-            let puffy = vec3<f32>(p.x - 0.085 * p.y, p.y * 1.04, p.z - 0.05 * p.y);
+            // Bend only the upper fringe. Voxel coordinates, the base and
+            // the central density stay fixed in the replicated volume.
+            let shift = lean * max(p.y, 0.);
+            let puffy = vec3<f32>(p.x - shift.x, p.y * 1.04, p.z - shift.y);
             let falloff = 1.0-smoothstep(0.37,edge,length(puffy));
             let density = falloff * multiplier(p, c.shape.w, growth);
             let amount = c.shape.x * density * (0.62+0.38*variation) * step_len;
