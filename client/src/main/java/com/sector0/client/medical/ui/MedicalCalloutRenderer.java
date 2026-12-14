@@ -1,5 +1,7 @@
 package com.sector0.client.medical.ui;
 
+import com.sector0.client.medical.MedicalClientState;
+import com.sector0.client.medical.MedicalHoldController;
 import java.util.List;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
@@ -16,6 +18,18 @@ public final class MedicalCalloutRenderer {
 	private static final int BG_DARK = 0xC80B1014;
 
 	private MedicalCalloutRenderer() {
+	}
+
+	public static void renderHold(GuiGraphicsExtractor gfx, Font font, MedicalHoldController hold, int y) {
+		var progress = hold.progress();
+		String label = progress == null ? "Ожидание ответа…" : MedicalClientState.zoneNameRu(progress.zone())
+			+ "  •  Удерживайте ПКМ";
+		int w = Math.min(gfx.guiWidth() - 12, Math.max(180, font.width(label) + 18));
+		int x = (gfx.guiWidth() - w) / 2;
+		gfx.fill(x, y, x + w, y + 22, BG_DARK);
+		gfx.outline(x, y, w, 22, ACCENT_TACTICAL);
+		gfx.centeredText(font, label, gfx.guiWidth() / 2, y + 5, 0xFFEAF3F0);
+		gfx.fill(x + 2, y + 17, x + 2 + Math.round((w - 4) * hold.fraction()), y + 20, ACCENT_TACTICAL);
 	}
 
 	public static void renderAnchoredBubble(

@@ -76,12 +76,8 @@ public abstract class KeyboardInputMixin extends ClientInput {
 			return;
 		}
 		if (screen instanceof MedicalInspectionScreen medScreen) {
-			if (medScreen.isComplexMinigameActive()) {
-				boolean sprint = InputConstants.isKeyDown(InputConstants.KEY_LCONTROL);
-				boolean jump = InputConstants.isKeyDown(InputConstants.KEY_SPACE);
-				if (sprint || jump) {
-					medScreen.cancelComplexProcedureFromMovement();
-				}
+			if (InputConstants.isKeyDown(InputConstants.KEY_LCONTROL) || InputConstants.isKeyDown(InputConstants.KEY_SPACE)) {
+				medScreen.cancelHold();
 			}
 			this.keyPresses = Input.EMPTY;
 			this.moveVector = Vec2.ZERO;

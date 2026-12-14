@@ -431,10 +431,10 @@ public final class DragDropTrayWidget {
 		lines.add(formatChargesLong(hovered.entry()));
 		if (hovered.disabledByEnclosedCab() && hovered.disabledReason() != null) {
 			lines.add(hovered.disabledReason());
-		} else if (hovered.compatible()) {
-			lines.add("Подходит • ЛКМ перетащить");
+		} else if (hovered.entry().slot() > 8) {
+			lines.add("Нужен слот быстрого доступа");
 		} else {
-			lines.add("ЛКМ — взять в руку");
+			lines.add("ЛКМ — выбрать  •  Удерживайте ПКМ");
 		}
 		int accent = hovered.disabledByEnclosedCab()
 			? MedicalCalloutRenderer.ACCENT_CRIMSON

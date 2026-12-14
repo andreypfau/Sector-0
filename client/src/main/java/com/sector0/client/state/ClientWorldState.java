@@ -1,6 +1,7 @@
 package com.sector0.client.state;
 
 import com.sector0.client.medical.MedicalClientState;
+import com.sector0.client.medical.MedicalHoldController;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleSpec;
 import com.sector0.client.protocol.Sector0Flags;
@@ -29,6 +30,7 @@ import com.sector0.client.protocol.Sector0Messages.MagPackSessionSync;
 import com.sector0.client.protocol.Sector0Messages.MapTileChunk;
 import com.sector0.client.protocol.Sector0Messages.MedicalDetailedState;
 import com.sector0.client.protocol.Sector0Messages.MedicalInspectSnapshot;
+import com.sector0.client.protocol.Sector0Messages.MedicalHoldSync;
 import com.sector0.client.protocol.Sector0Messages.MedicalSessionAck;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
 import com.sector0.client.protocol.Sector0Messages.NpcPosture;
@@ -1495,6 +1497,7 @@ public final class ClientWorldState {
 	private MedicalInspectSnapshot latestInspectSnapshot;
 	private long latestInspectSnapshotReceivedAtNs;
 	private final ArrayDeque<MedicalSessionAck> pendingSessionAcks = new ArrayDeque<>();
+	private final MedicalHoldController medicalHold = new MedicalHoldController();
 	private final ArrayDeque<CorpsePostMortemUpdate> pendingCorpseUpdates = new ArrayDeque<>();
 	private final Set<Integer> deadEntitiesWithCorpse = new HashSet<>();
 	private final ArrayDeque<CorpseRagdoll> pendingRagdolls = new ArrayDeque<>();
@@ -1845,8 +1848,13 @@ public final class ClientWorldState {
 				latestInspectSnapshot = m;
 				latestInspectSnapshotReceivedAtNs = nowNs;
 			}
-			case com.sector0.client.protocol.Sector0Messages.MedicalHoldSync ignored -> { /* Native timeline. */ }
-			case MedicalSessionAck m -> pushBounded(pendingSessionAcks, m, MAX_PENDING_EVENTS);
+			case MedicalHoldSync m -> {
+				if (m.entityId() == localPlayerEntityId) medicalHold.onSync(m);
+			}
+			case MedicalSessionAck m -> {
+				medicalHold.onAck(m);
+				pushBounded(pendingSessionAcks, m, MAX_PENDING_EVENTS);
+			}
 			case PeerMedicalVisualSync m -> {
 				PeerMedicalVisualSync prev = peerMedicalVisuals.put(m.entityId(), m);
 				if (m.animKind() == 0) {
@@ -2125,6 +2133,7 @@ public final class ClientWorldState {
 		latestInspectSnapshot = null;
 		latestInspectSnapshotReceivedAtNs = 0L;
 		pendingSessionAcks.clear();
+		medicalHold.clear();
 		pendingCorpseUpdates.clear();
 		deadEntitiesWithCorpse.clear();
 		pendingRagdolls.clear();
@@ -2372,6 +2381,10 @@ public final class ClientWorldState {
 			}
 		}
 		return extrapolatedBleedoutS(baseBleedoutS, receivedAtNs, nowNs, hasHeavy, hasLight);
+	}
+
+	public MedicalHoldController medicalHold() {
+		return medicalHold;
 	}
 
 	public List<MedicalSessionAck> drainPendingSessionAcks() {

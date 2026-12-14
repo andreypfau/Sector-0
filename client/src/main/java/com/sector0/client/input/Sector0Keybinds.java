@@ -10,12 +10,10 @@ import com.sector0.client.input.VehicleInputController.InputSnapshot;
 import com.sector0.client.map.ArtilleryMapScreen;
 import com.sector0.client.medical.MedicalAssetRegistry;
 import com.sector0.client.medical.MedicalClientState;
+import com.sector0.client.medical.MedicalHoldController;
 import com.sector0.client.medical.MedicalPoseAnimator.ProvisionLoopController;
-import com.sector0.client.medical.ui.BlisterPackScreen;
-import com.sector0.client.medical.ui.DragDropTrayWidget;
 import com.sector0.client.medical.ui.DragDropTrayWidget.InventoryEntry;
 import com.sector0.client.medical.ui.MedicalInspectionScreen;
-import com.sector0.client.medical.ui.SyringeDoseScreen;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleAssetRegistry.VehicleAssets;
 import com.sector0.client.model.VehicleSpec.CabRadioDef;
@@ -24,7 +22,6 @@ import com.sector0.client.model.VehicleSpec.SeatDef;
 import com.sector0.client.net.Sector0Network;
 import com.sector0.client.protocol.Sector0Flags;
 import com.sector0.client.protocol.Sector0Messages;
-import com.sector0.client.protocol.Sector0Messages.BodyZone;
 import com.sector0.client.protocol.Sector0Messages.ClientMessage;
 import com.sector0.client.protocol.Sector0Messages.EwJammerEntry;
 import com.sector0.client.protocol.Sector0Messages.EwJammerMountAction;
@@ -1005,6 +1002,10 @@ public final class Sector0Keybinds {
 		return cachedAimedMedicalTarget;
 	}
 
+	public static KeyMapping medicalInspectKey() {
+		return medicalInspect;
+	}
+
 	public static String heldMedicalItemForPickupHint() {
 		return cachedHeldMedicalItemId;
 	}
@@ -1216,6 +1217,7 @@ public final class Sector0Keybinds {
 	) {
 		LocalPlayer player = client.player;
 		if (player == null || client.level == null) {
+			worldState.medicalHold().clear();
 			drainAllClicks();
 			resetEdges(true);
 			clearGrenadeLocalState();
@@ -1264,6 +1266,10 @@ public final class Sector0Keybinds {
 		}
 		if (doorSlamPending && !client.isPaused()) {
 			Sector0ClientMod.audioEngine().playCabDoorClank(client);
+		}
+		if (!client.isWindowActive() || client.isPaused() || uavCam.isActive()
+			|| (client.gui.screen() != null && !(client.gui.screen() instanceof MedicalInspectionScreen))) {
+			worldState.medicalHold().cancel(Sector0Network::send);
 		}
 		if (client.gui.screen() != null || client.isPaused()) {
 			if (!client.isPaused()) {
@@ -1894,34 +1900,21 @@ public final class Sector0Keybinds {
 			}
 		}
 
-		if (!grenadeOwnsRmb && !rmbHandledByEquipment && !seatedBefore && !incapacitated && heldMedMain != null && MedicalAssetRegistry.isMedicalItem(heldMedMain)) {
-			boolean useClicked = false;
-			while (client.options.keyUse.consumeClick()) {
-				useClicked = true;
-			}
-			client.options.keyUse.setDown(false);
-			if (useRising || useClicked) {
-				Sector0ClientMod.medicalHintProfile().markFirstPickupSeen(heldMedMain);
-				int slot = player.getInventory().getSelectedSlot();
-				ItemStack stack = player.getMainHandItem();
-				if (MedicalAssetRegistry.isBlisterItem(heldMedMain)) {
-					int mask = Sector0ClientMod.medicalClientState().resolveBlisterMask(
-						slot, stack, System.currentTimeMillis()
-					);
-					client.gui.setScreen(new BlisterPackScreen(slot, heldMedMain, mask));
-				} else if (MedicalAssetRegistry.isSyringeItem(heldMedMain)) {
-					client.gui.setScreen(new SyringeDoseScreen(
-						MedicalClientState.TARGET_SELF, player.getId(), BodyZone.LEFT_ARM,
-						slot, heldMedMain, MedicalAssetRegistry.readCharges(stack), null
-					));
-				} else {
-					InventoryEntry entry = resolveSelectedMedicalEntry(player);
-					client.gui.setScreen(new MedicalInspectionScreen(
-						MedicalClientState.TARGET_SELF, player.getId(), "Ваше состояние", entry
-					));
-				}
-				rmbHandledByEquipment = true;
-			}
+		MedicalHoldController hold = worldState.medicalHold();
+		if (!grenadeOwnsRmb && !weaponConsumedRmb && !rmbHandledByEquipment && !seatedBefore
+			&& !incapacitated && MedicalAssetRegistry.isMedicalItem(heldMedMain)) {
+			// Suppress vanilla clicks but keep the physical down state for subsequent samples.
+			drainKeyClicks(client.options.keyUse);
+			rmbHandledByEquipment = true;
+			boolean enabled = client.isWindowActive() && client.gui.screen() == null && !attackDown
+				&& !client.options.keyJump.isDown() && !client.options.keyDrop.isDown() && !enterPressed
+				&& !Sector0ClientMod.parkourController().isActive() && !Sector0ClientMod.weaponClientState().physics().isRolling();
+			if (enabled && useRising && useDown) Sector0ClientMod.medicalHintProfile().markFirstPickupSeen(heldMedMain);
+			hold.sample(useRising, useDown, enabled && useDown ? new MedicalHoldController.Selection(
+				MedicalClientState.TARGET_SELF, player.getId(), hold.selfZone(), player.getInventory().getSelectedSlot(),
+				heldMedMain, player.getMainHandItem()) : null, Sector0Network::send);
+		} else {
+			hold.cancel(Sector0Network::send);
 		}
 
 		// On-foot single-click / hold RMB Tarkov provision consumption loop (0x2A).
@@ -1978,7 +1971,8 @@ public final class Sector0Keybinds {
 		int quadrantElStep = (arrowUp ? 1 : 0) - (arrowDown ? 1 : 0);
 		boolean anyArrowDown = arrowLeft || arrowRight || arrowUp || arrowDown;
 
-		boolean allowRmbBoardFallback = !grenadeOwnsRmb && !weaponConsumedRmb && rmbRes.action() == RightClickAction.FALLBACK_VANILLA_OR_VEHICLE;
+		boolean allowRmbBoardFallback = !grenadeOwnsRmb && !weaponConsumedRmb && !rmbHandledByEquipment
+			&& rmbRes.action() == RightClickAction.FALLBACK_VANILLA_OR_VEHICLE;
 		boolean rmbBoardPressed = false;
 		if (!seatedBefore && resolvedLookTargetId >= 0 && allowRmbBoardFallback) {
 			VehicleClientEntity lookVehicle = worldState.vehicle(resolvedLookTargetId).orElse(null);

@@ -999,8 +999,16 @@ public final class Sector0HudRenderer {
 			);
 		}
 
-		// First-pickup MLRS-style callout cloud above the hotbar for unseen medical/provision items.
-		if (!activeVehicleSeated) {
+		// Show only the local server-confirmed action above the hotbar.
+		var medicalState = Sector0ClientMod.medicalClientState();
+		boolean inWorld = client.gui.screen() == null;
+		String banner = medicalState.activeBanner().orElse(null);
+		if (inWorld && worldState.medicalHold().active()) {
+			MedicalCalloutRenderer.renderHold(gfx, font, worldState.medicalHold(), screenH - 80);
+		} else if (inWorld && banner != null) {
+			gfx.centeredText(font, banner, screenW / 2, screenH - 71,
+				medicalState.isBannerError() ? 0xFFFF9999 : 0xFFC6F8D6);
+		} else if (inWorld && !activeVehicleSeated) {
 			String heldMedId = Sector0Keybinds.heldMedicalItemForPickupHint();
 			if (heldMedId != null && Sector0ClientMod.medicalHintProfile().shouldShowFirstPickupHint(heldMedId)) {
 				long elapsed = nowMs - Sector0Keybinds.heldMedicalItemStartMs();
