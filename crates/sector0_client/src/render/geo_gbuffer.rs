@@ -1650,6 +1650,7 @@ pub(crate) fn draw_geo_gbuffer(
     pipes: Option<Res<GeoGBufferPipelines>>,
     heat_opt: Option<ResMut<EntityHeatTarget>>,
     device: Res<RenderDevice>,
+    mut details: super::gpu_timers::Details,
     mut ctx: RenderContext,
 ) {
     let depth = view.into_inner();
@@ -1731,18 +1732,23 @@ pub(crate) fn draw_geo_gbuffer(
         ],
     });
 
+    let gpu_time = details.begin(wgpu_dev, "geometry");
     let mut pass = ctx
         .command_encoder()
         .begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("sector0_geo_gbuffer_pass"),
             color_attachments: &color_attachments,
             depth_stencil_attachment: Some(depth.get_attachment(wgpu::StoreOp::Store)),
-            timestamp_writes: None,
+            timestamp_writes: gpu_time.as_ref().map(|sample| sample.writes()),
             occlusion_query_set: None,
             multiview_mask: None,
         });
 
     if reg.batches.is_empty() {
+        drop(pass);
+        if let Some(sample) = gpu_time {
+            sample.finish(ctx.command_encoder());
+        }
         return;
     }
 
@@ -1765,6 +1771,10 @@ pub(crate) fn draw_geo_gbuffer(
             batch.instance_index..(batch.instance_index + 1),
         );
     }
+    drop(pass);
+    if let Some(sample) = gpu_time {
+        sample.finish(ctx.command_encoder());
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1775,6 +1785,7 @@ pub(crate) fn draw_geo_forward_off(
     registry: Option<Res<GpuGeoRegistry>>,
     pipes_opt: Option<ResMut<GeoGBufferPipelines>>,
     device: Res<RenderDevice>,
+    mut details: super::gpu_timers::Details,
     mut ctx: RenderContext,
 ) {
     if extracted.config.resolve().use_hdr_pipeline {
@@ -1813,6 +1824,7 @@ pub(crate) fn draw_geo_forward_off(
         ],
     });
 
+    let gpu_time = details.begin(wgpu_dev, "geometry_forward");
     let mut pass = ctx
         .command_encoder()
         .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1826,7 +1838,7 @@ pub(crate) fn draw_geo_forward_off(
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: None,
+            timestamp_writes: gpu_time.as_ref().map(|sample| sample.writes()),
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -1848,6 +1860,10 @@ pub(crate) fn draw_geo_forward_off(
             0,
             batch.instance_index..(batch.instance_index + 1),
         );
+    }
+    drop(pass);
+    if let Some(sample) = gpu_time {
+        sample.finish(ctx.command_encoder());
     }
 }
 

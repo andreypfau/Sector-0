@@ -699,6 +699,7 @@ pub(super) fn run_post_chain(
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     gpu_opt: Option<ResMut<PostChainGpu>>,
+    mut details: super::gpu_timers::Details,
     mut ctx: RenderContext,
 ) {
     let wgpu_dev = device.wgpu_device();
@@ -782,6 +783,18 @@ pub(super) fn run_post_chain(
                         },
                     ],
                 });
+            const LABELS: [&str; 2 * BLOOM_MIPS - 1] = [
+                "bloom_extract",
+                "bloom_down_1",
+                "bloom_down_2",
+                "bloom_down_3",
+                "bloom_up_0",
+                "bloom_up_1",
+                "bloom_up_2",
+            ];
+            let gpu_time = LABELS
+                .get(slot)
+                .and_then(|label| details.begin(wgpu_dev, label));
             let mut pass = ctx
                 .command_encoder()
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -800,13 +813,17 @@ pub(super) fn run_post_chain(
                         },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: gpu_time.as_ref().map(|sample| sample.writes()),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
             pass.set_pipeline(pipe);
             pass.set_bind_group(0, &bg, &[]);
             pass.draw(0..3, 0..1);
+            drop(pass);
+            if let Some(sample) = gpu_time {
+                sample.finish(ctx.command_encoder());
+            }
         };
 
         // Extract -> mip[0] (higher threshold keeps pixelated muzzle flashes crisp without huge blur halo).
@@ -997,9 +1014,9 @@ pub(super) fn run_post_chain(
             wgpu_dev,
             ctx.command_encoder(),
             &gpu.final_u_buf,
-            &depth_copy.view,
-            &hdr.view,
+            [&depth_copy.view, &hdr.view],
             shadows,
+            &mut details,
         );
     }
     let Some((_, final_pipe)) = gpu.final_pipe.as_ref() else {
@@ -1052,19 +1069,24 @@ pub(super) fn run_post_chain(
                 },
             ],
         });
+        let gpu_time = details.begin(wgpu_dev, "post_colour");
         let mut pass = ctx
             .command_encoder()
             .begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("sector0_post_final_pass"),
                 color_attachments: &[Some(target.get_color_attachment())],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: gpu_time.as_ref().map(|sample| sample.writes()),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
         pass.set_pipeline(final_pipe);
         pass.set_bind_group(0, &bg, &[]);
         pass.draw(0..3, 0..1);
+        drop(pass);
+        if let Some(sample) = gpu_time {
+            sample.finish(ctx.command_encoder());
+        }
     } else {
         // OFF preset with active status/NVG overlay: ping-pong ViewTarget directly.
         let post = target.post_process_write();
@@ -1110,6 +1132,7 @@ pub(super) fn run_post_chain(
                 },
             ],
         });
+        let gpu_time = details.begin(wgpu_dev, "post_overlay");
         let mut pass = ctx
             .command_encoder()
             .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1124,13 +1147,17 @@ pub(super) fn run_post_chain(
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: gpu_time.as_ref().map(|sample| sample.writes()),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
         pass.set_pipeline(final_pipe);
         pass.set_bind_group(0, &bg, &[]);
         pass.draw(0..3, 0..1);
+        drop(pass);
+        if let Some(sample) = gpu_time {
+            sample.finish(ctx.command_encoder());
+        }
     }
 }
 

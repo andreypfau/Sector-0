@@ -54,6 +54,7 @@ enum Miss {
 struct Window {
     serial: u64,
     enabled: bool,
+    detailed: bool,
     rows: Samples,
     losses: Losses,
 }
@@ -64,15 +65,25 @@ struct Window {
 pub(crate) struct GpuSamples(Arc<Mutex<Window>>);
 
 impl GpuSamples {
-    pub(crate) fn restart(&self, enabled: bool) {
+    pub(crate) fn restart(&self, enabled: bool, detailed: bool) {
         if let Ok(mut w) = self.0.lock() {
             w.serial = w.serial.wrapping_add(1);
             w.enabled = enabled;
+            w.detailed = enabled && detailed;
             w.rows.clear();
             w.losses.clear();
         }
     }
 
+    fn request(&self, extra: bool) -> Option<Request> {
+        let w = self.0.lock().ok()?;
+        (w.enabled && (!extra || w.detailed)).then_some(Request {
+            epoch: w.serial,
+            detailed: w.detailed,
+        })
+    }
+
+    #[cfg(test)]
     fn epoch(&self) -> Option<u64> {
         let w = self.0.lock().ok()?;
         w.enabled.then_some(w.serial)
@@ -133,10 +144,68 @@ struct Readback {
     busy: Arc<AtomicBool>,
 }
 
-/// At most one asynchronous readback per pass. Skip frames while the GPU
-/// is busy. No device polling, waits or allocations on ordinary clients.
+/// Preserve the original single-buffer baseline by default. Only the
+/// dedicated detailed run pipelines three in-flight readbacks per pass.
+const DEPTH: usize = 3;
+
+struct Request {
+    epoch: u64,
+    detailed: bool,
+}
+
+impl Request {
+    fn available(&self, busy: impl Iterator<Item = bool>) -> Option<usize> {
+        busy.take(if self.detailed { DEPTH } else { 1 })
+            .position(|b| !b)
+    }
+}
+
 #[derive(Default)]
-pub(super) struct PassClock(Option<Readback>);
+pub(super) struct PassClock([Option<Readback>; DEPTH]);
+
+/// Extra probes have no GPU resources outside a detailed recording. Bevy
+/// owns one local map per system. Keys are static render pass names.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct Details<'w, 's> {
+    log: Option<Res<'w, GpuSamples>>,
+    clocks: Local<'s, BTreeMap<&'static str, PassClock>>,
+    queue: Res<'w, bevy::render::renderer::RenderQueue>,
+}
+
+pub(super) struct Detail<'a> {
+    sample: Sample<'a>,
+    period: f32,
+}
+
+impl Details<'_, '_> {
+    pub(super) fn begin(
+        &mut self,
+        device: &wgpu::Device,
+        label: &'static str,
+    ) -> Option<Detail<'_>> {
+        let log = self.log.as_deref()?;
+        let req = log.request(true)?;
+        let sample = self
+            .clocks
+            .entry(label)
+            .or_default()
+            .start_for(log, req, device, label)?;
+        Some(Detail {
+            sample,
+            period: self.queue.get_timestamp_period(),
+        })
+    }
+}
+
+impl Detail<'_> {
+    pub(super) fn writes(&self) -> wgpu::RenderPassTimestampWrites<'_> {
+        self.sample.writes()
+    }
+
+    pub(super) fn finish(self, encoder: &mut wgpu::CommandEncoder) {
+        self.sample.finish(encoder, self.period);
+    }
+}
 
 pub(super) struct Sample<'a> {
     buffers: &'a Readback,
@@ -153,12 +222,31 @@ impl PassClock {
         label: &'static str,
     ) -> Option<Sample<'_>> {
         let log = log?;
-        let epoch = log.epoch()?;
+        self.start_for(log, log.request(false)?, device, label)
+    }
+
+    fn start_for(
+        &mut self,
+        log: &GpuSamples,
+        request: Request,
+        device: &wgpu::Device,
+        label: &'static str,
+    ) -> Option<Sample<'_>> {
+        let epoch = request.epoch;
         if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
             log.missed(epoch, label, Miss::Unsupported);
             return None;
         }
-        let buffers = self.0.get_or_insert_with(|| {
+        let slot = request.available(
+            self.0
+                .iter()
+                .map(|b| b.as_ref().is_some_and(|r| r.busy.load(Ordering::Acquire))),
+        );
+        let Some(buffer_slot) = slot.and_then(|i| self.0.get_mut(i)) else {
+            log.missed(epoch, label, Miss::Pending);
+            return None;
+        };
+        let buffers = buffer_slot.get_or_insert_with(|| {
             let buffer = |usage| {
                 device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some(label),
@@ -179,10 +267,6 @@ impl PassClock {
                 busy: Arc::default(),
             }
         });
-        if buffers.busy.load(Ordering::Acquire) {
-            log.missed(epoch, label, Miss::Pending);
-            return None;
-        }
         Some(Sample {
             buffers,
             log: log.clone(),
@@ -236,9 +320,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_detailed_measurements_can_reuse_a_free_slot_while_the_first_map_is_pending() {
+        let log = GpuSamples::default();
+        for (on, extra) in [(false, true), (true, false), (true, true), (true, false)] {
+            log.restart(on, extra);
+            assert_eq!(log.request(true).is_some(), on && extra);
+            assert_eq!(log.request(false).is_some(), on);
+            if let Some(req) = log.request(false) {
+                for (busy, selected) in [
+                    ([false, false, false], Some(0)),
+                    ([true, false, false], extra.then_some(1)),
+                    ([true, true, false], extra.then_some(2)),
+                    ([true, true, true], None),
+                    ([false, true, true], Some(0)),
+                ] {
+                    assert_eq!(req.available(busy.into_iter()), selected);
+                }
+            }
+        }
+        log.restart(true, true);
+        let epoch = log.request(true).unwrap().epoch;
+        log.restart(true, false);
+        log.record(epoch, "water", 1.);
+        log.missed(epoch, "water", Miss::Pending);
+        let (rows, losses) = log.report();
+        assert!(rows.is_empty() && losses.is_empty());
+    }
+
+    #[test]
     fn reports_loss_and_covers_a_full_minute_above_144_hz() {
         let log = GpuSamples::default();
-        log.restart(true);
+        log.restart(true, false);
         let epoch = log.epoch().unwrap();
         for _ in 0..18_000 {
             log.record(epoch, "sky", 0.1);
@@ -253,7 +365,7 @@ mod tests {
             (row.busy, row.unsupported, row.invalid, row.evicted),
             (1, 1, 1, 0)
         );
-        log.restart(true);
+        log.restart(true, false);
         log.missed(epoch, "sky", Miss::Pending);
         assert!(log.report().1.is_empty());
     }
@@ -262,10 +374,10 @@ mod tests {
     fn late_maps_cannot_pollute_a_new_window_and_samples_are_bounded() {
         let log = GpuSamples::default();
         assert_eq!(log.epoch(), None);
-        log.restart(true);
+        log.restart(true, false);
         let first = log.epoch().unwrap();
         log.record(first, "detail", 0.5);
-        log.restart(true);
+        log.restart(true, false);
         let current = log.epoch().unwrap();
         log.record(first, "detail", 9.);
         log.record(current, "bad", f32::NAN);
@@ -278,7 +390,7 @@ mod tests {
         assert_eq!(rows["tint"].len(), MAX_SAMPLES);
         assert!(rows["tint"][0] > 1.);
         assert_eq!(log.report().1["tint"].evicted, 1);
-        log.restart(false);
+        log.restart(false, false);
         log.record(current, "detail", 1.);
         assert!(log.snapshot().is_empty());
     }

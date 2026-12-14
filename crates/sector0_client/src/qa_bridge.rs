@@ -128,6 +128,36 @@ pub(crate) enum QaFoliage {
     Full,
 }
 
+/// Each comparison starts from the same complete preset. Only the local QA
+/// instances can change these switches. This is separate from the user's
+/// saved options and leaves the preset, status and optics intact.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Omit {
+    None,
+    Shadows,
+    Atmosphere,
+    Water,
+    Lights,
+    Foliage,
+    All,
+}
+
+impl Omit {
+    fn apply(self, cfg: &mut Sector0RenderConfig) -> QaFoliage {
+        let on = self != Self::All;
+        cfg.entity_shadows = on && self != Self::Shadows;
+        cfg.dynamic_lights = on && self != Self::Lights;
+        cfg.water_reflections = on && self != Self::Water;
+        cfg.sun_rays_and_weather = on && self != Self::Atmosphere;
+        if on && self != Self::Foliage {
+            QaFoliage::Full
+        } else {
+            QaFoliage::Off
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum QaCommand {
@@ -349,7 +379,14 @@ enum QaCommand {
     },
     ResetFrameStats,
     SnowFootprints,
-    GpuTiming { enabled: bool },
+    GpuTiming {
+        enabled: bool,
+        #[serde(default)]
+        detailed: bool,
+    },
+    ProfileEffects {
+        omit: Omit,
+    },
     FrameReport,
     ConnectServer {
         server: String,
@@ -2317,8 +2354,21 @@ fn process_qa_requests(
                 serde_json::json!({"ok":true,"boots":boots, "authority":world_state.trails.sequence,
                     "clock":world_state.trails.clock, "received":world_state.trails.entries.len()}).to_string()
             }
-            QaCommand::GpuTiming { enabled } => {
-                inbox.gpu.restart(enabled);
+            QaCommand::ProfileEffects { omit } => {
+                if extra.pose_probe.is_none() && extra.benchmark.is_none() {
+                    qa_err("requires local debug QA")
+                } else {
+                    let cards = omit.apply(render_cfg);
+                    commands.insert_resource(cards);
+                    let plan = render_cfg.resolve();
+                    serde_json::json!({"ok":true, "shadows":plan.cascade_count,
+                        "lights":plan.max_dynamic_lights, "water":plan.enable_water_pass,
+                        "rays":plan.enable_godrays, "atmosphere":plan.enable_atmosphere,
+                        "cards":cards==QaFoliage::Full}).to_string()
+                }
+            }
+            QaCommand::GpuTiming { enabled, detailed } => {
+                inbox.gpu.restart(enabled, detailed);
                 r#"{"ok":true}"#.to_owned()
             }
             QaCommand::FrameReport => {
@@ -3069,6 +3119,51 @@ mod tests {
             })
         ));
         assert!(serde_json::from_str::<QaCommand>(r#"{"op":"window_focus"}"#).is_err());
+    }
+
+    #[test]
+    fn profiling_toggles_are_explicit_isolated_and_reversible() {
+        let old: QaCommand = serde_json::from_str(r#"{"op":"gpu_timing","enabled":true}"#).unwrap();
+        assert!(matches!(
+            old,
+            QaCommand::GpuTiming {
+                enabled: true,
+                detailed: false
+            }
+        ));
+        assert!(
+            serde_json::from_str::<QaCommand>(r#"{"op":"profile_effects","omit":"other"}"#)
+                .is_err()
+        );
+        let mut cfg = Sector0RenderConfig {
+            preset: Sector0ShaderPreset::Medium,
+            ..Default::default()
+        };
+        let full = cfg.resolve();
+        for (omitted, flags) in [
+            (Omit::All, [false; 5]),
+            (Omit::Lights, [true, false, true, true, true]),
+            (Omit::Water, [true, true, false, true, true]),
+            (Omit::Foliage, [true, true, true, true, false]),
+            (Omit::Atmosphere, [true, true, true, false, true]),
+            (Omit::Shadows, [false, true, true, true, true]),
+            (Omit::None, [true; 5]),
+        ] {
+            let cards = omitted.apply(&mut cfg);
+            let plan = cfg.resolve();
+            assert_eq!(cfg.preset, Sector0ShaderPreset::Medium);
+            assert_eq!(
+                [
+                    plan.cascade_count != 0,
+                    plan.max_dynamic_lights != 0,
+                    plan.enable_water_pass,
+                    plan.enable_atmosphere,
+                    cards == QaFoliage::Full
+                ],
+                flags
+            );
+        }
+        assert_eq!(cfg.resolve(), full);
     }
 
     #[test]

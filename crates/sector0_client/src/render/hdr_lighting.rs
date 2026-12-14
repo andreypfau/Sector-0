@@ -394,6 +394,7 @@ pub(crate) fn run_hdr_lighting(
     queue: Res<RenderQueue>,
     pipe_opt: Option<Res<HdrLightingPipeline>>,
     hdr_opt: Option<ResMut<Sector0HdrTarget>>,
+    mut details: super::gpu_timers::Details,
     mut ctx: RenderContext,
 ) {
     let wgpu_dev = device.wgpu_device();
@@ -647,6 +648,7 @@ pub(crate) fn run_hdr_lighting(
         ],
     });
 
+    let gpu_time = details.begin(wgpu_dev, "lighting");
     let mut pass = ctx
         .command_encoder()
         .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -661,7 +663,7 @@ pub(crate) fn run_hdr_lighting(
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: gpu_time.as_ref().map(|sample| sample.writes()),
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -669,6 +671,10 @@ pub(crate) fn run_hdr_lighting(
     pass.set_bind_group(0, &bg0, &[]);
     pass.set_bind_group(1, &bg1, &[]);
     pass.draw(0..3, 0..1);
+    drop(pass);
+    if let Some(sample) = gpu_time {
+        sample.finish(ctx.command_encoder());
+    }
 }
 
 #[cfg(test)]

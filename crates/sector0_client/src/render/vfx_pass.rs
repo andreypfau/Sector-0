@@ -1915,6 +1915,7 @@ pub(crate) fn run_vfx_pass(
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     pipe_opt: Option<Res<VfxGpuPipeline>>,
+    mut details: super::gpu_timers::Details,
     mut ctx: RenderContext,
 ) {
     let wgpu_dev = device.wgpu_device();
@@ -2122,6 +2123,7 @@ pub(crate) fn run_vfx_pass(
         ],
     });
 
+    let gpu_time = details.begin(wgpu_dev, "particles");
     let mut pass = ctx
         .command_encoder()
         .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2141,7 +2143,7 @@ pub(crate) fn run_vfx_pass(
                 depth_ops: None,
                 stencil_ops: None,
             }),
-            timestamp_writes: None,
+            timestamp_writes: gpu_time.as_ref().map(|sample| sample.writes()),
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -2161,6 +2163,10 @@ pub(crate) fn run_vfx_pass(
     if additive_count > 0 {
         pass.set_pipeline(&pipe.additive_pipeline);
         pass.draw(0..6, add_start..add_end);
+    }
+    drop(pass);
+    if let Some(sample) = gpu_time {
+        sample.finish(ctx.command_encoder());
     }
 }
 

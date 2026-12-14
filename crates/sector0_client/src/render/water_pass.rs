@@ -433,6 +433,7 @@ pub(crate) fn run_water_pass(
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     pipe_opt: Option<Res<WaterGpuPipeline>>,
+    mut details: super::gpu_timers::Details,
     mut ctx: RenderContext,
 ) {
     let wgpu_dev = device.wgpu_device();
@@ -539,6 +540,7 @@ pub(crate) fn run_water_pass(
         ],
     });
 
+    let gpu_time = details.begin(wgpu_dev, "water");
     let mut pass = ctx
         .command_encoder()
         .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -558,7 +560,7 @@ pub(crate) fn run_water_pass(
                 depth_ops: None,
                 stencil_ops: None,
             }),
-            timestamp_writes: None,
+            timestamp_writes: gpu_time.as_ref().map(|sample| sample.writes()),
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -566,6 +568,10 @@ pub(crate) fn run_water_pass(
     pass.set_bind_group(0, &bg, &[]);
     pass.set_vertex_buffer(0, pipe.vb.slice(..));
     pass.draw(0..verts.len() as u32, 0..1);
+    drop(pass);
+    if let Some(sample) = gpu_time {
+        sample.finish(ctx.command_encoder());
+    }
 }
 
 #[cfg(test)]

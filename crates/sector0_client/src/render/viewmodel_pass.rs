@@ -1473,6 +1473,7 @@ fn draw_viewmodel_1p(
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     gpu_opt: Option<ResMut<ViewmodelGpuState>>,
+    mut details: super::gpu_timers::Details,
     mut ctx: RenderContext,
 ) {
     if !extracted.0.active {
@@ -2034,6 +2035,7 @@ fn draw_viewmodel_1p(
         return;
     };
 
+    let gpu_time = details.begin(wgpu_dev, "hands");
     let mut pass = ctx
         .command_encoder()
         .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2047,7 +2049,7 @@ fn draw_viewmodel_1p(
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: None,
+            timestamp_writes: gpu_time.as_ref().map(|sample| sample.writes()),
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -2094,6 +2096,10 @@ fn draw_viewmodel_1p(
         pass.set_vertex_buffer(0, gpu.flash_vb.slice(..));
         pass.set_index_buffer(gpu.flash_ib.slice(..), wgpu::IndexFormat::Uint32);
         pass.draw_indexed(0..flash_index_count, 0, 0..1);
+    }
+    drop(pass);
+    if let Some(sample) = gpu_time {
+        sample.finish(ctx.command_encoder());
     }
 }
 

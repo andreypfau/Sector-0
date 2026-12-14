@@ -730,6 +730,7 @@ fn run_decal_pass(
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     pipe_opt: Option<Res<DecalGpuPipeline>>,
+    mut details: super::gpu_timers::Details,
     mut ctx: RenderContext,
 ) {
     let wgpu_dev = device.wgpu_device();
@@ -814,6 +815,7 @@ fn run_decal_pass(
         ],
     });
 
+    let gpu_time = details.begin(wgpu_dev, "decals");
     let mut pass = ctx
         .command_encoder()
         .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -828,7 +830,7 @@ fn run_decal_pass(
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: gpu_time.as_ref().map(|sample| sample.writes()),
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -837,6 +839,10 @@ fn run_decal_pass(
     pass.set_vertex_buffer(0, pipe.cube_vb.slice(..));
     pass.set_index_buffer(pipe.cube_ib.slice(..), wgpu::IndexFormat::Uint16);
     pass.draw_indexed(0..pipe.index_count, 0, 0..gpu_decals.len() as u32);
+    drop(pass);
+    if let Some(sample) = gpu_time {
+        sample.finish(ctx.command_encoder());
+    }
 }
 
 #[cfg(test)]

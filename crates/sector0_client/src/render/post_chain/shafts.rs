@@ -102,9 +102,9 @@ impl Shafts {
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         params: &wgpu::Buffer,
-        depth: &wgpu::TextureView,
-        scene: &wgpu::TextureView,
+        [depth, scene]: [&wgpu::TextureView; 2],
         atlas: &ShadowAtlasGpu,
+        details: &mut crate::render::gpu_timers::Details,
     ) {
         use wgpu::{BindGroupEntry as Entry, BindingResource as Resource};
         let source = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -125,7 +125,13 @@ impl Shafts {
                 },
             ],
         });
-        Self::render(encoder, &self.disc_pipe, &self.disc, &source);
+        Self::render(
+            encoder,
+            &self.disc_pipe,
+            &self.disc,
+            &source,
+            details.begin(device, "sun_disc"),
+        );
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sector0_shafts_bg"),
             layout: &self.layout,
@@ -156,7 +162,13 @@ impl Shafts {
                 },
             ],
         });
-        Self::render(encoder, &self.pipe, &self.view, &group);
+        Self::render(
+            encoder,
+            &self.pipe,
+            &self.view,
+            &group,
+            details.begin(device, "sun_rays"),
+        );
     }
 
     fn render(
@@ -164,6 +176,7 @@ impl Shafts {
         pipe: &wgpu::RenderPipeline,
         view: &wgpu::TextureView,
         group: &wgpu::BindGroup,
+        gpu_time: Option<crate::render::gpu_timers::Detail<'_>>,
     ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("sector0_shafts"),
@@ -177,13 +190,17 @@ impl Shafts {
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: gpu_time.as_ref().map(|sample| sample.writes()),
             occlusion_query_set: None,
             multiview_mask: None,
         });
         pass.set_pipeline(pipe);
         pass.set_bind_group(0, group, &[]);
         pass.draw(0..3, 0..1);
+        drop(pass);
+        if let Some(sample) = gpu_time {
+            sample.finish(encoder);
+        }
     }
 }
 
