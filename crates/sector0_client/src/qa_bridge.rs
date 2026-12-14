@@ -436,6 +436,7 @@ struct QaHotbarSlotSummary {
     item_id: String,
     count: u8,
     mag_rounds: Option<i32>,
+    med_charges: Option<i32>,
 }
 
 #[derive(Serialize)]
@@ -929,6 +930,7 @@ fn process_qa_requests(
                                     item_id,
                                     count: cnt.map_or(1, |c| c.get()),
                                     mag_rounds,
+                                    med_charges: cd.and_then(|data|data.0.get_int("sector0_med_charges")),
                                 });
                             }
                         }
@@ -1063,7 +1065,7 @@ fn process_qa_requests(
                         let m=world_state.medical_pose(id)?;
                         Some(serde_json::json!({"actor":id,"local":Some(id)==local_pid,"target":m.target_id,
                             "zone":m.zone as u8,"item":m.item_id,"progress":m.progress_01,"weight":m.weight_01,
-                            "completed":m.completed,"duration_ticks":m.duration_ticks}))
+                            "completed":m.completed,"duration_ticks":m.duration_ticks,"session":m.session_id}))
                     }).collect(),
                     medical_inspection: infantry.inf.med_inspect_open,
                     medical_local_masks: local_pid.and_then(|pid|world_state.player_medical_detailed.get(&pid))

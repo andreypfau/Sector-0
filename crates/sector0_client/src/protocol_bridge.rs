@@ -1124,6 +1124,9 @@ pub struct MedicalPose<'a> {
 pub struct MedicalTimeline {
     sync: sector0_protocol::MedicalHoldSyncMsg,
     received_ns: i64,
+    // Preserve the last visible phase when the previous pair of ticks
+    // arrived early. Pay it back within the next two ticks.
+    carried_ticks: f32,
     stopped: Option<(i64, f32)>,
 }
 
@@ -1256,7 +1259,9 @@ impl Sector0ClientWorldState {
         let m = &timeline.sync;
         let age = now.saturating_sub(timeline.received_ns).max(0);
         // Only smooth the gap between snapshots. A stalled stream cannot signal completion.
-        let elapsed = f32::from(m.elapsed_ticks) + (age as f32 / SERVER_TICK_NS as f32).min(2.);
+        let ahead = (age as f32 / SERVER_TICK_NS as f32).min(2.);
+        let elapsed =
+            f32::from(m.elapsed_ticks) + ahead + timeline.carried_ticks * (1. - 0.5 * ahead);
         let (fade_age, progress) = match timeline.stopped {
             Some((time, progress)) => (now.saturating_sub(time), progress),
             None => (
@@ -1325,19 +1330,24 @@ impl Sector0ClientWorldState {
                 return;
             }
         }
+        let shown = self
+            .sample_medical_pose(m.entity_id, now)
+            .filter(|p| p.session_id == m.session_id)
+            .map_or(0., |p| p.progress_01);
+        let duration = f32::from(m.duration_ticks.max(1));
+        let elapsed = f32::from(m.elapsed_ticks);
+        let carried_ticks = (shown * duration - elapsed).clamp(0., 2.);
         let stopped = match m.status {
             0 => None,
             1 => Some((now, 1.)),
-            _ => Some((
-                now,
-                f32::from(m.elapsed_ticks) / f32::from(m.duration_ticks.max(1)),
-            )),
+            _ => Some((now, shown.max(elapsed / duration).min(1.))),
         };
         self.medical_timelines.insert(
             m.entity_id,
             MedicalTimeline {
                 sync: m.clone(),
                 received_ns: now,
+                carried_ticks,
                 stopped,
             },
         );
@@ -1445,7 +1455,10 @@ impl Sector0ClientWorldState {
                 self.last_message_kind = format!("RagdollNpcBatch({})", batch.npcs.len());
                 for npc in &batch.npcs {
                     if self.removed_npcs.contains(&npc.npc_id)
-                        || !npc.pos.iter().all(|v| v.is_finite() && v.abs() < 32_000_000.)
+                        || !npc
+                            .pos
+                            .iter()
+                            .all(|v| v.is_finite() && v.abs() < 32_000_000.)
                         || !npc.yaw_rad.is_finite()
                         || !npc.lean_dir_rad.is_finite()
                         || !npc.anim_progress.is_finite()
@@ -1458,13 +1471,20 @@ impl Sector0ClientWorldState {
                         use sector0_protocol::messages::NpcPosture::*;
                         npc.event_seq.wrapping_sub(prev.event_seq) >= 0x8000
                             || (npc.event_seq == prev.event_seq
-                                && matches!(npc.posture, KnockedDown | GettingUp | DeadIntact | DeadCrushed | DeadTornOpen)
+                                && matches!(
+                                    npc.posture,
+                                    KnockedDown
+                                        | GettingUp
+                                        | DeadIntact
+                                        | DeadCrushed
+                                        | DeadTornOpen
+                                )
                                 && npc.posture == prev.posture
                                 && npc.anim_progress < prev.anim_progress)
                     }) {
                         continue;
                     }
-                    use sector0_protocol::messages::NpcPosture::{Standing, Leaning};
+                    use sector0_protocol::messages::NpcPosture::{Leaning, Standing};
                     let old = self.ragdoll_npcs.insert(npc.npc_id, *npc);
                     if !matches!(npc.posture, Standing | Leaning)
                         && old.is_none_or(|p| matches!(p.posture, Standing | Leaning))
@@ -1856,6 +1876,49 @@ mod tests {
     use super::*;
     use mcrs_minecraft_protocol::Encode;
     use sector0_protocol::encode_server;
+
+    #[test]
+    fn medical_observer_never_rewinds_on_an_uneven_tick_or_cancellation() {
+        let mut world = Sector0ClientWorldState::default();
+        let mut sync = sector0_protocol::MedicalHoldSyncMsg {
+            entity_id: 17,
+            session_id: 3,
+            request_id: 4,
+            status: 0,
+            target_kind: 0,
+            target_id: 17,
+            zone: sector0_protocol::BodyZone::LeftArm,
+            elapsed_ticks: 0,
+            duration_ticks: 60,
+            steps: 2,
+            item_id: "aseptic_bandage".into(),
+        };
+        world.update_medical_hold(&sync, 0);
+        let sample = |w: &Sector0ClientWorldState, ms| {
+            w.sample_medical_pose(17, ms * 1_000_000_i64)
+                .unwrap()
+                .progress_01
+        };
+        let before = sample(&world, 90_i64);
+        sync.elapsed_ticks = 1;
+        world.update_medical_hold(&sync, 90_000_000);
+        assert!(sample(&world, 90_i64) >= before);
+        assert!(sample(&world, 150_i64) - before > 0.001);
+        assert!(sample(&world, 229_i64) <= 3. / 60.);
+        sync.elapsed_ticks = 2;
+        sync.status = 2;
+        let before_end = sample(&world, 230_i64);
+        world.update_medical_hold(&sync, 230_000_000);
+        assert_eq!(sample(&world, 240_i64), before_end);
+        assert_eq!(sample(&world, 396_i64), before_end);
+        assert!(world.sample_medical_pose(17, 440_000_000).is_none());
+        sync.session_id = 4;
+        sync.request_id = 5;
+        sync.status = 0;
+        sync.elapsed_ticks = 0;
+        world.update_medical_hold(&sync, 441_000_000);
+        assert_eq!(sample(&world, 441_i64), 0.);
+    }
 
     #[test]
     fn medical_hold_mid_session_sync_stale_packets_and_release() {
