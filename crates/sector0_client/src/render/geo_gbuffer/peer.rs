@@ -245,6 +245,7 @@ fn find_lip(
 pub(crate) struct Rig {
     pub eid: u32,
     pub(super) aid_turn: f32,
+    pub(super) aid_shift: glam::DVec3,
     weapon: String,
     pub(super) skin: Skin,
     pub(super) pose: Pose,
@@ -274,6 +275,35 @@ fn aid_turn(previous: f32, shown: f32, received: f32, aided: bool, dt: f32) -> f
         next = next.clamp(gap.min(0.), gap.max(0.));
     }
     if next.abs() < 0.0001 { 0. } else { next }
+}
+
+// Match the patient's whole visible body to the latest replicated path.
+// The helper must never follow an extrapolated point beyond the sleeve.
+fn assisted_shift(previous: glam::DVec3, gap: glam::DVec3, aided: bool, dt: f32) -> glam::DVec3 {
+    if !gap.is_finite() || !previous.is_finite() || !dt.is_finite() || gap.length_squared() > 1. {
+        return glam::DVec3::ZERO;
+    }
+    let dt = f64::from(dt.clamp(0., 0.1));
+    if !aided && previous == glam::DVec3::ZERO {
+        return previous;
+    }
+    let Some(axis) = gap.try_normalize() else {
+        return glam::DVec3::ZERO;
+    };
+    let limit = gap.length().min(0.55);
+    let at = previous.dot(axis).clamp(0., limit);
+    if aided {
+        axis * (limit + (at - limit) * (-38. * dt).exp())
+    } else {
+        // Fade only along the remaining path. Stop at a reversal or once
+        // normal interpolation reaches the patient, even with no new packet.
+        let left = at * (-22. * dt).exp();
+        if left < 0.0001 {
+            glam::DVec3::ZERO
+        } else {
+            axis * left
+        }
+    }
 }
 
 impl Rig {
@@ -421,7 +451,8 @@ impl Rig {
                 p.progress = 0.;
             }
         }
-        let pos = glam::DVec3::from_array(motion.frame_position(partial).to_array());
+        let pos =
+            glam::DVec3::from_array(motion.frame_position(partial).to_array()) + self.aid_shift;
         let dy = (motion.current.yaw - motion.previous.yaw + 180.).rem_euclid(360.) - 180.;
         let yaw = std::f32::consts::PI
             - (motion.previous.yaw + dy * partial + self.aid_turn).to_radians();
@@ -664,8 +695,19 @@ pub(super) fn animate(
                 let aided = patients.contains(&eid) && !impaired && !rig.pose.native_body;
                 let dy = (motion.current.yaw - motion.previous.yaw + 180.).rem_euclid(360.) - 180.;
                 let shown = motion.previous.yaw + dy * partial;
-                let received = motion.interpolation.reference(motion.current).yaw;
-                rig.aid_turn = aid_turn(rig.aid_turn, shown, received, aided, dt);
+                let received = motion.interpolation.reference(motion.current);
+                rig.aid_turn = aid_turn(rig.aid_turn, shown, received.yaw, aided, dt);
+                rig.aid_shift = if impaired || rig.pose.native_body {
+                    glam::DVec3::ZERO
+                } else {
+                    let gap = received.position - motion.frame_position(partial);
+                    assisted_shift(
+                        rig.aid_shift,
+                        glam::DVec3::from_array(gap.to_array()),
+                        aided,
+                        dt,
+                    )
+                };
                 rig.advance(dt, motion, partial, terrain, &world, &catalog);
             } else {
                 let Some(skin) = Skin::resolve(&assets, skin.as_deref(), slim) else {
@@ -674,6 +716,7 @@ pub(super) fn animate(
                 let mut rig = Rig {
                     eid,
                     aid_turn: 0.,
+                    aid_shift: glam::DVec3::ZERO,
                     skin,
                     feet: Footwork::default(),
                     stumble: Default::default(),
@@ -734,6 +777,46 @@ pub(super) fn animate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn assisted_shift_stays_on_path_and_releases_at_all_rates() {
+        use glam::DVec3;
+        for fps in [30, 60, 144] {
+            let frame = 1. / fps as f32;
+            let mut offset = DVec3::ZERO;
+            let gap = DVec3::new(-0.28, 0., 0.21);
+            for _ in 0..fps / 4 {
+                offset = assisted_shift(offset, gap, true, frame);
+                assert!(offset.dot(gap) >= 0. && offset.length() <= gap.length() + 1e-8);
+                assert!(offset.cross(gap).length() < 1e-8);
+            }
+            assert!(offset.distance(gap) < 0.001);
+            let back = assisted_shift(offset, -gap, true, frame);
+            assert!(back.dot(gap) <= 0.);
+            let near = assisted_shift(offset, gap * 0.1, true, frame);
+            assert!(near.length() <= gap.length() * 0.1 + 1e-8);
+            assert_eq!(assisted_shift(offset, -gap, false, frame), DVec3::ZERO);
+            assert_eq!(
+                assisted_shift(offset, DVec3::ZERO, false, frame),
+                DVec3::ZERO
+            );
+            let mut released = assisted_shift(offset, gap, false, frame);
+            assert!(released.length() > 0. && released.length() < offset.length());
+            for _ in 0..fps {
+                released = assisted_shift(released, gap, false, frame);
+            }
+            assert!(released.length() < 0.001);
+            assert_eq!(assisted_shift(offset, DVec3::NAN, true, frame), DVec3::ZERO);
+            assert_eq!(
+                assisted_shift(offset, DVec3::X * 5., true, frame),
+                DVec3::ZERO
+            );
+            assert_eq!(
+                assisted_shift(offset, DVec3::ZERO, true, frame),
+                DVec3::ZERO
+            );
+        }
+    }
+
     #[test]
     fn assisted_rotation_uses_short_arc_releases_and_never_overshoots() {
         for fps in [30, 60, 144] {

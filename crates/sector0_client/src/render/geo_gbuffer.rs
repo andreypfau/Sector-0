@@ -687,9 +687,12 @@ fn extract_geo_frame(
                         .get_resource::<mcrs_minecraft_entity_render::EntityClock>()
                         .map_or(1., |clock| clock.partial_tick);
                     let p = m.frame_position(t);
+                    let shift = ent_ref
+                        .get::<peer::Rig>()
+                        .map_or(glam::DVec3::ZERO, |r| r.aid_shift);
                     let dy = (m.current.yaw - m.previous.yaw + 180.).rem_euclid(360.) - 180.;
                     (
-                        [p.x, p.y, p.z],
+                        [p.x + shift.x, p.y + shift.y, p.z + shift.z],
                         m.previous.yaw
                             + dy * t
                             + ent_ref.get::<peer::Rig>().map_or(0., |r| r.aid_turn),
