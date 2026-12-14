@@ -651,3 +651,387 @@ fn blister_fast_commit_within_100ms_succeeds_and_consumes_exact_pills() {
     assert!(target.meta.painkiller_s > 60.0);
     assert!((target.meta.painkiller_strength - 0.78).abs() < 1e-3);
 }
+
+use sector0_medical::treatment::HeldMedicalItem;
+
+fn held(kind: MedItemKind) -> HeldMedicalItem {
+    HeldMedicalItem {
+        kind,
+        slot: 1,
+        stack: 123,
+        count: 1,
+        charges: 100,
+        cells: None,
+    }
+}
+
+#[test]
+fn hold_is_timed_bound_to_one_stack_and_cannot_be_advanced_with_legacy_steps() {
+    let medic = PlayerMedicalState::new();
+    let mut target = medic.clone();
+    add_wound(&mut target, BodyZone::LeftLeg, WoundKind::LightBleed, 0.6);
+    let mut ledger = TreatmentLedger::new();
+    let item = held(MedItemKind::AsepticBandage);
+    let s = ledger
+        .start_hold(
+            1,
+            &medic,
+            TargetRef::AllyPlayer(2),
+            &target,
+            None,
+            item,
+            CabContext::OnFoot,
+            26,
+        )
+        .unwrap();
+    assert_eq!(s.zone, BodyZone::LeftLeg);
+    let initial = target.clone();
+    assert!(
+        ledger
+            .commit_step(
+                s.session_id,
+                1,
+                &mut target,
+                StepCommitKind::BandageWrapStep,
+                1,
+                0,
+                45.
+            )
+            .is_err()
+    );
+    assert_eq!(ledger.session(s.session_id), Some(&s));
+    assert!(
+        ledger
+            .start_hold(
+                1,
+                &medic,
+                TargetRef::AllyPlayer(2),
+                &target,
+                None,
+                item,
+                CabContext::OnFoot,
+                29
+            )
+            .is_err()
+    );
+    assert!(
+        ledger
+            .advance_hold(
+                s.session_id,
+                1,
+                &medic,
+                &mut target,
+                item,
+                CabContext::OnFoot,
+                27,
+                Some(1)
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        ledger
+            .advance_hold(
+                s.session_id,
+                1,
+                &medic,
+                &mut target,
+                HeldMedicalItem { stack: 124, ..item },
+                CabContext::OnFoot,
+                28,
+                Some(2)
+            )
+            .is_err()
+    );
+    assert_eq!(initial, target);
+    assert!(ledger.session(s.session_id).is_none());
+}
+
+#[test]
+fn hold_all_items_cancel_or_complete_atomically_only_on_fresh_input() {
+    use MedItemKind::*;
+    for (kind, wound) in [
+        (FieldPlaster, Some(WoundKind::LightBleed)),
+        (AsepticBandage, Some(WoundKind::LightBleed)),
+        (TourniquetCat, Some(WoundKind::HeavyBleed)),
+        (AluSplint, Some(WoundKind::Fracture)),
+        (IfakMedkit, None),
+        (CmsKit, Some(WoundKind::LodgedShrapnel)),
+        (AnalginBlister, None),
+        (CharcoalBlister, None),
+        (AdrenalineSyringe, None),
+        (MorphineSyringe, None),
+    ] {
+        let medic = PlayerMedicalState::new();
+        let mut initial = medic.clone();
+        let zone = BodyZone::RightArm;
+        initial.zone_mut(zone).hp = if kind == CmsKit { 0. } else { 23. };
+        if let Some(w) = wound {
+            add_wound(&mut initial, zone, w, 0.5);
+        }
+        let mut ledger = TreatmentLedger::new();
+        let item = held(kind);
+        assert!(
+            ledger
+                .start_hold(
+                    1,
+                    &medic,
+                    TargetRef::SelfPlayer(1),
+                    &initial,
+                    None,
+                    HeldMedicalItem { charges: 0, ..item },
+                    CabContext::OnFoot,
+                    0
+                )
+                .is_err()
+        );
+        for attempt in 0..4 {
+            let mut target = initial.clone();
+            let start = u32::MAX - 3;
+            let session = ledger
+                .start_hold(
+                    1,
+                    &medic,
+                    TargetRef::SelfPlayer(1),
+                    &target,
+                    Some(zone),
+                    item,
+                    CabContext::OnFoot,
+                    start,
+                )
+                .unwrap();
+            let sid = session.session_id;
+            let duration = session.duration_ticks();
+            let until = match attempt {
+                0 => 1,
+                1 => duration / 2,
+                _ => duration - 1,
+            };
+            for t in 1..=until {
+                assert_eq!(
+                    ledger.advance_hold(
+                        sid,
+                        1,
+                        &medic,
+                        &mut target,
+                        item,
+                        CabContext::OnFoot,
+                        start.wrapping_add(t.into()),
+                        Some(t)
+                    ),
+                    Ok(None)
+                );
+                assert_eq!(initial, target);
+            }
+            if attempt < 3 {
+                assert!(ledger.cancel_session(sid, 1));
+                assert_eq!(initial, target);
+                continue;
+            }
+            let end = start.wrapping_add(duration.into());
+            assert_eq!(
+                ledger.advance_hold(
+                    sid,
+                    1,
+                    &medic,
+                    &mut target,
+                    item,
+                    CabContext::OnFoot,
+                    end,
+                    Some(until)
+                ),
+                Ok(None)
+            );
+            assert_eq!(initial, target);
+            let cost = ledger
+                .advance_hold(
+                    sid,
+                    1,
+                    &medic,
+                    &mut target,
+                    item,
+                    CabContext::OnFoot,
+                    end,
+                    Some(duration),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                cost,
+                match kind {
+                    IfakMedkit => 37,
+                    AdrenalineSyringe | MorphineSyringe => 50,
+                    _ => 1,
+                }
+            );
+            assert_ne!(target, initial, "{kind:?}");
+            let finished = target.clone();
+            assert!(
+                ledger
+                    .advance_hold(
+                        sid,
+                        1,
+                        &medic,
+                        &mut target,
+                        item,
+                        CabContext::OnFoot,
+                        end,
+                        Some(duration + 1)
+                    )
+                    .is_err()
+            );
+            assert_eq!(target, finished);
+        }
+    }
+}
+
+#[test]
+fn hold_selects_urgent_compatible_zone_with_stable_ties_and_respects_choice() {
+    let medic = PlayerMedicalState::new();
+    let mut state = medic.clone();
+    let mut ledger = TreatmentLedger::new();
+    let item = held(MedItemKind::AsepticBandage);
+    let start = |l: &mut TreatmentLedger, zone| {
+        l.start_hold(
+            1,
+            &medic,
+            TargetRef::SelfPlayer(1),
+            &state,
+            zone,
+            item,
+            CabContext::OnFoot,
+            1,
+        )
+    };
+    assert!(start(&mut ledger, None).is_err());
+    add_wound(&mut state, BodyZone::LeftLeg, WoundKind::LightBleed, 0.9);
+    add_wound(&mut state, BodyZone::Stomach, WoundKind::HeavyBleed, 0.6);
+    let wid = add_wound(&mut state, BodyZone::Thorax, WoundKind::HeavyBleed, 0.6);
+    let s = ledger
+        .start_hold(
+            1,
+            &medic,
+            TargetRef::SelfPlayer(1),
+            &state,
+            Some(BodyZone::Head),
+            item,
+            CabContext::OnFoot,
+            1,
+        )
+        .unwrap();
+    assert_eq!((s.zone, s.wound_id), (BodyZone::Thorax, wid));
+    assert!(
+        ledger
+            .advance_hold(
+                s.session_id,
+                1,
+                &medic,
+                &mut state,
+                item,
+                CabContext::OnFoot,
+                20,
+                Some(1)
+            )
+            .is_err(),
+        "timeout"
+    );
+    let s = ledger
+        .start_hold(
+            1,
+            &medic,
+            TargetRef::SelfPlayer(1),
+            &state,
+            Some(BodyZone::LeftLeg),
+            item,
+            CabContext::OnFoot,
+            22,
+        )
+        .unwrap();
+    assert_eq!(s.zone, BodyZone::LeftLeg);
+    state.zone_mut(s.zone).remove_wound_by_id(s.wound_id);
+    assert!(
+        ledger
+            .advance_hold(
+                s.session_id,
+                1,
+                &medic,
+                &mut state,
+                item,
+                CabContext::OnFoot,
+                23,
+                Some(1)
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn hold_resolves_the_pinned_wound_within_a_zone_and_skips_unaffordable_ifak() {
+    let medic = PlayerMedicalState::new();
+    for (item, zone, wound) in [
+        (
+            MedItemKind::IfakMedkit,
+            BodyZone::Thorax,
+            WoundKind::HeavyBleed,
+        ),
+        (
+            MedItemKind::CmsKit,
+            BodyZone::LeftArm,
+            WoundKind::LodgedShrapnel,
+        ),
+    ] {
+        let mut ledger = TreatmentLedger::new();
+        let mut target = medic.clone();
+        let first = add_wound(&mut target, zone, wound, 0.2);
+        let pinned = add_wound(&mut target, zone, wound, 0.9);
+        let session = ledger
+            .start_hold(
+                1,
+                &medic,
+                TargetRef::SelfPlayer(1),
+                &target,
+                None,
+                held(item),
+                CabContext::OnFoot,
+                0,
+            )
+            .unwrap();
+        assert_eq!(session.wound_id, pinned);
+        for tick in 1..=session.duration_ticks() {
+            ledger
+                .advance_hold(
+                    session.session_id,
+                    1,
+                    &medic,
+                    &mut target,
+                    held(item),
+                    CabContext::OnFoot,
+                    tick.into(),
+                    Some(tick),
+                )
+                .unwrap();
+        }
+        assert!(target.zone(zone).find_wound(pinned).is_none());
+        assert!(target.zone(zone).find_wound(first).is_some());
+    }
+    let mut target = medic.clone();
+    target.zone_mut(BodyZone::LeftLeg).hp -= 26.;
+    target.zone_mut(BodyZone::RightLeg).hp -= 6.;
+    let depleted = HeldMedicalItem {
+        charges: 7,
+        ..held(MedItemKind::IfakMedkit)
+    };
+    let session = TreatmentLedger::new()
+        .start_hold(
+            1,
+            &medic,
+            TargetRef::SelfPlayer(1),
+            &target,
+            None,
+            depleted,
+            CabContext::OnFoot,
+            0,
+        )
+        .unwrap();
+    assert_eq!(session.zone, BodyZone::RightLeg);
+}

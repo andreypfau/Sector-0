@@ -42,6 +42,8 @@ import com.sector0.client.protocol.Sector0Messages.MapTileChunk;
 import com.sector0.client.protocol.Sector0Messages.MapTileRequestEntry;
 import com.sector0.client.protocol.Sector0Messages.MapTilesRequest;
 import com.sector0.client.protocol.Sector0Messages.MedicalActionCommit;
+import com.sector0.client.protocol.Sector0Messages.MedicalHold;
+import com.sector0.client.protocol.Sector0Messages.MedicalHoldSync;
 import com.sector0.client.protocol.Sector0Messages.MedicalDetailedState;
 import com.sector0.client.protocol.Sector0Messages.MedicalInspectQuery;
 import com.sector0.client.protocol.Sector0Messages.MedicalInspectSnapshot;
@@ -373,6 +375,17 @@ public final class Sector0Codec {
 				w.writeU8(validateTagMax("item_slot", m.itemSlot(), 35));
 				w.writeStrMax("item_id", m.itemId(), Sector0Limits.MAX_MED_ITEM_ID_LEN);
 			}
+			case MedicalHold m -> {
+				w.writeU8(0x2D);
+				w.writeU32(m.requestId());
+				w.writeU8(validateTagMax("action", m.action(), 2));
+				w.writeU16Checked("pulse", m.pulse());
+				w.writeU8(validateTagMax("target_kind", m.targetKind(), 2));
+				w.writeU32(m.targetId());
+				w.writeU8(m.zone() == null ? 255 : m.zone().wireTag());
+				w.writeU8(validateTagMax("item_slot", m.itemSlot(), 8));
+				w.writeStrMax("item_id", m.itemId(), Sector0Limits.MAX_MED_ITEM_ID_LEN);
+			}
 			case MedicalActionCommit m -> {
 				w.writeU8(0x29);
 				w.writeU32(m.sessionId());
@@ -601,6 +614,17 @@ public final class Sector0Codec {
 				validateTagMax("item_slot", r.readU8(), 35),
 				r.readStrMax("item_id", Sector0Limits.MAX_MED_ITEM_ID_LEN)
 			);
+			case 0x2D -> {
+				int id = r.readU32();
+				int action = validateTagMax("action", r.readU8(), 2);
+				int pulse = r.readU16();
+				int targetKind = validateTagMax("target_kind", r.readU8(), 2);
+				int targetId = r.readU32();
+				int zone = r.readU8();
+				yield new MedicalHold(id, action, pulse, targetKind, targetId,
+					zone == 255 ? null : BodyZone.fromWire(zone), validateTagMax("item_slot", r.readU8(), 8),
+					r.readStrMax("item_id", Sector0Limits.MAX_MED_ITEM_ID_LEN));
+			}
 			case 0x29 -> new MedicalActionCommit(
 				r.readU32(),
 				validateTagMax("step_kind", r.readU8(), 11),
@@ -988,6 +1012,23 @@ public final class Sector0Codec {
 			case MedicalInspectSnapshot m -> {
 				w.writeU8(0x29);
 				encodeMedicalInspectSnapshot(w, m);
+			}
+			case MedicalHoldSync m -> {
+				if (m.durationTicks() == 0 || m.elapsedTicks() > m.durationTicks()) {
+					throw new Sector0ProtocolException("invalid medical_ticks");
+				}
+				w.writeU8(0x2D);
+				w.writeU32(m.entityId());
+				w.writeU32(m.sessionId());
+				w.writeU32(m.requestId());
+				w.writeU8(validateTagMax("status", m.status(), 2));
+				w.writeU8(validateTagMax("target_kind", m.targetKind(), 2));
+				w.writeU32(m.targetId());
+				w.writeU8(m.zone().wireTag());
+				w.writeU16Checked("elapsed_ticks", m.elapsedTicks());
+				w.writeU16Checked("duration_ticks", m.durationTicks());
+				w.writeU8Checked("steps", m.steps());
+				w.writeStrMax("item_id", m.itemId(), Sector0Limits.MAX_MED_ITEM_ID_LEN);
 			}
 			case MedicalSessionAck m -> {
 				w.writeU8(0x2A);
@@ -1422,6 +1463,16 @@ public final class Sector0Codec {
 				r.readStrMax("item_id", Sector0Limits.MAX_ORDNANCE_ID_LEN));
 			case 0x28 -> decodeMedicalDetailedState(r);
 			case 0x29 -> decodeMedicalInspectSnapshot(r);
+			case 0x2D -> {
+				MedicalHoldSync m = new MedicalHoldSync(r.readU32(), r.readU32(), r.readU32(),
+					validateTagMax("status", r.readU8(), 2), validateTagMax("target_kind", r.readU8(), 2),
+					r.readU32(), BodyZone.fromWire(r.readU8()), r.readU16(), r.readU16(), r.readU8(),
+					r.readStrMax("item_id", Sector0Limits.MAX_MED_ITEM_ID_LEN));
+				if (m.durationTicks() == 0 || m.elapsedTicks() > m.durationTicks()) {
+					throw new Sector0ProtocolException("invalid medical_ticks");
+				}
+				yield m;
+			}
 			case 0x2A -> new MedicalSessionAck(
 				r.readU32(),
 				validateTagMax("status", r.readU8(), 7),

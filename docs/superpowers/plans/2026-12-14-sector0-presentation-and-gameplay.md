@@ -275,7 +275,7 @@ cargo test --locked --offline -p sector0_server --test grenade_and_thrown_ew_e2e
 cargo test --locked --offline -p sector0_radio --test radio_simulation
 cargo test --locked --offline -p sector0_server --test radio_comms_e2e
 cargo test --locked --offline -p sector0_client --lib
-cargo build --locked --offline --bin sector0_client --bin sector0_server
+cargo build --offline --locked -p sector0_client -p sector0_server --bin sector0_client --bin sector0_server
 ~~~
 
 Перед объединением выполнить общие проверки проекта. При проверке двух кодеков включить общий набор двоичных примеров.

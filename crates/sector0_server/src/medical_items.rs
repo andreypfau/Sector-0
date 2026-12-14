@@ -369,6 +369,35 @@ pub fn read_slot_medical_item(
     read_medical_charges_from_custom_data(data)
 }
 
+/// Bind a hold to the actual selected stack, including its ECS generation.
+/// Stack identity stays server-side, so two visually identical items cannot be swapped.
+pub(crate) fn held_medical_item(
+    slots: &Slots,
+    selected: &mcrs_minecraft_engine_item::Selected,
+    custom_data: &Query<&CustomData>,
+    counts: &Query<&Count>,
+) -> Option<sector0_medical::treatment::HeldMedicalItem> {
+    let slot = selected.0;
+    if slot > 8 {
+        return None;
+    }
+    let entity = slots.get(usize::from(slot))?;
+    let data = custom_data.get(entity).ok()?;
+    let (id, charges, _) = read_medical_charges_from_custom_data(data)?;
+    let cells = read_blister_mask_from_custom_data(data);
+    if cells.is_some_and(|mask| mask.count_ones() != u32::from(charges)) {
+        return None;
+    }
+    Some(sector0_medical::treatment::HeldMedicalItem {
+        kind: med_item_kind_from_id(id)?,
+        slot,
+        stack: entity.to_bits(),
+        count: counts.get(entity).ok()?.get(),
+        charges,
+        cells,
+    })
+}
+
 /// Pure charge consumption calculation.
 /// Returns `None` if rejected (unknown item, zero amount, or insufficient charges).
 /// Returns `Some(None)` if the item is fully depleted and should be removed from the slot.
@@ -453,14 +482,16 @@ pub fn consume_slot_charges(
         None => {
             if stack_count > 1 {
                 let fresh = default_initial_charges(item_id);
-                build_medical_or_provision_stack_with_details(
+                let Some(next) = build_medical_or_provision_stack_with_details(
                     item_id,
                     fresh,
                     default_blister_mask(item_id),
                     stack_count - 1,
                     table,
-                )
-                .map(|s| (s, stack_count - 1))
+                ) else {
+                    return false;
+                };
+                Some((next, stack_count - 1))
             } else {
                 None
             }

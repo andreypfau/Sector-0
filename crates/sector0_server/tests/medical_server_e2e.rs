@@ -82,8 +82,8 @@ use mcrs_minecraft_vanilla_inventory::{VanillaInventoryPlugin, VanillaInventoryR
 use mcrs_voxel::{BlockStateId, LocalPos, SectionPos};
 use sector0_medical::{AnatomicalHit, BodyZone, DamageCause, LifeState, WoundKind};
 use sector0_protocol::messages::{
-    BodyZone as ProtoBodyZone, ClientMessage, MedicalActionCommitMsg, MedicalSessionRequestMsg,
-    NpcPosture, SeatActionKind, SeatActionMsg, ServerMessage,
+    BodyZone as ProtoBodyZone, ClientMessage, MedicalActionCommitMsg, MedicalHoldMsg, NpcPosture,
+    SeatActionKind, SeatActionMsg, ServerMessage,
 };
 use sector0_protocol::{decode_server, encode_client};
 use sector0_server::Sector0ServerPlugin;
@@ -550,7 +550,7 @@ fn inbound_session_and_commit_heals_bleed_consumes_item_and_emits_detailed_state
     server.ticks_all(2);
 
     // Ensure a light bleed wound is present and grab its wound_id.
-    let wound_id = {
+    let _wound_id = {
         let world = server.dim_world();
         let med = world.get::<PlayerMedical>(alice).unwrap();
         let z = med.0.zone(BodyZone::RightArm);
@@ -565,14 +565,16 @@ fn inbound_session_and_commit_heals_bleed_consumes_item_and_emits_detailed_state
     assert_eq!(init_charges, 1);
 
     // Start Plaster session on self RightArm.
+    server.select_item(alice, plaster_slot);
     server.send_sector0(
         alice_sess,
-        &ClientMessage::MedicalSessionRequest(MedicalSessionRequestMsg {
-            action: 2, // StartProcedure
+        &ClientMessage::MedicalHold(MedicalHoldMsg {
+            action: 0,
+            request_id: 1,
+            pulse: 0,
             target_kind: 0,
             target_id: player_network_id(alice_sess) as u32,
-            zone: ProtoBodyZone::RightArm,
-            wound_id,
+            zone: Some(ProtoBodyZone::RightArm),
             item_slot: plaster_slot,
             item_id: ITEM_ID_FIELD_PLASTER.to_owned(),
         }),
@@ -594,20 +596,7 @@ fn inbound_session_and_commit_heals_bleed_consumes_item_and_emits_detailed_state
         "expected PeerMedicalVisualSync on procedure start"
     );
 
-    // Wait >= 1.1 s (24 ticks = 1.2 s) then commit Plaster step.
-    server.ticks_all(24);
-    server.send_sector0(
-        alice_sess,
-        &ClientMessage::MedicalActionCommit(MedicalActionCommitMsg {
-            session_id,
-            step_kind: 0, // Plaster
-            step_index: 1,
-            param_u8: 0,
-            zone: ProtoBodyZone::RightArm,
-            wound_id,
-        }),
-    );
-    let commit_pkts = server.ticks_all(2);
+    let commit_pkts = server.finish_hold(alice_sess, 1, session_id);
     let commit_msgs = decode_for_session(&commit_pkts, alice_sess);
     assert!(
         commit_msgs.iter().any(|m| matches!(
@@ -670,14 +659,16 @@ fn medic_moving_beyond_2_5m_or_disconnecting_cancels_session_and_releases_lock()
         .unwrap();
 
     // Alice starts bandaging Bob's Thorax -> Accepted.
+    server.select_item(alice, alice_band_slot);
     server.send_sector0(
         alice_sess,
-        &ClientMessage::MedicalSessionRequest(MedicalSessionRequestMsg {
-            action: 2,
+        &ClientMessage::MedicalHold(MedicalHoldMsg {
+            action: 0,
+            request_id: 2,
+            pulse: 0,
             target_kind: 1,
             target_id: bob_net,
-            zone: ProtoBodyZone::Thorax,
-            wound_id: 0,
+            zone: Some(ProtoBodyZone::Thorax),
             item_slot: alice_band_slot,
             item_id: ITEM_ID_ASEPTIC_BANDAGE.to_owned(),
         }),
@@ -704,14 +695,16 @@ fn medic_moving_beyond_2_5m_or_disconnecting_cancels_session_and_releases_lock()
     );
 
     // Charlie immediately acquires the lock on Bob's Thorax -> Accepted, then Charlie disconnects -> lock released!
+    server.select_item(charlie, charlie_band_slot);
     server.send_sector0(
         charlie_sess,
-        &ClientMessage::MedicalSessionRequest(MedicalSessionRequestMsg {
-            action: 2,
+        &ClientMessage::MedicalHold(MedicalHoldMsg {
+            action: 0,
+            request_id: 3,
+            pulse: 0,
             target_kind: 1,
             target_id: bob_net,
-            zone: ProtoBodyZone::Thorax,
-            wound_id: 0,
+            zone: Some(ProtoBodyZone::Thorax),
             item_slot: charlie_band_slot,
             item_id: ITEM_ID_ASEPTIC_BANDAGE.to_owned(),
         }),
@@ -732,14 +725,16 @@ fn medic_moving_beyond_2_5m_or_disconnecting_cancels_session_and_releases_lock()
         *tf = tf.with_translation(DVec3::new(0.5, -60.0, 2.0));
     }
     server.ticks_all(1);
+    server.select_item(alice, alice_band_slot);
     server.send_sector0(
         alice_sess,
-        &ClientMessage::MedicalSessionRequest(MedicalSessionRequestMsg {
-            action: 2,
+        &ClientMessage::MedicalHold(MedicalHoldMsg {
+            action: 0,
+            request_id: 4,
+            pulse: 0,
             target_kind: 1,
             target_id: bob_net,
-            zone: ProtoBodyZone::Thorax,
-            wound_id: 0,
+            zone: Some(ProtoBodyZone::Thorax),
             item_slot: alice_band_slot,
             item_id: ITEM_ID_ASEPTIC_BANDAGE.to_owned(),
         }),
@@ -795,14 +790,16 @@ fn enclosed_vehicle_fire_or_knockout_cancels_active_medical_session() {
     let (band_slot, _) = server
         .find_med_slot(alice, ITEM_ID_ASEPTIC_BANDAGE)
         .unwrap();
+    server.select_item(alice, band_slot);
     server.send_sector0(
         alice_sess,
-        &ClientMessage::MedicalSessionRequest(MedicalSessionRequestMsg {
-            action: 2,
+        &ClientMessage::MedicalHold(MedicalHoldMsg {
+            action: 0,
+            request_id: 5,
+            pulse: 0,
             target_kind: 0,
             target_id: player_network_id(alice_sess) as u32,
-            zone: ProtoBodyZone::RightArm,
-            wound_id: 0,
+            zone: Some(ProtoBodyZone::RightArm),
             item_slot: band_slot,
             item_id: ITEM_ID_ASEPTIC_BANDAGE.to_owned(),
         }),
@@ -998,15 +995,17 @@ fn creative_blister_consumes_exact_pills_and_preserves_pharma_effects() {
         .expect("analgin blister in inventory");
     assert_eq!(init_pills, 6);
 
-    // Open Analgin blister session and pop cells #1 and #3 (bits 0 and 2 -> mask 0b0000_0101) quickly (100 ms)!
+    // Each hold spends exactly one remaining cell.
+    server.select_item(alice, blister_slot);
     server.send_sector0(
         alice_sess,
-        &ClientMessage::MedicalSessionRequest(MedicalSessionRequestMsg {
-            action: 2,
+        &ClientMessage::MedicalHold(MedicalHoldMsg {
+            action: 0,
+            request_id: 6,
+            pulse: 0,
             target_kind: 0,
             target_id: player_network_id(alice_sess) as u32,
-            zone: ProtoBodyZone::Head,
-            wound_id: 0,
+            zone: Some(ProtoBodyZone::Head),
             item_slot: blister_slot,
             item_id: ITEM_ID_ANALGIN_BLISTER.to_owned(),
         }),
@@ -1022,30 +1021,19 @@ fn creative_blister_consumes_exact_pills_and_preserves_pharma_effects() {
         })
         .expect("blister session accepted");
 
-    server.send_sector0(
-        alice_sess,
-        &ClientMessage::MedicalActionCommit(MedicalActionCommitMsg {
-            session_id,
-            step_kind: 8, // BlisterTake
-            step_index: 1,
-            param_u8: 0x80 | 0b0000_0101,
-            zone: ProtoBodyZone::Head,
-            wound_id: 0,
-        }),
-    );
-    let pkts = server.ticks_all(3);
+    let pkts = server.finish_hold(alice_sess, 6, session_id);
     let msgs = decode_for_session(&pkts, alice_sess);
     assert!(
         msgs.iter()
             .any(|m| matches!(m, ServerMessage::MedicalSessionAck(a) if a.status == ACK_COMPLETED)),
-        "fast Creative blister take must complete"
+        "Creative blister hold must complete"
     );
 
-    // Blister pack in Creative must now have 4 pills left and exact bitmask 0b0011_1010!
+    // Blister pack in Creative must now have 5 pills left and exact bitmask 0b0001_1111!
     let (_, after_pills) = server
         .find_med_slot(alice, ITEM_ID_ANALGIN_BLISTER)
         .expect("remaining analgin blister");
-    assert_eq!(after_pills, 4);
+    assert_eq!(after_pills, 5);
     let after_mask = server
         .dim_world()
         .run_system_once(
@@ -1056,7 +1044,7 @@ fn creative_blister_consumes_exact_pills_and_preserves_pharma_effects() {
             },
         )
         .unwrap();
-    assert_eq!(after_mask, Some(0b0011_1010));
+    assert_eq!(after_mask, Some(0b0001_1111));
 
     // Analgin painkiller timer must survive Creative mode invulnerability ticks!
     let med_after_pills = server
@@ -1069,17 +1057,17 @@ fn creative_blister_consumes_exact_pills_and_preserves_pharma_effects() {
     assert!((med_after_pills.meta.painkiller_strength - 0.78).abs() < 1e-3);
 
     // Inject Adrenaline syringe in Creative and verify adrenaline_s survives ticks!
-    let (adr_slot, _) = server
-        .find_med_slot(alice, ITEM_ID_ADRENALINE_SYRINGE)
-        .expect("adrenaline syringe in inventory");
+    let adr_slot = 0;
+    server.equip_medical(alice, ITEM_ID_ADRENALINE_SYRINGE, adr_slot);
     server.send_sector0(
         alice_sess,
-        &ClientMessage::MedicalSessionRequest(MedicalSessionRequestMsg {
-            action: 2,
+        &ClientMessage::MedicalHold(MedicalHoldMsg {
+            action: 0,
+            request_id: 7,
+            pulse: 0,
             target_kind: 0,
             target_id: player_network_id(alice_sess) as u32,
-            zone: ProtoBodyZone::LeftArm,
-            wound_id: 0,
+            zone: Some(ProtoBodyZone::LeftArm),
             item_slot: adr_slot,
             item_id: ITEM_ID_ADRENALINE_SYRINGE.to_owned(),
         }),
@@ -1094,18 +1082,7 @@ fn creative_blister_consumes_exact_pills_and_preserves_pharma_effects() {
             _ => None,
         })
         .expect("adrenaline session accepted");
-    server.send_sector0(
-        alice_sess,
-        &ClientMessage::MedicalActionCommit(MedicalActionCommitMsg {
-            session_id: adr_session,
-            step_kind: 9, // SyringeInject
-            step_index: 1,
-            param_u8: 50,
-            zone: ProtoBodyZone::LeftArm,
-            wound_id: 0,
-        }),
-    );
-    server.ticks_all(10);
+    server.finish_hold(alice_sess, 7, adr_session);
     let med_after_adr = server
         .dim_world()
         .get::<PlayerMedical>(alice)
@@ -1117,4 +1094,288 @@ fn creative_blister_consumes_exact_pills_and_preserves_pharma_effects() {
         "Creative mode must preserve active adrenaline_s (got {})",
         med_after_adr.meta.adrenaline_s
     );
+}
+
+#[path = "common/medical_hold.rs"]
+mod medical_hold;
+
+#[test]
+fn short_press_duplicates_old_steps_and_changed_slots_cannot_consume() {
+    let mut server = TestServer::start();
+    let (a, s) = server.join_player(ALICE_UUID, "Alice", DVec3::new(0., -60., 2.));
+    server.give_medkit(a);
+    let (slot, initial) = server.find_med_slot(a, ITEM_ID_ANALGIN_BLISTER).unwrap();
+    server.select_item(a, slot);
+    let start = |request_id| {
+        ClientMessage::MedicalHold(sector0_protocol::MedicalHoldMsg {
+            request_id,
+            action: 0,
+            pulse: 0,
+            target_kind: 0,
+            target_id: player_network_id(s) as u32,
+            zone: None,
+            item_slot: slot,
+            item_id: ITEM_ID_ANALGIN_BLISTER.into(),
+        })
+    };
+    server.send_sector0(s, &start(1));
+    server.send_sector0(s, &start(1));
+    let initial_packets = server.ticks_all(1);
+    let mut acks = decode_for_session(&initial_packets, s)
+        .into_iter()
+        .filter_map(|m| match m {
+            ServerMessage::MedicalSessionAck(a) if a.status == ACK_ACCEPTED => Some(a.session_id),
+            _ => None,
+        });
+    let sid = acks.next().expect("one acceptance");
+    assert!(acks.next().is_none());
+    server.send_sector0(
+        s,
+        &ClientMessage::MedicalActionCommit(MedicalActionCommitMsg {
+            session_id: sid,
+            step_kind: 8,
+            step_index: 1,
+            param_u8: 2,
+            zone: ProtoBodyZone::Head,
+            wound_id: 0,
+        }),
+    );
+    server.ticks_all(1);
+    server.hold_signal(s, 1, 2, 0);
+    let cancelled = server.ticks_all(1);
+    assert!(
+        decode_for_session(&cancelled, s)
+            .iter()
+            .any(|m| matches!(m,ServerMessage::MedicalHoldSync(sync) if sync.status==2))
+    );
+    server.send_sector0(s, &start(1));
+    for n in 1..=21 {
+        server.hold_signal(s, 1, 1, n);
+        server.ticks_all(2);
+    }
+    assert_eq!(
+        server.find_med_slot(a, ITEM_ID_ANALGIN_BLISTER),
+        Some((slot, initial))
+    );
+    server.send_sector0(s, &start(2));
+    server.ticks_all(2);
+    server.select_item(a, 0);
+    let changed = server.ticks_all(2);
+    assert!(
+        decode_for_session(&changed, s).iter().any(
+            |m| matches!(m,ServerMessage::MedicalSessionAck(ack) if ack.status==ACK_CANCELLED)
+        )
+    );
+    assert_eq!(
+        server.find_med_slot(a, ITEM_ID_ANALGIN_BLISTER),
+        Some((slot, initial))
+    );
+}
+
+fn start_blister(
+    server: &mut TestServer,
+    entity: Entity,
+    session: PlayerSession,
+    request_id: u32,
+) -> (u32, u8) {
+    let (slot, _) = server
+        .find_med_slot(entity, ITEM_ID_ANALGIN_BLISTER)
+        .unwrap();
+    server.select_item(entity, slot);
+    server.send_sector0(
+        session,
+        &ClientMessage::MedicalHold(MedicalHoldMsg {
+            request_id,
+            action: 0,
+            pulse: 0,
+            target_kind: 0,
+            target_id: player_network_id(session) as u32,
+            zone: None,
+            item_slot: slot,
+            item_id: ITEM_ID_ANALGIN_BLISTER.into(),
+        }),
+    );
+    let sid = decode_for_session(&server.ticks_all(1), session)
+        .into_iter()
+        .find_map(|m| match m {
+            ServerMessage::MedicalSessionAck(a) if a.status == ACK_ACCEPTED => Some(a.session_id),
+            _ => None,
+        })
+        .expect("hold accepted");
+    (sid, slot)
+}
+
+#[test]
+fn rejected_inventory_debit_cannot_grant_effect_or_completed_ack() {
+    use mcrs_minecraft_engine_item::{Denial, RequestCheck};
+    let mut server = TestServer::start();
+    let (a, s) = server.join_player(ALICE_UUID, "Alice", DVec3::new(0., -60., 2.));
+    server.give_medkit(a);
+    let (sid, slot) = start_blister(&mut server, a, s, 1);
+    let source = server.dim_world().resource::<EquipmentRequestSource>().0;
+    server.dim_world().entity_mut(a).observe(
+        move |mut event: bevy_ecs::prelude::On<RequestCheck>| {
+            event.deny(Denial { source, code: 7 });
+        },
+    );
+    let mut result = Vec::new();
+    for pulse in 1..=20 {
+        server.hold_signal(s, 1, 1, pulse);
+        result.extend(decode_for_session(&server.ticks_all(2), s));
+    }
+    assert_eq!(
+        server.find_med_slot(a, ITEM_ID_ANALGIN_BLISTER),
+        Some((slot, 6))
+    );
+    assert_eq!(
+        server
+            .dim_world()
+            .get::<PlayerMedical>(a)
+            .unwrap()
+            .0
+            .meta
+            .painkiller_s,
+        0.
+    );
+    assert!(result.iter().any(|m|matches!(m,ServerMessage::MedicalSessionAck(ack) if ack.status==ACK_CANCELLED && ack.session_id==sid)));
+    assert!(
+        !result.iter().any(
+            |m| matches!(m,ServerMessage::MedicalSessionAck(ack) if ack.status==ACK_COMPLETED)
+        )
+    );
+}
+
+#[test]
+fn replacing_identical_stack_invalidates_hold_and_midway_observer_gets_current_phase() {
+    let mut server = TestServer::start();
+    let (a, s) = server.join_player(ALICE_UUID, "Alice", DVec3::new(0., -60., 2.));
+    server.give_medkit(a);
+    let (sid, slot) = start_blister(&mut server, a, s, 1);
+    let old = server
+        .dim_world()
+        .get::<Slots>(a)
+        .unwrap()
+        .get(usize::from(slot))
+        .unwrap();
+    server.equip_medical(a, ITEM_ID_ANALGIN_BLISTER, slot);
+    let new = server
+        .dim_world()
+        .get::<Slots>(a)
+        .unwrap()
+        .get(usize::from(slot))
+        .unwrap();
+    assert_ne!(old, new);
+    assert!(
+        server
+            .dim_world()
+            .resource::<sector0_server::medical_plugin::MedicalRuntimeState>()
+            .ledger
+            .session(sid)
+            .is_none()
+    );
+    let (current, _) = start_blister(&mut server, a, s, 2);
+    let (_, observer) = server.join_player(BOB_UUID, "Bob", DVec3::new(0., -60., 3.));
+    let snapshots = decode_for_session(&server.ticks_all(2), observer);
+    assert!(snapshots.iter().any(|m|matches!(m, ServerMessage::MedicalHoldSync(h) if h.session_id==current && h.zone==ProtoBodyZone::Head && h.elapsed_ticks>2 && h.elapsed_ticks<h.duration_ticks)));
+    server.hold_signal(s, 1, 2, 0);
+    let result = server.finish_hold(s, 2, current);
+    let observer_msgs = decode_for_session(&result, observer);
+    assert!(observer_msgs.iter().any(
+        |m| matches!(m,ServerMessage::MedicalHoldSync(h) if h.session_id==current && h.status==1)
+    ));
+    assert!(
+        !observer_msgs
+            .iter()
+            .any(|m| matches!(m, ServerMessage::MedicalSessionAck(_)))
+    );
+    server.hold_signal(s, 2, 1, 80);
+    server.hold_signal(s, 2, 2, 0);
+    server.ticks_all(2);
+    assert_eq!(
+        server.find_med_slot(a, ITEM_ID_ANALGIN_BLISTER),
+        Some((slot, 5))
+    );
+}
+
+#[test]
+fn concurrent_holds_on_different_zones_preserve_both_effects_and_debit_each_medic_once() {
+    let mut server = TestServer::start();
+    let (a, sa) = server.join_player(ALICE_UUID, "Alice", DVec3::new(0., -60., 2.));
+    let (b, sb) = server.join_player(BOB_UUID, "Bob", DVec3::new(1., -60., 2.));
+    let (c, sc) = server.join_player(CHARLIE_UUID, "Charlie", DVec3::new(1., -60., 3.));
+    for medic in [a, c] {
+        server.give_medkit(medic);
+    }
+    {
+        let mut target = server.dim_world().get_mut::<PlayerMedical>(b).unwrap();
+        for zone in [BodyZone::LeftLeg, BodyZone::RightLeg] {
+            let wound_id = target.0.alloc_wound_id();
+            target
+                .0
+                .zone_mut(zone)
+                .add_wound(sector0_medical::WoundInstance {
+                    kind: WoundKind::LightBleed,
+                    wound_id,
+                    severity_01: 0.35,
+                    surface_side: 0,
+                    surface_u: 0.5,
+                    surface_v: 0.5,
+                });
+        }
+    }
+    for (medic, session, zone) in [
+        (a, sa, ProtoBodyZone::LeftLeg),
+        (c, sc, ProtoBodyZone::RightLeg),
+    ] {
+        let (slot, _) = server
+            .find_med_slot(medic, ITEM_ID_ASEPTIC_BANDAGE)
+            .unwrap();
+        server.select_item(medic, slot);
+        server.send_sector0(
+            session,
+            &ClientMessage::MedicalHold(MedicalHoldMsg {
+                request_id: 1,
+                action: 0,
+                pulse: 0,
+                target_kind: 1,
+                target_id: player_network_id(sb) as u32,
+                zone: Some(zone),
+                item_slot: slot,
+                item_id: ITEM_ID_ASEPTIC_BANDAGE.into(),
+            }),
+        );
+    }
+    let mut packets = server.ticks_all(1);
+    for pulse in 1..=44 {
+        for session in [sa, sc] {
+            server.hold_signal(session, 1, 1, pulse);
+        }
+        packets.extend(server.ticks_all(2));
+    }
+    for (medic, session) in [(a, sa), (c, sc)] {
+        assert_eq!(
+            decode_for_session(&packets, session)
+                .iter()
+                .filter(
+                    |m| matches!(m,ServerMessage::MedicalSessionAck(a) if a.status==ACK_COMPLETED)
+                )
+                .count(),
+            1
+        );
+        assert_eq!(
+            server
+                .find_med_slot(medic, ITEM_ID_ASEPTIC_BANDAGE)
+                .unwrap()
+                .1,
+            1
+        );
+    }
+    let target = server.dim_world().get::<PlayerMedical>(b).unwrap();
+    for zone in [BodyZone::LeftLeg, BodyZone::RightLeg] {
+        assert!(!target.0.zone(zone).has_wound(WoundKind::LightBleed));
+        assert_ne!(
+            target.0.zone(zone).dressings_mask & sector0_medical::DRESS_BANDAGE,
+            0
+        );
+    }
 }

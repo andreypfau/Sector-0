@@ -3,7 +3,7 @@ use bevy::ecs::system::SystemParam;
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
-use glam::{DVec3, Vec3};
+use glam::{DVec3, Vec3, Vec3Swizzles};
 use mcrs_minecraft_block::definition::{BlockStateFlags, Blocks};
 use mcrs_minecraft_client::camera::{FovOptions, PlayerCamera};
 use mcrs_minecraft_client_gui::hud_visibility::HudVisibility;
@@ -15,19 +15,21 @@ use mcrs_minecraft_client_world::local_player::Sprint;
 use mcrs_minecraft_client_world::player::Player;
 use mcrs_minecraft_client_world::previous_position::PreviousPosition;
 use mcrs_minecraft_client_world::screen::Screen;
-use mcrs_minecraft_engine_item::Selected;
+use mcrs_minecraft_engine_item::{Selected, Slots};
 use mcrs_minecraft_engine_world::entity::physics::{Rotation, Transform as PhysicsTransform};
 use mcrs_minecraft_entity_visual::CameraMode;
+use mcrs_minecraft_entity_visual::{ClientEntity, Motion as EntityMotion, PlayerPoseTicks};
 use mcrs_minecraft_gui_screen::ScreenStack;
+use mcrs_minecraft_item_component::CustomData;
 use mcrs_minecraft_network::client::ClientConnection;
 use mcrs_minecraft_render::CameraOrigin;
 use mcrs_minecraft_volume::BlockVolume;
 use mcrs_voxel::BlockPos;
 use sector0_protocol::messages::{
-    BodyZone, GEAR_ACTION_TOGGLE_NVG, GearActionRequestMsg, LifeStateKind, MedicalActionCommitMsg,
-    MedicalInspectQueryMsg, MedicalSessionRequestMsg, PlayerMovementEventMsg,
-    PlayerStanceRequestMsg, ProvisionConsumeActionMsg, ThrowGrenadeMsg, WeaponActionRequestMsg,
-    WeaponFireRequestMsg, WeaponObstructionSyncMsg, WeaponStateSyncMsg,
+    BodyZone, GEAR_ACTION_TOGGLE_NVG, GearActionRequestMsg, LifeStateKind, MedicalHoldMsg,
+    MedicalSessionRequestMsg, PlayerMovementEventMsg, PlayerStanceRequestMsg,
+    ProvisionConsumeActionMsg, ThrowGrenadeMsg, WeaponActionRequestMsg, WeaponFireRequestMsg,
+    WeaponObstructionSyncMsg, WeaponStateSyncMsg,
 };
 use sector0_protocol::{ClientMessage, ServerMessage};
 use sector0_weapons::{
@@ -55,15 +57,72 @@ use crate::tactical::TacticalInputGuard;
 use crate::vehicle::camera::mc_orientation;
 use crate::vehicle::control::{VehicleControlState, mc_look_dir, raycast_solid_voxels};
 
-pub const MED_TREATMENT_ITEMS: [&str; 7] = [
-    "aseptic_bandage",
-    "tourniquet_cat",
-    "ifak_medkit",
-    "alu_splint",
-    "cms_kit",
-    "analgin_blister",
-    "morphine_syringe",
-];
+#[derive(Default)]
+struct MedicalInput {
+    target: Option<(u8, u32)>,
+    request_id: u32,
+    pulse: u16,
+    next_sample: f32,
+    held: Option<(u8, u64, String)>,
+}
+
+impl MedicalInput {
+    fn signal(&self, action: u8) -> MedicalHoldMsg {
+        MedicalHoldMsg {
+            request_id: self.request_id,
+            action,
+            pulse: self.pulse,
+            target_kind: 0,
+            target_id: 0,
+            zone: None,
+            item_slot: 0,
+            item_id: String::new(),
+        }
+    }
+
+    fn poll(
+        &mut self,
+        dt: f32,
+        pressed: bool,
+        down: bool,
+        enabled: bool,
+        item: Option<(u8, u64, &str)>,
+        target: (u8, u32),
+    ) -> Option<MedicalHoldMsg> {
+        if let Some((slot, stack, id)) = &self.held {
+            if !enabled
+                || !down
+                || item != Some((*slot, *stack, id.as_str()))
+                || Some(target) != self.target
+            {
+                self.held = None;
+                return Some(self.signal(2));
+            }
+            self.next_sample -= dt;
+            if self.next_sample <= 0. {
+                self.next_sample = 0.075;
+                self.pulse = self.pulse.saturating_add(1);
+                return Some(self.signal(1));
+            }
+        } else if enabled && pressed && down {
+            let (slot, stack, id) = item?;
+            sector0_medical::MedItemKind::from_item_id(id)?;
+            self.request_id = self.request_id.wrapping_add(1).max(1);
+            self.target = Some(target);
+            self.pulse = 0;
+            self.next_sample = 0.075;
+            self.held = Some((slot, stack, id.to_owned()));
+            return Some(MedicalHoldMsg {
+                target_kind: target.0,
+                target_id: target.1,
+                item_slot: slot,
+                item_id: id.to_owned(),
+                ..self.signal(0)
+            });
+        }
+        None
+    }
+}
 
 #[derive(SystemParam)]
 pub struct InfantryWorldParams<'w, 's> {
@@ -74,8 +133,72 @@ pub struct InfantryWorldParams<'w, 's> {
     movement: Query<'w, 's, (&'static PreviousPosition, &'static Sprint), With<Player>>,
     fixed: Res<'w, Time<Fixed>>,
     selected_q: Query<'w, 's, &'static Selected, With<Player>>,
+    slots: Query<'w, 's, &'static Slots, With<Player>>,
+    data: Query<'w, 's, &'static CustomData>,
+    peers: Query<'w, 's, (&'static ClientEntity, &'static EntityMotion), With<PlayerPoseTicks>>,
+    menu: Option<Res<'w, crate::menu::Sector0MenuState>>,
+    medical: Local<'s, MedicalInput>,
+    inspect_target: Local<'s, Option<(u8, u32)>>,
     connections: Query<'w, 's, &'static mut ClientConnection>,
     joined: Query<'w, 's, &'static JoinedGame>,
+}
+
+/// Shift + inspect selects a nearby actor under the crosshair. Do not silently
+/// fall back to treating the local player when a requested ally is unavailable.
+fn inspect_ally(
+    world: &InfantryWorldParams,
+    state: &Sector0ClientWorldState,
+    local: u32,
+    eye_offset: f32,
+) -> Option<(u8, u32)> {
+    let (tf, _) = world.player_q.iter().next()?;
+    let feet = DVec3::from_array(tf.translation.to_array());
+    let eye = feet + DVec3::Y * (1.62 + f64::from(eye_offset));
+    let dir = mc_look_dir(tf.rotation.yaw(), tf.rotation.pitch());
+    let limit = world
+        .columns
+        .as_deref()
+        .zip(world.blocks.as_deref())
+        .and_then(|(columns, blocks)| raycast_solid_voxels(eye, dir, 3.5, columns, blocks))
+        .map_or(3.5, |p| eye.distance(p));
+    let people = world.peers.iter().filter_map(|(e, m)| {
+        let id = u32::try_from(e.network_id).ok()?;
+        if id == local
+            || state
+                .player_medical
+                .get(&id)
+                .is_some_and(|s| s.life_state == LifeStateKind::Dead)
+        {
+            return None;
+        }
+        Some(((1, id), DVec3::from_array(m.frame_position(1.).to_array())))
+    });
+    let npcs = state
+        .ragdoll_npcs
+        .values()
+        .filter(|n| (n.posture as u8) < 4)
+        .map(|n| ((2, n.npc_id), DVec3::from_array(n.pos)));
+    people
+        .chain(npcs)
+        .filter_map(|(target, pos)| {
+            if feet.distance_squared(pos) > 2.5 * 2.5 {
+                return None;
+            }
+            let delta = pos - eye;
+            let along =
+                delta.xz().dot(dir.as_dvec3().xz()) / dir.xz().length_squared().max(0.001) as f64;
+            let t = along.clamp(0.1, limit.max(0.1));
+            let offset = eye + dir.as_dvec3() * t - pos;
+            let error =
+                offset.xz().length_squared() + (offset.y - offset.y.clamp(0.2, 1.65)).powi(2);
+            (error <= 0.48 * 0.48 && along <= limit + 0.25).then_some((target, error, t))
+        })
+        .min_by(|a, b| {
+            a.1.total_cmp(&b.1)
+                .then(a.2.total_cmp(&b.2))
+                .then(a.0.cmp(&b.0))
+        })
+        .map(|(target, _, _)| target)
 }
 
 /// Returns the active local firearm state (live server `WeaponStateSync` or QA preview override).
@@ -100,7 +223,7 @@ fn body_zone_by_index(idx: usize) -> BodyZone {
         BodyZone::LeftLeg,
         BodyZone::RightLeg,
     ];
-    ZONES[idx.min(6)]
+    ZONES.get(idx).copied().unwrap_or(BodyZone::RightLeg)
 }
 
 pub(crate) fn is_solid_voxel(
@@ -290,9 +413,9 @@ pub fn poll_infantry_controls(
     mouse_motion: Res<AccumulatedMouseMotion>,
     screens: Option<Res<ScreenStack>>,
     screen_state: Option<Res<Screen>>,
-    cursor: Query<&CursorOptions, With<PrimaryWindow>>,
+    cursor: Query<(&Window, &CursorOptions), With<PrimaryWindow>>,
     vehicle_ctrl: Res<VehicleControlState>,
-    world_state: Res<Sector0ClientWorldState>,
+    mut world_state: ResMut<Sector0ClientWorldState>,
     catalog: Res<ClientWeaponCatalog>,
     mut inf: ResMut<InfantryControlState>,
     mut world: InfantryWorldParams,
@@ -332,6 +455,28 @@ pub fn poll_infantry_controls(
 
     // Do nothing while seated inside a vehicle (Slice 2 owns all controls & optics).
     if vehicle_ctrl.is_seated() {
+        if world.medical.held.take().is_some()
+            && let Some(mut conn) = world.connections.iter_mut().next()
+        {
+            let _ = send_sector0_client_message(
+                &mut conn,
+                &ClientMessage::MedicalHold(world.medical.signal(2)),
+            );
+            if let Some(id) = world
+                .joined
+                .iter()
+                .next()
+                .and_then(|j| u32::try_from(j.player_id).ok())
+            {
+                world_state.release_medical_pose(
+                    id,
+                    world.medical.request_id,
+                    crate::protocol_bridge::monotonic_now_ns(),
+                );
+            }
+        }
+        inf.med_inspect_open = false;
+        *world.inspect_target = None;
         inf.using = None;
         inf.ads_held = false;
         inf.ads_progress_01 = 0.0;
@@ -520,71 +665,62 @@ pub fn poll_infantry_controls(
         inf.show_toast("RESPAWNING...", [0.45, 0.92, 1.0, 1.0]);
     }
 
-    // Medical Inspection & Treatment overlay (`Backquote` / `` ` ``).
+    // Inspection is optional. Only a fresh right-button press on the actual
+    // selected medical item can begin treatment, with or without the overlay.
     let screen_open = screens.as_ref().is_some_and(|s| !s.is_empty())
         || screen_state.as_deref().is_some_and(|s| *s != Screen::None);
-    if !screen_open
-        && !tactical.captures_input()
-        && keys.just_pressed(KeyCode::Backquote)
-        && let Some(mut conn) = world.connections.iter_mut().next()
+    let focused = cursor
+        .iter()
+        .next()
+        .is_some_and(|(window, _)| window.focused);
+    let cursor_grabbed = cursor
+        .iter()
+        .next()
+        .is_some_and(|(_, options)| options.grab_mode != CursorGrabMode::None);
+    let modal = screen_open
+        || tactical.captures_input()
+        || world.menu.as_deref().is_some_and(|m| m.visible || m.paused);
+    let inspect_toggle = keys.just_pressed(KeyCode::Backquote);
+    let escape = keys.just_pressed(KeyCode::Escape);
+    if local_id.is_none() || local_dead || escape || (inspect_toggle && inf.med_inspect_open) {
+        inf.med_inspect_open = false;
+        *world.inspect_target = None;
+    } else if focused
+        && !modal
+        && inspect_toggle
+        && let Some(pid) = local_id
     {
-        inf.med_inspect_open = !inf.med_inspect_open;
-        let zone = body_zone_by_index(inf.med_selected_zone);
-        if inf.med_inspect_open {
-            let _ = send_sector0_client_message(
-                &mut conn,
-                &ClientMessage::MedicalSessionRequest(MedicalSessionRequestMsg {
-                    action: 0, // OpenInspect
-                    target_kind: 0,
-                    target_id: local_id.unwrap_or(0),
-                    zone,
-                    wound_id: 0,
-                    item_slot: 0,
-                    item_id: String::new(),
-                }),
-            );
-            if let Some(pid) = local_id {
-                let _ = send_sector0_client_message(
-                    &mut conn,
-                    &ClientMessage::MedicalInspectQuery(MedicalInspectQueryMsg {
-                        target_kind: 1,
-                        target_id: pid,
-                    }),
-                );
-            }
+        let ally = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+        let target = if ally {
+            inspect_ally(&world, &world_state, pid, inf.smooth_eye_offset_m)
         } else {
+            Some((0, pid))
+        };
+        if let Some((kind, id)) = target
+            && let Some(mut conn) = world.connections.iter_mut().next()
+        {
+            inf.med_inspect_open = true;
+            *world.inspect_target = target;
+            world_state.latest_medical_inspect = None;
             let _ = send_sector0_client_message(
                 &mut conn,
                 &ClientMessage::MedicalSessionRequest(MedicalSessionRequestMsg {
-                    action: 1, // Close
-                    target_kind: 0,
-                    target_id: local_id.unwrap_or(0),
-                    zone,
+                    action: 0,
+                    target_kind: kind,
+                    target_id: id,
+                    zone: body_zone_by_index(inf.med_selected_zone),
                     wound_id: 0,
                     item_slot: 0,
                     item_id: String::new(),
                 }),
             );
+        } else {
+            inf.show_toast("Нет цели в пределах 2,5 м", [1., 0.76, 0.44, 1.]);
         }
     }
-    if inf.med_inspect_open && !screen_open {
-        if keys.just_pressed(KeyCode::Escape) {
-            inf.med_inspect_open = false;
-            if let Some(mut conn) = world.connections.iter_mut().next() {
-                let _ = send_sector0_client_message(
-                    &mut conn,
-                    &ClientMessage::MedicalSessionRequest(MedicalSessionRequestMsg {
-                        action: 1,
-                        target_kind: 0,
-                        target_id: local_id.unwrap_or(0),
-                        zone: body_zone_by_index(inf.med_selected_zone),
-                        wound_id: 0,
-                        item_slot: 0,
-                        item_id: String::new(),
-                    }),
-                );
-            }
-        } else if let Some(mut conn) = world.connections.iter_mut().next() {
+    let held_slot = world.selected_q.iter().next().map_or(0, |s| s.0);
+    if inf.med_inspect_open && !modal && focused {
+        if let Some(mut conn) = world.connections.iter_mut().next() {
             for (idx, k) in [
                 KeyCode::Digit1,
                 KeyCode::Digit2,
@@ -599,68 +735,21 @@ pub fn poll_infantry_controls(
             {
                 if keys.just_pressed(k) {
                     inf.med_selected_zone = idx;
+                    inf.med_zone_explicit = true;
                 }
             }
-            let zone = body_zone_by_index(inf.med_selected_zone);
-            let held_slot = world
-                .selected_q
-                .iter()
-                .next()
-                .map(|s| s.0.min(8))
-                .unwrap_or(0);
-            if keys.just_pressed(KeyCode::ArrowRight) {
-                inf.med_selected_item_idx =
-                    (inf.med_selected_item_idx + 1) % MED_TREATMENT_ITEMS.len();
-            } else if keys.just_pressed(KeyCode::ArrowLeft) {
-                inf.med_selected_item_idx = (inf.med_selected_item_idx + MED_TREATMENT_ITEMS.len()
-                    - 1)
-                    % MED_TREATMENT_ITEMS.len();
+            if keys.just_pressed(KeyCode::Digit0) {
+                inf.med_zone_explicit = false;
             }
-            let item_id =
-                MED_TREATMENT_ITEMS[inf.med_selected_item_idx % MED_TREATMENT_ITEMS.len()];
-            if keys.just_pressed(KeyCode::Enter)
-                && let Some(using) = &mut inf.using
-            {
-                if using.kind == Kind::Syringe {
-                    using.commit = true;
-                }
-            } else if keys.just_pressed(KeyCode::Enter) {
-                if let Some(sess) = world_state.active_medical_session {
-                    let _ = send_sector0_client_message(
-                        &mut conn,
-                        &ClientMessage::MedicalActionCommit(MedicalActionCommitMsg {
-                            session_id: sess.session_id,
-                            step_kind: 0,
-                            step_index: sess.completed_steps.saturating_add(1),
-                            param_u8: 50,
-                            zone,
-                            wound_id: 0,
-                        }),
-                    );
-                    sound_requests.write(PlaySoundRequest {
-                        relative_path: "med/fx/bandage_wrap_step.ogg".to_owned(),
-                    });
-                } else {
-                    let _ = send_sector0_client_message(
-                        &mut conn,
-                        &ClientMessage::MedicalSessionRequest(MedicalSessionRequestMsg {
-                            action: 2, // StartProcedure
-                            target_kind: 0,
-                            target_id: local_id.unwrap_or(0),
-                            zone,
-                            wound_id: 0,
-                            item_slot: held_slot,
-                            item_id: item_id.to_owned(),
-                        }),
-                    );
-                    if item_id == Kind::Syringe.id() {
-                        inf.using = Some(Use::new(Kind::Syringe, held_slot));
+            if keys.just_pressed(KeyCode::ArrowRight) || keys.just_pressed(KeyCode::ArrowLeft) {
+                inf.med_selected_zone = (inf.med_selected_zone
+                    + if keys.just_pressed(KeyCode::ArrowLeft) {
+                        6
                     } else {
-                        sound_requests.write(PlaySoundRequest {
-                            relative_path: "med/fx/ifak_zip.ogg".to_owned(),
-                        });
-                    }
-                }
+                        1
+                    })
+                    % 7;
+                inf.med_zone_explicit = true;
             }
             if keys.just_pressed(KeyCode::KeyF)
                 && inf.using.is_none()
@@ -706,22 +795,7 @@ pub fn poll_infantry_controls(
         let before = action.elapsed;
         action.elapsed += dt;
         if (!action.accepted && action.elapsed >= 1.5) || cancel || action.elapsed >= k.duration() {
-            if k != Kind::Syringe {
-                let _ = send_sector0_client_message(&mut conn, &provision(2));
-            } else if cancel && world_state.active_medical_session.is_some() {
-                let _ = send_sector0_client_message(
-                    &mut conn,
-                    &ClientMessage::MedicalSessionRequest(MedicalSessionRequestMsg {
-                        action: 1,
-                        target_kind: 0,
-                        target_id: local_id.unwrap_or(0),
-                        zone: body_zone_by_index(inf.med_selected_zone),
-                        wound_id: 0,
-                        item_slot: action.slot,
-                        item_id: String::new(),
-                    }),
-                );
-            }
+            let _ = send_sector0_client_message(&mut conn, &provision(2));
         } else {
             if action.accepted {
                 if !action.commit {
@@ -733,28 +807,10 @@ pub fn poll_infantry_controls(
                     });
                 }
                 if action.elapsed >= k.contact() && !action.committed && action.commit {
-                    if k == Kind::Syringe {
-                        if let Some(sess) = world_state.active_medical_session {
-                            let _ = send_sector0_client_message(
-                                &mut conn,
-                                &ClientMessage::MedicalActionCommit(MedicalActionCommitMsg {
-                                    session_id: sess.session_id,
-                                    step_kind: 9,
-                                    step_index: sess.completed_steps.saturating_add(1),
-                                    param_u8: 50,
-                                    zone: body_zone_by_index(inf.med_selected_zone),
-                                    wound_id: 0,
-                                }),
-                            );
-                        }
-                    } else {
-                        let _ = send_sector0_client_message(&mut conn, &provision(1));
-                    }
-                    if k != Kind::Syringe {
-                        sound_requests.write(PlaySoundRequest {
-                            relative_path: k.sounds()[1].to_owned(),
-                        });
-                    }
+                    let _ = send_sector0_client_message(&mut conn, &provision(1));
+                    sound_requests.write(PlaySoundRequest {
+                        relative_path: k.sounds()[1].to_owned(),
+                    });
                     action.committed = true;
                 }
             }
@@ -762,10 +818,83 @@ pub fn poll_infantry_controls(
         }
     }
 
-    let cursor_grabbed = cursor
+    // A terminal snapshot consumes this press. Never auto-repeat or continue
+    // sending samples after rejection, even if the slot still holds the same ID.
+    if world.medical.held.is_some()
+        && let Some(pid) = local_id
+        && !world_state
+            .hold_running(pid, world.medical.request_id)
+            .unwrap_or(world.medical.pulse < 16)
+    {
+        world.medical.held = None;
+    }
+    let item = world
+        .slots
         .iter()
         .next()
-        .is_some_and(|c| c.grab_mode != CursorGrabMode::None);
+        .and_then(|s| s.get(usize::from(held_slot)))
+        .and_then(|stack| {
+            Some((
+                held_slot,
+                stack.to_bits(),
+                world
+                    .data
+                    .get(stack)
+                    .ok()?
+                    .0
+                    .get_string("sector0_item_id")?,
+            ))
+        });
+    let target = world.inspect_target.unwrap_or((0, local_id.unwrap_or(0)));
+    let inspected = target.0 == 0
+        || world_state
+            .latest_medical_inspect
+            .as_ref()
+            .is_some_and(|s| (s.target_kind, s.target_id) == target);
+    let enabled = focused
+        && !modal
+        && !escape
+        && !inspect_toggle
+        && (cursor_grabbed || inf.med_inspect_open)
+        && local_id.is_some()
+        && !local_dead
+        && inspected
+        && inf.using.is_none()
+        && inf.parkour.is_none()
+        && inf.roll.is_none()
+        && inf.melee_elapsed_s.is_none()
+        && !buttons.pressed(MouseButton::Left)
+        && !keys.any_just_pressed([
+            KeyCode::KeyR,
+            KeyCode::KeyG,
+            KeyCode::KeyE,
+            KeyCode::KeyQ,
+            KeyCode::Space,
+        ]);
+    if let Some(mut request) = world.medical.poll(
+        dt,
+        buttons.just_pressed(MouseButton::Right),
+        buttons.pressed(MouseButton::Right) && !buttons.just_released(MouseButton::Right),
+        enabled,
+        item,
+        target,
+    ) {
+        if request.action == 0 && inf.med_zone_explicit {
+            request.zone = Some(body_zone_by_index(inf.med_selected_zone));
+        }
+        if request.action == 2
+            && let Some(pid) = local_id
+        {
+            world_state.release_medical_pose(
+                pid,
+                request.request_id,
+                crate::protocol_bridge::monotonic_now_ns(),
+            );
+        }
+        if let Some(mut conn) = world.connections.iter_mut().next() {
+            let _ = send_sector0_client_message(&mut conn, &ClientMessage::MedicalHold(request));
+        }
+    }
     let interactive =
         !screen_open && cursor_grabbed && !tactical.captures_input() && !inf.med_inspect_open;
 
@@ -1607,16 +1736,14 @@ pub fn handle_infantry_server_events(
                     using.elapsed = 0.;
                 }
             }
-            ServerMessage::MedicalSessionAck(ack)
-                if ack.status >= 2 && inf.using.is_some_and(|u| u.kind == Kind::Syringe) =>
-            {
-                if ack.status == 2 {
-                    sounds.write(PlaySoundRequest {
-                        relative_path: Kind::Syringe.sounds()[1].to_owned(),
-                    });
-                } else {
-                    inf.using = None;
-                }
+            ServerMessage::MedicalSessionAck(ack) if ack.status >= 4 => {
+                let reason = match ack.status {
+                    4 => "Недостаточно места",
+                    5 => "Цель занята",
+                    6 => "Слишком далеко",
+                    _ => "Нет подходящей зоны или запаса",
+                };
+                inf.show_toast(reason, [1., 0.76, 0.44, 1.]);
             }
             ServerMessage::WeaponStateSync(ws) if ws.reject_reason != 0 => {
                 // Exact server `weapon_plugin.rs` `REJECT_*` constants.
@@ -1737,9 +1864,15 @@ fn impact_decal(tag: u8) -> Option<[f32; 3]> {
 #[test]
 fn impact_visuals_match_server_materials_and_skip_transient_surfaces() {
     let first_colors = [
-        [0.85, 0.95, 1.0], [0.16, 0.34, 0.12], [0.34, 0.22, 0.11],
-        [0.22, 0.16, 0.10], [0.42, 0.19, 0.14], [0.38, 0.38, 0.36],
-        [5.2, 2.9, 0.85], [0.76, 0.86, 0.94], [0.38, 0.03, 0.03],
+        [0.85, 0.95, 1.0],
+        [0.16, 0.34, 0.12],
+        [0.34, 0.22, 0.11],
+        [0.22, 0.16, 0.10],
+        [0.42, 0.19, 0.14],
+        [0.38, 0.38, 0.36],
+        [5.2, 2.9, 0.85],
+        [0.76, 0.86, 0.94],
+        [0.38, 0.03, 0.03],
     ];
     for (tag, color) in first_colors.into_iter().enumerate() {
         let mut vfx = Sector0VfxPool::default();
@@ -1955,6 +2088,7 @@ pub fn suppress_mcrs_attack_when_holding_firearm(
 /// and parkour/flinch roll cleanly after `mcrs::camera::place_camera` (only when NOT seated in a vehicle!).
 #[allow(clippy::too_many_arguments)]
 pub fn apply_infantry_camera_effects(
+    joined: Query<&JoinedGame>,
     fov_options: Option<Res<FovOptions>>,
     fixed: Res<Time<Fixed>>,
     cam_mode: Option<Res<CameraMode>>,
@@ -2053,7 +2187,28 @@ pub fn apply_infantry_camera_effects(
                     ((y - action.palms[0].y) as f32 - 0.68).clamp(0., 0.74)
                 });
         let (step_y, step_pitch, step_roll) = super::camera::step(&inf);
-        let target_eye = 1.62 + inf.smooth_eye_offset_m + dip - drop * brace + step_y;
+        // Visual offset only. Never feed an item's look offset back into the player's orientation.
+        let (treat_pitch, treat_drop) = joined
+            .iter()
+            .next()
+            .and_then(|j| u32::try_from(j.player_id).ok())
+            .and_then(|id| world_state.medical_pose(id))
+            .filter(|m| {
+                m.target_kind == 0
+                    && !inf.med_inspect_open
+                    && inf.roll.is_none()
+                    && inf.parkour.is_none()
+            })
+            .map_or((0., 0.), |m| {
+                super::camera::treatment_view(
+                    m.zone as u8,
+                    pitch,
+                    m.progress_01,
+                    m.weight_01,
+                    inf.smooth_eye_offset_m,
+                )
+            });
+        let target_eye = 1.62 + inf.smooth_eye_offset_m + dip - drop * brace + step_y - treat_drop;
         let residual_y = target_eye - mcrs_eye;
         if residual_y.abs() > 1e-6 {
             tf.translation.y += residual_y;
@@ -2074,8 +2229,11 @@ pub fn apply_infantry_camera_effects(
             .as_ref()
             .map(ActiveParkourAction::camera_angles_deg)
             .unwrap_or((0.0, 0.0));
-        let extra_pitch =
-            pk_pitch + inf.flinch_pitch_deg + step_pitch + (25. - pitch).clamp(0., 25.) * brace;
+        let extra_pitch = pk_pitch
+            + inf.flinch_pitch_deg
+            + step_pitch
+            + (25. - pitch).clamp(0., 25.) * brace
+            + treat_pitch;
         let extra_roll_rad = (pk_roll + inf.flinch_roll_deg + step_roll).to_radians();
         if extra_pitch.abs() > 1e-3
             || extra_roll_rad.abs() > 1e-4
@@ -2112,4 +2270,34 @@ pub fn register_infantry_camera(app: &mut App) {
             .after(TransformSystems::Propagate)
             .before(CameraUpdateSystems),
     );
+}
+
+#[cfg(test)]
+mod medical_input_tests {
+    use super::*;
+    #[test]
+    fn medical_hold_press_release_focus_loss_and_slot_identity() {
+        let mut input = MedicalInput::default();
+        let key = (1, 3, "aseptic_bandage");
+        let poll = |input: &mut MedicalInput, just, down, focus, item| {
+            input.poll(0.1, just, down, focus, Some(item), (0, 9))
+        };
+        let start = poll(&mut input, true, true, true, key).unwrap();
+        assert_eq!(start.action, 0);
+        assert_eq!(poll(&mut input, false, true, true, key).unwrap().action, 1);
+        let release = poll(&mut input, false, false, true, key).unwrap();
+        assert_eq!((release.request_id, release.action), (start.request_id, 2));
+        for (focus, item) in [(false, key), (true, (2, 3, key.2)), (true, (1, 4, key.2))] {
+            assert_eq!(poll(&mut input, true, true, true, key).unwrap().action, 0);
+            assert_eq!(
+                poll(&mut input, false, true, focus, item).unwrap().action,
+                2
+            );
+            assert!(
+                poll(&mut input, false, true, true, key).is_none(),
+                "no auto-repeat"
+            );
+        }
+        assert!(poll(&mut input, true, false, true, key).is_none());
+    }
 }

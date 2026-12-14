@@ -107,6 +107,8 @@ pub struct VehicleBoneRoles {
     pub rcws_pitch_bone: Option<usize>,
     pub recoil_barrel_bone: Option<usize>,
     pub steering_wheel_bone: Option<usize>,
+    /// Outer cab walls in mirrored model meters, before applying the cab pose.
+    pub cab_walls_x: Option<[f32; 2]>,
     pub door_left_bone: Option<usize>,
     pub door_right_bone: Option<usize>,
     pub max_steer_rad: f32,
@@ -314,6 +316,20 @@ pub fn resolve_vehicle_bone_roles(
     spec: Option<&VehicleSpec>,
 ) -> VehicleBoneRoles {
     let find = |name: &str| mesh.bone_by_name.get(name).copied();
+    let cab_walls_x = find("cab").and_then(|idx| {
+        let mut xs = mesh
+            .vertices
+            .iter()
+            .filter(|v| v.bone_idx as usize == idx)
+            .map(|v| {
+                let [x, ..] = v.pos;
+                x
+            })
+            .filter(|x| x.is_finite());
+        let x = xs.next()?;
+        let [lo, hi] = xs.fold([x, x], |[lo, hi], x| [lo.min(x), hi.max(x)]);
+        (lo < hi).then_some([lo, hi])
+    });
     let mut roles = if let Some(spec) = spec {
         let map_track = |ts: &sector0_data::vehicle::TrackSideDef| TrackedSideRoles {
             idler_bone: find(&ts.idler_bone),
@@ -358,6 +374,7 @@ pub fn resolve_vehicle_bone_roles(
             rcws_pitch_bone: spec.turret.rcws_pitch_bone.as_deref().and_then(find),
             recoil_barrel_bone,
             steering_wheel_bone: find("steering_wheel"),
+            cab_walls_x,
             door_left_bone: find("door_left")
                 .or_else(|| find("cab_door_left"))
                 .or_else(|| find("door_l")),
@@ -382,6 +399,7 @@ pub fn resolve_vehicle_bone_roles(
             rcws_pitch_bone: find("rcws_gun"),
             recoil_barrel_bone: find("barrel"),
             steering_wheel_bone: find("steering_wheel"),
+            cab_walls_x,
             door_left_bone: find("door_left")
                 .or_else(|| find("cab_door_left"))
                 .or_else(|| find("door_l")),
@@ -445,13 +463,41 @@ pub fn evaluate_bone_matrices(
     roles: &VehicleBoneRoles,
     record: &ClientVehicleRecord,
 ) -> Vec<Mat4> {
+    let spin = steering_wheel_deg(record.smooth_steer_angle_rad(), roles.max_steer_rad);
+    evaluate_steered_bone_matrices(mesh, roles, record, spin)
+}
+
+pub(crate) fn steering_wheel_deg(steer_rad: f32, max_rad: f32) -> f32 {
+    if !steer_rad.is_finite() || !max_rad.is_finite() || max_rad <= 0. {
+        return 0.;
+    }
+    (steer_rad / max_rad).clamp(-1., 1.) * 185.
+}
+
+/// Only the cab wheel uses the visual slew limiter. The road wheels always
+/// follow the vehicle sample directly.
+pub(crate) fn evaluate_steered_bone_matrices(
+    mesh: &BakedGeoMesh,
+    roles: &VehicleBoneRoles,
+    record: &ClientVehicleRecord,
+    spin_deg: f32,
+) -> Vec<Mat4> {
     let count = mesh.bones.len().min(MAX_VEHICLE_BONES);
     let mut world_mats = vec![Mat4::IDENTITY; count];
     let mut computed = vec![false; count];
     let detached = record.is_turret_detached();
 
     for idx in 0..count {
-        compute_bone_recursive(idx, mesh, roles, record, &mut world_mats, &mut computed, 0);
+        compute_bone_recursive(
+            idx,
+            mesh,
+            roles,
+            record,
+            spin_deg,
+            &mut world_mats,
+            &mut computed,
+            0,
+        );
     }
     if detached {
         for (idx, m) in world_mats.iter_mut().enumerate() {
@@ -475,7 +521,16 @@ pub fn evaluate_detached_turret_matrices(
     let neutral = ClientVehicleRecord::default();
 
     for idx in 0..count {
-        compute_bone_recursive(idx, mesh, roles, &neutral, &mut raw_mats, &mut computed, 0);
+        compute_bone_recursive(
+            idx,
+            mesh,
+            roles,
+            &neutral,
+            0.,
+            &mut raw_mats,
+            &mut computed,
+            0,
+        );
     }
 
     let pivot = roles
@@ -497,11 +552,13 @@ pub fn evaluate_detached_turret_matrices(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_bone_recursive(
     idx: usize,
     mesh: &BakedGeoMesh,
     roles: &VehicleBoneRoles,
     record: &ClientVehicleRecord,
+    spin_deg: f32,
     world_mats: &mut [Mat4],
     computed: &mut [bool],
     depth: usize,
@@ -517,9 +574,16 @@ fn compute_bone_recursive(
     };
 
     let parent_mat = match bone.parent {
-        Some(p) if p < world_mats.len() && p != idx => {
-            compute_bone_recursive(p, mesh, roles, record, world_mats, computed, depth + 1)
-        }
+        Some(p) if p < world_mats.len() && p != idx => compute_bone_recursive(
+            p,
+            mesh,
+            roles,
+            record,
+            spin_deg,
+            world_mats,
+            computed,
+            depth + 1,
+        ),
         _ => Mat4::IDENTITY,
     };
 
@@ -546,9 +610,7 @@ fn compute_bone_recursive(
     }
 
     if roles.steering_wheel_bone == Some(idx) {
-        let ratio =
-            (record.smooth_steer_angle_rad() / roles.max_steer_rad.max(0.1)).clamp(-1.0, 1.0);
-        post_rot = Quat::from_rotation_z(-ratio * 185.0_f32.to_radians());
+        post_rot = Quat::from_rotation_z(-spin_deg.to_radians());
     } else if record.cab_doors_open && roles.door_left_bone == Some(idx) {
         anim_rot = Quat::from_rotation_y(-65.0_f32.to_radians());
     } else if record.cab_doors_open && roles.door_right_bone == Some(idx) {

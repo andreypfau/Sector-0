@@ -2,9 +2,11 @@ use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
 use bevy::prelude::*;
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
 use bevy::render::view::ViewTarget;
-use bevy::render::{ExtractSchedule, MainWorld, RenderApp};
+use bevy::render::{ExtractSchedule, MainWorld, Render, RenderApp, RenderSystems};
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, Mat4, Vec3};
+#[path = "foot_panel.rs"]
+mod foot_panel;
 #[path = "hotbar.rs"]
 mod hotbar;
 use mcrs_minecraft_client_options::{ClientOptions, VIEW_DISTANCE_DEFAULT};
@@ -22,11 +24,11 @@ use sector0_data::ShellKind;
 use sector0_data::vehicle::{ReticleStyle, VehicleSpec};
 use sector0_protocol::messages::{
     FLAG_FIRE_ACTIVE, ImpactKind, LifeStateKind, MedicalDetailedStateMsg,
-    MedicalInspectSnapshotMsg, MedicalSessionAckMsg, MedicalStateMsg, XRayHitMsg,
+    MedicalInspectSnapshotMsg, MedicalStateMsg, XRayHitMsg,
 };
 
 use crate::infantry::catalog::ClientWeaponCatalog;
-use crate::infantry::control::{MED_TREATMENT_ITEMS, active_weapon_state};
+use crate::infantry::control::active_weapon_state;
 use crate::infantry::state::{InfantryControlState, medical_state_should_show_hud};
 use crate::menu::{MenuAction, MenuFocusField, Sector0MenuState};
 #[path = "title.rs"]
@@ -76,9 +78,11 @@ const CREAM_TEXT: [f32; 4] = [0.95, 0.95, 0.89, 1.0];
 const CREAM_MUTED: [f32; 4] = [0.76, 0.78, 0.67, 0.94];
 const XRAY_TERRACOTTA: [f32; 4] = [0.90, 0.36, 0.22, 1.0];
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct HotbarSlotVisual {
     item_id: String,
+    kind: u16,
+    native: Option<mcrs_minecraft_gui_primitives::SlotIcon>,
     count: u8,
     mag_rounds: Option<i32>,
     med_charges: Option<i32>,
@@ -103,7 +107,7 @@ pub struct HudVertex {
 #[derive(Clone, Debug)]
 struct ExtractedMenuHud {
     paused: bool,
-    settings: Option<ClientOptions>,
+    settings: Option<crate::menu::SettingsDraft>,
     server_input: String,
     username_input: String,
     view_distance: u8,
@@ -147,10 +151,10 @@ struct ExtractedHudState {
     infantry_medical_detailed: Option<MedicalDetailedStateMsg>,
     infantry_med_inspect_open: bool,
     infantry_med_selected_zone: usize,
-    infantry_med_selected_item_idx: usize,
+    infantry_med_zone_explicit: bool,
     infantry_med_inspect: Option<MedicalInspectSnapshotMsg>,
-    infantry_med_session: Option<MedicalSessionAckMsg>,
-    native_icons: hotbar::NativeIcons,
+    infantry_med_motion: Option<(usize, f32, f32)>,
+    foot: Option<hotbar::FootHud>,
     hotbar_slots: [Option<HotbarSlotVisual>; 9],
     selected_hotbar_slot: u8,
     player_connected: bool,
@@ -192,10 +196,10 @@ impl Default for ExtractedHudState {
             infantry_medical_detailed: None,
             infantry_med_inspect_open: false,
             infantry_med_selected_zone: 1,
-            infantry_med_selected_item_idx: 0,
+            infantry_med_zone_explicit: false,
             infantry_med_inspect: None,
-            infantry_med_session: None,
-            native_icons: default(),
+            infantry_med_motion: None,
+            foot: None,
             hotbar_slots: std::array::from_fn(|_| None),
             selected_hotbar_slot: 0,
             player_connected: false,
@@ -230,12 +234,7 @@ pub struct Sector0Hud2dPlugin;
 
 impl Plugin for Sector0Hud2dPlugin {
     fn build(&self, app: &mut App) {
-        // Suppress vanilla mcrs hearts/hotbar so Sector-0 olive infantry bottom HUD owns them
-        // cleanly without disabling crosshair or chat.
-        app.init_resource::<hotbar::NativeIcons>().add_systems(
-            Startup,
-            mcrs_minecraft_gui_scene::spawn_layer::<hotbar::ItemLayer>,
-        );
+        // Suppress vanilla hearts/hotbar without disabling the crosshair or chat.
         app.add_systems(
             PostUpdate,
             hotbar::replace_hud
@@ -249,6 +248,7 @@ impl Plugin for Sector0Hud2dPlugin {
         render_app
             .init_resource::<ExtractedHudRes>()
             .add_systems(ExtractSchedule, extract_hud_state)
+            .add_systems(Render, hotbar::append_native.before(RenderSystems::Prepare))
             .add_systems(
                 Core3d,
                 draw_vehicle_hud_2d
@@ -260,11 +260,13 @@ impl Plugin for Sector0Hud2dPlugin {
     }
 }
 
-fn extract_hud_state(main: Res<MainWorld>, mut out: ResMut<ExtractedHudRes>) {
-    let mut state = ExtractedHudState {
-        native_icons: main.get_resource::<hotbar::NativeIcons>().copied().unwrap_or_default(),
-        ..default()
-    };
+fn extract_hud_state(
+    main: Res<MainWorld>,
+    mut out: ResMut<ExtractedHudRes>,
+    mut reveal: Local<hotbar::Reveal>,
+) {
+    let mut state = ExtractedHudState::default();
+    let mut foot_pose = None;
     let active_menu = main
         .get_resource::<Sector0MenuState>()
         .filter(|m| m.visible || m.paused);
@@ -292,21 +294,24 @@ fn extract_hud_state(main: Res<MainWorld>, mut out: ResMut<ExtractedHudRes>) {
                 hovered: menu.hovered,
             });
         }
+        reveal.reset();
         out.0 = state;
         return;
     }
     let Some(ctrl) = main.get_resource::<VehicleControlState>() else {
+        reveal.reset();
         out.0 = state;
         return;
     };
     let Some(world_state) = main.get_resource::<Sector0ClientWorldState>() else {
+        reveal.reset();
         out.0 = state;
         return;
     };
     let catalog = main.get_resource::<VehicleSpecCatalog>();
     state.latest_xray_hit = world_state.latest_xray_hit.clone();
     state.infantry_med_inspect = world_state.latest_medical_inspect.clone();
-    state.infantry_med_session = world_state.active_medical_session;
+    state.infantry_med_motion = None;
 
     // Resolve local player network id once (lives on the Connection entity, not the Player entity).
     let mut local_pid = None;
@@ -351,6 +356,10 @@ fn extract_hud_state(main: Res<MainWorld>, mut out: ResMut<ExtractedHudRes>) {
                 state.player_connected = true;
                 if let Some(ptf) = entity.get::<PhysicsTransform>() {
                     ptf_opt = Some(*ptf);
+                    foot_pose = Some((
+                        [ptf.translation.x, ptf.translation.y, ptf.translation.z],
+                        ptf.rotation.yaw(),
+                    ));
                 }
                 if let Some(sel) = entity.get::<Selected>() {
                     state.selected_hotbar_slot = sel.0.min(8);
@@ -386,12 +395,17 @@ fn extract_hud_state(main: Res<MainWorld>, mut out: ResMut<ExtractedHudRes>) {
                                     med_charges = Some(ch);
                                 }
                             }
-                            if item_id.is_empty() && kind_id != 0 {
-                                item_id = format!("vanilla_{kind_id}");
-                            }
-                            if !item_id.is_empty() {
+                            if !item_id.is_empty() || kind_id != 0 {
+                                let native = match item_id.as_str() {
+                                    "" | "tactical_radio" | "ew_jammer_dome" => ent_ref
+                                        .get::<mcrs_minecraft_gui_primitives::SlotIcon>()
+                                        .copied(),
+                                    _ => None,
+                                };
                                 *slot_out = Some(HotbarSlotVisual {
                                     item_id,
+                                    kind: kind_id,
+                                    native,
                                     count,
                                     mag_rounds,
                                     med_charges,
@@ -434,7 +448,10 @@ fn extract_hud_state(main: Res<MainWorld>, mut out: ResMut<ExtractedHudRes>) {
             state.infantry_med_inspect_open =
                 inf.med_inspect_open && inf.using.is_none_or(|u| !u.accepted || !u.commit);
             state.infantry_med_selected_zone = inf.med_selected_zone;
-            state.infantry_med_selected_item_idx = inf.med_selected_item_idx;
+            state.infantry_med_zone_explicit = inf.med_zone_explicit;
+            state.infantry_med_motion = local_pid
+                .and_then(|pid| world_state.medical_pose(pid))
+                .map(|a| (a.zone as usize, a.progress_01, a.weight_01));
             if let Some(ws) = active_weapon_state(world_state, inf) {
                 state.infantry_optic_id = ws.equipped_attachments[0].clone();
                 state.infantry_optic_mag = main
@@ -638,6 +655,11 @@ fn extract_hud_state(main: Res<MainWorld>, mut out: ResMut<ExtractedHudRes>) {
         }
     }
 
+    if let Some((position, yaw)) = foot_pose {
+        state.foot = hotbar::FootHud::extract(&main, &mut state, &mut reveal, position, yaw);
+    } else {
+        reveal.reset();
+    }
     out.0 = state;
 }
 
@@ -1151,24 +1173,7 @@ fn draw_icon_fpe(b: &mut HudBatch, cx: f32, cy: f32, col: [f32; 4]) {
     b.line(cx - 4.5, cy - 5.0, cx - 8.0, cy + 1.0, 1.5, col);
 }
 
-fn draw_icon_water(b: &mut HudBatch, cx: f32, cy: f32, col: [f32; 4]) {
-    b.push_tri(
-        [cx, cy - 7.0],
-        [cx + 5.0, cy + 1.0],
-        [cx - 5.0, cy + 1.0],
-        col,
-    );
-    b.rect(cx - 4.5, cy + 0.5, 9.0, 4.5, col);
-    b.rect(cx - 3.0, cy + 4.5, 6.0, 2.0, col);
-}
-
-fn draw_icon_food(b: &mut HudBatch, cx: f32, cy: f32, col: [f32; 4]) {
-    b.rect(cx - 6.0, cy - 5.0, 12.0, 3.0, col);
-    b.rect(cx - 6.0, cy - 1.0, 12.0, 3.0, col);
-    b.rect(cx - 6.0, cy + 3.0, 12.0, 3.0, col);
-}
-
-// Keep the authored icons at a common integer texel scale, independent of GUI scale.
+// All authored items occupy a 32x32 tile in the HUD atlas.
 const ICON_COLS: u32 = 16;
 const ICON_SIZE: u32 = 32;
 fn hotbar_atlas() -> image::RgbaImage {
@@ -1191,39 +1196,54 @@ fn hotbar_atlas() -> image::RgbaImage {
     atlas
 }
 
-fn draw_hotbar_item_icon(b: &mut HudBatch, cx: f32, cy: f32, item_id: &str, col: [f32; 4]) {
+fn draw_hotbar_item_icon(
+    b: &mut HudBatch,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    item_id: &str,
+    col: [f32; 4],
+) {
     let icons = crate::item_pack::ICONS;
     if let Ok(index) = icons.binary_search_by(|(id, _)| id.cmp(&item_id)) {
         let rows = (icons.len() as u32).div_ceil(ICON_COLS) as f32;
         let x = (index as u32 % ICON_COLS) as f32;
         let y = (index as u32 / ICON_COLS) as f32;
         let cols = ICON_COLS as f32;
-        let (cx, cy) = (cx.round(), cy.round());
         b.push_quad(
-            cx - 16.,
-            cy - 16.,
-            cx + 16.,
-            cy + 16.,
+            cx - radius,
+            cy - radius,
+            cx + radius,
+            cy + radius,
             [x / cols, y / rows],
             [(x + 1.) / cols, (y + 1.) / rows],
             col,
             9.,
         );
-    } else if item_id == "ew_jammer_dome" {
-        for offset in [-9., 0., 9.] {
-            b.rect(cx + offset - 3., cy - 7., 6., 13., col);
-            b.rect(cx + offset - 1., cy - 10., 2., 4., col);
-        }
-        b.rect(cx - 14., cy + 6., 28., 4., col);
-    } else if item_id == "tactical_radio" {
-        // Tactical radio / controller with tall antenna.
-        b.rect(cx - 5.5, cy - 3.0, 11.0, 13.0, col);
-        b.rect(cx + 2.0, cy - 14.0, 2.2, 11.0, col);
-        b.rect(cx - 3.5, cy - 0.5, 7.0, 4.0, OLIVE_BG_DARK);
     } else {
-        // Generic item / block silhouette.
-        b.rect(cx - 7.5, cy - 7.5, 15.0, 15.0, col);
-        b.rect_outline(cx - 7.5, cy - 7.5, 15.0, 15.0, 1.4, OLIVE_BG_DARK);
+        // The fallback silhouettes use the same local 32-pixel grid as the atlas.
+        let s = radius / 16.;
+        let mut tile = |x: f32, y: f32, w: f32, h: f32, tint| {
+            b.rect(cx + x * s, cy + y * s, w * s, h * s, tint)
+        };
+        match item_id {
+            "ew_jammer_dome" => {
+                for offset in [-9., 0., 9.] {
+                    tile(offset - 3., -7., 6., 13., col);
+                    tile(offset - 1., -10., 2., 4., col);
+                }
+                tile(-14., 6., 28., 4., col);
+            }
+            "tactical_radio" => {
+                tile(-6., -3., 12., 14., col);
+                tile(3., -14., 2., 11., col);
+                tile(-4., -1., 8., 4., OLIVE_BG_DARK);
+            }
+            _ => {
+                tile(-8., -8., 16., 16., OLIVE_BG_DARK);
+                tile(-7., -7., 14., 14., col);
+            }
+        }
     }
 }
 
@@ -1251,23 +1271,6 @@ fn build_vehicle_hud_vertices(
         view.draw(&mut b, w, h);
         return (b.verts, aperture_u);
     }
-    if let Some(hint) = st.tactical.inspect_hint
-        && !st.is_spectator
-        && !st.tactical.radio_panel_open
-        && st.seated_vehicle.is_none()
-        && !st.tactical.arty_open
-    {
-        let s = (h / 720.).min(w / 1280.);
-        b.rect(
-            24. * s,
-            h - 59. * s,
-            (24. + hint.chars().count() as f32 * 6. * 1.9) * s,
-            35. * s,
-            [0.05, 0.07, 0.06, 0.82],
-        );
-        b.text(36. * s, h - 49. * s, 1.9 * s, hint, [0.91, 0.88, 0.65, 1.]);
-    }
-
     // Slice 4 fullscreen tactical modes (live UAV feed, UAV Mission Tablet, or Artillery Map) take precedence.
     if st.tactical.uav_live.is_some()
         || st.tactical.uav_impact_static
@@ -2450,186 +2453,34 @@ fn draw_infantry_hud_2d(
         b.text_centered(cx, 50.0, 1.8, &banner, [1.0, 0.88, 0.85, 1.0]);
     }
 
-    // 2c. Bottom Infantry HUD (`02-infantry-bottom-hud-only.png`): single olive container with
-    // shared status row (HP bar + hydration + energy) directly above one compact row of 9 hotbar slots.
-    if st.player_connected && !st.is_spectator && !st.infantry_med_inspect_open {
-        let slot_sz = st.native_icons.slot_size(w);
-        let panel_w = slot_sz * 9.0;
-        let status_h = 28.0;
-        let slots_h = slot_sz;
-        let panel_h = status_h + slots_h;
-        let px0 = cx - panel_w * 0.5;
-        let py0 = h - panel_h - 14.0;
+    let panel_top = foot_panel::draw(b, st, w, h);
 
-        b.chamfered_panel(px0, py0, panel_w, panel_h, 7.0, OLIVE_BG, OLIVE_BORDER, 1.5);
-        // Horizontal separator between status bar and 9 hotbar slots.
-        b.rect(px0 + 1.5, py0 + status_h, panel_w - 3.0, 1.2, OLIVE_DIVIDER);
-
-        // Compute real HP / Hydration / Energy from MedicalDetailedStateMsg (or safe defaults).
-        let (total_hp, cap_hp, hydration, energy) =
-            if let Some(det) = st.infantry_medical_detailed.as_ref() {
-                let hp: f32 = det.zones.iter().map(|z| z.hp.max(0.0)).sum();
-                let cap: f32 = det.zones.iter().map(|z| z.max_hp_cap.max(0.0)).sum();
-                let base: f32 = det.zones.iter().map(|z| z.base_max_hp.max(1.0)).sum();
-                (
-                    hp.round() as i32,
-                    cap.max(base).round().max(1.0) as i32,
-                    det.hydration.clamp(0.0, 100.0).round() as i32,
-                    det.energy.clamp(0.0, 100.0).round() as i32,
-                )
-            } else if let Some(med) = st.infantry_medical.as_ref() {
-                let hp: f32 = med.zones.iter().map(|z| z.hp.max(0.0)).sum();
-                let max: f32 = med.zones.iter().map(|z| z.max_hp.max(1.0)).sum();
-                (hp.round() as i32, max.round().max(1.0) as i32, 100, 100)
-            } else {
-                (440, 440, 100, 100)
-            };
-
-        let hp_col_w = panel_w * 0.56;
-        let water_col_w = panel_w * 0.22;
-        let water_x = px0 + hp_col_w;
-        let food_x = water_x + water_col_w;
-
-        // Vertical dividers inside status strip.
-        b.rect(water_x, py0 + 4.0, 1.2, status_h - 8.0, OLIVE_DIVIDER);
-        b.rect(food_x, py0 + 4.0, 1.2, status_h - 8.0, OLIVE_DIVIDER);
-
-        // Health bar (left section of status strip).
-        let bar_x = px0 + 12.0;
-        let bar_y = py0 + 6.5;
-        let bar_w = hp_col_w - 24.0;
-        let bar_h = 15.0;
-        let hp_ratio = (total_hp as f32 / cap_hp.max(1) as f32).clamp(0.0, 1.0);
-        b.rect(bar_x, bar_y, bar_w, bar_h, [0.08, 0.10, 0.05, 0.85]);
-        let hp_fill = if hp_ratio < 0.30 {
-            [0.86, 0.24, 0.22, 0.96]
-        } else if hp_ratio < 0.65 {
-            [0.88, 0.72, 0.22, 0.96]
-        } else {
-            [0.42, 0.68, 0.34, 0.96]
-        };
-        b.rect(bar_x, bar_y, bar_w * hp_ratio, bar_h, hp_fill);
-        b.text_centered(
-            bar_x + bar_w * 0.5,
-            bar_y + 2.5,
-            1.45,
-            &format!("{total_hp}/{cap_hp}"),
-            CREAM_TEXT,
+    // Keep progress visible when the inspection panel is closed.
+    let zone_names = [
+        "ГОЛОВА",
+        "ГРУДЬ",
+        "ЖИВОТ",
+        "ЛЕВАЯ РУКА",
+        "ПРАВАЯ РУКА",
+        "ЛЕВАЯ НОГА",
+        "ПРАВАЯ НОГА",
+    ];
+    if let Some((zone, progress, alpha)) = st
+        .infantry_med_motion
+        .filter(|_| !st.infantry_med_inspect_open)
+    {
+        let y = cy + 52.;
+        b.rect(cx - 74., y, 148., 24., [0.035, 0.048, 0.043, 0.76 * alpha]);
+        b.rect(
+            cx - 74.,
+            y + 21.,
+            148. * progress.clamp(0., 1.),
+            3.,
+            [0.74, 0.83, 0.60, alpha],
         );
-
-        // Hydration (middle section: water droplet + number).
-        let water_col = if hydration < 20 {
-            [0.95, 0.28, 0.24, 1.0]
-        } else {
-            [0.42, 0.78, 0.94, 1.0]
-        };
-        draw_icon_water(b, water_x + 28.0, py0 + status_h * 0.5, water_col);
-        b.text(
-            water_x + 42.0,
-            py0 + 8.5,
-            1.65,
-            &format!("{hydration}"),
-            if hydration < 20 {
-                water_col
-            } else {
-                CREAM_TEXT
-            },
-        );
-
-        // Energy / Food (right section: ration icon + number).
-        let food_col = if energy < 20 {
-            [0.95, 0.28, 0.24, 1.0]
-        } else {
-            [0.90, 0.86, 0.64, 1.0]
-        };
-        draw_icon_food(b, food_x + 28.0, py0 + status_h * 0.5, food_col);
-        b.text(
-            food_x + 42.0,
-            py0 + 8.5,
-            1.65,
-            &format!("{energy}"),
-            if energy < 20 { food_col } else { CREAM_TEXT },
-        );
-
-        // 9 Hotbar Slots (`1`–`9`) with real inventory items, counts & active selection highlight.
-        let sy = py0 + status_h + 1.0;
-        for i in 0..9usize {
-            let sx = px0 + i as f32 * slot_sz;
-            let selected = usize::from(st.selected_hotbar_slot) == i;
-            if selected {
-                b.rect(
-                    sx + 1.0,
-                    sy + 1.0,
-                    slot_sz - 2.0,
-                    slots_h - 3.0,
-                    OLIVE_BG_SEL,
-                );
-                b.rect_outline(
-                    sx + 1.0,
-                    sy + 1.0,
-                    slot_sz - 2.0,
-                    slots_h - 2.5,
-                    1.6,
-                    OLIVE_BORDER_SEL,
-                );
-                // Crisp bottom accent bar on selected slot matching 02-infantry-bottom-hud-only.png.
-                b.rect(
-                    sx + 6.0,
-                    sy + slots_h - 6.0,
-                    slot_sz - 12.0,
-                    3.0,
-                    [0.94, 0.94, 0.84, 0.98],
-                );
-            } else if i > 0 {
-                b.rect(sx, sy + 2.0, 1.0, slots_h - 5.0, OLIVE_DIVIDER);
-            }
-            // Top-left slot keycap digit `1`..`9`.
-            b.text(
-                sx + 5.0,
-                sy + 4.0,
-                1.25,
-                &format!("{}", i + 1),
-                if selected { CREAM_TEXT } else { CREAM_MUTED },
-            );
-
-            if let Some(ref slot) = st.hotbar_slots[i]
-                && !st.native_icons.slots[i]
-            {
-                let icon_col = if selected {
-                    [0.98, 0.96, 0.86, 1.0]
-                } else {
-                    [0.88, 0.88, 0.78, 0.95]
-                };
-                draw_hotbar_item_icon(
-                    b,
-                    sx + slot_sz * 0.5,
-                    sy + slots_h * 0.52,
-                    &slot.item_id,
-                    icon_col,
-                );
-                let qty = if let Some(rounds) = slot.mag_rounds {
-                    Some(rounds)
-                } else if let Some(ch) = slot.med_charges {
-                    if ch > 1 { Some(ch) } else { None }
-                } else if slot.count > 1 {
-                    Some(i32::from(slot.count))
-                } else {
-                    None
-                };
-                if let Some(q) = qty {
-                    b.text_right(
-                        sx + slot_sz - 4.0,
-                        sy + slots_h - 15.0,
-                        1.2,
-                        &format!("{q}"),
-                        CREAM_TEXT,
-                    );
-                }
-            }
-        }
+        let text = zone_names.get(zone).copied().unwrap_or("ПОМОЩЬ");
+        b.text_centered(cx, y + 5., 1.24, text, [0.95, 0.94, 0.84, alpha]);
     }
-
-    // 2b. Interactive Medical Inspection & Treatment overlay (`Backquote` / `` ` ``).
     if st.infantry_med_inspect_open {
         let pw = 360.0;
         let ph = 260.0;
@@ -2641,21 +2492,15 @@ fn draw_infantry_hud_2d(
             x0 + 12.0,
             y0 + 10.0,
             1.5,
-            "MEDICAL INSPECT / TREATMENT",
+            "СОСТОЯНИЕ ПЕРСОНАЖА",
             [0.55, 1.0, 0.7, 1.0],
         );
-        let zone_names = [
-            "1 HEAD",
-            "2 THORAX",
-            "3 STOMACH",
-            "4 L.ARM",
-            "5 R.ARM",
-            "6 L.LEG",
-            "7 R.LEG",
-        ];
         for (i, zname) in zone_names.iter().enumerate() {
             let ry = y0 + 38.0 + i as f32 * 24.0;
-            let sel = st.infantry_med_selected_zone == i;
+            let sel = st.infantry_med_motion.map_or(
+                st.infantry_med_zone_explicit && st.infantry_med_selected_zone == i,
+                |m| m.0 == i,
+            );
             if sel {
                 b.rect(
                     x0 + 10.0,
@@ -2675,7 +2520,7 @@ fn draw_infantry_hud_2d(
                 } else {
                     [0.72, 0.94, 0.78, 0.95]
                 };
-                (format!("{:.0}/{:.0}  W:{}", z.hp, z.max_hp_cap, w_cnt), c)
+                (format!("{:.0}/{:.0}  РАН {}", z.hp, z.max_hp_cap, w_cnt), c)
             } else if let Some(ref m) = st.infantry_medical {
                 let z = m.zones[i];
                 let c = if z.hp <= 0.01 {
@@ -2690,8 +2535,8 @@ fn draw_infantry_hud_2d(
                         "{:.0}/{:.0}{}{}",
                         z.hp,
                         z.max_hp,
-                        if z.bleeding { " BLD" } else { "" },
-                        if z.fractured { " FRC" } else { "" }
+                        if z.bleeding { " КРОВЬ" } else { "" },
+                        if z.fractured { " ПЕРЕЛОМ" } else { "" }
                     ),
                     c,
                 )
@@ -2702,35 +2547,31 @@ fn draw_infantry_hud_2d(
                 x0 + 16.0,
                 ry + 2.0,
                 1.3,
-                &format!("{zname:<10} {hp_str}"),
+                &format!("{}  {zname:<12} {hp_str}", i + 1),
                 col,
             );
         }
-        let item_lbl =
-            MED_TREATMENT_ITEMS[st.infantry_med_selected_item_idx % MED_TREATMENT_ITEMS.len()];
-        let status_line = if let Some(sess) = st.infantry_med_session {
-            format!(
-                "SESSION STEP {}/{}  ITEM: {}",
-                sess.completed_steps,
-                sess.required_steps,
-                item_lbl.to_ascii_uppercase()
-            )
+        let hint = if let Some((_, progress, _)) = st.infantry_med_motion {
+            b.rect(
+                x0 + 12.,
+                y0 + ph - 52.,
+                (pw - 24.) * progress.clamp(0., 1.),
+                2.,
+                [0.74, 0.83, 0.60, 1.],
+            );
+            "ОТПУСТИТЕ ПКМ ДЛЯ ОТМЕНЫ"
+        } else if st.infantry_med_zone_explicit {
+            "ВЫБРАННАЯ ЗОНА  ·  УДЕРЖИВАЙТЕ ПКМ"
         } else {
-            format!("[L/R] ITEM: {}", item_lbl.to_ascii_uppercase())
+            "АВТОВЫБОР  ·  УДЕРЖИВАЙТЕ ПКМ"
         };
+        b.text(x0 + 12., y0 + ph - 42., 1.2, hint, [0.88, 0.88, 0.74, 1.]);
         b.text(
-            x0 + 12.0,
-            y0 + ph - 42.0,
-            1.25,
-            &status_line,
-            [0.45, 0.95, 1.0, 1.0],
-        );
-        b.text(
-            x0 + 12.0,
-            y0 + ph - 22.0,
-            1.1,
-            "[1-7] ZONE [L/R] ITEM [ENT] TREAT [F] MRE [ESC] CLOSE",
-            [0.65, 0.78, 0.70, 0.9],
+            x0 + 12.,
+            y0 + ph - 22.,
+            1.06,
+            "[0] АВТО   [1-7] ВЫБОР ЗОНЫ   [ESC] ЗАКРЫТЬ",
+            [0.72, 0.79, 0.72, 0.95],
         );
     }
 
@@ -2753,12 +2594,18 @@ fn draw_infantry_hud_2d(
     }
 
     // 4. `[ MOUNT ]` chip when weapon is stabilized on cover & ADS.
+    let toast_y = (panel_top - 34.).min(h - 74.);
     if st.infantry_mounted_ads {
         let txt = "[ MOUNT ]";
         let mw = txt.chars().count() as f32 * 10.0 + 18.0;
+        let mount_y = if st.infantry_toast.is_some() {
+            toast_y - 27.
+        } else {
+            toast_y
+        };
         b.chamfered_panel(
             cx - mw * 0.5,
-            h - 134.0,
+            mount_y,
             mw,
             22.0,
             4.0,
@@ -2766,16 +2613,16 @@ fn draw_infantry_hud_2d(
             OLIVE_BORDER_SEL,
             1.2,
         );
-        b.text_centered(cx, h - 129.0, 1.5, txt, CREAM_TEXT);
+        b.text_centered(cx, mount_y + 5., 1.5, txt, CREAM_TEXT);
     }
 
-    // 5. Strictly diegetic transient bottom-center toast (positioned cleanly above olive hotbar).
+    // 5. Keep transient messages clear of the compass at every GUI scale.
     if let Some((text, accent, alpha)) = &st.infantry_toast
         && *alpha > 0.01
     {
         let tw = (text.chars().count() as f32 * 11.0 + 28.0).max(120.0);
         let x0 = cx - tw * 0.5;
-        let y0 = h - 134.0;
+        let y0 = toast_y;
         b.rect(
             x0,
             y0,
@@ -3028,6 +2875,7 @@ mod tests {
     #[test]
     fn infantry_hud_builds_bottom_hotbar_and_java_3d_medical_xray() {
         let mut st = ExtractedHudState {
+            foot: Some(hotbar::FootHud::visible()),
             player_connected: true,
             selected_hotbar_slot: 0,
             infantry_ads_progress: 1.0,
@@ -3040,12 +2888,16 @@ mod tests {
         };
         st.hotbar_slots[0] = Some(HotbarSlotVisual {
             item_id: "ak12_2023".to_owned(),
+            kind: 0,
+            native: None,
             count: 1,
             mag_rounds: None,
             med_charges: None,
         });
         st.hotbar_slots[1] = Some(HotbarSlotVisual {
             item_id: "mag_ak12_30".to_owned(),
+            kind: 0,
+            native: None,
             count: 1,
             mag_rounds: Some(30),
             med_charges: None,

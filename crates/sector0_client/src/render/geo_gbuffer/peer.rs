@@ -68,9 +68,12 @@ impl Skin {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Pose {
+    pub cab: Option<super::cab::Rider>,
     pub operator: crate::tactical::presentation::Operator,
     pub device_time: f32,
     pub item: Option<crate::infantry::item_use::Use>,
+    pub treatment: Option<super::medicine::Action>,
+    pub dressings: [u8; 7],
     /// Camera-relative rest target in model space, only for the free right arm.
     pub free_hand: Option<glam::Vec3>,
     pub ads: f32,
@@ -253,7 +256,10 @@ pub(super) struct Rig {
 
 impl Rig {
     pub fn empty_hands(&self) -> bool {
-        self.weapon.is_empty() && self.pose.item.is_none() && self.pose.operator.held.is_none()
+        self.weapon.is_empty()
+            && self.pose.item.is_none()
+            && self.pose.treatment.is_none()
+            && self.pose.operator.held.is_none()
     }
 
     fn select_weapon(&mut self, weapon: &str) {
@@ -457,20 +463,10 @@ pub(super) fn animate(
             shots.insert(shot.shooter_entity_id);
         } else if let ServerMessage::PeerMedicalVisualSync(s) = &event.message {
             use crate::infantry::item_use::{Kind, Use};
-            // The server announces the prep with kind 0, and kind 2 only
-            // when the user's second input has actually been accepted.
+            // The timed treatment timeline owns medical items, including syringes.
             let item = Kind::from_id(&s.held_item_id)
-                .filter(|k| {
-                    matches!(s.anim_kind, 2 | 5) || (*k == Kind::Syringe && s.anim_kind == 0)
-                })
-                .map(|k| {
-                    let mut u = Use::new(k, 0);
-                    if s.anim_kind == 2 {
-                        u.commit = true;
-                        u.elapsed = k.contact();
-                    }
-                    u
-                });
+                .filter(|k| s.anim_kind == 5 && *k != Kind::Syringe)
+                .map(|k| Use::new(k, 0));
             uses.insert(s.entity_id, item);
         }
     }
@@ -529,6 +525,8 @@ pub(super) fn animate(
                 .and_then(|visual| {
                     crate::tactical::presentation::Device::for_id(&visual.held_item_id)
                 });
+            let treatment = super::medicine::for_entity(&world, eid);
+            let dressings = super::medicine::dressings(&world, eid);
             let native = data.is_swimming()
                 || data.is_fall_flying()
                 || equipment.is_some_and(|e| *e != Default::default());
@@ -537,7 +535,9 @@ pub(super) fn animate(
             let show_item;
             if let Ok((_, mut rig)) = rigs.get_mut(entity) {
                 was_shadow_only = rig.empty_hands() && rig.pose.native_body;
-                rig.pose.native_body = native;
+                rig.pose.native_body = native && treatment.is_none();
+                rig.pose.treatment = treatment;
+                rig.pose.dressings = dressings;
                 rig.pose.operator.advance(device, visual, dt);
                 if !weapon.is_empty() {
                     rig.pose.operator.held = None;
@@ -600,7 +600,9 @@ pub(super) fn animate(
                     weapon: weapon.to_owned(),
                     pose: Pose {
                         device_time: time.elapsed_secs(),
-                        native_body: native,
+                        native_body: native && treatment.is_none(),
+                        treatment,
+                        dressings,
                         lower: 1.,
                         ..Default::default()
                     },
@@ -622,7 +624,7 @@ pub(super) fn animate(
             // Only mask the mesh upload. EntityViews also controls labels and
             // figures, both of which must keep their native visibility.
             if let Some(mut cull) = arena.cull(slot.slot).copied() {
-                if !weapon.is_empty() || show_item || carrying || !native {
+                if !weapon.is_empty() || show_item || carrying || !native || treatment.is_some() {
                     cull.flags &= !EntityViews::WORLD.cull_flags();
                     arena.write_cull(slot.slot, cull);
                 } else if !was_shadow_only {

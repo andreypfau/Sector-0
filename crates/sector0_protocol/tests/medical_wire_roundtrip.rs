@@ -267,3 +267,51 @@ fn rejects_malformed_tags_oversized_wounds_and_non_finite_floats() {
         ]
     );
 }
+
+#[test]
+fn medical_hold_frames_have_stable_big_endian_layout_and_validate_input() {
+    let m = ClientMessage::MedicalHold(MedicalHoldMsg {
+        request_id: 0x01020304,
+        action: 0,
+        pulse: 0,
+        target_kind: 1,
+        target_id: 9,
+        zone: None,
+        item_slot: 3,
+        item_id: "a".into(),
+    });
+    let mut b = encode_client(&m).unwrap();
+    assert_eq!(
+        b,
+        [
+            0, 2, 45, 1, 2, 3, 4, 0, 0, 0, 1, 0, 0, 0, 9, 255, 3, 0, 1, 97
+        ]
+    );
+    assert_eq!(decode_client(&b), Ok(m));
+    b[15] = 7;
+    assert!(decode_client(&b).is_err());
+    let m = ServerMessage::MedicalHoldSync(MedicalHoldSyncMsg {
+        entity_id: 9,
+        session_id: 10,
+        request_id: 11,
+        status: 0,
+        target_kind: 0,
+        target_id: 9,
+        zone: BodyZone::RightArm,
+        elapsed_ticks: 23,
+        duration_ticks: 48,
+        steps: 4,
+        item_id: "a".into(),
+    });
+    let mut b = encode_server(&m).unwrap();
+    assert_eq!(
+        b,
+        [
+            0, 2, 45, 0, 0, 0, 9, 0, 0, 0, 10, 0, 0, 0, 11, 0, 0, 0, 0, 0, 9, 4, 0, 23, 0, 48, 4,
+            0, 1, 97
+        ]
+    );
+    assert_eq!(decode_server(&b), Ok(m));
+    b[23] = 55;
+    assert!(decode_server(&b).is_err());
+}

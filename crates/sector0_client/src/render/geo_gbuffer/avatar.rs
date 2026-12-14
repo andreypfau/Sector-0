@@ -59,7 +59,7 @@ pub(super) fn visible_skin(slim: bool, first_person_arms: Option<bool>) -> Baked
     mesh
 }
 
-fn add_part(
+pub(super) fn add_part(
     mesh: &mut BakedGeoMesh,
     first: u32,
     [w, h, d]: [f32; 3],

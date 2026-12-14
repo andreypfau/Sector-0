@@ -270,6 +270,17 @@ pub fn encode_client(msg: &ClientMessage) -> Result<Vec<u8>, ProtocolError> {
             w.write_u8(validate_tag_max("item_slot", m.item_slot, 35)?);
             w.write_str_max("item_id", &m.item_id, MAX_MED_ITEM_ID_LEN)?;
         }
+        ClientMessage::MedicalHold(m) => {
+            w.write_u8(0x2D);
+            w.write_u32(m.request_id);
+            w.write_u8(validate_tag_max("action", m.action, 2)?);
+            w.write_u16(m.pulse);
+            w.write_u8(validate_tag_max("target_kind", m.target_kind, 2)?);
+            w.write_u32(m.target_id);
+            w.write_u8(m.zone.map_or(255, |z| z as u8));
+            w.write_u8(validate_tag_max("item_slot", m.item_slot, 8)?);
+            w.write_str_max("item_id", &m.item_id, MAX_MED_ITEM_ID_LEN)?;
+        }
         ClientMessage::MedicalActionCommit(m) => {
             w.write_u8(0x29);
             w.write_u32(m.session_id);
@@ -570,6 +581,19 @@ pub fn decode_client(bytes: &[u8]) -> Result<ClientMessage, ProtocolError> {
             item_slot: validate_tag_max("item_slot", r.read_u8()?, 35)?,
             item_id: r.read_str_max("item_id", MAX_MED_ITEM_ID_LEN)?,
         }),
+        0x2D => ClientMessage::MedicalHold(MedicalHoldMsg {
+            request_id: r.read_u32()?,
+            action: validate_tag_max("action", r.read_u8()?, 2)?,
+            pulse: r.read_u16()?,
+            target_kind: validate_tag_max("target_kind", r.read_u8()?, 2)?,
+            target_id: r.read_u32()?,
+            zone: match r.read_u8()? {
+                255 => None,
+                z => Some(BodyZone::try_from(z)?),
+            },
+            item_slot: validate_tag_max("item_slot", r.read_u8()?, 8)?,
+            item_id: r.read_str_max("item_id", MAX_MED_ITEM_ID_LEN)?,
+        }),
         0x29 => ClientMessage::MedicalActionCommit(MedicalActionCommitMsg {
             session_id: r.read_u32()?,
             step_kind: validate_tag_max("step_kind", r.read_u8()?, 11)?,
@@ -763,7 +787,13 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
                 w.write_bool(z.bleeding);
             }
         }
-        ServerMessage::PlayerImpactCue { entity_id, corpse_id, event_seq, zone, side } => {
+        ServerMessage::PlayerImpactCue {
+            entity_id,
+            corpse_id,
+            event_seq,
+            zone,
+            side,
+        } => {
             w.write_u8(0x41);
             w.write_u32(*entity_id);
             w.write_u32(*corpse_id);
@@ -1040,6 +1070,25 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
         ServerMessage::MedicalInspectSnapshot(m) => {
             w.write_u8(0x29);
             encode_medical_inspect_snapshot(&mut w, m)?;
+        }
+        ServerMessage::MedicalHoldSync(m) => {
+            if m.duration_ticks == 0 || m.elapsed_ticks > m.duration_ticks {
+                return Err(ProtocolError::OutOfRange {
+                    field: "medical_ticks",
+                });
+            }
+            w.write_u8(0x2D);
+            w.write_u32(m.entity_id);
+            w.write_u32(m.session_id);
+            w.write_u32(m.request_id);
+            w.write_u8(validate_tag_max("status", m.status, 2)?);
+            w.write_u8(validate_tag_max("target_kind", m.target_kind, 2)?);
+            w.write_u32(m.target_id);
+            w.write_u8(m.zone as u8);
+            w.write_u16(m.elapsed_ticks);
+            w.write_u16(m.duration_ticks);
+            w.write_u8(m.steps);
+            w.write_str_max("item_id", &m.item_id, MAX_MED_ITEM_ID_LEN)?;
         }
         ServerMessage::MedicalSessionAck(m) => {
             w.write_u8(0x2A);
@@ -1563,6 +1612,27 @@ pub fn decode_server(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
         }),
         0x28 => ServerMessage::MedicalDetailedState(decode_medical_detailed_state(&mut r)?),
         0x29 => ServerMessage::MedicalInspectSnapshot(decode_medical_inspect_snapshot(&mut r)?),
+        0x2D => {
+            let m = MedicalHoldSyncMsg {
+                entity_id: r.read_u32()?,
+                session_id: r.read_u32()?,
+                request_id: r.read_u32()?,
+                status: validate_tag_max("status", r.read_u8()?, 2)?,
+                target_kind: validate_tag_max("target_kind", r.read_u8()?, 2)?,
+                target_id: r.read_u32()?,
+                zone: BodyZone::try_from(r.read_u8()?)?,
+                elapsed_ticks: r.read_u16()?,
+                duration_ticks: r.read_u16()?,
+                steps: r.read_u8()?,
+                item_id: r.read_str_max("item_id", MAX_MED_ITEM_ID_LEN)?,
+            };
+            if m.duration_ticks == 0 || m.elapsed_ticks > m.duration_ticks {
+                return Err(ProtocolError::OutOfRange {
+                    field: "medical_ticks",
+                });
+            }
+            ServerMessage::MedicalHoldSync(m)
+        }
         0x2A => ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
             session_id: r.read_u32()?,
             status: validate_tag_max("status", r.read_u8()?, 7)?,
@@ -3637,7 +3707,11 @@ mod tests {
     #[test]
     fn impact_cue_preserves_identity_and_rejects_bad_zone() {
         let msg = ServerMessage::PlayerImpactCue {
-            entity_id: 42, corpse_id: 19, event_seq: 258, zone: BodyZone::LeftArm, side: 2,
+            entity_id: 42,
+            corpse_id: 19,
+            event_seq: 258,
+            zone: BodyZone::LeftArm,
+            side: 2,
         };
         let mut bytes = encode_server(&msg).unwrap();
         assert_eq!(bytes, [0, 2, 0x41, 0, 0, 0, 42, 0, 0, 0, 19, 1, 2, 3, 2]);
@@ -3649,12 +3723,19 @@ mod tests {
     #[test]
     fn fall_cue_keeps_zone_and_surface_coordinates_on_wire() {
         let msg = ServerMessage::PlayerFallCue(PlayerFallCueMsg {
-            entity_id: 42, zone: BodyZone::Thorax, side: 1, u: 128, v: 77, upright: true,
+            entity_id: 42,
+            zone: BodyZone::Thorax,
+            side: 1,
+            u: 128,
+            v: 77,
+            upright: true,
         });
         let bytes = encode_server(&msg).unwrap();
         assert_eq!(bytes, [0, 2, 0x40, 0, 0, 0, 42, 1, 1, 128, 77, 1]);
         assert_eq!(decode_server(&bytes), Ok(msg));
-        for n in 0..bytes.len() { assert!(decode_server(&bytes[..n]).is_err()); }
+        for n in 0..bytes.len() {
+            assert!(decode_server(&bytes[..n]).is_err());
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Sector-0 title and settings. Input and drawing share physical-pixel rectangles.
-use super::{ClientOptions, ExtractedMenuHud, HudBatch, MenuAction};
-use crate::menu::{MenuRect, Setting, build_menu_layout, settings_layout};
+use super::{ExtractedMenuHud, HudBatch, MenuAction};
+use crate::menu::{MenuRect, Setting, SettingsDraft, build_menu_layout, settings_layout};
 
 type Color = [f32; 4];
 const IVORY: Color = [0.958, 0.941, 0.844, 1.];
@@ -256,7 +256,7 @@ pub(super) fn draw(b: &mut HudBatch, w: f32, h: f32, m: &ExtractedMenuHud) {
     }
 }
 
-fn settings(b: &mut HudBatch, w: f32, h: f32, m: &ExtractedMenuHud, options: &ClientOptions) {
+fn settings(b: &mut HudBatch, w: f32, h: f32, m: &ExtractedMenuHud, options: &SettingsDraft) {
     let layout = settings_layout(w, h);
     let p = layout.panel;
     let s = p.w / 960.;
@@ -274,7 +274,7 @@ fn settings(b: &mut HudBatch, w: f32, h: f32, m: &ExtractedMenuHud, options: &Cl
     b.text(p.x + 55. * s, p.y + 32. * s, 4. * s, "НАСТРОЙКИ", IVORY);
     wordmark(b, p.x + 785. * s, p.y + 35. * s, 141. * s);
     b.rect(p.x + 34. * s, p.y + 83. * s, 892. * s, s, EDGE);
-    for (x, label) in [(34., "ГРАФИКА"), (496., "ЭКРАН И КАМЕРА")] {
+    for (x, label) in [(34., "ГРАФИКА"), (496., "ЭКРАН И ИНТЕРФЕЙС")] {
         b.text(p.x + x * s, p.y + 106. * s, 2. * s, label, GOLD);
     }
     for (field, r) in Setting::ALL.into_iter().zip(layout.rows) {

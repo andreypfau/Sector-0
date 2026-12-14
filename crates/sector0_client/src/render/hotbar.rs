@@ -1,113 +1,291 @@
-//! Vanilla blocks and 3D items use the same baked model as their inventory slot.
-//! Keep GUI-unit icon coordinates aligned with the physical-pixel Sector-0 panel.
-use super::{
-    ArtilleryMapState, GearUiState, InfantryControlState, Sector0MenuState, UavControlState,
-    VehicleControlState,
-};
+//! Shared physical-pixel layout, reveal animation and native inventory models.
+use super::{ExtractedHudState, HotbarSlotVisual};
+use crate::menu::{HotbarMode, Sector0MenuState};
+use crate::tactical::gear_ui::GearPanelKind;
 use bevy::prelude::*;
+use mcrs_minecraft_client_gui::hud_visibility::HudVisibility;
 use mcrs_minecraft_client_gui::{health_hud::HealthLayer, hotbar::HotbarLayer};
-use mcrs_minecraft_client_world::player::Player;
-use mcrs_minecraft_engine_item::Slots;
-use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
-use mcrs_minecraft_gui_primitives::{ItemIcons, SlotIcon};
-use mcrs_minecraft_gui_scene::{GuiBand, GuiLayer, GuiSize};
-use mcrs_minecraft_gui_screen::WorldShown;
-use mcrs_minecraft_item_component::CustomData;
-use mcrs_minecraft_item_icon::Overlays;
+use mcrs_minecraft_gui_render::{GuiBatch, GuiDraw, GuiDrawKind};
+use mcrs_minecraft_gui_scene::GuiLayer;
+use mcrs_minecraft_gui_screen::ScreenStack;
+use mcrs_minecraft_item_icon::{GuiVertex, IconMeshes};
 
-#[derive(Resource, Clone, Copy, Debug, Default)]
-pub(super) struct NativeIcons {
-    pub slots: [bool; 9],
-    scale: u32,
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Identity {
+    Vanilla(u16),
+    Sector0(String),
 }
 
-impl NativeIcons {
-    pub fn slot_size(&self, width: f32) -> f32 {
-        (width * 0.044)
-            .clamp(48., 58.)
-            .max(18. * self.scale as f32 + 6.)
-    }
-
-    fn origin(&self, gui: GuiSize, slot: usize) -> IVec2 {
-        let scale = self.scale.max(1) as f32;
-        let size = self.slot_size(gui.width as f32 * scale);
-        let x = gui.width as f32 * 0.5 + (slot as f32 - 4.) * size / scale;
-        let y = gui.height as f32 - (14. + size * 0.48) / scale;
-        IVec2::new(x.round() as i32 - 8, y.round() as i32 - 8)
-    }
-}
-
-// Sector-0 starts the GUI plugins individually. The vanilla HUD plugin may
-// be absent entirely, in particular on the offscreen client.
-#[derive(Component, Default)]
-#[require(GuiLayer = GuiLayer::new(GuiBand::Hud, 1))]
-pub(super) struct ItemLayer;
-
-type Layers = Or<(With<ItemLayer>, With<HotbarLayer>, With<HealthLayer>)>;
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn replace_hud(
-    mut layers: Query<(&mut GuiLayer, Has<ItemLayer>), Layers>,
-    mut icons: ResMut<NativeIcons>,
-    gui: Option<Res<GuiSize>>,
-    player: Query<(&Slots, Option<&PlayerGameMode>), With<Player>>,
-    stacks: Query<(&SlotIcon, Option<&CustomData>)>,
-    shown: Option<Res<WorldShown>>,
-    menu: Option<Res<Sector0MenuState>>,
-    vehicle: Option<Res<VehicleControlState>>,
-    inf: Option<Res<InfantryControlState>>,
-    uav: Option<Res<UavControlState>>,
-    map: Option<Res<ArtilleryMapState>>,
-    gear: Option<Res<GearUiState>>,
-) {
-    *icons = NativeIcons::default();
-    for (mut layer, hotbar) in &mut layers {
-        layer.redraw();
-        if !hotbar {
-            continue;
+impl HotbarSlotVisual {
+    // Network refreshes can replace stack entities or update their mutable NBT.
+    fn identity(&self) -> Identity {
+        if self.item_id.is_empty() {
+            Identity::Vanilla(self.kind)
+        } else {
+            Identity::Sector0(self.item_id.clone())
         }
-        let (Some(gui), Ok((slots, mode))) = (gui.as_deref(), player.single()) else {
-            continue;
+    }
+
+    pub(super) fn quantity(&self) -> Option<i32> {
+        self.mag_rounds
+            .or_else(|| self.med_charges.filter(|n| *n > 1))
+            .or_else(|| (self.count > 1).then_some(i32::from(self.count)))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Reveal {
+    previous: Option<(u8, Identity)>,
+    change: Option<(u64, f32)>,
+}
+
+fn ease(t: f32) -> f32 {
+    let v = t.clamp(0., 1.);
+    v * v * (3. - 2. * v)
+}
+
+impl Reveal {
+    fn sample(&self, now: u64) -> f32 {
+        let Some((start, alpha)) = self.change else {
+            return 0.;
         };
-        icons.scale = gui.scale;
-        if shown.as_deref().is_some_and(|s| *s != WorldShown::Shown)
-            || mode.is_some_and(|m| m.0 == GameMode::Spectator)
-            || menu.as_ref().is_some_and(|m| m.visible || m.paused)
-            || vehicle
-                .as_deref()
-                .is_some_and(VehicleControlState::is_seated)
-            || inf.as_ref().is_some_and(|i| {
-                i.med_inspect_open && i.using.is_none_or(|u| !u.accepted || !u.commit)
-            })
-            || uav
-                .as_ref()
-                .is_some_and(|u| u.is_live_feed() || u.tablet_open || u.launcher_panel_open)
-            || map.as_ref().is_some_and(|m| m.open)
-            || gear.as_ref().is_some_and(|g| g.bench.is_some())
-        {
-            continue;
-        }
-        for index in 0..9 {
-            let Some((icon, data)) = slots.get(index).and_then(|entity| stacks.get(entity).ok())
-            else {
-                continue;
-            };
-            // The authored pixel-art sprites are drawn by the olive HUD itself.
-            if let Some(id) = data.and_then(|d| d.0.get_string("sector0_item_id"))
-                && !matches!(id, "tactical_radio" | "ew_jammer_dome")
-            {
-                continue;
-            }
-            ItemIcons::draw_icon(
-                &mut layer,
-                icons.origin(*gui, index),
-                icon.icon,
-                icon.overlay,
-                Overlays::Stack,
-            );
-            icons.slots[index] = true;
+        let elapsed = now.saturating_sub(start) as f32;
+        if elapsed < 140. {
+            alpha + (1. - alpha) * ease(elapsed / 140.)
+        } else {
+            1. - ease((elapsed - 1800.) / 300.)
         }
     }
+
+    fn opacity(&mut self, now: u64, index: u8, id: Identity, mode: HotbarMode) -> f32 {
+        let current = (index, id);
+        let alpha = self.sample(now);
+        if self.previous.as_ref().is_some_and(|last| *last != current) {
+            self.change = Some((now, alpha));
+        }
+        self.previous = Some(current);
+        if mode == HotbarMode::Always {
+            1.
+        } else {
+            alpha
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct FootHud {
+    pub xyz: [i32; 3],
+    pub heading: Option<f32>,
+    pub alpha: f32,
+    pub gui_scale: u32,
+    native: Vec<GuiVertex>,
+}
+
+impl FootHud {
+    #[cfg(test)]
+    pub(super) fn visible() -> Self {
+        Self {
+            alpha: 1.,
+            gui_scale: 2,
+            heading: Some(126.),
+            ..default()
+        }
+    }
+
+    pub(super) fn extract(
+        main: &World,
+        st: &mut ExtractedHudState,
+        reveal: &mut Reveal,
+        position: [f64; 3],
+        yaw: f32,
+    ) -> Option<Self> {
+        let t = &st.tactical;
+        if st.is_spectator
+            || st.infantry_med_inspect_open
+            || (main.get_resource::<HudVisibility>() == Some(&HudVisibility::Hidden)
+                && st.infantry_ads_progress <= 0.35)
+            || main
+                .get_resource::<ScreenStack>()
+                .is_some_and(|s| !s.is_empty())
+            || t.uav_live.is_some()
+            || t.uav_impact_static
+            || t.uav_tablet_open
+            || t.uav_launcher_open
+            || t.arty_open
+            || t.bench.is_some()
+            || t.gear_panel != GearPanelKind::None
+            || t.radio_panel_open
+            || t.ew_panel_open
+            || !position.iter().all(|v| v.is_finite())
+        {
+            reveal.reset();
+            return None;
+        }
+        let options = main
+            .get_resource::<Sector0MenuState>()
+            .map(|m| m.hud)
+            .unwrap_or_default();
+        let now = main
+            .get_resource::<Time<Real>>()
+            .map_or(0, |time| time.elapsed().as_millis() as u64);
+        let selected = st.selected_hotbar_slot;
+        let identity = st
+            .hotbar_slots
+            .get(usize::from(selected))
+            .and_then(Option::as_ref)
+            .map_or(Identity::Vanilla(0), HotbarSlotVisual::identity);
+        let alpha = reveal.opacity(now, selected, identity, options.hotbar);
+        let gui = main.get_resource::<mcrs_minecraft_gui_scene::GuiSize>();
+        let mut hud = Self {
+            xyz: position.map(|v| v.floor() as i32),
+            heading: (options.heading && yaw.is_finite()).then(|| (yaw + 180.).rem_euclid(360.)),
+            alpha,
+            gui_scale: gui.map_or(1, |g| g.scale.max(1)),
+            ..default()
+        };
+        if alpha > 0.
+            && let (Some(gui), Some(meshes)) = (gui, main.get_resource::<IconMeshes>())
+        {
+            let scale = hud.gui_scale as f32;
+            let size = main
+                .try_query_filtered::<&Window, With<bevy::window::PrimaryWindow>>()
+                .and_then(|mut q| q.single(main).ok())
+                .map_or(
+                    Vec2::new(gui.width as f32, gui.height as f32) * scale,
+                    |w| Vec2::new(w.physical_width() as f32, w.physical_height() as f32),
+                );
+            let layout = Layout::new(size.x, size.y, hud.gui_scale);
+            for (i, slot) in st.hotbar_slots.iter_mut().enumerate() {
+                let Some(slot) = slot else { continue };
+                let Some(icon) = slot.native else { continue };
+                let start = hud.native.len();
+                for layer in icon.icon.layers() {
+                    for quad in meshes.get(layer.model).into_iter().flatten() {
+                        let [a, b, c, d] = quad
+                            .tinted(&layer.tints)
+                            .map(|v| layout.native_vertex(i, scale, alpha, v));
+                        hud.native.extend([a, b, c, a, c, d]);
+                    }
+                }
+                if hud.native.len() == start {
+                    slot.native = None;
+                }
+            }
+        } else {
+            for slot in st.hotbar_slots.iter_mut().flatten() {
+                slot.native = None;
+            }
+        }
+        Some(hud)
+    }
+}
+
+pub(super) struct Layout {
+    pub cx: f32,
+    pub pitch: f32,
+    pub top: f32,
+    pub size: f32,
+    pub height: f32,
+    pub caption: f32,
+    pub symbol: f32,
+    pub unit: f32,
+    pub baseline: f32,
+}
+
+impl Layout {
+    pub fn new(w: f32, h: f32, gui_scale: u32) -> Self {
+        let unit = (h / 720.).min(w / 960.).clamp(0.7, 3.);
+        let pitch = (44. * unit)
+            .max(16. * gui_scale as f32)
+            .min(0.078 * h)
+            .min((w - 12.).max(9.) / 9.)
+            .floor()
+            .max(1.);
+        let size = (pitch - (2. * unit).round()).max(1.);
+        // mcrs draws its 3D items after our HUD. Keep both captions outside
+        // the model footprint, even with a large GUI scale or a 3-digit stack.
+        let caption = (1.2 * size / 44.).max(1.);
+        let symbol = (size * 0.7).round().max(1.);
+        let pad = (7. * caption + 3. * (size / 44.).round().max(1.)).ceil();
+        let height = symbol + 2. * pad;
+        let baseline = (h - 22. * unit).round();
+        Self {
+            cx: (w * 0.5).round(),
+            pitch,
+            size,
+            symbol,
+            caption,
+            height,
+            top: baseline - (12. * unit).round() - height,
+            unit,
+            baseline,
+        }
+    }
+
+    pub fn center(&self, i: usize) -> Vec2 {
+        Vec2::new(
+            self.cx + (i as f32 - 4.) * self.pitch,
+            self.top + self.height * 0.5,
+        )
+    }
+
+    fn native_vertex(&self, i: usize, scale: f32, alpha: f32, mut vertex: GuiVertex) -> GuiVertex {
+        let [x, y, z] = vertex.pos;
+        let xy =
+            (self.center(i) + (Vec2::new(x, y) - Vec2::splat(8.)) * (self.symbol / 16.)) / scale;
+        vertex.pos = [xy.x, xy.y, z];
+        let [r, g, b, a] = vertex.color;
+        vertex.color = [r, g, b, (f32::from(a) * alpha).round() as u8];
+        vertex
+    }
+}
+
+type Layers = Or<(With<HotbarLayer>, With<HealthLayer>)>;
+
+pub(super) fn replace_hud(mut layers: Query<&mut GuiLayer, Layers>) {
+    for mut layer in &mut layers {
+        if !layer.is_empty() {
+            layer.redraw();
+        }
+    }
+}
+
+// GuiFade skips icons. Keep our tinted vertices in a single trailing draw.
+// On a cached frame, remove that exact draw before updating or hiding it.
+// When mcrs extracts a fresh batch, all its existing draws belong to mcrs.
+pub(super) fn append_native(
+    hud: Res<super::ExtractedHudRes>,
+    batch: Option<ResMut<GuiBatch>>,
+    mut previous: Local<Option<GuiDraw>>,
+) {
+    let Some(mut batch) = batch else { return };
+    if let Some(draw) = previous.take()
+        && !batch.is_changed()
+        && batch.draws.last() == Some(&draw)
+        && batch.vertices.len() == draw.range.end as usize
+    {
+        batch.draws.pop();
+        batch.vertices.truncate(draw.range.start as usize);
+    }
+    let Some(hud) = &hud.0.foot else {
+        return;
+    };
+    if hud.native.is_empty() || batch.scale != hud.gui_scale {
+        return;
+    }
+    let start = batch.vertices.len() as u32;
+    batch.vertices.extend_from_slice(&hud.native);
+    let end = batch.vertices.len() as u32;
+    let draw = GuiDraw {
+        range: start..end,
+        kind: GuiDrawKind::Item,
+    };
+    batch.draws.push(draw.clone());
+    *previous = Some(draw);
 }
 
 #[cfg(test)]
@@ -115,25 +293,208 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hotbar_change_reverses_the_current_fade_without_a_jump() {
+        let mut reveal = Reveal::default();
+        let mut sample = |millis, slot, kind| {
+            reveal.opacity(millis, slot, Identity::Vanilla(kind), HotbarMode::Auto)
+        };
+        assert_eq!(sample(0, 0, 1), 0.);
+        assert_eq!(sample(15, 0, 1), 0.);
+        assert_eq!(sample(100, 1, 0), 0.);
+        assert_eq!(sample(170, 1, 0), 0.5);
+        assert_eq!(sample(240, 1, 0), 1.);
+        assert_eq!(sample(1900, 1, 0), 1.);
+        assert_eq!(sample(2050, 1, 0), 0.5);
+        assert_eq!(sample(2050, 2, 0), 0.5);
+        assert!(sample(2100, 2, 0) > 0.5);
+        assert_eq!(sample(2190, 2, 0), 1.);
+        assert_eq!(sample(4150, 2, 0), 0.);
+        assert_eq!(sample(4200, 2, 3), 0.);
+        assert_eq!(sample(4340, 2, 3), 1.);
+    }
+
+    #[test]
+    fn hotbar_item_replacement_ignores_quantity_and_network_refresh() {
+        let mut reveal = Reveal::default();
+        let mut slot = HotbarSlotVisual {
+            item_id: "bandage".into(),
+            count: 5,
+            ..default()
+        };
+        assert_eq!(reveal.opacity(0, 1, slot.identity(), HotbarMode::Auto), 0.);
+        slot.count = 8;
+        slot.med_charges = Some(3);
+        let synced = slot.clone();
+        assert_eq!(
+            reveal.opacity(400, 1, synced.identity(), HotbarMode::Auto),
+            0.
+        );
+        assert_eq!(
+            reveal.opacity(600, 1, synced.identity(), HotbarMode::Auto),
+            0.
+        );
+        slot.item_id = "tactical_radio".into();
+        assert_eq!(
+            reveal.opacity(700, 1, slot.identity(), HotbarMode::Auto),
+            0.
+        );
+        assert_eq!(
+            reveal.opacity(840, 1, slot.identity(), HotbarMode::Auto),
+            1.
+        );
+        assert_eq!(
+            reveal.opacity(5000, 1, slot.identity(), HotbarMode::Always),
+            1.
+        );
+    }
+
+    #[test]
+    fn hotbar_tracks_player_position_heading_and_modal_screens() {
+        let mut world = World::new();
+        let mut menu = Sector0MenuState::default();
+        menu.hud.hotbar = HotbarMode::Always;
+        world.insert_resource(menu);
+        let mut reveal = Reveal::default();
+        let mut st = ExtractedHudState::default();
+        let mut extract = |world: &World, state: &mut ExtractedHudState| {
+            FootHud::extract(world, state, &mut reveal, [-0.01, 70.99, -217.75], -54.)
+        };
+        let initial = extract(&world, &mut st).unwrap();
+        assert_eq!(initial.alpha, 1.);
+        assert_eq!(initial.xyz, [-1, 70, -218]);
+        assert_eq!(initial.heading, Some(126.));
+        world.resource_mut::<Sector0MenuState>().hud.heading = false;
+        assert_eq!(extract(&world, &mut st).unwrap().heading, None);
+        st.tactical.arty_open = true;
+        assert!(extract(&world, &mut st).is_none());
+        st.tactical.arty_open = false;
+        st.tactical.uav_impact_static = true;
+        assert!(extract(&world, &mut st).is_none());
+        st.tactical.uav_impact_static = false;
+        st.tactical.uav_tablet_open = true;
+        assert!(extract(&world, &mut st).is_none());
+        st.tactical.uav_tablet_open = false;
+        st.infantry_med_inspect_open = true;
+        assert!(extract(&world, &mut st).is_none());
+        st.infantry_med_inspect_open = false;
+        world.insert_resource(HudVisibility::Hidden);
+        assert!(extract(&world, &mut st).is_none());
+        world.insert_resource(HudVisibility::Shown);
+        assert!(extract(&world, &mut st).is_some());
+        st.is_spectator = true;
+        assert!(extract(&world, &mut st).is_none());
+    }
+
+    #[test]
+    fn hotbar_yields_to_the_native_chat_and_inventory_stack() {
+        use mcrs_minecraft_gui_screen::{GuiScreenPlugin, ScreenEntry};
+        let mut app = App::new();
+        app.add_plugins(GuiScreenPlugin);
+        let mut st = ExtractedHudState::default();
+        let mut reveal = Reveal::default();
+        let mut visible =
+            |app: &App| FootHud::extract(app.world(), &mut st, &mut reveal, [0.; 3], 0.).is_some();
+        assert!(visible(&app));
+        let screen = app.world_mut().spawn(ScreenEntry::default()).id();
+        assert!(!visible(&app));
+        app.world_mut().despawn(screen);
+        assert!(visible(&app));
+    }
+
+    #[test]
+    fn hotbar_native_batch_leaves_other_gui_draws_alone() {
+        let vertex = GuiVertex {
+            pos: [1., 2., 3.],
+            uv: [0.; 2],
+            color: [255; 4],
+            sprite: 5,
+        };
+        let original = GuiDraw {
+            range: 0..3,
+            kind: GuiDrawKind::Flat,
+        };
+        let gui = || GuiBatch {
+            scale: 2,
+            vertices: vec![vertex; 3],
+            draws: vec![original.clone()],
+        };
+        let mut foot = FootHud::visible();
+        foot.native = vec![
+            GuiVertex {
+                color: [255, 255, 255, 128],
+                ..vertex
+            };
+            6
+        ];
+        let mut app = App::new();
+        app.insert_resource(super::super::ExtractedHudRes(ExtractedHudState {
+            foot: Some(foot),
+            ..default()
+        }))
+        .insert_resource(gui())
+        .add_systems(Update, append_native);
+        app.update();
+        let batch = app.world().resource::<GuiBatch>();
+        assert_eq!(
+            batch.draws,
+            [
+                original.clone(),
+                GuiDraw {
+                    range: 3..9,
+                    kind: GuiDrawKind::Item
+                }
+            ]
+        );
+        assert_eq!(&batch.vertices[..3], &[vertex; 3]);
+        assert!(batch.vertices[3..].iter().all(|v| v.color[3] == 128));
+        // The world can be completely still, so mcrs may reuse the same GUI
+        // batch throughout a fade, including the first hidden frame.
+        app.update();
+        assert_eq!(app.world().resource::<GuiBatch>().vertices.len(), 9);
+        app.world_mut()
+            .resource_mut::<super::super::ExtractedHudRes>()
+            .0
+            .foot = None;
+        app.update();
+        let batch = app.world().resource::<GuiBatch>();
+        assert_eq!(batch.vertices, [vertex; 3]);
+        assert_eq!(batch.draws, [original]);
+    }
+
+    #[test]
     fn native_models_fit_their_cells_at_every_gui_scale() {
+        use mcrs_minecraft_gui_scene::GuiSize;
         for (w, h) in [
-            (854, 480),
+            (320, 240),
+            (640, 360),
+            (855, 480),
             (1280, 720),
             (1920, 1080),
             (2560, 1440),
+            (3440, 1440),
             (3840, 2160),
         ] {
             let fb = UVec2::new(w, h);
             for scale in 1..=GuiSize::auto_scale(fb) {
-                let icons = NativeIcons { scale, ..default() };
-                let gui = GuiSize::of(fb, scale);
-                let width = icons.slot_size(w as f32);
+                let layout = Layout::new(w as f32, h as f32, scale);
                 for i in 0..9 {
-                    let p = icons.origin(gui, i).as_vec2() * scale as f32;
-                    let side = 16. * scale as f32;
-                    let left = w as f32 / 2. + (i as f32 - 4.5) * width;
-                    assert!(p.x >= left && p.x + side <= left + width);
-                    assert!(p.y >= h as f32 - 14. - width && p.y + side <= h as f32 - 14.);
+                    let center = layout.center(i);
+                    for coord in [0., 16.] {
+                        let vertex = GuiVertex {
+                            pos: [coord, coord, 1.],
+                            uv: [0.; 2],
+                            color: [255; 4],
+                            sprite: 0,
+                        };
+                        let out = layout.native_vertex(i, scale as f32, 0.5, vertex);
+                        assert_eq!(out.color, [255, 255, 255, 128]);
+                        let p = Vec2::new(out.pos[0], out.pos[1]) * scale as f32;
+                        assert!((p - center).abs().max_element() < layout.size * 0.5);
+                        assert!(p.y >= layout.top + layout.caption * 7. + 2.);
+                        assert!(p.y <= layout.top + layout.height - layout.caption * 7. - 2.);
+                        assert!(p.x > 0. && p.x < w as f32);
+                        assert!(p.y > 0. && p.y < layout.baseline);
+                    }
                 }
             }
         }

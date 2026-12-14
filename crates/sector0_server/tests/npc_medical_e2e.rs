@@ -80,8 +80,8 @@ use mcrs_voxel::{BlockStateId, LocalPos, SectionPos};
 use sector0_data::ammo::{ShellDef, ShellKind};
 use sector0_medical::{BodyZone, LifeState, WoundInstance, WoundKind};
 use sector0_protocol::messages::{
-    BodyZone as ProtoBodyZone, ClientMessage, MedicalActionCommitMsg, MedicalInspectQueryMsg,
-    MedicalSessionRequestMsg, NpcPosture, ServerMessage,
+    BodyZone as ProtoBodyZone, ClientMessage, MedicalHoldMsg, MedicalInspectQueryMsg, NpcPosture,
+    ServerMessage,
 };
 use sector0_protocol::{decode_server, encode_client};
 use sector0_server::Sector0ServerPlugin;
@@ -579,7 +579,7 @@ fn npc_takes_anatomical_shrapnel_bleeds_and_is_healed_via_medical_session() {
         })
         .expect("expected MedicalInspectSnapshot for RagdollNpc");
     let arm_entry = &snap.zones[BodyZone::RightArm.wire_index() as usize];
-    let light_wid = arm_entry
+    let _light_wid = arm_entry
         .wounds
         .iter()
         .find(|w| w.kind == WoundKind::LightBleed as u8)
@@ -588,14 +588,16 @@ fn npc_takes_anatomical_shrapnel_bleeds_and_is_healed_via_medical_session() {
 
     // Heal NPC RightArm LightBleed using field_plaster session!
     let plaster_slot = server.find_med_slot(medic, ITEM_ID_FIELD_PLASTER).unwrap();
+    server.select_item(medic, plaster_slot);
     server.send_sector0(
         medic_sess,
-        &ClientMessage::MedicalSessionRequest(MedicalSessionRequestMsg {
-            action: 2,
+        &ClientMessage::MedicalHold(MedicalHoldMsg {
+            action: 0,
+            request_id: 1,
+            pulse: 0,
             target_kind: 2,
             target_id: npc_id,
-            zone: ProtoBodyZone::RightArm,
-            wound_id: light_wid,
+            zone: Some(ProtoBodyZone::RightArm),
             item_slot: plaster_slot,
             item_id: ITEM_ID_FIELD_PLASTER.to_owned(),
         }),
@@ -609,19 +611,7 @@ fn npc_takes_anatomical_shrapnel_bleeds_and_is_healed_via_medical_session() {
         })
         .expect("NPC treatment session accepted");
 
-    server.ticks_all(24);
-    server.send_sector0(
-        medic_sess,
-        &ClientMessage::MedicalActionCommit(MedicalActionCommitMsg {
-            session_id: sid,
-            step_kind: 0,
-            step_index: 1,
-            param_u8: 0,
-            zone: ProtoBodyZone::RightArm,
-            wound_id: light_wid,
-        }),
-    );
-    let c_pkts = server.ticks_all(2);
+    let c_pkts = server.finish_hold(medic_sess, 1, sid);
     assert!(
         decode_for_session(&c_pkts, medic_sess)
             .iter()
@@ -660,17 +650,17 @@ fn npc_downed_can_be_revived_by_player_ifak_or_adrenaline() {
     }
 
     // Revive with IFAK (4 IfakReviveTick steps) OR Adrenaline (>= 50). Test Adrenaline first!
-    let adr_slot = server
-        .find_med_slot(medic, ITEM_ID_ADRENALINE_SYRINGE)
-        .unwrap();
+    let adr_slot = 0;
+    server.equip_medical(medic, ITEM_ID_ADRENALINE_SYRINGE, adr_slot);
     server.send_sector0(
         medic_sess,
-        &ClientMessage::MedicalSessionRequest(MedicalSessionRequestMsg {
-            action: 2,
+        &ClientMessage::MedicalHold(MedicalHoldMsg {
+            action: 0,
+            request_id: 2,
+            pulse: 0,
             target_kind: 2,
             target_id: npc_id,
-            zone: ProtoBodyZone::RightArm,
-            wound_id: 0,
+            zone: Some(ProtoBodyZone::RightArm),
             item_slot: adr_slot,
             item_id: ITEM_ID_ADRENALINE_SYRINGE.to_owned(),
         }),
@@ -683,20 +673,7 @@ fn npc_downed_can_be_revived_by_player_ifak_or_adrenaline() {
             _ => None,
         })
         .expect("adrenaline session on downed NPC accepted");
-    server.ticks_all(8);
-    server.send_sector0(
-        medic_sess,
-        &ClientMessage::MedicalActionCommit(MedicalActionCommitMsg {
-            session_id: sid,
-            step_kind: 9, // SyringeInject
-            step_index: 1,
-            param_u8: 50, // 0.50 ml emergency revive
-            zone: ProtoBodyZone::RightArm,
-            wound_id: 0,
-        }),
-    );
-    server.ticks_all(2);
-
+    server.finish_hold(medic_sess, 2, sid);
     {
         let world = server.dim_world();
         let npc = world
@@ -719,14 +696,16 @@ fn npc_downed_can_be_revived_by_player_ifak_or_adrenaline() {
         npc.posture = NpcPosture::KnockedDown;
     }
     let ifak_slot = server.find_med_slot(medic, ITEM_ID_IFAK_MEDKIT).unwrap();
+    server.select_item(medic, ifak_slot);
     server.send_sector0(
         medic_sess,
-        &ClientMessage::MedicalSessionRequest(MedicalSessionRequestMsg {
-            action: 2,
+        &ClientMessage::MedicalHold(MedicalHoldMsg {
+            action: 0,
+            request_id: 3,
+            pulse: 0,
             target_kind: 2,
             target_id: npc_id,
-            zone: ProtoBodyZone::Thorax,
-            wound_id: 0,
+            zone: Some(ProtoBodyZone::Thorax),
             item_slot: ifak_slot,
             item_id: ITEM_ID_IFAK_MEDKIT.to_owned(),
         }),
@@ -739,22 +718,7 @@ fn npc_downed_can_be_revived_by_player_ifak_or_adrenaline() {
             _ => None,
         })
         .expect("IFAK revive session accepted");
-    for step in 1..=4u8 {
-        server.ticks_all(9); // 0.45 s > 0.35 s dwell
-        server.send_sector0(
-            medic_sess,
-            &ClientMessage::MedicalActionCommit(MedicalActionCommitMsg {
-                session_id: isid,
-                step_kind: 10, // IfakReviveTick
-                step_index: step,
-                param_u8: 0,
-                zone: ProtoBodyZone::Thorax,
-                wound_id: 0,
-            }),
-        );
-        server.ticks_all(1);
-    }
-
+    server.finish_hold(medic_sess, 3, isid);
     let world = server.dim_world();
     let npc = world
         .query::<&RagdollNpc>()
@@ -801,3 +765,6 @@ fn npc_uses_strict_player_dismemberment_alive_knockeddown_and_postmortem() {
     assert_eq!(npc.posture, NpcPosture::DeadTornOpen);
     assert_ne!(npc.destroyed_zones_mask, 0);
 }
+
+#[path = "common/medical_hold.rs"]
+mod medical_hold;

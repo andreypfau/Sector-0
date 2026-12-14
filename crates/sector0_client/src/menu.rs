@@ -156,7 +156,7 @@ pub fn build_menu_layout(w: f32, h: f32) -> MenuLayout {
 }
 
 mod settings;
-pub use settings::{Setting, settings_layout};
+pub use settings::{HotbarMode, HudOptions, Setting, SettingsDraft, settings_layout};
 mod pause;
 pub use pause::pause_layout;
 
@@ -173,7 +173,9 @@ pub struct Sector0MenuState {
     pub visible: bool,
     pub hovered: Option<MenuAction>,
     /// Some only while editing. The live resource is committed once, on Apply.
-    pub settings: Option<ClientOptions>,
+    pub settings: Option<SettingsDraft>,
+    pub hud: HudOptions,
+    hud_path: Option<std::path::PathBuf>,
     pub paused: bool,
     pause_request: Option<MenuAction>,
     pub auto_connect_pending: bool,
@@ -189,6 +191,8 @@ impl Default for Sector0MenuState {
             focus: MenuFocusField::Server,
             status_text: String::new(),
             settings: None,
+            hud: HudOptions::default(),
+            hud_path: None,
             paused: false,
             pause_request: None,
             status_is_error: false,
@@ -214,7 +218,17 @@ pub struct Sector0MenuPlugin {
 
 impl Plugin for Sector0MenuPlugin {
     fn build(&self, app: &mut App) {
+        let hud_path = app
+            .world()
+            .get_resource::<mcrs_minecraft_client::config::Knobs>()
+            .and_then(|knobs| knobs.options_file())
+            .map(|path| path.with_extension("sector0-hud.json"));
         app.insert_resource(Sector0MenuState {
+            hud: hud_path
+                .as_deref()
+                .map(HudOptions::read)
+                .unwrap_or_default(),
+            hud_path,
             server_input: self.default_server.clone(),
             username_input: self.default_username.clone(),
             auto_connect_pending: self.auto_connect,
@@ -280,7 +294,10 @@ pub fn apply_menu_action(
             false
         }
         MenuAction::Settings => {
-            menu.settings = options.copied();
+            menu.settings = options.copied().map(|client| SettingsDraft {
+                client,
+                hud: menu.hud,
+            });
             menu.hovered = None;
             false
         }
@@ -292,6 +309,8 @@ pub fn apply_menu_action(
         }
         MenuAction::Defaults => {
             if let Some(draft) = &mut menu.settings {
+                draft.hud = HudOptions::default();
+                let draft = &mut draft.client;
                 let defaults = ClientOptions::default();
                 // Preserve options outside this screen, such as GUI scale.
                 let (gui, operator, effects) = (
@@ -310,9 +329,17 @@ pub fn apply_menu_action(
             if let Some(draft) = menu.settings.take()
                 && action == MenuAction::Apply
                 && let Some(live) = options
-                && draft.validate().is_ok()
+                && draft.client.validate().is_ok()
             {
-                *live = draft;
+                *live = draft.client;
+                if draft.hud != menu.hud {
+                    menu.hud = draft.hud;
+                    if let Some(path) = menu.hud_path.as_deref()
+                        && let Err(error) = menu.hud.save(path)
+                    {
+                        tracing::warn!(%error, path = %path.display(), "Cannot save HUD settings");
+                    }
+                }
             }
             menu.hovered = None;
             false
@@ -672,6 +699,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hotbar_options_are_independent_and_persist_only_on_apply() {
+        let path = std::env::temp_dir().join(format!("sector0-hud-{}.json", std::process::id()));
+        let mut menu = Sector0MenuState {
+            hud_path: Some(path.clone()),
+            ..default()
+        };
+        let mut client = ClientOptions::default();
+        let original = client;
+        for action in [
+            MenuAction::Settings,
+            MenuAction::Adjust(Setting::Hotbar, 1),
+            MenuAction::Cancel,
+        ] {
+            apply_menu_action(action, &mut menu, Some(&mut client));
+        }
+        assert_eq!(menu.hud, HudOptions::default());
+        assert!(!path.exists());
+        for action in [
+            MenuAction::Settings,
+            MenuAction::Adjust(Setting::Hotbar, 1),
+            MenuAction::Adjust(Setting::Heading, 1),
+            MenuAction::Apply,
+        ] {
+            apply_menu_action(action, &mut menu, Some(&mut client));
+        }
+        assert_eq!(menu.hud.hotbar, HotbarMode::Always);
+        assert!(!menu.hud.heading);
+        assert_eq!(HudOptions::read(&path), menu.hud);
+        assert_eq!(client, original);
+        for action in [
+            MenuAction::Settings,
+            MenuAction::Defaults,
+            MenuAction::Apply,
+        ] {
+            apply_menu_action(action, &mut menu, Some(&mut client));
+        }
+        assert_eq!(HudOptions::read(&path), HudOptions::default());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn settings_only_change_live_options_on_apply() {
         let mut menu = Sector0MenuState::default();
         let mut live = ClientOptions::default();
@@ -692,7 +760,7 @@ mod tests {
             for step in [-1, 1] {
                 for _ in 0..110 {
                     apply_menu_action(MenuAction::Adjust(field, step), &mut menu, Some(&mut live));
-                    assert!(menu.settings.unwrap().validate().is_ok());
+                    assert!(menu.settings.unwrap().client.validate().is_ok());
                 }
             }
         }

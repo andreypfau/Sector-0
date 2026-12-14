@@ -704,6 +704,11 @@ fn draw_corner_bracket(
     b.line(r, bt, r, bt - arm, thick, col);
 }
 
+// The HUD font has a fixed six-pixel advance, including for Cyrillic labels.
+fn fitted_font(label: &str, preferred: f32, width: f32) -> f32 {
+    preferred.min(width.max(1.) / (6. * label.chars().count().max(1) as f32))
+}
+
 fn draw_tactical_button(
     b: &mut HudBatch,
     rect: UiRect,
@@ -742,6 +747,7 @@ fn draw_tactical_button(
     } else {
         1.25
     };
+    let label_scale = fitted_font(label, label_scale, rect.w - 6.);
     if sub_or_hint.is_empty() {
         b.text_centered(
             cx,
@@ -757,7 +763,13 @@ fn draw_tactical_button(
         } else {
             TAC_CREAM_MUTED
         };
-        b.text_centered(cx, rect.y + rect.h - 11.5, 1.0, sub_or_hint, hint_col);
+        b.text_centered(
+            cx,
+            rect.y + rect.h - 11.5,
+            fitted_font(sub_or_hint, 1., rect.w - 4.),
+            sub_or_hint,
+            hint_col,
+        );
     } else {
         b.text(
             rect.x + 8.0,
@@ -1649,7 +1661,9 @@ fn draw_artillery_tactical_map(
         "{}  -  {} ШТ  -  {}  -  H {:.0}М",
         caps.display_name, caps.ammo_remaining, caps.shell_name, t.arty_altitude_m
     );
-    let hdr_w = (hdr_txt.chars().count() as f32 * 8.8 + 36.0).clamp(360.0, w - 40.0);
+    let hdr_w = (hdr_txt.chars().count() as f32 * 8.8 + 36.0)
+        .max(360.0)
+        .min((w - 24.0).max(1.0));
     b.chamfered_panel(
         (w - hdr_w) * 0.5,
         10.0,
@@ -1660,7 +1674,8 @@ fn draw_artillery_tactical_map(
         TAC_OLIVE_BORDER,
         1.5,
     );
-    b.text_centered(cx, 19.0, 1.35, &hdr_txt, TAC_CREAM);
+    let scale = fitted_font(&hdr_txt, 1.35, hdr_w - 16.);
+    b.text_centered(cx, 25.0 - 3.5 * scale, scale, &hdr_txt, TAC_CREAM);
 
     let top_chips = build_artillery_top_chips(w, caps, t.arty_fire_mode);
     for chip in &top_chips {
@@ -1694,7 +1709,9 @@ fn draw_artillery_tactical_map(
         t.arty_target_b.is_some(),
         sol_ref,
     ) {
-        let rw = (reason.chars().count() as f32 * 8.2 + 28.0).clamp(220.0, bar_rect.w);
+        let rw = (reason.chars().count() as f32 * 8.2 + 28.0)
+            .max(220.0)
+            .min(bar_rect.w);
         let rx0 = (w - rw) * 0.5;
         let ry0 = bar_rect.y - 28.0;
         b.chamfered_panel(
@@ -1707,7 +1724,8 @@ fn draw_artillery_tactical_map(
             TAC_DANGER_BORDER,
             1.3,
         );
-        b.text_centered(cx, ry0 + 6.0, 1.15, reason, TAC_CREAM);
+        let scale = fitted_font(reason, 1.15, rw - 12.);
+        b.text_centered(cx, ry0 + 11.0 - 3.5 * scale, scale, reason, TAC_CREAM);
     } else if let Some(sol) = sol_ref {
         let info = format!(
             "АЗМ {:.1}°  УГЛ {:.1}°  ПОЛЁТ {:.1}С  ВЕРШ. {:.0}М  РАСС. {:.0}X{:.0}М",
@@ -1730,7 +1748,8 @@ fn draw_artillery_tactical_map(
             TAC_OLIVE_BORDER,
             1.1,
         );
-        b.text_centered(cx, iy + 5.5, 1.05, &info, TAC_CREAM_MUTED);
+        let scale = fitted_font(&info, 1.05, iw - 12.);
+        b.text_centered(cx, iy + 10.0 - 3.5 * scale, scale, &info, TAC_CREAM_MUTED);
     }
 
     b.chamfered_panel(
@@ -2225,6 +2244,38 @@ mod tests {
     use crate::tactical::gear_ui::sample_qa_gear_preview;
     use crate::tactical::radio_ew::sample_qa_radio_spectrum;
     use crate::tactical::uav::sample_qa_uav_preview;
+
+    #[test]
+    fn hotbar_map_labels_stay_inside_narrow_and_ultrawide_viewports() {
+        let mut map = ExtractedTacticalHud {
+            arty_open: true,
+            arty_altitude_m: 180.0,
+            ..Default::default()
+        };
+        map.arty_caps.display_name = "ПОЛЕВАЯ КАРТА ВЫСОТ".into();
+        map.arty_caps.shell_name = "ПОДРОБНОЕ НАЗВАНИЕ".into();
+        for (w, h) in [
+            (320., 240.),
+            (360., 640.),
+            (399., 300.),
+            (400., 300.),
+            (640., 360.),
+            (1280., 720.),
+            (3440., 1440.),
+        ] {
+            let mut b = HudBatch::new();
+            draw_tactical_hud_2d(&mut b, &map, w, h, None, [0; 3]);
+            let labels: Vec<_> = b.verts.iter().filter(|v| v.mode == 1.).collect();
+            assert!(!labels.is_empty());
+            for v in labels {
+                let [x, y] = v.pos_px;
+                assert!(
+                    (0.0..=w).contains(&x) && (0.0..=h).contains(&y),
+                    "{w}x{h} label out of bounds at {x},{y}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn tactical_hud_draws_non_empty_finite_verts_for_all_slice4_screens() {

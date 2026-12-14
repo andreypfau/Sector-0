@@ -389,7 +389,7 @@ public final class Sector0Messages {
 		FpvControlInput, UavGimbalControl, UavPayloadDrop, UavCameraSwitch,
 		StrategicViewCenter,
 		RadioDeviceControl, RadioPttState, EwJammerConfig, EwJammerMountAction, RadioUdpAuthRequest,
-		MedicalSessionRequest, MedicalActionCommit, ProvisionConsumeAction, MedicalInspectQuery, MedicalRespawnRequest,
+		MedicalSessionRequest, MedicalHold, MedicalActionCommit, ProvisionConsumeAction, MedicalInspectQuery, MedicalRespawnRequest,
 		WeaponFireRequest, WeaponActionRequest, WeaponAttachSwapRequest, MagPackAction, PlayerStanceRequest, WeaponObstructionSync,
 		PlayerMovementEvent, GearActionRequest {
 	}
@@ -693,6 +693,20 @@ public final class Sector0Messages {
 		}
 	}
 
+	public record MedicalHold(int requestId, int action, int pulse, int targetKind,
+		int targetId, BodyZone zone, int itemSlot, String itemId) implements ClientMessage {
+		public MedicalHold { Objects.requireNonNull(itemId, "itemId"); }
+	}
+
+	public record MedicalHoldSync(int entityId, int sessionId, int requestId,
+		int status, int targetKind, int targetId, BodyZone zone, int elapsedTicks,
+		int durationTicks, int steps, String itemId) implements ServerMessage {
+		public MedicalHoldSync {
+			Objects.requireNonNull(zone, "zone");
+			Objects.requireNonNull(itemId, "itemId");
+		}
+	}
+
 	public record MedicalActionCommit(
 		int sessionId,
 		int stepKind,
@@ -881,7 +895,7 @@ public final class Sector0Messages {
 		RadioUdpSession, RadioStateSync, RadioSpectrumSnapshot, RadioScanResult, EwJammerRadioSync,
 		PeerUavVisualSync,
 		BenchSnapshot, PlayerFallCue, PlayerImpactCue,
-		MedicalDetailedState, MedicalInspectSnapshot, MedicalSessionAck, PeerMedicalVisualSync, CorpsePostMortemUpdate,
+		MedicalDetailedState, MedicalInspectSnapshot, MedicalSessionAck, MedicalHoldSync, PeerMedicalVisualSync, CorpsePostMortemUpdate,
 		WeaponStateSync, WeaponShotBroadcast, WeaponBulletImpact, WeaponBulletBounce,
 		MagPackSessionSync, PlayerStanceSync, PlayerWeaponVisualSync, WeaponHitFeedback,
 		PlayerStaminaSync, PlayerBodyAnimSync, PlayerVocalEvent, PlayerCombatFlinch,

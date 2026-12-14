@@ -19,14 +19,14 @@ use mcrs_minecraft_protocol_game::serverbound::ServerboundCustomPayload;
 use mcrs_minecraft_protocol_game::table::game_clientbound;
 use mcrs_minecraft_resource::{ResourceLocation, rl};
 use sector0_protocol::messages::{
-    BackpackContentsSyncMsg, EwJammerEntry, FLAG_FIRE_ACTIVE, FLAG_HEADLIGHTS,
-    FLAG_KNOCKED_OUT, FLAG_STABILIZER, FLAG_TURRET_DETACHED, FiberFilamentSyncMsg,
-    FpvLinkTelemetryMsg, FuelFirePatchEntry, GrenadeEventMsg, IndirectSolutionMsg,
-    MagPackSessionSyncMsg, MapTileChunkMsg, MedicalDetailedStateMsg, MedicalInspectSnapshotMsg,
-    MedicalSessionAckMsg, MedicalStateMsg, ModuleStatusEntry, PeerMedicalVisualSyncMsg,
-    PeerUavVisualEntry, PlayerGearSyncMsg, PlayerStaminaSyncMsg, PlayerStanceSyncMsg,
-    PlayerWeaponVisualSyncMsg, RadioScanResultMsg, RadioSpectrumSnapshotMsg, RadioStateSyncMsg,
-    RadioUdpSessionMsg, RagdollNpcEntry, SpotFeedbackMsg, TacticalMapSnapshotMsg, TurretDetachMsg,
+    BackpackContentsSyncMsg, EwJammerEntry, FLAG_FIRE_ACTIVE, FLAG_HEADLIGHTS, FLAG_KNOCKED_OUT,
+    FLAG_STABILIZER, FLAG_TURRET_DETACHED, FiberFilamentSyncMsg, FpvLinkTelemetryMsg,
+    FuelFirePatchEntry, GrenadeEventMsg, IndirectSolutionMsg, MagPackSessionSyncMsg,
+    MapTileChunkMsg, MedicalDetailedStateMsg, MedicalInspectSnapshotMsg, MedicalSessionAckMsg,
+    MedicalStateMsg, ModuleStatusEntry, PeerMedicalVisualSyncMsg, PeerUavVisualEntry,
+    PlayerGearSyncMsg, PlayerStaminaSyncMsg, PlayerStanceSyncMsg, PlayerWeaponVisualSyncMsg,
+    RadioScanResultMsg, RadioSpectrumSnapshotMsg, RadioStateSyncMsg, RadioUdpSessionMsg,
+    RagdollNpcEntry, SpotFeedbackMsg, TacticalMapSnapshotMsg, TurretDetachMsg,
     UavDropProjectileMsg, UavFlightPhase, UavLauncherStateMsg, UavSpawnMsg, UavStateEntry,
     UavWaypointEntry, WeaponHitFeedbackMsg, WeaponStateSyncMsg, XRayHitMsg,
 };
@@ -1103,6 +1103,28 @@ impl DetachedTurretRecord {
     }
 }
 
+/// A single server timeline sampled by the local camera, F5 and remote avatars.
+#[derive(Clone, Copy, Debug)]
+pub struct MedicalPose<'a> {
+    pub item_id: &'a str,
+    pub zone: sector0_protocol::BodyZone,
+    pub target_kind: u8,
+    pub target_id: u32,
+    pub session_id: u32,
+    pub duration_ticks: u16,
+    pub steps: u8,
+    pub progress_01: f32,
+    pub weight_01: f32,
+    pub completed: bool,
+}
+
+#[derive(Debug)]
+pub struct MedicalTimeline {
+    sync: sector0_protocol::MedicalHoldSyncMsg,
+    received_ns: i64,
+    stopped: Option<(i64, f32)>,
+}
+
 #[derive(Resource, Default, Debug)]
 pub struct Sector0ClientWorldState {
     pub vehicles: HashMap<u32, ClientVehicleRecord>,
@@ -1126,6 +1148,8 @@ pub struct Sector0ClientWorldState {
     pub player_medical_detailed: HashMap<u32, MedicalDetailedStateMsg>,
     /// Peer medical visual animations/dressings (`entity_id -> peer medical visual`).
     pub peer_medical_visuals: HashMap<u32, PeerMedicalVisualSyncMsg>,
+    pub medical_timelines: HashMap<u32, MedicalTimeline>,
+    pub released_medical_request: Option<(u32, u32)>,
     /// Live thrown grenades tracked by `grenade_entity_id`.
     pub active_grenades: HashMap<u32, GrenadeEventMsg>,
     /// Live UAVs (`uav_id -> record`).
@@ -1185,6 +1209,89 @@ pub struct Sector0ClientWorldState {
 }
 
 impl Sector0ClientWorldState {
+    pub fn medical_pose(&self, entity_id: u32) -> Option<MedicalPose<'_>> {
+        self.sample_medical_pose(entity_id, monotonic_now_ns())
+    }
+
+    fn sample_medical_pose(&self, id: u32, now: i64) -> Option<MedicalPose<'_>> {
+        let timeline = self.medical_timelines.get(&id)?;
+        let m = &timeline.sync;
+        let age = now.saturating_sub(timeline.received_ns).max(0);
+        // Only smooth the gap between snapshots. A stalled stream cannot signal completion.
+        let elapsed = f32::from(m.elapsed_ticks) + (age as f32 / SERVER_TICK_NS as f32).min(2.);
+        let (fade_age, progress) = match timeline.stopped {
+            Some((time, progress)) => (now.saturating_sub(time), progress),
+            None => (
+                age - 600_000_000,
+                (elapsed / f32::from(m.duration_ticks.max(1))).min(1.),
+            ),
+        };
+        let weight = (1. - fade_age.max(0) as f32 / 210_000_000.).clamp(0., 1.);
+        (weight > 0.).then_some(MedicalPose {
+            item_id: &m.item_id,
+            zone: m.zone,
+            target_kind: m.target_kind,
+            target_id: m.target_id,
+            session_id: m.session_id,
+            duration_ticks: m.duration_ticks,
+            steps: m.steps,
+            progress_01: progress,
+            weight_01: weight,
+            completed: m.status == 1,
+        })
+    }
+
+    pub(crate) fn hold_running(&self, id: u32, request: u32) -> Option<bool> {
+        self.medical_timelines
+            .get(&id)
+            .filter(|t| t.sync.request_id == request)
+            .map(|t| t.stopped.is_none())
+    }
+
+    pub(crate) fn release_medical_pose(&mut self, id: u32, request: u32, now: i64) {
+        self.released_medical_request = Some((id, request));
+        let progress = self.sample_medical_pose(id, now).map(|p| p.progress_01);
+        if let Some(t) = self.medical_timelines.get_mut(&id)
+            && t.sync.request_id == request
+            && t.stopped.is_none()
+            && let Some(progress) = progress
+        {
+            t.stopped = Some((now, progress));
+        }
+    }
+
+    fn update_medical_hold(&mut self, m: &sector0_protocol::MedicalHoldSyncMsg, now: i64) {
+        if m.status != 1 && self.released_medical_request == Some((m.entity_id, m.request_id)) {
+            return;
+        }
+        if let Some(prev) = self.medical_timelines.get(&m.entity_id) {
+            let d = m.session_id.wrapping_sub(prev.sync.session_id) as i32;
+            if d < 0
+                || (d == 0
+                    && (prev.sync.status != 0
+                        || (m.status == 0 && m.elapsed_ticks <= prev.sync.elapsed_ticks)))
+            {
+                return;
+            }
+        }
+        let stopped = match m.status {
+            0 => None,
+            1 => Some((now, 1.)),
+            _ => Some((
+                now,
+                f32::from(m.elapsed_ticks) / f32::from(m.duration_ticks.max(1)),
+            )),
+        };
+        self.medical_timelines.insert(
+            m.entity_id,
+            MedicalTimeline {
+                sync: m.clone(),
+                received_ns: now,
+                stopped,
+            },
+        );
+    }
+
     pub fn find_player_seat(&self, player_entity_id: u32) -> Option<(u32, String)> {
         for (&vehicle_id, seats) in &self.seat_occupancy {
             for (seat_id, &occ_id) in seats {
@@ -1377,6 +1484,9 @@ impl Sector0ClientWorldState {
                 self.last_message_kind = format!("MedicalInspectSnapshot({})", snap.target_id);
                 self.latest_medical_inspect = Some(snap.clone());
             }
+            ServerMessage::MedicalHoldSync(sync) => {
+                self.update_medical_hold(sync, monotonic_now_ns());
+            }
             ServerMessage::MedicalSessionAck(ack) => {
                 self.last_message_kind = format!(
                     "MedicalSessionAck({}, status={})",
@@ -1384,7 +1494,10 @@ impl Sector0ClientWorldState {
                 );
                 if matches!(ack.status, 0 | 1) {
                     self.active_medical_session = Some(*ack);
-                } else {
+                } else if self
+                    .active_medical_session
+                    .is_some_and(|active| active.session_id == ack.session_id)
+                {
                     self.active_medical_session = None;
                 }
             }
@@ -1596,6 +1709,8 @@ fn on_clientbound_remove_entities_prune(
             world_state.player_gear.remove(&eid);
             world_state.player_medical.remove(&eid);
             world_state.peer_medical_visuals.remove(&eid);
+            world_state.medical_timelines.remove(&eid);
+            world_state.player_medical_detailed.remove(&eid);
         }
     }
 }
@@ -1635,6 +1750,61 @@ mod tests {
     use super::*;
     use mcrs_minecraft_protocol::Encode;
     use sector0_protocol::encode_server;
+
+    #[test]
+    fn medical_hold_mid_session_sync_stale_packets_and_release() {
+        let mut world = Sector0ClientWorldState::default();
+        let mut sync = sector0_protocol::MedicalHoldSyncMsg {
+            entity_id: 32,
+            session_id: 2,
+            request_id: 6,
+            status: 0,
+            target_kind: 1,
+            target_id: 9,
+            zone: sector0_protocol::BodyZone::RightLeg,
+            elapsed_ticks: 40,
+            duration_ticks: 80,
+            steps: 6,
+            item_id: "aseptic_bandage".into(),
+        };
+        world.update_medical_hold(&sync, 0);
+        assert_eq!(world.hold_running(32, 6), Some(true));
+        assert_eq!(world.hold_running(32, 7), None);
+        let sample = world.sample_medical_pose(32, 50_000_000).unwrap();
+        assert_eq!(sample.zone, sector0_protocol::BodyZone::RightLeg);
+        assert_eq!(sample.progress_01, 41. / 80.);
+        assert_eq!(sample.target_id, 9);
+        assert!(world.medical_pose(9).is_none());
+        world.release_medical_pose(32, 6, 50_000_000);
+        sync.elapsed_ticks = 41;
+        world.update_medical_hold(&sync, 90_000_000);
+        let fading = world.sample_medical_pose(32, 155_000_000).unwrap();
+        assert_eq!((fading.progress_01, fading.weight_01), (41. / 80., 0.5));
+        assert!(world.sample_medical_pose(32, 261_000_000).is_none());
+        sync.status = 1;
+        sync.elapsed_ticks = 80;
+        world.update_medical_hold(&sync, 270_000_000);
+        assert!(
+            world
+                .sample_medical_pose(32, 270_000_000)
+                .unwrap()
+                .completed
+        );
+        assert_eq!(world.hold_running(32, 6), Some(false));
+        sync.session_id = 1;
+        sync.status = 0;
+        world.update_medical_hold(&sync, 275_000_000);
+        assert!(
+            world
+                .sample_medical_pose(32, 280_000_000)
+                .unwrap()
+                .completed
+        );
+        let mut world = Sector0ClientWorldState::default();
+        world.release_medical_pose(32, 6, 0);
+        world.update_medical_hold(&sync, 40_000_000);
+        assert!(world.sample_medical_pose(32, 50_000_000).is_none());
+    }
 
     #[test]
     fn custom_payload_id_exists_in_game_clientbound_table() {

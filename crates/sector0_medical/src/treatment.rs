@@ -172,6 +172,25 @@ pub enum SessionMode {
     SyringeDose,
 }
 
+/// The opaque stack identity includes the generation of its inventory entity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeldMedicalItem {
+    pub kind: MedItemKind,
+    pub slot: u8,
+    pub stack: u64,
+    pub count: u8,
+    pub charges: u16,
+    pub cells: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Hold {
+    item: HeldMedicalItem,
+    started_tick: u32,
+    last_tick: u32,
+    last_pulse: u16,
+}
+
 /// Active server-authoritative treatment session.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ActiveSession {
@@ -188,6 +207,63 @@ pub struct ActiveSession {
     pub shrapnel_extracted: bool,
     pub started_at_s: f32,
     pub last_step_time_s: f32,
+    hold: Option<Hold>,
+}
+
+impl ActiveSession {
+    /// Durations of the authored clips under assets/medical, in 20 Hz simulation ticks.
+    /// Include the opening clip once and repeat only the interaction clip.
+    pub fn duration_ticks(&self) -> u16 {
+        let n = u16::from(self.required_steps.max(1));
+        match self.mode {
+            SessionMode::PlasterLightBleed => 11 + 13,
+            SessionMode::BandageLightBleed | SessionMode::BandageTorsoTamponade => 13 + 12 * n,
+            SessionMode::TourniquetLimb => 12 + 13 * (n - 1) + 9,
+            SessionMode::SplintFracture => 12 + 11 * n,
+            SessionMode::IfakHealZone
+            | SessionMode::IfakTorsoTamponade
+            | SessionMode::IfakReviveDowned => 10 + 18 * n,
+            SessionMode::CmsShrapnelOnly | SessionMode::CmsSurgeryWithExtract => {
+                11 + 15 + 5 * (n - 1)
+            }
+            SessionMode::CmsSurgeryStapleOnly => 11 + 5 * n,
+            SessionMode::BlisterOral => 11 + 24,
+            SessionMode::SyringeDose => 20 + 38,
+        }
+    }
+
+    pub fn elapsed_ticks(&self, tick: u32) -> u16 {
+        self.hold.map_or(0, |h| {
+            tick.wrapping_sub(h.started_tick)
+                .min(u32::from(self.duration_ticks())) as u16
+        })
+    }
+
+    fn automatic_step(&self) -> StepCommitKind {
+        match self.mode {
+            SessionMode::PlasterLightBleed => StepCommitKind::Plaster,
+            SessionMode::BandageLightBleed => StepCommitKind::BandageWrapStep,
+            SessionMode::BandageTorsoTamponade | SessionMode::IfakTorsoTamponade => {
+                StepCommitKind::TamponadeStep
+            }
+            SessionMode::TourniquetLimb if self.completed_steps + 1 == self.required_steps => {
+                StepCommitKind::TourniquetLock
+            }
+            SessionMode::TourniquetLimb => StepCommitKind::TourniquetTurn,
+            SessionMode::SplintFracture => StepCommitKind::SplintStrap,
+            SessionMode::IfakHealZone => StepCommitKind::IfakTick,
+            SessionMode::IfakReviveDowned => StepCommitKind::IfakReviveTick,
+            SessionMode::CmsShrapnelOnly => StepCommitKind::CmsExtract,
+            SessionMode::CmsSurgeryWithExtract if !self.shrapnel_extracted => {
+                StepCommitKind::CmsExtract
+            }
+            SessionMode::CmsSurgeryStapleOnly | SessionMode::CmsSurgeryWithExtract => {
+                StepCommitKind::CmsStaple
+            }
+            SessionMode::BlisterOral => StepCommitKind::BlisterTake,
+            SessionMode::SyringeDose => StepCommitKind::SyringeInject,
+        }
+    }
 }
 
 /// Result returned from `TreatmentLedger::commit_step`.
@@ -543,10 +619,226 @@ impl TreatmentLedger {
             shrapnel_extracted: false,
             started_at_s: now_s,
             last_step_time_s: now_s,
+            hold: None,
         };
         self.sessions.insert(sid, session);
         self.zone_locks.insert(lock_key, sid);
         Ok(session)
+    }
+
+    /// Pick one compatible wound (never silently retarget a running action).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_hold(
+        &mut self,
+        medic_id: u32,
+        medic: &PlayerMedicalState,
+        target: TargetRef,
+        state: &PlayerMedicalState,
+        preferred: Option<BodyZone>,
+        item: HeldMedicalItem,
+        cab: CabContext,
+        tick: u32,
+    ) -> Result<ActiveSession, SessionRejectReason> {
+        use SessionRejectReason::*;
+        if self.active_session_for_medic(medic_id).is_some() {
+            return Err(TargetBusy);
+        }
+        if item.slot > 8
+            || item.count == 0
+            || item.charges == 0
+            || item.cells == Some(0)
+            || (item.kind.is_syringe() && item.charges < 25)
+            || matches!(target, TargetRef::SelfPlayer(id) if id != medic_id)
+            || matches!(target, TargetRef::AllyPlayer(id) if id == medic_id)
+        {
+            return Err(InvalidItemOrTarget);
+        }
+        let mut best = None;
+        let mut reason = InvalidItemOrTarget;
+        for zone in BodyZone::ALL {
+            let z = state.zone(zone);
+            let default_zone = if item.kind.is_syringe() {
+                BodyZone::LeftArm
+            } else {
+                BodyZone::Head
+            };
+            let candidates = z
+                .iter_wounds()
+                .map(|w| w.wound_id)
+                .chain(std::iter::once(0));
+            for id in candidates {
+                let Ok((mode, mut steps)) = classify_session_mode(
+                    target,
+                    state,
+                    zone,
+                    id,
+                    item.kind,
+                    medic.weapon_mods.med_procedure_speed_mult,
+                ) else {
+                    continue;
+                };
+                let (priority, kind) = match mode {
+                    SessionMode::BandageTorsoTamponade
+                    | SessionMode::IfakTorsoTamponade
+                    | SessionMode::TourniquetLimb => (5, Some(WoundKind::HeavyBleed)),
+                    SessionMode::IfakReviveDowned => (4, None),
+                    SessionMode::BandageLightBleed | SessionMode::PlasterLightBleed => {
+                        (3, Some(WoundKind::LightBleed))
+                    }
+                    SessionMode::SplintFracture => (2, Some(WoundKind::Fracture)),
+                    SessionMode::CmsSurgeryWithExtract | SessionMode::CmsShrapnelOnly => {
+                        (2, Some(WoundKind::LodgedShrapnel))
+                    }
+                    _ => (1, None),
+                };
+                let severity = if let Some(kind) = kind {
+                    let Some(w) = z.find_wound(id).filter(|w| w.kind == kind) else {
+                        continue;
+                    };
+                    w.severity_01
+                } else {
+                    if id != 0 {
+                        continue;
+                    }
+                    if item.kind.is_blister() || item.kind.is_syringe() {
+                        f32::from(zone == default_zone)
+                    } else {
+                        1. - z.hp / z.max_hp.max(1.)
+                    }
+                };
+                if !severity.is_finite() || item.charges < required_min_charges(mode) {
+                    continue;
+                }
+                if mode == SessionMode::IfakHealZone {
+                    // A partially spent kit can still fund a whole number of
+                    // treatment ticks. Never start an unaffordable first tick.
+                    let mut preview = *z;
+                    let mut budget = item.charges;
+                    let mut funded = 0;
+                    for _ in 0..steps {
+                        let Some(remaining) = budget.checked_sub(apply_ifak_tick(&mut preview))
+                        else {
+                            break;
+                        };
+                        budget = remaining;
+                        funded += 1;
+                    }
+                    if funded == 0 {
+                        continue;
+                    }
+                    steps = funded;
+                }
+                if validate_cab_context(item.kind, zone, target, cab).is_err() {
+                    reason = CabCramped;
+                    continue;
+                }
+                if self
+                    .zone_locks
+                    .contains_key(&(ZoneLockTarget::from_target(target), zone))
+                {
+                    reason = TargetBusy;
+                    continue;
+                }
+                let rank = (Some(zone) == preferred, priority, severity);
+                if best.is_none_or(|(old, _, _, _)| rank > old) {
+                    best = Some((rank, zone, id, steps));
+                }
+            }
+        }
+        let (_, zone, wound_id, steps) = best.ok_or(reason)?;
+        let s = self.start_session(
+            medic_id, medic, target, state, zone, wound_id, item.kind, item.slot, cab, 0.,
+        )?;
+        let active = self
+            .sessions
+            .get_mut(&s.session_id)
+            .ok_or(InvalidItemOrTarget)?;
+        active.required_steps = steps;
+        active.hold = Some(Hold {
+            item,
+            started_tick: tick,
+            last_tick: tick,
+            last_pulse: 0,
+        });
+        Ok(*active)
+    }
+
+    /// Run once per server tick. A fresh numbered input sample is required at the
+    /// finish line. A duplicate, a stalled connection or a late cancel cannot charge.
+    /// The caller publishes the staged target only if its inventory debit succeeds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn advance_hold(
+        &mut self,
+        sid: u32,
+        medic_id: u32,
+        medic: &PlayerMedicalState,
+        state: &mut PlayerMedicalState,
+        item: HeldMedicalItem,
+        cab: CabContext,
+        tick: u32,
+        pulse: Option<u16>,
+    ) -> Result<Option<u16>, SessionRejectReason> {
+        use SessionRejectReason::InvalidItemOrTarget;
+        let session = self
+            .sessions
+            .get_mut(&sid)
+            .filter(|s| s.medic_id == medic_id)
+            .ok_or(InvalidItemOrTarget)?;
+        let duration = session.duration_ticks();
+        let hold = session.hold.as_mut().ok_or(InvalidItemOrTarget)?;
+        let mode = classify_session_mode(
+            session.target,
+            state,
+            session.zone,
+            session.wound_id,
+            item.kind,
+            medic.weapon_mods.med_procedure_speed_mult,
+        );
+        if hold.item != item
+            || medic.life_state != LifeState::Alive
+            || tick.wrapping_sub(hold.last_tick) > 12
+            || validate_cab_context(item.kind, session.zone, session.target, cab).is_err()
+            || (session.wound_id != 0
+                && state
+                    .zone(session.zone)
+                    .find_wound(session.wound_id)
+                    .is_none())
+            || !matches!(mode, Ok((current, _)) if current == session.mode)
+        {
+            self.remove_session(sid);
+            return Err(InvalidItemOrTarget);
+        }
+        let Some(pulse) = pulse.filter(|&p| p > hold.last_pulse) else {
+            return Ok(None);
+        };
+        hold.last_pulse = pulse;
+        hold.last_tick = tick;
+        if tick.wrapping_sub(hold.started_tick) < u32::from(duration) {
+            return Ok(None);
+        }
+        let mut session = self.remove_session(sid).ok_or(InvalidItemOrTarget)?;
+        let mut staged = state.clone();
+        let mut cost = 0u16;
+        let param = if item.kind.is_syringe() {
+            if item.charges >= 50 { 50 } else { 25 }
+        } else {
+            1
+        };
+        while session.completed_steps < session.required_steps {
+            let (debit, extracted) =
+                apply_step(&session, &mut staged, session.automatic_step(), param)?;
+            cost = cost.checked_add(debit).ok_or(InvalidItemOrTarget)?;
+            if cost > item.charges {
+                return Err(InvalidItemOrTarget);
+            }
+            session.shrapnel_extracted = extracted;
+            session.completed_steps += 1;
+        }
+        if cost == 0 {
+            return Err(InvalidItemOrTarget);
+        }
+        *state = staged;
+        Ok(Some(cost))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -566,14 +858,13 @@ impl TreatmentLedger {
         let Some(session) = self.sessions.get(&session_id).copied() else {
             return Err(SessionRejectReason::InvalidItemOrTarget);
         };
+        if session.hold.is_some() || session.medic_id != medic_id {
+            return Err(SessionRejectReason::InvalidItemOrTarget);
+        }
         if target_state.life_state == LifeState::Dead {
             let _ = self.remove_session(session_id);
             return Err(SessionRejectReason::TargetDead);
         }
-        if session.medic_id != medic_id {
-            return Err(SessionRejectReason::InvalidItemOrTarget);
-        }
-
         let expected_index = session.completed_steps.saturating_add(1);
         if step_index != expected_index {
             return Err(SessionRejectReason::InvalidItemOrTarget);
@@ -592,211 +883,8 @@ impl TreatmentLedger {
             return Err(SessionRejectReason::StepTooFast);
         }
 
-        // Validate step_kind matches session mode & apply state changes.
-        let mut consume_charges: u16 = 0;
-        let mut mark_shrapnel_extracted = session.shrapnel_extracted;
-
-        match session.mode {
-            SessionMode::PlasterLightBleed => {
-                if step_kind != StepCommitKind::Plaster {
-                    return Err(SessionRejectReason::InvalidItemOrTarget);
-                }
-                let z = target_state.zone_mut(session.zone);
-                if session.wound_id == 0 || z.remove_wound_by_id(session.wound_id).is_none() {
-                    let _ = z.remove_first_wound_of_kind(WoundKind::LightBleed);
-                }
-                z.dressings_mask |= DRESS_PLASTER;
-                consume_charges = 1;
-            }
-            SessionMode::BandageLightBleed => {
-                if step_kind != StepCommitKind::BandageWrapStep {
-                    return Err(SessionRejectReason::InvalidItemOrTarget);
-                }
-                if expected_index >= session.required_steps {
-                    let z = target_state.zone_mut(session.zone);
-                    if session.wound_id == 0 || z.remove_wound_by_id(session.wound_id).is_none() {
-                        let _ = z.remove_first_wound_of_kind(WoundKind::LightBleed);
-                    }
-                    z.dressings_mask |= DRESS_BANDAGE;
-                    consume_charges = 1;
-                }
-            }
-            SessionMode::BandageTorsoTamponade => {
-                if step_kind != StepCommitKind::TamponadeStep {
-                    return Err(SessionRejectReason::InvalidItemOrTarget);
-                }
-                if expected_index >= session.required_steps {
-                    let z = target_state.zone_mut(session.zone);
-                    if session.wound_id == 0 || z.remove_wound_by_id(session.wound_id).is_none() {
-                        let _ = z.remove_first_wound_of_kind(WoundKind::HeavyBleed);
-                    }
-                    z.dressings_mask |= DRESS_TAMPONADE;
-                    consume_charges = 1;
-                }
-            }
-            SessionMode::TourniquetLimb => {
-                let is_final = expected_index >= session.required_steps;
-                let expected_kind = if is_final {
-                    StepCommitKind::TourniquetLock
-                } else {
-                    StepCommitKind::TourniquetTurn
-                };
-                if step_kind != expected_kind {
-                    return Err(SessionRejectReason::InvalidItemOrTarget);
-                }
-                if is_final {
-                    let z = target_state.zone_mut(session.zone);
-                    if session.wound_id == 0 || z.remove_wound_by_id(session.wound_id).is_none() {
-                        let _ = z.remove_first_wound_of_kind(WoundKind::HeavyBleed);
-                    }
-                    z.dressings_mask |= DRESS_TOURNIQUET;
-                    consume_charges = 1;
-                }
-            }
-            SessionMode::SplintFracture => {
-                if step_kind != StepCommitKind::SplintStrap {
-                    return Err(SessionRejectReason::InvalidItemOrTarget);
-                }
-                if expected_index >= session.required_steps {
-                    let z = target_state.zone_mut(session.zone);
-                    if session.wound_id == 0 || z.remove_wound_by_id(session.wound_id).is_none() {
-                        let _ = z.remove_first_wound_of_kind(WoundKind::Fracture);
-                    }
-                    z.dressings_mask |= DRESS_SPLINT;
-                    consume_charges = 1;
-                }
-            }
-            SessionMode::IfakHealZone => {
-                if step_kind != StepCommitKind::IfakTick {
-                    return Err(SessionRejectReason::InvalidItemOrTarget);
-                }
-                let z = target_state.zone_mut(session.zone);
-                let ceiling = z.healable_hp_ceiling();
-                let before = z.hp;
-                z.hp = (z.hp + IFAK_HEAL_PER_TICK).min(ceiling);
-                let healed = (z.hp - before).max(0.0);
-                let mut spent = healed.ceil() as u16;
-                if z.has_wound(WoundKind::Burn) {
-                    let _ = z.remove_first_wound_of_kind(WoundKind::Burn);
-                    spent = spent.max(10);
-                }
-                // Reaching > 50% HP after tourniquet allows removing the tourniquet penalty.
-                if (z.dressings_mask & DRESS_TOURNIQUET) != 0 && z.hp >= z.max_hp * 0.50 {
-                    z.dressings_mask &= !DRESS_TOURNIQUET;
-                    z.dressings_mask |= DRESS_BANDAGE;
-                }
-                consume_charges = spent.max(1);
-            }
-            SessionMode::IfakTorsoTamponade => {
-                if step_kind != StepCommitKind::TamponadeStep
-                    && step_kind != StepCommitKind::IfakTick
-                {
-                    return Err(SessionRejectReason::InvalidItemOrTarget);
-                }
-                if expected_index >= session.required_steps {
-                    let z = target_state.zone_mut(session.zone);
-                    let _ = z.remove_first_wound_of_kind(WoundKind::HeavyBleed);
-                    z.dressings_mask |= DRESS_TAMPONADE;
-                    consume_charges = IFAK_TAMPONADE_TOTAL_CHARGE;
-                }
-            }
-            SessionMode::IfakReviveDowned => {
-                if step_kind != StepCommitKind::IfakReviveTick {
-                    return Err(SessionRejectReason::InvalidItemOrTarget);
-                }
-                if expected_index >= session.required_steps {
-                    if !revive_downed_with_ifak(target_state, session.zone) {
-                        return Err(SessionRejectReason::InvalidItemOrTarget);
-                    }
-                    consume_charges = IFAK_REVIVE_TOTAL_CHARGE;
-                }
-            }
-            SessionMode::CmsShrapnelOnly => {
-                if step_kind != StepCommitKind::CmsExtract {
-                    return Err(SessionRejectReason::InvalidItemOrTarget);
-                }
-                let _ = target_state
-                    .zone_mut(session.zone)
-                    .remove_first_wound_of_kind(WoundKind::LodgedShrapnel);
-                consume_charges = 1;
-            }
-            SessionMode::CmsSurgeryWithExtract => {
-                if !session.shrapnel_extracted {
-                    if step_kind != StepCommitKind::CmsExtract {
-                        return Err(SessionRejectReason::InvalidItemOrTarget);
-                    }
-                    let extracted = target_state
-                        .zone_mut(session.zone)
-                        .remove_first_wound_of_kind(WoundKind::LodgedShrapnel)
-                        .is_some();
-                    mark_shrapnel_extracted = true;
-                    // Charge the CMS kit use on extraction so aborting before stapling cannot extract shrapnel for free.
-                    consume_charges = u16::from(extracted);
-                } else {
-                    if step_kind != StepCommitKind::CmsStaple {
-                        return Err(SessionRejectReason::InvalidItemOrTarget);
-                    }
-                    if expected_index >= session.required_steps
-                        && !target_state.zone_mut(session.zone).apply_cms_surgery()
-                    {
-                        return Err(SessionRejectReason::InvalidItemOrTarget);
-                    }
-                }
-            }
-            SessionMode::CmsSurgeryStapleOnly => {
-                if step_kind != StepCommitKind::CmsStaple {
-                    return Err(SessionRejectReason::InvalidItemOrTarget);
-                }
-                if expected_index >= session.required_steps {
-                    if !target_state.zone_mut(session.zone).apply_cms_surgery() {
-                        return Err(SessionRejectReason::InvalidItemOrTarget);
-                    }
-                    consume_charges = 1;
-                }
-            }
-            SessionMode::BlisterOral => {
-                if step_kind != StepCommitKind::BlisterTake {
-                    return Err(SessionRejectReason::InvalidItemOrTarget);
-                }
-                let Some((pill_count, _)) = decode_blister_param(param_u8) else {
-                    return Err(SessionRejectReason::InvalidItemOrTarget);
-                };
-                let drug = match session.item {
-                    MedItemKind::AnalginBlister => BlisterDrug::Analgin,
-                    MedItemKind::CharcoalBlister => BlisterDrug::Charcoal,
-                    _ => return Err(SessionRejectReason::InvalidItemOrTarget),
-                };
-                apply_blister_pills(target_state, drug, pill_count);
-                consume_charges = u16::from(pill_count);
-            }
-            SessionMode::SyringeDose => {
-                if step_kind != StepCommitKind::SyringeInject
-                    || !matches!(param_u8, 25 | 50 | 75 | 100)
-                {
-                    return Err(SessionRejectReason::InvalidItemOrTarget);
-                }
-                match session.item {
-                    MedItemKind::AdrenalineSyringe => {
-                        if matches!(target_state.life_state, LifeState::Downed { .. })
-                            && param_u8 >= 50
-                        {
-                            let _ = revive_downed_with_adrenaline(target_state, param_u8);
-                        } else {
-                            apply_syringe_dose(target_state, SyringeDrug::Adrenaline, param_u8);
-                        }
-                    }
-                    MedItemKind::MorphineSyringe => {
-                        apply_syringe_dose(target_state, SyringeDrug::Morphine, param_u8);
-                    }
-                    _ => return Err(SessionRejectReason::InvalidItemOrTarget),
-                }
-                consume_charges = u16::from(param_u8);
-            }
-        }
-
-        recompute_pain(target_state);
-        target_state.recompute_modifiers();
-
+        let (consume_charges, mark_shrapnel_extracted) =
+            apply_step(&session, target_state, step_kind, param_u8)?;
         if expected_index >= session.required_steps {
             let _ = self.remove_session(session_id);
             Ok(SessionCommitOutcome::Completed { consume_charges })
@@ -864,4 +952,232 @@ impl TreatmentLedger {
         }
         Some(removed)
     }
+}
+
+fn apply_ifak_tick(z: &mut crate::ZoneHealth) -> u16 {
+    let ceiling = z.healable_hp_ceiling();
+    let before = z.hp;
+    z.hp = (z.hp + IFAK_HEAL_PER_TICK).min(ceiling);
+    let healed = (z.hp - before).max(0.0);
+    let mut spent = healed.ceil() as u16;
+    if z.has_wound(WoundKind::Burn) {
+        let _ = z.remove_first_wound_of_kind(WoundKind::Burn);
+        spent = spent.max(10);
+    }
+    // Reaching > 50% HP after tourniquet allows removing the tourniquet penalty.
+    if (z.dressings_mask & DRESS_TOURNIQUET) != 0 && z.hp >= z.max_hp * 0.50 {
+        z.dressings_mask &= !DRESS_TOURNIQUET;
+        z.dressings_mask |= DRESS_BANDAGE;
+    }
+    spent.max(1)
+}
+
+fn remove_selected_wound(
+    session: &ActiveSession,
+    z: &mut crate::ZoneHealth,
+    kind: WoundKind,
+) -> Result<(), SessionRejectReason> {
+    let found = if z
+        .find_wound(session.wound_id)
+        .is_some_and(|w| w.kind == kind)
+    {
+        z.remove_wound_by_id(session.wound_id)
+    } else if session.hold.is_none() {
+        z.remove_first_wound_of_kind(kind)
+    } else {
+        None
+    };
+    found
+        .map(|_| ())
+        .ok_or(SessionRejectReason::InvalidItemOrTarget)
+}
+
+fn apply_step(
+    session: &ActiveSession,
+    target_state: &mut PlayerMedicalState,
+    step_kind: StepCommitKind,
+    param_u8: u8,
+) -> Result<(u16, bool), SessionRejectReason> {
+    let expected_index = session.completed_steps.saturating_add(1);
+    // Validate step_kind matches session mode & apply state changes.
+    let mut consume_charges: u16 = 0;
+    let mut mark_shrapnel_extracted = session.shrapnel_extracted;
+
+    match session.mode {
+        SessionMode::PlasterLightBleed => {
+            if step_kind != StepCommitKind::Plaster {
+                return Err(SessionRejectReason::InvalidItemOrTarget);
+            }
+            let z = target_state.zone_mut(session.zone);
+            remove_selected_wound(session, z, WoundKind::LightBleed)?;
+            z.dressings_mask |= DRESS_PLASTER;
+            consume_charges = 1;
+        }
+        SessionMode::BandageLightBleed => {
+            if step_kind != StepCommitKind::BandageWrapStep {
+                return Err(SessionRejectReason::InvalidItemOrTarget);
+            }
+            if expected_index >= session.required_steps {
+                let z = target_state.zone_mut(session.zone);
+                remove_selected_wound(session, z, WoundKind::LightBleed)?;
+                z.dressings_mask |= DRESS_BANDAGE;
+                consume_charges = 1;
+            }
+        }
+        SessionMode::BandageTorsoTamponade => {
+            if step_kind != StepCommitKind::TamponadeStep {
+                return Err(SessionRejectReason::InvalidItemOrTarget);
+            }
+            if expected_index >= session.required_steps {
+                let z = target_state.zone_mut(session.zone);
+                remove_selected_wound(session, z, WoundKind::HeavyBleed)?;
+                z.dressings_mask |= DRESS_TAMPONADE;
+                consume_charges = 1;
+            }
+        }
+        SessionMode::TourniquetLimb => {
+            let is_final = expected_index >= session.required_steps;
+            let expected_kind = if is_final {
+                StepCommitKind::TourniquetLock
+            } else {
+                StepCommitKind::TourniquetTurn
+            };
+            if step_kind != expected_kind {
+                return Err(SessionRejectReason::InvalidItemOrTarget);
+            }
+            if is_final {
+                let z = target_state.zone_mut(session.zone);
+                remove_selected_wound(session, z, WoundKind::HeavyBleed)?;
+                z.dressings_mask |= DRESS_TOURNIQUET;
+                consume_charges = 1;
+            }
+        }
+        SessionMode::SplintFracture => {
+            if step_kind != StepCommitKind::SplintStrap {
+                return Err(SessionRejectReason::InvalidItemOrTarget);
+            }
+            if expected_index >= session.required_steps {
+                let z = target_state.zone_mut(session.zone);
+                remove_selected_wound(session, z, WoundKind::Fracture)?;
+                z.dressings_mask |= DRESS_SPLINT;
+                consume_charges = 1;
+            }
+        }
+        SessionMode::IfakHealZone => {
+            if step_kind != StepCommitKind::IfakTick {
+                return Err(SessionRejectReason::InvalidItemOrTarget);
+            }
+            let z = target_state.zone_mut(session.zone);
+            consume_charges = apply_ifak_tick(z);
+        }
+        SessionMode::IfakTorsoTamponade => {
+            if step_kind != StepCommitKind::TamponadeStep && step_kind != StepCommitKind::IfakTick {
+                return Err(SessionRejectReason::InvalidItemOrTarget);
+            }
+            if expected_index >= session.required_steps {
+                let z = target_state.zone_mut(session.zone);
+                remove_selected_wound(session, z, WoundKind::HeavyBleed)?;
+                z.dressings_mask |= DRESS_TAMPONADE;
+                consume_charges = IFAK_TAMPONADE_TOTAL_CHARGE;
+            }
+        }
+        SessionMode::IfakReviveDowned => {
+            if step_kind != StepCommitKind::IfakReviveTick {
+                return Err(SessionRejectReason::InvalidItemOrTarget);
+            }
+            if expected_index >= session.required_steps {
+                if !revive_downed_with_ifak(target_state, session.zone) {
+                    return Err(SessionRejectReason::InvalidItemOrTarget);
+                }
+                consume_charges = IFAK_REVIVE_TOTAL_CHARGE;
+            }
+        }
+        SessionMode::CmsShrapnelOnly => {
+            if step_kind != StepCommitKind::CmsExtract {
+                return Err(SessionRejectReason::InvalidItemOrTarget);
+            }
+            remove_selected_wound(
+                session,
+                target_state.zone_mut(session.zone),
+                WoundKind::LodgedShrapnel,
+            )?;
+            consume_charges = 1;
+        }
+        SessionMode::CmsSurgeryWithExtract => {
+            if !session.shrapnel_extracted {
+                if step_kind != StepCommitKind::CmsExtract {
+                    return Err(SessionRejectReason::InvalidItemOrTarget);
+                }
+                remove_selected_wound(
+                    session,
+                    target_state.zone_mut(session.zone),
+                    WoundKind::LodgedShrapnel,
+                )?;
+                mark_shrapnel_extracted = true;
+                // Charge the CMS kit use on extraction so aborting before stapling cannot extract shrapnel for free.
+                consume_charges = 1;
+            } else {
+                if step_kind != StepCommitKind::CmsStaple {
+                    return Err(SessionRejectReason::InvalidItemOrTarget);
+                }
+                if expected_index >= session.required_steps
+                    && !target_state.zone_mut(session.zone).apply_cms_surgery()
+                {
+                    return Err(SessionRejectReason::InvalidItemOrTarget);
+                }
+            }
+        }
+        SessionMode::CmsSurgeryStapleOnly => {
+            if step_kind != StepCommitKind::CmsStaple {
+                return Err(SessionRejectReason::InvalidItemOrTarget);
+            }
+            if expected_index >= session.required_steps {
+                if !target_state.zone_mut(session.zone).apply_cms_surgery() {
+                    return Err(SessionRejectReason::InvalidItemOrTarget);
+                }
+                consume_charges = 1;
+            }
+        }
+        SessionMode::BlisterOral => {
+            if step_kind != StepCommitKind::BlisterTake {
+                return Err(SessionRejectReason::InvalidItemOrTarget);
+            }
+            let Some((pill_count, _)) = decode_blister_param(param_u8) else {
+                return Err(SessionRejectReason::InvalidItemOrTarget);
+            };
+            let drug = match session.item {
+                MedItemKind::AnalginBlister => BlisterDrug::Analgin,
+                MedItemKind::CharcoalBlister => BlisterDrug::Charcoal,
+                _ => return Err(SessionRejectReason::InvalidItemOrTarget),
+            };
+            apply_blister_pills(target_state, drug, pill_count);
+            consume_charges = u16::from(pill_count);
+        }
+        SessionMode::SyringeDose => {
+            if step_kind != StepCommitKind::SyringeInject || !matches!(param_u8, 25 | 50 | 75 | 100)
+            {
+                return Err(SessionRejectReason::InvalidItemOrTarget);
+            }
+            match session.item {
+                MedItemKind::AdrenalineSyringe => {
+                    if matches!(target_state.life_state, LifeState::Downed { .. }) && param_u8 >= 50
+                    {
+                        let _ = revive_downed_with_adrenaline(target_state, param_u8);
+                    } else {
+                        apply_syringe_dose(target_state, SyringeDrug::Adrenaline, param_u8);
+                    }
+                }
+                MedItemKind::MorphineSyringe => {
+                    apply_syringe_dose(target_state, SyringeDrug::Morphine, param_u8);
+                }
+                _ => return Err(SessionRejectReason::InvalidItemOrTarget),
+            }
+            consume_charges = u16::from(param_u8);
+        }
+    }
+
+    recompute_pain(target_state);
+    target_state.recompute_modifiers();
+
+    Ok((consume_charges, mark_shrapnel_extracted))
 }

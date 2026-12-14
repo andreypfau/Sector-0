@@ -2789,7 +2789,14 @@ fn validates_radio_ew_bounds_tags_floats_caps_and_reserved_uav_gaps() {
             Err(ProtocolError::UnknownDiscriminant(gap))
         );
     }
-    for gap in [0x27_u8, 0x2D, 0x2E, 0x2F] {
+    // BenchSnapshot and MedicalHoldSync are allocated and require their payloads.
+    for allocated in [0x27_u8, 0x2D] {
+        assert_eq!(
+            decode_server(&[0x00, 0x02, allocated]),
+            Err(ProtocolError::UnexpectedEof)
+        );
+    }
+    for gap in [0x2E_u8, 0x2F] {
         assert_eq!(
             decode_server(&[0x00, 0x02, gap]),
             Err(ProtocolError::UnknownDiscriminant(gap))

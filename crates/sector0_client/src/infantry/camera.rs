@@ -76,9 +76,39 @@ pub(super) fn step(s: &InfantryControlState) -> (f32, f32, f32) {
     )
 }
 
+/// Ease the eye toward the action without overriding a deeper manual look.
+/// Both ends return to the exact input rotation, including release mid-action.
+pub(super) fn treatment_view(
+    zone: u8,
+    pitch: f32,
+    t: f32,
+    weight: f32,
+    eye_offset: f32,
+) -> (f32, f32) {
+    let u = (t / 0.23).min((1. - t) / 0.2).clamp(0., 1.);
+    let w = u * u * (3. - 2. * u) * weight.clamp(0., 1.) * (1. + eye_offset).clamp(0., 1.);
+    let (to, drop) = match zone {
+        5 | 6 => (59., 0.26),
+        3 | 4 => (31., 0.025),
+        2 => (38., 0.028),
+        _ => (18., 0.0),
+    };
+    ((to - pitch).clamp(0., to) * w, drop * w)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn treatment_camera_respects_manual_downward_look_and_cancel() {
+        let angle = |pitch: f32, weight: f32| treatment_view(6, pitch, 0.5, weight, 0.);
+        assert!(angle(0., 1.).0 > 48.);
+        assert_eq!(angle(80., 1.).0, 0.);
+        assert_eq!(angle(0., 0.), (0., 0.));
+        assert!(angle(0., 0.5).0 < angle(0., 1.).0);
+        assert!(angle(0., 1.).1 > 0.15);
+    }
 
     #[test]
     fn visual_motion_step_height_and_cadence_follow_ground_speed() {

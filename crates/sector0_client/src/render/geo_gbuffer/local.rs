@@ -109,7 +109,9 @@ pub(super) fn animate(
     let dead = super::fall::dead(&world, id);
     let held = active_weapon_state(&world, &inf).filter(|w| !w.weapon_id.is_empty());
     let device = uav.as_deref().and_then(|u| u.held_display);
-    let native_item = equipment.is_some_and(|e| *e != Default::default())
+    let treatment = super::medicine::for_entity(&world, id);
+    let native_item = treatment.is_none()
+        && equipment.is_some_and(|e| *e != Default::default())
         && held.is_none()
         && device.is_none()
         && inf.using.is_none();
@@ -197,6 +199,8 @@ pub(super) fn animate(
     }
     p.device_time = time.elapsed_secs();
     p.item = inf.using.filter(|u| u.accepted);
+    p.treatment = treatment;
+    p.dressings = super::medicine::dressings(&world, id);
     p.roll = inf.roll;
     let vm = inf.viewmodel_pose;
     p.ads = vm.ads_t;
@@ -263,7 +267,9 @@ pub(super) fn extract(
     let pose = body.pose;
     let mut attachments = Default::default();
     let mut length = 0.;
-    let weapon = if let Some(item) = pose.item {
+    let weapon = if let Some(action) = pose.treatment {
+        format!("medicine:{}", action.id())
+    } else if let Some(item) = pose.item {
         format!("item:{}", item.kind.id())
     } else if let Some(device) = pose.operator.held {
         let prefix = if device.folder() == "uav" {
@@ -337,10 +343,30 @@ pub(super) fn extract(
         // The eye pass draws only skin not already covered by the viewmodel.
         out.push(draw.clone());
         if let Some(local) = &mut draw.local {
-            local.view = View::First { arms: !owns_arms };
+            local.view = View::First {
+                arms: !owns_arms || pose.treatment.is_some(),
+            };
             let [helmet, _, pack] = &mut local.gear;
             helmet.clear();
             pack.clear();
+        }
+        if let Some(action) = pose.treatment {
+            // The same mesh and prop are visible to the observer. Only omit
+            // the head and keep the near plane clear during the forward bend.
+            draw.skin.key.push_str(":arms");
+            let blend = action
+                .motion
+                .sample(pose.crouch, pose.prone, draw.skin.slim)
+                .blend;
+            let offset = Vec3::new(
+                0.,
+                0.,
+                0.39 * (1. - blend) + 0.045 * blend + 0.36 * pose.prone,
+            );
+            draw.pos =
+                (body.pos + (Quat::from_rotation_y(body.yaw) * offset).as_dvec3()).to_array();
+            out.push(draw);
+            return;
         }
         draw.skin
             .key

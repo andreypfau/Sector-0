@@ -492,6 +492,9 @@ struct QaStateResponse {
     medical_injured: bool,
     player_pos: Option<[f64; 3]>,
     medical_detailed_count: usize,
+    medical_actions: Vec<serde_json::Value>,
+    medical_inspection: bool,
+    medical_local_masks: Option<[u8; 7]>,
     medical_total_hp: Option<f32>,
     xray_active: bool,
     flashlight_active: bool,
@@ -683,6 +686,8 @@ impl Plugin for Sector0QaBridgePlugin {
             Update,
             process_qa_requests
                 .before(crate::creative::select_group)
+                .before(crate::vehicle::control::poll_vehicle_controls)
+                .before(crate::infantry::control::poll_infantry_controls)
                 .before(crate::tactical::uav::poll_uav_controls)
                 .before(close_top_screen),
         )
@@ -1018,6 +1023,15 @@ fn process_qa_requests(
                         .next()
                         .map(|ptf| [ptf.translation.x, ptf.translation.y, ptf.translation.z]),
                     medical_detailed_count: world_state.player_medical_detailed.len(),
+                    medical_actions: world_state.medical_timelines.keys().filter_map(|&id| {
+                        let m=world_state.medical_pose(id)?;
+                        Some(serde_json::json!({"actor":id,"local":Some(id)==local_pid,"target":m.target_id,
+                            "zone":m.zone as u8,"item":m.item_id,"progress":m.progress_01,"weight":m.weight_01,
+                            "completed":m.completed,"duration_ticks":m.duration_ticks}))
+                    }).collect(),
+                    medical_inspection: infantry.inf.med_inspect_open,
+                    medical_local_masks: local_pid.and_then(|pid|world_state.player_medical_detailed.get(&pid))
+                        .map(|s|std::array::from_fn(|i|s.zones[i].dressings_mask)),
                     medical_total_hp: world_state
                         .player_medical_detailed
                         .values()
@@ -2308,6 +2322,7 @@ fn process_qa_requests(
                     "G" => Some(KeyCode::KeyG),
                     "J" => Some(KeyCode::KeyJ),
                     "Q" => Some(KeyCode::KeyQ),
+                    "F5" => Some(KeyCode::F5),
                     "F6"=>Some(KeyCode::F6),
                     "E" => Some(KeyCode::KeyE),
                     "F" => Some(KeyCode::KeyF),
@@ -2329,11 +2344,14 @@ fn process_qa_requests(
                     "ESC" | "ESCAPE" => Some(KeyCode::Escape),
                     "BKSP" | "BACKSPACE" => Some(KeyCode::Backspace),
                     "DEL" | "DELETE" => Some(KeyCode::Delete),
+                    "0" => Some(KeyCode::Digit0),
                     "1" => Some(KeyCode::Digit1),
                     "2" => Some(KeyCode::Digit2),
                     "3" => Some(KeyCode::Digit3),
                     "4" => Some(KeyCode::Digit4),
                     "5" => Some(KeyCode::Digit5),
+                    "6" => Some(KeyCode::Digit6),
+                    "7" => Some(KeyCode::Digit7),
                     _ => None,
                 };
                 if let Some(kc) = parsed {

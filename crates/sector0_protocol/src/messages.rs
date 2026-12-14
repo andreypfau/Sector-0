@@ -442,6 +442,7 @@ pub enum ClientMessage {
     RadioUdpAuthRequest(RadioUdpAuthRequestMsg),
     StrategicViewCenter(StrategicViewCenterMsg),
     MedicalSessionRequest(MedicalSessionRequestMsg),
+    MedicalHold(MedicalHoldMsg),
     MedicalActionCommit(MedicalActionCommitMsg),
     ProvisionConsumeAction(ProvisionConsumeActionMsg),
     MedicalInspectQuery(MedicalInspectQueryMsg),
@@ -510,6 +511,7 @@ pub enum ServerMessage {
     MedicalDetailedState(MedicalDetailedStateMsg),
     MedicalInspectSnapshot(MedicalInspectSnapshotMsg),
     MedicalSessionAck(MedicalSessionAckMsg),
+    MedicalHoldSync(MedicalHoldSyncMsg),
     PeerMedicalVisualSync(PeerMedicalVisualSyncMsg),
     CorpsePostMortemUpdate(CorpsePostMortemUpdateMsg),
     WeaponStateSync(WeaponStateSyncMsg),
@@ -1556,6 +1558,39 @@ pub struct MedicalSessionRequestMsg {
     pub zone: BodyZone,
     pub wound_id: u8,
     pub item_slot: u8,
+    pub item_id: String,
+}
+
+/// One physical press (0x2D). Starts, numbered samples and releases share the
+/// same request id so release can arrive even before the client sees the ack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MedicalHoldMsg {
+    pub request_id: u32,
+    /// 0=start, 1=held, 2=release.
+    pub action: u8,
+    pub pulse: u16,
+    pub target_kind: u8,
+    pub target_id: u32,
+    /// 255 on the wire delegates the choice to the server.
+    pub zone: Option<BodyZone>,
+    pub item_slot: u8,
+    pub item_id: String,
+}
+
+/// Current 20 Hz treatment timeline for the actor and nearby observers (0x2D).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MedicalHoldSyncMsg {
+    pub entity_id: u32,
+    pub session_id: u32,
+    pub request_id: u32,
+    /// 0=running, 1=completed, 2=cancelled.
+    pub status: u8,
+    pub target_kind: u8,
+    pub target_id: u32,
+    pub zone: BodyZone,
+    pub elapsed_ticks: u16,
+    pub duration_ticks: u16,
+    pub steps: u8,
     pub item_id: String,
 }
 

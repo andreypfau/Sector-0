@@ -1666,6 +1666,7 @@ class Sector0CodecTest {
 			int g = gap;
 			assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(new byte[] {0x00, 0x02, (byte) g}));
 		}
+		// 0x27 through 0x2D are allocated but cannot be sent without their payload.
 		for (int gap = 0x27; gap <= 0x2F; gap++) {
 			int g = gap;
 			assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(new byte[] {0x00, 0x02, (byte) g}));
@@ -2300,5 +2301,21 @@ class Sector0CodecTest {
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(
 			new byte[] {0x00, 0x02, 0x3F}
 		));
+	}
+
+	@Test
+	void medicalHoldUsesRustFrames() throws Exception {
+		var request = new Sector0Messages.MedicalHold(0x01020304, 0, 0, 1, 9, null, 3, "a");
+		byte[] start = {0,2,45,1,2,3,4,0,0,0,1,0,0,0,9,-1,3,0,1,97};
+		assertArrayEquals(start, Sector0Codec.encodeClient(request));
+		assertEquals(request, Sector0Codec.decodeClient(start));
+		start[15] = 7;
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeClient(start));
+		var sync = new Sector0Messages.MedicalHoldSync(9,10,11,0,0,9,Sector0Messages.BodyZone.RIGHT_ARM,23,48,4,"a");
+		byte[] frame = {0,2,45,0,0,0,9,0,0,0,10,0,0,0,11,0,0,0,0,0,9,4,0,23,0,48,4,0,1,97};
+		assertArrayEquals(frame, Sector0Codec.encodeServer(sync));
+		assertEquals(sync, Sector0Codec.decodeServer(frame));
+		frame[23] = 55;
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(frame));
 	}
 }

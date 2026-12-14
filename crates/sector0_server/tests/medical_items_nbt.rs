@@ -335,3 +335,114 @@ fn survival_item_plugin_charge_mutation_replaces_clears_and_preserves_canteen() 
         })
         .unwrap();
 }
+
+#[test]
+fn server_hold_ticks_follow_the_authored_medical_clips() {
+    use sector0_medical::treatment::HeldMedicalItem;
+    use sector0_medical::{
+        BodyZone, CabContext, PlayerMedicalState, TargetRef, TreatmentLedger, WoundInstance,
+        WoundKind,
+    };
+    use sector0_server::medical_items::med_item_kind_from_id;
+    for (id, wound, clips) in [
+        (
+            "field_plaster",
+            Some(WoundKind::LightBleed),
+            vec![("peel_open", 1), ("press_apply", 1)],
+        ),
+        (
+            "aseptic_bandage",
+            Some(WoundKind::LightBleed),
+            vec![("tear_pouch", 1), ("unwrap_step", 4)],
+        ),
+        (
+            "tourniquet_cat",
+            Some(WoundKind::HeavyBleed),
+            vec![("deploy_loop", 1), ("twist_turn", 3), ("lock_clip", 1)],
+        ),
+        (
+            "alu_splint",
+            Some(WoundKind::Fracture),
+            vec![("unfold", 1), ("fasten_strap_1", 1), ("fasten_strap_2", 1)],
+        ),
+        (
+            "ifak_medkit",
+            None,
+            vec![("open_pouch", 1), ("dab_loop", 1)],
+        ),
+        (
+            "cms_kit",
+            Some(WoundKind::LodgedShrapnel),
+            vec![("open_case", 1), ("forceps_grip", 1)],
+        ),
+        (
+            "analgin_blister",
+            None,
+            vec![("pop_cells", 1), ("swallow_hand", 1)],
+        ),
+        (
+            "charcoal_blister",
+            None,
+            vec![("pop_cells", 1), ("swallow_hand", 1)],
+        ),
+        (
+            "adrenaline_syringe",
+            None,
+            vec![("dial_dose", 1), ("uncap_inject", 1)],
+        ),
+        (
+            "morphine_syringe",
+            None,
+            vec![("dial_dose", 1), ("uncap_inject", 1)],
+        ),
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../assets/medical/{id}/{id}.animation.json"));
+        let asset: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let ticks = clips
+            .iter()
+            .map(|(clip, n)| {
+                let time =
+                    asset["animations"][format!("animation.{id}.{clip}")]["animation_length"]
+                        .as_f64()
+                        .unwrap();
+                (time * 20.).round() as u16 * n
+            })
+            .sum::<u16>();
+        let zone = BodyZone::RightArm;
+        let mut state = PlayerMedicalState::new();
+        state.zone_mut(zone).hp -= 10.;
+        if let Some(kind) = wound {
+            state.zone_mut(zone).add_wound(WoundInstance {
+                wound_id: 1,
+                kind,
+                severity_01: 0.25,
+                surface_side: 0,
+                surface_u: 0.5,
+                surface_v: 0.5,
+            });
+        }
+        let held = HeldMedicalItem {
+            kind: med_item_kind_from_id(id).unwrap(),
+            stack: 17,
+            slot: 0,
+            charges: default_initial_charges(id),
+            count: 1,
+            cells: None,
+        };
+        let session = TreatmentLedger::new()
+            .start_hold(
+                1,
+                &state,
+                TargetRef::SelfPlayer(1),
+                &state,
+                Some(zone),
+                held,
+                CabContext::OnFoot,
+                0,
+            )
+            .unwrap();
+        assert_eq!(session.duration_ticks(), ticks, "{id}");
+    }
+}

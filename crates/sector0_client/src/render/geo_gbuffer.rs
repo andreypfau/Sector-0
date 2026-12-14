@@ -1,8 +1,10 @@
 mod avatar;
+mod cab;
 mod fx;
 pub(crate) use fx::FxSockets;
 mod fall;
 mod local;
+mod medicine;
 mod peer;
 mod peer_draw;
 mod pose;
@@ -160,6 +162,7 @@ struct ExtractedDetachedTurretEntry {
 
 #[derive(Resource, Default)]
 pub(crate) struct ExtractedGeoFrame {
+    wheels: HashMap<u32, f32>,
     aircraft: HashMap<u32, crate::tactical::presentation::Motion>,
     sockets: FxSockets,
     local_fx: Option<(u32, fx::Origins)>,
@@ -263,6 +266,7 @@ pub fn pack_vehicle_instances(
         prev_hulls,
         camera_section,
         &HashMap::new(),
+        &HashMap::new(),
     )
 }
 
@@ -272,6 +276,7 @@ fn pack_animated(
     prev_hulls: &HashMap<u32, Mat4>,
     camera_section: [i32; 3],
     aircraft: &HashMap<u32, crate::tactical::presentation::Motion>,
+    wheels: &HashMap<u32, f32>,
 ) -> (Vec<GeoInstanceGpu>, Vec<[[f32; 4]; 4]>, Vec<GeoDrawBatch>) {
     let mut instances = Vec::with_capacity(vehicles.len());
     let mut bones_flat: Vec<[[f32; 4]; 4]> = Vec::new();
@@ -282,7 +287,11 @@ fn pack_animated(
             continue;
         };
         let bone_offset = bones_flat.len() as u32;
-        let mut bone_mats = evaluate_bone_matrices(baked, roles, record);
+        let mut bone_mats = if let Some(&spin) = wheels.get(&record.vehicle_id) {
+            crate::geo_mesh::evaluate_steered_bone_matrices(baked, roles, record, spin)
+        } else {
+            evaluate_bone_matrices(baked, roles, record)
+        };
         if let Some(animation) = aircraft.get(&record.vehicle_id) {
             animation.apply(baked, &mut bone_mats);
         }
@@ -373,9 +382,16 @@ impl Plugin for Sector0GeoGBufferPlugin {
         if app.get_sub_app(RenderApp).is_some() {
             app.init_resource::<fall::Bodies>()
                 .init_resource::<local::Body>()
+                .init_resource::<cab::Cabins>()
                 .add_systems(
                     PostUpdate,
-                    (fall::step, peer::animate, local::animate)
+                    (
+                        cab::restore,
+                        fall::step,
+                        peer::animate,
+                        local::animate,
+                        cab::animate.after(crate::vehicle::camera::override_vehicle_camera),
+                    )
                         .chain()
                         .after(mcrs_minecraft_entity_render::EntitySlotSystems),
                 );
@@ -595,6 +611,10 @@ fn extract_geo_frame(
                 break;
             }
         }
+        let cabins = main.get_resource::<cab::Cabins>();
+        if let Some(cabins) = cabins {
+            cabins.extract(&main, local_pid, &mut extracted);
+        }
         if let Some(id) = local_pid {
             extracted.local_fx = fx::local(&main, world_state).map(|fx| (id, fx));
             local::extract(
@@ -620,7 +640,7 @@ fn extract_geo_frame(
             peer_ids.sort_unstable();
             peer_ids.dedup();
             for eid in peer_ids {
-                if fall::dead(world_state, eid) {
+                if fall::dead(world_state, eid) || cabins.is_some_and(|c| c.contains(eid)) {
                     continue;
                 }
                 let Some(ent) = net_entities.get(eid as i32) else {
@@ -672,6 +692,7 @@ fn extract_geo_frame(
                     .and_then(|b| b.flinch(eid));
 
                 if let Some(rig) = ent_ref.get::<peer::Rig>()
+                    && rig.pose.treatment.is_none()
                     && let Some(device) = rig.pose.operator.held.filter(|_| rig.pose.item.is_none())
                 {
                     extracted.peers.push(peer_draw::PeerDraw {
@@ -697,7 +718,11 @@ fn extract_geo_frame(
                         length: 0.,
                     });
                 } else if let Some(rig) = ent_ref.get::<peer::Rig>()
-                    && let Some(item) = rig.pose.item
+                    && let Some(held) = rig
+                        .pose
+                        .treatment
+                        .map(|a| format!("medicine:{}", a.id()))
+                        .or_else(|| rig.pose.item.map(|item| format!("item:{}", item.kind.id())))
                 {
                     extracted.peers.push(peer_draw::PeerDraw {
                         local: None,
@@ -708,7 +733,7 @@ fn extract_geo_frame(
                         entity: eid,
                         pos: base_pos,
                         yaw: yaw_rad,
-                        weapon: format!("item:{}", item.kind.id()),
+                        weapon: held,
                         attachments: Default::default(),
                         light: [block_l, sky_l],
                         length: 0.,
@@ -1131,6 +1156,11 @@ fn load_geo_asset(
         (assets_root.join("equipment").join(eq_id), eq_id)
     } else if let Some(ord_id) = spec_id.strip_prefix("ordnance:") {
         (assets_root.join("ordnance").join(ord_id), ord_id)
+    } else if let Some(id) = spec_id.strip_prefix("medicine:") {
+        sector0_medical::MedItemKind::from_item_id(id)?;
+        (assets_root.join("medical").join(id), id)
+    } else if let Some(id) = spec_id.strip_prefix("dressing:") {
+        (assets_root.join("medical/_overlays"), id)
     } else if let Some(id) = spec_id.strip_prefix("item:") {
         let kind = crate::infantry::item_use::Kind::from_id(id)?;
         (assets_root.join(kind.folder()).join(id), id)
@@ -1162,6 +1192,8 @@ fn load_geo_asset(
                 serde_json::from_str::<crate::infantry::catalog::WeaponRenderSpec>(&s).ok()
             })
             .map_or(32., |s| s.units_per_meter.max(1.))
+    } else if spec_id.starts_with("medicine:") {
+        24.
     } else if spec_id.starts_with("attach:") || spec_id.starts_with("item:") {
         32.
     } else {
@@ -1201,6 +1233,8 @@ fn load_geo_asset(
         .and_then(crate::infantry::item_use::Kind::from_id)
     {
         asset.clips = kind.clips(assets_root);
+    } else if let Some(id) = spec_id.strip_prefix("medicine:") {
+        asset.clips = medicine::load_clips(&dir, id);
     }
     Some(asset)
 }
@@ -1397,6 +1431,7 @@ fn prepare_geo_gpu_buffers(
         &reg.prev_hulls,
         cam_sec,
         &extracted.aircraft,
+        &extracted.wheels,
     );
 
     // Append blown-off detached turrets using the exact same baked geo mesh & GPU skinning path.

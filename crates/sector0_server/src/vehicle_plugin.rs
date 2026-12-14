@@ -3596,6 +3596,7 @@ pub(crate) fn process_vehicle_client_packets(
             | sector0_protocol::ClientMessage::UavPayloadDrop(_)
             | sector0_protocol::ClientMessage::UavCameraSwitch(_)
             | sector0_protocol::ClientMessage::MedicalSessionRequest(_)
+            | sector0_protocol::ClientMessage::MedicalHold(_)
             | sector0_protocol::ClientMessage::MedicalActionCommit(_)
             | sector0_protocol::ClientMessage::ProvisionConsumeAction(_)
             | sector0_protocol::ClientMessage::MedicalInspectQuery(_)

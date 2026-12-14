@@ -34,9 +34,13 @@ impl PeerDraw {
                 return;
             };
             let mesh = match self.local.as_deref().map(|l| l.view) {
+                Some(local::View::First { .. }) if self.pose.cab.is_some_and(|r| r.driver_view) => {
+                    super::cab::driver_skin(self.skin.slim)
+                }
                 Some(local::View::First { arms }) => {
                     avatar::visible_skin(self.skin.slim, Some(arms))
                 }
+                _ if self.pose.cab.is_some() => super::cab::skin_mesh(self.skin.slim),
                 _ => avatar::skin_mesh(self.skin.slim),
             };
             let gpu = upload_geo_asset(
@@ -56,6 +60,13 @@ impl PeerDraw {
             let asset = load_geo_asset(device, queue, &reg.texture_layout, &reg.sampler, root, key);
             reg.assets.insert(key.to_owned(), asset);
         }
+        super::medicine::visit_layers(self.pose, |_, key, _| {
+            if !reg.assets.contains_key(key) {
+                let gpu =
+                    load_geo_asset(device, queue, &reg.texture_layout, &reg.sampler, root, key);
+                reg.assets.insert(key.to_owned(), gpu);
+            }
+        });
         let gear = self.local.iter().flat_map(|l| l.gear.iter());
         let held = std::iter::once(&self.weapon)
             .chain(&self.attachments)
@@ -88,6 +99,11 @@ impl PeerDraw {
             .as_deref()
             .map(|l| l.view)
             .unwrap_or(local::View::World);
+        let seated = if let Some(rider) = self.pose.cab {
+            Some(rider.packed_pose(reg, instances, matrices, batches, self.skin.slim)?)
+        } else {
+            None
+        };
         let mut push =
             |key: &str, id: u32, model: Mat4, bones: &[Mat4]| {
                 let Some(asset) = reg.assets.get(key).and_then(Option::as_ref) else {
@@ -137,12 +153,27 @@ impl PeerDraw {
                     },
                 });
             };
+        if let Some((hull, body)) = seated {
+            push(&self.skin.key, 0x8100_0000, hull, &body);
+            return None;
+        }
         if let Some(bones) = &self.fallen {
             push(&self.skin.key, 0x8c00_0000, root, bones.as_ref());
             return None;
         }
         let operator = self.pose.operator;
         let mut equipment = |body: &avatar::Palette| {
+            super::medicine::visit_layers(self.pose, |zone, key, w| {
+                if matches!(view, local::View::First { .. })
+                    && (zone == 0
+                        || (matches!(view, local::View::First { arms: false })
+                            && (zone == 3 || zone == 4)))
+                {
+                    return;
+                }
+                let anchor = super::medicine::layer_frame(body, zone, key, w, self.skin.slim);
+                push(key, 0x5100_0000 + ((zone as u32) << 24), root * anchor, &[]);
+            });
             let neck = body[1];
             if let Some(local) = &self.local {
                 let chest = body[2] * Mat4::from_translation(Vec3::NEG_Y * 0.75);
@@ -171,6 +202,23 @@ impl PeerDraw {
                 );
             }
         };
+        if let Some(action) = self.pose.treatment {
+            let (mut body, prop) = action.solve(self.pose, self.skin.slim);
+            if matches!(view, local::View::First { .. }) {
+                action.fit_to_eye(&mut body, self.pose);
+            }
+            equipment(&body);
+            push(&self.skin.key, 0x8100_0000, root, &body);
+            if let Some(asset) = reg.assets.get(&self.weapon).and_then(Option::as_ref) {
+                let bones = crate::infantry::anim::evaluate_weapon_bones(
+                    &asset.baked,
+                    &asset.clips,
+                    action.clip(),
+                );
+                push(&self.weapon, 0x8200_0000, root * prop, &bones);
+            }
+            return None;
+        }
         if self.weapon.is_empty() {
             let body = pose::unarmed(self.pose, self.skin.slim);
             equipment(&body);

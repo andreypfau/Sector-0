@@ -1845,6 +1845,7 @@ public final class ClientWorldState {
 				latestInspectSnapshot = m;
 				latestInspectSnapshotReceivedAtNs = nowNs;
 			}
+			case com.sector0.client.protocol.Sector0Messages.MedicalHoldSync ignored -> { /* Native timeline. */ }
 			case MedicalSessionAck m -> pushBounded(pendingSessionAcks, m, MAX_PENDING_EVENTS);
 			case PeerMedicalVisualSync m -> {
 				PeerMedicalVisualSync prev = peerMedicalVisuals.put(m.entityId(), m);

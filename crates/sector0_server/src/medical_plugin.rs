@@ -28,18 +28,18 @@ use mcrs_minecraft_pose::Pose;
 use mcrs_minecraft_vanilla_inventory::VanillaInventoryRequests;
 use sector0_medical::armor_hook::evaluate_environmental_armor_mitigation;
 use sector0_medical::{
-    ActivityLevel, AnatomicalBatchHit, AnatomicalHit, BallisticWoundParams, BodyZone, CabContext,
-    DamageCause, DismembermentKind, LifeState, LimpMode, PlayerMedicalState, SessionCommitOutcome,
-    SessionRejectReason, StepCommitKind, TargetRef, TreatmentLedger, apply_anatomical_damage,
+    ActiveSession, ActivityLevel, AnatomicalBatchHit, AnatomicalHit, BallisticWoundParams,
+    BodyZone, CabContext, DamageCause, DismembermentKind, LifeState, LimpMode, PlayerMedicalState,
+    SessionRejectReason, TargetRef, TreatmentLedger, apply_anatomical_damage,
     apply_anatomical_damage_batch, apply_anatomical_damage_with_params,
     apply_blacked_leg_sprint_tick, apply_provision_portion, classify_unified_dismemberment,
-    decode_blister_param, recompute_pain, required_min_charges, step_physiology,
+    recompute_pain, step_physiology,
 };
 use sector0_protocol::messages::{
     ArmorImpactEventMsg, BodyZone as ProtoBodyZone, ClientMessage, CorpsePostMortemUpdateMsg,
     CorpseRagdollMsg, DetailedZoneEntry, DismembermentKind as ProtoDismember, LifeStateKind,
-    MedicalDetailedStateMsg, MedicalInspectSnapshotMsg, MedicalSessionAckMsg, MedicalStateMsg,
-    NpcPosture, PeerMedicalVisualSyncMsg, PlayerVocalEventMsg, ServerMessage,
+    MedicalDetailedStateMsg, MedicalHoldSyncMsg, MedicalInspectSnapshotMsg, MedicalSessionAckMsg,
+    MedicalStateMsg, NpcPosture, PeerMedicalVisualSyncMsg, PlayerVocalEventMsg, ServerMessage,
     VOCAL_PAIN_BLEED_WEAK, VOCAL_PAIN_BURN, VOCAL_PAIN_FRACTURE, VOCAL_PAIN_SHARP_HIT,
     VOCAL_PAIN_STOMACH_NAUSEA, WeaponModsWire, WoundWireEntry, ZoneHealthEntry,
 };
@@ -48,7 +48,8 @@ use crate::add_dimension_scoped_plugin;
 use crate::destruct_plugin::{TickBrokenBlocks, is_block_solid};
 use crate::equipment_items::EquipmentRequestSource;
 use crate::medical_items::{
-    consume_slot_charges, med_item_kind_from_id, provision_kind_from_id, read_slot_medical_item,
+    consume_slot_charges, held_medical_item, med_item_id_from_kind, provision_kind_from_id,
+    read_slot_medical_item,
 };
 use crate::net_bridge::{Sector0ClientPacket, broadcast_sector0, send_sector0_to_player};
 use crate::npc_plugin::{
@@ -232,6 +233,9 @@ pub struct MedicalRuntimeState {
     peer_visuals: HashMap<u32, PeerVisualEntry>,
     vocal_cooldowns_s: HashMap<(u32, u8), f32>,
     sync_tick: u32,
+    last_hold_request: HashMap<u32, u32>,
+    holds: HashMap<u32, PendingHold>,
+    hold_resolutions: Vec<HoldResolution>,
 }
 
 /// Shared track-band geometry check for living/downed players and resting player corpses.
@@ -289,9 +293,17 @@ impl MedicalRuntimeState {
         true
     }
 
-    fn try_claim_vocal_slot(&mut self, entity_id: u32, vocal_kind: u8, min_interval_s: f32) -> bool {
+    fn try_claim_vocal_slot(
+        &mut self,
+        entity_id: u32,
+        vocal_kind: u8,
+        min_interval_s: f32,
+    ) -> bool {
         let now = self.sim_time_s;
-        let next_allowed = self.vocal_cooldowns_s.entry((entity_id, vocal_kind)).or_insert(-999.0);
+        let next_allowed = self
+            .vocal_cooldowns_s
+            .entry((entity_id, vocal_kind))
+            .or_insert(-999.0);
         if now < *next_allowed {
             return false;
         }
@@ -384,7 +396,12 @@ impl Plugin for Sector0MedicalPlugin {
             );
             sub_app.add_systems(
                 FixedUpdate,
-                (process_medical_client_packets, step_medical_simulation)
+                (
+                    process_medical_client_packets,
+                    step_medical_simulation,
+                    advance_medical_holds,
+                    publish_medical_holds,
+                )
                     .chain()
                     .in_set(TickSet::Simulate)
                     .after(crate::destruct_plugin::process_explosions),
@@ -399,7 +416,12 @@ impl Plugin for Sector0MedicalPlugin {
     }
 }
 
-pub(crate) fn impact_cue(entity_id: u32, corpse_id: u32, event_seq: u16, hit: AnatomicalHit) -> ServerMessage {
+pub(crate) fn impact_cue(
+    entity_id: u32,
+    corpse_id: u32,
+    event_seq: u16,
+    hit: AnatomicalHit,
+) -> ServerMessage {
     ServerMessage::PlayerImpactCue {
         entity_id,
         corpse_id,
@@ -738,9 +760,8 @@ fn anim_kind_for_session(target: TargetRef, item: sector0_medical::MedItemKind) 
     match item {
         sector0_medical::MedItemKind::AnalginBlister
         | sector0_medical::MedItemKind::CharcoalBlister => ANIM_SELF_PILLS,
-        // Self-syringe menu (REQ_START_PROCEDURE) only dials the dose; ANIM_SELF_INJECT fires on commit!
         sector0_medical::MedItemKind::AdrenalineSyringe
-        | sector0_medical::MedItemKind::MorphineSyringe => ANIM_NONE,
+        | sector0_medical::MedItemKind::MorphineSyringe => ANIM_SELF_INJECT,
         sector0_medical::MedItemKind::CmsKit => ANIM_SELF_SURGERY,
         _ => ANIM_SELF_BANDAGE,
     }
@@ -895,6 +916,7 @@ fn clamp_impaired_player_movement(mut players: ImpairedPlayerQuery<'_, '_>) {
 
 #[derive(SystemParam)]
 struct MedPacketInventory<'w, 's> {
+    selected: Query<'w, 's, &'static mcrs_minecraft_engine_item::Selected>,
     custom_data: Query<'w, 's, &'static CustomData>,
     counts: Query<'w, 's, &'static Count>,
     table: Option<Res<'w, ItemTable>>,
@@ -963,6 +985,395 @@ fn broadcast_peer_visual_within_range(
     );
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PendingHold {
+    session: ActiveSession,
+    request_id: u32,
+    pulse: Option<u16>,
+    released: bool,
+}
+
+#[derive(Debug)]
+struct HoldResolution {
+    hold: PendingHold,
+    actor: Entity,
+    already_cancelled: bool,
+    payment: Option<MedicalDebit>,
+}
+
+#[derive(Debug)]
+struct MedicalDebit {
+    item: sector0_medical::treatment::HeldMedicalItem,
+    cost: u16,
+    target: Entity,
+    state: PlayerMedicalState,
+}
+
+impl MedicalDebit {
+    // mcrs enqueues inventory writes in Commands. A queued write can still be
+    // denied by an observer, so read back the actual stack after ApplyDeferred.
+    fn confirmed(&self, slots: &Slots, inv: &MedPacketInventory<'_, '_>) -> bool {
+        let before = self.item;
+        let slot = usize::from(before.slot);
+        if self.cost == before.charges && before.count == 1 {
+            return slots.get(slot).is_none();
+        }
+        let Some(after) = held_medical_item(
+            slots,
+            &mcrs_minecraft_engine_item::Selected(before.slot),
+            &inv.custom_data,
+            &inv.counts,
+        ) else {
+            return false;
+        };
+        let (count, charges) = if self.cost == before.charges {
+            (
+                before.count.saturating_sub(1),
+                crate::medical_items::default_initial_charges(med_item_id_from_kind(before.kind)),
+            )
+        } else {
+            (before.count, before.charges.saturating_sub(self.cost))
+        };
+        after.kind == before.kind && after.count == count && after.charges == charges
+    }
+}
+
+impl PendingHold {
+    fn broadcast(
+        &self,
+        packets: &mut MessageWriter<OutboundPlayerPacket>,
+        position: DVec3,
+        peers: &[(PlayerSession, DVec3)],
+        tick: u32,
+        status: u8,
+    ) {
+        let s = self.session;
+        let msg = MedicalHoldSyncMsg {
+            entity_id: s.medic_id,
+            session_id: s.session_id,
+            request_id: self.request_id,
+            status,
+            target_kind: s.target.target_kind_wire(),
+            target_id: s.target.target_id(),
+            zone: to_proto_zone(s.zone),
+            elapsed_ticks: s.elapsed_ticks(tick),
+            duration_ticks: s.duration_ticks(),
+            steps: s.required_steps,
+            item_id: med_item_id_from_kind(s.item).to_owned(),
+        };
+        broadcast_sector0(
+            packets,
+            peers
+                .iter()
+                .filter(|(_, pos)| {
+                    (*pos - position).length_squared() <= PEER_VISUAL_RANGE_M * PEER_VISUAL_RANGE_M
+                })
+                .map(|(owner, _)| *owner),
+            &ServerMessage::MedicalHoldSync(msg),
+        );
+    }
+}
+
+fn send_medical_ack(
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    recipient: PlayerSession,
+    session_id: u32,
+    status: u8,
+    required_steps: u8,
+) {
+    send_sector0_to_player(
+        packets,
+        recipient,
+        &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
+            session_id,
+            status,
+            required_steps,
+            completed_steps: if status == ACK_COMPLETED {
+                required_steps
+            } else {
+                0
+            },
+        }),
+    );
+}
+
+fn nearby_treatment_target(
+    target: TargetRef,
+    origin: DVec3,
+    players: &PacketPlayerQuery<'_, '_>,
+    entities: &HashMap<u32, Entity>,
+    npcs: &Query<(Entity, &mut RagdollNpc)>,
+) -> Option<(Entity, PlayerMedicalState)> {
+    match target {
+        TargetRef::SelfPlayer(id) | TargetRef::AllyPlayer(id) => {
+            let ent = *entities.get(&id)?;
+            let (_, _, _, tf, _, _, med, _, _, _) = players.get(ent).ok()?;
+            ((tf.translation - origin).length() <= ALLY_TREAT_MAX_DIST_M)
+                .then(|| (ent, med.0.clone()))
+        }
+        TargetRef::RagdollNpc(id) => {
+            let (ent, npc) = npcs.iter().find(|(_, n)| n.npc_id == id && !n.is_dead())?;
+            ((npc.pos - glam::DVec3::new(origin.x, origin.y, origin.z)).length()
+                <= ALLY_TREAT_MAX_DIST_M)
+                .then(|| (ent, npc.medical.clone()))
+        }
+    }
+}
+
+/// Settle once per simulation tick, after movement, damage, death and input cancellation.
+/// No client step or client clock participates in applying the staged effect.
+#[allow(clippy::too_many_arguments)]
+fn advance_medical_holds(
+    mut runtime: ResMut<MedicalRuntimeState>,
+    catalog: Res<VehicleCatalog>,
+    players: PacketPlayerQuery<'_, '_>,
+    npcs: Query<(Entity, &mut RagdollNpc)>,
+    vehicles: Query<&Vehicle>,
+    inv: MedPacketInventory<'_, '_>,
+    mut commands: Commands,
+    mut packets: MessageWriter<OutboundPlayerPacket>,
+) {
+    if runtime.holds.is_empty() {
+        return;
+    }
+    let mut entities = HashMap::new();
+    let mut peers = Vec::new();
+    for (entity, owner, _, tf, _, _, _, _, _, _) in &players {
+        entities.insert(player_network_id(owner.0) as u32, entity);
+        peers.push((owner.0, tf.translation));
+    }
+    let tick = runtime.sync_tick;
+    let mut holds: Vec<_> = runtime.holds.values().copied().collect();
+    holds.sort_by_key(|h| h.session.session_id);
+    let mut settling = HashSet::new();
+    for h in holds {
+        let s = h.session;
+        let Some(&entity) = entities.get(&s.medic_id) else {
+            runtime.holds.remove(&s.medic_id);
+            runtime.ledger.cancel_session(s.session_id, s.medic_id);
+            runtime.peer_visuals.remove(&s.medic_id);
+            continue;
+        };
+        let Ok((_, _, gm, tf, _, _, med, posture, occ, slots)) = players.get(entity) else {
+            continue;
+        };
+        let pos = tf.translation;
+        // Two independent medics may finish different zones of the same target.
+        // Settle in action order, then stage the next from the committed state.
+        let key = (
+            matches!(s.target, TargetRef::RagdollNpc(_)),
+            s.target.target_id(),
+        );
+        if !h.released && settling.contains(&key) {
+            continue;
+        }
+        let already_cancelled = runtime.ledger.session(s.session_id).is_none();
+        let mut advance = || {
+            use SessionRejectReason::InvalidItemOrTarget as Invalid;
+            let (cab, hazard) = resolve_cab_context(occ, &vehicles, &catalog);
+            if h.released
+                || already_cancelled
+                || hazard
+                || posture.is_immobilized()
+                || matches!(gm, Some(PlayerGameMode(GameMode::Spectator)))
+            {
+                return Err(Invalid);
+            }
+            let slots = slots.ok_or(Invalid)?;
+            let selected = inv.selected.get(entity).map_err(|_| Invalid)?;
+            let held =
+                held_medical_item(slots, selected, &inv.custom_data, &inv.counts).ok_or(Invalid)?;
+            let (target, mut state) =
+                nearby_treatment_target(s.target, pos, &players, &entities, &npcs)
+                    .ok_or(Invalid)?;
+            let cost = runtime.ledger.advance_hold(
+                s.session_id,
+                s.medic_id,
+                &med.0,
+                &mut state,
+                held,
+                cab,
+                tick,
+                h.pulse,
+            )?;
+            let Some(cost) = cost else {
+                return Ok(None);
+            };
+            if !consume_slot_charges(
+                entity,
+                u16::from(s.item_slot),
+                cost,
+                None,
+                slots,
+                gm,
+                &inv.custom_data,
+                &inv.counts,
+                inv.table.as_deref(),
+                inv.vanilla_requests.is_some(),
+                inv.fallback_source.as_deref().map(|r| r.0),
+                &mut commands,
+            ) {
+                return Err(Invalid);
+            }
+            Ok(Some(MedicalDebit {
+                item: held,
+                cost,
+                target,
+                state,
+            }))
+        };
+        let result = advance();
+        if let Ok(None) = result {
+            if let Some(active) = runtime.holds.get_mut(&s.medic_id) {
+                active.pulse = None;
+            }
+            // Periodic snapshots also give a newly arrived spectator the current phase.
+            if tick.is_multiple_of(2) {
+                h.broadcast(&mut packets, pos, &peers, tick, 0);
+            }
+            continue;
+        }
+        runtime.holds.remove(&s.medic_id);
+        runtime.ledger.cancel_session(s.session_id, s.medic_id);
+        let payment = result.ok().flatten();
+        if payment.is_some() {
+            settling.insert(key);
+        }
+        runtime.hold_resolutions.push(HoldResolution {
+            hold: h,
+            actor: entity,
+            already_cancelled,
+            payment,
+        });
+    }
+}
+
+fn publish_medical_holds(
+    mut runtime: ResMut<MedicalRuntimeState>,
+    mut players: PacketPlayerQuery<'_, '_>,
+    mut npcs: Query<(Entity, &mut RagdollNpc)>,
+    inv: MedPacketInventory<'_, '_>,
+    mut packets: MessageWriter<OutboundPlayerPacket>,
+) {
+    if runtime.hold_resolutions.is_empty() {
+        return;
+    }
+    let peers: Vec<_> = players
+        .iter()
+        .map(|(_, owner, _, tf, _, _, _, _, _, _)| (owner.0, tf.translation))
+        .collect();
+    let tick = runtime.sync_tick;
+    for HoldResolution {
+        hold: h,
+        actor: entity,
+        already_cancelled,
+        payment,
+    } in std::mem::take(&mut runtime.hold_resolutions)
+    {
+        let s = h.session;
+        let Ok((_, owner, _, tf, _, _, _, _, _, slots)) = players.get(entity) else {
+            continue;
+        };
+        let recipient = owner.0;
+        let pos = tf.translation;
+        let confirmed =
+            payment.filter(|debit| slots.is_some_and(|slots| debit.confirmed(slots, &inv)));
+        let completed = confirmed.is_some();
+        if let Some(MedicalDebit { target, state, .. }) = confirmed {
+            let id = s.target.target_id();
+            if let TargetRef::RagdollNpc(_) = s.target {
+                if let Ok((_, mut npc)) = npcs.get_mut(target) {
+                    let was_downed = npc.npc_is_downed();
+                    npc.medical = state.clone();
+                    if was_downed && state.life_state == LifeState::Alive {
+                        npc.get_up_timer_s = 0.;
+                        npc.posture = NpcPosture::Standing;
+                        npc.anim_progress = 0.;
+                        npc.vel = glam::Vec3::ZERO;
+                        npc.bump_event();
+                    } else {
+                        npc.sync_posture_from_medical();
+                    }
+                }
+            } else if let Ok((_, target_owner, _, tf, _, kin, mut med, posture, _, _)) =
+                players.get_mut(target)
+            {
+                med.0 = state.clone();
+                broadcast_sector0(
+                    &mut packets,
+                    peers.iter().map(|(session, _)| *session),
+                    &ServerMessage::MedicalState(build_medical_state_msg(id, &state)),
+                );
+                send_sector0_to_player(
+                    &mut packets,
+                    target_owner.0,
+                    &ServerMessage::MedicalDetailedState(build_detailed_state_msg(
+                        id,
+                        &state,
+                        *posture,
+                        kin.dead_elapsed_s,
+                    )),
+                );
+                if target != entity {
+                    let visual =
+                        build_peer_visual_msg(id, &state, *posture, runtime.peer_visuals.get(&id));
+                    broadcast_peer_visual_within_range(
+                        &mut packets,
+                        tf.translation,
+                        &peers,
+                        &visual,
+                    );
+                }
+            }
+            send_sector0_to_player(
+                &mut packets,
+                recipient,
+                &ServerMessage::MedicalInspectSnapshot(build_inspect_snapshot_msg(
+                    s.target.target_kind_wire(),
+                    id,
+                    &state,
+                )),
+            );
+        }
+        if !already_cancelled {
+            send_medical_ack(
+                &mut packets,
+                recipient,
+                s.session_id,
+                if completed {
+                    ACK_COMPLETED
+                } else {
+                    ACK_CANCELLED
+                },
+                s.required_steps,
+            );
+        }
+        h.broadcast(
+            &mut packets,
+            pos,
+            &peers,
+            tick,
+            if completed { 1 } else { 2 },
+        );
+        // Another action, e.g. vomiting, may already own the visual.
+        if runtime
+            .peer_visuals
+            .get(&s.medic_id)
+            .is_some_and(|v| v.held_item_id == med_item_id_from_kind(s.item))
+            && runtime.clear_peer_visual(s.medic_id)
+            && let Ok((_, _, _, _, _, _, med, posture, _, _)) = players.get(entity)
+        {
+            let visual = build_peer_visual_msg(
+                s.medic_id,
+                &med.0,
+                *posture,
+                runtime.peer_visuals.get(&s.medic_id),
+            );
+            broadcast_peer_visual_within_range(&mut packets, pos, &peers, &visual);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_medical_client_packets(
     mut runtime: ResMut<MedicalRuntimeState>,
@@ -970,7 +1381,7 @@ fn process_medical_client_packets(
     mut inbound: MessageReader<Sector0ClientPacket>,
     mut players: PacketPlayerQuery<'_, '_>,
     mut stances: Query<&mut PlayerStanceServerState, With<Player>>,
-    mut npcs: Query<(Entity, &mut RagdollNpc)>,
+    npcs: Query<(Entity, &mut RagdollNpc)>,
     vehicles: Query<&Vehicle>,
     inv: MedPacketInventory<'_, '_>,
     mut commands: Commands,
@@ -996,18 +1407,26 @@ fn process_medical_client_packets(
         let sender_session = pkt.session;
         let sender_net_id = player_network_id(sender_session) as u32;
 
+        if matches!(
+            &pkt.message,
+            ClientMessage::SeatAction(_)
+                | ClientMessage::ThrowGrenade(_)
+                | ClientMessage::WeaponFireRequest(_)
+                | ClientMessage::WeaponActionRequest(_)
+                | ClientMessage::MagPackAction(_)
+                | ClientMessage::ProvisionConsumeAction(_)
+                | ClientMessage::PlayerMovementEvent(_)
+                | ClientMessage::MedicalRespawnRequest
+        ) && let Some(h) = runtime.holds.get_mut(&sender_net_id)
+        {
+            h.released = true;
+        }
         match pkt.message {
             ClientMessage::MedicalSessionRequest(req) => {
-                let Ok((_, _, gm, tf, _, _, med, posture, occ, slots)) = players.get(sender_entity)
-                else {
+                let Ok((_, _, _, tf, _, _, med, _, _, _)) = players.get(sender_entity) else {
                     continue;
                 };
                 let sender_pos = tf.translation;
-                let sender_life = med.0.life_state;
-                let sender_med_clone = med.0.clone();
-                let sender_posture = *posture;
-                let (cab_ctx, cab_hazard) = resolve_cab_context(occ, &vehicles, &catalog);
-
                 match req.action {
                     0 => {
                         // OpenInspect
@@ -1064,748 +1483,178 @@ fn process_medical_client_packets(
                             }
                         }
                     }
-                    1 | 3 => {
-                        // Close or CancelProcedure
-                        for cancelled_sid in runtime.ledger.release_medic(sender_net_id) {
-                            send_sector0_to_player(
-                                &mut packets,
-                                sender_session,
-                                &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
-                                    session_id: cancelled_sid,
-                                    status: ACK_CANCELLED,
-                                    required_steps: 0,
-                                    completed_steps: 0,
-                                }),
-                            );
-                        }
-                        if runtime.clear_peer_visual(sender_net_id) {
-                            let msg = build_peer_visual_msg(
-                                sender_net_id,
-                                &med.0,
-                                sender_posture,
-                                runtime.peer_visuals.get(&sender_net_id),
-                            );
-                            broadcast_peer_visual_within_range(
-                                &mut packets,
-                                sender_pos,
-                                &peer_positions,
-                                &msg,
-                            );
-                        }
-                    }
-                    2 => {
-                        // StartProcedure
-                        if sender_life != LifeState::Alive || sender_posture.is_immobilized() {
-                            send_sector0_to_player(
-                                &mut packets,
-                                sender_session,
-                                &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
-                                    session_id: 0,
-                                    status: ACK_REJECTED_INVALID_ITEM,
-                                    required_steps: 0,
-                                    completed_steps: 0,
-                                }),
-                            );
-                            continue;
-                        }
-                        if cab_hazard {
-                            send_sector0_to_player(
-                                &mut packets,
-                                sender_session,
-                                &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
-                                    session_id: 0,
-                                    status: ACK_REJECTED_CAB_CRAMPED,
-                                    required_steps: 0,
-                                    completed_steps: 0,
-                                }),
-                            );
-                            continue;
-                        }
-                        let Some(item_kind) = med_item_kind_from_id(&req.item_id) else {
-                            send_sector0_to_player(
-                                &mut packets,
-                                sender_session,
-                                &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
-                                    session_id: 0,
-                                    status: ACK_REJECTED_INVALID_ITEM,
-                                    required_steps: 0,
-                                    completed_steps: 0,
-                                }),
-                            );
-                            continue;
-                        };
-                        let start_avail_charges: Option<u16> = if is_invulnerable_gamemode(gm) {
-                            Some(u16::MAX)
-                        } else {
-                            slots
-                                .and_then(|s| {
-                                    read_slot_medical_item(
-                                        s,
-                                        u16::from(req.item_slot),
-                                        &inv.custom_data,
-                                    )
-                                })
-                                .and_then(|(id, charges, _)| {
-                                    (id == req.item_id && charges >= 1).then_some(charges)
-                                })
-                        };
-                        let Some(start_avail_charges) = start_avail_charges else {
-                            send_sector0_to_player(
-                                &mut packets,
-                                sender_session,
-                                &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
-                                    session_id: 0,
-                                    status: ACK_REJECTED_INVALID_ITEM,
-                                    required_steps: 0,
-                                    completed_steps: 0,
-                                }),
-                            );
-                            continue;
-                        };
-
-                        let zone = from_proto_zone(req.zone);
-                        let (target_ref, target_state_clone) = match req.target_kind {
-                            0 => (TargetRef::SelfPlayer(sender_net_id), Some(med.0.clone())),
-                            1 => {
-                                let Some(&t_ent) = entity_by_net.get(&req.target_id) else {
-                                    send_sector0_to_player(
-                                        &mut packets,
-                                        sender_session,
-                                        &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
-                                            session_id: 0,
-                                            status: ACK_REJECTED_INVALID_ITEM,
-                                            required_steps: 0,
-                                            completed_steps: 0,
-                                        }),
-                                    );
-                                    continue;
-                                };
-                                let Ok((_, _, _, t_tf, _, _, t_med, _, _, _)) = players.get(t_ent)
-                                else {
-                                    continue;
-                                };
-                                if (t_tf.translation - sender_pos).length() > ALLY_TREAT_MAX_DIST_M
-                                {
-                                    send_sector0_to_player(
-                                        &mut packets,
-                                        sender_session,
-                                        &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
-                                            session_id: 0,
-                                            status: ACK_REJECTED_OUT_OF_RANGE,
-                                            required_steps: 0,
-                                            completed_steps: 0,
-                                        }),
-                                    );
-                                    continue;
-                                }
-                                (TargetRef::AllyPlayer(req.target_id), Some(t_med.0.clone()))
-                            }
-                            2 => {
-                                let Some((_, npc)) =
-                                    npcs.iter().find(|(_, n)| n.npc_id == req.target_id)
-                                else {
-                                    send_sector0_to_player(
-                                        &mut packets,
-                                        sender_session,
-                                        &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
-                                            session_id: 0,
-                                            status: ACK_REJECTED_INVALID_ITEM,
-                                            required_steps: 0,
-                                            completed_steps: 0,
-                                        }),
-                                    );
-                                    continue;
-                                };
-                                if (glam::DVec3::new(sender_pos.x, sender_pos.y, sender_pos.z)
-                                    - npc.pos)
-                                    .length()
-                                    > ALLY_TREAT_MAX_DIST_M
-                                {
-                                    send_sector0_to_player(
-                                        &mut packets,
-                                        sender_session,
-                                        &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
-                                            session_id: 0,
-                                            status: ACK_REJECTED_OUT_OF_RANGE,
-                                            required_steps: 0,
-                                            completed_steps: 0,
-                                        }),
-                                    );
-                                    continue;
-                                }
-                                (
-                                    TargetRef::RagdollNpc(req.target_id),
-                                    Some(npc.medical.clone()),
-                                )
-                            }
-                            _ => (TargetRef::RagdollNpc(req.target_id), None),
-                        };
-                        let Some(target_state) = target_state_clone else {
-                            send_sector0_to_player(
-                                &mut packets,
-                                sender_session,
-                                &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
-                                    session_id: 0,
-                                    status: ACK_REJECTED_INVALID_ITEM,
-                                    required_steps: 0,
-                                    completed_steps: 0,
-                                }),
-                            );
-                            continue;
-                        };
-
-                        let now = runtime.sim_time_s;
-                        match runtime.ledger.start_session(
-                            sender_net_id,
-                            &sender_med_clone,
-                            target_ref,
-                            &target_state,
-                            zone,
-                            req.wound_id,
-                            item_kind,
-                            req.item_slot,
-                            cab_ctx,
-                            now,
-                        ) {
-                            Ok(sess) => {
-                                if start_avail_charges < required_min_charges(sess.mode) {
-                                    let _ = runtime.ledger.release_medic(sender_net_id);
-                                    send_sector0_to_player(
-                                        &mut packets,
-                                        sender_session,
-                                        &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
-                                            session_id: 0,
-                                            status: ACK_REJECTED_INVALID_ITEM,
-                                            required_steps: 0,
-                                            completed_steps: 0,
-                                        }),
-                                    );
-                                    continue;
-                                }
-                                send_sector0_to_player(
-                                    &mut packets,
-                                    sender_session,
-                                    &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
-                                        session_id: sess.session_id,
-                                        status: ACK_ACCEPTED,
-                                        required_steps: sess.required_steps,
-                                        completed_steps: sess.completed_steps,
-                                    }),
-                                );
-                                let anim = anim_kind_for_session(target_ref, item_kind);
-                                runtime.set_peer_visual(
-                                    sender_net_id,
-                                    anim,
-                                    req.item_id,
-                                    target_ref.target_kind_wire(),
-                                    target_ref.target_id(),
-                                    None,
-                                );
-                                let vis_msg = build_peer_visual_msg(
-                                    sender_net_id,
-                                    &med.0,
-                                    sender_posture,
-                                    runtime.peer_visuals.get(&sender_net_id),
-                                );
-                                broadcast_peer_visual_within_range(
-                                    &mut packets,
-                                    sender_pos,
-                                    &peer_positions,
-                                    &vis_msg,
-                                );
-                            }
-                            Err(reason) => {
-                                send_sector0_to_player(
-                                    &mut packets,
-                                    sender_session,
-                                    &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
-                                        session_id: 0,
-                                        status: reject_reason_to_ack(reason),
-                                        required_steps: 0,
-                                        completed_steps: 0,
-                                    }),
-                                );
-                            }
-                        }
-                    }
+                    2 => send_medical_ack(
+                        &mut packets,
+                        sender_session,
+                        0,
+                        ACK_REJECTED_INVALID_ITEM,
+                        0,
+                    ),
                     _ => {}
                 }
             }
-            ClientMessage::MedicalActionCommit(commit) => {
-                let Some(step_kind) = StepCommitKind::from_wire(commit.step_kind) else {
-                    send_sector0_to_player(
-                        &mut packets,
-                        sender_session,
-                        &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
-                            session_id: commit.session_id,
-                            status: ACK_REJECTED_INVALID_ITEM,
-                            required_steps: 0,
-                            completed_steps: 0,
-                        }),
-                    );
-                    continue;
-                };
-                let Some(active_sess) = runtime.ledger.session(commit.session_id).copied() else {
-                    send_sector0_to_player(
-                        &mut packets,
-                        sender_session,
-                        &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
-                            session_id: commit.session_id,
-                            status: ACK_REJECTED_INVALID_ITEM,
-                            required_steps: 0,
-                            completed_steps: 0,
-                        }),
-                    );
-                    continue;
-                };
-                if active_sess.medic_id != sender_net_id {
+            // Legacy step packets cannot create, advance, or interrupt a hold.
+            ClientMessage::MedicalActionCommit(_) => {}
+            ClientMessage::MedicalHold(req) => {
+                if req.action != 0 {
+                    if let Some(h) = runtime.holds.get_mut(&sender_net_id)
+                        && h.request_id == req.request_id
+                    {
+                        if req.action == 2 {
+                            h.released = true;
+                        } else {
+                            h.pulse = Some(h.pulse.unwrap_or_default().max(req.pulse));
+                        }
+                    }
                     continue;
                 }
-                let Ok((
-                    _,
-                    _,
-                    sender_gm,
-                    sender_tf,
-                    _,
-                    _,
-                    sender_med,
-                    sender_posture,
-                    sender_occ,
-                    sender_slots,
-                )) = players.get(sender_entity)
+                if req.request_id == 0
+                    || runtime
+                        .last_hold_request
+                        .get(&sender_net_id)
+                        .is_some_and(|&last| (req.request_id.wrapping_sub(last) as i32) <= 0)
+                {
+                    continue;
+                }
+                runtime
+                    .last_hold_request
+                    .insert(sender_net_id, req.request_id);
+                let Ok((_, _, gm, tf, _, _, med, posture, occ, slots)) = players.get(sender_entity)
                 else {
                     continue;
                 };
-                let sender_pos = sender_tf.translation;
-                let sender_posture_val = *sender_posture;
-                let (_, cab_hazard) = resolve_cab_context(sender_occ, &vehicles, &catalog);
-                if sender_med.0.life_state != LifeState::Alive
-                    || sender_posture_val.is_immobilized()
-                    || cab_hazard
+                let sender_pos = tf.translation;
+                // A fresh press immediately following a release may share the same tick.
+                if runtime
+                    .holds
+                    .get(&sender_net_id)
+                    .is_some_and(|h| h.released)
+                    && let Some(h) = runtime.holds.remove(&sender_net_id)
                 {
-                    let _ = runtime.ledger.release_medic(sender_net_id);
-                    send_sector0_to_player(
+                    runtime
+                        .ledger
+                        .cancel_session(h.session.session_id, sender_net_id);
+                    send_medical_ack(
                         &mut packets,
                         sender_session,
-                        &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
-                            session_id: commit.session_id,
-                            status: ACK_CANCELLED,
-                            required_steps: active_sess.required_steps,
-                            completed_steps: active_sess.completed_steps,
-                        }),
+                        h.session.session_id,
+                        ACK_CANCELLED,
+                        0,
                     );
-                    continue;
+                    h.broadcast(
+                        &mut packets,
+                        sender_pos,
+                        &peer_positions,
+                        runtime.sync_tick,
+                        2,
+                    );
+                    runtime.clear_peer_visual(sender_net_id);
                 }
-
-                // Resolve target (Self, AllyPlayer, or RagdollNpc) and stage its `PlayerMedicalState`.
-                enum CommitTarget {
-                    Player {
-                        entity: Entity,
-                        session: PlayerSession,
-                        net_id: u32,
-                        posture: PlayerPostureState,
-                        dead_s: f32,
-                    },
-                    Npc {
-                        entity: Entity,
-                        npc_id: u32,
-                    },
-                }
-                let (commit_target, mut staged_state) = match active_sess.target {
-                    TargetRef::SelfPlayer(_) => {
-                        let Ok((_, t_own, _, _, _, t_kin, t_med, t_pos, _, _)) =
-                            players.get(sender_entity)
-                        else {
-                            continue;
-                        };
-                        (
-                            CommitTarget::Player {
-                                entity: sender_entity,
-                                session: t_own.0,
-                                net_id: player_network_id(t_own.0) as u32,
-                                posture: *t_pos,
-                                dead_s: t_kin.dead_elapsed_s,
-                            },
-                            t_med.0.clone(),
-                        )
+                let begin = || {
+                    use SessionRejectReason::*;
+                    if posture.is_immobilized()
+                        || matches!(gm, Some(PlayerGameMode(GameMode::Spectator)))
+                        || runtime.holds.contains_key(&sender_net_id)
+                    {
+                        return Err(TargetBusy);
                     }
-                    TargetRef::AllyPlayer(tid) => {
-                        let Some(&ent) = entity_by_net.get(&tid) else {
-                            let _ = runtime.ledger.release_medic(sender_net_id);
-                            continue;
-                        };
-                        let Ok((_, t_own, _, t_tf, _, t_kin, t_med, t_pos, _, _)) =
-                            players.get(ent)
-                        else {
-                            continue;
-                        };
-                        if (t_tf.translation - sender_pos).length() > ALLY_TREAT_MAX_DIST_M {
-                            let _ = runtime.ledger.release_medic(sender_net_id);
-                            send_sector0_to_player(
-                                &mut packets,
-                                sender_session,
-                                &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
-                                    session_id: commit.session_id,
-                                    status: ACK_REJECTED_OUT_OF_RANGE,
-                                    required_steps: active_sess.required_steps,
-                                    completed_steps: active_sess.completed_steps,
-                                }),
-                            );
-                            continue;
-                        }
-                        (
-                            CommitTarget::Player {
-                                entity: ent,
-                                session: t_own.0,
-                                net_id: player_network_id(t_own.0) as u32,
-                                posture: *t_pos,
-                                dead_s: t_kin.dead_elapsed_s,
-                            },
-                            t_med.0.clone(),
-                        )
+                    let (cab, hazard) = resolve_cab_context(occ, &vehicles, &catalog);
+                    if hazard {
+                        return Err(CabCramped);
                     }
-                    TargetRef::RagdollNpc(nid) => {
-                        let Some((n_ent, npc)) = npcs.iter().find(|(_, n)| n.npc_id == nid) else {
-                            let _ = runtime.ledger.release_medic(sender_net_id);
-                            continue;
-                        };
-                        if (glam::DVec3::new(sender_pos.x, sender_pos.y, sender_pos.z) - npc.pos)
-                            .length()
-                            > ALLY_TREAT_MAX_DIST_M
-                        {
-                            let _ = runtime.ledger.release_medic(sender_net_id);
-                            send_sector0_to_player(
-                                &mut packets,
-                                sender_session,
-                                &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
-                                    session_id: commit.session_id,
-                                    status: ACK_REJECTED_OUT_OF_RANGE,
-                                    required_steps: active_sess.required_steps,
-                                    completed_steps: active_sess.completed_steps,
-                                }),
-                            );
-                            continue;
-                        }
-                        (
-                            CommitTarget::Npc {
-                                entity: n_ent,
-                                npc_id: nid,
-                            },
-                            npc.medical.clone(),
-                        )
-                    }
+                    let held = held_medical_item(
+                        slots.ok_or(InvalidItemOrTarget)?,
+                        inv.selected
+                            .get(sender_entity)
+                            .map_err(|_| InvalidItemOrTarget)?,
+                        &inv.custom_data,
+                        &inv.counts,
+                    )
+                    .filter(|item| {
+                        item.slot == req.item_slot
+                            && med_item_id_from_kind(item.kind) == req.item_id
+                    })
+                    .ok_or(InvalidItemOrTarget)?;
+                    let target = match req.target_kind {
+                        0 => TargetRef::SelfPlayer(sender_net_id),
+                        1 => TargetRef::AllyPlayer(req.target_id),
+                        2 => TargetRef::RagdollNpc(req.target_id),
+                        _ => return Err(InvalidItemOrTarget),
+                    };
+                    let (_, state) = nearby_treatment_target(
+                        target,
+                        sender_pos,
+                        &players,
+                        &entity_by_net,
+                        &npcs,
+                    )
+                    .ok_or(OutOfRange)?;
+                    Ok((target, state, held, cab))
                 };
-
-                // Validate available item charges before committing step.
-                // Blister packs consume real cells even in Creative so pills visibly disappear.
-                let sender_creative = is_invulnerable_gamemode(sender_gm);
-                let expected_id = crate::medical_items::med_item_id_from_kind(active_sess.item);
-                let enforce_slot_charges =
-                    !sender_creative || step_kind == StepCommitKind::BlisterTake;
-                let avail_charges = if !enforce_slot_charges {
-                    u16::MAX
-                } else {
-                    sender_slots
-                        .and_then(|s| {
-                            read_slot_medical_item(
-                                s,
-                                u16::from(active_sess.item_slot),
-                                &inv.custom_data,
-                            )
-                        })
-                        .filter(|(id, _, _)| *id == expected_id)
-                        .map_or(0, |(_, charges, _)| charges)
-                };
-                if avail_charges == 0 {
-                    send_sector0_to_player(
+                let result = begin().and_then(|(target, state, held, cab)| {
+                    let tick = runtime.sync_tick;
+                    runtime.ledger.start_hold(
+                        sender_net_id,
+                        &med.0,
+                        target,
+                        &state,
+                        req.zone.map(from_proto_zone),
+                        held,
+                        cab,
+                        tick,
+                    )
+                });
+                match result {
+                    Ok(session) => {
+                        let hold = PendingHold {
+                            session,
+                            request_id: req.request_id,
+                            pulse: None,
+                            released: false,
+                        };
+                        send_medical_ack(
+                            &mut packets,
+                            sender_session,
+                            session.session_id,
+                            ACK_ACCEPTED,
+                            session.required_steps,
+                        );
+                        runtime.set_peer_visual(
+                            sender_net_id,
+                            anim_kind_for_session(session.target, session.item),
+                            req.item_id,
+                            session.target.target_kind_wire(),
+                            session.target.target_id(),
+                            None,
+                        );
+                        let vis = build_peer_visual_msg(
+                            sender_net_id,
+                            &med.0,
+                            *posture,
+                            runtime.peer_visuals.get(&sender_net_id),
+                        );
+                        broadcast_peer_visual_within_range(
+                            &mut packets,
+                            sender_pos,
+                            &peer_positions,
+                            &vis,
+                        );
+                        hold.broadcast(
+                            &mut packets,
+                            sender_pos,
+                            &peer_positions,
+                            runtime.sync_tick,
+                            0,
+                        );
+                        runtime.holds.insert(sender_net_id, hold);
+                    }
+                    Err(reason) => send_medical_ack(
                         &mut packets,
                         sender_session,
-                        &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
-                            session_id: commit.session_id,
-                            status: ACK_REJECTED_INVALID_ITEM,
-                            required_steps: active_sess.required_steps,
-                            completed_steps: active_sess.completed_steps,
-                        }),
-                    );
-                    continue;
-                }
-
-                let now = runtime.sim_time_s;
-                let mut ledger_clone = runtime.ledger.clone();
-                let res = ledger_clone.commit_step(
-                    commit.session_id,
-                    sender_net_id,
-                    &mut staged_state,
-                    step_kind,
-                    commit.step_index,
-                    commit.param_u8,
-                    now,
-                );
-                match res {
-                    Ok(outcome) => {
-                        let charges_needed = match outcome {
-                            SessionCommitOutcome::StepProgress {
-                                consume_charges, ..
-                            }
-                            | SessionCommitOutcome::Completed { consume_charges } => {
-                                consume_charges
-                            }
-                        };
-                        if enforce_slot_charges && charges_needed > avail_charges {
-                            let _ = runtime.ledger.release_medic(sender_net_id);
-                            if runtime.clear_peer_visual(sender_net_id)
-                                && let Ok((_, _, _, s_tf, _, _, s_med, s_posture, _, _)) =
-                                    players.get(sender_entity)
-                            {
-                                let vis = build_peer_visual_msg(
-                                    sender_net_id,
-                                    &s_med.0,
-                                    *s_posture,
-                                    runtime.peer_visuals.get(&sender_net_id),
-                                );
-                                broadcast_peer_visual_within_range(
-                                    &mut packets,
-                                    s_tf.translation,
-                                    &peer_positions,
-                                    &vis,
-                                );
-                            }
-                            send_sector0_to_player(
-                                &mut packets,
-                                sender_session,
-                                &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
-                                    session_id: commit.session_id,
-                                    status: ACK_REJECTED_INVALID_ITEM,
-                                    required_steps: active_sess.required_steps,
-                                    completed_steps: active_sess.completed_steps,
-                                }),
-                            );
-                            continue;
-                        }
-                        let should_consume_charges = charges_needed > 0 && enforce_slot_charges;
-                        if should_consume_charges {
-                            let Ok((_, _, gm_ref, s_tf, _, _, s_med, s_posture, _, slots_ref)) =
-                                players.get(sender_entity)
-                            else {
-                                continue;
-                            };
-                            let Some(slots_ref) = slots_ref else {
-                                continue;
-                            };
-                            let taken_blister_mask = if step_kind == StepCommitKind::BlisterTake {
-                                decode_blister_param(commit.param_u8).and_then(|(_, m)| m)
-                            } else {
-                                None
-                            };
-                            let consumed = consume_slot_charges(
-                                sender_entity,
-                                u16::from(active_sess.item_slot),
-                                charges_needed,
-                                taken_blister_mask,
-                                slots_ref,
-                                gm_ref,
-                                &inv.custom_data,
-                                &inv.counts,
-                                inv.table.as_deref(),
-                                vanilla_present,
-                                fallback_src,
-                                &mut commands,
-                            );
-                            if !consumed {
-                                let _ = runtime.ledger.release_medic(sender_net_id);
-                                if runtime.clear_peer_visual(sender_net_id) {
-                                    let vis = build_peer_visual_msg(
-                                        sender_net_id,
-                                        &s_med.0,
-                                        *s_posture,
-                                        runtime.peer_visuals.get(&sender_net_id),
-                                    );
-                                    broadcast_peer_visual_within_range(
-                                        &mut packets,
-                                        s_tf.translation,
-                                        &peer_positions,
-                                        &vis,
-                                    );
-                                }
-                                send_sector0_to_player(
-                                    &mut packets,
-                                    sender_session,
-                                    &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
-                                        session_id: commit.session_id,
-                                        status: ACK_REJECTED_INVALID_ITEM,
-                                        required_steps: active_sess.required_steps,
-                                        completed_steps: active_sess.completed_steps,
-                                    }),
-                                );
-                                continue;
-                            }
-                        }
-
-                        // Commit ledger & staged target medical state.
-                        runtime.ledger = ledger_clone;
-                        let (ack_status, comp_steps, req_steps, finished) = match outcome {
-                            SessionCommitOutcome::StepProgress {
-                                completed_steps,
-                                required_steps,
-                                ..
-                            } => (ACK_STEP_OK, completed_steps, required_steps, false),
-                            SessionCommitOutcome::Completed { .. } => (
-                                ACK_COMPLETED,
-                                active_sess.required_steps,
-                                active_sess.required_steps,
-                                true,
-                            ),
-                        };
-                        send_sector0_to_player(
-                            &mut packets,
-                            sender_session,
-                            &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
-                                session_id: commit.session_id,
-                                status: ack_status,
-                                required_steps: req_steps,
-                                completed_steps: comp_steps,
-                            }),
-                        );
-                        match commit_target {
-                            CommitTarget::Player {
-                                entity: target_entity,
-                                session: target_session,
-                                net_id: target_net_id,
-                                posture: target_posture_val,
-                                dead_s: target_dead_s,
-                            } => {
-                                if let Ok((_, _, _, _, _, _, mut t_med, _, _, _)) =
-                                    players.get_mut(target_entity)
-                                {
-                                    t_med.0 = staged_state.clone();
-                                }
-                                broadcast_sector0(
-                                    &mut packets,
-                                    all_sessions.iter().copied(),
-                                    &ServerMessage::MedicalState(build_medical_state_msg(
-                                        target_net_id,
-                                        &staged_state,
-                                    )),
-                                );
-                                send_sector0_to_player(
-                                    &mut packets,
-                                    target_session,
-                                    &ServerMessage::MedicalDetailedState(build_detailed_state_msg(
-                                        target_net_id,
-                                        &staged_state,
-                                        target_posture_val,
-                                        target_dead_s,
-                                    )),
-                                );
-                                if target_entity != sender_entity {
-                                    send_sector0_to_player(
-                                        &mut packets,
-                                        sender_session,
-                                        &ServerMessage::MedicalInspectSnapshot(
-                                            build_inspect_snapshot_msg(
-                                                1,
-                                                target_net_id,
-                                                &staged_state,
-                                            ),
-                                        ),
-                                    );
-                                    if finished {
-                                        let t_vis = build_peer_visual_msg(
-                                            target_net_id,
-                                            &staged_state,
-                                            target_posture_val,
-                                            runtime.peer_visuals.get(&target_net_id),
-                                        );
-                                        broadcast_peer_visual_within_range(
-                                            &mut packets,
-                                            sender_pos,
-                                            &peer_positions,
-                                            &t_vis,
-                                        );
-                                    }
-                                }
-                            }
-                            CommitTarget::Npc {
-                                entity: npc_entity,
-                                npc_id,
-                            } => {
-                                if let Ok((_, mut npc)) = npcs.get_mut(npc_entity) {
-                                    let was_downed = npc.npc_is_downed();
-                                    npc.medical = staged_state.clone();
-                                    if was_downed && npc.medical.life_state == LifeState::Alive {
-                                        npc.get_up_timer_s = 0.0;
-                                        npc.posture = NpcPosture::Standing;
-                                        npc.anim_progress = 0.0;
-                                        npc.vel = glam::Vec3::ZERO;
-                                        npc.bump_event();
-                                    } else {
-                                        npc.sync_posture_from_medical();
-                                    }
-                                }
-                                send_sector0_to_player(
-                                    &mut packets,
-                                    sender_session,
-                                    &ServerMessage::MedicalInspectSnapshot(
-                                        build_inspect_snapshot_msg(2, npc_id, &staged_state),
-                                    ),
-                                );
-                            }
-                        }
-                        if finished {
-                            let post_visual = if active_sess.item.is_blister() {
-                                runtime.set_peer_visual(
-                                    sender_net_id,
-                                    ANIM_SELF_PILLS,
-                                    expected_id,
-                                    0,
-                                    sender_net_id,
-                                    Some(1.8),
-                                );
-                                true
-                            } else if active_sess.item.is_syringe() {
-                                runtime.set_peer_visual(
-                                    sender_net_id,
-                                    ANIM_SELF_INJECT,
-                                    expected_id,
-                                    active_sess.target.target_kind_wire(),
-                                    active_sess.target.target_id(),
-                                    Some(1.9),
-                                );
-                                true
-                            } else {
-                                runtime.clear_peer_visual(sender_net_id)
-                            };
-                            if post_visual
-                                && let Ok((_, _, _, _, _, _, s_med, s_pos, _, _)) =
-                                    players.get(sender_entity)
-                            {
-                                let vis_msg = build_peer_visual_msg(
-                                    sender_net_id,
-                                    &s_med.0,
-                                    *s_pos,
-                                    runtime.peer_visuals.get(&sender_net_id),
-                                );
-                                broadcast_peer_visual_within_range(
-                                    &mut packets,
-                                    sender_pos,
-                                    &peer_positions,
-                                    &vis_msg,
-                                );
-                            }
-                        }
-                    }
-                    Err(reason) => {
-                        send_sector0_to_player(
-                            &mut packets,
-                            sender_session,
-                            &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
-                                session_id: commit.session_id,
-                                status: reject_reason_to_ack(reason),
-                                required_steps: active_sess.required_steps,
-                                completed_steps: active_sess.completed_steps,
-                            }),
-                        );
-                    }
+                        0,
+                        reject_reason_to_ack(reason),
+                        0,
+                    ),
                 }
             }
             ClientMessage::ProvisionConsumeAction(prov) => {
@@ -2260,10 +2109,15 @@ pub(crate) fn step_medical_simulation(
     let mut dirty_players: Vec<Entity> = Vec::new();
     let mut dirty_visuals: Vec<Entity> = Vec::new();
 
+    runtime
+        .last_hold_request
+        .retain(|id, _| entity_by_net.contains_key(id));
     // 0) Expire timed peer animations (vomit bend, quick pills/inject) and prune expired vocal cooldowns.
     let now_s = runtime.sim_time_s;
     if runtime.sync_tick.is_multiple_of(200) {
-        runtime.vocal_cooldowns_s.retain(|_, &mut next_t| next_t > now_s);
+        runtime
+            .vocal_cooldowns_s
+            .retain(|_, &mut next_t| next_t > now_s);
     }
     let expired_visual_ids: Vec<u32> = runtime
         .peer_visuals
@@ -2409,7 +2263,11 @@ pub(crate) fn step_medical_simulation(
         if let Some((hit_zone, mat_tag)) = armor_impact_mat
             && ev.cause != DamageCause::Fire
         {
-            let impact_y = if hit_zone == BodyZone::Head { 1.62 } else { 1.22 };
+            let impact_y = if hit_zone == BodyZone::Head {
+                1.62
+            } else {
+                1.22
+            };
             let impact_pos = [actor_pos.x, actor_pos.y + impact_y, actor_pos.z];
             let msg = ServerMessage::ArmorImpactEvent(ArmorImpactEventMsg {
                 target_entity_id: net_id,
@@ -2434,7 +2292,11 @@ pub(crate) fn step_medical_simulation(
         if med.0.life_state != LifeState::Dead && total_damage >= 2.0 {
             let new_frac_count: usize = med.0.zones.iter().filter(|z| z.fractured).count();
             let (vocal_kind, interval_s, intensity) = if ev.cause == DamageCause::Fire {
-                (VOCAL_PAIN_BURN, 1.80, (total_damage / 16.0).clamp(0.55, 1.0))
+                (
+                    VOCAL_PAIN_BURN,
+                    1.80,
+                    (total_damage / 16.0).clamp(0.55, 1.0),
+                )
             } else if new_frac_count > prev_frac_count
                 || (ev.cause == DamageCause::Fall && total_damage >= 8.0)
             {
@@ -2483,19 +2345,31 @@ pub(crate) fn step_medical_simulation(
 
         // Direct medical events (including the local QA command) have no
         // projectile visual event. Never replay a hit on a respawned player.
-        if ev.cause == DamageCause::Ballistic && ev.ballistic_wound.is_none()
-            && armor_impact_mat.is_none() && ev.damage > 0.0
+        if ev.cause == DamageCause::Ballistic
+            && ev.ballistic_wound.is_none()
+            && armor_impact_mat.is_none()
+            && ev.damage > 0.0
         {
             let target = if prev_life == LifeState::Dead {
-                pending_corpses.get(&net_id).or_else(|| {
-                    corpses.iter().map(|(_, c)| c).filter(|c| c.owner_entity_id == net_id)
-                        .max_by_key(|c| c.corpse_id)
-                }).map(|c| c.corpse_id)
+                pending_corpses
+                    .get(&net_id)
+                    .or_else(|| {
+                        corpses
+                            .iter()
+                            .map(|(_, c)| c)
+                            .filter(|c| c.owner_entity_id == net_id)
+                            .max_by_key(|c| c.corpse_id)
+                    })
+                    .map(|c| c.corpse_id)
             } else {
                 (med.0.life_state != LifeState::Dead).then_some(0)
             };
             if let Some(id) = target {
-                broadcast_sector0(&mut packets, sessions.iter().copied(), &impact_cue(net_id, id, 0, ev.hit));
+                broadcast_sector0(
+                    &mut packets,
+                    sessions.iter().copied(),
+                    &impact_cue(net_id, id, 0, ev.hit),
+                );
             }
         }
         if let Some(kind) = outcome.ragdoll {
@@ -2764,6 +2638,9 @@ pub(crate) fn step_medical_simulation(
                     let horiz_mps = horiz_dist / f64::from(dt);
                     if horiz_mps >= SPRINT_DETECT_SPEED_MPS {
                         activity = ActivityLevel::Sprint;
+                        if let Some(h) = runtime.holds.get_mut(&net_id) {
+                            h.released = true;
+                        }
                         if apply_blacked_leg_sprint_tick(&mut med.0, dt)
                             && !dirty_players.contains(&entity)
                         {
@@ -3127,6 +3004,15 @@ pub(crate) fn step_medical_simulation(
         }
     }
 
+    // Send persistent layers to observers entering range after a completed treatment.
+    if periodic_sync {
+        for (entity, _, _, _, _, _, med, _, _, _) in &players {
+            if med.0.zones.iter().any(|z| z.dressings_mask != 0) && !dirty_visuals.contains(&entity)
+            {
+                dirty_visuals.push(entity);
+            }
+        }
+    }
     for entity in dirty_visuals {
         if let Ok((_, owner, _, tf, _, _, med, posture, _, _)) = players.get(entity) {
             let net_id = player_network_id(owner.0) as u32;

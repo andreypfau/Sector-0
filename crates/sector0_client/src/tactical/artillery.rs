@@ -1125,7 +1125,7 @@ pub fn build_artillery_bar_buttons(
     let raw_w: f32 = items.iter().map(|i| i.5).sum::<f32>()
         + gap * (items.len().saturating_sub(1) as f32)
         + 24.0;
-    let max_bar_w = (w - 28.0).max(400.0);
+    let max_bar_w = (w - 28.0).max(1.0);
     let scale = (max_bar_w / raw_w).min(1.0);
     let bar_w = (raw_w * scale).min(max_bar_w);
     let bar_x = (w - bar_w) * 0.5;
@@ -1729,7 +1729,7 @@ pub fn poll_artillery_controls(
     let (viewport_px, cursor_px) = window_q
         .iter()
         .next()
-        .map(|w| (Vec2::new(w.width(), w.height()), w.cursor_position()))
+        .map(|w| (w.physical_size().as_vec2(), w.physical_cursor_position()))
         .unwrap_or((Vec2::new(1280.0, 720.0), None));
     arty.last_cursor_px = cursor_px;
 
