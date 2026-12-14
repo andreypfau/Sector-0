@@ -1,4 +1,5 @@
 mod join_clock;
+mod teleport;
 
 use std::borrow::Cow;
 
@@ -50,6 +51,7 @@ impl Plugin for Sector0NetBridgePlugin {
             }
         }
         add_dimension_scoped_plugin(app, self.clone(), |sub_app| {
+            teleport::install(sub_app);
             sub_app.add_message::<Sector0ClientPacket>();
             sub_app.add_observer(on_serverbound_custom_payload);
         });
