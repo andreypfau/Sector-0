@@ -203,6 +203,10 @@ impl RadioEwState {
         self.ui.display(self.ptt_active, time)
     }
 
+    pub(crate) fn cab_powered(&self, id: u32) -> bool {
+        self.ui.cabs.get(&id).is_some_and(|s| s.tune.power)
+    }
+
     pub(crate) fn inspection_pose(&self) -> Option<super::radio_ui::model::Pose> {
         self.ui.pose()
     }

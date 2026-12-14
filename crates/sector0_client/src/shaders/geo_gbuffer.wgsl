@@ -1,7 +1,9 @@
 struct GeoFrameUniforms {
     clip_from_relative: mat4x4<f32>,
     prev_clip_from_relative: mat4x4<f32>,
-    sun_dir: vec4<f32>,
+    sun_dir: vec4<f32>, // xyz sun, w rain
+    eye_day: vec4<f32>,
+    cab: vec4<u32>,
 };
 
 struct GeoInstanceGpu {
@@ -76,7 +78,8 @@ fn vs_main(v: VertexIn, @builtin(instance_index) inst_idx: u32) -> VertexOut {
     let inst = instances[inst_idx];
     var out: VertexOut;
     // R = 0 is reserved for native, already face-shaded mcrs entities.
-    out.material_class = select(1.0, 0.25, (inst.info.w >> 24u) == 0x81u);
+    let seated = frame.cab.y != 0u && frame.cab.x == inst.info.w;
+    out.material_class = select(select(1.0, 0.75, seated), 0.25, (inst.info.w >> 24u) == 0x81u);
     out.trail = 1.0;
     if (v.deco_bit < -1) {
         out.trail = max(0.0, -inst.light_heat.w) * select(0.19, 0.39, v.deco_bit == -2);
@@ -120,6 +123,82 @@ fn skip_trail(p: vec2<f32>, opacity: f32) -> bool {
     let q = vec2<u32>(p);
     let grid = array<u32, 16>(0,8,2,10,12,4,14,6,3,11,1,9,15,7,13,5);
     return f32(grid[(q.x & 3u) + 4u * (q.y & 3u)]) + 0.5 > 16.0 * opacity;
+}
+
+
+struct GlassVarying {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) normal: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) eye: vec3<f32>,
+    @location(3) sky: f32,
+    @location(4) pane_m: vec2<f32>,
+};
+
+@vertex
+fn vs_glass(v: VertexIn, @builtin(instance_index) index: u32) -> GlassVarying {
+    let inst = instances[index];
+    let bone = bones[inst.info.x + v.bone_idx];
+    let world = inst.hull_from_model * (bone * vec4<f32>(v.pos, 1.0));
+    var out: GlassVarying;
+    out.clip_pos = frame.clip_from_relative * world;
+    out.normal = normalize((inst.hull_normal_mat * (bone * vec4<f32>(v.normal, 0.0))).xyz);
+    out.uv = v.uv;
+    out.eye = frame.eye_day.xyz - world.xyz;
+    out.pane_m = vec2<f32>(select(v.pos.x, v.pos.z, abs(v.normal.x) > 0.5), -v.pos.y);
+    out.sky = clamp(inst.light_heat.y / 240., 0., 1.);
+    return out;
+}
+
+// Droplets are anchored to the pane in the model's coordinates. The head
+// moves past them. Only a few larger droplets slowly slide down at a time.
+fn glass_rain(plane: vec2<f32>, t: f32, intensity: f32) -> vec2<f32> {
+    let pos = plane * vec2<f32>(27.0, 15.0);
+    let cell = bitcast<vec2<u32>>(vec2<i32>(floor(pos)));
+    var h = (cell.x * 1597334677u) ^ (cell.y * 3812015801u);
+    h = (h ^ (h >> 16u)) * 2246822519u;
+    h = h ^ (h >> 13u);
+    let seed = vec3<f32>(vec3<u32>(h, h >> 8u, h >> 16u) & vec3<u32>(255u)) / 255.0;
+    let life = fract(t * (0.21 + 0.24 * seed.z) + seed.y);
+    let active_drop = smoothstep(0.0, 0.13, life) * (1.0 - smoothstep(0.76, 1.0, life))
+        * smoothstep(0.0, 0.24, intensity - seed.z);
+    let path = smoothstep(0.39, 0.92, life) * smoothstep(0.51, 0.92, seed.x);
+    let middle = vec2<f32>(0.14 + 0.72 * seed.x, 0.13 + 0.23 * seed.y + 0.51 * path);
+    let rel = (fract(pos) - middle) * vec2<f32>(1.0, 1.8);
+    let radius = 0.041 + seed.y * 0.041 + path * 0.025;
+    let head = 1.0 - smoothstep(radius - 0.024, radius + 0.022, length(rel));
+    let tail = (1.0 - smoothstep(0.012, 0.039, abs(rel.x)))
+        * smoothstep(-0.88 * path - 0.05, 0.0, rel.y) * (1.0 - step(0.0, rel.y));
+    return vec2<f32>(active_drop * max(head, tail * 0.28 * path),
+        smoothstep(-0.022, 0.01, rel.x * 0.4 - rel.y));
+}
+
+// Only the inner face of each pane contributes. Preserve the authored pixel
+// glints, but let the scene, rain and sun remain visible through those pixels.
+@fragment
+fn fs_glass(i: GlassVarying) -> @location(0) vec4<f32> {
+    let texel = textureSample(model_tex, model_sampler, i.uv);
+    let eye = normalize(i.eye);
+    let facing = dot(eye, i.normal);
+    if (facing <= 0.) { discard; }
+    let fresnel = pow(1.0 - clamp(facing, 0., 1.), 3.0);
+    let sky = i.sky * frame.eye_day.w;
+    let sun = max(dot(-eye, normalize(frame.sun_dir.xyz)), 0.);
+    let highlight = pow(sun, 32.) * (1. - frame.sun_dir.w) * sky;
+    let streak = texel.a * (0.50 + texel.g * 0.65);
+    let color = mix(vec3<f32>(0.016,0.026,0.045), vec3<f32>(0.21,0.32,0.43), sky)
+        * (0.74 + 0.26 * texel.a + fresnel * 0.24)
+        + vec3<f32>(0.43,0.32,0.18) * highlight;
+    let strength = 0.030 + 0.10 * streak + 0.13 * fresnel + 0.052 * highlight
+        + frame.sun_dir.w * (0.018 + 0.04 * streak);
+    let rain = bitcast<f32>(frame.cab.w);
+    if (rain > 0.01) {
+        let bead = glass_rain(i.pane_m, bitcast<f32>(frame.cab.z), rain);
+        let glint = mix(vec3<f32>(0.022,0.030,0.045), vec3<f32>(0.71,0.84,0.96), sky);
+        let reflected = mix(color, glint * bead.y, bead.x);
+        return vec4<f32>(reflected, strength + 0.32 * bead.x);
+    }
+    return vec4<f32>(color, strength);
 }
 
 @fragment

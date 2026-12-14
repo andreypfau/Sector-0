@@ -3,6 +3,7 @@ mod diagnostics;
 pub use diagnostics::PoseProbe;
 mod cab;
 mod fx;
+mod glazing;
 pub(crate) use fx::FxSockets;
 mod fall;
 pub(crate) use fall::Bodies as PlayerBodies;
@@ -61,6 +62,8 @@ pub struct GeoFrameUniforms {
     pub clip_from_relative: [[f32; 4]; 4],
     pub prev_clip_from_relative: [[f32; 4]; 4],
     pub sun_dir: [f32; 4],
+    pub eye_day: [f32; 4],
+    pub cab: [u32; 4],
 }
 
 #[repr(C)]
@@ -124,6 +127,7 @@ pub struct GpuGeoAsset {
     pub vertex_buffer: wgpu::Buffer,
     pub index_buffer: wgpu::Buffer,
     pub index_count: u32,
+    pub opaque_count: u32,
     pub texture_bind_group: wgpu::BindGroup,
     pub baked: BakedGeoMesh,
     pub roles: VehicleBoneRoles,
@@ -186,6 +190,7 @@ pub(crate) struct ExtractedGeoFrame {
 #[derive(Resource)]
 pub(crate) struct GeoGBufferPipelines {
     gbuffer_pipeline: wgpu::RenderPipeline,
+    glass_pipeline: wgpu::RenderPipeline,
     forward_pipeline: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     frame_bgl: wgpu::BindGroupLayout,
     shader: wgpu::ShaderModule,
@@ -426,6 +431,10 @@ impl Plugin for Sector0GeoGBufferPlugin {
                 Core3d,
                 (
                     draw_geo_gbuffer.in_set(WorldPass::Entities),
+                    glazing::draw
+                        .in_set(Core3dSystems::MainPass)
+                        .after(super::vfx_pass::run_vfx_pass)
+                        .before(super::post_chain::run_post_chain),
                     draw_geo_forward_off
                         .in_set(Core3dSystems::MainPass)
                         .after(WorldPass::Forward)
@@ -1158,6 +1167,7 @@ fn create_geo_registry(device: &wgpu::Device) -> (GpuGeoRegistry, GeoGBufferPipe
         },
         GeoGBufferPipelines {
             gbuffer_pipeline,
+            glass_pipeline: glazing::pipeline(device, &pipeline_layout, &shader),
             forward_pipeline: None,
             frame_bgl,
             shader,
@@ -1309,6 +1319,9 @@ fn load_geo_asset(
         Ok(img) => img.to_rgba8(),
         Err(_) => image::RgbaImage::from_pixel(4, 4, image::Rgba([95, 108, 72, 255])),
     };
+    let opaque = spec
+        .as_ref()
+        .map(|def| glazing::partition(&mut baked, &model, def));
     let mut asset = upload_geo_asset(
         device,
         queue,
@@ -1319,6 +1332,9 @@ fn load_geo_asset(
         roles,
         rgba,
     )?;
+    if let Some(opaque) = opaque {
+        asset.opaque_count = opaque as u32;
+    }
     if let Some(id) = spec_id.strip_prefix("weapon:") {
         asset.clips = crate::infantry::anim::load_weapon_animation_set(assets_root, id);
     } else if let Some(kind) = spec_id
@@ -1428,6 +1444,7 @@ fn upload_geo_asset(
         vertex_buffer,
         index_buffer,
         index_count: baked.indices.len() as u32,
+        opaque_count: baked.indices.len() as u32,
         texture_bind_group,
         baked,
         roles,
@@ -1438,7 +1455,10 @@ fn prepare_geo_gpu_buffers(
     mut commands: Commands,
     extracted: Res<ExtractedGeoFrame>,
     frame_view: Option<Res<FrameView>>,
-    sky: Option<Res<ExtractedSky>>,
+    (env, sky): (
+        Option<Res<super::hdr_lighting::ExtractedHdrEnv>>,
+        Option<Res<ExtractedSky>>,
+    ),
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     registry_opt: Option<ResMut<GpuGeoRegistry>>,
@@ -1492,12 +1512,22 @@ fn prepare_geo_gpu_buffers(
 
     let clip_from_rel = Mat4::from_cols_array(&frame_view.clip_from_relative.to_cols_array());
     let prev_clip = reg.prev_clip_from_rel.unwrap_or(clip_from_rel);
+    let day = sky.as_deref().map_or(1., |sky| {
+        super::atmosphere::field_daylight(sky.uniform.angles[0], sky.uniform.sky_light[3])
+    });
     let frame_u = GeoFrameUniforms {
         clip_from_relative: clip_from_rel.to_cols_array_2d(),
         prev_clip_from_relative: prev_clip.to_cols_array_2d(),
         sun_dir: super::shadow_pass::compute_sky_light_dir(sky.as_deref())
-            .extend(0.)
+            .extend(env.as_ref().map_or(0., |e| e.cab_rain()))
             .to_array(),
+        eye_day: [
+            frame_view.camera_offset.x,
+            frame_view.camera_offset.y,
+            frame_view.camera_offset.z,
+            day,
+        ],
+        cab: env.as_ref().map_or([0; 4], |e| e.cab_frame()),
     };
     wgpu_queue.write_buffer(&reg.frame_buffer, 0, bytemuck::bytes_of(&frame_u));
     reg.prev_clip_from_rel = Some(clip_from_rel);
@@ -1640,12 +1670,38 @@ fn prepare_geo_gpu_buffers(
     reg.batches = batches;
 }
 
+fn frame_binding(
+    device: &wgpu::Device,
+    pipes: &GeoGBufferPipelines,
+    reg: &GpuGeoRegistry,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("sector0_geo_frame_bg"),
+        layout: &pipes.frame_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: reg.frame_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: reg.instances_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: reg.bones_buffer.as_entire_binding(),
+            },
+        ],
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_geo_gbuffer(
     mut commands: Commands,
     view: ViewQuery<&ViewDepthStencilTexture>,
     extracted: Res<ExtractedGeoFrame>,
     frame: Option<Res<DeferredFrame>>,
+    env: Option<Res<super::hdr_lighting::ExtractedHdrEnv>>,
     registry: Option<Res<GpuGeoRegistry>>,
     pipes: Option<Res<GeoGBufferPipelines>>,
     heat_opt: Option<ResMut<EntityHeatTarget>>,
@@ -1713,24 +1769,7 @@ pub(crate) fn draw_geo_gbuffer(
         }),
     ];
 
-    let frame_bg = wgpu_dev.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("sector0_geo_frame_bg"),
-        layout: &pipes.frame_bgl,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: reg.frame_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: reg.instances_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: reg.bones_buffer.as_entire_binding(),
-            },
-        ],
-    });
+    let frame_bg = frame_binding(wgpu_dev, &pipes, &reg);
 
     let gpu_time = details.begin(wgpu_dev, "geometry");
     let mut pass = ctx
@@ -1752,6 +1791,7 @@ pub(crate) fn draw_geo_gbuffer(
         return;
     }
 
+    let cab_id = env.as_ref().and_then(|env| env.cab_vehicle());
     pass.set_pipeline(&pipes.gbuffer_pipeline);
     pass.set_bind_group(0, &frame_bg, &[]);
     for batch in &reg.batches {
@@ -1765,8 +1805,13 @@ pub(crate) fn draw_geo_gbuffer(
         pass.set_bind_group(1, &asset.texture_bind_group, &[]);
         pass.set_vertex_buffer(0, asset.vertex_buffer.slice(..));
         pass.set_index_buffer(asset.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        let count = if cab_id == Some(batch.caster_id) {
+            asset.opaque_count
+        } else {
+            asset.index_count
+        };
         pass.draw_indexed(
-            0..asset.index_count,
+            0..count,
             0,
             batch.instance_index..(batch.instance_index + 1),
         );
@@ -1805,24 +1850,7 @@ pub(crate) fn draw_geo_forward_off(
         return;
     };
 
-    let frame_bg = wgpu_dev.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("sector0_geo_forward_bg"),
-        layout: &pipes.frame_bgl,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: reg.frame_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: reg.instances_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: reg.bones_buffer.as_entire_binding(),
-            },
-        ],
-    });
+    let frame_bg = frame_binding(wgpu_dev, &pipes, &reg);
 
     let gpu_time = details.begin(wgpu_dev, "geometry_forward");
     let mut pass = ctx

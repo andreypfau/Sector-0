@@ -1449,7 +1449,7 @@ fn raster_shadow_atlas(
                 pass.set_vertex_buffer(0, asset.vertex_buffer.slice(..));
                 pass.set_index_buffer(asset.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(
-                    0..asset.index_count,
+                    0..asset.opaque_count,
                     0,
                     batch.instance_index..(batch.instance_index + 1),
                 );

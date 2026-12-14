@@ -53,6 +53,20 @@ impl Roofs {
     }
 }
 
+/// Rain on the driver's window must stop under the same roofs as world rain.
+pub(in crate::render) fn camera_sheltered(main: &bevy::render::MainWorld) -> bool {
+    let (Some(roofs), Some(origin)) = (
+        main.get_resource::<Roofs>(),
+        main.get_resource::<CameraOrigin>(),
+    ) else {
+        return false;
+    };
+    let p = origin.section.as_dvec3() * 16. + origin.offset.as_dvec3();
+    roofs
+        .surface_at(p.x.floor() as i32, p.z.floor() as i32)
+        .is_some_and(|s| f64::from(s.top) > p.y)
+}
+
 /// Evaluates precipitation kind for a single column at `eval_y` from real session biome climate.
 /// Falls back to Rain when biome or climate registry data is unknown/unavailable so a stray snow
 /// or ice block never flips a whole region to snow.

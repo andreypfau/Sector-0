@@ -1,3 +1,5 @@
+mod cabin;
+
 use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
 use bevy::prelude::*;
 use bevy::render::render_asset::RenderAssets;
@@ -32,6 +34,7 @@ struct HdrLightingUniforms {
     stars: [f32; 4],
     cover: [f32; 4],
     moon: [f32; 4],
+    cab: cabin::CabLight,
 }
 
 /// Fade before the rectangular edge of the streamed world in either palette.
@@ -89,6 +92,7 @@ pub(crate) struct ExtractedHdrEnv {
     config: Sector0RenderConfig,
     wetness: f32,
     rain: f32,
+    pane_rain: f32,
     blizzard_haze: f32,
     time_sec: f32,
     cam_world_y: f32,
@@ -98,6 +102,7 @@ pub(crate) struct ExtractedHdrEnv {
     view_distance_chunks: f32,
     tactical_overhead_active: bool,
     live_feed: bool,
+    cab: Option<(u32, cabin::CabLight)>,
     stars: [f32; 4],
 }
 
@@ -113,9 +118,29 @@ pub(crate) struct HdrLightingPipeline {
 pub struct Sector0HdrLightingPlugin;
 
 impl ExtractedHdrEnv {
+    pub(super) fn cab_vehicle(&self) -> Option<u32> {
+        self.cab.map(|(id, _)| id)
+    }
+
+    pub(super) fn pane_drops(&self) -> f32 {
+        self.pane_rain.clamp(0., 1.)
+    }
+
+    pub(super) fn cab_frame(&self) -> [u32; 4] {
+        let Some(id) = self.cab_vehicle() else {
+            return [0; 4];
+        };
+        [id, 1, self.time_sec.to_bits(), self.pane_drops().to_bits()]
+    }
+
+    pub(super) fn cab_rain(&self) -> f32 {
+        self.rain.clamp(0., 1.)
+    }
+
     fn read_atmosphere(&mut self, atm: &Sector0AtmosphereState) {
         self.wetness = atm.wetness;
         self.rain = atm.rain_level;
+        self.pane_rain = atm.liquid_precipitation();
         self.blizzard_haze = atm.blizzard_haze;
         self.ground_mist_base_y = atm.ground_mist_base_y;
         self.combat_haze = atm.combat_haze;
@@ -200,6 +225,10 @@ fn extract_hdr_env(main: Res<MainWorld>, mut extracted: ResMut<ExtractedHdrEnv>)
     }
     if let Some(atm) = main.get_resource::<Sector0AtmosphereState>() {
         extracted.read_atmosphere(atm);
+    }
+    extracted.cab = cabin::extract(&main, &extracted);
+    if extracted.cab.is_some() && super::vfx_pass::rain::camera_sheltered(&main) {
+        extracted.pane_rain = 0.;
     }
     if let Some(origin) = main.get_resource::<CameraOrigin>() {
         extracted.cam_world_y = (origin.section.y * 16) as f32 + origin.offset.y;
@@ -538,6 +567,7 @@ pub(crate) fn run_hdr_lighting(
 
     let u = HdrLightingUniforms {
         stars: env.stars,
+        cab: env.cab.map(|(_, c)| c).unwrap_or_default(),
         cover,
         moon,
         relative_from_clip: rel_from_clip.to_cols_array_2d(),
@@ -706,6 +736,28 @@ mod tests {
         mode = cfg;
         mode.optics = OpticsMode::FlirWhiteHot;
         assert!(night_sky(&mode, angles, 0.).is_none());
+    }
+
+    #[test]
+    fn droplets_on_cabin_glass_follow_local_rain_not_snow_or_global_weather() {
+        let mut sky = Sector0AtmosphereState::default();
+        let mut env = ExtractedHdrEnv::default();
+        for (rain, cover, snow, expected) in [
+            (0., 1., 0., 0.),
+            (1., 1., 0., 1.),
+            (1., 0., 0., 0.),
+            (1., 1., 1., 0.),
+            (0.8, 0.5, 0., 0.4),
+        ] {
+            sky.set_rain_cover_target(cover);
+            sky.set_snow_cover_target(snow);
+            for _ in 0..65 {
+                sky.step(0.1, rain, 0., None);
+                env.read_atmosphere(&sky);
+            }
+            assert!((env.pane_drops() - expected).abs() < 0.001);
+            assert!((env.cab_rain() - rain).abs() < 0.001);
+        }
     }
 
     #[test]

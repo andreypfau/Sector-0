@@ -11,6 +11,10 @@ struct HdrLightingUniforms {
     stars: vec4<f32>,              // rotation, star brightness and quality
     cover: vec4<f32>,              // camera xz with cloud drift, height above camera, range
     moon: vec4<f32>,               // moon direction
+    cab_eye: vec4<f32>,            // relative to panel, 0 inactive, 1 dark, 2 amber, 3 green
+    cab_x: vec4<f32>,              // local axes in world coordinates, panel X
+    cab_y: vec4<f32>,              // panel half width
+    cab_z: vec4<f32>,              // panel half height
 };
 
 struct ShadowAtlasUniforms {
@@ -411,6 +415,71 @@ fn night_emission(uv: vec2<f32>) -> vec3<f32> {
     return field * (6.0 * sky * clear_sky(ray));
 }
 
+// The basis vectors rotate world deltas, so looking around or crossing a
+// section boundary never moves the window light across the instruments.
+fn cab_local(v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(dot(v, u.cab_x.xyz), dot(v, u.cab_y.xyz), dot(v, u.cab_z.xyz));
+}
+
+fn cabin_lighting(
+    hdr: vec3<f32>, albedo: vec3<f32>, n: vec3<f32>, to_cam: vec3<f32>,
+    sun_dir: vec3<f32>, sky: f32, day: f32, rain: f32, character: bool,
+) -> vec3<f32> {
+    let p = u.cab_eye.xyz - cab_local(to_cam);
+    // p is relative to the radio, cabin is centred on the chassis instead.
+    let x = p.x + u.cab_x.w;
+    let edge = (1.0 - smoothstep(0.94,1.10,abs(x)))
+        * (1.0 - smoothstep(0.82,1.00,abs(p.y)))
+        * smoothstep(-0.34,-0.13,p.z) * (1.0-smoothstep(0.87,1.18,p.z));
+    if (edge < 0.001) { return hdr; }
+    let normal = cab_local(n);
+    let sunlight = cab_local(sun_dir);
+    let height = smoothstep(-0.66, 0.24, p.y);
+    let dash = 1.0 - smoothstep(0.16, 0.91, p.z);
+    let side = smoothstep(0.05, 0.90, abs(x));
+    let sun_side = clamp(0.5 + 0.5 * sunlight.x * x, 0.0, 1.0);
+    let side_window = side * (0.28 + 0.55 * sun_side) * (0.7 + 0.3 * normal.x * sign(x));
+    let windscreen = dash * (0.60 - 0.28 * normal.z) * (0.85 - 0.35 * sunlight.z);
+    let diffuse = (0.18 + 0.82 * height) * (0.24 + 0.76 * (windscreen + side_window))
+        * (0.62 + 0.38 * max(normal.y,0.0));
+    let exposure = sky * sky * (1.0 - 0.27 * rain);
+    let sky_tint = mix(vec3<f32>(0.11,0.154,0.21), vec3<f32>(0.86,0.95,1.04), day);
+    let warm = max(0.0,1.0 - abs(day-0.42) * 2.4) * (1.0 - rain);
+    let bounce = sky_tint + vec3<f32>(0.23,0.095,0.015) * warm;
+    let view = normalize(to_cam);
+    let rim = pow(1.0 - clamp(abs(dot(view,n)),0.0,1.0), 2.0);
+    // Soft daylight on cloth. Matte dashboard panels also pick up a dim
+    // reflection of the wide sky, strongest on their more oblique facets.
+    let material = select(0.012, 0.002, character);
+    let veil = material * (0.54 + 1.40 * rim + 0.53 * max(normal.y,0.0) + 0.62 * (1.0 - day));
+    var lit = hdr + exposure * diffuse * bounce * (albedo * 0.82 + vec3<f32>(veil));
+    // Rubber and matte plastic pick up the sky even at night. Keep it
+    // directional and attenuate it below the dashboard and under roofs.
+    if (!character) {
+        let moon = (1.0 - day) * (1.0 - day) * exposure * height;
+        let reflection = 0.60 + 0.27 * max(normal.y,0.0) + 0.55 * rim;
+        lit += vec3<f32>(0.0016,0.0025,0.0038) * moon * reflection;
+    }
+    let panel_extent = vec2<f32>(u.cab_y.w,u.cab_z.w);
+    let on_panel = all(abs(p.xy) < panel_extent) && abs(p.z) < 0.074;
+    let powered = u.cab_eye.w > 1.5;
+    if (on_panel && !character) {
+        // Use the physical panel bounds and its own coloured pixels. A painted
+        // bezel remains dark. The luminous face follows the actual power state.
+        let color = max(albedo.r,albedo.g) - albedo.b;
+        let face = smoothstep(0.01,0.25, normal.z);
+        let emit = smoothstep(0.045,0.13,color) * select(1.0, mix(0.42, 1.0, face), powered);
+        let lamp = albedo * (0.55 + 0.18 * (1.0 - day));
+        lit = mix(lit, select(lit * 0.12, max(lit, lamp), powered), emit);
+    }
+    if (powered) {
+        let accent = select(vec3<f32>(1.0,0.42,0.11),vec3<f32>(0.16,1.0,0.38), u.cab_eye.w > 2.5);
+        let falloff = 1.0 - smoothstep(0.07,0.44,length(p * vec3<f32>(0.80,1.4,1.0)));
+        lit += accent * (albedo + vec3<f32>(0.045)) * falloff * falloff * (0.15 - 0.11 * day);
+    }
+    return mix(hdr, lit, edge);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let dims = vec2<i32>(i32(u.viewport_tiles.x), i32(u.viewport_tiles.y));
@@ -565,6 +634,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let damp = select(1.0, 1.0 - 0.18 * up_wet, field && !character);
     var hdr = albedo * damp * ((skylight + equipment_fill + direct) * moon + block_glow)
         + u.sun_color_day.rgb * sun_spec * gloss;
+
+    // Restrict the localized fill to the seated hull and nearby avatars.
+    if (u.cab_eye.w > 0.5 && dist_cam < 2.8 && light_gb.a < 0.5
+        && light_gb.r > 0.125 && light_gb.r < 0.90) {
+        hdr = cabin_lighting(hdr, albedo, n, to_cam, sun_dir, sky_light, day_factor, rain, character);
+    }
 
     // Accumulate dynamic lights (tiled compute list on MEDIUM/HIGH, direct loop on LOW).
     let total_lights = u.light_flags.x;

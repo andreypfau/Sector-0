@@ -371,6 +371,11 @@ impl Sector0AtmosphereState {
         };
     }
 
+    pub(super) fn liquid_precipitation(&self) -> f32 {
+        // The coverage fractions already exclude snowy and dry columns.
+        self.rain_level * self.rain_cover_target.min(1.0 - self.snow_cover)
+    }
+
     pub fn set_rain_cover_target(&mut self, target: f32) {
         self.rain_cover_target = if target.is_finite() {
             target.clamp(0.0, 1.0)
