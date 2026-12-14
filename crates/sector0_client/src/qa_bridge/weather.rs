@@ -10,6 +10,7 @@ pub(super) struct WeatherFrame {
     frame: u64,
     total: usize,
     omitted: usize,
+    min_snow_y: Option<f64>,
     flakes: usize,
     blowing: usize,
     rain: usize,
@@ -30,6 +31,10 @@ impl WeatherProbe {
             ..WeatherFrame::default()
         };
         for p in particles.iter().take(MAX_PARTICLES) {
+            if matches!(p.kind, ParticleKind::Snow) {
+                let [_, y, _] = p.pos_world;
+                frame.min_snow_y = Some(frame.min_snow_y.map_or(y, |lo| lo.min(y)));
+            }
             match p.kind {
                 ParticleKind::Snow if p.soft_fade > 0.05 => frame.blowing += 1,
                 ParticleKind::Snow => frame.flakes += 1,

@@ -1,4 +1,4 @@
-//! Debug-only fixtures. Set before starting a separate, unadvertised flat world.
+//! Debug-only fixtures. Use a separate, unadvertised world. Clouds require a flat world.
 //! No commands or client packets can enable these. Never used by release builds.
 use crate::net_bridge::environment::Subscriber;
 use crate::vehicle_plugin::{NextIds, SmokeCloudEntry, SmokeClouds};
@@ -21,6 +21,13 @@ impl Config {
         announce: Option<&str>,
         clouds: Option<&str>,
     ) -> Self {
+        // An ordinary biome and terrain generator, but the same loopback-only sockets.
+        if enabled == Some("climate") && announce == Some("false") {
+            return Self {
+                local: true,
+                clouds: 0,
+            };
+        }
         if enabled != Some("1") || preset != Some("flat") || announce != Some("false") {
             return Self::default();
         }
@@ -97,6 +104,15 @@ pub(crate) fn preview(
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn climate_audits_use_loopback_and_never_receive_flat_world_fixtures() {
+        for preset in [Some("normal"), Some("flat"), None] {
+            let qa = Config::new(Some("climate"), preset, Some("false"), Some("12"));
+            assert!(qa.bind_ip(Ipv4Addr::UNSPECIFIED.into()).is_loopback());
+            assert_eq!(qa.clouds, 0);
+        }
+    }
 
     #[test]
     fn qa_world_is_explicit_flat_local_only_and_cannot_reconfigure_normal_play() {

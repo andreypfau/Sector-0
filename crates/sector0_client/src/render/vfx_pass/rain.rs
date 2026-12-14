@@ -29,6 +29,7 @@ pub(super) struct Roofs {
     tiles: HashMap<ColumnPos, Tile>,
     filled_sections: HashSet<SectionPos>,
     climate_gen: u64,
+    motion: Motion,
     sky_light: bool,
 }
 
@@ -38,6 +39,7 @@ impl Default for Roofs {
             tiles: HashMap::new(),
             filled_sections: HashSet::new(),
             climate_gen: 0,
+            motion: Motion::default(),
             sky_light: true,
         }
     }
@@ -209,12 +211,21 @@ pub(super) fn refresh(
     dimension: Query<&CurrentDimension>,
     mut atmosphere: ResMut<super::Sector0AtmosphereState>,
     mut roofs: ResMut<Roofs>,
+    time: Option<Res<Time>>,
 ) {
+    if let Some(time) = time {
+        roofs
+            .motion
+            .advance(time.delta_secs_f64(), atmosphere.thunder_level);
+        roofs.motion.elapsed = time.elapsed_secs_f64();
+    }
     for change in changes.read() {
         match *change {
             ColumnChange::Arrived(p, _) | ColumnChange::Departed(p, _) => {
                 roofs.tiles.remove(&p);
-                roofs.filled_sections.retain(|sp| sp.x != p.x || sp.z != p.z);
+                roofs
+                    .filled_sections
+                    .retain(|sp| sp.x != p.x || sp.z != p.z);
             }
             ColumnChange::Reblocked(p, _) => {
                 roofs
@@ -313,6 +324,105 @@ fn hash(x: i32, z: i32) -> u32 {
     h ^ (h >> 16)
 }
 
+// The mean drift is an integral of weather over *frame intervals*.
+// Advect two infinite world lattices at different speeds, never re-seed
+// on a camera section change or multiply a live gust by session age.
+#[derive(Clone, Copy, Default)]
+struct Motion {
+    elapsed: f64,
+    wind_sec: f64,
+    airborne: f64,
+    blowing: f64,
+    extra_fall: f64,
+}
+
+impl Motion {
+    fn advance(&mut self, dt: f64, storm: f32) {
+        if dt <= 0. || !dt.is_finite() || !storm.is_finite() {
+            return;
+        }
+        let storm = f64::from(storm.clamp(0., 1.));
+        let base = 0.59 * (1. + 3.2 * storm);
+        self.airborne += dt * base * (0.45 + 0.55 * storm);
+        self.blowing += dt * base * 1.45;
+        self.extra_fall += dt * 1.25 * storm;
+    }
+
+    #[cfg(test)]
+    fn steady(elapsed: f64, storm: f32) -> Self {
+        let mut motion = Self {
+            elapsed,
+            wind_sec: crate::render::wind::seconds(None, 0., elapsed),
+            ..default()
+        };
+        motion.advance(elapsed, storm);
+        motion
+    }
+
+    fn phase(self, x: f64, z: f64) -> f64 {
+        // Match the travelling canopy wave before reducing to f32, including
+        // in negative coordinates and far from the origin.
+        ((x * 4. + z * 3.).rem_euclid(128.) * (std::f64::consts::TAU / 128.)) - 1.65 * self.wind_sec
+    }
+}
+
+// Shifting exactly one cell changes the enumerated source index, not its
+// seed. Adjacent camera disks see the same particles in their common area.
+#[derive(Clone, Copy)]
+struct Lattice {
+    east: f64,
+    south: f64,
+    shift_x: i32,
+    shift_z: i32,
+    scale: f64,
+}
+
+impl Lattice {
+    fn new(travel: f64, scale: f64) -> Self {
+        let east = travel * 0.8;
+        let south = travel * 0.6;
+        Self {
+            east: east - east.round(),
+            south: south - south.round(),
+            shift_x: east.round() as i64 as i32,
+            shift_z: south.round() as i64 as i32,
+            scale,
+        }
+    }
+
+    fn at(self, x: i32, z: i32, low: bool, motion: Motion) -> Option<Stream> {
+        let sx = x.wrapping_sub(self.shift_x);
+        let sz = z.wrapping_sub(self.shift_z);
+        if low && (sx ^ sz) & 1 != 0 {
+            return None;
+        }
+        let seed = hash(sx, sz);
+        let x = f64::from(x) + self.east + 0.12 + f64::from(sample(seed, 0)) * 0.76;
+        let z = f64::from(z) + self.south + 0.12 + f64::from(sample(seed, 8)) * 0.76;
+        let (sine, cosine) = motion.phase(x, z).sin_cos();
+        // A bounded ripple along the mean flow. The canopy gust is a
+        // sine; its integral at a fixed point is cosine / frequency.
+        let gust_offset = self.scale * (0.20 / 1.65) * cosine;
+        Some(Stream {
+            seed,
+            wx: x + 0.8 * gust_offset,
+            wz: z + 0.6 * gust_offset,
+            speed: (self.scale * (0.59 + 0.20 * sine)) as f32,
+        })
+    }
+}
+
+struct Stream {
+    seed: u32,
+    wx: f64,
+    wz: f64,
+    speed: f32,
+}
+
+fn sample(seed: u32, bits: u32) -> f32 {
+    ((seed >> bits) & 255) as f32 / 255.
+}
+
 pub(super) fn emit(world: &World, out: &mut ExtractedVfx) {
     if !out.config.sun_rays_and_weather
         || out.rain_level <= 0.02
@@ -337,8 +447,13 @@ pub(super) fn emit(world: &World, out: &mut ExtractedVfx) {
         return;
     }
     let cell = center.floor().as_ivec3();
+    let motion = Motion {
+        wind_sec: crate::render::wind::clock(world),
+        ..roofs.motion
+    };
     emit_disk(
         out,
+        motion,
         center,
         cell,
         radius,
@@ -352,6 +467,7 @@ pub(super) fn emit(world: &World, out: &mut ExtractedVfx) {
 #[allow(clippy::too_many_arguments)]
 fn emit_disk(
     out: &mut ExtractedVfx,
+    motion: Motion,
     center: bevy::math::DVec3,
     cell: IVec3,
     radius: i32,
@@ -380,7 +496,7 @@ fn emit_disk(
             if let Some((surface, precip)) = precip_at(x, z) {
                 match precip {
                     PrecipitationKind::Rain => {
-                        streaks(out, center, x, z, surface, radius as f32);
+                        streaks(out, motion, center, x, z, surface, radius as f32);
                     }
                     PrecipitationKind::Snow => any_snow = true,
                     PrecipitationKind::None => {}
@@ -391,26 +507,22 @@ fn emit_disk(
     if !any_snow {
         return;
     }
-    for dz in -radius..=radius {
-        for dx in -radius..=radius {
-            if dx * dx + dz * dz > radius * radius {
+    let layers = SnowLayers::new(motion, out.thunder_level, radius as f32, low);
+    // Enumerate a small padded source disk. Wind offsets and the cell's
+    // jitter can move particles into view from just outside the eye disk.
+    let extent = radius + 3;
+    for dz in -extent..=extent {
+        for dx in -extent..=extent {
+            if dx * dx + dz * dz > extent * extent {
                 continue;
             }
-            emit_snow_column_with_lookup(
-                out,
-                center,
-                cell.x + dx,
-                cell.z + dz,
-                radius as f32,
-                low,
-                &precip_at,
-            );
+            layers.emit_column(out, center, cell.x + dx, cell.z + dz, &precip_at);
         }
     }
 }
 
 #[cfg(test)]
-pub(super) fn emit_snow_column(
+fn emit_snow_column(
     out: &mut ExtractedVfx,
     eye: bevy::math::DVec3,
     x: i32,
@@ -419,139 +531,188 @@ pub(super) fn emit_snow_column(
     radius: f32,
     low: bool,
 ) {
-    emit_snow_column_with_lookup(out, eye, x, z, radius, low, |_, _| {
+    let motion = Motion::steady(f64::from(out.time_sec), out.thunder_level);
+    SnowLayers::new(motion, out.thunder_level, radius, low).emit_column(out, eye, x, z, &|_, _| {
         Some((surface, PrecipitationKind::Snow))
     });
 }
 
-fn emit_snow_column_with_lookup(
-    out: &mut ExtractedVfx,
-    eye: bevy::math::DVec3,
-    x: i32,
-    z: i32,
+struct SnowLayers {
+    air: Lattice,
+    ground: Lattice,
+    motion: Motion,
     radius: f32,
     low: bool,
-    lookup: impl Fn(i32, i32) -> Option<(Surface, PrecipitationKind)>,
-) {
-    // Low preset halves snow particle density while atmosphere preserves overall blizzard visibility.
-    if low && ((x + z) & 1) != 0 {
-        return;
+    storm: f32,
+}
+
+impl SnowLayers {
+    fn new(motion: Motion, intensity: f32, radius: f32, low: bool) -> Self {
+        let storm = intensity.clamp(0., 1.);
+        let scale = 1. + 3.2 * f64::from(storm);
+        Self {
+            air: Lattice::new(motion.airborne, scale * (0.45 + 0.55 * f64::from(storm))),
+            ground: Lattice::new(motion.blowing, scale * 1.45),
+            motion,
+            radius,
+            low,
+            storm,
+        }
     }
-    let h = hash(x, z);
-    let sample = |bits: u32| ((h >> bits) & 255) as f32 / 255.0;
-    let dx = 0.12 + sample(0) * 0.76;
-    let dz = 0.12 + sample(8) * 0.76;
 
-    // Shared +X/+Z wind direction and gust phase with foliage.wgsl and rain streaks.
-    let phase_xz = (((x * 4 + z * 3) & 127) as f32) * (std::f32::consts::TAU / 128.0);
-    let gust = 0.48 + 0.40 * (phase_xz - 1.65 * out.time_sec).sin();
-    let blizzard = out.thunder_level.clamp(0.0, 1.0);
-    let lateral = (0.35 + 0.50 * gust) * (1.0 + 3.2 * blizzard);
-    let fall_speed = 1.45 + sample(16) * 0.85 + 1.25 * blizzard;
-    let period = 5.4_f32;
-    let phase = (sample(24) * period - out.time_sec * fall_speed).rem_euclid(period);
-    let y0 = eye.y as f32;
-    let first = phase + ((y0 - radius - phase) / period).ceil() * period;
-
-    let span = f64::from((radius * 2.0).max(4.0));
-    let drift_travel = f64::from(out.time_sec * lateral * (0.45 + 0.55 * blizzard));
-    let wrap_around = |raw: f64, center: f64| -> f64 {
-        let lo = center - span * 0.5;
-        lo + (raw - lo).rem_euclid(span)
-    };
-
-    for i in 0..6 {
-        let y = first + i as f32 * period;
-        if y >= y0 + radius {
-            continue;
+    fn emit_column(
+        &self,
+        out: &mut ExtractedVfx,
+        eye: bevy::math::DVec3,
+        x: i32,
+        z: i32,
+        lookup: &impl Fn(i32, i32) -> Option<(Surface, PrecipitationKind)>,
+    ) {
+        if let Some(stream) = self.air.at(x, z, self.low, self.motion) {
+            self.flakes(out, eye, stream, lookup);
         }
-        let sway_amp = 0.24 * (1.0 - 0.55 * blizzard);
-        let sway_x = (y * 0.85 + sample(0) * std::f32::consts::TAU).sin() * sway_amp;
-        let sway_z = (y * 0.72 + sample(8) * std::f32::consts::TAU).cos() * sway_amp;
-        let wx = wrap_around(
-            f64::from(x) + f64::from(dx) + 0.8 * drift_travel + f64::from(sway_x),
-            eye.x,
-        );
-        let wz = wrap_around(
-            f64::from(z) + f64::from(dz) + 0.6 * drift_travel + f64::from(sway_z),
-            eye.z,
-        );
-        let Some((live_surf, live_precip)) = lookup(wx.floor() as i32, wz.floor() as i32) else {
-            continue;
+        if self.storm > 0.15
+            && let Some(stream) = self.ground.at(x, z, self.low, self.motion)
+        {
+            self.ribbon(out, eye, stream, lookup);
+        }
+    }
+
+    fn flakes(
+        &self,
+        out: &mut ExtractedVfx,
+        eye: bevy::math::DVec3,
+        stream: Stream,
+        lookup: &impl Fn(i32, i32) -> Option<(Surface, PrecipitationKind)>,
+    ) {
+        let sample = |bits| sample(stream.seed, bits);
+        let storm = self.storm;
+        let base_fall = 1.45 + sample(16) * 0.85;
+        let fall_speed = base_fall + 1.25 * storm;
+        let period = 5.4_f64;
+        let phase = f64::from(sample(24)) * period
+            - self.motion.elapsed * f64::from(base_fall)
+            - self.motion.extra_fall;
+        let first = ((eye.y - f64::from(self.radius) - phase) / period).ceil();
+        let sway_amp = 0.24 * (1.0 - 0.55 * storm);
+        for i in 0..6 {
+            let layer = first + f64::from(i);
+            let y = phase + layer * period;
+            if y >= eye.y + f64::from(self.radius) {
+                break;
+            }
+            let sway_x = (y as f32 * 0.85 + sample(0) * std::f32::consts::TAU).sin() * sway_amp;
+            let sway_z = (y as f32 * 0.72 + sample(8) * std::f32::consts::TAU).cos() * sway_amp;
+            let wx = stream.wx + f64::from(sway_x);
+            let wz = stream.wz + f64::from(sway_z);
+            let horiz_sq = ((wx - eye.x).powi(2) + (wz - eye.z).powi(2)) as f32;
+            let dist = (horiz_sq + (y - eye.y).powi(2) as f32).sqrt();
+            if dist >= self.radius {
+                continue;
+            }
+            // The vertical layer belongs to the world, not the first visible
+            // layer at this eye height. Fade the sparse near field gradually.
+            let close = ((6.0 - horiz_sq.sqrt()) * 1.25).clamp(0., 1.);
+            let sparse = sample((layer.rem_euclid(24.) as u32 * 5) % 24)
+                < if self.low { 0.74 } else { 0.44 };
+            let visibility = if sparse { 1. - close } else { 1. };
+            let fade =
+                ((self.radius - dist) * 0.28).clamp(0., 1.) * ((dist - 0.75) * 1.35).clamp(0., 1.);
+            let opacity = 0.62 + 0.22 * storm;
+            let alpha = fade * (opacity + close * (0.86 - opacity)) * out.rain_level * visibility;
+            if alpha < 0.015 || out.particles.len() >= MAX_PARTICLES {
+                continue;
+            }
+            let small = 0.022 + 0.015 * sample(16);
+            let size = small + close * (0.052 + 0.026 * sample(8) - small);
+            let Some((surface, PrecipitationKind::Snow)) =
+                lookup(wx.floor() as i32, wz.floor() as i32)
+            else {
+                continue;
+            };
+            if y - f64::from(size) < f64::from(surface.top) {
+                continue;
+            }
+            out.particles.push(Particle {
+                pos_world: [wx, y, wz],
+                vel: [0.8 * stream.speed, -fall_speed, 0.6 * stream.speed],
+                size,
+                color_hdr: [0.95, 0.98, 1.04],
+                alpha,
+                kind: ParticleKind::Snow,
+                rot_rad: sample(24) * std::f32::consts::TAU,
+                gravity: 0.0,
+                drag: 0.0,
+                age: 0.0,
+                lifetime: 1.0,
+                grow_rate: 0.0,
+                soft_fade: 0.0,
+            });
+        }
+    }
+
+    fn ribbon(
+        &self,
+        out: &mut ExtractedVfx,
+        eye: bevy::math::DVec3,
+        stream: Stream,
+        lookup: &impl Fn(i32, i32) -> Option<(Surface, PrecipitationKind)>,
+    ) {
+        let sample = |bits| sample(stream.seed, bits);
+        let threshold = if self.low { 0.80 } else { 0.56 };
+        if sample(16) <= threshold || out.particles.len() >= MAX_PARTICLES {
+            return;
+        }
+        let wx = stream.wx;
+        let wz = stream.wz;
+        let x = wx.floor() as i32;
+        let z = wz.floor() as i32;
+        let Some((surface, PrecipitationKind::Snow)) = lookup(x, z) else {
+            return;
         };
-        if live_precip != PrecipitationKind::Snow {
-            continue;
+        let y = surface.top + 0.18 + sample(8) * 0.82;
+        let dist = (bevy::math::DVec3::new(wx, f64::from(y), wz) - eye).length() as f32;
+        let fade =
+            ((self.radius - dist) * 0.28).clamp(0.0, 1.0) * ((dist - 0.85) * 1.2).clamp(0.0, 1.0);
+        let onset = ((self.storm - 0.15) * 4.).clamp(0., 1.);
+        let alpha = fade * (0.28 + 0.34 * self.storm) * out.rain_level * onset;
+        if alpha < 0.015 {
+            return;
         }
-        let horiz_sq = ((wx - eye.x).powi(2) + (wz - eye.z).powi(2)) as f32;
-        let near = horiz_sq < 30.25; // < 5.5m: sparse large flakes; >= 5.5m: fine mid layer
-        if near && sample((i as u32 * 5) % 24) < if low { 0.74 } else { 0.44 } {
-            continue;
-        }
-        let size = if near {
-            0.052 + 0.026 * sample(8)
-        } else {
-            0.022 + 0.015 * sample(16)
-        };
-        // Strict roof/slab clipping against the live column beneath the drifting flake.
-        if y - size < live_surf.top {
-            continue;
-        }
-        let dist = (horiz_sq + (y - y0).powi(2)).sqrt();
-        let fade = ((radius - dist) * 0.28).clamp(0.0, 1.0) * ((dist - 0.75) * 1.35).clamp(0.0, 1.0);
-        let opacity = if near { 0.86 } else { 0.62 + 0.22 * blizzard };
-        let alpha = fade * opacity * out.rain_level;
-        if alpha < 0.015 || out.particles.len() >= MAX_PARTICLES {
-            continue;
+        let size = 0.052 + 0.036 * sample(0);
+        let half = 0.36 + 0.26 * sample(8);
+        // Billboards can extend beyond their centre column. Exclude ribbons
+        // straddling a roof, a wall corner or a change of precipitation.
+        let rx = f64::from(half * 0.8 + size);
+        let rz = f64::from(half * 0.6 + size);
+        for qz in (wz - rz).floor() as i32..=(wz + rz).floor() as i32 {
+            for qx in (wx - rx).floor() as i32..=(wx + rx).floor() as i32 {
+                if (qx, qz) == (x, z) {
+                    continue;
+                }
+                let Some((side, PrecipitationKind::Snow)) = lookup(qx, qz) else {
+                    return;
+                };
+                if (side.top - surface.top).abs() > 0.5 || side.top >= y - size - 0.05 {
+                    return;
+                }
+            }
         }
         out.particles.push(Particle {
             pos_world: [wx, f64::from(y), wz],
-            vel: [0.8 * lateral, -fall_speed, 0.6 * lateral],
+            vel: [0.8 * stream.speed, -0.05, 0.6 * stream.speed],
             size,
-            color_hdr: [0.95, 0.98, 1.04],
+            color_hdr: [0.82, 0.88, 0.96],
             alpha,
             kind: ParticleKind::Snow,
-            rot_rad: sample(24) * std::f32::consts::TAU,
+            rot_rad: 0.0,
             gravity: 0.0,
             drag: 0.0,
             age: 0.0,
             lifetime: 1.0,
-            grow_rate: 0.0,
-            soft_fade: 0.0,
+            grow_rate: half,
+            soft_fade: 0.18,
         });
-    }
-
-    // Blizzard ground blowing snow (позёмка) skimming exposed snowy surfaces along [0.8, 0.6].
-    if blizzard > 0.15 && sample(16) > if low { 0.80 } else { 0.56 } {
-        let blow_travel = f64::from(out.time_sec * lateral * 1.45);
-        let bwx = wrap_around(f64::from(x) + f64::from(dx) + 0.8 * blow_travel, eye.x);
-        let bwz = wrap_around(f64::from(z) + f64::from(dz) + 0.6 * blow_travel, eye.z);
-        if let Some((live_surf, live_precip)) = lookup(bwx.floor() as i32, bwz.floor() as i32)
-            && live_precip == PrecipitationKind::Snow
-        {
-            let by = live_surf.top + 0.18 + sample(8) * 0.82;
-            let horiz_sq = ((bwx - eye.x).powi(2) + (bwz - eye.z).powi(2)) as f32;
-            let dist = (horiz_sq + (by - y0).powi(2)).sqrt();
-            let fade =
-                ((radius - dist) * 0.28).clamp(0.0, 1.0) * ((dist - 0.85) * 1.2).clamp(0.0, 1.0);
-            let alpha = fade * (0.28 + 0.34 * blizzard) * out.rain_level;
-            if alpha >= 0.015 && out.particles.len() < MAX_PARTICLES {
-                out.particles.push(Particle {
-                    pos_world: [bwx, f64::from(by), bwz],
-                    vel: [0.8 * lateral, -0.05, 0.6 * lateral],
-                    size: 0.052 + 0.036 * sample(0),
-                    color_hdr: [0.82, 0.88, 0.96],
-                    alpha,
-                    kind: ParticleKind::Snow,
-                    rot_rad: 0.0,
-                    gravity: 0.0,
-                    drag: 0.0,
-                    age: 0.0,
-                    lifetime: 1.0,
-                    grow_rate: 0.36 + 0.26 * sample(8),
-                    soft_fade: 0.18,
-                });
-            }
-        }
     }
 }
 
@@ -559,6 +720,7 @@ fn emit_snow_column_with_lookup(
 // drops are visible, never their height or their speed.
 fn streaks(
     out: &mut ExtractedVfx,
+    motion: Motion,
     eye: bevy::math::DVec3,
     x: i32,
     z: i32,
@@ -574,13 +736,13 @@ fn streaks(
     let horizontal = ((wx - eye.x).powi(2) + (wz - eye.z).powi(2)) as f32;
     let speed = 10. + sample(16) * 4.;
     let period = 6.5;
-    let phase = (sample(24) * period - out.time_sec * speed).rem_euclid(period);
+    let phase = (f64::from(sample(24) * period) - motion.elapsed * f64::from(speed))
+        .rem_euclid(f64::from(period)) as f32;
     let y0 = eye.y as f32;
     let first = phase + ((y0 - radius - phase) / period).ceil() * period;
     // Same +X/+Z direction, phase domain (16 texels/block) and gust
     // frequency as foliage.wgsl. Evaluating in world space avoids camera pops.
-    let phase_xz = (((x * 4 + z * 3) & 127) as f32) * (std::f32::consts::TAU / 128.);
-    let gust = 0.48 + 0.40 * (phase_xz - 1.65 * out.time_sec).sin();
+    let gust = 0.48 + 0.40 * motion.phase(f64::from(x), f64::from(z)).sin() as f32;
     let wind = (0.045 + 0.10 * gust) * (1. + 0.35 * out.rain_level + 0.3 * out.thunder_level);
     let mut draw = |kind: ParticleKind, y: f32, size: f32, half: f32, opacity: f32| {
         let dist = (horizontal + (y - y0).powi(2)).sqrt();
@@ -645,6 +807,189 @@ mod tests {
     use super::*;
     use bevy::math::DVec3;
 
+    fn snowy_snapshot(motion: Motion, storm: f32, eye: DVec3) -> Vec<Particle> {
+        let table = BiomeClimateTable::from_test_entries(
+            vec![Some(BiomeClimate {
+                has_precipitation: true,
+                base_temperature: 0.0,
+                frozen_ocean: false,
+            })],
+            vec![Some(true)],
+        );
+        let mut out = ExtractedVfx {
+            rain_level: 1.0,
+            thunder_level: storm,
+            time_sec: motion.elapsed as f32,
+            ..default()
+        };
+        emit_disk(
+            &mut out,
+            motion,
+            eye,
+            eye.floor().as_ivec3(),
+            15,
+            false,
+            Some(&table),
+            true,
+            |_, _| {
+                Some(Surface {
+                    top: 0.,
+                    water: false,
+                    biome_id: Some(0),
+                })
+            },
+        );
+        out.particles
+    }
+
+    fn max_step(a: &[Particle], b: &[Particle], eye: DVec3, ground: bool) -> f64 {
+        // Only compare particles well inside the disk, away from the floor
+        // and the change in sprite size near the camera. Match sprite seeds
+        // and take the nearest layer instead of relying on submission order.
+        let mut matched = 0;
+        let mut missing = 0;
+        let mut worst = 0.0_f64;
+        for p in a {
+            let at = DVec3::from_array(p.pos_world);
+            let d = at - eye;
+            if (p.soft_fade > 0.05) != ground
+                || !(6.5..10.0).contains(&d.x.hypot(d.z))
+                || (!ground && !(0.3..7.5).contains(&at.y))
+            {
+                continue;
+            }
+            let step = b
+                .iter()
+                .filter(|q| {
+                    q.size == p.size && q.rot_rad == p.rot_rad && q.grow_rate == p.grow_rate
+                })
+                .map(|q| at.distance(DVec3::from_array(q.pos_world)))
+                .fold(f64::INFINITY, f64::min);
+            if step.is_finite() {
+                worst = worst.max(step);
+                matched += 1;
+            } else {
+                missing += 1;
+            }
+        }
+        if missing > 0 {
+            eprintln!(
+                "ground={ground} matched={matched}, missing={missing}, worst finite step={worst:.5}"
+            );
+        }
+        assert!(matched + missing >= 35, "too few candidate particles");
+        if missing == 0 { worst } else { f64::INFINITY }
+    }
+
+    #[test]
+    fn blizzard_frame_steps_stay_bounded_after_long_sessions_and_intensity_changes() {
+        let eye = DVec3::new(-16.01, 2.0, 15.99);
+        let mut max = 0.0_f64;
+        for t in [600.0, 86_400.0] {
+            let motion = Motion::steady(t, 0.8);
+            let a = snowy_snapshot(motion, 0.8, eye);
+            for storm in [0.8, 0.81] {
+                let mut next = motion;
+                next.advance(1. / 60., storm);
+                next.elapsed += 1. / 60.;
+                next.wind_sec = crate::render::wind::seconds(None, 0., next.elapsed);
+                let b = snowy_snapshot(next, storm, eye);
+                let flakes = max_step(&a, &b, eye, false);
+                let ground = max_step(&a, &b, eye, true);
+                eprintln!(
+                    "t={t} storm={storm} max step in 1/60 s: flakes={flakes:.5}, ground={ground:.5}"
+                );
+                max = max.max(flakes).max(ground);
+            }
+        }
+        assert!(max < 0.1, "snow teleported {max:.5} blocks between frames");
+    }
+
+    #[test]
+    fn snow_seeds_in_view_do_not_depend_on_the_camera_section_or_disk_origin() {
+        let eye = DVec3::new(-16.01, -0.01, 15.99);
+        let motion = Motion::steady(600., 1.);
+        let a = snowy_snapshot(motion, 1., eye);
+        let b = snowy_snapshot(motion, 1., eye + DVec3::splat(0.02));
+        for ground in [false, true] {
+            let movement = max_step(&a, &b, eye, ground);
+            assert!(movement < 1e-6, "camera jump moved snow by {movement:.6}");
+        }
+    }
+
+    #[test]
+    fn wrapped_world_wind_and_local_motion_stay_continuous_across_refresh_rates() {
+        let eye = DVec3::new(29_998_960.0, 2.0, -29_998_960.0);
+        let mut start = Motion::steady(86_400., 1.);
+        start.wind_sec = 40. * std::f64::consts::PI - 0.002;
+        let a = snowy_snapshot(start, 1., eye);
+        for hz in [30, 60, 144] {
+            let dt = 1. / f64::from(hz);
+            let mut motion = start;
+            motion.advance(dt, 1.);
+            motion.elapsed += dt;
+            motion.wind_sec = crate::render::wind::seconds(None, 0., start.wind_sec + dt);
+            let b = snowy_snapshot(motion, 1., eye);
+            for ground in [false, true] {
+                let speed = max_step(&a, &b, eye, ground) / dt;
+                assert!(
+                    (1.0..5.5).contains(&speed),
+                    "hz={hz}, ground={ground}, speed={speed}"
+                );
+            }
+            for _ in 1..hz {
+                motion.advance(dt, 1.);
+            }
+            assert!((motion.airborne - start.airborne - 0.59 * 4.2).abs() < 1e-7);
+            assert!((motion.blowing - start.blowing - 0.59 * 4.2 * 1.45).abs() < 1e-7);
+            assert!((motion.extra_fall - start.extra_fall - 1.25).abs() < 1e-7);
+        }
+    }
+
+    #[test]
+    fn drifting_snow_ribbons_never_cross_a_roof_corner_or_warm_biome_edge() {
+        let mut out = ExtractedVfx {
+            rain_level: 1.,
+            thunder_level: 1.,
+            ..default()
+        };
+        let layers = SnowLayers::new(Motion::steady(600., 1.), 1., 15., false);
+        let eye = DVec3::new(0., 2., 0.);
+        let lookup = |x, z| {
+            Some((
+                Surface {
+                    top: if x >= 0 && z >= 0 { 6. } else { 0. },
+                    water: false,
+                    biome_id: None,
+                },
+                if z < -3 {
+                    PrecipitationKind::Rain
+                } else {
+                    PrecipitationKind::Snow
+                },
+            ))
+        };
+        for x in -12..=12 {
+            for z in -12..=12 {
+                layers.emit_column(&mut out, eye, x, z, &lookup);
+            }
+        }
+        let mut count = 0;
+        for p in out.particles.iter().filter(|p| p.soft_fade > 0.05) {
+            let [x, y, z] = p.pos_world;
+            let rx = f64::from(0.8 * p.grow_rate);
+            let rz = f64::from(0.6 * p.grow_rate);
+            assert!(z - rz >= -3.);
+            if y < 6. {
+                assert!(x + rx < 0. || z + rz < 0.);
+            } else {
+                assert!(x - rx >= 0. && z - rz >= 0.);
+            }
+            count += 1;
+        }
+        assert!(count > 40);
+    }
+
     #[test]
     fn roofs_clip_whole_streaks_and_only_the_exposed_surface_splashes() {
         for water in [true, false] {
@@ -656,6 +1001,7 @@ mod tests {
                 out.time_sec = i as f32 / 60.;
                 streaks(
                     &mut out,
+                    Motion::steady(f64::from(i) / 60., 0.),
                     DVec3::new(-16., 1., 0.),
                     -17,
                     -2,
@@ -688,6 +1034,7 @@ mod tests {
             };
             streaks(
                 &mut out,
+                Motion::steady(f64::from(time), 0.),
                 DVec3::new(0., 2., 4.),
                 0,
                 1,
@@ -724,6 +1071,7 @@ mod tests {
             };
             streaks(
                 &mut out,
+                Motion::steady(f64::from(t), 0.),
                 DVec3::new(0., eye_y, 4.),
                 0,
                 1,
@@ -817,20 +1165,32 @@ mod tests {
             .collect();
         assert!(!mid_avg.is_empty());
         let mid_mean = mid_avg.iter().sum::<f32>() / mid_avg.len() as f32;
-        assert!(near_max > mid_mean * 1.4, "near_max={near_max} mid_mean={mid_mean}");
+        assert!(
+            near_max > mid_mean * 1.4,
+            "near_max={near_max} mid_mean={mid_mean}"
+        );
 
         // Blizzard adds stronger lateral drift AND ground blowing snow (soft_fade > 0.05).
         let blizzard = emit_field(Sector0ShaderPreset::High, 1.0, 0.0);
         let blowing_count = blizzard.iter().filter(|p| p.soft_fade > 0.05).count();
-        assert!(blowing_count > 10, "expected ground blowing snow in blizzard");
+        assert!(
+            blowing_count > 10,
+            "expected ground blowing snow in blizzard"
+        );
         assert!(
             blizzard
                 .iter()
                 .filter(|p| p.soft_fade > 0.05)
                 .all(|p| p.pos_world[1] >= 0.05 && p.pos_world[1] <= 1.35)
         );
-        let max_drift_gentle = gentle.iter().map(|p| p.vel[0].abs()).fold(0.0_f32, f32::max);
-        let max_drift_blizz = blizzard.iter().map(|p| p.vel[0].abs()).fold(0.0_f32, f32::max);
+        let max_drift_gentle = gentle
+            .iter()
+            .map(|p| p.vel[0].abs())
+            .fold(0.0_f32, f32::max);
+        let max_drift_blizz = blizzard
+            .iter()
+            .map(|p| p.vel[0].abs())
+            .fold(0.0_f32, f32::max);
         assert!(max_drift_blizz > max_drift_gentle * 1.5);
 
         // Low preset uses significantly fewer particles than High while keeping visibility via atmosphere.
@@ -885,6 +1245,7 @@ mod tests {
             out.config.preset = Sector0ShaderPreset::High;
             emit_disk(
                 &mut out,
+                Motion::steady(3.25, 0.),
                 eye,
                 eye.floor().as_ivec3(),
                 12,
@@ -973,7 +1334,11 @@ mod tests {
         );
 
         // 6. Unknown biome entry (id=4 or id=999) or missing registry -> safe Rain fallback, no Snow flip on stray ice.
-        for (tbl, bid) in [(Some(&table), Some(4)), (Some(&table), Some(999)), (None, None)] {
+        for (tbl, bid) in [
+            (Some(&table), Some(4)),
+            (Some(&table), Some(999)),
+            (None, None),
+        ] {
             let fb = run_case(DVec3::new(0.5, 66.0, 0.5), tbl, true, &|_, _| {
                 Some(Surface {
                     top: 64.0,

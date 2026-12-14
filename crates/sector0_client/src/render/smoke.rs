@@ -130,17 +130,15 @@ struct Uniform {
 struct Frame {
     clouds: Vec<ActiveSmokeCloud>,
     mask: Vec<u8>,
-    game_tick: i64,
-    tick_fraction: f32,
+    wind_time: f64,
     cfg: Sector0RenderConfig,
 }
 
 // Same +X/+Z travelling gust as the canopy. Reduce coordinates and time
 // before conversion to f32, including on long-running worlds.
-fn gust_origin(origin: IVec3, tick: i64, fraction: f32) -> f32 {
+fn gust_origin(origin: IVec3, time: f64) -> f32 {
     let pixel = (origin.x.rem_euclid(128) * 4 + origin.z.rem_euclid(128) * 3) % 128;
     let phase = f64::from(pixel) * std::f64::consts::TAU / 128.;
-    let time = (tick as f64 + f64::from(fraction)) * 0.05;
     (phase - 1.65 * time).rem_euclid(std::f64::consts::TAU) as f32
 }
 
@@ -166,13 +164,7 @@ impl Plugin for SmokePlugin {
 }
 
 fn extract(main: Res<MainWorld>, mut frame: ResMut<Frame>) {
-    let ticks = main
-        .get_resource::<mcrs_minecraft_client_world::clock_sync::ClientGameTime>()
-        .and_then(|time| time.0);
-    frame.game_tick = ticks.unwrap_or_default();
-    frame.tick_fraction = ticks
-        .and_then(|_| main.get_resource::<Time<Fixed>>())
-        .map_or(0., |time| time.overstep_fraction());
+    frame.wind_time = super::wind::clock(&main);
     frame.mask.clear();
     frame.clouds.clear();
     if let Some(pool) = main.get_resource::<Sector0VfxPool>() {
@@ -308,11 +300,7 @@ fn draw(
     let origin = (camera.camera_section * 16).as_dvec3();
     let mut u = Uniform::zeroed();
     u.inverse = inverse.to_cols_array_2d();
-    let wind = gust_origin(
-        camera.camera_section * 16,
-        frame.game_tick,
-        frame.tick_fraction,
-    );
+    let wind = gust_origin(camera.camera_section * 16, frame.wind_time);
     u.eye = eye.extend(wind).to_array();
     let day = sky.as_deref().map_or(1., |s| {
         super::atmosphere::field_daylight(s.uniform.angles[0], s.uniform.sky_light[3])
@@ -521,8 +509,10 @@ mod tests {
     fn smoke_wind_tracks_world_space_when_camera_rebases_or_world_time_is_large() {
         let angle = |origin: [i32; 3], tick, dt| {
             let at = Vec3::new(-146.75, -57., 9.5) - IVec3::from_array(origin).as_vec3();
-            (gust_origin(IVec3::from_array(origin), tick, dt)
-                + (4. * at.x + 3. * at.z) * std::f32::consts::TAU / 128.)
+            (gust_origin(
+                IVec3::from_array(origin),
+                crate::render::wind::seconds(Some(tick), dt, 0.),
+            ) + (4. * at.x + 3. * at.z) * std::f32::consts::TAU / 128.)
                 .sin()
         };
         let tick = 4_800_000_000;
@@ -531,8 +521,9 @@ mod tests {
         assert!((a - b).abs() < 0.00001);
         assert!((a - angle([-144, -64, 0], tick + 1, 0.)).abs() < 0.009);
         assert!((a - angle([-144, -64, 0], tick + 19, 0.9)).abs() > 0.04);
-        let large = gust_origin(IVec3::new(-30_000_000, 32, 30_000_000), tick, 0.9);
-        let zero = gust_origin(IVec3::ZERO, tick, 0.9);
+        let time = crate::render::wind::seconds(Some(tick), 0.9, 0.);
+        let large = gust_origin(IVec3::new(-30_000_000, 32, 30_000_000), time);
+        let zero = gust_origin(IVec3::ZERO, time);
         assert!((large - zero).abs() < 1e-5);
     }
 

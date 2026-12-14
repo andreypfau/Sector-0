@@ -14,6 +14,7 @@ mod smoke;
 pub mod vfx_pass;
 pub mod viewmodel_pass;
 pub mod water_pass;
+mod wind;
 pub mod xray_pip;
 
 use std::path::PathBuf;

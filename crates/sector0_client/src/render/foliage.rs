@@ -334,7 +334,7 @@ fn extract(main: Res<MainWorld>, mut out: ResMut<Extracted>) {
     if out.revision != cache.revision {
         out.pack(cache);
     }
-    out.time = main.get_resource::<Time>().map_or(0., |t| t.elapsed_secs());
+    out.time = super::wind::clock(&main) as f32;
     out.wind = if cfg.preset == Sector0ShaderPreset::Low {
         0.
     } else {
