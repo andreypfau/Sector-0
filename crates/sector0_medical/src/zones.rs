@@ -12,7 +12,7 @@ pub const DRESS_STAPLES: u8 = 1 << 4;
 pub const DRESS_TAMPONADE: u8 = 1 << 5;
 
 /// Tarkov-inspired 7 localized player body zones.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BodyZone {
     Head,
     Thorax,
@@ -93,7 +93,7 @@ impl BodyZone {
 
 /// Specific wound pathology attached to a localized surface point on a body zone.
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WoundKind {
     LightBleed = 0,
     HeavyBleed = 1,
@@ -103,7 +103,7 @@ pub enum WoundKind {
 }
 
 /// A single visible and treatable wound instance on a body zone.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq)]
 pub struct WoundInstance {
     pub wound_id: u8,
     pub kind: WoundKind,
@@ -173,7 +173,7 @@ impl WeaponHandlingModifiers {
 }
 
 /// Runtime health, surgical cap, dressings, and up to 4 localized wounds for a single body zone.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq)]
 pub struct ZoneHealth {
     pub zone: BodyZone,
     pub hp: f32,
@@ -352,7 +352,7 @@ impl ZoneHealth {
 }
 
 /// High-level player life state.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq)]
 pub enum LifeState {
     Alive,
     Downed { bleedout_s: f32 },

@@ -119,11 +119,11 @@ fn serve() -> AppExit {
 
     let world = world_folder();
     let custom_world = world.is_some();
-    let default_spawn = if custom_world {
-        [0.5, 0.0, 0.5]
-    } else {
-        [0.0, -60.0, 12.0]
-    };
+    // A configured spawn overrides even a returning player's saved
+    // dimension and coordinates in mcrs. Only force the in-memory arena.
+    let spawn = settings
+        .spawn
+        .or_else(|| (!custom_world).then_some([0.0, -60.0, 12.0]));
 
     let server = MinecraftServerPlugins {
         core: ServerCorePlugin {
@@ -137,7 +137,7 @@ fn serve() -> AppExit {
             seed: settings.world_seed,
             preset,
             default_game_mode: settings.default_game_mode,
-            spawn: settings.spawn.or(Some(default_spawn)),
+            spawn,
             ..Default::default()
         },
         world_gen: WorldGenPlugin::default(),

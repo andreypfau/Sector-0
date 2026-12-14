@@ -1,3 +1,5 @@
+mod persistence;
+
 use std::collections::{HashMap, HashSet};
 
 use bevy_app::{App, FixedUpdate, Plugin};
@@ -5,7 +7,8 @@ use bevy_ecs::component::Component;
 use bevy_ecs::entity::Entity;
 use bevy_ecs::message::{Message, MessageReader, MessageWriter};
 use bevy_ecs::prelude::{
-    Commands, DetectChangesMut, IntoScheduleConfigs, Query, Res, ResMut, Resource, Single, With,
+    Commands, DetectChanges, DetectChangesMut, IntoScheduleConfigs, Query, Res, ResMut, Resource,
+    Single, With,
 };
 use bevy_ecs::system::SystemParam;
 use bevy_math::DVec3;
@@ -392,6 +395,8 @@ pub struct Sector0MedicalPlugin;
 
 impl Plugin for Sector0MedicalPlugin {
     fn build(&self, app: &mut App) {
+        // Both the host's join reader and each dimension's writer need the key.
+        persistence::register(app);
         add_dimension_scoped_plugin(app, self.clone(), |sub_app| {
             let _ = sub_app.try_register_required_components::<Player, PlayerMedical>();
             let _ = sub_app.try_register_required_components::<Player, PlayerPostureState>();
@@ -2563,6 +2568,11 @@ pub(crate) fn step_medical_simulation(
         _,
     ) in &mut players
     {
+        // A restored life state has no new damage event. Publish both the
+        // compact state and owner details, including on the dead-player path.
+        if med.is_added() && !dirty_players.contains(&entity) {
+            dirty_players.push(entity);
+        }
         if is_invulnerable_gamemode(gm) {
             let mut healthy = PlayerMedicalState::new();
             // Preserve & tick active pharma buffs (Adrenaline / Morphine / Analgin) in Creative

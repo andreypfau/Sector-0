@@ -9175,6 +9175,7 @@ name = "sector0_medical"
 version = "0.1.0"
 dependencies = [
  "glam 0.30.10",
+ "serde",
 ]
 
 [[package]]
@@ -9269,6 +9270,7 @@ dependencies = [
  "sector0_radio",
  "sector0_vehicle_physics",
  "sector0_weapons",
+ "serde",
  "serde_json",
  "symphonia 0.5.5",
  "tokio",

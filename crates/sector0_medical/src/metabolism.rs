@@ -59,7 +59,7 @@ pub enum SyringeDrug {
 }
 
 /// Complete physiological, metabolic, pain, and pharmacology state for a player.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq)]
 pub struct MetabolismState {
     pub energy: f32,
     pub hydration: f32,

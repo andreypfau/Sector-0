@@ -17,6 +17,7 @@ rand = "0.9"
 symphonia = { version = "0.5", features = ["mp3", "ogg", "vorbis", "wav", "flac"] }
 tokio.workspace = true
 tracing-subscriber.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sector0_data.workspace = true
 sector0_protocol.workspace = true

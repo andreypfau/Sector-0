@@ -530,6 +530,23 @@ fn decode_for_session(
 }
 
 #[test]
+fn restored_medical_component_publishes_life_state_without_waiting_for_new_damage() {
+    let mut server = TestServer::start();
+    let (player, session) = server.join_player(ALICE_UUID, "Alice", DVec3::new(0.0, -60.0, 2.0));
+    let mut saved = PlayerMedical::default();
+    saved.0.life_state = LifeState::Dead;
+    server
+        .dim_world()
+        .entity_mut(player)
+        .remove::<PlayerMedical>()
+        .insert(saved);
+    let packets = server.ticks_all(2);
+    let messages = decode_for_session(&packets, session);
+    assert!(messages.iter().any(|m| matches!(m, ServerMessage::MedicalState(s) if s.life_state == sector0_protocol::LifeStateKind::Dead)));
+    assert!(messages.iter().any(|m| matches!(m, ServerMessage::MedicalDetailedState(s) if s.life_state == sector0_protocol::LifeStateKind::Dead)));
+}
+
+#[test]
 fn inbound_session_and_commit_heals_bleed_consumes_item_and_emits_detailed_state() {
     let mut server = TestServer::start();
     let (alice, alice_sess) = server.join_player(ALICE_UUID, "Alice", DVec3::new(0.0, -60.0, 2.0));

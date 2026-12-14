@@ -124,7 +124,7 @@ pub fn is_forbidden_nested_container(item_id: &str) -> bool {
     lower.contains("backpack") || lower.contains("shulker") || lower.contains("bundle")
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StoredBackpackItem {
     pub item_id: String,
     pub display_name: String,
@@ -136,6 +136,7 @@ pub struct StoredBackpackItem {
     pub front_plate_dur: f32,
     pub back_plate_id: String,
     pub back_plate_dur: f32,
+    #[serde(skip)]
     pub saved_custom_data: Option<NbtCompound>,
 }
 
@@ -167,12 +168,23 @@ impl BackpackStoredContents {
 
 /// Server-authoritative cold-storage backpack registry keyed by persistent `backpack_uid`
 /// (preserved cleanly across `MedicalRespawnRequest`).
-#[derive(Resource, Debug, Default)]
+#[derive(Resource, Debug)]
 pub struct BackpackStorageRegistry {
     next_uid: u64,
     pub packs: HashMap<u64, BackpackStoredContents>,
     /// Persisted worn gear per player UUID so armor/plates/backpack survive reconnects.
     pub player_gear_by_uuid: HashMap<u128, PlayerGearRuntime>,
+}
+
+impl Default for BackpackStorageRegistry {
+    fn default() -> Self {
+        // Offline players may still own IDs from an earlier process.
+        Self {
+            next_uid: rand::random::<u64>() & ((1_u64 << 60) - 1),
+            packs: HashMap::new(),
+            player_gear_by_uuid: HashMap::new(),
+        }
+    }
 }
 
 impl BackpackStorageRegistry {
@@ -2019,8 +2031,11 @@ fn tick_gear_runtime(
 #[derive(Clone, Default)]
 pub struct Sector0GearPlugin;
 
+mod persistence;
+
 impl Plugin for Sector0GearPlugin {
     fn build(&self, app: &mut App) {
+        persistence::register(app);
         add_dimension_scoped_plugin(app, self.clone(), |dim_app| {
             dim_app.init_resource::<BackpackStorageRegistry>();
             dim_app.add_systems(
