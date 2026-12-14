@@ -1,7 +1,9 @@
 pub mod artillery;
+pub(crate) mod bench;
 pub mod gear_ui;
 pub mod hud_draw;
 pub mod physics;
+pub(crate) mod presentation;
 pub mod radio_ew;
 pub mod uav;
 
@@ -357,14 +359,21 @@ impl Plugin for Sector0TacticalPlugin {
                     poll_gear_ui_controls,
                     handle_secondary_physics_events,
                     step_secondary_physics,
+                    uav::advance_lens,
                     sync_uav_render_fx,
                     sync_strategic_view_distance,
                 )
                     .chain()
-                    .after(sync_infantry_visuals_and_fx),
+                    .after(sync_infantry_visuals_and_fx)
+                    // A consumed Escape/E belongs to the active overlay. The
+                    // native pause and inventory handlers run after this set.
+                    .before_ignore_deferred(mcrs_minecraft_gui_screen::close_top_screen),
             )
             // Schedule cursor unlock in PostUpdate so it runs strictly AFTER mcrs::input::grab_cursor_on_click.
             .add_systems(PostUpdate, sync_tactical_cursor_grab)
+            .init_resource::<uav::FootKeys>()
+            .add_systems(FixedPreUpdate, uav::isolate_pilot_keys)
+            .add_systems(FixedPostUpdate, uav::restore_pilot_keys)
             .add_systems(
                 FixedPreUpdate,
                 (

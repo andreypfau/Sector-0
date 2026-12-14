@@ -9117,6 +9117,7 @@ dependencies = [
  "mcrs_minecraft_dimension_environment",
  "mcrs_minecraft_engine_item",
  "mcrs_minecraft_engine_world",
+ "mcrs_minecraft_entity_render",
  "mcrs_minecraft_entity_visual",
  "mcrs_minecraft_environment",
  "mcrs_minecraft_game_mode",

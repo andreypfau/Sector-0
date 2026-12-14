@@ -469,6 +469,15 @@ pub enum ServerMessage {
     SmokeCloud(SmokeCloudMsg),
     BlockDecalBatch(BlockDecalBatchMsg),
     MedicalState(MedicalStateMsg),
+    PlayerFallCue(PlayerFallCueMsg),
+    /// Cosmetic reaction. Zero corpse_id denotes a living peer.
+    PlayerImpactCue {
+        entity_id: u32,
+        corpse_id: u32,
+        event_seq: u16,
+        zone: BodyZone,
+        side: u8,
+    },
     CorpseRagdoll(CorpseRagdollMsg),
     SeatOccupancy(SeatOccupancyMsg),
     RagdollNpcBatch(RagdollNpcBatchMsg),
@@ -497,6 +506,7 @@ pub enum ServerMessage {
     RadioScanResult(RadioScanResultMsg),
     EwJammerRadioSync(EwJammerRadioSyncMsg),
     PeerUavVisualSync(PeerUavVisualSyncMsg),
+    BenchSnapshot(BenchSnapshotMsg),
     MedicalDetailedState(MedicalDetailedStateMsg),
     MedicalInspectSnapshot(MedicalInspectSnapshotMsg),
     MedicalSessionAck(MedicalSessionAckMsg),
@@ -741,6 +751,18 @@ pub struct MedicalStateMsg {
     pub movement_speed_mult: f32,
     pub aim_sway_mult: f32,
     pub zones: [ZoneHealthEntry; 7],
+}
+
+/// Presentation only. Immediately precedes a player's fatal ballistic ragdoll.
+/// Surface coordinates are normalized bytes (0..=255).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlayerFallCueMsg {
+    pub entity_id: u32,
+    pub zone: BodyZone,
+    pub side: u8,
+    pub u: u8,
+    pub v: u8,
+    pub upright: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1246,10 +1268,22 @@ pub struct ThrowGrenadeMsg {
     pub throw_dir: [f32; 3],
 }
 
+/// Private, server-authoritative workbench state. Empty ID means the slot is clear.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BenchSnapshotMsg {
+    pub drone_id: String,
+    pub battery_installed: bool,
+    pub item_id: String,
+}
+
+pub const BENCH_SUBSCRIBE: u8 = 7;
+pub const PLACE_CAMERA_ONLY: u8 = 8;
+
 /// On-foot UAV, launcher, thrown EW jammer, recovery, and 3D workbench loadout action (`0x10`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct UavEquipmentActionMsg {
-    /// `0 = ThrowEwJammer`, `1 = PlaceLauncher`, `2 = HandLaunchPuma`, `3 = LaunchQuad`, `4 = RecoverUav`, `5 = ConfigureDroneLoadout`, `6 = PlaceQuadGround`.
+    /// `0 = ThrowEwJammer`, `1 = PlaceLauncher`, `2 = HandLaunchPuma`, `3 = LaunchQuad`, `4 = RecoverUav`, `5 = ConfigureDroneLoadout`, `6 = PlaceQuadGround`,
+    /// `7 = BenchSubscribe`, `8 = PlaceCameraOnly`.
     pub action: u8,
     pub target_uav_id: u32,
     pub eye_pos: [f64; 3],

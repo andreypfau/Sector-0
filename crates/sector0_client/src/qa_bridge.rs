@@ -75,6 +75,19 @@ use crate::vehicle::control::{
 #[serde(tag = "op", rename_all = "snake_case")]
 enum QaCommand {
     State,
+    /// Persistent, reproducible locomotion input for offscreen observer runs.
+    MotionTest {
+        #[serde(default)]
+        forward: bool,
+        #[serde(default)]
+        sprint: bool,
+        #[serde(default)]
+        jump: bool,
+        #[serde(default)]
+        crouch: bool,
+        #[serde(default)]
+        left: bool,
+    },
     Command {
         cmd: String,
     },
@@ -99,6 +112,8 @@ enum QaCommand {
         optics: String,
     },
     SetStatusFx {
+        #[serde(default)]
+        medical_fx: Option<[[f32;4];2]>,
         #[serde(default)]
         concussion: Option<f32>,
         #[serde(default)]
@@ -210,6 +225,12 @@ enum QaCommand {
         #[serde(default)]
         wheel_notches: i32,
     },
+    SetAcousticPreview {
+        spec_id: String,
+        pos: [f64;3],
+        velocity: [f64;3],
+        rpm:f32,
+    },
     SetUavPreview {
         #[serde(default)]
         spec_id: Option<String>,
@@ -226,6 +247,8 @@ enum QaCommand {
         open: bool,
         #[serde(default)]
         altitude_m: Option<f32>,
+        #[serde(default)]
+        ground_y: Option<f64>,
     },
     SetRadioEwPreview {
         #[serde(default)]
@@ -436,6 +459,10 @@ struct QaStateResponse {
     active_test_lights: usize,
     headlights_forced: bool,
     audio_backend_ready: bool,
+    observer_loops: usize,
+    loudest_observer_gain: f32,
+    loudest_observer_pan: f32,
+    observer_acoustics: [f32;4],
     sounds_played_total: u64,
     cached_clips: usize,
     seated_vehicle_id: Option<u32>,
@@ -460,6 +487,8 @@ struct QaStateResponse {
     ads_progress: f32,
     stance: String,
     tactical_mode: String,
+    parkour: Option<(String, f32, bool)>,
+    roll_progress: Option<f32>,
     medical_injured: bool,
     player_pos: Option<[f64; 3]>,
     medical_detailed_count: usize,
@@ -467,6 +496,14 @@ struct QaStateResponse {
     xray_active: bool,
     flashlight_active: bool,
     uav_count: usize,
+    bench_battery: Option<String>,
+    uav_owners: Vec<(u32, u32, String)>,
+    pilot_pose: Vec<(u32, bool, bool, [f32; 4])>,
+    uav_render_positions: Vec<(u32, [f64; 3])>,
+    uav_render_fov: Option<f32>,
+    uav_render_eye: Option<([f64; 3], [f32; 3])>,
+    worst_frame_ms: f32,
+    uav_render_tilt: Option<f32>,
     uav_ids: Vec<u32>,
     active_uav_feed_id: Option<u32>,
     uav_tablet_open: bool,
@@ -529,12 +566,58 @@ struct QaBridgeInbox {
     pending_mouse_releases: Vec<MouseButton>,
 }
 
+#[derive(Resource)]
+struct QaMotion([bool; 5]);
+
+fn drive_qa_motion(
+    input: Option<Res<QaMotion>>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut commands: Commands,
+) {
+    let Some(input) = input else { return };
+    let codes = [
+        KeyCode::KeyW,
+        KeyCode::ControlLeft,
+        KeyCode::Space,
+        KeyCode::ShiftLeft,
+        KeyCode::KeyA,
+    ];
+    for (key, on) in codes.into_iter().zip(input.0) {
+        if on {
+            keys.press(key);
+        } else {
+            keys.release(key);
+        }
+    }
+    if !input.0.contains(&true) {
+        commands.remove_resource::<QaMotion>();
+    }
+}
+
 pub struct Sector0QaBridgePlugin {
     pub port: u16,
 }
 
 impl Plugin for Sector0QaBridgePlugin {
     fn build(&self, app: &mut App) {
+        // Optional QA fixture for checking skin continuity on offline peers.
+        // Never replace a supplied skin or load paths from network messages.
+        use mcrs_minecraft_entity_render::{PlayerSkin, SkinImage};
+        use mcrs_minecraft_entity_visual::PlayerPoseTicks;
+        if let Some(path) = std::env::var_os("SECTOR0_QA_PEER_SKIN")
+            && let Ok(bytes) = std::fs::read(path)
+            && let Ok(skin) = SkinImage::from_png(&bytes)
+        {
+            app.add_systems(
+                Update,
+                move |mut commands: Commands,
+                      players: Query<Entity, (With<PlayerPoseTicks>, Without<PlayerSkin>)>| {
+                    for peer in &players {
+                        commands.entity(peer).try_insert(PlayerSkin(skin.clone()));
+                    }
+                },
+            );
+        }
         let (tx, rx) = mpsc::channel::<PendingQaRequest>();
         let port = self.port;
         match TcpListener::bind(("127.0.0.1", port)) {
@@ -601,7 +684,8 @@ impl Plugin for Sector0QaBridgePlugin {
             process_qa_requests
                 .before(crate::tactical::uav::poll_uav_controls)
                 .before(close_top_screen),
-        );
+        )
+        .add_systems(PreUpdate, drive_qa_motion.after(bevy::input::InputSystems));
     }
 }
 
@@ -863,6 +947,10 @@ fn process_qa_requests(
                     active_test_lights: lights.test_lights.len(),
                     headlights_forced: lights.force_vehicle_headlights,
                     audio_backend_ready: audio_metrics.backend_ready,
+                    observer_loops: audio_metrics.observer_loops,
+                    loudest_observer_gain: audio_metrics.loudest_observer_gain,
+                    loudest_observer_pan: audio_metrics.loudest_observer_pan,
+                    observer_acoustics: audio_metrics.observer_acoustics,
                     sounds_played_total: audio_metrics.sounds_played_total,
                     cached_clips: audio_metrics.cached_clips,
                     seated_vehicle_id: ctrl.seated_vehicle_id,
@@ -898,6 +986,12 @@ fn process_qa_requests(
                     weapon_reload_state: active_ws.map_or(0, |w| w.reload_state),
                     ads_progress: infantry.inf.ads_progress_01,
                     stance: format!("{:?}", infantry.inf.stance),
+                    parkour: infantry
+                        .inf
+                        .parkour
+                        .as_ref()
+                        .map(|pk| (format!("{:?}", pk.kind), pk.progress_01(), pk.confirmed)),
+                    roll_progress: infantry.inf.roll.map(|r| r.progress()),
                     tactical_mode: tactical_mode_label(infantry.inf.tactical_mode).to_owned(),
                     medical_injured: infantry
                         .inf
@@ -924,6 +1018,54 @@ fn process_qa_requests(
                     xray_active: world_state.latest_xray_hit.is_some(),
                     flashlight_active: lights.infantry_flashlight.is_some(),
                     uav_count: world_state.uavs.len(),
+                    bench_battery: world_state.bench_snapshot.as_ref().map(|s| {
+                        if s.battery_installed {
+                            s.drone_id.clone()
+                        } else {
+                            String::new()
+                        }
+                    }),
+                    uav_owners: world_state
+                        .uavs
+                        .values()
+                        .map(|u| (u.uav_id, u.owner_entity_id, format!("{:?}", u.flight_phase)))
+                        .collect(),
+                    pilot_pose: world_state
+                        .peer_uav_visuals
+                        .iter()
+                        .map(|(&id, p)| {
+                            (
+                                id,
+                                p.goggles_worn,
+                                p.goggles_down,
+                                [
+                                    p.stick_left_x,
+                                    p.stick_left_y,
+                                    p.stick_right_x,
+                                    p.stick_right_y,
+                                ],
+                            )
+                        })
+                        .collect(),
+                    uav_render_positions: world_state
+                        .uavs
+                        .values()
+                        .map(|u| (u.uav_id, u.render_pose().pos.to_array()))
+                        .collect(),
+                    uav_render_fov: infantry.uav.is_live_feed().then_some(infantry.uav.lens.fov),
+                    uav_render_eye: crate::tactical::uav::active_uav_record(
+                        &world_state,
+                        &infantry.uav,
+                    )
+                    .map(|r| {
+                        let (pos, rot) = crate::tactical::uav::feed_pose(r, &infantry.uav);
+                        (pos.to_array(), (rot * bevy::math::Vec3::NEG_Z).to_array())
+                    }),
+                    worst_frame_ms: inbox.frame_ms_ring.iter().copied().fold(0., f32::max),
+                    uav_render_tilt: infantry
+                        .uav
+                        .is_live_feed()
+                        .then_some(infantry.uav.lens.tilt),
                     uav_ids: world_state.uavs.keys().copied().collect(),
                     active_uav_feed_id: infantry
                         .uav
@@ -1045,10 +1187,14 @@ fn process_qa_requests(
                 None => qa_err(format!("unknown optics {optics}")),
             },
             QaCommand::SetStatusFx {
+                medical_fx,
                 concussion,
                 medical_desat,
                 uav_signal,
             } => {
+                if let Some(params) = medical_fx {
+                    infantry.inf.qa.medical_fx = (params[0][0] >= 0.).then_some(params);
+                }
                 if let Some(v) = concussion {
                     render_cfg.concussion_strength = v;
                 }
@@ -1515,6 +1661,16 @@ fn process_qa_requests(
                 }
                 r#"{"ok":true}"#.to_owned()
             }
+            QaCommand::MotionTest {
+                forward,
+                sprint,
+                jump,
+                crouch,
+                left,
+            } => {
+                commands.insert_resource(QaMotion([forward, sprint, jump, crouch, left]));
+                r#"{"ok":true}"#.to_owned()
+            }
             QaCommand::SetStance { stance } => {
                 let st = match stance.to_ascii_lowercase().as_str() {
                     "prone" => Some(PlayerStance::Prone),
@@ -1556,6 +1712,17 @@ fn process_qa_requests(
                 })
                 .to_string()
             }
+            QaCommand::SetAcousticPreview {spec_id,pos,velocity,rpm} => {
+                if spec_id.is_empty() || rpm<=0. {
+                    commands.remove_resource::<crate::audio::AcousticPreview>();
+                }else {
+                    commands.insert_resource(crate::audio::AcousticPreview{
+                        spec:spec_id,pos:glam::DVec3::from_array(pos),velocity:glam::DVec3::from_array(velocity),
+                        rpm,start:time.elapsed_secs_f64()
+                    });
+                }
+                r#"{"ok":true}"#.to_owned()
+            }
             QaCommand::SetUavPreview {
                 spec_id,
                 flir,
@@ -1584,12 +1751,18 @@ fn process_qa_requests(
                 }
                 r#"{"ok":true}"#.to_owned()
             }
-            QaCommand::SetArtilleryPreview { open, altitude_m } => {
+            QaCommand::SetArtilleryPreview {
+                open,
+                altitude_m,
+                ground_y,
+            } => {
                 infantry.arty.open = open;
                 if open {
                     infantry.arty.center_x = 0.0;
                     infantry.arty.center_z = -40.0;
-                    infantry.arty.target_world = [0.0, -60.0, -40.0];
+                    // QA may run on normal terrain as well as the flat test world.
+                    infantry.arty.ground_y = ground_y.filter(|v| v.is_finite()).unwrap_or(-60.);
+                    infantry.arty.target_world = [0.0, infantry.arty.ground_y, -40.0];
                     if let Some(alt) = altitude_m
                         && alt.is_finite()
                     {
@@ -1777,7 +1950,28 @@ fn process_qa_requests(
                         obstruction_q: 0,
                     });
                     match send_sector0_client_message(&mut conn, &msg) {
-                        Ok(()) => r#"{"ok":true}"#.to_owned(),
+                        Ok(()) => {
+                            // This path bypasses the mouse input system. Reproduce the
+                            // same local visual feedback for recorded QA runs.
+                            if let Some((id, suppressed)) =
+                                active_weapon_state(&world_state, &infantry.inf)
+                                    .filter(|ws| ws.chamber_ammo_id != 0)
+                                    .map(|ws| {
+                                        (
+                                            ws.weapon_id.clone(),
+                                            ws.equipped_attachments[1].contains("supp"),
+                                        )
+                                    })
+                            {
+                                infantry.inf.trigger_recoil_kick_ex(
+                                    &id,
+                                    &infantry.weapon_catalog,
+                                    1.0,
+                                    suppressed,
+                                );
+                            }
+                            r#"{"ok":true}"#.to_owned()
+                        }
                         Err(e) => qa_err(e),
                     }
                 } else {
@@ -2107,6 +2301,8 @@ fn process_qa_requests(
                     "J" => Some(KeyCode::KeyJ),
                     "Q" => Some(KeyCode::KeyQ),
                     "E" => Some(KeyCode::KeyE),
+                    "F" => Some(KeyCode::KeyF),
+                    "BACKQUOTE" | "`" => Some(KeyCode::Backquote),
                     "N" => Some(KeyCode::KeyN),
                     "C" => Some(KeyCode::KeyC),
                     "I" => Some(KeyCode::KeyI),
@@ -2114,9 +2310,12 @@ fn process_qa_requests(
                     "R" => Some(KeyCode::KeyR),
                     "X" => Some(KeyCode::KeyX),
                     "Z" => Some(KeyCode::KeyZ),
+                    "PAGEUP" => Some(KeyCode::PageUp),
+                    "PAGEDOWN" => Some(KeyCode::PageDown),
                     "Y" => Some(KeyCode::KeyY),
                     "TAB" => Some(KeyCode::Tab),
                     "SPACE" => Some(KeyCode::Space),
+                    "CAPSLOCK" => Some(KeyCode::CapsLock),
                     "ENTER" => Some(KeyCode::Enter),
                     "ESC" | "ESCAPE" => Some(KeyCode::Escape),
                     "BKSP" | "BACKSPACE" => Some(KeyCode::Backspace),

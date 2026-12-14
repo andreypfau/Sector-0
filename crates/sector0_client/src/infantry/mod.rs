@@ -1,6 +1,8 @@
 pub mod anim;
 pub mod catalog;
 pub mod control;
+pub(crate) mod item_use;
+pub(crate) mod roll;
 pub mod state;
 
 use bevy::prelude::*;
@@ -36,7 +38,13 @@ impl Plugin for Sector0InfantryPlugin {
                     .chain()
                     .after(sync_vehicle_optics_to_renderer),
             )
-            .add_systems(FixedPreUpdate, suppress_mcrs_attack_when_holding_firearm);
+            .add_systems(
+                FixedPreUpdate,
+                (
+                    suppress_mcrs_attack_when_holding_firearm,
+                    control::climb_step,
+                ),
+            );
 
         register_infantry_camera(app);
     }

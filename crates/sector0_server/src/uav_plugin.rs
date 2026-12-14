@@ -1,3 +1,5 @@
+mod bench_store;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -13,6 +15,7 @@ use glam::{DVec3, Quat, Vec3};
 use mcrs_minecraft_block::definition::Blocks;
 use mcrs_minecraft_engine_item::{Selected, Slots, StackCommandsExt};
 use mcrs_minecraft_engine_player::{player_network_id, process_movement};
+use mcrs_minecraft_engine_shared::GameProfile;
 use mcrs_minecraft_engine_shared::OutboundPlayerPacket;
 use mcrs_minecraft_engine_world::entity::physics::Transform;
 use mcrs_minecraft_engine_world::entity::player::Player;
@@ -44,6 +47,7 @@ use sector0_data::uav::{
 use sector0_data::vehicle::VehicleSpec;
 use sector0_medical::{AnatomicalHit, BodyZone, DamageCause, LifeState};
 use sector0_protocol::limits::{MAX_FIBER_NODES, MAX_PEER_UAV_VISUALS, MAX_UAV_STATES};
+use sector0_protocol::messages::{BENCH_SUBSCRIBE, BenchSnapshotMsg, PLACE_CAMERA_ONLY};
 use sector0_protocol::messages::{
     BLAST_SOURCE_EXPLOSION, BLAST_SOURCE_GRENADE_BLAST, BLAST_SOURCE_RATO_LAUNCH,
     BLAST_SOURCE_SHAHED_DETONATION, ClientMessage, CrewVoiceKind, FPV_INPUT_FLAG_DETONATE_MANUAL,
@@ -321,7 +325,7 @@ impl UavCatalog {
 }
 
 /// Extension hook for Task 7 workbench-configured multirotor loadouts.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PreppedDroneConfig {
     pub drone_id: String,
     pub battery_installed: bool,
@@ -331,6 +335,117 @@ pub struct PreppedDroneConfig {
 
 #[derive(Resource, Default, Debug, Clone)]
 pub struct PreppedDroneLoadouts(pub HashMap<Entity, PreppedDroneConfig>);
+
+/// Only one live entity may claim the profile slot in a dimension.
+#[derive(Resource, Default)]
+struct BenchSessions {
+    profiles: HashMap<Entity, u128>,
+    store: bench_store::Store,
+    subscribers: HashMap<Entity, Option<BenchSnapshotMsg>>,
+}
+
+fn bind_bench_profiles(
+    players: Query<(Entity, &GameProfile), With<Player>>,
+    dimensions: Query<
+        &mcrs_minecraft_resource::ResourceKeyBuf<mcrs_minecraft_dimension::Dimension>,
+        With<Dimension>,
+    >,
+    save: Option<Res<mcrs_minecraft_engine_world::world::world_save::WorldSave>>,
+    catalog: Res<UavCatalog>,
+    mut sessions: ResMut<BenchSessions>,
+    mut loads: ResMut<PreppedDroneLoadouts>,
+    mut registry: ResMut<UavRegistry>,
+) {
+    let s = &mut *sessions;
+    let Ok(dimension) = dimensions.single() else {
+        return;
+    };
+    s.store.configure(
+        save.as_ref()
+            .map_or(Path::new("."), |save| save.0.as_path()),
+        dimension.as_str(),
+    );
+    s.profiles.retain(|e, id| {
+        if players.contains(*e) {
+            return true;
+        }
+        s.subscribers.remove(e);
+        registry.prepped_payload_counts.remove(e);
+        loads.0.remove(e);
+        s.store.leave(*id);
+        false
+    });
+    for (e, p) in &players {
+        let id = p.id.as_u128();
+        if s.profiles.contains_key(&e) || s.profiles.values().any(|other| *other == id) {
+            continue;
+        }
+        s.profiles.insert(e, id);
+        if let Some((cfg, count)) = s.store.join(id, &catalog) {
+            loads.0.insert(e, cfg);
+            if count != 0 {
+                registry.prepped_payload_counts.insert(e, count);
+            }
+        }
+    }
+}
+
+fn sync_bench_profiles(
+    players: Query<&Owner, With<Player>>,
+    mut sessions: ResMut<BenchSessions>,
+    loads: Res<PreppedDroneLoadouts>,
+    registry: Res<UavRegistry>,
+    mut packets: MessageWriter<OutboundPlayerPacket>,
+) {
+    let s = &mut *sessions;
+    for (e, id) in &s.profiles {
+        let count = registry
+            .prepped_payload_counts
+            .get(e)
+            .copied()
+            .unwrap_or_default();
+        s.store.update(*id, loads.0.get(e).map(|cfg| (cfg, count)));
+    }
+    s.store.flush(&s.profiles);
+    for (e, previous) in &mut sessions.subscribers {
+        let Ok(owner) = players.get(*e) else {
+            continue;
+        };
+        let cfg = loads.0.get(e);
+        if let Some(old) = previous
+            && cfg.map_or(old.drone_id.is_empty(), |c| {
+                c.drone_id == old.drone_id
+                    && c.battery_installed == old.battery_installed
+                    && c.payload_id == old.item_id
+            })
+        {
+            continue;
+        }
+        let snapshot = cfg
+            .map(|c| BenchSnapshotMsg {
+                drone_id: c.drone_id.clone(),
+                battery_installed: c.battery_installed,
+                item_id: c.payload_id.clone(),
+            })
+            .unwrap_or_default();
+        *previous = Some(snapshot.clone());
+        send_sector0_to_player(
+            &mut packets,
+            owner.0,
+            &ServerMessage::BenchSnapshot(snapshot),
+        );
+    }
+}
+
+fn camera_ready(held: Option<&str>, cfg: Option<&PreppedDroneConfig>) -> bool {
+    cfg.is_some_and(|c| {
+        held == Some(c.drone_id.as_str())
+            && matches!(c.drone_id.as_str(), ITEM_ID_MAVIC_3T | ITEM_ID_FPV_QUAD_10)
+            && c.battery_installed
+            && !c.fiber_spool
+            && c.payload_id.is_empty()
+    })
+}
 
 /// Extension hook for Task 7 aerial dropped munitions (`vog_17_drop`, `hedp_drop_mun`, `m67`, `f1`).
 #[derive(Debug, Clone)]
@@ -955,6 +1070,19 @@ impl Plugin for Sector0UavPlugin {
             sub_app.init_resource::<UavRegistry>();
             sub_app.init_resource::<UavChunkTicketTracker>();
             sub_app.init_resource::<PreppedDroneLoadouts>();
+            sub_app.init_resource::<BenchSessions>();
+            sub_app.add_systems(
+                FixedUpdate,
+                (
+                    bind_bench_profiles
+                        .in_set(TickSet::Simulate)
+                        .after(process_movement)
+                        .before(process_uav_packets),
+                    sync_bench_profiles
+                        .in_set(TickSet::Simulate)
+                        .after(process_uav_packets),
+                ),
+            );
             sub_app.init_resource::<ActiveDroppedMunitions>();
             sub_app.init_resource::<PlayerPrevHpSnapshot>();
             sub_app.init_resource::<TelemetryCadenceTimer>();
@@ -1992,6 +2120,7 @@ type UavPlayerQuery<'w, 's> = Query<
 
 #[derive(SystemParam)]
 struct UavPacketAux<'w, 's> {
+    benches: ResMut<'w, BenchSessions>,
     blocks: Option<Res<'w, Blocks>>,
     tick_broken: Res<'w, TickBrokenBlocks>,
     smoke_clouds: Res<'w, SmokeClouds>,
@@ -2477,6 +2606,11 @@ fn process_uav_packets(
 
     for pkt in reader.read() {
         match &pkt.message {
+            ClientMessage::UavEquipmentAction(msg) if msg.action == BENCH_SUBSCRIBE => {
+                if aux.benches.profiles.contains_key(&pkt.entity) {
+                    aux.benches.subscribers.insert(pkt.entity, None);
+                }
+            }
             ClientMessage::UavEquipmentAction(msg) => handle_equipment_action(
                 pkt.entity,
                 msg,
@@ -2711,6 +2845,7 @@ fn handle_equipment_action(
             | UAV_ACTION_RECOVER_UAV
             | UAV_ACTION_CONFIGURE_DRONE_LOADOUT
             | UAV_ACTION_PLACE_QUAD_GROUND
+            | PLACE_CAMERA_ONLY
     ) {
         return;
     }
@@ -3320,7 +3455,7 @@ fn handle_equipment_action(
                 packets,
             );
         }
-        UAV_ACTION_PLACE_QUAD_GROUND => {
+        UAV_ACTION_PLACE_QUAD_GROUND | PLACE_CAMERA_ONLY => {
             if !registry.can_spawn_for_team(TEAM_FRIENDLY) {
                 return;
             }
@@ -3328,6 +3463,12 @@ fn handle_equipment_action(
                 return;
             };
             let held = tick_slots.held_item(player, Some(slots), selected, aux);
+            if msg.action == PLACE_CAMERA_ONLY
+                && (held.map(|(_, id)| id) != Some(msg.drone_id.as_str())
+                    || !camera_ready(held.map(|(_, id)| id), prepped_loadouts.0.get(&player)))
+            {
+                return;
+            }
             let canonical_drone = match msg.drone_id.as_str() {
                 ITEM_ID_FPV_QUAD_10 => ITEM_ID_FPV_QUAD_10,
                 ITEM_ID_MAVIC_3T => ITEM_ID_MAVIC_3T,
@@ -5255,6 +5396,18 @@ fn vehicle_track_half_extents(spec: &sector0_data::vehicle::VehicleSpec) -> (f64
     (max_x.max(1.75), max_z.max(3.4))
 }
 
+// Empty free-camera props can be put back in the inventory after touching
+// a floor. Never override collision handling for other game entities.
+fn park_camera(q: &mut QuadUavState, floor: DVec3) {
+    q.pos = floor + DVec3::Y * 0.08;
+    q.prev_pos = q.pos;
+    q.vel = DVec3::ZERO;
+    q.grounded_idle = true;
+    q.detached_hover = false;
+    q.phase = UavFlightPhase::GroundedIdle;
+    q.rotor_rpm = 0.0;
+}
+
 #[allow(clippy::too_many_arguments)]
 fn step_launchers_and_uavs(
     catalog: Res<UavCatalog>,
@@ -6164,7 +6317,22 @@ fn step_launchers_and_uavs(
         } else {
             None
         };
+        let camera_touchdown = is_quad
+            && uav.payload_id.is_empty()
+            && uav.fiber_track.is_none()
+            && matches!(uav.spec_id.as_str(), ITEM_ID_MAVIC_3T | ITEM_ID_FPV_QUAD_10)
+            && impact_speed_mps <= 12.0
+            && uav.vel().y <= 0.0;
         if let Some(vhit) = voxel_hit {
+            if camera_touchdown
+                && vhit.normal.y > 0.65
+                && let UavFlightDynamics::Quad(q) = &mut uav.dynamics
+                && !q.engine_damaged
+                && q.remaining_battery_s > 0.0
+            {
+                park_camera(q, vhit.pos);
+                continue;
+            }
             if let UavFlightDynamics::Quad(q) = &mut uav.dynamics
                 && q.params.supports_hover_hold
                 && !q.engine_damaged
@@ -6279,6 +6447,15 @@ fn step_launchers_and_uavs(
         if (total_t > ground_grace_s && (step_events_ground || pos.y <= ground_y + 0.05))
             || step_events_fuel_exhausted
         {
+            if camera_touchdown
+                && !step_events_fuel_exhausted
+                && let UavFlightDynamics::Quad(q) = &mut uav.dynamics
+                && !q.engine_damaged
+                && q.remaining_battery_s > 0.0
+            {
+                park_camera(q, DVec3::new(pos.x, ground_y, pos.z));
+                continue;
+            }
             if let UavFlightDynamics::Quad(q) = &mut uav.dynamics
                 && q.params.supports_hover_hold
                 && !q.engine_damaged
@@ -7834,6 +8011,42 @@ pub(crate) fn spawn_strike_uav_for_command(
 mod tests {
     use super::*;
     use crate::equipment_items::ITEM_ID_PG7VL_WARHEAD;
+
+    #[test]
+    fn empty_camera_returns_to_parked_state_on_landing() {
+        let catalog = UavCatalog::load_default();
+        for id in [ITEM_ID_MAVIC_3T, ITEM_ID_FPV_QUAD_10] {
+            let mut q = QuadUavState::from_spec_grounded(
+                catalog.get_uav(id).unwrap(),
+                DVec3::ZERO,
+                0.,
+                true,
+                false,
+            );
+            q.grounded_idle = false;
+            q.vel = -DVec3::Y * 4.;
+            park_camera(&mut q, DVec3::new(0., -60., 0.));
+            assert!(q.grounded_idle);
+            assert_eq!(q.phase, UavFlightPhase::GroundedIdle);
+            assert_eq!(q.vel, DVec3::ZERO);
+            assert_eq!(q.rotor_rpm, 0.);
+            assert!((q.pos.y + 59.92).abs() < 0.0001);
+        }
+    }
+
+    #[test]
+    fn camera_placement_requires_equipped_empty_camera() {
+        let mut config = PreppedDroneConfig {
+            drone_id: ITEM_ID_MAVIC_3T.into(),
+            battery_installed: true,
+            ..Default::default()
+        };
+        assert!(camera_ready(Some(ITEM_ID_MAVIC_3T), Some(&config)));
+        assert!(!camera_ready(Some(ITEM_ID_FPV_QUAD_10), Some(&config)));
+        assert!(!camera_ready(Some(ITEM_ID_MAVIC_3T), None));
+        config.payload_id = "extra".into();
+        assert!(!camera_ready(Some(ITEM_ID_MAVIC_3T), Some(&config)));
+    }
 
     #[test]
     fn uav_catalog_loads_all_uav_launcher_and_ordnance_specs() {

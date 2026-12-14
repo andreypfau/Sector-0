@@ -26,6 +26,7 @@ struct HdrLightingUniforms {
     sky_ambient: [f32; 4],
     fog_color_density: [f32; 4],
     fog_params: [f32; 4],
+    feed_horizon: [f32; 4],
 }
 
 /// Full-resolution linear `Rgba16Float` HDR scene buffer produced by `hdr_lighting` and consumed
@@ -83,6 +84,7 @@ pub(crate) struct ExtractedHdrEnv {
     world_shown: bool,
     view_distance_chunks: f32,
     tactical_overhead_active: bool,
+    live_feed: bool,
 }
 
 #[derive(Resource)]
@@ -96,6 +98,11 @@ pub(crate) struct HdrLightingPipeline {
 
 pub struct Sector0HdrLightingPlugin;
 
+impl ExtractedHdrEnv {
+    fn field_lighting(&self) -> bool {
+        !self.config.optics.is_active()
+    }
+}
 impl Plugin for Sector0HdrLightingPlugin {
     fn build(&self, app: &mut App) {
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
@@ -129,6 +136,9 @@ fn extract_hdr_env(main: Res<MainWorld>, mut extracted: ResMut<ExtractedHdrEnv>)
         || main
             .get_resource::<crate::tactical::uav::UavControlState>()
             .is_some_and(|u| u.tablet_open);
+    extracted.live_feed = main
+        .get_resource::<crate::tactical::uav::UavControlState>()
+        .is_some_and(|u| u.live_feed_uav_id.is_some() && !extracted.tactical_overhead_active);
     if let Some(cfg) = main.get_resource::<Sector0RenderConfig>() {
         extracted.config = *cfg;
     }
@@ -375,11 +385,10 @@ pub(crate) fn run_hdr_lighting(
     let rel_from_clip = clip_from_rel.inverse();
 
     let (sun_color, sky_amb, fog_rgb, day_factor) = if let Some(sky) = sky.as_deref() {
-        let a = sky.uniform.angles[0];
-        let day = if a.is_finite() {
-            ((a.cos() + 0.20) / 1.20).clamp(0.0, 1.0)
+        let day = if env.field_lighting() {
+            super::atmosphere::field_daylight(sky.uniform.angles[0], sky.uniform.sky_light[3])
         } else {
-            1.0
+            super::atmosphere::daylight(sky.uniform.angles[0])
         };
         let warm = [
             0.95 + 0.20 * (1.0 - day),
@@ -416,14 +425,16 @@ pub(crate) fn run_hdr_lighting(
     {
         // Scale atmospheric fog gently with render distance so 50-chunk vistas stay readable.
         let vd = env.view_distance_chunks.max(12.0);
-        (0.0032 * (14.0 / vd).powf(0.75)).clamp(0.00065, 0.0032)
+        ((0.0014 + 0.0044 * env.wetness) * (14.0 / vd).powf(0.75)).clamp(0.00045, 0.006)
     } else {
         0.0
     };
 
     let strategic_map_flag =
         u32::from(env.tactical_overhead_active && env.config.optics == OpticsMode::None);
-    let flags_w = u32::from(target.main_texture_format().is_srgb()) | (strategic_map_flag << 1);
+    let flags_w = u32::from(target.main_texture_format().is_srgb())
+        | (strategic_map_flag << 1)
+        | (u32::from(env.field_lighting()) << 2);
 
     let u = HdrLightingUniforms {
         relative_from_clip: rel_from_clip.to_cols_array_2d(),
@@ -448,6 +459,12 @@ pub(crate) fn run_hdr_lighting(
         sun_color_day: [sun_color[0], sun_color[1], sun_color[2], day_factor],
         sky_ambient: [sky_amb[0], sky_amb[1], sky_amb[2], env.wetness],
         fog_color_density: [fog_rgb[0], fog_rgb[1], fog_rgb[2], fog_density],
+        feed_horizon: if env.live_feed && fog_density > 0.0 {
+            let range = env.view_distance_chunks.max(2.0) * 16.0;
+            [range * 0.62, range * 0.94, 0.0, 0.0]
+        } else {
+            [0.0; 4]
+        },
         fog_params: [
             env.cam_world_y,
             env.ground_mist_base_y,
@@ -545,4 +562,24 @@ pub(crate) fn run_hdr_lighting(
     pass.set_bind_group(0, &bg0, &[]);
     pass.set_bind_group(1, &bg1, &[]);
     pass.draw(0..3, 0..1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visible_light_matches_across_world_map_and_feed_but_not_sensor_modes() {
+        let mut env = ExtractedHdrEnv::default();
+        assert!(env.field_lighting());
+        env.tactical_overhead_active = true;
+        assert!(env.field_lighting());
+        env.tactical_overhead_active = false;
+        env.live_feed = true;
+        assert!(env.field_lighting());
+        for mode in [OpticsMode::Nvg, OpticsMode::FlirWhiteHot] {
+            env.config.optics = mode;
+            assert!(!env.field_lighting());
+        }
+    }
 }

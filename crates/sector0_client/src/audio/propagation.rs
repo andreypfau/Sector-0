@@ -1,0 +1,408 @@
+//! Propagation of recorded sources through the client block world.
+//! Times are seconds, distances are blocks (one metre).
+use glam::{DVec3, IVec3};
+use kira::{
+    AudioManager, Decibels, Panning, Tween,
+    backend::Backend,
+    effect::filter::{FilterBuilder, FilterHandle},
+    sound::static_sound::{StaticSoundData, StaticSoundHandle},
+    track::{TrackBuilder, TrackHandle},
+};
+use mcrs_minecraft_block::definition::{BlockStateFlags, Blocks};
+use mcrs_minecraft_client_world::column_store::ColumnStore;
+use mcrs_minecraft_volume::BlockVolume;
+use mcrs_voxel::BlockPos;
+use std::collections::{HashMap, VecDeque};
+
+use super::{linear_gain_to_db, safe_playback_rate};
+use crate::tactical::physics::SPEED_OF_SOUND_MPS;
+
+const C: f64 = SPEED_OF_SOUND_MPS as f64;
+const RANGE: f64 = 155.0;
+const MEMORY: f64 = RANGE / C + 0.15;
+
+#[derive(Clone, Copy, Debug)]
+struct Sample {
+    time: f64,
+    pos: DVec3,
+    vel: DVec3,
+    rpm: f32,
+}
+
+#[derive(Default)]
+struct History {
+    frames: VecDeque<Sample>,
+}
+
+impl History {
+    fn push(&mut self, time: f64, pos: DVec3, vel: DVec3, rpm: f32) {
+        if let Some(last) = self.frames.back() {
+            let dt = time - last.time;
+            // Do not play a phantom flyby across a teleport or a reused entity id.
+            if !(0.0..=0.25).contains(&dt) || pos.distance(last.pos) > 6. + 165. * dt {
+                self.frames.clear();
+            }
+        }
+        // Keep both the newest point and a fixed density of older points.
+        if self.frames.len() >= 2
+            && self
+                .frames
+                .get(self.frames.len() - 2)
+                .is_some_and(|p| time - p.time < 0.015)
+        {
+            self.frames.pop_back();
+        }
+        self.frames.push_back(Sample {
+            time,
+            pos,
+            vel,
+            rpm,
+        });
+        while self.frames.front().is_some_and(|v| time - v.time > MEMORY) {
+            self.frames.pop_front();
+        }
+    }
+
+    fn arrive(&self, now: f64, ear: DVec3) -> Option<Sample> {
+        // Solve emission_time + distance(emitter_then, listener_now)/c = now.
+        // Removing the entity stops emissions, but leaves the last wave in transit.
+        let mut newer = None;
+        for &s in self.frames.iter().rev() {
+            let age = now - s.time - s.pos.distance(ear) / C;
+            if age >= -1e-8 {
+                let Some((b, late)): Option<(Sample, f64)> = newer else {
+                    return (age < 0.012).then_some(s);
+                };
+                let k = (age / (age - late).max(1e-8)).clamp(0., 1.);
+                return Some(Sample {
+                    time: s.time + (b.time - s.time) * k,
+                    pos: s.pos.lerp(b.pos, k),
+                    vel: s.vel.lerp(b.vel, k),
+                    rpm: s.rpm + (b.rpm - s.rpm) * k as f32,
+                });
+            }
+            newer = Some((s, age));
+        }
+        None
+    }
+}
+
+fn shift(offset: DVec3, source: DVec3, listener: DVec3) -> f32 {
+    let n = offset.normalize_or_zero();
+    let radial = |v: DVec3| v.dot(n).clamp(-130., 130.);
+    ((C + radial(listener)) / (C + radial(source))).clamp(0.65, 1.55) as f32
+}
+
+pub(super) fn pan(offset: DVec3, yaw: f32) -> f32 {
+    let (sin, cos) = yaw.to_radians().sin_cos();
+    let right = DVec3::new(-f64::from(cos), 0., -f64::from(sin));
+    (right.dot(offset) / offset.length().max(1.)).clamp(-0.94, 0.94) as f32
+}
+
+// Traverse the segment once; grazing a block corner should muffle the sound
+// less than going through the entire block. Unknown chunks are treated as air.
+fn trace(a: DVec3, b: DVec3, mut density: impl FnMut(IVec3) -> f32) -> f32 {
+    let delta = b - a;
+    let length = delta.length();
+    if !(0.001..=RANGE + 1.).contains(&length) {
+        return 0.;
+    }
+    let mut cell = a.floor().as_ivec3();
+    let mut next = DVec3::splat(f64::INFINITY);
+    let mut stride = next;
+    let mut step = IVec3::ZERO;
+    for axis in 0..3 {
+        let v = delta[axis];
+        if v.abs() > 1e-9 {
+            step[axis] = if v > 0. { 1 } else { -1 };
+            stride[axis] = 1. / v.abs();
+            next[axis] = (f64::from(cell[axis]) + if v > 0. { 1. } else { 0. } - a[axis]) / v;
+        }
+    }
+    let mut covered = 0.;
+    let mut t = 0.;
+    for _ in 0..288 {
+        let axis = if next.x <= next.y && next.x <= next.z {
+            0
+        } else if next.y <= next.z {
+            1
+        } else {
+            2
+        };
+        let end = next[axis].min(1.);
+        if end > t {
+            covered += density(cell) * ((end - t) * length) as f32;
+        }
+        if end >= 1. || covered >= 4. {
+            break;
+        }
+        t = end;
+        next[axis] += stride[axis];
+        cell[axis] += step[axis];
+    }
+    covered.min(4.)
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Terrain<'a>(pub Option<(&'a ColumnStore, &'a Blocks)>);
+impl Terrain<'_> {
+    pub fn cover(self, a: DVec3, b: DVec3) -> f32 {
+        let Some((cols, blocks)) = self.0 else {
+            return 0.;
+        };
+        trace(a, b, |c| {
+            let Ok(id) = cols.block(BlockPos::new(c.x, c.y, c.z)) else {
+                return 0.;
+            };
+            let state = blocks.state(id);
+            if state.flags.contains(BlockStateFlags::IS_AIR) {
+                return 0.;
+            }
+            if state.flags.contains(BlockStateFlags::IS_SOLID_RENDER) {
+                return 1.;
+            }
+            if state.fluid.is_some() {
+                return 0.48;
+            }
+            if blocks.shape(state.collision_shape).is_empty() {
+                return 0.;
+            }
+            0.34
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Path {
+    pub gain: f32,
+    pub cutoff: f64,
+}
+
+pub(super) fn path(distance: f32, cover: f32, cabin: bool) -> Path {
+    // Game mix: near-field rolloff, then roughly -6 dB per distance doubling.
+    // The low pass additionally models atmospheric high frequency loss.
+    let fade = (1. - (distance / RANGE as f32).powi(4)).max(0.);
+    let loss = cover + if cabin { 1.15 } else { 0. };
+    let gain = fade / (1. + (distance / 8.).powi(2)).sqrt() * (-0.94 * loss).exp();
+    let air = 17600. / (1. + (distance / 58.).powf(1.35));
+    Path {
+        gain,
+        cutoff: f64::from((air / (1. + 10. * loss)).clamp(310., 17600.)),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Voice {
+    pub id: u32,
+    pub clip: &'static str,
+    pub gain: f32,
+    pub pan: f32,
+    pub pitch: f32,
+    pub cutoff: f64,
+    pub delay: f32,
+    pub cover: f32,
+}
+
+struct Emitter {
+    spec: String,
+    history: History,
+    cover: f32,
+    next_trace: f64,
+}
+
+#[derive(Default)]
+pub(super) struct Field {
+    sources: HashMap<u32, Emitter>,
+    ear: Option<(DVec3, f64)>,
+    velocity: DVec3,
+}
+
+impl Field {
+    pub fn emit(&mut self, now: f64, id: u32, spec: &str, pos: DVec3, velocity: DVec3, rpm: f32) {
+        if !pos.is_finite() || !velocity.is_finite() || !rpm.is_finite() || !now.is_finite() {
+            return;
+        }
+        let s = self.sources.entry(id).or_insert_with(|| Emitter {
+            spec: spec.to_owned(),
+            history: History::default(),
+            cover: 0.,
+            next_trace: 0.,
+        });
+        if s.spec != spec {
+            spec.clone_into(&mut s.spec);
+            s.history.frames.clear();
+            s.next_trace = 0.;
+        }
+        s.history.push(now, pos, velocity, rpm);
+    }
+    pub fn listen(
+        &mut self,
+        now: f64,
+        ear: DVec3,
+        yaw: f32,
+        cabin: bool,
+        mut cover: impl FnMut(DVec3, DVec3) -> f32,
+    ) -> Vec<Voice> {
+        if !ear.is_finite() || !yaw.is_finite() || !now.is_finite() {
+            return Vec::new();
+        }
+        if let Some((prev, t)) = self.ear {
+            let dt = now - t;
+            if dt > 0. && dt <= 0.25 && ear.distance(prev) < (dt * 90.).max(1.0) {
+                let v = ((ear - prev) / dt).clamp_length_max(90.);
+                self.velocity = self.velocity.lerp(v, 1. - (-dt / 0.075).exp());
+            } else {
+                self.velocity = DVec3::ZERO;
+            }
+        }
+        self.ear = Some((ear, now));
+        let mut voices = Vec::new();
+        self.sources.retain(|_, s| {
+            s.history
+                .frames
+                .back()
+                .is_some_and(|p| now - p.time <= MEMORY)
+        });
+        for (&id, s) in &mut self.sources {
+            let Some(frame) = s.history.arrive(now, ear) else {
+                continue;
+            };
+            let offset = frame.pos - ear;
+            let distance = offset.length();
+            if distance >= RANGE || frame.rpm <= 0. {
+                continue;
+            }
+            let (level, rate) = super::rotor_mix(&s.spec, frame.rpm);
+            if now >= s.next_trace {
+                s.cover = cover(ear, frame.pos);
+                s.next_trace = now + 0.045 + f64::from(id % 11) * 0.001;
+            }
+            let p = path(distance as f32, s.cover, cabin);
+            let gain = level * 1.52 * p.gain;
+            if gain > 0.0011 {
+                voices.push(Voice {
+                    id,
+                    clip: super::rotor_clip(&s.spec),
+                    gain,
+                    pan: pan(offset, yaw),
+                    pitch: rate * shift(offset, frame.vel, self.velocity),
+                    cutoff: p.cutoff,
+                    delay: (now - frame.time) as f32,
+                    cover: s.cover,
+                });
+            }
+        }
+        voices.sort_unstable_by(|a, b| b.gain.total_cmp(&a.gain).then(a.id.cmp(&b.id)));
+        voices.truncate(6);
+        voices
+    }
+}
+
+// One independently filtered track per audible source. Keep a stopped track
+// alive just long enough for the final volume ramp, including voice stealing.
+pub(super) struct Channel {
+    pub clip: &'static str,
+    _track: TrackHandle,
+    sound: StaticSoundHandle,
+    filter: FilterHandle,
+}
+impl Channel {
+    pub fn start<B: Backend>(
+        manager: &mut AudioManager<B>,
+        data: &StaticSoundData,
+        v: Voice,
+    ) -> Result<Self, String> {
+        let mut builder = TrackBuilder::new().persist_until_sounds_finish(true);
+        let filter = builder.add_effect(FilterBuilder::new().cutoff(v.cutoff));
+        let mut track = manager.add_sub_track(builder).map_err(|e| e.to_string())?;
+        // Offsets keep equal audio loops on neighbouring objects out of phase.
+        let phase = f64::from(v.id.wrapping_mul(2654435761)) / f64::from(u32::MAX);
+        let sound = track
+            .play(
+                data.loop_region(..)
+                    .start_position(phase * data.duration().as_secs_f64() * 0.99)
+                    .volume(Decibels(-60.))
+                    .playback_rate(safe_playback_rate(v.pitch))
+                    .panning(Panning(v.pan)),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            clip: v.clip,
+            _track: track,
+            sound,
+            filter,
+        })
+    }
+    pub fn apply(&mut self, v: Voice) {
+        let t = Tween {
+            duration: std::time::Duration::from_millis(45),
+            ..Default::default()
+        };
+        self.sound
+            .set_volume(Decibels(linear_gain_to_db(v.gain)), t);
+        self.sound.set_playback_rate(safe_playback_rate(v.pitch), t);
+        self.sound.set_panning(Panning(v.pan), t);
+        self.filter.set_cutoff(v.cutoff, t);
+    }
+}
+impl Drop for Channel {
+    fn drop(&mut self) {
+        self.sound.stop(Tween {
+            duration: std::time::Duration::from_millis(40),
+            ..Default::default()
+        });
+    }
+}
+
+#[cfg(test)]
+mod capture;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn arrival_uses_the_emission_position_and_keeps_the_last_sound_in_flight() {
+        let mut history = History::default();
+        for i in 0..=20 {
+            let time = f64::from(i) * 0.01;
+            history.push(time, DVec3::X * (68.6 - 20. * time), -DVec3::X * 20., 6000.);
+        }
+        assert!(history.arrive(0.18, DVec3::ZERO).is_none());
+        let sound = history.arrive(0.20, DVec3::ZERO).unwrap();
+        assert!((sound.pos.x - 68.6).abs() < 0.02);
+        assert!(history.arrive(0.34, DVec3::ZERO).is_some());
+        assert!(history.arrive(0.46, DVec3::ZERO).is_none());
+    }
+    #[test]
+    fn radial_motion_changes_pitch_without_changing_motor_speed() {
+        let p = DVec3::Z * 40.;
+        let v = DVec3::Z * 28.;
+        assert!(shift(p, -v, DVec3::ZERO) > 1.08);
+        assert!(shift(p, v, DVec3::ZERO) < 0.93);
+        assert_eq!(shift(p, DVec3::X * 28., DVec3::ZERO), 1.);
+        assert_eq!(shift(p, v, v), 1.);
+        assert!(shift(p, DVec3::ZERO, v) > 1.07);
+        assert_eq!(shift(DVec3::ZERO, v, v), 1.);
+    }
+    #[test]
+    fn air_cabin_and_geometry_dull_the_sound_and_reduce_its_level() {
+        let p = DVec3::new(0.5, 0.5, 0.5);
+        let q = p + DVec3::X * 24.;
+        let wall = |v: glam::IVec3| if v.x == 7 { 1. } else { 0. };
+        let blocked = trace(p, q, wall);
+        assert!((blocked - 1.).abs() < 1e-4);
+        assert!((trace(q, p, wall) - blocked).abs() < 1e-4);
+        assert_eq!(trace(p, p + DVec3::Y * 2., wall), 0.);
+        assert!(trace(p, p + DVec3::new(12., 8., 1.), wall) > 0.9);
+        let plain = path(24., 0., false);
+        for m in [
+            path(135., 0., false),
+            path(24., blocked, false),
+            path(24., 0., true),
+        ] {
+            assert!(m.gain < plain.gain && m.cutoff < plain.cutoff);
+        }
+        assert!(path(24., 2., false).gain < path(24., 1., false).gain);
+        assert!(path(24., blocked, false).gain > 0.);
+    }
+}

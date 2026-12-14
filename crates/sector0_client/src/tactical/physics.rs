@@ -11,7 +11,7 @@ use sector0_protocol::ServerMessage;
 use crate::audio::PlaySoundRequest;
 use crate::protocol_bridge::{Sector0ClientWorldState, Sector0ServerEvent};
 use crate::render::config::Sector0RenderConfig;
-use crate::render::decal_pass::{DecalEntry, DecalKind, Sector0DecalStore};
+use crate::render::decal_pass::Sector0DecalStore;
 use crate::render::light_cluster::{DynamicLightInput, Sector0DynamicLights};
 use crate::render::vfx_pass::{Particle, ParticleKind, Sector0VfxPool};
 use crate::tactical::uav::UavControlState;
@@ -30,12 +30,17 @@ pub enum CasingKind {
 
 impl CasingKind {
     #[must_use]
-    pub fn bounce_sound(self) -> &'static str {
-        match self {
-            Self::Rifle545 => "weapon/casing_545_bounce_1.ogg",
-            Self::Rifle556 => "weapon/casing_556_bounce_1.ogg",
-            Self::Artillery152 => "artillery/casing_152_clang.ogg",
-        }
+    fn bounce_sound(self, sequence: &mut u32) -> String {
+        let bank = match self {
+            Self::Rifle545 => "545",
+            Self::Rifle556 => "556",
+            Self::Artillery152 => return "artillery/casing_152_clang.ogg".to_owned(),
+        };
+        // Alternating shuffle bags. Keep the sequence across frames and despawns.
+        const TAKES: [u8; 12] = [1, 3, 2, 3, 1, 2, 1, 2, 3, 2, 1, 3];
+        let take = TAKES[*sequence as usize % TAKES.len()];
+        *sequence = (*sequence + 1) % TAKES.len() as u32;
+        format!("weapon/casing_{bank}_bounce_{take}.ogg")
     }
 }
 
@@ -67,6 +72,7 @@ pub struct PendingBlastWave {
 
 #[derive(Resource, Default, Debug)]
 pub struct SecondaryPhysicsState {
+    casing_sequence: u32,
     pub casings: Vec<ShellCasing>,
     pub delayed_sounds: Vec<DelayedSoundEntry>,
     pub pending_blasts: Vec<PendingBlastWave>,
@@ -144,8 +150,9 @@ pub fn overpressure_to_concussion(kpa: f32, enclosed_vehicle: bool) -> f32 {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn handle_secondary_physics_events(
+pub(crate) fn handle_secondary_physics_events(
     mut events: MessageReader<Sector0ServerEvent>,
+    sockets: Option<Res<crate::render::geo_gbuffer::FxSockets>>,
     player_q: Query<&PhysicsTransform, With<Player>>,
     mut phys: ResMut<SecondaryPhysicsState>,
     mut vfx: ResMut<Sector0VfxPool>,
@@ -167,8 +174,10 @@ pub fn handle_secondary_physics_events(
                     let up_ref = if fwd.y.abs() > 0.92 { Vec3::X } else { Vec3::Y };
                     let right = fwd.cross(up_ref).normalize_or(Vec3::X);
                     let up = right.cross(fwd).normalize_or(Vec3::Y);
-                    // Spawn at ejection port (slightly right & back from muzzle toward breech).
-                    let eject_origin = muzzle + (right * 0.08 - fwd * 0.38 - up * 0.04).as_dvec3();
+                    let eject_origin = sockets.as_deref().and_then(|s| s.get(shot)).map_or_else(
+                        || muzzle + (right * 0.18 + fwd * 0.28 - up * 0.24).as_dvec3(),
+                        |fx| fx.casing,
+                    );
                     let kind = if shot.weapon_kind == 1 {
                         CasingKind::Rifle556
                     } else {
@@ -220,21 +229,6 @@ pub fn handle_secondary_physics_events(
                     vfx.spawn_explosion(d.pos, 4.5, Some(&mut lights), Some(&mut decals));
                 }
             }
-            ServerMessage::CorpseRagdoll(c) if c.spawn_blood_pool => {
-                if c.pos.iter().all(|v| v.is_finite()) {
-                    decals.push(DecalEntry {
-                        pos_world: c.pos,
-                        yaw_rad: (c.entity_id as f32 * 1.37) % std::f32::consts::TAU,
-                        normal: [0.0, 1.0, 0.0],
-                        half_extents: [0.55, 0.15, 0.55],
-                        kind: DecalKind::BloodDecal,
-                        color: [0.22, 0.02, 0.02],
-                        alpha: 0.88,
-                        seed: 0.4,
-                        support_block: None,
-                    });
-                }
-            }
             ServerMessage::ArmorImpactEvent(ai) if ai.pos.iter().all(|v| v.is_finite()) => {
                 let dist = listener.distance(DVec3::from_array(ai.pos)) as f32;
                 if ai.outcome == 2 {
@@ -273,7 +267,7 @@ pub fn step_secondary_physics(
         .unwrap_or(DVec3::ZERO);
 
     // 1. Step shell casings (`gravity = 9.81 m/s^2`, quaternion tumble, voxel ground bounce & floor settle).
-    let mut bounced_sounds: Vec<&'static str> = Vec::new();
+    let mut bounced_sounds = Vec::new();
     phys.casings.retain_mut(|c| {
         c.age_s += dt;
         if c.age_s > 15.0 {
@@ -313,16 +307,20 @@ pub fn step_secondary_physics(
                 c.vel.z *= 0.62;
                 c.ang_vel *= 0.55;
                 c.bounces += 1;
-                bounced_sounds.push(c.kind.bounce_sound());
+                // The samples include their own tail. Do not layer a second full
+                // volume recording on the much smaller rebound.
+                if c.bounces == 1 || c.kind == CasingKind::Artillery152 {
+                    bounced_sounds.push(c.kind);
+                }
             }
         } else {
             c.pos = next;
         }
         true
     });
-    for sfx in bounced_sounds.into_iter().take(3) {
+    for kind in bounced_sounds.into_iter().take(3) {
         sound_requests.write(PlaySoundRequest {
-            relative_path: sfx.to_owned(),
+            relative_path: kind.bounce_sound(&mut phys.casing_sequence),
         });
     }
 
@@ -450,6 +448,19 @@ pub fn step_secondary_physics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn casing_audio_uses_all_samples_without_back_to_back_repeats() {
+        for kind in [CasingKind::Rifle545, CasingKind::Rifle556] {
+            let mut cursor = 0;
+            let takes: Vec<_> = (0..25).map(|_| kind.bounce_sound(&mut cursor)).collect();
+            assert!(takes.windows(2).all(|pair| pair[0] != pair[1]));
+            assert_eq!(
+                takes.iter().collect::<std::collections::HashSet<_>>().len(),
+                3
+            );
+        }
+    }
 
     #[test]
     fn acoustic_delay_follows_speed_of_sound_with_8m_near_threshold() {

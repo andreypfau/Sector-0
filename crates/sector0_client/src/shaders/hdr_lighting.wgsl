@@ -2,11 +2,12 @@ struct HdrLightingUniforms {
     relative_from_clip: mat4x4<f32>,
     camera_offset_time: vec4<f32>, // xyz = camera_offset, w = time_sec
     viewport_tiles: vec4<u32>,     // x = vp_w, y = vp_h, z = tiles_x, w = tiles_y
-    light_flags: vec4<u32>,        // x = light_count, y = use_tiled, z = max_per_tile, w = sky_is_srgb
+    light_flags: vec4<u32>,        // w bits: 0 sRGB sky, 1 map, 2 regular world lighting
     sun_color_day: vec4<f32>,      // rgb = linear sun color, w = day_factor (0..1)
     sky_ambient: vec4<f32>,        // rgb = linear sky bounce color, w = wetness (0..1)
     fog_color_density: vec4<f32>,  // rgb = linear fog horizon tint, w = base fog density (0 = off)
     fog_params: vec4<f32>,         // x = cam_world_y, y = ground_mist_base_y, z = rain, w = combat_haze
+    feed_horizon: vec4<f32>,       // xy = horizontal haze start/end in blocks
 };
 
 struct ShadowAtlasUniforms {
@@ -15,6 +16,7 @@ struct ShadowAtlasUniforms {
     spot_vp: array<mat4x4<f32>, 4>,
     tile_uv_bounds: array<vec4<f32>, 6>,
     sun_dir_enabled: vec4<f32>,    // xyz = clamped sun_dir, w = enabled
+    focus_relative: vec4<f32>,     // ground focus for elevated cameras
 };
 
 struct DynamicLightGpu {
@@ -159,6 +161,9 @@ fn eval_sun_shadow(world_pos: vec3<f32>, n: vec3<f32>, dist_cam: f32, rot_angle:
             let blend = clamp((dist_cam - c0_r * 0.72) / (c0_r * 0.20), 0.0, 1.0);
             return mix(s0, s1, blend);
         }
+        if (cascades < 1.5) {
+            return mix(s0, 1.0, smoothstep(c0_r * 0.75, c0_r * 0.92, dist_cam));
+        }
         return s0;
     }
     if (cascades >= 1.5 && dist_cam < c1_r * 0.95) {
@@ -272,6 +277,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Sky & clouds rendered by mcrs into ViewTarget (hardware sRGB target already decodes to linear!).
     let sky_is_srgb = (u.light_flags.w & 1u) != 0u;
     let strategic_map = (u.light_flags.w & 2u) != 0u;
+    let field = (u.light_flags.w & 4u) != 0u;
     if (rev_depth <= 0.000001) {
         let sky_raw = textureSampleLevel(sky_view_tex, linear_sampler, in.uv, 0.0).rgb;
         var sky_lin = select(srgb_to_linear(sky_raw), sky_raw, sky_is_srgb);
@@ -280,11 +286,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             // rays with a neutral muted map backdrop (matching Java's dark unloaded tile margin).
             let far_pos = unproject_relative(in.uv, 0.0001);
             let ray_dir = normalize(far_pos - u.camera_offset_time.xyz);
-            let below_horizon = smoothstep(0.02, -0.05, ray_dir.y);
+            let below_horizon = 1.0 - smoothstep(-0.05, 0.02, ray_dir.y);
             let day_f = clamp(u.sun_color_day.w, 0.0, 1.0);
             let void_col = vec3<f32>(0.028, 0.044, 0.016) * mix(0.18, 1.0, day_f);
             sky_lin = mix(sky_lin, void_col, below_horizon);
-        } else {
+        } else if (u.feed_horizon.y > 0.0) {
+            let ray = normalize(unproject_relative(in.uv, 0.0001) - u.camera_offset_time.xyz);
+            sky_lin = mix(u.fog_color_density.rgb, sky_lin, smoothstep(-0.02, 0.16, ray.y));
+        } else if (!field) {
             let luma = dot(sky_lin, vec3<f32>(0.2126, 0.7152, 0.0722));
             if (luma > 0.85) {
                 sky_lin = sky_lin * (1.0 + (luma - 0.85) * 4.0);
@@ -297,9 +306,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let norm_mot = textureLoad(normal_motion_tex, px, 0);
     let light_gb = textureLoad(light_tex, px, 0);
 
-    let albedo = srgb_to_linear(albedo_ao.rgb);
     let ao = clamp(albedo_ao.a, 0.25, 1.0);
     let n = octahedral_decode(norm_mot.xy);
+    // mcrs entity shading.wgsl applies two fixed lights to the sRGB texel
+    // before our HDR pass. Undo that baked factor once, before linearization.
+    // Custom avatars and vehicles already supply the original albedo.
+    var surface = albedo_ao.rgb;
+    if (light_gb.a < 0.5 && light_gb.r < 0.125) {
+        let l0 = normalize(vec3<f32>(0.2, 1.0, -0.7));
+        let l1 = normalize(vec3<f32>(-0.2, 1.0, 0.7));
+        let baked = min(1.0, 0.4 + 0.6 * (max(dot(n, l0), 0.0) + max(dot(n, l1), 0.0)));
+        surface = min(surface / baked, vec3<f32>(1.0));
+    }
+    let albedo = srgb_to_linear(surface);
     let block_light = clamp(light_gb.g / 240.0, 0.0, 1.0);
     let sky_light = clamp(light_gb.b / 240.0, 0.0, 1.0);
 
@@ -316,7 +335,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let sun_dir = normalize(shadow_u.sun_dir_enabled.xyz);
     let day_factor = clamp(u.sun_color_day.w, 0.0, 1.0);
     let wetness = clamp(u.sky_ambient.w, 0.0, 1.0);
-    let sun_shadow = eval_sun_shadow(world_pos, n, dist_cam, rot_angle);
+    // A fixed filter orientation keeps a stationary shadow edge stable while panning.
+    let shadow_dist = distance(world_pos, shadow_u.focus_relative.xyz);
+    let sun_shadow = eval_sun_shadow(world_pos, n, shadow_dist, 0.0);
 
     let ndotl_raw = dot(n, sun_dir);
     let ndotl = max(ndotl_raw, 0.0);
@@ -333,16 +354,26 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Hemisphere ambient with cool sky bounce in shadowed areas (~4.5:1 lit:shadow linear contrast).
     let sky_bounce = mix(vec3<f32>(0.10, 0.12, 0.16), u.sky_ambient.rgb, n.y * 0.5 + 0.5);
     let shadow_cool = mix(vec3<f32>(0.84, 0.90, 1.06), vec3<f32>(1.0), sun_shadow);
-    let ambient = sky_bounce * shadow_cool * ao * mix(0.18, 0.36, sky_light) * mix(0.35, 1.0, day_factor);
+    // Skin and native entity surfaces get diffuse daylight even when turned
+    // away from the sun. Keep terrain, equipment, indoor and night contrast.
+    let character = light_gb.a < 0.5 && light_gb.r < 0.5;
+    let skin_fill = select(0.0, 0.18 * sky_light * day_factor * (1.0 - sun_lit_gate * sun_shadow), character);
+    let ambient = sky_bounce * shadow_cool * ao * mix(0.18, 0.36, sky_light) * mix(0.35, 1.0, day_factor) + vec3<f32>(skin_fill);
 
     // Warm voxel block lighting (torches, lamps, fires).
     let block_glow = vec3<f32>(1.15, 0.84, 0.52) * pow(block_light, 1.7) * 0.95;
 
-    // Subtle wetness-gated sun specular glint (suppressed in strategic map to match Java Optics0.z=0).
+    // Apply dry glints to light materials only, as in s0_atmosphere.fsh.
+    // Dark matte paint should keep its color at grazing angles.
     let half_sun = normalize(sun_dir + view_dir);
+    let up_wet = wetness * smoothstep(0.35, 0.85, n.y);
+    let luminance = dot(albedo_ao.rgb, vec3<f32>(0.299, 0.587, 0.114));
+    let dry_glint = smoothstep(0.30, 0.85, luminance) * 0.12 * (1.0 - wetness);
     let sun_spec = select(
-        pow(max(dot(n, half_sun), 0.0), mix(24.0, 64.0, wetness))
-            * mix(0.03, 0.22, wetness)
+        pow(max(dot(n, half_sun), 0.0), mix(42.0, 18.0, up_wet))
+            * (dry_glint + up_wet * 0.32)
+            * (1.0 - smoothstep(90.0, 110.0, dist_cam))
+            * sun_lit_gate
             * sun_shadow
             * sky_exposure
             * day_factor,
@@ -350,7 +381,26 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         strategic_map,
     );
 
-    var hdr = albedo * (ambient + sun_direct + block_glow) + u.sun_color_day.rgb * sun_spec;
+    // Keep vehicle paint below the filmic rolloff. Character pixels already
+    // receive the directional sky fill above and must only be lit once.
+    let equipment = light_gb.a < 0.5 && !character;
+    // At night the sky still contributes diffuse light. Without it, vehicle
+    // silhouettes merge with the night sky even when standing in open terrain.
+    let night = select(0.0, 1.0 - smoothstep(0.0, 0.36, day_factor), field);
+    let paint_bounce = vec3<f32>(0.18, 0.175, 0.16) * day_factor
+        + vec3<f32>(0.066, 0.086, 0.12) * night;
+    let equipment_fill = select(vec3<f32>(0.0), paint_bounce * sky_exposure * ao, equipment);
+    // Let sky bounce carry matte paint in the shade. Reduce its sun-facing
+    // response before bloom, with a separate allowance for rain reflections.
+    let paint = field && equipment;
+    let cloud_cover = select(0.0, wetness * day_factor, field);
+    let direct = sun_direct * select(1.0, select(0.45, 0.34, field), equipment)
+        * (1.0 - 0.33 * cloud_cover);
+    let gloss = select(1.0, mix(0.18, 0.46, up_wet), paint);
+    let moon = mix(vec3<f32>(1.0), vec3<f32>(0.64, 0.78, 0.98), night);
+    let skylight = ambient * (1.0 + 0.34 * cloud_cover + 0.35 * night);
+    var hdr = albedo * ((skylight + equipment_fill + direct) * moon + block_glow)
+        + u.sun_color_day.rgb * sun_spec * gloss;
 
     // Accumulate dynamic lights (tiled compute list on MEDIUM/HIGH, direct loop on LOW).
     let total_lights = u.light_flags.x;
@@ -402,10 +452,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let world_y = u.fog_params.x + (world_pos.y - cam_pos.y);
         let mist_h = max(world_y - u.fog_params.y, 0.0);
         let height_factor = exp(-mist_h * 0.085);
-        let base_density = u.fog_color_density.w * (1.0 + u.fog_params.z * 1.4 + u.fog_params.w * 1.8);
-        let fog_amt = clamp((1.0 - exp(-dist_cam * base_density * (0.45 + 0.55 * height_factor))) * 0.82, 0.0, 0.85);
+        let weather = clamp(u.fog_params.z * 0.85 + u.fog_params.w * 0.55, 0.0, 1.0);
+        let fog_start = mix(28.0, 9.0, weather);
+        let dist_fog = 1.0 - exp(-max(dist_cam - fog_start, 0.0) * u.fog_color_density.w);
+        let mist = (1.0 - exp(-max(dist_cam - 20.0, 0.0) * 0.0075 * height_factor)) * (0.04 + 0.14 * weather);
+        let dust = (1.0 - exp(-max(dist_cam - 5.0, 0.0) * 0.014 * u.fog_params.w)) * 0.44 * u.fog_params.w;
+        let fog_amt = clamp(max(dist_fog, mist) + dust, 0.0, 0.72);
         let fog_col = mix(u.fog_color_density.rgb, vec3<f32>(0.42, 0.40, 0.37), u.fog_params.w * 0.55);
         hdr = mix(hdr, fog_col, fog_amt);
+        // Aerial horizon fog only. Preserve contrast looking straight down
+        // even at high altitude, where distance to the ground can be large.
+        if (u.feed_horizon.y > 0.0) {
+            let range = length(to_cam.xz);
+            let fade = smoothstep(u.feed_horizon.x, u.feed_horizon.y, range);
+            // Sky texels behind terrain are not rendered. Sampling them produces
+            // a dark arc on the ground, so both sides meet at the same fog tint.
+            hdr = mix(hdr, u.fog_color_density.rgb, fade);
+        }
     }
 
     return vec4<f32>(hdr, 1.0);

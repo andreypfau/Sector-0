@@ -20,6 +20,32 @@ use crate::render::hdr_lighting::{Sector0HdrTarget, run_hdr_lighting};
 use crate::render::shadow_pass::compute_sky_light_dir;
 use crate::render::vfx_pass::run_vfx_pass;
 use crate::render::water_pass::run_water_pass;
+use crate::tactical::uav::{
+    UavCameraKind, UavControlState, active_uav_record, active_uav_telemetry,
+};
+
+fn feed_params(world: &Sector0ClientWorldState, uav: &UavControlState) -> [f32; 4] {
+    if !uav.is_live_feed() || uav.tablet_open || uav.impact_static_s > 0.0 {
+        return [0.0; 4];
+    }
+    let Some(rec) = active_uav_record(world, uav) else {
+        return [0.0; 4];
+    };
+    let mode = match UavCameraKind::from_spec_id(&rec.spec_id) {
+        UavCameraKind::FpvQuad => 1.0,
+        UavCameraKind::MavicGimbal | UavCameraKind::PumaGimbal => 2.0,
+        UavCameraKind::LancetNose => 3.0,
+        UavCameraKind::ShahedNose => return [0.0; 4],
+    };
+    let Some(tel) = active_uav_telemetry(world, uav).filter(|t| t.uav_id == rec.uav_id) else {
+        return [mode, 0.0, 0.0, 0.0];
+    };
+    let loss = (1.0 - tel.link_q).clamp(0.0, 1.0);
+    if tel.fiber_optic && loss < 0.95 {
+        return [mode, 0.0, 0.0, 1.0];
+    }
+    [mode, loss, tel.jammer_intensity.clamp(0.0, 1.0), 0.0]
+}
 
 const BLOOM_MIPS: usize = 4;
 
@@ -41,6 +67,8 @@ struct PostFinalUniforms {
     status_fx: [f32; 4],
     optics_flags: [u32; 4],
     shock_rings: [[f32; 4]; 4],
+    feed: [f32; 4],
+    medical: [[f32; 4]; 2],
 }
 
 /// Computes half-resolution Dual-Kawase bloom mip chain sizes, guaranteed `>= 1×1` for any viewport.
@@ -69,6 +97,8 @@ pub(crate) struct ExtractedPostFrame {
     time_sec: f32,
     world_shown: bool,
     strategic_map_active: bool,
+    feed: [f32; 4],
+    medical: [[f32; 4]; 2],
 }
 
 /// Computes `optics_flags.y` bitmask (`bit0: enable_atm`, `bit1: strategic_map`).
@@ -86,6 +116,7 @@ pub(crate) fn pack_post_optics_flags_y(
 
 #[derive(Resource)]
 pub(crate) struct PostChainGpu {
+    capillaries: wgpu::TextureView,
     bloom_extract_pipe: wgpu::RenderPipeline,
     bloom_down_pipe: wgpu::RenderPipeline,
     bloom_up_pipe: wgpu::RenderPipeline,
@@ -125,7 +156,117 @@ impl Plugin for Sector0PostChainPlugin {
     }
 }
 
-fn extract_post_frame(main: Res<MainWorld>, mut extracted: ResMut<ExtractedPostFrame>) {
+#[test]
+fn drug_transitions_match_java_onset_fade_and_reset() {
+    let mut ramps = DrugRamps::default();
+    let mut frame = [[0.0; 4]; 2];
+    for i in 0..10 {
+        frame = medical_params([0., 0., 100., 100.], [10., 0.95, 15., 0.]);
+        ramps.apply(&mut frame, 0.1);
+        if i == 0 {
+            assert!((0.78..0.84).contains(&frame[0][3]));
+            assert!((0.01..0.12).contains(&frame[1][0]));
+        }
+    }
+    assert!((frame[0][3] - 0.95).abs() < 0.001);
+    assert_eq!(frame[1][0], 1.);
+    for i in 0..17 {
+        frame = [[0.; 4]; 2];
+        ramps.apply(&mut frame, 0.1);
+        if i == 0 {
+            assert!(frame[0][3] > 0.93 && frame[1][0] > 0.95);
+        }
+    }
+    assert_eq!(frame, [[0.; 4]; 2]);
+    frame[0][3] = 0.78;
+    ramps.apply(&mut frame, 1.);
+    assert_eq!(frame[0][3], 0.78);
+}
+
+#[test]
+fn medical_tunnel_and_drugs_have_independent_inputs() {
+    let healthy = medical_params([0., 0., 100., 100.], [0., 0.9, 0., 0.]);
+    assert_eq!(healthy, [[0.; 4]; 2]);
+    let hurt = medical_params([0.75, 0.5, 100., 100.], [20., 0.95, 6., 0.1]);
+    assert!((hurt[0][2] - 0.805).abs() < 0.001);
+    assert_eq!(hurt[0][3], 0.95);
+    assert_eq!(hurt[1][0], 0.4);
+    assert_eq!(medical_params([1., 1., 0., 0.], [0.; 4])[0][2], 1.);
+}
+
+#[test]
+fn capillaries_follow_health_and_downed_state() {
+    assert_eq!(low_health(0.75, LifeStateKind::Alive), 0.);
+    assert!(low_health(0.35, LifeStateKind::Alive) > 0.49);
+    assert!(low_health(0.9, LifeStateKind::Downed) >= 0.85);
+    assert_eq!(low_health(0., LifeStateKind::Dead), 0.);
+}
+
+// Match MedicalShaderBridge.computeFxUniforms. Pain already includes the
+// server-side analgesic effect, so it must not be reduced a second time.
+fn medical_params(vitals: [f32; 4], drugs: [f32; 4]) -> [[f32; 4]; 2] {
+    let clean = |v: f32| if v.is_finite() { v.max(0.) } else { 0. };
+    let [hp, pain, water, energy] = vitals.map(clean);
+    let [duration, strength, adrenaline, nausea] = drugs.map(clean);
+    let deficit = |v: f32, limit: f32| (1. - v / limit).clamp(0., 1.);
+    let tunnel = hp * 0.78 + pain * 0.44 + deficit(water, 25.) * 0.35 + deficit(energy, 20.) * 0.35;
+    let pk = if duration > 0. { strength.min(1.) } else { 0. };
+    let boost = if adrenaline > 0. {
+        (adrenaline / 15.).clamp(0.25, 1.)
+    } else {
+        0.
+    };
+    [
+        [hp.min(1.), pain.min(1.), tunnel.min(1.), pk],
+        [boost, nausea.min(1.), 0., 0.],
+    ]
+}
+
+fn low_health(fraction: f32, state: LifeStateKind) -> f32 {
+    match state {
+        LifeStateKind::Alive => ((0.65 - fraction) / 0.60).clamp(0., 1.),
+        LifeStateKind::Downed => ((0.65 - fraction) / 0.65).clamp(0.85, 1.),
+        LifeStateKind::Dead => 0.,
+    }
+}
+
+// MedicalShaderBridge steps the two effect envelopes separately from the
+// remaining item duration. In particular a short server tick is not a cut.
+#[derive(Default)]
+struct DrugRamps {
+    adrenaline: f32,
+    morphine: f32,
+}
+
+impl DrugRamps {
+    fn apply(&mut self, frame: &mut [[f32; 4]; 2], dt: f32) {
+        let dt = if dt.is_finite() {
+            dt.clamp(0., 0.25)
+        } else {
+            0.
+        };
+        let step = |phase: &mut f32, active: bool, rise: f32, fade: f32| {
+            let change = if active { dt / rise } else { -dt / fade };
+            *phase = (*phase + change).clamp(0., 1.);
+            *phase * *phase * (3. - 2. * *phase)
+        };
+        frame[1][0] = step(&mut self.adrenaline, frame[1][0] > 0., 0.55, 1.50);
+        let pk = frame[0][3];
+        let m = step(&mut self.morphine, pk >= 0.90, 0.90, 1.60);
+        if pk >= 0.90 {
+            frame[0][3] = 0.78 + (pk - 0.78) * m;
+        } else if m > 0.001 {
+            let base = pk.max(0.78 * (m * 4.).min(1.));
+            frame[0][3] = base + (0.95 - base) * m;
+        }
+    }
+}
+
+fn extract_post_frame(
+    main: Res<MainWorld>,
+    mut extracted: ResMut<ExtractedPostFrame>,
+    mut ramps: Local<DrugRamps>,
+) {
     extracted.world_shown = main
         .get_resource::<mcrs_minecraft_gui_screen::WorldShown>()
         .is_none_or(|w| *w == mcrs_minecraft_gui_screen::WorldShown::Shown);
@@ -138,7 +279,15 @@ fn extract_post_frame(main: Res<MainWorld>, mut extracted: ResMut<ExtractedPostF
     if let Some(cfg) = main.get_resource::<Sector0RenderConfig>() {
         extracted.config = *cfg;
     }
+    extracted.feed = [0.0; 4];
+    extracted.medical = [[0.0; 4]; 2];
+    let mut has_medical = false;
     if let Some(ws) = main.get_resource::<Sector0ClientWorldState>() {
+        if !extracted.strategic_map_active
+            && let Some(uav) = main.get_resource::<UavControlState>()
+        {
+            extracted.feed = feed_params(ws, uav);
+        }
         let mut local_pid = None;
         for entity in main.iter_entities() {
             if let Some(j) = entity.get::<JoinedGame>() {
@@ -149,19 +298,50 @@ fn extract_post_frame(main: Res<MainWorld>, mut extracted: ResMut<ExtractedPostF
         if let Some(pid) = local_pid
             && let Some(det) = ws.player_medical_detailed.get(&pid)
         {
-            let total_hp: f32 = det.zones.iter().map(|z| z.hp.max(0.0)).sum();
-            let total_max: f32 = det.zones.iter().map(|z| z.base_max_hp.max(1.0)).sum();
-            let hp_frac = (total_hp / total_max.max(1.0)).clamp(0.0, 1.0);
-            let low_hp = ((0.65 - hp_frac) / 0.60).clamp(0.0, 1.0);
-            let downed = if det.life_state == LifeStateKind::Downed {
-                0.85
-            } else {
-                0.0
-            };
-            let med_fx = (low_hp.max(downed) * 0.85 + det.effective_pain_01.clamp(0.0, 1.0) * 0.55)
-                .clamp(0.0, 1.0);
-            extracted.config.medical_desat = extracted.config.medical_desat.max(med_fx);
+            extracted.config.medical_desat = 0.;
+            if det.life_state != LifeStateKind::Dead {
+                has_medical = true;
+                let total_hp: f32 = det.zones.iter().map(|z| z.hp.max(0.0)).sum();
+                let total_max: f32 = det.zones.iter().map(|z| z.base_max_hp.max(1.0)).sum();
+                let hp_frac = (total_hp / total_max.max(1.0)).clamp(0.0, 1.0);
+                extracted.medical = medical_params(
+                    [
+                        low_health(hp_frac, det.life_state),
+                        det.effective_pain_01,
+                        det.hydration,
+                        det.energy,
+                    ],
+                    [
+                        det.painkiller_s,
+                        det.painkiller_strength,
+                        det.adrenaline_s,
+                        det.nausea_01,
+                    ],
+                );
+            }
         }
+    }
+    if let Some([vitals, drugs]) = main
+        .get_resource::<crate::infantry::state::InfantryControlState>()
+        .and_then(|i| i.qa.medical_fx)
+    {
+        has_medical = true;
+        extracted.medical = medical_params(vitals, drugs);
+        extracted.config.medical_desat = 0.;
+    }
+    if has_medical {
+        let dt = main.get_resource::<Time>().map_or(0., Time::delta_secs);
+        ramps.apply(&mut extracted.medical, dt);
+    } else {
+        *ramps = DrugRamps::default();
+    }
+    if extracted.strategic_map_active
+        || main
+            .get_resource::<UavControlState>()
+            .is_some_and(|u| u.is_live_feed())
+    {
+        extracted.medical = [[0.; 4]; 2];
+        extracted.config.medical_desat = 0.;
     }
     if let Some(atm) = main.get_resource::<Sector0AtmosphereState>() {
         extracted.atm = atm.clone();
@@ -203,7 +383,37 @@ fn create_bloom_mips(device: &wgpu::Device, base: UVec2) -> Vec<BloomMip> {
         .collect()
 }
 
-fn create_post_chain_gpu(device: &wgpu::Device, base: UVec2) -> PostChainGpu {
+fn create_post_chain_gpu(device: &wgpu::Device, queue: &wgpu::Queue, base: UVec2) -> PostChainGpu {
+    use wgpu::util::DeviceExt;
+    let mask = image::load_from_memory(include_bytes!(
+        "../../../../client/src/main/resources/assets/sector0/textures/effect/capillaries_mask.png"
+    ))
+    .map(|texture| texture.to_rgba8())
+    .unwrap_or_else(|error| {
+        warn!("Could not decode the capillary mask: {error}");
+        image::RgbaImage::new(1, 1)
+    });
+    let capillaries = device
+        .create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some("sector0_capillaries"),
+                size: wgpu::Extent3d {
+                    width: mask.width(),
+                    height: mask.height(),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            mask.as_raw(),
+        )
+        .create_view(&Default::default());
     let bloom_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("sector0_bloom_wgsl"),
         source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/bloom.wgsl").into()),
@@ -285,7 +495,14 @@ fn create_post_chain_gpu(device: &wgpu::Device, base: UVec2) -> PostChainGpu {
 
     let final_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("sector0_post_final_wgsl"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/post_final.wgsl").into()),
+        source: wgpu::ShaderSource::Wgsl(
+            concat!(
+                include_str!("../shaders/post_final.wgsl"),
+                "\n",
+                include_str!("../shaders/camera_feed.wgsl")
+            )
+            .into(),
+        ),
     });
     let final_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("sector0_post_final_bgl"),
@@ -356,6 +573,16 @@ fn create_post_chain_gpu(device: &wgpu::Device, base: UVec2) -> PostChainGpu {
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 7,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
         ],
     });
 
@@ -379,6 +606,7 @@ fn create_post_chain_gpu(device: &wgpu::Device, base: UVec2) -> PostChainGpu {
     });
 
     PostChainGpu {
+        capillaries,
         bloom_extract_pipe: mk_bloom("fs_extract", false),
         bloom_down_pipe: mk_bloom("fs_down", false),
         bloom_up_pipe: mk_bloom("fs_up", true),
@@ -456,11 +684,11 @@ pub(crate) fn run_post_chain(
         return;
     };
     if gpu_opt.is_none() {
-        commands.insert_resource(create_post_chain_gpu(wgpu_dev, depth_copy.size));
+        commands.insert_resource(create_post_chain_gpu(wgpu_dev, &queue, depth_copy.size));
         return;
     }
     let plan = extracted.config.resolve();
-    if !extracted.world_shown || !plan.run_post_chain {
+    if !extracted.world_shown || (!plan.run_post_chain && extracted.feed[0] == 0.0) {
         return;
     }
     let (Some(mut gpu), Some(frame), Some(frame_view), Some(heat_target)) =
@@ -607,12 +835,11 @@ pub(crate) fn run_post_chain(
     );
 
     let (sun_dir, day_factor, fog_rgb) = if let Some(sky) = sky.as_deref() {
-        let a = sky.uniform.angles[0];
         let d = compute_sky_light_dir(Some(sky));
-        let day = if a.is_finite() {
-            ((a.cos() + 0.20) / 1.20).clamp(0.0, 1.0)
+        let day = if !extracted.config.optics.is_active() {
+            super::atmosphere::field_daylight(sky.uniform.angles[0], sky.uniform.sky_light[3])
         } else {
-            1.0
+            super::atmosphere::daylight(sky.uniform.angles[0])
         };
         let clamp_f = |v: f32, lo: f32, hi: f32, fb: f32| {
             if v.is_finite() { v.clamp(lo, hi) } else { fb }
@@ -673,6 +900,7 @@ pub(crate) fn run_post_chain(
 
     let use_hdr_src = plan.use_hdr_pipeline && hdr_target.is_some();
     let u = PostFinalUniforms {
+        medical: extracted.medical,
         relative_from_clip: rel_from_clip.to_cols_array_2d(),
         camera_world_y_time: [
             extracted.cam_world_y,
@@ -728,6 +956,7 @@ pub(crate) fn run_post_chain(
             depth_copy.size.y,
         ],
         shock_rings,
+        feed: extracted.feed,
     };
     queue.write_buffer(&gpu.final_u_buf, 0, bytemuck::bytes_of(&u));
 
@@ -770,6 +999,10 @@ pub(crate) fn run_post_chain(
                 wgpu::BindGroupEntry {
                     binding: 6,
                     resource: wgpu::BindingResource::Sampler(&gpu.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&gpu.capillaries),
                 },
             ],
         });
@@ -821,6 +1054,10 @@ pub(crate) fn run_post_chain(
                     binding: 6,
                     resource: wgpu::BindingResource::Sampler(&gpu.sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&gpu.capillaries),
+                },
             ],
         });
         let mut pass = ctx
@@ -850,6 +1087,21 @@ pub(crate) fn run_post_chain(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_feeds_keep_their_own_camera_profile_and_detach_cleanly() {
+        let world = Sector0ClientWorldState::default();
+        let mut uav = UavControlState::default();
+        for (spec, mode) in [("fpv_quad_10", 1.0), ("rq20_puma", 2.0), ("mavic_3t", 2.0)] {
+            let (rec, tel) = crate::tactical::uav::sample_qa_uav_preview(spec, false, 0.0);
+            uav.qa.active_uav = Some(rec);
+            uav.qa.telemetry = Some(tel);
+            uav.live_feed_uav_id = Some(901);
+            assert_eq!(feed_params(&world, &uav), [mode, 0.0, 0.0, 0.0]);
+            uav.detach_feed();
+            assert_eq!(feed_params(&world, &uav), [0.0; 4]);
+        }
+    }
 
     #[test]
     fn test_bloom_mip_sizes_handle_odd_and_tiny_viewports() {

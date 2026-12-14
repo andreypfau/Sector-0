@@ -1,11 +1,35 @@
 use bevy::prelude::*;
 use mcrs_minecraft_dimension_environment::environment::WeatherLevel;
+use mcrs_minecraft_network::event::Received;
+use mcrs_minecraft_protocol_game::clientbound::ClientboundGameEvent;
+use mcrs_minecraft_protocol_game::game_event::GameEventKind;
 use mcrs_minecraft_render::CameraOrigin;
 use sector0_protocol::ServerMessage;
 
 use crate::protocol_bridge::Sector0ServerEvent;
 
 pub const MAX_SHOCK_RINGS: usize = 4;
+
+/// Shared daylight weight for world, foreground and post. The shadow pass
+/// switches to the moon at night, so use the solar angle, not its light vector.
+pub(super) fn daylight(sun_angle: f32) -> f32 {
+    if sun_angle.is_finite() {
+        ((sun_angle.cos() + 0.20) / 1.20).clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+/// The overworld lightmap ranges from 0.24 at midnight to 1 at noon.
+/// A wrapped sun angle alone can read as noon even under a starry sky.
+pub(super) fn field_daylight(sun_angle: f32, sky_factor: f32) -> f32 {
+    let sun = daylight(sun_angle);
+    if sky_factor.is_finite() {
+        sun.min(((sky_factor - 0.24) / 0.76).clamp(0., 1.))
+    } else {
+        sun
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct ShockRing {
@@ -116,7 +140,26 @@ pub struct Sector0AtmospherePlugin;
 impl Plugin for Sector0AtmospherePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Sector0AtmosphereState>()
+            .add_observer(on_weather)
             .add_systems(Update, (consume_atmosphere_events, tick_atmosphere).chain());
+    }
+}
+
+// The pinned network client receives vanilla game events but leaves the
+// renderer's WeatherLevel at its initial value on remote worlds.
+fn on_weather(event: On<Received<ClientboundGameEvent>>, weather: Option<ResMut<WeatherLevel>>) {
+    if let (Some(packet), Some(mut weather)) = (event.packet(), weather) {
+        apply_weather(&mut weather, packet.game_event);
+    }
+}
+
+fn apply_weather(weather: &mut WeatherLevel, event: GameEventKind) {
+    match event {
+        GameEventKind::BeginRaining => weather.rain = 1.,
+        GameEventKind::EndRaining => *weather = WeatherLevel::default(),
+        GameEventKind::RainLevelChange(v) if v.is_finite() => weather.rain = v.clamp(0., 1.),
+        GameEventKind::ThunderLevelChange(v) if v.is_finite() => weather.thunder = v.clamp(0., 1.),
+        _ => {}
     }
 }
 
@@ -153,6 +196,37 @@ fn tick_atmosphere(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sky_factor_catches_midnight_with_a_wrapped_sun_angle() {
+        assert_eq!(field_daylight(0., 0.24), 0.);
+        assert_eq!(field_daylight(std::f32::consts::TAU, 1.), 1.);
+        assert!((field_daylight(0., 0.62) - 0.5).abs() < 0.001);
+        assert_eq!(field_daylight(0., f32::NAN), 1.);
+    }
+
+    #[test]
+    fn rain_and_thunder_reach_the_render_environment_and_clear() {
+        use mcrs_minecraft_protocol_game::game_event::GameEventKind::*;
+        let mut weather = WeatherLevel::default();
+        apply_weather(&mut weather, BeginRaining);
+        assert_eq!(weather.rain, 1.);
+        apply_weather(&mut weather, RainLevelChange(0.65));
+        apply_weather(&mut weather, ThunderLevelChange(1.25));
+        apply_weather(&mut weather, RainLevelChange(f32::NAN));
+        assert_eq!((weather.rain, weather.thunder), (0.65, 1.));
+        apply_weather(&mut weather, EndRaining);
+        assert_eq!((weather.rain, weather.thunder), (0., 0.));
+    }
+
+    #[test]
+    fn daylight_tracks_the_sun_and_is_finite_at_startup() {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        assert_eq!(daylight(0.), 1.);
+        assert!((0.1..0.2).contains(&daylight(FRAC_PI_2)));
+        assert_eq!(daylight(PI), 0.);
+        assert_eq!(daylight(f32::NAN), 1.);
+    }
 
     #[test]
     fn test_superflat_ground_mist_anchors_to_minus_60() {

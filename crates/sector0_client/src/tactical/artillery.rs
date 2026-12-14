@@ -48,7 +48,7 @@ pub const ARTY_ALT_MIN_M: f32 = 24.0;
 pub const ARTY_ALT_MAX_M: f32 = 160.0;
 pub const ARTY_ALT_DEFAULT_M: f32 = 64.0;
 pub const ARTY_STRATEGIC_PITCH_DEG: f32 = 58.0;
-pub const ARTY_FOV_DEG: f32 = 52.0;
+pub const ARTY_FOV_DEG: f32 = 55.0;
 
 #[derive(SystemParam)]
 pub struct ArtilleryUiGuard<'w> {
@@ -1602,10 +1602,9 @@ pub fn poll_artillery_controls(
         {
             arty.open = true;
             arty.load_plan_for_caps(caps);
-            let fwd_x = -f64::from(caps.own_yaw_rad.sin());
-            let fwd_z = -f64::from(caps.own_yaw_rad.cos());
-            arty.center_x = caps.own_pos[0] + fwd_x * 42.0;
-            arty.center_z = caps.own_pos[2] + fwd_z * 42.0;
+            // Same initial focus as ArtilleryMapScreen in the Fabric client.
+            arty.center_x = caps.own_pos[0];
+            arty.center_z = caps.own_pos[2];
             arty.ground_y = caps.own_pos[1];
             arty.altitude_m = ARTY_ALT_DEFAULT_M;
             arty.cam_yaw_deg = 180.0;

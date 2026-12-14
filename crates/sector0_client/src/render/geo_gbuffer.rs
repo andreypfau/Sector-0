@@ -1,3 +1,11 @@
+mod avatar;
+mod fx;
+pub(crate) use fx::FxSockets;
+mod fall;
+mod peer;
+mod peer_draw;
+mod pose;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -101,6 +109,9 @@ impl EntityHeatTarget {
 }
 
 pub struct GpuGeoAsset {
+    clips: crate::infantry::anim::WeaponAnimSet,
+    span: f32,
+    rear: f32,
     pub vertex_buffer: wgpu::Buffer,
     pub index_buffer: wgpu::Buffer,
     pub index_count: u32,
@@ -148,6 +159,10 @@ struct ExtractedDetachedTurretEntry {
 
 #[derive(Resource, Default)]
 pub(crate) struct ExtractedGeoFrame {
+    aircraft: HashMap<u32, crate::tactical::presentation::Motion>,
+    sockets: FxSockets,
+    local_fx: Option<(u32, fx::Origins)>,
+    peers: Vec<peer_draw::PeerDraw>,
     vehicles: Vec<ExtractedVehicleEntry>,
     detached_turrets: Vec<ExtractedDetachedTurretEntry>,
     assets_root: PathBuf,
@@ -241,6 +256,22 @@ pub fn pack_vehicle_instances(
     prev_hulls: &HashMap<u32, Mat4>,
     camera_section: [i32; 3],
 ) -> (Vec<GeoInstanceGpu>, Vec<[[f32; 4]; 4]>, Vec<GeoDrawBatch>) {
+    pack_animated(
+        vehicles,
+        meshes,
+        prev_hulls,
+        camera_section,
+        &HashMap::new(),
+    )
+}
+
+fn pack_animated(
+    vehicles: &[(ClientVehicleRecord, f32, f32)],
+    meshes: &HashMap<String, (&BakedGeoMesh, &VehicleBoneRoles)>,
+    prev_hulls: &HashMap<u32, Mat4>,
+    camera_section: [i32; 3],
+    aircraft: &HashMap<u32, crate::tactical::presentation::Motion>,
+) -> (Vec<GeoInstanceGpu>, Vec<[[f32; 4]; 4]>, Vec<GeoDrawBatch>) {
     let mut instances = Vec::with_capacity(vehicles.len());
     let mut bones_flat: Vec<[[f32; 4]; 4]> = Vec::new();
     let mut batches = Vec::with_capacity(vehicles.len());
@@ -250,7 +281,10 @@ pub fn pack_vehicle_instances(
             continue;
         };
         let bone_offset = bones_flat.len() as u32;
-        let bone_mats = evaluate_bone_matrices(baked, roles, record);
+        let mut bone_mats = evaluate_bone_matrices(baked, roles, record);
+        if let Some(animation) = aircraft.get(&record.vehicle_id) {
+            animation.apply(baked, &mut bone_mats);
+        }
         for m in &bone_mats {
             bones_flat.push(m.to_cols_array_2d());
         }
@@ -291,6 +325,9 @@ pub fn pack_vehicle_instances(
         };
         let charred = if (record.flags & FLAG_KNOCKED_OUT) != 0 {
             1.0
+        } else if let Some(motion) = aircraft.get(&record.vehicle_id) {
+            // Negative values encode the opacity of the two rotor blur samples.
+            -motion.speed.clamp(0., 1.)
         } else {
             0.0
         };
@@ -329,12 +366,25 @@ pub struct Sector0GeoGBufferPlugin {
 impl Plugin for Sector0GeoGBufferPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(Sector0AssetsRoot(self.assets_root.clone()));
+        let sockets = FxSockets::default();
+        app.insert_resource(sockets.clone());
 
+        if app.get_sub_app(RenderApp).is_some() {
+            app.init_resource::<fall::Bodies>().add_systems(
+                PostUpdate,
+                (fall::step, peer::animate)
+                    .chain()
+                    .after(mcrs_minecraft_entity_render::EntitySlotSystems),
+            );
+        }
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
         render_app
-            .init_resource::<ExtractedGeoFrame>()
+            .insert_resource(ExtractedGeoFrame {
+                sockets,
+                ..Default::default()
+            })
             .add_systems(ExtractSchedule, extract_geo_frame)
             .add_systems(
                 Render,
@@ -354,6 +404,8 @@ impl Plugin for Sector0GeoGBufferPlugin {
 }
 
 fn extract_geo_frame(main: Res<MainWorld>, mut extracted: ResMut<ExtractedGeoFrame>) {
+    extracted.peers.clear();
+    extracted.local_fx = None;
     extracted.vehicles.clear();
     extracted.detached_turrets.clear();
     if let Some(root) = main.get_resource::<Sector0AssetsRoot>() {
@@ -370,6 +422,9 @@ fn extract_geo_frame(main: Res<MainWorld>, mut extracted: ResMut<ExtractedGeoFra
         .get_resource::<UavControlState>()
         .and_then(|u| u.live_feed_uav_id);
     let columns = main.get_resource::<ColumnStore>();
+    if let Some(bodies) = main.get_resource::<fall::Bodies>() {
+        bodies.extract(columns, &mut extracted.peers);
+    }
     if let Some(world_state) = main.get_resource::<Sector0ClientWorldState>() {
         let mut records: Vec<&ClientVehicleRecord> = world_state.vehicles.values().collect();
         records.sort_by_key(|r| r.vehicle_id);
@@ -382,25 +437,38 @@ fn extract_geo_frame(main: Res<MainWorld>, mut extracted: ResMut<ExtractedGeoFra
             });
         }
         // Live UAVs rendered through the same G-buffer, shadow cascade, and OFF forward passes.
+        let dt = main
+            .get_resource::<bevy::prelude::Time>()
+            .map_or(0.016, |t| t.delta_secs().min(0.1));
+        extracted
+            .aircraft
+            .retain(|key, _| world_state.uavs.contains_key(&(key & 0x0fff_ffff)));
         let mut uavs: Vec<_> = world_state.uavs.values().collect();
         uavs.sort_by_key(|u| u.uav_id);
         for u in uavs {
+            extracted
+                .aircraft
+                .entry(0x4000_0000 | (u.uav_id & 0x0FFF_FFFF))
+                .or_default()
+                .advance(u, dt);
             if active_uav_feed == Some(u.uav_id) {
                 continue;
             }
-            let (block_l, sky_l) = sample_voxel_light(columns, u.pos);
+            let pose = u.render_pose();
+            let (yaw, pitch, roll) = pose.body.to_euler(glam::EulerRot::YXZ);
+            let (block_l, sky_l) = sample_voxel_light(columns, pose.pos.to_array());
             extracted.vehicles.push(ExtractedVehicleEntry {
                 record: ClientVehicleRecord {
                     vehicle_id: 0x4000_0000 | (u.uav_id & 0x0FFF_FFFF),
                     spec_id: format!("uav:{}", u.spec_id),
-                    pos: u.pos,
-                    prev_pos: u.prev_pos,
-                    yaw_rad: u.yaw_rad,
-                    prev_yaw_rad: u.yaw_rad,
-                    pitch_rad: u.pitch_rad,
-                    prev_pitch_rad: u.pitch_rad,
-                    roll_rad: u.roll_rad,
-                    prev_roll_rad: u.roll_rad,
+                    pos: pose.pos.to_array(),
+                    prev_pos: pose.pos.to_array(),
+                    yaw_rad: yaw,
+                    prev_yaw_rad: yaw,
+                    pitch_rad: pitch,
+                    prev_pitch_rad: pitch,
+                    roll_rad: roll,
+                    prev_roll_rad: roll,
                     state_interp_t: 1.0,
                     ..ClientVehicleRecord::default()
                 },
@@ -517,17 +585,27 @@ fn extract_geo_frame(main: Res<MainWorld>, mut extracted: ResMut<ExtractedGeoFra
                 break;
             }
         }
+        if let Some(id) = local_pid {
+            extracted.local_fx = fx::local(&main, world_state).map(|fx| (id, fx));
+        }
         if let Some(net_entities) = main.get_resource::<NetworkEntities>() {
             let mut peer_ids: Vec<u32> = world_state
                 .remote_weapon_visuals
                 .keys()
                 .chain(world_state.player_gear.keys())
                 .copied()
+                .chain(
+                    main.iter_entities()
+                        .filter_map(|entity| entity.get::<peer::Rig>().map(|r| r.eid)),
+                )
                 .filter(|eid| Some(*eid) != local_pid)
                 .collect();
             peer_ids.sort_unstable();
             peer_ids.dedup();
             for eid in peer_ids {
+                if fall::dead(world_state, eid) {
+                    continue;
+                }
                 let Some(ent) = net_entities.get(eid as i32) else {
                     continue;
                 };
@@ -536,8 +614,16 @@ fn extract_geo_frame(main: Res<MainWorld>, mut extracted: ResMut<ExtractedGeoFra
                 };
                 let (base_pos, yaw_deg, pitch_deg) = if let Some(m) = ent_ref.get::<EntityMotion>()
                 {
-                    let p = m.current.position;
-                    ([p.x, p.y, p.z], m.current.yaw, m.current.pitch)
+                    let t = main
+                        .get_resource::<mcrs_minecraft_entity_render::EntityClock>()
+                        .map_or(1., |clock| clock.partial_tick);
+                    let p = m.frame_position(t);
+                    let dy = (m.current.yaw - m.previous.yaw + 180.).rem_euclid(360.) - 180.;
+                    (
+                        [p.x, p.y, p.z],
+                        m.previous.yaw + dy * t,
+                        m.previous.pitch + (m.current.pitch - m.previous.pitch) * t,
+                    )
                 } else if let Some(ptf) = ent_ref.get::<PhysicsTransform>() {
                     (
                         [ptf.translation.x, ptf.translation.y, ptf.translation.z],
@@ -564,9 +650,94 @@ fn extract_geo_frame(main: Res<MainWorld>, mut extracted: ResMut<ExtractedGeoFra
                     _ => (1.24_f64, 1.62_f64, 0.0_f32),
                 };
                 let (block_l, sky_l) = sample_voxel_light(columns, base_pos);
+                let flinch = main.get_resource::<fall::Bodies>().and_then(|b| b.flinch(eid));
 
-                if let Some(vis) = world_state.remote_weapon_visuals.get(&eid)
+                if let Some(rig) = ent_ref.get::<peer::Rig>()
+                    && let Some(device) = rig.pose.operator.held.filter(|_| rig.pose.item.is_none())
+                {
+                    extracted.peers.push(peer_draw::PeerDraw {
+                        flinch,
+                        fallen: None,
+                        skin: rig.skin.clone(),
+                        pose: rig.pose,
+                        entity: eid,
+                        pos: base_pos,
+                        yaw: yaw_rad,
+                        weapon: format!(
+                            "{}:{}",
+                            if device.folder() == "uav" {
+                                "uav"
+                            } else {
+                                "equip"
+                            },
+                            device.id()
+                        ),
+                        attachments: Default::default(),
+                        light: [block_l, sky_l],
+                        length: 0.,
+                    });
+                } else if let Some(rig) = ent_ref.get::<peer::Rig>()
+                    && let Some(item) = rig.pose.item
+                {
+                    extracted.peers.push(peer_draw::PeerDraw {
+                        flinch,
+                        fallen: None,
+                        skin: rig.skin.clone(),
+                        pose: rig.pose,
+                        entity: eid,
+                        pos: base_pos,
+                        yaw: yaw_rad,
+                        weapon: format!("item:{}", item.kind.id()),
+                        attachments: Default::default(),
+                        light: [block_l, sky_l],
+                        length: 0.,
+                    });
+                } else if let Some(rig) = ent_ref.get::<peer::Rig>()
+                    && rig.empty_hands()
+                {
+                    extracted.peers.push(peer_draw::PeerDraw {
+                        flinch,
+                        fallen: None,
+                        skin: rig.skin.clone(),
+                        pose: rig.pose,
+                        entity: eid,
+                        pos: base_pos,
+                        yaw: yaw_rad,
+                        weapon: String::new(),
+                        attachments: Default::default(),
+                        light: [block_l, sky_l],
+                        length: 0.,
+                    });
+                } else if let Some(vis) = world_state.remote_weapon_visuals.get(&eid)
+                    && let Some(rig) = ent_ref.get::<peer::Rig>()
+                    && let Some(spec) = main
+                        .get_resource::<crate::infantry::catalog::ClientWeaponCatalog>()
+                        .and_then(|c| c.render_spec(&vis.weapon_id))
+                {
+                    extracted.peers.push(peer_draw::PeerDraw {
+                        flinch,
+                        fallen: None,
+                        skin: rig.skin.clone(),
+                        pose: rig.pose,
+                        entity: eid,
+                        pos: base_pos,
+                        yaw: yaw_rad,
+                        weapon: format!("weapon:{}", vis.weapon_id),
+                        attachments: vis.equipped_attachments.clone().map(|s| {
+                            if s.is_empty() {
+                                s
+                            } else {
+                                format!("attach:{s}")
+                            }
+                        }),
+                        light: [block_l, sky_l],
+                        length: spec.length_m,
+                    });
+                } else if let Some(vis) = world_state.remote_weapon_visuals.get(&eid)
                     && !vis.weapon_id.is_empty()
+                    && ent_ref
+                        .get::<mcrs_minecraft_entity_visual::SyncedData>()
+                        .is_none_or(|d| !d.is_dying() && !d.is_invisible())
                 {
                     let ads_01 = f32::from(vis.ads_01_q) / 255.0;
                     let ob_01 = f32::from(vis.obstruction_q) / 255.0;
@@ -937,6 +1108,11 @@ fn load_geo_asset(
         (assets_root.join("equipment").join(eq_id), eq_id)
     } else if let Some(ord_id) = spec_id.strip_prefix("ordnance:") {
         (assets_root.join("ordnance").join(ord_id), ord_id)
+    } else if let Some(id) = spec_id.strip_prefix("item:") {
+        let kind = crate::infantry::item_use::Kind::from_id(id)?;
+        (assets_root.join(kind.folder()).join(id), id)
+    } else if let Some(att) = spec_id.strip_prefix("attach:") {
+        (assets_root.join("weapons/attachments").join(att), att)
     } else if let Some(wpn_id) = spec_id.strip_prefix("weapon:") {
         (assets_root.join("weapons").join(wpn_id), wpn_id)
     } else if let Some(gear_id) = spec_id.strip_prefix("gear:") {
@@ -953,16 +1129,29 @@ fn load_geo_asset(
     let spec: Option<VehicleSpec> = std::fs::read_to_string(&spec_path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
-    // Gear & weapons are authored at ~2.25x Bedrock pixel density relative to 16 u/m blocks.
+    // Both perspectives must agree on the asset's units before presentation scale.
     let default_upm = if spec_id.starts_with("gear:") {
         36.0
     } else if spec_id.starts_with("weapon:") {
-        38.0
+        std::fs::read_to_string(&spec_path)
+            .ok()
+            .and_then(|s| {
+                serde_json::from_str::<crate::infantry::catalog::WeaponRenderSpec>(&s).ok()
+            })
+            .map_or(32., |s| s.units_per_meter.max(1.))
+    } else if spec_id.starts_with("attach:") || spec_id.starts_with("item:") {
+        32.
     } else {
         16.0
     };
     let upm = spec.as_ref().map_or(default_upm, |s| s.units_per_meter);
-    let baked = bake_geo_model(&model, upm);
+    let mut baked = bake_geo_model(&model, upm);
+    if matches!(
+        spec_id,
+        "uav:rq20_puma" | "uav:mavic_3t" | "uav:fpv_quad_10"
+    ) {
+        crate::tactical::presentation::add_trails(&mut baked);
+    }
     if baked.vertices.is_empty() || baked.indices.is_empty() {
         return None;
     }
@@ -972,6 +1161,38 @@ fn load_geo_asset(
         Ok(img) => img.to_rgba8(),
         Err(_) => image::RgbaImage::from_pixel(4, 4, image::Rgba([95, 108, 72, 255])),
     };
+    let mut asset = upload_geo_asset(
+        device,
+        queue,
+        texture_layout,
+        sampler,
+        spec_id,
+        baked,
+        roles,
+        rgba,
+    )?;
+    if let Some(id) = spec_id.strip_prefix("weapon:") {
+        asset.clips = crate::infantry::anim::load_weapon_animation_set(assets_root, id);
+    } else if let Some(kind) = spec_id
+        .strip_prefix("item:")
+        .and_then(crate::infantry::item_use::Kind::from_id)
+    {
+        asset.clips = kind.clips(assets_root);
+    }
+    Some(asset)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_geo_asset(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture_layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    spec_id: &str,
+    baked: BakedGeoMesh,
+    roles: VehicleBoneRoles,
+    rgba: image::RgbaImage,
+) -> Option<GpuGeoAsset> {
     let (width, height) = rgba.dimensions();
     // Upload as Rgba8Unorm (sRGB byte values directly) to match mcrs G-buffer targets[0] sRGB space.
     let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -1050,6 +1271,10 @@ fn load_geo_asset(
     );
 
     Some(GpuGeoAsset {
+        clips: Default::default(),
+        rear: baked.vertices.iter().map(|v| v.pos[2]).fold(0., f32::max),
+        span: baked.vertices.iter().map(|v| v.pos[2]).fold(0., f32::max)
+            - baked.vertices.iter().map(|v| v.pos[2]).fold(0., f32::min),
         vertex_buffer,
         index_buffer,
         index_count: baked.indices.len() as u32,
@@ -1090,11 +1315,18 @@ fn prepare_geo_gpu_buffers(
         return;
     };
     let Some(frame_view) = frame_view else {
+        extracted.sockets.replace(Default::default());
         reg.batches.clear();
         return;
     };
 
     let wgpu_queue: &wgpu::Queue = &queue;
+    reg.assets.retain(|key, _| {
+        !key.starts_with("skin:") || extracted.peers.iter().any(|p| &p.skin.key == key)
+    });
+    for peer in &extracted.peers {
+        peer.preload(&mut reg, wgpu_dev, wgpu_queue, &extracted.assets_root);
+    }
     for spec_id in extracted
         .vehicles
         .iter()
@@ -1145,8 +1377,13 @@ fn prepare_geo_gpu_buffers(
         .map(|e| (e.record.clone(), e.block_light_240, e.sky_light_240))
         .collect();
 
-    let (mut instances, mut bones_flat, mut batches) =
-        pack_vehicle_instances(&vehicle_tuples, &mesh_refs, &reg.prev_hulls, cam_sec);
+    let (mut instances, mut bones_flat, mut batches) = pack_animated(
+        &vehicle_tuples,
+        &mesh_refs,
+        &reg.prev_hulls,
+        cam_sec,
+        &extracted.aircraft,
+    );
 
     // Append blown-off detached turrets using the exact same baked geo mesh & GPU skinning path.
     for td_entry in &extracted.detached_turrets {
@@ -1195,8 +1432,27 @@ fn prepare_geo_gpu_buffers(
         });
     }
 
+    let first_peer = instances.len();
+    let mut fx = HashMap::new();
+    if let Some((id, origins)) = extracted.local_fx {
+        fx.insert(id, origins);
+    }
+    for peer in &extracted.peers {
+        if let Some(origins) =
+            peer.append(&reg, cam_sec, &mut instances, &mut bones_flat, &mut batches)
+        {
+            fx.insert(peer.entity, origins);
+        }
+    }
+    extracted.sockets.replace(fx);
     // Update previous hull cache for motion vectors.
     reg.prev_hulls.clear();
+    for instance in instances.iter().skip(first_peer) {
+        reg.prev_hulls.insert(
+            instance.meta[3],
+            Mat4::from_cols_array_2d(&instance.hull_from_model),
+        );
+    }
     for (rec, _, _) in &vehicle_tuples {
         reg.prev_hulls
             .insert(rec.vehicle_id, vehicle_hull_matrix(rec, cam_sec));
@@ -1341,7 +1597,8 @@ pub(crate) fn draw_geo_gbuffer(
     pass.set_pipeline(&pipes.gbuffer_pipeline);
     pass.set_bind_group(0, &frame_bg, &[]);
     for batch in &reg.batches {
-        if extracted.hidden_1p_vehicle_id == Some(batch.caster_id) {
+        if batch.caster_id >> 24 == 0x80 || extracted.hidden_1p_vehicle_id == Some(batch.caster_id)
+        {
             continue;
         }
         let Some(Some(asset)) = reg.assets.get(&batch.spec_id) else {
@@ -1424,7 +1681,8 @@ pub(crate) fn draw_geo_forward_off(
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, &frame_bg, &[]);
     for batch in &reg.batches {
-        if extracted.hidden_1p_vehicle_id == Some(batch.caster_id) {
+        if batch.caster_id >> 24 == 0x80 || extracted.hidden_1p_vehicle_id == Some(batch.caster_id)
+        {
             continue;
         }
         let Some(Some(asset)) = reg.assets.get(&batch.spec_id) else {

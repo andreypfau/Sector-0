@@ -130,6 +130,29 @@ mod tests {
     use crate::render::config::{OpticsMode, Sector0ShaderPreset};
 
     #[test]
+    fn character_and_camera_shaders_validate_together() {
+        use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
+
+        let post = concat!(
+            include_str!("../shaders/post_final.wgsl"),
+            "\n",
+            include_str!("../shaders/camera_feed.wgsl")
+        );
+        for (name, source) in [
+            ("geometry", include_str!("../shaders/geo_gbuffer.wgsl")),
+            ("lighting", include_str!("../shaders/hdr_lighting.wgsl")),
+            ("viewmodel", include_str!("../shaders/viewmodel.wgsl")),
+            ("post", post),
+        ] {
+            let module = wgpu::naga::front::wgsl::parse_str(source)
+                .unwrap_or_else(|e| panic!("{name} shader\n{}", e.emit_to_string(source)));
+            Validator::new(ValidationFlags::all(), Capabilities::all())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{name} shader\n{}", e.emit_to_string(source)));
+        }
+    }
+
+    #[test]
     fn draw_mask_hides_mcrs_translucent_only_when_water_hdr_active() {
         let high = Sector0RenderConfig {
             preset: Sector0ShaderPreset::High,

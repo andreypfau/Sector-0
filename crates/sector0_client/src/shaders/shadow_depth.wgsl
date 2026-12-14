@@ -41,7 +41,7 @@ fn vs_geo(v: GeoVertexIn, @builtin(instance_index) inst_idx: u32) -> @builtin(po
     if (tile.exclude.x != 0xffffffffu && inst.info.w == tile.exclude.x) {
         return vec4<f32>(2.0, 2.0, 2.0, 1.0);
     }
-    if (is_deco_destroyed(v.deco_bit, inst.info.y, inst.info.z)) {
+    if (v.deco_bit < -1 || is_deco_destroyed(v.deco_bit, inst.info.y, inst.info.z)) {
         return vec4<f32>(2.0, 2.0, 2.0, 1.0);
     }
     let bone_mat = bones[inst.info.x + v.bone_idx];

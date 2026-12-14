@@ -958,6 +958,7 @@ impl Plugin for Sector0VfxPassPlugin {
 
 fn consume_server_vfx_events(
     mut events: MessageReader<Sector0ServerEvent>,
+    sockets: Option<Res<super::geo_gbuffer::FxSockets>>,
     mut pool: ResMut<Sector0VfxPool>,
     mut lights: ResMut<Sector0DynamicLights>,
     mut decals: ResMut<Sector0DecalStore>,
@@ -973,7 +974,21 @@ fn consume_server_vfx_events(
                 let dir = Vec3::from_array(shot.velocity)
                     .normalize_or(Vec3::NEG_Z)
                     .to_array();
-                pool.spawn_muzzle_blast(shot.muzzle_world, dir, cal, Some(&mut lights));
+                let origin = sockets
+                    .as_deref()
+                    .and_then(|s| s.get(shot))
+                    .map_or(shot.muzzle_world, |fx| fx.flash.to_array());
+                if !origin.iter().all(|x| x.is_finite()) {
+                    continue;
+                }
+                // The vehicle preset's light reaches the whole player and ground.
+                pool.spawn_muzzle_blast(origin, dir, cal, None);
+                if !shot.suppressed {
+                    lights.push_transient(
+                        DynamicLightInput::point(origin, 1.05, [1., 0.72, 0.35], 0.88),
+                        0.05,
+                    );
+                }
             }
             ServerMessage::ProjectileImpact(imp) => {
                 if matches!(imp.kind, ImpactKind::Ricochet | ImpactKind::NonPenetration) {
@@ -1769,24 +1784,6 @@ fn extract_vfx(main: Res<MainWorld>, mut extracted: ResMut<ExtractedVfx>) {
                 age: 0.0,
                 lifetime: 1.0,
                 soft_fade: 0.15,
-            });
-        }
-        // Visual corpse markers for downed/ragdolled bodies.
-        for c in ws.corpses.values() {
-            extracted.particles.push(Particle {
-                pos_world: [c.pos[0], c.pos[1] + 0.25, c.pos[2]],
-                vel: [0.0; 3],
-                size: 0.52,
-                grow_rate: 0.0,
-                color_hdr: [0.30, 0.34, 0.26],
-                alpha: 0.92,
-                kind: ParticleKind::VoxelClod,
-                rot_rad: 0.0,
-                gravity: 0.0,
-                drag: 0.0,
-                age: 0.0,
-                lifetime: 1.0,
-                soft_fade: 0.1,
             });
         }
     }

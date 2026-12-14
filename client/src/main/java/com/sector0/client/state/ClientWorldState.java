@@ -33,6 +33,7 @@ import com.sector0.client.protocol.Sector0Messages.MedicalSessionAck;
 import com.sector0.client.protocol.Sector0Messages.MedicalState;
 import com.sector0.client.protocol.Sector0Messages.NpcPosture;
 import com.sector0.client.protocol.Sector0Messages.PeerMedicalVisualSync;
+import com.sector0.client.protocol.Sector0Messages;
 import com.sector0.client.protocol.Sector0Messages.PeerUavVisualEntry;
 import com.sector0.client.protocol.Sector0Messages.PeerUavVisualSync;
 import com.sector0.client.protocol.Sector0Messages.ArmorImpactEvent;
@@ -1656,6 +1657,10 @@ public final class ClientWorldState {
 					deadEntitiesWithCorpse.remove(m.entityId());
 				}
 			}
+			case com.sector0.client.protocol.Sector0Messages.PlayerImpactCue ignored -> {}
+			case com.sector0.client.protocol.Sector0Messages.PlayerFallCue ignored -> {
+				// Optional presentation cue. Java keeps its own ragdoll timing.
+			}
 			case CorpseRagdoll m -> {
 				deadEntitiesWithCorpse.add(m.entityId());
 				pushBounded(pendingRagdolls, m, MAX_PENDING_EVENTS);
@@ -1818,6 +1823,7 @@ public final class ClientWorldState {
 					putBounded(fiberFilaments, m.uavId(), new FiberFilamentClientState(m), MAX_FIBER_FILAMENTS);
 				}
 			}
+			case Sector0Messages.BenchSnapshot ignored -> { /* Native workbench opt-in. */ }
 			case PeerUavVisualSync m -> {
 				peerUavVisuals.clear();
 				for (PeerUavVisualEntry entry : m.peers()) {

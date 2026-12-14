@@ -41,14 +41,14 @@ use crate::tactical::{
     UiBtnStyle, UiRect, compute_required_stream_radius_chunks, cursor_to_ground_plane,
     resolve_strategic_pitch_deg, world_to_screen_px,
 };
-use crate::vehicle::camera::{dir_to_mc_yaw_pitch, mc_orientation, override_vehicle_camera};
+use crate::vehicle::camera::{mc_orientation, override_vehicle_camera};
 use crate::vehicle::control::{VehicleControlState, mc_look_dir};
 
 pub const UAV_TABLET_ALT_MIN_M: f32 = 36.0;
 pub const UAV_TABLET_ALT_MAX_M: f32 = 420.0;
 pub const UAV_TABLET_ALT_DEFAULT_M: f32 = 105.0;
 pub const UAV_TABLET_PITCH_DEG: f32 = 62.0;
-pub const UAV_TABLET_FOV_DEG: f32 = 52.0;
+pub const UAV_TABLET_FOV_DEG: f32 = crate::tactical::artillery::ARTY_FOV_DEG;
 pub const UAV_SIDEBAR_W: f32 = 286.0;
 pub const LAUNCHER_REMOTE_RANGE_M: f64 = 25.0;
 
@@ -180,8 +180,7 @@ impl UavCameraKind {
     pub fn base_fov_deg(self) -> f32 {
         match self {
             Self::FpvQuad => 110.0,
-            Self::LancetNose => 62.0,
-            Self::MavicGimbal | Self::PumaGimbal => 66.0,
+            Self::LancetNose | Self::MavicGimbal | Self::PumaGimbal => 62.0,
             Self::ShahedNose => 78.0,
         }
     }
@@ -310,6 +309,11 @@ pub struct QaUavPreview {
 
 #[derive(Resource, Debug)]
 pub struct UavControlState {
+    pub(crate) lens: super::presentation::Lens,
+    pub(crate) held_display: Option<super::presentation::Device>,
+    pub(crate) held_model: Option<&'static str>,
+    /// Camera selection is committed at hand contact, cancellable on a slot change.
+    pub(crate) camera_press: Option<(u32, f32)>,
     /// Active live camera feed UAV id (`None` when not viewing a UAV feed).
     pub live_feed_uav_id: Option<u32>,
     /// Brief static hold (`0.65 s`) after live UAV detonation/crash.
@@ -365,6 +369,10 @@ pub struct UavControlState {
 impl Default for UavControlState {
     fn default() -> Self {
         Self {
+            lens: Default::default(),
+            held_display: None,
+            held_model: None,
+            camera_press: None,
             live_feed_uav_id: None,
             impact_static_s: 0.0,
             zoom_index: 0,
@@ -431,7 +439,7 @@ impl UavControlState {
 
     #[must_use]
     pub fn current_fov_deg(&self, kind: UavCameraKind) -> f32 {
-        (kind.base_fov_deg() / self.current_zoom(kind).max(1.0)).clamp(3.0, 120.0)
+        (kind.base_fov_deg() / self.current_zoom(kind).max(1.0)).clamp(1.0, 170.0)
     }
 
     #[must_use]
@@ -551,6 +559,8 @@ impl UavControlState {
     }
 
     pub fn detach_feed(&mut self) {
+        self.camera_press = None;
+        self.lens = Default::default();
         self.live_feed_uav_id = None;
         self.impact_static_s = 0.0;
         self.zoom_index = 0;
@@ -1258,6 +1268,7 @@ pub fn sample_qa_uav_preview(
         gimbal_yaw_rad: 0.0,
         gimbal_pitch_rad: -0.95,
         prop_rpm: 8400.0,
+        surface_pose: [0.; 2],
         flight_phase: UavFlightPhase::ManualHoverRecon,
         flags: if flir { UAV_FLAG_FLIR_FEED } else { 0 },
         remaining_fuel_s: 412.0,
@@ -1266,7 +1277,7 @@ pub fn sample_qa_uav_preview(
         orbit_radius_m: 120.0,
         waypoints: vec![],
         target_pos: [0.0, -60.0, 8.0],
-        interp_t: 1.0,
+        track: Default::default(),
     };
     let tel = FpvLinkTelemetryMsg {
         uav_id: 901,
@@ -1298,14 +1309,14 @@ pub fn handle_uav_server_events(
             ServerMessage::FpvLinkTelemetry(tel) => {
                 if tel.uav_id == 0 {
                     if uav.live_feed_uav_id.is_some() && uav.qa.active_uav.is_none() {
-                        uav.live_feed_uav_id = None;
+                        uav.detach_feed();
                     }
                 } else if uav.qa.active_uav.is_none() {
                     uav.live_feed_uav_id = Some(tel.uav_id);
                 }
             }
             ServerMessage::UavDespawn(d) if uav.live_feed_uav_id == Some(d.uav_id) => {
-                uav.live_feed_uav_id = None;
+                uav.detach_feed();
                 if d.warhead_detonated || d.reason <= 2 {
                     uav.impact_static_s = 0.65;
                 }
@@ -1317,12 +1328,14 @@ pub fn handle_uav_server_events(
 
 #[derive(SystemParam)]
 pub struct UavOtherUiGuard<'w, 's> {
+    joined: Query<'w, 's, &'static mcrs_minecraft_client_world::joined_game::JoinedGame>,
     vehicle_ctrl: Res<'w, VehicleControlState>,
     arty: Res<'w, ArtilleryMapState>,
     radio: Res<'w, RadioEwState>,
     gear_ui: Res<'w, GearUiState>,
     inf: Res<'w, InfantryControlState>,
     player_slots: Query<'w, 's, &'static Slots, With<Player>>,
+    selected: Query<'w, 's, &'static mcrs_minecraft_engine_item::Selected, With<Player>>,
     custom_data: Query<'w, 's, &'static CustomData>,
 }
 
@@ -1607,12 +1620,24 @@ pub fn poll_uav_controls(
     // Track carried RQ-20 Puma & UAV tablet from player inventory.
     let mut carries_puma = false;
     let mut carries_tablet = false;
+    let active_slot = other_ui.selected.iter().next().map(|s| usize::from(s.0));
+    uav.held_display = None;
+    uav.held_model = None;
     if let Some(slots) = other_ui.player_slots.iter().next() {
         for i in 0..36usize {
             if let Some(ent) = slots.get(i)
                 && let Ok(cd) = other_ui.custom_data.get(ent)
                 && let Some(item_id) = cd.0.get_string("sector0_item_id")
             {
+                if Some(i) == active_slot {
+                    uav.held_display = super::presentation::Device::for_id(item_id);
+                    uav.held_model = match item_id {
+                        "rq20_puma" => Some("rq20_puma"),
+                        "mavic_3t" => Some("mavic_3t"),
+                        "fpv_quad_10" => Some("fpv_quad_10"),
+                        _ => None,
+                    };
+                }
                 if item_id == "rq20_puma" {
                     carries_puma = true;
                 } else if item_id == "uav_tablet" {
@@ -1635,6 +1660,7 @@ pub fn poll_uav_controls(
         || other_ui.gear_ui.is_open()
         || other_ui.inf.med_inspect_open
     {
+        uav.camera_press = None;
         return;
     }
 
@@ -1656,6 +1682,39 @@ pub fn poll_uav_controls(
         .next()
         .map(|p| [p.translation.x, p.translation.y, p.translation.z])
         .unwrap_or([0.0, -60.0, 0.0]);
+
+    let use_prop = cursor_grabbed
+        && !uav.is_live_feed()
+        && !uav.tablet_open
+        && !uav.launcher_panel_open
+        && buttons.just_pressed(MouseButton::Right)
+        && !keys.pressed(KeyCode::ShiftLeft)
+        && !keys.pressed(KeyCode::ShiftRight);
+    if use_prop && let Some(id @ ("mavic_3t" | "fpv_quad_10")) = uav.held_model {
+        if world_state
+            .bench_snapshot
+            .as_ref()
+            .is_some_and(|s| s.drone_id == id && s.battery_installed && s.item_id.is_empty())
+            && let Some(mut conn) = connections.iter_mut().next()
+            && let Some(p) = player_q.iter().next()
+        {
+            let look = mc_look_dir(p.rotation.yaw(), p.rotation.pitch()).normalize_or_zero();
+            let _ = send_sector0_client_message(
+                &mut conn,
+                &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+                    action: sector0_protocol::messages::PLACE_CAMERA_ONLY,
+                    target_uav_id: 0,
+                    eye_pos: [ppos[0], ppos[1] + 1.62, ppos[2]],
+                    look_dir: look.to_array(),
+                    drone_id: id.into(),
+                    battery_installed: true,
+                    payload_id: String::new(),
+                    fiber_spool: false,
+                }),
+            );
+        }
+        return;
+    }
 
     // On-foot interaction (`E`) with nearby UAV Launchers or grounded recoverable UAVs.
     if !uav.is_live_feed()
@@ -1692,6 +1751,7 @@ pub fn poll_uav_controls(
             .min_by(|a, b| a.4.total_cmp(&b.4));
 
         if let Some((lid, lyaw, lstate, lspec, _)) = aimed_launcher {
+            keys.clear_just_pressed(KeyCode::KeyE);
             if shift {
                 if lstate == 0 || lstate == 3 {
                     let _ = send_sector0_client_message(
@@ -1725,7 +1785,7 @@ pub fn poll_uav_controls(
         let aimed_grounded = world_state
             .uavs
             .values()
-            .filter(|r| r.flight_phase == UavFlightPhase::GroundedIdle)
+            .filter(|r| can_pick_up(r, DVec3::from_array(ppos)))
             .filter_map(|r| {
                 let up = DVec3::from_array(r.pos);
                 let d = eye.distance(up);
@@ -1735,6 +1795,7 @@ pub fn poll_uav_controls(
             .min_by(|a, b| a.2.total_cmp(&b.2));
 
         if let Some((uid, spec_id, _)) = aimed_grounded {
+            keys.clear_just_pressed(KeyCode::KeyE);
             let _ = send_sector0_client_message(
                 &mut conn,
                 &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
@@ -2396,7 +2457,45 @@ pub fn poll_uav_controls(
 
     // Enter / exit / cycle live UAV camera feed (`I`, `,`, `.`) — STRICTLY friendly & camera-capable (NEVER Shahed!).
     if let Some(mut conn) = connections.iter_mut().next() {
-        if keys.just_pressed(KeyCode::KeyI) {
+        let remote = match uav.held_display {
+            Some(super::presentation::Device::Remote) => Some("mavic_3t"),
+            Some(super::presentation::Device::Controller) => Some("fpv_quad_10"),
+            _ => None,
+        };
+        let owner = other_ui
+            .joined
+            .iter()
+            .next()
+            .and_then(|p| u32::try_from(p.player_id).ok());
+        if let Some((id, t)) = uav.camera_press.take()
+            && let Some(rec) = world_state.uavs.get(&id)
+            && remote == Some(rec.spec_id.as_str())
+            && rec.payload_id.is_empty()
+            && Some(rec.owner_entity_id) == owner
+            && !uav.is_live_feed()
+            && !uav.tablet_open
+            && !uav.launcher_panel_open
+            && cursor_grabbed
+            && !keys.just_pressed(KeyCode::Escape)
+        {
+            let t = t + dt / 0.21;
+            if t < 1. {
+                uav.camera_press = Some((id, t));
+            } else {
+                uav.gimbal_yaw_rad = rec.gimbal_yaw_rad;
+                uav.gimbal_pitch_rad = rec.gimbal_pitch_rad;
+                // Telemetry confirms entry. A rejected request must not leave a phantom camera.
+                let _ = send_sector0_client_message(
+                    &mut conn,
+                    &ClientMessage::UavCameraSwitch(UavCameraSwitchMsg {
+                        action: 0,
+                        uav_id: id,
+                    }),
+                );
+            }
+            return;
+        }
+        if keys.just_pressed(KeyCode::KeyI) || (use_prop && remote.is_some()) {
             if uav.live_feed_uav_id.is_some() {
                 let id = uav.live_feed_uav_id.unwrap_or(0);
                 let _ = send_sector0_client_message(
@@ -2412,8 +2511,21 @@ pub fn poll_uav_controls(
             } else if let Some((&first_id, rec)) = world_state
                 .uavs
                 .iter()
-                .find(|(_, r)| r.team_id == 1 && uav_spec_supports_camera(&r.spec_id))
+                .filter(|(_, r)| {
+                    r.team_id == 1
+                        && uav_spec_supports_camera(&r.spec_id)
+                        && remote.is_none_or(|id| {
+                            r.spec_id == id
+                                && r.payload_id.is_empty()
+                                && Some(r.owner_entity_id) == owner
+                        })
+                })
+                .min_by_key(|(id, r)| (Some(r.owner_entity_id) != owner, std::cmp::Reverse(**id)))
             {
+                if remote.is_some() && use_prop {
+                    uav.camera_press = Some((first_id, 0.));
+                    return;
+                }
                 let _ = send_sector0_client_message(
                     &mut conn,
                     &ClientMessage::UavCameraSwitch(UavCameraSwitchMsg {
@@ -2452,6 +2564,7 @@ pub fn poll_uav_controls(
 
     let kind = UavCameraKind::from_spec_id(&active.spec_id);
     if keys.just_pressed(KeyCode::Escape) {
+        keys.clear_just_pressed(KeyCode::Escape);
         if let Some(mut conn) = connections.iter_mut().next() {
             let _ = send_sector0_client_message(
                 &mut conn,
@@ -2468,13 +2581,13 @@ pub fn poll_uav_controls(
     // Zoom (`Z` or wheel) / FPV cam tilt.
     if kind == UavCameraKind::FpvQuad {
         if wheel_y.abs() > 0.01 {
-            uav.cam_tilt_deg = (uav.cam_tilt_deg + wheel_y * 4.0).clamp(-90.0, 60.0);
+            uav.cam_tilt_deg = (uav.cam_tilt_deg + wheel_y * 5.0).clamp(-15.0, 55.0);
         }
         if keys.just_pressed(KeyCode::PageUp) {
-            uav.cam_tilt_deg = (uav.cam_tilt_deg + 5.0).clamp(-90.0, 60.0);
+            uav.cam_tilt_deg = (uav.cam_tilt_deg + 5.0).clamp(-15.0, 55.0);
         }
         if keys.just_pressed(KeyCode::PageDown) {
-            uav.cam_tilt_deg = (uav.cam_tilt_deg - 5.0).clamp(-90.0, 60.0);
+            uav.cam_tilt_deg = (uav.cam_tilt_deg - 5.0).clamp(-15.0, 55.0);
         }
     } else if keys.just_pressed(KeyCode::KeyZ) || wheel_y > 0.1 {
         let max_idx = kind.zoom_levels().len().saturating_sub(1) as u8;
@@ -2676,6 +2789,55 @@ pub fn poll_uav_controls(
     }
 }
 
+fn can_pick_up(r: &ClientUavRecord, feet: DVec3) -> bool {
+    let d = DVec3::from_array(r.pos) - feet;
+    r.flight_phase == UavFlightPhase::GroundedIdle
+        || (matches!(r.spec_id.as_str(), "mavic_3t" | "fpv_quad_10")
+            && r.payload_id.is_empty()
+            && d.length() <= 5.
+            && d.y.abs() <= 2.5
+            && Vec3::from_array(r.vel).length() <= 3.5)
+}
+
+// The native client rebuilds MovementInput inside FixedUpdate. Hide only the
+// walking keys for that tick, then give Update the original pilot controls.
+#[derive(Resource, Default)]
+pub(super) struct FootKeys(Vec<(KeyCode, bool)>);
+pub(super) fn isolate_pilot_keys(
+    uav: Res<UavControlState>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut hidden: ResMut<FootKeys>,
+) {
+    if !uav.is_live_feed() && !uav.tablet_open {
+        return;
+    }
+    for k in [
+        KeyCode::Space,
+        KeyCode::KeyW,
+        KeyCode::KeyS,
+        KeyCode::KeyA,
+        KeyCode::KeyD,
+        KeyCode::ShiftLeft,
+        KeyCode::ControlLeft,
+    ] {
+        if keys.pressed(k) {
+            hidden.0.push((k, keys.just_pressed(k)));
+            keys.reset(k);
+        }
+    }
+}
+pub(super) fn restore_pilot_keys(
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut hidden: ResMut<FootKeys>,
+) {
+    for (k, was_new) in hidden.0.drain(..) {
+        keys.press(k);
+        if !was_new {
+            keys.clear_just_pressed(k);
+        }
+    }
+}
+
 /// Suppresses foot movement/attack inputs while piloting a live UAV feed or using the UAV tablet.
 pub fn suppress_foot_input_during_uav(
     uav: Res<UavControlState>,
@@ -2693,8 +2855,24 @@ pub fn suppress_foot_input_during_uav(
     }
 }
 
+pub(crate) fn advance_lens(
+    time: Res<Time>,
+    world_state: Res<Sector0ClientWorldState>,
+    mut uav: ResMut<UavControlState>,
+) {
+    if let Some(record) = active_uav_record(&world_state, &uav) {
+        let id = record.uav_id;
+        let target = uav.current_fov_deg(UavCameraKind::from_spec_id(&record.spec_id));
+        let tilt = uav.cam_tilt_deg;
+        uav.lens.advance(id, target, tilt, time.delta_secs());
+    } else {
+        uav.lens = Default::default();
+    }
+}
+
 /// Syncs UAV RF/EW signal noise, FLIR mode, and vanilla HUD visibility into Slice 1 renderer.
 pub fn sync_uav_render_fx(
+    gear_ui: Res<GearUiState>,
     world_state: Res<Sector0ClientWorldState>,
     vehicle_ctrl: Res<VehicleControlState>,
     uav: Res<UavControlState>,
@@ -2702,7 +2880,7 @@ pub fn sync_uav_render_fx(
     mut hud_vis: Option<ResMut<HudVisibility>>,
     mut owned_uav_fx: Local<bool>,
 ) {
-    if uav.is_live_feed() || uav.tablet_open {
+    if uav.is_live_feed() || uav.tablet_open || gear_ui.bench.is_some() {
         if uav.is_live_feed() {
             let tel = active_uav_telemetry(&world_state, &uav);
             render_cfg.uav_signal_noise = compute_uav_signal_noise(tel, uav.impact_static_s);
@@ -2773,6 +2951,59 @@ pub fn active_uav_camera_forward(rec: &ClientUavRecord, uav: &UavControlState) -
     }
 }
 
+/// Presentation only. Keep the local gimbal responsive between server snapshots.
+pub(crate) fn feed_pose(rec: &ClientUavRecord, uav: &UavControlState) -> (DVec3, bevy::math::Quat) {
+    let pose = rec.render_pose();
+    let kind = UavCameraKind::from_spec_id(&rec.spec_id);
+    // Pivot coordinates from the camera bones in assets/uav, as in UavCameraState.
+    let eye = match kind {
+        UavCameraKind::FpvQuad => Vec3::new(0.0, 1.85, -3.1),
+        UavCameraKind::MavicGimbal => Vec3::new(0.0, 1.25, -3.1),
+        UavCameraKind::PumaGimbal => Vec3::new(0.0, -2.35, -5.0),
+        UavCameraKind::LancetNose => Vec3::new(0.0, 0.0, -12.6),
+        UavCameraKind::ShahedNose => Vec3::ZERO,
+    } / 16.0;
+    let (yaw, _, _) = pose.body.to_euler(glam::EulerRot::YXZ);
+    let mount = if kind == UavCameraKind::MavicGimbal {
+        glam::Quat::from_rotation_y(yaw)
+    } else {
+        pose.body
+    };
+    let rotation = match kind {
+        UavCameraKind::FpvQuad => {
+            let tilt = uav
+                .lens
+                .current(rec.uav_id)
+                .map_or(uav.cam_tilt_deg, |l| l.tilt);
+            pose.body * glam::Quat::from_rotation_x(tilt.to_radians())
+        }
+        UavCameraKind::MavicGimbal | UavCameraKind::PumaGimbal => {
+            let tracked = uav.qa.active_uav.is_some()
+                || (kind == UavCameraKind::PumaGimbal && uav.ground_lock);
+            let y = if kind == UavCameraKind::MavicGimbal {
+                yaw
+            } else if tracked {
+                pose.gimbal_yaw
+            } else {
+                uav.gimbal_yaw_rad
+            };
+            let p = if uav.nadir_active {
+                -std::f32::consts::FRAC_PI_2 + 0.02
+            } else if tracked {
+                pose.gimbal_pitch
+            } else {
+                uav.gimbal_pitch_rad
+            };
+            glam::Quat::from_euler(glam::EulerRot::YXZ, y, p, 0.0)
+        }
+        _ => pose.body,
+    };
+    (
+        pose.pos + (mount * eye).as_dvec3(),
+        bevy::math::Quat::from_array(rotation.to_array()),
+    )
+}
+
 /// Overrides `PlayerCamera` + `CameraOrigin` when viewing a live UAV feed or open UAV tablet.
 #[allow(clippy::too_many_arguments)]
 pub fn override_uav_camera(
@@ -2808,23 +3039,20 @@ pub fn override_uav_camera(
         return;
     };
     let kind = UavCameraKind::from_spec_id(&rec.spec_id);
-    let cam_pos = DVec3::new(rec.pos[0], rec.pos[1] - 0.18, rec.pos[2]);
-    let fwd = active_uav_camera_forward(rec, &uav);
-    let (mc_yaw, mc_pitch) = dir_to_mc_yaw_pitch(fwd);
-    let roll_rad = match kind {
-        UavCameraKind::FpvQuad => rec.roll_rad,
-        UavCameraKind::LancetNose | UavCameraKind::ShahedNose => rec.roll_rad * 0.5,
-        UavCameraKind::MavicGimbal | UavCameraKind::PumaGimbal => 0.0,
-    };
+    let (cam_pos, rot) = feed_pose(rec, &uav);
 
     let origin = CameraOrigin::of(bevy::math::DVec3::new(cam_pos.x, cam_pos.y, cam_pos.z));
     if let Some(ref mut o) = origin_res {
         o.set_if_neq(origin);
     }
     tf.translation = bevy::math::Vec3::new(origin.offset.x, origin.offset.y, origin.offset.z);
-    tf.rotation = mc_orientation(mc_yaw, mc_pitch, roll_rad);
+    tf.rotation = rot;
     if let Projection::Perspective(ref mut perspective) = *proj {
-        perspective.fov = uav.current_fov_deg(kind).to_radians();
+        perspective.fov = uav
+            .lens
+            .current(rec.uav_id)
+            .map_or_else(|| uav.current_fov_deg(kind), |l| l.fov)
+            .to_radians();
     }
     *gtf = GlobalTransform::from(*tf);
 }
@@ -2844,6 +3072,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn camera_return_only_accepts_a_stationary_nearby_prop() {
+        let (mut rec, _) = sample_qa_uav_preview("fpv_quad_10", false, 0.);
+        rec.payload_id.clear();
+        rec.vel = [0.; 3];
+        rec.pos = [0., 0.8, -2.];
+        assert!(can_pick_up(&rec, DVec3::ZERO));
+        rec.vel = [0., 5., 0.];
+        assert!(!can_pick_up(&rec, DVec3::ZERO));
+        rec.vel = [0.; 3];
+        rec.pos[1] = 5.;
+        assert!(!can_pick_up(&rec, DVec3::ZERO));
+    }
+
+    #[test]
+    fn mavic_gimbal_keeps_the_horizon_and_eye_stable_under_body_roll() {
+        let (mut rec, _) = sample_qa_uav_preview("mavic_3t", false, 0.0);
+        let control = UavControlState::default();
+        let (pos, rot) = feed_pose(&rec, &control);
+        rec.roll_rad += 0.8;
+        rec.pitch_rad += 0.5;
+        let (tilted_pos, tilted_rot) = feed_pose(&rec, &control);
+        assert!(pos.distance(tilted_pos) < 1e-6);
+        assert!(rot.dot(tilted_rot).abs() > 0.99999);
+        assert!((pos.y - rec.pos[1] - 1.25 / 16.0).abs() < 1e-6);
+    }
+
+    #[test]
     fn uav_signal_noise_is_zero_for_fiber_optic_and_one_on_impact_static() {
         let (_, mut tel) = sample_qa_uav_preview("fpv_quad_10", false, 0.8);
         assert!(compute_uav_signal_noise(Some(&tel), 0.0) > 0.6);
@@ -2856,9 +3111,10 @@ mod tests {
     fn uav_camera_zoom_levels_clamp_fov_cleanly() {
         let mut st = UavControlState::default();
         assert!((st.current_fov_deg(UavCameraKind::FpvQuad) - 110.0).abs() < 0.01);
+        assert_eq!(st.current_fov_deg(UavCameraKind::PumaGimbal), 62.0);
         st.zoom_index = 3;
         assert!((st.current_zoom(UavCameraKind::MavicGimbal) - 28.0).abs() < 0.01);
-        assert!(st.current_fov_deg(UavCameraKind::MavicGimbal) >= 3.0);
+        assert_eq!(st.current_fov_deg(UavCameraKind::MavicGimbal), 62.0 / 28.0);
     }
 
     #[test]

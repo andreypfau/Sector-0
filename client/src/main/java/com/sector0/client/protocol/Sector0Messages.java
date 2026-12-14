@@ -880,6 +880,7 @@ public final class Sector0Messages {
 		FuelFirePatchSync, FiberFilamentSync,
 		RadioUdpSession, RadioStateSync, RadioSpectrumSnapshot, RadioScanResult, EwJammerRadioSync,
 		PeerUavVisualSync,
+		BenchSnapshot, PlayerFallCue, PlayerImpactCue,
 		MedicalDetailedState, MedicalInspectSnapshot, MedicalSessionAck, PeerMedicalVisualSync, CorpsePostMortemUpdate,
 		WeaponStateSync, WeaponShotBroadcast, WeaponBulletImpact, WeaponBulletBounce,
 		MagPackSessionSync, PlayerStanceSync, PlayerWeaponVisualSync, WeaponHitFeedback,
@@ -1639,6 +1640,9 @@ public final class Sector0Messages {
 			zones = List.copyOf(Objects.requireNonNull(zones, "zones"));
 		}
 	}
+
+	public record PlayerImpactCue(int entityId, int corpseId, int eventSeq, BodyZone zone, int side) implements ServerMessage {}
+	public record PlayerFallCue(int entityId, BodyZone zone, int side, int u, int v, boolean upright) implements ServerMessage {}
 
 	public record CorpseRagdoll(
 		int entityId,
@@ -3066,6 +3070,8 @@ public final class Sector0Messages {
 			Objects.requireNonNull(heldItemId, "heldItemId");
 		}
 	}
+
+	public record BenchSnapshot(String droneId, boolean batteryInstalled, String itemId) implements ServerMessage {}
 
 	public record PeerUavVisualSync(List<PeerUavVisualEntry> peers) implements ServerMessage {
 		public PeerUavVisualSync {

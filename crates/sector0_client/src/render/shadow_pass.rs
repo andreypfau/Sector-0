@@ -10,12 +10,14 @@ use mcrs_minecraft_client_world::column_change::ColumnChange;
 use mcrs_minecraft_client_world::column_store::ColumnStore;
 use mcrs_minecraft_render::sky::ExtractedSky;
 use mcrs_minecraft_render::{CameraOrigin, FrameView, WorldPass};
-use mcrs_minecraft_volume::BlockVolume;
-use mcrs_voxel::BlockPos;
+use mcrs_voxel::{ColumnPos, LocalPos};
 
+use crate::protocol_bridge::Sector0ClientWorldState;
 use crate::render::config::Sector0RenderConfig;
 use crate::render::geo_gbuffer::{GpuGeoRegistry, geo_vertex_layout};
 use crate::render::light_cluster::{GpuLightCluster, ShadowSpotlightInput};
+use crate::tactical::artillery::ArtilleryMapState;
+use crate::tactical::uav::{UavControlState, active_uav_telemetry};
 
 pub const SHADOW_ATLAS_WIDTH: u32 = 2048;
 pub const SHADOW_ATLAS_HEIGHT: u32 = 1536;
@@ -46,6 +48,7 @@ pub struct ShadowAtlasUniforms {
     pub tile_uv_bounds: [[f32; 4]; 6],
     /// xyz = clamped sun_dir, w = enabled (0/1)
     pub sun_dir_enabled: [f32; 4],
+    pub focus_relative: [f32; 4],
 }
 
 #[derive(Resource)]
@@ -66,6 +69,10 @@ pub struct ShadowAtlasGpu {
 
 #[derive(Resource, Default)]
 struct LocalShadowOccluders {
+    focus_relative: Vec3,
+    aerial: bool,
+    flight_ground: Option<(u32, f32)>,
+    flight_offset: Vec3,
     /// Section-relative positions `[f32; 3]` (6 vertices per quad) rebuilt on dirty columns / movement.
     vertices: Vec<[f32; 3]>,
     last_center: Option<IVec3>,
@@ -76,6 +83,8 @@ struct LocalShadowOccluders {
 
 #[derive(Resource, Default)]
 struct ExtractedShadowState {
+    focus_relative: Vec3,
+    aerial: bool,
     config: Sector0RenderConfig,
     occluder_verts: Vec<[f32; 3]>,
     generation: u64,
@@ -95,18 +104,17 @@ pub fn clamp_sun_direction(raw: Vec3) -> Vec3 {
     n
 }
 
-/// Unified Sun/Moon light direction from `mcrs` `ExtractedSky` (angled Z tilt matching Java
-/// so midday vehicles and walls cast clear, readable diagonal shadows onto the ground).
+/// Match Sector0AtmosphereState: the sun and moon move in the X/Y plane.
 #[must_use]
 pub(crate) fn compute_sky_light_dir(sky: Option<&ExtractedSky>) -> Vec3 {
     if let Some(sky) = sky {
         let sun_a = sky.uniform.angles[0];
-        let raw = if sun_a.is_finite() && sun_a.cos() >= -0.15 {
-            Vec3::new(-sun_a.sin(), sun_a.cos(), 0.48)
+        let raw = if sun_a.is_finite() && sun_a.cos() >= -0.24 {
+            Vec3::new(-sun_a.sin(), sun_a.cos(), 0.0)
         } else {
             let moon_a = sky.uniform.angles[1];
             if moon_a.is_finite() {
-                Vec3::new(-moon_a.sin(), moon_a.cos(), 0.42)
+                Vec3::new(-moon_a.sin(), moon_a.cos(), 0.0)
             } else {
                 Vec3::new(0.48, 0.78, 0.44)
             }
@@ -126,27 +134,42 @@ pub fn build_texel_snapped_cascade_vp(
     radius_m: f32,
     tile_res: u32,
 ) -> Mat4 {
+    cascade_for_section(IVec3::ZERO, cam_offset, sun_dir, radius_m, tile_res)
+}
+
+fn cascade_for_section(
+    section: IVec3,
+    cam_offset: Vec3,
+    sun_dir: Vec3,
+    radius_m: f32,
+    tile_res: u32,
+) -> Mat4 {
     let dir = clamp_sun_direction(sun_dir);
     let r = if radius_m.is_finite() && radius_m > 1.0 {
         radius_m
     } else {
         32.0
     };
-    let up = if dir.y.abs() > 0.96 { Vec3::Z } else { Vec3::Y };
+    // Keep the basis continuous through noon.
+    let up = if dir.z.abs() < 0.96 { Vec3::Z } else { Vec3::Y };
     let base_view = Mat4::look_to_rh(Vec3::ZERO, -dir, up);
-    let cam_ls = base_view.transform_point3(cam_offset);
-
-    let world_units_per_texel = (2.0 * r) / (tile_res.max(1) as f32);
-    let snapped_x = (cam_ls.x / world_units_per_texel).floor() * world_units_per_texel;
-    let snapped_y = (cam_ls.y / world_units_per_texel).floor() * world_units_per_texel;
-    let center_ws = base_view
-        .inverse()
-        .transform_point3(Vec3::new(snapped_x, snapped_y, cam_ls.z));
+    // Anchor the grid in world space. Only the small sub-texel correction goes
+    // back to f32, even when the camera is millions of blocks from spawn.
+    let base = glam::DVec3::from_array(section.as_dvec3().to_array()) * 16.0;
+    let light_pos = base_view
+        .as_dmat4()
+        .transform_point3(base + cam_offset.as_dvec3());
+    let step = f64::from(2.0 * r) / f64::from(tile_res.max(1));
+    let phase = light_pos.truncate() - (light_pos.truncate() / step).floor() * step;
+    let center_ws = cam_offset
+        - base_view
+            .transpose()
+            .transform_vector3(phase.as_vec2().extend(0.0));
 
     // Bounded depth span (84m for c0, 192m for c1) keeps NDC bias tight and prevents Peter-Panning.
     let half_depth = (r * 1.15).clamp(42.0, 96.0);
     let eye = center_ws + dir * half_depth;
-    let view = Mat4::look_at_rh(eye, center_ws, up);
+    let view = Mat4::look_to_rh(eye, -dir, up);
     let proj = Mat4::orthographic_rh(-r, r, -r, r, 0.5, half_depth * 2.0 + 0.5);
     proj * view
 }
@@ -217,13 +240,13 @@ pub struct Sector0ShadowPassPlugin;
 
 impl Plugin for Sector0ShadowPassPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<LocalShadowOccluders>().add_systems(
-            Update,
-            (
-                mark_occluders_dirty.after(ClientTerrainSet::Settle),
-                rebuild_local_block_occluders.after(mark_occluders_dirty),
-            ),
-        );
+        app.init_resource::<LocalShadowOccluders>()
+            .add_systems(Update, mark_occluders_dirty.after(ClientTerrainSet::Settle))
+            .add_systems(
+                PostUpdate,
+                rebuild_local_block_occluders
+                    .after(crate::tactical::artillery::override_artillery_strategic_camera),
+            );
 
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
@@ -244,16 +267,113 @@ fn mark_occluders_dirty(
     mut changes: MessageReader<ColumnChange>,
     mut occluders: ResMut<LocalShadowOccluders>,
 ) {
-    if changes.read().next().is_some() {
-        occluders.dirty = true;
+    let (radius, _, _) = caster_radii(occluders.aerial);
+    for change in changes.read() {
+        let (sx, sz) = match change {
+            ColumnChange::Arrived(p, _) | ColumnChange::Departed(p, _) => (p.x, p.z),
+            ColumnChange::Filled(p) => (p.0.x, p.0.z),
+            ColumnChange::Reblocked(p, _) => (p.x >> 4, p.z >> 4),
+            ColumnChange::Relit(..) | ColumnChange::Signed(..) => continue,
+        };
+        // Distant streaming columns cannot change a face in this local mesh.
+        if occluders.last_center.is_none_or(|c| {
+            let range = |x: i32| ((x - radius - 1) >> 4)..=((x + radius + 1) >> 4);
+            range(c.x).contains(&sx) && range(c.z).contains(&sz)
+        }) {
+            occluders.dirty = true;
+        }
     }
 }
 
+// On overhead views let the existing 23–29 m cascade crossfade retire local
+// terrain casters before the moving cache boundary. Dynamic meshes still
+// render in both sun cascades and spotlights retain their local casters.
+fn draw_block_tile(aerial: bool, tile: usize) -> bool {
+    !aerial || tile != 1
+}
+
+impl LocalShadowOccluders {
+    // A render-origin shift alone doesn't change the blocks casting shadows.
+    // Move the existing vertices by exactly one integer section offset.
+    fn rebase(&mut self, next: IVec3) {
+        let Some(old) = self.last_section.replace(next) else {
+            return;
+        };
+        if old == next {
+            return;
+        }
+        let delta = ((old - next) * 16).as_vec3();
+        for [x, y, z] in &mut self.vertices {
+            *x += delta.x;
+            *y += delta.y;
+            *z += delta.z;
+        }
+        self.generation = self.generation.wrapping_add(1);
+    }
+}
+
+fn caster_radii(aerial: bool) -> (i32, i32, i32) {
+    if aerial { (42, 38, 6) } else { (38, 14, 12) }
+}
+
+fn flight_ground_y(previous: Option<f32>, target: f32, dt: f32) -> f32 {
+    let Some(y) = previous else { return target };
+    // Telemetry can move from a treetop to the valley floor in one packet.
+    // Filter in absolute Y so a camera section change never moves the grid.
+    let step = dt.clamp(0., 0.1);
+    let delta = (target - y) * (1. - (-6. * step).exp());
+    y + delta.clamp(-12. * step, 12. * step)
+}
+
+// Bias the local cascade toward the visible terrain. A shallow view must
+// still cover the ground below, and a camera turn must not teleport the cache.
+fn flight_lookahead(previous: Option<Vec3>, dir: Vec3, alt: f32, dt: f32) -> Vec3 {
+    let target =
+        (Vec3::new(dir.x, 0., dir.z) * (alt.max(0.) / (-dir.y).max(0.6))).clamp_length_max(18.);
+    let Some(prev) = previous else { return target };
+    let dt = dt.clamp(0., 0.1);
+    prev + ((target - prev) * (1. - (-8. * dt).exp())).clamp_length_max(36. * dt)
+}
+
+// Keep the shadowed volume on the ground while the camera is high above it.
+// The vertex buffer remains relative to the same section as the camera.
+fn shadow_focus(
+    origin: &CameraOrigin,
+    map: &ArtilleryMapState,
+    uav: &UavControlState,
+    world: &Sector0ClientWorldState,
+) -> Vec3 {
+    let base = glam::DVec3::from_array(origin.section.as_dvec3().to_array()) * 16.0;
+    let offset = Vec3::from_array(origin.offset.to_array());
+    let focus = if map.open {
+        (glam::DVec3::new(map.center_x, map.ground_y, map.center_z) - base).as_vec3()
+    } else if uav.tablet_open {
+        (glam::DVec3::new(
+            uav.tablet_center_x,
+            uav.tablet_ground_y,
+            uav.tablet_center_z,
+        ) - base)
+            .as_vec3()
+    } else if let Some(id) = uav.live_feed_uav_id
+        && let Some(tel) = active_uav_telemetry(world, uav).filter(|t| t.uav_id == id)
+    {
+        offset - Vec3::Y * tel.agl_altitude_m.max(0.0)
+    } else {
+        offset
+    };
+    if focus.is_finite() { focus } else { offset }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn rebuild_local_block_occluders(
     cfg: Res<Sector0RenderConfig>,
+    time: Res<Time>,
     origin: Option<Res<CameraOrigin>>,
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
+    map: Res<ArtilleryMapState>,
+    uav: Res<UavControlState>,
+    world: Res<Sector0ClientWorldState>,
     mut occluders: ResMut<LocalShadowOccluders>,
 ) {
     if cfg.resolve().cascade_count == 0 {
@@ -262,37 +382,110 @@ fn rebuild_local_block_occluders(
     let (Some(origin), Some(columns), Some(blocks)) = (origin, columns, blocks) else {
         return;
     };
-    let cam_block = IVec3::new(
-        origin.section.x * 16 + origin.offset.x.floor() as i32,
-        origin.section.y * 16 + origin.offset.y.floor() as i32,
-        origin.section.z * 16 + origin.offset.z.floor() as i32,
-    );
+    let mut focus = shadow_focus(&origin, &map, &uav, &world);
+    let aerial = map.open || uav.tablet_open || uav.live_feed_uav_id.is_some();
+    if aerial != occluders.aerial {
+        occluders.aerial = aerial;
+        occluders.dirty = true;
+    }
+    if let Some(id) = uav
+        .live_feed_uav_id
+        .filter(|_| !map.open && !uav.tablet_open)
+    {
+        let base_y = (origin.section.y * 16) as f32;
+        let prev = occluders
+            .flight_ground
+            .filter(|(last, _)| *last == id)
+            .map(|(_, y)| y);
+        let y = flight_ground_y(prev, base_y + focus.y, time.delta_secs());
+        occluders.flight_ground = Some((id, y));
+        focus.y = y - base_y;
+        if let Some(record) = crate::tactical::uav::active_uav_record(&world, &uav) {
+            let (_, rot) = crate::tactical::uav::feed_pose(record, &uav);
+            let forward = Vec3::from_array((rot * bevy::math::Vec3::NEG_Z).to_array());
+            occluders.flight_offset = flight_lookahead(
+                prev.map(|_| occluders.flight_offset),
+                forward,
+                origin.offset.y - focus.y,
+                time.delta_secs(),
+            );
+            focus += occluders.flight_offset;
+        }
+    } else {
+        occluders.flight_ground = None;
+        occluders.flight_offset = Vec3::ZERO;
+    }
+    occluders.focus_relative = focus;
+    let (r_xz, r_y, step_y) = caster_radii(aerial);
+    let cam_block = origin.section * 16 + IVec3::from_array(focus.floor().as_ivec3().to_array());
     let moved_far = occluders.last_center.is_none_or(|c| {
         let d = (c - cam_block).abs();
-        d.x >= 8 || d.z >= 8 || d.y >= 12
+        d.x >= 8 || d.z >= 8 || d.y >= step_y
     });
-    let section_changed = occluders.last_section != Some(origin.section);
-    if !occluders.dirty && !moved_far && !section_changed {
+    if !occluders.dirty && !moved_far && occluders.last_section.is_some() {
+        occluders.rebase(origin.section);
         return;
     }
 
     occluders.vertices.clear();
-    let is_solid = |x: i32, y: i32, z: i32| -> bool {
-        columns.block(BlockPos::new(x, y, z)).is_ok_and(|id| {
-            let flags = blocks.state(id).flags;
-            !flags.contains(BlockStateFlags::IS_AIR)
-                && flags.contains(BlockStateFlags::IS_SOLID_RENDER)
-        })
-    };
+    // One padded occupancy volume per rebuild. Read contiguous rows from
+    // resident sections once instead of looking up six neighbours per face.
+    let pad = IVec3::new(r_xz + 1, r_y + 1, r_xz + 1);
+    let lo = cam_block - pad;
+    let hi = cam_block + pad;
+    let width = hi.x - lo.x + 1;
+    let index = |x, y, z| (((y - lo.y) * width + (z - lo.z)) * width + (x - lo.x)) as usize;
+    let mut solid = vec![false; index(hi.x, hi.y, hi.z) + 1];
+    // The tall aerial cache often covers many empty rows. Visit only rows
+    // containing casters, without changing the order or the padded neighbours.
+    let mut occupied_rows = vec![false; solid.len() / width as usize];
+    for sz in (lo.z >> 4)..=(hi.z >> 4) {
+        for sx in (lo.x >> 4)..=(hi.x >> 4) {
+            let Some(col) = columns.get(ColumnPos::new(sx, sz)) else {
+                continue;
+            };
+            let x0 = lo.x.max(sx * 16);
+            let count = (hi.x.min(sx * 16 + 15) - x0 + 1) as usize;
+            for y in lo.y..=hi.y {
+                let Some(section) = col.section(y >> 4) else {
+                    continue;
+                };
+                for z in lo.z.max(sz * 16)..=hi.z.min(sz * 16 + 15) {
+                    let src = LocalPos::new(x0 as u8, y as u8, z as u8).index();
+                    let dst = index(x0, y, z);
+                    let mut occupied = false;
+                    for (v, &id) in solid[dst..dst + count]
+                        .iter_mut()
+                        .zip(&section.blocks[src..src + count])
+                    {
+                        let flags = blocks.state(id).flags;
+                        // Cutout leaf blocks are absent from IS_SOLID_RENDER.
+                        // Their exterior is sufficient for stable canopy shadows.
+                        *v = !flags.contains(BlockStateFlags::IS_AIR)
+                            && (flags.contains(BlockStateFlags::IS_SOLID_RENDER)
+                                || blocks
+                                    .owner(id)
+                                    .is_some_and(|b| b.identifier.as_str().ends_with("_leaves")));
+                        occupied |= *v;
+                    }
+                    if occupied && let Some(row) = occupied_rows.get_mut(dst / width as usize) {
+                        *row = true;
+                    }
+                }
+            }
+        }
+    }
+    let is_solid = |x, y, z| solid[index(x, y, z)];
 
     let sec_base = origin.section * 16;
-    let r_xz = 38;
-    let r_y = 14;
     let mut quads = 0usize;
 
     // Scan top-down so elevated roofs/walls are always captured first before hitting the quad cap.
     'outer: for y in ((cam_block.y - r_y)..=(cam_block.y + r_y)).rev() {
         for z in (cam_block.z - r_xz)..=(cam_block.z + r_xz) {
+            if occupied_rows.get(index(lo.x, y, z) / width as usize) == Some(&false) {
+                continue;
+            }
             for x in (cam_block.x - r_xz)..=(cam_block.x + r_xz) {
                 if !is_solid(x, y, z) {
                     continue;
@@ -380,9 +573,12 @@ fn extract_shadow_state(main: Res<MainWorld>, mut extracted: ResMut<ExtractedSha
     if let Some(cfg) = main.get_resource::<Sector0RenderConfig>() {
         extracted.config = *cfg;
     }
-    if let Some(occ) = main.get_resource::<LocalShadowOccluders>()
-        && extracted.generation != occ.generation
-    {
+    if let Some(occ) = main.get_resource::<LocalShadowOccluders>() {
+        extracted.focus_relative = occ.focus_relative;
+        extracted.aerial = occ.aerial;
+        if extracted.generation == occ.generation {
+            return;
+        }
         extracted.occluder_verts = occ.vertices.clone();
         extracted.generation = occ.generation;
         extracted.occluders_updated = true;
@@ -583,6 +779,7 @@ fn create_shadow_atlas(device: &wgpu::Device) -> ShadowAtlasGpu {
         spot_vp: [Mat4::IDENTITY.to_cols_array_2d(); 4],
         tile_uv_bounds: atlas_tile_uv_bounds(),
         sun_dir_enabled: [0.45, 0.82, 0.35, 0.0],
+        focus_relative: [0.0; 4],
     };
 
     ShadowAtlasGpu {
@@ -626,13 +823,10 @@ fn raster_shadow_atlas(
     let plan = extracted.config.resolve();
     let sun_dir = compute_sky_light_dir(sky.as_deref());
 
-    let cam_off = Vec3::new(
-        frame_view.camera_offset.x,
-        frame_view.camera_offset.y,
-        frame_view.camera_offset.z,
-    );
-    let c0_vp = build_texel_snapped_cascade_vp(cam_off, sun_dir, 32.0, SUN_CASCADE_RES);
-    let c1_vp = build_texel_snapped_cascade_vp(cam_off, sun_dir, 128.0, SUN_CASCADE_RES);
+    let cam_off = extracted.focus_relative;
+    let section = frame_view.camera_section;
+    let c0_vp = cascade_for_section(section, cam_off, sun_dir, 32.0, SUN_CASCADE_RES);
+    let c1_vp = cascade_for_section(section, cam_off, sun_dir, 128.0, SUN_CASCADE_RES);
 
     let spots: &[ShadowSpotlightInput] = light_cluster
         .as_deref()
@@ -650,6 +844,7 @@ fn raster_shadow_atlas(
         sun_splits: [32.0, 128.0, plan.cascade_count as f32, spot_count as f32],
         spot_vp: spot_vps,
         tile_uv_bounds: atlas_tile_uv_bounds(),
+        focus_relative: cam_off.extend(0.0).to_array(),
         sun_dir_enabled: [
             sun_dir.x,
             sun_dir.y,
@@ -834,7 +1029,7 @@ fn raster_shadow_atlas(
         pass.set_viewport(cfg.vx, cfg.vy, cfg.vw, cfg.vh, 0.0, 1.0);
         pass.set_scissor_rect(cfg.vx as u32, cfg.vy as u32, cfg.vw as u32, cfg.vh as u32);
 
-        if atlas.block_vert_count > 0 {
+        if atlas.block_vert_count > 0 && draw_block_tile(extracted.aerial, idx) {
             pass.set_pipeline(&atlas.block_pipeline);
             pass.set_bind_group(0, &block_bg, &[dyn_off]);
             pass.set_vertex_buffer(0, atlas.block_vb.slice(..));
@@ -892,6 +1087,122 @@ mod tests {
             .map(|(x, y)| (x - y).abs())
             .fold(0.0_f32, f32::max);
         assert!(max_diff < 1e-3, "sub-texel shift caused jitter: {max_diff}");
+    }
+
+    #[test]
+    fn crossing_section_preserves_the_world_positions_of_cached_shadow_vertices() {
+        let old = IVec3::new(1, -4, -1);
+        let next = IVec3::new(0, -3, 0);
+        let mut mesh = LocalShadowOccluders {
+            last_section: Some(old),
+            last_center: Some(IVec3::new(14, -48, 0)),
+            vertices: vec![[0., 15., 16.], [1., 16., 15.]],
+            ..Default::default()
+        };
+        let before = mesh.vertices.clone();
+        mesh.rebase(next);
+        assert_eq!(mesh.vertices, vec![[16., -1., 0.], [17., 0., -1.]]);
+        assert_eq!(mesh.last_center, Some(IVec3::new(14, -48, 0)));
+        assert_eq!(mesh.generation, 1);
+        mesh.rebase(next);
+        assert_eq!(mesh.generation, 1);
+        mesh.rebase(old);
+        assert_eq!(mesh.vertices, before);
+        assert_eq!(mesh.generation, 2);
+    }
+
+    #[test]
+    fn shadow_focus_follows_the_ground_for_map_and_aerial_camera() {
+        let origin = CameraOrigin::of(bevy::math::DVec3::new(1.0, 4.0, 42.0));
+        let world = Sector0ClientWorldState::default();
+        let mut map = ArtilleryMapState::default();
+        let mut uav = UavControlState::default();
+        let (rec, tel) = crate::tactical::uav::sample_qa_uav_preview("rq20_puma", false, 0.0);
+        uav.live_feed_uav_id = Some(rec.uav_id);
+        uav.qa.telemetry = Some(tel);
+        assert_eq!(shadow_focus(&origin, &map, &uav, &world).y, -24.0);
+        uav.detach_feed();
+        assert_eq!(shadow_focus(&origin, &map, &uav, &world).y, 4.0);
+        map.open = true;
+        map.center_x = 1.0;
+        map.center_z = 2.0;
+        map.ground_y = -60.0;
+        assert_eq!(
+            shadow_focus(&origin, &map, &uav, &world),
+            Vec3::new(1.0, -60.0, -30.0)
+        );
+    }
+
+    #[test]
+    fn shadow_lookahead_is_bounded_and_stable_on_camera_turns() {
+        let front = flight_lookahead(None, Vec3::NEG_Z, 80., 0.016);
+        assert!(front.z < -12. && front.length() <= 19.);
+        let turn = flight_lookahead(Some(front), Vec3::Z, 80., 0.016);
+        assert!(turn.distance(front) < 1.);
+        assert_eq!(flight_lookahead(None, Vec3::NEG_Y, 100., 0.016), Vec3::ZERO);
+        assert!(flight_lookahead(None, Vec3::NEG_Z, 1., 0.016).length() < 2.);
+    }
+
+    #[test]
+    fn aerial_casters_blend_out_before_the_cached_boundary() {
+        let (horizontal, vertical, step_y) = caster_radii(true);
+        assert!(horizontal - 8 >= 32);
+        assert!(vertical - step_y >= 32);
+        assert!(draw_block_tile(true, 0));
+        assert!(!draw_block_tile(true, 1));
+        assert!(draw_block_tile(true, 2));
+        assert!(draw_block_tile(false, 1));
+    }
+
+    #[test]
+    fn flight_height_follows_hills_without_snapping_to_treetops() {
+        let y = flight_ground_y(Some(64.), 77., 1. / 60.);
+        assert!(y > 64. && y < 64.25);
+        assert_eq!(flight_ground_y(None, 77., 0.), 77.);
+        assert_eq!(flight_ground_y(Some(64.), 65., 0.), 64.);
+    }
+
+    #[test]
+    fn shadow_texel_phase_survives_moving_across_cache_and_section_edges() {
+        let sun = Vec3::new(-0.49, 0.76, 0.41).normalize();
+        let point = Vec3::new(-16.5, 65.5, 14.75);
+        for r in [32., 128.] {
+            let project = |t: f32| {
+                let focus = point + Vec3::new(t, (t * 0.21).sin() * 3., -0.75 * t);
+                let section = IVec3::from_array((focus / 16.).floor().as_ivec3().to_array());
+                let base = Vec3::from_array(section.as_vec3().to_array()) * 16.;
+                let vp = cascade_for_section(section, focus - base, sun, r, SUN_CASCADE_RES);
+                vp.transform_point3(point - base).truncate() * (SUN_CASCADE_RES as f32 * 0.5)
+            };
+            for step in -320..=320 {
+                let delta = project(step as f32 * 0.05) - project(0.);
+                assert!(
+                    (delta - delta.round()).length() < 0.001,
+                    "phase drift {delta:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shadow_grid_does_not_jump_when_render_origin_changes_section() {
+        let sun = Vec3::new(0.48, 0.78, 0.44).normalize();
+        let camera = Vec3::new(16.0, 3.5, 6.25);
+        let point = Vec3::new(12.0, 1.0, 1.0);
+        for r in [32.0, 128.0] {
+            let project = |section: IVec3| {
+                let base = Vec3::from_array(section.as_vec3().to_array()) * 16.0;
+                let vp = cascade_for_section(section, camera - base, sun, r, SUN_CASCADE_RES);
+                vp.transform_point3(point - base).truncate() * (SUN_CASCADE_RES as f32 * 0.5)
+            };
+            for section in [IVec3::X, IVec3::Y, IVec3::NEG_Z] {
+                let delta = project(IVec3::ZERO) - project(section);
+                assert!(
+                    delta.length() < 0.001,
+                    "grid shifted {delta:?} shadow texels at {r}m"
+                );
+            }
+        }
     }
 
     #[test]

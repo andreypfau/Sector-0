@@ -39,6 +39,18 @@ import java.util.Optional;
 import org.junit.jupiter.api.Test;
 
 class UavProtocolRoundtripTest {
+	@Test
+	void privateBenchRoundtrip() throws Exception {
+		var snapshot = new com.sector0.client.protocol.Sector0Messages.BenchSnapshot("mavic_3t", true, "");
+		byte[] wire = Sector0Codec.encodeServer(snapshot);
+		assertEquals(0x27, wire[2]);
+		assertEquals(snapshot, Sector0Codec.decodeServer(wire));
+		for (int action : new int[]{7, 8}) {
+			var request = new UavEquipmentAction(action, 0, new double[3], new float[]{0, 0, -1}, "mavic_3t", true, "", false);
+			assertEquals(request, Sector0Codec.decodeClient(Sector0Codec.encodeClient(request)));
+		}
+	}
+
 
 	@Test
 	void constantsAndFlagsMatchContract() throws Exception {

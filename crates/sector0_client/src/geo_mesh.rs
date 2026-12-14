@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3};
-use sector0_data::geo::{GeoBone, GeoCube, GeoModel, GeoUv};
+use sector0_data::geo::{GeoBone, GeoCorner, GeoCube, GeoModel, GeoPolyMesh, GeoPolys, GeoUv};
 use sector0_data::vehicle::VehicleSpec;
 
 use crate::protocol_bridge::ClientVehicleRecord;
@@ -169,6 +169,17 @@ pub fn bake_geo_model(model: &GeoModel, units_per_meter: f32) -> BakedGeoMesh {
     for (bone_idx, bone) in model.bones.iter().enumerate() {
         let clamped_bone_idx = bone_idx.min(MAX_VEHICLE_BONES - 1) as u32;
         let bone_heat = classify_bone_thermal_heat(&bone.name);
+        if let Some(poly) = &bone.poly_mesh {
+            emit_poly_mesh(
+                poly,
+                scale,
+                [tex_w, tex_h],
+                clamped_bone_idx,
+                bone_heat,
+                &mut vertices,
+                &mut indices,
+            );
+        }
         for cube in &bone.cubes {
             let center_u = [
                 cube.origin[0] + cube.size[0] * 0.5,
@@ -209,6 +220,92 @@ pub fn bake_geo_model(model: &GeoModel, units_per_meter: f32) -> BakedGeoMesh {
         } else {
             16.0
         },
+    }
+}
+
+/// Bedrock mesh vertices use the same model space as cube corners. The GPU
+/// applies the pivot/parent transforms once, using the existing bone palette.
+fn emit_poly_mesh(
+    mesh: &GeoPolyMesh,
+    scale: f32,
+    atlas: [f32; 2],
+    bone_idx: u32,
+    heat: f32,
+    vertices: &mut Vec<GeoVertex>,
+    indices: &mut Vec<u32>,
+) {
+    let [tw, th] = if mesh.normalized_uvs { [1., 1.] } else { atlas };
+    let sample = |[p, n, t]: GeoCorner| {
+        let [x, y, z] = *mesh.positions.get(p as usize)?;
+        let [a, b, c] = *mesh.normals.get(n as usize)?;
+        let [u, v] = *mesh.uvs.get(t as usize)?;
+        let pos = Vec3::new(-x, y, z) * scale;
+        if !pos.is_finite() {
+            return None;
+        }
+        Some(GeoVertex {
+            pos: pos.to_array(),
+            normal: Vec3::new(-a, b, c).normalize_or_zero().to_array(),
+            uv: [u / tw, 1. - v / th],
+            bone_idx,
+            deco_bit: -1,
+            heat,
+            _pad: 0.,
+        })
+    };
+    let mut triangle = |a, b, c| {
+        let (Some(a), Some(b), Some(c)) = (sample(a), sample(b), sample(c)) else {
+            return;
+        };
+        let origin = Vec3::from_array(a.pos);
+        let Some(face) = (Vec3::from_array(b.pos) - origin)
+            .cross(Vec3::from_array(c.pos) - origin)
+            .try_normalize()
+        else {
+            // Blockbench also encodes triangles as quads with a repeated corner.
+            return;
+        };
+        let avg =
+            Vec3::from_array(a.normal) + Vec3::from_array(b.normal) + Vec3::from_array(c.normal);
+        let reverse = face.dot(avg) <= 0.;
+        let fallback = if reverse { -face } else { face };
+        let Ok(start) = u32::try_from(vertices.len()) else {
+            return;
+        };
+        let Some(end) = start.checked_add(2) else {
+            return;
+        };
+        for mut v in [a, b, c] {
+            if v.normal == [0.; 3] {
+                v.normal = fallback.to_array();
+            }
+            vertices.push(v);
+        }
+        indices.extend(if reverse {
+            [start, end, start + 1]
+        } else {
+            [start, start + 1, end]
+        });
+    };
+    let mut emit = |corners: &[GeoCorner]| match *corners {
+        [a, b, c] => triangle(a, b, c),
+        [a, b, c, d] => {
+            triangle(a, b, c);
+            triangle(a, c, d);
+        }
+        _ => {}
+    };
+    match &mesh.polys {
+        GeoPolys::Indexed(faces) => faces.iter().for_each(|f| emit(f)),
+        GeoPolys::Sequential(kind) => {
+            let width = kind.width();
+            for i in (0..mesh.positions.len()).step_by(width) {
+                let corners: [GeoCorner; 4] = std::array::from_fn(|j| [(i + j) as u32; 3]);
+                if let Some(face) = corners.get(..width) {
+                    emit(face);
+                }
+            }
+        }
     }
 }
 
@@ -704,6 +801,76 @@ fn resolve_face_uv(cube: &GeoCube, face_name: &str, tex_w: f32, tex_h: f32) -> O
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    fn poly_fixture(polys: &str, normalized: bool) -> String {
+        r#"{"format_version":"1.12.0","minecraft:geometry":[{"description":{
+        "identifier":"geometry.t","texture_width":64,"texture_height":32},"bones":[
+        {"name":"base","cubes":[{"origin":[0,0,0],"size":[1,1,1],"uv":[0,0]}]},
+        {"name":"leaf","parent":"base","poly_mesh":{
+        "normalized_uvs":NORM,"positions":[[2,0,0],[4,0,0],[4,2,0],[2,2,0]],
+        "normals":[[0,0,1],[0,0,1],[0,0,1],[0,0,1]],
+        "uvs":[[0.25,0.75],[32,16],[32,0],[0,0]],"polys":POLYS}}]}]}"#
+            .replace("NORM", &normalized.to_string())
+            .replace("POLYS", polys)
+    }
+
+    #[test]
+    fn poly_mesh_bakes_mixed_geometry_with_split_indices_and_mirrored_winding() {
+        let json = poly_fixture("[[[0,0,1],[1,0,2],[2,0,3],[3,0,0]]]", false);
+        let mesh = bake_geo_model(&sector0_data::geo::parse_geo_json(&json).unwrap(), 2.);
+        assert_eq!(mesh.indices.len(), 36 + 6);
+        let v = mesh
+            .vertices
+            .iter()
+            .find(|v| v.bone_idx == 1 && v.pos == [-1., 0., 0.])
+            .unwrap();
+        assert_eq!(v.uv, [0.5, 0.5]);
+        assert_eq!(v.deco_bit, -1);
+        for tri in mesh.indices[36..].as_chunks::<3>().0 {
+            let point = |n: usize| Vec3::from_array(mesh.vertices[tri[n] as usize].pos);
+            assert!((point(1) - point(0)).cross(point(2) - point(0)).z > 0.);
+        }
+    }
+
+    #[test]
+    fn poly_mesh_normalized_uv_triangle_and_padded_triangle() {
+        for faces in [
+            "[[[0,0,0],[1,0,1],[2,0,2]]]",
+            "[[[0,0,0],[1,0,1],[2,0,2],[2,0,2]]]",
+        ] {
+            let json = poly_fixture(faces, true);
+            let mesh = bake_geo_model(&sector0_data::geo::parse_geo_json(&json).unwrap(), 16.);
+            assert_eq!(mesh.indices.len(), 39);
+            assert!(
+                mesh.vertices
+                    .iter()
+                    .any(|v| v.bone_idx == 1 && v.uv == [0.25, 0.25])
+            );
+        }
+    }
+
+    #[test]
+    fn poly_mesh_rejects_bad_indices_and_lists() {
+        for bad in [
+            "[[[4,0,0],[1,0,0],[2,0,2]]]",
+            "[[[1,4,0],[0,0,0],[2,0,2]]]",
+            "[[[1,0,4],[0,0,0],[2,0,2]]]",
+            "[[[0,0,0]]]",
+            r#""tri_list""#,
+        ] {
+            assert!(
+                sector0_data::geo::parse_geo_json(&poly_fixture(bad, true)).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn poly_mesh_supports_unindexed_quad_list() {
+        let json = poly_fixture(r#""quad_list""#, true);
+        let mesh = bake_geo_model(&sector0_data::geo::parse_geo_json(&json).unwrap(), 16.);
+        assert_eq!(mesh.indices.len(), 42);
+    }
 
     #[test]
     fn bakes_real_abrams_geo_json_with_finite_geometry_and_turret_bones() {

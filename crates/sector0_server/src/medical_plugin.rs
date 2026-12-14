@@ -399,6 +399,16 @@ impl Plugin for Sector0MedicalPlugin {
     }
 }
 
+pub(crate) fn impact_cue(entity_id: u32, corpse_id: u32, event_seq: u16, hit: AnatomicalHit) -> ServerMessage {
+    ServerMessage::PlayerImpactCue {
+        entity_id,
+        corpse_id,
+        event_seq,
+        zone: to_proto_zone(hit.zone),
+        side: hit.surface_side.min(3),
+    }
+}
+
 pub fn to_proto_zone(z: BodyZone) -> ProtoBodyZone {
     match z {
         BodyZone::Head => ProtoBodyZone::Head,
@@ -2471,6 +2481,23 @@ pub(crate) fn step_medical_simulation(
             }
         }
 
+        // Direct medical events (including the local QA command) have no
+        // projectile visual event. Never replay a hit on a respawned player.
+        if ev.cause == DamageCause::Ballistic && ev.ballistic_wound.is_none()
+            && armor_impact_mat.is_none() && ev.damage > 0.0
+        {
+            let target = if prev_life == LifeState::Dead {
+                pending_corpses.get(&net_id).or_else(|| {
+                    corpses.iter().map(|(_, c)| c).filter(|c| c.owner_entity_id == net_id)
+                        .max_by_key(|c| c.corpse_id)
+                }).map(|c| c.corpse_id)
+            } else {
+                (med.0.life_state != LifeState::Dead).then_some(0)
+            };
+            if let Some(id) = target {
+                broadcast_sector0(&mut packets, sessions.iter().copied(), &impact_cue(net_id, id, 0, ev.hit));
+            }
+        }
         if let Some(kind) = outcome.ragdoll {
             let ragdoll_pos = unseat_player(
                 &mut commands,
@@ -2494,6 +2521,24 @@ pub(crate) fn step_medical_simulation(
                 *posture = PlayerPostureState::Normal;
                 if prev_posture != PlayerPostureState::Normal && !dirty_visuals.contains(&entity) {
                     dirty_visuals.push(entity);
+                }
+                if ev.cause == DamageCause::Ballistic {
+                    use sector0_protocol::messages::PlayerFallCueMsg;
+                    let coord = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    broadcast_sector0(
+                        &mut packets,
+                        sessions.iter().copied(),
+                        &ServerMessage::PlayerFallCue(PlayerFallCueMsg {
+                            entity_id: net_id,
+                            zone: to_proto_zone(ev.hit.zone),
+                            side: ev.hit.surface_side.min(3),
+                            u: coord(ev.hit.surface_u),
+                            v: coord(ev.hit.surface_v),
+                            upright: prev_life == LifeState::Alive
+                                && prev_posture == PlayerPostureState::Normal
+                                && occupant.is_none(),
+                        }),
+                    );
                 }
                 let corpse = build_and_broadcast_player_corpse(
                     &mut runtime,

@@ -9,6 +9,7 @@
 /client/logs/
 
 # Temporary runtime & world data
+/sector0/workbench/
 /world/
 /worlds/
 /run/

@@ -18,6 +18,7 @@ use sector0_protocol::messages::{
     MagPackSessionSyncMsg, PlayerGearSyncMsg, WeaponActionRequestMsg, WeaponAttachSwapRequestMsg,
 };
 
+use super::bench::tray::{Load, Stock, Tray};
 use crate::audio::PlaySoundRequest;
 use crate::infantry::control::active_weapon_state;
 use crate::infantry::state::InfantryControlState;
@@ -46,6 +47,11 @@ pub struct QaGearPreview {
 
 #[derive(Resource, Debug, Default)]
 pub struct GearUiState {
+    pub(crate) bench: Option<super::bench::Bench>,
+    prepared: Load,
+    prepared_id: Option<&'static str>,
+    subscribe_after: f32,
+    pending: Option<Receipt>,
     pub active_panel: GearPanelKind,
     pub selected_row: usize,
     pub selected_bp_slot: usize,
@@ -59,6 +65,7 @@ pub struct GearUiState {
 
 #[derive(SystemParam)]
 pub struct GearUiGuard<'w> {
+    assets: Option<Res<'w, crate::render::geo_gbuffer::Sector0AssetsRoot>>,
     screens: Option<Res<'w, ScreenStack>>,
     screen_state: Option<Res<'w, Screen>>,
     vehicle_ctrl: Res<'w, VehicleControlState>,
@@ -68,10 +75,87 @@ pub struct GearUiGuard<'w> {
     radio: Res<'w, RadioEwState>,
 }
 
+#[derive(SystemParam)]
+pub struct BenchInventory<'w, 's> {
+    player: Query<
+        'w,
+        's,
+        (
+            &'static mcrs_minecraft_engine_item::Slots,
+            Option<&'static mcrs_minecraft_game_mode::Abilities>,
+        ),
+        With<Player>,
+    >,
+    items: Query<
+        'w,
+        's,
+        (
+            &'static mcrs_minecraft_item_component::CustomData,
+            Option<&'static mcrs_minecraft_item_component::Count>,
+        ),
+    >,
+}
+impl BenchInventory<'_, '_> {
+    fn stock(&self, catalog: &super::bench::tray::Catalog) -> Stock {
+        let mut stock = Stock::default();
+        let Some((slots, abilities)) = self.player.iter().next() else {
+            return stock;
+        };
+        stock.creative = abilities.is_some_and(|a| a.instant_build);
+        for slot in 0..36 {
+            let Some(entity) = slots.get(slot) else {
+                stock.space = true;
+                continue;
+            };
+            if let Ok((cd, qty)) = self.items.get(entity)
+                && let Some(id) = cd.0.get_string("sector0_item_id")
+                && let Some(i) = catalog.items.iter().position(|v| v.id == id)
+                && let Some(count) = stock.counts.get_mut(i)
+            {
+                *count += u16::from(qty.map_or(1, |n| n.get()));
+            }
+        }
+        stock
+    }
+}
+#[derive(Clone, Copy, Debug)]
+struct Receipt {
+    catalog: &'static super::bench::tray::Catalog,
+    next: Load,
+    before: Stock,
+    until: f32,
+}
+impl Receipt {
+    fn accepted(self, old: Load, now: Stock) -> bool {
+        if self.before.creative {
+            return true;
+        }
+        let delta = |i: usize, up: bool| {
+            self.before
+                .counts
+                .get(i)
+                .zip(now.counts.get(i))
+                .is_some_and(|(a, b)| if up { b > a } else { b < a })
+        };
+        (old.battery == self.next.battery || delta(0, old.battery))
+            && (old.item == self.next.item
+                || (old.item.is_none_or(|i| delta(i, true))
+                    && self.next.item.is_none_or(|i| delta(i, false))))
+    }
+}
+
 impl GearUiState {
+    fn for_model(&self, id: &str) -> Load {
+        if self.prepared_id == Some(id) {
+            self.prepared
+        } else {
+            Load::default()
+        }
+    }
+
     #[must_use]
     pub fn is_open(&self) -> bool {
-        self.active_panel != GearPanelKind::None
+        self.bench.is_some() || self.active_panel != GearPanelKind::None
     }
 }
 
@@ -212,7 +296,10 @@ fn send_panel_close_packet(panel: GearPanelKind, conn: &mut ClientConnection) {
 
 #[allow(clippy::too_many_arguments)]
 pub fn poll_gear_ui_controls(
-    keys: Res<ButtonInput<KeyCode>>,
+    bag: BenchInventory,
+    time: Res<Time>,
+    mut wheel: MessageReader<bevy::input::mouse::MouseWheel>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
     buttons: Res<ButtonInput<MouseButton>>,
     window_q: Query<&Window, With<PrimaryWindow>>,
     guard: GearUiGuard,
@@ -223,6 +310,79 @@ pub fn poll_gear_ui_controls(
     mut gear_ui: ResMut<GearUiState>,
     mut sound_requests: MessageWriter<PlaySoundRequest>,
 ) {
+    if joined.is_empty() {
+        gear_ui.pending = None;
+        gear_ui.prepared = Load::default();
+        gear_ui.prepared_id = None;
+        gear_ui.subscribe_after = 0.;
+        gear_ui.bench = None;
+        return;
+    }
+    let snapshot = world_state.bench_snapshot.as_ref();
+    if snapshot.is_none()
+        && time.elapsed_secs() >= gear_ui.subscribe_after
+        && let Some(mut conn) = connections.iter_mut().next()
+    {
+        gear_ui.subscribe_after = time.elapsed_secs() + 2.;
+        let _ = send_sector0_client_message(
+            &mut conn,
+            &ClientMessage::UavEquipmentAction(sector0_protocol::messages::UavEquipmentActionMsg {
+                action: sector0_protocol::messages::BENCH_SUBSCRIBE,
+                target_uav_id: 0,
+                eye_pos: [0.; 3],
+                look_dir: [0., 0., -1.],
+                drone_id: String::new(),
+                battery_installed: false,
+                payload_id: String::new(),
+                fiber_spool: false,
+            }),
+        );
+    }
+    if let Some(s) = snapshot {
+        gear_ui.prepared_id = ["mavic_3t", "fpv_quad_10", "rq20_puma"]
+            .into_iter()
+            .find(|id| *id == s.drone_id);
+        gear_ui.prepared = Load {
+            battery: s.battery_installed,
+            item: None,
+        };
+        if let Some(t) = gear_ui.bench.and_then(|b| b.tray)
+            && s.drone_id == t.catalog.id
+        {
+            gear_ui.prepared.item = t.catalog.items.iter().position(|c| c.id == s.item_id);
+        }
+    }
+    if let Some(req) = gear_ui.pending {
+        let now = bag.stock(req.catalog);
+        let confirmed = snapshot.map_or_else(
+            || req.accepted(gear_ui.for_model(req.catalog.id), now),
+            |s| {
+                s.drone_id == req.catalog.id
+                    && s.battery_installed == req.next.battery
+                    && s.item_id
+                        == req
+                            .next
+                            .item
+                            .and_then(|i| req.catalog.items.get(i))
+                            .map_or("", |c| c.id.as_str())
+            },
+        );
+        if confirmed {
+            gear_ui.prepared = req.next;
+            gear_ui.prepared_id = Some(req.catalog.id);
+            gear_ui.pending = None;
+            if let Some(t) = gear_ui.bench.as_mut().and_then(|b| b.tray.as_mut())
+                && t.catalog.id == req.catalog.id
+            {
+                t.confirmed(req.next);
+            }
+            sound_requests.write(PlaySoundRequest {
+                relative_path: "uav/drop_servo_click.ogg".to_owned(),
+            });
+        } else if time.elapsed_secs() > req.until {
+            gear_ui.pending = None;
+        }
+    }
     // Auto-switch to MagPacking if server activates a session.
     if world_state.mag_pack.as_ref().is_some_and(|m| m.active)
         && gear_ui.active_panel == GearPanelKind::None
@@ -245,6 +405,105 @@ pub fn poll_gear_ui_controls(
         || guard.radio.ew_panel_open
         || guard.inf.med_inspect_open
     {
+        gear_ui.bench = None;
+        return;
+    }
+
+    let turns = wheel
+        .read()
+        .map(|ev| match ev.unit {
+            bevy::input::mouse::MouseScrollUnit::Pixel => ev.y / 60.,
+            bevy::input::mouse::MouseScrollUnit::Line => ev.y,
+        })
+        .sum::<f32>();
+    let model = guard
+        .uav
+        .held_model
+        .or_else(|| guard.uav.held_display.map(|d| d.id()));
+    if let Some(mut view) = gear_ui.bench {
+        let close =
+            keys.clear_just_pressed(KeyCode::Escape) || keys.clear_just_pressed(KeyCode::KeyC);
+        if let Some(t) = view.tray.as_mut() {
+            t.load = gear_ui.for_model(t.catalog.id);
+            t.stock = bag.stock(t.catalog);
+            t.busy = gear_ui.pending.is_some();
+            if close || model != Some(view.id) {
+                t.close();
+            } else if keys.clear_just_pressed(KeyCode::KeyF) {
+                t.flip();
+            }
+        } else if close {
+            gear_ui.bench = None;
+            return;
+        }
+        if window_q
+            .iter()
+            .next()
+            .is_none_or(|w| !view.update(w, &buttons, turns, time.delta_secs()))
+        {
+            gear_ui.bench = None;
+            return;
+        }
+        if let Some(t) = view.tray.as_mut()
+            && let Some(next) = t.change.take()
+            && gear_ui.pending.is_none()
+            && let Some(mut conn) = connections.iter_mut().next()
+        {
+            let msg = sector0_protocol::messages::UavEquipmentActionMsg {
+                action: 5,
+                target_uav_id: 0,
+                eye_pos: [0.; 3],
+                look_dir: [0., 0., -1.],
+                drone_id: view.id.to_owned(),
+                battery_installed: next.battery,
+                payload_id: next
+                    .item
+                    .and_then(|i| t.catalog.items.get(i))
+                    .map(|c| c.id.clone())
+                    .unwrap_or_default(),
+                fiber_spool: false,
+            };
+            if send_sector0_client_message(&mut conn, &ClientMessage::UavEquipmentAction(msg))
+                .is_ok()
+            {
+                gear_ui.pending = Some(Receipt {
+                    catalog: t.catalog,
+                    next,
+                    before: t.stock,
+                    until: time.elapsed_secs() + 2.5,
+                });
+                t.busy = true;
+            }
+        }
+        gear_ui.bench = Some(view);
+        return;
+    }
+    let shift_down = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    if !gear_ui.is_open()
+        && let Some(id) = model
+        && (keys.clear_just_pressed(KeyCode::KeyC)
+            || (matches!(id, "mavic_3t" | "fpv_quad_10")
+                && buttons.just_pressed(MouseButton::Right)
+                && world_state.bench_snapshot.as_ref().is_none_or(|s| {
+                    s.drone_id != id || !s.battery_installed || !s.item_id.is_empty()
+                }))
+            || (matches!(id, "mavic_3t" | "fpv_quad_10" | "rq20_puma")
+                && shift_down
+                && (keys.clear_just_pressed(KeyCode::KeyE)
+                    || buttons.just_pressed(MouseButton::Right))))
+    {
+        let mut view = super::bench::Bench::new(id);
+        if let Some(mut t) = guard.assets.as_ref().and_then(|a| Tray::open_for(&a.0, id)) {
+            t.load = gear_ui.for_model(id);
+            if let Some(s) = snapshot
+                && s.drone_id == id
+            {
+                t.load.item = t.catalog.items.iter().position(|c| c.id == s.item_id);
+            }
+            t.stock = bag.stock(t.catalog);
+            view.tray = Some(t);
+        }
+        gear_ui.bench = Some(view);
         return;
     }
 
@@ -373,6 +632,7 @@ pub fn poll_gear_ui_controls(
     }
 
     if keys.just_pressed(KeyCode::Escape) {
+        keys.clear_just_pressed(KeyCode::Escape);
         let prev = gear_ui.active_panel;
         if let Some(mut conn) = connections.iter_mut().next() {
             send_panel_close_packet(prev, &mut conn);
@@ -634,6 +894,28 @@ pub fn poll_gear_ui_controls(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_matching_inventory_delta_confirms_the_swap() {
+        let t = Tray::open(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets"))
+            .unwrap();
+        let mut stock = Stock::default();
+        stock.counts[0] = 1;
+        let req = Receipt {
+            catalog: t.catalog,
+            next: Load {
+                battery: true,
+                item: None,
+            },
+            before: stock,
+            until: 2.5,
+        };
+        assert!(!req.accepted(Load::default(), stock));
+        stock.counts[1] = 1;
+        assert!(!req.accepted(Load::default(), stock));
+        stock.counts[0] = 0;
+        assert!(req.accepted(Load::default(), stock));
+    }
 
     #[test]
     fn sample_gear_preview_populates_plate_carrier_backpack_and_mag_pack() {

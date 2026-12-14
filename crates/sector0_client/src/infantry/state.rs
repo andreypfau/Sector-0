@@ -12,6 +12,19 @@ use crate::infantry::catalog::ClientWeaponCatalog;
 /// Distinguishes infantry tactical flashlight from vehicle headlights in ShadowAtlas exclusion.
 pub const LOCAL_PLAYER_CASTER_ID: u32 = 0xFFFF_FFFE;
 
+// Animation cadence in radians per second. Physics and movement packets
+// keep their existing timing. Two foot contacts occur in a complete cycle.
+pub(crate) const WALK_PHASE: f32 = 5.85;
+pub(crate) const RUN_PHASE: f32 = 7.25;
+pub(crate) const CRAWL_PHASE: f32 = 2.90;
+
+// A presentation-only follow-through. The simulation spring is very short,
+// so the first-person model otherwise looks idle between two captured frames.
+fn shot_follow_through(age: f32) -> f32 {
+    let t = ((age - 0.036) / 0.206).clamp(0., 1.);
+    1. - t * t * (3. - 2. * t)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParkourActionKind {
     Vault1B,
@@ -37,10 +50,63 @@ impl ParkourActionKind {
     }
 }
 
+/// A block supports the complete palm pair, even when approaching a corner.
+pub(crate) fn palm_center(
+    feet: glam::DVec3,
+    forward: glam::DVec3,
+    x: i32,
+    top: i32,
+    z: i32,
+) -> glam::DVec3 {
+    let edge = |from: f64, cell: i32, side: f64| {
+        let inset = 0.15 + 0.28 * side.abs().min(1.);
+        from.clamp(f64::from(cell) + inset, f64::from(cell) + 1. - inset)
+    };
+    glam::DVec3::new(
+        edge(feet.x, x, forward.z),
+        f64::from(top),
+        edge(feet.z, z, forward.x),
+    )
+}
+
+/// Project the world-space contact into the independently rendered 70 degree
+/// arm layer. Keep the division in camera space after subtracting the origin.
+pub(crate) fn project_palm(
+    at: glam::DVec3,
+    eye: glam::DVec3,
+    rotation: glam::Quat,
+    fov: f32,
+) -> Option<Vec3> {
+    let v = rotation.inverse() * (at - eye).as_vec3();
+    if v.z >= -0.05 || !v.is_finite() {
+        return None;
+    }
+    let scale = 35_f32.to_radians().tan() / (0.5 * fov.to_radians()).tan();
+    let xy = (v.truncate() * (scale / -v.z)).clamp(glam::Vec2::splat(-1.6), glam::Vec2::splat(1.6));
+    Some(xy.extend(-1.) * 0.43)
+}
+
+#[test]
+fn projected_hand_follows_the_block_in_camera_space() {
+    let eye = glam::DVec3::new(1_000_000.0, 65.3, 1_000_000.0);
+    let target = eye + glam::DVec3::new(0.2, -0.23, -0.63);
+    for angle in [0., 0.22, -0.31] {
+        let view = glam::Quat::from_rotation_z(angle);
+        let point = project_palm(target, eye, view, 90.).unwrap();
+        let scene = view.inverse() * (target - eye).as_vec3();
+        let ndc = point.truncate() / (-point.z * 35_f32.to_radians().tan());
+        assert!(ndc.abs_diff_eq(scene.truncate() / (-scene.z), 0.0001));
+    }
+    assert!(project_palm(eye + glam::DVec3::Z, eye, glam::Quat::IDENTITY, 70.).is_none());
+}
+
 #[derive(Clone, Debug)]
 pub struct ActiveParkourAction {
     pub kind: ParkourActionKind,
     pub elapsed_s: f32,
+    pub ledge: Option<(f64, Vec3)>,
+    pub palms: [glam::DVec3; 2],
+    pub confirmed: bool,
 }
 
 impl ActiveParkourAction {
@@ -93,6 +159,8 @@ pub struct ViewmodelPose {
     pub recoil_z_m: f32,
     /// Active Bedrock `.animation.json` playback state.
     pub anim: WeaponAnimPlayback,
+    pub parkour: Option<f32>,
+    pub palms: Option<[Vec3; 2]>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -101,6 +169,8 @@ pub struct QaInfantryPreview {
     pub weapon_override: Option<WeaponStateSyncMsg>,
     /// Optional QA preview medical state for testing 7-zone Tarkov HUD.
     pub medical_override: Option<MedicalStateMsg>,
+    /// Local post-processing preview. Never sent to the server.
+    pub medical_fx: Option<[[f32;4];2]>,
     pub force_ads: Option<bool>,
     pub force_tactical_mode: Option<u8>,
     pub force_stance: Option<PlayerStance>,
@@ -110,11 +180,14 @@ pub struct QaInfantryPreview {
 
 #[derive(Resource, Debug)]
 pub struct InfantryControlState {
+    pub(crate) using: Option<super::item_use::Use>,
     pub stance: PlayerStance,
     /// Smooth camera eye offset relative to standing `1.62 m` (`0.0` stand, `-0.35` crouch, `-1.20` prone).
     pub smooth_eye_offset_m: f32,
     pub parkour: Option<ActiveParkourAction>,
-    pub roll_elapsed_s: Option<f32>,
+    pub(crate) last_ground: Option<glam::DVec3>,
+    pub(crate) roll: Option<super::roll::Roll>,
+    pub(crate) roll_facing: Option<Vec3>,
     pub roll_cooldown_s: f32,
     pub ads_held: bool,
     pub ads_progress_01: f32,
@@ -170,10 +243,13 @@ pub struct InfantryControlState {
 impl Default for InfantryControlState {
     fn default() -> Self {
         Self {
+            using: None,
             stance: PlayerStance::Standing,
             smooth_eye_offset_m: 0.0,
             parkour: None,
-            roll_elapsed_s: None,
+            last_ground: None,
+            roll: None,
+            roll_facing: None,
             roll_cooldown_s: 0.0,
             ads_held: false,
             ads_progress_01: 0.0,
@@ -382,12 +458,20 @@ pub fn compute_viewmodel_pose(
         .map(|w| w.weapon_class)
         .unwrap_or(WeaponClass::Rifle);
 
-    let (hip_pos, hip_rot) = match class {
+    let (mut hip_pos, mut hip_rot) = match class {
         WeaponClass::Pistol => (Vec3::new(0.145, -0.158, -0.465), Vec3::new(1.0, 2.0, -1.5)),
         WeaponClass::Sniper => (Vec3::new(0.205, -0.204, -0.390), Vec3::new(1.2, 1.8, -2.0)),
         WeaponClass::Rifle => (Vec3::new(0.195, -0.196, -0.365), Vec3::new(1.2, 2.1, -2.0)),
     };
 
+    if let Some(spec) = catalog.render_spec(weapon_id) {
+        let offset = Vec3::from_array(spec.view_offset_m);
+        let rotation = Vec3::from_array(spec.view_rotation_deg);
+        if offset.is_finite() && rotation.is_finite() {
+            hip_pos += offset;
+            hip_rot += rotation;
+        }
+    }
     let scale = weapon_1p_scale(weapon_id, catalog);
     let inv_u = scale / 32.0;
     let mut ads_eye_z_local = 0.0_f32;
@@ -404,7 +488,13 @@ pub fn compute_viewmodel_pose(
                 (rs.anchors.slot_optic[2] + anchor[2]) * inv_u,
             );
             ads_eye_z_local = eye_local.z;
-            Vec3::new(-eye_local.x, -eye_local.y, -relief - eye_local.z)
+            // The EXPS window center sits above its exported pivot.
+            let center_y = if optic_id == "optic_eotech_exps3" {
+                0.25 * inv_u
+            } else {
+                0.
+            };
+            Vec3::new(-eye_local.x, -eye_local.y - center_y, -relief - eye_local.z)
         } else {
             let relief = rs.ads_iron_eye_relief_m.clamp(0.16, 0.52);
             let eye_local = Vec3::new(
@@ -427,10 +517,12 @@ pub fn compute_viewmodel_pose(
     let mut rot = hip_rot.lerp(Vec3::ZERO, ads_t) + Vec3::new(-1.4, 1.8, -5.5) * ads_arc;
 
     // Layer 2: Recoil spring kickback into shoulder + pitch kick (damped in ADS so ocular stays clear of near plane).
-    let spring_z = ctrl.recoil.spring_z_m.clamp(0.0, 0.105);
+    let follow = shot_follow_through(ctrl.fire_anim_s);
+    let spring_z = ctrl.recoil.spring_z_m.clamp(0.0, 0.105).max(0.039 * follow);
     pos.z += spring_z * (1.0 - ads_t * 0.58);
     pos.y += spring_z * 0.12;
-    rot.x += ctrl.recoil.spring_pitch_deg * (1.0 - ads_t * 0.35);
+    let pitch_lift = ctrl.recoil.spring_pitch_deg.max(3.9 * follow);
+    rot.x += pitch_lift * (1.0 - ads_t * 0.49);
     rot.y += ctrl.recoil.camera_yaw_deg.clamp(-4.0, 4.0) * 0.25 * (1.0 - ads_t * 0.45);
     rot.z += ctrl.recoil.spring_roll_deg;
 
@@ -454,10 +546,13 @@ pub fn compute_viewmodel_pose(
     let walk_s = ctrl.walk_bob_strength.clamp(0.0, 1.0);
     let bob_amp = (1.0 - ads_t * 0.78) * walk_s * (1.0 + sprint_b * 0.85);
     let ph = ctrl.walk_bob_phase;
-    pos.x += ph.sin() * 0.0115 * bob_amp;
-    pos.y += (ph * 2.0).cos().abs() * -0.0125 * bob_amp;
-    pos.z += (ph * 2.0).sin() * 0.0045 * bob_amp;
-    rot.z += ph.sin() * 1.45 * bob_amp;
+    let crawl = ((-ctrl.smooth_eye_offset_m - 0.35) / 0.85).clamp(0., 1.);
+    pos.x += (ph.sin() * 0.0115 + crawl * (ph - 0.35).sin() * 0.015) * bob_amp;
+    // Two smooth contacts per stride. abs(cos(2p)) doubled the frequency
+    // and introduced a sharp cusp on every quarter turn.
+    pos.y -= (0.5 + 0.5 * (ph * 2.0).cos()) * 0.0125 * bob_amp;
+    pos.z += (ph * 2.0).sin() * (0.0045 + 0.011 * crawl) * bob_amp;
+    rot.z += (ph.sin() * 1.45 + crawl * (ph - 0.3).sin() * 1.25) * bob_amp;
     rot.x += (ph * 2.0).cos() * 0.85 * bob_amp;
     rot.y += ph.cos() * 0.65 * bob_amp;
 
@@ -477,6 +572,14 @@ pub fn compute_viewmodel_pose(
         rot += Vec3::new(-32.0, -14.0, 18.0) * inv;
     }
 
+    if let Some(action) = &ctrl.parkour {
+        let t = action.progress_01();
+        let lower = (t * 6.).min(1.).min((1. - t) * 4.);
+        let amount = lower * lower * (3. - 2. * lower);
+        pos += Vec3::new(0.08, -0.46, -0.04) * amount;
+        rot += Vec3::new(-35., -14., 14.) * amount;
+    }
+
     // Wall obstruction straight-back retraction.
     if ctrl.obstruction_01 > 0.01 {
         let ob = ctrl.obstruction_01.clamp(0.0, 1.0);
@@ -490,13 +593,17 @@ pub fn compute_viewmodel_pose(
     let reload_dur = catalog
         .weapon_def(weapon_id)
         .map(|d| {
-            if ctrl.reload_is_empty {
+            if ctrl.reload_is_empty || reload_state == 2 {
                 d.reload_dry_s.max(0.5)
             } else {
                 d.reload_tactical_s.max(0.5)
             }
         })
-        .unwrap_or(if ctrl.reload_is_empty { 2.60 } else { 2.15 });
+        .unwrap_or(if ctrl.reload_is_empty || reload_state == 2 {
+            2.60
+        } else {
+            2.15
+        });
     let reload_progress_01 = if reload_state != 0 {
         (ctrl.reload_elapsed_s / reload_dur).clamp(0.0, 1.0)
     } else {
@@ -504,11 +611,15 @@ pub fn compute_viewmodel_pose(
     };
     if reload_dip_01 > 0.0 {
         // Smooth cant envelope so magazine well tilts naturally toward camera during mag swap.
-        let env = (reload_progress_01 * std::f32::consts::PI).sin().powf(0.55);
-        pos += Vec3::new(-0.024, -0.032, 0.016) * env;
-        rot += Vec3::new(8.0, 12.0, 18.0) * env;
+        // The clip already turns the model. Pull it into view without
+        // adding a second competing rotation or a singular end tangent.
+        let env = (reload_progress_01 * std::f32::consts::PI).sin().powi(2);
+        pos += Vec3::new(-0.038, 0.064, -0.12) * env;
+        rot += Vec3::new(-6.0, -4.0, 4.0) * env;
     }
-    if let Some(ins) = ctrl.inspect_elapsed_s {
+    if let Some(ins) = ctrl.inspect_elapsed_s
+        && !catalog.authored_inspections.contains_key(weapon_id)
+    {
         let s = ((ins / 1.8).clamp(0.0, 1.0) * std::f32::consts::PI).sin();
         pos += Vec3::new(-0.04, 0.03, 0.05) * s;
         rot += Vec3::new(14.0, 34.0, -18.0) * s;
@@ -562,7 +673,15 @@ pub fn compute_viewmodel_pose(
     };
     let bolt_kick_m = ((2.9 / 32.0) * bolt_pulse).max((spring_z * 0.72).clamp(0.0, 0.085));
 
+    if let Some(roll) = ctrl.roll {
+        let tuck = (roll.arch() * 1.45).clamp(0., 1.);
+        let w = tuck * tuck * (3. - 2. * tuck);
+        pos = pos.lerp(Vec3::new(0.115, -0.197, -0.44), w);
+        rot = rot.lerp(Vec3::new(1.0, 53., -14.), w);
+    }
     ViewmodelPose {
+        parkour: ctrl.parkour.as_ref().map(ActiveParkourAction::progress_01),
+        palms: None,
         pos_m: pos,
         rot_deg: rot,
         muzzle_flash_01: (ctrl.muzzle_flash_s / ctrl.muzzle_flash_dur_s.max(0.01)).clamp(0.0, 1.0),
@@ -663,6 +782,81 @@ mod tests {
     use crate::vehicle::catalog::default_assets_root;
 
     #[test]
+    fn ak12_reload_hand_tracks_exit_and_return_without_a_jump() {
+        let assets = default_assets_root();
+        let set = crate::infantry::anim::load_weapon_animation_set(&assets, "ak12_2023");
+        for name in ["reload_tactical", "reload_empty"] {
+            let clip = &set.clips[name];
+            let hand = &clip.bones["hand_left_ik"].position;
+            assert!(hand.len() >= 8);
+            assert!(hand.iter().any(|k| k.value.y < -10.));
+            assert_eq!(hand.first().unwrap().value, Vec3::ZERO);
+            assert_eq!(hand.last().unwrap().value, Vec3::ZERO);
+            assert_eq!(hand.last().unwrap().time_s, clip.length_s);
+            assert!(hand.windows(2).all(|p| p[0].time_s < p[1].time_s));
+            if name == "reload_empty" {
+                assert!(
+                    hand.iter()
+                        .filter(|k| (1.55..2.2).contains(&k.time_s))
+                        .all(|k| k.value.length() > 2.)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn authored_inspection_uses_mesh_hands_and_one_motion_source() {
+        let assets = default_assets_root();
+        let cat = ClientWeaponCatalog::load_from_assets(&assets);
+        for id in [
+            "ak12_2023",
+            "m4a1_block2",
+            "svds",
+            "awm_338",
+            "glock17",
+            "deagle_50",
+        ] {
+            let mut ctrl = InfantryControlState::default();
+            let pose = |c: &InfantryControlState| compute_viewmodel_pose(id, "", 0, c, &cat);
+            let idle = pose(&ctrl);
+            ctrl.inspect_elapsed_s = Some(0.9);
+            let ins = pose(&ctrl);
+            assert_eq!(ins.anim.clip, ActiveWeaponClip::Inspect);
+            assert_eq!(ins.rot_deg, idle.rot_deg, "{id}: duplicate procedural spin");
+            let set = crate::infantry::anim::load_weapon_animation_set(&assets, id);
+            let clip = &set.clips["inspect"];
+            assert_eq!(
+                cat.authored_inspections.get(id),
+                Some(&clip.length_s),
+                "{id}"
+            );
+            assert!(clip.length_s > 3.);
+            let geo = std::fs::read_to_string(
+                assets
+                    .join("weapons")
+                    .join(id)
+                    .join(format!("{id}.geo.json")),
+            )
+            .unwrap();
+            let model = sector0_data::geo::parse_geo_json(&geo).unwrap();
+            assert!(model.bones.iter().any(|b| b.poly_mesh.is_some()), "{id}");
+            let baked = crate::geo_mesh::bake_geo_model(&model, 32.0);
+            for bone in ["hand_left_ik", "hand_right_ik", "weapon_body"] {
+                assert!(baked.bone_by_name.contains_key(bone), "{id}/{bone}");
+                let keys = &clip.bones[bone].position;
+                assert!(keys.len() >= 4);
+                assert_eq!(keys.last().unwrap().value, Vec3::ZERO, "{id}/{bone}");
+            }
+            for i in 0..=32 {
+                let mut playback = ins.anim;
+                playback.time_s = clip.length_s * i as f32 / 32.0;
+                let matrices = crate::infantry::anim::evaluate_weapon_bones(&baked, &set, playback);
+                assert!(matrices.iter().all(|m| m.is_finite()), "{id} sample {i}");
+            }
+        }
+    }
+
+    #[test]
     fn verbal_mag_fullness_brackets_match_tarkov_bands() {
         assert_eq!(verbal_mag_fullness(30, 30, true), "MAG FULL");
         assert_eq!(verbal_mag_fullness(22, 30, true), "MORE THAN HALF");
@@ -671,6 +865,21 @@ mod tests {
         assert_eq!(verbal_mag_fullness(2, 30, true), "ALMOST EMPTY");
         assert_eq!(verbal_mag_fullness(0, 30, true), "MAG EMPTY (1 IN CHAMBER)");
         assert_eq!(verbal_mag_fullness(0, 30, false), "EMPTY");
+    }
+
+    #[test]
+    fn model_recovering_after_first_frame_returns_to_rest() {
+        let cat = ClientWeaponCatalog::load_from_assets(&default_assets_root());
+        let mut ctrl = InfantryControlState::default();
+        let pose = |c: &InfantryControlState| compute_viewmodel_pose("ak12_2023", "", 0, c, &cat);
+        let idle = pose(&ctrl);
+        ctrl.fire_anim_s = 0.11;
+        let lift = pose(&ctrl);
+        assert!(lift.rot_deg.x - idle.rot_deg.x > 1.5);
+        assert!(lift.pos_m.z - idle.pos_m.z > 0.015);
+        ctrl.fire_anim_s = 0.28;
+        assert_eq!(pose(&ctrl).rot_deg, idle.rot_deg);
+        assert_eq!(pose(&ctrl).pos_m, idle.pos_m);
     }
 
     #[test]

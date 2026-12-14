@@ -28,7 +28,9 @@ use sector0_protocol::messages::{
 use crate::infantry::catalog::ClientWeaponCatalog;
 use crate::infantry::control::{MED_TREATMENT_ITEMS, active_weapon_state};
 use crate::infantry::state::{InfantryControlState, medical_state_should_show_hud};
-use crate::menu::{MenuAction, MenuFocusField, Sector0MenuState, build_menu_layout};
+use crate::menu::{MenuAction, MenuFocusField, Sector0MenuState};
+#[path = "title.rs"]
+mod title;
 use crate::protocol_bridge::{ClientVehicleRecord, Sector0ClientWorldState};
 use crate::render::config::OpticsMode;
 use crate::render::post_chain::run_post_chain;
@@ -100,6 +102,8 @@ pub struct HudVertex {
 
 #[derive(Clone, Debug)]
 struct ExtractedMenuHud {
+    paused: bool,
+    settings: Option<ClientOptions>,
     server_input: String,
     username_input: String,
     view_distance: u8,
@@ -211,11 +215,11 @@ pub(crate) struct Hud2dPipeline {
     vb: wgpu::Buffer,
     font_view: wgpu::TextureView,
     med_icons_view: wgpu::TextureView,
+    title_view: wgpu::TextureView,
     sampler: wgpu::Sampler,
     pip_sampler: wgpu::Sampler,
     empty_pip_view: wgpu::TextureView,
     _empty_pip_tex: wgpu::Texture,
-    _med_icons_tex: wgpu::Texture,
 }
 
 pub struct Sector0Hud2dPlugin;
@@ -258,18 +262,22 @@ fn suppress_vanilla_mcrs_hud(mut layers: Query<&mut GuiLayer, VanillaHudLayerFil
 
 fn extract_hud_state(main: Res<MainWorld>, mut out: ResMut<ExtractedHudRes>) {
     let mut state = ExtractedHudState::default();
-    if main
-        .get_resource::<WorldShown>()
-        .is_some_and(|s| *s != WorldShown::Shown)
+    let active_menu = main
+        .get_resource::<Sector0MenuState>()
+        .filter(|m| m.visible || m.paused);
+    if active_menu.is_some()
+        || main
+            .get_resource::<WorldShown>()
+            .is_some_and(|s| *s != WorldShown::Shown)
     {
-        if let Some(menu) = main.get_resource::<Sector0MenuState>()
-            && menu.visible
-        {
+        if let Some(menu) = active_menu {
             let vd = main
                 .get_resource::<ClientOptions>()
                 .and_then(|o| o.view_distance)
                 .unwrap_or(VIEW_DISTANCE_DEFAULT);
             state.menu_overlay = Some(ExtractedMenuHud {
+                paused: menu.paused,
+                settings: menu.settings,
                 server_input: menu.server_input.clone(),
                 username_input: menu.username_input.clone(),
                 view_distance: vd,
@@ -412,7 +420,8 @@ fn extract_hud_state(main: Res<MainWorld>, mut out: ResMut<ExtractedHudRes>) {
             state.infantry_mounted_ads = inf.mounted && inf.ads_progress_01 > 0.5;
             state.infantry_ads_progress = inf.ads_progress_01;
             state.infantry_nvg_active = inf.infantry_nvg_active;
-            state.infantry_med_inspect_open = inf.med_inspect_open;
+            state.infantry_med_inspect_open =
+                inf.med_inspect_open && inf.using.is_none_or(|u| !u.accepted || !u.commit);
             state.infantry_med_selected_zone = inf.med_selected_zone;
             state.infantry_med_selected_item_idx = inf.med_selected_item_idx;
             if let Some(ws) = active_weapon_state(world_state, inf) {
@@ -437,7 +446,13 @@ fn extract_hud_state(main: Res<MainWorld>, mut out: ResMut<ExtractedHudRes>) {
             let kind = UavCameraKind::from_spec_id(&rec.spec_id);
             state.tactical.uav_live = Some(rec.clone());
             state.tactical.uav_telemetry = active_uav_telemetry(world_state, uav).cloned();
-            state.tactical.uav_zoom = uav.current_zoom(kind);
+            let (_, rot) = crate::tactical::uav::feed_pose(rec, uav);
+            let forward = rot * bevy::math::Vec3::NEG_Z;
+            state.tactical.heading = forward.x.atan2(-forward.z).to_degrees().rem_euclid(360.);
+            state.tactical.uav_zoom = uav.lens.current(rec.uav_id).map_or_else(
+                || uav.current_zoom(kind),
+                |l| kind.base_fov_deg() / l.fov.max(1.),
+            );
             state.tactical.uav_flir = uav.flir_active;
             state.tactical.uav_nadir = uav.nadir_active;
             state.tactical.uav_ground_lock = uav.ground_lock;
@@ -576,6 +591,27 @@ fn extract_hud_state(main: Res<MainWorld>, mut out: ResMut<ExtractedHudRes>) {
     }
     if let Some(gear_ui) = main.get_resource::<GearUiState>() {
         state.tactical.gear_panel = gear_ui.active_panel;
+        state.tactical.bench = gear_ui.bench;
+        state.tactical.inspect_hint = main
+            .get_resource::<UavControlState>()
+            .filter(|u| {
+                !gear_ui.is_open() && !u.is_live_feed() && !u.tablet_open && !u.launcher_panel_open
+            })
+            .and_then(|u| match (u.held_model, u.held_display) {
+                (Some(id @ ("mavic_3t" | "fpv_quad_10")), _)
+                    if world_state.bench_snapshot.as_ref().is_some_and(|s| {
+                        s.drone_id == id && s.battery_installed && s.item_id.is_empty()
+                    }) =>
+                {
+                    Some("[ПКМ] ПОСТАВИТЬ    [C] ВЕРСТАК")
+                }
+                (Some(_), _) => Some("[C]  ВЕРСТАК"),
+                (_, Some(d)) if matches!(d.id(), "mavic_rc" | "fpv_controller") => {
+                    Some("[ПКМ] КАМЕРА    [E] ЗАБРАТЬ")
+                }
+                (_, Some(_)) => Some("[C]  3D-ОСМОТР"),
+                _ => None,
+            });
         state.tactical.gear_selected_row = gear_ui.selected_row;
         state.tactical.gear_selected_bp_slot = gear_ui.selected_bp_slot;
         state.tactical.gear_customize_slot = gear_ui.customize_slot;
@@ -776,6 +812,31 @@ impl HudBatch {
             mode,
         };
         self.verts.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
+    }
+
+    // Share endpoints between adjacent segments so thick rings have no radial gaps.
+    fn annulus(&mut self, center: [f32; 2], inner: f32, outer: f32, color: [f32; 4]) {
+        const STEPS: usize = 96;
+        if self.verts.len() + 6 * STEPS > MAX_HUD_VERTS {
+            return;
+        }
+        let edge = |step: usize| {
+            let a = std::f32::consts::TAU * (step % STEPS) as f32 / STEPS as f32;
+            let (s, c) = a.sin_cos();
+            [inner, outer].map(|r| HudVertex {
+                pos_px: [center[0] + r * c, center[1] + r * s],
+                uv: [0.; 2],
+                color,
+                mode: 0.,
+            })
+        };
+        let mut last = edge(0);
+        for i in 1..=STEPS {
+            let next = edge(i);
+            self.verts
+                .extend_from_slice(&[last[0], last[1], next[1], last[0], next[1], next[0]]);
+            last = next;
+        }
     }
 
     pub(crate) fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
@@ -1187,231 +1248,27 @@ fn build_vehicle_hud_vertices(
     let cy = h * 0.5;
     let mut aperture_u = [cx, cy, compute_optics_circle_radius(w, h), 0.0];
 
-    // Title / Multiplayer Connect Menu overlay rendered directly into the 2D HUD pass over the
-    // mcrs panorama whenever the world is hidden. Uses `build_menu_layout(w, h)` 1:1 with `menu.rs`.
     if let Some(ref m) = st.menu_overlay {
-        let layout = build_menu_layout(w, h);
-        let p = layout.panel;
-        b.chamfered_panel(
-            p.x,
-            p.y,
-            p.w,
-            p.h,
-            10.0,
-            [0.085, 0.105, 0.068, 0.90],
-            OLIVE_BORDER_SEL,
-            2.0,
-        );
-        b.text_centered(
-            p.x + p.w * 0.5,
-            p.y + 18.0,
-            2.1,
-            "SECTOR-0 // MULTIPLAYER CONNECT",
-            CREAM_TEXT,
-        );
-        b.rect(p.x + 20.0, p.y + 44.0, p.w - 40.0, 1.5, OLIVE_DIVIDER);
-
-        // Server input field
-        let sf = layout.server_field;
-        let srv_hovered = m.hovered == Some(MenuAction::FocusServer);
-        let srv_bg = if m.focus_server {
-            [0.12, 0.15, 0.085, 0.95]
-        } else if srv_hovered {
-            [0.11, 0.13, 0.08, 0.92]
-        } else {
-            OLIVE_BG_DARK
-        };
-        let srv_border = if m.focus_server || srv_hovered {
-            OLIVE_BORDER_SEL
-        } else {
-            OLIVE_BORDER
-        };
-        b.chamfered_panel(sf.x, sf.y, sf.w, sf.h, 5.0, srv_bg, srv_border, 1.6);
-        b.text(
-            sf.x + 12.0,
-            sf.y + 13.0,
-            1.65,
-            &format!(
-                "SERVER: {}{}",
-                m.server_input,
-                if m.focus_server { "_" } else { "" }
-            ),
-            CREAM_TEXT,
-        );
-
-        // Callsign input field
-        let uf = layout.username_field;
-        let usr_hovered = m.hovered == Some(MenuAction::FocusUsername);
-        let usr_bg = if !m.focus_server {
-            [0.12, 0.15, 0.085, 0.95]
-        } else if usr_hovered {
-            [0.11, 0.13, 0.08, 0.92]
-        } else {
-            OLIVE_BG_DARK
-        };
-        let usr_border = if !m.focus_server || usr_hovered {
-            OLIVE_BORDER_SEL
-        } else {
-            OLIVE_BORDER
-        };
-        b.chamfered_panel(uf.x, uf.y, uf.w, uf.h, 5.0, usr_bg, usr_border, 1.6);
-        b.text(
-            uf.x + 12.0,
-            uf.y + 13.0,
-            1.65,
-            &format!(
-                "CALLSIGN: {}{}",
-                m.username_input,
-                if !m.focus_server { "_" } else { "" }
-            ),
-            CREAM_TEXT,
-        );
-
-        // Render distance row + interactive buttons (-, +, 12, 32, 50)
-        let cr = layout.chunks_row;
-        b.chamfered_panel(cr.x, cr.y, cr.w, cr.h, 5.0, OLIVE_BG, OLIVE_BORDER, 1.3);
-        b.text(
-            cr.x + 12.0,
-            cr.y + 13.0,
-            1.55,
-            &format!("CHUNKS: {} (MAX 96)", m.view_distance),
-            CREAM_TEXT,
-        );
-        for btn in &layout.chunk_buttons {
-            let active_preset =
-                matches!(btn.action, MenuAction::SetViewDist(v) if v == m.view_distance);
-            let hovered = m.hovered == Some(btn.action);
-            let bg = if active_preset {
-                OLIVE_BG_SEL
-            } else if hovered {
-                [0.20, 0.24, 0.14, 0.95]
-            } else {
-                OLIVE_BG_DARK
-            };
-            let border = if active_preset || hovered {
-                OLIVE_BORDER_SEL
-            } else {
-                OLIVE_BORDER
-            };
-            b.chamfered_panel(
-                btn.rect.x, btn.rect.y, btn.rect.w, btn.rect.h, 3.0, bg, border, 1.3,
-            );
-            b.text_centered(
-                btn.rect.x + btn.rect.w * 0.5,
-                btn.rect.y + 9.0,
-                1.45,
-                btn.label,
-                CREAM_TEXT,
-            );
-        }
-
-        // Primary CONNECT button & QUIT button
-        let cb = layout.connect_btn;
-        let c_hovered = m.hovered == Some(MenuAction::Connect);
-        let c_bg = if m.connecting {
-            [0.26, 0.24, 0.11, 0.95]
-        } else if c_hovered {
-            [0.28, 0.36, 0.19, 0.98]
-        } else {
-            [0.22, 0.30, 0.15, 0.95]
-        };
-        b.chamfered_panel(
-            cb.x,
-            cb.y,
-            cb.w,
-            cb.h,
-            6.0,
-            c_bg,
-            OLIVE_BORDER_SEL,
-            if c_hovered { 2.2 } else { 1.7 },
-        );
-        b.text_centered(
-            cb.x + cb.w * 0.5,
-            cb.y + 14.0,
-            1.8,
-            if m.connecting {
-                "CONNECTING..."
-            } else {
-                "CONNECT [ENTER]"
-            },
-            CREAM_TEXT,
-        );
-
-        let qb = layout.quit_btn;
-        let q_hovered = m.hovered == Some(MenuAction::Quit);
-        let q_bg = if q_hovered {
-            [0.34, 0.16, 0.12, 0.96]
-        } else {
-            OLIVE_BG_DARK
-        };
-        let q_border = if q_hovered {
-            XRAY_TERRACOTTA
-        } else {
-            OLIVE_BORDER
-        };
-        b.chamfered_panel(qb.x, qb.y, qb.w, qb.h, 6.0, q_bg, q_border, 1.5);
-        b.text_centered(
-            qb.x + qb.w * 0.5,
-            qb.y + 14.0,
-            1.7,
-            "QUIT",
-            if q_hovered { CREAM_TEXT } else { CREAM_MUTED },
-        );
-
-        // Status / Error banner (2-line wrap so long network errors stay inside the panel)
-        let sb = layout.status_box;
-        let status_bg = if m.status_is_error {
-            [0.22, 0.08, 0.06, 0.92]
-        } else {
-            [0.07, 0.09, 0.055, 0.86]
-        };
-        let status_border = if m.status_is_error {
-            XRAY_TERRACOTTA
-        } else {
-            OLIVE_DIVIDER
-        };
-        let status_col = if m.status_is_error {
-            [0.98, 0.56, 0.44, 1.0]
-        } else if m.connecting {
-            [0.95, 0.86, 0.48, 1.0]
-        } else {
-            CREAM_MUTED
-        };
-        b.chamfered_panel(sb.x, sb.y, sb.w, sb.h, 4.0, status_bg, status_border, 1.2);
-        let max_chars = ((sb.w - 20.0) / (6.0 * 1.3)).floor().max(24.0) as usize;
-        let status_chars: Vec<char> = m.status_text.chars().collect();
-        if status_chars.len() <= max_chars {
-            b.text_centered(
-                sb.x + sb.w * 0.5,
-                sb.y + 18.0,
-                1.3,
-                &m.status_text,
-                status_col,
-            );
-        } else {
-            let split = status_chars[..max_chars]
-                .iter()
-                .rposition(|&c| c == ' ')
-                .unwrap_or(max_chars);
-            let line1: String = status_chars[..split].iter().collect();
-            let rest_start = if split < status_chars.len() && status_chars[split] == ' ' {
-                split + 1
-            } else {
-                split
-            };
-            let line2: String = status_chars[rest_start..].iter().take(max_chars).collect();
-            b.text_centered(sb.x + sb.w * 0.5, sb.y + 10.0, 1.25, &line1, status_col);
-            b.text_centered(sb.x + sb.w * 0.5, sb.y + 27.0, 1.25, &line2, status_col);
-        }
-
-        b.text_centered(
-            p.x + p.w * 0.5,
-            p.y + p.h - 22.0,
-            1.25,
-            "[TAB] SWITCH FIELD   [ENTER] CONNECT   [DEL] CLEAR",
-            CREAM_MUTED,
-        );
+        title::draw(&mut b, w, h, m);
         return (b.verts, aperture_u);
+    }
+    if let Some(view) = st.tactical.bench {
+        view.draw(&mut b, w, h);
+        return (b.verts, aperture_u);
+    }
+    if let Some(hint) = st.tactical.inspect_hint
+        && st.seated_vehicle.is_none()
+        && !st.tactical.arty_open
+    {
+        let s = (h / 720.).min(w / 1280.);
+        b.rect(
+            24. * s,
+            h - 59. * s,
+            190. * s,
+            35. * s,
+            [0.05, 0.07, 0.06, 0.82],
+        );
+        b.text(36. * s, h - 49. * s, 1.9 * s, hint, [0.91, 0.88, 0.65, 1.]);
     }
 
     // Slice 4 fullscreen tactical modes (live UAV feed, UAV Mission Tablet, or Artillery Map) take precedence.
@@ -2195,6 +2052,7 @@ fn create_hud_pipeline(
             },
             tex_entry(6),
             tex_entry(7),
+            tex_entry(8),
         ],
     });
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -2335,48 +2193,43 @@ fn create_hud_pipeline(
     );
     let empty_pip_view = empty_pip_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-    // Decode original Java `med_icons.png` (100x10 strip of ten 10x10 pixel-art injury sprites).
-    let (icon_w, icon_h, icon_rgba) = image::load_from_memory(MED_ICONS_PNG)
-        .map(|img| {
-            let rgba = img.to_rgba8();
-            let (iw, ih) = rgba.dimensions();
-            (iw.max(1), ih.max(1), rgba.into_raw())
-        })
-        .unwrap_or_else(|_| (1, 1, vec![0u8, 0, 0, 0]));
-    let med_icons_tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("sector0_hud_med_icons"),
-        size: wgpu::Extent3d {
-            width: icon_w,
-            height: icon_h,
+    let upload_srgb = |label: &str, bytes: &[u8]| {
+        let rgba = image::load_from_memory(bytes)
+            .map(|img| img.into_rgba8())
+            .unwrap_or_else(|_| image::RgbaImage::new(1, 1));
+        let (width, height) = rgba.dimensions();
+        let size = wgpu::Extent3d {
+            width,
+            height,
             depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &med_icons_tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        &icon_rgba,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(icon_w * 4),
-            rows_per_image: Some(icon_h),
-        },
-        wgpu::Extent3d {
-            width: icon_w,
-            height: icon_h,
-            depth_or_array_layers: 1,
-        },
+        };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            texture.as_image_copy(),
+            rgba.as_raw(),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            size,
+        );
+        texture.create_view(&wgpu::TextureViewDescriptor::default())
+    };
+    let med_icons_view = upload_srgb("sector0_hud_med_icons", MED_ICONS_PNG);
+    let title_view = upload_srgb(
+        "sector0_outpost",
+        include_bytes!("../../../../assets/ui/outpost.png"),
     );
-    let med_icons_view = med_icons_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
     let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("sector0_hud_2d_uniforms"),
@@ -2403,7 +2256,7 @@ fn create_hud_pipeline(
         pip_sampler,
         empty_pip_view,
         _empty_pip_tex: empty_pip_tex,
-        _med_icons_tex: med_icons_tex,
+        title_view,
     }
 }
 
@@ -2444,19 +2297,10 @@ fn draw_infantry_hud_2d(
             b.line(cx, cy + 15.0, cx, cy + 24.0, 1.4, ret_col);
         } else {
             // Magnified rifle optic (ACOG / PSO-1 / PMII / Kashtan): crisp ocular ring + BDC stadia.
-            let r = (h * 0.27).clamp(110.0, 260.0);
+            let r = super::viewmodel_pass::scope_radius(h, st.infantry_optic_mag);
             let dark = [0.05, 0.06, 0.06, 0.88 * a];
-            b.arc(cx, cy, r, 0.0, 360.0, 64, 3.5, dark);
-            b.arc(
-                cx,
-                cy,
-                r + 4.5,
-                0.0,
-                360.0,
-                64,
-                5.0,
-                [0.02, 0.02, 0.02, 0.65 * a],
-            );
+            b.annulus([cx, cy], r - 1.0, r * 1.085, [0.025, 0.03, 0.045, a]);
+            b.annulus([cx, cy], r, r + 2.0, [0.16, 0.18, 0.19, 0.85 * a]);
             // Fine horizontal/vertical stadia lines leaving center chevron clear.
             b.line(cx - r + 6.0, cy, cx - 14.0, cy, 1.5, dark);
             b.line(cx + 14.0, cy, cx + r - 6.0, cy, 1.5, dark);
@@ -3095,6 +2939,10 @@ pub(crate) fn draw_vehicle_hud_2d(
                 binding: 7,
                 resource: wgpu::BindingResource::TextureView(&pipe.med_icons_view),
             },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: wgpu::BindingResource::TextureView(&pipe.title_view),
+            },
         ],
     });
 
@@ -3209,6 +3057,8 @@ mod tests {
     fn start_menu_overlay_builds_finite_in_bounds_vertices() {
         let st = ExtractedHudState {
             menu_overlay: Some(ExtractedMenuHud {
+                paused: false,
+                settings: None,
                 server_input: "127.0.0.1:25593".to_owned(),
                 username_input: "QaBot1".to_owned(),
                 view_distance: 50,

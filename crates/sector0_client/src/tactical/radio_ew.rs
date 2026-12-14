@@ -212,7 +212,7 @@ pub fn sample_qa_radio_spectrum(center_khz: u32, ew_active: bool) -> RadioSpectr
 #[allow(clippy::too_many_arguments)]
 pub fn poll_radio_ew_controls(
     time: Res<Time>,
-    keys: Res<ButtonInput<KeyCode>>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
     buttons: Res<ButtonInput<MouseButton>>,
     mut wheel: MessageReader<MouseWheel>,
     window_q: Query<&Window, With<PrimaryWindow>>,
@@ -490,6 +490,7 @@ pub fn poll_radio_ew_controls(
     }
 
     if keys.just_pressed(KeyCode::Escape) {
+        keys.clear_just_pressed(KeyCode::Escape);
         radio.radio_panel_open = false;
         radio.ew_panel_open = false;
         return;

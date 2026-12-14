@@ -33,6 +33,8 @@ use sector0_weapons::{
     compute_obstruction_01, is_obstruction_fire_blocked,
 };
 
+use super::item_use::{Kind, Use};
+use super::roll::Roll;
 use crate::audio::PlaySoundRequest;
 use crate::infantry::catalog::ClientWeaponCatalog;
 use crate::infantry::state::{
@@ -97,7 +99,13 @@ fn body_zone_by_index(idx: usize) -> BodyZone {
     ZONES[idx.min(6)]
 }
 
-fn is_solid_voxel(columns: &ColumnStore, blocks: &Blocks, x: i32, y: i32, z: i32) -> bool {
+pub(crate) fn is_solid_voxel(
+    columns: &ColumnStore,
+    blocks: &Blocks,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool {
     columns.block(BlockPos::new(x, y, z)).is_ok_and(|id| {
         let flags = blocks.state(id).flags;
         !flags.contains(BlockStateFlags::IS_AIR) && flags.contains(BlockStateFlags::IS_SOLID_RENDER)
@@ -148,16 +156,125 @@ pub fn detect_parkour_action(
                 ParkourActionKind::Mantle1B
             });
         }
-    } else if air_space_released {
-        let wall_1 = is_solid_voxel(columns, blocks, fx, fy, fz);
-        let wall_2 = is_solid_voxel(columns, blocks, fx, fy + 1, fz);
-        let clear_top = !is_solid_voxel(columns, blocks, fx, fy + 2, fz)
-            && !is_solid_voxel(columns, blocks, fx, fy + 3, fz);
-        if (wall_1 || wall_2) && wall_2 && clear_top {
-            return Some(ParkourActionKind::Climb2B);
-        }
+    } else if air_space_released
+        && climb_top(feet.y, |y| is_solid_voxel(columns, blocks, fx, y, fz)).is_some_and(|top| {
+            !is_solid_voxel(
+                columns,
+                blocks,
+                feet.x.floor() as i32,
+                top,
+                feet.z.floor() as i32,
+            )
+        })
+    {
+        return Some(ParkourActionKind::Climb2B);
     }
     None
+}
+
+// The feet can cross the first block boundary before the second press.
+// Scan ledge tops relative to the actual airborne height, as the server does.
+fn climb_top(feet: f64, solid: impl Fn(i32) -> bool) -> Option<i32> {
+    ((feet + 0.25).ceil() as i32..=(feet + 1.65).floor() as i32)
+        .find(|&y| solid(y - 1) && solid(y - 2) && !solid(y) && !solid(y + 1))
+}
+
+#[test]
+fn climb_detects_a_ledge_past_jump_apex_and_rejects_overhangs() {
+    let wall = |y| (-60..=-59).contains(&y);
+    assert_eq!(climb_top(-58.83, wall), Some(-58));
+    assert_eq!(climb_top(-59.4, wall), Some(-58));
+    assert_eq!(climb_top(-60., wall), None);
+    assert_eq!(climb_top(-58.83, |y| wall(y) || y == -57), None);
+    assert_eq!(climb_top(-58.83, |y| y == -59), None);
+}
+
+// FixedUpdate may have already applied the jump by the frame that handles
+// just_pressed. Retain only the preceding grounded frame, never a later jump.
+fn low_takeoff(feet: DVec3, previous: Option<DVec3>) -> Option<DVec3> {
+    previous.filter(|at| {
+        let delta = feet - *at;
+        (0.0..=0.43).contains(&delta.y) && delta.x.hypot(delta.z) < 0.42
+    })
+}
+
+#[test]
+fn first_jump_tick_keeps_the_takeoff_for_the_low_ledge_probe() {
+    let feet = DVec3::new(0.5, -59.58, 0.65);
+    let ground = feet.with_y(-60.);
+    assert_eq!(low_takeoff(feet, Some(ground)), Some(ground));
+    assert_eq!(low_takeoff(feet, None), None);
+    assert_eq!(low_takeoff(feet + 0.4 * DVec3::Y, Some(ground)), None);
+    assert_eq!(low_takeoff(feet, Some(ground + DVec3::X)), None);
+}
+
+fn climb_velocity(remaining: f64, vertical: f64, distance: f64) -> f64 {
+    if remaining > 0. {
+        vertical.max((remaining * 0.48 + 0.035).min(0.205))
+    } else if distance > 0.27 && remaining >= -0.085 {
+        // Collision resolves Y before X/Z. Give the front of the player's
+        // box one step to cross the edge before letting gravity settle it.
+        vertical.max(0.)
+    } else {
+        vertical
+    }
+}
+
+#[test]
+fn crossing_the_lip_does_not_drop_the_feet_before_the_horizontal_step() {
+    // Recorded last tick of the second climb: y 2.029 -> 1.990, z stuck at 44.7.
+    let up = climb_velocity(-0.029, -0.039, 0.45);
+    assert!(2.029 + up >= 2.);
+    assert_eq!(climb_velocity(-0.029, -0.039, 0.12), -0.039);
+    assert!(climb_velocity(0.82, -0.10, 0.45) > 0.);
+}
+
+// Only help the regular collision-resolving walk tick after the server
+// accepts this climb. No teleport or client override of stamina/geometry.
+pub(super) fn climb_step(
+    mut inf: ResMut<InfantryControlState>,
+    mut player: Query<&mut LocalMotion, With<Player>>,
+) {
+    // Let the regular fixed-step movement solver handle walls and steps.
+    if let Some(roll) = inf.roll {
+        if let Some(v) = roll.velocity()
+            && let Ok(mut motion) = player.single_mut()
+            && motion.0.body.flags.on_ground
+        {
+            motion.0.body.velocity.x = f64::from(v.x);
+            motion.0.body.velocity.z = f64::from(v.z);
+        }
+        return;
+    }
+    let Some(action) = &mut inf.parkour else {
+        return;
+    };
+    let Some((top, dir)) = action.ledge else {
+        return;
+    };
+    if !action.confirmed {
+        return;
+    }
+    let Ok(mut motion) = player.single_mut() else {
+        return;
+    };
+    let body = &mut motion.0.body;
+    let remaining = top - body.position.y;
+    if !(-0.3..=1.85).contains(&remaining) || action.elapsed_s > 0.72 {
+        action.ledge = None;
+        return;
+    }
+    let mid = action.palms[0].lerp(action.palms[1], 0.5);
+    let distance =
+        (mid.x - body.position.x) * f64::from(dir.x) + (mid.z - body.position.z) * f64::from(dir.z);
+    body.velocity.y = climb_velocity(remaining, body.velocity.y, distance);
+    if remaining <= 0. {
+        body.velocity.x = f64::from(dir.x) * 0.13;
+        body.velocity.z = f64::from(dir.z) * 0.13;
+        if body.flags.on_ground {
+            action.ledge = None;
+        }
+    }
 }
 
 /// Polls infantry weapon, stance, parkour, tactical, NVG, and medical inputs when on foot.
@@ -183,6 +300,9 @@ pub fn poll_infantry_controls(
     inf.fire_cooldown_s = (inf.fire_cooldown_s - dt).max(0.0);
     inf.muzzle_flash_s = (inf.muzzle_flash_s - dt).max(0.0);
     inf.roll_cooldown_s = (inf.roll_cooldown_s - dt).max(0.0);
+    if inf.roll_cooldown_s == 0. {
+        inf.roll_facing = None;
+    }
     inf.flinch_pitch_deg *= (-10.0 * dt).exp();
     inf.flinch_roll_deg *= (-10.0 * dt).exp();
 
@@ -198,18 +318,7 @@ pub fn poll_infantry_controls(
             inf.parkour = None;
         }
     }
-    if let Some(ref mut r) = inf.roll_elapsed_s {
-        *r += dt;
-        if *r >= 0.56 {
-            inf.roll_elapsed_s = None;
-        }
-    }
-    if let Some(ref mut ins) = inf.inspect_elapsed_s {
-        *ins += dt;
-        if *ins >= 1.8 {
-            inf.inspect_elapsed_s = None;
-        }
-    }
+    Roll::advance(&mut inf.roll, dt);
     if let Some(ref mut mel) = inf.melee_elapsed_s {
         *mel += dt;
         if *mel >= 0.38 {
@@ -219,10 +328,14 @@ pub fn poll_infantry_controls(
 
     // Do nothing while seated inside a vehicle (Slice 2 owns all controls & optics).
     if vehicle_ctrl.is_seated() {
+        inf.using = None;
         inf.ads_held = false;
         inf.ads_progress_01 = 0.0;
         inf.hold_breath_active = false;
         inf.parkour = None;
+        inf.roll = None;
+        inf.roll_facing = None;
+        inf.last_ground = None;
         return;
     }
 
@@ -251,12 +364,28 @@ pub fn poll_infantry_controls(
         inf.tactical_optimistic_s = (inf.tactical_optimistic_s - dt).max(0.0);
     }
     let active_ws = active_weapon_state(&world_state, &inf).cloned();
+    if let Some(elapsed) = inf.inspect_elapsed_s {
+        let next = elapsed + dt;
+        let keep = active_ws.as_ref().is_some_and(|ws| {
+            ws.weapon_id == inf.last_weapon_id
+                && ws.reload_state == 0
+                && next
+                    < catalog
+                        .authored_inspections
+                        .get(&ws.weapon_id)
+                        .copied()
+                        .unwrap_or(1.8)
+        });
+        inf.inspect_elapsed_s = keep.then_some(next);
+    }
     // Weapon draw & reload foley audio + animation timelines on authoritative transitions.
     inf.draw_elapsed_s = (inf.draw_elapsed_s + dt).min(5.0);
     inf.fire_anim_s = (inf.fire_anim_s + dt).min(5.0);
     inf.fov_punch_deg *= (-16.0 * dt).exp();
     if let Some(ref ws) = active_ws {
         if ws.weapon_id != inf.last_weapon_id {
+            inf.last_reload_state = 0;
+            inf.reload_elapsed_s = 0.;
             inf.last_weapon_id = ws.weapon_id.clone();
             inf.draw_elapsed_s = 0.0;
             let draw_sfx = if ws.weapon_id.starts_with("ak") {
@@ -278,8 +407,9 @@ pub fn poll_infantry_controls(
                 relative_path: draw_sfx.to_owned(),
             });
         }
+        let previous = inf.reload_elapsed_s;
         if ws.reload_state != 0 {
-            if inf.last_reload_state == 0 {
+            if inf.last_reload_state != ws.reload_state {
                 inf.reload_elapsed_s = 0.0;
                 inf.reload_is_empty = ws.reload_state == 2 || ws.chamber_ammo_id == 0;
             } else {
@@ -288,7 +418,40 @@ pub fn poll_infantry_controls(
         } else {
             inf.reload_elapsed_s = 0.0;
         }
-        if ws.reload_state != inf.last_reload_state {
+        let cues = catalog
+            .reload_cues
+            .get(&ws.weapon_id)
+            .map(|pair| pair[usize::from(inf.reload_is_empty)].as_slice())
+            .unwrap_or_default();
+        if !cues.is_empty() && ws.reload_state != 0 {
+            let from = if inf.last_reload_state == ws.reload_state {
+                previous
+            } else {
+                -1.
+            };
+            let pistol = catalog.is_pistol(&ws.weapon_id);
+            for (at, name) in cues {
+                if *at <= from || *at > inf.reload_elapsed_s {
+                    continue;
+                }
+                let path = match name.as_str() {
+                    "mag_release" => "weapon/selector_click.ogg",
+                    "mag_out" if pistol => "weapon/pistol_mag_out.ogg",
+                    "mag_in" if pistol => "weapon/pistol_mag_in.ogg",
+                    "mag_out" => "weapon/mag_out.ogg",
+                    "mag_in" => "weapon/mag_in.ogg",
+                    "mag_slap" if pistol => "weapon/pistol_mag_slap.ogg",
+                    "bolt_back" if pistol => "weapon/pistol_slide_pull.ogg",
+                    "bolt_forward" if pistol => "weapon/pistol_slide_release.ogg",
+                    "bolt_back" => "weapon/ak_bolt_rack.ogg",
+                    "bolt_forward" | "bolt_close" => "weapon/bolt_clack.ogg",
+                    _ => continue,
+                };
+                sound_requests.write(PlaySoundRequest {
+                    relative_path: path.to_owned(),
+                });
+            }
+        } else if cues.is_empty() && ws.reload_state != inf.last_reload_state {
             let pistol = catalog.is_pistol(&ws.weapon_id);
             // Server `RELOAD_STATE`: 0=IDLE, 1=TACTICAL, 2=DRY.
             let sfx = match (inf.last_reload_state, ws.reload_state) {
@@ -314,8 +477,8 @@ pub fn poll_infantry_controls(
                     relative_path: path.to_owned(),
                 });
             }
-            inf.last_reload_state = ws.reload_state;
         }
+        inf.last_reload_state = ws.reload_state;
     } else {
         inf.last_weapon_id.clear();
         inf.last_reload_state = 0;
@@ -441,14 +604,20 @@ pub fn poll_infantry_controls(
             }
             let item_id =
                 MED_TREATMENT_ITEMS[inf.med_selected_item_idx % MED_TREATMENT_ITEMS.len()];
-            if keys.just_pressed(KeyCode::Enter) {
+            if keys.just_pressed(KeyCode::Enter)
+                && let Some(using) = &mut inf.using
+            {
+                if using.kind == Kind::Syringe {
+                    using.commit = true;
+                }
+            } else if keys.just_pressed(KeyCode::Enter) {
                 if let Some(sess) = world_state.active_medical_session {
                     let _ = send_sector0_client_message(
                         &mut conn,
                         &ClientMessage::MedicalActionCommit(MedicalActionCommitMsg {
                             session_id: sess.session_id,
                             step_kind: 0,
-                            step_index: sess.completed_steps,
+                            step_index: sess.completed_steps.saturating_add(1),
                             param_u8: 50,
                             zone,
                             wound_id: 0,
@@ -470,12 +639,19 @@ pub fn poll_infantry_controls(
                             item_id: item_id.to_owned(),
                         }),
                     );
-                    sound_requests.write(PlaySoundRequest {
-                        relative_path: "med/fx/ifak_zip.ogg".to_owned(),
-                    });
+                    if item_id == Kind::Syringe.id() {
+                        inf.using = Some(Use::new(Kind::Syringe, held_slot));
+                    } else {
+                        sound_requests.write(PlaySoundRequest {
+                            relative_path: "med/fx/ifak_zip.ogg".to_owned(),
+                        });
+                    }
                 }
             }
-            if keys.just_pressed(KeyCode::KeyF) {
+            if keys.just_pressed(KeyCode::KeyF)
+                && inf.using.is_none()
+                && world_state.active_medical_session.is_none()
+            {
                 let prov_id =
                     if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
                         "canteen_water"
@@ -490,18 +666,85 @@ pub fn poll_infantry_controls(
                         item_id: prov_id.to_owned(),
                     }),
                 );
+                inf.using = Kind::from_id(prov_id).map(|k| Use::new(k, held_slot));
+            }
+        }
+    }
+
+    if let Some(mut action) = inf.using.take()
+        && let Some(mut conn) = world.connections.iter_mut().next()
+    {
+        let k = action.kind;
+        let provision = |kind| {
+            ClientMessage::ProvisionConsumeAction(ProvisionConsumeActionMsg {
+                action: kind,
+                item_slot: action.slot,
+                item_id: k.id().to_owned(),
+            })
+        };
+        let cancel = keys.just_pressed(KeyCode::Escape)
+            || !inf.med_inspect_open
+            || world
+                .selected_q
+                .iter()
+                .next()
+                .is_none_or(|s| s.0 != action.slot);
+        let before = action.elapsed;
+        action.elapsed += dt;
+        if (!action.accepted && action.elapsed >= 1.5) || cancel || action.elapsed >= k.duration() {
+            if k != Kind::Syringe {
+                let _ = send_sector0_client_message(&mut conn, &provision(2));
+            } else if cancel && world_state.active_medical_session.is_some() {
                 let _ = send_sector0_client_message(
                     &mut conn,
-                    &ClientMessage::ProvisionConsumeAction(ProvisionConsumeActionMsg {
-                        action: 1, // CommitPortion
-                        item_slot: held_slot,
-                        item_id: prov_id.to_owned(),
+                    &ClientMessage::MedicalSessionRequest(MedicalSessionRequestMsg {
+                        action: 1,
+                        target_kind: 0,
+                        target_id: local_id.unwrap_or(0),
+                        zone: body_zone_by_index(inf.med_selected_zone),
+                        wound_id: 0,
+                        item_slot: action.slot,
+                        item_id: String::new(),
                     }),
                 );
-                sound_requests.write(PlaySoundRequest {
-                    relative_path: "med/fx/canteen_open.ogg".to_owned(),
-                });
             }
+        } else {
+            if action.accepted {
+                if !action.commit {
+                    action.elapsed = action.elapsed.min(0.42);
+                }
+                if before < 0.24 && action.elapsed >= 0.24 {
+                    sound_requests.write(PlaySoundRequest {
+                        relative_path: k.sounds()[0].to_owned(),
+                    });
+                }
+                if action.elapsed >= k.contact() && !action.committed && action.commit {
+                    if k == Kind::Syringe {
+                        if let Some(sess) = world_state.active_medical_session {
+                            let _ = send_sector0_client_message(
+                                &mut conn,
+                                &ClientMessage::MedicalActionCommit(MedicalActionCommitMsg {
+                                    session_id: sess.session_id,
+                                    step_kind: 9,
+                                    step_index: sess.completed_steps.saturating_add(1),
+                                    param_u8: 50,
+                                    zone: body_zone_by_index(inf.med_selected_zone),
+                                    wound_id: 0,
+                                }),
+                            );
+                        }
+                    } else {
+                        let _ = send_sector0_client_message(&mut conn, &provision(1));
+                    }
+                    if k != Kind::Syringe {
+                        sound_requests.write(PlaySoundRequest {
+                            relative_path: k.sounds()[1].to_owned(),
+                        });
+                    }
+                    action.committed = true;
+                }
+            }
+            inf.using = Some(action);
         }
     }
 
@@ -527,6 +770,10 @@ pub fn poll_infantry_controls(
         let on_ground = lm.is_none_or(|m| m.0.body.flags.on_ground);
         (*ptf, on_ground)
     });
+    let previous_ground = inf.last_ground.take();
+    if let Some((ptf, true)) = player_info {
+        inf.last_ground = Some(DVec3::from_array(ptf.translation.to_array()));
+    }
 
     // Walk bob phase, smooth bob strength ramp, sprint cross-chest blend, strafe lean & vertical jump/land lag.
     let reloading_now = active_ws.as_ref().is_some_and(|w| w.reload_state != 0);
@@ -576,12 +823,17 @@ pub fn poll_infantry_controls(
     }
 
     if inf.walk_bob_strength > 0.02 {
-        let speed_mul = 7.6 + inf.sprint_blend_01 * 4.2;
+        use super::state::{CRAWL_PHASE, RUN_PHASE, WALK_PHASE};
+        let speed_mul = if inf.stance == PlayerStance::Prone {
+            CRAWL_PHASE
+        } else {
+            WALK_PHASE + inf.sprint_blend_01 * (RUN_PHASE - WALK_PHASE)
+        };
         inf.walk_bob_phase = (inf.walk_bob_phase + dt * speed_mul) % std::f32::consts::TAU;
         if moving_wasd && inf.stance == PlayerStance::Prone {
             inf.crawl_sfx_timer_s -= dt;
             if inf.crawl_sfx_timer_s <= 0.0 {
-                inf.crawl_sfx_timer_s = 0.55;
+                inf.crawl_sfx_timer_s = std::f32::consts::PI / CRAWL_PHASE;
                 sound_requests.write(PlaySoundRequest {
                     relative_path: "player/crawl_dirt_1.ogg".to_owned(),
                 });
@@ -627,9 +879,13 @@ pub fn poll_infantry_controls(
             && !reloading
             && !is_obstruction_fire_blocked(inf.obstruction_01)
             && inf.parkour.is_none()
+            && inf.roll.is_none()
             && buttons.pressed(MouseButton::Right)
     };
     inf.ads_held = want_ads;
+    if want_ads || (interactive && buttons.pressed(MouseButton::Left)) || inf.parkour.is_some() {
+        inf.inspect_elapsed_s = None;
+    }
     let ads_dur = active_ws
         .as_ref()
         .and_then(|ws| catalog.attachment_def(&ws.equipped_attachments[0]))
@@ -718,18 +974,57 @@ pub fn poll_infantry_controls(
             if space_just
                 && keys.pressed(KeyCode::KeyW)
                 && inf.parkour.is_none()
+                && inf.roll.is_none()
                 && inf.stance != PlayerStance::Prone
                 && let (Some(cols), Some(blks)) =
                     (world.columns.as_deref(), world.blocks.as_deref())
             {
                 let feet = DVec3::new(ptf.translation.x, ptf.translation.y, ptf.translation.z);
+                let takeoff = if !on_ground && !inf.air_space_released {
+                    low_takeoff(feet, previous_ground)
+                } else {
+                    None
+                };
+                let feet = takeoff.unwrap_or(feet);
                 let fwd = mc_look_dir(ptf.rotation.yaw(), 0.0);
-                if let Some(pk_kind) =
-                    detect_parkour_action(feet, fwd, on_ground, inf.air_space_released, cols, blks)
-                {
+                if let Some(pk_kind) = detect_parkour_action(
+                    feet,
+                    fwd,
+                    on_ground || takeoff.is_some(),
+                    inf.air_space_released,
+                    cols,
+                    blks,
+                ) {
+                    let probe = feet + (fwd * 0.68).as_dvec3();
+                    let ledge = if pk_kind == ParkourActionKind::Climb2B {
+                        climb_top(feet.y, |y| {
+                            is_solid_voxel(
+                                cols,
+                                blks,
+                                probe.x.floor() as i32,
+                                y,
+                                probe.z.floor() as i32,
+                            )
+                        })
+                        .map(|top| (f64::from(top), fwd))
+                    } else {
+                        None
+                    };
+                    let top = ledge.map_or(feet.y.floor() as i32 + 1, |(y, _)| y as i32);
+                    let center = super::state::palm_center(
+                        feet,
+                        fwd.as_dvec3(),
+                        probe.x.floor() as i32,
+                        top,
+                        probe.z.floor() as i32,
+                    );
+                    let span = fwd.cross(Vec3::Y).as_dvec3() * 0.28;
                     inf.parkour = Some(ActiveParkourAction {
+                        palms: [center + span, center - span],
                         kind: pk_kind,
                         elapsed_s: 0.0,
+                        ledge,
+                        confirmed: false,
                     });
                     let dir_len = fwd.x.hypot(fwd.z).max(1e-4);
                     let dx_q = ((fwd.x / dir_len) * 127.0).round().clamp(-127.0, 127.0) as i8;
@@ -758,35 +1053,30 @@ pub fn poll_infantry_controls(
 
         // Combat roll (`CapsLock`).
         if keys.just_pressed(KeyCode::CapsLock)
-            && inf.roll_elapsed_s.is_none()
+            && inf.roll.is_none()
+            && inf.parkour.is_none()
             && inf.roll_cooldown_s <= 0.0
+            && let Some((ptf, true)) = player_info
         {
-            inf.roll_elapsed_s = Some(0.0);
-            inf.roll_cooldown_s = 1.1;
-            let dx: i8 = if keys.pressed(KeyCode::KeyD) {
-                100
-            } else if keys.pressed(KeyCode::KeyA) {
-                -100
-            } else {
-                0
-            };
-            let dz: i8 = if keys.pressed(KeyCode::KeyS) {
-                100
-            } else {
-                -100
-            };
+            let axis = |pos, neg| f32::from(keys.pressed(pos)) - f32::from(keys.pressed(neg));
+            let facing = mc_look_dir(ptf.rotation.yaw(), 0.);
+            let roll = Roll::from_input(
+                facing,
+                axis(KeyCode::KeyD, KeyCode::KeyA),
+                axis(KeyCode::KeyW, KeyCode::KeyS),
+                inf.stance == PlayerStance::Prone,
+            );
+            inf.roll_cooldown_s = 1.15;
+            inf.roll_facing = Some(facing);
             let _ = send_sector0_client_message(
                 &mut conn,
                 &ClientMessage::PlayerMovementEvent(PlayerMovementEventMsg {
                     movement_flags: 0,
-                    event_kind: 2, // ROLL
-                    roll_dir_x_q: dx,
-                    roll_dir_z_q: dz,
+                    event_kind: sector0_protocol::messages::MOVEMENT_EVENT_ROLL,
+                    roll_dir_x_q: (127. * roll.world.x).round() as i8,
+                    roll_dir_z_q: (127. * roll.world.z).round() as i8,
                 }),
             );
-            sound_requests.write(PlaySoundRequest {
-                relative_path: "player/roll_whoosh_1.ogg".to_owned(),
-            });
         }
 
         // Infantry NVG (`K`) — syncs local optics + authoritative server helmet NVG flip state.
@@ -931,7 +1221,12 @@ pub fn poll_infantry_controls(
                 });
             }
             // Inspect (`Y`).
-            if keys.just_pressed(KeyCode::KeyY) {
+            if keys.just_pressed(KeyCode::KeyY)
+                && !reloading
+                && !want_ads
+                && !buttons.pressed(MouseButton::Left)
+                && inf.parkour.is_none()
+            {
                 inf.inspect_elapsed_s = Some(0.0);
                 let _ = send_sector0_client_message(
                     &mut conn,
@@ -945,6 +1240,7 @@ pub fn poll_infantry_controls(
             }
             // Melee bash (`V`).
             if keys.just_pressed(KeyCode::KeyV) && inf.melee_elapsed_s.is_none() {
+                inf.inspect_elapsed_s = None;
                 inf.melee_elapsed_s = Some(0.0);
                 let _ = send_sector0_client_message(
                     &mut conn,
@@ -1243,6 +1539,8 @@ pub fn sync_infantry_visuals_and_fx(
 /// Spawns bullet impact sparks/dust/decals, muzzle flash transient lights, and combat flinch from server events.
 pub fn handle_infantry_server_events(
     mut events: MessageReader<Sector0ServerEvent>,
+    mut sounds: MessageWriter<PlaySoundRequest>,
+    joined: Query<&JoinedGame>,
     mut inf: ResMut<InfantryControlState>,
     mut vfx: ResMut<Sector0VfxPool>,
     mut decals: ResMut<Sector0DecalStore>,
@@ -1250,6 +1548,54 @@ pub fn handle_infantry_server_events(
 ) {
     for ev in events.read() {
         match &ev.message {
+            ServerMessage::PlayerBodyAnimSync(s)
+                if joined
+                    .iter()
+                    .any(|j| u32::try_from(j.player_id).ok() == Some(s.entity_id)) =>
+            {
+                // Use the heading at the key press, even if the player turned
+                // while waiting for the server to accept the movement.
+                if let Some(facing) = inf.roll_facing {
+                    let starting = inf.roll.is_none();
+                    Roll::receive(&mut inf.roll, s, facing);
+                    if starting && inf.roll.is_some() {
+                        inf.roll_facing = None;
+                        sounds.write(PlaySoundRequest {
+                            relative_path: "player/roll_whoosh_1.ogg".to_owned(),
+                        });
+                    }
+                }
+                if let Some(pk) = &mut inf.parkour
+                    && pk.ledge.is_some()
+                {
+                    pk.confirmed =
+                        s.action_kind == sector0_protocol::messages::BODY_ACTION_CLIMB_2B;
+                }
+            }
+            ServerMessage::PeerMedicalVisualSync(s)
+                if joined
+                    .iter()
+                    .any(|j| u32::try_from(j.player_id).ok() == Some(s.entity_id)) =>
+            {
+                if let Some(using) = &mut inf.using
+                    && s.held_item_id == using.kind.id()
+                    && !using.accepted
+                {
+                    using.accepted = true;
+                    using.elapsed = 0.;
+                }
+            }
+            ServerMessage::MedicalSessionAck(ack)
+                if ack.status >= 2 && inf.using.is_some_and(|u| u.kind == Kind::Syringe) =>
+            {
+                if ack.status == 2 {
+                    sounds.write(PlaySoundRequest {
+                        relative_path: Kind::Syringe.sounds()[1].to_owned(),
+                    });
+                } else {
+                    inf.using = None;
+                }
+            }
             ServerMessage::WeaponStateSync(ws) if ws.reject_reason != 0 => {
                 // Exact server `weapon_plugin.rs` `REJECT_*` constants.
                 let msg = match ws.reject_reason {
@@ -1284,24 +1630,9 @@ pub fn handle_infantry_server_events(
                 };
                 inf.show_toast(msg, [1.0, 0.42, 0.26, 1.0]);
             }
-            ServerMessage::WeaponShotBroadcast(shot) => {
-                if !shot.suppressed && shot.muzzle_world.iter().all(|v| v.is_finite()) {
-                    lights.push_transient(
-                        DynamicLightInput::point(shot.muzzle_world, 7.5, [1.0, 0.76, 0.38], 3.2),
-                        0.06,
-                    );
-                }
-            }
             ServerMessage::WeaponBulletImpact(imp) => {
                 if imp.pos.iter().all(|v| v.is_finite()) {
-                    // Solid-surface decal guard: NO bullet-hole decals on glass(3), foliage(4), water(7), or flesh(8).
-                    if !matches!(imp.material_class, 3 | 4 | 7 | 8) {
-                        let hole_col = match imp.material_class {
-                            1 => [0.09, 0.06, 0.03],  // wood
-                            2 => [0.05, 0.04, 0.025], // dirt
-                            6 => [0.16, 0.16, 0.18],  // metal dent
-                            _ => [0.035, 0.035, 0.04],
-                        };
+                    if let Some(hole_col) = impact_decal(imp.material_class) {
                         decals.push(DecalEntry {
                             pos_world: imp.pos,
                             yaw_rad: (imp.pos[0] * 2.3 + imp.pos[2] * 3.7) as f32,
@@ -1370,16 +1701,43 @@ pub fn handle_infantry_server_events(
     }
 }
 
-/// Spawns distinct per-material bullet impact particles across all 9 Sector-0 material classes:
-/// `0=stone/concrete, 1=wood, 2=dirt/grass, 3=glass, 4=foliage, 5=brick, 6=metal, 7=water, 8=flesh`.
+fn impact_decal(tag: u8) -> Option<[f32; 3]> {
+    use sector0_weapons::VoxelMaterialClass::*;
+    match sector0_weapons::VoxelMaterialClass::from_wire_tag(tag)? {
+        Wood => Some([0.09, 0.06, 0.03]),
+        DirtSand => Some([0.05, 0.04, 0.025]),
+        MetalArmor => Some([0.16, 0.16, 0.18]),
+        BrickPlaster | StoneConcrete => Some([0.035, 0.035, 0.04]),
+        Glass | Foliage | Water => None,
+    }
+}
+
+#[test]
+fn impact_visuals_match_server_materials_and_skip_transient_surfaces() {
+    let first_colors = [
+        [0.85, 0.95, 1.0], [0.16, 0.34, 0.12], [0.34, 0.22, 0.11],
+        [0.22, 0.16, 0.10], [0.42, 0.19, 0.14], [0.38, 0.38, 0.36],
+        [5.2, 2.9, 0.85], [0.76, 0.86, 0.94], [0.38, 0.03, 0.03],
+    ];
+    for (tag, color) in first_colors.into_iter().enumerate() {
+        let mut vfx = Sector0VfxPool::default();
+        spawn_material_impact_vfx(&mut vfx, [0.; 3], Vec3::Y, tag as u8);
+        assert_eq!(vfx.particles[0].color_hdr, color, "tag {tag}");
+        assert_eq!(impact_decal(tag as u8).is_some(), (2..=6).contains(&tag));
+    }
+    assert!(impact_decal(255).is_none());
+}
+
+/// Wire tag 8 is the character effect and has no voxel counterpart.
 fn spawn_material_impact_vfx(vfx: &mut Sector0VfxPool, pos: [f64; 3], n: Vec3, material_class: u8) {
+    use sector0_weapons::VoxelMaterialClass::*;
     let up_ref = if n.y.abs() > 0.92 { Vec3::X } else { Vec3::Y };
     let t1 = n.cross(up_ref).normalize_or(Vec3::X);
     let t2 = n.cross(t1).normalize_or(Vec3::Z);
 
-    match material_class {
+    match sector0_weapons::VoxelMaterialClass::from_wire_tag(material_class) {
         // Metal: 12 bright incandescent sparks + light smoke wisp.
-        6 => {
+        Some(MetalArmor) => {
             for i in 0..12 {
                 let a = (i as f32) * 1.9;
                 let spread = (t1 * a.cos() + t2 * a.sin()) * (0.45 + (i % 3) as f32 * 0.25);
@@ -1417,7 +1775,7 @@ fn spawn_material_impact_vfx(vfx: &mut Sector0VfxPool, pos: [f64; 3], n: Vec3, m
             });
         }
         // Glass: pale shimmering shards.
-        3 => {
+        Some(Glass) => {
             for i in 0..8 {
                 let a = (i as f32) * 2.1;
                 let vel = n * 2.2 + (t1 * a.cos() + t2 * a.sin()) * 1.8 + Vec3::Y * 0.9;
@@ -1439,7 +1797,7 @@ fn spawn_material_impact_vfx(vfx: &mut Sector0VfxPool, pos: [f64; 3], n: Vec3, m
             }
         }
         // Foliage: green leaf chips.
-        4 => {
+        Some(Foliage) => {
             for i in 0..7 {
                 let a = (i as f32) * 1.7;
                 let vel = n * 1.4 + (t1 * a.cos() + t2 * a.sin()) * 1.6 + Vec3::Y * 0.8;
@@ -1461,7 +1819,7 @@ fn spawn_material_impact_vfx(vfx: &mut Sector0VfxPool, pos: [f64; 3], n: Vec3, m
             }
         }
         // Water: bright splash plume.
-        7 => {
+        Some(Water) => {
             for i in 0..8 {
                 let a = (i as f32) * 1.8;
                 let vel =
@@ -1484,7 +1842,7 @@ fn spawn_material_impact_vfx(vfx: &mut Sector0VfxPool, pos: [f64; 3], n: Vec3, m
             }
         }
         // Flesh: crimson mist spray.
-        8 => {
+        None if material_class == 8 => {
             for i in 0..6 {
                 let a = (i as f32) * 1.6;
                 let vel = n * 1.6 + (t1 * a.cos() + t2 * a.sin()) * 1.0 + Vec3::Y * 0.4;
@@ -1505,12 +1863,12 @@ fn spawn_material_impact_vfx(vfx: &mut Sector0VfxPool, pos: [f64; 3], n: Vec3, m
                 });
             }
         }
-        // Wood (1), Dirt (2), Brick (5), Stone/Concrete (0): chips + dust puff.
-        _ => {
-            let (chip_col, dust_col) = match material_class {
-                1 => ([0.34, 0.22, 0.11], [0.42, 0.34, 0.24]), // wood
-                2 => ([0.22, 0.16, 0.10], [0.36, 0.29, 0.20]), // dirt
-                5 => ([0.42, 0.19, 0.14], [0.46, 0.32, 0.26]), // brick
+        None => {}
+        Some(material) => {
+            let (chip_col, dust_col) = match material {
+                Wood => ([0.34, 0.22, 0.11], [0.42, 0.34, 0.24]),
+                DirtSand => ([0.22, 0.16, 0.10], [0.36, 0.29, 0.20]),
+                BrickPlaster => ([0.42, 0.19, 0.14], [0.46, 0.32, 0.26]),
                 _ => ([0.38, 0.38, 0.36], [0.50, 0.49, 0.46]), // stone/concrete
             };
             for i in 0..5 {
@@ -1639,7 +1997,25 @@ pub fn apply_infantry_camera_effects(
     // 3. Stance eye-height residual (avoid double-lowering on top of mcrs Pose::Crouching/Swimming)
     // and first-person parkour/flinch camera angles.
     if is_first_person && let Some((yaw, pitch, mcrs_eye)) = player_rot_and_eye {
-        let target_eye = 1.62 + inf.smooth_eye_offset_m;
+        let (turn, dip) = inf.roll.map_or((glam::Quat::IDENTITY, 0.), |r| {
+            r.camera(inf.stance == PlayerStance::Crouching)
+        });
+        let brace = inf.parkour.as_ref().map_or(0., |action| {
+            let t = action.progress_01();
+            let b = (t * 5.).min((1. - t) * 2.1).clamp(0., 1.);
+            b * b * (3. - 2. * b)
+        });
+        // Lean with the bracing torso. Keep the eye above the contact plane
+        // when starting below a high ledge and respect a manual downward look.
+        let drop =
+            inf.parkour
+                .as_ref()
+                .zip(origin_res.as_deref())
+                .map_or(0., |(action, origin)| {
+                    let y = f64::from(origin.section.y) * 16. + f64::from(origin.offset.y);
+                    ((y - action.palms[0].y) as f32 - 0.68).clamp(0., 0.74)
+                });
+        let target_eye = 1.62 + inf.smooth_eye_offset_m + dip - drop * brace;
         let residual_y = target_eye - mcrs_eye;
         if residual_y.abs() > 1e-3 {
             tf.translation.y += residual_y;
@@ -1660,7 +2036,7 @@ pub fn apply_infantry_camera_effects(
             .as_ref()
             .map(ActiveParkourAction::camera_angles_deg)
             .unwrap_or((0.0, 0.0));
-        let extra_pitch = pk_pitch + inf.flinch_pitch_deg;
+        let extra_pitch = pk_pitch + inf.flinch_pitch_deg + (32. - pitch).clamp(0., 32.) * brace;
         let extra_roll_rad = (pk_roll + inf.flinch_roll_deg).to_radians();
         if extra_pitch.abs() > 1e-3
             || extra_roll_rad.abs() > 1e-4
@@ -1669,6 +2045,21 @@ pub fn apply_infantry_camera_effects(
         {
             let final_pitch = (pitch + extra_pitch).clamp(-89.0, 89.0);
             tf.rotation = mc_orientation(yaw, final_pitch, extra_roll_rad);
+        }
+        tf.rotation *= Quat::from_array(turn.to_array());
+        if let Some(action) = &inf.parkour
+            && let Some(origin) = origin_res.as_deref()
+        {
+            let eye = DVec3::new(
+                f64::from(origin.section.x) * 16. + f64::from(origin.offset.x),
+                f64::from(origin.section.y) * 16. + f64::from(origin.offset.y),
+                f64::from(origin.section.z) * 16. + f64::from(origin.offset.z),
+            );
+            let rotation = glam::Quat::from_array(tf.rotation.to_array());
+            let [right, left] = action
+                .palms
+                .map(|point| super::state::project_palm(point, eye, rotation, out_fov_deg));
+            inf.viewmodel_pose.palms = right.zip(left).map(|(a, b)| [a, b]);
         }
     }
 

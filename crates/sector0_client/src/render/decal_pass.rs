@@ -176,7 +176,8 @@ fn prune_decals_on_chunk_change(
         columns.block(BlockPos::new(b.x, b.y, b.z)).is_ok_and(|id| {
             let flags = blocks.state(id).flags;
             !flags.contains(BlockStateFlags::IS_AIR)
-                && flags.contains(BlockStateFlags::IS_SOLID_RENDER)
+                && (flags.contains(BlockStateFlags::IS_SOLID_RENDER)
+                    || !blocks.shape(blocks.state(id).collision_shape).is_empty())
         })
     });
 }

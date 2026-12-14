@@ -1,0 +1,867 @@
+//! Stagger in model space, then transfer positions AND velocities to a
+//! fixed-step position-based solver. Coordinates are relative to the spawn
+//! point to keep centimeter movements stable at large world coordinates.
+use super::super::{
+    avatar::{self, Palette, frame, limb},
+    peer::Pose,
+    pose,
+};
+use super::terrain::Solid;
+use crate::render::viewmodel_pass::solve_two_bone_ik;
+use glam::{Mat3, Mat4, Quat, Vec3};
+
+const DT: f32 = 0.01;
+const RELEASE: [f32; 3] = [1.04, 1.29, 0.93];
+// Pelvis, neck, head center, right and left arms, right and left legs.
+type Points = [Vec3; 15];
+const CHAIN: [usize; 4] = [3, 6, 9, 12];
+
+pub(super) struct Body {
+    p: Points,
+    last: Points,
+    start: Points,
+    pub age: f32,
+    remainder: f32,
+    yaw: Quat,
+    width: f32,
+    pattern: Option<usize>,
+    impulse: Vec3,
+    resting: u16,
+    supports: u16,
+    pub impact: Option<(Vec3, f32)>,
+}
+
+fn ease(t: f32, a: f32, b: f32) -> f32 {
+    let f = ((t - a) / (b - a)).clamp(0., 1.);
+    f * f * (3. - 2. * f)
+}
+
+fn basis(p: &Points) -> Quat {
+    let up = (p[1] - p[0]).normalize_or(Vec3::Y);
+    let z = (p[3] - p[6]).cross(up).normalize_or(Vec3::Z);
+    let right = up.cross(z).normalize_or(Vec3::X);
+    Quat::from_mat3(&Mat3::from_cols(right, up, right.cross(up))).normalize()
+}
+
+impl Body {
+    pub fn new(pose: Pose, slim: bool, yaw: f32, pattern: Option<u32>, impulse: Vec3) -> Self {
+        let mesh = pose::unarmed(pose, slim);
+        let impulse = if impulse.is_finite() {
+            impulse
+        } else {
+            Vec3::ZERO
+        };
+        let yaw = Quat::from_rotation_y(if yaw.is_finite() { yaw } else { 0. });
+        let at = |i: usize| yaw * mesh[i].w_axis.truncate();
+        let mut p = [Vec3::ZERO; 15];
+        p[0] = at(4);
+        p[1] = at(2);
+        p[2] = (at(0) + at(1)) * 0.5;
+        for (i, point) in p.iter_mut().enumerate().skip(3) {
+            *point = at(i + 2);
+        }
+        let mut b = Self {
+            p,
+            last: p,
+            start: p,
+            age: 0.,
+            remainder: 0.,
+            yaw,
+            width: if slim { 0.344 } else { 0.375 },
+            pattern: pattern
+                .filter(|_| pose.prone < 0.25)
+                .map(|k| (k % 3) as usize),
+            impulse,
+            resting: 0,
+            supports: 0,
+            impact: None,
+        };
+        if b.pattern.is_none() {
+            b.kick(impulse + yaw * Vec3::new(0.13, 0., -0.44));
+        }
+        b
+    }
+
+    pub fn kick(&mut self, impulse: Vec3) {
+        if !impulse.is_finite() {
+            return;
+        }
+        self.pattern = None;
+        self.resting = 0;
+        let impulse = impulse.clamp_length_max(3.) * DT;
+        for (i, point) in self.last.iter_mut().enumerate() {
+            let weight = match i {
+                0 | 9 | 12 => 0.62,
+                10 | 11 | 13 | 14 => 0.18,
+                _ => 1.,
+            };
+            *point -= impulse * weight;
+        }
+    }
+
+    // One short catching step, a swaying recovery, or both knees giving way.
+    fn stagger(&self, k: usize) -> Points {
+        let t = self.age;
+        let s = [1., -1., 1.][k];
+        let reach = ease(t, 0., 0.28);
+        let step = ease(t, 0.18, 0.53);
+        let recover = ease(t, 0.44, 0.79);
+        let buckle = ease(t, RELEASE[k] - 0.38, RELEASE[k] + 0.12);
+        let sway = s * ([0.13, 0.19, 0.04][k] * step - 0.09 * recover + 0.20 * buckle);
+        let drop = [0.12, 0.16, 0.24][k] * reach - 0.065 * recover + [0.24, 0.21, 0.10][k] * buckle;
+        let pitch = -0.26 * reach + 0.13 * recover + [-0.50, 0.47, -0.65][k] * buckle;
+        let twist = Quat::from_rotation_z(-0.74 * sway)
+            * Quat::from_rotation_y(s * (0.14 * step - 0.28 * buckle));
+        let spine = twist * Quat::from_rotation_x(pitch);
+        let mut p = [Vec3::ZERO; 15];
+        let hip = Vec3::new(
+            sway,
+            0.745 - drop,
+            // Shift weight past planted feet as both knees buckle. Otherwise
+            // the knees rise into the folded arms just before release.
+            [0.09, 0.15, 0.02][k] * step
+                - 0.07 * buckle
+                - if k == 2 {
+                    0.365 * ease(t, 0.52, 0.91)
+                } else {
+                    0.0
+                },
+        );
+        let neck = hip + spine * Vec3::Y * 0.75;
+        p[0] = hip;
+        p[1] = neck;
+        p[2] = neck + spine * Quat::from_rotation_x(-0.36 * reach) * Vec3::Y * 0.235;
+        for (i, side) in [1., -1.].into_iter().enumerate() {
+            let l = 9 + i * 3;
+            let root = hip + twist * Vec3::X * side * 0.125;
+            let mut foot = Vec3::new(0.145 * side, 0.013, 0.);
+            if side == s {
+                foot += Vec3::new(
+                    side * 0.19 * step,
+                    0.095 * (std::f32::consts::PI * step).sin(),
+                    [0.21, 0.32, -0.18][k] * step,
+                );
+            } else {
+                foot.z = -0.11 * recover;
+            }
+            if k == 2 {
+                foot.y += 0.095 * ease(t, 0.59, 0.93);
+            }
+            let knee = solve_two_bone_ik(
+                root,
+                foot,
+                root + Vec3::new(side * 0.26, 0., -1.),
+                0.375,
+                0.375,
+            );
+            p[l..l + 3].copy_from_slice(&[root, knee, foot]);
+
+            let a = 3 + i * 3;
+            let shoulder = neck + spine * Vec3::X * side * self.width;
+            let delay = [[0.13, 0.01], [0., 0.15], [0.04, 0.07]][k][i];
+            let f = ease(t, delay, delay + 0.34);
+            let high = if k == 1 { i == 0 } else { i == 1 };
+            let contact = if high {
+                Vec3::new(-0.078, -0.185, -0.258)
+            } else {
+                Vec3::new(0.062, -0.406, -0.292)
+            };
+            let hang = Vec3::new(side * (self.width + 0.04), -0.708, -0.115);
+            let mut target = hang.lerp(contact, f);
+            target.z -= 0.192 * (std::f32::consts::PI * f).sin();
+            let hand = neck + spine * target;
+            let pole = shoulder + spine * Vec3::new(side * 0.64, -0.82, -0.12);
+            let elbow = solve_two_bone_ik(shoulder, hand, pole, 0.375, 0.375);
+            p[a..a + 3].copy_from_slice(&[shoulder, elbow, hand]);
+        }
+        let blend = ease(t, 0., 0.19);
+        for (i, v) in p.iter_mut().enumerate() {
+            *v = self.start[i].lerp(self.yaw * *v, blend);
+        }
+        p
+    }
+
+    pub fn bounds(&self, dt: f32) -> (Vec3, Vec3) {
+        let margin = Vec3::splat(0.39 + 6. * dt.clamp(0., 0.25));
+        let lo = self.p.into_iter().fold(self.p[0], Vec3::min);
+        let hi = self.p.into_iter().fold(self.p[0], Vec3::max);
+        (lo - margin, hi + margin)
+    }
+
+    pub fn twitch(&mut self, zone: sector0_protocol::messages::BodyZone, side: u8) {
+        use sector0_protocol::messages::BodyZone::*;
+        let (a, b) = match zone {
+            Head => (2, 1),
+            Thorax => (1, 0),
+            Stomach => (0, 1),
+            RightArm => (4, 5),
+            LeftArm => (7, 8),
+            RightLeg => (10, 11),
+            LeftLeg => (13, 14),
+        };
+        let axis = basis(&self.p)
+            * match side {
+                0 => Vec3::Z,
+                1 => Vec3::NEG_Z,
+                2 => Vec3::NEG_X,
+                _ => Vec3::X,
+            };
+        self.resting = 0;
+        // Bound repeated pulses independently of the input rate.
+        let dv = Vec3::Y * 1.28 + axis.with_y(0.) * 0.62;
+        for (i, w) in [(a, 1.), (b, 0.92)] {
+            let v = self.p[i] - self.last[i];
+            let amount = (w * DT - v.dot(dv) / dv.length_squared()).clamp(0., DT);
+            self.last[i] -= dv * amount;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn advance(&mut self, dt: f32, ground: impl FnMut(Vec3) -> Option<f32>) {
+        self.advance_inner(dt, ground, &[]);
+    }
+    pub fn advance_on(&mut self, dt: f32, solids: &[Solid]) {
+        self.advance_inner(
+            dt,
+            |p| {
+                solids
+                    .iter()
+                    .filter(|s| s.below(p))
+                    .map(|s| s.max.y)
+                    .reduce(f32::max)
+            },
+            solids,
+        );
+    }
+    fn advance_inner(
+        &mut self,
+        dt: f32,
+        mut ground: impl FnMut(Vec3) -> Option<f32>,
+        solids: &[Solid],
+    ) {
+        self.remainder += dt.clamp(0., 0.25);
+        while self.remainder + 1e-6 >= DT {
+            self.remainder -= DT;
+            self.age += DT;
+            if let Some(k) = self.pattern {
+                self.last = self.p;
+                self.p = self.stagger(k);
+                // Hand control to physics at first obstruction. Never drag
+                // the authored step through a wall or onto a higher tread.
+                if self.p.iter().enumerate().any(|(i, p)| {
+                    let r = match i {
+                        2 => 0.265,
+                        11 | 14 => 0.02,
+                        _ => 0.118,
+                    };
+                    solids.iter().any(|s| {
+                        s.max.y > 0.002 && p.distance_squared(p.clamp(s.min, s.max)) < r * r
+                    })
+                }) {
+                    self.kick(self.yaw * Vec3::new(0.16, -0.15, -0.32));
+                    self.simulate(&mut ground, solids);
+                    continue;
+                }
+                if self.age + 1e-5 >= RELEASE[k] {
+                    let tip = [
+                        Vec3::new(0.24, -0.12, -0.74),
+                        Vec3::new(-0.54, 0., 0.74),
+                        Vec3::new(-0.16, -0.38, -0.56),
+                    ][k];
+                    self.kick(self.yaw * tip + self.impulse * 0.22);
+                }
+                continue;
+            }
+            if self.resting >= 32 {
+                // A body can bridge two treads with no support below the pelvis.
+                // Recheck the actual load-bearing contacts, including arms and feet.
+                if self.supports != 0
+                    && self.p.iter().enumerate().all(|(i, &point)| {
+                        self.supports & (1 << i) == 0
+                            || ground(point).is_some_and(|y| {
+                                let r = match i {
+                                    2 => 0.434,
+                                    3 | 6 => 0.22,
+                                    0 | 1 => 0.16,
+                                    11 | 14 => 0.14,
+                                    _ => 0.137,
+                                };
+                                point.y >= y && point.y - y <= r + 0.026
+                            })
+                    })
+                {
+                    continue;
+                }
+                self.resting = 0;
+            }
+            self.simulate(&mut ground, solids);
+        }
+    }
+
+    pub fn contact(&self, zone: sector0_protocol::messages::BodyZone, side: u8) -> Vec3 {
+        use sector0_protocol::messages::BodyZone::*;
+        let p = &self.p;
+        let (center, depth) = match zone {
+            Head => (p[2], 0.28),
+            Thorax => (p[1].lerp(p[0], 0.26), 0.15),
+            Stomach => (p[1].lerp(p[0], 0.75), 0.15),
+            RightArm => (p[4], 0.13),
+            LeftArm => (p[7], 0.13),
+            RightLeg => (p[10], 0.13),
+            LeftLeg => (p[13], 0.13),
+        };
+        let normal = match side {
+            0 => Vec3::NEG_Z,
+            1 => Vec3::Z,
+            2 => Vec3::X,
+            _ => Vec3::NEG_X,
+        };
+        center + basis(p) * normal * depth
+    }
+    pub fn chest(&self) -> Vec3 {
+        self.p[1].lerp(self.p[0], 0.39)
+    }
+    pub fn landing_points(&self) -> [Vec3; 5] {
+        [self.p[0], self.p[1], self.p[3], self.p[6], self.p[2]]
+    }
+    pub fn settled(&self) -> bool {
+        self.pattern.is_none() && self.resting > 8
+    }
+
+    fn simulate(&mut self, ground: &mut impl FnMut(Vec3) -> Option<f32>, solids: &[Solid]) {
+        let up = (self.p[1] - self.p[0]).normalize_or(Vec3::Y);
+        let mut radii = [0.; 15];
+        let mut floors = [f32::NEG_INFINITY; 15];
+        for (i, p) in self.p.iter_mut().enumerate() {
+            let velocity = (*p - self.last[i]) * 0.988;
+            self.last[i] = *p;
+            *p += velocity - Vec3::Y * (9.81 * DT * DT);
+            let radius = match i {
+                2 => 0.278,
+                0 | 1 => 0.16,
+                11 | 14 => 0.02 + 0.12 * (1. - up.y.abs()),
+                _ => 0.137,
+            };
+            radii[i] = radius;
+            if let Some(y) = ground(*p) {
+                floors[i] = y + radius;
+            }
+        }
+        let w = self.width;
+        for _ in 0..7 {
+            let p = &mut self.p;
+            link(p, 0, 1, 0.75);
+            link(p, 3, 6, 2. * w);
+            link(p, 9, 12, 0.25);
+            for (shoulder, hip, other) in [(3, 9, 12), (6, 12, 9)] {
+                link(p, 1, shoulder, w);
+                link(p, 0, hip, 0.125);
+                link(p, 0, shoulder, 0.75_f32.hypot(w));
+                link(p, shoulder, hip, 0.75_f32.hypot(w - 0.125));
+                link(p, shoulder, other, 0.75_f32.hypot(w + 0.125));
+            }
+            link(p, 1, 2, 0.235);
+            if p[0].distance_squared(p[2]) < 0.92 * 0.92 {
+                link(p, 0, 2, 0.92);
+            }
+            for a in CHAIN {
+                link(p, a, a + 1, 0.375);
+                link(p, a + 1, a + 2, 0.375);
+                if p[a].distance_squared(p[a + 2]) < 0.29 * 0.29 {
+                    link(p, a, a + 2, 0.29);
+                }
+            }
+            // Keep the glove and elbow outside the chest volume.
+            for i in [4, 5, 7, 8] {
+                let axis = p[1] - p[0];
+                let closest = p[0] + axis * ((p[i] - p[0]).dot(axis) / 0.5625).clamp(0., 1.);
+                let d = p[i] - closest;
+                if d.length_squared() < 0.255 * 0.255 {
+                    let mut normal = d.normalize_or(Vec3::Z);
+                    if closest.y + normal.y * 0.255 < floors[i] {
+                        let side = if i < 6 { 1. } else { -1. };
+                        normal = (normal + (p[3] - p[6]) * side)
+                            .with_y(0.0)
+                            .normalize_or(Vec3::X * side);
+                    }
+                    // Solve progressively when a palm is trapped against the
+                    // floor. A full push to the other side injects momentum.
+                    p[i] += (closest + normal * 0.255 - p[i]).clamp_length_max(0.012);
+                    let root = if i < 6 { 3 } else { 6 };
+                    link(p, root, root + 1, 0.375);
+                    link(p, root + 1, root + 2, 0.375);
+                }
+            }
+            constrain_legs(p, w);
+            // The long torso also needs a contact between pelvis and neck.
+            let center = p[0].lerp(p[1], 0.5);
+            let mut projected = center;
+            for s in solids {
+                s.resolve(&mut projected, 0.15);
+            }
+            p[0] += projected - center;
+            p[1] += projected - center;
+            for ((point, y), r) in p.iter_mut().zip(floors).zip(radii) {
+                point.y = point.y.max(y);
+                for s in solids {
+                    s.resolve(point, r);
+                }
+            }
+            if !solids.is_empty() {
+                let rot = basis(p);
+                let head = head_rotation(p, rot);
+                for s in solids {
+                    for j in [2, 3, 6] {
+                        let before = p[j];
+                        let (q, half) = if j == 2 {
+                            (head, Vec3::splat(0.25))
+                        } else {
+                            (rot, Vec3::new(w - 0.25, 0.12, 0.125))
+                        };
+                        s.resolve_box(&mut p[j], q, half);
+                        if p[j].y > before.y + 0.00001 && s.below(p[j]) {
+                            // A rotated corner bears weight above the old sphere floor.
+                            floors[j] = floors[j].max(p[j].y);
+                            radii[j] = p[j].y - s.max.y;
+                        }
+                    }
+                }
+            }
+        }
+        // Constraint projection is not an impulse. In particular a wrist
+        // sliding from under the chest must not propel the whole torso up.
+        self.supports = 0;
+        for (i, point) in self.p.iter().enumerate() {
+            if (point.y - floors[i]).abs() < 0.018 {
+                self.supports |= 1 << i;
+                let speed = (self.last[i].y - floors[i]) / DT;
+                if matches!(i, 0..=3 | 6 | 9 | 12)
+                    && speed > 0.86
+                    && self.impact.is_none_or(|(_, best)| speed > best)
+                {
+                    self.impact = Some((point.with_y(floors[i] - radii[i]), speed));
+                }
+            }
+        }
+        let contact = self.supports & 7 != 0;
+        let supported = contact && self.supports.count_ones() >= 3;
+        let mut speed = 0_f32;
+        let mut core_speed = 0_f32;
+        for (i, p) in self.p.iter().enumerate() {
+            let mut d = *p - self.last[i];
+            if p.y <= floors[i] + 0.001 {
+                d = Vec3::new(d.x, 0., d.z) * if supported { 0.33 } else { 0.61 };
+            } else if contact {
+                d.y = d.y.min(0.5 * DT);
+                d *= if supported { 0.86 } else { 0.93 };
+            }
+            self.last[i] = *p - d.clamp_length_max(if contact { 2. * DT } else { 6. * DT });
+            speed = speed.max(d.length_squared());
+            if i < 3 {
+                core_speed = core_speed.max(d.length_squared());
+            }
+        }
+        // A trapped sleeve can flutter slightly after the load has settled.
+        // Keep fast moving extremities awake, even with a stationary torso.
+        let quiet =
+            speed < 0.0038 * 0.0038 || (core_speed < 0.0015 * 0.0015 && speed < 0.008 * 0.008);
+        self.resting = if supported && quiet {
+            self.resting + 1
+        } else {
+            0
+        };
+        if self.resting == 32 {
+            self.last = self.p;
+        }
+    }
+
+    pub fn palette(&self) -> Palette {
+        let p = &self.p;
+        let mut out = [Mat4::IDENTITY; avatar::RINGS];
+        let rot = basis(p);
+        let head = head_rotation(p, rot);
+        out[0] = frame(p[2] + head * Vec3::Y * 0.25, head);
+        out[1] = frame(p[2] - head * Vec3::Y * 0.25, head);
+        out[2] = frame(p[1], rot);
+        out[3] = frame(p[0].lerp(p[1], 0.5), rot);
+        out[4] = frame(p[0], rot);
+        let inv = rot.inverse();
+        for a in CHAIN {
+            let rings = limb(inv * p[a], inv * p[a + 1], inv * p[a + 2]);
+            out[a + 2..a + 5].copy_from_slice(&rings.map(|r| Mat4::from_quat(rot) * r));
+        }
+        out
+    }
+}
+
+fn head_rotation(p: &Points, rot: Quat) -> Quat {
+    Quat::from_rotation_arc(rot * Vec3::Y, (p[2] - p[1]).normalize_or(Vec3::Y)) * rot
+}
+
+// The hip and shoulder pairs define the same local axes even when the
+// pelvis rolls onto one side. Each whole leg stays on its side of that
+// plane. A lower bound along the spine keeps both ends of a shin out of
+// the trunk without repelling the thigh at its shared hip joint.
+fn constrain_legs(p: &mut Points, width: f32) {
+    let up = (p[1] - p[0]).normalize_or(Vec3::Y);
+    let shoulders = p[3] - p[6];
+    let right = (shoulders - up * up.dot(shoulders)).normalize_or(Vec3::X);
+    for (hip, side) in [(9, 1.), (12, -1.)] {
+        let outward = right * side;
+        let knee = hip + 1;
+        let ankle = hip + 2;
+        for (i, depth, spread, limit) in [(knee, 0.19, 0.15, 0.315), (ankle, 0.30, 0.16, 0.41)] {
+            let from_waist = p[i] - p[0];
+            let lateral = from_waist.dot(outward);
+            let push = outward * (lateral.clamp(spread, limit) - lateral)
+                - up * (from_waist.dot(up) + depth).max(0.);
+            // Balance the correction across the leg and trunk. Applying it
+            // to a planted foot alone makes the whole body slide or spin.
+            let correction = push.clamp_length_max(0.014);
+            p[i] += correction;
+            p[0] -= correction * 0.5;
+            p[hip] -= correction * 0.3;
+            p[1] -= correction * 0.2;
+        }
+        // The shin can fold back at the knee, but not forward through it.
+        let back = (p[knee] - p[hip]).cross(right).normalize_or_zero();
+        let overbend = (p[ankle] - p[knee]).dot(back);
+        if overbend < -0.035 {
+            let d = back * (-0.035 - overbend).min(0.014);
+            p[ankle] += d * 0.5;
+            p[knee] -= d * 0.5;
+        }
+        for elbow in [4, 7] {
+            if p[elbow + 1].distance_squared(p[knee]) < 1.1 * 1.1 {
+                for leg in [hip, knee] {
+                    separate_sleeve(p, elbow, leg, width - 0.085, outward);
+                }
+            }
+        }
+    }
+}
+
+// Closest points on the forearm and one leg segment. Endpoints alone
+// cannot detect the middle of a sleeve swinging through a bent knee.
+fn separate_sleeve(p: &mut Points, elbow: usize, leg: usize, clearance: f32, outward: Vec3) {
+    let arm = p[elbow + 1] - p[elbow];
+    let bone = p[leg + 1] - p[leg];
+    let origin = p[elbow] - p[leg];
+    let aa = arm.length_squared().max(1e-8);
+    let bb = bone.length_squared().max(1e-8);
+    let ab = arm.dot(bone);
+    let da = origin.dot(arm);
+    let db = origin.dot(bone);
+    let a = ((ab * db - bb * da) / (aa * bb - ab * ab).max(1e-8)).clamp(0., 1.);
+    let b = ((ab * a + db) / bb).clamp(0., 1.);
+    let a = ((ab * b - da) / aa).clamp(0., 1.);
+    let delta = origin + arm * a - bone * b;
+    if delta.length_squared() >= clearance * clearance {
+        return;
+    }
+    let push = delta.normalize_or(outward) * (clearance - delta.length()).min(0.015);
+    // Let the lighter forearm slide past a planted leg. Keep the pelvis
+    // fixed so a wrist contact cannot lift the trunk.
+    p[elbow] += push * (1. - a);
+    p[elbow + 1] += push * a;
+    if leg == 10 || leg == 13 {
+        p[leg] -= push * (1. - b) * 0.25;
+    }
+    p[leg + 1] -= push * b * 0.25;
+}
+
+fn link(p: &mut Points, a: usize, b: usize, rest: f32) {
+    let delta = p[b] - p[a];
+    let len = delta.length();
+    if len > 1e-6 {
+        let correction = delta * (0.5 * (len - rest) / len);
+        p[a] += correction;
+        p[b] -= correction;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn simulated(pattern: u32, hz: u32, seconds: f32) -> Body {
+        let mut b = Body::new(Default::default(), false, 0., Some(pattern), Vec3::ZERO);
+        for _ in 0..(seconds * hz as f32).round() as u32 {
+            b.advance(1. / hz as f32, |_| Some(0.));
+        }
+        b
+    }
+
+    // Sample the rendered leg shafts, including between the joints. Checking
+    // endpoints alone misses the shin crossing a sleeve or the other shin.
+    fn leg_clearances(p: &Points) -> [f32; 3] {
+        let inv = basis(p).inverse();
+        let center = p[0].lerp(p[1], 0.5);
+        let mut min = [f32::INFINITY; 3];
+        let sample = |root: usize, step: usize| {
+            let i = root + (step / 6).min(1);
+            p[i].lerp(p[i + 1], step as f32 / 6. - (i - root) as f32)
+        };
+        for l in [9, 12] {
+            for j in 0..=12 {
+                let v = sample(l, j);
+                // The upper thigh shares its attachment with the pelvis.
+                if j >= 6 {
+                    let d = (inv * (v - center)).abs() - Vec3::new(0.25, 0.375, 0.125);
+                    min[0] = min[0].min(d.max(Vec3::ZERO).length());
+                }
+                for k in 0..=12 {
+                    for a in [3, 6] {
+                        min[1] = min[1].min(v.distance(sample(a, k)));
+                    }
+                    if l == 9 {
+                        min[2] = min[2].min(v.distance(sample(12, k)));
+                    }
+                }
+            }
+        }
+        min
+    }
+
+    #[test]
+    fn falling_legs_clear_the_torso_sleeves_and_each_other() {
+        for slim in [false, true] {
+            for pattern in 0..3 {
+                let mut b = Body::new(
+                    Default::default(),
+                    slim,
+                    std::f32::consts::PI,
+                    Some(pattern),
+                    Vec3::Y * 2.,
+                );
+                let mut gap = [f32::INFINITY; 3];
+                for _ in 0..400 {
+                    b.advance(DT, |_| Some(0.));
+                    if b.age < 0.19 {
+                        continue;
+                    }
+                    for (g, x) in gap.iter_mut().zip(leg_clearances(&b.p)) {
+                        *g = g.min(x);
+                    }
+                }
+                // One voxel is 1/16 m. A leg is four voxels wide. Allow
+                // the shared hip seam to compress by at most one cm.
+                assert!(
+                    gap[0] > 0.14 && gap[1] > 0.25 && gap[2] > 0.24,
+                    "variant {pattern}, slim={slim}: {gap:?}"
+                );
+                let at_rest = b.p[0];
+                for _ in 0..100 {
+                    b.advance(DT, |_| Some(0.));
+                }
+                assert!(
+                    b.p[0].distance(at_rest) < 0.04,
+                    "drift after settling, variant {pattern}, slim={slim}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hands_reach_chest_before_three_distinct_losses_of_balance() {
+        let poses = [0, 1, 2].map(|i| simulated(i, 100, 0.56));
+        for b in &poses {
+            for w in [5, 8] {
+                assert!(b.p[w].distance(b.p[1]) < 0.63);
+                assert!(b.p[w].z < b.p[1].z - 0.12);
+            }
+            assert!(b.p[1].y > 1.0);
+        }
+        for i in 0..3 {
+            assert!(poses[i].p[0].distance(poses[(i + 1) % 3].p[0]) > 0.04);
+        }
+    }
+
+    #[test]
+    fn ragdoll_settles_without_frame_rate_dependence_or_stretched_limbs() {
+        for i in 0..3 {
+            let b = simulated(i, 30, 4.);
+            let fast = simulated(i, 120, 4.);
+            assert!(b.p[0].y < 0.36 && b.p[1].y < 0.36, "{:?}", b.p);
+            assert!(b.p.iter().all(|p| p.is_finite() && p.y >= 0.));
+            assert!(b.palette().iter().all(|m| m.is_finite()));
+            assert!(b.p[0].distance(fast.p[0]) < 0.025);
+            for j in [3, 6, 9, 12] {
+                for k in j..j + 2 {
+                    assert!(
+                        (b.p[k].distance(b.p[k + 1]) - 0.375).abs() < 0.045,
+                        "pattern {i}, joint {k}: {:?}",
+                        b.p
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn contact_corrections_do_not_launch_the_body_back_up() {
+        for i in 0..3 {
+            let mut b = Body::new(
+                Default::default(),
+                false,
+                std::f32::consts::PI,
+                Some(i),
+                Vec3::Y * 2.,
+            );
+            let mut landed = false;
+            let mut rebound = 0_f32;
+            for _ in 0..360 {
+                b.advance(DT, |_| Some(0.));
+                if b.p[2].y < 0.30 {
+                    landed = true;
+                }
+                if landed {
+                    rebound = rebound.max(b.p[2].y);
+                }
+            }
+            assert!(
+                landed && rebound < 0.43,
+                "variant {i}: peak after contact {rebound}"
+            );
+        }
+    }
+
+    #[test]
+    fn wall_and_half_steps_stop_falls_without_lifting_bodies_to_the_wall_top() {
+        use super::super::terrain::Solid;
+        let wall = Solid::new(Vec3::new(-4., -2., -2.), Vec3::new(4., 4., -0.64));
+        let ground = Solid::new(Vec3::splat(-5.), Vec3::new(5., 0., 5.));
+        let step = Solid::new(Vec3::new(-4., 0., -2.), Vec3::new(4., 0.5, -0.65));
+        for obstacle in [wall, step] {
+            let mut b = Body::new(Default::default(), false, 0., Some(0), Vec3::ZERO);
+            for _ in 0..400 {
+                b.advance_on(DT, &[ground, obstacle]);
+                for v in b.p {
+                    assert!(v.is_finite() && v.y >= -0.02 && v.y < 2.1);
+                    assert!(
+                        v.z >= obstacle.max.z - 0.01 || v.y >= obstacle.max.y - 0.01,
+                        "point {v:?}"
+                    );
+                }
+            }
+            assert!(b.p[0].y < 0.7);
+        }
+    }
+
+    #[test]
+    fn body_reports_hard_landing_and_quiet_rest() {
+        let mut b = Body::new(Default::default(), false, 0., Some(0), Vec3::ZERO);
+        for _ in 0..400 {
+            b.advance(DT, |_| Some(0.));
+        }
+        let (p, v) = b
+            .impact
+            .take()
+            .expect("body should report one strongest contact");
+        assert!(p.y.abs() < 0.001 && v > 0.86);
+        for _ in 0..160 {
+            b.advance(DT, |_| Some(0.));
+        }
+        assert!(b.impact.is_none());
+    }
+
+    #[test]
+    fn rotated_box_at_wall_needs_room_for_the_head_corner() {
+        use super::super::terrain::Solid;
+        let wall = Solid::new(Vec3::new(0., -1., -2.), Vec3::new(1., 3., 2.));
+        let mut p = Vec3::new(-0.285, 1., 0.);
+        wall.resolve_box(
+            &mut p,
+            Quat::from_rotation_y(std::f32::consts::FRAC_PI_4),
+            Vec3::splat(0.25),
+        );
+        assert!(p.x <= -0.3534 && p.x >= -0.355);
+        assert_eq!(p.y, 1.);
+    }
+
+    #[test]
+    fn downhill_stairs_stop_creeping_and_wake_when_support_disappears() {
+        use super::super::terrain::Solid;
+        let stair = |z, y| Solid::new(Vec3::new(-4., -3., z), Vec3::new(4., y, z + 0.5));
+        let floor = Solid::new(Vec3::new(-5., -4., -5.), Vec3::new(5., -2., 5.));
+        let solids = [
+            floor,
+            Solid::new(Vec3::new(-4., -3., -4.), Vec3::new(4., 0., -0.3)),
+            stair(-0.3, 0.),
+            stair(0.2, -0.5),
+            stair(0.7, -1.),
+            stair(1.2, -1.5),
+        ];
+        // Also test a free-standing staircase, with a two-block drop behind.
+        let free = [floor, solids[2], solids[3], solids[4], solids[5]];
+        for solids in [&solids[..], &free[..]] {
+            for variant in 0..3 {
+                let mut b = Body::new(
+                    Default::default(),
+                    false,
+                    std::f32::consts::PI,
+                    Some(variant),
+                    Vec3::Y * 2.,
+                );
+                for _ in 0..550 {
+                    b.advance_on(DT, solids);
+                }
+                let old = b.p;
+                for _ in 0..300 {
+                    b.advance_on(DT, solids);
+                }
+                let drift = old
+                    .iter()
+                    .zip(b.p)
+                    .map(|(a, b)| a.distance(b))
+                    .fold(0., f32::max);
+                assert!(
+                    drift < 0.035,
+                    "pattern {variant} drift={drift}, from {:?} to {:?}",
+                    old[0],
+                    b.p[0]
+                );
+                assert!(b.p[2].y < 0.9 && b.p.iter().all(|p| p.y >= -2.01));
+                let y = b.p[0].y;
+                for _ in 0..60 {
+                    b.advance_on(DT, &[]);
+                }
+                assert!(b.p[0].y < y - 0.6);
+            }
+        }
+    }
+
+    #[test]
+    fn repeat_twitch_is_visible_and_bounded() {
+        let mut b = simulated(1, 100, 5.);
+        let old = b.p;
+        let mut peak = 0.0_f32;
+        for _ in 0..3 {
+            b.twitch(sector0_protocol::messages::BodyZone::LeftArm, 0);
+            for _ in 0..50 {
+                b.advance(DT, |_| Some(0.));
+                peak = peak.max(b.p[8].distance(old[8]));
+            }
+        }
+        assert!(peak > 0.012 && peak < 0.23, "wrist motion {peak}");
+        assert!(b.p[0].distance(old[0]) < 0.12);
+    }
+
+    #[test]
+    fn prone_never_stands_and_missing_support_permits_fall() {
+        let mut b = Body::new(
+            Pose {
+                prone: 1.,
+                ..Default::default()
+            },
+            false,
+            1.,
+            None,
+            Vec3::ZERO,
+        );
+        assert!(b.p[1].y < 0.7);
+        for _ in 0..150 {
+            b.advance(0.01, |_| Some(-2.));
+        }
+        assert!(b.p[1].y < -1.4);
+    }
+}

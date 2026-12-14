@@ -138,6 +138,9 @@ pub fn sample_vehicles_for_frame(mut world_state: ResMut<Sector0ClientWorldState
     for rec in world_state.vehicles.values_mut() {
         rec.sample_at(now_ns);
     }
+    for rec in world_state.uavs.values_mut() {
+        rec.track.sample_at(now_ns);
+    }
 }
 
 /// Overrides `PlayerCamera` strictly after `mcrs::camera::place_camera` and `TransformSystems::Propagate`

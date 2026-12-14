@@ -19,7 +19,7 @@ use mcrs_minecraft_protocol_game::serverbound::ServerboundCustomPayload;
 use mcrs_minecraft_protocol_game::table::game_clientbound;
 use mcrs_minecraft_resource::{ResourceLocation, rl};
 use sector0_protocol::messages::{
-    BackpackContentsSyncMsg, CorpseRagdollMsg, EwJammerEntry, FLAG_FIRE_ACTIVE, FLAG_HEADLIGHTS,
+    BackpackContentsSyncMsg, EwJammerEntry, FLAG_FIRE_ACTIVE, FLAG_HEADLIGHTS,
     FLAG_KNOCKED_OUT, FLAG_STABILIZER, FLAG_TURRET_DETACHED, FiberFilamentSyncMsg,
     FpvLinkTelemetryMsg, FuelFirePatchEntry, GrenadeEventMsg, IndirectSolutionMsg,
     MagPackSessionSyncMsg, MapTileChunkMsg, MedicalDetailedStateMsg, MedicalInspectSnapshotMsg,
@@ -107,6 +107,9 @@ fn sanitize_dvec3(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
     }
 }
 
+mod uav_pose;
+pub(crate) use uav_pose::{UavPose, UavTrack};
+
 /// Client-side tracked UAV (spawned via `UavSpawn`, updated via `UavStateBatch`).
 #[derive(Clone, Debug)]
 pub struct ClientUavRecord {
@@ -125,6 +128,7 @@ pub struct ClientUavRecord {
     pub gimbal_yaw_rad: f32,
     pub gimbal_pitch_rad: f32,
     pub prop_rpm: f32,
+    pub(crate) surface_pose: [f32; 2],
     pub flight_phase: UavFlightPhase,
     pub flags: u16,
     pub remaining_fuel_s: f32,
@@ -133,7 +137,7 @@ pub struct ClientUavRecord {
     pub orbit_radius_m: f32,
     pub waypoints: Vec<UavWaypointEntry>,
     pub target_pos: [f64; 3],
-    pub interp_t: f32,
+    pub(crate) track: UavTrack,
 }
 
 impl From<&UavSpawnMsg> for ClientUavRecord {
@@ -155,6 +159,7 @@ impl From<&UavSpawnMsg> for ClientUavRecord {
             gimbal_yaw_rad: 0.0,
             gimbal_pitch_rad: -0.35,
             prop_rpm: 6000.0,
+            surface_pose: [0.; 2],
             flight_phase: UavFlightPhase::Cruise,
             flags: m.flags,
             remaining_fuel_s: 300.0,
@@ -163,13 +168,17 @@ impl From<&UavSpawnMsg> for ClientUavRecord {
             orbit_radius_m: sanitize_f32(m.orbit_radius_m, 120.0),
             waypoints: m.waypoints.clone(),
             target_pos: sanitize_dvec3(m.target_pos, pos),
-            interp_t: 1.0,
+            track: UavTrack::default(),
         }
     }
 }
 
 impl ClientUavRecord {
-    pub fn apply_entry(&mut self, e: &UavStateEntry) {
+    pub(crate) fn render_pose(&self) -> UavPose {
+        self.track.sampled.unwrap_or_else(|| UavPose::from(self))
+    }
+
+    fn apply_entry_at(&mut self, e: &UavStateEntry, tick: u32, now_ns: i64) {
         self.prev_pos = self.pos;
         self.pos = sanitize_dvec3(e.pos, self.pos);
         self.vel = sanitize_vec3(e.vel);
@@ -179,11 +188,51 @@ impl ClientUavRecord {
         self.gimbal_yaw_rad = sanitize_f32(e.gimbal_yaw_rad, self.gimbal_yaw_rad);
         self.gimbal_pitch_rad = sanitize_f32(e.gimbal_pitch_rad, self.gimbal_pitch_rad);
         self.prop_rpm = sanitize_f32(e.prop_rpm, self.prop_rpm);
+        self.surface_pose = [
+            sanitize_f32(e.elevon_left_rad, 0.),
+            sanitize_f32(e.elevon_right_rad, 0.),
+        ];
         self.flight_phase = e.flight_phase;
         self.flags = e.flags;
         self.remaining_fuel_s = sanitize_f32(e.remaining_fuel_s, self.remaining_fuel_s);
         self.active_waypoint_idx = e.active_waypoint_idx;
-        self.interp_t = 0.0;
+        self.track.push(UavPose::from(&*self), tick, now_ns);
+    }
+}
+
+#[cfg(test)]
+mod uav_frame_tests {
+    use super::*;
+
+    #[test]
+    fn camera_and_model_sample_positions_between_network_ticks() {
+        let (mut rec, _) = crate::tactical::uav::sample_qa_uav_preview("rq20_puma", false, 0.0);
+        let id = rec.uav_id;
+        for (tick, x) in [(1_u32, 1.0), (2, 2.0)] {
+            let entry = UavStateEntry {
+                uav_id: id,
+                pos: [x, 0.0, 0.0],
+                vel: [20.0, 0.0, 0.0],
+                yaw_rad: 0.0,
+                pitch_rad: 0.0,
+                roll_rad: 0.0,
+                gimbal_yaw_rad: 0.0,
+                gimbal_pitch_rad: 0.0,
+                elevon_left_rad: 0.0,
+                elevon_right_rad: 0.0,
+                prop_rpm: 0.0,
+                flight_phase: UavFlightPhase::Cruise,
+                flags: 0,
+                remaining_fuel_s: 30.0,
+                active_waypoint_idx: 0,
+            };
+            rec.apply_entry_at(&entry, tick, i64::from(tick) * SERVER_TICK_NS);
+        }
+        for ms in [50, 60, 75, 90, 100] {
+            rec.track.sample_at(JITTER_BUFFER_NS + ms * 1_000_000);
+            assert!((rec.render_pose().pos.x - ms as f64 * 0.02).abs() < 1e-6);
+        }
+        assert_eq!(rec.pos[0], 2.0);
     }
 }
 
@@ -1093,6 +1142,7 @@ pub struct Sector0ClientWorldState {
     pub fiber_filaments: HashMap<u32, FiberFilamentSyncMsg>,
     /// Peer UAV operator visuals (`entity_id -> visual`).
     pub peer_uav_visuals: HashMap<u32, PeerUavVisualEntry>,
+    pub bench_snapshot: Option<sector0_protocol::messages::BenchSnapshotMsg>,
     /// Latest indirect artillery fire solution.
     pub indirect_solution: Option<IndirectSolutionMsg>,
     /// Latest server-authorized tactical map snapshot (strict anti-radar).
@@ -1119,8 +1169,6 @@ pub struct Sector0ClientWorldState {
     pub backpack: Option<BackpackContentsSyncMsg>,
     /// Active magazine packing session (`MagPackSessionSync`).
     pub mag_pack: Option<MagPackSessionSyncMsg>,
-    /// Recent ragdoll corpses (`entity_id -> msg`).
-    pub corpses: HashMap<u32, CorpseRagdollMsg>,
     /// Active ragdoll NPCs (`npc_id -> entry`).
     pub ragdoll_npcs: HashMap<u32, RagdollNpcEntry>,
     /// Latest armor penetration X-Ray hitcam payload with remaining display TTL (s).
@@ -1364,10 +1412,11 @@ impl Sector0ClientWorldState {
                 self.uavs.insert(spawn.uav_id, ClientUavRecord::from(spawn));
             }
             ServerMessage::UavStateBatch(batch) => {
+                let now_ns = monotonic_now_ns();
                 self.last_message_kind = format!("UavStateBatch({})", batch.entries.len());
                 for entry in &batch.entries {
                     if let Some(uav) = self.uavs.get_mut(&entry.uav_id) {
-                        uav.apply_entry(entry);
+                        uav.apply_entry_at(entry, batch.server_tick, now_ns);
                     }
                 }
             }
@@ -1400,6 +1449,7 @@ impl Sector0ClientWorldState {
                 self.last_message_kind = format!("FiberFilamentSync({})", f.uav_id);
                 self.fiber_filaments.insert(f.uav_id, f.clone());
             }
+            ServerMessage::BenchSnapshot(s) => self.bench_snapshot = Some(s.clone()),
             ServerMessage::PeerUavVisualSync(sync) => {
                 self.last_message_kind = format!("PeerUavVisualSync({})", sync.peers.len());
                 self.peer_uav_visuals.clear();
@@ -1477,12 +1527,6 @@ impl Sector0ClientWorldState {
             }
             ServerMessage::CorpseRagdoll(c) => {
                 self.last_message_kind = format!("CorpseRagdoll({})", c.entity_id);
-                if self.corpses.len() >= 64
-                    && let Some(evict) = self.corpses.keys().next().copied()
-                {
-                    self.corpses.remove(&evict);
-                }
-                self.corpses.insert(c.entity_id, c.clone());
             }
             ServerMessage::PeerMedicalVisualSync(pm) => {
                 self.last_message_kind = format!("PeerMedicalVisualSync({})", pm.entity_id);

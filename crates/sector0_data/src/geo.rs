@@ -30,6 +30,89 @@ pub struct GeoBone {
     pub rotation: [f32; 3],
     #[serde(default)]
     pub cubes: Vec<GeoCube>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poly_mesh: Option<GeoPolyMesh>,
+}
+
+/// Each corner independently indexes a position, normal, and UV.
+pub type GeoCorner = [u32; 3];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GeoPolyMesh {
+    #[serde(default)]
+    pub normalized_uvs: bool,
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub polys: GeoPolys,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum GeoPolys {
+    Indexed(Vec<Vec<GeoCorner>>),
+    Sequential(GeoList),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GeoList {
+    TriList,
+    QuadList,
+}
+
+impl GeoList {
+    pub fn width(self) -> usize {
+        match self {
+            Self::TriList => 3,
+            Self::QuadList => 4,
+        }
+    }
+}
+
+impl GeoPolyMesh {
+    fn validate(&self, bone: &str) -> Result<(), DataError> {
+        let invalid = |why: &str| DataError::InvalidValue(format!("poly_mesh in `{bone}`: {why}"));
+        let counts = [self.positions.len(), self.normals.len(), self.uvs.len()];
+        if counts.into_iter().any(|n| n > 1_048_576)
+            || !self
+                .positions
+                .iter()
+                .chain(&self.normals)
+                .flatten()
+                .chain(self.uvs.iter().flatten())
+                .all(|x| x.is_finite())
+        {
+            return Err(invalid("oversized or non-finite vertex data"));
+        }
+        match &self.polys {
+            GeoPolys::Indexed(faces) => {
+                if faces.len() > 262_144 {
+                    return Err(invalid("too many polygons"));
+                }
+                for face in faces {
+                    if !(3..=4).contains(&face.len()) {
+                        return Err(invalid("expected a triangle or quad"));
+                    }
+                    if face.iter().any(|corner| {
+                        corner
+                            .iter()
+                            .zip(counts)
+                            .any(|(&index, count)| index as usize >= count)
+                    }) {
+                        return Err(invalid("position, normal or UV index out of bounds"));
+                    }
+                }
+            }
+            GeoPolys::Sequential(kind) => {
+                let n = self.positions.len();
+                if counts != [n; 3] || !n.is_multiple_of(kind.width()) {
+                    return Err(invalid("incomplete or misaligned vertex list"));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A cuboid attached to a [`GeoBone`] in model rest-pose coordinates.
@@ -293,6 +376,9 @@ pub fn parse_geo_json(json: &str) -> Result<GeoModel, DataError> {
     for bone in &geom.bones {
         ensure_finite3(bone.pivot, &format!("bone `{}` pivot", bone.name))?;
         ensure_finite3(bone.rotation, &format!("bone `{}` rotation", bone.name))?;
+        if let Some(mesh) = &bone.poly_mesh {
+            mesh.validate(&bone.name)?;
+        }
         for cube in &bone.cubes {
             ensure_finite3(cube.origin, &format!("cube in `{}` origin", bone.name))?;
             ensure_finite3(cube.size, &format!("cube in `{}` size", bone.name))?;

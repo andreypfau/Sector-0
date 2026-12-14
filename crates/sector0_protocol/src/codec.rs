@@ -166,7 +166,7 @@ pub fn encode_client(msg: &ClientMessage) -> Result<Vec<u8>, ProtocolError> {
         }
         ClientMessage::UavEquipmentAction(m) => {
             w.write_u8(0x10);
-            w.write_u8(validate_tag_max("action", m.action, 6)?);
+            w.write_u8(validate_tag_max("action", m.action, PLACE_CAMERA_ONLY)?);
             w.write_u32(m.target_uav_id);
             w.write_vec3_f64("eye_pos", m.eye_pos)?;
             w.write_vec3_f32("look_dir", m.look_dir)?;
@@ -483,7 +483,7 @@ pub fn decode_client(bytes: &[u8]) -> Result<ClientMessage, ProtocolError> {
             throw_dir: r.read_vec3_f32("throw_dir")?,
         }),
         0x10 => ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
-            action: validate_tag_max("action", r.read_u8()?, 6)?,
+            action: validate_tag_max("action", r.read_u8()?, PLACE_CAMERA_ONLY)?,
             target_uav_id: r.read_u32()?,
             eye_pos: r.read_vec3_f64("eye_pos")?,
             look_dir: r.read_vec3_f32("look_dir")?,
@@ -763,6 +763,23 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
                 w.write_bool(z.bleeding);
             }
         }
+        ServerMessage::PlayerImpactCue { entity_id, corpse_id, event_seq, zone, side } => {
+            w.write_u8(0x41);
+            w.write_u32(*entity_id);
+            w.write_u32(*corpse_id);
+            w.write_u16(*event_seq);
+            w.write_u8(*zone as u8);
+            w.write_u8(*side);
+        }
+        ServerMessage::PlayerFallCue(m) => {
+            w.write_u8(0x40);
+            w.write_u32(m.entity_id);
+            w.write_u8(m.zone as u8);
+            w.write_u8(m.side);
+            w.write_u8(m.u);
+            w.write_u8(m.v);
+            w.write_bool(m.upright);
+        }
         ServerMessage::CorpseRagdoll(m) => {
             w.write_u8(0x0B);
             w.write_u32(m.entity_id);
@@ -1005,6 +1022,12 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
         ServerMessage::EwJammerRadioSync(m) => {
             w.write_u8(0x25);
             encode_ew_jammer_radio_sync(&mut w, m)?;
+        }
+        ServerMessage::BenchSnapshot(m) => {
+            w.write_u8(0x27);
+            w.write_str_max("drone_id", &m.drone_id, MAX_ORDNANCE_ID_LEN)?;
+            w.write_bool(m.battery_installed);
+            w.write_str_max("item_id", &m.item_id, MAX_ORDNANCE_ID_LEN)?;
         }
         ServerMessage::PeerUavVisualSync(m) => {
             w.write_u8(0x26);
@@ -1340,6 +1363,21 @@ pub fn decode_server(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
             })?,
         }),
         0x0A => ServerMessage::MedicalState(decode_medical_state(&mut r)?),
+        0x41 => ServerMessage::PlayerImpactCue {
+            entity_id: r.read_u32()?,
+            corpse_id: r.read_u32()?,
+            event_seq: r.read_u16()?,
+            zone: BodyZone::try_from(r.read_u8()?)?,
+            side: r.read_u8()?,
+        },
+        0x40 => ServerMessage::PlayerFallCue(PlayerFallCueMsg {
+            entity_id: r.read_u32()?,
+            zone: BodyZone::try_from(r.read_u8()?)?,
+            side: r.read_u8()?,
+            u: r.read_u8()?,
+            v: r.read_u8()?,
+            upright: r.read_bool("upright")?,
+        }),
         0x0B => ServerMessage::CorpseRagdoll(CorpseRagdollMsg {
             entity_id: r.read_u32()?,
             pos: r.read_vec3_f64("pos")?,
@@ -1518,6 +1556,11 @@ pub fn decode_server(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
         }),
         0x25 => ServerMessage::EwJammerRadioSync(decode_ew_jammer_radio_sync(&mut r)?),
         0x26 => ServerMessage::PeerUavVisualSync(decode_peer_uav_visual_sync(&mut r)?),
+        0x27 => ServerMessage::BenchSnapshot(BenchSnapshotMsg {
+            drone_id: r.read_str_max("drone_id", MAX_ORDNANCE_ID_LEN)?,
+            battery_installed: r.read_bool("battery_installed")?,
+            item_id: r.read_str_max("item_id", MAX_ORDNANCE_ID_LEN)?,
+        }),
         0x28 => ServerMessage::MedicalDetailedState(decode_medical_detailed_state(&mut r)?),
         0x29 => ServerMessage::MedicalInspectSnapshot(decode_medical_inspect_snapshot(&mut r)?),
         0x2A => ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
@@ -3589,6 +3632,49 @@ mod tests {
         for len in 0..bytes.len() {
             assert!(decode_client(&bytes[..len]).is_err());
         }
+    }
+
+    #[test]
+    fn impact_cue_preserves_identity_and_rejects_bad_zone() {
+        let msg = ServerMessage::PlayerImpactCue {
+            entity_id: 42, corpse_id: 19, event_seq: 258, zone: BodyZone::LeftArm, side: 2,
+        };
+        let mut bytes = encode_server(&msg).unwrap();
+        assert_eq!(bytes, [0, 2, 0x41, 0, 0, 0, 42, 0, 0, 0, 19, 1, 2, 3, 2]);
+        assert_eq!(decode_server(&bytes), Ok(msg));
+        bytes[13] = 9;
+        assert!(decode_server(&bytes).is_err());
+    }
+
+    #[test]
+    fn fall_cue_keeps_zone_and_surface_coordinates_on_wire() {
+        let msg = ServerMessage::PlayerFallCue(PlayerFallCueMsg {
+            entity_id: 42, zone: BodyZone::Thorax, side: 1, u: 128, v: 77, upright: true,
+        });
+        let bytes = encode_server(&msg).unwrap();
+        assert_eq!(bytes, [0, 2, 0x40, 0, 0, 0, 42, 1, 1, 128, 77, 1]);
+        assert_eq!(decode_server(&bytes), Ok(msg));
+        for n in 0..bytes.len() { assert!(decode_server(&bytes[..n]).is_err()); }
+    }
+
+    #[test]
+    fn bench_snapshot_roundtrip_and_bounds() {
+        let snap = ServerMessage::BenchSnapshot(BenchSnapshotMsg {
+            drone_id: "rq20_puma".into(),
+            battery_installed: true,
+            item_id: String::new(),
+        });
+        let mut bytes = encode_server(&snap).unwrap();
+        assert_eq!(decode_server(&bytes), Ok(snap));
+        bytes.pop();
+        assert!(decode_server(&bytes).is_err());
+        assert!(
+            encode_server(&ServerMessage::BenchSnapshot(BenchSnapshotMsg {
+                drone_id: "a".repeat(300),
+                ..Default::default()
+            }))
+            .is_err()
+        );
     }
 
     #[test]

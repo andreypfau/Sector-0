@@ -33,6 +33,11 @@ pub struct WeaponAnchorsSpec {
 #[derive(Clone, Debug, Deserialize)]
 pub struct WeaponRenderSpec {
     pub id: String,
+    /// Optional art direction for the unzoomed first-person pose only.
+    #[serde(default)]
+    pub view_offset_m: [f32; 3],
+    #[serde(default)]
+    pub view_rotation_deg: [f32; 3],
     #[serde(default)]
     pub display_name: String,
     #[serde(default = "default_upm")]
@@ -69,6 +74,9 @@ fn default_relief() -> f32 {
 
 #[derive(Resource, Clone, Debug, Default)]
 pub struct ClientWeaponCatalog {
+    /// Full-body inspect clips with animated contact points own their motion.
+    pub authored_inspections: HashMap<String, f32>,
+    pub reload_cues: HashMap<String, [Vec<(f32, String)>; 2]>,
     pub catalog: Option<WeaponCatalog>,
     pub render_specs: HashMap<String, WeaponRenderSpec>,
     /// Parsed `eye_anchor` bone pivot `[x, y, z]` in model units (32 u = 1 m) per optic attachment.
@@ -136,7 +144,38 @@ impl ClientWeaponCatalog {
             optic_eye_anchors = optic_eye_anchors.len(),
             "loaded ClientWeaponCatalog"
         );
+        let mut authored_inspections = HashMap::new();
+        let reload_cues = render_specs
+            .keys()
+            .map(|id| {
+                let mut animations = super::anim::load_weapon_animation_set(assets_root, id);
+                if let Some(clip) = animations.clips.get("inspect")
+                    && clip.length_s.is_finite()
+                    && clip.length_s > 0.
+                    && ["hand_left_ik", "hand_right_ik", "weapon_body"]
+                        .iter()
+                        .all(|name| {
+                            clip.bones
+                                .get(*name)
+                                .is_some_and(|track| !track.position.is_empty())
+                        })
+                {
+                    authored_inspections.insert(id.clone(), clip.length_s);
+                }
+                (
+                    id.clone(),
+                    ["reload_tactical", "reload_empty"].map(|name| {
+                        animations
+                            .clips
+                            .remove(name)
+                            .map_or_else(Vec::new, |c| c.cues)
+                    }),
+                )
+            })
+            .collect();
         Self {
+            authored_inspections,
+            reload_cues,
             catalog,
             render_specs,
             optic_eye_anchors,

@@ -28,6 +28,7 @@ struct VsOut {
 @group(0) @binding(5) var pip_samp: sampler;
 @group(0) @binding(6) var med_pip_tex: texture_2d<f32>;
 @group(0) @binding(7) var med_icons_tex: texture_2d<f32>;
+@group(0) @binding(8) var title_tex: texture_2d<f32>;
 
 @vertex
 fn vs_main(v: HudVertex) -> VsOut {
@@ -44,6 +45,17 @@ fn vs_main(v: HudVertex) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    if (in.mode > 7.5) {
+        // Cover the viewport, preserving the silhouette of the tower on narrow screens.
+        let size = vec2<f32>(textureDimensions(title_tex));
+        let ratio = (u.viewport.x * size.y) / (u.viewport.y * size.x);
+        let scale = min(vec2<f32>(1.0), vec2<f32>(ratio, 1.0 / ratio));
+        let uv = in.uv * scale + (1.0 - scale) * vec2<f32>(0.76, 0.50);
+        let scene = textureSampleLevel(title_tex, pip_samp, uv, 0.0).rgb;
+        let shade = mix(0.25, 1.0, smoothstep(0.14, 0.58, in.uv.x));
+        let vignette = 1.0 - 0.34 * smoothstep(0.30, 0.70, distance(in.uv, vec2<f32>(0.5)));
+        return vec4<f32>(scene * shade * vignette * in.color.a, 1.0);
+    }
     if (in.mode > 6.5) {
         // Mode 7: Soft-feathered dark semi-transparent backing behind bottom-left own-tank X-Ray.
         let p = (in.uv - vec2<f32>(0.48, 0.58)) * vec2<f32>(2.05, 2.05);

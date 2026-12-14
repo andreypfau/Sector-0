@@ -1,3 +1,8 @@
+mod propagation;
+
+use mcrs_minecraft_block::definition::Blocks;
+use mcrs_minecraft_client_world::column_store::ColumnStore;
+
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -12,9 +17,9 @@ use mcrs_minecraft_client_world::joined_game::JoinedGame;
 use sector0_data::vehicle::{ChassisKind, EngineKind, NationId};
 use sector0_protocol::ServerMessage;
 use sector0_protocol::messages::{
-    ARMOR_IMPACT_RICOCHETED, CrewVoiceKind, ImpactKind, LifeStateKind, VOCAL_EXERTION_BREATH,
-    VOCAL_JUMP_EFFORT, VOCAL_PAIN_BLEED_WEAK, VOCAL_PAIN_BURN, VOCAL_PAIN_FRACTURE,
-    VOCAL_PAIN_SHARP_HIT, VOCAL_PAIN_STOMACH_NAUSEA, VehicleCueKind,
+    CrewVoiceKind, ImpactKind, LifeStateKind, VOCAL_EXERTION_BREATH, VOCAL_JUMP_EFFORT,
+    VOCAL_PAIN_BLEED_WEAK, VOCAL_PAIN_BURN, VOCAL_PAIN_FRACTURE, VOCAL_PAIN_SHARP_HIT,
+    VOCAL_PAIN_STOMACH_NAUSEA, VehicleCueKind,
 };
 use sector0_radio::adpcm::decode_frame_640;
 use sector0_radio::udp_wire::decode_udp;
@@ -33,6 +38,14 @@ use crate::vehicle::control::VehicleControlState;
 pub struct PlaySoundRequest {
     /// Relative path under `sounds/`, e.g. `"abrams/cannon_120mm_ext.ogg"`.
     pub relative_path: String,
+}
+
+#[derive(Message, Clone, Copy)]
+pub(crate) struct FallSound {
+    pub clip: &'static str,
+    pub pos: glam::DVec3,
+    pub gain: f32,
+    pub rate: f32,
 }
 
 /// Decoded 16 kHz mono PCM frame (e.g. incoming UDP radio/voice RX) for direct `kira` playback.
@@ -294,6 +307,11 @@ impl MicCaptureHandle {
 
 #[derive(Resource, Default, Debug)]
 pub struct AudioMetrics {
+    pub observer_loops: usize,
+    pub loudest_observer_gain: f32,
+    pub loudest_observer_pan: f32,
+    /// Delay in seconds, playback rate, low-pass cutoff in Hz, wall depth.
+    pub observer_acoustics: [f32; 4],
     pub backend_ready: bool,
     pub sounds_played_total: u64,
     pub cached_clips: usize,
@@ -311,6 +329,7 @@ struct VehicleLoopHandles {
 
 #[derive(Default)]
 struct TacticalLoopHandles {
+    nearby: HashMap<u32, propagation::Channel>,
     uav_spec: String,
     uav_prop: Option<StaticSoundHandle>,
     ew_hum: Option<StaticSoundHandle>,
@@ -367,6 +386,7 @@ impl Plugin for Sector0AudioPlugin {
         };
 
         app.add_message::<PlaySoundRequest>()
+            .add_message::<FallSound>()
             .add_message::<PlayPcmFrameRequest>()
             .init_resource::<VehicleAudioWatch>()
             .insert_resource(metrics)
@@ -409,7 +429,21 @@ fn safe_playback_rate(pitch: f32) -> PlaybackRate {
     PlaybackRate(f64::from(clamped))
 }
 
+fn protection_feedback(local: bool, zone: u8, outcome: u8) -> Option<&'static str> {
+    if !local {
+        return None;
+    }
+    match (zone, outcome) {
+        (0, _) => Some("player/feedback/helmet_ring.ogg"),
+        (1 | 2, 0 | 1) => Some("player/feedback/winded.ogg"),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn trigger_server_sounds(
+    time: Res<Time>,
+    mut next_feedback: Local<[f32; 2]>,
     mut events: MessageReader<Sector0ServerEvent>,
     ctrl: Option<Res<VehicleControlState>>,
     world_state: Res<Sector0ClientWorldState>,
@@ -519,14 +553,20 @@ fn trigger_server_sounds(
                 _ => {}
             },
             ServerMessage::ArmorImpactEvent(ai) => {
-                let path = if ai.outcome == ARMOR_IMPACT_RICOCHETED {
-                    "gear/ricochet_helmet_1.ogg"
-                } else {
-                    "gear/plate_slide_ceramic_1.ogg"
-                };
-                requests.write(PlaySoundRequest {
-                    relative_path: path.to_owned(),
-                });
+                // The spatial clank is already emitted by secondary physics.
+                let slot = usize::from(ai.body_zone != 0);
+                let now = time.elapsed_secs();
+                if let Some(path) = protection_feedback(
+                    local_player_id == Some(ai.target_entity_id),
+                    ai.body_zone,
+                    ai.outcome,
+                ) && now >= next_feedback[slot]
+                {
+                    next_feedback[slot] = now + if slot == 0 { 1.65 } else { 1.15 };
+                    requests.write(PlaySoundRequest {
+                        relative_path: path.into(),
+                    });
+                }
             }
             ServerMessage::WeaponShotBroadcast(shot) => {
                 let is_local = local_player_id == Some(shot.shooter_entity_id);
@@ -564,20 +604,21 @@ fn trigger_server_sounds(
                 });
             }
             ServerMessage::WeaponBulletImpact(imp) => {
-                let path = match imp.material_class {
-                    0 => "weapon/impact_glass.ogg",
-                    2 => "weapon/impact_wood.ogg",
-                    3 => "weapon/impact_dirt.ogg",
-                    6 => "weapon/impact_metal.ogg",
-                    _ => "weapon/impact_stone.ogg",
-                };
+                let path = impact_sound(imp.material_class);
                 requests.write(PlaySoundRequest {
                     relative_path: path.to_owned(),
                 });
             }
-            ServerMessage::WeaponBulletBounce(_) => {
+            ServerMessage::WeaponBulletBounce(bounce) => {
+                let path = if bounce.material_class
+                    == sector0_weapons::VoxelMaterialClass::MetalArmor.wire_tag()
+                {
+                    "weapon/ricochet_metal_1.ogg"
+                } else {
+                    "weapon/ricochet_stone_1.ogg"
+                };
                 requests.write(PlaySoundRequest {
-                    relative_path: "weapon/ricochet_metal_1.ogg".to_owned(),
+                    relative_path: path.to_owned(),
                 });
             }
             ServerMessage::GrenadeEvent(g) => {
@@ -914,14 +955,110 @@ fn update_optional_loop(
         *handle_slot = spawn_loop_handle(inner, path, metrics);
     }
     if let Some(h) = handle_slot.as_mut() {
-        h.set_volume(Decibels(linear_gain_to_db(target_gain)), Tween::default());
-        h.set_playback_rate(safe_playback_rate(pitch), Tween::default());
+        let transition = if path.starts_with("uav/rotor_") {
+            rotor_transition()
+        } else {
+            Tween::default()
+        };
+        h.set_volume(Decibels(linear_gain_to_db(target_gain)), transition);
+        h.set_playback_rate(safe_playback_rate(pitch), transition);
     }
+}
+
+fn rotor_mix(id: &str, rpm: f32) -> (f32, f32) {
+    if !rpm.is_finite() || rpm <= 0. {
+        return (0., 1.);
+    }
+    let (reference, level, spread) = match id {
+        "mavic_3t" => (6600., 0.27, 0.42),
+        "fpv_quad_10" => (9000., 0.30, 0.58),
+        "rq20_puma" => (7500., 0.25, 0.39),
+        _ => (7200., 0.26, 0.38),
+    };
+    let load = (rpm / reference).min(1.85);
+    let vol = level * (load * 2.).min(1.) * (0.62 + 0.38 * load);
+    (vol, (1. + (load - 1.) * spread).clamp(0.65, 1.42))
+}
+
+fn rotor_clip(id: &str) -> &'static str {
+    match id {
+        "mavic_3t" => "uav/rotor_compact.ogg",
+        "fpv_quad_10" => "uav/rotor_sport.ogg",
+        "rq20_puma" => "uav/rotor_glider.ogg",
+        "lancet_3" => "uav/rotor_wing.ogg",
+        _ => "uav/rotor_motor.ogg",
+    }
+}
+
+fn rotor_transition() -> Tween {
+    Tween {
+        duration: std::time::Duration::from_millis(115),
+        ..Default::default()
+    }
+}
+
+fn update_observer_sounds(
+    inner: &mut KiraAudioInner,
+    voices: &[propagation::Voice],
+    metrics: &mut AudioMetrics,
+) {
+    let mut sounds = std::mem::take(&mut inner.tactical_loops.nearby);
+    sounds.retain(|id, ch| voices.iter().any(|v| v.id == *id && v.clip == ch.clip));
+    metrics.loudest_observer_gain = 0.;
+    metrics.loudest_observer_pan = 0.;
+    metrics.observer_acoustics = [0.; 4];
+    for &voice in voices {
+        if let std::collections::hash_map::Entry::Vacant(slot) = sounds.entry(voice.id)
+            && let Some(data) = load_or_cache_clip(inner, voice.clip, metrics)
+            && let Some(mgr) = inner.manager.as_mut()
+        {
+            match propagation::Channel::start(mgr, &data, voice) {
+                Ok(ch) => {
+                    slot.insert(ch);
+                }
+                Err(e) => {
+                    metrics.last_error = Some(e);
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = sounds.get_mut(&voice.id) {
+            ch.apply(voice);
+            if voice.gain > metrics.loudest_observer_gain {
+                metrics.loudest_observer_gain = voice.gain;
+                metrics.loudest_observer_pan = voice.pan;
+                metrics.observer_acoustics =
+                    [voice.delay, voice.pitch, voice.cutoff as f32, voice.cover];
+            }
+        }
+    }
+    metrics.observer_loops = sounds.len();
+    inner.tactical_loops.nearby = sounds;
+}
+
+/// Local audio-only fixture for repeatable offscreen listener tests.
+#[derive(Resource)]
+pub(crate) struct AcousticPreview {
+    pub spec: String,
+    pub pos: glam::DVec3,
+    pub velocity: glam::DVec3,
+    pub rpm: f32,
+    pub start: f64,
 }
 
 /// Manages continuous UAV propulsion, EW hum, RF static, NVG hum, and medical heartbeat/breathing loops.
 #[allow(clippy::too_many_arguments)]
 fn watch_tactical_and_medical_loops(
+    time: Res<Time>,
+    columns: Option<Res<ColumnStore>>,
+    blocks: Option<Res<Blocks>>,
+    preview: Option<Res<AcousticPreview>>,
+    mut field: Local<propagation::Field>,
+    listeners: Query<
+        &mcrs_minecraft_engine_world::entity::physics::Transform,
+        With<mcrs_minecraft_client_world::player::Player>,
+    >,
+    ctrl: Option<Res<VehicleControlState>>,
     world_state: Res<Sector0ClientWorldState>,
     uav: Option<Res<UavControlState>>,
     radio: Option<Res<RadioEwState>>,
@@ -944,10 +1081,10 @@ fn watch_tactical_and_medical_loops(
     {
         let tel = active_uav_telemetry(&world_state, u);
         let noise = compute_uav_signal_noise(tel, u.impact_static_s);
-        let rpm_n = (rec.prop_rpm / 9000.0).clamp(0.4, 1.45);
+        let (gain, rpm_n) = rotor_mix(&rec.spec_id, rec.prop_rpm);
         (
             rec.spec_id.clone(),
-            0.22,
+            gain,
             rpm_n,
             (noise * 0.45).clamp(0.0, 0.5),
         )
@@ -960,12 +1097,7 @@ fn watch_tactical_and_medical_loops(
         }
         inner.tactical_loops.uav_spec = uav_spec.clone();
     }
-    let uav_clip = match uav_spec.as_str() {
-        "fpv_quad_10" => "uav/fpv_scream_loop.ogg",
-        "mavic_3t" => "uav/mavic_buzz_loop.ogg",
-        "rq20_puma" => "uav/puma_motor_loop.ogg",
-        _ => "uav/shahed_engine_loop.ogg",
-    };
+    let uav_clip = rotor_clip(&uav_spec);
     let mut uav_h = inner.tactical_loops.uav_prop.take();
     update_optional_loop(
         &mut inner,
@@ -976,6 +1108,57 @@ fn watch_tactical_and_medical_loops(
         &mut metrics,
     );
     inner.tactical_loops.uav_prop = uav_h;
+    let listener = listeners
+        .iter()
+        .next()
+        .filter(|_| uav_spec.is_empty() && !joined.is_empty())
+        .map(|tf| {
+            let p = tf.translation;
+            (glam::DVec3::new(p.x, p.y + 1.62, p.z), tf.rotation.yaw())
+        });
+    let voices = if let Some((ear, yaw)) = listener {
+        let now = time.elapsed_secs_f64();
+        for (&id, rec) in &world_state.uavs {
+            if rec.flight_phase == sector0_protocol::messages::UavFlightPhase::GroundedIdle
+                || rec.prop_rpm <= 0.
+            {
+                continue;
+            }
+            let pos = rec.render_pose().pos;
+            if pos.distance_squared(ear) < 185. * 185. {
+                field.emit(
+                    now,
+                    id,
+                    &rec.spec_id,
+                    pos,
+                    glam::DVec3::from_array(rec.vel.map(f64::from)),
+                    rec.prop_rpm,
+                );
+            }
+        }
+        if let Some(p) = preview {
+            field.emit(
+                now,
+                u32::MAX,
+                &p.spec,
+                p.pos + p.velocity * (now - p.start),
+                p.velocity,
+                p.rpm,
+            );
+        }
+        let terrain = propagation::Terrain(columns.as_deref().zip(blocks.as_deref()));
+        field.listen(
+            now,
+            ear,
+            yaw,
+            ctrl.as_deref().is_some_and(VehicleControlState::is_seated),
+            |a, b| terrain.cover(a, b),
+        )
+    } else {
+        *field = propagation::Field::default();
+        Vec::new()
+    };
+    update_observer_sounds(&mut inner, &voices, &mut metrics);
 
     let mut static_h = inner.tactical_loops.radio_static.take();
     update_optional_loop(
@@ -1077,7 +1260,16 @@ fn watch_tactical_and_medical_loops(
     inner.tactical_loops.med_breath = br_h;
 }
 
+#[allow(clippy::too_many_arguments)]
 fn drain_sound_requests(
+    columns: Option<Res<ColumnStore>>,
+    blocks: Option<Res<Blocks>>,
+    ctrl: Option<Res<VehicleControlState>>,
+    mut falls: MessageReader<FallSound>,
+    listeners: Query<
+        &mcrs_minecraft_engine_world::entity::physics::Transform,
+        With<mcrs_minecraft_client_world::player::Player>,
+    >,
     mut requests: MessageReader<PlaySoundRequest>,
     mut pcm_requests: MessageReader<PlayPcmFrameRequest>,
     audio_res: Res<KiraAudioState>,
@@ -1086,6 +1278,49 @@ fn drain_sound_requests(
     let Ok(mut audio) = audio_res.0.lock() else {
         return;
     };
+    for event in falls.read() {
+        let Some(tf) = listeners.iter().next() else {
+            continue;
+        };
+        let p = tf.translation;
+        let offset = event.pos - glam::DVec3::new(p.x, p.y + 1.62, p.z);
+        let d = offset.length() as f32;
+        if d >= 28. || !d.is_finite() {
+            continue;
+        }
+        let pan = propagation::pan(offset, tf.rotation.yaw());
+        let terrain = propagation::Terrain(columns.as_deref().zip(blocks.as_deref()));
+        let cover = terrain.cover(event.pos - offset, event.pos);
+        let mix = propagation::path(
+            d,
+            cover,
+            ctrl.as_deref().is_some_and(VehicleControlState::is_seated),
+        );
+        let gain = event.gain * mix.gain * (1. - d / 28.).powi(2);
+        if let Some(clip) = load_or_cache_clip(&mut audio, event.clip, &mut metrics) {
+            let clip = clip
+                .start_time(std::time::Duration::from_secs_f32(
+                    d / crate::tactical::physics::SPEED_OF_SOUND_MPS,
+                ))
+                .volume(Decibels(linear_gain_to_db(gain)))
+                .panning(kira::Panning(pan))
+                .playback_rate(safe_playback_rate(event.rate));
+            if let Some(mgr) = audio.manager.as_mut() {
+                let builder = kira::track::TrackBuilder::new()
+                    .persist_until_sounds_finish(true)
+                    .with_effect(kira::effect::filter::FilterBuilder::new().cutoff(mix.cutoff));
+                let result = mgr
+                    .add_sub_track(builder)
+                    .map_err(|e| e.to_string())
+                    .and_then(|mut track| track.play(clip).map_err(|e| e.to_string()));
+                if let Err(e) = result {
+                    metrics.last_error = Some(e);
+                    continue;
+                }
+            }
+            metrics.sounds_played_total = metrics.sounds_played_total.saturating_add(1);
+        }
+    }
     for req in requests.read() {
         let clip = load_or_cache_clip(&mut audio, &req.relative_path, &mut metrics);
         if let Some(clip) = clip {
@@ -1124,6 +1359,18 @@ fn drain_sound_requests(
     }
 }
 
+fn impact_sound(tag: u8) -> &'static str {
+    use sector0_weapons::VoxelMaterialClass::*;
+    match sector0_weapons::VoxelMaterialClass::from_wire_tag(tag) {
+        Some(Glass) => "weapon/impact_glass.ogg",
+        Some(Foliage | Wood) => "weapon/impact_wood.ogg",
+        Some(DirtSand | Water) => "weapon/impact_dirt.ogg",
+        Some(MetalArmor) => "weapon/impact_metal.ogg",
+        None if tag == 8 => "weapon/impact_flesh.ogg",
+        _ => "weapon/impact_stone.ogg",
+    }
+}
+
 fn resolve_sound_path(root: &Path, relative: &str) -> PathBuf {
     let clean = relative.trim_start_matches(['/', '\\']);
     root.join(clean)
@@ -1132,6 +1379,96 @@ fn resolve_sound_path(root: &Path, relative: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn armor_events_route_to_the_local_listener_and_throttle_each_cue_separately() {
+        let mut app = App::new();
+        app.add_message::<Sector0ServerEvent>()
+            .add_message::<PlaySoundRequest>()
+            .init_resource::<Time>()
+            .init_resource::<Sector0ClientWorldState>()
+            .add_systems(Update, trigger_server_sounds);
+        app.world_mut().spawn(JoinedGame {
+            player_id: 7,
+            dimensions: vec![],
+        });
+        let mut send = |dt, events: &[(u32, u8)]| {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_millis(dt));
+            for &(target_entity_id, body_zone) in events {
+                app.world_mut().write_message(Sector0ServerEvent {
+                    message: ServerMessage::ArmorImpactEvent(
+                        sector0_protocol::messages::ArmorImpactEventMsg {
+                            target_entity_id,
+                            body_zone,
+                            outcome: 0,
+                            material: 0,
+                            pos: [0.; 3],
+                            normal: [0., 1., 0.],
+                        },
+                    ),
+                });
+            }
+            app.update();
+            app.world_mut()
+                .resource_mut::<Messages<PlaySoundRequest>>()
+                .drain()
+                .map(|r| r.relative_path)
+                .collect::<Vec<_>>()
+        };
+        assert!(send(0, &[(9, 0), (9, 1)]).is_empty());
+        let ring = "player/feedback/helmet_ring.ogg";
+        let breath = "player/feedback/winded.ogg";
+        assert_eq!(send(10, &[(7, 0), (7, 0), (7, 1), (7, 2)]), [ring, breath]);
+        assert_eq!(send(1200, &[(7, 0), (7, 2)]), [breath]);
+        assert_eq!(send(500, &[(7, 0), (7, 1)]), [ring]);
+    }
+
+    #[test]
+    fn protection_sounds_are_local_and_rotors_stop_at_rest() {
+        assert!(protection_feedback(false, 0, 0).is_none());
+        assert!(protection_feedback(true, 3, 0).is_none());
+        assert_ne!(
+            protection_feedback(true, 0, 0),
+            protection_feedback(true, 1, 0)
+        );
+        assert_eq!(rotor_mix("mavic_3t", 0.).0, 0.);
+        for id in ["mavic_3t", "fpv_quad_10", "rq20_puma"] {
+            let (g, p) = rotor_mix(id, 4700.);
+            let (g2, p2) = rotor_mix(id, 10500.);
+            assert!(g > 0. && g2 > g && p2 > p && p > 0.65 && p2 < 1.46);
+        }
+    }
+
+    #[test]
+    fn impact_audio_matches_java_for_all_materials() {
+        let samples = [
+            "glass", "wood", "wood", "dirt", "stone", "stone", "metal", "dirt", "flesh",
+        ];
+        for (tag, sample) in samples.into_iter().enumerate() {
+            assert_eq!(
+                impact_sound(tag as u8),
+                format!("weapon/impact_{sample}.ogg")
+            );
+        }
+    }
+
+    #[test]
+    fn listener_mix_respects_distance_direction_and_cabin() {
+        let sound = |x: f64, yaw, cabin| {
+            (
+                propagation::path(x.abs() as f32, 0., cabin).gain,
+                propagation::pan(glam::DVec3::new(x, 0., 0.), yaw),
+            )
+        };
+        let (near, right) = sound(-4., 0., false);
+        assert!(near > sound(-55., 0., false).0 && near > sound(-4., 0., true).0);
+        assert_eq!(sound(155., 0., false).0, 0.);
+        assert!(right > 0. && sound(-4., 180., false).1 < 0.);
+        assert_eq!(sound(0., 0., false).1, 0.);
+        assert_eq!(rotor_mix("mavic_3t", 0.).0, 0.);
+    }
 
     #[test]
     fn decodes_real_abrams_cannon_ogg_with_kira() {
@@ -1182,6 +1519,18 @@ mod tests {
             .join("sector0")
             .join("sounds");
         for rel in [
+            "player/feedback/fall_earth.ogg",
+            "player/feedback/fall_stone.ogg",
+            "player/feedback/fall_wood.ogg",
+            "player/feedback/fall_metal.ogg",
+            "player/feedback/fall_water.ogg",
+            "player/feedback/helmet_ring.ogg",
+            "player/feedback/winded.ogg",
+            rotor_clip("mavic_3t"),
+            rotor_clip("fpv_quad_10"),
+            rotor_clip("rq20_puma"),
+            rotor_clip("lancet_3"),
+            rotor_clip("shahed_136"),
             "uav/mavic_buzz_loop.ogg",
             "artillery/shell_whistle.ogg",
             "ew/jammer_hum_loop.ogg",

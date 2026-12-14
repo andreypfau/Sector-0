@@ -463,11 +463,7 @@ pub(crate) fn run_water_pass(
     let (sun_dir, day, sky_rgb) = if let Some(sky) = sky.as_deref() {
         let a = sky.uniform.angles[0];
         let dir = clamp_sun_direction(Vec3::new(-a.sin(), a.cos(), 0.18));
-        let d = if a.is_finite() {
-            ((a.cos() + 0.2) / 1.2).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
+        let d = super::atmosphere::field_daylight(a, sky.uniform.sky_light[3]);
         let clamp_f = |v: f32, lo: f32, hi: f32, fb: f32| {
             if v.is_finite() { v.clamp(lo, hi) } else { fb }
         };

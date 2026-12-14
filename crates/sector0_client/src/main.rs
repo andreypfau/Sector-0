@@ -56,6 +56,7 @@ struct CliArgs {
     offscreen: Option<UVec2>,
     qa_port: Option<u16>,
     muted: bool,
+    qa_audio: bool,
     look: Option<(f32, f32)>,
     workspace_root: PathBuf,
 }
@@ -71,6 +72,7 @@ impl CliArgs {
             .ok()
             .and_then(|v| v.parse::<u16>().ok());
         let mut muted = false;
+        let mut qa_audio = false;
         let mut look = None;
         let mut workspace_root = detect_workspace_root();
 
@@ -117,6 +119,7 @@ impl CliArgs {
                     }
                 }
                 "--muted" => muted = true,
+                "--qa-audio" => qa_audio = true,
                 "--look" => {
                     if let Some(v) = args.next()
                         && let Some((yaw, pitch)) = v.split_once(',')
@@ -144,6 +147,7 @@ impl CliArgs {
             offscreen,
             qa_port,
             muted,
+            qa_audio,
             look,
             workspace_root,
         }
@@ -430,7 +434,8 @@ fn main() -> AppExit {
             Sector0GraphicsPlugin { assets_root },
             Sector0AudioPlugin {
                 sounds_root,
-                muted: cli.muted || cli.offscreen.is_some(),
+                muted: cli.muted
+                    || (cli.offscreen.is_some() && !(cli.qa_port.is_some() && cli.qa_audio)),
             },
         ));
 

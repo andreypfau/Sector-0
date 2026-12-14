@@ -8,6 +8,8 @@ import com.sector0.client.protocol.Sector0Messages.BodyZone;
 import com.sector0.client.protocol.Sector0Messages.ClientMessage;
 import com.sector0.client.protocol.Sector0Messages.CorpsePostMortemUpdate;
 import com.sector0.client.protocol.Sector0Messages.CorpseRagdoll;
+import com.sector0.client.protocol.Sector0Messages.PlayerFallCue;
+import com.sector0.client.protocol.Sector0Messages.PlayerImpactCue;
 import com.sector0.client.protocol.Sector0Messages.CrewVoiceKind;
 import com.sector0.client.protocol.Sector0Messages.DecalKind;
 import com.sector0.client.protocol.Sector0Messages.DeployToggle;
@@ -55,6 +57,7 @@ import com.sector0.client.protocol.Sector0Messages.OpticMode;
 import com.sector0.client.protocol.Sector0Messages.PeerMedicalVisualSync;
 import com.sector0.client.protocol.Sector0Messages.PeerRadioVisual;
 import com.sector0.client.protocol.Sector0Messages.PeerUavVisualEntry;
+import com.sector0.client.protocol.Sector0Messages.BenchSnapshot;
 import com.sector0.client.protocol.Sector0Messages.PeerUavVisualSync;
 import com.sector0.client.protocol.Sector0Messages.ArmorImpactEvent;
 import com.sector0.client.protocol.Sector0Messages.BackpackContentsSync;
@@ -279,7 +282,7 @@ public final class Sector0Codec {
 			}
 			case UavEquipmentAction m -> {
 				w.writeU8(0x10);
-				w.writeU8(validateTagMax("action", m.action(), 6));
+				w.writeU8(validateTagMax("action", m.action(), 8));
 				w.writeU32(m.targetUavId());
 				w.writeVec3d("eye_pos", m.eyePos());
 				w.writeVec3f("look_dir", m.lookDir());
@@ -522,7 +525,7 @@ public final class Sector0Codec {
 				r.readVec3f("throw_dir")
 			);
 			case 0x10 -> new UavEquipmentAction(
-				validateTagMax("action", r.readU8(), 6),
+				validateTagMax("action", r.readU8(), 8),
 				r.readU32(),
 				r.readVec3d("eye_pos"),
 				r.readVec3f("look_dir"),
@@ -756,6 +759,23 @@ public final class Sector0Codec {
 				w.writeU8(0x0A);
 				encodeMedicalState(w, m);
 			}
+			case PlayerImpactCue m -> {
+				w.writeU8(0x41);
+				w.writeU32(m.entityId());
+				w.writeU32(m.corpseId());
+				w.writeU16(m.eventSeq());
+				w.writeU8(m.zone().wireTag());
+				w.writeU8Checked("side", m.side());
+			}
+			case PlayerFallCue m -> {
+				w.writeU8(0x40);
+				w.writeU32(m.entityId());
+				w.writeU8(m.zone().wireTag());
+				w.writeU8Checked("side", m.side());
+				w.writeU8Checked("u", m.u());
+				w.writeU8Checked("v", m.v());
+				w.writeBool(m.upright());
+			}
 			case CorpseRagdoll m -> {
 				w.writeU8(0x0B);
 				w.writeU32(m.entityId());
@@ -950,6 +970,12 @@ public final class Sector0Codec {
 			case EwJammerRadioSync m -> {
 				w.writeU8(0x25);
 				encodeEwJammerRadioSync(w, m);
+			}
+			case BenchSnapshot m -> {
+				w.writeU8(0x27);
+				w.writeStrMax("drone_id", m.droneId(), Sector0Limits.MAX_ORDNANCE_ID_LEN);
+				w.writeBool(m.batteryInstalled());
+				w.writeStrMax("item_id", m.itemId(), Sector0Limits.MAX_ORDNANCE_ID_LEN);
 			}
 			case PeerUavVisualSync m -> {
 				w.writeU8(0x26);
@@ -1245,6 +1271,9 @@ public final class Sector0Codec {
 				)
 			));
 			case 0x0A -> decodeMedicalState(r);
+			case 0x41 -> new PlayerImpactCue(r.readU32(), r.readU32(), r.readU16(), BodyZone.fromWire(r.readU8()), r.readU8());
+			case 0x40 -> new PlayerFallCue(r.readU32(), BodyZone.fromWire(r.readU8()), r.readU8(),
+				r.readU8(), r.readU8(), r.readBool("upright"));
 			case 0x0B -> new CorpseRagdoll(
 				r.readU32(),
 				r.readVec3d("pos"),
@@ -1387,6 +1416,10 @@ public final class Sector0Codec {
 			);
 			case 0x25 -> decodeEwJammerRadioSync(r);
 			case 0x26 -> decodePeerUavVisualSync(r);
+			case 0x27 -> new BenchSnapshot(
+				r.readStrMax("drone_id", Sector0Limits.MAX_ORDNANCE_ID_LEN),
+				r.readBool("battery_installed"),
+				r.readStrMax("item_id", Sector0Limits.MAX_ORDNANCE_ID_LEN));
 			case 0x28 -> decodeMedicalDetailedState(r);
 			case 0x29 -> decodeMedicalInspectSnapshot(r);
 			case 0x2A -> new MedicalSessionAck(

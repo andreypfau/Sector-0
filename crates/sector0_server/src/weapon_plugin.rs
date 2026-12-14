@@ -5468,6 +5468,15 @@ pub(crate) fn step_small_arms_bullets(
 
                     // Armored player hits use authoritative 0x3E ArmorImpactEvent (avoids duplicate sparks/metal clank).
                     if eval.surface == ArmorSurfaceResult::Unarmored {
+                        if eval.effective_damage > 0.0 {
+                            broadcast_within_range(
+                                &mut packets,
+                                hit_pos,
+                                IMPACT_BROADCAST_RANGE_M,
+                                &peer_positions,
+                                &crate::medical_plugin::impact_cue(target_net_id, 0, 0, anat),
+                            );
+                        }
                         broadcast_body_bullet_impact(
                             &mut packets,
                             &peer_positions,
@@ -5720,6 +5729,15 @@ pub(crate) fn step_small_arms_bullets(
                     )
                     .or_else(|| apply_corpse_kinetic_impulse(&mut corpse, imp));
                     if let Some(upd) = pm_upd {
+                        broadcast_within_range(
+                            &mut packets,
+                            hit_pos,
+                            IMPACT_BROADCAST_RANGE_M,
+                            &peer_positions,
+                            &crate::medical_plugin::impact_cue(
+                                corpse.owner_entity_id, corpse.corpse_id, upd.event_seq, anat,
+                            ),
+                        );
                         broadcast_within_range(
                             &mut packets,
                             hit_pos,

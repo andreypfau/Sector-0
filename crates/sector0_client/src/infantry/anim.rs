@@ -19,6 +19,8 @@ pub struct AnimKeyframe {
 pub struct BoneTrack {
     pub position: Vec<AnimKeyframe>,
     pub rotation: Vec<AnimKeyframe>,
+    /// Visibility uses discrete post values. Never interpolate a hidden slot.
+    pub scale: Vec<AnimKeyframe>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -26,11 +28,22 @@ pub struct WeaponAnimClip {
     pub length_s: f32,
     pub looped: bool,
     pub bones: HashMap<String, BoneTrack>,
+    pub cues: Vec<(f32, String)>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct WeaponAnimSet {
     pub clips: HashMap<String, WeaponAnimClip>,
+}
+
+impl WeaponAnimSet {
+    /// Dedicated wrist tracks replace the legacy procedural reach in both views.
+    pub fn drives_left_wrist(&self, clip: ActiveWeaponClip) -> bool {
+        self.clips
+            .get(clip.clip_name())
+            .and_then(|c| c.bones.get("hand_left_ik"))
+            .is_some_and(|track| !track.position.is_empty())
+    }
 }
 
 /// Active weapon animation clip playback state evaluated by `viewmodel_pass`.
@@ -48,6 +61,8 @@ pub enum ActiveWeaponClip {
     #[default]
     Idle,
     Draw,
+    PutAway,
+    Use(&'static str),
     Fire,
     FireAds,
     ReloadTactical,
@@ -62,6 +77,8 @@ impl ActiveWeaponClip {
         match self {
             Self::Idle => "idle",
             Self::Draw => "draw",
+            Self::PutAway => "put_away",
+            Self::Use(name) => name,
             Self::Fire => "fire",
             Self::FireAds => "fire_ads",
             Self::ReloadTactical => "reload_tactical",
@@ -82,7 +99,8 @@ fn parse_vec3_value(v: &serde_json::Value) -> Option<(Vec3, bool)> {
         return Some((Vec3::new(x, y, z), false));
     }
     if let Some(obj) = v.as_object() {
-        let post = obj.get("post")?.as_array()?;
+        let value = obj.get("post").or_else(|| obj.get("vector"))?;
+        let post = value.get("vector").unwrap_or(value).as_array()?;
         if post.len() < 3 {
             return None;
         }
@@ -156,15 +174,32 @@ pub fn parse_weapon_animation_json(raw: &str) -> Option<WeaponAnimSet> {
                 let track = BoneTrack {
                     position: parse_channel(bval.get("position")),
                     rotation: parse_channel(bval.get("rotation")),
+                    scale: parse_channel(bval.get("scale")),
                 };
-                if !track.position.is_empty() || !track.rotation.is_empty() {
+                if !track.position.is_empty()
+                    || !track.rotation.is_empty()
+                    || !track.scale.is_empty()
+                {
                     bones.insert(bname.clone(), track);
                 }
             }
         }
+        let mut cues = Vec::new();
+        if let Some(map) = clip_obj.get("sound_effects").and_then(|v| v.as_object()) {
+            for (key, event) in map {
+                if let Ok(t) = key.parse::<f32>()
+                    && (0.0..=length_s).contains(&t)
+                    && let Some(name) = event.get("effect").and_then(|v| v.as_str())
+                {
+                    cues.push((t, name.to_owned()));
+                }
+            }
+            cues.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
         clips.insert(
             name.clone(),
             WeaponAnimClip {
+                cues,
                 length_s: length_s.max(0.01),
                 looped,
                 bones,
@@ -206,21 +241,35 @@ fn sample_channel(keys: &[AnimKeyframe], t: f32) -> Vec3 {
     let span = (b.time_s - a.time_s).max(1e-5);
     let u = ((t - a.time_s) / span).clamp(0.0, 1.0);
     if a.smooth || b.smooth {
-        // Hermite smoothstep-weighted cubic blend for smooth Catmull-Rom-style motion without overshoot.
-        let p0 = if i > 0 { keys[i - 1].value } else { a.value };
-        let p1 = a.value;
-        let p2 = b.value;
-        let p3 = if i + 2 < keys.len() {
-            keys[i + 2].value
-        } else {
-            b.value
+        // Time-weighted monotone Hermite. Unevenly spaced keys must not pull a
+        // stationary hand past its contact point before the next gesture.
+        let tangent = |j: usize| {
+            if j == 0 || j + 1 >= keys.len() {
+                return Vec3::ZERO;
+            }
+            let prev = &keys[j - 1];
+            let pivot = &keys[j];
+            let next = &keys[j + 1];
+            let left = (pivot.time_s - prev.time_s).max(1e-5);
+            let right = (next.time_s - pivot.time_s).max(1e-5);
+            let v0 = (pivot.value - prev.value) / left;
+            let v1 = (next.value - pivot.value) / right;
+            let w0 = left + 2. * right;
+            let w1 = 2. * left + right;
+            let slope = |x: f32, y: f32| {
+                if x * y <= 0. {
+                    0.
+                } else {
+                    (w0 + w1) / (w0 / x + w1 / y)
+                }
+            };
+            Vec3::new(slope(v0.x, v1.x), slope(v0.y, v1.y), slope(v0.z, v1.z)) * span
         };
         let u2 = u * u;
         let u3 = u2 * u;
-        0.5 * ((2.0 * p1)
-            + (-p0 + p2) * u
-            + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * u2
-            + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * u3)
+        a.value.lerp(b.value, 3. * u2 - 2. * u3)
+            + tangent(i) * (u3 - 2. * u2 + u)
+            + tangent(i + 1) * (u3 - u2)
     } else {
         a.value.lerp(b.value, u)
     }
@@ -257,6 +306,23 @@ pub fn evaluate_weapon_bones(
         eval_bone_rec(
             i, baked, clip, sample_t, u_per_m, playback, &mut world, &mut done, 0,
         );
+    }
+    // Both perspectives draw exactly one attachment. The authored handoff
+    // from old to new track must move the hand and the item together.
+    if let Some(clip) = clip
+        && let Some(&primary) = baked.bone_by_name.get("slot_mag")
+        && let Some(&extra) = baked.bone_by_name.get("slot_mag_extra")
+        && let Some(track) = clip.bones.get("slot_mag_extra")
+        && track
+            .scale
+            .iter()
+            .rev()
+            .find(|k| k.time_s <= sample_t)
+            .is_some_and(|k| k.value.x > 0.5)
+        && let Some(m) = world.get(extra).copied()
+        && let Some(target) = world.get_mut(primary)
+    {
+        *target = m;
     }
     world
 }
@@ -297,8 +363,7 @@ fn eval_bone_rec(
         _ => Mat4::IDENTITY,
     };
 
-    // Hide rear iron sight cleanly when an optical sight is mounted.
-    if playback.has_optic && bone.name == "irons_rear" {
+    if playback.has_optic && matches!(bone.name.as_str(), "irons_rear" | "irons_front") {
         world[idx] = Mat4::ZERO;
         done[idx] = true;
         return Mat4::ZERO;
@@ -306,7 +371,13 @@ fn eval_bone_rec(
 
     let mut pos_m = Vec3::ZERO;
     let mut anim_rot = Quat::IDENTITY;
+    let mut anim_scale = Vec3::ONE;
     if let Some(track) = clip.and_then(|c| c.bones.get(&bone.name)) {
+        // Provision and medical clips use scale for tearing the seal,
+        // hiding the cap and shrinking the visible contents.
+        if matches!(playback.clip, ActiveWeaponClip::Use(_)) && !track.scale.is_empty() {
+            anim_scale = sample_channel(&track.scale, sample_t).clamp(Vec3::ZERO, Vec3::splat(4.));
+        }
         if !track.position.is_empty() {
             let p_u = sample_channel(&track.position, sample_t);
             // Bedrock bone animation position: X is mirrored into weapon-local right-handed meters.
@@ -332,8 +403,7 @@ fn eval_bone_rec(
 
     let pivot = bone.pivot_m;
     let local_rot = anim_rot * bone.rest_rot;
-    let local_mat = Mat4::from_translation(pivot + pos_m)
-        * Mat4::from_quat(local_rot)
+    let local_mat = Mat4::from_scale_rotation_translation(anim_scale, local_rot, pivot + pos_m)
         * Mat4::from_translation(-pivot);
 
     let res = parent_mat * local_mat;
@@ -346,6 +416,20 @@ fn eval_bone_rec(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn uneven_keys_do_not_move_a_planted_hand() {
+        let keys =
+            [(0., -8.), (0.06, 1.), (0.7, 1.), (0.75, -1.)].map(|(time_s, x)| AnimKeyframe {
+                time_s,
+                value: Vec3::splat(x),
+                smooth: true,
+            });
+        for i in 0..64 {
+            let value = sample_channel(&keys, 0.06 + i as f32 * 0.01);
+            assert!(value.abs_diff_eq(Vec3::ONE, 0.00001));
+        }
+    }
 
     #[test]
     fn parses_real_ak12_animation_json_and_evaluates_reload_mag_motion() {
@@ -391,5 +475,24 @@ mod tests {
             },
         );
         assert_ne!(bones_t0[mag_idx], bones_mid[mag_idx]);
+        let extra = baked.bone_by_name["slot_mag_extra"];
+        assert_eq!(
+            anims.clips["reload_tactical"].cues[2],
+            (1.247, "mag_in".into())
+        );
+        assert_eq!(
+            bones_mid[mag_idx], bones_mid[extra],
+            "the replacement track must drive the single visible attachment"
+        );
+        let settled = evaluate_weapon_bones(
+            &baked,
+            &anims,
+            WeaponAnimPlayback {
+                clip: ActiveWeaponClip::ReloadTactical,
+                time_s: 1.75,
+                ..Default::default()
+            },
+        );
+        assert_eq!(settled[mag_idx], settled[baked.bone_by_name["weapon_body"]]);
     }
 }

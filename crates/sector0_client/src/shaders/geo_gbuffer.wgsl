@@ -38,6 +38,8 @@ struct VertexOut {
     @location(4) cur_ndc: vec2<f32>,
     @location(5) prev_ndc: vec2<f32>,
     @location(6) charred: f32,
+    @location(7) material_class: f32,
+    @location(8) @interpolate(flat) trail: f32,
 };
 
 struct GBufferHeatOut {
@@ -73,6 +75,12 @@ fn is_deco_destroyed(bit: i32, lo: u32, hi: u32) -> bool {
 fn vs_main(v: VertexIn, @builtin(instance_index) inst_idx: u32) -> VertexOut {
     let inst = instances[inst_idx];
     var out: VertexOut;
+    // R = 0 is reserved for native, already face-shaded mcrs entities.
+    out.material_class = select(1.0, 0.25, (inst.info.w >> 24u) == 0x81u);
+    out.trail = 1.0;
+    if (v.deco_bit < -1) {
+        out.trail = max(0.0, -inst.light_heat.w) * select(0.19, 0.39, v.deco_bit == -2);
+    }
     if (is_deco_destroyed(v.deco_bit, inst.info.y, inst.info.z)) {
         out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
         out.world_normal = vec3<f32>(0.0, 1.0, 0.0);
@@ -106,11 +114,19 @@ fn vs_main(v: VertexIn, @builtin(instance_index) inst_idx: u32) -> VertexOut {
     return out;
 }
 
+// Fixed pixel coverage avoids temporal noise and keeps the opaque depth pass.
+fn skip_trail(p: vec2<f32>, opacity: f32) -> bool {
+    if (opacity >= 1.0) { return false; }
+    let q = vec2<u32>(p);
+    let grid = array<u32, 16>(0,8,2,10,12,4,14,6,3,11,1,9,15,7,13,5);
+    return f32(grid[(q.x & 3u) + 4u * (q.y & 3u)]) + 0.5 > 16.0 * opacity;
+}
+
 @fragment
 fn fs_gbuffer(in: VertexOut) -> GBufferHeatOut {
     // Texture is uploaded as Rgba8Unorm (sRGB bytes) so albedo matches mcrs targets[0] sRGB space.
     let albedo = textureSample(model_tex, model_sampler, in.uv);
-    if (albedo.a < 0.1) {
+    if (albedo.a < 0.1 || skip_trail(in.clip_pos.xy, in.trail)) {
         discard;
     }
     let motion = (in.cur_ndc - in.prev_ndc) * 0.5;
@@ -119,7 +135,7 @@ fn fs_gbuffer(in: VertexOut) -> GBufferHeatOut {
     out.albedo_ao = vec4<f32>(charred_rgb, 1.0);
     out.normal_motion = vec4<f32>(octahedral_encode(in.world_normal), motion.x, motion.y);
     // Entity mark: a = 0.0 (terrain uses 1.0 in mcrs).
-    out.light = vec4<f32>(0.0, in.light_xy.x, in.light_xy.y, 0.0);
+    out.light = vec4<f32>(in.material_class, in.light_xy.x, in.light_xy.y, 0.0);
     out.heat = vec4<f32>(in.heat, 0.0, 0.0, 1.0);
     return out;
 }
@@ -127,7 +143,7 @@ fn fs_gbuffer(in: VertexOut) -> GBufferHeatOut {
 @fragment
 fn fs_forward_off(in: VertexOut) -> @location(0) vec4<f32> {
     let srgb = textureSample(model_tex, model_sampler, in.uv);
-    if (srgb.a < 0.1) {
+    if (srgb.a < 0.1 || skip_trail(in.clip_pos.xy, in.trail)) {
         discard;
     }
     let charred_srgb = mix(srgb.rgb, vec3<f32>(0.07, 0.065, 0.06), in.charred * 0.76);

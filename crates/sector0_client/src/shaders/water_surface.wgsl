@@ -38,12 +38,15 @@ fn unproject_relative(uv: vec2<f32>, rev_depth: f32) -> vec3<f32> {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    // Pixel-art quantized ripple grid (16 texels per block) to stay faithful to voxel aesthetic.
-    let q = floor(in.world_xz * 16.0) / 16.0;
+    // Keep block texels up close. From above a pixel covers several ripple
+    // cells, so integrate towards the mean normal instead of flashing white.
+    let footprint = max(length(dpdx(in.world_xz)), length(dpdy(in.world_xz)));
+    let far = smoothstep(0.025, 0.095, footprint);
+    let q = mix(floor(in.world_xz * 16.0) / 16.0, in.world_xz, far);
     let t = u.camera_offset_time.w;
     let w1 = sin(q.x * 4.5 + t * 2.1) * cos(q.y * 4.2 - t * 1.7);
     let w2 = sin((q.x + q.y) * 7.0 - t * 3.0) * 0.5;
-    let ripple_amp = mix(0.06, 0.14, u.sky_color.w);
+    let ripple_amp = mix(0.06, 0.14, u.sky_color.w) * (1.0 - 0.88 * far);
     let n = normalize(vec3<f32>((w1 + w2) * ripple_amp, 1.0, (w1 - w2) * ripple_amp));
 
     let view_dir = normalize(u.camera_offset_time.xyz - in.pos_rel);
@@ -63,7 +66,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let sun_dir = normalize(u.sun_dir_day.xyz);
     let half_v = normalize(sun_dir + view_dir);
-    let glint = pow(max(dot(n, half_v), 0.0), 96.0) * 2.4 * u.sun_dir_day.w;
+    let glint = pow(clamp(dot(n, half_v), 0.0, 1.0), mix(96.0, 32.0, far))
+        * mix(2.4, 0.105, far) * u.sun_dir_day.w;
 
     let deep_tint = vec3<f32>(0.03, 0.14, 0.22) * mix(0.25, 1.0, u.sun_dir_day.w);
     let sky_refl = u.sky_color.rgb * mix(0.35, 1.15, u.sun_dir_day.w);

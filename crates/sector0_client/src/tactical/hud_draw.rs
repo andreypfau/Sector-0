@@ -43,10 +43,13 @@ const TAC_DISABLED_TEXT: [f32; 4] = [0.52, 0.54, 0.46, 0.72];
 /// Extracted Slice 4 tactical HUD & screen state passed into the single `wgpu` 2D HUD pass.
 #[derive(Clone, Debug, Default)]
 pub struct ExtractedTacticalHud {
+    pub(crate) bench: Option<super::bench::Bench>,
+    pub(crate) inspect_hint: Option<&'static str>,
     // UAV live feed & tablet.
     pub uav_live: Option<ClientUavRecord>,
     pub uav_telemetry: Option<FpvLinkTelemetryMsg>,
     pub uav_zoom: f32,
+    pub(crate) heading: f32,
     pub uav_flir: bool,
     pub uav_nadir: bool,
     pub uav_ground_lock: bool,
@@ -141,6 +144,8 @@ impl ExtractedTacticalHud {
             || self.radio_rx_active
             || self.radio_jammer_01 > 0.05
             || self.gear_panel != GearPanelKind::None
+            || self.bench.is_some()
+            || self.inspect_hint.is_some()
     }
 }
 
@@ -329,17 +334,95 @@ fn draw_uav_live_hud(
     };
     let dim = [0.03, 0.05, 0.04, 0.70];
 
-    // Corner framing brackets.
-    let m = 28.0_f32;
-    let l = 34.0_f32;
-    b.line(m, m, m + l, m, 2.0, col);
-    b.line(m, m, m, m + l, 2.0, col);
-    b.line(w - m, m, w - m - l, m, 2.0, col);
-    b.line(w - m, m, w - m, m + l, 2.0, col);
-    b.line(m, h - m, m + l, h - m, 2.0, col);
-    b.line(m, h - m, m, h - m - l, 2.0, col);
-    b.line(w - m, h - m, w - m - l, h - m, 2.0, col);
-    b.line(w - m, h - m, w - m, h - m - l, 2.0, col);
+    let s = (w / 1180.).min(h / 690.);
+    let m = 24. * s;
+    let l = 26. * s;
+    for (x, dx) in [(m, l), (w - m, -l)] {
+        for (y, dy) in [(m, l), (h - m, -l)] {
+            b.line(x, y, x + dx, y, 2. * s, col);
+            b.line(x, y, x, y + dy, 2. * s, col);
+        }
+    }
+    let pos = uav.render_pose().pos;
+    let fg = [0.89, 0.96, 0.87, 1.];
+    let amber = [1., 0.78, 0.31, 1.];
+    let x = m + 12. * s;
+    let y = m + 10. * s;
+    let mode = match kind {
+        UavCameraKind::FpvQuad => {
+            if t.uav_acro {
+                "ACRO"
+            } else {
+                "STAB"
+            }
+        }
+        UavCameraKind::PumaGimbal | UavCameraKind::MavicGimbal => {
+            if t.uav_nadir {
+                "НАДИР"
+            } else if t.uav_ground_lock {
+                "ФИКСАЦИЯ"
+            } else {
+                "СВОБОДНАЯ КАМЕРА"
+            }
+        }
+        _ => "БОРТОВАЯ КАМЕРА",
+    };
+    b.rect(x, y, 304. * s, 31. * s, dim);
+    b.text(x + 10. * s, y + 8. * s, 2.1 * s, kind.label(), fg);
+    b.text_right(
+        x + 295. * s,
+        y + 8. * s,
+        2. * s,
+        &format!(
+            "{:.1}X {}",
+            t.uav_zoom,
+            if t.uav_flir { "FLIR" } else { "EO" }
+        ),
+        col,
+    );
+    b.rect(x, y + 36. * s, 211. * s, 25. * s, dim);
+    b.text(x + 10. * s, y + 42. * s, 1.72 * s, mode, fg);
+    b.rect(cx - 165. * s, y, 330. * s, 32. * s, dim);
+    let hdg = t.heading;
+    let first = (hdg / 5.).round() as i32;
+    for tick in first - 8..=first + 8 {
+        let v = (tick * 5).rem_euclid(360);
+        let px = cx + (tick as f32 * 5. - hdg) * 3.76 * s;
+        b.rect(
+            px,
+            y + 23. * s,
+            1.4 * s,
+            if v % 15 == 0 { 9. * s } else { 5. * s },
+            fg,
+        );
+        if v % 45 == 0 {
+            let card = ["С", "СВ", "В", "ЮВ", "Ю", "ЮЗ", "З", "СЗ"]
+                .get((v / 45) as usize)
+                .copied()
+                .unwrap_or("");
+            b.text_centered(
+                px,
+                y + 6. * s,
+                1.85 * s,
+                card,
+                if v == 0 { amber } else { fg },
+            );
+        }
+    }
+    b.rect(cx - 1.5 * s, y + 19. * s, 3. * s, 17. * s, amber);
+    b.rect(cx - 34. * s, y + 36. * s, 68. * s, 26. * s, dim);
+    b.text_centered(
+        cx,
+        y + 42. * s,
+        2. * s,
+        &format!("{:03}°", hdg.round() as i32 % 360),
+        fg,
+    );
+    let rx = w - x;
+    let grid = format!("XYZ  {:.0}  {:.0}  {:.0}", pos.x, pos.y, pos.z);
+    let tw = (grid.len() as f32 * 10.8 + 22.).max(216.) * s;
+    b.rect(rx - tw, y, tw, 28. * s, dim);
+    b.text_right(rx - 9. * s, y + 8. * s, 1.8 * s, &grid, fg);
 
     // Center tactical crosshair + Mavic drift-lead drop ring.
     b.line(cx - 28.0, cy, cx - 8.0, cy, 1.5, col);
@@ -426,88 +509,127 @@ fn draw_uav_live_hud(
             );
         }
 
-        // Top-left telemetry strip.
-        b.rect(42.0, 34.0, 290.0, 74.0, dim);
-        b.rect_outline(42.0, 34.0, 290.0, 74.0, 1.2, col);
-        let sens = if t.uav_flir { "FLIR-W" } else { "EO DAY" };
-        let link_str = if tel.fiber_optic {
-            format!("FIBER {:.0}M", tel.fiber_used_m)
+        let spd = uav.vel[0].hypot(uav.vel[2]) * 3.6;
+        b.rect(rx - 236. * s, y + 33. * s, 236. * s, 28. * s, dim);
+        b.text_right(
+            rx - 10. * s,
+            y + 41. * s,
+            1.8 * s,
+            &format!("{:.0} М   {:.0} КМ/Ч", tel.agl_altitude_m.max(0.), spd),
+            fg,
+        );
+        let link = if tel.fiber_optic {
+            "КАБЕЛЬ"
         } else {
-            format!("RF LINK {:.0}%", tel.link_q.clamp(0.0, 1.0) * 100.0)
+            "СВЯЗЬ"
         };
-        b.text(
-            52.0,
-            42.0,
-            1.6,
-            &format!("{}  {:.0}X  {}", kind.label(), t.uav_zoom, sens),
-            col,
-        );
-        let spd = (uav.vel[0] * uav.vel[0] + uav.vel[2] * uav.vel[2]).sqrt() * 3.6;
-        b.text(
-            52.0,
-            64.0,
-            1.5,
-            &format!(
-                "AGL {:>3.0}M  SPD {:>3.0}KMH  BAT {:>3.0}%",
-                tel.agl_altitude_m.max(0.0),
-                spd,
-                tel.battery_ratio.clamp(0.0, 1.0) * 100.0
-            ),
-            [0.88, 0.96, 0.90, 0.92],
-        );
-        let link_col = if tel.jammer_intensity > 0.35 && !tel.fiber_optic {
-            [1.0, 0.32, 0.22, 0.96]
+        let battery_y = h - if kind == UavCameraKind::FpvQuad {
+            220. * s
         } else {
-            col
+            130. * s
         };
-        b.text(
-            52.0,
-            84.0,
-            1.5,
-            &format!(
-                "{}  EW {:.0}%  ORD {}",
-                link_str,
-                tel.jammer_intensity.clamp(0.0, 1.0) * 100.0,
-                tel.remaining_drops
-            ),
-            link_col,
-        );
-
-        // Optical lock banner for Lancet / Recon.
-        if tel.optical_lock_vehicle_id != 0 {
-            let lock_txt = format!("[ OPT LOCK TGT #{} ]", tel.optical_lock_vehicle_id);
-            b.rect(cx - 115.0, 36.0, 230.0, 26.0, [0.20, 0.04, 0.04, 0.84]);
-            b.rect_outline(cx - 115.0, 36.0, 230.0, 26.0, 1.5, [1.0, 0.25, 0.20, 0.95]);
-            b.text_centered(cx, 43.0, 1.6, &lock_txt, [1.0, 0.85, 0.82, 1.0]);
+        for (idx, (caption, amount)) in [(link, tel.link_q), ("ЗАРЯД", tel.battery_ratio)]
+            .into_iter()
+            .enumerate()
+        {
+            let v = amount.clamp(0., 1.);
+            let tone = if v < 0.17 {
+                [1., 0.34, 0.2, 1.]
+            } else if v < 0.35 {
+                amber
+            } else {
+                col
+            };
+            let yy = battery_y + idx as f32 * 36. * s;
+            b.rect(x, yy, 206. * s, 32. * s, dim);
+            b.text(x + 9. * s, yy + 6. * s, 1.8 * s, caption, fg);
+            b.text_right(
+                x + 198. * s,
+                yy + 6. * s,
+                1.8 * s,
+                &format!("{:.0}%", 100. * v),
+                tone,
+            );
+            for k in 0..20 {
+                b.rect(
+                    x + (9. + k as f32 * 9.5) * s,
+                    yy + 23. * s,
+                    8. * s,
+                    4. * s,
+                    if (k as f32) < v * 20. {
+                        tone
+                    } else {
+                        [0.41, 0.5, 0.41, 0.6]
+                    },
+                );
+            }
         }
-
-        // FPV stick indicator boxes (bottom corners).
+        let status = if tel.fiber_optic {
+            format!("КАБЕЛЬ {:.0} М", tel.fiber_used_m)
+        } else {
+            format!("ПОМЕХИ {:.0}%", 100. * tel.jammer_intensity)
+        };
+        b.rect(rx - 236. * s, y + 66. * s, 236. * s, 26. * s, dim);
+        b.text_right(
+            rx - 9. * s,
+            y + 73. * s,
+            1.65 * s,
+            &format!("{}   ОСТ. {}", status, tel.remaining_drops),
+            if tel.jammer_intensity > 0.35 {
+                amber
+            } else {
+                col
+            },
+        );
+        if tel.optical_lock_vehicle_id != 0 {
+            b.rect(
+                cx - 118. * s,
+                y + 74. * s,
+                236. * s,
+                24. * s,
+                [0.15, 0.045, 0.018, 0.84],
+            );
+            b.text_centered(
+                cx,
+                y + 80. * s,
+                1.64 * s,
+                &format!("ФИКСАЦИЯ #{}", tel.optical_lock_vehicle_id),
+                amber,
+            );
+        }
         if kind == UavCameraKind::FpvQuad {
-            for (bx, stick) in [(54.0, t.uav_stick_left), (w - 134.0, t.uav_stick_right)] {
-                let by = h - 122.0;
-                b.rect(bx, by, 80.0, 80.0, dim);
-                b.rect_outline(bx, by, 80.0, 80.0, 1.2, col);
-                let sx = bx + 40.0 + stick[0].clamp(-1.0, 1.0) * 32.0;
-                let sy = by + 40.0 - stick[1].clamp(-1.0, 1.0) * 32.0;
-                b.rect(sx - 4.0, sy - 4.0, 8.0, 8.0, [1.0, 0.85, 0.22, 0.95]);
+            for (bx, stick) in [(x, t.uav_stick_left), (rx - 78. * s, t.uav_stick_right)] {
+                let by = h - 142. * s;
+                b.rect(bx, by, 78. * s, 78. * s, dim);
+                b.rect_outline(bx, by, 78. * s, 78. * s, s, col);
+                b.rect(bx + 39. * s, by, s, 78. * s, [0.58, 0.72, 0.59, 0.48]);
+                b.rect(bx, by + 39. * s, 78. * s, s, [0.58, 0.72, 0.59, 0.48]);
+                b.rect(
+                    bx + (35. + stick[0].clamp(-1., 1.) * 32.) * s,
+                    by + (35. - stick[1].clamp(-1., 1.) * 32.) * s,
+                    8. * s,
+                    8. * s,
+                    amber,
+                );
             }
         }
     }
-
-    // Bottom hint strip.
-    let mode_tag = if kind == UavCameraKind::FpvQuad {
-        if t.uav_acro { "ACRO" } else { "STAB" }
-    } else if t.uav_nadir {
-        "NADIR"
-    } else if t.uav_ground_lock {
-        "GRND-LOCK"
-    } else {
-        "GIMBAL"
+    let hint = match kind {
+        UavCameraKind::FpvQuad => {
+            if t.uav_motors_armed {
+                "[I] ВЫХОД    FPV   /   АКТИВЕН"
+            } else {
+                "[I] ВЫХОД    FPV   /   ОЖИДАНИЕ"
+            }
+        }
+        UavCameraKind::MavicGimbal | UavCameraKind::PumaGimbal => {
+            "[I] ВЫХОД    [Z] МАСШТАБ    [K] ТЕПЛОВИЗОР"
+        }
+        _ => "[I] ВЫХОД    [Z] МАСШТАБ",
     };
-    let arm_tag = if t.uav_motors_armed { "ARMED" } else { "SAFE" };
-    let foot = format!("[I] EXIT  [Z] ZOOM  [K] FLIR  [X] SPOT  [R] RTH  {mode_tag}  {arm_tag}");
-    b.rect(cx - 320.0, h - 54.0, 640.0, 24.0, dim);
-    b.text_centered(cx, h - 48.0, 1.4, &foot, [0.85, 0.95, 0.88, 0.88]);
+    let strip = (hint.chars().count() as f32 * 10.2 + 32.) * s;
+    b.rect(cx - strip * 0.5, h - 52. * s, strip, 28. * s, dim);
+    b.text_centered(cx, h - 44. * s, 1.7 * s, hint, fg);
 }
 
 fn project_world_pt(

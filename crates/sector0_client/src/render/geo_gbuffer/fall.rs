@@ -1,0 +1,668 @@
+//! A body owns a frozen copy of the peer's skin. The network entity may
+//! respawn or leave while the original body is still in view.
+mod landing;
+mod solver;
+mod terrain;
+use super::{
+    ColumnStore, EntityMotion, NetworkEntities, Sector0ClientWorldState,
+    peer::{Pose, Rig, Skin},
+    peer_draw::PeerDraw,
+    sample_voxel_light,
+};
+use crate::protocol_bridge::Sector0ServerEvent;
+use crate::render::decal_pass::{DecalEntry, DecalKind, Sector0DecalStore};
+use crate::render::vfx_pass::{Particle, ParticleKind, Sector0VfxPool};
+use bevy::prelude::*;
+use glam::{DVec3, IVec3, Vec3};
+use mcrs_minecraft_block::definition::Blocks;
+use mcrs_minecraft_entity_render::{EntityAssets, PlayerModel, PlayerSkin};
+use mcrs_minecraft_network::client::ConnectionEnded;
+use mcrs_minecraft_volume::BlockVolume;
+use mcrs_voxel::BlockPos;
+use sector0_protocol::messages::{
+    BodyZone, CorpseRagdollMsg, LifeStateKind, PlayerFallCueMsg, ServerMessage,
+};
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use terrain::surface;
+
+const LIMIT: usize = 64;
+
+#[derive(Default, Copy, Clone)]
+struct Cover {
+    head: bool,
+    torso: bool,
+}
+
+impl Cover {
+    fn capture(world: &Sector0ClientWorldState, id: u32) -> Self {
+        world
+            .player_gear
+            .get(&id)
+            .map_or_else(Self::default, |g| Self {
+                head: !g.helmet_id.is_empty(),
+                torso: !g.vest_id.is_empty()
+                    || !g.front_plate_id.is_empty()
+                    || !g.back_plate_id.is_empty(),
+            })
+    }
+
+    fn protects(self, zone: BodyZone) -> bool {
+        match zone {
+            BodyZone::Head => self.head,
+            BodyZone::Thorax | BodyZone::Stomach => self.torso,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub(super) struct Flinch {
+    zone: BodyZone,
+    side: u8,
+    age: f32,
+}
+
+impl Flinch {
+    pub fn offset(self, joint: usize) -> Vec3 {
+        use BodyZone::*;
+        let weight = match (self.zone, joint) {
+            (Head, 0..=1)
+            | (Thorax, 2..=3)
+            | (Stomach, 3..=4)
+            | (RightArm, 5..=7)
+            | (LeftArm, 8..=10)
+            | (RightLeg, 11..=12)
+            | (LeftLeg, 14..=15) => 1.,
+            (_, 0 | 1 | 2 | 3 | 5 | 8) => 0.46,
+            (_, 4 | 11 | 14) => 0.18,
+            _ => 0.,
+        };
+        let dir = match self.side {
+            0 => Vec3::Z,
+            1 => Vec3::NEG_Z,
+            2 => Vec3::NEG_X,
+            _ => Vec3::X,
+        };
+        let t = (self.age / 0.34).clamp(0., 1.);
+        let pulse = (t * 6.4).sin() * (1. - t).powi(2);
+        (dir * 0.078 - Vec3::Y * 0.019) * pulse * weight
+    }
+}
+
+struct Fallen {
+    landing: landing::Landing,
+    cover: Cover,
+    id: u32,
+    owner: u32,
+    seq: u16,
+    origin: DVec3,
+    skin: Skin,
+    body: solver::Body,
+    pool: Pool,
+    splatter: Option<DVec3>,
+}
+struct Pending {
+    rag: CorpseRagdollMsg,
+    cue: Option<PlayerFallCueMsg>,
+    id: Option<u32>,
+    wait: f32,
+}
+#[derive(Resource, Default)]
+pub(super) struct Bodies {
+    flinches: HashMap<u32, Flinch>,
+    cues: HashMap<u32, (PlayerFallCueMsg, f32)>,
+    pending: VecDeque<Pending>,
+    list: VecDeque<Fallen>,
+}
+
+pub(super) fn dead(world: &Sector0ClientWorldState, eid: u32) -> bool {
+    world
+        .player_medical
+        .get(&eid)
+        .is_some_and(|m| m.life_state == LifeStateKind::Dead)
+}
+
+impl Bodies {
+    pub fn flinch(&self, id: u32) -> Option<Flinch> {
+        self.flinches.get(&id).copied()
+    }
+    pub fn extract(&self, columns: Option<&ColumnStore>, out: &mut Vec<PeerDraw>) {
+        for f in &self.list {
+            let center = f.origin + f.body.chest().as_dvec3();
+            let (block, sky) = sample_voxel_light(columns, center.to_array());
+            out.push(PeerDraw {
+                flinch: None,
+                fallen: Some(Box::new(f.body.palette())),
+                skin: f.skin.clone(),
+                pose: Pose::default(),
+                entity: f.id,
+                pos: f.origin.to_array(),
+                yaw: 0.,
+                weapon: String::new(),
+                attachments: Default::default(),
+                light: [block, sky],
+                length: 0.,
+            });
+        }
+    }
+
+    fn receive(&mut self, msg: &ServerMessage, world: &Sector0ClientWorldState) {
+        match msg {
+            ServerMessage::PlayerImpactCue {
+                entity_id,
+                corpse_id,
+                event_seq,
+                zone,
+                side,
+            } => {
+                if *corpse_id == 0 {
+                    if self.flinches.len() < LIMIT
+                        && !dead(world, *entity_id)
+                        && !Cover::capture(world, *entity_id).protects(*zone)
+                    {
+                        self.flinches.insert(
+                            *entity_id,
+                            Flinch {
+                                zone: *zone,
+                                side: *side,
+                                age: 0.,
+                            },
+                        );
+                    }
+                } else if let Some(f) = self
+                    .list
+                    .iter_mut()
+                    .find(|f| f.id == *corpse_id && f.owner == *entity_id)
+                    && (*event_seq == 0 || *event_seq > f.seq)
+                {
+                    // Consume the matching global impulse even when protected.
+                    f.seq = f.seq.max(*event_seq);
+                    if !f.cover.protects(*zone) {
+                        f.body.twitch(*zone, *side);
+                    }
+                }
+            }
+            ServerMessage::PlayerFallCue(c) => {
+                if self.cues.len() < LIMIT {
+                    self.cues.insert(c.entity_id, (*c, 0.));
+                }
+            }
+            ServerMessage::CorpseRagdoll(c) => {
+                self.flinches.remove(&c.entity_id);
+                let cue = self.cues.remove(&c.entity_id).map(|p| p.0);
+                if !c.pos.iter().all(|v| v.is_finite() && v.abs() < 32_000_000.) {
+                    return;
+                }
+                if self.pending.len() >= LIMIT {
+                    self.pending.pop_front();
+                }
+                self.pending.push_back(Pending {
+                    rag: c.clone(),
+                    cue,
+                    id: None,
+                    wait: 0.,
+                });
+            }
+            ServerMessage::CorpsePostMortemUpdate(u) => {
+                if u.destroyed_zones_mask & 128 != 0 {
+                    self.list.retain(|f| f.id != u.corpse_id);
+                    self.pending.retain(|p| p.id != Some(u.corpse_id));
+                } else if u.event_seq == 1 {
+                    if let Some(p) = self
+                        .pending
+                        .iter_mut()
+                        .find(|p| p.rag.entity_id == u.owner_entity_id && p.id.is_none())
+                    {
+                        p.id = Some(u.corpse_id);
+                    }
+                } else if let Some(f) = self.list.iter_mut().find(|f| {
+                    f.owner == u.owner_entity_id && f.id == u.corpse_id && u.event_seq > f.seq
+                }) {
+                    f.seq = u.event_seq;
+                    f.body.kick(Vec3::from_array(u.impulse));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn reaction(cue: Option<PlayerFallCueMsg>, pose: Pose, id: u32) -> Option<u32> {
+    cue.filter(|c| {
+        c.upright && matches!(c.zone, BodyZone::Thorax | BodyZone::Stomach) && pose.prone < 0.25
+    })
+    .map(|_| id.wrapping_sub(1) % 3)
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(super) fn step(
+    time: Res<Time>,
+    mut events: MessageReader<Sector0ServerEvent>,
+    mut ended: MessageReader<ConnectionEnded>,
+    mut bodies: ResMut<Bodies>,
+    network: Option<Res<NetworkEntities>>,
+    assets: Option<Res<EntityAssets>>,
+    world: Res<Sector0ClientWorldState>,
+    players: Query<(
+        &EntityMotion,
+        Option<&Rig>,
+        Option<&PlayerSkin>,
+        Option<&PlayerModel>,
+    )>,
+    columns: Option<Res<ColumnStore>>,
+    blocks: Option<Res<Blocks>>,
+    mut decals: ResMut<Sector0DecalStore>,
+    mut vfx: ResMut<Sector0VfxPool>,
+    mut sounds: MessageWriter<crate::audio::FallSound>,
+) {
+    if ended.read().count() > 0 {
+        *bodies = Bodies::default();
+        decals.decals.retain(|d| d.kind != DecalKind::BloodDecal);
+        events.clear();
+        return;
+    }
+    let dt = time.delta_secs();
+    bodies.cues.retain(|_, (_, age)| {
+        *age += dt;
+        *age < 0.5
+    });
+    bodies.flinches.retain(|_, f| {
+        f.age += dt;
+        f.age < 0.34
+    });
+    for ev in events.read() {
+        bodies.receive(&ev.message, &world);
+    }
+    let Some(assets) = assets else {
+        return;
+    };
+    for _ in 0..bodies.pending.len() {
+        let Some(mut pending) = bodies.pending.pop_front() else {
+            break;
+        };
+        // The following packet assigns a server-wide corpse id. Allow it to
+        // arrive across a frame boundary without losing the originating pose.
+        if pending.id.is_none() && pending.wait < 0.12 {
+            pending.wait += dt;
+            bodies.pending.push_back(pending);
+            continue;
+        }
+        let c = pending.rag;
+        let id = pending.id.unwrap_or(c.entity_id);
+        let peer = network
+            .as_ref()
+            .and_then(|n| n.get(c.entity_id as i32))
+            .and_then(|e| players.get(e).ok());
+        let rig = peer.and_then(|p| p.1);
+        let yaw = std::f32::consts::PI - peer.map_or(0., |p| p.0.current.yaw.to_radians());
+        let slim = matches!(peer.and_then(|p| p.3), Some(PlayerModel::Slim));
+        let Some(mut skin) = rig
+            .map(|r| r.skin.clone())
+            .or_else(|| Skin::resolve(&assets, peer.and_then(|p| p.2), slim))
+        else {
+            continue;
+        };
+        let mut pose = rig.map(|r| r.pose).unwrap_or_default();
+        match world.player_stances.get(&c.entity_id).map(|s| s.stance) {
+            Some(2) => pose.prone = 1.,
+            Some(1) => pose.crouch = 1.,
+            _ => {}
+        }
+        let origin = DVec3::from_array(c.pos);
+        let pattern = reaction(pending.cue, pose, id);
+        let body = solver::Body::new(pose, skin.slim, yaw, pattern, Vec3::from_array(c.impulse));
+        let splatter = pending.cue.map(|cue| {
+            stain(&mut skin, cue);
+            let point = origin + body.contact(cue.zone, cue.side).as_dvec3();
+            drops(&mut vfx, point, id);
+            point
+        });
+        if bodies.list.len() >= LIMIT {
+            bodies.list.pop_front();
+        }
+        bodies.list.push_back(Fallen {
+            landing: landing::Landing::default(),
+            cover: Cover::capture(&world, c.entity_id),
+            id,
+            owner: c.entity_id,
+            seq: 1,
+            origin,
+            skin,
+            body,
+            pool: if c.spawn_blood_pool {
+                Pool::Waiting
+            } else {
+                Pool::Done
+            },
+            splatter,
+        });
+    }
+    let terrain = columns.as_deref().zip(blocks.as_deref());
+    let mut solids = Vec::new();
+    for f in &mut bodies.list {
+        let at = f.origin;
+        if let Some((cols, blocks)) = terrain {
+            solids.clear();
+            terrain::collect(cols, blocks, at, f.body.bounds(dt), &mut solids);
+            let before = f.body.landing_points();
+            f.body.advance_on(dt, &solids);
+            if let Some(hit) = f.landing.detect(cols, blocks, at, &mut f.body, before, dt) {
+                sounds.write(hit.emit(f.id, &mut vfx));
+            }
+        }
+        if f.body.age > 0.46
+            && let Some(point) = f.splatter.take()
+            && let Some((cols, blocks)) = terrain
+        {
+            // Only land the low droplets. Each mark requires its own solid voxel.
+            for i in 0..5 {
+                let angle = i as f64 * 2.4 + f64::from(f.id % 113);
+                let radius = 0.25 + i as f64 * 0.094;
+                let at = point + DVec3::new(angle.sin(), 0., angle.cos()) * radius;
+                if let Some((b, top)) = surface(cols, blocks, at)
+                    && !landing::wet(cols, blocks, at.with_y(top + 0.02))
+                {
+                    let mut mark = ground_mark(at.with_y(top), b, angle as f32);
+                    let r = 0.057 + 0.021 * (i % 3) as f32;
+                    mark.half_extents = [r, 0.06, r * 1.35];
+                    mark.alpha = 0.78;
+                    decals.push(mark);
+                }
+            }
+        }
+        let mut landing = None;
+        if matches!(f.pool, Pool::Waiting)
+            && (f.body.settled() || f.body.age > 2.15)
+            && let Some((cols, blocks)) = terrain
+        {
+            let at = at + f.body.chest().as_dvec3();
+            if let Some((b, top)) = surface(cols, blocks, at)
+                && (at.y - top).abs() < 0.45
+                && !landing::wet(cols, blocks, at.with_y(top + 0.02))
+            {
+                landing = Some((at.with_y(top), b));
+            }
+        }
+        f.pool.tick(&mut decals, f.id, dt, landing);
+    }
+    bodies
+        .list
+        .retain(|f| f.body.age < 60. && f.body.chest().y > -256.);
+}
+
+// Paint only a body-local copy, including the optional outer skin layer.
+// The texture key describes the actual mark, so respawning reuses clean pixels.
+fn stain(skin: &mut Skin, c: PlayerFallCueMsg) {
+    let arm = if skin.slim { 3 } else { 4 };
+    let (layers, w, h, top) = match c.zone {
+        BodyZone::Head => ([(0, 0), (32, 0)], 8, 8, 0),
+        BodyZone::Thorax => ([(16, 16), (16, 32)], 8, 6, 0),
+        BodyZone::Stomach => ([(16, 16), (16, 32)], 8, 6, 6),
+        BodyZone::RightArm => ([(40, 16), (40, 32)], arm, 12, 0),
+        BodyZone::LeftArm => ([(32, 48), (48, 48)], arm, 12, 0),
+        BodyZone::RightLeg => ([(0, 16), (0, 32)], 4, 12, 0),
+        BodyZone::LeftLeg => ([(16, 48), (0, 48)], 4, 12, 0),
+    };
+    let d = if c.zone == BodyZone::Head { 8 } else { 4 };
+    let (x, width) = match c.side {
+        0 => (d, w),
+        1 => (d * 2 + w, w),
+        2 => (0, d),
+        _ => (w + d, d),
+    };
+    let u = usize::from(c.u) * width / 256;
+    let v = usize::from(c.v) * h / 256;
+    skin.key
+        .push_str(&format!(":fall:{:?}:{}:{u}:{v}", c.zone, c.side));
+    let px = Arc::make_mut(&mut skin.pixels);
+    for (ox, oy) in layers {
+        for y in 0..h {
+            for i in 0..width {
+                let dx = i.abs_diff(u);
+                let dy = y.abs_diff(v);
+                let dist = dx * dx + dy * dy;
+                let noise = (i * 17 + y * 7 + i * y * 3) % 5;
+                if dist > 3 + noise && !(i == u && y > v && dy <= 4) {
+                    continue;
+                }
+                let base = ((oy + d + top + y) * 64 + ox + x + i) * 4;
+                if px[base + 3] == 0 {
+                    continue;
+                }
+                let r = if dist <= 1 { 97 } else { 126 + noise as u8 * 6 };
+                px[base..base + 3].copy_from_slice(&[r, 12 + noise as u8, 17]);
+            }
+        }
+    }
+}
+
+fn drops(vfx: &mut Sector0VfxPool, origin: DVec3, id: u32) {
+    for i in 0..18 {
+        let a = i as f32 * 2.4 + (id % 113) as f32;
+        let s = 0.46 + (i % 6) as f32 * 0.23;
+        vfx.push(Particle {
+            pos_world: origin.to_array(),
+            vel: [s * a.sin(), 0.18 + (i % 5) as f32 * 0.27, s * a.cos()],
+            size: 0.025 + 0.009 * (i % 4) as f32,
+            grow_rate: -0.016,
+            color_hdr: [0.29, 0.008, 0.012],
+            alpha: 0.95,
+            kind: ParticleKind::VoxelClod,
+            rot_rad: a,
+            gravity: 9.81,
+            drag: 0.45,
+            age: 0.,
+            lifetime: 0.25 + 0.05 * (i % 6) as f32,
+            soft_fade: 0.04,
+        });
+    }
+}
+fn ground_mark(at: DVec3, b: IVec3, seed: f32) -> DecalEntry {
+    DecalEntry {
+        pos_world: [at.x, at.y + 0.005, at.z],
+        yaw_rad: seed,
+        normal: [0., 1., 0.],
+        half_extents: [0.16, 0.09, 0.14],
+        kind: DecalKind::BloodDecal,
+        color: [0.23, 0.007, 0.012],
+        alpha: 0.91,
+        seed,
+        support_block: Some(bevy::math::IVec3::from_array(b.to_array())),
+    }
+}
+
+enum Pool {
+    Waiting,
+    Spreading { pos: [f64; 3], elapsed: f32 },
+    Done,
+}
+
+impl Pool {
+    fn tick(
+        &mut self,
+        decals: &mut Sector0DecalStore,
+        id: u32,
+        dt: f32,
+        landing: Option<(DVec3, IVec3)>,
+    ) {
+        let seed = (id % 65521) as f32 * 0.351;
+        match self {
+            Self::Waiting => {
+                if let Some((at, b)) = landing {
+                    let mark = ground_mark(at, b, seed);
+                    *self = Self::Spreading {
+                        pos: mark.pos_world,
+                        elapsed: 0.,
+                    };
+                    decals.push(mark);
+                }
+            }
+            Self::Spreading { pos, elapsed } => {
+                // Pruning and ring-buffer eviction can change indices. Losing
+                // the original decal terminates growth permanently.
+                let Some(mark) = decals.decals.iter_mut().rev().find(|d| {
+                    d.kind == DecalKind::BloodDecal && d.seed == seed && d.pos_world == *pos
+                }) else {
+                    *self = Self::Done;
+                    return;
+                };
+                *elapsed += dt;
+                let t = (*elapsed / 1.05).min(1.);
+                let r = t * (2. - t);
+                mark.half_extents = [0.16 + 0.49 * r, 0.09, 0.14 + 0.41 * r];
+                if t >= 1. {
+                    *self = Self::Done;
+                }
+            }
+            Self::Done => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn cue() -> PlayerFallCueMsg {
+        PlayerFallCueMsg {
+            entity_id: 42,
+            zone: BodyZone::Thorax,
+            side: 0,
+            u: 128,
+            v: 128,
+            upright: true,
+        }
+    }
+    #[test]
+    fn impact_cannot_jolt_an_armored_or_different_corpse_or_fire_twice() {
+        use sector0_protocol::messages::{CorpsePostMortemUpdateMsg, NpcPosture};
+        let world = Sector0ClientWorldState::default();
+        let mut bodies = Bodies::default();
+        let mut body = solver::Body::new(Default::default(), false, 0., None, Vec3::ZERO);
+        for _ in 0..500 {
+            body.advance(0.01, |_| Some(0.));
+        }
+        let original = body.chest();
+        bodies.list.push_back(Fallen {
+            landing: landing::Landing::default(),
+            cover: Cover {
+                head: true,
+                torso: true,
+            },
+            id: 45,
+            owner: 7,
+            seq: 1,
+            origin: DVec3::ZERO,
+            skin: Skin {
+                key: "skin:qa".into(),
+                pixels: vec![255; 64 * 64 * 4].into(),
+                slim: false,
+            },
+            body,
+            pool: Pool::Done,
+            splatter: None,
+        });
+        for (corpse_id, zone, seq) in [
+            (44, BodyZone::RightArm, 3),
+            (45, BodyZone::Head, 2),
+            (45, BodyZone::Thorax, 3),
+            (45, BodyZone::LeftArm, 3),
+        ] {
+            bodies.receive(
+                &ServerMessage::PlayerImpactCue {
+                    entity_id: 7,
+                    corpse_id,
+                    event_seq: seq,
+                    zone,
+                    side: 0,
+                },
+                &world,
+            );
+            bodies.receive(
+                &ServerMessage::CorpsePostMortemUpdate(CorpsePostMortemUpdateMsg {
+                    owner_entity_id: 7,
+                    corpse_id,
+                    posture: NpcPosture::DeadIntact,
+                    destroyed_zones_mask: 0,
+                    impulse: [1., 2., 0.],
+                    event_seq: seq,
+                }),
+                &world,
+            );
+        }
+        let f = &mut bodies.list[0];
+        f.body.advance(0.12, |_| Some(0.));
+        assert_eq!(f.seq, 3);
+        assert!(original.distance(f.body.chest()) < 0.002);
+        assert!(bodies.flinch(7).is_none());
+    }
+
+    #[test]
+    fn covered_zones_skip_reaction_and_uncovered_pulse_fades() {
+        let cover = Cover {
+            head: true,
+            torso: true,
+        };
+        assert!(cover.protects(BodyZone::Thorax) && cover.protects(BodyZone::Head));
+        assert!(!cover.protects(BodyZone::RightArm));
+        let mut f = Flinch {
+            zone: BodyZone::RightArm,
+            side: 1,
+            age: 0.065,
+        };
+        assert!(f.offset(6).length() > 0.03 && f.offset(9) == Vec3::ZERO);
+        f.age = 0.34;
+        assert_eq!(f.offset(6), Vec3::ZERO);
+    }
+
+    #[test]
+    fn only_upright_fatal_torso_cues_play_a_stagger() {
+        let mut c = cue();
+        let mut pose = Pose::default();
+        assert_eq!(reaction(None, pose, 1), None);
+        for id in 1..=6 {
+            assert_eq!(reaction(Some(c), pose, id), Some((id - 1) % 3));
+        }
+        c.zone = BodyZone::Head;
+        assert_eq!(reaction(Some(c), pose, 1), None);
+        c.zone = BodyZone::Stomach;
+        assert!(reaction(Some(c), pose, 1).is_some());
+        c.upright = false;
+        assert_eq!(reaction(Some(c), pose, 1), None);
+        c.upright = true;
+        pose.prone = 1.;
+        assert_eq!(reaction(Some(c), pose, 1), None);
+    }
+    #[test]
+    fn pool_spreads_in_place_and_does_not_reappear_on_a_removed_block() {
+        let mut decals = Sector0DecalStore::default();
+        let mut pool = Pool::Waiting;
+        let cell = IVec3::new(1, -61, 2);
+        let at = DVec3::new(1.4, -59.81, 2.1);
+        pool.tick(&mut decals, 3, 0.1, None);
+        assert!(decals.decals.is_empty());
+        pool.tick(&mut decals, 3, 0.1, Some((at, cell)));
+        let initial = decals.decals[0].half_extents[0];
+        pool.tick(&mut decals, 3, 0.5, None);
+        assert_eq!(decals.decals.len(), 1);
+        assert!(decals.decals[0].half_extents[0] > initial);
+        decals.prune_unsupported(|_| false);
+        pool.tick(&mut decals, 3, 0.5, Some((at, cell)));
+        assert!(decals.decals.is_empty());
+    }
+
+    #[test]
+    fn stains_do_not_leak_into_respawn_or_touch_other_skin_regions() {
+        let clean = Skin {
+            key: "skin:test".into(),
+            pixels: vec![255; 64 * 64 * 4].into(),
+            slim: false,
+        };
+        let mut dead = clean.clone();
+        stain(&mut dead, cue());
+        assert_ne!(clean.key, dead.key);
+        assert!(clean.pixels.iter().all(|v| *v == 255));
+        assert_ne!(dead.pixels[4 * (64 * 23 + 24)], 255);
+        assert_eq!(dead.pixels[4 * (64 * 23 + 36)], 255);
+    }
+}

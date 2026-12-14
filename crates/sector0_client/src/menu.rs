@@ -33,6 +33,14 @@ impl MenuFocusField {
 pub enum MenuAction {
     FocusServer,
     FocusUsername,
+    Settings,
+    Adjust(Setting, i16),
+    Defaults,
+    Apply,
+    Cancel,
+    Resume,
+    Advanced,
+    Disconnect,
     ViewDistDelta(i16),
     SetViewDist(u8),
     Connect,
@@ -79,6 +87,7 @@ pub struct MenuLayout {
     pub chunks_row: MenuRect,
     pub chunk_buttons: [MenuButton; 5],
     pub connect_btn: MenuRect,
+    pub settings_btn: MenuRect,
     pub quit_btn: MenuRect,
     pub status_box: MenuRect,
 }
@@ -100,6 +109,9 @@ impl MenuLayout {
         if self.connect_btn.contains(px, py) {
             return Some(MenuAction::Connect);
         }
+        if self.settings_btn.contains(px, py) {
+            return Some(MenuAction::Settings);
+        }
         if self.quit_btn.contains(px, py) {
             return Some(MenuAction::Quit);
         }
@@ -110,65 +122,41 @@ impl MenuLayout {
 /// Shared physical-pixel layout used 1:1 by both `hud_2d` rendering and `menu` pointer hit-testing.
 #[must_use]
 pub fn build_menu_layout(w: f32, h: f32) -> MenuLayout {
-    let pw = 548.0_f32.min((w - 32.0).max(320.0));
-    let ph = 352.0_f32.min((h - 32.0).max(280.0));
-    let ox = ((w - pw) * 0.5).max(8.0);
-    let oy = ((h - ph) * 0.5).max(8.0);
-    let inner_x = ox + 22.0;
-    let inner_w = pw - 44.0;
-
-    let server_field = MenuRect::new(inner_x, oy + 58.0, inner_w, 40.0);
-    let username_field = MenuRect::new(inner_x, oy + 108.0, inner_w, 40.0);
-    let chunks_row = MenuRect::new(inner_x, oy + 158.0, inner_w, 38.0);
-
-    // Five compact chunk buttons aligned to the right side of the chunks row.
-    let btn_specs: [(&'static str, f32, MenuAction); 5] = [
-        ("-", 34.0, MenuAction::ViewDistDelta(-2)),
-        ("+", 34.0, MenuAction::ViewDistDelta(2)),
-        ("12", 42.0, MenuAction::SetViewDist(12)),
-        ("32", 42.0, MenuAction::SetViewDist(32)),
-        ("50", 42.0, MenuAction::SetViewDist(50)),
-    ];
-    let gap = 6.0_f32;
-    let total_btns_w: f32 =
-        btn_specs.iter().map(|(_, bw, _)| *bw).sum::<f32>() + gap * (btn_specs.len() - 1) as f32;
-    let mut bx = chunks_row.x + chunks_row.w - total_btns_w - 6.0;
-    let by = chunks_row.y + 5.0;
-    let bh = chunks_row.h - 10.0;
-    let mut chunk_buttons = [MenuButton {
-        rect: MenuRect::new(0.0, 0.0, 0.0, 0.0),
-        label: "",
-        action: MenuAction::Connect,
-    }; 5];
-    for (slot, (label, bw, action)) in chunk_buttons.iter_mut().zip(btn_specs) {
-        *slot = MenuButton {
-            rect: MenuRect::new(bx, by, bw, bh),
-            label,
-            action,
-        };
-        bx += bw + gap;
-    }
-
-    let action_y = oy + 208.0;
-    let action_h = 42.0;
-    let quit_w = 120.0_f32.min(inner_w * 0.28);
-    let connect_w = inner_w - quit_w - 10.0;
-    let connect_btn = MenuRect::new(inner_x, action_y, connect_w, action_h);
-    let quit_btn = MenuRect::new(inner_x + connect_w + 10.0, action_y, quit_w, action_h);
-
-    let status_box = MenuRect::new(inner_x, oy + 262.0, inner_w, 48.0);
-
+    let s = (w / 580.).min(h / 720.);
+    let ox = (w * 0.075).round();
+    let oy = ((h - 530. * s) * 0.5).round();
+    let rect = |x: f32, y: f32, width: f32, height: f32| {
+        MenuRect::new(ox + x * s, oy + y * s, width * s, height * s)
+    };
+    let chunk_buttons = [
+        (171., 34., "-", MenuAction::ViewDistDelta(-2)),
+        (211., 34., "+", MenuAction::ViewDistDelta(2)),
+        (260., 46., "12", MenuAction::SetViewDist(12)),
+        (312., 46., "32", MenuAction::SetViewDist(32)),
+        (364., 46., "50", MenuAction::SetViewDist(50)),
+    ]
+    .map(|(x, width, label, action)| MenuButton {
+        rect: rect(x, 304., width, 34.),
+        label,
+        action,
+    });
     MenuLayout {
-        panel: MenuRect::new(ox, oy, pw, ph),
-        server_field,
-        username_field,
-        chunks_row,
+        panel: rect(0., 0., 410., 530.),
+        server_field: rect(0., 136., 410., 50.),
+        username_field: rect(0., 228., 410., 50.),
+        chunks_row: rect(0., 304., 410., 34.),
         chunk_buttons,
-        connect_btn,
-        quit_btn,
-        status_box,
+        connect_btn: rect(0., 370., 410., 58.),
+        settings_btn: rect(0., 440., 240., 48.),
+        quit_btn: rect(252., 440., 158., 48.),
+        status_box: rect(0., 506., 410., 40.),
     }
 }
+
+mod settings;
+pub use settings::{Setting, settings_layout};
+mod pause;
+pub use pause::pause_layout;
 
 #[derive(Resource, Debug, Clone)]
 pub struct Sector0MenuState {
@@ -181,6 +169,10 @@ pub struct Sector0MenuState {
     pub connect_requested: bool,
     pub visible: bool,
     pub hovered: Option<MenuAction>,
+    /// Some only while editing. The live resource is committed once, on Apply.
+    pub settings: Option<ClientOptions>,
+    pub paused: bool,
+    pause_request: Option<MenuAction>,
     pub auto_connect_pending: bool,
     was_in_world: bool,
 }
@@ -191,7 +183,10 @@ impl Default for Sector0MenuState {
             server_input: "127.0.0.1:25565".to_owned(),
             username_input: "Player375".to_owned(),
             focus: MenuFocusField::Server,
-            status_text: "READY — ENTER SERVER ADDRESS AND PRESS CONNECT".to_owned(),
+            status_text: String::new(),
+            settings: None,
+            paused: false,
+            pause_request: None,
             status_is_error: false,
             connecting: false,
             connect_requested: false,
@@ -203,8 +198,7 @@ impl Default for Sector0MenuState {
     }
 }
 
-/// Native `mcrs_minecraft_gui_screen` stack entry that owns the title screen backdrop (`Panorama`)
-/// without spawning vanilla `TitleScreen` widgets or fighting `mcrs`'s `DebugScreenPlugin` Bevy-UI gate.
+/// The native screen stack owns input focus. The Sector-0 HUD draws the title and background.
 #[derive(Component)]
 struct Sector0TitleScreen;
 
@@ -222,12 +216,18 @@ impl Plugin for Sector0MenuPlugin {
             auto_connect_pending: self.auto_connect,
             ..Default::default()
         })
+        .add_observer(mcrs_minecraft_gui_screen::despawn_without_entry::<pause::PauseScreen>)
         .add_systems(
             Update,
             (
+                pause::open
+                    .after(crate::tactical::gear_ui::poll_gear_ui_controls)
+                    .before(mcrs_minecraft_gui_screen::close_top_screen),
                 update_menu_visibility_and_disconnect,
                 handle_menu_pointer_input,
                 handle_menu_keyboard_input,
+                pause::finish,
+                pause::sync_hud,
                 process_connect_request,
             )
                 .chain(),
@@ -253,11 +253,11 @@ pub fn resolve_socket_addr(raw: &str) -> Option<SocketAddr> {
 
 pub fn format_connection_end(reason: &ConnectionEnd) -> (String, bool) {
     match reason {
-        ConnectionEnd::Left => ("DISCONNECTED — READY TO RECONNECT".to_owned(), false),
-        ConnectionEnd::JoinFailed(msg) => (format!("CONNECT FAILED: {msg}"), true),
-        ConnectionEnd::Lost(msg) => (format!("CONNECTION LOST: {msg}"), true),
-        ConnectionEnd::Kicked(_) => ("KICKED BY SERVER — READY TO RECONNECT".to_owned(), true),
-        other => (format!("DISCONNECTED ({other:?})"), true),
+        ConnectionEnd::Left => ("СОЕДИНЕНИЕ ЗАКРЫТО".to_owned(), false),
+        ConnectionEnd::JoinFailed(msg) => (format!("ОШИБКА ВХОДА / {msg}"), true),
+        ConnectionEnd::Lost(msg) => (format!("СВЯЗЬ ПОТЕРЯНА / {msg}"), true),
+        ConnectionEnd::Kicked(_) => ("СЕРВЕР ОТКЛЮЧИЛ ВАС".to_owned(), true),
+        other => (format!("ОТКЛЮЧЕНО ({other:?})"), true),
     }
 }
 
@@ -273,6 +273,44 @@ pub fn apply_menu_action(
         }
         MenuAction::FocusUsername => {
             menu.focus = MenuFocusField::Username;
+            false
+        }
+        MenuAction::Settings => {
+            menu.settings = options.copied();
+            menu.hovered = None;
+            false
+        }
+        MenuAction::Adjust(field, delta) => {
+            if let Some(draft) = &mut menu.settings {
+                field.adjust(draft, delta);
+            }
+            false
+        }
+        MenuAction::Defaults => {
+            if let Some(draft) = &mut menu.settings {
+                let defaults = ClientOptions::default();
+                // Preserve options outside this screen, such as GUI scale.
+                let (gui, operator, effects) = (
+                    draft.gui_scale,
+                    draft.operator_items_tab,
+                    draft.fov_effect_scale,
+                );
+                *draft = defaults;
+                draft.gui_scale = gui;
+                draft.operator_items_tab = operator;
+                draft.fov_effect_scale = effects;
+            }
+            false
+        }
+        MenuAction::Apply | MenuAction::Cancel => {
+            if let Some(draft) = menu.settings.take()
+                && action == MenuAction::Apply
+                && let Some(live) = options
+                && draft.validate().is_ok()
+            {
+                *live = draft;
+            }
+            menu.hovered = None;
             false
         }
         MenuAction::ViewDistDelta(delta) => {
@@ -293,6 +331,12 @@ pub fn apply_menu_action(
             menu.connect_requested = true;
             false
         }
+        MenuAction::Resume | MenuAction::Disconnect | MenuAction::Advanced => {
+            if menu.paused {
+                menu.pause_request = Some(action);
+            }
+            false
+        }
         MenuAction::Quit => true,
     }
 }
@@ -304,6 +348,7 @@ fn update_menu_visibility_and_disconnect(
     mut ended: MessageReader<ConnectionEnded>,
     mut menu: ResMut<Sector0MenuState>,
     title_screens: Query<(Entity, Has<TopScreen>), With<Sector0TitleScreen>>,
+    pauses: Query<(Entity, Has<TopScreen>), With<pause::PauseScreen>>,
     mut cursors: Query<&mut CursorOptions, With<PrimaryWindow>>,
 ) {
     for ev in ended.read() {
@@ -320,6 +365,10 @@ fn update_menu_visibility_and_disconnect(
 
     if in_world {
         menu.visible = false;
+        menu.paused = pauses.iter().any(|(_, top)| top);
+        if !menu.paused || !menu.was_in_world {
+            menu.settings = None;
+        }
         menu.connecting = false;
         menu.hovered = None;
         menu.auto_connect_pending = false;
@@ -339,6 +388,14 @@ fn update_menu_visibility_and_disconnect(
         return;
     }
 
+    for (entity, _) in &pauses {
+        commands.entity(entity).try_despawn();
+    }
+    if menu.was_in_world {
+        menu.settings = None;
+        menu.pause_request = None;
+    }
+    menu.paused = false;
     menu.was_in_world = false;
     let show = !menu.auto_connect_pending;
     menu.visible = show;
@@ -354,7 +411,7 @@ fn update_menu_visibility_and_disconnect(
                 ScreenEntry {
                     replace: ScreenReplace::All,
                 },
-                Backdrop::Panorama,
+                Backdrop::None,
                 EscapeRule::Refuse,
                 WorldPause::Pause,
             ));
@@ -379,7 +436,7 @@ fn handle_menu_pointer_input(
     mut options: Option<ResMut<ClientOptions>>,
     mut exit: MessageWriter<AppExit>,
 ) {
-    if !menu.visible {
+    if !menu.visible && !menu.paused {
         menu.hovered = None;
         return;
     }
@@ -394,23 +451,68 @@ fn handle_menu_pointer_input(
             )
         })
         .unwrap_or((1280.0, 720.0, None));
-    let layout = build_menu_layout(w, h);
-    menu.hovered = cursor_px.and_then(|pos| layout.hit_test(pos.x, pos.y));
+    menu.hovered = cursor_px.and_then(|pos| {
+        if menu.settings.is_some() {
+            settings_layout(w, h).hit_test(pos.x, pos.y)
+        } else if menu.paused {
+            pause_layout(w, h)
+                .into_iter()
+                .find(|b| b.rect.contains(pos.x, pos.y))
+                .map(|b| b.action)
+        } else {
+            build_menu_layout(w, h).hit_test(pos.x, pos.y)
+        }
+    });
 
     if buttons.just_pressed(MouseButton::Left)
         && let Some(action) = menu.hovered
-        && apply_menu_action(action, &mut menu, options.as_deref_mut())
+        && dispatch(action, &mut menu, options.as_mut())
     {
         exit.write(AppExit::Success);
     }
 }
 
+// Avoid signalling an options change (and writing options.json) just for focusing a field.
+fn dispatch(
+    action: MenuAction,
+    menu: &mut Sector0MenuState,
+    options: Option<&mut ResMut<ClientOptions>>,
+) -> bool {
+    if menu.connecting && action != MenuAction::Quit {
+        return false;
+    }
+    let mut next = options.as_ref().map(|o| ***o);
+    let quit = apply_menu_action(action, menu, next.as_mut());
+    if let (Some(next), Some(live)) = (next, options) {
+        live.set_if_neq(next);
+    }
+    quit
+}
+
 fn handle_menu_keyboard_input(
+    mut options: Option<ResMut<ClientOptions>>,
     mut key_events: MessageReader<KeyboardInput>,
     keys: Res<ButtonInput<KeyCode>>,
     mut menu: ResMut<Sector0MenuState>,
 ) {
-    if !menu.visible {
+    if !menu.visible && !menu.paused {
+        key_events.clear();
+        return;
+    }
+    let enter = keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter);
+    if menu.settings.is_some() || menu.connecting {
+        if keys.just_pressed(KeyCode::Escape) {
+            dispatch(MenuAction::Cancel, &mut menu, options.as_mut());
+        } else if enter {
+            dispatch(MenuAction::Apply, &mut menu, options.as_mut());
+        }
+        key_events.clear();
+        return;
+    }
+    if menu.paused {
+        if keys.just_pressed(KeyCode::Escape) || enter {
+            menu.pause_request = Some(MenuAction::Resume);
+        }
         key_events.clear();
         return;
     }
@@ -420,7 +522,7 @@ fn handle_menu_keyboard_input(
             MenuFocusField::Username => MenuFocusField::Server,
         };
     }
-    if keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter) {
+    if enter {
         menu.connect_requested = true;
         key_events.clear();
         return;
@@ -471,14 +573,14 @@ fn process_connect_request(
     let Some(addr) = resolve_socket_addr(&menu.server_input) else {
         menu.connecting = false;
         menu.status_is_error = true;
-        menu.status_text = format!("INVALID ADDRESS: {}", menu.server_input);
+        menu.status_text = "ПРОВЕРЬТЕ АДРЕС СЕРВЕРА".to_owned();
         return;
     };
     let username = menu.username_input.trim().to_owned();
     if username.is_empty() {
         menu.connecting = false;
         menu.status_is_error = true;
-        menu.status_text = "ENTER A CALLSIGN FIRST".to_owned();
+        menu.status_text = "ВВЕДИТЕ ПОЗЫВНОЙ".to_owned();
         return;
     }
     let view_distance = options
@@ -489,7 +591,7 @@ fn process_connect_request(
     server_ip.0 = addr.ip();
     menu.connecting = true;
     menu.status_is_error = false;
-    menu.status_text = format!("CONNECTING TO {addr} ({view_distance} CHUNKS)...");
+    menu.status_text = format!("СОЕДИНЕНИЕ С {addr}...");
     joins.write(JoinRequest {
         server: addr,
         username,
@@ -501,6 +603,66 @@ fn process_connect_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_only_change_live_options_on_apply() {
+        let mut menu = Sector0MenuState::default();
+        let mut live = ClientOptions::default();
+        live.gui_scale = 3;
+        let original = live;
+        for action in [
+            MenuAction::Settings,
+            MenuAction::Adjust(Setting::Fov, 1),
+            MenuAction::Adjust(Setting::Clouds, 1),
+            MenuAction::Cancel,
+        ] {
+            apply_menu_action(action, &mut menu, Some(&mut live));
+        }
+        assert_eq!(live, original);
+        assert!(menu.settings.is_none());
+        apply_menu_action(MenuAction::Settings, &mut menu, Some(&mut live));
+        for field in Setting::ALL {
+            for step in [-1, 1] {
+                for _ in 0..110 {
+                    apply_menu_action(MenuAction::Adjust(field, step), &mut menu, Some(&mut live));
+                    assert!(menu.settings.unwrap().validate().is_ok());
+                }
+            }
+        }
+        assert_eq!(live, original);
+        for action in [
+            MenuAction::Defaults,
+            MenuAction::Adjust(Setting::Fov, 1),
+            MenuAction::Apply,
+        ] {
+            apply_menu_action(action, &mut menu, Some(&mut live));
+        }
+        assert!(live.fov > original.fov);
+        assert_eq!(live.gui_scale, 3);
+        assert!(menu.settings.is_none());
+        assert!(!menu.connect_requested);
+    }
+
+    #[test]
+    fn settings_hitboxes_fit_and_are_disjoint() {
+        for (w, h) in [(640., 360.), (1024., 768.), (1920., 1080.), (2560., 1080.)] {
+            let layout = settings_layout(w, h);
+            for btn in &layout.buttons {
+                let r = btn.rect;
+                assert!(r.x >= 0. && r.y >= 0. && r.x + r.w <= w && r.y + r.h <= h);
+                let (x, y) = r.center();
+                assert_eq!(layout.hit_test(x, y), Some(btn.action));
+                assert_eq!(
+                    layout
+                        .buttons
+                        .iter()
+                        .filter(|b| b.rect.contains(x, y))
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
 
     #[test]
     fn resolve_socket_addr_accepts_ip_and_default_port() {
@@ -576,12 +738,12 @@ mod tests {
     fn format_connection_end_distinguishes_clean_disconnect_from_errors() {
         let (left_msg, left_err) = format_connection_end(&ConnectionEnd::Left);
         assert!(!left_err);
-        assert!(left_msg.contains("READY TO RECONNECT"));
+        assert!(left_msg.contains("СОЕДИНЕНИЕ ЗАКРЫТО"));
 
         let (fail_msg, fail_err) =
             format_connection_end(&ConnectionEnd::JoinFailed("connection refused".to_owned()));
         assert!(fail_err);
-        assert!(fail_msg.contains("CONNECT FAILED"));
+        assert!(fail_msg.contains("ОШИБКА ВХОДА"));
         assert!(fail_msg.contains("connection refused"));
     }
 }
