@@ -1,4 +1,5 @@
 mod persistence;
+pub mod pose;
 
 use std::collections::{HashMap, HashSet};
 
@@ -402,7 +403,9 @@ impl Plugin for Sector0MedicalPlugin {
             let _ = sub_app.try_register_required_components::<Player, PlayerPostureState>();
             let _ = sub_app.try_register_required_components::<Player, LastTrackedPos>();
             let _ = sub_app.try_register_required_components::<Player, LastVerticalVelocity>();
-            sub_app.init_resource::<MedicalRuntimeState>();
+            sub_app
+                .init_resource::<MedicalRuntimeState>()
+                .init_resource::<pose::TreatmentBodies>();
             sub_app.add_message::<PlayerMedicalDamageEvent>();
             sub_app.add_systems(
                 FixedUpdate,
@@ -416,6 +419,7 @@ impl Plugin for Sector0MedicalPlugin {
                     process_medical_client_packets,
                     step_medical_simulation,
                     advance_medical_holds,
+                    pose::sample,
                     publish_medical_holds,
                 )
                     .chain()

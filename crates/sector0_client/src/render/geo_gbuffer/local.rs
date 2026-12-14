@@ -180,11 +180,22 @@ pub(super) fn animate(
         dt,
         6.7,
     );
+    // During a shared action use the same stance snapshot as the observer.
+    let crouching = if treatment.is_some() {
+        world
+            .player_stances
+            .get(&id)
+            .map_or(inf.stance == PlayerStance::Crouching, |s| {
+                s.stance == PlayerStance::Crouching.wire_tag()
+            })
+    } else {
+        inf.stance == PlayerStance::Crouching
+    };
     approach(
         &mut p.crouch,
-        f32::from(inf.stance == PlayerStance::Crouching),
+        f32::from(crouching),
         dt,
-        15.,
+        super::medicine::crouch_rate(treatment),
     );
     approach(&mut p.pitch, -frame.pitch.to_radians(), dt, 30.);
     approach(&mut p.blocked, inf.obstruction_01, dt, 18.);

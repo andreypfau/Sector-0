@@ -166,7 +166,7 @@ struct ExtractedDetachedTurretEntry {
 #[derive(Resource, Default)]
 pub(crate) struct ExtractedGeoFrame {
     pub(crate) probe: Option<PoseProbe>,
-    probe_stances: HashMap<u32, u8>,
+    probe_info: HashMap<u32, diagnostics::ProbeInfo>,
     wheels: HashMap<u32, f32>,
     aircraft: HashMap<u32, crate::tactical::presentation::Motion>,
     sockets: FxSockets,
@@ -439,13 +439,24 @@ fn extract_geo_frame(
 ) {
     extracted.peers.clear();
     extracted.probe = main.get_resource::<PoseProbe>().cloned();
-    extracted.probe_stances.clear();
+    extracted.probe_info.clear();
     if extracted.probe.is_some()
         && let Some(state) = main.get_resource::<Sector0ClientWorldState>()
     {
         extracted
-            .probe_stances
-            .extend(state.player_stances.iter().map(|(id, s)| (*id, s.stance)));
+            .probe_info
+            .extend(state.medical_timelines.iter().map(|(id, timeline)| {
+                let m = timeline.snapshot();
+                (
+                    *id,
+                    diagnostics::ProbeInfo {
+                        stance: state.player_stances.get(id).map_or(0, |s| s.stance),
+                        session: m.session_id,
+                        elapsed: m.elapsed_ticks,
+                        duration: m.duration_ticks,
+                    },
+                )
+            }));
     }
     extracted.local_fx = None;
     extracted.vehicles.clear();
@@ -1567,7 +1578,7 @@ fn prepare_geo_gpu_buffers(
             &bones_flat,
             clip_from_rel,
             cam_sec,
-            &extracted.probe_stances,
+            &extracted.probe_info,
         );
     }
     extracted.sockets.replace(fx);

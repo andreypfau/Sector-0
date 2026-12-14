@@ -332,7 +332,12 @@ impl Rig {
         let stance = world.player_stances.get(&self.eid).map_or(0, |s| s.stance);
         let speed = (motion.movement().xz().length() as f32 * 20.).min(7.);
         approach(&mut p.prone, f32::from(stance == 2), dt, 6.7);
-        approach(&mut p.crouch, f32::from(stance == 1), dt, 15.);
+        approach(
+            &mut p.crouch,
+            f32::from(stance == 1),
+            dt,
+            super::medicine::crouch_rate(p.treatment),
+        );
         approach(&mut p.moving, (speed / 3.8).min(1.), dt, 14.);
         approach(
             &mut p.sprint,

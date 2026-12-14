@@ -116,6 +116,46 @@ pub fn solve_two_bone_ik(
     shoulder + dir * (upper_len * cos_a) + bend_dir * (upper_len * sin_a)
 }
 
+/// Weighted obstruction in the space swept by the torso. Test terrain
+/// in world coordinates before losing precision at a section boundary.
+pub fn front_obstruction(
+    feet: glam::DVec3,
+    yaw: f32,
+    solid: impl Fn(i32, i32, i32) -> bool,
+) -> f32 {
+    let forward = (Quat::from_rotation_y(yaw) * Vec3::NEG_Z).as_dvec3();
+    let mut weight = 0_f32;
+    for x in (feet.x - 1.2).floor() as i32..=(feet.x + 1.2).floor() as i32 {
+        for z in (feet.z - 1.2).floor() as i32..=(feet.z + 1.2).floor() as i32 {
+            let corner = glam::DVec3::new(f64::from(x), feet.y, f64::from(z));
+            let offset = corner - feet;
+            let near =
+                offset.max(glam::DVec3::ZERO) + (offset + glam::DVec3::ONE).min(glam::DVec3::ZERO);
+            let d = near.length();
+            let ahead = near.dot(forward);
+            if d >= 1.18 || ahead <= 0.1 * d {
+                continue;
+            }
+            // A continuous wall beside the player must not count as a
+            // sequence of protruding corners when walking parallel to it.
+            let side = forward.cross(glam::DVec3::Y);
+            let edge = (offset + glam::DVec3::splat(0.5)).dot(side).abs()
+                - 0.5 * (side.x.abs() + side.z.abs());
+            let factor = ((1.18 - d) / 0.72).clamp(0., 1.)
+                * ((ahead / d - 0.1) / 0.55).clamp(0., 1.)
+                * ((0.3 - edge) / 0.12).clamp(0., 1.);
+            if factor as f32 > weight
+                && [0.42, 1.2, 1.59]
+                    .into_iter()
+                    .any(|dy| solid(x, (feet.y + dy).floor() as i32, z))
+            {
+                weight = factor as f32;
+            }
+        }
+    }
+    weight
+}
+
 fn reach(p: BaseMotion) -> f32 {
     if let Some(at) = p.ledge
         && p.climbing
@@ -278,11 +318,48 @@ fn unarmed(p: BaseMotion, slim: bool) -> Frames {
         let pole = shoulder + Vec3::new(side * (0.30 + p.prone), -0.7, 0.7);
         let mut elbow = solve_two_bone_ik(shoulder, hand, pole, 0.375, 0.375);
         elbow.y = elbow.y.max(0.142);
+        let arm = Limb {
+            root: shoulder,
+            mid: elbow,
+            tip: hand,
+        };
+        let arm = if p.prone < 0.01 {
+            clear_cuff(arm, body[3], slim, side)
+        } else {
+            arm
+        };
         if let Some(part) = body.get_mut(start..start + 3) {
-            part.copy_from_slice(&limb(shoulder, elbow, hand));
+            part.copy_from_slice(&limb(arm.root, arm.mid, arm.tip));
         }
     }
     body
+}
+
+/// Keep the entire flat end of the sleeve outside the torso, including
+/// corners when the forearm twists. Re-solve the elbow instead of stretching
+/// the lower arm. Use the same clearance on the rest pose and on release.
+fn clear_cuff(mut arm: Limb, chest: Mat4, slim: bool, side: f32) -> Limb {
+    let half = if slim { 0.09375 } else { 0.125 };
+    let inverse = chest.inverse();
+    let pole = arm.mid - arm.root;
+    for _ in 0..8 {
+        let local = inverse.transform_point3(arm.tip);
+        let wrist = inverse * frame(arm.tip, arm.rotations()[2]);
+        let extent = wrist.x_axis.truncate().abs() * half + wrist.z_axis.truncate().abs() * 0.125;
+        let bounds = Vec3::new(0.25, 0.375, 0.125) + extent;
+        if (local.abs() - bounds).max_element() >= 0. {
+            break;
+        }
+        let out = (local.x * side / bounds.x).clamp(0., 1.);
+        let front = (-local.z / bounds.z).clamp(0.08, 1.);
+        let down = ease((-local.y - 0.34) / 0.08) * 0.4;
+        let dy = (bounds.y + local.y + 0.002) / down.max(0.001);
+        let dx = (bounds.x - local.x * side + 0.004) / out.max(0.001);
+        let dz = (bounds.z + local.z + 0.004) / front;
+        let push = Vec3::new(side * out, -down, -front) * dx.min(dz).min(dy);
+        arm = super::bend(arm.root, arm.tip + chest.transform_vector3(push), pole);
+    }
+    arm
 }
 
 impl BaseMotion {
@@ -361,8 +438,18 @@ impl TreatmentMotion {
             let root = origin + (pos(i) - base).lerp(l.root - target, w);
             let mid = root + steer(pos(i + 1) - pos(i), l.mid - l.root, w);
             let tip = mid + steer(pos(i + 2) - pos(i + 1), l.tip - l.mid, w);
+            let mut segment = Limb { root, mid, tip };
+            if i < 11 && self.item == MedItemKind::AsepticBandage && !self.other && prone < 0.01 {
+                // Swing past the outside of the rib cage on the way to
+                // the other limb. Rotate the whole arm about its shoulder.
+                let side = if i == 5 { 1. } else { -1. };
+                let swing = Quat::from_rotation_z(side * 0.215 * 4. * w * (1. - w));
+                segment.mid = root + swing * (mid - root);
+                segment.tip = root + swing * (tip - root);
+                segment = clear_cuff(segment, body[3], slim, side);
+            }
             if let Some(part) = body.get_mut(i..i + 3) {
-                let mut frames = limb(root, mid, tip);
+                let mut frames = limb(root, segment.mid, segment.tip);
                 if i >= 11 {
                     // Preserve the planted sole's independent rotation.
                     if let Some(sole) = old.get(i + 2) {
@@ -373,9 +460,45 @@ impl TreatmentMotion {
                 part.copy_from_slice(&frames);
             }
         }
+        // If a wrist grazes a close wall, lean back as one unit. Pulling
+        // just the wrist would press it into the chest again. Keep both
+        // boots planted and solve the knees from the shifted hips.
+        if wall > 0. && self.item == MedItemKind::AsepticBandage && !self.other {
+            let front = |m: Mat4| {
+                m.w_axis.z
+                    - m.x_axis.z.abs() * (if slim { 0.09375 } else { 0.125 })
+                    - m.z_axis.z.abs() * 0.125
+            };
+            let limit = -1.24 + 0.97 * unit(wall);
+            let retreat = (limit - front(body[7]).min(front(body[10]))).max(0.);
+            if retreat > 0. {
+                for joint in body.iter_mut().take(11) {
+                    joint.w_axis.z += retreat;
+                }
+                for [a, b, c] in body
+                    .get_mut(11..)
+                    .unwrap_or_default()
+                    .as_chunks_mut::<3>()
+                    .0
+                {
+                    let hip = a.w_axis.truncate();
+                    let foot = c.w_axis.truncate();
+                    let adjusted =
+                        super::bend(hip + Vec3::Z * retreat, foot, b.w_axis.truncate() - hip);
+                    let [upper, joint, _] = limb(adjusted.root, adjusted.mid, adjusted.tip);
+                    *a = upper;
+                    *b = joint;
+                    c.w_axis = adjusted.tip.extend(1.);
+                }
+            }
+        }
         a.tool_right
     }
 }
+
+/// Ease stance changes during a held action. A half-tick sampling offset
+/// should move the wrists by less than a skin pixel.
+pub const TREATMENT_CROUCH_RATE: f32 = 8.;
 
 #[cfg(test)]
 mod tests {
@@ -389,6 +512,36 @@ mod tests {
             duration_ticks: 60,
         }
     }
+    #[test]
+    fn stance_midpoint_stays_within_one_skin_pixel_of_the_previous_frame() {
+        for zone in [
+            BodyZone::LeftArm,
+            BodyZone::RightArm,
+            BodyZone::LeftLeg,
+            BodyZone::RightLeg,
+        ] {
+            for step in 0..=60 {
+                let pose = |crouch| {
+                    BaseMotion {
+                        crouch,
+                        ..Default::default()
+                    }
+                    .solve(Some(action(zone).sample(
+                        (u32::MAX - 29).wrapping_add(step),
+                        0.,
+                        None,
+                    )))
+                };
+                let initial = pose(0.);
+                let next = pose(1. - (-TREATMENT_CROUCH_RATE * 0.025).exp());
+                for i in [7, 10, 12, 15] {
+                    let dist = initial[i].w_axis.distance(next[i].w_axis);
+                    assert!(dist <= 0.0625, "{zone:?} {step} {i} {dist}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn held_time_survives_tick_wrap_and_cancel_freezes_the_turn() {
         let task = action(BodyZone::LeftArm);
@@ -430,7 +583,9 @@ mod tests {
                         if let Some(last) = prev {
                             assert!(
                                 m.w_axis.distance(last[n].w_axis) < 0.035,
-                                "{zone:?} {n} {t}"
+                                "{zone:?} {n} {t} slim={slim} {:?} -> {:?}",
+                                last[n].w_axis,
+                                m.w_axis
                             );
                         }
                     }
@@ -438,6 +593,99 @@ mod tests {
                         assert_eq!(body, base.solve(None));
                     }
                     prev = Some(body);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wrist_path_through_approach_and_return_is_continuous() {
+        for zone in [BodyZone::LeftLeg, BodyZone::RightLeg] {
+            let mut last = None::<Vec3>;
+            let mut worst = (0, 0.);
+            for step in 0..=300 {
+                let t = step as f32 / 300.;
+                let motion = TreatmentMotion {
+                    progress: t,
+                    ..action(zone).sample(0, 0., None)
+                };
+                let pose = BaseMotion::default().solve(Some(motion));
+                let grip = |i: usize| {
+                    let wrist = pose[i].w_axis.truncate();
+                    wrist
+                        + (wrist - pose[i - 1].w_axis.truncate()).normalize_or(Vec3::NEG_Y) * 0.043
+                };
+                let at =
+                    crate::body_pose::Winding::at(zone, crate::body_pose::Winding::progress(t));
+                let pass = 0.5 + 0.5 * (at.corner.x * std::f32::consts::FRAC_PI_2).sin();
+                let center = grip(10).lerp(grip(7), pass);
+                if let Some(p) = last
+                    && center.distance(p) > worst.1
+                {
+                    worst = (step, center.distance(p));
+                }
+                last = Some(center);
+            }
+            assert!(worst.1 < 0.036, "{zone:?} worst gap={worst:?}");
+        }
+    }
+
+    #[test]
+    fn wrists_clear_the_torso_across_four_wraps_and_release() {
+        for zone in [
+            BodyZone::LeftArm,
+            BodyZone::RightArm,
+            BodyZone::LeftLeg,
+            BodyZone::RightLeg,
+        ] {
+            for slim in [false, true] {
+                for crouch in [0., 0.5, 1.] {
+                    for wall in [0., 1.] {
+                        let base = BaseMotion {
+                            slim,
+                            crouch,
+                            wall,
+                            ..Default::default()
+                        };
+                        let task = action(zone);
+                        for tick in 0..=60 {
+                            let active =
+                                task.sample(task.started_tick.wrapping_add(tick), 0., None);
+                            for weight in [1., 0.75, 0.5, 0.25] {
+                                let pose = base.solve(Some(TreatmentMotion { weight, ..active }));
+                                for hand in [7, 10] {
+                                    let local = pose[3]
+                                        .inverse()
+                                        .transform_point3(pose[hand].w_axis.truncate());
+                                    let gap = (local.abs() - Vec3::new(0.25, 0.375, 0.125))
+                                        .max(Vec3::ZERO)
+                                        .length();
+                                    if wall > 0.99 {
+                                        let wrist = pose[hand];
+                                        let front = wrist.w_axis.z
+                                            - wrist.x_axis.z.abs()
+                                                * (if slim { 0.09375 } else { 0.125 })
+                                            - wrist.z_axis.z.abs() * 0.125;
+                                        assert!(
+                                            front >= -0.3,
+                                            "{zone:?} slim={slim} crouch={crouch} wall={wall} tick={tick} weight={weight} hand={hand} front gap={front}"
+                                        );
+                                    }
+                                    let corner = pose[3].inverse() * pose[hand];
+                                    let extent = corner.x_axis.truncate().abs()
+                                        * if slim { 0.09375 } else { 0.125 }
+                                        + corner.z_axis.truncate().abs() * 0.125;
+                                    let clearance =
+                                        (local.abs() - Vec3::new(0.25, 0.375, 0.125) - extent)
+                                            .max_element();
+                                    assert!(
+                                        clearance >= -0.001 && gap >= 0.085,
+                                        "{zone:?} slim={slim} crouch={crouch} wall={wall} tick={tick} weight={weight} hand={hand} local={local:?} gap={gap} clearance={clearance}"
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

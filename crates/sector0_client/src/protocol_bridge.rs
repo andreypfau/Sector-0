@@ -1130,6 +1130,12 @@ pub struct MedicalTimeline {
     stopped: Option<MedicalStop>,
 }
 
+impl MedicalTimeline {
+    pub(crate) fn snapshot(&self) -> &sector0_protocol::MedicalHoldSyncMsg {
+        &self.sync
+    }
+}
+
 /// The owner freezes the action immediately. Give the observer at most
 /// 40 ms to catch up while the hands start to relax at 10% speed. After
 /// acknowledgement both play the same return curve. Worst case 246 ms.

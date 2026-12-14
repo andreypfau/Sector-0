@@ -13,7 +13,16 @@ use std::sync::{Arc, Mutex};
 #[derive(Resource, Default, Clone)]
 pub struct PoseProbe(Arc<Mutex<Vec<Sample>>>);
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct ProbeInfo {
+    pub stance: u8,
+    pub session: u32,
+    pub elapsed: u16,
+    pub duration: u16,
+}
+
 struct Sample {
+    info: ProbeInfo,
     id: u32,
     phase: f32,
     weight: f32,
@@ -38,7 +47,7 @@ impl PoseProbe {
         bones: &[[[f32; 4]; 4]],
         clip: Mat4,
         section: [i32; 3],
-        stances: &std::collections::HashMap<u32, u8>,
+        metadata: &std::collections::HashMap<u32, ProbeInfo>,
     ) {
         let Ok(mut samples) = self.0.lock() else {
             return;
@@ -65,12 +74,11 @@ impl PoseProbe {
             else {
                 continue;
             };
-            capture.stance = stances
-                .get(&peer.entity)
-                .copied()
-                .and_then(PlayerStance::from_wire_tag)
-                .unwrap_or(PlayerStance::Standing);
+            let info = metadata.get(&peer.entity).copied().unwrap_or_default();
+            capture.stance =
+                PlayerStance::from_wire_tag(info.stance).unwrap_or(PlayerStance::Standing);
             samples.push(Sample {
+                info,
                 id: peer.entity,
                 phase: action.motion.progress,
                 weight: action.motion.weight,
@@ -91,6 +99,8 @@ impl PoseProbe {
         serde_json::Value::Array(samples.iter().map(|s| {
             let origin=glam::DVec3::from_array(s.section.map(f64::from))*16.;
             serde_json::json!({
+                "clip":s.matrix.to_cols_array(), "section":s.section, "slim":s.capture.slim,
+                "session":s.info.session, "snapshot_tick":s.info.elapsed, "duration":s.info.duration,
                 "actor":s.id,"phase":s.phase,"weight":s.weight,"stance":s.capture.stance.wire_tag(),
                 "world":s.capture.joints.map(|p|(origin+p.as_dvec3()).to_array()),
                 "screen_uv":s.capture.joints.map(|p|project(p,s.matrix,1.,1.)),

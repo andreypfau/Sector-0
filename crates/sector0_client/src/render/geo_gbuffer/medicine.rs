@@ -14,6 +14,14 @@ pub(super) struct Action {
     pub(super) steps: u8,
 }
 
+pub(super) fn crouch_rate(action: Option<Action>) -> f32 {
+    if action.is_some() {
+        sector0_medical::body_pose::TREATMENT_CROUCH_RATE
+    } else {
+        15.
+    }
+}
+
 #[cfg(test)]
 const KINDS: [MedItemKind; 10] = {
     use MedItemKind::*;
@@ -72,39 +80,7 @@ pub(super) fn wall_weight(
     })
 }
 
-fn front_obstruction(feet: glam::DVec3, yaw: f32, solid: impl Fn(i32, i32, i32) -> bool) -> f32 {
-    let forward = (Quat::from_rotation_y(yaw) * Vec3::NEG_Z).as_dvec3();
-    let mut weight = 0_f32;
-    for x in (feet.x - 1.2).floor() as i32..=(feet.x + 1.2).floor() as i32 {
-        for z in (feet.z - 1.2).floor() as i32..=(feet.z + 1.2).floor() as i32 {
-            let corner = glam::DVec3::new(f64::from(x), feet.y, f64::from(z));
-            let offset = corner - feet;
-            let near =
-                offset.max(glam::DVec3::ZERO) + (offset + glam::DVec3::ONE).min(glam::DVec3::ZERO);
-            let d = near.length();
-            let ahead = near.dot(forward);
-            if d >= 1.18 || ahead <= 0.1 * d {
-                continue;
-            }
-            // A continuous wall beside the player must not count as a
-            // sequence of protruding corners when walking parallel to it.
-            let side = forward.cross(glam::DVec3::Y);
-            let edge = (offset + glam::DVec3::splat(0.5)).dot(side).abs()
-                - 0.5 * (side.x.abs() + side.z.abs());
-            let factor = ((1.18 - d) / 0.72).clamp(0., 1.)
-                * ((ahead / d - 0.1) / 0.55).clamp(0., 1.)
-                * ((0.3 - edge) / 0.12).clamp(0., 1.);
-            if factor as f32 > weight
-                && [0.42, 1.2, 1.59]
-                    .into_iter()
-                    .any(|dy| solid(x, (feet.y + dy).floor() as i32, z))
-            {
-                weight = factor as f32;
-            }
-        }
-    }
-    weight
-}
+use sector0_medical::body_pose::front_obstruction;
 
 pub(super) fn for_entity(
     world: &crate::protocol_bridge::Sector0ClientWorldState,
