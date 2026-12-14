@@ -292,14 +292,16 @@ fn suppress_foot_input_during_modals(
     }
 }
 
-/// Temporarily raises `RequestedViewDistance` while `M` or `P` strategic view is open
-/// (matching Java `ensureStrategicClientRenderDistance`) and restores the user's setting on close.
+/// Temporarily expand the streamed world for maps and high live cameras.
+/// The persistent graphics setting stays unchanged.
 fn sync_strategic_view_distance(
     uav: Res<UavControlState>,
     arty: Res<ArtilleryMapState>,
     win_q: Query<&Window, With<PrimaryWindow>>,
     mut req_vd: Option<ResMut<RequestedViewDistance>>,
-    mut saved_vd: Local<Option<u8>>,
+    world: Res<crate::protocol_bridge::Sector0ClientWorldState>,
+    mut saved_vd: Local<Option<(u8, u8)>>,
+    mut peak_range: Local<Option<(u32, u8)>>,
 ) {
     let Some(ref mut req_vd) = req_vd else {
         return;
@@ -322,22 +324,45 @@ fn sync_strategic_view_distance(
         None
     };
 
-    if let Some((alt, pitch)) = strategic_alt {
+    let needed = if let Some((alt, pitch)) = strategic_alt {
         let aspect = win_q
             .iter()
             .next()
             .map(|w| w.width() / w.height().max(1.0))
             .unwrap_or(16.0 / 9.0);
-        let needed = compute_required_stream_radius_chunks(alt, pitch, aspect);
-        let base = *saved_vd.get_or_insert(req_vd.0);
-        let target = base.max(needed).min(32);
-        if req_vd.0 < target {
-            req_vd.0 = target;
-        }
-    } else if let Some(prev) = saved_vd.take()
-        && req_vd.0 != prev
-    {
-        req_vd.0 = prev;
+        compute_required_stream_radius_chunks(alt, pitch, aspect).min(32)
+    } else if let Some(id) = uav.live_feed_uav_id.filter(|_| uav.qa.active_uav.is_none()) {
+        // At the default 0.45 rad downward angle, the centre ray lands
+        // ~2.07 heights away. Place it before the fog ramp (62% of range).
+        // Step by two chunks and keep the peak for this feed so uneven
+        // terrain or a missing sample cannot continually churn the cache.
+        let height =
+            uav::active_uav_telemetry(&world, &uav).map_or(0.0, |sample| sample.agl_altitude_m);
+        let chunks = if height.is_finite() && height > 0. {
+            2 * (height / (32.0 * 0.62 * 0.45_f32.tan())).ceil().min(8.) as u8
+        } else {
+            0
+        };
+        let peak = peak_range
+            .filter(|(prev, _)| *prev == id)
+            .map_or(0, |(_, r)| r);
+        let needed = peak.max(chunks);
+        *peak_range = Some((id, needed));
+        needed
+    } else {
+        *peak_range = None;
+        0
+    };
+
+    // Only undo a distance we set ourselves. A settings change during
+    // a camera session becomes the new base, including distances > 32.
+    let base = saved_vd
+        .filter(|(_, last)| *last == req_vd.0)
+        .map_or(req_vd.0, |(base, _)| base);
+    let target = base.max(needed);
+    *saved_vd = (target != base).then_some((base, target));
+    if req_vd.0 != target {
+        req_vd.0 = target;
     }
 }
 
@@ -418,6 +443,60 @@ mod tests {
         assert!((hit[0] - 10.0).abs() < 1e-2);
         assert!((hit[1] - (-60.0)).abs() < 1e-4);
         assert!((hit[2] - (-20.0)).abs() < 1e-2);
+    }
+
+    #[test]
+    fn aerial_range_follows_the_live_feed_and_restores_player_setting() {
+        use crate::protocol_bridge::Sector0ClientWorldState;
+        let mut app = App::new();
+        app.init_resource::<UavControlState>()
+            .init_resource::<ArtilleryMapState>()
+            .init_resource::<Sector0ClientWorldState>()
+            .insert_resource(RequestedViewDistance(7))
+            .add_systems(Update, sync_strategic_view_distance);
+        let (rec, mut tel) = uav::sample_qa_uav_preview("rq20_puma", false, 0.);
+        let id = rec.uav_id;
+        app.world_mut()
+            .resource_mut::<UavControlState>()
+            .live_feed_uav_id = Some(id);
+        app.world_mut()
+            .resource_mut::<Sector0ClientWorldState>()
+            .uavs
+            .insert(id, rec);
+        let tick = |app: &mut App| {
+            app.update();
+            app.world().resource::<RequestedViewDistance>().0
+        };
+        let mut sample = |app: &mut App, height: f32| {
+            tel.agl_altitude_m = height;
+            app.world_mut()
+                .resource_mut::<Sector0ClientWorldState>()
+                .fpv_telemetry = Some(tel.clone());
+            tick(app)
+        };
+        assert_eq!(tick(&mut app), 7);
+        assert_eq!(sample(&mut app, f32::NAN), 7);
+        assert_eq!(sample(&mut app, 28.), 7);
+        assert_eq!(sample(&mut app, 75.), 16);
+        assert_eq!(sample(&mut app, 71.), 16);
+        assert_eq!(sample(&mut app, 800.), 16);
+        app.world_mut()
+            .resource_mut::<Sector0ClientWorldState>()
+            .fpv_telemetry = None;
+        assert_eq!(tick(&mut app), 16);
+        app.world_mut()
+            .resource_mut::<UavControlState>()
+            .detach_feed();
+        assert_eq!(tick(&mut app), 7);
+        app.world_mut().resource_mut::<RequestedViewDistance>().0 = 50;
+        app.world_mut()
+            .resource_mut::<UavControlState>()
+            .live_feed_uav_id = Some(id);
+        assert_eq!(sample(&mut app, 75.), 50);
+        app.world_mut()
+            .resource_mut::<UavControlState>()
+            .detach_feed();
+        assert_eq!(tick(&mut app), 50);
     }
 
     #[test]
