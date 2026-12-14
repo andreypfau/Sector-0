@@ -697,6 +697,7 @@ fn extract_geo_frame(
                     .get_resource::<fall::Bodies>()
                     .and_then(|b| b.flinch(eid));
 
+                let draw_index = extracted.peers.len();
                 if let Some(rig) = ent_ref.get::<peer::Rig>()
                     && let Some(bones) = rig.stumble.palette(yaw_rad, rig.skin.slim)
                 {
@@ -846,6 +847,20 @@ fn extract_geo_frame(
                 }
 
                 if let Some(gear) = world_state.player_gear.get(&eid) {
+                    // Remote gear follows the same animated joints as F5, including
+                    // during temporary falls. Only use static anchors without a rig.
+                    if let Some(draw) = extracted.peers.get_mut(draw_index) {
+                        if !gear.helmet_id.is_empty()
+                            || !gear.vest_id.is_empty()
+                            || !gear.backpack_id.is_empty()
+                        {
+                            draw.local = Some(Box::new(local::Appearance {
+                                view: local::View::World,
+                                gear: local::gear_keys(gear),
+                            }));
+                        }
+                        continue;
+                    }
                     if !gear.helmet_id.is_empty() {
                         let hpos = [base_pos[0], base_pos[1] + head_y - 0.24, base_pos[2]];
                         extracted.vehicles.push(ExtractedVehicleEntry {
@@ -1210,7 +1225,7 @@ fn load_geo_asset(
         .and_then(|s| serde_json::from_str(&s).ok());
     // Both perspectives must agree on the asset's units before presentation scale.
     let default_upm = if spec_id.starts_with("gear:") {
-        36.0
+        GEAR_UPM
     } else if spec_id.starts_with("weapon:") {
         std::fs::read_to_string(&spec_path)
             .ok()
@@ -1774,10 +1789,43 @@ pub(crate) fn draw_geo_forward_off(
     }
 }
 
+// Keep wearable geometry in the same units as Java GearAssetRegistry.
+const GEAR_UPM: f32 = 32.;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::geo_mesh::classify_bone_thermal_heat;
+
+    #[test]
+    fn wearable_gear_matches_java_scale_and_clears_the_skin() {
+        let root = crate::vehicle::catalog::default_assets_root();
+        for id in [
+            "helmet_6b47",
+            "helmet_opscore_fast",
+            "vest_6b45",
+            "vest_jpc_avs",
+        ] {
+            let path = root.join("gear").join(id).join(format!("{id}.geo.json"));
+            let geo =
+                sector0_data::geo::parse_geo_json(&std::fs::read_to_string(path).unwrap()).unwrap();
+            let baked = bake_geo_model(&geo, GEAR_UPM);
+            let half_width = baked
+                .vertices
+                .iter()
+                .map(|v| v.pos[0].abs())
+                .fold(0., f32::max);
+            assert!(half_width > 0.26 && half_width < 0.33, "{id} {half_width}");
+            let height = baked.vertices.iter().map(|v| v.pos[1]).fold(0., f32::max);
+            let min = if id.starts_with("helmet") {
+                0.54
+            } else {
+                0.775
+            };
+            assert!(height > min, "{id} height {height}");
+        }
+        assert_eq!(GEAR_UPM, 32.);
+    }
 
     #[test]
     fn test_octahedral_roundtrip_matches_mcrs_precision() {

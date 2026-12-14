@@ -263,6 +263,16 @@ pub(super) fn animate(
     );
 }
 
+pub(super) fn gear_keys(gear: &sector0_protocol::messages::PlayerGearSyncMsg) -> [String; 3] {
+    [&gear.helmet_id, &gear.vest_id, &gear.backpack_id].map(|key| {
+        if key.is_empty() {
+            String::new()
+        } else {
+            format!("gear:{key}")
+        }
+    })
+}
+
 pub(super) fn extract(
     main: &World,
     world: &Sector0ClientWorldState,
@@ -330,15 +340,7 @@ pub(super) fn extract(
         .get_resource::<GearUiState>()
         .and_then(|ui| active_local_gear(world, ui, Some(id)))
         .or_else(|| world.player_gear.get(&id))
-        .map(|gear| {
-            [&gear.helmet_id, &gear.vest_id, &gear.backpack_id].map(|key| {
-                if key.is_empty() {
-                    String::new()
-                } else {
-                    format!("gear:{key}")
-                }
-            })
-        })
+        .map(gear_keys)
         .unwrap_or_default();
     let (block, sky) = super::sample_voxel_light(main.get_resource(), body.pos.to_array());
     let flinch = main

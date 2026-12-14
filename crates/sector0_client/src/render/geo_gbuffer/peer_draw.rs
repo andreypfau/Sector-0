@@ -173,7 +173,12 @@ impl PeerDraw {
             let neck = body[1];
             if let Some(local) = &self.local {
                 let chest = body[2] * Mat4::from_translation(Vec3::NEG_Y * 0.75);
-                let anchors = [neck, chest, chest * Mat4::from_translation(Vec3::Z * 0.22)];
+                let pack_z = if local.gear[1].is_empty() { 0. } else { 0.085 };
+                let anchors = [
+                    neck,
+                    chest,
+                    chest * Mat4::from_translation(Vec3::Z * pack_z),
+                ];
                 for ((key, anchor), id) in
                     local
                         .gear
