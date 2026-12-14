@@ -846,7 +846,7 @@ fn rebuild_local_block_occluders(
 /// The two endpoints of minecraft:day's sun track share the noon tick.
 /// Interpolating them as wrapped angles collapses the entire orbit to 0/TAU.
 /// Evaluate the original unwrapped day curve, including sub-tick movement.
-fn day_clock_angle(clock: ClockTime, overstep: f32) -> Option<f32> {
+pub(crate) fn day_clock_angle(clock: ClockTime, overstep: f32) -> Option<f32> {
     let partial = if clock.paused {
         clock.partial_tick
     } else {

@@ -1,3 +1,5 @@
+mod join_clock;
+
 use std::borrow::Cow;
 
 use bevy_app::{App, Plugin, PostUpdate};
@@ -37,13 +39,15 @@ pub struct Sector0NetBridgePlugin;
 
 impl Plugin for Sector0NetBridgePlugin {
     fn build(&self, app: &mut App) {
-        if !app.world().contains_resource::<DimensionLabel>()
-            && app
+        if !app.world().contains_resource::<DimensionLabel>() {
+            join_clock::install(app);
+            if app
                 .world()
                 .get_resource::<Schedules>()
-                .is_some_and(|schedules| schedules.contains(PostUpdate))
-        {
-            app.add_systems(PostUpdate, filter_pre_game_all_players_packets);
+                .is_some_and(|s| s.contains(PostUpdate))
+            {
+                app.add_systems(PostUpdate, filter_pre_game_all_players_packets);
+            }
         }
         add_dimension_scoped_plugin(app, self.clone(), |sub_app| {
             sub_app.add_message::<Sector0ClientPacket>();

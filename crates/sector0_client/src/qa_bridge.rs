@@ -503,6 +503,9 @@ struct QaStateResponse {
     fps_mean: f32,
     fps_1pct_low: f32,
     loaded_chunks: usize,
+    game_ticks: Option<i64>,
+    // Registry ID, total ticks, partial tick, effective rate, orbit at tick boundary.
+    world_clocks: Vec<(u16, i64, f32, f32, Option<f32>)>,
     requested_view_distance: u8,
     sector0_packets_total: u64,
     sector0_decode_errors: u64,
@@ -799,6 +802,8 @@ impl Plugin for Sector0QaBridgePlugin {
 #[derive(SystemParam)]
 struct QaRenderParams<'w> {
     real_clock: Res<'w, Time<Real>>,
+    game_time: Option<Res<'w, mcrs_minecraft_client_world::clock_sync::ClientGameTime>>,
+    clocks: Option<Res<'w, mcrs_minecraft_environment::WorldClocks>>,
     render_cfg: ResMut<'w, Sector0RenderConfig>,
     lights: ResMut<'w, Sector0DynamicLights>,
     decals: ResMut<'w, Sector0DecalStore>,
@@ -1077,6 +1082,14 @@ fn process_qa_requests(
                     fps_mean,
                     fps_1pct_low,
                     loaded_chunks: columns.as_deref().map_or(0, |c| c.len()),
+                    game_ticks: render.game_time.as_deref().and_then(|time| time.0),
+                    world_clocks: render.clocks.as_deref().into_iter()
+                        .flat_map(|clocks| clocks.iter())
+                        .map(|(id, c)| (
+                            id.number(), c.total_ticks, c.partial_tick,
+                            if c.paused { 0. } else { c.rate },
+                            crate::render::shadow_pass::day_clock_angle(*c, 1.),
+                        )).collect(),
                     requested_view_distance: extra.req_vd.as_deref().map_or(0, |v| v.0),
                     sector0_packets_total: world_state.received_packets_total,
                     sector0_decode_errors: world_state.decode_errors_total,
