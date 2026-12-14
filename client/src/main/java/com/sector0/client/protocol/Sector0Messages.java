@@ -1659,7 +1659,11 @@ public final class Sector0Messages {
 	public record PlayerFallCue(int entityId, BodyZone zone, int side, int u, int v, boolean upright) implements ServerMessage {}
 
 	/** Snapshot ages are milliseconds. 60000 removes the exact body. */
-	public record CorpseBinding(int corpseId, int ageMs, int eventSeq, float yawRad, boolean prone, int destroyedMask) {}
+	public record CorpseBinding(int corpseId, int ageMs, int eventSeq, float yawRad, boolean prone, int destroyedMask, int stagger) {
+		public CorpseBinding(int corpseId, int ageMs, int eventSeq, float yawRad, boolean prone, int destroyedMask) {
+			this(corpseId, ageMs, eventSeq, yawRad, prone, destroyedMask, -1);
+		}
+	}
 
 	public record CorpseRagdoll(
 		int entityId,

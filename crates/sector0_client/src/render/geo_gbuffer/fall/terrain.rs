@@ -57,7 +57,7 @@ impl Solid {
         *center += push;
     }
 
-    pub fn resolve(&self, p: &mut Vec3, radius: f32) {
+    pub fn resolve(&self, p: &mut Vec3, radius: f32, previous: Vec3) {
         let d = *p - p.clamp(self.min, self.max);
         let d2 = d.length_squared();
         if d2 >= radius * radius {
@@ -66,6 +66,18 @@ impl Solid {
         if d2 > 1e-10 {
             *p += d * (radius / d2.sqrt() - 1.);
         } else {
+            // Once inside, the nearest face can be a seam between two
+            // neighbours. Prefer a face exposed to the last valid pose.
+            let outside = previous - previous.clamp(self.min, self.max);
+            if outside.length_squared() > 1e-10 {
+                let axis = outside.abs().max_position();
+                p[axis] = if outside[axis] > 0. {
+                    self.max[axis] + radius
+                } else {
+                    self.min[axis] - radius
+                };
+                return;
+            }
             // A joint can already be inside a thin shape when a chunk loads.
             let mut depth = f32::INFINITY;
             let mut normal = Vec3::Y;

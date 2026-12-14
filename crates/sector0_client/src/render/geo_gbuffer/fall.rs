@@ -110,6 +110,7 @@ fn follow_height(current: f64, target: f64) -> f64 {
 }
 
 struct Fallen {
+    initial_variant: Option<usize>,
     visible: bool,
     resume: bool,
     landing: landing::Landing,
@@ -166,6 +167,8 @@ impl Bodies {
                     "id":f.id,"owner":f.owner,"seq":f.seq,"draw":f.visible,
                     "elapsed":f.elapsed,"motion":f.body.age,"pos":f.origin.to_array(),
                     "server_pos":f.root_target.to_array(),"server_ms":f.root_ms,
+                    "stagger":f.initial_variant,
+                    "joints":f.body.joints().map(|p| (f.origin+p.as_dvec3()).to_array()),
                     "chest":(f.origin+f.body.chest().as_dvec3()).to_array(),
                     "feet":f.body.feet().map(|p| (f.origin+p.as_dvec3()).to_array()),
                     "settled":f.body.settled(),
@@ -271,7 +274,11 @@ impl Bodies {
                     pose.prone = 1.;
                 }
             }
-            let pattern = reaction(pending.cue, pose, id);
+            let pattern = c
+                .binding
+                .and_then(|b| b.stagger)
+                .map(u32::from)
+                .or_else(|| reaction(pending.cue, pose, id));
             let mut body =
                 solver::Body::new(pose, skin.slim, yaw, pattern, Vec3::from_array(c.impulse));
             if c.binding.is_some() {
@@ -284,6 +291,7 @@ impl Bodies {
                 point
             });
             let mut fallen = Fallen {
+                initial_variant: body.variant(),
                 visible: true,
                 resume: age > 0.1,
                 landing: landing::Landing::default(),
@@ -432,7 +440,7 @@ pub(super) fn step(
             if f.resume {
                 // Recover a settled pose on first sight, silently and without
                 // applying the current live player's post-respawn movement.
-                let mut missing = (f.elapsed - f.body.age).clamp(0., 2.);
+                let mut missing = (f.elapsed - f.body.age).clamp(0., 4.);
                 while missing > 0.001 && !f.body.settled() {
                     let step = missing.min(0.1);
                     solids.clear();
@@ -642,6 +650,7 @@ mod tests {
         }
         let original = body.chest();
         bodies.list.push_back(Fallen {
+            initial_variant: None,
             visible: true,
             resume: false,
             landing: landing::Landing::default(),

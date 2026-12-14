@@ -33,6 +33,14 @@ final class MedicalProtocolRoundtripTest {
 		var bytes = java.util.HexFormat.of().parseHex("0002420000002a30d400023f800000010000000007" + "00".repeat(39));
 		assertArrayEquals(bytes, Sector0Codec.encodeServer(m));
 		assertEquals(m, Sector0Codec.decodeServer(bytes));
+		var stagger = bytes.clone();
+		stagger[2] = 0x43;
+		for (int k = 0; k < 3; k++) {
+			stagger[15] = (byte) k;
+			assertArrayEquals(stagger, Sector0Codec.encodeServer(Sector0Codec.decodeServer(stagger)));
+		}
+		stagger[15] = 3;
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(stagger));
 		bytes[6] = 0;
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(bytes));
 		bytes[6] = 42;

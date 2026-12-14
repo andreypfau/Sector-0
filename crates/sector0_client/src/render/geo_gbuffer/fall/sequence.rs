@@ -407,6 +407,32 @@ mod tests {
     }
 
     #[test]
+    fn observer_can_reconstruct_the_bound_stagger_without_a_live_cue() {
+        let ServerMessage::CorpseRagdoll(mut c) = rag(0.) else {
+            unreachable!()
+        };
+        c.binding = Some(sector0_protocol::messages::CorpseBinding {
+            corpse_id: 17,
+            age_ms: 7300,
+            event_seq: 1,
+            yaw_rad: 1.,
+            prone: false,
+            stagger: Some(2),
+            destroyed_mask: 0,
+        });
+        let mut b = receive(&[ServerMessage::CorpseRagdoll(c)]);
+        assert_eq!(draw(&mut b, "late").len(), 1);
+        let f = b.list.front_mut().unwrap();
+        f.body.advance_on(0.25, &[]);
+        f.body.advance_on(0.25, &[]);
+        assert!(
+            f.body.chest().y > 0.72,
+            "late reconstruction skipped the upright stagger"
+        );
+        assert!(f.splatter.is_none());
+    }
+
+    #[test]
     fn root_tracks_removed_support_without_replaying_or_rewinding() {
         let frame = |owner, age_ms, y| {
             let ServerMessage::CorpseRagdoll(mut c) = rag(0.) else {
@@ -420,6 +446,7 @@ mod tests {
                 event_seq: 1,
                 yaw_rad: 1.,
                 prone: true,
+                stagger: None,
                 destroyed_mask: 0,
             });
             ServerMessage::CorpseRagdoll(c)
@@ -458,6 +485,7 @@ mod tests {
                 event_seq: 3,
                 yaw_rad: 1.,
                 prone: true,
+                stagger: None,
                 destroyed_mask: 0,
             });
             ServerMessage::CorpseRagdoll(c)

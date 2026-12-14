@@ -346,27 +346,26 @@ impl Body {
         solids: &[Solid],
     ) {
         self.remainder += dt.clamp(0., 0.25);
+        let raised = solids.iter().any(|s| s.max.y > 0.002);
+        if raised && self.age == 0. && self.remainder + 1e-6 < DT && self.pattern.is_some() {
+            // At high refresh rates the first draw may precede the first
+            // physics tick. Resolve overlap without advancing the clock.
+            self.simulate(&mut ground, solids, Some((self.p, 1.)));
+            self.last = self.p;
+        }
         while self.remainder + 1e-6 >= DT {
             self.remainder -= DT;
             self.age += DT;
             if let Some(k) = self.pattern {
-                self.last = self.p;
-                self.p = self.stagger(k);
-                // Hand control to physics at first obstruction. Never drag
-                // the authored step through a wall or onto a higher tread.
-                if self.p.iter().enumerate().any(|(i, p)| {
-                    let r = match i {
-                        2 => 0.265,
-                        11 | 14 => 0.02,
-                        _ => 0.118,
-                    };
-                    solids.iter().any(|s| {
-                        s.max.y > 0.002 && p.distance_squared(p.clamp(s.min, s.max)) < r * r
-                    })
-                }) {
-                    self.kick(self.yaw * Vec3::new(0.16, -0.15, -0.32));
-                    self.simulate(&mut ground, solids);
-                    continue;
+                // A boot reaching a wall cannot decide the release time of
+                // the whole rig. Solve contacts against the authored pose until
+                // the shared release window, independent of the incoming stride.
+                let target = self.stagger(k);
+                if self.age >= RELEASE[k] - 0.18 || raised {
+                    self.simulate(&mut ground, solids, Some((target, RELEASE[k])));
+                } else {
+                    self.last = self.p;
+                    self.p = target;
                 }
                 if self.age + 1e-5 >= RELEASE[k] {
                     let tip = [
@@ -400,7 +399,7 @@ impl Body {
                 }
                 self.resting = 0;
             }
-            self.simulate(&mut ground, solids);
+            self.simulate(&mut ground, solids, None);
         }
     }
 
@@ -424,6 +423,14 @@ impl Body {
         };
         center + basis(p) * normal * depth
     }
+    pub(super) fn joints(&self) -> Points {
+        self.p
+    }
+
+    pub(super) fn variant(&self) -> Option<usize> {
+        self.pattern
+    }
+
     pub fn chest(&self) -> Vec3 {
         self.p[1].lerp(self.p[0], 0.39)
     }
@@ -434,14 +441,31 @@ impl Body {
         self.pattern.is_none() && self.resting > 8
     }
 
-    fn simulate(&mut self, ground: &mut impl FnMut(Vec3) -> Option<f32>, solids: &[Solid]) {
+    fn simulate(
+        &mut self,
+        ground: &mut impl FnMut(Vec3) -> Option<f32>,
+        solids: &[Solid],
+        drive: Option<(Points, f32)>,
+    ) {
         let up = (self.p[1] - self.p[0]).normalize_or(Vec3::Y);
+        let previous = self.p;
         let mut radii = [0.; 15];
         let mut floors = [f32::NEG_INFINITY; 15];
         for (i, p) in self.p.iter_mut().enumerate() {
             let velocity = (*p - self.last[i]) * 0.988;
             self.last[i] = *p;
             *p += velocity - Vec3::Y * (9.81 * DT * DT);
+            if let Some((target, end)) = &drive {
+                // Knees and boots lose support first. The arms keep trying to
+                // brace while the pelvis and upper body transfer to gravity.
+                let lead = match i {
+                    9..=14 => 0.18,
+                    0 => 0.14,
+                    1 | 2 => 0.10,
+                    _ => 0.075,
+                };
+                *p = target[i].lerp(*p, ease(self.age, *end - lead, *end));
+            }
             let radius = match i {
                 2 => 0.278,
                 0 | 1 => 0.16,
@@ -520,14 +544,14 @@ impl Body {
             let center = p[0].lerp(p[1], 0.5);
             let mut projected = center;
             for s in solids {
-                s.resolve(&mut projected, 0.15);
+                s.resolve(&mut projected, 0.15, previous[0].lerp(previous[1], 0.5));
             }
             p[0] += projected - center;
             p[1] += projected - center;
-            for ((point, y), r) in p.iter_mut().zip(floors).zip(radii) {
+            for (((point, y), r), old) in p.iter_mut().zip(floors).zip(radii).zip(previous) {
                 point.y = point.y.max(y);
                 for s in solids {
-                    s.resolve(point, r);
+                    s.resolve(point, r, old);
                 }
             }
             if !solids.is_empty() {
@@ -588,7 +612,7 @@ impl Body {
         // Keep fast moving extremities awake, even with a stationary torso.
         let quiet =
             speed < 0.0038 * 0.0038 || (core_speed < 0.0015 * 0.0015 && speed < 0.008 * 0.008);
-        self.resting = if supported && quiet {
+        self.resting = if drive.is_none() && supported && quiet {
             self.resting + 1
         } else {
             0
@@ -882,6 +906,91 @@ mod tests {
             assert!(
                 landed && rebound < 0.43,
                 "variant {i}: peak after contact {rebound}"
+            );
+        }
+    }
+
+    #[test]
+    fn hand_cannot_enter_the_internal_seam_of_stacked_blocks() {
+        for x in [0.0, 0.18, 0.5] {
+            for hz in [30., 100., 144.] {
+                let mut b = Body::new(
+                    Pose::default(),
+                    false,
+                    std::f32::consts::PI,
+                    Some(2),
+                    Vec3::ZERO,
+                );
+                b.follow_server_root(false);
+                let mut blocks = vec![Solid::new(Vec3::splat(-5.), Vec3::new(5., 0., 5.))];
+                for dx in [-2., -1., 0., 1.] {
+                    for dy in [0., 1., 2.] {
+                        let corner = Vec3::new(dx - x, dy, 0.44);
+                        blocks.push(Solid::new(corner, corner + Vec3::ONE));
+                    }
+                }
+                for _ in 0..(hz * 5.) as usize {
+                    b.advance_on(1. / hz, &blocks);
+                    for (joint, p) in b.p.iter().enumerate() {
+                        assert!(
+                            p.z < 0.44,
+                            "joint {joint} crossed seam at {:?}, t={}, x={x}, hz={hz}",
+                            p,
+                            b.age
+                        );
+                    }
+                }
+                assert!(b.settled());
+            }
+        }
+    }
+
+    #[test]
+    fn wall_contact_converges_despite_different_first_steps_and_frame_rates() {
+        let run = |hz: f32, late: f32, k: u32, side: f32| {
+            let mut pose = Pose {
+                moving: 1.,
+                sprint: 1.,
+                phase: if side > 0. { 0. } else { std::f32::consts::PI },
+                ..Default::default()
+            };
+            pose.steps = [
+                Vec3::new(0., 0.02, -0.31 * side),
+                Vec3::new(0., 0.08, 0.23 * side),
+            ];
+            let mut b = Body::new(pose, false, 0., Some(k), Vec3::ZERO);
+            b.follow_server_root(false);
+            let mut z = 0.;
+            for step in 1..=(hz * 7.) as i32 {
+                let t = step as f32 / hz;
+                let travel = 0.185 * ((t - late) / 0.05).clamp(0., 1.);
+                b.carry_root(Vec3::NEG_Z * (travel - z));
+                z = travel;
+                let wall = Solid::new(Vec3::new(-4., -1., -2.), Vec3::new(4., 3., -0.625 + travel));
+                let floor = Solid::new(Vec3::splat(-5.), Vec3::new(5., 0., 5.));
+                b.advance_on(1. / hz, &[floor, wall]);
+                assert!(
+                    b.p.iter()
+                        .all(|p| p.z >= wall.max.z - 0.001 && p.is_finite()),
+                    "penetration: t={t}, k={k}, hz={hz}, nearest={}",
+                    b.p.iter().map(|p| p.z - wall.max.z).fold(1., f32::min)
+                );
+            }
+            assert!(b.settled());
+            b
+        };
+        for k in 0..3 {
+            let a = run(30., 0.04, k, 1.);
+            let b = run(144., 0.11, k, -1.);
+            let drift =
+                a.p.iter()
+                    .zip(b.p)
+                    .map(|(x, y)| x.distance(y))
+                    .fold(0., f32::max);
+            assert!(
+                drift < 0.015,
+                "variant {k}: joints diverged by {drift}, chest {}",
+                a.chest().distance(b.chest())
             );
         }
     }

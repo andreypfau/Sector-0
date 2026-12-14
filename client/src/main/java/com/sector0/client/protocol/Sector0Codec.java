@@ -803,12 +803,13 @@ public final class Sector0Codec {
 			case CorpseRagdoll m -> {
 				if (m.binding().isPresent()) {
 					var b = checkedBinding(m.binding().orElseThrow());
-					w.writeU8(0x42);
+					w.writeU8(b.stagger() < 0 ? 0x42 : 0x43);
 					w.writeU32(b.corpseId());
 					w.writeU16(b.ageMs());
 					w.writeU16(b.eventSeq());
 					w.writeF32("corpse_yaw", b.yawRad());
-					w.writeBool(b.prone());
+					if (b.stagger() < 0) w.writeBool(b.prone());
+					else w.writeU8(b.stagger());
 					w.writeU8(b.destroyedMask());
 				} else {
 					w.writeU8(0x0B);
@@ -1253,6 +1254,7 @@ public final class Sector0Codec {
 	private static Sector0Messages.CorpseBinding checkedBinding(Sector0Messages.CorpseBinding b)
 			throws Sector0ProtocolException {
 		if (b.corpseId() == 0 || b.ageMs() < 0 || b.ageMs() > 60000
+				|| b.stagger() < -1 || b.stagger() > 2 || (b.stagger() >= 0 && b.prone())
 				|| b.eventSeq() < 0 || b.eventSeq() > 65535 || b.destroyedMask() < 0 || b.destroyedMask() > 255) {
 			throw new Sector0ProtocolException("invalid corpse_binding");
 		}
@@ -1335,11 +1337,16 @@ public final class Sector0Codec {
 			case 0x41 -> new PlayerImpactCue(r.readU32(), r.readU32(), r.readU16(), BodyZone.fromWire(r.readU8()), r.readU8());
 			case 0x40 -> new PlayerFallCue(r.readU32(), BodyZone.fromWire(r.readU8()), r.readU8(),
 				r.readU8(), r.readU8(), r.readBool("upright"));
-			case 0x0B, 0x42 -> {
-				Optional<Sector0Messages.CorpseBinding> binding = disc == 0x42
-					? Optional.of(checkedBinding(new Sector0Messages.CorpseBinding(r.readU32(), r.readU16(),
-						r.readU16(), r.readF32("corpse_yaw"), r.readBool("corpse_prone"), r.readU8())))
-					: Optional.empty();
+			case 0x0B, 0x42, 0x43 -> {
+				Optional<Sector0Messages.CorpseBinding> binding = Optional.empty();
+				if (disc != 0x0B) {
+					int corpseId = r.readU32(), age = r.readU16(), seq = r.readU16();
+					float yaw = r.readF32("corpse_yaw");
+					boolean prone = disc == 0x42 && r.readBool("corpse_prone");
+					int stagger = disc == 0x43 ? r.readU8() : -1;
+					binding = Optional.of(checkedBinding(new Sector0Messages.CorpseBinding(
+						corpseId, age, seq, yaw, prone, r.readU8(), stagger)));
+				}
 				yield new CorpseRagdoll(
 					r.readU32(), r.readVec3d("pos"), r.readVec3f("impulse"),
 					DismembermentKind.fromWire(r.readU8()),

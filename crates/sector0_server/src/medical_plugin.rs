@@ -305,6 +305,7 @@ pub struct MedicalRuntimeState {
     pub ledger: TreatmentLedger,
     pub sim_time_s: f32,
     next_corpse_id: u32,
+    last_stagger: HashMap<u32, u8>,
     body_viewers: HashMap<Entity, u8>,
     peer_visuals: HashMap<u32, PeerVisualEntry>,
     impaired_postures: HashMap<u32, u8>,
@@ -337,6 +338,15 @@ impl MedicalRuntimeState {
         } else {
             self.impaired_postures.insert(id, posture) != Some(posture) || periodic
         }
+    }
+
+    fn next_stagger(&mut self, owner: u32, id: u32) -> u8 {
+        let k = self
+            .last_stagger
+            .get(&owner)
+            .map_or_else(|| (id.wrapping_sub(1) % 3) as u8, |k| (*k + 1) % 3);
+        self.last_stagger.insert(owner, k);
+        k
     }
 
     pub fn alloc_corpse_id(&mut self) -> u32 {
@@ -2057,6 +2067,7 @@ fn build_and_broadcast_player_corpse(
     impulse: [f32; 3],
     kind: DismembermentKind,
     spawn_blood_pool: bool,
+    stagger: bool,
 ) -> PlayerCorpseEntity {
     let safe_imp = sanitize_impulse(impulse);
     let corpse_id = runtime.alloc_corpse_id();
@@ -2079,6 +2090,7 @@ fn build_and_broadcast_player_corpse(
             0.
         },
         prone,
+        stagger: (stagger && !prone).then(|| runtime.next_stagger(owner_entity_id, corpse_id)),
         destroyed_mask: mask,
     });
     broadcast_sector0(
@@ -2139,6 +2151,7 @@ fn spawn_player_corpse(
         impulse,
         kind,
         spawn_blood_pool,
+        false,
     );
     commands.spawn(corpse);
 }
@@ -2548,6 +2561,11 @@ pub(crate) fn step_medical_simulation(
                     ev.impulse,
                     kind,
                     outcome.spawn_blood_pool,
+                    ev.cause == DamageCause::Ballistic
+                        && matches!(ev.hit.zone, BodyZone::Thorax | BodyZone::Stomach)
+                        && prev_life == LifeState::Alive
+                        && prev_posture == PlayerPostureState::Normal
+                        && occupant.is_none(),
                 );
                 pending_corpses.insert(net_id, corpse);
             } else if let Some(pending) = pending_corpses.get_mut(&net_id) {
@@ -3070,6 +3088,9 @@ pub(crate) fn step_medical_simulation(
     // 4) Step `PlayerCorpseEntity` lifetimes & moving-vehicle track crush post-mortem updates.
     // Send existing bodies once as the viewer joins, then once after
     // initial world loading. Replays are keyed, never new deaths.
+    runtime
+        .last_stagger
+        .retain(|id, _| entity_by_net.contains_key(id));
     runtime.body_viewers.retain(|e, _| net_ids.contains_key(e));
     let mut joining = Vec::new();
     for (e, id) in &net_ids {
@@ -3281,6 +3302,14 @@ mod fall_threshold_tests {
     }
 
     #[test]
+    fn unrelated_falls_do_not_repeat_a_players_last_stagger() {
+        let mut runtime = MedicalRuntimeState::default();
+        for (owner, key, expected) in [(7, 3, 2), (8, 4, 0), (8, 5, 1), (7, 6, 0), (7, 9, 1)] {
+            assert_eq!(runtime.next_stagger(owner, key), expected);
+        }
+    }
+
+    #[test]
     fn restored_body_carries_current_age_identity_and_single_expiry() {
         let mut corpse = PlayerCorpseEntity {
             velocity: glam::Vec3::ZERO,
@@ -3308,6 +3337,7 @@ mod fall_threshold_tests {
             event_seq: 1,
             yaw_rad: 0.6,
             prone: true,
+            stagger: None,
             destroyed_mask: 0,
         });
         let a = corpse.snapshot().unwrap();

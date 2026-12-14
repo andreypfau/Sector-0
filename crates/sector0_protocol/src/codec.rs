@@ -8,7 +8,10 @@ const MAX_EW_BW_KHZ: u16 = 24_000;
 const MAX_EW_BONE_LEN: usize = 64;
 
 fn validate_corpse_binding(binding: CorpseBinding) -> Result<CorpseBinding, ProtocolError> {
-    if binding.corpse_id == 0 || binding.age_ms > 60_000 {
+    if binding.corpse_id == 0
+        || binding.age_ms > 60_000
+        || binding.stagger.is_some_and(|k| k > 2 || binding.prone)
+    {
         return Err(ProtocolError::OutOfRange {
             field: "corpse_binding",
         });
@@ -822,12 +825,12 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
         ServerMessage::CorpseRagdoll(m) => {
             if let Some(b) = m.binding {
                 validate_corpse_binding(b)?;
-                w.write_u8(0x42);
+                w.write_u8(if b.stagger.is_some() { 0x43 } else { 0x42 });
                 w.write_u32(b.corpse_id);
                 w.write_u16(b.age_ms);
                 w.write_u16(b.event_seq);
                 w.write_f32("corpse_yaw", b.yaw_rad)?;
-                w.write_bool(b.prone);
+                w.write_u8(b.stagger.unwrap_or(u8::from(b.prone)));
                 w.write_u8(b.destroyed_mask);
             } else {
                 w.write_u8(0x0B);
@@ -1447,14 +1450,15 @@ pub fn decode_server(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
             v: r.read_u8()?,
             upright: r.read_bool("upright")?,
         }),
-        0x0B | 0x42 => ServerMessage::CorpseRagdoll(CorpseRagdollMsg {
-            binding: if disc == 0x42 {
+        0x0B | 0x42 | 0x43 => ServerMessage::CorpseRagdoll(CorpseRagdollMsg {
+            binding: if disc != 0x0B {
                 Some(validate_corpse_binding(CorpseBinding {
                     corpse_id: r.read_u32()?,
                     age_ms: r.read_u16()?,
                     event_seq: r.read_u16()?,
                     yaw_rad: r.read_f32("corpse_yaw")?,
-                    prone: r.read_bool("corpse_prone")?,
+                    prone: disc == 0x42 && r.read_bool("corpse_prone")?,
+                    stagger: (disc == 0x43).then(|| r.read_u8()).transpose()?,
                     destroyed_mask: r.read_u8()?,
                 })?)
             } else {

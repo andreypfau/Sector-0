@@ -776,6 +776,8 @@ pub struct CorpseBinding {
     pub event_seq: u16,
     pub yaw_rad: f32,
     pub prone: bool,
+    /// Upright stagger clip, retained for observers who join after the live cue.
+    pub stagger: Option<u8>,
     pub destroyed_mask: u8,
 }
 

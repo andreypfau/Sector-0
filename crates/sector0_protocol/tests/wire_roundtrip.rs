@@ -5132,6 +5132,7 @@ fn keyed_corpse_matches_java_and_rejects_bad_age_and_id() {
             event_seq: 2,
             yaw_rad: 1.,
             prone: true,
+            stagger: None,
             destroyed_mask: 0,
         }),
         entity_id: 7,
@@ -5148,6 +5149,15 @@ fn keyed_corpse_matches_java_and_rejects_bad_age_and_id() {
     expected.extend([0; 39]);
     assert_eq!(bytes, expected);
     assert_eq!(decode_server(&bytes), Ok(msg));
+    let mut stagger = bytes.clone();
+    stagger[2] = 0x43;
+    for variant in 0..3 {
+        stagger[15] = variant;
+        let decoded = decode_server(&stagger).unwrap();
+        assert_eq!(encode_server(&decoded).unwrap(), stagger);
+    }
+    stagger[15] = 3;
+    assert!(decode_server(&stagger).is_err());
     for (index, value) in [(6, 0), (7, 255), (11, 0x7f), (15, 2)] {
         let mut bad = bytes.clone();
         bad[index] = value;
