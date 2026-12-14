@@ -38,6 +38,7 @@ use crate::vehicle::control::{VehicleControlState, mc_look_dir};
 
 #[derive(SystemParam)]
 pub struct RadioUiGuard<'w, 's> {
+    cues: MessageWriter<'w, crate::audio::InterfaceCue>,
     events: MessageReader<'w, 's, crate::protocol_bridge::Sector0ServerEvent>,
     focus: MessageReader<'w, 's, bevy::window::WindowFocused>,
     camera: Query<'w, 's, &'static Transform, With<mcrs_minecraft_client::camera::PlayerCamera>>,
@@ -525,9 +526,7 @@ pub fn poll_radio_ew_controls(
             .map_or(Quat::IDENTITY, |tf| tf.rotation),
     };
     if let Some(feedback) = radio.ui.update(frame, &mut keys) {
-        sound_requests.write(PlaySoundRequest {
-            relative_path: feedback.sound.to_owned(),
-        });
+        guard.cues.write(feedback.cue);
         if let Some(cmd) = feedback.command
             && let Some(mut conn) = connections.iter_mut().next()
         {
@@ -1125,6 +1124,7 @@ mod tests {
             .add_message::<WindowFocused>()
             .add_message::<crate::protocol_bridge::Sector0ServerEvent>()
             .add_message::<PlaySoundRequest>()
+            .add_message::<crate::audio::InterfaceCue>()
             .add_message::<PlayPcmFrameRequest>()
             .insert_resource(world_state)
             .init_resource::<crate::vehicle::catalog::VehicleSpecCatalog>()

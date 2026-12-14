@@ -1,5 +1,6 @@
 mod environment;
 mod listener;
+mod output;
 mod propagation;
 pub mod qa_mix;
 mod steps;
@@ -42,6 +43,14 @@ use crate::vehicle::control::VehicleControlState;
 pub struct PlaySoundRequest {
     /// Relative path under `sounds/`, e.g. `"abrams/cannon_120mm_ext.ogg"`.
     pub relative_path: String,
+}
+
+/// Dry UI sounds with authored gain and rate, independent of world attenuation.
+#[derive(Message, Clone, Copy, Debug)]
+pub(crate) struct InterfaceCue {
+    pub clip: &'static str,
+    pub gain: f32,
+    pub rate: f32,
 }
 
 /// Spatial one-shot, emitted at its world position and delayed once at playback.
@@ -488,6 +497,9 @@ impl Plugin for Sector0AudioPlugin {
             None
         } else {
             let mut settings = AudioManagerSettings::default();
+            settings
+                .main_track_builder
+                .add_built_effect(Box::new(output::Output));
             if let Some(probe) = app.world().get_resource::<qa_mix::Probe>() {
                 settings.main_track_builder.add_built_effect(probe.effect());
             }
@@ -517,6 +529,7 @@ impl Plugin for Sector0AudioPlugin {
                 .ok()
         });
         app.add_message::<PlaySoundRequest>()
+            .add_message::<InterfaceCue>()
             .add_message::<SpatialSound>()
             .add_message::<PlayPcmFrameRequest>()
             .init_resource::<VehicleAudioWatch>()
@@ -1415,6 +1428,7 @@ fn drain_sound_requests(
     ears: listener::Listener,
     mut spatial: MessageReader<SpatialSound>,
     mut requests: MessageReader<PlaySoundRequest>,
+    mut cues: MessageReader<InterfaceCue>,
     mut pcm_requests: MessageReader<PlayPcmFrameRequest>,
     audio_res: Res<KiraAudioState>,
     mut metrics: ResMut<AudioMetrics>,
@@ -1515,15 +1529,23 @@ fn drain_sound_requests(
         }
     }
     metrics.npc_voices_active = voices.len();
-    for req in requests.read() {
-        let clip = load_or_cache_clip(&mut audio, &req.relative_path, &mut metrics);
+    let local = requests.read().map(|r| (r.relative_path.as_str(), None));
+    let controls = cues.read().map(|cue| (cue.clip, Some(*cue)));
+    for (path, cue) in local.chain(controls) {
+        let clip = load_or_cache_clip(&mut audio, path, &mut metrics);
         if let Some(clip) = clip {
+            let clip = if let Some(cue) = cue {
+                clip.volume(Decibels(linear_gain_to_db(cue.gain)))
+                    .playback_rate(safe_playback_rate(cue.rate))
+            } else {
+                clip
+            };
             let audio = &mut *audio;
             if let Some(mgr) = audio.manager.as_mut() {
                 let result = if let Some(track) = audio
                     .room
                     .as_mut()
-                    .and_then(|room| room.local_contact(&req.relative_path))
+                    .and_then(|room| room.local_contact(path))
                 {
                     track.play(clip)
                 } else {

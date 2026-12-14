@@ -31,7 +31,7 @@ pub(super) struct Frame<'a> {
 }
 
 pub(super) struct Feedback {
-    pub sound: &'static str,
+    pub cue: crate::audio::InterfaceCue,
     pub command: Option<RadioDeviceControlMsg>,
 }
 
@@ -250,8 +250,13 @@ impl RadioUi {
                         view.last_press = Some(part);
                         view.press_depth = 1.;
                         let command = station.tune.command(view.vehicle(), part == Control::Scan);
+                        let (gain, rate) = station.feedback_mix(part, view.vehicle().is_some());
                         feedback = Some(Feedback {
-                            sound,
+                            cue: crate::audio::InterfaceCue {
+                                clip: sound,
+                                gain,
+                                rate,
+                            },
                             command: (!frame.preview).then_some(command),
                         });
                     }
@@ -655,6 +660,7 @@ pub(super) struct Station {
     lock: Option<u32>,
     spectrum: Option<Arc<RadioSpectrumSnapshotMsg>>,
     wave: [f32; 128],
+    dial_detents: [u8; 2],
     pub(super) rx: f32,
 }
 
@@ -668,6 +674,7 @@ impl Default for Station {
             lock: None,
             spectrum: None,
             wave: [0.; 128],
+            dial_detents: [0; 2],
             rx: 0.,
         }
     }
@@ -718,6 +725,32 @@ impl Station {
             self.restore = incoming.volume;
         }
         self.tune = incoming;
+    }
+
+    fn feedback_mix(&mut self, part: Control, cab: bool) -> (f32, f32) {
+        match part {
+            Control::Power => (0.85, 1.),
+            Control::Mute if self.tune.volume <= 0.005 => (0.78, 0.94),
+            Control::Mute => (0.78, 1.06),
+            Control::Squelch => (0.78, if self.tune.squelch { 1.06 } else { 0.94 }),
+            Control::Plus | Control::Minus | Control::Panorama => {
+                (if cab { 0.72 } else { 0.74 }, 1.)
+            }
+            Control::Frequency | Control::Volume => {
+                let [volume, frequency] = &mut self.dial_detents;
+                let detent = if part == Control::Frequency && cab {
+                    frequency
+                } else {
+                    volume
+                };
+                *detent = (*detent + 1) & 3;
+                (
+                    if cab { 0.72 } else { 0.74 },
+                    0.94 + f32::from(*detent) * 0.04,
+                )
+            }
+            _ => (0.78, 1.),
+        }
     }
 
     fn apply(&mut self, control: Control, steps: i32, fine: bool) -> Option<&'static str> {
@@ -880,7 +913,7 @@ mod tests {
         let feedback = ui.update(frame(p, Some(true)), &mut keys).unwrap();
         let cmd = feedback.command.unwrap();
         assert_eq!((cmd.target, cmd.vehicle_id, cmd.freq_khz), (0, 0, 88_050));
-        assert_eq!(feedback.sound, "radio/button_press.ogg");
+        assert_eq!(feedback.cue.clip, "radio/button_press.ogg");
         assert!(ui.update(frame(p, Some(true)), &mut keys).is_none());
         p.left = false;
         ui.update(frame(p, None), &mut keys);
@@ -923,6 +956,31 @@ mod tests {
         assert!(!ui.wants_ptt(true, true));
         ui.panel = None;
         assert!(!ui.wants_ptt(true, true));
+    }
+
+    #[test]
+    fn cab_feedback_separates_dial_ticks_button_steps_and_the_two_mute_clicks() {
+        let mut station = Station::default();
+        for (i, pitch) in [0.98, 1.02, 1.06, 0.94, 0.98].into_iter().enumerate() {
+            let (level, rate) = station.feedback_mix(Control::Frequency, true);
+            assert!(
+                (level - 0.72).abs() < 0.001 && (rate - pitch).abs() < 0.001,
+                "tick {i} {level} {rate}"
+            );
+        }
+        let (_, rate) = station.feedback_mix(Control::Volume, true);
+        assert!(
+            (rate - 0.98).abs() < 0.001,
+            "knobs must have independent detents"
+        );
+        assert_eq!(station.feedback_mix(Control::Plus, true), (0.72, 1.));
+        assert_eq!(station.feedback_mix(Control::Scan, true), (0.78, 1.));
+        assert_eq!(station.feedback_mix(Control::Power, true), (0.85, 1.));
+        station.tune.power = true;
+        station.apply(Control::Mute, 1, false);
+        assert_eq!(station.feedback_mix(Control::Mute, true), (0.78, 0.94));
+        station.apply(Control::Mute, 1, false);
+        assert_eq!(station.feedback_mix(Control::Mute, true), (0.78, 1.06));
     }
 
     #[test]
