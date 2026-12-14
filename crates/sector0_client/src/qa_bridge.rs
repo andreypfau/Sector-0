@@ -1,3 +1,5 @@
+mod frame_window;
+
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -271,6 +273,7 @@ enum QaCommand {
         tnt_kg: f32,
     },
     ResetFrameStats,
+    FrameReport,
     ConnectServer {
         server: String,
         #[serde(default)]
@@ -475,6 +478,10 @@ struct QaStateResponse {
     loudest_observer_gain: f32,
     loudest_observer_pan: f32,
     observer_acoustics: [f32;4],
+    room_openness: f32,
+    room_reflections: usize,
+    room_tail: f32,
+    room_dsp_us: f32,
     sounds_played_total: u64,
     cached_clips: usize,
     seated_vehicle_id: Option<u32>,
@@ -576,6 +583,8 @@ struct QaBridgeInbox {
     frames_rendered: u64,
     ema_frame_ms: f32,
     frame_ms_ring: VecDeque<f32>,
+    run: frame_window::Window,
+    burst_times_ms: Vec<f64>,
     burst: Option<ActiveBurstCapture>,
     qa_shot_seq: u32,
     pending_key_releases: Vec<KeyCode>,
@@ -690,6 +699,8 @@ impl Plugin for Sector0QaBridgePlugin {
             frames_rendered: 0,
             ema_frame_ms: 16.67,
             frame_ms_ring: VecDeque::with_capacity(600),
+            run: frame_window::Window::default(),
+            burst_times_ms: Vec::new(),
             burst: None,
             qa_shot_seq: 1,
             pending_key_releases: Vec::new(),
@@ -710,6 +721,7 @@ impl Plugin for Sector0QaBridgePlugin {
 
 #[derive(SystemParam)]
 struct QaRenderParams<'w> {
+    real_clock: Res<'w, Time<Real>>,
     render_cfg: ResMut<'w, Sector0RenderConfig>,
     lights: ResMut<'w, Sector0DynamicLights>,
     decals: ResMut<'w, Sector0DecalStore>,
@@ -796,8 +808,11 @@ fn process_qa_requests(
             extra.mouse_events.write(bevy::input::mouse::MouseButtonInput{window,button:mb,state:ButtonState::Released});
         }
     }
-    let dt_ms = time.delta_secs() * 1000.0;
-    if dt_ms.is_finite() && dt_ms > 0.0 && dt_ms < 500.0 {
+    // Virtual time clamps long frames and may pause when a menu opens.
+    let dt = render.real_clock.delta_secs_f64() * 1_000.;
+    inbox.run.push(dt);
+    let dt_ms = dt as f32;
+    if dt_ms.is_finite() && dt_ms > 0.0 {
         inbox.ema_frame_ms = inbox.ema_frame_ms * 0.9 + dt_ms * 0.1;
         if inbox.frame_ms_ring.len() >= 600 {
             inbox.frame_ms_ring.pop_front();
@@ -808,6 +823,7 @@ fn process_qa_requests(
     // Step active sequential PNG burst capture (for smooth high-FPS comparison videos).
     if let Some(mut burst) = inbox.burst.take() {
         if burst.countdown == 0 {
+            inbox.burst_times_ms.push(render.real_clock.elapsed_secs_f64() * 1_000.);
             let target_path = burst.dir.join(format!("frame_{:04}.png", burst.next_index));
             let mut entity = match cameras.iter().next() {
                 Some(RenderTarget::Image(img)) => {
@@ -977,6 +993,10 @@ fn process_qa_requests(
                     loudest_observer_gain: audio_metrics.loudest_observer_gain,
                     loudest_observer_pan: audio_metrics.loudest_observer_pan,
                     observer_acoustics: audio_metrics.observer_acoustics,
+                    room_openness: audio_metrics.room_openness,
+                    room_reflections: audio_metrics.room_reflections,
+                    room_tail: audio_metrics.room_tail,
+                    room_dsp_us: audio_metrics.room_dsp_us,
                     sounds_played_total: audio_metrics.sounds_played_total,
                     cached_clips: audio_metrics.cached_clips,
                     seated_vehicle_id: ctrl.seated_vehicle_id,
@@ -1193,6 +1213,7 @@ fn process_qa_requests(
                 let _ = std::fs::create_dir_all(&d);
                 let c = count.clamp(1, 300);
                 let step = every_n_frames.clamp(1, 30);
+                inbox.burst_times_ms.clear();
                 inbox.burst = Some(ActiveBurstCapture {
                     dir: d,
                     next_index: 0,
@@ -1896,7 +1917,28 @@ fn process_qa_requests(
                     qa_err("non-finite blast wave")
                 }
             }
+            QaCommand::FrameReport => {
+                let report = inbox.run.report().map(|r| serde_json::json!({
+                    "samples": r.samples,
+                    "discarded": r.dropped,
+                    "duration_ms": r.elapsed,
+                    "frame_ms_median": r.p50,
+                    "frame_ms_p95": r.p95,
+                    "frame_ms_p99": r.p99,
+                    "worst_frame_ms": r.worst,
+                    "frames_over_50_ms": r.slow,
+                    "mean_fps": r.avg_fps,
+                    "fps_1pct_low": r.low,
+                }));
+                serde_json::json!({
+                    "ok": true,
+                    "run": report,
+                    "burst_ms": &inbox.burst_times_ms,
+                    "capturing": inbox.burst.is_some(),
+                }).to_string()
+            }
             QaCommand::ResetFrameStats => {
+                inbox.run.clear();
                 inbox.frame_ms_ring.clear();
                 r#"{"ok":true}"#.to_owned()
             }
@@ -2505,6 +2547,7 @@ mod tests {
     fn parses_all_qa_graphics_commands() {
         let cases = [
             r#"{"op":"set_preset","preset":"high"}"#,
+            r#"{"op":"frame_report"}"#,
             r#"{"op":"set_optics","optics":"flir_whot"}"#,
             r#"{"op":"force_headlights","enabled":true}"#,
             r#"{"op":"spawn_test_lights","pos":[0.0,-59.0,8.0],"count":48}"#,

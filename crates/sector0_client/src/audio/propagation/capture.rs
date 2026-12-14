@@ -2,7 +2,7 @@
 use super::*;
 use kira::{AudioManagerSettings, backend::Renderer};
 
-struct Capture(Option<Renderer>);
+pub(in crate::audio) struct Capture(pub(in crate::audio) Option<Renderer>);
 impl Backend for Capture {
     type Settings = ();
     type Error = ();
@@ -43,7 +43,7 @@ fn passage(spec: &str, rpm: f32, flyby: bool) -> Vec<f32> {
         });
         if let Some(&v) = voices.first() {
             if channel.is_none() {
-                channel = Some(Channel::start(&mut m, &data, v).unwrap());
+                channel = Some(Channel::start(&mut m, &data, v, None).unwrap());
             }
             channel.as_mut().unwrap().apply(v);
         } else {

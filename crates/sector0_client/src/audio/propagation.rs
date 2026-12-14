@@ -102,10 +102,21 @@ pub(super) fn pan(offset: DVec3, yaw: f32) -> f32 {
 // Traverse the segment once; grazing a block corner should muffle the sound
 // less than going through the entire block. Unknown chunks are treated as air.
 fn trace(a: DVec3, b: DVec3, mut density: impl FnMut(IVec3) -> f32) -> f32 {
+    let mut covered = 0.;
+    walk(a, b, |cell, _, length| {
+        covered += density(cell) * length;
+        covered >= 4.
+    });
+    covered.min(4.)
+}
+
+/// Visit each crossed voxel with entry distance and length inside it, in metres.
+/// A room probe stops at its first surface, a direct path sums the obstructions.
+pub(super) fn walk(a: DVec3, b: DVec3, mut stop: impl FnMut(IVec3, f32, f32) -> bool) {
     let delta = b - a;
     let length = delta.length();
-    if !(0.001..=RANGE + 1.).contains(&length) {
-        return 0.;
+    if !(0.001..=RANGE + 1.).contains(&length) || a.abs().max_element() > 1e9 {
+        return;
     }
     let mut cell = a.floor().as_ivec3();
     let mut next = DVec3::splat(f64::INFINITY);
@@ -119,7 +130,6 @@ fn trace(a: DVec3, b: DVec3, mut density: impl FnMut(IVec3) -> f32) -> f32 {
             next[axis] = (f64::from(cell[axis]) + if v > 0. { 1. } else { 0. } - a[axis]) / v;
         }
     }
-    let mut covered = 0.;
     let mut t = 0.;
     for _ in 0..288 {
         let axis = if next.x <= next.y && next.x <= next.z {
@@ -130,45 +140,52 @@ fn trace(a: DVec3, b: DVec3, mut density: impl FnMut(IVec3) -> f32) -> f32 {
             2
         };
         let end = next[axis].min(1.);
-        if end > t {
-            covered += density(cell) * ((end - t) * length) as f32;
-        }
-        if end >= 1. || covered >= 4. {
+        if (end > t && stop(cell, (t * length) as f32, ((end - t) * length) as f32)) || end >= 1. {
             break;
         }
         t = end;
         next[axis] += stride[axis];
         cell[axis] += step[axis];
     }
-    covered.min(4.)
 }
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Terrain<'a>(pub Option<(&'a ColumnStore, &'a Blocks)>);
-impl Terrain<'_> {
-    pub fn cover(self, a: DVec3, b: DVec3) -> f32 {
-        let Some((cols, blocks)) = self.0 else {
-            return 0.;
-        };
-        trace(a, b, |c| {
-            let Ok(id) = cols.block(BlockPos::new(c.x, c.y, c.z)) else {
-                return 0.;
-            };
-            let state = blocks.state(id);
-            if state.flags.contains(BlockStateFlags::IS_AIR) {
-                return 0.;
-            }
-            if state.flags.contains(BlockStateFlags::IS_SOLID_RENDER) {
-                return 1.;
-            }
-            if state.fluid.is_some() {
-                return 0.48;
-            }
-            if blocks.shape(state.collision_shape).is_empty() {
-                return 0.;
-            }
+impl<'a> Terrain<'a> {
+    /// Name for reflections, effective wall depth for transmission.
+    pub fn surface(self, cell: IVec3) -> Option<(&'a str, f32)> {
+        let (cols, blocks) = self.0?;
+        let id = cols.block(BlockPos::new(cell.x, cell.y, cell.z)).ok()?;
+        let state = blocks.state(id);
+        if state.flags.contains(BlockStateFlags::IS_AIR) {
+            return None;
+        }
+        let owner = blocks.owner(id)?;
+        let name = owner.identifier.path();
+        let depth = if state.flags.contains(BlockStateFlags::IS_SOLID_RENDER) {
+            1.
+        } else if state.fluid.is_some() {
+            0.48
+        } else if blocks.shape(state.collision_shape).is_empty()
+            || owner
+                .value_of(id, "open")
+                .is_some_and(|v| v.renders_to("true"))
+        {
+            // Open doors still own a thin collision shape at the hinge.
+            return None;
+        } else if name.ends_with("_door") || name.ends_with("_trapdoor") {
+            0.65
+        } else {
             0.34
-        })
+        };
+        Some((name, depth))
+    }
+
+    pub fn cover(self, a: DVec3, b: DVec3) -> f32 {
+        if self.0.is_none() {
+            return 0.;
+        }
+        trace(a, b, |c| self.surface(c).map_or(0., |(_, depth)| depth))
     }
 }
 
@@ -311,8 +328,12 @@ impl Channel {
         manager: &mut AudioManager<B>,
         data: &StaticSoundData,
         v: Voice,
+        room: Option<&super::environment::Bus>,
     ) -> Result<Self, String> {
         let mut builder = TrackBuilder::new().persist_until_sounds_finish(true);
+        if let Some(room) = room {
+            builder = room.route(builder, true);
+        }
         let filter = builder.add_effect(FilterBuilder::new().cutoff(v.cutoff));
         let mut track = manager.add_sub_track(builder).map_err(|e| e.to_string())?;
         // Offsets keep equal audio loops on neighbouring objects out of phase.
@@ -355,7 +376,7 @@ impl Drop for Channel {
 }
 
 #[cfg(test)]
-mod capture;
+pub(super) mod capture;
 
 #[cfg(test)]
 mod tests {

@@ -1,3 +1,4 @@
+mod environment;
 mod propagation;
 
 use mcrs_minecraft_block::definition::Blocks;
@@ -40,13 +41,15 @@ pub struct PlaySoundRequest {
     pub relative_path: String,
 }
 
+/// Spatial one-shot, emitted at its world position and delayed once at playback.
 #[derive(Message, Clone, Copy)]
-pub(crate) struct FallSound {
+pub(crate) struct SpatialSound {
     pub clip: &'static str,
     pub pos: glam::DVec3,
     pub gain: f32,
     pub rate: f32,
 }
+pub(crate) use SpatialSound as FallSound;
 
 /// Decoded 16 kHz mono PCM frame (e.g. incoming UDP radio/voice RX) for direct `kira` playback.
 #[derive(Message, Clone, Debug)]
@@ -401,6 +404,11 @@ pub struct AudioMetrics {
     pub loudest_observer_pan: f32,
     /// Delay in seconds, playback rate, low-pass cutoff in Hz, wall depth.
     pub observer_acoustics: [f32; 4],
+    pub room_openness: f32,
+    pub room_reflections: usize,
+    pub room_tail: f32,
+    /// Average time in the room effect per 10 ms of audio.
+    pub room_dsp_us: f32,
     pub backend_ready: bool,
     pub sounds_played_total: u64,
     pub cached_clips: usize,
@@ -433,6 +441,7 @@ struct KiraAudioState(Mutex<KiraAudioInner>);
 
 struct KiraAudioInner {
     manager: Option<AudioManager<DefaultBackend>>,
+    room: Option<environment::Bus>,
     sounds_root: PathBuf,
     cache: HashMap<String, StaticSoundData>,
     local_loops: Option<VehicleLoopHandles>,
@@ -456,7 +465,7 @@ pub struct Sector0AudioPlugin {
 impl Plugin for Sector0AudioPlugin {
     fn build(&self, app: &mut App) {
         let mut metrics = AudioMetrics::default();
-        let manager = if self.muted {
+        let mut manager = if self.muted {
             tracing::info!("sector0 audio initialized in muted mode");
             None
         } else {
@@ -474,13 +483,25 @@ impl Plugin for Sector0AudioPlugin {
             }
         };
 
+        let room = manager.as_mut().and_then(|manager| {
+            if std::env::var("SECTOR0_ROOM_AUDIO").as_deref() == Ok("0") {
+                return None;
+            }
+            environment::Bus::install(manager)
+                .inspect_err(|err| {
+                    tracing::warn!(%err, "room effects unavailable; keeping direct audio");
+                    metrics.last_error = Some(err.clone());
+                })
+                .ok()
+        });
         app.add_message::<PlaySoundRequest>()
-            .add_message::<FallSound>()
+            .add_message::<SpatialSound>()
             .add_message::<PlayPcmFrameRequest>()
             .init_resource::<VehicleAudioWatch>()
             .insert_resource(metrics)
             .insert_resource(KiraAudioState(Mutex::new(KiraAudioInner {
                 manager,
+                room,
                 sounds_root: self.sounds_root.clone(),
                 cache: HashMap::new(),
                 local_loops: None,
@@ -540,6 +561,7 @@ fn trigger_server_sounds(
     joined: Query<&JoinedGame>,
     mut voice_counter: Local<u32>,
     mut requests: MessageWriter<PlaySoundRequest>,
+    mut spatial: MessageWriter<SpatialSound>,
 ) {
     let seated_vid = ctrl.and_then(|c| c.seated_vehicle_id);
     let local_player_id = joined
@@ -714,7 +736,15 @@ fn trigger_server_sounds(
                 let path = match g.event_kind {
                     0 => Some("grenade/pin_pull.ogg"),
                     1 => Some("grenade/spoon_pop.ogg"),
-                    3 => Some("grenade/bounce.ogg"),
+                    3 => {
+                        spatial.write(SpatialSound {
+                            clip: "grenade/bounce.ogg",
+                            pos: glam::DVec3::from_array(g.pos),
+                            gain: 1.,
+                            rate: 1.,
+                        });
+                        None
+                    }
                     4 => Some("grenade/frag_blast.ogg"),
                     _ => None,
                 };
@@ -735,9 +765,18 @@ fn trigger_server_sounds(
                     VOCAL_JUMP_EFFORT => "player/voice/jump_effort_1.ogg",
                     _ => "med/voice/pain_groan_1.ogg",
                 };
-                requests.write(PlaySoundRequest {
-                    relative_path: path.to_owned(),
-                });
+                if local_player_id == Some(v.entity_id) {
+                    requests.write(PlaySoundRequest {
+                        relative_path: path.to_owned(),
+                    });
+                } else {
+                    spatial.write(SpatialSound {
+                        clip: path,
+                        pos: glam::DVec3::from_array(v.pos),
+                        gain: f32::from(v.intensity_q) / 255.,
+                        rate: 1.,
+                    });
+                }
             }
             ServerMessage::UavSpawn(spawn) => {
                 let path = match spawn.spec_id.as_str() {
@@ -1101,7 +1140,7 @@ fn update_observer_sounds(
             && let Some(data) = load_or_cache_clip(inner, voice.clip, metrics)
             && let Some(mgr) = inner.manager.as_mut()
         {
-            match propagation::Channel::start(mgr, &data, voice) {
+            match propagation::Channel::start(mgr, &data, voice, inner.room.as_ref()) {
                 Ok(ch) => {
                     slot.insert(ch);
                 }
@@ -1141,6 +1180,7 @@ fn watch_tactical_and_medical_loops(
     time: Res<Time>,
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
+    mut changes: MessageReader<mcrs_minecraft_client_world::column_change::ColumnChange>,
     preview: Option<Res<AcousticPreview>>,
     mut field: Local<propagation::Field>,
     listeners: Query<
@@ -1205,8 +1245,12 @@ fn watch_tactical_and_medical_loops(
             let p = tf.translation;
             (glam::DVec3::new(p.x, p.y + 1.62, p.z), tf.rotation.yaw())
         });
+    let terrain = propagation::Terrain(columns.as_deref().zip(blocks.as_deref()));
+    let now = time.elapsed_secs_f64();
+    if let Some(room) = &mut inner.room {
+        room.listen(now, listener, terrain, &mut changes, &mut metrics);
+    }
     let voices = if let Some((ear, yaw)) = listener {
-        let now = time.elapsed_secs_f64();
         for (&id, rec) in &world_state.uavs {
             if rec.flight_phase == sector0_protocol::messages::UavFlightPhase::GroundedIdle
                 || rec.prop_rpm <= 0.
@@ -1235,7 +1279,6 @@ fn watch_tactical_and_medical_loops(
                 p.rpm,
             );
         }
-        let terrain = propagation::Terrain(columns.as_deref().zip(blocks.as_deref()));
         field.listen(
             now,
             ear,
@@ -1354,7 +1397,7 @@ fn drain_sound_requests(
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
     ctrl: Option<Res<VehicleControlState>>,
-    mut falls: MessageReader<FallSound>,
+    mut spatial: MessageReader<SpatialSound>,
     listeners: Query<
         &mcrs_minecraft_engine_world::entity::physics::Transform,
         With<mcrs_minecraft_client_world::player::Player>,
@@ -1367,14 +1410,19 @@ fn drain_sound_requests(
     let Ok(mut audio) = audio_res.0.lock() else {
         return;
     };
-    for event in falls.read() {
+    for event in spatial.read() {
         let Some(tf) = listeners.iter().next() else {
             continue;
         };
         let p = tf.translation;
         let offset = event.pos - glam::DVec3::new(p.x, p.y + 1.62, p.z);
         let d = offset.length() as f32;
-        if d >= 28. || !d.is_finite() {
+        if d >= 28.
+            || !d.is_finite()
+            || !tf.rotation.yaw().is_finite()
+            || !event.gain.is_finite()
+            || event.gain <= 0.
+        {
             continue;
         }
         let pan = propagation::pan(offset, tf.rotation.yaw());
@@ -1394,10 +1442,16 @@ fn drain_sound_requests(
                 .volume(Decibels(linear_gain_to_db(gain)))
                 .panning(kira::Panning(pan))
                 .playback_rate(safe_playback_rate(event.rate));
+            let audio = &mut *audio;
             if let Some(mgr) = audio.manager.as_mut() {
-                let builder = kira::track::TrackBuilder::new()
+                let mut builder = kira::track::TrackBuilder::new()
+                    .sound_capacity(1)
+                    .sub_track_capacity(1)
                     .persist_until_sounds_finish(true)
                     .with_effect(kira::effect::filter::FilterBuilder::new().cutoff(mix.cutoff));
+                if let Some(room) = &audio.room {
+                    builder = room.route(builder, false);
+                }
                 let result = mgr
                     .add_sub_track(builder)
                     .map_err(|e| e.to_string())
@@ -1413,8 +1467,18 @@ fn drain_sound_requests(
     for req in requests.read() {
         let clip = load_or_cache_clip(&mut audio, &req.relative_path, &mut metrics);
         if let Some(clip) = clip {
+            let audio = &mut *audio;
             if let Some(mgr) = audio.manager.as_mut() {
-                if let Err(err) = mgr.play(clip) {
+                let result = if let Some(track) = audio
+                    .room
+                    .as_mut()
+                    .and_then(|room| room.local_contact(&req.relative_path))
+                {
+                    track.play(clip)
+                } else {
+                    mgr.play(clip)
+                };
+                if let Err(err) = result {
                     metrics.last_error = Some(err.to_string());
                     tracing::warn!(%err, "failed to play clip via kira");
                 } else {
@@ -1521,6 +1585,7 @@ mod tests {
         let mut app = App::new();
         app.add_message::<Sector0ServerEvent>()
             .add_message::<PlaySoundRequest>()
+            .add_message::<SpatialSound>()
             .init_resource::<Time>()
             .init_resource::<Sector0ClientWorldState>()
             .add_systems(Update, trigger_server_sounds);
