@@ -1,5 +1,8 @@
-// The pinned login packet has no generator seed. The dimension key gives all
-// clients a shared, stable decoration seed without changing the wire format.
+// Use the legacy dimension-only field until a server supplies its world decor.
+pub(super) fn field_seed(key: &str, decor: Option<u32>) -> u32 {
+    dimension_seed(key) ^ decor.unwrap_or_default().rotate_left(11)
+}
+
 pub(super) fn dimension_seed(key: &str) -> u32 {
     key.bytes().fold(0x811c_9dc5, |h, b| {
         (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
@@ -147,6 +150,11 @@ mod tests {
         let seed = dimension_seed("minecraft:overworld");
         let tones = |s| (-96..96).map(|x| tone([x, 71, 4], s)).collect::<Vec<_>>();
         let row = tones(seed);
+        assert_eq!(seed, field_seed("minecraft:overworld", None));
+        let world_a = field_seed("minecraft:overworld", Some(42));
+        assert_ne!(world_a, field_seed("minecraft:overworld", Some(43)));
+        assert_ne!(tones(world_a), row);
+        assert_ne!(world_a, field_seed("sector0:plain", Some(42)));
         assert_eq!(row, tones(seed));
         assert_ne!(row, tones(dimension_seed("sector0:plain")));
         assert!(row.windows(2).all(|p| p[0].abs_diff(p[1]) <= 6));

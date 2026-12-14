@@ -61,6 +61,7 @@ import com.sector0.client.protocol.Sector0Messages.RagdollNpcEntry;
 import com.sector0.client.protocol.Sector0Messages.SeatOccupancy;
 import com.sector0.client.protocol.Sector0Messages.SeatOccupantEntry;
 import com.sector0.client.protocol.Sector0Messages.ServerMessage;
+import com.sector0.client.protocol.Sector0Messages.EnvironmentSnapshot;
 import com.sector0.client.protocol.Sector0Messages.SmokeCloud;
 import com.sector0.client.protocol.Sector0Messages.SpotFeedback;
 import com.sector0.client.protocol.Sector0Messages.TacticalMapSnapshot;
@@ -1480,6 +1481,35 @@ public final class ClientWorldState {
 	private final Map<Integer, Map<String, Integer>> seatOccupantsByVehicle = new LinkedHashMap<>();
 	private final Map<Integer, ActiveProjectile> projectiles = new LinkedHashMap<>();
 	private final Map<Integer, ActiveSmokeCloud> smokeClouds = new LinkedHashMap<>();
+	private int environmentGeneration;
+	private int environmentSequence;
+	private boolean environmentJoined;
+	private boolean environmentReady;
+
+	public int beginEnvironment() {
+		environmentGeneration++;
+		if (environmentGeneration == 0) environmentGeneration++;
+		environmentJoined = true;
+		environmentReady = false;
+		smokeClouds.clear();
+		return environmentGeneration;
+	}
+
+	public boolean applyEnvironment(EnvironmentSnapshot snapshot) {
+		if (!environmentJoined || snapshot.generation() != environmentGeneration) return false;
+		// In serial arithmetic only the positive signed half-range is newer.
+		if (environmentReady && snapshot.sequence() - environmentSequence <= 0) return false;
+		environmentReady = true;
+		environmentSequence = snapshot.sequence();
+		smokeClouds.clear();
+		for (var c : snapshot.clouds()) {
+			ActiveSmokeCloud cloud = new ActiveSmokeCloud(c.event());
+			cloud.remainingS -= c.ageTicks() * .05f;
+			smokeClouds.put(c.event().cloudId(), cloud);
+		}
+		return true;
+	}
+
 	private final ArrayDeque<BlockDecalEntry> decals = new ArrayDeque<>();
 	private final Map<Integer, MedicalState> medicalByEntity = new HashMap<>();
 	private final Map<Integer, Long> medicalReceivedAtNs = new HashMap<>();
@@ -1642,7 +1672,7 @@ public final class ClientWorldState {
 				}
 			}
 			case SmokeCloud m -> {
-				if (m.durationS() > 0.0f) {
+				if (!environmentReady && m.durationS() > 0.0f) {
 					putBounded(smokeClouds, m.cloudId(), new ActiveSmokeCloud(m), MAX_SMOKE_CLOUDS);
 				}
 			}
@@ -2113,6 +2143,8 @@ public final class ClientWorldState {
 	}
 
 	public void clear() {
+		environmentJoined = false;
+		environmentReady = false;
 		vehicles.clear();
 		ragdollNpcs.clear();
 		seatOccupantsByVehicle.clear();

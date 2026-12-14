@@ -1,3 +1,4 @@
+pub(crate) mod environment;
 mod join_clock;
 mod teleport;
 
@@ -106,6 +107,12 @@ fn on_serverbound_custom_payload(
     let Ok(&Owner(session)) = owners.get(on.entity) else {
         return;
     };
+    if raw.channel == environment::CHANNEL {
+        if let Ok(generation) = sector0_protocol::codec::environment::decode_subscription(raw.data.0.0) {
+            commands.entity(on.entity).insert(environment::Subscriber::new(generation));
+        }
+        return;
+    }
     if raw.channel == AID_CHANNEL && raw.data.0.0 == sector0_protocol::aid_pose::SUBSCRIBE {
         commands.entity(on.entity).insert(AidSubscriber);
         return;

@@ -7,6 +7,7 @@ import com.sector0.client.protocol.Sector0Messages.StrategicViewCenter;
 import com.sector0.client.protocol.Sector0ProtocolException;
 import com.sector0.client.state.ClientWorldState;
 import java.util.Objects;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
@@ -28,6 +29,32 @@ public final class Sector0Network {
 
 		PayloadTypeRegistry.clientboundPlay().register(Sector0Payload.TYPE, Sector0Payload.STREAM_CODEC);
 		PayloadTypeRegistry.serverboundPlay().register(Sector0Payload.TYPE, Sector0Payload.STREAM_CODEC);
+
+		PayloadTypeRegistry.clientboundPlay().register(EnvironmentPayload.TYPE, EnvironmentPayload.CODEC);
+		PayloadTypeRegistry.serverboundPlay().register(EnvironmentPayload.TYPE, EnvironmentPayload.CODEC);
+		ClientPlayNetworking.registerGlobalReceiver(EnvironmentPayload.TYPE, (payload, context) -> {
+			try {
+				var snapshot = Sector0Codec.decodeEnvironment(payload.bytes());
+				context.client().execute(() -> state.applyEnvironment(snapshot));
+			} catch (Sector0ProtocolException e) {
+				LOGGER.warn("Dropping malformed environment snapshot: {}", e.getMessage());
+			}
+		});
+		// Re-subscribe on dimension replacement, including a respawn in the same dimension.
+		ClientTickEvents.END_CLIENT_TICK.register(new ClientTickEvents.EndTick() {
+			private net.minecraft.client.multiplayer.ClientLevel level;
+
+			@Override public void onEndTick(Minecraft client) {
+				if (level == client.level) return;
+				level = client.level;
+				if (level == null || client.getConnection() == null) return;
+				try {
+					ClientPlayNetworking.send(new EnvironmentPayload(Sector0Codec.environmentSubscribe(state.beginEnvironment())));
+				} catch (Sector0ProtocolException e) {
+					LOGGER.warn("Cannot subscribe to environment: {}", e.getMessage());
+				}
+			}
+		});
 
 		ClientPlayNetworking.registerGlobalReceiver(Sector0Payload.TYPE, (payload, context) -> {
 			byte[] bytes = payload.bytes();

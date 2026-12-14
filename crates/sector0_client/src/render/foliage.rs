@@ -10,7 +10,7 @@ use bevy::core_pipeline::schedule::Core3d;
 use bevy::prelude::*;
 use bevy::render::{ExtractSchedule, MainWorld, RenderApp};
 use bytemuck::{Pod, Zeroable};
-use growth::{Plant, dimension_seed, grow, plant};
+use growth::{Plant, field_seed, grow, plant};
 use mcrs_minecraft_block::definition::{BlockStateFlags, Blocks};
 use mcrs_minecraft_client::section_drawn::SectionDrawn;
 use mcrs_minecraft_client_world::client_terrain_set::ClientTerrainSet;
@@ -176,6 +176,7 @@ fn rebuild(
     blocks: Option<Res<Blocks>>,
     camera: Option<Res<CameraOrigin>>,
     dimension: Query<&CurrentDimension>,
+    state: Option<Res<crate::protocol_bridge::Sector0ClientWorldState>>,
     mut cache: ResMut<Cache>,
 ) {
     let (Some(columns), Some(blocks)) = (columns, blocks) else {
@@ -183,7 +184,10 @@ fn rebuild(
     };
     let cache = &mut *cache;
     let center = camera.as_deref().map_or(IVec3::ZERO, |o| o.section);
-    let seed = dimension_seed(dimension.single().map_or("", |d| d.key.as_str()));
+    let seed = field_seed(
+        dimension.single().map_or("", |d| d.key.as_str()),
+        state.as_deref().and_then(|s| s.environment.decor()),
+    );
     let reset = cache.seed != seed || blocks.is_changed() || cache.kinds.is_empty();
     if reset {
         cache.seed = seed;

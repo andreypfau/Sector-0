@@ -5,7 +5,7 @@ struct Scene {
     inverse: mat4x4<f32>,
     eye: vec4<f32>,
     info: vec4<f32>,
-    clouds: array<Layer, 24>,
+    clouds: array<Layer, 48>,
 }
 @group(0) @binding(0) var<uniform> u: Scene;
 @group(0) @binding(1) var depth_tex: texture_depth_2d;

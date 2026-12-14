@@ -14,16 +14,32 @@ use super::{
     vfx_pass::Sector0VfxPool,
 };
 
-const LIMIT: usize = 24;
+const LIMIT: usize = sector0_protocol::limits::MAX_ENVIRONMENT_CLOUDS;
 const SHADER: &str = include_str!("../shaders/smoke.wgsl");
 
 #[derive(Clone, Debug)]
 pub struct ActiveSmokeCloud {
     event: SmokeCloudMsg,
     age: f32,
+    anchor_age: f32,
 }
 
 impl ActiveSmokeCloud {
+    pub(super) fn from_snapshot(c: &sector0_protocol::EnvironmentCloud) -> Self {
+        let age = f32::from(c.age_ticks) * 0.05;
+        Self { event: c.event.clone(), age, anchor_age: age }
+    }
+
+    fn drift(&self) -> f32 {
+        travel((self.age - self.anchor_age).max(0.))
+    }
+
+    pub(crate) fn sample(&self) -> (u32, f32, [f64; 3]) {
+        let world = bevy::math::DVec3::from_array(self.event.center)
+            + Vec3::from_array(self.event.velocity).as_dvec3() * f64::from(self.drift());
+        (self.event.cloud_id, self.age, world.to_array())
+    }
+
     pub(super) fn advance(&mut self, dt: f32) -> bool {
         self.age += dt.max(0.);
         self.age < self.event.duration_s
@@ -45,7 +61,7 @@ pub(super) fn receive(list: &mut Vec<ActiveSmokeCloud>, m: &SmokeCloudMsg) {
     let mut event = m.clone();
     event.radius_m = event.radius_m.min(22.);
     event.duration_s = event.duration_s.min(35.);
-    list.push(ActiveSmokeCloud { event, age: 0. });
+    list.push(ActiveSmokeCloud { event, age: 0., anchor_age: 0. });
 }
 
 // Match step_smoke_clouds' damped displacement at 20 Hz. Evaluate the geometric
@@ -213,7 +229,7 @@ fn draw(
     for (c, dst) in frame.clouds.iter().zip(u.clouds.iter_mut()) {
         let m = &c.event;
         let center = (bevy::math::DVec3::from_array(m.center) - origin).as_vec3()
-            + Vec3::from_array(m.velocity) * travel(c.age);
+            + Vec3::from_array(m.velocity) * c.drift();
         if !center.is_finite() {
             continue;
         }
@@ -302,6 +318,24 @@ fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn joining_a_mature_cloud_does_not_repeat_the_initial_drift_or_its_lifetime() {
+        let snapshot = sector0_protocol::EnvironmentCloud {
+            event: SmokeCloudMsg {
+                cloud_id: 1, vehicle_id: 0, center: [2., 0., 0.],
+                velocity: [0.5, 0., 0.], radius_m: 2., duration_s: 6., blocks_thermal: true,
+            },
+            age_ticks: 100,
+            density: None,
+        };
+        let mut cloud=ActiveSmokeCloud::from_snapshot(&snapshot);
+        assert_eq!(cloud.age, 5.);
+        assert_eq!(cloud.drift(), 0.);
+        assert!(cloud.advance(0.05));
+        assert!((cloud.drift()-0.05).abs()<0.00001);
+        assert!(!cloud.advance(0.95));
+    }
+
     #[test]
     fn drag_matches_the_server_at_every_tick_and_interpolates_in_between() {
         let mut x = 0.0;

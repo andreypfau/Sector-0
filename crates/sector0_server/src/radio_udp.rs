@@ -272,7 +272,10 @@ pub fn start_radio_udp_runtime(
     bind_port: u16,
     stations_dir: PathBuf,
 ) -> Result<RadioUdpHandle, std::io::Error> {
-    let std_sock = StdUdpSocket::bind(("0.0.0.0", bind_port))?;
+    let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+    #[cfg(debug_assertions)]
+    let ip = crate::qa_local::Config::from_env().bind_ip(ip);
+    let std_sock = StdUdpSocket::bind((ip, bind_port))?;
     std_sock.set_nonblocking(true)?;
     let udp_port = std_sock.local_addr()?.port();
 

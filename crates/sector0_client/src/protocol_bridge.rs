@@ -1156,6 +1156,7 @@ impl MedicalStop {
 
 #[derive(Resource, Default, Debug)]
 pub struct Sector0ClientWorldState {
+    pub(crate) environment: environment::EnvironmentState,
     pub vehicles: HashMap<u32, ClientVehicleRecord>,
     /// `vehicle_id -> (seat_id -> player_entity_id)` from authoritative `SeatOccupancy` packets.
     pub seat_occupancy: HashMap<u32, HashMap<String, u32>>,
@@ -1247,6 +1248,12 @@ pub struct Sector0ClientWorldState {
 }
 
 impl Sector0ClientWorldState {
+    fn clear_session(&mut self) {
+        let mut environment = std::mem::take(&mut self.environment);
+        environment.end();
+        *self = Self { environment, ..Self::default() };
+    }
+
     pub(crate) fn set_npc_dimension(&mut self, dimension: &str) {
         if self.npc_dimension == dimension {
             return;
@@ -1839,6 +1846,7 @@ pub fn send_sector0_client_message(
 }
 
 mod aid_pose;
+pub(crate) mod environment;
 
 pub struct Sector0ProtocolPlugin;
 
@@ -1848,7 +1856,7 @@ impl Plugin for Sector0ProtocolPlugin {
             .add_message::<Sector0ServerEvent>()
             .add_observer(on_clientbound_custom_payload)
             .add_observer(on_clientbound_login_reset_world)
-            .add_systems(PostUpdate, aid_pose::subscribe)
+            .add_systems(PostUpdate, (aid_pose::subscribe, environment::subscribe))
             .add_observer(on_respawn_npc_dimension)
             .add_observer(on_clientbound_remove_entities_prune)
             .add_systems(Update, reset_world_on_connection_ended);
@@ -1860,10 +1868,11 @@ fn on_clientbound_login_reset_world(
     mut commands: Commands,
     mut world_state: ResMut<Sector0ClientWorldState>,
 ) {
-    *world_state = Sector0ClientWorldState::default();
+    world_state.clear_session();
     if let Some(pkt) = event.packet() {
         world_state.npc_dimension = pkt.player_spawn_info.dimension.as_str().to_owned();
-        commands.entity(event.entity).insert(aid_pose::Subscribe);
+        let generation = world_state.environment.begin();
+        commands.entity(event.entity).insert((aid_pose::Subscribe, environment::Subscribe(generation)));
     }
 }
 
@@ -1874,7 +1883,8 @@ fn on_respawn_npc_dimension(
 ) {
     if let Some(pkt) = event.packet() {
         world_state.set_npc_dimension(pkt.player_spawn_info.dimension.as_str());
-        commands.entity(event.entity).insert(aid_pose::Subscribe);
+        let generation = world_state.environment.begin();
+        commands.entity(event.entity).insert((aid_pose::Subscribe, environment::Subscribe(generation)));
     }
 }
 
@@ -1883,7 +1893,7 @@ fn reset_world_on_connection_ended(
     mut world_state: ResMut<Sector0ClientWorldState>,
 ) {
     if ended.read().next().is_some() {
-        *world_state = Sector0ClientWorldState::default();
+        world_state.clear_session();
     }
 }
 
@@ -1919,6 +1929,13 @@ fn on_clientbound_custom_payload(
     else {
         return;
     };
+    if raw.channel == environment::CHANNEL {
+        match sector0_protocol::codec::environment::decode(raw.data.0.0) {
+            Ok(snapshot) => { state.environment.accept(snapshot); }
+            Err(_) => state.decode_errors_total = state.decode_errors_total.saturating_add(1),
+        }
+        return;
+    }
     if raw.channel == aid_pose::CHANNEL {
         if let Some(frame) = sector0_protocol::aid_pose::AidPose::decode(raw.data.0.0) {
             state.receive_aid(frame, monotonic_now_ns());

@@ -21,6 +21,8 @@ pub mod net_bridge;
 pub mod npc_plugin;
 pub mod parkour;
 pub mod proving_ground;
+#[cfg(debug_assertions)]
+pub mod qa_local;
 pub mod radio_plugin;
 pub mod radio_udp;
 pub mod uav_plugin;

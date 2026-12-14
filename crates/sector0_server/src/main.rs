@@ -251,6 +251,8 @@ impl Plugin for LogInsteadOfPanicPlugin {
 fn network(settings: &ServerSettings) -> Result<ServerNetworkPlugin, EmptyForwardingSecret> {
     let defaults = ServerNetworkPlugin::default();
     let mut bind_address = defaults.bind_address;
+    #[cfg(debug_assertions)]
+    bind_address.set_ip(sector0_server::qa_local::Config::from_env().bind_ip(bind_address.ip()));
     if let Some(port) = settings.port {
         bind_address.set_port(port);
     }

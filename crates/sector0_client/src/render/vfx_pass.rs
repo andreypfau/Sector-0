@@ -929,11 +929,22 @@ impl Plugin for Sector0VfxPassPlugin {
 
 fn consume_server_vfx_events(
     mut events: MessageReader<Sector0ServerEvent>,
+    state: Option<Res<Sector0ClientWorldState>>,
+    mut last: Local<(u32, Option<u32>)>,
     sockets: Option<Res<super::geo_gbuffer::FxSockets>>,
     mut pool: ResMut<Sector0VfxPool>,
     mut lights: ResMut<Sector0DynamicLights>,
     mut decals: ResMut<Sector0DecalStore>,
 ) {
+    let authoritative = state.as_deref().and_then(|s| s.environment.latest.as_ref());
+    let stamp = state.as_deref().map_or((0, None), |s| s.environment.stamp());
+    if *last != stamp {
+        *last = stamp;
+        pool.smoke_clouds.clear();
+        if let Some(snapshot) = authoritative {
+            pool.smoke_clouds.extend(snapshot.clouds.iter().map(ActiveSmokeCloud::from_snapshot));
+        }
+    }
     for ev in events.read() {
         match &ev.message {
             ServerMessage::ProjectileSpawn(p) => {
@@ -1007,7 +1018,9 @@ fn consume_server_vfx_events(
                 // `Sector0ClientMod.java:1640`, which only feeds `BlastWaveScheduler`).
             }
             ServerMessage::SmokeCloud(smoke) => {
-                super::smoke::receive(&mut pool.smoke_clouds, smoke);
+                if authoritative.is_none() || (cfg!(debug_assertions) && smoke.cloud_id >= 0x8000_0000) {
+                    super::smoke::receive(&mut pool.smoke_clouds, smoke);
+                }
             }
             ServerMessage::BlockDecalBatch(batch) => {
                 for d in &batch.decals {

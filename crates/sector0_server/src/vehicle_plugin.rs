@@ -1219,6 +1219,17 @@ impl Plugin for Sector0VehiclePlugin {
             sub_app.init_resource::<NextIds>();
             sub_app.init_resource::<VehicleIndex>();
             sub_app.init_resource::<SmokeClouds>();
+            sub_app.init_resource::<crate::net_bridge::environment::EnvironmentClock>();
+            #[cfg(debug_assertions)]
+            if crate::qa_local::Config::from_env().clouds > 0 {
+                sub_app.add_systems(
+                    FixedUpdate,
+                    crate::qa_local::preview
+                        .in_set(TickSet::Simulate)
+                        .after(clamp_seated_players)
+                        .before(step_smoke_clouds),
+                );
+            }
             sub_app.add_systems(
                 FixedPreUpdate,
                 filter_seated_player_inbound_packets
@@ -1239,6 +1250,7 @@ impl Plugin for Sector0VehiclePlugin {
                     step_vehicles,
                     clamp_seated_players,
                     step_smoke_clouds,
+                    crate::net_bridge::environment::publish,
                     step_tactical_intel,
                 )
                     .chain()
