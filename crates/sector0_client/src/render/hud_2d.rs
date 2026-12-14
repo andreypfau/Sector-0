@@ -2467,6 +2467,7 @@ fn draw_infantry_hud_2d(
     }
 
     let panel_top = foot_panel::draw(b, st, w, h);
+    let toast_y = (panel_top - 34.).min(h - 74.);
 
     // Keep progress visible when the inspection panel is closed.
     let zone_names = [
@@ -2482,7 +2483,9 @@ fn draw_infantry_hud_2d(
         .infantry_med_motion
         .filter(|_| !st.infantry_med_inspect_open)
     {
-        let y = cy + 52.;
+        let toast = st.infantry_toast.as_ref().is_some_and(|t| t.2 > 0.01);
+        let occupied = u8::from(toast) + u8::from(st.infantry_mounted_ads);
+        let y = (toast_y - 32. * f32::from(occupied)).max(0.);
         b.rect(cx - 74., y, 148., 24., [0.035, 0.048, 0.043, 0.76 * alpha]);
         b.rect(
             cx - 74.,
@@ -2611,7 +2614,6 @@ fn draw_infantry_hud_2d(
     }
 
     // 4. `[ MOUNT ]` chip when weapon is stabilized on cover & ADS.
-    let toast_y = (panel_top - 34.).min(h - 74.);
     if st.infantry_mounted_ads {
         let txt = "[ MOUNT ]";
         let mw = txt.chars().count() as f32 * 10.0 + 18.0;
@@ -2887,6 +2889,34 @@ mod tests {
         assert!(glyph_index('я').is_some());
         assert!(glyph_index('Ё').is_some());
         assert!(glyph_index('°').is_some());
+    }
+
+    #[test]
+    fn treatment_chip_keeps_the_character_clear_and_leaves_room_for_toasts() {
+        for alpha in [0., 0.5, 1.] {
+            let mut foot = hotbar::FootHud::visible();
+            foot.alpha = alpha;
+            let mut state = ExtractedHudState {
+                foot: Some(foot),
+                player_connected: true,
+                infantry_med_motion: Some((6, 0.54, 1.)),
+                ..Default::default()
+            };
+            let top = |st: &ExtractedHudState| {
+                let (vertices, _) =
+                    build_vehicle_hud_vertices(st, 1280., 720., None, [0; 3], false, false, false);
+                vertices
+                    .iter()
+                    .filter(|v| v.color == [0.035, 0.048, 0.043, 0.76])
+                    .map(|v| v.pos_px[1])
+                    .reduce(f32::min)
+                    .expect("progress panel")
+            };
+            let y = top(&state);
+            assert!(y > 0.67 * 720. && y + 24. < 695., "{y}");
+            state.infantry_toast = Some(("status".into(), [1.; 4], 1.));
+            assert!(top(&state) + 28. <= y);
+        }
     }
 
     #[test]

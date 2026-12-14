@@ -60,6 +60,18 @@ fn bend(root: Vec3, goal: Vec3, pole: Vec3) -> Limb {
 
 impl TreatmentMotion {
     pub fn sample(self, crouching: f32, prone: f32, slim: bool) -> TreatmentPose {
+        self.sample_in_space(crouching, prone, slim, 0.)
+    }
+
+    /// Fold the hips back and bring the knee up when a wall blocks the
+    /// usual forward bend. Limit the goals before solving either joint.
+    pub fn sample_in_space(
+        self,
+        crouching: f32,
+        prone: f32,
+        slim: bool,
+        wall: f32,
+    ) -> TreatmentPose {
         use BodyZone::*;
         use MedItemKind::*;
         let t = unit(self.progress);
@@ -92,19 +104,29 @@ impl TreatmentMotion {
             0.753 - 0.19 * crouch - 0.21 * lower * (1. - crouch),
             0.11 * crouch + 0.12 * lower,
         );
-        let pelvis = hip.lerp(Vec3::new(0., 0.19, 0.38), prone);
+        let tuck = unit(wall);
+        let folded = if legs {
+            Vec3::new(hip.x, 0.45 - 0.04 * crouch, 0.39)
+        } else {
+            Vec3::new(hip.x, hip.y.min(0.65), 0.31)
+        };
+        let pelvis = hip
+            .lerp(folded, tuck)
+            .lerp(Vec3::new(0., 0.19, 0.38), prone);
         let lean = -0.07 - 0.16 * crouch - lower * (0.95 - 0.12 * crouch);
+        let lean = lean + ((if legs { -0.23 } else { -0.12 }) - lean) * tuck;
         let spine = Quat::from_rotation_x(lean + (-1.47 - lean) * prone);
         let neck = pelvis + spine * Vec3::Y * 0.75;
-        let look = Quat::from_rotation_x(-0.2 - 0.6 * lower - 0.55 * prone);
+        let look = Quat::from_rotation_x(-0.2 - (0.6 - 0.32 * tuck) * lower - 0.55 * prone);
         let foot = |x: f32| {
             let forward = if x == side && legs { 0.29 } else { 0. };
-            let goal =
-                Vec3::new(0.14 * x, 0.014, -forward).lerp(Vec3::new(0.18 * x, 0.14, 1.095), prone);
+            let goal = Vec3::new(0.14 * x, 0.014, -forward)
+                .lerp(Vec3::new(0.14 * x, 0.014 + forward * 0.46, 0.05), tuck)
+                .lerp(Vec3::new(0.18 * x, 0.14, 1.095), prone);
             bend(
                 pelvis + Vec3::X * (0.125 * x),
                 goal,
-                Vec3::NEG_Z.lerp(Vec3::new(x, -0.1, 0.), prone),
+                Vec3::new(x * 0.36 * tuck, 0., -1.).lerp(Vec3::new(x, -0.1, 0.), prone),
             )
         };
         let right_leg = foot(1.);
@@ -152,6 +174,8 @@ impl TreatmentMotion {
                 };
                 neck + Vec3::new(0.165 * x, lift + 0.048 * s * x, -0.28 - 0.04 * c * x)
             };
+            let mut goal = goal;
+            goal.z = goal.z.max(-0.98 + 0.9 * tuck);
             // Prone elbows stay in front of the chest and above the ground.
             let low = neck
                 + Vec3::new(
@@ -183,6 +207,30 @@ impl TreatmentMotion {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn close_wall_keeps_head_knees_and_hands_out_of_the_stone() {
+        for zone in [
+            BodyZone::RightLeg,
+            BodyZone::LeftLeg,
+            BodyZone::LeftArm,
+            BodyZone::RightArm,
+        ] {
+            for i in 0..=20 {
+                for crouch in [0., 1.] {
+                    let motion = action(zone, i as f32 / 20.);
+                    let p = motion.sample_in_space(crouch, 0., false, 1.);
+                    let head = p.neck + p.look * Vec3::new(0., 0.215, -0.01);
+                    assert!(head.z >= 0.06, "head {head:?} {zone:?}");
+                    for arm in [p.left, p.right, p.left_leg, p.right_leg] {
+                        assert!(arm.mid.z >= -0.12 && arm.tip.z >= -0.12, "{zone:?} {arm:?}");
+                        assert!((arm.mid.distance(arm.tip) - 0.375).abs() < 0.0001);
+                        assert!((arm.mid.distance(arm.root) - 0.375).abs() < 0.0001);
+                    }
+                }
+            }
+        }
+    }
+
     fn action(zone: BodyZone, t: f32) -> TreatmentMotion {
         TreatmentMotion {
             zone,

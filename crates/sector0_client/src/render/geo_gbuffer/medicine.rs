@@ -52,6 +52,58 @@ pub(super) fn load_clips(dir: &Path, id: &str) -> WeaponAnimSet {
         .unwrap_or_default()
 }
 
+/// Probe the loaded cells in the swept space in front of the chest. Keep
+/// world coordinates in f64 until the small relative offset is known.
+pub(super) fn wall_weight(
+    feet: glam::DVec3,
+    yaw: f32,
+    terrain: Option<(
+        &mcrs_minecraft_client_world::column_store::ColumnStore,
+        &mcrs_minecraft_block::definition::Blocks,
+    )>,
+) -> f32 {
+    let Some((columns, blocks)) = terrain else {
+        return 0.;
+    };
+    front_obstruction(feet, yaw, |x, y, z| {
+        crate::infantry::control::is_solid_voxel(columns, blocks, x, y, z)
+    })
+}
+
+fn front_obstruction(feet: glam::DVec3, yaw: f32, solid: impl Fn(i32, i32, i32) -> bool) -> f32 {
+    let forward = (Quat::from_rotation_y(yaw) * Vec3::NEG_Z).as_dvec3();
+    let mut weight = 0_f32;
+    for x in (feet.x - 1.2).floor() as i32..=(feet.x + 1.2).floor() as i32 {
+        for z in (feet.z - 1.2).floor() as i32..=(feet.z + 1.2).floor() as i32 {
+            let corner = glam::DVec3::new(f64::from(x), feet.y, f64::from(z));
+            let offset = corner - feet;
+            let near =
+                offset.max(glam::DVec3::ZERO) + (offset + glam::DVec3::ONE).min(glam::DVec3::ZERO);
+            let d = near.length();
+            let ahead = near.dot(forward);
+            if d >= 1.18 || ahead <= 0.1 * d {
+                continue;
+            }
+            // A continuous wall beside the player must not count as a
+            // sequence of protruding corners when walking parallel to it.
+            let side = forward.cross(glam::DVec3::Y);
+            let edge = (offset + glam::DVec3::splat(0.5)).dot(side).abs()
+                - 0.5 * (side.x.abs() + side.z.abs());
+            let factor = ((1.18 - d) / 0.72).clamp(0., 1.)
+                * ((ahead / d - 0.1) / 0.55).clamp(0., 1.)
+                * ((0.3 - edge) / 0.12).clamp(0., 1.);
+            if factor as f32 > weight
+                && [0.42, 1.2, 1.59]
+                    .into_iter()
+                    .any(|dy| solid(x, (feet.y + dy).floor() as i32, z))
+            {
+                weight = factor as f32;
+            }
+        }
+    }
+    weight
+}
+
 pub(super) fn for_entity(
     world: &crate::protocol_bridge::Sector0ClientWorldState,
     id: u32,
@@ -173,7 +225,9 @@ impl Action {
     pub fn solve(self, mut p: Pose, slim: bool) -> (avatar::Palette, Mat4) {
         p.free_hand = None;
         let mut body = pose::unarmed(p, slim);
-        let a = self.motion.sample(p.crouch, p.prone, slim);
+        let a = self
+            .motion
+            .sample_in_space(p.crouch, p.prone, slim, p.treatment_wall);
         let head = a.neck + a.look * Vec3::new(0., 0.215, -0.01);
         let mut goal = body;
         goal[0] = avatar::frame(head + a.look * Vec3::Y * 0.25, a.look);
@@ -319,6 +373,21 @@ pub(super) fn layer_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wall_probe_respects_facing_and_ignores_the_floor() {
+        let wall = |z: f64, yaw| {
+            front_obstruction(glam::DVec3::new(0.5, -60., z), yaw, |_, y, z| {
+                y < -60 || z == 25
+            })
+        };
+        let toward = std::f32::consts::PI;
+        assert_eq!(wall(24.62, toward), 1.);
+        assert_eq!(wall(24.62, 0.), 0.);
+        assert_eq!(wall(24.62, toward / 2.), 0.);
+        assert!((0.2..0.8).contains(&wall(24.2, toward)));
+        assert_eq!(wall(23.8, toward), 0.);
+    }
+
     #[test]
     fn bandage_core_stays_in_the_working_hand_through_wrap_and_release() {
         for slim in [false, true] {

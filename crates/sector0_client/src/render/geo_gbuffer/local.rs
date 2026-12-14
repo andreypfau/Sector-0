@@ -58,6 +58,8 @@ pub(super) fn animate(
     mut arena: ResMut<SlotArena>,
     assets: Option<Res<EntityAssets>>,
     world: Res<Sector0ClientWorldState>,
+    columns: Option<Res<mcrs_minecraft_client_world::column_store::ColumnStore>>,
+    blocks: Option<Res<mcrs_minecraft_block::definition::Blocks>>,
     inf: Res<InfantryControlState>,
     catalog: Res<ClientWeaponCatalog>,
     vehicle: Option<Res<VehicleControlState>>,
@@ -200,6 +202,13 @@ pub(super) fn animate(
     p.device_time = time.elapsed_secs();
     p.item = inf.using.filter(|u| u.accepted);
     p.treatment = treatment;
+    p.treatment_wall = treatment.map_or(0., |_| {
+        super::medicine::wall_weight(
+            body.pos,
+            body.yaw,
+            columns.as_deref().zip(blocks.as_deref()),
+        )
+    });
     p.dressings = super::medicine::dressings(&world, id);
     p.roll = inf.roll;
     let vm = inf.viewmodel_pose;

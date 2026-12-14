@@ -73,6 +73,7 @@ pub(super) struct Pose {
     pub device_time: f32,
     pub item: Option<crate::infantry::item_use::Use>,
     pub treatment: Option<super::medicine::Action>,
+    pub treatment_wall: f32,
     pub dressings: [u8; 7],
     /// Camera-relative rest target in model space, only for the free right arm.
     pub free_hand: Option<glam::Vec3>,
@@ -373,6 +374,9 @@ impl Rig {
         let dy = (motion.current.yaw - motion.previous.yaw + 180.).rem_euclid(360.) - 180.;
         let yaw = std::f32::consts::PI - (motion.previous.yaw + dy * partial).to_radians();
         self.feet.update(p, pos, yaw, speed, dt);
+        p.treatment_wall = p
+            .treatment
+            .map_or(0., |_| super::medicine::wall_weight(pos, yaw, terrain));
         let duration = sector0_protocol::parkour::Move::from_body_action(p.action).map(|kind| {
             let kg = world
                 .player_gear
