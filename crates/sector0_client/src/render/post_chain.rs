@@ -62,7 +62,7 @@ struct PostFinalUniforms {
     camera_world_y_time: [f32; 4],
     camera_offset_pad: [f32; 4],
     sun_screen_dir: [f32; 4],
-    fog_color_density: [f32; 4],
+    feed_horizon: [f32; 4],
     weather_combat: [f32; 4],
     status_fx: [f32; 4],
     optics_flags: [u32; 4],
@@ -97,6 +97,7 @@ pub(crate) struct ExtractedPostFrame {
     cam_world_y: f32,
     time_sec: f32,
     world_shown: bool,
+    view_distance_chunks: f32,
     strategic_map_active: bool,
     feed: [f32; 4],
     medical: [[f32; 4]; 2],
@@ -280,6 +281,9 @@ fn extract_post_frame(
     if let Some(cfg) = main.get_resource::<Sector0RenderConfig>() {
         extracted.config = *cfg;
     }
+    extracted.view_distance_chunks = main
+        .get_resource::<mcrs_minecraft_client_world::player_view::RequestedViewDistance>()
+        .map_or(16., |d| f32::from(d.0));
     extracted.feed = [0.0; 4];
     extracted.medical = [[0.0; 4]; 2];
     let mut has_medical = false;
@@ -836,27 +840,16 @@ pub(super) fn run_post_chain(
         frame_view.camera_offset.z,
     );
 
-    let (sun_dir, day_factor, fog_rgb) = if let Some(sky) = sky.as_deref() {
+    let (sun_dir, day_factor) = if let Some(sky) = sky.as_deref() {
         let d = compute_sky_light_dir(Some(sky));
         let day = if !extracted.config.optics.is_active() {
             super::atmosphere::field_daylight(sky.uniform.angles[0], sky.uniform.sky_light[3])
         } else {
             super::atmosphere::daylight(sky.uniform.angles[0])
         };
-        let clamp_f = |v: f32, lo: f32, hi: f32, fb: f32| {
-            if v.is_finite() { v.clamp(lo, hi) } else { fb }
-        };
-        (
-            d,
-            day,
-            [
-                clamp_f(sky.uniform.fog[0], 0.05, 1.0, 0.52),
-                clamp_f(sky.uniform.fog[1], 0.06, 1.0, 0.68),
-                clamp_f(sky.uniform.fog[2], 0.08, 1.0, 0.86),
-            ],
-        )
+        (d, day)
     } else {
-        (compute_sky_light_dir(None), 1.0, [0.52, 0.68, 0.86])
+        (compute_sky_light_dir(None), 1.0)
     };
 
     let sun_clip = clip_from_rel * (cam_off + sun_dir * 400.0).extend(1.0);
@@ -927,7 +920,7 @@ pub(super) fn run_post_chain(
                 0.0
             },
         ],
-        fog_color_density: [fog_rgb[0], fog_rgb[1], fog_rgb[2], 0.0032],
+        feed_horizon: super::hdr_lighting::feed_horizon(extracted.view_distance_chunks),
         weather_combat: [
             extracted.atm.rain_level,
             extracted.atm.combat_haze,

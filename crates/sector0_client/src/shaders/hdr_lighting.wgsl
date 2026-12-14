@@ -147,15 +147,20 @@ fn eval_sun_shadow(world_pos: vec3<f32>, n: vec3<f32>, dist_cam: f32, rot_angle:
     let fade = smoothstep(outer_radius * 0.76, outer_radius * 0.95, dist_cam);
 
     if (dist_cam < c0_r * 0.92) {
+        // Match the near kernel's world-space footprint to the far kernel
+        // before the low-resolution silhouette takes over. A narrow blend of
+        // mismatched edges reads as two separate moving shadows.
+        let blend = select(0.0, smoothstep(c0_r * 0.50, c0_r * 0.92, dist_cam), cascades >= 1.5);
+        let kernel = mix(texel, min(outer_filter * (c1_r / c0_r), texel * 4.0), blend);
         let s0 = sample_shadow_tile(
             shadow_u.sun_vp[0],
             shadow_u.tile_uv_bounds[0],
             world_pos + normal_bias_c0,
             bias_c0,
-            texel,
+            kernel,
             rot_angle,
         );
-        if (cascades >= 1.5 && dist_cam > c0_r * 0.72) {
+        if (blend > 0.0) {
             let s1 = sample_shadow_tile(
                 shadow_u.sun_vp[1],
                 shadow_u.tile_uv_bounds[1],
@@ -164,7 +169,6 @@ fn eval_sun_shadow(world_pos: vec3<f32>, n: vec3<f32>, dist_cam: f32, rot_angle:
                 outer_filter,
                 rot_angle,
             );
-            let blend = smoothstep(c0_r * 0.72, c0_r * 0.92, dist_cam);
             return mix(s0, mix(s1, 1.0, fade), blend);
         }
         if (cascades < 1.5) {

@@ -28,6 +28,12 @@ struct HdrLightingUniforms {
     feed_horizon: [f32; 4],
 }
 
+/// Fade before the rectangular edge of the streamed world in either palette.
+pub(super) fn feed_horizon(chunks: f32) -> [f32; 4] {
+    let range = chunks.max(2.0) * 16.0;
+    [range * 0.62, range * 0.94, 0.0, 0.0]
+}
+
 /// Full-resolution linear `Rgba16Float` HDR scene buffer produced by `hdr_lighting` and consumed
 /// by `decal_pass`, `water_pass`, `vfx_pass`, and `post_chain`.
 #[derive(Resource)]
@@ -459,8 +465,7 @@ pub(crate) fn run_hdr_lighting(
         sky_ambient: [sky_amb[0], sky_amb[1], sky_amb[2], env.wetness],
         fog_color_density: [fog_rgb[0], fog_rgb[1], fog_rgb[2], fog_density],
         feed_horizon: if env.live_feed && fog_density > 0.0 {
-            let range = env.view_distance_chunks.max(2.0) * 16.0;
-            [range * 0.62, range * 0.94, 0.0, 0.0]
+            feed_horizon(env.view_distance_chunks)
         } else {
             [0.0; 4]
         },

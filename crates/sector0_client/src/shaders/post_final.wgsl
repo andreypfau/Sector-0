@@ -3,7 +3,7 @@ struct PostFinalUniforms {
     camera_world_y_time: vec4<f32>, // x = cam_world_y, y = ground_mist_base_y, z = time_sec, w = day_factor
     camera_offset_pad: vec4<f32>,   // xyz = camera_offset, w = input_is_hdr (1.0 or 0.0)
     sun_screen_dir: vec4<f32>,      // xy = sun_screen_uv, z = sun_vis (0..1), w = godrays_strength
-    fog_color_density: vec4<f32>,   // rgb = linear fog horizon tint, w = fog_strength
+    feed_horizon: vec4<f32>,        // xy = horizontal fade interval in blocks
     weather_combat: vec4<f32>,      // x = rain, y = combat_haze, z = blast_dust_veil, w = bloom_strength
     status_fx: vec4<f32>,           // x = concussion, y = medical_desat, z = uav_signal, w = scope_dof
     optics_flags: vec4<u32>,        // x = optics_mode (0=none,1=flir_w,2=flir_b,3=nvg), y = bit0:enable_atm | bit1:strategic_map, z = vp_w, w = vp_h
@@ -93,10 +93,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let rev_depth = textureLoad(depth_tex, px, 0);
 
     var dist_m = 2048.0;
+    var horizontal_m = 2048.0;
     var world_y = u.camera_world_y_time.x;
     if (rev_depth > 0.000001) {
         let wp = unproject_relative(sensor_uv, rev_depth);
         dist_m = length(wp - u.camera_offset_pad.xyz);
+        horizontal_m = length(wp.xz - u.camera_offset_pad.xz);
         world_y = u.camera_world_y_time.x + (wp.y - u.camera_offset_pad.y);
     }
     // 1.25 m foreground weapon/scope guard + HDR alpha tag (>2.0) written by 1P viewmodel pass.
@@ -220,6 +222,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let sky_cold = select(0.03, 0.12 + luma * 0.20, rev_depth > 0.000001);
         let emissive_heat = clamp((dot(color, vec3<f32>(0.33)) - 1.1) * 0.5, 0.0, 1.0);
         var thermal = max(max(geo_heat, vanilla_entity_heat), max(mix(0.45, sky_cold, smoke_trans), emissive_heat));
+        // Visible-light fog is bypassed in this palette. Match its horizontal
+        // footprint without dimming a high camera looking straight down.
+        if (u.feed.x > 0.5) {
+            let fade = smoothstep(u.feed_horizon.x, u.feed_horizon.y, horizontal_m);
+            thermal = mix(thermal, 0.03, fade);
+        }
         let noise = (hash21(in.pos.xy + vec2<f32>(u.camera_world_y_time.z * 60.0, 1.0)) - 0.5) * 0.022;
         let scan = sin(in.pos.y * 1.5) * 0.012;
         thermal = clamp(thermal + noise + scan, 0.0, 1.0);
