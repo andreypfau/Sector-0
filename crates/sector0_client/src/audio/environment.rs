@@ -296,8 +296,11 @@ impl Bus {
 
     pub fn local_contact(&mut self, path: &str) -> Option<&mut TrackHandle> {
         // Explicit allowlist: status feedback, UI and headset audio stay dry.
-        (path == "player/prone_drop.ogg" || path.starts_with("player/crawl_"))
-            .then_some(&mut self.movement)
+        (path == "player/prone_drop.ogg"
+            || path.starts_with("player/crawl_")
+            || path.starts_with("player/mantle_grab_")
+            || path.starts_with("player/land_heavy_"))
+        .then_some(&mut self.movement)
     }
 
     fn dsp_us(&mut self) -> f32 {
@@ -527,10 +530,11 @@ mod tests {
             bus.profile(profile);
             builder = bus.route(builder, continuous);
         }
-        let clip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        let local = room.is_some() && bus.local_contact(clip).is_some();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../client/src/main/resources/assets/sector0/sounds")
             .join(clip);
-        let mut data = StaticSoundData::from_file(clip)
+        let mut data = StaticSoundData::from_file(path)
             .unwrap()
             .volume(Decibels(if changes.is_empty() { 0. } else { -9. }));
         if !changes.is_empty() {
@@ -543,7 +547,11 @@ mod tests {
             renderer.on_start_processing();
             renderer.process(&mut [0.; 960], 2);
         }
-        manager.add_sub_track(builder).unwrap().play(data).unwrap();
+        if local {
+            bus.local_contact(clip).unwrap().play(data).unwrap();
+        } else {
+            manager.add_sub_track(builder).unwrap().play(data).unwrap();
+        }
         let renderer = manager.backend_mut().0.as_mut().unwrap();
         let mut samples = Vec::new();
         let mut peak_us = 0_f32;
@@ -624,6 +632,38 @@ mod tests {
     }
 
     #[test]
+    fn recorded_grab_has_a_side_return_in_an_alley_and_a_longer_tail_in_a_hall() {
+        let clip = "player/mantle_grab_1.ogg";
+        let (dry, _) = render(clip, None, false, &[]);
+        let capture = |name: &str, profile: Room| {
+            let (mix, _) = render(clip, Some(profile), false, &[]);
+            if let Some(dir) = std::env::var_os("SECTOR0_QA_AUDIO_DIR") {
+                std::fs::write(
+                    std::path::Path::new(&dir).join(format!("grab_{name}.f32le")),
+                    mix.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>(),
+                )
+                .unwrap();
+            }
+            mix.iter().zip(&dry).map(|(a, b)| a - b).collect::<Vec<_>>()
+        };
+        let field = capture("field", probe(EAR, 0., |_| None));
+        assert!(field.iter().all(|&x| x == 0.));
+        let side = capture("wall", probe(EAR, 0., |p| (p.x == -4).then_some("stone")));
+        let alley = capture(
+            "alley",
+            probe(EAR, 0., |p| (p.x == -4 || p.x == 8).then_some("stone")),
+        );
+        let energy = |pcm: &[f32], ear| pcm.iter().skip(ear).step_by(2).map(|s| s * s).sum::<f32>();
+        assert!(energy(&side, 1) > 3. * energy(&side, 0));
+        assert!(energy(&alley, 0) > 3. * energy(&side, 0));
+        let small = capture("room", enclosed(3, "stone"));
+        let hall = capture("hangar", enclosed(12, "stone"));
+        // The last second is mixer decay after the recorded clip has ended.
+        let late = |mix: &[f32]| mix.iter().rev().take(76_800).map(|s| s * s).sum::<f32>();
+        assert!(late(&small) > 0. && late(&hall) > 2. * late(&small));
+    }
+
+    #[test]
     fn doorway_crossfade_preserves_the_loop_and_yaw_swaps_the_reflected_energy() {
         let clip = rotor_clip("mavic_3t");
         let field = probe(EAR, 0., |_| None);
@@ -657,7 +697,14 @@ mod tests {
     fn only_world_contacts_use_the_extra_movement_track() {
         let mut manager = AudioManager::<Capture>::new(AudioManagerSettings::default()).unwrap();
         let mut bus = Bus::install(&mut manager).unwrap();
-        for path in ["player/crawl_dirt_1.ogg", "player/prone_drop.ogg"] {
+        for path in [
+            "player/crawl_dirt_1.ogg",
+            "player/prone_drop.ogg",
+            "player/mantle_grab_1.ogg",
+            "player/mantle_grab_2.ogg",
+            "player/mantle_grab_3.ogg",
+            "player/land_heavy_1.ogg",
+        ] {
             assert!(bus.local_contact(path).is_some());
         }
         for path in [
@@ -665,6 +712,8 @@ mod tests {
             "ui/spot_hit.ogg",
             "radio/button_press.ogg",
             "player/feedback/helmet_ring.ogg",
+            "player/voice/exertion_breath_1.ogg",
+            "player/climb_heave_1.ogg",
         ] {
             assert!(bus.local_contact(path).is_none());
         }
