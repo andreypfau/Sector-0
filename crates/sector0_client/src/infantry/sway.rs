@@ -4,10 +4,20 @@ pub struct LookLag {
     previous: Option<[f32; 2]>,
     offset: [f32; 2],
     velocity: [f32; 2],
+    bank_deg: f32,
+    bank_velocity: f32,
 }
 
 impl LookLag {
+    pub(super) fn bank(&self) -> f32 {
+        self.bank_deg
+    }
+
     pub(super) fn update(&mut self, current: Option<[f32; 2]>, dt: f32) -> [f32; 2] {
+        self.follow(current, dt, [5.85, 4.55])
+    }
+
+    fn follow(&mut self, current: Option<[f32; 2]>, dt: f32, limits: [f32; 2]) -> [f32; 2] {
         let Some(angles) = current.filter(|a| a.iter().all(|v| v.is_finite())) else {
             *self = Self::default();
             return [0.; 2];
@@ -23,23 +33,40 @@ impl LookLag {
         {
             self.offset = [0.; 2];
             self.velocity = [0.; 2];
+            self.bank_deg = 0.;
+            self.bank_velocity = 0.;
             return self.offset;
         }
-        // Exact solution of a critically damped spring with constant target
-        // over dt. Slow turns have half the old central slope. Only very fast
-        // turns approach the extended visual limit.
-        let omega = 28.0_f32;
-        let decay = (-omega * dt).exp();
-        for (i, max) in [5.85_f32, 4.55].into_iter().enumerate() {
-            let target = -max * (delta[i] / (dt * 395.)).tanh();
-            let x = self.offset[i] - target;
-            let v = self.velocity[i] + omega * x;
-            self.offset[i] = target + (x + v * dt) * decay;
-            self.velocity[i] = (self.velocity[i] - omega * v * dt) * decay;
+        // Default input is 0.15 degrees per unit. The old linear response was
+        // 0.045 / 0.15 / 10 = 0.03 seconds. Both axes now start at half that slope.
+        let speed = delta.map(|d| d / dt);
+        for (i, limit) in limits.into_iter().enumerate() {
+            let target = -limit * (speed[i] * 0.015 / limit).tanh();
+            damp(&mut self.offset[i], &mut self.velocity[i], target, 28., dt);
         }
+        // Keep a small, slower bank independent from the lateral travel.
+        damp(
+            &mut self.bank_deg,
+            &mut self.bank_velocity,
+            0.85 * (speed[0] / 480.).tanh(),
+            18.,
+            dt,
+        );
         self.offset
     }
 }
+
+/// Exact critically damped step for a constant target across one frame.
+fn damp(position: &mut f32, velocity: &mut f32, target: f32, omega: f32, dt: f32) {
+    let decay = (-omega * dt).exp();
+    let x = *position - target;
+    let v = *velocity + omega * x;
+    *position = target + (x + v * dt) * decay;
+    *velocity = (*velocity - omega * v * dt) * decay;
+}
+
+#[cfg(test)]
+mod replay;
 
 #[cfg(test)]
 mod tests {
@@ -89,6 +116,21 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn roll_is_independently_damped_and_cuts_forget_all_axes() {
+        let mut lag = LookLag::default();
+        for n in 0..=24 {
+            lag.update(Some([n as f32 * 12., 0.]), 1. / 60.);
+        }
+        let bank = lag.bank();
+        assert!((0.55..=0.9).contains(&bank));
+        let [yaw, _] = lag.update(Some([288., 0.]), 0.1);
+        assert!(lag.bank() / bank > yaw.abs() / 5.85);
+        assert_eq!(lag.update(None, 0.01), [0., 0.]);
+        assert_eq!(lag.bank(), 0.);
+        assert_eq!(lag.update(Some([307., 12.]), 0.01), [0., 0.]);
+    }
+
     #[test]
     fn resets_on_lost_focus_and_camera_cuts() {
         let mut s = LookLag::default();

@@ -77,6 +77,10 @@ use crate::vehicle::control::{
 #[serde(tag = "op", rename_all = "snake_case")]
 enum QaCommand {
     State,
+    CameraSweep {
+        degrees_per_s: f32,
+        seconds: f32,
+    },
     /// Emulate focus changes on the local, offscreen QA window only.
     WindowFocus {
         focused: bool,
@@ -509,6 +513,7 @@ struct QaStateResponse {
     hotbar_slot: u8,
     hotbar_items: Vec<QaHotbarSlotSummary>,
     active_weapon_id: Option<String>,
+    held_lag_deg: [f32; 3],
     weapon_mag_count: u16,
     weapon_chamber: u8,
     weapon_reload_state: u8,
@@ -598,6 +603,29 @@ struct QaBridgeInbox {
     qa_shot_seq: u32,
     pending_key_releases: Vec<KeyCode>,
     pending_mouse_releases: Vec<MouseButton>,
+    sweep: Option<CameraSweep>,
+}
+
+/// Drive an offscreen camera every rendered frame, independent of the rate
+/// at which the test harness can ask for screenshots over TCP.
+struct CameraSweep {
+    speed: f32,
+    remaining: f32,
+}
+
+impl CameraSweep {
+    fn new(speed: f32, seconds: f32) -> Option<Self> {
+        (speed.abs() <= 1000. && (0.01..=5.).contains(&seconds)).then_some(Self {
+            speed,
+            remaining: seconds,
+        })
+    }
+
+    fn step(&mut self, dt: f32) -> f32 {
+        let span = dt.max(0.).min(self.remaining);
+        self.remaining -= span;
+        span * self.speed
+    }
 }
 
 #[derive(Resource)]
@@ -714,11 +742,13 @@ impl Plugin for Sector0QaBridgePlugin {
             qa_shot_seq: 1,
             pending_key_releases: Vec::new(),
             pending_mouse_releases: Vec::new(),
+            sweep: None,
         })
         .add_systems(
             Update,
             process_qa_requests
                 .before(crate::creative::select_group)
+                .before(crate::tactical::radio_ew::poll_radio_ew_controls)
                 .before(crate::vehicle::control::poll_vehicle_controls)
                 .before(crate::infantry::control::poll_infantry_controls)
                 .before(crate::tactical::uav::poll_uav_controls)
@@ -811,6 +841,16 @@ fn process_qa_requests(
     let vfx = &mut render.vfx;
     let atm = &mut render.atm;
     inbox.frames_rendered = inbox.frames_rendered.saturating_add(1);
+    if let Some(sweep) = &mut inbox.sweep {
+        let delta = sweep.step(time.delta_secs());
+        if let Some(mut ptf) = player_q.iter_mut().next() {
+            let yaw = (ptf.rotation.yaw() + delta + 180.).rem_euclid(360.) - 180.;
+            ptf.rotation = Rotation::new(yaw, ptf.rotation.pitch());
+        }
+        if sweep.remaining <= 0. {
+            inbox.sweep = None;
+        }
+    }
     for kc in inbox.pending_key_releases.drain(..) {
         extra.keys.release(kc);
     }
@@ -1041,6 +1081,11 @@ fn process_qa_requests(
                     hotbar_slot: infantry.selected_q.iter().next().map(|s| s.0).unwrap_or(0),
                     hotbar_items,
                     active_weapon_id: active_ws.map(|w| w.weapon_id.clone()),
+                    held_lag_deg: [
+                        infantry.inf.sway_lag_yaw_deg,
+                        infantry.inf.sway_lag_pitch_deg,
+                        infantry.inf.sway_lag_roll_deg,
+                    ],
                     weapon_mag_count: active_ws.map_or(0, |w| u16::from(w.mag_count)),
                     weapon_chamber: active_ws.map_or(0, |w| w.chamber_ammo_id),
                     weapon_reload_state: active_ws.map_or(0, |w| w.reload_state),
@@ -1720,6 +1765,19 @@ fn process_qa_requests(
                     });
                 }
                 r#"{"ok":true}"#.to_owned()
+            }
+            QaCommand::CameraSweep {
+                degrees_per_s,
+                seconds,
+            } => {
+                if extra.pose_probe.is_none() {
+                    qa_err("requires the local offscreen debug probe")
+                } else if let Some(sweep) = CameraSweep::new(degrees_per_s, seconds) {
+                    inbox.sweep = Some(sweep);
+                    r#"{"ok":true}"#.to_owned()
+                } else {
+                    qa_err("invalid sweep speed or duration")
+                }
             }
             QaCommand::WindowFocus { focused, restore } => {
                 if extra.pose_probe.is_none() {
@@ -2582,6 +2640,17 @@ fn process_qa_requests(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_sweep_ends_without_an_extra_frame() {
+        assert!(CameraSweep::new(f32::NAN, 1.).is_none());
+        assert!(CameraSweep::new(1., -1.).is_none());
+        assert!(CameraSweep::new(120., 60.).is_none());
+        let mut sweep = CameraSweep::new(-720., 0.125).unwrap();
+        assert_eq!(sweep.step(0.0625), -45.);
+        assert_eq!(sweep.step(0.125), -45.);
+        assert_eq!(sweep.step(0.125), 0.);
+    }
 
     #[test]
     fn focus_probe_requires_an_explicit_state() {

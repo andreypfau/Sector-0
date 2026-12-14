@@ -138,6 +138,7 @@ pub struct InfantryWorldParams<'w, 's> {
     menu: Option<Res<'w, crate::menu::Sector0MenuState>>,
     medical: Local<'s, MedicalInput>,
     focus: MessageReader<'w, 's, bevy::window::WindowFocused>,
+    camera_mode: Option<Res<'w, CameraMode>>,
     connections: Query<'w, 's, &'static mut ClientConnection>,
     joined: Query<'w, 's, &'static JoinedGame>,
 }
@@ -606,6 +607,7 @@ pub fn poll_infantry_controls(
             inf.last_reload_state = 0;
             inf.reload_elapsed_s = 0.;
             inf.last_weapon_id = ws.weapon_id.clone();
+            inf.reset_sway = true;
             inf.draw_elapsed_s = 0.0;
             let draw_sfx = if ws.weapon_id.starts_with("ak") {
                 "weapon/tarkov_ak_draw.ogg"
@@ -956,11 +958,26 @@ pub fn poll_infantry_controls(
         .player_q
         .iter()
         .next()
-        .filter(|_| interactive && focused && !local_dead)
+        .filter(|_| {
+            interactive
+                && focused
+                && !local_dead
+                && !modal
+                && active_ws.is_some()
+                && !inf.reset_sway
+                && inf.using.is_none()
+                && world.medical.held.is_none()
+                && world
+                    .camera_mode
+                    .as_deref()
+                    .is_none_or(|mode| *mode == CameraMode::FirstPerson)
+        })
         .map(|(tf, _)| [tf.rotation.yaw(), tf.rotation.pitch()]);
     let [yaw_lag, pitch_lag] = look_lag.update(look, time.delta_secs());
     inf.sway_lag_yaw_deg = yaw_lag;
     inf.sway_lag_pitch_deg = pitch_lag;
+    inf.sway_lag_roll_deg = look_lag.bank();
+    inf.reset_sway = false;
 
     let player_info = world.player_q.iter().next().map(|(ptf, lm)| {
         let on_ground = lm.is_none_or(|m| m.0.body.flags.on_ground);

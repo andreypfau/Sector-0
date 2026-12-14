@@ -150,7 +150,7 @@ pub struct QaInfantryPreview {
     /// Optional QA preview medical state for testing 7-zone Tarkov HUD.
     pub medical_override: Option<MedicalStateMsg>,
     /// Local post-processing preview. Never sent to the server.
-    pub medical_fx: Option<[[f32;4];2]>,
+    pub medical_fx: Option<[[f32; 4]; 2]>,
     pub force_ads: Option<bool>,
     pub force_tactical_mode: Option<u8>,
     pub force_stance: Option<PlayerStance>,
@@ -202,6 +202,8 @@ pub struct InfantryControlState {
     pub melee_elapsed_s: Option<f32>,
     pub sway_lag_yaw_deg: f32,
     pub sway_lag_pitch_deg: f32,
+    pub sway_lag_roll_deg: f32,
+    pub reset_sway: bool,
     pub walk_bob_phase: f32,
     pub breath_phase_s: f32,
     pub flinch_pitch_deg: f32,
@@ -267,6 +269,8 @@ impl Default for InfantryControlState {
             melee_elapsed_s: None,
             sway_lag_yaw_deg: 0.0,
             sway_lag_pitch_deg: 0.0,
+            sway_lag_roll_deg: 0.,
+            reset_sway: false,
             walk_bob_phase: 0.0,
             breath_phase_s: 0.0,
             flinch_pitch_deg: 0.0,
@@ -543,9 +547,11 @@ pub fn compute_viewmodel_pose(
     pos.y += by;
 
     let sway_scale = 1.0 - ads_t * 0.65;
-    rot.y += ctrl.sway_lag_yaw_deg * sway_scale;
-    rot.x += ctrl.sway_lag_pitch_deg * sway_scale;
-    rot.z -= ctrl.sway_lag_yaw_deg * 0.31 * sway_scale;
+    // Minecraft yaw/pitch are right/down positive. The camera-space
+    // mesh faces -Z, so convert both axes before applying the lag.
+    rot.y -= ctrl.sway_lag_yaw_deg * sway_scale;
+    rot.x -= ctrl.sway_lag_pitch_deg * sway_scale;
+    rot.z += ctrl.sway_lag_roll_deg * sway_scale;
     // Strafe roll lean + vertical jump/land lag.
     rot.z += ctrl.strafe_lean_deg * (1.0 - ads_t * 0.72);
     pos.y += ctrl.vertical_lag_m * (1.0 - ads_t * 0.65);
@@ -809,6 +815,7 @@ mod tests {
             ctrl.walk_bob_strength = 1.;
             ctrl.strafe_lean_deg = 2.8;
             ctrl.sway_lag_yaw_deg = 4.;
+            ctrl.sway_lag_roll_deg = 0.82;
             ctrl.vertical_lag_m = 0.032;
             for frame in 0..=48 {
                 ctrl.walk_bob_phase = frame as f32 * std::f32::consts::TAU / 48.;

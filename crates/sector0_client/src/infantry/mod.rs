@@ -23,6 +23,19 @@ pub struct Sector0InfantryPlugin {
     pub assets_root: Option<std::path::PathBuf>,
 }
 
+fn reset_sway_on_teleport(
+    event: On<
+        mcrs_minecraft_network::event::Received<
+            mcrs_minecraft_protocol_game::clientbound::ClientboundPlayerPosition,
+        >,
+    >,
+    mut state: ResMut<InfantryControlState>,
+) {
+    if event.packet().is_some() {
+        state.reset_sway = true;
+    }
+}
+
 impl Plugin for Sector0InfantryPlugin {
     fn build(&self, app: &mut App) {
         let root = self.assets_root.clone().unwrap_or_else(default_assets_root);
@@ -30,6 +43,7 @@ impl Plugin for Sector0InfantryPlugin {
 
         app.insert_resource(catalog)
             .init_resource::<InfantryControlState>()
+            .add_observer(reset_sway_on_teleport)
             .add_systems(
                 PreUpdate,
                 (camera::scale_zoom_input, control::reserve_inspection_digits)
