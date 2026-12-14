@@ -219,6 +219,33 @@ fn default_options_file() -> Option<PathBuf> {
         .map(|gd| gd.options_file())
 }
 
+fn qa_frame_interval(local_debug: bool, value: Option<&str>) -> std::time::Duration {
+    match value.and_then(|s| s.parse::<u64>().ok()) {
+        Some(rate @ (30 | 60 | 144)) if local_debug => {
+            std::time::Duration::from_nanos(1_000_000_000 / rate)
+        }
+        _ => offscreen::OFFSCREEN_FRAME,
+    }
+}
+
+#[test]
+fn frame_interval_override_only_accepts_local_qa_rates() {
+    for rate in [30_u32, 60, 144] {
+        let value = rate.to_string();
+        assert_eq!(
+            qa_frame_interval(true, Some(&value)).as_nanos(),
+            1_000_000_000 / u128::from(rate)
+        );
+        assert_eq!(
+            qa_frame_interval(false, Some(&value)),
+            offscreen::OFFSCREEN_FRAME
+        );
+    }
+    for value in [None, Some("0"), Some("abc"), Some("9999")] {
+        assert_eq!(qa_frame_interval(true, value), offscreen::OFFSCREEN_FRAME);
+    }
+}
+
 fn main() -> AppExit {
     let cli = CliArgs::parse();
     let server_addr = match cli.server.as_deref() {
@@ -319,11 +346,18 @@ fn main() -> AppExit {
             ..default()
         });
 
+    let local_debug = cfg!(debug_assertions)
+        && cli.offscreen.is_some()
+        && cli.qa_port.is_some()
+        && server_addr.is_some_and(|addr| addr.ip().is_loopback())
+        && std::env::var("SECTOR0_QA_POSE").as_deref() == Ok("1");
     if cli.offscreen.is_some() {
+        let interval =
+            qa_frame_interval(local_debug, std::env::var("SECTOR0_QA_FPS").ok().as_deref());
         app.add_plugins(
             defaults
                 .disable::<WinitPlugin>()
-                .add(ScheduleRunnerPlugin::run_loop(offscreen::OFFSCREEN_FRAME)),
+                .add(ScheduleRunnerPlugin::run_loop(interval)),
         );
     } else {
         app.add_plugins(defaults);
@@ -449,12 +483,7 @@ fn main() -> AppExit {
         ));
 
     if let Some(qa_port) = cli.qa_port {
-        if cfg!(debug_assertions)
-            && cli.offscreen.is_some()
-            && server_addr.is_some()
-            && initial_ip.is_loopback()
-            && std::env::var("SECTOR0_QA_POSE").as_deref() == Ok("1")
-        {
+        if local_debug {
             app.init_resource::<sector0_client::render::geo_gbuffer::PoseProbe>();
         }
         app.add_plugins(Sector0QaBridgePlugin { port: qa_port });

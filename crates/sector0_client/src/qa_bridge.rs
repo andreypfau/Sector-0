@@ -1,4 +1,6 @@
 mod frame_window;
+mod sway_replay;
+use sway_replay::SwayReplay;
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
@@ -77,6 +79,7 @@ use crate::vehicle::control::{
 #[serde(tag = "op", rename_all = "snake_case")]
 enum QaCommand {
     State,
+    SwayReplay,
     CameraSweep {
         degrees_per_s: f32,
         seconds: f32,
@@ -604,6 +607,7 @@ struct QaBridgeInbox {
     pending_key_releases: Vec<KeyCode>,
     pending_mouse_releases: Vec<MouseButton>,
     sweep: Option<CameraSweep>,
+    replay: Option<SwayReplay>,
 }
 
 /// Drive an offscreen camera every rendered frame, independent of the rate
@@ -743,6 +747,7 @@ impl Plugin for Sector0QaBridgePlugin {
             pending_key_releases: Vec::new(),
             pending_mouse_releases: Vec::new(),
             sweep: None,
+            replay: None,
         })
         .add_systems(
             Update,
@@ -841,6 +846,15 @@ fn process_qa_requests(
     let vfx = &mut render.vfx;
     let atm = &mut render.atm;
     inbox.frames_rendered = inbox.frames_rendered.saturating_add(1);
+    if let Some(trace) = &mut inbox.replay
+        && !trace.done()
+        && let Some(mut ptf) = player_q.iter_mut().next()
+    {
+        let lag = [infantry.inf.sway_lag_yaw_deg, infantry.inf.sway_lag_roll_deg];
+        let delta = trace.next(time.delta_secs(), lag);
+        let yaw = (ptf.rotation.yaw() + delta + 180.).rem_euclid(360.) - 180.;
+        ptf.rotation = Rotation::new(yaw, ptf.rotation.pitch());
+    }
     if let Some(sweep) = &mut inbox.sweep {
         let delta = sweep.step(time.delta_secs());
         if let Some(mut ptf) = player_q.iter_mut().next() {
@@ -1766,6 +1780,15 @@ fn process_qa_requests(
                 }
                 r#"{"ok":true}"#.to_owned()
             }
+            QaCommand::SwayReplay => {
+                if extra.pose_probe.is_none() {
+                    qa_err("requires the local offscreen debug probe")
+                } else {
+                    inbox.sweep = None;
+                    inbox.replay = Some(SwayReplay::default());
+                    r#"{"ok":true}"#.to_owned()
+                }
+            }
             QaCommand::CameraSweep {
                 degrees_per_s,
                 seconds,
@@ -1773,6 +1796,7 @@ fn process_qa_requests(
                 if extra.pose_probe.is_none() {
                     qa_err("requires the local offscreen debug probe")
                 } else if let Some(sweep) = CameraSweep::new(degrees_per_s, seconds) {
+                    inbox.replay = None;
                     inbox.sweep = Some(sweep);
                     r#"{"ok":true}"#.to_owned()
                 } else {
@@ -2033,6 +2057,7 @@ fn process_qa_requests(
                     "run": report,
                     "burst_ms": &inbox.burst_times_ms,
                     "capturing": inbox.burst.is_some(),
+                    "sway": inbox.replay.as_ref().map(|trace| &trace.rows),
                 }).to_string()
             }
             QaCommand::ResetFrameStats => {
@@ -2640,6 +2665,20 @@ fn process_qa_requests(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_integrates_across_the_turn_and_stops_once() {
+        for hz in [30, 60, 144] {
+            let mut trace = SwayReplay::default();
+            let mut total = 0.;
+            for _ in 0..5 * hz {
+                total += trace.next(1. / hz as f32, [0.; 2]);
+            }
+            assert!((total - 24_f32).abs() < 0.002);
+            assert!(trace.rows.len().abs_diff(4 * hz) <= 1);
+            assert!(trace.done());
+        }
+    }
 
     #[test]
     fn camera_sweep_ends_without_an_extra_frame() {
