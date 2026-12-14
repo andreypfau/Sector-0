@@ -120,6 +120,22 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     } else if (kind == 9u) {
         let q = (floor(p * 7.0) + vec2<f32>(0.5)) / 7.0;
         shape = 1.0 - smoothstep(0.06, 0.17, abs(length(q) - 0.80));
+    } else if (kind == 10u) {
+        // Pixel-art snowfall: blowing ground snow ribbon when soft_fade > 0.05, else crisp 6x6 voxel flake.
+        if (in.info.w > 0.05) {
+            let cell = (floor(in.uv * vec2<f32>(12.0, 4.0)) + vec2<f32>(0.5)) / vec2<f32>(12.0, 4.0);
+            let along = smoothstep(0.0, 0.28, cell.x) * smoothstep(1.0, 0.68, cell.x);
+            let across = 1.0 - smoothstep(0.20, 1.0, abs(cell.y - 0.5) * 2.0);
+            shape = round(clamp(along * across, 0.0, 1.0) * 4.0) / 4.0;
+        } else {
+            let cell = floor(in.uv * 6.0);
+            let dc = abs(cell - vec2<f32>(2.5, 2.5));
+            let manhattan = dc.x + dc.y;
+            let core = select(0.0, 1.0, manhattan <= 1.2);
+            let arms = select(0.0, 0.72, manhattan <= 2.2 && (dc.x <= 0.6 || dc.y <= 0.6));
+            shape = max(core, arms);
+            col = col * mix(0.86, 1.04, core);
+        }
     } else if (kind == 0u) {
         // Java-style pixelated 16x16 voxel-grain smoke puff (9 alpha steps, 7 top-left shade steps).
         let cell_uv = (floor(in.uv * 16.0) + vec2<f32>(0.5)) / 16.0;

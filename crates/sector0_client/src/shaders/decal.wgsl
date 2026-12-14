@@ -9,7 +9,7 @@ struct DecalInstanceGpu {
     inv_model: mat4x4<f32>,
     // xyz = color tint (linear), w = alpha
     color_alpha: vec4<f32>,
-    // x = kind (0=track, 1=scorch, 2=bullet_hole, 3=blood, 4=armor_hit), y = seed, zw = reserved
+    // x = kind (0=track, 1=scorch, 2=bullet_hole, 3=blood, 4=armor_hit, 5=snow_footprint), y = seed, zw = reserved
     info: vec4<f32>,
 };
 
@@ -98,6 +98,21 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (r > 0.42) {
             color = vec3<f32>(0.22, 0.20, 0.18);
         }
+    } else if (kind == 5u) {
+        // SnowFootprint: crisp 12x16 pixel-art left/right boot sole (+Z = toe forward).
+        let right = select(-1.0, 1.0, d.info.y >= 0.0);
+        let sx = select(1.0 - duv.x, duv.x, right > 0.0);
+        let gx = floor(sx * 12.0) / 12.0 - 0.5;
+        let gy = floor(duv.y * 16.0) / 16.0;
+        let heel = step(0.10, gy) * step(gy, 0.38) * step(abs(gx + 0.02), 0.25);
+        let arch = step(0.38, gy) * step(gy, 0.52) * step(abs(gx - 0.04), 0.17);
+        let fore = step(0.52, gy) * step(gy, 0.80) * step(abs(gx), 0.29);
+        let toe = step(0.80, gy) * step(gy, 0.92) * step(abs(gx + 0.02), 0.19);
+        let sole = clamp(heel + arch + fore + toe, 0.0, 1.0);
+        let tread = 0.82 + 0.18 * step(0.5, fract(gy * 8.0));
+        let depth = mix(0.76, 1.0, sole * tread);
+        mask = sole * depth;
+        color = color * mix(0.85, 1.08, 1.0 - gy * 0.35);
     } else {
         // BloodDecal: pixelated organic splatter.
         let n = hash2(q * 16.0 + vec2<f32>(d.info.y, 3.0));

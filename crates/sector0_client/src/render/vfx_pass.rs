@@ -48,6 +48,7 @@ pub enum ParticleKind {
     Rain = 7,
     Splash = 8,
     Ripple = 9,
+    Snow = 10,
 }
 
 #[derive(Clone, Debug)]
@@ -1941,6 +1942,11 @@ pub(crate) fn run_vfx_pass(
         };
         let axis_len = match p.kind {
             ParticleKind::Rain => [p.vel[0], -1.0, p.vel[2], p.vel[1]],
+            ParticleKind::Snow if p.soft_fade > 0.05 => {
+                let dir = Vec3::from_array(p.vel).normalize_or(Vec3::new(0.8, -0.04, 0.6));
+                let half_len = p.grow_rate.clamp(0.20, 0.70);
+                [dir.x, dir.y, dir.z, half_len]
+            }
             ParticleKind::Tracer => {
                 let v = Vec3::from_array(p.vel);
                 let len = v.length().clamp(0.25, 6.0);
@@ -1976,7 +1982,7 @@ pub(crate) fn run_vfx_pass(
         };
         let tint = if matches!(
             p.kind,
-            ParticleKind::Rain | ParticleKind::Ripple | ParticleKind::Splash
+            ParticleKind::Rain | ParticleKind::Ripple | ParticleKind::Splash | ParticleKind::Snow
         ) {
             (0.055 + 0.945 * daylight) * if flir_active { 0.18 } else { 1. }
         } else {
@@ -1998,7 +2004,8 @@ pub(crate) fn run_vfx_pass(
             ParticleKind::Smoke
             | ParticleKind::Rain
             | ParticleKind::Ripple
-            | ParticleKind::Splash => smoke_parts.push((rel.distance_squared(cam_off), inst)),
+            | ParticleKind::Splash
+            | ParticleKind::Snow => smoke_parts.push((rel.distance_squared(cam_off), inst)),
             ParticleKind::Fireball
             | ParticleKind::ShockRing
             | ParticleKind::Spark

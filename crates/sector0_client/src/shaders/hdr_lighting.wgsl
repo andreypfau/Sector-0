@@ -442,6 +442,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 sky_lin = sky_lin * (1.0 + (luma - 0.85) * 4.0);
             }
         }
+        if (u.moon.w > 0.001 && !strategic_map) {
+            let ray = normalize(unproject_relative(in.uv, 0.0001) - u.camera_offset_time.xyz);
+            let horizon_band = 1.0 - smoothstep(-0.02, 0.48, max(ray.y, 0.0));
+            sky_lin = mix(sky_lin, u.fog_color_density.rgb, clamp(u.moon.w * (0.32 + 0.54 * horizon_band), 0.0, 0.88));
+        }
         if (u.stars.z > 0.0001 && !strategic_map) {
             sky_lin += night_emission(in.uv);
         }
@@ -605,15 +610,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let world_y = u.fog_params.x + (world_pos.y - cam_pos.y);
         let mist_h = max(world_y - u.fog_params.y, 0.0);
         let height_factor = exp(-mist_h * 0.085);
-        let weather = clamp(u.fog_params.z * 0.85 + u.fog_params.w * 0.55, 0.0, 1.0);
-        let fog_start = mix(28.0, 9.0, weather);
+        let snow_veil = clamp(u.moon.w, 0.0, 1.0);
+        let weather = clamp(max(u.fog_params.z * 0.85 + u.fog_params.w * 0.55, snow_veil), 0.0, 1.0);
+        let fog_start = mix(28.0, mix(9.0, 4.0, snow_veil), weather);
         // Ground haze follows horizontal sight distance, with weaker
         // extinction through the vertical column above it.
         let fog_path = select(dist_cam, length(to_cam * vec3<f32>(1.0, 0.44, 1.0)), u.feed_horizon.y > 0.0);
         let dist_fog = 1.0 - exp(-max(fog_path - fog_start, 0.0) * u.fog_color_density.w);
-        let mist = (1.0 - exp(-max(fog_path - 20.0, 0.0) * 0.0075 * height_factor)) * (0.04 + 0.14 * weather);
+        let mist = (1.0 - exp(-max(fog_path - mix(20.0, 6.0, snow_veil), 0.0) * (0.0075 + 0.012 * snow_veil) * height_factor)) * (0.04 + 0.14 * weather + 0.22 * snow_veil);
         let dust = (1.0 - exp(-max(dist_cam - 5.0, 0.0) * 0.014 * u.fog_params.w)) * 0.44 * u.fog_params.w;
-        let fog_amt = clamp(max(dist_fog, mist) + dust, 0.0, 0.72);
+        let fog_amt = clamp(max(dist_fog, mist) + dust, 0.0, mix(0.72, 0.90, snow_veil));
         let fog_col = mix(u.fog_color_density.rgb, vec3<f32>(0.42, 0.40, 0.37), u.fog_params.w * 0.55);
         hdr = mix(hdr, fog_col, fog_amt);
         // Aerial horizon fog only. Preserve contrast looking straight down

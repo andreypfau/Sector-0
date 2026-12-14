@@ -47,6 +47,9 @@ pub struct Sector0AtmosphereState {
     pub ground_mist_base_y: f32,
     pub combat_haze: f32,
     pub blast_dust_veil: f32,
+    pub snow_cover: f32,
+    pub blizzard_haze: f32,
+    snow_cover_target: f32,
     pub shock_rings: Vec<ShockRing>,
 }
 
@@ -59,6 +62,9 @@ impl Default for Sector0AtmosphereState {
             ground_mist_base_y: 62.0,
             combat_haze: 0.0,
             blast_dust_veil: 0.0,
+            snow_cover: 0.0,
+            blizzard_haze: 0.0,
+            snow_cover_target: 0.0,
             shock_rings: Vec::new(),
         }
     }
@@ -97,6 +103,14 @@ impl Sector0AtmosphereState {
         self.blast_dust_veil = (self.blast_dust_veil + 0.25).min(0.75);
     }
 
+    pub fn set_snow_cover_target(&mut self, target: f32) {
+        self.snow_cover_target = if target.is_finite() {
+            target.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
     pub fn step(&mut self, dt: f32, raw_rain: f32, raw_thunder: f32, local_ground_y: Option<f32>) {
         let dt = if dt.is_finite() && dt > 0.0 {
             dt.min(0.1)
@@ -116,12 +130,22 @@ impl Sector0AtmosphereState {
 
         self.rain_level += (target_rain - self.rain_level) * (dt * 3.0).min(1.0);
         self.thunder_level += (target_thunder - self.thunder_level) * (dt * 3.0).min(1.0);
-        let wet_rate = if target_rain > self.wetness {
+        self.snow_cover = (self.snow_cover
+            + (self.snow_cover_target - self.snow_cover) * (dt * 1.8).min(1.0))
+        .clamp(0.0, 1.0);
+        let target_blizzard =
+            self.rain_level * self.snow_cover * (0.42 + 0.58 * self.thunder_level);
+        self.blizzard_haze = (self.blizzard_haze
+            + (target_blizzard - self.blizzard_haze) * (dt * 1.2).min(1.0))
+        .clamp(0.0, 1.0);
+
+        let wet_target = target_rain * (1.0 - self.snow_cover * 0.75);
+        let wet_rate = if wet_target > self.wetness {
             0.18
         } else {
             0.05
         };
-        self.wetness = (self.wetness + (target_rain - self.wetness) * (dt * wet_rate).min(1.0))
+        self.wetness = (self.wetness + (wet_target - self.wetness) * (dt * wet_rate).min(1.0))
             .clamp(0.0, 1.0);
 
         self.ground_mist_base_y = compute_ground_mist_base_y(62.0, local_ground_y);
@@ -306,5 +330,46 @@ mod tests {
         assert!(atm.thunder_level.is_finite() && atm.thunder_level >= 0.0);
         assert!(atm.wetness.is_finite() && atm.wetness >= 0.0);
         assert!(atm.ground_mist_base_y.is_finite());
+    }
+
+    #[test]
+    fn snow_and_blizzard_haze_ramp_smoothly_and_leave_rain_unchanged() {
+        let mut rain_only = Sector0AtmosphereState::default();
+        for _ in 0..40 {
+            rain_only.step(0.1, 1.0, 1.0, Some(-60.0));
+        }
+        assert_eq!(rain_only.snow_cover, 0.0);
+        assert_eq!(rain_only.blizzard_haze, 0.0);
+
+        let mut snow = Sector0AtmosphereState::default();
+        snow.set_snow_cover_target(1.0);
+        for _ in 0..30 {
+            snow.step(0.1, 1.0, 0.0, Some(-60.0));
+        }
+        assert!(snow.snow_cover > 0.9);
+        assert!(
+            (0.30..0.55).contains(&snow.blizzard_haze),
+            "steady snowfall haze={}",
+            snow.blizzard_haze
+        );
+        let snowfall_haze = snow.blizzard_haze;
+
+        // Escalate to blizzard: visibility haze rises smoothly and significantly.
+        let mut prev = snowfall_haze;
+        for _ in 0..40 {
+            snow.step(0.1, 1.0, 1.0, Some(-60.0));
+            assert!(snow.blizzard_haze >= prev - 1e-4);
+            assert!(snow.blizzard_haze - prev < 0.25);
+            prev = snow.blizzard_haze;
+        }
+        assert!(snow.blizzard_haze > 0.85, "blizzard haze={}", snow.blizzard_haze);
+
+        // Sharp clear weather switch decays haze smoothly with no NaN.
+        snow.step(0.1, 0.0, 0.0, Some(-60.0));
+        assert!(snow.blizzard_haze < prev && snow.blizzard_haze > 0.4);
+        for _ in 0..80 {
+            snow.step(0.1, 0.0, 0.0, Some(-60.0));
+        }
+        assert!(snow.blizzard_haze < 0.05 && snow.blizzard_haze.is_finite());
     }
 }

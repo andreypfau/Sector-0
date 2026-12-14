@@ -89,6 +89,7 @@ pub(crate) struct ExtractedHdrEnv {
     config: Sector0RenderConfig,
     wetness: f32,
     rain: f32,
+    blizzard_haze: f32,
     time_sec: f32,
     cam_world_y: f32,
     ground_mist_base_y: f32,
@@ -115,6 +116,7 @@ impl ExtractedHdrEnv {
     fn read_atmosphere(&mut self, atm: &Sector0AtmosphereState) {
         self.wetness = atm.wetness;
         self.rain = atm.rain_level;
+        self.blizzard_haze = atm.blizzard_haze;
         self.ground_mist_base_y = atm.ground_mist_base_y;
         self.combat_haze = atm.combat_haze;
     }
@@ -467,13 +469,35 @@ pub(crate) fn run_hdr_lighting(
             1.0,
         )
     };
+    let snow_veil = if plan.enable_atmosphere
+        && env.config.optics == OpticsMode::None
+        && !env.tactical_overhead_active
+    {
+        env.blizzard_haze.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let fog_rgb = if snow_veil > 0.001 {
+        let day_scale = 0.20 + 0.80 * day_factor;
+        let snow_col = [0.74 * day_scale, 0.80 * day_scale, 0.88 * day_scale];
+        let blend = snow_veil * 0.84;
+        [
+            fog_rgb[0] + (snow_col[0] - fog_rgb[0]) * blend,
+            fog_rgb[1] + (snow_col[1] - fog_rgb[1]) * blend,
+            fog_rgb[2] + (snow_col[2] - fog_rgb[2]) * blend,
+        ]
+    } else {
+        fog_rgb
+    };
     let fog_density = if plan.enable_atmosphere
         && env.config.optics == OpticsMode::None
         && !env.tactical_overhead_active
     {
         // Scale atmospheric fog gently with render distance so 50-chunk vistas stay readable.
         let vd = env.view_distance_chunks.max(12.0);
-        ((0.0014 + 0.0044 * env.rain) * (14.0 / vd).powf(0.75)).clamp(0.00045, 0.006)
+        let base = ((0.0014 + 0.0044 * env.rain) * (14.0 / vd).powf(0.75)).clamp(0.00045, 0.006);
+        let snow_add = snow_veil * (0.009 + 0.022 * snow_veil);
+        (base + snow_add).clamp(0.00045, 0.036)
     } else {
         0.0
     };
@@ -490,10 +514,10 @@ pub(crate) fn run_hdr_lighting(
         .and_then(|s| images.get(s.clouds));
     // Keep block precision for the cloud mask at large world coordinates.
     let mut cover = [0.; 4];
-    let mut moon = [0.; 4];
+    let mut moon = [0., 0., 0., snow_veil];
     if let Some(sky) = sky.as_deref() {
         let (s, c) = sky.uniform.angles[1].sin_cos();
-        moon = [-s, c, 0., 0.];
+        moon = [-s, c, 0., snow_veil];
         if let Some(img) = cloud_image {
             let sec = frame_view.camera_section;
             let off = frame_view.camera_offset;
