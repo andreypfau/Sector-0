@@ -46,7 +46,9 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst_idx: u
     let p = particles[inst_idx];
 
     var world_rel: vec3<f32>;
-    if (p.axis_len.w > 0.001) {
+    if (p.info.x == 9.0) {
+        world_rel = p.pos_size.xyz + vec3<f32>(c.x, 0.0, c.y) * p.pos_size.w;
+    } else if (p.axis_len.w > 0.001) {
         // View-aligned directional ribbon along axis_len.xyz (tracer streaks & muzzle flame fins).
         let axis = normalize(p.axis_len.xyz);
         let to_cam = normalize(u.cam_pos_time.xyz - p.pos_size.xyz);
@@ -108,7 +110,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var shape = 0.0;
     var col = in.color_alpha.rgb;
 
-    if (kind == 0u) {
+    if (kind == 7u) {
+        shape = (1.0 - smoothstep(0.46, 1.0, abs(p.y))) * (0.35 + 0.65 * in.uv.x);
+    } else if (kind == 8u) {
+        let q = floor(in.uv * 6.0);
+        let side = abs(q.x - 2.5);
+        shape = select(0.0, 1.0, (side > 1.0 && q.y >= side && q.y < side + 1.0)
+            || (side < 1.0 && q.y == 1.0));
+    } else if (kind == 9u) {
+        let q = (floor(p * 7.0) + vec2<f32>(0.5)) / 7.0;
+        shape = 1.0 - smoothstep(0.06, 0.17, abs(length(q) - 0.80));
+    } else if (kind == 0u) {
         // Java-style pixelated 16x16 voxel-grain smoke puff (9 alpha steps, 7 top-left shade steps).
         let cell_uv = (floor(in.uv * 16.0) + vec2<f32>(0.5)) / 16.0;
         let q = (cell_uv - vec2<f32>(0.5)) * 2.0;

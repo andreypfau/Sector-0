@@ -182,6 +182,9 @@ fn consume_atmosphere_events(
 
 fn tick_atmosphere(
     time: Res<Time>,
+    uav: Option<Res<crate::tactical::uav::UavControlState>>,
+    map: Option<Res<crate::tactical::artillery::ArtilleryMapState>>,
+    world: Option<Res<crate::protocol_bridge::Sector0ClientWorldState>>,
     weather: Option<Res<WeatherLevel>>,
     origin: Option<Res<CameraOrigin>>,
     mut atm: ResMut<Sector0AtmosphereState>,
@@ -189,13 +192,59 @@ fn tick_atmosphere(
     let (rain, thunder) = weather
         .as_deref()
         .map_or((0.0, 0.0), |w| (w.rain, w.thunder));
-    let local_ground = origin.map(|o| (o.section.y * 16) as f32 + o.offset.y - 1.6);
+    // Keep mist in the valley when the view changes from the player to
+    // an elevated camera, including the wait for its first height sample.
+    let local_ground = if let Some(map) = map.as_deref().filter(|m| m.open) {
+        Some(map.ground_y as f32)
+    } else if let Some(u) = uav.as_deref().filter(|u| u.tablet_open) {
+        Some(u.tablet_ground_y as f32)
+    } else if let Some(u) = uav.as_deref().filter(|u| u.is_live_feed()) {
+        let ground = world.as_deref().and_then(|w| {
+            let camera = crate::tactical::uav::active_uav_record(w, u)?;
+            let altitude = crate::tactical::uav::active_uav_telemetry(w, u)?.agl_altitude_m;
+            let base = camera.render_pose().pos.y as f32 - altitude;
+            (altitude >= 0. && base.is_finite()).then_some(base)
+        });
+        Some(ground.unwrap_or(atm.ground_mist_base_y))
+    } else {
+        origin.map(|o| (o.section.y * 16) as f32 + o.offset.y - 1.6)
+    };
     atm.step(time.delta_secs(), rain, thunder, local_ground);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mist_stays_with_terrain_while_camera_ascends_or_loses_telemetry() {
+        use crate::protocol_bridge::Sector0ClientWorldState;
+        use crate::tactical::uav::{UavControlState, sample_qa_uav_preview};
+        let mut app = App::new();
+        app.insert_resource(Time::<()>::default())
+            .init_resource::<Sector0AtmosphereState>()
+            .init_resource::<Sector0ClientWorldState>()
+            .add_systems(Update, tick_atmosphere);
+        let mut u = UavControlState::default();
+        let (rec, tel) = sample_qa_uav_preview("mavic_3t", false, 0.);
+        u.live_feed_uav_id = Some(rec.uav_id);
+        u.qa.active_uav = Some(rec);
+        u.qa.telemetry = Some(tel);
+        app.insert_resource(u);
+        app.update();
+        let base = |app: &App| {
+            app.world()
+                .resource::<Sector0AtmosphereState>()
+                .ground_mist_base_y
+        };
+        assert_eq!(base(&app), -60.);
+        app.world_mut()
+            .resource_mut::<UavControlState>()
+            .qa
+            .telemetry = None;
+        app.update();
+        assert_eq!(base(&app), -60.);
+    }
 
     #[test]
     fn sky_factor_catches_midnight_with_a_wrapped_sun_angle() {

@@ -5,7 +5,6 @@ use bevy::render::view::ViewTarget;
 use bevy::render::{ExtractSchedule, MainWorld, RenderApp};
 use bytemuck::{Pod, Zeroable};
 use glam::Mat4;
-use mcrs_minecraft_dimension_environment::environment::WeatherLevel;
 use mcrs_minecraft_render::sky::ExtractedSky;
 use mcrs_minecraft_render::{CameraOrigin, DeferredFrame, FrameView, WorldPass};
 
@@ -77,6 +76,7 @@ impl Sector0HdrTarget {
 pub(crate) struct ExtractedHdrEnv {
     config: Sector0RenderConfig,
     wetness: f32,
+    rain: f32,
     time_sec: f32,
     cam_world_y: f32,
     ground_mist_base_y: f32,
@@ -99,6 +99,13 @@ pub(crate) struct HdrLightingPipeline {
 pub struct Sector0HdrLightingPlugin;
 
 impl ExtractedHdrEnv {
+    fn read_atmosphere(&mut self, atm: &Sector0AtmosphereState) {
+        self.wetness = atm.wetness;
+        self.rain = atm.rain_level;
+        self.ground_mist_base_y = atm.ground_mist_base_y;
+        self.combat_haze = atm.combat_haze;
+    }
+
     fn field_lighting(&self) -> bool {
         !self.config.optics.is_active()
     }
@@ -142,16 +149,8 @@ fn extract_hdr_env(main: Res<MainWorld>, mut extracted: ResMut<ExtractedHdrEnv>)
     if let Some(cfg) = main.get_resource::<Sector0RenderConfig>() {
         extracted.config = *cfg;
     }
-    if let Some(weather) = main.get_resource::<WeatherLevel>() {
-        extracted.wetness = if weather.rain.is_finite() {
-            weather.rain.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-    }
     if let Some(atm) = main.get_resource::<Sector0AtmosphereState>() {
-        extracted.ground_mist_base_y = atm.ground_mist_base_y;
-        extracted.combat_haze = atm.combat_haze;
+        extracted.read_atmosphere(atm);
     }
     if let Some(origin) = main.get_resource::<CameraOrigin>() {
         extracted.cam_world_y = (origin.section.y * 16) as f32 + origin.offset.y;
@@ -425,7 +424,7 @@ pub(crate) fn run_hdr_lighting(
     {
         // Scale atmospheric fog gently with render distance so 50-chunk vistas stay readable.
         let vd = env.view_distance_chunks.max(12.0);
-        ((0.0014 + 0.0044 * env.wetness) * (14.0 / vd).powf(0.75)).clamp(0.00045, 0.006)
+        ((0.0014 + 0.0044 * env.rain) * (14.0 / vd).powf(0.75)).clamp(0.00045, 0.006)
     } else {
         0.0
     };
@@ -468,7 +467,7 @@ pub(crate) fn run_hdr_lighting(
         fog_params: [
             env.cam_world_y,
             env.ground_mist_base_y,
-            env.wetness,
+            env.rain,
             env.combat_haze,
         ],
     };
@@ -567,6 +566,25 @@ pub(crate) fn run_hdr_lighting(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wet_stone_outlasts_the_rain_but_not_the_dry_interval() {
+        let mut sky = Sector0AtmosphereState::default();
+        let mut env = ExtractedHdrEnv::default();
+        for _ in 0..100 {
+            sky.step(0.1, 1., 0., Some(0.));
+        }
+        for _ in 0..20 {
+            sky.step(0.1, 0., 0., Some(0.));
+        }
+        env.read_atmosphere(&sky);
+        assert!(env.rain < 0.01 && env.wetness > 0.7);
+        for _ in 0..1200 {
+            sky.step(0.1, 0., 0., Some(0.));
+        }
+        env.read_atmosphere(&sky);
+        assert!(env.wetness < 0.01);
+    }
 
     #[test]
     fn visible_light_matches_across_world_map_and_feed_but_not_sensor_modes() {

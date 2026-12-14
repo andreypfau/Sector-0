@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use super::atmosphere::Sector0AtmosphereState;
 use bevy::core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT;
 use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
 use bevy::prelude::*;
@@ -12,7 +13,6 @@ use mcrs_minecraft_block::fluid_keys::Fluid;
 use mcrs_minecraft_client_world::client_terrain_set::ClientTerrainSet;
 use mcrs_minecraft_client_world::column_change::ColumnChange;
 use mcrs_minecraft_client_world::column_store::ColumnStore;
-use mcrs_minecraft_dimension_environment::environment::WeatherLevel;
 use mcrs_minecraft_render::sky::ExtractedSky;
 use mcrs_minecraft_render::{CameraOrigin, DEPTH_COMPARE, FrameView, WorldPass};
 use mcrs_minecraft_volume::BlockVolume;
@@ -39,6 +39,7 @@ pub struct WaterQuad {
 struct WaterVertex {
     pos_rel: [f32; 3],
     world_xz: [f32; 2],
+    exposure: f32,
 }
 
 #[repr(C)]
@@ -64,31 +65,46 @@ pub fn extract_exposed_water_quads(
     is_water: &dyn Fn(i32, i32, i32) -> bool,
     is_air_above: &dyn Fn(i32, i32, i32) -> bool,
 ) -> Vec<WaterQuad> {
-    let mut mask = vec![false; width * depth];
+    surface_quads(base_x, base_z, y, width, depth, &|x, y, z| {
+        (is_water(x, y, z) && is_air_above(x, y + 1, z)).then_some(true)
+    })
+    .into_iter()
+    .map(|(quad, _)| quad)
+    .collect()
+}
+
+// Greedy merging must preserve the boundary of a roof above a pool.
+fn surface_quads(
+    base_x: i32,
+    base_z: i32,
+    y: i32,
+    width: usize,
+    depth: usize,
+    surface: &dyn Fn(i32, i32, i32) -> Option<bool>,
+) -> Vec<(WaterQuad, bool)> {
+    let mut mask = vec![None; width * depth];
     for dz in 0..depth {
         for dx in 0..width {
             let wx = base_x + dx as i32;
             let wz = base_z + dz as i32;
-            if is_water(wx, y, wz) && is_air_above(wx, y + 1, wz) {
-                mask[dz * width + dx] = true;
-            }
+            mask[dz * width + dx] = surface(wx, y, wz);
         }
     }
 
     let mut quads = Vec::new();
     for dz in 0..depth {
         for dx in 0..width {
-            if !mask[dz * width + dx] {
+            let Some(exposed) = mask[dz * width + dx] else {
                 continue;
-            }
+            };
             let mut w = 1usize;
-            while dx + w < width && mask[dz * width + dx + w] {
+            while dx + w < width && mask[dz * width + dx + w] == Some(exposed) {
                 w += 1;
             }
             let mut h = 1usize;
             'grow: while dz + h < depth {
                 for ix in 0..w {
-                    if !mask[(dz + h) * width + dx + ix] {
+                    if mask[(dz + h) * width + dx + ix] != Some(exposed) {
                         break 'grow;
                     }
                 }
@@ -96,16 +112,19 @@ pub fn extract_exposed_water_quads(
             }
             for iz in 0..h {
                 for ix in 0..w {
-                    mask[(dz + iz) * width + dx + ix] = false;
+                    mask[(dz + iz) * width + dx + ix] = None;
                 }
             }
-            quads.push(WaterQuad {
-                x0: base_x + dx as i32,
-                z0: base_z + dz as i32,
-                x1: base_x + (dx + w) as i32,
-                z1: base_z + (dz + h) as i32,
-                y,
-            });
+            quads.push((
+                WaterQuad {
+                    x0: base_x + dx as i32,
+                    z0: base_z + dz as i32,
+                    x1: base_x + (dx + w) as i32,
+                    z1: base_z + (dz + h) as i32,
+                    y,
+                },
+                exposed,
+            ));
         }
     }
     quads
@@ -113,14 +132,14 @@ pub fn extract_exposed_water_quads(
 
 #[derive(Resource, Default)]
 struct WaterColumnCache {
-    by_column: HashMap<ColumnPos, Vec<WaterQuad>>,
+    by_column: HashMap<ColumnPos, Vec<(WaterQuad, bool)>>,
     dirty_columns: HashSet<ColumnPos>,
 }
 
 #[derive(Resource, Default)]
 pub(crate) struct ExtractedWater {
     config: Sector0RenderConfig,
-    quads: Vec<WaterQuad>,
+    quads: Vec<(WaterQuad, bool)>,
     rain_level: f32,
     time_sec: f32,
 }
@@ -221,6 +240,7 @@ fn rebuild_dirty_water_columns(
             continue;
         };
         let mut col_quads = Vec::new();
+        let mut surfaces = None;
         let base_x = col_pos.x * 16;
         let base_z = col_pos.z * 16;
         for (sy, sec_opt) in col.sections() {
@@ -234,17 +254,20 @@ fn rebuild_dirty_water_columns(
             if !has_any_water {
                 continue;
             }
+            let tile = surfaces.get_or_insert_with(|| super::vfx_pass::rain::scan(col, &blocks));
             for ly in 0..16 {
                 let wy = sy * 16 + ly;
-                col_quads.extend(extract_exposed_water_quads(
-                    base_x,
-                    base_z,
-                    wy,
-                    16,
-                    16,
-                    &is_water,
-                    &is_air_above,
-                ));
+                col_quads.extend(surface_quads(base_x, base_z, wy, 16, 16, &|x, y, z| {
+                    if !is_water(x, y, z) || !is_air_above(x, y + 1, z) {
+                        return None;
+                    }
+                    let idx = ((z - base_z) * 16 + x - base_x) as usize;
+                    Some(
+                        tile.get(idx).is_some_and(|s| {
+                            s.is_some_and(|s| s.water && s.top.floor() as i32 == y)
+                        }),
+                    )
+                }));
             }
         }
         if col_quads.is_empty() {
@@ -260,13 +283,9 @@ fn extract_water(main: Res<MainWorld>, mut extracted: ResMut<ExtractedWater>) {
     if let Some(cfg) = main.get_resource::<Sector0RenderConfig>() {
         extracted.config = *cfg;
     }
-    if let Some(weather) = main.get_resource::<WeatherLevel>() {
-        extracted.rain_level = if weather.rain.is_finite() {
-            weather.rain.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-    }
+    extracted.rain_level = main
+        .get_resource::<Sector0AtmosphereState>()
+        .map_or(0., |a| a.rain_level);
     if let Some(time) = main.get_resource::<Time>() {
         extracted.time_sec = time.elapsed_secs();
     }
@@ -340,6 +359,11 @@ fn create_water_pipeline(device: &wgpu::Device) -> WaterGpuPipeline {
                 format: wgpu::VertexFormat::Float32x2,
                 offset: 12,
                 shader_location: 1,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32,
+                offset: 20,
+                shader_location: 2,
             },
         ],
     };
@@ -427,7 +451,8 @@ pub(crate) fn run_water_pass(
 
     let sec_base = frame_view.camera_section * 16;
     let mut verts = Vec::with_capacity((extracted.quads.len() * 6).min(MAX_WATER_VERTS));
-    for q in &extracted.quads {
+    for (q, exposed) in &extracted.quads {
+        let exposure = if *exposed { 1. } else { 0. };
         if verts.len() + 6 > MAX_WATER_VERTS {
             break;
         }
@@ -437,18 +462,22 @@ pub(crate) fn run_water_pass(
         let z0 = (q.z0 - sec_base.z) as f32;
         let z1 = (q.z1 - sec_base.z) as f32;
         let v00 = WaterVertex {
+            exposure,
             pos_rel: [x0, y, z0],
             world_xz: [q.x0 as f32, q.z0 as f32],
         };
         let v10 = WaterVertex {
+            exposure,
             pos_rel: [x1, y, z0],
             world_xz: [q.x1 as f32, q.z0 as f32],
         };
         let v11 = WaterVertex {
+            exposure,
             pos_rel: [x1, y, z1],
             world_xz: [q.x1 as f32, q.z1 as f32],
         };
         let v01 = WaterVertex {
+            exposure,
             pos_rel: [x0, y, z1],
             world_xz: [q.x0 as f32, q.z1 as f32],
         };
@@ -568,6 +597,17 @@ mod tests {
         // Submerged layer y = 62 emits 0 quads.
         let submerged = extract_exposed_water_quads(0, 0, 62, 16, 16, &is_water, &is_air_above);
         assert!(submerged.is_empty());
+    }
+
+    #[test]
+    fn one_pool_can_straddle_a_roof_edge() {
+        let quads = surface_quads(-4, 2, 0, 8, 4, &|x, _, _| Some(x < 0));
+        assert_eq!(quads.len(), 2);
+        for (quad, exposed) in quads {
+            assert_eq!(quad.x1 - quad.x0, 4);
+            assert_eq!(quad.z1 - quad.z0, 4);
+            assert_eq!(exposed, quad.x1 == 0);
+        }
     }
 
     #[test]

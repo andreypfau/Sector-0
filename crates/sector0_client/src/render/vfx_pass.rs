@@ -32,6 +32,8 @@ use crate::render::water_pass::run_water_pass;
 use crate::tactical::physics::SecondaryPhysicsState;
 use crate::vehicle::catalog::VehicleSpecCatalog;
 
+pub(super) mod rain;
+
 pub const MAX_PARTICLES: usize = 16_384;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +45,9 @@ pub enum ParticleKind {
     VoxelClod = 4,
     Tracer = 5,
     FlameJet = 6,
+    Rain = 7,
+    Splash = 8,
+    Ripple = 9,
 }
 
 #[derive(Clone, Debug)]
@@ -918,6 +923,7 @@ pub(crate) struct ExtractedVfx {
     particles: Vec<Particle>,
     time_sec: f32,
     rain_level: f32,
+    thunder_level: f32,
     combat_haze: f32,
 }
 
@@ -935,7 +941,9 @@ pub struct Sector0VfxPassPlugin;
 
 impl Plugin for Sector0VfxPassPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Sector0VfxPool>()
+        app.init_resource::<rain::Roofs>()
+            .add_systems(PostUpdate, rain::refresh)
+            .init_resource::<Sector0VfxPool>()
             .add_systems(Update, (consume_server_vfx_events, step_vfx_pool).chain());
 
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
@@ -1740,6 +1748,7 @@ fn extract_vfx(main: Res<MainWorld>, mut extracted: ResMut<ExtractedVfx>) {
     }
     if let Some(atm) = main.get_resource::<Sector0AtmosphereState>() {
         extracted.rain_level = atm.rain_level;
+        extracted.thunder_level = atm.thunder_level;
         extracted.combat_haze = atm.combat_haze;
     }
     if let Some(time) = main.get_resource::<Time>() {
@@ -1819,6 +1828,8 @@ fn extract_vfx(main: Res<MainWorld>, mut extracted: ResMut<ExtractedVfx>) {
             });
         }
     }
+    // Ambient weather only borrows unused capacity after gameplay particles.
+    rain::emit(&main, &mut extracted);
 }
 
 fn create_vfx_pipeline(device: &wgpu::Device) -> VfxGpuPipeline {
@@ -1997,6 +2008,9 @@ pub(crate) fn run_vfx_pass(
     let mut smoke_parts: Vec<(f32, ParticleInstanceGpu)> = Vec::new();
     let mut additive_parts: Vec<ParticleInstanceGpu> = Vec::new();
 
+    let daylight = sky.as_deref().map_or(1., |sky| {
+        super::atmosphere::field_daylight(sky.uniform.angles[0], sky.uniform.sky_light[3])
+    });
     for p in extracted.particles.iter().take(MAX_PARTICLES) {
         let rel = Vec3::new(
             (p.pos_world[0] - f64::from(cam_sec.x) * 16.0) as f32,
@@ -2022,6 +2036,7 @@ pub(crate) fn run_vfx_pass(
             _ => (1.0 - age_01 * age_01).clamp(0.0, 1.0),
         };
         let axis_len = match p.kind {
+            ParticleKind::Rain => [p.vel[0], -1.0, p.vel[2], p.vel[1]],
             ParticleKind::Tracer => {
                 let v = Vec3::from_array(p.vel);
                 let len = v.length().clamp(0.25, 6.0);
@@ -2055,12 +2070,20 @@ pub(crate) fn run_vfx_pass(
         } else {
             1.0
         };
+        let tint = if matches!(
+            p.kind,
+            ParticleKind::Rain | ParticleKind::Ripple | ParticleKind::Splash
+        ) {
+            (0.055 + 0.945 * daylight) * if flir_active { 0.18 } else { 1. }
+        } else {
+            1.
+        };
         let inst = ParticleInstanceGpu {
             pos_size: [rel.x, rel.y, rel.z, p.size],
             color_alpha: [
-                p.color_hdr[0],
-                p.color_hdr[1],
-                p.color_hdr[2],
+                p.color_hdr[0] * tint,
+                p.color_hdr[1] * tint,
+                p.color_hdr[2] * tint,
                 (p.alpha * fade * flir_alpha_scale).clamp(0.0, 1.0),
             ],
             meta: [p.kind as u32 as f32, p.rot_rad, age_01, p.soft_fade],
@@ -2068,7 +2091,10 @@ pub(crate) fn run_vfx_pass(
         };
         match p.kind {
             ParticleKind::VoxelClod => opaque_parts.push(inst),
-            ParticleKind::Smoke => smoke_parts.push((rel.distance_squared(cam_off), inst)),
+            ParticleKind::Smoke
+            | ParticleKind::Rain
+            | ParticleKind::Ripple
+            | ParticleKind::Splash => smoke_parts.push((rel.distance_squared(cam_off), inst)),
             ParticleKind::Fireball
             | ParticleKind::ShockRing
             | ParticleKind::Spark

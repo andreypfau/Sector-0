@@ -339,7 +339,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let sun_dir = normalize(shadow_u.sun_dir_enabled.xyz);
     let day_factor = clamp(u.sun_color_day.w, 0.0, 1.0);
-    let wetness = clamp(u.sky_ambient.w, 0.0, 1.0);
+    // Sheltered surfaces receive much less sky light. The accumulated film
+    // dries more slowly than the overcast fades after a shower.
+    let rain = clamp(u.fog_params.z, 0.0, 1.0);
+    let wetness = clamp(u.sky_ambient.w, 0.0, 1.0) * smoothstep(0.77, 0.99, sky_light);
     // A fixed filter orientation keeps a stationary shadow edge stable while panning.
     let shadow_dist = distance(world_pos, shadow_u.focus_relative.xyz);
     let sun_shadow = eval_sun_shadow(world_pos, n, shadow_dist, 0.0);
@@ -372,11 +375,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Dark matte paint should keep its color at grazing angles.
     let half_sun = normalize(sun_dir + view_dir);
     let up_wet = wetness * smoothstep(0.35, 0.85, n.y);
+    // Keep near-vertical views of damp ground matte even at solar noon.
+    let grazing = 1.0 - clamp(dot(n, view_dir), 0.0, 1.0);
+    let wet_lobe = up_wet * (0.025 + 0.14 * grazing * grazing) * (1.0 - 0.72 * rain);
     let luminance = dot(albedo_ao.rgb, vec3<f32>(0.299, 0.587, 0.114));
     let dry_glint = smoothstep(0.30, 0.85, luminance) * 0.12 * (1.0 - wetness);
     let sun_spec = select(
         pow(max(dot(n, half_sun), 0.0), mix(42.0, 18.0, up_wet))
-            * (dry_glint + up_wet * 0.32)
+            * (dry_glint + wet_lobe)
             * (1.0 - smoothstep(90.0, 110.0, dist_cam))
             * sun_lit_gate
             * sun_shadow
@@ -398,13 +404,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Let sky bounce carry matte paint in the shade. Reduce its sun-facing
     // response before bloom, with a separate allowance for rain reflections.
     let paint = field && equipment;
-    let cloud_cover = select(0.0, wetness * day_factor, field);
+    let cloud_cover = select(0.0, rain * day_factor, field);
     let direct = sun_direct * select(1.0, select(0.45, 0.34, field), equipment)
         * (1.0 - 0.33 * cloud_cover);
     let gloss = select(1.0, mix(0.18, 0.46, up_wet), paint);
     let moon = mix(vec3<f32>(1.0), vec3<f32>(0.64, 0.78, 0.98), night);
     let skylight = ambient * (1.0 + 0.34 * cloud_cover + 0.35 * night);
-    var hdr = albedo * ((skylight + equipment_fill + direct) * moon + block_glow)
+    let damp = select(1.0, 1.0 - 0.18 * up_wet, field && !character);
+    var hdr = albedo * damp * ((skylight + equipment_fill + direct) * moon + block_glow)
         + u.sun_color_day.rgb * sun_spec * gloss;
 
     // Accumulate dynamic lights (tiled compute list on MEDIUM/HIGH, direct loop on LOW).
@@ -459,8 +466,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let height_factor = exp(-mist_h * 0.085);
         let weather = clamp(u.fog_params.z * 0.85 + u.fog_params.w * 0.55, 0.0, 1.0);
         let fog_start = mix(28.0, 9.0, weather);
-        let dist_fog = 1.0 - exp(-max(dist_cam - fog_start, 0.0) * u.fog_color_density.w);
-        let mist = (1.0 - exp(-max(dist_cam - 20.0, 0.0) * 0.0075 * height_factor)) * (0.04 + 0.14 * weather);
+        // Ground haze follows horizontal sight distance, with weaker
+        // extinction through the vertical column above it.
+        let fog_path = select(dist_cam, length(to_cam * vec3<f32>(1.0, 0.44, 1.0)), u.feed_horizon.y > 0.0);
+        let dist_fog = 1.0 - exp(-max(fog_path - fog_start, 0.0) * u.fog_color_density.w);
+        let mist = (1.0 - exp(-max(fog_path - 20.0, 0.0) * 0.0075 * height_factor)) * (0.04 + 0.14 * weather);
         let dust = (1.0 - exp(-max(dist_cam - 5.0, 0.0) * 0.014 * u.fog_params.w)) * 0.44 * u.fog_params.w;
         let fog_amt = clamp(max(dist_fog, mist) + dust, 0.0, 0.72);
         let fog_col = mix(u.fog_color_density.rgb, vec3<f32>(0.42, 0.40, 0.37), u.fog_params.w * 0.55);
