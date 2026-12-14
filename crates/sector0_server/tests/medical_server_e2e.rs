@@ -1223,6 +1223,61 @@ fn start_blister(
 }
 
 #[test]
+fn final_tick_release_wins_over_either_pulse_order_but_not_over_a_confirmed_debit() {
+    for cancel_at in [Some(false), Some(true), None] {
+        let mut server = TestServer::start();
+        let (a, s) = server.join_player(ALICE_UUID, "Alice", DVec3::new(0., -60., 2.));
+        let (_, observer) = server.join_player(BOB_UUID, "Bob", DVec3::new(1., -60., 2.));
+        server.give_medkit(a);
+        let (sid, slot) = start_blister(&mut server, a, s, 1);
+        let active = *server
+            .dim_world()
+            .resource::<sector0_server::medical_plugin::MedicalRuntimeState>()
+            .ledger
+            .session(sid)
+            .unwrap();
+        let last = active.duration_ticks();
+        for n in 2..last {
+            server.hold_signal(s, 1, 1, n);
+            server.ticks_all(1);
+        }
+        assert_eq!(
+            server.find_med_slot(a, ITEM_ID_ANALGIN_BLISTER),
+            Some((slot, 6))
+        );
+        if cancel_at == Some(false) {
+            server.hold_signal(s, 1, 2, 0);
+        }
+        server.hold_signal(s, 1, 1, last);
+        if cancel_at == Some(true) {
+            server.hold_signal(s, 1, 2, 0);
+        }
+        let mut packets = server.ticks_all(1);
+        server.hold_signal(s, 1, 2, 0);
+        server.hold_signal(s, 1, 1, last + 1);
+        packets.extend(server.ticks_all(4));
+        let status = if cancel_at.is_some() { 2 } else { 1 };
+        for recipient in [s, observer] {
+            let results = decode_for_session(&packets, recipient)
+                .into_iter()
+                .filter_map(|m| match m {
+                    ServerMessage::MedicalHoldSync(h) if h.session_id == sid && h.status != 0 => {
+                        Some((h.status, h.elapsed_ticks, h.duration_ticks))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(results, [(status, last, last)], "{cancel_at:?}");
+        }
+        let expected = if cancel_at.is_some() { 6 } else { 5 };
+        assert_eq!(
+            server.find_med_slot(a, ITEM_ID_ANALGIN_BLISTER),
+            Some((slot, expected))
+        );
+    }
+}
+
+#[test]
 fn rejected_inventory_debit_cannot_grant_effect_or_completed_ack() {
     use mcrs_minecraft_engine_item::{Denial, RequestCheck};
     let mut server = TestServer::start();

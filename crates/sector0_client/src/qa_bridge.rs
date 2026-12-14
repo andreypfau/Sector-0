@@ -77,6 +77,12 @@ use crate::vehicle::control::{
 #[serde(tag = "op", rename_all = "snake_case")]
 enum QaCommand {
     State,
+    /// Emulate focus changes on the local, offscreen QA window only.
+    WindowFocus {
+        focused: bool,
+        #[serde(default)]
+        restore: bool,
+    },
     /// Persistent, reproducible locomotion input for offscreen observer runs.
     MotionTest {
         #[serde(default)]
@@ -774,6 +780,7 @@ struct QaWorldExtraParams<'w, 's> {
     gui_size: Res<'w,mcrs_minecraft_gui_scene::GuiSize>,
     cursor_events: MessageWriter<'w, bevy::window::CursorMoved>,
     mouse_events: MessageWriter<'w, bevy::input::mouse::MouseButtonInput>,
+    focus_events: MessageWriter<'w, bevy::window::WindowFocused>,
     primary_win:
         Query<'w, 's, (Entity, &'static mut Window, &'static CursorOptions), With<PrimaryWindow>>,
 }
@@ -1714,6 +1721,26 @@ fn process_qa_requests(
                 }
                 r#"{"ok":true}"#.to_owned()
             }
+            QaCommand::WindowFocus { focused, restore } => {
+                if extra.pose_probe.is_none() {
+                    qa_err("requires the local offscreen debug probe")
+                } else if let Some((window, mut win, _)) = extra.primary_win.iter_mut().next() {
+                    let before = win.focused;
+                    for value in [Some(focused), restore.then_some(before)]
+                        .into_iter()
+                        .flatten()
+                    {
+                        win.focused = value;
+                        extra.focus_events.write(bevy::window::WindowFocused {
+                            window,
+                            focused: value,
+                        });
+                    }
+                    serde_json::json!({"ok":true,"before":before,"focused":win.focused}).to_string()
+                } else {
+                    qa_err("no primary window")
+                }
+            }
             QaCommand::PoseFrame => match extra.pose_probe.as_deref() {
                 Some(probe) => serde_json::json!({"ok":true,"actors":probe.snapshot()}).to_string(),
                 None => qa_err(
@@ -2555,6 +2582,20 @@ fn process_qa_requests(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focus_probe_requires_an_explicit_state() {
+        assert!(matches!(
+            serde_json::from_str::<QaCommand>(
+                r#"{"op":"window_focus","focused":false,"restore":true}"#
+            ),
+            Ok(QaCommand::WindowFocus {
+                focused: false,
+                restore: true
+            })
+        ));
+        assert!(serde_json::from_str::<QaCommand>(r#"{"op":"window_focus"}"#).is_err());
+    }
 
     #[test]
     fn parses_all_qa_graphics_commands() {

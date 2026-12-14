@@ -137,6 +137,7 @@ pub struct InfantryWorldParams<'w, 's> {
     peers: Query<'w, 's, (&'static ClientEntity, &'static EntityMotion), With<PlayerPoseTicks>>,
     menu: Option<Res<'w, crate::menu::Sector0MenuState>>,
     medical: Local<'s, MedicalInput>,
+    focus: MessageReader<'w, 's, bevy::window::WindowFocused>,
     connections: Query<'w, 's, &'static mut ClientConnection>,
     joined: Query<'w, 's, &'static JoinedGame>,
 }
@@ -402,6 +403,19 @@ pub(super) fn climb_step(
     }
 }
 
+// A window can lose and regain focus between rendered frames. Consume the
+// whole batch even after a loss, so the next fresh press starts normally.
+fn focus_lost<'a>(
+    primary: Entity,
+    events: impl Iterator<Item = &'a bevy::window::WindowFocused>,
+) -> bool {
+    let mut lost = false;
+    for event in events {
+        lost |= event.window == primary && !event.focused;
+    }
+    lost
+}
+
 /// Consume the zone shortcut before mcrs reads hotbar digits in RunFixedMainLoop.
 /// Keep any held button state intact so that release still reaches the owner.
 fn capture_zone(keys: &mut ButtonInput<KeyCode>, inf: &mut InfantryControlState, locked: bool) {
@@ -466,7 +480,7 @@ pub fn poll_infantry_controls(
     mut look_lag: Local<super::sway::LookLag>,
     screens: Option<Res<ScreenStack>>,
     screen_state: Option<Res<Screen>>,
-    cursor: Query<(&Window, &CursorOptions), With<PrimaryWindow>>,
+    cursor: Query<(Entity, &Window, &CursorOptions), With<PrimaryWindow>>,
     vehicle_ctrl: Res<VehicleControlState>,
     mut world_state: ResMut<Sector0ClientWorldState>,
     catalog: Res<ClientWeaponCatalog>,
@@ -725,14 +739,13 @@ pub fn poll_infantry_controls(
     // selected medical item can begin treatment, with or without the overlay.
     let screen_open = screens.as_ref().is_some_and(|s| !s.is_empty())
         || screen_state.as_deref().is_some_and(|s| *s != Screen::None);
-    let focused = cursor
-        .iter()
-        .next()
-        .is_some_and(|(window, _)| window.focused);
-    let cursor_grabbed = cursor
-        .iter()
-        .next()
-        .is_some_and(|(_, options)| options.grab_mode != CursorGrabMode::None);
+    let primary = cursor.iter().next();
+    let focused = primary.is_some_and(|(id, window, _)| {
+        let lost = focus_lost(id, world.focus.read());
+        window.focused && !lost
+    });
+    let cursor_grabbed =
+        primary.is_some_and(|(_, _, options)| options.grab_mode != CursorGrabMode::None);
     let modal = screen_open
         || tactical.captures_input()
         || world.menu.as_deref().is_some_and(|m| m.visible || m.paused);
@@ -2407,6 +2420,22 @@ mod medical_input_tests {
         keys.press(KeyCode::Digit0);
         capture_zone(&mut keys, &mut inf, false);
         assert!(!inf.med_zone_explicit);
+    }
+
+    #[test]
+    fn lost_focus_is_not_masked_by_same_frame_reentry_or_a_second_window() {
+        let mut world = World::new();
+        let main = world.spawn_empty().id();
+        let extra = world.spawn_empty().id();
+        let event = |window, focused| bevy::window::WindowFocused { window, focused };
+        let batch = [event(main, false), event(extra, false), event(main, true)];
+        let mut events = batch.iter();
+        assert!(focus_lost(main, &mut events));
+        assert_eq!(events.count(), 0, "drain the full frame");
+        assert!(!focus_lost(
+            main,
+            [event(extra, false), event(main, true)].iter()
+        ));
     }
 
     #[test]
