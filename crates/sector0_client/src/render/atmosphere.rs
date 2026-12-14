@@ -1,10 +1,20 @@
+use std::path::{Path, PathBuf};
+
 use bevy::prelude::*;
+use mcrs_minecraft_client_jar::{ClientJar, Progress, vanilla_data};
+use mcrs_minecraft_client_world::joined_game::CurrentDimension;
 use mcrs_minecraft_dimension_environment::environment::WeatherLevel;
+use mcrs_minecraft_nbt::tag::NbtTag;
+use mcrs_minecraft_network::client::{ConnectionEnded, RegistriesReceived};
 use mcrs_minecraft_network::event::Received;
+use mcrs_minecraft_network::join::Configuration;
+use mcrs_minecraft_protocol::Decode;
+use mcrs_minecraft_protocol::packets::configuration::clientbound::ClientboundRegistryData;
 use mcrs_minecraft_protocol_game::clientbound::ClientboundGameEvent;
 use mcrs_minecraft_protocol_game::game_event::GameEventKind;
 use mcrs_minecraft_render::CameraOrigin;
 use sector0_protocol::ServerMessage;
+use serde::Deserialize;
 
 use crate::protocol_bridge::Sector0ServerEvent;
 
@@ -39,6 +49,254 @@ pub struct ShockRing {
     pub max_radius_m: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrecipitationKind {
+    None,
+    Rain,
+    Snow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BiomeClimate {
+    pub has_precipitation: bool,
+    pub base_temperature: f32,
+    pub frozen_ocean: bool,
+}
+
+impl BiomeClimate {
+    pub const RAIN_TEMPERATURE: f32 = 0.15;
+    pub const OVERWORLD_SEA_LEVEL: i32 = 63;
+
+    /// Matches Java `net.minecraft.world.level.biome.Biome.getHeightAdjustedTemperature`
+    /// (`sea_level + 17` cutoff, `0.05 / 40.0` lapse per block above cutoff).
+    /// shortcut: omits PerlinSimplexNoise jitter (~±8 blocks at snowline and warm pockets in frozen_ocean), add if block-exact noise parity is needed.
+    #[must_use]
+    pub fn temperature_at(self, y: i32, sea_level: i32) -> f32 {
+        if !self.base_temperature.is_finite() {
+            return 0.8;
+        }
+        let cutoff = sea_level.saturating_add(17);
+        if y > cutoff {
+            self.base_temperature - (y - cutoff) as f32 * (0.05 / 40.0)
+        } else {
+            self.base_temperature
+        }
+    }
+
+    #[must_use]
+    pub fn precipitation_at(self, y: i32, sea_level: i32) -> PrecipitationKind {
+        if !self.has_precipitation {
+            return PrecipitationKind::None;
+        }
+        if self.temperature_at(y, sea_level) < Self::RAIN_TEMPERATURE {
+            PrecipitationKind::Snow
+        } else {
+            PrecipitationKind::Rain
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct BiomeClimateJson {
+    has_precipitation: bool,
+    temperature: f32,
+    #[serde(default)]
+    temperature_modifier: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DimensionTypeSkylightJson {
+    has_skylight: bool,
+}
+
+fn safe_vanilla_json_path(root: &Path, subdir: &str, resource_path: &str) -> Option<PathBuf> {
+    if resource_path.is_empty()
+        || resource_path.contains("..")
+        || resource_path.starts_with('/')
+        || resource_path.contains('\\')
+    {
+        return None;
+    }
+    Some(root.join(subdir).join(format!("{resource_path}.json")))
+}
+
+fn parse_biome_nbt(tag: &NbtTag) -> Option<BiomeClimate> {
+    let NbtTag::Compound(compound) = tag else {
+        return None;
+    };
+    let mut has_precipitation = None;
+    let mut temperature = None;
+    let mut frozen_ocean = false;
+    for (k, v) in &compound.child_tags {
+        match k.as_str() {
+            "has_precipitation" => {
+                if let NbtTag::Byte(b) = v {
+                    has_precipitation = Some(*b != 0);
+                }
+            }
+            "temperature" => match v {
+                NbtTag::Float(f) if f.is_finite() => temperature = Some(*f),
+                NbtTag::Double(d) if d.is_finite() => temperature = Some(*d as f32),
+                _ => {}
+            },
+            "temperature_modifier" => {
+                if let NbtTag::String(s) = v {
+                    frozen_ocean = s == "frozen";
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(BiomeClimate {
+        has_precipitation: has_precipitation?,
+        base_temperature: temperature?,
+        frozen_ocean,
+    })
+}
+
+fn parse_biome_json(path: &Path) -> Option<BiomeClimate> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let parsed: BiomeClimateJson = serde_json::from_str(&text).ok()?;
+    if !parsed.temperature.is_finite() {
+        return None;
+    }
+    Some(BiomeClimate {
+        has_precipitation: parsed.has_precipitation,
+        base_temperature: parsed.temperature,
+        frozen_ocean: parsed.temperature_modifier.as_deref() == Some("frozen"),
+    })
+}
+
+fn parse_dimension_skylight_nbt(tag: &NbtTag) -> Option<bool> {
+    let NbtTag::Compound(compound) = tag else {
+        return None;
+    };
+    compound.child_tags.iter().find_map(|(k, v)| {
+        if k == "has_skylight"
+            && let NbtTag::Byte(b) = v
+        {
+            Some(*b != 0)
+        } else {
+            None
+        }
+    })
+}
+
+fn parse_dimension_skylight_json(path: &Path) -> Option<bool> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let parsed: DimensionTypeSkylightJson = serde_json::from_str(&text).ok()?;
+    Some(parsed.has_skylight)
+}
+
+/// Session biome and dimension skylight table decoded from `RegistriesReceived`
+/// (inline server NBT first, cached vanilla datapack JSON when `vanilla_known`).
+#[derive(Resource, Clone, Debug, Default)]
+pub struct BiomeClimateTable {
+    biomes: Vec<Option<BiomeClimate>>,
+    dimension_skylights: Vec<Option<bool>>,
+    generation: u64,
+}
+
+impl BiomeClimateTable {
+    pub fn is_loaded(&self) -> bool {
+        !self.biomes.is_empty()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn climate(&self, biome_id: u16) -> Option<BiomeClimate> {
+        self.biomes.get(usize::from(biome_id)).copied().flatten()
+    }
+
+    pub fn dimension_has_skylight(&self, dim: Option<&CurrentDimension>) -> bool {
+        let Some(dim) = dim else {
+            return true;
+        };
+        if let Some(Some(sky)) = self.dimension_skylights.get(dim.dimension_type.index()) {
+            return *sky;
+        }
+        let key = dim.key.as_str();
+        key != "minecraft:the_nether" && key != "minecraft:the_end"
+    }
+
+    pub fn load_from_configuration(&mut self, config: &Configuration, vanilla_dir: Option<&Path>) {
+        self.biomes.clear();
+        self.dimension_skylights.clear();
+        for body in &config.registry_data {
+            let Ok(data) = ClientboundRegistryData::decode(&mut &body[..]) else {
+                continue;
+            };
+            if data.registry.namespace() != "minecraft" {
+                continue;
+            }
+            match data.registry.path() {
+                "worldgen/biome" => {
+                    for entry in data.entries {
+                        let climate = entry
+                            .data
+                            .as_deref()
+                            .and_then(parse_biome_nbt)
+                            .or_else(|| {
+                                if !config.vanilla_known || entry.id.namespace() != "minecraft" {
+                                    return None;
+                                }
+                                let path = safe_vanilla_json_path(
+                                    vanilla_dir?,
+                                    "worldgen/biome",
+                                    entry.id.path(),
+                                )?;
+                                parse_biome_json(&path)
+                            });
+                        self.biomes.push(climate);
+                    }
+                }
+                "dimension_type" => {
+                    for entry in data.entries {
+                        let sky = entry
+                            .data
+                            .as_deref()
+                            .and_then(parse_dimension_skylight_nbt)
+                            .or_else(|| {
+                                if !config.vanilla_known || entry.id.namespace() != "minecraft" {
+                                    return None;
+                                }
+                                let path = safe_vanilla_json_path(
+                                    vanilla_dir?,
+                                    "dimension_type",
+                                    entry.id.path(),
+                                )?;
+                                parse_dimension_skylight_json(&path)
+                            });
+                        self.dimension_skylights.push(sky);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub fn clear(&mut self) {
+        self.biomes.clear();
+        self.dimension_skylights.clear();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_test_entries(
+        biomes: Vec<Option<BiomeClimate>>,
+        dimension_skylights: Vec<Option<bool>>,
+    ) -> Self {
+        Self {
+            biomes,
+            dimension_skylights,
+            generation: 1,
+        }
+    }
+}
+
 #[derive(Resource, Clone, Debug)]
 pub struct Sector0AtmosphereState {
     pub rain_level: f32,
@@ -50,6 +308,7 @@ pub struct Sector0AtmosphereState {
     pub snow_cover: f32,
     pub blizzard_haze: f32,
     snow_cover_target: f32,
+    rain_cover_target: f32,
     pub shock_rings: Vec<ShockRing>,
 }
 
@@ -65,6 +324,7 @@ impl Default for Sector0AtmosphereState {
             snow_cover: 0.0,
             blizzard_haze: 0.0,
             snow_cover_target: 0.0,
+            rain_cover_target: 1.0,
             shock_rings: Vec::new(),
         }
     }
@@ -111,6 +371,14 @@ impl Sector0AtmosphereState {
         };
     }
 
+    pub fn set_rain_cover_target(&mut self, target: f32) {
+        self.rain_cover_target = if target.is_finite() {
+            target.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+    }
+
     pub fn step(&mut self, dt: f32, raw_rain: f32, raw_thunder: f32, local_ground_y: Option<f32>) {
         let dt = if dt.is_finite() && dt > 0.0 {
             dt.min(0.1)
@@ -139,7 +407,8 @@ impl Sector0AtmosphereState {
             + (target_blizzard - self.blizzard_haze) * (dt * 1.2).min(1.0))
         .clamp(0.0, 1.0);
 
-        let wet_target = target_rain * (1.0 - self.snow_cover * 0.75);
+        let wet_target =
+            target_rain * self.rain_cover_target * (1.0 - self.snow_cover * 0.75);
         let wet_rate = if wet_target > self.wetness {
             0.18
         } else {
@@ -164,8 +433,51 @@ pub struct Sector0AtmospherePlugin;
 impl Plugin for Sector0AtmospherePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Sector0AtmosphereState>()
+            .init_resource::<BiomeClimateTable>()
             .add_observer(on_weather)
-            .add_systems(Update, (consume_atmosphere_events, tick_atmosphere).chain());
+            .add_observer(on_registries_received)
+            .add_systems(
+                Update,
+                (
+                    clear_climate_on_disconnect,
+                    consume_atmosphere_events,
+                    tick_atmosphere,
+                )
+                    .chain(),
+            );
+    }
+}
+
+fn on_registries_received(
+    event: On<RegistriesReceived>,
+    mut table: ResMut<BiomeClimateTable>,
+    mut vanilla_dir: Local<Option<PathBuf>>,
+) {
+    if event.configuration.vanilla_known && vanilla_dir.is_none() {
+        *vanilla_dir = vanilla_data(
+            &ClientJar::InstalledOrDownloaded,
+            None,
+            &Progress::default(),
+        )
+        .ok();
+    }
+    table.load_from_configuration(&event.configuration, vanilla_dir.as_deref());
+    let resolved = table.biomes.iter().filter(|b| b.is_some()).count();
+    tracing::info!(
+        biomes_total = table.biomes.len(),
+        biomes_resolved = resolved,
+        dimension_types = table.dimension_skylights.len(),
+        vanilla_known = event.configuration.vanilla_known,
+        "loaded_biome_climate_table"
+    );
+}
+
+fn clear_climate_on_disconnect(
+    mut ended: MessageReader<ConnectionEnded>,
+    mut table: ResMut<BiomeClimateTable>,
+) {
+    if ended.read().next().is_some() {
+        table.clear();
     }
 }
 
@@ -371,5 +683,108 @@ mod tests {
             snow.step(0.1, 0.0, 0.0, Some(-60.0));
         }
         assert!(snow.blizzard_haze < 0.05 && snow.blizzard_haze.is_finite());
+    }
+
+    #[test]
+    fn biome_climate_matches_java_thresholds_altitude_and_dry_biomes() {
+        let snowy_plains = BiomeClimate {
+            has_precipitation: true,
+            base_temperature: 0.0,
+            frozen_ocean: false,
+        };
+        let plains = BiomeClimate {
+            has_precipitation: true,
+            base_temperature: 0.8,
+            frozen_ocean: false,
+        };
+        let desert = BiomeClimate {
+            has_precipitation: false,
+            base_temperature: 2.0,
+            frozen_ocean: false,
+        };
+        let windswept_hills = BiomeClimate {
+            has_precipitation: true,
+            base_temperature: 0.2,
+            frozen_ocean: false,
+        };
+        let sea = BiomeClimate::OVERWORLD_SEA_LEVEL;
+        assert_eq!(snowy_plains.precipitation_at(64, sea), PrecipitationKind::Snow);
+        assert_eq!(plains.precipitation_at(64, sea), PrecipitationKind::Rain);
+        assert_eq!(desert.precipitation_at(64, sea), PrecipitationKind::None);
+        assert_eq!(desert.precipitation_at(200, sea), PrecipitationKind::None);
+        // Windswept hills (base 0.2) crosses 0.15 at y = (63 + 17) + 40 = 120.
+        assert_eq!(windswept_hills.precipitation_at(75, sea), PrecipitationKind::Rain);
+        assert_eq!(windswept_hills.precipitation_at(119, sea), PrecipitationKind::Rain);
+        assert_eq!(windswept_hills.precipitation_at(121, sea), PrecipitationKind::Snow);
+        assert_eq!(windswept_hills.precipitation_at(150, sea), PrecipitationKind::Snow);
+    }
+
+    #[test]
+    fn climate_table_decodes_nbt_and_handles_missing_unknown_entries_cleanly() {
+        use mcrs_minecraft_nbt::compound::NbtCompound;
+        use mcrs_minecraft_protocol::Encode;
+        use mcrs_minecraft_protocol::registry::Entry;
+        use mcrs_minecraft_resource::ResourceLocation;
+        use std::borrow::Cow;
+
+        let make_nbt = |precip: bool, temp: f32| {
+            NbtTag::Compound(NbtCompound {
+                child_tags: vec![
+                    ("has_precipitation".to_owned(), NbtTag::Byte(i8::from(precip))),
+                    ("temperature".to_owned(), NbtTag::Float(temp)),
+                ],
+            })
+        };
+        let packet = ClientboundRegistryData {
+            registry: ResourceLocation::read("minecraft:worldgen/biome").unwrap(),
+            entries: vec![
+                Entry {
+                    id: ResourceLocation::read("minecraft:snowy_plains").unwrap(),
+                    data: Some(Cow::Owned(make_nbt(true, 0.0))),
+                },
+                Entry {
+                    id: ResourceLocation::read("minecraft:desert").unwrap(),
+                    data: Some(Cow::Owned(make_nbt(false, 2.0))),
+                },
+                Entry {
+                    id: ResourceLocation::read("custom:unknown_biome").unwrap(),
+                    data: None,
+                },
+            ],
+        };
+        let mut bytes = Vec::new();
+        packet.encode(&mut bytes).unwrap();
+        let config = Configuration {
+            registry_data: vec![bytes.into()],
+            tags: Vec::new(),
+            vanilla_known: false,
+        };
+        let mut table = BiomeClimateTable::default();
+        table.load_from_configuration(&config, None);
+        assert!(table.is_loaded());
+        assert_eq!(
+            table.climate(0).map(|c| c.precipitation_at(64, 63)),
+            Some(PrecipitationKind::Snow)
+        );
+        assert_eq!(
+            table.climate(1).map(|c| c.precipitation_at(64, 63)),
+            Some(PrecipitationKind::None)
+        );
+        assert_eq!(table.climate(2), None);
+        assert_eq!(table.climate(999), None);
+        table.clear();
+        assert!(!table.is_loaded());
+    }
+
+    #[test]
+    fn dry_biome_rain_cover_keeps_wetness_at_zero() {
+        let mut dry = Sector0AtmosphereState::default();
+        dry.set_rain_cover_target(0.0);
+        dry.set_snow_cover_target(0.0);
+        for _ in 0..40 {
+            dry.step(0.1, 1.0, 0.0, Some(64.0));
+        }
+        assert_eq!(dry.wetness, 0.0);
+        assert_eq!(dry.blizzard_haze, 0.0);
     }
 }

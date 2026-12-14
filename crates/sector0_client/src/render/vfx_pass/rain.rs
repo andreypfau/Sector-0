@@ -1,6 +1,7 @@
 //! World-anchored precipitation. Cache only the first exposed surface in
 //! each nearby column, including transparent roofs. No screen-space overlay.
 use super::{ExtractedVfx, MAX_PARTICLES, Particle, ParticleKind};
+use crate::render::atmosphere::{BiomeClimate, BiomeClimateTable, PrecipitationKind};
 use crate::render::config::Sector0ShaderPreset;
 use bevy::prelude::*;
 use mcrs_minecraft_block::definition::{BlockStateFlags, Blocks};
@@ -8,48 +9,66 @@ use mcrs_minecraft_block::fluid_keys::Fluid;
 use mcrs_minecraft_client_world::column::Column;
 use mcrs_minecraft_client_world::column_change::ColumnChange;
 use mcrs_minecraft_client_world::column_store::ColumnStore;
+use mcrs_minecraft_client_world::joined_game::CurrentDimension;
 use mcrs_minecraft_render::CameraOrigin;
-use mcrs_voxel::{ColumnPos, LocalPos};
-use std::collections::HashMap;
+use mcrs_minecraft_volume::BiomeVolume;
+use mcrs_voxel::{BlockPos, ColumnPos, LocalPos, SectionPos};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy)]
 pub(in crate::render) struct Surface {
     pub(in crate::render) top: f32,
     pub(in crate::render) water: bool,
-    pub(in crate::render) snowy: bool,
+    pub(in crate::render) biome_id: Option<u16>,
 }
 
 type Tile = [Option<Surface>; 256];
 
-#[derive(Default, Resource)]
-pub(super) struct Roofs(HashMap<ColumnPos, Tile>);
+#[derive(Resource)]
+pub(super) struct Roofs {
+    tiles: HashMap<ColumnPos, Tile>,
+    filled_sections: HashSet<SectionPos>,
+    climate_gen: u64,
+    sky_light: bool,
+}
+
+impl Default for Roofs {
+    fn default() -> Self {
+        Self {
+            tiles: HashMap::new(),
+            filled_sections: HashSet::new(),
+            climate_gen: 0,
+            sky_light: true,
+        }
+    }
+}
 
 impl Roofs {
     fn surface_at(&self, x: i32, z: i32) -> Option<Surface> {
         let pos = ColumnPos::new(x.div_euclid(16), z.div_euclid(16));
         let idx = (z.rem_euclid(16) * 16 + x.rem_euclid(16)) as usize;
-        *self.0.get(&pos)?.get(idx)?
+        *self.tiles.get(&pos)?.get(idx)?
     }
+}
 
-    fn is_column_snowy(&self, x: i32, z: i32, surface: Surface) -> bool {
-        if surface.snowy {
-            return true;
-        }
-        // Let roofs, trees, or stairs sitting inside a snow patch receive snow instead of rain.
-        const OFFSETS: [(i32, i32); 8] = [
-            (-2, 0),
-            (2, 0),
-            (0, -2),
-            (0, 2),
-            (-4, 0),
-            (4, 0),
-            (0, -4),
-            (0, 4),
-        ];
-        OFFSETS
-            .iter()
-            .any(|&(dx, dz)| self.surface_at(x + dx, z + dz).is_some_and(|s| s.snowy))
+/// Evaluates precipitation kind for a single column at `eval_y` from real session biome climate.
+/// Falls back to Rain when biome or climate registry data is unknown/unavailable so a stray snow
+/// or ice block never flips a whole region to snow.
+pub(in crate::render) fn column_precipitation(
+    surface: Surface,
+    eval_y: i32,
+    climates: Option<&BiomeClimateTable>,
+    sky_light: bool,
+) -> PrecipitationKind {
+    if !sky_light {
+        return PrecipitationKind::None;
     }
+    if let (Some(table), Some(biome_id)) = (climates, surface.biome_id)
+        && let Some(climate) = table.climate(biome_id)
+    {
+        return climate.precipitation_at(eval_y, BiomeClimate::OVERWORLD_SEA_LEVEL);
+    }
+    PrecipitationKind::Rain
 }
 
 /// Identifies snowy/icy blocks and returns `(is_snowy, optional_snow_layer_height)`.
@@ -87,19 +106,39 @@ pub(in crate::render) fn is_snowy_block(
 }
 
 pub(in crate::render) fn scan(column: &Column, blocks: &Blocks) -> Tile {
+    scan_inner(column, blocks, None)
+}
+
+fn scan_with_biomes(
+    column: &Column,
+    blocks: &Blocks,
+    col_pos: ColumnPos,
+    columns: &ColumnStore,
+    filled_sections: &HashSet<SectionPos>,
+) -> Tile {
+    scan_inner(column, blocks, Some((col_pos, columns, filled_sections)))
+}
+
+fn scan_inner(
+    column: &Column,
+    blocks: &Blocks,
+    biome_ctx: Option<(ColumnPos, &ColumnStore, &HashSet<SectionPos>)>,
+) -> Tile {
     let mut tile = [None; 256];
     // Scan occupied sections only. Flat worlds can have twenty empty ones.
     let layers: Vec<_> = column
         .sections()
         .filter_map(|(y, sec)| Some((y, sec?)))
         .collect();
-    for (sy, sec) in layers.into_iter().rev() {
+    for (layer_idx, &(sy, sec)) in layers.iter().enumerate().rev() {
         for (i, dst) in tile.iter_mut().enumerate() {
             if dst.is_some() {
                 continue;
             }
             for y in (0..16u8).rev() {
-                let idx = LocalPos::new((i % 16) as u8, y, (i / 16) as u8).index();
+                let lx = (i % 16) as u8;
+                let lz = (i / 16) as u8;
+                let idx = LocalPos::new(lx, y, lz).index();
                 let Some(&id) = sec.blocks.get(idx) else {
                     continue;
                 };
@@ -107,7 +146,7 @@ pub(in crate::render) fn scan(column: &Column, blocks: &Blocks) -> Tile {
                 if state.flags.contains(BlockStateFlags::IS_AIR) {
                     continue;
                 }
-                let (snowy, snow_layer_h) = is_snowy_block(blocks, id);
+                let (_, snow_layer_h) = is_snowy_block(blocks, id);
                 // Use the collision shape for transparent roofs and partial
                 // blocks. Top and bottom slabs must end rain at different Y.
                 let solid_height = blocks
@@ -122,10 +161,33 @@ pub(in crate::render) fn scan(column: &Column, blocks: &Blocks) -> Tile {
                     continue;
                 }
                 let depth = if water { 0.88 } else { solid_height };
+                let block_y = sy * 16 + i32::from(y);
+                let biome_id = biome_ctx.and_then(|(col_pos, columns, filled)| {
+                    let wx = col_pos.x * 16 + i32::from(lx);
+                    let wz = col_pos.z * 16 + i32::from(lz);
+                    let sp = SectionPos::new(col_pos.x, sy, col_pos.z);
+                    if !filled.contains(&sp) {
+                        return columns.biome_at(BlockPos::new(wx, block_y, wz)).ok();
+                    }
+                    // Client-synthesized sections from local block edits default to biome 0;
+                    // read the received biome from the nearest server section below.
+                    layers[..layer_idx]
+                        .iter()
+                        .rev()
+                        .find(|&&(below_sy, _)| {
+                            !filled.contains(&SectionPos::new(col_pos.x, below_sy, col_pos.z))
+                        })
+                        .and_then(|&(below_sy, _)| {
+                            columns
+                                .biome_at(BlockPos::new(wx, below_sy * 16 + 15, wz))
+                                .ok()
+                        })
+                        .or_else(|| columns.biome_at(BlockPos::new(wx, block_y, wz)).ok())
+                });
                 *dst = Some(Surface {
-                    top: (sy * 16 + i32::from(y)) as f32 + depth,
+                    top: block_y as f32 + depth,
                     water,
-                    snowy,
+                    biome_id,
                 });
                 break;
             }
@@ -137,66 +199,102 @@ pub(in crate::render) fn scan(column: &Column, blocks: &Blocks) -> Tile {
     tile
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn refresh(
     mut changes: MessageReader<ColumnChange>,
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
     origin: Option<Res<CameraOrigin>>,
+    climates: Option<Res<BiomeClimateTable>>,
+    dimension: Query<&CurrentDimension>,
     mut atmosphere: ResMut<super::Sector0AtmosphereState>,
     mut roofs: ResMut<Roofs>,
 ) {
     for change in changes.read() {
-        let pos = match *change {
-            ColumnChange::Arrived(p, _) | ColumnChange::Departed(p, _) => p,
-            ColumnChange::Reblocked(p, _) => ColumnPos::new(p.x.div_euclid(16), p.z.div_euclid(16)),
-            ColumnChange::Filled(p) => ColumnPos::new(p.x, p.z),
-            _ => continue,
-        };
-        roofs.0.remove(&pos);
+        match *change {
+            ColumnChange::Arrived(p, _) | ColumnChange::Departed(p, _) => {
+                roofs.tiles.remove(&p);
+                roofs.filled_sections.retain(|sp| sp.x != p.x || sp.z != p.z);
+            }
+            ColumnChange::Reblocked(p, _) => {
+                roofs
+                    .tiles
+                    .remove(&ColumnPos::new(p.x.div_euclid(16), p.z.div_euclid(16)));
+            }
+            ColumnChange::Filled(sp) => {
+                roofs.filled_sections.insert(sp);
+                roofs.tiles.remove(&ColumnPos::new(sp.x, sp.z));
+            }
+            _ => {}
+        }
     }
     let (Some(columns), Some(blocks), Some(origin)) = (columns, blocks, origin) else {
-        roofs.0.clear();
+        roofs.tiles.clear();
+        roofs.filled_sections.clear();
         atmosphere.set_snow_cover_target(0.0);
+        atmosphere.set_rain_cover_target(1.0);
         return;
     };
-    if blocks.is_changed() {
-        roofs.0.clear();
+    let dim = dimension.single().ok();
+    roofs.sky_light = match climates.as_deref() {
+        Some(table) => table.dimension_has_skylight(dim),
+        None => dim.is_none_or(|d| {
+            let key = d.key.as_str();
+            key != "minecraft:the_nether" && key != "minecraft:the_end"
+        }),
+    };
+    let climate_gen = climates.as_deref().map_or(0, BiomeClimateTable::generation);
+    if blocks.is_changed() || roofs.climate_gen != climate_gen {
+        roofs.tiles.clear();
+        roofs.climate_gen = climate_gen;
     }
     let center = origin.section;
     roofs
-        .0
+        .tiles
         .retain(|p, _| p.x.abs_diff(center.x) <= 1 && p.z.abs_diff(center.z) <= 1);
     let range = if atmosphere.rain_level > 0.02 { 1 } else { 0 };
     for z in center.z - range..=center.z + range {
         for x in center.x - range..=center.x + range {
             let pos = ColumnPos::new(x, z);
-            if let Some(col) = columns.get(pos) {
-                roofs.0.entry(pos).or_insert_with(|| scan(col, &blocks));
+            if let Some(col) = columns.get(pos)
+                && !roofs.tiles.contains_key(&pos)
+            {
+                let tile = scan_with_biomes(col, &blocks, pos, &columns, &roofs.filled_sections);
+                roofs.tiles.insert(pos, tile);
             }
         }
     }
     let cam = origin.section.as_dvec3() * 16.0 + origin.offset.as_dvec3();
     if cam.is_finite() {
         let cx = cam.x.floor() as i32;
+        let cy = cam.y.floor() as i32;
         let cz = cam.z.floor() as i32;
         let mut total = 0u32;
-        let mut snowy = 0u32;
+        let mut snow_cols = 0u32;
+        let mut rain_cols = 0u32;
         for dz in (-10..=10).step_by(2) {
             for dx in (-10..=10).step_by(2) {
                 if let Some(s) = roofs.surface_at(cx + dx, cz + dz) {
                     total += 1;
-                    if s.snowy {
-                        snowy += 1;
+                    let eval_y = cy.max(s.top.floor() as i32);
+                    match column_precipitation(s, eval_y, climates.as_deref(), roofs.sky_light) {
+                        PrecipitationKind::Snow => snow_cols += 1,
+                        PrecipitationKind::Rain => rain_cols += 1,
+                        PrecipitationKind::None => {}
                     }
                 }
             }
         }
-        let frac = if total > 0 {
-            snowy as f32 / total as f32
+        let (snow_frac, rain_frac) = if total > 0 {
+            (
+                snow_cols as f32 / total as f32,
+                rain_cols as f32 / total as f32,
+            )
         } else {
-            0.0
+            (0.0, 1.0)
         };
-        atmosphere.set_snow_cover_target((frac * 2.2).clamp(0.0, 1.0));
+        atmosphere.set_snow_cover_target(snow_frac);
+        atmosphere.set_rain_cover_target(rain_frac);
     }
 }
 
@@ -228,6 +326,10 @@ pub(super) fn emit(world: &World, out: &mut ExtractedVfx) {
     ) else {
         return;
     };
+    if !roofs.sky_light {
+        return;
+    }
+    let climates = world.get_resource::<BiomeClimateTable>();
     let radius = precipitation_radius(out.config.preset);
     let low = out.config.preset == Sector0ShaderPreset::Low;
     let center = origin.section.as_dvec3() * 16. + origin.offset.as_dvec3();
@@ -235,6 +337,39 @@ pub(super) fn emit(world: &World, out: &mut ExtractedVfx) {
         return;
     }
     let cell = center.floor().as_ivec3();
+    emit_disk(
+        out,
+        center,
+        cell,
+        radius,
+        low,
+        climates,
+        roofs.sky_light,
+        |qx, qz| roofs.surface_at(qx, qz),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_disk(
+    out: &mut ExtractedVfx,
+    center: bevy::math::DVec3,
+    cell: IVec3,
+    radius: i32,
+    low: bool,
+    climates: Option<&BiomeClimateTable>,
+    sky_light: bool,
+    lookup: impl Fn(i32, i32) -> Option<Surface>,
+) {
+    if !sky_light {
+        return;
+    }
+    let precip_at = |x: i32, z: i32| -> Option<(Surface, PrecipitationKind)> {
+        let surface = lookup(x, z)?;
+        let eval_y = cell.y.max(surface.top.floor() as i32);
+        let precip = column_precipitation(surface, eval_y, climates, sky_light);
+        Some((surface, precip))
+    };
+    let mut any_snow = false;
     for dz in -radius..=radius {
         for dx in -radius..=radius {
             if dx * dx + dz * dz > radius * radius {
@@ -242,21 +377,34 @@ pub(super) fn emit(world: &World, out: &mut ExtractedVfx) {
             }
             let x = cell.x + dx;
             let z = cell.z + dz;
-            if let Some(surface) = roofs.surface_at(x, z) {
-                if roofs.is_column_snowy(x, z, surface) {
-                    emit_snow_column_with_lookup(
-                        out,
-                        center,
-                        x,
-                        z,
-                        radius as f32,
-                        low,
-                        |qx, qz| roofs.surface_at(qx, qz),
-                    );
-                } else {
-                    streaks(out, center, x, z, surface, radius as f32);
+            if let Some((surface, precip)) = precip_at(x, z) {
+                match precip {
+                    PrecipitationKind::Rain => {
+                        streaks(out, center, x, z, surface, radius as f32);
+                    }
+                    PrecipitationKind::Snow => any_snow = true,
+                    PrecipitationKind::None => {}
                 }
             }
+        }
+    }
+    if !any_snow {
+        return;
+    }
+    for dz in -radius..=radius {
+        for dx in -radius..=radius {
+            if dx * dx + dz * dz > radius * radius {
+                continue;
+            }
+            emit_snow_column_with_lookup(
+                out,
+                center,
+                cell.x + dx,
+                cell.z + dz,
+                radius as f32,
+                low,
+                &precip_at,
+            );
         }
     }
 }
@@ -271,7 +419,9 @@ pub(super) fn emit_snow_column(
     radius: f32,
     low: bool,
 ) {
-    emit_snow_column_with_lookup(out, eye, x, z, radius, low, |_, _| Some(surface));
+    emit_snow_column_with_lookup(out, eye, x, z, radius, low, |_, _| {
+        Some((surface, PrecipitationKind::Snow))
+    });
 }
 
 fn emit_snow_column_with_lookup(
@@ -281,7 +431,7 @@ fn emit_snow_column_with_lookup(
     z: i32,
     radius: f32,
     low: bool,
-    lookup: impl Fn(i32, i32) -> Option<Surface>,
+    lookup: impl Fn(i32, i32) -> Option<(Surface, PrecipitationKind)>,
 ) {
     // Low preset halves snow particle density while atmosphere preserves overall blizzard visibility.
     if low && ((x + z) & 1) != 0 {
@@ -326,9 +476,12 @@ fn emit_snow_column_with_lookup(
             f64::from(z) + f64::from(dz) + 0.6 * drift_travel + f64::from(sway_z),
             eye.z,
         );
-        let Some(live_surf) = lookup(wx.floor() as i32, wz.floor() as i32) else {
+        let Some((live_surf, live_precip)) = lookup(wx.floor() as i32, wz.floor() as i32) else {
             continue;
         };
+        if live_precip != PrecipitationKind::Snow {
+            continue;
+        }
         let horiz_sq = ((wx - eye.x).powi(2) + (wz - eye.z).powi(2)) as f32;
         let near = horiz_sq < 30.25; // < 5.5m: sparse large flakes; >= 5.5m: fine mid layer
         if near && sample((i as u32 * 5) % 24) < if low { 0.74 } else { 0.44 } {
@@ -372,8 +525,8 @@ fn emit_snow_column_with_lookup(
         let blow_travel = f64::from(out.time_sec * lateral * 1.45);
         let bwx = wrap_around(f64::from(x) + f64::from(dx) + 0.8 * blow_travel, eye.x);
         let bwz = wrap_around(f64::from(z) + f64::from(dz) + 0.6 * blow_travel, eye.z);
-        if let Some(live_surf) = lookup(bwx.floor() as i32, bwz.floor() as i32)
-            && live_surf.snowy
+        if let Some((live_surf, live_precip)) = lookup(bwx.floor() as i32, bwz.floor() as i32)
+            && live_precip == PrecipitationKind::Snow
         {
             let by = live_surf.top + 0.18 + sample(8) * 0.82;
             let horiz_sq = ((bwx - eye.x).powi(2) + (bwz - eye.z).powi(2)) as f32;
@@ -509,7 +662,7 @@ mod tests {
                     Surface {
                         top: 4.,
                         water,
-                        snowy: false,
+                        biome_id: None,
                     },
                     15.,
                 );
@@ -541,7 +694,7 @@ mod tests {
                 Surface {
                     top: 0.,
                     water: false,
-                    snowy: false,
+                    biome_id: None,
                 },
                 15.,
             );
@@ -577,7 +730,7 @@ mod tests {
                 Surface {
                     top: 0.,
                     water: false,
-                    snowy: false,
+                    biome_id: None,
                 },
                 15.,
             );
@@ -622,7 +775,7 @@ mod tests {
                         Surface {
                             top: roof_top,
                             water: false,
-                            snowy: true,
+                            biome_id: None,
                         },
                         radius as f32,
                         preset == Sector0ShaderPreset::Low,
@@ -683,5 +836,163 @@ mod tests {
         // Low preset uses significantly fewer particles than High while keeping visibility via atmosphere.
         let low = emit_field(Sector0ShaderPreset::Low, 1.0, 0.0);
         assert!(!low.is_empty() && low.len() * 2 < blizzard.len());
+    }
+
+    #[test]
+    fn climate_controls_bare_cold_snow_single_warm_ice_dry_altitude_border_and_unknown_fallback() {
+        let table = BiomeClimateTable::from_test_entries(
+            vec![
+                // 0: snowy_plains (cold, precipitates)
+                Some(BiomeClimate {
+                    has_precipitation: true,
+                    base_temperature: 0.0,
+                    frozen_ocean: false,
+                }),
+                // 1: plains (warm, precipitates)
+                Some(BiomeClimate {
+                    has_precipitation: true,
+                    base_temperature: 0.8,
+                    frozen_ocean: false,
+                }),
+                // 2: savanna (dry, no precipitation)
+                Some(BiomeClimate {
+                    has_precipitation: false,
+                    base_temperature: 2.0,
+                    frozen_ocean: false,
+                }),
+                // 3: windswept_hills (base 0.2 -> rain at y=75, snow at y=150)
+                Some(BiomeClimate {
+                    has_precipitation: true,
+                    base_temperature: 0.2,
+                    frozen_ocean: false,
+                }),
+                // 4: unknown custom biome (missing climate)
+                None,
+            ],
+            vec![Some(true)],
+        );
+
+        let run_case = |eye: DVec3,
+                        table_opt: Option<&BiomeClimateTable>,
+                        sky_light: bool,
+                        lookup: &dyn Fn(i32, i32) -> Option<Surface>| {
+            let mut out = ExtractedVfx {
+                rain_level: 1.0,
+                thunder_level: 0.0,
+                time_sec: 3.25,
+                ..default()
+            };
+            out.config.preset = Sector0ShaderPreset::High;
+            emit_disk(
+                &mut out,
+                eye,
+                eye.floor().as_ivec3(),
+                12,
+                false,
+                table_opt,
+                sky_light,
+                lookup,
+            );
+            out.particles
+        };
+
+        // 1. Open cold biome over bare dirt/stone -> Snow, zero Rain.
+        let cold_bare = run_case(DVec3::new(0.5, 66.0, 0.5), Some(&table), true, &|_, _| {
+            Some(Surface {
+                top: 64.0,
+                water: false,
+                biome_id: Some(0),
+            })
+        });
+        assert!(cold_bare.iter().any(|p| p.kind == ParticleKind::Snow));
+        assert!(cold_bare.iter().all(|p| p.kind != ParticleKind::Rain));
+
+        // 2. Warm biome (even with ice/snow block on top) -> Rain only, ZERO Snow!
+        let warm_one_ice = run_case(DVec3::new(0.5, 66.0, 0.5), Some(&table), true, &|_, _| {
+            Some(Surface {
+                top: 64.0,
+                water: false,
+                biome_id: Some(1),
+            })
+        });
+        assert!(warm_one_ice.iter().any(|p| p.kind == ParticleKind::Rain));
+        assert!(warm_one_ice.iter().all(|p| p.kind != ParticleKind::Snow));
+
+        // 3. Dry biome -> zero Rain and zero Snow.
+        let dry = run_case(DVec3::new(0.5, 66.0, 0.5), Some(&table), true, &|_, _| {
+            Some(Surface {
+                top: 64.0,
+                water: false,
+                biome_id: Some(2),
+            })
+        });
+        assert!(dry.is_empty());
+
+        // 4. Altitude transition in windswept_hills: y=75 -> Rain, y=150 -> Snow.
+        let alt_low = run_case(DVec3::new(0.5, 76.0, 0.5), Some(&table), true, &|_, _| {
+            Some(Surface {
+                top: 74.0,
+                water: false,
+                biome_id: Some(3),
+            })
+        });
+        assert!(alt_low.iter().any(|p| p.kind == ParticleKind::Rain));
+        assert!(alt_low.iter().all(|p| p.kind != ParticleKind::Snow));
+
+        let alt_high = run_case(DVec3::new(0.5, 151.0, 0.5), Some(&table), true, &|_, _| {
+            Some(Surface {
+                top: 149.0,
+                water: false,
+                biome_id: Some(3),
+            })
+        });
+        assert!(alt_high.iter().any(|p| p.kind == ParticleKind::Snow));
+        assert!(alt_high.iter().all(|p| p.kind != ParticleKind::Rain));
+
+        // 5. Warm/cold border at x=0: Rain strictly on x<0, Snow strictly on x>=0 (no leak!).
+        let border = run_case(DVec3::new(0.0, 66.0, 0.0), Some(&table), true, &|x, _| {
+            Some(Surface {
+                top: 64.0,
+                water: false,
+                biome_id: Some(if x < 0 { 1 } else { 0 }),
+            })
+        });
+        assert!(border.iter().any(|p| p.kind == ParticleKind::Rain));
+        assert!(border.iter().any(|p| p.kind == ParticleKind::Snow));
+        assert!(
+            border
+                .iter()
+                .filter(|p| p.kind == ParticleKind::Rain)
+                .all(|p| p.pos_world[0] < 0.0)
+        );
+        assert!(
+            border
+                .iter()
+                .filter(|p| p.kind == ParticleKind::Snow)
+                .all(|p| p.pos_world[0] >= 0.0)
+        );
+
+        // 6. Unknown biome entry (id=4 or id=999) or missing registry -> safe Rain fallback, no Snow flip on stray ice.
+        for (tbl, bid) in [(Some(&table), Some(4)), (Some(&table), Some(999)), (None, None)] {
+            let fb = run_case(DVec3::new(0.5, 66.0, 0.5), tbl, true, &|_, _| {
+                Some(Surface {
+                    top: 64.0,
+                    water: false,
+                    biome_id: bid,
+                })
+            });
+            assert!(fb.iter().any(|p| p.kind == ParticleKind::Rain));
+            assert!(fb.iter().all(|p| p.kind != ParticleKind::Snow));
+        }
+
+        // 7. No skylight dimension (Nether/End) -> zero precipitation.
+        let no_sky = run_case(DVec3::new(0.5, 66.0, 0.5), Some(&table), false, &|_, _| {
+            Some(Surface {
+                top: 64.0,
+                water: false,
+                biome_id: Some(0),
+            })
+        });
+        assert!(no_sky.is_empty());
     }
 }
