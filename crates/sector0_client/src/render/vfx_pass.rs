@@ -54,6 +54,25 @@ pub enum ParticleKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LightningPattern {
+    ForkedCrown,
+    TwinStrike,
+    SteppedWhip,
+    SpiderAnvil,
+    HeavyNeedle,
+}
+
+impl LightningPattern {
+    pub const ALL: [Self; 5] = [
+        Self::ForkedCrown,
+        Self::TwinStrike,
+        Self::SteppedWhip,
+        Self::SpiderAnvil,
+        Self::HeavyNeedle,
+    ];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GroundSprayKind {
     Dry,
     WetMud,
@@ -162,6 +181,7 @@ pub struct Sector0VfxPool {
     pub bore_wisps: Vec<BoreWispEmitter>,
     pub vehicle_tracks: HashMap<u32, VehicleVfxTrack>,
     pub vehicle_fire_accum_s: f32,
+    lightning_seq: u32,
     rng_state: u64,
 }
 
@@ -903,8 +923,9 @@ impl Sector0VfxPool {
         }
     }
 
-    /// Spawns a dramatic pixel-art forked 3D lightning bolt descending from storm clouds to `pos`,
-    /// complete with side branches, ground electric sparks, scorched ozone smoke, and twin HDR lights.
+    /// Spawns a dramatic pixel-art 3D lightning strike descending from storm clouds to `pos`,
+    /// rotating across 5 distinct bolt silhouettes with ground-crawling arcs (no shockwave ring),
+    /// electric sparks, scorched ozone smoke, and twin HDR lights.
     pub fn spawn_lightning(
         &mut self,
         pos: [f64; 3],
@@ -913,13 +934,36 @@ impl Sector0VfxPool {
         if !pos.iter().all(|v| v.is_finite()) {
             return;
         }
+        // Mix coordinates & monotonic strike counter so consecutive strikes always vary wildly.
+        let pos_mix = pos[0].to_bits()
+            ^ pos[1].to_bits().rotate_left(17)
+            ^ pos[2].to_bits().rotate_left(37);
+        self.rng_state = self
+            .rng_state
+            .wrapping_add(pos_mix)
+            .wrapping_add(u64::from(self.lightning_seq).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let _ = self.next_rand();
+        let idx = (self.lightning_seq as usize) % LightningPattern::ALL.len();
+        self.lightning_seq = self.lightning_seq.wrapping_add(1);
+        self.spawn_lightning_with_pattern(pos, LightningPattern::ALL[idx], lights);
+    }
+
+    pub fn spawn_lightning_with_pattern(
+        &mut self,
+        pos: [f64; 3],
+        pattern: LightningPattern,
+        lights: Option<&mut Sector0DynamicLights>,
+    ) {
+        if !pos.iter().all(|v| v.is_finite()) {
+            return;
+        }
         let push_segment = |pool: &mut Self,
-                                a: [f64; 3],
-                                b: [f64; 3],
-                                width: f32,
-                                color: [f32; 3],
-                                alpha: f32,
-                                lifetime: f32| {
+                            a: [f64; 3],
+                            b: [f64; 3],
+                            width: f32,
+                            color: [f32; 3],
+                            alpha: f32,
+                            lifetime: f32| {
             let d = Vec3::new(
                 (b[0] - a[0]) as f32,
                 (b[1] - a[1]) as f32,
@@ -954,122 +998,327 @@ impl Sector0VfxPool {
             });
         };
 
-        // 1. Main jagged lightning trunk from +115 m storm ceiling down to ground strike point.
-        const SEGMENTS: usize = 18;
+        let emit_branch = |pool: &mut Self,
+                           start: [f64; 3],
+                           mut az: f32,
+                           steps: usize,
+                           horiz_step: f32,
+                           drop_step: f32,
+                           start_w: f32,
+                           core_col: [f32; 3],
+                           halo_col: [f32; 3],
+                           sub_fork_prob: f32,
+                           min_y: f64| {
+            let mut cur = start;
+            let mut dir_x = f64::from(az.cos());
+            let mut dir_z = f64::from(az.sin());
+            for s in 0..steps {
+                let frac = s as f32 / steps.max(1) as f32;
+                dir_x += f64::from(pool.rand_signed() * 0.52);
+                dir_z += f64::from(pool.rand_signed() * 0.52);
+                let step_len = f64::from(horiz_step * (0.65 + pool.next_rand() * 0.70));
+                let drop = f64::from(drop_step * (0.55 + pool.next_rand() * 0.90));
+                let next = [
+                    cur[0] + dir_x * step_len,
+                    (cur[1] - drop).max(min_y),
+                    cur[2] + dir_z * step_len,
+                ];
+                let w = (start_w * (1.0 - 0.58 * frac)).max(0.09);
+                push_segment(pool, cur, next, w, core_col, 0.88 - 0.28 * frac, 0.24);
+                push_segment(pool, cur, next, w * 2.0, halo_col, 0.24, 0.22);
+                if s >= 1 && s + 1 < steps && pool.next_rand() < sub_fork_prob {
+                    az += pool.rand_signed() * 1.15;
+                    let sub_mid = [
+                        next[0] + f64::from(az.cos() * horiz_step * 0.75),
+                        (next[1] - f64::from(drop_step * 0.85)).max(min_y),
+                        next[2] + f64::from(az.sin() * horiz_step * 0.75),
+                    ];
+                    let sub_end = [
+                        sub_mid[0] + f64::from((az + pool.rand_signed() * 0.7).cos() * horiz_step * 0.65),
+                        (sub_mid[1] - f64::from(drop_step * 0.95)).max(min_y),
+                        sub_mid[2] + f64::from((az + pool.rand_signed() * 0.7).sin() * horiz_step * 0.65),
+                    ];
+                    push_segment(pool, next, sub_mid, (w * 0.62).max(0.08), core_col, 0.72, 0.20);
+                    push_segment(pool, sub_mid, sub_end, (w * 0.45).max(0.07), core_col, 0.54, 0.18);
+                }
+                cur = next;
+            }
+        };
+
+        // Subtle electric palette variety per pattern (ice-cyan, crisp white-blue, violet-white).
+        let (core_col, halo_col, branch_col) = match pattern {
+            LightningPattern::ForkedCrown => ([3.8, 4.6, 7.2], [1.05, 1.50, 3.60], [2.7, 3.5, 6.2]),
+            LightningPattern::TwinStrike => ([4.0, 4.5, 7.4], [1.20, 1.35, 3.90], [2.8, 3.3, 6.4]),
+            LightningPattern::SteppedWhip => ([3.6, 4.9, 7.2], [0.85, 1.65, 3.60], [2.4, 3.8, 6.0]),
+            LightningPattern::SpiderAnvil => ([4.1, 4.3, 7.5], [1.35, 1.20, 4.00], [2.9, 3.1, 6.5]),
+            LightningPattern::HeavyNeedle => ([4.6, 5.2, 7.8], [1.30, 1.75, 4.20], [3.0, 3.8, 6.6]),
+        };
+
+        // 1. Build main jagged trunk tailored to the chosen pattern.
         let top_h = 115.0_f64;
-        let top_off_x = f64::from(self.rand_signed() * 4.8);
-        let top_off_z = f64::from(self.rand_signed() * 4.8);
-        let mut nodes = Vec::with_capacity(SEGMENTS + 1);
-        for i in 0..=SEGMENTS {
-            let t = i as f64 / SEGMENTS as f64;
+        let (segments, top_spread, jitter_amp, base_w, end_w) = match pattern {
+            LightningPattern::ForkedCrown => (18usize, 5.2_f32, 4.4_f32, 0.56_f32, 0.40_f32),
+            LightningPattern::TwinStrike => (17usize, 6.5_f32, 4.0_f32, 0.52_f32, 0.36_f32),
+            LightningPattern::SteppedWhip => (16usize, 22.0_f32, 8.2_f32, 0.50_f32, 0.36_f32),
+            LightningPattern::SpiderAnvil => (18usize, 4.2_f32, 3.2_f32, 0.52_f32, 0.42_f32),
+            LightningPattern::HeavyNeedle => (22usize, 2.2_f32, 2.3_f32, 0.84_f32, 0.62_f32),
+        };
+        let top_az = self.next_rand() * std::f32::consts::TAU;
+        let top_r = f64::from(top_spread * (0.45 + self.next_rand() * 0.55));
+        let top_off_x = f64::from(top_az.cos()) * top_r;
+        let top_off_z = f64::from(top_az.sin()) * top_r;
+
+        // SteppedWhip gets a strong mid-altitude dog-leg bend for an unmistakably crooked silhouette.
+        let bend_az = top_az + 1.4 + self.rand_signed() * 0.8;
+        let bend_amp = if pattern == LightningPattern::SteppedWhip {
+            f64::from(8.5 + self.next_rand() * 6.5)
+        } else {
+            0.0
+        };
+
+        let mut nodes = Vec::with_capacity(segments + 1);
+        for i in 0..=segments {
+            let t = i as f64 / segments as f64;
             let envelope = (t * std::f64::consts::PI).sin();
-            let jitter_x = if i == 0 || i == SEGMENTS {
+            let jx = if i == 0 || i == segments {
                 0.0
             } else {
-                f64::from(self.rand_signed() * 4.2) * envelope
+                f64::from(self.rand_signed() * jitter_amp) * envelope
             };
-            let jitter_z = if i == 0 || i == SEGMENTS {
+            let jz = if i == 0 || i == segments {
                 0.0
             } else {
-                f64::from(self.rand_signed() * 4.2) * envelope
+                f64::from(self.rand_signed() * jitter_amp) * envelope
             };
+            let dogleg = (t * std::f64::consts::TAU).sin() * envelope * bend_amp;
             nodes.push([
-                pos[0] + top_off_x * (1.0 - t) + jitter_x,
+                pos[0] + top_off_x * (1.0 - t) + jx + f64::from(bend_az.cos()) * dogleg,
                 pos[1] + top_h * (1.0 - t),
-                pos[2] + top_off_z * (1.0 - t) + jitter_z,
+                pos[2] + top_off_z * (1.0 - t) + jz + f64::from(bend_az.sin()) * dogleg,
             ]);
         }
-        for i in 0..SEGMENTS {
-            let t = i as f32 / SEGMENTS as f32;
-            let core_w = 0.58 - 0.14 * t;
-            // Blazing white-cyan pixel core.
-            push_segment(self, nodes[i], nodes[i + 1], core_w, [3.8, 4.6, 7.2], 0.98, 0.30);
-            // Wide electric violet-blue corona halo for dramatic scale up close & from afar.
+        let main_life = if pattern == LightningPattern::HeavyNeedle {
+            0.34
+        } else {
+            0.30
+        };
+        for i in 0..segments {
+            let t = i as f32 / segments as f32;
+            let core_w = base_w + (end_w - base_w) * t;
+            push_segment(self, nodes[i], nodes[i + 1], core_w, core_col, 0.98, main_life);
             push_segment(
                 self,
                 nodes[i],
                 nodes[i + 1],
                 core_w * 2.35,
-                [1.05, 1.50, 3.60],
+                halo_col,
                 0.34,
-                0.28,
+                main_life - 0.02,
             );
         }
 
-        // 2. Four jagged forked side branches splitting off upper/mid trunk nodes.
-        for &branch_idx in &[3usize, 6, 9, 12] {
-            let mut cur = nodes[branch_idx];
-            let az = self.next_rand() * std::f32::consts::TAU;
-            let mut dir_x = f64::from(az.cos());
-            let mut dir_z = f64::from(az.sin());
-            let steps = 5;
-            for s in 0..steps {
-                let frac = s as f32 / steps as f32;
-                dir_x += f64::from(self.rand_signed() * 0.55);
-                dir_z += f64::from(self.rand_signed() * 0.55);
-                let step_len = 3.8 + f64::from(self.next_rand() * 3.5);
-                let next = [
-                    cur[0] + dir_x * step_len,
-                    (cur[1] - (4.2 + f64::from(self.next_rand() * 3.8))).max(pos[1] + 1.5),
-                    cur[2] + dir_z * step_len,
-                ];
-                let w = (0.28 - 0.14 * frac).max(0.10);
-                push_segment(self, cur, next, w, [2.7, 3.5, 6.2], 0.88 - 0.25 * frac, 0.24);
-                push_segment(self, cur, next, w * 2.1, [0.85, 1.25, 3.1], 0.24, 0.22);
-                // Occasional sub-fork off the branch midpoint.
-                if s == 2 && self.next_rand() > 0.35 {
-                    let sub_az = az + self.rand_signed() * 1.1;
-                    let sub_end = [
-                        next[0] + f64::from(sub_az.cos() * 4.5),
-                        (next[1] - 5.0).max(pos[1] + 1.5),
-                        next[2] + f64::from(sub_az.sin() * 4.5),
-                    ];
-                    push_segment(self, next, sub_end, 0.13, [2.2, 3.0, 5.4], 0.72, 0.20);
+        // 2. Pattern-specific branching / twin touchdown / anvil crawler topology.
+        let mut second_ground: Option<[f64; 3]> = None;
+        match pattern {
+            LightningPattern::ForkedCrown => {
+                for &idx in &[2usize, 4, 7, 10, 13] {
+                    let az = self.next_rand() * std::f32::consts::TAU;
+                    emit_branch(
+                        self,
+                        nodes[idx],
+                        az,
+                        6,
+                        5.2,
+                        4.8,
+                        0.30,
+                        branch_col,
+                        halo_col,
+                        0.65,
+                        pos[1] + 1.5,
+                    );
                 }
-                cur = next;
+            }
+            LightningPattern::TwinStrike => {
+                // Split high on the trunk into a second full bolt reaching the ground nearby!
+                let split_i = 5usize.min(segments - 3);
+                let twin_az = self.next_rand() * std::f32::consts::TAU;
+                let twin_dist = f64::from(4.5 + self.next_rand() * 4.5);
+                let ground2 = [
+                    pos[0] + f64::from(twin_az.cos()) * twin_dist,
+                    pos[1],
+                    pos[2] + f64::from(twin_az.sin()) * twin_dist,
+                ];
+                second_ground = Some(ground2);
+                let start = nodes[split_i];
+                let sub_segs = 12usize;
+                let mut prev = start;
+                for s in 1..=sub_segs {
+                    let frac = s as f64 / sub_segs as f64;
+                    let env = (frac * std::f64::consts::PI).sin();
+                    let next = if s == sub_segs {
+                        ground2
+                    } else {
+                        [
+                            start[0] + (ground2[0] - start[0]) * frac
+                                + f64::from(self.rand_signed() * 3.8) * env,
+                            start[1] + (ground2[1] - start[1]) * frac,
+                            start[2] + (ground2[2] - start[2]) * frac
+                                + f64::from(self.rand_signed() * 3.8) * env,
+                        ]
+                    };
+                    let w = 0.42 - 0.12 * frac as f32;
+                    push_segment(self, prev, next, w, core_col, 0.94, 0.28);
+                    push_segment(self, prev, next, w * 2.2, halo_col, 0.30, 0.26);
+                    prev = next;
+                }
+                for &idx in &[3usize, 9] {
+                    let az = self.next_rand() * std::f32::consts::TAU;
+                    emit_branch(
+                        self,
+                        nodes[idx],
+                        az,
+                        4,
+                        4.2,
+                        4.5,
+                        0.22,
+                        branch_col,
+                        halo_col,
+                        0.45,
+                        pos[1] + 2.0,
+                    );
+                }
+            }
+            LightningPattern::SteppedWhip => {
+                for &idx in &[3usize, 6, 9, 11] {
+                    let az = bend_az + self.rand_signed() * 1.4;
+                    emit_branch(
+                        self,
+                        nodes[idx],
+                        az,
+                        5,
+                        5.8,
+                        3.6,
+                        0.24,
+                        branch_col,
+                        halo_col,
+                        0.50,
+                        pos[1] + 2.0,
+                    );
+                }
+            }
+            LightningPattern::SpiderAnvil => {
+                // Wide horizontal cloud-crawling anvil filaments spreading high across the storm ceiling.
+                let base_az = self.next_rand() * std::f32::consts::TAU;
+                for b in 0..4usize {
+                    let idx = 2 + b * 2;
+                    let az = base_az + b as f32 * (std::f32::consts::TAU / 4.0) + self.rand_signed() * 0.35;
+                    emit_branch(
+                        self,
+                        nodes[idx],
+                        az,
+                        7,
+                        7.2,
+                        1.4,
+                        0.26,
+                        branch_col,
+                        halo_col,
+                        0.75,
+                        pos[1] + 22.0,
+                    );
+                }
+                // One lower downward fork off the spear.
+                let az = self.next_rand() * std::f32::consts::TAU;
+                emit_branch(
+                    self,
+                    nodes[11],
+                    az,
+                    4,
+                    3.8,
+                    5.2,
+                    0.20,
+                    branch_col,
+                    halo_col,
+                    0.35,
+                    pos[1] + 2.0,
+                );
+            }
+            LightningPattern::HeavyNeedle => {
+                // Brutal thick bolt with only 2-3 short crisp barbs so the core silhouette dominates.
+                for &idx in &[5usize, 11, 15] {
+                    let az = self.next_rand() * std::f32::consts::TAU;
+                    emit_branch(
+                        self,
+                        nodes[idx],
+                        az,
+                        3,
+                        3.2,
+                        3.8,
+                        0.24,
+                        branch_col,
+                        halo_col,
+                        0.25,
+                        pos[1] + 2.0,
+                    );
+                }
             }
         }
 
-        // 3. Ground strike electric burst: expanding plasma ring, cyan sparks, scorched ozone smoke & ash clods.
-        self.push(Particle {
-            pos_world: [pos[0], pos[1] + 0.35, pos[2]],
-            vel: [0.0, 0.08, 0.0],
-            size: 0.65,
-            grow_rate: 11.5,
-            color_hdr: [1.8, 2.5, 4.4],
-            alpha: 0.78,
-            kind: ParticleKind::ShockRing,
-            rot_rad: 0.0,
-            gravity: 0.0,
-            drag: 0.0,
-            age: 0.0,
-            lifetime: 0.34,
-            soft_fade: 0.5,
-        });
-        for _ in 0..18 {
+        // 3. Ground strike discharge: short jagged ground-crawling arcs (NO circle/ring!),
+        // vertical electric spark fountain, scorched ozone smoke & ash clods.
+        let emit_ground_arcs = |pool: &mut Self, origin: [f64; 3], count: usize| {
+            let start_az = pool.next_rand() * std::f32::consts::TAU;
+            for a_i in 0..count {
+                let mut cur = [origin[0], origin[1] + 0.18, origin[2]];
+                let mut az = start_az
+                    + (a_i as f32 / count.max(1) as f32) * std::f32::consts::TAU
+                    + pool.rand_signed() * 0.45;
+                for s in 0..3 {
+                    let frac = s as f32 / 3.0;
+                    az += pool.rand_signed() * 0.75;
+                    let step = f64::from(0.85 + pool.next_rand() * 1.15);
+                    let next = [
+                        cur[0] + f64::from(az.cos()) * step,
+                        origin[1] + f64::from(0.10 + pool.next_rand() * 0.34),
+                        cur[2] + f64::from(az.sin()) * step,
+                    ];
+                    let w = 0.16 - 0.05 * frac;
+                    push_segment(pool, cur, next, w, core_col, 0.86 - 0.25 * frac, 0.19);
+                    push_segment(pool, cur, next, w * 2.1, halo_col, 0.24, 0.17);
+                    cur = next;
+                }
+            }
+        };
+        let arc_count = if pattern == LightningPattern::HeavyNeedle { 5 } else { 3 };
+        emit_ground_arcs(self, pos, arc_count);
+        if let Some(g2) = second_ground {
+            emit_ground_arcs(self, g2, 2);
+        }
+
+        let spark_count = if pattern == LightningPattern::HeavyNeedle { 24 } else { 18 };
+        for _ in 0..spark_count {
             let ang = self.next_rand() * std::f32::consts::TAU;
-            let spd = 4.5 + self.next_rand() * 9.5;
+            let spd = 3.8 + self.next_rand() * 8.8;
             let part = Particle {
                 pos_world: [
                     pos[0] + f64::from(self.rand_signed() * 0.45),
-                    pos[1] + 0.35 + f64::from(self.next_rand() * 1.2),
+                    pos[1] + 0.25 + f64::from(self.next_rand() * 1.1),
                     pos[2] + f64::from(self.rand_signed() * 0.45),
                 ],
                 vel: [
                     ang.cos() * spd,
-                    3.2 + self.next_rand() * 7.5,
+                    3.6 + self.next_rand() * 7.8,
                     ang.sin() * spd,
                 ],
-                size: 0.11 + self.next_rand() * 0.08,
+                size: 0.10 + self.next_rand() * 0.07,
                 grow_rate: 0.0,
-                color_hdr: [3.4, 4.2, 6.8],
+                color_hdr: core_col,
                 alpha: 0.96,
                 kind: ParticleKind::Spark,
                 rot_rad: self.next_rand() * std::f32::consts::TAU,
-                gravity: 11.5,
+                gravity: 12.0,
                 drag: 0.85,
                 age: 0.0,
-                lifetime: 0.38 + self.next_rand() * 0.34,
+                lifetime: 0.36 + self.next_rand() * 0.32,
                 soft_fade: 0.15,
             };
             self.push(part);
@@ -1077,25 +1326,25 @@ impl Sector0VfxPool {
         for _ in 0..6 {
             let part = Particle {
                 pos_world: [
-                    pos[0] + f64::from(self.rand_signed() * 0.75),
-                    pos[1] + 0.45,
-                    pos[2] + f64::from(self.rand_signed() * 0.75),
+                    pos[0] + f64::from(self.rand_signed() * 0.70),
+                    pos[1] + 0.40,
+                    pos[2] + f64::from(self.rand_signed() * 0.70),
                 ],
                 vel: [
-                    self.rand_signed() * 1.6,
+                    self.rand_signed() * 1.5,
                     1.2 + self.next_rand() * 1.8,
-                    self.rand_signed() * 1.6,
+                    self.rand_signed() * 1.5,
                 ],
-                size: 0.55 + self.next_rand() * 0.30,
-                grow_rate: 1.15,
+                size: 0.52 + self.next_rand() * 0.28,
+                grow_rate: 1.10,
                 color_hdr: [0.18, 0.21, 0.26],
-                alpha: 0.62,
+                alpha: 0.58,
                 kind: ParticleKind::Smoke,
                 rot_rad: self.next_rand() * std::f32::consts::TAU,
                 gravity: -0.32,
                 drag: 1.4,
                 age: 0.0,
-                lifetime: 1.8 + self.next_rand() * 1.2,
+                lifetime: 1.7 + self.next_rand() * 1.1,
                 soft_fade: 0.75,
             };
             self.push(part);
@@ -1123,12 +1372,17 @@ impl Sector0VfxPool {
 
         // 4. Twin dynamic HDR point lights: intense ground strike flash + high-column cloud flash.
         if let Some(lights) = lights {
+            let intensity = if pattern == LightningPattern::HeavyNeedle {
+                30.0
+            } else {
+                26.0
+            };
             lights.push_transient(
                 DynamicLightInput::point(
                     [pos[0], pos[1] + 4.5, pos[2]],
                     72.0,
                     [0.74, 0.88, 1.0],
-                    26.0,
+                    intensity,
                 ),
                 0.28,
             );
@@ -2762,33 +3016,61 @@ mod tests {
     }
 
     #[test]
-    fn lightning_bolt_spawns_forked_ribbon_sparks_smoke_and_twin_lights() {
-        let mut pool = Sector0VfxPool::default();
-        let mut lights = Sector0DynamicLights::default();
-        pool.spawn_lightning([12.0, -60.0, -24.0], Some(&mut lights));
-        let bolts = pool
-            .particles
-            .iter()
-            .filter(|p| p.kind == ParticleKind::Lightning)
-            .count();
-        let sparks = pool
-            .particles
-            .iter()
-            .filter(|p| p.kind == ParticleKind::Spark)
-            .count();
-        assert!(bolts >= 50, "expected forked trunk + branches, got {bolts}");
-        assert!(sparks >= 16, "expected strike sparks, got {sparks}");
-        // Stepping anchors lightning ribbons in place while expiring them cleanly after 0.35s.
-        let before = pool.particles[0].pos_world;
-        pool.step(0.05, |_| false);
-        assert_eq!(pool.particles[0].pos_world, before);
-        for _ in 0..10 {
-            pool.step(0.05, |_| false);
-        }
-        assert!(
-            pool.particles
+    fn lightning_bolt_spawns_five_distinct_patterns_without_shock_ring() {
+        let mut counts = Vec::new();
+        for pattern in LightningPattern::ALL {
+            let mut pool = Sector0VfxPool::default();
+            let mut lights = Sector0DynamicLights::default();
+            pool.spawn_lightning_with_pattern([12.0, -60.0, -24.0], pattern, Some(&mut lights));
+            let bolts = pool
+                .particles
                 .iter()
-                .all(|p| p.kind != ParticleKind::Lightning)
+                .filter(|p| p.kind == ParticleKind::Lightning)
+                .count();
+            let sparks = pool
+                .particles
+                .iter()
+                .filter(|p| p.kind == ParticleKind::Spark)
+                .count();
+            let rings = pool
+                .particles
+                .iter()
+                .filter(|p| p.kind == ParticleKind::ShockRing)
+                .count();
+            assert_eq!(rings, 0, "{pattern:?} must not emit ground shockwave ring");
+            assert!(bolts >= 50, "{pattern:?}: expected >=50 bolt segments, got {bolts}");
+            assert!(sparks >= 18, "{pattern:?}: expected >=18 sparks, got {sparks}");
+            counts.push((pattern, bolts));
+
+            // Stepping anchors lightning ribbons in place while expiring them cleanly after 0.40s.
+            let before = pool.particles[0].pos_world;
+            pool.step(0.05, |_| false);
+            assert_eq!(pool.particles[0].pos_world, before);
+            for _ in 0..10 {
+                pool.step(0.05, |_| false);
+            }
+            assert!(
+                pool.particles
+                    .iter()
+                    .all(|p| p.kind != ParticleKind::Lightning)
+            );
+        }
+        // Verify consecutive `spawn_lightning` calls cycle cleanly across all 5 distinct patterns.
+        let mut pool = Sector0VfxPool::default();
+        let mut widths = Vec::new();
+        for _ in 0..5 {
+            pool.particles.clear();
+            pool.spawn_lightning([0.0, -60.0, -25.0], None);
+            assert!(pool.particles.iter().all(|p| p.kind != ParticleKind::ShockRing));
+            widths.push(pool.particles[0].size);
+        }
+        let unique_widths = widths
+            .iter()
+            .map(|w| (w * 100.0).round() as i32)
+            .collect::<std::collections::HashSet<_>>();
+        assert!(
+            unique_widths.len() >= 3,
+            "consecutive strikes should vary bolt profiles, widths={widths:?}"
         );
     }
 
