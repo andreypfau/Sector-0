@@ -1851,9 +1851,12 @@ pub fn sync_infantry_visuals_and_fx(
 }
 
 /// Spawns bullet impact sparks/dust/decals, muzzle flash transient lights, and combat flinch from server events.
+#[allow(clippy::too_many_arguments)]
 pub fn handle_infantry_server_events(
     mut events: MessageReader<Sector0ServerEvent>,
     mut sounds: MessageWriter<PlaySoundRequest>,
+    columns: Option<Res<ColumnStore>>,
+    blocks: Option<Res<Blocks>>,
     joined: Query<&JoinedGame>,
     mut inf: ResMut<InfantryControlState>,
     mut vfx: ResMut<Sector0VfxPool>,
@@ -1944,26 +1947,66 @@ pub fn handle_infantry_server_events(
             }
             ServerMessage::WeaponBulletImpact(imp) => {
                 if imp.pos.iter().all(|v| v.is_finite()) {
-                    if let Some(hole_col) = impact_decal(imp.material_class) {
-                        decals.push(DecalEntry {
-                            pos_world: imp.pos,
-                            yaw_rad: (imp.pos[0] * 2.3 + imp.pos[2] * 3.7) as f32,
-                            normal: imp.normal,
-                            half_extents: [0.09, 0.09, 0.09],
-                            kind: DecalKind::BulletHole,
-                            color: hole_col,
-                            alpha: 0.88,
-                            seed: 0.5,
-                            support_block: None,
-                        });
-                    }
                     let n = Vec3::from_array(imp.normal).normalize_or(Vec3::Y);
-                    spawn_material_impact_vfx(&mut vfx, imp.pos, n, imp.material_class);
+                    let is_snow_hit = imp.material_class != 8
+                        && crate::render::vfx_pass::gunfire::sample_impact_surface(
+                            columns.as_deref(),
+                            blocks.as_deref(),
+                            imp.pos,
+                            imp.normal,
+                            0.0,
+                            0.0,
+                            0.0,
+                        ) == crate::render::vfx_pass::gunfire::ImpactSurface::Snow;
+                    if is_snow_hit {
+                        crate::render::vfx_pass::gunfire::spawn_surface_kinetic_terrain_impact(
+                            &mut vfx,
+                            imp.pos,
+                            n,
+                            7.62,
+                            crate::render::vfx_pass::gunfire::ImpactSurface::Snow,
+                        );
+                    } else {
+                        if let Some(hole_col) = impact_decal(imp.material_class) {
+                            let is_metal = imp.material_class
+                                == sector0_weapons::VoxelMaterialClass::MetalArmor.wire_tag();
+                            let seed = ((imp.pos[0] * 13.7 + imp.pos[1] * 7.3 + imp.pos[2] * 19.1)
+                                .sin()
+                                .abs()
+                                * 31.0) as f32;
+                            decals.push(DecalEntry {
+                                pos_world: imp.pos,
+                                yaw_rad: (imp.pos[0] * 2.3 + imp.pos[2] * 3.7) as f32,
+                                normal: imp.normal,
+                                half_extents: [0.095, 0.095, 0.095],
+                                kind: if is_metal {
+                                    DecalKind::ArmorHitDecal
+                                } else {
+                                    DecalKind::BulletHole
+                                },
+                                color: hole_col,
+                                alpha: 0.90,
+                                seed,
+                                support_block: None,
+                            });
+                        }
+                        spawn_material_impact_vfx(&mut vfx, imp.pos, n, imp.material_class);
+                    }
                     if imp.penetrated
                         && let Some(exit) = imp.exit_pos
                         && exit.iter().all(|v| v.is_finite())
                     {
-                        spawn_material_impact_vfx(&mut vfx, exit, -n, imp.material_class);
+                        if is_snow_hit {
+                            crate::render::vfx_pass::gunfire::spawn_surface_kinetic_terrain_impact(
+                                &mut vfx,
+                                exit,
+                                -n,
+                                7.62,
+                                crate::render::vfx_pass::gunfire::ImpactSurface::Snow,
+                            );
+                        } else {
+                            spawn_material_impact_vfx(&mut vfx, exit, -n, imp.material_class);
+                        }
                     }
                 }
             }
@@ -2136,7 +2179,7 @@ fn spawn_material_impact_vfx(vfx: &mut Sector0VfxPool, pos: [f64; 3], n: Vec3, m
                 });
             }
         }
-        // Water: bright splash plume.
+        // Water: bright splash plume + crisp pixel water droplets & surface ripple.
         Some(Water) => {
             for i in 0..8 {
                 let a = (i as f32) * 1.8;
@@ -2158,8 +2201,43 @@ fn spawn_material_impact_vfx(vfx: &mut Sector0VfxPool, pos: [f64; 3], n: Vec3, m
                     soft_fade: 0.6,
                 });
             }
+            for i in 0..6 {
+                let a = (i as f32) * 1.05 + 0.3;
+                let vel =
+                    Vec3::Y * (3.1 + (i % 3) as f32 * 0.8) + (t1 * a.cos() + t2 * a.sin()) * 1.3;
+                vfx.push(Particle {
+                    pos_world: [pos[0], pos[1] + 0.05, pos[2]],
+                    vel: vel.to_array(),
+                    size: 0.095,
+                    grow_rate: 0.08,
+                    color_hdr: [0.76, 0.90, 1.0],
+                    alpha: 0.86,
+                    kind: ParticleKind::Splash,
+                    rot_rad: 0.0,
+                    gravity: 10.2,
+                    drag: 0.5,
+                    age: 0.0,
+                    lifetime: 0.45,
+                    soft_fade: 0.0,
+                });
+            }
+            vfx.push(Particle {
+                pos_world: [pos[0], pos[1] + 0.02, pos[2]],
+                vel: [0.0; 3],
+                size: 0.14,
+                grow_rate: 1.45,
+                color_hdr: [0.78, 0.92, 1.0],
+                alpha: 0.72,
+                kind: ParticleKind::Ripple,
+                rot_rad: 0.0,
+                gravity: 0.0,
+                drag: 0.0,
+                age: 0.0,
+                lifetime: 0.48,
+                soft_fade: 0.0,
+            });
         }
-        // Flesh: crimson mist spray.
+        // Flesh: crimson mist spray + fine pixel blood droplets.
         None if material_class == 8 => {
             for i in 0..6 {
                 let a = (i as f32) * 1.6;
@@ -2178,6 +2256,25 @@ fn spawn_material_impact_vfx(vfx: &mut Sector0VfxPool, pos: [f64; 3], n: Vec3, m
                     age: 0.0,
                     lifetime: 0.42,
                     soft_fade: 0.4,
+                });
+            }
+            for i in 0..5 {
+                let a = (i as f32) * 2.1 + 0.5;
+                let vel = n * 2.1 + (t1 * a.cos() + t2 * a.sin()) * 1.3 + Vec3::Y * 0.6;
+                vfx.push(Particle {
+                    pos_world: pos,
+                    vel: vel.to_array(),
+                    size: 0.028,
+                    grow_rate: 0.0,
+                    color_hdr: [0.32, 0.018, 0.018],
+                    alpha: 0.94,
+                    kind: ParticleKind::VoxelClod,
+                    rot_rad: a,
+                    gravity: 11.5,
+                    drag: 0.6,
+                    age: 0.0,
+                    lifetime: 0.38,
+                    soft_fade: 0.0,
                 });
             }
         }

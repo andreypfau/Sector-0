@@ -54,8 +54,8 @@ fn lens_aperture(w: f32, h: f32, mag: f32, ads: f32) -> [f32; 4] {
 }
 const ARM_MAX_VERTS: usize = 256;
 const ARM_MAX_INDICES: usize = 384;
-const FLASH_MAX_VERTS: usize = 16;
-const FLASH_MAX_INDICES: usize = 24;
+const FLASH_MAX_VERTS: usize = 24;
+const FLASH_MAX_INDICES: usize = 36;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -66,6 +66,7 @@ struct ViewmodelUniforms {
     tint_emissive: [f32; 4],
     flags: [f32; 4],
     lens: [f32; 4],
+    muzzle_light: [f32; 4],
 }
 
 #[derive(Clone, Debug)]
@@ -644,13 +645,15 @@ fn emit_connected_limb(
     idxs.extend_from_slice(&[base, base + 3, base + 2, base, base + 2, base + 1]);
 }
 
-/// Builds 2 expanding view-aligned pixel-art muzzle flash quads from a 2x2 sprite atlas.
+/// Builds expanding view-aligned pixel-art muzzle flash quads from a 2x2 sprite atlas,
+/// varying rotation per shot and adding horizontal side-brake jets for DTK attachments.
 fn emit_muzzle_flash_quads(
     verts: &mut Vec<GeoVertex>,
     idxs: &mut Vec<u32>,
     center: Vec3,
     size_outer: f32,
     variant: u32,
+    side_brake_scale: f32,
 ) {
     let to_cam = (-center).normalize_or(Vec3::Z);
     let up_ref = if to_cam.y.abs() > 0.92 {
@@ -658,22 +661,29 @@ fn emit_muzzle_flash_quads(
     } else {
         Vec3::Y
     };
-    let right = up_ref.cross(to_cam).normalize_or(Vec3::X);
-    let up = to_cam.cross(right).normalize_or(Vec3::Y);
+    let base_right = up_ref.cross(to_cam).normalize_or(Vec3::X);
+    let base_up = to_cam.cross(base_right).normalize_or(Vec3::Y);
+    // Rotate per shot so full-auto bursts never look like a frozen blinking sprite.
+    let angle = (variant as f32) * 1.37;
+    let (sa, ca) = angle.sin_cos();
+    let right = base_right * ca + base_up * sa;
+    let up = -base_right * sa + base_up * ca;
 
     let emit_quad = |verts: &mut Vec<GeoVertex>,
                      idxs: &mut Vec<u32>,
+                     q_center: Vec3,
                      r_axis: Vec3,
                      u_axis: Vec3,
-                     half: f32,
+                     half_w: f32,
+                     half_h: f32,
                      cell: u32| {
         let cx = (cell % 2) as f32 * 0.5;
         let cy = ((cell / 2) % 2) as f32 * 0.5;
         let pts = [
-            (center - r_axis * half - u_axis * half, [cx, cy + 0.5]),
-            (center + r_axis * half - u_axis * half, [cx + 0.5, cy + 0.5]),
-            (center + r_axis * half + u_axis * half, [cx + 0.5, cy]),
-            (center - r_axis * half + u_axis * half, [cx, cy]),
+            (q_center - r_axis * half_w - u_axis * half_h, [cx, cy + 0.5]),
+            (q_center + r_axis * half_w - u_axis * half_h, [cx + 0.5, cy + 0.5]),
+            (q_center + r_axis * half_w + u_axis * half_h, [cx + 0.5, cy]),
+            (q_center - r_axis * half_w + u_axis * half_h, [cx, cy]),
         ];
         let base = verts.len() as u32;
         for (p, uv) in pts {
@@ -690,17 +700,37 @@ fn emit_muzzle_flash_quads(
         idxs.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     };
 
-    // Quad 1: outer amber muzzle star.
-    emit_quad(verts, idxs, right, up, size_outer, variant % 4);
+    // Quad 1: outer pixel muzzle star / suppressor gas puff.
+    emit_quad(verts, idxs, center, right, up, size_outer, size_outer, variant % 4);
     // Quad 2: rotated +90 deg inner bright core.
     emit_quad(
         verts,
         idxs,
+        center,
         up,
         -right,
         size_outer * 0.68,
+        size_outer * 0.68,
         (variant + 1) % 4,
     );
+    // Quads 3 & 4: horizontal side gas wings for DTK muzzle brakes.
+    if side_brake_scale > 0.05 {
+        let wing_w = size_outer * 0.82 * side_brake_scale.clamp(0.6, 1.35);
+        let wing_h = size_outer * 0.34 * side_brake_scale.clamp(0.6, 1.35);
+        let shift = size_outer * 0.78;
+        for (i, sign) in [-1.0_f32, 1.0_f32].into_iter().enumerate() {
+            emit_quad(
+                verts,
+                idxs,
+                center + base_right * (sign * shift),
+                base_right * sign,
+                base_up,
+                wing_w,
+                wing_h,
+                (variant + 2 + i as u32) % 4,
+            );
+        }
+    }
 }
 
 /// Builds a reverse-Z infinite-far RH perspective matrix matching `mcrs` `DEPTH_COMPARE` (`GreaterEqual`).
@@ -1833,6 +1863,7 @@ fn draw_viewmodel_1p(
     let mut arms_index_count = 0u32;
     let mut flash_index_count = 0u32;
     let mut flash_slot: Option<usize> = None;
+    let mut vm_muzzle_light = [0.0_f32, 0.0, -1.0, 0.0];
 
     if let Some(ref rs) = extracted.0.render_spec {
         let upm = rs.units_per_meter.max(1.0);
@@ -1917,26 +1948,31 @@ fn draw_viewmodel_1p(
             ));
         }
 
-        // Authentic 2-quad pixel-art muzzle flash at live muzzle tip!
+        // Authentic pixel-art muzzle flash / DTK side wings / suppressor gas puff at live muzzle tip!
         if pose.muzzle_flash_01 > 0.02 {
             let [x, y, z] = extracted.0.visual_tip;
             let muzzle_local = frame.transform_point3(Vec3::new(-x, y, z) / upm);
             let muzzle_view = weapon_model.transform_point3(muzzle_local);
             let expand = 1.0 - pose.muzzle_flash_01;
-            let suppressed = extracted.0.attachments[1].contains("supp");
-            let outer_half = if suppressed {
-                0.055 + 0.04 * expand
+            let w_kind = super::vfx_pass::gunfire::weapon_kind_from_id(&extracted.0.weapon_id);
+            let m_kind =
+                super::vfx_pass::gunfire::muzzle_kind_from_attachment(&extracted.0.attachments[1]);
+            let suppressed = m_kind == 3;
+            let spec = super::vfx_pass::gunfire::muzzle_fx_spec(w_kind, m_kind, suppressed);
+            let outer_half = if spec.suppressed {
+                0.052 + 0.055 * expand
             } else {
-                0.115 + 0.095 * expand
+                (0.098 + 0.088 * expand) * spec.flame_scale.clamp(0.52, 1.38)
             };
-            let mut f_verts = Vec::with_capacity(8);
-            let mut f_idxs = Vec::with_capacity(12);
+            let mut f_verts = Vec::with_capacity(16);
+            let mut f_idxs = Vec::with_capacity(24);
             emit_muzzle_flash_quads(
                 &mut f_verts,
                 &mut f_idxs,
                 muzzle_view,
                 outer_half,
                 pose.flash_variant,
+                spec.side_brake_scale,
             );
             if !f_verts.is_empty()
                 && f_verts.len() <= FLASH_MAX_VERTS
@@ -1946,14 +1982,27 @@ fn draw_viewmodel_1p(
                 wgpu_queue.write_buffer(&gpu.flash_ib, 0, bytemuck::cast_slice(&f_idxs));
                 flash_index_count = f_idxs.len() as u32;
                 flash_slot = Some(draw_list.len());
-                let alpha = pose.muzzle_flash_01.powf(0.65);
+                let alpha = pose.muzzle_flash_01.powf(0.65)
+                    * if spec.suppressed { 0.55 } else { 1.0 };
                 draw_list.push((
                     "__flash".to_owned(),
                     Mat4::IDENTITY,
-                    [1.0, 0.84, 0.56, if suppressed { 2.8 } else { 5.4 }],
+                    [
+                        spec.vm_flash_tint[0],
+                        spec.vm_flash_tint[1],
+                        spec.vm_flash_tint[2],
+                        spec.vm_flash_emissive,
+                    ],
                     [0.0, 1.0, alpha, 0.0],
                 ));
             }
+            let light_dir = muzzle_view.normalize_or(Vec3::NEG_Z);
+            vm_muzzle_light = [
+                light_dir.x,
+                light_dir.y,
+                light_dir.z,
+                pose.muzzle_flash_01.powf(0.75) * spec.vm_gun_light,
+            ];
         }
     }
 
@@ -2043,6 +2092,11 @@ fn draw_viewmodel_1p(
                 )
             } else {
                 [0.; 4]
+            },
+            muzzle_light: if ui_focus || flags[1] > 0.5 || flags[1] < -0.5 {
+                [0.0, 0.0, -1.0, 0.0]
+            } else {
+                vm_muzzle_light
             },
         };
         wgpu_queue.write_buffer(&gpu.u_buf, (slot * 256) as u64, bytemuck::bytes_of(&u));
@@ -2531,9 +2585,14 @@ mod tests {
 
         let mut fv = Vec::new();
         let mut fi = Vec::new();
-        emit_muzzle_flash_quads(&mut fv, &mut fi, Vec3::new(0.1, -0.1, -0.8), 0.14, 2);
+        emit_muzzle_flash_quads(&mut fv, &mut fi, Vec3::new(0.1, -0.1, -0.8), 0.14, 2, 0.0);
         assert_eq!(fv.len(), 8);
         assert_eq!(fi.len(), 12);
+        fv.clear();
+        fi.clear();
+        emit_muzzle_flash_quads(&mut fv, &mut fi, Vec3::new(0.1, -0.1, -0.8), 0.14, 3, 1.0);
+        assert_eq!(fv.len(), 16);
+        assert_eq!(fi.len(), 24);
     }
 
     #[test]

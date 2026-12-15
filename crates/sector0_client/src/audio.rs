@@ -1,3 +1,4 @@
+mod ballistics;
 mod environment;
 mod listener;
 mod output;
@@ -476,6 +477,7 @@ struct KiraAudioInner {
     local_loops: Option<VehicleLoopHandles>,
     tactical_loops: TacticalLoopHandles,
     weather: weather::WeatherAudio,
+    ballistics: ballistics::BallisticAudio,
 }
 
 #[derive(Resource, Default)]
@@ -534,6 +536,7 @@ impl Plugin for Sector0AudioPlugin {
         app.add_message::<PlaySoundRequest>()
             .add_message::<InterfaceCue>()
             .add_message::<SpatialSound>()
+            .add_message::<ballistics::BallisticSound>()
             .add_message::<PlayPcmFrameRequest>()
             .init_resource::<VehicleAudioWatch>()
             .insert_resource(metrics)
@@ -545,6 +548,7 @@ impl Plugin for Sector0AudioPlugin {
                 local_loops: None,
                 tactical_loops: TacticalLoopHandles::default(),
                 weather: weather::WeatherAudio::default(),
+                ballistics: ballistics::BallisticAudio::default(),
             })))
             .add_systems(
                 Update,
@@ -553,6 +557,7 @@ impl Plugin for Sector0AudioPlugin {
                     watch_local_vehicle_audio,
                     watch_tactical_and_medical_loops,
                     weather::update_weather_audio,
+                    ballistics::play_ballistic_audio,
                     steps::emit.after(crate::infantry::control::poll_infantry_controls),
                     drain_sound_requests,
                 )
@@ -592,6 +597,21 @@ fn protection_feedback(local: bool, zone: u8, outcome: u8) -> Option<&'static st
 }
 
 #[allow(clippy::too_many_arguments)]
+fn emit_ballistic(
+    ballistic: &mut Option<MessageWriter<ballistics::BallisticSound>>,
+    requests: &mut MessageWriter<PlaySoundRequest>,
+    msg: ballistics::BallisticSound,
+) {
+    if let Some(bw) = ballistic.as_mut() {
+        bw.write(msg);
+    } else {
+        requests.write(PlaySoundRequest {
+            relative_path: msg.clip.to_owned(),
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn trigger_server_sounds(
     time: Res<Time>,
     mut next_feedback: Local<[f32; 2]>,
@@ -603,6 +623,7 @@ fn trigger_server_sounds(
     mut voice_counter: Local<u32>,
     mut requests: MessageWriter<PlaySoundRequest>,
     mut spatial: MessageWriter<SpatialSound>,
+    mut ballistic: Option<MessageWriter<ballistics::BallisticSound>>,
 ) {
     let seated_vid = ctrl.and_then(|c| c.seated_vehicle_id);
     let local_player_id = joined
@@ -634,8 +655,14 @@ fn trigger_server_sounds(
                 } else {
                     "abrams/mg_crows.ogg"
                 };
-                requests.write(PlaySoundRequest {
-                    relative_path: path.to_owned(),
+                emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
+                    clip: path,
+                    pos: glam::DVec3::from_array(proj.origin),
+                    max_range_m: ballistics::projectile_shot_range_m(proj.caliber_mm),
+                    base_gain: 1.0,
+                    rate: 1.0,
+                    enclosure_01: 0.0,
+                    is_local,
                 });
             }
             ServerMessage::ProjectileImpact(imp) => {
@@ -650,8 +677,19 @@ fn trigger_server_sounds(
                         _ => "abrams/impact_pen.ogg",
                     }
                 };
-                requests.write(PlaySoundRequest {
-                    relative_path: path.to_owned(),
+                let max_range_m = if imp.caliber_mm >= 40.0 || imp.tnt_eq_kg > 0.05 {
+                    1_250.0
+                } else {
+                    280.0
+                };
+                emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
+                    clip: path,
+                    pos: glam::DVec3::from_array(imp.pos),
+                    max_range_m,
+                    base_gain: 1.0,
+                    rate: 1.0,
+                    enclosure_01: 0.0,
+                    is_local: false,
                 });
             }
             ServerMessage::SmokeCloud(smoke) if smoke.blocks_thermal => {
@@ -751,14 +789,29 @@ fn trigger_server_sounds(
                     (_, false, true) => "weapon/tarkov_ak_shot_1p_1.ogg",
                     (_, false, false) => "weapon/ak12_shot_near_1.ogg",
                 };
-                requests.write(PlaySoundRequest {
-                    relative_path: path.to_owned(),
+                emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
+                    clip: path,
+                    pos: glam::DVec3::from_array(shot.muzzle_world),
+                    max_range_m: ballistics::infantry_shot_range_m(
+                        shot.weapon_kind,
+                        shot.suppressed,
+                    ),
+                    base_gain: 1.0,
+                    rate: 1.0,
+                    enclosure_01: f32::from(shot.enclosure_q) / 255.0,
+                    is_local,
                 });
             }
             ServerMessage::WeaponBulletImpact(imp) => {
                 let path = impact_sound(imp.material_class);
-                requests.write(PlaySoundRequest {
-                    relative_path: path.to_owned(),
+                emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
+                    clip: path,
+                    pos: glam::DVec3::from_array(imp.pos),
+                    max_range_m: 140.0,
+                    base_gain: 0.85,
+                    rate: 1.0,
+                    enclosure_01: 0.0,
+                    is_local: false,
                 });
             }
             ServerMessage::WeaponBulletBounce(bounce) => {
@@ -769,8 +822,14 @@ fn trigger_server_sounds(
                 } else {
                     "weapon/ricochet_stone_1.ogg"
                 };
-                requests.write(PlaySoundRequest {
-                    relative_path: path.to_owned(),
+                emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
+                    clip: path,
+                    pos: glam::DVec3::from_array(bounce.pos),
+                    max_range_m: 185.0,
+                    base_gain: 0.92,
+                    rate: 1.0,
+                    enclosure_01: 0.0,
+                    is_local: false,
                 });
             }
             ServerMessage::GrenadeEvent(g) => {

@@ -92,11 +92,34 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let n = hash2(q * 16.0 + vec2<f32>(d.info.y, 1.0));
         mask = clamp(1.0 - r * (0.85 + 0.35 * n), 0.0, 1.0);
         color = mix(color, vec3<f32>(0.015, 0.012, 0.010), 0.7);
-    } else if (kind == 2u || kind == 4u) {
-        // BulletHole / ArmorHitDecal: dark core + metallic rim.
-        mask = step(r, 0.72);
-        if (r > 0.42) {
-            color = vec3<f32>(0.22, 0.20, 0.18);
+    } else if (kind == 2u) {
+        // BulletHole: jagged seeded 16x16 pixel chip/spall crater with dark bore & cracked rim.
+        let n = hash2(q * 16.0 + vec2<f32>(d.info.y * 1.7, 2.3));
+        let ang = atan2(c.y, c.x);
+        let crack = abs(sin(ang * 3.0 + d.info.y * 2.1)) * abs(cos(ang * 2.0 - d.info.y * 1.3));
+        let outer = 0.68 + (n - 0.5) * 0.28 + step(0.62, crack) * 0.18;
+        let bore = 0.34 + (n - 0.5) * 0.10;
+        mask = step(r, outer);
+        if (r > bore) {
+            color = mix(color * 2.3 + vec3<f32>(0.08, 0.075, 0.068), vec3<f32>(0.24, 0.22, 0.19), 0.55);
+            mask = mask * select(0.68, 0.92, r < bore + 0.16);
+        } else {
+            color = color * 0.45;
+        }
+    } else if (kind == 4u) {
+        // ArmorHitDecal: dark punched core + raised bright metallic burr & scorched pixel halo.
+        let n = hash2(q * 16.0 + vec2<f32>(d.info.y * 2.9, 5.1));
+        let outer = 0.74 + (n - 0.5) * 0.22;
+        let burr = 0.48 + (n - 0.5) * 0.08;
+        let bore = 0.30 + (n - 0.5) * 0.06;
+        mask = step(r, outer);
+        if (r <= bore) {
+            color = vec3<f32>(0.02, 0.02, 0.025);
+        } else if (r <= burr) {
+            color = vec3<f32>(0.36, 0.34, 0.31) * (0.85 + 0.30 * n);
+        } else {
+            color = vec3<f32>(0.05, 0.045, 0.04);
+            mask = mask * 0.58;
         }
     } else if (kind == 5u) {
         // SnowFootprint: crisp 12x16 pixel-art left/right boot sole (+Z = toe forward).

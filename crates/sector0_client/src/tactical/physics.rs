@@ -2,6 +2,7 @@ use bevy::prelude::*;
 use glam::{DVec3, Quat, Vec3};
 use mcrs_minecraft_block::definition::{BlockStateFlags, Blocks};
 use mcrs_minecraft_client_world::column_store::ColumnStore;
+use mcrs_minecraft_client_world::joined_game::JoinedGame;
 use mcrs_minecraft_client_world::player::Player;
 use mcrs_minecraft_engine_world::entity::physics::Transform as PhysicsTransform;
 use mcrs_minecraft_volume::BlockVolume;
@@ -9,6 +10,7 @@ use mcrs_voxel::BlockPos;
 use sector0_protocol::ServerMessage;
 
 use crate::audio::PlaySoundRequest;
+use crate::infantry::catalog::ClientWeaponCatalog;
 use crate::protocol_bridge::{Sector0ClientWorldState, Sector0ServerEvent};
 use crate::render::config::Sector0RenderConfig;
 use crate::render::decal_pass::Sector0DecalStore;
@@ -19,21 +21,47 @@ use crate::vehicle::control::VehicleControlState;
 
 pub const SPEED_OF_SOUND_MPS: f32 = 343.0;
 pub const MAX_SHELL_CASINGS: usize = 256;
+pub const MAX_CLIENT_BULLETS: usize = 128;
 const MAX_ACOUSTIC_DELAY_S: f32 = 3.0;
+
+/// Emitted once when a tracked bullet or shell passes close to the listener's head.
+#[derive(Message, Clone, Copy, Debug)]
+pub struct BulletFlybyEvent {
+    pub pos: DVec3,
+    pub supersonic: bool,
+    pub caliber_mm: f32,
+    pub closest_dist_m: f32,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CasingKind {
     Rifle545,
     Rifle556,
+    Rifle762,
+    Sniper338,
+    Pistol9mm,
+    Pistol50Ae,
     Artillery152,
 }
 
 impl CasingKind {
     #[must_use]
+    pub fn from_weapon_kind(weapon_kind: u8) -> Self {
+        match weapon_kind {
+            1 => Self::Rifle556,
+            2 => Self::Sniper338,
+            3 => Self::Rifle762,
+            4 => Self::Pistol9mm,
+            5 => Self::Pistol50Ae,
+            _ => Self::Rifle545,
+        }
+    }
+
+    #[must_use]
     fn bounce_sound(self, sequence: &mut u32) -> String {
         let bank = match self {
-            Self::Rifle545 => "545",
-            Self::Rifle556 => "556",
+            Self::Rifle545 | Self::Rifle762 => "545",
+            Self::Rifle556 | Self::Sniper338 | Self::Pistol9mm | Self::Pistol50Ae => "556",
             Self::Artillery152 => return "artillery/casing_152_clang.ogg".to_owned(),
         };
         // Alternating shuffle bags. Keep the sequence across frames and despawns.
@@ -42,6 +70,24 @@ impl CasingKind {
         *sequence = (*sequence + 1) % TAKES.len() as u32;
         format!("weapon/casing_{bank}_bounce_{take}.ogg")
     }
+}
+
+/// Client-side tracked small-arms bullet used for pixel tracers, ricochet streaks, and flyby audio.
+#[derive(Clone, Debug)]
+pub struct ClientBullet {
+    pub pos: DVec3,
+    pub prev_pos: DVec3,
+    pub vel: Vec3,
+    pub drag_coeff: f32,
+    pub tracer_rgb: Option<[f32; 3]>,
+    pub tracer_ignition_m: f32,
+    pub dist_traveled_m: f32,
+    pub supersonic: bool,
+    pub caliber_mm: f32,
+    pub shooter_entity_id: u32,
+    pub ricochet_glow_s: f32,
+    pub age_s: f32,
+    pub flyby_emitted: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -74,6 +120,7 @@ pub struct PendingBlastWave {
 pub struct SecondaryPhysicsState {
     casing_sequence: u32,
     pub casings: Vec<ShellCasing>,
+    pub bullets: Vec<ClientBullet>,
     pub delayed_sounds: Vec<DelayedSoundEntry>,
     pub pending_blasts: Vec<PendingBlastWave>,
     pub concussion_trauma: f32,
@@ -81,6 +128,78 @@ pub struct SecondaryPhysicsState {
 }
 
 impl SecondaryPhysicsState {
+    pub fn spawn_bullet(&mut self, bullet: ClientBullet) {
+        if !bullet.pos.is_finite() || !bullet.vel.is_finite() || bullet.vel.length_squared() < 1.0 {
+            return;
+        }
+        if self.bullets.len() >= MAX_CLIENT_BULLETS {
+            self.bullets.swap_remove(0);
+        }
+        self.bullets.push(bullet);
+    }
+
+    pub fn terminate_or_penetrate_bullet(&mut self, hit: DVec3, exit: Option<DVec3>) {
+        let Some((idx, _)) = self
+            .bullets
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| {
+                let d2 = point_segment_dist_sq(hit, b.prev_pos, b.pos);
+                (d2 <= 8.5 * 8.5).then_some((i, d2))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+        else {
+            return;
+        };
+        if let Some(exit_pos) = exit.filter(|p| p.is_finite()) {
+            let b = &mut self.bullets[idx];
+            b.prev_pos = exit_pos;
+            b.pos = exit_pos;
+            b.vel *= 0.76;
+        } else {
+            self.bullets.swap_remove(idx);
+        }
+    }
+
+    pub fn redirect_bullet_ricochet(&mut self, pos: DVec3, new_vel: Vec3, shooter_fallback: u32) {
+        if !pos.is_finite() || !new_vel.is_finite() || new_vel.length_squared() < 4.0 {
+            return;
+        }
+        if let Some((idx, _)) = self
+            .bullets
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| {
+                let d2 = point_segment_dist_sq(pos, b.prev_pos, b.pos);
+                (d2 <= 8.5 * 8.5).then_some((i, d2))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+        {
+            let b = &mut self.bullets[idx];
+            b.prev_pos = pos;
+            b.pos = pos;
+            b.vel = new_vel;
+            b.ricochet_glow_s = 0.28;
+            b.flyby_emitted = false;
+            return;
+        }
+        self.spawn_bullet(ClientBullet {
+            pos,
+            prev_pos: pos,
+            vel: new_vel,
+            drag_coeff: 0.0022,
+            tracer_rgb: Some([6.2, 3.1, 0.85]),
+            tracer_ignition_m: 0.0,
+            dist_traveled_m: 20.0,
+            supersonic: new_vel.length() > SPEED_OF_SOUND_MPS,
+            caliber_mm: 5.56,
+            shooter_entity_id: shooter_fallback,
+            ricochet_glow_s: 0.28,
+            age_s: 0.0,
+            flyby_emitted: false,
+        });
+    }
+
     pub fn spawn_casing(&mut self, pos: DVec3, vel: Vec3, kind: CasingKind) {
         if !pos.is_finite() || !vel.is_finite() {
             return;
@@ -149,10 +268,41 @@ pub fn overpressure_to_concussion(kpa: f32, enclosed_vehicle: bool) -> f32 {
     }
 }
 
+#[must_use]
+pub fn closest_point_on_segment(p: DVec3, a: DVec3, b: DVec3) -> (DVec3, f64) {
+    let ab = b - a;
+    let len2 = ab.length_squared();
+    if len2 <= 1e-9 {
+        return (a, p.distance_squared(a));
+    }
+    let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
+    let q = a + ab * t;
+    (q, p.distance_squared(q))
+}
+
+#[inline]
+fn point_segment_dist_sq(p: DVec3, a: DVec3, b: DVec3) -> f64 {
+    closest_point_on_segment(p, a, b).1
+}
+
+#[must_use]
+fn default_caliber_mm(weapon_kind: u8) -> f32 {
+    match weapon_kind {
+        0 => 5.45,
+        1 => 5.56,
+        2 => 8.6,
+        3 => 7.62,
+        4 => 9.0,
+        5 => 12.7,
+        _ => 5.45,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_secondary_physics_events(
     mut events: MessageReader<Sector0ServerEvent>,
     sockets: Option<Res<crate::render::geo_gbuffer::FxSockets>>,
+    catalog: Option<Res<ClientWeaponCatalog>>,
     player_q: Query<&PhysicsTransform, With<Player>>,
     mut phys: ResMut<SecondaryPhysicsState>,
     mut vfx: ResMut<Sector0VfxPool>,
@@ -168,9 +318,12 @@ pub(crate) fn handle_secondary_physics_events(
     for ev in events.read() {
         match &ev.message {
             ServerMessage::WeaponShotBroadcast(shot) => {
-                if shot.muzzle_world.iter().all(|v| v.is_finite()) {
+                if shot.muzzle_world.iter().all(|v| v.is_finite())
+                    && shot.velocity.iter().all(|v| v.is_finite())
+                {
                     let muzzle = DVec3::from_array(shot.muzzle_world);
-                    let fwd = Vec3::from_array(shot.velocity).normalize_or(Vec3::NEG_Z);
+                    let vel = Vec3::from_array(shot.velocity);
+                    let fwd = vel.normalize_or(Vec3::NEG_Z);
                     let up_ref = if fwd.y.abs() > 0.92 { Vec3::X } else { Vec3::Y };
                     let right = fwd.cross(up_ref).normalize_or(Vec3::X);
                     let up = right.cross(fwd).normalize_or(Vec3::Y);
@@ -178,19 +331,96 @@ pub(crate) fn handle_secondary_physics_events(
                         || muzzle + (right * 0.18 + fwd * 0.28 - up * 0.24).as_dvec3(),
                         |fx| fx.casing,
                     );
-                    let kind = if shot.weapon_kind == 1 {
-                        CasingKind::Rifle556
-                    } else {
-                        CasingKind::Rifle545
-                    };
+                    let kind = CasingKind::from_weapon_kind(shot.weapon_kind);
                     let jitter = ((phys.casings.len() as f32 * 2.17).sin()) * 0.22;
                     let eject_vel = match kind {
                         CasingKind::Rifle545 => {
                             right * (2.05 + jitter) + up * (1.32 + jitter * 0.5) + fwd * 0.95
                         }
+                        CasingKind::Rifle762 => {
+                            right * (2.25 + jitter) + up * (1.50 + jitter * 0.5) + fwd * 1.15
+                        }
+                        CasingKind::Sniper338 => {
+                            right * (1.65 + jitter * 0.7) + up * (1.15 + jitter * 0.4) + fwd * 0.35
+                        }
+                        CasingKind::Pistol9mm => {
+                            right * (1.80 + jitter) + up * (1.75 + jitter * 0.5) - fwd * 0.35
+                        }
+                        CasingKind::Pistol50Ae => {
+                            right * (2.15 + jitter) + up * (1.95 + jitter * 0.5) - fwd * 0.50
+                        }
                         _ => right * (2.35 + jitter) + up * (1.45 + jitter * 0.5) + fwd * 0.70,
                     };
                     phys.spawn_casing(eject_origin, eject_vel, kind);
+                    // Subtle chamber gas puff out of the ejection port on every cycled shot.
+                    vfx.push(Particle {
+                        pos_world: [eject_origin.x, eject_origin.y, eject_origin.z],
+                        vel: (right * 0.55 + up * 0.38 + fwd * 0.12).to_array(),
+                        size: if matches!(kind, CasingKind::Sniper338 | CasingKind::Pistol50Ae) {
+                            0.058
+                        } else {
+                            0.042
+                        },
+                        grow_rate: 0.22,
+                        color_hdr: [0.46, 0.46, 0.44],
+                        alpha: if shot.suppressed { 0.42 } else { 0.30 },
+                        kind: ParticleKind::Smoke,
+                        rot_rad: jitter * 6.0,
+                        gravity: -0.25,
+                        drag: 3.4,
+                        age: 0.0,
+                        lifetime: 0.26,
+                        soft_fade: 0.15,
+                    });
+
+                    // Spawn client-side tracked bullet for pixel tracers & supersonic/subsonic flyby cues.
+                    let ammo = catalog
+                        .as_deref()
+                        .and_then(|c| c.catalog.as_ref())
+                        .and_then(|cat| cat.ammo(shot.ammo_id));
+                    let tracer_rgb = ammo.and_then(|a| a.tracer_rgb).map(|[r, g, b]| {
+                        [
+                            (f32::from(r) / 255.0) * 6.8 + 0.35,
+                            (f32::from(g) / 255.0) * 6.8 + 0.35,
+                            (f32::from(b) / 255.0) * 6.8 + 0.35,
+                        ]
+                    });
+                    let (drag_coeff, tracer_ignition_m, supersonic) = ammo.map_or_else(
+                        || (0.00145, 12.0, vel.length() > SPEED_OF_SOUND_MPS),
+                        |a| (a.drag_coeff.max(0.0004), a.tracer_ignition_m, a.supersonic),
+                    );
+                    phys.spawn_bullet(ClientBullet {
+                        pos: muzzle,
+                        prev_pos: muzzle,
+                        vel,
+                        drag_coeff,
+                        tracer_rgb,
+                        tracer_ignition_m,
+                        dist_traveled_m: 0.0,
+                        supersonic,
+                        caliber_mm: default_caliber_mm(shot.weapon_kind),
+                        shooter_entity_id: shot.shooter_entity_id,
+                        ricochet_glow_s: 0.0,
+                        age_s: 0.0,
+                        flyby_emitted: false,
+                    });
+                }
+            }
+            ServerMessage::WeaponBulletImpact(imp) => {
+                if imp.pos.iter().all(|v| v.is_finite()) {
+                    let exit = imp.penetrated.then_some(imp.exit_pos).flatten().map(DVec3::from_array);
+                    phys.terminate_or_penetrate_bullet(DVec3::from_array(imp.pos), exit);
+                }
+            }
+            ServerMessage::WeaponBulletBounce(bounce) => {
+                if bounce.pos.iter().all(|v| v.is_finite())
+                    && bounce.new_vel.iter().all(|v| v.is_finite())
+                {
+                    phys.redirect_bullet_ricochet(
+                        DVec3::from_array(bounce.pos),
+                        Vec3::from_array(bounce.new_vel),
+                        0,
+                    );
                 }
             }
             ServerMessage::ProjectileSpawn(proj) if proj.caliber_mm >= 145.0 => {
@@ -247,6 +477,7 @@ pub fn step_secondary_physics(
     time: Res<Time>,
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
+    joined: Query<&JoinedGame>,
     player_q: Query<&PhysicsTransform, With<Player>>,
     mut connections: Query<&mut mcrs_minecraft_network::client::ClientConnection>,
     vehicle_ctrl: Res<VehicleControlState>,
@@ -257,9 +488,14 @@ pub fn step_secondary_physics(
     mut vfx: ResMut<Sector0VfxPool>,
     mut lights: ResMut<Sector0DynamicLights>,
     mut sound_requests: MessageWriter<PlaySoundRequest>,
+    mut flyby_events: MessageWriter<BulletFlybyEvent>,
     mut owned_concussion: Local<bool>,
 ) {
     let dt = time.delta_secs().clamp(0.0, 0.1);
+    let local_player_id = joined
+        .iter()
+        .next()
+        .and_then(|j| u32::try_from(j.player_id).ok());
     let listener = player_q
         .iter()
         .next()
@@ -322,6 +558,64 @@ pub fn step_secondary_physics(
         sound_requests.write(PlaySoundRequest {
             relative_path: kind.bounce_sound(&mut phys.casing_sequence),
         });
+    }
+
+    // 1b. Step client-side small-arms bullets (ballistic arc + ricochet glow + flyby cue).
+    let mut pending_flybys: Vec<BulletFlybyEvent> = Vec::new();
+    phys.bullets.retain_mut(|b| {
+        b.age_s += dt;
+        if b.age_s > 2.6 || b.dist_traveled_m > 550.0 {
+            return false;
+        }
+        b.ricochet_glow_s = (b.ricochet_glow_s - dt).max(0.0);
+        b.prev_pos = b.pos;
+        let speed = b.vel.length();
+        if speed < 15.0 {
+            return false;
+        }
+        let drag_scale = (1.0 - b.drag_coeff * speed * dt).clamp(0.25, 1.0);
+        b.vel *= drag_scale;
+        b.vel.y -= 9.81 * dt;
+        let step_vec = b.vel * dt;
+        b.pos += step_vec.as_dvec3();
+        b.dist_traveled_m += step_vec.length();
+
+        // Emit one flyby event when another shooter's round whips near the listener's head.
+        let is_own = local_player_id.is_some_and(|id| id == b.shooter_entity_id);
+        if !is_own && !b.flyby_emitted && b.dist_traveled_m > 3.5 {
+            let (closest_pt, dist2) = closest_point_on_segment(listener, b.prev_pos, b.pos);
+            let max_r = if b.supersonic { 9.0 } else { 4.2 };
+            if dist2 < f64::from(max_r * max_r) {
+                b.flyby_emitted = true;
+                pending_flybys.push(BulletFlybyEvent {
+                    pos: closest_pt,
+                    supersonic: b.supersonic && b.vel.length() > SPEED_OF_SOUND_MPS * 0.95,
+                    caliber_mm: b.caliber_mm,
+                    closest_dist_m: dist2.sqrt() as f32,
+                });
+            }
+        }
+
+        // Cull if the predicted bullet enters solid terrain (impact packet may lag by 1 tick).
+        if b.age_s > 0.035
+            && let Some((cols, blks)) = columns.as_deref().zip(blocks.as_deref())
+        {
+            let bp = BlockPos::new(
+                b.pos.x.floor() as i32,
+                b.pos.y.floor() as i32,
+                b.pos.z.floor() as i32,
+            );
+            if cols.block(bp).is_ok_and(|id| {
+                let f = blks.state(id).flags;
+                !f.contains(BlockStateFlags::IS_AIR) && f.contains(BlockStateFlags::IS_SOLID_RENDER)
+            }) {
+                return false;
+            }
+        }
+        true
+    });
+    for ev in pending_flybys {
+        flyby_events.write(ev);
     }
 
     // 2. Drain speed-of-sound delayed acoustic queue (`343 m/s`).
@@ -397,8 +691,11 @@ pub fn step_secondary_physics(
         let speed = Vec3::from_array(proj.vel).length();
         if !proj.crack_played && proj.caliber_mm >= 40.0 && speed > 343.0 && dist < 12.0 {
             proj.crack_played = true;
-            sound_requests.write(PlaySoundRequest {
-                relative_path: "ballistics/supersonic_crack.ogg".to_owned(),
+            flyby_events.write(BulletFlybyEvent {
+                pos: ppos,
+                supersonic: true,
+                caliber_mm: proj.caliber_mm,
+                closest_dist_m: dist,
             });
         }
         if !proj.whistle_played && proj.caliber_mm >= 100.0 && proj.vel[1] < -12.0 && dist < 65.0 {
@@ -491,5 +788,53 @@ mod tests {
             );
         }
         assert_eq!(st.casings.len(), MAX_SHELL_CASINGS);
+    }
+
+    #[test]
+    fn casing_kind_maps_every_infantry_weapon_class() {
+        assert_eq!(CasingKind::from_weapon_kind(0), CasingKind::Rifle545);
+        assert_eq!(CasingKind::from_weapon_kind(1), CasingKind::Rifle556);
+        assert_eq!(CasingKind::from_weapon_kind(2), CasingKind::Sniper338);
+        assert_eq!(CasingKind::from_weapon_kind(3), CasingKind::Rifle762);
+        assert_eq!(CasingKind::from_weapon_kind(4), CasingKind::Pistol9mm);
+        assert_eq!(CasingKind::from_weapon_kind(5), CasingKind::Pistol50Ae);
+    }
+
+    #[test]
+    fn client_bullet_tracks_ricochet_and_terminates_on_impact() {
+        let mut st = SecondaryPhysicsState::default();
+        st.spawn_bullet(ClientBullet {
+            pos: DVec3::new(0.0, 2.0, 20.0),
+            prev_pos: DVec3::new(0.0, 2.0, 10.0),
+            vel: Vec3::new(0.0, 0.0, 880.0),
+            drag_coeff: 0.0015,
+            tracer_rgb: Some([1.8, 6.8, 2.8]),
+            tracer_ignition_m: 12.0,
+            dist_traveled_m: 20.0,
+            supersonic: true,
+            caliber_mm: 5.45,
+            shooter_entity_id: 7,
+            ricochet_glow_s: 0.0,
+            age_s: 0.02,
+            flyby_emitted: false,
+        });
+        st.redirect_bullet_ricochet(DVec3::new(0.0, 2.0, 18.0), Vec3::new(160.0, 90.0, -120.0), 7);
+        assert_eq!(st.bullets.len(), 1);
+        assert!(st.bullets[0].ricochet_glow_s > 0.2);
+        assert!(st.bullets[0].vel.x > 100.0);
+
+        st.terminate_or_penetrate_bullet(DVec3::new(0.0, 2.0, 18.0), None);
+        assert!(st.bullets.is_empty());
+    }
+
+    #[test]
+    fn closest_point_on_segment_measures_perpendicular_pass() {
+        let (pt, d2) = closest_point_on_segment(
+            DVec3::new(2.0, 0.0, 5.0),
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(0.0, 0.0, 10.0),
+        );
+        assert!((pt.z - 5.0).abs() < 1e-6);
+        assert!((d2.sqrt() - 2.0).abs() < 1e-6);
     }
 }

@@ -10,6 +10,8 @@ use glam::{Mat4, Vec3};
 use mcrs_minecraft_block::definition::{BlockStateFlags, Blocks};
 use mcrs_minecraft_block::fluid_keys::Fluid;
 use mcrs_minecraft_client_world::column_store::ColumnStore;
+use mcrs_minecraft_client_world::joined_game::JoinedGame;
+use mcrs_minecraft_entity_visual::CameraMode;
 use mcrs_minecraft_render::sky::ExtractedSky;
 use mcrs_minecraft_render::{DEPTH_COMPARE, FrameView, WorldPass};
 use mcrs_minecraft_volume::BlockVolume;
@@ -33,6 +35,7 @@ use crate::render::water_pass::run_water_pass;
 use crate::tactical::physics::SecondaryPhysicsState;
 use crate::vehicle::catalog::VehicleSpecCatalog;
 
+pub(crate) mod gunfire;
 pub(crate) mod rain;
 
 pub const MAX_PARTICLES: usize = 16_384;
@@ -161,6 +164,7 @@ pub struct VehicleVfxTrack {
     pub track_accum_s: f32,
     pub fire_accum_s: f32,
     pub wheel_cursor: usize,
+    pub mg_heat_01: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -180,7 +184,9 @@ pub struct Sector0VfxPool {
     pub(crate) cloud_stamp: (u32, Option<u32>),
     pub bore_wisps: Vec<BoreWispEmitter>,
     pub vehicle_tracks: HashMap<u32, VehicleVfxTrack>,
+    pub shooter_heat: HashMap<u32, f32>,
     pub vehicle_fire_accum_s: f32,
+    pub projectile_trail_accum_s: f32,
     lightning_seq: u32,
     rng_state: u64,
 }
@@ -413,10 +419,49 @@ impl Sector0VfxPool {
         hit_vehicle: bool,
         lights: Option<&mut Sector0DynamicLights>,
     ) {
+        self.spawn_kinetic_impact_on_surface(
+            pos,
+            normal_raw,
+            caliber_mm,
+            hit_vehicle,
+            gunfire::ImpactSurface::DirtDry,
+            lights,
+        );
+    }
+
+    pub(crate) fn spawn_kinetic_impact_on_surface(
+        &mut self,
+        pos: [f64; 3],
+        normal_raw: [f32; 3],
+        caliber_mm: f32,
+        hit_vehicle: bool,
+        surface: gunfire::ImpactSurface,
+        lights: Option<&mut Sector0DynamicLights>,
+    ) {
         let n = Vec3::from_array(normal_raw).normalize_or(Vec3::Y);
+        if !hit_vehicle {
+            gunfire::spawn_surface_kinetic_terrain_impact(self, pos, n, caliber_mm, surface);
+            return;
+        }
         if caliber_mm < 20.0 {
-            // 7.62mm / 12.7mm coax & RCWS MG: tiny compact dust/spark puff only (never an explosion!).
+            // 7.62mm / 12.7mm coax & RCWS MG hit on vehicle armor: crisp hot spark fan + small flash.
             let s = (caliber_mm / 12.7).clamp(0.55, 1.15);
+            let part = Particle {
+                pos_world: pos,
+                vel: (n * 0.4).to_array(),
+                size: 0.14 * s,
+                grow_rate: 0.55 * s,
+                color_hdr: [2.6, 1.65, 0.48],
+                alpha: 0.88,
+                kind: ParticleKind::Fireball,
+                rot_rad: self.next_rand() * std::f32::consts::TAU,
+                gravity: 0.0,
+                drag: 3.5,
+                age: 0.0,
+                lifetime: 0.08,
+                soft_fade: 0.25,
+            };
+            self.push(part);
             for _ in 0..2 {
                 let p = Particle {
                     pos_world: pos,
@@ -427,15 +472,11 @@ impl Sector0VfxPool {
                     ],
                     size: 0.16 * s,
                     grow_rate: 0.55 * s,
-                    color_hdr: if hit_vehicle {
-                        [0.32, 0.31, 0.30]
-                    } else {
-                        [0.36, 0.31, 0.24]
-                    },
+                    color_hdr: [0.30, 0.30, 0.31],
                     alpha: 0.52,
                     kind: ParticleKind::Smoke,
                     rot_rad: self.next_rand() * std::f32::consts::TAU,
-                    gravity: 0.8,
+                    gravity: 0.4,
                     drag: 2.2,
                     age: 0.0,
                     lifetime: 0.55 + self.next_rand() * 0.35,
@@ -443,24 +484,24 @@ impl Sector0VfxPool {
                 };
                 self.push(p);
             }
-            for _ in 0..(if hit_vehicle { 6 } else { 3 }) {
+            for _ in 0..8 {
                 let p = Particle {
                     pos_world: pos,
                     vel: [
-                        n.x * 3.8 + self.rand_signed() * 2.6,
-                        n.y * 3.8 + 1.2 + self.next_rand() * 2.2,
-                        n.z * 3.8 + self.rand_signed() * 2.6,
+                        n.x * 4.4 + self.rand_signed() * 3.0,
+                        n.y * 4.4 + 1.3 + self.next_rand() * 2.6,
+                        n.z * 4.4 + self.rand_signed() * 3.0,
                     ],
-                    size: 0.055 * s,
+                    size: 0.042 * s,
                     grow_rate: 0.0,
-                    color_hdr: [2.8, 1.85, 0.55],
-                    alpha: 0.92,
+                    color_hdr: [3.6, 2.2, 0.62],
+                    alpha: 0.96,
                     kind: ParticleKind::Spark,
                     rot_rad: self.next_rand() * std::f32::consts::TAU,
                     gravity: 11.0,
-                    drag: 0.9,
+                    drag: 0.85,
                     age: 0.0,
-                    lifetime: 0.18 + self.next_rand() * 0.16,
+                    lifetime: 0.20 + self.next_rand() * 0.18,
                     soft_fade: 0.1,
                 };
                 self.push(p);
@@ -468,127 +509,73 @@ impl Sector0VfxPool {
             return;
         }
 
-        // >= 20mm kinetic (e.g. 120mm M829A4 APFSDS): crisp armor flash + sparks on vehicle,
-        // or zero-fire dirt geyser + clods on terrain (matching Java Sector0ParticleEmitter).
+        // >= 20mm kinetic (e.g. 120mm M829A4 APFSDS) on vehicle armor: flash + hot sparks + dark smoke.
         let big = caliber_mm >= 40.0;
-        if hit_vehicle {
-            let part = Particle {
+        let part = Particle {
+            pos_world: pos,
+            vel: (n * 0.6).to_array(),
+            size: if big { 0.44 } else { 0.24 },
+            grow_rate: if big { 1.4 } else { 0.8 },
+            color_hdr: [2.6, 1.55, 0.48],
+            alpha: 0.94,
+            kind: ParticleKind::Fireball,
+            rot_rad: self.next_rand() * std::f32::consts::TAU,
+            gravity: 0.0,
+            drag: 3.0,
+            age: 0.0,
+            lifetime: if big { 0.16 } else { 0.11 },
+            soft_fade: 0.4,
+        };
+        self.push(part);
+        for _ in 0..(if big { 16 } else { 9 }) {
+            let p = Particle {
                 pos_world: pos,
-                vel: (n * 0.6).to_array(),
-                size: if big { 0.42 } else { 0.24 },
-                grow_rate: if big { 1.4 } else { 0.8 },
-                color_hdr: [2.4, 1.45, 0.45],
-                alpha: 0.92,
-                kind: ParticleKind::Fireball,
+                vel: [
+                    n.x * 6.8 + self.rand_signed() * 4.8,
+                    n.y * 6.8 + 1.8 + self.next_rand() * 4.2,
+                    n.z * 6.8 + self.rand_signed() * 4.8,
+                ],
+                size: if big { 0.068 } else { 0.048 },
+                grow_rate: 0.0,
+                color_hdr: [3.8, 2.3, 0.65],
+                alpha: 0.96,
+                kind: ParticleKind::Spark,
                 rot_rad: self.next_rand() * std::f32::consts::TAU,
-                gravity: 0.0,
-                drag: 3.0,
+                gravity: 11.0,
+                drag: 0.7,
                 age: 0.0,
-                lifetime: if big { 0.16 } else { 0.11 },
-                soft_fade: 0.4,
+                lifetime: 0.28 + self.next_rand() * 0.28,
+                soft_fade: 0.15,
             };
-            self.push(part);
-            for _ in 0..(if big { 14 } else { 8 }) {
-                let p = Particle {
-                    pos_world: pos,
-                    vel: [
-                        n.x * 6.5 + self.rand_signed() * 4.5,
-                        n.y * 6.5 + 1.8 + self.next_rand() * 4.0,
-                        n.z * 6.5 + self.rand_signed() * 4.5,
-                    ],
-                    size: if big { 0.09 } else { 0.06 },
-                    grow_rate: 0.0,
-                    color_hdr: [3.0, 1.9, 0.55],
-                    alpha: 0.95,
-                    kind: ParticleKind::Spark,
-                    rot_rad: self.next_rand() * std::f32::consts::TAU,
-                    gravity: 11.0,
-                    drag: 0.7,
-                    age: 0.0,
-                    lifetime: 0.28 + self.next_rand() * 0.26,
-                    soft_fade: 0.15,
-                };
-                self.push(p);
-            }
-            for _ in 0..(if big { 6 } else { 3 }) {
-                let p = Particle {
-                    pos_world: pos,
-                    vel: [
-                        n.x * 1.6 + self.rand_signed() * 1.4,
-                        1.0 + self.next_rand() * 1.8,
-                        n.z * 1.6 + self.rand_signed() * 1.4,
-                    ],
-                    size: if big { 0.36 } else { 0.22 },
-                    grow_rate: if big { 0.95 } else { 0.55 },
-                    color_hdr: [0.16, 0.15, 0.14],
-                    alpha: 0.72,
-                    kind: ParticleKind::Smoke,
-                    rot_rad: self.next_rand() * std::f32::consts::TAU,
-                    gravity: -0.25,
-                    drag: 1.4,
-                    age: 0.0,
-                    lifetime: 1.5 + self.next_rand() * 1.0,
-                    soft_fade: 0.7,
-                };
-                self.push(p);
-            }
-            if big && let Some(lights) = lights {
-                lights.push_transient(
-                    DynamicLightInput::point(pos, 14.0, [1.0, 0.68, 0.28], 5.0),
-                    0.14,
-                );
-            }
-        } else {
-            // Kinetic terrain hit (zero fireball): dirt geyser + dust + flying clods.
-            let geyser_cnt = if big { 6 } else { 4 };
-            for _ in 0..geyser_cnt {
-                let p = Particle {
-                    pos_world: [
-                        pos[0] + f64::from(self.rand_signed() * 0.35),
-                        pos[1] + 0.25,
-                        pos[2] + f64::from(self.rand_signed() * 0.35),
-                    ],
-                    vel: [
-                        n.x * 2.0 + self.rand_signed() * 1.8,
-                        (if big { 4.2 } else { 2.4 }) + self.next_rand() * 2.8,
-                        n.z * 2.0 + self.rand_signed() * 1.8,
-                    ],
-                    size: if big { 0.42 } else { 0.26 },
-                    grow_rate: if big { 0.95 } else { 0.55 },
-                    color_hdr: [0.24, 0.19, 0.13],
-                    alpha: 0.68,
-                    kind: ParticleKind::Smoke,
-                    rot_rad: self.next_rand() * std::f32::consts::TAU,
-                    gravity: 2.2,
-                    drag: 1.4,
-                    age: 0.0,
-                    lifetime: 1.4 + self.next_rand() * 0.9,
-                    soft_fade: 0.7,
-                };
-                self.push(p);
-            }
-            for _ in 0..(if big { 12 } else { 6 }) {
-                let p = Particle {
-                    pos_world: [pos[0], pos[1] + 0.2, pos[2]],
-                    vel: [
-                        n.x * 3.5 + self.rand_signed() * 3.8,
-                        2.8 + self.next_rand() * 4.5,
-                        n.z * 3.5 + self.rand_signed() * 3.8,
-                    ],
-                    size: 0.08 + self.next_rand() * 0.06,
-                    grow_rate: 0.0,
-                    color_hdr: [0.18, 0.13, 0.09],
-                    alpha: 1.0,
-                    kind: ParticleKind::VoxelClod,
-                    rot_rad: self.next_rand() * std::f32::consts::TAU,
-                    gravity: 16.0,
-                    drag: 0.25,
-                    age: 0.0,
-                    lifetime: 1.1 + self.next_rand() * 0.7,
-                    soft_fade: 0.0,
-                };
-                self.push(p);
-            }
+            self.push(p);
+        }
+        for _ in 0..(if big { 6 } else { 3 }) {
+            let p = Particle {
+                pos_world: pos,
+                vel: [
+                    n.x * 1.6 + self.rand_signed() * 1.4,
+                    1.0 + self.next_rand() * 1.8,
+                    n.z * 1.6 + self.rand_signed() * 1.4,
+                ],
+                size: if big { 0.36 } else { 0.22 },
+                grow_rate: if big { 0.95 } else { 0.55 },
+                color_hdr: [0.16, 0.15, 0.14],
+                alpha: 0.72,
+                kind: ParticleKind::Smoke,
+                rot_rad: self.next_rand() * std::f32::consts::TAU,
+                gravity: -0.25,
+                drag: 1.4,
+                age: 0.0,
+                lifetime: 1.5 + self.next_rand() * 1.0,
+                soft_fade: 0.7,
+            };
+            self.push(p);
+        }
+        if big && let Some(lights) = lights {
+            lights.push_transient(
+                DynamicLightInput::point(pos, 14.0, [1.0, 0.68, 0.28], 5.0),
+                0.14,
+            );
         }
     }
 
@@ -597,6 +584,17 @@ impl Sector0VfxPool {
         pos: [f64; 3],
         dir_raw: [f32; 3],
         caliber_mm: f32,
+        lights: Option<&mut Sector0DynamicLights>,
+    ) {
+        self.spawn_muzzle_blast_with_ground(pos, dir_raw, caliber_mm, None, lights);
+    }
+
+    pub(crate) fn spawn_muzzle_blast_with_ground(
+        &mut self,
+        pos: [f64; 3],
+        dir_raw: [f32; 3],
+        caliber_mm: f32,
+        ground: Option<(f64, gunfire::ImpactSurface)>,
         lights: Option<&mut Sector0DynamicLights>,
     ) {
         let dir = Vec3::from_array(dir_raw).normalize_or(Vec3::NEG_Z);
@@ -696,26 +694,31 @@ impl Sector0VfxPool {
                 };
                 self.push(part);
             }
-            // 4. Compact expanding shockwave ring (Java 0.32 -> 1.8m, 0.18s).
-            self.push(Particle {
-                pos_world: [
-                    pos[0] + f64::from(dir.x * 0.50 * scale),
-                    pos[1] + f64::from(dir.y * 0.50 * scale),
-                    pos[2] + f64::from(dir.z * 0.50 * scale),
-                ],
-                vel: (dir * 1.2).to_array(),
-                size: 0.30 * scale,
-                grow_rate: 6.4 * scale,
-                color_hdr: [1.15, 1.02, 0.84],
-                alpha: 0.38,
-                kind: ParticleKind::ShockRing,
-                rot_rad: 0.0,
-                gravity: 0.0,
-                drag: 1.8,
-                age: 0.0,
-                lifetime: 0.18,
-                soft_fade: 0.45,
-            });
+            // 4. Directional muzzle-brake gas burst (replaces artificial round ShockRing).
+            for sign in [-1.0_f32, 1.0_f32] {
+                let gas_dir = (right * sign * 0.78 + dir * 0.62).normalize_or(right * sign);
+                let g_pos = [
+                    pos[0] + f64::from((dir * 0.42 + gas_dir * 0.36).x * scale),
+                    pos[1] + f64::from((dir * 0.42 + gas_dir * 0.36).y * scale),
+                    pos[2] + f64::from((dir * 0.42 + gas_dir * 0.36).z * scale),
+                ];
+                let part = Particle {
+                    pos_world: g_pos,
+                    vel: (gas_dir * (5.2 * scale) + Vec3::Y * 0.35).to_array(),
+                    size: 0.28 * scale,
+                    grow_rate: 0.95 * scale,
+                    color_hdr: [0.68, 0.62, 0.54],
+                    alpha: 0.46,
+                    kind: ParticleKind::Smoke,
+                    rot_rad: self.next_rand() * std::f32::consts::TAU,
+                    gravity: -0.25,
+                    drag: 3.4,
+                    age: 0.0,
+                    lifetime: 0.55 + self.next_rand() * 0.25,
+                    soft_fade: 0.55,
+                };
+                self.push(part);
+            }
             // 5. 10 compact radial+forward voxel gunsmoke puffs (Java: ~0.26 -> ~1.05m radius = ~2.1m diameter).
             for i in 0..10 {
                 let ang = (i as f32 / 10.0) * std::f32::consts::TAU + self.rand_signed() * 0.22;
@@ -745,59 +748,10 @@ impl Sector0VfxPool {
                 };
                 self.push(part);
             }
-            // 6. Ground overpressure dust ring + dirt clods kicked up below barrel.
-            for i in 0..8 {
-                let ang = (i as f32 / 8.0) * std::f32::consts::TAU + self.rand_signed() * 0.25;
-                let out = Vec3::new(ang.cos(), 0.14, ang.sin());
-                let d_pos = [
-                    pos[0] + f64::from(dir.x * 1.4 + out.x * 0.85),
-                    pos[1] - 1.55,
-                    pos[2] + f64::from(dir.z * 1.4 + out.z * 0.85),
-                ];
-                let part = Particle {
-                    pos_world: d_pos,
-                    vel: (out * (3.2 + self.next_rand() * 2.2) + Vec3::Y * 0.50).to_array(),
-                    size: (0.28 + self.next_rand() * 0.12) * scale,
-                    grow_rate: 0.48 * scale,
-                    color_hdr: [0.34, 0.28, 0.21],
-                    alpha: 0.44,
-                    kind: ParticleKind::Smoke,
-                    rot_rad: self.next_rand() * std::f32::consts::TAU,
-                    gravity: -0.12,
-                    drag: 2.0,
-                    age: 0.0,
-                    lifetime: 1.20 + self.next_rand() * 0.55,
-                    soft_fade: 0.75,
-                };
-                self.push(part);
-            }
-            for _ in 0..8 {
-                let ang = self.next_rand() * std::f32::consts::TAU;
-                let p = Particle {
-                    pos_world: [
-                        pos[0] + f64::from(dir.x * 1.3 + ang.cos() * 0.8),
-                        pos[1] - 1.45,
-                        pos[2] + f64::from(dir.z * 1.3 + ang.sin() * 0.8),
-                    ],
-                    vel: [
-                        ang.cos() * (3.2 + self.next_rand() * 2.8),
-                        2.0 + self.next_rand() * 3.0,
-                        ang.sin() * (3.2 + self.next_rand() * 2.8),
-                    ],
-                    size: 0.07 + self.next_rand() * 0.04,
-                    grow_rate: 0.0,
-                    color_hdr: [0.19, 0.14, 0.09],
-                    alpha: 1.0,
-                    kind: ParticleKind::VoxelClod,
-                    rot_rad: self.next_rand() * std::f32::consts::TAU,
-                    gravity: 16.0,
-                    drag: 0.25,
-                    age: 0.0,
-                    lifetime: 0.9 + self.next_rand() * 0.5,
-                    soft_fade: 0.0,
-                };
-                self.push(p);
-            }
+            // 6. Surface-aware ground overpressure blast below barrel (snow/water/concrete/mud/dirt).
+            let (ground_y, surface) =
+                ground.unwrap_or((pos[1] - 1.55, gunfire::ImpactSurface::DirtDry));
+            gunfire::spawn_cannon_ground_blast(self, pos, dir, scale, ground_y, surface);
             // 7. Hot propellant embers + queue 2.5s post-shot bore-evacuator wisps.
             for _ in 0..6 {
                 let v = dir * (8.5 + self.next_rand() * 7.5)
@@ -1510,15 +1464,31 @@ impl Plugin for Sector0VfxPassPlugin {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn consume_server_vfx_events(
     mut events: MessageReader<Sector0ServerEvent>,
     mut lightning_events: MessageReader<LightningStrikeEvent>,
     state: Option<Res<Sector0ClientWorldState>>,
     sockets: Option<Res<super::geo_gbuffer::FxSockets>>,
+    columns: Option<Res<ColumnStore>>,
+    blocks: Option<Res<Blocks>>,
+    atm: Option<Res<Sector0AtmosphereState>>,
+    joined: Query<&JoinedGame>,
+    camera: Option<Res<CameraMode>>,
     mut pool: ResMut<Sector0VfxPool>,
     mut lights: ResMut<Sector0DynamicLights>,
     mut decals: ResMut<Sector0DecalStore>,
 ) {
+    let local_id = joined
+        .iter()
+        .next()
+        .and_then(|j| u32::try_from(j.player_id).ok());
+    let first_person = camera
+        .as_deref()
+        .is_none_or(|m| *m == CameraMode::FirstPerson);
+    let (atm_wetness, atm_rain, atm_snow) = atm
+        .as_deref()
+        .map_or((0.0, 0.0, 0.0), |a| (a.wetness, a.rain_level, a.snow_cover));
     for strike in lightning_events.read() {
         pool.spawn_lightning(strike.pos.to_array(), Some(&mut lights));
     }
@@ -1528,11 +1498,42 @@ fn consume_server_vfx_events(
     for ev in events.read() {
         match &ev.message {
             ServerMessage::ProjectileSpawn(p) => {
-                pool.spawn_muzzle_blast(p.origin, p.velocity, p.caliber_mm, Some(&mut lights));
+                let dir = Vec3::from_array(p.velocity).normalize_or(Vec3::NEG_Z);
+                let ground = if p.caliber_mm >= 35.0 {
+                    let probe_pos = [
+                        p.origin[0] + f64::from(dir.x * 1.45),
+                        p.origin[1],
+                        p.origin[2] + f64::from(dir.z * 1.45),
+                    ];
+                    gunfire::probe_ground_below(
+                        columns.as_deref(),
+                        blocks.as_deref(),
+                        probe_pos,
+                        5,
+                        atm_wetness,
+                        atm_rain,
+                        atm_snow,
+                    )
+                } else {
+                    None
+                };
+                pool.spawn_muzzle_blast_with_ground(
+                    p.origin,
+                    p.velocity,
+                    p.caliber_mm,
+                    ground,
+                    Some(&mut lights),
+                );
+                if p.caliber_mm < 35.0 {
+                    let heat = {
+                        let tr = pool.vehicle_tracks.entry(p.owner_vehicle_id).or_default();
+                        tr.mg_heat_01 = (tr.mg_heat_01 + 0.14).min(1.0);
+                        tr.mg_heat_01
+                    };
+                    gunfire::queue_hot_barrel_wisp(&mut pool, p.origin, dir.to_array(), heat);
+                }
             }
             ServerMessage::WeaponShotBroadcast(shot) => {
-                // 3P infantry muzzle flash & propellant wisp visible to remote observers.
-                let cal = if shot.suppressed { 5.45 } else { 9.0 };
                 let dir = Vec3::from_array(shot.velocity)
                     .normalize_or(Vec3::NEG_Z)
                     .to_array();
@@ -1543,38 +1544,47 @@ fn consume_server_vfx_events(
                 if !origin.iter().all(|x| x.is_finite()) {
                     continue;
                 }
-                // The vehicle preset's light reaches the whole player and ground.
-                pool.spawn_muzzle_blast(origin, dir, cal, None);
-                if !shot.suppressed {
-                    lights.push_transient(
-                        DynamicLightInput::point(origin, 1.05, [1., 0.72, 0.35], 0.88),
-                        0.05,
-                    );
-                }
+                let is_local_fp = first_person && local_id == Some(shot.shooter_entity_id);
+                gunfire::spawn_infantry_muzzle_vfx(
+                    &mut pool,
+                    origin,
+                    dir,
+                    shot.weapon_kind,
+                    shot.muzzle_kind,
+                    shot.suppressed,
+                    is_local_fp,
+                    Some(&mut lights),
+                );
+                let heat = {
+                    let h = pool.shooter_heat.entry(shot.shooter_entity_id).or_insert(0.0);
+                    *h = (*h + 0.12).min(1.0);
+                    *h
+                };
+                gunfire::queue_hot_barrel_wisp(&mut pool, origin, dir, heat);
             }
             ServerMessage::ProjectileImpact(imp) => {
                 if matches!(imp.kind, ImpactKind::Ricochet | ImpactKind::NonPenetration) {
-                    // Ricochet / non-penetration: bright sparks only, no scorch crater!
-                    let spark_cnt = if imp.caliber_mm >= 40.0 { 12 } else { 5 };
+                    // Ricochet / non-penetration: bright pixel spark fan + short flash, no scorch crater.
+                    let spark_cnt = if imp.caliber_mm >= 40.0 { 14 } else { 6 };
                     for _ in 0..spark_cnt {
                         let part = Particle {
                             pos_world: imp.pos,
                             vel: [
-                                imp.normal[0] * 4.0 + pool.rand_signed() * 3.2,
-                                imp.normal[1] * 4.0 + 1.5 + pool.next_rand() * 3.2,
-                                imp.normal[2] * 4.0 + pool.rand_signed() * 3.2,
+                                imp.normal[0] * 4.2 + pool.rand_signed() * 3.4,
+                                imp.normal[1] * 4.2 + 1.5 + pool.next_rand() * 3.4,
+                                imp.normal[2] * 4.2 + pool.rand_signed() * 3.4,
                             ],
-                            size: if imp.caliber_mm >= 40.0 { 0.08 } else { 0.05 },
+                            size: if imp.caliber_mm >= 40.0 { 0.068 } else { 0.042 },
                             grow_rate: 0.0,
-                            color_hdr: [2.8, 1.75, 0.50],
-                            alpha: 0.94,
+                            color_hdr: [3.6, 2.15, 0.58],
+                            alpha: 0.96,
                             kind: ParticleKind::Spark,
                             rot_rad: 0.0,
                             gravity: 9.8,
                             drag: 0.6,
                             age: 0.0,
                             lifetime: 0.36,
-                            soft_fade: 0.3,
+                            soft_fade: 0.25,
                         };
                         pool.push(part);
                     }
@@ -1582,11 +1592,21 @@ fn consume_server_vfx_events(
                     let r = (imp.tnt_eq_kg.cbrt() * 1.9).clamp(1.2, 8.5);
                     pool.spawn_explosion(imp.pos, r, Some(&mut lights), Some(&mut decals));
                 } else {
-                    pool.spawn_kinetic_impact(
+                    let surface = gunfire::sample_impact_surface(
+                        columns.as_deref(),
+                        blocks.as_deref(),
+                        imp.pos,
+                        imp.normal,
+                        atm_wetness,
+                        atm_rain,
+                        atm_snow,
+                    );
+                    pool.spawn_kinetic_impact_on_surface(
                         imp.pos,
                         imp.normal,
                         imp.caliber_mm,
                         imp.hit_vehicle_id.is_some(),
+                        surface,
                         Some(&mut lights),
                     );
                 }
@@ -1686,6 +1706,18 @@ fn step_vfx_pool(
     });
 
     pool.smoke_clouds.retain_mut(|cloud| cloud.advance(time.delta_secs()));
+    pool.shooter_heat.retain(|_, heat| {
+        *heat = (*heat - dt * 0.22).max(0.0);
+        *heat > 0.005
+    });
+    for tr in pool.vehicle_tracks.values_mut() {
+        tr.mg_heat_01 = (tr.mg_heat_01 - dt * 0.20).max(0.0);
+    }
+    if let Some(ws) = world_state.as_deref() {
+        let mut accum = pool.projectile_trail_accum_s;
+        gunfire::step_projectile_trails(&mut pool, ws, &mut accum, dt);
+        pool.projectile_trail_accum_s = accum;
+    }
 
     // Step post-shot bore-evacuator wisps (2.5s @ 10 Hz matching Java Sector0ParticleEmitter).
     let mut wisp_spawns = Vec::new();
@@ -2431,76 +2463,13 @@ fn extract_vfx(main: Res<MainWorld>, mut extracted: ResMut<ExtractedVfx>) {
     if let Some(pool) = main.get_resource::<Sector0VfxPool>() {
         extracted.particles.extend(pool.particles.iter().cloned());
     }
-    // Live 3D projectile velocity-aligned HDR tracer streaks.
+    // Live 3D vehicle projectile tracers, client small-arms tracers, and caliber shell casings.
     if let Some(ws) = main.get_resource::<Sector0ClientWorldState>() {
-        for p in ws.projectiles.values() {
-            let v = Vec3::from_array(p.vel);
-            let dir = v.normalize_or(Vec3::NEG_Z);
-            let half_len = if p.caliber_mm >= 100.0 {
-                2.6
-            } else if p.caliber_mm >= 30.0 {
-                1.9
-            } else {
-                1.35
-            };
-            extracted.particles.push(Particle {
-                pos_world: p.pos,
-                vel: (dir * half_len).to_array(),
-                size: if p.caliber_mm >= 100.0 {
-                    0.12
-                } else if p.caliber_mm >= 30.0 {
-                    0.075
-                } else {
-                    0.045
-                },
-                grow_rate: 0.0,
-                color_hdr: if p.caliber_mm >= 35.0 {
-                    [7.5, 3.6, 0.95]
-                } else {
-                    [6.8, 3.0, 0.75]
-                },
-                alpha: 0.98,
-                kind: ParticleKind::Tracer,
-                rot_rad: 0.0,
-                gravity: 0.0,
-                drag: 0.0,
-                age: 0.0,
-                lifetime: 1.0,
-                soft_fade: 0.15,
-            });
-        }
+        gunfire::emit_vehicle_tracers(ws, &mut extracted.particles);
     }
-    // Visual tumbled 3D metallic shell casings (5.45 lacquered olive-steel vs 5.56 brass).
     if let Some(phys) = main.get_resource::<SecondaryPhysicsState>() {
-        for c in phys.casings.iter().take(128) {
-            let axis = (c.rot * Vec3::Z).normalize_or(Vec3::X);
-            let (col, half_len, radius) = match c.kind {
-                crate::tactical::physics::CasingKind::Rifle545 => {
-                    ([0.52, 0.54, 0.34], 0.028, 0.011)
-                }
-                crate::tactical::physics::CasingKind::Rifle556 => {
-                    ([1.25, 0.96, 0.30], 0.029, 0.011)
-                }
-                crate::tactical::physics::CasingKind::Artillery152 => {
-                    ([1.30, 0.95, 0.28], 0.26, 0.075)
-                }
-            };
-            extracted.particles.push(Particle {
-                pos_world: [c.pos.x, c.pos.y, c.pos.z],
-                vel: (axis * half_len).to_array(),
-                size: radius,
-                grow_rate: 0.0,
-                color_hdr: col,
-                alpha: 0.98,
-                kind: ParticleKind::VoxelClod,
-                rot_rad: 0.0,
-                gravity: 0.0,
-                drag: 0.0,
-                age: 0.0,
-                lifetime: 1.0,
-                soft_fade: 0.05,
-            });
-        }
+        gunfire::emit_bullet_tracers(phys, &mut extracted.particles);
+        gunfire::emit_shell_casings(phys, &mut extracted.particles);
     }
     // Ambient weather only borrows unused capacity after gameplay particles.
     rain::emit(&main, &mut extracted);
@@ -2741,6 +2710,17 @@ pub(crate) fn run_vfx_pass(
                     [0.0, 0.0, 0.0, 0.0]
                 }
             }
+            ParticleKind::Spark => {
+                let v = Vec3::from_array(p.vel);
+                let spd = v.length();
+                if spd > 0.35 {
+                    let dir = v / spd;
+                    let half_len = (p.size * 1.6 + spd * 0.022).clamp(p.size * 1.6, 0.42);
+                    [dir.x, dir.y, dir.z, half_len]
+                } else {
+                    [0.0, 0.0, 0.0, 0.0]
+                }
+            }
             ParticleKind::Tracer => {
                 let v = Vec3::from_array(p.vel);
                 let len = v.length().clamp(0.25, 6.0);
@@ -2757,7 +2737,7 @@ pub(crate) fn run_vfx_pass(
                 if p.gravity == 0.0 && Vec3::from_array(p.vel).length_squared() > 1e-5 =>
             {
                 let v = Vec3::from_array(p.vel);
-                let len = v.length().clamp(0.02, 0.40);
+                let len = v.length().clamp(0.008, 0.40);
                 let dir = v.normalize_or(Vec3::X);
                 [dir.x, dir.y, dir.z, len]
             }
@@ -2782,6 +2762,10 @@ pub(crate) fn run_vfx_pass(
             ParticleKind::Rain | ParticleKind::Ripple | ParticleKind::Splash => {
                 // Keep raindrops & splashes legible in moonlit night storms without glowing white.
                 (0.16 + 0.84 * daylight) * if flir_active { 0.18 } else { 1. }
+            }
+            ParticleKind::VoxelClod => {
+                // Keep tumbled shell casings and dirt chips grounded at night instead of self-lit.
+                (0.22 + 0.78 * daylight) * if flir_active { 0.35 } else { 1. }
             }
             _ => 1.,
         };
@@ -3007,12 +2991,17 @@ mod tests {
             front::wgsl,
             valid::{Capabilities, ValidationFlags, Validator},
         };
-        let src = include_str!("../shaders/vfx_particle.wgsl");
-        let module = wgsl::parse_str(src)
-            .unwrap_or_else(|e| panic!("vfx_particle.wgsl:\n{}", e.emit_to_string(src)));
-        Validator::new(ValidationFlags::all(), Capabilities::all())
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("vfx_particle.wgsl:\n{}", e.emit_to_string(src)));
+        for (name, src) in [
+            ("vfx_particle.wgsl", include_str!("../shaders/vfx_particle.wgsl")),
+            ("viewmodel.wgsl", include_str!("../shaders/viewmodel.wgsl")),
+            ("decal.wgsl", include_str!("../shaders/decal.wgsl")),
+        ] {
+            let module = wgsl::parse_str(src)
+                .unwrap_or_else(|e| panic!("{name}:\n{}", e.emit_to_string(src)));
+            Validator::new(ValidationFlags::all(), Capabilities::all())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{name}:\n{}", e.emit_to_string(src)));
+        }
     }
 
     #[test]

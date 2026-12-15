@@ -8,6 +8,7 @@ struct ViewmodelUniforms {
     tint_emissive: vec4<f32>, // rgb = tint, w = emissive_boost
     flags: vec4<f32>,         // x = use_bones, y = is_flash, z = flash_alpha, w = field lighting
     lens: vec4<f32>,          // center and clear aperture in physical pixels
+    muzzle_light: vec4<f32>,  // xyz = view-space dir to muzzle flash, w = flash light strength
 }
 
 struct GeoVertexIn {
@@ -112,15 +113,27 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // The soft fill on dark texels is bounced local light too. Leaving it
         // untinted made hands and objects stay blue in a torch-lit room.
         let shaded = (base * diffuse + dark * fill * u.tint_emissive.rgb) * sky;
-        return vec4<f32>(shaded + base * u.tint_emissive.w, 4.0);
+        var flash_lit = vec3<f32>(0.0);
+        if (u.muzzle_light.w > 0.005) {
+            let mdir = normalize(u.muzzle_light.xyz);
+            let ndm = max(dot(n, mdir), 0.0) * 0.72 + 0.28;
+            flash_lit = base * vec3<f32>(1.18, 0.72, 0.28) * ndm * u.muzzle_light.w * 0.92;
+        }
+        return vec4<f32>(shaded + flash_lit + base * u.tint_emissive.w, 4.0);
     }
 
     // Retain the original forward and sensor response.
     let rim = pow(clamp(1.0 - abs(n.z), 0.0, 1.0), 3.2) * 0.055 * sky_l * mix(albedo, vec3<f32>(0.18), 0.22);
     let lit = albedo * (sky_l * (0.28 * hemi + 0.78 * ndl) + 0.04) + rim;
+    var flash_lit = vec3<f32>(0.0);
+    if (u.muzzle_light.w > 0.005) {
+        let mdir = normalize(u.muzzle_light.xyz);
+        let ndm = max(dot(n, mdir), 0.0) * 0.72 + 0.28;
+        flash_lit = albedo * vec3<f32>(1.15, 0.70, 0.28) * ndm * u.muzzle_light.w * 0.78;
+    }
     let emissive = albedo * u.tint_emissive.w;
     // Tag alpha = 4.0 in unclamped Rgba16Float HDR target so post_final skips world fog/godrays/refraction on 1P viewmodel.
-    return vec4<f32>(lit + emissive, 4.0);
+    return vec4<f32>(lit + flash_lit + emissive, 4.0);
 }
 
 @vertex

@@ -30,6 +30,7 @@ struct VsOut {
     @location(1) color_alpha: vec4<f32>,
     @location(2) @interpolate(flat) info: vec4<f32>,
     @location(3) world_rel: vec3<f32>,
+    @location(4) @interpolate(flat) streak: f32,
 };
 
 @vertex
@@ -73,6 +74,7 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst_idx: u
     out.color_alpha = p.color_alpha;
     out.info = p.info;
     out.world_rel = world_rel;
+    out.streak = select(0.0, 1.0, p.axis_len.w > 0.001);
     return out;
 }
 
@@ -277,17 +279,41 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let ring = exp(-pow((qd - 0.68) * 9.5, 2.0)) * smoothstep(0.92, 0.78, qd);
         shape = round(clamp(ring, 0.0, 1.0) * 6.0) / 6.0;
     } else if (kind == 3u) {
-        // Crisp hot propellant spark streak (additive).
-        let ax = abs(p.x);
-        let ay = abs(p.y);
-        shape = exp(-ax * ax * 12.0) * exp(-ay * ay * 3.6) * smoothstep(1.0, 0.72, max(ax, ay));
+        // Pixel-art incandescent spark: velocity-stretched hot dash when moving, crisp 4x4 pixel dot when static (e.g. laser dot).
+        if (in.streak > 0.5) {
+            let px = floor(in.uv * vec2<f32>(8.0, 3.0));
+            let u_step = (px.x + 0.5) / 8.0;
+            let center_row = (px.y > 0.5) && (px.y < 1.5);
+            let head = px.x >= 5.5;
+            let body = select(center_row && px.x >= 1.5, px.x >= 4.5, head);
+            let taper = round(clamp(smoothstep(0.05, 0.72, u_step), 0.0, 1.0) * 4.0) / 4.0;
+            shape = select(0.0, select(taper * 0.55, max(taper, 0.35), center_row), body);
+            let cool = clamp(age_01, 0.0, 1.0);
+            let hot_head = select(0.0, 1.0, head && center_row);
+            let cooled = mix(col, col * vec3<f32>(1.05, 0.42, 0.14), cool * 0.65);
+            col = mix(cooled, vec3<f32>(1.55, 1.42, 1.15) * max(col.r * 0.55, 1.0), hot_head * (1.0 - cool * 0.5));
+        } else {
+            let px = floor(in.uv * 4.0);
+            let dc = abs(px - vec2<f32>(1.5, 1.5));
+            let m = dc.x + dc.y;
+            let core = select(0.0, 1.0, dc.x < 1.0 && dc.y < 1.0);
+            let cross_px = select(0.0, 0.55, m <= 1.6);
+            shape = max(core, cross_px);
+            col = mix(col, col * 1.35, core);
+        }
     } else if (kind == 5u) {
-        // Velocity-aligned tracer needle (u along flight axis, v across width).
-        let v_off = abs(in.uv.y - 0.5) * 2.0;
-        let along = smoothstep(0.0, 0.22, in.uv.x) * smoothstep(1.0, 0.72, in.uv.x);
-        let core = exp(-v_off * v_off * 10.0);
-        shape = along * core * smoothstep(1.0, 0.65, v_off);
-        col = mix(col, vec3<f32>(1.85, 1.62, 1.12) * max(col.r * 0.45, 0.9), exp(-v_off * v_off * 24.0) * along);
+        // Minecraft / Sector-0 pixel-art tracer needle (u along flight axis, v across width).
+        let px = floor(in.uv * vec2<f32>(14.0, 4.0));
+        let u_step = (px.x + 0.5) / 14.0;
+        let center_rows = (px.y >= 1.0) && (px.y < 3.0);
+        let head = (px.x >= 9.5) && (px.x < 13.5);
+        let outer_ok = (px.x >= 5.5) && (px.x < 12.5);
+        let tail = round(clamp(smoothstep(0.0, 0.55, u_step) * smoothstep(1.0, 0.88, u_step), 0.0, 1.0) * 5.0) / 5.0;
+        let core_a = select(0.0, max(tail, select(0.0, 1.0, head)), center_rows);
+        let halo_a = select(0.0, tail * 0.40, !center_rows && outer_ok);
+        shape = max(core_a, halo_a);
+        let hot = select(0.0, 1.0, center_rows && head);
+        col = mix(col, vec3<f32>(1.9, 1.75, 1.35) * max(max(col.r, max(col.g, col.b)) * 0.42, 0.95), hot);
     } else if (kind == 6u) {
         // Java-style 24x24 pixelated directional muzzle flame jet / brake fin (crisp tapered silhouette).
         let cell_uv = (floor(in.uv * 24.0) + vec2<f32>(0.5)) / 24.0;

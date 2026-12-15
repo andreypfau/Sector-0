@@ -147,7 +147,8 @@ use crate::tactical::artillery::{
 };
 use crate::tactical::gear_ui::{GearUiState, poll_gear_ui_controls};
 use crate::tactical::physics::{
-    SecondaryPhysicsState, handle_secondary_physics_events, step_secondary_physics,
+    BulletFlybyEvent, SecondaryPhysicsState, handle_secondary_physics_events,
+    step_secondary_physics,
 };
 use crate::tactical::radio_ew::{RadioEwState, poll_radio_ew_controls};
 use crate::tactical::uav::{
@@ -375,6 +376,7 @@ impl Plugin for Sector0TacticalPlugin {
             .init_resource::<RadioEwState>()
             .init_resource::<GearUiState>()
             .init_resource::<SecondaryPhysicsState>()
+            .add_message::<BulletFlybyEvent>()
             // Claim a dashboard right-click before vehicle optics and a held
             // radio click before other item actions see the same input.
             .add_systems(
