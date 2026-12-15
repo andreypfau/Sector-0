@@ -470,6 +470,11 @@ pub(super) fn extract(
             // The hand comes forward and inward on the leading step. Let
             // the elbow trail it, with a small lag in the vertical arc.
             let lead = pose.moving * (pose.phase - 0.32).sin();
+            let punch = main
+                .get_resource::<InfantryControlState>()
+                .map_or(Vec3::ZERO, |inf| {
+                    crate::infantry::world_interact::punch_swing_offset(inf.punch_swing_s)
+                });
             let rest = rest.lerp(
                 Vec3::new(
                     0.318 - 0.032 * swing,
@@ -477,7 +482,7 @@ pub(super) fn extract(
                     -0.518 - 0.040 * swing + 0.022 * body.vest,
                 ),
                 run,
-            );
+            ) + punch;
             draw.pose.free_hand = Some(
                 Vec3::new(0., eye, -rear)
                     + Quat::from_rotation_x(pose.pitch.clamp(-0.4, 0.6)) * rest,

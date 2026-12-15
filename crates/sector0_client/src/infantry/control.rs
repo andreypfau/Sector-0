@@ -638,6 +638,7 @@ pub fn poll_infantry_controls(
     // Weapon draw & reload foley audio + animation timelines on authoritative transitions.
     inf.draw_elapsed_s = (inf.draw_elapsed_s + dt).min(5.0);
     inf.fire_anim_s = (inf.fire_anim_s + dt).min(5.0);
+    inf.punch_swing_s = (inf.punch_swing_s - dt).max(0.0);
     inf.fov_punch_deg *= (-16.0 * dt).exp();
     if let Some(ref ws) = active_ws {
         if ws.weapon_id != inf.last_weapon_id {

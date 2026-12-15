@@ -313,6 +313,7 @@ pub struct UavControlState {
     pub(crate) lens: super::presentation::Lens,
     pub(crate) held_display: Option<super::presentation::Device>,
     pub(crate) held_model: Option<&'static str>,
+    pub(crate) held_launcher: Option<&'static str>,
     /// Camera selection is committed at hand contact, cancellable on a slot change.
     pub(crate) camera_press: Option<(u32, f32)>,
     /// Active live camera feed UAV id (`None` when not viewing a UAV feed).
@@ -374,6 +375,7 @@ impl Default for UavControlState {
             lens: Default::default(),
             held_display: None,
             held_model: None,
+            held_launcher: None,
             camera_press: None,
             live_feed_uav_id: None,
             impact_static_s: 0.0,
@@ -1231,6 +1233,7 @@ pub struct UavOtherUiGuard<'w, 's> {
     inf: Res<'w, InfantryControlState>,
     player_slots: Query<'w, 's, &'static Slots, With<Player>>,
     selected: Query<'w, 's, &'static mcrs_minecraft_engine_item::Selected, With<Player>>,
+    game_mode: Query<'w, 's, &'static mcrs_minecraft_game_mode::PlayerGameMode, With<Player>>,
     custom_data: Query<'w, 's, &'static CustomData>,
 }
 
@@ -1517,9 +1520,11 @@ pub(crate) fn poll_uav_controls(
     // Track carried RQ-20 Puma & UAV tablet from player inventory.
     let mut carries_puma = false;
     let mut carries_tablet = false;
+    let mut carries_uav_battery = false;
     let active_slot = other_ui.selected.iter().next().map(|s| usize::from(s.0));
     uav.held_display = None;
     uav.held_model = None;
+    uav.held_launcher = None;
     if let Some(slots) = other_ui.player_slots.iter().next() {
         for i in 0..36usize {
             if let Some(ent) = slots.get(i)
@@ -1534,11 +1539,18 @@ pub(crate) fn poll_uav_controls(
                         "fpv_quad_10" => Some("fpv_quad_10"),
                         _ => None,
                     };
+                    uav.held_launcher = match item_id {
+                        "shahed_launcher_rail" => Some("shahed_launcher_rail"),
+                        "lancet_3_catapult" => Some("lancet_3_catapult"),
+                        _ => None,
+                    };
                 }
                 if item_id == "rq20_puma" {
                     carries_puma = true;
                 } else if item_id == "uav_tablet" {
                     carries_tablet = true;
+                } else if item_id == "uav_battery" {
+                    carries_uav_battery = true;
                 }
             }
         }
@@ -1588,30 +1600,82 @@ pub(crate) fn poll_uav_controls(
         && buttons.just_pressed(MouseButton::Right)
         && !keys.pressed(KeyCode::ShiftLeft)
         && !keys.pressed(KeyCode::ShiftRight);
-    if use_prop && let Some(id @ ("mavic_3t" | "fpv_quad_10")) = uav.held_model {
-        if world_state
-            .bench_snapshot
-            .as_ref()
-            .is_some_and(|s| s.drone_id == id && s.battery_installed && s.item_id.is_empty())
-            && let Some(mut conn) = connections.iter_mut().next()
-            && let Some(p) = player_q.iter().next()
-        {
-            let look = mc_look_dir(p.rotation.yaw(), p.rotation.pitch()).normalize_or_zero();
+    if use_prop
+        && let Some(mut conn) = connections.iter_mut().next()
+        && let Some(p) = player_q.iter().next()
+    {
+        let look = mc_look_dir(p.rotation.yaw(), p.rotation.pitch()).normalize_or_zero();
+        let eye_pos = [ppos[0], ppos[1] + 1.62, ppos[2]];
+        if let Some(id @ ("mavic_3t" | "fpv_quad_10")) = uav.held_model {
+            let is_creative = other_ui
+                .game_mode
+                .iter()
+                .next()
+                .is_some_and(|m| m.0 == mcrs_minecraft_game_mode::GameMode::Creative);
+            let snap = world_state
+                .bench_snapshot
+                .as_ref()
+                .filter(|s| s.drone_id == id);
+            let battery_installed = snap.map_or(is_creative || carries_uav_battery, |s| {
+                s.battery_installed
+            });
+            let payload_id = snap.map_or_else(String::new, |s| s.item_id.clone());
             let _ = send_sector0_client_message(
                 &mut conn,
                 &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
-                    action: sector0_protocol::messages::PLACE_CAMERA_ONLY,
+                    action: 6, // UAV_ACTION_PLACE_QUAD_GROUND
                     target_uav_id: 0,
-                    eye_pos: [ppos[0], ppos[1] + 1.62, ppos[2]],
+                    eye_pos,
                     look_dir: look.to_array(),
                     drone_id: id.into(),
+                    battery_installed,
+                    payload_id,
+                    fiber_spool: false,
+                }),
+            );
+            sound_requests.write(PlaySoundRequest {
+                relative_path: "uav/drop_servo_click.ogg".to_owned(),
+            });
+            return;
+        }
+        if uav.held_model == Some("rq20_puma") {
+            let _ = send_sector0_client_message(
+                &mut conn,
+                &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+                    action: 2, // UAV_ACTION_HAND_LAUNCH_PUMA
+                    target_uav_id: 0,
+                    eye_pos,
+                    look_dir: look.to_array(),
+                    drone_id: "rq20_puma".into(),
                     battery_installed: true,
                     payload_id: String::new(),
                     fiber_spool: false,
                 }),
             );
+            sound_requests.write(PlaySoundRequest {
+                relative_path: "player/melee_punch_air_1.ogg".to_owned(),
+            });
+            return;
         }
-        return;
+        if let Some(launcher_id) = uav.held_launcher {
+            let _ = send_sector0_client_message(
+                &mut conn,
+                &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+                    action: 1, // UAV_ACTION_PLACE_LAUNCHER
+                    target_uav_id: 0,
+                    eye_pos,
+                    look_dir: look.to_array(),
+                    drone_id: launcher_id.into(),
+                    battery_installed: false,
+                    payload_id: String::new(),
+                    fiber_spool: false,
+                }),
+            );
+            sound_requests.write(PlaySoundRequest {
+                relative_path: "uav/drop_servo_click.ogg".to_owned(),
+            });
+            return;
+        }
     }
 
     // On-foot interaction (`E`) with nearby UAV Launchers or grounded recoverable UAVs.

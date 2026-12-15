@@ -8,6 +8,7 @@ pub(crate) mod roll;
 pub mod state;
 mod support;
 mod sway;
+pub(crate) mod world_interact;
 
 use bevy::prelude::*;
 
@@ -45,6 +46,7 @@ impl Plugin for Sector0InfantryPlugin {
 
         app.insert_resource(catalog)
             .init_resource::<InfantryControlState>()
+            .init_resource::<world_interact::WorldInteractState>()
             .init_resource::<crawl::Override>()
             .add_systems(FixedPreUpdate, crawl::prepare.after(control::climb_step))
             .init_resource::<support::LastContact>()
@@ -61,11 +63,13 @@ impl Plugin for Sector0InfantryPlugin {
                 (
                     handle_infantry_server_events,
                     poll_infantry_controls,
+                    world_interact::poll_world_block_interact,
                     sync_infantry_visuals_and_fx,
                 )
                     .chain()
                     .after(sync_vehicle_optics_to_renderer),
             )
+            .add_systems(FixedUpdate, world_interact::tick_survival_block_breaking)
             .add_systems(
                 FixedPreUpdate,
                 (

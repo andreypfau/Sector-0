@@ -10,9 +10,10 @@ use sector0_medical::body_pose::{
     locomotion::{articulate, fit_core, roll_floor, roll_pose},
     plant_palms, supported_limb,
 };
-use sector0_protocol::messages::{BODY_ACTION_CLIMB_2B, BODY_ACTION_MANTLE_1B};
 use sector0_protocol::messages::{
-    BODY_ACTION_INSPECT, BODY_ACTION_RELOAD_DRY, BODY_ACTION_RELOAD_TAC,
+    BODY_ACTION_CLIMB_2B, BODY_ACTION_INSPECT, BODY_ACTION_MANTLE_1B, BODY_ACTION_MELEE_BASH,
+    BODY_ACTION_MINE_BLOCK, BODY_ACTION_PUNCH_AIR_L, BODY_ACTION_PUNCH_AIR_R,
+    BODY_ACTION_PUNCH_HIT, BODY_ACTION_RELOAD_DRY, BODY_ACTION_RELOAD_TAC,
 };
 
 pub(super) fn base_motion(p: Pose, slim: bool) -> sector0_medical::body_pose::BaseMotion {
@@ -110,11 +111,42 @@ pub(super) fn using_item(
 }
 
 pub(super) fn unarmed(p: Pose, slim: bool) -> Palette {
-    articulate(
+    let mut body = articulate(
         base_motion(p, slim),
         p.roll.map(crate::infantry::roll::Roll::turn),
         p.palm_side,
-    )
+    );
+    if p.free_hand.is_none()
+        && p.roll.is_none()
+        && matches!(
+            p.action,
+            BODY_ACTION_PUNCH_AIR_R
+                | BODY_ACTION_PUNCH_AIR_L
+                | BODY_ACTION_PUNCH_HIT
+                | BODY_ACTION_MINE_BLOCK
+                | BODY_ACTION_MELEE_BASH
+        )
+    {
+        let u = p.progress.clamp(0.0, 1.0);
+        let strike = (u * std::f32::consts::PI).sin().powf(0.75);
+        let left = p.action == BODY_ACTION_PUNCH_AIR_L;
+        let side = if left { -1.0_f32 } else { 1.0_f32 };
+        let idx = if left { 8 } else { 5 };
+        let shoulder = body[idx].w_axis.truncate();
+        let chest_q = Quat::from_mat4(&body[3]) * Quat::from_rotation_x(p.pitch.clamp(-0.8, 0.8));
+        let reach = if p.action == BODY_ACTION_MINE_BLOCK {
+            Vec3::new(side * 0.08 - side * 0.14 * strike, -0.22 + 0.12 * strike, -0.44 - 0.18 * strike)
+        } else {
+            Vec3::new(side * 0.06 - side * 0.18 * strike, -0.10 + 0.06 * strike, -0.48 - 0.24 * strike)
+        };
+        let tip = shoulder + chest_q * reach;
+        let pole = shoulder + chest_q * Vec3::new(side * 0.36, -0.52, 0.16);
+        let arm = supported_limb(shoulder, tip, pole, 0.142);
+        if let Some(dst) = body.get_mut(idx..idx + 3) {
+            dst.copy_from_slice(&limb(shoulder, arm.mid, arm.tip));
+        }
+    }
+    body
 }
 
 fn placement(p: Pose, neck: Vec3, scale: f32, rear: f32, cant: f32) -> (Mat4, Quat) {

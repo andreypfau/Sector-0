@@ -479,14 +479,11 @@ pub fn poll_gear_ui_controls(
         return;
     }
     let shift_down = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    // Plain RMB places/launches the held drone (handled in uav.rs);
+    // Bench opens on `C`, `Shift+E`, or `Shift+RMB` matching Java Sector0Keybinds.
     if !gear_ui.is_open()
         && let Some(id) = model
         && (keys.clear_just_pressed(KeyCode::KeyC)
-            || (matches!(id, "mavic_3t" | "fpv_quad_10")
-                && buttons.just_pressed(MouseButton::Right)
-                && world_state.bench_snapshot.as_ref().is_none_or(|s| {
-                    s.drone_id != id || !s.battery_installed || !s.item_id.is_empty()
-                }))
             || (matches!(id, "mavic_3t" | "fpv_quad_10" | "rq20_puma")
                 && shift_down
                 && (keys.clear_just_pressed(KeyCode::KeyE)
