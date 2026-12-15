@@ -133,6 +133,12 @@ pub fn classify_surface_grip(block_name: &str) -> SurfaceGripClass {
         .map_or(block_name, |(_, path)| path);
     if matches!(
         name,
+        "ice" | "packed_ice" | "blue_ice" | "frosted_ice"
+    ) || name.contains("ice")
+    {
+        SurfaceGripClass::Ice
+    } else if matches!(
+        name,
         "bedrock" | "coarse_dirt" | "mud" | "packed_mud" | "muddy_mangrove_roots"
     ) || name.contains("mud")
     {
@@ -916,6 +922,11 @@ mod tests {
             classify_surface_grip("minecraft:iron_block"),
             SurfaceGripClass::Paved
         );
+        assert_eq!(
+            classify_surface_grip("minecraft:blue_ice"),
+            SurfaceGripClass::Ice
+        );
+        assert_eq!(classify_surface_grip("packed_ice"), SurfaceGripClass::Ice);
         assert_eq!(
             classify_surface_grip("minecraft:sand"),
             SurfaceGripClass::Soft

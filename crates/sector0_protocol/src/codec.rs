@@ -678,7 +678,11 @@ pub fn decode_client(bytes: &[u8]) -> Result<ClientMessage, ProtocolError> {
 
 /// Encode a `ServerMessage` into a versioned big-endian `sector0:v1` frame.
 pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
-    let mut w = Writer::new(MAX_CLIENTBOUND_FRAME);
+    let init_cap = match msg {
+        ServerMessage::VehicleState(_) => 640,
+        _ => 64,
+    };
+    let mut w = Writer::with_capacity(init_cap, MAX_CLIENTBOUND_FRAME);
     w.write_u16(PROTOCOL_VERSION);
     match msg {
         ServerMessage::VehicleSpawn(m) => {
@@ -3347,8 +3351,12 @@ struct Writer {
 
 impl Writer {
     fn new(max_frame: usize) -> Self {
+        Self::with_capacity(64, max_frame)
+    }
+
+    fn with_capacity(cap: usize, max_frame: usize) -> Self {
         Self {
-            buf: Vec::with_capacity(64),
+            buf: Vec::with_capacity(cap),
             max_frame,
         }
     }

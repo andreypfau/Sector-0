@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use bevy_app::{App, FixedPreUpdate, FixedUpdate, Plugin};
 use bevy_ecs::component::Component;
@@ -332,6 +333,8 @@ pub struct SmokeClouds(pub Vec<SmokeCloudEntry>);
 #[derive(Debug, Clone)]
 pub struct PlayerControlSnapshot {
     pub player: Entity,
+    pub seq: u32,
+    pub received_tick: u32,
     pub throttle: f32,
     pub steer: f32,
     pub brake: bool,
@@ -355,6 +358,8 @@ impl PlayerControlSnapshot {
     fn neutral(player: Entity, aim_world: glam::DVec3) -> Self {
         Self {
             player,
+            seq: 0,
+            received_tick: 0,
             throttle: 0.0,
             steer: 0.0,
             brake: false,
@@ -439,6 +444,7 @@ pub struct Vehicle {
     pub lrf_zero_m: Option<f32>,
     pub lrf_target_y: Option<f64>,
     pub lrf_hit_world: Option<glam::DVec3>,
+    pub cached_lrf_solution: Option<([i32; 5], f32, u8)>,
     pub seats: BTreeMap<String, Entity>,
     pub driver_control: Option<PlayerControlSnapshot>,
     pub gunner_control: Option<PlayerControlSnapshot>,
@@ -449,6 +455,8 @@ pub struct Vehicle {
     pub ram_impact_cooldown_s: f32,
     pub turret_yaw_rate_rad_s: f32,
     pub turret_settled: bool,
+    pub last_broadcast_hash: u64,
+    pub last_broadcast_tick: u32,
     pub tick_counter: u32,
 }
 
@@ -560,6 +568,7 @@ impl Vehicle {
             lrf_zero_m: None,
             lrf_target_y: None,
             lrf_hit_world: None,
+            cached_lrf_solution: None,
             seats: BTreeMap::new(),
             driver_control: None,
             gunner_control: None,
@@ -570,6 +579,8 @@ impl Vehicle {
             ram_impact_cooldown_s: 0.0,
             turret_yaw_rate_rad_s: 0.0,
             turret_settled: false,
+            last_broadcast_hash: 0,
+            last_broadcast_tick: 0,
             tick_counter: 0,
         }
     }
@@ -639,6 +650,8 @@ impl Vehicle {
         self.lrf_zero_m = None;
         self.lrf_target_y = None;
         self.lrf_hit_world = None;
+        self.cached_lrf_solution = None;
+        self.last_broadcast_hash = 0;
     }
 
     pub(crate) fn pick_next_nonempty_slot(&self, preferred: u8) -> Option<u8> {
@@ -805,30 +818,50 @@ impl Vehicle {
             .as_ref()
             .map_or(0, ActiveIndirectOrder::remaining_rounds);
 
+        let f32_safe = |x: f32| if x.is_finite() { x } else { 0.0 };
+        let f64_safe = |x: f64| if x.is_finite() { x } else { 0.0 };
         VehicleStateMsg {
             vehicle_id: self.id,
             tick: self.tick_counter,
-            pos: self.chassis.pos.to_array(),
-            vel: self.chassis.vel.as_vec3().to_array(),
-            yaw_rad: self.chassis.yaw_rad,
-            pitch_rad: self.chassis.pitch_rad,
-            roll_rad: self.chassis.roll_rad,
-            turret_yaw_rad: self.turret.yaw_rad,
-            turret_pitch_rad: self.turret.pitch_rad,
-            rcws_yaw_rad: self.turret.rcws_yaw_rad,
-            rcws_pitch_rad: self.turret.rcws_pitch_rad,
+            pos: [
+                f64_safe(self.chassis.pos.x),
+                f64_safe(self.chassis.pos.y),
+                f64_safe(self.chassis.pos.z),
+            ],
+            vel: [
+                f32_safe(self.chassis.vel.x as f32),
+                f32_safe(self.chassis.vel.y as f32),
+                f32_safe(self.chassis.vel.z as f32),
+            ],
+            yaw_rad: f32_safe(self.chassis.yaw_rad),
+            pitch_rad: f32_safe(self.chassis.pitch_rad),
+            roll_rad: f32_safe(self.chassis.roll_rad),
+            turret_yaw_rad: f32_safe(self.turret.yaw_rad),
+            turret_pitch_rad: f32_safe(self.turret.pitch_rad),
+            rcws_yaw_rad: f32_safe(self.turret.rcws_yaw_rad),
+            rcws_pitch_rad: f32_safe(self.turret.rcws_pitch_rad),
             gear: self.chassis.gear,
-            engine_rpm: self.chassis.rpm,
-            left_wheel_offsets: self.chassis.left_wheel_offsets.clone(),
-            right_wheel_offsets: self.chassis.right_wheel_offsets.clone(),
-            left_track_distance: self.chassis.left_track_distance,
-            right_track_distance: self.chassis.right_track_distance,
-            left_slip: self.chassis.left_slip,
-            right_slip: self.chassis.right_slip,
-            barrel_heat: self.barrel_heat.iter().map(|b| b.heat).collect(),
-            lrf_distance_m: self.lrf_distance_m,
+            engine_rpm: f32_safe(self.chassis.rpm),
+            left_wheel_offsets: self
+                .chassis
+                .left_wheel_offsets
+                .iter()
+                .map(|&v| f32_safe(v))
+                .collect(),
+            right_wheel_offsets: self
+                .chassis
+                .right_wheel_offsets
+                .iter()
+                .map(|&v| f32_safe(v))
+                .collect(),
+            left_track_distance: f32_safe(self.chassis.left_track_distance),
+            right_track_distance: f32_safe(self.chassis.right_track_distance),
+            left_slip: f32_safe(self.chassis.left_slip),
+            right_slip: f32_safe(self.chassis.right_slip),
+            barrel_heat: self.barrel_heat.iter().map(|b| f32_safe(b.heat)).collect(),
+            lrf_distance_m: self.lrf_distance_m.filter(|v| v.is_finite()),
             reload_progress,
-            crew_swap_timer_s: self.damage.crew_swap_timer_s,
+            crew_swap_timer_s: self.damage.crew_swap_timer_s.filter(|v| v.is_finite()),
             flags,
             selected_ammo_slot: self.selected_ammo_slot,
             bustle_ammo_count: self.damage.bustle_ammo_count,
@@ -844,7 +877,7 @@ impl Vehicle {
             mg_reload_progress,
             era_depleted_mask: self.damage.era_depleted_mask(spec),
             repair_progress,
-            lrf_zero_m: self.lrf_zero_m,
+            lrf_zero_m: self.lrf_zero_m.filter(|v| v.is_finite()),
             destroyed_deco_mask: self.destroyed_deco_mask,
             ext_flags,
             deploy_progress,
@@ -854,6 +887,80 @@ impl Vehicle {
             remaining_salvo_rounds,
             rocket_tube_mask: self.rocket_tube_mask,
         }
+    }
+
+    pub(crate) fn broadcast_state_hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        let qf = |x: f32, s: f32| {
+            if x.is_finite() {
+                (x * s).round() as i64 as u64
+            } else {
+                0
+            }
+        };
+        let qd = |x: f64, s: f64| {
+            if x.is_finite() {
+                (x * s).round() as i64 as u64
+            } else {
+                0
+            }
+        };
+        mix(qd(self.chassis.pos.x, 1000.0));
+        mix(qd(self.chassis.pos.y, 1000.0));
+        mix(qd(self.chassis.pos.z, 1000.0));
+        mix(qd(self.chassis.vel.x, 200.0));
+        mix(qd(self.chassis.vel.y, 200.0));
+        mix(qd(self.chassis.vel.z, 200.0));
+        mix(qf(self.chassis.yaw_rad, 1000.0));
+        mix(qf(self.chassis.pitch_rad, 1000.0));
+        mix(qf(self.chassis.roll_rad, 1000.0));
+        mix(qf(self.turret.yaw_rad, 1000.0));
+        mix(qf(self.turret.pitch_rad, 1000.0));
+        mix(qf(self.turret.rcws_yaw_rad, 1000.0));
+        mix(qf(self.turret.rcws_pitch_rad, 1000.0));
+        mix(qf(self.chassis.steer_angle_rad, 1000.0));
+        mix(qf(self.chassis.rpm, 10.0));
+        mix(qf(self.deploy.progress, 1000.0));
+        mix(qf(self.pod_reload_progress, 1000.0));
+        mix(u64::from(self.damage.state_flags()));
+        mix(u64::from(self.damage.crew_alive_mask()));
+        mix(u64::from(self.damage.bustle_ammo_count));
+        mix(u64::from(self.damage.hull_ammo_count));
+        mix(self.destroyed_deco_mask);
+        mix(self.rocket_tube_mask);
+        mix(u64::from(self.smoke_charges));
+        mix(u64::from(self.damage.fpe_charges));
+        mix(u64::from(self.selected_ammo_slot)
+            | (u64::from(self.loaded_ammo_slot) << 8)
+            | (u64::from(self.headlights_on) << 16)
+            | (u64::from(self.stabilizer_on) << 17)
+            | (u64::from(self.ess_active) << 18)
+            | (u64::from(self.repair_active) << 19)
+            | (u64::from(self.ir_spotlight_on) << 20)
+            | (u64::from(self.hunter_killer_active) << 21)
+            | (u64::from(self.ew_jammer_mounted) << 22)
+            | (u64::from(self.pod_reload_active) << 23)
+            | (u64::from(self.detached_turret.is_some()) << 24));
+        for m in &self.damage.modules {
+            mix(qf(m.hp, 10.0) ^ u64::from(m.destroyed));
+        }
+        for &cd in &self.weapon_cooldowns_s {
+            mix(qf(cd, 20.0));
+        }
+        for bh in &self.barrel_heat {
+            mix(qf(bh.heat, 50.0));
+        }
+        for &w in &self.chassis.left_wheel_offsets {
+            mix(qf(w, 50.0));
+        }
+        for &w in &self.chassis.right_wheel_offsets {
+            mix(qf(w, 50.0));
+        }
+        h.max(1)
     }
 }
 
@@ -946,10 +1053,58 @@ const STRATEGIC_BODY_ANCHOR_GRACE_TICKS: u8 = 40;
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 struct StrategicViewAnchor(Entity);
 
+/// Returns the block's collision top offset `0.0 < h <= 1.0` for solid blocks (supporting slabs,
+/// stairs, snow layers, paths), `-2.0` for water, or `-1.0` for air/passable/unloaded/broken blocks.
+#[inline]
+pub fn block_top_or_water(
+    view: &DimensionView<'_>,
+    blocks: &Blocks,
+    tick_broken: Option<&HashSet<[i32; 3]>>,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> f32 {
+    if tick_broken.is_some_and(|set| !set.is_empty() && set.contains(&[x, y, z])) {
+        return -1.0;
+    }
+    let Ok(state_id) = view.block(BlockPos::new(x, y, z)) else {
+        return -1.0;
+    };
+    if state_id == BlockStateId::AIR {
+        return -1.0;
+    }
+    let state = blocks.0.state(state_id);
+    let boxes = blocks.0.shape(state.collision_shape);
+    if !boxes.is_empty() {
+        let mut max_y = 0.0_f32;
+        for b in boxes {
+            max_y = max_y.max(b.max.y as f32);
+        }
+        if max_y > 1e-3 {
+            return max_y.min(1.0);
+        }
+    }
+    if blocks
+        .0
+        .owner(state_id)
+        .is_some_and(|entry| entry.identifier.path() == "water")
+    {
+        return -2.0;
+    }
+    -1.0
+}
+
 pub struct McrsWorldVoxelQuery<'a> {
     pub view: &'a DimensionView<'a>,
     pub blocks: &'a Blocks,
     pub tick_broken: Option<&'a HashSet<[i32; 3]>>,
+}
+
+impl McrsWorldVoxelQuery<'_> {
+    #[inline]
+    fn top_or_water(&self, x: i32, y: i32, z: i32) -> f32 {
+        block_top_or_water(self.view, self.blocks, self.tick_broken, x, y, z)
+    }
 }
 
 impl VoxelSolidQuery for McrsWorldVoxelQuery<'_> {
@@ -966,11 +1121,12 @@ impl VoxelSolidQuery for McrsWorldVoxelQuery<'_> {
         let bz = z.floor() as i32;
         let top_y = y_start.floor() as i32;
         let min_y = (y_start - max_drop).floor() as i32;
-        let mut above_solid = self.is_solid(bx, top_y + 1, bz);
+        let mut above_solid = self.top_or_water(bx, top_y + 1, bz) > 0.0;
         for by in (min_y..=top_y).rev() {
-            let cur_solid = self.is_solid(bx, by, bz);
+            let top_off = self.top_or_water(bx, by, bz);
+            let cur_solid = top_off > 0.0;
             if cur_solid && !above_solid {
-                let col_top = f64::from(by) + 1.0;
+                let col_top = f64::from(by) + f64::from(top_off);
                 if col_top <= y_start + 1e-4 && y_start - col_top <= max_drop + 1e-4 {
                     return Some(col_top);
                 }
@@ -981,7 +1137,7 @@ impl VoxelSolidQuery for McrsWorldVoxelQuery<'_> {
     }
 
     fn is_solid(&self, x: i32, y: i32, z: i32) -> bool {
-        is_block_solid(self.view, self.blocks, self.tick_broken, x, y, z)
+        self.top_or_water(x, y, z) > 0.0
     }
 
     fn surface_grip(&self, x: i32, y: i32, z: i32) -> SurfaceGripClass {
@@ -1004,17 +1160,33 @@ impl VoxelSolidQuery for McrsWorldVoxelQuery<'_> {
             .map_or("dirt", |entry| entry.identifier.path());
         classify_surface_grip(name)
     }
+
+    fn water_surface_y(&self, x: f64, y_start: f64, z: f64) -> Option<f64> {
+        if !x.is_finite() || !y_start.is_finite() || !z.is_finite() {
+            return None;
+        }
+        let bx = x.floor() as i32;
+        let bz = z.floor() as i32;
+        let lo = y_start.floor() as i32;
+        for by in (lo..=lo + 2).rev() {
+            if self.top_or_water(bx, by, bz) == -2.0 {
+                return Some(f64::from(by) + 0.88);
+            }
+        }
+        None
+    }
 }
 
-const SOLID_CACHE_LEN: usize = 512;
+const SOLID_CACHE_LEN: usize = 2048;
+const GRIP_CACHE_LEN: usize = 512;
 
 #[derive(Clone, Copy)]
 struct SolidCacheEntry {
     x: i32,
     y: i32,
     z: i32,
-    solid: bool,
-    valid: bool,
+    top_y_off: f32,
+    generation: u32,
 }
 
 impl SolidCacheEntry {
@@ -1022,28 +1194,95 @@ impl SolidCacheEntry {
         x: 0,
         y: 0,
         z: 0,
-        solid: false,
-        valid: false,
+        top_y_off: -1.0,
+        generation: 0,
     };
 }
 
-/// Per-tick stack-backed direct-mapped cache over [`McrsWorldVoxelQuery`] eliminating duplicate
-/// `DimensionView::block` lookups across multi-probe wheel substeps and clustered vehicles.
+#[derive(Clone, Copy)]
+struct GripCacheEntry {
+    x: i32,
+    y: i32,
+    z: i32,
+    grip: SurfaceGripClass,
+    generation: u32,
+}
+
+impl GripCacheEntry {
+    const EMPTY: Self = Self {
+        x: 0,
+        y: 0,
+        z: 0,
+        grip: SurfaceGripClass::Dirt,
+        generation: 0,
+    };
+}
+
+pub struct StepVoxelCaches {
+    solid: Vec<SolidCacheEntry>,
+    grip: Vec<GripCacheEntry>,
+    generation: u32,
+}
+
+impl Default for StepVoxelCaches {
+    fn default() -> Self {
+        Self {
+            solid: vec![SolidCacheEntry::EMPTY; SOLID_CACHE_LEN],
+            grip: vec![GripCacheEntry::EMPTY; GRIP_CACHE_LEN],
+            generation: 1,
+        }
+    }
+}
+
+impl StepVoxelCaches {
+    #[inline]
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.solid.fill(SolidCacheEntry::EMPTY);
+            self.grip.fill(GripCacheEntry::EMPTY);
+            self.generation = 1;
+        }
+    }
+}
+
+/// Per-tick generation-stamped direct-mapped cache over [`McrsWorldVoxelQuery`] eliminating
+/// duplicate `DimensionView::block` and surface-grip lookups across multi-probe wheel substeps.
 struct CachedMcrsVoxelQuery<'a, 'c> {
     inner: McrsWorldVoxelQuery<'a>,
-    cache: RefCell<&'c mut [SolidCacheEntry; SOLID_CACHE_LEN]>,
+    caches: RefCell<&'c mut StepVoxelCaches>,
 }
 
 impl<'a, 'c> CachedMcrsVoxelQuery<'a, 'c> {
     #[inline]
-    fn new(
-        inner: McrsWorldVoxelQuery<'a>,
-        cache: &'c mut [SolidCacheEntry; SOLID_CACHE_LEN],
-    ) -> Self {
+    fn new(inner: McrsWorldVoxelQuery<'a>, caches: &'c mut StepVoxelCaches) -> Self {
         Self {
             inner,
-            cache: RefCell::new(cache),
+            caches: RefCell::new(caches),
         }
+    }
+
+    #[inline]
+    fn top_or_water(&self, x: i32, y: i32, z: i32) -> f32 {
+        let slot = ((x.wrapping_mul(73_856_093)
+            ^ y.wrapping_mul(19_349_663)
+            ^ z.wrapping_mul(83_492_791)) as usize)
+            & (SOLID_CACHE_LEN - 1);
+        let mut caches = self.caches.borrow_mut();
+        let cur_gen = caches.generation;
+        let entry = caches.solid[slot];
+        if entry.generation == cur_gen && entry.x == x && entry.y == y && entry.z == z {
+            return entry.top_y_off;
+        }
+        let top_y_off = self.inner.top_or_water(x, y, z);
+        caches.solid[slot] = SolidCacheEntry {
+            x,
+            y,
+            z,
+            top_y_off,
+            generation: cur_gen,
+        };
+        top_y_off
     }
 }
 
@@ -1061,11 +1300,12 @@ impl VoxelSolidQuery for CachedMcrsVoxelQuery<'_, '_> {
         let bz = z.floor() as i32;
         let top_y = y_start.floor() as i32;
         let min_y = (y_start - max_drop).floor() as i32;
-        let mut above_solid = self.is_solid(bx, top_y + 1, bz);
+        let mut above_solid = self.top_or_water(bx, top_y + 1, bz) > 0.0;
         for by in (min_y..=top_y).rev() {
-            let cur_solid = self.is_solid(bx, by, bz);
+            let top_off = self.top_or_water(bx, by, bz);
+            let cur_solid = top_off > 0.0;
             if cur_solid && !above_solid {
-                let col_top = f64::from(by) + 1.0;
+                let col_top = f64::from(by) + f64::from(top_off);
                 if col_top <= y_start + 1e-4 && y_start - col_top <= max_drop + 1e-4 {
                     return Some(col_top);
                 }
@@ -1077,29 +1317,46 @@ impl VoxelSolidQuery for CachedMcrsVoxelQuery<'_, '_> {
 
     #[inline]
     fn is_solid(&self, x: i32, y: i32, z: i32) -> bool {
-        let slot = ((x.wrapping_mul(73_856_093)
-            ^ y.wrapping_mul(19_349_663)
-            ^ z.wrapping_mul(83_492_791)) as usize)
-            & (SOLID_CACHE_LEN - 1);
-        let mut table = self.cache.borrow_mut();
-        let entry = table[slot];
-        if entry.valid && entry.x == x && entry.y == y && entry.z == z {
-            return entry.solid;
-        }
-        let solid = self.inner.is_solid(x, y, z);
-        table[slot] = SolidCacheEntry {
-            x,
-            y,
-            z,
-            solid,
-            valid: true,
-        };
-        solid
+        self.top_or_water(x, y, z) > 0.0
     }
 
     #[inline]
     fn surface_grip(&self, x: i32, y: i32, z: i32) -> SurfaceGripClass {
-        self.inner.surface_grip(x, y, z)
+        let slot = ((x.wrapping_mul(73_856_093)
+            ^ y.wrapping_mul(19_349_663)
+            ^ z.wrapping_mul(83_492_791)) as usize)
+            & (GRIP_CACHE_LEN - 1);
+        let mut caches = self.caches.borrow_mut();
+        let cur_gen = caches.generation;
+        let entry = caches.grip[slot];
+        if entry.generation == cur_gen && entry.x == x && entry.y == y && entry.z == z {
+            return entry.grip;
+        }
+        let grip = self.inner.surface_grip(x, y, z);
+        caches.grip[slot] = GripCacheEntry {
+            x,
+            y,
+            z,
+            grip,
+            generation: cur_gen,
+        };
+        grip
+    }
+
+    #[inline]
+    fn water_surface_y(&self, x: f64, y_start: f64, z: f64) -> Option<f64> {
+        if !x.is_finite() || !y_start.is_finite() || !z.is_finite() {
+            return None;
+        }
+        let bx = x.floor() as i32;
+        let bz = z.floor() as i32;
+        let lo = y_start.floor() as i32;
+        for by in (lo..=lo + 2).rev() {
+            if self.top_or_water(bx, by, bz) == -2.0 {
+                return Some(f64::from(by) + 0.88);
+            }
+        }
+        None
     }
 }
 
@@ -1279,22 +1536,25 @@ impl Plugin for Sector0VehiclePlugin {
     }
 }
 
-fn blocked_seated_packet_ids() -> [i32; 6] {
-    const NAMES: [&str; 6] = [
-        "player_action",
-        "use_item_on",
-        "use_item",
-        "attack",
-        "interact",
-        "punch",
-    ];
-    let mut ids = [-1_i32; 6];
-    for (dst, name) in ids.iter_mut().zip(NAMES) {
-        if let Some(id) = row_of(game_serverbound::NAMES, name) {
-            *dst = id;
+fn blocked_seated_packet_ids() -> &'static [i32; 6] {
+    static IDS: OnceLock<[i32; 6]> = OnceLock::new();
+    IDS.get_or_init(|| {
+        const NAMES: [&str; 6] = [
+            "player_action",
+            "use_item_on",
+            "use_item",
+            "attack",
+            "interact",
+            "punch",
+        ];
+        let mut ids = [-1_i32; 6];
+        for (dst, name) in ids.iter_mut().zip(NAMES) {
+            if let Some(id) = row_of(game_serverbound::NAMES, name) {
+                *dst = id;
+            }
         }
-    }
-    ids
+        ids
+    })
 }
 
 /// Authoritative server-side anti-mining/interaction filter for seated vehicle occupants.
@@ -1305,14 +1565,15 @@ fn filter_seated_player_inbound_packets(
     mut cursor: Local<MessageCursor<InboundPlayerPacket>>,
     seated: Query<&Owner, (With<Player>, With<VehicleOccupant>)>,
 ) {
+    if seated.is_empty() {
+        let _ = cursor.read(&messages).count();
+        return;
+    }
     let unread: Vec<InboundPlayerPacket> = cursor.read(&messages).cloned().collect();
     if unread.is_empty() {
         return;
     }
     let seated_sessions: HashSet<PlayerSession> = seated.iter().map(|o| o.0).collect();
-    if seated_sessions.is_empty() {
-        return;
-    }
     let blocked = blocked_seated_packet_ids();
     let any_blocked = unread
         .iter()
@@ -1360,6 +1621,21 @@ fn send_existing_vehicles_to_joined_players(
                     &mut packets,
                     session,
                     &ServerMessage::VehicleState(v.state_msg(spec)),
+                );
+            }
+            if let Some(detached) = v.detached_turret {
+                send_sector0_to_player(
+                    &mut packets,
+                    session,
+                    &ServerMessage::TurretDetach(TurretDetachMsg {
+                        vehicle_id: v.id,
+                        pos: detached.pos.to_array(),
+                        linear_vel: detached.linear_vel.to_array(),
+                        angular_vel: detached.angular_vel.to_array(),
+                        yaw_rad: detached.yaw_rad,
+                        pitch_rad: detached.pitch_rad,
+                        roll_rad: detached.roll_rad,
+                    }),
                 );
             }
         }
@@ -3711,14 +3987,33 @@ fn apply_vehicle_input(
         f64::from(msg.commander_aim_world[1]),
         f64::from(msg.commander_aim_world[2]),
     );
+    let prev_snap = match occ.role {
+        SeatRole::DriverMain => v.driver_control.as_ref(),
+        SeatRole::GunnerOverride => v.gunner_control.as_ref(),
+        SeatRole::RcwsMg => v.rcws_control.as_ref(),
+        SeatRole::CommanderSight => None,
+    };
+    if let Some(prev) = prev_snap
+        && prev.player == player
+        && msg.seq != 0
+        && prev.seq != 0
+    {
+        let diff = msg.seq.wrapping_sub(prev.seq);
+        if diff > 0x8000_0000 {
+            return;
+        }
+    }
+    let same_tick_prev = prev_snap.filter(|p| p.player == player && p.received_tick == v.tick_counter);
     let snap = PlayerControlSnapshot {
         player,
+        seq: msg.seq,
+        received_tick: v.tick_counter.max(1),
         throttle: msg.throttle.clamp(-1.0, 1.0),
         steer: msg.steer.clamp(-1.0, 1.0),
         brake: msg.brake,
         aim_world,
-        fire_primary: msg.fire_primary,
-        fire_secondary: msg.fire_secondary,
+        fire_primary: msg.fire_primary || same_tick_prev.is_some_and(|p| p.fire_primary),
+        fire_secondary: msg.fire_secondary || same_tick_prev.is_some_and(|p| p.fire_secondary),
         selected_ammo_slot: msg.selected_ammo_slot,
         headlights_on: msg.headlights_on,
         stabilizer_on: msg.stabilizer_on,
@@ -3728,10 +4023,18 @@ fn apply_vehicle_input(
         ess_on: msg.ess_on,
         ir_spotlight_on: msg.ir_spotlight_on,
         hunter_killer_active: msg.hunter_killer_active,
-        commander_slew_requested: msg.commander_slew_requested,
+        commander_slew_requested: msg.commander_slew_requested
+            || same_tick_prev.is_some_and(|p| p.commander_slew_requested),
         commander_aim_world,
     };
     let gunner_occupied = v.gunner_control.is_some();
+    let commander_occupied = spec_opt.is_some_and(|s| {
+        v.seats.keys().any(|sid| {
+            s.seats
+                .iter()
+                .any(|sd| sd.id == *sid && sd.role == SeatRole::CommanderSight)
+        })
+    });
     let controls_main = matches!(occ.role, SeatRole::GunnerOverride)
         || (matches!(occ.role, SeatRole::DriverMain) && !gunner_occupied);
     if matches!(occ.role, SeatRole::DriverMain) {
@@ -3745,7 +4048,7 @@ fn apply_vehicle_input(
         v.manual_quadrant_target = None;
         v.manual_quadrant_aim_anchor = None;
     }
-    if controls_main || matches!(occ.role, SeatRole::CommanderSight) {
+    if matches!(occ.role, SeatRole::CommanderSight) || (controls_main && !commander_occupied) {
         v.ir_spotlight_on = msg.ir_spotlight_on && has_ir_spotlight;
         let next_hk = msg.hunter_killer_active && has_hunter_killer;
         if next_hk && !v.hunter_killer_active {
@@ -3761,7 +4064,7 @@ fn apply_vehicle_input(
             v.hunter_killer_slew_target = None;
         }
         v.hunter_killer_active = next_hk;
-        if next_hk && msg.commander_slew_requested {
+        if next_hk && snap.commander_slew_requested {
             v.hunter_killer_slew_target = Some(commander_aim_world);
         }
     }
@@ -4134,15 +4437,25 @@ fn collect_ram_swept_blocks(
             let max_by = (climb_ref_y + 1.85).floor() as i32;
 
             for by in min_by..=max_by {
-                if f64::from(by) + 1.0 <= chassis.pos.y.min(tread_y) + 0.25 {
-                    continue;
-                }
-                if !is_block_solid(view, blocks, Some(tick_broken), x, by, z) {
+                if !tick_broken.is_empty() && tick_broken.contains(&[x, by, z]) {
                     continue;
                 }
                 let Ok(state_id) = view.block(BlockPos::new(x, by, z)) else {
                     continue;
                 };
+                if state_id == BlockStateId::AIR {
+                    continue;
+                }
+                let state = blocks.0.state(state_id);
+                let boxes = blocks.0.shape(state.collision_shape);
+                if boxes.is_empty() {
+                    continue;
+                }
+                let max_box_y = boxes.iter().fold(0.0_f64, |acc, b| acc.max(f64::from(b.max.y)));
+                if max_box_y <= 1e-3 || f64::from(by) + max_box_y <= chassis.pos.y.min(tread_y) + 0.25
+                {
+                    continue;
+                }
                 let strength = classify_block_strength(blocks, state_id);
                 if strength == BlockStrengthClass::Air {
                     continue;
@@ -4151,18 +4464,26 @@ fn collect_ram_swept_blocks(
                     strength,
                     BlockStrengthClass::Fragile | BlockStrengthClass::WoodFence
                 );
-                // 1-block climbable terrain bumps/ramps & flat ground beneath a nose-down drop are
-                // handled by torsion-bar suspension; only genuine multi-block walls engage ramming.
+                // 1-block climbable terrain bumps/slabs/ramps & flat ground beneath a nose-down drop are
+                // handled by suspension; only genuine multi-block walls engage ramming.
                 if !always_rammable {
-                    let mut col_top_by = by + 1;
-                    while col_top_by < by + 4
-                        && is_block_solid(view, blocks, Some(tick_broken), x, col_top_by, z)
-                    {
-                        col_top_by += 1;
+                    let mut col_top_y = f64::from(by) + max_box_y.min(1.0);
+                    let mut next_by = by + 1;
+                    let mut blocked_above = false;
+                    while next_by < by + 4 {
+                        let off = block_top_or_water(view, blocks, Some(tick_broken), x, next_by, z);
+                        if off <= 0.0 {
+                            break;
+                        }
+                        col_top_y = f64::from(next_by) + f64::from(off);
+                        next_by += 1;
                     }
-                    if !is_block_solid(view, blocks, Some(tick_broken), x, col_top_by, z)
-                        && f64::from(col_top_by) <= climb_ref_y + 1.35
+                    if next_by == by + 4
+                        && block_top_or_water(view, blocks, Some(tick_broken), x, next_by, z) > 0.0
                     {
+                        blocked_above = true;
+                    }
+                    if !blocked_above && col_top_y <= climb_ref_y + 1.35 {
                         continue;
                     }
                 }
@@ -4261,7 +4582,10 @@ fn apply_ram_kinetic_damage(
     } else {
         "right_track"
     };
+    let has_tracks = v.damage.modules.iter().any(|m| m.id == "left_track" || m.id == "right_track");
+    let side_tire_suffix = if local_c.x <= 0.0 { "l" } else { "r" };
     let mut track_snapped = false;
+    let mut hit_one_tire = false;
     for m in &mut v.damage.modules {
         if m.id == track_id && !m.destroyed && m.hp > 0.0 {
             let was_intact = !m.destroyed && m.hp > 0.0;
@@ -4271,6 +4595,18 @@ fn apply_ram_kinetic_damage(
                 if was_intact {
                     track_snapped = true;
                 }
+            }
+        } else if !has_tracks
+            && !hit_one_tire
+            && m.kind == ModuleKind::WheelTire
+            && m.id.ends_with(side_tire_suffix)
+            && !m.destroyed
+            && m.hp > 0.0
+        {
+            hit_one_tire = true;
+            m.hp = (m.hp - impact_energy).max(0.0);
+            if m.hp <= 0.0 {
+                m.destroyed = true;
             }
         } else if matches!(m.kind, ModuleKind::Transmission | ModuleKind::Engine)
             && m.id != "left_track"
@@ -4301,6 +4637,9 @@ fn resolve_tank_pair_obb_collision(
     spec_a: &VehicleSpec,
     b: &mut Vehicle,
     spec_b: &VehicleSpec,
+    view: &DimensionView<'_>,
+    blocks: &Blocks,
+    tick_broken: &HashSet<[i32; 3]>,
     dt: f32,
 ) -> Option<TankRamOutcome> {
     let half_a = vehicle_hull_half_extents_m(spec_a);
@@ -4314,9 +4653,9 @@ fn resolve_tank_pair_obb_collision(
     }
 
     let a_min_y = a.chassis.pos.y;
-    let a_max_y = a.chassis.pos.y + f64::from(half_a.y * 2.0);
+    let a_max_y = a.chassis.pos.y + f64::from(half_a.y.max(half_a.x) * 2.0);
     let b_min_y = b.chassis.pos.y;
-    let b_max_y = b.chassis.pos.y + f64::from(half_b.y * 2.0);
+    let b_max_y = b.chassis.pos.y + f64::from(half_b.y.max(half_b.x) * 2.0);
     if a_max_y <= b_min_y || b_max_y <= a_min_y {
         return None;
     }
@@ -4324,13 +4663,25 @@ fn resolve_tank_pair_obb_collision(
     let rot_a = a.chassis.rotation();
     let rot_b = b.chassis.rotation();
     let horiz_axis = |v: glam::Vec3| glam::Vec2::new(v.x, v.z).normalize_or_zero();
-    let a_r = horiz_axis(rot_a * glam::Vec3::X);
-    let a_f = horiz_axis(rot_a * glam::Vec3::NEG_Z);
-    let b_r = horiz_axis(rot_b * glam::Vec3::X);
-    let b_f = horiz_axis(rot_b * glam::Vec3::NEG_Z);
-    if a_r.length_squared() < 0.5 || b_r.length_squared() < 0.5 {
-        return None;
-    }
+    let extract_axes = |rot: glam::Quat, half: glam::Vec3| -> Option<(glam::Vec2, glam::Vec2, f32, f32)> {
+        let mut ax_r = horiz_axis(rot * glam::Vec3::X);
+        let mut ext_r = half.x;
+        if ax_r.length_squared() < 0.5 {
+            // Overturned vehicle (~90° roll): hull roof-up axis becomes its horizontal width.
+            ax_r = horiz_axis(rot * glam::Vec3::Y);
+            ext_r = half.y;
+        }
+        let mut ax_f = horiz_axis(rot * glam::Vec3::NEG_Z);
+        let mut ext_f = half.z;
+        if ax_f.length_squared() < 0.5 {
+            ax_f = glam::Vec2::new(-ax_r.y, ax_r.x);
+            ext_f = half.y;
+        }
+        (ax_r.length_squared() >= 0.5 && ax_f.length_squared() >= 0.5)
+            .then_some((ax_r, ax_f, ext_r, ext_f))
+    };
+    let (a_r, a_f, a_hx, a_hz) = extract_axes(rot_a, half_a)?;
+    let (b_r, b_f, b_hx, b_hz) = extract_axes(rot_b, half_b)?;
 
     let c_a = glam::Vec2::new(a.chassis.pos.x as f32, a.chassis.pos.z as f32);
     let c_b = glam::Vec2::new(b.chassis.pos.x as f32, b.chassis.pos.z as f32);
@@ -4340,8 +4691,8 @@ fn resolve_tank_pair_obb_collision(
     let mut min_overlap = f32::INFINITY;
     let mut best_axis = glam::Vec2::X;
     for axis in axes {
-        let proj_a = half_a.x * a_r.dot(axis).abs() + half_a.z * a_f.dot(axis).abs();
-        let proj_b = half_b.x * b_r.dot(axis).abs() + half_b.z * b_f.dot(axis).abs();
+        let proj_a = a_hx * a_r.dot(axis).abs() + a_hz * a_f.dot(axis).abs();
+        let proj_b = b_hx * b_r.dot(axis).abs() + b_hz * b_f.dot(axis).abs();
         let d = delta.dot(axis);
         let overlap = proj_a + proj_b - d.abs();
         if overlap <= 0.0 {
@@ -4363,8 +4714,35 @@ fn resolve_tank_pair_obb_collision(
     const SLOP: f32 = 0.015;
     let sep = ((min_overlap - SLOP).max(0.0) * 0.72).min(0.28);
     if sep > 0.0 {
-        a.chassis.pos -= n.as_dvec3() * f64::from(sep * (inv_ma / inv_sum));
-        b.chassis.pos += n.as_dvec3() * f64::from(sep * (inv_mb / inv_sum));
+        let pos_safe = |p: glam::DVec3| -> bool {
+            is_pos_chunk_loaded(view, p)
+                && !is_block_solid(
+                    view,
+                    blocks,
+                    Some(tick_broken),
+                    p.x.floor() as i32,
+                    (p.y + 0.85).floor() as i32,
+                    p.z.floor() as i32,
+                )
+        };
+        let next_a = a.chassis.pos - n.as_dvec3() * f64::from(sep * (inv_ma / inv_sum));
+        let next_b = b.chassis.pos + n.as_dvec3() * f64::from(sep * (inv_mb / inv_sum));
+        let a_ok = pos_safe(next_a);
+        let b_ok = pos_safe(next_b);
+        if a_ok && b_ok {
+            a.chassis.pos = next_a;
+            b.chassis.pos = next_b;
+        } else if a_ok {
+            let full_a = a.chassis.pos - n.as_dvec3() * f64::from(sep);
+            if pos_safe(full_a) {
+                a.chassis.pos = full_a;
+            }
+        } else if b_ok {
+            let full_b = b.chassis.pos + n.as_dvec3() * f64::from(sep);
+            if pos_safe(full_b) {
+                b.chassis.pos = full_b;
+            }
+        }
     }
 
     let clamp_to_obb =
@@ -4374,8 +4752,8 @@ fn resolve_tank_pair_obb_collision(
             let lf = rel.dot(ax_f).clamp(-hl, hl);
             c + ax_r * lr + ax_f * lf
         };
-    let q_a = clamp_to_obb(c_b, c_a, a_r, a_f, half_a.x, half_a.z);
-    let q_b = clamp_to_obb(c_a, c_b, b_r, b_f, half_b.x, half_b.z);
+    let q_a = clamp_to_obb(c_b, c_a, a_r, a_f, a_hx, a_hz);
+    let q_b = clamp_to_obb(c_a, c_b, b_r, b_f, b_hx, b_hz);
     let contact = (q_a + q_b) * 0.5;
     let contact_world = glam::DVec3::new(
         f64::from(contact.x),
@@ -4385,10 +4763,8 @@ fn resolve_tank_pair_obb_collision(
     let r_a = glam::Vec3::new(contact.x - c_a.x, 0.0, contact.y - c_a.y);
     let r_b = glam::Vec3::new(contact.x - c_b.x, 0.0, contact.y - c_b.y);
 
-    let i_yy_a =
-        ((mass_a / 12.0) * (4.0 * half_a.x * half_a.x + 4.0 * half_a.z * half_a.z)).max(1.0);
-    let i_yy_b =
-        ((mass_b / 12.0) * (4.0 * half_b.x * half_b.x + 4.0 * half_b.z * half_b.z)).max(1.0);
+    let i_yy_a = ((mass_a / 12.0) * (4.0 * a_hx * a_hx + 4.0 * a_hz * a_hz)).max(1.0);
+    let i_yy_b = ((mass_b / 12.0) * (4.0 * b_hx * b_hx + 4.0 * b_hz * b_hz)).max(1.0);
 
     let v_a =
         a.chassis.vel.as_vec3() + glam::Vec3::new(0.0, a.chassis.angular_vel.y, 0.0).cross(r_a);
@@ -4431,20 +4807,35 @@ fn resolve_tank_pair_obb_collision(
         }
     }
 
-    // Sustained War Thunder bulldozing: a mobile tank holding throttle INTO another tank transfers
-    // smooth continuous tractive push; reversing never pulls the parked target toward the reverser.
-    let mob_a = a.damage.mobility_factors();
-    let mob_b = b.damage.mobility_factors();
-    let thr_a = if !a.damage.knocked_out && !a.repair_active && mob_a.can_drive {
-        a.driver_control.as_ref().map_or(0.0, |c| c.throttle) * mob_a.engine_power_mult
-    } else {
-        0.0
+    // Sustained War Thunder bulldozing: only mobile, unbraked, track-intact vehicles push.
+    let can_bulldoze = |v: &Vehicle| -> f32 {
+        let mob = v.damage.mobility_factors();
+        let left_ok = !v
+            .damage
+            .find_module("left_track")
+            .is_some_and(|m| m.destroyed || m.hp <= 0.0);
+        let right_ok = !v
+            .damage
+            .find_module("right_track")
+            .is_some_and(|m| m.destroyed || m.hp <= 0.0);
+        if v.damage.knocked_out
+            || v.repair_active
+            || v.pod_reload_active
+            || v.deploy.phase != DeployPhase::Mobile
+            || !mob.can_drive
+            || !left_ok
+            || !right_ok
+        {
+            return 0.0;
+        }
+        v.driver_control
+            .as_ref()
+            .filter(|c| !c.brake)
+            .map_or(0.0, |c| c.throttle)
+            * mob.engine_power_mult
     };
-    let thr_b = if !b.damage.knocked_out && !b.repair_active && mob_b.can_drive {
-        b.driver_control.as_ref().map_or(0.0, |c| c.throttle) * mob_b.engine_power_mult
-    } else {
-        0.0
-    };
+    let thr_a = can_bulldoze(a);
+    let thr_b = can_bulldoze(b);
     let drive_a_along_n = (thr_a * a_f.dot(best_axis)).max(0.0);
     let drive_b_along_n = (thr_b * b_f.dot(-best_axis)).max(0.0);
     let net_push = drive_a_along_n * (spec_a.mobility.engine_power_hp.max(200.0) / 1500.0)
@@ -4454,9 +4845,24 @@ fn resolve_tank_pair_obb_collision(
         let dv = shove_accel * dt;
         // Pusher advances at reduced bulldoze speed while target yields proportionally to mass.
         let total_m = mass_a + mass_b;
-        let dv_a = dv * (mass_a / total_m) * 0.55;
-        let dv_b = dv * (mass_a / total_m);
+        let clamp_horiz = |vel: &mut glam::DVec3, max_spd: f64| {
+            let h = vel.x.hypot(vel.z);
+            if h > max_spd && h > 1e-6 {
+                let s = max_spd / h;
+                vel.x *= s;
+                vel.z *= s;
+            }
+        };
+        let cap_spd = f64::from(
+            spec_a
+                .mobility
+                .max_forward_speed_mps
+                .max(spec_b.mobility.max_forward_speed_mps)
+                .max(6.0),
+        );
         if net_push > 0.0 {
+            let dv_a = dv * (mass_a / total_m) * 0.55;
+            let dv_b = dv * (mass_a / total_m);
             a.chassis.vel += n.as_dvec3() * f64::from(dv_a);
             b.chassis.vel += n.as_dvec3() * f64::from(dv_b);
         } else {
@@ -4465,6 +4871,8 @@ fn resolve_tank_pair_obb_collision(
             a.chassis.vel += n.as_dvec3() * f64::from(dv_a2);
             b.chassis.vel += n.as_dvec3() * f64::from(dv_b2);
         }
+        clamp_horiz(&mut a.chassis.vel, cap_spd);
+        clamp_horiz(&mut b.chassis.vel, cap_spd);
     }
 
     let mut out = TankRamOutcome {
@@ -4913,9 +5321,11 @@ pub fn step_vehicles(
     mut vehicles: Query<(Entity, &mut Vehicle)>,
     mut impact_cooldowns: Local<HashMap<Entity, u32>>,
     mut tick_seq: Local<u32>,
+    mut voxel_caches: Local<StepVoxelCaches>,
 ) {
     let dt = FIXED_TICK_DT_S;
     *tick_seq = tick_seq.wrapping_add(1);
+    voxel_caches.invalidate();
     let (Some(blocks), Some(view)) = (blocks.as_deref(), world.get(*dimension)) else {
         return;
     };
@@ -4981,7 +5391,6 @@ pub fn step_vehicles(
     }
 
     // 1) Per-vehicle simulation: ramming, chassis suspension/drivetrain, turret, weapons, timers.
-    let mut solid_cache = [SolidCacheEntry::EMPTY; SOLID_CACHE_LEN];
     for (veh_entity, mut v) in &mut vehicles {
         let prev_seat_count = v.seats.len();
         v.seats.retain(|_, pe| seated_entities.contains_key(pe));
@@ -5030,8 +5439,54 @@ pub fn step_vehicles(
         };
 
         v.tick_counter = v.tick_counter.wrapping_add(1);
+        const STALE_INPUT_TICKS: u32 = 30;
+        let expire_stale_input = |slot: &mut Option<PlayerControlSnapshot>, now_tick: u32| {
+            if let Some(c) = slot.as_mut()
+                && c.received_tick != 0
+                && now_tick.wrapping_sub(c.received_tick) > STALE_INPUT_TICKS
+            {
+                c.throttle = 0.0;
+                c.steer = 0.0;
+                c.brake = true;
+                c.fire_primary = false;
+                c.fire_secondary = false;
+                c.commander_slew_requested = false;
+            }
+        };
+        let now_tick = v.tick_counter;
+        expire_stale_input(&mut v.driver_control, now_tick);
+        expire_stale_input(&mut v.gunner_control, now_tick);
+        expire_stale_input(&mut v.rcws_control, now_tick);
+
+        // Freeze vehicles over unloaded chunks BEFORE ramming or physics so chunk-edge hulls never
+        // ram or drop into the void.
+        let half = vehicle_hull_half_extents_m(spec);
+        let rot = v.chassis.rotation();
+        let support_y = (v.chassis.pos.y - 0.15).floor() as i32;
+        let corner_offsets = [
+            (-half.x * 0.7, -half.z * 0.7),
+            (half.x * 0.7, -half.z * 0.7),
+            (-half.x * 0.7, half.z * 0.7),
+            (half.x * 0.7, half.z * 0.7),
+        ];
+        let mut unloaded_freeze = !is_pos_chunk_loaded(&view, v.chassis.pos);
+        if !unloaded_freeze {
+            for (sx, sz) in corner_offsets {
+                let c = v.chassis.pos + (rot * glam::Vec3::new(sx, 0.0, sz)).as_dvec3();
+                if !is_block_chunk_loaded(&view, c.x.floor() as i32, support_y, c.z.floor() as i32)
+                {
+                    unloaded_freeze = true;
+                    break;
+                }
+            }
+        }
+
         let ram_horiz_speed = v.chassis.vel.x.hypot(v.chassis.vel.z) as f32;
-        if !v.damage.knocked_out && ram_horiz_speed.is_finite() && ram_horiz_speed > 0.75 {
+        if !unloaded_freeze
+            && !v.damage.knocked_out
+            && ram_horiz_speed.is_finite()
+            && ram_horiz_speed > 0.75
+        {
             let swept = collect_ram_swept_blocks(
                 spec,
                 &v.chassis,
@@ -5053,12 +5508,49 @@ pub fn step_vehicles(
                 &swept,
             );
             if step_aux.tick_broken.0.len() != prev_broken_len {
-                solid_cache.fill(SolidCacheEntry::EMPTY);
+                voxel_caches.invalidate();
             }
             if loss > 0.0 {
-                let keep = ((ram_horiz_speed - loss).max(0.0) / ram_horiz_speed) as f64;
-                v.chassis.vel.x *= keep;
-                v.chassis.vel.z *= keep;
+                // Glancing side-skirt graze on an unbreakable wall slides along the wall instead of dead-stopping.
+                let mut applied_glancing = false;
+                if step_aux.tick_broken.0.len() == prev_broken_len
+                    && loss >= ram_horiz_speed - 0.05
+                    && let Some(&blk) = swept.first()
+                {
+                    let to_blk = glam::Vec3::new(
+                        blk[0] as f32 + 0.5 - v.chassis.pos.x as f32,
+                        0.0,
+                        blk[2] as f32 + 0.5 - v.chassis.pos.z as f32,
+                    );
+                    let loc = rot.inverse() * to_blk;
+                    if (loc.x.abs() / half.x.max(0.5)) > (loc.z.abs() / half.z.max(1.0)) {
+                        let side_n = (rot * glam::Vec3::new(loc.x.signum(), 0.0, 0.0))
+                            .with_y(0.0)
+                            .normalize_or_zero();
+                        let v_dir = glam::Vec3::new(
+                            v.chassis.vel.x as f32 / ram_horiz_speed,
+                            0.0,
+                            v.chassis.vel.z as f32 / ram_horiz_speed,
+                        );
+                        let into = v_dir.dot(side_n);
+                        if side_n.length_squared() > 0.5 && into > 0.0 && into < 0.55 {
+                            let vn = v.chassis.vel.x * f64::from(side_n.x)
+                                + v.chassis.vel.z * f64::from(side_n.z);
+                            if vn > 0.0 {
+                                v.chassis.vel.x -= f64::from(side_n.x) * vn;
+                                v.chassis.vel.z -= f64::from(side_n.z) * vn;
+                            }
+                            v.chassis.vel.x *= 0.85;
+                            v.chassis.vel.z *= 0.85;
+                            applied_glancing = true;
+                        }
+                    }
+                }
+                if !applied_glancing {
+                    let keep = ((ram_horiz_speed - loss).max(0.0) / ram_horiz_speed) as f64;
+                    v.chassis.vel.x *= keep;
+                    v.chassis.vel.z *= keep;
+                }
             }
         }
 
@@ -5127,6 +5619,8 @@ pub fn step_vehicles(
         }
 
         let wheeled_dmg = v.damage.wheeled_damage_state(spec);
+        let wheeled_count_changed = spec.chassis_kind == ChassisKind::Wheeled
+            && wheeled_dmg.intact_count != v.prev_intact_wheel_count;
         if spec.chassis_kind == ChassisKind::Wheeled {
             if !v.damage.knocked_out && wheeled_dmg.intact_count < v.prev_intact_wheel_count {
                 send_crew_voice(
@@ -5251,8 +5745,10 @@ pub fn step_vehicles(
         );
         let mut chassis_sleeping = v.tick_counter > 20
             && !deploy_moving
+            && !wheeled_count_changed
             && drive_input.throttle.abs() < 1e-4
             && drive_input.steer.abs() < 1e-4
+            && v.chassis.steer_angle_rad.abs() < 1e-3
             && v.chassis.vel.length_squared() < 1e-4
             && v.chassis.angular_vel.length_squared() < 1e-4
             && v.chassis.pitch_rad.abs() < 0.08
@@ -5264,27 +5760,6 @@ pub fn step_vehicles(
             && v.chassis.right_slip.abs() < 1e-3
             && step_aux.tick_broken.0.is_empty();
 
-        // Freeze vehicles over unloaded chunks so flying far away never drops tanks into the void.
-        let half = vehicle_hull_half_extents_m(spec);
-        let rot = v.chassis.rotation();
-        let support_y = (v.chassis.pos.y - 0.15).floor() as i32;
-        let corner_offsets = [
-            (-half.x * 0.7, -half.z * 0.7),
-            (half.x * 0.7, -half.z * 0.7),
-            (-half.x * 0.7, half.z * 0.7),
-            (half.x * 0.7, half.z * 0.7),
-        ];
-        let mut unloaded_freeze = !is_pos_chunk_loaded(&view, v.chassis.pos);
-        if !unloaded_freeze {
-            for (sx, sz) in corner_offsets {
-                let c = v.chassis.pos + (rot * glam::Vec3::new(sx, 0.0, sz)).as_dvec3();
-                if !is_block_chunk_loaded(&view, c.x.floor() as i32, support_y, c.z.floor() as i32)
-                {
-                    unloaded_freeze = true;
-                    break;
-                }
-            }
-        }
         if unloaded_freeze && (chassis_sleeping || v.chassis.vel.length_squared() < 1e-4) {
             v.chassis.vel = glam::DVec3::ZERO;
         }
@@ -5300,7 +5775,7 @@ pub fn step_vehicles(
                     blocks,
                     tick_broken: Some(&step_aux.tick_broken.0),
                 },
-                &mut solid_cache,
+                &mut voxel_caches,
             );
             for (sx, sz) in corner_offsets {
                 let c = v.chassis.pos + (rot * glam::Vec3::new(sx, 0.0, sz)).as_dvec3();
@@ -5318,7 +5793,7 @@ pub fn step_vehicles(
                     blocks,
                     tick_broken: Some(&step_aux.tick_broken.0),
                 },
-                &mut solid_cache,
+                &mut voxel_caches,
             );
             let runtime_mods = WheeledRuntimeModifiers {
                 intact_wheel_mask: wheeled_dmg.intact_wheel_mask,
@@ -5580,14 +6055,30 @@ pub fn step_vehicles(
                         let est_y = sight_pos.y as f32 + zero_m * sight_los_pitch.sin();
                         (range_xz, est_y)
                     };
-                    if let Some((solved_pitch, chosen_charge)) = solve_lrf_direct_fire(
-                        loaded_shell,
-                        v.active_charge_index,
-                        pitch_pivot_world.y as f32,
-                        barrel_len_m,
-                        target_range_xz,
-                        target_y,
-                    ) && solved_pitch.is_finite()
+                    let lrf_key = [
+                        i32::from(v.loaded_ammo_slot),
+                        (pitch_pivot_world.y * 100.0).round() as i32,
+                        (target_range_xz * 10.0).round() as i32,
+                        (target_y * 100.0).round() as i32,
+                        i32::from(v.active_charge_index),
+                    ];
+                    let solved_opt = match v.cached_lrf_solution {
+                        Some((k, p, ch)) if k == lrf_key => Some((p, ch)),
+                        _ => {
+                            let res = solve_lrf_direct_fire(
+                                loaded_shell,
+                                v.active_charge_index,
+                                pitch_pivot_world.y as f32,
+                                barrel_len_m,
+                                target_range_xz,
+                                target_y,
+                            );
+                            v.cached_lrf_solution = res.map(|(p, ch)| (lrf_key, p, ch));
+                            res
+                        }
+                    };
+                    if let Some((solved_pitch, chosen_charge)) = solved_opt
+                        && solved_pitch.is_finite()
                     {
                         if !loaded_shell.propellant_charges.is_empty() {
                             v.active_charge_index = chosen_charge;
@@ -5670,7 +6161,7 @@ pub fn step_vehicles(
                     blocks,
                     tick_broken: Some(&step_aux.tick_broken.0),
                 },
-                &mut solid_cache,
+                &mut voxel_caches,
             );
             match resolve_barrel_block_collision(
                 &barrel_query,
@@ -5796,7 +6287,6 @@ pub fn step_vehicles(
         let mut rcws_obstacles = Vec::new();
         let rcws_clamped_by_self = if rcws_active {
             let rcws_bones = compute_vehicle_bones(geo, spec, &v);
-            rcws_obstacles = collect_rcws_self_obstacles(geo, spec, &rcws_bones);
             let rcws_pivot = spec
                 .turret
                 .rcws_yaw_bone
@@ -5825,7 +6315,14 @@ pub fn step_vehicles(
                 stabilizer_on,
                 rcws_mult,
             );
-            enforce_rcws_self_clearance(geo, spec, &mut v, &rcws_obstacles)
+            let rcws_moved = wrap_angle_pi(v.turret.rcws_yaw_rad - old_rcws_yaw).abs() > 1e-5
+                || (v.turret.rcws_pitch_rad - old_rcws_pitch).abs() > 1e-5;
+            if rcws_moved || turret_changed || chassis_changed || v.tick_counter <= 2 {
+                rcws_obstacles = collect_rcws_self_obstacles(geo, spec, &rcws_bones);
+                enforce_rcws_self_clearance(geo, spec, &mut v, &rcws_obstacles)
+            } else {
+                false
+            }
         } else {
             false
         };
@@ -6082,8 +6579,11 @@ pub fn step_vehicles(
                 | WeaponRole::MlrsLauncher => &spec.turret.pitch_bone,
             };
             let pivot_world_opt = bone_pivot_world(geo, bones, pivot_bone);
-            if w.role == WeaponRole::RcwsMg
-                && (rcws_clamped_by_self
+            if w.role == WeaponRole::RcwsMg {
+                if rcws_obstacles.is_empty() {
+                    rcws_obstacles = collect_rcws_self_obstacles(geo, spec, bones);
+                }
+                if rcws_clamped_by_self
                     || pivot_world_opt.is_some_and(|pw| {
                         is_rcws_fire_line_blocked_by_self(
                             geo,
@@ -6094,9 +6594,10 @@ pub fn step_vehicles(
                             muzzle_world,
                             dir_d,
                         )
-                    }))
-            {
-                continue;
+                    })
+                {
+                    continue;
+                }
             }
 
             let fired_main_slot = if w.role.is_primary() {
@@ -6551,11 +7052,14 @@ pub fn step_vehicles(
             if detached.resting && v.chassis.vel.length_squared() > 0.04 {
                 detached.resting = false;
             }
-            let query = McrsWorldVoxelQuery {
-                view: &view,
-                blocks,
-                tick_broken: Some(&step_aux.tick_broken.0),
-            };
+            let query = CachedMcrsVoxelQuery::new(
+                McrsWorldVoxelQuery {
+                    view: &view,
+                    blocks,
+                    tick_broken: Some(&step_aux.tick_broken.0),
+                },
+                &mut voxel_caches,
+            );
             step_detached_turret_with_obstacles(&mut detached, &query, &hull_obstacles, dt);
             v.detached_turret = Some(detached);
             // Periodically sync moving detached turret pose after hull/obstacle bounces or on landing.
@@ -6584,8 +7088,16 @@ pub fn step_vehicles(
     let mut combos = vehicles.iter_combinations_mut();
     while let Some([(_, mut va), (_, mut vb)]) = combos.fetch_next() {
         if let (Some(spec_a), Some(spec_b)) = (catalog.get(&va.spec_id), catalog.get(&vb.spec_id)) {
-            if let Some(ram) = resolve_tank_pair_obb_collision(&mut va, spec_a, &mut vb, spec_b, dt)
-            {
+            if let Some(ram) = resolve_tank_pair_obb_collision(
+                &mut va,
+                spec_a,
+                &mut vb,
+                spec_b,
+                &view,
+                blocks,
+                &step_aux.tick_broken.0,
+                dt,
+            ) {
                 if let Some((veh_id, pos, intensity)) = ram.clang {
                     broadcast_sector0(
                         &mut packets,
@@ -7035,9 +7547,19 @@ pub fn step_vehicles(
         }
     }
 
-    // 4) Broadcast post-collision VehicleState snapshots.
-    for (_, v) in &vehicles {
-        if let Some(spec) = catalog.get(&v.spec_id) {
+    // 4) Broadcast post-collision VehicleState snapshots (20 Hz active/changed/crewed, 2 Hz idle keepalive).
+    for (_, mut v) in &mut vehicles {
+        let Some(spec) = catalog.get(&v.spec_id) else {
+            continue;
+        };
+        let state_hash = v.broadcast_state_hash();
+        let active_or_changed = state_hash != v.last_broadcast_hash
+            || !v.seats.is_empty()
+            || v.tick_counter <= 25
+            || v.tick_counter.wrapping_sub(v.last_broadcast_tick) >= 10;
+        if active_or_changed {
+            v.last_broadcast_hash = state_hash;
+            v.last_broadcast_tick = v.tick_counter;
             broadcast_sector0(
                 &mut packets,
                 sessions.iter().copied(),

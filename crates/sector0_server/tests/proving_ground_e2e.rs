@@ -7480,3 +7480,173 @@ fn vehicle_and_npc_stay_frozen_over_unloaded_chunks() {
         "NPC over unloaded chunk must stay frozen at exact Y (got {npc_pos:?})"
     );
 }
+
+#[test]
+fn late_joiner_gets_detached_turret_stale_input_expires_and_idle_broadcasts_throttle() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_acc1, driver) =
+        server.join_player(DRIVER_UUID, "Driver", DVec3::new(0.0, ground_y, 2.5));
+    server.ticks_all(30);
+
+    // 1) Idle unmanned parked vehicles must throttle VehicleState broadcasts (~2 Hz keepalive)
+    //    instead of spamming 20 Hz when nothing changes.
+    let target_vid = {
+        let world = server.dim_world();
+        world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == 2)
+            .expect("target vehicle 2")
+            .id
+    };
+    let idle_pkts = server.ticks_all(20);
+    let idle_count = decode_sector0_packets(&idle_pkts)
+        .into_iter()
+        .filter(|m| matches!(m, ServerMessage::VehicleState(s) if s.vehicle_id == target_vid))
+        .count();
+    assert!(
+        (1..=4).contains(&idle_count),
+        "idle parked unmanned vehicle should broadcast ~2 Hz (1..=4 in 20 ticks), got {idle_count}"
+    );
+
+    // 2) Attach a detached turret on vehicle 2, then join a late player -> must receive TurretDetach.
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == target_vid {
+                v.damage.turret_detached = true;
+                v.detached_turret = Some(sector0_vehicle_physics::DetachedTurretState {
+                    pos: v.chassis.pos + glam::DVec3::Y * 2.0,
+                    linear_vel: glam::Vec3::ZERO,
+                    angular_vel: glam::Vec3::ZERO,
+                    yaw_rad: 0.0,
+                    pitch_rad: 0.0,
+                    roll_rad: 0.0,
+                    resting: true,
+                });
+            }
+        }
+    }
+    let late_uuid = Uuid::from_u128(0xFEED_FACE_1234_5678);
+    let late_sess = server
+        .app
+        .world_mut()
+        .resource_mut::<PlayerSessionCounter>()
+        .next();
+    let late_anchor = server
+        .app
+        .world_mut()
+        .spawn((
+            GameProfile {
+                id: late_uuid,
+                username: "LateJoiner".into(),
+                properties: Vec::new(),
+            },
+            SessionBundle::placed(late_sess, SessionPlacement::new(Place::Joining(server.dim), 0)),
+        ))
+        .id();
+    server.app.world_mut().spawn(HostAnchorRef(late_anchor));
+    let late_snap = PersistedSnapshot::joining_player(
+        late_uuid,
+        "LateJoiner".into(),
+        DVec3::new(4.0, ground_y, 6.0),
+        Vec2::ZERO,
+        None,
+    );
+    assert!(server
+        .app
+        .world_mut()
+        .resource_mut::<DimInputs>()
+        .send_control(
+            server.dim,
+            ToDim::Spawn(InboundPlayerSpawn {
+                session: late_sess,
+                snapshot: late_snap,
+                dimensions: Vec::new().into(),
+            }),
+        ));
+    let join_pkts = server.ticks_all(2);
+    let late_pkts: Vec<_> = join_pkts
+        .into_iter()
+        .filter(|p| p.session == late_sess)
+        .collect();
+    assert!(
+        decode_sector0_packets(&late_pkts)
+            .iter()
+            .any(|m| matches!(m, ServerMessage::TurretDetach(td) if td.vehicle_id == target_vid)),
+        "late joiner must receive TurretDetach for already-blown turret"
+    );
+
+    // 3) Out-of-order seq rejection & dead-man stale input timeout (30 ticks without fresh input).
+    let player_vid = 1_u32;
+    server.send_sector0(
+        driver,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(2);
+    let mk_in = |seq: u32, throttle: f32, brake: bool| {
+        ClientMessage::VehicleInput(VehicleInputMsg {
+            vehicle_id: player_vid,
+            seq,
+            throttle,
+            steer: 0.0,
+            brake,
+            aim_world: [0.0, (ground_y + 2.0) as f32, -40.0],
+            fire_primary: false,
+            fire_secondary: false,
+            selected_ammo_slot: 0,
+            headlights_on: false,
+            stabilizer_on: true,
+            optic_mode: OpticMode::Normal,
+            optic_zoom_index: 0,
+            repair_requested: false,
+            ess_on: false,
+            ir_spotlight_on: false,
+            hunter_killer_active: false,
+            commander_slew_requested: false,
+            commander_aim_world: [0.0; 3],
+        })
+    };
+    // Send seq=5 throttle=1.0, then older out-of-order seq=2 throttle=0.0 -> must stay throttle=1.0.
+    server.send_sector0(driver, &mk_in(5, 1.0, false));
+    server.send_sector0(driver, &mk_in(2, 0.0, true));
+    server.ticks_all(1);
+    let thr_after_ooo = {
+        let world = server.dim_world();
+        world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap()
+            .driver_control
+            .as_ref()
+            .unwrap()
+            .throttle
+    };
+    assert!(
+        thr_after_ooo > 0.9,
+        "older out-of-order VehicleInput seq must be ignored, got throttle={thr_after_ooo}"
+    );
+
+    // Advance 35 ticks without further input -> stale dead-man brake must engage & zero throttle.
+    server.ticks_all(35);
+    let (stale_thr, stale_brake) = {
+        let world = server.dim_world();
+        let c = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap()
+            .driver_control
+            .as_ref()
+            .unwrap();
+        (c.throttle, c.brake)
+    };
+    assert_eq!(stale_thr, 0.0, "stale input must zero throttle");
+    assert!(stale_brake, "stale input must engage brake");
+}
