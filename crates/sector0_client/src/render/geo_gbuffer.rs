@@ -725,6 +725,10 @@ fn extract_geo_frame(
                     });
                 // Model -Z is forward; Quat::from_rotation_y(PI - mc_yaw) aligns -Z with Minecraft look dir.
                 let yaw_rad = std::f32::consts::PI - yaw_deg.to_radians();
+                let peer_body_yaw = ent_ref
+                    .get::<peer::Rig>()
+                    .filter(|r| r.pose.cab.is_none())
+                    .map_or(yaw_rad, |r| r.yaw_state.yaw_or(yaw_rad));
                 let pitch_rad = -pitch_deg.to_radians();
                 let fwd = Vec3::new(-yaw_deg.to_radians().sin(), 0.0, yaw_deg.to_radians().cos());
                 let right = Vec3::new(-fwd.z, 0.0, fwd.x);
@@ -777,7 +781,7 @@ fn extract_geo_frame(
                         pose: rig.pose,
                         entity: eid,
                         pos: base_pos,
-                        yaw: yaw_rad,
+                        yaw: peer_body_yaw,
                         weapon: format!(
                             "{}:{}",
                             if device.folder() == "uav" {
@@ -806,7 +810,7 @@ fn extract_geo_frame(
                         pose: rig.pose,
                         entity: eid,
                         pos: base_pos,
-                        yaw: yaw_rad,
+                        yaw: peer_body_yaw,
                         weapon: held,
                         attachments: Default::default(),
                         light: [block_l, sky_l],
@@ -823,7 +827,7 @@ fn extract_geo_frame(
                         pose: rig.pose,
                         entity: eid,
                         pos: base_pos,
-                        yaw: yaw_rad,
+                        yaw: peer_body_yaw,
                         weapon: String::new(),
                         attachments: Default::default(),
                         light: [block_l, sky_l],
@@ -843,7 +847,7 @@ fn extract_geo_frame(
                         pose: rig.pose,
                         entity: eid,
                         pos: base_pos,
-                        yaw: yaw_rad,
+                        yaw: peer_body_yaw,
                         weapon: format!("weapon:{}", vis.weapon_id),
                         attachments: vis.equipped_attachments.clone().map(|s| {
                             if s.is_empty() {

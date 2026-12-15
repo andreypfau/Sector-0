@@ -1074,13 +1074,13 @@ pub fn measure_ceiling_clearance_m(query: &dyn SmallArmsVoxelQuery, foot_pos: DV
     }
     let offsets = [
         (0.0, 0.0),
-        (0.24, 0.24),
-        (-0.24, 0.24),
-        (0.24, -0.24),
-        (-0.24, -0.24),
+        (0.18, 0.18),
+        (-0.18, 0.18),
+        (0.18, -0.18),
+        (-0.18, -0.18),
     ];
     let base_y = foot_pos.y;
-    let start_by = (base_y + 0.05).floor() as i32;
+    let start_by = (base_y + 0.06).floor() as i32;
     let max_by = (base_y + 2.5).ceil() as i32;
     let mut min_clearance = 2.5_f32;
 
@@ -1093,9 +1093,9 @@ pub fn measure_ceiling_clearance_m(query: &dyn SmallArmsVoxelQuery, foot_pos: DV
                 continue;
             }
             // The feet can rest inside the support voxel on a path, snow
-            // layer or lower slab. Only material *above* the sole counts.
+            // layer or lower slab. Start 6 cm above the sole so floor edges never self-intersect.
             let origin = foot_pos + DVec3::new(ox, 0., oz);
-            let start = (f64::from(by) - base_y).max(0.001);
+            let start = (f64::from(by) - base_y).max(0.06);
             let end = (f64::from(by) + 1. - base_y).min(f64::from(min_clearance));
             if start <= end
                 && let Some((height, _)) =
@@ -3571,12 +3571,25 @@ fn handle_player_stance_request(
 
     let foot_pos = DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z);
     let clearance = voxel_query.map_or(2.5, |q| measure_ceiling_clearance_m(q, foot_pos));
-    let outcome = stance.controller.request_transition(
+    let mut outcome = stance.controller.request_transition(
         target,
         req.from_sprint,
         clearance,
         med.0.movement_speed_mult,
     );
+    // If standing up from prone is blocked by a medium ceiling (1.50..1.80 m), fall back to crouch
+    // instead of trapping the player on the ground.
+    if matches!(outcome, StanceTransitionOutcome::BlockedLowCeiling { .. })
+        && stance.controller.current == PlayerStance::Prone
+        && target == PlayerStance::Standing
+    {
+        outcome = stance.controller.request_transition(
+            PlayerStance::Crouching,
+            false,
+            clearance,
+            med.0.movement_speed_mult,
+        );
+    }
 
     let transition_ms = match outcome {
         StanceTransitionOutcome::Started { to, duration_s, .. } => {

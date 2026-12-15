@@ -962,11 +962,12 @@ mod tests {
             .iter()
             .filter(|d| d.kind == DecalKind::SnowFootprint)
             .collect();
-        assert!(
-            prints.len() >= 3 && prints.len() <= 5,
-            "prints={}",
-            prints.len()
-        );
+        // Six actual heel strikes (0.53, 1.59, …, 5.83). Each
+        // footprint is centred where that boot subsequently rests.
+        assert_eq!(prints.len(), 6);
+        for (i, foot) in prints.iter().enumerate() {
+            assert!((foot.pos_world[2] - 1.06 * (i + 1) as f64).abs() < 0.001);
+        }
         // Alternating right_foot and opposite X offsets around x=10.5.
         assert_ne!(prints[0].is_right_foot(), prints[1].is_right_foot());
         assert!(

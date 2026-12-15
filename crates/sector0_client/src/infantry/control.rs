@@ -603,9 +603,11 @@ pub fn poll_infantry_controls(
         .and_then(|j| u32::try_from(j.player_id).ok());
 
     // Sync authoritative stance & tactical mode from server if not overridden by QA.
+    inf.stance_grace_s = (inf.stance_grace_s - dt).max(0.0);
     if let Some(q_stance) = inf.qa.force_stance {
         inf.stance = q_stance;
-    } else if let Some(pid) = local_id
+    } else if inf.stance_grace_s <= 0.0
+        && let Some(pid) = local_id
         && let Some(st) = world_state.player_stances.get(&pid)
     {
         inf.stance = match st.stance {
@@ -1127,7 +1129,25 @@ pub fn poll_infantry_controls(
     let target_lean = -strafe_input * 2.8;
     inf.strafe_lean_deg += (target_lean - inf.strafe_lean_deg) * (1.0 - (-10.0 * dt).exp());
 
-    let target_vlag = (-velocity.y * 0.0055).clamp(-0.032, 0.032);
+    let on_ground_now = player_info.is_none_or(|(_, g)| g);
+    let vy_now = velocity.y.clamp(-30.0, 20.0);
+    if !inf.was_on_ground && on_ground_now && inf.vy_mps < -2.2 {
+        let impact = ((-inf.vy_mps - 2.0) / 11.0).clamp(0.18, 1.0);
+        inf.landing_dip_vel -= impact * 1.45;
+        inf.landing_pulse_01 = inf.landing_pulse_01.max(impact);
+    }
+    inf.was_on_ground = on_ground_now;
+    inf.vy_mps = vy_now;
+    inf.air_blend_01 += (f32::from(!on_ground_now) - inf.air_blend_01) * (1.0 - (-16.0 * dt).exp());
+    inf.landing_pulse_01 *= (-7.5 * dt).exp();
+    // Critically damped landing dip spring for camera + 1P hands/weapons.
+    let k_land = 135.0_f32;
+    let c_land = 21.0_f32;
+    let acc = -k_land * inf.landing_dip_m - c_land * inf.landing_dip_vel;
+    inf.landing_dip_vel += acc * dt;
+    inf.landing_dip_m = (inf.landing_dip_m + inf.landing_dip_vel * dt).clamp(-0.15, 0.05);
+
+    let target_vlag = (-vy_now * 0.0075).clamp(-0.055, 0.055);
     inf.vertical_lag_m += (target_vlag - inf.vertical_lag_m) * (1.0 - (-12.0 * dt).exp());
 
     // Wall obstruction 3-ray probe + exponential smoothing (no abrupt snapping).
@@ -1245,7 +1265,7 @@ pub fn poll_infantry_controls(
 
     // Interactive keyboard & mouse actions when cursor is locked on foot.
     if interactive && let Some(mut conn) = world.connections.iter_mut().next() {
-        // Prone toggle (`Z`) & Crouch (`LShift`).
+        // Prone toggle (`Z`), Stand-up from prone (`Space`), and Crouch / Rise-to-crouch (`LShift`).
         if keys.just_pressed(KeyCode::KeyZ) {
             *world.crouch_sent = false;
             let next = if inf.stance == PlayerStance::Prone {
@@ -1254,6 +1274,7 @@ pub fn poll_infantry_controls(
                 PlayerStance::Prone
             };
             inf.stance = next;
+            inf.stance_grace_s = 0.22;
             let _ = send_sector0_client_message(
                 &mut conn,
                 &ClientMessage::PlayerStanceRequest(PlayerStanceRequestMsg {
@@ -1266,11 +1287,23 @@ pub fn poll_infantry_controls(
                     relative_path: "player/prone_drop.ogg".to_owned(),
                 });
             }
-        } else if !inspect_toggle
-            && keys.just_pressed(KeyCode::ShiftLeft)
-            && inf.stance != PlayerStance::Prone
-        {
+        } else if keys.just_pressed(KeyCode::Space) && inf.stance == PlayerStance::Prone {
+            *world.crouch_sent = false;
+            inf.stance = PlayerStance::Standing;
+            inf.stance_grace_s = 0.22;
+            let _ = send_sector0_client_message(
+                &mut conn,
+                &ClientMessage::PlayerStanceRequest(PlayerStanceRequestMsg {
+                    target_stance: PlayerStance::Standing as u8,
+                    from_sprint: false,
+                }),
+            );
+        } else if !inspect_toggle && keys.just_pressed(KeyCode::ShiftLeft) {
             *world.crouch_sent = true;
+            if inf.stance == PlayerStance::Prone {
+                inf.stance = PlayerStance::Crouching;
+                inf.stance_grace_s = 0.22;
+            }
             let _ = send_sector0_client_message(
                 &mut conn,
                 &ClientMessage::PlayerStanceRequest(PlayerStanceRequestMsg {
@@ -1326,7 +1359,7 @@ pub fn poll_infantry_controls(
                         })
                         .map(|top| (f64::from(top), fwd))
                     } else {
-                        None
+                        Some((f64::from(feet.y.floor() as i32 + 1), fwd))
                     };
                     let top = ledge.map_or(feet.y.floor() as i32 + 1, |(y, _)| y as i32);
                     let center = super::state::palm_center(
@@ -2558,7 +2591,8 @@ pub fn apply_infantry_camera_effects(
                 );
                 (angle, drop, 0.)
             });
-        let target_eye = 1.62 + inf.smooth_eye_offset_m + dip - drop * brace + step_y - treat_drop;
+        let target_eye =
+            1.62 + inf.smooth_eye_offset_m + inf.landing_dip_m + dip - drop * brace + step_y - treat_drop;
         let delta = mc_look_dir(yaw, 0.) * reach + glam::Vec3::Y * (target_eye - mcrs_eye);
         if delta.length_squared() > 1e-12 {
             tf.translation += bevy::math::Vec3::from_array(delta.to_array());

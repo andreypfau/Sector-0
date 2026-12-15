@@ -222,6 +222,7 @@ type Walkers<'w, 's> = Query<
     's,
     (
         Entity,
+        &'static Owner,
         &'static Transform,
         Option<&'static PlayerStanceServerState>,
         Option<&'static PlayerMedical>,
@@ -238,6 +239,7 @@ pub(crate) fn publish(
     weather: Option<Res<ServerWeatherState>>,
     mut ledger: ResMut<Ledger>,
     players: Walkers<'_, '_>,
+    bodies: Option<Res<crate::medical_plugin::pose::TreatmentBodies>>,
     mut clients: Query<(&Owner, &Transform, &mut TrailSubscriber)>,
     mut writer: MessageWriter<OutboundPlayerPacket>,
 ) {
@@ -249,7 +251,7 @@ pub(crate) fn publish(
         .entries
         .retain(|(f, b)| view.block(support(f)).is_ok_and(|id| id == *b));
     let mut live = HashSet::new();
-    for (actor, tf, stance, health, posture) in &players {
+    for (actor, owner, tf, stance, health, posture) in &players {
         if stance.is_some_and(|s| s.is_rolling() || s.controller.current == PlayerStance::Prone)
             || health.is_some_and(|m| m.0.life_state != sector0_medical::LifeState::Alive)
             || posture.is_some_and(|p| p.is_immobilized())
@@ -257,12 +259,26 @@ pub(crate) fn publish(
             continue;
         }
         live.insert(actor);
-        let pos = DVec3::from_array(tf.translation.to_array());
-        let Some(step) = ledger.walkers.entry(actor).or_default().advance(
-            pos,
-            -tf.rotation.yaw().to_radians(),
-            0.05,
-        ) else {
+        let pose = bodies.as_deref().and_then(|b| b.trail_sample(*owner));
+        let (pos, yaw, clock) = if let Some(p) = pose {
+            (
+                DVec3::from_array(p.feet),
+                p.yaw - std::f32::consts::PI,
+                Some((p.phase, p.sprint)),
+            )
+        } else {
+            (
+                DVec3::from_array(tf.translation.to_array()),
+                -tf.rotation.yaw().to_radians(),
+                None,
+            )
+        };
+        let Some(step) = ledger
+            .walkers
+            .entry(actor)
+            .or_default()
+            .sample(pos, yaw, 0.05, clock)
+        else {
             continue;
         };
         if stance.is_some_and(|s| s.steady_ground_ticks == 0 && s.last_vert_speed_mps.abs() > 1.5) {

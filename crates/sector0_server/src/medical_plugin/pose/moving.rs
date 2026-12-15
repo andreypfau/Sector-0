@@ -24,6 +24,16 @@ pub(super) struct Track {
     sampled: bool,
     send: bool,
 }
+impl TreatmentBodies {
+    /// Use the position from the same fixed tick as the feet. Trail
+    /// publishing may precede the next pose update in this dimension.
+    pub(crate) fn trail_sample(&self, owner: Owner) -> Option<Motion> {
+        let id = player_network_id(owner.0) as u32;
+        let sample = self.travel.get(&id)?.last;
+        (sample.tick == self.tick).then_some(sample)
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 struct Input {
     actor: u32,
@@ -556,8 +566,10 @@ mod tests {
             });
         }
         let m = track.last;
+        // Four blocks of travel, independently of server ticks.
+        let expected = 4.0 * std::f32::consts::PI / 1.06;
         assert!(
-            (m.phase - 8_f32.rem_euclid(std::f32::consts::TAU)).abs() < 0.001,
+            (m.phase - expected.rem_euclid(std::f32::consts::TAU)).abs() < 0.001,
             "{}",
             m.phase
         );

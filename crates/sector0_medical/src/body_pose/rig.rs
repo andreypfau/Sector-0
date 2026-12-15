@@ -58,6 +58,7 @@ pub fn release_weight(ticks: f32) -> f32 {
 pub struct BaseMotion {
     pub yaw: f32,
     pub pitch: f32,
+    pub head_yaw_rel: f32,
     pub crouch: f32,
     pub prone: f32,
     pub slim: bool,
@@ -69,9 +70,14 @@ pub struct BaseMotion {
     pub phase: f32,
     pub steps: [Vec3; 2],
     pub climbing: bool,
+    /// `0 = none`, `1 = Mantle1B`, `2 = Vault1B`, `3 = Climb2B`.
+    pub parkour_kind: u8,
     pub progress: f32,
     pub ledge: Option<Vec3>,
     pub free_hand: Option<Vec3>,
+    pub airborne: f32,
+    pub vy_mps: f32,
+    pub landing_01: f32,
 }
 
 pub fn frame(center: Vec3, rotation: Quat) -> Mat4 {
@@ -306,18 +312,24 @@ fn body_pose(p: BaseMotion) -> Frames {
     };
     let rise = ease((p.progress - 0.22) / 0.56);
     let pitch = p.pitch.clamp(-1.25, 1.25);
+    let air = p.airborne.clamp(0.0, 1.0) * (1.0 - prone) * (1.0 - brace);
+    let land = p.landing_01.clamp(0.0, 1.0) * (1.0 - prone) * (1.0 - brace) * (1.0 - air);
+    let fall_w = ((-p.vy_mps - 1.5) / 10.5).clamp(0.0, 1.0) * air;
+    let jump_w = ((p.vy_mps + 1.0) / 7.5).clamp(0.0, 1.0) * air;
+    let vault_lat = if p.parkour_kind == 2 { brace } else { 0.0 };
     let lean = mix(
-        -0.09 - 0.18 * crouch - 0.19 * run - (0.28 + 0.18 * rise) * brace,
+        -0.09 - 0.18 * crouch - 0.19 * run - (0.28 + 0.18 * rise) * brace - 0.14 * jump_w
+            + 0.08 * fall_w - 0.20 * land,
         -1.47 + 0.024 * crawl * (phase * 2.).sin(),
         prone,
     );
     // The feet support the torso. Do not shift the hips sideways and
     // then counter-roll the shoulders on every footfall.
-    let upright = (1. - prone) * (1. - crouch) * (1. - brace) * (1. - ads);
+    let upright = (1. - prone) * (1. - crouch) * (1. - brace) * (1. - ads) * (1. - air);
     let travel = moving * upright;
-    let yaw = -0.23 * (1. - prone) + 0.055 * stride + 0.075 * transfer * prone;
+    let yaw = -0.23 * (1. - prone) + 0.055 * stride + 0.075 * transfer * prone + 0.34 * vault_lat;
     let twist = (0.049 + 0.019 * run) * phase.sin();
-    let roll = 0.046 * transfer + 0.055 * stride * prone;
+    let roll = 0.046 * transfer + 0.055 * stride * prone + 0.54 * vault_lat;
     let mut spine = Quat::from_euler(
         EulerRot::YXZ,
         mix(yaw, twist, travel),
@@ -325,16 +337,17 @@ fn body_pose(p: BaseMotion) -> Frames {
         mix(roll, 0.005 * phase.cos(), travel),
     );
     let mut pelvis = Vec3::new(
-        (0.032 + prone * 0.032) * transfer,
+        (0.032 + prone * 0.032) * transfer - 0.14 * vault_lat,
         mix(
-            0.757 - 0.20 * crouch - (0.052 + 0.036 * run) * bounce - 0.16 * brace,
+            0.757 - 0.20 * crouch - (0.052 + 0.036 * run) * bounce - 0.16 * brace
+                - 0.15 * land + 0.04 * jump_w,
             0.185 + 0.017 * crawl * phase.sin().powi(2),
             prone,
         ),
-        0.11 * crouch + 0.38 * prone + brace * (0.08 - rise * 0.12),
+        0.11 * crouch + 0.38 * prone + brace * (0.08 - rise * 0.12) + 0.06 * land,
     );
     let crossing = phase.sin().powi(2);
-    let elevation = mix(0.731 - 0.022 * crossing, 0.687 + 0.028 * crossing, run);
+    let elevation = mix(0.731 - 0.029 * crossing, 0.687 + 0.028 * crossing, run);
     pelvis.x = mix(pelvis.x, (0.007 - 0.003 * run) * phase.cos(), travel);
     pelvis.y = mix(pelvis.y, elevation, travel);
     if let Some(edge) = p.ledge {
@@ -342,9 +355,14 @@ fn body_pose(p: BaseMotion) -> Frames {
         // shoulders upright here used to force IK to stop short of the block.
         let weight = reach(p);
         let high = ease((edge.y - 0.10) / 0.93);
-        let tilt = Quat::from_rotation_x(mix(-1.22, -0.36, high));
+        let tilt = if p.parkour_kind == 2 {
+            // Lateral speed-vault: roll hips & torso over the vault hand instead of face-planting.
+            Quat::from_euler(EulerRot::YXZ, 0.36, -0.44, 0.52)
+        } else {
+            Quat::from_rotation_x(mix(-1.22, -0.36, high))
+        };
         let neck = Vec3::new(
-            edge.x * 0.78,
+            edge.x * 0.78 - if p.parkour_kind == 2 { 0.16 } else { 0.0 },
             (edge.y + 0.605).clamp(0.58, 1.43),
             edge.z + mix(0.02, 0.245, high),
         );
@@ -355,8 +373,19 @@ fn body_pose(p: BaseMotion) -> Frames {
     let legs = [(1., 11, right), (-1., 14, left)].map(|(side, start, stride)| {
         let tuck = (0.5 + 0.5 * phase.cos() * side) * moving;
         let lead = if side > 0. { 1. - rise } else { rise };
-        let step = Vec3::new(side * 0.13, 0.016, 0.) + stride * (1. - brace);
-        let foot = (step + Vec3::new(0., 0.06 + 0.27 * lead, 0.19 - 0.37 * lead) * brace).lerp(
+        let step = Vec3::new(side * 0.13, 0.016, 0.) + stride * (1. - brace) * (1. - air);
+        let vault_leg = if p.parkour_kind == 2 {
+            // Sweep legs laterally up & over the 1-block obstacle during speed-vault.
+            Vec3::new(0.28 + side * 0.06, 0.34 + 0.14 * lead, 0.12 - 0.26 * lead) * brace
+        } else {
+            Vec3::new(0., 0.06 + 0.27 * lead, 0.19 - 0.37 * lead) * brace
+        };
+        let air_leg = if side > 0. {
+            Vec3::new(0.03 * air, 0.22 * jump_w + 0.14 * fall_w, -0.18 * jump_w - 0.06 * fall_w)
+        } else {
+            Vec3::new(-0.04 * air, 0.06 * jump_w + 0.24 * fall_w, 0.20 * jump_w + 0.12 * fall_w)
+        };
+        let foot = (step + vault_leg + air_leg).lerp(
             Vec3::new(
                 side * (0.18 + 0.11 * tuck),
                 0.145 + 0.055 * tuck,
@@ -375,10 +404,10 @@ fn body_pose(p: BaseMotion) -> Frames {
         let height = horizontal(EXTENSION - 0.001, span);
         drop = drop.max(hip.y - foot.y - height);
     }
-    pelvis.y -= drop.min(0.13) * (1. - prone) * (1. - reach(p));
+    pelvis.y -= drop.min(0.13) * (1. - prone) * (1. - reach(p)) * (1. - air);
     let neck = pelvis + spine * Vec3::Y * 0.75;
     // A small delayed nod absorbs the landing. Pivot at the base of
-    // the head so it stays on the collar throughout the stride.
+    // the head so it stays on the collar throughout every stance, including prone!
     let lag = phase - 0.42;
     let nod = -0.01 - 0.018 * run - (0.016 + 0.014 * run) * (lag * 2.).cos();
     let follow = Quat::from_euler(
@@ -387,14 +416,13 @@ fn body_pose(p: BaseMotion) -> Frames {
         nod * travel,
         -0.011 * lag.cos() * travel,
     );
-    let head_rot = follow * Quat::from_rotation_x(pitch * mix(0.74, 0.35, prone));
-    let head = neck
-        + (follow * Vec3::Y - Vec3::Y) * 0.215
-        + Vec3::new(
-            -0.035 * ads - 0.115 * prone,
-            mix(0.215, 0.105, prone),
-            -0.245 * prone,
-        );
+    let head_yaw = p.head_yaw_rel.clamp(-1.15, 1.15);
+    let head_pitch = pitch * mix(0.74, 0.36, prone) + 0.22 * prone - 0.12 * fall_w;
+    let head_rot = follow * Quat::from_euler(EulerRot::YXZ, head_yaw, head_pitch, 0.0);
+    // Keep the neck-to-head base solidly seated on the collar in standing, crouch, and prone
+    // (no sideways -0.115 or forward -0.245 detachment when crawling).
+    let collar = neck + Vec3::new(-0.035 * ads * (1. - prone), 0.035 * prone, -0.025 * prone);
+    let head = collar + (follow * Vec3::Y) * 0.215;
     body[0] = frame(head + head_rot * Vec3::Y * 0.25, head_rot);
     body[1] = frame(head - head_rot * Vec3::Y * 0.25, head_rot);
     body[2] = frame(neck, spine);
@@ -409,11 +437,13 @@ fn body_pose(p: BaseMotion) -> Frames {
         let pole = hip + Vec3::NEG_Z.lerp(Vec3::new(side, -0.18, 0.), prone);
         let leg = supported_limb(hip, foot, pole, 0.147);
         let [a, b, mut c] = limb(leg.root, leg.mid, leg.tip);
-        // The end ring is the sole. A planted foot must stay level even
-        // when the shin is oblique, or the boot clips through the floor.
-        let ankle = (stride.y.clamp(0., 0.022) / 0.125).asin();
+        // Pivot on the heel or toe while the boot rolls. Only hand
+        // rotation over to the shin once the whole sole has lifted.
+        use super::gait::HALF_SOLE;
+        let height = 0.109 - 0.026 * p.sprint * (1. - p.crouch);
+        let ankle = (stride.y.clamp(0., height) / HALF_SOLE).asin();
         let toe = Quat::from_rotation_x(-ankle * (stride.z / 0.115).clamp(-1., 1.) * travel);
-        let flex = prone.max(brace).max(ease((stride.y - 0.030) / 0.165));
+        let flex = prone.max(brace).max(ease((stride.y - height) / 0.040));
         c = frame(leg.tip, toe.slerp(Quat::from_mat4(&c), flex));
         if let Some(slice) = body.get_mut(start..start + 3) {
             slice.copy_from_slice(&[a, b, c]);
@@ -432,18 +462,19 @@ fn unarmed(p: BaseMotion, slim: bool) -> Frames {
         0.
     };
     // Follow the step clock rather than the longitudinal position of a
-    // planted boot. The latter stops for a moment at toe-off. Its sign
-    // still tells us when the avatar is backing up or strafing.
+    // planted boot. Add smooth lateral stride contribution when curving without any mid-stance sign jump.
     let planted = ease(0.5 + 1.65 * p.phase.cos());
-    let contact = mix(-p.steps[1].z, p.steps[0].z, planted);
+    let horiz = |v: Vec3| v.z + 0.35 * v.x.abs() * (v.z / 0.08).clamp(-1., 1.);
+    let contact = mix(-horiz(p.steps[1]), horiz(p.steps[0]), planted);
     let wave = p.phase.sin().abs();
-    let stride = p.moving
-        * mix(
-            (contact * 2.).sin(),
-            wave * (contact / 0.14).clamp(-1., 1.),
-            ease((wave - 0.13) / 0.32),
-        );
-    let loose = p.moving * (1. - p.prone) * (1. - p.crouch) * (1. - p.ads) * (1. - reach(p));
+    // The loaded foot travels linearly across mid-stance. Its direction
+    // determines the sign of the arm swing, its speed sets the slope.
+    let cadence = super::gait::radians_per_block(p.sprint);
+    let stride = p.moving * (contact * cadence).clamp(-wave, wave);
+    let air_arm = p.airborne.clamp(0.0, 1.0) * (1. - p.prone) * (1. - reach(p));
+    let fall_arm = ((-p.vy_mps - 1.2) / 10.0).clamp(0.0, 1.0) * air_arm;
+    let loose =
+        p.moving * (1. - p.prone) * (1. - p.crouch) * (1. - p.ads) * (1. - reach(p)) * (1. - air_arm);
     let run = p.sprint;
     for (i, (side, start)) in [(1., 5), (-1., 8)].into_iter().enumerate() {
         let mut offset = Vec3::X * side * if slim { 0.344 } else { 0.375 };
@@ -459,14 +490,15 @@ fn unarmed(p: BaseMotion, slim: bool) -> Frames {
         }
         let shoulder = neck + offset;
         let reach_z = (p.steps[i].z / 0.30).clamp(-1., 1.);
-        let bend = 0.13 + run * 0.88;
-        let pitch = (0.50 + 0.21 * run) * reach_z - bend * 0.40;
+        let bend = 0.13 + run * 0.88 + air_arm * 0.45;
+        let pitch = (0.50 + 0.21 * run) * reach_z - bend * 0.40 + (0.48 + 0.92 * fall_arm) * air_arm;
         // A relaxed backswing opens the elbow. The forearm folds forward
         // on recovery without passing through the side of the shirt.
         let upper = mix(-0.085 + 0.30 * swing, -0.48 + 0.525 * swing, run);
         let lower = mix(0.145 + 0.34 * swing, 0.695 + 0.64 * swing, run);
+        let air_flare = (0.28 + 0.48 * fall_arm) * air_arm * (1. - presented);
         let segment = |angle, flare| {
-            Quat::from_rotation_z(flare * side * swing_arm)
+            Quat::from_rotation_z((flare * swing_arm + air_flare) * side)
                 * Quat::from_rotation_x(angle)
                 * Vec3::NEG_Y
                 * SEGMENT
@@ -731,6 +763,97 @@ mod stride_shape {
             }
         }
         frames
+    }
+
+    #[test]
+    fn stance_keeps_the_loaded_edge_still_in_world_space() {
+        use std::f32::consts::{PI, TAU};
+        for (speed, run) in [(4.3_f32, 0.), (5.61, 1.)] {
+            for hz in [20, 30, 60, 144] {
+                for direction in [-1_f32, 1.] {
+                    let dt = 1. / hz as f32;
+                    let mut feet = Footwork::default();
+                    let mut p = BaseMotion {
+                        moving: 1.,
+                        sprint: run,
+                        ..Default::default()
+                    };
+                    let mut anchor = [None; 2];
+                    let mut checked = [0; 2];
+                    for n in 0..4 * hz {
+                        let z = direction * speed * n as f32 * dt;
+                        feet.step(&mut p, DVec3::Z * f64::from(z), 0., speed, dt, None);
+                        if n < hz {
+                            continue;
+                        }
+                        let body = p.solve(None);
+                        for (i, foot) in [body[13], body[16]].into_iter().enumerate() {
+                            let a = (p.phase + PI * (i as f32 + 1.)).rem_euclid(TAU) - PI;
+                            if a.abs() > PI * (0.495 - 0.19 * run) {
+                                anchor[i] = None;
+                                continue;
+                            }
+                            let floor =
+                                foot.w_axis.y - 0.125 * (foot.z_axis.y.abs() + foot.x_axis.y.abs());
+                            // A rolling sole pivots about the grounded edge. Undo
+                            // the centre's arc to compare the same point on the floor.
+                            let offset = direction * a.signum() * 0.125 * (1. - foot.z_axis.z);
+                            let mark = z + foot.w_axis.z - offset;
+                            let first = *anchor[i].get_or_insert(mark);
+                            assert!(
+                                (mark - first).abs() < 0.003,
+                                "slip {} run {run} hz {hz} a {a}",
+                                mark - first
+                            );
+                            assert!(
+                                (floor - 0.016).abs() < 0.003,
+                                "floor {floor} run {run} hz {hz} a {a}"
+                            );
+                            checked[i] += 1;
+                        }
+                    }
+                    assert!(checked.into_iter().all(|n| n > hz / 2));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_rises_do_not_throw_a_boot_across_the_stance() {
+        // At a step the old contact must be released. Crossing the
+        // centre of the stance still follows the root one tick at a time.
+        for sprint in [false, true] {
+            let speed = if sprint { 5.61 } else { 4.3 };
+            let mut feet = Footwork::default();
+            let mut p = BaseMotion {
+                moving: 1.,
+                sprint: f32::from(sprint),
+                ..Default::default()
+            };
+            let mut seen = 0;
+            let mut old = p.steps;
+            for n in 0..96 {
+                let pos = DVec3::new(
+                    0.,
+                    f64::from(n) * 0.0625,
+                    -f64::from(n) * f64::from(speed) * 0.05,
+                );
+                feet.step(&mut p, pos, 0., speed, 0.05, None);
+                if n > 15 {
+                    for (a, b) in p.steps.into_iter().zip(old) {
+                        if a.y.abs() < 0.0001 && b.y.abs() < 0.0001 && a.z * b.z < 0. {
+                            seen += 1;
+                            assert!(
+                                ((a.z - b.z) - speed * 0.05).abs() < 0.002,
+                                "stance {a} <- {b}"
+                            );
+                        }
+                    }
+                }
+                old = p.steps;
+            }
+            assert!(seen > 5);
+        }
     }
 
     #[test]
@@ -1504,5 +1627,46 @@ mod tests {
                 assert!(point(&l, 2).z < point(&l, 4).z - 0.52);
             }
         }
+    }
+
+    #[test]
+    fn prone_head_stays_anchored_to_neck_and_airborne_lifts_legs() {
+        let prone = BaseMotion {
+            prone: 1.0,
+            ..Default::default()
+        }
+        .solve(None);
+        // Collar (index 1) / neck must stay closely attached to upper chest (index 2).
+        let neck_to_head = prone[1].w_axis.truncate().distance(prone[2].w_axis.truncate());
+        assert!(
+            neck_to_head < 0.28,
+            "prone head detached from neck: {neck_to_head}"
+        );
+        check_segments(&prone, 0.0);
+
+        let grounded = BaseMotion::default().solve(None);
+        let jumping = BaseMotion {
+            airborne: 1.0,
+            vy_mps: 6.0,
+            ..Default::default()
+        }
+        .solve(None);
+        let falling = BaseMotion {
+            airborne: 1.0,
+            vy_mps: -9.0,
+            ..Default::default()
+        }
+        .solve(None);
+        assert!(
+            jumping[13].w_axis.y > grounded[13].w_axis.y + 0.05
+                || jumping[16].w_axis.y > grounded[16].w_axis.y + 0.05,
+            "jump pose should lift feet off ground"
+        );
+        assert!(
+            falling[13].w_axis.y > grounded[13].w_axis.y + 0.05,
+            "fall pose should lift legs into brace"
+        );
+        check_segments(&jumping, 0.0);
+        check_segments(&falling, 0.0);
     }
 }

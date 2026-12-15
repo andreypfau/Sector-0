@@ -2,12 +2,25 @@
 use glam::DVec3;
 use std::f32::consts::{PI, TAU};
 
-pub const WALK_PHASE: f32 = 8.6;
-const PHASE_PER_BLOCK: f32 = WALK_PHASE / 4.3;
-pub const RUN_PHASE: f32 = 11.6;
+// Distances between opposite contacts. A 0.75-block leg cannot cover
+// the old 1.57-block walking step, even with both knees straight.
+const WALK_STEP: f32 = 1.06;
+const RUN_STEP: f32 = 1.32;
+pub const WALK_PHASE: f32 = 4.3 * PI / WALK_STEP;
+pub const RUN_PHASE: f32 = 5.61 * PI / RUN_STEP;
 pub const CRAWL_PHASE: f32 = 2.90;
-pub const TOUCHDOWN: f32 = 0.44;
 pub const HALF_STANCE: f32 = 0.13;
+pub(super) const HALF_SOLE: f32 = 0.125;
+
+pub fn radians_per_block(sprint: f32) -> f32 {
+    PI / (WALK_STEP + (RUN_STEP - WALK_STEP) * sprint.clamp(0., 1.))
+}
+
+/// Lead angle from heel strike to mid-stance. A walk always has
+/// support. Running has a shorter contact and an airborne interval.
+pub fn touchdown(sprint: f32) -> f32 {
+    PI * (0.50 - 0.17 * sprint.clamp(0., 1.))
+}
 
 /// Motion intensity for the shared rig and the predicted first-person camera.
 /// A player at full crawl speed still transfers weight between both arms.
@@ -22,8 +35,12 @@ pub fn stride_rate(speed: f32, prone: f32) -> f32 {
     if !speed.is_finite() || speed <= 0. || !prone.is_finite() {
         return 0.;
     }
-    let upright = (speed * PHASE_PER_BLOCK).min(RUN_PHASE);
-    upright + ((speed * 2.5).min(CRAWL_PHASE) - upright) * prone.clamp(0., 1.)
+    // The local view has no packet cadence. Infer the stride from the
+    // continuous ground speed, capped for exceptional movement.
+    let sprint = ((speed - 4.3) / (5.61 - 4.3)).clamp(0., 1.);
+    let upright = (speed * radians_per_block(sprint)).min(RUN_PHASE);
+    let weight = prone.clamp(0., 1.);
+    upright * (1. - weight) + (speed * 2.5).min(CRAWL_PHASE) * weight
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -38,6 +55,7 @@ pub struct Stride {
     last: Option<DVec3>,
     anchor: Option<DVec3>,
     phase: f32,
+    sprint: f32,
 }
 
 impl Stride {
@@ -48,11 +66,30 @@ impl Stride {
     /// Heading in radians from +Z towards +X. Interpolate the actual contact
     /// inside the tick. Repeated samples and corrections never catch up in bursts.
     pub fn advance(&mut self, pos: DVec3, yaw: f32, dt: f32) -> Option<Contact> {
+        self.sample(pos, yaw, dt, None)
+    }
+
+    /// The authoritative pose already accounts for sprint blending and
+    /// batched position updates. Reuse its phase instead of estimating
+    /// sprint from a single tick of travel.
+    pub fn sample(
+        &mut self,
+        pos: DVec3,
+        yaw: f32,
+        dt: f32,
+        clock: Option<(f32, f32)>,
+    ) -> Option<Contact> {
         if !pos.is_finite() || !yaw.is_finite() || !dt.is_finite() || dt <= 0. {
             *self = Self::default();
             return None;
         }
         let anchor = *self.anchor.get_or_insert(pos);
+        let before = self.phase;
+        let old_lead = touchdown(self.sprint);
+        if let Some((phase, sprint)) = clock {
+            self.phase = phase;
+            self.sprint = sprint;
+        }
         let last = self.last.replace(pos)?;
         let delta = pos - last;
         let horizontal = delta.with_y(0.);
@@ -60,27 +97,34 @@ impl Stride {
         let speed = dist / dt;
         if delta.length_squared() > 1.44 || speed >= 20. {
             self.anchor = Some(pos);
-            self.phase = 0.;
+            if clock.is_none() {
+                self.phase = 0.;
+            }
             return None;
         }
         if speed < 0.08 {
             return None;
         }
-        let before = self.phase;
-        // A server tick can contain two movement packets followed by an
-        // empty tick. The display's instantaneous speed limit would discard
-        // some of that distance. Integrate the completed path instead.
-        let increment = dist * PHASE_PER_BLOCK;
-        self.phase = (before + increment).rem_euclid(TAU);
-        let until = PI - (before + TOUCHDOWN).rem_euclid(PI);
-        if until > increment || (pos - anchor).with_y(0.).length_squared() < 0.16 {
+        if clock.is_none() {
+            self.sprint = 0.;
+            self.phase = (before + dist * radians_per_block(0.)).rem_euclid(TAU);
+        }
+        let lead = touchdown(self.sprint);
+        let increment = (self.phase - before).rem_euclid(TAU) + lead - old_lead;
+        let until = PI - (before + old_lead).rem_euclid(PI);
+        if increment >= PI || until > increment {
             return None;
         }
-        let right = (before + until + TOUCHDOWN).cos() > 0.;
+        let right = (before + until + old_lead).cos() > 0.;
         let yaw = yaw.sin().atan2(yaw.cos());
         let side = DVec3::new(-f64::from(yaw.cos()), 0., f64::from(yaw.sin()));
         let root = last.lerp(pos, f64::from(until / increment));
-        let reach = TOUCHDOWN / PHASE_PER_BLOCK;
+        let reach = lead / radians_per_block(self.sprint);
+        // Compare interpolated strike positions, not the end of the
+        // latest packet. Jitter inside a single stance cannot stamp again.
+        if (root - anchor).with_y(0.).length_squared() < f64::from(0.9 * reach).powi(2) {
+            return None;
+        }
         let offset = horizontal.normalize_or_zero() * f64::from(reach);
         let sole = root + offset + side * f64::from(if right { HALF_STANCE } else { -HALF_STANCE });
         self.anchor = Some(root);
@@ -122,7 +166,11 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let slow = run(20);
-        assert_eq!(slow.len(), 11);
+        assert_eq!(slow.len(), 16);
+        assert!(
+            slow.windows(2)
+                .all(|p| ((p[1].sole.z - p[0].sole.z) - 1.06).abs() < 0.001)
+        );
         assert!(slow.windows(2).all(|p| p[0].right != p[1].right));
         for fps in [30, 60, 144] {
             let fast = run(fps);
@@ -132,6 +180,31 @@ mod tests {
                 assert!(a.sole.distance(b.sole) < 0.001);
                 assert!(((a.sole.x - 1.5).abs() - 0.13).abs() < 0.001);
             }
+        }
+    }
+
+    #[test]
+    fn snow_marks_follow_the_same_boot_as_the_sprint_pose() {
+        let mut stride = Stride::default();
+        let mut marks = Vec::new();
+        let mut distance = 0_f32;
+        for i in 0..=96 {
+            let at = DVec3::Z * f64::from(distance);
+            let phase = (distance * radians_per_block(1.)).rem_euclid(TAU);
+            if let Some(contact) = stride.sample(at, 0., 0.05, Some((phase, 1.))) {
+                marks.push(contact);
+            }
+            distance += [0.28, 0., 0.56][i % 3];
+        }
+        assert_eq!(marks.len(), 20);
+        for (i, foot) in marks.into_iter().enumerate() {
+            let z = (i + 1) as f64 * 1.32;
+            assert_eq!(foot.right, i % 2 == 1);
+            assert!(
+                (foot.sole.z - z).abs() < 0.001,
+                "{} expected {z}",
+                foot.sole
+            );
         }
     }
 

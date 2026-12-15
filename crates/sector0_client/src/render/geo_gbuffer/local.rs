@@ -33,6 +33,7 @@ pub(crate) struct Body {
     active: Option<u32>,
     pos: DVec3,
     yaw: f32,
+    yaw_state: sector0_medical::body_pose::footwork::BodyYawState,
     vest: f32,
     pose: Pose,
     feet: Footwork,
@@ -82,6 +83,7 @@ pub(super) fn animate(
     vehicle: Option<Res<VehicleControlState>>,
     gear: Option<Res<GearUiState>>,
     uav: Option<Res<UavControlState>>,
+    camera: Option<Res<CameraMode>>,
     joined: Query<&JoinedGame>,
     players: Query<(&SyncedData, Option<&PlayerGameMode>), With<Player>>,
     hosts: Query<
@@ -183,7 +185,20 @@ pub(super) fn animate(
     let body = &mut *body;
     body.active = Some(id);
     body.pos = DVec3::from_array(frame.position.to_array());
-    body.yaw = std::f32::consts::PI - frame.yaw.to_radians();
+    let look_yaw = std::f32::consts::PI - frame.yaw.to_radians();
+    let (follow_yaw, head_yaw_rel, _) = body.yaw_state.update(
+        look_yaw,
+        inf.walk_bob_strength,
+        inf.ads_progress_01,
+        body.pose.prone,
+        dt,
+    );
+    let first_person = camera.as_deref().is_none_or(|m| *m == CameraMode::FirstPerson);
+    body.yaw = if first_person { look_yaw } else { follow_yaw };
+    body.pose.head_yaw_rel = if first_person { 0.0 } else { head_yaw_rel };
+    body.pose.airborne = inf.air_blend_01;
+    body.pose.vy_mps = inf.vy_mps;
+    body.pose.landing_01 = inf.landing_pulse_01;
     let has_vest = gear
         .as_deref()
         .and_then(|ui| active_local_gear(&world, ui, Some(id)))
@@ -475,10 +490,17 @@ pub(super) fn extract(
             // The hand comes forward and inward on the leading step. Let
             // the elbow trail it, with a small lag in the vertical arc.
             let lead = pose.moving * (pose.phase - 0.32).sin();
-            let punch = main
+            let (punch, air_hand) = main
                 .get_resource::<InfantryControlState>()
-                .map_or(Vec3::ZERO, |inf| {
-                    crate::infantry::world_interact::punch_swing_offset(inf.punch_swing_s)
+                .map_or((Vec3::ZERO, Vec3::ZERO), |inf| {
+                    let p = crate::infantry::world_interact::punch_swing_offset(inf.punch_swing_s);
+                    let fall_lift = ((-inf.vy_mps - 1.0) / 12.0).clamp(0.0, 1.0) * inf.air_blend_01;
+                    let a = Vec3::new(
+                        0.035 * fall_lift,
+                        inf.vertical_lag_m * 0.85 + inf.landing_dip_m * 0.55 + 0.085 * fall_lift,
+                        -0.04 * fall_lift,
+                    );
+                    (p, a)
                 });
             let rest = rest.lerp(
                 Vec3::new(
@@ -487,7 +509,7 @@ pub(super) fn extract(
                     -0.518 - 0.040 * swing + 0.022 * body.vest,
                 ),
                 run,
-            ) + punch;
+            ) + punch + air_hand;
             draw.pose.free_hand = Some(
                 Vec3::new(0., eye, -rear)
                     + Quat::from_rotation_x(pose.pitch.clamp(-0.4, 0.6)) * rest,

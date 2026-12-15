@@ -13,13 +13,20 @@ use sector0_medical::body_pose::{
 use sector0_protocol::messages::{
     BODY_ACTION_CLIMB_2B, BODY_ACTION_INSPECT, BODY_ACTION_MANTLE_1B, BODY_ACTION_MELEE_BASH,
     BODY_ACTION_MINE_BLOCK, BODY_ACTION_PUNCH_AIR_L, BODY_ACTION_PUNCH_AIR_R,
-    BODY_ACTION_PUNCH_HIT, BODY_ACTION_RELOAD_DRY, BODY_ACTION_RELOAD_TAC,
+    BODY_ACTION_PUNCH_HIT, BODY_ACTION_RELOAD_DRY, BODY_ACTION_RELOAD_TAC, BODY_ACTION_VAULT_1B,
 };
 
 pub(super) fn base_motion(p: Pose, slim: bool) -> sector0_medical::body_pose::BaseMotion {
+    let parkour_kind = match p.action {
+        BODY_ACTION_MANTLE_1B => 1,
+        BODY_ACTION_VAULT_1B => 2,
+        BODY_ACTION_CLIMB_2B => 3,
+        _ => 0,
+    };
     sector0_medical::body_pose::BaseMotion {
         yaw: 0.,
         pitch: p.pitch,
+        head_yaw_rel: p.head_yaw_rel,
         crouch: p.crouch,
         prone: p.prone,
         slim,
@@ -30,10 +37,14 @@ pub(super) fn base_motion(p: Pose, slim: bool) -> sector0_medical::body_pose::Ba
         moving: p.moving,
         phase: p.phase,
         steps: p.steps,
-        climbing: (BODY_ACTION_MANTLE_1B..=BODY_ACTION_CLIMB_2B).contains(&p.action),
+        climbing: parkour_kind != 0,
+        parkour_kind,
         progress: p.progress,
         ledge: p.ledge,
         free_hand: p.free_hand,
+        airborne: p.airborne,
+        vy_mps: p.vy_mps,
+        landing_01: p.landing_01,
     }
 }
 

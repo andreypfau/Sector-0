@@ -51,6 +51,7 @@ pub(crate) struct Track {
     previous: Option<Motion>,
     current: Option<Motion>,
     stride: Option<Stride>,
+    travel: glam::Vec3,
     received: i64,
 }
 
@@ -59,6 +60,31 @@ pub(crate) struct Sample {
     pub packet: Motion,
     pub from: u32,
     pub blend: f32,
+    // Horizontal velocity direction for the pair of packets being drawn.
+    pub travel: glam::Vec3,
+}
+
+impl Sample {
+    /// Match a steady stride to its actual render root. In first and
+    /// third person the camera predicts a position ahead of both network
+    /// snapshots. Advancing by elapsed time here would slide on a wall.
+    pub fn at_root(mut self, root: glam::DVec3, yaw: f32) -> Self {
+        use sector0_medical::body_pose::{footwork::stride_at, gait::radians_per_block};
+        let m = &mut self.packet;
+        if !Stride::active(m) {
+            return self;
+        }
+        let dir = glam::Quat::from_rotation_y(-yaw) * self.travel;
+        let delta = (root - glam::DVec3::from_array(m.feet)).as_vec3();
+        // Keep authored poses and pure-sideways tests intact, while allowing curved & diagonal runs (up to ~70 deg) without snapping.
+        if dir.z.abs() < 0.35 || !delta.is_finite() || delta.length_squared() > 1.44 {
+            return self;
+        }
+        let advance = delta.dot(self.travel) * radians_per_block(m.sprint);
+        m.phase = (m.phase + advance).rem_euclid(std::f32::consts::TAU);
+        m.steps = stride_at(m.phase, m.sprint, dir).map(|p| (p * m.moving).to_array());
+        self
+    }
 }
 
 // Use a short history for steady strides. Updates can arrive with
@@ -87,16 +113,16 @@ impl Stride {
         if !(0.0001..std::f32::consts::PI).contains(&radians) {
             return None;
         }
-        // Split the difference between the current walking or running cadence and
-        // clearing the remaining arc in two ticks. A stationary update can
-        // be omitted on the wire, so allow a full two ticks before settling.
+        // Most of the pace comes from the current gait. Correct the
+        // remaining arc gradually so alternating empty and double ticks
+        // do not visibly speed up and slow down the remote body.
         let dt = SERVER_TICK_NS as f32 * 1e-9;
         let cadence = WALK_PHASE + (RUN_PHASE - WALK_PHASE) * packet.sprint;
-        let rate = 0.5 * (cadence * dt + radians * 0.5);
+        let rate = 0.8 * cadence * dt + 0.2 * (radians * 0.5);
         Some(Self {
             older: [track.previous, track.stride.and_then(|r| r.older[0])],
             radians,
-            duration_ticks: (radians / rate).clamp(2., 2.5),
+            duration_ticks: (radians / rate).clamp(2., 2.7),
         })
     }
 
@@ -121,6 +147,13 @@ impl Stride {
         let fraction = 1. - (left / span.max(f32::EPSILON)).min(1.);
         (a, b, fraction)
     }
+}
+
+fn heading(from: [f64; 3], to: [f64; 3]) -> Option<glam::Vec3> {
+    (glam::DVec3::from_array(to) - glam::DVec3::from_array(from))
+        .with_y(0.)
+        .as_vec3()
+        .try_normalize()
 }
 
 fn forward_phase(start: f32, end: f32) -> f32 {
@@ -160,6 +193,9 @@ impl Track {
                     < 1.44
         });
         self.stride = previous.and_then(|a| Stride::start(self, a, packet, now));
+        self.travel = previous.map_or(glam::Vec3::ZERO, |a| {
+            heading(a.feet, packet.feet).unwrap_or(self.travel)
+        });
         self.previous = previous;
         self.current = Some(packet);
         self.received = now;
@@ -174,6 +210,7 @@ impl Track {
             return Some(Sample {
                 packet: b,
                 from: b.tick,
+                travel: glam::Vec3::ZERO,
                 blend: 1.,
             });
         };
@@ -182,6 +219,7 @@ impl Track {
             || (a, b, ticks.min(1.)),
             |stride| stride.interval(a, b, ticks),
         );
+        let travel = heading(a.feet, b.feet).unwrap_or(self.travel);
         let mix = |a: f32, b: f32| a + (b - a) * blend;
         let turn = |a: f32, b: f32| a + (b - a).sin().atan2((b - a).cos()) * blend;
         b.phase = turn(a.phase, b.phase).rem_euclid(std::f32::consts::TAU);
@@ -204,11 +242,15 @@ impl Track {
         {
             *next = mix(old, *next);
         }
-        Some(Sample {
-            packet: b,
-            from: a.tick,
-            blend,
-        })
+        Some(
+            Sample {
+                packet: b,
+                from: a.tick,
+                travel,
+                blend,
+            }
+            .at_root(glam::DVec3::from_array(b.feet), b.yaw),
+        )
     }
 }
 #[cfg(test)]
@@ -240,7 +282,8 @@ mod tests {
     }
 
     fn check_stride(hz: i32, omit_stationary: bool, sprint: bool) {
-        let angle = if sprint { 0.52 } else { 0.43 };
+        let angle = sector0_medical::body_pose::gait::radians_per_block(f32::from(sprint))
+            * if sprint { 0.28 } else { 0.215 };
         let mut t = Track::default();
         let mut frames = Vec::new();
         let mut previous_phase = None;
@@ -381,6 +424,60 @@ mod tests {
                 }
             }
             assert_eq!(air, 0, "{hz} Hz, {air} out of {samples} unsupported frames");
+        }
+    }
+
+    #[test]
+    fn planted_pose_uses_the_rendered_root_during_prediction_and_packet_gaps() {
+        use glam::{DVec3, Vec3};
+        use sector0_medical::body_pose::gait::radians_per_block;
+        for sprint in [0_f32, 1.] {
+            for hz in [30, 60, 144] {
+                let mut stream = Track::default();
+                let mut tick = 0;
+                let mut z = 0.;
+                let speed = if sprint > 0. { 5.61 } else { 4.3 };
+                let rate = radians_per_block(sprint);
+                let mut checks = 0;
+                for frame in 0..hz * 4 {
+                    let now = i64::from(frame) * 1_000_000_000 / i64::from(hz);
+                    while i64::from(tick) * SERVER_TICK_NS <= now {
+                        z += [1., 0., 2., 1.][tick as usize % 4] * speed / 20.;
+                        let angle = (z as f32 * rate).rem_euclid(std::f32::consts::TAU);
+                        let mut m = step(tick, angle, 0., wire::IDLE);
+                        m.sprint = sprint;
+                        m.feet[2] = -z;
+                        stream.push(m, now);
+                        tick += 1;
+                    }
+                    if frame < hz {
+                        continue;
+                    }
+                    let at = speed * (f64::from(frame) / f64::from(hz) + 0.05);
+                    let root = -DVec3::Z * at;
+                    let stamp = stream.at(now).unwrap();
+                    let s = stamp.at_root(root, 0.).packet;
+                    let error = s.phase - at as f32 * rate;
+                    assert!(
+                        error.sin().atan2(error.cos()).abs() < 0.0001,
+                        "{frame} @ {hz}Hz {sprint} {error}"
+                    );
+                    for (i, foot) in s.steps.map(Vec3::from_array).into_iter().enumerate() {
+                        let flat = ((at as f32 * rate / std::f32::consts::PI - i as f32) * 0.5)
+                            .round()
+                            * 2.
+                            + i as f32;
+                        let mark = flat * std::f32::consts::PI / rate;
+                        if (at as f32 - mark).abs() < 0.21 {
+                            assert!(
+                                (at as f32 - foot.z - mark).abs() < 0.001 && foot.y.abs() < 1e-4
+                            );
+                            checks += 1;
+                        }
+                    }
+                }
+                assert!(checks > hz / 2);
+            }
         }
     }
 

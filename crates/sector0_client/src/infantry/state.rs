@@ -181,6 +181,13 @@ pub struct InfantryControlState {
     pub carry_sprint: f32,
     pub strafe_lean_deg: f32,
     pub vertical_lag_m: f32,
+    pub stance_grace_s: f32,
+    pub was_on_ground: bool,
+    pub air_blend_01: f32,
+    pub vy_mps: f32,
+    pub landing_dip_m: f32,
+    pub landing_dip_vel: f32,
+    pub landing_pulse_01: f32,
     pub inspect_elapsed_s: Option<f32>,
     pub melee_elapsed_s: Option<f32>,
     pub punch_swing_s: f32,
@@ -251,6 +258,13 @@ impl Default for InfantryControlState {
             carry_sprint: 0.0,
             strafe_lean_deg: 0.0,
             vertical_lag_m: 0.0,
+            stance_grace_s: 0.0,
+            was_on_ground: true,
+            air_blend_01: 0.0,
+            vy_mps: 0.0,
+            landing_dip_m: 0.0,
+            landing_dip_vel: 0.0,
+            landing_pulse_01: 0.0,
             inspect_elapsed_s: None,
             melee_elapsed_s: None,
             punch_swing_s: 0.0,
@@ -533,9 +547,10 @@ pub fn compute_viewmodel_pose(
     rot.y -= ctrl.sway_lag_yaw_deg * sway_scale;
     rot.x -= ctrl.sway_lag_pitch_deg * sway_scale;
     rot.z += ctrl.sway_lag_roll_deg * sway_scale;
-    // Strafe roll lean + vertical jump/land lag.
+    // Strafe roll lean + vertical jump/fall/landing lag.
     rot.z += ctrl.strafe_lean_deg * ads_loc;
-    pos.y += ctrl.vertical_lag_m * ads_loc;
+    pos.y += (ctrl.vertical_lag_m + ctrl.landing_dip_m * 0.45) * ads_loc;
+    rot.x += (-ctrl.vertical_lag_m * 55.0 + ctrl.landing_dip_m * 42.0) * ads_loc;
 
     // Smooth figure-8 walk bob scaled cleanly by walk_bob_strength (decays to 0 on stop!).
     let sprint_b = ctrl.carry_sprint.clamp(0.0, 1.0) * (1.0 - ads_t);

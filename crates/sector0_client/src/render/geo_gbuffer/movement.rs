@@ -35,7 +35,11 @@ impl Pose {
         let Some(s) = sample else {
             return;
         };
-        let m = s.packet;
+        let m = if local {
+            s.at_root(pos, yaw).packet
+        } else {
+            s.packet
+        };
         // A release can be one packet ahead of the server. Keep the
         // locally predicted pose and report only what is actually drawn.
         if local
@@ -177,6 +181,7 @@ mod tests {
                 ..Default::default()
             },
             from: 6,
+            travel: Vec3::ZERO,
             blend: 1.,
         };
         p.playback(Some(sample), DVec3::ZERO, 0., true);

@@ -15,7 +15,8 @@ use mcrs_minecraft_entity_render::{
 use mcrs_minecraft_entity_visual::SyncedData;
 use sector0_protocol::messages::{
     BODY_ACTION_INSPECT, BODY_ACTION_NONE, BODY_ACTION_RELOAD_DRY, BODY_ACTION_RELOAD_TAC,
-    BODY_FLAG_SPRINTING, BODY_FLAG_TAC_SPRINTING, PlayerBodyAnimSyncMsg, ServerMessage,
+    BODY_FLAG_AIRBORNE, BODY_FLAG_SPRINTING, BODY_FLAG_TAC_SPRINTING, PlayerBodyAnimSyncMsg,
+    ServerMessage,
 };
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -96,6 +97,10 @@ pub(super) struct Pose {
     pub roll: Option<Roll>,
     pub native_body: bool,
     pub pitch: f32,
+    pub head_yaw_rel: f32,
+    pub airborne: f32,
+    pub vy_mps: f32,
+    pub landing_01: f32,
     pub blocked: f32,
     pub action: u8,
     pub progress: f32,
@@ -205,6 +210,8 @@ pub(crate) struct Rig {
     palm_side: glam::Vec3,
     seq: Option<u16>,
     running: bool,
+    airborne_flag: bool,
+    pub(super) yaw_state: sector0_medical::body_pose::footwork::BodyYawState,
     correction: f32,
     last_inspect_sample: Option<u8>,
     generation: u32,
@@ -317,6 +324,11 @@ impl Rig {
             crate::vehicle::control::mc_look_dir(yaw, 0.),
         );
         self.running = anim.locomotion_flags & (BODY_FLAG_SPRINTING | BODY_FLAG_TAC_SPRINTING) != 0;
+        let was_air = self.airborne_flag;
+        self.airborne_flag = anim.locomotion_flags & BODY_FLAG_AIRBORNE != 0;
+        if was_air && !self.airborne_flag {
+            self.pose.landing_01 = self.pose.landing_01.max(0.75);
+        }
         if self.seq.is_some_and(|seq| seq != anim.fire_seq) {
             self.pose.kick = 1.;
         }
@@ -400,6 +412,11 @@ impl Rig {
             dt,
             18.,
         );
+        let vy = (motion.movement().y * 20.0) as f32;
+        let air_now = self.airborne_flag || vy.abs() > 1.8;
+        approach(&mut p.airborne, f32::from(air_now), dt, 16.0);
+        p.vy_mps = vy.clamp(-30.0, 20.0);
+        approach(&mut p.landing_01, 0.0, dt, 7.5);
         approach(&mut p.pitch, -motion.current.pitch.to_radians(), dt, 30.);
         let interrupted = p.kick >= 0.99;
         if interrupted {
@@ -422,12 +439,25 @@ impl Rig {
         let pos =
             glam::DVec3::from_array(motion.frame_position(partial).to_array()) + self.aid_shift;
         let dy = (motion.current.yaw - motion.previous.yaw + 180.).rem_euclid(360.) - 180.;
-        let yaw = std::f32::consts::PI
+        let look_yaw = std::f32::consts::PI
             - (motion.previous.yaw + dy * partial + self.aid_turn).to_radians();
+        let balance = super::fall::Stumble::state(world, self.eid);
+        let sample = world
+            .motion_pose(self.eid, p.treatment_ns)
+            .filter(|_| balance.0 == 0 && !self.stumble.active())
+            .filter(|s| {
+                !p.native_body
+                    && self.aid_shift.length_squared() < 1e-8
+                    && glam::DVec3::from_array(s.packet.feet).distance_squared(pos) <= 4.
+            });
+        let target_look = sample.map_or(look_yaw, |s| s.packet.yaw);
+        let (yaw, head_yaw_rel, _) =
+            self.yaw_state
+                .update(target_look, p.moving, p.ads, p.prone, dt);
+        p.head_yaw_rel = head_yaw_rel;
         self.feet.update(p, pos, yaw, tick_speed, dt);
         (p.treatment_wall, p.space) =
             super::medicine::body_space(pos, yaw, terrain, p.treatment.is_some());
-        let balance = super::fall::Stumble::state(world, self.eid);
         self.stumble
             .advance(balance, *p, self.skin.slim, pos, yaw, dt, terrain);
         let duration = sector0_protocol::parkour::Move::from_body_action(p.action).map(|kind| {
@@ -474,18 +504,10 @@ impl Rig {
             self.correction -= delta;
             p.progress = (p.progress + (dt / duration.max(0.1) + delta).max(0.)).min(1.);
         }
-        let sample = world
-            .motion_pose(self.eid, p.treatment_ns)
-            .filter(|_| balance.0 == 0 && !self.stumble.active());
         // A native remote transform usually lags the custom pose stream.
         // Use the same timestamp for the body, lip, wall constraint and feet.
-        let sample = sample.filter(|s| {
-            !p.native_body
-                && self.aid_shift.length_squared() < 1e-8
-                && glam::DVec3::from_array(s.packet.feet).distance_squared(pos) <= 4.
-        });
         let (at, turn) = sample.map_or((pos, yaw), |s| {
-            (glam::DVec3::from_array(s.packet.feet), s.packet.yaw)
+            (glam::DVec3::from_array(s.packet.feet), yaw)
         });
         if sample.is_some() && p.treatment.is_none() {
             (p.treatment_wall, p.space) = super::medicine::body_space(at, turn, terrain, false);
@@ -716,6 +738,8 @@ pub(super) fn animate(
                     },
                     seq: None,
                     running: false,
+                    airborne_flag: false,
+                    yaw_state: Default::default(),
                     correction: 0.,
                     last_inspect_sample: None,
                 };

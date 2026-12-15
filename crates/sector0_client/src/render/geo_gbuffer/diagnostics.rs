@@ -124,11 +124,18 @@ impl PoseProbe {
             let time=s.stamp?;
             let origin=s.capture.root.w_axis.truncate();
             let world=glam::DVec3::from_array(s.section.map(f64::from))*16.;
+            // The planted edge, not the centre of the ankle, must
+            // remain stationary during heel strike and toe-off.
+            let soles = [13,16].map(|i| {
+                let foot = s.capture.frames[i];
+                [-0.125,0.125].map(|z| (foot.transform_point3(Vec3::Z*z)-origin).to_array())
+            });
             Some(serde_json::json!({
                 "actor":s.id,"from":time.from,"tick":time.tick,"alpha":time.blend,
                 "action":time.action,"phase":s.phase,"progress":s.weight,"slim":s.capture.slim,
                 "feet":(world+origin.as_dvec3()).to_array(),
-                "points":s.capture.joints.map(|p|(p-origin).to_array())
+                "points":s.capture.joints.map(|p|(p-origin).to_array()),
+                "soles":soles
             }))
         }).collect())
     }
