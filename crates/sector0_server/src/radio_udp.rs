@@ -255,15 +255,69 @@ pub fn env_radio_stations_dir() -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    let primary = PathBuf::from(DEFAULT_RADIO_STATIONS_DIR);
-    if primary.is_dir() {
-        return primary;
-    }
-    for candidate in ["../radio_stations", "../../radio_stations"] {
-        let path = PathBuf::from(candidate);
-        if path.is_dir() {
-            return path;
+    resolve_radio_stations_dir(Path::new("."))
+}
+
+fn dir_has_station_audio(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
         }
+        let name = entry.file_name();
+        if parse_station_dir_freq_khz(&name.to_string_lossy()).is_none() {
+            continue;
+        }
+        let Ok(tracks) = std::fs::read_dir(&path) else {
+            continue;
+        };
+        if tracks.flatten().any(|t| {
+            let p = t.path();
+            p.is_file()
+                && p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(is_supported_audio_ext)
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_radio_stations_dir(base: &Path) -> PathBuf {
+    let primary = base.join(DEFAULT_RADIO_STATIONS_DIR);
+    let mut candidates = vec![
+        primary.clone(),
+        base.join("../radio_stations"),
+        base.join("../../radio_stations"),
+        base.join("../../../radio_stations"),
+    ];
+    // Worktree junctions (e.g. Play/server/radio_stations -> .worktrees/branch/radio_stations)
+    // often only contain README.txt while the main repo root holds the real MP3 tracks.
+    if let Ok(real_primary) = std::fs::canonicalize(&primary) {
+        let mut cursor = real_primary.as_path();
+        for _ in 0..4 {
+            let Some(parent) = cursor.parent() else {
+                break;
+            };
+            let sibling = parent.join("radio_stations");
+            if sibling != real_primary {
+                candidates.push(sibling);
+            }
+            cursor = parent;
+        }
+    }
+    if let Some(populated) = candidates
+        .iter()
+        .find(|p| p.is_dir() && dir_has_station_audio(p))
+    {
+        return populated.clone();
+    }
+    if let Some(existing) = candidates.into_iter().find(|p| p.is_dir()) {
+        return existing;
     }
     primary
 }
@@ -2004,5 +2058,25 @@ mod tests {
             (14..=17).contains(&count),
             "expected ~15 frames in 600 ms (25.0 Hz exact), got {count}"
         );
+    }
+
+    #[test]
+    fn resolve_radio_stations_dir_skips_empty_worktree_dir_for_populated_parent() {
+        let root = std::env::temp_dir().join(format!("sector0_radio_resolve_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let parent_tracks = root.join("radio_stations/88.0");
+        let worktree = root.join(".worktrees/branch");
+        let empty_wt = worktree.join("radio_stations/88.0");
+        std::fs::create_dir_all(&parent_tracks).expect("parent dir");
+        std::fs::create_dir_all(&empty_wt).expect("worktree dir");
+        std::fs::write(empty_wt.join("README.txt"), "empty").expect("readme");
+        std::fs::write(parent_tracks.join("track.mp3"), [0_u8; 4]).expect("mp3");
+
+        let resolved = resolve_radio_stations_dir(&worktree);
+        assert_eq!(
+            std::fs::canonicalize(&resolved).expect("canon resolved"),
+            std::fs::canonicalize(root.join("radio_stations")).expect("canon parent")
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

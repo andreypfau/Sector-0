@@ -16,7 +16,7 @@ use mcrs_minecraft_client_jar::{Directory, Progress, RELEASE, candidates, locate
 use mcrs_minecraft_console::{ConsolePlugin, log_console_answers};
 use mcrs_minecraft_engine_server::{
     DimensionWorldsPlugin, EmptyForwardingSecret, ForwardingSecret, NetworkCompressionThreshold,
-    ServerCorePlugin, ServerNetworkPlugin, ShutdownRequest,
+    ServerCorePlugin, ServerNetworkPlugin, ServerProfile, ShutdownRequest,
 };
 use mcrs_minecraft_engine_shared::{
     BANLIST_FILE, BanList, OPS_FILE, OpList, WHITELIST_FILE, Whitelist,
@@ -134,6 +134,7 @@ fn serve() -> AppExit {
         worlds: DimensionWorldsPlugin {
             world,
             ops,
+            default_op_level: default_op_level_from_env(),
             seed: settings.world_seed,
             preset,
             default_game_mode: settings.default_game_mode,
@@ -264,6 +265,13 @@ fn network(settings: &ServerSettings) -> Result<ServerNetworkPlugin, EmptyForwar
         .forwarding
         .then(|| ForwardingSecret::new(&settings.forwarding_secret))
         .transpose()?;
+    let profile = resolve_server_profile(
+        std::env::var("MCRS_SERVER_PROFILE").ok().as_deref(),
+        bind_address.ip().is_loopback(),
+        std::env::var_os("SECTOR0_QA_LOCAL").is_some(),
+        forwarding.is_some(),
+        Path::new(OPS_FILE).exists(),
+    );
     Ok(ServerNetworkPlugin {
         bind_address,
         announce_on_lan: settings.lan_announce,
@@ -276,6 +284,7 @@ fn network(settings: &ServerSettings) -> Result<ServerNetworkPlugin, EmptyForwar
         enable_status: settings.enable_status,
         whitelist: Whitelist::read(Path::new(WHITELIST_FILE)),
         banlist: BanList::read(Path::new(BANLIST_FILE)),
+        profile,
         forwarding,
         proxy_upstreams: settings.proxy_upstreams.clone(),
         ..defaults
@@ -301,6 +310,47 @@ fn english() -> Language {
         bevy_log::warn!(%error, "the console writes translation keys, not English");
         Language::default()
     })
+}
+
+fn default_op_level_from_env() -> u8 {
+    parse_default_op_level(std::env::var("MCRS_DEFAULT_OP_LEVEL").ok().as_deref())
+}
+
+fn parse_default_op_level(raw: Option<&str>) -> u8 {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return 0;
+    };
+    match raw.parse::<u8>() {
+        Ok(level) => level.min(4),
+        Err(_) => {
+            bevy_log::warn!(value = %raw, "invalid MCRS_DEFAULT_OP_LEVEL; using 0");
+            0
+        }
+    }
+}
+
+fn resolve_server_profile(
+    env_profile: Option<&str>,
+    loopback_bind: bool,
+    qa_local: bool,
+    forwarding: bool,
+    has_ops_file: bool,
+) -> ServerProfile {
+    if let Some(raw) = env_profile.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw.eq_ignore_ascii_case("local") {
+            return ServerProfile::Local;
+        }
+        if raw.eq_ignore_ascii_case("public") {
+            return ServerProfile::Public;
+        }
+        bevy_log::warn!(value = %raw, "invalid MCRS_SERVER_PROFILE; expected local or public");
+    }
+    // Loopback auto-op only affects 127.0.0.1 / ::1 clients and never remote peers.
+    if !forwarding && (loopback_bind || qa_local || !has_ops_file) {
+        ServerProfile::Local
+    } else {
+        ServerProfile::Public
+    }
 }
 
 fn log_filter(rust_log: Option<&str>) -> String {
@@ -360,5 +410,38 @@ async fn shutdown_signal() {
     if let Err(error) = tokio::signal::ctrl_c().await {
         bevy_log::error!("Ctrl+C is not handled: {error}");
         std::future::pending::<()>().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_profile_enables_loopback_ops_for_local_play_and_respects_overrides() {
+        assert_eq!(
+            resolve_server_profile(None, true, false, false, true),
+            ServerProfile::Local
+        );
+        assert_eq!(
+            resolve_server_profile(None, false, false, false, false),
+            ServerProfile::Local
+        );
+        assert_eq!(
+            resolve_server_profile(None, false, false, true, false),
+            ServerProfile::Public
+        );
+        assert_eq!(
+            resolve_server_profile(Some("public"), true, true, false, false),
+            ServerProfile::Public
+        );
+        assert_eq!(
+            resolve_server_profile(Some("local"), false, false, true, true),
+            ServerProfile::Local
+        );
+        assert_eq!(parse_default_op_level(None), 0);
+        assert_eq!(parse_default_op_level(Some("2")), 2);
+        assert_eq!(parse_default_op_level(Some("9")), 4);
+        assert_eq!(parse_default_op_level(Some("bad")), 0);
     }
 }

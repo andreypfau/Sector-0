@@ -4,6 +4,7 @@ mod listener;
 mod output;
 mod propagation;
 pub mod qa_mix;
+mod radio_stream;
 mod steps;
 mod weather;
 
@@ -16,9 +17,9 @@ use std::sync::{Arc, Mutex};
 
 use bevy::prelude::*;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle, StaticSoundSettings};
+use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle};
 use kira::{
-    AudioManager, AudioManagerSettings, Decibels, DefaultBackend, Frame, PlaybackRate, Tween,
+    AudioManager, AudioManagerSettings, Decibels, DefaultBackend, PlaybackRate, Tween,
 };
 use mcrs_minecraft_client_world::joined_game::JoinedGame;
 use sector0_data::vehicle::{ChassisKind, EngineKind, NationId};
@@ -472,6 +473,7 @@ struct KiraAudioState(Mutex<KiraAudioInner>);
 struct KiraAudioInner {
     manager: Option<AudioManager<DefaultBackend>>,
     room: Option<environment::Bus>,
+    radio_pcm: Option<radio_stream::RadioPcmHandle>,
     sounds_root: PathBuf,
     cache: HashMap<String, StaticSoundData>,
     local_loops: Option<VehicleLoopHandles>,
@@ -543,6 +545,7 @@ impl Plugin for Sector0AudioPlugin {
             .insert_resource(KiraAudioState(Mutex::new(KiraAudioInner {
                 manager,
                 room,
+                radio_pcm: None,
                 sounds_root: self.sounds_root.clone(),
                 cache: HashMap::new(),
                 local_loops: None,
@@ -1631,29 +1634,23 @@ fn drain_sound_requests(
         if pcm.samples.is_empty() {
             continue;
         }
-        let frames: Arc<[Frame]> = pcm
-            .samples
-            .iter()
-            .map(|&s| Frame::from_mono(f32::from(s) / 32768.0))
-            .collect();
-        let data = StaticSoundData {
-            sample_rate: pcm.sample_rate_hz.max(u32::from(AUDIO_SAMPLE_RATE_HZ)),
-            frames,
-            settings: StaticSoundSettings::new().volume(Decibels(linear_gain_to_db(pcm.gain))),
-            slice: None,
-        };
         let count = pcm.samples.len() as u64;
-        match audio.manager.as_mut().map(|mgr| mgr.play(data)) {
-            Some(Ok(_)) => {
-                metrics.pcm_submitted = metrics.pcm_submitted.saturating_add(count);
-                metrics.sounds_played_total = metrics.sounds_played_total.saturating_add(1);
-            }
-            other => {
-                metrics.pcm_skipped = metrics.pcm_skipped.saturating_add(count);
-                if let Some(Err(err)) = other {
+        if audio.radio_pcm.is_none()
+            && let Some(mgr) = audio.manager.as_mut()
+        {
+            match mgr.play(radio_stream::RadioPcmStreamData) {
+                Ok(handle) => audio.radio_pcm = Some(handle),
+                Err(err) => {
                     metrics.last_error = Some(err.to_string());
                 }
             }
+        }
+        if let Some(stream) = audio.radio_pcm.as_ref() {
+            stream.push(&pcm.samples, pcm.sample_rate_hz, pcm.gain);
+            metrics.pcm_submitted = metrics.pcm_submitted.saturating_add(count);
+            metrics.sounds_played_total = metrics.sounds_played_total.saturating_add(1);
+        } else {
+            metrics.pcm_skipped = metrics.pcm_skipped.saturating_add(count);
         }
     }
 }
