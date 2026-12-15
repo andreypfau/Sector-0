@@ -417,6 +417,14 @@ impl Rig {
         approach(&mut p.airborne, f32::from(air_now), dt, 16.0);
         p.vy_mps = vy.clamp(-30.0, 20.0);
         approach(&mut p.landing_01, 0.0, dt, 7.5);
+        p.operator.grenade_throw = if p.action == sector0_protocol::messages::BODY_ACTION_ITEM_THROW
+        {
+            (1.0 - p.progress).clamp(0.0, 1.0)
+        } else {
+            (p.operator.grenade_throw - dt * 3.0).max(0.0)
+        };
+        p.operator.grenade_underhand =
+            p.action == sector0_protocol::messages::BODY_ACTION_GRENADE_WINDUP_UNDERHAND;
         approach(&mut p.pitch, -motion.current.pitch.to_radians(), dt, 30.);
         let interrupted = p.kick >= 0.99;
         if interrupted {

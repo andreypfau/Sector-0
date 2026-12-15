@@ -244,6 +244,11 @@ pub(super) fn animate(
     );
     p.operator
         .advance(device, world.peer_uav_visuals.get(&id), dt);
+    p.operator.grenade_pin = inf.grenade_pin_pulled;
+    p.operator.grenade_cook = inf.grenade_cooking;
+    p.operator.grenade_underhand = inf.grenade_underhand;
+    p.operator.grenade_throw = (inf.grenade_throw_anim_s / 0.34).clamp(0.0, 1.0);
+    p.operator.grenade_cook_t = inf.grenade_cook_elapsed_s;
     if let Some((_, progress)) = uav.as_deref().and_then(|u| u.camera_press) {
         p.operator.press = progress;
     }
@@ -352,12 +357,7 @@ pub(super) fn extract(
     } else if let Some(item) = pose.item {
         format!("item:{}", item.kind.id())
     } else if let Some(device) = pose.operator.held {
-        let prefix = if device.folder() == "uav" {
-            "uav"
-        } else {
-            "equip"
-        };
-        format!("{prefix}:{}", device.id())
+        format!("{}:{}", device.geo_prefix(), device.id())
     } else if let Some(inf) = main.get_resource::<InfantryControlState>()
         && let Some(held) = active_weapon_state(world, inf)
         && let Some(spec) = main

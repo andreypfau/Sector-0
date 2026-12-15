@@ -453,6 +453,11 @@ pub(super) fn extract_viewmodel_state(
     {
         carry.press = progress;
     }
+    carry.grenade_pin = inf.grenade_pin_pulled;
+    carry.grenade_cook = inf.grenade_cooking;
+    carry.grenade_underhand = inf.grenade_underhand;
+    carry.grenade_throw = (inf.grenade_throw_anim_s / 0.34).clamp(0.0, 1.0);
+    carry.grenade_cook_t = inf.grenade_cook_elapsed_s;
     if let Some(device) = carry.held
         && inf.using.is_none()
         && inf.parkour.is_none()
@@ -1861,19 +1866,25 @@ fn draw_viewmodel_1p(
     // Each draw entry: (key, model_mat, tint_emissive, flags)
     let mut draw_list: Vec<(String, Mat4, [f32; 4], [f32; 4])> =
         Vec::with_capacity(MAX_VIEWMODEL_DRAWS);
-    draw_list.push((
-        wkey.clone(),
-        weapon_model,
-        [1.0, 1.0, 1.0, 0.0],
-        tray.map_or([1.0, 0.0, highlight, 0.0], |(t, _)| {
-            let hide = if t.installed(0) {
-                0.
-            } else {
-                -((t.catalog.battery_bone + 1) as f32)
-            };
-            [1., -1., hide, 0.]
-        }),
-    ));
+    let hide_thrown_grenade = extracted
+        .0
+        .display
+        .is_some_and(|(d, _, _, c)| d.is_grenade() && c.grenade_throw > 0.15 && c.grenade_throw < 0.88);
+    if !hide_thrown_grenade {
+        draw_list.push((
+            wkey.clone(),
+            weapon_model,
+            [1.0, 1.0, 1.0, 0.0],
+            tray.map_or([1.0, 0.0, highlight, 0.0], |(t, _)| {
+                let hide = if t.installed(0) {
+                    0.
+                } else {
+                    -((t.catalog.battery_bone + 1) as f32)
+                };
+                [1., -1., hide, 0.]
+            }),
+        ));
+    }
     if let Some((t, l)) = tray {
         for (i, c) in t.catalog.items.iter().enumerate() {
             let key = if i == 0 {
@@ -2107,7 +2118,15 @@ fn draw_viewmodel_1p(
         let mut verts = Vec::with_capacity(128);
         let mut indices = Vec::with_capacity(256);
         let arm_w = if player_slim == Some(true) { 0.056 } else { 0.064 };
+        // One-handed items (radio, grenades at rest, small medical/provisions/attachments)
+        // only draw the right arm — left hand only joins for two-handed items or grenade pin-pull/cook.
+        let show_left = extracted.0.display.map_or(true, |(d, _, _, carry)| {
+            !d.is_one_handed() || (d.is_grenade() && (carry.grenade_pin || carry.grenade_cook))
+        });
         for (side, hand) in [(1., right), (-1., left)] {
+            if side < 0. && !show_left {
+                continue;
+            }
             let shoulder = Vec3::new(0.26 * side, -0.36, 0.04);
             let pole = shoulder + Vec3::new(side * 0.25, -0.32, 0.);
             let elbow = solve_two_bone_ik(shoulder, hand, pole, 0.28, 0.28);

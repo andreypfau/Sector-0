@@ -1263,6 +1263,38 @@ pub fn poll_infantry_controls(
         }
     }
 
+    // Cancel an uncooked pin-pull cleanly on focus loss, menu open, vehicle entry, or death.
+    if (!interactive || !focused || local_dead || incapacitated) && inf.grenade_pin_pulled {
+        if !inf.grenade_cooking
+            && let Some(gid) = inf.grenade_held_id.clone()
+            && let Some((ptf, _)) = player_info
+            && let Some(mut conn) = world.connections.iter_mut().next()
+        {
+            let dir = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch()).normalize_or_zero();
+            let eye = DVec3::new(
+                ptf.translation.x,
+                ptf.translation.y + 1.62 + f64::from(inf.smooth_eye_offset_m),
+                ptf.translation.z,
+            );
+            let _ = send_sector0_client_message(
+                &mut conn,
+                &ClientMessage::ThrowGrenade(ThrowGrenadeMsg {
+                    grenade_id: gid,
+                    action: 4, // CancelPinPull
+                    eye_pos: [eye.x, eye.y, eye.z],
+                    throw_dir: [dir.x, dir.y, dir.z],
+                }),
+            );
+        }
+        if !inf.grenade_cooking || local_dead || incapacitated {
+            inf.grenade_pin_pulled = false;
+            inf.grenade_cooking = false;
+            inf.grenade_underhand = false;
+            inf.grenade_held_id = None;
+            inf.grenade_slot = None;
+        }
+    }
+
     // Interactive keyboard & mouse actions when cursor is locked on foot.
     if interactive && let Some(mut conn) = world.connections.iter_mut().next() {
         // Prone toggle (`Z`), Stand-up from prone (`Space`), and Crouch / Rise-to-crouch (`LShift`).
@@ -1462,12 +1494,80 @@ pub fn poll_infantry_controls(
             });
         }
 
-        // Frag grenade pin-pull (`N` press -> action 0) and high throw (`N` release -> action 2).
-        // Avoids `KeyT` (mcrs Chat) and satisfies server `HandGrenadePhase::PinPulled` state machine.
-        if keys.just_pressed(KeyCode::KeyN)
-            && !inf.grenade_pin_pulled
+        if inf.grenade_throw_anim_s > 0.0 {
+            inf.grenade_throw_anim_s = (inf.grenade_throw_anim_s - dt).max(0.0);
+        }
+        if inf.grenade_cooking {
+            inf.grenade_cook_elapsed_s = (inf.grenade_cook_elapsed_s + dt).min(5.0);
+        } else {
+            inf.grenade_cook_elapsed_s = 0.0;
+        }
+        let held_grenade = item.and_then(|(slot, _, id)| {
+            matches!(id, "m67_frag_grenade" | "f1_frag_grenade").then_some((slot, id))
+        });
+        let shift_held_g = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+        // Cancel pin-pull cleanly if player switches hotbar slot or drops the grenade before cooking.
+        if inf.grenade_pin_pulled
+            && !inf.grenade_cooking
+            && inf.grenade_slot.is_some()
+            && held_grenade.map(|(s, _)| s) != inf.grenade_slot
+        {
+            if let Some((ptf, _)) = player_info
+                && let Some(gid) = inf.grenade_held_id.clone()
+            {
+                let dir = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch()).normalize_or_zero();
+                let eye = DVec3::new(
+                    ptf.translation.x,
+                    ptf.translation.y + 1.62 + f64::from(inf.smooth_eye_offset_m),
+                    ptf.translation.z,
+                );
+                let _ = send_sector0_client_message(
+                    &mut conn,
+                    &ClientMessage::ThrowGrenade(ThrowGrenadeMsg {
+                        grenade_id: gid,
+                        action: 4, // CancelPinPull
+                        eye_pos: [eye.x, eye.y, eye.z],
+                        throw_dir: [dir.x, dir.y, dir.z],
+                    }),
+                );
+            }
+            inf.grenade_pin_pulled = false;
+            inf.grenade_cooking = false;
+            inf.grenade_underhand = false;
+            inf.grenade_held_id = None;
+            inf.grenade_slot = None;
+        }
+
+        // Frag grenade controls for BOTH M67 & F-1:
+        // - Held in hotbar: LMB press = pin-pull (overhand), RMB press = pin-pull (underhand) or cook if already pulled,
+        //   R = cook while pin-pulled, release LMB/RMB = throw (Shift forces underhand).
+        // - Quick-throw `KeyN` fallback when holding/carrying a grenade (server validates ownership).
+        let want_pin_lmb = held_grenade.is_some() && buttons.just_pressed(MouseButton::Left);
+        let want_pin_rmb = held_grenade.is_some() && buttons.just_pressed(MouseButton::Right);
+        let want_pin_key = keys.just_pressed(KeyCode::KeyN);
+        let want_cook = inf.grenade_pin_pulled
+            && !inf.grenade_cooking
+            && (keys.just_pressed(KeyCode::KeyR)
+                || (held_grenade.is_some()
+                    && ((buttons.pressed(MouseButton::Left) && buttons.just_pressed(MouseButton::Right))
+                        || (buttons.pressed(MouseButton::Right) && buttons.just_pressed(MouseButton::Left)))));
+        let want_throw = inf.grenade_pin_pulled
+            && (keys.just_released(KeyCode::KeyN)
+                || (inf.grenade_slot.is_some()
+                    && (buttons.just_released(MouseButton::Left)
+                        || buttons.just_released(MouseButton::Right))
+                    && !buttons.pressed(MouseButton::Left)
+                    && !buttons.pressed(MouseButton::Right)));
+
+        if !inf.grenade_pin_pulled
+            && (want_pin_lmb || want_pin_rmb || want_pin_key)
             && let Some((ptf, _)) = player_info
         {
+            let (slot_opt, gid) = if let Some((slot, id)) = held_grenade {
+                (Some(slot), id.to_owned())
+            } else {
+                (None, "m67_frag_grenade".to_owned())
+            };
             let dir = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch()).normalize_or_zero();
             let eye = DVec3::new(
                 ptf.translation.x,
@@ -1477,19 +1577,21 @@ pub fn poll_infantry_controls(
             let _ = send_sector0_client_message(
                 &mut conn,
                 &ClientMessage::ThrowGrenade(ThrowGrenadeMsg {
-                    grenade_id: "m67_frag_grenade".to_owned(),
-                    action: 0, // StartPinPull
+                    grenade_id: gid.clone(),
+                    action: 0, // StartPinPull (server broadcasts GrenadeEvent(0) -> single pin_pull.ogg)
                     eye_pos: [eye.x, eye.y, eye.z],
                     throw_dir: [dir.x, dir.y, dir.z],
                 }),
             );
             inf.grenade_pin_pulled = true;
-            sound_requests.write(PlaySoundRequest {
-                relative_path: "grenade/pin_pull.ogg".to_owned(),
-            });
-        } else if keys.just_released(KeyCode::KeyN)
-            && inf.grenade_pin_pulled
+            inf.grenade_cooking = false;
+            inf.grenade_underhand = want_pin_rmb || shift_held_g;
+            inf.grenade_held_id = Some(gid);
+            inf.grenade_slot = slot_opt;
+            inf.grenade_cook_elapsed_s = 0.0;
+        } else if want_cook
             && let Some((ptf, _)) = player_info
+            && let Some(gid) = inf.grenade_held_id.clone()
         {
             let dir = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch()).normalize_or_zero();
             let eye = DVec3::new(
@@ -1500,13 +1602,40 @@ pub fn poll_infantry_controls(
             let _ = send_sector0_client_message(
                 &mut conn,
                 &ClientMessage::ThrowGrenade(ThrowGrenadeMsg {
-                    grenade_id: "m67_frag_grenade".to_owned(),
-                    action: 2, // ThrowHigh
+                    grenade_id: gid,
+                    action: 1, // StartCook (spoon pop)
+                    eye_pos: [eye.x, eye.y, eye.z],
+                    throw_dir: [dir.x, dir.y, dir.z],
+                }),
+            );
+            inf.grenade_cooking = true;
+            inf.grenade_cook_elapsed_s = 0.0;
+        } else if want_throw
+            && let Some((ptf, _)) = player_info
+            && let Some(gid) = inf.grenade_held_id.clone()
+        {
+            let dir = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch()).normalize_or_zero();
+            let eye = DVec3::new(
+                ptf.translation.x,
+                ptf.translation.y + 1.62 + f64::from(inf.smooth_eye_offset_m),
+                ptf.translation.z,
+            );
+            let underhand = inf.grenade_underhand || shift_held_g;
+            let _ = send_sector0_client_message(
+                &mut conn,
+                &ClientMessage::ThrowGrenade(ThrowGrenadeMsg {
+                    grenade_id: gid,
+                    action: if underhand { 3 } else { 2 }, // ThrowUnderhand / ThrowHigh
                     eye_pos: [eye.x, eye.y, eye.z],
                     throw_dir: [dir.x, dir.y, dir.z],
                 }),
             );
             inf.grenade_pin_pulled = false;
+            inf.grenade_cooking = false;
+            inf.grenade_underhand = underhand;
+            inf.grenade_held_id = None;
+            inf.grenade_slot = None;
+            inf.grenade_throw_anim_s = 0.34;
         }
 
         // Weapon actions when holding a firearm.
@@ -2106,6 +2235,13 @@ pub fn handle_infantry_server_events(
             ServerMessage::GrenadeEvent(g) if g.event_kind == 4 => {
                 // Frag detonation!
                 vfx.spawn_explosion(g.pos, 3.2, Some(&mut lights), Some(&mut decals));
+            }
+            ServerMessage::GrenadeEvent(g) if g.event_kind == 6 => {
+                if inf.grenade_pin_pulled && !inf.grenade_cooking {
+                    inf.grenade_pin_pulled = false;
+                    inf.grenade_held_id = None;
+                    inf.grenade_slot = None;
+                }
             }
             ServerMessage::PlayerCombatFlinch(fl) if fl.strength_01.is_finite() => {
                 let s = fl.strength_01.clamp(0.0, 1.0);

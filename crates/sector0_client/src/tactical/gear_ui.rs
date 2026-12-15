@@ -468,7 +468,7 @@ pub fn poll_gear_ui_controls(
     let model = guard
         .uav
         .held_model
-        .or_else(|| guard.uav.held_display.map(|d| d.id()));
+        .or_else(|| guard.uav.held_display.filter(|d| d.is_benchable()).map(|d| d.id()));
     if let Some(mut view) = gear_ui.bench {
         let close =
             keys.clear_just_pressed(KeyCode::Escape) || keys.clear_just_pressed(KeyCode::KeyC);

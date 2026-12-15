@@ -82,7 +82,12 @@ pub(super) fn carrying_device(
     let pivot = body[2].w_axis.truncate();
     let q = Quat::from_mat4(&body[3]) * Quat::from_rotation_x(p.pitch.clamp(-0.5, 0.5) * 0.36);
     let tilt = Mat4::from_rotation_translation(q, pivot - q * pivot);
+    let two_handed = !device.is_one_handed()
+        || (device.is_grenade() && (p.operator.grenade_pin || p.operator.grenade_cook));
     for (side, wrist, index) in [(1., right, 5), (-1., left, 8)] {
+        if side < 0. && !two_handed && p.operator.worn <= 0. {
+            continue;
+        }
         let shoulder = pivot + Vec3::X * side * if slim { 0.33 } else { 0.37 };
         let mut tip = tilt.transform_point3(wrist);
         if side < 0. && p.operator.worn > 0. {
@@ -107,9 +112,17 @@ pub(super) fn carrying_device(
         Mat4::from_translation(Vec3::Y * lift) * turn
     });
     let wall = fit_core(&mut body, base_motion(p, slim), p.roll.is_some());
+    let hide_thrown = device.is_grenade()
+        && p.operator.grenade_throw > 0.15
+        && p.operator.grenade_throw < 0.88;
+    let prop_scale = if hide_thrown {
+        0.0
+    } else {
+        device.world_scale_fix()
+    };
     (
         body,
-        wall * turn * tilt * base * Mat4::from_scale(Vec3::splat(0.5)),
+        wall * turn * tilt * base * Mat4::from_scale(Vec3::splat(prop_scale)),
     )
 }
 

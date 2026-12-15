@@ -204,8 +204,10 @@ pub(crate) fn poll_world_block_interact(
     let held_item_id = guard.held_sector0_item_id();
     let target = target_q.iter().next().and_then(|t| t.0);
 
+    let holding_grenade = matches!(held_item_id, Some("m67_frag_grenade" | "f1_frag_grenade"));
+
     // 1. Unarmed / non-firearm LMB punch / swing animation (1P + 3P broadcast).
-    if !active_weapon && buttons.just_pressed(MouseButton::Left) {
+    if !active_weapon && !holding_grenade && buttons.just_pressed(MouseButton::Left) {
         inf.punch_swing_s = PUNCH_SWING_DUR_S;
         let event_kind = match target {
             Some(Target::Entity(_)) => MOVEMENT_EVENT_PUNCH_HIT,

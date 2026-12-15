@@ -2031,55 +2031,85 @@ pub(crate) fn process_weapon_client_packets(
                     &mut med_damage,
                 );
             }
-            ClientMessage::ThrowGrenade(req) => match req.action {
-                0 => trigger_synced_item_body_action(
-                    sender_entity,
-                    &mut players,
-                    BODY_ACTION_GRENADE_PIN,
-                    0.40,
-                ),
-                1 => {
-                    let cook_dur =
-                        if req.grenade_id == crate::equipment_items::ITEM_ID_F1_FRAG_GRENADE {
-                            3.80
-                        } else {
-                            4.20
-                        };
-                    if let Ok((_, _, _, _, _, med, posture, occ, _, _, mut runtime, _)) =
-                        players.get_mut(sender_entity)
-                        && med.0.life_state == LifeState::Alive
-                        && !posture.is_immobilized()
-                        && occ.is_none()
-                    {
-                        let kind =
-                            if runtime.active_action_kind == BODY_ACTION_GRENADE_WINDUP_UNDERHAND {
-                                BODY_ACTION_GRENADE_WINDUP_UNDERHAND
+            ClientMessage::ThrowGrenade(req) => {
+                // Verify player owns the grenade before syncing 3P pin/cook/throw body actions.
+                let owns_grenade = matches!(
+                    req.grenade_id.as_str(),
+                    crate::equipment_items::ITEM_ID_M67_FRAG_GRENADE
+                        | crate::equipment_items::ITEM_ID_F1_FRAG_GRENADE
+                ) && players.get(sender_entity).is_ok_and(
+                    |(_, _, _, _, _, _, _, _, slots, _, _, _)| {
+                        slots.is_some_and(|s| {
+                            (0..41).any(|idx| {
+                                s.get(idx)
+                                    .and_then(|st| inv.custom_data.get(st).ok())
+                                    .and_then(
+                                        crate::equipment_items::stack_equipment_id_from_custom_data,
+                                    )
+                                    == Some(req.grenade_id.as_str())
+                            })
+                        })
+                    },
+                );
+                match req.action {
+                    0 if owns_grenade => trigger_synced_item_body_action(
+                        sender_entity,
+                        &mut players,
+                        BODY_ACTION_GRENADE_PIN,
+                        0.40,
+                    ),
+                    1 if owns_grenade => {
+                        let cook_dur =
+                            if req.grenade_id == crate::equipment_items::ITEM_ID_F1_FRAG_GRENADE {
+                                3.80
                             } else {
-                                BODY_ACTION_GRENADE_COOK
+                                4.20
                             };
-                        runtime.start_body_action(kind, cook_dur);
+                        if let Ok((_, _, _, _, _, med, posture, occ, _, _, mut runtime, _)) =
+                            players.get_mut(sender_entity)
+                            && med.0.life_state == LifeState::Alive
+                            && !posture.is_immobilized()
+                            && occ.is_none()
+                        {
+                            let kind =
+                                if runtime.active_action_kind
+                                    == BODY_ACTION_GRENADE_WINDUP_UNDERHAND
+                                {
+                                    BODY_ACTION_GRENADE_WINDUP_UNDERHAND
+                                } else {
+                                    BODY_ACTION_GRENADE_COOK
+                                };
+                            runtime.start_body_action(kind, cook_dur);
+                        }
                     }
-                }
-                2 | 3 => {
-                    let underhand = req.action == 3;
-                    if let Ok((_, _, _, _, _, med, posture, occ, _, _, mut runtime, _)) =
-                        players.get_mut(sender_entity)
-                        && med.0.life_state == LifeState::Alive
-                        && !posture.is_immobilized()
-                        && occ.is_none()
-                    {
-                        runtime.start_body_action(BODY_ACTION_ITEM_THROW, 0.32);
-                        runtime.throw_underhand = underhand;
+                    2 | 3 => {
+                        let underhand = req.action == 3;
+                        if let Ok((_, _, _, _, _, med, posture, occ, _, _, mut runtime, _)) =
+                            players.get_mut(sender_entity)
+                            && med.0.life_state == LifeState::Alive
+                            && !posture.is_immobilized()
+                            && occ.is_none()
+                            && (owns_grenade
+                                || matches!(
+                                    runtime.active_action_kind,
+                                    BODY_ACTION_GRENADE_PIN
+                                        | BODY_ACTION_GRENADE_COOK
+                                        | BODY_ACTION_GRENADE_WINDUP_UNDERHAND
+                                ))
+                        {
+                            runtime.start_body_action(BODY_ACTION_ITEM_THROW, 0.32);
+                            runtime.throw_underhand = underhand;
+                        }
                     }
+                    4 => trigger_synced_item_body_action(
+                        sender_entity,
+                        &mut players,
+                        BODY_ACTION_NONE,
+                        0.0,
+                    ),
+                    _ => {}
                 }
-                4 => trigger_synced_item_body_action(
-                    sender_entity,
-                    &mut players,
-                    BODY_ACTION_NONE,
-                    0.0,
-                ),
-                _ => {}
-            },
+            }
             ClientMessage::UavEquipmentAction(req) => {
                 let act = match req.action {
                     0 | 2 => Some((BODY_ACTION_ITEM_THROW, 0.65)),

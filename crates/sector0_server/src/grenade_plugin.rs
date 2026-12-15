@@ -39,7 +39,7 @@ use crate::equipment_items::{
 };
 use crate::intel_plugin::TEAM_FRIENDLY;
 use crate::medical_plugin::PlayerMedical;
-use crate::net_bridge::{Sector0ClientPacket, broadcast_sector0};
+use crate::net_bridge::{Sector0ClientPacket, broadcast_sector0, send_sector0_to_player};
 use crate::vehicle_plugin::{
     NextIds, Vehicle, VehicleCatalog, VehicleOccupant, compute_vehicle_bones,
 };
@@ -150,6 +150,7 @@ pub struct HeldGrenadeState {
     pub grenade_id: String,
     pub thrower_net_id: u32,
     pub team_id: u8,
+    pub held_slot: Option<u8>,
     pub last_pos: DVec3,
     pub last_look_dir: Vec3,
     pub phase: HandGrenadePhase,
@@ -172,6 +173,7 @@ pub struct ActiveGrenade {
     pub remaining_fuze_s: f32,
     pub last_surface_normal: Vec3,
     pub resting: bool,
+    pub in_water: bool,
     pub bounce_count: u8,
 }
 
@@ -190,7 +192,11 @@ impl Plugin for Sector0GrenadePlugin {
             sub_app.init_resource::<ActiveGrenades>();
             sub_app.add_systems(
                 FixedUpdate,
-                (process_grenade_packets, step_grenades)
+                (
+                    send_existing_grenades_to_joined_players,
+                    process_grenade_packets,
+                    step_grenades,
+                )
                     .chain()
                     .in_set(TickSet::Simulate)
                     .after(crate::vehicle_plugin::step_vehicles)
@@ -474,12 +480,21 @@ fn handle_throw_grenade_packet(
                 return;
             }
             let look = throw_raw.normalize_or(Vec3::NEG_Z);
+            // Record active hotbar slot when player holds this grenade directly so slot-switch cancels PinPulled.
+            let held_slot = selected.and_then(|sel| {
+                let idx = usize::from(sel.0);
+                let stack = slots.get(idx)?;
+                let cd = ctx.custom_data.get(stack).ok()?;
+                let id = stack_equipment_id_from_custom_data(cd)?;
+                (id == canonical).then_some(sel.0)
+            });
             hands.0.insert(
                 player,
                 HeldGrenadeState {
                     grenade_id: canonical.to_owned(),
                     thrower_net_id: net_id,
                     team_id: TEAM_FRIENDLY,
+                    held_slot,
                     last_pos: player_hand_drop_pos(tf),
                     last_look_dir: look,
                     phase: HandGrenadePhase::PinPulled,
@@ -630,6 +645,7 @@ fn handle_throw_grenade_packet(
                 remaining_fuze_s,
                 last_surface_normal: Vec3::Y,
                 resting: false,
+                in_water: false,
                 bounce_count: 0,
             });
             emit_grenade_event(
@@ -688,6 +704,7 @@ fn spawn_dropped_cooked_grenade(
         remaining_fuze_s: remaining_fuze_s.max(0.0),
         last_surface_normal: Vec3::Y,
         resting: false,
+        in_water: false,
         bounce_count: 0,
     });
     emit_grenade_event(
@@ -769,37 +786,89 @@ fn detonate_grenade(
     }
 }
 
+fn send_existing_grenades_to_joined_players(
+    joined: Query<&Owner, (With<Player>, bevy_ecs::prelude::Added<Player>)>,
+    active: Res<ActiveGrenades>,
+    mut packets: MessageWriter<OutboundPlayerPacket>,
+) {
+    if active.0.is_empty() {
+        return;
+    }
+    for &Owner(session) in &joined {
+        for g in &active.0 {
+            send_sector0_to_player(
+                &mut packets,
+                session,
+                &ServerMessage::GrenadeEvent(GrenadeEventMsg {
+                    grenade_entity_id: g.id,
+                    thrower_entity_id: g.thrower_net_id,
+                    grenade_id: g.grenade_id.clone(),
+                    event_kind: GRENADE_EVENT_SPAWN_THROWN,
+                    pos: g.pos.to_array(),
+                    vel: g.vel.to_array(),
+                    normal: g.last_surface_normal.normalize_or(Vec3::Y).to_array(),
+                    remaining_fuze_s: g.remaining_fuze_s.max(0.0),
+                }),
+            );
+        }
+    }
+}
+
+type StepGrenadePlayerQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Owner,
+        &'static Transform,
+        Option<&'static PlayerMedical>,
+        Option<&'static VehicleOccupant>,
+        Option<&'static Slots>,
+        Option<&'static Selected>,
+    ),
+    With<Player>,
+>;
+
 fn step_grenades(
     mut hands: ResMut<PlayerGrenadeHands>,
     mut active: ResMut<ActiveGrenades>,
-    players: Query<(Entity, &Owner, &Transform, Option<&PlayerMedical>), With<Player>>,
+    players: StepGrenadePlayerQuery<'_, '_>,
+    custom_data: Query<&CustomData>,
     mut sim: GrenadeSimContext<'_, '_>,
 ) {
     let dt = FIXED_TICK_DT_S;
-    let sessions: Vec<PlayerSession> = players.iter().map(|(_, o, _, _)| o.0).collect();
+    let sessions: Vec<PlayerSession> = players.iter().map(|(_, o, ..)| o.0).collect();
     let view = sim.world_view.get(*sim.dimension);
 
-    // 1) Advance cooking timers and handle disconnects, incapacitation, or hand overcook.
+    // 1) Advance cooking timers and handle disconnects, slot switches, vehicle entry, or overcook.
     let hand_keys: Vec<Entity> = hands.0.keys().copied().collect();
     for p_ent in hand_keys {
         let Some(mut held) = hands.0.remove(&p_ent) else {
             continue;
         };
         let player_info = players.get(p_ent).ok();
-        let (alive, live_pos) = match player_info {
-            Some((_, owner, tf, med)) => {
+        let (alive, in_vehicle, slot_still_valid, live_pos) = match player_info {
+            Some((_, owner, tf, med, occ, slots, selected)) => {
                 held.thrower_net_id = player_network_id(owner.0) as u32;
                 let pos = player_hand_drop_pos(tf);
                 held.last_pos = pos;
                 let is_alive = med.is_none_or(|m| m.0.life_state == LifeState::Alive);
-                (is_alive, pos)
+                let slot_ok = held.held_slot.is_none_or(|req_slot| {
+                    selected.is_some_and(|sel| sel.0 == req_slot)
+                        && slots
+                            .and_then(|s| s.get(usize::from(req_slot)))
+                            .and_then(|st| custom_data.get(st).ok())
+                            .and_then(stack_equipment_id_from_custom_data)
+                            == Some(held.grenade_id.as_str())
+                });
+                (is_alive, occ.is_some(), slot_ok, pos)
             }
-            None => (false, held.last_pos),
+            None => (false, false, false, held.last_pos),
         };
 
         match held.phase {
             HandGrenadePhase::PinPulled => {
-                if alive {
+                if alive && !in_vehicle && slot_still_valid {
                     hands.0.insert(p_ent, held);
                 } else {
                     emit_grenade_event(
@@ -817,13 +886,13 @@ fn step_grenades(
                 }
             }
             HandGrenadePhase::Cooking { remaining_fuze_s } => {
-                if !alive {
+                if !alive || in_vehicle {
                     spawn_dropped_cooked_grenade(
                         &mut active,
                         &mut sim.next_ids,
                         &mut sim.packets,
                         &sessions,
-                        player_info.map(|(e, _, _, _)| e),
+                        player_info.map(|(e, ..)| e),
                         &held,
                         live_pos,
                         remaining_fuze_s,
@@ -1151,6 +1220,141 @@ struct BounceSurfaceHit {
     friction: f32,
 }
 
+fn ray_aabb_hit_with_normal(
+    origin: DVec3,
+    dir: DVec3,
+    bmin: DVec3,
+    bmax: DVec3,
+    max_dist: f64,
+) -> Option<(f64, Vec3)> {
+    let mut tmin = 0.0_f64;
+    let mut tmax = max_dist;
+    let mut hit_normal = Vec3::Y;
+    for axis in 0..3 {
+        let o = origin[axis];
+        let d = dir[axis];
+        let lo = bmin[axis];
+        let hi = bmax[axis];
+        if d.abs() < 1e-12 {
+            if o < lo || o > hi {
+                return None;
+            }
+            continue;
+        }
+        let inv = 1.0 / d;
+        let mut t1 = (lo - o) * inv;
+        let mut t2 = (hi - o) * inv;
+        let mut n = Vec3::ZERO;
+        if t1 > t2 {
+            std::mem::swap(&mut t1, &mut t2);
+            n[axis] = 1.0;
+        } else {
+            n[axis] = -1.0;
+        }
+        if t1 > tmin {
+            tmin = t1;
+            hit_normal = n;
+        }
+        tmax = tmax.min(t2);
+        if tmin > tmax {
+            return None;
+        }
+    }
+    Some((tmin, hit_normal))
+}
+
+fn is_water_voxel(dv: &DimensionView<'_>, blocks: &Blocks, pos: DVec3) -> bool {
+    let bp = BlockPos::new(
+        pos.x.floor() as i32,
+        pos.y.floor() as i32,
+        pos.z.floor() as i32,
+    );
+    let Ok(sid) = dv.block(bp) else {
+        return false;
+    };
+    let Some(owner) = blocks.0.owner(sid) else {
+        return false;
+    };
+    let name = owner.identifier.as_str();
+    name.contains("water") || name.contains("bubble_column")
+}
+
+/// Swept-sphere (`GRENADE_RADIUS_M`) sub-voxel collision query against actual `Blocks::shape`
+/// AABBs (handles stairs, slabs, fences, thin walls, corners, and passes through open doors/foliage).
+fn raycast_subvoxel_grenade(
+    dv: &DimensionView<'_>,
+    blocks: &Blocks,
+    tick_broken: &std::collections::HashSet<[i32; 3]>,
+    origin: DVec3,
+    dir: DVec3,
+    max_dist: f64,
+) -> Option<BounceSurfaceHit> {
+    let end = origin + dir * max_dist;
+    let pad = GRENADE_RADIUS_M + 0.05;
+    let min_x = (origin.x.min(end.x) - pad).floor() as i32;
+    let max_x = (origin.x.max(end.x) + pad).floor() as i32;
+    let min_y = (origin.y.min(end.y) - pad).floor() as i32;
+    let max_y = (origin.y.max(end.y) + pad).floor() as i32;
+    let min_z = (origin.z.min(end.z) - pad).floor() as i32;
+    let max_z = (origin.z.max(end.z) + pad).floor() as i32;
+    // Cap traversal volume for extreme velocities.
+    if (max_x - min_x + 1) * (max_y - min_y + 1) * (max_z - min_z + 1) > 256 {
+        return raycast_voxels(dv, blocks, Some(tick_broken), origin, dir, max_dist + GRENADE_RADIUS_M)
+            .map(|vh| {
+                let mat = block_surface_material(dv, blocks, vh.voxel);
+                BounceSurfaceHit {
+                    dist: (vh.dist - GRENADE_RADIUS_M).max(0.0),
+                    normal: vh.normal.normalize_or(Vec3::Y),
+                    restitution: mat.restitution,
+                    friction: mat.friction,
+                }
+            });
+    }
+    let r = DVec3::splat(GRENADE_RADIUS_M);
+    let mut best: Option<BounceSurfaceHit> = None;
+    for y in min_y..=max_y {
+        for z in min_z..=max_z {
+            for x in min_x..=max_x {
+                if tick_broken.contains(&[x, y, z]) {
+                    continue;
+                }
+                let bp = BlockPos::new(x, y, z);
+                let Ok(sid) = dv.block(bp) else {
+                    continue;
+                };
+                let state = blocks.0.state(sid);
+                let shapes = blocks.0.shape(state.collision_shape);
+                if shapes.is_empty() {
+                    continue;
+                }
+                let cell = DVec3::new(f64::from(x), f64::from(y), f64::from(z));
+                let mut cell_hit: Option<(f64, Vec3)> = None;
+                for shape in shapes {
+                    let bmin = cell + DVec3::from_array(shape.min.to_array().map(f64::from)) - r;
+                    let bmax = cell + DVec3::from_array(shape.max.to_array().map(f64::from)) + r;
+                    if let Some((t, n)) = ray_aabb_hit_with_normal(origin, dir, bmin, bmax, max_dist)
+                        && cell_hit.is_none_or(|(bt, _)| t < bt)
+                    {
+                        cell_hit = Some((t, n));
+                    }
+                }
+                if let Some((t, n)) = cell_hit
+                    && best.as_ref().is_none_or(|b| t < b.dist)
+                {
+                    let mat = block_surface_material(dv, blocks, [x, y, z]);
+                    best = Some(BounceSurfaceHit {
+                        dist: t,
+                        normal: n,
+                        restitution: mat.restitution,
+                        friction: mat.friction,
+                    });
+                }
+            }
+        }
+    }
+    best
+}
+
 #[allow(clippy::too_many_arguments)]
 fn step_active_grenade_kinematics(
     g: &mut ActiveGrenade,
@@ -1168,21 +1372,35 @@ fn step_active_grenade_kinematics(
     sessions: &[PlayerSession],
     packets: &mut MessageWriter<OutboundPlayerPacket>,
 ) {
+    // Check water immersion (strong hydrodynamic drag + sinking buoyancy + entry splash event).
+    let water_now = view
+        .zip(blocks)
+        .is_some_and(|(dv, b)| is_water_voxel(dv, b, g.pos));
+    if water_now && !g.in_water {
+        g.in_water = true;
+        g.vel *= 0.36;
+        g.vel.y = g.vel.y.max(-2.6);
+        emit_grenade_event(
+            packets,
+            sessions,
+            g.id,
+            g.thrower_net_id,
+            &g.grenade_id,
+            GRENADE_EVENT_BOUNCE,
+            g.pos,
+            g.vel,
+            Vec3::Y,
+            g.remaining_fuze_s,
+        );
+    } else if !water_now {
+        g.in_water = false;
+    }
+
     if g.resting {
-        let supported = view.zip(blocks).is_some_and(|(dv, b)| {
-            raycast_voxels(dv, b, Some(tick_broken), g.pos, DVec3::NEG_Y, 0.14).is_some()
+        let support_hit = view.zip(blocks).and_then(|(dv, b)| {
+            raycast_subvoxel_grenade(dv, b, tick_broken, g.pos, DVec3::NEG_Y, 0.08)
         });
-        if supported {
-            let mat = view
-                .zip(blocks)
-                .and_then(|(dv, b)| {
-                    raycast_voxels(dv, b, Some(tick_broken), g.pos, DVec3::NEG_Y, 0.14)
-                        .map(|h| block_surface_material(dv, b, h.voxel))
-                })
-                .unwrap_or(GrenadeSurfaceMaterial {
-                    restitution: GRENADE_RESTITUTION,
-                    friction: GRENADE_FRICTION_HARD,
-                });
+        if let Some(mat) = support_hit {
             // Realistic ribbed cast-iron rolling friction + Coulomb stop so grenades settle cleanly.
             let damp = (1.0 - mat.friction * 0.65).clamp(0.25, 0.85);
             g.vel.x *= damp;
@@ -1202,17 +1420,20 @@ fn step_active_grenade_kinematics(
         }
     }
 
+    let eff_drag = if g.in_water { drag_coeff.max(5.8) } else { drag_coeff };
+    let eff_grav = if g.in_water { 3.2_f32 } else { GRENADE_GRAVITY_MPS2 };
+
     let mut rem_dt = dt;
     for _ in 0..3 {
         if rem_dt <= 1e-5 {
             break;
         }
         let speed = g.vel.length();
-        let drag = -drag_coeff * speed * g.vel;
+        let drag = -eff_drag * speed * g.vel;
         let accel = if g.resting {
             drag
         } else {
-            drag + Vec3::new(0.0, -GRENADE_GRAVITY_MPS2, 0.0)
+            drag + Vec3::new(0.0, -eff_grav, 0.0)
         };
 
         let avg_vel = g.vel + accel * (0.5 * rem_dt);
@@ -1223,31 +1444,27 @@ fn step_active_grenade_kinematics(
             break;
         }
         let seg_dir = seg.as_dvec3() / seg_len;
-        let max_dist = seg_len + GRENADE_RADIUS_M;
 
         let mut best_hit: Option<BounceSurfaceHit> = None;
 
         if let Some((dv, b)) = view.zip(blocks)
-            && let Some(vh) = raycast_voxels(dv, b, Some(tick_broken), g.pos, seg_dir, max_dist)
+            && let Some(vh) = raycast_subvoxel_grenade(dv, b, tick_broken, g.pos, seg_dir, seg_len)
         {
-            let mat = block_surface_material(dv, b, vh.voxel);
-            best_hit = Some(BounceSurfaceHit {
-                dist: vh.dist,
-                normal: vh.normal.normalize_or(Vec3::Y),
-                restitution: mat.restitution,
-                friction: mat.friction,
-            });
+            best_hit = Some(vh);
         }
 
+        let veh_max_dist = seg_len + GRENADE_RADIUS_M;
         for (spec, geo, bones, veh_pos) in cached_vehicles {
             if veh_pos.distance_squared(g.pos) > 144.0 {
                 continue;
             }
-            if let Some(vh) =
-                raycast_vehicle_bounce_surface(spec, geo, bones, g.pos, seg_dir, max_dist)
-                && best_hit.as_ref().is_none_or(|b| vh.dist < b.dist)
+            if let Some(mut vh) =
+                raycast_vehicle_bounce_surface(spec, geo, bones, g.pos, seg_dir, veh_max_dist)
             {
-                best_hit = Some(vh);
+                vh.dist = (vh.dist - GRENADE_RADIUS_M).max(0.0);
+                if best_hit.as_ref().is_none_or(|b| vh.dist < b.dist) {
+                    best_hit = Some(vh);
+                }
             }
         }
 
@@ -1258,7 +1475,7 @@ fn step_active_grenade_kinematics(
             break;
         };
 
-        let travel = (hit.dist - GRENADE_RADIUS_M).max(0.0);
+        let travel = hit.dist.max(0.0);
         let frac = (travel / seg_len).clamp(0.0, 1.0) as f32;
         g.pos += seg_dir * travel + hit.normal.as_dvec3() * 0.002;
         g.vel += accel * (rem_dt * frac);
@@ -1475,5 +1692,34 @@ mod tests {
             second_hard.y < hard_out.y,
             "successive bounces must dissipate vertical energy"
         );
+    }
+
+    #[test]
+    fn subvoxel_aabb_ray_passes_over_lower_slab_and_hits_lower_half() {
+        let r = DVec3::splat(GRENADE_RADIUS_M);
+        let slab_min = DVec3::new(1.0, 0.0, 0.0) - r;
+        let slab_max = DVec3::new(2.0, 0.5, 1.0) + r;
+        // High throw over the upper empty half of a lower slab clears cleanly.
+        assert!(
+            ray_aabb_hit_with_normal(
+                DVec3::new(0.0, 0.72, 0.5),
+                DVec3::X,
+                slab_min,
+                slab_max,
+                3.0,
+            )
+            .is_none()
+        );
+        // Low roll hits the slab vertical face with normal -X.
+        let hit = ray_aabb_hit_with_normal(
+            DVec3::new(0.0, 0.25, 0.5),
+            DVec3::X,
+            slab_min,
+            slab_max,
+            3.0,
+        )
+        .expect("should hit lower half of slab");
+        assert!((hit.0 - (1.0 - GRENADE_RADIUS_M)).abs() < 1e-5);
+        assert_eq!(hit.1, Vec3::NEG_X);
     }
 }

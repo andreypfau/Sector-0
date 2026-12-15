@@ -581,22 +581,30 @@ fn extract_geo_frame(
                 sky_light_240: sky_l,
             });
         }
+        let now_ns_g = crate::protocol_bridge::monotonic_now_ns();
         for g in world_state.active_grenades.values() {
-            if !g.pos.iter().all(|v| v.is_finite()) {
+            if !g.msg.pos.iter().all(|v| v.is_finite()) {
                 continue;
             }
-            let (block_l, sky_l) = sample_voxel_light(columns, g.pos);
-            let stem = if g.grenade_id.contains("f1") {
+            let (pred_pos, yaw_rad, pitch_rad, roll_rad) = g.predicted_pose(now_ns_g);
+            let (block_l, sky_l) = sample_voxel_light(columns, pred_pos);
+            let stem = if g.msg.grenade_id.contains("f1") {
                 "f1_frag_grenade"
             } else {
                 "m67_frag_grenade"
             };
             extracted.vehicles.push(ExtractedVehicleEntry {
                 record: ClientVehicleRecord {
-                    vehicle_id: 0x7000_0000 | (g.grenade_entity_id & 0x0FFF_FFFF),
+                    vehicle_id: 0x7000_0000 | (g.msg.grenade_entity_id & 0x0FFF_FFFF),
                     spec_id: format!("ordnance:{stem}"),
-                    pos: g.pos,
-                    prev_pos: g.pos,
+                    pos: pred_pos,
+                    prev_pos: pred_pos,
+                    yaw_rad,
+                    prev_yaw_rad: yaw_rad,
+                    pitch_rad,
+                    prev_pitch_rad: pitch_rad,
+                    roll_rad,
+                    prev_roll_rad: roll_rad,
                     state_interp_t: 1.0,
                     ..ClientVehicleRecord::default()
                 },
@@ -782,15 +790,7 @@ fn extract_geo_frame(
                         entity: eid,
                         pos: base_pos,
                         yaw: peer_body_yaw,
-                        weapon: format!(
-                            "{}:{}",
-                            if device.folder() == "uav" {
-                                "uav"
-                            } else {
-                                "equip"
-                            },
-                            device.id()
-                        ),
+                        weapon: format!("{}:{}", device.geo_prefix(), device.id()),
                         attachments: Default::default(),
                         light: [block_l, sky_l],
                         length: 0.,
@@ -1271,6 +1271,10 @@ fn load_geo_asset(
     } else if let Some(id) = spec_id.strip_prefix("item:") {
         let kind = crate::infantry::item_use::Kind::from_id(id)?;
         (assets_root.join(kind.folder()).join(id), id)
+    } else if let Some(id) = spec_id.strip_prefix("provision:") {
+        (assets_root.join("provisions").join(id), id)
+    } else if let Some(id) = spec_id.strip_prefix("ammo:") {
+        (assets_root.join("weapons/ammo").join(id), id)
     } else if let Some(att) = spec_id.strip_prefix("attach:") {
         (assets_root.join("weapons/attachments").join(att), att)
     } else if let Some(wpn_id) = spec_id.strip_prefix("weapon:") {
@@ -1299,9 +1303,15 @@ fn load_geo_asset(
                 serde_json::from_str::<crate::infantry::catalog::WeaponRenderSpec>(&s).ok()
             })
             .map_or(32., |s| s.units_per_meter.max(1.))
+    } else if spec_id == "ordnance:m67_frag_grenade" || spec_id == "ordnance:f1_frag_grenade" {
+        72.0
     } else if spec_id.starts_with("medicine:") {
         24.
-    } else if spec_id.starts_with("attach:") || spec_id.starts_with("item:") {
+    } else if spec_id.starts_with("attach:")
+        || spec_id.starts_with("item:")
+        || spec_id.starts_with("provision:")
+        || spec_id.starts_with("ammo:")
+    {
         32.
     } else {
         16.0
