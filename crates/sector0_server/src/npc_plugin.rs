@@ -261,13 +261,13 @@ impl NpcWeaponPreset {
 
     pub fn base_spread_rad(self) -> f32 {
         match self {
-            Self::None => 0.095,
-            Self::Ak12 => 0.088,
-            Self::M4a1 => 0.080,
-            Self::Awm => 0.042,
-            Self::Svds => 0.056,
-            Self::Glock17 => 0.102,
-            Self::Deagle => 0.090,
+            Self::None => 0.032,
+            Self::Ak12 => 0.024,
+            Self::M4a1 => 0.021,
+            Self::Awm => 0.010,
+            Self::Svds => 0.014,
+            Self::Glock17 => 0.032,
+            Self::Deagle => 0.028,
         }
     }
 
@@ -385,6 +385,7 @@ pub struct NpcAiState {
     pub patrol_scan_yaw: f32,
     pub alerted: bool,
     pub last_known_target: Option<glam::DVec3>,
+    pub tracked_target_session: Option<PlayerSession>,
     pub last_seen_age_s: f32,
     pub cover_pos: Option<glam::DVec3>,
     pub hide_timer_s: f32,
@@ -435,6 +436,7 @@ impl NpcAiState {
             patrol_scan_yaw: yaw_rad,
             alerted: false,
             last_known_target: None,
+            tracked_target_session: None,
             last_seen_age_s: 99.0,
             cover_pos: None,
             hide_timer_s: 0.0,
@@ -481,6 +483,17 @@ impl NpcAiState {
     pub fn range_f32(&mut self, lo: f32, hi: f32) -> f32 {
         lo + (hi - lo) * self.next_f32()
     }
+
+    /// Centered 3-sample Irwin-Hall approximation to N(0, 1), clamped to `[-clamp_sigma, +clamp_sigma]`.
+    pub fn next_gaussian_clamped(&mut self, clamp_sigma: f32) -> f32 {
+        let limit = if clamp_sigma.is_finite() && clamp_sigma > 0.0 {
+            clamp_sigma.min(3.0)
+        } else {
+            0.0
+        };
+        let z = (self.next_f32() + self.next_f32() + self.next_f32() - 1.5) * 2.0;
+        z.clamp(-limit, limit)
+    }
 }
 
 /// Authoritative humanoid ragdoll/posture state machine reusable for test NPCs and future players.
@@ -512,6 +525,7 @@ pub struct RagdollNpc {
     pub weapon_visual_id: u8,
     pub ai_flags: u8,
     pub ai: NpcAiState,
+    pub los_track_s: f32,
     pub stamina: PlayerStaminaState,
     pub get_up_timer_s: f32,
     pub corpse_age_s: f32,
@@ -598,6 +612,7 @@ impl RagdollNpc {
             weapon_visual_id: weapon_preset.visual_id(),
             ai_flags: 0,
             ai: NpcAiState::new(npc_id, safe_pos, safe_yaw, ai_enabled, role, weapon_preset),
+            los_track_s: 0.0,
             stamina,
             get_up_timer_s: 0.0,
             corpse_age_s: 0.0,
@@ -2509,6 +2524,120 @@ fn compute_steering_velocity(
     chosen_dir * speed_mps
 }
 
+/// Acquisition multiplier from sustained LOS tracking (`0..3 s`):
+/// opens at `1.85x` warning fire and converges to `1.0x` after `1.35 s` exposed in the open.
+pub(crate) fn npc_los_acquisition_mult(los_track_s: f32) -> f32 {
+    let t = if los_track_s.is_finite() {
+        (los_track_s / 1.35).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    1.0 + 0.85 * (1.0 - t)
+}
+
+/// Advances `los_track_s` (`0.0..=3.0`): builds at `+dt` while maintaining LOS on the same target
+/// and decays at `-1.8 * dt` when LOS breaks or the target changes.
+pub(crate) fn step_npc_los_track(
+    los_track_s: f32,
+    has_los: bool,
+    target_changed: bool,
+    dt: f32,
+) -> f32 {
+    let cur = if los_track_s.is_finite() {
+        los_track_s.clamp(0.0, 3.0)
+    } else {
+        0.0
+    };
+    let step_dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+    if has_los && !target_changed {
+        (cur + step_dt).clamp(0.0, 3.0)
+    } else {
+        (cur - 1.8 * step_dt).max(0.0)
+    }
+}
+
+/// Evaluates the NPC's clamped total dispersion half-angle (`rad`) for the next fired round.
+pub(crate) fn compute_npc_effective_spread_rad(npc: &RagdollNpc, crouching: bool) -> f32 {
+    let role_spread_mult = match npc.ai.role {
+        NpcAiRole::Marksman => 0.82,
+        NpcAiRole::Suppressor => 1.24,
+        NpcAiRole::Flanker => 1.10,
+        NpcAiRole::Assault => 1.04,
+    };
+    let crouch_mult = if crouching { 0.84 } else { 1.0 };
+    let fatigue_mult = if npc.stamina.arm_exhausted { 1.22 } else { 1.0 };
+    let move_mult = if npc.vel.x.hypot(npc.vel.z) > 0.35 {
+        1.25
+    } else {
+        1.0
+    };
+    let hurt_mult = if npc.ai.hurt_recently_s > 0.0 {
+        1.22
+    } else {
+        1.0
+    };
+    let burst_bloom = 1.0 + (f32::from(npc.ai.burst_shots_fired) * 0.09).min(0.45);
+    let target_move_mult = 1.0 + (npc.ai.target_speed_mps * 0.08).clamp(0.0, 0.35);
+    let acq_mult = npc_los_acquisition_mult(npc.los_track_s);
+    // Broken/blacked arms, pain, head/thorax trauma & dark-room flashlight blinding widen dispersion.
+    let med_sway_mult =
+        (1.0 + (npc.medical.weapon_mods.aim_sway_mult - 1.0) * 0.45).clamp(1.0, 2.2);
+    let med_recoil_mult = npc.medical.weapon_mods.recoil_mult.clamp(1.0, 1.8);
+    let is_blinded = npc.ai.blinded_s > 0.0;
+    let blind_mult = if is_blinded {
+        3.6
+    } else if npc.ai.light_glare_active {
+        1.18
+    } else {
+        1.0
+    };
+    let max_spread = if is_blinded { 0.24_f32 } else { 0.095_f32 };
+    let raw = npc.weapon_preset.base_spread_rad()
+        * role_spread_mult
+        * crouch_mult
+        * fatigue_mult
+        * move_mult
+        * hurt_mult
+        * burst_bloom
+        * target_move_mult
+        * acq_mult
+        * blind_mult
+        * med_sway_mult
+        * (0.82 + 0.18 * med_recoil_mult);
+    if raw.is_finite() {
+        raw.clamp(0.002, max_spread)
+    } else {
+        npc.weapon_preset.base_spread_rad().clamp(0.002, max_spread)
+    }
+}
+
+/// Samples a centered Irwin-Hall Gaussian shot direction around `aim_target - muzzle` with upper
+/// vertical clamp `+1.15σ` to prevent cheap random headshots.
+pub(crate) fn sample_npc_shot_dir(
+    npc: &mut RagdollNpc,
+    muzzle: glam::DVec3,
+    aim_target: glam::DVec3,
+    crouching: bool,
+) -> Option<glam::DVec3> {
+    let raw_aim = aim_target - muzzle;
+    if !raw_aim.is_finite() || raw_aim.length_squared() < 1e-4 {
+        return None;
+    }
+    let base_dir = raw_aim.normalize();
+    // Spread represents the ~2-sigma cone half-angle so centered Gaussian rounds group on center-mass.
+    let sigma = f64::from(compute_npc_effective_spread_rad(npc, crouching)) * 0.50;
+    let up_ref = if base_dir.y.abs() > 0.92 {
+        glam::DVec3::X
+    } else {
+        glam::DVec3::Y
+    };
+    let aim_right = base_dir.cross(up_ref).normalize_or(glam::DVec3::X);
+    let aim_up = aim_right.cross(base_dir).normalize_or(glam::DVec3::Y);
+    let sh = f64::from(npc.ai.next_gaussian_clamped(2.2)) * sigma;
+    let sv = f64::from(npc.ai.next_gaussian_clamped(2.2).min(1.15)) * sigma * 0.72;
+    Some((base_dir + aim_right * sh + aim_up * sv).normalize_or(base_dir))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fire_npc_bullet(
     commands: &mut Commands,
@@ -2549,11 +2678,11 @@ fn fire_npc_bullet(
     );
     let eye = npc.pos + glam::DVec3::new(0.0, eye_y, 0.0);
     let mut muzzle = eye + fwd * 0.45 + right * 0.12;
-    // Aim strictly at center/lower torso first, falling back to upper chest if a low wall/slab
-    // clips waist LOS (NEVER head height — prevents unfair headshots!).
-    let waist_y = if npc.ai.target_crouching { 0.58 } else { 0.88 };
-    let chest_y = if npc.ai.target_crouching { 0.90 } else { 1.22 };
-    let mut aim_target = target_world + glam::DVec3::new(0.0, waist_y, 0.0);
+    // Aim strictly at lower chest (`1.08 m` standing / `0.76 m` crouching), falling back to upper
+    // chest if a low wall/slab clips lower-chest LOS (NEVER head height — prevents unfair headshots!).
+    let lower_chest_y = if npc.ai.target_crouching { 0.76 } else { 1.08 };
+    let upper_chest_y = if npc.ai.target_crouching { 0.94 } else { 1.24 };
+    let mut aim_target = target_world + glam::DVec3::new(0.0, lower_chest_y, 0.0);
     if let Some(q) = voxel_query {
         if is_point_in_solid_block(q, muzzle) || !has_voxel_los(Some(q), eye, muzzle) {
             muzzle = eye + fwd * 0.22;
@@ -2562,7 +2691,7 @@ fn fire_npc_bullet(
             }
         }
         if !has_voxel_los(Some(q), muzzle, aim_target) {
-            let chest_target = target_world + glam::DVec3::new(0.0, chest_y, 0.0);
+            let chest_target = target_world + glam::DVec3::new(0.0, upper_chest_y, 0.0);
             if has_voxel_los(Some(q), muzzle, chest_target) {
                 aim_target = chest_target;
             } else {
@@ -2570,67 +2699,9 @@ fn fire_npc_bullet(
             }
         }
     }
-    let raw_aim = aim_target - muzzle;
-    if raw_aim.length_squared() < 1e-4 {
+    let Some(dir) = sample_npc_shot_dir(npc, muzzle, aim_target, crouching) else {
         return false;
-    }
-    let base_dir = raw_aim.normalize();
-
-    let role_spread_mult = match npc.ai.role {
-        NpcAiRole::Marksman => 0.80,
-        NpcAiRole::Suppressor => 1.38,
-        NpcAiRole::Flanker => 1.15,
-        NpcAiRole::Assault => 1.08,
     };
-    let crouch_mult = if crouching { 0.86 } else { 1.0 };
-    let fatigue_mult = if npc.stamina.arm_exhausted { 1.38 } else { 1.0 };
-    let move_mult = if npc.vel.x.hypot(npc.vel.z) > 0.35 {
-        1.42
-    } else {
-        1.0
-    };
-    let hurt_mult = if npc.ai.hurt_recently_s > 0.0 {
-        1.38
-    } else {
-        1.0
-    };
-    let burst_bloom = 1.0 + (f32::from(npc.ai.burst_shots_fired) * 0.14).min(0.85);
-    let target_move_mult = 1.0 + (npc.ai.target_speed_mps * 0.12).clamp(0.0, 0.55);
-    // Broken/blacked arms, pain, head/thorax trauma & dark-room flashlight blinding widen dispersion.
-    let med_sway_mult = (1.0 + (npc.medical.weapon_mods.aim_sway_mult - 1.0) * 0.65).clamp(1.0, 3.2);
-    let med_recoil_mult = npc.medical.weapon_mods.recoil_mult.clamp(1.0, 2.2);
-    let blind_mult = if npc.ai.blinded_s > 0.0 {
-        3.6
-    } else if npc.ai.light_glare_active {
-        1.22
-    } else {
-        1.0
-    };
-    let spread = f64::from(
-        npc.weapon_preset.base_spread_rad()
-            * role_spread_mult
-            * crouch_mult
-            * fatigue_mult
-            * move_mult
-            * hurt_mult
-            * burst_bloom
-            * target_move_mult
-            * blind_mult
-            * med_sway_mult
-            * (0.75 + 0.25 * med_recoil_mult),
-    );
-    // Apply dispersion cleanly in the tangent plane perpendicular to `base_dir` so horizontal
-    // spread never collapses along world axes and vertical scatter stays off the head.
-    let up_ref = if base_dir.y.abs() > 0.92 {
-        glam::DVec3::X
-    } else {
-        glam::DVec3::Y
-    };
-    let aim_right = base_dir.cross(up_ref).normalize_or(glam::DVec3::X);
-    let aim_up = aim_right.cross(base_dir).normalize_or(glam::DVec3::Y);
-    let sh = f64::from(npc.ai.range_f32(-1.0, 1.0)) * spread;
-    let sv = f64::from(npc.ai.range_f32(-0.85, 0.52)) * spread * 0.72;
-    let dir = (base_dir + aim_right * sh + aim_up * sv).normalize_or(base_dir);
 
     let bullet_state = BulletFlightState::spawn(muzzle, dir, ammo_def, 1.0);
     let vel_f32 = bullet_state.proj.vel.as_vec3().to_array();
@@ -2708,6 +2779,7 @@ type NpcAiPlayerQuery<'w, 's> = Query<
 
 #[derive(Clone, Copy)]
 struct SurvivalTargetInfo {
+    session: PlayerSession,
     pos: glam::DVec3,
     crouching: bool,
     horiz_speed_mps: f32,
@@ -2960,6 +3032,7 @@ pub fn step_npc_tactical_ai(
         if is_alive && p.is_finite() {
             if is_survival {
                 survival_targets.push(SurvivalTargetInfo {
+                    session: owner.0,
                     pos: p,
                     crouching,
                     horiz_speed_mps: speed_mps,
@@ -3017,6 +3090,7 @@ pub fn step_npc_tactical_ai(
         if !npc.ai.enabled || !npc.can_steer() {
             // Clear steering actions but retain the last announced medical state.
             npc.ai_flags &= NPC_AI_FLAG_DOWNED;
+            npc.los_track_s = 0.0;
             continue;
         }
         if !view
@@ -3095,14 +3169,14 @@ pub fn step_npc_tactical_ai(
                 break;
             }
         }
-        let mut direct_target: Option<(glam::DVec3, f64, bool, bool, f32)> = None;
+        let mut direct_target: Option<(PlayerSession, glam::DVec3, f64, bool, bool, f32)> = None;
         for &target in &survival_targets {
             let tpos = target.pos;
             let d = (tpos - npc.pos).length();
             if d > detect_range {
                 continue;
             }
-            let target_chest = tpos + glam::DVec3::new(0.0, if target.crouching { 0.88 } else { 1.15 }, 0.0);
+            let target_chest = tpos + glam::DVec3::new(0.0, if target.crouching { 0.76 } else { 1.08 }, 0.0);
             let has_los = has_voxel_los(voxel_query.as_ref(), eye_pos, target_chest);
             if can_npc_perceive_target(
                 npc.pos,
@@ -3113,13 +3187,20 @@ pub fn step_npc_tactical_ai(
                 target.crouching,
                 target.horiz_speed_mps,
                 has_los,
-            ) && direct_target.is_none_or(|(_, bd, _, _, _)| d < bd)
+            ) && direct_target.is_none_or(|(_, _, bd, _, _, _)| d < bd)
             {
-                direct_target = Some((tpos, d, has_los, target.crouching, target.horiz_speed_mps));
+                direct_target = Some((
+                    target.session,
+                    tpos,
+                    d,
+                    has_los,
+                    target.crouching,
+                    target.horiz_speed_mps,
+                ));
             }
         }
 
-        if let Some((tpos, _, has_los_now, target_crouch, target_spd)) = direct_target {
+        if let Some((tsess, tpos, _, has_los_now, target_crouch, target_spd)) = direct_target {
             if !npc.ai.alerted {
                 // Snappy human target-acquisition delay (~0.30..0.46 s) on initial spot.
                 let react = npc.ai.range_f32(0.30, 0.46);
@@ -3128,6 +3209,17 @@ pub fn step_npc_tactical_ai(
                 let react = npc.ai.range_f32(0.22, 0.36);
                 npc.ai.reaction_timer_s = npc.ai.reaction_timer_s.max(react);
             }
+            let target_changed = npc
+                .ai
+                .tracked_target_session
+                .is_some_and(|prev| prev != tsess);
+            npc.ai.tracked_target_session = Some(tsess);
+            npc.los_track_s = step_npc_los_track(
+                npc.los_track_s,
+                has_los_now && npc.ai.blinded_s <= 0.0,
+                target_changed,
+                dt,
+            );
             npc.ai.alerted = true;
             npc.ai.last_known_target = Some(tpos);
             npc.ai.target_crouching = target_crouch;
@@ -3138,6 +3230,7 @@ pub fn step_npc_tactical_ai(
                 npc.ai.last_seen_age_s = npc.ai.last_seen_age_s.min(1.2);
             }
         } else {
+            npc.los_track_s = step_npc_los_track(npc.los_track_s, false, false, dt);
             // 2) Squad coordination: inherit fresher target intel from nearby friendly soldiers.
             let mut best_shared: Option<(glam::DVec3, f32)> = None;
             for ally in &allies {
@@ -3165,6 +3258,8 @@ pub fn step_npc_tactical_ai(
         if survival_targets.is_empty() || npc.ai.last_seen_age_s > AI_MEMORY_TIMEOUT_S {
             npc.ai.alerted = false;
             npc.ai.last_known_target = None;
+            npc.ai.tracked_target_session = None;
+            npc.los_track_s = 0.0;
             npc.ai.cover_pos = None;
             npc.ai.burst_remaining = 0;
         }
@@ -3312,7 +3407,7 @@ pub fn step_npc_tactical_ai(
         let (pref_min, pref_max) = npc.ai.role.preferred_range_m(npc.weapon_preset);
         let pref_mid = (pref_min + pref_max) * 0.5;
 
-        let has_los = direct_target.is_some_and(|(_, _, los, _, _)| los);
+        let has_los = direct_target.is_some_and(|(_, _, _, los, _, _)| los);
         let wants_cover_move = npc.ai.reload_timer_s > 0.0
             || npc.ai.hide_timer_s > 0.0
             || (npc.ai.hurt_recently_s > 3.0);
@@ -4988,8 +5083,14 @@ mod tests {
             true,
         );
         assert_eq!(bot.medical.limp_mode, sector0_medical::LimpMode::None);
-        assert!(NpcWeaponPreset::Ak12.base_spread_rad() >= 0.055);
-        assert!(NpcWeaponPreset::Awm.base_spread_rad() >= 0.020);
+        assert!(
+            NpcWeaponPreset::Ak12.base_spread_rad() >= 0.018
+                && NpcWeaponPreset::Ak12.base_spread_rad() <= 0.030
+        );
+        assert!(
+            NpcWeaponPreset::Awm.base_spread_rad() >= 0.008
+                && NpcWeaponPreset::Awm.base_spread_rad() <= 0.015
+        );
 
         // Black/break right leg + left arm through real apply_anatomical_damage:
         // must trigger limp, slow movement, widen sway/recoil, and slow reload!
@@ -5260,6 +5361,81 @@ mod tests {
         assert!(
             npc.medical.total_hp() < 440.0,
             "point-blank blast kill must also deplete medical HP"
+        );
+    }
+
+    #[test]
+    fn ak12_bot_at_20m_after_los_acquisition_lands_majority_torso_hits_with_low_headshots() {
+        let mut bot = RagdollNpc::with_loadout(
+            777,
+            glam::DVec3::ZERO,
+            0.0,
+            NpcArmorPreset::Light,
+            NpcWeaponPreset::Ak12,
+            Some(NpcAiRole::Assault),
+            true,
+        );
+        bot.los_track_s = 1.5;
+
+        // Verify LOS acquisition curve: 1.85x at 0 s -> 1.0x at >= 1.35 s, plus LOS track decay.
+        assert!((npc_los_acquisition_mult(0.0) - 1.85).abs() < 1e-5);
+        assert!((npc_los_acquisition_mult(1.5) - 1.0).abs() < 1e-5);
+        let built = step_npc_los_track(0.0, true, false, 1.5);
+        assert!((built - 1.5).abs() < 1e-5);
+        let decayed = step_npc_los_track(built, false, false, 0.5);
+        assert!((decayed - 0.6).abs() < 1e-5);
+
+        // Verify spread clamps: unblinded <= 0.095 rad, blinded <= 0.24 rad even with stacked penalties.
+        let mut penalized = bot.clone();
+        penalized.los_track_s = 0.0;
+        penalized.vel = glam::Vec3::new(3.0, 0.0, 0.0);
+        penalized.stamina.arm_exhausted = true;
+        penalized.ai.hurt_recently_s = 1.0;
+        penalized.ai.burst_shots_fired = 10;
+        penalized.ai.target_speed_mps = 6.0;
+        penalized.medical.weapon_mods.aim_sway_mult = 4.0;
+        penalized.medical.weapon_mods.recoil_mult = 3.0;
+        assert!(compute_npc_effective_spread_rad(&penalized, false) <= 0.095 + 1e-6);
+        penalized.ai.blinded_s = 1.0;
+        assert!(compute_npc_effective_spread_rad(&penalized, false) <= 0.24 + 1e-6);
+
+        // Simulate 20 deterministic Ak12 rounds at a standing target 20 m away (lower-chest aim 1.08 m).
+        let muzzle = glam::DVec3::new(0.12, 1.50, 0.45);
+        let target_foot = glam::DVec3::new(0.0, 0.0, 20.0);
+        let aim_target = target_foot + glam::DVec3::new(0.0, 1.08, 0.0);
+        let mut torso_hits = 0_u32;
+        let mut head_hits = 0_u32;
+        for shot in 0..20_u8 {
+            bot.ai.burst_shots_fired = shot % 4;
+            let dir = sample_npc_shot_dir(&mut bot, muzzle, aim_target, false)
+                .expect("valid shot direction");
+            let t = (target_foot.z - muzzle.z) / dir.z;
+            assert!(t > 0.0);
+            let impact = muzzle + dir * t;
+            if impact.x.abs() <= 0.36 && (0.0..=1.80).contains(&impact.y) {
+                let anat = resolve_anatomical_hit(
+                    target_foot.to_array(),
+                    0.0,
+                    impact.to_array(),
+                    dir.as_vec3().to_array(),
+                );
+                match anat.zone {
+                    BodyZone::Thorax
+                    | BodyZone::Stomach
+                    | BodyZone::LeftArm
+                    | BodyZone::RightArm => torso_hits += 1,
+                    BodyZone::Head => head_hits += 1,
+                    BodyZone::LeftLeg | BodyZone::RightLeg => {}
+                }
+            }
+        }
+        assert!(
+            torso_hits >= 10,
+            "Ak12 bot at 20 m after LOS lock must land >= 50% torso hits, got {torso_hits}/20"
+        );
+        assert!(
+            head_hits <= 3,
+            "upper vertical clamp (+1.15 sigma) must keep headshots low, got {head_hits}/20"
         );
     }
 }

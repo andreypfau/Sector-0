@@ -11,8 +11,7 @@ use bevy::prelude::{Res, ResMut, Resource};
 use bevy::render::MainWorld;
 use bytemuck::{Pod, Zeroable};
 use mcrs_minecraft_client_world::column_store::ColumnStore;
-use mcrs_minecraft_render::Terrain;
-use mcrs_minecraft_render::{Placement, Upload, Uploads};
+use mcrs_minecraft_render::{CameraOrigin, Placement, Terrain, Upload, Uploads};
 use mcrs_minecraft_volume::BlockVolume;
 use mcrs_voxel::BlockPos;
 
@@ -20,8 +19,7 @@ const WORDS: usize = 12;
 const QUAD_BYTES: u64 = (WORDS * size_of::<u32>()) as u64;
 const MARK: u32 = 0x3fff_ffff;
 const MAX_TRACKED: usize = 524_288;
-const MAX_ACTIVE: usize = 65_536;
-const NEAR: i32 = 4;
+const MAX_ACTIVE: usize = 131_072;
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -52,26 +50,71 @@ pub(super) struct Stream {
     owners: BTreeMap<u64, IVec3>,
     tracked: usize,
     near: Option<IVec3>,
+    range: f32,
     seed: u32,
     dirty: bool,
     active: Vec<Stem>,
     revision: u64,
 }
 
-// Packed xyz: 10 bits each, two blocks of overhang and 32 steps per block.
-// Use the centre of all four corners, not the first vertex. Grass quads
-// have a random translation and may extend over an adjacent section.
-fn cell(section: IVec3, quad: &[u32; WORDS]) -> Option<IVec3> {
-    let mut total = IVec3::ZERO;
-    for &[xyz, ..] in quad.as_chunks::<3>().0 {
-        total += IVec3::new(
-            (xyz & 1023) as i32,
-            ((xyz >> 10) & 1023) as i32,
-            ((xyz >> 20) & 1023) as i32,
-        );
+fn corners(quad: &[u32; WORDS]) -> [IVec3; 4] {
+    let [w0, _, _, w1, _, _, w2, _, _, w3, _, _] = *quad;
+    let unpack = |w: u32| {
+        IVec3::new(
+            (w & 1023) as i32,
+            ((w >> 10) & 1023) as i32,
+            ((w >> 20) & 1023) as i32,
+        )
+    };
+    [unpack(w0), unpack(w1), unpack(w2), unpack(w3)]
+}
+
+// Reject horizontal quads and faces flush on integer voxel boundaries so
+// partial/solid models (slabs, stairs, doors, fences) never hijack foliage wind.
+fn is_plant_quad(quad: &[u32; WORDS]) -> bool {
+    let [p0, p1, p2, p3] = corners(quad);
+    let min = p0.min(p1).min(p2).min(p3);
+    let max = p0.max(p1).max(p2).max(p3);
+    if min.y == max.y {
+        return false;
     }
-    let local = total / 128 - IVec3::splat(2);
+    let flush = |lo: i32, hi: i32| lo == hi && lo.rem_euclid(32) == 0;
+    !(flush(min.x, max.x) || flush(min.y, max.y) || flush(min.z, max.z))
+}
+
+// Packed xyz: 10 bits each, two blocks of overhang and 32 steps per block.
+// Bias axis-aligned faces inward along their outward normal so positive block
+// boundaries stay inside their own voxel instead of spilling into b + 1.
+fn cell(section: IVec3, quad: &[u32; WORDS]) -> Option<IVec3> {
+    let [p0, p1, p2, p3] = corners(quad);
+    let mut total = p0 + p1 + p2 + p3;
+    let min = p0.min(p1).min(p2).min(p3);
+    let max = p0.max(p1).max(p2).max(p3);
+    let mut n = (p1 - p0).cross(p2 - p0);
+    if n == IVec3::ZERO {
+        n = (p1 - p0).cross(p3 - p0);
+    }
+    if min.x == max.x {
+        total.x -= n.x.signum();
+    }
+    if min.y == max.y {
+        total.y -= n.y.signum();
+    }
+    if min.z == max.z {
+        total.z -= n.z.signum();
+    }
+    let local = total.div_euclid(IVec3::splat(128)) - IVec3::splat(2);
     (local.min_element() >= 0 && local.max_element() < 16).then(|| section * 16 + local)
+}
+
+fn in_near(at: IVec3, eye_block: IVec3, range_m: f32) -> bool {
+    if !range_m.is_finite() || range_m <= 0.0 {
+        return false;
+    }
+    let min = at * 16;
+    let max = min + IVec3::splat(16);
+    let closest = eye_block.clamp(min, max);
+    (closest - eye_block).as_vec3().length_squared() <= range_m * range_m
 }
 
 impl Batch {
@@ -156,6 +199,9 @@ impl Stream {
         }
         let mut faces = Vec::new();
         for (i, raw) in quads.iter().enumerate() {
+            if !is_plant_quad(raw) {
+                continue;
+            }
             let Some(block) = cell(at, raw) else { continue };
             let kind = classify(block);
             if matches!(
@@ -178,7 +224,7 @@ impl Stream {
             self.tracked += faces.len();
             self.dirty |= self
                 .near
-                .is_some_and(|eye| (at - eye).abs().max_element() <= NEAR);
+                .is_some_and(|eye| in_near(at, eye, self.range));
             self.owners.insert(start, at);
             self.sections.insert(
                 at,
@@ -192,28 +238,48 @@ impl Stream {
         }
     }
 
-    fn select(&mut self, near: Option<IVec3>, queue: &Uploads) {
-        if self.near == near && !self.dirty {
+    fn select(&mut self, near: Option<IVec3>, range_m: f32, queue: &Uploads) {
+        let range = if near.is_some() && range_m.is_finite() && range_m > 0.0 {
+            range_m
+        } else {
+            0.0
+        };
+        let near = if range > 0.0 { near } else { None };
+        if self.near == near && self.range.to_bits() == range.to_bits() && !self.dirty {
             return;
         }
         self.near = near;
+        self.range = range;
+        let mut changed = self.dirty;
         self.dirty = false;
-        self.active.clear();
         let mut close = Vec::new();
         for (&at, b) in &mut self.sections {
             if let Some(eye) = near
-                && (at - eye).abs().max_element() <= NEAR
+                && in_near(at, eye, range)
             {
-                close.push(((at - eye).length_squared(), at.to_array(), b));
+                let dist_sq = (at * 16 + IVec3::splat(8) - eye).length_squared();
+                close.push((dist_sq, at.to_array(), b));
             } else {
+                changed |= b.shown;
                 b.show(false, queue);
             }
         }
         close.sort_unstable_by_key(|(d, at, _)| (*d, *at));
-        for (_, _, b) in close {
-            let fits = b.faces.len() + self.active.len() <= MAX_ACTIVE;
+        let mut used = 0usize;
+        for (_, _, b) in &mut close {
+            let fits = used.saturating_add(b.faces.len()) <= MAX_ACTIVE;
+            if fits {
+                used += b.faces.len();
+            }
+            changed |= b.shown != fits;
             b.show(fits, queue);
-            if !fits {
+        }
+        if !changed {
+            return;
+        }
+        self.active.clear();
+        for (_, _, b) in close {
+            if !b.shown {
                 continue;
             }
             for f in &b.faces {
@@ -249,7 +315,7 @@ pub(super) fn extract(
         main.get_resource::<ColumnStore>(),
     ) else {
         if stream.tracked != 0 {
-            stream.select(None, &queue);
+            stream.select(None, 0.0, &queue);
             let revision = stream.revision;
             *stream = Stream {
                 revision,
@@ -280,12 +346,18 @@ pub(super) fn extract(
         }
         queue.push(upload);
     }
+    let eye_block = main
+        .get_resource::<CameraOrigin>()
+        .filter(|o| o.offset.is_finite())
+        .map_or(cache.center * 16 + IVec3::splat(8), |o| {
+            o.section * 16 + o.offset.floor().as_ivec3()
+        });
     let moving = data.wind > 0.
         && data.range > 0.
         && data.mask.len() > HEADER
         && gpu.is_some_and(|g| g.can_animate())
         && terrain.is_some_and(|t| t.path().is_full());
-    stream.select(moving.then_some(cache.center), &queue);
+    stream.select(moving.then_some(eye_block), data.range, &queue);
 }
 
 fn source() -> String {
@@ -334,6 +406,7 @@ mod tests {
         let detail = include_str!("../../shaders/foliage.wgsl");
         let stem = include_str!("../../shaders/foliage_native.wgsl");
         assert!(detail.contains("stem_offset(") && stem.contains("stem_offset("));
+        assert!(detail.contains("foliage_fade(") && stem.contains("foliage_fade("));
     }
 
     #[test]
@@ -345,10 +418,10 @@ mod tests {
         stream.observe(&mesh, |_| {
             super::super::growth::plant("minecraft:wheat", false, false)
         });
-        stream.select(Some(at), &q);
+        stream.select(Some(at * 16 + IVec3::splat(8)), 44.0, &q);
         assert_eq!(stream.active.len(), 1);
         let _ = update(&q);
-        stream.select(None, &q);
+        stream.select(None, 0.0, &q);
         assert_eq!(update(&q).1, mesh.vertices.1);
     }
 
@@ -414,7 +487,8 @@ mod tests {
             3 => Plant::Wheat,
             _ => Plant::Other,
         });
-        stream.select(Some(at), &q);
+        let eye = at * 16 + IVec3::splat(8);
+        stream.select(Some(eye), 56.0, &q);
         assert_eq!(stream.active.len(), 2);
         let (offset, collapsed) = update(&q);
         assert_eq!(offset, 240);
@@ -426,18 +500,18 @@ mod tests {
                 assert_eq!(word, words[12 + j]);
             }
         }
-        stream.select(Some(at), &q);
+        stream.select(Some(eye), 56.0, &q);
         assert_eq!(
             q.waiting(),
             0,
             "wind should not upload any geometry per frame"
         );
-        stream.select(None, &q);
+        stream.select(None, 0.0, &q);
         assert!(stream.active.is_empty());
         assert_eq!(update(&q), (240, words[12..36].to_vec()));
-        stream.select(Some(at), &q);
+        stream.select(Some(eye), 56.0, &q);
         let _ = update(&q);
-        stream.select(Some(at + IVec3::X * 16), &q);
+        stream.select(Some(eye + IVec3::X * 256), 56.0, &q);
         assert_eq!(update(&q), (240, words[12..36].to_vec()));
         assert!(stream.active.is_empty());
     }
@@ -447,22 +521,23 @@ mod tests {
         let mut stream = Stream::default();
         let q = Uploads::default();
         let at = IVec3::new(0, -4, 0);
+        let eye = at * 16 + IVec3::splat(8);
         let p = placement(at, 0, quad(4, 0, 15).to_vec());
         stream.observe(&p, |_| Plant::Lower);
-        stream.select(Some(at), &q);
+        stream.select(Some(eye), 56.0, &q);
         assert_eq!(q.waiting(), 1);
         let _ = update(&q);
         stream.observe(&placement(at + IVec3::X, 0, quad(1, 2, 3).to_vec()), |_| {
             Plant::Leaf
         });
-        stream.select(None, &q);
+        stream.select(None, 0.0, &q);
         assert_eq!(q.waiting(), 0, "a different section already owns this span");
         assert!(stream.active.is_empty());
         stream.observe(&p, |_| Plant::Tall);
-        stream.select(Some(at), &q);
+        stream.select(Some(eye), 56.0, &q);
         let _ = update(&q);
         stream.forget(at);
-        stream.select(None, &q);
+        stream.select(None, 0.0, &q);
         assert!(stream.active.is_empty() && q.waiting() == 0);
     }
 
@@ -476,7 +551,132 @@ mod tests {
         p.sections.1[0].scale = 1;
         p.vertices.1.push(8);
         s.observe(&p, |_| Plant::Wheat);
-        s.select(Some(IVec3::ZERO), &q);
+        s.select(Some(IVec3::splat(8)), 56.0, &q);
         assert!(s.active.is_empty() && q.waiting() == 0);
+    }
+
+    fn make_quad(block: IVec3, pts: [[i32; 3]; 4]) -> [u32; WORDS] {
+        let mut words = [0; WORDS];
+        for (i, [dx, dy, dz]) in pts.into_iter().enumerate() {
+            let x = (64 + block.x * 32 + dx) as u32;
+            let y = (64 + block.y * 32 + dy) as u32;
+            let z = (64 + block.z * 32 + dz) as u32;
+            words[i * 3] = 0x4000_0000 | (x & 1023) | ((y & 1023) << 10) | ((z & 1023) << 20);
+            words[i * 3 + 1] = 0x1080_0000;
+            words[i * 3 + 2] = 0xf0ff_0123;
+        }
+        words
+    }
+
+    #[test]
+    fn solid_flush_slab_stair_and_fence_quads_never_peel_while_grass_and_wheat_match() {
+        let at = IVec3::new(-3, -2, -5);
+        let b = IVec3::new(4, 2, 5);
+        let world_b = at * 16 + b;
+
+        // Flush positive block faces (+X, +Y, +Z) at 32/32 with CCW outward normals.
+        let pos_x = make_quad(b, [[32, 32, 32], [32, 0, 32], [32, 0, 0], [32, 32, 0]]);
+        let pos_y = make_quad(b, [[0, 32, 0], [0, 32, 32], [32, 32, 32], [32, 32, 0]]);
+        let pos_z = make_quad(b, [[0, 32, 32], [0, 0, 32], [32, 0, 32], [32, 32, 32]]);
+        // Horizontal slab top (y = 16/32), stair outer +X & inner riser, fence flush end & post side.
+        let slab_top = make_quad(b, [[0, 16, 0], [0, 16, 32], [32, 16, 32], [32, 16, 0]]);
+        let stair_outer = make_quad(b, [[32, 16, 32], [32, 0, 32], [32, 0, 0], [32, 16, 0]]);
+        let stair_riser = make_quad(b, [[16, 32, 32], [16, 16, 32], [16, 16, 0], [16, 32, 0]]);
+        let fence_end = make_quad(b, [[32, 24, 18], [32, 12, 18], [32, 12, 14], [32, 24, 14]]);
+        let fence_post = make_quad(b, [[20, 32, 20], [20, 0, 20], [20, 0, 12], [20, 32, 12]]);
+
+        for q in [pos_x, pos_y, pos_z, slab_top, stair_outer, fence_end] {
+            assert_eq!(cell(at, &q), Some(world_b));
+            assert!(!is_plant_quad(&q));
+        }
+        for q in [stair_riser, fence_post] {
+            assert_eq!(cell(at, &q), Some(world_b));
+        }
+
+        // Adjacent cells are grass, while block b itself is solid/partial (Plant::Other).
+        let mut stream = Stream::default();
+        let uploads = Uploads::default();
+        let non_plants = [
+            pos_x,
+            pos_y,
+            pos_z,
+            slab_top,
+            stair_outer,
+            stair_riser,
+            fence_end,
+            fence_post,
+        ]
+        .concat();
+        stream.observe(&placement(at, 0, non_plants), |p| {
+            if p == world_b {
+                Plant::Other
+            } else {
+                Plant::Grass
+            }
+        });
+        stream.select(Some(world_b), 56.0, &uploads);
+        assert!(stream.active.is_empty() && uploads.waiting() == 0);
+
+        // Diagonal grass and recessed wheat planes (8/32 and 24/32 on X and Z) must match.
+        let grass_pos = b + IVec3::X;
+        let wheat_pos = b + IVec3::Z;
+        let diag_grass = make_quad(
+            grass_pos,
+            [[4, 0, 4], [4, 32, 4], [28, 32, 28], [28, 0, 28]],
+        );
+        let wheat_x8 = make_quad(
+            wheat_pos,
+            [[8, -2, 0], [8, 30, 0], [8, 30, 32], [8, -2, 32]],
+        );
+        let wheat_x24 = make_quad(
+            wheat_pos,
+            [[24, -2, 32], [24, 30, 32], [24, 30, 0], [24, -2, 0]],
+        );
+        let wheat_z8 = make_quad(
+            wheat_pos,
+            [[0, -2, 8], [0, 30, 8], [32, 30, 8], [32, -2, 8]],
+        );
+        let wheat_z24 = make_quad(
+            wheat_pos,
+            [[32, -2, 24], [32, 30, 24], [0, 30, 24], [0, -2, 24]],
+        );
+        assert!(is_plant_quad(&diag_grass));
+        assert_eq!(cell(at, &diag_grass), Some(at * 16 + grass_pos));
+        for w in [wheat_x8, wheat_x24, wheat_z8, wheat_z24] {
+            assert!(is_plant_quad(&w));
+            assert_eq!(cell(at, &w), Some(at * 16 + wheat_pos));
+        }
+
+        let plants = [diag_grass, wheat_x8, wheat_x24, wheat_z8, wheat_z24].concat();
+        stream.observe(&placement(at, 0, plants), |p| {
+            if p == at * 16 + grass_pos {
+                Plant::Grass
+            } else if p == at * 16 + wheat_pos {
+                Plant::Wheat
+            } else {
+                Plant::Other
+            }
+        });
+        stream.select(Some(world_b), 56.0, &uploads);
+        assert_eq!(stream.active.len(), 5);
+    }
+
+    #[test]
+    fn in_near_is_circular_and_rejects_diagonal_corners_outside_range() {
+        let eye = IVec3::new(8, 64, 8);
+        assert!(!in_near(IVec3::new(0, 4, 0), eye, 0.0));
+        // Medium (44 m): cardinal section at +3 (closest dist 40 m) passes, diagonal (3, 3) (~56.6 m) fails.
+        assert!(in_near(IVec3::new(3, 4, 0), eye, 44.0));
+        assert!(in_near(IVec3::new(-3, 4, 0), eye, 44.0));
+        assert!(!in_near(IVec3::new(3, 4, 3), eye, 44.0));
+        // High (56 m): cardinal section at +4 (closest dist 56 m) passes, diagonal (3, 3) (~56.6 m) fails.
+        assert!(in_near(IVec3::new(4, 4, 0), eye, 56.0));
+        assert!(in_near(IVec3::new(2, 4, 2), eye, 56.0));
+        assert!(!in_near(IVec3::new(3, 4, 3), eye, 56.0));
+        assert!(!in_near(IVec3::new(4, 4, 4), eye, 56.0));
+        // Negative section coordinates behave symmetrically.
+        let neg_eye = IVec3::new(-8, -8, -8);
+        assert!(in_near(IVec3::new(-4, -1, -1), neg_eye, 44.0));
+        assert!(!in_near(IVec3::new(-4, -1, -4), neg_eye, 44.0));
     }
 }

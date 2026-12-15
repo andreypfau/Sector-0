@@ -9,12 +9,13 @@ struct Camera {
 };
 
 struct ShadowAtlasUniforms {
-    sun_vp: array<mat4x4<f32>, 2>,
+    sun_vp: array<mat4x4<f32>, 3>,
     sun_splits: vec4<f32>,         // x = c0_r, y = c1_r, z = cascade_count, w = spot_count
     spot_vp: array<mat4x4<f32>, 4>,
-    tile_uv_bounds: array<vec4<f32>, 6>,
+    tile_uv_bounds: array<vec4<f32>, 7>,
     sun_dir_enabled: vec4<f32>,    // xyz = clamped sun_dir, w = enabled
     focus_relative: vec4<f32>,     // xyz = ground focus, w = cached terrain coverage
+    far_params: vec4<f32>,         // x = c2_r, y = c2_coverage, zw = reserved
 };
 
 @group(0) @binding(0) var<uniform> u: Camera;

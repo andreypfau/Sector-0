@@ -22,6 +22,10 @@ fn default_weapons_volume() -> u8 {
     75
 }
 
+fn default_sharpness_50() -> u8 {
+    50
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HudOptions {
@@ -36,6 +40,8 @@ pub struct HudOptions {
     pub world_volume: u8,
     #[serde(default = "default_volume_100")]
     pub radio_volume: u8,
+    #[serde(default = "default_sharpness_50")]
+    pub sharpness: u8,
 }
 
 impl Default for HudOptions {
@@ -48,6 +54,7 @@ impl Default for HudOptions {
             weapons_volume: 75,
             world_volume: 100,
             radio_volume: 100,
+            sharpness: 50,
         }
     }
 }
@@ -163,6 +170,7 @@ impl SettingsDraft {
 pub enum Setting {
     Distance,
     Brightness,
+    Sharpness,
     SmoothLight,
     Clouds,
     Transparency,
@@ -180,9 +188,10 @@ pub enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Distance,
         Self::Brightness,
+        Self::Sharpness,
         Self::SmoothLight,
         Self::Clouds,
         Self::Transparency,
@@ -203,6 +212,7 @@ impl Setting {
         match self {
             Self::Distance => "ДАЛЬНОСТЬ В ЧАНКАХ",
             Self::Brightness => "ЯРКОСТЬ",
+            Self::Sharpness => "РЕЗКОСТЬ",
             Self::SmoothLight => "МЯГКОЕ ОСВЕЩЕНИЕ",
             Self::Clouds => "ОБЛАКА",
             Self::Transparency => "УЛУЧШ. ПРОЗРАЧНОСТЬ",
@@ -243,6 +253,7 @@ impl Setting {
             },
             Self::Distance => o.view_distance.unwrap_or(VIEW_DISTANCE_DEFAULT).to_string(),
             Self::Brightness => format!("{:.0}%", o.brightness * 100.),
+            Self::Sharpness => format!("{}%", draft.hud.sharpness.min(100)),
             Self::Sensitivity => format!("{:.0}%", o.sensitivity * 100.),
             Self::Fov => format!("{}°", o.fov),
             Self::Fps if o.max_framerate == *MAX_FRAMERATE_RANGE.end() => "НЕТ".into(),
@@ -292,6 +303,9 @@ impl Setting {
                     .clamp(*MAX_FRAMERATE_RANGE.start(), *MAX_FRAMERATE_RANGE.end())
             }
             Self::Brightness => o.brightness = percentage(o.brightness),
+            Self::Sharpness => {
+                draft.hud.sharpness = (i16::from(draft.hud.sharpness) + n * 10).clamp(0, 100) as u8;
+            }
             Self::Sensitivity => o.sensitivity = percentage(o.sensitivity),
             Self::SmoothLight => o.smooth_light ^= true,
             Self::Clouds => o.clouds ^= true,
@@ -336,17 +350,19 @@ pub fn settings_layout(w: f32, h: f32) -> SettingsLayout {
     let rect = |x: f32, y: f32, width: f32, height: f32| {
         MenuRect::new(ox + x * s, oy + y * s, width * s, height * s)
     };
-    let mut buttons = Vec::with_capacity(28);
+    let mut buttons = Vec::with_capacity(32);
     let mut index = 0usize;
     let rows = Setting::ALL.map(|field| {
-        let (x, y) = if index < 12 {
-            (34. + (index / 6) as f32 * 462., 118. + (index % 6) as f32 * 50.)
+        let (x, y, row_h) = if index < 7 {
+            (34., 113. + index as f32 * 44., 41.)
+        } else if index < 13 {
+            (496., 113. + (index - 7) as f32 * 44., 41.)
         } else {
-            let a = index - 12;
-            (34. + (a / 2) as f32 * 462., 452. + (a % 2) as f32 * 50.)
+            let a = index - 13;
+            (34. + (a / 2) as f32 * 462., 452. + (a % 2) as f32 * 50., 44.)
         };
         index += 1;
-        let row = rect(x, y, 430., 44.);
+        let row = rect(x, y, 430., row_h);
         if field.toggle(&SettingsDraft::default()).is_some() {
             buttons.push(MenuButton {
                 rect: row,
@@ -356,7 +372,7 @@ pub fn settings_layout(w: f32, h: f32) -> SettingsLayout {
         } else {
             for (dx, label, delta) in [(288., "-", -1), (382., "+", 1)] {
                 buttons.push(MenuButton {
-                    rect: rect(x + dx, y + 4., 38., 36.),
+                    rect: rect(x + dx, y + 3., 38., row_h - 6.),
                     label,
                     action: MenuAction::Adjust(field, delta),
                 });

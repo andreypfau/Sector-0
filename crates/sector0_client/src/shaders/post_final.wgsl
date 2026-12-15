@@ -16,6 +16,9 @@ struct PostFinalUniforms {
     scope_center: vec4<f32>, // xy = live projected ocular UV, z = ads_alpha, w = recoil_kick_01
     blizzard: vec4<f32>, // x = face gust dust/streaks, y = edge frost, z = wind_screen_x, w = headwind_01
     weather_fx: vec4<f32>, // x = rain_face, y = pitch_up_01, z = lightning_flash, w = lightning_close
+    grade_params: vec4<f32>, // x = exposure, y = gamma_inv, z = saturation, w = cas_sharpness
+    grade_tint: vec4<f32>,   // rgb = highlight_split_tint, w = toe_lift
+    combat_visor: vec4<f32>, // x = visor_dirt_01, y = visor_dirt_surface_kind, z = heat_shimmer_01, w = visor_dirt_seed
 };
 
 @group(0) @binding(0) var<uniform> u: PostFinalUniforms;
@@ -267,46 +270,188 @@ fn apply_rain_face(
     return perc * perc;
 }
 
-fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
-    let a = 2.51;
-    let b = 0.03;
-    let c = 2.43;
-    let d = 0.59;
-    let e = 0.14;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+// Minecraft-scaled (~270p) pixel-art blast dirt/concrete/snow/soot splats on outer visor.
+// Keeps central aiming reticle (rad < 0.36) 100% clean.
+fn apply_dirt_visor(
+    linear_rgb: vec3<f32>,
+    pos_xy: vec2<f32>,
+    dims: vec2<i32>,
+    aspect: f32,
+    day_factor: f32,
+    visor: vec4<f32>,
+) -> vec3<f32> {
+    let dirt = clamp(visor.x, 0.0, 1.0);
+    let dim_f = max(vec2<f32>(dims), vec2<f32>(1.0));
+    let px_step = max(2.0, round(dim_f.y / 270.0));
+    let pix_id = floor(pos_xy / px_step);
+    let pix_uv = (pix_id * px_step + vec2<f32>(px_step * 0.5)) / dim_f;
+    let centered = pix_uv - vec2<f32>(0.5);
+    let fuv = centered * vec2<f32>(aspect, 1.0);
+    let rad = length(fuv);
+    if (rad < 0.36) {
+        return linear_rgb;
+    }
+    let edge_mask = smoothstep(0.36, 0.80, rad);
+    let outer_rim = smoothstep(0.46, 0.95, rad);
+    let seed = visor.w;
+    let seed_v = vec2<f32>(seed * 0.37 + 3.1, seed * 0.73 + 7.9);
+
+    // Surface palette: 0=mud brown, 1=concrete gray, 2=cold white snow, 3=dark soot.
+    let kind = u32(round(clamp(visor.y, 0.0, 3.0)));
+    var col_dark = vec3<f32>(0.18, 0.13, 0.08);
+    var col_light = vec3<f32>(0.36, 0.27, 0.17);
+    if (kind == 1u) {
+        col_dark = vec3<f32>(0.42, 0.41, 0.38);
+        col_light = vec3<f32>(0.64, 0.63, 0.60);
+    } else if (kind == 2u) {
+        col_dark = vec3<f32>(0.76, 0.83, 0.92);
+        col_light = vec3<f32>(0.94, 0.97, 1.00);
+    } else if (kind == 3u) {
+        col_dark = vec3<f32>(0.05, 0.05, 0.05);
+        col_light = vec3<f32>(0.16, 0.15, 0.14);
+    }
+    let light_scale = mix(0.34, 1.0, smoothstep(0.0, 0.78, day_factor));
+    col_dark *= light_scale;
+    col_light *= light_scale;
+
+    // 1. Voxel-stepped clod splatter clusters around outer perimeter.
+    let clod_uv = fuv * vec2<f32>(11.5, 11.5) + seed_v;
+    let clod_cell = floor(clod_uv);
+    let clod_f = fract(clod_uv);
+    let ch = hash21(clod_cell);
+    var clod_cov = 0.0;
+    if (ch > (0.78 - dirt * edge_mask * 0.38)) {
+        let cx = 0.25 + 0.50 * fract(ch * 17.3);
+        let cy = 0.25 + 0.50 * fract(ch * 31.7);
+        let jitter = (bliz_noise(pix_id * 0.34 + seed_v) - 0.5) * 0.20;
+        let d = max(abs(clod_f.x - cx), abs(clod_f.y - cy)) + jitter;
+        let rad_c = (0.14 + 0.16 * fract(ch * 53.1)) * (0.55 + 0.45 * dirt);
+        if (d < rad_c) {
+            clod_cov = select(0.55, 1.0, d < rad_c * 0.58);
+        }
+    }
+
+    // 2. Crisp scattered micro-grit specks.
+    let grit_uv = fuv * vec2<f32>(34.0, 34.0) + seed_v * 1.9;
+    let grit_cell = floor(grit_uv);
+    let grit_f = fract(grit_uv);
+    let gh = hash21(grit_cell + vec2<f32>(11.7, 5.3));
+    var grit_cov = 0.0;
+    if (gh > (0.86 - dirt * edge_mask * 0.26)) {
+        let gx = 0.24 + 0.52 * fract(gh * 23.9);
+        let gy = 0.24 + 0.52 * fract(gh * 41.3);
+        if (abs(grit_f.x - gx) < 0.16 && abs(grit_f.y - gy) < 0.16) {
+            grit_cov = 0.72;
+        }
+    }
+
+    // 3. Radial blast smear streaks & quantized perimeter dust film.
+    let ang = atan2(fuv.y, fuv.x);
+    let streak_n = bliz_noise(vec2<f32>(ang * 9.0 + seed * 0.9, rad * 4.5));
+    let streak_q = floor(clamp(smoothstep(0.58, 0.92, streak_n) * outer_rim * dirt * 4.0, 0.0, 3.0)) / 3.0;
+
+    let dust_alpha = clamp(
+        max(max(clod_cov * 0.76, grit_cov * 0.62), streak_q * 0.26) * edge_mask * dirt,
+        0.0,
+        0.80,
+    );
+    if (dust_alpha < 0.01) {
+        return linear_rgb;
+    }
+
+    var perc = sqrt(clamp(linear_rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
+    let grain_h = hash21(pix_id + seed_v);
+    let shade = step(0.48, grain_h) * 0.55 + clamp(clod_cov, 0.0, 1.0) * 0.30;
+    let splat_col = mix(col_dark, col_light, clamp(shade, 0.0, 1.0));
+    perc = mix(perc, splat_col, dust_alpha);
+    perc = clamp(perc, vec3<f32>(0.0), vec3<f32>(1.0));
+    return perc * perc;
 }
 
-// Linear HDR input. First-person field items write alpha 4.0 (world exposure parity without vignette);
-// diegetic UI viewmodels (radio/bench) write alpha 6.0 (clean UI tone).
+fn cas_reinhard_compress(c: vec3<f32>) -> vec3<f32> {
+    let pos = max(c, vec3<f32>(0.0));
+    let l = dot(pos, vec3<f32>(0.2126, 0.7152, 0.0722));
+    return pos / (1.0 + l);
+}
+
+// Minimal AgX inset -> log2 contrast rolloff -> outset curve (returns perceptual sRGB 0..1).
+fn agx_lite_srgb(hdr: vec3<f32>) -> vec3<f32> {
+    let agx_inset = mat3x3<f32>(
+        vec3<f32>(0.84247906, 0.04232824, 0.04237565),
+        vec3<f32>(0.07843360, 0.87846864, 0.07843360),
+        vec3<f32>(0.07922375, 0.07916613, 0.87914297),
+    );
+    let agx_outset = mat3x3<f32>(
+        vec3<f32>(1.19687900, -0.05289685, -0.05297164),
+        vec3<f32>(-0.09802088, 1.15190313, -0.09804345),
+        vec3<f32>(-0.09902974, -0.09896118, 1.15107367),
+    );
+    let min_ev = -12.47393;
+    let max_ev = 4.026069;
+    let inset = agx_inset * max(hdr, vec3<f32>(0.0));
+    let log_v = clamp(
+        (log2(max(inset, vec3<f32>(1e-6))) - vec3<f32>(min_ev)) / (max_ev - min_ev),
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+    let x2 = log_v * log_v;
+    let x4 = x2 * x2;
+    let poly = 15.5 * x4 * x2
+        - 40.14 * x4 * log_v
+        + 31.96 * x4
+        - 6.868 * x2 * log_v
+        + 0.4298 * x2
+        + 0.1191 * log_v
+        - vec3<f32>(0.00232);
+    return clamp(
+        agx_outset * clamp(poly, vec3<f32>(0.0), vec3<f32>(1.0)),
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+}
+
+// Linear HDR input -> linear display output via AgX-lite filmic curve.
+// First-person field items write alpha 4.0 (world exposure/curve parity without vignette);
+// diegetic UI viewmodels (radio/bench) write alpha 6.0 (clean crisp UI legibility).
 fn field_tonemap(rgb: vec3<f32>, uv: vec2<f32>, fg_mode: u32) -> vec3<f32> {
     let luma_weights = vec3<f32>(0.2126, 0.7152, 0.0722);
-    let day = smoothstep(0.0, 0.78, u.camera_world_y_time.w);
-    let rain = clamp(u.weather_combat.x, 0.0, 1.0);
+    let exposure = clamp(u.grade_params.x, 0.25, 3.0);
+    let gamma_inv = clamp(u.grade_params.y, 0.5, 2.0);
+    let sat = clamp(u.grade_params.z, 0.3, 1.5);
+    let toe_lift = clamp(u.grade_tint.w, 0.0, 0.02);
+
+    let pos = max(rgb, vec3<f32>(0.0));
     if (fg_mode == 2u) {
-        let lit = aces_tonemap(rgb);
-        let neutral = 1.0 - smoothstep(0.03, 0.14, max(lit.r, max(lit.g, lit.b)) - min(lit.r, min(lit.g, lit.b)));
-        return mix(vec3<f32>(dot(lit, luma_weights)), lit, 0.86 - 0.23 * neutral * day);
-    }
-    if (fg_mode == 1u) {
-        // Match surrounding world exposure (day/night + rain) without corner vignetting.
-        let exposure = mix(0.92, 0.86, day) - 0.06 * rain * day;
-        let lit = aces_tonemap(rgb * exposure);
-        let neutral = 1.0 - smoothstep(0.03, 0.14, max(lit.r, max(lit.g, lit.b)) - min(lit.r, min(lit.g, lit.b)));
-        return mix(vec3<f32>(dot(lit, luma_weights)), lit, 0.92 - 0.14 * neutral * day);
+        let ui_srgb = agx_lite_srgb(pos);
+        let ui_luma = dot(ui_srgb, luma_weights);
+        let ui_bal = clamp(mix(vec3<f32>(ui_luma), ui_srgb, 0.94), vec3<f32>(0.0), vec3<f32>(1.0));
+        return pow(ui_bal, vec3<f32>(2.2 * gamma_inv));
     }
 
-    let centered = (uv - vec2<f32>(0.5)) * vec2<f32>(1.5, 1.0);
-    let vig = 1.0 - 0.06 * dot(centered, centered);
-    let y = dot(rgb, luma_weights);
-    // Preserve clear daytime blue sky and lively daylight while restraining peak midday clipping.
-    let green = smoothstep(0.04, 0.35, (rgb.g - max(rgb.r, rgb.b)) / (y + 0.04));
-    let blue = smoothstep(0.04, 0.32, rgb.b - max(rgb.g, rgb.r));
-    let sat = mix(0.80, 0.96, day) - 0.06 * green - 0.04 * blue - 0.08 * rain;
-    let muted = mix(vec3<f32>(y), rgb, sat);
-    let tint = mix(vec3<f32>(0.86, 0.94, 1.06), vec3<f32>(1.01, 1.0, 0.98), day);
-    let balance = mix(tint, vec3<f32>(0.94, 1.0, 1.05), rain * 0.40);
-    let exposure = mix(0.92, 0.86, day) - 0.06 * rain * day;
-    return aces_tonemap(muted * balance * (exposure * vig));
+    // Preserve dark indoor toe detail while keeping true black at zero.
+    let peak = max(pos.r, max(pos.g, pos.b));
+    let lifted = pos + vec3<f32>(toe_lift * smoothstep(0.0, 0.004, peak));
+    var srgb = agx_lite_srgb(lifted * exposure);
+
+    // Highlight split-tone tint + calibrated time-of-day saturation.
+    let luma_pre = dot(srgb, luma_weights);
+    let hi_weight = 0.35 + 0.65 * smoothstep(0.15, 0.85, luma_pre);
+    srgb = clamp(
+        srgb * mix(vec3<f32>(1.0), u.grade_tint.rgb, hi_weight),
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+    let luma_post = dot(srgb, luma_weights);
+    srgb = clamp(mix(vec3<f32>(luma_post), srgb, sat), vec3<f32>(0.0), vec3<f32>(1.0));
+
+    // Convert back to linear for sRGB ViewTarget with brightness slider soft perceptual gamma.
+    var lin = pow(srgb, vec3<f32>(2.2 * gamma_inv));
+    if (fg_mode == 0u) {
+        let centered = (uv - vec2<f32>(0.5)) * vec2<f32>(1.5, 1.0);
+        let vig = clamp(1.0 - 0.055 * dot(centered, centered), 0.84, 1.0);
+        lin *= vig;
+    }
+    return clamp(lin, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 @fragment
@@ -359,18 +504,69 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         sample_uv = clamp(sample_uv + nausea*sway + morph*swim*mix(0.28,1.0,smoothstep(0.04,0.34,rad_med)),
             vec2<f32>(0.002),vec2<f32>(0.998));
     }
-    var color = textureSampleLevel(scene_tex, linear_sampler, sample_uv, 0.0).rgb;
     let optics = u.optics_flags.x;
+    let enable_atm = (u.optics_flags.y & 1u) != 0u;
+    let strategic_map = (u.optics_flags.y & 2u) != 0u;
+
+    // Subtle upward barrel heat shimmer in lower-center muzzle zone (crosshair & edges stay crisp).
+    let heat_shimmer = clamp(u.combat_visor.z, 0.0, 1.0);
+    if (heat_shimmer > 0.01 && optics == 0u && !strategic_map && u.feed.x < 0.5 && raw_scene_a < 2.0) {
+        let reticle_clear = smoothstep(0.06, 0.15, rad_med);
+        let x_env = 1.0 - smoothstep(0.06, 0.25, abs(in.uv.x - 0.52));
+        let y_env = smoothstep(0.52, 0.64, in.uv.y) * (1.0 - smoothstep(0.86, 0.97, in.uv.y));
+        let shimmer_mask = x_env * y_env * reticle_clear * heat_shimmer;
+        if (shimmer_mask > 0.001) {
+            let w1 = sin(in.uv.y * 54.0 + t_med * 11.5 + sin(in.uv.x * 26.0 - t_med * 3.2) * 1.4);
+            let w2 = cos(in.uv.x * 42.0 + in.uv.y * 31.0 + t_med * 8.3);
+            let shimmer_off = vec2<f32>(w1 * 0.72 + w2 * 0.28, (w2 - w1 * 0.35) * 0.55) * (0.0028 * shimmer_mask);
+            sample_uv = clamp(sample_uv + shimmer_off, vec2<f32>(0.002), vec2<f32>(0.998));
+        }
+    }
+
+    var color = textureSampleLevel(scene_tex, linear_sampler, sample_uv, 0.0).rgb;
     let tint_med = select(0.25, 1.0, optics == 0u);
-    let sharp = min(0.62, 0.42 * (pk * (1.0 - 0.55*morph) + boost));
-    if (sharp > 0.01) {
-        let dx = vec2<f32>(1.0/f32(dims.x),0.0);
-        let dy = vec2<f32>(0.0,1.0/f32(dims.y));
-        let neighbors = (textureSampleLevel(scene_tex,linear_sampler,sample_uv+dx,0.0).rgb +
-            textureSampleLevel(scene_tex,linear_sampler,sample_uv-dx,0.0).rgb +
-            textureSampleLevel(scene_tex,linear_sampler,sample_uv+dy,0.0).rgb +
-            textureSampleLevel(scene_tex,linear_sampler,sample_uv-dy,0.0).rgb) * 0.25;
-        color = max(vec3<f32>(0.0), color + (color-neighbors)*sharp);
+    // 5-tap Reinhard-weighted Luma CAS (combined cleanly with analgesic/stimulant sharpen).
+    if (optics == 0u
+        && !strategic_map
+        && u.feed.x < 0.5
+        && u.status_fx.x < 0.05
+        && raw_scene_a < 5.0
+        && (u.grade_params.w > 0.005 || pk > 0.01 || boost > 0.01))
+    {
+        let med_sharp = clamp(0.55 * (pk * (1.0 - 0.55 * morph) + boost), 0.0, 1.0);
+        let cas_base = clamp(u.grade_params.w, 0.0, 1.0);
+        let eff_sharp = clamp(max(cas_base, med_sharp) + min(cas_base, med_sharp) * 0.25, 0.0, 1.0);
+        if (eff_sharp > 0.005) {
+            let luma_w = vec3<f32>(0.2126, 0.7152, 0.0722);
+            let max_px = dims - vec2<i32>(1);
+            let cas_px = clamp(vec2<i32>(sample_uv * vec2<f32>(dims)), vec2<i32>(0), max_px);
+            let is_vm = raw_scene_a >= 2.0;
+            let c_r = cas_reinhard_compress(color);
+            let l_c = dot(c_r, luma_w);
+
+            let t_n = textureLoad(scene_tex, clamp(cas_px + vec2<i32>(0, -1), vec2<i32>(0), max_px), 0);
+            let t_s = textureLoad(scene_tex, clamp(cas_px + vec2<i32>(0, 1), vec2<i32>(0), max_px), 0);
+            let t_e = textureLoad(scene_tex, clamp(cas_px + vec2<i32>(1, 0), vec2<i32>(0), max_px), 0);
+            let t_w = textureLoad(scene_tex, clamp(cas_px + vec2<i32>(-1, 0), vec2<i32>(0), max_px), 0);
+
+            let n_r = select(c_r, cas_reinhard_compress(t_n.rgb), (t_n.a >= 2.0) == is_vm);
+            let s_r = select(c_r, cas_reinhard_compress(t_s.rgb), (t_s.a >= 2.0) == is_vm);
+            let e_r = select(c_r, cas_reinhard_compress(t_e.rgb), (t_e.a >= 2.0) == is_vm);
+            let w_r = select(c_r, cas_reinhard_compress(t_w.rgb), (t_w.a >= 2.0) == is_vm);
+
+            let l_n = dot(n_r, luma_w);
+            let l_s = dot(s_r, luma_w);
+            let l_e = dot(e_r, luma_w);
+            let l_w = dot(w_r, luma_w);
+            let min_l = min(l_c, min(min(l_n, l_s), min(l_e, l_w)));
+            let max_l = max(l_c, max(max(l_n, l_s), max(l_e, l_w)));
+            let amp = clamp(min(min_l, 1.0 - max_l) / max(max_l, 1e-4), 0.0, 1.0);
+            let w = -sqrt(amp) * mix(0.0, 0.18, eff_sharp);
+            let out_r = max((c_r + w * (n_r + s_r + e_r + w_r)) / (1.0 + 4.0 * w), vec3<f32>(0.0));
+            let out_luma = clamp(dot(out_r, luma_w), 0.0, 0.999);
+            let inv_scale = 1.0 / max(1.0 - out_luma, 0.05);
+            color = clamp(out_r * inv_scale, vec3<f32>(0.0), vec3<f32>(64.0));
+        }
     }
     if (morph > 0.005) {
         let offset = centered / max(0.001, length(centered)) * morph * smoothstep(0.06,0.75,rad_med)*0.0042*tint_med;
@@ -389,8 +585,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     // 2. Volumetric sun shafts (attenuated by smoke transmittance in scene_tex.a; opaque fog already
     // ran in hdr_lighting.wgsl BEFORE vfx_pass so smoke never clips at the horizon or ghosts tanks).
-    let enable_atm = (u.optics_flags.y & 1u) != 0u;
-    let strategic_map = (u.optics_flags.y & 2u) != 0u;
     // Soften sub-pixel terrain detail in elevated views. Keep silhouettes,
     // entity textures, near geometry and overlays at their native resolution.
     if ((strategic_map || visible_feed) && rev_depth > 0.000001 && dist_m > 20.0 && textureLoad(light_gb_tex, px, 0).a > 0.5) {
@@ -434,7 +628,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     // 4. Optics: FLIR (White-Hot / Black-Hot) or P43 NVG (encode perceptual -> linear for sRGB ViewTarget).
     if (optics == 1u || optics == 2u) {
-        let luma = dot(aces_tonemap(color), vec3<f32>(0.299, 0.587, 0.114));
+        let flir_lin = max(color, vec3<f32>(0.0));
+        let luma = dot(flir_lin / (vec3<f32>(1.0) + flir_lin), vec3<f32>(0.299, 0.587, 0.114));
         let geo_heat = textureLoad(heat_tex, px, 0).r * smoke_trans;
         let gb_light = textureLoad(light_gb_tex, px, 0);
         // Vanilla mcrs entities have light.a == 0.0 while opaque terrain has 1.0.
@@ -614,6 +809,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 u.camera_world_y_time.z,
                 u.weather_fx.x,
                 u.blizzard.z,
+            );
+        }
+        if (u.combat_visor.x > 0.005) {
+            color = apply_dirt_visor(
+                color,
+                in.pos.xy,
+                dims,
+                aspect,
+                u.camera_world_y_time.w,
+                u.combat_visor,
             );
         }
         // Close-range lightning strike electric overexposure flash & smooth eye recovery.

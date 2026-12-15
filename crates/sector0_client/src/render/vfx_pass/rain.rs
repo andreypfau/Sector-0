@@ -60,6 +60,80 @@ impl Roofs {
                 .surface_at(p.x.floor() as i32, p.z.floor() as i32)
                 .is_some_and(|s| f64::from(s.top) > p.y)
     }
+
+    /// Exports a 32x32 world-space roof height grid encoded as IEEE-754 binary16 into `out_f16`.
+    /// Columns with no cached surface are encoded as `-1000.0` (unobstructed sky).
+    pub(crate) fn export_roof_height_grid_32x32(
+        &self,
+        origin_x: i32,
+        origin_z: i32,
+        cell_blocks: i32,
+        out_f16: &mut [u16; 1024],
+    ) {
+        let step = cell_blocks.max(1);
+        for gz in 0..32i32 {
+            let wz = origin_z.saturating_add(gz.saturating_mul(step));
+            let row = (gz as usize) * 32;
+            for gx in 0..32i32 {
+                let wx = origin_x.saturating_add(gx.saturating_mul(step));
+                let height = self
+                    .surface_at(wx, wz)
+                    .map(|s| s.top)
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(-1000.0);
+                if let Some(slot) = out_f16.get_mut(row + gx as usize) {
+                    *slot = f32_to_f16_bits(height);
+                }
+            }
+        }
+    }
+}
+
+/// Converts finite `f32` to IEEE-754 binary16 bits (round-to-nearest-even).
+/// Clamps overflow to `±65504.0` and maps `NaN` to `+0.0` so GPU `R16Float` textures stay finite.
+#[must_use]
+pub(crate) fn f32_to_f16_bits(v: f32) -> u16 {
+    if v.is_nan() {
+        return 0;
+    }
+    let clamped = v.clamp(-65_504.0, 65_504.0);
+    let bits = clamped.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let frac = bits & 0x007F_FFFF;
+
+    // Normal binary16 range (biased exponent >= 1 => f32 exponent >= 113).
+    let h_exp = exp - 112;
+    if h_exp >= 1 {
+        let mant = frac >> 13;
+        let rem = frac & 0x1FFF;
+        let round_up = rem > 0x1000 || (rem == 0x1000 && (mant & 1) != 0);
+        let rounded = mant + u32::from(round_up);
+        if rounded >= 0x400 {
+            let next_exp = h_exp + 1;
+            if next_exp >= 31 {
+                return sign | 0x7BFF;
+            }
+            return sign | ((next_exp as u16) << 10);
+        }
+        return sign | ((h_exp as u16) << 10) | (rounded as u16);
+    }
+
+    // Too small to round up even to the minimum binary16 subnormal (2^-24).
+    if exp < 102 {
+        return sign;
+    }
+
+    // Subnormal binary16 (102 <= exp <= 112 => shift in 14..=24).
+    let sig = frac | 0x0080_0000;
+    let shift = (126 - exp) as u32;
+    let half = 1u32 << (shift - 1);
+    let mask = (1u32 << shift) - 1;
+    let mant = sig >> shift;
+    let rem = sig & mask;
+    let round_up = rem > half || (rem == half && (mant & 1) != 0);
+    let out_mant = mant + u32::from(round_up);
+    sign | (out_mant as u16)
 }
 
 /// Rain on the driver's window must stop under the same roofs as world rain.

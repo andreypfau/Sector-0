@@ -1141,16 +1141,14 @@ mod tests {
             front::wgsl,
             valid::{Capabilities, ValidationFlags, Validator},
         };
+        let hdr_src = crate::render::hdr_lighting::shader_source();
         for (name, src) in [
             ("decal.wgsl", include_str!("../shaders/decal.wgsl")),
             (
                 "vfx_particle.wgsl",
                 include_str!("../shaders/vfx_particle.wgsl"),
             ),
-            (
-                "hdr_lighting.wgsl",
-                include_str!("../shaders/hdr_lighting.wgsl"),
-            ),
+            ("hdr_lighting.wgsl", hdr_src.as_str()),
         ] {
             let module = wgsl::parse_str(src)
                 .unwrap_or_else(|e| panic!("{name}:\n{}", e.emit_to_string(src)));

@@ -2,7 +2,7 @@ struct HdrLightingUniforms {
     relative_from_clip: mat4x4<f32>,
     camera_offset_time: vec4<f32>, // xyz = camera_offset, w = time_sec
     viewport_tiles: vec4<u32>,     // x = vp_w, y = vp_h, z = tiles_x, w = tiles_y
-    light_flags: vec4<u32>,        // w bits: 0 sRGB sky, 1 map, 2 regular world lighting
+    light_flags: vec4<u32>,        // w bits: 0 sRGB sky, 1 map, 2 regular world lighting, 3 live_feed, 4 enable_sscs, 5 sscs_high, 6 enable_puddle_ripples
     sun_color_day: vec4<f32>,      // rgb = linear sun color, w = day_factor (0..1)
     sky_ambient: vec4<f32>,        // rgb = linear sky bounce color, w = wetness (0..1)
     fog_color_density: vec4<f32>,  // rgb = linear fog horizon tint, w = base fog density (0 = off)
@@ -16,15 +16,22 @@ struct HdrLightingUniforms {
     cab_y: vec4<f32>,              // panel half width
     cab_z: vec4<f32>,              // panel half height
     storm_fx: vec4<f32>,           // x = cloud_cover, y = lightning_flash, z = lightning_close
+    clip_from_relative: mat4x4<f32>,
+    world_origin_sun: vec4<f32>,   // xy = camera_section.xz*16 mod 4096, z = true_sun_cos, w = true_sun_sin
+    atmos_scatter: vec4<f32>,      // rgb = Mie halo/haze tint, w = Mie g
+    mist_layers: vec4<f32>,        // x = ground mist, y = altitude haze, z = wind drift, w = twilight_dusk_01
+    grade_surface: vec4<f32>,      // x = cloud_shadow, y = macro_var, z = puddles, w = gtao
+    sky_horizon_tint: vec4<f32>,   // rgb = Rayleigh horizon tint, w = foliage SSS
 };
 
 struct ShadowAtlasUniforms {
-    sun_vp: array<mat4x4<f32>, 2>,
+    sun_vp: array<mat4x4<f32>, 3>,
     sun_splits: vec4<f32>,         // x = c0_r, y = c1_r, z = cascade_count, w = spot_count
     spot_vp: array<mat4x4<f32>, 4>,
-    tile_uv_bounds: array<vec4<f32>, 6>,
+    tile_uv_bounds: array<vec4<f32>, 7>,
     sun_dir_enabled: vec4<f32>,    // xyz = clamped sun_dir, w = enabled
     focus_relative: vec4<f32>,     // xyz = ground focus, w = cached terrain coverage
+    far_params: vec4<f32>,         // x = c2_r, y = c2_coverage, zw = reserved
 };
 
 struct DynamicLightGpu {
@@ -43,6 +50,7 @@ struct DynamicLightGpu {
 @group(0) @binding(6) var sky_view_tex: texture_2d<f32>;
 @group(0) @binding(7) var linear_sampler: sampler;
 @group(0) @binding(8) var sky_clouds: texture_2d<f32>;
+@group(0) @binding(9) var gtao_tex: texture_2d<f32>;
 
 @group(1) @binding(0) var shadow_atlas: texture_depth_2d;
 @group(1) @binding(1) var shadow_cmp: sampler_comparison;
@@ -89,215 +97,8 @@ fn unproject_relative(uv: vec2<f32>, rev_depth: f32) -> vec3<f32> {
     return p.xyz / max(abs(p.w), 1e-5) * sign(p.w);
 }
 
-fn sample_shadow_tile(
-    vp: mat4x4<f32>,
-    bounds: vec4<f32>,
-    world_pos: vec3<f32>,
-    bias: f32,
-    texel_radius: vec2<f32>,
-    rot_angle: f32,
-) -> f32 {
-    let clip = vp * vec4<f32>(world_pos, 1.0);
-    if (clip.w <= 1e-4) {
-        return 1.0;
-    }
-    let ndc = clip.xyz / clip.w;
-    if (ndc.x < -1.0 || ndc.x > 1.0 || ndc.y < -1.0 || ndc.y > 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
-        return 1.0;
-    }
-    // Map local_uv into the full un-inset tile rect (matching raster viewport),
-    // then clamp PCF samples against the 1-texel-inset bounds to avoid cross-tile bleed.
-    let one_texel = vec2<f32>(1.0 / 2048.0, 1.0 / 1536.0);
-    let full_min = bounds.xy - one_texel;
-    let full_max = bounds.zw + one_texel;
-    let local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    let base_uv = mix(full_min, full_max, local_uv);
-    let cmp_z = clamp(ndc.z - bias, 0.0, 1.0);
-
-    let ca = cos(rot_angle);
-    let sa = sin(rot_angle);
-    let offsets = array<vec2<f32>, 9>(
-        vec2<f32>(0.0, 0.0),
-        vec2<f32>(-0.61, 0.24),
-        vec2<f32>(0.53, 0.42),
-        vec2<f32>(-0.22, -0.71),
-        vec2<f32>(0.76, -0.35),
-        vec2<f32>(-0.88, -0.18),
-        vec2<f32>(0.15, 0.86),
-        vec2<f32>(0.40, -0.82),
-        vec2<f32>(-0.46, 0.78),
-    );
-    var sum = 0.0;
-    for (var i = 0u; i < 9u; i = i + 1u) {
-        let o = offsets[i];
-        let r = vec2<f32>(o.x * ca - o.y * sa, o.x * sa + o.y * ca) * texel_radius;
-        let suv = clamp(base_uv + r, bounds.xy, bounds.zw);
-        sum = sum + textureSampleCompareLevel(shadow_atlas, shadow_cmp, suv, cmp_z);
-    }
-    return sum / 9.0;
-}
-
-fn sample_shadow_tile_4tap(
-    vp: mat4x4<f32>,
-    bounds: vec4<f32>,
-    world_pos: vec3<f32>,
-    bias: f32,
-    texel_radius: vec2<f32>,
-    rot_angle: f32,
-) -> f32 {
-    let clip = vp * vec4<f32>(world_pos, 1.0);
-    if (clip.w <= 1e-4) {
-        return 1.0;
-    }
-    let ndc = clip.xyz / clip.w;
-    if (ndc.x < -1.0 || ndc.x > 1.0 || ndc.y < -1.0 || ndc.y > 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
-        return 1.0;
-    }
-    let one_texel = vec2<f32>(1.0 / 2048.0, 1.0 / 1536.0);
-    let full_min = bounds.xy - one_texel;
-    let full_max = bounds.zw + one_texel;
-    let local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    let base_uv = mix(full_min, full_max, local_uv);
-    let cmp_z = clamp(ndc.z - bias, 0.0, 1.0);
-
-    let ca = cos(rot_angle);
-    let sa = sin(rot_angle);
-    let offsets = array<vec2<f32>, 4>(
-        vec2<f32>(-0.55, 0.35),
-        vec2<f32>(0.45, 0.55),
-        vec2<f32>(0.55, -0.45),
-        vec2<f32>(-0.45, -0.55),
-    );
-    var sum = 0.0;
-    for (var i = 0u; i < 4u; i = i + 1u) {
-        let o = offsets[i];
-        let r = vec2<f32>(o.x * ca - o.y * sa, o.x * sa + o.y * ca) * texel_radius;
-        let suv = clamp(base_uv + r, bounds.xy, bounds.zw);
-        sum = sum + textureSampleCompareLevel(shadow_atlas, shadow_cmp, suv, cmp_z);
-    }
-    return sum * 0.25;
-}
-
-fn sample_shadow_tile_1tap(
-    vp: mat4x4<f32>,
-    bounds: vec4<f32>,
-    world_pos: vec3<f32>,
-    bias: f32,
-) -> f32 {
-    let clip = vp * vec4<f32>(world_pos, 1.0);
-    if (clip.w <= 1e-4) {
-        return 1.0;
-    }
-    let ndc = clip.xyz / clip.w;
-    if (ndc.x < -1.0 || ndc.x > 1.0 || ndc.y < -1.0 || ndc.y > 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
-        return 1.0;
-    }
-    let one_texel = vec2<f32>(1.0 / 2048.0, 1.0 / 1536.0);
-    let local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    let base_uv = clamp(mix(bounds.xy - one_texel, bounds.zw + one_texel, local_uv), bounds.xy, bounds.zw);
-    return textureSampleCompareLevel(shadow_atlas, shadow_cmp, base_uv, clamp(ndc.z - bias, 0.0, 1.0));
-}
-
-fn eval_sun_shadow(world_pos: vec3<f32>, n: vec3<f32>, dist_cam: f32, rot_angle: f32) -> f32 {
-    if (shadow_u.sun_dir_enabled.w < 0.5 || shadow_u.sun_splits.z < 0.5) {
-        return 1.0;
-    }
-    let sun_dir = normalize(shadow_u.sun_dir_enabled.xyz);
-    let ndotl = max(dot(n, sun_dir), 0.0);
-    let slope = 1.0 - ndotl;
-    let c0_r = shadow_u.sun_splits.x;
-    let c1_r = shadow_u.sun_splits.y;
-    let cascades = shadow_u.sun_splits.z;
-    // Scale world-space offsets gently with texel size, then use the exact
-    // orthographic depth span from cascade_for_section for the comparison.
-    let c0_scale = sqrt(c0_r / 32.0);
-    let c1_scale = sqrt(c1_r / 128.0);
-    let normal_bias_c0 = n * ((0.008 + 0.018 * slope) * c0_scale);
-    let normal_bias_c1 = n * ((0.022 + 0.038 * slope) * c1_scale);
-    let bias_c0 = (0.012 + 0.028 * slope) * c0_scale / max(84.0, c0_r * 2.3);
-    let bias_c1 = (0.038 + 0.075 * slope) * c1_scale / max(84.0, c1_r * 2.3);
-    let texel = vec2<f32>(1.35 / 2048.0, 1.35 / 1536.0);
-    let outer_filter = texel * clamp(128.0 / c1_r, 0.70, 1.35);
-    let outer_radius = min(c1_r, shadow_u.focus_relative.w);
-    let fade = smoothstep(outer_radius * 0.76, outer_radius * 0.95, dist_cam);
-
-    if (dist_cam < c0_r * 0.92) {
-        if (cascades < 1.5) {
-            // Single-cascade Medium preset uses fast 4-tap rotated Vogel PCF.
-            let s0 = sample_shadow_tile_4tap(
-                shadow_u.sun_vp[0],
-                shadow_u.tile_uv_bounds[0],
-                world_pos + normal_bias_c0,
-                bias_c0,
-                texel,
-                rot_angle,
-            );
-            return mix(s0, 1.0, smoothstep(c0_r * 0.75, c0_r * 0.92, dist_cam));
-        }
-        // Narrow double-cascade overlap band cuts 18-tap fragments by >60% while keeping smooth seams.
-        let blend = smoothstep(c0_r * 0.74, c0_r * 0.92, dist_cam);
-        let kernel = mix(texel, min(outer_filter * (c1_r / c0_r), texel * 4.0), blend);
-        let s0 = sample_shadow_tile(
-            shadow_u.sun_vp[0],
-            shadow_u.tile_uv_bounds[0],
-            world_pos + normal_bias_c0,
-            bias_c0,
-            kernel,
-            rot_angle,
-        );
-        if (blend > 0.0) {
-            let s1 = sample_shadow_tile(
-                shadow_u.sun_vp[1],
-                shadow_u.tile_uv_bounds[1],
-                world_pos + normal_bias_c1,
-                bias_c1,
-                outer_filter,
-                rot_angle,
-            );
-            return mix(s0, mix(s1, 1.0, fade), blend);
-        }
-        return s0;
-    }
-    if (cascades >= 1.5 && dist_cam < outer_radius * 0.95) {
-        let s1 = sample_shadow_tile(
-            shadow_u.sun_vp[1],
-            shadow_u.tile_uv_bounds[1],
-            world_pos + normal_bias_c1,
-            bias_c1,
-            outer_filter,
-            rot_angle,
-        );
-        return mix(s1, 1.0, fade);
-    }
-    return 1.0;
-}
-
-fn eval_spot_shadow(tile_idx: i32, world_pos: vec3<f32>, rot_angle: f32) -> f32 {
-    if (tile_idx < 0 || tile_idx >= 4 || f32(tile_idx) >= shadow_u.sun_splits.w) {
-        return 1.0;
-    }
-    let texel = vec2<f32>(1.2 / 2048.0, 1.2 / 1536.0);
-    return sample_shadow_tile(
-        shadow_u.spot_vp[tile_idx],
-        shadow_u.tile_uv_bounds[2 + tile_idx],
-        world_pos,
-        0.0015,
-        texel,
-        rot_angle,
-    );
-}
-
-fn eval_spot_shadow_fast(tile_idx: i32, world_pos: vec3<f32>) -> f32 {
-    if (tile_idx < 0 || tile_idx >= 4 || f32(tile_idx) >= shadow_u.sun_splits.w) {
-        return 1.0;
-    }
-    return sample_shadow_tile_1tap(
-        shadow_u.spot_vp[tile_idx],
-        shadow_u.tile_uv_bounds[2 + tile_idx],
-        world_pos,
-        0.0018,
-    );
-}
+// Shadow evaluation functions (eval_sun_shadow, eval_spot_shadow, eval_spot_shadow_fast,
+// eval_contact_shadow) are provided by hdr_lighting_shadows.wgsl.
 
 fn eval_single_light(
     l: DynamicLightGpu,
@@ -644,18 +445,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let day_f = clamp(u.sun_color_day.w, 0.0, 1.0);
             let void_col = vec3<f32>(0.028, 0.044, 0.016) * mix(0.18, 1.0, day_f);
             sky_lin = mix(sky_lin, void_col, below_horizon);
-        } else if (u.feed_horizon.y > 0.0) {
-            let ray = normalize(unproject_relative(in.uv, 0.0001) - u.camera_offset_time.xyz);
-            sky_lin = mix(u.fog_color_density.rgb, sky_lin, smoothstep(-0.02, 0.16, ray.y));
         } else {
-            let day_clear = clamp(u.sun_color_day.w, 0.0, 1.0) * (1.0 - clamp(u.fog_params.z, 0.0, 1.0) * 0.7);
-            let luma = dot(sky_lin, vec3<f32>(0.2126, 0.7152, 0.0722));
-            if (luma > 0.86) {
-                let sun_boost = select(2.6, 1.4, field);
-                sky_lin = sky_lin * (1.0 + (luma - 0.86) * sun_boost);
+            let live_feed = (u.light_flags.w & 8u) != 0u;
+            if (!live_feed) {
+                let day_clear = clamp(u.sun_color_day.w, 0.0, 1.0) * (1.0 - clamp(u.fog_params.z, 0.0, 1.0) * 0.7);
+                let luma = dot(sky_lin, vec3<f32>(0.2126, 0.7152, 0.0722));
+                if (luma > 0.86) {
+                    let sun_boost = select(2.6, 1.4, field);
+                    sky_lin = sky_lin * (1.0 + (luma - 0.86) * sun_boost);
+                }
+                if (field) {
+                    sky_lin *= mix(1.0, 1.03, day_clear);
+                }
             }
-            if (field) {
-                sky_lin *= mix(1.0, 1.03, day_clear);
+            if (u.feed_horizon.y > 0.0) {
+                let ray = normalize(unproject_relative(in.uv, 0.0001) - u.camera_offset_time.xyz);
+                let aerial_horizon = eval_aerial_color(ray, u.feed_horizon.y);
+                sky_lin = mix(aerial_horizon, sky_lin, smoothstep(-0.02, 0.18, ray.y));
             }
         }
         if (u.moon.w > 0.001 && !strategic_map) {
@@ -680,7 +486,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let light_gb = textureLoad(light_tex, px, 0);
 
     let ao = clamp(albedo_ao.a, 0.25, 1.0);
-    let n = octahedral_decode(norm_mot.xy);
+    let n_raw = octahedral_decode(norm_mot.xy);
+    let is_diag_foliage = light_gb.a > 0.5 && abs(n_raw.y) < 0.12 && abs(n_raw.x) > 0.45 && abs(n_raw.z) > 0.45;
+    let n = select(n_raw, vec3<f32>(0.0, 1.0, 0.0), is_diag_foliage);
     // mcrs entity shading.wgsl applies two fixed lights to the sRGB texel
     // before our HDR pass. Undo that baked factor once, before linearization.
     // Custom avatars and vehicles already supply the original albedo.
@@ -694,7 +502,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Physical matte dielectric floor (~1.6% linear) keeps black concrete / coal roofs legible in
     // daylight instead of crushing to #000000 void, while unlit interiors still go dark via irradiance.
     let raw_albedo = srgb_to_linear(surface);
-    let albedo = select(raw_albedo, raw_albedo * 0.985 + vec3<f32>(0.016), light_gb.a > 0.5);
+    let base_albedo = select(raw_albedo, raw_albedo * 0.985 + vec3<f32>(0.016), light_gb.a > 0.5);
     let block_light = clamp(light_gb.g / 240.0, 0.0, 1.0);
     let sky_light = clamp(light_gb.b / 240.0, 0.0, 1.0);
 
@@ -704,7 +512,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let dist_cam = length(to_cam);
     let view_dir = to_cam / max(dist_cam, 1e-4);
 
-    // Interleaved gradient noise for smooth rotated Poisson PCF without banding.
+    let macro_var = eval_macro_variation(world_pos, n, light_gb.a > 0.5);
+    let albedo = base_albedo * macro_var.x;
+
+    // Interleaved gradient noise for smooth rotated Poisson PCF and SSCS jitter without banding.
     let ign = fract(52.9829189 * fract(dot(in.pos.xy, vec2<f32>(0.06711056, 0.00583715))));
     let rot_angle = ign * 6.2831853;
 
@@ -716,32 +527,40 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let wetness = clamp(u.sky_ambient.w, 0.0, 1.0) * smoothstep(0.77, 0.99, sky_light);
     // A fixed filter orientation keeps a stationary shadow edge stable while panning.
     let shadow_dist = distance(world_pos, shadow_u.focus_relative.xyz);
-    let sun_shadow = eval_sun_shadow(world_pos, n, shadow_dist, 0.0);
+    let sun_shadow = min(
+        eval_sun_shadow(world_pos, n, shadow_dist, 0.0),
+        eval_contact_shadow(world_pos, n, sun_dir, dist_cam, ign),
+    ) * eval_cloud_shadow(world_pos, sun_dir, dist_cam);
 
     let ndotl_raw = dot(n, sun_dir);
     let ndotl = max(ndotl_raw, 0.0);
     // Tighter lower edge prevents back-facing walls from leaking sunlit seams at block intersections.
     let sun_lit_gate = smoothstep(-0.04, 0.22, ndotl_raw);
-    let sky_exposure = mix(0.015, 1.0, sky_light * sky_light);
+    let sky_exposure = pow(smoothstep(0.03, 0.95, sky_light), 2.0);
+    let sun_wrap_floor = mix(0.22, 0.08, day_factor);
     let sun_direct = u.sun_color_day.rgb
-        * mix(0.32, 1.0, ndotl)
+        * mix(sun_wrap_floor, 1.0, ndotl)
         * sun_lit_gate
         * sun_shadow
-        * sky_exposure
-        * mix(0.34, 1.24, day_factor);
+        * sky_exposure;
 
-    // Hemisphere ambient: readable moonlit silhouettes outdoors at night while zero-skylight rooms
-    // remain dark so flashlights/NVG matter, with crisp cool sky bounce in daytime cast shadows.
-    let ground_bounce = vec3<f32>(0.20, 0.22, 0.26) * mix(0.16, 1.0, day_factor);
-    let sky_bounce = mix(ground_bounce, u.sky_ambient.rgb, n.y * 0.5 + 0.5);
-    let shadow_cool = mix(vec3<f32>(0.88, 0.93, 1.06), vec3<f32>(1.0), sun_shadow);
+    // Hemisphere ambient: calibrated sky zenith + horizon ring + ground bounce.
+    // Strictly zero sky bounce when sky_light == 0 so indoor_fill + GTAO govern dark rooms.
+    let ground_bounce = vec3<f32>(0.16, 0.17, 0.16) * mix(0.14, 1.0, day_factor);
+    let horizon_ring = (1.0 - abs(n.y)) * (1.0 - abs(n.y));
+    let sky_bounce = mix(
+        mix(ground_bounce, u.sky_ambient.rgb, n.y * 0.5 + 0.5),
+        u.sky_horizon_tint.rgb,
+        horizon_ring * (0.22 + 0.35 * clamp(u.mist_layers.w, 0.0, 1.0)),
+    );
+    let shadow_cool = mix(vec3<f32>(0.90, 0.94, 1.05), vec3<f32>(1.0), sun_shadow);
     // Skin and native entity surfaces get diffuse daylight even when turned
     // away from the sun. Keep terrain, equipment, indoor and night contrast.
     let character = light_gb.a < 0.5 && light_gb.r < 0.5;
-    let skin_fill = select(0.0, 0.16 * sky_light * day_factor * (1.0 - sun_lit_gate * sun_shadow), character);
-    let indoor_fill = (1.0 - sky_light) * (0.0025 + 0.018 * day_factor);
-    let ambient = (sky_bounce * shadow_cool * mix(0.04, 0.74, sky_light) * mix(0.88, 1.0, day_factor)
-        + vec3<f32>(indoor_fill)) * ao
+    let skin_fill = select(0.0, 0.14 * sky_light * day_factor * (1.0 - sun_lit_gate * sun_shadow), character);
+    let indoor_fill = (1.0 - sky_light) * mix(0.011, 0.028, day_factor);
+    let sky_hemi_weight = sky_light * (0.65 + 0.35 * sky_light);
+    let ambient = (sky_bounce * shadow_cool * sky_hemi_weight + vec3<f32>(indoor_fill)) * ao
         + vec3<f32>(skin_fill);
 
     // Warm voxel block lighting (torches, lamps, fires).
@@ -755,12 +574,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let grazing = 1.0 - clamp(dot(n, view_dir), 0.0, 1.0);
     let wet_lobe = up_wet * (0.025 + 0.14 * grazing * grazing) * (1.0 - 0.72 * rain);
     let luminance = dot(albedo_ao.rgb, vec3<f32>(0.299, 0.587, 0.114));
-    // Preserve texture headroom on high-albedo snow/white planes so midday sun never clips or blooms white.
-    let bright_albedo = smoothstep(0.68, 0.96, luminance);
-    let dry_glint = smoothstep(0.30, 0.85, luminance) * 0.12 * (1.0 - wetness) * (1.0 - 0.65 * bright_albedo);
+    // Soft snow headroom protection so midday sun preserves texture detail without harsh dark clipping.
+    let bright_albedo = smoothstep(0.82, 0.99, luminance);
+    let rough_mod = clamp(1.0 + macro_var.y * 2.5, 0.72, 1.28);
+    let dry_glint = smoothstep(0.30, 0.85, luminance)
+        * 0.075
+        * (1.0 - wetness)
+        * (1.0 - 0.65 * bright_albedo)
+        * clamp(1.0 - macro_var.y * 1.4, 0.70, 1.30);
     let sun_spec = select(
-        pow(max(dot(n, half_sun), 0.0), mix(42.0, 18.0, up_wet))
-            * (dry_glint + wet_lobe)
+        pow(max(dot(n, half_sun), 0.0), mix(42.0, 18.0, up_wet) / rough_mod)
+            * (dry_glint + wet_lobe * 0.65)
             * (1.0 - smoothstep(150.0, 200.0, dist_cam))
             * sun_lit_gate
             * sun_shadow
@@ -777,20 +601,30 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // silhouettes merge with the night sky even when standing in open terrain.
     let night = select(0.0, 1.0 - smoothstep(0.0, 0.36, day_factor), field);
     let paint_bounce = vec3<f32>(0.15, 0.145, 0.135) * day_factor
-        + vec3<f32>(0.012, 0.016, 0.024) * night;
+        + vec3<f32>(0.014, 0.018, 0.028) * night;
     let equipment_fill = select(vec3<f32>(0.0), paint_bounce * sky_exposure * ao, equipment);
     // Let sky bounce carry matte paint in the shade. Reduce its sun-facing
     // response before bloom, with a separate allowance for rain reflections.
     let paint = field && equipment;
-    let cloud_cover = select(0.0, rain * day_factor, field);
     let direct = sun_direct * select(1.0, select(0.45, 0.34, field), equipment)
-        * (1.0 - 0.33 * cloud_cover)
-        * (1.0 - 0.32 * bright_albedo);
+        * (1.0 - 0.12 * bright_albedo);
     let gloss = select(1.0, mix(0.18, 0.46, up_wet), paint);
-    let moon = mix(vec3<f32>(1.0), vec3<f32>(0.84, 0.94, 1.12), night);
-    let skylight = ambient * (1.0 + 0.28 * cloud_cover);
+    // Multi-bounce colored GTAO modulates indirect/ambient bounce only, never direct sunlight.
+    let gtao_mb = eval_gtao_multibounce(in.uv, albedo);
+    let indirect = (ambient + equipment_fill) * gtao_mb;
     let damp = select(1.0, 1.0 - 0.18 * up_wet, field && !character);
-    var hdr = albedo * damp * ((skylight + equipment_fill + direct) * moon + block_glow)
+    let sss = eval_foliage_sss(
+        albedo,
+        light_gb,
+        is_diag_foliage,
+        view_dir,
+        sun_dir,
+        sun_shadow,
+        sky_exposure,
+        day_factor,
+    );
+    var hdr = albedo * damp * (indirect + direct + block_glow)
+        + sss
         + u.sun_color_day.rgb * sun_spec * gloss;
 
     // Electric sky-exposed terrain illumination during lightning strikes (strongest at night & outdoors).
@@ -851,36 +685,28 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     hdr = max(hdr, vec3<f32>(0.0));
 
-    // Apply atmospheric distance + height fog strictly to opaque geometry BEFORE translucent
-    // water/smoke VFX so smoke plumes never get cut at the horizon or ghosted by foreground depth.
+    hdr = eval_rain_puddles(
+        hdr,
+        albedo,
+        world_pos,
+        n,
+        view_dir,
+        sun_dir,
+        sun_shadow,
+        sky_light,
+        sky_exposure,
+        day_factor,
+        wetness,
+        rain,
+        dist_cam,
+        light_gb,
+        is_diag_foliage,
+    );
+
+    // Apply atmospheric distance + 2-layer height fog + aerial horizon strictly to opaque geometry
+    // BEFORE translucent water/smoke VFX so smoke plumes never get cut at the horizon or ghosted.
     if (u.fog_color_density.w > 0.00001 && dist_cam > 1.25) {
-        let world_y = u.fog_params.x + (world_pos.y - cam_pos.y);
-        let mist_h = max(world_y - u.fog_params.y, 0.0);
-        let snow_veil = clamp(u.moon.w, 0.0, 1.0);
-        let storm = clamp((snow_veil - 0.42) / 0.58, 0.0, 1.0);
-        // In a full blizzard, snow haze fills the whole vertical volume instead of clinging only to feet.
-        let height_factor = mix(exp(-mist_h * 0.085), 0.72 + 0.28 * exp(-mist_h * 0.045), storm);
-        let weather = clamp(max(u.fog_params.z * 0.85 + u.fog_params.w * 0.55, snow_veil), 0.0, 1.0);
-        let fog_start = mix(28.0, mix(9.0, 3.2, snow_veil), weather);
-        let gust_wave = 1.0 + 0.14 * storm * sin(u.camera_offset_time.w * 1.65 - dot(world_pos.xz, vec2<f32>(0.09, 0.07)));
-        // Ground haze follows horizontal sight distance, with weaker
-        // extinction through the vertical column above it.
-        let fog_path = select(dist_cam, length(to_cam * vec3<f32>(1.0, 0.44, 1.0)), u.feed_horizon.y > 0.0);
-        let dist_fog = 1.0 - exp(-max(fog_path - fog_start, 0.0) * u.fog_color_density.w * gust_wave);
-        let mist = (1.0 - exp(-max(fog_path - mix(20.0, 4.5, snow_veil), 0.0) * (0.0075 + 0.015 * snow_veil + 0.010 * storm) * height_factor * gust_wave)) * (0.04 + 0.14 * weather + 0.28 * snow_veil);
-        let dust = (1.0 - exp(-max(dist_cam - 5.0, 0.0) * 0.014 * u.fog_params.w)) * 0.44 * u.fog_params.w;
-        let fog_amt = clamp(max(dist_fog, mist) + dust, 0.0, mix(0.72, 0.93, snow_veil));
-        let fog_col = mix(u.fog_color_density.rgb, vec3<f32>(0.42, 0.40, 0.37), u.fog_params.w * 0.55);
-        hdr = mix(hdr, fog_col, fog_amt);
-        // Aerial horizon fog only. Preserve contrast looking straight down
-        // even at high altitude, where distance to the ground can be large.
-        if (u.feed_horizon.y > 0.0) {
-            let range = length(to_cam.xz);
-            let fade = smoothstep(u.feed_horizon.x, u.feed_horizon.y, range);
-            // Sky texels behind terrain are not rendered. Sampling them produces
-            // a dark arc on the ground, so both sides meet at the same fog tint.
-            hdr = mix(hdr, u.fog_color_density.rgb, fade);
-        }
+        hdr = eval_atmosphere_fog(hdr, world_pos, cam_pos, to_cam, dist_cam);
     }
 
     return vec4<f32>(hdr, 1.0);

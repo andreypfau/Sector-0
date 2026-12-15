@@ -276,8 +276,8 @@ impl WeaponInstanceState {
                 vel_mult *= att.vel_mult;
                 ads_time_mult *= att.ads_time_mult;
                 sway_mult *= att.sway_mult;
-                // Tactical laser hipfire tighten only applies while the device is turned on.
-                if slot != AttachSlotKind::TacticalSide || self.tactical_mode.is_active() {
+                // Tactical laser hipfire tighten only applies while the laser emitter is actually active.
+                if slot != AttachSlotKind::TacticalSide || self.tactical_mode.has_laser() {
                     hipfire_spread_mult *= att.hipfire_spread_mult;
                 }
                 heat_mult *= att.heat_mult;
@@ -615,5 +615,48 @@ mod cadence_tests {
             assert!(cheat.cycle_fire_shot(&cat, 1000).is_ok());
             assert_eq!(cheat.cycle_fire_shot(&cat, 1000), Err(FireReject::RateLimited));
         }
+    }
+
+    #[test]
+    fn tactical_hipfire_tighten_requires_active_laser_not_flashlight_only() {
+        let json = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../assets/weapons/weapons_catalog.json"),
+        )
+        .expect("weapons catalog");
+        let cat = WeaponCatalog::load_from_json(&json).expect("parse catalog");
+        let mut rifle =
+            WeaponInstanceState::from_catalog_default(&cat, "ak12_2023", None).expect("ak12");
+        rifle
+            .apply_attach_swap(
+                &cat,
+                AttachSlotKind::TacticalSide,
+                Some("tac_klesh2ps".to_owned()),
+            )
+            .expect("attach klesh2ps");
+
+        rifle.tactical_mode = TacticalMode::Off;
+        assert!((rifle.effective_stats(&cat).hipfire_spread_mult - 1.0).abs() < 1e-6);
+
+        rifle.tactical_mode = TacticalMode::Flashlight;
+        assert!(
+            (rifle.effective_stats(&cat).hipfire_spread_mult - 1.0).abs() < 1e-6,
+            "flashlight-only mode must not tighten hipfire spread"
+        );
+
+        rifle.tactical_mode = TacticalMode::IrFlood;
+        assert!(
+            (rifle.effective_stats(&cat).hipfire_spread_mult - 1.0).abs() < 1e-6,
+            "IR flood without laser must not tighten hipfire spread"
+        );
+
+        rifle.tactical_mode = TacticalMode::FlashlightLaser;
+        assert!(
+            (rifle.effective_stats(&cat).hipfire_spread_mult - 0.72).abs() < 1e-5,
+            "flashlight+laser must apply 0.72x hipfire tighten"
+        );
+
+        rifle.tactical_mode = TacticalMode::LaserVis;
+        assert!((rifle.effective_stats(&cat).hipfire_spread_mult - 0.72).abs() < 1e-5);
     }
 }

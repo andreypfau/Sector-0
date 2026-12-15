@@ -1,4 +1,4 @@
-use super::{Card, Extracted, HEADER, MAX_CARDS, RADIUS, SECTION_WORDS};
+use super::{Card, Extracted, HEADER, MAX_CARDS, RADIUS_XZ, RADIUS_Y, SECTION_WORDS};
 use bevy::core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT;
 use bevy::prelude::*;
 use bevy::render::render_resource::PipelineCache as BevyPipelines;
@@ -43,6 +43,7 @@ pub(in crate::render) struct FoliageGpu {
     revision: u64,
     count: u32,
     active: bool,
+    tint_active: bool,
     static_preview: bool,
 }
 
@@ -117,23 +118,21 @@ impl FoliageGpu {
                 }),
             }],
         });
-        let tex = |binding, sample_type| BindGroupLayoutEntry {
-            binding,
-            visibility: ShaderStages::FRAGMENT,
-            ty: BindingType::Texture {
-                sample_type,
-                view_dimension: TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
         let tint_layout = layout(
             "foliage tint",
             &[
-                tex(0, TextureSampleType::Depth),
-                tex(1, TextureSampleType::Float { filterable: false }),
                 BindGroupLayoutEntry {
-                    binding: 2,
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Depth,
+                        view_dimension: TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
                     visibility: ShaderStages::FRAGMENT,
                     ty: BindingType::Buffer {
                         ty: BufferBindingType::Storage { read_only: true },
@@ -208,9 +207,10 @@ impl FoliageGpu {
             false,
         );
         let shadow = pipeline("fs_shadow", &[], Some(CompareFunction::LessEqual), true);
-        let [albedo, normal_fmt, _] = GBUFFER_FORMATS;
+        let [albedo, normal_fmt, light_fmt] = GBUFFER_FORMATS;
         // Multiply existing albedo by (src.rgb + 1 - src.a). AO stays untouched.
         // Second target optionally overrides octahedral normal.rg for thin crop/grass planes.
+        // Third target writes foliage SSS into light.r while preserving light.gba.
         let tint = pipeline(
             "fs_tint",
             &[
@@ -238,6 +238,11 @@ impl FoliageGpu {
                     }),
                     write_mask: ColorWrites::RED | ColorWrites::GREEN,
                 }),
+                Some(ColorTargetState {
+                    format: light_fmt,
+                    blend: None,
+                    write_mask: ColorWrites::RED,
+                }),
             ],
             None,
             false,
@@ -257,6 +262,7 @@ impl FoliageGpu {
             revision: 0,
             count: 0,
             active: false,
+            tint_active: false,
             static_preview: false,
         }
     }
@@ -318,16 +324,18 @@ pub(super) fn prepare(
     gpu: Option<ResMut<FoliageGpu>>,
     (terrain, pipelines, stream): (Option<Res<Terrain>>, Res<BevyPipelines>, Res<Stream>),
 ) {
-    let active = data.range > 0. && data.mask.len() > HEADER;
+    let detail_active = data.range > 0. && data.mask.len() > HEADER;
+    let tint_active = data.tint_active && data.mask.len() > HEADER;
     let Some(mut gpu) = gpu else {
-        if active {
+        if tint_active || detail_active {
             commands.insert_resource(FoliageGpu::new(device.wgpu_device()));
         }
         return;
     };
     gpu.active = false;
+    gpu.tint_active = false;
     if let Some(terrain) = terrain.filter(|terrain| terrain.path().is_full()) {
-        if gpu.native.is_none() && active {
+        if gpu.native.is_none() && detail_active {
             gpu.native = Some(Native::new(
                 device.wgpu_device(),
                 &pipelines,
@@ -342,7 +350,7 @@ pub(super) fn prepare(
         gpu.native = None;
     }
     gpu.static_preview = data.static_preview;
-    let Some(view) = view.filter(|_| active) else {
+    let Some(view) = view.filter(|_| tint_active || detail_active) else {
         return;
     };
     let inverse = view.clip_from_relative.inverse();
@@ -368,27 +376,37 @@ pub(super) fn prepare(
         clip: view.clip_from_relative.to_cols_array_2d(),
         inverse: inverse.to_cols_array_2d(),
         eye_time: view.camera_offset.extend(data.time).to_array(),
-        origin: base.extend(RADIUS).to_array(),
-        grid: (view.camera_section - data.center).extend(0).to_array(),
+        origin: base.extend(RADIUS_XZ).to_array(),
+        grid: (view.camera_section - data.center).extend(RADIUS_Y).to_array(),
         wind: [0.8, 0.6, data.wind, data.range],
     };
     queue.write_buffer(&gpu.uniforms, 0, bytemuck::bytes_of(&gpu.scene));
-    gpu.active = true;
+    gpu.active = detail_active;
+    gpu.tint_active = tint_active;
 }
 
-pub(super) fn draw(
+fn load_attachment(view: &TextureView) -> Option<RenderPassColorAttachment<'_>> {
+    Some(RenderPassColorAttachment {
+        view,
+        depth_slice: None,
+        resolve_target: None,
+        ops: Operations {
+            load: LoadOp::Load,
+            store: StoreOp::Store,
+        },
+    })
+}
+
+pub(super) fn draw_tint(
     view: ViewQuery<&ViewDepthStencilTexture>,
     frame: Option<Res<DeferredFrame>>,
     gpu: Option<Res<FoliageGpu>>,
     (device, queue): (Res<RenderDevice>, Res<RenderQueue>),
     timings: Option<Res<crate::render::gpu_timers::GpuSamples>>,
-    mut clocks: Local<(
-        crate::render::gpu_timers::PassClock,
-        crate::render::gpu_timers::PassClock,
-    )>,
+    mut clock: Local<crate::render::gpu_timers::PassClock>,
     mut ctx: RenderContext,
 ) {
-    let (Some(frame), Some(gpu)) = (frame, gpu.filter(|g| g.active)) else {
+    let (Some(frame), Some(gpu)) = (frame, gpu.filter(|g| g.tint_active)) else {
         return;
     };
     let depth = view.into_inner();
@@ -409,35 +427,22 @@ pub(super) fn draw(
                 },
                 BindGroupEntry {
                     binding: 1,
-                    resource: BindingResource::TextureView(light),
-                },
-                BindGroupEntry {
-                    binding: 2,
                     resource: gpu.mask.as_entire_binding(),
                 },
             ],
         });
-    let attachment = |view| {
-        Some(RenderPassColorAttachment {
-            view,
-            depth_slice: None,
-            resolve_target: None,
-            ops: Operations {
-                load: LoadOp::Load,
-                store: StoreOp::Store,
-            },
-        })
-    };
-    let colour = clocks
-        .0
-        .start(timings.as_deref(), device.wgpu_device(), "foliage_colour");
+    let colour = clock.start(timings.as_deref(), device.wgpu_device(), "foliage_colour");
     {
         let mut pass = ctx
             .command_encoder()
             .begin_render_pass(&RenderPassDescriptor {
                 label: Some("foliage colour"),
                 timestamp_writes: colour.as_ref().map(|s| s.writes()),
-                color_attachments: &[attachment(albedo), attachment(normal)],
+                color_attachments: &[
+                    load_attachment(albedo),
+                    load_attachment(normal),
+                    load_attachment(light),
+                ],
                 ..default()
             });
         pass.set_pipeline(&gpu.tint);
@@ -448,23 +453,40 @@ pub(super) fn draw(
     if let Some(sample) = colour {
         sample.finish(ctx.command_encoder(), queue.get_timestamp_period());
     }
-    if gpu.has_faces() {
-        let detail = clocks
-            .1
-            .start(timings.as_deref(), device.wgpu_device(), "foliage_detail");
+}
+
+pub(super) fn draw(
+    view: ViewQuery<&ViewDepthStencilTexture>,
+    frame: Option<Res<DeferredFrame>>,
+    gpu: Option<Res<FoliageGpu>>,
+    (device, queue): (Res<RenderDevice>, Res<RenderQueue>),
+    timings: Option<Res<crate::render::gpu_timers::GpuSamples>>,
+    mut clock: Local<crate::render::gpu_timers::PassClock>,
+    mut ctx: RenderContext,
+) {
+    let (Some(frame), Some(gpu)) = (frame, gpu.filter(|g| g.active && g.has_faces())) else {
+        return;
+    };
+    let depth = view.into_inner();
+    let [albedo, normal, light] = &frame.targets;
+    let detail = clock.start(timings.as_deref(), device.wgpu_device(), "foliage_detail");
+    {
         let mut pass = ctx
             .command_encoder()
             .begin_render_pass(&RenderPassDescriptor {
                 label: Some("foliage detail"),
                 timestamp_writes: detail.as_ref().map(|s| s.writes()),
-                color_attachments: &[attachment(albedo), attachment(normal), attachment(light)],
+                color_attachments: &[
+                    load_attachment(albedo),
+                    load_attachment(normal),
+                    load_attachment(light),
+                ],
                 depth_stencil_attachment: Some(depth.get_attachment(StoreOp::Store)),
                 ..default()
             });
         gpu.draw_cards(&mut pass, 0);
-        drop(pass);
-        if let Some(sample) = detail {
-            sample.finish(ctx.command_encoder(), queue.get_timestamp_period());
-        }
+    }
+    if let Some(sample) = detail {
+        sample.finish(ctx.command_encoder(), queue.get_timestamp_period());
     }
 }

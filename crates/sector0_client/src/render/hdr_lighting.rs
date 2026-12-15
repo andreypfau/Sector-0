@@ -19,9 +19,14 @@ use crate::render::depth_copy::Sector0DepthCopy;
 use crate::render::light_cluster::{GpuLightCluster, MAX_LIGHTS_PER_TILE, run_light_cull};
 use crate::render::shadow_pass::ShadowAtlasGpu;
 
+pub(crate) const FLAG_LIVE_FEED: u32 = 1 << 3;
+pub(crate) const FLAG_ENABLE_SSCS: u32 = 1 << 4;
+pub(crate) const FLAG_SSCS_HIGH: u32 = 1 << 5;
+pub(crate) const FLAG_ENABLE_PUDDLE_RIPPLES: u32 = 1 << 6;
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct HdrLightingUniforms {
+pub(crate) struct HdrLightingUniforms {
     relative_from_clip: [[f32; 4]; 4],
     camera_offset_time: [f32; 4],
     viewport_tiles: [u32; 4],
@@ -36,12 +41,259 @@ struct HdrLightingUniforms {
     moon: [f32; 4],
     cab: cabin::CabLight,
     storm_fx: [f32; 4], // x = cloud_cover, y = lightning_flash, z = lightning_close, w = pad
+    clip_from_relative: [[f32; 4]; 4],
+    world_origin_sun: [f32; 4], // xy = (camera_section.xz * 16).rem_euclid(4096), z = true_sun_cos, w = true_sun_sin
+    atmos_scatter: [f32; 4],    // rgb = Mie halo/haze tint, w = Mie g
+    mist_layers: [f32; 4],      // x = ground mist density, y = altitude haze density, z = wind drift, w = twilight_dusk_01
+    grade_surface: [f32; 4],    // x = cloud_shadow_strength, y = macro_var_strength, z = puddle_strength, w = gtao_strength
+    sky_horizon_tint: [f32; 4], // rgb = Rayleigh horizon tint, w = foliage SSS strength
+}
+
+#[cfg(test)]
+pub(crate) const HDR_LIGHTING_UNIFORMS_SIZE: usize = std::mem::size_of::<HdrLightingUniforms>();
+
+pub(crate) fn shader_source() -> String {
+    [
+        include_str!("../shaders/hdr_lighting.wgsl"),
+        "\n",
+        include_str!("../shaders/hdr_lighting_shadows.wgsl"),
+        "\n",
+        include_str!("../shaders/hdr_lighting_atmos.wgsl"),
+        "\n",
+        include_str!("../shaders/hdr_lighting_surface.wgsl"),
+    ]
+    .concat()
+}
+
+fn clamp_finite(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        fallback
+    }
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)]
+}
+
+fn srgb_to_linear_channel(c: f32) -> f32 {
+    let x = clamp_finite(c, 0.0, 1.0, 0.0);
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn pack_hdr_flags_w(
+    is_srgb: bool,
+    env: &ExtractedHdrEnv,
+    plan: &super::config::ResolvedRenderPlan,
+) -> u32 {
+    let strategic_map = env.tactical_overhead_active && env.config.optics == OpticsMode::None;
+    let rain = clamp_finite(env.rain, 0.0, 1.0, 0.0);
+    let mut flags = u32::from(is_srgb)
+        | (u32::from(strategic_map) << 1)
+        | (u32::from(env.field_lighting()) << 2);
+    if env.live_feed {
+        flags |= FLAG_LIVE_FEED;
+    }
+    if plan.enable_sscs && !env.tactical_overhead_active {
+        flags |= FLAG_ENABLE_SSCS;
+    }
+    if plan.sscs_high && !env.tactical_overhead_active {
+        flags |= FLAG_SSCS_HIGH;
+    }
+    if plan.enable_puddle_ripples && rain > 0.05 && !env.tactical_overhead_active {
+        flags |= FLAG_ENABLE_PUDDLE_RIPPLES;
+    }
+    flags
+}
+
+fn compute_grade_surface_and_sss(
+    env: &ExtractedHdrEnv,
+    plan: &super::config::ResolvedRenderPlan,
+) -> ([f32; 4], f32) {
+    let strategic_map = env.tactical_overhead_active && env.config.optics == OpticsMode::None;
+    let cloud_shadow = if plan.enable_cloud_shadows && !strategic_map {
+        0.48
+    } else {
+        0.0
+    };
+    let macro_var = if plan.enable_macro_var && !strategic_map {
+        1.0
+    } else {
+        0.0
+    };
+    let puddles = if !plan.enable_puddles || strategic_map {
+        0.0
+    } else if plan.enable_puddle_ripples {
+        1.0
+    } else {
+        0.65
+    };
+    let gtao = if !plan.enable_gtao || strategic_map {
+        0.0
+    } else if plan.gtao_high {
+        1.0
+    } else {
+        0.85
+    };
+    let sss = if !plan.enable_sss || strategic_map {
+        0.0
+    } else if env.config.preset == Sector0ShaderPreset::Low {
+        0.65
+    } else {
+        1.0
+    };
+    ([cloud_shadow, macro_var, puddles, gtao], sss)
+}
+
+const HORIZON_NIGHT: [f32; 3] = [0.0028, 0.0046, 0.0085];
+
+fn night_horizon_fog(fog_rgb: [f32; 3], day_factor: f32, snow_veil: f32) -> [f32; 3] {
+    if day_factor < 0.25 && snow_veil < 0.01 {
+        let t = clamp_finite(day_factor / 0.25, 0.0, 1.0, 0.0);
+        let smoothstep_day = t * t * (3.0 - 2.0 * t);
+        lerp3(HORIZON_NIGHT, fog_rgb, smoothstep_day)
+    } else {
+        fog_rgb
+    }
+}
+
+struct CalibratedLighting {
+    sun_color: [f32; 3],
+    sky_ambient: [f32; 3],
+    sky_horizon_rgb: [f32; 3],
+    atmos_scatter: [f32; 4],
+    mist_layers: [f32; 4],
+    true_sun_cos: f32,
+    true_sun_sin: f32,
+    day_factor: f32,
+}
+
+fn compute_calibrated_lighting(
+    sun_angle: f32,
+    sky_light_factor: f32,
+    field_lighting: bool,
+    rain: f32,
+    thunder: f32,
+    cloud_cover: f32,
+    atm_enable: bool,
+) -> CalibratedLighting {
+    let rain = clamp_finite(rain, 0.0, 1.0, 0.0);
+    let thunder = clamp_finite(thunder, 0.0, 1.0, 0.0);
+    let cloud_cover = clamp_finite(cloud_cover, 0.0, 1.0, 0.0);
+    let cloud = cloud_cover.max(rain);
+
+    let (true_sun_sin, true_sun_cos) = if sun_angle.is_finite() {
+        let (s, c) = sun_angle.sin_cos();
+        (clamp_finite(s, -1.0, 1.0, 0.0), clamp_finite(c, -1.0, 1.0, 1.0))
+    } else {
+        (0.0, 1.0)
+    };
+
+    let raw_day = if field_lighting {
+        super::atmosphere::field_daylight(sun_angle, sky_light_factor)
+    } else {
+        super::atmosphere::daylight(sun_angle)
+    };
+    let day = clamp_finite(raw_day, 0.0, 1.0, 1.0);
+
+    let twilight_dusk_01 =
+        (1.0 - ((true_sun_cos - 0.14).abs() / 0.34).clamp(0.0, 1.0)).powf(1.35)
+            * (1.0 - rain * 0.65);
+
+    // Keep afternoon bright before warming smoothly into golden hour and dropping to moonlight.
+    let day_lift = (day / 0.62).clamp(0.0, 1.0);
+    let day_smooth = day_lift * day_lift * (3.0 - 2.0 * day_lift);
+    let dusk_blend = twilight_dusk_01 * (day / 0.08).clamp(0.0, 1.0);
+
+    const SUN_NOON: [f32; 3] = [1.95 * 1.04, 1.95 * 0.99, 1.95 * 0.91];
+    const SUN_DUSK: [f32; 3] = [1.65 * 1.28, 1.65 * 0.72, 1.65 * 0.34];
+    const MOON_NIGHT: [f32; 3] = [0.095 * 0.58, 0.095 * 0.72, 0.095 * 1.00];
+
+    const SKY_NOON: [f32; 3] = [0.24, 0.34, 0.56];
+    const SKY_DUSK: [f32; 3] = [0.18, 0.24, 0.44];
+    const SKY_NIGHT: [f32; 3] = [0.014, 0.022, 0.038];
+
+    const HORIZON_NOON: [f32; 3] = [0.46, 0.62, 0.86];
+    const HORIZON_DUSK: [f32; 3] = [0.42, 0.26, 0.16];
+
+    let sun_clear = lerp3(MOON_NIGHT, SUN_NOON, day_smooth);
+    let sun_base = lerp3(sun_clear, SUN_DUSK, dusk_blend);
+    let sun_cloud_atten = 1.0 - 0.72 * cloud;
+    let sun_color = [
+        sun_base[0] * sun_cloud_atten,
+        sun_base[1] * sun_cloud_atten,
+        sun_base[2] * sun_cloud_atten,
+    ];
+
+    let sky_clear = lerp3(SKY_NIGHT, SKY_NOON, day_smooth);
+    let sky_base = lerp3(sky_clear, SKY_DUSK, dusk_blend);
+    let overcast_scale = 0.18 + 0.82 * day;
+    let overcast_sky = [
+        0.34 * overcast_scale,
+        0.38 * overcast_scale,
+        0.44 * overcast_scale,
+    ];
+    let sky_ambient = lerp3(sky_base, overcast_sky, cloud);
+
+    let hor_clear = lerp3(HORIZON_NIGHT, HORIZON_NOON, day_smooth);
+    let hor_base = lerp3(hor_clear, HORIZON_DUSK, dusk_blend);
+    let overcast_hor_scale = 0.16 + 0.84 * day;
+    let overcast_hor = [
+        0.32 * overcast_hor_scale,
+        0.36 * overcast_hor_scale,
+        0.42 * overcast_hor_scale,
+    ];
+    let sky_horizon_rgb = lerp3(hor_base, overcast_hor, cloud);
+
+    let mie_base = lerp3([0.55, 0.72, 0.96], [1.18, 0.62, 0.26], twilight_dusk_01);
+    let mie_scale = 0.015 + 0.985 * day;
+    let atmos_scatter = [
+        mie_base[0] * mie_scale,
+        mie_base[1] * mie_scale,
+        mie_base[2] * mie_scale,
+        lerp(0.76, 0.55, rain),
+    ];
+
+    let atm_w = if atm_enable { 1.0 } else { 0.0 };
+    let mist_layers = [
+        (0.00042 + 0.0042 * twilight_dusk_01 + 0.0052 * rain) * atm_w,
+        (0.00016 + 0.0016 * rain) * atm_w,
+        1.4 + 2.2 * rain + 1.8 * thunder,
+        twilight_dusk_01,
+    ];
+
+    CalibratedLighting {
+        sun_color,
+        sky_ambient,
+        sky_horizon_rgb,
+        atmos_scatter,
+        mist_layers,
+        true_sun_cos,
+        true_sun_sin,
+        day_factor: day,
+    }
 }
 
 /// Fade before the rectangular edge of the streamed world in either palette.
 pub(super) fn feed_horizon(chunks: f32) -> [f32; 4] {
-    let range = chunks.max(2.0) * 16.0;
+    let chunks = clamp_finite(chunks, 2.0, 256.0, 16.0);
+    let range = chunks * 16.0;
     [range * 0.62, range * 0.94, 0.0, 0.0]
+}
+
+fn infantry_horizon(chunks: f32) -> [f32; 4] {
+    let chunks = clamp_finite(chunks, 2.0, 256.0, 16.0);
+    let range = chunks * 16.0;
+    [range * 0.78, range * 0.97, 0.0, 0.0]
 }
 
 /// Full-resolution linear `Rgba16Float` HDR scene buffer produced by `hdr_lighting` and consumed
@@ -118,6 +370,8 @@ pub(crate) struct HdrLightingPipeline {
     bgl1: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     uniform_buffer: wgpu::Buffer,
+    _white_1x1_tex: wgpu::Texture,
+    white_1x1_view: wgpu::TextureView,
 }
 
 pub struct Sector0HdrLightingPlugin;
@@ -284,10 +538,10 @@ fn extract_hdr_env(
     }
 }
 
-fn create_hdr_lighting_pipeline(device: &wgpu::Device) -> HdrLightingPipeline {
+fn create_hdr_lighting_pipeline(device: &wgpu::Device, queue: &wgpu::Queue) -> HdrLightingPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("sector0_hdr_lighting_wgsl"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/hdr_lighting.wgsl").into()),
+        source: wgpu::ShaderSource::Wgsl(shader_source().into()),
     });
 
     let tex_2d = |binding: u32, filterable: bool| wgpu::BindGroupLayoutEntry {
@@ -339,6 +593,7 @@ fn create_hdr_lighting_pipeline(device: &wgpu::Device) -> HdrLightingPipeline {
             },
             tex_2d(6, true),
             tex_2d(8, false),
+            tex_2d(9, true),
             wgpu::BindGroupLayoutEntry {
                 binding: 7,
                 visibility: wgpu::ShaderStages::FRAGMENT,
@@ -444,14 +699,57 @@ fn create_hdr_lighting_pipeline(device: &wgpu::Device) -> HdrLightingPipeline {
         mapped_at_creation: false,
     });
 
+    let white_1x1_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("sector0_gtao_white_1x1"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &white_1x1_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &[255u8],
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(1),
+            rows_per_image: Some(1),
+        },
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+    let white_1x1_view = white_1x1_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
     HdrLightingPipeline {
         pipeline,
         bgl0,
         bgl1,
         sampler,
         uniform_buffer,
+        _white_1x1_tex: white_1x1_tex,
+        white_1x1_view,
     }
 }
+
+type HdrPassInputs<'w> = (
+    Option<Res<'w, ShadowAtlasGpu>>,
+    Option<Res<'w, GpuLightCluster>>,
+    Option<Res<'w, super::gtao_pass::GtaoTarget>>,
+);
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_hdr_lighting(
@@ -463,8 +761,7 @@ pub(crate) fn run_hdr_lighting(
     sky: Option<Res<ExtractedSky>>,
     images: Res<RenderAssets<GpuImage>>,
     depth_copy: Option<Res<Sector0DepthCopy>>,
-    shadow_atlas: Option<Res<ShadowAtlasGpu>>,
-    light_cluster: Option<Res<GpuLightCluster>>,
+    pass_inputs: HdrPassInputs<'_>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     pipe_opt: Option<Res<HdrLightingPipeline>>,
@@ -472,12 +769,13 @@ pub(crate) fn run_hdr_lighting(
     mut details: super::gpu_timers::Details,
     mut ctx: RenderContext,
 ) {
+    let (shadow_atlas, light_cluster, gtao_target) = pass_inputs;
     let wgpu_dev = device.wgpu_device();
     let Some(depth_copy) = depth_copy else {
         return;
     };
     if pipe_opt.is_none() || hdr_opt.is_none() {
-        commands.insert_resource(create_hdr_lighting_pipeline(wgpu_dev));
+        commands.insert_resource(create_hdr_lighting_pipeline(wgpu_dev, &queue));
         commands.insert_resource(Sector0HdrTarget::create(wgpu_dev, depth_copy.size));
         return;
     }
@@ -510,66 +808,44 @@ pub(crate) fn run_hdr_lighting(
     let clip_from_rel = Mat4::from_cols_array(&frame_view.clip_from_relative.to_cols_array());
     let rel_from_clip = clip_from_rel.inverse();
 
-    let (sun_color, sky_amb, fog_rgb, day_factor) = if let Some(sky) = sky.as_deref() {
-        let day = if env.field_lighting() {
-            super::atmosphere::field_daylight(sky.uniform.angles[0], sky.uniform.sky_light[3])
-        } else {
-            super::atmosphere::daylight(sky.uniform.angles[0])
-        };
-        let clamp_f = |v: f32, lo: f32, hi: f32, fb: f32| {
-            if v.is_finite() { v.clamp(lo, hi) } else { fb }
-        };
-        let dusk = (4.0 * day * (1.0 - day)).clamp(0.0, 1.0);
-        let warm = [
-            0.22 + 0.78 * day + 0.14 * dusk,
-            0.28 + 0.68 * day - 0.04 * dusk,
-            0.42 + 0.46 * day - 0.14 * dusk,
-        ];
-        // Modulate cool sky hemisphere bounce by both tint luminance AND vanilla `sky_light[3]`
-        // (`SkyLightFactor`: 1.0 day -> 0.24 midnight) so night sky ambient actually darkens.
-        let sky_factor = clamp_f(sky.uniform.sky_light[3], 0.0, 1.0, day);
-        let sky_tint_luma = (clamp_f(sky.uniform.sky_light[0], 0.0, 1.0, 0.85)
-            + clamp_f(sky.uniform.sky_light[1], 0.0, 1.0, 0.85)
-            + clamp_f(sky.uniform.sky_light[2], 0.0, 1.0, 0.85))
-            / 3.0;
-        let sky_scale = sky_tint_luma * sky_factor.powf(1.25) * (0.28 + 0.72 * day);
-        let amb = [
-            0.34 * sky_scale + 0.036,
-            0.44 * sky_scale + 0.048,
-            0.62 * sky_scale + 0.074,
-        ];
-        // `mcrs` stores sky.uniform.fog in sRGB — linearize once so distance fog matches linear sky.
-        let srgb_to_lin = |c: f32| {
-            let x = c.clamp(0.0, 1.0);
-            if x <= 0.04045 {
-                x / 12.92
-            } else {
-                ((x + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        let fog = [
-            srgb_to_lin(clamp_f(sky.uniform.fog[0], 0.005, 1.0, 0.72)),
-            srgb_to_lin(clamp_f(sky.uniform.fog[1], 0.006, 1.0, 0.83)),
-            srgb_to_lin(clamp_f(sky.uniform.fog[2], 0.010, 1.0, 0.96)),
-        ];
-        (warm, amb, fog, day)
-    } else {
-        (
-            [1.05, 0.97, 0.86],
-            [0.46, 0.58, 0.78],
-            [0.52, 0.68, 0.86],
-            1.0,
-        )
-    };
-    let snow_veil = if plan.enable_atmosphere
+    let atm_enable = plan.enable_atmosphere
         && env.config.optics == OpticsMode::None
-        && !env.tactical_overhead_active
-    {
-        env.blizzard_haze.clamp(0.0, 1.0)
+        && !env.tactical_overhead_active;
+    let rain = clamp_finite(env.rain, 0.0, 1.0, 0.0);
+    let thunder = clamp_finite(env.thunder, 0.0, 1.0, 0.0);
+    let cloud_cover = clamp_finite(env.cloud_cover, 0.0, 1.0, 0.0);
+    let wetness = clamp_finite(env.wetness, 0.0, 1.0, 0.0);
+    let combat_haze = clamp_finite(env.combat_haze, 0.0, 1.0, 0.0);
+
+    let (sun_angle, sky_light_factor, fog_rgb) = if let Some(sky) = sky.as_deref() {
+        // `mcrs` stores sky.uniform.fog in sRGB — linearize once so distance fog matches linear sky.
+        let fog = [
+            srgb_to_linear_channel(clamp_finite(sky.uniform.fog[0], 0.005, 1.0, 0.72)),
+            srgb_to_linear_channel(clamp_finite(sky.uniform.fog[1], 0.006, 1.0, 0.83)),
+            srgb_to_linear_channel(clamp_finite(sky.uniform.fog[2], 0.010, 1.0, 0.96)),
+        ];
+        (sky.uniform.angles[0], sky.uniform.sky_light[3], fog)
+    } else {
+        (0.0, 1.0, [0.52, 0.68, 0.86])
+    };
+    let cal = compute_calibrated_lighting(
+        sun_angle,
+        sky_light_factor,
+        env.field_lighting(),
+        rain,
+        thunder,
+        cloud_cover,
+        atm_enable,
+    );
+    let day_factor = cal.day_factor;
+
+    let snow_veil = if atm_enable {
+        clamp_finite(env.blizzard_haze, 0.0, 1.0, 0.0)
     } else {
         0.0
     };
     let blizzard_storm = ((snow_veil - 0.42) / 0.58).clamp(0.0, 1.0);
+    let fog_rgb = night_horizon_fog(fog_rgb, day_factor, snow_veil);
     let fog_rgb = if snow_veil > 0.001 {
         let day_scale = 0.20 + 0.80 * day_factor;
         let snow_col = [
@@ -578,32 +854,27 @@ pub(crate) fn run_hdr_lighting(
             (0.88 + 0.03 * blizzard_storm) * day_scale,
         ];
         let blend = (snow_veil * 0.84 + blizzard_storm * 0.08).clamp(0.0, 0.94);
-        [
-            fog_rgb[0] + (snow_col[0] - fog_rgb[0]) * blend,
-            fog_rgb[1] + (snow_col[1] - fog_rgb[1]) * blend,
-            fog_rgb[2] + (snow_col[2] - fog_rgb[2]) * blend,
-        ]
+        lerp3(fog_rgb, snow_col, blend)
     } else {
         fog_rgb
     };
-    let fog_density = if plan.enable_atmosphere
-        && env.config.optics == OpticsMode::None
-        && !env.tactical_overhead_active
-    {
+    let sky_horizon_rgb = if snow_veil > 0.001 {
+        lerp3(cal.sky_horizon_rgb, fog_rgb, (snow_veil * 0.85).clamp(0.0, 0.92))
+    } else {
+        cal.sky_horizon_rgb
+    };
+    let fog_density = if atm_enable {
         // Scale atmospheric fog gently with render distance so 50-chunk vistas stay readable.
-        let vd = env.view_distance_chunks.max(12.0);
-        let base = ((0.0014 + 0.0044 * env.rain) * (14.0 / vd).powf(0.75)).clamp(0.00045, 0.006);
+        let vd = clamp_finite(env.view_distance_chunks, 12.0, 128.0, 16.0);
+        let base = ((0.00058 + 0.0046 * rain) * (14.0 / vd).powf(0.75)).clamp(0.00028, 0.006);
         let snow_add = snow_veil * (0.0085 + 0.020 * snow_veil) + blizzard_storm * 0.015;
-        (base + snow_add).clamp(0.00045, 0.046)
+        (base + snow_add).clamp(0.00028, 0.046)
     } else {
         0.0
     };
 
-    let strategic_map_flag =
-        u32::from(env.tactical_overhead_active && env.config.optics == OpticsMode::None);
-    let flags_w = u32::from(target.main_texture_format().is_srgb())
-        | (strategic_map_flag << 1)
-        | (u32::from(env.field_lighting()) << 2);
+    let flags_w = pack_hdr_flags_w(target.main_texture_format().is_srgb(), &env, &plan);
+    let (grade_surface, sss_strength) = compute_grade_surface_and_sss(&env, &plan);
 
     let cloud_image = sky
         .as_deref()
@@ -613,33 +884,39 @@ pub(crate) fn run_hdr_lighting(
     let mut cover = [0.; 4];
     let mut moon = [0., 0., 0., snow_veil];
     if let Some(sky) = sky.as_deref() {
-        let (s, c) = sky.uniform.angles[1].sin_cos();
+        let moon_angle = if sky.uniform.angles[1].is_finite() {
+            sky.uniform.angles[1]
+        } else {
+            0.0
+        };
+        let (s, c) = moon_angle.sin_cos();
         moon = [-s, c, 0., snow_veil];
         if let Some(img) = cloud_image {
             let sec = frame_view.camera_section;
             let off = frame_view.camera_offset;
             let [height, drift, range, _] = sky.uniform.cloud;
+            let height = clamp_finite(height, -10_000.0, 10_000.0, 192.0);
+            let drift = if drift.is_finite() { drift } else { 0.0 };
+            let range = clamp_finite(range, 0.0, 10_000.0, 0.0);
             let periodic = |n: i32, delta: f32, drift: f32, dimension: u32| {
+                let delta = if delta.is_finite() { delta } else { 0.0 };
                 (f64::from(n) * 16. + f64::from(delta) + f64::from(drift))
                     .rem_euclid(12. * f64::from(dimension.max(1))) as f32
             };
             cover = [
                 periodic(sec.x, off.x, drift, img.texture_descriptor.size.width),
                 periodic(sec.z, off.z, 3.96, img.texture_descriptor.size.height),
-                height - (sec.y as f32 * 16. + off.y),
+                height - (sec.y as f32 * 16. + clamp_finite(off.y, -100_000.0, 100_000.0, 0.0)),
                 range,
             ];
         }
     }
 
-    let storm_fx = if plan.enable_atmosphere
-        && env.config.optics == OpticsMode::None
-        && !env.tactical_overhead_active
-    {
+    let storm_fx = if atm_enable {
         [
-            env.cloud_cover.clamp(0.0, 1.0),
-            env.lightning_flash.clamp(0.0, 1.0),
-            env.lightning_close.clamp(0.0, 1.0),
+            cloud_cover,
+            clamp_finite(env.lightning_flash, 0.0, 1.0, 0.0),
+            clamp_finite(env.lightning_close, 0.0, 1.0, 0.0),
             0.0,
         ]
     } else {
@@ -653,10 +930,14 @@ pub(crate) fn run_hdr_lighting(
         moon,
         relative_from_clip: rel_from_clip.to_cols_array_2d(),
         camera_offset_time: [
-            frame_view.camera_offset.x,
-            frame_view.camera_offset.y,
-            frame_view.camera_offset.z,
-            env.time_sec,
+            clamp_finite(frame_view.camera_offset.x, -100_000.0, 100_000.0, 0.0),
+            clamp_finite(frame_view.camera_offset.y, -100_000.0, 100_000.0, 0.0),
+            clamp_finite(frame_view.camera_offset.z, -100_000.0, 100_000.0, 0.0),
+            if env.time_sec.is_finite() {
+                env.time_sec
+            } else {
+                0.0
+            },
         ],
         viewport_tiles: [
             hdr_target.size.x,
@@ -670,12 +951,26 @@ pub(crate) fn run_hdr_lighting(
             MAX_LIGHTS_PER_TILE,
             flags_w,
         ],
-        sun_color_day: [sun_color[0], sun_color[1], sun_color[2], day_factor],
-        sky_ambient: [sky_amb[0], sky_amb[1], sky_amb[2], env.wetness],
+        sun_color_day: [
+            cal.sun_color[0],
+            cal.sun_color[1],
+            cal.sun_color[2],
+            day_factor,
+        ],
+        sky_ambient: [
+            cal.sky_ambient[0],
+            cal.sky_ambient[1],
+            cal.sky_ambient[2],
+            wetness,
+        ],
         fog_color_density: [fog_rgb[0], fog_rgb[1], fog_rgb[2], fog_density],
         feed_horizon: {
-            let [start, end, ..] = if env.live_feed && fog_density > 0.0 {
-                feed_horizon(env.view_distance_chunks)
+            let [start, end, ..] = if fog_density > 0.0 && !env.tactical_overhead_active {
+                if env.live_feed {
+                    feed_horizon(env.view_distance_chunks)
+                } else {
+                    infantry_horizon(env.view_distance_chunks)
+                }
             } else {
                 [0.0; 4]
             };
@@ -683,10 +978,26 @@ pub(crate) fn run_hdr_lighting(
             [start, end, veil, storm]
         },
         fog_params: [
-            env.cam_world_y,
-            env.ground_mist_base_y,
-            env.rain,
-            env.combat_haze,
+            clamp_finite(env.cam_world_y, -10_000.0, 10_000.0, 64.0),
+            clamp_finite(env.ground_mist_base_y, -10_000.0, 10_000.0, 63.0),
+            rain,
+            combat_haze,
+        ],
+        clip_from_relative: clip_from_rel.to_cols_array_2d(),
+        world_origin_sun: [
+            frame_view.camera_section.x.wrapping_mul(16).rem_euclid(4096) as f32,
+            frame_view.camera_section.z.wrapping_mul(16).rem_euclid(4096) as f32,
+            cal.true_sun_cos,
+            cal.true_sun_sin,
+        ],
+        atmos_scatter: cal.atmos_scatter,
+        mist_layers: cal.mist_layers,
+        grade_surface,
+        sky_horizon_tint: [
+            sky_horizon_rgb[0],
+            sky_horizon_rgb[1],
+            sky_horizon_rgb[2],
+            sss_strength,
         ],
     };
     queue.write_buffer(&pipe.uniform_buffer, 0, bytemuck::bytes_of(&u));
@@ -731,6 +1042,15 @@ pub(crate) fn run_hdr_lighting(
                 binding: 8,
                 resource: wgpu::BindingResource::TextureView(
                     cloud_image.map_or(target.main_texture_view(), |img| &img.texture_view),
+                ),
+            },
+            wgpu::BindGroupEntry {
+                binding: 9,
+                resource: wgpu::BindingResource::TextureView(
+                    gtao_target
+                        .as_deref()
+                        .filter(|g| plan.enable_gtao && g.valid)
+                        .map_or(&pipe.white_1x1_view, |g| &g.view),
                 ),
             },
         ],
@@ -913,7 +1233,7 @@ mod tests {
             front::wgsl,
             valid::{Capabilities, ValidationFlags, Validator},
         };
-        let hdr_src = include_str!("../shaders/hdr_lighting.wgsl");
+        let hdr_src = shader_source();
         let vm_src = include_str!("../shaders/viewmodel.wgsl");
         let post_src = format!(
             "{}\n{}",
@@ -921,7 +1241,7 @@ mod tests {
             include_str!("../shaders/post_final.wgsl")
         );
         for (name, src) in [
-            ("hdr_lighting.wgsl", hdr_src),
+            ("hdr_lighting.wgsl", hdr_src.as_str()),
             ("viewmodel.wgsl", vm_src),
             ("geo_gbuffer.wgsl", include_str!("../shaders/geo_gbuffer.wgsl")),
             ("post_final+camera_feed.wgsl", post_src.as_str()),
@@ -941,5 +1261,162 @@ mod tests {
             2,
             "post_final.wgsl must apply field_tonemap strictly once"
         );
+    }
+
+    #[test]
+    fn hdr_flags_and_grade_surface_gate_across_presets_optics_and_map() {
+        // Off preset: all surface features and shadow/ripple flags disabled.
+        let mut env = ExtractedHdrEnv::default();
+        env.config.preset = Sector0ShaderPreset::Off;
+        env.rain = 0.8;
+        let plan_off = env.config.resolve();
+        let flags_off = pack_hdr_flags_w(true, &env, &plan_off);
+        assert_eq!(
+            flags_off & (FLAG_ENABLE_SSCS | FLAG_SSCS_HIGH | FLAG_ENABLE_PUDDLE_RIPPLES | FLAG_LIVE_FEED),
+            0
+        );
+        assert_eq!(compute_grade_surface_and_sss(&env, &plan_off), ([0.0; 4], 0.0));
+
+        // Low preset: macro variation + 0.65 SSS, no cloud shadows/puddles/GTAO/SSCS.
+        env.config.preset = Sector0ShaderPreset::Low;
+        let plan_low = env.config.resolve();
+        let flags_low = pack_hdr_flags_w(false, &env, &plan_low);
+        assert_eq!(
+            flags_low & (FLAG_ENABLE_SSCS | FLAG_SSCS_HIGH | FLAG_ENABLE_PUDDLE_RIPPLES),
+            0
+        );
+        assert_eq!(
+            compute_grade_surface_and_sss(&env, &plan_low),
+            ([0.0, 1.0, 0.0, 0.0], 0.65)
+        );
+
+        // Medium preset: SSCS (not high), cloud shadows 0.48, puddles 0.65, GTAO 0.85, SSS 1.0.
+        env.config.preset = Sector0ShaderPreset::Medium;
+        let plan_med = env.config.resolve();
+        let flags_med = pack_hdr_flags_w(false, &env, &plan_med);
+        assert_ne!(flags_med & FLAG_ENABLE_SSCS, 0);
+        assert_eq!(flags_med & (FLAG_SSCS_HIGH | FLAG_ENABLE_PUDDLE_RIPPLES), 0);
+        assert_eq!(
+            compute_grade_surface_and_sss(&env, &plan_med),
+            ([0.48, 1.0, 0.65, 0.85], 1.0)
+        );
+
+        // High preset with rain > 0.05 + live_feed: all flags on, full surface strengths.
+        env.config.preset = Sector0ShaderPreset::High;
+        env.live_feed = true;
+        let plan_high = env.config.resolve();
+        let flags_high = pack_hdr_flags_w(true, &env, &plan_high);
+        assert_ne!(flags_high & FLAG_LIVE_FEED, 0);
+        assert_ne!(flags_high & FLAG_ENABLE_SSCS, 0);
+        assert_ne!(flags_high & FLAG_SSCS_HIGH, 0);
+        assert_ne!(flags_high & FLAG_ENABLE_PUDDLE_RIPPLES, 0);
+        assert_eq!(
+            compute_grade_surface_and_sss(&env, &plan_high),
+            ([0.48, 1.0, 1.0, 1.0], 1.0)
+        );
+
+        // Dry High preset (rain <= 0.05): puddle ripples bit must clear.
+        env.rain = 0.05;
+        let flags_dry = pack_hdr_flags_w(true, &env, &plan_high);
+        assert_eq!(flags_dry & FLAG_ENABLE_PUDDLE_RIPPLES, 0);
+
+        // Tactical overhead map suppresses SSCS, ripples, and all surface grading.
+        env.rain = 0.9;
+        env.tactical_overhead_active = true;
+        let flags_map = pack_hdr_flags_w(false, &env, &plan_high);
+        assert_ne!(flags_map & 2u32, 0);
+        assert_eq!(
+            flags_map & (FLAG_ENABLE_SSCS | FLAG_SSCS_HIGH | FLAG_ENABLE_PUDDLE_RIPPLES),
+            0
+        );
+        assert_eq!(
+            compute_grade_surface_and_sss(&env, &plan_high),
+            ([0.0; 4], 0.0)
+        );
+
+        // Optics (FLIR/NVG) on High disables SSCS, ripples, and all surface grading.
+        env.tactical_overhead_active = false;
+        for optics in [OpticsMode::FlirWhiteHot, OpticsMode::Nvg] {
+            env.config.optics = optics;
+            let plan_opt = env.config.resolve();
+            let flags_opt = pack_hdr_flags_w(false, &env, &plan_opt);
+            assert_eq!(
+                flags_opt & (FLAG_ENABLE_SSCS | FLAG_SSCS_HIGH | FLAG_ENABLE_PUDDLE_RIPPLES),
+                0
+            );
+            assert_eq!(
+                compute_grade_surface_and_sss(&env, &plan_opt),
+                ([0.0; 4], 0.0)
+            );
+        }
+    }
+
+    #[test]
+    fn calibrated_lighting_and_feed_horizon_match_spec_anchors() {
+        let fh = feed_horizon(16.0);
+        assert!((fh[0] - 256.0 * 0.62).abs() < 1e-4);
+        assert!((fh[1] - 256.0 * 0.94).abs() < 1e-4);
+        assert!(feed_horizon(f32::NAN)[0].is_finite());
+
+        let ih = infantry_horizon(16.0);
+        assert!((ih[0] - 256.0 * 0.78).abs() < 1e-4);
+        assert!((ih[1] - 256.0 * 0.97).abs() < 1e-4);
+        assert!(infantry_horizon(f32::NAN)[0].is_finite());
+
+        // Clear noon: sun ~ [2.028, 1.9305, 1.7745], sky ~ [0.24, 0.34, 0.56], contrast > 5:1.
+        let noon = compute_calibrated_lighting(0.0, 1.0, true, 0.0, 0.0, 0.0, true);
+        assert!((noon.sun_color[0] - 2.028).abs() < 1e-3);
+        assert!((noon.sun_color[1] - 1.9305).abs() < 1e-3);
+        assert!((noon.sky_ambient[0] - 0.24).abs() < 1e-3);
+        assert!((noon.sky_ambient[2] - 0.56).abs() < 1e-3);
+        assert!(noon.mist_layers[3] < 0.01);
+
+        // Golden hour (cos(angle) == 0.14): twilight peaks at 1.0, warm amber sun & horizon.
+        let dusk = compute_calibrated_lighting(0.14_f32.acos(), 0.7, true, 0.0, 0.0, 0.0, true);
+        assert!((dusk.mist_layers[3] - 1.0).abs() < 1e-4);
+        assert!((dusk.sun_color[0] - 2.112).abs() < 1e-2);
+        assert!((dusk.sun_color[2] - 0.561).abs() < 1e-2);
+        assert!((dusk.sky_horizon_rgb[0] - 0.42).abs() < 1e-2);
+        assert!((dusk.sky_horizon_rgb[2] - 0.16).abs() < 1e-2);
+
+        // Full rain/overcast at noon: sun attenuated by 0.28x, overcast sky & Mie g == 0.55.
+        let rainy = compute_calibrated_lighting(0.0, 1.0, true, 1.0, 0.5, 1.0, true);
+        assert!((rainy.sun_color[0] - 2.028 * 0.28).abs() < 1e-3);
+        assert!((rainy.sky_ambient[0] - 0.34).abs() < 1e-3);
+        assert!((rainy.atmos_scatter[3] - 0.55).abs() < 1e-4);
+
+        // Night: cool moon 0.095 * [0.58, 0.72, 1.0], dark sky [0.014, 0.022, 0.038], dark indigo horizon.
+        let night =
+            compute_calibrated_lighting(std::f32::consts::PI, 0.24, true, 0.0, 0.0, 0.0, true);
+        assert!((night.sun_color[2] - 0.095).abs() < 1e-3);
+        assert!((night.sky_ambient[0] - 0.014).abs() < 1e-3);
+        assert!((night.sky_ambient[2] - 0.038).abs() < 1e-3);
+        assert!((night.sky_horizon_rgb[2] - HORIZON_NIGHT[2]).abs() < 1e-4);
+
+        // Midnight fog clamps bright vanilla fog down to HORIZON_NIGHT unless blizzard snow veil is active.
+        assert_eq!(night_horizon_fog([0.2, 0.2, 0.25], 0.0, 0.0), HORIZON_NIGHT);
+        assert_eq!(night_horizon_fog([0.2, 0.2, 0.25], 0.25, 0.0), [0.2, 0.2, 0.25]);
+        assert_eq!(night_horizon_fog([0.2, 0.2, 0.25], 0.0, 0.5), [0.2, 0.2, 0.25]);
+
+        // Non-finite inputs never produce NaN or Inf.
+        let nan_case = compute_calibrated_lighting(
+            f32::NAN,
+            f32::INFINITY,
+            true,
+            f32::NAN,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            true,
+        );
+        for v in nan_case
+            .sun_color
+            .iter()
+            .chain(nan_case.sky_ambient.iter())
+            .chain(nan_case.sky_horizon_rgb.iter())
+            .chain(nan_case.atmos_scatter.iter())
+            .chain(nan_case.mist_layers.iter())
+        {
+            assert!(v.is_finite());
+        }
     }
 }

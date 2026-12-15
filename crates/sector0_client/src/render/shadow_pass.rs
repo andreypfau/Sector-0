@@ -28,14 +28,17 @@ use crate::tactical::artillery::ArtilleryMapState;
 use crate::tactical::uav::{UavControlState, active_uav_telemetry};
 
 pub const SHADOW_ATLAS_WIDTH: u32 = 2048;
-pub const SHADOW_ATLAS_HEIGHT: u32 = 1536;
+pub const SHADOW_ATLAS_HEIGHT: u32 = 2048;
 pub const SUN_CASCADE_RES: u32 = 1024;
 pub const SPOT_TILE_RES: u32 = 512;
-pub const MAX_SHADOW_TILES: usize = 6; // 2 Sun CSM + 4 Spotlights
+pub const MAX_SHADOW_TILES: usize = 7; // 3 Sun CSM + 4 Spotlights
 const MAX_OCCLUDER_QUADS: usize = 65_536;
 const MAX_SKYLINE_QUADS: usize = 98_304;
+const MAX_MACRO_QUADS: usize = 65_536;
 const SKYLINE_VERT_START: u32 = (MAX_OCCLUDER_QUADS * 6) as u32;
+const MACRO_VERT_START: u32 = SKYLINE_VERT_START + (MAX_SKYLINE_QUADS * 6) as u32;
 const SKYLINE_COLUMNS_PER_FRAME: usize = 24;
+const MACRO_COLUMNS_PER_FRAME: usize = 32;
 
 fn shadow_trace_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -56,15 +59,17 @@ const TILE_UNIFORM_STRIDE: usize = std::mem::size_of::<ShadowTileUniforms>().div
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct ShadowAtlasUniforms {
-    pub sun_vp: [[[f32; 4]; 4]; 2],
+    pub sun_vp: [[[f32; 4]; 4]; 3],
     /// x = cascade0 radius, y = cascade1 radius, z = cascade_count, w = spot_count
     pub sun_splits: [f32; 4],
     pub spot_vp: [[[f32; 4]; 4]; 4],
-    /// [u_min, v_min, u_max, v_max] guarded 1 texel inward per tile (0..2 sun, 2..6 spots)
-    pub tile_uv_bounds: [[f32; 4]; 6],
+    /// [u_min, v_min, u_max, v_max] guarded 1 texel inward per tile (0..3 sun, 3..7 spots)
+    pub tile_uv_bounds: [[f32; 4]; 7],
     /// xyz = clamped sun_dir, w = enabled (0/1)
     pub sun_dir_enabled: [f32; 4],
     pub focus_relative: [f32; 4],
+    /// x = c2 radius, y = c2 coverage, z/w = reserved
+    pub far_params: [f32; 4],
 }
 
 #[derive(Resource)]
@@ -83,13 +88,15 @@ pub struct ShadowAtlasGpu {
     block_vb: wgpu::Buffer,
     block_vert_count: u32,
     skyline_vert_count: u32,
+    macro_vert_count: u32,
 }
 
 #[derive(Resource, Default)]
 struct LocalShadowOccluders {
     focus_relative: Vec3,
-    radii: [f32; 2],
+    radii: [f32; 3],
     skyline: SkylineCache,
+    macro_skyline: SkylineCache,
     aerial: bool,
     flight_ground: Option<(u32, f32)>,
     flight_offset: Vec3,
@@ -110,10 +117,13 @@ pub(super) struct ExtractedShadowState {
     render_distance: u8,
     view_east: f32,
     focus_relative: Vec3,
-    radii: [f32; 2],
+    radii: [f32; 3],
     skyline_generation: u64,
     skyline_coverage: f32,
     skyline_update: Option<Arc<Vec<[f32; 3]>>>,
+    macro_generation: u64,
+    macro_coverage: f32,
+    macro_update: Option<Arc<Vec<[f32; 3]>>>,
     config: Sector0RenderConfig,
     occluder_verts: Vec<[f32; 3]>,
     generation: u64,
@@ -174,6 +184,11 @@ fn cascade_for_section(
     tile_res: u32,
 ) -> Mat4 {
     let dir = clamp_sun_direction(sun_dir);
+    let cam_offset = if cam_offset.is_finite() {
+        cam_offset
+    } else {
+        Vec3::ZERO
+    };
     let r = if radius_m.is_finite() && radius_m > 1.0 {
         radius_m
     } else {
@@ -233,9 +248,9 @@ pub fn build_spotlight_vp(pos_rel: Vec3, dir: Vec3, cos_outer: f32, range_m: f32
 }
 
 /// Computes guarded `[u_min, v_min, u_max, v_max]` UV rectangles inset by 1 texel on all 4 edges
-/// to prevent PCF cross-tile bleed inside the `2048×1536` atlas.
+/// to prevent PCF cross-tile bleed inside the 4-quadrant `2048×2048` atlas.
 #[must_use]
-pub fn atlas_tile_uv_bounds() -> [[f32; 4]; 6] {
+pub fn atlas_tile_uv_bounds() -> [[f32; 4]; 7] {
     let w = SHADOW_ATLAS_WIDTH as f32;
     let h = SHADOW_ATLAS_HEIGHT as f32;
     let rect = |x0: u32, y0: u32, rw: u32, rh: u32| {
@@ -247,19 +262,29 @@ pub fn atlas_tile_uv_bounds() -> [[f32; 4]; 6] {
         ]
     };
     [
+        // Tile 0 (C0 Near): top-left quadrant
         rect(0, 0, SUN_CASCADE_RES, SUN_CASCADE_RES),
+        // Tile 1 (C1 Mid): top-right quadrant
         rect(SUN_CASCADE_RES, 0, SUN_CASCADE_RES, SUN_CASCADE_RES),
-        rect(0, SUN_CASCADE_RES, SPOT_TILE_RES, SPOT_TILE_RES),
-        rect(SPOT_TILE_RES, SUN_CASCADE_RES, SPOT_TILE_RES, SPOT_TILE_RES),
+        // Tile 2 (C2 Far Macro): bottom-left quadrant
+        rect(0, SUN_CASCADE_RES, SUN_CASCADE_RES, SUN_CASCADE_RES),
+        // Tiles 3..6 (4 Spotlights): 2×2 grid in bottom-right quadrant
+        rect(SUN_CASCADE_RES, SUN_CASCADE_RES, SPOT_TILE_RES, SPOT_TILE_RES),
         rect(
-            SPOT_TILE_RES * 2,
+            SUN_CASCADE_RES + SPOT_TILE_RES,
             SUN_CASCADE_RES,
             SPOT_TILE_RES,
             SPOT_TILE_RES,
         ),
         rect(
-            SPOT_TILE_RES * 3,
             SUN_CASCADE_RES,
+            SUN_CASCADE_RES + SPOT_TILE_RES,
+            SPOT_TILE_RES,
+            SPOT_TILE_RES,
+        ),
+        rect(
+            SUN_CASCADE_RES + SPOT_TILE_RES,
+            SUN_CASCADE_RES + SPOT_TILE_RES,
             SPOT_TILE_RES,
             SPOT_TILE_RES,
         ),
@@ -314,7 +339,9 @@ fn mark_occluders_dirty(
             ColumnChange::Relit(..) | ColumnChange::Signed(..) => continue,
         };
         // Distant streaming columns cannot change a face in this local mesh.
-        occluders.skyline.invalidate(IVec2::new(sx, sz));
+        let col_pos = IVec2::new(sx, sz);
+        occluders.skyline.invalidate(col_pos);
+        occluders.macro_skyline.invalidate(col_pos);
         if occluders.last_center.is_none_or(|c| {
             let range = |x: i32| ((x - radius - 1) >> 4)..=((x + radius + 1) >> 4);
             range(c.x).contains(&sx) && range(c.z).contains(&sz)
@@ -324,15 +351,22 @@ fn mark_occluders_dirty(
     }
 }
 
-fn cascade_radii(view_chunks: u8, count: u32) -> [f32; 2] {
-    // At 256 m the fixed 1024 px outer tile still resolves two texels per block.
-    // Give the detailed near cascade 56 m reach (~42-52 m crisp 3D shadows) to avoid close pop-in.
-    let outer = f32::from(view_chunks.clamp(2, 16)) * 16.;
-    [if count == 1 { outer.min(96.) } else { outer.min(56.) }, outer]
+fn cascade_radii(view_chunks: u8, count: u32) -> [f32; 3] {
+    let vd_blocks = f32::from(view_chunks.clamp(2, 40)) * 16.0;
+    match count {
+        0 => [32.0, 128.0, 0.0],
+        1 => [vd_blocks.min(96.0), vd_blocks.min(224.0), 0.0],
+        2 => [vd_blocks.min(48.0), vd_blocks.min(224.0), 0.0],
+        _ => [vd_blocks.min(44.0), vd_blocks.min(160.0), vd_blocks.min(640.0)],
+    }
 }
 
 fn draw_far_tile(cascades: u32, tile: usize) -> bool {
-    cascades != 0 && tile + 1 == cascades as usize
+    (cascades == 1 && tile == 0) || (cascades >= 2 && tile == 1)
+}
+
+fn draw_macro_tile(cascades: u32, tile: usize) -> bool {
+    cascades >= 3 && tile == 2
 }
 
 // The sun/moon path lies in the X/Y plane. Along a row of terrain only
@@ -361,54 +395,176 @@ impl SkylineQuad {
 
 type Surface = Option<(i32, bool)>; // top Y and whether to retain a roof/canopy
 
-fn append_skyline_row<const N: usize>(
+fn emit_skyline_grid<const W: usize, const H: usize>(
     quads: &mut Vec<SkylineQuad>,
-    start: IVec2,
-    mut prev: Surface,
-    cells: [Surface; N],
+    origin: IVec2,
+    cell_size: i32,
+    min_step: u32,
+    west: [Surface; H],
+    north: [Surface; W],
+    grid: [[Surface; W]; H],
 ) {
-    let mut roof = None;
-    for (offset, cell) in cells.into_iter().chain([None]).enumerate() {
-        let x = start.x + offset as i32;
-        let z = start.y;
-        if let (Some((a, _)), Some((b, _))) = (prev, cell)
-            && a != b
+    let step_span = |a: Surface, b: Surface| match (a, b) {
+        (Some((ha, _)), Some((hb, _))) if ha.abs_diff(hb) >= min_step => {
+            Some((ha.min(hb), ha.max(hb)))
+        }
+        _ => None,
+    };
+
+    let mut prev_row = north;
+    for (z, row) in grid.iter().enumerate() {
+        let wz = origin.y + z as i32 * cell_size;
+
+        // Horizontal roof/canopy caps merged along X.
+        let mut roof: Option<(i32, i32)> = None;
+        for (x, cell) in row.iter().copied().chain(std::iter::once(None)).enumerate() {
+            let wx = origin.x + x as i32 * cell_size;
+            if let Some((x0, y)) = roof
+                && cell != Some((y, true))
+            {
+                quads.push(SkylineQuad {
+                    a: IVec3::new(x0, y, wz),
+                    b: IVec3::new(wx, y, wz + cell_size),
+                });
+                roof = None;
+            }
+            if let Some((y, true)) = cell {
+                roof.get_or_insert((wx, y));
+            }
+        }
+
+        // Z-facing vertical walls (north/south steps) RLE-merged along X.
+        let mut z_run: Option<(i32, i32, i32)> = None;
+        for (x, (prev_c, cur_c)) in prev_row
+            .iter()
+            .copied()
+            .zip(row.iter().copied())
+            .chain(std::iter::once((None, None)))
+            .enumerate()
         {
-            quads.push(SkylineQuad {
-                a: IVec3::new(x, a.min(b), z),
-                b: IVec3::new(x, a.max(b), z + 1),
-            });
+            let span = step_span(prev_c, cur_c);
+            let wx = origin.x + x as i32 * cell_size;
+            match (z_run, span) {
+                (Some((_, lo, hi)), Some((slo, shi))) if lo == slo && hi == shi => {}
+                (Some((x0, lo, hi)), next) => {
+                    quads.push(SkylineQuad {
+                        a: IVec3::new(x0, lo, wz),
+                        b: IVec3::new(wx, hi, wz),
+                    });
+                    z_run = next.map(|(slo, shi)| (wx, slo, shi));
+                }
+                (None, next) => {
+                    z_run = next.map(|(slo, shi)| (wx, slo, shi));
+                }
+            }
         }
-        if let Some((x0, y)) = roof
-            && cell != Some((y, true))
-        {
-            quads.push(SkylineQuad {
-                a: IVec3::new(x0, y, z),
-                b: IVec3::new(x, y, z + 1),
-            });
-            roof = None;
+
+        prev_row = *row;
+    }
+
+    // X-facing vertical walls (east/west steps) RLE-merged along Z.
+    for x in 0..W {
+        let wx = origin.x + x as i32 * cell_size;
+        let mut x_run: Option<(i32, i32, i32)> = None;
+        for z in 0..=H {
+            let span = if z < H {
+                let prev_c = if x == 0 {
+                    west.get(z).copied().flatten()
+                } else {
+                    grid.get(z).and_then(|r| r.get(x - 1)).copied().flatten()
+                };
+                let cur_c = grid.get(z).and_then(|r| r.get(x)).copied().flatten();
+                step_span(prev_c, cur_c)
+            } else {
+                None
+            };
+            let wz = origin.y + z as i32 * cell_size;
+            match (x_run, span) {
+                (Some((_, lo, hi)), Some((slo, shi))) if lo == slo && hi == shi => {}
+                (Some((z0, lo, hi)), next) => {
+                    quads.push(SkylineQuad {
+                        a: IVec3::new(wx, lo, z0),
+                        b: IVec3::new(wx, hi, wz),
+                    });
+                    x_run = next.map(|(slo, shi)| (wz, slo, shi));
+                }
+                (None, next) => {
+                    x_run = next.map(|(slo, shi)| (wz, slo, shi));
+                }
+            }
         }
-        if let Some((y, true)) = cell {
-            roof.get_or_insert((x, y));
-        }
-        prev = cell;
     }
 }
 
-fn skyline_column(pos: IVec2, columns: &ColumnStore, blocks: &Blocks) -> Vec<SkylineQuad> {
-    let mut quads = Vec::new();
-    let Some(column) = columns.get(ColumnPos::new(pos.x, pos.y)) else {
-        return quads;
-    };
-    let west = columns.get(ColumnPos::new(pos.x - 1, pos.y));
-    let north = columns.get(ColumnPos::new(pos.x, pos.y - 1));
-    let surface =
-        |col: &mcrs_minecraft_client_world::column::Column, x: u8, z: u8, top: i32, bottom: i32| {
-            for sy in (bottom..=top).rev() {
-                let Some(section) = col.section(sy) else {
-                    continue;
-                };
-                for y in (0..16).rev() {
+fn column_bounds(col: &mcrs_minecraft_client_world::column::Column) -> Option<(i32, i32)> {
+    let mut ys = col.sections().filter_map(|(sy, sec)| sec.map(|_| sy));
+    let bottom = ys.next()?;
+    Some((ys.last().unwrap_or(bottom), bottom))
+}
+
+fn column_surface(
+    col: &mcrs_minecraft_client_world::column::Column,
+    blocks: &Blocks,
+    x: u8,
+    z: u8,
+    top: i32,
+    bottom: i32,
+) -> Surface {
+    for sy in (bottom..=top).rev() {
+        let Some(section) = col.section(sy) else {
+            continue;
+        };
+        for y in (0..16).rev() {
+            let Some(&id) = section.blocks.get(LocalPos::new(x, y, z).index()) else {
+                continue;
+            };
+            let flags = blocks.state(id).flags;
+            if flags.contains(BlockStateFlags::IS_AIR) {
+                continue;
+            }
+            let solid = flags.contains(BlockStateFlags::IS_SOLID_RENDER);
+            let leaves = !solid
+                && blocks
+                    .owner(id)
+                    .is_some_and(|b| b.identifier.as_str().ends_with("_leaves"));
+            if !solid && !leaves {
+                continue;
+            }
+            let top_y = sy * 16 + i32::from(y) + 1;
+            let below = top_y - 4;
+            let cover = leaves
+                || col
+                    .section(below >> 4)
+                    .and_then(|s| s.blocks.get(LocalPos::new(x, below as u8, z).index()))
+                    .is_none_or(|&b| blocks.state(b).flags.contains(BlockStateFlags::IS_AIR));
+            return Some((top_y, cover));
+        }
+    }
+    None
+}
+
+fn macro_cell_surface(
+    col: &mcrs_minecraft_client_world::column::Column,
+    blocks: &Blocks,
+    cx: u8,
+    cz: u8,
+    top: i32,
+    bottom: i32,
+) -> Surface {
+    let x0 = cx * 4;
+    let z0 = cz * 4;
+    // Scan top-down across all 16 columns in the 4×4 cell so the first occupied Y is the exact max.
+    for sy in (bottom..=top).rev() {
+        let Some(section) = col.section(sy) else {
+            continue;
+        };
+        for y in (0..16).rev() {
+            let mut found = false;
+            let mut cover = false;
+            for dz in 0..4u8 {
+                let z = z0 + dz;
+                for dx in 0..4u8 {
+                    let x = x0 + dx;
                     let Some(&id) = section.blocks.get(LocalPos::new(x, y, z).index()) else {
                         continue;
                     };
@@ -424,53 +580,90 @@ fn skyline_column(pos: IVec2, columns: &ColumnStore, blocks: &Blocks) -> Vec<Sky
                     if !solid && !leaves {
                         continue;
                     }
-                    let top = sy * 16 + i32::from(y) + 1;
-                    let below = top - 4;
-                    let cover = leaves
-                        || col
-                            .section(below >> 4)
-                            .and_then(|s| s.blocks.get(LocalPos::new(x, below as u8, z).index()))
-                            .is_none_or(|&b| {
-                                blocks.state(b).flags.contains(BlockStateFlags::IS_AIR)
-                            });
-                    return Some((top, cover));
+                    found = true;
+                    if !cover {
+                        let top_y = sy * 16 + i32::from(y) + 1;
+                        let below = top_y - 4;
+                        cover = leaves
+                            || col
+                                .section(below >> 4)
+                                .and_then(|s| {
+                                    s.blocks.get(LocalPos::new(x, below as u8, z).index())
+                                })
+                                .is_none_or(|&b| {
+                                    blocks.state(b).flags.contains(BlockStateFlags::IS_AIR)
+                                });
+                    }
                 }
             }
-            None
-        };
-    let bounds = |col: &mcrs_minecraft_client_world::column::Column| {
-        let mut ys = col.sections().filter_map(|(sy, sec)| sec.map(|_| sy));
-        let bottom = ys.next()?;
-        Some((ys.last().unwrap_or(bottom), bottom))
-    };
-    let Some((top, bottom)) = bounds(column) else {
-        return quads;
-    };
-    let west = west.and_then(|col| bounds(col).map(|(top, bottom)| (col, top, bottom)));
-    let north = north.and_then(|col| bounds(col).map(|(top, bottom)| (col, top, bottom)));
-    let mut prev_row: [Option<(i32, bool)>; 16] =
-        std::array::from_fn(|x| north.and_then(|(col, t, b)| surface(col, x as u8, 15, t, b)));
-    for z in 0..16 {
-        let prev = west.and_then(|(col, top, bottom)| surface(col, 15, z, top, bottom));
-        let cells = std::array::from_fn::<_, 16, _>(|x| surface(column, x as u8, z, top, bottom));
-        append_skyline_row(&mut quads, pos * 16 + IVec2::Y * i32::from(z), prev, cells);
-        // Emit Z-axis vertical wall skirts between adjacent north/south height steps so distant
-        // structures cast solid shadows under both N/S and E/W sun angles.
-        let wz = pos.y * 16 + i32::from(z);
-        for x in 0..16usize {
-            if let (Some((a, _)), Some((b, _))) = (prev_row[x], cells[x])
-                && a != b
-            {
-                let wx = pos.x * 16 + x as i32;
-                quads.push(SkylineQuad {
-                    a: IVec3::new(wx, a.min(b), wz),
-                    b: IVec3::new(wx + 1, a.max(b), wz),
-                });
+            if found {
+                return Some((sy * 16 + i32::from(y) + 1, cover));
             }
         }
-        prev_row = cells;
     }
+    None
+}
+
+fn skyline_column(pos: IVec2, columns: &ColumnStore, blocks: &Blocks) -> Vec<SkylineQuad> {
+    let mut quads = Vec::new();
+    let Some(column) = columns.get(ColumnPos::new(pos.x, pos.y)) else {
+        return quads;
+    };
+    let Some((top, bottom)) = column_bounds(column) else {
+        return quads;
+    };
+    let west_col = columns
+        .get(ColumnPos::new(pos.x - 1, pos.y))
+        .and_then(|col| column_bounds(col).map(|(t, b)| (col, t, b)));
+    let north_col = columns
+        .get(ColumnPos::new(pos.x, pos.y - 1))
+        .and_then(|col| column_bounds(col).map(|(t, b)| (col, t, b)));
+    let west: [Surface; 16] = std::array::from_fn(|z| {
+        west_col.and_then(|(c, t, b)| column_surface(c, blocks, 15, z as u8, t, b))
+    });
+    let north: [Surface; 16] = std::array::from_fn(|x| {
+        north_col.and_then(|(c, t, b)| column_surface(c, blocks, x as u8, 15, t, b))
+    });
+    let grid: [[Surface; 16]; 16] = std::array::from_fn(|z| {
+        std::array::from_fn(|x| column_surface(column, blocks, x as u8, z as u8, top, bottom))
+    });
+    emit_skyline_grid(&mut quads, pos * 16, 1, 1, west, north, grid);
     quads
+}
+
+fn macro_skyline_column(pos: IVec2, columns: &ColumnStore, blocks: &Blocks) -> Vec<SkylineQuad> {
+    let mut quads = Vec::new();
+    let Some(column) = columns.get(ColumnPos::new(pos.x, pos.y)) else {
+        return quads;
+    };
+    let Some((top, bottom)) = column_bounds(column) else {
+        return quads;
+    };
+    let west_col = columns
+        .get(ColumnPos::new(pos.x - 1, pos.y))
+        .and_then(|col| column_bounds(col).map(|(t, b)| (col, t, b)));
+    let north_col = columns
+        .get(ColumnPos::new(pos.x, pos.y - 1))
+        .and_then(|col| column_bounds(col).map(|(t, b)| (col, t, b)));
+    let west: [Surface; 4] = std::array::from_fn(|cz| {
+        west_col.and_then(|(c, t, b)| macro_cell_surface(c, blocks, 3, cz as u8, t, b))
+    });
+    let north: [Surface; 4] = std::array::from_fn(|cx| {
+        north_col.and_then(|(c, t, b)| macro_cell_surface(c, blocks, cx as u8, 3, t, b))
+    });
+    let grid: [[Surface; 4]; 4] = std::array::from_fn(|cz| {
+        std::array::from_fn(|cx| macro_cell_surface(column, blocks, cx as u8, cz as u8, top, bottom))
+    });
+    emit_skyline_grid(&mut quads, pos * 16, 4, 2, west, north, grid);
+    quads
+}
+
+#[derive(Clone, Copy)]
+struct SkylineSpec {
+    max_quads: usize,
+    columns_per_frame: usize,
+    min_coverage: f32,
+    build_column: fn(IVec2, &ColumnStore, &Blocks) -> Vec<SkylineQuad>,
 }
 
 #[derive(Default)]
@@ -524,6 +717,7 @@ impl SkylineCache {
         section: IVec3,
         columns: &ColumnStore,
         blocks: &Blocks,
+        spec: SkylineSpec,
     ) {
         let center = IVec2::new(focus.x >> 4, focus.z >> 4);
         let chunks = (radius / 16.).ceil() as i32 + 2;
@@ -533,15 +727,21 @@ impl SkylineCache {
             return;
         }
         if self.pending {
-            let mut budget = SKYLINE_COLUMNS_PER_FRAME;
+            let mut budget = spec.columns_per_frame;
             self.pending = false;
             for &p in &self.order {
                 if let std::collections::hash_map::Entry::Vacant(slot) = self.columns.entry(p) {
+                    if columns.get(ColumnPos::new(p.x, p.y)).is_none() {
+                        // Record unloaded slots without spending frame budget so invalidate()
+                        // still triggers when those columns later arrive.
+                        slot.insert(Vec::new());
+                        continue;
+                    }
                     if budget == 0 {
                         self.pending = true;
                         break;
                     }
-                    slot.insert(skyline_column(p, columns, blocks));
+                    slot.insert((spec.build_column)(p, columns, blocks));
                     budget -= 1;
                 }
             }
@@ -552,23 +752,39 @@ impl SkylineCache {
             return;
         }
         self.upload_delay = 3;
-        self.rebuild_vertices(center, section, radius, MAX_SKYLINE_QUADS);
+        self.rebuild_vertices(center, section, radius, spec.max_quads, spec.min_coverage);
     }
 
-    fn rebuild_vertices(&mut self, center: IVec2, section: IVec3, radius: f32, max_quads: usize) {
+    fn rebuild_vertices(
+        &mut self,
+        center: IVec2,
+        section: IVec3,
+        radius: f32,
+        max_quads: usize,
+        min_coverage: f32,
+    ) {
         let vertices = Arc::make_mut(&mut self.vertices);
         vertices.clear();
+        let radius = if radius.is_finite() {
+            radius.max(0.0)
+        } else {
+            0.0
+        };
+        let floor = min_coverage.min(radius);
         self.coverage = radius;
         let base = section * 16;
         for &p in &self.order {
             let Some(quads) = self.columns.get(&p) else {
-                continue;
+                // Columns populate strictly outward in `self.order`; cap coverage at the first unbuilt ring.
+                let distance = (p - center).as_vec2().length() - std::f32::consts::SQRT_2;
+                self.coverage = (distance * 16.).clamp(floor, radius);
+                break;
             };
             if vertices.len() / 6 + quads.len() > max_quads {
                 // Never cut through a column. Fade before the first omitted
                 // chunk, allowing for movement anywhere in the focus chunk.
                 let distance = (p - center).as_vec2().length() - std::f32::consts::SQRT_2;
-                self.coverage = (distance * 16.).clamp(32., radius);
+                self.coverage = (distance * 16.).clamp(floor, radius);
                 break;
             }
             for quad in quads {
@@ -666,7 +882,7 @@ fn rebuild_local_block_occluders(
     mut occluders: ResMut<LocalShadowOccluders>,
     mut trace_tick: Local<u32>,
 ) {
-    let cascades = cfg.resolve().cascade_count;
+    let cascades = u32::from(cfg.resolve().sun_cascades);
     *trace_tick = trace_tick.wrapping_add(1);
     if shadow_trace_enabled() && *trace_tick % 120 == 1 && occluders.generation == 0 {
         tracing::warn!(
@@ -722,9 +938,34 @@ fn rebuild_local_block_occluders(
     let radii = cascade_radii(distance.as_deref().map_or(16, |d| d.0), cascades);
     occluders.radii = radii;
     let outer = if cascades == 1 { radii[0] } else { radii[1] };
-    occluders
-        .skyline
-        .update(cam_block, outer, origin.section, &columns, &blocks);
+    occluders.skyline.update(
+        cam_block,
+        outer,
+        origin.section,
+        &columns,
+        &blocks,
+        SkylineSpec {
+            max_quads: MAX_SKYLINE_QUADS,
+            columns_per_frame: SKYLINE_COLUMNS_PER_FRAME,
+            min_coverage: 32.0,
+            build_column: skyline_column,
+        },
+    );
+    if cascades >= 3 && radii[2] > 0.0 {
+        occluders.macro_skyline.update(
+            cam_block,
+            radii[2],
+            origin.section,
+            &columns,
+            &blocks,
+            SkylineSpec {
+                max_quads: MAX_MACRO_QUADS,
+                columns_per_frame: MACRO_COLUMNS_PER_FRAME,
+                min_coverage: 0.0,
+                build_column: macro_skyline_column,
+            },
+        );
+    }
     let moved_far = occluders.last_center.is_none_or(|c| {
         let d = (c - cam_block).abs();
         d.x >= 8 || d.z >= 8 || d.y >= step_y
@@ -1282,6 +1523,11 @@ fn extract_shadow_state(main: Res<MainWorld>, mut extracted: ResMut<ExtractedSha
             extracted.skyline_coverage = occ.skyline.coverage;
             extracted.skyline_update = Some(Arc::clone(&occ.skyline.vertices));
         }
+        if extracted.macro_generation != occ.macro_skyline.generation {
+            extracted.macro_generation = occ.macro_skyline.generation;
+            extracted.macro_coverage = occ.macro_skyline.coverage;
+            extracted.macro_update = Some(Arc::clone(&occ.macro_skyline.vertices));
+        }
         if extracted.generation == occ.generation {
             return;
         }
@@ -1404,9 +1650,9 @@ fn create_shadow_atlas(device: &wgpu::Device) -> ShadowAtlasGpu {
             depth_compare: Some(wgpu::CompareFunction::LessEqual),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState {
-                constant: 0,
-                slope_scale: 0.35,
-                clamp: 0.0004,
+                constant: 1,
+                slope_scale: 0.85,
+                clamp: 0.0012,
             },
         }),
         multisample: wgpu::MultisampleState::default(),
@@ -1449,9 +1695,9 @@ fn create_shadow_atlas(device: &wgpu::Device) -> ShadowAtlasGpu {
             depth_compare: Some(wgpu::CompareFunction::LessEqual),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState {
-                constant: 0,
-                slope_scale: 0.35,
-                clamp: 0.0004,
+                constant: 1,
+                slope_scale: 0.85,
+                clamp: 0.0012,
             },
         }),
         multisample: wgpu::MultisampleState::default(),
@@ -1474,18 +1720,19 @@ fn create_shadow_atlas(device: &wgpu::Device) -> ShadowAtlasGpu {
     });
     let block_vb = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("sector0_shadow_block_vb"),
-        size: ((MAX_OCCLUDER_QUADS + MAX_SKYLINE_QUADS) * 6 * 12) as u64,
+        size: ((MAX_OCCLUDER_QUADS + MAX_SKYLINE_QUADS + MAX_MACRO_QUADS) * 6 * 12) as u64,
         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
 
     let uniforms = ShadowAtlasUniforms {
-        sun_vp: [Mat4::IDENTITY.to_cols_array_2d(); 2],
+        sun_vp: [Mat4::IDENTITY.to_cols_array_2d(); 3],
         sun_splits: [32.0, 128.0, 0.0, 0.0],
         spot_vp: [Mat4::IDENTITY.to_cols_array_2d(); 4],
         tile_uv_bounds: atlas_tile_uv_bounds(),
         sun_dir_enabled: [0.45, 0.82, 0.35, 0.0],
         focus_relative: [0.0; 4],
+        far_params: [0.0; 4],
     };
 
     let block_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1516,6 +1763,7 @@ fn create_shadow_atlas(device: &wgpu::Device) -> ShadowAtlasGpu {
         block_vb,
         block_vert_count: 0,
         skyline_vert_count: 0,
+        macro_vert_count: 0,
     }
 }
 
@@ -1546,14 +1794,32 @@ fn raster_shadow_atlas(
     };
 
     let plan = extracted.config.resolve();
+    let sun_cascades = u32::from(plan.sun_cascades);
     // Follow the interpolated sky direction continuously so shadows never freeze and jump by 0.2 deg.
     let sun_dir = compute_sky_light_dir(sky.as_deref());
 
-    let cam_off = extracted.focus_relative;
+    let finite_or = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+    let cam_off = if extracted.focus_relative.is_finite() {
+        extracted.focus_relative
+    } else {
+        Vec3::ZERO
+    };
     let section = frame_view.camera_section;
-    let [near, far] = extracted.radii.map(|r| r.max(32.));
+    let [r0, r1, r2] = extracted.radii;
+    let near = finite_or(r0, 44.0).clamp(32.0, 128.0);
+    let far = finite_or(r1, 160.0).clamp(near, 256.0);
+    let macro_r = if sun_cascades >= 3 {
+        finite_or(r2, far).clamp(far, 640.0)
+    } else {
+        0.0
+    };
     let c0_vp = cascade_for_section(section, cam_off, sun_dir, near, SUN_CASCADE_RES);
     let c1_vp = cascade_for_section(section, cam_off, sun_dir, far, SUN_CASCADE_RES);
+    let c2_vp = if sun_cascades >= 3 {
+        cascade_for_section(section, cam_off, sun_dir, macro_r, SUN_CASCADE_RES)
+    } else {
+        Mat4::IDENTITY
+    };
 
     let spots: &[ShadowSpotlightInput] = light_cluster
         .as_deref()
@@ -1561,25 +1827,35 @@ fn raster_shadow_atlas(
     let spot_count = spots.len().min(plan.max_spotlight_shadows as usize).min(4);
 
     let mut spot_vps = [Mat4::IDENTITY.to_cols_array_2d(); 4];
-    for (i, s) in spots.iter().take(spot_count).enumerate() {
-        spot_vps[i] = build_spotlight_vp(s.pos_rel, s.dir, s.cos_outer, s.range).to_cols_array_2d();
+    for (slot, s) in spot_vps.iter_mut().zip(spots.iter().take(spot_count)) {
+        *slot = build_spotlight_vp(s.pos_rel, s.dir, s.cos_outer, s.range).to_cols_array_2d();
     }
 
-    let enabled = plan.use_hdr_pipeline && (plan.cascade_count > 0 || spot_count > 0);
+    let enabled = plan.use_hdr_pipeline && (sun_cascades > 0 || spot_count > 0);
+    let skyline_cov = finite_or(extracted.skyline_coverage, 32.0).clamp(32.0, far);
+    let far_params = if sun_cascades >= 3 {
+        let macro_cov = finite_or(extracted.macro_coverage, 0.0).clamp(0.0, macro_r);
+        [macro_r, macro_cov, 0.0, 0.0]
+    } else {
+        [0.0; 4]
+    };
     atlas.uniforms = ShadowAtlasUniforms {
-        sun_vp: [c0_vp.to_cols_array_2d(), c1_vp.to_cols_array_2d()],
-        sun_splits: [near, far, plan.cascade_count as f32, spot_count as f32],
+        sun_vp: [
+            c0_vp.to_cols_array_2d(),
+            c1_vp.to_cols_array_2d(),
+            c2_vp.to_cols_array_2d(),
+        ],
+        sun_splits: [near, far, f32::from(plan.sun_cascades), spot_count as f32],
         spot_vp: spot_vps,
         tile_uv_bounds: atlas_tile_uv_bounds(),
-        focus_relative: cam_off
-            .extend(extracted.skyline_coverage.max(32.))
-            .to_array(),
+        focus_relative: cam_off.extend(skyline_cov).to_array(),
         sun_dir_enabled: [
             sun_dir.x,
             sun_dir.y,
             sun_dir.z,
             if enabled { 1.0 } else { 0.0 },
         ],
+        far_params,
     };
     queue.write_buffer(
         &atlas.uniform_buffer,
@@ -1589,16 +1865,22 @@ fn raster_shadow_atlas(
 
     if shadow_trace_enabled() {
         *trace_tick = trace_tick.wrapping_add(1);
-        if *trace_tick % 120 == 1 || extracted.skyline_update.is_some() {
+        if *trace_tick % 120 == 1
+            || extracted.skyline_update.is_some()
+            || extracted.macro_update.is_some()
+        {
             tracing::warn!(
                 ?section, ?cam_off, ?sun_dir, enabled,
                 day_clock = ?extracted.day_clock,
                 sun_angle = ?sky.as_deref().map(|s| s.uniform.angles[0]),
                 splits = ?atlas.uniforms.sun_splits,
+                far_params = ?atlas.uniforms.far_params,
                 local_verts = extracted.occluder_verts.len(),
                 far_verts = extracted.skyline_update.as_ref().map_or(atlas.skyline_vert_count, |v| v.len() as u32),
+                macro_verts = extracted.macro_update.as_ref().map_or(atlas.macro_vert_count, |v| v.len() as u32),
                 first = ?extracted.skyline_update.as_ref().and_then(|v| v.first()),
                 coverage = extracted.skyline_coverage,
+                macro_coverage = extracted.macro_coverage,
                 generation = extracted.skyline_generation,
                 "shadow atlas"
             );
@@ -1611,23 +1893,37 @@ fn raster_shadow_atlas(
 
     if extracted.occluders_updated {
         let count = extracted.occluder_verts.len().min(MAX_OCCLUDER_QUADS * 6);
-        if count > 0 {
-            queue.write_buffer(
-                &atlas.block_vb,
-                0,
-                bytemuck::cast_slice(&extracted.occluder_verts[..count]),
-            );
+        if let Some(slice) = extracted.occluder_verts.get(..count)
+            && !slice.is_empty()
+        {
+            queue.write_buffer(&atlas.block_vb, 0, bytemuck::cast_slice(slice));
         }
         atlas.block_vert_count = count as u32;
         extracted.occluders_updated = false;
     }
     if let Some(vertices) = extracted.skyline_update.take() {
-        atlas.skyline_vert_count = vertices.len() as u32;
-        if !vertices.is_empty() {
+        let count = vertices.len().min(MAX_SKYLINE_QUADS * 6);
+        atlas.skyline_vert_count = count as u32;
+        if let Some(slice) = vertices.get(..count)
+            && !slice.is_empty()
+        {
             queue.write_buffer(
                 &atlas.block_vb,
                 u64::from(SKYLINE_VERT_START) * 12,
-                bytemuck::cast_slice(vertices.as_slice()),
+                bytemuck::cast_slice(slice),
+            );
+        }
+    }
+    if let Some(vertices) = extracted.macro_update.take() {
+        let count = vertices.len().min(MAX_MACRO_QUADS * 6);
+        atlas.macro_vert_count = count as u32;
+        if let Some(slice) = vertices.get(..count)
+            && !slice.is_empty()
+        {
+            queue.write_buffer(
+                &atlas.block_vb,
+                u64::from(MACRO_VERT_START) * 12,
+                bytemuck::cast_slice(slice),
             );
         }
     }
@@ -1649,7 +1945,7 @@ fn raster_shadow_atlas(
             vh: SUN_CASCADE_RES as f32,
             vp: atlas.uniforms.sun_vp[0],
             exclude: NO_EXCLUDED_CASTER,
-            active: plan.cascade_count >= 1,
+            active: sun_cascades >= 1,
         },
         TileConfig {
             vx: SUN_CASCADE_RES as f32,
@@ -1658,10 +1954,19 @@ fn raster_shadow_atlas(
             vh: SUN_CASCADE_RES as f32,
             vp: atlas.uniforms.sun_vp[1],
             exclude: NO_EXCLUDED_CASTER,
-            active: plan.cascade_count >= 2,
+            active: sun_cascades >= 2,
         },
         TileConfig {
             vx: 0.0,
+            vy: SUN_CASCADE_RES as f32,
+            vw: SUN_CASCADE_RES as f32,
+            vh: SUN_CASCADE_RES as f32,
+            vp: atlas.uniforms.sun_vp[2],
+            exclude: NO_EXCLUDED_CASTER,
+            active: sun_cascades >= 3,
+        },
+        TileConfig {
+            vx: SUN_CASCADE_RES as f32,
             vy: SUN_CASCADE_RES as f32,
             vw: SPOT_TILE_RES as f32,
             vh: SPOT_TILE_RES as f32,
@@ -1672,7 +1977,7 @@ fn raster_shadow_atlas(
             active: spot_count >= 1,
         },
         TileConfig {
-            vx: SPOT_TILE_RES as f32,
+            vx: (SUN_CASCADE_RES + SPOT_TILE_RES) as f32,
             vy: SUN_CASCADE_RES as f32,
             vw: SPOT_TILE_RES as f32,
             vh: SPOT_TILE_RES as f32,
@@ -1683,8 +1988,8 @@ fn raster_shadow_atlas(
             active: spot_count >= 2,
         },
         TileConfig {
-            vx: (SPOT_TILE_RES * 2) as f32,
-            vy: SUN_CASCADE_RES as f32,
+            vx: SUN_CASCADE_RES as f32,
+            vy: (SUN_CASCADE_RES + SPOT_TILE_RES) as f32,
             vw: SPOT_TILE_RES as f32,
             vh: SPOT_TILE_RES as f32,
             vp: spot_vps[2],
@@ -1694,8 +1999,8 @@ fn raster_shadow_atlas(
             active: spot_count >= 3,
         },
         TileConfig {
-            vx: (SPOT_TILE_RES * 3) as f32,
-            vy: SUN_CASCADE_RES as f32,
+            vx: (SUN_CASCADE_RES + SPOT_TILE_RES) as f32,
+            vy: (SUN_CASCADE_RES + SPOT_TILE_RES) as f32,
             vw: SPOT_TILE_RES as f32,
             vh: SPOT_TILE_RES as f32,
             vp: spot_vps[3],
@@ -1780,11 +2085,11 @@ fn raster_shadow_atlas(
         pass.set_viewport(cfg.vx, cfg.vy, cfg.vw, cfg.vh, 0.0, 1.0);
         pass.set_scissor_rect(cfg.vx as u32, cfg.vy as u32, cfg.vw as u32, cfg.vh as u32);
 
-        let far_tile = draw_far_tile(plan.cascade_count, idx) && atlas.skyline_vert_count > 0;
-        // Keep the 38 m local mesh edge out of the outer sun tile. The
-        // single-cascade preset still needs nearby geometry for overhangs.
-        let local_tile = idx != 1 && atlas.block_vert_count > 0;
-        if local_tile || far_tile {
+        let far_tile = draw_far_tile(sun_cascades, idx) && atlas.skyline_vert_count > 0;
+        let macro_tile = draw_macro_tile(sun_cascades, idx) && atlas.macro_vert_count > 0;
+        // Keep the local mesh edge out of C1/C2 outer sun tiles; draw it in C0 and spotlights.
+        let local_tile = (idx == 0 || idx >= 3) && atlas.block_vert_count > 0;
+        if local_tile || far_tile || macro_tile {
             pass.set_pipeline(&atlas.block_pipeline);
             pass.set_bind_group(0, &atlas.block_bg, &[dyn_off]);
             pass.set_vertex_buffer(0, atlas.block_vb.slice(..));
@@ -1797,9 +2102,15 @@ fn raster_shadow_atlas(
                     0..1,
                 );
             }
+            if macro_tile {
+                pass.draw(
+                    MACRO_VERT_START..MACRO_VERT_START + atlas.macro_vert_count,
+                    0..1,
+                );
+            }
         }
 
-        // Alpha-tested leaf tufts only resolve in the near cascade C0; skip in 256m C1 & spotlights.
+        // Alpha-tested leaf tufts only resolve in the near cascade C0; skip in C1/C2 & spotlights.
         if idx == 0
             && let Some(leaves) = &foliage
         {
@@ -1815,6 +2126,11 @@ fn raster_shadow_atlas(
             for batch in &reg.batches {
                 // First-person cutaway only. The intact local avatar casts its shadow.
                 if batch.caster_id >> 24 == 0x8d {
+                    continue;
+                }
+                let [_, _, _, cull_r] = batch.cull_sphere;
+                // Skip fine infantry / small props / track links in the coarse 640 m C2 cascade.
+                if idx == 2 && (batch.is_track_links || !cull_r.is_finite() || cull_r < 2.5) {
                     continue;
                 }
                 if !super::geo_gbuffer::sphere_in_frustum(&tile_vp, batch.cull_sphere, false) {
@@ -1994,12 +2310,22 @@ mod tests {
         let (horizontal, vertical, step_y) = caster_radii(true);
         assert!(horizontal - 8 >= 32);
         assert!(vertical - step_y >= 32);
+        assert!(draw_far_tile(3, 1));
+        assert!(!draw_far_tile(3, 0));
+        assert!(!draw_far_tile(3, 2));
         assert!(draw_far_tile(2, 1));
         assert!(draw_far_tile(1, 0));
         assert!(!draw_far_tile(2, 0));
         assert!(!draw_far_tile(2, 2));
-        assert_eq!(cascade_radii(50, 2), [56., 256.]);
-        assert_eq!(cascade_radii(6, 2), [56., 96.]);
+        assert!(!draw_far_tile(0, 0));
+        assert!(draw_macro_tile(3, 2));
+        assert!(!draw_macro_tile(3, 1));
+        assert!(!draw_macro_tile(2, 2));
+        assert_eq!(cascade_radii(50, 3), [44., 160., 640.]);
+        assert_eq!(cascade_radii(16, 3), [44., 160., 256.]);
+        assert_eq!(cascade_radii(6, 3), [44., 96., 96.]);
+        assert_eq!(cascade_radii(50, 2), [48., 224., 0.]);
+        assert_eq!(cascade_radii(6, 2), [48., 96., 0.]);
         assert_eq!(cascade_radii(50, 1)[0], 96.);
     }
 
@@ -2008,11 +2334,14 @@ mod tests {
         let mut quads = Vec::new();
         let high = Some((70, true));
         let ground = Some((64, false));
-        append_skyline_row(
+        emit_skyline_grid(
             &mut quads,
             IVec2::new(-16, 8),
-            ground,
-            [high, high, ground, ground],
+            1,
+            1,
+            [ground],
+            [None; 4],
+            [[high, high, ground, ground]],
         );
         let mut vertices = Vec::new();
         for quad in &quads {
@@ -2022,11 +2351,109 @@ mod tests {
         assert!(vertices.contains(&[0., 0., 8.]));
         assert!(vertices.contains(&[2., 6., 9.]));
         quads.clear();
-        append_skyline_row(&mut quads, IVec2::ZERO, None, [ground; 16]);
+        emit_skyline_grid(
+            &mut quads,
+            IVec2::ZERO,
+            1,
+            1,
+            [None],
+            [None; 16],
+            [[ground; 16]],
+        );
         assert!(
             quads.is_empty(),
             "flat terrain and unloaded neighbours must not cast walls"
         );
+    }
+
+    #[test]
+    fn test_skyline_rle_merges_uniform_walls_preserving_extents() {
+        let ground = Some((64, false));
+        let wall_lo = Some((74, false));
+        let wall_hi = Some((78, false));
+
+        // 12x8 uniform plateau surrounded by flat ground: 40 unit wall segments merge into 4 quads.
+        let mut grid = [[ground; 16]; 16];
+        for row in &mut grid[4..12] {
+            for cell in &mut row[2..14] {
+                *cell = wall_lo;
+            }
+        }
+        let mut quads = Vec::new();
+        emit_skyline_grid(&mut quads, IVec2::ZERO, 1, 1, [ground; 16], [ground; 16], grid);
+        assert_eq!(quads.len(), 4, "40 unit walls must merge into 4 RLE quads");
+        let has_quad = |qs: &[SkylineQuad], a: IVec3, b: IVec3| {
+            qs.iter().any(|q| q.a == a && q.b == b)
+        };
+        // North & south Z-walls merged along X (2..14), west & east X-walls merged along Z (4..12).
+        assert!(has_quad(&quads, IVec3::new(2, 64, 4), IVec3::new(14, 74, 4)));
+        assert!(has_quad(&quads, IVec3::new(2, 64, 12), IVec3::new(14, 74, 12)));
+        assert!(has_quad(&quads, IVec3::new(2, 64, 4), IVec3::new(2, 74, 12)));
+        assert!(has_quad(&quads, IVec3::new(14, 64, 4), IVec3::new(14, 74, 12)));
+
+        // Raise the eastern half of the plateau to 78: Z-walls must split cleanly at x = 8.
+        for row in &mut grid[4..12] {
+            for cell in &mut row[8..14] {
+                *cell = wall_hi;
+            }
+        }
+        quads.clear();
+        emit_skyline_grid(&mut quads, IVec2::ZERO, 1, 1, [ground; 16], [ground; 16], grid);
+        // 2 north Z-runs + 2 south Z-runs + 3 X-runs (x=2, x=8 step, x=14) = 7 quads vs 48 unmerged.
+        assert_eq!(quads.len(), 7);
+        assert!(has_quad(&quads, IVec3::new(2, 64, 4), IVec3::new(8, 74, 4)));
+        assert!(has_quad(&quads, IVec3::new(8, 64, 4), IVec3::new(14, 78, 4)));
+        assert!(has_quad(&quads, IVec3::new(8, 74, 4), IVec3::new(8, 78, 12)));
+    }
+
+    #[test]
+    fn test_macro_skyline_emits_steps_ge_2_and_skips_flat_steps() {
+        let g64 = Some((64, false));
+        let g65 = Some((65, false));
+        let g66 = Some((66, false));
+        let canopy = Some((72, true));
+
+        // 1-block rolling hills (|h_a - h_b| < 2) must emit zero step faces.
+        let rolling = [
+            [g64, g65, g64, g65],
+            [g65, g64, g65, g64],
+            [g64, g65, g64, g65],
+            [g65, g64, g65, g64],
+        ];
+        let mut quads = Vec::new();
+        emit_skyline_grid(&mut quads, IVec2::ZERO, 4, 2, [g64; 4], [g64; 4], rolling);
+        assert!(
+            quads.is_empty(),
+            "macro skyline must skip flat and 1-block steps: {} emitted",
+            quads.len()
+        );
+
+        // A 2x2 ridge at y=66 (step == 2) emits 4 merged walls; a 1-block bump at (0,0) is skipped.
+        let mut ridge = [[g64; 4]; 4];
+        ridge[0][0] = g65;
+        ridge[1][1] = g66;
+        ridge[1][2] = g66;
+        ridge[2][1] = g66;
+        ridge[2][2] = g66;
+        emit_skyline_grid(&mut quads, IVec2::ZERO, 4, 2, [g64; 4], [g64; 4], ridge);
+        assert_eq!(quads.len(), 4, "only the |dh| >= 2 ridge should emit walls");
+        let has_quad = |qs: &[SkylineQuad], a: IVec3, b: IVec3| {
+            qs.iter().any(|q| q.a == a && q.b == b)
+        };
+        assert!(has_quad(&quads, IVec3::new(4, 64, 4), IVec3::new(12, 66, 4)));
+        assert!(has_quad(&quads, IVec3::new(4, 64, 12), IVec3::new(12, 66, 12)));
+        assert!(has_quad(&quads, IVec3::new(4, 64, 4), IVec3::new(4, 66, 12)));
+        assert!(has_quad(&quads, IVec3::new(12, 64, 4), IVec3::new(12, 66, 12)));
+
+        // Canopy cells emit a merged 8x4 roof cap alongside their step faces.
+        let mut forest = [[g64; 4]; 4];
+        forest[1][0] = canopy;
+        forest[1][1] = canopy;
+        quads.clear();
+        emit_skyline_grid(&mut quads, IVec2::ZERO, 4, 2, [g64; 4], [g64; 4], forest);
+        assert!(has_quad(&quads, IVec3::new(0, 72, 4), IVec3::new(8, 72, 8)));
+        assert!(has_quad(&quads, IVec3::new(0, 64, 4), IVec3::new(8, 72, 4)));
+        assert!(has_quad(&quads, IVec3::new(0, 64, 8), IVec3::new(8, 72, 8)));
     }
 
     #[test]
@@ -2057,10 +2484,10 @@ mod tests {
         cache.order = vec![IVec2::ZERO, IVec2::new(10, 0)];
         cache.columns.insert(IVec2::ZERO, vec![quad; 2]);
         cache.columns.insert(IVec2::new(10, 0), vec![quad; 2]);
-        cache.rebuild_vertices(IVec2::ZERO, IVec3::ZERO, 256., 3);
+        cache.rebuild_vertices(IVec2::ZERO, IVec3::ZERO, 256., 3, 32.0);
         assert_eq!(cache.vertices.len(), 12);
         assert!((120.0..144.0).contains(&cache.coverage));
-        cache.rebuild_vertices(IVec2::ZERO, IVec3::ZERO, 256., 4);
+        cache.rebuild_vertices(IVec2::ZERO, IVec3::ZERO, 256., 4, 32.0);
         assert_eq!(cache.coverage, 256.);
         assert_eq!(cache.vertices.len(), 24);
     }
@@ -2068,10 +2495,13 @@ mod tests {
     #[test]
     fn shadow_far_depth_covers_the_fade_band_even_at_sunset() {
         let sun = clamp_sun_direction(Vec3::new(1., 0.16, 0.));
-        let vp = build_texel_snapped_cascade_vp(Vec3::ZERO, sun, 256., SUN_CASCADE_RES);
-        for x in [-230., 230.] {
-            let ndc = vp.transform_point3(Vec3::new(x, 0., 0.));
-            assert!((0.0..1.0).contains(&ndc.z), "{ndc:?}");
+        for (radius, sample_x) in [(256.0, 230.0), (640.0, 615.0)] {
+            let vp = build_texel_snapped_cascade_vp(Vec3::ZERO, sun, radius, SUN_CASCADE_RES);
+            assert!(vp.to_cols_array().iter().all(|v| v.is_finite()));
+            for x in [-sample_x, sample_x] {
+                let ndc = vp.transform_point3(Vec3::new(x, 0., 0.));
+                assert!((0.0..1.0).contains(&ndc.z), "radius {radius}: {ndc:?}");
+            }
         }
     }
 
@@ -2162,20 +2592,46 @@ mod tests {
 
     #[test]
     fn test_atlas_uv_bounds_maintain_one_texel_guard_margin() {
+        assert_eq!(SHADOW_ATLAS_WIDTH, 2048);
+        assert_eq!(SHADOW_ATLAS_HEIGHT, 2048);
+        assert_eq!(MAX_SHADOW_TILES, 7);
+
         let bounds = atlas_tile_uv_bounds();
         let eps_u = 0.9 / SHADOW_ATLAS_WIDTH as f32;
         let eps_v = 0.9 / SHADOW_ATLAS_HEIGHT as f32;
-        // Cascade 0 [0..0.5, 0..2/3] vs Cascade 1 [0.5..1.0, 0..2/3]
-        assert!(bounds[0][0] >= eps_u);
-        assert!(bounds[0][2] <= 0.5 - eps_u);
-        assert!(bounds[1][0] >= 0.5 + eps_u);
-        assert!(bounds[1][2] <= 1.0 - eps_u);
-        // Spotlights live strictly below y = 1024/1536
-        let split_v = SUN_CASCADE_RES as f32 / SHADOW_ATLAS_HEIGHT as f32;
-        assert!(bounds[0][3] <= split_v - eps_v);
-        for b in &bounds[2..6] {
-            assert!(b[1] >= split_v + eps_v);
-            assert!(b[3] <= 1.0 - eps_v);
+
+        // Expected outer (un-inset) UV rects for all 7 tiles in the 4-quadrant 2048×2048 atlas.
+        let expected_quads: [[f32; 4]; 7] = [
+            [0.0, 0.0, 0.5, 0.5],     // Tile 0: C0 top-left
+            [0.5, 0.0, 1.0, 0.5],     // Tile 1: C1 top-right
+            [0.0, 0.5, 0.5, 1.0],     // Tile 2: C2 bottom-left
+            [0.5, 0.5, 0.75, 0.75],   // Tile 3: Spot 0
+            [0.75, 0.5, 1.0, 0.75],   // Tile 4: Spot 1
+            [0.5, 0.75, 0.75, 1.0],   // Tile 5: Spot 2
+            [0.75, 0.75, 1.0, 1.0],   // Tile 6: Spot 3
+        ];
+
+        for (idx, (b, q)) in bounds.iter().zip(expected_quads.iter()).enumerate() {
+            assert!(b[0] < b[2] && b[1] < b[3], "tile {idx} degenerate: {b:?}");
+            assert!(b[0] >= q[0] + eps_u, "tile {idx} u_min guard failed: {b:?}");
+            assert!(b[1] >= q[1] + eps_v, "tile {idx} v_min guard failed: {b:?}");
+            assert!(b[2] <= q[2] - eps_u, "tile {idx} u_max guard failed: {b:?}");
+            assert!(b[3] <= q[3] - eps_v, "tile {idx} v_max guard failed: {b:?}");
+        }
+
+        // Pairwise zero-overlap check with >= 1.8 texels separation across all 7 tiles.
+        let sep_u = 1.8 / SHADOW_ATLAS_WIDTH as f32;
+        let sep_v = 1.8 / SHADOW_ATLAS_HEIGHT as f32;
+        for i in 0..bounds.len() {
+            for j in (i + 1)..bounds.len() {
+                let a = bounds[i];
+                let b = bounds[j];
+                let separated = a[2] + sep_u <= b[0]
+                    || b[2] + sep_u <= a[0]
+                    || a[3] + sep_v <= b[1]
+                    || b[3] + sep_v <= a[1];
+                assert!(separated, "tiles {i} ({a:?}) and {j} ({b:?}) overlap");
+            }
         }
     }
 }

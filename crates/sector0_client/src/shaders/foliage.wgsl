@@ -1,6 +1,5 @@
 @group(1) @binding(0) var depth: texture_depth_2d;
-@group(1) @binding(1) var light: texture_2d<f32>;
-@group(1) @binding(2) var<storage, read> mask: array<u32>;
+@group(1) @binding(1) var<storage, read> mask: array<u32>;
 
 @vertex
 fn vs_screen(@builtin(vertex_index) n: u32) -> @builtin(position) vec4<f32> {
@@ -10,12 +9,12 @@ fn vs_screen(@builtin(vertex_index) n: u32) -> @builtin(position) vec4<f32> {
 
 // Sparse section table, then four cells per word in native x-z-y order.
 fn lookup(cell: vec3<i32>) -> u32 {
-    let r = scene.origin.w;
+    let r_xz = scene.origin.w;
+    let r_y = scene.grid.w;
     let section = (cell >> vec3<u32>(4u)) + scene.grid.xyz;
-    if any(abs(section) > vec3<i32>(r)) { return 0u; }
-    let size = r * 2 + 1;
-    let p = section + vec3<i32>(r);
-    let start = mask[p.x + size * (p.z + size * p.y)];
+    if abs(section.x) > r_xz || abs(section.z) > r_xz || abs(section.y) > r_y { return 0u; }
+    let side_xz = r_xz * 2 + 1;
+    let start = mask[(section.x + r_xz) + side_xz * ((section.z + r_xz) + side_xz * (section.y + r_y))];
     if start == 0u { return 0u; }
     let c = vec3<u32>(cell & vec3<i32>(15));
     let i = c.x + 16u * (c.z + 16u * c.y);
@@ -25,39 +24,36 @@ fn lookup(cell: vec3<i32>) -> u32 {
 struct TintOut {
     @location(0) albedo: vec4<f32>,
     @location(1) normal: vec4<f32>,
+    @location(2) sss: vec4<f32>,
 }
 
 @fragment
 fn fs_tint(@builtin(position) pos: vec4<f32>) -> TintOut {
     let pixel = vec2<i32>(pos.xy);
     let d = textureLoad(depth, pixel, 0);
-    if d <= 0.0 || textureLoad(light, pixel, 0).a < 0.5 { discard; }
+    if d <= 0.0 { discard; }
     let uv = pos.xy / vec2<f32>(textureDimensions(depth));
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     let h = scene.inverse * vec4<f32>(ndc, d, 1.0);
     let hit = h.xyz / max(h.w, 1e-6);
     let ray = hit - scene.eye_time.xyz;
+    let fade = foliage_fade(ray);
+    if fade <= 0.0 { discard; }
     let dist = length(ray);
-    if dist > 148.0 { discard; }
     // Sample just inside the surface so touching blocks have unambiguous ownership.
     let inside = hit + ray * (0.004 / max(dist, 0.001));
     let cell = lookup(vec3<i32>(floor(inside)));
     let kind = cell & 7u;
     if kind == 0u || (kind == TURF && fract(inside.y) < 0.80) { discard; }
     let tint = patch_colour(cell);
-    // At a section boundary the nearest evicted plane is radius * 16
-    // blocks from the eye. Fade on world axes before that plane, keeping
-    // diagonal colour patches beyond it until the radial fade takes over.
-    let limit = f32(scene.origin.w) * 16.0;
-    let extent = max(max(abs(ray.x), abs(ray.y)), abs(ray.z));
-    let edge_fade = 1.0 - smoothstep(limit - 16.0, limit, extent);
-    let fade = edge_fade * (1.0 - smoothstep(96.0, 148.0, dist));
     // Vertical crop and grass planes transmit sunlight from both sides; orient their
     // G-buffer normal upward so side-lit fields stay golden and match swaying detail tips.
     let crop_up = kind >= 3u;
+    let sss = select(0.0, select(0.70, 0.85, kind == LEAF), kind == LEAF || kind >= 3u) * fade;
     var out: TintOut;
     out.albedo = vec4<f32>((tint - 1.0) * fade + 0.5, 0.5);
     out.normal = vec4<f32>(octahedral_encode(vec3<f32>(0.0, 1.0, 0.0)), 0.0, select(0.0, fade, crop_up));
+    out.sss = vec4<f32>(sss, 0.0, 0.0, 0.0);
     return out;
 }
 
@@ -147,10 +143,11 @@ fn fs_detail(s: Sprout) -> GBuffer {
     let texel = min(vec2<u32>(s.uv * 8.0), vec2<u32>(7u));
     let band = (texel.x * 17u + (texel.y / 2u) * 3u + s.motif * 5u) % 7u;
     let shade = 0.59 + f32(texel.y) * 0.054 + f32(band) * 0.036;
+    let sss = select(0.70, 0.85, s.kind == LEAF);
     var out: GBuffer;
     out.albedo_ao = vec4<f32>(s.rgb * shade, 1.0);
     out.normal_motion = vec4<f32>(octahedral_encode(vec3<f32>(0, 1, 0)), 0.0, 0.0);
-    out.light = vec4<f32>(0.0, s.illumination, 1.0);
+    out.light = vec4<f32>(sss, s.illumination, 1.0);
     return out;
 }
 

@@ -21,9 +21,154 @@ use super::{
 
 const SAMPLE_RATE: u32 = 44_100;
 const MAX_ACOUSTIC_DELAY_S: f32 = 4.5;
-/// Six persistent LPF band buses shared by all ballistic shots/explosions so rapid fire
+/// Sentinel clip key routed to the cached procedural rolling-thunder explosion tail.
+pub(crate) const SYNTH_EXPLOSION_TAIL_CLIP: &str = "__synth/explosion_tail";
+/// Six persistent LPF band buses shared by all ballistic shots/explosions/casings so rapid fire
 /// and Grad salvos never exhaust Kira's 128 sub-track limit.
 const BALLISTIC_BAND_HZ: [f64; 6] = [18_000.0, 8_500.0, 4_200.0, 2_100.0, 1_050.0, 480.0];
+
+/// Floor surface category used to route shell casing bounces onto the shared 6-band LPF buses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CasingSurface {
+    Metal,
+    Stone,
+    Wood,
+    DirtSoft,
+}
+
+/// Maps floor surface + hull material (`Shotgun12g` plastic hull) to one of the 6 LPF bus indices.
+#[inline]
+#[must_use]
+pub(crate) const fn casing_surface_band(surface: CasingSurface, is_plastic_hull: bool) -> usize {
+    let base = match surface {
+        CasingSurface::Metal => 0,    // 18_000 Hz
+        CasingSurface::Stone => 1,    // 8_500 Hz
+        CasingSurface::Wood => 2,     // 4_200 Hz
+        CasingSurface::DirtSoft => 4, // 1_050 Hz
+    };
+    if is_plastic_hull && base < 3 {
+        3 // 2_100 Hz plastic hull resonance
+    } else {
+        base
+    }
+}
+
+/// Shell casing ground-bounce routed directly onto the 6 persistent LPF buses (zero per-bounce sub-tracks).
+#[derive(Message, Clone, Copy, Debug)]
+pub struct CasingBounceSound {
+    pub clip: &'static str,
+    pub pos: DVec3,
+    pub gain: f32,
+    pub rate: f32,
+    pub surface_band: u8,
+}
+
+/// Builds the 3 acoustic explosion layers (Near Crack `0..65 m`, Mid Boom `0..450 m`,
+/// Far Tail `25..1500 m` OGG + procedural rumble) using verified on-disk `.ogg` clips.
+#[must_use]
+pub(crate) fn build_explosion_layers(
+    origin: DVec3,
+    dist_m: f32,
+    source_kind: u8,
+    tnt_eq_kg: f32,
+    variant_seed: u32,
+) -> Vec<BallisticSound> {
+    // Only actual detonations (Explosion=0, Shahed=4, Grenade=5); muzzle/backblast/RATO have own cues.
+    if !origin.is_finite()
+        || !dist_m.is_finite()
+        || !tnt_eq_kg.is_finite()
+        || tnt_eq_kg <= 0.0
+        || !matches!(source_kind, 0 | 4 | 5)
+    {
+        return Vec::new();
+    }
+    let j0 = ((variant_seed & 31) as f32) / 31.0;
+    let j1 = (((variant_seed >> 5) & 31) as f32) / 31.0;
+    let alt = (variant_seed & 1) == 1;
+    let tnt_norm = (tnt_eq_kg / 8.0).clamp(0.0, 1.0);
+    let mut layers = Vec::with_capacity(4);
+
+    // Layer 1: Near Crack (0..65 m) — crisp high-band shock transient.
+    if dist_m <= 65.0 {
+        let clip = if source_kind == 5 || tnt_eq_kg < 0.35 {
+            "grenade/frag_blast.ogg"
+        } else if source_kind == 4 {
+            "abrams/impact_pen.ogg"
+        } else if tnt_eq_kg < 1.6 {
+            "abrams/era_detonate.ogg"
+        } else if tnt_eq_kg < 3.5 {
+            "abrams/cookoff_pop.ogg"
+        } else {
+            "abrams/impact_pen.ogg"
+        };
+        layers.push(BallisticSound {
+            clip,
+            pos: origin,
+            max_range_m: 68.0,
+            base_gain: (0.90 + 0.22 * tnt_norm).clamp(0.85, 1.15),
+            rate: 0.94 + j0 * 0.12,
+            enclosure_01: 0.0,
+            is_local: false,
+        });
+    }
+
+    // Layer 2: Mid Boom (0..450 m) — chest-thump body scaled by ordnance yield.
+    if dist_m <= 450.0 {
+        let (clip, base_gain) = if source_kind == 4 {
+            ("uav/shahed_explosion.ogg", 1.32)
+        } else if tnt_eq_kg >= 4.0 {
+            (
+                if alt {
+                    "artillery/impact_heavy_2.ogg"
+                } else {
+                    "artillery/impact_heavy.ogg"
+                },
+                1.35,
+            )
+        } else {
+            let clip = if alt {
+                "mlrs/impact_grad_2.ogg"
+            } else {
+                "mlrs/impact_grad.ogg"
+            };
+            let gain = if source_kind == 5 { 0.62 } else { 1.08 };
+            (clip, gain)
+        };
+        layers.push(BallisticSound {
+            clip,
+            pos: origin,
+            max_range_m: 450.0,
+            base_gain,
+            rate: 0.94 + j1 * 0.10,
+            enclosure_01: 0.0,
+            is_local: false,
+        });
+    }
+
+    // Layer 3: Far Tail (25..1500 m) — pitched-down low-passed impact + procedural rolling rumble.
+    if (25.0..=1_500.0).contains(&dist_m) && tnt_eq_kg >= 0.05 {
+        layers.push(BallisticSound {
+            clip: "artillery/impact_heavy.ogg",
+            pos: origin,
+            max_range_m: 1_500.0,
+            base_gain: (0.52 + 0.48 * tnt_norm).clamp(0.45, 1.10),
+            rate: 0.62 + j0 * 0.14,
+            enclosure_01: 0.0,
+            is_local: false,
+        });
+        layers.push(BallisticSound {
+            clip: SYNTH_EXPLOSION_TAIL_CLIP,
+            pos: origin,
+            max_range_m: 1_500.0,
+            base_gain: (0.45 + 0.45 * tnt_norm).clamp(0.40, 0.95),
+            rate: 0.88 + j1 * 0.22,
+            enclosure_01: 0.0,
+            is_local: false,
+        });
+    }
+
+    layers
+}
 
 #[inline]
 pub(crate) fn select_ballistic_band(cutoff_hz: f64) -> usize {
@@ -174,6 +319,7 @@ struct BallisticBanks {
     supersonic_whip: StaticSoundData,
     subsonic_whiz: StaticSoundData,
     indoor_slap: StaticSoundData,
+    explosion_tail: StaticSoundData,
 }
 
 #[derive(Default)]
@@ -189,6 +335,7 @@ impl BallisticAudio {
             supersonic_whip: synth_supersonic_whip(),
             subsonic_whiz: synth_subsonic_whiz(),
             indoor_slap: synth_indoor_slap(),
+            explosion_tail: synth_explosion_tail(),
         })
     }
 
@@ -329,13 +476,72 @@ fn synth_indoor_slap() -> StaticSoundData {
     }
 }
 
+/// Procedural distant rolling-thunder explosion tail (~2.2 s, low-passed ~180..420 Hz)
+/// layered onto far explosions so distant artillery/HE carries across valleys naturally.
+pub(crate) fn synth_explosion_tail() -> StaticSoundData {
+    let len = (SAMPLE_RATE as f32 * 2.2) as usize;
+    let mut frames = Vec::with_capacity(len);
+    let mut rng_l = 0x6A3F_91D3u32;
+    let mut rng_r = 0xB419_57A1u32;
+    let mut b1_l = 0.0_f32;
+    let mut b2_l = 0.0_f32;
+    let mut b1_r = 0.0_f32;
+    let mut b2_r = 0.0_f32;
+    let mut sub_phase = 0.0_f32;
+    let sr = SAMPLE_RATE as f32;
+    // Multi-lobe terrain/valley echo bumps over 2.2 s.
+    let lobes: [(f32, f32, f32); 4] = [
+        (0.08, 0.22, 1.00),
+        (0.42, 0.28, 0.72),
+        (0.95, 0.36, 0.48),
+        (1.48, 0.42, 0.28),
+    ];
+
+    for i in 0..len {
+        let t = i as f32 / sr;
+        let wl = next_noise(&mut rng_l);
+        let wr = next_noise(&mut rng_r);
+        // Two cascaded 1-pole LPFs (~390 Hz -> ~210 Hz) shape pink/brown rolling rumble.
+        b1_l += (wl - b1_l) * 0.055;
+        b2_l += (b1_l - b2_l) * 0.030;
+        b1_r += (wr - b1_r) * 0.055;
+        b2_r += (b1_r - b2_r) * 0.030;
+
+        let sub_freq = 26.0 + 30.0 * (-t * 2.4).exp();
+        sub_phase += std::f32::consts::TAU * sub_freq / sr;
+        let sub = sub_phase.sin() * (-t * 1.45).exp() * 0.36;
+
+        let mut env = (-t * 1.15).exp() * 0.55;
+        for &(center, width, amp) in &lobes {
+            let d = (t - center) / width;
+            env += amp * (-0.5 * d * d).exp() * 0.52;
+        }
+        let onset = (t / 0.018).min(1.0);
+        let fade = ((len - i) as f32 / (sr * 0.38)).min(1.0).powi(2);
+        let gain = onset * fade;
+        let l = ((b2_l * 3.8 + b1_l * 0.65) * env + sub) * gain;
+        let r = ((b2_r * 3.8 + b1_r * 0.65) * env + sub) * gain;
+        frames.push(Frame::new(
+            (l * 0.90).tanh().clamp(-0.95, 0.95),
+            (r * 0.90).tanh().clamp(-0.95, 0.95),
+        ));
+    }
+    StaticSoundData {
+        sample_rate: SAMPLE_RATE,
+        frames: Arc::from(frames),
+        settings: Default::default(),
+        slice: None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn play_ballistic_audio(
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
     ears: listener::Listener,
-    phys: Option<Res<crate::tactical::physics::SecondaryPhysicsState>>,
+    _phys: Option<Res<crate::tactical::physics::SecondaryPhysicsState>>,
     mut ballistic: MessageReader<BallisticSound>,
+    mut casings: Option<MessageReader<CasingBounceSound>>,
     mut flybys: Option<MessageReader<BulletFlybyEvent>>,
     audio_res: Res<KiraAudioState>,
     mut metrics: ResMut<AudioMetrics>,
@@ -345,15 +551,8 @@ pub(super) fn play_ballistic_audio(
     };
     let pose = ears.pose();
     let seated = ears.seated();
-    let conc = phys.as_deref().map_or(0.0, |p| {
-        if p.concussion_trauma.is_finite() {
-            p.concussion_trauma.clamp(0.0, 1.0)
-        } else {
-            0.0
-        }
-    });
-    let conc_duck = 1.0 - 0.68 * conc;
-    let conc_cutoff = 18_500.0 * f64::from((1.0 - 0.94 * conc).max(0.045));
+    // Real-time cotton-ears LPF + ear-ducking runs on `audio::output::Output` across the full mix;
+    // avoid double-ducking individual ballistic shots here.
     let terrain = propagation::Terrain(columns.as_deref().zip(blocks.as_deref()));
 
     for ev in ballistic.read() {
@@ -379,9 +578,11 @@ pub(super) fn play_ballistic_audio(
             seated,
             ev.is_local,
         );
-        if conc > 0.02 {
-            ac.gain *= conc_duck;
-            ac.cutoff_hz = ac.cutoff_hz.min(conc_cutoff);
+        // Far-tail explosion layers always sit inside the low-pass rumble bands (480..1050 Hz).
+        if ev.clip == SYNTH_EXPLOSION_TAIL_CLIP {
+            ac.cutoff_hz = ac.cutoff_hz.min(480.0);
+        } else if ev.clip == "artillery/impact_heavy.ogg" && ev.rate <= 0.78 {
+            ac.cutoff_hz = ac.cutoff_hz.min(1_050.0);
         }
         let weapons_vol = audio.volumes.weapons;
         ac.gain *= weapons_vol;
@@ -389,8 +590,13 @@ pub(super) fn play_ballistic_audio(
         if !ac.audible || ac.gain <= 0.001 {
             continue;
         }
-        let Some(raw_clip) = load_or_cache_clip(&mut audio, ev.clip, &mut metrics) else {
-            continue;
+        let raw_clip = if ev.clip == SYNTH_EXPLOSION_TAIL_CLIP {
+            audio.ballistics.banks().explosion_tail.clone()
+        } else {
+            let Some(loaded) = load_or_cache_clip(&mut audio, ev.clip, &mut metrics) else {
+                continue;
+            };
+            loaded
         };
         let mut clip = raw_clip
             .volume(Decibels(linear_gain_to_db(ac.gain)))
@@ -453,6 +659,74 @@ pub(super) fn play_ballistic_audio(
         }
     }
 
+    // Shell casing bounces routed onto the shared 6-band LPF buses (zero transient TrackBuilder allocs).
+    if let Some(ref mut casing_reader) = casings {
+        for ev in casing_reader.read() {
+            let Some((ear, yaw)) = pose else {
+                continue;
+            };
+            let offset = ev.pos - ear;
+            let dist = offset.length() as f32;
+            let max_range = if ev.clip == "artillery/casing_152_clang.ogg" {
+                55.0
+            } else {
+                24.0
+            };
+            if !dist.is_finite()
+                || dist >= max_range
+                || !ev.gain.is_finite()
+                || ev.gain <= 0.0
+            {
+                continue;
+            }
+            let cover = terrain.cover(ear, ev.pos);
+            let mix = propagation::path(dist, cover, seated);
+            let falloff = (1.0 - dist / max_range).clamp(0.0, 1.0).powi(2);
+            let gain = ev.gain * mix.gain * falloff * audio.volumes.for_clip(ev.clip);
+            if gain <= 0.001 {
+                continue;
+            }
+            let Some(raw_clip) = load_or_cache_clip(&mut audio, ev.clip, &mut metrics) else {
+                continue;
+            };
+            let pan = propagation::pan(offset, yaw);
+            let mut clip = raw_clip
+                .volume(Decibels(linear_gain_to_db(gain)))
+                .panning(Panning(if pan.is_finite() {
+                    pan.clamp(-0.95, 0.95)
+                } else {
+                    0.0
+                }))
+                .playback_rate(safe_playback_rate(ev.rate));
+            if dist >= 6.0 {
+                let delay_s = (dist / SPEED_OF_SOUND_MPS).clamp(0.0, MAX_ACOUSTIC_DELAY_S);
+                if delay_s > 0.002 {
+                    clip = clip.start_time(Duration::from_secs_f32(delay_s));
+                }
+            }
+            let band_idx = select_ballistic_band(mix.cutoff)
+                .max(usize::from(ev.surface_band).min(BALLISTIC_BAND_HZ.len() - 1));
+            let audio = &mut *audio;
+            if let Some(mgr) = audio.manager.as_mut() {
+                let play_res = if let Some(buses) =
+                    audio.ballistics.ensure_buses(mgr, audio.room.as_ref())
+                    && let Some(tr) = buses.get_mut(band_idx)
+                {
+                    tr.play(clip).map_err(|e| e.to_string())
+                } else {
+                    mgr.play(clip).map_err(|e| e.to_string())
+                };
+                if let Err(err) = play_res {
+                    metrics.last_error = Some(err);
+                } else {
+                    metrics.sounds_played_total = metrics.sounds_played_total.saturating_add(1);
+                }
+            } else {
+                metrics.sounds_played_total = metrics.sounds_played_total.saturating_add(1);
+            }
+        }
+    }
+
     // Supersonic crack & subsonic air-whiz cues emitted by the client bullet tracker.
     // Prefer the recorded Tarkov/Sector-0 near/mid crack & subsonic whiz clips on disk,
     // falling back to procedural synth only if an asset file is unavailable.
@@ -482,7 +756,7 @@ pub(super) fn play_ballistic_audio(
             let pan = propagation::pan(off, yaw);
             let h = (fb.pos.x.to_bits()
                 ^ fb.pos.z.to_bits().rotate_left(13)
-                ^ metrics.sounds_played_total as u64) as usize;
+                ^ metrics.sounds_played_total) as usize;
             let (clip_path, gain, rate) = if fb.supersonic && fb.caliber_mm >= 40.0 {
                 // Java SupersonicCrackSolver parity for tank/artillery shells (`>= 40mm`).
                 let cal_norm = (fb.caliber_mm / 120.0).min(1.25);
@@ -649,5 +923,71 @@ mod tests {
         assert_eq!(select_ballistic_band(400.0), 5);
         let hot = compute_ballistic_acoustics(DVec3::ZERO, 0.0, 520.0, 1.5, 0.0, 1.0, false, true);
         assert!(hot.gain <= 0.80, "ballistic gain must stay under 0.80 limiter knee: {}", hot.gain);
+    }
+
+    #[test]
+    fn synth_explosion_tail_is_finite_non_zero_and_click_free() {
+        let tail = synth_explosion_tail();
+        assert!(tail.frames.len() >= (SAMPLE_RATE as usize) * 2);
+        let mut peak = 0.0_f32;
+        let mut energy = 0.0_f64;
+        for f in tail.frames.iter() {
+            assert!(f.left.is_finite() && f.right.is_finite());
+            let m = f.left.abs().max(f.right.abs());
+            peak = peak.max(m);
+            energy += f64::from(f.left * f.left + f.right * f.right);
+        }
+        assert!(peak > 0.15 && peak <= 1.0, "explosion tail peak={peak}");
+        assert!(energy > 10.0, "explosion tail should carry audible rumble energy");
+        let first = tail.frames[0].left.abs().max(tail.frames[0].right.abs());
+        assert!(first < 0.05, "onset click detected: {first}");
+    }
+
+    #[test]
+    fn three_layer_explosion_builder_selects_expected_layers_and_bands() {
+        let origin = DVec3::new(0.0, 64.0, 0.0);
+        // Close frag grenade (15 m): Near Crack + Mid Boom, no Far Tail yet.
+        let near_frag = build_explosion_layers(origin, 15.0, 5, 0.18, 0);
+        assert_eq!(near_frag.len(), 2);
+        assert_eq!(near_frag[0].clip, "grenade/frag_blast.ogg");
+        assert_eq!(near_frag[1].clip, "mlrs/impact_grad.ogg");
+
+        // Mid-close heavy HE (45 m): all 3 layers (Near Crack + Mid Boom + OGG Far Tail + Synth Tail).
+        let mid_heavy = build_explosion_layers(origin, 45.0, 0, 8.0, 3);
+        assert_eq!(mid_heavy.len(), 4);
+        assert_eq!(mid_heavy[0].clip, "abrams/impact_pen.ogg");
+        assert_eq!(mid_heavy[1].clip, "artillery/impact_heavy_2.ogg");
+        assert_eq!(mid_heavy[2].clip, "artillery/impact_heavy.ogg");
+        assert!((0.62..=0.76).contains(&mid_heavy[2].rate));
+        assert_eq!(mid_heavy[3].clip, SYNTH_EXPLOSION_TAIL_CLIP);
+
+        // Far Shahed (220 m): Mid Boom (`shahed_explosion.ogg`) + Far Tail pair, no Near Crack.
+        let far_shahed = build_explosion_layers(origin, 220.0, 4, 25.0, 2);
+        assert_eq!(far_shahed.len(), 3);
+        assert_eq!(far_shahed[0].clip, "uav/shahed_explosion.ogg");
+        assert_eq!(far_shahed[1].clip, "artillery/impact_heavy.ogg");
+        assert_eq!(far_shahed[2].clip, SYNTH_EXPLOSION_TAIL_CLIP);
+
+        // Distant horizon artillery (900 m): Far Tail only.
+        let horizon = build_explosion_layers(origin, 900.0, 0, 10.0, 0);
+        assert_eq!(horizon.len(), 2);
+        assert_eq!(horizon[0].clip, "artillery/impact_heavy.ogg");
+        assert_eq!(horizon[1].clip, SYNTH_EXPLOSION_TAIL_CLIP);
+
+        // Non-detonation blast waves (e.g. cannon muzzle source_kind=1) emit no explosion layers.
+        assert!(build_explosion_layers(origin, 20.0, 1, 2.0, 0).is_empty());
+    }
+
+    #[test]
+    fn casing_surface_maps_floor_materials_and_shotgun_plastic_hull() {
+        assert_eq!(casing_surface_band(CasingSurface::Metal, false), 0);
+        assert_eq!(casing_surface_band(CasingSurface::Stone, false), 1);
+        assert_eq!(casing_surface_band(CasingSurface::Wood, false), 2);
+        assert_eq!(casing_surface_band(CasingSurface::DirtSoft, false), 4);
+        // Plastic 12g shotgun hulls route onto band 3 (2.1 kHz) on hard/wood floors.
+        assert_eq!(casing_surface_band(CasingSurface::Metal, true), 3);
+        assert_eq!(casing_surface_band(CasingSurface::Stone, true), 3);
+        assert_eq!(casing_surface_band(CasingSurface::Wood, true), 3);
+        assert_eq!(casing_surface_band(CasingSurface::DirtSoft, true), 4);
     }
 }

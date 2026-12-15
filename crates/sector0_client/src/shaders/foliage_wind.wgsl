@@ -3,8 +3,8 @@ struct Scene {
     clip: mat4x4<f32>,
     inverse: mat4x4<f32>,
     eye_time: vec4<f32>,
-    origin: vec4<i32>, // camera origin in blocks, cache radius in sections
-    grid: vec4<i32>,   // offset of camera section from mask centre
+    origin: vec4<i32>, // camera origin in blocks, XZ cache radius in sections
+    grid: vec4<i32>,   // offset of camera section from mask centre, Y cache radius in sections
     wind: vec4<f32>,   // xz direction, strength, detail range
 }
 @group(0) @binding(0) var<uniform> scene: Scene;
@@ -12,6 +12,15 @@ struct Scene {
 const LEAF = 1u;
 const TURF = 2u;
 const WHEAT = 6u;
+const YOUNG = 7u;
+
+fn foliage_fade(ray: vec3<f32>) -> f32 {
+    let r_xz = f32(scene.origin.w) * 16.0;
+    let r_y = f32(scene.grid.w) * 16.0;
+    let h = 1.0 - smoothstep(r_xz * 0.45, r_xz * 0.96, length(ray.xz));
+    let v = 1.0 - smoothstep(r_y * 0.65, r_y * 0.96, abs(ray.y));
+    return h * v;
+}
 
 fn wind_at(root: vec3<i32>, random: f32, leaf: bool) -> f32 {
     // A phase in integer world pixels avoids a wind jump on render-origin shifts.

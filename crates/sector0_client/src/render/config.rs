@@ -123,6 +123,7 @@ pub struct ResolvedRenderPlan {
     pub use_hdr_pipeline: bool,
     pub run_post_chain: bool,
     pub cascade_count: u32,
+    pub sun_cascades: u8,
     pub max_spotlight_shadows: u32,
     pub max_dynamic_lights: u32,
     pub use_tiled_culling: bool,
@@ -133,6 +134,17 @@ pub struct ResolvedRenderPlan {
     pub enable_decals: bool,
     pub enable_vfx: bool,
     pub disable_mcrs_translucent: bool,
+    pub enable_sscs: bool,
+    pub sscs_high: bool,
+    pub enable_gtao: bool,
+    pub gtao_high: bool,
+    pub enable_cloud_shadows: bool,
+    pub enable_puddles: bool,
+    pub enable_puddle_ripples: bool,
+    pub enable_macro_var: bool,
+    pub enable_sss: bool,
+    pub enable_cas: bool,
+    pub ambient_particle_budget: u32,
 }
 
 #[must_use]
@@ -166,6 +178,24 @@ impl Sector0RenderConfig {
     pub fn resolve(&self) -> ResolvedRenderPlan {
         let optics_active = self.optics.is_active();
         let status_or_optics = self.has_active_status_or_optics();
+        let sun_cascades: u8 = match self.preset {
+            Sector0ShaderPreset::Off | Sector0ShaderPreset::Low => 0,
+            Sector0ShaderPreset::Medium => {
+                if self.entity_shadows {
+                    2
+                } else {
+                    0
+                }
+            }
+            Sector0ShaderPreset::High => {
+                if self.entity_shadows {
+                    3
+                } else {
+                    0
+                }
+            }
+        };
+        let cascade_count = u32::from(sun_cascades);
 
         match self.preset {
             Sector0ShaderPreset::Off => ResolvedRenderPlan {
@@ -173,7 +203,8 @@ impl Sector0RenderConfig {
                 // can still run post_chain without full HDR lighting/shadows.
                 use_hdr_pipeline: self.optics.is_flir(),
                 run_post_chain: status_or_optics,
-                cascade_count: 0,
+                cascade_count,
+                sun_cascades,
                 max_spotlight_shadows: 0,
                 max_dynamic_lights: 0,
                 use_tiled_culling: false,
@@ -184,11 +215,23 @@ impl Sector0RenderConfig {
                 enable_decals: false,
                 enable_vfx: true,
                 disable_mcrs_translucent: false,
+                enable_sscs: false,
+                sscs_high: false,
+                enable_gtao: false,
+                gtao_high: false,
+                enable_cloud_shadows: false,
+                enable_puddles: false,
+                enable_puddle_ripples: false,
+                enable_macro_var: false,
+                enable_sss: false,
+                enable_cas: false,
+                ambient_particle_budget: 0,
             },
             Sector0ShaderPreset::Low => ResolvedRenderPlan {
                 use_hdr_pipeline: true,
                 run_post_chain: true,
-                cascade_count: 0,
+                cascade_count,
+                sun_cascades,
                 max_spotlight_shadows: 0,
                 max_dynamic_lights: if self.dynamic_lights { 32 } else { 0 },
                 use_tiled_culling: false,
@@ -199,11 +242,23 @@ impl Sector0RenderConfig {
                 enable_decals: true,
                 enable_vfx: true,
                 disable_mcrs_translucent: false,
+                enable_sscs: false,
+                sscs_high: false,
+                enable_gtao: false,
+                gtao_high: false,
+                enable_cloud_shadows: false,
+                enable_puddles: false,
+                enable_puddle_ripples: false,
+                enable_macro_var: !optics_active,
+                enable_sss: !optics_active,
+                enable_cas: !optics_active,
+                ambient_particle_budget: 0,
             },
             Sector0ShaderPreset::Medium => ResolvedRenderPlan {
                 use_hdr_pipeline: true,
                 run_post_chain: true,
-                cascade_count: if self.entity_shadows { 1 } else { 0 },
+                cascade_count,
+                sun_cascades,
                 max_spotlight_shadows: if self.entity_shadows && self.dynamic_lights {
                     2
                 } else {
@@ -218,11 +273,27 @@ impl Sector0RenderConfig {
                 enable_decals: true,
                 enable_vfx: true,
                 disable_mcrs_translucent: self.water_reflections && !optics_active,
+                enable_sscs: self.entity_shadows && !optics_active,
+                sscs_high: false,
+                enable_gtao: !optics_active,
+                gtao_high: false,
+                enable_cloud_shadows: self.sun_rays_and_weather && !optics_active,
+                enable_puddles: self.sun_rays_and_weather && !optics_active,
+                enable_puddle_ripples: false,
+                enable_macro_var: !optics_active,
+                enable_sss: !optics_active,
+                enable_cas: !optics_active,
+                ambient_particle_budget: if self.sun_rays_and_weather && !optics_active {
+                    384
+                } else {
+                    0
+                },
             },
             Sector0ShaderPreset::High => ResolvedRenderPlan {
                 use_hdr_pipeline: true,
                 run_post_chain: true,
-                cascade_count: if self.entity_shadows { 2 } else { 0 },
+                cascade_count,
+                sun_cascades,
                 max_spotlight_shadows: if self.entity_shadows && self.dynamic_lights {
                     4
                 } else {
@@ -237,6 +308,21 @@ impl Sector0RenderConfig {
                 enable_decals: true,
                 enable_vfx: true,
                 disable_mcrs_translucent: self.water_reflections && !optics_active,
+                enable_sscs: self.entity_shadows && !optics_active,
+                sscs_high: self.entity_shadows && !optics_active,
+                enable_gtao: !optics_active,
+                gtao_high: !optics_active,
+                enable_cloud_shadows: self.sun_rays_and_weather && !optics_active,
+                enable_puddles: self.sun_rays_and_weather && !optics_active,
+                enable_puddle_ripples: self.sun_rays_and_weather && !optics_active,
+                enable_macro_var: !optics_active,
+                enable_sss: !optics_active,
+                enable_cas: !optics_active,
+                ambient_particle_budget: if self.sun_rays_and_weather && !optics_active {
+                    1024
+                } else {
+                    0
+                },
             },
         }
     }
@@ -278,6 +364,7 @@ mod tests {
         assert!(!plan.run_post_chain);
         assert!(!plan.disable_mcrs_translucent);
         assert_eq!(plan.cascade_count, 0);
+        assert_eq!(plan.sun_cascades, 0);
         assert!(!plan.enable_water_pass);
         assert!(!plan.enable_bloom);
     }
@@ -317,6 +404,7 @@ mod tests {
         .resolve();
         assert_eq!(low.max_dynamic_lights, 32);
         assert_eq!(low.cascade_count, 0);
+        assert_eq!(low.sun_cascades, 0);
         assert!(!low.use_tiled_culling);
 
         let med = Sector0RenderConfig {
@@ -325,7 +413,8 @@ mod tests {
         }
         .resolve();
         assert_eq!(med.max_dynamic_lights, 128);
-        assert_eq!(med.cascade_count, 1);
+        assert_eq!(med.cascade_count, 2);
+        assert_eq!(med.sun_cascades, 2);
         assert_eq!(med.max_spotlight_shadows, 2);
         assert!(med.enable_godrays);
         assert!(med.enable_water_pass);
@@ -336,7 +425,8 @@ mod tests {
         }
         .resolve();
         assert_eq!(high.max_dynamic_lights, 256);
-        assert_eq!(high.cascade_count, 2);
+        assert_eq!(high.cascade_count, 3);
+        assert_eq!(high.sun_cascades, 3);
         assert_eq!(high.max_spotlight_shadows, 4);
         assert!(high.use_tiled_culling);
         assert!(high.enable_godrays);

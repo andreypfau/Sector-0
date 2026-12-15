@@ -7,7 +7,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use mcrs_minecraft_client_world::joined_game::JoinedGame;
 use mcrs_minecraft_render::sky::ExtractedSky;
-use mcrs_minecraft_render::{CameraOrigin, DeferredFrame, FrameView, WorldPass};
+use mcrs_minecraft_render::{Brightness, CameraOrigin, DeferredFrame, FrameView, WorldPass};
 
 use sector0_protocol::messages::LifeStateKind;
 
@@ -76,7 +76,13 @@ struct PostFinalUniforms {
     scope_center: [f32; 4],
     blizzard: [f32; 4],
     weather_fx: [f32; 4], // x = rain_face, y = pitch_up_01, z = lightning_flash, w = lightning_close
+    grade_params: [f32; 4], // x = exposure, y = gamma_inv, z = saturation, w = cas_sharpness
+    grade_tint: [f32; 4],   // rgb = highlight_split_tint, w = toe_lift
+    combat_visor: [f32; 4], // x = visor_dirt_01, y = visor_dirt_surface_kind, z = heat_shimmer_01, w = visor_dirt_seed
 }
+
+#[cfg(test)]
+pub(crate) const POST_FINAL_UNIFORMS_SIZE: usize = std::mem::size_of::<PostFinalUniforms>();
 
 /// Computes half-resolution Dual-Kawase bloom mip chain sizes, guaranteed `>= 1×1` for any viewport.
 #[must_use]
@@ -96,7 +102,7 @@ struct BloomMip {
     size: UVec2,
 }
 
-#[derive(Resource, Default)]
+#[derive(Resource)]
 pub(crate) struct ExtractedPostFrame {
     config: Sector0RenderConfig,
     atm: Sector0AtmosphereState,
@@ -109,6 +115,155 @@ pub(crate) struct ExtractedPostFrame {
     medical: [[f32; 4]; 2],
     blizzard_face: [f32; 2],
     rain_face: f32,
+    brightness: f32,
+    sharpness_01: f32,
+}
+
+impl Default for ExtractedPostFrame {
+    fn default() -> Self {
+        Self {
+            config: Sector0RenderConfig::default(),
+            atm: Sector0AtmosphereState::default(),
+            cam_world_y: 0.0,
+            time_sec: 0.0,
+            world_shown: false,
+            view_distance_chunks: 0.0,
+            strategic_map_active: false,
+            feed: [0.0; 4],
+            medical: [[0.0; 4]; 2],
+            blizzard_face: [0.0; 2],
+            rain_face: 0.0,
+            brightness: 0.5,
+            sharpness_01: 0.5,
+        }
+    }
+}
+
+/// Maps `ClientOptions.brightness` (`0..=1`, neutral `0.5`) to `(exposure_mult, gamma_inv)`.
+/// Non-finite inputs fall back cleanly to neutral `(1.0, 1.0)`.
+#[inline]
+#[must_use]
+pub(crate) fn brightness_grade_multipliers(brightness: f32) -> (f32, f32) {
+    let b = if brightness.is_finite() {
+        brightness.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let delta = b - 0.5;
+    let exposure_mult = (delta * 0.90).exp2();
+    let gamma_inv = 1.0 / (1.0 + delta * 0.28);
+    (exposure_mult, gamma_inv)
+}
+
+/// Computes calibrated AgX-lite scene grading `(grade_params, grade_tint)` from time-of-day,
+/// overcast/rain weight, brightness slider, and CAS sharpness.
+#[must_use]
+fn scene_grade_uniforms(
+    day_factor: f32,
+    overcast: f32,
+    brightness: f32,
+    cas_sharpness: f32,
+) -> ([f32; 4], [f32; 4]) {
+    let day = if day_factor.is_finite() {
+        day_factor.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let ov = if overcast.is_finite() {
+        overcast.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let cas = if cas_sharpness.is_finite() {
+        cas_sharpness.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| {
+        [
+            lerp(a[0], b[0], t),
+            lerp(a[1], b[1], t),
+            lerp(a[2], b[2], t),
+        ]
+    };
+    let dusk = (4.0 * day * (1.0 - day)).clamp(0.0, 1.0) * (1.0 - ov);
+
+    // Night -> Noon base
+    let mut exposure = lerp(1.12, 1.06, day);
+    let mut sat = lerp(0.74, 1.04, day);
+    let mut tint = lerp3([0.93, 0.97, 1.05], [1.01, 1.00, 0.99], day);
+    let mut toe_lift = lerp(0.0005, 0.002, day);
+
+    // Golden hour (clear dawn/dusk peak around day = 0.5)
+    exposure = lerp(exposure, 1.14, dusk);
+    sat = lerp(sat, 1.08, dusk);
+    tint = lerp3(tint, [1.05, 0.99, 0.93], dusk);
+    toe_lift = lerp(toe_lift, 0.002, dusk);
+
+    // Overcast / rain scaled by daylight so rainy nights preserve night exposure.
+    let day_ov = ov * day;
+    exposure = lerp(exposure, 1.02, day_ov);
+    sat = lerp(sat, 0.90, day_ov) * (1.0 - 0.08 * ov * (1.0 - day));
+    tint = lerp3(tint, [0.97, 0.99, 1.02], day_ov);
+    toe_lift = lerp(toe_lift, 0.002, day_ov);
+
+    let (exposure_mult, gamma_inv) = brightness_grade_multipliers(brightness);
+    let final_exposure = (exposure * exposure_mult).clamp(0.45, 2.60);
+    (
+        [final_exposure, gamma_inv, sat.clamp(0.40, 1.35), cas],
+        [tint[0], tint[1], tint[2], toe_lift],
+    )
+}
+
+/// Projects a world-space shockwave ring into screen UV with angular distance scaling and falloff.
+#[must_use]
+pub(crate) fn project_shock_ring(
+    rel: Vec3,
+    cam_off: Vec3,
+    clip_from_rel: Mat4,
+    age_sec: f32,
+    max_age_sec: f32,
+    max_radius_m: f32,
+) -> Option<[f32; 4]> {
+    if !rel.is_finite()
+        || !cam_off.is_finite()
+        || !max_age_sec.is_finite()
+        || max_age_sec <= 1e-4
+    {
+        return None;
+    }
+    let rc = clip_from_rel * rel.extend(1.0);
+    if !rc.is_finite() || rc.w <= 0.1 {
+        return None;
+    }
+    let ndc = rc.truncate() / rc.w;
+    if !ndc.is_finite() {
+        return None;
+    }
+    let frac = if age_sec.is_finite() {
+        (age_sec / max_age_sec).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let max_r = if max_radius_m.is_finite() {
+        max_radius_m.clamp(3.0, 120.0)
+    } else {
+        8.0
+    };
+    let dist_m = (rel - cam_off).length().max(2.0);
+    let world_r = max_r * (0.12 + 0.88 * frac);
+    let proj_raw = clip_from_rel.row(1).truncate().length();
+    let proj_scale = if proj_raw.is_finite() {
+        proj_raw.max(0.5)
+    } else {
+        1.0
+    };
+    let radius_uv = (world_r * proj_scale / dist_m).clamp(0.015, 0.85);
+    let atten_r = max_r.max(6.0) * 1.4;
+    let dist_atten = 1.0 / (1.0 + (dist_m / atten_r).powi(2));
+    let strength = ((1.0 - frac).powi(2) * dist_atten).clamp(0.0, 1.0);
+    Some([ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5, radius_uv, strength])
 }
 
 /// Computes `optics_flags.y` bitmask (`bit0: enable_atm`, `bit1: strategic_map`).
@@ -372,6 +527,12 @@ fn extract_post_frame(
     extracted.view_distance_chunks = main
         .get_resource::<mcrs_minecraft_client_world::player_view::RequestedViewDistance>()
         .map_or(16., |d| f32::from(d.0));
+    extracted.brightness = main
+        .get_resource::<Brightness>()
+        .map_or(0.5, |b| if b.0.is_finite() { b.0.clamp(0.0, 1.0) } else { 0.5 });
+    extracted.sharpness_01 = main
+        .get_resource::<crate::menu::Sector0MenuState>()
+        .map_or(0.5, |m| f32::from(m.hud.sharpness.min(100)) / 100.0);
     extracted.feed = [0.0; 4];
     extracted.medical = [[0.0; 4]; 2];
     let mut has_medical = false;
@@ -1136,22 +1297,24 @@ pub(super) fn run_post_chain(
     }
 
     let mut shock_rings = [[0.0_f32; 4]; 4];
-    for (slot, ring) in extracted.atm.shock_rings.iter().take(4).enumerate() {
+    for (slot, ring) in shock_rings
+        .iter_mut()
+        .zip(extracted.atm.shock_rings.iter())
+    {
         let rel = Vec3::new(
             (ring.origin_world[0] - f64::from(frame_view.camera_section.x) * 16.0) as f32,
             (ring.origin_world[1] - f64::from(frame_view.camera_section.y) * 16.0) as f32,
             (ring.origin_world[2] - f64::from(frame_view.camera_section.z) * 16.0) as f32,
         );
-        let rc = clip_from_rel * rel.extend(1.0);
-        if rc.w > 0.1 {
-            let ndc = rc.truncate() / rc.w;
-            let frac = (ring.age_sec / ring.max_age_sec).clamp(0.0, 1.0);
-            shock_rings[slot] = [
-                ndc.x * 0.5 + 0.5,
-                0.5 - ndc.y * 0.5,
-                0.05 + frac * 0.55,
-                (1.0 - frac).powi(2),
-            ];
+        if let Some(projected) = project_shock_ring(
+            rel,
+            cam_off,
+            clip_from_rel,
+            ring.age_sec,
+            ring.max_age_sec,
+            ring.max_radius_m,
+        ) {
+            *slot = projected;
         }
     }
 
@@ -1186,6 +1349,45 @@ pub(super) fn run_post_chain(
             extracted.atm.lightning_flash.clamp(0.0, 1.0),
             extracted.atm.lightning_close.clamp(0.0, 1.0),
         ]
+    } else {
+        [0.0; 4]
+    };
+
+    let overcast = extracted
+        .atm
+        .rain_level
+        .max(extracted.atm.cloud_cover * 0.85)
+        .clamp(0.0, 1.0);
+    let cas_sharpness = if plan.enable_cas && !strategic_map && extracted.feed[0] < 0.5 {
+        if extracted.sharpness_01.is_finite() {
+            extracted.sharpness_01.clamp(0.0, 1.0)
+        } else {
+            0.5
+        }
+    } else {
+        0.0
+    };
+    let (grade_params, grade_tint) =
+        scene_grade_uniforms(day_factor, overcast, extracted.brightness, cas_sharpness);
+
+    let finite_clamp = |v: f32, lo: f32, hi: f32| if v.is_finite() { v.clamp(lo, hi) } else { lo };
+    let combat_visor = if optics_code == 0 && !strategic_map && extracted.feed[0] < 0.5 {
+        let dirt = finite_clamp(extracted.atm.visor_dirt_01, 0.0, 1.0);
+        let surface_kind = finite_clamp(extracted.atm.visor_dirt_surface_kind, 0.0, 3.0);
+        let heat_shimmer = if matches!(
+            extracted.config.preset,
+            Sector0ShaderPreset::Medium | Sector0ShaderPreset::High
+        ) {
+            finite_clamp(extracted.atm.heat_shimmer_01, 0.0, 1.0)
+        } else {
+            0.0
+        };
+        let seed = if extracted.atm.visor_dirt_seed.is_finite() {
+            extracted.atm.visor_dirt_seed.rem_euclid(1024.0)
+        } else {
+            0.0
+        };
+        [dirt, surface_kind, heat_shimmer, seed]
     } else {
         [0.0; 4]
     };
@@ -1247,6 +1449,9 @@ pub(super) fn run_post_chain(
         ],
         shock_rings,
         feed: extracted.feed,
+        grade_params,
+        grade_tint,
+        combat_visor,
     };
     queue.write_buffer(&gpu.final_u_buf, 0, bytemuck::bytes_of(&u));
 
@@ -1499,5 +1704,73 @@ mod tests {
             cur = ramp.step(0.1, false, 1.0, 1.0, false);
         }
         assert!(cur < 0.02, "must dry indoors={cur}");
+    }
+
+    #[test]
+    fn brightness_mapping_handles_neutral_extremes_and_non_finite() {
+        let (exp_mid, gam_mid) = brightness_grade_multipliers(0.5);
+        assert!((exp_mid - 1.0).abs() < 1e-6 && (gam_mid - 1.0).abs() < 1e-6);
+
+        let (exp_lo, gam_lo) = brightness_grade_multipliers(0.0);
+        assert!(exp_lo < 1.0 && gam_lo > 1.0, "dim={exp_lo}, {gam_lo}");
+
+        let (exp_hi, gam_hi) = brightness_grade_multipliers(1.0);
+        assert!(exp_hi > 1.0 && gam_hi < 1.0, "bright={exp_hi}, {gam_hi}");
+
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let (e, g) = brightness_grade_multipliers(invalid);
+            assert!((e - 1.0).abs() < 1e-6 && (g - 1.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn shock_ring_radius_and_strength_shrink_monotonically_with_distance() {
+        let proj = Mat4::perspective_infinite_reverse_rh(70.0_f32.to_radians(), 16.0 / 9.0, 0.05);
+        let sample = |dist: f32| {
+            project_shock_ring(Vec3::new(0.0, 0.0, -dist), Vec3::ZERO, proj, 0.25, 0.65, 16.0)
+                .unwrap()
+        };
+        let r15 = sample(15.0);
+        let r30 = sample(30.0);
+        let r60 = sample(60.0);
+        let r120 = sample(120.0);
+        assert!(r15[2] > r30[2] && r30[2] > r60[2] && r60[2] > r120[2]);
+        assert!(r15[3] > r30[3] && r30[3] > r60[3] && r60[3] > r120[3]);
+        assert!(
+            project_shock_ring(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO, proj, 0.25, 0.65, 16.0)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn scene_grade_anchors_keep_night_dark_and_preserve_day_presets() {
+        let (night_p, night_t) = scene_grade_uniforms(0.0, 0.0, 0.5, 0.5);
+        assert!((night_p[0] - 1.12).abs() < 1e-5);
+        assert!((night_t[3] - 0.0005).abs() < 1e-6);
+
+        let (noon_p, noon_t) = scene_grade_uniforms(1.0, 0.0, 0.5, 0.5);
+        assert!((noon_p[0] - 1.06).abs() < 1e-5);
+        assert!((noon_t[3] - 0.002).abs() < 1e-6);
+
+        let (dusk_p, _) = scene_grade_uniforms(0.5, 0.0, 0.5, 0.5);
+        assert!((dusk_p[0] - 1.14).abs() < 1e-5);
+
+        let (overcast_p, _) = scene_grade_uniforms(1.0, 1.0, 0.5, 0.5);
+        assert!((overcast_p[0] - 1.02).abs() < 1e-5);
+
+        let (nan_p, nan_t) = scene_grade_uniforms(f32::NAN, f32::INFINITY, f32::NAN, f32::NAN);
+        assert!(nan_p.iter().chain(nan_t.iter()).all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn hud_options_sharpness_defaults_to_50_and_loads_legacy_json() {
+        use crate::menu::HudOptions;
+        assert_eq!(HudOptions::default().sharpness, 50);
+        let legacy: HudOptions =
+            serde_json::from_str(r#"{"heading":false,"hotbar":"always"}"#).unwrap();
+        assert_eq!(legacy.sharpness, 50);
+        assert!(!legacy.heading);
+        let custom: HudOptions = serde_json::from_str(r#"{"sharpness":80}"#).unwrap();
+        assert_eq!(custom.sharpness, 80);
     }
 }

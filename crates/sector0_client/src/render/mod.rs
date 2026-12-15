@@ -1,3 +1,4 @@
+pub mod ambient_particles;
 pub mod atmosphere;
 pub mod config;
 pub mod decal_pass;
@@ -6,6 +7,7 @@ mod foliage;
 pub mod geo_gbuffer;
 pub mod glass_pass;
 pub mod gpu_timers;
+pub mod gtao_pass;
 pub mod hdr_lighting;
 pub mod hud_2d;
 pub mod light_cluster;
@@ -23,12 +25,14 @@ use std::path::PathBuf;
 use bevy::prelude::*;
 use mcrs_minecraft_render::{DrawMask, QuadCull};
 
+use self::ambient_particles::Sector0AmbientParticlesPlugin;
 use self::atmosphere::Sector0AtmospherePlugin;
 use self::config::Sector0RenderConfig;
 use self::decal_pass::Sector0DecalPassPlugin;
 use self::depth_copy::Sector0DepthCopyPlugin;
 use self::geo_gbuffer::Sector0GeoGBufferPlugin;
 use self::glass_pass::Sector0GlassRenderPlugin;
+use self::gtao_pass::Sector0GtaoPassPlugin;
 use self::hdr_lighting::Sector0HdrLightingPlugin;
 use self::hud_2d::Sector0Hud2dPlugin;
 use self::light_cluster::Sector0LightClusterPlugin;
@@ -71,11 +75,15 @@ impl Plugin for Sector0GraphicsPlugin {
                 assets_root: self.assets_root.clone(),
             },
             Sector0LightClusterPlugin,
-            Sector0ShadowPassPlugin,
+            (Sector0ShadowPassPlugin, Sector0GtaoPassPlugin),
             Sector0HdrLightingPlugin,
             Sector0DecalPassPlugin,
             (Sector0WaterRenderPlugin, Sector0GlassRenderPlugin),
-            (Sector0VfxPassPlugin, smoke::SmokePlugin),
+            (
+                Sector0VfxPassPlugin,
+                smoke::SmokePlugin,
+                Sector0AmbientParticlesPlugin,
+            ),
             Sector0ViewmodelPlugin,
             Sector0PostChainPlugin,
             Sector0XRayPipPlugin,
@@ -136,22 +144,69 @@ mod tests {
     use crate::render::config::{OpticsMode, Sector0ShaderPreset};
 
     #[test]
-    fn character_and_camera_shaders_validate_together() {
+    fn all_wgsl_shaders_validate_with_naga() {
         use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
+
+        assert_eq!(
+            std::mem::size_of::<shadow_pass::ShadowAtlasUniforms>() % 16,
+            0,
+            "ShadowAtlasUniforms must be 16-byte aligned"
+        );
+        assert_eq!(
+            hdr_lighting::HDR_LIGHTING_UNIFORMS_SIZE,
+            464,
+            "HdrLightingUniforms must match frozen 464-byte layout"
+        );
+        assert_eq!(hdr_lighting::HDR_LIGHTING_UNIFORMS_SIZE % 16, 0);
+        assert_eq!(
+            post_chain::POST_FINAL_UNIFORMS_SIZE,
+            416,
+            "PostFinalUniforms must match frozen 416-byte layout"
+        );
+        assert_eq!(post_chain::POST_FINAL_UNIFORMS_SIZE % 16, 0);
 
         let post = concat!(
             include_str!("../shaders/post_final.wgsl"),
             "\n",
             include_str!("../shaders/camera_feed.wgsl")
         );
+        let hdr = hdr_lighting::shader_source();
+        let foliage_cards = [
+            mcrs_minecraft_render::GBUFFER_ENCODE_WGSL,
+            "\n",
+            include_str!("../shaders/foliage_wind.wgsl"),
+            include_str!("../shaders/foliage.wgsl"),
+        ]
+        .concat();
+        let foliage_native = [
+            mcrs_minecraft_render::GBUFFER_ENCODE_WGSL,
+            "\n",
+            include_str!("../shaders/foliage_wind.wgsl"),
+            include_str!("../shaders/foliage_native.wgsl"),
+        ]
+        .concat();
         for (name, source) in [
-            ("geometry", include_str!("../shaders/geo_gbuffer.wgsl")),
-            ("lighting", include_str!("../shaders/hdr_lighting.wgsl")),
-            ("viewmodel", include_str!("../shaders/viewmodel.wgsl")),
-            ("post", post),
-            ("shafts", include_str!("../shaders/shafts.wgsl")),
+            ("bloom", include_str!("../shaders/bloom.wgsl")),
             ("decal", include_str!("../shaders/decal.wgsl")),
-            ("glass", include_str!("../shaders/glass_surface.wgsl")),
+            ("depth_copy", include_str!("../shaders/depth_copy.wgsl")),
+            ("foliage", foliage_cards.as_str()),
+            ("foliage_native", foliage_native.as_str()),
+            ("geo_gbuffer", include_str!("../shaders/geo_gbuffer.wgsl")),
+            ("glass_surface", include_str!("../shaders/glass_surface.wgsl")),
+            ("gtao", include_str!("../shaders/gtao.wgsl")),
+            ("hdr_lighting", hdr.as_str()),
+            ("hud_2d", include_str!("../shaders/hud_2d.wgsl")),
+            ("light_cull", include_str!("../shaders/light_cull.wgsl")),
+            ("post_final+camera_feed", post),
+            ("shadow_depth", include_str!("../shaders/shadow_depth.wgsl")),
+            ("shafts", include_str!("../shaders/shafts.wgsl")),
+            ("smoke", include_str!("../shaders/smoke.wgsl")),
+            ("vfx_block_chip", include_str!("../shaders/vfx_block_chip.wgsl")),
+            ("vfx_particle", include_str!("../shaders/vfx_particle.wgsl")),
+            ("viewmodel", include_str!("../shaders/viewmodel.wgsl")),
+            ("water_surface", include_str!("../shaders/water_surface.wgsl")),
+            ("xray_pip", include_str!("../shaders/xray_pip.wgsl")),
+            ("ambient_particles", include_str!("../shaders/ambient_particles.wgsl")),
         ] {
             let module = wgpu::naga::front::wgsl::parse_str(source)
                 .unwrap_or_else(|e| panic!("{name} shader\n{}", e.emit_to_string(source)));

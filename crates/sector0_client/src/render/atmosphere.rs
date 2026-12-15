@@ -14,7 +14,7 @@ use mcrs_minecraft_protocol::packets::configuration::clientbound::ClientboundReg
 use mcrs_minecraft_protocol_game::clientbound::{ClientboundAddEntity, ClientboundGameEvent};
 use mcrs_minecraft_protocol_game::game_event::GameEventKind;
 use mcrs_minecraft_render::CameraOrigin;
-use sector0_protocol::ServerMessage;
+use sector0_protocol::{ImpactKind, ProjectileImpactMsg, ServerMessage};
 use serde::Deserialize;
 
 use crate::protocol_bridge::Sector0ServerEvent;
@@ -323,6 +323,10 @@ pub struct Sector0AtmosphereState {
     snow_cover_target: f32,
     rain_cover_target: f32,
     pub shock_rings: Vec<ShockRing>,
+    pub visor_dirt_01: f32,
+    pub visor_dirt_surface_kind: f32,
+    pub visor_dirt_seed: f32,
+    pub heat_shimmer_01: f32,
 }
 
 impl Default for Sector0AtmosphereState {
@@ -344,6 +348,10 @@ impl Default for Sector0AtmosphereState {
             snow_cover_target: 0.0,
             rain_cover_target: 1.0,
             shock_rings: Vec::new(),
+            visor_dirt_01: 0.0,
+            visor_dirt_surface_kind: 0.0,
+            visor_dirt_seed: 0.0,
+            heat_shimmer_01: 0.0,
         }
     }
 }
@@ -400,6 +408,27 @@ impl Sector0AtmosphereState {
         });
         self.combat_haze = (self.combat_haze + 0.18).min(0.85);
         self.blast_dust_veil = (self.blast_dust_veil + 0.25).min(0.75);
+    }
+
+    pub fn push_visor_dirt(&mut self, strength: f32, surface_kind: f32, seed: f32) {
+        if !strength.is_finite() || strength <= 0.0 {
+            return;
+        }
+        let s = strength.clamp(0.0, 1.0);
+        let cur = if self.visor_dirt_01.is_finite() {
+            self.visor_dirt_01.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.visor_dirt_01 = (cur + s * (1.0 - cur * 0.55))
+            .max(cur.max(s))
+            .clamp(0.0, 1.0);
+        if surface_kind.is_finite() {
+            self.visor_dirt_surface_kind = surface_kind.clamp(0.0, 3.0);
+        }
+        if seed.is_finite() {
+            self.visor_dirt_seed = seed.rem_euclid(1024.0);
+        }
     }
 
     pub fn set_snow_cover_target(&mut self, target: f32) {
@@ -486,6 +515,30 @@ impl Sector0AtmosphereState {
         self.ground_mist_base_y = compute_ground_mist_base_y(62.0, local_ground_y);
         self.combat_haze = (self.combat_haze - dt * 0.04).max(0.0);
         self.blast_dust_veil = (self.blast_dust_veil - dt * 0.22).max(0.0);
+
+        if !self.visor_dirt_01.is_finite() {
+            self.visor_dirt_01 = 0.0;
+        }
+        let visor_wash = if self.rain_level.max(target_rain) > 0.1 {
+            2.4
+        } else {
+            1.0
+        };
+        self.visor_dirt_01 =
+            (self.visor_dirt_01 - dt * (1.0 / 7.0) * visor_wash).clamp(0.0, 1.0);
+        self.visor_dirt_surface_kind = if self.visor_dirt_surface_kind.is_finite() {
+            self.visor_dirt_surface_kind.clamp(0.0, 3.0)
+        } else {
+            0.0
+        };
+        if !self.visor_dirt_seed.is_finite() {
+            self.visor_dirt_seed = 0.0;
+        }
+        self.heat_shimmer_01 = if self.heat_shimmer_01.is_finite() {
+            self.heat_shimmer_01.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
 
         if self.lightning_age_s < 0.50 {
             self.lightning_age_s += dt;
@@ -615,20 +668,34 @@ fn apply_weather(weather: &mut WeatherLevel, event: GameEventKind) {
     }
 }
 
+#[must_use]
+fn is_explosive_projectile_impact(imp: &ProjectileImpactMsg) -> bool {
+    !matches!(imp.kind, ImpactKind::Ricochet | ImpactKind::NonPenetration)
+        && imp.tnt_eq_kg.is_finite()
+        && imp.tnt_eq_kg > 0.01
+}
+
+fn apply_atmosphere_server_message(atm: &mut Sector0AtmosphereState, msg: &ServerMessage) {
+    match msg {
+        ServerMessage::BlastWaveEvent(b) => {
+            if b.tnt_eq_kg.is_finite() && b.tnt_eq_kg > 0.01 {
+                atm.push_shock_ring(b.origin, b.max_radius_m);
+            }
+        }
+        ServerMessage::ProjectileImpact(imp) if is_explosive_projectile_impact(imp) => {
+            let radius = (imp.tnt_eq_kg.cbrt() * 6.5).clamp(4.0, 35.0);
+            atm.push_shock_ring(imp.pos, radius);
+        }
+        _ => {}
+    }
+}
+
 fn consume_atmosphere_events(
     mut events: MessageReader<Sector0ServerEvent>,
     mut atm: ResMut<Sector0AtmosphereState>,
 ) {
     for ev in events.read() {
-        match &ev.message {
-            ServerMessage::BlastWaveEvent(b) => {
-                atm.push_shock_ring(b.origin, b.max_radius_m);
-            }
-            ServerMessage::ProjectileImpact(imp) => {
-                atm.push_shock_ring(imp.pos, 8.0);
-            }
-            _ => {}
-        }
+        apply_atmosphere_server_message(&mut atm, &ev.message);
     }
 }
 
@@ -937,5 +1004,111 @@ mod tests {
         atm.trigger_lightning(glam::DVec3::new(500.0, 64.0, 0.0), Some(glam::DVec3::new(0.0, 64.0, 0.0)));
         assert!(atm.lightning_flash > 0.95);
         assert_eq!(atm.lightning_close, 0.0);
+    }
+
+    #[test]
+    fn visor_dirt_clamps_sanitizes_and_washes_faster_in_rain() {
+        let mut dry = Sector0AtmosphereState::default();
+        dry.push_visor_dirt(f32::NAN, 1.0, 3.0);
+        assert_eq!(dry.visor_dirt_01, 0.0);
+        dry.push_visor_dirt(0.45, 2.0, 17.5);
+        assert!((dry.visor_dirt_01 - 0.45).abs() < 1e-5);
+        assert_eq!(dry.visor_dirt_surface_kind, 2.0);
+        assert_eq!(dry.visor_dirt_seed, 17.5);
+
+        dry.push_visor_dirt(2.5, 9.0, f32::NAN);
+        assert_eq!(dry.visor_dirt_01, 1.0);
+        assert_eq!(dry.visor_dirt_surface_kind, 3.0);
+        assert!(dry.visor_dirt_seed.is_finite());
+
+        let mut rain = dry.clone();
+        for _ in 0..20 {
+            dry.step(0.1, 0.0, 0.0, Some(64.0));
+            rain.step(0.1, 0.85, 0.0, Some(64.0));
+        }
+        assert!(
+            rain.visor_dirt_01 < dry.visor_dirt_01 - 0.30,
+            "expected rain wash ({}) much faster than dry ({})",
+            rain.visor_dirt_01,
+            dry.visor_dirt_01
+        );
+        for _ in 0..60 {
+            dry.step(0.1, 0.0, 0.0, Some(64.0));
+            rain.step(0.1, 0.85, 0.0, Some(64.0));
+        }
+        assert_eq!(dry.visor_dirt_01, 0.0);
+        assert_eq!(rain.visor_dirt_01, 0.0);
+
+        dry.heat_shimmer_01 = f32::NAN;
+        dry.step(0.05, 0.0, 0.0, Some(64.0));
+        assert_eq!(dry.heat_shimmer_01, 0.0);
+        dry.heat_shimmer_01 = 2.4;
+        dry.step(0.05, 0.0, 0.0, Some(64.0));
+        assert_eq!(dry.heat_shimmer_01, 1.0);
+    }
+
+    #[test]
+    fn non_explosive_projectile_impact_never_pushes_shock_ring() {
+        use sector0_protocol::{BlastWaveEventMsg, BLAST_SOURCE_EXPLOSION};
+
+        let mut atm = Sector0AtmosphereState::default();
+        let make_imp = |kind: ImpactKind, tnt_eq_kg: f32| {
+            ServerMessage::ProjectileImpact(ProjectileImpactMsg {
+                projectile_id: 1,
+                pos: [10.0, 64.0, -8.0],
+                normal: [0.0, 1.0, 0.0],
+                kind,
+                hit_vehicle_id: None,
+                in_dir: [0.0, -1.0, 0.0],
+                caliber_mm: 7.62,
+                tnt_eq_kg,
+            })
+        };
+
+        for msg in [
+            make_imp(ImpactKind::Penetration, 0.0),
+            make_imp(ImpactKind::Penetration, 0.005),
+            make_imp(ImpactKind::Penetration, f32::NAN),
+            make_imp(ImpactKind::Ricochet, 3.5),
+            make_imp(ImpactKind::NonPenetration, 3.5),
+            ServerMessage::BlastWaveEvent(BlastWaveEventMsg {
+                origin: [10.0, 64.0, -8.0],
+                tnt_eq_kg: 0.0,
+                dir: [0.0, 1.0, 0.0],
+                directivity: 0.0,
+                source_kind: BLAST_SOURCE_EXPLOSION,
+                max_radius_m: 12.0,
+                emitted_tick: 1,
+            }),
+            ServerMessage::BlastWaveEvent(BlastWaveEventMsg {
+                origin: [10.0, 64.0, -8.0],
+                tnt_eq_kg: f32::NAN,
+                dir: [0.0, 1.0, 0.0],
+                directivity: 0.0,
+                source_kind: BLAST_SOURCE_EXPLOSION,
+                max_radius_m: 12.0,
+                emitted_tick: 2,
+            }),
+        ] {
+            apply_atmosphere_server_message(&mut atm, &msg);
+        }
+        assert!(atm.shock_rings.is_empty());
+
+        apply_atmosphere_server_message(&mut atm, &make_imp(ImpactKind::TerrainBlast, 2.5));
+        assert_eq!(atm.shock_rings.len(), 1);
+
+        apply_atmosphere_server_message(
+            &mut atm,
+            &ServerMessage::BlastWaveEvent(BlastWaveEventMsg {
+                origin: [14.0, 64.0, -8.0],
+                tnt_eq_kg: 4.0,
+                dir: [0.0, 1.0, 0.0],
+                directivity: 0.0,
+                source_kind: BLAST_SOURCE_EXPLOSION,
+                max_radius_m: 18.0,
+                emitted_tick: 3,
+            }),
+        );
+        assert_eq!(atm.shock_rings.len(), 2);
     }
 }

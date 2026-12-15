@@ -10,6 +10,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use mcrs_minecraft_block::definition::{BlockStateFlags, Blocks};
 use mcrs_minecraft_block::fluid_keys::Fluid;
+use mcrs_minecraft_client_world::clock_sync::ClientGameTime;
 use mcrs_minecraft_client_world::column_store::ColumnStore;
 use mcrs_minecraft_client_world::joined_game::JoinedGame;
 use mcrs_minecraft_entity_visual::CameraMode;
@@ -17,16 +18,20 @@ use mcrs_minecraft_mesh::pack::{
     FACE_SPRITE, FACE_TINT, QUAD_FACE, QUAD_FACE_BASE, QUAD_X, QUAD_Y, QUAD_Z,
 };
 use mcrs_minecraft_render::sky::ExtractedSky;
-use mcrs_minecraft_render::{DEPTH_COMPARE, FrameView, Placement, Terrain, Upload, Uploads, WorldPass};
+use mcrs_minecraft_render::{
+    CameraOrigin, DEPTH_COMPARE, FrameView, Placement, Terrain, Upload, Uploads, WorldPass,
+};
 use mcrs_minecraft_volume::{BlockVolume, LightVolume};
 use mcrs_voxel::BlockPos;
 use sector0_data::ModuleKind;
 use sector0_data::vehicle::EngineKind;
 use sector0_protocol::ServerMessage;
 use sector0_protocol::messages::{
+    BLAST_SOURCE_EXPLOSION, BLAST_SOURCE_GRENADE_BLAST, BLAST_SOURCE_SHAHED_DETONATION,
     FLAG_BLOWOUT_VENTING, FLAG_ENGINE_DISABLED, FLAG_ESS_ACTIVE, FLAG_FIRE_ACTIVE,
-    FLAG_KNOCKED_OUT, FLAG_TURRET_DETACHED, ImpactKind,
+    FLAG_KNOCKED_OUT, FLAG_TURRET_DETACHED, ImpactKind, VehicleCueKind,
 };
+use sector0_weapons::VoxelMaterialClass;
 
 use crate::protocol_bridge::{Sector0ClientWorldState, Sector0ServerEvent};
 use crate::render::atmosphere::{LightningStrikeEvent, Sector0AtmosphereState};
@@ -39,6 +44,7 @@ use crate::render::water_pass::run_water_pass;
 use crate::tactical::physics::SecondaryPhysicsState;
 use crate::vehicle::catalog::VehicleSpecCatalog;
 
+pub mod explosion;
 pub(crate) mod gunfire;
 pub(crate) mod rain;
 
@@ -203,10 +209,16 @@ pub struct Sector0VfxPool {
     pub smoke_clouds: Vec<ActiveSmokeCloud>,
     pub(crate) cloud_stamp: (u32, Option<u32>),
     pub bore_wisps: Vec<BoreWispEmitter>,
+    pub ricochet_sparks: Vec<explosion::RicochetSpark>,
+    pub debris_rains: Vec<explosion::DebrisRainEmitter>,
+    pub crater_embers: Vec<explosion::CraterEmberEmitter>,
     pub vehicle_tracks: HashMap<u32, VehicleVfxTrack>,
     pub shooter_heat: HashMap<u32, f32>,
     pub vehicle_fire_accum_s: f32,
     pub projectile_trail_accum_s: f32,
+    pub(crate) last_wind_xz: [f32; 2],
+    pub(crate) last_camera_pos: Option<[f64; 3]>,
+    pub(crate) recent_voxel_blasts: Vec<([f64; 3], f32)>,
     lightning_seq: u32,
     rng_state: u64,
 }
@@ -287,6 +299,542 @@ impl Sector0VfxPool {
         self.particles.push(p);
     }
 
+    pub fn push_ricochet_spark(&mut self, spark: explosion::RicochetSpark) {
+        if !spark.pos_world.iter().all(|v| v.is_finite())
+            || !spark.vel.iter().all(|v| v.is_finite())
+            || !spark.size.is_finite()
+            || !spark.lifetime.is_finite()
+            || spark.lifetime <= 0.0
+        {
+            return;
+        }
+        if self.ricochet_sparks.len() >= explosion::MAX_RICOCHET_SPARKS {
+            self.ricochet_sparks.swap_remove(0);
+        }
+        self.ricochet_sparks.push(spark);
+    }
+
+    pub fn push_debris_rain(&mut self, emitter: explosion::DebrisRainEmitter) {
+        if !emitter.origin.iter().all(|v| v.is_finite())
+            || !emitter.radius_m.is_finite()
+            || !emitter.duration_s.is_finite()
+            || emitter.duration_s <= 0.0
+        {
+            return;
+        }
+        if self.debris_rains.len() >= explosion::MAX_BLAST_EMITTERS {
+            self.debris_rains.remove(0);
+        }
+        self.debris_rains.push(emitter);
+    }
+
+    pub fn push_crater_ember(&mut self, emitter: explosion::CraterEmberEmitter) {
+        if !emitter.origin.iter().all(|v| v.is_finite())
+            || !emitter.radius_m.is_finite()
+            || !emitter.duration_s.is_finite()
+            || emitter.duration_s <= 0.0
+        {
+            return;
+        }
+        if self.crater_embers.len() >= explosion::MAX_BLAST_EMITTERS {
+            self.crater_embers.remove(0);
+        }
+        self.crater_embers.push(emitter);
+    }
+
+    pub(crate) fn record_voxel_blast(&mut self, pos: [f64; 3]) {
+        if !pos.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        if self.recent_voxel_blasts.len() >= 16 {
+            self.recent_voxel_blasts.remove(0);
+        }
+        self.recent_voxel_blasts.push((pos, 0.0));
+    }
+
+    #[must_use]
+    pub(crate) fn has_recent_voxel_blast(&self, pos: [f64; 3], tol_m: f64) -> bool {
+        if !pos.iter().all(|v| v.is_finite()) || !tol_m.is_finite() {
+            return false;
+        }
+        let tol2 = tol_m * tol_m;
+        self.recent_voxel_blasts.iter().any(|(prev, _)| {
+            let dx = prev[0] - pos[0];
+            let dy = prev[1] - pos[1];
+            let dz = prev[2] - pos[2];
+            dx * dx + dy * dy + dz * dz <= tol2
+        })
+    }
+
+    fn upsert_small_arms_bore_wisp(&mut self, pos_world: [f64; 3], dir: [f32; 3], duration_s: f32) {
+        if !pos_world.iter().all(|v| v.is_finite()) || !duration_s.is_finite() || duration_s <= 0.0
+        {
+            return;
+        }
+        if let Some(existing) = self.bore_wisps.iter_mut().find(|bw| {
+            !bw.is_cannon && {
+                let dx = bw.pos_world[0] - pos_world[0];
+                let dy = bw.pos_world[1] - pos_world[1];
+                let dz = bw.pos_world[2] - pos_world[2];
+                dx * dx + dy * dy + dz * dz <= 1.44
+            }
+        }) {
+            existing.pos_world = pos_world;
+            existing.dir = dir;
+            existing.remaining_s = existing.remaining_s.max(duration_s);
+            existing.total_s = existing.total_s.max(duration_s);
+            return;
+        }
+        if self.bore_wisps.len() >= 32 {
+            self.bore_wisps.remove(0);
+        }
+        self.bore_wisps.push(BoreWispEmitter {
+            pos_world,
+            dir,
+            remaining_s: duration_s,
+            total_s: duration_s,
+            accum_s: 0.0,
+            is_cannon: false,
+        });
+    }
+
+    /// Accumulates per-shooter small-arms barrel heat and activates lingering `BoreWispEmitter`
+    /// wisps from muzzle (and breech on hot barrels) once `heat > 0.22`.
+    pub fn record_small_arms_shot_heat(
+        &mut self,
+        shooter_entity_id: u32,
+        muzzle_world: [f64; 3],
+        dir_raw: [f32; 3],
+        weapon_kind: u8,
+        suppressed: bool,
+    ) -> f32 {
+        if !muzzle_world.iter().all(|v| v.is_finite()) {
+            return 0.0;
+        }
+        let dir_v = if dir_raw.iter().all(|v| v.is_finite()) {
+            Vec3::from_array(dir_raw).normalize_or(Vec3::NEG_Z)
+        } else {
+            Vec3::NEG_Z
+        };
+        let base_delta = match weapon_kind {
+            2 => 0.13,  // AWM .338
+            3 => 0.11,  // SVDS 7.62x54R
+            6 => 0.12,  // Shotgun 12g
+            5 => 0.10,  // Deagle .50 AE
+            4 => 0.055, // Glock-17 9mm
+            _ => 0.075, // AK-12 / M4A1
+        };
+        let heat_delta = base_delta * if suppressed { 1.25 } else { 1.0 };
+        if self.shooter_heat.len() >= 256 && !self.shooter_heat.contains_key(&shooter_entity_id) {
+            self.shooter_heat.retain(|_, h| *h > 0.05);
+        }
+        let entry = self.shooter_heat.entry(shooter_entity_id).or_insert(0.0);
+        let prev = if entry.is_finite() { *entry } else { 0.0 };
+        let heat = (prev + heat_delta).clamp(0.0, 1.0);
+        *entry = heat;
+
+        if heat > 0.22 {
+            let duration_s = (0.95 + heat * 1.85).clamp(0.95, 2.80);
+            self.upsert_small_arms_bore_wisp(muzzle_world, dir_v.to_array(), duration_s);
+            if heat > 0.45 {
+                let breech_pos = [
+                    muzzle_world[0] - f64::from(dir_v.x * 0.36),
+                    muzzle_world[1] - f64::from(dir_v.y * 0.36) + 0.03,
+                    muzzle_world[2] - f64::from(dir_v.z * 0.36),
+                ];
+                let breech_dir = Vec3::new(0.0, 1.0, 0.0).to_array();
+                self.upsert_small_arms_bore_wisp(breech_pos, breech_dir, duration_s * 0.65);
+            }
+        }
+        heat
+    }
+
+    /// Emits a low-lying radial muzzle-blast dust/snow/water spray when firing prone or close to
+    /// the ground (`origin.y - ground_y <= 0.85 m`).
+    pub(crate) fn spawn_prone_muzzle_dust(
+        &mut self,
+        muzzle: [f64; 3],
+        dir_raw: [f32; 3],
+        ground_y: f64,
+        surface: gunfire::ImpactSurface,
+        weapon_kind: u8,
+        suppressed: bool,
+    ) {
+        if !muzzle.iter().all(|v| v.is_finite()) || !ground_y.is_finite() {
+            return;
+        }
+        let height_m = muzzle[1] - ground_y;
+        if !(-0.25..=0.85).contains(&height_m) {
+            return;
+        }
+        let dir = if dir_raw.iter().all(|v| v.is_finite()) {
+            Vec3::from_array(dir_raw).normalize_or(Vec3::NEG_Z)
+        } else {
+            Vec3::NEG_Z
+        };
+        let horiz = Vec3::new(dir.x, 0.0, dir.z).normalize_or(Vec3::NEG_Z);
+        let right = horiz.cross(Vec3::Y).normalize_or(Vec3::X);
+
+        let closeness = (1.0 - (height_m.max(0.0) / 0.85) as f32).clamp(0.28, 1.0);
+        let cal_scale: f32 = match weapon_kind {
+            2 => 1.35,
+            3 | 5 | 6 => 1.15,
+            4 => 0.68,
+            _ => 0.95,
+        };
+        let supp_mult = if suppressed { 0.38 } else { 1.0 };
+        let strength = (closeness * cal_scale * supp_mult).clamp(0.18, 1.45);
+
+        let (dust_col, clod_col) = match surface {
+            gunfire::ImpactSurface::Snow => ([0.90, 0.95, 1.02], [0.95, 0.98, 1.04]),
+            gunfire::ImpactSurface::Water => ([0.70, 0.85, 0.98], [0.76, 0.90, 1.00]),
+            gunfire::ImpactSurface::WetMud => ([0.22, 0.19, 0.16], [0.14, 0.12, 0.09]),
+            gunfire::ImpactSurface::StoneConcrete => ([0.50, 0.49, 0.46], [0.40, 0.39, 0.37]),
+            gunfire::ImpactSurface::Wood => ([0.44, 0.34, 0.22], [0.34, 0.23, 0.12]),
+            gunfire::ImpactSurface::Metal => ([0.46, 0.48, 0.50], [0.36, 0.38, 0.40]),
+            gunfire::ImpactSurface::Foliage => ([0.28, 0.38, 0.18], [0.18, 0.34, 0.12]),
+            gunfire::ImpactSurface::DirtDry => ([0.34, 0.27, 0.19], [0.20, 0.15, 0.10]),
+        };
+
+        let cx = muzzle[0] + f64::from(horiz.x * 0.32);
+        let cz = muzzle[2] + f64::from(horiz.z * 0.32);
+        let gy = ground_y + 0.06;
+        let puff_cnt: usize = if suppressed { 3 } else { 6 };
+
+        for i in 0..puff_cnt {
+            let frac = (i as f32 + 0.5) / puff_cnt as f32;
+            let fan = (frac - 0.5) * 2.4 + self.rand_signed() * 0.25;
+            let out = (horiz * 0.72 + right * fan.sin() * 0.95).normalize_or(horiz);
+            let spd = (1.9 + self.next_rand() * 2.1) * strength;
+            let part = Particle {
+                pos_world: [
+                    cx + f64::from(out.x * 0.18),
+                    gy,
+                    cz + f64::from(out.z * 0.18),
+                ],
+                vel: [
+                    out.x * spd,
+                    (0.28 + self.next_rand() * 0.45) * strength,
+                    out.z * spd,
+                ],
+                size: (0.11 + self.next_rand() * 0.07) * strength.sqrt(),
+                grow_rate: 0.42 * strength.sqrt(),
+                color_hdr: dust_col,
+                alpha: (0.48 * strength).clamp(0.14, 0.60),
+                kind: ParticleKind::Smoke,
+                rot_rad: self.next_rand() * std::f32::consts::TAU,
+                gravity: if surface == gunfire::ImpactSurface::Water {
+                    1.2
+                } else {
+                    0.12
+                },
+                drag: 2.75,
+                age: 0.0,
+                lifetime: 0.45 + self.next_rand() * 0.45,
+                soft_fade: 0.48,
+            };
+            self.push(part);
+        }
+
+        match surface {
+            gunfire::ImpactSurface::Snow => {
+                let cnt = if suppressed { 2 } else { 5 };
+                for _ in 0..cnt {
+                    let out = (horiz * 0.75 + right * self.rand_signed() * 1.15).normalize_or(horiz);
+                    let spd = (2.1 + self.next_rand() * 2.4) * strength;
+                    let part = Particle {
+                        pos_world: [cx, gy + 0.02, cz],
+                        vel: [out.x * spd, 0.85 + self.next_rand() * 1.35, out.z * spd],
+                        size: 0.022 + self.next_rand() * 0.016,
+                        grow_rate: 0.0,
+                        color_hdr: clod_col,
+                        alpha: 0.88,
+                        kind: ParticleKind::Snow,
+                        rot_rad: self.next_rand() * std::f32::consts::TAU,
+                        gravity: 4.5,
+                        drag: 1.2,
+                        age: 0.0,
+                        lifetime: 0.55 + self.next_rand() * 0.35,
+                        soft_fade: 0.0,
+                    };
+                    self.push(part);
+                }
+            }
+            gunfire::ImpactSurface::Water => {
+                let cnt = if suppressed { 2 } else { 5 };
+                for _ in 0..cnt {
+                    let out = (horiz * 0.75 + right * self.rand_signed() * 1.10).normalize_or(horiz);
+                    let spd = (2.0 + self.next_rand() * 2.2) * strength;
+                    let part = Particle {
+                        pos_world: [cx, gy + 0.02, cz],
+                        vel: [out.x * spd, 1.2 + self.next_rand() * 1.6, out.z * spd],
+                        size: 0.075 + self.next_rand() * 0.045,
+                        grow_rate: 0.06,
+                        color_hdr: clod_col,
+                        alpha: 0.82,
+                        kind: ParticleKind::Splash,
+                        rot_rad: 0.0,
+                        gravity: 9.8,
+                        drag: 0.65,
+                        age: 0.0,
+                        lifetime: 0.38 + self.next_rand() * 0.24,
+                        soft_fade: 0.0,
+                    };
+                    self.push(part);
+                }
+                self.push(Particle {
+                    pos_world: [cx, ground_y + 0.03, cz],
+                    vel: [0.0; 3],
+                    size: 0.18 * strength.sqrt(),
+                    grow_rate: 1.45 * strength.sqrt(),
+                    color_hdr: [0.76, 0.90, 1.0],
+                    alpha: 0.62,
+                    kind: ParticleKind::Ripple,
+                    rot_rad: 0.0,
+                    gravity: 0.0,
+                    drag: 0.0,
+                    age: 0.0,
+                    lifetime: 0.42,
+                    soft_fade: 0.0,
+                });
+            }
+            _ => {
+                let cnt = if suppressed { 1 } else { 3 };
+                for _ in 0..cnt {
+                    let out = (horiz * 0.75 + right * self.rand_signed() * 1.05).normalize_or(horiz);
+                    let spd = (1.8 + self.next_rand() * 2.2) * strength;
+                    let part = Particle {
+                        pos_world: [cx, gy + 0.02, cz],
+                        vel: [out.x * spd, 0.85 + self.next_rand() * 1.25, out.z * spd],
+                        size: 0.032 + self.next_rand() * 0.024,
+                        grow_rate: 0.0,
+                        color_hdr: clod_col,
+                        alpha: 1.0,
+                        kind: ParticleKind::VoxelClod,
+                        rot_rad: self.next_rand() * std::f32::consts::TAU,
+                        gravity: 14.5,
+                        drag: 0.4,
+                        age: 0.0,
+                        lifetime: 0.48 + self.next_rand() * 0.34,
+                        soft_fade: 0.0,
+                    };
+                    self.push(part);
+                }
+            }
+        }
+    }
+
+    /// Spawns close-range wall impact dust and real textured `BlockChipParticle` chips when a
+    /// round hits a nearby surface (`<= 3.5 m` from the player).
+    pub fn spawn_close_wall_dust(
+        &mut self,
+        pos: [f64; 3],
+        normal: [f32; 3],
+        material_class: u8,
+        columns: Option<&ColumnStore>,
+        blocks: Option<&Blocks>,
+    ) {
+        if !pos.iter().all(|v| v.is_finite()) || material_class == 8 {
+            return;
+        }
+        let n = if normal.iter().all(|v| v.is_finite()) {
+            Vec3::from_array(normal).normalize_or(Vec3::Y)
+        } else {
+            Vec3::Y
+        };
+        let up_ref = if n.y.abs() > 0.92 { Vec3::X } else { Vec3::Y };
+        let t1 = n.cross(up_ref).normalize_or(Vec3::X);
+        let t2 = n.cross(t1).normalize_or(Vec3::Z);
+
+        let mat = VoxelMaterialClass::from_wire_tag(material_class);
+        let (dust_col, default_chip_rgb, is_water) = match mat {
+            Some(VoxelMaterialClass::Glass) => ([0.74, 0.82, 0.86], [0.78, 0.88, 0.94], false),
+            Some(VoxelMaterialClass::Foliage) => ([0.28, 0.40, 0.20], [0.24, 0.44, 0.16], false),
+            Some(VoxelMaterialClass::Wood) => ([0.46, 0.35, 0.22], [0.54, 0.40, 0.24], false),
+            Some(VoxelMaterialClass::DirtSand) => ([0.36, 0.29, 0.21], [0.38, 0.27, 0.17], false),
+            Some(VoxelMaterialClass::BrickPlaster) => ([0.62, 0.54, 0.48], [0.58, 0.32, 0.26], false),
+            Some(VoxelMaterialClass::StoneConcrete) => ([0.58, 0.56, 0.53], [0.50, 0.50, 0.52], false),
+            Some(VoxelMaterialClass::MetalArmor) => ([0.46, 0.48, 0.52], [0.62, 0.64, 0.68], false),
+            Some(VoxelMaterialClass::Water) => ([0.72, 0.86, 0.98], [0.76, 0.90, 1.00], true),
+            None => ([0.54, 0.52, 0.49], [0.48, 0.48, 0.50], false),
+        };
+
+        let mut sampled_block: Option<(u16, [f32; 3])> = None;
+        if let (Some(cols), Some(blks)) = (columns, blocks) {
+            let probes = [
+                [
+                    pos[0] - f64::from(n.x * 0.18),
+                    pos[1] - f64::from(n.y * 0.18),
+                    pos[2] - f64::from(n.z * 0.18),
+                ],
+                [
+                    pos[0] - f64::from(n.x * 0.36),
+                    pos[1] - f64::from(n.y * 0.36),
+                    pos[2] - f64::from(n.z * 0.36),
+                ],
+                pos,
+            ];
+            for p in probes {
+                let bp = BlockPos::new(p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32);
+                let Ok(id) = cols.block(bp) else {
+                    continue;
+                };
+                let state = blks.state(id);
+                if !state.flags.contains(BlockStateFlags::IS_AIR) && state.fluid.is_none() {
+                    let state_u16 = id.number();
+                    let name = blks.owner(id).map_or("", |o| o.identifier.path());
+                    sampled_block = Some((state_u16, explosion::block_fallback_rgb(name)));
+                    break;
+                }
+            }
+        }
+
+        // Fine lingering wall dust puff directly off the struck face.
+        for _ in 0..5 {
+            let spread = t1 * self.rand_signed() * 0.95 + t2 * self.rand_signed() * 0.95;
+            let vel = n * (0.85 + self.next_rand() * 1.25) + spread + Vec3::Y * 0.18;
+            let shade = 0.85 + self.next_rand() * 0.25;
+            let part = Particle {
+                pos_world: [
+                    pos[0] + f64::from(n.x * 0.05 + spread.x * 0.08),
+                    pos[1] + f64::from(n.y * 0.05 + spread.y * 0.08),
+                    pos[2] + f64::from(n.z * 0.05 + spread.z * 0.08),
+                ],
+                vel: vel.to_array(),
+                size: 0.085 + self.next_rand() * 0.055,
+                grow_rate: 0.42,
+                color_hdr: [
+                    (dust_col[0] * shade).min(1.05),
+                    (dust_col[1] * shade).min(1.05),
+                    (dust_col[2] * shade).min(1.05),
+                ],
+                alpha: 0.56,
+                kind: ParticleKind::Smoke,
+                rot_rad: self.next_rand() * std::f32::consts::TAU,
+                gravity: 0.45,
+                drag: 2.6,
+                age: 0.0,
+                lifetime: 0.58 + self.next_rand() * 0.55,
+                soft_fade: 0.42,
+            };
+            self.push(part);
+        }
+
+        if is_water {
+            for _ in 0..5 {
+                let spread = t1 * self.rand_signed() * 1.4 + t2 * self.rand_signed() * 1.4;
+                let vel = n * (1.8 + self.next_rand() * 1.8) + spread + Vec3::Y * 1.2;
+                let part = Particle {
+                    pos_world: pos,
+                    vel: vel.to_array(),
+                    size: 0.065 + self.next_rand() * 0.04,
+                    grow_rate: 0.05,
+                    color_hdr: dust_col,
+                    alpha: 0.84,
+                    kind: ParticleKind::Splash,
+                    rot_rad: 0.0,
+                    gravity: 10.0,
+                    drag: 0.55,
+                    age: 0.0,
+                    lifetime: 0.36 + self.next_rand() * 0.24,
+                    soft_fade: 0.0,
+                };
+                self.push(part);
+            }
+            return;
+        }
+
+        // Textured block chips matching the struck voxel (with clean material fallback when uncached).
+        let (state_u16, base_rgb) = sampled_block.unwrap_or((u16::MAX, default_chip_rgb));
+        for _ in 0..6 {
+            let spread = t1 * self.rand_signed() * 1.85 + t2 * self.rand_signed() * 1.85;
+            let vel = n * (1.8 + self.next_rand() * 2.4) + spread + Vec3::Y * (0.45 + self.next_rand() * 0.95);
+            let shade = 0.82 + self.next_rand() * 0.28;
+            let chip = BlockChipParticle {
+                pos_world: [
+                    pos[0] + f64::from(n.x * 0.04),
+                    pos[1] + f64::from(n.y * 0.04),
+                    pos[2] + f64::from(n.z * 0.04),
+                ],
+                vel: vel.to_array(),
+                size: 0.026 + self.next_rand() * 0.024,
+                block_state: state_u16,
+                uv_crop: [self.next_rand() * 0.75, self.next_rand() * 0.75],
+                fallback_rgb: [
+                    (base_rgb[0] * shade).min(1.0),
+                    (base_rgb[1] * shade).min(1.0),
+                    (base_rgb[2] * shade).min(1.0),
+                ],
+                gravity: 13.0,
+                drag: 1.05,
+                age: 0.0,
+                lifetime: 0.42 + self.next_rand() * 0.44,
+            };
+            self.push_block_chip(chip);
+        }
+    }
+
+    /// Steps active cannon and small-arms `BoreWispEmitter` strands with wind drift.
+    pub fn step_bore_wisps(&mut self, dt: f32, wind_xz_raw: [f32; 2]) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        let wind_xz = [
+            if wind_xz_raw[0].is_finite() {
+                wind_xz_raw[0].clamp(-8.0, 8.0)
+            } else {
+                0.0
+            },
+            if wind_xz_raw[1].is_finite() {
+                wind_xz_raw[1].clamp(-8.0, 8.0)
+            } else {
+                0.0
+            },
+        ];
+        let mut wisp_spawns = Vec::new();
+        self.bore_wisps.retain_mut(|bw| {
+            bw.remaining_s -= dt;
+            if bw.remaining_s <= 0.0 {
+                return false;
+            }
+            bw.accum_s += dt;
+            let interval = if bw.is_cannon { 0.10 } else { 0.14 };
+            if bw.accum_s >= interval {
+                bw.accum_s -= interval;
+                let fade = (bw.remaining_s / bw.total_s.max(0.1)).clamp(0.0, 1.0);
+                wisp_spawns.push((bw.pos_world, bw.dir, fade, bw.is_cannon));
+            }
+            true
+        });
+        for (pos, dir, fade, is_cannon) in wisp_spawns {
+            let (fwd_spd, size, grow, alpha, life) = if is_cannon {
+                (0.55, 0.11, 0.36, (0.40 * fade).clamp(0.05, 0.42), 1.05)
+            } else {
+                (0.24, 0.048, 0.20, (0.34 * fade).clamp(0.04, 0.36), 0.78)
+            };
+            let part = Particle {
+                pos_world: pos,
+                vel: [
+                    dir[0] * fwd_spd + wind_xz[0] * 0.32 + self.rand_signed() * 0.12,
+                    0.36 + self.next_rand() * 0.22,
+                    dir[2] * fwd_spd + wind_xz[1] * 0.32 + self.rand_signed() * 0.12,
+                ],
+                size,
+                grow_rate: grow,
+                color_hdr: [0.46, 0.45, 0.43],
+                alpha,
+                kind: ParticleKind::Smoke,
+                rot_rad: self.next_rand() * std::f32::consts::TAU,
+                gravity: -0.25,
+                drag: 1.5,
+                age: 0.0,
+                lifetime: life,
+                soft_fade: 0.45,
+            };
+            self.push(part);
+        }
+    }
+
     pub fn spawn_explosion(
         &mut self,
         pos: [f64; 3],
@@ -294,201 +842,12 @@ impl Sector0VfxPool {
         lights: Option<&mut Sector0DynamicLights>,
         decals: Option<&mut Sector0DecalStore>,
     ) {
-        let s = (radius / 2.5).clamp(0.55, 2.45);
-        // 1. Crisp pixelated fireball core (Java Sector0ParticleEmitter proportions, moderate HDR).
-        let fire_cnt = ((4.5 + 3.2 * s).round() as usize).clamp(4, 12);
-        for _ in 0..fire_cnt {
-            let spread = 0.55 * s;
-            let part = Particle {
-                pos_world: [
-                    pos[0] + f64::from(self.rand_signed() * spread),
-                    pos[1] + 0.45 + f64::from(self.next_rand() * spread * 0.9),
-                    pos[2] + f64::from(self.rand_signed() * spread),
-                ],
-                vel: [
-                    self.rand_signed() * 2.2 * s,
-                    1.6 + self.next_rand() * 3.2 * s,
-                    self.rand_signed() * 2.2 * s,
-                ],
-                size: (0.46 + self.next_rand() * 0.24) * s,
-                grow_rate: 1.65 * s,
-                color_hdr: [2.45, 1.05, 0.22],
-                alpha: 0.92,
-                kind: ParticleKind::Fireball,
-                rot_rad: self.next_rand() * std::f32::consts::TAU,
-                gravity: -0.7,
-                drag: 2.4,
-                age: 0.0,
-                lifetime: 0.28 + self.next_rand() * 0.24,
-                soft_fade: 0.8,
-            };
-            self.push(part);
-        }
-        // 2. Expanding pixel-stepped shockwave ring.
-        self.push(Particle {
-            pos_world: [pos[0], pos[1] + 0.45, pos[2]],
-            vel: [0.0, 0.15, 0.0],
-            size: 0.52 * s,
-            grow_rate: 7.5 * s,
-            color_hdr: [1.25, 1.12, 0.92],
-            alpha: 0.58,
-            kind: ParticleKind::ShockRing,
-            rot_rad: 0.0,
-            gravity: 0.0,
-            drag: 0.0,
-            age: 0.0,
-            lifetime: 0.36,
-            soft_fade: 0.8,
-        });
-        // 3. Dark vertical ejecta plumes (Java: dense charcoal dirt/soot columns falling back down).
-        let ejecta_cnt = ((9.0 + 5.5 * s).round() as usize).clamp(9, 22);
-        for _ in 0..ejecta_cnt {
-            let shade = 0.065 + self.next_rand() * 0.055;
-            let part = Particle {
-                pos_world: [
-                    pos[0] + f64::from(self.rand_signed() * 0.65 * s),
-                    pos[1] + 0.30,
-                    pos[2] + f64::from(self.rand_signed() * 0.65 * s),
-                ],
-                vel: [
-                    self.rand_signed() * 3.1 * s,
-                    (5.2 + self.next_rand() * 5.2) * s.sqrt(),
-                    self.rand_signed() * 3.1 * s,
-                ],
-                size: (0.56 + self.next_rand() * 0.44) * s,
-                grow_rate: 1.25 * s,
-                color_hdr: [shade * 1.06, shade * 0.96, shade * 0.86],
-                alpha: 0.90,
-                kind: ParticleKind::Smoke,
-                rot_rad: self.next_rand() * std::f32::consts::TAU,
-                gravity: 2.4,
-                drag: 1.15,
-                age: 0.0,
-                lifetime: 2.2 + self.next_rand() * 1.6,
-                soft_fade: 0.42,
-            };
-            self.push(part);
-        }
-        // 3b. Low-altitude radial blast dust/smoke skirt hugging the ground around the crater.
-        let skirt_cnt = ((8.0 + 4.5 * s).round() as usize).clamp(8, 18);
-        for k in 0..skirt_cnt {
-            let ang = (k as f32 / skirt_cnt as f32) * std::f32::consts::TAU + self.rand_signed() * 0.25;
-            let spd = (3.4 + self.next_rand() * 3.8) * s.sqrt();
-            let shade = 0.14 + self.next_rand() * 0.10;
-            let part = Particle {
-                pos_world: [
-                    pos[0] + f64::from(ang.cos() * 0.55 * s),
-                    pos[1] + 0.35 + f64::from(self.next_rand() * 0.35),
-                    pos[2] + f64::from(ang.sin() * 0.55 * s),
-                ],
-                vel: [
-                    ang.cos() * spd,
-                    0.55 + self.next_rand() * 0.95,
-                    ang.sin() * spd,
-                ],
-                size: (0.62 + self.next_rand() * 0.38) * s,
-                grow_rate: 1.55 * s,
-                color_hdr: [shade * 1.05, shade * 0.98, shade * 0.88],
-                alpha: 0.82,
-                kind: ParticleKind::Smoke,
-                rot_rad: self.next_rand() * std::f32::consts::TAU,
-                gravity: 0.18,
-                drag: 2.15,
-                age: 0.0,
-                lifetime: 3.6 + self.next_rand() * 2.8,
-                soft_fade: 0.38,
-            };
-            self.push(part);
-        }
-        // 4. Tall billowing dark-grey mushroom smoke plume (long 6.5..13.5 s lifetime, dense stem & cap).
-        let smoke_cnt = ((16.0 + 8.0 * s).round() as usize).clamp(16, 34);
-        for _ in 0..smoke_cnt {
-            let shade = 0.065 + self.next_rand() * 0.095;
-            let part = Particle {
-                pos_world: [
-                    pos[0] + f64::from(self.rand_signed() * 0.95 * s),
-                    pos[1] + 0.65 + f64::from(self.next_rand() * 1.15 * s),
-                    pos[2] + f64::from(self.rand_signed() * 0.95 * s),
-                ],
-                vel: [
-                    self.rand_signed() * 1.65 * s,
-                    1.65 + self.next_rand() * 2.85 * s.sqrt(),
-                    self.rand_signed() * 1.65 * s,
-                ],
-                size: (0.76 + self.next_rand() * 0.52) * s,
-                grow_rate: 1.48 * s,
-                color_hdr: [shade, shade * 0.96, shade * 0.92],
-                alpha: 0.88,
-                kind: ParticleKind::Smoke,
-                rot_rad: self.next_rand() * std::f32::consts::TAU,
-                gravity: -0.32,
-                drag: 1.05,
-                age: 0.0,
-                lifetime: 6.5 + self.next_rand() * 6.5,
-                soft_fade: 0.45,
-            };
-            self.push(part);
-        }
-        // 5. Ground dust skirt + sparks + voxel dirt clods.
-        for _ in 0..12 {
-            let part = Particle {
-                pos_world: [pos[0], pos[1] + 0.35, pos[2]],
-                vel: [
-                    self.rand_signed() * 7.5 * s.sqrt(),
-                    3.5 + self.next_rand() * 6.5 * s.sqrt(),
-                    self.rand_signed() * 7.5 * s.sqrt(),
-                ],
-                size: 0.14 + self.next_rand() * 0.12,
-                grow_rate: 0.0,
-                color_hdr: [2.8, 1.6, 0.45],
-                alpha: 0.95,
-                kind: ParticleKind::Spark,
-                rot_rad: self.next_rand() * std::f32::consts::TAU,
-                gravity: 13.0,
-                drag: 0.6,
-                age: 0.0,
-                lifetime: 0.45 + self.next_rand() * 0.45,
-                soft_fade: 0.0,
-            };
-            self.push(part);
-        }
-        for _ in 0..14 {
-            let part = Particle {
-                pos_world: [pos[0], pos[1] + 0.25, pos[2]],
-                vel: [
-                    self.rand_signed() * 5.2 * s.sqrt(),
-                    3.5 + self.next_rand() * 6.2 * s.sqrt(),
-                    self.rand_signed() * 5.2 * s.sqrt(),
-                ],
-                size: 0.10 + self.next_rand() * 0.09,
-                grow_rate: 0.0,
-                color_hdr: [0.16, 0.12, 0.08],
-                alpha: 1.0,
-                kind: ParticleKind::VoxelClod,
-                rot_rad: self.next_rand() * std::f32::consts::TAU,
-                gravity: 18.0,
-                drag: 0.2,
-                age: 0.0,
-                lifetime: 1.4 + self.next_rand() * 1.0,
-                soft_fade: 0.0,
-            };
-            self.push(part);
-        }
-
-        if let Some(lights) = lights {
-            lights.push_transient(
-                DynamicLightInput::point(
-                    [pos[0], pos[1] + 1.2, pos[2]],
-                    (18.0 + 12.0 * s).clamp(16.0, 48.0),
-                    [1.0, 0.56, 0.18],
-                    6.5 + 3.0 * s,
-                ),
-                0.28,
-            );
-        }
-        if let Some(decals) = decals {
-            decals.push_scorch(pos, (radius * 0.8).clamp(0.8, 6.0));
-        }
+        let profile = explosion::ExplosionProfile::from_radius(radius);
+        let cam = self.last_camera_pos;
+        let wind = self.last_wind_xz;
+        explosion::spawn_parametric_explosion(
+            self, pos, profile, None, None, cam, wind, lights, decals,
+        );
     }
 
     /// Kinetic (non-HE) impact: APFSDS dart geyser/armor flash or compact MG dust/spark puff.
@@ -1434,10 +1793,32 @@ impl Sector0VfxPool {
     }
 
     pub fn step(&mut self, dt: f32, is_solid: impl Fn(IVec3) -> bool) {
+        self.step_with_wind(dt, self.last_wind_xz, is_solid);
+    }
+
+    pub fn step_with_wind(
+        &mut self,
+        dt: f32,
+        wind_xz_raw: [f32; 2],
+        is_solid: impl Fn(IVec3) -> bool,
+    ) {
         if !dt.is_finite() || dt <= 0.0 {
             return;
         }
         let dt = dt.min(0.1);
+        let wind_xz = [
+            if wind_xz_raw[0].is_finite() {
+                wind_xz_raw[0].clamp(-8.0, 8.0)
+            } else {
+                0.0
+            },
+            if wind_xz_raw[1].is_finite() {
+                wind_xz_raw[1].clamp(-8.0, 8.0)
+            } else {
+                0.0
+            },
+        ];
+        let has_wind = wind_xz[0].abs() > 1e-4 || wind_xz[1].abs() > 1e-4;
         self.particles.retain_mut(|p| {
             p.age += dt;
             if p.age >= p.lifetime {
@@ -1451,6 +1832,11 @@ impl Sector0VfxPool {
             p.vel[0] *= damp;
             p.vel[1] = (p.vel[1] - p.gravity * dt) * damp;
             p.vel[2] *= damp;
+            if has_wind && p.kind == ParticleKind::Smoke {
+                let adv = (dt * 0.42).min(0.35);
+                p.vel[0] += (wind_xz[0] - p.vel[0]) * adv;
+                p.vel[2] += (wind_xz[1] - p.vel[2]) * adv;
+            }
 
             let nx = p.pos_world[0] + f64::from(p.vel[0] * dt);
             let ny = p.pos_world[1] + f64::from(p.vel[1] * dt);
@@ -1496,6 +1882,14 @@ impl Sector0VfxPool {
                 c.pos_world = [nx, ny, nz];
             }
             true
+        });
+        explosion::step_ricochet_sparks(&mut self.ricochet_sparks, dt, &|c| {
+            is_solid(IVec3::new(c.x, c.y, c.z))
+        });
+        explosion::step_blast_emitters(self, dt, wind_xz);
+        self.recent_voxel_blasts.retain_mut(|(_, age)| {
+            *age += dt;
+            *age < 0.15
         });
     }
 }
@@ -1564,7 +1958,7 @@ impl BlockSpriteCache {
             };
             let wp = BlockPos::new(sec_base.x + x, sec_base.y + y, sec_base.z + z);
             if let Ok(state) = columns.block(wp) {
-                let key = state.number() as u16;
+                let key = state.number();
                 if self
                     .by_state
                     .get(&key)
@@ -1595,7 +1989,7 @@ impl BlockSpriteCache {
                 sec_base.z + local.z,
             );
             if let Ok(state) = columns.block(wp) {
-                let key = state.number() as u16;
+                let key = state.number();
                 self.by_state.entry(key).or_insert((sprite, tint, 2));
             }
         }
@@ -1671,6 +2065,7 @@ fn consume_server_vfx_events(
     atm: Option<Res<Sector0AtmosphereState>>,
     joined: Query<&JoinedGame>,
     camera: Option<Res<CameraMode>>,
+    cam_origin: Option<Res<CameraOrigin>>,
     mut pool: ResMut<Sector0VfxPool>,
     mut lights: ResMut<Sector0DynamicLights>,
     mut decals: ResMut<Sector0DecalStore>,
@@ -1682,9 +2077,24 @@ fn consume_server_vfx_events(
     let first_person = camera
         .as_deref()
         .is_none_or(|m| *m == CameraMode::FirstPerson);
+    let cam_world_pos = cam_origin
+        .as_deref()
+        .map(|o| {
+            [
+                f64::from(o.section.x) * 16.0 + f64::from(o.offset.x),
+                f64::from(o.section.y) * 16.0 + f64::from(o.offset.y),
+                f64::from(o.section.z) * 16.0 + f64::from(o.offset.z),
+            ]
+        })
+        .filter(|p| p.iter().all(|v| v.is_finite()));
     let (atm_wetness, atm_rain, atm_snow) = atm
         .as_deref()
         .map_or((0.0, 0.0, 0.0), |a| (a.wetness, a.rain_level, a.snow_cover));
+    let wind_xz = if pool.last_wind_xz[0].abs() > 1e-4 || pool.last_wind_xz[1].abs() > 1e-4 {
+        pool.last_wind_xz
+    } else {
+        [0.92, 0.69]
+    };
     for strike in lightning_events.read() {
         pool.spawn_lightning(strike.pos.to_array(), Some(&mut lights));
     }
@@ -1743,6 +2153,37 @@ fn consume_server_vfx_events(
                     is_local_fp,
                     Some(&mut lights),
                 );
+                pool.record_small_arms_shot_heat(
+                    shot.shooter_entity_id,
+                    origin,
+                    dir,
+                    shot.weapon_kind,
+                    shot.suppressed,
+                );
+                let probe_pos = [
+                    origin[0] + f64::from(dir[0] * 0.25),
+                    origin[1],
+                    origin[2] + f64::from(dir[2] * 0.25),
+                ];
+                if let Some((ground_y, surface)) = gunfire::probe_ground_below(
+                    columns.as_deref(),
+                    blocks.as_deref(),
+                    probe_pos,
+                    2,
+                    atm_wetness,
+                    atm_rain,
+                    atm_snow,
+                ) && (origin[1] - ground_y) <= 0.85
+                {
+                    pool.spawn_prone_muzzle_dust(
+                        origin,
+                        dir,
+                        ground_y,
+                        surface,
+                        shot.weapon_kind,
+                        shot.suppressed,
+                    );
+                }
             }
             ServerMessage::ProjectileImpact(imp) => {
                 if matches!(imp.kind, ImpactKind::Ricochet | ImpactKind::NonPenetration) {
@@ -1770,9 +2211,28 @@ fn consume_server_vfx_events(
                         };
                         pool.push(part);
                     }
-                } else if imp.tnt_eq_kg > 0.01 {
-                    let r = (imp.tnt_eq_kg.cbrt() * 1.9).clamp(1.2, 8.5);
-                    pool.spawn_explosion(imp.pos, r, Some(&mut lights), Some(&mut decals));
+                } else if imp.tnt_eq_kg.is_finite() && imp.tnt_eq_kg > 0.01 {
+                    let profile = if matches!(imp.kind, ImpactKind::TurretToss | ImpactKind::Blowout)
+                    {
+                        explosion::ExplosionProfile::Cookoff
+                    } else {
+                        explosion::ExplosionProfile::from_blast(
+                            imp.tnt_eq_kg,
+                            BLAST_SOURCE_EXPLOSION,
+                        )
+                    };
+                    explosion::spawn_parametric_explosion(
+                        &mut pool,
+                        imp.pos,
+                        profile,
+                        columns.as_deref(),
+                        blocks.as_deref(),
+                        cam_world_pos,
+                        wind_xz,
+                        Some(&mut lights),
+                        Some(&mut decals),
+                    );
+                    pool.record_voxel_blast(imp.pos);
                 } else {
                     let surface = gunfire::sample_impact_surface(
                         columns.as_deref(),
@@ -1793,11 +2253,67 @@ fn consume_server_vfx_events(
                     );
                 }
             }
-            ServerMessage::BlastWaveEvent(_blast) => {
-                // Acoustic/overpressure blast wave: refraction ring & shake are handled by
-                // `Sector0AtmosphereState` and `vehicle/control`; never double-spawn a full
-                // explosion fireball/mushroom cloud at the cannon muzzle (matches Java
-                // `Sector0ClientMod.java:1640`, which only feeds `BlastWaveScheduler`).
+            ServerMessage::BlastWaveEvent(blast) => {
+                // Never double-spawn a full explosion fireball/mushroom cloud at the cannon muzzle;
+                // for non-muzzle explosions already spawned via `spawn_explosion` without world
+                // columns (grenades, UAV/drop ordnance), attach voxel chips, spray & ceiling crumble.
+                if matches!(
+                    blast.source_kind,
+                    BLAST_SOURCE_EXPLOSION
+                        | BLAST_SOURCE_SHAHED_DETONATION
+                        | BLAST_SOURCE_GRENADE_BLAST
+                ) && blast.tnt_eq_kg.is_finite()
+                    && blast.tnt_eq_kg > 0.01
+                    && !pool.has_recent_voxel_blast(blast.origin, 2.0)
+                {
+                    let profile = explosion::ExplosionProfile::from_blast(
+                        blast.tnt_eq_kg,
+                        blast.source_kind,
+                    );
+                    explosion::spawn_crater_voxel_extras(
+                        &mut pool,
+                        blast.origin,
+                        profile,
+                        columns.as_deref(),
+                        blocks.as_deref(),
+                        cam_world_pos,
+                        wind_xz,
+                    );
+                    pool.record_voxel_blast(blast.origin);
+                }
+            }
+            ServerMessage::VehicleCue(cue) if cue.pos.iter().all(|v| v.is_finite()) => {
+                match cue.kind {
+                    VehicleCueKind::CookoffPop => {
+                        explosion::spawn_parametric_explosion(
+                            &mut pool,
+                            cue.pos,
+                            explosion::ExplosionProfile::Cookoff,
+                            columns.as_deref(),
+                            blocks.as_deref(),
+                            cam_world_pos,
+                            wind_xz,
+                            Some(&mut lights),
+                            Some(&mut decals),
+                        );
+                        pool.record_voxel_blast(cue.pos);
+                    }
+                    VehicleCueKind::EraDetonate => {
+                        explosion::spawn_parametric_explosion(
+                            &mut pool,
+                            cue.pos,
+                            explosion::ExplosionProfile::HeatFpv,
+                            columns.as_deref(),
+                            blocks.as_deref(),
+                            cam_world_pos,
+                            wind_xz,
+                            Some(&mut lights),
+                            None,
+                        );
+                        pool.record_voxel_blast(cue.pos);
+                    }
+                    _ => {}
+                }
             }
             ServerMessage::SmokeCloud(smoke) => {
                 if authoritative.is_none() || (cfg!(debug_assertions) && smoke.cloud_id >= 0x8000_0000) {
@@ -1899,6 +2415,9 @@ fn consume_server_vfx_events(
 fn step_vfx_pool(
     mut ended: MessageReader<mcrs_minecraft_network::client::ConnectionEnded>,
     time: Res<Time>,
+    fixed_time: Option<Res<Time<Fixed>>>,
+    game_time: Option<Res<ClientGameTime>>,
+    cam_origin: Option<Res<CameraOrigin>>,
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
     atm: Option<Res<Sector0AtmosphereState>>,
@@ -1910,15 +2429,39 @@ fn step_vfx_pool(
 ) {
     if ended.read().next().is_some() {
         pool.particles.clear();
+        pool.block_chips.clear();
         pool.smoke_clouds.clear();
         pool.bore_wisps.clear();
+        pool.ricochet_sparks.clear();
+        pool.debris_rains.clear();
+        pool.crater_embers.clear();
+        pool.recent_voxel_blasts.clear();
         pool.vehicle_tracks.clear();
         pool.shooter_heat.clear();
     }
     let dt = time.delta_secs().clamp(0.0, 0.15);
-    let (atm_wetness, atm_rain, atm_snow) = atm
+    let (atm_wetness, atm_rain, atm_thunder, atm_snow) = atm
         .as_deref()
-        .map_or((0.0, 0.0, 0.0), |a| (a.wetness, a.rain_level, a.snow_cover));
+        .map_or((0.0, 0.0, 0.0, 0.0), |a| {
+            (a.wetness, a.rain_level, a.thunder_level, a.snow_cover)
+        });
+    let wind_sec = super::wind::seconds(
+        game_time.as_deref().and_then(|v| v.0),
+        fixed_time.as_deref().map_or(0.0, |t| t.overstep_fraction()),
+        time.elapsed_secs_f64(),
+    );
+    let wind_xz = explosion::sample_wind_xz(wind_sec, atm_rain, atm_thunder);
+    pool.last_wind_xz = wind_xz;
+    pool.last_camera_pos = cam_origin
+        .as_deref()
+        .map(|o| {
+            [
+                f64::from(o.section.x) * 16.0 + f64::from(o.offset.x),
+                f64::from(o.section.y) * 16.0 + f64::from(o.offset.y),
+                f64::from(o.section.z) * 16.0 + f64::from(o.offset.z),
+            ]
+        })
+        .filter(|p| p.iter().all(|v| v.is_finite()));
     let flir_active = render_cfg.as_deref().is_some_and(|c| {
         matches!(
             c.optics,
@@ -1940,45 +2483,8 @@ fn step_vfx_pool(
         pool.projectile_trail_accum_s = accum;
     }
 
-    // Step post-shot bore-evacuator wisps (2.5s @ 10 Hz matching Java Sector0ParticleEmitter).
-    let mut wisp_spawns = Vec::new();
-    pool.bore_wisps.retain_mut(|bw| {
-        bw.remaining_s -= dt;
-        if bw.remaining_s <= 0.0 {
-            return false;
-        }
-        bw.accum_s += dt;
-        let interval = if bw.is_cannon { 0.10 } else { 0.15 };
-        if bw.accum_s >= interval {
-            bw.accum_s -= interval;
-            let fade = (bw.remaining_s / bw.total_s.max(0.1)).clamp(0.0, 1.0);
-            wisp_spawns.push((bw.pos_world, bw.dir, fade, bw.is_cannon));
-        }
-        true
-    });
-    for (pos, dir, fade, is_cannon) in wisp_spawns {
-        let s = if is_cannon { 1.0 } else { 0.55 };
-        let part = Particle {
-            pos_world: pos,
-            vel: [
-                dir[0] * 0.55 + pool.rand_signed() * 0.15,
-                0.38 + pool.next_rand() * 0.25,
-                dir[2] * 0.55 + pool.rand_signed() * 0.15,
-            ],
-            size: 0.11 * s,
-            grow_rate: 0.36 * s,
-            color_hdr: [0.46, 0.45, 0.43],
-            alpha: (0.40 * fade * s).clamp(0.05, 0.42),
-            kind: ParticleKind::Smoke,
-            rot_rad: pool.next_rand() * std::f32::consts::TAU,
-            gravity: -0.25,
-            drag: 1.5,
-            age: 0.0,
-            lifetime: if is_cannon { 1.05 } else { 0.72 },
-            soft_fade: 0.45,
-        };
-        pool.push(part);
-    }
+    // Step post-shot bore-evacuator and heated small-arms wisps with shared wind drift.
+    pool.step_bore_wisps(dt, wind_xz);
 
     // Permanent & conditional vehicle particles: rear exhaust (RPM/turbine/diesel/damaged/ESS),
     // roadwheel track dust + clods + landing bursts, hull-anchored fire & knocked-out smoke.
@@ -2662,7 +3168,7 @@ fn step_vfx_pool(
         }
     }
 
-    pool.step(dt, |b| {
+    pool.step_with_wind(dt, wind_xz, |b| {
         if let (Some(columns), Some(blocks)) = (columns.as_deref(), blocks.as_deref()) {
             columns.block(BlockPos::new(b.x, b.y, b.z)).is_ok_and(|id| {
                 let flags = blocks.state(id).flags;
@@ -2699,6 +3205,13 @@ fn extract_vfx(
     }
     if let Some(pool) = main.get_resource::<Sector0VfxPool>() {
         extracted.particles.extend(pool.particles.iter().cloned());
+        let spark_room = MAX_PARTICLES.saturating_sub(extracted.particles.len());
+        extracted.particles.extend(
+            pool.ricochet_sparks
+                .iter()
+                .take(spark_room)
+                .map(explosion::RicochetSpark::to_particle),
+        );
         extracted.block_chips.extend(pool.block_chips.iter().cloned());
     }
     // Peek newly meshed terrain placements once to populate BlockStateId -> (sprite_id, tint_idx)
@@ -3585,5 +4098,80 @@ mod tests {
                 assert!(half_len >= size && half_len.is_finite());
             }
         }
+    }
+
+    #[test]
+    fn small_arms_shooter_heat_activates_bore_wisp_emitter() {
+        let mut pool = Sector0VfxPool::default();
+        let h1 = pool.record_small_arms_shot_heat(7, [0.0, 65.0, 0.0], [0.0, 0.0, -1.0], 0, false);
+        assert!(h1 < 0.22);
+        assert!(pool.bore_wisps.is_empty());
+
+        let mut last_heat = h1;
+        for _ in 0..4 {
+            last_heat =
+                pool.record_small_arms_shot_heat(7, [0.0, 65.0, 0.0], [0.0, 0.0, -1.0], 0, false);
+        }
+        assert!(last_heat > 0.22, "expected heat > 0.22, got {last_heat}");
+        assert!(
+            pool.bore_wisps.iter().any(|bw| !bw.is_cannon),
+            "expected small-arms BoreWispEmitter after sustained firing"
+        );
+
+        let wind = [1.2, 0.9];
+        pool.step_bore_wisps(0.16, wind);
+        assert!(
+            pool.particles
+                .iter()
+                .any(|p| p.kind == ParticleKind::Smoke && p.vel[0] > 0.15),
+            "bore wisp should emit wind-drifted smoke"
+        );
+        for _ in 0..40 {
+            pool.step_bore_wisps(0.1, wind);
+        }
+        assert!(pool.bore_wisps.is_empty());
+    }
+
+    #[test]
+    fn prone_muzzle_dust_and_close_wall_dust_respect_bounds_and_materials() {
+        let mut pool = Sector0VfxPool::default();
+        // Too high above ground (> 0.85 m): emits nothing.
+        pool.spawn_prone_muzzle_dust(
+            [0.0, 65.2, 0.0],
+            [0.0, 0.0, -1.0],
+            64.0,
+            gunfire::ImpactSurface::DirtDry,
+            0,
+            false,
+        );
+        assert!(pool.particles.is_empty());
+
+        // Prone height (0.35 m above snow): emits snow powder & smoke.
+        pool.spawn_prone_muzzle_dust(
+            [0.0, 64.35, 0.0],
+            [0.0, 0.0, -1.0],
+            64.0,
+            gunfire::ImpactSurface::Snow,
+            0,
+            false,
+        );
+        assert!(pool.particles.iter().any(|p| p.kind == ParticleKind::Snow));
+        assert!(pool.particles.iter().any(|p| p.kind == ParticleKind::Smoke));
+
+        // Close wall dust skips flesh (tag 8) and emits dust + block chips for concrete (tag 5).
+        pool.particles.clear();
+        pool.block_chips.clear();
+        pool.spawn_close_wall_dust([1.0, 65.0, 1.0], [0.0, 0.0, 1.0], 8, None, None);
+        assert!(pool.particles.is_empty() && pool.block_chips.is_empty());
+
+        pool.spawn_close_wall_dust(
+            [1.0, 65.0, 1.0],
+            [0.0, 0.0, 1.0],
+            VoxelMaterialClass::StoneConcrete.wire_tag(),
+            None,
+            None,
+        );
+        assert!(pool.particles.iter().any(|p| p.kind == ParticleKind::Smoke));
+        assert!(!pool.block_chips.is_empty());
     }
 }

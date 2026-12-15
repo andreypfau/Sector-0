@@ -27,9 +27,11 @@ use crate::qa_bridge::QaFoliage;
 
 pub(super) use gpu::FoliageGpu;
 
-const RADIUS: i32 = 5;
-const SIDE: i32 = RADIUS * 2 + 1;
-const HEADER: usize = (SIDE * SIDE * SIDE) as usize;
+const RADIUS_XZ: i32 = 7;
+const RADIUS_Y: i32 = 3;
+const SIDE_XZ: i32 = RADIUS_XZ * 2 + 1;
+const SIDE_Y: i32 = RADIUS_Y * 2 + 1;
+const HEADER: usize = (SIDE_XZ * SIDE_XZ * SIDE_Y) as usize;
 const SECTION_WORDS: usize = 4096 / 4;
 const MAX_CARDS: usize = 8192;
 
@@ -50,6 +52,9 @@ impl Plugin for FoliagePlugin {
                     gpu::prepare
                         .after(WorldPass::Upload)
                         .before(WorldPass::Cull),
+                    gpu::draw_tint
+                        .after(WorldPass::OpaqueSecond)
+                        .before(WorldPass::Entities),
                     gpu::draw
                         .in_set(WorldPass::Entities)
                         .before(super::geo_gbuffer::draw_geo_gbuffer),
@@ -88,11 +93,13 @@ impl Patch {
 }
 
 fn slot(rel: IVec3) -> Option<usize> {
-    if rel.abs().max_element() > RADIUS {
+    if rel.x.abs() > RADIUS_XZ || rel.z.abs() > RADIUS_XZ || rel.y.abs() > RADIUS_Y {
         return None;
     }
-    let p = rel + IVec3::splat(RADIUS);
-    Some((p.x + SIDE * (p.z + SIDE * p.y)) as usize)
+    let x = rel.x + RADIUS_XZ;
+    let y = rel.y + RADIUS_Y;
+    let z = rel.z + RADIUS_XZ;
+    Some((x + SIDE_XZ * (z + SIDE_XZ * y)) as usize)
 }
 
 fn classify(blocks: &Blocks) -> Vec<Plant> {
@@ -255,7 +262,7 @@ fn rebuild(
     for change in changes.read() {
         if let ColumnChange::Arrived(p, _) | ColumnChange::Departed(p, _) = change {
             for delta in [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z] {
-                for y in center.y - RADIUS..=center.y + RADIUS {
+                for y in center.y - RADIUS_Y..=center.y + RADIUS_Y {
                     let at = IVec3::new(p.x, y, p.z) + delta;
                     if slot(at - center).is_some() && cache.live.contains(&at) {
                         cache.pending.insert(at);
@@ -293,6 +300,7 @@ fn rebuild(
 #[derive(Resource, Default)]
 struct Extracted {
     static_preview: bool,
+    tint_active: bool,
     mask: Vec<u32>,
     cards: Vec<Card>,
     center: IVec3,
@@ -306,7 +314,10 @@ impl Extracted {
     fn preview(&mut self, mode: QaFoliage) {
         self.static_preview = mode == QaFoliage::Static;
         match mode {
-            QaFoliage::Off => self.range = 0.,
+            QaFoliage::Off => {
+                self.range = 0.;
+                self.tint_active = false;
+            }
             QaFoliage::Static => self.wind = 0.,
             QaFoliage::Full => {}
         }
@@ -340,6 +351,8 @@ impl Extracted {
 
 fn extract(main: Res<MainWorld>, mut out: ResMut<Extracted>) {
     out.range = 0.;
+    out.wind = 0.;
+    out.tint_active = false;
     let (Some(cfg), Some(cache)) = (
         main.get_resource::<Sector0RenderConfig>(),
         main.get_resource::<Cache>(),
@@ -351,20 +364,18 @@ fn extract(main: Res<MainWorld>, mut out: ResMut<Extracted>) {
     }
     out.range = match cfg.preset {
         Sector0ShaderPreset::Off => return,
-        Sector0ShaderPreset::Low => 28.,
-        Sector0ShaderPreset::Medium => 46.,
-        Sector0ShaderPreset::High => 64.,
+        Sector0ShaderPreset::Low => 0.,
+        Sector0ShaderPreset::Medium => 44.,
+        Sector0ShaderPreset::High => 56.,
     };
+    out.tint_active = true;
     if out.revision != cache.revision {
         out.pack(cache);
     }
     out.time = super::wind::clock(&main) as f32;
-    out.wind = if cfg.preset == Sector0ShaderPreset::Low {
-        0.
-    } else {
-        main.get_resource::<Sector0AtmosphereState>()
-            .map_or(1., |a| 1. + 0.35 * a.rain_level + 0.3 * a.thunder_level)
-    };
+    out.wind = main
+        .get_resource::<Sector0AtmosphereState>()
+        .map_or(1., |a| 1. + 0.35 * a.rain_level + 0.3 * a.thunder_level);
     out.preview(
         main.get_resource::<QaFoliage>()
             .copied()
@@ -419,7 +430,17 @@ mod tests {
         out.pack(&cache);
         assert_eq!(out.mask[slot(left).unwrap()], 0);
         assert_eq!(sample(&out, IVec3::ZERO, 0), 42);
-        assert_eq!(slot(IVec3::X * (RADIUS + 1)), None);
+        assert_eq!(slot(IVec3::X * (RADIUS_XZ + 1)), None);
+        assert_eq!(slot(IVec3::Z * (RADIUS_XZ + 1)), None);
+        assert_eq!(slot(IVec3::Y * (RADIUS_Y + 1)), None);
+        assert_eq!(
+            slot(IVec3::new(-RADIUS_XZ, -RADIUS_Y, -RADIUS_XZ)),
+            Some(0)
+        );
+        assert_eq!(
+            slot(IVec3::new(RADIUS_XZ, RADIUS_Y, RADIUS_XZ)),
+            Some(HEADER - 1)
+        );
     }
 
     #[test]
@@ -447,22 +468,32 @@ mod tests {
     #[test]
     fn both_tint_and_crop_lighting_fade_before_the_cache_edge() {
         let src = gpu::shader_source();
-        assert!(src.contains("let limit = f32(scene.origin.w) * 16.0;"));
-        assert!(src.contains("smoothstep(limit - 16.0, limit, extent)"));
-        assert!(src.contains("let fade = edge_fade *"));
+        assert!(src.contains("fn foliage_fade("));
+        assert!(src.contains("foliage_fade(ray)"));
+        assert!(src.contains("length(ray.xz)"));
+        assert!(
+            !src.contains("let extent = max(max(abs(ray.x), abs(ray.y)), abs(ray.z))"),
+            "foliage.wgsl must use circular foliage_fade instead of square Chebyshev extent"
+        );
         assert!(src.contains("select(0.0, fade, crop_up)"));
     }
 
     #[test]
-    fn foliage_tint_lifts_botanical_crop_normals_and_preserves_distant_patches() {
+    fn foliage_tint_lifts_botanical_crop_normals_and_writes_sss_without_reading_light() {
         let src = gpu::shader_source();
         assert!(
-            src.contains("struct TintOut") && src.contains("@location(1) normal: vec4<f32>"),
-            "fs_tint must emit a second G-buffer normal target for botanical wheat/grass upward shading"
+            src.contains("struct TintOut")
+                && src.contains("@location(1) normal: vec4<f32>")
+                && src.contains("@location(2) sss: vec4<f32>"),
+            "fs_tint must emit albedo, normal, and sss G-buffer targets"
         );
         assert!(
-            src.contains("smoothstep(96.0, 148.0, dist)"),
-            "fs_tint must preserve broad foliage/wheat patch tones across aerial distances"
+            !src.contains("var light: texture_2d<f32>"),
+            "fs_tint must not read the light target while writing light.r SSS"
+        );
+        assert!(
+            src.contains("r_xz * 0.96") && src.contains("r_y * 0.96"),
+            "foliage_fade must attenuate smoothly within anisotropic XZ and Y cache radii"
         );
     }
 }
