@@ -42,6 +42,7 @@ pub(super) fn base_motion(p: Pose, slim: bool) -> sector0_medical::body_pose::Ba
         progress: p.progress,
         ledge: p.ledge,
         free_hand: p.free_hand,
+        free_hand_force_raise: p.free_hand_force_raise,
         airborne: p.airborne,
         vy_mps: p.vy_mps,
         landing_01: p.landing_01,

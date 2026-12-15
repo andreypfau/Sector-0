@@ -234,6 +234,14 @@ pub struct InfantryControlState {
     pub grenade_throw_anim_s: f32,
     pub last_weapon_id: String,
     pub last_reload_state: u8,
+    /// True while infantry intentionally hides the vanilla center `+` crosshair (not user F1 hide).
+    pub crosshair_hidden_by_infantry: bool,
+    pub med_aim_sway_mult: f32,
+    pub med_eff_pain_01: f32,
+    pub med_impaired_arm_flags: u8,
+    pub med_limp_mode: u8,
+    pub med_pk_suppressed: bool,
+    pub med_pain_wince_deg: f32,
     pub qa: QaInfantryPreview,
 }
 
@@ -330,6 +338,13 @@ impl Default for InfantryControlState {
             grenade_throw_anim_s: 0.0,
             last_weapon_id: String::new(),
             last_reload_state: 0,
+            crosshair_hidden_by_infantry: false,
+            med_aim_sway_mult: 1.0,
+            med_eff_pain_01: 0.0,
+            med_impaired_arm_flags: 0,
+            med_limp_mode: 0,
+            med_pk_suppressed: false,
+            med_pain_wince_deg: 0.0,
             qa: QaInfantryPreview::default(),
         }
     }
@@ -571,18 +586,46 @@ pub fn compute_viewmodel_pose(
     let mut pos = hip_pos.lerp(ads_pos, ads_t) + Vec3::new(-0.009, -0.014, 0.012) * ads_arc;
     let mut rot = hip_rot.lerp(Vec3::ZERO, ads_t) + Vec3::new(-1.4, 1.8, -5.5) * ads_arc;
 
-    // Layer 2: Lissajous breathing + hold-breath damping + mouse sway lag + living walk/run/ADS bob.
+    // Layer 2: Lissajous breathing + physiological arm-injury/pain tremor + mouse sway lag + living walk/run/ADS bob.
     // Match Java WeaponWorldRenderer: ADS damps locomotion smoothly without freezing the weapon dead
     // while moving, because LiveScopeProjection pixel-locks the 3D scope eyepiece & reticle every frame.
+    let sway_inj = ctrl.med_aim_sway_mult.clamp(1.0, 4.0);
     let breath_mult = if ctrl.hold_breath_active { 0.18 } else { 1.0 }
-        * (1.0 - ads_t * if magnified_optic { 0.86 } else { 0.72 });
+        * (1.0 - ads_t * if magnified_optic { 0.86 } else { 0.72 })
+        * sway_inj;
     let bx = (ctrl.breath_phase_s * std::f32::consts::TAU * 0.22).sin() * 0.0032 * breath_mult;
     let by = (ctrl.breath_phase_s * std::f32::consts::TAU * 0.11).cos() * 0.0042 * breath_mult;
     pos.x += bx;
     pos.y += by;
 
+    // Broken/blacked-out arm sag, cant, and pain tremor (matching Java WeaponProceduralPhysics.stepPhysioAim).
+    let arm_count = ctrl.med_impaired_arm_flags.count_ones() as f32;
+    let pain_tremor = if ctrl.med_pk_suppressed {
+        0.0
+    } else {
+        ((ctrl.med_eff_pain_01 - 0.15) / 0.85).clamp(0.0, 1.0)
+    };
+    if arm_count > 0.0 || pain_tremor > 0.01 {
+        let t = ctrl.breath_phase_s;
+        let hold_damp = if ctrl.hold_breath_active { 0.45 } else { 1.0 };
+        let ads_tremor_scale = (1.0 - ads_t * 0.45) * hold_damp;
+        let tremor = (pain_tremor * 0.65 + arm_count * 0.55).min(1.6) * ads_tremor_scale;
+        let hi_x = (t * 36.0).sin() * 0.6 + (t * 47.0 + 1.1).cos() * 0.4;
+        let hi_y = (t * 31.0 + 0.7).cos() * 0.6 + (t * 53.0).sin() * 0.4;
+        pos.x += hi_x * 0.0022 * tremor;
+        pos.y += hi_y * 0.0020 * tremor - arm_count * 0.007 * (1.0 - ads_t * 0.75);
+        rot.x += hi_y * 0.65 * tremor - arm_count * 0.9 * (1.0 - ads_t * 0.6);
+        rot.y += hi_x * 0.72 * tremor;
+        let cant_sign = if (ctrl.med_impaired_arm_flags & 0x02) != 0 {
+            -1.0
+        } else {
+            1.0
+        };
+        rot.z += cant_sign * (2.6 * arm_count) * (1.0 - ads_t * 0.62) + hi_x * 0.9 * tremor;
+    }
+
     let sway_ads_keep = if magnified_optic { 0.24 } else { 0.34 };
-    let sway_scale = 1.0 - ads_t * (1.0 - sway_ads_keep);
+    let sway_scale = (1.0 - ads_t * (1.0 - sway_ads_keep)) * (1.0 + (sway_inj - 1.0) * 0.35);
     // Minecraft yaw/pitch are right/down positive. The camera-space
     // mesh faces -Z, so convert both axes before applying the lag.
     rot.y -= ctrl.sway_lag_yaw_deg * sway_scale;
@@ -591,10 +634,11 @@ pub fn compute_viewmodel_pose(
     // Strafe roll lean + weighty jump/fall/landing lag (retained cleanly in ADS!).
     let strafe_keep = 1.0 - ads_t * if magnified_optic { 0.58 } else { 0.35 };
     let vert_keep = 1.0 - ads_t * if magnified_optic { 0.62 } else { 0.52 };
+    let clamped_land_dip = ctrl.landing_dip_m.clamp(-0.095, 0.05);
     pos.x -= (ctrl.strafe_lean_deg / 2.8) * (0.018 * (1.0 - ads_t) + 0.0065 * ads_t) * if magnified_optic && ads_t > 0.5 { 0.65 } else { 1.0 };
     rot.z += ctrl.strafe_lean_deg * 1.35 * strafe_keep;
-    pos.y += (ctrl.vertical_lag_m + ctrl.landing_dip_m * 0.85) * vert_keep;
-    rot.x += (-ctrl.vertical_lag_m * 55.0 + ctrl.landing_dip_m * 82.0) * vert_keep;
+    pos.y += (ctrl.vertical_lag_m + clamped_land_dip * 0.85) * vert_keep;
+    rot.x += (-ctrl.vertical_lag_m * 48.0 + clamped_land_dip * 52.0) * vert_keep;
 
     // Living figure-8 stride cadence across hipfire walk, sprint, AND ADS walk/run!
     let sprint_b = ctrl.carry_sprint.clamp(0.0, 1.0) * (1.0 - ads_t);
@@ -624,11 +668,12 @@ pub fn compute_viewmodel_pose(
     rot.x += (ph * 2.0).cos() * amp_pitch * walk_s;
     rot.y += ph.cos() * amp_yaw * walk_s;
 
-    // Cross-chest low-ready sprint pose matching Java WeaponWorldRenderer.
+    // Cross-chest low-ready sprint pose matching Java WeaponWorldRenderer (positive roll & forward Z
+    // clearance so the rifle stock never crosses the camera near plane during sprint bob/landing).
     if sprint_b > 0.005 {
         let s = sprint_b * sprint_b * (3.0 - 2.0 * sprint_b);
-        pos += Vec3::new(-0.048, -0.052, 0.018) * s;
-        rot += Vec3::new(-14.5, 34.0, -18.0) * s;
+        pos += Vec3::new(-0.044, -0.056, -0.036) * s;
+        rot += Vec3::new(-9.5, 32.0, 12.5) * s;
     }
 
     // Stowed-to-ready procedural draw fallback only for weapons without an authored `draw` clip.

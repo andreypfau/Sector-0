@@ -289,27 +289,27 @@ fn field_tonemap(rgb: vec3<f32>, uv: vec2<f32>, fg_mode: u32) -> vec3<f32> {
     }
     if (fg_mode == 1u) {
         // Match surrounding world exposure (day/night + rain) without corner vignetting.
-        let exposure = mix(0.68, 0.96, day) - 0.10 * rain * day;
+        let exposure = mix(0.92, 1.14, day) - 0.08 * rain * day;
         let lit = aces_tonemap(rgb * exposure);
         let neutral = 1.0 - smoothstep(0.03, 0.14, max(lit.r, max(lit.g, lit.b)) - min(lit.r, min(lit.g, lit.b)));
         return mix(vec3<f32>(dot(lit, luma_weights)), lit, 0.92 - 0.14 * neutral * day);
     }
 
     let centered = (uv - vec2<f32>(0.5)) * vec2<f32>(1.5, 1.0);
-    let vig = 1.0 - 0.08 * dot(centered, centered);
+    let vig = 1.0 - 0.06 * dot(centered, centered);
     let y = dot(rgb, luma_weights);
     // Preserve clear daytime blue sky and lively daylight while restraining neon clipping.
     let green = smoothstep(0.04, 0.35, (rgb.g - max(rgb.r, rgb.b)) / (y + 0.04));
     let blue = smoothstep(0.04, 0.32, rgb.b - max(rgb.g, rgb.r));
-    let sat = mix(0.80, 0.98, day) - 0.06 * green - 0.04 * blue - 0.10 * rain;
+    let sat = mix(0.84, 0.98, day) - 0.06 * green - 0.04 * blue - 0.08 * rain;
     let muted = mix(vec3<f32>(y), rgb, sat);
-    let tint = mix(vec3<f32>(0.88, 0.96, 1.07), vec3<f32>(1.01, 1.0, 0.97), day);
-    let shade = 1.0 - smoothstep(0.015, 0.15, y);
-    let balance = mix(tint, vec3<f32>(0.92, 1.0, 1.06), max(rain * 0.45, shade * 0.65));
-    let exposure = mix(0.60, 0.94, day) + 0.16 * shade - 0.10 * rain * day;
+    let tint = mix(vec3<f32>(0.90, 0.97, 1.06), vec3<f32>(1.01, 1.0, 0.98), day);
+    let shade = 1.0 - smoothstep(0.018, 0.18, y);
+    let balance = mix(tint, vec3<f32>(0.94, 1.0, 1.05), max(rain * 0.40, shade * 0.55));
+    let exposure = mix(0.92, 1.18, day) + 0.22 * shade - 0.08 * rain * day;
     let mapped = aces_tonemap(muted * balance * (exposure * vig));
-    // Very slight cool lift in shadows keeps pixel detail at the foot of the curve.
-    return mapped + vec3<f32>(0.0016, 0.0026, 0.0038) * (1.0 - mapped);
+    // Gentle cool lift in shadows keeps pixel detail readable at dusk, night, and indoors.
+    return mapped + vec3<f32>(0.0040, 0.0052, 0.0072) * (1.0 - mapped);
 }
 
 @fragment
@@ -411,21 +411,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         color = feed_lens(color, sample_uv);
     }
     let smoke_trans = select(clamp(raw_scene_a, 0.0, 1.0), 1.0, raw_scene_a >= 2.0);
+    var atmos_add = vec3<f32>(0.0);
     if (enable_atm && !strategic_map && optics == 0u && u.camera_offset_pad.w > 0.5) {
         let energy = u.sun_screen_dir.z;
         if (energy > 0.0001 && fg_guard > 0.5) {
             let beam = textureSampleLevel(shafts_tex, linear_sampler, sample_uv, 0.0).r;
             let tint = mix(vec3<f32>(1.0,0.63,0.35), vec3<f32>(1.0,0.92,0.78), smoothstep(0.06,0.74,u.sun_screen_dir.w));
             let path = smoothstep(1.25, 16.0, dist_m);
-            color += tint * (beam * energy * path * smoke_trans * 0.34);
+            atmos_add += tint * (beam * energy * path * smoke_trans * 0.34);
         }
     }
 
     // 3. True HDR Dual-Kawase bloom composite.
     if (u.weather_combat.w > 0.001 && optics == 0u && u.camera_offset_pad.w > 0.5) {
         let bloom = textureSampleLevel(bloom_tex, linear_sampler, sensor_uv, 0.0).rgb;
-        color = color + bloom * u.weather_combat.w;
+        atmos_add += bloom * u.weather_combat.w;
     }
+    color += atmos_add;
 
     // 4. Optics: FLIR (White-Hot / Black-Hot) or P43 NVG (encode perceptual -> linear for sRGB ViewTarget).
     if (optics == 1u || optics == 2u) {
@@ -509,7 +511,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let inside = 1.0 - smoothstep(0.96, 1.02, rad);
 
         // Inside glass: subtle curved-lens edge warp, lateral R/B chromatic fringe, and AR coating sheen.
-        if (inside > 0.01 && rad > 0.66) {
+        // Never overwrite foreground 1P weapon/barrel pixels (`raw_scene_a >= 2.0`) with warped world grass,
+        // and preserve sun shafts / bloom (`atmos_add`) inside the glass!
+        let is_world_px = 1.0 - step(2.0, raw_scene_a);
+        if (inside > 0.01 && rad > 0.66 && is_world_px > 0.5) {
             let edge_t = smoothstep(0.66, 1.00, rad);
             let dir_uv = (lens / max(rad, 1e-4)) * (r_px / size);
             let warp_uv = clamp(sample_uv - dir_uv * (edge_t * edge_t * 0.022 * scope_dof), vec2<f32>(0.0), vec2<f32>(1.0));
@@ -517,7 +522,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let c_r = textureSampleLevel(scene_tex, linear_sampler, clamp(warp_uv + ca, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).r;
             let c_g = textureSampleLevel(scene_tex, linear_sampler, warp_uv, 0.0).g;
             let c_b = textureSampleLevel(scene_tex, linear_sampler, clamp(warp_uv - ca, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).b;
-            color = mix(color, vec3<f32>(c_r, c_g, c_b), inside * edge_t * 0.78);
+            color = mix(color, vec3<f32>(c_r, c_g, c_b) + atmos_add, inside * edge_t * 0.78);
         }
         if (inside > 0.01) {
             // Subtle coated optical glass micro-contrast & upper-left anti-reflective rim glint.
@@ -540,7 +545,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 let uv = clamp(sample_uv + offsets[i] * px_step, vec2<f32>(0.0), vec2<f32>(1.0));
                 sum += textureSampleLevel(scene_tex, linear_sampler, uv, 0.0).rgb;
             }
-            color = mix(color, sum * 0.125, blur_w * 0.92);
+            color = mix(color, sum * 0.125 + atmos_add * 0.85, blur_w * 0.92);
         }
 
         // Physical baffled tube wall falloff + dynamic sway/recoil eyebox shadow crescent.
@@ -628,6 +633,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             color += vec3<f32>((grain-0.5)*0.025*pk*(1.0-0.85*morph)*tint_med);
         }
         let throb = 0.5+0.5*sin(t_med*(4.8+pain*4.5));
+        if (pain > 0.04 && optics == 0u) {
+            // Peripheral ache radial blur + subtle chromatic fringe when injured/fractured (Java s0_medical_fx parity).
+            let dir_p = in.uv - vec2<f32>(0.5, 0.5);
+            let edge_p = smoothstep(0.28, 0.92, rad_med) * pain * tint_med;
+            let shift_p = dir_p * (0.0085 * edge_p * (0.75 + 0.25 * throb));
+            let pr = sqrt(clamp(textureSampleLevel(scene_tex, linear_sampler, clamp(sample_uv + shift_p, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).r, 0.0, 1.0));
+            let pb = sqrt(clamp(textureSampleLevel(scene_tex, linear_sampler, clamp(sample_uv - shift_p, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).b, 0.0, 1.0));
+            color = mix(color, vec3<f32>(pr, color.g, pb), clamp(edge_p * 0.42, 0.0, 0.42));
+        }
         color = mix(color,vec3<f32>(0.42,0.04,0.05),smoothstep(0.22,0.84,rad_med)*pain*(0.58+0.42*throb*throb)*0.46*tint_med);
         let gray = dot(color,vec3<f32>(0.299,0.587,0.114));
         color = mix(color,vec3<f32>(gray),min(0.76,(low_hp*0.52+pain*0.36)*tint_med));

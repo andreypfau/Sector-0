@@ -58,12 +58,17 @@ fn fs_disc(in: VsOut) -> @location(0) f32 {
         for (var x = -5; x <= 5; x++) {
             let at = u.sun_screen_dir.xy + vec2<f32>(f32(x), f32(y)) * (u.sun_shape.xy * 0.18);
             if (at.x >= 0.0 && at.x <= 1.0 && at.y >= 0.0 && at.y <= 1.0) {
-                inside += 1.0;
                 let xy = pixel(at);
+                let col = textureLoad(source_tex, xy, 0);
+                // Ignore 1P foreground scope bezel / weapon pixels (`col.a >= 2.0`) so looking
+                // at the sun through a magnified optic never crushes disc visibility to zero.
+                if (col.a >= 2.0) {
+                    continue;
+                }
+                inside += 1.0;
                 if (textureLoad(depth_tex, xy, 0) <= 0.000001) {
-                    let col = textureLoad(source_tex, xy, 0);
                     let radiance = dot(col.rgb, vec3<f32>(0.21, 0.72, 0.07));
-                    let trans = select(clamp(col.a, 0.0, 1.0), 0.0, col.a >= 2.0);
+                    let trans = clamp(col.a, 0.0, 1.0);
                     total += (0.18 + 0.82 * smoothstep(0.35, 1.1, radiance)) * trans;
                 }
             }
@@ -142,7 +147,7 @@ fn fs_main(in: VsOut) -> @location(0) f32 {
     let dims = vec2<f32>(textureDimensions(depth_tex));
     let radius = length(to_sun * vec2<f32>(dims.x / dims.y, 1.0));
     let disc_vis = textureLoad(source_tex, vec2<i32>(0), 0).r;
-    let radial_gate = disc_vis * exp(-1.75 * radius);
+    let radial_gate = disc_vis * exp(-1.35 * radius);
     let csm_enabled = u.sun_shape.z > 0.5 && atlas.sun_dir_enabled.w > 0.5 && atlas.sun_splits.z > 0.5;
     let csm_gate = select(0.0, 0.55 * u.sun_shape.w * exp(-0.85 * radius), csm_enabled);
     if (max(radial_gate, csm_gate) < 0.001) { return 0.0; }

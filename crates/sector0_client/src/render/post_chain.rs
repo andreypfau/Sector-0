@@ -1093,9 +1093,11 @@ pub(super) fn run_post_chain(
         );
         sun_screen_dir = [uv[0], uv[1], energy, sun_dir.y];
         let scale = 0.0375 / sun_clip.w.max(0.12);
+        // Clamp sun disc sampling footprint in UV so narrow magnified scope FOVs (8..11 deg)
+        // stay strictly inside the clear ocular aperture instead of hitting the dark 3D bezel.
         sun_shape = [
-            clip_from_rel.row(0).truncate().length() * scale,
-            clip_from_rel.row(1).truncate().length() * scale,
+            (clip_from_rel.row(0).truncate().length() * scale).min(0.12),
+            (clip_from_rel.row(1).truncate().length() * scale).min(0.12),
             if extracted.config.preset == Sector0ShaderPreset::High {
                 1.
             } else {

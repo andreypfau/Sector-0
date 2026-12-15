@@ -200,7 +200,7 @@ impl Actor {
                         || e.fall.is_some_and(|f| f.age_ms > 150));
                 let pattern = match e.fall {
                     Some(f) => f.stagger.map(u32::from),
-                    None => ((downed || is_dead(&e)) && impulse.length() < 1.8)
+                    None => ((downed || is_dead(&e)) && impulse.length() < 4.5)
                         .then_some(e.npc_id.wrapping_add(self.generation) % 3),
                 };
                 // Reconstruct a normal fall before the first draw. Starting every
@@ -245,7 +245,11 @@ impl Actor {
                     && (last.impulse != e.impulse
                         || (last.posture == e.posture && downed == f.downed))
                 {
-                    f.body.kick(impulse.clamp_length_max(0.8));
+                    // Let bodycam stagger finish naturally during light small-arms bursts;
+                    // only heavy blast/high-caliber impacts snap out of stagger into limp ragdoll.
+                    if f.body.variant().is_none() || Vec3::from_array(e.impulse).length() >= 4.5 {
+                        f.body.kick(impulse.clamp_length_max(0.8));
+                    }
                 }
                 if jump
                     && e.fall
@@ -253,7 +257,7 @@ impl Actor {
                 {
                     f.late = true;
                 }
-                if is_dead(&e) && f.downed {
+                if is_dead(&e) && f.downed && f.body.variant().is_none() {
                     f.body.release();
                 }
             }

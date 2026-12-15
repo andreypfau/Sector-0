@@ -683,7 +683,7 @@ impl RagdollNpc {
             self.fall = None;
         } else if self.fall.is_none() {
             self.fall_count = self.fall_count.wrapping_add(1).max(1);
-            let stagger = ((self.npc_is_downed() || self.is_dead()) && self.impulse.length() < 1.8)
+            let stagger = ((self.npc_is_downed() || self.is_dead()) && self.impulse.length() < 4.5)
                 .then(|| {
                     let k = self.last_stagger.map_or_else(
                         || (self.npc_id.wrapping_add(u32::from(self.fall_count)) % 3) as u8,

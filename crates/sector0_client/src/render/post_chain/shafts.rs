@@ -20,10 +20,13 @@ pub(super) fn strength(
         let a = v.clamp(0., 1.);
         a * a * (3. - 2. * a)
     };
-    // Smooth angular + wide off-screen UV falloff matching Java Sector0AtmosphereBridge
-    // (never snaps to 0 the moment the sun disc leaves the viewport border).
+    // Smooth angular + wide off-screen UV falloff matching Java Sector0AtmosphereBridge.
+    // When zoomed through a magnified scope, forward_dot stays high (>0.92) even when UV clips past
+    // the narrow viewport border — blend toward forward_dot so shafts stay active inside optics!
     let edge = uv.into_iter().map(|x| x.min(1. - x)).fold(1., f32::min);
-    let view_falloff = smooth((forward_dot - 0.08) / 0.54) * smooth((edge + 0.78) / 0.90);
+    let angular = smooth((forward_dot - 0.08) / 0.54);
+    let uv_falloff = smooth((edge + 0.78) / 0.90).max(smooth((forward_dot - 0.88) / 0.10));
+    let view_falloff = angular * uv_falloff;
     view_falloff
         * smooth(elevation / 0.16)
         * (1. - 0.55 * smooth(elevation))

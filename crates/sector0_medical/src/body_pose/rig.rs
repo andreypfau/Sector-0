@@ -75,6 +75,7 @@ pub struct BaseMotion {
     pub progress: f32,
     pub ledge: Option<Vec3>,
     pub free_hand: Option<Vec3>,
+    pub free_hand_force_raise: bool,
     pub airborne: f32,
     pub vy_mps: f32,
     pub landing_01: f32,
@@ -527,7 +528,12 @@ fn unarmed(p: BaseMotion, slim: bool) -> Frames {
     let mut body = body_pose(p);
     let neck = body[2].w_axis.truncate();
     let raise = if p.free_hand.is_some() {
-        (1. - ease((-p.pitch - 0.12) / 0.88)) * (1. - p.prone)
+        let pitch_keep = if p.free_hand_force_raise {
+            1.
+        } else {
+            1. - ease((-p.pitch - 0.12) / 0.88)
+        };
+        pitch_keep * (1. - p.prone)
     } else {
         0.
     };

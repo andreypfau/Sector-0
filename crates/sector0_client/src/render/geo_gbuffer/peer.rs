@@ -84,6 +84,7 @@ pub(super) struct Pose {
     pub dressings: [u8; 7],
     /// Camera-relative rest target in model space, only for the free right arm.
     pub free_hand: Option<glam::Vec3>,
+    pub free_hand_force_raise: bool,
     pub ads: f32,
     pub crouch: f32,
     pub prone: f32,

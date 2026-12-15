@@ -716,21 +716,22 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let sun_lit_gate = smoothstep(-0.18, 0.22, ndotl_raw);
     let sky_exposure = mix(0.22, 1.0, sky_light * sky_light);
     let sun_direct = u.sun_color_day.rgb
-        * mix(0.45, 1.0, ndotl)
+        * mix(0.48, 1.0, ndotl)
         * sun_lit_gate
         * sun_shadow
         * sky_exposure
-        * mix(0.32, 1.72, day_factor);
+        * mix(0.46, 1.88, day_factor);
 
-    // Hemisphere ambient with cool sky bounce and readable indoor/shaded dark-face fill.
-    let sky_bounce = mix(vec3<f32>(0.22, 0.25, 0.30), u.sky_ambient.rgb, n.y * 0.5 + 0.5);
-    let shadow_cool = mix(vec3<f32>(0.84, 0.90, 1.06), vec3<f32>(1.0), sun_shadow);
+    // Hemisphere ambient with cool sky bounce and readable dusk/night/indoor/shaded fill
+    // (avoid double-attenuating night sky_ambient that already includes sky_luma on CPU).
+    let sky_bounce = mix(vec3<f32>(0.26, 0.29, 0.35), u.sky_ambient.rgb, n.y * 0.5 + 0.5);
+    let shadow_cool = mix(vec3<f32>(0.88, 0.93, 1.06), vec3<f32>(1.0), sun_shadow);
     // Skin and native entity surfaces get diffuse daylight even when turned
     // away from the sun. Keep terrain, equipment, indoor and night contrast.
     let character = light_gb.a < 0.5 && light_gb.r < 0.5;
-    let skin_fill = select(0.0, 0.18 * sky_light * day_factor * (1.0 - sun_lit_gate * sun_shadow), character);
-    let indoor_fill = (1.0 - sky_light) * day_factor * 0.08;
-    let ambient = (sky_bounce * shadow_cool * mix(0.36, 0.56, sky_light) * mix(0.35, 1.0, day_factor)
+    let skin_fill = select(0.0, 0.20 * sky_light * day_factor * (1.0 - sun_lit_gate * sun_shadow), character);
+    let indoor_fill = (1.0 - sky_light) * (0.06 + 0.08 * day_factor);
+    let ambient = (sky_bounce * shadow_cool * mix(0.50, 0.74, sky_light) * mix(0.62, 1.0, day_factor)
         + vec3<f32>(indoor_fill)) * ao
         + vec3<f32>(skin_fill);
 

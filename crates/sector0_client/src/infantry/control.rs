@@ -33,7 +33,7 @@ use sector0_protocol::messages::{
 use sector0_protocol::{ClientMessage, ServerMessage};
 use sector0_weapons::{
     HOLD_BREATH_EXHAUST_S, HOLD_BREATH_MAX_S, OBSTRUCTION_SPAN_M, PlayerStance, TacticalMode,
-    compute_obstruction_01, is_obstruction_fire_blocked,
+    compute_obstruction_01,
 };
 
 use super::item_use::{Kind, Use};
@@ -699,7 +699,7 @@ pub fn poll_infantry_controls(
                 let clip = catalog.reload_duration(&ws.weapon_id, inf.reload_is_empty);
                 let time_left = f32::from(ws.reload_remaining_ms) * 0.001;
                 inf.reload_playback_rate = if time_left >= 0.4 {
-                    (clip / time_left).clamp(0.75, 1.25)
+                    (clip / time_left).clamp(0.42, 1.25)
                 } else {
                     1.
                 };
@@ -857,6 +857,34 @@ pub fn poll_infantry_controls(
         inf.roll_facing = None;
         inf.melee_elapsed_s = None;
     }
+    // Sync detailed limb-injury/pain modifiers into InfantryControlState for camera, sway, recoil & ADS.
+    if let Some(det) = local_id.and_then(|pid| world_state.player_medical_detailed.get(&pid)) {
+        let eff_pain = if det.effective_pain_01.is_finite() {
+            det.effective_pain_01.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let pk_suppressed = det.painkiller_strength >= 0.70 || det.adrenaline_s > 0.0;
+        if !pk_suppressed && eff_pain - inf.med_eff_pain_01 >= 0.14 {
+            inf.med_pain_wince_deg = (inf.med_pain_wince_deg + 3.2 * eff_pain).min(4.8);
+        }
+        inf.med_eff_pain_01 = eff_pain;
+        inf.med_pk_suppressed = pk_suppressed;
+        inf.med_limp_mode = det.limp_mode;
+        inf.med_impaired_arm_flags = det.weapon_mods.impaired_arm_flags;
+        inf.med_aim_sway_mult = if det.weapon_mods.aim_sway_mult.is_finite() {
+            det.weapon_mods.aim_sway_mult.clamp(1.0, 4.0)
+        } else {
+            1.0
+        };
+    } else {
+        inf.med_eff_pain_01 = 0.0;
+        inf.med_pk_suppressed = false;
+        inf.med_limp_mode = 0;
+        inf.med_impaired_arm_flags = 0;
+        inf.med_aim_sway_mult = 1.0;
+    }
+    inf.med_pain_wince_deg *= (-8.5 * dt).exp();
     if local_dead
         && (keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::Space))
         && let Some(mut conn) = world.connections.iter_mut().next()
@@ -1110,7 +1138,7 @@ pub fn poll_infantry_controls(
         }
         if inf.syringe_dose_units != prev {
             sound_requests.write(PlaySoundRequest {
-                relative_path: "weapon/fire_selector_click.ogg".to_owned(),
+                relative_path: "med/fx/syringe_dial_tick.ogg".to_owned(),
             });
         }
     }
@@ -1375,7 +1403,6 @@ pub fn poll_infantry_controls(
             && active_ws.is_some()
             && !reloading
             && !bolt_cycling_break_scope
-            && !is_obstruction_fire_blocked(inf.obstruction_01)
             && inf.parkour.is_none()
             && inf.roll.is_none()
             && buttons.pressed(MouseButton::Right)
@@ -1384,18 +1411,30 @@ pub fn poll_infantry_controls(
     if want_ads || (interactive && buttons.pressed(MouseButton::Left)) || inf.parkour.is_some() {
         inf.inspect_elapsed_s = None;
     }
+    let det_med = local_id.and_then(|pid| world_state.player_medical_detailed.get(&pid));
+    let arm_ads_mult = det_med
+        .map(|d| d.weapon_mods.ads_speed_mult)
+        .filter(|v| v.is_finite())
+        .unwrap_or(1.0)
+        .clamp(0.35, 1.0);
     let ads_dur = active_ws
         .as_ref()
         .and_then(|ws| catalog.attachment_def(&ws.equipped_attachments[0]))
         .map(|a| (0.22 * a.ads_time_mult).max(0.10))
-        .unwrap_or(0.22);
+        .unwrap_or(0.22)
+        / arm_ads_mult;
     if want_ads {
         inf.ads_progress_01 = (inf.ads_progress_01 + dt / ads_dur).min(1.0);
     } else {
         inf.ads_progress_01 = (inf.ads_progress_01 - dt * 1.3 / ads_dur).max(0.0);
     }
 
-    // Hold breath (`LCtrl` while ADS).
+    // Hold breath (`LCtrl` while ADS; shortened when arms are fractured/blacked out).
+    let hold_breath_limit_s = match inf.med_impaired_arm_flags.count_ones() {
+        0 => HOLD_BREATH_MAX_S,
+        1 => HOLD_BREATH_MAX_S * 0.50,
+        _ => HOLD_BREATH_MAX_S * 0.25,
+    };
     let want_breath =
         interactive && inf.ads_progress_01 > 0.7 && keys.pressed(KeyCode::ControlLeft);
     if inf.hold_breath_exhaust_s > 0.0 {
@@ -1403,7 +1442,7 @@ pub fn poll_infantry_controls(
         inf.hold_breath_active = false;
     } else if want_breath {
         inf.hold_breath_s += dt;
-        if inf.hold_breath_s >= HOLD_BREATH_MAX_S {
+        if inf.hold_breath_s >= hold_breath_limit_s {
             inf.hold_breath_s = 0.0;
             inf.hold_breath_exhaust_s = HOLD_BREATH_EXHAUST_S;
             inf.hold_breath_active = false;
@@ -1939,7 +1978,6 @@ pub fn poll_infantry_controls(
                 && inf.draw_elapsed_s >= 0.70
                 && !reloading
                 && !server_crawling
-                && !is_obstruction_fire_blocked(inf.obstruction_01)
                 && let Some((ptf, _)) = player_info
             {
                 if ws.chamber_ammo_id == 0 {
@@ -1964,7 +2002,16 @@ pub fn poll_infantry_controls(
                         ptf.translation.y + 1.62 + f64::from(inf.smooth_eye_offset_m),
                         ptf.translation.z,
                     );
-                    let muzzle = eye + (dir * 0.65).as_dvec3();
+                    // Retract muzzle safely from any tight center-ray wall hit so corner-peeking
+                    // and firing while pressed up against cover pass server anti-cheat cleanly.
+                    let muzzle_dist = world
+                        .columns
+                        .as_deref()
+                        .zip(world.blocks.as_deref())
+                        .and_then(|(cols, blks)| raycast_solid_voxels(eye, dir, 0.65, cols, blks))
+                        .map(|hit| ((hit.distance(eye) as f32) - 0.04).clamp(0.05, 0.65))
+                        .unwrap_or(0.65);
+                    let muzzle = eye + (dir * muzzle_dist).as_dvec3();
                     let _ = send_sector0_client_message(
                         &mut conn,
                         &ClientMessage::WeaponFireRequest(WeaponFireRequestMsg {
@@ -1978,7 +2025,12 @@ pub fn poll_infantry_controls(
                     );
                     let suppressed = !ws.equipped_attachments[1].is_empty()
                         && ws.equipped_attachments[1].contains("supp");
-                    inf.trigger_recoil_kick_ex(&ws.weapon_id, &catalog, 1.0, suppressed);
+                    let arm_recoil_mult = det_med
+                        .map(|d| d.weapon_mods.recoil_mult)
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(1.0)
+                        .clamp(1.0, 2.5);
+                    inf.trigger_recoil_kick_ex(&ws.weapon_id, &catalog, arm_recoil_mult, suppressed);
                     if catalog.is_bolt_action(&ws.weapon_id)
                         && (ws.mag_count > 0 || ws.chamber_ammo_id != 0)
                     {
@@ -2045,7 +2097,7 @@ pub fn sync_infantry_visuals_and_fx(
     vehicle_ctrl: Res<VehicleControlState>,
     world_state: Res<Sector0ClientWorldState>,
     catalog: Res<ClientWeaponCatalog>,
-    inf: Res<InfantryControlState>,
+    mut inf: ResMut<InfantryControlState>,
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
     joined: Query<&JoinedGame>,
@@ -2055,13 +2107,12 @@ pub fn sync_infantry_visuals_and_fx(
     mut render_cfg: ResMut<Sector0RenderConfig>,
     mut hud_vis: Option<ResMut<HudVisibility>>,
     live_muzzle: Option<Res<crate::render::viewmodel_pass::LiveMuzzlePoseShare>>,
-    mut hid_crosshair: Local<bool>,
     mut owned_nvg: Local<bool>,
 ) {
     if vehicle_ctrl.is_seated() {
         lights.infantry_flashlight = None;
         render_cfg.scope_dof_strength = 0.0;
-        *hid_crosshair = false;
+        inf.crosshair_hidden_by_infantry = false;
         *owned_nvg = false;
         return;
     }
@@ -2073,15 +2124,16 @@ pub fn sync_infantry_visuals_and_fx(
     let first_person = camera
         .as_deref()
         .is_none_or(|m| *m == CameraMode::FirstPerson);
-    let active_ws = active_weapon_state(&world_state, &inf);
+    let has_active_ws = active_weapon_state(&world_state, &inf).is_some();
     if let Some(vis) = hud_vis.as_mut() {
         let hide = inf.med_inspect_open
-            || (first_person && (active_ws.is_some() || inf.ads_progress_01 > 0.35))
+            || (first_person && (has_active_ws || inf.ads_progress_01 > 0.35))
             || local_id.is_some_and(|id| world_state.medical_pose(id).is_some());
         let mut next = **vis;
-        update_crosshair(&mut next, &mut hid_crosshair, hide);
+        update_crosshair(&mut next, &mut inf.crosshair_hidden_by_infantry, hide);
         vis.set_if_neq(next);
     }
+    let active_ws = active_weapon_state(&world_state, &inf);
 
     let live_muzzle_pose = if first_person {
         live_muzzle
@@ -2591,8 +2643,18 @@ pub fn handle_infantry_server_events(
                 }
             }
             ServerMessage::GrenadeEvent(g) if g.event_kind == 4 => {
-                // Frag detonation!
+                // Frag detonation! Clear cooking state if the local player's hand grenade detonated.
                 vfx.spawn_explosion(g.pos, 3.2, Some(&mut lights), Some(&mut decals));
+                if joined
+                    .iter()
+                    .any(|j| u32::try_from(j.player_id).ok() == Some(g.thrower_entity_id))
+                    && (inf.grenade_pin_pulled || inf.grenade_cooking)
+                {
+                    inf.grenade_pin_pulled = false;
+                    inf.grenade_cooking = false;
+                    inf.grenade_held_id = None;
+                    inf.grenade_slot = None;
+                }
             }
             ServerMessage::GrenadeEvent(g) if g.event_kind == 6 => {
                 if inf.grenade_pin_pulled && !inf.grenade_cooking {
@@ -3364,9 +3426,19 @@ pub fn apply_infantry_camera_effects(
             + step_pitch
             + (25. - pitch).clamp(0., 25.) * brace
             + treat_pitch;
-        let extra_roll_rad =
-            (pk_roll + inf.flinch_roll_deg + step_roll + inf.recoil.camera_shock_roll_deg * 1.35)
-                .to_radians();
+        let downed_roll_deg = joined
+            .iter()
+            .next()
+            .and_then(|j| u32::try_from(j.player_id).ok())
+            .and_then(|id| world_state.player_medical.get(&id))
+            .filter(|m| m.life_state == LifeStateKind::Downed)
+            .map_or(0.0, |_| -9.5);
+        let extra_roll_rad = (pk_roll
+            + inf.flinch_roll_deg
+            + step_roll
+            + downed_roll_deg
+            + inf.recoil.camera_shock_roll_deg * 1.35)
+            .to_radians();
         if extra_pitch.abs() > 1e-3
             || extra_roll_rad.abs() > 1e-4
             || d_pitch.abs() > 1e-4

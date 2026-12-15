@@ -170,12 +170,29 @@ pub(super) fn animate(
     };
     let dead = super::fall::dead(&world, id);
     let held = active_weapon_state(&world, &inf).filter(|w| !w.weapon_id.is_empty());
-    let device = uav.as_deref().and_then(|u| u.held_display);
+    let device = uav
+        .as_deref()
+        .and_then(|u| u.held_display)
+        .or_else(|| {
+            if inf.grenade_pin_pulled || inf.grenade_cooking || inf.grenade_throw_anim_s > 0.0 {
+                inf.grenade_held_id
+                    .as_deref()
+                    .and_then(crate::tactical::presentation::Device::for_id)
+            } else {
+                None
+            }
+        });
     let treatment_ns = crate::protocol_bridge::monotonic_now_ns();
     let treatment = super::medicine::for_entity(&world, id, treatment_ns);
     let balance = super::fall::Stumble::state(&world, id);
     let impaired = balance.0 != 0 || body.stumble.active();
-    let native_item = !impaired
+    let first_person = camera
+        .as_deref()
+        .is_none_or(|m| *m == CameraMode::FirstPerson);
+    // Only fall back to mcrs's native body in 3P when holding vanilla Minecraft items;
+    // in 1P keep the player's real hand/arm active so vanilla items & block interactions still show & swing the hand!
+    let native_item = !first_person
+        && !impaired
         && treatment.is_none()
         && equipment.is_some_and(|e| *e != Default::default())
         && held.is_none()
@@ -539,16 +556,16 @@ pub(super) fn extract(
             let swing = pose.moving * pose.phase.sin();
             let lift = pose.moving * (2. * pose.phase).cos();
             let rest = Vec3::new(
-                0.312 + 0.028 * swing,
-                -0.254 + 0.022 * lift + 0.014 * swing,
-                -0.388 - 0.030 * swing,
+                0.285 + 0.028 * swing,
+                -0.212 + 0.022 * lift + 0.014 * swing,
+                -0.372 - 0.030 * swing,
             );
             // The hand comes forward and inward on the leading step. Let
             // the elbow trail it, with a small lag in the vertical arc.
             let lead = pose.moving * (pose.phase - 0.32).sin();
-            let (punch, air_hand) = main
+            let (punch, air_hand, swinging) = main
                 .get_resource::<InfantryControlState>()
-                .map_or((Vec3::ZERO, Vec3::ZERO), |inf| {
+                .map_or((Vec3::ZERO, Vec3::ZERO, false), |inf| {
                     let p = crate::infantry::world_interact::punch_swing_offset(inf.punch_swing_s);
                     let fall_lift = ((-inf.vy_mps - 1.0) / 12.0).clamp(0.0, 1.0) * inf.air_blend_01;
                     let sway_x = (-inf.sway_lag_yaw_deg * 0.0032).clamp(-0.04, 0.04);
@@ -561,7 +578,7 @@ pub(super) fn extract(
                             + 0.085 * fall_lift,
                         -0.04 * fall_lift,
                     );
-                    (p, a)
+                    (p, a, inf.punch_swing_s > 0.0)
                 });
             #[allow(clippy::approx_constant)]
             let rest = rest.lerp(
@@ -572,10 +589,15 @@ pub(super) fn extract(
                 ),
                 run,
             ) + punch + air_hand;
+            let hand_pitch = if swinging {
+                pose.pitch.clamp(-1.05, 1.05)
+            } else {
+                pose.pitch.clamp(-0.4, 0.6)
+            };
             draw.pose.free_hand = Some(
-                Vec3::new(0., eye, -rear)
-                    + Quat::from_rotation_x(pose.pitch.clamp(-0.4, 0.6)) * rest,
+                Vec3::new(0., eye, -rear) + Quat::from_rotation_x(hand_pitch) * rest,
             );
+            draw.pose.free_hand_force_raise = swinging;
         }
         draw.pos =
             (body.pos + (Quat::from_rotation_y(body.yaw) * Vec3::Z * rear).as_dvec3()).to_array();

@@ -104,9 +104,13 @@ impl FootHud {
         yaw: f32,
     ) -> Option<Self> {
         let t = &st.tactical;
+        let crosshair_only_hidden = main
+            .get_resource::<crate::infantry::state::InfantryControlState>()
+            .is_some_and(|i| i.crosshair_hidden_by_infantry);
         if st.is_spectator
             || st.infantry_med_inspect_open
             || (main.get_resource::<HudVisibility>() == Some(&HudVisibility::Hidden)
+                && !crosshair_only_hidden
                 && st.infantry_ads_progress <= 0.35)
             || main
                 .get_resource::<ScreenStack>()

@@ -35,10 +35,11 @@ use sector0_protocol::messages::{
     PlayerMovementEventMsg,
 };
 
-use crate::audio::PlaySoundRequest;
+use crate::audio::{PlaySoundRequest, SpatialSound};
 use crate::infantry::control::active_weapon_state;
 use crate::infantry::state::InfantryControlState;
 use crate::protocol_bridge::{Sector0ClientWorldState, send_sector0_client_message};
+use crate::render::vfx_pass::{Particle, ParticleKind, Sector0VfxPool};
 use crate::tactical::artillery::ArtilleryMapState;
 use crate::tactical::gear_ui::GearUiState;
 use crate::tactical::radio_ew::RadioEwState;
@@ -340,6 +341,82 @@ pub(crate) fn punch_swing_offset(remaining_s: f32) -> glam::Vec3 {
     )
 }
 
+fn block_debris_color(block_name: &str) -> [f32; 3] {
+    if block_name.contains("glass") || block_name.contains("ice") {
+        [0.78, 0.88, 0.94]
+    } else if block_name.contains("grass") || block_name.contains("leaves") || block_name.contains("moss") {
+        [0.34, 0.52, 0.22]
+    } else if block_name.contains("dirt") || block_name.contains("mud") || block_name.contains("podzol") {
+        [0.44, 0.31, 0.20]
+    } else if block_name.contains("sand") && !block_name.contains("sandstone") {
+        [0.82, 0.76, 0.56]
+    } else if block_name.contains("snow") {
+        [0.90, 0.93, 0.96]
+    } else if block_name.contains("brick") {
+        [0.58, 0.27, 0.22]
+    } else if block_name.contains("wood")
+        || block_name.contains("planks")
+        || block_name.contains("log")
+        || block_name.contains("oak")
+        || block_name.contains("spruce")
+        || block_name.contains("birch")
+    {
+        [0.56, 0.42, 0.25]
+    } else if block_name.contains("iron") || block_name.contains("metal") || block_name.contains("copper") {
+        [0.64, 0.66, 0.70]
+    } else {
+        [0.50, 0.51, 0.53]
+    }
+}
+
+fn spawn_block_break_particles(
+    vfx: &mut Sector0VfxPool,
+    pos: BlockPos,
+    block_name: &str,
+    count: usize,
+    seed: u32,
+) {
+    let base_col = block_debris_color(block_name);
+    let center = [
+        f64::from(pos.x) + 0.5,
+        f64::from(pos.y) + 0.5,
+        f64::from(pos.z) + 0.5,
+    ];
+    for i in 0..count {
+        let mut h = seed
+            .wrapping_add((i as u32).wrapping_mul(0x9E37_79B9))
+            .wrapping_mul(0x85EB_CA6B);
+        h ^= h >> 13;
+        let rx = ((h & 0xFF) as f32 / 255.0) - 0.5;
+        let ry = (((h >> 8) & 0xFF) as f32 / 255.0) - 0.5;
+        let rz = (((h >> 16) & 0xFF) as f32 / 255.0) - 0.5;
+        let shade = 0.80 + (((h >> 24) & 0x3F) as f32 / 63.0) * 0.35;
+        vfx.push(Particle {
+            pos_world: [
+                center[0] + f64::from(rx * 0.76),
+                center[1] + f64::from(ry * 0.76),
+                center[2] + f64::from(rz * 0.76),
+            ],
+            vel: [rx * 3.4, 1.3 + (ry + 0.5) * 2.4, rz * 3.4],
+            size: 0.08 + (((h >> 20) & 0xF) as f32 / 15.0) * 0.07,
+            grow_rate: -0.08,
+            color_hdr: [
+                (base_col[0] * shade).min(1.0),
+                (base_col[1] * shade).min(1.0),
+                (base_col[2] * shade).min(1.0),
+            ],
+            alpha: 0.96,
+            kind: ParticleKind::VoxelClod,
+            rot_rad: rx * 6.0,
+            gravity: 11.5,
+            drag: 1.4,
+            age: 0.0,
+            lifetime: 0.34 + (((h >> 12) & 0xF) as f32 / 15.0) * 0.28,
+            soft_fade: 0.16,
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn poll_world_block_interact(
     time: Res<Time>,
@@ -355,6 +432,7 @@ pub(crate) fn poll_world_block_interact(
     target_q: Query<&FrameTarget, With<Player>>,
     mut connections: Query<&mut ClientConnection>,
     mut sound_requests: MessageWriter<PlaySoundRequest>,
+    mut spatial: MessageWriter<SpatialSound>,
 ) {
     let dt = time.delta_secs().clamp(0.0, 0.25);
     state.use_repeat_s = (state.use_repeat_s - dt).max(0.0);
@@ -477,6 +555,24 @@ pub(crate) fn poll_world_block_interact(
                 sequence: VarInt(seq),
             });
             inf.punch_swing_s = PUNCH_SWING_DUR_S;
+            if !target_is_interactive {
+                let block_name = columns
+                    .as_deref()
+                    .zip(blocks.as_deref())
+                    .and_then(|(cols, blks)| {
+                        let st = cols.block(hit.pos).ok()?;
+                        Some(blks.owner(st)?.identifier.path())
+                    })
+                    .unwrap_or("stone");
+                let seed = time.elapsed().subsec_nanos();
+                spatial.write(SpatialSound {
+                    npc_fall: None,
+                    clip: crate::audio::steps::block_sound_clip(block_name, seed),
+                    pos: glam::DVec3::new(hit.point.x, hit.point.y, hit.point.z),
+                    gain: 0.56,
+                    rate: 0.92,
+                });
+            }
             let _ = send_sector0_client_message(
                 &mut conn,
                 &ClientMessage::PlayerMovementEvent(PlayerMovementEventMsg {
@@ -503,6 +599,8 @@ pub(crate) fn tick_world_block_breaking(
     player_q: Query<(&PhysicsTransform, Option<&LocalMotion>, &PlayerGameMode), With<Player>>,
     targets: Query<Targets, (Without<Player>, Without<HostEntity>)>,
     mut connections: Query<&mut ClientConnection>,
+    mut vfx: ResMut<Sector0VfxPool>,
+    mut spatial: MessageWriter<SpatialSound>,
 ) {
     state.dig_cooldown_ticks = state.dig_cooldown_ticks.saturating_sub(1);
     let presses = std::mem::take(&mut state.latched_attack_presses);
@@ -599,6 +697,10 @@ pub(crate) fn tick_world_block_breaking(
         if !fire_break {
             return;
         }
+        let broken_name = blocks
+            .0
+            .owner(block_state)
+            .map_or("stone", |o| o.identifier.path());
         let seq = predictions
             .as_deref_mut()
             .map_or(0, BlockPredictions::next_sequence);
@@ -608,6 +710,22 @@ pub(crate) fn tick_world_block_breaking(
         {
             pred.record(seq, hit.pos, replaced);
         }
+        let seed = (hit.pos.x as u32)
+            .wrapping_mul(73856093)
+            ^ (hit.pos.y as u32).wrapping_mul(19349663)
+            ^ (hit.pos.z as u32).wrapping_mul(83492791);
+        spawn_block_break_particles(&mut vfx, hit.pos, broken_name, 14, seed);
+        spatial.write(SpatialSound {
+            npc_fall: None,
+            clip: crate::audio::steps::block_sound_clip(broken_name, seed),
+            pos: glam::DVec3::new(
+                f64::from(hit.pos.x) + 0.5,
+                f64::from(hit.pos.y) + 0.5,
+                f64::from(hit.pos.z) + 0.5,
+            ),
+            gain: 0.72,
+            rate: 0.88,
+        });
         if let Some(mut conn) = connections.iter_mut().next() {
             let _ = conn.write_packet_fallible(&ServerboundPlayerAction {
                 action: PlayerAction::StartDestroyBlock,
@@ -681,7 +799,24 @@ pub(crate) fn tick_world_block_breaking(
             });
             let _ = conn.write_packet_fallible(&ServerboundPunch);
         }
+        let broken_name = blocks
+            .0
+            .owner(block_state)
+            .map_or("stone", |o| o.identifier.path());
         if rate >= 1.0 {
+            let seed = (hit.pos.x as u32).wrapping_mul(73856093) ^ (hit.pos.z as u32).wrapping_mul(83492791);
+            spawn_block_break_particles(&mut vfx, hit.pos, broken_name, 12, seed);
+            spatial.write(SpatialSound {
+                npc_fall: None,
+                clip: crate::audio::steps::block_sound_clip(broken_name, seed),
+                pos: glam::DVec3::new(
+                    f64::from(hit.pos.x) + 0.5,
+                    f64::from(hit.pos.y) + 0.5,
+                    f64::from(hit.pos.z) + 0.5,
+                ),
+                gain: 0.68,
+                rate: 0.90,
+            });
             inf.punch_swing_s = PUNCH_SWING_DUR_S;
             state.dig_active = None;
             state.dig_progress = 0.0;
@@ -695,9 +830,22 @@ pub(crate) fn tick_world_block_breaking(
     }
 
     state.dig_progress += rate;
+    let mining_name = blocks
+        .0
+        .owner(block_state)
+        .map_or("stone", |o| o.identifier.path());
 
     if state.dig_swing_ticks.is_multiple_of(5) {
         inf.punch_swing_s = PUNCH_SWING_DUR_S;
+        let seed = u32::from(state.dig_swing_ticks).wrapping_mul(2654435761) ^ (hit.pos.x as u32);
+        spawn_block_break_particles(&mut vfx, hit.pos, mining_name, 4, seed);
+        spatial.write(SpatialSound {
+            npc_fall: None,
+            clip: crate::audio::steps::block_sound_clip(mining_name, seed),
+            pos: glam::DVec3::new(hit.point.x, hit.point.y, hit.point.z),
+            gain: 0.34,
+            rate: 1.08,
+        });
         if let Some(mut conn) = connections.iter_mut().next() {
             let _ = conn.write_packet_fallible(&ServerboundPunch);
             let _ = send_sector0_client_message(
@@ -723,6 +871,19 @@ pub(crate) fn tick_world_block_breaking(
         {
             pred.record(seq, hit.pos, replaced);
         }
+        let seed = (hit.pos.x as u32).wrapping_mul(73856093) ^ (hit.pos.y as u32).wrapping_mul(19349663);
+        spawn_block_break_particles(&mut vfx, hit.pos, mining_name, 14, seed);
+        spatial.write(SpatialSound {
+            npc_fall: None,
+            clip: crate::audio::steps::block_sound_clip(mining_name, seed),
+            pos: glam::DVec3::new(
+                f64::from(hit.pos.x) + 0.5,
+                f64::from(hit.pos.y) + 0.5,
+                f64::from(hit.pos.z) + 0.5,
+            ),
+            gain: 0.72,
+            rate: 0.88,
+        });
         if let Some(mut conn) = connections.iter_mut().next() {
             let _ = conn.write_packet_fallible(&ServerboundPlayerAction {
                 action: PlayerAction::StopDestroyBlock,

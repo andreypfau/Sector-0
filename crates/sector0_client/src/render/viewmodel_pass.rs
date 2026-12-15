@@ -826,7 +826,18 @@ pub(super) fn extract_viewmodel_state(
     let current = active_weapon_state(world, inf);
     let desired = main
         .get_resource::<UavControlState>()
-        .and_then(|u| u.held_display);
+        .and_then(|u| u.held_display)
+        .or_else(|| {
+            // Server consumes a 1-count grenade stack as soon as cooking starts (LMB+RMB) or on
+            // throw release; keep rendering from `inf.grenade_held_id` so the live grenade never vanishes!
+            if inf.grenade_pin_pulled || inf.grenade_cooking || inf.grenade_throw_anim_s > 0.0 {
+                inf.grenade_held_id
+                    .as_deref()
+                    .and_then(crate::tactical::presentation::Device::for_id)
+            } else {
+                None
+            }
+        });
     carry.advance(desired, None, frame_dt);
     if let Some((_, progress)) = main
         .get_resource::<UavControlState>()
@@ -1510,7 +1521,9 @@ fn create_viewmodel_pipelines(
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
             front_face: wgpu::FrontFace::Ccw,
-            cull_mode: Some(wgpu::Face::Back),
+            // Render viewmodel shells double-sided so scope-cut front barrels and tight sprint poses
+            // never expose hollow backface-culled interiors.
+            cull_mode: None,
             ..Default::default()
         },
         depth_stencil: Some(wgpu::DepthStencilState {
@@ -1792,6 +1805,7 @@ fn resolve_body_anchored_shoulders(
     default_l: Vec3,
     body_shoulders_cam: Option<[Vec3; 2]>,
     base_world_fov_deg: f32,
+    look_pitch_deg: f32,
     ads_t: f32,
     prone_t: f32,
     cust_t: f32,
@@ -1807,9 +1821,17 @@ fn resolve_body_anchored_shoulders(
     let Some([real_r, real_l]) = body_shoulders_cam else {
         return (default_r, default_l, inv_fov_ratio);
     };
+    // Only anchor shoulders to the visible 1P torso when looking downward (`look_pitch_deg > 10`).
+    // Pitching upward puts behind-camera torso shoulders above eye level and stretches sleeves near
+    // the viewport edge (e.g. holding the FPV controller toward the sky).
+    let pitch_down = ((look_pitch_deg - 10.0) / 26.0).clamp(0.0, 1.0);
+    let pitch_w = pitch_down * pitch_down * (3.0 - 2.0 * pitch_down);
     let ads_c = ads_t.clamp(0.0, 1.0);
     let ads_s = ads_c * ads_c * (3.0 - 2.0 * ads_c);
-    let body_blend = (1.0 - ads_s) * (1.0 - prone_t.clamp(0.0, 1.0)) * (1.0 - cust_t.clamp(0.0, 1.0));
+    let body_blend = pitch_w
+        * (1.0 - ads_s)
+        * (1.0 - prone_t.clamp(0.0, 1.0))
+        * (1.0 - cust_t.clamp(0.0, 1.0));
     if body_blend <= 0.001 {
         return (default_r, default_l, inv_fov_ratio);
     }
@@ -2051,6 +2073,7 @@ fn first_person_arms(
         default_l_shoulder,
         body_shoulders_cam,
         base_world_fov_deg,
+        look_pitch_deg,
         ads,
         prone_t,
         cust_t,
@@ -2383,6 +2406,39 @@ fn draw_viewmodel_1p(
     let weapon_model = item_pose.map_or(weapon_model, |p| p.0);
     let active_model = gpu.meshes.get(&wkey).and_then(|o| o.as_ref());
     let weapon_baked = active_model.and_then(|m| m.baked.as_ref());
+    // Near-plane safety push (Java WeaponWorldRenderer.computeNearPlaneSafePosZDelta parity):
+    // during sprint/bob/landing/recoil, keep rear receiver/stock/top-cover vertices safely in front
+    // of the -0.03 m viewmodel near plane when inside the viewport so the camera never clips into the stock.
+    let weapon_model = if item_pose.is_none()
+        && radio.is_none()
+        && tray.is_none()
+        && bench.is_none()
+        && let Some(baked) = weapon_baked
+    {
+        let mut worst_z = f32::NEG_INFINITY;
+        for bname in ["receiver", "top_cover", "stock", "bolt_carrier", "optic_mount"] {
+            if let Some(&bidx) = baked.bone_by_name.get(bname) {
+                for v in baked.vertices.iter().step_by(3) {
+                    if v.bone_idx as usize != bidx {
+                        continue;
+                    }
+                    let cp = weapon_model.transform_point3(Vec3::from_array(v.pos));
+                    let depth = (-cp.z).max(0.03);
+                    if cp.z > -0.055 && (cp.x / depth).abs() < 1.35 && (cp.y / depth).abs() < 1.05 {
+                        worst_z = worst_z.max(cp.z);
+                    }
+                }
+            }
+        }
+        if worst_z > -0.055 {
+            let push_z = (-0.055 - worst_z).clamp(-0.16, 0.0);
+            Mat4::from_translation(Vec3::new(0.0, 0.0, push_z)) * weapon_model
+        } else {
+            weapon_model
+        }
+    } else {
+        weapon_model
+    };
     let weapon_model = if let Some(pose) = radio {
         pose.model
     } else if let Some((t, l)) = tray {
@@ -2405,7 +2461,7 @@ fn draw_viewmodel_1p(
     let hide_thrown_grenade = extracted
         .0
         .display
-        .is_some_and(|(d, _, _, c)| d.is_grenade() && c.grenade_throw > 0.12 && c.grenade_throw < 0.64);
+        .is_some_and(|(d, _, _, c)| d.is_grenade() && c.grenade_throw > 0.01 && c.grenade_throw < 0.85);
     if !hide_thrown_grenade {
         draw_list.push((
             wkey.clone(),
@@ -2548,7 +2604,7 @@ fn draw_viewmodel_1p(
                         .filter(|v| body_idx.is_none_or(|bi| v.bone_idx as usize == bi))
                         .map(|v| v.pos[2])
                         .fold(f32::INFINITY, f32::min);
-                    min_z.is_finite().then_some(min_z)
+                    min_z.is_finite().then_some(min_z - 0.012)
                 });
                 live_scope = project_live_scope_aperture(
                     proj,
@@ -2729,6 +2785,7 @@ fn draw_viewmodel_1p(
             Vec3::new(-0.26, -0.36, 0.04),
             extracted.0.body_shoulders_cam,
             extracted.0.base_world_fov_deg,
+            extracted.0.look_pitch_deg,
             0.0,
             extracted.0.prone_t,
             0.0,
@@ -2736,7 +2793,7 @@ fn draw_viewmodel_1p(
         let ld = ((extracted.0.look_pitch_deg - 20.0) / 50.0).clamp(0.0, 1.0);
         let look_down_01 = ld * ld * (3.0 - 2.0 * ld);
         let prop_arm_scale = 1.0 + ((inv_fov_ratio * 1.18).clamp(1.0, 1.24) - 1.0) * look_down_01;
-        let arm_w = if player_slim == Some(true) { 0.046 } else { 0.052 } * prop_arm_scale;
+        let arm_w = if player_slim == Some(true) { 0.052 } else { 0.058 } * prop_arm_scale;
         // One-handed items (radio, grenades at rest, small medical/provisions/attachments)
         // only draw the right arm — left hand joins smoothly for two-handed items or grenade pin-pull/cook.
         let show_left = extracted.0.display.map_or(true, |(d, _, _, carry)| {
@@ -3615,11 +3672,16 @@ mod tests {
         let def_r = Vec3::new(0.27, -0.35, 0.06);
         let def_l = Vec3::new(-0.27, -0.36, 0.02);
         let body = [Vec3::new(0.36, -0.44, -0.22), Vec3::new(-0.36, -0.44, -0.22)];
+        // Looking downward anchors shoulders to the visible chest.
         let (r_hip, l_hip, _) =
-            resolve_body_anchored_shoulders(def_r, def_l, Some(body), 70.0, 0.0, 0.0, 0.0);
+            resolve_body_anchored_shoulders(def_r, def_l, Some(body), 70.0, 55.0, 0.0, 0.0, 0.0);
+        // Looking upward keeps lower-frame default shoulders so arms never narrow/stretch.
+        let (r_up, l_up, _) =
+            resolve_body_anchored_shoulders(def_r, def_l, Some(body), 70.0, -65.0, 0.0, 0.0, 0.0);
         let (r_ads, l_ads, _) =
-            resolve_body_anchored_shoulders(def_r, def_l, Some(body), 70.0, 1.0, 0.0, 0.0);
+            resolve_body_anchored_shoulders(def_r, def_l, Some(body), 70.0, 55.0, 1.0, 0.0, 0.0);
         assert!((r_hip - body[0]).length() < 0.02 && (l_hip - body[1]).length() < 0.02);
+        assert!((r_up - def_r).length() < 1e-4 && (l_up - def_l).length() < 1e-4);
         assert!((r_ads - def_r).length() < 1e-4 && (l_ads - def_l).length() < 1e-4);
     }
 }
