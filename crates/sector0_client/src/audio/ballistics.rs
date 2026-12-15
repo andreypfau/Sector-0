@@ -341,9 +341,13 @@ pub(super) fn play_ballistic_audio(
     };
     let pose = ears.pose();
     let seated = ears.seated();
-    let conc = phys
-        .as_deref()
-        .map_or(0.0, |p| p.concussion_trauma.clamp(0.0, 1.0));
+    let conc = phys.as_deref().map_or(0.0, |p| {
+        if p.concussion_trauma.is_finite() {
+            p.concussion_trauma.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    });
     let conc_duck = 1.0 - 0.68 * conc;
     let conc_cutoff = 18_500.0 * f64::from((1.0 - 0.94 * conc).max(0.045));
     let terrain = propagation::Terrain(columns.as_deref().zip(blocks.as_deref()));
@@ -432,6 +436,7 @@ pub(super) fn play_ballistic_audio(
                 })
             };
             if let Err(err) = play_res {
+                tracing::warn!(%err, clip = ev.clip, band_idx, "failed to play ballistic audio via kira");
                 metrics.last_error = Some(err);
             } else {
                 metrics.sounds_played_total = metrics.sounds_played_total.saturating_add(1);

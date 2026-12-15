@@ -2364,7 +2364,7 @@ fn handle_weapon_fire_request(
     runtime.active_weapon_nonce = persist_nonce;
     runtime.last_held_weapon_nonce = persist_nonce;
     runtime.heat_01 = fired.heat_01;
-    runtime.last_shot_ms = now_ms;
+    runtime.last_shot_ms = weapon.last_shot_ms;
     runtime.last_held_weapon_id = weapon.weapon_id.clone();
 
     if let Some(table_ref) = table

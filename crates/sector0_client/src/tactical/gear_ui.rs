@@ -385,6 +385,7 @@ pub fn poll_gear_ui_controls(
     mut connections: Query<&mut ClientConnection>,
     mut gear_ui: ResMut<GearUiState>,
     mut sound_requests: MessageWriter<PlaySoundRequest>,
+    mut cues: MessageWriter<crate::audio::InterfaceCue>,
 ) {
     if joined.is_empty() {
         gear_ui.pending = None;
@@ -455,8 +456,10 @@ pub fn poll_gear_ui_controls(
             {
                 t.confirmed(req.next);
             }
-            sound_requests.write(PlaySoundRequest {
-                relative_path: "uav/drop_servo_click.ogg".to_owned(),
+            cues.write(crate::audio::InterfaceCue {
+                clip: "uav/drop_servo_click.ogg",
+                gain: 0.22,
+                rate: 1.05,
             });
         } else if time.elapsed_secs() > req.until {
             gear_ui.pending = None;

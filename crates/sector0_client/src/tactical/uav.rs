@@ -1813,6 +1813,9 @@ pub fn sample_qa_uav_preview(
 pub fn handle_uav_server_events(
     mut events: MessageReader<Sector0ServerEvent>,
     mut uav: ResMut<UavControlState>,
+    mut last_vel: Local<std::collections::HashMap<u32, (glam::Vec3, u8)>>,
+    mut cues: Option<MessageWriter<InterfaceCue>>,
+    mut spatial: Option<MessageWriter<crate::audio::SpatialSound>>,
 ) {
     for ev in events.read() {
         match &ev.message {
@@ -1822,14 +1825,81 @@ pub fn handle_uav_server_events(
                         uav.detach_feed();
                     }
                 } else if uav.qa.active_uav.is_none() {
+                    let newly_connected = uav.live_feed_uav_id != Some(tel.uav_id);
                     uav.live_feed_uav_id = Some(tel.uav_id);
+                    if newly_connected && let Some(ref mut c) = cues {
+                        c.write(InterfaceCue {
+                            clip: "ui/uav_launch_beep.ogg",
+                            gain: 0.34,
+                            rate: 1.0,
+                        });
+                    }
+                }
+            }
+            ServerMessage::UavStateBatch(batch) => {
+                for entry in &batch.entries {
+                    let vel = glam::Vec3::from_array(entry.vel);
+                    let phase = entry.flight_phase as u8;
+                    if let Some((prev_v, prev_phase)) = last_vel.insert(entry.uav_id, (vel, phase)) {
+                        let dv = (vel - prev_v).length();
+                        let landed_hard = prev_phase != 0 && phase == 0 && prev_v.length() >= 1.2;
+                        if dv >= 2.4 || landed_hard {
+                            let impact = dv.max(prev_v.length());
+                            let gain = ((impact - 1.0) / 8.0).clamp(0.28, 0.78);
+                            let rate = (0.86 + (impact * 0.025)).clamp(0.84, 1.18);
+                            if entry.pos.iter().all(|v| v.is_finite())
+                                && let Some(ref mut sp) = spatial
+                            {
+                                sp.write(crate::audio::SpatialSound {
+                                    npc_fall: None,
+                                    clip: "player/helmet_bump.ogg",
+                                    pos: glam::DVec3::from_array(entry.pos),
+                                    gain,
+                                    rate,
+                                });
+                            }
+                            if uav.live_feed_uav_id == Some(entry.uav_id)
+                                && let Some(ref mut c) = cues
+                            {
+                                c.write(InterfaceCue {
+                                    clip: "player/helmet_bump.ogg",
+                                    gain: (gain * 0.92).clamp(0.28, 0.74),
+                                    rate,
+                                });
+                            }
+                        }
+                    }
                 }
             }
             ServerMessage::UavDespawn(d) if uav.live_feed_uav_id == Some(d.uav_id) => {
+                last_vel.remove(&d.uav_id);
                 uav.detach_feed();
                 if d.warhead_detonated || d.reason <= 2 {
                     uav.impact_static_s = 0.65;
+                    if let Some(ref mut c) = cues {
+                        if d.warhead_detonated {
+                            c.write(InterfaceCue {
+                                clip: "grenade/frag_blast.ogg",
+                                gain: 0.76,
+                                rate: 0.94,
+                            });
+                        } else {
+                            c.write(InterfaceCue {
+                                clip: "player/helmet_bump.ogg",
+                                gain: 0.72,
+                                rate: 0.88,
+                            });
+                            c.write(InterfaceCue {
+                                clip: "ew/destroyed_sparks.ogg",
+                                gain: 0.45,
+                                rate: 1.0,
+                            });
+                        }
+                    }
                 }
+            }
+            ServerMessage::UavDespawn(d) => {
+                last_vel.remove(&d.uav_id);
             }
             _ => {}
         }
@@ -2246,8 +2316,10 @@ pub(crate) fn poll_uav_controls(
                     fiber_spool: false,
                 }),
             );
-            sound_requests.write(PlaySoundRequest {
-                relative_path: "uav/drop_servo_click.ogg".to_owned(),
+            cues.write(InterfaceCue {
+                clip: "uav/drop_servo_click.ogg",
+                gain: 0.24,
+                rate: 0.96,
             });
             return;
         }
@@ -2284,8 +2356,10 @@ pub(crate) fn poll_uav_controls(
                     fiber_spool: false,
                 }),
             );
-            sound_requests.write(PlaySoundRequest {
-                relative_path: "uav/drop_servo_click.ogg".to_owned(),
+            cues.write(InterfaceCue {
+                clip: "uav/drop_servo_click.ogg",
+                gain: 0.24,
+                rate: 0.96,
             });
             return;
         }

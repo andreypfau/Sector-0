@@ -13,9 +13,12 @@ use sector0_weapons::{PlayerStance, StanceControllerState};
 pub(super) struct Override(Option<(Entity, Pace)>);
 
 struct Pace {
-    previous: f64,
-    limited: f64,
+    previous_sneak: f64,
+    limited_sneak: f64,
+    previous_walk: f64,
+    limited_walk: f64,
     jump_delay: u8,
+    blocked_jump: bool,
 }
 
 impl Pace {
@@ -36,28 +39,63 @@ impl Pace {
         } else {
             1.
         };
-        let walk = p.attributes.movement_speed.max(f64::from(0.1_f32));
-        let previous = p.attributes.sneaking_speed;
-        let limited =
-            previous.min(f64::from(crawl) * (1. - 0.6 * 0.91) / (20. * 0.98 * walk * axis_scale));
-        p.attributes.sneaking_speed = limited;
+        let previous_walk = p.attributes.movement_speed;
+        let walk = previous_walk.max(f64::from(0.1_f32));
+        let previous_sneak = p.attributes.sneaking_speed;
+        let limited_sneak = previous_sneak
+            .min(f64::from(crawl) * (1. - 0.6 * 0.91) / (20. * 0.98 * walk * axis_scale));
+        p.attributes.sneaking_speed = limited_sneak;
         let jump_delay = p.jump_delay;
         // mcrs decrements the delay before evaluating the jump edge.
         p.jump_delay = jump_delay.max(2);
         Self {
-            previous,
-            limited,
+            previous_sneak,
+            limited_sneak,
+            previous_walk,
+            limited_walk: previous_walk,
             jump_delay,
+            blocked_jump: true,
+        }
+    }
+
+    /// Applies broken/blacked-leg movement scaling, sprint block, and both-legs jump block
+    /// matching server `clamp_impaired_player_movement` and Java `KeyboardInputMixin`.
+    fn apply_limp(motion: &mut LocalMotion, speed_mult: f32, limp_mode: u8) -> Self {
+        let p = &mut motion.0;
+        let mult = f64::from(speed_mult.clamp(0.15, 1.0));
+        let previous_walk = p.attributes.movement_speed;
+        let limited_walk = (previous_walk * mult).max(0.015);
+        p.attributes.movement_speed = limited_walk;
+        let previous_sneak = p.attributes.sneaking_speed;
+        if limp_mode > 0 || speed_mult < 0.88 {
+            p.sprint0 = false;
+            p.sprint_timer = 0;
+        }
+        let jump_delay = p.jump_delay;
+        let blocked_jump = limp_mode >= 3 || speed_mult <= 0.25;
+        if blocked_jump {
+            p.jump_delay = jump_delay.max(2);
+        }
+        Self {
+            previous_sneak,
+            limited_sneak: previous_sneak,
+            previous_walk,
+            limited_walk,
+            jump_delay,
+            blocked_jump,
         }
     }
 
     fn restore(self, motion: &mut LocalMotion) {
         let p = &mut motion.0;
         // Preserve attribute updates that arrived inside the movement tick.
-        if p.attributes.sneaking_speed == self.limited {
-            p.attributes.sneaking_speed = self.previous;
+        if p.attributes.sneaking_speed == self.limited_sneak {
+            p.attributes.sneaking_speed = self.previous_sneak;
         }
-        if self.jump_delay < 2 {
+        if p.attributes.movement_speed == self.limited_walk {
+            p.attributes.movement_speed = self.previous_walk;
+        }
+        if self.blocked_jump && self.jump_delay < 2 {
             match p.jump_delay {
                 1 => p.jump_delay = 0,
                 2 => p.jump_delay = self.jump_delay, // player loading, walk skipped
@@ -76,7 +114,7 @@ pub(super) fn prepare(
     mut player: Query<(Entity, &mut LocalMotion), With<Player>>,
     mut backup: ResMut<Override>,
 ) {
-    if state.stance != PlayerStance::Prone || state.parkour.is_some() || vehicle.is_seated() {
+    if state.parkour.is_some() || vehicle.is_seated() {
         return;
     }
     let Ok((entity, mut motion)) = player.single_mut() else {
@@ -91,15 +129,40 @@ pub(super) fn prepare(
     {
         return;
     }
-    let health = joined
+    let local_id = joined
         .iter()
         .next()
-        .and_then(|j| u32::try_from(j.player_id).ok())
-        .and_then(|id| world.player_medical.get(&id))
-        .map_or(1., |m| m.movement_speed_mult);
-    let diagonal = (keys.pressed(KeyCode::KeyW) != keys.pressed(KeyCode::KeyS))
-        && (keys.pressed(KeyCode::KeyA) != keys.pressed(KeyCode::KeyD));
-    backup.0 = Some((entity, Pace::apply(&mut motion, health, diagonal)));
+        .and_then(|j| u32::try_from(j.player_id).ok());
+    let det = local_id.and_then(|id| world.player_medical_detailed.get(&id));
+    let pk_suppressed =
+        det.is_some_and(|d| d.painkiller_strength >= 0.70 || d.adrenaline_s > 0.0);
+    let health = det
+        .map(|d| d.movement_speed_mult)
+        .or_else(|| {
+            local_id
+                .and_then(|id| world.player_medical.get(&id))
+                .map(|m| m.movement_speed_mult)
+        })
+        .unwrap_or(1.0);
+    if state.stance == PlayerStance::Prone {
+        let diagonal = (keys.pressed(KeyCode::KeyW) != keys.pressed(KeyCode::KeyS))
+            && (keys.pressed(KeyCode::KeyA) != keys.pressed(KeyCode::KeyD));
+        backup.0 = Some((entity, Pace::apply(&mut motion, health, diagonal)));
+        return;
+    }
+    let limp_mode = if pk_suppressed {
+        0
+    } else {
+        det.map_or(0, |d| d.limp_mode)
+    };
+    let effective_mult = if pk_suppressed {
+        health.max(0.88)
+    } else {
+        health
+    };
+    if limp_mode > 0 || effective_mult < 0.98 {
+        backup.0 = Some((entity, Pace::apply_limp(&mut motion, effective_mult, limp_mode)));
+    }
 }
 
 pub(super) fn finish(
@@ -144,11 +207,11 @@ mod tests {
         let mut motion = LocalMotion(Default::default());
         for health in [1., 0.75, 0.4] {
             let axis = Pace::apply(&mut motion, health, false);
-            let limit = axis.limited;
+            let limit = axis.limited_sneak;
             axis.restore(&mut motion);
             assert_eq!(motion.0.jump_delay, 0);
             let diag = Pace::apply(&mut motion, health, true);
-            assert!((limit - diag.limited * std::f64::consts::SQRT_2).abs() < 1e-6);
+            assert!((limit - diag.limited_sneak * std::f64::consts::SQRT_2).abs() < 1e-6);
             diag.restore(&mut motion);
         }
         let edit = Pace::apply(&mut motion, 0.4, false);

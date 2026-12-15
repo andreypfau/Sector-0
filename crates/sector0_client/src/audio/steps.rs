@@ -1,6 +1,6 @@
 //! Synchronise recorded contacts with the same stride that drives the visible boots.
 use super::{
-    InfantryControlState, LifeStateKind, Sector0ClientWorldState, SpatialSound,
+    InfantryControlState, InterfaceCue, LifeStateKind, Sector0ClientWorldState, SpatialSound,
     propagation::Terrain,
 };
 use crate::render::geo_gbuffer::PeerRig;
@@ -27,7 +27,7 @@ enum Surface {
 }
 
 impl Surface {
-    fn from_block(name: &str) -> Self {
+    pub(crate) fn from_block(name: &str) -> Self {
         let any = |parts: &[&str]| parts.iter().any(|part| name.contains(part));
         if name.contains("sandstone") {
             Self::Stone
@@ -86,6 +86,14 @@ impl Surface {
     }
 }
 
+pub(crate) fn block_sound_clip(block_name: &str, seed: u32) -> &'static str {
+    if block_name.contains("glass") || block_name.contains("ice") {
+        return "weapon/impact_glass.ogg";
+    }
+    let clips = Surface::from_block(block_name).clips(false);
+    clips[(seed as usize) % clips.len()]
+}
+
 #[derive(Default)]
 pub(super) struct Pace {
     previous: Option<(DVec3, f32)>,
@@ -121,6 +129,7 @@ impl Pace {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit(
     mut walkers: Local<HashMap<u32, Pace>>,
+    mut limp_step_count: Local<u32>,
     time: Res<Time>,
     clock: Option<Res<EntityClock>>,
     world: Res<Sector0ClientWorldState>,
@@ -130,6 +139,7 @@ pub(super) fn emit(
     joined: Query<&JoinedGame>,
     peers: Query<(&PeerRig, &Motion)>,
     mut sounds: MessageWriter<SpatialSound>,
+    mut cues: MessageWriter<InterfaceCue>,
 ) {
     let Some(me) = joined
         .iter()
@@ -176,6 +186,32 @@ pub(super) fn emit(
             gain,
             rate: 1.,
         });
+        if id == me
+            && stance != PlayerStance::Prone
+            && let Some(det) = world.player_medical_detailed.get(&me)
+            && det.limp_mode > 0
+            && det.painkiller_strength < 0.70
+            && det.adrenaline_s <= 0.0
+        {
+            *limp_step_count = limp_step_count.wrapping_add(1);
+            let trigger = if det.limp_mode >= 3 {
+                (*limp_step_count).is_multiple_of(2)
+            } else {
+                (*limp_step_count).is_multiple_of(3)
+            };
+            if trigger {
+                let grunt = [
+                    "med/voice/limp_step_grunt_1.ogg",
+                    "med/voice/limp_step_grunt_2.ogg",
+                    "med/voice/limp_step_grunt_3.ogg",
+                ][(*limp_step_count as usize) % 3];
+                cues.write(InterfaceCue {
+                    clip: grunt,
+                    gain: if det.limp_mode >= 3 { 0.62 } else { 0.46 },
+                    rate: 0.94 + ((*limp_step_count % 4) as f32) * 0.03,
+                });
+            }
+        }
     };
     if let Some(inf) = infantry.as_deref() {
         visit(

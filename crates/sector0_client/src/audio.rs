@@ -5,7 +5,7 @@ mod output;
 mod propagation;
 pub mod qa_mix;
 mod radio_stream;
-mod steps;
+pub(crate) mod steps;
 mod weather;
 
 use mcrs_minecraft_block::definition::Blocks;
@@ -51,7 +51,7 @@ pub struct PlaySoundRequest {
 
 /// Dry UI sounds with authored gain and rate, independent of world attenuation.
 #[derive(Message, Clone, Copy, Debug)]
-pub(crate) struct InterfaceCue {
+pub struct InterfaceCue {
     pub clip: &'static str,
     pub gain: f32,
     pub rate: f32,
@@ -59,7 +59,7 @@ pub(crate) struct InterfaceCue {
 
 /// Spatial one-shot, emitted at its world position and delayed once at playback.
 #[derive(Message, Clone, Copy)]
-pub(crate) struct SpatialSound {
+pub struct SpatialSound {
     pub npc_fall: Option<(u32, u16)>,
     pub clip: &'static str,
     pub pos: glam::DVec3,
@@ -529,6 +529,18 @@ struct KiraAudioInner {
     tactical_loops: TacticalLoopHandles,
     weather: weather::WeatherAudio,
     ballistics: ballistics::BallisticAudio,
+    /// Keeps transient `persist_until_sounds_finish` sub-tracks alive for a few frames so
+    /// Kira's mixer processes queued `.play()` before checking `is_marked_for_removal()`.
+    transient_tracks: Vec<(kira::track::TrackHandle, u8)>,
+}
+
+#[derive(Default)]
+struct MedAudioWatch {
+    last_pain: f32,
+    next_pain_groan_s: f32,
+    last_cough_seq: u16,
+    last_vomit_seq: u16,
+    variant: u32,
 }
 
 #[derive(Resource, Default)]
@@ -603,6 +615,7 @@ impl Plugin for Sector0AudioPlugin {
                 tactical_loops: TacticalLoopHandles::default(),
                 weather: weather::WeatherAudio::default(),
                 ballistics: ballistics::BallisticAudio::default(),
+                transient_tracks: Vec::new(),
             })))
             .add_systems(
                 Update,
@@ -676,6 +689,7 @@ fn trigger_server_sounds(
     joined: Query<&JoinedGame>,
     mut watch: Option<ResMut<VehicleAudioWatch>>,
     mut voice_counter: Local<u32>,
+    mut vocal_counter: Local<[[u32; 8]; 2]>,
     mut requests: MessageWriter<PlaySoundRequest>,
     mut spatial: MessageWriter<SpatialSound>,
     mut ballistic: Option<MessageWriter<ballistics::BallisticSound>>,
@@ -1133,17 +1147,65 @@ fn trigger_server_sounds(
                 }
             }
             ServerMessage::PlayerVocalEvent(v) => {
+                let is_local = local_player_id == Some(v.entity_id);
+                let bucket = usize::from(is_local);
+                let slot = usize::from(v.vocal_kind).min(7);
+                let n = vocal_counter[bucket][slot] as usize;
+                vocal_counter[bucket][slot] = vocal_counter[bucket][slot].wrapping_add(1);
                 let path = match v.vocal_kind {
-                    VOCAL_PAIN_SHARP_HIT => "med/voice/pain_sharp_hit_1.ogg",
-                    VOCAL_PAIN_FRACTURE => "med/voice/pain_fracture_1.ogg",
-                    VOCAL_PAIN_BLEED_WEAK => "med/voice/pain_bleed_weak_1.ogg",
-                    VOCAL_PAIN_BURN => "med/voice/pain_burn_1.ogg",
-                    VOCAL_PAIN_STOMACH_NAUSEA => "med/voice/pain_stomach_nausea_1.ogg",
-                    VOCAL_EXERTION_BREATH => "player/voice/exertion_breath_1.ogg",
-                    VOCAL_JUMP_EFFORT => "player/voice/jump_effort_1.ogg",
-                    _ => "med/voice/pain_groan_1.ogg",
+                    VOCAL_PAIN_SHARP_HIT => [
+                        "med/voice/pain_sharp_hit_1.ogg",
+                        "med/voice/pain_sharp_hit_2.ogg",
+                        "med/voice/pain_sharp_hit_3.ogg",
+                        "med/voice/pain_sharp_hit_4.ogg",
+                        "med/voice/pain_sharp_hit_5.ogg",
+                    ][n % 5],
+                    VOCAL_PAIN_FRACTURE => [
+                        "med/voice/pain_fracture_1.ogg",
+                        "med/voice/pain_fracture_2.ogg",
+                        "med/voice/pain_fracture_3.ogg",
+                        "med/voice/pain_fracture_4.ogg",
+                    ][n % 4],
+                    VOCAL_PAIN_BLEED_WEAK => [
+                        "med/voice/pain_bleed_weak_1.ogg",
+                        "med/voice/pain_bleed_weak_2.ogg",
+                        "med/voice/pain_bleed_weak_3.ogg",
+                        "med/voice/pain_bleed_weak_4.ogg",
+                        "med/voice/pain_bleed_weak_5.ogg",
+                    ][n % 5],
+                    VOCAL_PAIN_BURN => [
+                        "med/voice/pain_burn_1.ogg",
+                        "med/voice/pain_burn_2.ogg",
+                        "med/voice/pain_burn_3.ogg",
+                        "med/voice/pain_burn_4.ogg",
+                    ][n % 4],
+                    VOCAL_PAIN_STOMACH_NAUSEA => [
+                        "med/voice/pain_stomach_nausea_1.ogg",
+                        "med/voice/pain_stomach_nausea_2.ogg",
+                        "med/voice/pain_stomach_nausea_3.ogg",
+                        "med/voice/pain_stomach_nausea_4.ogg",
+                    ][n % 4],
+                    VOCAL_EXERTION_BREATH => [
+                        "player/voice/exertion_breath_1.ogg",
+                        "player/voice/exertion_breath_2.ogg",
+                        "player/voice/exertion_breath_3.ogg",
+                        "player/voice/exertion_breath_4.ogg",
+                        "player/voice/exertion_breath_5.ogg",
+                    ][n % 5],
+                    VOCAL_JUMP_EFFORT => [
+                        "player/voice/jump_effort_1.ogg",
+                        "player/voice/jump_effort_2.ogg",
+                        "player/voice/jump_effort_3.ogg",
+                        "player/voice/jump_effort_4.ogg",
+                    ][n % 4],
+                    _ => [
+                        "med/voice/pain_groan_1.ogg",
+                        "med/voice/pain_groan_2.ogg",
+                        "med/voice/pain_groan_3.ogg",
+                        "med/voice/pain_groan_4.ogg",
+                    ][n % 4],
                 };
-                if local_player_id == Some(v.entity_id) {
+                if is_local {
                     requests.write(PlaySoundRequest {
                         relative_path: path.to_owned(),
                     });
@@ -1158,14 +1220,49 @@ fn trigger_server_sounds(
                 }
             }
             ServerMessage::UavSpawn(spawn) => {
+                // Only play launch propulsion cues for catapult/RATO launchers; quad ground placement stays silent
+                // (connect beep now fires exclusively on live camera connection in `tactical/uav.rs`).
                 let path = match spawn.spec_id.as_str() {
-                    "shahed_136" => "uav/rato_launch.ogg",
-                    "lancet_3" => "uav/catapult_launch.ogg",
-                    _ => "ui/uav_launch_beep.ogg",
+                    "shahed_136" => Some("uav/rato_launch.ogg"),
+                    "lancet_3" => Some("uav/catapult_launch.ogg"),
+                    _ => None,
                 };
-                requests.write(PlaySoundRequest {
-                    relative_path: path.to_owned(),
-                });
+                if let Some(p) = path {
+                    requests.write(PlaySoundRequest {
+                        relative_path: p.to_owned(),
+                    });
+                }
+            }
+            ServerMessage::UavDespawn(d) => {
+                if d.pos.iter().all(|v| v.is_finite()) {
+                    let pos = glam::DVec3::from_array(d.pos);
+                    if d.warhead_detonated {
+                        emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
+                            clip: "grenade/frag_blast.ogg",
+                            pos,
+                            max_range_m: 440.0,
+                            base_gain: 0.95,
+                            rate: 0.95,
+                            enclosure_01: 0.0,
+                            is_local: false,
+                        });
+                    } else if d.reason <= 2 {
+                        spatial.write(SpatialSound {
+                            npc_fall: None,
+                            clip: "player/helmet_bump.ogg",
+                            pos,
+                            gain: 0.78,
+                            rate: 0.88,
+                        });
+                        spatial.write(SpatialSound {
+                            npc_fall: None,
+                            clip: "ew/destroyed_sparks.ogg",
+                            pos,
+                            gain: 0.55,
+                            rate: 1.0,
+                        });
+                    }
+                }
             }
             ServerMessage::UavDropProjectile(drop) => {
                 if drop.event_kind == 0 {
@@ -1693,6 +1790,7 @@ fn watch_tactical_and_medical_loops(
     mut changes: MessageReader<mcrs_minecraft_client_world::column_change::ColumnChange>,
     preview: Option<Res<AcousticPreview>>,
     mut field: Local<propagation::Field>,
+    mut med_watch: Local<MedAudioWatch>,
     ears: listener::Listener,
     world_state: Res<Sector0ClientWorldState>,
     uav: Option<Res<UavControlState>>,
@@ -1701,6 +1799,7 @@ fn watch_tactical_and_medical_loops(
     joined: Query<&JoinedGame>,
     audio_res: Res<KiraAudioState>,
     mut metrics: ResMut<AudioMetrics>,
+    mut cues: MessageWriter<InterfaceCue>,
 ) {
     let Ok(mut inner) = audio_res.0.lock() else {
         return;
@@ -1709,20 +1808,30 @@ fn watch_tactical_and_medical_loops(
         return;
     }
 
-    // 1. UAV propulsion + RF static loops.
-    let (uav_spec, uav_gain, uav_pitch, static_gain) = if let Some(u) = uav.as_deref()
-        && u.is_live_feed()
-        && let Some(rec) = active_uav_record(&world_state, u)
-    {
-        let tel = active_uav_telemetry(&world_state, u);
-        let noise = compute_uav_signal_noise(tel, u.impact_static_s);
-        let (gain, rpm_n) = rotor_mix(&rec.spec_id, rec.prop_rpm);
-        (
-            rec.spec_id.clone(),
-            gain,
-            rpm_n,
-            (noise * 0.45).clamp(0.0, 0.5),
-        )
+    // 1. UAV propulsion + RF static loops (keep impact static audible during post-crash burst).
+    let (uav_spec, uav_gain, uav_pitch, static_gain) = if let Some(u) = uav.as_deref() {
+        if u.is_live_feed()
+            && let Some(rec) = active_uav_record(&world_state, u)
+        {
+            let tel = active_uav_telemetry(&world_state, u);
+            let noise = compute_uav_signal_noise(tel, u.impact_static_s);
+            let (gain, rpm_n) = rotor_mix(&rec.spec_id, rec.prop_rpm);
+            (
+                rec.spec_id.clone(),
+                gain,
+                rpm_n,
+                (noise * 0.45).clamp(0.0, 0.5),
+            )
+        } else if u.impact_static_s > 0.01 {
+            (
+                String::new(),
+                0.0,
+                1.0,
+                (u.impact_static_s / 0.65).clamp(0.0, 1.0) * 0.42,
+            )
+        } else {
+            (String::new(), 0.0, 1.0, 0.0)
+        }
     } else {
         (String::new(), 0.0, 1.0, 0.0)
     };
@@ -1837,7 +1946,7 @@ fn watch_tactical_and_medical_loops(
     );
     inner.tactical_loops.nvg_hum = nvg_h;
 
-    // 4. Medical heartbeat & heavy breathing loops when injured/bleeding.
+    // 4. Medical heartbeat, heavy breathing & detailed pain/cough/vomit cues.
     let local_id = joined
         .iter()
         .next()
@@ -1846,27 +1955,100 @@ fn watch_tactical_and_medical_loops(
         .as_deref()
         .and_then(|i| i.qa.medical_override.as_ref())
         .or_else(|| local_id.and_then(|pid| world_state.player_medical.get(&pid)));
+    let det = local_id.and_then(|pid| world_state.player_medical_detailed.get(&pid));
+    let now_s = time.elapsed_secs();
     let (hb_gain, hb_pitch, breath_gain) = if let Some(m) = med {
         if m.life_state == LifeStateKind::Dead {
+            med_watch.last_pain = 0.0;
             (0.0, 1.0, 0.0)
         } else {
             let hp: f32 = m.zones.iter().map(|z| z.hp.max(0.0)).sum();
             let max_hp: f32 = m.zones.iter().map(|z| z.max_hp.max(1.0)).sum();
             let loss = (1.0 - hp / max_hp).clamp(0.0, 1.0);
             let bleeding = m.zones.iter().any(|z| z.bleeding);
-            let hb = if loss > 0.35 || bleeding || m.life_state == LifeStateKind::Downed {
-                (loss * 0.45 + if bleeding { 0.15 } else { 0.0 }).clamp(0.0, 0.55)
+            let (eff_pain, limp, fractured, pk_suppressed, adr) = if let Some(d) = det {
+                let p = if d.effective_pain_01.is_finite() {
+                    d.effective_pain_01.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let frac = d.limp_mode > 0
+                    || d.weapon_mods.impaired_arm_flags != 0
+                    || d.zones.iter().any(|z| z.hp <= 0.01);
+                let pk = d.painkiller_strength >= 0.70 || d.adrenaline_s > 0.0;
+                (p, d.limp_mode, frac, pk, d.adrenaline_s.max(0.0))
+            } else {
+                (0.0, 0, false, false, 0.0)
+            };
+            // Event-driven detailed medical vocals: pain spikes, periodic severe pain, cough & vomit.
+            if let Some(d) = det {
+                if d.cough_event_seq != 0 && d.cough_event_seq != med_watch.last_cough_seq {
+                    med_watch.last_cough_seq = d.cough_event_seq;
+                    med_watch.variant = med_watch.variant.wrapping_add(1);
+                    let clip = [
+                        "med/voice/cough_stomach_1.ogg",
+                        "med/voice/cough_stomach_2.ogg",
+                        "med/voice/cough_stomach_3.ogg",
+                    ][(med_watch.variant as usize) % 3];
+                    cues.write(InterfaceCue {
+                        clip,
+                        gain: 0.65,
+                        rate: 1.0,
+                    });
+                }
+                if d.vomit_event_seq != 0 && d.vomit_event_seq != med_watch.last_vomit_seq {
+                    med_watch.last_vomit_seq = d.vomit_event_seq;
+                    med_watch.variant = med_watch.variant.wrapping_add(1);
+                    let clip = [
+                        "med/voice/vomit_retch_1.ogg",
+                        "med/voice/vomit_retch_2.ogg",
+                    ][(med_watch.variant as usize) % 2];
+                    cues.write(InterfaceCue {
+                        clip,
+                        gain: 0.72,
+                        rate: 1.0,
+                    });
+                }
+                let pain_delta = eff_pain - med_watch.last_pain;
+                med_watch.last_pain = eff_pain;
+                if !pk_suppressed
+                    && ((pain_delta >= 0.14 && eff_pain >= 0.22)
+                        || (eff_pain >= 0.30 && now_s >= med_watch.next_pain_groan_s))
+                {
+                    med_watch.variant = med_watch.variant.wrapping_add(1);
+                    let clip = [
+                        "med/voice/pain_groan_1.ogg",
+                        "med/voice/pain_groan_2.ogg",
+                        "med/voice/pain_groan_3.ogg",
+                        "med/voice/pain_groan_4.ogg",
+                    ][(med_watch.variant as usize) % 4];
+                    cues.write(InterfaceCue {
+                        clip,
+                        gain: (0.34 + eff_pain * 0.44).clamp(0.34, 0.78),
+                        rate: 0.95 + ((med_watch.variant % 5) as f32) * 0.025,
+                    });
+                    med_watch.next_pain_groan_s = now_s + (9.5 - eff_pain * 4.5).clamp(4.5, 9.5);
+                }
+            }
+            let stress = loss
+                .max(eff_pain * 0.85)
+                .max(if fractured || limp > 0 { 0.42 } else { 0.0 })
+                .max(if adr > 0.0 { 0.45 } else { 0.0 });
+            let hb = if stress > 0.24 || bleeding || m.life_state == LifeStateKind::Downed {
+                (stress * 0.48 + if bleeding { 0.14 } else { 0.0 }).clamp(0.0, 0.56)
             } else {
                 0.0
             };
-            let br = if loss > 0.25 || bleeding {
-                (loss * 0.35 + if bleeding { 0.1 } else { 0.0 }).clamp(0.0, 0.42)
+            let br = if stress > 0.20 || bleeding || limp > 0 {
+                (stress * 0.38 + if bleeding { 0.10 } else { 0.0 }).clamp(0.0, 0.44)
             } else {
                 0.0
             };
-            (hb, 0.9 + loss * 0.55, br)
+            let pitch = (0.90 + stress * 0.52 + if adr > 0.0 { 0.14 } else { 0.0 }).clamp(0.85, 1.55);
+            (hb, pitch, br)
         }
     } else {
+        med_watch.last_pain = 0.0;
         (0.0, 1.0, 0.0)
     };
     let mut hb_h = inner.tactical_loops.med_heartbeat.take();
@@ -1892,9 +2074,13 @@ fn watch_tactical_and_medical_loops(
     inner.tactical_loops.med_breath = br_h;
 
     // 5. Blast concussion tinnitus loop: warm lower-pitched slowly undulating ring (never 0 dB shriek).
-    let conc = phys
-        .as_deref()
-        .map_or(0.0, |p| p.concussion_trauma.clamp(0.0, 1.0));
+    let conc = phys.as_deref().map_or(0.0, |p| {
+        if p.concussion_trauma.is_finite() {
+            p.concussion_trauma.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    });
     let (conc_gain, conc_pitch) = if conc > 0.03 {
         let g = (0.035 + 0.23 * conc.powf(1.15)).clamp(0.0, 0.27);
         let wobble = (time.elapsed_secs() * 1.15).sin() * 0.016;
@@ -1933,6 +2119,10 @@ fn drain_sound_requests(
     let Ok(mut audio) = audio_res.0.lock() else {
         return;
     };
+    audio.transient_tracks.retain_mut(|(_, ttl)| {
+        *ttl = ttl.saturating_sub(1);
+        *ttl > 0
+    });
     let current = |(id, generation): (u32, u16)| {
         use sector0_protocol::messages::{NPC_AI_FLAG_DOWNED, NpcPosture};
         world.ragdoll_npcs.get(&id).is_some_and(|e| {
@@ -1974,22 +2164,31 @@ fn drain_sound_requests(
         let pan = propagation::pan(offset, yaw);
         let terrain = propagation::Terrain(columns.as_deref().zip(blocks.as_deref()));
         let cover = terrain.cover(ear, event.pos);
-        let conc = phys
-            .as_deref()
-            .map_or(0.0, |p| p.concussion_trauma.clamp(0.0, 1.0));
+        let conc = phys.as_deref().map_or(0.0, |p| {
+            if p.concussion_trauma.is_finite() {
+                p.concussion_trauma.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        });
         let mix = propagation::path(d, cover, ears.seated());
         let duck = 1.0 - 0.65 * conc;
         let gain = event.gain * mix.gain * (1. - d / 28.).powi(2) * duck;
         let cutoff = mix
             .cutoff
-            .min(18_000.0 * f64::from((1.0 - 0.94 * conc).max(0.045)));
+            .min(18_000.0 * f64::from((1.0 - 0.94 * conc).max(0.045)))
+            .clamp(220.0, 14_500.0);
         if let Some(clip) = load_or_cache_clip(&mut audio, event.clip, &mut metrics) {
             let clip = clip
                 .start_time(std::time::Duration::from_secs_f32(
                     d / crate::tactical::physics::SPEED_OF_SOUND_MPS,
                 ))
                 .volume(Decibels(linear_gain_to_db(gain)))
-                .panning(kira::Panning(pan))
+                .panning(kira::Panning(if pan.is_finite() {
+                    pan.clamp(-0.95, 0.95)
+                } else {
+                    0.0
+                }))
                 .playback_rate(safe_playback_rate(event.rate));
             let audio = &mut *audio;
             if let Some(mgr) = audio.manager.as_mut() {
@@ -2004,9 +2203,13 @@ fn drain_sound_requests(
                 let result = mgr
                     .add_sub_track(builder)
                     .map_err(|e| e.to_string())
-                    .and_then(|mut track| track.play(clip).map_err(|e| e.to_string()));
+                    .and_then(|mut track| {
+                        let handle = track.play(clip).map_err(|e| e.to_string())?;
+                        Ok((track, handle))
+                    });
                 match result {
-                    Ok(handle) => {
+                    Ok((track, handle)) => {
+                        audio.transient_tracks.push((track, 4));
                         if event.clip.starts_with("player/steps/")
                             || event.clip.starts_with("player/crawl_")
                         {

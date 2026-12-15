@@ -46,7 +46,12 @@ impl RadioPcmHandle {
         };
         let rate = sample_rate_hz.max(u32::from(AUDIO_SAMPLE_RATE_HZ));
         ring.sample_rate_hz = f64::from(rate);
-        let scale = gain.clamp(0.0, 2.0) / 32768.0;
+        let safe_gain = if gain.is_finite() {
+            gain.clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+        let scale = safe_gain / 32768.0;
         for &s in samples {
             ring.samples.push_back(f32::from(s) * scale);
         }

@@ -60,6 +60,7 @@ pub(super) fn advance_gait(s: &mut InfantryControlState, speed: f32, sprint: boo
 
 /// Vertical displacement (m), pitch and roll (degrees), sampled in the same
 /// phase as the feet. Two contacts and one weight transfer per stride.
+/// Adds asymmetric limping dip/pitch/roll when legs are fractured/blacked out.
 pub(super) fn step(s: &InfantryControlState) -> (f32, f32, f32) {
     let ads_damp = 1.0 - s.ads_progress_01.clamp(0.0, 1.0) * 0.62;
     let strength = s.walk_bob_strength
@@ -67,11 +68,42 @@ pub(super) fn step(s: &InfantryControlState) -> (f32, f32, f32) {
         * (1. + 0.58 * s.smooth_eye_offset_m).clamp(0., 1.);
     let run = s.sprint_blend_01;
     let p = s.walk_bob_phase;
-    (
-        -(2. * p).cos() * (0.011 + 0.013 * run) * strength,
-        (2. * p - 0.25).sin() * (0.11 + 0.18 * run) * strength,
-        p.sin() * (0.30 + 0.44 * run) * strength,
-    )
+    let mut dy = -(2. * p).cos() * (0.011 + 0.013 * run) * strength;
+    let mut pitch = (2. * p - 0.25).sin() * (0.11 + 0.18 * run) * strength;
+    let mut roll = p.sin() * (0.30 + 0.44 * run) * strength;
+
+    if s.med_limp_mode > 0 && !s.med_pk_suppressed && strength > 0.02 {
+        let limp_damp = 1.0 - s.ads_progress_01.clamp(0.0, 1.0) * 0.45;
+        let stride_s = s.walk_bob_strength * limp_damp * (1. + 0.58 * s.smooth_eye_offset_m).clamp(0., 1.);
+        match s.med_limp_mode {
+            1 | 2 => {
+                // Single fractured/blacked leg: dips & tilts sharply on the injured half-stride.
+                let side = if s.med_limp_mode == 1 { -1.0 } else { 1.0 };
+                let hit = p.sin().max(0.0).powf(1.35);
+                dy -= 0.075 * hit * stride_s;
+                pitch += 1.35 * hit * stride_s;
+                roll += side * 2.25 * hit * stride_s;
+            }
+            _ => {
+                // Both legs fractured/blacked: heavy bilateral hobble.
+                let hit = p.sin().abs().powf(1.2);
+                dy -= 0.10 * hit * stride_s;
+                pitch += 1.25 * hit * stride_s;
+                roll += p.sin() * 2.65 * stride_s;
+            }
+        }
+    }
+
+    // Smooth pain heave when in significant pain without strong analgesics.
+    if s.med_eff_pain_01 >= 0.20 && !s.med_pk_suppressed {
+        let pain_w = ((s.med_eff_pain_01 - 0.18) / 0.82).clamp(0.0, 1.0);
+        let t = s.breath_phase_s;
+        pitch += (t * 2.3).sin() * 0.55 * pain_w + s.med_pain_wince_deg;
+        roll += (t * 1.7 + 0.9).cos() * 0.65 * pain_w;
+    } else if s.med_pain_wince_deg.abs() > 1e-3 {
+        pitch += s.med_pain_wince_deg;
+    }
+    (dy, pitch, roll)
 }
 
 /// Follow the bend without crossing the horizontal movement envelope.

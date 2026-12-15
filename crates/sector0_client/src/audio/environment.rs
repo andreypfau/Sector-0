@@ -411,7 +411,16 @@ impl Effect for Response {
         let step = (dt / 0.075) as f32;
         let low_pass = 1. - (-2. * std::f32::consts::PI * 5200. * dt as f32).exp();
         for (dry, early) in input.iter_mut().zip(&mut self.early) {
+            if !dry.left.is_finite() {
+                dry.left = 0.0;
+            }
+            if !dry.right.is_finite() {
+                dry.right = 0.0;
+            }
             let mono = (dry.left + dry.right) * 0.5;
+            if !self.low.is_finite() {
+                self.low = 0.0;
+            }
             self.low += (mono - self.low) * low_pass;
             self.fade = (self.fade + step).min(1.);
             // Schedule returns into the future. Changing the room must never
@@ -425,6 +434,12 @@ impl Effect for Response {
             *dry *= self.old.tail * (1. - self.fade) + self.next.tail * self.fade;
             if let Some(sample) = self.line.get_mut(self.cursor) {
                 *early = std::mem::take(sample);
+                if !early.left.is_finite() {
+                    early.left = 0.0;
+                }
+                if !early.right.is_finite() {
+                    early.right = 0.0;
+                }
                 self.cursor = (self.cursor + 1) % self.line.len();
             }
         }
@@ -432,6 +447,12 @@ impl Effect for Response {
         self.tail.process(input, dt, info);
         for (frame, early) in input.iter_mut().zip(&self.early) {
             *frame += *early;
+            if !frame.left.is_finite() {
+                frame.left = 0.0;
+            }
+            if !frame.right.is_finite() {
+                frame.right = 0.0;
+            }
         }
         self.elapsed += start.elapsed();
         self.frames += input.len();

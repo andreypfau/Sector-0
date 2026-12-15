@@ -441,8 +441,8 @@ pub(super) fn update_weather_audio(
             });
             if let Some(mgr) = inner_ref.manager.as_mut() {
                 for (clip_opt, cutoff) in [
-                    (crack_data, ac.crack_cutoff_hz),
-                    (roll_data, ac.roll_cutoff_hz),
+                    (crack_data, ac.crack_cutoff_hz.clamp(220.0, 14_500.0)),
+                    (roll_data, ac.roll_cutoff_hz.clamp(160.0, 14_500.0)),
                 ] {
                     let Some(clip) = clip_opt else {
                         continue;
@@ -454,9 +454,14 @@ pub(super) fn update_weather_audio(
                     match mgr
                         .add_sub_track(builder)
                         .map_err(|e| e.to_string())
-                        .and_then(|mut track| track.play(clip).map_err(|e| e.to_string()))
+                        .and_then(|mut track| {
+                            track.play(clip).map_err(|e| e.to_string())?;
+                            Ok(track)
+                        })
                     {
-                        Ok(_) => {}
+                        Ok(track) => {
+                            inner_ref.transient_tracks.push((track, 4));
+                        }
                         Err(e) => {
                             metrics.last_error = Some(e);
                         }
