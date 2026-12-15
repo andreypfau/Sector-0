@@ -502,6 +502,7 @@ pub(super) fn extract(
                     );
                     (p, a)
                 });
+            #[allow(clippy::approx_constant)]
             let rest = rest.lerp(
                 Vec3::new(
                     0.318 - 0.032 * swing,

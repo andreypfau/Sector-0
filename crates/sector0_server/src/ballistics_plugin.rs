@@ -1964,8 +1964,11 @@ pub fn step_projectiles(
             }
             let downed = matches!(med.0.life_state, LifeState::Downed { .. });
             let h = if downed { 0.65 } else { 1.8 };
+            // Swept-radius fragments require the capsule fallback (skin_contact is zero-radius).
             let contact = crate::medical_plugin::pose::avatar_contact(
-                aux.treatment_bodies.as_deref().filter(|_| !downed),
+                aux.treatment_bodies
+                    .as_deref()
+                    .filter(|_| !downed && !proj.is_fragment),
                 player_network_id(owner.0) as u32,
                 glam::DVec3::from_array(tf.translation.to_array()),
                 proj.state.prev_pos,

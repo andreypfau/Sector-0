@@ -405,10 +405,14 @@ pub fn step_quad_uav(state: &mut QuadUavState, input: QuadPilotInput, dt_s: f32)
         } else {
             0.0
         };
+        let auto_arm_hover = effective_mode == QuadFlightMode::HoverRecon
+            && state.params.supports_hover_hold
+            && input.throttle.is_finite()
+            && input.throttle > 0.10;
         let motors_powered = !state.engine_damaged
             && !effective_link_lost
             && state.remaining_battery_s > 0.0
-            && input.motors_armed;
+            && (input.motors_armed || auto_arm_hover);
         let can_liftoff = match effective_mode {
             QuadFlightMode::Acro => {
                 (state.rot * Vec3::Y).y.max(0.0) * a_max * u_thr > GRAVITY_MPS2 + 0.25

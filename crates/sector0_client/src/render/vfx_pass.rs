@@ -1698,7 +1698,6 @@ fn consume_server_vfx_events(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn step_vfx_pool(
     mut ended: MessageReader<mcrs_minecraft_network::client::ConnectionEnded>,
     time: Res<Time>,

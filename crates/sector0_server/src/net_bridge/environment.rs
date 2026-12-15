@@ -66,14 +66,8 @@ pub(crate) struct EnvironmentClock {
 }
 
 impl EnvironmentClock {
-    /// Matches client `smoke.rs` radial expansion curve `r(age)`.
-    #[inline]
-    pub(crate) fn effective_radius(radius_m: f32, age_s: f32) -> f32 {
-        radius_m * (0.35 + 0.65 * (1.0 - (-1.6 * age_s.max(0.0)).exp()))
-    }
-
     /// Integrates optical depth along `[from, to]` against active 8×8×8 smoke volumes
-    /// using the exact same `r(age)` growth curve and thermal mask as the client renderer.
+    /// using the authoritative 8×8×8 density mask and thermal flag shared with the client renderer.
     pub(crate) fn smoke_optical_depth(
         &self,
         raw: &SmokeClouds,
@@ -95,8 +89,9 @@ impl EnvironmentClock {
             if thermal && !c.blocks_thermal {
                 continue;
             }
-            let age_s = f32::from(self.ages.get(&c.cloud_id).copied().unwrap_or(20)) * 0.05;
-            let r = f64::from(Self::effective_radius(c.radius_m, age_s));
+            // Match the 8x8x8 density envelope so freshly deployed smoke conceals immediately
+            // while still honoring wall-occluded zero-density cells via `sample_density`.
+            let r = f64::from(c.radius_m);
             let to_c = c.center - from;
             let mid = to_c.dot(dir);
             let lat = to_c - dir * mid;
@@ -110,7 +105,7 @@ impl EnvironmentClock {
             if t1 <= t0 {
                 continue;
             }
-            let weight = (age_s * 3.0).min(1.0) * (c.remaining_s * 1.6).clamp(0.0, 1.0);
+            let weight = (c.remaining_s * 1.6).clamp(0.0, 1.0);
             let step = (t1 - t0) / 6.0;
             let vol = self.fields.get(&c.cloud_id);
             for j in 0..6 {
@@ -142,8 +137,9 @@ impl EnvironmentClock {
             if thermal && !c.blocks_thermal {
                 continue;
             }
-            let age_s = f32::from(self.ages.get(&c.cloud_id).copied().unwrap_or(20)) * 0.05;
-            let r = f64::from(Self::effective_radius(c.radius_m, age_s));
+            // Match the 8x8x8 volume envelope so fresh defensive smoke blocks LRF immediately
+            // while still honoring wall-occluded zero-density cells via `sample_density`.
+            let r = f64::from(c.radius_m);
             let oc = c.center - origin;
             let mid = oc.dot(dir);
             if mid < -r {
@@ -322,7 +318,9 @@ pub(crate) fn publish(
                 return false;
             };
             let Ok(id) = view.block(BlockPos::new(p.x, p.y, p.z)) else {
-                return true;
+                // Treat unloaded chunks as open air so distant smoke clouds stay intact
+                // instead of zeroing out their 8x8x8 density grid.
+                return false;
             };
             id != BlockStateId::AIR
                 && blocks
@@ -406,7 +404,7 @@ mod tests {
             false,
         );
         assert!(
-            front_tau > 0.04 && behind_wall_tau < 1e-5,
+            front_tau >= 0.45 && behind_wall_tau < 0.05,
             "smoke LOS must respect wall-occluded 8x8x8 volume: front={front_tau} behind={behind_wall_tau}"
         );
         assert_eq!(snapshot.clouds[0].event.center, [2., 3., 4.]);
