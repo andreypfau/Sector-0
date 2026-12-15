@@ -6,6 +6,7 @@ use super::{
 };
 use crate::infantry::catalog::ClientWeaponCatalog;
 use crate::protocol_bridge::Sector0ServerEvent;
+use crate::render::decal_pass::Sector0DecalStore;
 use crate::render::vfx_pass::Sector0VfxPool;
 use bevy::prelude::{MessageReader, MessageWriter, Res, ResMut, Resource, Time};
 use glam::{DVec3, Vec3};
@@ -42,6 +43,9 @@ struct Actor {
     generation: u32,
     wounds: Vec<(sector0_protocol::messages::BodyZone, u8, u8, u8)>,
     stained_skin: Option<Skin>,
+    prev_destroyed_mask: u8,
+    prev_crushed: bool,
+    pool: super::Pool,
 }
 
 struct Fall {
@@ -159,6 +163,9 @@ impl Actor {
             generation: 0,
             wounds: Vec::new(),
             stained_skin: None,
+            prev_destroyed_mask: msg.destroyed_zones_mask,
+            prev_crushed: msg.posture == NpcPosture::DeadCrushed,
+            pool: super::Pool::Waiting,
         }
     }
     fn update(&mut self, e: RagdollNpcEntry, dt: f32, visible: bool) {
@@ -257,9 +264,9 @@ impl Actor {
                     } else {
                         3
                     };
-                    if raw_impulse.length() >= 4.5 {
+                    if raw_impulse.length() >= 4.5 && e.posture != NpcPosture::DeadCrushed {
                         f.body.kick_blast(impulse);
-                    } else {
+                    } else if e.posture != NpcPosture::DeadCrushed {
                         // First light hit during stagger visibly jolts the runner; headshot, heavy
                         // shot, or 2nd+ finishing shot drops them straight into directional ragdoll.
                         // Settled corpses visibly snap and rock on every follow-up shot.
@@ -382,6 +389,12 @@ impl Actors {
             let length = catalog
                 .and_then(|c| c.render_spec(held))
                 .map_or(1., |spec| spec.length_m);
+            let destroyed_mask = a.msg.destroyed_zones_mask & 0x7F;
+            let crushed = a.msg.posture == NpcPosture::DeadCrushed;
+            let mut draw_skin = a.stained_skin.as_ref().unwrap_or(skin).clone();
+            if destroyed_mask != 0 {
+                draw_skin.key.push_str(&format!(":d{destroyed_mask:02x}"));
+            }
             out.push(PeerDraw {
                 local: Some(Box::new(local::Appearance {
                     gear,
@@ -389,7 +402,7 @@ impl Actors {
                 })),
                 flinch: None,
                 fallen: a.palette(),
-                skin: a.stained_skin.as_ref().unwrap_or(skin).clone(),
+                skin: draw_skin,
                 pose: a.pose,
                 // The renderer masks ids to 24 bits. Keep ordinary NPC and
                 // player shadows distinct even if their server ids match.
@@ -404,6 +417,8 @@ impl Actors {
                 attachments: Default::default(),
                 light: [block, sky],
                 length,
+                destroyed_mask,
+                crushed,
             });
         }
     }
@@ -439,6 +454,7 @@ pub(in crate::render::geo_gbuffer) fn step(
     world: Res<Sector0ClientWorldState>,
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
+    mut decals: ResMut<Sector0DecalStore>,
     mut vfx: ResMut<Sector0VfxPool>,
     mut sounds: MessageWriter<crate::audio::FallSound>,
 ) {
@@ -531,6 +547,36 @@ pub(in crate::render::geo_gbuffer) fn step(
     };
     let mut solids = Vec::new();
     for (&id, a) in &mut actors.live {
+        let mask = a.msg.destroyed_zones_mask;
+        let crushed = a.msg.posture == NpcPosture::DeadCrushed;
+        let newly_mask = mask & !a.prev_destroyed_mask;
+        let newly_crushed = crushed && !a.prev_crushed;
+        if (newly_mask != 0 || newly_crushed) && a.msg.fall.is_none_or(|f| f.age_ms < 500) {
+            let gore_origin = if newly_mask == 0x01 {
+                a.palette()
+                    .map(|p| a.pos + p[0].w_axis.truncate().as_dvec3())
+                    .unwrap_or(a.pos + DVec3::Y * 1.55)
+            } else {
+                a.palette()
+                    .map(|p| a.pos + p[2].w_axis.truncate().as_dvec3())
+                    .unwrap_or(a.pos + DVec3::Y * 0.85)
+            };
+            super::spawn_dismemberment_gore(
+                &mut vfx,
+                &mut decals,
+                terrain,
+                gore_origin,
+                Vec3::from_array(a.msg.impulse),
+                newly_mask,
+                newly_crushed,
+                id ^ u32::from(a.msg.event_seq),
+            );
+        }
+        a.prev_destroyed_mask = mask;
+        a.prev_crushed = crushed;
+        if !is_dead(&a.msg) {
+            a.pool = super::Pool::Waiting;
+        }
         let Some(f) = &mut a.fall else {
             continue;
         };
@@ -572,6 +618,19 @@ pub(in crate::render::geo_gbuffer) fn step(
             .detect(cols, blocks, a.pos, &mut f.body, before, dt)
         {
             sounds.write(hit.emit(id, &mut vfx));
+        }
+        if is_dead(&a.msg) {
+            let mut landing_pool = None;
+            if matches!(a.pool, super::Pool::Waiting) && (f.body.settled() || f.body.age > 1.8) {
+                let at = a.pos + f.body.chest().as_dvec3();
+                if let Some((b, top)) = terrain::surface(cols, blocks, at)
+                    && (at.y - top).abs() < 0.48
+                    && !landing::wet(cols, blocks, at.with_y(top + 0.02))
+                {
+                    landing_pool = Some((at.with_y(top), b));
+                }
+            }
+            a.pool.tick(&mut decals, id ^ 0x4000_0000, dt, landing_pool);
         }
     }
 }

@@ -57,60 +57,67 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let day = clamp(u.camera_offset_day.w, 0.0, 1.0);
     let rain = clamp(u.sun_dir_rain.w, 0.0, 1.0);
 
-    let sky_lit = pow(sky_l, 1.35) * mix(0.20, 1.10, day);
+    let sky_lit = pow(sky_l, 1.35);
     let blk_lit = pow(blk_l, 1.7) * 0.95;
-    let local_light = vec3<f32>(0.04)
-        + u.sky_color.rgb * sky_lit * 0.95
+    let indoor_fill = (1.0 - sky_l) * (0.0025 + 0.014 * day);
+    let local_light = vec3<f32>(indoor_fill)
+        + u.sky_color.rgb * sky_lit * 1.05
         + vec3<f32>(1.12, 0.84, 0.52) * blk_lit;
 
     let sun_dir = normalize(u.sun_dir_rain.xyz);
     let half_v = normalize(sun_dir + view_dir);
-    let spec = pow(max(abs(dot(n, half_v)), 0.0), 48.0) * day * sky_l * (1.0 - 0.75 * rain) * 0.65;
+    let spec = pow(max(abs(dot(n, half_v)), 0.0), 56.0) * (0.14 + 0.86 * day) * sky_l * (1.0 - 0.75 * rain) * 0.55;
 
-    var tint = in.color_alpha.rgb;
+    let raw_tint = max(in.color_alpha.rgb, vec3<f32>(0.0));
+    var tint = select(
+        pow((raw_tint + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)),
+        raw_tint / 12.92,
+        raw_tint <= vec3<f32>(0.04045),
+    );
     var alpha = in.color_alpha.a;
     if (kind == 0u) {
-        // Clear Minecraft glass: crisp pale border + diagonal corner streaks + subtle sky-reflective sheet.
+        // Clear Minecraft glass: mcrs cutout already draws the opaque border/streaks into G-buffer,
+        // so keep this HDR sheet crystal-clear with gentle Fresnel reflection and subtle rim catchlight.
         if (on_border) {
-            alpha = 0.76;
-            tint = mix(tint, vec3<f32>(0.78, 0.88, 0.94), 0.7);
+            alpha = 0.24;
+            tint = mix(tint, vec3<f32>(0.55, 0.68, 0.78), 0.5);
         } else if (pixel_streak > 0.5) {
-            alpha = 0.62;
-            tint = vec3<f32>(0.90, 0.96, 1.0);
+            alpha = 0.20;
+            tint = vec3<f32>(0.72, 0.82, 0.90);
         } else if (inner_rim) {
-            alpha = 0.24 + 0.28 * fresnel;
+            alpha = 0.07 + 0.14 * fresnel;
         } else {
-            alpha = 0.14 + 0.34 * fresnel;
+            alpha = 0.03 + 0.14 * fresnel;
         }
     } else if (kind == 1u) {
-        // Stained glass: vivid translucent dye sheet with darker framed edge and crisp streak.
+        // Stained glass: clean translucent tinted pane with framed border and subtle corner glint.
         if (on_border) {
-            alpha = min(alpha + 0.26, 0.88);
-            tint = tint * 0.82;
+            alpha = min(alpha + 0.20, 0.62);
+            tint = tint * 0.80;
         } else if (pixel_streak > 0.5) {
-            alpha = min(alpha + 0.18, 0.82);
-            tint = mix(tint, vec3<f32>(0.95, 0.97, 1.0), 0.45);
+            alpha = min(alpha + 0.14, 0.54);
+            tint = mix(tint, vec3<f32>(0.85, 0.88, 0.92), 0.35);
         } else {
-            alpha = clamp(alpha + 0.22 * fresnel, 0.28, 0.78);
+            alpha = clamp(alpha + 0.16 * fresnel, 0.16, 0.52);
         }
     } else if (kind == 2u) {
-        // Tinted glass: dark smoky crystal with sharp violet-charcoal edge.
+        // Tinted glass: dark smoky crystal that stays readable instead of opaque black wall.
         if (on_border) {
-            alpha = 0.84;
+            alpha = 0.62;
         } else if (pixel_streak > 0.5) {
-            alpha = 0.66;
-            tint = mix(tint, vec3<f32>(0.36, 0.32, 0.40), 0.5);
+            alpha = 0.44;
+            tint = mix(tint, vec3<f32>(0.22, 0.20, 0.28), 0.5);
         } else {
-            alpha = 0.52 + 0.24 * fresnel;
+            alpha = 0.36 + 0.18 * fresnel;
         }
     } else {
         // Ice: frosted pixel crystal.
-        let ice_grain = select(0.0, 0.12, ((px.x + px.y * 3) % 7) == 0);
-        alpha = clamp(alpha + 0.18 * fresnel + ice_grain + select(0.0, 0.15, on_border), 0.48, 0.88);
-        tint = tint + vec3<f32>(0.08, 0.11, 0.14) * pixel_streak;
+        let ice_grain = select(0.0, 0.10, ((px.x + px.y * 3) % 7) == 0);
+        alpha = clamp(alpha + 0.16 * fresnel + ice_grain + select(0.0, 0.12, on_border), 0.36, 0.72);
+        tint = tint + vec3<f32>(0.05, 0.08, 0.11) * pixel_streak;
     }
 
-    let refl = u.sky_color.rgb * (0.28 + 0.72 * day) * sky_l * (0.16 + 0.58 * fresnel);
+    let refl = u.sky_color.rgb * sky_l * (0.08 + 0.42 * fresnel) * (1.0 - 0.35 * rain);
     var color = tint * local_light + refl + vec3<f32>(1.0, 0.97, 0.90) * spec;
 
     // In FLIR optics, glass reads as cool/opaque thermal reflector matching real thermal cameras.
@@ -119,5 +126,5 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         alpha = max(alpha, 0.58);
     }
 
-    return vec4<f32>(color, clamp(alpha, 0.08, 0.94));
+    return vec4<f32>(color, clamp(alpha, 0.02, 0.85));
 }

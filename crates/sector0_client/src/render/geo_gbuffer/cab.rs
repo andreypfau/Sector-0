@@ -238,6 +238,8 @@ impl Occupant {
             attachments: Default::default(),
             light,
             length: 0.,
+            destroyed_mask: 0,
+            crushed: false,
         };
         draw.skin.key.push_str(":cab");
         if first {

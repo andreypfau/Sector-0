@@ -391,6 +391,25 @@ fn extract_post_frame(
                 let total_hp: f32 = det.zones.iter().map(|z| z.hp.max(0.0)).sum();
                 let total_max: f32 = det.zones.iter().map(|z| z.base_max_hp.max(1.0)).sum();
                 let hp_frac = (total_hp / total_max.max(1.0)).clamp(0.0, 1.0);
+                // Vital-zone loss (Head=0, Thorax=1) and active bleeding drive progressive black
+                // tunnel vision immediately — even before losing 35% of total 440 HP or on painkillers.
+                let vital_loss = det
+                    .zones
+                    .iter()
+                    .filter(|z| matches!(z.zone, sector0_protocol::BodyZone::Head | sector0_protocol::BodyZone::Thorax))
+                    .map(|z| (1.0 - z.hp.max(0.0) / z.base_max_hp.max(1.0)).clamp(0.0, 1.0))
+                    .fold(0.0_f32, f32::max);
+                let bleed_drive = det
+                    .zones
+                    .iter()
+                    .flat_map(|z| z.wounds.iter())
+                    .map(|w| match w.kind {
+                        1 => 0.34_f32, // HeavyBleed
+                        0 => 0.16_f32, // LightBleed
+                        _ => 0.0_f32,
+                    })
+                    .sum::<f32>()
+                    .min(0.68);
                 extracted.medical = medical_params(
                     [
                         low_health(hp_frac, det.life_state),
@@ -405,7 +424,16 @@ fn extract_post_frame(
                         det.nausea_01,
                     ],
                 );
+                let trauma_tunnel = (vital_loss * 0.68 + bleed_drive).clamp(0.0, 1.0);
+                extracted.medical[0][2] = extracted.medical[0][2].max(trauma_tunnel);
             }
+        }
+    }
+    if let Some(phys) = main.get_resource::<crate::tactical::physics::SecondaryPhysicsState>() {
+        let combat_tunnel = (phys.suppression_01 * 0.72 + phys.hit_shock_01 * 0.88).clamp(0.0, 1.0);
+        if combat_tunnel > 0.005 {
+            has_medical = true;
+            extracted.medical[0][2] = extracted.medical[0][2].max(combat_tunnel);
         }
     }
     if let Some([vitals, drugs]) = main

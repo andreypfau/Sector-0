@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use bevy::core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT;
 use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
 use bevy::prelude::*;
+use bevy::render::render_resource::PipelineCache;
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue};
 use bevy::render::{ExtractSchedule, MainWorld, RenderApp};
 use bytemuck::{Pod, Zeroable};
@@ -12,8 +13,11 @@ use mcrs_minecraft_block::fluid_keys::Fluid;
 use mcrs_minecraft_client_world::column_store::ColumnStore;
 use mcrs_minecraft_client_world::joined_game::JoinedGame;
 use mcrs_minecraft_entity_visual::CameraMode;
+use mcrs_minecraft_mesh::pack::{
+    FACE_SPRITE, FACE_TINT, QUAD_FACE, QUAD_FACE_BASE, QUAD_X, QUAD_Y, QUAD_Z,
+};
 use mcrs_minecraft_render::sky::ExtractedSky;
-use mcrs_minecraft_render::{DEPTH_COMPARE, FrameView, WorldPass};
+use mcrs_minecraft_render::{DEPTH_COMPARE, FrameView, Placement, Terrain, Upload, Uploads, WorldPass};
 use mcrs_minecraft_volume::{BlockVolume, LightVolume};
 use mcrs_voxel::BlockPos;
 use sector0_data::ModuleKind;
@@ -39,6 +43,7 @@ pub(crate) mod gunfire;
 pub(crate) mod rain;
 
 pub const MAX_PARTICLES: usize = 16_384;
+pub const MAX_BLOCK_CHIPS: usize = 2_048;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParticleKind {
@@ -177,9 +182,24 @@ pub struct BoreWispEmitter {
     pub is_cannon: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct BlockChipParticle {
+    pub pos_world: [f64; 3],
+    pub vel: [f32; 3],
+    pub size: f32,
+    pub block_state: u16,
+    pub uv_crop: [f32; 2],
+    pub fallback_rgb: [f32; 3],
+    pub gravity: f32,
+    pub drag: f32,
+    pub age: f32,
+    pub lifetime: f32,
+}
+
 #[derive(Resource, Default, Debug)]
 pub struct Sector0VfxPool {
     pub particles: Vec<Particle>,
+    pub block_chips: Vec<BlockChipParticle>,
     pub smoke_clouds: Vec<ActiveSmokeCloud>,
     pub(crate) cloud_stamp: (u32, Option<u32>),
     pub bore_wisps: Vec<BoreWispEmitter>,
@@ -235,6 +255,21 @@ impl Sector0VfxPool {
 
     pub(crate) fn rand_signed(&mut self) -> f32 {
         self.next_rand() * 2.0 - 1.0
+    }
+
+    pub fn push_block_chip(&mut self, chip: BlockChipParticle) {
+        if !chip.pos_world.iter().all(|v| v.is_finite())
+            || !chip.vel.iter().all(|v| v.is_finite())
+            || !chip.size.is_finite()
+            || !chip.lifetime.is_finite()
+            || chip.lifetime <= 0.0
+        {
+            return;
+        }
+        if self.block_chips.len() >= MAX_BLOCK_CHIPS {
+            self.block_chips.swap_remove(0);
+        }
+        self.block_chips.push(chip);
     }
 
     pub fn push(&mut self, p: Particle) {
@@ -1439,6 +1474,29 @@ impl Sector0VfxPool {
             p.size = (p.size + p.grow_rate * grow_scale * dt).max(0.04);
             true
         });
+        self.block_chips.retain_mut(|c| {
+            c.age += dt;
+            if c.age >= c.lifetime {
+                return false;
+            }
+            let damp = (1.0 - c.drag * dt).clamp(0.1, 1.0);
+            c.vel[0] *= damp;
+            c.vel[1] = (c.vel[1] - c.gravity * dt) * damp;
+            c.vel[2] *= damp;
+            let nx = c.pos_world[0] + f64::from(c.vel[0] * dt);
+            let ny = c.pos_world[1] + f64::from(c.vel[1] * dt);
+            let nz = c.pos_world[2] + f64::from(c.vel[2] * dt);
+            let cell = IVec3::new(nx.floor() as i32, ny.floor() as i32, nz.floor() as i32);
+            if c.vel[1] < 0.0 && is_solid(cell) {
+                c.vel[0] *= 0.42;
+                c.vel[1] = 0.0;
+                c.vel[2] *= 0.42;
+                c.pos_world[1] = f64::from(cell.y + 1) + 0.045;
+            } else {
+                c.pos_world = [nx, ny, nz];
+            }
+            true
+        });
     }
 }
 
@@ -1463,16 +1521,105 @@ struct ParticleInstanceGpu {
     axis_len: [f32; 4],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct BlockChipInstanceGpu {
+    pos_size: [f32; 4],
+    light_alpha: [f32; 4],
+    atlas_origin: [u32; 4],
+    crop_world_xz: [f32; 4],
+}
+
+#[derive(Resource, Default)]
+pub(crate) struct BlockSpriteCache {
+    /// `BlockStateId::number() as u16 -> (sprite_id, tint_idx, face_priority)`.
+    by_state: HashMap<u16, (u16, u8, u8)>,
+}
+
+impl BlockSpriteCache {
+    fn observe_placement(&mut self, p: &Placement, columns: &ColumnStore) {
+        let [desc] = p.sections.1.as_slice() else {
+            return;
+        };
+        if desc.scale != 1 {
+            return;
+        }
+        let sec_base = IVec3::from_array(desc.section) * 16;
+        for &[w0, w1] in &p.quads.1 {
+            let x = QUAD_X.get(u64::from(w0)) as i32;
+            let y = QUAD_Y.get(u64::from(w0)) as i32;
+            let z = QUAD_Z.get(u64::from(w0)) as i32;
+            let face = QUAD_FACE.get(u64::from(w0)) as u8;
+            let base = QUAD_FACE_BASE.get(u64::from(w1)) as usize;
+            let Some(&face_words) = p.faces.1.get(base) else {
+                continue;
+            };
+            let sprite = FACE_SPRITE.get(u64::from(face_words[0])) as u16;
+            let tint = FACE_TINT.get(u64::from(face_words[1])) as u8;
+            // Prefer side faces (2..=5) over top (0) and bottom (1), matching vanilla TerrainParticle.
+            let prio = match face {
+                2..=5 => 3,
+                0 => 2,
+                _ => 1,
+            };
+            let wp = BlockPos::new(sec_base.x + x, sec_base.y + y, sec_base.z + z);
+            if let Ok(state) = columns.block(wp) {
+                let key = state.number() as u16;
+                if self
+                    .by_state
+                    .get(&key)
+                    .is_none_or(|&(_, _, old_p)| prio > old_p)
+                {
+                    self.by_state.insert(key, (sprite, tint, prio));
+                }
+            }
+        }
+        for quad in p.vertices.1.as_chunks::<12>().0 {
+            let mut total = IVec3::ZERO;
+            for &[xyz, ..] in quad.as_chunks::<3>().0 {
+                total += IVec3::new(
+                    (xyz & 1023) as i32,
+                    ((xyz >> 10) & 1023) as i32,
+                    ((xyz >> 20) & 1023) as i32,
+                );
+            }
+            let local = total / 128 - IVec3::splat(2);
+            if local.min_element() < 0 || local.max_element() >= 16 {
+                continue;
+            }
+            let sprite = (quad[2] & 0xFFFF) as u16;
+            let tint = (((quad[1] >> 28) & 0xF) | (((quad[0] >> 30) & 0x3) << 4)) as u8;
+            let wp = BlockPos::new(
+                sec_base.x + local.x,
+                sec_base.y + local.y,
+                sec_base.z + local.z,
+            );
+            if let Ok(state) = columns.block(wp) {
+                let key = state.number() as u16;
+                self.by_state.entry(key).or_insert((sprite, tint, 2));
+            }
+        }
+    }
+}
+
 #[derive(Resource, Default)]
 pub(crate) struct ExtractedVfx {
     config: Sector0RenderConfig,
     particles: Vec<Particle>,
     particle_lights: Vec<u8>,
+    block_chips: Vec<BlockChipParticle>,
+    block_chip_lights: Vec<u8>,
     time_sec: f32,
     rain_level: f32,
     thunder_level: f32,
     combat_haze: f32,
     blizzard_haze: f32,
+}
+
+#[derive(Resource)]
+pub(crate) struct BlockChipGpuPipeline {
+    pipeline: wgpu::RenderPipeline,
+    instances_buf: wgpu::Buffer,
 }
 
 #[derive(Resource)]
@@ -1499,6 +1646,7 @@ impl Plugin for Sector0VfxPassPlugin {
         };
         render_app
             .init_resource::<ExtractedVfx>()
+            .init_resource::<BlockSpriteCache>()
             .add_systems(ExtractSchedule, extract_vfx)
             .add_systems(
                 Core3d,
@@ -2527,9 +2675,16 @@ fn step_vfx_pool(
     });
 }
 
-fn extract_vfx(main: Res<MainWorld>, mut extracted: ResMut<ExtractedVfx>) {
+fn extract_vfx(
+    main: Res<MainWorld>,
+    mut extracted: ResMut<ExtractedVfx>,
+    uploads: Option<Res<Uploads>>,
+    mut sprite_cache: ResMut<BlockSpriteCache>,
+) {
     extracted.particles.clear();
     extracted.particle_lights.clear();
+    extracted.block_chips.clear();
+    extracted.block_chip_lights.clear();
     if let Some(cfg) = main.get_resource::<Sector0RenderConfig>() {
         extracted.config = *cfg;
     }
@@ -2544,6 +2699,18 @@ fn extract_vfx(main: Res<MainWorld>, mut extracted: ResMut<ExtractedVfx>) {
     }
     if let Some(pool) = main.get_resource::<Sector0VfxPool>() {
         extracted.particles.extend(pool.particles.iter().cloned());
+        extracted.block_chips.extend(pool.block_chips.iter().cloned());
+    }
+    // Peek newly meshed terrain placements once to populate BlockStateId -> (sprite_id, tint_idx)
+    // without perturbing mcrs's upload queue order or backpressure.
+    if let (Some(queue), Some(columns)) = (uploads.as_deref(), main.get_resource::<ColumnStore>()) {
+        for _ in 0..queue.waiting() {
+            let Some(upload) = queue.pop() else { break };
+            if let Upload::Geometry(p) = &upload {
+                sprite_cache.observe_placement(p, columns);
+            }
+            queue.push(upload);
+        }
     }
     // Live 3D vehicle projectile tracers, client small-arms tracers, and caliber shell casings.
     if let Some(ws) = main.get_resource::<Sector0ClientWorldState>() {
@@ -2580,6 +2747,20 @@ fn extract_vfx(main: Res<MainWorld>, mut extracted: ResMut<ExtractedVfx>) {
             _ => 0xFF,
         };
         ex.particle_lights.push(light);
+    }
+    ex.block_chip_lights.reserve(ex.block_chips.len());
+    for c in &ex.block_chips {
+        let light = columns
+            .and_then(|col| {
+                col.light(BlockPos::new(
+                    c.pos_world[0].floor() as i32,
+                    c.pos_world[1].floor() as i32,
+                    c.pos_world[2].floor() as i32,
+                ))
+                .ok()
+            })
+            .unwrap_or(0x0F);
+        ex.block_chip_lights.push(light);
     }
     if let Some(probe) = main.get_resource::<crate::qa_bridge::weather::WeatherProbe>() {
         probe.publish(&extracted.particles, extracted.particles.capacity());
@@ -2724,6 +2905,69 @@ fn create_vfx_pipeline(device: &wgpu::Device) -> VfxGpuPipeline {
     }
 }
 
+fn create_block_chip_pipeline(
+    device: &wgpu::Device,
+    cache: &PipelineCache,
+    vfx_bgl: &wgpu::BindGroupLayout,
+    terrain: &Terrain,
+) -> BlockChipGpuPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("sector0_vfx_block_chip_wgsl"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/vfx_block_chip.wgsl").into()),
+    });
+    let tiles_bgl = cache.get_bind_group_layout(terrain.draw_layout());
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("sector0_vfx_block_chip_layout"),
+        bind_group_layouts: &[Some(vfx_bgl), Some(&tiles_bgl)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("sector0_vfx_block_chip_pipeline"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: CORE_3D_DEPTH_FORMAT,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(DEPTH_COMPARE),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: Sector0HdrTarget::FORMAT,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+    let instances_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sector0_vfx_block_chip_instances"),
+        size: (MAX_BLOCK_CHIPS * std::mem::size_of::<BlockChipInstanceGpu>()) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    BlockChipGpuPipeline {
+        pipeline,
+        instances_buf,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_vfx_pass(
     mut commands: Commands,
@@ -2735,6 +2979,10 @@ pub(crate) fn run_vfx_pass(
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     pipe_opt: Option<Res<VfxGpuPipeline>>,
+    terrain: Option<Res<Terrain>>,
+    pipeline_cache: Res<PipelineCache>,
+    sprite_cache: Res<BlockSpriteCache>,
+    chip_pipe_opt: Option<Res<BlockChipGpuPipeline>>,
     mut details: super::gpu_timers::Details,
     mut ctx: RenderContext,
 ) {
@@ -2743,12 +2991,28 @@ pub(crate) fn run_vfx_pass(
         commands.insert_resource(create_vfx_pipeline(wgpu_dev));
         return;
     }
+    let Some(pipe) = pipe_opt else {
+        return;
+    };
+    if chip_pipe_opt.is_none()
+        && let Some(t) = terrain.as_deref()
+    {
+        commands.insert_resource(create_block_chip_pipeline(
+            wgpu_dev,
+            &pipeline_cache,
+            &pipe.bgl,
+            t,
+        ));
+    }
     let plan = extracted.config.resolve();
-    if !plan.use_hdr_pipeline || !plan.enable_vfx || extracted.particles.is_empty() {
+    if !plan.use_hdr_pipeline
+        || !plan.enable_vfx
+        || (extracted.particles.is_empty() && extracted.block_chips.is_empty())
+    {
         return;
     }
-    let (Some(frame_view), Some(depth_copy), Some(hdr_target), Some(pipe)) =
-        (frame_view, depth_copy, hdr_target, pipe_opt)
+    let (Some(frame_view), Some(depth_copy), Some(hdr_target)) =
+        (frame_view, depth_copy, hdr_target)
     else {
         return;
     };
@@ -2930,16 +3194,75 @@ pub(crate) fn run_vfx_pass(
     let smoke_count = (weather_parts.len() + smoke_parts.len()) as u32;
     let additive_count = additive_parts.len() as u32;
     let total = opaque_count + smoke_count + additive_count;
-    if total == 0 {
+
+    let mut chip_gpu: Vec<BlockChipInstanceGpu> = Vec::new();
+    let flir_active = matches!(
+        extracted.config.optics,
+        OpticsMode::FlirWhiteHot | OpticsMode::FlirBlackHot
+    );
+    if chip_pipe_opt.is_some() && terrain.is_some() && !extracted.block_chips.is_empty() {
+        let origin_x = (cam_sec.x * 16) as u32;
+        let origin_z = (cam_sec.z * 16) as u32;
+        chip_gpu.reserve(extracted.block_chips.len().min(MAX_BLOCK_CHIPS));
+        for (idx, c) in extracted.block_chips.iter().take(MAX_BLOCK_CHIPS).enumerate() {
+            let rel = Vec3::new(
+                (c.pos_world[0] - f64::from(cam_sec.x) * 16.0) as f32,
+                (c.pos_world[1] - f64::from(cam_sec.y) * 16.0) as f32,
+                (c.pos_world[2] - f64::from(cam_sec.z) * 16.0) as f32,
+            );
+            let age_01 = (c.age / c.lifetime).clamp(0.0, 1.0);
+            let alpha = (1.0 - age_01 * age_01 * 0.65).clamp(0.0, 1.0);
+            let packed_light = extracted.block_chip_lights.get(idx).copied().unwrap_or(0x0F);
+            let sky_l = (f32::from(packed_light & 0x0F) / 15.0).powf(1.35);
+            let blk_l = (f32::from(packed_light >> 4) / 15.0).powf(1.7);
+            let light_rgb = if flir_active {
+                [0.32; 3]
+            } else {
+                let sky_lit = sky_l * (0.18 + 0.82 * daylight);
+                [
+                    (sky_lit * 0.96 + blk_l * 1.12 + 0.03).min(1.35),
+                    (sky_lit * 0.99 + blk_l * 0.84 + 0.03).min(1.30),
+                    (sky_lit * 1.06 + blk_l * 0.52 + 0.035).min(1.30),
+                ]
+            };
+            let (sprite_id, tint_idx) = sprite_cache
+                .by_state
+                .get(&c.block_state)
+                .map_or((0xFFFF_u32, 0_u32), |&(sp, ti, _)| (u32::from(sp), u32::from(ti)));
+            let color_light = if sprite_id >= 0xFFFF {
+                [
+                    c.fallback_rgb[0] * light_rgb[0],
+                    c.fallback_rgb[1] * light_rgb[1],
+                    c.fallback_rgb[2] * light_rgb[2],
+                    alpha,
+                ]
+            } else {
+                [light_rgb[0], light_rgb[1], light_rgb[2], alpha]
+            };
+            chip_gpu.push(BlockChipInstanceGpu {
+                pos_size: [rel.x, rel.y, rel.z, c.size],
+                light_alpha: color_light,
+                atlas_origin: [sprite_id, tint_idx, origin_x, origin_z],
+                crop_world_xz: [c.uv_crop[0], c.uv_crop[1], rel.x, rel.z],
+            });
+        }
+    }
+    let chip_count = chip_gpu.len() as u32;
+    if total == 0 && chip_count == 0 {
         return;
     }
 
-    let mut flat: Vec<ParticleInstanceGpu> = Vec::with_capacity(total as usize);
-    flat.extend(opaque_parts);
-    flat.extend(weather_parts);
-    flat.extend(smoke_parts.into_iter().map(|(_, g)| g));
-    flat.extend(additive_parts);
-    queue.write_buffer(&pipe.instances_buf, 0, bytemuck::cast_slice(&flat));
+    if total > 0 {
+        let mut flat: Vec<ParticleInstanceGpu> = Vec::with_capacity(total as usize);
+        flat.extend(opaque_parts);
+        flat.extend(weather_parts);
+        flat.extend(smoke_parts.into_iter().map(|(_, g)| g));
+        flat.extend(additive_parts);
+        queue.write_buffer(&pipe.instances_buf, 0, bytemuck::cast_slice(&flat));
+    }
+    if let (Some(cp), true) = (chip_pipe_opt.as_deref(), chip_count > 0) {
+        queue.write_buffer(&cp.instances_buf, 0, bytemuck::cast_slice(&chip_gpu));
+    }
 
     let clip_from_rel = Mat4::from_cols_array(&frame_view.clip_from_relative.to_cols_array());
     let rel_from_clip = clip_from_rel.inverse();
@@ -3017,6 +3340,29 @@ pub(crate) fn run_vfx_pass(
         ],
     });
 
+    let chip_bg = if let (Some(cp), true) = (chip_pipe_opt.as_deref(), chip_count > 0) {
+        Some(wgpu_dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sector0_vfx_block_chip_bg"),
+            layout: &pipe.bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: pipe.uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: cp.instances_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&depth_copy.view),
+                },
+            ],
+        }))
+    } else {
+        None
+    };
+
     let gpu_time = details.begin(wgpu_dev, "particles");
     let mut pass = ctx
         .command_encoder()
@@ -3041,22 +3387,32 @@ pub(crate) fn run_vfx_pass(
             occlusion_query_set: None,
             multiview_mask: None,
         });
-    pass.set_bind_group(0, &bg, &[]);
-    if opaque_count > 0 {
-        pass.set_pipeline(&pipe.opaque_pipeline);
-        pass.draw(0..6, 0..opaque_count);
+    if let (Some(cp), Some(cbg), Some(t)) =
+        (chip_pipe_opt.as_deref(), chip_bg.as_ref(), terrain.as_deref())
+    {
+        pass.set_pipeline(&cp.pipeline);
+        pass.set_bind_group(0, cbg, &[]);
+        pass.set_bind_group(1, t.draw_bind_group(), &[]);
+        pass.draw(0..6, 0..chip_count);
     }
-    let smoke_start = opaque_count;
-    let smoke_end = smoke_start + smoke_count;
-    if smoke_count > 0 {
-        pass.set_pipeline(&pipe.smoke_pipeline);
-        pass.draw(0..6, smoke_start..smoke_end);
-    }
-    let add_start = smoke_end;
-    let add_end = add_start + additive_count;
-    if additive_count > 0 {
-        pass.set_pipeline(&pipe.additive_pipeline);
-        pass.draw(0..6, add_start..add_end);
+    if total > 0 {
+        pass.set_bind_group(0, &bg, &[]);
+        if opaque_count > 0 {
+            pass.set_pipeline(&pipe.opaque_pipeline);
+            pass.draw(0..6, 0..opaque_count);
+        }
+        let smoke_start = opaque_count;
+        let smoke_end = smoke_start + smoke_count;
+        if smoke_count > 0 {
+            pass.set_pipeline(&pipe.smoke_pipeline);
+            pass.draw(0..6, smoke_start..smoke_end);
+        }
+        let add_start = smoke_end;
+        let add_end = add_start + additive_count;
+        if additive_count > 0 {
+            pass.set_pipeline(&pipe.additive_pipeline);
+            pass.draw(0..6, add_start..add_end);
+        }
     }
     drop(pass);
     if let Some(sample) = gpu_time {
@@ -3126,6 +3482,7 @@ mod tests {
         };
         for (name, src) in [
             ("vfx_particle.wgsl", include_str!("../shaders/vfx_particle.wgsl")),
+            ("vfx_block_chip.wgsl", include_str!("../shaders/vfx_block_chip.wgsl")),
             ("viewmodel.wgsl", include_str!("../shaders/viewmodel.wgsl")),
             ("decal.wgsl", include_str!("../shaders/decal.wgsl")),
         ] {

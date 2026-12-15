@@ -53,6 +53,7 @@ impl Plugin for Sector0InfantryPlugin {
             .add_systems(FixedPreUpdate, support::settle.after(crawl::prepare))
             .add_systems(FixedPostUpdate, (crawl::finish, support::remember).chain())
             .add_observer(reset_sway_on_teleport)
+            .add_observer(world_interact::observe_level_events)
             .add_systems(
                 PreUpdate,
                 (camera::scale_zoom_input, control::reserve_inspection_digits)

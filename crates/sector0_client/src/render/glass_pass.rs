@@ -186,7 +186,7 @@ pub(crate) fn classify_glass_block_name(name: &str) -> Option<GlassStyle> {
     };
     Some(GlassStyle {
         rgb,
-        alpha: 0.46,
+        alpha: 0.28,
         kind: 1,
         is_pane,
     })
@@ -512,9 +512,7 @@ fn rebuild_dirty_glass_columns(
                                 if let Ok(nb) = columns.block(BlockPos::new(wx + dx, wy + dy, wz + dz))
                                 {
                                     let nb_flags = blocks.0.state(nb).flags;
-                                    if (fi <= 1
-                                        && classify_glass_state(&blocks, nb)
-                                            .is_some_and(|s| s.is_pane))
+                                    if classify_glass_state(&blocks, nb).is_some_and(|s| s.is_pane)
                                         || nb_flags.contains(BlockStateFlags::IS_SOLID_RENDER)
                                     {
                                         cull[fi] = true;
@@ -586,7 +584,10 @@ fn extract_glass(main: Res<MainWorld>, mut extracted: ResMut<ExtractedGlass>) {
     extracted.rain_level = main
         .get_resource::<Sector0AtmosphereState>()
         .map_or(0.0, |a| a.rain_level);
-    if !extracted.config.resolve().use_hdr_pipeline {
+    let plan = extracted.config.resolve();
+    if !plan.use_hdr_pipeline
+        || (!plan.disable_mcrs_translucent && !extracted.config.optics.is_active())
+    {
         return;
     }
     let Some(cache) = main.get_resource::<GlassColumnCache>() else {
@@ -596,8 +597,8 @@ fn extract_glass(main: Res<MainWorld>, mut extracted: ResMut<ExtractedGlass>) {
         .get_resource::<CameraOrigin>()
         .map_or(IVec3::ZERO, |o| o.section);
     let max_chunk_dist = match extracted.config.preset {
-        crate::render::config::Sector0ShaderPreset::High => 10,
-        _ => 7,
+        crate::render::config::Sector0ShaderPreset::High => 16,
+        _ => 12,
     };
     for (col, quads) in &cache.by_column {
         if (col.x - cam_sec.x).abs() <= max_chunk_dist
@@ -673,7 +674,7 @@ fn create_glass_pipeline(device: &wgpu::Device) -> GlassGpuPipeline {
         },
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
-            cull_mode: None,
+            cull_mode: Some(wgpu::Face::Back),
             ..Default::default()
         },
         depth_stencil: Some(wgpu::DepthStencilState {
@@ -810,13 +811,28 @@ pub(crate) fn run_glass_pass(
     }
 
     let clip_from_rel = Mat4::from_cols_array(&frame_view.clip_from_relative.to_cols_array());
-    let (sun_dir, day) = if let Some(sky) = sky.as_deref() {
+    let (sun_dir, day, sky_rgb) = if let Some(sky) = sky.as_deref() {
+        let day = super::atmosphere::field_daylight(sky.uniform.angles[0], sky.uniform.sky_light[3]);
+        let clamp_f = |v: f32, lo: f32, hi: f32, fb: f32| {
+            if v.is_finite() { v.clamp(lo, hi) } else { fb }
+        };
+        let sky_factor = clamp_f(sky.uniform.sky_light[3], 0.0, 1.0, day);
+        let sky_tint_luma = (clamp_f(sky.uniform.sky_light[0], 0.0, 1.0, 0.85)
+            + clamp_f(sky.uniform.sky_light[1], 0.0, 1.0, 0.85)
+            + clamp_f(sky.uniform.sky_light[2], 0.0, 1.0, 0.85))
+            / 3.0;
+        let sky_scale = sky_tint_luma * sky_factor.powf(1.25) * (0.28 + 0.72 * day);
         (
             compute_sky_light_dir(Some(sky)),
-            super::atmosphere::field_daylight(sky.uniform.angles[0], sky.uniform.sky_light[3]),
+            day,
+            [
+                0.42 * sky_scale + 0.022,
+                0.54 * sky_scale + 0.030,
+                0.76 * sky_scale + 0.048,
+            ],
         )
     } else {
-        (compute_sky_light_dir(None), 1.0)
+        (compute_sky_light_dir(None), 1.0, [0.44, 0.57, 0.81])
     };
     let optics_code = match extracted.config.optics {
         OpticsMode::None => 0.0,
@@ -833,7 +849,7 @@ pub(crate) fn run_glass_pass(
             day,
         ],
         sun_dir_rain: [sun_dir.x, sun_dir.y, sun_dir.z, extracted.rain_level],
-        sky_color: [0.58, 0.72, 0.94, optics_code],
+        sky_color: [sky_rgb[0], sky_rgb[1], sky_rgb[2], optics_code],
     };
     queue.write_buffer(&pipe.uniform_buf, 0, bytemuck::bytes_of(&u));
 

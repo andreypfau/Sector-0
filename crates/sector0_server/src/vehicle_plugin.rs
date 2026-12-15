@@ -1385,6 +1385,7 @@ type StepVehiclePlayerQuery<'w, 's> = Query<
         Option<&'static VehicleOccupant>,
         Option<&'static PlayerMedical>,
         Option<&'static PlayerPostureState>,
+        Option<&'static crate::weapon_plugin::PlayerStanceServerState>,
     ),
     With<Player>,
 >;
@@ -5343,7 +5344,7 @@ pub fn step_vehicles(
     let mut owner_sessions: HashMap<Entity, PlayerSession> = HashMap::new();
     let mut net_ids: HashMap<Entity, u32> = HashMap::new();
     let mut seated_entities: HashMap<Entity, Entity> = HashMap::new();
-    for (pe, owner, _, _, occ, _, _) in &players {
+    for (pe, owner, _, _, occ, _, _, _) in &players {
         sessions.push(owner.0);
         owner_sessions.insert(pe, owner.0);
         net_ids.insert(pe, player_network_id(owner.0) as u32);
@@ -7200,10 +7201,10 @@ pub fn step_vehicles(
     // 3) Tank-vs-Walking-Player OBB collision (synced hull deck heights + strictly horizontal turret pushout).
     let walking_player_positions: Vec<glam::DVec3> = players
         .iter()
-        .filter(|(_, _, _, _, occ, med, _)| {
+        .filter(|(_, _, _, _, occ, med, _, _)| {
             occ.is_none() && !med.is_some_and(|m| m.0.life_state == LifeState::Dead)
         })
-        .map(|(_, _, tf, _, _, _, _)| {
+        .map(|(_, _, tf, _, _, _, _, _)| {
             glam::DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z)
         })
         .collect();
@@ -7246,13 +7247,14 @@ pub fn step_vehicles(
             })
             .collect();
 
-        for (p_entity, _, mut tf, _, occ, med, posture) in &mut players {
+        for (p_entity, _, mut tf, _, occ, med, posture, stance) in &mut players {
             if occ.is_some() || med.is_some_and(|m| m.0.life_state == LifeState::Dead) {
                 continue;
             }
             let is_prone_or_down = med
                 .is_some_and(|m| matches!(m.0.life_state, LifeState::Downed { .. }))
-                || posture.is_some_and(|p| p.is_immobilized());
+                || posture.is_some_and(|p| p.is_immobilized())
+                || stance.is_some_and(|s| s.controller.current == sector0_weapons::PlayerStance::Prone);
             let player_h = if is_prone_or_down { 0.65_f32 } else { 1.80_f32 };
 
             for snap in &vehicle_snapshots {
@@ -7491,7 +7493,12 @@ pub fn step_vehicles(
                     tf.set_if_neq(tf.with_translation(pushed));
                 } else if p_local.y < support_y - 0.16 {
                     let veh_speed = snap.vel.length();
-                    let in_track = is_point_in_vehicle_track_band(p_local, snap.half);
+                    let track_half = if is_prone_or_down {
+                        glam::Vec3::new(snap.half.x, snap.half.y, snap.half.z + PLAYER_HALF_WIDTH_M)
+                    } else {
+                        snap.half
+                    };
+                    let in_track = is_point_in_vehicle_track_band(p_local, track_half);
                     if in_track
                         && ((is_prone_or_down && veh_speed >= 0.35)
                             || (veh_speed >= 2.0 && p_local.y < 0.85))
@@ -7515,6 +7522,11 @@ pub fn step_vehicles(
                             });
                             continue;
                         }
+                    }
+                    // Allow a crawling/downed player to slide underneath the high tank belly
+                    // between the tracks (or get caught by a track) instead of bulldozing them away.
+                    if is_prone_or_down && p_local.y < 0.70 {
+                        continue;
                     }
 
                     let pen_x = ex - p_local.x.abs();

@@ -753,14 +753,14 @@ fn build_corpse_ragdoll_msg(
     }
 }
 
-fn dismember_to_corpse_posture(kind: DismembermentKind) -> (NpcPosture, u8) {
+fn dismember_to_corpse_posture(kind: DismembermentKind, zone: BodyZone) -> (NpcPosture, u8) {
     match kind {
         DismembermentKind::IntactRagdoll => (NpcPosture::DeadIntact, 0),
         DismembermentKind::ZoneDestroyed(z) => (NpcPosture::DeadTornOpen, zone_bit_mask_for(z)),
         DismembermentKind::FullBlastScatter => {
             (NpcPosture::DeadTornOpen, ZONE_BIT_OBLITERATED | 0x7F)
         }
-        DismembermentKind::Crushed => (NpcPosture::DeadCrushed, ZONE_BIT_HEAD),
+        DismembermentKind::Crushed => (NpcPosture::DeadCrushed, zone_bit_mask_for(zone)),
     }
 }
 
@@ -793,7 +793,7 @@ pub fn apply_postmortem_corpse_damage(
     if kind == DismembermentKind::IntactRagdoll {
         return None;
     }
-    let (next_posture, add_mask) = dismember_to_corpse_posture(kind);
+    let (next_posture, add_mask) = dismember_to_corpse_posture(kind, zone);
     if next_posture == corpse.posture && (corpse.destroyed_zones_mask & add_mask) == add_mask {
         return None;
     }
@@ -2048,7 +2048,7 @@ fn build_and_broadcast_player_corpse(
 ) -> PlayerCorpseEntity {
     let safe_imp = sanitize_impulse(impulse);
     let corpse_id = runtime.alloc_corpse_id();
-    let (posture, mask) = dismember_to_corpse_posture(kind);
+    let (posture, mask) = dismember_to_corpse_posture(kind, BodyZone::Thorax);
     let lean_dir_rad = if safe_imp[0] * safe_imp[0] + safe_imp[2] * safe_imp[2] > 1e-4 {
         crate::npc_plugin::angle_of_xz(glam::Vec3::new(safe_imp[0], 0.0, safe_imp[2]))
     } else {
@@ -3123,11 +3123,23 @@ pub(crate) fn step_medical_simulation(
             commands.entity(c_ent).despawn();
             continue;
         }
-        if corpse.posture == NpcPosture::DeadCrushed
-            || (corpse.destroyed_zones_mask & ZONE_BIT_OBLITERATED) != 0
+        if (corpse.destroyed_zones_mask & ZONE_BIT_OBLITERATED) != 0
+            || (corpse.destroyed_zones_mask & 0x7F) == 0x7F
         {
             continue;
         }
+        let base_pos = glam::DVec3::new(corpse.pos.x, corpse.pos.y, corpse.pos.z);
+        let dir = glam::Vec3::new(corpse.lean_dir_rad.sin(), 0.0, corpse.lean_dir_rad.cos());
+        let side = glam::Vec3::new(-dir.z, 0.0, dir.x);
+        let probes: [(BodyZone, glam::DVec3); 7] = [
+            (BodyZone::Head, base_pos + (dir * 0.76).as_dvec3()),
+            (BodyZone::Thorax, base_pos + (dir * 0.28).as_dvec3()),
+            (BodyZone::Stomach, base_pos + (dir * 0.05).as_dvec3()),
+            (BodyZone::LeftArm, base_pos + (dir * 0.28 + side * 0.34).as_dvec3()),
+            (BodyZone::RightArm, base_pos + (dir * 0.28 - side * 0.34).as_dvec3()),
+            (BodyZone::LeftLeg, base_pos + (dir * -0.52 + side * 0.16).as_dvec3()),
+            (BodyZone::RightLeg, base_pos + (dir * -0.52 - side * 0.16).as_dvec3()),
+        ];
         for v in &vehicles {
             let speed = v.chassis.vel.length() as f32;
             if speed < TRACK_CRUSH_MIN_SPEED_MPS {
@@ -3138,14 +3150,29 @@ pub(crate) fn step_medical_simulation(
             };
             let half = vehicle_hull_half_extents_m(spec);
             let rot = v.chassis.rotation();
-            let rel = (glam::DVec3::new(corpse.pos.x, corpse.pos.y, corpse.pos.z) - v.chassis.pos)
-                .as_vec3();
-            let local = rot.inverse() * rel;
-            if is_point_in_vehicle_track_band(local, half) {
-                let imp = (v.chassis.vel.as_vec3() * 0.4).to_array();
+            let mut hit_mask = 0u8;
+            let mut first_zone = None;
+            let mut pop_side = 1.0_f32;
+            for (zone, pt) in probes {
+                if (corpse.destroyed_zones_mask & zone_bit_mask_for(zone)) != 0 {
+                    continue;
+                }
+                let local = rot.inverse() * (pt - v.chassis.pos).as_vec3();
+                if is_point_in_vehicle_track_band(local, half) {
+                    hit_mask |= zone_bit_mask_for(zone);
+                    if first_zone.is_none() {
+                        first_zone = Some(zone);
+                        pop_side = if local.x >= 0.0 { 1.0 } else { -1.0 };
+                    }
+                }
+            }
+            if let Some(zone) = first_zone {
+                let outward = rot * glam::Vec3::new(pop_side * 2.4, 0.35, 0.0);
+                let imp = (outward + v.chassis.vel.as_vec3() * 0.25).to_array();
+                corpse.destroyed_zones_mask |= hit_mask & !zone_bit_mask_for(zone);
                 if let Some(upd) = apply_postmortem_corpse_damage(
                     &mut corpse,
-                    BodyZone::Head,
+                    zone,
                     10.0,
                     DamageCause::TrackCrush,
                     0.0,

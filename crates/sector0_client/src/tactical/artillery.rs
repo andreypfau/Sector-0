@@ -1415,9 +1415,6 @@ fn apply_artillery_action(
                         deploy: want_deploy,
                     }),
                 );
-                sound_requests.write(PlaySoundRequest {
-                    relative_path: "artillery/spade_hydraulics.ogg".to_owned(),
-                });
             }
         }
         ArtyBtnAction::ClearMarkers => {
@@ -1572,9 +1569,6 @@ pub fn poll_artillery_controls(
                     deploy: want_deploy,
                 }),
             );
-            sound_requests.write(PlaySoundRequest {
-                relative_path: "artillery/spade_hydraulics.ogg".to_owned(),
-            });
         }
         if keys.just_pressed(KeyCode::KeyO) && caps.has_pod_reload {
             let _ = send_sector0_client_message(
@@ -1584,9 +1578,6 @@ pub fn poll_artillery_controls(
                     action: 2,
                 }),
             );
-            sound_requests.write(PlaySoundRequest {
-                relative_path: "mlrs/crane_reload.ogg".to_owned(),
-            });
         }
     }
 

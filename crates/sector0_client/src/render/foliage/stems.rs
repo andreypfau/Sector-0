@@ -21,7 +21,7 @@ const QUAD_BYTES: u64 = (WORDS * size_of::<u32>()) as u64;
 const MARK: u32 = 0x3fff_ffff;
 const MAX_TRACKED: usize = 524_288;
 const MAX_ACTIVE: usize = 65_536;
-const NEAR: i32 = 3;
+const NEAR: i32 = 4;
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]

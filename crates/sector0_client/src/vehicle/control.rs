@@ -497,7 +497,7 @@ pub fn send_seat_action(
     kind: SeatActionKind,
     vehicle_id: u32,
     seat_id: String,
-    sound_requests: &mut MessageWriter<PlaySoundRequest>,
+    _sound_requests: &mut MessageWriter<PlaySoundRequest>,
 ) -> Result<(), String> {
     if kind == SeatActionKind::Enter {
         sync_player_look_to_server(conn, ctrl.view_yaw_deg, ctrl.view_pitch_deg);
@@ -529,9 +529,6 @@ pub fn send_seat_action(
                 ctrl.last_aim_world = [p.x as f32, p.y as f32, p.z as f32];
             }
             ctrl.sanitize_for_seat(spec);
-            sound_requests.write(PlaySoundRequest {
-                relative_path: "abrams/hatch_clank.ogg".to_owned(),
-            });
         }
         SeatActionKind::SwitchSeat => {
             ctrl.seated_vehicle_id = Some(vehicle_id);
@@ -559,9 +556,6 @@ pub fn send_seat_action(
             ctrl.unseat_and_reset();
             // Hold unseated optimistic state briefly until server broadcasts cleared SeatOccupancy.
             ctrl.pending_confirm_timer_s = 0.75;
-            sound_requests.write(PlaySoundRequest {
-                relative_path: "abrams/hatch_clank.ogg".to_owned(),
-            });
         }
     }
     Ok(())

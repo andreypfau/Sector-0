@@ -21,8 +21,9 @@ use mcrs_minecraft_protocol_game::serverbound::ServerboundCustomPayload;
 use mcrs_minecraft_protocol_game::table::game_clientbound;
 use mcrs_minecraft_resource::{ResourceLocation, rl};
 use sector0_protocol::messages::{
-    BackpackContentsSyncMsg, EwJammerEntry, FLAG_FIRE_ACTIVE, FLAG_HEADLIGHTS, FLAG_KNOCKED_OUT,
-    FLAG_STABILIZER, FLAG_TURRET_DETACHED, FiberFilamentSyncMsg, FpvLinkTelemetryMsg,
+    BackpackContentsSyncMsg, EwJammerEntry, FLAG_BLOWOUT_VENTING, FLAG_FIRE_ACTIVE,
+    FLAG_HEADLIGHTS, FLAG_KNOCKED_OUT, FLAG_REPAIRING, FLAG_STABILIZER, FLAG_TURRET_DETACHED,
+    FiberFilamentSyncMsg, FpvLinkTelemetryMsg,
     FuelFirePatchEntry, GrenadeEventMsg, IndirectSolutionMsg, MagPackSessionSyncMsg,
     MapTileChunkMsg, MedicalDetailedStateMsg, MedicalInspectSnapshotMsg, MedicalSessionAckMsg,
     MedicalStateMsg, ModuleStatusEntry, PeerMedicalVisualSyncMsg, PeerUavVisualEntry,
@@ -255,6 +256,7 @@ pub struct ClientProjectileRecord {
     pub flight_phase: u8,
     pub crack_played: bool,
     pub whistle_played: bool,
+    pub flyby_played: bool,
     pub age_s: f32,
 }
 
@@ -687,7 +689,7 @@ impl ClientVehicleRecord {
         }
 
         let dy = shortest_angle_diff(prev_tyaw, self.turret_yaw_rad);
-        let dp = self.turret_pitch_rad - prev_tpitch;
+        let dp = shortest_angle_diff(prev_tpitch, self.turret_pitch_rad);
         let tick_dt = msg.tick.saturating_sub(self.last_tick).clamp(1, 20) as f32 * 0.05;
         self.turret_angular_vel_rad_s = (dy.hypot(dp) / tick_dt).clamp(0.0, 10.0);
 
@@ -1218,6 +1220,14 @@ impl ClientVehicleRecord {
 
     pub fn is_on_fire(&self) -> bool {
         (self.flags & FLAG_FIRE_ACTIVE) != 0
+    }
+
+    pub fn is_blowout_venting(&self) -> bool {
+        (self.flags & FLAG_BLOWOUT_VENTING) != 0
+    }
+
+    pub fn is_repairing(&self) -> bool {
+        (self.flags & FLAG_REPAIRING) != 0
     }
 }
 
@@ -1828,6 +1838,7 @@ impl Sector0ClientWorldState {
                         flight_phase: 0,
                         crack_played: false,
                         whistle_played: false,
+                        flyby_played: false,
                         age_s: 0.0,
                     },
                 );

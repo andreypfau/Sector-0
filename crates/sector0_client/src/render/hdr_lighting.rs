@@ -532,11 +532,11 @@ pub(crate) fn run_hdr_lighting(
             + clamp_f(sky.uniform.sky_light[1], 0.0, 1.0, 0.85)
             + clamp_f(sky.uniform.sky_light[2], 0.0, 1.0, 0.85))
             / 3.0;
-        let sky_scale = sky_tint_luma * sky_factor.powf(1.8) * (0.14 + 0.86 * day);
+        let sky_scale = sky_tint_luma * sky_factor.powf(1.25) * (0.28 + 0.72 * day);
         let amb = [
-            0.34 * sky_scale + 0.012,
-            0.44 * sky_scale + 0.016,
-            0.62 * sky_scale + 0.026,
+            0.34 * sky_scale + 0.036,
+            0.44 * sky_scale + 0.048,
+            0.62 * sky_scale + 0.074,
         ];
         // `mcrs` stores sky.uniform.fog in sRGB — linearize once so distance fog matches linear sky.
         let srgb_to_lin = |c: f32| {

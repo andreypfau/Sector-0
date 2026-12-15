@@ -65,7 +65,12 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
 }
 
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
-    return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2));
+    let x = max(c, vec3<f32>(0.0));
+    return select(
+        pow((x + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)),
+        x / 12.92,
+        x <= vec3<f32>(0.04045),
+    );
 }
 
 fn sign_not_zero(v: vec2<f32>) -> vec2<f32> {
@@ -207,10 +212,10 @@ fn eval_sun_shadow(world_pos: vec3<f32>, n: vec3<f32>, dist_cam: f32, rot_angle:
     // orthographic depth span from cascade_for_section for the comparison.
     let c0_scale = sqrt(c0_r / 32.0);
     let c1_scale = sqrt(c1_r / 128.0);
-    let normal_bias_c0 = n * ((0.018 + 0.028 * slope) * c0_scale);
-    let normal_bias_c1 = n * ((0.040 + 0.055 * slope) * c1_scale);
-    let bias_c0 = (0.035 + 0.065 * slope) * c0_scale / max(84.0, c0_r * 2.3);
-    let bias_c1 = (0.080 + 0.135 * slope) * c1_scale / max(84.0, c1_r * 2.3);
+    let normal_bias_c0 = n * ((0.008 + 0.018 * slope) * c0_scale);
+    let normal_bias_c1 = n * ((0.022 + 0.038 * slope) * c1_scale);
+    let bias_c0 = (0.012 + 0.028 * slope) * c0_scale / max(84.0, c0_r * 2.3);
+    let bias_c1 = (0.038 + 0.075 * slope) * c1_scale / max(84.0, c1_r * 2.3);
     let texel = vec2<f32>(1.35 / 2048.0, 1.35 / 1536.0);
     let outer_filter = texel * clamp(128.0 / c1_r, 0.70, 1.35);
     let outer_radius = min(c1_r, shadow_u.focus_relative.w);
@@ -686,7 +691,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let baked = min(1.0, 0.4 + 0.6 * (max(dot(n, l0), 0.0) + max(dot(n, l1), 0.0)));
         surface = min(surface / baked, vec3<f32>(1.0));
     }
-    let albedo = srgb_to_linear(surface);
+    // Physical matte dielectric floor (~1.6% linear) keeps black concrete / coal roofs legible in
+    // daylight instead of crushing to #000000 void, while unlit interiors still go dark via irradiance.
+    let raw_albedo = srgb_to_linear(surface);
+    let albedo = select(raw_albedo, raw_albedo * 0.985 + vec3<f32>(0.016), light_gb.a > 0.5);
     let block_light = clamp(light_gb.g / 240.0, 0.0, 1.0);
     let sky_light = clamp(light_gb.b / 240.0, 0.0, 1.0);
 
@@ -712,19 +720,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let ndotl_raw = dot(n, sun_dir);
     let ndotl = max(ndotl_raw, 0.0);
-    // Keep low-angle sun direct contribution readable (matches Java Sector0ShadowBridge contrast).
-    let sun_lit_gate = smoothstep(-0.18, 0.22, ndotl_raw);
+    // Tighter lower edge prevents back-facing walls from leaking sunlit seams at block intersections.
+    let sun_lit_gate = smoothstep(-0.04, 0.22, ndotl_raw);
     let sky_exposure = mix(0.015, 1.0, sky_light * sky_light);
     let sun_direct = u.sun_color_day.rgb
         * mix(0.32, 1.0, ndotl)
         * sun_lit_gate
         * sun_shadow
         * sky_exposure
-        * mix(0.18, 1.24, day_factor);
+        * mix(0.34, 1.24, day_factor);
 
-    // Hemisphere ambient: truly dark at night and in zero-skylight rooms so flashlights/NVG matter,
-    // while keeping crisp cool sky bounce in daytime cast shadows.
-    let ground_bounce = vec3<f32>(0.20, 0.22, 0.26) * mix(0.05, 1.0, day_factor);
+    // Hemisphere ambient: readable moonlit silhouettes outdoors at night while zero-skylight rooms
+    // remain dark so flashlights/NVG matter, with crisp cool sky bounce in daytime cast shadows.
+    let ground_bounce = vec3<f32>(0.20, 0.22, 0.26) * mix(0.16, 1.0, day_factor);
     let sky_bounce = mix(ground_bounce, u.sky_ambient.rgb, n.y * 0.5 + 0.5);
     let shadow_cool = mix(vec3<f32>(0.88, 0.93, 1.06), vec3<f32>(1.0), sun_shadow);
     // Skin and native entity surfaces get diffuse daylight even when turned
@@ -732,7 +740,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let character = light_gb.a < 0.5 && light_gb.r < 0.5;
     let skin_fill = select(0.0, 0.16 * sky_light * day_factor * (1.0 - sun_lit_gate * sun_shadow), character);
     let indoor_fill = (1.0 - sky_light) * (0.0025 + 0.018 * day_factor);
-    let ambient = (sky_bounce * shadow_cool * mix(0.04, 0.74, sky_light) * mix(0.55, 1.0, day_factor)
+    let ambient = (sky_bounce * shadow_cool * mix(0.04, 0.74, sky_light) * mix(0.88, 1.0, day_factor)
         + vec3<f32>(indoor_fill)) * ao
         + vec3<f32>(skin_fill);
 
@@ -753,7 +761,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let sun_spec = select(
         pow(max(dot(n, half_sun), 0.0), mix(42.0, 18.0, up_wet))
             * (dry_glint + wet_lobe)
-            * (1.0 - smoothstep(90.0, 110.0, dist_cam))
+            * (1.0 - smoothstep(150.0, 200.0, dist_cam))
             * sun_lit_gate
             * sun_shadow
             * sky_exposure
@@ -779,7 +787,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         * (1.0 - 0.33 * cloud_cover)
         * (1.0 - 0.32 * bright_albedo);
     let gloss = select(1.0, mix(0.18, 0.46, up_wet), paint);
-    let moon = mix(vec3<f32>(1.0), vec3<f32>(0.52, 0.66, 0.90), night);
+    let moon = mix(vec3<f32>(1.0), vec3<f32>(0.84, 0.94, 1.12), night);
     let skylight = ambient * (1.0 + 0.28 * cloud_cover);
     let damp = select(1.0, 1.0 - 0.18 * up_wet, field && !character);
     var hdr = albedo * damp * ((skylight + equipment_fill + direct) * moon + block_glow)

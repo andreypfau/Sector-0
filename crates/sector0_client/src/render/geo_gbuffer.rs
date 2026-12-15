@@ -950,6 +950,8 @@ fn extract_geo_frame(
                         attachments: Default::default(),
                         light: [block_l, sky_l],
                         length: 0.,
+                        destroyed_mask: 0,
+                        crushed: false,
                     });
                 } else if let Some(rig) = ent_ref.get::<peer::Rig>()
                     && rig.pose.treatment.is_none()
@@ -968,6 +970,8 @@ fn extract_geo_frame(
                         attachments: Default::default(),
                         light: [block_l, sky_l],
                         length: 0.,
+                        destroyed_mask: 0,
+                        crushed: false,
                     });
                 } else if let Some(rig) = ent_ref.get::<peer::Rig>()
                     && let Some(held) = rig
@@ -989,6 +993,8 @@ fn extract_geo_frame(
                         attachments: Default::default(),
                         light: [block_l, sky_l],
                         length: 0.,
+                        destroyed_mask: 0,
+                        crushed: false,
                     });
                 } else if let Some(rig) = ent_ref.get::<peer::Rig>()
                     && rig.empty_hands()
@@ -1006,6 +1012,8 @@ fn extract_geo_frame(
                         attachments: Default::default(),
                         light: [block_l, sky_l],
                         length: 0.,
+                        destroyed_mask: 0,
+                        crushed: false,
                     });
                 } else if let Some(vis) = world_state.remote_weapon_visuals.get(&eid)
                     && let Some(rig) = ent_ref.get::<peer::Rig>()
@@ -1032,6 +1040,8 @@ fn extract_geo_frame(
                         }),
                         light: [block_l, sky_l],
                         length: spec.length_m,
+                        destroyed_mask: 0,
+                        crushed: false,
                     });
                 } else if let Some(vis) = world_state.remote_weapon_visuals.get(&eid)
                     && !vis.weapon_id.is_empty()
@@ -1597,6 +1607,9 @@ fn upload_geo_asset(
     roles: VehicleBoneRoles,
     rgba: image::RgbaImage,
 ) -> Option<GpuGeoAsset> {
+    if baked.vertices.is_empty() || baked.indices.is_empty() {
+        return None;
+    }
     let (width, height) = rgba.dimensions();
     // Upload as Rgba8Unorm (sRGB byte values directly) to match mcrs G-buffer targets[0] sRGB space.
     let tex = device.create_texture(&wgpu::TextureDescriptor {

@@ -32,7 +32,7 @@ pub const SHADOW_ATLAS_HEIGHT: u32 = 1536;
 pub const SUN_CASCADE_RES: u32 = 1024;
 pub const SPOT_TILE_RES: u32 = 512;
 pub const MAX_SHADOW_TILES: usize = 6; // 2 Sun CSM + 4 Spotlights
-const MAX_OCCLUDER_QUADS: usize = 32_768;
+const MAX_OCCLUDER_QUADS: usize = 65_536;
 const MAX_SKYLINE_QUADS: usize = 98_304;
 const SKYLINE_VERT_START: u32 = (MAX_OCCLUDER_QUADS * 6) as u32;
 const SKYLINE_COLUMNS_PER_FRAME: usize = 24;
@@ -326,9 +326,9 @@ fn mark_occluders_dirty(
 
 fn cascade_radii(view_chunks: u8, count: u32) -> [f32; 2] {
     // At 256 m the fixed 1024 px outer tile still resolves two texels per block.
-    // Avoid sacrificing near-field resolution as the scenery distance grows.
+    // Give the detailed near cascade 56 m reach (~42-52 m crisp 3D shadows) to avoid close pop-in.
     let outer = f32::from(view_chunks.clamp(2, 16)) * 16.;
-    [if count == 1 { outer.min(96.) } else { 32. }, outer]
+    [if count == 1 { outer.min(96.) } else { outer.min(56.) }, outer]
 }
 
 fn draw_far_tile(cascades: u32, tile: usize) -> bool {
@@ -601,7 +601,7 @@ impl LocalShadowOccluders {
 }
 
 fn caster_radii(aerial: bool) -> (i32, i32, i32) {
-    if aerial { (42, 38, 6) } else { (38, 14, 12) }
+    if aerial { (56, 44, 6) } else { (64, 34, 12) }
 }
 
 fn flight_ground_y(previous: Option<f32>, target: f32, dt: f32) -> f32 {
@@ -797,15 +797,20 @@ fn rebuild_local_block_occluders(
                 if !is_solid(x, y, z) {
                     continue;
                 }
-                // Skip pure flat floor blocks whose 4 horizontal neighbors are also solid and
-                // have air above (reduces vertex count by >90% while keeping all walls/obstacles!).
+                // Skip interior flat floor blocks only when none of their 4 horizontal neighbors
+                // rises into a wall above — keeping the 1-block floor collar at every wall base
+                // eliminates PCF bright-seam light leaks along wall-floor intersections.
                 let above_solid = is_solid(x, y + 1, z);
                 let below_solid = is_solid(x, y - 1, z);
                 let nx = is_solid(x - 1, y, z);
                 let px = is_solid(x + 1, y, z);
                 let nz = is_solid(x, y, z - 1);
                 let pz = is_solid(x, y, z + 1);
-                if nx && px && nz && pz && !above_solid && below_solid {
+                let adj_wall_above = is_solid(x - 1, y + 1, z)
+                    || is_solid(x + 1, y + 1, z)
+                    || is_solid(x, y + 1, z - 1)
+                    || is_solid(x, y + 1, z + 1);
+                if nx && px && nz && pz && !above_solid && below_solid && !adj_wall_above {
                     continue;
                 }
                 let rx = (x - sec_base.x) as f32;
@@ -1399,9 +1404,9 @@ fn create_shadow_atlas(device: &wgpu::Device) -> ShadowAtlasGpu {
             depth_compare: Some(wgpu::CompareFunction::LessEqual),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState {
-                constant: 1,
-                slope_scale: 1.0,
-                clamp: 0.0,
+                constant: 0,
+                slope_scale: 0.35,
+                clamp: 0.0004,
             },
         }),
         multisample: wgpu::MultisampleState::default(),
@@ -1444,9 +1449,9 @@ fn create_shadow_atlas(device: &wgpu::Device) -> ShadowAtlasGpu {
             depth_compare: Some(wgpu::CompareFunction::LessEqual),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState {
-                constant: 1,
-                slope_scale: 1.0,
-                clamp: 0.0,
+                constant: 0,
+                slope_scale: 0.35,
+                clamp: 0.0004,
             },
         }),
         multisample: wgpu::MultisampleState::default(),
@@ -1527,7 +1532,6 @@ fn raster_shadow_atlas(
     queue: Res<RenderQueue>,
     atlas_opt: Option<ResMut<ShadowAtlasGpu>>,
     mut trace_tick: Local<u32>,
-    mut latched_sun_dir: Local<Option<Vec3>>,
     timings: Option<Res<super::gpu_timers::GpuSamples>>,
     mut timer: Local<super::gpu_timers::PassClock>,
     mut ctx: RenderContext,
@@ -1542,15 +1546,8 @@ fn raster_shadow_atlas(
     };
 
     let plan = extracted.config.resolve();
-    let raw_sun_dir = compute_sky_light_dir(sky.as_deref());
-    // ~0.2 deg angular deadband prevents continuous sub-texel shadow crawl during slow sky tick drift.
-    let sun_dir = match *latched_sun_dir {
-        Some(prev) if prev.dot(raw_sun_dir) > 0.999_994 => prev,
-        _ => {
-            *latched_sun_dir = Some(raw_sun_dir);
-            raw_sun_dir
-        }
-    };
+    // Follow the interpolated sky direction continuously so shadows never freeze and jump by 0.2 deg.
+    let sun_dir = compute_sky_light_dir(sky.as_deref());
 
     let cam_off = extracted.focus_relative;
     let section = frame_view.camera_section;
@@ -2001,8 +1998,8 @@ mod tests {
         assert!(draw_far_tile(1, 0));
         assert!(!draw_far_tile(2, 0));
         assert!(!draw_far_tile(2, 2));
-        assert_eq!(cascade_radii(50, 2), [32., 256.]);
-        assert_eq!(cascade_radii(6, 2), [32., 96.]);
+        assert_eq!(cascade_radii(50, 2), [56., 256.]);
+        assert_eq!(cascade_radii(6, 2), [56., 96.]);
         assert_eq!(cascade_radii(50, 1)[0], 96.);
     }
 

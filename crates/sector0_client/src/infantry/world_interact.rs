@@ -22,7 +22,9 @@ use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
 use mcrs_minecraft_gui_screen::ScreenStack;
 use mcrs_minecraft_item_component::CustomData;
 use mcrs_minecraft_network::client::ClientConnection;
+use mcrs_minecraft_network::event::Received;
 use mcrs_minecraft_protocol::{VarInt, WritePacket};
+use mcrs_minecraft_protocol_game::clientbound::ClientboundLevelEvent;
 use mcrs_minecraft_protocol_game::player::PlayerAction;
 use mcrs_minecraft_protocol_game::serverbound::{
     ServerboundAttack, ServerboundPlayerAction, ServerboundPunch, ServerboundUseItemOn,
@@ -39,7 +41,7 @@ use crate::audio::{PlaySoundRequest, SpatialSound};
 use crate::infantry::control::active_weapon_state;
 use crate::infantry::state::InfantryControlState;
 use crate::protocol_bridge::{Sector0ClientWorldState, send_sector0_client_message};
-use crate::render::vfx_pass::{Particle, ParticleKind, Sector0VfxPool};
+use crate::render::vfx_pass::{BlockChipParticle, Sector0VfxPool};
 use crate::tactical::artillery::ArtilleryMapState;
 use crate::tactical::gear_ui::GearUiState;
 use crate::tactical::radio_ew::RadioEwState;
@@ -60,6 +62,7 @@ pub(crate) struct WorldInteractState {
     pub(crate) latched_attack_presses: u32,
     pub(crate) latched_attack_down: bool,
     pub(crate) latched_screen_open: bool,
+    pub(crate) last_local_break: Option<(BlockPos, f32)>,
 }
 
 pub(crate) fn reach_for_mode(mode: GameMode) -> Reach {
@@ -372,11 +375,13 @@ fn block_debris_color(block_name: &str) -> [f32; 3] {
 fn spawn_block_break_particles(
     vfx: &mut Sector0VfxPool,
     pos: BlockPos,
+    block_state: BlockStateId,
     block_name: &str,
     count: usize,
     seed: u32,
 ) {
     let base_col = block_debris_color(block_name);
+    let state_num = block_state.number() as u16;
     let center = [
         f64::from(pos.x) + 0.5,
         f64::from(pos.y) + 0.5,
@@ -390,30 +395,143 @@ fn spawn_block_break_particles(
         let rx = ((h & 0xFF) as f32 / 255.0) - 0.5;
         let ry = (((h >> 8) & 0xFF) as f32 / 255.0) - 0.5;
         let rz = (((h >> 16) & 0xFF) as f32 / 255.0) - 0.5;
-        let shade = 0.80 + (((h >> 24) & 0x3F) as f32 / 63.0) * 0.35;
-        vfx.push(Particle {
+        let u0 = (((h >> 24) & 0x0F) as f32 / 15.0) * 0.75;
+        let v0 = (((h >> 28) & 0x0F) as f32 / 15.0) * 0.75;
+        let shade = 0.85 + (((h >> 20) & 0x1F) as f32 / 31.0) * 0.25;
+        vfx.push_block_chip(BlockChipParticle {
             pos_world: [
-                center[0] + f64::from(rx * 0.76),
-                center[1] + f64::from(ry * 0.76),
-                center[2] + f64::from(rz * 0.76),
+                center[0] + f64::from(rx * 0.78),
+                center[1] + f64::from(ry * 0.78),
+                center[2] + f64::from(rz * 0.78),
             ],
-            vel: [rx * 3.4, 1.3 + (ry + 0.5) * 2.4, rz * 3.4],
-            size: 0.08 + (((h >> 20) & 0xF) as f32 / 15.0) * 0.07,
-            grow_rate: -0.08,
-            color_hdr: [
+            vel: [rx * 3.1, 1.35 + (ry + 0.5) * 2.2, rz * 3.1],
+            size: 0.055 + (((h >> 12) & 0xF) as f32 / 15.0) * 0.045,
+            block_state: state_num,
+            uv_crop: [u0, v0],
+            fallback_rgb: [
                 (base_col[0] * shade).min(1.0),
                 (base_col[1] * shade).min(1.0),
                 (base_col[2] * shade).min(1.0),
             ],
-            alpha: 0.96,
-            kind: ParticleKind::VoxelClod,
-            rot_rad: rx * 6.0,
-            gravity: 11.5,
-            drag: 1.4,
+            gravity: 12.0,
+            drag: 1.5,
             age: 0.0,
-            lifetime: 0.34 + (((h >> 12) & 0xF) as f32 / 15.0) * 0.28,
-            soft_fade: 0.16,
+            lifetime: 0.36 + (((h >> 16) & 0xF) as f32 / 15.0) * 0.32,
         });
+    }
+}
+
+/// Handles vanilla Minecraft `ClientboundLevelEvent` packets for door/trapdoor/gate/lever/button
+/// interaction sounds (`1000..=1037`) and remote/server block-break texture particles (`2001`).
+pub(crate) fn observe_level_events(
+    event: On<Received<ClientboundLevelEvent>>,
+    time: Res<Time>,
+    state: Res<WorldInteractState>,
+    blocks: Option<Res<Blocks>>,
+    mut vfx: ResMut<Sector0VfxPool>,
+    mut spatial: MessageWriter<SpatialSound>,
+) {
+    let Some(ev) = event.event().packet() else {
+        return;
+    };
+    let world_pos = glam::DVec3::new(
+        f64::from(ev.pos.x) + 0.5,
+        f64::from(ev.pos.y) + 0.5,
+        f64::from(ev.pos.z) + 0.5,
+    );
+    match ev.effect {
+        // Wood/copper door open/close
+        1006 | 1012 => {
+            spatial.write(SpatialSound {
+                npc_fall: None,
+                clip: "player/feedback/fall_wood.ogg",
+                pos: world_pos,
+                gain: 0.74,
+                rate: if ev.effect == 1006 { 1.18 } else { 0.86 },
+            });
+        }
+        // Iron door open/close
+        1005 | 1011 => {
+            spatial.write(SpatialSound {
+                npc_fall: None,
+                clip: "abrams/hatch_clank.ogg",
+                pos: world_pos,
+                gain: 0.80,
+                rate: if ev.effect == 1005 { 1.14 } else { 0.88 },
+            });
+        }
+        // Wood trapdoor open/close
+        1007 | 1013 => {
+            spatial.write(SpatialSound {
+                npc_fall: None,
+                clip: "player/steps/wood_2.ogg",
+                pos: world_pos,
+                gain: 0.78,
+                rate: if ev.effect == 1007 { 1.24 } else { 0.90 },
+            });
+        }
+        // Iron trapdoor open/close
+        1037 | 1036 => {
+            spatial.write(SpatialSound {
+                npc_fall: None,
+                clip: "abrams/hatch_clank.ogg",
+                pos: world_pos,
+                gain: 0.74,
+                rate: if ev.effect == 1037 { 1.26 } else { 0.96 },
+            });
+        }
+        // Fence gate open/close
+        1008 | 1014 => {
+            spatial.write(SpatialSound {
+                npc_fall: None,
+                clip: "player/steps/wood_3.ogg",
+                pos: world_pos,
+                gain: 0.72,
+                rate: if ev.effect == 1008 { 1.12 } else { 0.84 },
+            });
+        }
+        // Lever / button / repeater / comparator / copper bulb toggle
+        1000 | 1001 => {
+            spatial.write(SpatialSound {
+                npc_fall: None,
+                clip: "weapon/selector_click.ogg",
+                pos: world_pos,
+                gain: 0.76,
+                rate: if ev.effect == 1000 { 1.12 } else { 0.84 },
+            });
+        }
+        // Vanilla block break particles + sound (skip duplicate for our own locally predicted break)
+        2001 => {
+            let now = time.elapsed_secs();
+            if state
+                .last_local_break
+                .is_some_and(|(p, t)| p == ev.pos && (now - t).abs() < 0.35)
+            {
+                return;
+            }
+            let Ok(raw_id) = u16::try_from(ev.effect_data) else {
+                return;
+            };
+            let Some(b) = blocks.as_deref() else {
+                return;
+            };
+            let Some(bstate) = BlockStateId::checked(raw_id, b.0.state_count()) else {
+                return;
+            };
+            let bname = b.0.owner(bstate).map_or("stone", |o| o.identifier.path());
+            let seed = (ev.pos.x as u32).wrapping_mul(73856093)
+                ^ (ev.pos.y as u32).wrapping_mul(19349663)
+                ^ (ev.pos.z as u32).wrapping_mul(83492791);
+            spawn_block_break_particles(&mut vfx, ev.pos, bstate, bname, 16, seed);
+            spatial.write(SpatialSound {
+                npc_fall: None,
+                clip: crate::audio::steps::block_sound_clip(bname, seed),
+                pos: world_pos,
+                gain: 0.68,
+                rate: 0.90,
+            });
+        }
+        _ => {}
     }
 }
 
@@ -588,6 +706,7 @@ pub(crate) fn poll_world_block_interact(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn tick_world_block_breaking(
+    time: Res<Time>,
     buttons: Res<ButtonInput<MouseButton>>,
     guard: InteractUiGuard<'_, '_>,
     world_state: Res<Sector0ClientWorldState>,
@@ -714,7 +833,8 @@ pub(crate) fn tick_world_block_breaking(
             .wrapping_mul(73856093)
             ^ (hit.pos.y as u32).wrapping_mul(19349663)
             ^ (hit.pos.z as u32).wrapping_mul(83492791);
-        spawn_block_break_particles(&mut vfx, hit.pos, broken_name, 14, seed);
+        spawn_block_break_particles(&mut vfx, hit.pos, block_state, broken_name, 16, seed);
+        state.last_local_break = Some((hit.pos, time.elapsed_secs()));
         spatial.write(SpatialSound {
             npc_fall: None,
             clip: crate::audio::steps::block_sound_clip(broken_name, seed),
@@ -805,7 +925,8 @@ pub(crate) fn tick_world_block_breaking(
             .map_or("stone", |o| o.identifier.path());
         if rate >= 1.0 {
             let seed = (hit.pos.x as u32).wrapping_mul(73856093) ^ (hit.pos.z as u32).wrapping_mul(83492791);
-            spawn_block_break_particles(&mut vfx, hit.pos, broken_name, 12, seed);
+            spawn_block_break_particles(&mut vfx, hit.pos, block_state, broken_name, 14, seed);
+            state.last_local_break = Some((hit.pos, time.elapsed_secs()));
             spatial.write(SpatialSound {
                 npc_fall: None,
                 clip: crate::audio::steps::block_sound_clip(broken_name, seed),
@@ -838,7 +959,7 @@ pub(crate) fn tick_world_block_breaking(
     if state.dig_swing_ticks.is_multiple_of(5) {
         inf.punch_swing_s = PUNCH_SWING_DUR_S;
         let seed = u32::from(state.dig_swing_ticks).wrapping_mul(2654435761) ^ (hit.pos.x as u32);
-        spawn_block_break_particles(&mut vfx, hit.pos, mining_name, 4, seed);
+        spawn_block_break_particles(&mut vfx, hit.pos, block_state, mining_name, 4, seed);
         spatial.write(SpatialSound {
             npc_fall: None,
             clip: crate::audio::steps::block_sound_clip(mining_name, seed),
@@ -872,7 +993,8 @@ pub(crate) fn tick_world_block_breaking(
             pred.record(seq, hit.pos, replaced);
         }
         let seed = (hit.pos.x as u32).wrapping_mul(73856093) ^ (hit.pos.y as u32).wrapping_mul(19349663);
-        spawn_block_break_particles(&mut vfx, hit.pos, mining_name, 14, seed);
+        spawn_block_break_particles(&mut vfx, hit.pos, block_state, mining_name, 16, seed);
+        state.last_local_break = Some((hit.pos, time.elapsed_secs()));
         spatial.write(SpatialSound {
             npc_fall: None,
             clip: crate::audio::steps::block_sound_clip(mining_name, seed),

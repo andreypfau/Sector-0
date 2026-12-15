@@ -44,7 +44,7 @@ pub(crate) fn select_ballistic_band(cutoff_hz: f64) -> usize {
 
 /// Spatial ballistic one-shot (gunshot, cannon blast, impact, ricochet).
 #[derive(Message, Clone, Copy, Debug)]
-pub(crate) struct BallisticSound {
+pub struct BallisticSound {
     pub clip: &'static str,
     pub pos: DVec3,
     pub max_range_m: f32,
@@ -85,6 +85,7 @@ pub(crate) fn infantry_shot_range_m(weapon_kind: u8, suppressed: bool) -> f32 {
 }
 
 #[must_use]
+#[allow(dead_code)]
 pub(crate) fn projectile_shot_range_m(caliber_mm: f32) -> f32 {
     if caliber_mm >= 145.0 {
         1_450.0
@@ -142,7 +143,8 @@ pub(crate) fn compute_ballistic_acoustics(
     let cover = wall_cover.clamp(0.0, 4.0);
     let wall_gain = 1.0 - (cover * 0.15).min(0.68);
     let cab_gain = if seated { 0.48 } else { 1.0 };
-    let gain = (base_gain * 0.76 * inv_dist * tail * wall_gain * cab_gain).clamp(0.0, 0.76);
+    let max_gain = if base_gain > 1.05 { 1.0 } else { 0.76 };
+    let gain = (base_gain * 0.76 * inv_dist * tail * wall_gain * cab_gain).clamp(0.0, max_gain);
 
     let air_cutoff = 17_500.0 / (1.0 + (dist / 72.0).powf(1.35));
     let wall_cutoff = 0.30_f32.powf((cover / 2.1).clamp(0.0, 2.0));
@@ -478,35 +480,48 @@ pub(super) fn play_ballistic_audio(
             };
             let off = fb.pos - ear;
             let pan = propagation::pan(off, yaw);
-            let max_r = if fb.supersonic { 9.5 } else { 4.8 };
-            let prox = (1.0 - (fb.closest_dist_m / max_r).clamp(0.0, 1.0)).powf(0.95);
-            let cab_mult = if seated { 0.32 } else { 1.0 };
-            let gain = (if fb.supersonic { 1.15 } else { 0.82 }
-                * (0.28 + 0.72 * prox)
-                * cab_mult
-                * audio.volumes.weapons)
-                .clamp(0.0, 1.35);
+            let h = (fb.pos.x.to_bits()
+                ^ fb.pos.z.to_bits().rotate_left(13)
+                ^ metrics.sounds_played_total as u64) as usize;
+            let (clip_path, gain, rate) = if fb.supersonic && fb.caliber_mm >= 40.0 {
+                // Java SupersonicCrackSolver parity for tank/artillery shells (`>= 40mm`).
+                let cal_norm = (fb.caliber_mm / 120.0).min(1.25);
+                let dist_factor = (1.0 - (fb.closest_dist_m / 10.0).clamp(0.0, 1.0)).powf(0.65);
+                let base_vol = ((0.65 + 0.35 * cal_norm) * (0.45 + 0.55 * dist_factor))
+                    .clamp(0.25, 1.35)
+                    * if seated { 0.30 } else { 1.0 };
+                let g = (base_vol * audio.volumes.weapons).clamp(0.0, 1.0);
+                let p = (1.04 - 0.18 * (fb.caliber_mm / 120.0).min(1.2)).clamp(0.78, 1.12);
+                ("ballistics/supersonic_crack.ogg", g, p)
+            } else {
+                let max_r = if fb.supersonic { 9.5 } else { 4.8 };
+                let prox = (1.0 - (fb.closest_dist_m / max_r).clamp(0.0, 1.0)).powf(0.95);
+                let cab_mult = if seated { 0.32 } else { 1.0 };
+                let g = (if fb.supersonic { 1.15 } else { 0.82 }
+                    * (0.28 + 0.72 * prox)
+                    * cab_mult
+                    * audio.volumes.weapons)
+                    .clamp(0.0, 1.35);
+                let jitter = 0.94 + ((h & 0x1f) as f32 / 31.0) * 0.14;
+                let p = if fb.caliber_mm >= 8.0 {
+                    0.92 * jitter
+                } else {
+                    1.02 * jitter
+                };
+                let path = if fb.supersonic {
+                    if fb.closest_dist_m <= 3.8 {
+                        NEAR_CRACKS[h % NEAR_CRACKS.len()]
+                    } else {
+                        MID_CRACKS[h % MID_CRACKS.len()]
+                    }
+                } else {
+                    SUBSONIC_WHIZ[h % SUBSONIC_WHIZ.len()]
+                };
+                (path, g, p)
+            };
             if gain < 0.02 {
                 continue;
             }
-            let h = (fb.pos.x.to_bits() ^ fb.pos.z.to_bits().rotate_left(13) ^ metrics.sounds_played_total as u64) as usize;
-            let jitter = 0.94 + ((h & 0x1f) as f32 / 31.0) * 0.14;
-            let rate = if fb.caliber_mm >= 40.0 {
-                0.76 * jitter
-            } else if fb.caliber_mm >= 8.0 {
-                0.92 * jitter
-            } else {
-                1.02 * jitter
-            };
-            let clip_path = if fb.supersonic {
-                if fb.closest_dist_m <= 3.8 {
-                    NEAR_CRACKS[h % NEAR_CRACKS.len()]
-                } else {
-                    MID_CRACKS[h % MID_CRACKS.len()]
-                }
-            } else {
-                SUBSONIC_WHIZ[h % SUBSONIC_WHIZ.len()]
-            };
             let base = load_or_cache_clip(&mut audio, clip_path, &mut metrics).unwrap_or_else(|| {
                 if fb.supersonic {
                     audio.ballistics.banks().supersonic_whip.clone()

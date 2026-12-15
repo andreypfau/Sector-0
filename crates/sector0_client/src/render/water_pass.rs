@@ -304,8 +304,8 @@ fn extract_water(main: Res<MainWorld>, mut extracted: ResMut<ExtractedWater>) {
         .get_resource::<CameraOrigin>()
         .map_or(IVec3::ZERO, |o| o.section);
     let max_chunk_dist = match extracted.config.preset {
-        crate::render::config::Sector0ShaderPreset::High => 10,
-        _ => 6,
+        crate::render::config::Sector0ShaderPreset::High => 16,
+        _ => 12,
     };
     for (col, quads) in &cache.by_column {
         if (col.x - cam_sec.x).abs() <= max_chunk_dist

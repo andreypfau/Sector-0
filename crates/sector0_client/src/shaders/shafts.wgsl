@@ -142,7 +142,7 @@ fn scattered(uv: vec2<f32>, jitter: f32) -> f32 {
     let h = u.relative_from_clip * vec4<f32>(uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), d, 1.0);
     let offset = h.xyz - u.camera_offset_pad.xyz * h.w;
     let ray = normalize(offset);
-    let limit = min(32.0, atlas.sun_splits.x * 0.72);
+    let limit = min(48.0, atlas.sun_splits.x * 0.72);
     let distance = min(limit, length(offset) / max(abs(h.w), 0.00001));
     let bounds = atlas.tile_uv_bounds[0];
     let texel = 1.0 / vec2<f32>(textureDimensions(shadow_map));

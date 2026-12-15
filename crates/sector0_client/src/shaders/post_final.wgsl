@@ -289,7 +289,7 @@ fn field_tonemap(rgb: vec3<f32>, uv: vec2<f32>, fg_mode: u32) -> vec3<f32> {
     }
     if (fg_mode == 1u) {
         // Match surrounding world exposure (day/night + rain) without corner vignetting.
-        let exposure = mix(0.76, 0.86, day) - 0.06 * rain * day;
+        let exposure = mix(0.92, 0.86, day) - 0.06 * rain * day;
         let lit = aces_tonemap(rgb * exposure);
         let neutral = 1.0 - smoothstep(0.03, 0.14, max(lit.r, max(lit.g, lit.b)) - min(lit.r, min(lit.g, lit.b)));
         return mix(vec3<f32>(dot(lit, luma_weights)), lit, 0.92 - 0.14 * neutral * day);
@@ -305,7 +305,7 @@ fn field_tonemap(rgb: vec3<f32>, uv: vec2<f32>, fg_mode: u32) -> vec3<f32> {
     let muted = mix(vec3<f32>(y), rgb, sat);
     let tint = mix(vec3<f32>(0.86, 0.94, 1.06), vec3<f32>(1.01, 1.0, 0.98), day);
     let balance = mix(tint, vec3<f32>(0.94, 1.0, 1.05), rain * 0.40);
-    let exposure = mix(0.76, 0.86, day) - 0.06 * rain * day;
+    let exposure = mix(0.92, 0.86, day) - 0.06 * rain * day;
     return aces_tonemap(muted * balance * (exposure * vig));
 }
 

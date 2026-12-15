@@ -1,6 +1,8 @@
 //! New frames identify the body at birth. Legacy 0x0B frames wait for
 //! an owner/impulse match from 0x2C before entering the draw list.
-use super::{Bodies, BodyZone, CorpseRagdollMsg, Fallen, LIMIT, Pending, Vec3, VecDeque};
+use super::{
+    Bodies, BodyZone, CorpseRagdollMsg, Fallen, LIMIT, NpcPosture, Pending, Vec3, VecDeque,
+};
 use sector0_protocol::messages::CorpsePostMortemUpdateMsg as Update;
 
 const PAIR_TIMEOUT: f32 = 5.;
@@ -303,6 +305,15 @@ impl Bodies {
             return;
         }
         if u.destroyed_zones_mask & REMOVED != 0 {
+            if let Some(f) = self.list.iter().find(|f| f.key() == key) {
+                self.gore_bursts.push((
+                    f.origin + f.body.chest().as_dvec3(),
+                    Vec3::from_array(u.impulse),
+                    REMOVED,
+                    u.posture == NpcPosture::DeadCrushed,
+                    f.id ^ u32::from(u.event_seq),
+                ));
+            }
             self.list.retain(|f| f.key() != key);
             self.pending
                 .retain(|p| p.id != Some(key.id) || p.rag.entity_id != key.owner);
@@ -319,9 +330,31 @@ impl Bodies {
         if !u.impulse.iter().all(|v| v.is_finite()) {
             return;
         }
+        let is_crushed = u.posture == NpcPosture::DeadCrushed;
+        let mask_bits = u.destroyed_zones_mask & 0x7F;
+        if let Some(f) = self.list.iter_mut().find(|f| f.key() == key) {
+            let new_bits = mask_bits & !f.destroyed_mask;
+            let newly_crushed = is_crushed && !f.crushed;
+            f.destroyed_mask |= mask_bits;
+            f.crushed |= is_crushed;
+            if new_bits != 0 || newly_crushed {
+                let gore_pos = if new_bits == 0x01 {
+                    f.origin + f.body.palette()[0].w_axis.truncate().as_dvec3()
+                } else {
+                    f.origin + f.body.chest().as_dvec3()
+                };
+                self.gore_bursts.push((
+                    gore_pos,
+                    Vec3::from_array(u.impulse),
+                    new_bits,
+                    newly_crushed,
+                    f.id ^ u32::from(u.event_seq),
+                ));
+            }
+        }
         if u.event_seq == 1 && !self.list.iter().any(|f| f.key() == key && f.newer(1)) {
             self.confirm(u, 0.);
-        } else {
+        } else if !is_crushed {
             self.impulse(Impulse {
                 key,
                 seq: u.event_seq,

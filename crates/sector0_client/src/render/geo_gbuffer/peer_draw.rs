@@ -19,6 +19,8 @@ pub(super) struct PeerDraw {
     pub attachments: [String; 5],
     pub light: [f32; 2],
     pub length: f32,
+    pub destroyed_mask: u8,
+    pub crushed: bool,
 }
 
 impl PeerDraw {
@@ -41,6 +43,9 @@ impl PeerDraw {
                 }
                 Some(local::View::First { arms }) => {
                     avatar::visible_skin(self.skin.slim, Some(arms))
+                }
+                _ if self.destroyed_mask != 0 => {
+                    avatar::dismembered_skin(self.skin.slim, self.destroyed_mask, &mut rgba)
                 }
                 _ => avatar::skin_mesh(self.skin.slim),
             };
@@ -94,7 +99,12 @@ impl PeerDraw {
             (self.pos[1] - f64::from(section[1]) * 16.) as f32,
             (self.pos[2] - f64::from(section[2]) * 16.) as f32,
         );
-        let root = Mat4::from_rotation_translation(Quat::from_rotation_y(self.yaw), pos);
+        let root = if self.crushed && self.fallen.is_some() {
+            Mat4::from_rotation_translation(Quat::from_rotation_y(self.yaw), pos)
+                * Mat4::from_scale(Vec3::new(1.20, 0.26, 1.20))
+        } else {
+            Mat4::from_rotation_translation(Quat::from_rotation_y(self.yaw), pos)
+        };
         let view = self
             .local
             .as_deref()
@@ -125,11 +135,17 @@ impl PeerDraw {
                 );
                 let instance_index = instances.len() as u32;
                 let m = model.to_cols_array_2d();
+                let normal_mat = if self.crushed {
+                    Mat4::from_mat3(glam::Mat3::from_mat4(model).inverse().transpose())
+                        .to_cols_array_2d()
+                } else {
+                    m
+                };
                 let prev = reg.prev_hulls.get(&caster_id).copied().unwrap_or(model);
                 instances.push(GeoInstanceGpu {
                     hull_from_model: m,
                     prev_hull_from_model: prev.to_cols_array_2d(),
-                    hull_normal_mat: m,
+                    hull_normal_mat: normal_mat,
                     // The intact shadow model must not block the player's own
                     // spotlight. Visible skin keeps the usual material id.
                     meta: [
@@ -192,13 +208,19 @@ impl PeerDraw {
                     chest,
                     chest * Mat4::from_translation(Vec3::Z * pack_z),
                 ];
-                for ((key, anchor), id) in
-                    local
-                        .gear
-                        .iter()
-                        .zip(anchors)
-                        .zip([0x7300_0000, 0x7400_0000, 0x7500_0000])
+                for ((idx, (key, anchor)), id) in local
+                    .gear
+                    .iter()
+                    .zip(anchors)
+                    .enumerate()
+                    .zip([0x7300_0000, 0x7400_0000, 0x7500_0000])
                 {
+                    if idx == 0 && (self.destroyed_mask & 0x01) != 0 {
+                        continue;
+                    }
+                    if idx >= 1 && (self.destroyed_mask & 0x06) == 0x06 {
+                        continue;
+                    }
                     if !key.is_empty() {
                         push(key, id, root * anchor, &[]);
                     }
@@ -206,6 +228,7 @@ impl PeerDraw {
             }
             let key = "equip:fpv_goggles";
             if operator.worn > 0.001
+                && (self.destroyed_mask & 0x01) == 0
                 && let Some(asset) = reg.assets.get(key).and_then(Option::as_ref)
             {
                 push(

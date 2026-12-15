@@ -221,6 +221,8 @@ impl Body {
         if b.pattern.is_none() {
             if impulse.length() >= 4.5 {
                 b.kick_blast(impulse);
+            } else if impulse.length_squared() > 0.25 {
+                b.kick(impulse);
             } else {
                 b.kick(impulse + yaw * Vec3::new(0.13, 0., -0.44));
             }
@@ -293,14 +295,29 @@ impl Body {
         self.pattern = None;
         self.brace = None;
         self.resting = 0;
-        let impulse = impulse.clamp_length_max(3.6) * DT;
+        let speed = impulse.length();
+        let clamped = impulse.clamp_length_max(5.4) * DT;
+        // High-energy ballistic head/body shots break the straight-leg stilt singularity
+        // immediately: head/neck snap along trajectory while pelvis drops & knees buckle.
+        let hard_drop = speed >= 2.25;
+        let horiz = impulse.with_y(0.).normalize_or_zero();
         for (i, point) in self.last.iter_mut().enumerate() {
             let weight = match i {
-                0 | 9 | 12 => 0.62,
+                1 | 2 if hard_drop => 1.42,
+                0 | 9 | 12 => if hard_drop { 0.85 } else { 0.62 },
                 10 | 11 | 13 | 14 => 0.18,
                 _ => 1.,
             };
-            *point -= impulse * weight;
+            *point -= clamped * weight;
+            if hard_drop {
+                match i {
+                    0 | 9 | 12 => *point += Vec3::Y * (2.35 * DT),
+                    10 | 13 => {
+                        *point += Vec3::Y * (1.55 * DT) - horiz * (0.95 * DT);
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -1814,5 +1831,30 @@ mod tests {
             b.advance(0.01, |_| Some(-2.));
         }
         assert!(b.p[1].y < -1.4);
+    }
+
+    #[test]
+    fn headshot_drops_rapidly_along_shot_trajectory() {
+        let floor = Solid::new(Vec3::new(-8., -1., -8.), Vec3::new(8., 0., 8.));
+        let mut b = Body::new(
+            Pose::default(),
+            false,
+            0.,
+            None,
+            Vec3::new(0., -0.35, -3.5),
+        );
+        for _ in 0..55 {
+            b.advance_on(DT, std::slice::from_ref(&floor));
+        }
+        assert!(
+            b.chest().y < 0.55,
+            "headshot should drop fast within 0.55s, chest.y={}",
+            b.chest().y
+        );
+        assert!(
+            b.p[2].z < -0.25,
+            "head should snap along shot trajectory (-Z), head.z={}",
+            b.p[2].z
+        );
     }
 }

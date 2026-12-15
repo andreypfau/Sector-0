@@ -10,11 +10,11 @@ use bevy_ecs::system::{Local, Query, Res, ResMut};
 use mcrs_minecraft_block::definition::{BlockEntry, Blocks};
 use mcrs_minecraft_engine_block::{BlockBreakSet, UseItemOnRequest, in_reach};
 use mcrs_minecraft_engine_item::{Selected, Slots};
-use mcrs_minecraft_engine_shared::BlockActionAck;
+use mcrs_minecraft_engine_shared::{BlockActionAck, OutboundPlayerPacket, PacketPayload, to};
 use mcrs_minecraft_engine_world::block_update::BlockSetRequest;
 use mcrs_minecraft_engine_world::entity::physics::Transform;
 use mcrs_minecraft_engine_world::entity::player::Player;
-use mcrs_minecraft_engine_world::session::Owner;
+use mcrs_minecraft_engine_world::session::{Owner, PlayerSession};
 use mcrs_minecraft_engine_world::tick::TickSet;
 use mcrs_minecraft_engine_world::world::dimension::InDimension;
 use mcrs_minecraft_engine_world::world::storage::view::{DimensionView, WorldView};
@@ -22,6 +22,7 @@ use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
 use mcrs_minecraft_item_component::CustomData;
 use mcrs_minecraft_pose::Pose;
 use mcrs_minecraft_protocol_game::Hand;
+use mcrs_minecraft_protocol_game::clientbound::ClientboundLevelEvent;
 use mcrs_minecraft_simulation::BlockUpdateFlags;
 use mcrs_minecraft_volume::BlockVolume;
 use mcrs_voxel::{BlockPos, BlockStateId};
@@ -29,10 +30,76 @@ use mcrs_voxel::{BlockPos, BlockStateId};
 use crate::add_dimension_scoped_plugin;
 
 const INTERACT_REACH_M: f64 = 6.0;
+const INTERACT_SOUND_RANGE_SQ: f64 = 48.0 * 48.0;
 const OFF_HAND_SLOT: usize = 40;
 const FIXED_TICK_DT_S: f32 = 0.05;
 const WOOD_BUTTON_HOLD_S: f32 = 1.5;
 const STONE_BUTTON_HOLD_S: f32 = 1.0;
+
+// Standard vanilla Minecraft LevelEvent IDs for doors, trapdoors, fence gates & mechanisms.
+const LEVEL_EVENT_CLICK_ON: i32 = 1000;
+const LEVEL_EVENT_CLICK_OFF: i32 = 1001;
+const LEVEL_EVENT_IRON_DOOR_OPEN: i32 = 1005;
+const LEVEL_EVENT_WOOD_DOOR_OPEN: i32 = 1006;
+const LEVEL_EVENT_WOOD_TRAPDOOR_OPEN: i32 = 1007;
+const LEVEL_EVENT_FENCE_GATE_OPEN: i32 = 1008;
+const LEVEL_EVENT_IRON_DOOR_CLOSE: i32 = 1011;
+const LEVEL_EVENT_WOOD_DOOR_CLOSE: i32 = 1012;
+const LEVEL_EVENT_WOOD_TRAPDOOR_CLOSE: i32 = 1013;
+const LEVEL_EVENT_FENCE_GATE_CLOSE: i32 = 1014;
+const LEVEL_EVENT_IRON_TRAPDOOR_CLOSE: i32 = 1036;
+const LEVEL_EVENT_IRON_TRAPDOOR_OPEN: i32 = 1037;
+
+fn door_sound_event(path: &str, open: bool) -> i32 {
+    if path == "iron_door" || path.contains("copper_door") {
+        if open { LEVEL_EVENT_IRON_DOOR_OPEN } else { LEVEL_EVENT_IRON_DOOR_CLOSE }
+    } else if open {
+        LEVEL_EVENT_WOOD_DOOR_OPEN
+    } else {
+        LEVEL_EVENT_WOOD_DOOR_CLOSE
+    }
+}
+
+fn trapdoor_sound_event(path: &str, open: bool) -> i32 {
+    if path == "iron_trapdoor" || path.contains("copper_trapdoor") {
+        if open { LEVEL_EVENT_IRON_TRAPDOOR_OPEN } else { LEVEL_EVENT_IRON_TRAPDOOR_CLOSE }
+    } else if open {
+        LEVEL_EVENT_WOOD_TRAPDOOR_OPEN
+    } else {
+        LEVEL_EVENT_WOOD_TRAPDOOR_CLOSE
+    }
+}
+
+fn broadcast_level_event(
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    listeners: &[(PlayerSession, Entity, [f64; 3])],
+    dimension: Entity,
+    pos: BlockPos,
+    effect: i32,
+) {
+    let cx = f64::from(pos.x) + 0.5;
+    let cy = f64::from(pos.y) + 0.5;
+    let cz = f64::from(pos.z) + 0.5;
+    for &(session, dim, p) in listeners {
+        if dim != dimension {
+            continue;
+        }
+        let dx = p[0] - cx;
+        let dy = p[1] - cy;
+        let dz = p[2] - cz;
+        if dx * dx + dy * dy + dz * dz <= INTERACT_SOUND_RANGE_SQ {
+            packets.write(to(
+                session,
+                PacketPayload::LevelEvent(ClientboundLevelEvent {
+                    effect,
+                    pos,
+                    effect_data: 0,
+                    global: false,
+                }),
+            ));
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 struct PendingButtonRelease {
@@ -170,6 +237,7 @@ fn propagate_adjacent_power(
     source_pos: BlockPos,
     powered: bool,
     sets: &mut MessageWriter<BlockSetRequest>,
+    sound_events: &mut Vec<(BlockPos, i32)>,
 ) {
     let mut visited: HashMap<BlockPos, ()> = HashMap::new();
     let offsets = [
@@ -213,11 +281,25 @@ fn propagate_adjacent_power(
             };
             visited.insert(p, ());
             visited.insert(BlockPos::new(p.x, pair_y, p.z), ());
-            let _ = toggle_door_pair(view, blocks, dimension, p, st, entry, powered, sets);
+            if prop_is_true(entry, st, "open") != powered
+                && toggle_door_pair(view, blocks, dimension, p, st, entry, powered, sets)
+            {
+                sound_events.push((p, door_sound_event(path, powered)));
+            }
         } else if path.ends_with("_trapdoor") || path.ends_with("_fence_gate") {
             visited.insert(p, ());
-            if let Some(next_st) = entry.with_text(st, "open", val_txt) {
+            if prop_is_true(entry, st, "open") != powered
+                && let Some(next_st) = entry.with_text(st, "open", val_txt)
+            {
                 queue_block_set(sets, dimension, p, next_st);
+                let ev = if path.ends_with("_trapdoor") {
+                    trapdoor_sound_event(path, powered)
+                } else if powered {
+                    LEVEL_EVENT_FENCE_GATE_OPEN
+                } else {
+                    LEVEL_EVENT_FENCE_GATE_CLOSE
+                };
+                sound_events.push((p, ev));
             }
         } else if path == "redstone_lamp" {
             visited.insert(p, ());
@@ -238,6 +320,7 @@ fn try_interact_block(
     player_z: f64,
     sets: &mut MessageWriter<BlockSetRequest>,
     buttons: &mut PendingButtonReleases,
+    sound_events: &mut Vec<(BlockPos, i32)>,
 ) -> bool {
     let Ok(state) = view.block(pos) else {
         return false;
@@ -255,7 +338,11 @@ fn try_interact_block(
 
     if path.ends_with("_door") && path != "iron_door" {
         let next_open = !prop_is_true(entry, state, "open");
-        return toggle_door_pair(view, blocks, dimension, pos, state, entry, next_open, sets);
+        if toggle_door_pair(view, blocks, dimension, pos, state, entry, next_open, sets) {
+            sound_events.push((pos, door_sound_event(path, next_open)));
+            return true;
+        }
+        return false;
     }
 
     if path.ends_with("_trapdoor") && path != "iron_trapdoor" {
@@ -263,6 +350,7 @@ fn try_interact_block(
         let txt = if next_open { "true" } else { "false" };
         if let Some(next_state) = entry.with_text(state, "open", txt) {
             queue_block_set(sets, dimension, pos, next_state);
+            sound_events.push((pos, trapdoor_sound_event(path, next_open)));
             return true;
         }
         return false;
@@ -279,6 +367,14 @@ fn try_interact_block(
                 next_state = aligned;
             }
             queue_block_set(sets, dimension, pos, next_state);
+            sound_events.push((
+                pos,
+                if next_open {
+                    LEVEL_EVENT_FENCE_GATE_OPEN
+                } else {
+                    LEVEL_EVENT_FENCE_GATE_CLOSE
+                },
+            ));
             return true;
         }
         return false;
@@ -289,7 +385,23 @@ fn try_interact_block(
         let txt = if next_powered { "true" } else { "false" };
         if let Some(next_state) = entry.with_text(state, "powered", txt) {
             queue_block_set(sets, dimension, pos, next_state);
-            propagate_adjacent_power(view, blocks, dimension, pos, next_powered, sets);
+            sound_events.push((
+                pos,
+                if next_powered {
+                    LEVEL_EVENT_CLICK_ON
+                } else {
+                    LEVEL_EVENT_CLICK_OFF
+                },
+            ));
+            propagate_adjacent_power(
+                view,
+                blocks,
+                dimension,
+                pos,
+                next_powered,
+                sets,
+                sound_events,
+            );
             return true;
         }
         return false;
@@ -300,7 +412,8 @@ fn try_interact_block(
             && let Some(next_state) = entry.with_text(state, "powered", "true")
         {
             queue_block_set(sets, dimension, pos, next_state);
-            propagate_adjacent_power(view, blocks, dimension, pos, true, sets);
+            sound_events.push((pos, LEVEL_EVENT_CLICK_ON));
+            propagate_adjacent_power(view, blocks, dimension, pos, true, sets, sound_events);
             let hold_s = if path.contains("stone") || path.contains("blackstone") {
                 STONE_BUTTON_HOLD_S
             } else {
@@ -322,6 +435,7 @@ fn try_interact_block(
         let next_txt = next.to_string();
         if let Some(next_state) = entry.with_text(state, "delay", &next_txt) {
             queue_block_set(sets, dimension, pos, next_state);
+            sound_events.push((pos, LEVEL_EVENT_CLICK_ON));
             return true;
         }
         return false;
@@ -334,6 +448,7 @@ fn try_interact_block(
         };
         if let Some(next_state) = entry.with_text(state, "mode", next_mode) {
             queue_block_set(sets, dimension, pos, next_state);
+            sound_events.push((pos, LEVEL_EVENT_CLICK_ON));
             return true;
         }
         return false;
@@ -344,6 +459,7 @@ fn try_interact_block(
         let txt = if next_inv { "true" } else { "false" };
         if let Some(next_state) = entry.with_text(state, "inverted", txt) {
             queue_block_set(sets, dimension, pos, next_state);
+            sound_events.push((pos, LEVEL_EVENT_CLICK_ON));
             return true;
         }
         return false;
@@ -354,6 +470,7 @@ fn try_interact_block(
         let next_txt = ((cur + 1) % 25).to_string();
         if let Some(next_state) = entry.with_text(state, "note", &next_txt) {
             queue_block_set(sets, dimension, pos, next_state);
+            sound_events.push((pos, LEVEL_EVENT_CLICK_ON));
             return true;
         }
         return false;
@@ -364,6 +481,14 @@ fn try_interact_block(
         let txt = if next_lit { "true" } else { "false" };
         if let Some(next_state) = entry.with_text(state, "lit", txt) {
             queue_block_set(sets, dimension, pos, next_state);
+            sound_events.push((
+                pos,
+                if next_lit {
+                    LEVEL_EVENT_CLICK_ON
+                } else {
+                    LEVEL_EVENT_CLICK_OFF
+                },
+            ));
             return true;
         }
         return false;
@@ -397,6 +522,7 @@ fn handle_block_interactions(
     blocks: Option<Res<Blocks>>,
     mut sets: MessageWriter<BlockSetRequest>,
     mut acks: MessageWriter<BlockActionAck>,
+    mut packets: MessageWriter<OutboundPlayerPacket>,
     mut buttons: ResMut<PendingButtonReleases>,
 ) {
     let unread: Vec<UseItemOnRequest> = cursor.read(&requests).copied().collect();
@@ -407,6 +533,11 @@ fn handle_block_interactions(
         return;
     };
 
+    let listeners: Vec<(PlayerSession, Entity, [f64; 3])> = players
+        .iter()
+        .map(|(owner, _, dim, tf, _, _, _)| (owner.0, dim.0, tf.translation.to_array()))
+        .collect();
+    let mut sound_events: Vec<(BlockPos, i32)> = Vec::new();
     let mut kept: Vec<UseItemOnRequest> = Vec::with_capacity(unread.len());
     let mut consumed_any = false;
 
@@ -462,6 +593,7 @@ fn handle_block_interactions(
         };
 
         // Only act on Main hand; swallow secondary Off hand click on interactive blocks so it never double-toggles or places items.
+        sound_events.clear();
         let interacted = if req.hand == Hand::Main {
             try_interact_block(
                 &view,
@@ -472,6 +604,7 @@ fn handle_block_interactions(
                 tf.translation.z,
                 &mut sets,
                 &mut buttons,
+                &mut sound_events,
             )
         } else {
             // Swallow secondary OffHand click on interactive blocks so it doesn't double-trigger or place offhand items.
@@ -483,6 +616,9 @@ fn handle_block_interactions(
 
         if interacted {
             consumed_any = true;
+            for (spos, ev) in sound_events.drain(..) {
+                broadcast_level_event(&mut packets, &listeners, in_dim.0, spos, ev);
+            }
             acks.write(BlockActionAck {
                 session: owner.0,
                 sequence: req.sequence.0,
@@ -501,9 +637,11 @@ fn handle_block_interactions(
 
 fn tick_pending_button_releases(
     mut buttons: ResMut<PendingButtonReleases>,
+    players: Query<(&Owner, &InDimension, &Transform), With<Player>>,
     world: WorldView,
     blocks: Option<Res<Blocks>>,
     mut sets: MessageWriter<BlockSetRequest>,
+    mut packets: MessageWriter<OutboundPlayerPacket>,
 ) {
     if buttons.entries.is_empty() {
         return;
@@ -511,6 +649,11 @@ fn tick_pending_button_releases(
     let Some(blocks) = blocks.as_deref() else {
         return;
     };
+    let listeners: Vec<(PlayerSession, Entity, [f64; 3])> = players
+        .iter()
+        .map(|(owner, dim, tf)| (owner.0, dim.0, tf.translation.to_array()))
+        .collect();
+    let mut sound_events: Vec<(BlockPos, i32)> = Vec::new();
     let mut i = 0;
     while i < buttons.entries.len() {
         buttons.entries[i].remaining_s -= FIXED_TICK_DT_S;
@@ -522,7 +665,9 @@ fn tick_pending_button_releases(
                 && b_entry.identifier.path().ends_with("_button")
                 && let Some(off_state) = b_entry.with_text(st, "powered", "false")
             {
+                sound_events.clear();
                 queue_block_set(&mut sets, entry_rel.dimension, entry_rel.pos, off_state);
+                sound_events.push((entry_rel.pos, LEVEL_EVENT_CLICK_OFF));
                 propagate_adjacent_power(
                     &view,
                     blocks,
@@ -530,7 +675,11 @@ fn tick_pending_button_releases(
                     entry_rel.pos,
                     false,
                     &mut sets,
+                    &mut sound_events,
                 );
+                for (spos, ev) in sound_events.drain(..) {
+                    broadcast_level_event(&mut packets, &listeners, entry_rel.dimension, spos, ev);
+                }
             }
         } else {
             i += 1;

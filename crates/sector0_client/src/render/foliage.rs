@@ -330,7 +330,7 @@ impl Extracted {
                 *entry = offset;
             }
             self.mask.extend_from_slice(&patch.mask);
-            if rel.abs().max_element() <= 3 {
+            if rel.abs().max_element() <= 4 {
                 let remaining = MAX_CARDS.saturating_sub(self.cards.len());
                 self.cards.extend(patch.cards.iter().take(remaining));
             }
@@ -351,9 +351,9 @@ fn extract(main: Res<MainWorld>, mut out: ResMut<Extracted>) {
     }
     out.range = match cfg.preset {
         Sector0ShaderPreset::Off => return,
-        Sector0ShaderPreset::Low => 19.,
-        Sector0ShaderPreset::Medium => 34.,
-        Sector0ShaderPreset::High => 46.,
+        Sector0ShaderPreset::Low => 28.,
+        Sector0ShaderPreset::Medium => 46.,
+        Sector0ShaderPreset::High => 64.,
     };
     if out.revision != cache.revision {
         out.pack(cache);
