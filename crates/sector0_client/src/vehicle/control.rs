@@ -127,6 +127,9 @@ pub struct VehicleControlState {
     pub last_aim_world: [f32; 3],
     pub input_seq: u32,
     pub pending_commander_slew: bool,
+    /// Latched one-frame clicks from `Update` so brief taps are never missed by 20 Hz `FixedUpdate`.
+    pub latched_fire_primary: bool,
+    pub latched_fire_secondary: bool,
     pub optic_recoil_kick_rad: f32,
     pub optic_smoke_veil_s: f32,
     pub camera_shake_trauma: f32,
@@ -175,6 +178,8 @@ impl Default for VehicleControlState {
             last_aim_world: [0.0, 0.0, -200.0],
             input_seq: 0,
             pending_commander_slew: false,
+            latched_fire_primary: false,
+            latched_fire_secondary: false,
             optic_recoil_kick_rad: 0.0,
             optic_smoke_veil_s: 0.0,
             camera_shake_trauma: 0.0,
@@ -232,6 +237,8 @@ impl VehicleControlState {
         self.hunter_killer_active = false;
         self.free_look_active = false;
         self.pending_commander_slew = false;
+        self.latched_fire_primary = false;
+        self.latched_fire_secondary = false;
         self.damped_orbit_pivot = None;
         self.qa_drive = QaVehicleDriveOverride::default();
     }
@@ -563,6 +570,7 @@ pub fn send_seat_action(
 }
 
 /// Raycasts through loaded `ColumnStore` solid blocks up to `max_dist_m`.
+/// Uses fine `0.15 m` stepping for near camera anti-clipping (`<= 24 m`) and `0.5 m` for long aim rays.
 pub fn raycast_solid_voxels(
     origin: DVec3,
     dir: Vec3,
@@ -574,8 +582,8 @@ pub fn raycast_solid_voxels(
     if d.length_squared() < 1e-6 {
         return None;
     }
-    let step = 0.5_f32;
-    let mut t = 0.5_f32;
+    let step = if max_dist_m <= 24.0 { 0.15_f32 } else { 0.5_f32 };
+    let mut t = step;
     while t <= max_dist_m {
         let p = origin + (d * t).as_dvec3();
         let bp = BlockPos::new(p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
@@ -613,9 +621,23 @@ pub fn compute_aim_world(
         return [end.x as f32, end.y as f32, end.z as f32];
     }
 
-    let orbit_pivot = hull_pos + (hull_rot * Vec3::new(0.0, 3.5, 0.0)).as_dvec3();
+    let ray_origin = if ctrl.last_camera_world_pos.is_finite()
+        && ctrl.last_camera_world_pos.distance_squared(hull_pos) < 400.0
+    {
+        ctrl.last_camera_world_pos
+    } else {
+        ctrl.damped_orbit_pivot
+            .unwrap_or_else(|| hull_pos + (hull_rot * Vec3::new(0.0, 3.35, 0.0)).as_dvec3())
+    };
+    let start_offset = (ray_origin.distance(hull_pos) as f32 + 1.5).clamp(1.5, 16.0);
     let hit = if let (Some(cols), Some(blks)) = (columns, blocks) {
-        raycast_solid_voxels(orbit_pivot + (dir * 1.5).as_dvec3(), dir, 400.0, cols, blks)
+        raycast_solid_voxels(
+            ray_origin + (dir * start_offset).as_dvec3(),
+            dir,
+            400.0,
+            cols,
+            blks,
+        )
     } else {
         None
     };
@@ -1012,7 +1034,7 @@ pub fn poll_vehicle_controls(
             } else {
                 ctrl.zoom_index = ctrl.zoom_index.saturating_sub(1);
             }
-        } else {
+        } else if ctrl.camera_mode != VehicleCameraMode::FirstPersonCab {
             let step = if wheel_y > 0.0 { -0.75 } else { 0.75 };
             ctrl.third_person_orbit_dist_m =
                 (ctrl.third_person_orbit_dist_m + step).clamp(MIN_ORBIT_DIST_M, MAX_ORBIT_DIST_M);
@@ -1070,6 +1092,11 @@ pub fn poll_vehicle_controls(
     }
     if ctrl.hunter_killer_active && buttons.just_pressed(MouseButton::Left) {
         ctrl.pending_commander_slew = true;
+    } else if buttons.just_pressed(MouseButton::Left) {
+        ctrl.latched_fire_primary = true;
+    }
+    if keys.just_pressed(KeyCode::Space) {
+        ctrl.latched_fire_secondary = true;
     }
 
     // Wheeled vehicle cab door toggle (`F`).
@@ -1185,6 +1212,7 @@ pub fn tick_vehicle_input_sender(
     keys: Res<ButtonInput<KeyCode>>,
     buttons: Res<ButtonInput<MouseButton>>,
     screens: Option<Res<ScreenStack>>,
+    screen_state: Option<Res<Screen>>,
     cursor: Query<&CursorOptions, With<PrimaryWindow>>,
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
@@ -1215,12 +1243,16 @@ pub fn tick_vehicle_input_sender(
         return;
     };
 
-    let screen_open = screens.as_ref().is_some_and(|s| !s.is_empty()) || tactical.captures_input();
+    let screen_open = screens.as_ref().is_some_and(|s| !s.is_empty())
+        || screen_state.as_deref().is_some_and(|s| *s != Screen::None)
+        || tactical.captures_input();
     let cursor_grabbed = cursor
         .iter()
         .next()
         .is_some_and(|c| c.grab_mode != CursorGrabMode::None);
 
+    let latched_fp = std::mem::take(&mut ctrl.latched_fire_primary);
+    let latched_fs = std::mem::take(&mut ctrl.latched_fire_secondary);
     let (throttle, steer, brake, fire_primary, fire_secondary, raw_aim) = if ctrl.qa_drive.active {
         let aim = ctrl.qa_drive.aim_world.unwrap_or_else(|| {
             compute_aim_world(rec, &ctrl, columns.as_deref(), blocks.as_deref())
@@ -1255,8 +1287,8 @@ pub fn tick_vehicle_input_sender(
             0.0
         });
         let b = keys.pressed(KeyCode::KeyB);
-        let fp = buttons.pressed(MouseButton::Left);
-        let fs = keys.pressed(KeyCode::Space);
+        let fp = buttons.pressed(MouseButton::Left) || latched_fp;
+        let fs = keys.pressed(KeyCode::Space) || latched_fs;
         let aim = compute_aim_world(rec, &ctrl, columns.as_deref(), blocks.as_deref());
         (t, s, b, fp, fs, aim)
     };

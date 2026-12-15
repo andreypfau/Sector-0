@@ -144,6 +144,7 @@ impl PeerDraw {
                     ],
                     light_heat: [self.light[0], self.light[1], 0.74, 0.],
                 });
+                let rel_p = model.w_axis.truncate();
                 batches.push(GeoDrawBatch {
                     spec_id: key.to_owned(),
                     instance_index,
@@ -152,6 +153,8 @@ impl PeerDraw {
                         local::View::Shadow => 0x8000_0000 | (caster_id & 0x00ff_ffff),
                         local::View::First { .. } => 0x8d00_0000 | (caster_id & 0x00ff_ffff),
                     },
+                    is_track_links: false,
+                    cull_sphere: [rel_p.x, rel_p.y + 1.0, rel_p.z, 3.5],
                 });
             };
         if let Some((hull, body)) = seated {

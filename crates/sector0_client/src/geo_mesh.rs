@@ -1,9 +1,14 @@
 use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Quat, Vec3};
+use glam::{EulerRot, Mat4, Quat, Vec3};
 use sector0_data::geo::{GeoBone, GeoCorner, GeoCube, GeoModel, GeoPolyMesh, GeoPolys, GeoUv};
-use sector0_data::vehicle::VehicleSpec;
+use sector0_data::vehicle::{TrackSideDef, VehicleSpec};
+use sector0_protocol::messages::EXT_FLAG_POD_RELOADING;
+use sector0_vehicle_physics::tracks::{
+    TrackLinkPose, compute_rest_track_len, solve_broken_track_links_into, solve_track_links_into,
+    track_link_count,
+};
 
 use crate::protocol_bridge::ClientVehicleRecord;
 
@@ -78,6 +83,7 @@ pub struct BakedGeoMesh {
 
 #[derive(Clone, Debug)]
 pub struct TrackedSideRoles {
+    pub belt_bone_to_hide: Option<usize>,
     pub idler_bone: Option<usize>,
     pub idler_radius: f32,
     pub sprocket_bone: Option<usize>,
@@ -100,6 +106,45 @@ pub struct WheeledBoneRole {
 }
 
 #[derive(Clone, Debug, Default)]
+pub enum RunningGearBone {
+    #[default]
+    None,
+    TrackIdler {
+        left: bool,
+        radius: f32,
+    },
+    TrackSprocket {
+        left: bool,
+        radius: f32,
+    },
+    TrackRoadwheel {
+        left: bool,
+        wheel_idx: usize,
+        radius: f32,
+        travel_up: f32,
+        travel_down: f32,
+    },
+    Wheeled {
+        is_left: bool,
+        axle_index: usize,
+        radius_u: f32,
+        steerable: bool,
+        travel_up: f32,
+        travel_down: f32,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct DeployBoneRole {
+    pub bone_idx: usize,
+    pub deployed_rotation_deg: [f32; 3],
+    pub deployed_offset_u: [f32; 3],
+    pub phase_start: f32,
+    pub phase_end: f32,
+    pub skip_pitch_x: bool,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct VehicleBoneRoles {
     pub turret_yaw_bone: Option<usize>,
     pub turret_pitch_bone: Option<usize>,
@@ -115,8 +160,213 @@ pub struct VehicleBoneRoles {
     pub tracks_left: Option<TrackedSideRoles>,
     pub tracks_right: Option<TrackedSideRoles>,
     pub wheeled: Vec<WheeledBoneRole>,
+    /// Precomputed O(1) running-gear role per bone index.
+    pub running_gear: Vec<RunningGearBone>,
+    /// Keyframed deploy bones (spade, outriggers, cab shields) driven by `deploy_progress`.
+    pub deploy_bones: Vec<DeployBoneRole>,
+    pub pod_crane_bone: Option<usize>,
+    pub pod_box_bone: Option<usize>,
     /// True for `turret_yaw_bone` and all its descendants (hidden on hull when detached).
     pub turret_subtree: Vec<bool>,
+    /// True for static `belt_bone_to_hide` bones and descendants (hidden when animated track links render).
+    pub belt_subtree: Vec<bool>,
+}
+
+/// Static baked track-link mesh (left + right sides combined into one GPU draw call) whose
+/// `bone_idx` indexes into per-frame link transforms solved by `sector0_vehicle_physics::tracks`.
+#[derive(Clone, Debug)]
+pub struct BakedTrackLinksMesh {
+    pub vertices: Vec<GeoVertex>,
+    pub indices: Vec<u32>,
+    pub left_count: usize,
+    pub right_count: usize,
+    pub left_rest_len: f32,
+    pub right_rest_len: f32,
+    pub left_def: Option<TrackSideDef>,
+    pub right_def: Option<TrackSideDef>,
+    pub units_per_meter: f32,
+}
+
+fn emit_track_link_cube(
+    half: Vec3,
+    uv_rect: [f32; 4],
+    bone_idx: u32,
+    vertices: &mut Vec<GeoVertex>,
+    indices: &mut Vec<u32>,
+) {
+    let [u0, v0, u1, v1] = uv_rect;
+    let p000 = Vec3::new(-half.x, -half.y, -half.z);
+    let p100 = Vec3::new(half.x, -half.y, -half.z);
+    let p010 = Vec3::new(-half.x, half.y, -half.z);
+    let p110 = Vec3::new(half.x, half.y, -half.z);
+    let p001 = Vec3::new(-half.x, -half.y, half.z);
+    let p101 = Vec3::new(half.x, -half.y, half.z);
+    let p011 = Vec3::new(-half.x, half.y, half.z);
+    let p111 = Vec3::new(half.x, half.y, half.z);
+
+    let faces: [([Vec3; 4], Vec3); 6] = [
+        ([p110, p010, p000, p100], Vec3::NEG_Z),
+        ([p011, p111, p101, p001], Vec3::Z),
+        ([p010, p011, p001, p000], Vec3::NEG_X),
+        ([p111, p110, p100, p101], Vec3::X),
+        ([p010, p110, p111, p011], Vec3::Y),
+        ([p001, p101, p100, p000], Vec3::NEG_Y),
+    ];
+    let uvs = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+    for (corners, normal) in faces {
+        let base = vertices.len() as u32;
+        for (p, uv) in corners.into_iter().zip(uvs) {
+            vertices.push(GeoVertex {
+                pos: p.to_array(),
+                normal: normal.to_array(),
+                uv,
+                bone_idx,
+                deco_bit: -1,
+                heat: 0.64,
+                _pad: 0.0,
+            });
+        }
+        indices.extend_from_slice(&[base, base + 3, base + 2, base, base + 2, base + 1]);
+    }
+}
+
+/// Bakes all instanced pixel track links for a tracked vehicle into a single GPU-skinned mesh.
+pub fn bake_track_links_mesh(
+    spec: &VehicleSpec,
+    tex_w: f32,
+    tex_h: f32,
+) -> Option<BakedTrackLinksMesh> {
+    let left_def = spec.tracks_left.clone();
+    let right_def = spec.tracks_right.clone();
+    if left_def.is_none() && right_def.is_none() {
+        return None;
+    }
+    let upm = if spec.units_per_meter.is_finite() && spec.units_per_meter > 0.0 {
+        spec.units_per_meter
+    } else {
+        16.0
+    };
+    let inv_u = 1.0 / upm;
+    let tw = tex_w.max(1.0);
+    let th = tex_h.max(1.0);
+
+    let left_rest_len = left_def.as_ref().map_or(0.0, compute_rest_track_len);
+    let right_rest_len = right_def.as_ref().map_or(0.0, compute_rest_track_len);
+    let left_count = left_def
+        .as_ref()
+        .map_or(0, |s| track_link_count(s, left_rest_len));
+    let right_count = right_def
+        .as_ref()
+        .map_or(0, |s| track_link_count(s, right_rest_len));
+    let total_links = left_count + right_count;
+    if total_links == 0 {
+        return None;
+    }
+
+    let mut vertices = Vec::with_capacity(total_links * 24);
+    let mut indices = Vec::with_capacity(total_links * 36);
+    let mut bone_cursor = 0_u32;
+
+    let mut emit_side = |side: &TrackSideDef, count: usize| {
+        let half = Vec3::new(
+            (side.link.size[0].abs().max(0.2) * 0.5) * inv_u,
+            (side.link.size[1].abs().max(0.1) * 0.5) * inv_u,
+            (side.link.size[2].abs().max(0.2) * 0.5) * inv_u,
+        );
+        let u0 = side.link.uv_origin[0] / tw;
+        let v0 = side.link.uv_origin[1] / th;
+        let uw = side.link.uv_size[0].max(1.0) / tw;
+        let vh = side.link.uv_size[1].max(1.0) / th;
+        let uv_rect = [u0, v0, u0 + uw, v0 + vh];
+        for _ in 0..count {
+            emit_track_link_cube(half, uv_rect, bone_cursor, &mut vertices, &mut indices);
+            bone_cursor += 1;
+        }
+    };
+    if let Some(side) = left_def.as_ref()
+        && left_count > 0
+    {
+        emit_side(side, left_count);
+    }
+    if let Some(side) = right_def.as_ref()
+        && right_count > 0
+    {
+        emit_side(side, right_count);
+    }
+
+    Some(BakedTrackLinksMesh {
+        vertices,
+        indices,
+        left_count,
+        right_count,
+        left_rest_len,
+        right_rest_len,
+        left_def,
+        right_def,
+        units_per_meter: upm,
+    })
+}
+
+/// Solves conforming (or severed) track link poses for a vehicle and appends `left_count + right_count`
+/// model-space bone matrices to `out_bones`, reusing caller `pose_buf` to avoid heap churn.
+pub fn write_track_link_matrices(
+    links: &BakedTrackLinksMesh,
+    record: &ClientVehicleRecord,
+    pose_buf: &mut Vec<TrackLinkPose>,
+    out_bones: &mut Vec<[[f32; 4]; 4]>,
+) {
+    let inv_u = 1.0 / links.units_per_meter.max(1.0);
+    let zero = Mat4::ZERO.to_cols_array_2d();
+    out_bones.reserve(links.left_count + links.right_count);
+
+    let mut push_side = |side_opt: Option<&TrackSideDef>,
+                         count: usize,
+                         rest_len: f32,
+                         offsets: &[f32],
+                         travel: f32,
+                         broken: bool| {
+        if count == 0 {
+            return;
+        }
+        pose_buf.clear();
+        if let Some(side) = side_opt {
+            if broken {
+                solve_broken_track_links_into(side, offsets, pose_buf);
+            } else {
+                solve_track_links_into(side, offsets, travel, rest_len, pose_buf);
+            }
+        }
+        let written = pose_buf.len().min(count);
+        for lp in pose_buf.iter().take(written) {
+            let pos = Vec3::new(
+                -lp.local_pos.x * inv_u,
+                lp.local_pos.y * inv_u,
+                lp.local_pos.z * inv_u,
+            );
+            let rot = Quat::from_rotation_x(lp.pitch_rad);
+            out_bones.push(Mat4::from_rotation_translation(rot, pos).to_cols_array_2d());
+        }
+        for _ in written..count {
+            out_bones.push(zero);
+        }
+    };
+
+    push_side(
+        links.left_def.as_ref(),
+        links.left_count,
+        links.left_rest_len,
+        record.smooth_left_wheel_offsets(),
+        record.smooth_left_track_distance(),
+        record.is_module_destroyed("left_track"),
+    );
+    push_side(
+        links.right_def.as_ref(),
+        links.right_count,
+        links.right_rest_len,
+        record.smooth_right_wheel_offsets(),
+        record.smooth_right_track_distance(),
+        record.is_module_destroyed("right_track"),
+    );
 }
 
 /// Converts a Bedrock `.geo.json` model into a static GPU vertex/index buffer with bone indices.
@@ -331,16 +581,54 @@ pub fn resolve_vehicle_bone_roles(
         (lo < hi).then_some([lo, hi])
     });
     let mut roles = if let Some(spec) = spec {
-        let map_track = |ts: &sector0_data::vehicle::TrackSideDef| TrackedSideRoles {
-            idler_bone: find(&ts.idler_bone),
-            idler_radius: ts.idler_radius.max(0.1),
-            sprocket_bone: find(&ts.sprocket_bone),
-            sprocket_radius: ts.sprocket_radius.max(0.1),
-            roadwheel_bones: ts.roadwheel_bones.iter().filter_map(|n| find(n)).collect(),
-            roadwheel_radius: ts.roadwheel_radius.max(0.1),
-            travel_up: ts.suspension_travel_up.max(0.0),
-            travel_down: ts.suspension_travel_down.max(0.0),
+        let mut running_gear = vec![RunningGearBone::None; mesh.bones.len()];
+        let mut map_track = |ts: &sector0_data::vehicle::TrackSideDef, left: bool| {
+            let idler_bone = find(&ts.idler_bone);
+            let sprocket_bone = find(&ts.sprocket_bone);
+            let idler_radius = ts.idler_radius.max(0.1);
+            let sprocket_radius = ts.sprocket_radius.max(0.1);
+            let roadwheel_radius = ts.roadwheel_radius.max(0.1);
+            let travel_up = ts.suspension_travel_up.max(0.0);
+            let travel_down = ts.suspension_travel_down.max(0.0);
+            if let Some(b) = idler_bone {
+                running_gear[b] = RunningGearBone::TrackIdler {
+                    left,
+                    radius: idler_radius,
+                };
+            }
+            if let Some(b) = sprocket_bone {
+                running_gear[b] = RunningGearBone::TrackSprocket {
+                    left,
+                    radius: sprocket_radius,
+                };
+            }
+            let mut roadwheel_bones = Vec::with_capacity(ts.roadwheel_bones.len());
+            for (wheel_idx, name) in ts.roadwheel_bones.iter().enumerate() {
+                if let Some(b) = find(name) {
+                    roadwheel_bones.push(b);
+                    running_gear[b] = RunningGearBone::TrackRoadwheel {
+                        left,
+                        wheel_idx,
+                        radius: roadwheel_radius,
+                        travel_up,
+                        travel_down,
+                    };
+                }
+            }
+            TrackedSideRoles {
+                belt_bone_to_hide: find(&ts.belt_bone_to_hide),
+                idler_bone,
+                idler_radius,
+                sprocket_bone,
+                sprocket_radius,
+                roadwheel_bones,
+                roadwheel_radius,
+                travel_up,
+                travel_down,
+            }
         };
+        let tracks_left = spec.tracks_left.as_ref().map(|ts| map_track(ts, true));
+        let tracks_right = spec.tracks_right.as_ref().map(|ts| map_track(ts, false));
         let wheeled: Vec<WheeledBoneRole> = spec
             .wheeled
             .as_ref()
@@ -348,19 +636,61 @@ pub fn resolve_vehicle_bone_roles(
                 wc.wheels
                     .iter()
                     .filter_map(|w| {
-                        find(&w.bone).map(|bone_idx| WheeledBoneRole {
-                            bone_idx,
-                            is_left: w.side == sector0_data::vehicle::WheelSide::Left,
-                            axle_index: usize::from(w.axle_index),
-                            radius_u: w.radius_u.max(0.1),
-                            steerable: w.steerable,
-                            travel_up: w.suspension_travel_up.max(0.0),
-                            travel_down: w.suspension_travel_down.max(0.0),
+                        find(&w.bone).map(|bone_idx| {
+                            let role = WheeledBoneRole {
+                                bone_idx,
+                                is_left: w.side == sector0_data::vehicle::WheelSide::Left,
+                                axle_index: usize::from(w.axle_index),
+                                radius_u: w.radius_u.max(0.1),
+                                steerable: w.steerable,
+                                travel_up: w.suspension_travel_up.max(0.0),
+                                travel_down: w.suspension_travel_down.max(0.0),
+                            };
+                            running_gear[bone_idx] = RunningGearBone::Wheeled {
+                                is_left: role.is_left,
+                                axle_index: role.axle_index,
+                                radius_u: role.radius_u,
+                                steerable: role.steerable,
+                                travel_up: role.travel_up,
+                                travel_down: role.travel_down,
+                            };
+                            role
                         })
                     })
                     .collect()
             })
             .unwrap_or_default();
+        let deploy_bones: Vec<DeployBoneRole> = spec
+            .deploy
+            .as_ref()
+            .map(|d| {
+                d.animated_bones
+                    .iter()
+                    .filter_map(|anim| {
+                        find(&anim.bone).map(|bone_idx| DeployBoneRole {
+                            bone_idx,
+                            deployed_rotation_deg: anim.deployed_rotation_deg,
+                            deployed_offset_u: anim.deployed_offset_u,
+                            phase_start: anim.phase_start,
+                            phase_end: anim.phase_end,
+                            skip_pitch_x: anim.bone == spec.turret.pitch_bone,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let pod_crane_bone = spec
+            .indirect_fire
+            .as_ref()
+            .and_then(|i| i.pod_reload.as_ref())
+            .and_then(|pr| pr.crane_bone.as_deref())
+            .and_then(find);
+        let pod_box_bone = spec
+            .indirect_fire
+            .as_ref()
+            .and_then(|i| i.pod_reload.as_ref())
+            .and_then(|pr| pr.pod_bone.as_deref())
+            .and_then(find);
         let recoil_barrel_bone = find("barrel").or_else(|| {
             spec.weapons
                 .iter()
@@ -386,10 +716,15 @@ pub fn resolve_vehicle_bone_roles(
                 .as_ref()
                 .map(|w| w.max_steer_deg.to_radians().max(0.1))
                 .unwrap_or(0.55),
-            tracks_left: spec.tracks_left.as_ref().map(map_track),
-            tracks_right: spec.tracks_right.as_ref().map(map_track),
+            tracks_left,
+            tracks_right,
             wheeled,
+            running_gear,
+            deploy_bones,
+            pod_crane_bone,
+            pod_box_bone,
             turret_subtree: vec![false; mesh.bones.len()],
+            belt_subtree: vec![false; mesh.bones.len()],
         }
     } else {
         VehicleBoneRoles {
@@ -410,22 +745,22 @@ pub fn resolve_vehicle_bone_roles(
             tracks_left: None,
             tracks_right: None,
             wheeled: Vec::new(),
+            running_gear: vec![RunningGearBone::None; mesh.bones.len()],
+            deploy_bones: Vec::new(),
+            pod_crane_bone: None,
+            pod_box_bone: None,
             turret_subtree: vec![false; mesh.bones.len()],
+            belt_subtree: vec![false; mesh.bones.len()],
         }
     };
 
-    if let Some(root) = roles.turret_yaw_bone {
-        for (i, is_turret) in roles
-            .turret_subtree
-            .iter_mut()
-            .enumerate()
-            .take(mesh.bones.len())
-        {
+    let mark_subtree = |root: usize, dst: &mut [bool]| {
+        for (i, flag) in dst.iter_mut().enumerate().take(mesh.bones.len()) {
             let mut cur = Some(i);
             let mut hops = 0;
             while let Some(b) = cur {
                 if b == root {
-                    *is_turret = true;
+                    *flag = true;
                     break;
                 }
                 cur = mesh.bones.get(b).and_then(|bn| bn.parent);
@@ -435,6 +770,15 @@ pub fn resolve_vehicle_bone_roles(
                 }
             }
         }
+    };
+    if let Some(root) = roles.turret_yaw_bone {
+        mark_subtree(root, &mut roles.turret_subtree);
+    }
+    if let Some(root) = roles.tracks_left.as_ref().and_then(|t| t.belt_bone_to_hide) {
+        mark_subtree(root, &mut roles.belt_subtree);
+    }
+    if let Some(root) = roles.tracks_right.as_ref().and_then(|t| t.belt_bone_to_hide) {
+        mark_subtree(root, &mut roles.belt_subtree);
     }
     roles
 }
@@ -482,9 +826,37 @@ pub(crate) fn evaluate_steered_bone_matrices(
     record: &ClientVehicleRecord,
     spin_deg: f32,
 ) -> Vec<Mat4> {
+    let mut world_mats = Vec::new();
+    let mut computed = Vec::new();
+    evaluate_steered_bone_matrices_into(
+        mesh,
+        roles,
+        record,
+        spin_deg,
+        false,
+        &mut world_mats,
+        &mut computed,
+    );
+    world_mats
+}
+
+/// Allocation-reusing bone matrix evaluator supporting static track-belt hiding when animated
+/// conforming track links are drawn in a dedicated companion batch.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_steered_bone_matrices_into(
+    mesh: &BakedGeoMesh,
+    roles: &VehicleBoneRoles,
+    record: &ClientVehicleRecord,
+    spin_deg: f32,
+    hide_static_belts: bool,
+    world_mats: &mut Vec<Mat4>,
+    computed: &mut Vec<bool>,
+) {
     let count = mesh.bones.len().min(MAX_VEHICLE_BONES);
-    let mut world_mats = vec![Mat4::IDENTITY; count];
-    let mut computed = vec![false; count];
+    world_mats.clear();
+    world_mats.resize(count, Mat4::IDENTITY);
+    computed.clear();
+    computed.resize(count, false);
     let detached = record.is_turret_detached();
 
     for idx in 0..count {
@@ -494,8 +866,8 @@ pub(crate) fn evaluate_steered_bone_matrices(
             roles,
             record,
             spin_deg,
-            &mut world_mats,
-            &mut computed,
+            world_mats,
+            computed,
             0,
         );
     }
@@ -506,7 +878,13 @@ pub(crate) fn evaluate_steered_bone_matrices(
             }
         }
     }
-    world_mats
+    if hide_static_belts {
+        for (idx, m) in world_mats.iter_mut().enumerate() {
+            if roles.belt_subtree.get(idx).copied().unwrap_or(false) {
+                *m = Mat4::ZERO;
+            }
+        }
+    }
 }
 
 /// Evaluates bone matrices for a detached turret rigid body: renders ONLY the turret subtree
@@ -617,63 +995,133 @@ fn compute_bone_recursive(
         anim_rot = Quat::from_rotation_y(65.0_f32.to_radians());
     }
 
-    // Tracked running gear animation (left & right).
-    for (side_roles, track_dist, offsets) in [
-        (
-            roles.tracks_left.as_ref(),
-            record.smooth_left_track_distance(),
-            record.smooth_left_wheel_offsets(),
-        ),
-        (
-            roles.tracks_right.as_ref(),
-            record.smooth_right_track_distance(),
-            record.smooth_right_wheel_offsets(),
-        ),
-    ] {
-        let Some(tr) = side_roles else {
-            continue;
-        };
-        if tr.idler_bone == Some(idx) {
-            anim_rot = Quat::from_rotation_x(-track_dist / tr.idler_radius.max(0.1));
-        } else if tr.sprocket_bone == Some(idx) {
-            anim_rot = Quat::from_rotation_x(-track_dist / tr.sprocket_radius.max(0.1));
-        } else if let Some(w_idx) = tr.roadwheel_bones.iter().position(|&b| b == idx) {
+    // O(1) running-gear animation (tracked idler/sprocket/roadwheels + wheeled steer/spin).
+    match roles.running_gear.get(idx) {
+        Some(&RunningGearBone::TrackIdler { left, radius }) => {
+            let track_dist = if left {
+                record.smooth_left_track_distance()
+            } else {
+                record.smooth_right_track_distance()
+            };
+            anim_rot = Quat::from_rotation_x(-track_dist / radius.max(0.1));
+        }
+        Some(&RunningGearBone::TrackSprocket { left, radius }) => {
+            let track_dist = if left {
+                record.smooth_left_track_distance()
+            } else {
+                record.smooth_right_track_distance()
+            };
+            anim_rot = Quat::from_rotation_x(-track_dist / radius.max(0.1));
+        }
+        Some(&RunningGearBone::TrackRoadwheel {
+            left,
+            wheel_idx,
+            radius,
+            travel_up,
+            travel_down,
+        }) => {
+            let (track_dist, offsets) = if left {
+                (
+                    record.smooth_left_track_distance(),
+                    record.smooth_left_wheel_offsets(),
+                )
+            } else {
+                (
+                    record.smooth_right_track_distance(),
+                    record.smooth_right_wheel_offsets(),
+                )
+            };
             let off_u = offsets
-                .get(w_idx)
+                .get(wheel_idx)
                 .copied()
                 .unwrap_or(0.0)
-                .clamp(-tr.travel_down, tr.travel_up);
+                .clamp(-travel_down, travel_up);
             offset_m.y += off_u / u_per_m;
-            anim_rot = Quat::from_rotation_x(-track_dist / tr.roadwheel_radius.max(0.1));
+            anim_rot = Quat::from_rotation_x(-track_dist / radius.max(0.1));
+        }
+        Some(&RunningGearBone::Wheeled {
+            is_left,
+            axle_index,
+            radius_u,
+            steerable,
+            travel_up,
+            travel_down,
+        }) => {
+            let (track_dist, offsets) = if is_left {
+                (
+                    record.smooth_left_track_distance(),
+                    record.smooth_left_wheel_offsets(),
+                )
+            } else {
+                (
+                    record.smooth_right_track_distance(),
+                    record.smooth_right_wheel_offsets(),
+                )
+            };
+            let off_u = offsets
+                .get(axle_index)
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(-travel_down, travel_up);
+            offset_m.y += off_u / u_per_m;
+            let steer_y = if steerable {
+                Quat::from_rotation_y(-record.smooth_steer_angle_rad())
+            } else {
+                Quat::IDENTITY
+            };
+            let spin_x = Quat::from_rotation_x(-track_dist / radius_u.max(0.1));
+            anim_rot = steer_y * spin_x;
+        }
+        Some(RunningGearBone::None) | None => {}
+    }
+
+    // Deploy bone animations (rear spades, hydraulic outriggers, cab blast shields) matching server armor_trace.
+    if !roles.deploy_bones.is_empty() {
+        let dp = record.smooth_deploy_progress();
+        if dp > 1e-4 {
+            for anim in &roles.deploy_bones {
+                if anim.bone_idx != idx {
+                    continue;
+                }
+                let span = (anim.phase_end - anim.phase_start).max(1e-4);
+                let u = ((dp - anim.phase_start) / span).clamp(0.0, 1.0);
+                let s = u * u * (3.0 - 2.0 * u);
+                if s <= 1e-4 {
+                    continue;
+                }
+                offset_m += Vec3::new(
+                    -anim.deployed_offset_u[0] * s / u_per_m,
+                    anim.deployed_offset_u[1] * s / u_per_m,
+                    anim.deployed_offset_u[2] * s / u_per_m,
+                );
+                let rx_deg = if anim.skip_pitch_x {
+                    0.0
+                } else {
+                    anim.deployed_rotation_deg[0]
+                };
+                let ry_deg = anim.deployed_rotation_deg[1];
+                let rz_deg = anim.deployed_rotation_deg[2];
+                if rx_deg.abs() > 1e-4 || ry_deg.abs() > 1e-4 || rz_deg.abs() > 1e-4 {
+                    anim_rot *= Quat::from_euler(
+                        EulerRot::YXZ,
+                        (ry_deg * s).to_radians(),
+                        (rx_deg * s).to_radians(),
+                        (rz_deg * s).to_radians(),
+                    );
+                }
+            }
         }
     }
 
-    // Wheeled running gear animation (steer Y before spin X).
-    if let Some(wb) = roles.wheeled.iter().find(|w| w.bone_idx == idx) {
-        let (track_dist, offsets) = if wb.is_left {
-            (
-                record.smooth_left_track_distance(),
-                record.smooth_left_wheel_offsets(),
-            )
-        } else {
-            (
-                record.smooth_right_track_distance(),
-                record.smooth_right_wheel_offsets(),
-            )
-        };
-        let off_u = offsets
-            .get(wb.axle_index)
-            .copied()
-            .unwrap_or(0.0)
-            .clamp(-wb.travel_down, wb.travel_up);
-        offset_m.y += off_u / u_per_m;
-        let steer_y = if wb.steerable {
-            Quat::from_rotation_y(-record.smooth_steer_angle_rad())
-        } else {
-            Quat::IDENTITY
-        };
-        let spin_x = Quat::from_rotation_x(-track_dist / wb.radius_u.max(0.1));
-        anim_rot = steer_y * spin_x;
+    // HIMARS / MLRS pod-swap reload crane & pod lift animation.
+    if (record.ext_flags & EXT_FLAG_POD_RELOADING) != 0 {
+        let arch = (record.smooth_pod_reload_progress().clamp(0.0, 1.0) * std::f32::consts::PI).sin();
+        if roles.pod_crane_bone == Some(idx) {
+            offset_m.z += (arch * 12.0) / u_per_m;
+            offset_m.y += (arch * 3.0) / u_per_m;
+        } else if roles.pod_box_bone == Some(idx) {
+            offset_m.y += (arch * 5.0) / u_per_m;
+        }
     }
 
     let local_rot = anim_rot * bone.rest_rot * post_rot;
@@ -1076,5 +1524,77 @@ mod tests {
             .find(|v| v.normal[0] < -0.5)
             .expect("west face");
         assert!(west_v.uv[0] >= 24.0 / 64.0 - 1e-4 && west_v.uv[0] <= 32.0 / 64.0 + 1e-4);
+    }
+
+    #[test]
+    fn bakes_conforming_track_links_for_all_seven_tracked_vehicles_and_hides_static_belts() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for id in [
+            "m1a2_sepv3_abrams",
+            "t90m_proryv",
+            "t72b3",
+            "t55am",
+            "leopard_2a7v",
+            "msta_s_2s19m2",
+            "pzh_2000",
+        ] {
+            let dir = root.join("assets/vehicles").join(id);
+            let geo = sector0_data::geo::parse_geo_json(
+                &std::fs::read_to_string(dir.join(format!("{id}.geo.json"))).unwrap(),
+            )
+            .unwrap();
+            let spec: VehicleSpec = serde_json::from_str(
+                &std::fs::read_to_string(dir.join(format!("{id}.sector0.json"))).unwrap(),
+            )
+            .unwrap();
+            let baked = bake_geo_model(&geo, spec.units_per_meter);
+            let roles = resolve_vehicle_bone_roles(&baked, Some(&spec));
+            let links = bake_track_links_mesh(
+                &spec,
+                geo.texture_width.max(1) as f32,
+                geo.texture_height.max(1) as f32,
+            )
+            .unwrap_or_else(|| panic!("{id} must bake track links"));
+            assert!(links.left_count >= 50 && links.right_count >= 50, "{id}");
+            assert_eq!(links.vertices.len(), (links.left_count + links.right_count) * 24);
+            assert_eq!(links.indices.len(), (links.left_count + links.right_count) * 36);
+
+            let left_belt = roles
+                .tracks_left
+                .as_ref()
+                .and_then(|t| t.belt_bone_to_hide)
+                .unwrap_or_else(|| panic!("{id} missing left belt_bone_to_hide"));
+            assert!(roles.belt_subtree[left_belt], "{id} belt_subtree must hide static belt");
+
+            let rec = ClientVehicleRecord {
+                vehicle_id: 1,
+                spec_id: id.to_owned(),
+                left_track_distance: 14.5,
+                right_track_distance: 14.5,
+                ..ClientVehicleRecord::default()
+            };
+            let mut hull_mats = Vec::new();
+            let mut computed = Vec::new();
+            evaluate_steered_bone_matrices_into(
+                &baked,
+                &roles,
+                &rec,
+                0.0,
+                true,
+                &mut hull_mats,
+                &mut computed,
+            );
+            assert_eq!(hull_mats[left_belt], Mat4::ZERO, "{id} static belt must collapse");
+
+            let mut pose_buf = Vec::new();
+            let mut link_bones = Vec::new();
+            write_track_link_matrices(&links, &rec, &mut pose_buf, &mut link_bones);
+            assert_eq!(link_bones.len(), links.left_count + links.right_count);
+            for m in &link_bones {
+                for c in m {
+                    assert!(c.iter().all(|v| v.is_finite()), "{id} non-finite track matrix");
+                }
+            }
+        }
     }
 }

@@ -1679,9 +1679,29 @@ fn consume_server_vfx_events(
                             0.88,
                         ),
                     };
+                    let yaw_rad = if matches!(d.kind, sector0_protocol::DecalKind::TrackRut) {
+                        state
+                            .as_deref()
+                            .and_then(|ws| {
+                                ws.vehicles
+                                    .values()
+                                    .filter_map(|v| {
+                                        let vp = v.smooth_pos();
+                                        let dx = vp[0] - pos[0];
+                                        let dz = vp[2] - pos[2];
+                                        let d2 = dx * dx + dz * dz;
+                                        (d2 < 64.0).then_some((d2, v.smooth_yaw_rad()))
+                                    })
+                                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                                    .map(|(_, yaw)| yaw)
+                            })
+                            .unwrap_or(0.0)
+                    } else {
+                        0.0
+                    };
                     decals.push(crate::render::decal_pass::DecalEntry {
                         pos_world: pos,
-                        yaw_rad: 0.0,
+                        yaw_rad,
                         normal,
                         half_extents: half,
                         kind,
@@ -1785,8 +1805,7 @@ fn step_vfx_pool(
     // Permanent & conditional vehicle particles: rear exhaust (RPM/turbine/diesel/damaged/ESS),
     // roadwheel track dust + clods + landing bursts, hull-anchored fire & knocked-out smoke.
     if let Some(ws) = world_state.as_deref() {
-        let active_ids: Vec<u32> = ws.vehicles.keys().copied().collect();
-        pool.vehicle_tracks.retain(|id, _| active_ids.contains(id));
+        pool.vehicle_tracks.retain(|id, _| ws.vehicles.contains_key(id));
 
         // Collect per-vehicle spawn work first so we can mutate `pool` cleanly.
         struct ExhaustJob {
@@ -1959,7 +1978,7 @@ fn step_vfx_pool(
                                 let w_off_y = offsets.get(wi).copied().unwrap_or(0.0);
                                 let local = Vec3::new(
                                     -c[0] * sc,
-                                    (c[1] - side.roadwheel_radius) * sc + w_off_y + 0.08,
+                                    (c[1] - side.roadwheel_radius + w_off_y) * sc + 0.08,
                                     c[2] * sc,
                                 );
                                 let w_off = q * local;
@@ -1982,12 +2001,20 @@ fn step_vfx_pool(
                         {
                             let n_w = wheeled.wheels.len();
                             let w_samples = (samples * 2).min(n_w);
+                            let left_off = v.smooth_left_wheel_offsets();
+                            let right_off = v.smooth_right_wheel_offsets();
                             for s_i in 0..w_samples {
                                 let wi = (tr.wheel_cursor + s_i) % n_w;
                                 let w = &wheeled.wheels[wi];
+                                let offs = if w.side == sector0_data::vehicle::WheelSide::Left {
+                                    left_off
+                                } else {
+                                    right_off
+                                };
+                                let w_off_y = offs.get(usize::from(w.axle_index)).copied().unwrap_or(0.0);
                                 let local = Vec3::new(
                                     -w.center[0] * sc,
-                                    (w.center[1] - w.radius_u) * sc + 0.08,
+                                    (w.center[1] - w.radius_u + w_off_y) * sc + 0.08,
                                     w.center[2] * sc,
                                 );
                                 let w_off = q * local;

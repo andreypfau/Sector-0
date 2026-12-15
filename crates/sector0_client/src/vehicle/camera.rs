@@ -63,6 +63,24 @@ pub fn vehicle_boresight_pose(
     seat_id: &str,
     hunter_killer_active: bool,
 ) -> (DVec3, Vec3, bool) {
+    vehicle_boresight_pose_with_pivot(
+        rec,
+        spec,
+        seat_id,
+        hunter_killer_active,
+        Vec3::new(0.0, 1.45, -0.1875),
+    )
+}
+
+/// Computes live world-space boresight pose using the vehicle's real `.geo.json` turret yaw pivot.
+#[must_use]
+pub fn vehicle_boresight_pose_with_pivot(
+    rec: &ClientVehicleRecord,
+    spec: Option<&VehicleSpec>,
+    seat_id: &str,
+    hunter_killer_active: bool,
+    turret_pivot_local: Vec3,
+) -> (DVec3, Vec3, bool) {
     let hull_pos = DVec3::from_array(rec.smooth_pos());
     let hull_rot = vehicle_hull_quat(rec);
     let u = spec
@@ -84,12 +102,15 @@ pub fn vehicle_boresight_pose(
     let turret_rel_rot = Quat::from_rotation_y(turret_yaw);
     let turret_rot = hull_rot * turret_rel_rot;
     let gun_rot = turret_rot * Quat::from_rotation_x(turret_pitch);
-    // Approximate turret ring pivot in hull-local meters (matching `turret` bone).
-    let turret_pivot_local = Vec3::new(0.0, 1.45, -0.1875);
 
     if let Some(optic) = spec.and_then(|s| find_optic_for_seat(s, seat_id, hunter_killer_active)) {
         let local_m = Vec3::new(-optic.pos[0] / u, optic.pos[1] / u, optic.pos[2] / u);
-        let posed_local = turret_pivot_local + turret_rel_rot * (local_m - turret_pivot_local);
+        let hull_mounted = optic.parent_bone == "hull" || optic.parent_bone == "cab";
+        let posed_local = if hull_mounted {
+            local_m
+        } else {
+            turret_pivot_local + turret_rel_rot * (local_m - turret_pivot_local)
+        };
         let pos = hull_pos + (hull_rot * posed_local).as_dvec3();
         if is_commander {
             return (pos, turret_rot * Vec3::NEG_Z, false);
@@ -147,6 +168,7 @@ pub fn sample_vehicles_for_frame(mut world_state: ResMut<Sector0ClientWorldState
 /// (and strictly before `CameraUpdateSystems`) when the local player is seated in a vehicle.
 #[allow(clippy::too_many_arguments)]
 pub fn override_vehicle_camera(
+    time: Res<Time>,
     fov_options: Option<Res<FovOptions>>,
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
@@ -190,8 +212,14 @@ pub fn override_vehicle_camera(
 
     let (cam_pos, cam_yaw, cam_pitch, cam_roll, out_fov_deg) = if ctrl.first_person_optics {
         ctrl.prev_cab_hull_yaw_deg = None;
-        let (optic_pos, bore_dir, boresight_coupled) =
-            vehicle_boresight_pose(rec, spec, &seat_id, ctrl.hunter_killer_active);
+        let turret_pivot = catalog.turret_pivot_local_m(&rec.spec_id);
+        let (optic_pos, bore_dir, boresight_coupled) = vehicle_boresight_pose_with_pivot(
+            rec,
+            spec,
+            &seat_id,
+            ctrl.hunter_killer_active,
+            turret_pivot,
+        );
         let zoom = ctrl.current_zoom_factor(&catalog, &rec.spec_id);
         let fov = (base_fov / zoom.max(1.0)).clamp(1.0, 170.0);
 
@@ -217,7 +245,7 @@ pub fn override_vehicle_camera(
             (
                 optic_pos,
                 ctrl.view_yaw_deg + shake_yaw * 0.35,
-                ctrl.view_pitch_deg.clamp(-60.0, 15.0) + shake_pitch * 0.35,
+                (ctrl.view_pitch_deg.clamp(-60.0, 15.0) + shake_pitch * 0.35).clamp(-89.0, 89.0),
                 shake_roll * 0.35,
                 fov,
             )
@@ -250,19 +278,27 @@ pub fn override_vehicle_camera(
         (
             pos,
             hull_yaw + rel_yaw + shake_yaw,
-            ctrl.view_pitch_deg.clamp(-45.0, 50.0) + shake_pitch,
+            (ctrl.view_pitch_deg.clamp(-45.0, 50.0) + shake_pitch).clamp(-89.0, 89.0),
             cab_roll,
             base_fov,
         )
     } else {
         ctrl.prev_cab_hull_yaw_deg = None;
-        // 3P Orbit anchored directly to the frozen per-frame hull turret pivot (zero relative lag).
+        // 3P Orbit with smooth roll upright blend (eliminates teleport jumps) & 18 Hz exponential pivot damping.
         let hull_pos = DVec3::from_array(rec.smooth_pos());
         let hull_rot = vehicle_hull_quat(rec);
-        let pivot = if rec.smooth_roll_rad().abs() > 0.45 {
-            hull_pos + DVec3::Y * 2.6
-        } else {
-            hull_pos + (hull_rot * Vec3::new(0.0, 3.35, -0.1875)).as_dvec3()
+        let hull_pivot = hull_pos + (hull_rot * Vec3::new(0.0, 3.35, -0.1875)).as_dvec3();
+        let upright_pivot = hull_pos + DVec3::Y * 2.8;
+        let roll_t = ((rec.smooth_roll_rad().abs() - 0.35) / 0.60).clamp(0.0, 1.0);
+        let roll_blend = f64::from(roll_t * roll_t * (3.0 - 2.0 * roll_t));
+        let target_pivot = hull_pivot.lerp(upright_pivot, roll_blend);
+        let dt = time.delta_secs().clamp(0.0, 0.15);
+        let pivot = match ctrl.damped_orbit_pivot {
+            Some(prev) if prev.is_finite() && prev.distance_squared(target_pivot) < 64.0 => {
+                let alpha = f64::from(1.0 - (-18.0 * dt).exp());
+                prev.lerp(target_pivot, alpha)
+            }
+            _ => target_pivot,
         };
         ctrl.damped_orbit_pivot = Some(pivot);
 
@@ -278,9 +314,25 @@ pub fn override_vehicle_camera(
         let back_dir = -look;
         let clipped_dist = if let (Some(cols), Some(blks)) = (columns.as_deref(), blocks.as_deref())
         {
-            raycast_solid_voxels(pivot, back_dir, desired_dist, cols, blks)
-                .map(|hit| (hit.distance(pivot) as f32 - CAMERA_WALL_PULLBACK_M).max(1.2))
-                .unwrap_or(desired_dist)
+            let right = look.cross(Vec3::Y).normalize_or(Vec3::X);
+            let up = right.cross(look).normalize_or(Vec3::Y);
+            let margin = 0.22_f32;
+            let offsets = [
+                Vec3::ZERO,
+                (right + up) * margin,
+                (right - up) * margin,
+                (-right + up) * margin,
+                (-right - up) * margin,
+            ];
+            let mut min_d = desired_dist;
+            for off in offsets {
+                let o = pivot + off.as_dvec3();
+                if let Some(hit) = raycast_solid_voxels(o, back_dir, min_d, cols, blks) {
+                    let d = (hit.distance(o) as f32 - CAMERA_WALL_PULLBACK_M).max(1.2);
+                    min_d = min_d.min(d);
+                }
+            }
+            min_d
         } else {
             desired_dist
         };

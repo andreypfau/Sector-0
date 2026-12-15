@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use bevy::prelude::*;
+use glam::Vec3;
 use sector0_data::ammo::ShellDef;
+use sector0_data::geo::parse_geo_json;
 use sector0_data::vehicle::{
     OpticDef, SeatDef, SeatRole, VehicleSpec, WeaponMountDef, parse_vehicle_spec,
 };
@@ -10,11 +12,13 @@ use sector0_data::vehicle::{
 #[derive(Resource, Clone, Default, Debug)]
 pub struct VehicleSpecCatalog {
     pub specs: HashMap<String, VehicleSpec>,
+    pub turret_pivots_m: HashMap<String, Vec3>,
 }
 
 impl VehicleSpecCatalog {
     pub fn load_from_assets(assets_root: &Path) -> Self {
         let mut specs = HashMap::new();
+        let mut turret_pivots_m = HashMap::new();
         let vehicles_dir = assets_root.join("vehicles");
         if let Ok(entries) = std::fs::read_dir(&vehicles_dir) {
             for entry in entries.flatten() {
@@ -34,6 +38,25 @@ impl VehicleSpecCatalog {
                     .and_then(|raw| parse_vehicle_spec(&raw).ok())
                 {
                     Some(spec) => {
+                        let geo_path = dir.join(format!("{name}.geo.json"));
+                        if let Ok(geo_raw) = std::fs::read_to_string(&geo_path)
+                            && let Ok(geo) = parse_geo_json(&geo_raw)
+                            && let Some(bone) = geo.find_bone(&spec.turret.yaw_bone)
+                        {
+                            let upm = if spec.units_per_meter.is_finite() && spec.units_per_meter > 0.0 {
+                                spec.units_per_meter
+                            } else {
+                                16.0
+                            };
+                            turret_pivots_m.insert(
+                                spec.id.clone(),
+                                Vec3::new(
+                                    -bone.pivot[0] / upm,
+                                    bone.pivot[1] / upm,
+                                    bone.pivot[2] / upm,
+                                ),
+                            );
+                        }
                         specs.insert(spec.id.clone(), spec);
                     }
                     None => {
@@ -43,11 +66,21 @@ impl VehicleSpecCatalog {
             }
         }
         tracing::info!(count = specs.len(), "loaded client VehicleSpecCatalog");
-        Self { specs }
+        Self {
+            specs,
+            turret_pivots_m,
+        }
     }
 
     pub fn get(&self, spec_id: &str) -> Option<&VehicleSpec> {
         self.specs.get(spec_id)
+    }
+
+    pub fn turret_pivot_local_m(&self, spec_id: &str) -> Vec3 {
+        self.turret_pivots_m
+            .get(spec_id)
+            .copied()
+            .unwrap_or(Vec3::new(0.0, 1.45, -0.1875))
     }
 
     pub fn seat_order<'a>(&'a self, spec_id: &str) -> Vec<&'a str> {

@@ -399,10 +399,11 @@ fn extract_dynamic_lights(main: Res<MainWorld>, mut extracted: ResMut<ExtractedD
     if let Some(world_state) = main.get_resource::<Sector0ClientWorldState>() {
         for v in world_state.vehicles.values() {
             let spec = catalog.and_then(|c| c.get(&v.spec_id));
+            let smooth_pos = v.smooth_pos();
             if store.force_vehicle_headlights || v.headlights_on {
                 extracted.raw_lights.extend(vehicle_headlights_for_spec(
                     v.vehicle_id,
-                    v.pos,
+                    smooth_pos,
                     v.smooth_yaw_rad(),
                     v.smooth_pitch_rad(),
                     v.smooth_roll_rad(),
@@ -410,15 +411,18 @@ fn extract_dynamic_lights(main: Res<MainWorld>, mut extracted: ResMut<ExtractedD
                 ));
             }
             if nvg_active && (v.flags & FLAG_IR_SPOTLIGHT) != 0 {
-                let rot = Quat::from_euler(
-                    glam::EulerRot::YXZ,
-                    v.smooth_yaw_rad() + v.smooth_turret_yaw_rad(),
-                    v.smooth_turret_pitch_rad(),
-                    0.0,
-                );
+                let hull_q = v.smooth_hull_quat();
+                let rot = hull_q
+                    * Quat::from_rotation_y(v.smooth_turret_yaw_rad())
+                    * Quat::from_rotation_x(v.smooth_turret_pitch_rad());
                 let dir = (rot * Vec3::NEG_Z).normalize_or_zero();
+                let origin_off = hull_q * Vec3::new(0.0, 2.2, 0.0);
                 extracted.raw_lights.push(DynamicLightInput {
-                    pos_world: [v.pos[0], v.pos[1] + 2.2, v.pos[2]],
+                    pos_world: [
+                        smooth_pos[0] + f64::from(origin_off.x),
+                        smooth_pos[1] + f64::from(origin_off.y),
+                        smooth_pos[2] + f64::from(origin_off.z),
+                    ],
                     radius: 75.0,
                     dir: [dir.x, dir.y, dir.z],
                     cos_outer: 16.0_f32.to_radians().cos(),

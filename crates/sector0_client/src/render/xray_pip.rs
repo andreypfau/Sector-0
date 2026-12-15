@@ -38,6 +38,7 @@ struct XRayUniforms {
     tint_hull: [f32; 4],
     tint_turret: [f32; 4],
     turret_bone_range: [u32; 4],
+    turret_mask: [u32; 4],
 }
 
 #[repr(C)]
@@ -130,12 +131,12 @@ pub fn has_any_body_injury(det: &MedicalDetailedStateMsg) -> bool {
 }
 
 fn extract_xray_pip(main: Res<MainWorld>, mut out: ResMut<ExtractedXRayPipRes>) {
-    let mut state = ExtractedXRayPip::default();
     if let Some(t) = main.get_resource::<Time>() {
-        state.time_sec = t.elapsed_secs();
+        out.0.time_sec = t.elapsed_secs();
     }
     let Some(world_state) = main.get_resource::<Sector0ClientWorldState>() else {
-        out.0 = state;
+        out.0.own_vehicle = None;
+        out.0.xray_hit = None;
         return;
     };
     let catalog = main.get_resource::<VehicleSpecCatalog>();
@@ -144,14 +145,21 @@ fn extract_xray_pip(main: Res<MainWorld>, mut out: ResMut<ExtractedXRayPipRes>) 
         && let Some(vid) = ctrl.seated_vehicle_id
         && let Some(rec) = world_state.vehicles.get(&vid)
     {
-        state.own_spec = catalog.and_then(|c| c.get(&rec.spec_id).cloned());
-        state.own_vehicle = Some(rec.clone());
+        if out.0.own_spec.as_ref().map(|s| s.id.as_str()) != Some(rec.spec_id.as_str()) {
+            out.0.own_spec = catalog.and_then(|c| c.get(&rec.spec_id).cloned());
+        }
+        out.0.own_vehicle = Some(rec.clone());
+    } else {
+        out.0.own_vehicle = None;
     }
     if let Some((ref hit, ttl)) = world_state.latest_xray_hit {
-        state.hit_spec = catalog.and_then(|c| c.get(&hit.target_spec_id).cloned());
-        state.xray_hit = Some((hit.clone(), ttl));
+        if out.0.hit_spec.as_ref().map(|s| s.id.as_str()) != Some(hit.target_spec_id.as_str()) {
+            out.0.hit_spec = catalog.and_then(|c| c.get(&hit.target_spec_id).cloned());
+        }
+        out.0.xray_hit = Some((hit.clone(), ttl));
+    } else {
+        out.0.xray_hit = None;
     }
-    out.0 = state;
 }
 
 fn solid_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
@@ -1136,7 +1144,7 @@ fn render_single_pip(
     details: &mut super::gpu_timers::Details,
 ) {
     let gpu_asset = geo_reg.and_then(|r| r.assets.get(&spec.id).and_then(|o| o.as_ref()));
-    let (bone_mats, turret_range) = if let Some(asset) = gpu_asset {
+    let (bone_mats, turret_range, turret_mask) = if let Some(asset) = gpu_asset {
         let mats = evaluate_bone_matrices(&asset.baked, &asset.roles, pose_record);
         let range = [
             asset.roles.turret_yaw_bone.unwrap_or(u32::MAX as usize) as u32,
@@ -1144,11 +1152,18 @@ fn render_single_pip(
             asset.roles.recoil_barrel_bone.unwrap_or(u32::MAX as usize) as u32,
             u32::from(is_hitcam),
         ];
-        (mats, range)
+        let mut mask = [0_u32; 4];
+        for (i, &is_t) in asset.roles.turret_subtree.iter().take(128).enumerate() {
+            if is_t {
+                mask[i >> 5] |= 1_u32 << (i & 31);
+            }
+        }
+        (mats, range, mask)
     } else {
         (
             vec![Mat4::IDENTITY; MAX_VEHICLE_BONES],
             [u32::MAX, u32::MAX, u32::MAX, u32::from(is_hitcam)],
+            [0_u32; 4],
         )
     };
 
@@ -1164,6 +1179,7 @@ fn render_single_pip(
         tint_hull,
         tint_turret,
         turret_bone_range: turret_range,
+        turret_mask,
     };
     queue.write_buffer(u_buf, 0, bytemuck::bytes_of(&uniforms));
 
@@ -1568,6 +1584,7 @@ pub(crate) fn run_xray_pip_pass(
             tint_hull: [0.0; 4],
             tint_turret: [0.0; 4],
             turret_bone_range: [u32::MAX; 4],
+            turret_mask: [0; 4],
         };
         wgpu_queue.write_buffer(&pip.med_u_buf, 0, bytemuck::bytes_of(&uniforms));
 

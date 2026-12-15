@@ -26,7 +26,7 @@ use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery
 use bevy::render::view::{ViewDepthStencilTexture, ViewTarget};
 use bevy::render::{ExtractSchedule, MainWorld, Render, RenderApp, RenderSystems};
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat4, Vec3};
 use mcrs_minecraft_client_entity::NetworkEntities;
 use mcrs_minecraft_client_world::column_store::ColumnStore;
 use mcrs_minecraft_client_world::joined_game::JoinedGame;
@@ -40,9 +40,10 @@ use sector0_data::vehicle::VehicleSpec;
 use sector0_protocol::messages::{FLAG_FIRE_ACTIVE, FLAG_KNOCKED_OUT};
 
 use crate::geo_mesh::{
-    BakedGeoMesh, GeoVertex, MAX_VEHICLE_BONES, VehicleBoneRoles, bake_geo_model,
-    evaluate_bone_matrices, evaluate_detached_turret_matrices, resolve_vehicle_bone_roles,
-    vehicle_hull_matrix,
+    BakedGeoMesh, BakedTrackLinksMesh, GeoVertex, MAX_VEHICLE_BONES, VehicleBoneRoles,
+    bake_geo_model, bake_track_links_mesh, evaluate_detached_turret_matrices,
+    evaluate_steered_bone_matrices_into, resolve_vehicle_bone_roles, steering_wheel_deg,
+    vehicle_hull_matrix, write_track_link_matrices,
 };
 use crate::protocol_bridge::{ClientVehicleRecord, DetachedTurretRecord, Sector0ClientWorldState};
 use crate::render::config::Sector0RenderConfig;
@@ -120,10 +121,18 @@ impl EntityHeatTarget {
     }
 }
 
+pub struct GpuTrackLinks {
+    pub vertex_buffer: wgpu::Buffer,
+    pub index_buffer: wgpu::Buffer,
+    pub index_count: u32,
+    pub baked: BakedTrackLinksMesh,
+}
+
 pub struct GpuGeoAsset {
     clips: crate::infantry::anim::WeaponAnimSet,
     span: f32,
     rear: f32,
+    pub bounding_radius_m: f32,
     pub vertex_buffer: wgpu::Buffer,
     pub index_buffer: wgpu::Buffer,
     pub index_count: u32,
@@ -131,12 +140,52 @@ pub struct GpuGeoAsset {
     pub texture_bind_group: wgpu::BindGroup,
     pub baked: BakedGeoMesh,
     pub roles: VehicleBoneRoles,
+    pub track_links: Option<GpuTrackLinks>,
+    pub detached_turret_bones: Option<Vec<[[f32; 4]; 4]>>,
 }
 
 pub struct GeoDrawBatch {
     pub spec_id: String,
     pub instance_index: u32,
     pub caster_id: u32,
+    pub is_track_links: bool,
+    /// Section-relative bounding sphere `[cx, cy, cz, radius_m]` for frustum culling (`radius <= 0` disables culling).
+    pub cull_sphere: [f32; 4],
+}
+
+/// Conservative frustum-vs-sphere test working identically for forward-Z `[0, 1]`, reverse-Z `[1, 0]`,
+/// and infinite reverse-Z projections. `check_near_z = false` skips the near depth plane (for shadow tiles).
+#[inline]
+#[must_use]
+pub(crate) fn sphere_in_frustum(vp: &Mat4, sphere: [f32; 4], check_near_z: bool) -> bool {
+    let r = sphere[3];
+    if !r.is_finite() || r <= 0.0 {
+        return true;
+    }
+    let c = Vec3::new(sphere[0], sphere[1], sphere[2]);
+    if !c.is_finite() {
+        return true;
+    }
+    let r0 = vp.row(0);
+    let r1 = vp.row(1);
+    let r2 = vp.row(2);
+    let r3 = vp.row(3);
+    let planes = [
+        r3 + r0, // left
+        r3 - r0, // right
+        r3 + r1, // bottom
+        r3 - r1, // top
+        r3 - r2, // far (standard) / near (reverse-Z)
+        r2,      // near (standard) / far (reverse-Z)
+    ];
+    let count = if check_near_z { 6 } else { 5 };
+    for p in planes.iter().take(count) {
+        let len = p.truncate().length();
+        if len > 1e-6 && (p.x * c.x + p.y * c.y + p.z * c.z + p.w) < -r * len {
+            return false;
+        }
+    }
+    true
 }
 
 /// Shared GPU `.geo.json` registry + bone/instance storage buffers reused by BOTH `geo_gbuffer`
@@ -149,10 +198,13 @@ pub struct GpuGeoRegistry {
     pub frame_buffer: wgpu::Buffer,
     pub instances_buffer: wgpu::Buffer,
     pub bones_buffer: wgpu::Buffer,
+    pub buffer_generation: u64,
+    pub frame_bg: Option<(u64, wgpu::BindGroup)>,
     pub instance_cap: usize,
     pub bone_cap: usize,
     pub batches: Vec<GeoDrawBatch>,
     pub prev_hulls: HashMap<u32, Mat4>,
+    pub clip_from_rel: Mat4,
     pub prev_clip_from_rel: Option<Mat4>,
 }
 
@@ -291,20 +343,65 @@ fn pack_animated(
     aircraft: &HashMap<u32, crate::tactical::presentation::Motion>,
     wheels: &HashMap<u32, f32>,
 ) -> (Vec<GeoInstanceGpu>, Vec<[[f32; 4]; 4]>, Vec<GeoDrawBatch>) {
-    let mut instances = Vec::with_capacity(vehicles.len());
-    let mut bones_flat: Vec<[[f32; 4]; 4]> = Vec::new();
-    let mut batches = Vec::with_capacity(vehicles.len());
+    let entries: Vec<ExtractedVehicleEntry> = vehicles
+        .iter()
+        .map(|(record, block_light_240, sky_light_240)| ExtractedVehicleEntry {
+            record: record.clone(),
+            block_light_240: *block_light_240,
+            sky_light_240: *sky_light_240,
+        })
+        .collect();
+    pack_animated_with_lookup(
+        &entries,
+        |spec_id| meshes.get(spec_id).map(|&(b, r)| (b, r, None, 7.5)),
+        prev_hulls,
+        camera_section,
+        aircraft,
+        wheels,
+    )
+}
 
-    for (record, block_l, sky_l) in vehicles {
-        let Some((baked, roles)) = meshes.get(&record.spec_id) else {
+#[allow(clippy::type_complexity)]
+fn pack_animated_with_lookup<'a, F>(
+    vehicles: &[ExtractedVehicleEntry],
+    lookup: F,
+    prev_hulls: &HashMap<u32, Mat4>,
+    camera_section: [i32; 3],
+    aircraft: &HashMap<u32, crate::tactical::presentation::Motion>,
+    wheels: &HashMap<u32, f32>,
+) -> (Vec<GeoInstanceGpu>, Vec<[[f32; 4]; 4]>, Vec<GeoDrawBatch>)
+where
+    F: Fn(&str) -> Option<(&'a BakedGeoMesh, &'a VehicleBoneRoles, Option<&'a BakedTrackLinksMesh>, f32)>,
+{
+    let mut instances = Vec::with_capacity(vehicles.len() * 2);
+    let mut bones_flat: Vec<[[f32; 4]; 4]> = Vec::new();
+    let mut batches = Vec::with_capacity(vehicles.len() * 2);
+    let mut bone_mats: Vec<Mat4> = Vec::with_capacity(MAX_VEHICLE_BONES);
+    let mut computed: Vec<bool> = Vec::with_capacity(MAX_VEHICLE_BONES);
+    let mut track_pose_buf = Vec::with_capacity(128);
+
+    for entry in vehicles {
+        let record = &entry.record;
+        let block_l = entry.block_light_240;
+        let sky_l = entry.sky_light_240;
+        let Some((baked, roles, track_links, bound_r)) = lookup(&record.spec_id) else {
             continue;
         };
         let bone_offset = bones_flat.len() as u32;
-        let mut bone_mats = if let Some(&spin) = wheels.get(&record.vehicle_id) {
-            crate::geo_mesh::evaluate_steered_bone_matrices(baked, roles, record, spin)
-        } else {
-            evaluate_bone_matrices(baked, roles, record)
-        };
+        let spin = wheels
+            .get(&record.vehicle_id)
+            .copied()
+            .unwrap_or_else(|| steering_wheel_deg(record.smooth_steer_angle_rad(), roles.max_steer_rad));
+        let hide_static_belts = track_links.is_some();
+        evaluate_steered_bone_matrices_into(
+            baked,
+            roles,
+            record,
+            spin,
+            hide_static_belts,
+            &mut bone_mats,
+            &mut computed,
+        );
         if let Some(animation) = aircraft.get(&record.vehicle_id) {
             animation.apply(baked, &mut bone_mats);
         }
@@ -320,12 +417,9 @@ fn pack_animated(
             .get(&record.vehicle_id)
             .copied()
             .unwrap_or(hull_mat);
-        let hull_normal_mat = Mat4::from_quat(Quat::from_euler(
-            glam::EulerRot::YXZ,
-            record.smooth_yaw_rad(),
-            record.smooth_pitch_rad(),
-            record.smooth_roll_rad(),
-        ));
+        let hull_normal_mat = Mat4::from_quat(record.smooth_hull_quat());
+        let rel_origin = hull_mat.w_axis.truncate();
+        let cull_sphere = [rel_origin.x, rel_origin.y + 1.4, rel_origin.z, bound_r];
 
         let heat_scale = if (record.flags & FLAG_FIRE_ACTIVE) != 0 {
             1.45
@@ -354,29 +448,56 @@ fn pack_animated(
         } else {
             0.0
         };
+        let hull_cols = hull_mat.to_cols_array_2d();
+        let prev_cols = prev_hull.to_cols_array_2d();
+        let norm_cols = hull_normal_mat.to_cols_array_2d();
+        let light_heat = [
+            block_l.clamp(0.0, 240.0),
+            sky_l.clamp(0.0, 240.0),
+            heat_scale,
+            charred,
+        ];
         let inst_idx = instances.len() as u32;
         instances.push(GeoInstanceGpu {
-            hull_from_model: hull_mat.to_cols_array_2d(),
-            prev_hull_from_model: prev_hull.to_cols_array_2d(),
-            hull_normal_mat: hull_normal_mat.to_cols_array_2d(),
+            hull_from_model: hull_cols,
+            prev_hull_from_model: prev_cols,
+            hull_normal_mat: norm_cols,
             meta: [
                 bone_offset,
                 record.destructible_deco_mask as u32,
                 (record.destructible_deco_mask >> 32) as u32,
                 record.vehicle_id,
             ],
-            light_heat: [
-                block_l.clamp(0.0, 240.0),
-                sky_l.clamp(0.0, 240.0),
-                heat_scale,
-                charred,
-            ],
+            light_heat,
         });
         batches.push(GeoDrawBatch {
             spec_id: record.spec_id.clone(),
             instance_index: inst_idx,
             caster_id: record.vehicle_id,
+            is_track_links: false,
+            cull_sphere,
         });
+
+        // Companion draw batch for conforming animated (or severed) pixel track links.
+        if let Some(links) = track_links {
+            let link_bone_offset = bones_flat.len() as u32;
+            write_track_link_matrices(links, record, &mut track_pose_buf, &mut bones_flat);
+            let link_inst_idx = instances.len() as u32;
+            instances.push(GeoInstanceGpu {
+                hull_from_model: hull_cols,
+                prev_hull_from_model: prev_cols,
+                hull_normal_mat: norm_cols,
+                meta: [link_bone_offset, 0, 0, record.vehicle_id],
+                light_heat,
+            });
+            batches.push(GeoDrawBatch {
+                spec_id: record.spec_id.clone(),
+                instance_index: link_inst_idx,
+                caster_id: record.vehicle_id,
+                is_track_links: true,
+                cull_sphere,
+            });
+        }
     }
 
     (instances, bones_flat, batches)
@@ -1160,10 +1281,13 @@ fn create_geo_registry(device: &wgpu::Device) -> (GpuGeoRegistry, GeoGBufferPipe
             frame_buffer,
             instances_buffer,
             bones_buffer,
+            buffer_generation: 1,
+            frame_bg: None,
             instance_cap: INITIAL_INSTANCE_CAP,
             bone_cap: INITIAL_BONE_CAP,
             batches: Vec::new(),
             prev_hulls: HashMap::new(),
+            clip_from_rel: Mat4::IDENTITY,
             prev_clip_from_rel: None,
         },
         GeoGBufferPipelines {
@@ -1346,6 +1470,47 @@ fn load_geo_asset(
     if let Some(opaque) = opaque {
         asset.opaque_count = opaque as u32;
     }
+    if let Some(def) = spec.as_ref()
+        && let Some(baked_links) = bake_track_links_mesh(
+            def,
+            model.texture_width.max(1) as f32,
+            model.texture_height.max(1) as f32,
+        )
+    {
+        let lv_bytes = bytemuck::cast_slice(&baked_links.vertices);
+        let lv_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sector0_track_links_vb"),
+            size: lv_bytes.len().max(4) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&lv_buf, 0, lv_bytes);
+        let li_bytes = bytemuck::cast_slice(&baked_links.indices);
+        let li_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sector0_track_links_ib"),
+            size: li_bytes.len().max(4) as u64,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&li_buf, 0, li_bytes);
+        let index_count = baked_links.indices.len() as u32;
+        tracing::info!(
+            %spec_id,
+            left_links = baked_links.left_count,
+            right_links = baked_links.right_count,
+            "baked conforming GPU track links"
+        );
+        asset.track_links = Some(GpuTrackLinks {
+            vertex_buffer: lv_buf,
+            index_buffer: li_buf,
+            index_count,
+            baked: baked_links,
+        });
+    }
+    if asset.roles.turret_yaw_bone.is_some() {
+        let dt_mats = evaluate_detached_turret_matrices(&asset.baked, &asset.roles);
+        asset.detached_turret_bones = Some(dt_mats.iter().map(Mat4::to_cols_array_2d).collect());
+    }
     if let Some(id) = spec_id.strip_prefix("weapon:") {
         asset.clips = crate::infantry::anim::load_weapon_animation_set(assets_root, id);
     } else if let Some(kind) = spec_id
@@ -1447,11 +1612,19 @@ fn upload_geo_asset(
         "baked .geo.json model into unified GpuGeoRegistry"
     );
 
+    let bounding_radius_m = baked
+        .vertices
+        .iter()
+        .map(|v| Vec3::from_array(v.pos).length())
+        .fold(2.5_f32, f32::max)
+        + 2.0;
+
     Some(GpuGeoAsset {
         clips: Default::default(),
         rear: baked.vertices.iter().map(|v| v.pos[2]).fold(0., f32::max),
         span: baked.vertices.iter().map(|v| v.pos[2]).fold(0., f32::max)
             - baked.vertices.iter().map(|v| v.pos[2]).fold(0., f32::min),
+        bounding_radius_m,
         vertex_buffer,
         index_buffer,
         index_count: baked.indices.len() as u32,
@@ -1459,6 +1632,8 @@ fn upload_geo_asset(
         texture_bind_group,
         baked,
         roles,
+        track_links: None,
+        detached_turret_bones: None,
     })
 }
 
@@ -1473,6 +1648,7 @@ fn prepare_geo_gpu_buffers(
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     registry_opt: Option<ResMut<GpuGeoRegistry>>,
+    pipes_opt: Option<Res<GeoGBufferPipelines>>,
 ) {
     let wgpu_dev = device.wgpu_device();
     if registry_opt.is_none() {
@@ -1541,6 +1717,7 @@ fn prepare_geo_gpu_buffers(
         cab: env.as_ref().map_or([0; 4], |e| e.cab_frame()),
     };
     wgpu_queue.write_buffer(&reg.frame_buffer, 0, bytemuck::bytes_of(&frame_u));
+    reg.clip_from_rel = clip_from_rel;
     reg.prev_clip_from_rel = Some(clip_from_rel);
 
     let cam_sec = [
@@ -1548,38 +1725,43 @@ fn prepare_geo_gpu_buffers(
         frame_view.camera_section.y,
         frame_view.camera_section.z,
     ];
-    let mesh_refs: HashMap<String, (&BakedGeoMesh, &VehicleBoneRoles)> = reg
-        .assets
-        .iter()
-        .filter_map(|(k, v)| v.as_ref().map(|a| (k.clone(), (&a.baked, &a.roles))))
-        .collect();
-    let vehicle_tuples: Vec<(ClientVehicleRecord, f32, f32)> = extracted
-        .vehicles
-        .iter()
-        .map(|e| (e.record.clone(), e.block_light_240, e.sky_light_240))
-        .collect();
-
-    let (mut instances, mut bones_flat, mut batches) = pack_animated(
-        &vehicle_tuples,
-        &mesh_refs,
+    let (mut instances, mut bones_flat, mut batches) = pack_animated_with_lookup(
+        &extracted.vehicles,
+        |spec_id| {
+            reg.assets.get(spec_id)?.as_ref().map(|a| {
+                (
+                    &a.baked,
+                    &a.roles,
+                    a.track_links.as_ref().map(|tl| &tl.baked),
+                    a.bounding_radius_m,
+                )
+            })
+        },
         &reg.prev_hulls,
         cam_sec,
         &extracted.aircraft,
         &extracted.wheels,
     );
+    let veh_batch_end = batches.len();
 
-    // Append blown-off detached turrets using the exact same baked geo mesh & GPU skinning path.
+    // Append blown-off detached turrets using cached rest-recentered turret bones.
     for td_entry in &extracted.detached_turrets {
-        let Some((baked, roles)) = mesh_refs.get(&td_entry.record.spec_id) else {
+        let Some(Some(asset)) = reg.assets.get(&td_entry.record.spec_id) else {
             continue;
         };
-        let bone_mats = evaluate_detached_turret_matrices(baked, roles);
         let bone_offset = bones_flat.len() as u32;
-        if bone_mats.is_empty() {
-            bones_flat.push(Mat4::IDENTITY.to_cols_array_2d());
+        if let Some(cached) = asset.detached_turret_bones.as_ref()
+            && !cached.is_empty()
+        {
+            bones_flat.extend_from_slice(cached);
         } else {
-            for m in &bone_mats {
-                bones_flat.push(m.to_cols_array_2d());
+            let bone_mats = evaluate_detached_turret_matrices(&asset.baked, &asset.roles);
+            if bone_mats.is_empty() {
+                bones_flat.push(Mat4::IDENTITY.to_cols_array_2d());
+            } else {
+                for m in &bone_mats {
+                    bones_flat.push(m.to_cols_array_2d());
+                }
             }
         }
         let st = td_entry.record.state;
@@ -1612,6 +1794,8 @@ fn prepare_geo_gpu_buffers(
             spec_id: td_entry.record.spec_id.clone(),
             instance_index: inst_idx,
             caster_id: td_entry.record.vehicle_id.wrapping_add(100_000),
+            is_track_links: false,
+            cull_sphere: [rel_pos.x, rel_pos.y + 0.5, rel_pos.z, 4.5],
         });
     }
 
@@ -1638,7 +1822,7 @@ fn prepare_geo_gpu_buffers(
         );
     }
     extracted.sockets.replace(fx);
-    // Update previous hull cache for motion vectors.
+    // Update previous hull cache directly from packed instances (zero duplicate hull matrix math).
     reg.prev_hulls.clear();
     for instance in instances.iter().skip(first_peer) {
         reg.prev_hulls.insert(
@@ -1646,11 +1830,18 @@ fn prepare_geo_gpu_buffers(
             Mat4::from_cols_array_2d(&instance.hull_from_model),
         );
     }
-    for (rec, _, _) in &vehicle_tuples {
-        reg.prev_hulls
-            .insert(rec.vehicle_id, vehicle_hull_matrix(rec, cam_sec));
+    for batch in batches.iter().take(veh_batch_end) {
+        if !batch.is_track_links
+            && let Some(inst) = instances.get(batch.instance_index as usize)
+        {
+            reg.prev_hulls.insert(
+                batch.caster_id,
+                Mat4::from_cols_array_2d(&inst.hull_from_model),
+            );
+        }
     }
 
+    let mut reallocated = false;
     if instances.len() > reg.instance_cap {
         let new_cap = instances.len().next_power_of_two();
         reg.instances_buffer = wgpu_dev.create_buffer(&wgpu::BufferDescriptor {
@@ -1660,6 +1851,7 @@ fn prepare_geo_gpu_buffers(
             mapped_at_creation: false,
         });
         reg.instance_cap = new_cap;
+        reallocated = true;
     }
     if bones_flat.len() > reg.bone_cap {
         let new_cap = bones_flat.len().next_power_of_two();
@@ -1670,6 +1862,20 @@ fn prepare_geo_gpu_buffers(
             mapped_at_creation: false,
         });
         reg.bone_cap = new_cap;
+        reallocated = true;
+    }
+    if reallocated {
+        reg.buffer_generation = reg.buffer_generation.wrapping_add(1);
+    }
+    if let Some(pipes) = pipes_opt.as_deref()
+        && reg
+            .frame_bg
+            .as_ref()
+            .is_none_or(|(g, _)| *g != reg.buffer_generation)
+    {
+        let bg = frame_binding(wgpu_dev, pipes, &reg);
+        let bg_gen = reg.buffer_generation;
+        reg.frame_bg = Some((bg_gen, bg));
     }
 
     if !instances.is_empty() {
@@ -1780,7 +1986,14 @@ pub(crate) fn draw_geo_gbuffer(
         }),
     ];
 
-    let frame_bg = frame_binding(wgpu_dev, &pipes, &reg);
+    let fallback_bg;
+    let frame_bg = match reg.frame_bg.as_ref() {
+        Some((g, bg)) if *g == reg.buffer_generation => bg,
+        _ => {
+            fallback_bg = frame_binding(wgpu_dev, &pipes, &reg);
+            &fallback_bg
+        }
+    };
 
     let gpu_time = details.begin(wgpu_dev, "geometry");
     let mut pass = ctx
@@ -1804,28 +2017,44 @@ pub(crate) fn draw_geo_gbuffer(
 
     let cab_id = env.as_ref().and_then(|env| env.cab_vehicle());
     pass.set_pipeline(&pipes.gbuffer_pipeline);
-    pass.set_bind_group(0, &frame_bg, &[]);
+    pass.set_bind_group(0, frame_bg, &[]);
     for batch in &reg.batches {
         if batch.caster_id >> 24 == 0x80 || extracted.hidden_1p_vehicle_id == Some(batch.caster_id)
         {
+            continue;
+        }
+        if !sphere_in_frustum(&reg.clip_from_rel, batch.cull_sphere, true) {
             continue;
         }
         let Some(Some(asset)) = reg.assets.get(&batch.spec_id) else {
             continue;
         };
         pass.set_bind_group(1, &asset.texture_bind_group, &[]);
-        pass.set_vertex_buffer(0, asset.vertex_buffer.slice(..));
-        pass.set_index_buffer(asset.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        let count = if cab_id == Some(batch.caster_id) {
-            asset.opaque_count
+        if batch.is_track_links {
+            let Some(tl) = asset.track_links.as_ref() else {
+                continue;
+            };
+            pass.set_vertex_buffer(0, tl.vertex_buffer.slice(..));
+            pass.set_index_buffer(tl.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(
+                0..tl.index_count,
+                0,
+                batch.instance_index..(batch.instance_index + 1),
+            );
         } else {
-            asset.index_count
-        };
-        pass.draw_indexed(
-            0..count,
-            0,
-            batch.instance_index..(batch.instance_index + 1),
-        );
+            pass.set_vertex_buffer(0, asset.vertex_buffer.slice(..));
+            pass.set_index_buffer(asset.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            let count = if cab_id == Some(batch.caster_id) {
+                asset.opaque_count
+            } else {
+                asset.index_count
+            };
+            pass.draw_indexed(
+                0..count,
+                0,
+                batch.instance_index..(batch.instance_index + 1),
+            );
+        }
     }
     drop(pass);
     if let Some(sample) = gpu_time {
@@ -1861,7 +2090,14 @@ pub(crate) fn draw_geo_forward_off(
         return;
     };
 
-    let frame_bg = frame_binding(wgpu_dev, &pipes, &reg);
+    let fallback_bg;
+    let frame_bg = match reg.frame_bg.as_ref() {
+        Some((g, bg)) if *g == reg.buffer_generation => bg,
+        _ => {
+            fallback_bg = frame_binding(wgpu_dev, &pipes, &reg);
+            &fallback_bg
+        }
+    };
 
     let gpu_time = details.begin(wgpu_dev, "geometry_forward");
     let mut pass = ctx
@@ -1882,23 +2118,39 @@ pub(crate) fn draw_geo_forward_off(
             multiview_mask: None,
         });
     pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, &frame_bg, &[]);
+    pass.set_bind_group(0, frame_bg, &[]);
     for batch in &reg.batches {
         if batch.caster_id >> 24 == 0x80 || extracted.hidden_1p_vehicle_id == Some(batch.caster_id)
         {
+            continue;
+        }
+        if !sphere_in_frustum(&reg.clip_from_rel, batch.cull_sphere, true) {
             continue;
         }
         let Some(Some(asset)) = reg.assets.get(&batch.spec_id) else {
             continue;
         };
         pass.set_bind_group(1, &asset.texture_bind_group, &[]);
-        pass.set_vertex_buffer(0, asset.vertex_buffer.slice(..));
-        pass.set_index_buffer(asset.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(
-            0..asset.index_count,
-            0,
-            batch.instance_index..(batch.instance_index + 1),
-        );
+        if batch.is_track_links {
+            let Some(tl) = asset.track_links.as_ref() else {
+                continue;
+            };
+            pass.set_vertex_buffer(0, tl.vertex_buffer.slice(..));
+            pass.set_index_buffer(tl.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(
+                0..tl.index_count,
+                0,
+                batch.instance_index..(batch.instance_index + 1),
+            );
+        } else {
+            pass.set_vertex_buffer(0, asset.vertex_buffer.slice(..));
+            pass.set_index_buffer(asset.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(
+                0..asset.index_count,
+                0,
+                batch.instance_index..(batch.instance_index + 1),
+            );
+        }
     }
     drop(pass);
     if let Some(sample) = gpu_time {
@@ -2018,5 +2270,20 @@ mod tests {
                 assert!(col.iter().all(|v| v.is_finite()));
             }
         }
+    }
+
+    #[test]
+    fn sphere_in_frustum_handles_reverse_z_infinite_perspective_and_ortho_shadows() {
+        let proj = Mat4::perspective_infinite_reverse_rh(60.0_f32.to_radians(), 16.0 / 9.0, 0.1);
+        let view = Mat4::look_at_rh(Vec3::ZERO, Vec3::NEG_Z, Vec3::Y);
+        let vp = proj * view;
+        assert!(sphere_in_frustum(&vp, [0.0, 0.0, -25.0, 4.0], true));
+        assert!(!sphere_in_frustum(&vp, [0.0, 0.0, 25.0, 4.0], true));
+        assert!(!sphere_in_frustum(&vp, [80.0, 0.0, -25.0, 4.0], true));
+        // Shadow ortho tile: caster laterally outside fails, caster ahead of near plane passes when check_near_z=false.
+        let ortho = Mat4::orthographic_rh(-20.0, 20.0, -20.0, 20.0, 0.0, 100.0);
+        assert!(sphere_in_frustum(&ortho, [0.0, 0.0, -50.0, 4.0], false));
+        assert!(sphere_in_frustum(&ortho, [0.0, 0.0, 15.0, 4.0], false));
+        assert!(!sphere_in_frustum(&ortho, [45.0, 0.0, -50.0, 4.0], false));
     }
 }

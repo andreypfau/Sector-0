@@ -5,8 +5,21 @@ struct XRayUniforms {
     view: mat4x4<f32>,
     tint_hull: vec4<f32>,   // rgb = hull Fresnel rim color, a = base interior alpha
     tint_turret: vec4<f32>, // rgb = turret Fresnel rim color, a = fresnel boost
-    turret_bone_range: vec4<u32>, // x = turret_yaw_bone, y = turret_pitch_bone, z = barrel_bone, w = is_hitcam
+    turret_bone_range: vec4<u32>, // x..z legacy, w = is_hitcam
+    turret_mask: vec4<u32>,       // 128-bit mask covering the full turret bone subtree
 };
+
+fn is_turret_bone(bone_idx: u32) -> bool {
+    if (bone_idx < 128u) {
+        let word = u.turret_mask[bone_idx >> 5u];
+        if (((word >> (bone_idx & 31u)) & 1u) != 0u) {
+            return true;
+        }
+    }
+    return bone_idx == u.turret_bone_range.x
+        || bone_idx == u.turret_bone_range.y
+        || bone_idx == u.turret_bone_range.z;
+}
 
 @group(0) @binding(0) var<uniform> u: XRayUniforms;
 @group(0) @binding(1) var<storage, read> bones: array<mat4x4<f32>>;
@@ -40,13 +53,7 @@ fn vs_shell(v: ShellVert) -> ShellVsOut {
     let raw_vn = (u.view * vec4<f32>(local_n, 0.0)).xyz;
     let vn = select(vec3<f32>(0.0, 1.0, 0.0), normalize(raw_vn), dot(raw_vn, raw_vn) > 1e-8);
 
-    let is_t = select(
-        0.0,
-        1.0,
-        v.bone_idx == u.turret_bone_range.x
-            || v.bone_idx == u.turret_bone_range.y
-            || v.bone_idx == u.turret_bone_range.z
-    );
+    let is_t = select(0.0, 1.0, is_turret_bone(v.bone_idx));
 
     var out: ShellVsOut;
     out.clip_pos = u.view_proj * vec4<f32>(local_p, 1.0);
@@ -92,13 +99,7 @@ fn vs_shell_wire(v: ShellVert) -> WireVsOut {
     var clip = u.view_proj * vec4<f32>(local_p, 1.0);
     // Tight depth pull so only front-visible armor edges clear shell depth without interior clutter.
     clip.z = clip.z - 0.00055 * clip.w;
-    let is_t = select(
-        0.0,
-        1.0,
-        v.bone_idx == u.turret_bone_range.x
-            || v.bone_idx == u.turret_bone_range.y
-            || v.bone_idx == u.turret_bone_range.z
-    );
+    let is_t = select(0.0, 1.0, is_turret_bone(v.bone_idx));
     var out: WireVsOut;
     out.clip_pos = clip;
     out.is_turret = is_t;

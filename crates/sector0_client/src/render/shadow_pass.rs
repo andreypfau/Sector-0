@@ -75,7 +75,8 @@ pub struct ShadowAtlasGpu {
     geo_pipeline: wgpu::RenderPipeline,
     block_pipeline: wgpu::RenderPipeline,
     geo_bgl: wgpu::BindGroupLayout,
-    block_bgl: wgpu::BindGroupLayout,
+    block_bg: wgpu::BindGroup,
+    geo_bg_cache: Option<(u64, wgpu::BindGroup)>,
     block_vb: wgpu::Buffer,
     block_vert_count: u32,
     skyline_vert_count: u32,
@@ -1150,6 +1151,19 @@ fn create_shadow_atlas(device: &wgpu::Device) -> ShadowAtlasGpu {
         focus_relative: [0.0; 4],
     };
 
+    let block_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("sector0_shadow_block_bg"),
+        layout: &block_bgl,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &tile_uniform_buf,
+                offset: 0,
+                size: wgpu::BufferSize::new(std::mem::size_of::<ShadowTileUniforms>() as u64),
+            }),
+        }],
+    });
+
     ShadowAtlasGpu {
         texture,
         view,
@@ -1160,7 +1174,8 @@ fn create_shadow_atlas(device: &wgpu::Device) -> ShadowAtlasGpu {
         geo_pipeline,
         block_pipeline,
         geo_bgl,
-        block_bgl,
+        block_bg,
+        geo_bg_cache: None,
         block_vb,
         block_vert_count: 0,
         skyline_vert_count: 0,
@@ -1376,8 +1391,13 @@ fn raster_shadow_atlas(
         }
     }
 
-    let geo_bg = geo_reg.as_deref().map(|reg| {
-        wgpu_dev.create_bind_group(&wgpu::BindGroupDescriptor {
+    if let Some(reg) = geo_reg.as_deref()
+        && atlas
+            .geo_bg_cache
+            .as_ref()
+            .is_none_or(|(g, _)| *g != reg.buffer_generation)
+    {
+        let bg = wgpu_dev.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sector0_shadow_geo_bg"),
             layout: &atlas.geo_bgl,
             entries: &[
@@ -1400,21 +1420,9 @@ fn raster_shadow_atlas(
                     resource: reg.bones_buffer.as_entire_binding(),
                 },
             ],
-        })
-    });
-
-    let block_bg = wgpu_dev.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("sector0_shadow_block_bg"),
-        layout: &atlas.block_bgl,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer: &atlas.tile_uniform_buf,
-                offset: 0,
-                size: wgpu::BufferSize::new(std::mem::size_of::<ShadowTileUniforms>() as u64),
-            }),
-        }],
-    });
+        });
+        atlas.geo_bg_cache = Some((reg.buffer_generation, bg));
+    }
 
     let sample = timer.start(timings.as_deref(), wgpu_dev, "shadow_atlas");
     let mut pass = ctx
@@ -1449,7 +1457,7 @@ fn raster_shadow_atlas(
         let local_tile = idx != 1 && atlas.block_vert_count > 0;
         if local_tile || far_tile {
             pass.set_pipeline(&atlas.block_pipeline);
-            pass.set_bind_group(0, &block_bg, &[dyn_off]);
+            pass.set_bind_group(0, &atlas.block_bg, &[dyn_off]);
             pass.set_vertex_buffer(0, atlas.block_vb.slice(..));
             if local_tile {
                 pass.draw(0..atlas.block_vert_count, 0..1);
@@ -1469,9 +1477,10 @@ fn raster_shadow_atlas(
             leaves.cast(&mut pass, &queue, idx, cfg.vp);
         }
 
-        if let (Some(reg), Some(bg)) = (geo_reg.as_deref(), geo_bg.as_ref())
+        if let (Some(reg), Some((_, bg))) = (geo_reg.as_deref(), atlas.geo_bg_cache.as_ref())
             && !reg.batches.is_empty()
         {
+            let tile_vp = Mat4::from_cols_array_2d(&cfg.vp);
             pass.set_pipeline(&atlas.geo_pipeline);
             pass.set_bind_group(0, bg, &[dyn_off]);
             for batch in &reg.batches {
@@ -1479,16 +1488,32 @@ fn raster_shadow_atlas(
                 if batch.caster_id >> 24 == 0x8d {
                     continue;
                 }
+                if !super::geo_gbuffer::sphere_in_frustum(&tile_vp, batch.cull_sphere, false) {
+                    continue;
+                }
                 let Some(Some(asset)) = reg.assets.get(&batch.spec_id) else {
                     continue;
                 };
-                pass.set_vertex_buffer(0, asset.vertex_buffer.slice(..));
-                pass.set_index_buffer(asset.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(
-                    0..asset.opaque_count,
-                    0,
-                    batch.instance_index..(batch.instance_index + 1),
-                );
+                if batch.is_track_links {
+                    let Some(tl) = asset.track_links.as_ref() else {
+                        continue;
+                    };
+                    pass.set_vertex_buffer(0, tl.vertex_buffer.slice(..));
+                    pass.set_index_buffer(tl.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(
+                        0..tl.index_count,
+                        0,
+                        batch.instance_index..(batch.instance_index + 1),
+                    );
+                } else {
+                    pass.set_vertex_buffer(0, asset.vertex_buffer.slice(..));
+                    pass.set_index_buffer(asset.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(
+                        0..asset.opaque_count,
+                        0,
+                        batch.instance_index..(batch.instance_index + 1),
+                    );
+                }
             }
         }
     }

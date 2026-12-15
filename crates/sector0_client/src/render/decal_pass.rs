@@ -70,6 +70,7 @@ pub struct Sector0DecalStore {
     next_slot: usize,
     footprint_ages: HashMap<u32, f32>,
     next_footprint_id: u32,
+    revision: u64,
 }
 
 impl Sector0DecalStore {
@@ -101,6 +102,7 @@ impl Sector0DecalStore {
             self.decals[idx] = entry;
             self.next_slot = self.next_slot.wrapping_add(1);
         }
+        self.revision = self.revision.wrapping_add(1);
     }
 
     fn footprint(
@@ -161,6 +163,7 @@ impl Sector0DecalStore {
                 age,
             ));
         }
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn push_snow_footprint(
@@ -207,6 +210,7 @@ impl Sector0DecalStore {
             self.footprint_ages.remove(&Self::footprint_key(&removed));
             self.decals.push(entry);
         }
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn tick_footprints(&mut self, dt: f32, snowfall_intensity: f32) {
@@ -236,6 +240,7 @@ impl Sector0DecalStore {
             d.alpha = Self::opacity(*age);
             true
         });
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn push_scorch(&mut self, pos_world: [f64; 3], radius: f32) {
@@ -261,6 +266,7 @@ impl Sector0DecalStore {
     /// Re-checks live voxel support so ground decals never float over craters or broken snow.
     pub fn prune_unsupported(&mut self, is_solid: impl Fn(IVec3) -> bool) {
         let ages = &mut self.footprint_ages;
+        let before = self.decals.len();
         self.decals.retain(|d| {
             let keep = d.support_block.is_none_or(&is_solid);
             if !keep && d.kind == DecalKind::SnowFootprint {
@@ -268,6 +274,9 @@ impl Sector0DecalStore {
             }
             keep
         });
+        if self.decals.len() != before {
+            self.revision = self.revision.wrapping_add(1);
+        }
     }
 }
 
@@ -416,6 +425,7 @@ struct DecalInstanceGpu {
 struct ExtractedDecals {
     config: Sector0RenderConfig,
     decals: Vec<DecalEntry>,
+    revision: u64,
 }
 
 #[derive(Resource)]
@@ -427,6 +437,8 @@ struct DecalGpuPipeline {
     cube_vb: wgpu::Buffer,
     cube_ib: wgpu::Buffer,
     index_count: u32,
+    uploaded_key: Option<(u64, IVec3, IVec3)>,
+    uploaded_count: u32,
 }
 
 pub struct Sector0DecalPassPlugin;
@@ -569,12 +581,15 @@ fn emit_and_tick_snow_footprints(
 }
 
 fn extract_decals(main: Res<MainWorld>, mut extracted: ResMut<ExtractedDecals>) {
-    extracted.decals.clear();
     if let Some(cfg) = main.get_resource::<Sector0RenderConfig>() {
         extracted.config = *cfg;
     }
-    if let Some(store) = main.get_resource::<Sector0DecalStore>() {
+    if let Some(store) = main.get_resource::<Sector0DecalStore>()
+        && (extracted.revision != store.revision || extracted.decals.len() != store.decals.len())
+    {
+        extracted.decals.clear();
         extracted.decals.extend(store.decals.iter().cloned());
+        extracted.revision = store.revision;
     }
 }
 
@@ -722,6 +737,8 @@ fn create_decal_pipeline(device: &wgpu::Device, queue: &wgpu::Queue) -> DecalGpu
         cube_vb,
         cube_ib,
         index_count: indices.len() as u32,
+        uploaded_key: None,
+        uploaded_count: 0,
     }
 }
 
@@ -735,7 +752,7 @@ fn run_decal_pass(
     hdr_target: Option<Res<Sector0HdrTarget>>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
-    pipe_opt: Option<Res<DecalGpuPipeline>>,
+    pipe_opt: Option<ResMut<DecalGpuPipeline>>,
     mut details: super::gpu_timers::Details,
     mut ctx: RenderContext,
 ) {
@@ -748,7 +765,7 @@ fn run_decal_pass(
     if !plan.use_hdr_pipeline || !plan.enable_decals || extracted.decals.is_empty() {
         return;
     }
-    let (Some(frame), Some(frame_view), Some(depth_copy), Some(hdr_target), Some(pipe)) =
+    let (Some(frame), Some(frame_view), Some(depth_copy), Some(hdr_target), Some(mut pipe)) =
         (frame, frame_view, depth_copy, hdr_target, pipe_opt)
     else {
         return;
@@ -760,44 +777,60 @@ fn run_decal_pass(
         frame_view.camera_offset.y,
         frame_view.camera_offset.z,
     );
-    let mut gpu_decals = Vec::with_capacity(extracted.decals.len().min(MAX_DECALS));
-    for d in extracted.decals.iter().take(MAX_DECALS) {
-        let rel = Vec3::new(
-            (d.pos_world[0] - f64::from(cam_sec.x) * 16.0) as f32,
-            (d.pos_world[1] - f64::from(cam_sec.y) * 16.0) as f32,
-            (d.pos_world[2] - f64::from(cam_sec.z) * 16.0) as f32,
-        );
-        // Skip distant decals (> 120 m) before inverting matrices & uploading.
-        if rel.distance_squared(cam_off) > 120.0 * 120.0 {
-            continue;
+    let cam_cell = IVec3::new(
+        (cam_off.x * 0.25).floor() as i32,
+        (cam_off.y * 0.25).floor() as i32,
+        (cam_off.z * 0.25).floor() as i32,
+    );
+    let upload_key = (extracted.revision, cam_sec, cam_cell);
+    let draw_count = if pipe.uploaded_key == Some(upload_key) {
+        pipe.uploaded_count
+    } else {
+        let mut gpu_decals = Vec::with_capacity(extracted.decals.len().min(MAX_DECALS));
+        for d in extracted.decals.iter().take(MAX_DECALS) {
+            let rel = Vec3::new(
+                (d.pos_world[0] - f64::from(cam_sec.x) * 16.0) as f32,
+                (d.pos_world[1] - f64::from(cam_sec.y) * 16.0) as f32,
+                (d.pos_world[2] - f64::from(cam_sec.z) * 16.0) as f32,
+            );
+            // Skip distant decals (> 120 m) before inverting matrices & uploading.
+            if rel.distance_squared(cam_off) > 120.0 * 120.0 {
+                continue;
+            }
+            let scale = Vec3::new(
+                d.half_extents[0] * 2.0,
+                d.half_extents[1] * 2.0,
+                d.half_extents[2] * 2.0,
+            );
+            let n = Vec3::from_array(d.normal).normalize_or_zero();
+            let align = if n.length_squared() > 0.25 {
+                Quat::from_rotation_arc(Vec3::Y, n)
+            } else {
+                Quat::IDENTITY
+            };
+            let model = Mat4::from_scale_rotation_translation(
+                scale,
+                align * Quat::from_rotation_y(d.yaw_rad),
+                rel,
+            );
+            gpu_decals.push(DecalInstanceGpu {
+                model_from_local: model.to_cols_array_2d(),
+                inv_model: model.inverse().to_cols_array_2d(),
+                color_alpha: [d.color[0], d.color[1], d.color[2], d.alpha.clamp(0.0, 1.0)],
+                meta: [d.kind as u32 as f32, d.seed, 0.0, 0.0],
+            });
         }
-        let scale = Vec3::new(
-            d.half_extents[0] * 2.0,
-            d.half_extents[1] * 2.0,
-            d.half_extents[2] * 2.0,
-        );
-        let n = Vec3::from_array(d.normal).normalize_or_zero();
-        let align = if n.length_squared() > 0.25 {
-            Quat::from_rotation_arc(Vec3::Y, n)
-        } else {
-            Quat::IDENTITY
-        };
-        let model = Mat4::from_scale_rotation_translation(
-            scale,
-            align * Quat::from_rotation_y(d.yaw_rad),
-            rel,
-        );
-        gpu_decals.push(DecalInstanceGpu {
-            model_from_local: model.to_cols_array_2d(),
-            inv_model: model.inverse().to_cols_array_2d(),
-            color_alpha: [d.color[0], d.color[1], d.color[2], d.alpha.clamp(0.0, 1.0)],
-            meta: [d.kind as u32 as f32, d.seed, 0.0, 0.0],
-        });
-    }
-    if gpu_decals.is_empty() {
+        let n = gpu_decals.len() as u32;
+        if n > 0 {
+            queue.write_buffer(&pipe.instances_buf, 0, bytemuck::cast_slice(&gpu_decals));
+        }
+        pipe.uploaded_key = Some(upload_key);
+        pipe.uploaded_count = n;
+        n
+    };
+    if draw_count == 0 {
         return;
     }
-    queue.write_buffer(&pipe.instances_buf, 0, bytemuck::cast_slice(&gpu_decals));
 
     let clip_from_rel = Mat4::from_cols_array(&frame_view.clip_from_relative.to_cols_array());
     let u = DecalFrameUniforms {
@@ -853,7 +886,7 @@ fn run_decal_pass(
     pass.set_bind_group(0, &bg, &[]);
     pass.set_vertex_buffer(0, pipe.cube_vb.slice(..));
     pass.set_index_buffer(pipe.cube_ib.slice(..), wgpu::IndexFormat::Uint16);
-    pass.draw_indexed(0..pipe.index_count, 0, 0..gpu_decals.len() as u32);
+    pass.draw_indexed(0..pipe.index_count, 0, 0..draw_count);
     drop(pass);
     if let Some(sample) = gpu_time {
         sample.finish(ctx.command_encoder());

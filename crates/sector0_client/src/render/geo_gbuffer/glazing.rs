@@ -125,7 +125,11 @@ pub(in crate::render) fn draw(
     let (Some(reg), Some(pipes), Some(hdr)) = (registry, pipes, hdr) else {
         return;
     };
-    let Some(batch) = reg.batches.iter().find(|b| b.caster_id == id) else {
+    let Some(batch) = reg
+        .batches
+        .iter()
+        .find(|b| b.caster_id == id && !b.is_track_links)
+    else {
         return;
     };
     let Some(Some(asset)) = reg.assets.get(&batch.spec_id) else {
@@ -140,7 +144,14 @@ pub(in crate::render) fn draw(
         return;
     }
     let dev = device.wgpu_device();
-    let bg = frame_binding(dev, &pipes, &reg);
+    let fallback_bg;
+    let bg = match reg.frame_bg.as_ref() {
+        Some((g, cached)) if *g == reg.buffer_generation => cached,
+        _ => {
+            fallback_bg = frame_binding(dev, &pipes, &reg);
+            &fallback_bg
+        }
+    };
     let sample = details.begin(dev, "cab_glass");
     let mut pass = ctx
         .command_encoder()
@@ -165,7 +176,7 @@ pub(in crate::render) fn draw(
             multiview_mask: None,
         });
     pass.set_pipeline(&pipes.glass_pipeline);
-    pass.set_bind_group(0, &bg, &[]);
+    pass.set_bind_group(0, bg, &[]);
     pass.set_bind_group(1, &asset.texture_bind_group, &[]);
     pass.set_vertex_buffer(0, asset.vertex_buffer.slice(..));
     pass.set_index_buffer(asset.index_buffer.slice(..), wgpu::IndexFormat::Uint32);

@@ -321,7 +321,9 @@ impl Rider {
         batches: &[GeoDrawBatch],
         slim: bool,
     ) -> Option<(Mat4, avatar::Palette)> {
-        let batch = batches.iter().find(|b| b.caster_id == self.vehicle_id)?;
+        let batch = batches
+            .iter()
+            .find(|b| b.caster_id == self.vehicle_id && !b.is_track_links)?;
         let asset = reg.assets.get(&batch.spec_id)?.as_ref()?;
         let packed = instances.get(batch.instance_index as usize)?;
         let [offset, ..] = packed.meta;
@@ -616,6 +618,7 @@ mod tests {
             .insert_resource(arena)
             .insert_resource(VehicleSpecCatalog {
                 specs: [(spec.id.clone(), spec)].into(),
+                ..Default::default()
             })
             .init_resource::<Time>()
             .init_resource::<EntityAssets>()
