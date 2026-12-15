@@ -289,7 +289,7 @@ fn field_tonemap(rgb: vec3<f32>, uv: vec2<f32>, fg_mode: u32) -> vec3<f32> {
     }
     if (fg_mode == 1u) {
         // Match surrounding world exposure (day/night + rain) without corner vignetting.
-        let exposure = mix(0.92, 1.14, day) - 0.08 * rain * day;
+        let exposure = mix(0.76, 0.86, day) - 0.06 * rain * day;
         let lit = aces_tonemap(rgb * exposure);
         let neutral = 1.0 - smoothstep(0.03, 0.14, max(lit.r, max(lit.g, lit.b)) - min(lit.r, min(lit.g, lit.b)));
         return mix(vec3<f32>(dot(lit, luma_weights)), lit, 0.92 - 0.14 * neutral * day);
@@ -298,18 +298,15 @@ fn field_tonemap(rgb: vec3<f32>, uv: vec2<f32>, fg_mode: u32) -> vec3<f32> {
     let centered = (uv - vec2<f32>(0.5)) * vec2<f32>(1.5, 1.0);
     let vig = 1.0 - 0.06 * dot(centered, centered);
     let y = dot(rgb, luma_weights);
-    // Preserve clear daytime blue sky and lively daylight while restraining neon clipping.
+    // Preserve clear daytime blue sky and lively daylight while restraining peak midday clipping.
     let green = smoothstep(0.04, 0.35, (rgb.g - max(rgb.r, rgb.b)) / (y + 0.04));
     let blue = smoothstep(0.04, 0.32, rgb.b - max(rgb.g, rgb.r));
-    let sat = mix(0.84, 0.98, day) - 0.06 * green - 0.04 * blue - 0.08 * rain;
+    let sat = mix(0.80, 0.96, day) - 0.06 * green - 0.04 * blue - 0.08 * rain;
     let muted = mix(vec3<f32>(y), rgb, sat);
-    let tint = mix(vec3<f32>(0.90, 0.97, 1.06), vec3<f32>(1.01, 1.0, 0.98), day);
-    let shade = 1.0 - smoothstep(0.018, 0.18, y);
-    let balance = mix(tint, vec3<f32>(0.94, 1.0, 1.05), max(rain * 0.40, shade * 0.55));
-    let exposure = mix(0.92, 1.18, day) + 0.22 * shade - 0.08 * rain * day;
-    let mapped = aces_tonemap(muted * balance * (exposure * vig));
-    // Gentle cool lift in shadows keeps pixel detail readable at dusk, night, and indoors.
-    return mapped + vec3<f32>(0.0040, 0.0052, 0.0072) * (1.0 - mapped);
+    let tint = mix(vec3<f32>(0.86, 0.94, 1.06), vec3<f32>(1.01, 1.0, 0.98), day);
+    let balance = mix(tint, vec3<f32>(0.94, 1.0, 1.05), rain * 0.40);
+    let exposure = mix(0.76, 0.86, day) - 0.06 * rain * day;
+    return aces_tonemap(muted * balance * (exposure * vig));
 }
 
 @fragment
@@ -679,8 +676,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             color *= 1.0-edge*(0.34+0.20*beat);
             color = mix(color,vec3<f32>(0.05,0.16,0.24),edge*(0.28+0.20*beat)*tint_med);
         }
-        let vig = smoothstep(mix(0.48,0.20,tunnel),mix(0.92,0.66,tunnel),rad_med);
-        color *= 1.0-vig*min(tunnel*0.84,0.88);
+        let vig_rad = length((in.uv - vec2<f32>(0.5)) * vec2<f32>(1.18, 1.0));
+        let vig = smoothstep(mix(0.64, 0.16, tunnel), mix(0.86, 0.50, tunnel), vig_rad);
+        color *= 1.0 - vig * min(tunnel * 1.08, 0.97);
         color = clamp(color,vec3<f32>(0.0),vec3<f32>(1.0));
         color *= color;
     }

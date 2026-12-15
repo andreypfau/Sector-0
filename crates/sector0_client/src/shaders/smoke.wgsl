@@ -54,10 +54,12 @@ fn vnoise(x: vec3<f32>, seed: f32) -> f32 {
 // Domain-warping the lookup breaks up the coarse 8x8x8 cell grid at wall/blast boundaries.
 fn multiplier(p: vec3<f32>, slot: f32, growth: f32, warp: vec3<f32>) -> f32 {
     if slot <= 0.0 { return 1.0; }
-    let pw = p + warp * 0.085;
+    let pw = p + warp * 0.075;
     let texel = clamp(pw * (4.0 * growth) + 4.0, vec3<f32>(0.5), vec3<f32>(7.5));
     let coord = (texel + vec3<f32>(0., 0., 8. * (slot - 1.))) / vec3<f32>(textureDimensions(volumes));
-    return textureSampleLevel(volumes, lattice, coord, 0.).r;
+    let raw = textureSampleLevel(volumes, lattice, coord, 0.).r;
+    // Shape density contrast so trilinear neighbor bleed does not wash out CS2-style bullet tunnels.
+    return smoothstep(0.08, 0.86, raw);
 }
 
 @vertex

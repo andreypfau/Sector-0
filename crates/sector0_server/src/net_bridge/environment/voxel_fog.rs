@@ -120,8 +120,10 @@ impl Volume {
         }
         let mut changed = false;
         for (brief, broad) in self.brief.iter_mut().zip(self.broad.iter_mut()) {
-            let nb = brief.saturating_sub(19);
-            let nw = broad.saturating_sub(7);
+            // CS2-style slow refill: bullet tunnels linger ~2.6 s (`255 / 5 = 51` ticks),
+            // blast clearings linger ~4.2 s (`255 / 3 = 85` ticks) before billowing back in.
+            let nb = brief.saturating_sub(5);
+            let nw = broad.saturating_sub(3);
             changed |= nb != *brief || nw != *broad;
             *brief = nb;
             *broad = nw;
@@ -150,7 +152,11 @@ impl Volume {
         let dist2 = |p: DVec3| {
             (p - from - line * ((p - from).dot(line) / norm).clamp(0., 1.)).length_squared()
         };
-        let width = if broad { 0.72 * r } else { 0.29 * r };
+        let width = if broad {
+            (0.84 * r).max(2.6)
+        } else {
+            (0.36 * r).max(1.35)
+        };
         if dist2(origin) > (r + width).powi(2) {
             return false;
         }
@@ -168,8 +174,8 @@ impl Volume {
             if d2 >= 1. {
                 continue;
             }
-            let strength = ((1. - d2) * 1.62).clamp(0., 1.);
-            let weight = (strength * if broad { 255. } else { 223. }).round() as u8;
+            let strength = ((1. - d2) * 1.95).clamp(0., 1.);
+            let weight = (strength * 255.).round() as u8;
             if *dst < weight {
                 *dst = weight;
                 changed = true;
@@ -285,21 +291,21 @@ mod tests {
         let wake = Ripple::Streak(ORIGIN - DVec3::Z * 5., ORIGIN + DVec3::Z * 5.);
         assert!(v.imprint(ORIGIN, 4., wake));
         let thin = missing(&v);
-        assert!((4..60).contains(&thin), "thin {thin}");
+        assert!((4..80).contains(&thin), "thin {thin}");
         let snapshot = v.grid().unwrap().to_owned();
         assert!(!v.imprint(ORIGIN, 4., wake));
         assert_eq!(v.grid(), Some(&snapshot));
-        for _ in 0..15 {
+        for _ in 0..55 {
             v.recover();
         }
         assert_eq!(missing(&v), 0);
         assert!(v.imprint(ORIGIN, 4., Ripple::Burst(ORIGIN)));
         assert!(missing(&v) > thin);
-        for _ in 0..15 {
+        for _ in 0..35 {
             v.recover();
         }
         assert!(missing(&v) > 0);
-        for _ in 0..30 {
+        for _ in 0..60 {
             v.recover();
         }
         assert!(v.grid().is_none());
@@ -319,7 +325,7 @@ mod tests {
         assert!(v.grid().is_none());
         v.terrain(ORIGIN, 4., |b| b.y < 0);
         assert!(v.imprint(ORIGIN, 4., Ripple::Burst(ORIGIN)));
-        for _ in 0..50 {
+        for _ in 0..95 {
             v.recover();
         }
         for (i, &d) in v.grid().unwrap().iter().enumerate() {

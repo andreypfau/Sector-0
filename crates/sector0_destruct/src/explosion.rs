@@ -62,10 +62,14 @@ struct AnisotropicBasis {
     scale_lat: f64,
     scale_y: f64,
     shift: f64,
+    lobe_amp2: f64,
+    lobe_phase2: f64,
+    lobe_amp3: f64,
+    lobe_phase3: f64,
 }
 
 impl AnisotropicBasis {
-    fn new(center: [f64; 3], r_exc: f64, in_dir: [f32; 3]) -> Self {
+    fn new(center: [f64; 3], r_exc: f64, in_dir: [f32; 3], seed: u64) -> Self {
         let dir = if in_dir.iter().all(|c| c.is_finite()) {
             let dx = f64::from(in_dir[0]);
             let dy = f64::from(in_dir[1]);
@@ -81,6 +85,10 @@ impl AnisotropicBasis {
             [0.0, -1.0, 0.0]
         };
 
+        let s_unit = |salt: u64| -> f64 {
+            let h = mix64(seed ^ salt);
+            ((h >> 40) as f64) * (1.0 / 16_777_216.0)
+        };
         let horiz_len = (dir[0] * dir[0] + dir[2] * dir[2]).sqrt();
         let (fwd, right, grazing) = if horiz_len > 1e-4 {
             let f = [dir[0] / horiz_len, dir[2] / horiz_len];
@@ -88,9 +96,16 @@ impl AnisotropicBasis {
             let g = (1.0 - dir[1].abs().clamp(0.0, 1.0)).clamp(0.0, 1.0);
             (f, r, g)
         } else {
-            ([0.0, -1.0], [1.0, 0.0], 0.0)
+            // Even vertical impacts (grenades, mortars, steep dives) get a seeded orientation
+            // and mild asymmetry so adjacent craters never stamp identical circles.
+            let phi = s_unit(0xA11C_E001) * std::f64::consts::TAU;
+            let f = [phi.cos(), phi.sin()];
+            let r = [-f[1], f[0]];
+            (f, r, 0.0)
         };
 
+        let rad_jitter = 0.90 + s_unit(0xA11C_E002) * 0.22;
+        let aspect_jitter = 0.88 + s_unit(0xA11C_E003) * 0.24;
         let shift = 0.28 * r_exc * grazing;
         Self {
             shifted_cx: center[0] + fwd[0] * shift,
@@ -98,10 +113,14 @@ impl AnisotropicBasis {
             shifted_cz: center[2] + fwd[1] * shift,
             fwd,
             right,
-            scale_long: 1.0 + 0.24 * grazing,
-            scale_lat: 1.0 - 0.14 * grazing,
+            scale_long: (1.0 + 0.24 * grazing) * rad_jitter * aspect_jitter,
+            scale_lat: (1.0 - 0.14 * grazing) * rad_jitter / aspect_jitter.sqrt(),
             scale_y: 0.92,
             shift,
+            lobe_amp2: 0.06 + s_unit(0xA11C_E004) * 0.09,
+            lobe_phase2: s_unit(0xA11C_E005) * std::f64::consts::TAU,
+            lobe_amp3: 0.05 + s_unit(0xA11C_E006) * 0.08,
+            lobe_phase3: s_unit(0xA11C_E007) * std::f64::consts::TAU,
         }
     }
 
@@ -113,7 +132,14 @@ impl AnisotropicBasis {
         let across = rx * self.right[0] + rz * self.right[1];
         let u = along / self.scale_long;
         let v = across / self.scale_lat;
-        let eff_horiz = (u * u + v * v).sqrt();
+        let raw_horiz = (u * u + v * v).sqrt();
+        // Low-frequency angular lobes break up circular symmetry into natural irregular rims.
+        let theta = v.atan2(u);
+        let lobe = (1.0
+            + self.lobe_amp2 * (2.0 * theta + self.lobe_phase2).cos()
+            + self.lobe_amp3 * (3.0 * theta + self.lobe_phase3).cos())
+        .clamp(0.78, 1.24);
+        let eff_horiz = raw_horiz / lobe;
         let vy = ry / self.scale_y;
         let eff_dist = (eff_horiz * eff_horiz + vy * vy).sqrt();
         (eff_horiz, eff_dist)
@@ -260,9 +286,9 @@ pub fn resolve_he_explosion_with_options(
     let power = blast_power.min(MAX_BLAST_POWER);
     let radius = f64::from(power);
     let r_exc = f64::from(((power - 0.90) / 1.30).max(1.0));
-    let basis = AnisotropicBasis::new(center, r_exc, options.in_dir);
+    let basis = AnisotropicBasis::new(center, r_exc, options.in_dir, options.seed);
     let r_ceil = radius.ceil() as i32;
-    let r_scan = (basis.shift + radius * basis.scale_long).ceil() as i32;
+    let r_scan = (basis.shift + radius * basis.scale_long.max(basis.scale_lat) * 1.25).ceil() as i32;
 
     let cx = center[0].floor() as i32;
     let cy = center[1].floor() as i32;
@@ -313,7 +339,17 @@ pub fn resolve_he_explosion_with_options(
         };
 
         if let Some(orig_y) = orig_surface_y {
-            let min_breakable_exclusive = orig_y.saturating_sub(max_crater_depth);
+            let (eff_h, _) = basis.eff_distances(pos);
+            // Radially tapered + column-jittered floor depth eliminates uniform flat-bottom bowls.
+            let col_depth = if max_crater_depth <= 1 {
+                max_crater_depth
+            } else {
+                let frac = (eff_h / r_exc.max(1.0)).clamp(0.0, 1.0);
+                let col_jit = (hash_unit_f32([pos[0], 0, pos[2]], 0x3333_4444, options.seed) - 0.5) * 0.9;
+                let tapered = (max_crater_depth as f64) * (1.0 - 0.48 * frac * frac) + f64::from(col_jit);
+                (tapered.round() as i32).clamp(1, max_crater_depth)
+            };
+            let min_breakable_exclusive = orig_y.saturating_sub(col_depth);
             if pos[1] <= min_breakable_exclusive {
                 surviving_blocked.insert(pos);
                 continue;

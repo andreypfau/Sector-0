@@ -525,13 +525,14 @@ pub(crate) fn run_water_pass(
         let clamp_f = |v: f32, lo: f32, hi: f32, fb: f32| {
             if v.is_finite() { v.clamp(lo, hi) } else { fb }
         };
+        let sky_f = clamp_f(sky.uniform.sky_light[3], 0.0, 1.0, d).powf(1.6) * (0.14 + 0.86 * d);
         (
             dir,
             d,
             [
-                clamp_f(sky.uniform.sky_light[0], 0.15, 1.0, 0.42),
-                clamp_f(sky.uniform.sky_light[1], 0.25, 1.0, 0.64),
-                clamp_f(sky.uniform.sky_light[2], 0.35, 1.2, 0.92),
+                clamp_f(sky.uniform.sky_light[0], 0.02, 1.0, 0.42) * sky_f + 0.012,
+                clamp_f(sky.uniform.sky_light[1], 0.03, 1.0, 0.64) * sky_f + 0.018,
+                clamp_f(sky.uniform.sky_light[2], 0.05, 1.2, 0.92) * sky_f + 0.030,
             ],
         )
     } else {

@@ -1477,6 +1477,7 @@ impl Plugin for Sector0VehiclePlugin {
             sub_app.init_resource::<VehicleIndex>();
             sub_app.init_resource::<SmokeClouds>();
             sub_app.init_resource::<crate::net_bridge::environment::EnvironmentClock>();
+            sub_app.init_resource::<crate::net_bridge::environment::PendingSmokeRipples>();
             sub_app.init_resource::<crate::net_bridge::trails::Ledger>();
             #[cfg(debug_assertions)]
             if crate::qa_local::Config::from_env().clouds > 0 {
@@ -1508,13 +1509,21 @@ impl Plugin for Sector0VehiclePlugin {
                     step_vehicles,
                     clamp_seated_players,
                     step_smoke_clouds,
-                    crate::net_bridge::environment::publish,
                     crate::net_bridge::trails::publish,
                     step_tactical_intel,
                 )
                     .chain()
                     .in_set(TickSet::Simulate)
                     .after(process_movement),
+            );
+            sub_app.add_systems(
+                FixedUpdate,
+                crate::net_bridge::environment::publish
+                    .in_set(TickSet::Simulate)
+                    .after(step_smoke_clouds)
+                    .after(crate::weapon_plugin::step_small_arms_bullets)
+                    .after(crate::ballistics_plugin::step_projectiles)
+                    .after(crate::destruct_plugin::process_explosions),
             );
             sub_app.add_systems(
                 FixedUpdate,

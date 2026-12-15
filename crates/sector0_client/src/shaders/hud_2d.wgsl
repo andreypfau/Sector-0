@@ -125,18 +125,22 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var alpha = in.color.a;
 
     if (in.mode > 1.5) {
-        // Mode 2: 100% opaque jet-black circular optics aperture + crisp metallic housing bevel + scanlines.
+        // Mode 2: 100% opaque jet-black circular optics aperture + 2-tone metallic eyepiece bevel + inner optical vignette + scanlines.
         let d = length(in.px - u.aperture.xy);
         let r = u.aperture.z;
-        let outer_mask = smoothstep(r - 1.2, r + 1.2, d);
-        let bevel = exp(-pow((d - r) * 0.65, 2.0));
-        let scan = select(0.0, (sin(in.px.y * 1.57) * 0.5 + 0.5) * u.aperture.w, d < r - 1.0);
-        let a = clamp(max(max(outer_mask, bevel * 0.92), scan), 0.0, 1.0) * alpha;
+        let outer_mask = smoothstep(r - 1.2, r + 1.4, d);
+        let inner_vig = smoothstep(r * 0.72, r - 1.5, d) * 0.34 * (1.0 - outer_mask);
+        let outer_ring = exp(-pow((d - (r + 1.8)) * 0.55, 2.0));
+        let inner_rim = exp(-pow((d - (r - 2.2)) * 0.85, 2.0));
+        let scan = select(0.0, (sin(in.px.y * 1.57) * 0.5 + 0.5) * u.aperture.w, d < r - 1.5);
+        let a = clamp(max(max(outer_mask, max(outer_ring * 0.94, inner_rim * 0.72)), max(inner_vig, scan)), 0.0, 1.0) * alpha;
         if (a <= 0.002) {
             discard;
         }
-        let bevel_lin = vec3<f32>(0.018, 0.024, 0.032);
-        let rgb = mix(lin_rgb, bevel_lin, bevel * (1.0 - outer_mask * 0.7));
+        let bevel_hi = vec3<f32>(0.055, 0.072, 0.090);
+        let bevel_lo = vec3<f32>(0.016, 0.022, 0.030);
+        let rim_rgb = mix(bevel_lo, bevel_hi, inner_rim);
+        let rgb = mix(lin_rgb, rim_rgb, max(outer_ring * 0.65, inner_rim * 0.85) * (1.0 - outer_mask * 0.75));
         return vec4<f32>(rgb, a);
     }
 

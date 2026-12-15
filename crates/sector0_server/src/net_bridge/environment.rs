@@ -21,6 +21,19 @@ use sector0_protocol::{
 use std::collections::HashMap;
 use voxel_fog::{Ripple, Volume};
 
+/// Per-tick queue of bullet and heavy projectile segments recorded before same-tick despawn
+/// so `environment::publish` carves CS2-style smoke tunnels even for close-range hits.
+#[derive(Resource, Default)]
+pub(crate) struct PendingSmokeRipples(pub Vec<(glam::DVec3, glam::DVec3)>);
+
+impl PendingSmokeRipples {
+    pub(crate) fn push_streak(&mut self, a: glam::DVec3, b: glam::DVec3) {
+        if self.0.len() < 160 && a.is_finite() && b.is_finite() && a.distance_squared(b) > 1e-6 {
+            self.0.push((a, b));
+        }
+    }
+}
+
 pub(super) const CHANNEL: ResourceLocation<'static> = rl!("sector0:environment_v1");
 
 #[derive(Component)]
@@ -288,6 +301,7 @@ pub(crate) fn publish(
     blocks: Option<Res<Blocks>>,
     bursts: Option<Res<Messages<BlastWaveNotification>>>,
     mut cursor: Local<MessageCursor<BlastWaveNotification>>,
+    mut pending_ripples: Option<ResMut<PendingSmokeRipples>>,
     transients: Query<&crate::weapon_plugin::ActiveSmallArmsBullet>,
     mut seen: Local<HashMap<IVec3, bool>>,
     raw: Res<SmokeClouds>,
@@ -304,10 +318,23 @@ pub(crate) fn publish(
             }
         }
     }
+    if let Some(pending) = pending_ripples.as_deref_mut() {
+        if !clock.ages.is_empty() {
+            for (a, b) in pending.0.drain(..) {
+                if ripples.len() < 192 {
+                    ripples.push(Ripple::Streak(a, b));
+                }
+            }
+        } else {
+            pending.0.clear();
+        }
+    }
     if !clock.ages.is_empty() {
-        for trail in transients.iter().take(128) {
+        for trail in transients.iter().take(64) {
             let sample = &trail.state.proj;
-            ripples.push(Ripple::Streak(sample.prev_pos, sample.pos));
+            if ripples.len() < 224 {
+                ripples.push(Ripple::Streak(sample.prev_pos, sample.pos));
+            }
         }
     }
     let view = dimension.and_then(|d| world.get(*d));

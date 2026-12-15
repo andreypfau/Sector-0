@@ -305,60 +305,92 @@ impl Sector0VfxPool {
             lifetime: 0.36,
             soft_fade: 0.8,
         });
-        // 3. Dark vertical ejecta plumes (Java: dark charcoal dirt/soot columns falling back down).
-        let ejecta_cnt = ((5.0 + 3.5 * s).round() as usize).clamp(5, 14);
+        // 3. Dark vertical ejecta plumes (Java: dense charcoal dirt/soot columns falling back down).
+        let ejecta_cnt = ((9.0 + 5.5 * s).round() as usize).clamp(9, 22);
         for _ in 0..ejecta_cnt {
+            let shade = 0.065 + self.next_rand() * 0.055;
             let part = Particle {
                 pos_world: [
-                    pos[0] + f64::from(self.rand_signed() * 0.55 * s),
-                    pos[1] + 0.35,
-                    pos[2] + f64::from(self.rand_signed() * 0.55 * s),
+                    pos[0] + f64::from(self.rand_signed() * 0.65 * s),
+                    pos[1] + 0.30,
+                    pos[2] + f64::from(self.rand_signed() * 0.65 * s),
                 ],
                 vel: [
-                    self.rand_signed() * 2.8 * s,
-                    (4.8 + self.next_rand() * 4.5) * s.sqrt(),
-                    self.rand_signed() * 2.8 * s,
+                    self.rand_signed() * 3.1 * s,
+                    (5.2 + self.next_rand() * 5.2) * s.sqrt(),
+                    self.rand_signed() * 3.1 * s,
                 ],
-                size: (0.48 + self.next_rand() * 0.35) * s,
-                grow_rate: 1.05 * s,
-                color_hdr: [0.11, 0.095, 0.08],
-                alpha: 0.82,
+                size: (0.56 + self.next_rand() * 0.44) * s,
+                grow_rate: 1.25 * s,
+                color_hdr: [shade * 1.06, shade * 0.96, shade * 0.86],
+                alpha: 0.90,
                 kind: ParticleKind::Smoke,
                 rot_rad: self.next_rand() * std::f32::consts::TAU,
-                gravity: 2.2,
-                drag: 1.25,
+                gravity: 2.4,
+                drag: 1.15,
                 age: 0.0,
-                lifetime: 1.65 + self.next_rand() * 1.15,
-                soft_fade: 0.9,
+                lifetime: 2.2 + self.next_rand() * 1.6,
+                soft_fade: 0.42,
             };
             self.push(part);
         }
-        // 4. Rising dark-grey mushroom smoke plume (long lifetime, ease-out growth).
-        let smoke_cnt = ((9.0 + 5.0 * s).round() as usize).clamp(9, 20);
-        for _ in 0..smoke_cnt {
-            let shade = 0.09 + self.next_rand() * 0.07;
+        // 3b. Low-altitude radial blast dust/smoke skirt hugging the ground around the crater.
+        let skirt_cnt = ((8.0 + 4.5 * s).round() as usize).clamp(8, 18);
+        for k in 0..skirt_cnt {
+            let ang = (k as f32 / skirt_cnt as f32) * std::f32::consts::TAU + self.rand_signed() * 0.25;
+            let spd = (3.4 + self.next_rand() * 3.8) * s.sqrt();
+            let shade = 0.14 + self.next_rand() * 0.10;
             let part = Particle {
                 pos_world: [
-                    pos[0] + f64::from(self.rand_signed() * 0.8 * s),
-                    pos[1] + 0.75 + f64::from(self.next_rand() * 0.65 * s),
-                    pos[2] + f64::from(self.rand_signed() * 0.8 * s),
+                    pos[0] + f64::from(ang.cos() * 0.55 * s),
+                    pos[1] + 0.35 + f64::from(self.next_rand() * 0.35),
+                    pos[2] + f64::from(ang.sin() * 0.55 * s),
                 ],
                 vel: [
-                    self.rand_signed() * 1.4 * s,
-                    1.3 + self.next_rand() * 2.2 * s.sqrt(),
-                    self.rand_signed() * 1.4 * s,
+                    ang.cos() * spd,
+                    0.55 + self.next_rand() * 0.95,
+                    ang.sin() * spd,
                 ],
-                size: (0.68 + self.next_rand() * 0.42) * s,
-                grow_rate: 1.25 * s,
-                color_hdr: [shade, shade * 0.96, shade * 0.92],
-                alpha: 0.80,
+                size: (0.62 + self.next_rand() * 0.38) * s,
+                grow_rate: 1.55 * s,
+                color_hdr: [shade * 1.05, shade * 0.98, shade * 0.88],
+                alpha: 0.82,
                 kind: ParticleKind::Smoke,
                 rot_rad: self.next_rand() * std::f32::consts::TAU,
-                gravity: -0.35,
-                drag: 1.15,
+                gravity: 0.18,
+                drag: 2.15,
                 age: 0.0,
-                lifetime: 4.5 + self.next_rand() * 3.5,
-                soft_fade: 1.0,
+                lifetime: 3.6 + self.next_rand() * 2.8,
+                soft_fade: 0.38,
+            };
+            self.push(part);
+        }
+        // 4. Tall billowing dark-grey mushroom smoke plume (long 6.5..13.5 s lifetime, dense stem & cap).
+        let smoke_cnt = ((16.0 + 8.0 * s).round() as usize).clamp(16, 34);
+        for _ in 0..smoke_cnt {
+            let shade = 0.065 + self.next_rand() * 0.095;
+            let part = Particle {
+                pos_world: [
+                    pos[0] + f64::from(self.rand_signed() * 0.95 * s),
+                    pos[1] + 0.65 + f64::from(self.next_rand() * 1.15 * s),
+                    pos[2] + f64::from(self.rand_signed() * 0.95 * s),
+                ],
+                vel: [
+                    self.rand_signed() * 1.65 * s,
+                    1.65 + self.next_rand() * 2.85 * s.sqrt(),
+                    self.rand_signed() * 1.65 * s,
+                ],
+                size: (0.76 + self.next_rand() * 0.52) * s,
+                grow_rate: 1.48 * s,
+                color_hdr: [shade, shade * 0.96, shade * 0.92],
+                alpha: 0.88,
+                kind: ParticleKind::Smoke,
+                rot_rad: self.next_rand() * std::f32::consts::TAU,
+                gravity: -0.32,
+                drag: 1.05,
+                age: 0.0,
+                lifetime: 6.5 + self.next_rand() * 6.5,
+                soft_fade: 0.45,
             };
             self.push(part);
         }
@@ -1640,18 +1672,29 @@ fn consume_server_vfx_events(
                         f64::from(d.pos[2]) + off[2],
                     ];
                     let support = Some(IVec3::new(d.pos[0], d.pos[1], d.pos[2]));
+                    let h = (d.pos[0].wrapping_mul(73856093)
+                        ^ d.pos[1].wrapping_mul(19349663)
+                        ^ d.pos[2].wrapping_mul(83492791)) as u32;
+                    let u0 = ((h & 0xff) as f32) / 255.0;
+                    let u1 = (((h >> 8) & 0xff) as f32) / 255.0;
+                    let u2 = (((h >> 16) & 0xff) as f32) / 255.0;
                     let (kind, color, half, alpha) = match d.kind {
-                        sector0_protocol::DecalKind::BlastScorch => (
-                            crate::render::decal_pass::DecalKind::ScorchCrater,
-                            [0.025, 0.022, 0.020],
-                            [0.85, 0.45, 0.85],
-                            0.85,
-                        ),
+                        sector0_protocol::DecalKind::BlastScorch => {
+                            let sx = 0.66 + u0 * 0.48;
+                            let sz = 0.66 + u1 * 0.48;
+                            let tint = 0.018 + u2 * 0.018;
+                            (
+                                crate::render::decal_pass::DecalKind::ScorchCrater,
+                                [tint * 1.15, tint, tint * 0.92],
+                                [sx, 0.45, sz],
+                                0.72 + u0 * 0.20,
+                            )
+                        }
                         sector0_protocol::DecalKind::ShrapnelChips => (
                             crate::render::decal_pass::DecalKind::BulletHole,
                             [0.06, 0.06, 0.06],
-                            [0.40, 0.40, 0.40],
-                            0.80,
+                            [0.34 + u0 * 0.16, 0.40, 0.34 + u1 * 0.16],
+                            0.74 + u2 * 0.16,
                         ),
                         sector0_protocol::DecalKind::TrackRut => (
                             crate::render::decal_pass::DecalKind::TrackMark,
@@ -1662,7 +1705,7 @@ fn consume_server_vfx_events(
                         sector0_protocol::DecalKind::BloodPool => (
                             crate::render::decal_pass::DecalKind::BloodDecal,
                             [0.24, 0.012, 0.012],
-                            [0.55, 0.35, 0.55],
+                            [0.50 + u0 * 0.18, 0.35, 0.50 + u1 * 0.18],
                             0.88,
                         ),
                     };
@@ -1684,7 +1727,7 @@ fn consume_server_vfx_events(
                             })
                             .unwrap_or(0.0)
                     } else {
-                        0.0
+                        u2 * std::f32::consts::TAU
                     };
                     decals.push(crate::render::decal_pass::DecalEntry {
                         pos_world: pos,

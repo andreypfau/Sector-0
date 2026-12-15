@@ -764,6 +764,7 @@ pub(crate) struct ExplosionAuxParams<'w, 's> {
     vehicles: Query<'w, 's, (Entity, &'static mut Vehicle)>,
     seated_players: Query<'w, 's, (Entity, &'static Owner, &'static VehicleOccupant), With<Player>>,
     fuel_fires: ResMut<'w, ActiveFuelFirePatches>,
+    smoke_clouds: Option<ResMut<'w, crate::vehicle_plugin::SmokeClouds>>,
     blast_waves: MessageWriter<'w, BlastWaveNotification>,
 }
 
@@ -1172,6 +1173,26 @@ pub(crate) fn process_explosions(
                     source_kind: req.blast_source_kind,
                     max_radius_m,
                 });
+                // Heavy UAV warhead / ordnance / shell detonations leave a lingering volumetric
+                // blast-smoke cloud (which bullets and subsequent blasts can carve through).
+                if req.blast_power >= 3.0
+                    && let Some(clouds) = aux.smoke_clouds.as_deref_mut()
+                    && clouds.0.len() < 12
+                {
+                    let cloud_id = 0x8000_0000_u32
+                        | ((req.seed as u32) ^ (req.center.x.to_bits() as u32).wrapping_mul(31));
+                    let radius_m = (req.blast_power * 0.62).clamp(3.2, 6.4);
+                    let remaining_s = (6.5 + req.blast_power * 0.75).clamp(7.0, 14.0);
+                    clouds.0.push(crate::vehicle_plugin::SmokeCloudEntry {
+                        cloud_id,
+                        vehicle_id: 0,
+                        center: req.center + glam::DVec3::new(0.0, f64::from(radius_m) * 0.45, 0.0),
+                        velocity: glam::Vec3::new(0.0, 0.42, 0.0),
+                        radius_m,
+                        remaining_s,
+                        blocks_thermal: false,
+                    });
+                }
             }
 
             if (tnt_eq_kg >= 5.0 || req.overpressure_plate_max_mm > 0.0)

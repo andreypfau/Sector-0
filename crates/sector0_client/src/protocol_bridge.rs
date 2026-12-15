@@ -313,10 +313,10 @@ pub fn decode_map_tile_chunk(msg: &MapTileChunkMsg) -> Option<DecodedSatTile> {
 
 /// Java `VehicleClientEntity` snapshot interpolation constants.
 pub const SERVER_TICK_NS: i64 = 50_000_000;
-pub const JITTER_BUFFER_NS: i64 = 85_000_000;
+pub const JITTER_BUFFER_NS: i64 = 100_000_000;
 pub const CLOCK_RESET_THRESHOLD_NS: i64 = 250_000_000;
 pub const CLOCK_DRIFT_GAIN: f64 = 0.05;
-pub const MAX_EXTRAPOLATION_NS: i64 = 45_000_000;
+pub const MAX_EXTRAPOLATION_NS: i64 = 35_000_000;
 pub const SNAPSHOT_RING_CAP: usize = 8;
 
 /// Process-wide monotonic nanosecond clock shared between packet ingest and frame sampling.
@@ -772,7 +772,13 @@ impl ClientVehicleRecord {
                 if err.abs() > CLOCK_RESET_THRESHOLD_NS {
                     let reset = now_ns.saturating_sub(server_time_ns);
                     self.clock_offset_ns = Some(reset);
-                    self.snapshots.clear();
+                    // Keep the newest snapshot re-anchored instead of emptying the ring
+                    // so brief packet hiccups never blank or micro-freeze vehicle interpolation.
+                    if let Some(mut last) = self.snapshots.pop_back() {
+                        last.timeline_ns = last.server_time_ns.saturating_add(reset);
+                        self.snapshots.clear();
+                        self.snapshots.push_back(last);
+                    }
                     self.last_render_server_ns = None;
                     reset
                 } else {
@@ -855,7 +861,12 @@ impl ClientVehicleRecord {
             return;
         }
         if render_ns >= last.timeline_ns {
-            self.sampled = Self::sampled_from_snapshot(last, None, 0.0);
+            // Short bounded extrapolation (<= 35 ms) bridges normal arrival jitter smoothly so
+            // driving tanks never freeze for 1-3 frames and ghost/smear against the camera.
+            let prev = (self.snapshots.len() >= 2).then(|| &self.snapshots[self.snapshots.len() - 2]);
+            let extra_s =
+                (render_ns - last.timeline_ns).clamp(0, MAX_EXTRAPOLATION_NS) as f64 * 1e-9;
+            self.sampled = Self::sampled_from_snapshot(last, prev, extra_s);
             return;
         }
 
@@ -2782,8 +2793,8 @@ mod tests {
         rec.apply_state_at(&mk_msg(12, -1.0, 0.4, 2.0, 0.8), 1_100_000_000);
         rec.apply_state_at(&mk_msg(13, -1.5, 0.6, 3.0, 1.2), 1_150_000_000);
 
-        // At now_ns = 1_160_000_000 -> render_server = 13*50ms + 10ms - 85ms = 11.5 * 50ms -> halfway between tick 11 and 12!
-        rec.sample_at(1_160_000_000);
+        // At now_ns = 1_175_000_000 -> render_server = 13*50ms + 25ms - 100ms = 11.5 * 50ms -> halfway between tick 11 and 12!
+        rec.sample_at(1_175_000_000);
         assert!(rec.sampled.valid);
         assert!((rec.smooth_pos()[2] - (-0.75)).abs() < 0.05);
         assert!((rec.smooth_left_track_distance() - 1.5).abs() < 0.1);

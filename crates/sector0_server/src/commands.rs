@@ -976,7 +976,9 @@ fn run_s0_command(
                             tf.translation.y,
                             tf.translation.z + f64::from(yaw.cos()) * 5.0,
                         );
-                        (pos, yaw)
+                        // Face back toward the spawning player (NPC forward is (+sin(yaw), +cos(yaw))).
+                        let face_yaw = (tf.translation.x - pos.x).atan2(tf.translation.z - pos.z) as f32;
+                        (pos, face_yaw)
                     },
                 );
             let origin_pos = caller_session
@@ -1078,13 +1080,15 @@ fn run_s0_command(
                         let fz = f64::from(yaw.cos());
                         let rx = fz;
                         let rz = -fx;
+                        // Face back toward the spawning player rather than away.
+                        let face_yaw = (-fx).atan2(-fz) as f32;
                         (
                             glam::DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z),
                             fx,
                             fz,
                             rx,
                             rz,
-                            yaw,
+                            face_yaw,
                         )
                     },
                 );

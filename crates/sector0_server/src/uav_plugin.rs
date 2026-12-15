@@ -5620,8 +5620,41 @@ fn step_launchers_and_uavs(
                 None => (false, !fiber_intact),
             };
             let radio_range_m = f64::from(spec.radio_range_m.max(100.0));
-            let n_occ_op =
-                compute_cached_operator_occlusion(uav, fiber_optic, op_eye, radio_range_m, occ_fn);
+            let prev_occ_tick = uav.cached_occ_tick;
+            let prev_occ = uav.cached_occ_op;
+            // 3-ray vertical median + low-altitude horizon floor prevents unloaded chunk edges or
+            // single-voxel clips from snapping long-range link quality between 30% and 100%.
+            let op_occ_fn = |a: DVec3, b: DVec3| -> u32 {
+                let d = a.distance(b);
+                let c = occ_fn(a, b);
+                let mut target = if c > 0 || d > 200.0 {
+                    let mut samples = [
+                        c,
+                        occ_fn(a, b + DVec3::new(0.0, 1.5, 0.0)),
+                        occ_fn(a, b - DVec3::new(0.0, 1.5, 0.0)),
+                    ];
+                    samples.sort_unstable();
+                    samples[1]
+                } else {
+                    c
+                };
+                if d > 240.0 && b.y <= a.y + 8.0 {
+                    let horizon_occ = (((d - 240.0) / 260.0).clamp(0.0, 4.0)).round() as u32;
+                    target = target.max(horizon_occ);
+                }
+                target
+            };
+            let mut n_occ_op = compute_cached_operator_occlusion(
+                uav,
+                fiber_optic,
+                op_eye,
+                radio_range_m,
+                op_occ_fn,
+            );
+            if prev_occ_tick != u32::MAX && uav.cached_occ_tick != prev_occ_tick {
+                n_occ_op = n_occ_op.clamp(prev_occ.saturating_sub(2), prev_occ.saturating_add(2));
+                uav.cached_occ_op = n_occ_op;
+            }
             let query = UavLinkQuery::from_spec(
                 spec,
                 op_dist_m,

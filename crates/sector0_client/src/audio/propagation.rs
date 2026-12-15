@@ -162,7 +162,9 @@ impl<'a> Terrain<'a> {
         }
         let owner = blocks.owner(id)?;
         let name = owner.identifier.path();
-        let depth = if state.flags.contains(BlockStateFlags::IS_SOLID_RENDER) {
+        let depth = if name.contains("leaves") || name.contains("bush") || name.contains("vine") || name.contains("azalea") {
+            0.08
+        } else if state.flags.contains(BlockStateFlags::IS_SOLID_RENDER) {
             1.
         } else if state.fluid.is_some() {
             0.48

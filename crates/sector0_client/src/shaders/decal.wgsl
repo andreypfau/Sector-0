@@ -89,10 +89,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let bar = step(0.35, fract(q.y * 8.0));
         mask = bar * step(abs(c.x), 0.44);
     } else if (kind == 1u) {
-        // ScorchCrater: ragged pixel blast char + subtle ember rim.
+        // ScorchCrater: irregular seeded soot patch with radial blast-ray streaks & charred core.
         let n = hash2(q * 16.0 + vec2<f32>(d.info.y, 1.0));
-        mask = clamp(1.0 - r * (0.85 + 0.35 * n), 0.0, 1.0);
-        color = mix(color, vec3<f32>(0.015, 0.012, 0.010), 0.7);
+        let ang = atan2(c.y, c.x);
+        let rays = 0.5 + 0.5 * sin(ang * 5.0 + d.info.y * 3.1) * cos(ang * 3.0 - d.info.y * 1.9);
+        let stretch = 0.78 + 0.32 * rays + 0.24 * n;
+        mask = clamp(1.0 - r / stretch, 0.0, 1.0);
+        let core = smoothstep(0.55, 0.08, r);
+        color = mix(color * (1.25 - 0.35 * n), vec3<f32>(0.010, 0.008, 0.007), core * 0.78);
     } else if (kind == 2u) {
         // BulletHole: jagged seeded 16x16 pixel chip/spall crater with dark bore & cracked rim.
         let n = hash2(q * 16.0 + vec2<f32>(d.info.y * 1.7, 2.3));
@@ -152,8 +156,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let block_l = clamp(light_gb.g / 240.0, 0.0, 1.0);
     let sky_l = clamp(light_gb.b / 240.0, 0.0, 1.0);
     let day = clamp(u.viewport.z, 0.0, 1.0);
-    let lit = vec3<f32>(0.025)
-        + vec3<f32>(0.96, 0.99, 1.05) * pow(sky_l, 1.35) * mix(0.16, 1.05, day)
+    let lit = vec3<f32>(0.003)
+        + vec3<f32>(0.94, 0.98, 1.04) * pow(sky_l, 1.45) * mix(0.045, 0.96, day)
         + vec3<f32>(1.12, 0.84, 0.52) * pow(block_l, 1.7) * 0.95;
     return vec4<f32>(color * min(lit, vec3<f32>(1.35)), alpha);
 }

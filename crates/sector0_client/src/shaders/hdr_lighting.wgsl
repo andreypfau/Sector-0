@@ -645,12 +645,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         } else {
             let day_clear = clamp(u.sun_color_day.w, 0.0, 1.0) * (1.0 - clamp(u.fog_params.z, 0.0, 1.0) * 0.7);
             let luma = dot(sky_lin, vec3<f32>(0.2126, 0.7152, 0.0722));
-            if (luma > 0.82) {
-                let sun_boost = select(4.0, 2.8, field);
-                sky_lin = sky_lin * (1.0 + (luma - 0.82) * sun_boost);
+            if (luma > 0.86) {
+                let sun_boost = select(2.6, 1.4, field);
+                sky_lin = sky_lin * (1.0 + (luma - 0.86) * sun_boost);
             }
             if (field) {
-                sky_lin *= mix(1.0, 1.14, day_clear);
+                sky_lin *= mix(1.0, 1.03, day_clear);
             }
         }
         if (u.moon.w > 0.001 && !strategic_map) {
@@ -714,24 +714,25 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ndotl = max(ndotl_raw, 0.0);
     // Keep low-angle sun direct contribution readable (matches Java Sector0ShadowBridge contrast).
     let sun_lit_gate = smoothstep(-0.18, 0.22, ndotl_raw);
-    let sky_exposure = mix(0.22, 1.0, sky_light * sky_light);
+    let sky_exposure = mix(0.015, 1.0, sky_light * sky_light);
     let sun_direct = u.sun_color_day.rgb
-        * mix(0.48, 1.0, ndotl)
+        * mix(0.32, 1.0, ndotl)
         * sun_lit_gate
         * sun_shadow
         * sky_exposure
-        * mix(0.46, 1.88, day_factor);
+        * mix(0.18, 1.24, day_factor);
 
-    // Hemisphere ambient with cool sky bounce and readable dusk/night/indoor/shaded fill
-    // (avoid double-attenuating night sky_ambient that already includes sky_luma on CPU).
-    let sky_bounce = mix(vec3<f32>(0.26, 0.29, 0.35), u.sky_ambient.rgb, n.y * 0.5 + 0.5);
+    // Hemisphere ambient: truly dark at night and in zero-skylight rooms so flashlights/NVG matter,
+    // while keeping crisp cool sky bounce in daytime cast shadows.
+    let ground_bounce = vec3<f32>(0.20, 0.22, 0.26) * mix(0.05, 1.0, day_factor);
+    let sky_bounce = mix(ground_bounce, u.sky_ambient.rgb, n.y * 0.5 + 0.5);
     let shadow_cool = mix(vec3<f32>(0.88, 0.93, 1.06), vec3<f32>(1.0), sun_shadow);
     // Skin and native entity surfaces get diffuse daylight even when turned
     // away from the sun. Keep terrain, equipment, indoor and night contrast.
     let character = light_gb.a < 0.5 && light_gb.r < 0.5;
-    let skin_fill = select(0.0, 0.20 * sky_light * day_factor * (1.0 - sun_lit_gate * sun_shadow), character);
-    let indoor_fill = (1.0 - sky_light) * (0.042 + 0.055 * day_factor);
-    let ambient = (sky_bounce * shadow_cool * mix(0.50, 0.74, sky_light) * mix(0.62, 1.0, day_factor)
+    let skin_fill = select(0.0, 0.16 * sky_light * day_factor * (1.0 - sun_lit_gate * sun_shadow), character);
+    let indoor_fill = (1.0 - sky_light) * (0.0025 + 0.018 * day_factor);
+    let ambient = (sky_bounce * shadow_cool * mix(0.04, 0.74, sky_light) * mix(0.55, 1.0, day_factor)
         + vec3<f32>(indoor_fill)) * ao
         + vec3<f32>(skin_fill);
 
@@ -767,8 +768,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // At night the sky still contributes diffuse light. Without it, vehicle
     // silhouettes merge with the night sky even when standing in open terrain.
     let night = select(0.0, 1.0 - smoothstep(0.0, 0.36, day_factor), field);
-    let paint_bounce = vec3<f32>(0.18, 0.175, 0.16) * day_factor
-        + vec3<f32>(0.066, 0.086, 0.12) * night;
+    let paint_bounce = vec3<f32>(0.15, 0.145, 0.135) * day_factor
+        + vec3<f32>(0.012, 0.016, 0.024) * night;
     let equipment_fill = select(vec3<f32>(0.0), paint_bounce * sky_exposure * ao, equipment);
     // Let sky bounce carry matte paint in the shade. Reduce its sun-facing
     // response before bloom, with a separate allowance for rain reflections.
@@ -778,8 +779,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         * (1.0 - 0.33 * cloud_cover)
         * (1.0 - 0.32 * bright_albedo);
     let gloss = select(1.0, mix(0.18, 0.46, up_wet), paint);
-    let moon = mix(vec3<f32>(1.0), vec3<f32>(0.64, 0.78, 0.98), night);
-    let skylight = ambient * (1.0 + 0.34 * cloud_cover + 0.35 * night);
+    let moon = mix(vec3<f32>(1.0), vec3<f32>(0.52, 0.66, 0.90), night);
+    let skylight = ambient * (1.0 + 0.28 * cloud_cover);
     let damp = select(1.0, 1.0 - 0.18 * up_wet, field && !character);
     var hdr = albedo * damp * ((skylight + equipment_fill + direct) * moon + block_glow)
         + u.sun_color_day.rgb * sun_spec * gloss;

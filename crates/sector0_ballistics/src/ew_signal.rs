@@ -10,7 +10,7 @@ pub const UAV_JAMMER_COUPLING: f32 = 0.48;
 /// Faraday cage signal multiplier when the UAV operator is inside enclosed armor (`-45%`).
 pub const OPERATOR_ENCLOSED_SIGNAL_MULT: f32 = 0.55;
 /// Exponential smoothing time constant (`s`) for link quality transitions.
-pub const LINK_SMOOTH_TAU_S: f32 = 0.18;
+pub const LINK_SMOOTH_TAU_S: f32 = 0.55;
 /// Default EW susceptibility for `LoiteringHeavy` specs that omit `ew_susceptibility`.
 pub const LOITERING_HEAVY_DEFAULT_EW_SUSCEPTIBILITY: f32 = 0.45;
 /// Default command-link range (`m`) for `LoiteringHeavy` specs that omit `radio_range_m`.
@@ -123,10 +123,13 @@ pub fn compute_operator_signal_strength(
     let l_occ = (-0.22 * n_occ).exp() * armor_mult;
 
     let d_ratio = operator_distance_m / (0.42 * radio_range_m);
-    let edge_taper = (1.0
-        - ((operator_distance_m - 0.85 * radio_range_m).max(0.0) / (0.15 * radio_range_m)))
-        .clamp(0.0, 1.0);
-    let s_ctrl = (l_occ / (1.0 + d_ratio * d_ratio)) * edge_taper;
+    // Smooth range taper starting at 55% of radio range prevents a flat 100% plateau followed by
+    // an abrupt cliff when crossing terrain or chunk boundaries near max range.
+    let range_taper = (1.0
+        - ((operator_distance_m - 0.55 * radio_range_m).max(0.0) / (0.45 * radio_range_m))
+            .powf(1.45))
+    .clamp(0.0, 1.0);
+    let s_ctrl = (l_occ / (1.0 + d_ratio * d_ratio)) * range_taper;
     if s_ctrl.is_finite() {
         s_ctrl.max(0.0)
     } else {
@@ -191,7 +194,7 @@ pub fn compute_uav_link_quality(input: &UavLinkQuery) -> UavLinkResult {
     let denom = UAV_RF_NOISE_FLOOR + UAV_JAMMER_COUPLING * j_eff;
     let sinr = if denom > 1e-6 { s_ctrl / denom } else { 0.0 };
     let link_q = if sinr.is_finite() {
-        ((sinr / (sinr + 1.0)) * 1.18).clamp(0.0, 1.0)
+        ((sinr / (sinr + 1.0)) * 1.06).clamp(0.0, 1.0)
     } else {
         0.0
     };

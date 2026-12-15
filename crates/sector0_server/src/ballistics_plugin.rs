@@ -1396,12 +1396,14 @@ pub(crate) fn spawn_fragment_burst_entries(
             / (count as f32);
         let sin_elev = if spherical {
             (1.0 - 2.0 * u).clamp(-1.0, 1.0)
-        } else if u < 0.70 {
-            let local = u / 0.70;
-            -0.015 + local * 0.295
+        } else if u < 0.72 {
+            // Ground-burst shrapnel covers ankle-to-head elevation at close range (0.8..4 m),
+            // instead of skimming only below knees.
+            let local = u / 0.72;
+            -0.015 + local * 0.495
         } else {
-            let local = (u - 0.70) / 0.30;
-            0.28 + local * 0.60
+            let local = (u - 0.72) / 0.28;
+            0.48 + local * 0.44
         };
         let cos_elev = (1.0 - sin_elev * sin_elev).max(0.0).sqrt();
         let phi = phi_base + (i as f32) * GOLDEN_ANGLE + (next_unit_f32(&mut rng) - 0.5) * 0.14;
@@ -1706,6 +1708,7 @@ pub struct BallisticsAuxParams<'w> {
     intel: Option<Res<'w, TacticalIntelState>>,
     map_atlas: Option<ResMut<'w, MapSurfaceAtlas>>,
     smoke_clouds: Option<ResMut<'w, SmokeClouds>>,
+    smoke_ripples: Option<ResMut<'w, crate::net_bridge::environment::PendingSmokeRipples>>,
     guided_timer: Option<ResMut<'w, GuidedUpdateTimer>>,
     ew_jammers: Option<ResMut<'w, EwJammerRegistry>>,
     uavs: Option<ResMut<'w, UavRegistry>>,
@@ -1910,6 +1913,9 @@ pub fn step_projectiles(
             });
         let pre_step_speed = proj.state.vel.length() as f32;
         let _ = step_guided_projectile(&mut proj.state, dt, active_laser_spot);
+        if let Some(ripples) = aux.smoke_ripples.as_deref_mut() {
+            ripples.push_streak(proj.state.prev_pos, proj.state.pos);
+        }
         let seg = proj.state.pos - proj.state.prev_pos;
         let seg_len = seg.length();
         if seg_len <= 1e-9 || !seg_len.is_finite() {

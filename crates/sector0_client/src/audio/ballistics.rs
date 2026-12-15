@@ -70,6 +70,7 @@ pub(crate) fn infantry_shot_range_m(weapon_kind: u8, suppressed: bool) -> f32 {
         return match weapon_kind {
             2 => 145.0, // AWM .338 suppressed
             3 => 125.0, // SVDS suppressed
+            6 => 115.0, // Shotgun 12g suppressed
             _ => 95.0,
         };
     }
@@ -78,6 +79,7 @@ pub(crate) fn infantry_shot_range_m(weapon_kind: u8, suppressed: bool) -> f32 {
         3 => 680.0, // SVDS 7.62x54R
         4 => 220.0, // Glock-17 9x19
         5 => 320.0, // Deagle .50 AE
+        6 => 560.0, // Shotgun 12g
         _ => 520.0, // AK-12 / M4A1
     }
 }
@@ -450,47 +452,82 @@ pub(super) fn play_ballistic_audio(
     }
 
     // Supersonic crack & subsonic air-whiz cues emitted by the client bullet tracker.
+    // Prefer the recorded Tarkov/Sector-0 near/mid crack & subsonic whiz clips on disk,
+    // falling back to procedural synth only if an asset file is unavailable.
     if let Some(ref mut flyby_reader) = flybys {
-    for fb in flyby_reader.read() {
-        let Some((ear, yaw)) = pose else {
-            continue;
-        };
-        let off = fb.pos - ear;
-        let pan = propagation::pan(off, yaw);
-        let max_r = if fb.supersonic { 9.0 } else { 4.2 };
-        let prox = (1.0 - (fb.closest_dist_m / max_r).clamp(0.0, 1.0)).powf(1.35);
-        let cab_mult = if seated { 0.35 } else { 1.0 };
-        let gain = (if fb.supersonic { 0.88 } else { 0.56 } * prox * cab_mult * audio.volumes.weapons)
-            .clamp(0.0, 1.0);
-        if gain < 0.02 {
-            continue;
-        }
-        let rate = if fb.caliber_mm >= 40.0 {
-            0.76
-        } else if fb.caliber_mm >= 8.0 {
-            0.92
-        } else {
-            1.06
-        };
-        let base = if fb.supersonic {
-            audio.ballistics.banks().supersonic_whip.clone()
-        } else {
-            audio.ballistics.banks().subsonic_whiz.clone()
-        };
-        let clip = base
-            .volume(Decibels(linear_gain_to_db(gain)))
-            .panning(Panning(pan))
-            .playback_rate(safe_playback_rate(rate));
-        if let Some(mgr) = audio.manager.as_mut() {
-            if let Err(err) = mgr.play(clip) {
-                metrics.last_error = Some(err.to_string());
+        const NEAR_CRACKS: [&str; 4] = [
+            "weapon/bullet_crack_near_1.ogg",
+            "weapon/bullet_crack_near_2.ogg",
+            "weapon/bullet_crack_near_3.ogg",
+            "weapon/bullet_crack_near_4.ogg",
+        ];
+        const MID_CRACKS: [&str; 4] = [
+            "weapon/bullet_crack_mid_1.ogg",
+            "weapon/bullet_crack_mid_2.ogg",
+            "weapon/bullet_crack_mid_3.ogg",
+            "weapon/bullet_crack_mid_4.ogg",
+        ];
+        const SUBSONIC_WHIZ: [&str; 3] = [
+            "weapon/bullet_whiz_subsonic_1.ogg",
+            "weapon/bullet_whiz_subsonic_2.ogg",
+            "weapon/bullet_whiz_subsonic_3.ogg",
+        ];
+        for fb in flyby_reader.read() {
+            let Some((ear, yaw)) = pose else {
+                continue;
+            };
+            let off = fb.pos - ear;
+            let pan = propagation::pan(off, yaw);
+            let max_r = if fb.supersonic { 9.5 } else { 4.8 };
+            let prox = (1.0 - (fb.closest_dist_m / max_r).clamp(0.0, 1.0)).powf(0.95);
+            let cab_mult = if seated { 0.32 } else { 1.0 };
+            let gain = (if fb.supersonic { 1.15 } else { 0.82 }
+                * (0.28 + 0.72 * prox)
+                * cab_mult
+                * audio.volumes.weapons)
+                .clamp(0.0, 1.35);
+            if gain < 0.02 {
+                continue;
+            }
+            let h = (fb.pos.x.to_bits() ^ fb.pos.z.to_bits().rotate_left(13) ^ metrics.sounds_played_total as u64) as usize;
+            let jitter = 0.94 + ((h & 0x1f) as f32 / 31.0) * 0.14;
+            let rate = if fb.caliber_mm >= 40.0 {
+                0.76 * jitter
+            } else if fb.caliber_mm >= 8.0 {
+                0.92 * jitter
+            } else {
+                1.02 * jitter
+            };
+            let clip_path = if fb.supersonic {
+                if fb.closest_dist_m <= 3.8 {
+                    NEAR_CRACKS[h % NEAR_CRACKS.len()]
+                } else {
+                    MID_CRACKS[h % MID_CRACKS.len()]
+                }
+            } else {
+                SUBSONIC_WHIZ[h % SUBSONIC_WHIZ.len()]
+            };
+            let base = load_or_cache_clip(&mut audio, clip_path, &mut metrics).unwrap_or_else(|| {
+                if fb.supersonic {
+                    audio.ballistics.banks().supersonic_whip.clone()
+                } else {
+                    audio.ballistics.banks().subsonic_whiz.clone()
+                }
+            });
+            let clip = base
+                .volume(Decibels(linear_gain_to_db(gain)))
+                .panning(Panning(pan))
+                .playback_rate(safe_playback_rate(rate));
+            if let Some(mgr) = audio.manager.as_mut() {
+                if let Err(err) = mgr.play(clip) {
+                    metrics.last_error = Some(err.to_string());
+                } else {
+                    metrics.sounds_played_total = metrics.sounds_played_total.saturating_add(1);
+                }
             } else {
                 metrics.sounds_played_total = metrics.sounds_played_total.saturating_add(1);
             }
-        } else {
-            metrics.sounds_played_total = metrics.sounds_played_total.saturating_add(1);
         }
-    }
     }
 }
 

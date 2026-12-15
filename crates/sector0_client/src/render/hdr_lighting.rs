@@ -516,21 +516,28 @@ pub(crate) fn run_hdr_lighting(
         } else {
             super::atmosphere::daylight(sky.uniform.angles[0])
         };
-        let warm = [
-            0.95 + 0.20 * (1.0 - day),
-            0.88 + 0.08 * day,
-            0.76 + 0.14 * day,
-        ];
         let clamp_f = |v: f32, lo: f32, hi: f32, fb: f32| {
             if v.is_finite() { v.clamp(lo, hi) } else { fb }
         };
-        // `mcrs` `sky_light` is a [1,1,1] lightmap scalar in daylight, NOT cool sky tint;
-        // modulate cool sky hemisphere bounce so cast shadows stay crisp and readable like Java.
-        let sky_luma = (clamp_f(sky.uniform.sky_light[0], 0.15, 1.0, 0.85)
-            + clamp_f(sky.uniform.sky_light[1], 0.15, 1.0, 0.85)
-            + clamp_f(sky.uniform.sky_light[2], 0.15, 1.0, 0.85))
+        let dusk = (4.0 * day * (1.0 - day)).clamp(0.0, 1.0);
+        let warm = [
+            0.22 + 0.78 * day + 0.14 * dusk,
+            0.28 + 0.68 * day - 0.04 * dusk,
+            0.42 + 0.46 * day - 0.14 * dusk,
+        ];
+        // Modulate cool sky hemisphere bounce by both tint luminance AND vanilla `sky_light[3]`
+        // (`SkyLightFactor`: 1.0 day -> 0.24 midnight) so night sky ambient actually darkens.
+        let sky_factor = clamp_f(sky.uniform.sky_light[3], 0.0, 1.0, day);
+        let sky_tint_luma = (clamp_f(sky.uniform.sky_light[0], 0.0, 1.0, 0.85)
+            + clamp_f(sky.uniform.sky_light[1], 0.0, 1.0, 0.85)
+            + clamp_f(sky.uniform.sky_light[2], 0.0, 1.0, 0.85))
             / 3.0;
-        let amb = [0.42 * sky_luma, 0.54 * sky_luma, 0.74 * sky_luma];
+        let sky_scale = sky_tint_luma * sky_factor.powf(1.8) * (0.14 + 0.86 * day);
+        let amb = [
+            0.34 * sky_scale + 0.012,
+            0.44 * sky_scale + 0.016,
+            0.62 * sky_scale + 0.026,
+        ];
         // `mcrs` stores sky.uniform.fog in sRGB — linearize once so distance fog matches linear sky.
         let srgb_to_lin = |c: f32| {
             let x = c.clamp(0.0, 1.0);
@@ -541,9 +548,9 @@ pub(crate) fn run_hdr_lighting(
             }
         };
         let fog = [
-            srgb_to_lin(clamp_f(sky.uniform.fog[0], 0.05, 1.0, 0.72)),
-            srgb_to_lin(clamp_f(sky.uniform.fog[1], 0.06, 1.0, 0.83)),
-            srgb_to_lin(clamp_f(sky.uniform.fog[2], 0.08, 1.0, 0.96)),
+            srgb_to_lin(clamp_f(sky.uniform.fog[0], 0.005, 1.0, 0.72)),
+            srgb_to_lin(clamp_f(sky.uniform.fog[1], 0.006, 1.0, 0.83)),
+            srgb_to_lin(clamp_f(sky.uniform.fog[2], 0.010, 1.0, 0.96)),
         ];
         (warm, amb, fog, day)
     } else {

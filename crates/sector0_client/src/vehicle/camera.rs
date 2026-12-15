@@ -303,10 +303,17 @@ pub fn override_vehicle_camera(
         let roll_blend = f64::from(roll_t * roll_t * (3.0 - 2.0 * roll_t));
         let target_pivot = hull_pivot.lerp(upright_pivot, roll_blend);
         let dt = time.delta_secs().clamp(0.0, 0.15);
+        // Lock horizontal XZ pivot directly to the sampled vehicle hull so steady driving never
+        // introduces camera-vs-hull phase lag (which visually smears/ghosts the moving silhouette),
+        // while still damping vertical Y suspension bumps smoothly at 18 Hz.
         let pivot = match ctrl.damped_orbit_pivot {
-            Some(prev) if prev.is_finite() && prev.distance_squared(target_pivot) < 64.0 => {
+            Some(prev) if prev.is_finite() && (prev.y - target_pivot.y).abs() < 8.0 => {
                 let alpha = f64::from(1.0 - (-18.0 * dt).exp());
-                prev.lerp(target_pivot, alpha)
+                DVec3::new(
+                    target_pivot.x,
+                    prev.y + (target_pivot.y - prev.y) * alpha,
+                    target_pivot.z,
+                )
             }
             _ => target_pivot,
         };
