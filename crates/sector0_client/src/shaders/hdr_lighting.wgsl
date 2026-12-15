@@ -642,10 +642,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         } else if (u.feed_horizon.y > 0.0) {
             let ray = normalize(unproject_relative(in.uv, 0.0001) - u.camera_offset_time.xyz);
             sky_lin = mix(u.fog_color_density.rgb, sky_lin, smoothstep(-0.02, 0.16, ray.y));
-        } else if (!field) {
+        } else {
+            let day_clear = clamp(u.sun_color_day.w, 0.0, 1.0) * (1.0 - clamp(u.fog_params.z, 0.0, 1.0) * 0.7);
             let luma = dot(sky_lin, vec3<f32>(0.2126, 0.7152, 0.0722));
-            if (luma > 0.85) {
-                sky_lin = sky_lin * (1.0 + (luma - 0.85) * 4.0);
+            if (luma > 0.82) {
+                let sun_boost = select(4.0, 2.8, field);
+                sky_lin = sky_lin * (1.0 + (luma - 0.82) * sun_boost);
+            }
+            if (field) {
+                sky_lin *= mix(1.0, 1.14, day_clear);
             }
         }
         if (u.moon.w > 0.001 && !strategic_map) {
@@ -715,17 +720,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         * sun_lit_gate
         * sun_shadow
         * sky_exposure
-        * mix(0.32, 1.48, day_factor);
+        * mix(0.32, 1.72, day_factor);
 
     // Hemisphere ambient with cool sky bounce and readable indoor/shaded dark-face fill.
-    let sky_bounce = mix(vec3<f32>(0.18, 0.20, 0.24), u.sky_ambient.rgb, n.y * 0.5 + 0.5);
+    let sky_bounce = mix(vec3<f32>(0.22, 0.25, 0.30), u.sky_ambient.rgb, n.y * 0.5 + 0.5);
     let shadow_cool = mix(vec3<f32>(0.84, 0.90, 1.06), vec3<f32>(1.0), sun_shadow);
     // Skin and native entity surfaces get diffuse daylight even when turned
     // away from the sun. Keep terrain, equipment, indoor and night contrast.
     let character = light_gb.a < 0.5 && light_gb.r < 0.5;
     let skin_fill = select(0.0, 0.18 * sky_light * day_factor * (1.0 - sun_lit_gate * sun_shadow), character);
-    let indoor_fill = (1.0 - sky_light) * day_factor * 0.10;
-    let ambient = (sky_bounce * shadow_cool * mix(0.32, 0.44, sky_light) * mix(0.35, 1.0, day_factor)
+    let indoor_fill = (1.0 - sky_light) * day_factor * 0.08;
+    let ambient = (sky_bounce * shadow_cool * mix(0.36, 0.56, sky_light) * mix(0.35, 1.0, day_factor)
         + vec3<f32>(indoor_fill)) * ao
         + vec3<f32>(skin_fill);
 
@@ -770,7 +775,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let cloud_cover = select(0.0, rain * day_factor, field);
     let direct = sun_direct * select(1.0, select(0.45, 0.34, field), equipment)
         * (1.0 - 0.33 * cloud_cover)
-        * (1.0 - 0.28 * bright_albedo);
+        * (1.0 - 0.32 * bright_albedo);
     let gloss = select(1.0, mix(0.18, 0.46, up_wet), paint);
     let moon = mix(vec3<f32>(1.0), vec3<f32>(0.64, 0.78, 0.98), night);
     let skylight = ambient * (1.0 + 0.34 * cloud_cover + 0.35 * night);

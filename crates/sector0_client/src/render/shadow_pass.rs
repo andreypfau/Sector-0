@@ -99,7 +99,7 @@ struct LocalShadowOccluders {
 }
 
 #[derive(Resource, Default)]
-struct ExtractedShadowState {
+pub(super) struct ExtractedShadowState {
     day_clock: Option<ClockTime>,
     clock_fraction: f32,
     focus_relative: Vec3,
@@ -898,7 +898,7 @@ fn correct_wrapped_angles(angles: &mut [f32; 4], orbit: f32) {
 
 /// mcrs refreshes ExtractedSky every frame. Patch that single copy before its
 /// GPU upload so the sky disc, post-processing, lighting and CSM agree.
-fn correct_sky_angles(extracted: Res<ExtractedShadowState>, sky: Option<ResMut<ExtractedSky>>) {
+pub(super) fn correct_sky_angles(extracted: Res<ExtractedShadowState>, sky: Option<ResMut<ExtractedSky>>) {
     let (Some(mut sky), Some(clock)) = (sky, extracted.day_clock) else {
         return;
     };

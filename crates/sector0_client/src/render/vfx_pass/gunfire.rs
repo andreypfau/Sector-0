@@ -11,7 +11,7 @@ use crate::protocol_bridge::Sector0ClientWorldState;
 use crate::render::light_cluster::{DynamicLightInput, Sector0DynamicLights};
 use crate::tactical::physics::{CasingKind, SecondaryPhysicsState};
 
-use super::{BoreWispEmitter, Particle, ParticleKind, Sector0VfxPool, rain};
+use super::{Particle, ParticleKind, Sector0VfxPool, rain};
 
 /// Shared 1P/3P muzzle-signature profile derived from weapon class + muzzle attachment.
 #[derive(Clone, Copy, Debug)]
@@ -517,42 +517,6 @@ pub(crate) fn spawn_infantry_muzzle_vfx(
     }
 }
 
-/// Queues a thin rising pixel smoke wisp from a heated small-arms or MG barrel.
-pub(crate) fn queue_hot_barrel_wisp(
-    pool: &mut Sector0VfxPool,
-    origin: [f64; 3],
-    dir: [f32; 3],
-    heat_01: f32,
-) {
-    if heat_01 < 0.35 || !origin.iter().all(|v| v.is_finite()) {
-        return;
-    }
-    let dur = (1.1 + heat_01 * 2.2).clamp(1.1, 3.3);
-    // Refresh existing non-cannon emitter near the same barrel instead of piling duplicates.
-    if let Some(existing) = pool.bore_wisps.iter_mut().find(|w| {
-        !w.is_cannon
-            && (w.pos_world[0] - origin[0]).abs() < 1.5
-            && (w.pos_world[1] - origin[1]).abs() < 1.5
-            && (w.pos_world[2] - origin[2]).abs() < 1.5
-    }) {
-        existing.pos_world = origin;
-        existing.dir = dir;
-        existing.remaining_s = dur;
-        existing.total_s = dur;
-        return;
-    }
-    if pool.bore_wisps.len() < 24 {
-        pool.bore_wisps.push(BoreWispEmitter {
-            pos_world: origin,
-            dir,
-            remaining_s: dur,
-            total_s: dur,
-            accum_s: 0.0,
-            is_cannon: false,
-        });
-    }
-}
-
 /// Spawns surface-aware cannon ground overpressure dust/snow/water wave below a firing cannon barrel.
 pub(crate) fn spawn_cannon_ground_blast(
     pool: &mut Sector0VfxPool,
@@ -997,23 +961,27 @@ pub(crate) fn emit_bullet_tracers(phys: &SecondaryPhysicsState, out: &mut Vec<Pa
 pub(crate) fn emit_vehicle_tracers(ws: &Sector0ClientWorldState, out: &mut Vec<Particle>) {
     for p in ws.projectiles.values() {
         let v = Vec3::from_array(p.vel);
-        let dir = v.normalize_or(Vec3::NEG_Z);
-        let (half_len, size, color) = if p.caliber_mm >= 115.0 {
-            (2.8, 0.125, [8.2, 4.4, 1.35])
+        let speed = v.length();
+        let dir = if speed > 1e-3 { v / speed } else { Vec3::NEG_Z };
+        let (base_half_len, size, color): (f32, f32, [f32; 3]) = if p.caliber_mm >= 115.0 {
+            (3.4, 0.145, [9.5, 5.2, 1.55])
         } else if p.caliber_mm >= 30.0 {
-            (1.95, 0.075, [7.4, 3.3, 0.88])
+            (2.25, 0.085, [8.4, 3.8, 1.0])
         } else if p.caliber_mm >= 11.0 {
-            (1.55, 0.048, [7.0, 2.7, 0.68])
+            (1.75, 0.062, [8.0, 3.4, 0.85])
         } else {
-            (1.20, 0.036, [6.4, 2.5, 0.65])
+            (1.40, 0.048, [7.6, 3.2, 0.80])
         };
+        // Avoid stretching tracer tail backward through the muzzle on the first frame after launch.
+        let traveled = speed * p.age_s;
+        let half_len = base_half_len.min((traveled * 0.45).max(0.35));
         out.push(Particle {
             pos_world: p.pos,
             vel: (dir * half_len).to_array(),
             size,
             grow_rate: 0.0,
             color_hdr: color,
-            alpha: 0.98,
+            alpha: 0.99,
             kind: ParticleKind::Tracer,
             rot_rad: 0.0,
             gravity: 0.0,
@@ -1025,7 +993,7 @@ pub(crate) fn emit_vehicle_tracers(ws: &Sector0ClientWorldState, out: &mut Vec<P
     }
 }
 
-/// Leaves a light pixel smoke ribbon behind fast heavy cannon shells and rockets in flight.
+/// Leaves a light pixel smoke ribbon behind rockets in active motor burn and heavy cannon shells in flight.
 pub(crate) fn step_projectile_trails(
     pool: &mut Sector0VfxPool,
     ws: &Sector0ClientWorldState,
@@ -1041,7 +1009,7 @@ pub(crate) fn step_projectile_trails(
         if p.caliber_mm < 35.0 || !p.pos.iter().all(|v| v.is_finite()) {
             continue;
         }
-        let is_rocket = p.caliber_mm >= 121.0 && p.flight_phase == 0 && p.age_s < 4.5;
+        let is_rocket = p.motor_burn_s > 0.0 && p.age_s < p.motor_burn_s;
         let shade = if is_rocket { 0.72 } else { 0.56 };
         let part = Particle {
             pos_world: p.pos,

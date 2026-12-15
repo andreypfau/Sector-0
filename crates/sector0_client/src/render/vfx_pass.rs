@@ -14,7 +14,7 @@ use mcrs_minecraft_client_world::joined_game::JoinedGame;
 use mcrs_minecraft_entity_visual::CameraMode;
 use mcrs_minecraft_render::sky::ExtractedSky;
 use mcrs_minecraft_render::{DEPTH_COMPARE, FrameView, WorldPass};
-use mcrs_minecraft_volume::BlockVolume;
+use mcrs_minecraft_volume::{BlockVolume, LightVolume};
 use mcrs_voxel::BlockPos;
 use sector0_data::ModuleKind;
 use sector0_data::vehicle::EngineKind;
@@ -225,7 +225,7 @@ impl Sector0VfxPool {
         self.cloud_stamp = stamp;
     }
 
-    fn next_rand(&mut self) -> f32 {
+    pub(crate) fn next_rand(&mut self) -> f32 {
         self.rng_state = self
             .rng_state
             .wrapping_mul(6364136223846793005)
@@ -233,7 +233,7 @@ impl Sector0VfxPool {
         ((self.rng_state >> 40) as f32) / ((1u32 << 24) as f32)
     }
 
-    fn rand_signed(&mut self) -> f32 {
+    pub(crate) fn rand_signed(&mut self) -> f32 {
         self.next_rand() * 2.0 - 1.0
     }
 
@@ -1435,6 +1435,7 @@ struct ParticleInstanceGpu {
 pub(crate) struct ExtractedVfx {
     config: Sector0RenderConfig,
     particles: Vec<Particle>,
+    particle_lights: Vec<u8>,
     time_sec: f32,
     rain_level: f32,
     thunder_level: f32,
@@ -1539,14 +1540,6 @@ fn consume_server_vfx_events(
                     ground,
                     Some(&mut lights),
                 );
-                if p.caliber_mm < 35.0 {
-                    let heat = {
-                        let tr = pool.vehicle_tracks.entry(p.owner_vehicle_id).or_default();
-                        tr.mg_heat_01 = (tr.mg_heat_01 + 0.14).min(1.0);
-                        tr.mg_heat_01
-                    };
-                    gunfire::queue_hot_barrel_wisp(&mut pool, p.origin, dir.to_array(), heat);
-                }
             }
             ServerMessage::WeaponShotBroadcast(shot) => {
                 let dir = Vec3::from_array(shot.velocity)
@@ -1570,12 +1563,6 @@ fn consume_server_vfx_events(
                     is_local_fp,
                     Some(&mut lights),
                 );
-                let heat = {
-                    let h = pool.shooter_heat.entry(shot.shooter_entity_id).or_insert(0.0);
-                    *h = (*h + 0.12).min(1.0);
-                    *h
-                };
-                gunfire::queue_hot_barrel_wisp(&mut pool, origin, dir, heat);
             }
             ServerMessage::ProjectileImpact(imp) => {
                 if matches!(imp.kind, ImpactKind::Ricochet | ImpactKind::NonPenetration) {
@@ -2499,6 +2486,7 @@ fn step_vfx_pool(
 
 fn extract_vfx(main: Res<MainWorld>, mut extracted: ResMut<ExtractedVfx>) {
     extracted.particles.clear();
+    extracted.particle_lights.clear();
     if let Some(cfg) = main.get_resource::<Sector0RenderConfig>() {
         extracted.config = *cfg;
     }
@@ -2524,6 +2512,32 @@ fn extract_vfx(main: Res<MainWorld>, mut extracted: ResMut<ExtractedVfx>) {
     }
     // Ambient weather only borrows unused capacity after gameplay particles.
     rain::emit(&main, &mut extracted);
+    // Sample packed local voxel (block << 4 | sky) lighting for non-emissive particles so impact
+    // dust, smoke, blood mist, and debris match dark rooms and torchlight instead of self-glowing.
+    let columns = main.get_resource::<ColumnStore>();
+    let ex = &mut *extracted;
+    ex.particle_lights.reserve(ex.particles.len());
+    for p in &ex.particles {
+        let light = match p.kind {
+            ParticleKind::Smoke
+            | ParticleKind::VoxelClod
+            | ParticleKind::Rain
+            | ParticleKind::Splash
+            | ParticleKind::Ripple
+            | ParticleKind::Snow => columns
+                .and_then(|c| {
+                    c.light(BlockPos::new(
+                        p.pos_world[0].floor() as i32,
+                        p.pos_world[1].floor() as i32,
+                        p.pos_world[2].floor() as i32,
+                    ))
+                    .ok()
+                })
+                .unwrap_or(0x0F),
+            _ => 0xFF,
+        };
+        ex.particle_lights.push(light);
+    }
     if let Some(probe) = main.get_resource::<crate::qa_bridge::weather::WeatherProbe>() {
         probe.publish(&extracted.particles, extracted.particles.capacity());
     }
@@ -2710,7 +2724,7 @@ pub(crate) fn run_vfx_pass(
     let daylight = sky.as_deref().map_or(1., |sky| {
         super::atmosphere::field_daylight(sky.uniform.angles[0], sky.uniform.sky_light[3])
     });
-    for p in extracted.particles.iter().take(MAX_PARTICLES) {
+    for (idx, p) in extracted.particles.iter().take(MAX_PARTICLES).enumerate() {
         let rel = Vec3::new(
             (p.pos_world[0] - f64::from(cam_sec.x) * 16.0) as f32,
             (p.pos_world[1] - f64::from(cam_sec.y) * 16.0) as f32,
@@ -2806,27 +2820,35 @@ pub(crate) fn run_vfx_pass(
         } else {
             1.0
         };
-        let tint = match p.kind {
-            ParticleKind::Snow => {
-                // Keep moonlit snowflakes softly silvery at night so they never read as dark ash over snow.
-                (0.24 + 0.76 * daylight) * if flir_active { 0.18 } else { 1. }
+        let packed_light = extracted.particle_lights.get(idx).copied().unwrap_or(0x0F);
+        let sky_l = (f32::from(packed_light & 0x0F) / 15.0).powf(1.35);
+        let blk_l = (f32::from(packed_light >> 4) / 15.0).powf(1.7);
+        let voxel_rgb = |day_floor: f32, flir_mult: f32| -> [f32; 3] {
+            if flir_active {
+                return [flir_mult; 3];
             }
+            let sky_lit = sky_l * (day_floor + (1.0 - day_floor) * daylight);
+            [
+                (sky_lit * 0.96 + blk_l * 1.12 + 0.025).min(1.35),
+                (sky_lit * 0.99 + blk_l * 0.84 + 0.025).min(1.30),
+                (sky_lit * 1.06 + blk_l * 0.52 + 0.030).min(1.30),
+            ]
+        };
+        let tint_rgb = match p.kind {
+            ParticleKind::Snow => voxel_rgb(0.24, 0.18),
             ParticleKind::Rain | ParticleKind::Ripple | ParticleKind::Splash => {
-                // Keep raindrops & splashes legible in moonlit night storms without glowing white.
-                (0.16 + 0.84 * daylight) * if flir_active { 0.18 } else { 1. }
+                voxel_rgb(0.16, 0.18)
             }
-            ParticleKind::VoxelClod => {
-                // Keep tumbled shell casings and dirt chips grounded at night instead of self-lit.
-                (0.22 + 0.78 * daylight) * if flir_active { 0.35 } else { 1. }
-            }
-            _ => 1.,
+            ParticleKind::VoxelClod => voxel_rgb(0.18, 0.35),
+            ParticleKind::Smoke => voxel_rgb(0.14, 1.0),
+            _ => [1.0, 1.0, 1.0],
         };
         let inst = ParticleInstanceGpu {
             pos_size: [rel.x, rel.y, rel.z, p.size],
             color_alpha: [
-                p.color_hdr[0] * tint,
-                p.color_hdr[1] * tint,
-                p.color_hdr[2] * tint,
+                p.color_hdr[0] * tint_rgb[0],
+                p.color_hdr[1] * tint_rgb[1],
+                p.color_hdr[2] * tint_rgb[2],
                 (p.alpha * fade * flir_alpha_scale).clamp(0.0, 1.0),
             ],
             meta: [
@@ -2889,10 +2911,18 @@ pub(crate) fn run_vfx_pass(
         let clamp_f = |v: f32, lo: f32, hi: f32, fb: f32| {
             if v.is_finite() { v.clamp(lo, hi) } else { fb }
         };
+        let srgb_to_lin = |c: f32| {
+            let x = c.clamp(0.0, 1.0);
+            if x <= 0.04045 {
+                x / 12.92
+            } else {
+                ((x + 0.055) / 1.055).powf(2.4)
+            }
+        };
         let base = [
-            clamp_f(sky.uniform.fog[0], 0.05, 1.0, 0.52),
-            clamp_f(sky.uniform.fog[1], 0.06, 1.0, 0.68),
-            clamp_f(sky.uniform.fog[2], 0.08, 1.0, 0.86),
+            srgb_to_lin(clamp_f(sky.uniform.fog[0], 0.05, 1.0, 0.72)),
+            srgb_to_lin(clamp_f(sky.uniform.fog[1], 0.06, 1.0, 0.83)),
+            srgb_to_lin(clamp_f(sky.uniform.fog[2], 0.08, 1.0, 0.96)),
         ];
         let haze = extracted.combat_haze.clamp(0.0, 1.0) * 0.55;
         [

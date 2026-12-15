@@ -1060,25 +1060,39 @@ pub(super) fn run_post_chain(
         (Vec3::ZERO, 1.0)
     };
 
+    let unproj = |ndc_x: f32, ndc_y: f32| -> Vec3 {
+        let p = rel_from_clip * Vec4::new(ndc_x, ndc_y, 0.5, 1.0);
+        p.truncate() / p.w.abs().max(1e-5) * p.w.signum()
+    };
+    let center_pt = unproj(0.0, 0.0);
+    let cam_fwd = (center_pt - cam_off).normalize_or(Vec3::NEG_Z);
+    let cam_right = (unproj(0.5, 0.0) - center_pt).normalize_or(Vec3::X);
+
     let sun_clip = clip_from_rel * sun_dir.extend(0.);
+    let sun_fwd_dot = cam_fwd.dot(sun_dir);
     let mut sun_screen_dir = [0.; 4];
     let mut sun_shape = [0.; 4];
     if plan.enable_godrays
         && plan.use_hdr_pipeline
         && !strategic_map
-        && sun_clip.w > 0.01
+        && sun_clip.w > 0.02
+        && sun_fwd_dot > 0.08
         && atlas.is_some()
     {
         let ndc = sun_clip.truncate() / sun_clip.w;
-        let uv = [ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5];
+        let uv = [
+            (ndc.x * 0.5 + 0.5).clamp(-0.85, 1.85),
+            (0.5 - ndc.y * 0.5).clamp(-0.85, 1.85),
+        ];
         let energy = shafts::strength(
             uv,
+            sun_fwd_dot,
             sun_dir.y,
             extracted.atm.rain_level,
             extracted.atm.wetness,
         );
         sun_screen_dir = [uv[0], uv[1], energy, sun_dir.y];
-        let scale = 0.0375 / sun_clip.w;
+        let scale = 0.0375 / sun_clip.w.max(0.12);
         sun_shape = [
             clip_from_rel.row(0).truncate().length() * scale,
             clip_from_rel.row(1).truncate().length() * scale,
@@ -1087,7 +1101,7 @@ pub(super) fn run_post_chain(
             } else {
                 0.
             },
-            0.,
+            sun_fwd_dot.clamp(0.0, 1.0),
         ];
     }
 
@@ -1118,13 +1132,6 @@ pub(super) fn run_post_chain(
         OpticsMode::Nvg => 3u32,
     };
 
-    let unproj = |ndc_x: f32, ndc_y: f32| -> Vec3 {
-        let p = rel_from_clip * Vec4::new(ndc_x, ndc_y, 0.5, 1.0);
-        p.truncate() / p.w.abs().max(1e-5) * p.w.signum()
-    };
-    let center_pt = unproj(0.0, 0.0);
-    let cam_fwd = (center_pt - cam_off).normalize_or(Vec3::NEG_Z);
-    let cam_right = (unproj(0.5, 0.0) - center_pt).normalize_or(Vec3::X);
     let (wind_screen_x, headwind_01) = project_blizzard_wind(cam_fwd, cam_right);
     let blizzard_uniform = if optics_code == 0 && !strategic_map && extracted.feed[0] < 0.5 {
         let [gust, frost] = extracted.blizzard_face;

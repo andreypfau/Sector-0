@@ -289,24 +289,24 @@ fn field_tonemap(rgb: vec3<f32>, uv: vec2<f32>, fg_mode: u32) -> vec3<f32> {
     }
     if (fg_mode == 1u) {
         // Match surrounding world exposure (day/night + rain) without corner vignetting.
-        let exposure = mix(0.64, 0.72, day) - 0.06 * rain * day;
+        let exposure = mix(0.68, 0.96, day) - 0.10 * rain * day;
         let lit = aces_tonemap(rgb * exposure);
         let neutral = 1.0 - smoothstep(0.03, 0.14, max(lit.r, max(lit.g, lit.b)) - min(lit.r, min(lit.g, lit.b)));
-        return mix(vec3<f32>(dot(lit, luma_weights)), lit, 0.86 - 0.23 * neutral * day);
+        return mix(vec3<f32>(dot(lit, luma_weights)), lit, 0.92 - 0.14 * neutral * day);
     }
 
     let centered = (uv - vec2<f32>(0.5)) * vec2<f32>(1.5, 1.0);
-    let vig = 1.0 - 0.14 * dot(centered, centered);
+    let vig = 1.0 - 0.08 * dot(centered, centered);
     let y = dot(rgb, luma_weights);
-    // Restrain vivid yellow-green biome tints without flattening stone or skin.
-    let green = smoothstep(0.02, 0.31, (rgb.g - max(rgb.r, rgb.b)) / (y + 0.04));
-    let blue = smoothstep(0.02, 0.27, rgb.b - max(rgb.g, rgb.r));
-    let sat = mix(0.70, 0.79, day) - 0.16 * green - 0.15 * blue - 0.09 * rain;
+    // Preserve clear daytime blue sky and lively daylight while restraining neon clipping.
+    let green = smoothstep(0.04, 0.35, (rgb.g - max(rgb.r, rgb.b)) / (y + 0.04));
+    let blue = smoothstep(0.04, 0.32, rgb.b - max(rgb.g, rgb.r));
+    let sat = mix(0.80, 0.98, day) - 0.06 * green - 0.04 * blue - 0.10 * rain;
     let muted = mix(vec3<f32>(y), rgb, sat);
-    let tint = mix(vec3<f32>(0.86, 0.96, 1.07), vec3<f32>(1.02, 1.0, 0.94), day);
-    let shade = 1.0 - smoothstep(0.015, 0.16, y);
-    let balance = mix(tint, vec3<f32>(0.90, 1.0, 1.08), max(rain * 0.54, shade));
-    let exposure = mix(0.55, 0.61, day) + 0.28 * shade - 0.055 * rain * day;
+    let tint = mix(vec3<f32>(0.88, 0.96, 1.07), vec3<f32>(1.01, 1.0, 0.97), day);
+    let shade = 1.0 - smoothstep(0.015, 0.15, y);
+    let balance = mix(tint, vec3<f32>(0.92, 1.0, 1.06), max(rain * 0.45, shade * 0.65));
+    let exposure = mix(0.60, 0.94, day) + 0.16 * shade - 0.10 * rain * day;
     let mapped = aces_tonemap(muted * balance * (exposure * vig));
     // Very slight cool lift in shadows keeps pixel detail at the foot of the curve.
     return mapped + vec3<f32>(0.0016, 0.0026, 0.0038) * (1.0 - mapped);
@@ -467,14 +467,32 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // 5. Status FX chain: concussion -> weapon_fx -> medical_fx -> uav_signal (strict order).
     let conc = u.status_fx.x;
     if (conc > 0.001) {
+        let t_c = u.camera_world_y_time.z;
+        let wobble = vec2<f32>(sin(t_c * 2.1) * 0.0045, cos(t_c * 1.65) * 0.0035) * conc;
+        let c_uv = clamp(sample_uv + wobble, vec2<f32>(0.0), vec2<f32>(1.0));
         let dir = in.uv - vec2<f32>(0.5, 0.5);
-        let r = textureSampleLevel(scene_tex, linear_sampler, clamp(sample_uv + dir * (0.014 * conc), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).r;
-        let g = textureSampleLevel(scene_tex, linear_sampler, sample_uv, 0.0).g;
-        let b = textureSampleLevel(scene_tex, linear_sampler, clamp(sample_uv - dir * (0.014 * conc), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).b;
+        let rad_c = length(dir * vec2<f32>(1.35, 1.0));
         if (optics == 0u) {
-            let ca_delta = vec3<f32>(r - g, 0.0, b - g) * clamp(conc * 0.55, 0.0, 0.75);
-            color = max(color + ca_delta, vec3<f32>(0.0));
+            // Double-vision diplopia ghosting + radial peripheral blur + subtle chromatic split.
+            let ghost_off = vec2<f32>(0.011 * conc * sin(t_c * 1.3 + 0.5), 0.005 * conc);
+            let ghost_a = textureSampleLevel(scene_tex, linear_sampler, clamp(c_uv + ghost_off, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
+            let ghost_b = textureSampleLevel(scene_tex, linear_sampler, clamp(c_uv - ghost_off, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
+            let blur_r = clamp(rad_c * 0.016 * conc, 0.0, 0.022);
+            let blur_out = textureSampleLevel(scene_tex, linear_sampler, clamp(c_uv + dir * blur_r, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
+            let blur_in = textureSampleLevel(scene_tex, linear_sampler, clamp(c_uv - dir * blur_r, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
+            let diplopia = mix(color, (ghost_a + ghost_b) * 0.5, clamp(conc * 0.34, 0.0, 0.34));
+            let radial = mix(diplopia, (blur_out + blur_in) * 0.5, clamp(rad_c * conc * 0.55, 0.0, 0.50));
+            let r = textureSampleLevel(scene_tex, linear_sampler, clamp(c_uv + dir * (0.010 * conc), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).r;
+            let g = radial.g;
+            let b = textureSampleLevel(scene_tex, linear_sampler, clamp(c_uv - dir * (0.010 * conc), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).b;
+            let ca_delta = vec3<f32>(r - g, 0.0, b - g) * clamp(conc * 0.38, 0.0, 0.45);
+            color = max(radial + ca_delta, vec3<f32>(0.0));
         }
+        // Ear-ringing desaturation + dark peripheral tunnel vignette (Java s0_concussion.fsh parity).
+        let c_luma = dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
+        color = mix(color, vec3<f32>(c_luma), clamp(conc * 0.48, 0.0, 0.52));
+        let tunnel = 1.0 - smoothstep(0.38, 1.05, rad_c) * clamp(conc * 0.62, 0.0, 0.62);
+        color *= tunnel;
         color = mix(color, vec3<f32>(0.22, 0.20, 0.17), u.weather_combat.z * 0.35);
     }
 

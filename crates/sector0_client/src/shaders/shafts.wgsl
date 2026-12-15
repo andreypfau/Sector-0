@@ -50,20 +50,33 @@ fn pixel(uv: vec2<f32>) -> vec2<i32> {
 @fragment
 fn fs_disc(in: VsOut) -> @location(0) f32 {
     var total = 0.0;
+    var inside = 0.0;
     // 11x11 grid covers the same solar disc aperture 8x faster than 31x31 on a single thread.
+    // Ignore out-of-viewport samples so turning slightly away from the sun never clamps onto
+    // an arbitrary border wall and pops shafts on/off.
     for (var y = -5; y <= 5; y++) {
         for (var x = -5; x <= 5; x++) {
             let at = u.sun_screen_dir.xy + vec2<f32>(f32(x), f32(y)) * (u.sun_shape.xy * 0.18);
-            let xy = pixel(at);
-            if (textureLoad(depth_tex, xy, 0) <= 0.000001) {
-                let col = textureLoad(source_tex, xy, 0);
-                let radiance = dot(col.rgb, vec3<f32>(0.21, 0.72, 0.07));
-                let trans = select(clamp(col.a, 0.0, 1.0), 0.0, col.a >= 2.0);
-                total += (0.12 + 0.88 * smoothstep(0.35, 1.1, radiance)) * trans;
+            if (at.x >= 0.0 && at.x <= 1.0 && at.y >= 0.0 && at.y <= 1.0) {
+                inside += 1.0;
+                let xy = pixel(at);
+                if (textureLoad(depth_tex, xy, 0) <= 0.000001) {
+                    let col = textureLoad(source_tex, xy, 0);
+                    let radiance = dot(col.rgb, vec3<f32>(0.21, 0.72, 0.07));
+                    let trans = select(clamp(col.a, 0.0, 1.0), 0.0, col.a >= 2.0);
+                    total += (0.18 + 0.82 * smoothstep(0.35, 1.1, radiance)) * trans;
+                }
             }
         }
     }
-    return total / 121.0;
+    let measured = select(0.58, total / max(inside, 1.0), inside > 0.5);
+    let edge = min(
+        min(u.sun_screen_dir.x, 1.0 - u.sun_screen_dir.x),
+        min(u.sun_screen_dir.y, 1.0 - u.sun_screen_dir.y),
+    );
+    let on_screen = smoothstep(-0.08, 0.08, edge);
+    // Smoothly transition off-screen disc visibility to a soft sky-scattering floor instead of snapping.
+    return mix(0.58 * u.sun_shape.w, measured, on_screen);
 }
 
 fn sky_coverage(uv: vec2<f32>) -> f32 {
@@ -82,11 +95,18 @@ fn ign_shaft(px: vec2<f32>) -> f32 {
 
 fn projected_beam(uv: vec2<f32>, to_sun: vec2<f32>, jitter: f32) -> f32 {
     var energy = 0.0;
+    var weight_sum = 0.0;
     for (var i = 0; i < 10; i++) {
         let t = (f32(i) + jitter) / 10.0;
-        energy += sky_coverage(uv + to_sun * (t * 0.93)) * (1.4 - 0.8*t);
+        let p = uv + to_sun * (t * 0.93);
+        let w = 1.4 - 0.8 * t;
+        // Treat samples outside the screen softly as open sky rather than border-clamped walls.
+        let in_screen = p.x >= 0.0 && p.x <= 1.0 && p.y >= 0.0 && p.y <= 1.0;
+        let sky = select(0.45, sky_coverage(p), in_screen);
+        energy += sky * w;
+        weight_sum += w;
     }
-    return energy / 10.0;
+    return energy / max(weight_sum, 1.0);
 }
 
 // Integrate only the air between the eye and the first visible surface.
@@ -120,13 +140,17 @@ fn scattered(uv: vec2<f32>, jitter: f32) -> f32 {
 fn fs_main(in: VsOut) -> @location(0) f32 {
     let to_sun = u.sun_screen_dir.xy - in.uv;
     let dims = vec2<f32>(textureDimensions(depth_tex));
-    let radius = length(to_sun * vec2<f32>(dims.x/dims.y,1.0));
-    let gate = textureLoad(source_tex, vec2<i32>(0), 0).r * exp(-2.9 * radius);
-    if (gate < 0.001) { return 0.0; }
+    let radius = length(to_sun * vec2<f32>(dims.x / dims.y, 1.0));
+    let disc_vis = textureLoad(source_tex, vec2<i32>(0), 0).r;
+    let radial_gate = disc_vis * exp(-1.75 * radius);
+    let csm_enabled = u.sun_shape.z > 0.5 && atlas.sun_dir_enabled.w > 0.5 && atlas.sun_splits.z > 0.5;
+    let csm_gate = select(0.0, 0.55 * u.sun_shape.w * exp(-0.85 * radius), csm_enabled);
+    if (max(radial_gate, csm_gate) < 0.001) { return 0.0; }
     let jitter = ign_shaft(in.pos.xy);
-    var beam = projected_beam(in.uv, to_sun, jitter);
-    if (u.sun_shape.z > 0.5 && atlas.sun_dir_enabled.w > 0.5 && atlas.sun_splits.z > 0.5) {
-        beam = mix(beam, scattered(in.uv, jitter), 0.72);
+    let proj = radial_gate * projected_beam(in.uv, to_sun, jitter);
+    if (csm_enabled) {
+        let vol = max(radial_gate, csm_gate) * scattered(in.uv, jitter);
+        return mix(proj, vol, 0.72);
     }
-    return gate * beam;
+    return proj;
 }

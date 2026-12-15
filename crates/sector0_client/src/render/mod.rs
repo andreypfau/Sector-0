@@ -4,6 +4,7 @@ pub mod decal_pass;
 pub mod depth_copy;
 mod foliage;
 pub mod geo_gbuffer;
+pub mod glass_pass;
 pub mod gpu_timers;
 pub mod hdr_lighting;
 pub mod hud_2d;
@@ -27,6 +28,7 @@ use self::config::Sector0RenderConfig;
 use self::decal_pass::Sector0DecalPassPlugin;
 use self::depth_copy::Sector0DepthCopyPlugin;
 use self::geo_gbuffer::Sector0GeoGBufferPlugin;
+use self::glass_pass::Sector0GlassRenderPlugin;
 use self::hdr_lighting::Sector0HdrLightingPlugin;
 use self::hud_2d::Sector0Hud2dPlugin;
 use self::light_cluster::Sector0LightClusterPlugin;
@@ -72,7 +74,7 @@ impl Plugin for Sector0GraphicsPlugin {
             Sector0ShadowPassPlugin,
             Sector0HdrLightingPlugin,
             Sector0DecalPassPlugin,
-            Sector0WaterRenderPlugin,
+            (Sector0WaterRenderPlugin, Sector0GlassRenderPlugin),
             (Sector0VfxPassPlugin, smoke::SmokePlugin),
             Sector0ViewmodelPlugin,
             Sector0PostChainPlugin,
@@ -148,6 +150,8 @@ mod tests {
             ("viewmodel", include_str!("../shaders/viewmodel.wgsl")),
             ("post", post),
             ("shafts", include_str!("../shaders/shafts.wgsl")),
+            ("decal", include_str!("../shaders/decal.wgsl")),
+            ("glass", include_str!("../shaders/glass_surface.wgsl")),
         ] {
             let module = wgpu::naga::front::wgsl::parse_str(source)
                 .unwrap_or_else(|e| panic!("{name} shader\n{}", e.emit_to_string(source)));

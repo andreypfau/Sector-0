@@ -3,8 +3,14 @@
 use crate::render::shadow_pass::ShadowAtlasGpu;
 use bevy::prelude::UVec2;
 
-pub(super) fn strength(uv: [f32; 2], elevation: f32, rain: f32, wet: f32) -> f32 {
-    if ![uv[0], uv[1], elevation, rain, wet]
+pub(super) fn strength(
+    uv: [f32; 2],
+    forward_dot: f32,
+    elevation: f32,
+    rain: f32,
+    wet: f32,
+) -> f32 {
+    if ![uv[0], uv[1], forward_dot, elevation, rain, wet]
         .iter()
         .all(|n| n.is_finite())
     {
@@ -14,10 +20,13 @@ pub(super) fn strength(uv: [f32; 2], elevation: f32, rain: f32, wet: f32) -> f32
         let a = v.clamp(0., 1.);
         a * a * (3. - 2. * a)
     };
+    // Smooth angular + wide off-screen UV falloff matching Java Sector0AtmosphereBridge
+    // (never snaps to 0 the moment the sun disc leaves the viewport border).
     let edge = uv.into_iter().map(|x| x.min(1. - x)).fold(1., f32::min);
-    smooth(edge / 0.09)
+    let view_falloff = smooth((forward_dot - 0.08) / 0.54) * smooth((edge + 0.78) / 0.90);
+    view_falloff
         * smooth(elevation / 0.16)
-        * (1. - 0.65 * smooth(elevation))
+        * (1. - 0.55 * smooth(elevation))
         * (1. + 0.34 * wet.clamp(0., 1.))
         * (1. - 0.94 * smooth(rain))
 }
@@ -210,15 +219,18 @@ mod tests {
 
     #[test]
     fn only_a_visible_sun_can_supply_shafts() {
-        let light = |u, h, r, w| strength([u, 0.5], h, r, w);
-        assert!(light(0.5, 0.4, 0., 0.) > 0.5);
-        assert_eq!(light(0.5, -0.1, 0., 0.), 0.);
-        assert_eq!(light(-0.2, 0.6, 0., 0.), 0.);
-        assert!(light(0.5, 0.4, 0., 1.) > light(0.5, 0.4, 0., 0.));
-        assert!(light(0.5, 0.4, 0.75, 1.) < light(0.5, 0.4, 0., 0.));
-        assert!(light(0.5, 0.4, 0., 0.) > light(0.5, 1., 0., 0.));
-        assert!(light(0.01, 0.4, 0., 0.) < light(0.09, 0.4, 0., 0.));
-        assert_eq!(light(f32::NAN, 0.4, 0., 0.), 0.);
+        let light = |u, fdot, h, r, w| strength([u, 0.5], fdot, h, r, w);
+        assert!(light(0.5, 0.95, 0.4, 0., 0.) > 0.5);
+        assert_eq!(light(0.5, 0.95, -0.1, 0., 0.), 0.);
+        // Slightly off-screen sun must fade smoothly instead of snapping to zero at the border.
+        assert!(light(-0.2, 0.65, 0.4, 0., 0.) > 0.1);
+        assert!(light(-0.2, 0.65, 0.4, 0., 0.) < light(0.5, 0.95, 0.4, 0., 0.));
+        assert_eq!(light(-0.2, 0.0, 0.6, 0., 0.), 0.);
+        assert!(light(0.5, 0.95, 0.4, 0., 1.) > light(0.5, 0.95, 0.4, 0., 0.));
+        assert!(light(0.5, 0.95, 0.4, 0.75, 1.) < light(0.5, 0.95, 0.4, 0., 0.));
+        assert!(light(0.5, 0.95, 0.4, 0., 0.) > light(0.5, 0.95, 1., 0., 0.));
+        assert!(light(0.01, 0.7, 0.4, 0., 0.) < light(0.5, 0.95, 0.4, 0., 0.));
+        assert_eq!(light(f32::NAN, 0.95, 0.4, 0., 0.), 0.);
     }
 
     #[test]

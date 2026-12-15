@@ -641,6 +641,16 @@ fn create_decal_pipeline(device: &wgpu::Device, queue: &wgpu::Queue) -> DecalGpu
                 },
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
         ],
     });
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -748,6 +758,7 @@ fn run_decal_pass(
     extracted: Res<ExtractedDecals>,
     frame: Option<Res<DeferredFrame>>,
     frame_view: Option<Res<FrameView>>,
+    sky: Option<Res<mcrs_minecraft_render::sky::ExtractedSky>>,
     depth_copy: Option<Res<Sector0DepthCopy>>,
     hdr_target: Option<Res<Sector0HdrTarget>>,
     device: Res<RenderDevice>,
@@ -832,11 +843,19 @@ fn run_decal_pass(
         return;
     }
 
+    let day_factor = sky.as_deref().map_or(1.0, |s| {
+        super::atmosphere::field_daylight(s.uniform.angles[0], s.uniform.sky_light[3])
+    });
     let clip_from_rel = Mat4::from_cols_array(&frame_view.clip_from_relative.to_cols_array());
     let u = DecalFrameUniforms {
         clip_from_relative: clip_from_rel.to_cols_array_2d(),
         relative_from_clip: clip_from_rel.inverse().to_cols_array_2d(),
-        viewport: [hdr_target.size.x as f32, hdr_target.size.y as f32, 0.0, 0.0],
+        viewport: [
+            hdr_target.size.x as f32,
+            hdr_target.size.y as f32,
+            day_factor,
+            0.0,
+        ],
     };
     queue.write_buffer(&pipe.uniform_buf, 0, bytemuck::bytes_of(&u));
 
@@ -859,6 +878,10 @@ fn run_decal_pass(
             wgpu::BindGroupEntry {
                 binding: 3,
                 resource: wgpu::BindingResource::TextureView(&frame.targets[1]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(&frame.targets[2]),
             },
         ],
     });

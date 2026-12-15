@@ -216,7 +216,12 @@ impl Plugin for Sector0HdrLightingPlugin {
         };
         render_app
             .init_resource::<ExtractedHdrEnv>()
-            .add_systems(Render, prepare_night_sky.before(RenderSystems::Prepare))
+            .add_systems(
+                Render,
+                prepare_night_sky
+                    .after(super::shadow_pass::correct_sky_angles)
+                    .before(RenderSystems::Prepare),
+            )
             .add_systems(ExtractSchedule, extract_hdr_env)
             .add_systems(
                 Core3d,
@@ -525,11 +530,20 @@ pub(crate) fn run_hdr_lighting(
             + clamp_f(sky.uniform.sky_light[1], 0.15, 1.0, 0.85)
             + clamp_f(sky.uniform.sky_light[2], 0.15, 1.0, 0.85))
             / 3.0;
-        let amb = [0.30 * sky_luma, 0.42 * sky_luma, 0.62 * sky_luma];
+        let amb = [0.42 * sky_luma, 0.54 * sky_luma, 0.74 * sky_luma];
+        // `mcrs` stores sky.uniform.fog in sRGB — linearize once so distance fog matches linear sky.
+        let srgb_to_lin = |c: f32| {
+            let x = c.clamp(0.0, 1.0);
+            if x <= 0.04045 {
+                x / 12.92
+            } else {
+                ((x + 0.055) / 1.055).powf(2.4)
+            }
+        };
         let fog = [
-            clamp_f(sky.uniform.fog[0], 0.05, 1.0, 0.52),
-            clamp_f(sky.uniform.fog[1], 0.06, 1.0, 0.68),
-            clamp_f(sky.uniform.fog[2], 0.08, 1.0, 0.86),
+            srgb_to_lin(clamp_f(sky.uniform.fog[0], 0.05, 1.0, 0.72)),
+            srgb_to_lin(clamp_f(sky.uniform.fog[1], 0.06, 1.0, 0.83)),
+            srgb_to_lin(clamp_f(sky.uniform.fog[2], 0.08, 1.0, 0.96)),
         ];
         (warm, amb, fog, day)
     } else {

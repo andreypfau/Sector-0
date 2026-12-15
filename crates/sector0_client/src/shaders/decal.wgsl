@@ -17,6 +17,7 @@ struct DecalInstanceGpu {
 @group(0) @binding(1) var<storage, read> decals: array<DecalInstanceGpu>;
 @group(0) @binding(2) var depth_tex: texture_depth_2d;
 @group(0) @binding(3) var normal_tex: texture_2d<f32>;
+@group(0) @binding(4) var light_tex: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -101,10 +102,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let bore = 0.34 + (n - 0.5) * 0.10;
         mask = step(r, outer);
         if (r > bore) {
-            color = mix(color * 2.3 + vec3<f32>(0.08, 0.075, 0.068), vec3<f32>(0.24, 0.22, 0.19), 0.55);
+            color = color * 2.15 + vec3<f32>(0.045, 0.042, 0.038);
             mask = mask * select(0.68, 0.92, r < bore + 0.16);
         } else {
-            color = color * 0.45;
+            color = color * 0.42;
         }
     } else if (kind == 4u) {
         // ArmorHitDecal: dark punched core + raised bright metallic burr & scorched pixel halo.
@@ -146,5 +147,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (alpha < 0.04) {
         discard;
     }
-    return vec4<f32>(color, alpha);
+    // Shade decals with the surface G-buffer lightmap so bullet holes & armor hits blend naturally in dark rooms.
+    let light_gb = textureLoad(light_tex, px, 0);
+    let block_l = clamp(light_gb.g / 240.0, 0.0, 1.0);
+    let sky_l = clamp(light_gb.b / 240.0, 0.0, 1.0);
+    let day = clamp(u.viewport.z, 0.0, 1.0);
+    let lit = vec3<f32>(0.025)
+        + vec3<f32>(0.96, 0.99, 1.05) * pow(sky_l, 1.35) * mix(0.16, 1.05, day)
+        + vec3<f32>(1.12, 0.84, 0.52) * pow(block_l, 1.7) * 0.95;
+    return vec4<f32>(color * min(lit, vec3<f32>(1.35)), alpha);
 }
