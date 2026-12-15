@@ -94,7 +94,8 @@ pub(super) struct Pace {
 }
 
 impl Pace {
-    fn contact(&mut self, pos: DVec3, phase: f32, enabled: bool) -> bool {
+    fn contact(&mut self, pos: DVec3, phase: f32, enabled: bool, sprint: f32) -> bool {
+        let phase = phase + sector0_medical::body_pose::gait::touchdown(sprint);
         self.seen = true;
         if !enabled || !pos.is_finite() || !phase.is_finite() {
             self.previous = None;
@@ -106,9 +107,7 @@ impl Pace {
         // Touchdown precedes full weight transfer. A phase wrap is one
         // contact, never a burst of missed sounds after a long frame.
         let advance = (phase - before).rem_euclid(TAU);
-        pos.distance_squared(last) < 1.44
-            && advance < PI
-            && (before + sector0_medical::body_pose::gait::TOUCHDOWN).rem_euclid(PI) + advance >= PI
+        pos.distance_squared(last) < 1.44 && advance < PI && before.rem_euclid(PI) + advance >= PI
     }
 
     fn pick(&mut self, surface: Surface, prone: bool, seed: u32) -> Option<&'static str> {
@@ -144,7 +143,7 @@ pub(super) fn emit(
     let seed = time.elapsed().subsec_nanos();
     let mut visit = |id, feet: DVec3, phase, enabled, sprint: f32, stance| {
         let walker = walkers.entry(id).or_default();
-        if !walker.contact(feet, phase, enabled)
+        if !walker.contact(feet, phase, enabled, sprint)
             || world
                 .player_medical
                 .get(&id)
@@ -230,17 +229,38 @@ mod tests {
                         DVec3::X * f64::from(t * 4.3),
                         (t * crate::infantry::camera::stride_rate(4.3, 0.)).rem_euclid(TAU),
                         true,
+                        0.,
                     )
                 })
                 .count();
-            assert_eq!(hits, 11);
-            assert!(!pace.contact(DVec3::ZERO, 0., true));
-            assert!(!pace.contact(DVec3::ZERO, 2.6, true));
-            assert!(!pace.contact(DVec3::ZERO, 2.7, false));
-            assert!(!pace.contact(DVec3::ZERO, 2.8, true));
+            assert_eq!(hits, 16);
+            assert!(!pace.contact(DVec3::ZERO, 0., true, 0.));
+            assert!(!pace.contact(DVec3::ZERO, 1.56, true, 0.));
+            assert!(!pace.contact(DVec3::ZERO, 1.57, false, 0.));
+            assert!(!pace.contact(DVec3::ZERO, 1.58, true, 0.));
             for _ in 0..hz {
-                assert!(!pace.contact(DVec3::ZERO, 2.8, true));
+                assert!(!pace.contact(DVec3::ZERO, 1.58, true, 0.));
             }
+        }
+    }
+
+    #[test]
+    fn running_contact_precedes_the_support_midpoint_and_ignores_stops() {
+        let mut pace = Pace::default();
+        for hz in [30, 60, 144] {
+            pace.previous = None;
+            let mut steps = 0;
+            for frame in 0..=hz * 4 {
+                let t = frame as f32 / hz as f32;
+                let travel = t * 5.61;
+                let phase = (travel * std::f32::consts::PI / 1.32).rem_euclid(TAU);
+                if pace.contact(DVec3::X * f64::from(travel), phase, true, 1.) {
+                    steps += 1;
+                    let since = travel - (steps as f32 - 0.33) * 1.32;
+                    assert!(since >= -0.001 && since <= 5.61 / hz as f32 + 0.001);
+                }
+            }
+            assert_eq!(steps, 17);
         }
     }
 

@@ -7,7 +7,7 @@ use bevy::prelude::*;
 use glam::DVec3;
 use kira::effect::filter::FilterBuilder;
 use kira::sound::static_sound::StaticSoundData;
-use kira::track::TrackBuilder;
+use kira::track::{TrackBuilder, TrackHandle};
 use kira::{Decibels, Frame, Panning};
 use mcrs_minecraft_block::definition::Blocks;
 use mcrs_minecraft_client_world::column_store::ColumnStore;
@@ -21,6 +21,26 @@ use super::{
 
 const SAMPLE_RATE: u32 = 44_100;
 const MAX_ACOUSTIC_DELAY_S: f32 = 4.5;
+/// Six persistent LPF band buses shared by all ballistic shots/explosions so rapid fire
+/// and Grad salvos never exhaust Kira's 128 sub-track limit.
+const BALLISTIC_BAND_HZ: [f64; 6] = [18_000.0, 8_500.0, 4_200.0, 2_100.0, 1_050.0, 480.0];
+
+#[inline]
+pub(crate) fn select_ballistic_band(cutoff_hz: f64) -> usize {
+    if cutoff_hz >= 12_000.0 {
+        0
+    } else if cutoff_hz >= 6_000.0 {
+        1
+    } else if cutoff_hz >= 3_000.0 {
+        2
+    } else if cutoff_hz >= 1_500.0 {
+        3
+    } else if cutoff_hz >= 720.0 {
+        4
+    } else {
+        5
+    }
+}
 
 /// Spatial ballistic one-shot (gunshot, cannon blast, impact, ricochet).
 #[derive(Message, Clone, Copy, Debug)]
@@ -89,7 +109,8 @@ pub(crate) fn compute_ballistic_acoustics(
         return BallisticAcoustics {
             audible: base_gain > 0.001,
             delay_s: 0.0,
-            gain: (base_gain * (1.0 + enc * 0.14)).clamp(0.0, 1.35),
+            // Stay below output::Output 0.80 limiter knee so rapid fire never pumps or clips.
+            gain: (base_gain * 0.72 * (1.0 + enc * 0.08)).clamp(0.0, 0.78),
             pan: 0.0,
             cutoff_hz: 18_500.0,
             indoor_slap_gain: if enc > 0.25 { (enc - 0.25) * 0.42 } else { 0.0 },
@@ -118,7 +139,7 @@ pub(crate) fn compute_ballistic_acoustics(
     let cover = wall_cover.clamp(0.0, 4.0);
     let wall_gain = 1.0 - (cover * 0.15).min(0.68);
     let cab_gain = if seated { 0.48 } else { 1.0 };
-    let gain = (base_gain * inv_dist * tail * wall_gain * cab_gain).clamp(0.0, 1.25);
+    let gain = (base_gain * 0.76 * inv_dist * tail * wall_gain * cab_gain).clamp(0.0, 0.76);
 
     let air_cutoff = 17_500.0 / (1.0 + (dist / 72.0).powf(1.35));
     let wall_cutoff = 0.30_f32.powf((cover / 2.1).clamp(0.0, 2.0));
@@ -153,6 +174,8 @@ struct BallisticBanks {
 #[derive(Default)]
 pub(crate) struct BallisticAudio {
     banks: Option<BallisticBanks>,
+    buses: Option<[TrackHandle; 6]>,
+    buses_with_room: bool,
 }
 
 impl BallisticAudio {
@@ -162,6 +185,35 @@ impl BallisticAudio {
             subsonic_whiz: synth_subsonic_whiz(),
             indoor_slap: synth_indoor_slap(),
         })
+    }
+
+    fn ensure_buses<B: kira::backend::Backend>(
+        &mut self,
+        mgr: &mut kira::AudioManager<B>,
+        room: Option<&super::environment::Bus>,
+    ) -> Option<&mut [TrackHandle; 6]> {
+        let want_room = room.is_some();
+        if self.buses.is_none() || self.buses_with_room != want_room {
+            let mut built = Vec::with_capacity(6);
+            for (idx, &hz) in BALLISTIC_BAND_HZ.iter().enumerate() {
+                let mut builder = TrackBuilder::new().sound_capacity(64);
+                if idx > 0 {
+                    builder = builder.with_effect(FilterBuilder::new().cutoff(hz));
+                }
+                if let Some(bus) = room {
+                    builder = bus.route(builder, false);
+                }
+                match mgr.add_sub_track(builder) {
+                    Ok(handle) => built.push(handle),
+                    Err(_) => return None,
+                }
+            }
+            if let Ok(arr) = built.try_into() {
+                self.buses = Some(arr);
+                self.buses_with_room = want_room;
+            }
+        }
+        self.buses.as_mut()
     }
 }
 
@@ -198,8 +250,9 @@ fn synth_supersonic_whip() -> StaticSoundData {
         };
         let crack = (hp * 0.58 + w * 0.42) * (-t * 48.0).exp();
         let air_tail = lp * (-t * 16.0).exp() * 0.42;
+        let onset = (t / 0.002).min(1.0);
         let fade = ((len - i) as f32 / (SAMPLE_RATE as f32 * 0.025)).min(1.0);
-        let s = ((n_wave + crack * 0.85 + air_tail) * 0.72 * fade).clamp(-0.98, 0.98);
+        let s = ((n_wave + crack * 0.85 + air_tail) * 0.72 * onset * fade).clamp(-0.98, 0.98);
         frames.push(Frame::from_mono(s));
     }
     StaticSoundData {
@@ -325,67 +378,47 @@ pub(super) fn play_ballistic_audio(
             clip = clip.start_time(Duration::from_secs_f32(ac.delay_s));
         }
 
-        let slap_clip = (ac.indoor_slap_gain > 0.02).then(|| {
-            let mut s = audio
-                .ballistics
-                .banks()
-                .indoor_slap
-                .clone()
-                .volume(Decibels(linear_gain_to_db(ac.indoor_slap_gain)))
-                .panning(Panning(ac.pan * 0.5));
-            if ac.delay_s > 0.002 {
-                s = s.start_time(Duration::from_secs_f32(ac.delay_s));
-            }
-            s
-        });
+        // Avoid double-reverb when the real spatial room bus is active, and avoid leaking
+        // synthetic room slap into dry comparison recordings (`SECTOR0_ROOM_AUDIO=0`).
+        let room_disabled =
+            std::env::var_os("SECTOR0_ROOM_AUDIO").as_deref() == Some(std::ffi::OsStr::new("0"));
+        let slap_clip = (ac.indoor_slap_gain > 0.02 && audio.room.is_none() && !room_disabled)
+            .then(|| {
+                let mut s = audio
+                    .ballistics
+                    .banks()
+                    .indoor_slap
+                    .clone()
+                    .volume(Decibels(linear_gain_to_db(ac.indoor_slap_gain * 0.65)))
+                    .panning(Panning(ac.pan * 0.5));
+                if ac.delay_s > 0.002 {
+                    s = s.start_time(Duration::from_secs_f32(ac.delay_s));
+                }
+                s
+            });
 
+        let band_idx = if ev.is_local && ac.cutoff_hz >= 17_000.0 {
+            0
+        } else {
+            select_ballistic_band(ac.cutoff_hz)
+        };
         let audio = &mut *audio;
         if let Some(mgr) = audio.manager.as_mut() {
-            let play_res = if ev.is_local && ac.cutoff_hz >= 17_000.0 {
-                if let Some(room) = &audio.room {
-                    let builder = room.route(
-                        TrackBuilder::new()
-                            .sound_capacity(2)
-                            .sub_track_capacity(1)
-                            .persist_until_sounds_finish(true),
-                        false,
-                    );
-                    mgr.add_sub_track(builder)
-                        .map_err(|e| e.to_string())
-                        .and_then(|mut tr| {
-                            tr.play(clip).map_err(|e| e.to_string())?;
-                            if let Some(slap) = slap_clip {
-                                let _ = tr.play(slap);
-                            }
-                            Ok(())
-                        })
-                } else {
-                    mgr.play(clip)
-                        .map_err(|e| e.to_string())
-                        .map(|_| {
-                            if let Some(slap) = slap_clip {
-                                let _ = mgr.play(slap);
-                            }
-                        })
-                }
+            let play_res = if let Some(buses) =
+                audio.ballistics.ensure_buses(mgr, audio.room.as_ref())
+            {
+                let tr = &mut buses[band_idx];
+                tr.play(clip).map_err(|e| e.to_string()).map(|_| {
+                    if let Some(slap) = slap_clip {
+                        let _ = tr.play(slap);
+                    }
+                })
             } else {
-                let mut builder = TrackBuilder::new()
-                    .sound_capacity(2)
-                    .sub_track_capacity(1)
-                    .persist_until_sounds_finish(true)
-                    .with_effect(FilterBuilder::new().cutoff(ac.cutoff_hz));
-                if let Some(room) = &audio.room {
-                    builder = room.route(builder, false);
-                }
-                mgr.add_sub_track(builder)
-                    .map_err(|e| e.to_string())
-                    .and_then(|mut tr| {
-                        tr.play(clip).map_err(|e| e.to_string())?;
-                        if let Some(slap) = slap_clip {
-                            let _ = tr.play(slap);
-                        }
-                        Ok(())
-                    })
+                mgr.play(clip).map_err(|e| e.to_string()).map(|_| {
+                    if let Some(slap) = slap_clip {
+                        let _ = mgr.play(slap);
+                    }
+                })
             };
             if let Err(err) = play_res {
                 metrics.last_error = Some(err);
@@ -536,6 +569,13 @@ mod tests {
                 .map(|f| f.left.abs().max(f.right.abs()))
                 .fold(0.0_f32, f32::max);
             assert!(peak > 0.15 && peak <= 1.0, "{name} peak={peak}");
+            let first = data.frames[0].left.abs().max(data.frames[0].right.abs());
+            assert!(first < 0.05, "{name} onset click first={first}");
         }
+        assert_eq!(select_ballistic_band(18_000.0), 0);
+        assert_eq!(select_ballistic_band(4_200.0), 2);
+        assert_eq!(select_ballistic_band(400.0), 5);
+        let hot = compute_ballistic_acoustics(DVec3::ZERO, 0.0, 520.0, 1.5, 0.0, 1.0, false, true);
+        assert!(hot.gain <= 0.80, "ballistic gain must stay under 0.80 limiter knee: {}", hot.gain);
     }
 }

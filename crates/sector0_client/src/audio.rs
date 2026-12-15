@@ -697,29 +697,59 @@ fn trigger_server_sounds(
                 });
             }
             ServerMessage::SmokeCloud(smoke) if smoke.blocks_thermal => {
-                requests.write(PlaySoundRequest {
-                    relative_path: "abrams/smoke_launch.ogg".to_owned(),
+                emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
+                    clip: "abrams/smoke_launch.ogg",
+                    pos: glam::DVec3::from_array(smoke.center),
+                    max_range_m: 180.0,
+                    base_gain: 0.90,
+                    rate: 1.0,
+                    enclosure_01: 0.0,
+                    is_local: false,
                 });
             }
             ServerMessage::VehicleCue(cue) => match cue.kind {
                 VehicleCueKind::BarrelBlockThud => {
-                    requests.write(PlaySoundRequest {
-                        relative_path: "abrams/barrel_thud.ogg".to_owned(),
+                    emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
+                        clip: "abrams/barrel_thud.ogg",
+                        pos: glam::DVec3::from_array(cue.pos),
+                        max_range_m: 95.0,
+                        base_gain: 0.85,
+                        rate: 1.0,
+                        enclosure_01: 0.0,
+                        is_local: seated_vid == Some(cue.vehicle_id),
                     });
                 }
                 VehicleCueKind::TrackSnap => {
-                    requests.write(PlaySoundRequest {
-                        relative_path: "abrams/track_snap.ogg".to_owned(),
+                    emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
+                        clip: "abrams/track_snap.ogg",
+                        pos: glam::DVec3::from_array(cue.pos),
+                        max_range_m: 120.0,
+                        base_gain: 0.90,
+                        rate: 1.0,
+                        enclosure_01: 0.0,
+                        is_local: seated_vid == Some(cue.vehicle_id),
                     });
                 }
                 VehicleCueKind::EraDetonate => {
-                    requests.write(PlaySoundRequest {
-                        relative_path: "abrams/era_detonate.ogg".to_owned(),
+                    emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
+                        clip: "abrams/era_detonate.ogg",
+                        pos: glam::DVec3::from_array(cue.pos),
+                        max_range_m: 380.0,
+                        base_gain: 1.0,
+                        rate: 1.0,
+                        enclosure_01: 0.0,
+                        is_local: false,
                     });
                 }
                 VehicleCueKind::CookoffPop => {
-                    requests.write(PlaySoundRequest {
-                        relative_path: "abrams/cookoff_pop.ogg".to_owned(),
+                    emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
+                        clip: "abrams/cookoff_pop.ogg",
+                        pos: glam::DVec3::from_array(cue.pos),
+                        max_range_m: 340.0,
+                        base_gain: 0.95,
+                        rate: 1.0,
+                        enclosure_01: 0.0,
+                        is_local: false,
                     });
                 }
                 VehicleCueKind::ConcussionNonPen if seated_vid == Some(cue.vehicle_id) => {
@@ -903,7 +933,18 @@ fn trigger_server_sounds(
                         });
                         None
                     }
-                    4 => Some("grenade/frag_blast.ogg"),
+                    4 => {
+                        emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
+                            clip: "grenade/frag_blast.ogg",
+                            pos: glam::DVec3::from_array(g.pos),
+                            max_range_m: 440.0,
+                            base_gain: 1.0,
+                            rate: 1.0,
+                            enclosure_01: 0.0,
+                            is_local: false,
+                        });
+                        None
+                    }
                     _ => None,
                 };
                 if let Some(p) = path {
@@ -948,14 +989,21 @@ fn trigger_server_sounds(
                 });
             }
             ServerMessage::UavDropProjectile(drop) => {
-                let path = if drop.event_kind == 0 {
-                    "uav/drop_servo_click.ogg"
+                if drop.event_kind == 0 {
+                    requests.write(PlaySoundRequest {
+                        relative_path: "uav/drop_servo_click.ogg".to_owned(),
+                    });
                 } else {
-                    "grenade/frag_blast.ogg"
-                };
-                requests.write(PlaySoundRequest {
-                    relative_path: path.to_owned(),
-                });
+                    emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
+                        clip: "grenade/frag_blast.ogg",
+                        pos: glam::DVec3::from_array(drop.pos),
+                        max_range_m: 440.0,
+                        base_gain: 1.0,
+                        rate: 1.0,
+                        enclosure_01: 0.0,
+                        is_local: false,
+                    });
+                }
             }
             ServerMessage::SpotFeedback(fb) => {
                 requests.write(PlaySoundRequest {

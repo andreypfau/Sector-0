@@ -34,7 +34,11 @@ impl Listener<'_, '_> {
             self.fixed.overstep_fraction_f64(),
             offset,
         );
-        let yaw = tf.rotation.yaw();
+        let yaw = self
+            .vehicle
+            .as_deref()
+            .filter(|v| v.is_seated() && v.view_yaw_deg.is_finite())
+            .map_or_else(|| tf.rotation.yaw(), |v| v.view_yaw_deg);
         (ear.is_finite() && yaw.is_finite()).then_some((ear, yaw))
     }
 }

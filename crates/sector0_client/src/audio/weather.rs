@@ -226,11 +226,14 @@ fn synth_thunder_crack() -> StaticSoundData {
         lp_l += (wl - lp_l) * 0.075;
         lp_r += (wr - lp_r) * 0.075;
         let body_env = (t / 0.018).min(1.0) * (-t * 1.35).exp();
+        let onset = (t / 0.002).min(1.0);
         let tail_fade = (1.0 - ((t - 1.95) / 0.45).clamp(0.0, 1.0)).powi(2);
 
         let l = (hp_l * snap_env * 0.65 + (wl * 0.45 + lp_l * 1.45) * crackle_env * 0.48 + lp_l * body_env * 1.35 + sub)
+            * onset
             * tail_fade;
         let r = (hp_r * snap_env * 0.65 + (wr * 0.45 + lp_r * 1.45) * crackle_env * 0.48 + lp_r * body_env * 1.35 + sub)
+            * onset
             * tail_fade;
         frames.push(Frame {
             left: (l * 0.92).tanh(),
