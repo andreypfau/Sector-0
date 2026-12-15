@@ -580,6 +580,14 @@ fn extract_hud_state(
             .active_launcher_id
             .or(uav.launcher_deck_anim.last_launcher_id)
             .and_then(|id| world_state.uav_launchers.get(&id).cloned());
+        state.tactical.uav_launcher_out_of_range =
+            state.tactical.uav_launcher.as_ref().is_some_and(|l| {
+                let p = state.tactical.uav_tablet_player_pos;
+                let dx = p[0] - l.pos[0];
+                let dy = p[1] - l.pos[1];
+                let dz = p[2] - l.pos[2];
+                dx * dx + dy * dy + dz * dz > 24.5
+            });
         if let Some(ref live) = state.tactical.uav_live
             && let Some(fib) = world_state.fiber_filaments.get(&live.uav_id)
         {

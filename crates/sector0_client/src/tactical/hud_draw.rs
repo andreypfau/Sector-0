@@ -82,6 +82,7 @@ pub struct ExtractedTacticalHud {
     pub uav_all_strategic: Vec<ClientUavRecord>,
     pub uav_launcher_open: bool,
     pub uav_launcher: Option<UavLauncherStateMsg>,
+    pub uav_launcher_out_of_range: bool,
     pub uav_launcher_anim: launcher_deck::LauncherDeckAnim,
     pub uav_fiber_nodes: Vec<[f32; 3]>,
     // Artillery tactical map.
@@ -679,6 +680,7 @@ fn draw_uav_launcher_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h
         t.uav_tablet_cruise_alt_m,
         t.uav_tablet_terminal_mode,
         t.uav_tablet_cursor_px,
+        t.uav_launcher_out_of_range,
         anim,
     );
 }

@@ -513,7 +513,12 @@ fn draw_recessed_glass(b: &mut HudBatch, x: f32, y: f32, w: f32, h: f32, theme: 
     b.rect(x, y, 1.0, h, [0.016, 0.024, 0.027, 1.0]);
     b.rect(x, y + h - 1.0, w, 1.0, theme.rim);
     b.rect(x + w - 1.0, y, 1.0, h, theme.rim);
-    // Subtle diagonal glass glare in top-left corner matching cab radio CRT.
+    // Subtle horizontal CRT scanlines + diagonal corner glare matching cab radio.
+    let mut sy = y + 2.0;
+    while sy < y + h - 2.0 {
+        b.rect(x + 1.0, sy, w - 2.0, 1.0, [0.0, 0.0, 0.0, 0.14]);
+        sy += 3.0;
+    }
     let glare = (h * 0.25).min(20.0) as i32;
     for i in (0..glare).step_by(2) {
         let fi = i as f32;
@@ -814,6 +819,7 @@ fn draw_compass_and_profile(
     profile: UavProfile,
     anim: LauncherDeckAnim,
     terminal_mode: u8,
+    out_of_range: bool,
     theme: Theme,
 ) {
     draw_recessed_glass(b, 18.0, 29.0, 206.0, 95.0, theme);
@@ -900,9 +906,33 @@ fn draw_compass_and_profile(
             b.line(p0.x, p0.y, p1.x, p1.y, 1.4, CYAN);
         }
     }
+    // Live glowing launch-pulse beacon racing along the trajectory curve while firing (`state == 1`).
+    if launcher.state == 1 {
+        let u = (anim.elapsed_s * 1.45).fract();
+        let pt = if u < 0.35 {
+            let k = u / 0.35;
+            Vec2::new(122.0 + 20.0 * k, ground_y + (cruise_y - ground_y) * k)
+        } else if u < 0.78 {
+            let k = (u - 0.35) / 0.43;
+            let end_x = if terminal_mode == 0 { 186.0 } else { 174.0 };
+            Vec2::new(142.0 + (end_x - 142.0) * k, cruise_y)
+        } else if terminal_mode == 0 {
+            let k = (u - 0.78) / 0.22;
+            Vec2::new(186.0 + 22.0 * k, cruise_y + (ground_y - 2.0 - cruise_y) * k)
+        } else {
+            let ang = ((u - 0.78) / 0.22) * std::f32::consts::TAU;
+            Vec2::new(192.0 + ang.cos() * 14.0, cruise_y + 7.0 + ang.sin() * 6.5)
+        };
+        b.rect(pt.x - 4.0, pt.y - 4.0, 8.0, 8.0, alpha(AMBER, 0.30));
+        b.rect(pt.x - 2.0, pt.y - 2.0, 4.0, 4.0, [1.0, 0.94, 0.78, 1.0]);
+    }
 
-    // Bottom info strip inside CRT: Reload progress bar OR Shahed backblast warning OR mode tag.
-    if launcher.state == 2 {
+    // Bottom info strip inside CRT: Launching flash, Reload bar, Out-of-range warning, Shahed backblast, or mode.
+    if launcher.state == 1 {
+        let blink = 0.65 + 0.35 * (anim.elapsed_s * 14.0).sin();
+        b.rect(119.0, 104.0, 98.0, 12.0, alpha(RED, 0.28 * blink));
+        b.text_centered(168.0, 106.0, 1.0, "ПУСК БПЛА!", alpha(AMBER, blink));
+    } else if launcher.state == 2 {
         let prog = launcher.reload_progress.clamp(0.0, 1.0);
         let segs = 10usize;
         let lit_n = (prog * segs as f32).round() as usize;
@@ -924,6 +954,10 @@ fn draw_compass_and_profile(
             &format!("{:3.0}%", prog * 100.0),
             AMBER,
         );
+    } else if out_of_range {
+        let warn_a = 0.70 + 0.30 * (anim.elapsed_s * 7.5).sin();
+        b.rect(119.0, 104.0, 98.0, 12.0, alpha(AMBER, 0.20 * warn_a));
+        b.text_centered(168.0, 106.0, 1.0, "БЛИЖЕ 5 М", alpha(AMBER, warn_a));
     } else if theme.shahed && launcher.state == 0 {
         let warn_a = 0.72 + 0.28 * (anim.elapsed_s * 6.0).sin();
         b.rect(119.0, 104.0, 98.0, 12.0, alpha(RED, 0.16 * warn_a));
@@ -1008,6 +1042,7 @@ pub(crate) fn draw(
     alt_m: f32,
     terminal_mode: u8,
     cursor_px: Option<Vec2>,
+    out_of_range: bool,
     anim: LauncherDeckAnim,
 ) {
     let lift = anim.lift();
@@ -1083,7 +1118,15 @@ pub(crate) fn draw(
     // Header bar: status LED + state tag, engraved launcher title, reserve ammo LED pips.
     let (st_lbl, st_col, st_glow) = match launcher.state {
         0 => ("ГОТОВ", GREEN, true),
-        1 => ("ПУСК", AMBER, true),
+        1 => (
+            "ПУСК!",
+            if (anim.elapsed_s * 12.0).sin() > 0.0 {
+                RED
+            } else {
+                AMBER
+            },
+            true,
+        ),
         2 => ("ЗАРЯД", AMBER, true),
         3 => ("ПУСТО", RED, true),
         _ => ("БЛОК", OFF_LED, false),
@@ -1122,7 +1165,15 @@ pub(crate) fn draw(
     }
 
     // Recessed dual CRT/LCD instrument windows.
-    draw_compass_and_profile(b, launcher, profile, anim, terminal_mode, theme);
+    draw_compass_and_profile(
+        b,
+        launcher,
+        profile,
+        anim,
+        terminal_mode,
+        out_of_range,
+        theme,
+    );
     draw_telemetry_stack(b, profile, anim, theme);
 
     // Rotary hardware dials (Azimuth + Altitude) reusing HudBatch::hardware_sprite.
@@ -1278,7 +1329,7 @@ mod tests {
                     anim.trigger_press(LauncherDeckAction::DirectFire);
                     for (w, h) in [(1280.0, 720.0), (1920.0, 1080.0), (3440.0, 1440.0)] {
                         let mut b = HudBatch::new();
-                        draw(&mut b, w, h, &launcher, 110.0, terminal, None, anim);
+                        draw(&mut b, w, h, &launcher, 110.0, terminal, None, false, anim);
                         assert!(!b.verts.is_empty());
                         assert!(b.verts.iter().all(|v| {
                             v.pos_px[0].is_finite()
