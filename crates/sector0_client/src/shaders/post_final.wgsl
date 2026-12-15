@@ -13,6 +13,7 @@ struct PostFinalUniforms {
     medical: vec4<f32>, // low health, effective pain, tunnel, analgesic
     stimulant: vec4<f32>, // adrenaline, nausea
     scope: vec4<f32>, // aperture radius in screen heights, signed XY lag, lag magnitude
+    scope_center: vec4<f32>, // xy = live projected ocular UV, z = ads_alpha, w = recoil_kick_01
     blizzard: vec4<f32>, // x = face gust dust/streaks, y = edge frost, z = wind_screen_x, w = headwind_01
     weather_fx: vec4<f32>, // x = rain_face, y = pitch_up_01, z = lightning_flash, w = lightning_close
 };
@@ -477,31 +478,61 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         color = mix(color, vec3<f32>(0.22, 0.20, 0.17), u.weather_combat.z * 0.35);
     }
 
-    // Measure against the same physical aperture as the HUD and viewmodel.
-    // Only the shadow shifts with the eye. The image stays fixed at center.
-    let scope_dof = u.status_fx.w;
+    // Live 3D-projected rifle scope eyepiece: optical glass refraction/AR coating inside,
+    // dynamic recoil+sway eyebox shadow ("scope shadow"), and peripheral DoF blur outside.
+    let scope_dof = max(u.status_fx.w, u.scope_center.z);
     if (optics == 0u && !strategic_map && u.feed.x < 0.5 && scope_dof > 0.001 && u.scope.x > 0.0) {
         let size = vec2<f32>(dims);
-        let lens = centered * size / max(u.scope.x * size.y, 1.);
+        let sc_center = select(vec2<f32>(0.5, 0.5), u.scope_center.xy, u.scope_center.z > 0.001);
+        let r_px = max(u.scope.x * size.y, 1.0);
+        let lens = (in.uv - sc_center) * size / r_px;
         let rad = length(lens);
-        let outside = smoothstep(1.025, 1.22, rad);
+        let outside = smoothstep(1.015, 1.18, rad);
+        let inside = 1.0 - smoothstep(0.96, 1.02, rad);
+
+        // Inside glass: subtle curved-lens edge warp, lateral R/B chromatic fringe, and AR coating sheen.
+        if (inside > 0.01 && rad > 0.66) {
+            let edge_t = smoothstep(0.66, 1.00, rad);
+            let dir_uv = (lens / max(rad, 1e-4)) * (r_px / size);
+            let warp_uv = clamp(sample_uv - dir_uv * (edge_t * edge_t * 0.022 * scope_dof), vec2<f32>(0.0), vec2<f32>(1.0));
+            let ca = dir_uv * (edge_t * edge_t * 0.0065 * scope_dof);
+            let c_r = textureSampleLevel(scene_tex, linear_sampler, clamp(warp_uv + ca, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).r;
+            let c_g = textureSampleLevel(scene_tex, linear_sampler, warp_uv, 0.0).g;
+            let c_b = textureSampleLevel(scene_tex, linear_sampler, clamp(warp_uv - ca, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).b;
+            color = mix(color, vec3<f32>(c_r, c_g, c_b), inside * edge_t * 0.78);
+        }
+        if (inside > 0.01) {
+            // Subtle coated optical glass micro-contrast & upper-left anti-reflective rim glint.
+            color = mix(color, color * vec3<f32>(0.965, 1.005, 0.995), 0.28 * inside * scope_dof);
+            let ar_dir = max(dot(normalize(lens + vec2<f32>(1e-4)), normalize(vec2<f32>(-0.72, -0.69))), 0.0);
+            let ar_rim = smoothstep(0.82, 0.985, rad) * pow(ar_dir, 2.4) * inside * scope_dof;
+            color += vec3<f32>(0.055, 0.105, 0.115) * ar_rim;
+        }
+
+        // Outside ocular: smooth peripheral DoF blur & dimming around the live moving scope tube.
         let blur_w = outside * scope_dof;
         if (blur_w > 0.01) {
-            let px_step = clamp(size.y * 0.0048, 2., 7.) * blur_w / size;
+            let px_step = clamp(size.y * 0.0052, 2.0, 7.5) * blur_w / size;
             let offsets = array<vec2<f32>, 8>(
-                vec2<f32>(1.,0.), vec2<f32>(-1.,0.), vec2<f32>(0.,1.), vec2<f32>(0.,-1.),
-                vec2<f32>(0.4,0.4), vec2<f32>(-0.4,0.4), vec2<f32>(0.4,-0.4), vec2<f32>(-0.4,-0.4)
+                vec2<f32>(1.0, 0.0), vec2<f32>(-1.0, 0.0), vec2<f32>(0.0, 1.0), vec2<f32>(0.0, -1.0),
+                vec2<f32>(0.55, 0.55), vec2<f32>(-0.55, 0.55), vec2<f32>(0.55, -0.55), vec2<f32>(-0.55, -0.55)
             );
-            var sum = vec3<f32>(0.);
+            var sum = vec3<f32>(0.0);
             for (var i = 0u; i < 8u; i++) {
-                let uv = clamp(sample_uv + offsets[i] * px_step, vec2<f32>(0.), vec2<f32>(1.));
-                sum += textureSampleLevel(scene_tex, linear_sampler, uv, 0.).rgb;
+                let uv = clamp(sample_uv + offsets[i] * px_step, vec2<f32>(0.0), vec2<f32>(1.0));
+                sum += textureSampleLevel(scene_tex, linear_sampler, uv, 0.0).rgb;
             }
-            color = mix(color, sum * 0.125, blur_w * 0.91);
+            color = mix(color, sum * 0.125, blur_w * 0.92);
         }
-        let crescent = smoothstep(0.79, 1.01, length(lens + u.scope.yz * 0.30));
-        let shade = mix((0.42 + 0.49 * u.scope.w) * crescent, 0.51, outside);
-        color *= 1. - shade * scope_dof;
+
+        // Physical baffled tube wall falloff + dynamic sway/recoil eyebox shadow crescent.
+        let recoil_k = u.scope_center.w;
+        let inner_tube = smoothstep(0.80, 1.00, rad) * 0.54;
+        let eye_shift = u.scope.yz * (0.30 + 0.28 * recoil_k);
+        let crescent = smoothstep(0.68 - 0.14 * recoil_k, 0.99, length(lens + eye_shift));
+        let inner_shade = clamp(inner_tube + (0.40 + 0.52 * u.scope.w) * crescent, 0.0, 0.96);
+        let shade = mix(inner_shade, 0.56, outside);
+        color *= 1.0 - shade * scope_dof;
     }
 
     // Medical FX: blood-loss desaturation + subtle crimson edge pulse.

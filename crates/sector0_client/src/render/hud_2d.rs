@@ -1343,6 +1343,31 @@ fn build_vehicle_hud_vertices(
     hit_pip_active: bool,
     med_pip_active: bool,
 ) -> (Vec<HudVertex>, [f32; 4]) {
+    build_vehicle_hud_vertices_with_scope(
+        st,
+        w,
+        h,
+        clip_from_rel,
+        cam_sec,
+        own_pip_active,
+        hit_pip_active,
+        med_pip_active,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_vehicle_hud_vertices_with_scope(
+    st: &ExtractedHudState,
+    w: f32,
+    h: f32,
+    clip_from_rel: Option<Mat4>,
+    cam_sec: [i32; 3],
+    own_pip_active: bool,
+    hit_pip_active: bool,
+    med_pip_active: bool,
+    live_scope: Option<super::viewmodel_pass::LiveScopeProjection>,
+) -> (Vec<HudVertex>, [f32; 4]) {
     let mut b = HudBatch::new();
     let cx = w * 0.5;
     let cy = h * 0.5;
@@ -1371,7 +1396,7 @@ fn build_vehicle_hud_vertices(
     }
 
     if st.seated_vehicle.is_none() {
-        draw_infantry_hud_2d(&mut b, st, w, h, med_pip_active);
+        draw_infantry_hud_2d(&mut b, st, w, h, med_pip_active, live_scope);
         if st.tactical.has_any_overlay() {
             draw_tactical_hud_2d(&mut b, &st.tactical, w, h, clip_from_rel, cam_sec);
         }
@@ -2396,66 +2421,296 @@ fn injury_label(kinds: impl IntoIterator<Item = u8>, mask: u8) -> String {
     }
 }
 
+/// Clips segment `p0..p1` against the interior of disk `(cx, cy, clip_r)` and draws it.
+#[allow(clippy::too_many_arguments)]
+fn push_clipped_line(
+    b: &mut HudBatch,
+    cx: f32,
+    cy: f32,
+    clip_r: f32,
+    p0: [f32; 2],
+    p1: [f32; 2],
+    thickness: f32,
+    color: [f32; 4],
+) {
+    let x0 = p0[0] - cx;
+    let y0 = p0[1] - cy;
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    let a = dx * dx + dy * dy;
+    if a < 1e-6 {
+        return;
+    }
+    let b_coef = 2.0 * (x0 * dx + y0 * dy);
+    let c = x0 * x0 + y0 * y0 - clip_r * clip_r;
+    let disc = b_coef * b_coef - 4.0 * a * c;
+    if disc <= 0.0 {
+        return;
+    }
+    let sqrt_d = disc.sqrt();
+    let t0 = ((-b_coef - sqrt_d) / (2.0 * a)).clamp(0.0, 1.0);
+    let t1 = ((-b_coef + sqrt_d) / (2.0 * a)).clamp(0.0, 1.0);
+    if t1 - t0 < 1e-4 {
+        return;
+    }
+    b.line(
+        p0[0] + dx * t0,
+        p0[1] + dy * t0,
+        p0[0] + dx * t1,
+        p0[1] + dy * t1,
+        thickness,
+        color,
+    );
+}
+
 fn draw_infantry_hud_2d(
     b: &mut HudBatch,
     st: &ExtractedHudState,
     w: f32,
     h: f32,
     med_pip_active: bool,
+    live_scope: Option<super::viewmodel_pass::LiveScopeProjection>,
 ) {
     let cx = w * 0.5;
     let cy = h * 0.5;
+    let live = live_scope.filter(|l| l.active);
 
-    // 1. Infantry ADS optical reticle (3D/collimator/ocular reticle, NEVER fullscreen black vehicle mask).
-    if st.infantry_ads_progress > 0.73 && !st.infantry_optic_id.is_empty() {
-        let fade = ((st.infantry_ads_progress - 0.73) / 0.18).clamp(0.0, 1.0);
-        let a = fade * fade * (3. - 2. * fade);
-        let ret_col = if st.infantry_nvg_active {
-            [0.35, 1.0, 0.52, 0.92 * a]
-        } else {
-            [1.0, 0.16, 0.14, 0.92 * a]
+    // 1. Infantry ADS optical eyepiece & reticle (pixel-locked to live 3D optic projection).
+    let show_optic = !st.infantry_optic_id.is_empty()
+        && (live.is_some_and(|l| l.ads_alpha > 0.01) || st.infantry_ads_progress > 0.66);
+    if show_optic {
+        let a = live.map_or_else(
+            || {
+                let fade = ((st.infantry_ads_progress - 0.66) / 0.20).clamp(0.0, 1.0);
+                fade * fade * (3.0 - 2.0 * fade)
+            },
+            |l| l.ads_alpha,
+        );
+        let (cx, cy) = live.map_or((cx, cy), |l| {
+            (l.center_uv[0] * w, l.center_uv[1] * h)
+        });
+        let (rcx, rcy) = live.map_or((cx, cy), |l| {
+            (l.reticle_uv[0] * w, l.reticle_uv[1] * h)
+        });
+        let ex = live.map_or([1.0_f32, 0.0], |l| l.screen_right);
+        let ey = [-ex[1], ex[0]];
+        let pt = |ox: f32, oy: f32, lx: f32, ly: f32| -> [f32; 2] {
+            [ox + ex[0] * lx + ey[0] * ly, oy + ex[1] * lx + ey[1] * ly]
         };
+
+        let ret_col = if st.infantry_nvg_active {
+            [0.35, 1.0, 0.52, 0.94 * a]
+        } else {
+            [1.0, 0.16, 0.14, 0.94 * a]
+        };
+        let glow_col = [ret_col[0], ret_col[1], ret_col[2], 0.24 * a];
+
         if st.infantry_optic_mag <= 1.5 {
-            // 1x holographic / collimator reticle (1P87 / EOTech EXPS3): crisp dot + outer circle with 4 ticks.
-            b.rect(cx - 1.5, cy - 1.5, 3.0, 3.0, ret_col);
+            // 1x holographic / collimator reticle locked to the live 3D holographic glass plane.
+            let is_eotech = st.infantry_optic_id == "optic_eotech_exps3";
+            b.rect(rcx - 2.5, rcy - 2.5, 5.0, 5.0, glow_col);
+            b.rect(rcx - 1.3, rcy - 1.3, 2.6, 2.6, ret_col);
+            let ring_r = if is_eotech { 18.0 } else { 15.0 };
+            b.arc(
+                rcx,
+                rcy,
+                ring_r,
+                0.0,
+                360.0,
+                36,
+                1.35,
+                [ret_col[0], ret_col[1], ret_col[2], 0.72 * a],
+            );
+            let inner_t = ring_r - 3.5;
+            let outer_t = ring_r + 5.0;
+            for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+                let p0 = pt(rcx, rcy, dx * inner_t, dy * inner_t);
+                let p1 = pt(rcx, rcy, dx * outer_t, dy * outer_t);
+                b.line(p0[0], p0[1], p1[0], p1[1], 1.4, ret_col);
+            }
+        } else {
+            // Magnified rifle optic: physical layered ocular housing + optic-specific reticle.
+            let r = live
+                .filter(|l| l.magnified && l.radius_h > 0.01)
+                .map_or_else(
+                    || super::viewmodel_pass::scope_radius(h, st.infantry_optic_mag),
+                    |l| l.radius_h * h,
+                );
+            let clip_r = (r - 2.0).max(8.0);
+            let dark = [0.03, 0.035, 0.038, 0.94 * a];
+            let post_col = [0.018, 0.020, 0.024, 0.97 * a];
+            let scale = (r / 180.0).clamp(0.55, 1.55);
+
+            // Reticle first, strictly clipped inside the clear optical aperture.
+            let line = |b: &mut HudBatch, a0: [f32; 2], a1: [f32; 2], thick: f32, col: [f32; 4]| {
+                push_clipped_line(b, cx, cy, clip_r, a0, a1, thick, col);
+            };
+            let dot = |b: &mut HudBatch, p: [f32; 2], sz: f32, col: [f32; 4]| {
+                if (p[0] - cx).hypot(p[1] - cy) <= clip_r - sz {
+                    b.rect(p[0] - sz * 0.5, p[1] - sz * 0.5, sz, sz, col);
+                }
+            };
+
+            match st.infantry_optic_id.as_str() {
+                "optic_pm2_8x" => {
+                    // Schmidt & Bender PM II 8x sniper FFP mil-dot + BDC Christmas-tree reticle.
+                    let mil = 18.0 * scale;
+                    let post_in = r * 0.48;
+                    let post_out = r * 1.02;
+                    // Heavy outer duplex posts (L / R / Bottom) + medium top post.
+                    line(b, pt(rcx, rcy, -post_out, 0.0), pt(rcx, rcy, -post_in, 0.0), 3.4 * scale, post_col);
+                    line(b, pt(rcx, rcy, post_in, 0.0), pt(rcx, rcy, post_out, 0.0), 3.4 * scale, post_col);
+                    line(b, pt(rcx, rcy, 0.0, post_in), pt(rcx, rcy, 0.0, post_out), 3.4 * scale, post_col);
+                    line(b, pt(rcx, rcy, 0.0, -post_out), pt(rcx, rcy, 0.0, -post_in * 1.12), 2.4 * scale, post_col);
+                    // Hair-thin central stadia crosshairs.
+                    line(b, pt(rcx, rcy, -post_in, 0.0), pt(rcx, rcy, post_in, 0.0), 1.1, dark);
+                    line(b, pt(rcx, rcy, 0.0, -post_in * 1.12), pt(rcx, rcy, 0.0, post_in), 1.1, dark);
+                    // 0.5-mil & 1-mil ticks along horizontal and upper/lower vertical axes.
+                    for i in 1..=8 {
+                        let d = (i as f32) * 0.5 * mil;
+                        let hlen = if i % 2 == 0 { 5.2 * scale } else { 2.8 * scale };
+                        let th = if i % 2 == 0 { 1.3 } else { 1.0 };
+                        line(b, pt(rcx, rcy, -d, -hlen), pt(rcx, rcy, -d, hlen), th, dark);
+                        line(b, pt(rcx, rcy, d, -hlen), pt(rcx, rcy, d, hlen), th, dark);
+                        line(b, pt(rcx, rcy, -hlen, d), pt(rcx, rcy, hlen, d), th, dark);
+                        if i <= 6 {
+                            line(b, pt(rcx, rcy, -hlen * 0.75, -d), pt(rcx, rcy, hlen * 0.75, -d), th, dark);
+                        }
+                    }
+                    // Lower sniper windage hold Christmas-tree dots (1..4 mil drop).
+                    for row in 1..=4 {
+                        let dy = (row as f32) * mil;
+                        for col_i in 1..=row {
+                            let dx = (col_i as f32) * 0.5 * mil;
+                            dot(b, pt(rcx, rcy, -dx, dy), 2.3 * scale, dark);
+                            dot(b, pt(rcx, rcy, dx, dy), 2.3 * scale, dark);
+                        }
+                    }
+                    // Illuminated precision central mil cross + glowing center dot.
+                    let ic = 8.5 * scale;
+                    line(b, pt(rcx, rcy, -ic, 0.0), pt(rcx, rcy, ic, 0.0), 1.6, ret_col);
+                    line(b, pt(rcx, rcy, 0.0, -ic), pt(rcx, rcy, 0.0, ic), 1.6, ret_col);
+                    dot(b, pt(rcx, rcy, 0.0, 0.0), 5.2 * scale, glow_col);
+                    dot(b, pt(rcx, rcy, 0.0, 0.0), 2.4 * scale, ret_col);
+                }
+                "optic_pso1_4x" => {
+                    // Soviet PSO-1 4x: horizontal mil stadia, 4 stacked chevrons, 1.7m rangefinder parabola.
+                    let mil = 16.0 * scale;
+                    let gap = 11.0 * scale;
+                    line(b, pt(rcx, rcy, -r * 0.92, 0.0), pt(rcx, rcy, -gap, 0.0), 1.4, dark);
+                    line(b, pt(rcx, rcy, gap, 0.0), pt(rcx, rcy, r * 0.92, 0.0), 1.4, dark);
+                    line(b, pt(rcx, rcy, 0.0, 74.0 * scale), pt(rcx, rcy, 0.0, r * 0.94), 2.4 * scale, post_col);
+                    for i in 1..=7 {
+                        let d = gap + (i as f32) * mil * 0.72;
+                        let hlen = if i % 2 == 0 { 6.0 * scale } else { 3.5 * scale };
+                        line(b, pt(rcx, rcy, -d, 0.0), pt(rcx, rcy, -d, hlen), 1.2, dark);
+                        line(b, pt(rcx, rcy, d, 0.0), pt(rcx, rcy, d, hlen), 1.2, dark);
+                    }
+                    // Primary illuminated chevron + 3 ballistic drop chevrons.
+                    let ch_w = 6.5 * scale;
+                    let ch_h = 6.0 * scale;
+                    line(b, pt(rcx, rcy, -ch_w, ch_h), pt(rcx, rcy, 0.0, 0.0), 1.8, ret_col);
+                    line(b, pt(rcx, rcy, 0.0, 0.0), pt(rcx, rcy, ch_w, ch_h), 1.8, ret_col);
+                    dot(b, pt(rcx, rcy, 0.0, 0.0), 4.0 * scale, glow_col);
+                    for dy in [21.0 * scale, 41.0 * scale, 61.0 * scale] {
+                        let w2 = 5.2 * scale;
+                        let h2 = 4.6 * scale;
+                        line(b, pt(rcx, rcy, -w2, dy + h2), pt(rcx, rcy, 0.0, dy), 1.4, dark);
+                        line(b, pt(rcx, rcy, 0.0, dy), pt(rcx, rcy, w2, dy + h2), 1.4, dark);
+                    }
+                    // Iconic bottom-left stadiametric rangefinder (1.7m base + curve).
+                    let rf_x0 = -r * 0.56;
+                    let rf_x1 = -r * 0.14;
+                    let rf_y = r * 0.44;
+                    line(b, pt(rcx, rcy, rf_x0, rf_y), pt(rcx, rcy, rf_x1, rf_y), 1.2, dark);
+                    let mut prev = pt(rcx, rcy, rf_x0, rf_y - 34.0 * scale);
+                    for step in 1..=8 {
+                        let t = step as f32 / 8.0;
+                        let lx = rf_x0 + (rf_x1 - rf_x0) * t;
+                        let ly = rf_y - (34.0 * scale) / (1.0 + t * 3.2);
+                        let cur = pt(rcx, rcy, lx, ly);
+                        line(b, prev, cur, 1.2, dark);
+                        prev = cur;
+                    }
+                }
+                "optic_1p78_kashtan" => {
+                    // Russian 1P78 Kashtan 2.8x: hanging inverted-T / chevron + side stadia.
+                    let post_in = r * 0.42;
+                    line(b, pt(rcx, rcy, -r * 0.96, 0.0), pt(rcx, rcy, -post_in, 0.0), 2.8 * scale, post_col);
+                    line(b, pt(rcx, rcy, post_in, 0.0), pt(rcx, rcy, r * 0.96, 0.0), 2.8 * scale, post_col);
+                    line(b, pt(rcx, rcy, -post_in, 0.0), pt(rcx, rcy, -12.0 * scale, 0.0), 1.3, dark);
+                    line(b, pt(rcx, rcy, 12.0 * scale, 0.0), pt(rcx, rcy, post_in, 0.0), 1.3, dark);
+                    line(b, pt(rcx, rcy, 0.0, 12.0 * scale), pt(rcx, rcy, 0.0, r * 0.94), 1.4, dark);
+                    let cw = 6.8 * scale;
+                    let ch = 6.2 * scale;
+                    line(b, pt(rcx, rcy, -cw, ch), pt(rcx, rcy, 0.0, 0.0), 1.8, ret_col);
+                    line(b, pt(rcx, rcy, 0.0, 0.0), pt(rcx, rcy, cw, ch), 1.8, ret_col);
+                    for (idx, dy) in [24.0 * scale, 48.0 * scale, 74.0 * scale].into_iter().enumerate() {
+                        let hw = (11.0 - idx as f32 * 2.5).max(4.0) * scale;
+                        line(b, pt(rcx, rcy, -hw, dy), pt(rcx, rcy, hw, dy), 1.35, dark);
+                    }
+                }
+                _ => {
+                    // Trijicon ACOG TA31 4x (and fallback magnified optics): glowing chevron + BDC tree + bold posts.
+                    let post_in = r * 0.44;
+                    line(b, pt(rcx, rcy, -r * 0.98, 0.0), pt(rcx, rcy, -post_in, 0.0), 3.0 * scale, post_col);
+                    line(b, pt(rcx, rcy, post_in, 0.0), pt(rcx, rcy, r * 0.98, 0.0), 3.0 * scale, post_col);
+                    line(b, pt(rcx, rcy, -post_in, 0.0), pt(rcx, rcy, -13.0 * scale, 0.0), 1.3, dark);
+                    line(b, pt(rcx, rcy, 13.0 * scale, 0.0), pt(rcx, rcy, post_in, 0.0), 1.3, dark);
+                    line(b, pt(rcx, rcy, 0.0, 10.0 * scale), pt(rcx, rcy, 0.0, r * 0.92), 1.4, dark);
+                    let cw = 7.0 * scale;
+                    let ch = 6.5 * scale;
+                    line(b, pt(rcx, rcy, -cw, ch), pt(rcx, rcy, 0.0, 0.0), 1.9, ret_col);
+                    line(b, pt(rcx, rcy, 0.0, 0.0), pt(rcx, rcy, cw, ch), 1.9, ret_col);
+                    dot(b, pt(rcx, rcy, 0.0, 0.0), 4.5 * scale, glow_col);
+                    for (idx, dy) in [22.0 * scale, 42.0 * scale, 64.0 * scale, 88.0 * scale]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let hw = (12.0 - idx as f32 * 2.2).max(4.0) * scale;
+                        line(b, pt(rcx, rcy, -hw, dy), pt(rcx, rcy, hw, dy), 1.35, dark);
+                    }
+                }
+            }
+
+            // Physical multi-layered 3D-shaded ocular housing bezel (seals the 3D ocular_rim cleanly).
+            // 1. Deep matte-black inner optical baffle lip.
+            b.annulus([cx, cy], r - 2.4, r * 1.048, [0.012, 0.014, 0.018, 0.98 * a]);
+            // 2. Dark anodized gunmetal chamfer ring.
+            b.annulus([cx, cy], r * 1.045, r * 1.092, [0.052, 0.058, 0.064, 0.96 * a]);
+            // 3. Outer matte rubber eyecup flange.
+            b.annulus([cx, cy], r * 1.089, r * 1.132, [0.018, 0.020, 0.024, 0.92 * a]);
+            // 4. Directional bevel specular catchlight (upper-left) & underside shadow (lower-right).
             b.arc(
                 cx,
                 cy,
-                19.0,
-                0.0,
-                360.0,
+                r * 1.066,
+                210.0,
+                325.0,
                 32,
-                1.4,
-                [ret_col[0], ret_col[1], ret_col[2], 0.72 * a],
-            );
-            b.line(cx - 24.0, cy, cx - 15.0, cy, 1.4, ret_col);
-            b.line(cx + 15.0, cy, cx + 24.0, cy, 1.4, ret_col);
-            b.line(cx, cy - 24.0, cx, cy - 15.0, 1.4, ret_col);
-            b.line(cx, cy + 15.0, cx, cy + 24.0, 1.4, ret_col);
-        } else {
-            // Magnified rifle optic (ACOG / PSO-1 / PMII / Kashtan): crisp ocular ring + BDC stadia.
-            let r = super::viewmodel_pass::scope_radius(h, st.infantry_optic_mag);
-            let dark = [0.05, 0.06, 0.06, 0.88 * a];
-            b.annulus([cx, cy], r - 1.0, r * 1.085, [0.025, 0.03, 0.045, a]);
-            b.annulus([cx, cy], r, r + 2.0, [0.16, 0.18, 0.19, 0.85 * a]);
-            // Fine horizontal/vertical stadia lines leaving center chevron clear.
-            b.line(cx - r + 6.0, cy, cx - 14.0, cy, 1.5, dark);
-            b.line(cx + 14.0, cy, cx + r - 6.0, cy, 1.5, dark);
-            b.line(cx, cy + 14.0, cx, cy + r - 6.0, 1.5, dark);
-            // Illuminated center chevron + BDC drop ticks.
-            b.line(cx - 7.0, cy + 5.0, cx, cy - 2.0, 1.8, ret_col);
-            b.line(cx, cy - 2.0, cx + 7.0, cy + 5.0, 1.8, ret_col);
-            for (idx, dy) in [24.0_f32, 46.0, 72.0].into_iter().enumerate() {
-                let hw = (10.0 - idx as f32 * 2.0).max(4.0);
-                b.line(cx - hw, cy + dy, cx + hw, cy + dy, 1.3, dark);
-            }
-            let mag_lbl = format!("{:.0}X", st.infantry_optic_mag);
-            b.text(
-                cx + r - 38.0,
-                cy - r + 14.0,
                 1.6,
-                &mag_lbl,
-                [0.85, 0.92, 0.85, 0.78 * a],
+                [0.24, 0.27, 0.30, 0.52 * a],
+            );
+            b.arc(
+                cx,
+                cy,
+                r * 1.066,
+                35.0,
+                145.0,
+                32,
+                1.6,
+                [0.008, 0.010, 0.012, 0.80 * a],
+            );
+            // 5. Delicate coated-glass inner edge glint (upper-left arc inside aperture).
+            b.arc(
+                cx,
+                cy,
+                r - 1.5,
+                205.0,
+                295.0,
+                28,
+                1.2,
+                [0.34, 0.56, 0.58, 0.22 * a],
             );
         }
     }
@@ -2833,6 +3088,7 @@ pub(crate) fn draw_vehicle_hud_2d(
     mut commands: Commands,
     view: ViewQuery<&ViewTarget>,
     extracted: Res<ExtractedHudRes>,
+    viewmodel: Option<Res<super::viewmodel_pass::ExtractedViewmodelRes>>,
     frame_view: Option<Res<FrameView>>,
     xray_pip: Option<Res<XRayPipTargets>>,
     geometry: Option<Res<super::geo_gbuffer::ExtractedGeoFrame>>,
@@ -2842,11 +3098,13 @@ pub(crate) fn draw_vehicle_hud_2d(
     mut details: super::gpu_timers::Details,
     mut ctx: RenderContext,
 ) {
+    let live_scope = viewmodel.as_deref().map(|vm| vm.1);
     let has_infantry_hud = (extracted.0.player_connected && !extracted.0.is_spectator)
         || extracted.0.infantry_toast.is_some()
         || extracted.0.infantry_mounted_ads
         || extracted.0.infantry_med_inspect_open
-        || (extracted.0.infantry_ads_progress > 0.73 && !extracted.0.infantry_optic_id.is_empty())
+        || (extracted.0.infantry_ads_progress > 0.64 && !extracted.0.infantry_optic_id.is_empty())
+        || live_scope.is_some_and(|l| l.active && l.ads_alpha > 0.01)
         || extracted
             .0
             .infantry_medical_detailed
@@ -2899,7 +3157,7 @@ pub(crate) fn draw_vehicle_hud_2d(
     let own_pip_active = xray_pip.as_deref().is_some_and(|p| p.own_active);
     let hit_pip_active = xray_pip.as_deref().is_some_and(|p| p.hit_active);
     let med_pip_active = xray_pip.as_deref().is_some_and(|p| p.med_active);
-    let (mut verts, aperture_u) = build_vehicle_hud_vertices(
+    let (mut verts, aperture_u) = build_vehicle_hud_vertices_with_scope(
         &extracted.0,
         w,
         h,
@@ -2908,6 +3166,7 @@ pub(crate) fn draw_vehicle_hud_2d(
         own_pip_active,
         hit_pip_active,
         med_pip_active,
+        live_scope,
     );
     if let Some(probe) = geometry.as_deref().and_then(|geo| geo.probe.as_ref()) {
         let mut batch = HudBatch { verts };

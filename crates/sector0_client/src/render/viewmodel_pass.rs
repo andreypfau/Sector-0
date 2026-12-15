@@ -52,6 +52,168 @@ fn lens_aperture(w: f32, h: f32, mag: f32, ads: f32) -> [f32; 4] {
     let radius = if mag > 1.5 { scope_radius(h, mag) } else { 0. };
     [w * 0.5, h * 0.5, radius * t * t * (3. - 2. * t), 0.]
 }
+
+/// Live screen-space projection of the active 3D optic eyepiece computed from the exact
+/// `proj * optic_model` matrix used to rasterize the 3D scope housing. Shared across
+/// `viewmodel_pass`, `post_chain`, and `hud_2d` so housing, cutout, glass shader, and
+/// reticle stay pixel-locked through recoil, breathing, sway, and ADS transitions.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LiveScopeProjection {
+    pub active: bool,
+    pub magnified: bool,
+    /// Rear ocular bell center in normalized viewport UV (`0..1`, top-left origin).
+    pub center_uv: [f32; 2],
+    /// Interior reticle plane center in normalized viewport UV (parallax-shifted inside glass).
+    pub reticle_uv: [f32; 2],
+    /// Clear glass aperture radius in units of viewport height (`radius_px / h`; `0` for 1x).
+    pub radius_h: f32,
+    /// Unit screen-space right vector of the 3D optic housing in pixel coordinates (`+X` right, `+Y` down).
+    pub screen_right: [f32; 2],
+    /// Signed eyebox shadow lag (`[dx, dy, mag]`) combining sway, bob, and live recoil kick.
+    pub eyebox: [f32; 3],
+    /// Normalized gunfire recoil kick `[0, 1]` driving dynamic scope shadow sweep.
+    pub recoil_kick_01: f32,
+    /// Smoothstepped ADS opacity `[0, 1]`.
+    pub ads_alpha: f32,
+}
+
+impl Default for LiveScopeProjection {
+    fn default() -> Self {
+        Self {
+            active: false,
+            magnified: false,
+            center_uv: [0.5, 0.5],
+            reticle_uv: [0.5, 0.5],
+            radius_h: 0.0,
+            screen_right: [1.0, 0.0],
+            eyebox: [0.0; 3],
+            recoil_kick_01: 0.0,
+            ads_alpha: 0.0,
+        }
+    }
+}
+
+fn project_vm_point_uv(proj: Mat4, p_cam: Vec3) -> Option<[f32; 2]> {
+    if !p_cam.is_finite() || p_cam.z >= -0.025 {
+        return None;
+    }
+    let clip = proj * p_cam.extend(1.0);
+    if !clip.is_finite() || clip.w.abs() < 1e-5 {
+        return None;
+    }
+    let ndc_x = clip.x / clip.w;
+    let ndc_y = clip.y / clip.w;
+    Some([ndc_x * 0.5 + 0.5, 0.5 - ndc_y * 0.5])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_live_scope_aperture(
+    proj: Mat4,
+    optic_model: Mat4,
+    eye_local_m: Vec3,
+    ret_local_m: Vec3,
+    lens_radius_u: f32,
+    optic_mag: f32,
+    ads_t: f32,
+    aspect: f32,
+    lens_motion: Vec2,
+    recoil_eyebox: [f32; 3],
+) -> LiveScopeProjection {
+    let mut out = LiveScopeProjection::default();
+    let ads_open = ((ads_t - 0.62) / 0.24).clamp(0.0, 1.0);
+    let open_s = ads_open * ads_open * (3.0 - 2.0 * ads_open);
+    let ads_fade = ((ads_t - 0.66) / 0.20).clamp(0.0, 1.0);
+    let ads_alpha = ads_fade * ads_fade * (3.0 - 2.0 * ads_fade);
+    if ads_alpha <= 0.001 && open_s <= 0.001 {
+        return out;
+    }
+    let p_eye = optic_model.transform_point3(eye_local_m);
+    let Some(center_uv) = project_vm_point_uv(proj, p_eye) else {
+        return out;
+    };
+    let p_ret = optic_model.transform_point3(ret_local_m);
+    let raw_ret_uv = project_vm_point_uv(proj, p_ret).unwrap_or(center_uv);
+
+    let r_local_m = (lens_radius_u.max(0.66) * 1.11) / 32.0;
+    let p_right = optic_model.transform_point3(eye_local_m + Vec3::new(r_local_m, 0.0, 0.0));
+    let p_up = optic_model.transform_point3(eye_local_m + Vec3::new(0.0, r_local_m, 0.0));
+    let right_uv = project_vm_point_uv(proj, p_right);
+    let up_uv = project_vm_point_uv(proj, p_up);
+
+    let safe_aspect = aspect.max(0.25);
+    let mut screen_right = [1.0_f32, 0.0];
+    let mut radius_h = 0.0_f32;
+    if let Some(ruv) = right_uv {
+        let dx = (ruv[0] - center_uv[0]) * safe_aspect;
+        let dy = ruv[1] - center_uv[1];
+        let len = dx.hypot(dy);
+        if len > 1e-4 {
+            screen_right = [dx / len, dy / len];
+        }
+        radius_h = len;
+    }
+    if let Some(uuv) = up_uv {
+        let dx = (uuv[0] - center_uv[0]) * safe_aspect;
+        let dy = uuv[1] - center_uv[1];
+        let ulen = dx.hypot(dy);
+        radius_h = if radius_h > 1e-4 {
+            0.5 * (radius_h + ulen)
+        } else {
+            ulen
+        };
+    }
+
+    let magnified = optic_mag > 1.5;
+    let live_radius_h = if magnified {
+        let base_r = if radius_h > 1e-4 {
+            radius_h
+        } else {
+            scope_radius(1.0, optic_mag)
+        };
+        base_r.clamp(0.09, 0.44) * open_s
+    } else {
+        0.0
+    };
+
+    // Subtle interior reticle parallax inside magnified scopes (clamped cleanly within glass);
+    // 1x holographics track the projected glass plane directly.
+    let reticle_uv = if magnified && live_radius_h > 1e-4 {
+        let mut dx = (raw_ret_uv[0] - center_uv[0]) * safe_aspect;
+        let mut dy = raw_ret_uv[1] - center_uv[1];
+        let max_shift = live_radius_h * 0.16;
+        let dlen = dx.hypot(dy);
+        if dlen > max_shift && dlen > 1e-6 {
+            let s = max_shift / dlen;
+            dx *= s;
+            dy *= s;
+        }
+        [center_uv[0] + dx / safe_aspect, center_uv[1] + dy]
+    } else {
+        raw_ret_uv
+    };
+
+    // Eyebox shadow combines sway/walk lag with live recoil pitch/yaw/Z punch.
+    let recoil_vec = Vec2::new(
+        recoil_eyebox[0] * 0.45,
+        -recoil_eyebox[1] * 0.16 + recoil_eyebox[2] * 3.8,
+    );
+    let recoil_kick_01 = (recoil_eyebox[1].abs() * 0.17
+        + recoil_eyebox[2].abs() * 14.0
+        + recoil_eyebox[0].abs() * 0.18)
+        .clamp(0.0, 1.0);
+    let drift = (lens_motion + recoil_vec).clamp_length_max(1.0);
+
+    out.active = true;
+    out.magnified = magnified;
+    out.center_uv = center_uv;
+    out.reticle_uv = reticle_uv;
+    out.radius_h = live_radius_h;
+    out.screen_right = screen_right;
+    out.eyebox = [drift.x, drift.y, drift.length().max(recoil_kick_01 * 0.72)];
+    out.recoil_kick_01 = recoil_kick_01;
+    out.ads_alpha = ads_alpha;
+    out
+}
 const ARM_MAX_VERTS: usize = 256;
 const ARM_MAX_INDICES: usize = 384;
 const FLASH_MAX_VERTS: usize = 24;
@@ -87,8 +249,10 @@ struct ExtractedViewmodel {
     pose: ViewmodelPose,
     scale_1p: f32,
     optic_mag: f32,
+    optic_lens_radius_u: f32,
     visual_tip: [f32; 3],
     lens_motion: Vec2,
+    recoil_eyebox: [f32; 3],
     local_sky_light: f32,
     local_block_light: f32,
     player_skin: Option<(String, std::sync::Arc<[u8]>, bool)>,
@@ -111,8 +275,10 @@ impl Default for ExtractedViewmodel {
             pose: ViewmodelPose::default(),
             scale_1p: 1.28,
             optic_mag: 0.,
+            optic_lens_radius_u: 0.,
             visual_tip: [0.; 3],
             lens_motion: Vec2::ZERO,
+            recoil_eyebox: [0.; 3],
             local_sky_light: 1.0,
             local_block_light: 0.0,
             player_skin: None,
@@ -244,7 +410,7 @@ pub(crate) fn compute_viewmodel_tint(
 }
 
 #[derive(Resource, Default)]
-pub(super) struct ExtractedViewmodelRes(ExtractedViewmodel);
+pub(crate) struct ExtractedViewmodelRes(ExtractedViewmodel, pub(super) LiveScopeProjection);
 
 impl ExtractedViewmodelRes {
     pub(super) fn owns_arms(&self) -> bool {
@@ -256,6 +422,14 @@ impl ExtractedViewmodelRes {
         if !ex.active || ex.optic_mag <= 1.5 || ex.pose.ads_t <= 0. {
             return [0.; 4];
         }
+        if self.1.active && self.1.magnified && self.1.radius_h > 0.0 {
+            return [
+                self.1.radius_h,
+                self.1.eyebox[0],
+                self.1.eyebox[1],
+                self.1.eyebox[2],
+            ];
+        }
         let drift = ex.lens_motion.clamp_length_max(1.);
         [
             scope_radius(1., ex.optic_mag),
@@ -263,6 +437,19 @@ impl ExtractedViewmodelRes {
             drift.y,
             drift.length(),
         ]
+    }
+
+    pub(super) fn scope_center_params(&self) -> [f32; 4] {
+        if self.1.active && self.1.magnified && self.1.radius_h > 0.0 {
+            [
+                self.1.center_uv[0],
+                self.1.center_uv[1],
+                self.1.ads_alpha,
+                self.1.recoil_kick_01,
+            ]
+        } else {
+            [0.5, 0.5, 0.0, 0.0]
+        }
     }
 }
 
@@ -522,9 +709,9 @@ pub(super) fn extract_viewmodel_state(
         ex.active = true;
         ex.weapon_id = ws.weapon_id.clone();
         ex.attachments = ws.equipped_attachments.clone();
-        ex.optic_mag = cat
-            .attachment_def(&ex.attachments[0])
-            .map_or(0., |a| a.magnification);
+        let optic_def = cat.attachment_def(&ex.attachments[0]);
+        ex.optic_mag = optic_def.map_or(0., |a| a.magnification);
+        ex.optic_lens_radius_u = optic_def.map_or(0., |a| a.ocular_lens_radius_u);
         ex.lens_motion = Vec2::new(
             inf.sway_lag_yaw_deg * 0.65
                 + inf.strafe_lean_deg * 0.17
@@ -533,6 +720,11 @@ pub(super) fn extract_viewmodel_state(
                 + inf.vertical_lag_m * 19.
                 + (2. * inf.walk_bob_phase).cos() * inf.walk_bob_strength * 0.22,
         );
+        ex.recoil_eyebox = [
+            inf.recoil.camera_yaw_deg.clamp(-4.0, 4.0) * 0.35 + inf.recoil.spring_roll_deg * 0.25,
+            inf.recoil.spring_pitch_deg.max(0.0),
+            inf.recoil.spring_z_m.clamp(0.0, 0.105),
+        ];
         if !ws.mag_id.is_empty() && inf.qa.weapon_override.is_none() {
             ex.attachments[4].clone_from(&ws.mag_id);
         }
@@ -1656,7 +1848,7 @@ fn first_person_arms(
 fn draw_viewmodel_1p(
     mut commands: Commands,
     view: ViewQuery<&ViewTarget>,
-    extracted: Res<ExtractedViewmodelRes>,
+    mut extracted: ResMut<ExtractedViewmodelRes>,
     sky: Option<Res<ExtractedSky>>,
     hdr_target: Option<Res<Sector0HdrTarget>>,
     device: Res<RenderDevice>,
@@ -1665,6 +1857,7 @@ fn draw_viewmodel_1p(
     mut details: super::gpu_timers::Details,
     mut ctx: RenderContext,
 ) {
+    extracted.1 = LiveScopeProjection::default();
     if !extracted.0.active {
         return;
     }
@@ -1959,6 +2152,7 @@ fn draw_viewmodel_1p(
     let mut flash_index_count = 0u32;
     let mut flash_slot: Option<usize> = None;
     let mut vm_muzzle_light = [0.0_f32, 0.0, -1.0, 0.0];
+    let mut live_scope = LiveScopeProjection::default();
 
     if let Some(ref rs) = extracted.0.render_spec {
         let upm = rs.units_per_meter.max(1.0);
@@ -1985,6 +2179,47 @@ fn draw_viewmodel_1p(
                 Mat4::from_translation(local_m)
             };
             let m = weapon_model * slot_mat;
+            if slot_idx == 0 && radio.is_none() && tray.is_none() && pose.ads_t > 0.55 {
+                let akey = format!("attach:{att_id}");
+                let extra_y = if att_id == "optic_eotech_exps3" {
+                    0.25 / 32.0
+                } else {
+                    0.0
+                };
+                let att_baked = gpu
+                    .meshes
+                    .get(&akey)
+                    .and_then(|o| o.as_ref())
+                    .and_then(|am| am.baked.as_ref());
+                let bone_pivot = |name: &str| {
+                    att_baked.and_then(|ab| {
+                        ab.bone_by_name
+                            .get(name)
+                            .and_then(|&idx| ab.bones.get(idx))
+                            .map(|b| b.pivot_m)
+                    })
+                };
+                let eye_m = bone_pivot("eye_anchor")
+                    .or_else(|| bone_pivot("lens_rear"))
+                    .unwrap_or(Vec3::new(0.0, 1.4 / 32.0, 0.0))
+                    + Vec3::new(0.0, extra_y, 0.0);
+                let ret_m = bone_pivot("reticle_plane")
+                    .or_else(|| bone_pivot("lens_rear"))
+                    .unwrap_or(eye_m)
+                    + Vec3::new(0.0, extra_y, 0.0);
+                live_scope = project_live_scope_aperture(
+                    proj,
+                    m,
+                    eye_m,
+                    ret_m,
+                    extracted.0.optic_lens_radius_u,
+                    extracted.0.optic_mag,
+                    pose.ads_t,
+                    aspect,
+                    extracted.0.lens_motion,
+                    extracted.0.recoil_eyebox,
+                );
+            }
             let selected_slot = extracted.0.customize_slot == Some(slot_idx as u8);
             let att_tint = if selected_slot {
                 [1.18, 1.06, 0.78, 0.22]
@@ -2105,6 +2340,7 @@ fn draw_viewmodel_1p(
             ];
         }
     }
+    extracted.1 = live_scope;
 
     if let Some((skin_key, skin_px, slim)) = extracted.0.player_skin.as_ref()
         && gpu.player_skin_key != *skin_key
@@ -2219,14 +2455,23 @@ fn draw_viewmodel_1p(
             } else if let Some(pose) = radio {
                 [0., 0., 0., pose.dim]
             } else if key.strip_prefix("attach:") == Some(extracted.0.attachments[0].as_str()) {
-                // Clear only the glass assembly. Cutting a disk out of every
-                // draw erased foreground geometry, hands and effects.
-                lens_aperture(
-                    size.x as f32,
-                    size.y as f32,
-                    extracted.0.optic_mag,
-                    pose.ads_t,
-                )
+                // Clear only the glass assembly using the exact live 3D-projected eyepiece so
+                // the cutout never separates from the 3D scope housing during gunfire recoil.
+                if extracted.1.active && extracted.1.magnified && extracted.1.radius_h > 0.0 {
+                    [
+                        extracted.1.center_uv[0] * size.x as f32,
+                        extracted.1.center_uv[1] * size.y as f32,
+                        extracted.1.radius_h * size.y as f32,
+                        0.0,
+                    ]
+                } else {
+                    lens_aperture(
+                        size.x as f32,
+                        size.y as f32,
+                        extracted.0.optic_mag,
+                        pose.ads_t,
+                    )
+                }
             } else {
                 [0.; 4]
             },
@@ -2707,6 +2952,99 @@ mod tests {
         assert_eq!(radius(8., 1.), scope_radius(720., 8.));
         assert_eq!(radius(1., 1.), 0.);
         assert!(std::mem::size_of::<ViewmodelUniforms>() <= 256);
+    }
+
+    #[test]
+    fn live_scope_projection_tracks_3d_eyepiece_under_heavy_recoil_pitch_and_kickback() {
+        let root = crate::vehicle::catalog::default_assets_root();
+        let catalog = ClientWeaponCatalog::load_from_assets(&root);
+        let rs = catalog.render_spec("awm_338").unwrap();
+        let opt = catalog.attachment_def("optic_pm2_8x").unwrap();
+        let eye_u = catalog.optic_eye_anchor("optic_pm2_8x").unwrap();
+        let eye_local_m = Vec3::new(-eye_u[0] / 32.0, eye_u[1] / 32.0, eye_u[2] / 32.0);
+        let ret_local_m = Vec3::new(-eye_u[0] / 32.0, eye_u[1] / 32.0, (eye_u[2] - 0.85) / 32.0);
+        let slot_local_m = Vec3::new(
+            -rs.anchors.slot_optic[0] / 32.0,
+            rs.anchors.slot_optic[1] / 32.0,
+            rs.anchors.slot_optic[2] / 32.0,
+        );
+        let aspect = 16.0_f32 / 9.0;
+        let proj = reverse_z_perspective_rh(70.0_f32.to_radians(), aspect, 0.03);
+        let scale = weapon_1p_scale("awm_338", &catalog);
+
+        // At rest ADS, projected ocular sits at dead-center (0.5, 0.5).
+        let rest_ctrl = InfantryControlState {
+            ads_progress_01: 1.0,
+            fire_anim_s: 1.0,
+            ..Default::default()
+        };
+        let rest_pose =
+            crate::infantry::state::compute_viewmodel_pose("awm_338", "optic_pm2_8x", 0, &rest_ctrl, &catalog);
+        let rest_rot = Quat::from_euler(
+            EulerRot::YXZ,
+            rest_pose.rot_deg.y.to_radians(),
+            rest_pose.rot_deg.x.to_radians(),
+            rest_pose.rot_deg.z.to_radians(),
+        );
+        let rest_m =
+            Mat4::from_scale_rotation_translation(Vec3::splat(scale), rest_rot, rest_pose.pos_m)
+                * Mat4::from_translation(slot_local_m);
+        let rest_proj = project_live_scope_aperture(
+            proj,
+            rest_m,
+            eye_local_m,
+            ret_local_m,
+            opt.ocular_lens_radius_u,
+            opt.magnification,
+            rest_pose.ads_t,
+            aspect,
+            Vec2::ZERO,
+            [0.0; 3],
+        );
+        assert!(rest_proj.active && rest_proj.magnified);
+        assert!((rest_proj.center_uv[0] - 0.5).abs() < 0.015);
+        assert!((rest_proj.center_uv[1] - 0.5).abs() < 0.015);
+        assert!(rest_proj.radius_h > 0.20 && rest_proj.radius_h < 0.32);
+
+        // Under heavy gunfire recoil pitch + Z kickback, live projection MUST track exact 3D eye_anchor!
+        let mut kick_ctrl = InfantryControlState {
+            ads_progress_01: 1.0,
+            fire_anim_s: 0.04,
+            ..Default::default()
+        };
+        kick_ctrl.recoil.spring_z_m = 0.055;
+        kick_ctrl.recoil.spring_pitch_deg = 5.5;
+        kick_ctrl.recoil.spring_roll_deg = 3.2;
+        let kick_pose =
+            crate::infantry::state::compute_viewmodel_pose("awm_338", "optic_pm2_8x", 0, &kick_ctrl, &catalog);
+        let kick_rot = Quat::from_euler(
+            EulerRot::YXZ,
+            kick_pose.rot_deg.y.to_radians(),
+            kick_pose.rot_deg.x.to_radians(),
+            kick_pose.rot_deg.z.to_radians(),
+        );
+        let kick_m =
+            Mat4::from_scale_rotation_translation(Vec3::splat(scale), kick_rot, kick_pose.pos_m)
+                * Mat4::from_translation(slot_local_m);
+        let kick_proj = project_live_scope_aperture(
+            proj,
+            kick_m,
+            eye_local_m,
+            ret_local_m,
+            opt.ocular_lens_radius_u,
+            opt.magnification,
+            kick_pose.ads_t,
+            aspect,
+            Vec2::ZERO,
+            [0.4, 5.5, 0.055],
+        );
+        let expected_uv = project_vm_point_uv(proj, kick_m.transform_point3(eye_local_m)).unwrap();
+        assert!((kick_proj.center_uv[0] - expected_uv[0]).abs() < 1e-5);
+        assert!((kick_proj.center_uv[1] - expected_uv[1]).abs() < 1e-5);
+        // Kickback shifts the eyepiece off static screen center and triggers recoil eyebox shadow.
+        assert!((kick_proj.center_uv[1] - 0.5).abs() > 0.01);
+        assert!(kick_proj.recoil_kick_01 > 0.5);
+        assert!(kick_proj.eyebox[2] > 0.35);
     }
 
     #[test]

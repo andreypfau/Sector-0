@@ -1639,10 +1639,9 @@ pub fn poll_infantry_controls(
         }
 
         // Weapon actions when holding a firearm.
-        let shift_held = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
         if let Some(ref ws) = active_ws {
-            // Reload (`R` without Shift — `Shift+R` opens Magazine Packing).
-            if keys.just_pressed(KeyCode::KeyR) && !shift_held {
+            // Reload (`R` always reloads a held firearm, even while crouching/holding Shift).
+            if keys.just_pressed(KeyCode::KeyR) {
                 let _ = send_sector0_client_message(
                     &mut conn,
                     &ClientMessage::WeaponActionRequest(WeaponActionRequestMsg {

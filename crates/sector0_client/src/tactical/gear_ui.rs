@@ -64,6 +64,7 @@ pub struct GearUiState {
     pub customize_candidate_count: usize,
     /// Client-side cursor for `MagPackAction(SwitchBoxSlot)` so `Tab` advances through all 36 slots cleanly.
     pub mag_pack_candidate_box_slot: u8,
+    last_server_mag_pack_active: bool,
     pub qa: QaGearPreview,
 }
 
@@ -341,6 +342,34 @@ fn send_panel_close_packet(panel: GearPanelKind, conn: &mut ClientConnection) {
     }
 }
 
+fn reconcile_gear_panel_state(
+    gear_ui: &mut GearUiState,
+    world_state: &Sector0ClientWorldState,
+    has_active_weapon: bool,
+) {
+    let server_mag_pack_active = world_state.mag_pack.as_ref().is_some_and(|m| m.active);
+    if server_mag_pack_active
+        && !gear_ui.last_server_mag_pack_active
+        && gear_ui.active_panel == GearPanelKind::None
+    {
+        gear_ui.active_panel = GearPanelKind::MagPacking;
+    }
+    gear_ui.last_server_mag_pack_active = server_mag_pack_active;
+
+    // Never keep an invisible modal open if its backing state is absent or ended.
+    if gear_ui.active_panel == GearPanelKind::MagPacking
+        && active_mag_pack(world_state, gear_ui).is_none_or(|m| !m.active)
+    {
+        gear_ui.active_panel = GearPanelKind::None;
+    }
+    if gear_ui.active_panel == GearPanelKind::WeaponCustomize
+        && gear_ui.qa.gear.is_none()
+        && !has_active_weapon
+    {
+        gear_ui.active_panel = GearPanelKind::None;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn poll_gear_ui_controls(
     bag: BenchInventory,
@@ -363,6 +392,9 @@ pub fn poll_gear_ui_controls(
         gear_ui.prepared_id = None;
         gear_ui.subscribe_after = 0.;
         gear_ui.bench = None;
+        gear_ui.active_panel = GearPanelKind::None;
+        gear_ui.last_server_mag_pack_active = false;
+        guard.inf.customize_open = false;
         return;
     }
     let snapshot = world_state.bench_snapshot.as_ref();
@@ -430,12 +462,8 @@ pub fn poll_gear_ui_controls(
             gear_ui.pending = None;
         }
     }
-    // Auto-switch to MagPacking if server activates a session.
-    if world_state.mag_pack.as_ref().is_some_and(|m| m.active)
-        && gear_ui.active_panel == GearPanelKind::None
-    {
-        gear_ui.active_panel = GearPanelKind::MagPacking;
-    }
+    let has_active_weapon = active_weapon_state(&world_state, &guard.inf).is_some();
+    reconcile_gear_panel_state(&mut gear_ui, &world_state, has_active_weapon);
 
     let screen_open = guard.screens.as_ref().is_some_and(|s| !s.is_empty())
         || guard
@@ -561,12 +589,22 @@ pub fn poll_gear_ui_controls(
     let held_slot = selected_q.iter().next().map(|s| s.0.min(8)).unwrap_or(0);
     let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
 
-    // `Shift+R` — Open/close Magazine Packing session directly from client for held magazine slot.
+    // `Shift+R` — Close active Magazine Packing, or request opening one when not holding a firearm.
+    // Panel only opens once the server confirms an active session so non-magazine slots never trap input.
     if shift && keys.just_pressed(KeyCode::KeyR) {
         let prev = gear_ui.active_panel;
-        let opening = prev != GearPanelKind::MagPacking;
-        if let Some(mut conn) = connections.iter_mut().next() {
-            if opening {
+        if prev == GearPanelKind::MagPacking {
+            if let Some(mut conn) = connections.iter_mut().next() {
+                send_panel_close_packet(GearPanelKind::MagPacking, &mut conn);
+            }
+            gear_ui.active_panel = GearPanelKind::None;
+            sound_requests.write(PlaySoundRequest {
+                relative_path: "weapon/ammo_box_open.ogg".to_owned(),
+            });
+            return;
+        }
+        if !has_active_weapon {
+            if let Some(mut conn) = connections.iter_mut().next() {
                 send_panel_close_packet(prev, &mut conn);
                 let _ = send_sector0_client_message(
                     &mut conn,
@@ -576,19 +614,12 @@ pub fn poll_gear_ui_controls(
                         box_slot: 255,
                     }),
                 );
-            } else {
-                send_panel_close_packet(GearPanelKind::MagPacking, &mut conn);
             }
+            if prev != GearPanelKind::None {
+                gear_ui.active_panel = GearPanelKind::None;
+            }
+            return;
         }
-        gear_ui.active_panel = if opening {
-            GearPanelKind::MagPacking
-        } else {
-            GearPanelKind::None
-        };
-        sound_requests.write(PlaySoundRequest {
-            relative_path: "weapon/ammo_box_open.ogg".to_owned(),
-        });
-        return;
     }
 
     // `G` — Plate Carrier / Tactical Gear panel (on foot).
@@ -687,6 +718,7 @@ pub fn poll_gear_ui_controls(
             send_panel_close_packet(prev, &mut conn);
         }
         gear_ui.active_panel = GearPanelKind::None;
+        guard.inf.customize_open = false;
         return;
     }
 
@@ -1008,5 +1040,44 @@ mod tests {
         assert!((f32::from(g.total_gear_kg_q) * 0.01 - 18.4).abs() < 0.01);
         assert_eq!(p.backpack.expect("bp").slots.len(), 4);
         assert_eq!(p.mag_pack.expect("mp").mag_rounds.len(), 19);
+    }
+
+    #[test]
+    fn mag_packing_panel_never_stays_open_without_active_session_or_reopens_after_close() {
+        let mut gear = GearUiState::default();
+        let mut world = Sector0ClientWorldState::default();
+
+        // No server session -> invisible MagPacking must immediately close.
+        gear.active_panel = GearPanelKind::MagPacking;
+        reconcile_gear_panel_state(&mut gear, &world, true);
+        assert_eq!(gear.active_panel, GearPanelKind::None);
+
+        // Rising edge from server opens MagPacking cleanly.
+        let mut sess = sample_qa_gear_preview().mag_pack.unwrap();
+        world.mag_pack = Some(sess.clone());
+        reconcile_gear_panel_state(&mut gear, &world, false);
+        assert_eq!(gear.active_panel, GearPanelKind::MagPacking);
+
+        // Closing locally must NOT immediately re-open while stale server packet is still in flight.
+        gear.active_panel = GearPanelKind::None;
+        reconcile_gear_panel_state(&mut gear, &world, false);
+        assert_eq!(gear.active_panel, GearPanelKind::None);
+
+        // Server ending session closes MagPacking automatically.
+        gear.active_panel = GearPanelKind::MagPacking;
+        sess.active = false;
+        world.mag_pack = Some(sess);
+        reconcile_gear_panel_state(&mut gear, &world, false);
+        assert_eq!(gear.active_panel, GearPanelKind::None);
+
+        // Switching away from firearm closes live WeaponCustomize; QA preview stays intact.
+        gear.active_panel = GearPanelKind::WeaponCustomize;
+        reconcile_gear_panel_state(&mut gear, &world, false);
+        assert_eq!(gear.active_panel, GearPanelKind::None);
+
+        gear.qa = sample_qa_gear_preview();
+        gear.active_panel = GearPanelKind::MagPacking;
+        reconcile_gear_panel_state(&mut gear, &world, false);
+        assert_eq!(gear.active_panel, GearPanelKind::MagPacking);
     }
 }

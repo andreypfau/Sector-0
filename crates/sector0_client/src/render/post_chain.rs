@@ -73,6 +73,7 @@ struct PostFinalUniforms {
     feed: [f32; 4],
     medical: [[f32; 4]; 2],
     scope: [f32; 4],
+    scope_center: [f32; 4],
     blizzard: [f32; 4],
     weather_fx: [f32; 4], // x = rain_face, y = pitch_up_01, z = lightning_flash, w = lightning_close
 }
@@ -1156,6 +1157,9 @@ pub(super) fn run_post_chain(
     let u = PostFinalUniforms {
         medical: extracted.medical,
         scope: viewmodel.as_deref().map_or([0.; 4], |v| v.scope_params()),
+        scope_center: viewmodel
+            .as_deref()
+            .map_or([0.5, 0.5, 0., 0.], |v| v.scope_center_params()),
         blizzard: blizzard_uniform,
         weather_fx: weather_fx_uniform,
         relative_from_clip: rel_from_clip.to_cols_array_2d(),
