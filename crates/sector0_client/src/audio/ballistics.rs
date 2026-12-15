@@ -106,11 +106,12 @@ pub(crate) fn compute_ballistic_acoustics(
 ) -> BallisticAcoustics {
     let enc = enclosure_01.clamp(0.0, 1.0);
     if is_local {
+        let local_cap = if base_gain > 1.05 { 0.795 } else { 0.78 };
         return BallisticAcoustics {
             audible: base_gain > 0.001,
             delay_s: 0.0,
             // Stay below output::Output 0.80 limiter knee so rapid fire never pumps or clips.
-            gain: (base_gain * 0.72 * (1.0 + enc * 0.08)).clamp(0.0, 0.78),
+            gain: (base_gain * 0.72 * (1.0 + enc * 0.08)).clamp(0.0, local_cap),
             pan: 0.0,
             cutoff_hz: 18_500.0,
             indoor_slap_gain: if enc > 0.25 { (enc - 0.25) * 0.42 } else { 0.0 },
@@ -329,6 +330,7 @@ pub(super) fn play_ballistic_audio(
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
     ears: listener::Listener,
+    phys: Option<Res<crate::tactical::physics::SecondaryPhysicsState>>,
     mut ballistic: MessageReader<BallisticSound>,
     mut flybys: Option<MessageReader<BulletFlybyEvent>>,
     audio_res: Res<KiraAudioState>,
@@ -339,6 +341,11 @@ pub(super) fn play_ballistic_audio(
     };
     let pose = ears.pose();
     let seated = ears.seated();
+    let conc = phys
+        .as_deref()
+        .map_or(0.0, |p| p.concussion_trauma.clamp(0.0, 1.0));
+    let conc_duck = 1.0 - 0.68 * conc;
+    let conc_cutoff = 18_500.0 * f64::from((1.0 - 0.94 * conc).max(0.045));
     let terrain = propagation::Terrain(columns.as_deref().zip(blocks.as_deref()));
 
     for ev in ballistic.read() {
@@ -354,7 +361,7 @@ pub(super) fn play_ballistic_audio(
         } else {
             (DVec3::ZERO, 0.0, 0.0)
         };
-        let ac = compute_ballistic_acoustics(
+        let mut ac = compute_ballistic_acoustics(
             offset,
             yaw,
             ev.max_range_m,
@@ -364,6 +371,10 @@ pub(super) fn play_ballistic_audio(
             seated,
             ev.is_local,
         );
+        if conc > 0.02 {
+            ac.gain *= conc_duck;
+            ac.cutoff_hz = ac.cutoff_hz.min(conc_cutoff);
+        }
         if !ac.audible {
             continue;
         }

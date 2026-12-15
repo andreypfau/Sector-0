@@ -127,18 +127,52 @@ fn step_client_detached_turrets(
 fn project_vehicle_hit_decals(
     mut events: MessageReader<Sector0ServerEvent>,
     world_state: Res<Sector0ClientWorldState>,
+    catalog: Res<VehicleSpecCatalog>,
     mut decals: ResMut<Sector0DecalStore>,
 ) {
     for ev in events.read() {
         if let ServerMessage::VehicleHitDecal(hit) = &ev.message
             && let Some(rec) = world_state.vehicles.get(&hit.vehicle_id)
         {
-            let rot = vehicle_hull_quat(rec);
             let local = Vec3::from_array(hit.local_pos);
             if !local.is_finite() {
                 continue;
             }
-            let world_pos = DVec3::from_array(rec.pos) + (rot * local).as_dvec3();
+            let rot = vehicle_hull_quat(rec);
+            let hull_pos = DVec3::from_array(rec.smooth_pos());
+            // `VehicleHitDecalMsg::local_pos` is in `parent_bone` GeckoLib rest-pose units (16 u/m).
+            let (world_pos, world_norm) = if let (Some(spec), Some(geo)) =
+                (catalog.get(&rec.spec_id), catalog.geo(&rec.spec_id))
+                && let Some(bone_mat) = sector0_ballistics::BoneWorldTransforms::single_bone_world_mat(
+                    geo,
+                    spec,
+                    &hit.parent_bone,
+                    hull_pos,
+                    rot,
+                    rec.smooth_turret_yaw_rad(),
+                    rec.smooth_turret_pitch_rad(),
+                    rec.smooth_rcws_yaw_rad(),
+                    rec.smooth_rcws_pitch_rad(),
+                    &sector0_ballistics::armor_trace::BonePoseExtras::default(),
+                )
+            {
+                let wp = bone_mat.transform_point3(local);
+                let wn = bone_mat
+                    .transform_vector3(Vec3::from_array(hit.local_normal))
+                    .normalize_or_zero();
+                (DVec3::new(f64::from(wp.x), f64::from(wp.y), f64::from(wp.z)), wn)
+            } else {
+                let u = catalog
+                    .get(&rec.spec_id)
+                    .map(|s| s.units_per_meter)
+                    .filter(|u| u.is_finite() && *u > 0.0)
+                    .unwrap_or(16.0);
+                let local_m = Vec3::new(-local.x / u, local.y / u, local.z / u);
+                let wp = hull_pos + (rot * local_m).as_dvec3();
+                let n = Vec3::from_array(hit.local_normal);
+                let wn = (rot * Vec3::new(-n.x, n.y, n.z)).normalize_or_zero();
+                (wp, wn)
+            };
             let radius = (hit.caliber_mm / 320.0).clamp(0.14, 0.75);
             let (kind, color) = match hit.kind {
                 ImpactKind::Ricochet => (DecalKind::BulletHole, [0.35, 0.35, 0.38]),
@@ -147,7 +181,6 @@ fn project_vehicle_hit_decals(
                 }
                 _ => (DecalKind::BulletHole, [0.06, 0.06, 0.065]),
             };
-            let world_norm = (rot * Vec3::from_array(hit.local_normal)).normalize_or_zero();
             decals.push(DecalEntry {
                 pos_world: [world_pos.x, world_pos.y, world_pos.z],
                 yaw_rad: rec.yaw_rad,

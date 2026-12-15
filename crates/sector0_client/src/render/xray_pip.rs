@@ -22,8 +22,8 @@ use crate::vehicle::control::VehicleControlState;
 
 pub const OWN_PIP_W: u32 = 360;
 pub const OWN_PIP_H: u32 = 236;
-pub const HIT_PIP_W: u32 = 368;
-pub const HIT_PIP_H: u32 = 188;
+pub const HIT_PIP_W: u32 = 480;
+pub const HIT_PIP_H: u32 = 248;
 pub const MED_PIP_W: u32 = 128;
 pub const MED_PIP_H: u32 = 184;
 pub const XRAY_REPLAY_DURATION_S: f32 = 5.5;
@@ -56,6 +56,8 @@ struct ExtractedXRayPip {
     own_spec: Option<VehicleSpec>,
     xray_hit: Option<(XRayHitMsg, f32)>,
     hit_spec: Option<VehicleSpec>,
+    hit_target_modules: Vec<ModuleStatusEntry>,
+    hit_target_crew_mask: Option<u8>,
     time_sec: f32,
 }
 
@@ -156,9 +158,18 @@ fn extract_xray_pip(main: Res<MainWorld>, mut out: ResMut<ExtractedXRayPipRes>) 
         if out.0.hit_spec.as_ref().map(|s| s.id.as_str()) != Some(hit.target_spec_id.as_str()) {
             out.0.hit_spec = catalog.and_then(|c| c.get(&hit.target_spec_id).cloned());
         }
+        if let Some(target_rec) = world_state.vehicles.get(&hit.target_vehicle_id) {
+            out.0.hit_target_modules = target_rec.module_health.clone();
+            out.0.hit_target_crew_mask = Some(target_rec.crew_alive_mask);
+        } else {
+            out.0.hit_target_modules.clear();
+            out.0.hit_target_crew_mask = None;
+        }
         out.0.xray_hit = Some((hit.clone(), ttl));
     } else {
         out.0.xray_hit = None;
+        out.0.hit_target_modules.clear();
+        out.0.hit_target_crew_mask = None;
     }
 }
 
@@ -949,8 +960,8 @@ fn emit_module_boxes(
         let (mut fill_col, outline_col) = module_status_colors(m.kind, hp_ratio, destroyed);
         let damaged = outline_col.is_some();
         let is_prominent = if is_hitcam {
-            // Hitcam: ONLY damaged/destroyed modules stay bold; intact internals stay very transparent.
-            fill_col[3] = if damaged { 0.90 } else { 0.13 };
+            // Hitcam: damaged/destroyed modules stand out boldly; intact internals stay clearly legible.
+            fill_col[3] = if damaged { 0.94 } else { 0.24 };
             damaged
         } else {
             // Own-tank Variant 3: damaged modules & live crew stand out cleanly; intact hardware stays faint.
@@ -1035,7 +1046,7 @@ pub fn emit_hitcam_ballistics(hit: &XRayHitMsg, elapsed_s: f32, verts: &mut Vec<
         .copied()
         .map(Vec3::from_array)
         .filter(|v| v.is_finite() && v.distance_squared(entry) > 1e-4)
-        .unwrap_or_else(|| entry * 0.5);
+        .unwrap_or(Vec3::new(0.0, 1.4, 0.0));
     let in_dir = (second - entry).normalize_or(Vec3::NEG_Z);
 
     // 1. Incoming shell trajectory line flying into entry_point and remaining cleanly readable.
@@ -1484,8 +1495,8 @@ pub(crate) fn run_xray_pip_pass(
         } else {
             0.65
         } + (elapsed_s / XRAY_REPLAY_DURATION_S - 0.5) * 0.24;
-        let pitch = 18.0_f32.to_radians();
-        let dist = radius * 2.25;
+        let pitch = 17.0_f32.to_radians();
+        let dist = radius * 1.72;
         let eye = center
             + Vec3::new(
                 side_az.sin() * pitch.cos() * dist,
@@ -1512,20 +1523,22 @@ pub(crate) fn run_xray_pip_pass(
         };
         pose_rec.sampled.valid = false;
 
-        let health_map: HashMap<&str, (f32, bool)> = hit
-            .module_deltas
+        let mut health_map: HashMap<&str, (f32, bool)> = extracted
+            .0
+            .hit_target_modules
             .iter()
-            .map(|d: &ModuleDamageDelta| {
-                let ratio = if d.max_hp > 0.01 {
-                    (d.new_hp / d.max_hp).clamp(0.0, 1.0)
-                } else if d.destroyed {
-                    0.0
-                } else {
-                    1.0
-                };
-                (d.id.as_str(), (ratio, d.destroyed))
-            })
+            .map(|m: &ModuleStatusEntry| (m.id.as_str(), (m.hp_ratio.clamp(0.0, 1.0), m.destroyed)))
             .collect();
+        for d in &hit.module_deltas {
+            let ratio = if d.max_hp > 0.01 {
+                (d.new_hp / d.max_hp).clamp(0.0, 1.0)
+            } else if d.destroyed {
+                0.0
+            } else {
+                1.0
+            };
+            health_map.insert(d.id.as_str(), (ratio, d.destroyed));
+        }
 
         render_single_pip(
             &mut ctx,
@@ -1541,18 +1554,18 @@ pub(crate) fn run_xray_pip_pass(
             &pip.hit_bones_buf,
             &pip.hit_solid_vb,
             wgpu::Color {
-                r: 0.018,
-                g: 0.024,
-                b: 0.013,
-                a: 0.92,
+                r: 0.022,
+                g: 0.030,
+                b: 0.018,
+                a: 0.94,
             },
             view_proj,
             view,
-            [0.20, 0.26, 0.16, 0.04],
-            [0.30, 0.36, 0.25, 0.40],
+            [0.28, 0.36, 0.22, 0.24],
+            [0.36, 0.44, 0.28, 0.54],
             true,
             &health_map,
-            None,
+            extracted.0.hit_target_crew_mask,
             Some((hit, elapsed_s)),
             &mut details,
         );

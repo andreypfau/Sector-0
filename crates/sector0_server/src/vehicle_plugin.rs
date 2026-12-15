@@ -6468,8 +6468,19 @@ pub fn step_vehicles(
                     firepower.can_fire_main && deploy_outcome.can_fire && !v.pod_reload_active,
                     gunner_snap.as_ref().map(|s| s.player),
                 ),
-                // Coaxial barrel-side MG firing is disabled on all tanks; SPACE fires only the roof/RCWS MG.
-                WeaponRole::CoaxMg => (false, false, None),
+                // Prefer roof/RCWS MG on SPACE; fall back to Coax MG only when the vehicle has no RCWS mount (e.g. Leopard 2A7V).
+                WeaponRole::CoaxMg => {
+                    let has_rcws = spec.weapons.iter().any(|mw| mw.role == WeaponRole::RcwsMg);
+                    if !has_rcws {
+                        (
+                            gunner_snap.as_ref().is_some_and(|s| s.fire_secondary),
+                            firepower.can_fire_secondary,
+                            gunner_snap.as_ref().map(|s| s.player),
+                        )
+                    } else {
+                        (false, false, None)
+                    }
+                }
                 WeaponRole::RcwsMg => {
                     if rcws_occupied {
                         (

@@ -128,10 +128,10 @@
       "center": [0.0, 16.0, -53.6],
       "half_extents": [16.6, 1.5, 8.4],
       "rotation_deg": [0.0, 0.0, 0.0],
-      "thickness_mm": 380.0,
+      "thickness_mm": 290.0,
       "material": "composite",
-      "ke_mult": 1.35,
-      "ce_mult": 1.75,
+      "ke_mult": 1.25,
+      "ce_mult": 1.6,
       "era_charges": 0,
       "blast_door": false
     },

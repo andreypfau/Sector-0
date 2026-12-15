@@ -17,6 +17,7 @@ use crate::render::decal_pass::Sector0DecalStore;
 use crate::render::light_cluster::{DynamicLightInput, Sector0DynamicLights};
 use crate::render::vfx_pass::{Particle, ParticleKind, Sector0VfxPool};
 use crate::tactical::uav::UavControlState;
+use crate::vehicle::catalog::{VehicleSpecCatalog, find_seat};
 use crate::vehicle::control::VehicleControlState;
 
 pub const SPEED_OF_SOUND_MPS: f32 = 343.0;
@@ -111,8 +112,21 @@ pub struct DelayedSoundEntry {
 #[derive(Clone, Debug)]
 pub struct PendingBlastWave {
     pub origin: [f64; 3],
+    pub dir: [f32; 3],
+    pub directivity: f32,
     pub tnt_eq_kg: f32,
     pub max_radius_m: f32,
+    pub remaining_s: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct PendingCasing {
+    pub shooter_entity_id: u32,
+    pub pos: DVec3,
+    pub vel: Vec3,
+    pub smoke_vel: Vec3,
+    pub kind: CasingKind,
+    pub suppressed: bool,
     pub remaining_s: f32,
 }
 
@@ -120,10 +134,14 @@ pub struct PendingBlastWave {
 pub struct SecondaryPhysicsState {
     casing_sequence: u32,
     pub casings: Vec<ShellCasing>,
+    pub pending_casings: Vec<PendingCasing>,
     pub bullets: Vec<ClientBullet>,
     pub delayed_sounds: Vec<DelayedSoundEntry>,
     pub pending_blasts: Vec<PendingBlastWave>,
     pub concussion_trauma: f32,
+    pub concussion_peak: f32,
+    pub concussion_remaining_s: f32,
+    pub concussion_duration_s: f32,
     pub fuel_fire_vfx_accum_s: f32,
 }
 
@@ -138,7 +156,12 @@ impl SecondaryPhysicsState {
         self.bullets.push(bullet);
     }
 
-    pub fn terminate_or_penetrate_bullet(&mut self, hit: DVec3, exit: Option<DVec3>) {
+    pub fn terminate_or_penetrate_bullet(
+        &mut self,
+        hit: DVec3,
+        exit: Option<DVec3>,
+        material_class: u8,
+    ) {
         let Some((idx, _)) = self
             .bullets
             .iter()
@@ -153,9 +176,11 @@ impl SecondaryPhysicsState {
         };
         if let Some(exit_pos) = exit.filter(|p| p.is_finite()) {
             let b = &mut self.bullets[idx];
-            b.prev_pos = exit_pos;
-            b.pos = exit_pos;
-            b.vel *= 0.76;
+            if material_class != sector0_weapons::VoxelMaterialClass::Foliage.wire_tag() {
+                b.prev_pos = exit_pos;
+                b.pos = exit_pos;
+                b.vel *= 0.76;
+            }
         } else {
             self.bullets.swap_remove(idx);
         }
@@ -256,9 +281,13 @@ pub fn compute_overpressure_kpa(tnt_eq_kg: f32, dist_m: f32) -> f32 {
 }
 
 /// Maps incident overpressure (`kPa`) to `[0, 1]` concussion strength (mild `0.85..2.8`, severe `2.8..52 kPa`).
+/// Enclosed armored vehicle seats are 100% shielded from exterior/muzzle blast concussion (Java `ConcussionController` parity).
 #[must_use]
 pub fn overpressure_to_concussion(kpa: f32, enclosed_vehicle: bool) -> f32 {
-    let eff = if enclosed_vehicle { kpa * 0.22 } else { kpa };
+    if enclosed_vehicle {
+        return 0.0;
+    }
+    let eff = kpa;
     if eff < 0.85 {
         0.0
     } else if eff < 2.8 {
@@ -266,6 +295,52 @@ pub fn overpressure_to_concussion(kpa: f32, enclosed_vehicle: bool) -> f32 {
     } else {
         (0.40 + 0.60 * ((eff - 2.8) / 49.2).sqrt()).clamp(0.0, 1.0)
     }
+}
+
+fn is_enclosed_vehicle_seat(
+    vehicle_ctrl: &VehicleControlState,
+    world_state: &Sector0ClientWorldState,
+    catalog: Option<&VehicleSpecCatalog>,
+) -> bool {
+    let Some(vid) = vehicle_ctrl.seated_vehicle_id else {
+        return false;
+    };
+    if let Some(rec) = world_state.vehicles.get(&vid)
+        && let Some(spec) = catalog.and_then(|c| c.get(&rec.spec_id))
+    {
+        if let Some(seat_id) = vehicle_ctrl.seated_seat_id.as_deref()
+            && let Some(seat) = find_seat(spec, seat_id)
+        {
+            return seat.is_enclosed;
+        }
+        return spec.seats.first().is_none_or(|s| s.is_enclosed);
+    }
+    true
+}
+
+fn active_listener_world_pos(
+    player_q: &Query<&PhysicsTransform, With<Player>>,
+    vehicle_ctrl: &VehicleControlState,
+    world_state: &Sector0ClientWorldState,
+    eye_offset_m: f32,
+) -> DVec3 {
+    if let Some(vid) = vehicle_ctrl.seated_vehicle_id
+        && let Some(rec) = world_state.vehicles.get(&vid)
+    {
+        let p = rec.smooth_pos();
+        return DVec3::new(p[0], p[1] + 1.85, p[2]);
+    }
+    player_q
+        .iter()
+        .next()
+        .map(|p| {
+            DVec3::new(
+                p.translation.x,
+                p.translation.y + 1.62 + f64::from(eye_offset_m),
+                p.translation.z,
+            )
+        })
+        .unwrap_or(DVec3::ZERO)
 }
 
 #[must_use]
@@ -303,17 +378,17 @@ pub(crate) fn handle_secondary_physics_events(
     mut events: MessageReader<Sector0ServerEvent>,
     sockets: Option<Res<crate::render::geo_gbuffer::FxSockets>>,
     catalog: Option<Res<ClientWeaponCatalog>>,
+    vehicle_ctrl: Res<VehicleControlState>,
+    world_state: Res<Sector0ClientWorldState>,
+    inf: Option<Res<crate::infantry::state::InfantryControlState>>,
     player_q: Query<&PhysicsTransform, With<Player>>,
     mut phys: ResMut<SecondaryPhysicsState>,
     mut vfx: ResMut<Sector0VfxPool>,
     mut decals: ResMut<Sector0DecalStore>,
     mut lights: ResMut<Sector0DynamicLights>,
 ) {
-    let listener = player_q
-        .iter()
-        .next()
-        .map(|p| DVec3::new(p.translation.x, p.translation.y + 1.62, p.translation.z))
-        .unwrap_or(DVec3::ZERO);
+    let eye_off = inf.as_deref().map_or(0.0, |i| i.smooth_eye_offset_m);
+    let listener = active_listener_world_pos(&player_q, &vehicle_ctrl, &world_state, eye_off);
 
     for ev in events.read() {
         match &ev.message {
@@ -351,27 +426,43 @@ pub(crate) fn handle_secondary_physics_events(
                         }
                         _ => right * (2.35 + jitter) + up * (1.45 + jitter * 0.5) + fwd * 0.70,
                     };
-                    phys.spawn_casing(eject_origin, eject_vel, kind);
-                    // Subtle chamber gas puff out of the ejection port on every cycled shot.
-                    vfx.push(Particle {
-                        pos_world: [eject_origin.x, eject_origin.y, eject_origin.z],
-                        vel: (right * 0.55 + up * 0.38 + fwd * 0.12).to_array(),
-                        size: if matches!(kind, CasingKind::Sniper338 | CasingKind::Pistol50Ae) {
-                            0.058
-                        } else {
-                            0.042
-                        },
-                        grow_rate: 0.22,
-                        color_hdr: [0.46, 0.46, 0.44],
-                        alpha: if shot.suppressed { 0.42 } else { 0.30 },
-                        kind: ParticleKind::Smoke,
-                        rot_rad: jitter * 6.0,
-                        gravity: -0.25,
-                        drag: 3.4,
-                        age: 0.0,
-                        lifetime: 0.26,
-                        soft_fade: 0.15,
-                    });
+                    let smoke_vel = right * 0.55 + up * 0.38 + fwd * 0.12;
+                    if kind == CasingKind::Sniper338 {
+                        // Bolt-action (.338 AWM): eject brass casing when the bolt cycles back (~0.22s recoil + 0.34s bolt_back).
+                        if phys.pending_casings.len() < 16 {
+                            phys.pending_casings.push(PendingCasing {
+                                shooter_entity_id: shot.shooter_entity_id,
+                                pos: eject_origin,
+                                vel: eject_vel,
+                                smoke_vel,
+                                kind,
+                                suppressed: shot.suppressed,
+                                remaining_s: 0.56,
+                            });
+                        }
+                    } else {
+                        phys.spawn_casing(eject_origin, eject_vel, kind);
+                        // Subtle chamber gas puff out of the ejection port on every cycled shot.
+                        vfx.push(Particle {
+                            pos_world: [eject_origin.x, eject_origin.y, eject_origin.z],
+                            vel: smoke_vel.to_array(),
+                            size: if kind == CasingKind::Pistol50Ae {
+                                0.058
+                            } else {
+                                0.042
+                            },
+                            grow_rate: 0.22,
+                            color_hdr: [0.46, 0.46, 0.44],
+                            alpha: if shot.suppressed { 0.42 } else { 0.30 },
+                            kind: ParticleKind::Smoke,
+                            rot_rad: jitter * 6.0,
+                            gravity: -0.25,
+                            drag: 3.4,
+                            age: 0.0,
+                            lifetime: 0.26,
+                            soft_fade: 0.15,
+                        });
+                    }
 
                     // Spawn client-side tracked bullet for pixel tracers & supersonic/subsonic flyby cues.
                     let ammo = catalog
@@ -408,8 +499,16 @@ pub(crate) fn handle_secondary_physics_events(
             }
             ServerMessage::WeaponBulletImpact(imp) => {
                 if imp.pos.iter().all(|v| v.is_finite()) {
-                    let exit = imp.penetrated.then_some(imp.exit_pos).flatten().map(DVec3::from_array);
-                    phys.terminate_or_penetrate_bullet(DVec3::from_array(imp.pos), exit);
+                    let exit = imp
+                        .penetrated
+                        .then_some(imp.exit_pos)
+                        .flatten()
+                        .map(DVec3::from_array);
+                    phys.terminate_or_penetrate_bullet(
+                        DVec3::from_array(imp.pos),
+                        exit,
+                        imp.material_class,
+                    );
                 }
             }
             ServerMessage::WeaponBulletBounce(bounce) => {
@@ -439,6 +538,8 @@ pub(crate) fn handle_secondary_physics_events(
                     if phys.pending_blasts.len() < 32 {
                         phys.pending_blasts.push(PendingBlastWave {
                             origin: bw.origin,
+                            dir: bw.dir,
+                            directivity: bw.directivity,
                             tnt_eq_kg: bw.tnt_eq_kg.clamp(0.05, 500.0),
                             max_radius_m: bw.max_radius_m.clamp(5.0, 250.0),
                             remaining_s: delay,
@@ -459,14 +560,6 @@ pub(crate) fn handle_secondary_physics_events(
                     vfx.spawn_explosion(d.pos, 4.5, Some(&mut lights), Some(&mut decals));
                 }
             }
-            ServerMessage::ArmorImpactEvent(ai) if ai.pos.iter().all(|v| v.is_finite()) => {
-                let dist = listener.distance(DVec3::from_array(ai.pos)) as f32;
-                if ai.outcome == 2 {
-                    phys.enqueue_acoustic_sound("gear/ricochet_helmet_1.ogg", dist);
-                } else {
-                    phys.enqueue_acoustic_sound("ballistics/shrapnel_armor_ping.ogg", dist);
-                }
-            }
             _ => {}
         }
     }
@@ -480,7 +573,11 @@ pub fn step_secondary_physics(
     joined: Query<&JoinedGame>,
     player_q: Query<&PhysicsTransform, With<Player>>,
     mut connections: Query<&mut mcrs_minecraft_network::client::ClientConnection>,
-    vehicle_ctrl: Res<VehicleControlState>,
+    (vehicle_ctrl, vehicle_catalog, inf): (
+        Res<VehicleControlState>,
+        Option<Res<VehicleSpecCatalog>>,
+        Option<Res<crate::infantry::state::InfantryControlState>>,
+    ),
     mut world_state: ResMut<Sector0ClientWorldState>,
     mut uav: ResMut<UavControlState>,
     mut phys: ResMut<SecondaryPhysicsState>,
@@ -496,11 +593,43 @@ pub fn step_secondary_physics(
         .iter()
         .next()
         .and_then(|j| u32::try_from(j.player_id).ok());
-    let listener = player_q
-        .iter()
-        .next()
-        .map(|p| DVec3::new(p.translation.x, p.translation.y + 1.62, p.translation.z))
-        .unwrap_or(DVec3::ZERO);
+    let eye_off = inf.as_deref().map_or(0.0, |i| i.smooth_eye_offset_m);
+    let listener = active_listener_world_pos(&player_q, &vehicle_ctrl, &world_state, eye_off);
+
+    // 0. Release delayed bolt-action casings on bolt_back extraction timing.
+    let mut ready_casings: Vec<PendingCasing> = Vec::new();
+    phys.pending_casings.retain_mut(|pc| {
+        pc.remaining_s -= dt;
+        if pc.remaining_s <= 0.0 {
+            ready_casings.push(pc.clone());
+            false
+        } else {
+            true
+        }
+    });
+    for pc in ready_casings {
+        let origin = if local_player_id == Some(pc.shooter_entity_id) {
+            listener + Vec3::new(0.16, -0.14, 0.0).as_dvec3()
+        } else {
+            pc.pos
+        };
+        phys.spawn_casing(origin, pc.vel, pc.kind);
+        vfx.push(Particle {
+            pos_world: [origin.x, origin.y, origin.z],
+            vel: pc.smoke_vel.to_array(),
+            size: 0.058,
+            grow_rate: 0.22,
+            color_hdr: [0.46, 0.46, 0.44],
+            alpha: if pc.suppressed { 0.42 } else { 0.30 },
+            kind: ParticleKind::Smoke,
+            rot_rad: 0.4,
+            gravity: -0.25,
+            drag: 3.4,
+            age: 0.0,
+            lifetime: 0.26,
+            soft_fade: 0.15,
+        });
+    }
 
     // 1. Step shell casings (`gravity = 9.81 m/s^2`, quaternion tumble, voxel ground bounce & floor settle).
     let mut bounced_sounds = Vec::new();
@@ -636,26 +765,48 @@ pub fn step_secondary_physics(
     }
 
     // 3. Process arriving blast waves -> Hopkinson-Cranz concussion + tinnitus + UAV auto-detach.
-    let enclosed = vehicle_ctrl.is_seated();
+    let enclosed =
+        is_enclosed_vehicle_seat(&vehicle_ctrl, &world_state, vehicle_catalog.as_deref());
     let mut shock_hit = 0.0_f32;
     phys.pending_blasts.retain_mut(|bw| {
         bw.remaining_s -= dt;
         if bw.remaining_s <= 0.0 {
-            let dist = listener.distance(DVec3::from_array(bw.origin)) as f32;
-            if dist <= bw.max_radius_m {
-                let kpa = compute_overpressure_kpa(bw.tnt_eq_kg, dist);
-                shock_hit = shock_hit.max(overpressure_to_concussion(kpa, enclosed));
+            if !enclosed {
+                let origin = DVec3::from_array(bw.origin);
+                let to_listener = (listener - origin).as_vec3();
+                let dist = to_listener.length();
+                if dist <= bw.max_radius_m {
+                    let dir_gain = sector0_ballistics::directional_factor(
+                        bw.dir,
+                        to_listener.to_array(),
+                        bw.directivity,
+                    );
+                    let kpa = compute_overpressure_kpa(bw.tnt_eq_kg, dist) * dir_gain;
+                    shock_hit = shock_hit.max(overpressure_to_concussion(kpa, false));
+                }
             }
             false
         } else {
             true
         }
     });
-    if shock_hit > 0.1 {
-        phys.concussion_trauma = phys.concussion_trauma.max(shock_hit).min(1.0);
-        sound_requests.write(PlaySoundRequest {
-            relative_path: "audio/tinnitus_mild.ogg".to_owned(),
-        });
+    if enclosed {
+        phys.concussion_peak = 0.0;
+        phys.concussion_duration_s = 0.0;
+        phys.concussion_remaining_s = 0.0;
+        phys.concussion_trauma = 0.0;
+        if *owned_concussion {
+            render_cfg.concussion_strength = 0.0;
+            *owned_concussion = false;
+        }
+    } else if shock_hit > 0.1 {
+        let new_peak = phys.concussion_trauma.max(shock_hit).min(1.0);
+        // Realistic blast concussion duration (4.5 s mild .. 15.0 s severe), matching Java ConcussionController.
+        let new_dur = (4.5 + new_peak * 10.5).clamp(4.5, 15.0);
+        phys.concussion_peak = new_peak;
+        phys.concussion_duration_s = phys.concussion_duration_s.max(new_dur);
+        phys.concussion_remaining_s = phys.concussion_remaining_s.max(new_dur);
+        phys.concussion_trauma = new_peak;
         if phys.concussion_trauma >= 0.45 && uav.is_live_feed() {
             if let Some(uid) = uav.live_feed_uav_id
                 && let Some(mut conn) = connections.iter_mut().next()
@@ -673,8 +824,19 @@ pub fn step_secondary_physics(
             uav.detach_feed();
         }
     }
-    if phys.concussion_trauma > 0.0 {
-        phys.concussion_trauma = (phys.concussion_trauma - dt * 0.14).max(0.0);
+    if phys.concussion_remaining_s > 0.0 && phys.concussion_duration_s > 0.01 {
+        phys.concussion_remaining_s = (phys.concussion_remaining_s - dt).max(0.0);
+        let frac = (phys.concussion_remaining_s / phys.concussion_duration_s).clamp(0.0, 1.0);
+        phys.concussion_trauma = phys.concussion_peak * frac * (0.45 + 0.55 * frac);
+        if phys.concussion_remaining_s <= 0.0 {
+            phys.concussion_peak = 0.0;
+            phys.concussion_duration_s = 0.0;
+            phys.concussion_trauma = 0.0;
+        }
+        render_cfg.concussion_strength = phys.concussion_trauma;
+        *owned_concussion = phys.concussion_trauma > 0.0;
+    } else if phys.concussion_trauma > 0.0 {
+        phys.concussion_trauma = (phys.concussion_trauma - dt * 0.08).max(0.0);
         render_cfg.concussion_strength = phys.concussion_trauma;
         *owned_concussion = true;
     } else if *owned_concussion {
@@ -682,23 +844,53 @@ pub fn step_secondary_physics(
         *owned_concussion = false;
     }
 
-    // 4. Incoming artillery shell whistle & supersonic flyby crack on tracked projectiles.
-    world_state.projectiles.retain(|_, p| p.age_s < 45.0);
+    // 4. Integrate client-predicted vehicle projectiles (trapezoidal thrust + drag + 9.81 m/s^2
+    // gravity, matching Java `ProjectileVisuals`) and trigger shell whistle & supersonic crack cues.
+    world_state.projectiles.retain(|_, p| p.age_s < p.max_age_s);
     for proj in world_state.projectiles.values_mut() {
+        proj.prev_pos = proj.pos;
+        if dt > 0.0 {
+            let v0 = Vec3::from_array(proj.vel);
+            let speed0 = v0.length();
+            let mut acc = Vec3::new(0.0, -9.81, 0.0);
+            if speed0 > 1e-3 {
+                let dir = v0 / speed0;
+                if proj.motor_burn_s > 0.0
+                    && proj.age_s < proj.motor_burn_s
+                    && proj.motor_accel_mps2 > 0.0
+                {
+                    acc += dir * proj.motor_accel_mps2;
+                }
+                if proj.drag_coeff > 0.0 {
+                    acc -= dir * (proj.drag_coeff * speed0 * speed0);
+                }
+            }
+            let v1 = v0 + acc * dt;
+            let avg_v = (v0 + v1) * 0.5;
+            proj.pos[0] += f64::from(avg_v.x * dt);
+            proj.pos[1] += f64::from(avg_v.y * dt);
+            proj.pos[2] += f64::from(avg_v.z * dt);
+            proj.vel = v1.to_array();
+        }
         proj.age_s += dt;
+        let prev_p = DVec3::from_array(proj.prev_pos);
         let ppos = DVec3::from_array(proj.pos);
-        let dist = listener.distance(ppos) as f32;
+        let (closest_pt, dist2) = closest_point_on_segment(listener, prev_p, ppos);
+        let dist = dist2.sqrt() as f32;
         let speed = Vec3::from_array(proj.vel).length();
-        if !proj.crack_played && proj.caliber_mm >= 40.0 && speed > 343.0 && dist < 12.0 {
+        let own_vehicle = vehicle_ctrl
+            .seated_vehicle_id
+            .is_some_and(|vid| vid == proj.owner_vehicle_id);
+        if !own_vehicle && !proj.crack_played && proj.caliber_mm >= 40.0 && speed > 343.0 && dist < 12.0 {
             proj.crack_played = true;
             flyby_events.write(BulletFlybyEvent {
-                pos: ppos,
+                pos: closest_pt,
                 supersonic: true,
                 caliber_mm: proj.caliber_mm,
                 closest_dist_m: dist,
             });
         }
-        if !proj.whistle_played && proj.caliber_mm >= 100.0 && proj.vel[1] < -12.0 && dist < 65.0 {
+        if !own_vehicle && !proj.whistle_played && proj.caliber_mm >= 100.0 && proj.vel[1] < -12.0 && dist < 65.0 {
             proj.whistle_played = true;
             sound_requests.write(PlaySoundRequest {
                 relative_path: "artillery/shell_whistle.ogg".to_owned(),
@@ -773,7 +965,7 @@ mod tests {
         assert!(close_kpa > far_kpa);
         let open = overpressure_to_concussion(close_kpa, false);
         let armor = overpressure_to_concussion(close_kpa, true);
-        assert!(open > armor);
+        assert_eq!(armor, 0.0);
         assert!(open >= 0.45);
     }
 
@@ -823,7 +1015,7 @@ mod tests {
         assert!(st.bullets[0].ricochet_glow_s > 0.2);
         assert!(st.bullets[0].vel.x > 100.0);
 
-        st.terminate_or_penetrate_bullet(DVec3::new(0.0, 2.0, 18.0), None);
+        st.terminate_or_penetrate_bullet(DVec3::new(0.0, 2.0, 18.0), None, 5);
         assert!(st.bullets.is_empty());
     }
 

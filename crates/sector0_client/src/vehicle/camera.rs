@@ -4,7 +4,8 @@ use glam::{DVec3, Quat, Vec3};
 use mcrs_minecraft_block::definition::Blocks;
 use mcrs_minecraft_client::camera::{FovOptions, PlayerCamera};
 use mcrs_minecraft_client_world::column_store::ColumnStore;
-use mcrs_minecraft_client_world::player::look_direction;
+use mcrs_minecraft_client_world::player::{Player, look_direction};
+use mcrs_minecraft_engine_world::entity::physics::Transform as PhysicsTransform;
 use mcrs_minecraft_entity_visual::CameraMode;
 use mcrs_minecraft_render::CameraOrigin;
 use sector0_data::vehicle::{SeatRole, VehicleSpec};
@@ -178,6 +179,7 @@ pub fn override_vehicle_camera(
     mut cam_mode: Option<ResMut<CameraMode>>,
     mut origin_res: Option<ResMut<CameraOrigin>>,
     mut cam_q: Query<(&mut Transform, &mut GlobalTransform, &mut Projection), With<PlayerCamera>>,
+    mut player_q: Query<&mut PhysicsTransform, With<Player>>,
 ) {
     let base_fov = fov_options.map(|o| f32::from(o.fov)).unwrap_or(70.0);
     let Some(vid) = ctrl.seated_vehicle_id else {
@@ -207,6 +209,14 @@ pub fn override_vehicle_camera(
         .seated_seat_id
         .clone()
         .unwrap_or_else(|| "driver_main".to_owned());
+    // Keep seated player PhysicsTransform aligned with the sampled vehicle pose every frame
+    // so audio listener, light volume, and next-frame place_camera stay anchored to the vehicle.
+    if let Some(mut ptf) = player_q.iter_mut().next() {
+        let feet = crate::vehicle::control::seated_player_feet_world(rec, spec, Some(&seat_id));
+        if feet.is_finite() {
+            ptf.translation = feet;
+        }
+    }
     let (shake_yaw, shake_pitch, shake_roll) =
         evaluate_camera_shake(ctrl.camera_shake_trauma, ctrl.shake_time_s);
 

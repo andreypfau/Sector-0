@@ -153,6 +153,8 @@ struct ExtractedHudState {
     infantry_med_inspect_waiting: bool,
     infantry_med_selected_zone: usize,
     infantry_med_zone_explicit: bool,
+    infantry_syringe_id: Option<String>,
+    infantry_syringe_dose: u8,
     infantry_med_inspect: Option<MedicalInspectSnapshotMsg>,
     infantry_med_preparing: bool,
     infantry_med_motion: Option<(usize, f32, f32)>,
@@ -162,6 +164,8 @@ struct ExtractedHudState {
     player_connected: bool,
     is_spectator: bool,
     latest_xray_hit: Option<(XRayHitMsg, f32)>,
+    pen_preview: Option<sector0_ballistics::ArmorPenPreview>,
+    muzzle_occluded_world: Option<[f64; 3]>,
     tactical: ExtractedTacticalHud,
 }
 
@@ -200,6 +204,8 @@ impl Default for ExtractedHudState {
             infantry_med_inspect_waiting: false,
             infantry_med_selected_zone: 1,
             infantry_med_zone_explicit: false,
+            infantry_syringe_id: None,
+            infantry_syringe_dose: 50,
             infantry_med_inspect: None,
             infantry_med_preparing: false,
             infantry_med_motion: None,
@@ -209,6 +215,8 @@ impl Default for ExtractedHudState {
             player_connected: false,
             is_spectator: false,
             latest_xray_hit: None,
+            pen_preview: None,
+            muzzle_occluded_world: None,
             tactical: ExtractedTacticalHud::default(),
         }
     }
@@ -380,6 +388,98 @@ fn extract_hud_state(
         state.ess_on = ctrl.ess_on;
         state.hunter_killer_active = ctrl.hunter_killer_active;
         state.optic_smoke_veil_s = ctrl.optic_smoke_veil_s;
+
+        // Live Green/Yellow/Red armor penetration indicator + 3P muzzle occlusion check along gun boresight.
+        if let Some(cat) = catalog {
+            let own_spec = state.seated_spec.as_ref();
+            let turret_pivot = cat.turret_pivot_local_m(&rec.spec_id);
+            let (bore_origin, bore_dir, _) = crate::vehicle::camera::vehicle_boresight_pose_with_pivot(
+                rec,
+                own_spec,
+                &state.seated_seat_id,
+                state.hunter_killer_active,
+                turret_pivot,
+            );
+            let bore_dir = bore_dir.normalize_or_zero();
+            if bore_dir.length_squared() > 0.5 {
+                let bore_d = bore_dir.as_dvec3();
+                let voxel_hit = main
+                    .get_resource::<mcrs_minecraft_client_world::column_store::ColumnStore>()
+                    .zip(main.get_resource::<mcrs_minecraft_block::definition::Blocks>())
+                    .and_then(|(cols, blks)| {
+                        crate::vehicle::control::raycast_solid_voxels(
+                            bore_origin + bore_d * 2.2,
+                            bore_dir,
+                            650.0,
+                            cols,
+                            blks,
+                        )
+                    });
+                let voxel_dist = voxel_hit
+                    .map(|p| p.distance(bore_origin) as f32)
+                    .unwrap_or(650.0);
+                if let Some(vp) = voxel_hit
+                    && voxel_dist < 180.0
+                {
+                    state.muzzle_occluded_world = Some(vp.to_array());
+                }
+                if let Some(shell) = own_spec.and_then(|s| active_shell_for_slot(s, rec.loaded_ammo_slot)) {
+                    let mut best_preview: Option<sector0_ballistics::ArmorPenPreview> = None;
+                    for (&other_id, other) in &world_state.vehicles {
+                        if other_id == vid || other.is_knocked_out() {
+                            continue;
+                        }
+                        let other_pos = glam::DVec3::from_array(other.smooth_pos());
+                        let to_c = (other_pos + glam::DVec3::Y * 1.5) - bore_origin;
+                        let proj = to_c.dot(bore_d);
+                        let max_d = best_preview
+                            .map_or(voxel_dist, |bp| bp.distance_m)
+                            .min(650.0);
+                        if proj < 0.0 || proj > f64::from(max_d) + 7.5 {
+                            continue;
+                        }
+                        if to_c.length_squared() - proj * proj > 7.5 * 7.5 {
+                            continue;
+                        }
+                        let (Some(tspec), Some(tgeo)) =
+                            (cat.get(&other.spec_id), cat.geo(&other.spec_id))
+                        else {
+                            continue;
+                        };
+                        let bones = sector0_ballistics::BoneWorldTransforms::from_vehicle_pose(
+                            tgeo,
+                            tspec,
+                            other_pos,
+                            crate::vehicle::control::vehicle_hull_quat(other),
+                            other.smooth_turret_yaw_rad(),
+                            other.smooth_turret_pitch_rad(),
+                            other.smooth_rcws_yaw_rad(),
+                            other.smooth_rcws_pitch_rad(),
+                        );
+                        // Approximate impact velocity at target distance with shell drag.
+                        let dist_est = proj.max(0.0) as f32;
+                        let v0 = shell.muzzle_velocity_mps.max(1.0);
+                        let impact_v = (v0 * (-shell.drag_coeff.max(0.0) * dist_est).exp()).max(10.0);
+                        if let Some(prev) = sector0_ballistics::preview_armor_penetration(
+                            tspec,
+                            &bones,
+                            shell,
+                            other.era_depleted_mask,
+                            bore_origin,
+                            bore_d,
+                            impact_v,
+                        ) && prev.distance_m < max_d
+                        {
+                            best_preview = Some(prev);
+                        }
+                    }
+                    state.pen_preview = best_preview;
+                    if best_preview.is_some() {
+                        state.muzzle_occluded_world = None;
+                    }
+                }
+            }
+        }
     } else {
         // On-foot player state: boarding prompt, real 9-slot hotbar inventory, medical X-Ray & metabolism.
         let mut ptf_opt = None;
@@ -485,6 +585,8 @@ fn extract_hud_state(
                     && state.infantry_med_inspect.is_none();
             state.infantry_med_selected_zone = inf.med_selected_zone;
             state.infantry_med_zone_explicit = inf.med_zone_explicit;
+            state.infantry_syringe_id = inf.syringe_held_id.clone();
+            state.infantry_syringe_dose = inf.syringe_dose_units;
             let motion = local_pid.and_then(|pid| world_state.medical_pose(pid));
             state.infantry_med_preparing =
                 motion.is_some_and(|a| preparing(a.progress_01, a.duration_ticks));
@@ -1398,6 +1500,15 @@ fn build_vehicle_hud_vertices_with_scope(
 
     if st.seated_vehicle.is_none() {
         draw_infantry_hud_2d(&mut b, st, w, h, med_pip_active, live_scope);
+        if let Some((ref xray, ttl)) = st.latest_xray_hit {
+            let ui_scale = (h / 720.0).clamp(1.0, 3.0);
+            let start_v = b.verts.len();
+            draw_xray_hitcam_card(&mut b, xray, ttl, w / ui_scale, hit_pip_active);
+            for v in &mut b.verts[start_v..] {
+                v.pos_px[0] *= ui_scale;
+                v.pos_px[1] *= ui_scale;
+            }
+        }
         if st.tactical.has_any_overlay() {
             draw_tactical_hud_2d(&mut b, &st.tactical, w, h, clip_from_rel, cam_sec);
         }
@@ -1407,6 +1518,21 @@ fn build_vehicle_hud_vertices_with_scope(
     let Some(rec) = &st.seated_vehicle else {
         return (b.verts, aperture_u);
     };
+    // Scale the entire vehicle HUD cleanly to monitor resolution (1.0x at 720p, 1.5x at 1080p, 2.0x at 1440p, 3.0x at 4K).
+    let ui_scale = (h / 720.0).clamp(1.0, 3.0);
+    let phys_w = w;
+    let phys_h = h;
+    let w = phys_w / ui_scale;
+    let h = phys_h / ui_scale;
+    let cx = w * 0.5;
+    let cy = h * 0.5;
+    aperture_u = [cx, cy, compute_optics_circle_radius(w, h), 0.0];
+
+    let pen_col: Option<[f32; 4]> = st.pen_preview.map(|p| match p.tier {
+        2 => [0.22, 1.0, 0.34, 0.98],
+        1 => [1.0, 0.84, 0.18, 0.98],
+        _ => [1.0, 0.22, 0.22, 0.98],
+    });
     let spec = st.seated_spec.as_ref();
     let optic =
         spec.and_then(|s| find_optic_for_seat(s, &st.seated_seat_id, st.hunter_killer_active));
@@ -1472,15 +1598,39 @@ fn build_vehicle_hud_vertices_with_scope(
         b.line(cx - ap_r * 0.65, cy, cx - 14.0, cy, 1.8, ret_col);
         b.line(cx + 14.0, cy, cx + ap_r * 0.65, cy, 1.8, ret_col);
         b.line(cx, cy - ap_r * 0.38, cx, cy - 12.0, 1.8, ret_col);
+        let center_col = pen_col.unwrap_or(ret_col);
         if matches!(style, ReticleStyle::NatoAbrams | ReticleStyle::NatoLeopard) {
-            b.line(cx - 10.0, cy, cx - 3.5, cy, 1.8, ret_col);
-            b.line(cx + 3.5, cy, cx + 10.0, cy, 1.8, ret_col);
-            b.line(cx, cy - 10.0, cx, cy - 3.5, 1.8, ret_col);
-            b.line(cx, cy + 3.5, cx, cy + 10.0, 1.8, ret_col);
+            b.line(cx - 10.0, cy, cx - 3.5, cy, 1.8, center_col);
+            b.line(cx + 3.5, cy, cx + 10.0, cy, 1.8, center_col);
+            b.line(cx, cy - 10.0, cx, cy - 3.5, 1.8, center_col);
+            b.line(cx, cy + 3.5, cx, cy + 10.0, 1.8, center_col);
+            if pen_col.is_some() {
+                b.rect(cx - 2.0, cy - 2.0, 4.0, 4.0, center_col);
+            }
         } else {
-            // Russian / generic central aiming chevron.
-            b.line(cx - 8.0, cy + 7.0, cx, cy, 2.0, ret_col);
-            b.line(cx + 8.0, cy + 7.0, cx, cy, 2.0, ret_col);
+            // Russian / generic central aiming chevron + secondary stadiametric rangefinder curve.
+            b.line(cx - 8.0, cy + 7.0, cx, cy, 2.0, center_col);
+            b.line(cx + 8.0, cy + 7.0, cx, cy, 2.0, center_col);
+            if matches!(style, ReticleStyle::RuSosna | ReticleStyle::RuTshsm) {
+                let sx0 = cx - ap_r * 0.42;
+                let sy0 = cy + ap_r * 0.28;
+                b.line(sx0, sy0, sx0 + 54.0, sy0, 1.2, br_col);
+                let mut prev = (sx0, sy0 - 24.0);
+                for k in 1..=5 {
+                    let t = k as f32 / 5.0;
+                    let nx = sx0 + t * 54.0;
+                    let ny = sy0 - (24.0 / (1.0 + t * 2.2));
+                    b.line(prev.0, prev.1, nx, ny, 1.2, br_col);
+                    prev = (nx, ny);
+                }
+            }
+        }
+        if let Some(prev) = st.pen_preview {
+            let p_txt = format!(
+                "{:.0}/{:.0}MM",
+                prev.effective_armor_mm, prev.shell_pen_mm
+            );
+            b.text(cx + 22.0, cy + 12.0, 1.35, &p_txt, center_col);
         }
         // Stadia ticks
         for m in 1..=4 {
@@ -1583,9 +1733,14 @@ fn build_vehicle_hud_vertices_with_scope(
         }
 
         let gun_pt = clip_from_rel.and_then(|m| {
-            let (origin, bore_dir, _) =
-                vehicle_boresight_pose(rec, spec, &st.seated_seat_id, st.hunter_killer_active);
-            let target = origin + (bore_dir * 320.0).as_dvec3();
+            let target = if let Some(occ) = st.muzzle_occluded_world {
+                glam::DVec3::from_array(occ)
+            } else {
+                let (origin, bore_dir, _) =
+                    vehicle_boresight_pose(rec, spec, &st.seated_seat_id, st.hunter_killer_active);
+                let dist = st.pen_preview.map_or(320.0, |p| p.distance_m.clamp(5.0, 650.0));
+                origin + (bore_dir * dist).as_dvec3()
+            };
             let rel = Vec3::new(
                 (target.x - f64::from(cam_sec[0]) * 16.0) as f32,
                 (target.y - f64::from(cam_sec[1]) * 16.0) as f32,
@@ -1598,30 +1753,71 @@ fn build_vehicle_hud_vertices_with_scope(
         } else {
             None
         }) {
-            let gun_col = [0.35, 1.0, 0.55, 0.92];
-            b.arc(gun_x, gun_y, 9.0, 0.0, 360.0, 18, 1.8, gun_col);
-            b.line(gun_x - 4.0, gun_y, gun_x + 4.0, gun_y, 1.5, gun_col);
-            b.line(gun_x, gun_y - 4.0, gun_x, gun_y + 4.0, 1.5, gun_col);
+            let gun_col = pen_col.unwrap_or_else(|| {
+                if st.muzzle_occluded_world.is_some() {
+                    [1.0, 0.72, 0.20, 0.94]
+                } else {
+                    [0.35, 1.0, 0.55, 0.92]
+                }
+            });
+            b.arc(gun_x, gun_y, 9.0, 0.0, 360.0, 18, 2.0, gun_col);
+            b.line(gun_x - 4.5, gun_y, gun_x + 4.5, gun_y, 1.6, gun_col);
+            b.line(gun_x, gun_y - 4.5, gun_x, gun_y + 4.5, 1.6, gun_col);
             draw_reload_arc(&mut b, gun_x, gun_y, 12.5, rec.reload_progress);
         }
     }
 
-    // 2. Top-Center Compact Numeric Heading Badge (`01-tank-approved.png`: `335°`).
+    // 2. Top-Center Scrolling Compass Ribbon + Numeric Heading Badge.
     let cam_heading = (st.view_yaw_deg + 180.0).rem_euclid(360.0);
+    let strip_w = 240.0;
+    let strip_x = cx - strip_w * 0.5;
+    b.rect(strip_x, 12.0, strip_w, 20.0, [OLIVE_BG[0], OLIVE_BG[1], OLIVE_BG[2], 0.68]);
+    let px_per_deg = 2.4_f32;
+    let start_deg = ((cam_heading - 50.0) / 15.0).floor() as i32 * 15;
+    for step in 0..=8 {
+        let deg = start_deg + step * 15;
+        let mut diff = deg as f32 - cam_heading;
+        if diff > 180.0 {
+            diff -= 360.0;
+        } else if diff < -180.0 {
+            diff += 360.0;
+        }
+        let tx = cx + diff * px_per_deg;
+        if tx < strip_x + 8.0 || tx > strip_x + strip_w - 8.0 || (tx - cx).abs() < 34.0 {
+            continue;
+        }
+        let norm_deg = deg.rem_euclid(360);
+        let cardinal = match norm_deg {
+            0 => Some("N"),
+            45 => Some("NE"),
+            90 => Some("E"),
+            135 => Some("SE"),
+            180 => Some("S"),
+            225 => Some("SW"),
+            270 => Some("W"),
+            315 => Some("NW"),
+            _ => None,
+        };
+        if let Some(lbl) = cardinal {
+            b.text_centered(tx, 15.5, 1.25, lbl, CREAM_TEXT);
+        } else {
+            b.line(tx, 23.0, tx, 29.0, 1.2, OLIVE_BORDER);
+        }
+    }
     let hdg_txt = format!("{:03}°", cam_heading.round() as i32 % 360);
-    let badge_w = 78.0;
-    let badge_h = 30.0;
+    let badge_w = 64.0;
+    let badge_h = 26.0;
     b.chamfered_panel(
         cx - badge_w * 0.5,
-        12.0,
+        10.0,
         badge_w,
         badge_h,
-        6.0,
+        5.0,
         OLIVE_BG,
         OLIVE_BORDER,
         1.4,
     );
-    b.text_centered(cx, 20.0, 2.0, &hdg_txt, CREAM_TEXT);
+    b.text_centered(cx, 16.5, 1.85, &hdg_txt, CREAM_TEXT);
 
     // 3. Bottom-Left: 3D Own-Tank Olive Hologram (Variant 3) + Compact Telemetry Pill.
     let tele_x = 18.0;
@@ -1719,14 +1915,70 @@ fn build_vehicle_hud_vertices_with_scope(
         CREAM_TEXT,
     );
 
-    // 4. Bottom-Center: Exactly 3 Selectable Ammo Slots (`1`–`3`) with Shell Pictogram, Type,
-    // Remaining Count, Highlighted Selection, and Thin Readiness/Reload Bar (`01-tank-approved.png`).
+    // Compact tactical subsystem chips directly above telemetry pill (`STAB`, `LGT`, `ESS`, `HK`, `LRF`, `REP`, `SWAP`).
+    let mut chip_x = tele_x;
+    let chip_y = tele_y - 22.0;
+    let mut draw_chip = |label: &str, active: bool, warn: bool| {
+        let cw = label.len() as f32 * 7.2 + 12.0;
+        let bg = if warn {
+            [0.36, 0.14, 0.06, 0.88]
+        } else if active {
+            OLIVE_BG_SEL
+        } else {
+            OLIVE_BG
+        };
+        let bd = if warn {
+            [1.0, 0.56, 0.20, 0.96]
+        } else if active {
+            OLIVE_BORDER_SEL
+        } else {
+            OLIVE_BORDER
+        };
+        let tc = if warn {
+            [1.0, 0.84, 0.40, 1.0]
+        } else if active {
+            CREAM_TEXT
+        } else {
+            CREAM_MUTED
+        };
+        b.chamfered_panel(chip_x, chip_y, cw, 18.0, 3.0, bg, bd, 1.0);
+        b.text_centered(chip_x + cw * 0.5, chip_y + 4.5, 1.15, label, tc);
+        chip_x += cw + 4.0;
+    };
+    draw_chip("STAB", st.stabilizer_on, false);
+    if st.headlights_on {
+        draw_chip("LGT", true, false);
+    }
+    if st.ess_on {
+        draw_chip("ESS", true, false);
+    }
+    if st.hunter_killer_active {
+        draw_chip("H-K", true, false);
+    }
+    if let Some(lrf) = rec.lrf_distance_m {
+        draw_chip(&format!("{:.0}M", lrf), true, false);
+    }
+    if rec.repair_progress > 0.01 {
+        draw_chip(
+            &format!("REP {}%", (rec.repair_progress * 100.0).round() as i32),
+            true,
+            true,
+        );
+    }
+    if let Some(swap_s) = rec.crew_swap_timer_s
+        && swap_s > 0.05
+    {
+        draw_chip(&format!("SWAP {:.1}S", swap_s), true, true);
+    }
+
+    // 4. Bottom-Center: Selectable Ammo Slots (`1`–`4`) with Shell Pictogram, Type,
+    // Remaining Count, Highlighted Selection, and Thin Readiness/Reload Bar.
     let ammo_ids: Vec<&str> = spec
         .and_then(primary_weapon)
         .map(|w| w.ammo_ids.iter().map(String::as_str).collect())
         .unwrap_or_else(|| vec!["m829a4", "m830a1", "m908_he"]);
-    let slot_count = ammo_ids.len().clamp(1, 3);
-    let slot_w = (w * 0.145).clamp(156.0, 192.0);
+    let slot_count = ammo_ids.len().clamp(1, 4);
+    let slot_w = (w * 0.135).clamp(138.0, 182.0);
     let slot_h = 44.0;
     let slot_gap = 8.0;
     let ammo_total_w = slot_count as f32 * slot_w + (slot_count - 1) as f32 * slot_gap;
@@ -1973,8 +2225,19 @@ fn build_vehicle_hud_vertices_with_scope(
         draw_xray_hitcam_card(&mut b, xray, ttl, w, hit_pip_active);
     }
 
+    // Transform logical 720p vehicle HUD vertices + aperture uniform to physical framebuffer pixels.
+    if (ui_scale - 1.0).abs() > 1e-4 {
+        for v in &mut b.verts {
+            v.pos_px[0] *= ui_scale;
+            v.pos_px[1] *= ui_scale;
+        }
+        aperture_u[0] *= ui_scale;
+        aperture_u[1] *= ui_scale;
+        aperture_u[2] *= ui_scale;
+    }
+
     if st.tactical.has_any_overlay() {
-        draw_tactical_hud_2d(&mut b, &st.tactical, w, h, clip_from_rel, cam_sec);
+        draw_tactical_hud_2d(&mut b, &st.tactical, phys_w, phys_h, clip_from_rel, cam_sec);
     }
 
     (b.verts, aperture_u)
@@ -2056,14 +2319,14 @@ fn draw_xray_hitcam_card(
         cur_y += pip_h + 7.0;
     }
 
-    // Bottom footer: `710 / 32 ММ` left, primary damaged module + % right in terracotta-red.
+    // Bottom footer: `БРОНЯ 32 / ПРОБ 710 ММ` left (Java armor / pen order), primary damaged module + % right.
     b.text(
         x + 12.0,
         cur_y,
         1.45,
         &format!(
             "{:.0} / {:.0} ММ",
-            xray.penetration_mm, xray.effective_armor_mm
+            xray.effective_armor_mm, xray.penetration_mm
         ),
         [CREAM_TEXT[0], CREAM_TEXT[1], CREAM_TEXT[2], alpha],
     );
@@ -3008,6 +3271,96 @@ fn draw_infantry_hud_2d(
         return;
     }
 
+    // 2b. Java-parity Syringe Dose Dialer card when holding adrenaline/morphine syringe.
+    if st.infantry_med_motion.is_none()
+        && let Some(ref syr_id) = st.infantry_syringe_id
+    {
+        let is_morphine = syr_id == "morphine_syringe";
+        let title = if is_morphine {
+            "ШПРИЦ · МОРФИН"
+        } else {
+            "ШПРИЦ · АДРЕНАЛИН"
+        };
+        let dose_u = st.infantry_syringe_dose.clamp(25, 100);
+        let dose_ml = f32::from(dose_u) * 0.01;
+        let cur_tox = st
+            .infantry_medical_detailed
+            .as_ref()
+            .map_or(0.0, |m| m.toxicity_01);
+        let delta_tox = dose_ml * if is_morphine { 0.36 } else { 0.28 };
+        let proj_tox = (cur_tox + delta_tox).clamp(0.0, 1.5);
+        let pw = 292.0;
+        let ph = 114.0;
+        let x0 = (w - pw - 22.0).max(16.0);
+        let y0 = (h - ph - 98.0).max(16.0);
+        b.chamfered_panel(x0, y0, pw, ph, 6.0, OLIVE_BG, OLIVE_BORDER, 1.4);
+        b.text(x0 + 12.0, y0 + 10.0, 1.35, title, CREAM_TEXT);
+        let dose_txt = format!("{dose_ml:.2} МЛ");
+        b.text(x0 + pw - 86.0, y0 + 10.0, 1.45, &dose_txt, [0.96, 0.86, 0.45, 1.0]);
+
+        // 4 graduated Java dose buttons (`0.25 / 0.50 / 0.75 / 1.00 ml`).
+        let pill_w = 62.0;
+        let pill_gap = 6.0;
+        for (idx, step) in [25u8, 50, 75, 100].into_iter().enumerate() {
+            let px = x0 + 12.0 + idx as f32 * (pill_w + pill_gap);
+            let py = y0 + 34.0;
+            let active = dose_u == step;
+            let fill = if active {
+                [0.34, 0.44, 0.26, 0.96]
+            } else {
+                [0.12, 0.15, 0.13, 0.85]
+            };
+            let border = if active {
+                [0.84, 0.92, 0.56, 1.0]
+            } else {
+                OLIVE_BORDER
+            };
+            b.chamfered_panel(px, py, pill_w, 22.0, 3.0, fill, border, 1.0);
+            let lbl = format!("{:.2}", f32::from(step) * 0.01);
+            b.text_centered(
+                px + pill_w * 0.5,
+                py + 5.0,
+                1.2,
+                &lbl,
+                if active { CREAM_TEXT } else { CREAM_MUTED },
+            );
+        }
+
+        // Projected toxicity warning bar (Java threshold >= 0.78).
+        let tox_col = if proj_tox >= 0.78 {
+            [1.0, 0.30, 0.24, 1.0]
+        } else if proj_tox >= 0.52 {
+            [1.0, 0.74, 0.26, 1.0]
+        } else {
+            [0.64, 0.90, 0.68, 0.95]
+        };
+        let tox_lbl = if proj_tox >= 0.78 {
+            format!("ТОКСИЧНОСТЬ: {:.0}%  ПЕРЕДОЗИРОВКА!", proj_tox * 100.0)
+        } else {
+            format!(
+                "ТОКСИЧНОСТЬ: +{:.0}% -> {:.0}%",
+                delta_tox * 100.0,
+                proj_tox * 100.0
+            )
+        };
+        b.text(x0 + 12.0, y0 + 64.0, 1.15, &tox_lbl, tox_col);
+        b.rect(x0 + 12.0, y0 + 82.0, pw - 24.0, 4.0, [0.10, 0.12, 0.10, 0.9]);
+        b.rect(
+            x0 + 12.0,
+            y0 + 82.0,
+            (pw - 24.0) * proj_tox.clamp(0.0, 1.0),
+            4.0,
+            tox_col,
+        );
+        b.text(
+            x0 + 12.0,
+            y0 + 93.0,
+            1.02,
+            "[←/→] или [[/]] ОТМЕРИТЬ   ·   [ПКМ] ВКОЛОТЬ",
+            CREAM_MUTED,
+        );
+    }
+
     // 3. Vehicle boarding prompt if looking at an open vehicle (hidden during ADS).
     if st.infantry_ads_progress <= 0.35
         && let Some(prompt) = &st.boarding_prompt
@@ -3120,6 +3473,7 @@ pub(crate) fn draw_vehicle_hud_2d(
     if extracted.0.menu_overlay.is_none()
         && extracted.0.seated_vehicle.is_none()
         && extracted.0.boarding_prompt.is_none()
+        && extracted.0.latest_xray_hit.is_none()
         && !has_infantry_hud
         && !has_tactical
     {

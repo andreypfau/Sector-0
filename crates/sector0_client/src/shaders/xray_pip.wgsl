@@ -73,9 +73,9 @@ fn fs_shell(in: ShellVsOut) -> @location(0) vec4<f32> {
 
     let base_rgb = mix(u.tint_hull.rgb, u.tint_turret.rgb, in.is_turret);
     if (u.turret_bone_range.w != 0u) {
-        // Hitcam: keep exterior shell clearly translucent so damaged modules and trajectory dominate.
-        let rim_col = base_rgb * (0.48 + 0.42 * key + fresnel * u.tint_turret.a);
-        let alpha = clamp(u.tint_hull.a + fresnel * 0.18, 0.03, 0.22);
+        // Hitcam: clearly readable translucent armor silhouette while damaged modules and shell paths pop inside.
+        let rim_col = base_rgb * (0.58 + 0.45 * key + fresnel * u.tint_turret.a);
+        let alpha = clamp(u.tint_hull.a + fresnel * 0.24, 0.18, 0.44);
         return vec4<f32>(rim_col, alpha);
     }
     // Own-tank Variant 3: rich dark smoked-olive fill under crisp thin light-olive contours.
@@ -109,8 +109,9 @@ fn vs_shell_wire(v: ShellVert) -> WireVsOut {
 @fragment
 fn fs_shell_wire(in: WireVsOut) -> @location(0) vec4<f32> {
     if (u.turret_bone_range.w != 0u) {
-        // Delicate low-alpha hitcam contours keeping internals & ballistics clearly readable.
-        return vec4<f32>(0.46, 0.54, 0.38, 0.18);
+        // Crisp hitcam armor contour wireframe so hull & turret plates read clearly at any resolution.
+        let col = mix(vec3<f32>(0.64, 0.74, 0.50), vec3<f32>(0.76, 0.86, 0.60), in.is_turret);
+        return vec4<f32>(col, 0.56);
     }
     // Crisp thin light-olive contour matching tank-own-xray-variant-3.png over dark smoked-olive shell.
     let hull_col = vec3<f32>(0.70, 0.78, 0.54);

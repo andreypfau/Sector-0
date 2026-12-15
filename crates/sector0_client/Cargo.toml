@@ -9,6 +9,7 @@ name = "sector0_client"
 path = "src/main.rs"
 
 [dependencies]
+sector0_ballistics.workspace = true
 sector0_data.workspace = true
 sector0_medical.workspace = true
 sector0_protocol.workspace = true

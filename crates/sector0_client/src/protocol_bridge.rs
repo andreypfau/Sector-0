@@ -244,6 +244,11 @@ pub struct ClientProjectileRecord {
     pub projectile_id: u32,
     pub owner_vehicle_id: u32,
     pub caliber_mm: f32,
+    pub drag_coeff: f32,
+    pub motor_burn_s: f32,
+    pub motor_accel_mps2: f32,
+    pub guidance_mode: u8,
+    pub max_age_s: f32,
     pub pos: [f64; 3],
     pub prev_pos: [f64; 3],
     pub vel: [f32; 3],
@@ -337,6 +342,8 @@ fn pack_inline_wheels(src: &[f32]) -> ([f32; MAX_INLINE_WHEELS], u8) {
 #[derive(Clone, Debug)]
 pub struct TimedVehicleSnapshot {
     pub server_time_ns: i64,
+    /// Frozen monotonic local-clock render timestamp (`server_time_ns + clock_offset_ns` at arrival).
+    pub timeline_ns: i64,
     pub pos: [f64; 3],
     pub vel: [f32; 3],
     pub hull_rot: Quat,
@@ -466,6 +473,7 @@ pub struct ClientVehicleRecord {
     pub pod_reload_progress: f32,
     pub prev_pod_reload_progress: f32,
     pub destructible_deco_mask: u64,
+    pub era_depleted_mask: u32,
     pub headlights_on: bool,
     pub cab_doors_open: bool,
     pub last_tick: u32,
@@ -539,6 +547,7 @@ impl Default for ClientVehicleRecord {
             pod_reload_progress: 0.0,
             prev_pod_reload_progress: 0.0,
             destructible_deco_mask: 0,
+            era_depleted_mask: 0,
             headlights_on: false,
             cab_doors_open: false,
             last_tick: 0,
@@ -746,25 +755,40 @@ impl ClientVehicleRecord {
             self.pod_reload_progress = msg.pod_reload_progress.clamp(0.0, 1.0);
         }
         self.destructible_deco_mask = msg.destroyed_deco_mask;
+        self.era_depleted_mask = msg.era_depleted_mask;
         self.headlights_on = (msg.flags & FLAG_HEADLIGHTS) != 0;
         self.last_tick = msg.tick;
         self.state_interp_t = 0.0;
 
-        match self.clock_offset_ns {
+        let offset = match self.clock_offset_ns {
             None => {
-                self.clock_offset_ns = Some(server_time_ns.saturating_sub(now_ns));
+                let init = now_ns.saturating_sub(server_time_ns);
+                self.clock_offset_ns = Some(init);
+                init
             }
             Some(offset) => {
-                let est_server_ns = now_ns.saturating_add(offset);
-                let err = server_time_ns.saturating_sub(est_server_ns);
+                let est_local_ns = server_time_ns.saturating_add(offset);
+                let err = now_ns.saturating_sub(est_local_ns);
                 if err.abs() > CLOCK_RESET_THRESHOLD_NS {
-                    self.clock_offset_ns = Some(server_time_ns.saturating_sub(now_ns));
+                    let reset = now_ns.saturating_sub(server_time_ns);
+                    self.clock_offset_ns = Some(reset);
                     self.snapshots.clear();
                     self.last_render_server_ns = None;
+                    reset
                 } else {
                     let drift = (err as f64 * CLOCK_DRIFT_GAIN).round() as i64;
-                    self.clock_offset_ns = Some(offset.saturating_add(drift));
+                    let next = offset.saturating_add(drift);
+                    self.clock_offset_ns = Some(next);
+                    next
                 }
+            }
+        };
+        let mut timeline_ns = server_time_ns.saturating_add(offset);
+        if let Some(back) = self.snapshots.back() {
+            if back.server_time_ns == server_time_ns {
+                timeline_ns = timeline_ns.max(back.timeline_ns);
+            } else {
+                timeline_ns = timeline_ns.max(back.timeline_ns.saturating_add(1_000_000));
             }
         }
 
@@ -779,6 +803,7 @@ impl ClientVehicleRecord {
         let (right_wheel_offsets, right_wheel_len) = pack_inline_wheels(&self.right_wheel_offsets);
         let snap = TimedVehicleSnapshot {
             server_time_ns,
+            timeline_ns,
             pos: self.pos,
             vel: self.vel,
             hull_rot,
@@ -811,51 +836,40 @@ impl ClientVehicleRecord {
         }
     }
 
-    /// Samples this vehicle's snapshot ring at a single per-frame monotonic render timestamp so
-    /// camera, hull, turret, suspension and tracks read the exact same frozen pose.
+    /// Samples this vehicle's snapshot ring at a single per-frame monotonic local-clock render
+    /// timestamp against frozen snapshot `timeline_ns`, matching Java `VehicleClientEntity` so
+    /// packet jitter never freezes frames or snaps backward from extrapolation overshoot.
     pub fn sample_at(&mut self, now_ns: i64) {
         if self.snapshots.is_empty() {
             self.sampled.valid = false;
             return;
         }
-        let offset = self.clock_offset_ns.unwrap_or(0);
-        let mut render_server_ns = now_ns
-            .saturating_add(offset)
-            .saturating_sub(JITTER_BUFFER_NS);
-        // Prevent clock_offset_ns micro-drift from stepping render_server_ns backward on consecutive frames.
-        if let Some(prev_r) = self.last_render_server_ns
-            && render_server_ns < prev_r
-            && (prev_r - render_server_ns) < CLOCK_RESET_THRESHOLD_NS
-        {
-            render_server_ns = prev_r;
-        }
-        self.last_render_server_ns = Some(render_server_ns);
+        let render_ns = now_ns.saturating_sub(JITTER_BUFFER_NS);
+        self.last_render_server_ns = Some(render_ns);
 
         let first = &self.snapshots[0];
         let last = &self.snapshots[self.snapshots.len() - 1];
 
-        if render_server_ns <= first.server_time_ns || self.snapshots.len() == 1 {
+        if render_ns <= first.timeline_ns || self.snapshots.len() == 1 {
             self.sampled = Self::sampled_from_snapshot(first, None, 0.0);
             return;
         }
-        if render_server_ns >= last.server_time_ns {
-            let extra_ns = (render_server_ns - last.server_time_ns).clamp(0, MAX_EXTRAPOLATION_NS);
-            let prev = self.snapshots.get(self.snapshots.len() - 2);
-            self.sampled = Self::sampled_from_snapshot(last, prev, extra_ns as f64 * 1e-9);
+        if render_ns >= last.timeline_ns {
+            self.sampled = Self::sampled_from_snapshot(last, None, 0.0);
             return;
         }
 
-        // Find bracketing snapshots [a, b] where a.server_time_ns <= render_server_ns <= b.server_time_ns.
+        // Find bracketing snapshots [a, b] where a.timeline_ns <= render_ns <= b.timeline_ns.
         let mut idx = 0usize;
         while idx + 2 < self.snapshots.len()
-            && self.snapshots[idx + 1].server_time_ns <= render_server_ns
+            && self.snapshots[idx + 1].timeline_ns <= render_ns
         {
             idx += 1;
         }
         let a = &self.snapshots[idx];
         let b = &self.snapshots[idx + 1];
-        let span = (b.server_time_ns - a.server_time_ns).max(1) as f64;
-        let alpha_f64 = ((render_server_ns - a.server_time_ns) as f64 / span).clamp(0.0, 1.0);
+        let span = (b.timeline_ns - a.timeline_ns).max(1) as f64;
+        let alpha_f64 = ((render_ns - a.timeline_ns) as f64 / span).clamp(0.0, 1.0);
         let alpha = alpha_f64 as f32;
 
         let pos = [
@@ -1771,12 +1785,27 @@ impl Sector0ClientWorldState {
                     }
                 }
                 let origin = sanitize_dvec3(proj.origin, [0.0; 3]);
+                let caliber_mm = sanitize_f32(proj.caliber_mm, 120.0).max(0.0);
+                let drag_coeff = sanitize_f32(proj.drag_coeff, 0.0).clamp(0.0, 0.05);
+                let motor_burn_s = sanitize_f32(proj.motor_burn_s, 0.0).clamp(0.0, 30.0);
+                let motor_accel_mps2 = sanitize_f32(proj.motor_accel_mps2, 0.0).clamp(0.0, 2000.0);
+                let max_age_s =
+                    if motor_burn_s > 0.0 || proj.guidance_mode != 0 || caliber_mm >= 145.0 {
+                        45.0
+                    } else {
+                        6.5
+                    };
                 self.projectiles.insert(
                     proj.projectile_id,
                     ClientProjectileRecord {
                         projectile_id: proj.projectile_id,
                         owner_vehicle_id: proj.owner_vehicle_id,
-                        caliber_mm: sanitize_f32(proj.caliber_mm, 120.0),
+                        caliber_mm,
+                        drag_coeff,
+                        motor_burn_s,
+                        motor_accel_mps2,
+                        guidance_mode: proj.guidance_mode,
+                        max_age_s,
                         pos: origin,
                         prev_pos: origin,
                         vel: sanitize_vec3(proj.velocity),

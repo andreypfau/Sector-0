@@ -2321,6 +2321,8 @@ fn process_qa_requests(
                 if pos.iter().all(|v| v.is_finite()) && tnt_kg.is_finite() {
                     infantry.phys.pending_blasts.push(PendingBlastWave {
                         origin: pos,
+                        dir: [0.0; 3],
+                        directivity: 0.0,
                         tnt_eq_kg: tnt_kg.clamp(0.1, 500.0),
                         max_radius_m: 120.0,
                         remaining_s: 0.05,

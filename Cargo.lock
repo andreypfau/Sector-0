@@ -9144,6 +9144,7 @@ dependencies = [
  "mcrs_minecraft_resource",
  "mcrs_minecraft_volume",
  "mcrs_voxel",
+ "sector0_ballistics",
  "sector0_data",
  "sector0_medical",
  "sector0_protocol",

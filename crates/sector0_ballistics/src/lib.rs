@@ -24,12 +24,12 @@ pub use blast_physics::{
     explosion_blast_max_radius_m, muzzle_blast_tnt_eq_kg, shockwave_arrival_time_s,
 };
 pub use damage::{
-    BLOWOUT_VENT_DURATION_S, BallisticHitOutcome, BlastSplashOutcome, CREW_SWAP_DURATION_S,
-    DamageTickEvents, FragmentHitParams, FragmentVehicleHit, ModuleRuntimeState,
-    VehicleDamageState, VehicleFirepowerFactors, VehicleMobilityFactors, first_vehicle_surface_hit,
-    resolve_fragment_vehicle_hit, resolve_fragment_vehicle_hit_with_params,
-    resolve_vehicle_blast_splash, resolve_vehicle_blast_splash_with_los, resolve_vehicle_hit,
-    step_damage_timers, trigger_fpe,
+    ArmorPenPreview, BLOWOUT_VENT_DURATION_S, BallisticHitOutcome, BlastSplashOutcome,
+    CREW_SWAP_DURATION_S, DamageTickEvents, FragmentHitParams, FragmentVehicleHit,
+    ModuleRuntimeState, VehicleDamageState, VehicleFirepowerFactors, VehicleMobilityFactors,
+    first_vehicle_surface_hit, preview_armor_penetration, resolve_fragment_vehicle_hit,
+    resolve_fragment_vehicle_hit_with_params, resolve_vehicle_blast_splash,
+    resolve_vehicle_blast_splash_with_los, resolve_vehicle_hit, step_damage_timers, trigger_fpe,
 };
 pub use ew_signal::{
     UavLinkQuery, UavLinkResult, classify_signal_tier, compute_operator_signal_strength,

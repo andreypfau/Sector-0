@@ -1687,6 +1687,7 @@ pub fn resolve_vehicle_hit(
 
     let mut cumulative_eff_armor = 0.0_f32;
     let mut entered_interior = false;
+    let mut traced_interior_span = false;
     let mut prev_exit_t: Option<f32> = None;
     let mut last_trace_t: Option<f32> = None;
     let mut prev_was_standoff = false;
@@ -1758,6 +1759,9 @@ pub fn resolve_vehicle_hit(
                     &mut touched_modules,
                 );
                 remaining_pen_0 = interval.remaining_pen_0;
+                if entered_interior {
+                    traced_interior_span = true;
+                }
                 // Grazing an exterior track/tire between skirts and hull must NOT mark interior entry.
                 if interval.hit_interior_module {
                     entered_interior = true;
@@ -1814,8 +1818,12 @@ pub fn resolve_vehicle_hit(
         }
 
         if layer_pen < eff_armor {
-            if !entered_interior {
-                cumulative_eff_armor = eff_armor;
+            if !entered_interior || (!traced_interior_span && touched_modules.is_empty()) {
+                cumulative_eff_armor = if entered_interior {
+                    cumulative_eff_armor + eff_armor
+                } else {
+                    eff_armor
+                };
                 stopped_on_non_pen = true;
                 // Heavy HE detonating on a thin non-standoff armor plate (<= 50 mm eff, or <= 65 mm for
                 // >= 30 kg charges) or within direct unobstructed blast reach of an adjacent thin roof/deck
@@ -2295,11 +2303,12 @@ fn trace_interior_interval(
     out.remaining_pen_0 = remaining_pen_0;
     out.core_travel_m = max_travel.min(span);
 
-    // Generate spalling cone inside compartments or when modules lie along the path.
+    // Generate spalling cone inside compartments or when interior modules lie along the path.
+    // Never spend the spall budget on exterior tracks/tires behind standoff skirts before entering the hull.
     let spall_limit = span.min(SPALL_MAX_RANGE_M);
     let spall_budget = (MAX_SPALL_RAYS).saturating_sub(spall_rays.len());
     let num_spall = usize::from(shell.spall_rays).min(spall_budget);
-    if num_spall > 0 && spall_limit > 0.05 && (allow_spall_if_empty || out.hit_any_module) {
+    if num_spall > 0 && spall_limit > 0.05 && (allow_spall_if_empty || out.hit_interior_module) {
         let half_angle_rad = (shell.spall_cone_deg * 0.65).to_radians().clamp(0.04, 1.2);
         let cos_min = half_angle_rad.cos();
         let up_ref = if dir_f.y.abs() < 0.9 {
@@ -2823,6 +2832,160 @@ pub fn first_vehicle_surface_hit(
     first_plate.map(|h| (h.t_enter, h.normal_world))
 }
 
+/// Client/server shared armor-penetration preview for War Thunder-style HUD reticle coloring.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ArmorPenPreview {
+    pub distance_m: f32,
+    pub effective_armor_mm: f32,
+    pub shell_pen_mm: f32,
+    pub will_ricochet: bool,
+    /// `2 = Green (penetrate)`, `1 = Yellow (marginal)`, `0 = Red (non-pen / ricochet)`.
+    pub tier: u8,
+}
+
+/// Evaluates whether `shell` aimed along `(ray_origin, ray_dir)` at `impact_speed_mps` would
+/// penetrate `spec`'s posed armor stack without mutating damage state.
+#[allow(clippy::too_many_arguments)]
+pub fn preview_armor_penetration(
+    spec: &VehicleSpec,
+    bones: &BoneWorldTransforms,
+    shell: &ShellDef,
+    era_depleted_mask: u32,
+    ray_origin: DVec3,
+    ray_dir: DVec3,
+    impact_speed_mps: f32,
+) -> Option<ArmorPenPreview> {
+    if !ray_origin.is_finite()
+        || !ray_dir.is_finite()
+        || ray_dir.length_squared() <= 1e-12
+        || !impact_speed_mps.is_finite()
+        || impact_speed_mps <= 0.0
+    {
+        return None;
+    }
+    let plate_hits = trace_armor_layers(spec, bones, ray_origin, ray_dir);
+    let first = plate_hits.first()?;
+
+    let speed_scale = match shell.kind {
+        ShellKind::Apfsds | ShellKind::Aphe | ShellKind::Bullet => {
+            if shell.muzzle_velocity_mps.is_finite() && shell.muzzle_velocity_mps > 0.0 {
+                (impact_speed_mps / shell.muzzle_velocity_mps)
+                    .clamp(0.0, 1.5)
+                    .powf(1.4)
+            } else {
+                0.0
+            }
+        }
+        _ => 1.0,
+    };
+    let mut rem_pen_0 = shell.pen_0deg_mm.max(0.0) * speed_scale;
+    let first_eff_angle =
+        (first.incidence_deg - shell.normalization_deg.max(0.0)).clamp(0.0, 89.9);
+    let initial_pen_mm = rem_pen_0 * slope_efficiency(shell, first_eff_angle);
+
+    let mut era_bit_idx = 0u32;
+    let mut era_bit_by_plate: Vec<Option<u32>> = Vec::with_capacity(spec.armor_plates.len());
+    for plate in &spec.armor_plates {
+        if plate.material == ArmorMaterial::Era && plate.era_charges > 0 && era_bit_idx < 32 {
+            era_bit_by_plate.push(Some(era_bit_idx));
+            era_bit_idx += 1;
+        } else {
+            era_bit_by_plate.push(None);
+        }
+    }
+
+    let mut total_eff = 0.0_f32;
+    let mut prev_exit: Option<f32> = None;
+    let mut prev_was_standoff = false;
+    let mut entered_interior = false;
+    let mut stopped = false;
+    let mut will_ricochet = false;
+
+    for hit in &plate_hits {
+        let Some(plate) = spec.armor_plates.get(hit.plate_index) else {
+            continue;
+        };
+        if let Some(prev_t) = prev_exit {
+            let gap_m = (hit.t_enter - prev_t).max(0.0);
+            if shell.kind == ShellKind::Heat && prev_was_standoff && gap_m > 0.15 {
+                rem_pen_0 *= (1.0 - (gap_m * 0.12).min(0.45)).max(0.55);
+            }
+        }
+        let rico = ricochet_probability(shell, hit.incidence_deg);
+        if !entered_interior && rico >= 0.5 {
+            will_ricochet = true;
+            stopped = true;
+            let eff_angle = (hit.incidence_deg - shell.normalization_deg.max(0.0)).clamp(0.0, 89.9);
+            let cos_theta = eff_angle.to_radians().cos().max(0.05);
+            total_eff = plate.thickness_mm.max(0.0) / cos_theta;
+            break;
+        }
+
+        let era_depleted = era_bit_by_plate
+            .get(hit.plate_index)
+            .and_then(|b| *b)
+            .is_some_and(|bit| (era_depleted_mask & (1u32 << bit)) != 0);
+        let eff_angle = (hit.incidence_deg - shell.normalization_deg.max(0.0)).clamp(0.0, 89.9);
+        let cos_theta = eff_angle.to_radians().cos().max(0.05);
+        let mult = match shell.kind {
+            ShellKind::Apfsds | ShellKind::Aphe | ShellKind::Bullet => {
+                if plate.material == ArmorMaterial::Era && era_depleted {
+                    1.0
+                } else {
+                    plate.ke_mult.max(0.1)
+                }
+            }
+            _ => {
+                if plate.material == ArmorMaterial::Era && era_depleted {
+                    1.0
+                } else {
+                    plate.ce_mult.max(0.1)
+                }
+            }
+        };
+        let eff_armor = plate.thickness_mm.max(0.0) * mult / cos_theta;
+        let sf = slope_efficiency(shell, eff_angle).max(0.1);
+        let layer_pen = rem_pen_0 * sf;
+
+        if layer_pen < eff_armor {
+            total_eff += eff_armor;
+            stopped = true;
+            break;
+        }
+        total_eff += eff_armor;
+        rem_pen_0 = (rem_pen_0 - eff_armor / sf).max(0.0);
+        let is_standoff = matches!(plate.material, ArmorMaterial::Era | ArmorMaterial::Spaced);
+        if !is_standoff {
+            entered_interior = true;
+            // Once the outer main hull/turret plate is defeated, report penetration margin against it.
+            break;
+        }
+        prev_exit = Some(hit.t_exit);
+        prev_was_standoff = true;
+    }
+
+    let tier = if will_ricochet || stopped || !entered_interior {
+        // Marginal yellow if within 12% of penetrating (or grazing non-guaranteed ricochet).
+        if !will_ricochet && total_eff > 1.0 && initial_pen_mm >= total_eff * 0.88 {
+            1
+        } else {
+            0
+        }
+    } else if total_eff > 1.0 && initial_pen_mm < total_eff * 1.15 {
+        1
+    } else {
+        2
+    };
+
+    Some(ArmorPenPreview {
+        distance_m: first.t_enter.max(0.0),
+        effective_armor_mm: total_eff,
+        shell_pen_mm: initial_pen_mm,
+        will_ricochet,
+        tier,
+    })
+}
+
 fn trace_exposed_exterior_module(
     spec: &VehicleSpec,
     bones: &BoneWorldTransforms,
@@ -2840,7 +3003,8 @@ fn trace_exposed_exterior_module(
                 | ModuleKind::WheelTire
                 | ModuleKind::StabilizerJack
                 | ModuleKind::RocketPod
-        ) {
+        ) && !is_track_module(&module.id)
+        {
             continue;
         }
         let Some(bone_rel) = bones.relative_bone(&module.parent_bone) else {

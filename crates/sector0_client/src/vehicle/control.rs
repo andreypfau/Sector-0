@@ -7,6 +7,7 @@ use mcrs_minecraft_client_gui::hud_visibility::HudVisibility;
 use mcrs_minecraft_client_world::attack_input::AttackInput;
 use mcrs_minecraft_client_world::column_store::ColumnStore;
 use mcrs_minecraft_client_world::joined_game::JoinedGame;
+use mcrs_minecraft_client_world::local_motion::LocalMotion;
 use mcrs_minecraft_client_world::movement_input::MovementInput;
 use mcrs_minecraft_client_world::player::{Player, look_direction};
 use mcrs_minecraft_client_world::screen::Screen;
@@ -553,9 +554,6 @@ pub fn send_seat_action(
                 ctrl.view_yaw_deg = by;
                 ctrl.view_pitch_deg = bp;
             }
-            sound_requests.write(PlaySoundRequest {
-                relative_path: "abrams/hatch_clank.ogg".to_owned(),
-            });
         }
         SeatActionKind::Exit => {
             ctrl.unseat_and_reset();
@@ -588,9 +586,14 @@ pub fn raycast_solid_voxels(
         let p = origin + (d * t).as_dvec3();
         let bp = BlockPos::new(p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
         if columns.block(bp).is_ok_and(|state_id| {
-            let flags = blocks.state(state_id).flags;
+            let state = blocks.state(state_id);
+            let flags = state.flags;
+            let name = blocks.owner(state_id).map_or("", |e| e.identifier.path());
             !flags.contains(BlockStateFlags::IS_AIR)
-                && flags.contains(BlockStateFlags::IS_SOLID_RENDER)
+                && !matches!(name, "water" | "lava")
+                && (flags.contains(BlockStateFlags::IS_SOLID_RENDER)
+                    || (!blocks.shape(state.collision_shape).is_empty()
+                        && !crate::infantry::world_interact::is_foliage_block_name(name)))
         }) {
             return Some(p);
         }
@@ -599,12 +602,83 @@ pub fn raycast_solid_voxels(
     None
 }
 
+/// Raycasts enemy alive vehicles' posed armor/exterior surfaces, returning the nearest world hit.
+pub fn raycast_enemy_vehicles(
+    origin: DVec3,
+    dir: Vec3,
+    max_dist_m: f32,
+    exclude_vehicle_id: u32,
+    vehicles: &std::collections::HashMap<u32, ClientVehicleRecord>,
+    catalog: &VehicleSpecCatalog,
+) -> Option<DVec3> {
+    let d = dir.normalize_or_zero();
+    if d.length_squared() < 1e-6 {
+        return None;
+    }
+    let dir_d = d.as_dvec3();
+    let mut best_t = max_dist_m;
+    let mut best_pos: Option<DVec3> = None;
+
+    for (&vid, other) in vehicles {
+        if vid == exclude_vehicle_id || other.is_knocked_out() {
+            continue;
+        }
+        let hull_pos = DVec3::from_array(other.smooth_pos());
+        let center = hull_pos + DVec3::Y * 1.5;
+        let to_c = center - origin;
+        let proj = to_c.dot(dir_d);
+        if proj < -7.5 || proj > f64::from(best_t) + 7.5 {
+            continue;
+        }
+        let perp_sq = to_c.length_squared() - proj * proj;
+        if perp_sq > 7.5 * 7.5 {
+            continue;
+        }
+        let (Some(spec), Some(geo)) = (catalog.get(&other.spec_id), catalog.geo(&other.spec_id))
+        else {
+            continue;
+        };
+        let bones = sector0_ballistics::BoneWorldTransforms::from_vehicle_pose(
+            geo,
+            spec,
+            hull_pos,
+            vehicle_hull_quat(other),
+            other.smooth_turret_yaw_rad(),
+            other.smooth_turret_pitch_rad(),
+            other.smooth_rcws_yaw_rad(),
+            other.smooth_rcws_pitch_rad(),
+        );
+        if let Some((hit_t, _)) =
+            sector0_ballistics::first_vehicle_surface_hit(spec, &bones, origin, dir_d)
+            && hit_t >= 0.0
+            && hit_t < best_t
+        {
+            best_t = hit_t;
+            best_pos = Some(origin + dir_d * f64::from(hit_t));
+        }
+    }
+    best_pos
+}
+
 /// Computes `aim_world` matching `Sector0Keybinds.computeAimWorld` (1P boresight / 3P parallax blend).
 pub fn compute_aim_world(
     rec: &ClientVehicleRecord,
     ctrl: &VehicleControlState,
     columns: Option<&ColumnStore>,
     blocks: Option<&Blocks>,
+) -> [f32; 3] {
+    compute_aim_world_with_targets(rec, ctrl, columns, blocks, None, None)
+}
+
+/// Computes `aim_world` including enemy vehicle armor surfaces in 3P parallax aiming so aiming at a
+/// tank converges on its hull/turret rather than shooting through into the ground behind it.
+pub fn compute_aim_world_with_targets(
+    rec: &ClientVehicleRecord,
+    ctrl: &VehicleControlState,
+    columns: Option<&ColumnStore>,
+    blocks: Option<&Blocks>,
+    vehicles: Option<&std::collections::HashMap<u32, ClientVehicleRecord>>,
+    catalog: Option<&VehicleSpecCatalog>,
 ) -> [f32; 3] {
     let dir = mc_look_dir(ctrl.view_yaw_deg, ctrl.view_pitch_deg).normalize_or_zero();
     let dir = if dir.length_squared() > 1e-6 {
@@ -630,17 +704,21 @@ pub fn compute_aim_world(
             .unwrap_or_else(|| hull_pos + (hull_rot * Vec3::new(0.0, 3.35, 0.0)).as_dvec3())
     };
     let start_offset = (ray_origin.distance(hull_pos) as f32 + 1.5).clamp(1.5, 16.0);
-    let hit = if let (Some(cols), Some(blks)) = (columns, blocks) {
-        raycast_solid_voxels(
-            ray_origin + (dir * start_offset).as_dvec3(),
-            dir,
-            400.0,
-            cols,
-            blks,
-        )
+    let ray_start = ray_origin + (dir * start_offset).as_dvec3();
+    let voxel_hit = if let (Some(cols), Some(blks)) = (columns, blocks) {
+        raycast_solid_voxels(ray_start, dir, 400.0, cols, blks)
     } else {
         None
     };
+    let max_veh_dist = voxel_hit
+        .map(|p| p.distance(ray_start) as f32)
+        .unwrap_or(400.0);
+    let veh_hit = if let (Some(vehs), Some(cat)) = (vehicles, catalog) {
+        raycast_enemy_vehicles(ray_start, dir, max_veh_dist, rec.vehicle_id, vehs, cat)
+    } else {
+        None
+    };
+    let hit = veh_hit.or(voxel_hit);
 
     let aim_dir = if let Some(hit_pos) = hit {
         let delta = (hit_pos - turret_pivot).as_vec3();
@@ -1078,7 +1156,14 @@ pub fn poll_vehicle_controls(
         let _ = send_sector0_client_message(&mut conn, &ClientMessage::FireExtinguisher);
     }
     if keys.just_pressed(KeyCode::KeyV) && active_optic.is_none_or(|o| o.has_lrf) {
-        let live_aim = compute_aim_world(rec, &ctrl, columns.as_deref(), blocks.as_deref());
+        let live_aim = compute_aim_world_with_targets(
+            rec,
+            &ctrl,
+            columns.as_deref(),
+            blocks.as_deref(),
+            Some(&world_state.vehicles),
+            Some(&catalog),
+        );
         let _ = send_sector0_client_message(
             &mut conn,
             &ClientMessage::LrfPing(LrfPingMsg {
@@ -1151,16 +1236,43 @@ pub fn sync_vehicle_optics_to_renderer(
     }
 }
 
+/// Computes the seated player's live world-space feet position from the vehicle's smoothed pose so
+/// `PhysicsTransform`, `PreviousPosition`, `CameraOrigin`, `audio::Listener`, and blast checks
+/// never stay pinned at the boarding spot while driving.
+pub(crate) fn seated_player_feet_world(
+    rec: &ClientVehicleRecord,
+    spec: Option<&VehicleSpec>,
+    seat_id: Option<&str>,
+) -> bevy::math::DVec3 {
+    let hull_pos = DVec3::from_array(rec.smooth_pos());
+    let hull_rot = vehicle_hull_quat(rec);
+    let u = spec
+        .map(|s| s.units_per_meter)
+        .filter(|u| u.is_finite() && *u > 0.0)
+        .unwrap_or(16.0);
+    let eye_local = spec
+        .and_then(|s| seat_id.and_then(|id| find_seat(s, id)).or_else(|| s.seats.first()))
+        .map(|s| Vec3::new(-s.eye_pos[0] / u, s.eye_pos[1] / u, s.eye_pos[2] / u))
+        .unwrap_or(Vec3::new(0.0, 1.9, 0.0));
+    let eye_world = hull_pos + (hull_rot * eye_local).as_dvec3();
+    bevy::math::DVec3::new(eye_world.x, (eye_world.y - 1.62).max(hull_pos.y), eye_world.z)
+}
+
 /// Suppresses `AttackInput`, `MovementInput`, `Selected` hotbar drift (from wheel / `1-4` / `6`),
-/// and `mcrs` `CameraMode` drift (from `F5`) while seated, restoring exact on-foot state on exit.
+/// and `mcrs` `CameraMode` drift (from `F5`) while seated, syncing the seated player's live world
+/// position to the vehicle and restoring exact on-foot state on exit.
+#[allow(clippy::too_many_arguments)]
 pub fn suppress_on_foot_inputs_when_seated(
     mut ctrl: ResMut<VehicleControlState>,
+    world_state: Option<Res<Sector0ClientWorldState>>,
+    catalog: Option<Res<VehicleSpecCatalog>>,
     mut movement: Option<ResMut<MovementInput>>,
     mut attack: Option<ResMut<AttackInput>>,
     mut cam_mode: Option<ResMut<CameraMode>>,
     mut selected_q: Query<&mut Selected, With<Player>>,
+    mut player_pose_q: Query<(&mut PhysicsTransform, Option<&mut LocalMotion>), With<Player>>,
 ) {
-    if ctrl.is_seated() {
+    if let Some(vid) = ctrl.seated_vehicle_id {
         if let Some(m) = movement.as_mut() {
             m.set_if_neq(MovementInput::EMPTY);
         }
@@ -1175,6 +1287,20 @@ pub fn suppress_on_foot_inputs_when_seated(
         if let Some(mut sel) = selected_q.iter_mut().next() {
             let saved = *ctrl.saved_on_foot_hotbar_slot.get_or_insert(sel.0);
             sel.set_if_neq(Selected(saved));
+        }
+        if let Some(rec) = world_state.as_deref().and_then(|ws| ws.vehicles.get(&vid))
+            && let Some((mut tf, motion_opt)) = player_pose_q.iter_mut().next()
+        {
+            let spec = catalog.as_deref().and_then(|c| c.get(&rec.spec_id));
+            let feet = seated_player_feet_world(rec, spec, ctrl.seated_seat_id.as_deref());
+            if feet.is_finite() {
+                tf.translation = feet;
+                if let Some(mut motion) = motion_opt {
+                    motion.0.body.position = feet;
+                    motion.0.body.velocity = bevy::math::DVec3::ZERO;
+                    motion.0.body.flags.on_ground = true;
+                }
+            }
         }
     } else if ctrl.on_foot_restore_grace_ticks > 0 {
         ctrl.on_foot_restore_grace_ticks -= 1;
@@ -1220,6 +1346,7 @@ pub fn tick_vehicle_input_sender(
     mut attack: Option<ResMut<AttackInput>>,
     mut connections: Query<&mut ClientConnection>,
     world_state: Res<Sector0ClientWorldState>,
+    catalog: Res<VehicleSpecCatalog>,
     tactical: TacticalInputGuard,
     mut ctrl: ResMut<VehicleControlState>,
 ) {
@@ -1255,7 +1382,14 @@ pub fn tick_vehicle_input_sender(
     let latched_fs = std::mem::take(&mut ctrl.latched_fire_secondary);
     let (throttle, steer, brake, fire_primary, fire_secondary, raw_aim) = if ctrl.qa_drive.active {
         let aim = ctrl.qa_drive.aim_world.unwrap_or_else(|| {
-            compute_aim_world(rec, &ctrl, columns.as_deref(), blocks.as_deref())
+            compute_aim_world_with_targets(
+                rec,
+                &ctrl,
+                columns.as_deref(),
+                blocks.as_deref(),
+                Some(&world_state.vehicles),
+                Some(&catalog),
+            )
         });
         (
             ctrl.qa_drive.throttle.clamp(-1.0, 1.0),
@@ -1289,7 +1423,14 @@ pub fn tick_vehicle_input_sender(
         let b = keys.pressed(KeyCode::KeyB);
         let fp = buttons.pressed(MouseButton::Left) || latched_fp;
         let fs = keys.pressed(KeyCode::Space) || latched_fs;
-        let aim = compute_aim_world(rec, &ctrl, columns.as_deref(), blocks.as_deref());
+        let aim = compute_aim_world_with_targets(
+            rec,
+            &ctrl,
+            columns.as_deref(),
+            blocks.as_deref(),
+            Some(&world_state.vehicles),
+            Some(&catalog),
+        );
         (t, s, b, fp, fs, aim)
     };
 

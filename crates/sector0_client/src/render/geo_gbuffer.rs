@@ -204,6 +204,7 @@ pub struct GpuGeoRegistry {
     pub bone_cap: usize,
     pub batches: Vec<GeoDrawBatch>,
     pub prev_hulls: HashMap<u32, Mat4>,
+    pub prev_camera_section: Option<[i32; 3]>,
     pub clip_from_rel: Mat4,
     pub prev_clip_from_rel: Option<Mat4>,
 }
@@ -237,6 +238,8 @@ pub(crate) struct ExtractedGeoFrame {
     config: Sector0RenderConfig,
     /// Local vehicle hidden in 1P optics camera draws (still casts shadows in `shadow_pass`).
     hidden_1p_vehicle_id: Option<u32>,
+    /// Ensure X-Ray hitcam target `.geo.json` stays loaded even if target is outside view.
+    xray_target_spec_id: Option<String>,
 }
 
 #[derive(Resource)]
@@ -620,6 +623,10 @@ fn extract_geo_frame(
         npcs.extract(columns, main.get_resource(), &mut extracted.peers);
     }
     if let Some(world_state) = main.get_resource::<Sector0ClientWorldState>() {
+        extracted.xray_target_spec_id = world_state
+            .latest_xray_hit
+            .as_ref()
+            .map(|(h, _)| h.target_spec_id.clone());
         let mut records: Vec<&ClientVehicleRecord> = world_state.vehicles.values().collect();
         records.sort_by_key(|r| r.vehicle_id);
         for rec in records {
@@ -669,6 +676,34 @@ fn extract_geo_frame(
                 block_light_240: block_l,
                 sky_light_240: sky_l,
             });
+            if !u.payload_id.is_empty()
+                && matches!(u.spec_id.as_str(), "fpv_quad_10" | "mavic_3t")
+            {
+                let hang_local = if u.spec_id == "fpv_quad_10" {
+                    Vec3::new(0.0, -0.09, -0.075)
+                } else {
+                    Vec3::new(0.0, -0.14, 0.01)
+                };
+                let pay_pos = (pose.pos + (pose.body * hang_local).as_dvec3()).to_array();
+                extracted.vehicles.push(ExtractedVehicleEntry {
+                    record: ClientVehicleRecord {
+                        vehicle_id: 0x4800_0000 | (u.uav_id & 0x07FF_FFFF),
+                        spec_id: format!("ordnance:{}", u.payload_id),
+                        pos: pay_pos,
+                        prev_pos: pay_pos,
+                        yaw_rad: yaw,
+                        prev_yaw_rad: yaw,
+                        pitch_rad: pitch,
+                        prev_pitch_rad: pitch,
+                        roll_rad: roll,
+                        prev_roll_rad: roll,
+                        state_interp_t: 1.0,
+                        ..ClientVehicleRecord::default()
+                    },
+                    block_light_240: block_l,
+                    sky_light_240: sky_l,
+                });
+            }
         }
         for l in world_state.uav_launchers.values() {
             let (block_l, sky_l) = sample_voxel_light(columns, l.pos);
@@ -1014,6 +1049,11 @@ fn extract_geo_frame(
                         sky_light_240: sky_l,
                     });
                 }
+                if let Some(draw) = extracted.peers.get_mut(draw_index)
+                    && let Some(bodies) = main.get_resource::<fall::Bodies>()
+                {
+                    bodies.apply_wounds(eid, world_state, &mut draw.skin);
+                }
 
                 if let Some(gear) = world_state.player_gear.get(&eid) {
                     // Remote gear follows the same animated joints as F5, including
@@ -1287,6 +1327,7 @@ fn create_geo_registry(device: &wgpu::Device) -> (GpuGeoRegistry, GeoGBufferPipe
             bone_cap: INITIAL_BONE_CAP,
             batches: Vec::new(),
             prev_hulls: HashMap::new(),
+            prev_camera_section: None,
             clip_from_rel: Mat4::IDENTITY,
             prev_clip_from_rel: None,
         },
@@ -1683,6 +1724,7 @@ fn prepare_geo_gpu_buffers(
                 .iter()
                 .map(|t| t.record.spec_id.as_str()),
         )
+        .chain(extracted.xray_target_spec_id.as_deref())
     {
         if !reg.assets.contains_key(spec_id) {
             let loaded = load_geo_asset(
@@ -1725,6 +1767,25 @@ fn prepare_geo_gpu_buffers(
         frame_view.camera_section.y,
         frame_view.camera_section.z,
     ];
+    if let Some(prev_sec) = reg.prev_camera_section
+        && prev_sec != cam_sec
+    {
+        let shift = Vec3::new(
+            ((prev_sec[0] - cam_sec[0]) * 16) as f32,
+            ((prev_sec[1] - cam_sec[1]) * 16) as f32,
+            ((prev_sec[2] - cam_sec[2]) * 16) as f32,
+        );
+        if shift.length_squared() > 256.0 * 256.0 {
+            reg.prev_hulls.clear();
+        } else {
+            for prev_mat in reg.prev_hulls.values_mut() {
+                prev_mat.w_axis.x += shift.x;
+                prev_mat.w_axis.y += shift.y;
+                prev_mat.w_axis.z += shift.z;
+            }
+        }
+    }
+    reg.prev_camera_section = Some(cam_sec);
     let (mut instances, mut bones_flat, mut batches) = pack_animated_with_lookup(
         &extracted.vehicles,
         |spec_id| {
