@@ -135,15 +135,15 @@ pub fn step_turret_to_angles(
     let stabilized_pitch = if stab && mult > 0.0 {
         let full_stab = pitch_in_turret_frame(post_yaw_rot, prev_barrel_world);
         let authority = mult.clamp(0.0, 1.0);
-        (turret.pitch_rad + (full_stab - turret.pitch_rad) * authority).clamp(base_min, base_max)
+        (turret.pitch_rad + (full_stab - turret.pitch_rad) * authority).clamp(eff_min, base_max)
     } else {
-        turret.pitch_rad.clamp(base_min, base_max)
+        turret.pitch_rad.clamp(eff_min, base_max)
     };
 
     let manual_step = spec.max_elevation_deg_per_sec.max(0.0).to_radians() * mult * dt;
     let delta_pitch = target_pitch - stabilized_pitch;
     let new_pitch =
-        (stabilized_pitch + delta_pitch.clamp(-manual_step, manual_step)).clamp(base_min, base_max);
+        (stabilized_pitch + delta_pitch.clamp(-manual_step, manual_step)).clamp(eff_min, base_max);
 
     turret.yaw_rad = new_yaw;
     turret.pitch_rad = new_pitch;
@@ -191,12 +191,19 @@ pub fn apply_deploy_pitch_floor(
                 turret.pitch_rad = (turret.pitch_rad + max_step).min(clamped_floor);
             }
         }
-        DeployPhase::Undeploying => {
-            let target = clamped_floor.max(base_min);
-            let delta = (target - turret.pitch_rad).clamp(-max_step, max_step);
-            turret.pitch_rad = (turret.pitch_rad + delta).clamp(base_min, base_max);
+        DeployPhase::Undeploying | DeployPhase::Mobile => {
+            if turret.pitch_rad > base_min + 1e-4 {
+                let target = if deploy_phase == DeployPhase::Undeploying {
+                    clamped_floor.max(base_min)
+                } else {
+                    base_min
+                };
+                if turret.pitch_rad > target {
+                    let delta = (target - turret.pitch_rad).clamp(-max_step, max_step);
+                    turret.pitch_rad = (turret.pitch_rad + delta).clamp(base_min, base_max);
+                }
+            }
         }
-        DeployPhase::Mobile => {}
     }
 }
 

@@ -939,3 +939,40 @@ fn mlrs_normal_cruise_turn_stays_upright_while_violent_high_speed_skid_can_roll_
         grad_peak_roll.to_degrees()
     );
 }
+
+#[test]
+fn deployed_grad_and_himars_stay_roll_stable_at_coarse_substep() {
+    let dirt = FlatSurface::new(64.0, SurfaceGripClass::Dirt);
+    let deployed = WheeledRuntimeModifiers {
+        deploy_damping_mult: 2.5,
+        movement_locked: true,
+        ..Default::default()
+    };
+    for (name, raw) in [("grad", GRAD_JSON), ("himars", HIMARS_JSON)] {
+        let spec = load_spec(raw);
+        let mut st = settle_vehicle(&spec, &dirt);
+        // Kick lateral roll velocity like broadside salvo recoil and step at coarse 0.02 s substeps.
+        st.angular_vel.z = 0.25;
+        let mut max_roll = 0.0_f32;
+        for _ in 0..80 {
+            step_chassis_with_modifiers(
+                &mut st,
+                &DriveInput::default(),
+                &spec,
+                &dirt,
+                0.05,
+                2,
+                MobilityModifiers::default(),
+                deployed,
+            );
+            assert!(st.roll_rad.is_finite() && st.angular_vel.is_finite());
+            max_roll = max_roll.max(st.roll_rad.abs());
+        }
+        assert!(
+            max_roll < 0.25 && st.roll_rad.abs() < 0.03 && st.angular_vel.z.abs() < 0.05,
+            "{name} deployed roll must damp smoothly without explicit-Euler oscillation: max={max_roll:.3}, final_roll={:.4}, final_wz={:.4}",
+            st.roll_rad,
+            st.angular_vel.z
+        );
+    }
+}

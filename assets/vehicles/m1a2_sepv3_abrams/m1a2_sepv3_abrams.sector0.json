@@ -37,10 +37,10 @@
     "belt_bone_to_hide": "track_belt_left",
     "idler_bone": "idler_left",
     "idler_center": [21.9, 14.5, -54.5],
-    "idler_radius": 4.2,
+    "idler_radius": 4.4,
     "sprocket_bone": "sprocket_gear_left",
     "sprocket_center": [21.9, 14.2, 54.0],
-    "sprocket_radius": 4.5,
+    "sprocket_radius": 4.8,
     "roadwheel_bones": [
       "wheel_l1",
       "wheel_l2",
@@ -59,7 +59,7 @@
       [21.9, 6.8, 26.5],
       [21.9, 6.8, 40.0]
     ],
-    "roadwheel_radius": 4.9,
+    "roadwheel_radius": 5.1,
     "suspension_travel_up": 6.2,
     "suspension_travel_down": 5.0,
     "upper_sag": 0.4,
@@ -75,10 +75,10 @@
     "belt_bone_to_hide": "track_belt_right",
     "idler_bone": "idler_right",
     "idler_center": [-21.9, 14.5, -54.5],
-    "idler_radius": 4.2,
+    "idler_radius": 4.4,
     "sprocket_bone": "sprocket_gear_right",
     "sprocket_center": [-21.9, 14.2, 54.0],
-    "sprocket_radius": 4.5,
+    "sprocket_radius": 4.8,
     "roadwheel_bones": [
       "wheel_r1",
       "wheel_r2",
@@ -97,7 +97,7 @@
       [-21.9, 6.8, 26.5],
       [-21.9, 6.8, 40.0]
     ],
-    "roadwheel_radius": 4.9,
+    "roadwheel_radius": 5.1,
     "suspension_travel_up": 6.2,
     "suspension_travel_down": 5.0,
     "upper_sag": 0.4,

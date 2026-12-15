@@ -596,11 +596,12 @@ pub fn resolve_vehicle_vs_detached_turret(
     turret.pos += n.as_dvec3() * f64::from(sep * (inv_mt / inv_sum));
     turret.resting = false;
 
-    let r_v = Vec3::new(
-        (c_t.x - c_v.x).clamp(-veh_half.x, veh_half.x),
-        0.0,
-        (c_t.y - c_v.y).clamp(-veh_half.z, veh_half.z),
-    );
+    // Transform contact offset into vehicle yaw frame before clamping to local hull half-extents.
+    let delta_xz = c_t - c_v;
+    let local_x = delta_xz.dot(v_r).clamp(-veh_half.x, veh_half.x);
+    let local_z = delta_xz.dot(v_f).clamp(-veh_half.z, veh_half.z);
+    let rv_xz = v_r * local_x + v_f * local_z;
+    let r_v = Vec3::new(rv_xz.x, 0.0, rv_xz.y);
     let v_veh = veh_vel.as_vec3() + Vec3::new(0.0, veh_ang_vel.y, 0.0).cross(r_v);
     let v_n = (turret.linear_vel - v_veh).dot(n);
     if v_n < 0.0 {

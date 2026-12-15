@@ -3,9 +3,11 @@ use sector0_data::vehicle::{EngineKind, VehicleSpec, WheelSide, WheeledChassisDe
 
 use crate::chassis::{
     CG_HEIGHT_M, DriveInput, HullInertia, MobilityModifiers, VehicleChassisState, finite_or,
-    resolve_hull_terrain_constraints, update_gear_and_rpm,
+    resolve_hull_terrain_constraints, update_gear_and_rpm, wrap_track_distance,
 };
-use crate::suspension::{SingleWheelParams, SurfaceGripClass, VoxelSolidQuery, solve_single_wheel};
+use crate::suspension::{
+    SingleWheelParams, SurfaceGripClass, VoxelSolidQuery, smoothstep_f32, solve_single_wheel,
+};
 
 const BLOWN_TIRE_SAG_U: f32 = 2.2;
 const BLOWN_TIRE_ROLL_DRAG: f32 = 0.045;
@@ -101,12 +103,21 @@ pub(crate) fn step_wheeled_chassis(
         return;
     };
 
-    let mut left_indices: Vec<usize> = Vec::new();
-    let mut right_indices: Vec<usize> = Vec::new();
-    for (i, w) in wheeled.wheels.iter().enumerate() {
+    let mut left_indices = [0usize; 16];
+    let mut left_len = 0usize;
+    let mut right_indices = [0usize; 16];
+    let mut right_len = 0usize;
+    for (i, w) in wheeled.wheels.iter().take(16).enumerate() {
         match w.side {
-            WheelSide::Left => left_indices.push(i),
-            WheelSide::Right => right_indices.push(i),
+            WheelSide::Left if left_len < 16 => {
+                left_indices[left_len] = i;
+                left_len += 1;
+            }
+            WheelSide::Right if right_len < 16 => {
+                right_indices[right_len] = i;
+                right_len += 1;
+            }
+            _ => {}
         }
     }
     let sort_by_axle = |a: &usize, b: &usize| match (wheeled.wheels.get(*a), wheeled.wheels.get(*b))
@@ -117,23 +128,19 @@ pub(crate) fn step_wheeled_chassis(
             .then_with(|| wa.center[2].total_cmp(&wb.center[2])),
         _ => a.cmp(b),
     };
-    left_indices.sort_by(sort_by_axle);
-    right_indices.sort_by(sort_by_axle);
+    left_indices[..left_len].sort_by(sort_by_axle);
+    right_indices[..right_len].sort_by(sort_by_axle);
 
-    state.left_wheel_offsets.resize(left_indices.len(), 0.0);
-    state.right_wheel_offsets.resize(right_indices.len(), 0.0);
+    state.left_wheel_offsets.resize(left_len, 0.0);
+    state.right_wheel_offsets.resize(right_len, 0.0);
 
-    // Map each wheel index to its packed (side, slot) without allocating inside substeps.
-    let mut wheel_slots: Vec<(WheelSide, usize)> = vec![(WheelSide::Left, 0); wheeled.wheels.len()];
-    for (slot, &idx) in left_indices.iter().enumerate() {
-        if let Some(entry) = wheel_slots.get_mut(idx) {
-            *entry = (WheelSide::Left, slot);
-        }
+    // Map each wheel index to its packed (side, slot) on the stack with zero heap allocations.
+    let mut wheel_slots: [(WheelSide, usize); 16] = [(WheelSide::Left, 0); 16];
+    for (slot, &idx) in left_indices[..left_len].iter().enumerate() {
+        wheel_slots[idx] = (WheelSide::Left, slot);
     }
-    for (slot, &idx) in right_indices.iter().enumerate() {
-        if let Some(entry) = wheel_slots.get_mut(idx) {
-            *entry = (WheelSide::Right, slot);
-        }
+    for (slot, &idx) in right_indices[..right_len].iter().enumerate() {
+        wheel_slots[idx] = (WheelSide::Right, slot);
     }
 
     let total_wheels = wheeled.wheels.len();
@@ -199,8 +206,26 @@ pub(crate) fn step_wheeled_chassis(
         .to_radians();
     let wheel_preloads_kn = compute_wheel_static_preloads(wheeled, mass, u_per_m);
     let susp_k = finite_or(spec.mobility.suspension_stiffness, 120.0).max(0.0);
-    let susp_c =
+    let raw_susp_c =
         finite_or(spec.mobility.suspension_damping, 24.0).max(0.0) * deploy_damping_mult.min(2.5);
+    // Cap per-wheel damping for explicit-Euler roll stability even when deployed (`deploy_damping_mult = 2.5`).
+    let mut sum_x2_all = 0.0_f32;
+    for w in wheeled.wheels.iter().take(16) {
+        let lx = -w.center[0] / u_per_m;
+        if lx.is_finite() {
+            sum_x2_all += lx * lx;
+        }
+    }
+    let susp_c = if hull.inertia_local.z.is_finite()
+        && hull.inertia_local.z > 0.0
+        && dt_sub > 1e-6
+        && sum_x2_all > 1e-4
+    {
+        let max_c = (0.45 * hull.inertia_local.z) / (1.65 * sum_x2_all * dt_sub);
+        raw_susp_c.min(max_c)
+    } else {
+        raw_susp_c
+    };
     let is_diesel = spec.mobility.engine_kind == EngineKind::Diesel;
     let effective_brake = brake || !can_drive;
 
@@ -303,9 +328,9 @@ pub(crate) fn step_wheeled_chassis(
                 force_world += res.force_world_kn;
                 torque_world += res.torque_world_kn_m;
 
-                let bx = res.contact_world.x.floor() as i32;
+                let bx = res.contact_ground_xz[0].floor() as i32;
                 let by = (res.ground_y - 1e-3).floor() as i32;
-                let bz = res.contact_world.z.floor() as i32;
+                let bz = res.contact_ground_xz[1].floor() as i32;
                 let (mu_l, mu_lat, c_r) = world.surface_grip(bx, by, bz).grip_params();
                 sum_mu_long += mu_l;
                 sum_mu_lat += mu_lat;
@@ -417,6 +442,14 @@ pub(crate) fn step_wheeled_chassis(
                 f_long_kn -= v_fwd.signum() * hold_force * traction_grip;
             }
 
+            // Physical tangential gravity along slopes (matching tracked chassis).
+            if fwd.y.abs() > 0.02
+                && !effective_brake
+                && !(v_fwd.abs() < 0.25 && throttle.abs() < 0.01)
+            {
+                f_long_kn -= mass * 9.81 * fwd.y * 0.45 * grounded_frac;
+            }
+
             // Surface-dependent rolling resistance + blown-tire drag + aerodynamic drag.
             if v_fwd.abs() > 1e-4 {
                 let c_roll_total = avg_c_roll + blown_roll_drag;
@@ -460,13 +493,35 @@ pub(crate) fn step_wheeled_chassis(
             0.0
         };
 
-        let traction_fwd = if f_long_kn * throttle >= 0.0 && fwd.y < -0.05 {
-            Vec3::new(fwd.x, fwd.y * 0.25, fwd.z).normalize_or_zero()
+        // Smoothly flatten vertical drive component only when driving downhill (forward nose-down
+        // or reverse tail-down), preserving full braking and uphill reverse climbing.
+        let drive_flatten = if throttle.abs() > 0.01 && f_long_kn * throttle >= 0.0 {
+            let drive_dir_y = throttle.signum() * fwd.y;
+            let throttle_w = ((throttle.abs() - 0.01) / 0.04).clamp(0.0, 1.0);
+            smoothstep_f32(0.0, -0.25, drive_dir_y) * throttle_w
+        } else {
+            0.0
+        };
+        let traction_fwd = if drive_flatten > 0.0 {
+            Vec3::new(fwd.x, fwd.y * (1.0 - 0.75 * drive_flatten), fwd.z).normalize_or_zero()
         } else {
             fwd
         };
         let f_traction_world = traction_fwd * f_long_kn + right_horiz * f_lat_kn;
         force_world += f_traction_world;
+
+        // Hydrodynamic water drag when wading/submerged in water.
+        if let Some(water_y) = world.water_surface_y(state.pos.x, state.pos.y + 1.4, state.pos.z) {
+            let depth = (water_y - state.pos.y) as f32;
+            if depth > 0.15 {
+                let sub = ((depth - 0.15) / 1.4).clamp(0.0, 1.0);
+                let spd = vel_vec.length();
+                if spd > 0.05 {
+                    let drag = (mass * (0.75 + 0.22 * spd) * sub).min(spd * mass / dt_sub);
+                    force_world -= (vel_vec / spd) * drag;
+                }
+            }
+        }
 
         // Tipped-over side-hull sliding friction so a rolled truck skids smoothly to a halt on its side.
         if is_tipped {
@@ -557,14 +612,14 @@ pub(crate) fn step_wheeled_chassis(
         } else {
             0.75
         };
+        let pitch_damp_rate = ((if is_tipped { 2.4 } else { 0.75 }) * deploy_damping_mult)
+            .min(0.45 / dt_sub.max(1e-4));
+        let roll_damp_rate =
+            (roll_damp_mult * deploy_damping_mult).min(0.45 / dt_sub.max(1e-4));
         let damp_local = Vec3::new(
-            -ang_local.x
-                * hull.inertia_local.x
-                * (if is_tipped { 2.4 } else { 0.75 })
-                * deploy_damping_mult,
+            -ang_local.x * hull.inertia_local.x * pitch_damp_rate,
             0.0,
-            -ang_local.z * hull.inertia_local.z * roll_damp_mult * deploy_damping_mult
-                + roll_stability_torque,
+            -ang_local.z * hull.inertia_local.z * roll_damp_rate + roll_stability_torque,
         );
         torque_world += rot * damp_local;
 
@@ -626,8 +681,8 @@ pub(crate) fn step_wheeled_chassis(
 
         let v_left = post_v_fwd - post_yaw_rate * half_gauge_m;
         let v_right = post_v_fwd + post_yaw_rate * half_gauge_m;
-        state.left_track_distance += v_left * u_per_m * dt_sub;
-        state.right_track_distance += v_right * u_per_m * dt_sub;
+        state.left_track_distance = wrap_track_distance(state.left_track_distance + v_left * u_per_m * dt_sub);
+        state.right_track_distance = wrap_track_distance(state.right_track_distance + v_right * u_per_m * dt_sub);
 
         // Tire slip telemetry (lateral scrub + soft/mud low-grip wheelspin).
         let lat_scrub = (v_lat.abs() / 3.0).min(0.8);
@@ -691,34 +746,43 @@ fn compute_wheel_static_preloads(
     wheeled: &WheeledChassisDef,
     mass_tons: f32,
     u_per_m: f32,
-) -> Vec<f32> {
-    let n = wheeled.wheels.len();
+) -> [f32; 16] {
+    let mut preloads = [0.0_f32; 16];
+    let n = wheeled.wheels.len().min(16);
     let total_w = mass_tons * 9.81;
     if n == 0 {
-        return Vec::new();
+        return preloads;
     }
     let avg = total_w / (n as f32);
-    let zs: Vec<f32> = wheeled
-        .wheels
-        .iter()
-        .map(|w| finite_or(w.center[2] / u_per_m, 0.0))
-        .collect();
-    let z_mean = zs.iter().sum::<f32>() / (n as f32);
-    let s_zz: f32 = zs.iter().map(|&z| (z - z_mean) * (z - z_mean)).sum();
-    if s_zz <= 1e-4 {
-        return vec![avg; n];
+    let mut zs = [0.0_f32; 16];
+    let mut z_sum = 0.0_f32;
+    for (i, w) in wheeled.wheels.iter().take(n).enumerate() {
+        let z = finite_or(w.center[2] / u_per_m, 0.0);
+        zs[i] = z;
+        z_sum += z;
     }
-    let mut preloads: Vec<f32> = zs
-        .iter()
-        .map(|&z| {
-            let factor = 1.0 - (z_mean * (z - z_mean)) / (s_zz / n as f32);
-            (avg * factor).clamp(avg * 0.25, avg * 2.5)
-        })
-        .collect();
-    let sum: f32 = preloads.iter().sum();
+    let z_mean = z_sum / (n as f32);
+    let mut s_zz = 0.0_f32;
+    for &z in &zs[..n] {
+        let dz = z - z_mean;
+        s_zz += dz * dz;
+    }
+    if s_zz <= 1e-4 {
+        for p in &mut preloads[..n] {
+            *p = avg;
+        }
+        return preloads;
+    }
+    let mut sum = 0.0_f32;
+    for i in 0..n {
+        let factor = 1.0 - (z_mean * (zs[i] - z_mean)) / (s_zz / n as f32);
+        let p = (avg * factor).clamp(avg * 0.25, avg * 2.5);
+        preloads[i] = p;
+        sum += p;
+    }
     if sum > 1e-4 {
         let scale = total_w / sum;
-        for p in &mut preloads {
+        for p in &mut preloads[..n] {
             *p *= scale;
         }
     }

@@ -27,7 +27,10 @@ pub use detached_turret::{
 };
 pub use heat::{BarrelHeatState, add_shot_heat, step_heat};
 pub use suspension::{SurfaceGripClass, VoxelSolidQuery};
-pub use tracks::{TrackLinkPose, solve_track_links};
+pub use tracks::{
+    TrackLinkPose, compute_rest_track_len, solve_broken_track_links,
+    solve_broken_track_links_into, solve_track_links, solve_track_links_into, track_link_count,
+};
 pub use turret::{
     TurretState, apply_deploy_pitch_floor, compute_ballistic_elevation_rad, step_rcws, step_turret,
     step_turret_to_angles,

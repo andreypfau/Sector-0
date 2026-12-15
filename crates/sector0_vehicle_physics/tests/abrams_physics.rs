@@ -2560,3 +2560,218 @@ fn deployed_msta_s_suspension_is_roll_stable_and_pzh_2000_end_chords_are_symmetr
         pzh_rear.left_wheel_offsets
     );
 }
+
+#[test]
+fn high_drop_ten_blocks_never_tunnels_through_solid_ground() {
+    let spec = load_abrams();
+    struct ThickFloor {
+        top_y: i32,
+    }
+    impl VoxelSolidQuery for ThickFloor {
+        fn surface_height_below(&self, _x: f64, y_start: f64, _z: f64, max_drop: f64) -> Option<f64> {
+            let top = f64::from(self.top_y);
+            if top <= y_start + 1e-4 && (y_start - top) <= max_drop {
+                Some(top)
+            } else {
+                None
+            }
+        }
+        fn is_solid(&self, _bx: i32, by: i32, _bz: i32) -> bool {
+            by < self.top_y
+        }
+    }
+    let world = ThickFloor { top_y: 64 };
+    let mut state = VehicleChassisState::new(&spec, DVec3::new(0.0, 74.0, 0.0), 0.0);
+    for _ in 0..80 {
+        step_chassis(
+            &mut state,
+            &DriveInput::default(),
+            &spec,
+            &world,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+    }
+    assert!(
+        state.pos.y >= 63.4 && state.pos.y <= 64.4,
+        "10-block drop tunneled or bounced wildly: pos={:?} vel={:?}",
+        state.pos,
+        state.vel
+    );
+    assert!(
+        state.vel.y.abs() < 0.5,
+        "10-block drop should settle on ground: vel={:?}",
+        state.vel
+    );
+}
+
+#[test]
+fn t55am_rests_level_and_reverse_steering_flips_and_t72_no_wall_pivot() {
+    let terrain = TestTerrain::flat(64.0);
+    // 1. T-55AM asymmetric forward roadwheel gap must sit level on flat ground (not +1.67 deg nose-up).
+    let t55 = parse_vehicle_spec(include_str!(
+        "../../../assets/vehicles/t55am/t55am.sector0.json"
+    ))
+    .expect("parse t55am");
+    let mut t55_st = VehicleChassisState::new(&t55, DVec3::new(0.0, 64.0, 0.0), 0.0);
+    for _ in 0..60 {
+        step_chassis(
+            &mut t55_st,
+            &DriveInput::default(),
+            &t55,
+            &terrain,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+    }
+    assert!(
+        t55_st.pitch_rad.to_degrees().abs() < 0.35,
+        "T-55AM must rest level on flat ground, got {:.2} deg",
+        t55_st.pitch_rad.to_degrees()
+    );
+
+    // 2. Abrams reversing with S + D (throttle < 0, steer > 0) must turn yaw positive (rear swings right).
+    let abrams = load_abrams();
+    let mut rev_st = VehicleChassisState::new(&abrams, DVec3::new(0.0, 64.0, 0.0), 0.0);
+    let rev_right = DriveInput {
+        throttle: -1.0,
+        steer: 1.0,
+        brake: false,
+    };
+    for _ in 0..30 {
+        step_chassis(
+            &mut rev_st,
+            &rev_right,
+            &abrams,
+            &terrain,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+    }
+    assert!(
+        rev_st.yaw_rad > 0.15,
+        "S+D reverse steering should produce positive yaw (rear swings right), got {:.3} rad",
+        rev_st.yaw_rad
+    );
+
+    // 3. Non-neutral-steer T-72B3 pinned nose-first against a wall with W+D must not pivot in place.
+    let t72 = parse_vehicle_spec(include_str!(
+        "../../../assets/vehicles/t72b3/t72b3.sector0.json"
+    ))
+    .expect("parse t72b3");
+    struct WallAtZ {
+        base_y: i32,
+        wall_z: i32,
+    }
+    impl VoxelSolidQuery for WallAtZ {
+        fn surface_height_below(&self, _x: f64, y_start: f64, z: f64, max_drop: f64) -> Option<f64> {
+            let h = if (z.floor() as i32) <= self.wall_z {
+                f64::from(self.base_y + 4)
+            } else {
+                f64::from(self.base_y)
+            };
+            if h <= y_start + 1e-4 && (y_start - h) <= max_drop {
+                Some(h)
+            } else {
+                None
+            }
+        }
+        fn is_solid(&self, _bx: i32, by: i32, bz: i32) -> bool {
+            by < self.base_y || (bz <= self.wall_z && by < self.base_y + 4)
+        }
+    }
+    let wall = WallAtZ {
+        base_y: 64,
+        wall_z: -4,
+    };
+    let mut t72_st = VehicleChassisState::new(&t72, DVec3::new(0.0, 64.0, 0.35), 0.0);
+    let drive_right = DriveInput {
+        throttle: 1.0,
+        steer: 1.0,
+        brake: false,
+    };
+    for _ in 0..30 {
+        step_chassis(
+            &mut t72_st,
+            &drive_right,
+            &t72,
+            &wall,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+    }
+    assert!(
+        t72_st.yaw_rad.abs() < 0.08,
+        "non-neutral-steer T-72B3 pinned against wall must not pivot in place: yaw={:.3} rad",
+        t72_st.yaw_rad
+    );
+}
+
+#[test]
+fn ice_surface_and_water_drag_affect_tracked_vehicles() {
+    use sector0_vehicle_physics::SurfaceGripClass;
+    struct SurfaceWorld {
+        grip: SurfaceGripClass,
+        water_y: Option<f64>,
+    }
+    impl VoxelSolidQuery for SurfaceWorld {
+        fn surface_height_below(&self, _x: f64, y_start: f64, _z: f64, max_drop: f64) -> Option<f64> {
+            if 64.0 <= y_start + 1e-4 && (y_start - 64.0) <= max_drop {
+                Some(64.0)
+            } else {
+                None
+            }
+        }
+        fn is_solid(&self, _bx: i32, by: i32, _bz: i32) -> bool {
+            by < 64
+        }
+        fn surface_grip(&self, _x: i32, _y: i32, _z: i32) -> SurfaceGripClass {
+            self.grip
+        }
+        fn water_surface_y(&self, _x: f64, _y_start: f64, _z: f64) -> Option<f64> {
+            self.water_y
+        }
+    }
+    let spec = load_abrams();
+    let drive = DriveInput {
+        throttle: 1.0,
+        steer: 0.0,
+        brake: false,
+    };
+    let dirt = SurfaceWorld {
+        grip: SurfaceGripClass::Dirt,
+        water_y: None,
+    };
+    let ice = SurfaceWorld {
+        grip: SurfaceGripClass::Ice,
+        water_y: None,
+    };
+    let water = SurfaceWorld {
+        grip: SurfaceGripClass::Dirt,
+        water_y: Some(65.3),
+    };
+    let mut s_dirt = VehicleChassisState::new(&spec, DVec3::new(0.0, 64.0, 0.0), 0.0);
+    let mut s_ice = VehicleChassisState::new(&spec, DVec3::new(0.0, 64.0, 0.0), 0.0);
+    let mut s_water = VehicleChassisState::new(&spec, DVec3::new(0.0, 64.0, 0.0), 0.0);
+    for _ in 0..40 {
+        step_chassis(&mut s_dirt, &drive, &spec, &dirt, 0.05, 4, MobilityModifiers::default());
+        step_chassis(&mut s_ice, &drive, &spec, &ice, 0.05, 4, MobilityModifiers::default());
+        step_chassis(&mut s_water, &drive, &spec, &water, 0.05, 4, MobilityModifiers::default());
+    }
+    assert!(
+        s_ice.vel.length() < s_dirt.vel.length() * 0.85,
+        "ice must reduce tracked acceleration: ice={:.2} vs dirt={:.2}",
+        s_ice.vel.length(),
+        s_dirt.vel.length()
+    );
+    assert!(
+        s_water.vel.length() < s_dirt.vel.length() * 0.85,
+        "deep water must add hydrodynamic drag: water={:.2} vs dirt={:.2}",
+        s_water.vel.length(),
+        s_dirt.vel.length()
+    );
+}
