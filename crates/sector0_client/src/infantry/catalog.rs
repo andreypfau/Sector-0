@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use bevy::prelude::*;
@@ -76,9 +76,13 @@ fn default_relief() -> f32 {
 pub struct ClientWeaponCatalog {
     /// Full-body inspect clips with animated contact points own their motion.
     pub authored_inspections: HashMap<String, f32>,
+    /// Weapons whose `.animation.json` provides an authored `draw` clip.
+    pub authored_draws: HashSet<String>,
     pub reload_cues: HashMap<String, [Vec<(f32, String)>; 2]>,
     pub catalog: Option<WeaponCatalog>,
     pub render_specs: HashMap<String, WeaponRenderSpec>,
+    /// Parsed `sight_iron_aim` bone pivot `[x, y, z]` in model units per weapon.
+    pub iron_eye_anchors: HashMap<String, [f32; 3]>,
     /// Parsed `eye_anchor` bone pivot `[x, y, z]` in model units (32 u = 1 m) per optic attachment.
     pub optic_eye_anchors: HashMap<String, [f32; 3]>,
     /// Render-only offsets exported with attachment meshes, in model units.
@@ -97,6 +101,7 @@ impl ClientWeaponCatalog {
         }
 
         let mut render_specs = HashMap::new();
+        let mut iron_eye_anchors = HashMap::new();
         if let Ok(entries) = std::fs::read_dir(&weapons_dir) {
             for entry in entries.flatten() {
                 let dir = entry.path();
@@ -113,6 +118,16 @@ impl ClientWeaponCatalog {
                 if let Ok(raw) = std::fs::read_to_string(&spec_path)
                     && let Ok(spec) = serde_json::from_str::<WeaponRenderSpec>(&raw)
                 {
+                    let geo_path = dir.join(format!("{name}.geo.json"));
+                    if let Ok(geo_raw) = std::fs::read_to_string(&geo_path)
+                        && let Ok(model) = parse_geo_json(&geo_raw)
+                        && let Some(bone) = model
+                            .bones
+                            .iter()
+                            .find(|b| b.name == "sight_iron_aim" && b.pivot.iter().all(|v| v.is_finite()))
+                    {
+                        iron_eye_anchors.insert(spec.id.clone(), bone.pivot);
+                    }
                     render_specs.insert(spec.id.clone(), spec);
                 }
             }
@@ -136,6 +151,7 @@ impl ClientWeaponCatalog {
                 if let Ok(raw) = std::fs::read_to_string(&geo_path)
                     && let Ok(model) = parse_geo_json(&raw)
                 {
+                    let mut fallback_eye = None;
                     for bone in &model.bones {
                         if !bone.pivot.iter().all(|v| v.is_finite()) {
                             continue;
@@ -144,11 +160,19 @@ impl ClientWeaponCatalog {
                             "eye_anchor" => {
                                 optic_eye_anchors.insert(name.to_owned(), bone.pivot);
                             }
+                            "lens_rear" | "reticle_plane" => {
+                                fallback_eye.get_or_insert(bone.pivot);
+                            }
                             "muzzle_tip" => {
                                 visual_tips.insert(name.to_owned(), bone.pivot);
                             }
                             _ => {}
                         }
+                    }
+                    if !optic_eye_anchors.contains_key(name)
+                        && let Some(pivot) = fallback_eye
+                    {
+                        optic_eye_anchors.insert(name.to_owned(), pivot);
                     }
                 }
             }
@@ -160,10 +184,14 @@ impl ClientWeaponCatalog {
             "loaded ClientWeaponCatalog"
         );
         let mut authored_inspections = HashMap::new();
+        let mut authored_draws = HashSet::new();
         let reload_cues = render_specs
             .keys()
             .map(|id| {
                 let mut animations = super::anim::load_weapon_animation_set(assets_root, id);
+                if animations.clips.get("draw").is_some_and(|c| c.length_s > 0.05) {
+                    authored_draws.insert(id.clone());
+                }
                 if let Some(clip) = animations.clips.get("inspect")
                     && clip.length_s.is_finite()
                     && clip.length_s > 0.
@@ -190,9 +218,11 @@ impl ClientWeaponCatalog {
             .collect();
         Self {
             authored_inspections,
+            authored_draws,
             reload_cues,
             catalog,
             render_specs,
+            iron_eye_anchors,
             optic_eye_anchors,
             visual_tips,
         }
@@ -223,6 +253,14 @@ impl ClientWeaponCatalog {
 
     pub fn render_spec(&self, id: &str) -> Option<&WeaponRenderSpec> {
         self.render_specs.get(id)
+    }
+
+    pub fn iron_eye_anchor(&self, id: &str) -> Option<[f32; 3]> {
+        self.iron_eye_anchors.get(id).copied()
+    }
+
+    pub fn has_authored_draw(&self, id: &str) -> bool {
+        self.authored_draws.contains(id)
     }
 
     pub fn optic_eye_anchor(&self, id: &str) -> Option<[f32; 3]> {

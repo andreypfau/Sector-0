@@ -28,7 +28,7 @@ use sector0_protocol::messages::{
 use sector0_weapons::PlayerStance;
 
 #[derive(Resource, Default)]
-pub(super) struct Body {
+pub(crate) struct Body {
     skin: Option<(Entity, u32, Skin)>,
     active: Option<u32>,
     pos: DVec3,
@@ -47,6 +47,11 @@ impl Body {
             return None;
         }
         Some((self.pose, self.yaw, self.skin.as_ref()?.2.clone()))
+    }
+
+    pub(crate) fn current_skin(&self) -> Option<(String, std::sync::Arc<[u8]>, bool)> {
+        let (_, _, skin) = self.skin.as_ref()?;
+        Some((skin.key.clone(), std::sync::Arc::clone(&skin.pixels), skin.slim))
     }
 }
 

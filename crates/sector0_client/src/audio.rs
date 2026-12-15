@@ -627,6 +627,7 @@ fn trigger_server_sounds(
     mut requests: MessageWriter<PlaySoundRequest>,
     mut spatial: MessageWriter<SpatialSound>,
     mut ballistic: Option<MessageWriter<ballistics::BallisticSound>>,
+    mut cues: Option<MessageWriter<InterfaceCue>>,
 ) {
     let seated_vid = ctrl.and_then(|c| c.seated_vehicle_id);
     let local_player_id = joined
@@ -763,15 +764,51 @@ fn trigger_server_sounds(
             }
             ServerMessage::WeaponShotBroadcast(shot) => {
                 let is_local = local_player_id == Some(shot.shooter_entity_id);
+                let hash = shot
+                    .shooter_entity_id
+                    .wrapping_mul(73856093)
+                    ^ shot.muzzle_world[0].to_bits() as u32
+                    ^ shot.muzzle_world[2].to_bits() as u32
+                    ^ (time.elapsed_secs() * 1000.0) as u32;
+                let v2 = (hash & 1) as usize;
+                let v4 = (hash & 3) as usize;
                 let path = match (shot.weapon_kind, shot.suppressed, is_local) {
-                    (0, true, true) => "weapon/tarkov_ak_silence_1p_1.ogg",
-                    (0, true, false) => "weapon/ak12_shot_suppressed_1.ogg",
-                    (0, false, true) => "weapon/tarkov_ak_shot_1p_1.ogg",
-                    (0, false, false) => "weapon/ak12_shot_near_1.ogg",
-                    (1, true, true) => "weapon/tarkov_m4_silence_1p_1.ogg",
-                    (1, true, false) => "weapon/m4a1_shot_suppressed_1.ogg",
-                    (1, false, true) => "weapon/tarkov_m4_shot_1p_1.ogg",
-                    (1, false, false) => "weapon/m4a1_shot_near_1.ogg",
+                    (0, true, true) => {
+                        ["weapon/tarkov_ak_silence_1p_1.ogg", "weapon/tarkov_ak_silence_1p_2.ogg"][v2]
+                    }
+                    (0, true, false) => [
+                        "weapon/ak12_shot_suppressed_1.ogg",
+                        "weapon/ak12_shot_suppressed_2.ogg",
+                        "weapon/ak12_shot_suppressed_3.ogg",
+                        "weapon/ak12_shot_suppressed_4.ogg",
+                    ][v4],
+                    (0, false, true) => {
+                        ["weapon/tarkov_ak_shot_1p_1.ogg", "weapon/tarkov_ak_shot_1p_2.ogg"][v2]
+                    }
+                    (0, false, false) => [
+                        "weapon/ak12_shot_near_1.ogg",
+                        "weapon/ak12_shot_near_2.ogg",
+                        "weapon/ak12_shot_near_3.ogg",
+                        "weapon/ak12_shot_near_4.ogg",
+                    ][v4],
+                    (1, true, true) => {
+                        ["weapon/tarkov_m4_silence_1p_1.ogg", "weapon/tarkov_m4_silence_1p_2.ogg"][v2]
+                    }
+                    (1, true, false) => [
+                        "weapon/m4a1_shot_suppressed_1.ogg",
+                        "weapon/m4a1_shot_suppressed_2.ogg",
+                        "weapon/m4a1_shot_suppressed_3.ogg",
+                        "weapon/m4a1_shot_suppressed_4.ogg",
+                    ][v4],
+                    (1, false, true) => {
+                        ["weapon/tarkov_m4_shot_1p_1.ogg", "weapon/tarkov_m4_shot_1p_2.ogg"][v2]
+                    }
+                    (1, false, false) => [
+                        "weapon/m4a1_shot_near_1.ogg",
+                        "weapon/m4a1_shot_near_2.ogg",
+                        "weapon/m4a1_shot_near_3.ogg",
+                        "weapon/m4a1_shot_near_4.ogg",
+                    ][v4],
                     (2, true, true) => "weapon/awm_silence_1p.ogg",
                     (2, true, false) => "weapon/awm_silence_3p.ogg",
                     (2, false, true) => "weapon/awm_shot_1p.ogg",
@@ -792,6 +829,8 @@ fn trigger_server_sounds(
                     (_, false, true) => "weapon/tarkov_ak_shot_1p_1.ogg",
                     (_, false, false) => "weapon/ak12_shot_near_1.ogg",
                 };
+                let jitter = ((hash >> 4) & 31) as f32 / 31.0;
+                let rate = 0.965 + jitter * 0.07;
                 emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
                     clip: path,
                     pos: glam::DVec3::from_array(shot.muzzle_world),
@@ -800,10 +839,25 @@ fn trigger_server_sounds(
                         shot.suppressed,
                     ),
                     base_gain: 1.0,
-                    rate: 1.0,
+                    rate,
                     enclosure_01: f32::from(shot.enclosure_q) / 255.0,
                     is_local,
                 });
+                if is_local
+                    && shot.weapon_kind != 2
+                    && let Some(cues) = cues.as_mut()
+                {
+                    let clack = [
+                        "weapon/bolt_clack_1.ogg",
+                        "weapon/bolt_clack_2.ogg",
+                        "weapon/bolt_clack_3.ogg",
+                    ][(hash as usize) % 3];
+                    cues.write(InterfaceCue {
+                        clip: clack,
+                        gain: if shot.suppressed { 0.36 } else { 0.24 },
+                        rate: 0.96 + jitter * 0.08,
+                    });
+                }
             }
             ServerMessage::WeaponBulletImpact(imp) => {
                 let path = impact_sound(imp.material_class);

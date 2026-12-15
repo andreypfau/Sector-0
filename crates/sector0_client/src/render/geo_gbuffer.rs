@@ -8,7 +8,7 @@ pub(crate) use fx::FxSockets;
 mod fall;
 pub(crate) use fall::Bodies as PlayerBodies;
 pub(crate) use fall::npc::Actors as NpcActors;
-mod local;
+pub(super) mod local;
 mod medicine;
 mod movement;
 mod peer;

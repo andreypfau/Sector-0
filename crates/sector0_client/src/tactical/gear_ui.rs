@@ -58,6 +58,10 @@ pub struct GearUiState {
     pub customize_slot: u8,
     /// Candidate inventory slot (`0..=35`) for mounting/swapping weapon attachments in `WeaponCustomize`.
     pub customize_candidate_slot: u8,
+    /// Display name of the currently selected compatible inventory attachment (or empty if none).
+    pub customize_candidate_name: String,
+    /// Number of compatible inventory candidates for the currently selected slot.
+    pub customize_candidate_count: usize,
     /// Client-side cursor for `MagPackAction(SwitchBoxSlot)` so `Tab` advances through all 36 slots cleanly.
     pub mag_pack_candidate_box_slot: u8,
     pub qa: QaGearPreview,
@@ -69,7 +73,8 @@ pub struct GearUiGuard<'w> {
     screens: Option<Res<'w, ScreenStack>>,
     screen_state: Option<Res<'w, Screen>>,
     vehicle_ctrl: Res<'w, VehicleControlState>,
-    inf: Res<'w, InfantryControlState>,
+    inf: ResMut<'w, InfantryControlState>,
+    catalog: Option<Res<'w, crate::infantry::catalog::ClientWeaponCatalog>>,
     uav: Res<'w, UavControlState>,
     arty: Res<'w, ArtilleryMapState>,
     radio: Res<'w, RadioEwState>,
@@ -96,6 +101,48 @@ pub struct BenchInventory<'w, 's> {
     >,
 }
 impl BenchInventory<'_, '_> {
+    pub(crate) fn compatible_attachments(
+        &self,
+        catalog: &crate::infantry::catalog::ClientWeaponCatalog,
+        weapon_id: &str,
+        slot_kind: u8,
+    ) -> Vec<(u8, String)> {
+        let Some(slot) = sector0_weapons::AttachSlotKind::from_wire_tag(slot_kind) else {
+            return Vec::new();
+        };
+        let Some(weapon) = catalog.weapon_def(weapon_id) else {
+            return Vec::new();
+        };
+        let iface = weapon.slot_interfaces.for_slot(slot);
+        let Ok((slots, _)) = self.player.single() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for idx in 0..36usize {
+            let Some(ent) = slots.get(idx) else {
+                continue;
+            };
+            let Ok((cd, _)) = self.items.get(ent) else {
+                continue;
+            };
+            let Some(item_id) = cd.0.get_string("sector0_item_id") else {
+                continue;
+            };
+            if let Some(att) = catalog.attachment_def(item_id)
+                && att.slot == slot
+                && att.mount_interface == iface
+            {
+                let label = if att.display_name.is_empty() {
+                    att.id.clone()
+                } else {
+                    att.display_name.clone()
+                };
+                out.push((idx as u8, label));
+            }
+        }
+        out
+    }
+
     fn stock(&self, catalog: &super::bench::tray::Catalog) -> Stock {
         let mut stock = Stock::default();
         let Some((slots, abilities)) = self.player.iter().next() else {
@@ -302,7 +349,7 @@ pub fn poll_gear_ui_controls(
     mut keys: ResMut<ButtonInput<KeyCode>>,
     buttons: Res<ButtonInput<MouseButton>>,
     window_q: Query<&Window, With<PrimaryWindow>>,
-    guard: GearUiGuard,
+    mut guard: GearUiGuard,
     world_state: Res<Sector0ClientWorldState>,
     joined: Query<&JoinedGame>,
     selected_q: Query<&Selected, With<Player>>,
@@ -406,8 +453,10 @@ pub fn poll_gear_ui_controls(
         || guard.inf.med_inspect_open
     {
         gear_ui.bench = None;
+        guard.inf.customize_open = false;
         return;
     }
+    guard.inf.customize_open = gear_ui.active_panel == GearPanelKind::WeaponCustomize;
 
     let turns = wheel
         .read()
@@ -597,8 +646,10 @@ pub fn poll_gear_ui_controls(
         return;
     }
 
-    // `C` — Diegetic Weapon Customize Callout when holding a firearm.
-    if keys.just_pressed(KeyCode::KeyC) && active_weapon_state(&world_state, &guard.inf).is_some() {
+    // `C` — Live 3D Weapon Customization when holding a firearm (consume key so mcrs cave toggle doesn't fire).
+    if active_weapon_state(&world_state, &guard.inf).is_some()
+        && keys.clear_just_pressed(KeyCode::KeyC)
+    {
         let prev = gear_ui.active_panel;
         let opening = prev != GearPanelKind::WeaponCustomize;
         if let Some(mut conn) = connections.iter_mut().next() {
@@ -618,6 +669,7 @@ pub fn poll_gear_ui_controls(
         } else {
             GearPanelKind::None
         };
+        guard.inf.customize_open = opening;
         sound_requests.write(PlaySoundRequest {
             relative_path: "weapon/attach_click.ogg".to_owned(),
         });
@@ -806,11 +858,46 @@ pub fn poll_gear_ui_controls(
                 gear_ui.customize_slot = (gear_ui.customize_slot + 1) % 5;
             } else if keys.just_pressed(KeyCode::ArrowUp) {
                 gear_ui.customize_slot = (gear_ui.customize_slot + 4) % 5;
-            } else if keys.just_pressed(KeyCode::ArrowRight) {
-                gear_ui.customize_candidate_slot = (gear_ui.customize_candidate_slot + 1) % 36;
-            } else if keys.just_pressed(KeyCode::ArrowLeft) {
-                gear_ui.customize_candidate_slot = (gear_ui.customize_candidate_slot + 35) % 36;
-            } else if keys.just_pressed(KeyCode::Enter) || lmb_just {
+            }
+            // Click directly on a slot row in the callout panel to select it.
+            if lmb_just && let Some(pos) = cursor_px {
+                let pw = 296.0_f32;
+                let ph = 198.0_f32;
+                let ox = win_w - pw - 28.0;
+                let oy = win_h * 0.5 - ph * 0.5;
+                if pos.x >= ox + 8.0 && pos.x <= ox + pw - 8.0 {
+                    for idx in 0..5u8 {
+                        let ry = oy + 36.0 + f32::from(idx) * 24.0;
+                        if pos.y >= ry - 2.0 && pos.y <= ry + 20.0 {
+                            gear_ui.customize_slot = idx;
+                            break;
+                        }
+                    }
+                }
+            }
+            let candidates = active_weapon_state(&world_state, &guard.inf)
+                .zip(guard.catalog.as_deref())
+                .map(|(ws, cat)| {
+                    bag.compatible_attachments(cat, &ws.weapon_id, gear_ui.customize_slot)
+                })
+                .unwrap_or_default();
+            gear_ui.customize_candidate_count = candidates.len();
+            if !candidates.is_empty() {
+                let mut cur_pos = candidates
+                    .iter()
+                    .position(|(slot, _)| *slot == gear_ui.customize_candidate_slot)
+                    .unwrap_or(0);
+                if keys.just_pressed(KeyCode::ArrowRight) {
+                    cur_pos = (cur_pos + 1) % candidates.len();
+                } else if keys.just_pressed(KeyCode::ArrowLeft) {
+                    cur_pos = (cur_pos + candidates.len() - 1) % candidates.len();
+                }
+                gear_ui.customize_candidate_slot = candidates[cur_pos].0;
+                gear_ui.customize_candidate_name = candidates[cur_pos].1.clone();
+            } else {
+                gear_ui.customize_candidate_name.clear();
+            }
+            if (keys.just_pressed(KeyCode::Enter) || lmb_just) && !candidates.is_empty() {
                 let _ = send_sector0_client_message(
                     &mut conn,
                     &ClientMessage::WeaponAttachSwapRequest(WeaponAttachSwapRequestMsg {

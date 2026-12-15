@@ -77,14 +77,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         discard;
     }
     if (u.flags.y < -1.5) {
-        let pixel = vec2<u32>(in.clip_pos.xy);
-        let rim = pow(1.0 - abs(normalize(in.view_normal).z), 1.8);
-        let stripe = pixel.y % 8u < 2u;
-        if (!stripe && rim < 0.55 && (pixel.x + pixel.y) % 2u == 0u) {
-            discard;
-        }
-        let intensity = 0.45 + 0.65 * rim + select(0.0, 0.58, stripe);
-        return vec4<f32>(u.tint_emissive.rgb * intensity, 4.0);
+        // Direct solid snap preview (no hologram scanlines): clean lit mesh with subtle mount rim.
+        let albedo_snap = pow(max(texel.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
+        let n_snap = normalize(in.view_normal);
+        let ndl_snap = max(dot(n_snap, normalize(u.sun_dir_light.xyz)), 0.0);
+        let rim = pow(clamp(1.0 - abs(n_snap.z), 0.0, 1.0), 2.2);
+        let lit_snap = mix(albedo_snap, u.tint_emissive.rgb, 0.28 + 0.35 * rim) * (0.62 + 0.42 * ndl_snap);
+        return vec4<f32>(lit_snap, 4.0);
     }
     let albedo = pow(max(texel.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)) * u.tint_emissive.rgb;
     let n = normalize(in.view_normal);

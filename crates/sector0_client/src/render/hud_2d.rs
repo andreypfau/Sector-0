@@ -677,26 +677,28 @@ fn extract_hud_state(
             .filter(|u| {
                 !gear_ui.is_open() && !u.is_live_feed() && !u.tablet_open && !u.launcher_panel_open
             })
-            .and_then(|u| match (u.held_model, u.held_display) {
-                (Some(id @ ("mavic_3t" | "fpv_quad_10")), _)
-                    if world_state.bench_snapshot.as_ref().is_some_and(|s| {
-                        s.drone_id == id && s.battery_installed && s.item_id.is_empty()
-                    }) =>
-                {
+            .and_then(|u| match (u.held_model, u.held_launcher, u.held_display) {
+                (Some("mavic_3t" | "fpv_quad_10"), _, _) => {
                     Some("[ПКМ] ПОСТАВИТЬ    [C] ВЕРСТАК")
                 }
-                (Some(_), _) => Some("[C]  ВЕРСТАК"),
-                (_, Some(d)) if matches!(d.id(), "mavic_rc" | "fpv_controller") => {
+                (Some("rq20_puma"), _, _) => Some("[ПКМ] ЗАПУСК    [C] ВЕРСТАК"),
+                (_, Some(_), _) => Some("[ПКМ] ПОСТАВИТЬ ПУ"),
+                (_, _, Some(d)) if matches!(d.id(), "mavic_rc" | "fpv_controller") => {
                     Some("[ПКМ] КАМЕРА    [E] ЗАБРАТЬ")
                 }
-                (_, Some(d)) if d.id() == "tactical_radio" => Some("[ПКМ / F6]  РАЦИЯ"),
-                (_, Some(_)) => Some("[C]  3D-ОСМОТР"),
+                (_, _, Some(d)) if d.id() == "tactical_radio" => Some("[ПКМ / F6]  РАЦИЯ"),
+                (_, _, Some(_)) => Some("[C]  3D-ОСМОТР"),
                 _ => None,
             });
         state.tactical.gear_selected_row = gear_ui.selected_row;
         state.tactical.gear_selected_bp_slot = gear_ui.selected_bp_slot;
         state.tactical.gear_customize_slot = gear_ui.customize_slot;
         state.tactical.gear_customize_candidate_slot = gear_ui.customize_candidate_slot;
+        state
+            .tactical
+            .gear_customize_candidate_name
+            .clone_from(&gear_ui.customize_candidate_name);
+        state.tactical.gear_customize_candidate_count = gear_ui.customize_candidate_count;
         state.tactical.gear = active_local_gear(world_state, gear_ui, local_pid).cloned();
         state.tactical.backpack = active_backpack(world_state, gear_ui).cloned();
         state.tactical.mag_pack = active_mag_pack(world_state, gear_ui).cloned();

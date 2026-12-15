@@ -127,6 +127,8 @@ pub struct ExtractedTacticalHud {
     pub gear_selected_bp_slot: usize,
     pub gear_customize_slot: u8,
     pub gear_customize_candidate_slot: u8,
+    pub gear_customize_candidate_name: String,
+    pub gear_customize_candidate_count: usize,
     pub gear: Option<PlayerGearSyncMsg>,
     pub backpack: Option<BackpackContentsSyncMsg>,
     pub mag_pack: Option<MagPackSessionSyncMsg>,
@@ -1896,8 +1898,8 @@ fn draw_backpack_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, _h: f
 }
 
 fn draw_weapon_customize_callout(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h: f32) {
-    let pw = 286.0_f32;
-    let ph = 186.0_f32;
+    let pw = 296.0_f32;
+    let ph = 198.0_f32;
     let ox = w - pw - 28.0;
     let oy = h * 0.5 - ph * 0.5;
     let accent = [0.95, 0.78, 0.28, 0.95];
@@ -1935,14 +1937,31 @@ fn draw_weapon_customize_callout(b: &mut HudBatch, t: &ExtractedTacticalHud, w: 
             },
         );
     }
+    let cand_txt = if t.gear_customize_candidate_count == 0 {
+        "BAG: NO COMPATIBLE MODULE".to_owned()
+    } else {
+        format!(
+            "MOUNT [{}]: {}",
+            t.gear_customize_candidate_slot,
+            t.gear_customize_candidate_name.to_ascii_uppercase()
+        )
+    };
     b.text(
         ox + 12.0,
-        oy + ph - 20.0,
-        1.1,
-        &format!(
-            "[L/R] INV#{}  [ENT] SWAP  [BKSP] DETACH",
-            t.gear_customize_candidate_slot
-        ),
+        oy + ph - 36.0,
+        1.15,
+        &cand_txt,
+        if t.gear_customize_candidate_count > 0 {
+            [0.62, 0.95, 0.68, 0.94]
+        } else {
+            [0.72, 0.68, 0.64, 0.80]
+        },
+    );
+    b.text(
+        ox + 12.0,
+        oy + ph - 18.0,
+        1.05,
+        "[U/D] SLOT  [L/R] PART  [LMB/ENT] MOUNT  [RMB] DETACH",
         [0.72, 0.78, 0.74, 0.86],
     );
 }

@@ -160,6 +160,9 @@ pub struct InfantryControlState {
     pub tactical_mode: TacticalMode,
     pub shot_seq: u32,
     pub fire_cooldown_s: f32,
+    pub dry_fire_latched: bool,
+    pub stow_remaining_s: f32,
+    pub customize_open: bool,
     pub recoil: RecoilSolverState,
     pub applied_recoil_pitch_deg: f32,
     pub applied_recoil_yaw_deg: f32,
@@ -228,6 +231,9 @@ impl Default for InfantryControlState {
             tactical_mode: TacticalMode::Off,
             shot_seq: 0,
             fire_cooldown_s: 0.0,
+            dry_fire_latched: false,
+            stow_remaining_s: 0.0,
+            customize_open: false,
             recoil: RecoilSolverState::default(),
             applied_recoil_pitch_deg: 0.0,
             applied_recoil_yaw_deg: 0.0,
@@ -468,9 +474,11 @@ pub fn compute_viewmodel_pose(
             .render_spec(weapon_id)
             .map_or(32., |s| s.units_per_meter.max(1.));
     let mut ads_eye_z_local = 0.0_f32;
+    let optic_def = catalog.attachment_def(optic_id);
+    let magnified_optic = optic_def.is_some_and(|o| o.magnification > 1.5);
     let ads_pos = if let Some(rs) = catalog.render_spec(weapon_id) {
-        if let Some(opt) = catalog.attachment_def(optic_id) {
-            let relief = opt.ads_eye_relief_z_m.clamp(0.085, 0.35);
+        if let Some(opt) = optic_def {
+            let relief = opt.ads_eye_relief_z_m.clamp(0.06, 0.45);
             let anchor = catalog
                 .optic_eye_anchor(optic_id)
                 .unwrap_or([0.0, 1.05, 0.0]);
@@ -489,12 +497,11 @@ pub fn compute_viewmodel_pose(
             };
             Vec3::new(-eye_local.x, -eye_local.y - center_y, -relief - eye_local.z)
         } else {
-            let relief = rs.ads_iron_eye_relief_m.clamp(0.16, 0.52);
-            let eye_local = Vec3::new(
-                -rs.ads_iron_eye_offset_u[0] * inv_u,
-                rs.ads_iron_eye_offset_u[1] * inv_u,
-                rs.ads_iron_eye_offset_u[2] * inv_u,
-            );
+            let relief = rs.ads_iron_eye_relief_m.clamp(0.14, 0.52);
+            let iron_u = catalog
+                .iron_eye_anchor(weapon_id)
+                .unwrap_or(rs.ads_iron_eye_offset_u);
+            let eye_local = Vec3::new(-iron_u[0] * inv_u, iron_u[1] * inv_u, iron_u[2] * inv_u);
             ads_eye_z_local = eye_local.z;
             Vec3::new(-eye_local.x, -eye_local.y, -relief - eye_local.z)
         }
@@ -509,37 +516,31 @@ pub fn compute_viewmodel_pose(
     let mut pos = hip_pos.lerp(ads_pos, ads_t) + Vec3::new(-0.009, -0.014, 0.012) * ads_arc;
     let mut rot = hip_rot.lerp(Vec3::ZERO, ads_t) + Vec3::new(-1.4, 1.8, -5.5) * ads_arc;
 
-    // Layer 2: Recoil spring kickback into shoulder + pitch kick (damped in ADS so ocular stays clear of near plane).
-    let follow = shot_follow_through(ctrl.fire_anim_s);
-    let spring_z = ctrl.recoil.spring_z_m.clamp(0.0, 0.105).max(0.039 * follow);
-    pos.z += spring_z * (1.0 - ads_t * 0.58);
-    pos.y += spring_z * 0.12;
-    let pitch_lift = ctrl.recoil.spring_pitch_deg.max(3.9 * follow);
-    rot.x += pitch_lift * (1.0 - ads_t * 0.49);
-    rot.y += ctrl.recoil.camera_yaw_deg.clamp(-4.0, 4.0) * 0.25 * (1.0 - ads_t * 0.45);
-    rot.z += ctrl.recoil.spring_roll_deg;
-
-    // Layer 3: Lissajous breathing + hold-breath damping + mouse sway lag + smooth walk/sprint bob.
-    let breath_mult = if ctrl.hold_breath_active { 0.18 } else { 1.0 } * (1.0 - ads_t * 0.55);
+    // Layer 2: Lissajous breathing + hold-breath damping + mouse sway lag + smooth walk/sprint bob.
+    // Damp locomotion strongly near full ADS so sights stay centered while stepping,
+    // while leaving Layer 3 gunfire recoil completely alive below.
+    let ads_loc = 1.0 - ads_t * ads_t * 0.985;
+    let breath_mult = if ctrl.hold_breath_active { 0.18 } else { 1.0 }
+        * (1.0 - ads_t * if magnified_optic { 0.86 } else { 0.72 });
     let bx = (ctrl.breath_phase_s * std::f32::consts::TAU * 0.22).sin() * 0.0032 * breath_mult;
     let by = (ctrl.breath_phase_s * std::f32::consts::TAU * 0.11).cos() * 0.0042 * breath_mult;
     pos.x += bx;
     pos.y += by;
 
-    let sway_scale = 1.0 - ads_t * 0.65;
+    let sway_scale = ads_loc * if magnified_optic { 0.85 } else { 1.0 };
     // Minecraft yaw/pitch are right/down positive. The camera-space
     // mesh faces -Z, so convert both axes before applying the lag.
     rot.y -= ctrl.sway_lag_yaw_deg * sway_scale;
     rot.x -= ctrl.sway_lag_pitch_deg * sway_scale;
     rot.z += ctrl.sway_lag_roll_deg * sway_scale;
     // Strafe roll lean + vertical jump/land lag.
-    rot.z += ctrl.strafe_lean_deg * (1.0 - ads_t * 0.72);
-    pos.y += ctrl.vertical_lag_m * (1.0 - ads_t * 0.65);
+    rot.z += ctrl.strafe_lean_deg * ads_loc;
+    pos.y += ctrl.vertical_lag_m * ads_loc;
 
     // Smooth figure-8 walk bob scaled cleanly by walk_bob_strength (decays to 0 on stop!).
     let sprint_b = ctrl.carry_sprint.clamp(0.0, 1.0) * (1.0 - ads_t);
     let walk_s = ctrl.walk_bob_strength.clamp(0.0, 1.0);
-    let bob_amp = (1.0 - ads_t * 0.78) * walk_s * (1.0 + sprint_b * 0.85);
+    let bob_amp = ads_loc * walk_s * (1.0 + sprint_b * 0.85);
     let ph = ctrl.walk_bob_phase;
     let crawl = ((-ctrl.smooth_eye_offset_m - 0.35) / 0.85).clamp(0., 1.);
     pos.x += (ph.sin() * 0.0115 + crawl * (ph - 0.35).sin() * 0.015) * bob_amp;
@@ -558,8 +559,8 @@ pub fn compute_viewmodel_pose(
         rot += Vec3::new(-14.5, 34.0, -18.0) * s;
     }
 
-    // Stowed-to-ready weapon draw curve (`0.70 s`).
-    if ctrl.draw_elapsed_s < 0.70 {
+    // Stowed-to-ready procedural draw fallback only for weapons without an authored `draw` clip.
+    if ctrl.draw_elapsed_s < 0.70 && !catalog.has_authored_draw(weapon_id) {
         let p = (ctrl.draw_elapsed_s / 0.70).clamp(0.0, 1.0);
         let ease = 1.0 - (1.0 - p).powi(3);
         let inv = 1.0 - ease;
@@ -575,12 +576,32 @@ pub fn compute_viewmodel_pose(
         rot += Vec3::new(-35., -14., 14.) * amount;
     }
 
-    // Wall obstruction straight-back retraction.
-    if ctrl.obstruction_01 > 0.01 {
-        let ob = ctrl.obstruction_01.clamp(0.0, 1.0);
-        pos.z += ob * 0.19;
-        rot.x += ob * 12.0;
-        rot.z -= ob * 9.0;
+    // Wall obstruction smooth Z-retraction matching Java WeaponWorldRenderer.
+    if ctrl.obstruction_01 > 0.005 {
+        let raw = ctrl.obstruction_01.clamp(0.0, 1.0);
+        let ob = raw * raw * (3.0 - 2.0 * raw);
+        pos.z += ob * 0.16;
+        rot.x += ob * 4.0;
+        rot.z -= ob * 3.5;
+    }
+
+    // Layer 3: Live recoil spring kickback into shoulder + pitch/roll torque.
+    // Applied AFTER locomotion damping so firing in ADS stays visceral and never freezes.
+    let follow = shot_follow_through(ctrl.fire_anim_s);
+    let spring_z = ctrl.recoil.spring_z_m.clamp(0.0, 0.105).max(0.039 * follow);
+    let z_ads_keep = if magnified_optic { 0.48 } else { 0.76 };
+    let pitch_ads_keep = if magnified_optic { 0.38 } else { 0.58 };
+    pos.z += spring_z * (1.0 - ads_t * (1.0 - z_ads_keep));
+    pos.y += spring_z * 0.11 * (1.0 - ads_t * 0.45);
+    let pitch_lift = ctrl.recoil.spring_pitch_deg.max(3.9 * follow);
+    rot.x += pitch_lift * (1.0 - ads_t * (1.0 - pitch_ads_keep));
+    rot.y += ctrl.recoil.camera_yaw_deg.clamp(-4.0, 4.0) * 0.22 * (1.0 - ads_t * 0.45);
+    rot.z += ctrl.recoil.spring_roll_deg * (1.0 - ads_t * 0.22);
+
+    // Live 3D weapon customization pose (Java WeaponCustomizeScreen style: side-presented rifle).
+    if ctrl.customize_open && reload_state == 0 {
+        pos = Vec3::new(-0.04, -0.10, -0.48);
+        rot = Vec3::new(4.0, 44.0, -7.0);
     }
 
     // Active reload & inspect/melee clip selection (driven by real Bedrock .animation.json & catalog timings!).
@@ -631,7 +652,7 @@ pub fn compute_viewmodel_pose(
         (ActiveWeaponClip::Inspect, ins_t)
     } else if ctrl.draw_elapsed_s < 0.70 {
         (ActiveWeaponClip::Draw, ctrl.draw_elapsed_s)
-    } else if ctrl.fire_anim_s < 0.18 {
+    } else if ctrl.fire_anim_s < 0.36 {
         if ads_t > 0.5 {
             (ActiveWeaponClip::FireAds, ctrl.fire_anim_s)
         } else {
@@ -641,13 +662,13 @@ pub fn compute_viewmodel_pose(
         (ActiveWeaponClip::Idle, ctrl.breath_phase_s)
     };
 
-    // At full zoom the reticle and the viewmodel share a single projection
-    // center. The world camera already carries the action's angular motion.
-    // Applying a second camera-space impulse exposes the side of the lens.
-    let lock = ((ads_t - 0.48) / 0.46).clamp(0., 1.);
-    let eye_lock = lock * lock * (3. - 2. * lock);
-    pos = pos.lerp(ads_pos, eye_lock);
-    rot *= 1. - eye_lock;
+    // Stabilize only lateral X/Y aperture alignment on magnified scopes; keep Z kick & iron/1x recoil alive!
+    let eye_lock = if magnified_optic {
+        let lock = ((ads_t - 0.58) / 0.38).clamp(0., 1.);
+        lock * lock * (3. - 2. * lock)
+    } else {
+        0.0
+    };
 
     // Crisp bolt & charging handle blowback (+2.9 u = 0.0906 m peak, snappy return over 0.09 s).
     let bolt_pulse = if ctrl.fire_anim_s < 0.095 {
@@ -809,6 +830,41 @@ mod tests {
                     "{id} at {frame}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn ads_firing_retains_living_recoil_kick_and_pitch() {
+        let cat = ClientWeaponCatalog::load_from_assets(&default_assets_root());
+        for optic in ["", "optic_1p87", "optic_pm2_8x"] {
+            let still = compute_viewmodel_pose(
+                "ak12_2023",
+                optic,
+                0,
+                &InfantryControlState {
+                    ads_progress_01: 1.0,
+                    ..Default::default()
+                },
+                &cat,
+            );
+            let mut firing_ctrl = InfantryControlState {
+                ads_progress_01: 1.0,
+                ..Default::default()
+            };
+            firing_ctrl.trigger_recoil_kick_ex("ak12_2023", &cat, 1.0, false);
+            let firing = compute_viewmodel_pose("ak12_2023", optic, 0, &firing_ctrl, &cat);
+            assert!(
+                firing.pos_m.z > still.pos_m.z + 0.012,
+                "expected living ADS Z blowback for optic={optic}: still={} firing={}",
+                still.pos_m.z,
+                firing.pos_m.z
+            );
+            assert!(
+                firing.rot_deg.x > still.rot_deg.x + 0.8,
+                "expected living ADS pitch kick for optic={optic}: still={} firing={}",
+                still.rot_deg.x,
+                firing.rot_deg.x
+            );
         }
     }
 

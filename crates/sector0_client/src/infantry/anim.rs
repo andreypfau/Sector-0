@@ -311,9 +311,8 @@ pub(crate) fn fallback_wrist(
 
 fn reload_track(track: &[AnimKeyframe], t: f32, duration: f32) -> Vec3 {
     let sample = |at: f32| sample_channel(track, at.clamp(0., duration));
-    // Five samples over a short shutter soften the fastest authored keys.
-    // Shrink the window at both ends so the bind pose and clip length match.
-    let radius = t.min(duration - t).clamp(0., 0.096);
+    // Keep a light 28 ms anti-kink filter on body/wrist curves without blurring mag swaps.
+    let radius = t.min(duration - t).clamp(0., 0.028);
     let inner = sample(t - radius * 0.5) + sample(t + radius * 0.5);
     let outer = sample(t - radius) + sample(t + radius);
     (sample(t) * 6. + inner * 4. + outer) / 16.
@@ -424,12 +423,7 @@ fn eval_bone_rec(
         );
         let duration = clip.map_or(1., |c| c.length_s.max(0.01));
         let sample = |keys: &[AnimKeyframe]| {
-            if reload
-                && matches!(
-                    bone.name.as_str(),
-                    "weapon_body" | "hand_left_ik" | "slot_mag" | "slot_mag_extra"
-                )
-            {
+            if reload && matches!(bone.name.as_str(), "weapon_body" | "hand_left_ik") {
                 reload_track(keys, sample_t, duration)
             } else {
                 sample_channel(keys, sample_t)
@@ -447,16 +441,6 @@ fn eval_bone_rec(
                 let side = u * u * (3. - 2. * u);
                 p_u.x += (2.35 - p_u.x).max(0.) * side;
                 p_u.y -= p_u.y.max(0.) * 0.45 * side;
-            }
-            if reload
-                && matches!(
-                    bone.name.as_str(),
-                    "hand_left_ik" | "slot_mag" | "slot_mag_extra"
-                )
-            {
-                // Compress off-screen travel smoothly past the lower frame edge.
-                let below = (-p_u.y - 7.).max(0.);
-                p_u.y += below - 6. * (below / 6.).tanh();
             }
             // Bedrock bone animation position: X is mirrored into weapon-local right-handed meters.
             pos_m += Vec3::new(-p_u.x / u_per_m, p_u.y / u_per_m, p_u.z / u_per_m);

@@ -2286,6 +2286,7 @@ fn handle_weapon_fire_request(
     let stats = weapon.effective_stats(catalog);
     let persist_nonce = if nonce == 0 { next_item_nonce() } else { nonce };
     runtime.active_weapon_nonce = persist_nonce;
+    runtime.last_held_weapon_nonce = persist_nonce;
     runtime.heat_01 = fired.heat_01;
     runtime.last_shot_ms = now_ms;
     runtime.last_held_weapon_id = weapon.weapon_id.clone();
@@ -2522,6 +2523,8 @@ fn handle_weapon_action_request(
                 }
                 fresh
             };
+            runtime.active_weapon_nonce = effective_weapon_nonce;
+            runtime.last_held_weapon_nonce = effective_weapon_nonce;
             runtime.reload = Some(PendingReload {
                 weapon_slot: held_slot,
                 weapon_nonce: effective_weapon_nonce,
@@ -4459,7 +4462,10 @@ pub(crate) fn tick_weapon_runtimes(
                 && slots.is_some_and(|s| {
                     let w_ok =
                         read_slot_weapon(s, u16::from(rel.weapon_slot), &inv.custom_data, catalog)
-                            .is_some_and(|(_, wn)| wn == rel.weapon_nonce);
+                            .is_some_and(|(_, wn)| {
+                                wn == rel.weapon_nonce
+                                    || (wn == 0 && rel.weapon_nonce == runtime.active_weapon_nonce)
+                            });
                     let m_ok = if rel.creative_infinite {
                         is_creative
                     } else {

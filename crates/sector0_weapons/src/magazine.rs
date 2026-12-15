@@ -319,8 +319,14 @@ impl WeaponInstanceState {
             .weapon(&self.weapon_id)
             .ok_or(FireReject::UnknownWeapon)?;
         let min_interval_ms = weapon.shot_interval_ms();
+        // Server FixedUpdate advances `now_ms` in discrete 50 ms ticks, whereas rifle intervals
+        // (e.g. 75 ms M4A1, 92 ms AK-12) are not multiples of 50 ms. Allow half a tick of arrival
+        // quantization while advancing `last_shot_ms` by `min_interval_ms` so sustained RPM stays
+        // exact without dropping every second shot on tick boundaries.
+        const TICK_QUANT_ALLOWANCE_MS: u64 = 26;
+        let due_ms = self.last_shot_ms.saturating_add(min_interval_ms);
         if self.wear.shots_fired_total > 0
-            && (now_ms < self.last_shot_ms || now_ms - self.last_shot_ms < min_interval_ms)
+            && (now_ms.saturating_add(TICK_QUANT_ALLOWANCE_MS) < due_ms)
         {
             return Err(FireReject::RateLimited);
         }
@@ -342,7 +348,11 @@ impl WeaponInstanceState {
             0.0
         };
         self.heat_01 = (prev_heat + weapon.heat_per_shot * heat_mult).clamp(0.0, 1.0);
-        self.last_shot_ms = now_ms;
+        self.last_shot_ms = if self.wear.shots_fired_total == 0 {
+            now_ms
+        } else {
+            due_ms.max(now_ms.saturating_sub(TICK_QUANT_ALLOWANCE_MS))
+        };
         self.wear.shots_fired_total = self.wear.shots_fired_total.saturating_add(1);
 
         Ok(FiredRound {
@@ -567,5 +577,43 @@ fn sanitize_mult(v: f32, min: f32, max: f32) -> f32 {
         v.clamp(min, max)
     } else {
         1.0
+    }
+}
+
+#[cfg(test)]
+mod cadence_tests {
+    use super::*;
+
+    #[test]
+    fn full_auto_cadence_survives_50ms_tick_quantization_without_bypassing_rpm() {
+        let json = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../assets/weapons/weapons_catalog.json"),
+        )
+        .expect("weapons catalog");
+        let cat = WeaponCatalog::load_from_json(&json).expect("parse catalog");
+        for (weapon_id, rpm) in [("m4a1_block2", 800.0_f64), ("ak12_2023", 650.0_f64)] {
+            let cal = &cat.weapon(weapon_id).expect("def").caliber;
+            let ammo = cat.ammo.iter().find(|a| &a.caliber == cal).expect("ammo").ammo_id;
+            let mut w = WeaponInstanceState::from_catalog_default(&cat, weapon_id, Some(ammo))
+                .expect("weapon");
+            let interval_ms = 60_000.0 / rpm;
+            // Simulate 15 shots fired on exact client RPM cadence, quantized to 50 ms server ticks.
+            let mut accepted = 0;
+            for shot in 0..15u64 {
+                let client_ms = (shot as f64 * interval_ms).round() as u64;
+                let server_tick_ms = ((client_ms + 25) / 50) * 50;
+                if w.cycle_fire_shot(&cat, server_tick_ms).is_ok() {
+                    accepted += 1;
+                }
+            }
+            assert_eq!(accepted, 15, "{weapon_id} dropped shots on 50 ms server ticks");
+
+            // Same-tick burst spam must still be rejected.
+            let mut cheat = WeaponInstanceState::from_catalog_default(&cat, weapon_id, Some(ammo))
+                .expect("weapon");
+            assert!(cheat.cycle_fire_shot(&cat, 1000).is_ok());
+            assert_eq!(cheat.cycle_fire_shot(&cat, 1000), Err(FireReject::RateLimited));
+        }
     }
 }

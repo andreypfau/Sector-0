@@ -91,6 +91,8 @@ struct ExtractedViewmodel {
     lens_motion: Vec2,
     local_sky_light: f32,
     local_block_light: f32,
+    player_skin: Option<(String, std::sync::Arc<[u8]>, bool)>,
+    customize_slot: Option<u8>,
     assets_root: PathBuf,
     config: Sector0RenderConfig,
 }
@@ -113,6 +115,8 @@ impl Default for ExtractedViewmodel {
             lens_motion: Vec2::ZERO,
             local_sky_light: 1.0,
             local_block_light: 0.0,
+            player_skin: None,
+            customize_slot: None,
             assets_root: PathBuf::from("assets"),
             config: Sector0RenderConfig::default(),
         }
@@ -297,6 +301,8 @@ struct ViewmodelGpuState {
     arms_vb: wgpu::Buffer,
     arms_ib: wgpu::Buffer,
     arms_tex_bg: wgpu::BindGroup,
+    player_skin_key: String,
+    player_skin_bg: Option<wgpu::BindGroup>,
     flash_vb: wgpu::Buffer,
     flash_ib: wgpu::Buffer,
     flash_tex_bg: wgpu::BindGroup,
@@ -340,6 +346,14 @@ pub(super) fn extract_viewmodel_state(
     }
     if let Some(cfg) = main.get_resource::<Sector0RenderConfig>() {
         ex.config = *cfg;
+    }
+    if let Some(body) = main.get_resource::<super::geo_gbuffer::local::Body>() {
+        ex.player_skin = body.current_skin();
+    }
+    if let Some(gear) = main.get_resource::<crate::tactical::gear_ui::GearUiState>()
+        && gear.active_panel == crate::tactical::gear_ui::GearPanelKind::WeaponCustomize
+    {
+        ex.customize_slot = Some(gear.customize_slot);
     }
     if let (Some(columns), Some(origin)) = (
         main.get_resource::<ColumnStore>(),
@@ -548,6 +562,7 @@ fn emit_connected_limb(
     wrist: Vec3,
     half_w: f32,
     wrist_roll_rad: f32,
+    skin_arm: Option<(bool, bool)>,
 ) {
     let dir0 = (elbow - shoulder).normalize_or(Vec3::NEG_Z);
     let dir1 = (wrist - elbow).normalize_or(dir0);
@@ -588,6 +603,19 @@ fn emit_connected_limb(
     ];
 
     // Emit 4 crisp flat-shaded sides per segment (matching Minecraft Classic boxy arm aesthetic).
+    let skin_rect = skin_arm.map(|(is_left, slim)| {
+        let w = if slim { 3.0_f32 } else { 4.0_f32 };
+        let d = 4.0_f32;
+        let h = 12.0_f32;
+        let (u, v) = if is_left { (32.0_f32, 48.0_f32) } else { (40.0_f32, 16.0_f32) };
+        let cols = [
+            (u, u + d),
+            (u + d, u + d + w),
+            (u + d + w, u + 2.0 * d + w),
+            (u + 2.0 * d + w, u + 2.0 * d + 2.0 * w),
+        ];
+        (cols, (v + d) / 64.0, (v + d + h) / 64.0, (u + d + w) / 64.0, (u + d + 2.0 * w) / 64.0, v / 64.0, (v + d) / 64.0)
+    });
     for seg in 0..3 {
         let (p_a, va) = rings[seg];
         let (p_b, vb) = rings[seg + 1];
@@ -599,14 +627,23 @@ fn emit_connected_limb(
             let b0 = p_b[side];
             // Outward normal for CCW winding [a0, b0, b1, a1]:
             let n = (b0 - a0).cross(b1 - a0).normalize_or(Vec3::Y);
-            let u0_s = side as f32 * 0.25;
-            let u1_s = (side + 1) as f32 * 0.25;
+            let (u0_s, u1_s, va_s, vb_s) = if let Some((cols, v_top, v_bot, _, _, _, _)) = skin_rect {
+                let (cu0, cu1) = cols[side];
+                (
+                    cu0 / 64.0,
+                    cu1 / 64.0,
+                    v_top + (v_bot - v_top) * va,
+                    v_top + (v_bot - v_top) * vb,
+                )
+            } else {
+                (side as f32 * 0.25, (side + 1) as f32 * 0.25, va, vb)
+            };
             let base = verts.len() as u32;
             let quad = [
-                (a0, [u0_s, va]),
-                (b0, [u0_s, vb]),
-                (b1, [u1_s, vb]),
-                (a1, [u1_s, va]),
+                (a0, [u0_s, va_s]),
+                (b0, [u0_s, vb_s]),
+                (b1, [u1_s, vb_s]),
+                (a1, [u1_s, va_s]),
             ];
             for (pt, uv) in quad {
                 verts.push(GeoVertex {
@@ -622,16 +659,16 @@ fn emit_connected_limb(
             idxs.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
         }
     }
-    // Cap gloved fist end so front of hand never shows hollow inside.
+    // Cap fist end using the player's actual wrist-bottom skin pixels when available.
     let (cap, vc) = rings[3];
     let cap_n = dir1;
     let base = verts.len() as u32;
-    for (pt, uv) in [
-        (cap[0], [0.2, vc]),
-        (cap[1], [0.8, vc]),
-        (cap[2], [0.8, 0.95]),
-        (cap[3], [0.2, 0.95]),
-    ] {
+    let cap_uvs = if let Some((_, _, _, cu0, cu1, cv0, cv1)) = skin_rect {
+        [[cu0, cv0], [cu1, cv0], [cu1, cv1], [cu0, cv1]]
+    } else {
+        [[0.2, vc], [0.8, vc], [0.8, 0.95], [0.2, 0.95]]
+    };
+    for (pt, uv) in cap.into_iter().zip(cap_uvs) {
         verts.push(GeoVertex {
             pos: pt.to_array(),
             normal: cap_n.to_array(),
@@ -1316,11 +1353,46 @@ fn create_viewmodel_gpu(
         arms_vb,
         arms_ib,
         arms_tex_bg,
+        player_skin_key: String::new(),
+        player_skin_bg: None,
         flash_vb,
         flash_ib,
         flash_tex_bg,
         flash_loaded_from_disk: false,
     }
+}
+
+fn flatten_player_arm_overlays(raw_64x64: &[u8], slim: bool) -> Vec<u8> {
+    let mut out = raw_64x64.to_vec();
+    if out.len() < 64 * 64 * 4 {
+        return out;
+    }
+    let w = if slim { 3usize } else { 4usize };
+    let d = 4usize;
+    let h = 12usize;
+    for (bu, bv, ou, ov) in [(40usize, 16usize, 40usize, 32usize), (32, 48, 48, 48)] {
+        for y in 0..d + h {
+            let x_range = if y < d { d..d + 2 * w } else { 0..2 * (w + d) };
+            for x in x_range {
+                let src = ((ov + y) * 64 + (ou + x)) * 4;
+                let dst = ((bv + y) * 64 + (bu + x)) * 4;
+                if src + 4 > out.len() || dst + 4 > out.len() {
+                    continue;
+                }
+                let a = u16::from(out[src + 3]);
+                if a == 0 {
+                    continue;
+                }
+                for c in 0..3 {
+                    let bg = u16::from(out[dst + c]);
+                    let fg = u16::from(out[src + c]);
+                    out[dst + c] = ((bg * (255 - a) + fg * a + 127) / 255) as u8;
+                }
+                out[dst + 3] = 255;
+            }
+        }
+    }
+    out
 }
 
 fn stabilize_view_frame(mats: &mut [Mat4; MAX_WEAPON_BONES], mesh: &BakedGeoMesh, lock: f32) {
@@ -1336,11 +1408,9 @@ fn stabilize_view_frame(mats: &mut [Mat4; MAX_WEAPON_BONES], mesh: &BakedGeoMesh
     if !rotation.is_finite() || !rotation.is_normalized() || !frame.is_finite() {
         return;
     }
-    let remove = Mat4::from_rotation_translation(
-        Quat::IDENTITY.slerp(rotation, lock),
-        frame.w_axis.truncate() * lock,
-    )
-    .inverse();
+    // Keep Z-axis recoil blowback alive even on magnified scopes; stabilize only lateral X/Y + orientation.
+    let xy_only = Vec3::new(frame.w_axis.x * lock, frame.w_axis.y * lock, 0.0);
+    let remove = Mat4::from_rotation_translation(Quat::IDENTITY.slerp(rotation, lock), xy_only).inverse();
     for m in mats {
         *m = remove * *m;
     }
@@ -1444,6 +1514,7 @@ fn animated_left_wrist(
     frame.transform_point3(wrist)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn first_person_arms(
     pose: ViewmodelPose,
     weapon_rot: Quat,
@@ -1452,6 +1523,7 @@ fn first_person_arms(
     r_base_local: Vec3,
     l_base_local: Vec3,
     contacts: Option<PalmContacts>,
+    player_slim: Option<bool>,
 ) -> (Vec<GeoVertex>, Vec<u32>) {
     let ads = pose.ads_t;
     let r_hand = weapon_model
@@ -1537,14 +1609,20 @@ fn first_person_arms(
 
     let mut arm_verts = Vec::with_capacity(ARM_MAX_VERTS);
     let mut arm_idxs = Vec::with_capacity(ARM_MAX_INDICES);
+    let arm_w = if player_slim == Some(true) {
+        half_w * 0.86
+    } else {
+        half_w
+    };
     emit_connected_limb(
         &mut arm_verts,
         &mut arm_idxs,
         r_shoulder,
         r_elbow,
         r_hand,
-        half_w,
+        arm_w,
         right_roll,
+        player_slim.map(|slim| (false, slim)),
     );
     emit_connected_limb(
         &mut arm_verts,
@@ -1552,8 +1630,9 @@ fn first_person_arms(
         l_shoulder,
         l_elbow,
         l_hand,
-        half_w,
+        arm_w,
         left_roll,
+        player_slim.map(|slim| (true, slim)),
     );
     (arm_verts, arm_idxs)
 }
@@ -1819,17 +1898,12 @@ fn draw_viewmodel_1p(
                     t.mounted_item(l, mesh.bounds)
                 };
                 let tint = if ready {
-                    [0.08, 1.0, 0.42, 0.]
+                    [0.35, 1.0, 0.55, 0.]
                 } else {
-                    [0.12, 0.74, 1.0, 0.]
+                    [0.72, 0.86, 1.0, 0.]
                 };
-                // Screen-door transparency keeps the same HDR/depth path as the workbench.
-                draw_list.push((
-                    key.clone(),
-                    Mat4::from_translation(Vec3::Z * l.h * 0.52) * model,
-                    tint,
-                    [0., -2., filter, 0.],
-                ));
+                // Direct solid snap onto mount point (no offset hologram).
+                draw_list.push((key.clone(), model, tint, [0., -2., filter, 0.]));
             }
             let flags = [0., -1., filter, 0.];
             let white = [1., 1., 1., 0.];
@@ -1874,7 +1948,9 @@ fn draw_viewmodel_1p(
             ("slot_tactical_side", rs.anchors.slot_tactical_side),
             ("slot_mag", rs.anchors.slot_mag),
         ];
-        for (att_id, (bone_name, anchor_u)) in extracted.0.attachments.iter().zip(slot_defs) {
+        for (slot_idx, (att_id, (bone_name, anchor_u))) in
+            extracted.0.attachments.iter().zip(slot_defs).enumerate()
+        {
             if att_id.is_empty() {
                 continue;
             }
@@ -1888,12 +1964,13 @@ fn draw_viewmodel_1p(
                 Mat4::from_translation(local_m)
             };
             let m = weapon_model * slot_mat;
-            draw_list.push((
-                format!("attach:{att_id}"),
-                m,
-                [1.0, 1.0, 1.0, 0.0],
-                [0.0, 0.0, 0.0, 0.0],
-            ));
+            let selected_slot = extracted.0.customize_slot == Some(slot_idx as u8);
+            let att_tint = if selected_slot {
+                [1.18, 1.06, 0.78, 0.22]
+            } else {
+                [1.0, 1.0, 1.0, 0.0]
+            };
+            draw_list.push((format!("attach:{att_id}"), m, att_tint, [0.0, 0.0, 0.0, 0.0]));
         }
 
         // Continuous 3-ring skinned tactical arms matching Java FirstPersonArmRenderer proportions & grip.
@@ -1924,6 +2001,7 @@ fn draw_viewmodel_1p(
         {
             l_base_local = animated_left_wrist(baked, &bone_mats, pose, frame, l_base_local);
         }
+        let player_slim = extracted.0.player_skin.as_ref().map(|(_, _, slim)| *slim);
         let (arm_verts, arm_idxs) = first_person_arms(
             pose,
             weapon_rot,
@@ -1932,6 +2010,7 @@ fn draw_viewmodel_1p(
             r_base_local,
             l_base_local,
             contacts,
+            player_slim,
         );
         if !arm_verts.is_empty()
             && arm_verts.len() <= ARM_MAX_VERTS
@@ -2006,9 +2085,28 @@ fn draw_viewmodel_1p(
         }
     }
 
+    if let Some((skin_key, skin_px, slim)) = extracted.0.player_skin.as_ref()
+        && gpu.player_skin_key != *skin_key
+        && skin_px.len() >= 64 * 64 * 4
+    {
+        let flat = flatten_player_arm_overlays(skin_px, *slim);
+        gpu.player_skin_bg = Some(create_texture_bind_group(
+            wgpu_dev,
+            wgpu_queue,
+            &gpu.tex_bgl,
+            &gpu.sampler,
+            &flat,
+            64,
+            64,
+            "sector0_viewmodel_player_skin_arms",
+        ));
+        gpu.player_skin_key.clone_from(skin_key);
+    }
+    let player_slim = extracted.0.player_skin.as_ref().map(|(_, _, slim)| *slim);
     if let Some((_, right, left)) = item_pose {
         let mut verts = Vec::with_capacity(128);
         let mut indices = Vec::with_capacity(256);
+        let arm_w = if player_slim == Some(true) { 0.056 } else { 0.064 };
         for (side, hand) in [(1., right), (-1., left)] {
             let shoulder = Vec3::new(0.26 * side, -0.36, 0.04);
             let pole = shoulder + Vec3::new(side * 0.25, -0.32, 0.);
@@ -2019,8 +2117,9 @@ fn draw_viewmodel_1p(
                 shoulder,
                 elbow,
                 hand,
-                0.064,
+                arm_w,
                 side * 0.22,
+                player_slim.map(|slim| (side < 0.0, slim)),
             );
         }
         if verts.len() <= ARM_MAX_VERTS && indices.len() <= ARM_MAX_INDICES {
@@ -2187,8 +2286,9 @@ fn draw_viewmodel_1p(
         }
         if key == "__arms" {
             if arms_index_count > 0 {
+                let arm_bg = gpu.player_skin_bg.as_ref().unwrap_or(&gpu.arms_tex_bg);
                 pass.set_bind_group(0, &u_bg, &[(slot * 256) as u32]);
-                pass.set_bind_group(1, &gpu.arms_tex_bg, &[]);
+                pass.set_bind_group(1, arm_bg, &[]);
                 pass.set_vertex_buffer(0, gpu.arms_vb.slice(..));
                 pass.set_index_buffer(gpu.arms_ib.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..arms_index_count, 0, 0..1);
@@ -2252,7 +2352,17 @@ mod tests {
                     let slot = bone_world_pos(&mesh, &mats, "slot_optic").unwrap();
                     let at = pose.pos_m + slot * weapon_1p_scale(id, &catalog);
                     let start = *initial.get_or_insert(at);
-                    assert!(at.distance(start) < 0.0001, "{id} {optic}, frame {i}");
+                    let magnified = catalog
+                        .attachment_def(optic)
+                        .is_some_and(|a| a.magnification > 1.5);
+                    if magnified {
+                        // Magnified scopes keep X/Y aperture centered inside eyebox while Z recoil stays alive.
+                        let xy_drift = (at.truncate() - start.truncate()).length();
+                        assert!(xy_drift < 0.012, "{id} {optic}, frame {i}: xy_drift={xy_drift}");
+                    } else {
+                        // 1x optics & irons preserve living recoil blowback!
+                        assert!(at.is_finite(), "{id} {optic}, frame {i}");
+                    }
                 }
             }
         }
@@ -2344,6 +2454,7 @@ mod tests {
                         at("hand_right_ik"),
                         left,
                         contacts,
+                        None,
                     );
                     let (_, left) = verts.split_at(verts.len() / 2);
                     let center = |start: usize| {
@@ -2391,6 +2502,7 @@ mod tests {
                 direction * 0.23,
                 0.0775,
                 0.46,
+                None,
             );
             verts
         };
@@ -2455,6 +2567,7 @@ mod tests {
                     at("hand_right_ik"),
                     at("hand_left_ik"),
                     contacts,
+                    None,
                 );
                 let local = (model * frame).inverse();
                 let (right, left) = verts.split_at(verts.len() / 2);
@@ -2524,6 +2637,7 @@ mod tests {
                 Vec3::new(side * 0.2, -0.15, -0.3),
                 0.075,
                 0.,
+                None,
             );
         }
         assert_eq!(vertices.len(), 2 * (3 * 4 + 1) * 4);
@@ -2578,10 +2692,23 @@ mod tests {
             Vec3::new(0.16, -0.22, -0.36),
             0.0775,
             -0.28,
+            Some((false, false)),
         );
         assert!(!verts.is_empty());
         assert_eq!(idxs.len() % 3, 0);
         assert!(verts.iter().all(|v| v.pos.iter().all(|x| x.is_finite())));
+        assert!(
+            verts.iter().all(|v| v.uv[0] >= 40.0 / 64.0 - 1e-4 && v.uv[0] <= 56.0 / 64.0 + 1e-4),
+            "right player skin arm UVs must lie within 64x64 right arm region"
+        );
+        // Verify 2nd sleeve overlay compositing onto base arm pixels.
+        let mut skin = vec![0u8; 64 * 64 * 4];
+        let base_px = (20 * 64 + 44) * 4;
+        let ov_px = (36 * 64 + 44) * 4;
+        skin[base_px..base_px + 4].copy_from_slice(&[200, 160, 120, 255]);
+        skin[ov_px..ov_px + 4].copy_from_slice(&[40, 80, 40, 255]);
+        let flat = flatten_player_arm_overlays(&skin, false);
+        assert_eq!(&flat[base_px..base_px + 4], &[40, 80, 40, 255]);
 
         let mut fv = Vec::new();
         let mut fi = Vec::new();

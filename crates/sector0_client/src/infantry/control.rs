@@ -636,16 +636,22 @@ pub fn poll_infantry_controls(
         inf.inspect_elapsed_s = keep.then_some(next);
     }
     // Weapon draw & reload foley audio + animation timelines on authoritative transitions.
-    inf.draw_elapsed_s = (inf.draw_elapsed_s + dt).min(5.0);
+    if inf.stow_remaining_s > 0.0 {
+        inf.stow_remaining_s = (inf.stow_remaining_s - dt).max(0.0);
+    } else {
+        inf.draw_elapsed_s = (inf.draw_elapsed_s + dt).min(5.0);
+    }
     inf.fire_anim_s = (inf.fire_anim_s + dt).min(5.0);
     inf.punch_swing_s = (inf.punch_swing_s - dt).max(0.0);
     inf.fov_punch_deg *= (-16.0 * dt).exp();
     if let Some(ref ws) = active_ws {
         if ws.weapon_id != inf.last_weapon_id {
+            let had_prev = !inf.last_weapon_id.is_empty();
             inf.last_reload_state = 0;
             inf.reload_elapsed_s = 0.;
             inf.last_weapon_id = ws.weapon_id.clone();
             inf.reset_sway = true;
+            inf.stow_remaining_s = if had_prev { 0.19 } else { 0.0 };
             inf.draw_elapsed_s = 0.0;
             let draw_sfx = if ws.weapon_id.starts_with("ak") {
                 "weapon/tarkov_ak_draw.ogg"
@@ -676,7 +682,7 @@ pub fn poll_infantry_controls(
                 let clip = catalog.reload_duration(&ws.weapon_id, inf.reload_is_empty);
                 let time_left = f32::from(ws.reload_remaining_ms) * 0.001;
                 inf.reload_playback_rate = if time_left >= 0.4 {
-                    clip / time_left
+                    (clip / time_left).clamp(0.75, 1.25)
                 } else {
                     1.
                 };
@@ -1124,8 +1130,8 @@ pub fn poll_infantry_controls(
     let target_vlag = (-velocity.y * 0.0055).clamp(-0.032, 0.032);
     inf.vertical_lag_m += (target_vlag - inf.vertical_lag_m) * (1.0 - (-12.0 * dt).exp());
 
-    // Wall obstruction raycast from eye along look direction.
-    if let (Some((ptf, _)), Some(ws), Some(cols), Some(blks)) = (
+    // Wall obstruction 3-ray probe + exponential smoothing (no abrupt snapping).
+    let target_obstruction = if let (Some((ptf, _)), Some(ws), Some(cols), Some(blks)) = (
         player_info,
         &active_ws,
         world.columns.as_deref(),
@@ -1137,18 +1143,33 @@ pub fn poll_infantry_controls(
             ptf.translation.z,
         );
         let dir = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch());
+        let right = dir.cross(Vec3::Y).normalize_or(Vec3::X);
         let weapon_len = catalog
             .render_spec(&ws.weapon_id)
-            .map(|r| r.length_m)
-            .unwrap_or(0.85);
-        let clear_dist =
-            raycast_solid_voxels(eye, dir, weapon_len + OBSTRUCTION_SPAN_M, cols, blks)
-                .map(|hit| hit.distance(eye) as f32)
-                .unwrap_or(weapon_len + OBSTRUCTION_SPAN_M + 1.0);
-        inf.obstruction_01 = compute_obstruction_01(weapon_len, clear_dist);
+            .map(|r| {
+                let muzzle_extra = if ws.equipped_attachments[1].contains("supp") {
+                    0.18
+                } else if !ws.equipped_attachments[1].is_empty() {
+                    0.06
+                } else {
+                    0.0
+                };
+                (r.base_barrel_len_m + muzzle_extra).min(r.length_m + 0.12)
+            })
+            .unwrap_or(0.68);
+        let probe_len = weapon_len + OBSTRUCTION_SPAN_M;
+        let mut min_dist = probe_len + 1.0;
+        for lat in [0.0_f32, -0.035, 0.035] {
+            let origin = eye + (right * lat).as_dvec3();
+            if let Some(hit) = raycast_solid_voxels(origin, dir, probe_len, cols, blks) {
+                min_dist = min_dist.min(hit.distance(origin) as f32);
+            }
+        }
+        compute_obstruction_01(weapon_len, min_dist)
     } else {
-        inf.obstruction_01 = 0.0;
-    }
+        0.0
+    };
+    inf.obstruction_01 += (target_obstruction - inf.obstruction_01) * (1.0 - (-16.0 * dt).exp());
 
     // ADS interpolation (QA force_ads overrides RMB).
     let reloading = active_ws.as_ref().is_some_and(|w| w.reload_state != 0);
@@ -1559,6 +1580,9 @@ pub fn poll_infantry_controls(
             }
 
             // Firing (`LMB`).
+            if !buttons.pressed(MouseButton::Left) {
+                inf.dry_fire_latched = false;
+            }
             let auto_fire = ws.fire_mode == 1;
             let trigger_fire = if auto_fire {
                 buttons.pressed(MouseButton::Left)
@@ -1567,17 +1591,21 @@ pub fn poll_infantry_controls(
             };
             if trigger_fire
                 && inf.fire_cooldown_s <= 0.0
+                && inf.stow_remaining_s <= 0.0
                 && inf.draw_elapsed_s >= 0.70
                 && !reloading
                 && !is_obstruction_fire_blocked(inf.obstruction_01)
                 && let Some((ptf, _)) = player_info
             {
                 if ws.chamber_ammo_id == 0 {
-                    inf.fire_cooldown_s = 0.25;
-                    inf.show_toast("CLICK — EMPTY", [1.0, 0.35, 0.28, 1.0]);
-                    sound_requests.write(PlaySoundRequest {
-                        relative_path: "weapon/dry_fire.ogg".to_owned(),
-                    });
+                    if !inf.dry_fire_latched {
+                        inf.dry_fire_latched = true;
+                        inf.fire_cooldown_s = 0.25;
+                        inf.show_toast("CLICK — EMPTY", [1.0, 0.35, 0.28, 1.0]);
+                        sound_requests.write(PlaySoundRequest {
+                            relative_path: "weapon/dry_fire.ogg".to_owned(),
+                        });
+                    }
                 } else {
                     let rpm = catalog
                         .weapon_def(&ws.weapon_id)
@@ -1629,6 +1657,8 @@ pub fn poll_infantry_controls(
 
     // Evaluate 1P viewmodel pose for rendering.
     let action = reloading
+        || inf.stow_remaining_s > 0.0
+        || inf.draw_elapsed_s < 0.70
         || inf.inspect_elapsed_s.is_some()
         || inf.fire_anim_s < 0.32
         || (interactive && buttons.pressed(MouseButton::Left));
@@ -2426,7 +2456,8 @@ pub fn apply_infantry_camera_effects(
     let t = inf.ads_progress_01.clamp(0.0, 1.0);
     let ads_t = t * t * (3.0 - 2.0 * t);
     let fov_mult = 1.0 + (target_mult - 1.0) * ads_t;
-    let out_fov_deg = (base_fov * fov_mult + inf.fov_punch_deg * (1.0 - ads_t)).clamp(8.0, 120.0);
+    let out_fov_deg =
+        (base_fov * fov_mult + inf.fov_punch_deg * (1.0 - 0.55 * ads_t)).clamp(8.0, 120.0);
     if let Projection::Perspective(ref mut perspective) = *proj {
         perspective.fov = out_fov_deg.to_radians();
     }
