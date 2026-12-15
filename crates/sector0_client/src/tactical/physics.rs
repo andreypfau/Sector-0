@@ -545,8 +545,13 @@ pub(crate) fn handle_secondary_physics_events(
                             remaining_s: delay,
                         });
                     }
-                    if bw.source_kind == 4 {
-                        phys.enqueue_acoustic_sound("uav/shahed_explosion.ogg", dist);
+                    match bw.source_kind {
+                        4 => phys.enqueue_acoustic_sound("uav/shahed_explosion.ogg", dist),
+                        5 => phys.enqueue_acoustic_sound("grenade/frag_blast.ogg", dist),
+                        0 if bw.tnt_eq_kg >= 0.35 => {
+                            phys.enqueue_acoustic_sound("grenade/frag_blast.ogg", dist)
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -595,6 +600,113 @@ pub fn step_secondary_physics(
         .and_then(|j| u32::try_from(j.player_id).ok());
     let eye_off = inf.as_deref().map_or(0.0, |i| i.smooth_eye_offset_m);
     let listener = active_listener_world_pos(&player_q, &vehicle_ctrl, &world_state, eye_off);
+
+    // 0b. Step live thrown grenades every frame with voxel collision, quadratic drag,
+    // rolling friction & continuous centroid spin (matches server grenade_plugin kinematics).
+    let voxel_solid = |p: DVec3| -> bool {
+        columns
+            .as_deref()
+            .zip(blocks.as_deref())
+            .is_some_and(|(cols, blks)| {
+                let bp = BlockPos::new(
+                    p.x.floor() as i32,
+                    p.y.floor() as i32,
+                    p.z.floor() as i32,
+                );
+                let Ok(st) = cols.block(bp) else {
+                    return false;
+                };
+                if blks.0.shape(blks.0.state(st).collision_shape).is_empty() {
+                    return false;
+                }
+                let name = blks.0.owner(st).map_or("", |o| o.identifier.as_str());
+                !name.contains("leaves") && !name.contains("bush") && !name.contains("vine")
+            })
+    };
+    const GREN_R: f64 = 0.055;
+    for g in world_state.active_grenades.values_mut() {
+        let mut pos = DVec3::from_array(g.pos);
+        let mut vel = Vec3::from_array(g.vel);
+        if !pos.is_finite() || !vel.is_finite() {
+            continue;
+        }
+        if g.resting {
+            let has_floor = voxel_solid(pos - DVec3::Y * (GREN_R + 0.04));
+            if has_floor {
+                vel.y = 0.0;
+                let hspd = vel.x.hypot(vel.z);
+                let decel = 3.2 * dt;
+                if hspd <= decel || hspd <= 0.08 {
+                    vel = Vec3::ZERO;
+                } else {
+                    let s = (hspd - decel) / hspd;
+                    vel.x *= s;
+                    vel.z *= s;
+                    let next = pos + DVec3::new(f64::from(vel.x * dt), 0.0, f64::from(vel.z * dt));
+                    if !voxel_solid(next) {
+                        pos = next;
+                    } else {
+                        vel.x *= -0.35;
+                        vel.z *= -0.35;
+                    }
+                    g.pitch_rad += hspd * dt / 0.055;
+                }
+                let target_roll = std::f32::consts::FRAC_PI_2;
+                g.roll_rad += (target_roll - g.roll_rad) * (1.0 - (-10.0 * dt).exp());
+            } else {
+                g.resting = false;
+            }
+        }
+        if !g.resting {
+            let spd = vel.length();
+            let drag = -0.0048 * spd * vel;
+            let accel = drag + Vec3::new(0.0, -9.81, 0.0);
+            let next_vel = vel + accel * dt;
+            let avg_vel = (vel + next_vel) * 0.5;
+            let mut next_pos = pos + avg_vel.as_dvec3() * f64::from(dt);
+            // Resolve floor/wall collisions cleanly on axis probes so grenades never sink under floors.
+            if avg_vel.y < 0.0 && voxel_solid(next_pos - DVec3::Y * GREN_R) {
+                let floor_y = (next_pos.y - GREN_R).floor() + 1.0 + GREN_R;
+                next_pos.y = floor_y;
+                vel = next_vel;
+                if vel.y.abs() * 0.28 < 0.85 {
+                    vel.y = 0.0;
+                    vel.x *= 0.72;
+                    vel.z *= 0.72;
+                    g.resting = true;
+                } else {
+                    vel.y = -vel.y * 0.28;
+                    vel.x *= 0.72;
+                    vel.z *= 0.72;
+                }
+            } else if voxel_solid(next_pos) {
+                vel = next_vel;
+                if voxel_solid(DVec3::new(next_pos.x, pos.y, pos.z)) {
+                    vel.x = -vel.x * 0.30;
+                    next_pos.x = pos.x;
+                }
+                if voxel_solid(DVec3::new(pos.x, pos.y, next_pos.z)) {
+                    vel.z = -vel.z * 0.30;
+                    next_pos.z = pos.z;
+                }
+                if voxel_solid(DVec3::new(pos.x, next_pos.y, pos.z)) {
+                    vel.y = -vel.y * 0.28;
+                    next_pos.y = pos.y;
+                }
+            } else {
+                vel = next_vel;
+            }
+            pos = next_pos;
+            let spin = (vel.length() * 1.15).clamp(2.0, 14.0);
+            g.pitch_rad += spin * dt;
+            g.roll_rad += spin * 0.65 * dt;
+            if vel.x.abs() + vel.z.abs() > 0.25 {
+                g.yaw_rad = vel.x.atan2(vel.z);
+            }
+        }
+        g.pos = pos.to_array();
+        g.vel = vel.to_array();
+    }
 
     // 0. Release delayed bolt-action casings on bolt_back extraction timing.
     let mut ready_casings: Vec<PendingCasing> = Vec::new();

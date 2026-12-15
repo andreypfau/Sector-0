@@ -11,6 +11,7 @@ use mcrs_minecraft_block::definition::Blocks;
 use mcrs_minecraft_engine_item::{Selected, Slots};
 use mcrs_minecraft_engine_player::player_network_id;
 use mcrs_minecraft_engine_shared::OutboundPlayerPacket;
+use mcrs_minecraft_engine_world::block_update::BlockSetRequest;
 use mcrs_minecraft_engine_world::entity::physics::Transform;
 use mcrs_minecraft_engine_world::entity::player::Player;
 use mcrs_minecraft_engine_world::session::{Owner, PlayerSession};
@@ -18,8 +19,9 @@ use mcrs_minecraft_engine_world::tick::TickSet;
 use mcrs_minecraft_engine_world::world::dimension::Dimension;
 use mcrs_minecraft_engine_world::world::storage::view::{DimensionView, WorldView};
 use mcrs_minecraft_item_component::{Count, CustomData};
+use mcrs_minecraft_simulation::BlockUpdateFlags;
 use mcrs_minecraft_volume::BlockVolume;
-use mcrs_voxel::BlockPos;
+use mcrs_voxel::{BlockPos, BlockStateId};
 use sector0_ballistics::trace_armor_layers;
 use sector0_data::geo::{GeoModel, is_destructible_deco_cube};
 use sector0_data::uav::{OrdnanceKind, OrdnanceSpec, parse_ordnance_spec};
@@ -31,7 +33,9 @@ use sector0_protocol::messages::{
 
 use crate::add_dimension_scoped_plugin;
 use crate::ballistics_plugin::{CustomFragmentBurst, PendingFragmentBursts};
-use crate::destruct_plugin::{ExplosionRequest, TickBrokenBlocks, raycast_voxels};
+use crate::destruct_plugin::{
+    ExplosionRequest, SectorRestoreJournalRes, TickBrokenBlocks, raycast_voxels,
+};
 use crate::equipment_items::{
     ITEM_ID_F1_FRAG_GRENADE, ITEM_ID_M67_FRAG_GRENADE, OFFHAND_SLOT,
     consume_equipment_item_with_overlay, player_count_item_with_overlay,
@@ -670,7 +674,9 @@ struct GrenadeSimContext<'w, 's> {
     dimension: Single<'w, 's, Entity, With<Dimension>>,
     world_view: WorldView<'w, 's>,
     blocks: Option<Res<'w, Blocks>>,
-    tick_broken: Res<'w, TickBrokenBlocks>,
+    tick_broken: ResMut<'w, TickBrokenBlocks>,
+    restore_journal: Option<ResMut<'w, SectorRestoreJournalRes>>,
+    block_sets: MessageWriter<'w, BlockSetRequest>,
     ordnance: Res<'w, OrdnanceCatalog>,
     vehicle_catalog: Res<'w, VehicleCatalog>,
     vehicles: Query<'w, 's, &'static Vehicle>,
@@ -966,17 +972,33 @@ fn step_grenades(
             .get(&active.0[idx].grenade_id)
             .map_or(0.0048, |s| s.drag_coeff.max(0.0));
 
+        let mut shattered_glass: Vec<[i32; 3]> = Vec::new();
         step_active_grenade_kinematics(
             &mut active.0[idx],
             dt,
             drag_coeff,
             view.as_ref(),
             sim.blocks.as_deref(),
-            &sim.tick_broken.0,
+            &mut sim.tick_broken.0,
+            &mut shattered_glass,
             &cached_vehicles,
             &sessions,
             &mut sim.packets,
         );
+        for gpos in shattered_glass {
+            if let (Some(dv), Some(j)) = (view.as_ref(), sim.restore_journal.as_deref_mut())
+                && let Ok(old_state) = dv.block(BlockPos::new(gpos[0], gpos[1], gpos[2]))
+            {
+                j.0.record_block(gpos, u32::from(old_state.number()));
+            }
+            sim.block_sets.write(BlockSetRequest {
+                dimension: *sim.dimension,
+                pos: BlockPos::new(gpos[0], gpos[1], gpos[2]),
+                new_state: BlockStateId::AIR,
+                flags: BlockUpdateFlags::CLIENTS,
+                recursion_left: 0,
+            });
+        }
 
         active.0[idx].remaining_fuze_s -= dt;
         if active.0[idx].remaining_fuze_s <= FUZE_DETONATE_EPS_S {
@@ -1218,6 +1240,7 @@ struct BounceSurfaceHit {
     normal: Vec3,
     restitution: f32,
     friction: f32,
+    voxel: Option<[i32; 3]>,
 }
 
 fn ray_aabb_hit_with_normal(
@@ -1307,6 +1330,7 @@ fn raycast_subvoxel_grenade(
                     normal: vh.normal.normalize_or(Vec3::Y),
                     restitution: mat.restitution,
                     friction: mat.friction,
+                    voxel: Some(vh.voxel),
                 }
             });
     }
@@ -1347,6 +1371,7 @@ fn raycast_subvoxel_grenade(
                         normal: n,
                         restitution: mat.restitution,
                         friction: mat.friction,
+                        voxel: Some([x, y, z]),
                     });
                 }
             }
@@ -1362,7 +1387,8 @@ fn step_active_grenade_kinematics(
     drag_coeff: f32,
     view: Option<&DimensionView<'_>>,
     blocks: Option<&Blocks>,
-    tick_broken: &std::collections::HashSet<[i32; 3]>,
+    tick_broken: &mut std::collections::HashSet<[i32; 3]>,
+    shattered_glass: &mut Vec<[i32; 3]>,
     cached_vehicles: &[(
         &VehicleSpec,
         &GeoModel,
@@ -1409,7 +1435,21 @@ fn step_active_grenade_kinematics(
             let horiz_spd = g.vel.x.hypot(g.vel.z);
             let coulomb_decel = (1.8 + mat.friction * 3.8) * dt;
             if horiz_spd <= coulomb_decel || horiz_spd <= 0.08 {
-                g.vel = Vec3::ZERO;
+                if horiz_spd > 0.0 {
+                    g.vel = Vec3::ZERO;
+                    emit_grenade_event(
+                        packets,
+                        sessions,
+                        g.id,
+                        g.thrower_net_id,
+                        &g.grenade_id,
+                        GRENADE_EVENT_BOUNCE,
+                        g.pos,
+                        Vec3::ZERO,
+                        Vec3::Y,
+                        g.remaining_fuze_s,
+                    );
+                }
                 return;
             }
             let scale = (horiz_spd - coulomb_decel) / horiz_spd;
@@ -1480,6 +1520,35 @@ fn step_active_grenade_kinematics(
         g.pos += seg_dir * travel + hit.normal.as_dvec3() * 0.002;
         g.vel += accel * (rem_dt * frac);
 
+        // Shatter glass blocks and window panes on grenade impact (>= 2.6 m/s) so thrown
+        // grenades smash cleanly through windows instead of bouncing off like concrete!
+        if let (Some(vpos), Some(dv), Some(b)) = (hit.voxel, view, blocks)
+            && g.vel.length() >= 2.6
+            && let Ok(sid) = dv.block(BlockPos::new(vpos[0], vpos[1], vpos[2]))
+            && let Some(owner) = b.0.owner(sid)
+            && owner.identifier.as_str().contains("glass")
+        {
+            let is_pane = owner.identifier.as_str().contains("pane");
+            tick_broken.insert(vpos);
+            shattered_glass.push(vpos);
+            g.vel *= if is_pane { 0.85 } else { 0.72 };
+            g.pos += seg_dir * 0.08;
+            emit_grenade_event(
+                packets,
+                sessions,
+                g.id,
+                g.thrower_net_id,
+                &g.grenade_id,
+                GRENADE_EVENT_BOUNCE,
+                g.pos,
+                g.vel,
+                hit.normal,
+                g.remaining_fuze_s,
+            );
+            rem_dt *= (1.0 - frac).max(0.0);
+            continue;
+        }
+
         let v_n = g.vel.dot(hit.normal);
         if v_n < 0.0 {
             let impact_vn = -v_n;
@@ -1541,6 +1610,7 @@ fn raycast_vehicle_bounce_surface(
                 normal: hit.normal_world.normalize_or(Vec3::Y),
                 restitution: GRENADE_RESTITUTION,
                 friction: GRENADE_FRICTION_HARD,
+                voxel: None,
             });
         }
     }
@@ -1571,6 +1641,7 @@ fn raycast_vehicle_bounce_surface(
                         normal: n_world,
                         restitution: GRENADE_RESTITUTION,
                         friction: GRENADE_FRICTION_HARD,
+                        voxel: None,
                     });
                 }
             }

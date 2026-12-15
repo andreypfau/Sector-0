@@ -408,6 +408,27 @@ where
         if let Some(animation) = aircraft.get(&record.vehicle_id) {
             animation.apply(baked, &mut bone_mats);
         }
+        // Live thrown world grenades (`0x7000_0000` ID space): hide pulled pin & safety spoon
+        // and shift model to its physical centroid so spin tumbles cleanly around the body center.
+        if (record.vehicle_id >> 28) == 0x7 && !bone_mats.is_empty() {
+            let min_y = baked.vertices.iter().map(|v| v.pos[1]).fold(f32::INFINITY, f32::min);
+            let max_y = baked.vertices.iter().map(|v| v.pos[1]).fold(f32::NEG_INFINITY, f32::max);
+            let mid_y = if min_y.is_finite() && max_y.is_finite() {
+                (min_y + max_y) * 0.5
+            } else {
+                0.0
+            };
+            let center_shift = Mat4::from_translation(Vec3::new(0.0, -mid_y, 0.0));
+            for (idx, bone) in baked.bones.iter().enumerate() {
+                if let Some(m) = bone_mats.get_mut(idx) {
+                    if matches!(bone.name.as_str(), "pin_ring" | "safety_spoon" | "spoon" | "pin") {
+                        *m = Mat4::ZERO;
+                    } else {
+                        *m = center_shift * *m;
+                    }
+                }
+            }
+        }
         for m in &bone_mats {
             bones_flat.push(m.to_cols_array_2d());
         }
@@ -1466,7 +1487,7 @@ fn load_geo_asset(
             })
             .map_or(32., |s| s.units_per_meter.max(1.))
     } else if spec_id == "ordnance:m67_frag_grenade" || spec_id == "ordnance:f1_frag_grenade" {
-        72.0
+        54.0
     } else if spec_id.starts_with("medicine:") {
         24.
     } else if spec_id.starts_with("attach:")

@@ -134,9 +134,9 @@ const HELD_PROPS: &[HeldProp] = &[
     // Equipment
     prop("ew_jammer_dome", "equipment", "equip", false, 36, 46, 20, 720, 16),
     prop("uav_battery", "equipment", "equip", true, 13, 20, 12, 950, 16),
-    // Frag grenades (real ~7.5 cm diameter / ~11.5 cm tall with fuse & spoon)
-    prop("m67_frag_grenade", "ordnance", "ordnance", true, 38, 22, 22, 600, 72),
-    prop("f1_frag_grenade", "ordnance", "ordnance", true, 44, 20, 26, 580, 72),
+    // Frag grenades (real ~7.5 cm diameter / ~11.5 cm tall with fuse & spoon; synced with 54 UPM world bake)
+    prop("m67_frag_grenade", "ordnance", "ordnance", true, 38, 22, 22, 600, 54),
+    prop("f1_frag_grenade", "ordnance", "ordnance", true, 44, 20, 26, 580, 54),
     // UAV airframes & launchers
     prop("shahed_136", "uav", "uav", false, 0, 80, -10, 260, 16),
     prop("lancet_3", "uav", "uav", false, 0, 65, -5, 420, 16),
@@ -417,26 +417,27 @@ impl Device {
             let prop_half_w_m = (width * scale / 32.0).max(0.016);
             let grip_center = model.transform_point3(Vec3::new(0.0, grip, 0.0) / 32.0);
             let (r_wrist, l_wrist) = if p.one_handed {
+                // Snug palm contact: glove face touches the grip without burying the item OR leaving a floating air gap.
                 let clear = if first_person {
                     Vec3::new(
-                        prop_half_w_m * 0.55 + 0.022,
-                        -(prop_half_w_m * 0.35 + 0.044),
-                        prop_half_w_m * 0.45 + 0.058,
+                        prop_half_w_m * 0.44 + 0.011,
+                        -(prop_half_w_m * 0.24 + 0.024),
+                        prop_half_w_m * 0.32 + 0.020,
                     )
                 } else {
                     Vec3::new(
-                        prop_half_w_m * 0.45 + 0.018,
-                        -(prop_half_w_m * 0.30 + 0.024),
-                        prop_half_w_m * 0.35 + 0.036,
+                        prop_half_w_m * 0.42 + 0.014,
+                        -(prop_half_w_m * 0.24 + 0.018),
+                        prop_half_w_m * 0.30 + 0.024,
                     )
                 };
                 let r_w = grip_center + clear;
-                let l_w = grip_center + Vec3::new(-(prop_half_w_m + 0.036), -0.024, 0.030);
+                let l_w = grip_center + Vec3::new(-(prop_half_w_m + 0.022), -0.016, 0.016);
                 (r_w, l_w)
             } else {
-                let side_clear = prop_half_w_m + if first_person { 0.034 } else { 0.022 };
-                let down_clear = if first_person { -0.024 } else { -0.014 };
-                let rear_clear = if first_person { 0.040 } else { 0.022 };
+                let side_clear = prop_half_w_m + if first_person { 0.018 } else { 0.016 };
+                let down_clear = if first_person { -0.014 } else { -0.010 };
+                let rear_clear = if first_person { 0.022 } else { 0.016 };
                 (
                     grip_center + Vec3::new(side_clear, down_clear, rear_clear),
                     grip_center + Vec3::new(-side_clear, down_clear, rear_clear),
@@ -494,16 +495,20 @@ impl Device {
             center - rot * Vec3::Y * height * scale / 32.,
         );
         let wrist = |side: f32| {
+            let side_pad = if first_person {
+                if self == Self::Radio { 0.48 } else { 0.62 }
+            } else {
+                0.42
+            };
             let base_w = model.transform_point3(
                 Vec3::new(
-                    (if aircraft { side } else { -side })
-                        * (width + if first_person { 1.2 } else { 0.45 }),
+                    (if aircraft { side } else { -side }) * (width + side_pad),
                     grip,
                     if aircraft { 2.8 } else { -0.1 },
                 ) / 32.,
             );
             if self == Self::Radio && first_person && side > 0.0 {
-                base_w + Vec3::new(0.012, -0.028, 0.044)
+                base_w + Vec3::new(-0.004, -0.008, 0.014)
             } else {
                 base_w
             }
@@ -676,8 +681,8 @@ impl Operator {
             };
 
             let pin_pos = Vec3::new(-0.045, 0.022, 0.025);
-            let over_cook_pos = Vec3::new(0.115, 0.095, 0.135);
-            let under_cook_pos = Vec3::new(0.048, -0.105, 0.088);
+            let over_cook_pos = Vec3::new(0.072, 0.068, 0.088);
+            let under_cook_pos = Vec3::new(0.044, -0.095, 0.072);
             let cook_pos = over_cook_pos.lerp(under_cook_pos, under_w);
             let prep_pos = pin_pos.lerp(cook_pos, cook_w) * active_prep + tremor;
 
@@ -923,18 +928,18 @@ mod tests {
                 Vec3::new(0.0, f32::from(prop.center_y_x10) * 0.1, 0.0) / 32.0,
             );
             assert!(
-                r0.z > center.z + 0.025,
+                r0.z > center.z + 0.008,
                 "{}: right wrist z={} must stay behind prop center z={}",
                 prop.id,
                 r0.z,
                 center.z
             );
             if prop.one_handed {
+                let d = r0.distance(center);
                 assert!(
-                    r0.distance(center) >= 0.055,
-                    "{}: one-handed wrist too close to prop center ({:.3}m)",
+                    (0.028..=0.14).contains(&d),
+                    "{}: one-handed wrist must stay in snug palm contact ({d:.3}m)",
                     prop.id,
-                    r0.distance(center)
                 );
             } else {
                 assert!(r0.x > l0.x, "{}: two-handed right wrist must be right of left", prop.id);

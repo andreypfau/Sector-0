@@ -1315,36 +1315,41 @@ impl MedicalStop {
     }
 }
 
-/// Client-side tracked in-flight or resting thrown grenade with smooth ballistic integration
-/// between authoritative server spawn/bounce events.
+/// Client-side tracked in-flight or resting thrown grenade with continuous voxel-aware ballistic
+/// stepping between authoritative server spawn/bounce events (never snaps spin or sinks under floors).
 #[derive(Debug, Clone)]
 pub struct ClientActiveGrenade {
     pub msg: GrenadeEventMsg,
     pub updated_ns: i64,
+    pub pos: [f64; 3],
+    pub vel: [f32; 3],
+    pub yaw_rad: f32,
+    pub pitch_rad: f32,
+    pub roll_rad: f32,
     pub resting: bool,
 }
 
 impl ClientActiveGrenade {
-    pub fn predicted_pose(&self, now_ns: i64) -> ([f64; 3], f32, f32, f32) {
-        let dt = ((now_ns.saturating_sub(self.updated_ns)) as f64 * 1e-9).clamp(0.0, 2.5);
-        let p0 = glam::DVec3::from_array(self.msg.pos);
-        let v0 = glam::DVec3::new(
-            f64::from(self.msg.vel[0]),
-            f64::from(self.msg.vel[1]),
-            f64::from(self.msg.vel[2]),
-        );
-        if self.resting || v0.length_squared() < 0.0025 {
-            return (p0.to_array(), 0.0, 0.0, 0.0);
+    pub fn from_msg(msg: GrenadeEventMsg, now_ns: i64, resting: bool) -> Self {
+        let yaw = if msg.vel[0].abs() + msg.vel[2].abs() > 0.05 {
+            msg.vel[0].atan2(msg.vel[2])
+        } else {
+            0.0
+        };
+        Self {
+            pos: msg.pos,
+            vel: msg.vel,
+            yaw_rad: yaw,
+            pitch_rad: 0.0,
+            roll_rad: if resting { std::f32::consts::FRAC_PI_2 } else { 0.0 },
+            msg,
+            updated_ns: now_ns,
+            resting,
         }
-        // Match server GRENADE_GRAVITY_MPS2 = 9.81 m/s^2 with gentle exponential air drag.
-        let damp = (-0.18 * dt).exp();
-        let eff_dt = if dt > 1e-4 { (1.0 - damp) / 0.18 } else { dt };
-        let pos = p0 + v0 * eff_dt + glam::DVec3::new(0.0, -0.5 * 9.81 * dt * dt, 0.0);
-        let speed = v0.length() as f32;
-        let spin_rate = (speed * 1.15).clamp(2.0, 14.0);
-        let angle = spin_rate * dt as f32;
-        let yaw = v0.x.atan2(v0.z) as f32;
-        (pos.to_array(), yaw, angle, angle * 0.65)
+    }
+
+    pub fn predicted_pose(&self, _now_ns: i64) -> ([f64; 3], f32, f32, f32) {
+        (self.pos, self.yaw_rad, self.pitch_rad, self.roll_rad)
     }
 }
 
@@ -1903,18 +1908,26 @@ impl Sector0ClientWorldState {
                 } else if (g.event_kind == 2 || g.event_kind == 3) && g.grenade_entity_id != 0 {
                     // Only track real in-world thrown/bouncing grenades (never pin-pull/cook hand events with id==0!).
                     let v = glam::Vec3::from_array(g.vel);
-                    let resting = g.event_kind == 3
-                        && g.normal[1] > 0.7
-                        && v.y.abs() < 0.25
-                        && v.length_squared() < 0.25;
-                    self.active_grenades.insert(
-                        g.grenade_entity_id,
-                        ClientActiveGrenade {
-                            msg: g.clone(),
-                            updated_ns: monotonic_now_ns(),
-                            resting,
-                        },
-                    );
+                    // Server marks floor-rolling grenades resting (`vel.y == 0`) even while rolling horizontally.
+                    let resting = g.event_kind == 3 && g.normal[1] > 0.7 && v.y.abs() < 0.08;
+                    let now = monotonic_now_ns();
+                    if let Some(existing) = self.active_grenades.get_mut(&g.grenade_entity_id)
+                        && g.event_kind == 3
+                    {
+                        existing.msg = g.clone();
+                        existing.pos = g.pos;
+                        existing.vel = g.vel;
+                        existing.updated_ns = now;
+                        existing.resting = resting;
+                        if v.x.abs() + v.z.abs() > 0.2 {
+                            existing.yaw_rad = v.x.atan2(v.z);
+                        }
+                    } else {
+                        self.active_grenades.insert(
+                            g.grenade_entity_id,
+                            ClientActiveGrenade::from_msg(g.clone(), now, resting),
+                        );
+                    }
                 }
             }
             ServerMessage::UavLauncherState(ls) => {
