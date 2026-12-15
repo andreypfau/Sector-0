@@ -199,7 +199,7 @@ pub(crate) fn compute_viewmodel_light(
     let sky_term = day * (0.20 + 0.80 * sky * sky);
     let torch_term = block.powf(1.7) * 0.92;
     let combined = sky_term.max(torch_term);
-    let floor = if ui_focus { 0.42 } else { 0.14 };
+    let floor = if ui_focus { 0.42 } else { 0.05 };
     combined.clamp(floor, 1.0)
 }
 
@@ -326,6 +326,7 @@ impl Plugin for Sector0ViewmodelPlugin {
                     .after(WorldPass::Forward)
                     .after(draw_geo_forward_off)
                     .after(run_vfx_pass)
+                    .after(super::geo_gbuffer::glazing::draw)
                     .before(run_post_chain)
                     .before(mcrs_minecraft_gui_render::draw_gui),
             );
@@ -381,11 +382,20 @@ pub(super) fn extract_viewmodel_state(
             let light = adaptation.step(eye, target, dt);
             ex.local_sky_light = light.x;
             ex.local_block_light = light.y;
-        } else {
-            adaptation.0 = None;
+        } else if let Some((_, prev)) = adaptation.0 {
+            // Preserve last valid indoor/outdoor eye sample across doorway/chunk edges instead of flashing to 1.0.
+            ex.local_sky_light = prev.x;
+            ex.local_block_light = prev.y;
         }
-    } else {
-        adaptation.0 = None;
+    } else if let Some((_, prev)) = adaptation.0 {
+        ex.local_sky_light = prev.x;
+        ex.local_block_light = prev.y;
+    }
+    if let Some(atm) = main.get_resource::<super::atmosphere::Sector0AtmosphereState>() {
+        // Attenuate outdoor sky light under heavy cloud cover & precipitation so held weapons match the world.
+        let rain_dim =
+            1.0 - 0.30 * atm.rain_level.clamp(0.0, 1.0) - 0.12 * atm.thunder_level.clamp(0.0, 1.0);
+        ex.local_sky_light = (ex.local_sky_light * rain_dim.clamp(0.45, 1.0)).clamp(0.0, 1.0);
     }
     if let Some(pose) = main
         .get_resource::<crate::tactical::radio_ew::RadioEwState>()
@@ -2193,7 +2203,16 @@ fn draw_viewmodel_1p(
                 flags[0],
                 flags[1],
                 flags[2],
-                tray.map_or(if field { 1.0 } else { 0.0 }, |(_, l)| -l.panel.h / l.s),
+                tray.map_or(
+                    if ui_focus {
+                        2.0
+                    } else if field {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                    |(_, l)| -l.panel.h / l.s,
+                ),
             ],
             lens: if let Some((t, l)) = tray {
                 [l.panel.x, l.panel.y, l.s, t.shade()]

@@ -2381,6 +2381,7 @@ pub(crate) struct VehiclePacketAux<'w, 's> {
     uavs: Option<Res<'w, UavRegistry>>,
     uav_catalog: Option<Res<'w, UavCatalog>>,
     ew_jammers: Option<Res<'w, EwJammerRegistry>>,
+    env_clock: Option<Res<'w, crate::net_bridge::environment::EnvironmentClock>>,
     uav_streams: Query<'w, 's, &'static UavCameraStreamActive>,
 }
 
@@ -2800,18 +2801,26 @@ pub(crate) fn process_vehicle_client_packets(
                             }
                         }
                     }
-                    for cloud in &smoke_clouds.0 {
-                        let oc = cloud.center - orig;
-                        let proj = oc.dot(dir);
-                        if proj < 0.0 {
-                            continue;
+                    if let Some(env_clock) = aux.env_clock.as_deref() {
+                        if let Some(t_enter) =
+                            env_clock.first_smoke_hit(&smoke_clouds, orig, dir, f64::from(best), false)
+                        {
+                            best = best.min(t_enter as f32);
                         }
-                        let closest = orig + dir * proj;
-                        let dist_sq = (closest - cloud.center).length_squared();
-                        let r_sq = f64::from(cloud.radius_m) * f64::from(cloud.radius_m);
-                        if dist_sq <= r_sq {
-                            let t_enter = (proj - (r_sq - dist_sq).sqrt()).max(0.0) as f32;
-                            best = best.min(t_enter);
+                    } else {
+                        for cloud in &smoke_clouds.0 {
+                            let oc = cloud.center - orig;
+                            let proj = oc.dot(dir);
+                            if proj < 0.0 {
+                                continue;
+                            }
+                            let closest = orig + dir * proj;
+                            let dist_sq = (closest - cloud.center).length_squared();
+                            let r_sq = f64::from(cloud.radius_m) * f64::from(cloud.radius_m);
+                            if dist_sq <= r_sq {
+                                let t_enter = (proj - (r_sq - dist_sq).sqrt()).max(0.0) as f32;
+                                best = best.min(t_enter);
+                            }
                         }
                     }
                     if best.is_finite() {

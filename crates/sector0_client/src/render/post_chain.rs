@@ -442,9 +442,13 @@ fn extract_post_frame(
     let seated = main
         .get_resource::<crate::vehicle::control::VehicleControlState>()
         .is_some_and(crate::vehicle::control::VehicleControlState::is_seated);
+    let first_person = main
+        .get_resource::<mcrs_minecraft_entity_visual::CameraMode>()
+        .is_none_or(|m| *m == mcrs_minecraft_entity_visual::CameraMode::FirstPerson);
     let outdoor_visor_ok = extracted.config.sun_rays_and_weather
         && extracted.config.preset != Sector0ShaderPreset::Off
         && extracted.config.optics == OpticsMode::None
+        && first_person
         && !extracted.strategic_map_active
         && !uav_live
         && !seated;

@@ -557,9 +557,15 @@ fn on_registries_received(
 fn clear_climate_on_disconnect(
     mut ended: MessageReader<ConnectionEnded>,
     mut table: ResMut<BiomeClimateTable>,
+    mut weather: Option<ResMut<WeatherLevel>>,
+    mut atm: ResMut<Sector0AtmosphereState>,
 ) {
     if ended.read().next().is_some() {
         table.clear();
+        if let Some(w) = weather.as_deref_mut() {
+            *w = WeatherLevel::default();
+        }
+        *atm = Sector0AtmosphereState::default();
     }
 }
 

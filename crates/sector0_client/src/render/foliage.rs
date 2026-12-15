@@ -108,6 +108,9 @@ fn classify(blocks: &Blocks) -> Vec<Plant> {
                     .value_of(id, prop)
                     .is_some_and(|v| v.renders_to(value))
             };
+            if name.ends_with("grass_block") && has("snowy", "true") {
+                return Plant::Other;
+            }
             plant(
                 name,
                 name.ends_with("wheat") && has("age", "7"),
@@ -167,7 +170,7 @@ struct Cache {
     center: IVec3,
     revision: u64,
     live: HashSet<IVec3>,
-    replaced: Vec<IVec3>,
+    forgotten: Vec<IVec3>,
     pending: HashSet<IVec3>,
     patches: HashMap<IVec3, Patch>,
 }
@@ -183,7 +186,7 @@ fn rebuild(
     state: Option<Res<crate::protocol_bridge::Sector0ClientWorldState>>,
     mut cache: ResMut<Cache>,
 ) {
-    cache.replaced.clear();
+    cache.forgotten.clear();
     let (Some(columns), Some(blocks)) = (columns, blocks) else {
         if !cache.live.is_empty() || !cache.patches.is_empty() {
             let revision = cache.revision.wrapping_add(1);
@@ -226,18 +229,25 @@ fn rebuild(
         match *msg {
             SectionDrawn::Laid { section, .. } => {
                 let at = IVec3::from_array(section);
-                cache.replaced.push(at);
                 cache.live.insert(at);
-                if slot(at - center).is_some() {
-                    cache.pending.insert(at);
+                for target in [at, at - IVec3::Y] {
+                    if slot(target - center).is_some()
+                        && (target == at || cache.live.contains(&target))
+                    {
+                        cache.pending.insert(target);
+                    }
                 }
             }
             SectionDrawn::Forgotten { section } => {
                 let at = IVec3::from_array(section);
-                cache.replaced.push(at);
+                cache.forgotten.push(at);
                 cache.live.remove(&at);
                 cache.pending.remove(&at);
                 changed |= cache.patches.remove(&at).is_some();
+                let below = at - IVec3::Y;
+                if slot(below - center).is_some() && cache.live.contains(&below) {
+                    cache.pending.insert(below);
+                }
             }
         }
     }

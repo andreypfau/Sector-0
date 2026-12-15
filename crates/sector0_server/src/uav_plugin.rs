@@ -2124,6 +2124,7 @@ struct UavPacketAux<'w, 's> {
     blocks: Option<Res<'w, Blocks>>,
     tick_broken: Res<'w, TickBrokenBlocks>,
     smoke_clouds: Res<'w, SmokeClouds>,
+    env_clock: Option<Res<'w, crate::net_bridge::environment::EnvironmentClock>>,
     intel: Option<ResMut<'w, TacticalIntelState>>,
     vehicles: Query<'w, 's, &'static Vehicle>,
     vehicle_catalog: Res<'w, VehicleCatalog>,
@@ -4768,7 +4769,10 @@ fn handle_gimbal_control(
                 if angle > cone_rad + ang_r {
                     continue;
                 }
-                if segment_intersects_smoke_clouds(gimbal_pos, tgt, &aux.smoke_clouds.0) {
+                if aux.env_clock.as_deref().map_or_else(
+                    || segment_intersects_smoke_clouds(gimbal_pos, tgt, &aux.smoke_clouds.0),
+                    |clk| clk.smoke_optical_depth(&aux.smoke_clouds, gimbal_pos, tgt, false) >= 0.45,
+                ) {
                     continue;
                 }
                 if let (Some(dv), Some(blocks_ref)) = (view, aux.blocks.as_deref())
@@ -4902,6 +4906,7 @@ struct UavStepContext<'w, 's> {
     tick_broken: Res<'w, TickBrokenBlocks>,
     ew_jammers: Option<Res<'w, EwJammerRegistry>>,
     smoke_clouds: Res<'w, SmokeClouds>,
+    env_clock: Option<Res<'w, crate::net_bridge::environment::EnvironmentClock>>,
     veh_catalog: Res<'w, VehicleCatalog>,
     vehicle_index: Res<'w, VehicleIndex>,
     vehicles: Query<'w, 's, (Entity, &'static mut Vehicle)>,
@@ -5646,8 +5651,10 @@ fn step_launchers_and_uavs(
         {
             let broken = match vehicle_targets.get(&uav.optical_lock_vehicle_id).copied() {
                 Some((tpos, tvel, knocked_out)) if !knocked_out => {
-                    let smoke_blocked =
-                        segment_intersects_smoke_clouds(fw.pos, tpos, &ctx.smoke_clouds.0);
+                    let smoke_blocked = ctx.env_clock.as_deref().map_or_else(
+                        || segment_intersects_smoke_clouds(fw.pos, tpos, &ctx.smoke_clouds.0),
+                        |clk| clk.smoke_optical_depth(&ctx.smoke_clouds, fw.pos, tpos, false) >= 0.45,
+                    );
                     let voxel_blocked =
                         view.as_ref()
                             .zip(ctx.blocks.as_deref())
@@ -6648,7 +6655,10 @@ fn step_launchers_and_uavs(
                     continue;
                 }
                 let sight_pos = v.chassis.pos + DVec3::Y * 1.4;
-                if segment_intersects_smoke_clouds(uav_pos, sight_pos, &ctx.smoke_clouds.0) {
+                if ctx.env_clock.as_deref().map_or_else(
+                    || segment_intersects_smoke_clouds(uav_pos, sight_pos, &ctx.smoke_clouds.0),
+                    |clk| clk.smoke_optical_depth(&ctx.smoke_clouds, uav_pos, sight_pos, false) >= 0.45,
+                ) {
                     continue;
                 }
                 if let (Some(dv), Some(b_ref)) = (view.as_ref(), ctx.blocks.as_deref())

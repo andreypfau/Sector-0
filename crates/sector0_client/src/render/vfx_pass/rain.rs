@@ -316,10 +316,10 @@ pub(super) fn refresh(
         roofs.climate_gen = climate_gen;
     }
     let center = origin.section;
+    let range = if atmosphere.rain_level > 0.02 { 2 } else { 0 };
     roofs
         .tiles
-        .retain(|p, _| p.x.abs_diff(center.x) <= 1 && p.z.abs_diff(center.z) <= 1);
-    let range = if atmosphere.rain_level > 0.02 { 1 } else { 0 };
+        .retain(|p, _| p.x.abs_diff(center.x) <= 2 && p.z.abs_diff(center.z) <= 2);
     for z in center.z - range..=center.z + range {
         for x in center.x - range..=center.x + range {
             let pos = ColumnPos::new(x, z);
@@ -484,6 +484,9 @@ pub(super) fn emit(world: &World, out: &mut ExtractedVfx) {
     if !out.config.sun_rays_and_weather
         || out.rain_level <= 0.02
         || !out.config.resolve().use_hdr_pipeline
+        || world
+            .get_resource::<crate::tactical::artillery::ArtilleryMapState>()
+            .is_some_and(|m| m.open)
     {
         return;
     }

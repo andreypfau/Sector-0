@@ -120,13 +120,8 @@ pub(super) fn grow(
                     4 + byte(24) % 5,
                 )
             }
-            Plant::Turf if byte(0) < 78 => ([a, 16, b], 3 + byte(24) % 7),
-            Plant::Grass if byte(0) < 112 => ([a, 6, a], 4 + byte(24) % 4),
-            Plant::Tall if byte(0) < 166 => ([a, 8, 16 - a], 6 + byte(24) % 6),
-            Plant::Wheat if byte(0) < 192 => (
-                [4 + (byte(8) & 8), 10, 4 + (byte(16) & 8)],
-                5 + byte(24) % 6,
-            ),
+            // Native swaying of real short_grass / tall_grass / wheat handles ground flora cleanly;
+            // skip procedural floating 8x8 cards on turf/grass/wheat to prevent air-hovering blades.
             _ => continue,
         };
         emit(Sprout {
@@ -213,23 +208,17 @@ mod tests {
     }
 
     #[test]
-    fn turf_is_sparse_and_varied_but_existing_crops_only_get_tips() {
-        let mut grass = Vec::new();
-        let mut grain = Vec::new();
-        for x in 0..256 {
-            grow(Plant::Turf, [x, 1, 0], 24, |_| true, |c| grass.push(c));
-            grow(Plant::Wheat, [x, 1, 0], 24, |_| true, |c| grain.push(c));
+    fn turf_and_crops_emit_no_floating_procedural_grass_cards() {
+        let mut cards = Vec::new();
+        for x in 0..128 {
+            for kind in [Plant::Turf, Plant::Grass, Plant::Tall, Plant::Wheat] {
+                let encoded = grow(kind, [x, 1, 0], 24, |_| true, |c| cards.push(c));
+                assert_eq!(encoded & 7, kind as u8);
+            }
         }
-        assert!((25..140).contains(&grass.len()));
-        assert!(grass.iter().any(|c| c.height <= 4));
-        assert!(grass.iter().any(|c| c.height >= 8));
-        assert!(grass.iter().any(|c| c.dry));
-        assert!(grain.len() > 80);
         assert!(
-            grain
-                .iter()
-                .all(|c| c.offset[1] >= 10 && c.offset[1] + c.height <= 20)
+            cards.is_empty(),
+            "procedural floating grass/wheat cards must remain disabled; native swaying handles real flora"
         );
-        assert!(grain.iter().any(|c| c.offset[1] + c.height > 16));
     }
 }

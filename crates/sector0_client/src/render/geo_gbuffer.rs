@@ -3,7 +3,7 @@ mod diagnostics;
 pub use diagnostics::PoseProbe;
 mod cab;
 mod fx;
-mod glazing;
+pub(super) mod glazing;
 pub(crate) use fx::FxSockets;
 mod fall;
 pub(crate) use fall::Bodies as PlayerBodies;

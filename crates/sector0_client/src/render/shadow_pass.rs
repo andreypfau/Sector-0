@@ -341,7 +341,12 @@ impl SkylineQuad {
         let b = (self.b - base).as_vec3();
         let lo = [a.x, a.y, a.z];
         let hi = [b.x, b.y, b.z];
-        dst.extend_from_slice(&[lo, [b.x, b.y, a.z], hi, lo, hi, [a.x, a.y, b.z]]);
+        if self.a.z == self.b.z {
+            // Vertical Z-wall in XY plane (north/south skyline step).
+            dst.extend_from_slice(&[lo, [b.x, a.y, a.z], hi, lo, hi, [a.x, b.y, a.z]]);
+        } else {
+            dst.extend_from_slice(&[lo, [b.x, b.y, a.z], hi, lo, hi, [a.x, a.y, b.z]]);
+        }
     }
 }
 
@@ -387,6 +392,7 @@ fn skyline_column(pos: IVec2, columns: &ColumnStore, blocks: &Blocks) -> Vec<Sky
         return quads;
     };
     let west = columns.get(ColumnPos::new(pos.x - 1, pos.y));
+    let north = columns.get(ColumnPos::new(pos.x, pos.y - 1));
     let surface =
         |col: &mcrs_minecraft_client_world::column::Column, x: u8, z: u8, top: i32, bottom: i32| {
             for sy in (bottom..=top).rev() {
@@ -432,10 +438,28 @@ fn skyline_column(pos: IVec2, columns: &ColumnStore, blocks: &Blocks) -> Vec<Sky
         return quads;
     };
     let west = west.and_then(|col| bounds(col).map(|(top, bottom)| (col, top, bottom)));
+    let north = north.and_then(|col| bounds(col).map(|(top, bottom)| (col, top, bottom)));
+    let mut prev_row: [Option<(i32, bool)>; 16] =
+        std::array::from_fn(|x| north.and_then(|(col, t, b)| surface(col, x as u8, 15, t, b)));
     for z in 0..16 {
         let prev = west.and_then(|(col, top, bottom)| surface(col, 15, z, top, bottom));
         let cells = std::array::from_fn::<_, 16, _>(|x| surface(column, x as u8, z, top, bottom));
         append_skyline_row(&mut quads, pos * 16 + IVec2::Y * i32::from(z), prev, cells);
+        // Emit Z-axis vertical wall skirts between adjacent north/south height steps so distant
+        // structures cast solid shadows under both N/S and E/W sun angles.
+        let wz = pos.y * 16 + i32::from(z);
+        for x in 0..16usize {
+            if let (Some((a, _)), Some((b, _))) = (prev_row[x], cells[x])
+                && a != b
+            {
+                let wx = pos.x * 16 + x as i32;
+                quads.push(SkylineQuad {
+                    a: IVec3::new(wx, a.min(b), wz),
+                    b: IVec3::new(wx + 1, a.max(b), wz),
+                });
+            }
+        }
+        prev_row = cells;
     }
     quads
 }
@@ -455,8 +479,8 @@ struct SkylineCache {
 
 impl SkylineCache {
     fn invalidate(&mut self, pos: IVec2) {
-        // The eastern neighbour holds our shared edge.
-        for p in [pos, pos + IVec2::X] {
+        // The eastern and southern neighbours hold shared X/Z boundary walls.
+        for p in [pos, pos + IVec2::X, pos + IVec2::Y] {
             self.pending |= self.columns.remove(&p).is_some();
         }
     }
@@ -1156,6 +1180,7 @@ fn raster_shadow_atlas(
     queue: Res<RenderQueue>,
     atlas_opt: Option<ResMut<ShadowAtlasGpu>>,
     mut trace_tick: Local<u32>,
+    mut latched_sun_dir: Local<Option<Vec3>>,
     timings: Option<Res<super::gpu_timers::GpuSamples>>,
     mut timer: Local<super::gpu_timers::PassClock>,
     mut ctx: RenderContext,
@@ -1170,7 +1195,15 @@ fn raster_shadow_atlas(
     };
 
     let plan = extracted.config.resolve();
-    let sun_dir = compute_sky_light_dir(sky.as_deref());
+    let raw_sun_dir = compute_sky_light_dir(sky.as_deref());
+    // ~0.2 deg angular deadband prevents continuous sub-texel shadow crawl during slow sky tick drift.
+    let sun_dir = match *latched_sun_dir {
+        Some(prev) if prev.dot(raw_sun_dir) > 0.999_994 => prev,
+        _ => {
+            *latched_sun_dir = Some(raw_sun_dir);
+            raw_sun_dir
+        }
+    };
 
     let cam_off = extracted.focus_relative;
     let section = frame_view.camera_section;

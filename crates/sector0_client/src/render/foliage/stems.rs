@@ -262,7 +262,9 @@ pub(super) fn extract(
         stream.seed = cache.seed;
         stream.dirty = true;
     }
-    for &at in &cache.replaced {
+    // Only drop sections on true SectionDrawn::Forgotten; Upload::Geometry overwrites laid sections
+    // atomically without racing and freezing native stem sway.
+    for &at in &cache.forgotten {
         stream.forget(at);
     }
     for _ in 0..queue.waiting() {

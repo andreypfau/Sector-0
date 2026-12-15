@@ -66,6 +66,119 @@ pub(crate) struct EnvironmentClock {
 }
 
 impl EnvironmentClock {
+    /// Matches client `smoke.rs` radial expansion curve `r(age)`.
+    #[inline]
+    pub(crate) fn effective_radius(radius_m: f32, age_s: f32) -> f32 {
+        radius_m * (0.35 + 0.65 * (1.0 - (-1.6 * age_s.max(0.0)).exp()))
+    }
+
+    /// Integrates optical depth along `[from, to]` against active 8×8×8 smoke volumes
+    /// using the exact same `r(age)` growth curve and thermal mask as the client renderer.
+    pub(crate) fn smoke_optical_depth(
+        &self,
+        raw: &SmokeClouds,
+        from: glam::DVec3,
+        to: glam::DVec3,
+        thermal: bool,
+    ) -> f32 {
+        let seg = to - from;
+        let len = seg.length();
+        if !len.is_finite() || len <= 1e-4 {
+            return 0.0;
+        }
+        let dir = seg / len;
+        let mut tau = 0.0_f32;
+        for c in raw.0.iter().take(MAX_ENVIRONMENT_CLOUDS) {
+            if c.remaining_s <= 0.0 || !c.center.is_finite() || c.radius_m <= 0.0 {
+                continue;
+            }
+            if thermal && !c.blocks_thermal {
+                continue;
+            }
+            let age_s = f32::from(self.ages.get(&c.cloud_id).copied().unwrap_or(20)) * 0.05;
+            let r = f64::from(Self::effective_radius(c.radius_m, age_s));
+            let to_c = c.center - from;
+            let mid = to_c.dot(dir);
+            let lat = to_c - dir * mid;
+            let chord = r * r - lat.length_squared();
+            if chord <= 0.0 {
+                continue;
+            }
+            let half = chord.sqrt();
+            let t0 = (mid - half).max(0.0);
+            let t1 = (mid + half).min(len);
+            if t1 <= t0 {
+                continue;
+            }
+            let weight = (age_s * 3.0).min(1.0) * (c.remaining_s * 1.6).clamp(0.0, 1.0);
+            let step = (t1 - t0) / 6.0;
+            let vol = self.fields.get(&c.cloud_id);
+            for j in 0..6 {
+                let p = from + dir * (t0 + (j as f64 + 0.5) * step);
+                let norm_r = ((p - c.center).length() / r) as f32;
+                let falloff = (1.0 - ((norm_r - 0.37) / 0.50).clamp(0.0, 1.0)).powi(2);
+                let mask = vol.map_or(1.0, |v| v.sample_density(c.center, c.radius_m, p));
+                tau += weight * falloff * mask * step as f32 * 0.85;
+            }
+        }
+        tau
+    }
+
+    /// Returns the earliest distance along `(origin, dir)` up to `max_dist` where smoke reaches
+    /// opaque LRF/designator optical density (`tau >= 0.35`).
+    pub(crate) fn first_smoke_hit(
+        &self,
+        raw: &SmokeClouds,
+        origin: glam::DVec3,
+        dir: glam::DVec3,
+        max_dist: f64,
+        thermal: bool,
+    ) -> Option<f64> {
+        let mut best: Option<f64> = None;
+        for c in raw.0.iter().take(MAX_ENVIRONMENT_CLOUDS) {
+            if c.remaining_s <= 0.0 || !c.center.is_finite() || c.radius_m <= 0.0 {
+                continue;
+            }
+            if thermal && !c.blocks_thermal {
+                continue;
+            }
+            let age_s = f32::from(self.ages.get(&c.cloud_id).copied().unwrap_or(20)) * 0.05;
+            let r = f64::from(Self::effective_radius(c.radius_m, age_s));
+            let oc = c.center - origin;
+            let mid = oc.dot(dir);
+            if mid < -r {
+                continue;
+            }
+            let lat = oc - dir * mid;
+            let chord = r * r - lat.length_squared();
+            if chord <= 0.0 {
+                continue;
+            }
+            let half = chord.sqrt();
+            let t0 = (mid - half).max(0.0);
+            let t1 = (mid + half).min(max_dist);
+            if t1 <= t0 {
+                continue;
+            }
+            let vol = self.fields.get(&c.cloud_id);
+            let step = (t1 - t0) / 6.0;
+            let mut local_tau = 0.0_f32;
+            for j in 0..6 {
+                let at = t0 + (j as f64 + 0.5) * step;
+                let p = origin + dir * at;
+                let mask = vol.map_or(1.0, |v| v.sample_density(c.center, c.radius_m, p));
+                local_tau += mask * step as f32 * 0.65;
+                if local_tau >= 0.35 {
+                    if best.is_none_or(|b| at < b) {
+                        best = Some(at);
+                    }
+                    break;
+                }
+            }
+        }
+        best
+    }
+
     fn advance(&mut self, raw: &SmokeClouds) {
         self.tick = self.tick.wrapping_add(1);
         let before = self.ages.len();
@@ -102,11 +215,11 @@ impl EnvironmentClock {
                 .fields
                 .entry(c.cloud_id)
                 .or_insert_with(|| Volume::new(c.center));
-            v.recover();
+            changed |= v.recover();
             // Phase the small neighbourhood queries so a whole group does not
             // keep refreshing on the same tick.
             if age == 1 || self.tick.wrapping_add(c.cloud_id).is_multiple_of(6) {
-                v.terrain(c.center, c.radius_m, &mut solid);
+                changed |= v.terrain(c.center, c.radius_m, &mut solid);
             }
             for &ripple in ripples {
                 changed |= v.imprint(c.center, c.radius_m, ripple);
@@ -278,6 +391,24 @@ mod tests {
         let snapshot = clock.snapshot(&raw, 9, 123);
         assert_eq!(snapshot.clouds[0].age_ticks, 2);
         assert!((snapshot.clouds[0].event.duration_s - 10.).abs() < 1e-5);
+        // Solid wall blocks smoke propagation into the behind-wall half, reducing optical depth there.
+        clock.refresh(&raw, |p| p.x == 3, &[], false);
+        let front_tau = clock.smoke_optical_depth(
+            &raw,
+            DVec3::new(1.5, 3., 0.),
+            DVec3::new(1.5, 3., 8.),
+            false,
+        );
+        let behind_wall_tau = clock.smoke_optical_depth(
+            &raw,
+            DVec3::new(3.6, 3., 0.),
+            DVec3::new(3.6, 3., 8.),
+            false,
+        );
+        assert!(
+            front_tau > 0.04 && behind_wall_tau < 1e-5,
+            "smoke LOS must respect wall-occluded 8x8x8 volume: front={front_tau} behind={behind_wall_tau}"
+        );
         assert_eq!(snapshot.clouds[0].event.center, [2., 3., 4.]);
         assert_eq!(
             sector0_protocol::codec::environment::decode(&encode(&snapshot).unwrap()).unwrap(),

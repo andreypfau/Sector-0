@@ -109,7 +109,7 @@ pub(super) fn pipeline(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn draw(
+pub(in crate::render) fn draw(
     depth: Option<Res<super::super::depth_copy::Sector0DepthCopy>>,
     env: Option<Res<ExtractedHdrEnv>>,
     hdr: Option<Res<Sector0HdrTarget>>,

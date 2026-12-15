@@ -203,10 +203,24 @@ impl Sector0VfxPool {
         if self.cloud_stamp == stamp {
             return;
         }
-        self.smoke_clouds.clear();
         if let Some(frame) = snapshot {
-            self.smoke_clouds
-                .extend(frame.clouds.iter().map(ActiveSmokeCloud::from_snapshot));
+            // Reconcile existing clouds in-place by cloud_id to avoid 5 Hz visual stutter
+            // while restoring cleanly on reconnect / join.
+            let mut prev = std::mem::take(&mut self.smoke_clouds);
+            for cloud in &frame.clouds {
+                if let Some(idx) = prev
+                    .iter()
+                    .position(|c| c.cloud_id() == cloud.event.cloud_id)
+                {
+                    let mut existing = prev.swap_remove(idx);
+                    existing.reconcile(cloud);
+                    self.smoke_clouds.push(existing);
+                } else {
+                    self.smoke_clouds.push(ActiveSmokeCloud::from_snapshot(cloud));
+                }
+            }
+        } else {
+            self.smoke_clouds.clear();
         }
         self.cloud_stamp = stamp;
     }

@@ -3052,11 +3052,13 @@ pub fn sync_uav_render_fx(
         *owned_uav_fx = true;
     } else if *owned_uav_fx {
         render_cfg.uav_signal_noise = 0.0;
-        if !vehicle_ctrl.is_seated() {
+        if !(vehicle_ctrl.is_seated() && vehicle_ctrl.first_person_optics) {
             render_cfg.optics = OpticsMode::None;
-            if let Some(vis) = hud_vis.as_mut() {
-                vis.set_if_neq(HudVisibility::Shown);
-            }
+        }
+        if !vehicle_ctrl.is_seated()
+            && let Some(vis) = hud_vis.as_mut()
+        {
+            vis.set_if_neq(HudVisibility::Shown);
         }
         *owned_uav_fx = false;
     }

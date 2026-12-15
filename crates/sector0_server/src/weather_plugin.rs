@@ -1,6 +1,6 @@
 use bevy_app::{App, Plugin, Update};
 use bevy_ecs::message::MessageWriter;
-use bevy_ecs::prelude::{Added, Query, Res, Resource, With};
+use bevy_ecs::prelude::{Added, Query, Res, ResMut, Resource, With};
 use bevy_math::DVec3;
 use bytes::{BufMut, Bytes, BytesMut};
 use mcrs_minecraft_engine_shared::{OutboundPlayerPacket, PacketPayload, to};
@@ -39,6 +39,8 @@ impl WeatherMode {
 pub struct ServerWeatherState {
     mode: WeatherMode,
     next_lightning_seq: u32,
+    auto_lightning_cooldown_s: f32,
+    lightning_rng: u64,
 }
 
 impl Default for ServerWeatherState {
@@ -46,6 +48,8 @@ impl Default for ServerWeatherState {
         Self {
             mode: WeatherMode::Clear,
             next_lightning_seq: 1,
+            auto_lightning_cooldown_s: 4.5,
+            lightning_rng: 0x5E00_7A1B_C3D9_1047,
         }
     }
 }
@@ -71,6 +75,17 @@ impl ServerWeatherState {
 
     pub fn set_mode(&mut self, mode: WeatherMode) {
         self.mode = mode;
+        if mode == WeatherMode::Thunder {
+            self.auto_lightning_cooldown_s = 3.5;
+        }
+    }
+
+    fn next_rand_unit(&mut self) -> f64 {
+        self.lightning_rng = self
+            .lightning_rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((self.lightning_rng >> 11) as f64) / ((1u64 << 53) as f64)
     }
 
     pub fn build_sync_events(&self) -> [GameEventKind; 3] {
@@ -166,6 +181,41 @@ fn sync_weather_to_joined_players(
     }
 }
 
+fn tick_thunder_lightning(
+    mut state: ResMut<ServerWeatherState>,
+    players: Query<(&Owner, &mcrs_minecraft_engine_world::entity::physics::Transform), With<Player>>,
+    mut packets: MessageWriter<OutboundPlayerPacket>,
+) {
+    if state.mode() != WeatherMode::Thunder {
+        return;
+    }
+    let list: Vec<(PlayerSession, DVec3)> = players
+        .iter()
+        .map(|(o, tf)| (o.0, DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z)))
+        .collect();
+    if list.is_empty() {
+        return;
+    }
+    state.auto_lightning_cooldown_s -= 0.05;
+    if state.auto_lightning_cooldown_s > 0.0 {
+        return;
+    }
+    // Schedule next automatic strike 6.5..12.0 s later.
+    let next_cd = 6.5 + (state.next_rand_unit() as f32) * 5.5;
+    state.auto_lightning_cooldown_s = next_cd;
+    let pick = ((state.next_rand_unit() * list.len() as f64) as usize).min(list.len() - 1);
+    let anchor = list[pick].1;
+    let angle = state.next_rand_unit() * std::f64::consts::TAU;
+    let dist = 28.0 + state.next_rand_unit() * 110.0;
+    let strike_pos = DVec3::new(
+        anchor.x + angle.cos() * dist,
+        anchor.y,
+        anchor.z + angle.sin() * dist,
+    );
+    let sessions: Vec<PlayerSession> = list.iter().map(|(s, _)| *s).collect();
+    broadcast_lightning_strike(&mut state, strike_pos, &sessions, &mut packets);
+}
+
 #[derive(Clone, Default)]
 pub struct Sector0WeatherPlugin;
 
@@ -174,6 +224,7 @@ impl Plugin for Sector0WeatherPlugin {
         add_dimension_scoped_plugin(app, self.clone(), |sub_app| {
             sub_app.init_resource::<ServerWeatherState>();
             sub_app.add_systems(Update, sync_weather_to_joined_players);
+            sub_app.add_systems(bevy_app::FixedUpdate, tick_thunder_lightning);
         });
     }
 }

@@ -40,6 +40,25 @@ impl ActiveSmokeCloud {
         }
     }
 
+    /// Reconciles an existing local cloud in-place against a new server snapshot without
+    /// snapping age backwards or causing 5 Hz visual stutter.
+    pub(super) fn reconcile(&mut self, c: &sector0_protocol::EnvironmentCloud) {
+        let snap_age = f32::from(c.age_ticks) * 0.05;
+        self.event = c.event.clone();
+        // Smoothly pull continuous age toward authoritative server age (snap only on large jumps).
+        if (self.age - snap_age).abs() > 0.35 {
+            self.age = snap_age;
+        } else {
+            self.age += (snap_age - self.age) * 0.35;
+        }
+        self.anchor_age = snap_age;
+        self.density = c.density.as_deref().copied().map(Arc::new);
+    }
+
+    pub(super) fn cloud_id(&self) -> u32 {
+        self.event.cloud_id
+    }
+
     fn append_mask(&self, out: &mut Vec<u8>) -> bool {
         if let Some(grid) = self.density.as_deref() {
             out.extend_from_slice(grid);
@@ -123,6 +142,9 @@ struct Uniform {
     inverse: [[f32; 4]; 4],
     eye: [f32; 4],
     info: [f32; 4],
+    sun_dir: [f32; 4],
+    sun_col: [f32; 4],
+    fog_col: [f32; 4],
     clouds: [Layer; LIMIT],
 }
 
@@ -131,6 +153,8 @@ struct Frame {
     clouds: Vec<ActiveSmokeCloud>,
     mask: Vec<u8>,
     wind_time: f64,
+    rain_level: f32,
+    blizzard_haze: f32,
     cfg: Sector0RenderConfig,
 }
 
@@ -175,6 +199,13 @@ fn extract(main: Res<MainWorld>, mut frame: ResMut<Frame>) {
     }
     if let Some(cfg) = main.get_resource::<Sector0RenderConfig>() {
         frame.cfg = *cfg;
+    }
+    if let Some(atm) = main.get_resource::<super::atmosphere::Sector0AtmosphereState>() {
+        frame.rain_level = atm.rain_level;
+        frame.blizzard_haze = atm.blizzard_haze;
+    } else {
+        frame.rain_level = 0.0;
+        frame.blizzard_haze = 0.0;
     }
 }
 
@@ -349,6 +380,24 @@ fn draw(
         _ => 0.,
     };
     u.info = [count as f32, day, if use_hdr { 1. } else { 0. }, detail];
+    let sun_v = sky
+        .as_deref()
+        .map_or(Vec3::new(0.45, 0.82, 0.35), |s| {
+            let angle = s.uniform.angles[0];
+            Vec3::new(angle.sin(), angle.cos().max(0.18), 0.32).normalize()
+        });
+    let rain_dim = 1.0 - 0.32 * frame.rain_level.clamp(0.0, 1.0);
+    let base_tint = if use_hdr {
+        Vec3::new(0.68, 0.69, 0.70)
+    } else {
+        Vec3::new(0.56, 0.57, 0.58)
+    };
+    let lit_col = base_tint * rain_dim;
+    let fog_tint = Vec3::new(0.52, 0.56, 0.62) * (0.18 + 0.82 * day) * rain_dim;
+    let fog_density = 0.0028 + 0.006 * frame.rain_level + 0.014 * frame.blizzard_haze;
+    u.sun_dir = [sun_v.x, sun_v.y, sun_v.z, (frame.wind_time % 3600.0) as f32];
+    u.sun_col = [lit_col.x, lit_col.y, lit_col.z, (0.75 + 0.25 * day) * rain_dim];
+    u.fog_col = [fog_tint.x, fog_tint.y, fog_tint.z, fog_density];
     let target = view.into_inner();
     let (attachment, format) = if use_hdr {
         let Some(hdr) = hdr.as_deref() else {
@@ -533,7 +582,7 @@ mod tests {
             front::wgsl,
             valid::{Capabilities, ValidationFlags, Validator},
         };
-        assert_eq!(size_of::<Uniform>(), 96 + 32 * LIMIT);
+        assert_eq!(size_of::<Uniform>(), 144 + 32 * LIMIT);
         let module =
             wgsl::parse_str(SHADER).unwrap_or_else(|e| panic!("{}", e.emit_to_string(SHADER)));
         Validator::new(ValidationFlags::all(), Capabilities::all())

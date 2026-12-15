@@ -284,7 +284,12 @@ impl Cabins {
             if frame.hidden_1p_vehicle_id == Some(row.rider.vehicle_id) {
                 continue;
             }
-            let (block, sky) = super::sample_voxel_light(main.get_resource(), row.pos);
+            let seat_pos = [
+                row.pos[0],
+                row.pos[1] + f64::from(row.rider.eye_y.max(1.2)),
+                row.pos[2],
+            ];
+            let (block, sky) = super::sample_voxel_light(main.get_resource(), seat_pos);
             row.draw(
                 id,
                 first && local_id == Some(id),

@@ -118,7 +118,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let ndm = max(dot(n, mdir), 0.0) * 0.72 + 0.28;
             flash_lit = base * vec3<f32>(1.18, 0.72, 0.28) * ndm * u.muzzle_light.w * 0.92;
         }
-        return vec4<f32>(shaded + flash_lit + base * u.tint_emissive.w, 4.0);
+        let vm_alpha = select(4.0, 6.0, u.flags.w > 1.5);
+        return vec4<f32>(shaded + flash_lit + base * u.tint_emissive.w, vm_alpha);
     }
 
     // Retain the original forward and sensor response.
@@ -131,8 +132,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         flash_lit = albedo * vec3<f32>(1.15, 0.70, 0.28) * ndm * u.muzzle_light.w * 0.78;
     }
     let emissive = albedo * u.tint_emissive.w;
-    // Tag alpha = 4.0 in unclamped Rgba16Float HDR target so post_final skips world fog/godrays/refraction on 1P viewmodel.
-    return vec4<f32>(lit + flash_lit + emissive, 4.0);
+    let vm_alpha = select(4.0, 6.0, u.flags.w > 1.5);
+    // Tag alpha = 4.0 (field) or 6.0 (UI radio/bench) in HDR target so post_final matches world exposure on field items.
+    return vec4<f32>(lit + flash_lit + emissive, vm_alpha);
 }
 
 @vertex

@@ -323,11 +323,12 @@ impl Display {
             let base = b.verts.len();
             self.dashboard(b, cab.style);
             transform(b, base, |v| layout.screen(v));
-            if t < 1.
+            if t < 0.99
                 && let Some(vertices) = b.verts.get_mut(base..)
             {
+                let fade = (t * 2.2).clamp(0.0, 1.0);
                 for vertex in vertices {
-                    vertex.color[3] *= 0.35 + t * 0.65;
+                    vertex.color[3] *= fade;
                 }
             }
         } else if let Some(model) = self.model.as_deref() {

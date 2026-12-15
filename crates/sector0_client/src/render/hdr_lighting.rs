@@ -225,7 +225,11 @@ impl Plugin for Sector0HdrLightingPlugin {
     }
 }
 
-fn extract_hdr_env(main: Res<MainWorld>, mut extracted: ResMut<ExtractedHdrEnv>) {
+fn extract_hdr_env(
+    main: Res<MainWorld>,
+    mut extracted: ResMut<ExtractedHdrEnv>,
+    mut smooth_pane_rain: Local<f32>,
+) {
     extracted.world_shown = main
         .get_resource::<mcrs_minecraft_gui_screen::WorldShown>()
         .is_none_or(|w| *w == mcrs_minecraft_gui_screen::WorldShown::Shown);
@@ -249,9 +253,20 @@ fn extract_hdr_env(main: Res<MainWorld>, mut extracted: ResMut<ExtractedHdrEnv>)
         extracted.read_atmosphere(atm);
     }
     extracted.cab = cabin::extract(&main, &extracted);
-    if extracted.cab.is_some() && super::vfx_pass::rain::camera_sheltered(&main) {
-        extracted.pane_rain = 0.;
+    let dt = main.get_resource::<Time>().map_or(0.016, Time::delta_secs).clamp(0.0, 0.25);
+    let target_pane = if !extracted.config.sun_rays_and_weather
+        || (extracted.cab.is_some() && super::vfx_pass::rain::camera_sheltered(&main))
+    {
+        0.0
+    } else {
+        extracted.pane_rain
+    };
+    let rate = if target_pane > *smooth_pane_rain { 2.8 } else { 0.55 };
+    *smooth_pane_rain += (target_pane - *smooth_pane_rain) * (1.0 - (-dt * rate).exp());
+    if *smooth_pane_rain < 0.002 && target_pane == 0.0 {
+        *smooth_pane_rain = 0.0;
     }
+    extracted.pane_rain = *smooth_pane_rain;
     if let Some(origin) = main.get_resource::<CameraOrigin>() {
         extracted.cam_world_y = (origin.section.y * 16) as f32 + origin.offset.y;
     }

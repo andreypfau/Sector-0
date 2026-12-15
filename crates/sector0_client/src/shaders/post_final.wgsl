@@ -281,14 +281,21 @@ fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-// Linear HDR input. The first-person pass marks opaque pixels with alpha 4.
-// Keep them out of the landscape exposure and the corner darkening.
-fn field_tonemap(rgb: vec3<f32>, uv: vec2<f32>, foreground: bool) -> vec3<f32> {
+// Linear HDR input. First-person field items write alpha 4.0 (world exposure parity without vignette);
+// diegetic UI viewmodels (radio/bench) write alpha 6.0 (clean UI tone).
+fn field_tonemap(rgb: vec3<f32>, uv: vec2<f32>, fg_mode: u32) -> vec3<f32> {
     let luma_weights = vec3<f32>(0.2126, 0.7152, 0.0722);
     let day = smoothstep(0.0, 0.78, u.camera_world_y_time.w);
     let rain = clamp(u.weather_combat.x, 0.0, 1.0);
-    if (foreground) {
+    if (fg_mode == 2u) {
         let lit = aces_tonemap(rgb);
+        let neutral = 1.0 - smoothstep(0.03, 0.14, max(lit.r, max(lit.g, lit.b)) - min(lit.r, min(lit.g, lit.b)));
+        return mix(vec3<f32>(dot(lit, luma_weights)), lit, 0.86 - 0.23 * neutral * day);
+    }
+    if (fg_mode == 1u) {
+        // Match surrounding world exposure (day/night + rain) without corner vignetting.
+        let exposure = mix(0.64, 0.72, day) - 0.06 * rain * day;
+        let lit = aces_tonemap(rgb * exposure);
         let neutral = 1.0 - smoothstep(0.03, 0.14, max(lit.r, max(lit.g, lit.b)) - min(lit.r, min(lit.g, lit.b)));
         return mix(vec3<f32>(dot(lit, luma_weights)), lit, 0.86 - 0.23 * neutral * day);
     }
@@ -526,7 +533,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // The map stays evenly lit. The camera has its own lens falloff below.
         let aerial = strategic_map || u.feed.x > 0.5;
         let grade_uv = select(in.uv, vec2<f32>(0.5), aerial);
-        color = field_tonemap(max(color, vec3<f32>(0.0)), grade_uv, !aerial && raw_scene_a >= 2.0);
+        let fg_mode = select(0u, select(1u, 2u, raw_scene_a >= 5.0), !aerial && raw_scene_a >= 2.0);
+        color = field_tonemap(max(color, vec3<f32>(0.0)), grade_uv, fg_mode);
     } else {
         color = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
     }

@@ -25,9 +25,9 @@ fn feed_uv(uv: vec2<f32>, px: vec2<f32>) -> vec2<f32> {
         p.x += (feed_hash(vec2<f32>(row, floor(t * 36.0))) - 0.5) * loss * (0.010 + 0.068 * tear);
         p.y = fract(p.y + fract(t * 0.75) * max(loss - 0.65, 0.0) * 0.36);
     }
-    // At full digital signal use native UVs. Coarse snapping aliases moving
-    // shadow edges even with a perfectly stable world-space shadow atlas.
-    let digital = select(0.64 + 0.24 * loss, 0.88 * smoothstep(0.03, 0.90, loss), u.optics_flags.x == 0u);
+    // At full digital signal (including FLIR/NVG) use native UVs; coarse snapping only kicks in
+    // as signal loss degrades so clean digital camera feeds never alias moving shadow edges.
+    let digital = 0.88 * smoothstep(0.03, 0.90, loss);
     let strength = select(digital, 0.52 + 0.36 * loss, analog);
     p = mix(p, (floor(p * grid) + 0.5) / grid, strength);
     if (!analog && loss > 0.14) {

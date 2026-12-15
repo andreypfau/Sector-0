@@ -43,6 +43,26 @@ impl Volume {
         self.combined.as_deref()
     }
 
+    /// Sample normalized density `[0..1]` at `world_pos` matching the GPU 8×8×8 lattice.
+    pub(super) fn sample_density(&self, origin: DVec3, radius: f32, world_pos: DVec3) -> f32 {
+        let Some(grid) = self.combined.as_deref() else {
+            return 1.0;
+        };
+        if !radius.is_finite() || radius <= 1e-4 {
+            return 0.0;
+        }
+        let rel = (world_pos - origin) / f64::from(radius);
+        let to_idx = |v: f64| -> usize {
+            ((v * 0.5 + 0.5) * SIDE as f64)
+                .floor()
+                .clamp(0.0, (SIDE - 1) as f64) as usize
+        };
+        let x = to_idx(rel.x);
+        let y = to_idx(rel.y);
+        let z = to_idx(rel.z);
+        f32::from(grid[x + SIDE * (y + SIDE * z)]) / 255.0
+    }
+
     fn compose(&mut self) {
         let map = self.combined.get_or_insert_with(|| Box::new([255; N]));
         let mut implicit = true;
@@ -69,9 +89,13 @@ impl Volume {
         origin: DVec3,
         radius: f32,
         mut solid: impl FnMut(IVec3) -> bool,
-    ) {
+    ) -> bool {
         if !origin.is_finite() || !self.source.is_finite() || !radius.is_finite() || radius <= 0. {
-            return;
+            return false;
+        }
+        // Track drifting cloud centers so wind-carried clouds don't stay permanently occluded by old walls.
+        if !solid(origin.floor().as_ivec3()) {
+            self.source = origin;
         }
         let mut changed = false;
         for (i, dst) in self.air.iter_mut().enumerate() {
@@ -87,17 +111,25 @@ impl Volume {
         if changed {
             self.compose();
         }
+        changed
     }
 
-    pub(super) fn recover(&mut self) {
+    pub(super) fn recover(&mut self) -> bool {
         if !self.recovering {
-            return;
+            return false;
         }
+        let mut changed = false;
         for (brief, broad) in self.brief.iter_mut().zip(self.broad.iter_mut()) {
-            *brief = brief.saturating_sub(19);
-            *broad = broad.saturating_sub(7);
+            let nb = brief.saturating_sub(19);
+            let nw = broad.saturating_sub(7);
+            changed |= nb != *brief || nw != *broad;
+            *brief = nb;
+            *broad = nw;
         }
-        self.compose();
+        if changed {
+            self.compose();
+        }
+        changed
     }
 
     pub(super) fn imprint(&mut self, origin: DVec3, radius: f32, ripple: Ripple) -> bool {
