@@ -344,20 +344,22 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         discard;
     }
 
-    // Soft linear-distance depth fade against opaque geometry (continuous at horizon where scene_d == 0).
-    let dims = vec2<i32>(i32(u.viewport.x), i32(u.viewport.y));
-    let px = clamp(vec2<i32>(in.clip_pos.xy), vec2<i32>(0), dims - vec2<i32>(1));
-    let scene_d = textureLoad(depth_tex, px, 0);
+    // Soft linear-distance depth fade against opaque geometry (skip depth fetch for hard weather/sparks).
     var soft = 1.0;
-    if (scene_d > 0.000001 && in.info.w > 0.01) {
-        let suv = in.clip_pos.xy / max(u.viewport.xy, vec2<f32>(1.0));
-        let sndc = vec2<f32>(suv.x * 2.0 - 1.0, (1.0 - suv.y) * 2.0 - 1.0);
-        let sp = u.relative_from_clip * vec4<f32>(sndc, scene_d, 1.0);
-        let scene_rel = sp.xyz / max(abs(sp.w), 1e-5) * sign(sp.w);
-        let scene_dist = length(scene_rel - u.cam_pos_time.xyz);
-        let part_dist = length(in.world_rel - u.cam_pos_time.xyz);
-        let sep_m = max(scene_dist - part_dist, 0.0);
-        soft = smoothstep(0.0, max(in.info.w, 0.25), sep_m);
+    if (in.info.w > 0.01) {
+        let dims = vec2<i32>(i32(u.viewport.x), i32(u.viewport.y));
+        let px = clamp(vec2<i32>(in.clip_pos.xy), vec2<i32>(0), dims - vec2<i32>(1));
+        let scene_d = textureLoad(depth_tex, px, 0);
+        if (scene_d > 0.000001) {
+            let suv = in.clip_pos.xy / max(u.viewport.xy, vec2<f32>(1.0));
+            let sndc = vec2<f32>(suv.x * 2.0 - 1.0, (1.0 - suv.y) * 2.0 - 1.0);
+            let sp = u.relative_from_clip * vec4<f32>(sndc, scene_d, 1.0);
+            let scene_rel = sp.xyz / max(abs(sp.w), 1e-5) * sign(sp.w);
+            let scene_dist = length(scene_rel - u.cam_pos_time.xyz);
+            let part_dist = length(in.world_rel - u.cam_pos_time.xyz);
+            let sep_m = max(scene_dist - part_dist, 0.0);
+            soft = smoothstep(0.0, max(in.info.w, 0.25), sep_m);
+        }
     }
 
     let alpha = clamp(shape * in.color_alpha.w * soft, 0.0, 1.0);

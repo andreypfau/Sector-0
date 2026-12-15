@@ -1439,6 +1439,7 @@ pub(crate) struct ExtractedVfx {
     rain_level: f32,
     thunder_level: f32,
     combat_haze: f32,
+    blizzard_haze: f32,
 }
 
 #[derive(Resource)]
@@ -1697,7 +1698,9 @@ fn consume_server_vfx_events(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn step_vfx_pool(
+    mut ended: MessageReader<mcrs_minecraft_network::client::ConnectionEnded>,
     time: Res<Time>,
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
@@ -1708,6 +1711,13 @@ fn step_vfx_pool(
     mut lights: Option<ResMut<Sector0DynamicLights>>,
     mut pool: ResMut<Sector0VfxPool>,
 ) {
+    if ended.read().next().is_some() {
+        pool.particles.clear();
+        pool.smoke_clouds.clear();
+        pool.bore_wisps.clear();
+        pool.vehicle_tracks.clear();
+        pool.shooter_heat.clear();
+    }
     let dt = time.delta_secs().clamp(0.0, 0.15);
     let (atm_wetness, atm_rain, atm_snow) = atm
         .as_deref()
@@ -2470,6 +2480,7 @@ fn extract_vfx(main: Res<MainWorld>, mut extracted: ResMut<ExtractedVfx>) {
         extracted.rain_level = atm.rain_level;
         extracted.thunder_level = atm.thunder_level;
         extracted.combat_haze = atm.combat_haze;
+        extracted.blizzard_haze = atm.blizzard_haze;
     }
     if let Some(time) = main.get_resource::<Time>() {
         extracted.time_sec = time.elapsed_secs();
@@ -2666,6 +2677,7 @@ pub(crate) fn run_vfx_pass(
         frame_view.camera_offset.z,
     );
     let mut opaque_parts: Vec<ParticleInstanceGpu> = Vec::new();
+    let mut weather_parts: Vec<ParticleInstanceGpu> = Vec::new();
     let mut smoke_parts: Vec<(f32, ParticleInstanceGpu)> = Vec::new();
     let mut additive_parts: Vec<ParticleInstanceGpu> = Vec::new();
 
@@ -2805,11 +2817,11 @@ pub(crate) fn run_vfx_pass(
         };
         match p.kind {
             ParticleKind::VoxelClod => opaque_parts.push(inst),
-            ParticleKind::Smoke
-            | ParticleKind::Rain
+            ParticleKind::Smoke => smoke_parts.push((rel.distance_squared(cam_off), inst)),
+            ParticleKind::Rain
             | ParticleKind::Ripple
             | ParticleKind::Splash
-            | ParticleKind::Snow => smoke_parts.push((rel.distance_squared(cam_off), inst)),
+            | ParticleKind::Snow => weather_parts.push(inst),
             ParticleKind::Fireball
             | ParticleKind::ShockRing
             | ParticleKind::Spark
@@ -2818,11 +2830,13 @@ pub(crate) fn run_vfx_pass(
             | ParticleKind::Lightning => additive_parts.push(inst),
         }
     }
-    // Sort translucent smoke strictly back-to-front for clean depth layering.
-    smoke_parts.sort_by(|a, b| b.0.total_cmp(&a.0));
+    // Sort ONLY translucent smoke puffs (~<200); keep up to 16k rain/snow/splash particles unsorted.
+    if smoke_parts.len() > 1 {
+        smoke_parts.sort_by(|a, b| b.0.total_cmp(&a.0));
+    }
 
     let opaque_count = opaque_parts.len() as u32;
-    let smoke_count = smoke_parts.len() as u32;
+    let smoke_count = (weather_parts.len() + smoke_parts.len()) as u32;
     let additive_count = additive_parts.len() as u32;
     let total = opaque_count + smoke_count + additive_count;
     if total == 0 {
@@ -2831,6 +2845,7 @@ pub(crate) fn run_vfx_pass(
 
     let mut flat: Vec<ParticleInstanceGpu> = Vec::with_capacity(total as usize);
     flat.extend(opaque_parts);
+    flat.extend(weather_parts);
     flat.extend(smoke_parts.into_iter().map(|(_, g)| g));
     flat.extend(additive_parts);
     queue.write_buffer(&pipe.instances_buf, 0, bytemuck::cast_slice(&flat));
@@ -2863,7 +2878,12 @@ pub(crate) fn run_vfx_pass(
         [0.52, 0.68, 0.86]
     };
     let fog_density = if plan.enable_atmosphere && extracted.config.optics == OpticsMode::None {
-        0.0032 * (1.0 + extracted.rain_level * 1.4 + extracted.combat_haze * 1.8) * 0.72
+        0.0032
+            * (1.0
+                + extracted.rain_level * 1.4
+                + extracted.combat_haze * 1.8
+                + extracted.blizzard_haze * 3.2)
+            * 0.72
     } else {
         0.0
     };

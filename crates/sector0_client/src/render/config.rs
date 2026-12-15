@@ -194,7 +194,7 @@ impl Sector0RenderConfig {
                 use_tiled_culling: false,
                 enable_godrays: false,
                 enable_water_pass: false,
-                enable_bloom: !optics_active,
+                enable_bloom: false,
                 enable_atmosphere: self.sun_rays_and_weather && !optics_active,
                 enable_decals: true,
                 enable_vfx: true,

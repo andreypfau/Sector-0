@@ -9,6 +9,7 @@ struct Scene {
     sun_dir: vec4<f32>,  // .xyz = world sun direction, .w = time_sec
     sun_col: vec4<f32>,  // .xyz = lit smoke color, .w = sky ambient
     fog_col: vec4<f32>,  // .xyz = horizon fog color, .w = fog density
+    viewport: vec4<f32>, // .xy = smoke RT size, .zw = full-res depth size
     clouds: array<Layer, 48>,
 }
 @group(0) @binding(0) var<uniform> u: Scene;
@@ -68,10 +69,16 @@ fn vs(@builtin(vertex_index) n: u32) -> @builtin(position) vec4<f32> {
 @fragment
 fn fs(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> {
     let dims = vec2<f32>(textureDimensions(depth_tex));
-    let uv = pixel.xy / dims;
+    let out_dims = max(u.viewport.xy, vec2<f32>(1.0));
+    let uv = pixel.xy / out_dims;
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    let depth_px = clamp(vec2<i32>(pixel.xy), vec2<i32>(0), vec2<i32>(dims) - vec2<i32>(1));
-    let z = textureLoad(depth_tex, depth_px, 0);
+    // Sample two opposite corners of the 2x2 full-res depth footprint; max() in reverse-Z
+    // selects the nearest foreground occluder so half-res smoke never bleeds over wall edges.
+    let max_px = vec2<i32>(dims) - vec2<i32>(1);
+    let base_px = vec2<i32>(uv * dims);
+    let dp0 = clamp(base_px, vec2<i32>(0), max_px);
+    let dp1 = clamp(base_px + vec2<i32>(1, 1), vec2<i32>(0), max_px);
+    let z = max(textureLoad(depth_tex, dp0, 0), textureLoad(depth_tex, dp1, 0));
     let h = u.inverse * vec4<f32>(ndc, max(z, 0.00001), 1.0);
     let ray = h.xyz / h.w - u.eye.xyz;
     let limit = select(length(ray), 10000.0, z <= 0.000001);
@@ -163,6 +170,9 @@ fn fs(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> {
     }
 
     let alpha = 1.0 - transmittance;
-    if alpha < 0.002 { discard; }
-    return vec4<f32>(accum_rgb / alpha, alpha);
+    if alpha < 0.002 {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    // Premultiplied alpha keeps bilinear half-res upsampling free of dark halo seams.
+    return vec4<f32>(accum_rgb, alpha);
 }

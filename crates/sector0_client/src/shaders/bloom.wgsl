@@ -21,15 +21,29 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
     return out;
 }
 
-@fragment
-fn fs_extract(in: VsOut) -> @location(0) vec4<f32> {
-    let c = textureSampleLevel(src_tex, linear_sampler, in.uv, 0.0).rgb;
+fn extract_sample(uv: vec2<f32>) -> vec3<f32> {
+    let c = textureSampleLevel(src_tex, linear_sampler, uv, 0.0).rgb;
     let luma = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
     let knee = 0.25;
     let soft = clamp(luma - u.params.z + knee, 0.0, 2.0 * knee);
     let contrib = max(luma - u.params.z, (soft * soft) / max(4.0 * knee, 1e-4));
     let scale = contrib / max(luma, 1e-4);
-    return vec4<f32>(min(c * scale, vec3<f32>(16.0)), 1.0);
+    return min(c * scale, vec3<f32>(16.0));
+}
+
+@fragment
+fn fs_extract(in: VsOut) -> @location(0) vec4<f32> {
+    // radius_scale > 1.5 enables single-pass 5-tap Kawase extract+blur for Medium preset.
+    if (u.params.w > 1.5) {
+        let hp = u.params.xy * u.params.w;
+        var sum = extract_sample(in.uv) * 4.0;
+        sum = sum + extract_sample(in.uv - hp);
+        sum = sum + extract_sample(in.uv + hp);
+        sum = sum + extract_sample(in.uv + vec2<f32>(hp.x, -hp.y));
+        sum = sum + extract_sample(in.uv - vec2<f32>(hp.x, -hp.y));
+        return vec4<f32>(sum * 0.125, 1.0);
+    }
+    return vec4<f32>(extract_sample(in.uv), 1.0);
 }
 
 @fragment

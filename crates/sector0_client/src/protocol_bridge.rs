@@ -1489,8 +1489,8 @@ impl Sector0ClientWorldState {
             }
             ServerMessage::VehicleState(state) => {
                 self.vehicle_states_received = self.vehicle_states_received.saturating_add(1);
-                self.last_message_kind =
-                    format!("VehicleState({}, tick={})", state.vehicle_id, state.tick);
+                self.last_message_kind.clear();
+                self.last_message_kind.push_str("VehicleState");
                 if let Some(rec) = self.vehicles.get_mut(&state.vehicle_id) {
                     rec.apply_state(state);
                 } else {
@@ -1554,7 +1554,8 @@ impl Sector0ClientWorldState {
                 self.latest_xray_hit = Some((xray.clone(), 5.5));
             }
             ServerMessage::RagdollNpcBatch(batch) => {
-                self.last_message_kind = format!("RagdollNpcBatch({})", batch.npcs.len());
+                self.last_message_kind.clear();
+                self.last_message_kind.push_str("RagdollNpcBatch");
                 for npc in &batch.npcs {
                     if self.removed_npcs.contains(&npc.npc_id)
                         || !npc
@@ -1640,7 +1641,8 @@ impl Sector0ClientWorldState {
                 );
             }
             ServerMessage::ProjectileUpdateBatch(batch) => {
-                self.last_message_kind = format!("ProjectileUpdateBatch({})", batch.updates.len());
+                self.last_message_kind.clear();
+                self.last_message_kind.push_str("ProjectileUpdateBatch");
                 for u in &batch.updates {
                     if let Some(p) = self.projectiles.get_mut(&u.projectile_id) {
                         p.prev_pos = p.pos;
@@ -1753,7 +1755,8 @@ impl Sector0ClientWorldState {
             }
             ServerMessage::UavStateBatch(batch) => {
                 let now_ns = monotonic_now_ns();
-                self.last_message_kind = format!("UavStateBatch({})", batch.entries.len());
+                self.last_message_kind.clear();
+                self.last_message_kind.push_str("UavStateBatch");
                 for entry in &batch.entries {
                     if let Some(uav) = self.uavs.get_mut(&entry.uav_id) {
                         uav.apply_entry_at(entry, batch.server_tick, now_ns);
@@ -1791,7 +1794,8 @@ impl Sector0ClientWorldState {
             }
             ServerMessage::BenchSnapshot(s) => self.bench_snapshot = Some(s.clone()),
             ServerMessage::PeerUavVisualSync(sync) => {
-                self.last_message_kind = format!("PeerUavVisualSync({})", sync.peers.len());
+                self.last_message_kind.clear();
+                self.last_message_kind.push_str("PeerUavVisualSync");
                 self.peer_uav_visuals.clear();
                 for p in &sync.peers {
                     self.peer_uav_visuals.insert(p.entity_id, p.clone());

@@ -136,9 +136,11 @@ fn build_depth_copy_pipeline(device: &wgpu::Device) -> DepthCopyPipeline {
 fn copy_depth_in_overlay(
     mut commands: Commands,
     view: ViewQuery<&ViewDepthStencilTexture>,
+    env: Option<Res<super::hdr_lighting::ExtractedHdrEnv>>,
     device: Res<RenderDevice>,
     pipeline: Option<Res<DepthCopyPipeline>>,
     depth_copy: Option<ResMut<Sector0DepthCopy>>,
+    mut details: super::gpu_timers::Details,
     mut ctx: RenderContext,
 ) {
     let src_depth = view.into_inner();
@@ -149,6 +151,13 @@ fn copy_depth_in_overlay(
         commands.insert_resource(build_depth_copy_pipeline(wgpu_dev));
         commands.insert_resource(Sector0DepthCopy::create(wgpu_dev, size));
         return;
+    }
+    // Skip depth snapshot pass completely on Off preset when neither HDR nor post-chain runs.
+    if let Some(env) = env.as_deref() {
+        let plan = env.render_plan();
+        if !plan.use_hdr_pipeline && !plan.run_post_chain {
+            return;
+        }
     }
     let (Some(pipe), Some(mut dst)) = (pipeline, depth_copy) else {
         return;
@@ -171,6 +180,7 @@ fn copy_depth_in_overlay(
         }],
     });
 
+    let sample = details.begin(wgpu_dev, "depth_copy");
     let mut pass = ctx
         .command_encoder()
         .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -184,13 +194,17 @@ fn copy_depth_in_overlay(
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: None,
+            timestamp_writes: sample.as_ref().map(|s| s.writes()),
             occlusion_query_set: None,
             multiview_mask: None,
         });
     pass.set_pipeline(&pipe.pipeline);
     pass.set_bind_group(0, &bg, &[]);
     pass.draw(0..3, 0..1);
+    drop(pass);
+    if let Some(s) = sample {
+        s.finish(ctx.command_encoder());
+    }
 }
 
 #[cfg(test)]

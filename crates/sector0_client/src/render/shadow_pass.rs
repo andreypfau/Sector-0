@@ -1462,7 +1462,10 @@ fn raster_shadow_atlas(
             }
         }
 
-        if let Some(leaves) = &foliage {
+        // Alpha-tested leaf tufts only resolve in the near cascade C0; skip in 256m C1 & spotlights.
+        if idx == 0
+            && let Some(leaves) = &foliage
+        {
             leaves.cast(&mut pass, &queue, idx, cfg.vp);
         }
 

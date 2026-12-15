@@ -460,11 +460,17 @@ impl Plugin for Sector0DecalPassPlugin {
 }
 
 fn prune_decals_on_chunk_change(
+    mut ended: MessageReader<mcrs_minecraft_network::client::ConnectionEnded>,
     mut changes: MessageReader<ColumnChange>,
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
     mut store: ResMut<Sector0DecalStore>,
 ) {
+    if ended.read().next().is_some() {
+        store.decals.clear();
+        store.footprint_ages.clear();
+        store.next_slot = 0;
+    }
     if changes.read().next().is_none() || store.decals.is_empty() {
         return;
     }
@@ -749,6 +755,11 @@ fn run_decal_pass(
     };
 
     let cam_sec = frame_view.camera_section;
+    let cam_off = Vec3::new(
+        frame_view.camera_offset.x,
+        frame_view.camera_offset.y,
+        frame_view.camera_offset.z,
+    );
     let mut gpu_decals = Vec::with_capacity(extracted.decals.len().min(MAX_DECALS));
     for d in extracted.decals.iter().take(MAX_DECALS) {
         let rel = Vec3::new(
@@ -756,6 +767,10 @@ fn run_decal_pass(
             (d.pos_world[1] - f64::from(cam_sec.y) * 16.0) as f32,
             (d.pos_world[2] - f64::from(cam_sec.z) * 16.0) as f32,
         );
+        // Skip distant decals (> 120 m) before inverting matrices & uploading.
+        if rel.distance_squared(cam_off) > 120.0 * 120.0 {
+            continue;
+        }
         let scale = Vec3::new(
             d.half_extents[0] * 2.0,
             d.half_extents[1] * 2.0,

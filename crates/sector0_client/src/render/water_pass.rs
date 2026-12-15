@@ -182,9 +182,14 @@ impl Plugin for Sector0WaterRenderPlugin {
 }
 
 fn track_dirty_water_columns(
+    mut ended: MessageReader<mcrs_minecraft_network::client::ConnectionEnded>,
     mut changes: MessageReader<ColumnChange>,
     mut cache: ResMut<WaterColumnCache>,
 ) {
+    if ended.read().next().is_some() {
+        cache.by_column.clear();
+        cache.dirty_columns.clear();
+    }
     for ev in changes.read() {
         match ev {
             ColumnChange::Arrived(col, _) => {
@@ -433,6 +438,7 @@ pub(crate) fn run_water_pass(
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     pipe_opt: Option<Res<WaterGpuPipeline>>,
+    mut last_upload: Local<Option<(IVec3, usize, u64, u32)>>,
     mut details: super::gpu_timers::Details,
     mut ctx: RenderContext,
 ) {
@@ -451,43 +457,65 @@ pub(crate) fn run_water_pass(
     };
 
     let sec_base = frame_view.camera_section * 16;
-    let mut verts = Vec::with_capacity((extracted.quads.len() * 6).min(MAX_WATER_VERTS));
+    // Hash quad boundaries + count + camera section so static water skips 1.5 MB/frame VB uploads.
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
     for (q, exposed) in &extracted.quads {
-        let exposure = if *exposed { 1. } else { 0. };
-        if verts.len() + 6 > MAX_WATER_VERTS {
-            break;
+        for v in [q.x0, q.z0, q.x1, q.z1, q.y, i32::from(*exposed)] {
+            h ^= v as u64;
+            h = h.wrapping_mul(0x1000_0000_01b3);
         }
-        let y = (q.y - sec_base.y) as f32 + 0.88;
-        let x0 = (q.x0 - sec_base.x) as f32;
-        let x1 = (q.x1 - sec_base.x) as f32;
-        let z0 = (q.z0 - sec_base.z) as f32;
-        let z1 = (q.z1 - sec_base.z) as f32;
-        let v00 = WaterVertex {
-            exposure,
-            pos_rel: [x0, y, z0],
-            world_xz: [q.x0 as f32, q.z0 as f32],
-        };
-        let v10 = WaterVertex {
-            exposure,
-            pos_rel: [x1, y, z0],
-            world_xz: [q.x1 as f32, q.z0 as f32],
-        };
-        let v11 = WaterVertex {
-            exposure,
-            pos_rel: [x1, y, z1],
-            world_xz: [q.x1 as f32, q.z1 as f32],
-        };
-        let v01 = WaterVertex {
-            exposure,
-            pos_rel: [x0, y, z1],
-            world_xz: [q.x0 as f32, q.z1 as f32],
-        };
-        verts.extend_from_slice(&[v00, v01, v11, v00, v11, v10]);
     }
-    if verts.is_empty() {
+    let vert_count = if let Some((prev_sec, prev_len, prev_h, prev_verts)) = *last_upload
+        && prev_sec == frame_view.camera_section
+        && prev_len == extracted.quads.len()
+        && prev_h == h
+    {
+        prev_verts
+    } else {
+        let mut verts = Vec::with_capacity((extracted.quads.len() * 6).min(MAX_WATER_VERTS));
+        for (q, exposed) in &extracted.quads {
+            let exposure = if *exposed { 1. } else { 0. };
+            if verts.len() + 6 > MAX_WATER_VERTS {
+                break;
+            }
+            let y = (q.y - sec_base.y) as f32 + 0.88;
+            let x0 = (q.x0 - sec_base.x) as f32;
+            let x1 = (q.x1 - sec_base.x) as f32;
+            let z0 = (q.z0 - sec_base.z) as f32;
+            let z1 = (q.z1 - sec_base.z) as f32;
+            let v00 = WaterVertex {
+                exposure,
+                pos_rel: [x0, y, z0],
+                world_xz: [q.x0 as f32, q.z0 as f32],
+            };
+            let v10 = WaterVertex {
+                exposure,
+                pos_rel: [x1, y, z0],
+                world_xz: [q.x1 as f32, q.z0 as f32],
+            };
+            let v11 = WaterVertex {
+                exposure,
+                pos_rel: [x1, y, z1],
+                world_xz: [q.x1 as f32, q.z1 as f32],
+            };
+            let v01 = WaterVertex {
+                exposure,
+                pos_rel: [x0, y, z1],
+                world_xz: [q.x0 as f32, q.z1 as f32],
+            };
+            verts.extend_from_slice(&[v00, v01, v11, v00, v11, v10]);
+        }
+        if verts.is_empty() {
+            return;
+        }
+        queue.write_buffer(&pipe.vb, 0, bytemuck::cast_slice(&verts));
+        let count = verts.len() as u32;
+        *last_upload = Some((frame_view.camera_section, extracted.quads.len(), h, count));
+        count
+    };
+    if vert_count == 0 {
         return;
     }
-    queue.write_buffer(&pipe.vb, 0, bytemuck::cast_slice(&verts));
 
     let clip_from_rel = Mat4::from_cols_array(&frame_view.clip_from_relative.to_cols_array());
     let (sun_dir, day, sky_rgb) = if let Some(sky) = sky.as_deref() {
@@ -567,7 +595,7 @@ pub(crate) fn run_water_pass(
     pass.set_pipeline(&pipe.pipeline);
     pass.set_bind_group(0, &bg, &[]);
     pass.set_vertex_buffer(0, pipe.vb.slice(..));
-    pass.draw(0..verts.len() as u32, 0..1);
+    pass.draw(0..vert_count, 0..1);
     drop(pass);
     if let Some(sample) = gpu_time {
         sample.finish(ctx.command_encoder());

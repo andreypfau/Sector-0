@@ -1133,6 +1133,7 @@ fn render_single_pip(
     health_map: &HashMap<&str, (f32, bool)>,
     crew_alive_mask: Option<u8>,
     ballistic_hit: Option<(&XRayHitMsg, f32)>,
+    details: &mut super::gpu_timers::Details,
 ) {
     let gpu_asset = geo_reg.and_then(|r| r.assets.get(&spec.id).and_then(|o| o.as_ref()));
     let (bone_mats, turret_range) = if let Some(asset) = gpu_asset {
@@ -1272,6 +1273,14 @@ fn render_single_pip(
     // Sub-pass B: Clear depth while preserving exterior shell color so X-Ray internals (subtle
     // intact bones, vivid damaged modules, live crew markers) and additive ballistics render
     // cleanly through the outer armor with accurate module-to-module depth sorting.
+    let gpu_time = details.begin(
+        wgpu_dev,
+        if is_hitcam {
+            "xray_pip_hit"
+        } else {
+            "xray_pip_own"
+        },
+    );
     let mut pass = ctx
         .command_encoder()
         .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1297,7 +1306,7 @@ fn render_single_pip(
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: None,
+            timestamp_writes: gpu_time.as_ref().map(|sample| sample.writes()),
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -1331,6 +1340,10 @@ fn render_single_pip(
         pass.set_vertex_buffer(0, solid_vb.slice(..));
         pass.draw(outline_end..add_end, 0..1);
     }
+    drop(pass);
+    if let Some(sample) = gpu_time {
+        sample.finish(ctx.command_encoder());
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1342,6 +1355,7 @@ pub(crate) fn run_xray_pip_pass(
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     pip_opt: Option<ResMut<XRayPipTargets>>,
+    mut details: super::gpu_timers::Details,
     mut ctx: RenderContext,
 ) {
     let wgpu_dev = device.wgpu_device();
@@ -1438,6 +1452,7 @@ pub(crate) fn run_xray_pip_pass(
             &health_map,
             Some(rec.crew_alive_mask),
             None,
+            &mut details,
         );
         pip.own_active = true;
     }
@@ -1523,6 +1538,7 @@ pub(crate) fn run_xray_pip_pass(
             &health_map,
             None,
             Some((hit, elapsed_s)),
+            &mut details,
         );
         pip.hit_active = true;
     }
@@ -1591,6 +1607,7 @@ pub(crate) fn run_xray_pip_pass(
                 },
             ],
         });
+        let gpu_time = details.begin(wgpu_dev, "xray_pip_med");
         let mut pass = ctx
             .command_encoder()
             .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1612,7 +1629,7 @@ pub(crate) fn run_xray_pip_pass(
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
+                timestamp_writes: gpu_time.as_ref().map(|sample| sample.writes()),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -1633,6 +1650,10 @@ pub(crate) fn run_xray_pip_pass(
             pass.set_pipeline(&pip.solid_translucent_pipeline);
             pass.set_vertex_buffer(0, pip.med_solid_vb.slice(..));
             pass.draw(out_end..sh_end, 0..1);
+        }
+        drop(pass);
+        if let Some(sample) = gpu_time {
+            sample.finish(ctx.command_encoder());
         }
         pip.med_active = true;
     }

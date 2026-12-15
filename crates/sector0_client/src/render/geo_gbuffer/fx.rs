@@ -5,9 +5,8 @@ use crate::infantry::{
     control::active_weapon_state,
     state::{InfantryControlState, weapon_1p_scale},
 };
-use bevy::prelude::{Resource, Transform, World};
+use bevy::prelude::{Resource, World};
 use glam::{DVec3, EulerRot, Quat, Vec3};
-use mcrs_minecraft_client::camera::PlayerCamera;
 use mcrs_minecraft_entity_visual::CameraMode;
 use mcrs_minecraft_render::CameraOrigin;
 use sector0_protocol::messages::WeaponShotBroadcastMsg;
@@ -43,7 +42,11 @@ impl FxSockets {
     }
 }
 
-pub(super) fn local(main: &World, world: &Sector0ClientWorldState) -> Option<Origins> {
+pub(super) fn local(
+    main: &World,
+    world: &Sector0ClientWorldState,
+    cam_rot: Option<bevy::math::Quat>,
+) -> Option<Origins> {
     // Both F5 modes take their sockets from the posed world mesh.
     if main
         .get_resource::<CameraMode>()
@@ -58,10 +61,7 @@ pub(super) fn local(main: &World, world: &Sector0ClientWorldState) -> Option<Ori
     // CameraOrigin already includes the interpolated root, stance and step.
     // Preserve its section precision even far from spawn.
     let origin = main.get_resource::<CameraOrigin>()?;
-    let camera = main
-        .iter_entities()
-        .find(|e| e.contains::<PlayerCamera>())?;
-    let view = Quat::from_array(camera.get::<Transform>()?.rotation.to_array());
+    let view = Quat::from_array(cam_rot?.to_array());
     let eye = DVec3::from_array(origin.section.as_dvec3().to_array()) * 16.
         + DVec3::from_array(origin.offset.as_dvec3().to_array());
     if !eye.is_finite() || !view.is_finite() {

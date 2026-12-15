@@ -123,6 +123,10 @@ pub(crate) struct HdrLightingPipeline {
 pub struct Sector0HdrLightingPlugin;
 
 impl ExtractedHdrEnv {
+    pub(super) fn render_plan(&self) -> super::config::ResolvedRenderPlan {
+        self.config.resolve()
+    }
+
     pub(super) fn cab_vehicle(&self) -> Option<u32> {
         self.cab.map(|(id, _)| id)
     }

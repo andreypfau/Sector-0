@@ -446,6 +446,11 @@ impl Plugin for Sector0GeoGBufferPlugin {
 
 fn extract_geo_frame(
     main: Res<MainWorld>,
+    joined: bevy::render::Extract<Query<&JoinedGame>>,
+    peer_rigs: bevy::render::Extract<Query<&peer::Rig>>,
+    cam_q: bevy::render::Extract<
+        Query<&Transform, With<mcrs_minecraft_client::camera::PlayerCamera>>,
+    >,
     mut extracted: ResMut<ExtractedGeoFrame>,
     viewmodel: Option<Res<super::viewmodel_pass::ExtractedViewmodelRes>>,
 ) {
@@ -654,19 +659,14 @@ fn extract_geo_frame(
 
         // Remote players' 3P weapons (with ADS/sprint/reload/stance pose) and 3D armor/gear
         // (helmet, plate carrier vest, backpack) rendered through the shared G-buffer & shadows.
-        let mut local_pid = None;
-        for entity in main.iter_entities() {
-            if let Some(j) = entity.get::<JoinedGame>() {
-                local_pid = u32::try_from(j.player_id).ok();
-                break;
-            }
-        }
+        let local_pid = joined.iter().next().and_then(|j| u32::try_from(j.player_id).ok());
         let cabins = main.get_resource::<cab::Cabins>();
         if let Some(cabins) = cabins {
             cabins.extract(&main, local_pid, &mut extracted);
         }
         if let Some(id) = local_pid {
-            extracted.local_fx = fx::local(&main, world_state).map(|fx| (id, fx));
+            let cam_rot = cam_q.iter().next().map(|tf| tf.rotation);
+            extracted.local_fx = fx::local(&main, world_state, cam_rot).map(|fx| (id, fx));
             local::extract(
                 &main,
                 world_state,
@@ -681,10 +681,7 @@ fn extract_geo_frame(
                 .keys()
                 .chain(world_state.player_gear.keys())
                 .copied()
-                .chain(
-                    main.iter_entities()
-                        .filter_map(|entity| entity.get::<peer::Rig>().map(|r| r.eid)),
-                )
+                .chain(peer_rigs.iter().map(|r| r.eid))
                 .filter(|eid| Some(*eid) != local_pid)
                 .collect();
             peer_ids.sort_unstable();

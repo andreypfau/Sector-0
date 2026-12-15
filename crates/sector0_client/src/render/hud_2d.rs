@@ -289,6 +289,18 @@ impl Plugin for Sector0Hud2dPlugin {
 
 fn extract_hud_state(
     main: Res<MainWorld>,
+    joined: bevy::render::Extract<Query<&JoinedGame>>,
+    players: bevy::render::Extract<
+        Query<
+            (
+                Option<&PhysicsTransform>,
+                Option<&Selected>,
+                Option<&PlayerGameMode>,
+                Option<&Slots>,
+            ),
+            With<Player>,
+        >,
+    >,
     mut out: ResMut<ExtractedHudRes>,
     mut reveal: Local<hotbar::Reveal>,
 ) {
@@ -340,13 +352,7 @@ fn extract_hud_state(
     state.infantry_med_motion = None;
 
     // Resolve local player network id once (lives on the Connection entity, not the Player entity).
-    let mut local_pid = None;
-    for entity in main.iter_entities() {
-        if let Some(j) = entity.get::<JoinedGame>() {
-            local_pid = u32::try_from(j.player_id).ok();
-            break;
-        }
-    }
+    let local_pid = joined.iter().next().and_then(|j| u32::try_from(j.player_id).ok());
 
     if let Some(vid) = ctrl.seated_vehicle_id
         && let Some(rec) = world_state.vehicles.get(&vid)
@@ -377,32 +383,31 @@ fn extract_hud_state(
     } else {
         // On-foot player state: boarding prompt, real 9-slot hotbar inventory, medical X-Ray & metabolism.
         let mut ptf_opt = None;
-        for entity in main.iter_entities() {
-            if entity.contains::<Player>() {
-                state.player_connected = true;
-                if let Some(ptf) = entity.get::<PhysicsTransform>() {
-                    ptf_opt = Some(*ptf);
-                    foot_pose = Some((
-                        [ptf.translation.x, ptf.translation.y, ptf.translation.z],
-                        ptf.rotation.yaw(),
-                    ));
-                }
-                if let Some(sel) = entity.get::<Selected>() {
-                    state.selected_hotbar_slot = sel.0.min(8);
-                }
-                if let Some(gm) = entity.get::<PlayerGameMode>() {
-                    state.is_spectator = gm.0 == GameMode::Spectator;
-                }
-                if let Some(slots) = entity.get::<Slots>() {
-                    for (i, slot_out) in state.hotbar_slots.iter_mut().enumerate() {
-                        if let Some(stack_ent) = slots.get(i)
-                            && let Ok(ent_ref) = main.get_entity(stack_ent)
-                        {
-                            let count = ent_ref.get::<Count>().map_or(1, |c| c.get());
-                            let kind_id = ent_ref.get::<Kind>().map_or(0, |k| k.0);
-                            let mut item_id = String::new();
-                            let mut mag_rounds = None;
-                            let mut med_charges = None;
+        if let Some((ptf_comp, sel_comp, gm_comp, slots_comp)) = players.iter().next() {
+            state.player_connected = true;
+            if let Some(ptf) = ptf_comp {
+                ptf_opt = Some(*ptf);
+                foot_pose = Some((
+                    [ptf.translation.x, ptf.translation.y, ptf.translation.z],
+                    ptf.rotation.yaw(),
+                ));
+            }
+            if let Some(sel) = sel_comp {
+                state.selected_hotbar_slot = sel.0.min(8);
+            }
+            if let Some(gm) = gm_comp {
+                state.is_spectator = gm.0 == GameMode::Spectator;
+            }
+            if let Some(slots) = slots_comp {
+                for (i, slot_out) in state.hotbar_slots.iter_mut().enumerate() {
+                    if let Some(stack_ent) = slots.get(i)
+                        && let Ok(ent_ref) = main.get_entity(stack_ent)
+                    {
+                        let count = ent_ref.get::<Count>().map_or(1, |c| c.get());
+                        let kind_id = ent_ref.get::<Kind>().map_or(0, |k| k.0);
+                        let mut item_id = String::new();
+                        let mut mag_rounds = None;
+                        let mut med_charges = None;
                             if let Some(cd) = ent_ref.get::<CustomData>() {
                                 if let Some(s) = cd.0.get_string("sector0_item_id") {
                                     item_id = s.to_owned();
@@ -440,8 +445,6 @@ fn extract_hud_state(
                         }
                     }
                 }
-                break;
-            }
         }
         if let (Some(cat), Some(ptf)) = (catalog, ptf_opt) {
             let ppos = DVec3::new(ptf.translation.x, ptf.translation.y, ptf.translation.z);
@@ -557,15 +560,9 @@ fn extract_hud_state(
         state.tactical.uav_tablet_from_launcher = uav.opened_from_launcher_id.is_some();
         state.tactical.uav_tablet_cursor_px = uav.last_cursor_px;
         state.tactical.uav_tablet_carries_puma = uav.carries_rq20_puma;
-        for entity in main.iter_entities() {
-            if entity.contains::<mcrs_minecraft_client_world::player::Player>()
-                && let Some(ptf) =
-                    entity.get::<mcrs_minecraft_engine_world::entity::physics::Transform>()
-            {
-                state.tactical.uav_tablet_player_pos =
-                    [ptf.translation.x, ptf.translation.y, ptf.translation.z];
-                break;
-            }
+        if let Some((Some(ptf), _, _, _)) = players.iter().next() {
+            state.tactical.uav_tablet_player_pos =
+                [ptf.translation.x, ptf.translation.y, ptf.translation.z];
         }
         state.tactical.uav_all_launchers = world_state.uav_launchers.values().cloned().collect();
         state.tactical.uav_all_strategic = world_state
@@ -633,15 +630,17 @@ fn extract_hud_state(
             .snapshot
             .clone()
             .or_else(|| world_state.tactical_map.clone());
-        if let Some(ref sample) = arty.qa.sample_tile {
-            state.tactical.arty_sat_tiles.push(sample.clone());
-        } else {
-            let cx = (arty.center_x / 64.0).floor() as i32;
-            let cz = (arty.center_z / 64.0).floor() as i32;
-            for dz in -1..=1 {
-                for dx in -1..=1 {
-                    if let Some(tile) = world_state.map_tiles.get(&(cx + dx, cz + dz)) {
-                        state.tactical.arty_sat_tiles.push(tile.clone());
+        if arty.open {
+            if let Some(ref sample) = arty.qa.sample_tile {
+                state.tactical.arty_sat_tiles.push(sample.clone());
+            } else {
+                let cx = (arty.center_x / 64.0).floor() as i32;
+                let cz = (arty.center_z / 64.0).floor() as i32;
+                for dz in -1..=1 {
+                    for dx in -1..=1 {
+                        if let Some(tile) = world_state.map_tiles.get(&(cx + dx, cz + dz)) {
+                            state.tactical.arty_sat_tiles.push(tile.clone());
+                        }
                     }
                 }
             }
@@ -2840,6 +2839,7 @@ pub(crate) fn draw_vehicle_hud_2d(
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     pipe_opt: Option<ResMut<Hud2dPipeline>>,
+    mut details: super::gpu_timers::Details,
     mut ctx: RenderContext,
 ) {
     let has_infantry_hud = (extracted.0.player_connected && !extracted.0.is_spectator)
@@ -2985,13 +2985,14 @@ pub(crate) fn draw_vehicle_hud_2d(
         ],
     });
 
+    let gpu_time = details.begin(wgpu_dev, "hud_2d");
     let mut pass = ctx
         .command_encoder()
         .begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("sector0_vehicle_hud_2d"),
             color_attachments: &[Some(target.get_color_attachment())],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: gpu_time.as_ref().map(|sample| sample.writes()),
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -3003,6 +3004,10 @@ pub(crate) fn draw_vehicle_hud_2d(
             .slice(0..(verts.len() * std::mem::size_of::<HudVertex>()) as u64),
     );
     pass.draw(0..verts.len() as u32, 0..1);
+    drop(pass);
+    if let Some(sample) = gpu_time {
+        sample.finish(ctx.command_encoder());
+    }
 }
 
 #[cfg(test)]

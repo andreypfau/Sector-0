@@ -20,6 +20,31 @@ use super::{
 
 const LIMIT: usize = sector0_protocol::limits::MAX_ENVIRONMENT_CLOUDS;
 const SHADER: &str = include_str!("../shaders/smoke.wgsl");
+const COMPOSITE_SHADER: &str = r#"
+@group(0) @binding(0) var smoke_tex: texture_2d<f32>;
+@group(0) @binding(1) var smoke_smp: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vs(@builtin(vertex_index) n: u32) -> VsOut {
+    let v = vec2<f32>(f32((n << 1u) & 2u), f32(n & 2u));
+    var out: VsOut;
+    out.pos = vec4<f32>(v * 2.0 - 1.0, 0.0, 1.0);
+    out.uv = vec2<f32>(v.x, 1.0 - v.y);
+    return out;
+}
+
+@fragment
+fn fs(in: VsOut) -> @location(0) vec4<f32> {
+    let c = textureSampleLevel(smoke_tex, smoke_smp, in.uv, 0.0);
+    if c.a < 0.002 { discard; }
+    return c;
+}
+"#;
 
 #[derive(Clone, Debug)]
 pub struct ActiveSmokeCloud {
@@ -145,6 +170,7 @@ struct Uniform {
     sun_dir: [f32; 4],
     sun_col: [f32; 4],
     fog_col: [f32; 4],
+    viewport: [f32; 4],
     clouds: [Layer; LIMIT],
 }
 
@@ -212,18 +238,54 @@ fn extract(main: Res<MainWorld>, mut frame: ResMut<Frame>) {
 struct Pipeline {
     format: w::TextureFormat,
     pipeline: w::RenderPipeline,
+    composite_pipeline: w::RenderPipeline,
     buffer: w::Buffer,
     volume: w::Texture,
     grid: w::TextureView,
     sampler: w::Sampler,
+    half_size: UVec2,
+    half_tex: w::Texture,
+    half_view: w::TextureView,
     uploaded: Vec<u8>,
 }
 
 impl Pipeline {
-    fn new(device: &w::Device, format: w::TextureFormat) -> Self {
+    fn create_half_target(device: &w::Device, half_size: UVec2) -> (w::Texture, w::TextureView) {
+        let tex = device.create_texture(&w::TextureDescriptor {
+            label: Some("smoke half-res target"),
+            size: w::Extent3d {
+                width: half_size.x.max(1),
+                height: half_size.y.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format: w::TextureFormat::Rgba16Float,
+            usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&w::TextureViewDescriptor::default());
+        (tex, view)
+    }
+
+    fn ensure_half_target(&mut self, device: &w::Device, half_size: UVec2) {
+        if self.half_size != half_size {
+            let (tex, view) = Self::create_half_target(device, half_size);
+            self.half_size = half_size;
+            self.half_tex = tex;
+            self.half_view = view;
+        }
+    }
+
+    fn new(device: &w::Device, format: w::TextureFormat, half_size: UVec2) -> Self {
         let shader = device.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("smoke volume"),
             source: w::ShaderSource::Wgsl(SHADER.into()),
+        });
+        let comp_shader = device.create_shader_module(w::ShaderModuleDescriptor {
+            label: Some("smoke composite"),
+            source: w::ShaderSource::Wgsl(COMPOSITE_SHADER.into()),
         });
         let buffer = device.create_buffer_init(&w::util::BufferInitDescriptor {
             label: Some("clouds"),
@@ -231,7 +293,7 @@ impl Pipeline {
             usage: w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
         });
         let pipeline = device.create_render_pipeline(&w::RenderPipelineDescriptor {
-            label: Some("smoke volume"),
+            label: Some("smoke volume half-res"),
             layout: None,
             vertex: w::VertexState {
                 module: &shader,
@@ -250,10 +312,38 @@ impl Pipeline {
                 entry_point: Some("fs"),
                 compilation_options: default(),
                 targets: &[Some(w::ColorTargetState {
+                    format: w::TextureFormat::Rgba16Float,
+                    blend: None,
+                    write_mask: w::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let composite_pipeline = device.create_render_pipeline(&w::RenderPipelineDescriptor {
+            label: Some("smoke composite"),
+            layout: None,
+            vertex: w::VertexState {
+                module: &comp_shader,
+                entry_point: Some("vs"),
+                compilation_options: default(),
+                buffers: &[],
+            },
+            primitive: w::PrimitiveState {
+                cull_mode: None,
+                ..default()
+            },
+            depth_stencil: None,
+            multisample: default(),
+            fragment: Some(w::FragmentState {
+                module: &comp_shader,
+                entry_point: Some("fs"),
+                compilation_options: default(),
+                targets: &[Some(w::ColorTargetState {
                     format,
                     blend: Some(w::BlendState {
                         color: w::BlendComponent {
-                            src_factor: w::BlendFactor::SrcAlpha,
+                            src_factor: w::BlendFactor::One,
                             dst_factor: w::BlendFactor::OneMinusSrcAlpha,
                             operation: w::BlendOperation::Add,
                         },
@@ -290,13 +380,18 @@ impl Pipeline {
             min_filter: w::FilterMode::Linear,
             ..Default::default()
         });
+        let (half_tex, half_view) = Self::create_half_target(device, half_size);
         Self {
             format,
             pipeline,
+            composite_pipeline,
             buffer,
             volume,
             grid,
             sampler,
+            half_size,
+            half_tex,
+            half_view,
             uploaded: Vec::new(),
         }
     }
@@ -399,7 +494,7 @@ fn draw(
     u.sun_col = [lit_col.x, lit_col.y, lit_col.z, (0.75 + 0.25 * day) * rain_dim];
     u.fog_col = [fog_tint.x, fog_tint.y, fog_tint.z, fog_density];
     let target = view.into_inner();
-    let (attachment, format) = if use_hdr {
+    let (attachment, format, full_size) = if use_hdr {
         let Some(hdr) = hdr.as_deref() else {
             return;
         };
@@ -414,17 +509,31 @@ fn draw(
                 },
             },
             Sector0HdrTarget::FORMAT,
+            hdr.size,
         )
     } else {
-        (target.get_color_attachment(), target.main_texture_format())
+        let sz = target.main_texture().size();
+        (
+            target.get_color_attachment(),
+            target.main_texture_format(),
+            UVec2::new(sz.width.max(1), sz.height.max(1)),
+        )
     };
+    let half_size = UVec2::new((full_size.x / 2).max(1), (full_size.y / 2).max(1));
+    u.viewport = [
+        half_size.x as f32,
+        half_size.y as f32,
+        full_size.x as f32,
+        full_size.y as f32,
+    ];
     let dev = device.wgpu_device();
     if state.as_ref().is_none_or(|p| p.format != format) {
-        *state = Some(Pipeline::new(dev, format));
+        *state = Some(Pipeline::new(dev, format, half_size));
     }
     let Some(p) = state.as_mut() else {
         return;
     };
+    p.ensure_half_target(dev, half_size);
     if p.uploaded != frame.mask && !frame.mask.is_empty() {
         let side = DENSITY_SIDE as u32;
         queue.write_texture(
@@ -472,21 +581,54 @@ fn draw(
         ],
     });
     let sample = clock.start(times.as_deref(), dev, "cloud_volume");
-    let mut pass = ctx
-        .command_encoder()
-        .begin_render_pass(&w::RenderPassDescriptor {
-            label: Some("cloud volume"),
-            color_attachments: &[Some(attachment)],
-            timestamp_writes: sample.as_ref().map(|s| s.writes()),
-            ..default()
-        });
-    pass.set_pipeline(&p.pipeline);
-    pass.set_bind_group(0, &group, &[]);
-    pass.draw(0..3, 0..1);
-    drop(pass);
+    {
+        let mut half_pass = ctx
+            .command_encoder()
+            .begin_render_pass(&w::RenderPassDescriptor {
+                label: Some("cloud volume half-res"),
+                color_attachments: &[Some(w::RenderPassColorAttachment {
+                    view: &p.half_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: w::Operations {
+                        load: w::LoadOp::Clear(w::Color::TRANSPARENT),
+                        store: w::StoreOp::Store,
+                    },
+                })],
+                timestamp_writes: sample.as_ref().map(|s| s.writes()),
+                ..default()
+            });
+        half_pass.set_pipeline(&p.pipeline);
+        half_pass.set_bind_group(0, &group, &[]);
+        half_pass.draw(0..3, 0..1);
+    }
     if let Some(s) = sample {
         s.finish(ctx.command_encoder(), queue.get_timestamp_period());
     }
+    let comp_group = dev.create_bind_group(&w::BindGroupDescriptor {
+        label: Some("smoke composite bg"),
+        layout: &p.composite_pipeline.get_bind_group_layout(0),
+        entries: &[
+            w::BindGroupEntry {
+                binding: 0,
+                resource: w::BindingResource::TextureView(&p.half_view),
+            },
+            w::BindGroupEntry {
+                binding: 1,
+                resource: w::BindingResource::Sampler(&p.sampler),
+            },
+        ],
+    });
+    let mut comp_pass = ctx
+        .command_encoder()
+        .begin_render_pass(&w::RenderPassDescriptor {
+            label: Some("cloud volume composite"),
+            color_attachments: &[Some(attachment)],
+            ..default()
+        });
+    comp_pass.set_pipeline(&p.composite_pipeline);
+    comp_pass.set_bind_group(0, &comp_group, &[]);
+    comp_pass.draw(0..3, 0..1);
 }
 
 #[cfg(test)]
@@ -582,11 +724,13 @@ mod tests {
             front::wgsl,
             valid::{Capabilities, ValidationFlags, Validator},
         };
-        assert_eq!(size_of::<Uniform>(), 144 + 32 * LIMIT);
-        let module =
-            wgsl::parse_str(SHADER).unwrap_or_else(|e| panic!("{}", e.emit_to_string(SHADER)));
-        Validator::new(ValidationFlags::all(), Capabilities::all())
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(SHADER)));
+        assert_eq!(size_of::<Uniform>(), 160 + 32 * LIMIT);
+        for src in [SHADER, COMPOSITE_SHADER] {
+            let module =
+                wgsl::parse_str(src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(src)));
+            Validator::new(ValidationFlags::all(), Capabilities::all())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(src)));
+        }
     }
 }

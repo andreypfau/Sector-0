@@ -29,6 +29,7 @@ pub(crate) struct Roofs {
     tiles: HashMap<ColumnPos, Tile>,
     filled_sections: HashSet<SectionPos>,
     climate_gen: u64,
+    last_cover_key: Option<(i32, i32, i32, u64)>,
     motion: Motion,
     sky_light: bool,
 }
@@ -39,6 +40,7 @@ impl Default for Roofs {
             tiles: HashMap::new(),
             filled_sections: HashSet::new(),
             climate_gen: 0,
+            last_cover_key: None,
             motion: Motion::default(),
             sky_light: true,
         }
@@ -259,6 +261,7 @@ fn scan_inner(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn refresh(
+    mut ended: MessageReader<mcrs_minecraft_network::client::ConnectionEnded>,
     mut changes: MessageReader<ColumnChange>,
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
@@ -269,13 +272,20 @@ pub(super) fn refresh(
     mut roofs: ResMut<Roofs>,
     time: Option<Res<Time>>,
 ) {
+    if ended.read().next().is_some() {
+        roofs.tiles.clear();
+        roofs.filled_sections.clear();
+        roofs.last_cover_key = None;
+    }
     if let Some(time) = time {
         roofs
             .motion
             .advance(time.delta_secs_f64(), atmosphere.thunder_level);
         roofs.motion.elapsed = time.elapsed_secs_f64();
     }
+    let mut roofs_dirty = false;
     for change in changes.read() {
+        roofs_dirty = true;
         match *change {
             ColumnChange::Arrived(p, _) | ColumnChange::Departed(p, _) => {
                 roofs.tiles.remove(&p);
@@ -298,6 +308,7 @@ pub(super) fn refresh(
     let (Some(columns), Some(blocks), Some(origin)) = (columns, blocks, origin) else {
         roofs.tiles.clear();
         roofs.filled_sections.clear();
+        roofs.last_cover_key = None;
         atmosphere.set_snow_cover_target(0.0);
         atmosphere.set_rain_cover_target(1.0);
         return;
@@ -314,6 +325,7 @@ pub(super) fn refresh(
     if blocks.is_changed() || roofs.climate_gen != climate_gen {
         roofs.tiles.clear();
         roofs.climate_gen = climate_gen;
+        roofs_dirty = true;
     }
     let center = origin.section;
     let range = if atmosphere.rain_level > 0.02 { 2 } else { 0 };
@@ -328,6 +340,7 @@ pub(super) fn refresh(
             {
                 let tile = scan_with_biomes(col, &blocks, pos, &columns, &roofs.filled_sections);
                 roofs.tiles.insert(pos, tile);
+                roofs_dirty = true;
             }
         }
     }
@@ -336,32 +349,36 @@ pub(super) fn refresh(
         let cx = cam.x.floor() as i32;
         let cy = cam.y.floor() as i32;
         let cz = cam.z.floor() as i32;
-        let mut total = 0u32;
-        let mut snow_cols = 0u32;
-        let mut rain_cols = 0u32;
-        for dz in (-10..=10).step_by(2) {
-            for dx in (-10..=10).step_by(2) {
-                if let Some(s) = roofs.surface_at(cx + dx, cz + dz) {
-                    total += 1;
-                    let eval_y = cy.max(s.top.floor() as i32);
-                    match column_precipitation(s, eval_y, climates.as_deref(), roofs.sky_light) {
-                        PrecipitationKind::Snow => snow_cols += 1,
-                        PrecipitationKind::Rain => rain_cols += 1,
-                        PrecipitationKind::None => {}
+        let cover_key = (cx >> 1, cy >> 1, cz >> 1, climate_gen ^ u64::from(roofs.sky_light));
+        if roofs_dirty || roofs.last_cover_key != Some(cover_key) {
+            roofs.last_cover_key = Some(cover_key);
+            let mut total = 0u32;
+            let mut snow_cols = 0u32;
+            let mut rain_cols = 0u32;
+            for dz in (-10..=10).step_by(2) {
+                for dx in (-10..=10).step_by(2) {
+                    if let Some(s) = roofs.surface_at(cx + dx, cz + dz) {
+                        total += 1;
+                        let eval_y = cy.max(s.top.floor() as i32);
+                        match column_precipitation(s, eval_y, climates.as_deref(), roofs.sky_light) {
+                            PrecipitationKind::Snow => snow_cols += 1,
+                            PrecipitationKind::Rain => rain_cols += 1,
+                            PrecipitationKind::None => {}
+                        }
                     }
                 }
             }
+            let (snow_frac, rain_frac) = if total > 0 {
+                (
+                    snow_cols as f32 / total as f32,
+                    rain_cols as f32 / total as f32,
+                )
+            } else {
+                (0.0, 1.0)
+            };
+            atmosphere.set_snow_cover_target(snow_frac);
+            atmosphere.set_rain_cover_target(rain_frac);
         }
-        let (snow_frac, rain_frac) = if total > 0 {
-            (
-                snow_cols as f32 / total as f32,
-                rain_cols as f32 / total as f32,
-            )
-        } else {
-            (0.0, 1.0)
-        };
-        atmosphere.set_snow_cover_target(snow_frac);
-        atmosphere.set_rain_cover_target(rain_frac);
     }
 }
 
@@ -511,6 +528,7 @@ pub(super) fn emit(world: &World, out: &mut ExtractedVfx) {
         wind_sec: crate::render::wind::clock(world),
         ..roofs.motion
     };
+    let cached_col = std::cell::Cell::new(None::<(ColumnPos, Option<&Tile>)>);
     emit_disk(
         out,
         motion,
@@ -520,7 +538,19 @@ pub(super) fn emit(world: &World, out: &mut ExtractedVfx) {
         low,
         climates,
         roofs.sky_light,
-        |qx, qz| roofs.surface_at(qx, qz),
+        |qx, qz| {
+            let pos = ColumnPos::new(qx.div_euclid(16), qz.div_euclid(16));
+            let tile = match cached_col.get() {
+                Some((p, t)) if p == pos => t,
+                _ => {
+                    let t = roofs.tiles.get(&pos);
+                    cached_col.set(Some((pos, t)));
+                    t
+                }
+            };
+            let idx = (qz.rem_euclid(16) * 16 + qx.rem_euclid(16)) as usize;
+            *tile?.get(idx)?
+        },
     );
 }
 

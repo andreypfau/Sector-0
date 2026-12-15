@@ -1042,6 +1042,14 @@ fn load_or_cache_clip(
     let path = resolve_sound_path(&inner.sounds_root, relative_path);
     match StaticSoundData::from_file(&path) {
         Ok(data) => {
+            // Cap decoded PCM audio cache (~96 MB stereo f32 frames) so multi-hour sessions never bloat RAM.
+            const MAX_CACHED_FRAMES: usize = 12_000_000;
+            let total_frames: usize = inner.cache.values().map(|d| d.frames.len()).sum();
+            if total_frames.saturating_add(data.frames.len()) > MAX_CACHED_FRAMES
+                && inner.cache.len() > 24
+            {
+                inner.cache.clear();
+            }
             inner.cache.insert(relative_path.to_owned(), data.clone());
             metrics.cached_clips = inner.cache.len();
             Some(data)

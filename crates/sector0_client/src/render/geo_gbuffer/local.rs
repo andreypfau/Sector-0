@@ -634,13 +634,14 @@ mod tests {
         let state = equipped_state();
         let eye = bevy::math::DVec3::new(1_000_000.1, 63.99, -34.34);
         world.insert_resource(CameraOrigin::of(eye));
-        let before = super::super::fx::local(&world, &state).unwrap();
+        let cam_rot = Some(bevy::math::Quat::from_rotation_x(0.27));
+        let before = super::super::fx::local(&world, &state, cam_rot).unwrap();
         world.insert_resource(CameraOrigin::of(eye + bevy::math::DVec3::Y * 0.02));
-        let after = super::super::fx::local(&world, &state).unwrap();
+        let after = super::super::fx::local(&world, &state, cam_rot).unwrap();
         assert!((after.flash - before.flash).abs_diff_eq(DVec3::Y * 0.02, 0.000002));
         assert!((after.casing - before.casing).abs_diff_eq(DVec3::Y * 0.02, 0.000002));
         world.insert_resource(CameraMode::ThirdPersonBack);
-        assert!(super::super::fx::local(&world, &state).is_none());
+        assert!(super::super::fx::local(&world, &state, cam_rot).is_none());
     }
 
     #[test]

@@ -50,9 +50,10 @@ fn pixel(uv: vec2<f32>) -> vec2<i32> {
 @fragment
 fn fs_disc(in: VsOut) -> @location(0) f32 {
     var total = 0.0;
-    for (var y = -15; y <= 15; y++) {
-        for (var x = -15; x <= 15; x++) {
-            let at = u.sun_screen_dir.xy + vec2<f32>(f32(x), f32(y)) * (u.sun_shape.xy * 0.06);
+    // 11x11 grid covers the same solar disc aperture 8x faster than 31x31 on a single thread.
+    for (var y = -5; y <= 5; y++) {
+        for (var x = -5; x <= 5; x++) {
+            let at = u.sun_screen_dir.xy + vec2<f32>(f32(x), f32(y)) * (u.sun_shape.xy * 0.18);
             let xy = pixel(at);
             if (textureLoad(depth_tex, xy, 0) <= 0.000001) {
                 let col = textureLoad(source_tex, xy, 0);
@@ -62,7 +63,7 @@ fn fs_disc(in: VsOut) -> @location(0) f32 {
             }
         }
     }
-    return total / 961.0;
+    return total / 121.0;
 }
 
 fn sky_coverage(uv: vec2<f32>) -> f32 {
@@ -75,18 +76,22 @@ fn sky_coverage(uv: vec2<f32>) -> f32 {
     return dot(select(vec4<f32>(0.0), vec4<f32>(0.25), vec4<f32>(a,b,c,d) <= vec4<f32>(0.000001)), vec4<f32>(1.0));
 }
 
-fn projected_beam(uv: vec2<f32>, to_sun: vec2<f32>) -> f32 {
+fn ign_shaft(px: vec2<f32>) -> f32 {
+    return fract(52.9829189 * fract(dot(px, vec2<f32>(0.06711056, 0.00583715))));
+}
+
+fn projected_beam(uv: vec2<f32>, to_sun: vec2<f32>, jitter: f32) -> f32 {
     var energy = 0.0;
-    for (var i = 0; i < 16; i++) {
-        let t = (f32(i) + 0.5) / 16.0;
+    for (var i = 0; i < 10; i++) {
+        let t = (f32(i) + jitter) / 10.0;
         energy += sky_coverage(uv + to_sun * (t * 0.93)) * (1.4 - 0.8*t);
     }
-    return energy / 16.0;
+    return energy / 10.0;
 }
 
 // Integrate only the air between the eye and the first visible surface.
 // Stop inside the near cascade, before its moving boundary.
-fn scattered(uv: vec2<f32>) -> f32 {
+fn scattered(uv: vec2<f32>, jitter: f32) -> f32 {
     let d = textureLoad(depth_tex, pixel(uv), 0);
     let h = u.relative_from_clip * vec4<f32>(uv*vec2<f32>(2.0,-2.0)+vec2<f32>(-1.0,1.0),d,1.0);
     let offset = h.xyz - u.camera_offset_pad.xyz * h.w;
@@ -98,8 +103,8 @@ fn scattered(uv: vec2<f32>) -> f32 {
     let base = atlas.sun_vp[0] * vec4<f32>(u.camera_offset_pad.xyz,1.0);
     let step = atlas.sun_vp[0] * vec4<f32>(ray * distance,0.0);
     var lit = 0.0;
-    for (var i = 0; i < 16; i++) {
-        let f = (f32(i)+0.5)/16.0;
+    for (var i = 0; i < 10; i++) {
+        let f = (f32(i) + jitter) / 10.0;
         let pos = base + step*f;
         let ndc = pos.xyz / pos.w;
         let local = ndc.xy*vec2<f32>(0.5,-0.5)+0.5;
@@ -108,7 +113,7 @@ fn scattered(uv: vec2<f32>) -> f32 {
         let sample = textureSampleCompareLevel(shadow_map,shadow_cmp,coord,ndc.z-0.0003);
         lit += mix(sample,1.0,smoothstep(0.85,1.0,edge)) * (1.4-0.8*f);
     }
-    return lit * (1.0-exp(-distance*0.085)) / 16.0;
+    return lit * (1.0-exp(-distance*0.085)) / 10.0;
 }
 
 @fragment
@@ -118,9 +123,10 @@ fn fs_main(in: VsOut) -> @location(0) f32 {
     let radius = length(to_sun * vec2<f32>(dims.x/dims.y,1.0));
     let gate = textureLoad(source_tex, vec2<i32>(0), 0).r * exp(-2.9 * radius);
     if (gate < 0.001) { return 0.0; }
-    var beam = projected_beam(in.uv, to_sun);
+    let jitter = ign_shaft(in.pos.xy);
+    var beam = projected_beam(in.uv, to_sun, jitter);
     if (u.sun_shape.z > 0.5 && atlas.sun_dir_enabled.w > 0.5 && atlas.sun_splits.z > 0.5) {
-        beam = mix(beam, scattered(in.uv), 0.72);
+        beam = mix(beam, scattered(in.uv, jitter), 0.72);
     }
     return gate * beam;
 }

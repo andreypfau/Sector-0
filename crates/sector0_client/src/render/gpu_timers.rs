@@ -202,6 +202,10 @@ impl Detail<'_> {
         self.sample.writes()
     }
 
+    pub(super) fn compute_writes(&self) -> wgpu::ComputePassTimestampWrites<'_> {
+        self.sample.compute_writes()
+    }
+
     pub(super) fn finish(self, encoder: &mut wgpu::CommandEncoder) {
         self.sample.finish(encoder, self.period);
     }
@@ -279,6 +283,14 @@ impl PassClock {
 impl Sample<'_> {
     pub(super) fn writes(&self) -> wgpu::RenderPassTimestampWrites<'_> {
         wgpu::RenderPassTimestampWrites {
+            query_set: &self.buffers.queries,
+            beginning_of_pass_write_index: Some(0),
+            end_of_pass_write_index: Some(1),
+        }
+    }
+
+    pub(super) fn compute_writes(&self) -> wgpu::ComputePassTimestampWrites<'_> {
+        wgpu::ComputePassTimestampWrites {
             query_set: &self.buffers.queries,
             beginning_of_pass_write_index: Some(0),
             end_of_pass_write_index: Some(1),

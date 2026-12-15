@@ -632,11 +632,12 @@ fn prepare_light_cluster(
     queue.write_buffer(&cluster.cull_uniforms, 0, bytemuck::bytes_of(&u));
 }
 
-pub fn run_light_cull(
+pub(crate) fn run_light_cull(
     extracted: Res<ExtractedDynamicLights>,
     depth_copy: Option<Res<Sector0DepthCopy>>,
     cluster: Option<Res<GpuLightCluster>>,
     device: Res<RenderDevice>,
+    mut details: super::gpu_timers::Details,
     mut ctx: RenderContext,
 ) {
     let plan = extracted.config.resolve();
@@ -646,9 +647,12 @@ pub fn run_light_cull(
     let (Some(depth_copy), Some(cluster)) = (depth_copy, cluster) else {
         return;
     };
-    let bg = device
-        .wgpu_device()
-        .create_bind_group(&wgpu::BindGroupDescriptor {
+    // Skip compute pass completely when zero dynamic lights are active.
+    if cluster.active_light_count == 0 {
+        return;
+    }
+    let wgpu_dev = device.wgpu_device();
+    let bg = wgpu_dev.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sector0_light_cull_bg"),
             layout: &cluster.cull_bgl,
             entries: &[
@@ -675,15 +679,20 @@ pub fn run_light_cull(
             ],
         });
 
+    let sample = details.begin(wgpu_dev, "light_cull");
     let mut pass = ctx
         .command_encoder()
         .begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("sector0_light_cull_pass"),
-            timestamp_writes: None,
+            timestamp_writes: sample.as_ref().map(|s| s.compute_writes()),
         });
     pass.set_pipeline(&cluster.cull_pipeline);
     pass.set_bind_group(0, &bg, &[]);
     pass.dispatch_workgroups(cluster.tile_grid.x.max(1), cluster.tile_grid.y.max(1), 1);
+    drop(pass);
+    if let Some(s) = sample {
+        s.finish(ctx.command_encoder());
+    }
 }
 
 #[cfg(test)]

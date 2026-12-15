@@ -2,7 +2,7 @@ use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
 use bevy::prelude::*;
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
 use bevy::render::view::ViewTarget;
-use bevy::render::{ExtractSchedule, MainWorld, RenderApp};
+use bevy::render::{Extract, ExtractSchedule, MainWorld, RenderApp};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use mcrs_minecraft_client_world::joined_game::JoinedGame;
@@ -133,6 +133,8 @@ pub(crate) struct PostChainGpu {
     bloom_bgl: wgpu::BindGroupLayout,
     bloom_u_buf: wgpu::Buffer,
     bloom_mips: Vec<BloomMip>,
+    bloom_down_bgs: Vec<wgpu::BindGroup>,
+    bloom_up_bgs: Vec<wgpu::BindGroup>,
     bloom_base_size: UVec2,
 
     final_pipe: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
@@ -348,6 +350,7 @@ fn project_blizzard_wind(cam_fwd: Vec3, cam_right: Vec3) -> (f32, f32) {
 
 fn extract_post_frame(
     main: Res<MainWorld>,
+    joined: Extract<Query<&JoinedGame>>,
     mut extracted: ResMut<ExtractedPostFrame>,
     mut ramps: Local<DrugRamps>,
     mut blizzard_ramp: Local<BlizzardFaceRamp>,
@@ -377,13 +380,7 @@ fn extract_post_frame(
         {
             extracted.feed = feed_params(ws, uav);
         }
-        let mut local_pid = None;
-        for entity in main.iter_entities() {
-            if let Some(j) = entity.get::<JoinedGame>() {
-                local_pid = u32::try_from(j.player_id).ok();
-                break;
-            }
-        }
+        let local_pid = joined.iter().next().and_then(|j| u32::try_from(j.player_id).ok());
         if let Some(pid) = local_pid
             && let Some(det) = ws.player_medical_detailed.get(&pid)
         {
@@ -474,6 +471,46 @@ fn extract_post_frame(
     if let Some(time) = main.get_resource::<Time>() {
         extracted.time_sec = time.elapsed_secs();
     }
+}
+
+fn create_bloom_mip_bgs(
+    device: &wgpu::Device,
+    bgl: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    u_buf: &wgpu::Buffer,
+    mips: &[BloomMip],
+) -> (Vec<wgpu::BindGroup>, Vec<wgpu::BindGroup>) {
+    let mk = |src: &wgpu::TextureView, slot: usize| {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sector0_bloom_cached_bg"),
+            layout: bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(src),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: u_buf,
+                        offset: (slot * 256) as u64,
+                        size: wgpu::BufferSize::new(std::mem::size_of::<BloomUniforms>() as u64),
+                    }),
+                },
+            ],
+        })
+    };
+    let mut down = Vec::with_capacity(mips.len().saturating_sub(1));
+    let mut up = Vec::with_capacity(mips.len().saturating_sub(1));
+    for i in 0..mips.len().saturating_sub(1) {
+        down.push(mk(&mips[i].view, 1 + i));
+        up.push(mk(&mips[i + 1].view, BLOOM_MIPS + i));
+    }
+    (down, up)
 }
 
 fn create_bloom_mips(device: &wgpu::Device, base: UVec2) -> Vec<BloomMip> {
@@ -737,6 +774,9 @@ fn create_post_chain_gpu(device: &wgpu::Device, queue: &wgpu::Queue, base: UVec2
         mapped_at_creation: false,
     });
 
+    let bloom_mips = create_bloom_mips(device, base);
+    let (bloom_down_bgs, bloom_up_bgs) =
+        create_bloom_mip_bgs(device, &bloom_bgl, &sampler, &bloom_u_buf, &bloom_mips);
     PostChainGpu {
         shafts: shafts::Shafts::new(device, base),
         capillaries,
@@ -745,7 +785,9 @@ fn create_post_chain_gpu(device: &wgpu::Device, queue: &wgpu::Queue, base: UVec2
         bloom_up_pipe: mk_bloom("fs_up", true),
         bloom_bgl,
         bloom_u_buf,
-        bloom_mips: create_bloom_mips(device, base),
+        bloom_mips,
+        bloom_down_bgs,
+        bloom_up_bgs,
         bloom_base_size: base.max(UVec2::ONE),
         final_pipe: None,
         final_bgl,
@@ -836,6 +878,15 @@ pub(super) fn run_post_chain(
     if gpu.bloom_base_size != depth_copy.size {
         gpu.shafts.view = shafts::Shafts::target(wgpu_dev, depth_copy.size);
         gpu.bloom_mips = create_bloom_mips(wgpu_dev, depth_copy.size);
+        let (down_bgs, up_bgs) = create_bloom_mip_bgs(
+            wgpu_dev,
+            &gpu.bloom_bgl,
+            &gpu.sampler,
+            &gpu.bloom_u_buf,
+            &gpu.bloom_mips,
+        );
+        gpu.bloom_down_bgs = down_bgs;
+        gpu.bloom_up_bgs = up_bgs;
         gpu.bloom_base_size = depth_copy.size;
     }
 
@@ -847,20 +898,19 @@ pub(super) fn run_post_chain(
         extracted.strategic_map_active && extracted.config.optics == OpticsMode::None;
 
     // 1. Run true HDR Dual-Kawase bloom passes if enabled and HDR scene target is active.
+    // Medium uses single-pass 5-tap half-res Kawase extract+blur (1 pass) to meet the #81 budget;
+    // High runs the full 4-level Dual-Kawase pyramid (7 passes).
     if plan.use_hdr_pipeline
         && plan.enable_bloom
         && !strategic_map
         && let Some(hdr) = hdr_target.as_deref()
         && gpu.bloom_mips.len() == BLOOM_MIPS
     {
-        let mut run_bloom_step = |pipe: &wgpu::RenderPipeline,
-                                  src_view: &wgpu::TextureView,
-                                  dst_view: &wgpu::TextureView,
-                                  src_size: UVec2,
-                                  slot: usize,
-                                  threshold: f32,
-                                  radius: f32,
-                                  clear: bool| {
+        let full_pyramid = extracted.config.preset == Sector0ShaderPreset::High;
+        let active_mips = if full_pyramid { BLOOM_MIPS } else { 1 };
+        const SLOTS: usize = 2 * BLOOM_MIPS - 1;
+        let mut uniform_blob = [0u8; SLOTS * 256];
+        let mut write_slot = |slot: usize, src_size: UVec2, threshold: f32, radius: f32| {
             let bu = BloomUniforms {
                 params: [
                     1.0 / (src_size.x.max(1) as f32),
@@ -869,34 +919,51 @@ pub(super) fn run_post_chain(
                     radius,
                 ],
             };
-            let off = (slot * 256) as u64;
-            queue.write_buffer(&gpu.bloom_u_buf, off, bytemuck::bytes_of(&bu));
-            let bg =
-                wgpu_dev.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("sector0_bloom_bg"),
-                    layout: &gpu.bloom_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(src_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::Sampler(&gpu.sampler),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &gpu.bloom_u_buf,
-                                offset: off,
-                                size: wgpu::BufferSize::new(
-                                    std::mem::size_of::<BloomUniforms>() as u64
-                                ),
-                            }),
-                        },
-                    ],
-                });
-            const LABELS: [&str; 2 * BLOOM_MIPS - 1] = [
+            let off = slot * 256;
+            uniform_blob[off..off + std::mem::size_of::<BloomUniforms>()]
+                .copy_from_slice(bytemuck::bytes_of(&bu));
+        };
+        write_slot(0, hdr.size, 1.35, if full_pyramid { 1.0 } else { 2.25 });
+        for i in 0..(active_mips - 1) {
+            write_slot(1 + i, gpu.bloom_mips[i].size, 0.0, 1.0);
+            write_slot(BLOOM_MIPS + i, gpu.bloom_mips[i + 1].size, 0.0, 0.95);
+        }
+        let upload_bytes = if full_pyramid {
+            uniform_blob.len()
+        } else {
+            std::mem::size_of::<BloomUniforms>()
+        };
+        queue.write_buffer(&gpu.bloom_u_buf, 0, &uniform_blob[..upload_bytes]);
+
+        let extract_bg = wgpu_dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sector0_bloom_extract_bg"),
+            layout: &gpu.bloom_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&hdr.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&gpu.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &gpu.bloom_u_buf,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(std::mem::size_of::<BloomUniforms>() as u64),
+                    }),
+                },
+            ],
+        });
+
+        let mut run_bloom_step = |pipe: &wgpu::RenderPipeline,
+                                  bg: &wgpu::BindGroup,
+                                  dst_view: &wgpu::TextureView,
+                                  slot: usize,
+                                  clear: bool| {
+            const LABELS: [&str; SLOTS] = [
                 "bloom_extract",
                 "bloom_down_1",
                 "bloom_down_2",
@@ -931,7 +998,7 @@ pub(super) fn run_post_chain(
                     multiview_mask: None,
                 });
             pass.set_pipeline(pipe);
-            pass.set_bind_group(0, &bg, &[]);
+            pass.set_bind_group(0, bg, &[]);
             pass.draw(0..3, 0..1);
             drop(pass);
             if let Some(sample) = gpu_time {
@@ -939,40 +1006,25 @@ pub(super) fn run_post_chain(
             }
         };
 
-        // Extract -> mip[0] (higher threshold keeps pixelated muzzle flashes crisp without huge blur halo).
-        run_bloom_step(
-            &gpu.bloom_extract_pipe,
-            &hdr.view,
-            &gpu.bloom_mips[0].view,
-            hdr.size,
-            0,
-            1.35,
-            1.0,
-            true,
-        );
-        // Downsample mip[0] -> mip[1] -> mip[2] -> mip[3]
-        for i in 0..(BLOOM_MIPS - 1) {
+        // Extract -> mip[0]
+        run_bloom_step(&gpu.bloom_extract_pipe, &extract_bg, &gpu.bloom_mips[0].view, 0, true);
+        // Downsample mip[0] -> ... -> mip[active_mips - 1]
+        for i in 0..(active_mips - 1) {
             run_bloom_step(
                 &gpu.bloom_down_pipe,
-                &gpu.bloom_mips[i].view,
+                &gpu.bloom_down_bgs[i],
                 &gpu.bloom_mips[i + 1].view,
-                gpu.bloom_mips[i].size,
                 1 + i,
-                0.0,
-                1.0,
                 true,
             );
         }
-        // Upsample mip[3] -> mip[2] -> mip[1] -> mip[0]
-        for i in (0..(BLOOM_MIPS - 1)).rev() {
+        // Upsample mip[active_mips - 1] -> ... -> mip[0]
+        for i in (0..(active_mips - 1)).rev() {
             run_bloom_step(
                 &gpu.bloom_up_pipe,
-                &gpu.bloom_mips[i + 1].view,
+                &gpu.bloom_up_bgs[i],
                 &gpu.bloom_mips[i].view,
-                gpu.bloom_mips[i + 1].size,
                 BLOOM_MIPS + i,
-                0.0,
-                0.95,
                 false,
             );
         }

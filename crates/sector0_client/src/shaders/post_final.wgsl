@@ -64,15 +64,9 @@ fn bliz_noise(p: vec2<f32>) -> f32 {
 
 fn bliz_fbm(p_in: vec2<f32>) -> f32 {
     let rot = mat2x2<f32>(0.80, -0.60, 0.60, 0.80);
-    var p = p_in;
-    var v = 0.0;
-    var a = 0.50;
-    for (var i = 0u; i < 4u; i = i + 1u) {
-        v += a * bliz_noise(p);
-        p = rot * p * 2.07 + vec2<f32>(17.3, 9.1);
-        a *= 0.50;
-    }
-    return v;
+    let n0 = bliz_noise(p_in);
+    let n1 = bliz_noise(rot * p_in * 2.07 + vec2<f32>(17.3, 9.1));
+    return n0 * 0.66 + n1 * 0.34;
 }
 
 fn bliz_streak_layer(p_rot: vec2<f32>, freq: vec2<f32>, speed: f32, t: f32, density: f32, seed: vec2<f32>) -> f32 {
