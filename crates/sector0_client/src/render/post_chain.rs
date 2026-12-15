@@ -4,7 +4,7 @@ use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery
 use bevy::render::view::ViewTarget;
 use bevy::render::{ExtractSchedule, MainWorld, RenderApp};
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec2, Vec3, Vec4};
 use mcrs_minecraft_client_world::joined_game::JoinedGame;
 use mcrs_minecraft_render::sky::ExtractedSky;
 use mcrs_minecraft_render::{CameraOrigin, DeferredFrame, FrameView, WorldPass};
@@ -73,6 +73,8 @@ struct PostFinalUniforms {
     feed: [f32; 4],
     medical: [[f32; 4]; 2],
     scope: [f32; 4],
+    blizzard: [f32; 4],
+    weather_fx: [f32; 4], // x = rain_face, y = pitch_up_01, z = lightning_flash, w = lightning_close
 }
 
 /// Computes half-resolution Dual-Kawase bloom mip chain sizes, guaranteed `>= 1×1` for any viewport.
@@ -104,6 +106,8 @@ pub(crate) struct ExtractedPostFrame {
     strategic_map_active: bool,
     feed: [f32; 4],
     medical: [[f32; 4]; 2],
+    blizzard_face: [f32; 2],
+    rain_face: f32,
 }
 
 /// Computes `optics_flags.y` bitmask (`bit0: enable_atm`, `bit1: strategic_map`).
@@ -268,10 +272,86 @@ impl DrugRamps {
     }
 }
 
+// Smoothly ramps face/visor blizzard exposure: gusts whip in/out fast when stepping under a roof,
+// while peripheral frost creeps in gradually outdoors and thaws smoothly inside shelter.
+#[derive(Default)]
+struct BlizzardFaceRamp {
+    gust: f32,
+    frost: f32,
+}
+
+impl BlizzardFaceRamp {
+    fn step(&mut self, dt: f32, exposed: bool, haze: f32, thunder: f32, low_preset: bool) -> [f32; 2] {
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
+        let haze = haze.clamp(0.0, 1.0);
+        let thunder = thunder.clamp(0.0, 1.0);
+        let scale = if low_preset { 0.72 } else { 1.0 };
+        let (gust_target, frost_target) = if exposed {
+            let storm = ((haze - 0.36) / 0.64).clamp(0.0, 1.0);
+            let gust = (storm * (0.28 + 0.72 * thunder) * scale).clamp(0.0, 1.0);
+            let frost = (haze * (0.32 + 0.68 * thunder) * scale).clamp(0.0, 1.0);
+            (gust, frost)
+        } else {
+            (0.0, 0.0)
+        };
+        let ramp = |cur: &mut f32, target: f32, rise: f32, fall: f32| {
+            let rate = if target > *cur { rise } else { fall };
+            *cur = (*cur + (target - *cur) * (dt * rate).min(1.0)).clamp(0.0, 1.0);
+            *cur
+        };
+        [
+            ramp(&mut self.gust, gust_target, 2.0, 3.2),
+            ramp(&mut self.frost, frost_target, 0.42, 0.72),
+        ]
+    }
+}
+
+// Smoothly ramps face/visor raindrop wetness outdoors in liquid rain and drains/dries under shelter.
+#[derive(Default)]
+struct RainFaceRamp {
+    wet: f32,
+}
+
+impl RainFaceRamp {
+    fn step(&mut self, dt: f32, exposed: bool, rain: f32, thunder: f32, low_preset: bool) -> f32 {
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
+        let scale = if low_preset { 0.68 } else { 1.0 };
+        let target = if exposed {
+            (rain.clamp(0.0, 1.0) * (0.68 + 0.32 * thunder.clamp(0.0, 1.0)) * scale).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let rate = if target > self.wet { 0.90 } else { 0.58 };
+        self.wet = (self.wet + (target - self.wet) * (dt * rate).min(1.0)).clamp(0.0, 1.0);
+        self.wet
+    }
+}
+
+/// Projects world blizzard wind (`+0.8 X, +0.6 Z`) into screen-space lateral flow and headwind (`0..1`).
+#[must_use]
+fn project_blizzard_wind(cam_fwd: Vec3, cam_right: Vec3) -> (f32, f32) {
+    let wind = Vec2::new(0.8, 0.6);
+    let fwd_xz = Vec2::new(cam_fwd.x, cam_fwd.z).normalize_or(Vec2::NEG_Y);
+    let right_xz = Vec2::new(cam_right.x, cam_right.z).normalize_or(Vec2::X);
+    let wind_screen_x = right_xz.dot(wind).clamp(-1.0, 1.0);
+    let headwind_01 = (0.5 - 0.5 * fwd_xz.dot(wind)).clamp(0.0, 1.0);
+    (wind_screen_x, headwind_01)
+}
+
 fn extract_post_frame(
     main: Res<MainWorld>,
     mut extracted: ResMut<ExtractedPostFrame>,
     mut ramps: Local<DrugRamps>,
+    mut blizzard_ramp: Local<BlizzardFaceRamp>,
+    mut rain_ramp: Local<RainFaceRamp>,
 ) {
     extracted.world_shown = main
         .get_resource::<mcrs_minecraft_gui_screen::WorldShown>()
@@ -355,6 +435,35 @@ fn extract_post_frame(
     if let Some(atm) = main.get_resource::<Sector0AtmosphereState>() {
         extracted.atm = atm.clone();
     }
+    let dt = main.get_resource::<Time>().map_or(0.0, Time::delta_secs);
+    let uav_live = main
+        .get_resource::<UavControlState>()
+        .is_some_and(UavControlState::is_live_feed);
+    let seated = main
+        .get_resource::<crate::vehicle::control::VehicleControlState>()
+        .is_some_and(crate::vehicle::control::VehicleControlState::is_seated);
+    let outdoor_visor_ok = extracted.config.sun_rays_and_weather
+        && extracted.config.preset != Sector0ShaderPreset::Off
+        && extracted.config.optics == OpticsMode::None
+        && !extracted.strategic_map_active
+        && !uav_live
+        && !seated;
+    let snow_face_exposed = outdoor_visor_ok && super::vfx_pass::rain::camera_in_snow(&main);
+    let rain_face_exposed = outdoor_visor_ok && super::vfx_pass::rain::camera_in_rain(&main);
+    extracted.blizzard_face = blizzard_ramp.step(
+        dt,
+        snow_face_exposed,
+        extracted.atm.blizzard_haze,
+        extracted.atm.thunder_level,
+        extracted.config.preset == Sector0ShaderPreset::Low,
+    );
+    extracted.rain_face = rain_ramp.step(
+        dt,
+        rain_face_exposed,
+        extracted.atm.liquid_precipitation(),
+        extracted.atm.thunder_level,
+        extracted.config.preset == Sector0ShaderPreset::Low,
+    );
     if let Some(origin) = main.get_resource::<CameraOrigin>() {
         extracted.cam_world_y = (origin.section.y * 16) as f32 + origin.offset.y;
     }
@@ -952,10 +1061,47 @@ pub(super) fn run_post_chain(
         OpticsMode::Nvg => 3u32,
     };
 
+    let unproj = |ndc_x: f32, ndc_y: f32| -> Vec3 {
+        let p = rel_from_clip * Vec4::new(ndc_x, ndc_y, 0.5, 1.0);
+        p.truncate() / p.w.abs().max(1e-5) * p.w.signum()
+    };
+    let center_pt = unproj(0.0, 0.0);
+    let cam_fwd = (center_pt - cam_off).normalize_or(Vec3::NEG_Z);
+    let cam_right = (unproj(0.5, 0.0) - center_pt).normalize_or(Vec3::X);
+    let (wind_screen_x, headwind_01) = project_blizzard_wind(cam_fwd, cam_right);
+    let blizzard_uniform = if optics_code == 0 && !strategic_map && extracted.feed[0] < 0.5 {
+        let [gust, frost] = extracted.blizzard_face;
+        let face_mult = 0.68 + 0.54 * headwind_01;
+        let frost_mult = 0.84 + 0.28 * headwind_01;
+        [
+            (gust * face_mult).clamp(0.0, 1.25),
+            (frost * frost_mult).clamp(0.0, 1.12),
+            wind_screen_x,
+            headwind_01,
+        ]
+    } else {
+        [0.0; 4]
+    };
+
+    let pitch_up_01 = ((cam_fwd.y + 0.15) / 1.15).clamp(0.0, 1.0);
+    let weather_fx_uniform = if optics_code == 0 && !strategic_map && extracted.feed[0] < 0.5 {
+        let rain_mult = 0.72 + 0.42 * pitch_up_01 + 0.24 * headwind_01 * extracted.atm.thunder_level;
+        [
+            (extracted.rain_face * rain_mult).clamp(0.0, 1.25),
+            pitch_up_01,
+            extracted.atm.lightning_flash.clamp(0.0, 1.0),
+            extracted.atm.lightning_close.clamp(0.0, 1.0),
+        ]
+    } else {
+        [0.0; 4]
+    };
+
     let use_hdr_src = plan.use_hdr_pipeline && hdr_target.is_some();
     let u = PostFinalUniforms {
         medical: extracted.medical,
         scope: viewmodel.as_deref().map_or([0.; 4], |v| v.scope_params()),
+        blizzard: blizzard_uniform,
+        weather_fx: weather_fx_uniform,
         relative_from_clip: rel_from_clip.to_cols_array_2d(),
         camera_world_y_time: [
             extracted.cam_world_y,
@@ -1210,5 +1356,51 @@ mod tests {
             0b01
         );
         assert_eq!(pack_post_optics_flags_y(true, true, OpticsMode::Nvg), 0b01);
+    }
+
+    #[test]
+    fn blizzard_face_ramps_outdoors_thaws_indoors_and_tracks_headwind() {
+        let mut ramp = BlizzardFaceRamp::default();
+        let mut cur = [0.0; 2];
+        for _ in 0..40 {
+            cur = ramp.step(0.1, true, 1.0, 1.0, false);
+        }
+        assert!(cur[0] > 0.90 && cur[1] > 0.78, "outdoors={cur:?}");
+        let peak = cur;
+        for _ in 0..5 {
+            cur = ramp.step(0.1, false, 1.0, 1.0, false);
+        }
+        assert!(cur[0] < peak[0] * 0.45, "gust must fade quickly indoors: {cur:?}");
+        assert!(cur[1] < peak[1], "frost must begin thawing indoors: {cur:?}");
+        for _ in 0..60 {
+            cur = ramp.step(0.1, false, 1.0, 1.0, false);
+        }
+        assert!(cur[0] < 0.01 && cur[1] < 0.03, "must fully clear indoors: {cur:?}");
+
+        // Facing directly into SE-flowing wind (+0.8 X, +0.6 Z) means looking NW (-0.8 X, -0.6 Z).
+        let (lat_into, hw_into) = project_blizzard_wind(Vec3::new(-0.8, 0.0, -0.6), Vec3::new(0.6, 0.0, -0.8));
+        let (_, hw_away) = project_blizzard_wind(Vec3::new(0.8, 0.0, 0.6), Vec3::new(-0.6, 0.0, 0.8));
+        let (lat_cross, hw_cross) = project_blizzard_wind(Vec3::new(-0.6, 0.0, 0.8), Vec3::new(0.8, 0.0, 0.6));
+        assert!(hw_into > 0.99 && hw_away < 0.01);
+        assert!(lat_into.abs() < 0.02);
+        assert!(lat_cross > 0.99 && (hw_cross - 0.5).abs() < 0.02);
+    }
+
+    #[test]
+    fn rain_face_builds_outdoors_and_drains_under_shelter() {
+        let mut ramp = RainFaceRamp::default();
+        let mut cur = 0.0;
+        for _ in 0..35 {
+            cur = ramp.step(0.1, true, 1.0, 1.0, false);
+        }
+        assert!(cur > 0.92, "outdoors rain_face={cur}");
+        for _ in 0..10 {
+            cur = ramp.step(0.1, false, 1.0, 1.0, false);
+        }
+        assert!(cur < 0.65 && cur > 0.35, "draining smoothly={cur}");
+        for _ in 0..80 {
+            cur = ramp.step(0.1, false, 1.0, 1.0, false);
+        }
+        assert!(cur < 0.02, "must dry indoors={cur}");
     }
 }

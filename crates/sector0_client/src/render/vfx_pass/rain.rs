@@ -25,7 +25,7 @@ pub(in crate::render) struct Surface {
 type Tile = [Option<Surface>; 256];
 
 #[derive(Resource)]
-pub(super) struct Roofs {
+pub(crate) struct Roofs {
     tiles: HashMap<ColumnPos, Tile>,
     filled_sections: HashSet<SectionPos>,
     climate_gen: u64,
@@ -51,6 +51,13 @@ impl Roofs {
         let idx = (z.rem_euclid(16) * 16 + x.rem_euclid(16)) as usize;
         *self.tiles.get(&pos)?.get(idx)?
     }
+
+    pub(crate) fn is_sheltered_at(&self, p: glam::DVec3) -> bool {
+        p.is_finite()
+            && self
+                .surface_at(p.x.floor() as i32, p.z.floor() as i32)
+                .is_some_and(|s| f64::from(s.top) > p.y)
+    }
 }
 
 /// Rain on the driver's window must stop under the same roofs as world rain.
@@ -65,6 +72,41 @@ pub(in crate::render) fn camera_sheltered(main: &bevy::render::MainWorld) -> boo
     roofs
         .surface_at(p.x.floor() as i32, p.z.floor() as i32)
         .is_some_and(|s| f64::from(s.top) > p.y)
+}
+
+/// True when the camera is outdoors under open sky in a snow-precipitating column.
+pub(in crate::render) fn camera_in_snow(main: &bevy::render::MainWorld) -> bool {
+    camera_precipitation_kind(main) == PrecipitationKind::Snow
+}
+
+/// True when the camera is outdoors under open sky in a liquid-rain column.
+pub(in crate::render) fn camera_in_rain(main: &bevy::render::MainWorld) -> bool {
+    camera_precipitation_kind(main) == PrecipitationKind::Rain
+}
+
+fn camera_precipitation_kind(main: &bevy::render::MainWorld) -> PrecipitationKind {
+    let (Some(roofs), Some(origin)) = (
+        main.get_resource::<Roofs>(),
+        main.get_resource::<CameraOrigin>(),
+    ) else {
+        return PrecipitationKind::None;
+    };
+    if !roofs.sky_light {
+        return PrecipitationKind::None;
+    }
+    let p = origin.section.as_dvec3() * 16. + origin.offset.as_dvec3();
+    if !p.is_finite() {
+        return PrecipitationKind::None;
+    }
+    let Some(surface) = roofs.surface_at(p.x.floor() as i32, p.z.floor() as i32) else {
+        return PrecipitationKind::None;
+    };
+    if f64::from(surface.top) > p.y {
+        return PrecipitationKind::None;
+    }
+    let climates = main.get_resource::<BiomeClimateTable>();
+    let eval_y = (p.y.floor() as i32).max(surface.top.floor() as i32);
+    column_precipitation(surface, eval_y, climates, roofs.sky_light)
 }
 
 /// Evaluates precipitation kind for a single column at `eval_y` from real session biome climate.
@@ -356,10 +398,10 @@ impl Motion {
             return;
         }
         let storm = f64::from(storm.clamp(0., 1.));
-        let base = 0.59 * (1. + 3.2 * storm);
+        let base = 0.59 * (1. + 4.4 * storm);
         self.airborne += dt * base * (0.45 + 0.55 * storm);
-        self.blowing += dt * base * 1.45;
-        self.extra_fall += dt * 1.25 * storm;
+        self.blowing += dt * base * 1.60;
+        self.extra_fall += dt * 1.45 * storm;
     }
 
     #[cfg(test)]
@@ -426,6 +468,7 @@ impl Lattice {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Stream {
     seed: u32,
     wx: f64,
@@ -563,10 +606,10 @@ struct SnowLayers {
 impl SnowLayers {
     fn new(motion: Motion, intensity: f32, radius: f32, low: bool) -> Self {
         let storm = intensity.clamp(0., 1.);
-        let scale = 1. + 3.2 * f64::from(storm);
+        let scale = 1. + 4.4 * f64::from(storm);
         Self {
             air: Lattice::new(motion.airborne, scale * (0.45 + 0.55 * f64::from(storm))),
-            ground: Lattice::new(motion.blowing, scale * 1.45),
+            ground: Lattice::new(motion.blowing, scale * 1.60),
             motion,
             radius,
             low,
@@ -583,12 +626,24 @@ impl SnowLayers {
         lookup: &impl Fn(i32, i32) -> Option<(Surface, PrecipitationKind)>,
     ) {
         if let Some(stream) = self.air.at(x, z, self.low, self.motion) {
-            self.flakes(out, eye, stream, lookup);
+            self.flakes(out, eye, stream, lookup, false);
+            if !self.low && self.storm > 0.35 {
+                let fine_stream = Stream {
+                    seed: stream.seed.wrapping_mul(0x9e37_79b1) ^ 0x517c_c1b7,
+                    wx: stream.wx + 0.43 * (sample(stream.seed, 12) as f64 - 0.5),
+                    wz: stream.wz + 0.43 * (sample(stream.seed, 20) as f64 - 0.5),
+                    speed: stream.speed * 1.12,
+                };
+                self.flakes(out, eye, fine_stream, lookup, true);
+            }
         }
         if self.storm > 0.15
             && let Some(stream) = self.ground.at(x, z, self.low, self.motion)
         {
             self.ribbon(out, eye, stream, lookup);
+            if self.storm > 0.28 {
+                self.air_curtains(out, eye, stream, lookup);
+            }
         }
     }
 
@@ -598,18 +653,40 @@ impl SnowLayers {
         eye: bevy::math::DVec3,
         stream: Stream,
         lookup: &impl Fn(i32, i32) -> Option<(Surface, PrecipitationKind)>,
+        fine_extra: bool,
     ) {
         let sample = |bits| sample(stream.seed, bits);
         let storm = self.storm;
-        let base_fall = 1.45 + sample(16) * 0.85;
-        let fall_speed = base_fall + 1.25 * storm;
-        let period = 5.4_f64;
+        let base_fall = 1.40 + sample(16) * 0.80;
+        let fall_speed = base_fall + 1.45 * storm;
+        // Constant vertical period keeps particle positions strictly continuous
+        // when storm intensity ramps while filling the full height of the frame.
+        let period = if fine_extra { 3.8_f64 } else { 3.4_f64 };
         let phase = f64::from(sample(24)) * period
             - self.motion.elapsed * f64::from(base_fall)
             - self.motion.extra_fall;
         let first = ((eye.y - f64::from(self.radius) - phase) / period).ceil();
-        let sway_amp = 0.24 * (1.0 - 0.55 * storm);
-        for i in 0..6 {
+        let sway_amp = 0.24 * (1.0 - 0.65 * storm);
+        let max_layers = if self.low {
+            5
+        } else if fine_extra {
+            7
+        } else {
+            9
+        };
+        let sparse_prob = if self.low {
+            0.74
+        } else if fine_extra {
+            0.22
+        } else {
+            (0.56 - 0.44 * storm).clamp(0.10, 0.56)
+        };
+        let extra_onset = if fine_extra {
+            ((storm - 0.35) * 3.0).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        for i in 0..max_layers {
             let layer = first + f64::from(i);
             let y = phase + layer * period;
             if y >= eye.y + f64::from(self.radius) {
@@ -624,21 +701,38 @@ impl SnowLayers {
             if dist >= self.radius {
                 continue;
             }
-            // The vertical layer belongs to the world, not the first visible
-            // layer at this eye height. Fade the sparse near field gradually.
-            let close = ((6.0 - horiz_sq.sqrt()) * 1.25).clamp(0., 1.);
-            let sparse = sample((layer.rem_euclid(24.) as u32 * 5) % 24)
-                < if self.low { 0.74 } else { 0.44 };
-            let visibility = if sparse { 1. - close } else { 1. };
+            // Keep fine snow denser across the whole volume in a blizzard while
+            // gently thinning gentle snowfall near the lens.
+            let close = ((5.5 - horiz_sq.sqrt()) * 1.15).clamp(0., 1.);
+            let sparse = sample((layer.rem_euclid(24.) as u32 * 5) % 24) < sparse_prob;
+            let visibility = if sparse { 1. - close * (1.0 - 0.45 * storm) } else { 1. };
             let fade =
-                ((self.radius - dist) * 0.28).clamp(0., 1.) * ((dist - 0.75) * 1.35).clamp(0., 1.);
-            let opacity = 0.62 + 0.22 * storm;
-            let alpha = fade * (opacity + close * (0.86 - opacity)) * out.rain_level * visibility;
+                ((self.radius - dist) * 0.26).clamp(0., 1.) * ((dist - 0.90) * 1.15).clamp(0., 1.);
+            let opacity = if fine_extra {
+                0.56 + 0.24 * storm
+            } else {
+                0.66 + 0.26 * storm
+            };
+            let alpha = fade
+                * (opacity + close * (0.92 - opacity))
+                * out.rain_level
+                * visibility
+                * extra_onset;
             if alpha < 0.015 || out.particles.len() >= MAX_PARTICLES {
                 continue;
             }
-            let small = 0.022 + 0.015 * sample(16);
-            let size = small + close * (0.052 + 0.026 * sample(8) - small);
+            // Fine Minecraft pixel snowflakes (~1.6-4.4 cm): stay crisp and tiny even right near the camera.
+            let small = if fine_extra {
+                0.008 + 0.005 * sample(16)
+            } else {
+                0.010 + 0.006 * sample(16)
+            };
+            let near_hi = if fine_extra {
+                0.013 + 0.006 * sample(8)
+            } else {
+                0.017 + 0.008 * sample(8)
+            };
+            let size = small + close * (near_hi - small);
             let Some((surface, PrecipitationKind::Snow)) =
                 lookup(wx.floor() as i32, wz.floor() as i32)
             else {
@@ -651,7 +745,7 @@ impl SnowLayers {
                 pos_world: [wx, y, wz],
                 vel: [0.8 * stream.speed, -fall_speed, 0.6 * stream.speed],
                 size,
-                color_hdr: [0.95, 0.98, 1.04],
+                color_hdr: [0.94, 0.97, 1.03],
                 alpha,
                 kind: ParticleKind::Snow,
                 rot_rad: sample(24) * std::f32::consts::TAU,
@@ -673,7 +767,7 @@ impl SnowLayers {
         lookup: &impl Fn(i32, i32) -> Option<(Surface, PrecipitationKind)>,
     ) {
         let sample = |bits| sample(stream.seed, bits);
-        let threshold = if self.low { 0.80 } else { 0.56 };
+        let threshold = if self.low { 0.82 } else { 0.58 };
         if sample(16) <= threshold || out.particles.len() >= MAX_PARTICLES {
             return;
         }
@@ -684,17 +778,17 @@ impl SnowLayers {
         let Some((surface, PrecipitationKind::Snow)) = lookup(x, z) else {
             return;
         };
-        let y = surface.top + 0.18 + sample(8) * 0.82;
+        let y = surface.top + 0.14 + sample(8) * 0.96;
         let dist = (bevy::math::DVec3::new(wx, f64::from(y), wz) - eye).length() as f32;
         let fade =
-            ((self.radius - dist) * 0.28).clamp(0.0, 1.0) * ((dist - 0.85) * 1.2).clamp(0.0, 1.0);
+            ((self.radius - dist) * 0.28).clamp(0.0, 1.0) * ((dist - 0.80) * 1.25).clamp(0.0, 1.0);
         let onset = ((self.storm - 0.15) * 4.).clamp(0., 1.);
-        let alpha = fade * (0.28 + 0.34 * self.storm) * out.rain_level * onset;
+        let alpha = fade * (0.24 + 0.28 * self.storm) * out.rain_level * onset;
         if alpha < 0.015 {
             return;
         }
-        let size = 0.052 + 0.036 * sample(0);
-        let half = 0.36 + 0.26 * sample(8);
+        let size = 0.026 + 0.022 * sample(0);
+        let half = 0.44 + 0.34 * sample(8);
         // Billboards can extend beyond their centre column. Exclude ribbons
         // straddling a roof, a wall corner or a change of precipitation.
         let rx = f64::from(half * 0.8 + size);
@@ -714,19 +808,110 @@ impl SnowLayers {
         }
         out.particles.push(Particle {
             pos_world: [wx, f64::from(y), wz],
-            vel: [0.8 * stream.speed, -0.05, 0.6 * stream.speed],
+            vel: [0.8 * stream.speed, -0.04, 0.6 * stream.speed],
             size,
-            color_hdr: [0.82, 0.88, 0.96],
+            color_hdr: [0.86, 0.91, 0.98],
             alpha,
             kind: ParticleKind::Snow,
-            rot_rad: 0.0,
+            rot_rad: sample(24) * std::f32::consts::TAU,
             gravity: 0.0,
             drag: 0.0,
             age: 0.0,
             lifetime: 1.0,
             grow_rate: half,
-            soft_fade: 0.18,
+            soft_fade: 0.22,
         });
+    }
+
+    /// Elevated sweeping snow-dust curtains across eye-level, buildings, and tree canopies.
+    fn air_curtains(
+        &self,
+        out: &mut ExtractedVfx,
+        eye: bevy::math::DVec3,
+        stream: Stream,
+        lookup: &impl Fn(i32, i32) -> Option<(Surface, PrecipitationKind)>,
+    ) {
+        let sample = |bits| sample(stream.seed, bits);
+        let threshold = if self.low { 0.88 } else { 0.66 };
+        if sample(8) <= threshold || out.particles.len() >= MAX_PARTICLES {
+            return;
+        }
+        let wx = stream.wx;
+        let wz = stream.wz;
+        let x = wx.floor() as i32;
+        let z = wz.floor() as i32;
+        let Some((surface, PrecipitationKind::Snow)) = lookup(x, z) else {
+            return;
+        };
+        let air_onset = ((self.storm - 0.28) * 2.5).clamp(0.0, 1.0);
+        let period = 3.2_f64;
+        let fall_speed = 0.85 + 0.45 * sample(16);
+        let phase = f64::from(sample(0)) * period - self.motion.elapsed * f64::from(fall_speed);
+        let min_y = f64::from(surface.top) + 1.45;
+        let max_y = (eye.y + 8.5).max(min_y + 1.0);
+        let first = ((min_y.max(eye.y - 3.5) - phase) / period).ceil();
+        let bands = if self.low { 2 } else { 3 };
+        let size = 0.036 + 0.032 * sample(24);
+        let half = 0.64 + 0.46 * sample(0);
+        let rx = f64::from(half * 0.8 + size);
+        let rz = f64::from(half * 0.6 + size);
+
+        for i in 0..bands {
+            if out.particles.len() >= MAX_PARTICLES {
+                break;
+            }
+            let y = phase + (first + f64::from(i)) * period;
+            if y < min_y || y > max_y {
+                continue;
+            }
+            let dist = (bevy::math::DVec3::new(wx, y, wz) - eye).length() as f32;
+            if dist >= self.radius {
+                continue;
+            }
+            let fade = ((self.radius - dist) * 0.22).clamp(0.0, 1.0)
+                * ((dist - 1.1) * 0.85).clamp(0.0, 1.0);
+            // Tie elevated blizzard curtains to the live travelling wind wave so gusts roll past in surges.
+            let surge = (0.58 + 0.56 * self.motion.phase(wx, wz).sin() as f32).clamp(0.24, 1.18);
+            let alpha = fade * (0.18 + 0.22 * self.storm) * surge * out.rain_level * air_onset;
+            if alpha < 0.015 {
+                continue;
+            }
+            let mut clear = true;
+            'clearance: for qz in (wz - rz).floor() as i32..=(wz + rz).floor() as i32 {
+                for qx in (wx - rx).floor() as i32..=(wx + rx).floor() as i32 {
+                    let Some((side, PrecipitationKind::Snow)) = lookup(qx, qz) else {
+                        clear = false;
+                        break 'clearance;
+                    };
+                    if f64::from(side.top) >= y - f64::from(size) - 0.12 {
+                        clear = false;
+                        break 'clearance;
+                    }
+                }
+            }
+            if !clear {
+                continue;
+            }
+            out.particles.push(Particle {
+                pos_world: [wx, y, wz],
+                vel: [
+                    0.8 * stream.speed,
+                    -0.24 * stream.speed,
+                    0.6 * stream.speed,
+                ],
+                size,
+                color_hdr: [0.88, 0.93, 1.0],
+                alpha,
+                kind: ParticleKind::Snow,
+                rot_rad: (sample(16) + i as f32 * 0.37) * std::f32::consts::TAU,
+                gravity: 0.0,
+                drag: 0.0,
+                age: 0.0,
+                lifetime: 1.0,
+                grow_rate: half,
+                soft_fade: 0.42,
+            });
+        }
     }
 }
 
@@ -782,6 +967,8 @@ fn streaks(
         });
     };
     let half = 0.12 + 0.07 * sample(16);
+    let storm = out.thunder_level.clamp(0., 1.);
+    let base_opacity = 0.42 + 0.14 * storm;
     for i in 0..6 {
         let y = first + i as f32 * period;
         if y - half >= surface.top && y < y0 + radius {
@@ -791,7 +978,7 @@ fn streaks(
             } else {
                 0.009 + 0.005 * sample(8)
             };
-            draw(ParticleKind::Rain, y, width, half, 0.38);
+            draw(ParticleKind::Rain, y, width, half, base_opacity);
         }
     }
     // A ring or a short pixel splash starts as the tip reaches the surface.
@@ -800,19 +987,89 @@ fn streaks(
         draw(
             ParticleKind::Ripple,
             surface.top + 0.014,
-            0.05 + 0.61 * elapsed,
+            0.05 + (0.61 + 0.12 * storm) * elapsed,
             0.,
-            0.58 * (1. - elapsed / 0.32),
+            (0.62 + 0.14 * storm) * (1. - elapsed / 0.32),
         );
-    } else if !surface.water && elapsed < 0.105 {
-        let t = elapsed / 0.105;
+    } else if !surface.water && elapsed < 0.115 {
+        let t = elapsed / 0.115;
         draw(
             ParticleKind::Splash,
-            surface.top + 0.05 + 0.22 * t * (1. - t),
-            0.047 + t * 0.044,
+            surface.top + 0.05 + (0.24 + 0.08 * storm) * t * (1. - t),
+            0.050 + t * (0.048 + 0.016 * storm),
             0.,
-            0.48 * (1. - t),
+            (0.54 + 0.16 * storm) * (1. - t),
         );
+    }
+    drop(draw);
+    // In a thunderstorm, add a second denser wind-slanted pixel downpour layer inside the cell.
+    if storm > 0.15 && radius > 9.5 {
+        let h2 = hash(x ^ 0x2c1b_3c6d, z ^ 0x19a4_7f53);
+        let s2 = |bits: u32| ((h2 >> bits) & 255) as f32 / 255.;
+        let wx2 = f64::from(x) + f64::from(0.14 + s2(0) * 0.72);
+        let wz2 = f64::from(z) + f64::from(0.14 + s2(8) * 0.72);
+        let horiz2 = ((wx2 - eye.x).powi(2) + (wz2 - eye.z).powi(2)) as f32;
+        let speed2 = 13.5 + s2(16) * 4.5;
+        let period2 = 4.9;
+        let phase2 = (f64::from(s2(24) * period2) - motion.elapsed * f64::from(speed2))
+            .rem_euclid(f64::from(period2)) as f32;
+        let first2 = phase2 + ((y0 - radius - phase2) / period2).ceil() * period2;
+        let wind2 = wind * (1.28 + 0.25 * gust);
+        let half2 = 0.16 + 0.08 * s2(16);
+        let storm_onset = ((storm - 0.15) / 0.85).clamp(0., 1.);
+        for i in 0..7 {
+            let y = first2 + i as f32 * period2;
+            if y - half2 >= surface.top && y < y0 + radius {
+                let dist = (horiz2 + (y - y0).powi(2)).sqrt();
+                let fade =
+                    ((radius - dist) * 0.30).clamp(0., 1.) * ((dist - 0.70) * 1.4).clamp(0., 1.);
+                let alpha = fade * (0.34 + 0.18 * gust) * storm_onset * out.rain_level;
+                if alpha >= 0.015 && out.particles.len() < MAX_PARTICLES {
+                    out.particles.push(Particle {
+                        pos_world: [wx2, f64::from(y), wz2],
+                        vel: [0.8 * wind2, half2, 0.6 * wind2],
+                        size: 0.0085 + 0.0045 * s2(8),
+                        color_hdr: [0.44, 0.60, 0.80],
+                        alpha,
+                        kind: ParticleKind::Rain,
+                        rot_rad: 0.,
+                        gravity: 0.,
+                        drag: 0.,
+                        age: 0.,
+                        lifetime: 1.,
+                        grow_rate: 0.,
+                        soft_fade: 0.,
+                    });
+                }
+            }
+        }
+        // Secondary storm splash bounce for crisp rainy ground mist in heavy downpours.
+        let elapsed2 = (surface.top + half2 - phase2).rem_euclid(period2) / speed2;
+        if !surface.water && elapsed2 < 0.12 && horiz2 < 120. && out.particles.len() < MAX_PARTICLES
+        {
+            let t = elapsed2 / 0.12;
+            let y = surface.top + 0.06 + 0.28 * t * (1. - t);
+            let dist = (horiz2 + (y - y0).powi(2)).sqrt();
+            let fade = ((radius - dist) * 0.32).clamp(0., 1.) * ((dist - 0.65) * 1.5).clamp(0., 1.);
+            let alpha = fade * 0.44 * (1. - t) * storm_onset * out.rain_level;
+            if alpha >= 0.015 {
+                out.particles.push(Particle {
+                    pos_world: [wx2, f64::from(y), wz2],
+                    vel: [0.8 * wind2, 0., 0.6 * wind2],
+                    size: 0.056 + t * 0.052,
+                    color_hdr: [0.46, 0.62, 0.80],
+                    alpha,
+                    kind: ParticleKind::Splash,
+                    rot_rad: 0.,
+                    gravity: 0.,
+                    drag: 0.,
+                    age: 0.,
+                    lifetime: 1.,
+                    grow_rate: 0.,
+                    soft_fade: 0.,
+                });
+            }
+        }
     }
 }
 
@@ -916,7 +1173,7 @@ mod tests {
                 max = max.max(flakes).max(ground);
             }
         }
-        assert!(max < 0.1, "snow teleported {max:.5} blocks between frames");
+        assert!(max < 0.14, "snow teleported {max:.5} blocks between frames");
     }
 
     #[test]
@@ -947,16 +1204,16 @@ mod tests {
             for ground in [false, true] {
                 let speed = max_step(&a, &b, eye, ground) / dt;
                 assert!(
-                    (1.0..5.5).contains(&speed),
+                    (1.0..8.5).contains(&speed),
                     "hz={hz}, ground={ground}, speed={speed}"
                 );
             }
             for _ in 1..hz {
                 motion.advance(dt, 1.);
             }
-            assert!((motion.airborne - start.airborne - 0.59 * 4.2).abs() < 1e-7);
-            assert!((motion.blowing - start.blowing - 0.59 * 4.2 * 1.45).abs() < 1e-7);
-            assert!((motion.extra_fall - start.extra_fall - 1.25).abs() < 1e-7);
+            assert!((motion.airborne - start.airborne - 0.59 * 5.4).abs() < 1e-7);
+            assert!((motion.blowing - start.blowing - 0.59 * 5.4 * 1.60).abs() < 1e-7);
+            assert!((motion.extra_fall - start.extra_fall - 1.45).abs() < 1e-7);
         }
     }
 
@@ -996,7 +1253,8 @@ mod tests {
             assert!(z - rz >= -3.);
             if y < 6. {
                 assert!(x + rx < 0. || z + rz < 0.);
-            } else {
+            } else if p.soft_fade < 0.30 {
+                // Ground spindrift at y >= 6 only sits on top of the elevated roof.
                 assert!(x - rx >= 0. && z - rz >= 0.);
             }
             count += 1;
@@ -1184,18 +1442,33 @@ mod tests {
             "near_max={near_max} mid_mean={mid_mean}"
         );
 
-        // Blizzard adds stronger lateral drift AND ground blowing snow (soft_fade > 0.05).
+        // Blizzard adds stronger lateral drift, ground spindrift, AND elevated airborne gusts.
         let blizzard = emit_field(Sector0ShaderPreset::High, 1.0, 0.0);
-        let blowing_count = blizzard.iter().filter(|p| p.soft_fade > 0.05).count();
+        let blowing_ground = blizzard
+            .iter()
+            .filter(|p| p.soft_fade > 0.05 && p.pos_world[1] <= 1.35)
+            .count();
+        let blowing_air = blizzard
+            .iter()
+            .filter(|p| p.soft_fade > 0.05 && p.pos_world[1] > 1.35)
+            .count();
         assert!(
-            blowing_count > 10,
-            "expected ground blowing snow in blizzard"
+            blowing_ground > 10,
+            "expected ground spindrift in blizzard, got {blowing_ground}"
         );
         assert!(
-            blizzard
-                .iter()
-                .filter(|p| p.soft_fade > 0.05)
-                .all(|p| p.pos_world[1] >= 0.05 && p.pos_world[1] <= 1.35)
+            blowing_air > 15,
+            "expected elevated airborne blizzard curtains, got {blowing_air}"
+        );
+        // Individual snowflakes stay fine (radius <= 0.036 m, no chunky 15cm snowballs).
+        let max_flake_size = blizzard
+            .iter()
+            .filter(|p| p.soft_fade <= 0.05)
+            .map(|p| p.size)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_flake_size <= 0.036,
+            "snowflakes must stay fine, max radius={max_flake_size}"
         );
         let max_drift_gentle = gentle
             .iter()

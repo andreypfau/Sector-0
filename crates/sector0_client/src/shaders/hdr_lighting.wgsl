@@ -15,6 +15,7 @@ struct HdrLightingUniforms {
     cab_x: vec4<f32>,              // local axes in world coordinates, panel X
     cab_y: vec4<f32>,              // panel half width
     cab_z: vec4<f32>,              // panel half height
+    storm_fx: vec4<f32>,           // x = cloud_cover, y = lightning_flash, z = lightning_close
 };
 
 struct ShadowAtlasUniforms {
@@ -496,11 +497,57 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // Keep the native clouds' pixel edges. Attenuate daylight in linear
         // space before blending the horizon, never grade the ground twice.
         let overcast = u.feed_horizon.z;
-        if (overcast > 0.0001) {
+        let storm = u.feed_horizon.w;
+        let clouds = max(u.storm_fx.x, overcast);
+        let bolt_flash = u.storm_fx.y;
+        if (clouds > 0.0001) {
             let luma = dot(sky_lin, vec3<f32>(0.2126, 0.7152, 0.0722));
             let deck = vec3<f32>(0.88, 0.93, 1.0) * luma;
-            sky_lin = mix(sky_lin, deck, 0.91 * overcast)
-                * (1.0 - 0.23 * overcast - 0.19 * u.feed_horizon.w);
+            sky_lin = mix(sky_lin, deck, 0.91 * clouds)
+                * (1.0 - 0.25 * clouds - 0.22 * storm);
+        }
+        if (clouds > 0.005 && !strategic_map && u.moon.w < 0.65) {
+            // Brooding pixel-stepped storm cloud banks rolling across the upper sky dome + rain-curtain horizon haze.
+            let ray = normalize(unproject_relative(in.uv, 0.0001) - u.camera_offset_time.xyz);
+            let day_f = clamp(u.sun_color_day.w, 0.0, 1.0);
+            if (ray.y > -0.02) {
+                let sky_proj = ray.xz / max(ray.y + 0.22, 0.14);
+                let drift = vec2<f32>(0.8, 0.6) * (u.camera_offset_time.w * (0.045 + 0.055 * storm));
+                // Snap cloud coordinates to a coarse voxel-pixel grid so thunderheads match Minecraft's style.
+                let q1 = floor((sky_proj * 1.15 - drift) * 6.0) / 6.0;
+                let q2 = floor((sky_proj * 2.45 - drift * 1.65) * 6.0) / 6.0;
+                let n1 = sky_dust(vec3<f32>(q1.x, 1.3, q1.y));
+                let n2 = sky_dust(vec3<f32>(q2.x, 4.7, q2.y));
+                let bank = round(clamp(n1 * 0.66 + n2 * 0.34, 0.0, 1.0) * 6.0) / 6.0;
+                let dome = smoothstep(0.02, 0.32, ray.y);
+                let cover_mask = smoothstep(0.55 - clouds * 0.42 - storm * 0.12, 0.88 - clouds * 0.22, bank);
+                let cloud_dark = mix(
+                    vec3<f32>(0.015, 0.020, 0.032),
+                    mix(vec3<f32>(0.24, 0.28, 0.34), vec3<f32>(0.12, 0.15, 0.21), storm),
+                    day_f,
+                );
+                let cloud_rim = mix(
+                    vec3<f32>(0.040, 0.052, 0.075),
+                    mix(vec3<f32>(0.46, 0.51, 0.58), vec3<f32>(0.28, 0.33, 0.42), storm),
+                    day_f,
+                );
+                let cloud_col = mix(cloud_dark, cloud_rim, smoothstep(0.35, 0.82, bank));
+                let bank_amt = clamp(cover_mask * dome * (0.48 * clouds + 0.34 * storm) * (1.0 - u.moon.w), 0.0, 0.84);
+                sky_lin = mix(sky_lin, cloud_col, bank_amt);
+
+                // Subtle rainy mist curtain along the distant horizon during liquid rain/storms.
+                let horiz_veil = (1.0 - smoothstep(-0.01, 0.24, ray.y)) * overcast * (1.0 - u.moon.w) * (0.28 + 0.26 * storm);
+                let rain_mist = mix(vec3<f32>(0.022, 0.030, 0.044), vec3<f32>(0.30, 0.36, 0.44), day_f);
+                sky_lin = mix(sky_lin, rain_mist, clamp(horiz_veil, 0.0, 0.58));
+
+                // Electric lightning illuminates storm clouds dramatically from within.
+                if (bolt_flash > 0.001) {
+                    let cloud_glow = (0.35 + 0.65 * cover_mask) * dome + 0.25 * (1.0 - dome);
+                    sky_lin += vec3<f32>(0.52, 0.66, 0.98) * bolt_flash * cloud_glow * mix(1.35, 0.68, day_f);
+                }
+            }
+        } else if (bolt_flash > 0.001 && !strategic_map) {
+            sky_lin += vec3<f32>(0.42, 0.54, 0.82) * bolt_flash * mix(1.25, 0.55, clamp(u.sun_color_day.w, 0.0, 1.0));
         }
         if (strategic_map) {
             // In strategic M/G/P views, replace bright sky void behind unloaded chunks on downward
@@ -521,9 +568,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             }
         }
         if (u.moon.w > 0.001 && !strategic_map) {
+            let snow_veil = clamp(u.moon.w, 0.0, 1.0);
+            let storm = clamp((snow_veil - 0.42) / 0.58, 0.0, 1.0);
             let ray = normalize(unproject_relative(in.uv, 0.0001) - u.camera_offset_time.xyz);
-            let horizon_band = 1.0 - smoothstep(-0.02, 0.48, max(ray.y, 0.0));
-            sky_lin = mix(sky_lin, u.fog_color_density.rgb, clamp(u.moon.w * (0.32 + 0.54 * horizon_band), 0.0, 0.88));
+            let horizon_band = 1.0 - smoothstep(-0.02, 0.62, max(ray.y, 0.0));
+            let sky_cover = clamp(snow_veil * (0.34 + 0.54 * horizon_band) + storm * 0.48, 0.0, 0.95);
+            let gust_uv = ray.xz / max(ray.y + 0.35, 0.25) * 1.4 - vec2<f32>(0.8, 0.6) * (u.camera_offset_time.w * 0.45);
+            let gust = 0.5 + 0.5 * sin(gust_uv.x * 2.1 + gust_uv.y * 1.7) * cos(gust_uv.x * 0.9 - gust_uv.y * 2.3);
+            let storm_sky = u.fog_color_density.rgb * (0.94 + 0.10 * gust * storm);
+            sky_lin = mix(sky_lin, storm_sky, sky_cover);
         }
         if (u.stars.z > 0.0001 && !strategic_map) {
             sky_lin += night_emission(in.uv);
@@ -644,6 +697,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var hdr = albedo * damp * ((skylight + equipment_fill + direct) * moon + block_glow)
         + u.sun_color_day.rgb * sun_spec * gloss;
 
+    // Electric sky-exposed terrain illumination during lightning strikes (strongest at night & outdoors).
+    if (u.storm_fx.y > 0.001 && !strategic_map) {
+        let bolt_dir = 0.42 + 0.58 * max(n.y, 0.0);
+        let bolt_spec = pow(max(n.y, 0.0), 12.0) * up_wet * 0.24;
+        let bolt_scale = u.storm_fx.y * sky_exposure * mix(1.65, 0.68, day_factor);
+        hdr += (albedo * bolt_dir + vec3<f32>(bolt_spec)) * vec3<f32>(0.58, 0.72, 1.05) * bolt_scale;
+    }
+
     // Restrict the localized fill to the seated hull and nearby avatars.
     if (u.cab_eye.w > 0.5 && dist_cam < 2.8 && light_gb.a < 0.5
         && light_gb.r > 0.125 && light_gb.r < 0.90) {
@@ -699,17 +760,20 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (u.fog_color_density.w > 0.00001 && dist_cam > 1.25) {
         let world_y = u.fog_params.x + (world_pos.y - cam_pos.y);
         let mist_h = max(world_y - u.fog_params.y, 0.0);
-        let height_factor = exp(-mist_h * 0.085);
         let snow_veil = clamp(u.moon.w, 0.0, 1.0);
+        let storm = clamp((snow_veil - 0.42) / 0.58, 0.0, 1.0);
+        // In a full blizzard, snow haze fills the whole vertical volume instead of clinging only to feet.
+        let height_factor = mix(exp(-mist_h * 0.085), 0.72 + 0.28 * exp(-mist_h * 0.045), storm);
         let weather = clamp(max(u.fog_params.z * 0.85 + u.fog_params.w * 0.55, snow_veil), 0.0, 1.0);
-        let fog_start = mix(28.0, mix(9.0, 4.0, snow_veil), weather);
+        let fog_start = mix(28.0, mix(9.0, 3.2, snow_veil), weather);
+        let gust_wave = 1.0 + 0.14 * storm * sin(u.camera_offset_time.w * 1.65 - dot(world_pos.xz, vec2<f32>(0.09, 0.07)));
         // Ground haze follows horizontal sight distance, with weaker
         // extinction through the vertical column above it.
         let fog_path = select(dist_cam, length(to_cam * vec3<f32>(1.0, 0.44, 1.0)), u.feed_horizon.y > 0.0);
-        let dist_fog = 1.0 - exp(-max(fog_path - fog_start, 0.0) * u.fog_color_density.w);
-        let mist = (1.0 - exp(-max(fog_path - mix(20.0, 6.0, snow_veil), 0.0) * (0.0075 + 0.012 * snow_veil) * height_factor)) * (0.04 + 0.14 * weather + 0.22 * snow_veil);
+        let dist_fog = 1.0 - exp(-max(fog_path - fog_start, 0.0) * u.fog_color_density.w * gust_wave);
+        let mist = (1.0 - exp(-max(fog_path - mix(20.0, 4.5, snow_veil), 0.0) * (0.0075 + 0.015 * snow_veil + 0.010 * storm) * height_factor * gust_wave)) * (0.04 + 0.14 * weather + 0.28 * snow_veil);
         let dust = (1.0 - exp(-max(dist_cam - 5.0, 0.0) * 0.014 * u.fog_params.w)) * 0.44 * u.fog_params.w;
-        let fog_amt = clamp(max(dist_fog, mist) + dust, 0.0, mix(0.72, 0.90, snow_veil));
+        let fog_amt = clamp(max(dist_fog, mist) + dust, 0.0, mix(0.72, 0.93, snow_veil));
         let fog_col = mix(u.fog_color_density.rgb, vec3<f32>(0.42, 0.40, 0.37), u.fog_params.w * 0.55);
         hdr = mix(hdr, fog_col, fog_amt);
         // Aerial horizon fog only. Preserve contrast looking straight down

@@ -150,27 +150,104 @@ fn vs_glass(v: VertexIn, @builtin(instance_index) index: u32) -> GlassVarying {
     return out;
 }
 
-// Droplets are anchored to the pane in the model's coordinates. The head
-// moves past them. Only a few larger droplets slowly slide down at a time.
-fn glass_rain(plane: vec2<f32>, t: f32, intensity: f32) -> vec2<f32> {
-    let pos = plane * vec2<f32>(27.0, 15.0);
-    let cell = bitcast<vec2<u32>>(vec2<i32>(floor(pos)));
-    var h = (cell.x * 1597334677u) ^ (cell.y * 3812015801u);
+fn glass_hash(cell: vec2<i32>) -> vec3<f32> {
+    let c = bitcast<vec2<u32>>(cell);
+    var h = (c.x * 1597334677u) ^ (c.y * 3812015801u);
     h = (h ^ (h >> 16u)) * 2246822519u;
     h = h ^ (h >> 13u);
-    let seed = vec3<f32>(vec3<u32>(h, h >> 8u, h >> 16u) & vec3<u32>(255u)) / 255.0;
-    let life = fract(t * (0.21 + 0.24 * seed.z) + seed.y);
-    let active_drop = smoothstep(0.0, 0.13, life) * (1.0 - smoothstep(0.76, 1.0, life))
-        * smoothstep(0.0, 0.24, intensity - seed.z);
-    let path = smoothstep(0.39, 0.92, life) * smoothstep(0.51, 0.92, seed.x);
-    let middle = vec2<f32>(0.14 + 0.72 * seed.x, 0.13 + 0.23 * seed.y + 0.51 * path);
-    let rel = (fract(pos) - middle) * vec2<f32>(1.0, 1.8);
-    let radius = 0.041 + seed.y * 0.041 + path * 0.025;
-    let head = 1.0 - smoothstep(radius - 0.024, radius + 0.022, length(rel));
-    let tail = (1.0 - smoothstep(0.012, 0.039, abs(rel.x)))
-        * smoothstep(-0.88 * path - 0.05, 0.0, rel.y) * (1.0 - step(0.0, rel.y));
-    return vec2<f32>(active_drop * max(head, tail * 0.28 * path),
-        smoothstep(-0.022, 0.01, rel.x * 0.4 - rel.y));
+    return vec3<f32>(vec3<u32>(h, h >> 8u, h >> 16u) & vec3<u32>(255u)) / 255.0;
+}
+
+// Single non-repeating metric-scaled layer of gravity-sliding windshield drops:
+// realistic 5-10 mm teardrops, stick-slip descent, glass-anchored wiggle, delicate 2 mm wet trails,
+// and crisp translucent glass refraction (zero distortion, zero milky smears, zero dark stones).
+fn glass_rain_layer(
+    plane: vec2<f32>,
+    t: f32,
+    intensity: f32,
+    scale: vec2<f32>,
+    speed: f32,
+    offset: vec2<f32>,
+    base_rad_m: f32,
+) -> vec3<f32> {
+    var uv = plane * scale + offset;
+    let col_id = floor(uv.x);
+    let col_seed = glass_hash(vec2<i32>(i32(col_id), 17));
+    // Continuous downward stick-slip flow across tall lanes (zero cell-wrap pops!).
+    let base_scroll = t * speed * (0.65 + 0.65 * col_seed.x) + col_seed.y * 19.3;
+    let lane_scroll = base_scroll + 0.12 * sin(base_scroll * 3.14159 + col_seed.z * 6.28318);
+    uv.y -= lane_scroll;
+    let cell = vec2<i32>(floor(uv));
+    let f = fract(uv);
+    let seed = glass_hash(cell);
+
+    let presence = smoothstep(0.0, 0.28, intensity - seed.z * 0.60);
+    if (presence < 0.01) {
+        return vec3<f32>(0.0);
+    }
+
+    // Glass-anchored horizontal meander so the wet trail follows the exact path the drop ran down.
+    let wiggle = sin(plane.y * 10.5 + col_seed.x * 6.28318 + seed.y * 2.4) * 0.10
+        + sin(plane.y * 23.0 + col_seed.y * 6.28318) * 0.035;
+    let drop_x = clamp(0.24 + 0.52 * seed.x + wiggle, 0.14, 0.86);
+    let drop_y = 0.74 + 0.14 * seed.y;
+
+    // Convert cell delta back to exact metres on the pane so drops keep true teardrop proportions!
+    let dm = (f - vec2<f32>(drop_x, drop_y)) / scale;
+    let rad_m = base_rad_m * (0.78 + 0.52 * seed.y);
+    // Natural slightly-elongated raindrop head (height ~ 1.45x width) with crisp glossy edge.
+    let dist_head = length(vec2<f32>(dm.x, dm.y * 0.68));
+    let head = 1.0 - smoothstep(rad_m * 0.68, rad_m, dist_head);
+
+    // Delicate 1.5-2.5 mm translucent wet trail trailing ABOVE the sliding drop (dm.y < 0).
+    let above_m = max(-dm.y, 0.0);
+    let trail_len_m = 0.16 + 0.10 * seed.x;
+    let in_trail = select(0.0, 1.0, (dm.y < 0.0) && (above_m < trail_len_m));
+    let trail_t = clamp(1.0 - above_m / trail_len_m, 0.0, 1.0);
+    let trail_w_m = rad_m * (0.28 * trail_t + 0.10);
+    let trail = in_trail * (1.0 - smoothstep(trail_w_m * 0.45, trail_w_m, abs(dm.x))) * trail_t * trail_t;
+
+    // Tiny 2-3 mm satellite micro-beads detaching along the fresh wet trail behind the drop.
+    let sat_phase = fract(plane.y * 26.0 + seed.z * 5.7) - 0.5;
+    let sat_dm = vec2<f32>(dm.x, sat_phase / 26.0);
+    let sat_r = rad_m * 0.44;
+    let sat = in_trail * (1.0 - smoothstep(sat_r * 0.55, sat_r, length(sat_dm))) * trail_t * 0.72;
+
+    let alpha = presence * clamp(max(head, max(trail * 0.24, sat * 0.62)), 0.0, 1.0);
+    // Crisp lower meniscus refraction highlight + thin rim outline (clear water, never milky white or dark stone).
+    let rim = smoothstep(rad_m * 0.48, rad_m * 0.94, dist_head) * head;
+    let lower_lens = smoothstep(-rad_m * 0.10, rad_m * 0.85, dm.y) * head;
+    let spec = clamp(lower_lens * 0.90 + rim * 0.50 + sat * 0.55 + trail * 0.22, 0.0, 1.0);
+    return vec3<f32>(alpha, spec, rim);
+}
+
+// Fine isotropic 3-4.5 mm clinging micro-droplets scattered between the sliding rivulets.
+fn glass_mist_beads(plane: vec2<f32>, t: f32, intensity: f32) -> vec2<f32> {
+    let scale = vec2<f32>(22.0, 22.0);
+    let uv = plane * scale + vec2<f32>(3.7, 5.3);
+    let cell = vec2<i32>(floor(uv));
+    let f = fract(uv);
+    let seed = glass_hash(cell);
+    let life = fract(t * (0.08 + 0.07 * seed.z) + seed.y);
+    let is_live = smoothstep(0.0, 0.18, life) * (1.0 - smoothstep(0.75, 1.0, life))
+        * smoothstep(0.0, 0.30, intensity - seed.z * 0.68);
+    let center = vec2<f32>(0.24 + 0.52 * seed.x, 0.24 + 0.44 * seed.y + life * 0.18);
+    let dm = (f - center) / scale;
+    let rad_m = 0.0028 + 0.0022 * seed.x;
+    let bead = (1.0 - smoothstep(rad_m * 0.60, rad_m, length(dm))) * is_live;
+    let spec = smoothstep(-rad_m * 0.15, rad_m * 0.70, dm.y) * bead;
+    return vec2<f32>(bead * 0.62, spec);
+}
+
+// Three prime-scaled non-repeating metric layers of sliding drops & clinging beads anchored to the pane.
+fn glass_rain(plane: vec2<f32>, t: f32, intensity: f32) -> vec3<f32> {
+    let a = glass_rain_layer(plane, t, intensity, vec2<f32>(6.7, 2.2), 0.42, vec2<f32>(0.0, 0.0), 0.0085);
+    let b = glass_rain_layer(plane, t, intensity * 0.92, vec2<f32>(11.3, 3.1), 0.28, vec2<f32>(4.17, 2.83), 0.0060);
+    let m = glass_mist_beads(plane, t, intensity);
+    let alpha = clamp(max(max(a.x, b.x * 0.85), m.x), 0.0, 1.0);
+    let spec = clamp(max(max(a.y, b.y * 0.85), m.y), 0.0, 1.0);
+    let rim = clamp(max(a.z, b.z * 0.80), 0.0, 1.0);
+    return vec3<f32>(alpha, spec, rim);
 }
 
 // Only the inner face of each pane contributes. Preserve the authored pixel
@@ -193,10 +270,14 @@ fn fs_glass(i: GlassVarying) -> @location(0) vec4<f32> {
         + frame.sun_dir.w * (0.018 + 0.04 * streak);
     let rain = bitcast<f32>(frame.cab.w);
     if (rain > 0.01) {
-        let bead = glass_rain(i.pane_m, bitcast<f32>(frame.cab.z), rain);
-        let glint = mix(vec3<f32>(0.022,0.030,0.045), vec3<f32>(0.71,0.84,0.96), sky);
-        let reflected = mix(color, glint * bead.y, bead.x);
-        return vec4<f32>(reflected, strength + 0.32 * bead.x);
+        let drop = glass_rain(i.pane_m, bitcast<f32>(frame.cab.z), rain);
+        // Clear translucent water lens with crisp specular rim & lower meniscus highlight.
+        let water_body = mix(vec3<f32>(0.09, 0.14, 0.20), vec3<f32>(0.36, 0.48, 0.60), sky);
+        let water_glint = mix(vec3<f32>(0.28, 0.38, 0.52), vec3<f32>(0.90, 0.96, 1.0), sky);
+        let drop_col = mix(water_body, water_glint, clamp(drop.y * 0.85 + drop.z * 0.35, 0.0, 1.0));
+        let reflected = mix(color, drop_col, drop.x * 0.88);
+        let wet_sheen = rain * 0.016;
+        return vec4<f32>(reflected, clamp(strength + wet_sheen + drop.x * (0.11 + 0.28 * drop.y), 0.0, 0.56));
     }
     return vec4<f32>(color, strength);
 }

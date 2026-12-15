@@ -13,6 +13,8 @@ struct PostFinalUniforms {
     medical: vec4<f32>, // low health, effective pain, tunnel, analgesic
     stimulant: vec4<f32>, // adrenaline, nausea
     scope: vec4<f32>, // aperture radius in screen heights, signed XY lag, lag magnitude
+    blizzard: vec4<f32>, // x = face gust dust/streaks, y = edge frost, z = wind_screen_x, w = headwind_01
+    weather_fx: vec4<f32>, // x = rain_face, y = pitch_up_01, z = lightning_flash, w = lightning_close
 };
 
 @group(0) @binding(0) var<uniform> u: PostFinalUniforms;
@@ -47,6 +49,227 @@ fn unproject_relative(uv: vec2<f32>, rev_depth: f32) -> vec3<f32> {
 
 fn hash21(p: vec2<f32>) -> f32 {
     return fract(sin(dot(p, vec2<f32>(12.9898, 78.233))) * 43758.5453);
+}
+
+fn bliz_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = hash21(i);
+    let b = hash21(i + vec2<f32>(1.0, 0.0));
+    let c = hash21(i + vec2<f32>(0.0, 1.0));
+    let d = hash21(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn bliz_fbm(p_in: vec2<f32>) -> f32 {
+    let rot = mat2x2<f32>(0.80, -0.60, 0.60, 0.80);
+    var p = p_in;
+    var v = 0.0;
+    var a = 0.50;
+    for (var i = 0u; i < 4u; i = i + 1u) {
+        v += a * bliz_noise(p);
+        p = rot * p * 2.07 + vec2<f32>(17.3, 9.1);
+        a *= 0.50;
+    }
+    return v;
+}
+
+fn bliz_streak_layer(p_rot: vec2<f32>, freq: vec2<f32>, speed: f32, t: f32, density: f32, seed: vec2<f32>) -> f32 {
+    let q = vec2<f32>(p_rot.x * freq.x - t * speed, p_rot.y * freq.y) + seed;
+    let cell = floor(q);
+    let f = fract(q);
+    let h = hash21(cell);
+    if (h < density) {
+        return 0.0;
+    }
+    let ox = 0.24 + 0.52 * fract(h * 19.37);
+    let oy = 0.22 + 0.56 * fract(h * 43.11);
+    let half_len = 0.14 + 0.16 * fract(h * 31.7);
+    let half_w = 0.075 + 0.045 * fract(h * 61.3);
+    let dx = abs(f.x - ox);
+    let dy = abs(f.y - oy);
+    if (dx > half_len || dy > half_w) {
+        return 0.0;
+    }
+    // Crisp 2-step pixel snow speck / short wind dash (Minecraft voxel style, zero blurry glow).
+    let core = select(0.55, 1.0, dx < half_len * 0.55);
+    return core * (0.55 + 0.45 * fract(h * 97.13));
+}
+
+fn apply_blizzard_face(
+    linear_rgb: vec3<f32>,
+    pos_xy: vec2<f32>,
+    dims: vec2<i32>,
+    aspect: f32,
+    day_factor: f32,
+    t: f32,
+    bliz: vec4<f32>,
+) -> vec3<f32> {
+    let gust = clamp(bliz.x, 0.0, 1.25);
+    let frost = clamp(bliz.y, 0.0, 1.12);
+    let wind_x = clamp(bliz.z, -1.0, 1.0);
+    let headwind = clamp(bliz.w, 0.0, 1.0);
+
+    // Snap screen-space snow/frost coordinates onto a crisp Minecraft-scaled virtual pixel grid (~240p vertical).
+    let dim_f = max(vec2<f32>(dims), vec2<f32>(1.0));
+    let px_step = max(2.0, round(dim_f.y / 240.0));
+    let pix_id = floor(pos_xy / px_step);
+    let pix_uv = (pix_id * px_step + vec2<f32>(px_step * 0.5)) / dim_f;
+    let centered = pix_uv - vec2<f32>(0.5);
+
+    var perc = sqrt(clamp(linear_rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
+    let day = smoothstep(0.0, 0.78, day_factor);
+    let snow_bright = mix(0.44, 1.0, day);
+    let fuv = centered * vec2<f32>(aspect, 1.0);
+    let rad = length(fuv);
+
+    // 1. Pixel-stepped sweeping snowdust veil + crisp pixel snow flecks whipping across eyes.
+    if (gust > 0.002) {
+        let base_dir = normalize(vec2<f32>(wind_x * 1.35 + 0.16 * (1.0 - abs(wind_x)), 0.34 + 0.18 * headwind));
+        let radial = fuv / max(rad, 0.22);
+        let fan_dir = normalize(radial * vec2<f32>(1.0, 0.72) + vec2<f32>(wind_x * 0.45, 0.34));
+        let flow_dir = normalize(mix(base_dir, fan_dir, smoothstep(0.60, 0.98, headwind) * 0.34));
+        let p_rot = vec2<f32>(
+            dot(fuv, flow_dir),
+            dot(fuv, vec2<f32>(-flow_dir.y, flow_dir.x)),
+        );
+
+        let gust_wave = 0.64 + 0.36 * (0.5 + 0.5 * sin(t * 1.85 + sin(t * 0.71) * 1.3));
+        let veil_raw = smoothstep(
+            0.38,
+            0.88,
+            bliz_fbm(vec2<f32>(p_rot.x * 2.1 - t * 3.0, p_rot.y * 5.6 + sin(p_rot.x * 2.1 - t * 1.1) * 0.22)),
+        );
+        // Subtle 5-step pixel-art veil so snowdust matches the voxel world cleanly.
+        let veil_step = round(veil_raw * 5.0) / 5.0;
+        let center_relief = mix(0.42, 1.0, smoothstep(0.10, 0.65, rad));
+        let veil_amt = clamp(veil_step * gust * gust_wave * center_relief * 0.14, 0.0, 0.18);
+        let veil_col = vec3<f32>(0.85, 0.91, 0.98) * snow_bright;
+        perc = mix(perc, max(perc, veil_col), veil_amt);
+
+        // Two crisp pixel-snapped layers of fast wind-whipped snow pixels darting past the face.
+        let s_near = bliz_streak_layer(p_rot, vec2<f32>(7.5, 30.0), 11.5, t, 0.74, vec2<f32>(1.3, 4.7));
+        let s_mid = bliz_streak_layer(p_rot, vec2<f32>(13.0, 50.0), 8.0, t, 0.68, vec2<f32>(17.9, 9.2));
+        let streak_relief = mix(0.55, 1.0, smoothstep(0.05, 0.32, rad));
+        let streak_amt = clamp((s_near * 0.58 + s_mid * 0.42) * gust * gust_wave * streak_relief * 0.48, 0.0, 0.52);
+        let flake_col = vec3<f32>(0.92, 0.96, 1.0) * mix(0.54, 1.0, day);
+        perc = perc + flake_col * streak_amt * (1.0 - perc * 0.56);
+
+        let luma = dot(perc, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let chill = clamp(gust * gust_wave * 0.07, 0.0, 0.09);
+        perc = mix(perc, vec3<f32>(luma) * vec3<f32>(0.91, 0.96, 1.04), chill);
+    }
+
+    // 2. Minecraft-style pixelated frost / ice rime creeping from corners & outer border (ordered pixel steps).
+    if (frost > 0.002) {
+        let edge_r = length(fuv * vec2<f32>(1.03, 1.13));
+        let corner_bias = smoothstep(0.55, 1.12, abs(fuv.x) + abs(fuv.y));
+        let cloud = bliz_fbm(fuv * 5.8 + vec2<f32>(2.1, -1.7));
+        let spike = bliz_fbm(fuv * 13.5 + vec2<f32>(-4.3, 6.2));
+        let pix_hash = hash21(pix_id + vec2<f32>(13.7, 29.3));
+        let bayer = fract((pix_id.x * 0.5 + pix_id.y * 0.25) + 0.125);
+        let raw_rim = smoothstep(0.53, 1.00, edge_r + (cloud - 0.48) * 0.26 + corner_bias * (spike - 0.42) * 0.22)
+            * smoothstep(0.44, 0.70, edge_r);
+        // Quantized 4-level pixel-art frost edge with crystalline corner teeth (no smooth blur or worms).
+        let q_rim = floor(clamp(raw_rim * frost * 4.4 + (bayer - 0.5) * 0.45 + (pix_hash - 0.5) * 0.35, 0.0, 4.0)) * 0.25;
+        let frost_amt = clamp(q_rim * 0.38, 0.0, 0.40);
+        let glint = select(0.0, 1.0, raw_rim > 0.36 && pix_hash > 0.90);
+        let frost_col = mix(vec3<f32>(0.76, 0.87, 0.97), vec3<f32>(0.96, 0.99, 1.0), glint * 0.75 + step(0.6, pix_hash) * 0.25) * mix(0.48, 1.0, day);
+        let luma = dot(perc, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let chilled = mix(perc, vec3<f32>(luma) * vec3<f32>(0.88, 0.95, 1.05), q_rim * 0.30);
+        perc = mix(chilled, max(chilled, frost_col), frost_amt) + vec3<f32>(0.94, 0.98, 1.0) * (glint * frost * 0.18 * snow_bright);
+    }
+
+    perc = clamp(perc, vec3<f32>(0.0), vec3<f32>(1.0));
+    return perc * perc;
+}
+
+// Minecraft-scaled (~240p) delicate translucent pixel raindrops & thin sliding water trickles on outer visor.
+fn apply_rain_face(
+    linear_rgb: vec3<f32>,
+    pos_xy: vec2<f32>,
+    dims: vec2<i32>,
+    aspect: f32,
+    day_factor: f32,
+    t: f32,
+    rain_face: f32,
+    wind_x: f32,
+) -> vec3<f32> {
+    let dim_f = max(vec2<f32>(dims), vec2<f32>(1.0));
+    // Crisp fine pixel scale (~360p virtual pixels) so visor drops look delicate, never chunky confetti.
+    let px_step = max(2.0, round(dim_f.y / 360.0));
+    let pix_id = floor(pos_xy / px_step);
+    let pix_uv = (pix_id * px_step + vec2<f32>(px_step * 0.5)) / dim_f;
+    let centered = pix_uv - vec2<f32>(0.5);
+    let fuv = centered * vec2<f32>(aspect, 1.0);
+    let rad = length(fuv);
+
+    // Keep central ~70% of the visor completely crisp & clear; droplets cling near outer borders.
+    let edge_mask = smoothstep(0.38, 0.76, rad);
+    if (edge_mask < 0.01) {
+        return linear_rgb;
+    }
+
+    var perc = sqrt(clamp(linear_rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
+    let day = smoothstep(0.0, 0.78, day_factor);
+    let rain_w = clamp(rain_face, 0.0, 1.25);
+
+    // 1. Slender sliding water rivulets (sparse narrow vertical trickles with slight storm slant).
+    let slant = wind_x * 0.12;
+    let suv_a = vec2<f32>((fuv.x - fuv.y * slant) * 24.0, fuv.y * 3.8);
+    let col_a = floor(suv_a.x);
+    let ca_h = hash21(vec2<f32>(col_a, 11.3));
+    let scroll_a = t * (0.42 + 0.36 * ca_h) + ca_h * 17.0;
+    let cy_a = suv_a.y - scroll_a - 0.09 * sin(scroll_a * 3.14159 + ca_h * 6.0);
+    let cell_a = floor(vec2<f32>(suv_a.x, cy_a));
+    let fa = fract(vec2<f32>(suv_a.x, cy_a));
+    let ha = hash21(cell_a + vec2<f32>(3.1, 7.7));
+
+    var streak_a = 0.0;
+    var glint_a = 0.0;
+    if (ha > (0.82 - clamp(rain_w * 0.18, 0.0, 0.22))) {
+        let dx = abs(fa.x - (0.28 + 0.44 * fract(ha * 19.7)));
+        let head_y = 0.78;
+        let in_head = (dx < 0.072) && (abs(fa.y - head_y) < 0.042);
+        let above = head_y - fa.y;
+        let in_tail = (dx < 0.036) && (above > 0.0) && (above < 0.44);
+        streak_a = select(0.0, 0.40 * (1.0 - above / 0.44), in_tail);
+        streak_a = max(streak_a, select(0.0, 0.85, in_head));
+        glint_a = select(0.0, 1.0, in_head && (fa.y > head_y + 0.006));
+    }
+
+    // 2. Sparse tiny clinging micro-droplets near the outer edge of the visor.
+    let duv = fuv * vec2<f32>(42.0, 32.0) + vec2<f32>(5.3, 2.9);
+    let dcell = floor(duv);
+    let df = fract(duv);
+    let dh = hash21(dcell);
+    let life = fract(t * (0.18 + 0.16 * dh) + fract(dh * 37.3));
+    let alive = smoothstep(0.0, 0.18, life) * (1.0 - smoothstep(0.75, 1.0, life));
+    var bead_a = 0.0;
+    var bead_g = 0.0;
+    if (dh > (0.90 - clamp(rain_w * 0.10, 0.0, 0.12)) && alive > 0.05) {
+        let bx = 0.25 + 0.50 * fract(dh * 13.1);
+        let by = 0.22 + 0.44 * fract(dh * 29.7) + life * 0.18;
+        let bdx = abs(df.x - bx);
+        let bdy = abs(df.y - by);
+        if (bdx < 0.105 && bdy < 0.105) {
+            bead_a = 0.64 * alive;
+            bead_g = select(0.15, 0.90, df.y > by + 0.02);
+        }
+    }
+
+    let wet = clamp(max(streak_a, bead_a) * edge_mask * rain_w, 0.0, 0.82);
+    let glint = clamp(max(glint_a, bead_g * bead_a) * edge_mask * rain_w, 0.0, 1.0);
+    if (wet > 0.01) {
+        // Translucent wet water refraction sheen + crisp lower meniscus glint (never opaque white squares).
+        let cool_refract = perc * vec3<f32>(1.04, 1.11, 1.20) + vec3<f32>(0.02, 0.04, 0.07) * mix(0.35, 1.0, day);
+        perc = mix(perc, cool_refract, wet * 0.42);
+        let spec_col = vec3<f32>(0.78, 0.90, 1.0) * mix(0.28, 0.82, day);
+        perc = perc + spec_col * (glint * 0.26 + wet * 0.04) * (1.0 - perc * 0.55);
+    }
+    perc = clamp(perc, vec3<f32>(0.0), vec3<f32>(1.0));
+    return perc * perc;
 }
 
 fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
@@ -310,6 +533,37 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     if (u.feed.x > 0.5) {
         color = feed_finish(color, in.uv, in.pos.xy);
+    } else if (optics == 0u && !strategic_map) {
+        if (u.blizzard.x > 0.002 || u.blizzard.y > 0.002) {
+            color = apply_blizzard_face(
+                color,
+                in.pos.xy,
+                dims,
+                aspect,
+                u.camera_world_y_time.w,
+                u.camera_world_y_time.z,
+                u.blizzard,
+            );
+        }
+        if (u.weather_fx.x > 0.004) {
+            color = apply_rain_face(
+                color,
+                in.pos.xy,
+                dims,
+                aspect,
+                u.camera_world_y_time.w,
+                u.camera_world_y_time.z,
+                u.weather_fx.x,
+                u.blizzard.z,
+            );
+        }
+        // Close-range lightning strike electric overexposure flash & smooth eye recovery.
+        if (u.weather_fx.w > 0.005) {
+            let flash = clamp(u.weather_fx.w, 0.0, 1.0);
+            let wash = vec3<f32>(0.76, 0.86, 1.0);
+            color = mix(color, max(color, wash), flash * 0.36) + wash * (flash * flash * 0.24);
+            color = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
+        }
     }
     // Java medical colors and falloff operate in display space. Keep the
     // capillary pattern independent of lens filtering and camera motion.

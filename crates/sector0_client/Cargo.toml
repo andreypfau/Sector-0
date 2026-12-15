@@ -62,6 +62,7 @@ mcrs_minecraft_datapack.workspace = true
 mcrs_minecraft_dimension_environment.workspace = true
 mcrs_minecraft_engine_item.workspace = true
 mcrs_minecraft_engine_world.workspace = true
+mcrs_minecraft_entity.workspace = true
 mcrs_minecraft_entity_render = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
 mcrs_minecraft_entity_visual = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
 mcrs_minecraft_environment.workspace = true

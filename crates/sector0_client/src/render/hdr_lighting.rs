@@ -35,6 +35,7 @@ struct HdrLightingUniforms {
     cover: [f32; 4],
     moon: [f32; 4],
     cab: cabin::CabLight,
+    storm_fx: [f32; 4], // x = cloud_cover, y = lightning_flash, z = lightning_close, w = pad
 }
 
 /// Fade before the rectangular edge of the streamed world in either palette.
@@ -93,6 +94,9 @@ pub(crate) struct ExtractedHdrEnv {
     wetness: f32,
     rain: f32,
     thunder: f32,
+    cloud_cover: f32,
+    lightning_flash: f32,
+    lightning_close: f32,
     pane_rain: f32,
     blizzard_haze: f32,
     time_sec: f32,
@@ -142,6 +146,9 @@ impl ExtractedHdrEnv {
         self.wetness = atm.wetness;
         self.rain = atm.rain_level;
         self.thunder = atm.thunder_level;
+        self.cloud_cover = atm.cloud_cover;
+        self.lightning_flash = atm.lightning_flash;
+        self.lightning_close = atm.lightning_close;
         self.pane_rain = atm.liquid_precipitation();
         self.blizzard_haze = atm.blizzard_haze;
         self.ground_mist_base_y = atm.ground_mist_base_y;
@@ -522,10 +529,15 @@ pub(crate) fn run_hdr_lighting(
     } else {
         0.0
     };
+    let blizzard_storm = ((snow_veil - 0.42) / 0.58).clamp(0.0, 1.0);
     let fog_rgb = if snow_veil > 0.001 {
         let day_scale = 0.20 + 0.80 * day_factor;
-        let snow_col = [0.74 * day_scale, 0.80 * day_scale, 0.88 * day_scale];
-        let blend = snow_veil * 0.84;
+        let snow_col = [
+            (0.74 + 0.04 * blizzard_storm) * day_scale,
+            (0.80 + 0.03 * blizzard_storm) * day_scale,
+            (0.88 + 0.03 * blizzard_storm) * day_scale,
+        ];
+        let blend = (snow_veil * 0.84 + blizzard_storm * 0.08).clamp(0.0, 0.94);
         [
             fog_rgb[0] + (snow_col[0] - fog_rgb[0]) * blend,
             fog_rgb[1] + (snow_col[1] - fog_rgb[1]) * blend,
@@ -541,8 +553,8 @@ pub(crate) fn run_hdr_lighting(
         // Scale atmospheric fog gently with render distance so 50-chunk vistas stay readable.
         let vd = env.view_distance_chunks.max(12.0);
         let base = ((0.0014 + 0.0044 * env.rain) * (14.0 / vd).powf(0.75)).clamp(0.00045, 0.006);
-        let snow_add = snow_veil * (0.009 + 0.022 * snow_veil);
-        (base + snow_add).clamp(0.00045, 0.036)
+        let snow_add = snow_veil * (0.0085 + 0.020 * snow_veil) + blizzard_storm * 0.015;
+        (base + snow_add).clamp(0.00045, 0.046)
     } else {
         0.0
     };
@@ -580,9 +592,23 @@ pub(crate) fn run_hdr_lighting(
         }
     }
 
+    let storm_fx = if plan.enable_atmosphere
+        && env.config.optics == OpticsMode::None
+        && !env.tactical_overhead_active
+    {
+        [
+            env.cloud_cover.clamp(0.0, 1.0),
+            env.lightning_flash.clamp(0.0, 1.0),
+            env.lightning_close.clamp(0.0, 1.0),
+            0.0,
+        ]
+    } else {
+        [0.0; 4]
+    };
     let u = HdrLightingUniforms {
         stars: env.stars,
         cab: env.cab.map(|(_, c)| c).unwrap_or_default(),
+        storm_fx,
         cover,
         moon,
         relative_from_clip: rel_from_clip.to_cols_array_2d(),
@@ -857,6 +883,7 @@ mod tests {
         for (name, src) in [
             ("hdr_lighting.wgsl", hdr_src),
             ("viewmodel.wgsl", vm_src),
+            ("geo_gbuffer.wgsl", include_str!("../shaders/geo_gbuffer.wgsl")),
             ("post_final+camera_feed.wgsl", post_src.as_str()),
         ] {
             let module = wgsl::parse_str(src)

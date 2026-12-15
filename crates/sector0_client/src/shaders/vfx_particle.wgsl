@@ -111,7 +111,20 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var col = in.color_alpha.rgb;
 
     if (kind == 7u) {
-        shape = (1.0 - smoothstep(0.46, 1.0, abs(p.y))) * (0.35 + 0.65 * in.uv.x);
+        // Minecraft / Sector-0 pixel-art raindrop streak: crisp stepped vertical pixels with brighter lower head.
+        let px = floor(in.uv * vec2<f32>(8.0, 2.0));
+        let u_step = (px.x + 0.5) / 8.0;
+        let head = select(0.0, 1.0, px.x >= 5.5);
+        let tail = smoothstep(0.0, 0.35, u_step);
+        let across = select(0.62, 1.0, abs(p.y) < 0.58);
+        let raw_s = clamp((0.36 + 0.64 * u_step) * tail * across + head * 0.18, 0.0, 1.0);
+        shape = round(raw_s * 4.0) / 4.0;
+        col = col * select(0.88, 1.16, head > 0.5);
+        if (u.fog_color_density.w > 0.00001) {
+            let part_dist = length(in.world_rel - u.cam_pos_time.xyz);
+            let fog_amt = clamp((1.0 - exp(-part_dist * u.fog_color_density.w)) * 0.55, 0.0, 0.60);
+            col = mix(col, u.fog_color_density.rgb, fog_amt);
+        }
     } else if (kind == 8u) {
         let q = floor(in.uv * 6.0);
         let side = abs(q.x - 2.5);
@@ -121,21 +134,82 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let q = (floor(p * 7.0) + vec2<f32>(0.5)) / 7.0;
         shape = 1.0 - smoothstep(0.06, 0.17, abs(length(q) - 0.80));
     } else if (kind == 10u) {
-        // Pixel-art snowfall: blowing ground snow ribbon when soft_fade > 0.05, else crisp 6x6 voxel flake.
+        // Minecraft / Sector-0 pixel-art snow: crisp scattered pixel-grain wind streams (soft_fade > 0.05)
+        // and tiny sharp pixel snowflakes / stepped wind dashes (soft_fade <= 0.05).
         if (in.info.w > 0.05) {
-            let cell = (floor(in.uv * vec2<f32>(12.0, 4.0)) + vec2<f32>(0.5)) / vec2<f32>(12.0, 4.0);
-            let along = smoothstep(0.0, 0.28, cell.x) * smoothstep(1.0, 0.68, cell.x);
-            let across = 1.0 - smoothstep(0.20, 1.0, abs(cell.y - 0.5) * 2.0);
-            shape = round(clamp(along * across, 0.0, 1.0) * 4.0) / 4.0;
+            let grid = vec2<f32>(20.0, 5.0);
+            let px = floor(in.uv * grid);
+            let cell = (px + vec2<f32>(0.5)) / grid;
+            let along = smoothstep(0.0, 0.24, cell.x) * smoothstep(1.0, 0.72, cell.x);
+            let across = 1.0 - smoothstep(0.15, 1.0, abs(cell.y - 0.5) * 2.0);
+            let env = along * across;
+            let seed = floor(rot * 19.0);
+            // Scramble row offsets so snowdust grains look organic instead of neat horizontal lines.
+            let scrambled = vec2<f32>(px.x + floor(px.y * 5.3), px.y + floor(px.x * 0.35));
+            let h = voxel_hash21(scrambled + vec2<f32>(seed * 3.7, seed * 7.1));
+            // Sparse crisp pixel snow grains clustered along the wind stream (no solid bars or blurry fog).
+            let grain = select(0.0, 0.65 + 0.35 * fract(h * 13.7), h > (1.0 - env * 0.76));
+            let base_mist = select(0.0, 0.25, env > 0.45 && h > 0.38);
+            let raw_s = max(grain * env, base_mist);
+            shape = round(clamp(raw_s, 0.0, 1.0) * 4.0) / 4.0;
+            let shade = select(0.86, 1.04, fract(h * 29.3) > 0.45);
+            col = col * shade;
+        } else if (age_01 > 0.15) {
+            // Wind-driven blizzard snowflake: slender crisp 5x4 pixel-art dash (tiny core, never a fat rectangle).
+            let px = floor(in.uv * vec2<f32>(5.0, 4.0));
+            let center_row = (px.y > 0.5) && (px.y < 2.5);
+            let thin_row = (px.y > 0.5) && (px.y < 1.5);
+            let row_ok = select(thin_row, center_row, (fract(rot * 5.7) > 0.55) && (px.x > 0.5) && (px.x < 3.5));
+            let tail = 1.0 - abs((px.x + 0.5) / 5.0 - 0.54) * 1.45;
+            let stepped = round(clamp(tail, 0.0, 1.0) * 3.0) / 3.0;
+            shape = select(0.0, stepped, row_ok);
+            col = col * select(0.88, 1.04, px.x >= 1.5 && px.x <= 3.5);
         } else {
-            let cell = floor(in.uv * 6.0);
-            let dc = abs(cell - vec2<f32>(2.5, 2.5));
-            let manhattan = dc.x + dc.y;
-            let core = select(0.0, 1.0, manhattan <= 1.2);
-            let arms = select(0.0, 0.72, manhattan <= 2.2 && (dc.x <= 0.6 || dc.y <= 0.6));
-            shape = max(core, arms);
-            col = col * mix(0.86, 1.04, core);
+            // Calm falling snow: crisp 4x4 Minecraft pixel-art flake (3 tiny pixel variants, zero giant crosses).
+            let px = floor(in.uv * 4.0);
+            let dc = abs(px - vec2<f32>(1.5, 1.5));
+            let m = dc.x + dc.y;
+            let variant = fract(rot * 7.3);
+            if (variant < 0.45) {
+                // Crisp 2x2 pixel snow speck.
+                shape = select(0.0, 1.0, dc.x < 1.0 && dc.y < 1.0);
+            } else if (variant < 0.80) {
+                // Crisp 3-pixel diamond/plus flake.
+                let core = select(0.0, 1.0, m <= 1.1);
+                let arm = select(0.0, 0.75, m <= 1.6 && (dc.x < 0.6 || dc.y < 0.6));
+                shape = max(core, arm);
+            } else {
+                // Crisp 4x4 pixel crystal with stepped corners.
+                let core = select(0.0, 1.0, dc.x < 1.0 && dc.y < 1.0);
+                let tips = select(0.0, 0.65, m <= 2.1 && (dc.x < 0.6 || dc.y < 0.6));
+                shape = max(core, tips);
+            }
+            col = col * select(0.88, 1.04, m <= 1.1);
         }
+        // Blend snow particles softly into blizzard atmospheric fog with distance.
+        if (u.fog_color_density.w > 0.00001) {
+            let part_dist = length(in.world_rel - u.cam_pos_time.xyz);
+            let fog_amt = clamp((1.0 - exp(-part_dist * u.fog_color_density.w)) * 0.72, 0.0, 0.75);
+            col = mix(col, u.fog_color_density.rgb, fog_amt);
+        }
+    } else if (kind == 11u) {
+        // Pixel-art forked lightning bolt segment: jagged stepped pixel core + electric violet-blue corona + double-flicker.
+        let grid = vec2<f32>(10.0, 8.0);
+        let px = floor(in.uv * grid);
+        let u_step = (px.x + 0.5) / grid.x;
+        let v_cell = (px.y + 0.5) / grid.y;
+        let jog = (voxel_hash21(vec2<f32>(px.x, floor(rot * 17.0))) - 0.5) * 0.26;
+        let dist_c = abs((v_cell - 0.5) * 2.0 + jog);
+        let end_taper = smoothstep(0.0, 0.08, u_step) * smoothstep(1.0, 0.92, u_step);
+        let core = select(0.0, 1.0, dist_c < 0.36);
+        let corona = select(0.0, 0.48, dist_c < 0.78);
+        let flicker = select(
+            select(max(0.0, 1.0 - (age_01 - 0.56) / 0.44), 0.94, (age_01 >= 0.34) && (age_01 < 0.56)),
+            select(0.28, 1.0, age_01 < 0.22),
+            age_01 < 0.34,
+        );
+        shape = max(core, corona) * end_taper * flicker;
+        col = mix(col * vec3<f32>(0.55, 0.72, 1.25), col * vec3<f32>(1.35, 1.38, 1.48), core);
     } else if (kind == 0u) {
         // Java-style pixelated 16x16 voxel-grain smoke puff (9 alpha steps, 7 top-left shade steps).
         let cell_uv = (floor(in.uv * 16.0) + vec2<f32>(0.5)) / 16.0;

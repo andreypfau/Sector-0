@@ -4,13 +4,14 @@ use bevy::prelude::*;
 use mcrs_minecraft_client_jar::{ClientJar, Progress, vanilla_data};
 use mcrs_minecraft_client_world::joined_game::CurrentDimension;
 use mcrs_minecraft_dimension_environment::environment::WeatherLevel;
+use mcrs_minecraft_entity::entity_type_keys::EntityType;
 use mcrs_minecraft_nbt::tag::NbtTag;
 use mcrs_minecraft_network::client::{ConnectionEnded, RegistriesReceived};
 use mcrs_minecraft_network::event::Received;
 use mcrs_minecraft_network::join::Configuration;
 use mcrs_minecraft_protocol::Decode;
 use mcrs_minecraft_protocol::packets::configuration::clientbound::ClientboundRegistryData;
-use mcrs_minecraft_protocol_game::clientbound::ClientboundGameEvent;
+use mcrs_minecraft_protocol_game::clientbound::{ClientboundAddEntity, ClientboundGameEvent};
 use mcrs_minecraft_protocol_game::game_event::GameEventKind;
 use mcrs_minecraft_render::CameraOrigin;
 use sector0_protocol::ServerMessage;
@@ -297,16 +298,28 @@ impl BiomeClimateTable {
     }
 }
 
+/// Emitted client-side whenever a server `EntityType::LightningBolt` strike arrives.
+/// Consumed by `vfx_pass` (forked 3D bolt + sparks + point light) and `audio::weather` (long-range thunder).
+#[derive(Message, Clone, Copy, Debug)]
+pub struct LightningStrikeEvent {
+    pub pos: glam::DVec3,
+}
+
 #[derive(Resource, Clone, Debug)]
 pub struct Sector0AtmosphereState {
     pub rain_level: f32,
     pub thunder_level: f32,
+    pub cloud_cover: f32,
     pub wetness: f32,
     pub ground_mist_base_y: f32,
     pub combat_haze: f32,
     pub blast_dust_veil: f32,
     pub snow_cover: f32,
     pub blizzard_haze: f32,
+    pub lightning_flash: f32,
+    pub lightning_close: f32,
+    lightning_age_s: f32,
+    lightning_prox: f32,
     snow_cover_target: f32,
     rain_cover_target: f32,
     pub shock_rings: Vec<ShockRing>,
@@ -317,16 +330,42 @@ impl Default for Sector0AtmosphereState {
         Self {
             rain_level: 0.0,
             thunder_level: 0.0,
+            cloud_cover: 0.0,
             wetness: 0.0,
             ground_mist_base_y: 62.0,
             combat_haze: 0.0,
             blast_dust_veil: 0.0,
             snow_cover: 0.0,
             blizzard_haze: 0.0,
+            lightning_flash: 0.0,
+            lightning_close: 0.0,
+            lightning_age_s: 10.0,
+            lightning_prox: 0.0,
             snow_cover_target: 0.0,
             rain_cover_target: 1.0,
             shock_rings: Vec::new(),
         }
+    }
+}
+
+/// Realistic double-flicker lightning illumination curve over `0.48 s`:
+/// instant primary peak, brief dark notch, secondary restrike pulse, smooth decay.
+#[must_use]
+pub fn lightning_envelope(age_s: f32) -> f32 {
+    if !age_s.is_finite() || age_s < 0.0 || age_s >= 0.48 {
+        return 0.0;
+    }
+    if age_s < 0.065 {
+        1.0 - (age_s / 0.065) * 0.22
+    } else if age_s < 0.105 {
+        let t = (age_s - 0.065) / 0.04;
+        0.78 - 0.56 * t
+    } else if age_s < 0.175 {
+        let t = (age_s - 0.105) / 0.07;
+        0.22 + 0.72 * (t * std::f32::consts::PI).sin().max(0.0)
+    } else {
+        let t = (age_s - 0.175) / 0.305;
+        0.58 * (1.0 - t).powi(2)
     }
 }
 
@@ -371,7 +410,7 @@ impl Sector0AtmosphereState {
         };
     }
 
-    pub(super) fn liquid_precipitation(&self) -> f32 {
+    pub(crate) fn liquid_precipitation(&self) -> f32 {
         // The coverage fractions already exclude snowy and dry columns.
         self.rain_level * self.rain_cover_target.min(1.0 - self.snow_cover)
     }
@@ -382,6 +421,20 @@ impl Sector0AtmosphereState {
         } else {
             1.0
         };
+    }
+
+    pub fn trigger_lightning(&mut self, strike_pos: glam::DVec3, listener_pos: Option<glam::DVec3>) {
+        if !strike_pos.is_finite() {
+            return;
+        }
+        let dist_m = listener_pos
+            .filter(|p| p.is_finite())
+            .map_or(80.0, |p| p.distance(strike_pos) as f32);
+        let prox = (1.0 - dist_m / 180.0).clamp(0.0, 1.0).powi(2);
+        self.lightning_age_s = 0.0;
+        self.lightning_prox = self.lightning_prox.max(prox);
+        self.lightning_flash = 1.0;
+        self.lightning_close = self.lightning_prox;
     }
 
     pub fn step(&mut self, dt: f32, raw_rain: f32, raw_thunder: f32, local_ground_y: Option<f32>) {
@@ -401,8 +454,16 @@ impl Sector0AtmosphereState {
             0.0
         };
 
-        self.rain_level += (target_rain - self.rain_level) * (dt * 3.0).min(1.0);
-        self.thunder_level += (target_thunder - self.thunder_level) * (dt * 3.0).min(1.0);
+        // Storm clouds thicken ahead of full downpour and linger briefly as rain clears.
+        let cloud_target = target_rain.max(target_thunder);
+        let cloud_rate = if cloud_target > self.cloud_cover { 2.4 } else { 0.85 };
+        self.cloud_cover = (self.cloud_cover
+            + (cloud_target - self.cloud_cover) * (dt * cloud_rate).min(1.0))
+        .clamp(0.0, 1.0);
+        let rain_rate = if target_rain > self.rain_level { 1.45 } else { 3.0 };
+        let thunder_rate = if target_thunder > self.thunder_level { 1.35 } else { 3.0 };
+        self.rain_level += (target_rain - self.rain_level) * (dt * rain_rate).min(1.0);
+        self.thunder_level += (target_thunder - self.thunder_level) * (dt * thunder_rate).min(1.0);
         self.snow_cover = (self.snow_cover
             + (self.snow_cover_target - self.snow_cover) * (dt * 1.8).min(1.0))
         .clamp(0.0, 1.0);
@@ -426,6 +487,20 @@ impl Sector0AtmosphereState {
         self.combat_haze = (self.combat_haze - dt * 0.04).max(0.0);
         self.blast_dust_veil = (self.blast_dust_veil - dt * 0.22).max(0.0);
 
+        if self.lightning_age_s < 0.50 {
+            self.lightning_age_s += dt;
+            let env = lightning_envelope(self.lightning_age_s);
+            self.lightning_flash = env;
+            self.lightning_close = env * self.lightning_prox;
+            if env <= 0.0001 {
+                self.lightning_prox = 0.0;
+            }
+        } else {
+            self.lightning_flash = 0.0;
+            self.lightning_close = 0.0;
+            self.lightning_prox = 0.0;
+        }
+
         self.shock_rings.retain_mut(|r| {
             r.age_sec += dt;
             r.age_sec < r.max_age_sec
@@ -437,9 +512,11 @@ pub struct Sector0AtmospherePlugin;
 
 impl Plugin for Sector0AtmospherePlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Sector0AtmosphereState>()
+        app.add_message::<LightningStrikeEvent>()
+            .init_resource::<Sector0AtmosphereState>()
             .init_resource::<BiomeClimateTable>()
             .add_observer(on_weather)
+            .add_observer(on_lightning_bolt)
             .add_observer(on_registries_received)
             .add_systems(
                 Update,
@@ -492,6 +569,34 @@ fn on_weather(event: On<Received<ClientboundGameEvent>>, weather: Option<ResMut<
     if let (Some(packet), Some(mut weather)) = (event.packet(), weather) {
         apply_weather(&mut weather, packet.game_event);
     }
+}
+
+fn on_lightning_bolt(
+    event: On<Received<ClientboundAddEntity>>,
+    origin: Option<Res<CameraOrigin>>,
+    mut atm: ResMut<Sector0AtmosphereState>,
+    mut strikes: MessageWriter<LightningStrikeEvent>,
+) {
+    let Some(packet) = event.packet() else {
+        return;
+    };
+    if packet.kind != EntityType::LightningBolt {
+        return;
+    }
+    let pos = glam::DVec3::new(packet.pos.x, packet.pos.y, packet.pos.z);
+    if !pos.is_finite() {
+        return;
+    }
+    let listener = origin.map(|o| {
+        glam::DVec3::new(
+            f64::from(o.section.x) * 16.0 + f64::from(o.offset.x),
+            f64::from(o.section.y) * 16.0 + f64::from(o.offset.y),
+            f64::from(o.section.z) * 16.0 + f64::from(o.offset.z),
+        )
+    });
+    atm.trigger_lightning(pos, listener);
+    strikes.write(LightningStrikeEvent { pos });
+    tracing::info!(x = pos.x, y = pos.y, z = pos.z, "received_lightning_bolt");
 }
 
 fn apply_weather(weather: &mut WeatherLevel, event: GameEventKind) {
@@ -791,5 +896,40 @@ mod tests {
         }
         assert_eq!(dry.wetness, 0.0);
         assert_eq!(dry.blizzard_haze, 0.0);
+    }
+
+    #[test]
+    fn storm_clouds_lead_rain_and_lightning_double_flickers_with_proximity() {
+        let mut atm = Sector0AtmosphereState::default();
+        for _ in 0..5 {
+            atm.step(0.1, 1.0, 1.0, Some(64.0));
+        }
+        assert!(
+            atm.cloud_cover > atm.rain_level && atm.rain_level > atm.thunder_level,
+            "clouds={} rain={} thunder={}",
+            atm.cloud_cover,
+            atm.rain_level,
+            atm.thunder_level
+        );
+
+        // Close strike drives strong close-range flash; distant strike only drives sky flash.
+        atm.trigger_lightning(glam::DVec3::new(20.0, 64.0, 0.0), Some(glam::DVec3::new(0.0, 64.0, 0.0)));
+        assert!(atm.lightning_flash > 0.95);
+        assert!(atm.lightning_close > 0.75);
+        // Step into notch (0.095s) then restrike peak (0.14s) then fully clear (0.60s).
+        atm.step(0.095, 1.0, 1.0, Some(64.0));
+        let notch = atm.lightning_flash;
+        atm.step(0.045, 1.0, 1.0, Some(64.0));
+        let restrike = atm.lightning_flash;
+        assert!(restrike > notch + 0.35, "notch={notch} restrike={restrike}");
+        for _ in 0..6 {
+            atm.step(0.1, 1.0, 1.0, Some(64.0));
+        }
+        assert_eq!(atm.lightning_flash, 0.0);
+        assert_eq!(atm.lightning_close, 0.0);
+
+        atm.trigger_lightning(glam::DVec3::new(500.0, 64.0, 0.0), Some(glam::DVec3::new(0.0, 64.0, 0.0)));
+        assert!(atm.lightning_flash > 0.95);
+        assert_eq!(atm.lightning_close, 0.0);
     }
 }

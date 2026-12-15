@@ -8,6 +8,7 @@ use bevy::render::{ExtractSchedule, MainWorld, RenderApp};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use mcrs_minecraft_block::definition::{BlockStateFlags, Blocks};
+use mcrs_minecraft_block::fluid_keys::Fluid;
 use mcrs_minecraft_client_world::column_store::ColumnStore;
 use mcrs_minecraft_render::sky::ExtractedSky;
 use mcrs_minecraft_render::{DEPTH_COMPARE, FrameView, WorldPass};
@@ -22,7 +23,7 @@ use sector0_protocol::messages::{
 };
 
 use crate::protocol_bridge::{Sector0ClientWorldState, Sector0ServerEvent};
-use crate::render::atmosphere::Sector0AtmosphereState;
+use crate::render::atmosphere::{LightningStrikeEvent, Sector0AtmosphereState};
 use crate::render::config::{OpticsMode, Sector0RenderConfig};
 use crate::render::decal_pass::Sector0DecalStore;
 use crate::render::depth_copy::Sector0DepthCopy;
@@ -32,7 +33,7 @@ use crate::render::water_pass::run_water_pass;
 use crate::tactical::physics::SecondaryPhysicsState;
 use crate::vehicle::catalog::VehicleSpecCatalog;
 
-pub(super) mod rain;
+pub(crate) mod rain;
 
 pub const MAX_PARTICLES: usize = 16_384;
 
@@ -49,6 +50,69 @@ pub enum ParticleKind {
     Splash = 8,
     Ripple = 9,
     Snow = 10,
+    Lightning = 11,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GroundSprayKind {
+    Dry,
+    WetMud,
+    Water,
+    Snow,
+}
+
+#[must_use]
+pub(crate) fn classify_surface_kind(
+    is_water: bool,
+    is_snowy: bool,
+    wetness: f32,
+    rain_level: f32,
+    snow_cover: f32,
+) -> GroundSprayKind {
+    if is_water {
+        GroundSprayKind::Water
+    } else if is_snowy {
+        GroundSprayKind::Snow
+    } else if wetness > 0.28 || (rain_level > 0.25 && snow_cover < 0.35) {
+        GroundSprayKind::WetMud
+    } else {
+        GroundSprayKind::Dry
+    }
+}
+
+fn sample_ground_spray(
+    columns: Option<&ColumnStore>,
+    blocks: Option<&Blocks>,
+    pos: [f64; 3],
+    wetness: f32,
+    rain_level: f32,
+    snow_cover: f32,
+) -> GroundSprayKind {
+    let mut is_water = false;
+    let mut is_snowy = false;
+    if let (Some(columns), Some(blocks)) = (columns, blocks) {
+        let bx = pos[0].floor() as i32;
+        let bz = pos[2].floor() as i32;
+        let y_probes = [
+            (pos[1] + 0.12).floor() as i32,
+            (pos[1] - 0.16).floor() as i32,
+            (pos[1] - 0.62).floor() as i32,
+        ];
+        for by in y_probes {
+            let Ok(id) = columns.block(BlockPos::new(bx, by, bz)) else {
+                continue;
+            };
+            let state = blocks.state(id);
+            if state.fluid.is_some_and(|f| f.fluid == Fluid::Water.id()) {
+                is_water = true;
+                break;
+            }
+            if rain::is_snowy_block(blocks, id).0 {
+                is_snowy = true;
+            }
+        }
+    }
+    classify_surface_kind(is_water, is_snowy, wetness, rain_level, snow_cover)
 }
 
 #[derive(Clone, Debug)]
@@ -830,12 +894,253 @@ impl Sector0VfxPool {
                 };
                 self.push(part);
             }
-            if let Some(lights) = lights {
-                lights.push_transient(
-                    DynamicLightInput::point(pos, 7.5 * mg_scale, [1.0, 0.72, 0.35], 3.2),
-                    0.075,
-                );
+        if let Some(lights) = lights {
+            lights.push_transient(
+                DynamicLightInput::point(pos, 7.5 * mg_scale, [1.0, 0.72, 0.35], 3.2),
+                0.075,
+            );
+        }
+        }
+    }
+
+    /// Spawns a dramatic pixel-art forked 3D lightning bolt descending from storm clouds to `pos`,
+    /// complete with side branches, ground electric sparks, scorched ozone smoke, and twin HDR lights.
+    pub fn spawn_lightning(
+        &mut self,
+        pos: [f64; 3],
+        lights: Option<&mut Sector0DynamicLights>,
+    ) {
+        if !pos.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let push_segment = |pool: &mut Self,
+                                a: [f64; 3],
+                                b: [f64; 3],
+                                width: f32,
+                                color: [f32; 3],
+                                alpha: f32,
+                                lifetime: f32| {
+            let d = Vec3::new(
+                (b[0] - a[0]) as f32,
+                (b[1] - a[1]) as f32,
+                (b[2] - a[2]) as f32,
+            );
+            let len = d.length();
+            if len < 0.05 {
+                return;
             }
+            let half = len * 0.52;
+            let dir = d / len;
+            let mid = [
+                (a[0] + b[0]) * 0.5,
+                (a[1] + b[1]) * 0.5,
+                (a[2] + b[2]) * 0.5,
+            ];
+            let rot = pool.next_rand() * std::f32::consts::TAU;
+            pool.push(Particle {
+                pos_world: mid,
+                vel: (dir * half).to_array(),
+                size: width,
+                grow_rate: 0.0,
+                color_hdr: color,
+                alpha,
+                kind: ParticleKind::Lightning,
+                rot_rad: rot,
+                gravity: 0.0,
+                drag: 0.0,
+                age: 0.0,
+                lifetime,
+                soft_fade: 0.0,
+            });
+        };
+
+        // 1. Main jagged lightning trunk from +115 m storm ceiling down to ground strike point.
+        const SEGMENTS: usize = 18;
+        let top_h = 115.0_f64;
+        let top_off_x = f64::from(self.rand_signed() * 4.8);
+        let top_off_z = f64::from(self.rand_signed() * 4.8);
+        let mut nodes = Vec::with_capacity(SEGMENTS + 1);
+        for i in 0..=SEGMENTS {
+            let t = i as f64 / SEGMENTS as f64;
+            let envelope = (t * std::f64::consts::PI).sin();
+            let jitter_x = if i == 0 || i == SEGMENTS {
+                0.0
+            } else {
+                f64::from(self.rand_signed() * 4.2) * envelope
+            };
+            let jitter_z = if i == 0 || i == SEGMENTS {
+                0.0
+            } else {
+                f64::from(self.rand_signed() * 4.2) * envelope
+            };
+            nodes.push([
+                pos[0] + top_off_x * (1.0 - t) + jitter_x,
+                pos[1] + top_h * (1.0 - t),
+                pos[2] + top_off_z * (1.0 - t) + jitter_z,
+            ]);
+        }
+        for i in 0..SEGMENTS {
+            let t = i as f32 / SEGMENTS as f32;
+            let core_w = 0.58 - 0.14 * t;
+            // Blazing white-cyan pixel core.
+            push_segment(self, nodes[i], nodes[i + 1], core_w, [3.8, 4.6, 7.2], 0.98, 0.30);
+            // Wide electric violet-blue corona halo for dramatic scale up close & from afar.
+            push_segment(
+                self,
+                nodes[i],
+                nodes[i + 1],
+                core_w * 2.35,
+                [1.05, 1.50, 3.60],
+                0.34,
+                0.28,
+            );
+        }
+
+        // 2. Four jagged forked side branches splitting off upper/mid trunk nodes.
+        for &branch_idx in &[3usize, 6, 9, 12] {
+            let mut cur = nodes[branch_idx];
+            let az = self.next_rand() * std::f32::consts::TAU;
+            let mut dir_x = f64::from(az.cos());
+            let mut dir_z = f64::from(az.sin());
+            let steps = 5;
+            for s in 0..steps {
+                let frac = s as f32 / steps as f32;
+                dir_x += f64::from(self.rand_signed() * 0.55);
+                dir_z += f64::from(self.rand_signed() * 0.55);
+                let step_len = 3.8 + f64::from(self.next_rand() * 3.5);
+                let next = [
+                    cur[0] + dir_x * step_len,
+                    (cur[1] - (4.2 + f64::from(self.next_rand() * 3.8))).max(pos[1] + 1.5),
+                    cur[2] + dir_z * step_len,
+                ];
+                let w = (0.28 - 0.14 * frac).max(0.10);
+                push_segment(self, cur, next, w, [2.7, 3.5, 6.2], 0.88 - 0.25 * frac, 0.24);
+                push_segment(self, cur, next, w * 2.1, [0.85, 1.25, 3.1], 0.24, 0.22);
+                // Occasional sub-fork off the branch midpoint.
+                if s == 2 && self.next_rand() > 0.35 {
+                    let sub_az = az + self.rand_signed() * 1.1;
+                    let sub_end = [
+                        next[0] + f64::from(sub_az.cos() * 4.5),
+                        (next[1] - 5.0).max(pos[1] + 1.5),
+                        next[2] + f64::from(sub_az.sin() * 4.5),
+                    ];
+                    push_segment(self, next, sub_end, 0.13, [2.2, 3.0, 5.4], 0.72, 0.20);
+                }
+                cur = next;
+            }
+        }
+
+        // 3. Ground strike electric burst: expanding plasma ring, cyan sparks, scorched ozone smoke & ash clods.
+        self.push(Particle {
+            pos_world: [pos[0], pos[1] + 0.35, pos[2]],
+            vel: [0.0, 0.08, 0.0],
+            size: 0.65,
+            grow_rate: 11.5,
+            color_hdr: [1.8, 2.5, 4.4],
+            alpha: 0.78,
+            kind: ParticleKind::ShockRing,
+            rot_rad: 0.0,
+            gravity: 0.0,
+            drag: 0.0,
+            age: 0.0,
+            lifetime: 0.34,
+            soft_fade: 0.5,
+        });
+        for _ in 0..18 {
+            let ang = self.next_rand() * std::f32::consts::TAU;
+            let spd = 4.5 + self.next_rand() * 9.5;
+            let part = Particle {
+                pos_world: [
+                    pos[0] + f64::from(self.rand_signed() * 0.45),
+                    pos[1] + 0.35 + f64::from(self.next_rand() * 1.2),
+                    pos[2] + f64::from(self.rand_signed() * 0.45),
+                ],
+                vel: [
+                    ang.cos() * spd,
+                    3.2 + self.next_rand() * 7.5,
+                    ang.sin() * spd,
+                ],
+                size: 0.11 + self.next_rand() * 0.08,
+                grow_rate: 0.0,
+                color_hdr: [3.4, 4.2, 6.8],
+                alpha: 0.96,
+                kind: ParticleKind::Spark,
+                rot_rad: self.next_rand() * std::f32::consts::TAU,
+                gravity: 11.5,
+                drag: 0.85,
+                age: 0.0,
+                lifetime: 0.38 + self.next_rand() * 0.34,
+                soft_fade: 0.15,
+            };
+            self.push(part);
+        }
+        for _ in 0..6 {
+            let part = Particle {
+                pos_world: [
+                    pos[0] + f64::from(self.rand_signed() * 0.75),
+                    pos[1] + 0.45,
+                    pos[2] + f64::from(self.rand_signed() * 0.75),
+                ],
+                vel: [
+                    self.rand_signed() * 1.6,
+                    1.2 + self.next_rand() * 1.8,
+                    self.rand_signed() * 1.6,
+                ],
+                size: 0.55 + self.next_rand() * 0.30,
+                grow_rate: 1.15,
+                color_hdr: [0.18, 0.21, 0.26],
+                alpha: 0.62,
+                kind: ParticleKind::Smoke,
+                rot_rad: self.next_rand() * std::f32::consts::TAU,
+                gravity: -0.32,
+                drag: 1.4,
+                age: 0.0,
+                lifetime: 1.8 + self.next_rand() * 1.2,
+                soft_fade: 0.75,
+            };
+            self.push(part);
+        }
+        for _ in 0..6 {
+            let ang = self.next_rand() * std::f32::consts::TAU;
+            let spd = 2.4 + self.next_rand() * 4.2;
+            let part = Particle {
+                pos_world: [pos[0], pos[1] + 0.25, pos[2]],
+                vel: [ang.cos() * spd, 2.8 + self.next_rand() * 3.8, ang.sin() * spd],
+                size: 0.07 + self.next_rand() * 0.04,
+                grow_rate: 0.0,
+                color_hdr: [0.10, 0.10, 0.12],
+                alpha: 1.0,
+                kind: ParticleKind::VoxelClod,
+                rot_rad: self.next_rand() * std::f32::consts::TAU,
+                gravity: 15.0,
+                drag: 0.35,
+                age: 0.0,
+                lifetime: 0.75 + self.next_rand() * 0.45,
+                soft_fade: 0.0,
+            };
+            self.push(part);
+        }
+
+        // 4. Twin dynamic HDR point lights: intense ground strike flash + high-column cloud flash.
+        if let Some(lights) = lights {
+            lights.push_transient(
+                DynamicLightInput::point(
+                    [pos[0], pos[1] + 4.5, pos[2]],
+                    72.0,
+                    [0.74, 0.88, 1.0],
+                    26.0,
+                ),
+                0.28,
+            );
+            lights.push_transient(
+                DynamicLightInput::point(
+                    [pos[0], pos[1] + 42.0, pos[2]],
+                    95.0,
+                    [0.68, 0.84, 1.0],
+                    16.0,
+                ),
+                0.24,
+            );
         }
     }
 
@@ -848,6 +1153,10 @@ impl Sector0VfxPool {
             p.age += dt;
             if p.age >= p.lifetime {
                 return false;
+            }
+            if p.kind == ParticleKind::Lightning {
+                // Lightning ribbons store `dir * half_len` in `vel` and stay anchored in world space.
+                return true;
             }
             let damp = (1.0 - p.drag * dt).clamp(0.1, 1.0);
             p.vel[0] *= damp;
@@ -949,12 +1258,16 @@ impl Plugin for Sector0VfxPassPlugin {
 
 fn consume_server_vfx_events(
     mut events: MessageReader<Sector0ServerEvent>,
+    mut lightning_events: MessageReader<LightningStrikeEvent>,
     state: Option<Res<Sector0ClientWorldState>>,
     sockets: Option<Res<super::geo_gbuffer::FxSockets>>,
     mut pool: ResMut<Sector0VfxPool>,
     mut lights: ResMut<Sector0DynamicLights>,
     mut decals: ResMut<Sector0DecalStore>,
 ) {
+    for strike in lightning_events.read() {
+        pool.spawn_lightning(strike.pos.to_array(), Some(&mut lights));
+    }
     let authoritative = state.as_deref().and_then(|s| s.environment.latest.as_ref());
     let stamp = state.as_deref().map_or((0, None), |s| s.environment.stamp());
     pool.apply_cloud_frame(stamp.0, authoritative);
@@ -1100,6 +1413,7 @@ fn step_vfx_pool(
     time: Res<Time>,
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
+    atm: Option<Res<Sector0AtmosphereState>>,
     world_state: Option<Res<Sector0ClientWorldState>>,
     catalog: Option<Res<VehicleSpecCatalog>>,
     render_cfg: Option<Res<Sector0RenderConfig>>,
@@ -1107,6 +1421,9 @@ fn step_vfx_pool(
     mut pool: ResMut<Sector0VfxPool>,
 ) {
     let dt = time.delta_secs().clamp(0.0, 0.15);
+    let (atm_wetness, atm_rain, atm_snow) = atm
+        .as_deref()
+        .map_or((0.0, 0.0, 0.0), |a| (a.wetness, a.rain_level, a.snow_cover));
     let flir_active = render_cfg.as_deref().is_some_and(|c| {
         matches!(
             c.optics,
@@ -1292,7 +1609,7 @@ fn step_vfx_pool(
                 }
             }
 
-            // B. Track dust & clods from roadwheel ground contact points.
+            // B. Track & wheel spray (dust, wet mud/rain spray, water arcs, or snow powder).
             let max_slip = v.left_slip.abs().max(v.right_slip.abs());
             if speed_mps >= 0.65 || max_slip >= 0.16 {
                 let heavy_spin = max_slip > 0.35;
@@ -1314,6 +1631,7 @@ fn step_vfx_pool(
                     let vel_vec = Vec3::from_array(v.vel);
                     if let Some(sp) = spec {
                         let sc = 1.0 / sp.units_per_meter.max(1.0);
+                        let mut emitted_contacts = false;
                         let sides = [
                             (sp.tracks_left.as_ref(), v.smooth_left_wheel_offsets()),
                             (sp.tracks_right.as_ref(), v.smooth_right_wheel_offsets()),
@@ -1334,6 +1652,34 @@ fn step_vfx_pool(
                                     -c[0] * sc,
                                     (c[1] - side.roadwheel_radius) * sc + w_off_y + 0.08,
                                     c[2] * sc,
+                                );
+                                let w_off = q * local;
+                                track_jobs.push((
+                                    [
+                                        pos[0] + f64::from(w_off.x),
+                                        pos[1] + f64::from(w_off.y),
+                                        pos[2] + f64::from(w_off.z),
+                                    ],
+                                    vel_vec,
+                                    speed_mps,
+                                    heavy_spin,
+                                ));
+                                emitted_contacts = true;
+                            }
+                        }
+                        if !emitted_contacts
+                            && let Some(wheeled) = sp.wheeled.as_ref()
+                            && !wheeled.wheels.is_empty()
+                        {
+                            let n_w = wheeled.wheels.len();
+                            let w_samples = (samples * 2).min(n_w);
+                            for s_i in 0..w_samples {
+                                let wi = (tr.wheel_cursor + s_i) % n_w;
+                                let w = &wheeled.wheels[wi];
+                                let local = Vec3::new(
+                                    -w.center[0] * sc,
+                                    (w.center[1] - w.radius_u) * sc + 0.08,
+                                    w.center[2] * sc,
                                 );
                                 let w_off = q * local;
                                 track_jobs.push((
@@ -1555,41 +1901,170 @@ fn step_vfx_pool(
             }
         }
 
-        // Emit track dust & flying dirt clods behind moving roadwheels.
+        // Emit surface-aware track/wheel plumes, snow powder, water/mud spray & voxel clods.
         for (tpos, vvel, speed_mps, heavy_spin) in track_jobs {
+            let surface = sample_ground_spray(
+                columns.as_deref(),
+                blocks.as_deref(),
+                tpos,
+                atm_wetness,
+                atm_rain,
+                atm_snow,
+            );
             let extra = (speed_mps * 0.04).min(0.55) + if heavy_spin { 0.35 } else { 0.0 };
+            let (plume_col, plume_alpha, clod_col) = match surface {
+                GroundSprayKind::Snow => (
+                    [0.86, 0.91, 0.98],
+                    if heavy_spin { 0.66 } else { 0.54 },
+                    [0.93, 0.96, 1.0],
+                ),
+                GroundSprayKind::Water => (
+                    [0.58, 0.72, 0.84],
+                    if heavy_spin { 0.56 } else { 0.44 },
+                    [0.64, 0.78, 0.90],
+                ),
+                GroundSprayKind::WetMud => (
+                    [0.32, 0.36, 0.41],
+                    if heavy_spin { 0.50 } else { 0.38 },
+                    [0.10, 0.08, 0.06],
+                ),
+                GroundSprayKind::Dry => (
+                    [0.24, 0.19, 0.13],
+                    if heavy_spin { 0.58 } else { 0.46 },
+                    [0.18, 0.13, 0.09],
+                ),
+            };
             let dust = Particle {
                 pos_world: tpos,
                 vel: [
-                    -vvel.x * 0.18 + pool.rand_signed() * 0.65,
-                    0.45 + pool.next_rand() * 0.55 + if heavy_spin { 0.35 } else { 0.0 },
-                    -vvel.z * 0.18 + pool.rand_signed() * 0.65,
+                    -vvel.x * 0.22 + pool.rand_signed() * 0.70,
+                    0.50 + pool.next_rand() * 0.65 + if heavy_spin { 0.40 } else { 0.0 },
+                    -vvel.z * 0.22 + pool.rand_signed() * 0.70,
                 ],
-                size: 0.24 + pool.next_rand() * 0.08,
-                grow_rate: 0.65 + extra * 0.5,
-                color_hdr: [0.24, 0.19, 0.13],
-                alpha: if heavy_spin { 0.58 } else { 0.46 },
+                size: 0.24 + pool.next_rand() * 0.09,
+                grow_rate: 0.68 + extra * 0.52,
+                color_hdr: plume_col,
+                alpha: plume_alpha,
                 kind: ParticleKind::Smoke,
                 rot_rad: pool.next_rand() * std::f32::consts::TAU,
-                gravity: -0.22,
+                gravity: if matches!(surface, GroundSprayKind::Water) {
+                    1.6
+                } else {
+                    -0.18
+                },
                 drag: 1.75,
                 age: 0.0,
-                lifetime: 0.85 + pool.next_rand() * 0.50,
+                lifetime: match surface {
+                    GroundSprayKind::Snow => 1.05 + pool.next_rand() * 0.55,
+                    GroundSprayKind::Water => 0.55 + pool.next_rand() * 0.30,
+                    _ => 0.85 + pool.next_rand() * 0.50,
+                },
                 soft_fade: 0.6,
             };
             pool.push(dust);
-            // Kick up small dirt clods when moving briskly or spinning tracks.
-            if heavy_spin || speed_mps > 2.5 {
+
+            // Surface-specific pixel droplets: snow powder spray, water fan + ripple, or wet rain spray.
+            match surface {
+                GroundSprayKind::Snow => {
+                    let count = if heavy_spin || speed_mps > 3.5 { 2 } else { 1 };
+                    for _ in 0..count {
+                        let flake = Particle {
+                            pos_world: [
+                                tpos[0] + f64::from(pool.rand_signed() * 0.18),
+                                tpos[1] + 0.08,
+                                tpos[2] + f64::from(pool.rand_signed() * 0.18),
+                            ],
+                            vel: [
+                                -vvel.x * 0.32 + pool.rand_signed() * 1.6,
+                                1.1 + pool.next_rand() * 1.9,
+                                -vvel.z * 0.32 + pool.rand_signed() * 1.6,
+                            ],
+                            size: 0.022 + pool.next_rand() * 0.018,
+                            grow_rate: 0.0,
+                            color_hdr: [0.94, 0.97, 1.03],
+                            alpha: 0.86,
+                            kind: ParticleKind::Snow,
+                            rot_rad: pool.next_rand() * std::f32::consts::TAU,
+                            gravity: 4.8,
+                            drag: 1.2,
+                            age: 0.0,
+                            lifetime: 0.62 + pool.next_rand() * 0.38,
+                            soft_fade: 0.0,
+                        };
+                        pool.push(flake);
+                    }
+                }
+                GroundSprayKind::Water | GroundSprayKind::WetMud => {
+                    let splash_cnt = if surface == GroundSprayKind::Water {
+                        2
+                    } else if heavy_spin || speed_mps > 2.2 {
+                        1
+                    } else {
+                        0
+                    };
+                    for _ in 0..splash_cnt {
+                        let sp_part = Particle {
+                            pos_world: [
+                                tpos[0] + f64::from(pool.rand_signed() * 0.16),
+                                tpos[1] + 0.08,
+                                tpos[2] + f64::from(pool.rand_signed() * 0.16),
+                            ],
+                            vel: [
+                                -vvel.x * 0.35 + pool.rand_signed() * 1.8,
+                                1.35 + pool.next_rand() * (if surface == GroundSprayKind::Water { 2.4 } else { 1.6 }),
+                                -vvel.z * 0.35 + pool.rand_signed() * 1.8,
+                            ],
+                            size: 0.085 + pool.next_rand() * 0.055,
+                            grow_rate: 0.06,
+                            color_hdr: if surface == GroundSprayKind::Water {
+                                [0.62, 0.78, 0.94]
+                            } else {
+                                [0.46, 0.58, 0.72]
+                            },
+                            alpha: if surface == GroundSprayKind::Water { 0.84 } else { 0.68 },
+                            kind: ParticleKind::Splash,
+                            rot_rad: 0.0,
+                            gravity: 9.8,
+                            drag: 0.55,
+                            age: 0.0,
+                            lifetime: 0.38 + pool.next_rand() * 0.24,
+                            soft_fade: 0.0,
+                        };
+                        pool.push(sp_part);
+                    }
+                    if surface == GroundSprayKind::Water {
+                        pool.push(Particle {
+                            pos_world: [tpos[0], tpos[1] + 0.02, tpos[2]],
+                            vel: [0.0, 0.0, 0.0],
+                            size: 0.18,
+                            grow_rate: 1.65,
+                            color_hdr: [0.68, 0.84, 0.98],
+                            alpha: 0.65,
+                            kind: ParticleKind::Ripple,
+                            rot_rad: 0.0,
+                            gravity: 0.0,
+                            drag: 0.0,
+                            age: 0.0,
+                            lifetime: 0.42,
+                            soft_fade: 0.0,
+                        });
+                    }
+                }
+                GroundSprayKind::Dry => {}
+            }
+
+            // Kick up voxel dirt/mud/snow clods when moving briskly or spinning tracks/wheels.
+            if (heavy_spin || speed_mps > 2.4) && surface != GroundSprayKind::Water {
                 let clod = Particle {
                     pos_world: tpos,
                     vel: [
-                        -vvel.x * 0.25 + pool.rand_signed() * 1.4,
+                        -vvel.x * 0.26 + pool.rand_signed() * 1.45,
                         1.4 + pool.next_rand() * 1.8,
-                        -vvel.z * 0.25 + pool.rand_signed() * 1.4,
+                        -vvel.z * 0.26 + pool.rand_signed() * 1.45,
                     ],
                     size: 0.055 + pool.next_rand() * 0.04,
                     grow_rate: 0.0,
-                    color_hdr: [0.18, 0.13, 0.09],
+                    color_hdr: clod_col,
                     alpha: 1.0,
                     kind: ParticleKind::VoxelClod,
                     rot_rad: pool.next_rand() * std::f32::consts::TAU,
@@ -1603,6 +2078,20 @@ fn step_vfx_pool(
             }
         }
         for (lpos, impact_spd) in landing_jobs {
+            let l_surface = sample_ground_spray(
+                columns.as_deref(),
+                blocks.as_deref(),
+                lpos,
+                atm_wetness,
+                atm_rain,
+                atm_snow,
+            );
+            let land_col = match l_surface {
+                GroundSprayKind::Snow => [0.88, 0.93, 0.99],
+                GroundSprayKind::Water => [0.60, 0.74, 0.88],
+                GroundSprayKind::WetMud => [0.22, 0.23, 0.25],
+                GroundSprayKind::Dry => [0.25, 0.20, 0.14],
+            };
             for i in 0..8 {
                 let a = (i as f32 / 8.0) * std::f32::consts::TAU;
                 let ldust = Particle {
@@ -1618,7 +2107,7 @@ fn step_vfx_pool(
                     ],
                     size: 0.35,
                     grow_rate: 0.95,
-                    color_hdr: [0.25, 0.20, 0.14],
+                    color_hdr: land_col,
                     alpha: 0.56,
                     kind: ParticleKind::Smoke,
                     rot_rad: pool.next_rand() * std::f32::consts::TAU,
@@ -1968,14 +2457,35 @@ pub(crate) fn run_vfx_pass(
                 let fade_out = 1.0 - fo * fo * (3.0 - 2.0 * fo);
                 fade_in * fade_out
             }
+            ParticleKind::Lightning => 1.0,
             _ => (1.0 - age_01 * age_01).clamp(0.0, 1.0),
         };
+        let mut snow_stretch = 0.0_f32;
         let axis_len = match p.kind {
             ParticleKind::Rain => [p.vel[0], -1.0, p.vel[2], p.vel[1]],
+            ParticleKind::Lightning => {
+                let v = Vec3::from_array(p.vel);
+                let len = v.length().clamp(0.35, 24.0);
+                let dir = v.normalize_or(Vec3::NEG_Y);
+                [dir.x, dir.y, dir.z, len]
+            }
             ParticleKind::Snow if p.soft_fade > 0.05 => {
                 let dir = Vec3::from_array(p.vel).normalize_or(Vec3::new(0.8, -0.04, 0.6));
-                let half_len = p.grow_rate.clamp(0.20, 0.70);
+                let half_len = p.grow_rate.clamp(0.20, 1.25);
                 [dir.x, dir.y, dir.z, half_len]
+            }
+            ParticleKind::Snow => {
+                let v = Vec3::from_array(p.vel);
+                let horiz = v.x.hypot(v.z);
+                if horiz > 1.6 {
+                    let stretch = ((horiz - 1.6) * 0.45).clamp(0.0, 1.0);
+                    snow_stretch = stretch;
+                    let dir = v.normalize_or(Vec3::new(0.6, -0.6, 0.45));
+                    let half_len = (p.size * (1.0 + 1.45 * stretch)).clamp(p.size, p.size.max(0.052));
+                    [dir.x, dir.y, dir.z, half_len]
+                } else {
+                    [0.0, 0.0, 0.0, 0.0]
+                }
             }
             ParticleKind::Tracer => {
                 let v = Vec3::from_array(p.vel);
@@ -2010,13 +2520,16 @@ pub(crate) fn run_vfx_pass(
         } else {
             1.0
         };
-        let tint = if matches!(
-            p.kind,
-            ParticleKind::Rain | ParticleKind::Ripple | ParticleKind::Splash | ParticleKind::Snow
-        ) {
-            (0.055 + 0.945 * daylight) * if flir_active { 0.18 } else { 1. }
-        } else {
-            1.
+        let tint = match p.kind {
+            ParticleKind::Snow => {
+                // Keep moonlit snowflakes softly silvery at night so they never read as dark ash over snow.
+                (0.24 + 0.76 * daylight) * if flir_active { 0.18 } else { 1. }
+            }
+            ParticleKind::Rain | ParticleKind::Ripple | ParticleKind::Splash => {
+                // Keep raindrops & splashes legible in moonlit night storms without glowing white.
+                (0.16 + 0.84 * daylight) * if flir_active { 0.18 } else { 1. }
+            }
+            _ => 1.,
         };
         let inst = ParticleInstanceGpu {
             pos_size: [rel.x, rel.y, rel.z, p.size],
@@ -2026,7 +2539,16 @@ pub(crate) fn run_vfx_pass(
                 p.color_hdr[2] * tint,
                 (p.alpha * fade * flir_alpha_scale).clamp(0.0, 1.0),
             ],
-            meta: [p.kind as u32 as f32, p.rot_rad, age_01, p.soft_fade],
+            meta: [
+                p.kind as u32 as f32,
+                p.rot_rad,
+                if p.kind == ParticleKind::Snow && p.soft_fade <= 0.05 {
+                    snow_stretch
+                } else {
+                    age_01
+                },
+                p.soft_fade,
+            ],
             axis_len,
         };
         match p.kind {
@@ -2040,7 +2562,8 @@ pub(crate) fn run_vfx_pass(
             | ParticleKind::ShockRing
             | ParticleKind::Spark
             | ParticleKind::Tracer
-            | ParticleKind::FlameJet => additive_parts.push(inst),
+            | ParticleKind::FlameJet
+            | ParticleKind::Lightning => additive_parts.push(inst),
         }
     }
     // Sort translucent smoke strictly back-to-front for clean depth layering.
@@ -2221,6 +2744,85 @@ mod tests {
             assert!(p.pos_world.iter().all(|v| v.is_finite()));
             assert!(p.vel.iter().all(|v| v.is_finite()));
             assert!(p.size.is_finite());
+        }
+    }
+
+    #[test]
+    fn vfx_particle_wgsl_validates() {
+        use wgpu::naga::{
+            front::wgsl,
+            valid::{Capabilities, ValidationFlags, Validator},
+        };
+        let src = include_str!("../shaders/vfx_particle.wgsl");
+        let module = wgsl::parse_str(src)
+            .unwrap_or_else(|e| panic!("vfx_particle.wgsl:\n{}", e.emit_to_string(src)));
+        Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("vfx_particle.wgsl:\n{}", e.emit_to_string(src)));
+    }
+
+    #[test]
+    fn lightning_bolt_spawns_forked_ribbon_sparks_smoke_and_twin_lights() {
+        let mut pool = Sector0VfxPool::default();
+        let mut lights = Sector0DynamicLights::default();
+        pool.spawn_lightning([12.0, -60.0, -24.0], Some(&mut lights));
+        let bolts = pool
+            .particles
+            .iter()
+            .filter(|p| p.kind == ParticleKind::Lightning)
+            .count();
+        let sparks = pool
+            .particles
+            .iter()
+            .filter(|p| p.kind == ParticleKind::Spark)
+            .count();
+        assert!(bolts >= 50, "expected forked trunk + branches, got {bolts}");
+        assert!(sparks >= 16, "expected strike sparks, got {sparks}");
+        // Stepping anchors lightning ribbons in place while expiring them cleanly after 0.35s.
+        let before = pool.particles[0].pos_world;
+        pool.step(0.05, |_| false);
+        assert_eq!(pool.particles[0].pos_world, before);
+        for _ in 0..10 {
+            pool.step(0.05, |_| false);
+        }
+        assert!(
+            pool.particles
+                .iter()
+                .all(|p| p.kind != ParticleKind::Lightning)
+        );
+    }
+
+    #[test]
+    fn ground_spray_classifies_water_snow_wet_mud_and_dry_surfaces() {
+        assert_eq!(
+            classify_surface_kind(true, true, 1.0, 1.0, 1.0),
+            GroundSprayKind::Water
+        );
+        assert_eq!(
+            classify_surface_kind(false, true, 0.0, 0.0, 0.0),
+            GroundSprayKind::Snow
+        );
+        assert_eq!(
+            classify_surface_kind(false, false, 0.5, 0.0, 0.0),
+            GroundSprayKind::WetMud
+        );
+        assert_eq!(
+            classify_surface_kind(false, false, 0.0, 0.8, 0.0),
+            GroundSprayKind::WetMud
+        );
+        assert_eq!(
+            classify_surface_kind(false, false, 0.1, 0.0, 0.0),
+            GroundSprayKind::Dry
+        );
+    }
+
+    #[test]
+    fn snow_stretch_clamp_never_panics_for_large_spray_flakes() {
+        for size in [0.008_f32, 0.025, 0.052, 0.065, 0.12] {
+            for stretch in [0.0_f32, 0.5, 1.0] {
+                let half_len = (size * (1.0 + 1.45 * stretch)).clamp(size, size.max(0.052));
+                assert!(half_len >= size && half_len.is_finite());
+            }
         }
     }
 }

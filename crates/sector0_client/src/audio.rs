@@ -4,6 +4,7 @@ mod output;
 mod propagation;
 pub mod qa_mix;
 mod steps;
+mod weather;
 
 use mcrs_minecraft_block::definition::Blocks;
 use mcrs_minecraft_client_world::column_store::ColumnStore;
@@ -431,6 +432,7 @@ pub struct AudioMetrics {
     pub pcm_submitted: u64,
     pub pcm_skipped: u64,
     pub sounds_played_total: u64,
+    pub thunder_sounds_started: u64,
     pub fall_sounds_started: u64,
     pub last_fall_sound: Option<&'static str>,
     pub steps_started: u64,
@@ -473,6 +475,7 @@ struct KiraAudioInner {
     cache: HashMap<String, StaticSoundData>,
     local_loops: Option<VehicleLoopHandles>,
     tactical_loops: TacticalLoopHandles,
+    weather: weather::WeatherAudio,
 }
 
 #[derive(Resource, Default)]
@@ -541,6 +544,7 @@ impl Plugin for Sector0AudioPlugin {
                 cache: HashMap::new(),
                 local_loops: None,
                 tactical_loops: TacticalLoopHandles::default(),
+                weather: weather::WeatherAudio::default(),
             })))
             .add_systems(
                 Update,
@@ -548,6 +552,7 @@ impl Plugin for Sector0AudioPlugin {
                     trigger_server_sounds,
                     watch_local_vehicle_audio,
                     watch_tactical_and_medical_loops,
+                    weather::update_weather_audio,
                     steps::emit.after(crate::infantry::control::poll_infantry_controls),
                     drain_sound_requests,
                 )
