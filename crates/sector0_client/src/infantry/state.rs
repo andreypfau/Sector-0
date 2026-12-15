@@ -616,8 +616,8 @@ pub fn compute_viewmodel_pose(
     // Applied AFTER locomotion damping so firing in ADS stays visceral and never freezes.
     let follow = shot_follow_through(ctrl.fire_anim_s);
     let spring_z = ctrl.recoil.spring_z_m.clamp(0.0, 0.105).max(0.039 * follow);
-    let z_ads_keep = if magnified_optic { 0.48 } else { 0.76 };
-    let pitch_ads_keep = if magnified_optic { 0.38 } else { 0.58 };
+    let z_ads_keep = if magnified_optic { 0.34 } else { 0.76 };
+    let pitch_ads_keep = if magnified_optic { 0.36 } else { 0.58 };
     pos.z += spring_z * (1.0 - ads_t * (1.0 - z_ads_keep));
     pos.y += spring_z * 0.11 * (1.0 - ads_t * 0.45);
     let pitch_lift = ctrl.recoil.spring_pitch_deg.max(3.9 * follow);
@@ -659,9 +659,11 @@ pub fn compute_viewmodel_pose(
         rot += Vec3::new(-10.0, 26.0, -28.0) * s;
     }
 
-    // Near-plane safety clamp so receiver and rear optic eyepiece never clip near plane (-0.03 m).
+    // Near-plane safety clamp so receiver and rear optic eyepiece never clip near plane (-0.03 m)
+    // or explode across the screen during heavy magnified-scope recoil kickback.
     let min_clearance = 0.115 * (1.0 - ads_t) + 0.084 * ads_t;
-    let max_pos_z = (-min_clearance).min(-0.048 - ads_eye_z_local * ads_t);
+    let min_eye_z = if magnified_optic { 0.064 } else { 0.048 };
+    let max_pos_z = (-min_clearance).min(-min_eye_z - ads_eye_z_local * ads_t);
     if pos.z > max_pos_z {
         pos.z = max_pos_z;
     }

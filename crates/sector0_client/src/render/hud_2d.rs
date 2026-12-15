@@ -1333,6 +1333,7 @@ fn draw_hotbar_item_icon(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn build_vehicle_hud_vertices(
     st: &ExtractedHudState,
     w: f32,

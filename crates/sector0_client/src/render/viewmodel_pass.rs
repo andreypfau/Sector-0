@@ -1615,9 +1615,11 @@ fn stabilize_view_frame(mats: &mut [Mat4; MAX_WEAPON_BONES], mesh: &BakedGeoMesh
     if !rotation.is_finite() || !rotation.is_normalized() || !frame.is_finite() {
         return;
     }
-    // Keep Z-axis recoil blowback alive even on magnified scopes; stabilize only lateral X/Y + orientation.
-    let xy_only = Vec3::new(frame.w_axis.x * lock, frame.w_axis.y * lock, 0.0);
-    let remove = Mat4::from_rotation_translation(Quat::IDENTITY.slerp(rotation, lock), xy_only).inverse();
+    // Strip duplicate animated weapon_body offset under eye_lock so fire_ads keyframes
+    // (+10 cm on AWM) never double-stack with Layer-3 procedural Z recoil and jam the
+    // 3D scope tube behind the camera near plane.
+    let trans = frame.w_axis.truncate() * lock;
+    let remove = Mat4::from_rotation_translation(Quat::IDENTITY.slerp(rotation, lock), trans).inverse();
     for m in mats {
         *m = remove * *m;
     }
@@ -2454,24 +2456,27 @@ fn draw_viewmodel_1p(
                 [l.panel.x, l.panel.y, l.s, t.shade()]
             } else if let Some(pose) = radio {
                 [0., 0., 0., pose.dim]
+            } else if extracted.1.active
+                && extracted.1.magnified
+                && extracted.1.radius_h > 0.0
+                && (key == &wkey || key.starts_with("attach:"))
+            {
+                // Clear both the optic glass assembly and the rifle's own top rail/handguard
+                // behind the objective lens, using the exact live 3D-projected eyepiece disk so
+                // nothing pokes into the sight picture and the cutout tracks gunfire recoil 1:1.
+                [
+                    extracted.1.center_uv[0] * size.x as f32,
+                    extracted.1.center_uv[1] * size.y as f32,
+                    extracted.1.radius_h * size.y as f32,
+                    0.0,
+                ]
             } else if key.strip_prefix("attach:") == Some(extracted.0.attachments[0].as_str()) {
-                // Clear only the glass assembly using the exact live 3D-projected eyepiece so
-                // the cutout never separates from the 3D scope housing during gunfire recoil.
-                if extracted.1.active && extracted.1.magnified && extracted.1.radius_h > 0.0 {
-                    [
-                        extracted.1.center_uv[0] * size.x as f32,
-                        extracted.1.center_uv[1] * size.y as f32,
-                        extracted.1.radius_h * size.y as f32,
-                        0.0,
-                    ]
-                } else {
-                    lens_aperture(
-                        size.x as f32,
-                        size.y as f32,
-                        extracted.0.optic_mag,
-                        pose.ads_t,
-                    )
-                }
+                lens_aperture(
+                    size.x as f32,
+                    size.y as f32,
+                    extracted.0.optic_mag,
+                    pose.ads_t,
+                )
             } else {
                 [0.; 4]
             },
@@ -3041,8 +3046,11 @@ mod tests {
         let expected_uv = project_vm_point_uv(proj, kick_m.transform_point3(eye_local_m)).unwrap();
         assert!((kick_proj.center_uv[0] - expected_uv[0]).abs() < 1e-5);
         assert!((kick_proj.center_uv[1] - expected_uv[1]).abs() < 1e-5);
-        // Kickback shifts the eyepiece off static screen center and triggers recoil eyebox shadow.
-        assert!((kick_proj.center_uv[1] - 0.5).abs() > 0.01);
+        // Kickback shifts & scales the eyepiece with the 3D scope housing and drives recoil eyebox shadow.
+        assert!(
+            (kick_proj.center_uv[1] - rest_proj.center_uv[1]).abs() > 0.004
+                && kick_proj.radius_h > rest_proj.radius_h
+        );
         assert!(kick_proj.recoil_kick_01 > 0.5);
         assert!(kick_proj.eyebox[2] > 0.35);
     }
