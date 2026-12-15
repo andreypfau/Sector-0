@@ -5343,6 +5343,22 @@ pub(crate) fn step_small_arms_bullets(
                     let (h, r) = npc.capsule_dimensions();
                     let foot = BevyDVec3::new(npc.pos.x, npc.pos.y, npc.pos.z);
                     ray_segment_capsule_hit(seg_start, seg_dir, seg_len, foot, h, r)
+                } else if npc.is_staggering_upright() {
+                    // While an NPC is clutching chest / staggering upright, allow follow-up shots
+                    // to connect with BOTH their stooped upright capsule and the ground hitbox.
+                    let foot = BevyDVec3::new(npc.pos.x, npc.pos.y, npc.pos.z);
+                    let upright_t = ray_segment_capsule_hit(seg_start, seg_dir, seg_len, foot, 1.58, 0.42);
+                    let ground_t = ray_segment_corpse_obb_hit(
+                        seg_start,
+                        seg_dir,
+                        seg_len,
+                        npc.pos,
+                        npc.lean_dir_rad,
+                    );
+                    match (upright_t, ground_t) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    }
                 } else {
                     ray_segment_corpse_obb_hit(
                         seg_start,
@@ -5694,8 +5710,8 @@ pub(crate) fn step_small_arms_bullets(
                     && let Ok((_, mut npc)) = ragdoll_npcs.get_mut(n_entity)
                 {
                     let hit_pos = seg_start + seg_dir * t_hit;
-                    let is_standing =
-                        matches!(npc.posture, NpcPosture::Standing | NpcPosture::Leaning);
+                    let is_standing = matches!(npc.posture, NpcPosture::Standing | NpcPosture::Leaning)
+                        || npc.is_staggering_upright();
                     let npc_stance = if is_standing {
                         PlayerStance::Standing
                     } else {
@@ -5749,8 +5765,12 @@ pub(crate) fn step_small_arms_bullets(
                             }
                             npc.destroyed_zones_mask |= BodyZone::Head.bit();
                         }
-                        let twitch = horiz * 1.25 + Vec3::Y * 0.22;
+                        // Repeatable finishing shot impulse (`добивание`): visibly snaps/drops
+                        // staggering NPCs and jolts settled corpses on every subsequent hit.
+                        let push_h = if anat.zone == BodyZone::Head { 3.1 } else { 2.35 };
+                        let twitch = horiz * push_h + Vec3::Y * 0.42;
                         npc.impulse = twitch;
+                        npc.vel = (npc.vel * 0.35 + horiz * 1.15).clamp_length_max(3.2);
                         npc.bump_event();
 
                         if eval.surface == ArmorSurfaceResult::Unarmored {
@@ -5819,6 +5839,7 @@ pub(crate) fn step_small_arms_bullets(
                                 }),
                             )
                         };
+                        npc.record_hit_context(anat.zone, horiz, false);
                         let imp = horiz * 1.9 + Vec3::Y * 0.45;
                         npc.impulse = imp;
                         npc.vel = (npc.vel + imp).clamp_length_max(3.5);

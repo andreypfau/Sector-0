@@ -418,24 +418,27 @@ pub(super) fn update_weather_audio(
             let Some(ac) = thunder_acoustics(dist, sheltered, seated) else {
                 continue;
             };
+            let world_vol = inner.volumes.world;
             let seq = inner.weather.strike_seq;
             inner.weather.strike_seq = seq.wrapping_add(1);
             let jitter_rate = ac.rate * (0.95 + ((seq % 7) as f32) * 0.017);
             let inner_ref = &mut *inner;
             let clips = inner_ref.weather.ensure_clips();
-            let crack_data = (ac.crack_gain > 0.015).then(|| {
+            let crack_gain = ac.crack_gain * world_vol;
+            let roll_gain = ac.roll_gain * world_vol;
+            let crack_data = (crack_gain > 0.015).then(|| {
                 clips
                     .thunder_crack
                     .start_time(Duration::from_secs_f32(ac.delay_s))
-                    .volume(Decibels(linear_gain_to_db(ac.crack_gain)))
+                    .volume(Decibels(linear_gain_to_db(crack_gain)))
                     .panning(Panning((pan * ac.pan_scale).clamp(-0.92, 0.92)))
                     .playback_rate(safe_playback_rate(jitter_rate))
             });
-            let roll_data = (ac.roll_gain > 0.008).then(|| {
+            let roll_data = (roll_gain > 0.008).then(|| {
                 clips
                     .thunder_roll
                     .start_time(Duration::from_secs_f32(ac.delay_s + 0.04))
-                    .volume(Decibels(linear_gain_to_db(ac.roll_gain)))
+                    .volume(Decibels(linear_gain_to_db(roll_gain)))
                     .panning(Panning((pan * ac.pan_scale * 0.72).clamp(-0.85, 0.85)))
                     .playback_rate(safe_playback_rate(jitter_rate * 0.96))
             });
@@ -499,7 +502,8 @@ pub(super) fn update_weather_audio(
     } else {
         1.0
     };
-    let wind_gain = (wind_raw * shelter_mult).clamp(0.0, 0.62);
+    let world_vol = inner.volumes.world;
+    let wind_gain = (wind_raw * shelter_mult * world_vol).clamp(0.0, 0.62);
     let wind_cutoff = if seated {
         560.0
     } else if sheltered {
@@ -511,7 +515,7 @@ pub(super) fn update_weather_audio(
 
     let liquid = atm.liquid_precipitation();
     let rain_raw = liquid * (0.22 + 0.18 * atm.thunder_level);
-    let rain_gain = (rain_raw * if seated { 0.44 } else if sheltered { 0.42 } else { 1.0 }).clamp(0.0, 0.46);
+    let rain_gain = (rain_raw * if seated { 0.44 } else if sheltered { 0.42 } else { 1.0 } * world_vol).clamp(0.0, 0.46);
     let rain_cutoff = if seated {
         1_150.0
     } else if sheltered {

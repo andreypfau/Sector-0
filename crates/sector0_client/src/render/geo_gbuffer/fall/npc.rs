@@ -54,6 +54,7 @@ struct Fall {
     reactions: u8,
     voices: u8,
     late: bool,
+    followup_hits: u8,
     recovering: Option<avatar::Palette>,
     rise: f32,
 }
@@ -192,7 +193,8 @@ impl Actor {
             self.pos.y = super::follow_height(self.pos.y, target.y);
             let downed =
                 e.posture == NpcPosture::KnockedDown && e.ai_flags & NPC_AI_FLAG_DOWNED != 0;
-            let impulse = Vec3::from_array(e.impulse).clamp_length_max(3.);
+            let raw_impulse = Vec3::from_array(e.impulse);
+            let impulse = raw_impulse.clamp_length_max(8.5);
             let f = self.fall.get_or_insert_with(|| {
                 let late = jump
                     && (e.anim_progress > 0.6
@@ -200,7 +202,7 @@ impl Actor {
                         || e.fall.is_some_and(|f| f.age_ms > 150));
                 let pattern = match e.fall {
                     Some(f) => f.stagger.map(u32::from),
-                    None => ((downed || is_dead(&e)) && impulse.length() < 4.5)
+                    None => ((downed || is_dead(&e)) && raw_impulse.length() < 4.5)
                         .then_some(e.npc_id.wrapping_add(self.generation) % 3),
                 };
                 // Reconstruct a normal fall before the first draw. Starting every
@@ -220,6 +222,7 @@ impl Actor {
                     downed,
                     next_reaction: 0,
                     late,
+                    followup_hits: 0,
                     landing: Default::default(),
                     recovering: None,
                     rise: 0.,
@@ -241,14 +244,32 @@ impl Actor {
                 if (is_dead(&last) || last.posture == NpcPosture::KnockedDown)
                     && e.fall.map(|f| f.generation) == last.fall.map(|f| f.generation)
                     && e.event_seq != last.event_seq
-                    && impulse.length_squared() > 0.0001
+                    && raw_impulse.length_squared() > 0.0001
                     && (last.impulse != e.impulse
                         || (last.posture == e.posture && downed == f.downed))
                 {
-                    // Let bodycam stagger finish naturally during light small-arms bursts;
-                    // only heavy blast/high-caliber impacts snap out of stagger into limp ragdoll.
-                    if f.body.variant().is_none() || Vec3::from_array(e.impulse).length() >= 4.5 {
-                        f.body.kick(impulse.clamp_length_max(0.8));
+                    f.followup_hits = f.followup_hits.saturating_add(1);
+                    let local_dir = glam::Quat::from_rotation_y(-self.yaw) * raw_impulse.with_y(0.);
+                    let side = if local_dir.z.abs() >= local_dir.x.abs() {
+                        u8::from(local_dir.z < 0.)
+                    } else if local_dir.x < 0. {
+                        2
+                    } else {
+                        3
+                    };
+                    if raw_impulse.length() >= 4.5 {
+                        f.body.kick_blast(impulse);
+                    } else {
+                        // First light hit during stagger visibly jolts the runner; headshot, heavy
+                        // shot, or 2nd+ finishing shot drops them straight into directional ragdoll.
+                        // Settled corpses visibly snap and rock on every follow-up shot.
+                        let interrupt = raw_impulse.length() >= 2.85 || f.followup_hits >= 2;
+                        f.body.hit_jolt(
+                            raw_impulse.clamp_length_max(3.4),
+                            sector0_medical::BodyZone::Thorax,
+                            side,
+                            interrupt,
+                        );
                     }
                 }
                 if jump
@@ -448,7 +469,8 @@ pub(in crate::render::geo_gbuffer) fn step(
                     let dz = hit.z - a.pos.z;
                     let dy = hit.y - a.pos.y;
                     let h2 = dx * dx + dz * dz;
-                    (h2 <= 0.85 * 0.85 && (-0.25..=2.05).contains(&dy)).then_some((a, h2, dy))
+                    let max_r = if a.fall.is_some() { 1.35 } else { 0.85 };
+                    (h2 <= max_r * max_r && (-0.25..=2.05).contains(&dy)).then_some((a, h2, dy))
                 })
                 .min_by(|a, b| a.1.total_cmp(&b.1));
             if let Some((actor, _, dy)) = best {
@@ -481,10 +503,23 @@ pub(in crate::render::geo_gbuffer) fn step(
                 let hash = (imp.pos[0].to_bits() as u32) ^ (imp.pos[1].to_bits() as u32).rotate_left(5);
                 let u = 48u8.saturating_add((hash % 160) as u8);
                 let v = 40u8.saturating_add(((hash >> 8) % 168) as u8);
-                if actor.wounds.len() < 12 {
+                if actor.wounds.len() < 16 {
                     actor.wounds.push((zone, side, u, v));
                     let skin = actor.stained_skin.get_or_insert_with(|| base_skin.clone());
                     super::paint_wound_mark(skin, zone, side, u, v);
+                }
+                // Trigger localized zone twitch on dying/fallen NPCs matching exact hit location.
+                if let Some(f) = actor.fall.as_mut() {
+                    let med_zone = match zone {
+                        BodyZone::Head => sector0_medical::BodyZone::Head,
+                        BodyZone::Thorax => sector0_medical::BodyZone::Thorax,
+                        BodyZone::Stomach => sector0_medical::BodyZone::Stomach,
+                        BodyZone::LeftArm => sector0_medical::BodyZone::LeftArm,
+                        BodyZone::RightArm => sector0_medical::BodyZone::RightArm,
+                        BodyZone::LeftLeg => sector0_medical::BodyZone::LeftLeg,
+                        BodyZone::RightLeg => sector0_medical::BodyZone::RightLeg,
+                    };
+                    f.body.twitch(med_zone, side);
                 }
             }
         }

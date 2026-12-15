@@ -17,6 +17,9 @@ struct Pace {
     limited_sneak: f64,
     previous_walk: f64,
     limited_walk: f64,
+    previous_sprint: f64,
+    limited_sprint: f64,
+    blocked_sprint: bool,
     jump_delay: u8,
     blocked_jump: bool,
 }
@@ -40,6 +43,7 @@ impl Pace {
             1.
         };
         let previous_walk = p.attributes.movement_speed;
+        let previous_sprint = p.sprint_speed.0;
         let walk = previous_walk.max(f64::from(0.1_f32));
         let previous_sneak = p.attributes.sneaking_speed;
         let limited_sneak = previous_sneak
@@ -53,6 +57,9 @@ impl Pace {
             limited_sneak,
             previous_walk,
             limited_walk: previous_walk,
+            previous_sprint,
+            limited_sprint: previous_sprint,
+            blocked_sprint: true,
             jump_delay,
             blocked_jump: true,
         }
@@ -67,7 +74,16 @@ impl Pace {
         let limited_walk = (previous_walk * mult).max(0.015);
         p.attributes.movement_speed = limited_walk;
         let previous_sneak = p.attributes.sneaking_speed;
-        if limp_mode > 0 || speed_mult < 0.88 {
+        let previous_sprint = p.sprint_speed.0;
+        let blocked_sprint = limp_mode > 0 || speed_mult < 0.88;
+        let limited_sprint = if blocked_sprint {
+            // Clamp sprint speed to the impaired walk speed so holding Ctrl cannot bypass leg injury.
+            limited_walk
+        } else {
+            (previous_sprint * mult).max(limited_walk)
+        };
+        p.sprint_speed.0 = limited_sprint;
+        if blocked_sprint {
             p.sprint0 = false;
             p.sprint_timer = 0;
         }
@@ -81,6 +97,9 @@ impl Pace {
             limited_sneak: previous_sneak,
             previous_walk,
             limited_walk,
+            previous_sprint,
+            limited_sprint,
+            blocked_sprint,
             jump_delay,
             blocked_jump,
         }
@@ -94,6 +113,13 @@ impl Pace {
         }
         if p.attributes.movement_speed == self.limited_walk {
             p.attributes.movement_speed = self.previous_walk;
+        }
+        if p.sprint_speed.0 == self.limited_sprint {
+            p.sprint_speed.0 = self.previous_sprint;
+        }
+        if self.blocked_sprint {
+            p.sprint0 = false;
+            p.sprint_timer = 0;
         }
         if self.blocked_jump && self.jump_delay < 2 {
             match p.jump_delay {
@@ -224,5 +250,31 @@ mod tests {
         motion.0.jump_delay -= 1;
         edit.restore(&mut motion);
         assert_eq!(motion.0.jump_delay, 5);
+    }
+
+    #[test]
+    fn broken_leg_blocks_and_clamps_sprint_speed_and_restores_cleanly() {
+        let mut motion = LocalMotion(Default::default());
+        motion.0.attributes.movement_speed = 0.1;
+        motion.0.sprint_speed.0 = 0.13;
+        motion.0.sprint0 = true;
+        motion.0.sprint_timer = 7;
+
+        let edit = Pace::apply_limp(&mut motion, 0.45, 1);
+        assert!((motion.0.attributes.movement_speed - 0.045).abs() < 1e-6);
+        assert!(
+            (motion.0.sprint_speed.0 - 0.045).abs() < 1e-6,
+            "broken leg must clamp sprint_speed too, got {}",
+            motion.0.sprint_speed.0
+        );
+        assert!(!motion.0.sprint0 && motion.0.sprint_timer == 0);
+
+        // Simulate mcrs trying to re-enable sprint mid-tick when Ctrl is held.
+        motion.0.sprint0 = true;
+        motion.0.sprint_timer = 3;
+        edit.restore(&mut motion);
+        assert!((motion.0.attributes.movement_speed - 0.1).abs() < 1e-6);
+        assert!((motion.0.sprint_speed.0 - 0.13).abs() < 1e-6);
+        assert!(!motion.0.sprint0 && motion.0.sprint_timer == 0);
     }
 }

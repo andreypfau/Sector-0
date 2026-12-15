@@ -14,12 +14,28 @@ pub enum HotbarMode {
     Always,
 }
 
+fn default_volume_100() -> u8 {
+    100
+}
+
+fn default_weapons_volume() -> u8 {
+    75
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HudOptions {
     pub hotbar: HotbarMode,
     pub heading: bool,
     pub radio_ptt: PttKey,
+    #[serde(default = "default_volume_100")]
+    pub master_volume: u8,
+    #[serde(default = "default_weapons_volume")]
+    pub weapons_volume: u8,
+    #[serde(default = "default_volume_100")]
+    pub world_volume: u8,
+    #[serde(default = "default_volume_100")]
+    pub radio_volume: u8,
 }
 
 impl Default for HudOptions {
@@ -28,6 +44,10 @@ impl Default for HudOptions {
             hotbar: HotbarMode::Auto,
             heading: true,
             radio_ptt: PttKey::AltLeft,
+            master_volume: 100,
+            weapons_volume: 75,
+            world_volume: 100,
+            radio_volume: 100,
         }
     }
 }
@@ -153,10 +173,14 @@ pub enum Setting {
     Fullscreen,
     Hotbar,
     Heading,
+    MasterVolume,
+    WeaponsVolume,
+    WorldVolume,
+    RadioVolume,
 }
 
 impl Setting {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 16] = [
         Self::Distance,
         Self::Brightness,
         Self::SmoothLight,
@@ -169,6 +193,10 @@ impl Setting {
         Self::Fullscreen,
         Self::Hotbar,
         Self::Heading,
+        Self::MasterVolume,
+        Self::WeaponsVolume,
+        Self::WorldVolume,
+        Self::RadioVolume,
     ];
 
     pub fn label(self) -> &'static str {
@@ -185,6 +213,10 @@ impl Setting {
             Self::Fullscreen => "ПОЛНЫЙ ЭКРАН",
             Self::Hotbar => "ПАНЕЛЬ ПРЕДМЕТОВ",
             Self::Heading => "ШКАЛА НАПРАВЛЕНИЯ",
+            Self::MasterVolume => "ОБЩАЯ ГРОМКОСТЬ",
+            Self::WeaponsVolume => "ГРОМКОСТЬ ВЫСТРЕЛОВ",
+            Self::WorldVolume => "ТЕХНИКА И МИР",
+            Self::RadioVolume => "РАЦИЯ И ИНТЕРФЕЙС",
         }
     }
 
@@ -215,6 +247,10 @@ impl Setting {
             Self::Fov => format!("{}°", o.fov),
             Self::Fps if o.max_framerate == *MAX_FRAMERATE_RANGE.end() => "НЕТ".into(),
             Self::Fps => o.max_framerate.to_string(),
+            Self::MasterVolume => format!("{}%", draft.hud.master_volume.min(100)),
+            Self::WeaponsVolume => format!("{}%", draft.hud.weapons_volume.min(100)),
+            Self::WorldVolume => format!("{}%", draft.hud.world_volume.min(100)),
+            Self::RadioVolume => format!("{}%", draft.hud.radio_volume.min(100)),
             _ => if self.toggle(draft) == Some(true) {
                 "ВКЛ"
             } else {
@@ -262,6 +298,18 @@ impl Setting {
             Self::Transparency => o.improved_transparency ^= true,
             Self::Vsync => o.vsync ^= true,
             Self::Fullscreen => o.fullscreen ^= true,
+            Self::MasterVolume => {
+                draft.hud.master_volume = (i16::from(draft.hud.master_volume) + n * 5).clamp(0, 100) as u8;
+            }
+            Self::WeaponsVolume => {
+                draft.hud.weapons_volume = (i16::from(draft.hud.weapons_volume) + n * 5).clamp(0, 100) as u8;
+            }
+            Self::WorldVolume => {
+                draft.hud.world_volume = (i16::from(draft.hud.world_volume) + n * 5).clamp(0, 100) as u8;
+            }
+            Self::RadioVolume => {
+                draft.hud.radio_volume = (i16::from(draft.hud.radio_volume) + n * 5).clamp(0, 100) as u8;
+            }
         }
     }
 }
@@ -284,17 +332,21 @@ impl SettingsLayout {
 pub fn settings_layout(w: f32, h: f32) -> SettingsLayout {
     let s = (w / 1040.).min(h / 720.);
     let ox = ((w - 960. * s) * 0.5).round();
-    let oy = ((h - 662. * s) * 0.5).round();
+    let oy = ((h - 684. * s) * 0.5).round();
     let rect = |x: f32, y: f32, width: f32, height: f32| {
         MenuRect::new(ox + x * s, oy + y * s, width * s, height * s)
     };
-    let mut buttons = Vec::with_capacity(20);
-    let mut index = 0;
+    let mut buttons = Vec::with_capacity(28);
+    let mut index = 0usize;
     let rows = Setting::ALL.map(|field| {
-        let x = 34. + (index / 6) as f32 * 462.;
-        let y = 140. + (index % 6) as f32 * 60.;
+        let (x, y) = if index < 12 {
+            (34. + (index / 6) as f32 * 462., 118. + (index % 6) as f32 * 50.)
+        } else {
+            let a = index - 12;
+            (34. + (a / 2) as f32 * 462., 452. + (a % 2) as f32 * 50.)
+        };
         index += 1;
-        let row = rect(x, y, 430., 52.);
+        let row = rect(x, y, 430., 44.);
         if field.toggle(&SettingsDraft::default()).is_some() {
             buttons.push(MenuButton {
                 rect: row,
@@ -304,7 +356,7 @@ pub fn settings_layout(w: f32, h: f32) -> SettingsLayout {
         } else {
             for (dx, label, delta) in [(288., "-", -1), (382., "+", 1)] {
                 buttons.push(MenuButton {
-                    rect: rect(x + dx, y + 7., 38., 38.),
+                    rect: rect(x + dx, y + 4., 38., 36.),
                     label,
                     action: MenuAction::Adjust(field, delta),
                 });
@@ -313,7 +365,7 @@ pub fn settings_layout(w: f32, h: f32) -> SettingsLayout {
         row
     });
     buttons.push(MenuButton {
-        rect: rect(34., 504., 892., 48.),
+        rect: rect(34., 558., 892., 44.),
         label: "",
         action: MenuAction::BindPtt,
     });
@@ -323,13 +375,13 @@ pub fn settings_layout(w: f32, h: f32) -> SettingsLayout {
         (684., 242., "ПРИМЕНИТЬ", MenuAction::Apply),
     ] {
         buttons.push(MenuButton {
-            rect: rect(x, 581., width, 50.),
+            rect: rect(x, 616., width, 48.),
             label,
             action,
         });
     }
     SettingsLayout {
-        panel: rect(0., 0., 960., 662.),
+        panel: rect(0., 0., 960., 684.),
         rows,
         buttons,
     }

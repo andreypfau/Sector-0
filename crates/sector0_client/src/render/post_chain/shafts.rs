@@ -35,7 +35,8 @@ pub(super) fn strength(
 }
 
 fn size(view: UVec2) -> UVec2 {
-    UVec2::new(view.x.div_ceil(4), view.y.div_ceil(4)).max(UVec2::ONE)
+    // Half-resolution shafts eliminate 4x4 bilinear blob/circle speckles while staying cheap.
+    UVec2::new(view.x.div_ceil(2), view.y.div_ceil(2)).max(UVec2::ONE)
 }
 
 pub(super) struct Shafts {
@@ -237,8 +238,8 @@ mod tests {
     }
 
     #[test]
-    fn quarter_scale_handles_odd_sized_views() {
-        assert_eq!(size(UVec2::new(1281, 719)), UVec2::new(321, 180));
+    fn half_scale_handles_odd_sized_views() {
+        assert_eq!(size(UVec2::new(1281, 719)), UVec2::new(641, 360));
         assert_eq!(size(UVec2::ZERO), UVec2::ONE);
     }
 }

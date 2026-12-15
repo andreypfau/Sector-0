@@ -496,6 +496,10 @@ pub struct RagdollNpc {
     fall_count: u16,
     last_stagger: Option<u8>,
     fall: Option<sector0_protocol::messages::NpcFall>,
+    last_hit_zone: Option<BodyZone>,
+    last_hit_dir: glam::Vec3,
+    last_hit_was_blast: bool,
+    pre_fall_speed_mps: f32,
     pub medical: PlayerMedicalState,
     pub armor: ArmorLoadout,
     pub helmet_visual_id: u8,
@@ -578,6 +582,10 @@ impl RagdollNpc {
             fall_count: 0,
             last_stagger: None,
             fall: None,
+            last_hit_zone: None,
+            last_hit_dir: glam::Vec3::ZERO,
+            last_hit_was_blast: false,
+            pre_fall_speed_mps: 0.0,
             medical: PlayerMedicalState::new(),
             armor,
             helmet_visual_id,
@@ -676,6 +684,100 @@ impl RagdollNpc {
         }
     }
 
+    /// Captures impact context right before damage/fall transitions so `sync_fall` picks a
+    /// direction-, zone-, velocity-, and weapon-appropriate Bodycam death choreography.
+    pub fn record_hit_context(&mut self, zone: BodyZone, dir_xz: glam::Vec3, is_blast: bool) {
+        if matches!(self.posture, NpcPosture::Standing | NpcPosture::Leaning) {
+            self.pre_fall_speed_mps = self.vel.x.hypot(self.vel.z);
+        }
+        self.last_hit_zone = Some(zone);
+        self.last_hit_dir = glam::Vec3::new(dir_xz.x, 0.0, dir_xz.z).normalize_or_zero();
+        self.last_hit_was_blast = is_blast;
+    }
+
+    /// True while a dying/downed NPC is still visibly staggering upright or heart-clutch running,
+    /// allowing follow-up shots to connect with the upright torso/head capsule.
+    #[must_use]
+    pub fn is_staggering_upright(&self) -> bool {
+        self.fall.is_some_and(|f| {
+            f.stagger.is_some_and(|k| {
+                f.age_ms < sector0_medical::body_pose::fall::stagger_upright_ms(k)
+            })
+        })
+    }
+
+    fn select_death_stagger(&self) -> Option<u8> {
+        if !(self.npc_is_downed() || self.is_dead())
+            || self.last_hit_was_blast
+            || self.impulse.length() >= 4.5
+        {
+            return None;
+        }
+        let seed = self
+            .npc_id
+            .wrapping_mul(37)
+            .wrapping_add(u32::from(self.fall_count).wrapping_mul(13));
+        let npc_fwd = glam::Vec3::new(self.yaw_rad.sin(), 0.0, self.yaw_rad.cos());
+        let npc_right = glam::Vec3::new(-self.yaw_rad.cos(), 0.0, self.yaw_rad.sin());
+        let hit_dir = if self.last_hit_dir.length_squared() > 0.25 {
+            self.last_hit_dir
+        } else {
+            self.impulse.with_y(0.0).normalize_or_zero()
+        };
+        let has_dir = hit_dir.length_squared() > 0.25;
+        let fwd_dot = if has_dir { hit_dir.dot(npc_fwd) } else { -1.0 };
+        let side_dot = if has_dir { hit_dir.dot(npc_right) } else { 0.0 };
+        let moving = self.pre_fall_speed_mps >= 1.05;
+
+        // Zone-driven overrides first (headshot, gut, legs).
+        let candidate = match self.last_hit_zone {
+            Some(BodyZone::Head) => {
+                if moving {
+                    Some(3) // Sudden face-plant carrying walk/run momentum
+                } else if seed.is_multiple_of(3) {
+                    Some(3)
+                } else {
+                    None // Instant limp headshot drop
+                }
+            }
+            Some(BodyZone::Stomach) => {
+                if moving && seed.is_multiple_of(2) {
+                    Some(3)
+                } else {
+                    Some(9) // Gut-shot double-over & kneel
+                }
+            }
+            Some(BodyZone::LeftLeg | BodyZone::RightLeg) => Some(10), // Leg-sweep buckle & spin
+            _ if has_dir && fwd_dot > 0.42 => {
+                // Shot from behind (`в спину`): sudden face-plant when moving, or arch & forward pitch.
+                if moving && !seed.is_multiple_of(3) {
+                    Some(3)
+                } else {
+                    Some(5)
+                }
+            }
+            _ if has_dir && fwd_dot.abs() <= 0.42 => {
+                // Shot from left/right flank (`в бок`): spin away & collapse onto opposite side.
+                if side_dot > 0.0 { Some(7) } else { Some(8) }
+            }
+            _ => {
+                // Shot from front / default thorax/arm: rich mix featuring heart-clutch stagger-run (4),
+                // front heel-stagger (6), and classic bodycam staggers (0, 1, 2).
+                let pool: &[u8] = if moving {
+                    &[4, 3, 4, 6, 0, 1]
+                } else {
+                    &[4, 6, 0, 1, 2, 4]
+                };
+                let mut pick = pool[(seed as usize) % pool.len()];
+                if self.last_stagger == Some(pick) {
+                    pick = pool[((seed as usize) + 1) % pool.len()];
+                }
+                Some(pick)
+            }
+        };
+        candidate
+    }
+
     // A follow-up event changes event_seq, but not the identity or age of
     // the current fall. Only a return to the upright state ends that fall.
     fn sync_fall(&mut self) {
@@ -683,15 +785,22 @@ impl RagdollNpc {
             self.fall = None;
         } else if self.fall.is_none() {
             self.fall_count = self.fall_count.wrapping_add(1).max(1);
-            let stagger = ((self.npc_is_downed() || self.is_dead()) && self.impulse.length() < 4.5)
-                .then(|| {
-                    let k = self.last_stagger.map_or_else(
-                        || (self.npc_id.wrapping_add(u32::from(self.fall_count)) % 3) as u8,
-                        |prev| (prev + 1) % 3,
-                    );
-                    self.last_stagger = Some(k);
-                    k
-                });
+            let stagger = self.select_death_stagger();
+            if let Some(k) = stagger {
+                self.last_stagger = Some(k);
+                if k == 4 {
+                    // Heart-clutch stagger-run: propel root forward along facing so the dying NPC
+                    // visibly stumbles several steps while clutching their chest and remaining shootable.
+                    let fwd = glam::Vec3::new(self.yaw_rad.sin(), 0.0, self.yaw_rad.cos());
+                    self.vel = (fwd * 2.35).with_y(self.vel.y.min(0.0));
+                    self.lean_dir_rad = self.yaw_rad;
+                } else if k == 3 && self.pre_fall_speed_mps >= 0.8 {
+                    // Sudden face-plant preserves forward stride slide.
+                    let fwd = glam::Vec3::new(self.yaw_rad.sin(), 0.0, self.yaw_rad.cos());
+                    self.vel = (fwd * self.pre_fall_speed_mps.clamp(1.2, 3.2)).with_y(self.vel.y.min(0.0));
+                    self.lean_dir_rad = self.yaw_rad;
+                }
+            }
             self.fall = Some(sector0_protocol::messages::NpcFall {
                 generation: self.fall_count,
                 age_ms: 0,
@@ -1284,6 +1393,7 @@ pub fn apply_projectile_hit_to_npc(
         horiz_dir
     };
     let impulse = clamp_vec3_len(final_fall_dir * kb_horiz + glam::Vec3::Y * kb_vert, 3.5);
+    npc.record_hit_context(zone, horiz_dir, false);
     npc.impulse = impulse;
     npc.vel = clamp_vec3_len(npc.vel + impulse, 3.5);
     match outcome.life_state {
@@ -1451,6 +1561,7 @@ pub fn apply_shrapnel_hit_to_npc_armored(
         final_fall_dir * (kb_h * heavy_boost) + glam::Vec3::Y * kb_v,
         3.5,
     );
+    npc.record_hit_context(zone, horiz_dir, false);
     npc.impulse = impulse;
     npc.vel = clamp_vec3_len(npc.vel + impulse, 3.5);
     match outcome.life_state {
@@ -1564,6 +1675,7 @@ pub fn apply_blast_splash_to_npc_with_tnt(
         npc.posture = NpcPosture::DeadTornOpen;
         npc.destroyed_zones_mask |= ZONE_BIT_OBLITERATED | ZONE_MASK_ALL;
         npc.anim_progress = 1.0;
+        npc.record_hit_context(BodyZone::Thorax, horiz_dir, true);
         npc.lean_dir_rad = angle_of_xz(horiz_dir);
         npc.impulse = impulse;
         npc.vel = impulse;
@@ -1596,6 +1708,7 @@ pub fn apply_blast_splash_to_npc_with_tnt(
         npc.medical.recompute_modifiers();
         npc.set_fallen_posture(NpcPosture::DeadTornOpen);
         npc.destroyed_zones_mask |= sever_mask;
+        npc.record_hit_context(BodyZone::Thorax, horiz_dir, true);
         npc.lean_dir_rad = angle_of_xz(horiz_dir);
         npc.impulse = impulse;
         npc.vel = impulse;
@@ -1607,6 +1720,7 @@ pub fn apply_blast_splash_to_npc_with_tnt(
             horiz_dir * (speed * 0.92) + glam::Vec3::Y * (speed * 0.38).clamp(1.6, 4.2),
             11.8,
         );
+        npc.record_hit_context(BodyZone::Thorax, horiz_dir, true);
         npc.lean_dir_rad = angle_of_xz(horiz_dir);
         npc.impulse = impulse;
         npc.vel = impulse;
@@ -4864,5 +4978,72 @@ mod tests {
         }
         assert!(step_npc_flashlight_adaptation(&mut ai, true, 0.05));
         assert!(ai.blinded_s > 1.0);
+    }
+
+    #[test]
+    fn death_stagger_varies_by_direction_zone_blast_and_keeps_upright_window() {
+        let make_npc = |id: u32, vel: glam::Vec3| {
+            let mut npc = RagdollNpc::new(id, glam::DVec3::ZERO, 0.0);
+            npc.vel = vel;
+            npc.posture = NpcPosture::Standing;
+            npc
+        };
+
+        // Back shot (`+Z` bullet into NPC facing `+Z`): picks back-arch (5) or face-plant (3).
+        let mut back = make_npc(1, glam::Vec3::ZERO);
+        back.record_hit_context(BodyZone::Thorax, glam::Vec3::Z, false);
+        back.medical.life_state = LifeState::Dead;
+        back.set_fallen_posture(NpcPosture::DeadIntact);
+        back.bump_event();
+        assert_eq!(back.fall.and_then(|f| f.stagger), Some(5));
+        assert!(back.is_staggering_upright());
+
+        // Flank shot (`+X` / `-X` into NPC facing `+Z`): picks left/right flank spin (7 or 8).
+        let mut flank_l = make_npc(2, glam::Vec3::ZERO);
+        flank_l.record_hit_context(BodyZone::Thorax, glam::Vec3::X, false);
+        flank_l.medical.life_state = LifeState::Dead;
+        flank_l.set_fallen_posture(NpcPosture::DeadIntact);
+        flank_l.bump_event();
+        assert!(matches!(flank_l.fall.and_then(|f| f.stagger), Some(7 | 8)));
+
+        // Stomach & leg shots pick dedicated gut-fold (9) and leg-sweep (10).
+        let mut gut = make_npc(3, glam::Vec3::ZERO);
+        gut.record_hit_context(BodyZone::Stomach, -glam::Vec3::Z, false);
+        gut.medical.life_state = LifeState::Dead;
+        gut.set_fallen_posture(NpcPosture::DeadIntact);
+        gut.bump_event();
+        assert_eq!(gut.fall.and_then(|f| f.stagger), Some(9));
+
+        let mut leg = make_npc(4, glam::Vec3::ZERO);
+        leg.record_hit_context(BodyZone::LeftLeg, -glam::Vec3::Z, false);
+        leg.medical.life_state = LifeState::Dead;
+        leg.set_fallen_posture(NpcPosture::DeadIntact);
+        leg.bump_event();
+        assert_eq!(leg.fall.and_then(|f| f.stagger), Some(10));
+
+        // Grenade blast returns None so the client launches directly into explosive ragdoll.
+        let mut blast = make_npc(5, glam::Vec3::ZERO);
+        blast.record_hit_context(BodyZone::Thorax, -glam::Vec3::Z, true);
+        blast.medical.life_state = LifeState::Dead;
+        blast.set_fallen_posture(NpcPosture::DeadIntact);
+        blast.bump_event();
+        assert_eq!(blast.fall.and_then(|f| f.stagger), None);
+        assert!(!blast.is_staggering_upright());
+
+        // Front shots across several NPCs include heart-clutch stagger-run (4) with forward velocity.
+        let mut saw_heart_run = false;
+        for id in 0..12 {
+            let mut front = make_npc(id, glam::Vec3::new(0.0, 0.0, 2.0));
+            front.record_hit_context(BodyZone::Thorax, -glam::Vec3::Z, false);
+            front.medical.life_state = LifeState::Dead;
+            front.set_fallen_posture(NpcPosture::DeadIntact);
+            front.bump_event();
+            if front.fall.and_then(|f| f.stagger) == Some(4) {
+                saw_heart_run = true;
+                assert!(front.vel.z > 2.0, "heart-clutch stagger-run must carry forward velocity");
+                assert!(front.is_staggering_upright());
+            }
+        }
+        assert!(saw_heart_run, "front chest deaths must include heart-clutch stagger-run pattern 4");
     }
 }

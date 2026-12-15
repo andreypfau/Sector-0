@@ -519,6 +519,71 @@ struct TacticalLoopHandles {
 #[derive(Resource)]
 struct KiraAudioState(Mutex<KiraAudioInner>);
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AudioVolumeMix {
+    pub master: f32,
+    pub weapons: f32,
+    pub world: f32,
+    pub radio: f32,
+}
+
+impl Default for AudioVolumeMix {
+    fn default() -> Self {
+        Self {
+            master: 1.0,
+            weapons: 1.0,
+            world: 1.0,
+            radio: 1.0,
+        }
+    }
+}
+
+impl AudioVolumeMix {
+    fn from_percent(pct: u8) -> f32 {
+        let t = (f32::from(pct.min(100)) / 100.0).clamp(0.0, 1.0);
+        if t <= 0.0001 { 0.0 } else { t.powf(1.35) }
+    }
+
+    fn from_hud(hud: crate::menu::HudOptions) -> Self {
+        Self {
+            master: Self::from_percent(hud.master_volume),
+            weapons: Self::from_percent(hud.weapons_volume),
+            world: Self::from_percent(hud.world_volume),
+            radio: Self::from_percent(hud.radio_volume),
+        }
+    }
+
+    pub(super) fn for_clip(self, path: &str) -> f32 {
+        let p = path.trim_start_matches(['/', '\\']);
+        if p.starts_with("weapon/")
+            || p.starts_with("weapons/")
+            || p.starts_with("gun/")
+            || p.starts_with("explosion/")
+            || p.starts_with("grenade/")
+            || p.starts_with("abrams/cannon")
+            || p.starts_with("abrams/coax")
+            || p.starts_with("abrams/heavy_mg")
+            || p.starts_with("abrams/autoloader")
+            || p.starts_with("abrams/hit_")
+            || p.starts_with("abrams/penetration")
+            || p.starts_with("abrams/ricochet")
+            || p.starts_with("abrams/explosion")
+        {
+            self.weapons
+        } else if p.starts_with("radio/")
+            || p.starts_with("ew/")
+            || p.starts_with("ui/")
+            || p.starts_with("uav/tablet")
+            || p.starts_with("uav/bench")
+            || p.starts_with("uav/connect")
+        {
+            self.radio
+        } else {
+            self.world
+        }
+    }
+}
+
 struct KiraAudioInner {
     manager: Option<AudioManager<DefaultBackend>>,
     room: Option<environment::Bus>,
@@ -529,6 +594,8 @@ struct KiraAudioInner {
     tactical_loops: TacticalLoopHandles,
     weather: weather::WeatherAudio,
     ballistics: ballistics::BallisticAudio,
+    volumes: AudioVolumeMix,
+    master_gain_atomic: Arc<std::sync::atomic::AtomicU32>,
     /// Keeps transient `persist_until_sounds_finish` sub-tracks alive for a few frames so
     /// Kira's mixer processes queued `.play()` before checking `is_marked_for_removal()`.
     transient_tracks: Vec<(kira::track::TrackHandle, u8)>,
@@ -562,6 +629,7 @@ pub struct Sector0AudioPlugin {
 impl Plugin for Sector0AudioPlugin {
     fn build(&self, app: &mut App) {
         let mut metrics = AudioMetrics::default();
+        let master_gain_atomic = Arc::new(std::sync::atomic::AtomicU32::new(1.0_f32.to_bits()));
         let mut manager = if self.muted {
             tracing::info!("sector0 audio initialized in muted mode");
             None
@@ -569,7 +637,7 @@ impl Plugin for Sector0AudioPlugin {
             let mut settings = AudioManagerSettings::default();
             settings
                 .main_track_builder
-                .add_built_effect(Box::new(output::Output));
+                .add_built_effect(Box::new(output::Output::new(Arc::clone(&master_gain_atomic))));
             if let Some(probe) = app.world().get_resource::<qa_mix::Probe>() {
                 settings.main_track_builder.add_built_effect(probe.effect());
             }
@@ -615,11 +683,14 @@ impl Plugin for Sector0AudioPlugin {
                 tactical_loops: TacticalLoopHandles::default(),
                 weather: weather::WeatherAudio::default(),
                 ballistics: ballistics::BallisticAudio::default(),
+                volumes: AudioVolumeMix::default(),
+                master_gain_atomic,
                 transient_tracks: Vec::new(),
             })))
             .add_systems(
                 Update,
                 (
+                    sync_audio_volumes,
                     trigger_server_sounds,
                     watch_local_vehicle_audio,
                     watch_tactical_and_medical_loops,
@@ -630,6 +701,23 @@ impl Plugin for Sector0AudioPlugin {
                 )
                     .chain(),
             );
+    }
+}
+
+fn sync_audio_volumes(
+    menu: Option<Res<crate::menu::Sector0MenuState>>,
+    audio_res: Res<KiraAudioState>,
+) {
+    let Some(menu) = menu else {
+        return;
+    };
+    let hud = menu.settings.as_ref().map_or(menu.hud, |draft| draft.hud);
+    let mix = AudioVolumeMix::from_hud(hud);
+    if let Ok(mut inner) = audio_res.0.lock() {
+        inner.volumes = mix;
+        inner
+            .master_gain_atomic
+            .store(mix.master.to_bits(), std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -1527,7 +1615,7 @@ fn watch_local_vehicle_audio(
             let inv = 1.0 / (1.0 + (dist / 18.0).powf(1.35));
             let tail = (1.0 - (dist / MAX_VEHICLE_AUDIO_DIST_M).powi(2)).clamp(0.0, 1.0);
             (inv * tail * 0.95).clamp(0.0, 0.95)
-        };
+        } * inner.volumes.world;
         let ko = rec.is_knocked_out();
         let on_fire = rec.is_on_fire();
         let repairing = rec.repair_progress > 0.01 && !ko;
@@ -1841,13 +1929,15 @@ fn watch_tactical_and_medical_loops(
         }
         inner.tactical_loops.uav_spec = uav_spec.clone();
     }
+    let world_vol = inner.volumes.world;
+    let radio_vol = inner.volumes.radio;
     let uav_clip = rotor_clip(&uav_spec);
     let mut uav_h = inner.tactical_loops.uav_prop.take();
     update_optional_loop(
         &mut inner,
         &mut uav_h,
         uav_clip,
-        uav_gain,
+        uav_gain * world_vol,
         uav_pitch,
         &mut metrics,
     );
@@ -1858,7 +1948,7 @@ fn watch_tactical_and_medical_loops(
     if let Some(room) = &mut inner.room {
         room.listen(now, listener, terrain, &mut changes, &mut metrics);
     }
-    let voices = if let Some((ear, yaw)) = listener {
+    let mut voices = if let Some((ear, yaw)) = listener {
         for (&id, rec) in &world_state.uavs {
             if rec.flight_phase == sector0_protocol::messages::UavFlightPhase::GroundedIdle
                 || rec.prop_rpm <= 0.
@@ -1898,6 +1988,9 @@ fn watch_tactical_and_medical_loops(
         *field = propagation::Field::default();
         Vec::new()
     };
+    for v in &mut voices {
+        v.gain *= world_vol;
+    }
     update_observer_sounds(&mut inner, &voices, &mut metrics);
 
     let mut static_h = inner.tactical_loops.radio_static.take();
@@ -1905,7 +1998,7 @@ fn watch_tactical_and_medical_loops(
         &mut inner,
         &mut static_h,
         "ew/radio_static_loop.ogg",
-        static_gain,
+        static_gain * radio_vol,
         1.0,
         &mut metrics,
     );
@@ -1913,7 +2006,7 @@ fn watch_tactical_and_medical_loops(
 
     // 2. Active EW Jammer hum.
     let ew_gain = if radio.as_deref().is_some_and(|r| r.ew_active) {
-        0.18
+        0.18 * radio_vol
     } else {
         0.0
     };
@@ -1931,7 +2024,7 @@ fn watch_tactical_and_medical_loops(
     // 3. Infantry NVG transformer hum.
     let inf = ears.infantry;
     let nvg_gain = if inf.as_deref().is_some_and(|i| i.infantry_nvg_active) {
-        0.14
+        0.14 * world_vol
     } else {
         0.0
     };
@@ -2056,7 +2149,7 @@ fn watch_tactical_and_medical_loops(
         &mut inner,
         &mut hb_h,
         "med/voice/heartbeat_loop.ogg",
-        hb_gain,
+        hb_gain * world_vol,
         hb_pitch,
         &mut metrics,
     );
@@ -2067,7 +2160,7 @@ fn watch_tactical_and_medical_loops(
         &mut inner,
         &mut br_h,
         "med/voice/heavy_breath_loop.ogg",
-        breath_gain,
+        breath_gain * world_vol,
         1.0,
         &mut metrics,
     );
@@ -2173,7 +2266,11 @@ fn drain_sound_requests(
         });
         let mix = propagation::path(d, cover, ears.seated());
         let duck = 1.0 - 0.65 * conc;
-        let gain = event.gain * mix.gain * (1. - d / 28.).powi(2) * duck;
+        let gain =
+            event.gain * mix.gain * (1. - d / 28.).powi(2) * duck * audio.volumes.for_clip(event.clip);
+        if gain <= 0.001 {
+            continue;
+        }
         let cutoff = mix
             .cutoff
             .min(18_000.0 * f64::from((1.0 - 0.94 * conc).max(0.045)))
@@ -2239,11 +2336,18 @@ fn drain_sound_requests(
     let local = requests.read().map(|r| (r.relative_path.as_str(), None));
     let controls = cues.read().map(|cue| (cue.clip, Some(*cue)));
     for (path, cue) in local.chain(controls) {
+        let cat_vol = audio.volumes.for_clip(path);
+        let gain = cue.map_or(1.0, |c| c.gain) * cat_vol;
+        if gain <= 0.001 {
+            continue;
+        }
         let clip = load_or_cache_clip(&mut audio, path, &mut metrics);
         if let Some(clip) = clip {
             let clip = if let Some(cue) = cue {
-                clip.volume(Decibels(linear_gain_to_db(cue.gain)))
+                clip.volume(Decibels(linear_gain_to_db(gain)))
                     .playback_rate(safe_playback_rate(cue.rate))
+            } else if (cat_vol - 1.0).abs() > 0.002 {
+                clip.volume(Decibels(linear_gain_to_db(gain)))
             } else {
                 clip
             };
@@ -2286,7 +2390,7 @@ fn drain_sound_requests(
             }
         }
         if let Some(stream) = audio.radio_pcm.as_ref() {
-            stream.push(&pcm.samples, pcm.sample_rate_hz, pcm.gain);
+            stream.push(&pcm.samples, pcm.sample_rate_hz, pcm.gain * audio.volumes.radio);
             metrics.pcm_submitted = metrics.pcm_submitted.saturating_add(count);
             metrics.sounds_played_total = metrics.sounds_played_total.saturating_add(1);
         } else {
@@ -2315,6 +2419,24 @@ fn resolve_sound_path(root: &Path, relative: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_volume_mix_routes_categories_and_scales_cleanly() {
+        let mut hud = crate::menu::HudOptions::default();
+        assert_eq!(hud.master_volume, 100);
+        assert_eq!(hud.weapons_volume, 75);
+        hud.weapons_volume = 50;
+        hud.world_volume = 80;
+        hud.radio_volume = 25;
+        let mix = AudioVolumeMix::from_hud(hud);
+        assert!((mix.master - 1.0).abs() < 1e-5);
+        assert!((mix.for_clip("weapon/ak12_fire.ogg") - mix.weapons).abs() < 1e-5);
+        assert!((mix.for_clip("abrams/cannon_fire.ogg") - mix.weapons).abs() < 1e-5);
+        assert!((mix.for_clip("radio/ptt_click.ogg") - mix.radio).abs() < 1e-5);
+        assert!((mix.for_clip("abrams/engine_idle.ogg") - mix.world).abs() < 1e-5);
+        assert!(mix.weapons > 0.25 && mix.weapons < 0.50);
+        assert_eq!(AudioVolumeMix::from_percent(0), 0.0);
+    }
 
     #[test]
     fn radio_mic_callback_is_bounded_and_recovers_after_a_discontinuity() {

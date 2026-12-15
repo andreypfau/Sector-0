@@ -8,13 +8,16 @@ use bevy::render::{ExtractSchedule, MainWorld, Render, RenderApp, RenderSystems}
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use mcrs_minecraft_block::definition::{BlockStateFlags, Blocks};
+use mcrs_minecraft_client::camera::PlayerCamera;
+use mcrs_minecraft_client::sky::SkyEnvironment;
 use mcrs_minecraft_client_world::client_terrain_set::ClientTerrainSet;
 use mcrs_minecraft_client_world::column_change::ColumnChange;
 use mcrs_minecraft_client_world::column_store::ColumnStore;
 use mcrs_minecraft_client_world::player_view::RequestedViewDistance;
+use mcrs_minecraft_dimension_environment::environment::WeatherLevel;
 use mcrs_minecraft_environment::{AdvanceTime, ClockTime, ClockTimeMarkers, Easing, WorldClocks};
 use mcrs_minecraft_render::sky::{ExtractedSky, SkyEffects};
-use mcrs_minecraft_render::{CameraOrigin, FrameView, WorldPass};
+use mcrs_minecraft_render::{CameraOrigin, FrameView, RenderDistance, WorldFog, WorldPass};
 use mcrs_voxel::{ColumnPos, LocalPos};
 
 use crate::protocol_bridge::Sector0ClientWorldState;
@@ -102,6 +105,10 @@ struct LocalShadowOccluders {
 pub(super) struct ExtractedShadowState {
     day_clock: Option<ClockTime>,
     clock_fraction: f32,
+    rain_level: f32,
+    thunder_level: f32,
+    render_distance: u8,
+    view_east: f32,
     focus_relative: Vec3,
     radii: [f32; 2],
     skyline_generation: u64,
@@ -269,7 +276,8 @@ impl Plugin for Sector0ShadowPassPlugin {
                 PostUpdate,
                 rebuild_local_block_occluders
                     .after(crate::tactical::artillery::override_artillery_strategic_camera),
-            );
+            )
+            .add_systems(Last, sync_wrapped_day_fog_and_clear_color);
 
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
@@ -868,10 +876,7 @@ fn rebuild_local_block_occluders(
     occluders.dirty = false;
 }
 
-/// The two endpoints of minecraft:day's sun track share the noon tick.
-/// Interpolating them as wrapped angles collapses the entire orbit to 0/TAU.
-/// Evaluate the original unwrapped day curve, including sub-tick movement.
-pub(crate) fn day_clock_angle(clock: ClockTime, overstep: f32) -> Option<f32> {
+fn day_clock_ticks_24k(clock: ClockTime, overstep: f32) -> Option<f32> {
     let partial = if clock.paused {
         clock.partial_tick
     } else {
@@ -880,38 +885,252 @@ pub(crate) fn day_clock_angle(clock: ClockTime, overstep: f32) -> Option<f32> {
     if !partial.is_finite() {
         return None;
     }
-    let ticks = clock.total_ticks.rem_euclid(24_000) - 6_000;
-    let phase = (ticks as f64 + f64::from(partial)).rem_euclid(24_000.0) / 24_000.0;
+    let wrapped = (clock.total_ticks.rem_euclid(24_000) as f64 + f64::from(partial))
+        .rem_euclid(24_000.0);
+    Some(wrapped as f32)
+}
+
+/// The two endpoints of minecraft:day's sun track share the noon tick.
+/// Interpolating them as wrapped angles collapses the entire orbit to 0/TAU.
+/// Evaluate the original unwrapped day curve, including sub-tick movement.
+pub(crate) fn day_clock_angle(clock: ClockTime, overstep: f32) -> Option<f32> {
+    let ticks_24k = day_clock_ticks_24k(clock, overstep)?;
+    let phase = (f64::from(ticks_24k) - 6_000.0).rem_euclid(24_000.0) / 24_000.0;
     let curve = Easing::CubicBezier([0.362, 0.241, 0.638, 0.759]);
     Some(curve.ease(phase as f32) * std::f32::consts::TAU)
 }
 
-fn correct_wrapped_angles(angles: &mut [f32; 4], orbit: f32) {
+fn sample_cyclic_track<const N: usize>(ticks: f32, keys: &[(f32, [f32; N])]) -> [f32; N] {
+    const PERIOD: f32 = 24_000.0;
+    let at = ticks.rem_euclid(PERIOD);
+    let last = keys.len() - 1;
+    let (start_t, from, end_t, to) = if at < keys[0].0 {
+        (keys[last].0 - PERIOD, keys[last].1, keys[0].0, keys[0].1)
+    } else if at >= keys[last].0 {
+        (keys[last].0, keys[last].1, keys[0].0 + PERIOD, keys[0].1)
+    } else {
+        let mut found = (keys[last].0, keys[last].1, keys[0].0 + PERIOD, keys[0].1);
+        for pair in keys.windows(2) {
+            if at < pair[1].0 {
+                found = (pair[0].0, pair[0].1, pair[1].0, pair[1].1);
+                break;
+            }
+        }
+        found
+    };
+    let span = (end_t - start_t).max(1.0);
+    let f = ((at - start_t) / span).clamp(0.0, 1.0);
+    let mut out = [0.0; N];
+    for i in 0..N {
+        out[i] = from[i] + (to[i] - from[i]) * f;
+    }
+    out
+}
+
+fn unpack_argb(hex: u32) -> [f32; 4] {
+    [
+        ((hex >> 16) & 0xff) as f32 / 255.0,
+        ((hex >> 8) & 0xff) as f32 / 255.0,
+        (hex & 0xff) as f32 / 255.0,
+        ((hex >> 24) & 0xff) as f32 / 255.0,
+    ]
+}
+
+fn eval_vanilla_overworld_day_sky(
+    uniform: &mut mcrs_minecraft_render::SkyUniform,
+    ticks_24k: f32,
+    total_ticks: i64,
+    orbit: f32,
+    rain_level: f32,
+    thunder_level: f32,
+    render_distance: u8,
+    view_east: f32,
+) {
+    // Exact vanilla 26.4 `minecraft:overworld` + `minecraft:day` periodic (24_000-tick) tracks.
+    // mcrs drops `Track.period` on network registries, clamping ticks >= 24_000 (Day 2+) to the
+    // final midnight/dawn keyframes (#000000 sky, #191926 clouds, stuck orange sunrise horizon).
+    const SKY_BASE: [f32; 3] = [0x78 as f32 / 255.0, 0xa7 as f32 / 255.0, 1.0];
+    const FOG_BASE: [f32; 3] = [0xc0 as f32 / 255.0, 0xd8 as f32 / 255.0, 1.0];
+    const CLOUD_NIGHT: [f32; 3] = [0x19 as f32 / 255.0, 0x19 as f32 / 255.0, 0x26 as f32 / 255.0];
+    const FOG_NIGHT: [f32; 3] = [0x0f as f32 / 255.0, 0x0f as f32 / 255.0, 0x16 as f32 / 255.0];
+    const SKY_LIGHT_NIGHT: [f32; 3] = [0x7a as f32 / 255.0, 0x7a as f32 / 255.0, 1.0];
+
+    const SKY_MUL: [(f32, [f32; 1]); 4] = [
+        (133.0, [1.0]),
+        (11_867.0, [1.0]),
+        (13_670.0, [0.0]),
+        (22_330.0, [0.0]),
+    ];
+    const FOG_MUL: [(f32, [f32; 3]); 4] = [
+        (133.0, [1.0, 1.0, 1.0]),
+        (11_867.0, [1.0, 1.0, 1.0]),
+        (13_670.0, FOG_NIGHT),
+        (22_330.0, FOG_NIGHT),
+    ];
+    const CLOUD_MUL: [(f32, [f32; 3]); 4] = [
+        (133.0, [1.0, 1.0, 1.0]),
+        (11_867.0, [1.0, 1.0, 1.0]),
+        (13_670.0, CLOUD_NIGHT),
+        (22_330.0, CLOUD_NIGHT),
+    ];
+    const SKY_LIGHT_COL: [(f32, [f32; 3]); 4] = [
+        (730.0, [1.0, 1.0, 1.0]),
+        (11_270.0, [1.0, 1.0, 1.0]),
+        (13_140.0, SKY_LIGHT_NIGHT),
+        (22_860.0, SKY_LIGHT_NIGHT),
+    ];
+    const SKY_LIGHT_FAC: [(f32, [f32; 1]); 4] = [
+        (730.0, [1.0]),
+        (11_270.0, [1.0]),
+        (13_140.0, [0.24]),
+        (22_860.0, [0.24]),
+    ];
+    const STAR_BRIGHTNESS: [(f32, [f32; 1]); 12] = [
+        (92.0, [0.037]),
+        (627.0, [0.0]),
+        (11_373.0, [0.0]),
+        (11_732.0, [0.016]),
+        (11_959.0, [0.044]),
+        (12_399.0, [0.143]),
+        (12_729.0, [0.258]),
+        (13_228.0, [0.5]),
+        (22_772.0, [0.5]),
+        (23_032.0, [0.364]),
+        (23_356.0, [0.225]),
+        (23_758.0, [0.101]),
+    ];
+    const SUNRISE_HEX: [(f32, u32); 32] = [
+        (71.0, 0x5fefa333),
+        (310.0, 0x29f5ba33),
+        (565.0, 0x06fbd433),
+        (730.0, 0x00ffe533),
+        (11_270.0, 0x00ffe533),
+        (11_397.0, 0x04fcd833),
+        (11_522.0, 0x0ff9cb33),
+        (11_690.0, 0x29f5ba33),
+        (11_929.0, 0x5fefa333),
+        (12_243.0, 0xb1e78733),
+        (12_358.0, 0xcce47e33),
+        (12_512.0, 0xe9e07233),
+        (12_613.0, 0xf6dd6b33),
+        (12_732.0, 0xfeda6333),
+        (12_841.0, 0xfed75c33),
+        (13_035.0, 0xecd25133),
+        (13_252.0, 0xc1cc4733),
+        (13_775.0, 0x36be3733),
+        (13_888.0, 0x1fbb3533),
+        (14_039.0, 0x09b73333),
+        (14_192.0, 0x00b33333),
+        (21_807.0, 0x00b23333),
+        (21_961.0, 0x09b73333),
+        (22_112.0, 0x1fbb3533),
+        (22_225.0, 0x36be3733),
+        (22_748.0, 0xc1cc4733),
+        (22_965.0, 0xecd25133),
+        (23_159.0, 0xfed75c33),
+        (23_272.0, 0xfeda6333),
+        (23_488.0, 0xe9e07233),
+        (23_642.0, 0xcce47e33),
+        (23_757.0, 0xb1e78733),
+    ];
+
+    let sunrise_keys: [(f32, [f32; 4]); 32] =
+        std::array::from_fn(|i| (SUNRISE_HEX[i].0, unpack_argb(SUNRISE_HEX[i].1)));
+
+    let sky_m = sample_cyclic_track(ticks_24k, &SKY_MUL)[0];
+    let sky_rgb = [SKY_BASE[0] * sky_m, SKY_BASE[1] * sky_m, SKY_BASE[2] * sky_m];
+    let fog_m = sample_cyclic_track(ticks_24k, &FOG_MUL);
+    let mut fog_rgb = [
+        FOG_BASE[0] * fog_m[0],
+        FOG_BASE[1] * fog_m[1],
+        FOG_BASE[2] * fog_m[2],
+    ];
+    let cloud_m = sample_cyclic_track(ticks_24k, &CLOUD_MUL);
+    let sky_light_rgb = sample_cyclic_track(ticks_24k, &SKY_LIGHT_COL);
+    let sky_light_fac = sample_cyclic_track(ticks_24k, &SKY_LIGHT_FAC)[0];
+    let sunrise = sample_cyclic_track(ticks_24k, &sunrise_keys);
+    let star = sample_cyclic_track(ticks_24k, &STAR_BRIGHTNESS)[0];
+
+    // Match `mcrs_minecraft_fog::FogParameters::from_inputs` fog tinting.
+    let rain = rain_level.clamp(0.0, 1.0);
+    let thunder = (thunder_level * rain).clamp(0.0, 1.0);
+    if render_distance >= 4 && sunrise[3] > 0.0 {
+        let sun_east = if orbit.sin() > 0.0 { -1.0 } else { 1.0 };
+        let toward = (sun_east * view_east).max(0.0);
+        if toward > 0.0 {
+            let w = (toward * sunrise[3]).clamp(0.0, 1.0);
+            for i in 0..3 {
+                fog_rgb[i] += w * (sunrise[i] - fog_rgb[i]);
+            }
+        }
+    }
+    let mut fog_sky = sky_rgb;
+    if rain > 0.0 {
+        let rain_dark = [1.0 - 0.5 * rain, 1.0 - 0.5 * rain, 1.0 - 0.4 * rain];
+        for i in 0..3 {
+            fog_sky[i] = (fog_sky[i] * rain_dark[i]).clamp(0.0, 1.0);
+        }
+    }
+    if thunder > 0.0 {
+        let t_dark = 1.0 - 0.5 * thunder;
+        for c in &mut fog_sky {
+            *c = (*c * t_dark).clamp(0.0, 1.0);
+        }
+    }
+    let sky_end_chunks = if uniform.fog[3].is_finite() && uniform.fog[3] > 1.0 {
+        (uniform.fog[3] / 16.0).min(f32::from(render_distance.max(2)))
+    } else {
+        f32::from(render_distance.max(2))
+    };
+    let progress = (sky_end_chunks / 32.0).clamp(0.0, 1.0);
+    let sky_share = 1.0 - f64::from(0.25 + progress * 0.75).powf(0.25) as f32;
+    for i in 0..3 {
+        fog_rgb[i] += sky_share * (fog_sky[i] - fog_rgb[i]);
+    }
+
+    uniform.disc = [sky_rgb[0], sky_rgb[1], sky_rgb[2], 0.0];
+    uniform.sunrise = [
+        Srgba::gamma_function(sunrise[0]),
+        Srgba::gamma_function(sunrise[1]),
+        Srgba::gamma_function(sunrise[2]),
+        sunrise[3],
+    ];
+    uniform.angles = [
+        orbit,
+        orbit + std::f32::consts::PI,
+        orbit,
+        Srgba::gamma_function(star),
+    ];
+    uniform.moon[0] = 1.0 + (total_ticks.rem_euclid(192_000) / 24_000) as f32;
+    uniform.fog = [fog_rgb[0], fog_rgb[1], fog_rgb[2], uniform.fog[3]];
+    uniform.cloud_color = [
+        Srgba::gamma_function(cloud_m[0]),
+        Srgba::gamma_function(cloud_m[1]),
+        Srgba::gamma_function(cloud_m[2]),
+        0.8,
+    ];
+    uniform.sky_light = [
+        sky_light_rgb[0],
+        sky_light_rgb[1],
+        sky_light_rgb[2],
+        sky_light_fac,
+    ];
+}
+
+fn correct_wrapped_angles(angles: &mut [f32; 4], orbit: f32) -> bool {
     let [sun, moon, stars, _] = angles;
     // Keep working native tracks and custom sky data.
     if sun.abs() < 0.000003 || (sun.abs() - std::f32::consts::TAU).abs() < 0.000003 {
         *sun = orbit;
         *moon = orbit + std::f32::consts::PI;
         *stars = orbit;
+        return true;
     }
+    false
 }
 
-/// mcrs refreshes ExtractedSky every frame. Patch that single copy before its
-/// GPU upload so the sky disc, post-processing, lighting and CSM agree.
-pub(super) fn correct_sky_angles(extracted: Res<ExtractedShadowState>, sky: Option<ResMut<ExtractedSky>>) {
-    let (Some(mut sky), Some(clock)) = (sky, extracted.day_clock) else {
-        return;
-    };
-    if sky.effects.contains(SkyEffects::CELESTIAL)
-        && let Some(orbit) = day_clock_angle(clock, extracted.clock_fraction)
-    {
-        correct_wrapped_angles(&mut sky.uniform.angles, orbit);
-    }
-}
-
-fn extract_day_clock(main: &MainWorld) -> Option<ClockTime> {
-    let clocks = main.get_resource::<WorldClocks>()?;
-    if let Some(markers) = main.get_resource::<ClockTimeMarkers>() {
+fn find_day_clock(clocks: &WorldClocks, markers: Option<&ClockTimeMarkers>) -> Option<ClockTime> {
+    if let Some(markers) = markers {
         for (id, clock) in clocks.iter() {
             if let Some((_, noon)) = markers
                 .of_clock(id)
@@ -922,8 +1141,107 @@ fn extract_day_clock(main: &MainWorld) -> Option<ClockTime> {
         }
     }
     // Network timelines may omit command markers. The stock registry assigns
-    // minecraft:overworld clock ID 0. Non-celestial skies are skipped above.
+    // minecraft:overworld clock ID 0. Non-celestial skies are skipped by callers.
     clocks.iter().next().map(|(_, clock)| *clock)
+}
+
+/// Runs in `Last` (strictly after mcrs's `PostUpdate` `evaluate_sky`) so `ClearColor` (the
+/// horizon strip below the sky disc) and `WorldFog` (distant terrain fog) also match the
+/// wrapped 24,000-tick overworld cycle when mcrs drops timeline periodicity on Day 2+.
+#[allow(clippy::too_many_arguments)]
+fn sync_wrapped_day_fog_and_clear_color(
+    sky_env: Option<Res<SkyEnvironment>>,
+    clocks: Option<Res<WorldClocks>>,
+    markers: Option<Res<ClockTimeMarkers>>,
+    advance: Option<Res<AdvanceTime>>,
+    fixed: Option<Res<Time<Fixed>>>,
+    weather: Option<Res<WeatherLevel>>,
+    render_distance: Option<Res<RenderDistance>>,
+    requested_vd: Option<Res<RequestedViewDistance>>,
+    camera: Query<&GlobalTransform, With<PlayerCamera>>,
+    mut clear: ResMut<ClearColor>,
+    world_fog: Option<ResMut<WorldFog>>,
+) {
+    let (Some(sky_env), Some(clocks)) = (sky_env, clocks) else {
+        return;
+    };
+    if !sky_env.key().effects.contains(SkyEffects::CELESTIAL) {
+        return;
+    }
+    let Some(clock) = find_day_clock(&clocks, markers.as_deref()) else {
+        return;
+    };
+    if clock.total_ticks >= 0 && clock.total_ticks < 24_000 {
+        return;
+    }
+    let fraction = if advance.is_some_and(|a| !a.0) {
+        1.0
+    } else {
+        fixed.map_or(1.0, |t| t.overstep_fraction())
+    };
+    let (Some(ticks_24k), Some(orbit)) = (
+        day_clock_ticks_24k(clock, fraction),
+        day_clock_angle(clock, fraction),
+    ) else {
+        return;
+    };
+    let (rain, thunder) = weather.map_or((0.0, 0.0), |w| (w.rain, w.thunder));
+    let rd = render_distance
+        .map(|r| r.0)
+        .or_else(|| requested_vd.map(|r| r.0))
+        .unwrap_or(16);
+    let view_east = camera.iter().next().map_or(0.0, |tf| tf.forward().x);
+    let mut dummy = mcrs_minecraft_render::SkyUniform::zeroed();
+    dummy.fog[3] = 16.0 * f32::from(rd.max(2));
+    eval_vanilla_overworld_day_sky(
+        &mut dummy,
+        ticks_24k,
+        clock.total_ticks,
+        orbit,
+        rain,
+        thunder,
+        rd,
+        view_east,
+    );
+    let fog_rgb = [dummy.fog[0], dummy.fog[1], dummy.fog[2]];
+    clear.0 = Color::srgb(fog_rgb[0], fog_rgb[1], fog_rgb[2]);
+    if let Some(mut wf) = world_fog {
+        wf.color = fog_rgb;
+    }
+}
+
+/// mcrs refreshes ExtractedSky every frame. Patch that single copy before its
+/// GPU upload so the sky disc, post-processing, lighting and CSM agree.
+pub(super) fn correct_sky_angles(extracted: Res<ExtractedShadowState>, sky: Option<ResMut<ExtractedSky>>) {
+    let (Some(mut sky), Some(clock)) = (sky, extracted.day_clock) else {
+        return;
+    };
+    if sky.effects.contains(SkyEffects::CELESTIAL)
+        && let Some(ticks_24k) = day_clock_ticks_24k(clock, extracted.clock_fraction)
+        && let Some(orbit) = day_clock_angle(clock, extracted.clock_fraction)
+    {
+        let unwrapped = correct_wrapped_angles(&mut sky.uniform.angles, orbit);
+        // Whenever mcrs dropped timeline periodicity (all network joins, causing Day 2+
+        // `total_ticks >= 24_000` to clamp to midnight #000000 sky and stuck sunrise fog),
+        // recompute the periodic overworld day sky tracks from the wrapped 24_000-tick clock.
+        if unwrapped || clock.total_ticks >= 24_000 || clock.total_ticks < 0 {
+            eval_vanilla_overworld_day_sky(
+                &mut sky.uniform,
+                ticks_24k,
+                clock.total_ticks,
+                orbit,
+                extracted.rain_level,
+                extracted.thunder_level,
+                extracted.render_distance,
+                extracted.view_east,
+            );
+        }
+    }
+}
+
+fn extract_day_clock(main: &MainWorld) -> Option<ClockTime> {
+    let clocks = main.get_resource::<WorldClocks>()?;
+    find_day_clock(clocks, main.get_resource::<ClockTimeMarkers>())
 }
 
 fn extract_shadow_state(main: Res<MainWorld>, mut extracted: ResMut<ExtractedShadowState>) {
@@ -934,6 +1252,20 @@ fn extract_shadow_state(main: Res<MainWorld>, mut extracted: ResMut<ExtractedSha
         main.get_resource::<Time<Fixed>>()
             .map_or(1.0, |time| time.overstep_fraction())
     };
+    if let Some(weather) = main.get_resource::<WeatherLevel>() {
+        extracted.rain_level = weather.rain;
+        extracted.thunder_level = weather.thunder;
+    } else {
+        extracted.rain_level = 0.0;
+        extracted.thunder_level = 0.0;
+    }
+    extracted.render_distance = main
+        .get_resource::<RequestedViewDistance>()
+        .map_or(16, |vd| vd.0);
+    extracted.view_east = main
+        .try_query_filtered::<&GlobalTransform, With<PlayerCamera>>()
+        .and_then(|mut q| q.iter(&main).next().map(|tf| tf.forward().x))
+        .unwrap_or(0.0);
     if let Some(cfg) = main.get_resource::<Sector0RenderConfig>() {
         extracted.config = *cfg;
     }
@@ -1795,6 +2127,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn wrapped_day_sky_recovers_blue_daytime_after_day_one() {
+        let mut u = mcrs_minecraft_render::SkyUniform::zeroed();
+        u.fog[3] = 512.0;
+        // Day 344 morning (8,233,000 % 24,000 = 1,000) must match Day 1 morning.
+        let clock = ClockTime {
+            total_ticks: 8_233_000,
+            partial_tick: 0.0,
+            rate: 1.0,
+            paused: false,
+        };
+        let ticks_24k = day_clock_ticks_24k(clock, 1.0).unwrap();
+        let orbit = day_clock_angle(clock, 1.0).unwrap();
+        eval_vanilla_overworld_day_sky(&mut u, ticks_24k, clock.total_ticks, orbit, 0.0, 0.0, 49, 0.0);
+        assert!(u.disc[2] > 0.95 && u.disc[1] > 0.60, "expected blue day sky disc: {:?}", u.disc);
+        assert!(u.cloud_color[0] > 0.95 && u.cloud_color[2] > 0.95, "expected bright day clouds: {:?}", u.cloud_color);
+        assert_eq!(u.sunrise[3], 0.0, "no sunrise glow at tick 1000");
+        assert_eq!(u.angles[3], 0.0, "no stars at tick 1000");
+        assert!((u.sky_light[3] - 1.0).abs() < 1e-4, "full daylight sky_light_factor");
+
+        // Sunset at tick 12,732 should have strong orange horizon glow.
+        let mut sunset = mcrs_minecraft_render::SkyUniform::zeroed();
+        sunset.fog[3] = 512.0;
+        eval_vanilla_overworld_day_sky(&mut sunset, 12_732.0, 12_732, 1.57, 0.0, 0.0, 16, 1.0);
+        assert!(sunset.sunrise[3] > 0.90, "expected sunset glow: {:?}", sunset.sunrise);
+
+        // Midnight at tick 18,000 should be dark sky with stars.
+        let mut night = mcrs_minecraft_render::SkyUniform::zeroed();
+        night.fog[3] = 512.0;
+        eval_vanilla_overworld_day_sky(&mut night, 18_000.0, 8_250_000, std::f32::consts::PI, 0.0, 0.0, 16, 0.0);
+        assert!(night.disc[2] < 0.01, "expected dark night sky: {:?}", night.disc);
+        assert!(night.angles[3] > 0.15, "expected stars at midnight");
     }
 
     #[test]

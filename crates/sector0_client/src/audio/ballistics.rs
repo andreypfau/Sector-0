@@ -379,7 +379,10 @@ pub(super) fn play_ballistic_audio(
             ac.gain *= conc_duck;
             ac.cutoff_hz = ac.cutoff_hz.min(conc_cutoff);
         }
-        if !ac.audible {
+        let weapons_vol = audio.volumes.weapons;
+        ac.gain *= weapons_vol;
+        ac.indoor_slap_gain *= weapons_vol;
+        if !ac.audible || ac.gain <= 0.001 {
             continue;
         }
         let Some(raw_clip) = load_or_cache_clip(&mut audio, ev.clip, &mut metrics) else {
@@ -457,7 +460,8 @@ pub(super) fn play_ballistic_audio(
         let max_r = if fb.supersonic { 9.0 } else { 4.2 };
         let prox = (1.0 - (fb.closest_dist_m / max_r).clamp(0.0, 1.0)).powf(1.35);
         let cab_mult = if seated { 0.35 } else { 1.0 };
-        let gain = (if fb.supersonic { 0.88 } else { 0.56 } * prox * cab_mult).clamp(0.0, 1.0);
+        let gain = (if fb.supersonic { 0.88 } else { 0.56 } * prox * cab_mult * audio.volumes.weapons)
+            .clamp(0.0, 1.0);
         if gain < 0.02 {
             continue;
         }

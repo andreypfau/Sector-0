@@ -219,12 +219,16 @@ fn project_live_scope_aperture(
     out.eyebox = [drift.x, drift.y, drift.length().max(recoil_kick_01 * 0.72)];
     out.recoil_kick_01 = recoil_kick_01;
     out.ads_alpha = ads_alpha;
-    if magnified && let Some(min_z) = obj_min_z_m {
-        let p_obj = optic_model.transform_point3(Vec3::new(eye_local_m.x, eye_local_m.y, min_z - 0.006));
-        if p_obj.is_finite() && p_obj.z < -0.03 {
-            let clip_obj = proj * p_obj.extend(1.0);
-            if clip_obj.is_finite() && clip_obj.w.abs() > 1e-5 {
-                out.objective_ndc_z = (clip_obj.z / clip_obj.w).clamp(0.0, 1.0);
+    if magnified {
+        // Cut only weapon geometry behind the rear ocular lens plane so the full rail,
+        // handguard, and barrel forward of the eyepiece stay continuously visible in the scope.
+        let cut_local_z = eye_local_m.z - 0.015;
+        let _ = obj_min_z_m;
+        let p_cut = optic_model.transform_point3(Vec3::new(eye_local_m.x, eye_local_m.y, cut_local_z));
+        if p_cut.is_finite() && p_cut.z < -0.03 {
+            let clip_cut = proj * p_cut.extend(1.0);
+            if clip_cut.is_finite() && clip_cut.w.abs() > 1e-5 {
+                out.objective_ndc_z = (clip_cut.z / clip_cut.w).clamp(0.0, 1.0);
             }
         }
     }
@@ -2406,32 +2410,33 @@ fn draw_viewmodel_1p(
     let weapon_model = item_pose.map_or(weapon_model, |p| p.0);
     let active_model = gpu.meshes.get(&wkey).and_then(|o| o.as_ref());
     let weapon_baked = active_model.and_then(|m| m.baked.as_ref());
-    // Near-plane safety push (Java WeaponWorldRenderer.computeNearPlaneSafePosZDelta parity):
-    // during sprint/bob/landing/recoil, keep rear receiver/stock/top-cover vertices safely in front
-    // of the -0.03 m viewmodel near plane when inside the viewport so the camera never clips into the stock.
-    let weapon_model = if item_pose.is_none()
+    // Near-plane safety push (hipfire/sprint only): keep rear receiver/top-cover vertices in front
+    // of the -0.03 m viewmodel near plane during sprint/landing without ever popping/teleporting
+    // the weapon in ADS (where rear stock/mount intentionally sits near the eye).
+    let hip_near_w = (1.0 - pose.ads_t * 4.0).clamp(0.0, 1.0);
+    let weapon_model = if hip_near_w > 0.001
+        && item_pose.is_none()
         && radio.is_none()
         && tray.is_none()
         && bench.is_none()
         && let Some(baked) = weapon_baked
     {
         let mut worst_z = f32::NEG_INFINITY;
-        for bname in ["receiver", "top_cover", "stock", "bolt_carrier", "optic_mount"] {
+        for bname in ["receiver", "top_cover"] {
             if let Some(&bidx) = baked.bone_by_name.get(bname) {
                 for v in baked.vertices.iter().step_by(3) {
                     if v.bone_idx as usize != bidx {
                         continue;
                     }
                     let cp = weapon_model.transform_point3(Vec3::from_array(v.pos));
-                    let depth = (-cp.z).max(0.03);
-                    if cp.z > -0.055 && (cp.x / depth).abs() < 1.35 && (cp.y / depth).abs() < 1.05 {
+                    if cp.z > -0.045 {
                         worst_z = worst_z.max(cp.z);
                     }
                 }
             }
         }
-        if worst_z > -0.055 {
-            let push_z = (-0.055 - worst_z).clamp(-0.16, 0.0);
+        if worst_z > -0.045 {
+            let push_z = ((-0.045 - worst_z) * hip_near_w).clamp(-0.14, 0.0);
             Mat4::from_translation(Vec3::new(0.0, 0.0, push_z)) * weapon_model
         } else {
             weapon_model

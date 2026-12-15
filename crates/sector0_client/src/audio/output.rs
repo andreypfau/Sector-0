@@ -1,9 +1,26 @@
 //! The last stage of the game mix, ahead of the optional local QA tap.
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
 use kira::{Frame, effect::Effect, info::Info};
 
-pub(super) struct Output;
+pub(super) struct Output {
+    master_gain: Arc<AtomicU32>,
+}
 
 impl Output {
+    pub(super) fn new(master_gain: Arc<AtomicU32>) -> Self {
+        Self { master_gain }
+    }
+
+    fn apply_master(&self, frame: &mut Frame) {
+        let g = f32::from_bits(self.master_gain.load(Ordering::Relaxed));
+        let gain = if g.is_finite() { g.clamp(0.0, 1.5) } else { 1.0 };
+        frame.left *= gain;
+        frame.right *= gain;
+    }
+
     fn protect(frame: &mut Frame) {
         // Stereo-linked soft knee: unity slope at the join and the same gain
         // in both ears. No look-ahead, block boundaries, or per-channel shift.
@@ -29,6 +46,7 @@ impl Output {
 impl Effect for Output {
     fn process(&mut self, frames: &mut [Frame], _: f64, _: &Info) {
         for frame in frames {
+            self.apply_master(frame);
             Self::protect(frame);
         }
     }
@@ -77,5 +95,17 @@ mod tests {
             Output::protect(&mut f);
             assert_eq!((f.left, f.right), (0., -0.25));
         }
+    }
+
+    #[test]
+    fn master_gain_scales_and_mutes_output_before_limiter() {
+        let gain = Arc::new(AtomicU32::new(0.5_f32.to_bits()));
+        let out = Output::new(Arc::clone(&gain));
+        let mut f = Frame { left: 0.6, right: -0.4 };
+        out.apply_master(&mut f);
+        assert!((f.left - 0.3).abs() < 1e-5 && (f.right + 0.2).abs() < 1e-5);
+        gain.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        out.apply_master(&mut f);
+        assert_eq!((f.left, f.right), (0.0, 0.0));
     }
 }

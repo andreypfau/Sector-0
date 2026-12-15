@@ -415,7 +415,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (enable_atm && !strategic_map && optics == 0u && u.camera_offset_pad.w > 0.5) {
         let energy = u.sun_screen_dir.z;
         if (energy > 0.0001 && fg_guard > 0.5) {
-            let beam = textureSampleLevel(shafts_tex, linear_sampler, sample_uv, 0.0).r;
+            // 5-tap smooth tent filter over half-res shafts removes any IGN dither circles/dots.
+            let stex = 0.85 / max(vec2<f32>(textureDimensions(shafts_tex)), vec2<f32>(1.0));
+            let beam = textureSampleLevel(shafts_tex, linear_sampler, sample_uv, 0.0).r * 0.40
+                + textureSampleLevel(shafts_tex, linear_sampler, sample_uv + stex, 0.0).r * 0.15
+                + textureSampleLevel(shafts_tex, linear_sampler, sample_uv - stex, 0.0).r * 0.15
+                + textureSampleLevel(shafts_tex, linear_sampler, sample_uv + vec2<f32>(stex.x, -stex.y), 0.0).r * 0.15
+                + textureSampleLevel(shafts_tex, linear_sampler, sample_uv + vec2<f32>(-stex.x, stex.y), 0.0).r * 0.15;
             let tint = mix(vec3<f32>(1.0,0.63,0.35), vec3<f32>(1.0,0.92,0.78), smoothstep(0.06,0.74,u.sun_screen_dir.w));
             let path = smoothstep(1.25, 16.0, dist_m);
             atmos_add += tint * (beam * energy * path * smoke_trans * 0.34);

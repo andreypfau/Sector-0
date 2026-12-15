@@ -101,6 +101,10 @@ impl Flinch {
 // A client may receive several 20 Hz updates in the same frame. Preserve
 // small corrections and smoothly bound the interpolation lag on steep drops.
 fn follow_height(current: f64, target: f64) -> f64 {
+    // Never let a fallen body sit below the authoritative server floor (curbs/steps).
+    if target > current + 0.015 {
+        return target;
+    }
     let d = current - target;
     let excess = d.abs() - 0.10;
     if excess <= 0. {

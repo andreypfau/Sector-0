@@ -13,7 +13,7 @@ const MAX_EW_BONE_LEN: usize = 64;
 fn validate_corpse_binding(binding: CorpseBinding) -> Result<CorpseBinding, ProtocolError> {
     if binding.corpse_id == 0
         || binding.age_ms > 60_000
-        || binding.stagger.is_some_and(|k| k > 2 || binding.prone)
+        || binding.stagger.is_some_and(|k| k > 10 || binding.prone)
     {
         return Err(ProtocolError::OutOfRange {
             field: "corpse_binding",
@@ -3002,7 +3002,7 @@ fn encode_ragdoll_npc_batch(
         w.write_u8(entry.ai_flags);
         if extended {
             if let Some(f) = entry.fall {
-                if f.generation == 0 || f.stagger.is_some_and(|k| k > 2) {
+                if f.generation == 0 || f.stagger.is_some_and(|k| k > 10) {
                     return Err(ProtocolError::OutOfRange { field: "npc_fall" });
                 }
                 w.write_u16(f.generation);
@@ -3068,7 +3068,7 @@ fn decode_ragdoll_npc_batch(
             let generation = r.read_u16()?;
             let age_ms = r.read_u16()?;
             let code = r.read_u8()?;
-            if code > 3 || (generation == 0 && (age_ms != 0 || code != 0)) {
+            if code > 11 || (generation == 0 && (age_ms != 0 || code != 0)) {
                 return Err(ProtocolError::OutOfRange { field: "npc_fall" });
             }
             (generation != 0).then_some(NpcFall {

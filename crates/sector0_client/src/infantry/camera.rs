@@ -51,7 +51,8 @@ pub(super) fn advance_gait(s: &mut InfantryControlState, speed: f32, sprint: boo
     };
     let prone = ((-s.smooth_eye_offset_m - 0.35) / 0.85).clamp(0., 1.);
     let moving = sector0_medical::body_pose::gait::strength(speed, prone);
-    let run = if sprint { moving } else { 0. };
+    let can_sprint = sprint && !(s.med_limp_mode > 0 && !s.med_pk_suppressed);
+    let run = if can_sprint { moving } else { 0. };
     s.walk_bob_strength += (moving - s.walk_bob_strength) * (1. - (-11. * dt).exp());
     s.sprint_blend_01 += (run - s.sprint_blend_01) * (1. - (-10. * dt).exp());
     s.walk_bob_phase =

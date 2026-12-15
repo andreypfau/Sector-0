@@ -100,7 +100,28 @@ impl Solid {
 }
 
 const DT: f32 = 0.01;
-const RELEASE: [f32; 3] = [1.04, 1.29, 0.93];
+pub const STAGGER_COUNT: usize = 11;
+const RELEASE: [f32; STAGGER_COUNT] = [
+    1.04, // 0: classic chest-clutch right step
+    1.29, // 1: classic chest-clutch left sway
+    0.93, // 2: classic chest-clutch knee drop
+    0.44, // 3: walking/running sudden face-plant
+    1.85, // 4: heart-clutch stagger-run forward
+    0.96, // 5: back-shot spine arch & forward pitch
+    1.12, // 6: front-shot knockback & heel-stagger
+    0.88, // 7: left-flank hit twist right & side drop
+    0.88, // 8: right-flank hit twist left & side drop
+    1.48, // 9: gut-shot double-over & kneel
+    0.82, // 10: leg-sweep buckle & spin
+];
+
+/// Approximate milliseconds an NPC remains upright/stooped during stagger variant `k`
+/// before collapsing onto the ground hitbox.
+#[must_use]
+pub fn stagger_upright_ms(k: u8) -> u16 {
+    let rel = RELEASE.get(usize::from(k)).copied().unwrap_or(1.0);
+    ((rel - 0.10).clamp(0.25, 2.5) * 1000.0) as u16
+}
 // Pelvis, neck, head center, right and left arms, right and left legs.
 type Points = [Vec3; 15];
 const CHAIN: [usize; 4] = [3, 6, 9, 12];
@@ -131,6 +152,8 @@ pub struct Body {
     follow_root: bool,
     travel: Vec3,
     support: usize,
+    stagger_jolt: Vec3,
+    stagger_release_trim: f32,
     pub impact: Option<(Vec3, f32)>,
 }
 
@@ -178,7 +201,7 @@ impl Body {
             remainder: 0.,
             yaw,
             width: if slim { 0.344 } else { 0.375 },
-            pattern: pattern.filter(|_| prone < 0.25).map(|k| (k % 3) as usize),
+            pattern: pattern.filter(|_| prone < 0.25).map(|k| (k as usize) % STAGGER_COUNT),
             impulse,
             brace: None,
             solved_head: None,
@@ -191,10 +214,16 @@ impl Body {
             } else {
                 usize::from(phase.cos() < 0.)
             },
+            stagger_jolt: Vec3::ZERO,
+            stagger_release_trim: 0.,
             impact: None,
         };
         if b.pattern.is_none() {
-            b.kick(impulse + yaw * Vec3::new(0.13, 0., -0.44));
+            if impulse.length() >= 4.5 {
+                b.kick_blast(impulse);
+            } else {
+                b.kick(impulse + yaw * Vec3::new(0.13, 0., -0.44));
+            }
         }
         b
     }
@@ -204,7 +233,10 @@ impl Body {
     }
 
     pub fn carry_root(&mut self, delta: Vec3) {
-        if self.pattern.is_some() && self.age < 0.7 && delta.is_finite() {
+        if let Some(k) = self.pattern
+            && self.age < (RELEASE[k] - 0.14).max(0.7)
+            && delta.is_finite()
+        {
             self.travel += self.yaw.inverse() * delta.with_y(0.);
         }
     }
@@ -261,7 +293,7 @@ impl Body {
         self.pattern = None;
         self.brace = None;
         self.resting = 0;
-        let impulse = impulse.clamp_length_max(3.) * DT;
+        let impulse = impulse.clamp_length_max(3.6) * DT;
         for (i, point) in self.last.iter_mut().enumerate() {
             let weight = match i {
                 0 | 9 | 12 => 0.62,
@@ -272,17 +304,94 @@ impl Body {
         }
     }
 
-    // One short catching step, a swaying recovery, or both knees giving way.
+    /// High-energy explosive / grenade launch: throws the torso and spreads limbs into an
+    /// airborne tumble clearly distinct from bullet drops.
+    pub fn kick_blast(&mut self, impulse: Vec3) {
+        if !impulse.is_finite() {
+            return;
+        }
+        self.pattern = None;
+        self.brace = None;
+        self.resting = 0;
+        let base = impulse.clamp_length_max(8.5);
+        let dir = base.with_y(0.).normalize_or(Vec3::Z);
+        let side = Vec3::Y.cross(dir).normalize_or(Vec3::X);
+        let lift = Vec3::Y * (1.2 + base.y.max(0.) * 0.35);
+        for (i, point) in self.last.iter_mut().enumerate() {
+            let extra = match i {
+                1 | 2 => dir * 1.45 + lift * 0.95,
+                3..=5 => side * 1.85 + lift * 1.15 + dir * 0.6,
+                6..=8 => -side * 1.85 + lift * 1.15 + dir * 0.6,
+                10 | 11 => side * 0.85 - dir * 0.55 + lift * 0.45,
+                13 | 14 => -side * 0.85 - dir * 0.55 + lift * 0.45,
+                _ => lift * 0.65,
+            };
+            let weight = match i {
+                0 => 0.85,
+                1 | 2 => 1.12,
+                _ => 0.96,
+            };
+            *point -= (base * weight + extra) * DT;
+        }
+    }
+
+    /// Applies a visible ballistic jolt from a follow-up shot (`добивание`) while staggering
+    /// or after collapsing. Repeated shots on corpses wake and rock the struck region every time.
+    pub fn hit_jolt(
+        &mut self,
+        impulse: Vec3,
+        zone: crate::BodyZone,
+        side: u8,
+        interrupt_stagger: bool,
+    ) {
+        if !impulse.is_finite() {
+            return;
+        }
+        if self.pattern.is_some() {
+            if interrupt_stagger {
+                self.kick(impulse.clamp_length_max(3.6) + Vec3::Y * 0.35);
+                self.twitch(zone, side);
+            } else {
+                let local = self.yaw.inverse() * impulse.with_y(0.);
+                self.stagger_jolt = (self.stagger_jolt + local * 0.11).clamp_length_max(0.24);
+                self.stagger_release_trim = (self.stagger_release_trim + 0.24).min(0.65);
+            }
+            return;
+        }
+        self.resting = 0;
+        self.twitch(zone, side);
+        let kick_v = impulse.clamp_length_max(2.6) * DT;
+        for (i, point) in self.last.iter_mut().enumerate() {
+            let weight = match (zone, i) {
+                (crate::BodyZone::Head, 1 | 2)
+                | (crate::BodyZone::Thorax, 0 | 1 | 3 | 6)
+                | (crate::BodyZone::Stomach, 0 | 1 | 9 | 12)
+                | (crate::BodyZone::RightArm, 3..=5)
+                | (crate::BodyZone::LeftArm, 6..=8)
+                | (crate::BodyZone::RightLeg, 9..=11)
+                | (crate::BodyZone::LeftLeg, 12..=14) => 1.15,
+                _ => 0.42,
+            };
+            *point -= kick_v * weight;
+        }
+    }
+
+    // Bodycam death & stagger choreography across 11 distinct patterns (0..=10).
     fn stagger(&self, k: usize) -> Points {
+        if k >= 3 {
+            return self.stagger_extended(k);
+        }
         let t = self.age;
         let s = [1., -1., 1.][k];
         let reach = ease(t, 0., 0.28);
         let step = ease(t, 0.18, 0.53);
         let recover = ease(t, 0.44, 0.79);
         let buckle = ease(t, RELEASE[k] - 0.38, RELEASE[k] + 0.12);
-        let sway = s * ([0.13, 0.19, 0.04][k] * step - 0.09 * recover + 0.20 * buckle);
+        let sway = s * ([0.13, 0.19, 0.04][k] * step - 0.09 * recover + 0.20 * buckle)
+            + self.stagger_jolt.x * 0.65;
         let drop = [0.12, 0.16, 0.24][k] * reach - 0.065 * recover + [0.24, 0.21, 0.10][k] * buckle;
-        let pitch = -0.26 * reach + 0.13 * recover + [-0.50, 0.47, -0.65][k] * buckle;
+        let pitch = -0.26 * reach + 0.13 * recover + [-0.50, 0.47, -0.65][k] * buckle
+            + self.stagger_jolt.z * 1.1;
         let twist = Quat::from_rotation_z(-0.74 * sway)
             * Quat::from_rotation_y(s * (0.14 * step - 0.28 * buckle));
         let spine = twist * Quat::from_rotation_x(pitch);
@@ -397,6 +506,232 @@ impl Body {
         p
     }
 
+    // Patterns 3..=10: face-plant, heart-clutch stagger-run, back-shot arch,
+    // front heel-stagger, left/right flank twists, gut-shot kneel, and leg-sweep.
+    fn stagger_extended(&self, k: usize) -> Points {
+        let t = self.age;
+        let rel = RELEASE[k];
+        let shock = ease(t, 0.0, 0.22);
+        let mid = ease(t, 0.20, (rel * 0.68).max(0.28));
+        let end = ease(t, (rel - 0.34).max(0.08), rel + 0.08);
+        let jx = self.stagger_jolt.x;
+        let jz = self.stagger_jolt.z;
+
+        let (sway, drop, hip_z, pitch, yaw_twist, head_pitch, foot_l, foot_r, hand_r, hand_l) =
+            match k {
+                // 3: Walk/run sudden face-plant (legs cut out, pitches straight onto face)
+                3 => (
+                    0.04 * mid + jx * 0.6,
+                    0.10 * shock + 0.14 * end,
+                    -0.10 * shock - 0.14 * end,
+                    -0.28 * shock - 0.42 * end + jz,
+                    0.08 * end,
+                    -0.24 * shock,
+                    Vec3::new(-0.18, 0.016, 0.16 * shock + 0.14 * end),
+                    Vec3::new(0.18, 0.016, 0.08 * shock + 0.18 * end),
+                    Vec3::new(self.width + 0.26 * shock, -0.34 + 0.18 * end, -0.30 - 0.12 * end),
+                    Vec3::new(-self.width - 0.26 * shock, -0.36 + 0.16 * end, -0.28 - 0.12 * end),
+                ),
+                // 4: Heart-clutch stagger-run (clutches heart tightly, stumbles 3-4 frantic steps forward)
+                4 => {
+                    let stride = (t * 8.2).sin();
+                    let stride_c = (t * 8.2).cos();
+                    let run_fade = 1.0 - end * 0.72;
+                    let l_lift = (stride.max(0.0) * 0.11 * run_fade).min(0.12);
+                    let r_lift = ((-stride).max(0.0) * 0.11 * run_fade).min(0.12);
+                    (
+                        0.09 * stride * run_fade + 0.12 * end + jx,
+                        0.09 * shock + 0.03 * stride_c.abs() * run_fade + 0.18 * end,
+                        -0.08 * shock - 0.10 * end,
+                        -0.26 * shock - 0.05 * stride_c * run_fade - 0.38 * end + jz * 1.2,
+                        -0.14 * shock + 0.12 * stride * run_fade + 0.22 * end,
+                        -0.36 * shock - 0.16 * end,
+                        Vec3::new(-0.18, 0.016 + l_lift, -0.18 * stride * run_fade),
+                        Vec3::new(0.18, 0.016 + r_lift, 0.18 * stride * run_fade),
+                        // Both hands pressed tightly over left chest / heart
+                        Vec3::new(-0.07, -0.19, -0.27),
+                        Vec3::new(-0.02, -0.32, -0.28),
+                    )
+                }
+                // 5: Back-shot arch & forward pitch (arches spine back in shock, arms fling wide, pitches forward)
+                5 => {
+                    let arch = shock * (1.0 - ease(t, 0.24, 0.58));
+                    let flail = ease(t, 0.0, 0.28) * (1.0 - 0.35 * end);
+                    (
+                        -0.08 * mid + 0.14 * end + jx,
+                        0.06 * shock + 0.28 * end,
+                        -0.10 * mid - 0.22 * end,
+                        0.38 * arch - 0.78 * end + jz,
+                        0.18 * arch - 0.14 * end,
+                        0.42 * arch - 0.35 * end,
+                        Vec3::new(-0.16, 0.02 + 0.07 * (std::f32::consts::PI * mid).sin(), -0.22 * mid),
+                        Vec3::new(0.16, 0.02, 0.14 * mid),
+                        Vec3::new(self.width + 0.34 * flail, -0.32 + 0.26 * flail, -0.05 - 0.22 * end),
+                        Vec3::new(-self.width - 0.32 * flail, -0.36 + 0.24 * flail, -0.05 - 0.22 * end),
+                    )
+                }
+                // 6: Front-shot knockback & heel-stagger (snaps back, reels 2 steps backward onto heels)
+                6 => {
+                    let s1 = ease(t, 0.08, 0.48);
+                    let s2 = ease(t, 0.46, 0.88);
+                    (
+                        0.11 * s1 - 0.14 * s2 + jx,
+                        0.09 * shock + 0.22 * end,
+                        0.14 * s1 + 0.16 * s2 + 0.12 * end,
+                        0.42 * shock + 0.34 * end + jz,
+                        -0.18 * s1 + 0.22 * s2,
+                        0.46 * shock + 0.18 * end,
+                        Vec3::new(-0.16, 0.02 + 0.08 * (std::f32::consts::PI * s2).sin(), 0.26 * s2),
+                        Vec3::new(0.16, 0.02 + 0.08 * (std::f32::consts::PI * s1).sin(), 0.24 * s1),
+                        Vec3::new(self.width + 0.28 * shock, -0.34 + 0.18 * shock, -0.22 * shock),
+                        Vec3::new(-self.width - 0.24 * shock, -0.40 + 0.14 * shock, -0.18 * shock),
+                    )
+                }
+                // 7 / 8: Left / Right flank hit — twist away from shot & collapse onto opposite side
+                7 | 8 => {
+                    let dir = if k == 7 { 1.0 } else { -1.0 };
+                    let clutch_side = Vec3::new(-dir * 0.14, -0.34, -0.24);
+                    let reach_out = Vec3::new(dir * (self.width + 0.28 * mid), -0.38, -0.14);
+                    let (hr, hl) = if k == 7 {
+                        (reach_out, clutch_side)
+                    } else {
+                        (clutch_side, reach_out)
+                    };
+                    (
+                        dir * (0.16 * shock + 0.26 * end) + jx,
+                        0.14 * shock + 0.26 * end,
+                        -0.06 * mid,
+                        -0.22 * shock - 0.28 * end + jz,
+                        dir * (0.48 * shock + 0.56 * end),
+                        -0.20 * shock,
+                        Vec3::new(-0.16 + dir * 0.10 * mid, 0.02 + 0.07 * (std::f32::consts::PI * mid).sin(), 0.06 * dir),
+                        Vec3::new(0.16 + dir * 0.14 * mid, 0.02, -0.06 * dir),
+                        hr,
+                        hl,
+                    )
+                }
+                // 9: Gut-shot double-over & drop to knees before rolling over
+                9 => {
+                    let kneel = ease(t, 0.28, 0.78);
+                    let sway_kneel = (t * 4.5).sin() * 0.07 * kneel * (1.0 - end);
+                    (
+                        sway_kneel + 0.22 * end + jx,
+                        0.16 * shock + 0.24 * kneel + 0.08 * end,
+                        -0.14 * shock - 0.12 * kneel,
+                        -0.58 * shock - 0.28 * kneel - 0.20 * end + jz,
+                        0.10 * kneel + 0.34 * end,
+                        -0.50 * shock - 0.18 * kneel,
+                        Vec3::new(-0.15, 0.03 + 0.04 * kneel, 0.24 * kneel),
+                        Vec3::new(0.15, 0.03 + 0.04 * kneel, 0.22 * kneel),
+                        Vec3::new(0.04, -0.46, -0.27),
+                        Vec3::new(-0.04, -0.48, -0.27),
+                    )
+                }
+                // 10: Leg-sweep buckle & spin
+                _ => {
+                    let sweep = ease(t, 0.0, 0.42);
+                    (
+                        -0.18 * sweep - 0.18 * end + jx,
+                        0.20 * sweep + 0.24 * end,
+                        0.12 * sweep + 0.14 * end,
+                        0.20 * sweep + 0.30 * end + jz,
+                        -0.52 * sweep - 0.42 * end,
+                        -0.25 * sweep,
+                        Vec3::new(-0.18, 0.02, 0.06 * sweep),
+                        Vec3::new(0.28 + 0.18 * sweep, 0.08 * (std::f32::consts::PI * sweep).sin() + 0.03, -0.28 * sweep),
+                        Vec3::new(0.18, -0.58, -0.18),
+                        Vec3::new(-self.width - 0.24 * sweep, -0.34, -0.10),
+                    )
+                }
+            };
+
+        let twist = Quat::from_rotation_z(-0.78 * sway) * Quat::from_rotation_y(yaw_twist);
+        let spine = twist * Quat::from_rotation_x(pitch);
+        let mut p = [Vec3::ZERO; 15];
+        let hip = Vec3::new(sway, (0.745 - drop).max(0.28), hip_z);
+        let neck = hip + spine * Vec3::Y * 0.75;
+        p[0] = hip;
+        p[1] = neck;
+        p[2] = neck + spine * Quat::from_rotation_x(head_pitch) * Vec3::Y * 0.235;
+
+        let feet = [foot_r, foot_l];
+        let hands = [hand_r, hand_l];
+        for (i, side) in [1., -1.].into_iter().enumerate() {
+            let l = 9 + i * 3;
+            let root = hip + twist * Vec3::X * side * 0.125;
+            let foot = feet[i];
+            let mut knee = solve_two_bone_ik(
+                root,
+                foot,
+                root + Vec3::new(side * 0.24, 0., -1.),
+                0.375,
+                0.375,
+            );
+            knee.y = knee.y.max(0.14);
+            p[l..l + 3].copy_from_slice(&[root, knee, foot]);
+
+            let a = 3 + i * 3;
+            let shoulder = neck + spine * Vec3::X * side * self.width;
+            let f = ease(t, 0.02 * i as f32, 0.28 + 0.04 * i as f32);
+            let hang = Vec3::new(side * (self.width + 0.04), -0.708, -0.115);
+            let hand = neck + spine * hang.lerp(hands[i], f);
+            let pole = shoulder + spine * Vec3::new(side * 0.64, -0.78, -0.10);
+            let elbow = solve_two_bone_ik(shoulder, hand, pole, 0.375, 0.375);
+            p[a..a + 3].copy_from_slice(&[shoulder, elbow, hand]);
+        }
+        let blend = ease(t, 0., 0.16);
+        for (i, v) in p.iter_mut().enumerate() {
+            *v = self.start[i].lerp(self.yaw * *v, blend);
+        }
+        // Keep planted footworld-anchored during early travel on walking/running falls.
+        let distance = self.travel.length();
+        let carry_end = if k == 4 { rel - 0.20 } else { 0.55 };
+        if distance > 0.0001 && t < carry_end && k != 9 && k != 10 {
+            let dir = self.travel / distance;
+            let stride = 0.50 - 0.16 * dir.x.abs();
+            let phase = distance / stride;
+            let weight = 1. - ease(t, (carry_end - 0.32).max(0.15), carry_end);
+            for (i, side) in [1., -1.].into_iter().enumerate() {
+                let l = 9 + i * 3;
+                let start = self.yaw.inverse() * self.start[l + 2];
+                let lead = i != self.support;
+                let offset = if lead { 0.5 } else { -0.5 };
+                let cycle = ((phase - offset) / 2.).floor().max(0.);
+                let landed = offset + cycle * 2.;
+                let swing = (phase - landed - 1.).clamp(0., 1.);
+                let at = |s: f32| Vec3::new(0.14 * side, 0.025, 0.) + dir * (s * stride);
+                let mut foot = if lead && phase < 0.5 {
+                    let u = phase * 2.;
+                    let mut q = start.lerp(at(1.), ease(u, 0., 1.));
+                    q.y += 0.08 * (std::f32::consts::PI * u).sin();
+                    q
+                } else {
+                    let anchor = if landed < 0. { start } else { at(landed + 0.5) };
+                    let mut q = anchor.lerp(at(landed + 2.5), ease(swing, 0., 1.));
+                    q.y += 0.13 * (std::f32::consts::PI * swing).sin();
+                    q
+                };
+                foot -= self.travel;
+                foot.x = side * (side * foot.x).clamp(0.05, 0.34);
+                let hip_j = p[l];
+                let target = p[l + 2].lerp(self.yaw * foot, weight);
+                let target = hip_j + (target - hip_j).clamp_length_max(0.75);
+                let mut knee = solve_two_bone_ik(
+                    hip_j,
+                    target,
+                    hip_j + self.yaw * Vec3::new(side * 0.26, 0., -1.),
+                    0.375,
+                    0.375,
+                );
+                knee.y = knee.y.max(0.14);
+                p[l + 1] = knee;
+                p[l + 2] = target;
+            }
+        }
+        constrain_legs(&mut p, self.width);
+        p
+    }
+
     pub fn bounds(&self, dt: f32) -> (Vec3, Vec3) {
         let margin = Vec3::splat(0.39 + 6. * dt.clamp(0., 0.25));
         let lo = self.p.into_iter().fold(self.p[0], Vec3::min);
@@ -467,24 +802,51 @@ impl Body {
             self.remainder -= DT;
             self.age += DT;
             if let Some(k) = self.pattern {
+                self.stagger_jolt *= 0.86;
+                let release_at = (RELEASE[k] - self.stagger_release_trim).max(0.32);
                 // A boot reaching a wall cannot decide the release time of
                 // the whole rig. Solve contacts against the authored pose until
                 // the shared release window, independent of the incoming stride.
-                let target = self.stagger(k);
-                if self.age >= RELEASE[k] - 0.18 || raised {
-                    self.simulate(&mut ground, solids, Some((target, RELEASE[k])));
+                let mut target = self.stagger(k);
+                // Keep extended patterns (kneel/face-plant/leg-sweep) strictly above ground.
+                if k >= 3 {
+                    for (i, pt) in target.iter_mut().enumerate() {
+                        if let Some(gy) = ground(*pt) {
+                            let min_r = match i {
+                                2 => 0.278,
+                                0 | 1 => 0.16,
+                                11 | 14 => 0.014,
+                                _ => 0.125,
+                            };
+                            if pt.y < gy + min_r {
+                                pt.y = gy + min_r;
+                            }
+                        }
+                    }
+                }
+                if self.age >= release_at - 0.18 || raised {
+                    self.simulate(&mut ground, solids, Some((target, release_at)));
                 } else {
                     self.last = self.p;
                     self.p = target;
                     self.solved_head = None;
                 }
-                if self.age + 1e-5 >= RELEASE[k] {
+                if self.age + 1e-5 >= release_at {
                     let tip = [
-                        Vec3::new(0.24, -0.12, -0.74),
-                        Vec3::new(-0.54, 0., 0.74),
-                        Vec3::new(-0.16, -0.38, -0.56),
+                        Vec3::new(0.24, -0.12, -0.74),  // 0
+                        Vec3::new(-0.54, 0., 0.74),     // 1
+                        Vec3::new(-0.16, -0.38, -0.56), // 2
+                        Vec3::new(0.06, -0.32, -1.25),  // 3: face-plant forward
+                        Vec3::new(0.26, -0.24, -1.05),  // 4: heart-clutch run collapse
+                        Vec3::new(0.12, -0.22, -1.25),  // 5: back-shot pitch forward
+                        Vec3::new(-0.20, -0.14, 1.22),  // 6: front-shot fall back
+                        Vec3::new(1.18, -0.20, -0.28),  // 7: left-flank side drop right
+                        Vec3::new(-1.18, -0.20, -0.28), // 8: right-flank side drop left
+                        Vec3::new(0.42, -0.24, -0.82),  // 9: gut-shot kneel topple
+                        Vec3::new(-0.78, -0.32, 0.88),  // 10: leg-sweep crash
                     ][k];
-                    self.kick(self.yaw * tip + self.impulse * 0.22);
+                    let imp_scale = if k < 3 { 0.22 } else { 0.28 };
+                    self.kick(self.yaw * tip + self.impulse * imp_scale);
                 }
                 continue;
             }
@@ -498,7 +860,7 @@ impl Body {
                                 let r = match i {
                                     2 => 0.434,
                                     3 | 6 => 0.22,
-                                    0 | 1 => 0.16,
+                                    0 | 1 => 0.26,
                                     11 | 14 => 0.14,
                                     _ => 0.137,
                                 };
@@ -1387,6 +1749,52 @@ mod tests {
         }
         assert!(peak > 0.012 && peak < 0.23, "wrist motion {peak}");
         assert!(b.p[0].distance(old[0]) < 0.12);
+    }
+
+    #[test]
+    fn extended_bodycam_patterns_settle_above_ground_and_react_to_followup_hits() {
+        let floor = [Solid::new(Vec3::new(-5., -1., -5.), Vec3::new(5., 0., 5.))];
+        let mut final_poses = Vec::new();
+        for variant in 3..STAGGER_COUNT {
+            let mut b = Body::new(Default::default(), false, 0., Some(variant as u32), Vec3::Z * 1.6);
+            for _ in 0..450 {
+                b.advance_on(DT, &floor);
+                for (i, pt) in b.joints().into_iter().enumerate() {
+                    assert!(pt.is_finite(), "variant {variant} non-finite joint {i}");
+                    assert!(
+                        pt.y >= -0.005,
+                        "variant {variant} joint {i} sank below ground: {}",
+                        pt.y
+                    );
+                }
+            }
+            assert!(b.settled(), "variant {variant} failed to settle");
+            final_poses.push(b.chest());
+        }
+        // Finishing shot interrupts heart-clutch stagger-run and knocks victim out early.
+        let mut runner = Body::new(Default::default(), false, 0., Some(4), Vec3::NEG_Z * 1.4);
+        for _ in 0..35 {
+            runner.advance_on(DT, &floor);
+        }
+        assert_eq!(runner.variant(), Some(4));
+        runner.hit_jolt(Vec3::X * 2.5, crate::BodyZone::Thorax, 2, true);
+        assert_eq!(runner.variant(), None);
+        for _ in 0..320 {
+            runner.advance_on(DT, &floor);
+        }
+        assert!(runner.settled());
+        let before_corpse = runner.chest();
+        runner.hit_jolt(Vec3::Z * 2.2, crate::BodyZone::Thorax, 0, true);
+        assert!(!runner.settled(), "follow-up corpse hit must wake settled body");
+        for _ in 0..12 {
+            runner.advance_on(DT, &floor);
+        }
+        assert!(runner.chest().distance(before_corpse) > 0.015, "corpse hit must visibly move body");
+
+        // Blast launch produces dramatically stronger initial velocity than rifle drop.
+        let mut blast = Body::new(Default::default(), false, 0., None, Vec3::new(6.5, 3.2, 0.0));
+        blast.advance_on(0.15, &floor);
+        assert!(blast.chest().x > 0.45, "blast launch should propel body horizontally");
     }
 
     #[test]

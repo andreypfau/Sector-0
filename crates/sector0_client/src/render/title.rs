@@ -273,10 +273,11 @@ fn settings(b: &mut HudBatch, w: f32, h: f32, m: &ExtractedMenuHud, options: &Se
     b.rect(p.x + 34. * s, p.y + 31. * s, 5. * s, 29. * s, GOLD);
     b.text(p.x + 55. * s, p.y + 32. * s, 4. * s, "НАСТРОЙКИ", IVORY);
     wordmark(b, p.x + 785. * s, p.y + 35. * s, 141. * s);
-    b.rect(p.x + 34. * s, p.y + 83. * s, 892. * s, s, EDGE);
+    b.rect(p.x + 34. * s, p.y + 80. * s, 892. * s, s, EDGE);
     for (x, label) in [(34., "ГРАФИКА"), (496., "ЭКРАН И ИНТЕРФЕЙС")] {
-        b.text(p.x + x * s, p.y + 106. * s, 2. * s, label, GOLD);
+        b.text(p.x + x * s, p.y + 94. * s, 1.9 * s, label, GOLD);
     }
+    b.text(p.x + 34. * s, p.y + 428. * s, 1.9 * s, "ЗВУК", GOLD);
     for (field, r) in Setting::ALL.into_iter().zip(layout.rows) {
         let over = matches!(m.hovered,Some(MenuAction::Adjust(f,_)) if field==f);
         let x = r.x;
@@ -292,14 +293,14 @@ fn settings(b: &mut HudBatch, w: f32, h: f32, m: &ExtractedMenuHud, options: &Se
                 [0.162, 0.181, 0.130, 0.88]
             },
         );
-        b.text(x + 14. * s, y + 19. * s, 1.9 * s, field.label(), IVORY);
+        b.text(x + 14. * s, y + 15. * s, 1.85 * s, field.label(), IVORY);
         let value = field.value(options);
         if let Some(active) = field.toggle(options) {
             let tint = if active { GOLD } else { MUTED };
-            b.text_right(x + 355. * s, y + 19. * s, 1.88 * s, &value, tint);
+            b.text_right(x + 355. * s, y + 15. * s, 1.85 * s, &value, tint);
             b.rect(
                 x + 375. * s,
-                y + 16. * s,
+                y + 12. * s,
                 40. * s,
                 20. * s,
                 if active {
@@ -311,13 +312,13 @@ fn settings(b: &mut HudBatch, w: f32, h: f32, m: &ExtractedMenuHud, options: &Se
             let dx = if active { 397. } else { 378. };
             b.rect(
                 x + dx * s,
-                y + 19. * s,
+                y + 15. * s,
                 15. * s,
                 14. * s,
                 if active { INK } else { IVORY },
             );
         } else {
-            b.text_centered(x + 354. * s, y + 19. * s, 2. * s, &value, IVORY);
+            b.text_centered(x + 354. * s, y + 15. * s, 1.95 * s, &value, IVORY);
         }
     }
     for btn in &layout.buttons {
@@ -336,7 +337,7 @@ fn settings(b: &mut HudBatch, w: f32, h: f32, m: &ExtractedMenuHud, options: &Se
                     [0.162, 0.181, 0.130, 0.88]
                 },
             );
-            let baseline = r.y + 17. * s;
+            let baseline = r.y + 15. * s;
             b.text(r.x + 14. * s, baseline, 1.9 * s, "ПЕРЕДАЧА ПО РАЦИИ", IVORY);
             let hint = if active {
                 "DEL  СНЯТЬ     ESC  ОТМЕНА"

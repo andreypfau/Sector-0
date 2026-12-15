@@ -8,6 +8,7 @@ use mcrs_minecraft_volume::{BlockVolume, Unavailable};
 use mcrs_voxel::{BlockPos, BlockStateId};
 
 const FALL_DURATION_S: f32 = 0.70;
+const HEART_RUN_FALL_DURATION_S: f32 = 1.72;
 const MAX_GLIDE_MPS: f32 = 6.0;
 
 impl RagdollNpc {
@@ -30,13 +31,19 @@ impl RagdollNpc {
         probe_support: bool,
         dt: f32,
     ) -> Option<f64> {
-        step_root(
+        let duration = if self.fall.is_some_and(|f| f.stagger == Some(4)) {
+            HEART_RUN_FALL_DURATION_S
+        } else {
+            FALL_DURATION_S
+        };
+        step_root_with_duration(
             &mut self.pos,
             &mut self.vel,
             &mut self.anim_progress,
             query,
             probe_support,
             dt,
+            duration,
         )
     }
 }
@@ -51,6 +58,18 @@ pub(crate) fn step_root(
     probe_support: bool,
     dt: f32,
 ) -> Option<f64> {
+    step_root_with_duration(pos, vel, phase, query, probe_support, dt, FALL_DURATION_S)
+}
+
+fn step_root_with_duration(
+    pos: &mut DVec3,
+    vel: &mut Vec3,
+    phase: &mut f32,
+    query: Option<&McrsWorldVoxelQuery<'_>>,
+    probe_support: bool,
+    dt: f32,
+    duration_s: f32,
+) -> Option<f64> {
     let q = query?;
     if !pos.is_finite() {
         return None;
@@ -60,7 +79,7 @@ pub(crate) fn step_root(
         return Some(pos.y);
     }
 
-    *phase = (progress + dt / FALL_DURATION_S).min(1.0);
+    *phase = (progress + dt / duration_s.max(0.1)).min(1.0);
     // A quadratic speed curve stops at the end of the fall, even over an edge.
     // Later impulses get a short, damped slide without rewinding the original event.
     let damp = if progress < 1.0 {

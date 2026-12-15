@@ -730,7 +730,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // away from the sun. Keep terrain, equipment, indoor and night contrast.
     let character = light_gb.a < 0.5 && light_gb.r < 0.5;
     let skin_fill = select(0.0, 0.20 * sky_light * day_factor * (1.0 - sun_lit_gate * sun_shadow), character);
-    let indoor_fill = (1.0 - sky_light) * (0.06 + 0.08 * day_factor);
+    let indoor_fill = (1.0 - sky_light) * (0.042 + 0.055 * day_factor);
     let ambient = (sky_bounce * shadow_cool * mix(0.50, 0.74, sky_light) * mix(0.62, 1.0, day_factor)
         + vec3<f32>(indoor_fill)) * ao
         + vec3<f32>(skin_fill);
