@@ -166,12 +166,17 @@ pub struct InfantryControlState {
     pub recoil: RecoilSolverState,
     pub applied_recoil_pitch_deg: f32,
     pub applied_recoil_yaw_deg: f32,
+    pub recoil_look_delta_deg: [f32; 2],
     pub tactical_optimistic_s: f32,
     pub muzzle_flash_s: f32,
     pub muzzle_flash_dur_s: f32,
     pub fov_punch_deg: f32,
     pub draw_elapsed_s: f32,
     pub fire_anim_s: f32,
+    pub pending_bolt_cycle_delay_s: f32,
+    pub bolt_cycle_elapsed_s: Option<f32>,
+    pub pending_bolt_casing_eject: bool,
+    pub land_anim_s: Option<(bool, f32)>,
     pub reload_elapsed_s: f32,
     pub(crate) reload_playback_rate: f32,
     pub reload_is_empty: bool,
@@ -185,8 +190,15 @@ pub struct InfantryControlState {
     pub was_on_ground: bool,
     pub air_blend_01: f32,
     pub vy_mps: f32,
+    pub peak_air_fall_mps: f32,
+    pub air_time_s: f32,
     pub landing_dip_m: f32,
     pub landing_dip_vel: f32,
+    pub cam_pitch_kick_deg: f32,
+    pub cam_pitch_kick_vel: f32,
+    pub landing_body_comp_01: f32,
+    pub landing_body_comp_vel: f32,
+    pub landing_sound_cd_s: f32,
     pub landing_pulse_01: f32,
     pub inspect_elapsed_s: Option<f32>,
     pub melee_elapsed_s: Option<f32>,
@@ -210,6 +222,9 @@ pub struct InfantryControlState {
     pub med_inspect_target: Option<(u8, u32)>,
     pub med_selected_zone: usize,
     pub med_zone_explicit: bool,
+    pub syringe_held_id: Option<String>,
+    /// Selected syringe injection dose in hundredths of ml (`25 | 50 | 75 | 100`, default `50`).
+    pub syringe_dose_units: u8,
     pub grenade_pin_pulled: bool,
     pub grenade_cooking: bool,
     pub grenade_underhand: bool,
@@ -250,12 +265,17 @@ impl Default for InfantryControlState {
             recoil: RecoilSolverState::default(),
             applied_recoil_pitch_deg: 0.0,
             applied_recoil_yaw_deg: 0.0,
+            recoil_look_delta_deg: [0.0, 0.0],
             tactical_optimistic_s: 0.0,
             muzzle_flash_s: 0.0,
             muzzle_flash_dur_s: 0.112,
             fov_punch_deg: 0.0,
             draw_elapsed_s: 1.0,
             fire_anim_s: 1.0,
+            pending_bolt_cycle_delay_s: 0.0,
+            bolt_cycle_elapsed_s: None,
+            pending_bolt_casing_eject: false,
+            land_anim_s: None,
             reload_elapsed_s: 0.0,
             reload_playback_rate: 1.0,
             reload_is_empty: false,
@@ -268,8 +288,15 @@ impl Default for InfantryControlState {
             was_on_ground: true,
             air_blend_01: 0.0,
             vy_mps: 0.0,
+            peak_air_fall_mps: 0.0,
+            air_time_s: 0.0,
             landing_dip_m: 0.0,
             landing_dip_vel: 0.0,
+            cam_pitch_kick_deg: 0.0,
+            cam_pitch_kick_vel: 0.0,
+            landing_body_comp_01: 0.0,
+            landing_body_comp_vel: 0.0,
+            landing_sound_cd_s: 0.0,
             landing_pulse_01: 0.0,
             inspect_elapsed_s: None,
             melee_elapsed_s: None,
@@ -292,6 +319,8 @@ impl Default for InfantryControlState {
             med_inspect_target: None,
             med_selected_zone: 1,
             med_zone_explicit: false,
+            syringe_held_id: None,
+            syringe_dose_units: 50,
             grenade_pin_pulled: false,
             grenade_cooking: false,
             grenade_underhand: false,
@@ -323,7 +352,7 @@ impl InfantryControlState {
 
     pub(super) fn blend_carry(&mut self, action: bool, dt: f32) {
         let carry = if action { 0. } else { self.sprint_blend_01 };
-        let rate = if action { 42. } else { 10. };
+        let rate = if action { 46. } else { 10. };
         self.carry_sprint += (carry - self.carry_sprint) * (1. - (-rate * dt).exp());
     }
 
@@ -542,10 +571,9 @@ pub fn compute_viewmodel_pose(
     let mut pos = hip_pos.lerp(ads_pos, ads_t) + Vec3::new(-0.009, -0.014, 0.012) * ads_arc;
     let mut rot = hip_rot.lerp(Vec3::ZERO, ads_t) + Vec3::new(-1.4, 1.8, -5.5) * ads_arc;
 
-    // Layer 2: Lissajous breathing + hold-breath damping + mouse sway lag + smooth walk/sprint bob.
-    // Damp locomotion strongly near full ADS so sights stay centered while stepping,
-    // while leaving Layer 3 gunfire recoil completely alive below.
-    let ads_loc = 1.0 - ads_t * ads_t * 0.985;
+    // Layer 2: Lissajous breathing + hold-breath damping + mouse sway lag + living walk/run/ADS bob.
+    // Match Java WeaponWorldRenderer: ADS damps locomotion smoothly without freezing the weapon dead
+    // while moving, because LiveScopeProjection pixel-locks the 3D scope eyepiece & reticle every frame.
     let breath_mult = if ctrl.hold_breath_active { 0.18 } else { 1.0 }
         * (1.0 - ads_t * if magnified_optic { 0.86 } else { 0.72 });
     let bx = (ctrl.breath_phase_s * std::f32::consts::TAU * 0.22).sin() * 0.0032 * breath_mult;
@@ -553,31 +581,48 @@ pub fn compute_viewmodel_pose(
     pos.x += bx;
     pos.y += by;
 
-    let sway_scale = ads_loc * if magnified_optic { 0.85 } else { 1.0 };
+    let sway_ads_keep = if magnified_optic { 0.24 } else { 0.34 };
+    let sway_scale = 1.0 - ads_t * (1.0 - sway_ads_keep);
     // Minecraft yaw/pitch are right/down positive. The camera-space
     // mesh faces -Z, so convert both axes before applying the lag.
     rot.y -= ctrl.sway_lag_yaw_deg * sway_scale;
     rot.x -= ctrl.sway_lag_pitch_deg * sway_scale;
     rot.z += ctrl.sway_lag_roll_deg * sway_scale;
-    // Strafe roll lean + vertical jump/fall/landing lag.
-    rot.z += ctrl.strafe_lean_deg * ads_loc;
-    pos.y += (ctrl.vertical_lag_m + ctrl.landing_dip_m * 0.45) * ads_loc;
-    rot.x += (-ctrl.vertical_lag_m * 55.0 + ctrl.landing_dip_m * 42.0) * ads_loc;
+    // Strafe roll lean + weighty jump/fall/landing lag (retained cleanly in ADS!).
+    let strafe_keep = 1.0 - ads_t * if magnified_optic { 0.58 } else { 0.35 };
+    let vert_keep = 1.0 - ads_t * if magnified_optic { 0.62 } else { 0.52 };
+    pos.x -= (ctrl.strafe_lean_deg / 2.8) * (0.018 * (1.0 - ads_t) + 0.0065 * ads_t) * if magnified_optic && ads_t > 0.5 { 0.65 } else { 1.0 };
+    rot.z += ctrl.strafe_lean_deg * 1.35 * strafe_keep;
+    pos.y += (ctrl.vertical_lag_m + ctrl.landing_dip_m * 0.85) * vert_keep;
+    rot.x += (-ctrl.vertical_lag_m * 55.0 + ctrl.landing_dip_m * 82.0) * vert_keep;
 
-    // Smooth figure-8 walk bob scaled cleanly by walk_bob_strength (decays to 0 on stop!).
+    // Living figure-8 stride cadence across hipfire walk, sprint, AND ADS walk/run!
     let sprint_b = ctrl.carry_sprint.clamp(0.0, 1.0) * (1.0 - ads_t);
+    let sprint_ads = ctrl.sprint_blend_01.clamp(0.0, 1.0);
     let walk_s = ctrl.walk_bob_strength.clamp(0.0, 1.0);
-    let bob_amp = ads_loc * walk_s * (1.0 + sprint_b * 0.85);
     let ph = ctrl.walk_bob_phase;
     let crawl = ((-ctrl.smooth_eye_offset_m - 0.35) / 0.85).clamp(0., 1.);
-    pos.x += (ph.sin() * 0.0115 + crawl * (ph - 0.35).sin() * 0.015) * bob_amp;
+    let lerp = |a: f32, b: f32, f: f32| a + (b - a) * f;
+    let ads_x = if magnified_optic { 0.0046 + 0.0040 * sprint_ads } else { 0.0086 + 0.0065 * sprint_ads };
+    let ads_y = if magnified_optic { 0.0044 + 0.0038 * sprint_ads } else { 0.0076 + 0.0060 * sprint_ads };
+    let ads_z = if magnified_optic { 0.0026 + 0.0020 * sprint_ads } else { 0.0032 + 0.0025 * sprint_ads };
+    let ads_roll = if magnified_optic { 0.95 + 0.85 * sprint_ads } else { 1.35 + 1.10 * sprint_ads };
+    let ads_pitch = if magnified_optic { 0.56 + 0.48 * sprint_ads } else { 0.78 + 0.65 * sprint_ads };
+    let ads_yaw = if magnified_optic { 0.36 + 0.30 * sprint_ads } else { 0.58 + 0.45 * sprint_ads };
+    let amp_x = lerp(0.0165 + 0.026 * sprint_b, ads_x, ads_t);
+    let amp_y = lerp(0.0145 + 0.018 * sprint_b, ads_y, ads_t);
+    let amp_z = lerp(0.0068 + 0.010 * sprint_b, ads_z, ads_t);
+    let amp_roll = lerp(2.85 + 5.8 * sprint_b, ads_roll, ads_t);
+    let amp_pitch = lerp(1.65 + 3.0 * sprint_b, ads_pitch, ads_t);
+    let amp_yaw = lerp(1.45 + 4.5 * sprint_b, ads_yaw, ads_t);
+    pos.x += (ph.sin() * amp_x + crawl * (ph - 0.35).sin() * 0.015 * (1.0 - ads_t * 0.7)) * walk_s;
     // Two smooth contacts per stride. abs(cos(2p)) doubled the frequency
     // and introduced a sharp cusp on every quarter turn.
-    pos.y -= (0.5 + 0.5 * (ph * 2.0).cos()) * 0.0125 * bob_amp;
-    pos.z += (ph * 2.0).sin() * (0.0045 + 0.011 * crawl) * bob_amp;
-    rot.z += (ph.sin() * 1.45 + crawl * (ph - 0.3).sin() * 1.25) * bob_amp;
-    rot.x += (ph * 2.0).cos() * 0.85 * bob_amp;
-    rot.y += ph.cos() * 0.65 * bob_amp;
+    pos.y -= (0.5 + 0.5 * (ph * 2.0).cos()) * amp_y * walk_s;
+    pos.z += (ph * 2.0).sin() * (amp_z + 0.011 * crawl * (1.0 - ads_t * 0.7)) * walk_s;
+    rot.z += (ph.sin() * amp_roll + crawl * (ph - 0.3).sin() * 1.25 * (1.0 - ads_t * 0.7)) * walk_s;
+    rot.x += (ph * 2.0).cos() * amp_pitch * walk_s;
+    rot.y += ph.cos() * amp_yaw * walk_s;
 
     // Cross-chest low-ready sprint pose matching Java WeaponWorldRenderer.
     if sprint_b > 0.005 {
@@ -612,18 +657,23 @@ pub fn compute_viewmodel_pose(
         rot.z -= ob * 3.5;
     }
 
-    // Layer 3: Live recoil spring kickback into shoulder + pitch/roll torque.
-    // Applied AFTER locomotion damping so firing in ADS stays visceral and never freezes.
+    // Layer 3: Live 3D recoil spring kickback into shoulder + lively horizontal yaw/roll/chatter.
+    // Applied AFTER locomotion damping so firing in ADS stays visceral and never climbs a flat vertical rail.
     let follow = shot_follow_through(ctrl.fire_anim_s);
-    let spring_z = ctrl.recoil.spring_z_m.clamp(0.0, 0.105).max(0.039 * follow);
+    let spring_z = (ctrl.recoil.spring_z_m + ctrl.recoil.bolt_vibe_z_m())
+        .clamp(0.0, 0.105)
+        .max(0.036 * follow);
     let z_ads_keep = if magnified_optic { 0.34 } else { 0.76 };
-    let pitch_ads_keep = if magnified_optic { 0.36 } else { 0.58 };
+    let pitch_ads_keep = if magnified_optic { 0.36 } else { 0.56 };
+    let lat_ads_keep = if magnified_optic { 0.30 } else { 0.62 };
     pos.z += spring_z * (1.0 - ads_t * (1.0 - z_ads_keep));
+    pos.x += ctrl.recoil.spring_x_m * (1.0 - ads_t * (1.0 - lat_ads_keep));
     pos.y += spring_z * 0.11 * (1.0 - ads_t * 0.45);
-    let pitch_lift = ctrl.recoil.spring_pitch_deg.max(3.9 * follow);
+    let pitch_lift = ctrl.recoil.spring_pitch_deg.max(2.3 * follow);
     rot.x += pitch_lift * (1.0 - ads_t * (1.0 - pitch_ads_keep));
-    rot.y += ctrl.recoil.camera_yaw_deg.clamp(-4.0, 4.0) * 0.22 * (1.0 - ads_t * 0.45);
-    rot.z += ctrl.recoil.spring_roll_deg * (1.0 - ads_t * 0.22);
+    rot.y += (ctrl.recoil.spring_yaw_deg + ctrl.recoil.bolt_vibe_yaw_deg())
+        * (1.0 - ads_t * (1.0 - lat_ads_keep));
+    rot.z += ctrl.recoil.spring_roll_deg * 1.45 * (1.0 - ads_t * 0.32);
 
     // Live 3D weapon customization pose (Java WeaponCustomizeScreen style: side-presented rifle).
     if ctrl.customize_open && reload_state == 0 {
@@ -669,6 +719,7 @@ pub fn compute_viewmodel_pose(
     }
 
     // Select active Bedrock .animation.json clip with strict priority order.
+    let is_bolt_action = catalog.is_bolt_action(weapon_id);
     let (clip, anim_time_s) = if reload_state != 0 {
         if ctrl.reload_is_empty || reload_state == 2 {
             (ActiveWeaponClip::ReloadEmpty, ctrl.reload_elapsed_s)
@@ -681,36 +732,63 @@ pub fn compute_viewmodel_pose(
         (ActiveWeaponClip::Inspect, ins_t)
     } else if ctrl.draw_elapsed_s < 0.70 {
         (ActiveWeaponClip::Draw, ctrl.draw_elapsed_s)
+    } else if let Some(bolt_t) = ctrl.bolt_cycle_elapsed_s {
+        (ActiveWeaponClip::BoltCycle, bolt_t)
     } else if ctrl.fire_anim_s < 0.36 {
         if ads_t > 0.5 {
             (ActiveWeaponClip::FireAds, ctrl.fire_anim_s)
         } else {
             (ActiveWeaponClip::Fire, ctrl.fire_anim_s)
         }
+    } else if let Some((heavy, lt)) = ctrl.land_anim_s {
+        (
+            if heavy {
+                ActiveWeaponClip::LandHeavy
+            } else {
+                ActiveWeaponClip::LandSoft
+            },
+            lt,
+        )
     } else {
         (ActiveWeaponClip::Idle, ctrl.breath_phase_s)
     };
 
     // Stabilize only lateral X/Y aperture alignment on magnified scopes; keep Z kick & iron/1x recoil alive!
+    // Relax eye_lock smoothly during manual bolt_cycle so the rifle cant & bolt pull remain clearly visible.
+    let bolt_relax = if clip == ActiveWeaponClip::BoltCycle {
+        let dur = catalog.bolt_cycle_duration(weapon_id);
+        let p = (anim_time_s / dur).clamp(0.0, 1.0);
+        let up = (p / 0.14).clamp(0.0, 1.0);
+        let down = ((1.0 - p) / 0.18).clamp(0.0, 1.0);
+        let s = |v: f32| v * v * (3.0 - 2.0 * v);
+        s(up) * s(down)
+    } else {
+        0.0
+    };
     let eye_lock = if magnified_optic {
         let lock = ((ads_t - 0.58) / 0.38).clamp(0., 1.);
-        lock * lock * (3. - 2. * lock)
+        lock * lock * (3. - 2. * lock) * (1.0 - bolt_relax * 0.90)
     } else {
         0.0
     };
 
     // Crisp bolt & charging handle blowback (+2.9 u = 0.0906 m peak, snappy return over 0.09 s).
-    let bolt_pulse = if ctrl.fire_anim_s < 0.095 {
-        let f = (ctrl.fire_anim_s / 0.095).clamp(0.0, 1.0);
-        if f < 0.28 {
-            f / 0.28
-        } else {
-            1.0 - (f - 0.28) / 0.72
-        }
-    } else {
+    // Manual bolt-action rifles (AWM-338) NEVER auto-reciprocate on trigger pull — bolt_cycle drives their bolt!
+    let bolt_kick_m = if is_bolt_action {
         0.0
+    } else {
+        let bolt_pulse = if ctrl.fire_anim_s < 0.095 {
+            let f = (ctrl.fire_anim_s / 0.095).clamp(0.0, 1.0);
+            if f < 0.28 {
+                f / 0.28
+            } else {
+                1.0 - (f - 0.28) / 0.72
+            }
+        } else {
+            0.0
+        };
+        ((2.9 / 32.0) * bolt_pulse).max((spring_z * 0.72).clamp(0.0, 0.085))
     };
-    let bolt_kick_m = ((2.9 / 32.0) * bolt_pulse).max((spring_z * 0.72).clamp(0.0, 0.085));
 
     if let Some(roll) = ctrl.roll {
         let tuck = (roll.arch() * 1.45).clamp(0., 1.);
@@ -834,9 +912,12 @@ mod tests {
     }
 
     #[test]
-    fn visual_motion_zoomed_frame_stays_centered_during_a_step() {
+    fn visual_motion_zoomed_frame_bobs_naturally_within_eyebox_during_a_step() {
         let cat = ClientWeaponCatalog::load_from_assets(&default_assets_root());
-        for (id, optic) in [("ak12_2023", "optic_1p87"), ("awm_338", "optic_pm2_8x")] {
+        for (id, optic, min_pos, max_pos, max_rot) in [
+            ("ak12_2023", "optic_1p87", 0.006, 0.032, 6.0),
+            ("awm_338", "optic_pm2_8x", 0.0035, 0.022, 4.5),
+        ] {
             let mut ctrl = InfantryControlState {
                 ads_progress_01: 1.,
                 ..Default::default()
@@ -847,19 +928,42 @@ mod tests {
             ctrl.sway_lag_yaw_deg = 4.;
             ctrl.sway_lag_roll_deg = 0.82;
             ctrl.vertical_lag_m = 0.032;
+            let mut max_d = 0.0_f32;
             for frame in 0..=48 {
                 ctrl.walk_bob_phase = frame as f32 * std::f32::consts::TAU / 48.;
                 let moving = compute_viewmodel_pose(id, optic, 0, &ctrl, &cat);
+                let d = moving.pos_m.distance(still.pos_m);
+                max_d = max_d.max(d);
+                assert!(d < max_pos, "{id} at {frame}: pos delta {d}");
                 assert!(
-                    moving.pos_m.distance(still.pos_m) < 0.002,
-                    "{id} at {frame}"
-                );
-                assert!(
-                    moving.rot_deg.distance(still.rot_deg) < 0.25,
-                    "{id} at {frame}"
+                    moving.rot_deg.distance(still.rot_deg) < max_rot,
+                    "{id} at {frame}: rot delta {}",
+                    moving.rot_deg.distance(still.rot_deg)
                 );
             }
+            assert!(
+                max_d >= min_pos,
+                "{id} ADS step bob was too static: max_d={max_d} < {min_pos}"
+            );
         }
+    }
+
+    #[test]
+    fn awm_bolt_cycle_selects_clip_and_suppresses_auto_blowback() {
+        let cat = ClientWeaponCatalog::load_from_assets(&default_assets_root());
+        let mut ctrl = InfantryControlState {
+            ads_progress_01: 1.0,
+            ..Default::default()
+        };
+        ctrl.trigger_recoil_kick_ex("awm_338", &cat, 1.0, false);
+        let shot = compute_viewmodel_pose("awm_338", "optic_pm2_8x", 0, &ctrl, &cat);
+        assert_eq!(shot.bolt_kick_m, 0.0, "AWM must not auto-kick bolt on trigger pull");
+        ctrl.fire_anim_s = 0.25;
+        ctrl.bolt_cycle_elapsed_s = Some(0.54);
+        let cycle = compute_viewmodel_pose("awm_338", "optic_pm2_8x", 0, &ctrl, &cat);
+        assert_eq!(cycle.anim.clip, ActiveWeaponClip::BoltCycle);
+        assert!((cycle.anim.time_s - 0.54).abs() < 1e-4);
+        assert!(cycle.eye_lock < 0.25, "eye_lock should relax during bolt cycle");
     }
 
     #[test]

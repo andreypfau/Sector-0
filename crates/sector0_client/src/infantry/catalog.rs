@@ -79,6 +79,7 @@ pub struct ClientWeaponCatalog {
     /// Weapons whose `.animation.json` provides an authored `draw` clip.
     pub authored_draws: HashSet<String>,
     pub reload_cues: HashMap<String, [Vec<(f32, String)>; 2]>,
+    pub bolt_cycle_clips: HashMap<String, (f32, Vec<(f32, String)>)>,
     pub catalog: Option<WeaponCatalog>,
     pub render_specs: HashMap<String, WeaponRenderSpec>,
     /// Parsed `sight_iron_aim` bone pivot `[x, y, z]` in model units per weapon.
@@ -185,12 +186,19 @@ impl ClientWeaponCatalog {
         );
         let mut authored_inspections = HashMap::new();
         let mut authored_draws = HashSet::new();
+        let mut bolt_cycle_clips = HashMap::new();
         let reload_cues = render_specs
             .keys()
             .map(|id| {
                 let mut animations = super::anim::load_weapon_animation_set(assets_root, id);
                 if animations.clips.get("draw").is_some_and(|c| c.length_s > 0.05) {
                     authored_draws.insert(id.clone());
+                }
+                if let Some(bc) = animations.clips.remove("bolt_cycle")
+                    && bc.length_s.is_finite()
+                    && bc.length_s > 0.1
+                {
+                    bolt_cycle_clips.insert(id.clone(), (bc.length_s, bc.cues));
                 }
                 if let Some(clip) = animations.clips.get("inspect")
                     && clip.length_s.is_finite()
@@ -220,6 +228,7 @@ impl ClientWeaponCatalog {
             authored_inspections,
             authored_draws,
             reload_cues,
+            bolt_cycle_clips,
             catalog,
             render_specs,
             iron_eye_anchors,
@@ -278,6 +287,17 @@ impl ClientWeaponCatalog {
     pub fn is_pistol(&self, id: &str) -> bool {
         self.weapon_def(id)
             .is_some_and(|w| w.weapon_class == WeaponClass::Pistol)
+    }
+
+    pub fn is_bolt_action(&self, id: &str) -> bool {
+        self.weapon_def(id).is_some_and(|w| w.bolt_action)
+    }
+
+    pub fn bolt_cycle_duration(&self, id: &str) -> f32 {
+        self.bolt_cycle_clips
+            .get(id)
+            .map_or(1.28, |(dur, _)| *dur)
+            .max(0.2)
     }
 }
 

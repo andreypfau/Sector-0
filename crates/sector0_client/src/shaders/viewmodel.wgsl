@@ -59,7 +59,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if ((u.flags.z < 0.0 && part == -u.flags.z) || (u.flags.z > 0.0 && part != u.flags.z)) {
             discard;
         }
-    } else if (u.lens.z > 0.0 && distance(in.clip_pos.xy, u.lens.xy) < u.lens.z) {
+    } else if (u.lens.z > 0.0
+        && distance(in.clip_pos.xy, u.lens.xy) < u.lens.z
+        && in.clip_pos.z > u.lens.w) {
         discard;
     }
 

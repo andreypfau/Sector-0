@@ -145,6 +145,7 @@ struct Pending {
 #[derive(Resource, Default)]
 pub(crate) struct Bodies {
     flinches: HashMap<u32, Flinch>,
+    wounds: HashMap<u32, Vec<(BodyZone, u8, u8, u8)>>,
     cues: HashMap<u32, (PlayerFallCueMsg, f32)>,
     pending: VecDeque<Pending>,
     list: VecDeque<Fallen>,
@@ -178,6 +179,42 @@ impl Bodies {
     }
     pub(super) fn flinch(&self, id: u32) -> Option<Flinch> {
         self.flinches.get(&id).copied()
+    }
+
+    /// Applies visible pixel blood/wound stains onto a living player's 64×64 skin copy
+    /// from both incoming hit cues and live `MedicalDetailedState` wounds.
+    pub(super) fn apply_wounds(
+        &self,
+        id: u32,
+        world: &Sector0ClientWorldState,
+        skin: &mut Skin,
+    ) {
+        let mut applied = 0usize;
+        if let Some(det) = world.player_medical_detailed.get(&id) {
+            for z in &det.zones {
+                for w in &z.wounds {
+                    if applied >= 12 {
+                        return;
+                    }
+                    // Paint bleeding, shrapnel, and burn wounds visibly on skin.
+                    if matches!(w.kind, 0 | 1 | 3 | 4) {
+                        let u = (w.surface_u.clamp(0.0, 0.999) * 255.0) as u8;
+                        let v = (w.surface_v.clamp(0.0, 0.999) * 255.0) as u8;
+                        paint_wound_mark(skin, z.zone, w.surface_side, u, v);
+                        applied += 1;
+                    }
+                }
+            }
+        }
+        if let Some(marks) = self.wounds.get(&id) {
+            for &(zone, side, u, v) in marks {
+                if applied >= 12 {
+                    break;
+                }
+                paint_wound_mark(skin, zone, side, u, v);
+                applied += 1;
+            }
+        }
     }
     pub(super) fn extract(&self, columns: Option<&ColumnStore>, out: &mut Vec<PeerDraw>) {
         for f in self.list.iter().filter(|f| f.visible) {
@@ -222,6 +259,14 @@ impl Bodies {
                                 age: 0.,
                             },
                         );
+                        let seed = event_seq.wrapping_mul(73) ^ (u16::from(*side) * 41);
+                        let u = 48u8.saturating_add((seed % 160) as u8);
+                        let v = 40u8.saturating_add(((seed >> 3) % 168) as u8);
+                        let list = self.wounds.entry(*entity_id).or_default();
+                        if list.len() >= 10 {
+                            list.remove(0);
+                        }
+                        list.push((*zone, *side, u, v));
                     }
                 } else {
                     self.impact(*entity_id, *corpse_id, *event_seq, *zone, *side);
@@ -418,6 +463,19 @@ pub(super) fn step(
         });
     }
     bodies.spawn_ready(&mut vfx);
+    // Clear hit-wound stains when a player respawns or heals completely.
+    bodies.wounds.retain(|id, _| {
+        if dead(&world, *id) {
+            return false;
+        }
+        if let Some(m) = world.player_medical.get(id) {
+            let full = m.zones.iter().all(|z| !z.bleeding && z.hp >= z.max_hp - 0.5);
+            if full {
+                return false;
+            }
+        }
+        true
+    });
     let terrain = columns.as_deref().zip(blocks.as_deref());
     let mut solids = Vec::new();
     for f in &mut bodies.list {
@@ -500,8 +558,12 @@ pub(super) fn step(
 // Paint only a body-local copy, including the optional outer skin layer.
 // The texture key describes the actual mark, so respawning reuses clean pixels.
 fn stain(skin: &mut Skin, c: PlayerFallCueMsg) {
+    paint_wound_mark(skin, c.zone, c.side, c.u, c.v);
+}
+
+pub(super) fn paint_wound_mark(skin: &mut Skin, zone: BodyZone, side: u8, u_q: u8, v_q: u8) {
     let arm = if skin.slim { 3 } else { 4 };
-    let (layers, w, h, top) = match c.zone {
+    let (layers, w, h, top) = match zone {
         BodyZone::Head => ([(0, 0), (32, 0)], 8, 8, 0),
         BodyZone::Thorax => ([(16, 16), (16, 32)], 8, 6, 0),
         BodyZone::Stomach => ([(16, 16), (16, 32)], 8, 6, 6),
@@ -510,17 +572,17 @@ fn stain(skin: &mut Skin, c: PlayerFallCueMsg) {
         BodyZone::RightLeg => ([(0, 16), (0, 32)], 4, 12, 0),
         BodyZone::LeftLeg => ([(16, 48), (0, 48)], 4, 12, 0),
     };
-    let d = if c.zone == BodyZone::Head { 8 } else { 4 };
-    let (x, width) = match c.side {
+    let d = if zone == BodyZone::Head { 8 } else { 4 };
+    let (x, width) = match side {
         0 => (d, w),
         1 => (d * 2 + w, w),
         2 => (0, d),
         _ => (w + d, d),
     };
-    let u = usize::from(c.u) * width / 256;
-    let v = usize::from(c.v) * h / 256;
+    let u = usize::from(u_q) * width / 256;
+    let v = usize::from(v_q) * h / 256;
     skin.key
-        .push_str(&format!(":fall:{:?}:{}:{u}:{v}", c.zone, c.side));
+        .push_str(&format!(":w:{:?}:{}:{u}:{v}", zone, side));
     let px = Arc::make_mut(&mut skin.pixels);
     for (ox, oy) in layers {
         for y in 0..h {

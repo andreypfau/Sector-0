@@ -49,7 +49,7 @@ use sector0_weapons::{PlayerStance, VoxelMaterialClass, resolve_anatomical_hit_f
 use crate::add_dimension_scoped_plugin;
 use crate::destruct_plugin::{
     BlastWaveNotification, ExplosionRequest, SectorRestoreJournalRes, TickBrokenBlocks,
-    VoxelRayHit, classify_block_strength, is_full_cube_decal_host, raycast_voxels,
+    VoxelRayHit, classify_block_strength, is_full_cube_decal_host, raycast_voxels_ballistic,
 };
 use crate::ew_jammer_plugin::{EwJammerObb, EwJammerRegistry, ray_hit_jammer_obb};
 use crate::intel_plugin::{TEAM_FRIENDLY, TacticalIntelState};
@@ -1928,7 +1928,7 @@ pub fn step_projectiles(
 
         // Earliest voxel terrain hit up to seg_len, with superflat y = -60 fallback for unloaded chunks.
         let loaded_voxel = match (view.as_ref(), blocks.as_deref()) {
-            (Some(dim_view), Some(blocks_ref)) => raycast_voxels(
+            (Some(dim_view), Some(blocks_ref)) => raycast_voxels_ballistic(
                 dim_view,
                 blocks_ref,
                 Some(&tick_broken.0),

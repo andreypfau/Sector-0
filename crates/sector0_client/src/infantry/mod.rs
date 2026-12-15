@@ -63,19 +63,31 @@ impl Plugin for Sector0InfantryPlugin {
                 (
                     handle_infantry_server_events,
                     poll_infantry_controls,
-                    world_interact::poll_world_block_interact,
+                    world_interact::poll_world_block_interact
+                        .before(mcrs_minecraft_client_gui::click_state::InventoryClickSystems),
                     sync_infantry_visuals_and_fx,
                 )
                     .chain()
                     .after(sync_vehicle_optics_to_renderer),
             )
-            .add_systems(FixedUpdate, world_interact::tick_survival_block_breaking)
+            .add_systems(
+                FixedUpdate,
+                world_interact::tick_world_block_breaking
+                    .before(mcrs_minecraft_client_world::local_player::LocalPlayerTick),
+            )
             .add_systems(
                 FixedPreUpdate,
                 (
                     suppress_mcrs_attack_when_holding_firearm,
+                    world_interact::latch_and_clear_mcrs_attack_input
+                        .after(suppress_mcrs_attack_when_holding_firearm),
                     control::climb_step,
                 ),
+            )
+            .add_systems(
+                PostUpdate,
+                world_interact::recompute_frame_target_without_hosts
+                    .after(mcrs_minecraft_client_world::frame_target::FrameTargetSystems),
             );
 
         register_infantry_camera(app);

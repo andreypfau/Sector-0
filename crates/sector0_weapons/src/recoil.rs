@@ -64,6 +64,14 @@ pub struct RecoilSolverState {
     pub spring_pitch_vel: f32,
     pub spring_roll_deg: f32,
     pub spring_roll_vel: f32,
+    pub spring_yaw_deg: f32,
+    pub spring_yaw_vel: f32,
+    pub spring_x_m: f32,
+    pub spring_x_vel: f32,
+    pub camera_shock_roll_deg: f32,
+    pub camera_shock_roll_vel: f32,
+    pub bolt_vibe_amp: f32,
+    pub bolt_vibe_phase_s: f32,
     pub spring_omega_n: f32,
     pub spring_zeta: f32,
     pub breath_phase_s: f32,
@@ -94,6 +102,14 @@ impl RecoilSolverState {
             spring_pitch_vel: 0.0,
             spring_roll_deg: 0.0,
             spring_roll_vel: 0.0,
+            spring_yaw_deg: 0.0,
+            spring_yaw_vel: 0.0,
+            spring_x_m: 0.0,
+            spring_x_vel: 0.0,
+            camera_shock_roll_deg: 0.0,
+            camera_shock_roll_vel: 0.0,
+            bolt_vibe_amp: 0.0,
+            bolt_vibe_phase_s: 0.0,
             spring_omega_n: 39.0,
             spring_zeta: SPRING_DAMPING_ZETA,
             breath_phase_s: 0.0,
@@ -144,7 +160,19 @@ impl RecoilSolverState {
         let profile = sanitize_clamped(weapon.recoil_profile_scale, 0.4, 2.0, 1.0);
 
         let pitch_kick_deg = base_v * posture_mult * av * med_recoil * phase_mult;
-        let yaw_kick_deg = (yaw_bias + r * base_h) * posture_mult * ah * med_recoil;
+        // Blend signed randomness with an alternating lateral cadence so full-auto weaves
+        // organically left & right instead of climbing a rigid vertical rail.
+        let alt = if self.burst_count.is_multiple_of(2) {
+            1.0
+        } else {
+            -1.0
+        };
+        let h_sign = if self.burst_count >= 1 && r.abs() > 0.06 {
+            (0.68 * r + 0.32 * alt).clamp(-1.0, 1.0)
+        } else {
+            r
+        };
+        let yaw_kick_deg = (yaw_bias + h_sign * base_h * 1.45) * posture_mult * ah * med_recoil;
 
         self.camera_pitch_deg += pitch_kick_deg;
         self.camera_yaw_deg += yaw_kick_deg;
@@ -161,6 +189,8 @@ impl RecoilSolverState {
         let spring_z_kick_m = (0.044 * spring_scale).clamp(0.018, 0.056);
         let spring_pitch_kick_deg = (4.4 * spring_scale).clamp(1.6, 5.8);
         let spring_roll_kick_deg = (r * 1.6 * spring_scale).clamp(-1.6, 1.6);
+        let spring_yaw_kick_deg = (h_sign * 2.15 * spring_scale).clamp(-3.2, 3.2);
+        let spring_x_kick_m = (h_sign * 0.0085 * spring_scale).clamp(-0.014, 0.014);
         let fov_punch_deg = (0.85 + 0.55 * (spring_scale - 0.5).clamp(0.0, 1.0)).clamp(0.80, 1.40);
         let camera_shock_roll_deg = (r * 0.45 * spring_scale.clamp(0.5, 1.2)).clamp(-0.45, 0.45);
 
@@ -168,8 +198,16 @@ impl RecoilSolverState {
         self.spring_z_vel += spring_z_kick_m * 14.0;
         self.spring_pitch_deg = (self.spring_pitch_deg + spring_pitch_kick_deg).min(15.0);
         self.spring_pitch_vel += spring_pitch_kick_deg * 10.5;
-        self.spring_roll_deg = (self.spring_roll_deg + spring_roll_kick_deg).clamp(-6.0, 6.0);
-        self.spring_roll_vel += spring_roll_kick_deg * 10.0;
+        self.spring_roll_deg = (self.spring_roll_deg + spring_roll_kick_deg * 1.25).clamp(-7.5, 7.5);
+        self.spring_roll_vel += spring_roll_kick_deg * 16.0;
+        self.spring_yaw_deg = (self.spring_yaw_deg + spring_yaw_kick_deg).clamp(-6.5, 6.5);
+        self.spring_yaw_vel += spring_yaw_kick_deg * 15.0;
+        self.spring_x_m = (self.spring_x_m + spring_x_kick_m).clamp(-0.022, 0.022);
+        self.spring_x_vel += spring_x_kick_m * 14.0;
+        self.camera_shock_roll_deg =
+            (self.camera_shock_roll_deg + camera_shock_roll_deg).clamp(-1.4, 1.4);
+        self.camera_shock_roll_vel += camera_shock_roll_deg * 18.0;
+        self.bolt_vibe_amp = (self.bolt_vibe_amp + 0.85 * spring_scale).min(1.5);
 
         let heat_add = sanitize_clamped(weapon.heat_per_shot, 0.0, 0.25, 0.0115);
         self.heat_01 = (self.heat_01 + heat_add).clamp(0.0, 1.0);
@@ -231,11 +269,37 @@ impl RecoilSolverState {
             step_spring(
                 &mut self.spring_roll_deg,
                 &mut self.spring_roll_vel,
-                omega,
-                zeta,
+                (omega * 0.68).max(24.0),
+                0.66,
+                sub,
+            );
+            step_spring(
+                &mut self.spring_yaw_deg,
+                &mut self.spring_yaw_vel,
+                (omega * 0.64).max(23.0),
+                0.66,
+                sub,
+            );
+            step_spring(
+                &mut self.spring_x_m,
+                &mut self.spring_x_vel,
+                (omega * 0.72).max(26.0),
+                0.70,
+                sub,
+            );
+            step_spring(
+                &mut self.camera_shock_roll_deg,
+                &mut self.camera_shock_roll_vel,
+                30.0,
+                0.68,
                 sub,
             );
             remaining -= sub;
+        }
+        self.bolt_vibe_phase_s = (self.bolt_vibe_phase_s + dt) % 10.0;
+        self.bolt_vibe_amp *= (-dt * 18.0).exp();
+        if self.bolt_vibe_amp < 1e-4 {
+            self.bolt_vibe_amp = 0.0;
         }
 
         // Layer 3: Lissajous breath sway + LCtrl hold-breath stamina & exhaustion.
@@ -263,6 +327,16 @@ impl RecoilSolverState {
 
         // Layer 4: passive barrel cooling (`-0.015/s`, `1.35×` rain, `3.0×` water).
         self.heat_01 = cool_barrel_heat(self.heat_01, dt, in_rain, in_water);
+    }
+
+    /// High-frequency mechanical bolt/carrier vibration along Z (meters).
+    pub fn bolt_vibe_z_m(&self) -> f32 {
+        (TAU * 55.0 * self.bolt_vibe_phase_s).sin() * 0.0038 * self.bolt_vibe_amp
+    }
+
+    /// High-frequency mechanical horizontal micro-chatter (degrees).
+    pub fn bolt_vibe_yaw_deg(&self) -> f32 {
+        (TAU * 48.0 * self.bolt_vibe_phase_s + 1.1).sin() * 0.42 * self.bolt_vibe_amp
     }
 
     /// Barrel heat dispersion degradation (`1.0` until `heat_01 > 0.72`, up to `1.45×` at `1.0`).

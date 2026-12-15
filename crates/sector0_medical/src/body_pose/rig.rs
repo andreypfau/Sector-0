@@ -313,13 +313,14 @@ fn body_pose(p: BaseMotion) -> Frames {
     let rise = ease((p.progress - 0.22) / 0.56);
     let pitch = p.pitch.clamp(-1.25, 1.25);
     let air = p.airborne.clamp(0.0, 1.0) * (1.0 - prone) * (1.0 - brace);
-    let land = p.landing_01.clamp(0.0, 1.0) * (1.0 - prone) * (1.0 - brace) * (1.0 - air);
+    let land = p.landing_01.clamp(0.0, 1.0) * (1.0 - prone) * (1.0 - brace);
+    let crouch_room = 1.0 - 0.45 * crouch;
     let fall_w = ((-p.vy_mps - 1.5) / 10.5).clamp(0.0, 1.0) * air;
     let jump_w = ((p.vy_mps + 1.0) / 7.5).clamp(0.0, 1.0) * air;
     let vault_lat = if p.parkour_kind == 2 { brace } else { 0.0 };
     let lean = mix(
         -0.09 - 0.18 * crouch - 0.19 * run - (0.28 + 0.18 * rise) * brace - 0.14 * jump_w
-            + 0.08 * fall_w - 0.20 * land,
+            + 0.08 * fall_w,
         -1.47 + 0.024 * crawl * (phase * 2.).sin(),
         prone,
     );
@@ -327,9 +328,9 @@ fn body_pose(p: BaseMotion) -> Frames {
     // then counter-roll the shoulders on every footfall.
     let upright = (1. - prone) * (1. - crouch) * (1. - brace) * (1. - ads) * (1. - air);
     let travel = moving * upright;
-    let yaw = -0.23 * (1. - prone) + 0.055 * stride + 0.075 * transfer * prone + 0.34 * vault_lat;
+    let yaw = -0.23 * (1. - prone) + 0.055 * stride + 0.075 * transfer * prone + 0.24 * vault_lat;
     let twist = (0.049 + 0.019 * run) * phase.sin();
-    let roll = 0.046 * transfer + 0.055 * stride * prone + 0.54 * vault_lat;
+    let roll = 0.046 * transfer + 0.055 * stride * prone + 0.36 * vault_lat;
     let mut spine = Quat::from_euler(
         EulerRot::YXZ,
         mix(yaw, twist, travel),
@@ -337,36 +338,49 @@ fn body_pose(p: BaseMotion) -> Frames {
         mix(roll, 0.005 * phase.cos(), travel),
     );
     let mut pelvis = Vec3::new(
-        (0.032 + prone * 0.032) * transfer - 0.14 * vault_lat,
+        (0.032 + prone * 0.032) * transfer - 0.08 * vault_lat,
         mix(
-            0.757 - 0.20 * crouch - (0.052 + 0.036 * run) * bounce - 0.16 * brace
-                - 0.15 * land + 0.04 * jump_w,
+            0.757 - 0.20 * crouch - (0.052 + 0.036 * run) * bounce - 0.12 * brace
+                + 0.04 * jump_w,
             0.185 + 0.017 * crawl * phase.sin().powi(2),
             prone,
         ),
-        0.11 * crouch + 0.38 * prone + brace * (0.08 - rise * 0.12) + 0.06 * land,
+        0.11 * crouch + 0.38 * prone + brace * (0.08 - rise * 0.12),
     );
     let crossing = phase.sin().powi(2);
     let elevation = mix(0.731 - 0.029 * crossing, 0.687 + 0.028 * crossing, run);
     pelvis.x = mix(pelvis.x, (0.007 - 0.003 * run) * phase.cos(), travel);
     pelvis.y = mix(pelvis.y, elevation, travel);
+    // Apply weighted landing shock-absorption AFTER locomotion blend so walking/sprinting
+    // landings still visibly compress the knees and dip the torso (matching Java ArticulatedPlayerPose).
+    if land > 0.001 {
+        let comp = land * crouch_room;
+        pelvis.y = (pelvis.y - 0.23 * comp).max(0.42);
+        pelvis.z += 0.075 * comp;
+        spine = spine * Quat::from_rotation_x(-0.30 * comp);
+    }
     if let Some(edge) = p.ledge {
         // Move the torso over the hands before solving the arms. Keeping the
         // shoulders upright here used to force IK to stop short of the block.
         let weight = reach(p);
         let high = ease((edge.y - 0.10) / 0.93);
         let tilt = if p.parkour_kind == 2 {
-            // Lateral speed-vault: roll hips & torso over the vault hand instead of face-planting.
-            Quat::from_euler(EulerRot::YXZ, 0.36, -0.44, 0.52)
+            // Lateral speed-vault: pitch forward smoothly with edge height so pelvis stays
+            // well above the block while rolling athletically over the vault hand.
+            Quat::from_euler(EulerRot::YXZ, 0.24, mix(-1.04, -0.44, high), 0.38)
         } else {
-            Quat::from_rotation_x(mix(-1.22, -0.36, high))
+            Quat::from_rotation_x(mix(-1.14, -0.36, high))
         };
         let neck = Vec3::new(
-            edge.x * 0.78 - if p.parkour_kind == 2 { 0.16 } else { 0.0 },
-            (edge.y + 0.605).clamp(0.58, 1.43),
+            edge.x * 0.78 - if p.parkour_kind == 2 { 0.06 } else { 0.0 },
+            (edge.y + 0.62).clamp(0.62, 1.43),
             edge.z + mix(0.02, 0.245, high),
         );
-        pelvis = pelvis.lerp(neck - tilt * Vec3::Y * 0.75, weight);
+        let mut target_pelvis = neck - tilt * Vec3::Y * 0.75;
+        if target_pelvis.y < 0.36 {
+            target_pelvis.y = 0.36;
+        }
+        pelvis = pelvis.lerp(target_pelvis, weight);
         spine = spine.slerp(tilt, weight);
     }
     let [right, left] = p.steps;
@@ -375,17 +389,28 @@ fn body_pose(p: BaseMotion) -> Frames {
         let lead = if side > 0. { 1. - rise } else { rise };
         let step = Vec3::new(side * 0.13, 0.016, 0.) + stride * (1. - brace) * (1. - air);
         let vault_leg = if p.parkour_kind == 2 {
-            // Sweep legs laterally up & over the 1-block obstacle during speed-vault.
-            Vec3::new(0.28 + side * 0.06, 0.34 + 0.14 * lead, 0.12 - 0.26 * lead) * brace
+            // Sweep legs laterally clear of the 1-block obstacle while keeping left/right
+            // separated and well below hip height so shins never fold into thighs.
+            let max_lift = (pelvis.y - 0.34).clamp(0.04, 0.28);
+            Vec3::new(
+                (0.14 + side * 0.04) * brace,
+                (max_lift * (0.65 + 0.35 * lead)) * brace,
+                (0.18 - 0.24 * lead) * brace,
+            )
         } else {
-            Vec3::new(0., 0.06 + 0.27 * lead, 0.19 - 0.37 * lead) * brace
+            let max_lift = (pelvis.y - 0.36).clamp(0.04, 0.24);
+            Vec3::new(
+                0.,
+                (0.04 + max_lift * lead) * brace,
+                (0.24 - 0.32 * lead) * brace,
+            )
         };
         let air_leg = if side > 0. {
             Vec3::new(0.03 * air, 0.22 * jump_w + 0.14 * fall_w, -0.18 * jump_w - 0.06 * fall_w)
         } else {
             Vec3::new(-0.04 * air, 0.06 * jump_w + 0.24 * fall_w, 0.20 * jump_w + 0.12 * fall_w)
         };
-        let foot = (step + vault_leg + air_leg).lerp(
+        let mut foot = (step + vault_leg + air_leg).lerp(
             Vec3::new(
                 side * (0.18 + 0.11 * tuck),
                 0.145 + 0.055 * tuck,
@@ -393,6 +418,41 @@ fn body_pose(p: BaseMotion) -> Frames {
             ),
             prone,
         );
+        // Prevent anatomical knee hyper-flexion (> ~114 deg) during parkour/mantle/vault:
+        // keep foot strictly below hip and at least 0.41 m from hip so calves never fold into thighs.
+        if prone < 0.25 && brace > 0.01 {
+            let hip_est = pelvis + Vec3::X * (0.125 * side);
+            let mut delta = foot - hip_est;
+            let max_y = -0.22;
+            if delta.y > max_y {
+                delta.y = max_y;
+            }
+            let min_reach = 0.41_f32;
+            let len = delta.length();
+            if len < min_reach {
+                let dir = if len > 1e-4 {
+                    delta / len
+                } else {
+                    Vec3::new(0.0, -0.88, 0.47)
+                };
+                delta = dir * min_reach;
+                if delta.y > max_y {
+                    delta.y = max_y;
+                }
+            }
+            foot = hip_est + delta;
+            if foot.y < 0.016 {
+                foot.y = 0.016;
+                let dy = foot.y - hip_est.y;
+                let need_h = (min_reach * min_reach - dy * dy).max(0.0).sqrt();
+                let cur_h = (foot - hip_est).with_y(0.0);
+                if cur_h.length() < need_h {
+                    let hdir = cur_h.try_normalize().unwrap_or(Vec3::Z);
+                    foot.x = hip_est.x + hdir.x * need_h;
+                    foot.z = hip_est.z + hdir.z * need_h;
+                }
+            }
+        }
         (side, start, stride, foot)
     });
     // Give both planted boots the same pelvis correction. Cap the dip
@@ -432,9 +492,19 @@ fn body_pose(p: BaseMotion) -> Frames {
         spine.slerp(Quat::from_rotation_x(-1.47 * prone), 0.65),
     );
 
+    let pelvis_rot = Quat::from_mat4(&body[4]);
     for (side, start, stride, foot) in legs {
-        let hip = pelvis + Vec3::X * 0.125 * side;
-        let pole = hip + Vec3::NEG_Z.lerp(Vec3::new(side, -0.18, 0.), prone);
+        let hip_offset = if p.parkour_kind == 2 && brace > 0.01 {
+            Vec3::X.lerp(pelvis_rot * Vec3::X, brace) * (0.125 * side)
+        } else {
+            Vec3::X * (0.125 * side)
+        };
+        let hip = pelvis + hip_offset;
+        // Upward-forward pole bias during parkour avoids the dy==0 knee-flip singularity.
+        let pole_dir = Vec3::new(side * 0.14 * brace, 0.40 * brace, -1.0)
+            .normalize_or(Vec3::NEG_Z)
+            .lerp(Vec3::new(side, -0.18, 0.), prone);
+        let pole = hip + pole_dir;
         let leg = supported_limb(hip, foot, pole, 0.147);
         let [a, b, mut c] = limb(leg.root, leg.mid, leg.tip);
         // Pivot on the heel or toe while the boot rolls. Only hand
@@ -443,7 +513,7 @@ fn body_pose(p: BaseMotion) -> Frames {
         let height = 0.109 - 0.026 * p.sprint * (1. - p.crouch);
         let ankle = (stride.y.clamp(0., height) / HALF_SOLE).asin();
         let toe = Quat::from_rotation_x(-ankle * (stride.z / 0.115).clamp(-1., 1.) * travel);
-        let flex = prone.max(brace).max(ease((stride.y - height) / 0.040));
+        let flex = prone.max(brace).max(air).max(ease((stride.y - height) / 0.040));
         c = frame(leg.tip, toe.slerp(Quat::from_mat4(&c), flex));
         if let Some(slice) = body.get_mut(start..start + 3) {
             slice.copy_from_slice(&[a, b, c]);
@@ -472,6 +542,7 @@ fn unarmed(p: BaseMotion, slim: bool) -> Frames {
     let cadence = super::gait::radians_per_block(p.sprint);
     let stride = p.moving * (contact * cadence).clamp(-wave, wave);
     let air_arm = p.airborne.clamp(0.0, 1.0) * (1. - p.prone) * (1. - reach(p));
+    let land_arm = p.landing_01.clamp(0.0, 1.0) * (1. - p.prone) * (1. - reach(p));
     let fall_arm = ((-p.vy_mps - 1.2) / 10.0).clamp(0.0, 1.0) * air_arm;
     let loose =
         p.moving * (1. - p.prone) * (1. - p.crouch) * (1. - p.ads) * (1. - reach(p)) * (1. - air_arm);
@@ -490,13 +561,15 @@ fn unarmed(p: BaseMotion, slim: bool) -> Frames {
         }
         let shoulder = neck + offset;
         let reach_z = (p.steps[i].z / 0.30).clamp(-1., 1.);
-        let bend = 0.13 + run * 0.88 + air_arm * 0.45;
-        let pitch = (0.50 + 0.21 * run) * reach_z - bend * 0.40 + (0.48 + 0.92 * fall_arm) * air_arm;
+        let bend = 0.13 + run * 0.88 + air_arm * 0.45 + land_arm * 0.42;
+        let pitch = (0.50 + 0.21 * run) * reach_z - bend * 0.40
+            + (0.48 + 0.92 * fall_arm) * air_arm
+            + 0.24 * land_arm;
         // A relaxed backswing opens the elbow. The forearm folds forward
         // on recovery without passing through the side of the shirt.
-        let upper = mix(-0.085 + 0.30 * swing, -0.48 + 0.525 * swing, run);
-        let lower = mix(0.145 + 0.34 * swing, 0.695 + 0.64 * swing, run);
-        let air_flare = (0.28 + 0.48 * fall_arm) * air_arm * (1. - presented);
+        let upper = mix(-0.085 + 0.30 * swing, -0.48 + 0.525 * swing, run) + 0.22 * land_arm;
+        let lower = mix(0.145 + 0.34 * swing, 0.695 + 0.64 * swing, run) + 0.40 * land_arm;
+        let air_flare = ((0.28 + 0.48 * fall_arm) * air_arm + 0.20 * land_arm) * (1. - presented);
         let segment = |angle, flare| {
             Quat::from_rotation_z((flare * swing_arm + air_flare) * side)
                 * Quat::from_rotation_x(angle)
@@ -1668,5 +1741,71 @@ mod tests {
         );
         check_segments(&jumping, 0.0);
         check_segments(&falling, 0.0);
+    }
+
+    #[test]
+    fn parkour_legs_never_fold_or_cross_and_landing_compresses_while_moving() {
+        for kind in [1u8, 2, 3] {
+            for step in 0..=20 {
+                let t = step as f32 / 20.0;
+                for ey in [1.15_f32, 0.70, 0.35, 0.10, -0.02] {
+                    let motion = BaseMotion {
+                        climbing: true,
+                        parkour_kind: kind,
+                        progress: t,
+                        ledge: Some(Vec3::new(0.0, ey, -0.43)),
+                        moving: 1.0,
+                        ..Default::default()
+                    };
+                    let body = motion.solve(None);
+                    check_segments(&body, t);
+                    assert!(
+                        body[4].w_axis.y >= 0.34,
+                        "kind={kind} t={t} ey={ey} pelvis sank: {}",
+                        body[4].w_axis.y
+                    );
+                    for leg_start in [11usize, 14] {
+                        let hip = body[leg_start].w_axis.truncate();
+                        let knee = body[leg_start + 1].w_axis.truncate();
+                        let foot = body[leg_start + 2].w_axis.truncate();
+                        let u = (knee - hip).normalize();
+                        let v = (foot - knee).normalize();
+                        let flex_deg = u.dot(v).clamp(-1.0, 1.0).acos().to_degrees();
+                        assert!(
+                            flex_deg <= 122.0,
+                            "kind={kind} t={t} ey={ey} leg={leg_start} over-folded: {flex_deg:.1} deg"
+                        );
+                    }
+                    assert!(
+                        body[12].w_axis.x > body[15].w_axis.x - 0.03,
+                        "kind={kind} t={t} ey={ey} knees crossed: R={} L={}",
+                        body[12].w_axis.x,
+                        body[15].w_axis.x
+                    );
+                }
+            }
+        }
+        // Moving landing must visibly drop pelvis even at full running speed (moving = 1.0)!
+        let run_flat = BaseMotion {
+            moving: 1.0,
+            sprint: 1.0,
+            phase: 0.7,
+            ..Default::default()
+        }
+        .solve(None);
+        let run_land = BaseMotion {
+            moving: 1.0,
+            sprint: 1.0,
+            phase: 0.7,
+            landing_01: 0.85,
+            airborne: 0.4,
+            ..Default::default()
+        }
+        .solve(None);
+        let drop = run_flat[4].w_axis.y - run_land[4].w_axis.y;
+        assert!(
+            drop >= 0.16,
+            "moving landing squat too weak: pelvis drop={drop:.3}m"
+        );
     }
 }

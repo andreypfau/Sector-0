@@ -113,7 +113,8 @@ pub(super) fn shift_core(body: &mut Frames, offset: Vec3, prone: f32) {
     {
         let hip = a.w_axis.truncate();
         let foot = c.w_axis.truncate() + offset * prone.clamp(0., 1.);
-        let adjusted = bend(hip + offset, foot, b.w_axis.truncate() - hip);
+        let knee_pole = (b.w_axis.truncate() - hip) + Vec3::NEG_Z * (0.25 * (1.0 - prone.clamp(0., 1.)));
+        let adjusted = bend(hip + offset, foot, knee_pole);
         let [upper, joint, _] = limb(adjusted.root, adjusted.mid, adjusted.tip);
         *a = upper;
         *b = joint;

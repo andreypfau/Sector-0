@@ -589,6 +589,10 @@ pub fn poll_infantry_controls(
         inf.ads_held = false;
         inf.ads_progress_01 = 0.0;
         inf.hold_breath_active = false;
+        inf.pending_bolt_cycle_delay_s = 0.0;
+        inf.bolt_cycle_elapsed_s = None;
+        inf.pending_bolt_casing_eject = false;
+        inf.land_anim_s = None;
         inf.parkour = None;
         inf.roll = None;
         inf.roll_facing = None;
@@ -646,11 +650,20 @@ pub fn poll_infantry_controls(
     inf.fire_anim_s = (inf.fire_anim_s + dt).min(5.0);
     inf.punch_swing_s = (inf.punch_swing_s - dt).max(0.0);
     inf.fov_punch_deg *= (-16.0 * dt).exp();
+    inf.landing_sound_cd_s = (inf.landing_sound_cd_s - dt).max(0.0);
+    if let Some((heavy, mut elapsed)) = inf.land_anim_s {
+        elapsed += dt;
+        let max_dur = if heavy { 0.36 } else { 0.28 };
+        inf.land_anim_s = (elapsed < max_dur).then_some((heavy, elapsed));
+    }
     if let Some(ref ws) = active_ws {
         if ws.weapon_id != inf.last_weapon_id {
             let had_prev = !inf.last_weapon_id.is_empty();
             inf.last_reload_state = 0;
             inf.reload_elapsed_s = 0.;
+            inf.pending_bolt_cycle_delay_s = 0.0;
+            inf.bolt_cycle_elapsed_s = None;
+            inf.pending_bolt_casing_eject = false;
             inf.last_weapon_id = ws.weapon_id.clone();
             inf.reset_sway = true;
             inf.stow_remaining_s = if had_prev { 0.19 } else { 0.0 };
@@ -676,6 +689,8 @@ pub fn poll_infantry_controls(
         }
         let previous = inf.reload_elapsed_s;
         if ws.reload_state != 0 {
+            inf.pending_bolt_cycle_delay_s = 0.0;
+            inf.bolt_cycle_elapsed_s = None;
             if inf.last_reload_state != ws.reload_state {
                 inf.reload_elapsed_s = 0.0;
                 inf.reload_is_empty = ws.reload_state == 2;
@@ -707,6 +722,7 @@ pub fn poll_infantry_controls(
                 -1.
             };
             let pistol = catalog.is_pistol(&ws.weapon_id);
+            let bolt_action = catalog.is_bolt_action(&ws.weapon_id);
             for (at, name) in cues {
                 if *at <= from || *at > inf.reload_elapsed_s {
                     continue;
@@ -720,6 +736,8 @@ pub fn poll_infantry_controls(
                     "mag_slap" if pistol => "weapon/pistol_mag_slap.ogg",
                     "bolt_back" if pistol => "weapon/pistol_slide_pull.ogg",
                     "bolt_forward" if pistol => "weapon/pistol_slide_release.ogg",
+                    "bolt_back" if bolt_action => "weapon/awm_bolt_back.ogg",
+                    "bolt_forward" | "bolt_close" if bolt_action => "weapon/awm_bolt_close.ogg",
                     "bolt_back" => "weapon/ak_bolt_rack.ogg",
                     "bolt_forward" | "bolt_close" => "weapon/bolt_clack.ogg",
                     _ => continue,
@@ -756,10 +774,55 @@ pub fn poll_infantry_controls(
             }
         }
         inf.last_reload_state = ws.reload_state;
+
+        // Manual bolt-action cycling timeline (e.g. AWM-338: 0.22 s recoil -> 1.28 s bolt_cycle + foley + brass eject).
+        if inf.pending_bolt_cycle_delay_s > 0.0 {
+            inf.pending_bolt_cycle_delay_s = (inf.pending_bolt_cycle_delay_s - dt).max(0.0);
+            if inf.pending_bolt_cycle_delay_s <= 0.0
+                && catalog.is_bolt_action(&ws.weapon_id)
+                && ws.reload_state == 0
+                && !inf.customize_open
+            {
+                inf.bolt_cycle_elapsed_s = Some(0.0);
+            }
+        }
+        if let Some(prev_bt) = inf.bolt_cycle_elapsed_s {
+            if !catalog.is_bolt_action(&ws.weapon_id) || ws.reload_state != 0 {
+                inf.bolt_cycle_elapsed_s = None;
+            } else {
+                let next_bt = prev_bt + dt;
+                let dur = catalog.bolt_cycle_duration(&ws.weapon_id);
+                let from = if prev_bt <= 0.0 { -1.0 } else { prev_bt };
+                if let Some((_, bc_cues)) = catalog.bolt_cycle_clips.get(&ws.weapon_id) {
+                    for (at, name) in bc_cues {
+                        if *at > from && *at <= next_bt {
+                            match name.as_str() {
+                                "bolt_back" => {
+                                    inf.pending_bolt_casing_eject = true;
+                                    sound_requests.write(PlaySoundRequest {
+                                        relative_path: "weapon/awm_bolt_back.ogg".to_owned(),
+                                    });
+                                }
+                                "bolt_close" | "bolt_forward" => {
+                                    sound_requests.write(PlaySoundRequest {
+                                        relative_path: "weapon/awm_bolt_close.ogg".to_owned(),
+                                    });
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                inf.bolt_cycle_elapsed_s = (next_bt < dur).then_some(next_bt);
+            }
+        }
     } else {
         inf.last_weapon_id.clear();
         inf.last_reload_state = 0;
         inf.reload_elapsed_s = 0.0;
+        inf.pending_bolt_cycle_delay_s = 0.0;
+        inf.bolt_cycle_elapsed_s = None;
+        inf.pending_bolt_casing_eject = false;
     }
 
     if let Some(q_tac) = inf.qa.force_tactical_mode {
@@ -1019,6 +1082,38 @@ pub fn poll_infantry_controls(
             KeyCode::KeyQ,
             KeyCode::Space,
         ]);
+    inf.syringe_held_id = item
+        .and_then(|(_, _, id)| {
+            matches!(id, "adrenaline_syringe" | "morphine_syringe").then(|| id.to_owned())
+        });
+    if inf.syringe_held_id.is_some()
+        && world.medical.held.is_none()
+        && focused
+        && !modal
+        && !inf.med_inspect_open
+    {
+        let step_down = keys.any_just_pressed([
+            KeyCode::ArrowLeft,
+            KeyCode::BracketLeft,
+            KeyCode::Minus,
+        ]);
+        let step_up = keys.any_just_pressed([
+            KeyCode::ArrowRight,
+            KeyCode::BracketRight,
+            KeyCode::Equal,
+        ]);
+        let prev = inf.syringe_dose_units;
+        if step_down {
+            inf.syringe_dose_units = inf.syringe_dose_units.saturating_sub(25).max(25);
+        } else if step_up {
+            inf.syringe_dose_units = inf.syringe_dose_units.saturating_add(25).min(100);
+        }
+        if inf.syringe_dose_units != prev {
+            sound_requests.write(PlaySoundRequest {
+                relative_path: "weapon/fire_selector_click.ogg".to_owned(),
+            });
+        }
+    }
     if let Some(mut request) = world.medical.poll(
         dt,
         buttons.just_pressed(MouseButton::Right),
@@ -1027,8 +1122,16 @@ pub fn poll_infantry_controls(
         item,
         target,
     ) {
-        if request.action == 0 && inf.med_zone_explicit {
-            request.zone = Some(body_zone_by_index(inf.med_selected_zone));
+        if request.action == 0 {
+            if inf.med_zone_explicit {
+                request.zone = Some(body_zone_by_index(inf.med_selected_zone));
+            }
+            if matches!(
+                request.item_id.as_str(),
+                "adrenaline_syringe" | "morphine_syringe"
+            ) {
+                request.pulse = u16::from(inf.syringe_dose_units.clamp(25, 100));
+            }
         }
         if request.action == 2
             && let Some(pid) = local_id
@@ -1070,6 +1173,7 @@ pub fn poll_infantry_controls(
                     .is_none_or(|mode| *mode == CameraMode::FirstPerson)
         })
         .map(|(tf, _)| [tf.rotation.yaw(), tf.rotation.pitch()]);
+    look_lag.compensate_recoil(std::mem::take(&mut inf.recoil_look_delta_deg));
     let [yaw_lag, pitch_lag] = look_lag.update(look, time.delta_secs());
     inf.sway_lag_yaw_deg = yaw_lag;
     inf.sway_lag_pitch_deg = pitch_lag;
@@ -1093,8 +1197,9 @@ pub fn poll_infantry_controls(
         |((ptf, _), (prev, sprint))| {
             let delta = Vec3::from_array((ptf.translation - **prev).as_vec3().to_array());
             let v = delta / world.fixed.timestep().as_secs_f32().max(0.001);
+            let horiz_sq = v.x * v.x + v.z * v.z;
             (
-                if v.is_finite() && v.length_squared() < 400. {
+                if v.is_finite() && horiz_sq < 400. && v.y.abs() < 60. {
                     v
                 } else {
                     Vec3::ZERO
@@ -1130,22 +1235,84 @@ pub fn poll_infantry_controls(
     inf.strafe_lean_deg += (target_lean - inf.strafe_lean_deg) * (1.0 - (-10.0 * dt).exp());
 
     let on_ground_now = player_info.is_none_or(|(_, g)| g);
-    let vy_now = velocity.y.clamp(-30.0, 20.0);
-    if !inf.was_on_ground && on_ground_now && inf.vy_mps < -2.2 {
-        let impact = ((-inf.vy_mps - 2.0) / 11.0).clamp(0.18, 1.0);
-        inf.landing_dip_vel -= impact * 1.45;
-        inf.landing_pulse_01 = inf.landing_pulse_01.max(impact);
+    let vy_now = velocity.y.clamp(-40.0, 20.0);
+    if inf.was_on_ground && !on_ground_now {
+        // Jump takeoff: reset air fall tracker and add subtle upward camera lift + weapon inertia.
+        inf.peak_air_fall_mps = 0.0;
+        inf.air_time_s = 0.0;
+        if vy_now > 1.8 {
+            let jump_scale = (vy_now / 8.5).clamp(0.35, 1.15);
+            inf.landing_dip_vel -= 0.28 * jump_scale;
+            inf.cam_pitch_kick_vel -= 15.0 * jump_scale;
+        }
+    }
+    if !on_ground_now {
+        inf.air_time_s = (inf.air_time_s + dt).min(10.0);
+        if vy_now < 0.0 {
+            inf.peak_air_fall_mps = inf.peak_air_fall_mps.max(-vy_now);
+        }
+    } else if !inf.was_on_ground {
+        // Use peak air fall speed + air time so 20 Hz touchdown ticks and 1-block hops
+        // always trigger weighty 1P + 3P landing shock absorption (matching Java WeaponProceduralPhysics).
+        let fall_speed = inf.peak_air_fall_mps.max((-inf.vy_mps).max(0.0));
+        if fall_speed > 1.4 || inf.air_time_s > 0.16 {
+            let visual_speed = fall_speed.max(inf.air_time_s * 5.2);
+            let impact = ((visual_speed - 1.2) / 9.5).clamp(0.28, 1.0);
+            inf.vertical_lag_m *= 0.20;
+            inf.landing_dip_m = (inf.landing_dip_m - 0.018 * impact).clamp(-0.18, 0.05);
+            inf.landing_dip_vel -= 1.35 * impact;
+            inf.cam_pitch_kick_deg = (inf.cam_pitch_kick_deg + 0.85 * impact).clamp(-3.5, 6.0);
+            inf.cam_pitch_kick_vel += 32.0 * impact;
+            inf.landing_body_comp_01 = inf.landing_body_comp_01.max((impact * 0.62).min(1.0));
+            inf.landing_body_comp_vel = inf.landing_body_comp_vel.max(6.2 * impact);
+            inf.landing_pulse_01 = inf.landing_pulse_01.max(impact);
+            inf.land_anim_s = Some((fall_speed >= 6.5, 0.0));
+            if fall_speed >= 5.2 && inf.landing_sound_cd_s <= 0.0 {
+                inf.landing_sound_cd_s = 0.65;
+                let idx = ((inf.breath_phase_s * 17.0) as usize) % 3;
+                let sfx = [
+                    "player/land_heavy_1.ogg",
+                    "player/land_heavy_2.ogg",
+                    "player/land_heavy_3.ogg",
+                ][idx];
+                sound_requests.write(PlaySoundRequest {
+                    relative_path: sfx.to_owned(),
+                });
+            }
+        }
+        inf.peak_air_fall_mps = 0.0;
+        inf.air_time_s = 0.0;
     }
     inf.was_on_ground = on_ground_now;
     inf.vy_mps = vy_now;
-    inf.air_blend_01 += (f32::from(!on_ground_now) - inf.air_blend_01) * (1.0 - (-16.0 * dt).exp());
+    let air_rate = if on_ground_now { 28.0 } else { 16.0 };
+    inf.air_blend_01 += (f32::from(!on_ground_now) - inf.air_blend_01) * (1.0 - (-air_rate * dt).exp());
     inf.landing_pulse_01 *= (-7.5 * dt).exp();
-    // Critically damped landing dip spring for camera + 1P hands/weapons.
-    let k_land = 135.0_f32;
-    let c_land = 21.0_f32;
-    let acc = -k_land * inf.landing_dip_m - c_land * inf.landing_dip_vel;
-    inf.landing_dip_vel += acc * dt;
-    inf.landing_dip_m = (inf.landing_dip_m + inf.landing_dip_vel * dt).clamp(-0.15, 0.05);
+    // Substepped critically-damped landing springs (1P camera/hand dip, camera nod, and 3P squat compression)
+    // so 30 FPS and 144 FPS produce identical athletic shock absorption.
+    let mut rem_s = dt.min(0.1);
+    while rem_s > 0.0 {
+        let sub = rem_s.min(0.01);
+        let w_dip = 16.5_f32;
+        let acc_dip = -(w_dip * w_dip) * inf.landing_dip_m - 2.0 * 0.88 * w_dip * inf.landing_dip_vel;
+        inf.landing_dip_vel += acc_dip * sub;
+        inf.landing_dip_m = (inf.landing_dip_m + inf.landing_dip_vel * sub).clamp(-0.18, 0.05);
+
+        let w_cam = 16.5_f32;
+        let acc_cam = -(w_cam * w_cam) * inf.cam_pitch_kick_deg - 2.0 * 0.90 * w_cam * inf.cam_pitch_kick_vel;
+        inf.cam_pitch_kick_vel += acc_cam * sub;
+        inf.cam_pitch_kick_deg = (inf.cam_pitch_kick_deg + inf.cam_pitch_kick_vel * sub).clamp(-3.5, 6.0);
+
+        let w_body = 13.5_f32;
+        let acc_body = -(w_body * w_body) * inf.landing_body_comp_01 - 2.0 * 0.96 * w_body * inf.landing_body_comp_vel;
+        inf.landing_body_comp_vel += acc_body * sub;
+        inf.landing_body_comp_01 = (inf.landing_body_comp_01 + inf.landing_body_comp_vel * sub).clamp(0.0, 1.0);
+        if inf.landing_body_comp_01 < 1e-3 && inf.landing_body_comp_vel.abs() < 1e-2 {
+            inf.landing_body_comp_01 = 0.0;
+            inf.landing_body_comp_vel = 0.0;
+        }
+        rem_s -= sub;
+    }
 
     let target_vlag = (-vy_now * 0.0075).clamp(-0.055, 0.055);
     inf.vertical_lag_m += (target_vlag - inf.vertical_lag_m) * (1.0 - (-12.0 * dt).exp());
@@ -1193,12 +1360,21 @@ pub fn poll_infantry_controls(
 
     // ADS interpolation (QA force_ads overrides RMB).
     let reloading = active_ws.as_ref().is_some_and(|w| w.reload_state != 0);
+    let bolt_cycling_break_scope = active_ws.as_ref().is_some_and(|ws| {
+        let mag = catalog
+            .attachment_def(&ws.equipped_attachments[0])
+            .is_some_and(|a| a.magnification > 1.5);
+        mag && inf
+            .bolt_cycle_elapsed_s
+            .is_some_and(|t| t < catalog.bolt_cycle_duration(&ws.weapon_id) - 0.24)
+    });
     let want_ads = if let Some(forced) = inf.qa.force_ads {
         forced && active_ws.is_some()
     } else {
         interactive
             && active_ws.is_some()
             && !reloading
+            && !bolt_cycling_break_scope
             && !is_obstruction_fire_blocked(inf.obstruction_01)
             && inf.parkour.is_none()
             && inf.roll.is_none()
@@ -1635,7 +1811,7 @@ pub fn poll_infantry_controls(
             inf.grenade_underhand = underhand;
             inf.grenade_held_id = None;
             inf.grenade_slot = None;
-            inf.grenade_throw_anim_s = 0.34;
+            inf.grenade_throw_anim_s = 0.42;
         }
 
         // Weapon actions when holding a firearm.
@@ -1750,11 +1926,19 @@ pub fn poll_infantry_controls(
             } else {
                 buttons.just_pressed(MouseButton::Left)
             };
+            let server_crawling = world
+                .joined
+                .iter()
+                .next()
+                .and_then(|j| u32::try_from(j.player_id).ok())
+                .and_then(|pid| world_state.player_stances.get(&pid))
+                .is_some_and(|s| s.crawling);
             if trigger_fire
                 && inf.fire_cooldown_s <= 0.0
                 && inf.stow_remaining_s <= 0.0
                 && inf.draw_elapsed_s >= 0.70
                 && !reloading
+                && !server_crawling
                 && !is_obstruction_fire_blocked(inf.obstruction_01)
                 && let Some((ptf, _)) = player_info
             {
@@ -1795,6 +1979,12 @@ pub fn poll_infantry_controls(
                     let suppressed = !ws.equipped_attachments[1].is_empty()
                         && ws.equipped_attachments[1].contains("supp");
                     inf.trigger_recoil_kick_ex(&ws.weapon_id, &catalog, 1.0, suppressed);
+                    if catalog.is_bolt_action(&ws.weapon_id)
+                        && (ws.mag_count > 0 || ws.chamber_ammo_id != 0)
+                    {
+                        inf.pending_bolt_cycle_delay_s = 0.22;
+                        inf.bolt_cycle_elapsed_s = None;
+                    }
                 }
             }
         }
@@ -1821,6 +2011,8 @@ pub fn poll_infantry_controls(
         || inf.stow_remaining_s > 0.0
         || inf.draw_elapsed_s < 0.70
         || inf.inspect_elapsed_s.is_some()
+        || inf.bolt_cycle_elapsed_s.is_some()
+        || inf.pending_bolt_cycle_delay_s > 0.0
         || inf.fire_anim_s < 0.32
         || (interactive && buttons.pressed(MouseButton::Left));
     inf.blend_carry(action, dt);
@@ -1862,6 +2054,7 @@ pub fn sync_infantry_visuals_and_fx(
     mut vfx: ResMut<Sector0VfxPool>,
     mut render_cfg: ResMut<Sector0RenderConfig>,
     mut hud_vis: Option<ResMut<HudVisibility>>,
+    live_muzzle: Option<Res<crate::render::viewmodel_pass::LiveMuzzlePoseShare>>,
     mut hid_crosshair: Local<bool>,
     mut owned_nvg: Local<bool>,
 ) {
@@ -1880,28 +2073,40 @@ pub fn sync_infantry_visuals_and_fx(
     let first_person = camera
         .as_deref()
         .is_none_or(|m| *m == CameraMode::FirstPerson);
+    let active_ws = active_weapon_state(&world_state, &inf);
     if let Some(vis) = hud_vis.as_mut() {
         let hide = inf.med_inspect_open
-            || (first_person && inf.ads_progress_01 > 0.35)
+            || (first_person && (active_ws.is_some() || inf.ads_progress_01 > 0.35))
             || local_id.is_some_and(|id| world_state.medical_pose(id).is_some());
         let mut next = **vis;
         update_crosshair(&mut next, &mut hid_crosshair, hide);
         vis.set_if_neq(next);
     }
 
+    let live_muzzle_pose = if first_person {
+        live_muzzle
+            .as_deref()
+            .and_then(|s| s.0.read().ok().and_then(|g| *g))
+    } else {
+        None
+    };
+
     // 1. Tactical flashlight spotlight -> Slice 1 Shadow Atlas + volumetric beam!
-    let active_ws = active_weapon_state(&world_state, &inf);
+    // In 1P, `patch_flashlight_to_live_muzzle` also updates this spotlight in RenderApp
+    // with zero frame lag straight from the animated muzzle/tactical-rail bone.
     if active_ws.is_some()
         && tactical_has_flashlight(inf.tactical_mode)
         && let Some(ptf) = player_q.iter().next()
     {
-        let dir = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch()).normalize_or_zero();
-        let eye = DVec3::new(
-            ptf.translation.x,
-            ptf.translation.y + 1.62 + f64::from(inf.smooth_eye_offset_m),
-            ptf.translation.z,
-        );
-        let origin = eye + (dir * 0.45).as_dvec3();
+        let (origin, dir) = live_muzzle_pose.unwrap_or_else(|| {
+            let dir = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch()).normalize_or_zero();
+            let eye = DVec3::new(
+                ptf.translation.x,
+                ptf.translation.y + 1.62 + f64::from(inf.smooth_eye_offset_m),
+                ptf.translation.z,
+            );
+            (eye + (dir * 0.45).as_dvec3(), dir)
+        });
         let is_ir = inf.tactical_mode == TacticalMode::IrFlood;
         let visible = !is_ir || inf.infantry_nvg_active;
         if visible {
@@ -1930,7 +2135,7 @@ pub fn sync_infantry_visuals_and_fx(
         lights.infantry_flashlight = None;
     }
 
-    // 1b. Tactical Laser beam & impact dot (visible green/red or NVG-only IR laser).
+    // 1b. Tactical Laser beam & impact dot (anchored to live animated weapon muzzle!).
     let has_vis_laser = matches!(
         inf.tactical_mode,
         TacticalMode::LaserVis | TacticalMode::FlashlightLaser
@@ -1941,19 +2146,22 @@ pub fn sync_infantry_visuals_and_fx(
         && (has_vis_laser || has_ir_laser)
         && let Some(ptf) = player_q.iter().next()
     {
-        let dir = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch()).normalize_or_zero();
-        let eye = DVec3::new(
-            ptf.translation.x,
-            ptf.translation.y + 1.62 + f64::from(inf.smooth_eye_offset_m),
-            ptf.translation.z,
-        );
+        let (origin, dir) = live_muzzle_pose.unwrap_or_else(|| {
+            let dir = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch()).normalize_or_zero();
+            let eye = DVec3::new(
+                ptf.translation.x,
+                ptf.translation.y + 1.62 + f64::from(inf.smooth_eye_offset_m),
+                ptf.translation.z,
+            );
+            (eye + (dir * 0.4).as_dvec3(), dir)
+        });
         let max_len = 120.0_f32;
         let hit_pos = if let (Some(cols), Some(blks)) = (columns.as_deref(), blocks.as_deref()) {
-            raycast_solid_voxels(eye + (dir * 0.4).as_dvec3(), dir, max_len, cols, blks)
+            raycast_solid_voxels(origin, dir, max_len, cols, blks)
         } else {
             None
         };
-        let end = hit_pos.unwrap_or(eye + (dir * max_len).as_dvec3());
+        let end = hit_pos.unwrap_or(origin + (dir * max_len).as_dvec3());
         let laser_col = if has_ir_laser {
             [1.6, 5.2, 2.0]
         } else {
@@ -1977,8 +2185,8 @@ pub fn sync_infantry_visuals_and_fx(
             soft_fade: 0.1,
         });
         for step_m in [2.5_f32, 6.0, 12.0] {
-            let p = eye + (dir * step_m).as_dvec3();
-            if p.distance_squared(eye) < end.distance_squared(eye) {
+            let p = origin + (dir * step_m).as_dvec3();
+            if p.distance_squared(origin) < end.distance_squared(origin) {
                 vfx.push(Particle {
                     pos_world: [p.x, p.y, p.z],
                     vel: [0.0; 3],
@@ -2160,27 +2368,77 @@ pub fn handle_infantry_server_events(
                         );
                     } else {
                         if let Some(hole_col) = impact_decal(imp.material_class) {
-                            let is_metal = imp.material_class
-                                == sector0_weapons::VoxelMaterialClass::MetalArmor.wire_tag();
-                            let seed = ((imp.pos[0] * 13.7 + imp.pos[1] * 7.3 + imp.pos[2] * 19.1)
-                                .sin()
-                                .abs()
-                                * 31.0) as f32;
-                            decals.push(DecalEntry {
-                                pos_world: imp.pos,
-                                yaw_rad: (imp.pos[0] * 2.3 + imp.pos[2] * 3.7) as f32,
-                                normal: imp.normal,
-                                half_extents: [0.095, 0.095, 0.095],
-                                kind: if is_metal {
-                                    DecalKind::ArmorHitDecal
-                                } else {
-                                    DecalKind::BulletHole
-                                },
-                                color: hole_col,
-                                alpha: 0.90,
-                                seed,
-                                support_block: None,
-                            });
+                            let near_solid = columns
+                                .as_deref()
+                                .zip(blocks.as_deref())
+                                .is_none_or(|(cols, blks)| {
+                                    let probe = DVec3::from_array(imp.pos)
+                                        - n.as_dvec3() * 0.14;
+                                    is_solid_voxel(
+                                        cols,
+                                        blks,
+                                        probe.x.floor() as i32,
+                                        probe.y.floor() as i32,
+                                        probe.z.floor() as i32,
+                                    )
+                                });
+                            if near_solid {
+                                let is_metal = imp.material_class
+                                    == sector0_weapons::VoxelMaterialClass::MetalArmor.wire_tag();
+                                let seed = ((imp.pos[0] * 13.7
+                                    + imp.pos[1] * 7.3
+                                    + imp.pos[2] * 19.1)
+                                    .sin()
+                                    .abs()
+                                    * 31.0) as f32;
+                                decals.push(DecalEntry {
+                                    pos_world: imp.pos,
+                                    yaw_rad: (imp.pos[0] * 2.3 + imp.pos[2] * 3.7) as f32,
+                                    normal: imp.normal,
+                                    half_extents: [0.095, 0.095, 0.095],
+                                    kind: if is_metal {
+                                        DecalKind::ArmorHitDecal
+                                    } else {
+                                        DecalKind::BulletHole
+                                    },
+                                    color: hole_col,
+                                    alpha: 0.90,
+                                    seed,
+                                    support_block: None,
+                                });
+                            }
+                        }
+                        if imp.material_class == 8
+                            && let Some((cols, blks)) = columns.as_deref().zip(blocks.as_deref())
+                        {
+                            // Ground blood splatter directly beneath flesh impacts.
+                            let bx = imp.pos[0].floor() as i32;
+                            let bz = imp.pos[2].floor() as i32;
+                            let start_y = imp.pos[1].floor() as i32;
+                            for dy in 0..=2 {
+                                let by = start_y - dy;
+                                if is_solid_voxel(cols, blks, bx, by, bz)
+                                    && !is_solid_voxel(cols, blks, bx, by + 1, bz)
+                                {
+                                    let seed = ((imp.pos[0] * 11.3 + imp.pos[2] * 17.9)
+                                        .sin()
+                                        .abs()
+                                        * 31.0) as f32;
+                                    let r = 0.12 + (seed % 4.0) * 0.025;
+                                    decals.push(DecalEntry {
+                                        pos_world: [imp.pos[0], f64::from(by + 1) + 0.006, imp.pos[2]],
+                                        yaw_rad: seed * 1.7,
+                                        normal: [0.0, 1.0, 0.0],
+                                        half_extents: [r, 0.06, r * 1.25],
+                                        kind: DecalKind::BloodDecal,
+                                        color: [0.24, 0.008, 0.012],
+                                        alpha: 0.84,
+                                        seed,
+                                        support_block: Some([bx, by, bz].into()),
+                                    });
+                                    break;
+                                }
+                            }
                         }
                         spawn_material_impact_vfx(&mut vfx, imp.pos, n, imp.material_class);
                     }
@@ -2202,32 +2460,133 @@ pub fn handle_infantry_server_events(
                     }
                 }
             }
+            ServerMessage::ArmorImpactEvent(ai) if ai.pos.iter().all(|v| v.is_finite()) => {
+                // Restrained, realistic helmet/plate hit sparks & ceramic/aramid dust (no huge fireworks).
+                let n = Vec3::from_array(ai.normal).normalize_or(Vec3::Y);
+                let up_ref = if n.y.abs() > 0.92 { Vec3::X } else { Vec3::Y };
+                let t1 = n.cross(up_ref).normalize_or(Vec3::X);
+                let t2 = n.cross(t1).normalize_or(Vec3::Z);
+                let spark_count: usize = if ai.outcome == 2 {
+                    5 // grazing steel/helmet ricochet
+                } else if ai.material == 3 {
+                    4 // steel plate stop/pen
+                } else if ai.material == 2 {
+                    2 // ceramic plate chip
+                } else {
+                    0 // soft aramid/UHMWPE
+                };
+                for i in 0..spark_count {
+                    let a = (i as f32) * 2.15 + 0.35;
+                    let spread = (t1 * a.cos() + t2 * a.sin()) * (0.38 + (i % 2) as f32 * 0.20);
+                    let vel = (n * 2.1 + spread * 1.65 + Vec3::Y * 0.45) * 1.15;
+                    vfx.push(Particle {
+                        pos_world: ai.pos,
+                        vel: vel.to_array(),
+                        size: 0.024,
+                        grow_rate: 0.0,
+                        color_hdr: [3.6, 2.1, 0.68],
+                        alpha: 0.92,
+                        kind: ParticleKind::Spark,
+                        rot_rad: a,
+                        gravity: 9.8,
+                        drag: 1.2,
+                        age: 0.0,
+                        lifetime: 0.13 + (i % 3) as f32 * 0.03,
+                        soft_fade: 0.15,
+                    });
+                }
+                let dust_count = if ai.material == 2 { 3 } else { 2 };
+                let dust_col = if ai.material == 2 {
+                    [0.64, 0.62, 0.58]
+                } else {
+                    [0.44, 0.45, 0.47]
+                };
+                for i in 0..dust_count {
+                    let a = (i as f32) * 2.4;
+                    let vel = n * 0.65 + (t1 * a.cos() + t2 * a.sin()) * 0.45 + Vec3::Y * 0.2;
+                    vfx.push(Particle {
+                        pos_world: ai.pos,
+                        vel: vel.to_array(),
+                        size: 0.065,
+                        grow_rate: 0.24,
+                        color_hdr: dust_col,
+                        alpha: 0.42,
+                        kind: ParticleKind::Smoke,
+                        rot_rad: a,
+                        gravity: 0.2,
+                        drag: 2.8,
+                        age: 0.0,
+                        lifetime: 0.32,
+                        soft_fade: 0.45,
+                    });
+                }
+                if ai.body_zone == 0
+                    && joined
+                        .iter()
+                        .any(|j| u32::try_from(j.player_id).ok() == Some(ai.target_entity_id))
+                {
+                    inf.flinch_pitch_deg += 2.2;
+                    inf.flinch_roll_deg += 2.8 * if n.x >= 0.0 { 1.0 } else { -1.0 };
+                }
+            }
             ServerMessage::WeaponBulletBounce(bounce) => {
                 if bounce.pos.iter().all(|v| v.is_finite()) {
                     let n = Vec3::from_array(bounce.normal).normalize_or(Vec3::Y);
                     let out_dir = Vec3::from_array(bounce.new_vel).normalize_or(n);
-                    for i in 0..8 {
+                    let near_solid = columns
+                        .as_deref()
+                        .zip(blocks.as_deref())
+                        .is_none_or(|(cols, blks)| {
+                            let probe = DVec3::from_array(bounce.pos) - n.as_dvec3() * 0.14;
+                            is_solid_voxel(
+                                cols,
+                                blks,
+                                probe.x.floor() as i32,
+                                probe.y.floor() as i32,
+                                probe.z.floor() as i32,
+                            )
+                        });
+                    if near_solid {
+                        let seed = ((bounce.pos[0] * 13.7 + bounce.pos[2] * 19.1).sin().abs() * 31.0)
+                            as f32;
+                        decals.push(DecalEntry {
+                            pos_world: bounce.pos,
+                            yaw_rad: (bounce.pos[0] * 2.3 + bounce.pos[2] * 3.7) as f32,
+                            normal: bounce.normal,
+                            half_extents: [0.09, 0.09, 0.09],
+                            kind: DecalKind::BulletHole,
+                            color: [0.10, 0.10, 0.11],
+                            alpha: 0.85,
+                            seed,
+                            support_block: None,
+                        });
+                    }
+                    for i in 0..10 {
                         let spread = Vec3::new(
-                            ((i as f32 * 2.1).sin()) * 0.55,
-                            0.25 + (i as f32 * 0.09),
-                            ((i as f32 * 2.9).cos()) * 0.55,
+                            vfx.rand_signed() * 0.65,
+                            0.20 + vfx.next_rand() * 0.85,
+                            vfx.rand_signed() * 0.65,
                         );
-                        let vel = (out_dir * 3.8 + n * 1.5 + spread) * 1.6;
-                        vfx.push(Particle {
+                        let vel =
+                            (out_dir * (3.2 + vfx.next_rand() * 2.6) + n * 1.4 + spread) * 1.45;
+                        let size = 0.042 + vfx.next_rand() * 0.025;
+                        let lifetime = 0.18 + vfx.next_rand() * 0.16;
+                        let part = Particle {
                             pos_world: bounce.pos,
                             vel: vel.to_array(),
-                            size: 0.065,
+                            size,
                             grow_rate: 0.0,
-                            color_hdr: [5.5, 3.0, 0.85],
+                            color_hdr: [5.2, 2.9, 0.82],
                             alpha: 0.98,
                             kind: ParticleKind::Spark,
                             rot_rad: (i as f32) * 0.9,
                             gravity: 9.8,
-                            drag: 0.7,
+                            drag: 0.75,
                             age: 0.0,
-                            lifetime: 0.24 + (i as f32) * 0.02,
-                            soft_fade: 0.2,
-                        });
+                            lifetime,
+                            soft_fade: 0.18,
+                        };
+                        vfx.push(part);
                     }
                 }
             }
@@ -2275,7 +2634,7 @@ fn impact_visuals_match_server_materials_and_skip_transient_surfaces() {
         [0.22, 0.16, 0.10],
         [0.42, 0.19, 0.14],
         [0.38, 0.38, 0.36],
-        [5.2, 2.9, 0.85],
+        [3.8, 2.2, 0.70],
         [0.76, 0.86, 0.94],
         [0.38, 0.03, 0.03],
     ];
@@ -2296,64 +2655,103 @@ fn spawn_material_impact_vfx(vfx: &mut Sector0VfxPool, pos: [f64; 3], n: Vec3, m
     let t2 = n.cross(t1).normalize_or(Vec3::Z);
 
     match sector0_weapons::VoxelMaterialClass::from_wire_tag(material_class) {
-        // Metal: 12 bright incandescent sparks + light smoke wisp.
+        // Metal: crisp moderate sparks + light smoke wisp (restrained size/brightness).
         Some(MetalArmor) => {
-            for i in 0..12 {
+            for i in 0..6 {
                 let a = (i as f32) * 1.9;
-                let spread = (t1 * a.cos() + t2 * a.sin()) * (0.45 + (i % 3) as f32 * 0.25);
-                let vel = (n * 3.2 + spread * 2.4 + Vec3::Y * 0.8) * 1.4;
+                let spread = (t1 * a.cos() + t2 * a.sin()) * (0.42 + (i % 3) as f32 * 0.20);
+                let vel = (n * 2.6 + spread * 1.9 + Vec3::Y * 0.65) * 1.25;
                 vfx.push(Particle {
                     pos_world: pos,
                     vel: vel.to_array(),
-                    size: 0.055,
+                    size: 0.032,
                     grow_rate: 0.0,
-                    color_hdr: [5.2, 2.9, 0.85],
-                    alpha: 0.96,
+                    color_hdr: [3.8, 2.2, 0.70],
+                    alpha: 0.94,
                     kind: ParticleKind::Spark,
                     rot_rad: a,
                     gravity: 9.8,
-                    drag: 0.9,
+                    drag: 1.1,
                     age: 0.0,
-                    lifetime: 0.22 + (i % 4) as f32 * 0.04,
+                    lifetime: 0.16 + (i % 3) as f32 * 0.035,
                     soft_fade: 0.15,
                 });
             }
             vfx.push(Particle {
                 pos_world: pos,
-                vel: (n * 0.8 + Vec3::Y * 0.3).to_array(),
-                size: 0.14,
-                grow_rate: 0.45,
-                color_hdr: [0.55, 0.56, 0.58],
-                alpha: 0.42,
+                vel: (n * 0.7 + Vec3::Y * 0.25).to_array(),
+                size: 0.095,
+                grow_rate: 0.30,
+                color_hdr: [0.50, 0.51, 0.53],
+                alpha: 0.36,
                 kind: ParticleKind::Smoke,
                 rot_rad: 0.4,
                 gravity: -0.2,
-                drag: 2.2,
+                drag: 2.4,
                 age: 0.0,
-                lifetime: 0.45,
+                lifetime: 0.36,
                 soft_fade: 0.5,
             });
         }
-        // Glass: pale shimmering shards.
+        // Glass: varied tumbling shimmering shards + fine glass-dust mist (Java MuzzleBlastPool parity).
         Some(Glass) => {
-            for i in 0..8 {
-                let a = (i as f32) * 2.1;
-                let vel = n * 2.2 + (t1 * a.cos() + t2 * a.sin()) * 1.8 + Vec3::Y * 0.9;
-                vfx.push(Particle {
-                    pos_world: pos,
+            for i in 0..16 {
+                let a = vfx.next_rand() * std::f32::consts::TAU;
+                let radial = 0.7 + vfx.next_rand() * 2.1;
+                let vel = n * (1.2 + vfx.next_rand() * 2.2)
+                    + (t1 * a.cos() + t2 * a.sin()) * radial
+                    + Vec3::Y * (0.4 + vfx.next_rand() * 1.3);
+                let sz = if i == 0 {
+                    0.048
+                } else {
+                    0.024 + vfx.next_rand() * 0.042
+                };
+                let pos_world = [
+                    pos[0] + f64::from(vfx.rand_signed() * 0.14),
+                    pos[1] + f64::from(vfx.rand_signed() * 0.14),
+                    pos[2] + f64::from(vfx.rand_signed() * 0.14),
+                ];
+                let lifetime = 0.42 + vfx.next_rand() * 0.34;
+                let part = Particle {
+                    pos_world,
                     vel: vel.to_array(),
-                    size: 0.045,
+                    size: sz,
                     grow_rate: 0.0,
                     color_hdr: [0.85, 0.95, 1.0],
-                    alpha: 0.88,
+                    alpha: 0.86,
                     kind: ParticleKind::VoxelClod,
                     rot_rad: a,
-                    gravity: 11.0,
-                    drag: 0.5,
+                    gravity: 11.4,
+                    drag: 0.45,
                     age: 0.0,
-                    lifetime: 0.45,
-                    soft_fade: 0.1,
-                });
+                    lifetime,
+                    soft_fade: 0.08,
+                };
+                vfx.push(part);
+            }
+            for _ in 0..3 {
+                let a = vfx.next_rand() * std::f32::consts::TAU;
+                let vel = n * (0.6 + vfx.next_rand() * 0.7)
+                    + (t1 * a.cos() + t2 * a.sin()) * 0.55
+                    + Vec3::Y * 0.3;
+                let size = 0.09 + vfx.next_rand() * 0.05;
+                let lifetime = 0.38 + vfx.next_rand() * 0.18;
+                let part = Particle {
+                    pos_world: pos,
+                    vel: vel.to_array(),
+                    size,
+                    grow_rate: 0.36,
+                    color_hdr: [0.78, 0.88, 0.94],
+                    alpha: 0.34,
+                    kind: ParticleKind::Smoke,
+                    rot_rad: a,
+                    gravity: 0.3,
+                    drag: 2.6,
+                    age: 0.0,
+                    lifetime,
+                    soft_fade: 0.5,
+                };
+                vfx.push(part);
             }
         }
         // Foliage: green leaf chips.
@@ -2478,50 +2876,255 @@ fn spawn_material_impact_vfx(vfx: &mut Sector0VfxPool, pos: [f64; 3], n: Vec3, m
             }
         }
         None => {}
-        Some(material) => {
-            let (chip_col, dust_col) = match material {
-                Wood => ([0.34, 0.22, 0.11], [0.42, 0.34, 0.24]),
-                DirtSand => ([0.22, 0.16, 0.10], [0.36, 0.29, 0.20]),
-                BrickPlaster => ([0.42, 0.19, 0.14], [0.46, 0.32, 0.26]),
-                _ => ([0.38, 0.38, 0.36], [0.50, 0.49, 0.46]), // stone/concrete
-            };
-            for i in 0..5 {
-                let a = (i as f32) * 2.1;
-                let vel = n * 2.4 + (t1 * a.cos() + t2 * a.sin()) * 1.6 + Vec3::Y * 1.0;
-                vfx.push(Particle {
+        Some(Wood) => {
+            // Crisp tumbling wood splinters + light sawdust burst + thin rising wisp.
+            for i in 0..8 {
+                let a = vfx.next_rand() * std::f32::consts::TAU;
+                let vel = n * (1.8 + vfx.next_rand() * 2.0)
+                    + (t1 * a.cos() + t2 * a.sin()) * (1.0 + vfx.next_rand() * 1.5)
+                    + Vec3::Y * (0.5 + vfx.next_rand() * 1.1);
+                let col = if i == 0 {
+                    [0.34, 0.22, 0.11]
+                } else {
+                    let v = 0.85 + vfx.next_rand() * 0.35;
+                    [0.34 * v, 0.22 * v, 0.11 * v]
+                };
+                let size = 0.032 + vfx.next_rand() * 0.034;
+                let lifetime = 0.44 + vfx.next_rand() * 0.26;
+                let part = Particle {
                     pos_world: pos,
                     vel: vel.to_array(),
-                    size: 0.045,
+                    size,
                     grow_rate: 0.0,
-                    color_hdr: chip_col,
-                    alpha: 0.95,
+                    color_hdr: col,
+                    alpha: 0.96,
                     kind: ParticleKind::VoxelClod,
                     rot_rad: a,
-                    gravity: 11.5,
-                    drag: 0.5,
+                    gravity: 10.5,
+                    drag: 0.65,
                     age: 0.0,
-                    lifetime: 0.48,
-                    soft_fade: 0.1,
-                });
+                    lifetime,
+                    soft_fade: 0.08,
+                };
+                vfx.push(part);
             }
-            for i in 0..4 {
-                let a = (i as f32) * 1.7 + 0.4;
-                let vel = n * 1.2 + (t1 * a.cos() + t2 * a.sin()) * 0.7 + Vec3::Y * 0.35;
-                vfx.push(Particle {
+            for _ in 0..2 {
+                let a = vfx.next_rand() * std::f32::consts::TAU;
+                let vel = n * (0.8 + vfx.next_rand() * 0.6)
+                    + (t1 * a.cos() + t2 * a.sin()) * 0.55
+                    + Vec3::Y * 0.25;
+                let size = 0.085 + vfx.next_rand() * 0.035;
+                let lifetime = 0.42 + vfx.next_rand() * 0.18;
+                let part = Particle {
                     pos_world: pos,
                     vel: vel.to_array(),
-                    size: 0.16,
-                    grow_rate: 0.55,
-                    color_hdr: dust_col,
-                    alpha: 0.56,
+                    size,
+                    grow_rate: 0.32,
+                    color_hdr: [0.42, 0.33, 0.22],
+                    alpha: 0.38,
                     kind: ParticleKind::Smoke,
                     rot_rad: a,
-                    gravity: 0.4,
-                    drag: 2.2,
+                    gravity: 0.6,
+                    drag: 2.6,
                     age: 0.0,
-                    lifetime: 0.65,
+                    lifetime,
+                    soft_fade: 0.55,
+                };
+                vfx.push(part);
+            }
+        }
+        Some(DirtSand) => {
+            // Heavy dark soil clods arcing upward + billowing earthy plume.
+            for i in 0..9 {
+                let a = vfx.next_rand() * std::f32::consts::TAU;
+                let vel = n * (2.0 + vfx.next_rand() * 2.2)
+                    + (t1 * a.cos() + t2 * a.sin()) * (0.9 + vfx.next_rand() * 1.4)
+                    + Vec3::Y * (1.2 + vfx.next_rand() * 1.6);
+                let col = if i == 0 {
+                    [0.22, 0.16, 0.10]
+                } else {
+                    let v = 0.80 + vfx.next_rand() * 0.40;
+                    [0.22 * v, 0.16 * v, 0.10 * v]
+                };
+                let size = 0.040 + vfx.next_rand() * 0.036;
+                let lifetime = 0.52 + vfx.next_rand() * 0.32;
+                let part = Particle {
+                    pos_world: pos,
+                    vel: vel.to_array(),
+                    size,
+                    grow_rate: 0.0,
+                    color_hdr: col,
+                    alpha: 0.96,
+                    kind: ParticleKind::VoxelClod,
+                    rot_rad: a,
+                    gravity: 12.2,
+                    drag: 0.45,
+                    age: 0.0,
+                    lifetime,
+                    soft_fade: 0.1,
+                };
+                vfx.push(part);
+            }
+            for _ in 0..4 {
+                let a = vfx.next_rand() * std::f32::consts::TAU;
+                let vel = n * (1.1 + vfx.next_rand() * 0.9)
+                    + (t1 * a.cos() + t2 * a.sin()) * 0.75
+                    + Vec3::Y * (0.55 + vfx.next_rand() * 0.55);
+                let size = 0.14 + vfx.next_rand() * 0.06;
+                let lifetime = 0.68 + vfx.next_rand() * 0.25;
+                let part = Particle {
+                    pos_world: pos,
+                    vel: vel.to_array(),
+                    size,
+                    grow_rate: 0.52,
+                    color_hdr: [0.34, 0.27, 0.18],
+                    alpha: 0.54,
+                    kind: ParticleKind::Smoke,
+                    rot_rad: a,
+                    gravity: 1.1,
+                    drag: 2.0,
+                    age: 0.0,
+                    lifetime,
                     soft_fade: 0.6,
-                });
+                };
+                vfx.push(part);
+            }
+        }
+        Some(BrickPlaster) => {
+            // Terracotta brick chunks + dense red-ochre masonry powder + rising wisps.
+            for i in 0..8 {
+                let a = vfx.next_rand() * std::f32::consts::TAU;
+                let vel = n * (2.2 + vfx.next_rand() * 2.0)
+                    + (t1 * a.cos() + t2 * a.sin()) * (1.1 + vfx.next_rand() * 1.5)
+                    + Vec3::Y * (0.7 + vfx.next_rand() * 1.1);
+                let col = if i == 0 {
+                    [0.42, 0.19, 0.14]
+                } else {
+                    let v = 0.85 + vfx.next_rand() * 0.35;
+                    [0.42 * v, 0.19 * v, 0.14 * v]
+                };
+                let size = 0.036 + vfx.next_rand() * 0.030;
+                let lifetime = 0.48 + vfx.next_rand() * 0.24;
+                let part = Particle {
+                    pos_world: pos,
+                    vel: vel.to_array(),
+                    size,
+                    grow_rate: 0.0,
+                    color_hdr: col,
+                    alpha: 0.96,
+                    kind: ParticleKind::VoxelClod,
+                    rot_rad: a,
+                    gravity: 11.8,
+                    drag: 0.5,
+                    age: 0.0,
+                    lifetime,
+                    soft_fade: 0.1,
+                };
+                vfx.push(part);
+            }
+            for _ in 0..3 {
+                let a = vfx.next_rand() * std::f32::consts::TAU;
+                let vel = n * (1.0 + vfx.next_rand() * 0.8)
+                    + (t1 * a.cos() + t2 * a.sin()) * 0.65
+                    + Vec3::Y * 0.35;
+                let size = 0.11 + vfx.next_rand() * 0.05;
+                let lifetime = 0.58 + vfx.next_rand() * 0.24;
+                let part = Particle {
+                    pos_world: pos,
+                    vel: vel.to_array(),
+                    size,
+                    grow_rate: 0.44,
+                    color_hdr: [0.46, 0.28, 0.22],
+                    alpha: 0.50,
+                    kind: ParticleKind::Smoke,
+                    rot_rad: a,
+                    gravity: 0.35,
+                    drag: 2.3,
+                    age: 0.0,
+                    lifetime,
+                    soft_fade: 0.6,
+                };
+                vfx.push(part);
+            }
+        }
+        Some(_) => {
+            // Stone / Concrete: sharp stone chips + 3 crisp micro-sparks + tight pale dust + rising wisp.
+            for i in 0..8 {
+                let a = vfx.next_rand() * std::f32::consts::TAU;
+                let vel = n * (2.3 + vfx.next_rand() * 2.2)
+                    + (t1 * a.cos() + t2 * a.sin()) * (1.1 + vfx.next_rand() * 1.6)
+                    + Vec3::Y * (0.7 + vfx.next_rand() * 1.2);
+                let col = if i == 0 {
+                    [0.38, 0.38, 0.36]
+                } else {
+                    let v = 0.82 + vfx.next_rand() * 0.38;
+                    [0.38 * v, 0.38 * v, 0.36 * v]
+                };
+                let size = 0.030 + vfx.next_rand() * 0.028;
+                let lifetime = 0.45 + vfx.next_rand() * 0.25;
+                let part = Particle {
+                    pos_world: pos,
+                    vel: vel.to_array(),
+                    size,
+                    grow_rate: 0.0,
+                    color_hdr: col,
+                    alpha: 0.96,
+                    kind: ParticleKind::VoxelClod,
+                    rot_rad: a,
+                    gravity: 11.8,
+                    drag: 0.5,
+                    age: 0.0,
+                    lifetime,
+                    soft_fade: 0.08,
+                };
+                vfx.push(part);
+            }
+            for _ in 0..3 {
+                let a = vfx.next_rand() * std::f32::consts::TAU;
+                let vel = n * (2.4 + vfx.next_rand() * 2.0)
+                    + (t1 * a.cos() + t2 * a.sin()) * (1.2 + vfx.next_rand() * 1.4)
+                    + Vec3::Y * 0.7;
+                let lifetime = 0.12 + vfx.next_rand() * 0.08;
+                let part = Particle {
+                    pos_world: pos,
+                    vel: vel.to_array(),
+                    size: 0.024,
+                    grow_rate: 0.0,
+                    color_hdr: [3.2, 2.0, 0.75],
+                    alpha: 0.88,
+                    kind: ParticleKind::Spark,
+                    rot_rad: a,
+                    gravity: 9.8,
+                    drag: 1.0,
+                    age: 0.0,
+                    lifetime,
+                    soft_fade: 0.15,
+                };
+                vfx.push(part);
+            }
+            for _ in 0..3 {
+                let a = vfx.next_rand() * std::f32::consts::TAU;
+                let vel = n * (0.9 + vfx.next_rand() * 0.7)
+                    + (t1 * a.cos() + t2 * a.sin()) * 0.55
+                    + Vec3::Y * 0.32;
+                let size = 0.095 + vfx.next_rand() * 0.04;
+                let lifetime = 0.52 + vfx.next_rand() * 0.22;
+                let part = Particle {
+                    pos_world: pos,
+                    vel: vel.to_array(),
+                    size,
+                    grow_rate: 0.40,
+                    color_hdr: [0.46, 0.45, 0.43],
+                    alpha: 0.44,
+                    kind: ParticleKind::Smoke,
+                    rot_rad: a,
+                    gravity: 0.2,
+                    drag: 2.4,
+                    age: 0.0,
+                    lifetime,
+                    soft_fade: 0.58,
+                };
+                vfx.push(part);
             }
         }
     }
@@ -2595,6 +3198,8 @@ pub fn apply_infantry_camera_effects(
             let new_yaw = ptf.rotation.yaw() + d_yaw;
             let new_pitch = (ptf.rotation.pitch() - d_pitch).clamp(-89.0, 89.0);
             ptf.rotation = Rotation::new(new_yaw, new_pitch);
+            inf.recoil_look_delta_deg[0] += d_yaw;
+            inf.recoil_look_delta_deg[1] -= d_pitch;
         }
         // The base camera smooths eye height over several ticks. Subtract the
         // rendered height instead of applying the current crouch step twice.
@@ -2726,8 +3331,13 @@ pub fn apply_infantry_camera_effects(
                 );
                 (angle, drop, 0.)
             });
-        let target_eye =
-            1.62 + inf.smooth_eye_offset_m + inf.landing_dip_m + dip - drop * brace + step_y - treat_drop;
+        let target_eye = 1.62
+            + inf.smooth_eye_offset_m
+            + inf.landing_dip_m * (1.0 - 0.38 * ads_t)
+            + dip
+            - drop * brace
+            + step_y
+            - treat_drop;
         let delta = mc_look_dir(yaw, 0.) * reach + glam::Vec3::Y * (target_eye - mcrs_eye);
         if delta.length_squared() > 1e-12 {
             tf.translation += bevy::math::Vec3::from_array(delta.to_array());
@@ -2750,10 +3360,13 @@ pub fn apply_infantry_camera_effects(
             .unwrap_or((0.0, 0.0));
         let extra_pitch = pk_pitch
             + inf.flinch_pitch_deg
+            + inf.cam_pitch_kick_deg * (1.0 - 0.45 * ads_t)
             + step_pitch
             + (25. - pitch).clamp(0., 25.) * brace
             + treat_pitch;
-        let extra_roll_rad = (pk_roll + inf.flinch_roll_deg + step_roll).to_radians();
+        let extra_roll_rad =
+            (pk_roll + inf.flinch_roll_deg + step_roll + inf.recoil.camera_shock_roll_deg * 1.35)
+                .to_radians();
         if extra_pitch.abs() > 1e-3
             || extra_roll_rad.abs() > 1e-4
             || d_pitch.abs() > 1e-4

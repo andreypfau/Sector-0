@@ -105,6 +105,7 @@ pub(super) struct Pose {
     pub action: u8,
     pub progress: f32,
     pub kick: f32,
+    pub bolt_cycle_t: f32,
     pub ready: f32,
     pub lower: f32,
 }
@@ -211,6 +212,11 @@ pub(crate) struct Rig {
     seq: Option<u16>,
     running: bool,
     airborne_flag: bool,
+    air_time_s: f32,
+    peak_fall_mps: f32,
+    landing_vel: f32,
+    bolt_cycle_delay_s: f32,
+    bolt_cycle_s: f32,
     pub(super) yaw_state: sector0_medical::body_pose::footwork::BodyYawState,
     correction: f32,
     last_inspect_sample: Option<u8>,
@@ -311,6 +317,9 @@ impl Rig {
             self.pose.action = BODY_ACTION_NONE;
             self.pose.progress = 0.;
             self.pose.kick = 0.;
+            self.pose.bolt_cycle_t = 0.;
+            self.bolt_cycle_delay_s = 0.;
+            self.bolt_cycle_s = -1.;
             self.pose.ready = 0.;
             self.last_inspect_sample = None;
             self.correction = 0.;
@@ -324,13 +333,13 @@ impl Rig {
             crate::vehicle::control::mc_look_dir(yaw, 0.),
         );
         self.running = anim.locomotion_flags & (BODY_FLAG_SPRINTING | BODY_FLAG_TAC_SPRINTING) != 0;
-        let was_air = self.airborne_flag;
         self.airborne_flag = anim.locomotion_flags & BODY_FLAG_AIRBORNE != 0;
-        if was_air && !self.airborne_flag {
-            self.pose.landing_01 = self.pose.landing_01.max(0.75);
-        }
         if self.seq.is_some_and(|seq| seq != anim.fire_seq) {
             self.pose.kick = 1.;
+            if catalog.is_bolt_action(&self.weapon) {
+                self.bolt_cycle_delay_s = 0.22;
+                self.bolt_cycle_s = -1.0;
+            }
         }
         self.seq = Some(anim.fire_seq);
         let sample = f32::from(anim.action_progress_q) / 255.;
@@ -414,9 +423,53 @@ impl Rig {
         );
         let vy = (motion.movement().y * 20.0) as f32;
         let air_now = self.airborne_flag || vy.abs() > 1.8;
+        let was_in_air = self.air_time_s > 0.08;
+        if air_now {
+            self.air_time_s = (self.air_time_s + dt).min(8.0);
+            if vy < 0.0 {
+                self.peak_fall_mps = self.peak_fall_mps.max(-vy);
+            }
+        } else {
+            if was_in_air {
+                let impact = ((self.peak_fall_mps - 1.2) / 10.0)
+                    .clamp(0.0, 1.0)
+                    .max((self.air_time_s * 1.1).clamp(0.32, 0.72));
+                p.landing_01 = p.landing_01.max(impact);
+                self.landing_vel = self.landing_vel.max(impact * 5.2);
+            }
+            self.air_time_s = 0.0;
+            self.peak_fall_mps = 0.0;
+        }
         approach(&mut p.airborne, f32::from(air_now), dt, 16.0);
         p.vy_mps = vy.clamp(-30.0, 20.0);
-        approach(&mut p.landing_01, 0.0, dt, 7.5);
+        // Critically damped 3P landing knee-compression spring.
+        let sub_dt = dt.min(0.025);
+        let acc = -85.0 * p.landing_01 - 15.0 * self.landing_vel;
+        self.landing_vel += acc * sub_dt;
+        p.landing_01 = (p.landing_01 + self.landing_vel * sub_dt).clamp(0.0, 1.15);
+        if p.landing_01 < 0.004 && self.landing_vel.abs() < 0.02 {
+            p.landing_01 = 0.0;
+            self.landing_vel = 0.0;
+        }
+        // Advance 3P bolt-action cycling (AWM) after shot recoil window.
+        if self.bolt_cycle_delay_s > 0.0 {
+            self.bolt_cycle_delay_s = (self.bolt_cycle_delay_s - dt).max(0.0);
+            if self.bolt_cycle_delay_s <= 0.0 {
+                self.bolt_cycle_s = 0.0;
+            }
+        }
+        if self.bolt_cycle_s >= 0.0 {
+            let dur = catalog.bolt_cycle_duration(&self.weapon).max(0.1);
+            self.bolt_cycle_s += dt;
+            if self.bolt_cycle_s >= dur || p.action != BODY_ACTION_NONE {
+                self.bolt_cycle_s = -1.0;
+                p.bolt_cycle_t = 0.0;
+            } else {
+                p.bolt_cycle_t = (self.bolt_cycle_s / dur).clamp(0.0, 1.0);
+            }
+        } else {
+            p.bolt_cycle_t = 0.0;
+        }
         p.operator.grenade_throw = if p.action == sector0_protocol::messages::BODY_ACTION_ITEM_THROW
         {
             (1.0 - p.progress).clamp(0.0, 1.0)
@@ -701,6 +754,10 @@ pub(super) fn animate(
                 }
                 if shots.contains(&eid) {
                     rig.pose.kick = 1.;
+                    if catalog.is_bolt_action(&rig.weapon) {
+                        rig.bolt_cycle_delay_s = 0.22;
+                        rig.bolt_cycle_s = -1.0;
+                    }
                 }
                 let aided = patients.contains(&eid) && !impaired && !rig.pose.native_body;
                 let dy = (motion.current.yaw - motion.previous.yaw + 180.).rem_euclid(360.) - 180.;
@@ -747,6 +804,11 @@ pub(super) fn animate(
                     seq: None,
                     running: false,
                     airborne_flag: false,
+                    air_time_s: 0.,
+                    peak_fall_mps: 0.,
+                    landing_vel: 0.,
+                    bolt_cycle_delay_s: 0.,
+                    bolt_cycle_s: -1.,
                     yaw_state: Default::default(),
                     correction: 0.,
                     last_inspect_sample: None,

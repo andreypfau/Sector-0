@@ -134,9 +134,9 @@ const HELD_PROPS: &[HeldProp] = &[
     // Equipment
     prop("ew_jammer_dome", "equipment", "equip", false, 36, 46, 20, 720, 16),
     prop("uav_battery", "equipment", "equip", true, 13, 20, 12, 950, 16),
-    // Frag grenades (real ~10-12 cm size: 32 UPM * 0.45 = 71 UPM -> matches 72 UPM world mesh!)
-    prop("m67_frag_grenade", "ordnance", "ordnance", true, 38, 22, 34, 460, 72),
-    prop("f1_frag_grenade", "ordnance", "ordnance", true, 44, 20, 40, 440, 72),
+    // Frag grenades (real ~7.5 cm diameter / ~11.5 cm tall with fuse & spoon)
+    prop("m67_frag_grenade", "ordnance", "ordnance", true, 38, 22, 22, 600, 72),
+    prop("f1_frag_grenade", "ordnance", "ordnance", true, 44, 20, 26, 580, 72),
     // UAV airframes & launchers
     prop("shahed_136", "uav", "uav", false, 0, 80, -10, 260, 16),
     prop("lancet_3", "uav", "uav", false, 0, 65, -5, 420, 16),
@@ -213,6 +213,28 @@ const HELD_PROPS: &[HeldProp] = &[
     prop("mag_glock_17", "weapons/attachments", "attach", true, -22, 10, -22, 1050, 32),
     prop("mag_deagle_7", "weapons/attachments", "attach", true, -24, 11, -24, 1020, 32),
 ];
+
+/// Living locomotion, mouse sway, strafe lean, and landing motion shared with held 1P/3P props.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct HandMotion {
+    pub walk_phase: f32,
+    pub walk_strength: f32,
+    pub sprint: f32,
+    pub sway_yaw_deg: f32,
+    pub sway_pitch_deg: f32,
+    pub strafe_lean_deg: f32,
+    pub vertical_lag_m: f32,
+    pub landing_dip_m: f32,
+}
+
+impl HandMotion {
+    pub(crate) fn from_walk(walking: f32) -> Self {
+        Self {
+            walk_strength: walking,
+            ..Default::default()
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Device {
@@ -294,9 +316,57 @@ impl Device {
         eye: Vec3,
         first_person: bool,
         time: f32,
-        walking: f32,
+        motion: HandMotion,
     ) -> (Mat4, Vec3, Vec3) {
-        let sway = (time * 1.9).sin() * 0.005 + walking * (time * 9.).sin() * 0.012;
+        let walk = motion.walk_strength.clamp(0.0, 1.0);
+        let run = motion.sprint.clamp(0.0, 1.0);
+        let phase = if motion.walk_phase.abs() > 1e-4 {
+            motion.walk_phase
+        } else {
+            time * 4.5
+        };
+        let breath_x = (time * 1.9).sin() * 0.004;
+        let breath_y = (time * 1.35 + 0.7).cos() * 0.003;
+        let bob_x = phase.sin() * walk * if first_person { 0.016 + 0.022 * run } else { 0.010 };
+        let bob_y = (2.0 * phase).cos() * walk * if first_person { 0.011 + 0.016 * run } else { 0.006 }
+            + phase.sin() * walk * if first_person { 0.004 } else { 0.0 };
+        let bob_z = (2.0 * phase).sin() * walk * if first_person { 0.006 + 0.011 * run } else { 0.0 };
+        let sway_x = if first_person {
+            (-motion.sway_yaw_deg * 0.0036).clamp(-0.045, 0.045)
+        } else {
+            0.0
+        };
+        let sway_y = if first_person {
+            (motion.sway_pitch_deg * 0.0030
+                + motion.vertical_lag_m * 0.78
+                + motion.landing_dip_m * 0.72)
+                .clamp(-0.085, 0.065)
+        } else {
+            0.0
+        };
+        let rot_pitch = if first_person {
+            -0.12 * run
+                + (motion.sway_pitch_deg * 0.010).clamp(-0.14, 0.14)
+                + motion.landing_dip_m * 1.35
+        } else {
+            0.0
+        };
+        let rot_yaw = if first_person {
+            (motion.sway_yaw_deg * 0.011).clamp(-0.16, 0.16)
+                + phase.sin() * walk * (0.028 + 0.052 * run)
+        } else {
+            0.0
+        };
+        let rot_roll = if first_person {
+            (-motion.strafe_lean_deg * 0.014).clamp(-0.16, 0.16)
+                + phase.sin() * walk * (0.032 + 0.062 * run)
+                + 0.09 * run
+                + breath_x * 1.5
+        } else {
+            (breath_x + bob_x) * 1.45
+        };
+        let motion_shift = Vec3::new(breath_x + bob_x + sway_x, breath_y + bob_y + sway_y, bob_z);
+
         if let Self::Prop(p) = self {
             let height = f32::from(p.center_y_x10) * 0.1;
             let width = f32::from(p.half_w_x10) * 0.1;
@@ -309,53 +379,69 @@ impl Device {
             };
             let center = if p.one_handed {
                 if first_person {
-                    Vec3::new(0.205 + sway, -0.175 + sway * 0.55, -0.45)
+                    Vec3::new(0.198, -0.158, -0.43) + motion_shift
                 } else {
-                    eye + Vec3::new(0.24 + sway * 0.5, -0.40 + sway * 0.4, -0.35)
+                    eye + Vec3::new(0.24, -0.40, -0.35) + motion_shift * 0.5
                 }
             } else if first_person {
-                Vec3::new(0.01 + sway, -0.145 + sway * 0.52, -0.52)
+                Vec3::new(0.01, -0.145, -0.52) + motion_shift
             } else {
-                eye + Vec3::new(0.0, -0.43 + sway * 0.5, -0.40)
+                eye + Vec3::new(0.0, -0.43, -0.40) + motion_shift * 0.5
             };
+            let is_syringe = matches!(p.id, "adrenaline_syringe" | "morphine_syringe");
             let yaw = if p.folder == "uav" {
                 0.0
+            } else if is_syringe {
+                std::f32::consts::PI - 0.55
             } else if p.one_handed {
                 std::f32::consts::PI - 0.22
             } else {
                 std::f32::consts::PI
-            };
-            let tilt = if p.one_handed { -0.14 } else { -0.18 };
-            let rot = Quat::from_euler(glam::EulerRot::YXZ, yaw, tilt, sway * 1.45);
+            } + rot_yaw;
+            let tilt = if is_syringe {
+                -1.08
+            } else if p.one_handed {
+                -0.14
+            } else {
+                -0.18
+            } + rot_pitch;
+            let rot = Quat::from_euler(glam::EulerRot::YXZ, yaw, tilt, rot_roll);
             let model = Mat4::from_scale_rotation_translation(
                 Vec3::splat(scale),
                 rot,
                 center - rot * Vec3::Y * height * scale / 32.,
             );
-            let r_wrist = model.transform_point3(
-                Vec3::new(
-                    if p.one_handed {
-                        -width * 0.55
-                    } else if p.folder == "uav" {
-                        width + 0.6
-                    } else {
-                        -(width + 0.6)
-                    },
-                    grip,
-                    if p.one_handed { 0.4 } else { 0.0 },
-                ) / 32.,
-            );
-            let l_wrist = model.transform_point3(
-                Vec3::new(
-                    if p.folder == "uav" {
-                        -(width + 0.6)
-                    } else {
-                        width + 0.6
-                    },
-                    grip,
-                    0.0,
-                ) / 32.,
-            );
+            // Physical fist/cuff clearance in meters (never shrunk by prop scale) so small
+            // grenades, syringes, bandages, cans, and attachments sit cleanly in/above the hand
+            // instead of being engulfed by the ~10 cm forearm cuff & protruding fist tip.
+            let prop_half_w_m = (width * scale / 32.0).max(0.016);
+            let grip_center = model.transform_point3(Vec3::new(0.0, grip, 0.0) / 32.0);
+            let (r_wrist, l_wrist) = if p.one_handed {
+                let clear = if first_person {
+                    Vec3::new(
+                        prop_half_w_m * 0.55 + 0.022,
+                        -(prop_half_w_m * 0.35 + 0.044),
+                        prop_half_w_m * 0.45 + 0.058,
+                    )
+                } else {
+                    Vec3::new(
+                        prop_half_w_m * 0.45 + 0.018,
+                        -(prop_half_w_m * 0.30 + 0.024),
+                        prop_half_w_m * 0.35 + 0.036,
+                    )
+                };
+                let r_w = grip_center + clear;
+                let l_w = grip_center + Vec3::new(-(prop_half_w_m + 0.036), -0.024, 0.030);
+                (r_w, l_w)
+            } else {
+                let side_clear = prop_half_w_m + if first_person { 0.034 } else { 0.022 };
+                let down_clear = if first_person { -0.024 } else { -0.014 };
+                let rear_clear = if first_person { 0.040 } else { 0.022 };
+                (
+                    grip_center + Vec3::new(side_clear, down_clear, rear_clear),
+                    grip_center + Vec3::new(-side_clear, down_clear, rear_clear),
+                )
+            };
             return (model, r_wrist, l_wrist);
         }
         let (height, width, grip, tilt) = match self {
@@ -372,16 +458,16 @@ impl Device {
         let center = if self == Self::Radio {
             if first_person {
                 // Held one-handed on the right side, clear of center crosshair and open radio panel.
-                Vec3::new(0.185 + sway, -0.148 + sway * 0.52, -0.49)
+                Vec3::new(0.185, -0.148, -0.49) + motion_shift
             } else {
                 // One-handed right-side carry in 3P as well (never two-handed across chest).
-                eye + Vec3::new(0.25 + sway * 0.5, -0.35 + sway * 0.4, -0.34)
+                eye + Vec3::new(0.25, -0.35, -0.34) + motion_shift * 0.5
             }
         } else if first_person {
             let y = if self == Self::Tablet { -0.078 } else { -0.112 };
-            Vec3::new(0.008 + sway, y + sway * 0.52, -0.51)
+            Vec3::new(0.008, y, -0.51) + motion_shift
         } else {
-            eye + Vec3::new(0., -0.42 + sway, -0.398)
+            eye + Vec3::new(0., -0.42, -0.398) + motion_shift * 0.5
         };
         let aircraft = self.folder() == "uav";
         let center = if aircraft {
@@ -391,9 +477,9 @@ impl Device {
         };
         let rot = Quat::from_euler(
             glam::EulerRot::YXZ,
-            if aircraft { 0. } else { std::f32::consts::PI },
-            tilt,
-            sway * 1.45,
+            (if aircraft { 0. } else { std::f32::consts::PI }) + rot_yaw * 0.7,
+            tilt + rot_pitch * 0.7,
+            rot_roll,
         );
         let scale = if self == Self::Puma {
             0.72
@@ -408,14 +494,19 @@ impl Device {
             center - rot * Vec3::Y * height * scale / 32.,
         );
         let wrist = |side: f32| {
-            model.transform_point3(
+            let base_w = model.transform_point3(
                 Vec3::new(
                     (if aircraft { side } else { -side })
                         * (width + if first_person { 1.2 } else { 0.45 }),
                     grip,
                     if aircraft { 2.8 } else { -0.1 },
                 ) / 32.,
-            )
+            );
+            if self == Self::Radio && first_person && side > 0.0 {
+                base_w + Vec3::new(0.012, -0.028, 0.044)
+            } else {
+                base_w
+            }
         };
         (model, wrist(1.), wrist(-1.))
     }
@@ -470,6 +561,10 @@ pub(crate) struct Operator {
     pub grenade_underhand: bool,
     pub grenade_throw: f32,
     pub grenade_cook_t: f32,
+    /// Smoothed dt-independent blend weights (`0..1`) eliminating 1-frame grenade pose snaps.
+    pub grenade_pin_w: f32,
+    pub grenade_cook_w: f32,
+    pub grenade_under_w: f32,
     live: bool,
 }
 fn smooth(x: f32) -> f32 {
@@ -477,6 +572,9 @@ fn smooth(x: f32) -> f32 {
 }
 fn ramp(x: f32, target: bool, dt: f32, seconds: f32) -> f32 {
     (x + if target { dt / seconds } else { -dt / seconds }).clamp(0., 1.)
+}
+fn smooth_approach(x: &mut f32, target: f32, dt: f32, rate: f32) {
+    *x += (target - *x) * (1.0 - (-dt * rate).exp());
 }
 impl Operator {
     pub fn advance(
@@ -528,72 +626,120 @@ impl Operator {
                 self.grenade_cook_t = 0.0;
             }
         }
+        self.advance_grenade_blends(dt);
     }
+
+    pub fn advance_grenade_blends(&mut self, dt: f32) {
+        let dt = dt.clamp(0.0, 0.1);
+        let throwing = self.grenade_throw > 0.001;
+        let pin_target = if self.grenade_pin && !throwing { 1.0 } else { 0.0 };
+        let cook_target = if self.grenade_cook && !throwing { 1.0 } else { 0.0 };
+        smooth_approach(&mut self.grenade_pin_w, pin_target, dt, 11.0);
+        smooth_approach(&mut self.grenade_cook_w, cook_target, dt, 9.5);
+        smooth_approach(
+            &mut self.grenade_under_w,
+            f32::from(self.grenade_underhand),
+            dt,
+            10.0,
+        );
+    }
+
+    pub fn show_grenade_left_hand(self) -> bool {
+        self.grenade_pin_w > 0.02
+            || self.grenade_cook_w > 0.02
+            || self.grenade_pin
+            || self.grenade_cook
+    }
+
     pub fn pose(
         self,
         d: Device,
         eye: Vec3,
         first: bool,
         time: f32,
-        walk: f32,
+        motion: HandMotion,
     ) -> (Mat4, Vec3, Vec3) {
-        let (mut base, mut r, mut l) = d.pose(eye, first, time, walk);
+        let (mut base, mut r, mut l) = d.pose(eye, first, time, motion);
         if d.is_grenade() {
-            // Dedicated 1P/3P grenade pin-pull, cook windup (overhand/underhand), and throw snap!
-            if self.grenade_throw > 0.001 {
+            // Smooth continuous 1P/3P grenade state blending: idle <-> pin pull <-> cook windup
+            // (overhand/underhand) -> smooth anticipation/whip/follow-through throw -> idle.
+            let pin_w = smooth(self.grenade_pin_w.max(if self.grenade_pin && self.grenade_throw <= 0.001 { 0.15 } else { 0.0 }));
+            let cook_w = smooth(self.grenade_cook_w.max(if self.grenade_cook && self.grenade_throw <= 0.001 { 0.15 } else { 0.0 }));
+            let under_w = smooth(self.grenade_under_w);
+            let active_prep = pin_w.max(cook_w);
+
+            let tremor = if cook_w > 0.05 {
+                let freq = 24.0 + self.grenade_cook_t * 5.0;
+                Vec3::new((time * freq).sin(), (time * freq * 1.3).cos(), 0.0) * (0.0032 * cook_w)
+            } else {
+                Vec3::ZERO
+            };
+
+            let pin_pos = Vec3::new(-0.045, 0.022, 0.025);
+            let over_cook_pos = Vec3::new(0.115, 0.095, 0.135);
+            let under_cook_pos = Vec3::new(0.048, -0.105, 0.088);
+            let cook_pos = over_cook_pos.lerp(under_cook_pos, under_w);
+            let prep_pos = pin_pos.lerp(cook_pos, cook_w) * active_prep + tremor;
+
+            let pin_rot = Quat::from_euler(glam::EulerRot::XYZ, 0.10, 0.26, 0.20);
+            let over_cook_rot = Quat::from_euler(glam::EulerRot::XYZ, 0.40, -0.20, -0.24);
+            let under_cook_rot = Quat::from_euler(glam::EulerRot::XYZ, -0.34, 0.12, -0.16);
+            let cook_rot = over_cook_rot.slerp(under_cook_rot, under_w);
+            let prep_rot = Quat::IDENTITY.slerp(pin_rot.slerp(cook_rot, cook_w), active_prep);
+
+            let (throw_pos, throw_rot) = if self.grenade_throw > 0.001 {
                 let u = (1.0 - self.grenade_throw).clamp(0.0, 1.0);
-                let whip = (u * std::f32::consts::PI).sin();
-                let delta = if self.grenade_underhand {
-                    Vec3::new(-0.04 * u, -0.10 + 0.24 * whip, -0.30 * whip)
+                // Smooth 3-phase throw curve starting continuously from the windup pose:
+                // 0.00..0.22 anticipation pullback, 0.22..0.58 whip forward, 0.58..1.00 follow-through return.
+                let start_pos = over_cook_pos.lerp(under_cook_pos, under_w);
+                let start_rot = over_cook_rot.slerp(under_cook_rot, under_w);
+                let peak_pos = Vec3::new(-0.085, 0.055, -0.29)
+                    .lerp(Vec3::new(-0.045, 0.145, -0.26), under_w);
+                let end_follow_pos = Vec3::new(-0.065, -0.18, -0.16)
+                    .lerp(Vec3::new(-0.03, 0.06, -0.14), under_w);
+                let peak_rot = Quat::from_euler(glam::EulerRot::XYZ, -0.78, 0.08, 0.20)
+                    .slerp(Quat::from_euler(glam::EulerRot::XYZ, 0.52, -0.05, 0.16), under_w);
+                if u < 0.22 {
+                    let s = smooth(u / 0.22);
+                    let pull = start_pos + Vec3::new(0.025, 0.03 * (1.0 - under_w), 0.045) * s;
+                    (start_pos.lerp(pull, s), start_rot)
+                } else if u < 0.58 {
+                    let s = smooth((u - 0.22) / 0.36);
+                    let pull = start_pos + Vec3::new(0.025, 0.03 * (1.0 - under_w), 0.045);
+                    (pull.lerp(peak_pos, s), start_rot.slerp(peak_rot, s))
                 } else {
-                    Vec3::new(-0.08 * u, 0.14 - 0.34 * u, -0.34 * whip)
-                };
-                let rot = Quat::from_euler(
-                    glam::EulerRot::XYZ,
-                    if self.grenade_underhand { 0.55 * whip } else { -0.85 * whip },
-                    0.0,
-                    0.22 * whip,
-                );
-                let shift = Mat4::from_rotation_translation(rot, delta);
-                base = shift * base;
-                r = shift.transform_point3(r);
-                l = shift.transform_point3(l);
-            } else if self.grenade_pin || self.grenade_cook {
-                let tremor = if self.grenade_cook {
-                    let freq = 26.0 + self.grenade_cook_t * 6.0;
-                    Vec3::new((time * freq).sin(), (time * freq * 1.3).cos(), 0.0) * 0.004
+                    let s = smooth((u - 0.58) / 0.42);
+                    let mid = peak_pos.lerp(end_follow_pos, (s * 1.4).min(1.0));
+                    (mid.lerp(Vec3::ZERO, s), peak_rot.slerp(Quat::IDENTITY, s))
+                }
+            } else {
+                (Vec3::ZERO, Quat::IDENTITY)
+            };
+
+            let throw_blend = if self.grenade_throw > 0.001 { 1.0 } else { 0.0 };
+            let final_pos = prep_pos.lerp(throw_pos, throw_blend);
+            let final_rot = prep_rot.slerp(throw_rot, throw_blend);
+            let c = base.w_axis.truncate();
+            let shift = Mat4::from_rotation_translation(final_rot, c - final_rot * c + final_pos);
+            base = shift * base;
+            r = shift.transform_point3(r);
+
+            // Smooth left hand: enters from lower-left offscreen -> pin ring -> aiming guide -> drops out.
+            let left_rest = eye
+                + if first {
+                    Vec3::new(-0.34, -0.44, -0.18)
                 } else {
-                    Vec3::ZERO
+                    Vec3::new(-0.26, -0.52, -0.22)
                 };
-                let wind = if self.grenade_underhand {
-                    Vec3::new(0.05, -0.11, 0.09)
-                } else if self.grenade_cook {
-                    Vec3::new(0.11, 0.10, 0.14)
+            let pin_pull_pt = base.transform_point3(Vec3::new(2.6, 5.4, 0.4) / 32.0);
+            let guide_pt = eye
+                + if first {
+                    Vec3::new(-0.21, -0.11, -0.43)
                 } else {
-                    Vec3::new(-0.04, 0.02, 0.02)
+                    Vec3::new(-0.24, -0.32, -0.42)
                 };
-                let tilt = if self.grenade_underhand {
-                    Quat::from_euler(glam::EulerRot::XYZ, -0.35, 0.12, -0.18)
-                } else if self.grenade_cook {
-                    Quat::from_euler(glam::EulerRot::XYZ, 0.42, -0.22, -0.25)
-                } else {
-                    Quat::from_euler(glam::EulerRot::XYZ, 0.10, 0.28, 0.22)
-                };
-                let c = base.w_axis.truncate();
-                let shift = Mat4::from_rotation_translation(tilt, c - tilt * c + wind + tremor);
-                base = shift * base;
-                r = shift.transform_point3(r);
-                // Left hand pulls pin ring outward while pin is being pulled, then extends as guide.
-                l = if self.grenade_cook {
-                    eye + if first {
-                        Vec3::new(-0.22, -0.10, -0.44)
-                    } else {
-                        Vec3::new(-0.24, -0.32, -0.42)
-                    }
-                } else {
-                    base.transform_point3(Vec3::new(3.2, 6.2, 0.5) / 32.0)
-                };
-            }
+            let left_active = pin_pull_pt.lerp(guide_pt, cook_w);
+            l = left_rest.lerp(left_active, active_prep * (1.0 - throw_blend * 0.85));
         }
         let press = if matches!(d, Device::Remote | Device::Controller) {
             smooth(self.press)
@@ -760,10 +906,99 @@ mod tests {
         assert!(!Device::Tablet.is_one_handed());
         for step in 0..50 {
             let time = step as f32 * 0.1;
-            let (m, r, _) = Device::Radio.pose(Vec3::ZERO, true, time, 1.);
+            let (m, r, _) = Device::Radio.pose(Vec3::ZERO, true, time, HandMotion::from_walk(1.));
             assert!(m.w_axis.x > 0.14 && r.x > 0.10);
-            let (other, r3, _) = Device::Radio.pose(Vec3::ZERO, false, time, 1.);
+            let (other, r3, _) =
+                Device::Radio.pose(Vec3::ZERO, false, time, HandMotion::from_walk(1.));
             assert!(other.w_axis.x > 0.18 && r3.x > 0.15);
+        }
+    }
+
+    #[test]
+    fn all_held_props_keep_fist_clear_of_item_interior_and_bob_while_walking() {
+        for prop in HELD_PROPS {
+            let dev = Device::Prop(prop);
+            let (m0, r0, l0) = dev.pose(Vec3::ZERO, true, 0.0, HandMotion::default());
+            let center = m0.transform_point3(
+                Vec3::new(0.0, f32::from(prop.center_y_x10) * 0.1, 0.0) / 32.0,
+            );
+            assert!(
+                r0.z > center.z + 0.025,
+                "{}: right wrist z={} must stay behind prop center z={}",
+                prop.id,
+                r0.z,
+                center.z
+            );
+            if prop.one_handed {
+                assert!(
+                    r0.distance(center) >= 0.055,
+                    "{}: one-handed wrist too close to prop center ({:.3}m)",
+                    prop.id,
+                    r0.distance(center)
+                );
+            } else {
+                assert!(r0.x > l0.x, "{}: two-handed right wrist must be right of left", prop.id);
+            }
+            let (m_walk, _, _) = dev.pose(
+                Vec3::ZERO,
+                true,
+                0.0,
+                HandMotion {
+                    walk_phase: 1.57,
+                    walk_strength: 1.0,
+                    sprint: 1.0,
+                    ..Default::default()
+                },
+            );
+            let center_walk = m_walk.transform_point3(
+                Vec3::new(0.0, f32::from(prop.center_y_x10) * 0.1, 0.0) / 32.0,
+            );
+            assert!(
+                center_walk.distance(center) > 0.03,
+                "{}: prop center must move visibly when sprinting (dist={:.4})",
+                prop.id,
+                center_walk.distance(center)
+            );
+        }
+    }
+
+    #[test]
+    fn grenade_throw_transitions_smoothly_without_single_frame_jumps() {
+        let dev = Device::for_id("f1_frag_grenade").unwrap();
+        let mut op = Operator {
+            held: Some(dev),
+            raise: 1.0,
+            ..Default::default()
+        };
+        let dt = 1.0 / 60.0;
+        let mut prev_pos = None;
+        for step in 0..90 {
+            if step == 10 {
+                op.grenade_pin = true;
+            } else if step == 28 {
+                op.grenade_cook = true;
+            } else if step == 46 {
+                op.grenade_pin = false;
+                op.grenade_cook = false;
+                op.grenade_throw = 1.0;
+            } else if step > 46 {
+                op.grenade_throw = (op.grenade_throw - dt / 0.42).max(0.0);
+            }
+            op.advance_grenade_blends(dt);
+            let (m, _, _) = op.pose(dev, Vec3::ZERO, true, step as f32 * dt, HandMotion::default());
+            let pos = m.w_axis.truncate();
+            if let Some(prev) = prev_pos {
+                let jump = pos.distance(prev);
+                assert!(
+                    jump < 0.09,
+                    "grenade snapped {:.3}m on step {step} (pin={} cook={} throw={:.2})",
+                    jump,
+                    op.grenade_pin,
+                    op.grenade_cook,
+                    op.grenade_throw
+                );
+            }
+            prev_pos = Some(pos);
         }
     }
 
@@ -815,7 +1050,8 @@ mod tests {
             let device = Device::for_id(id).unwrap();
             let mut anchor = None;
             for step in 0..24 {
-                let (m, r, l) = device.pose(Vec3::ZERO, true, step as f32 * 0.1, 0.7);
+                let (m, r, l) =
+                    device.pose(Vec3::ZERO, true, step as f32 * 0.1, HandMotion::from_walk(0.7));
                 assert!(r.x > l.x && r.z < -0.15 && l.z < -0.15);
                 let local = m.inverse().transform_point3(r);
                 assert!(local.distance(*anchor.get_or_insert(local)) < 1e-5);

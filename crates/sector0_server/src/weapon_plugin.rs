@@ -327,6 +327,7 @@ pub struct PlayerStanceServerState {
     pub roll_dir_z_q: i8,
     pub roll_cooldown_s: f32,
     pub post_roll_crawl_grace_s: f32,
+    pub pushback_grace_s: f32,
     pub tac_sprint_elapsed_s: f32,
     pub last_horiz_speed_mps: f32,
     pub last_vert_speed_mps: f32,
@@ -483,6 +484,16 @@ pub fn classify_block_name_ballistics(
         || name.contains("azalea")
         || name.contains("sapling")
         || name == "cobweb"
+        || name == "bamboo"
+        || name == "cactus"
+        || name == "lily_pad"
+        || name.contains("dripleaf")
+        || name == "sugar_cane"
+        || name.contains("kelp")
+        || name.contains("seagrass")
+        || name == "moss_carpet"
+        || name == "hanging_roots"
+        || name == "spore_blossom"
     {
         return Some((VoxelMaterialClass::Foliage, 0.45));
     }
@@ -712,7 +723,19 @@ impl SmallArmsVoxelQuery for McrsSmallArmsVoxelQuery<'_> {
             return false;
         }
         let state = self.blocks.0.state(state_id);
-        !self.blocks.0.shape(state.collision_shape).is_empty()
+        let has_collision = !self.blocks.0.shape(state.collision_shape).is_empty();
+        if !has_collision {
+            return false;
+        }
+        let name = self
+            .blocks
+            .0
+            .owner(state_id)
+            .map_or("stone", |entry| entry.identifier.path());
+        !matches!(
+            classify_block_name_ballistics(name, has_collision),
+            Some((VoxelMaterialClass::Foliage | VoxelMaterialClass::Water, _))
+        )
     }
 
     fn intersect_voxel_shape(
@@ -784,6 +807,17 @@ impl SmallArmsVoxelQuery for McrsSmallArmsVoxelQuery<'_> {
         let state = self.blocks.0.state(state_id);
         let boxes = self.blocks.0.shape(state.collision_shape);
         if boxes.is_empty() {
+            return false;
+        }
+        let name = self
+            .blocks
+            .0
+            .owner(state_id)
+            .map_or("stone", |entry| entry.identifier.path());
+        if matches!(
+            classify_block_name_ballistics(name, true),
+            Some((VoxelMaterialClass::Foliage | VoxelMaterialClass::Water, _))
+        ) {
             return false;
         }
         let lx = (p.x - f64::from(pos[0])) as f32;
@@ -2278,7 +2312,19 @@ fn handle_weapon_fire_request(
         tf.translation.y + f64::from(stance.controller.current_eye_height_m()),
         tf.translation.z,
     );
-    let Some(safe_muzzle) = resolve_safe_muzzle_origin(voxel_query, eye_pos, muzzle) else {
+    // If the client's muzzle_world lags vertically during a prone drop/stand transition (0..0.42 s)
+    // while still within legal reach, fall back to the server-authoritative eye + aim ray before
+    // rejecting WALL_OBSTRUCTED (never bypassing anti-cheat forged-reach or non-transition wall clips).
+    let in_stance_transition = stance.controller.transition_duration_s > 0.0
+        && stance.controller.transition_elapsed_s < stance.controller.transition_duration_s;
+    let safe_muzzle = resolve_safe_muzzle_origin(voxel_query, eye_pos, muzzle).or_else(|| {
+        if !in_stance_transition || muzzle.distance(eye_pos) > MAX_MUZZLE_EYE_DIST_M {
+            return None;
+        }
+        let fallback_muzzle = eye_pos + aim.normalize() * 0.55;
+        resolve_safe_muzzle_origin(voxel_query, eye_pos, fallback_muzzle)
+    });
+    let Some(safe_muzzle) = safe_muzzle else {
         send_sector0_to_player(
             packets,
             sender_session,
@@ -3648,6 +3694,8 @@ fn handle_player_stance_request(
                         // Leave synced_transform untouched. FixedPostUpdate sends
                         // the correction to the owner and waits for acknowledgement.
                         tf.set_if_neq(tf.with_translation(pushed));
+                        stance.prev_pos = Some(pushed);
+                        stance.pushback_grace_s = 0.25;
                     }
                 }
             }
@@ -4312,7 +4360,11 @@ fn step_prone_movement_and_pushback(
         } else {
             stance.steady_ground_ticks = 0;
         }
-        let crawl_speed_mps = if stance.is_rolling() || stance.post_roll_crawl_grace_s > 0.0 {
+        stance.pushback_grace_s = (stance.pushback_grace_s - FIXED_TICK_DT_S).max(0.0);
+        let crawl_speed_mps = if stance.is_rolling()
+            || stance.post_roll_crawl_grace_s > 0.0
+            || stance.pushback_grace_s > 0.0
+        {
             stance.controller.crawling = false;
             stance.controller.crawl_ready_delay_s = 0.0;
             0.0
@@ -4347,6 +4399,7 @@ fn step_prone_movement_and_pushback(
                     // Leave synced_transform untouched. FixedPostUpdate sends
                     // the correction to the owner and waits for acknowledgement.
                     tf.set_if_neq(tf.with_translation(pushed));
+                    stance.pushback_grace_s = 0.25;
                 }
             }
         }
@@ -5134,8 +5187,10 @@ pub(crate) fn step_small_arms_bullets(
         bullet.age_s += FIXED_TICK_DT_S;
         let (mut seg_start, mut seg_end) = bullet.state.step(FIXED_TICK_DT_S);
         let mut remaining_dt = FIXED_TICK_DT_S;
+        let mut solid_substeps = 0usize;
+        let mut foliage_passes = 0usize;
 
-        for _ in 0..MAX_BULLET_SUBSTEPS_PER_TICK {
+        while solid_substeps < MAX_BULLET_SUBSTEPS_PER_TICK && foliage_passes < 24 {
             if !bullet.state.proj.alive || remaining_dt <= 1e-4 {
                 break;
             }
@@ -5668,8 +5723,22 @@ pub(crate) fn step_small_arms_bullets(
                     );
                     let horiz =
                         Vec3::new(seg_dir.x as f32, 0.0, seg_dir.z as f32).normalize_or_zero();
+                    let rng_ric = next_unit_f32(&mut bullet.seed);
+                    let (graze_deg, surf_normal) = estimate_armor_graze_angle_deg(
+                        anat.zone,
+                        anat.surface_side,
+                        anat.surface_u,
+                        anat.surface_v,
+                        npc.yaw_rad,
+                        seg_dir.as_vec3(),
+                    );
                     if npc.is_dead() {
-                        let eval = evaluate_armored_hit(&mut npc.armor, ball_input);
+                        let eval = evaluate_armored_hit_with_angle(
+                            &mut npc.armor,
+                            ball_input,
+                            graze_deg,
+                            rng_ric,
+                        );
                         let unhelmeted_head_pop = bullet.head_pop_unhelmeted
                             && anat.zone == BodyZone::Head
                             && npc.armor.helmet.is_none()
@@ -5684,18 +5753,31 @@ pub(crate) fn step_small_arms_bullets(
                         npc.impulse = twitch;
                         npc.bump_event();
 
-                        broadcast_body_bullet_impact(
-                            &mut packets,
-                            &peer_positions,
-                            hit_pos,
-                            seg_dir,
-                            ammo.ammo_id,
-                            eval,
-                        );
+                        if eval.surface == ArmorSurfaceResult::Unarmored {
+                            broadcast_body_bullet_impact(
+                                &mut packets,
+                                &peer_positions,
+                                hit_pos,
+                                seg_dir,
+                                ammo.ammo_id,
+                                eval,
+                            );
+                        } else {
+                            broadcast_armor_impact_event(
+                                &mut packets,
+                                &peer_positions,
+                                npc.npc_id,
+                                anat.zone,
+                                eval,
+                                hit_pos,
+                                surf_normal,
+                            );
+                        }
                     } else {
                         let rng_u01 = next_unit_f32(&mut bullet.seed);
                         let RagdollNpc { medical, armor, .. } = &mut *npc;
-                        let eval = evaluate_armored_hit(armor, ball_input);
+                        let eval =
+                            evaluate_armored_hit_with_angle(armor, ball_input, graze_deg, rng_ric);
                         let unhelmeted_head_pop = bullet.head_pop_unhelmeted
                             && anat.zone == BodyZone::Head
                             && armor.helmet.is_none()
@@ -5758,14 +5840,48 @@ pub(crate) fn step_small_arms_bullets(
                         }
                         npc.bump_event();
 
-                        broadcast_body_bullet_impact(
-                            &mut packets,
-                            &peer_positions,
-                            hit_pos,
-                            seg_dir,
-                            ammo.ammo_id,
-                            eval,
-                        );
+                        if eval.surface == ArmorSurfaceResult::Unarmored {
+                            broadcast_body_bullet_impact(
+                                &mut packets,
+                                &peer_positions,
+                                hit_pos,
+                                seg_dir,
+                                ammo.ammo_id,
+                                eval,
+                            );
+                        } else {
+                            if eval.surface == ArmorSurfaceResult::PenetratedArmor
+                                && !eval.exit_armored
+                            {
+                                let exit_pos = (hit_pos + seg_dir * 0.34).to_array();
+                                let exit_msg =
+                                    ServerMessage::WeaponBulletImpact(WeaponBulletImpactMsg {
+                                        pos: exit_pos,
+                                        normal: seg_dir.as_vec3().to_array(),
+                                        material_class: MATERIAL_CLASS_FLESH,
+                                        ammo_id: ammo.ammo_id,
+                                        penetrated: false,
+                                        exit_pos: None,
+                                        break_block: false,
+                                    });
+                                broadcast_within_range(
+                                    &mut packets,
+                                    hit_pos,
+                                    IMPACT_BROADCAST_RANGE_M,
+                                    &peer_positions,
+                                    &exit_msg,
+                                );
+                            }
+                            broadcast_armor_impact_event(
+                                &mut packets,
+                                &peer_positions,
+                                npc.npc_id,
+                                anat.zone,
+                                eval,
+                                hit_pos,
+                                surf_normal,
+                            );
+                        }
 
                         if npc_src.is_none() {
                             send_sector0_to_player(
@@ -5902,22 +6018,30 @@ pub(crate) fn step_small_arms_bullets(
                             local_broken.insert(vhit.voxel);
                             broken_glass_blocks.push(vhit.voxel);
                         }
-                        let msg = ServerMessage::WeaponBulletImpact(WeaponBulletImpactMsg {
-                            pos: vhit.pos.to_array(),
-                            normal: vhit.normal.to_array(),
-                            material_class: vhit.material.wire_tag(),
-                            ammo_id: ammo.ammo_id,
-                            penetrated: true,
-                            exit_pos: Some(exit_pos.to_array()),
-                            break_block,
-                        });
-                        broadcast_within_range(
-                            &mut packets,
-                            vhit.pos,
-                            IMPACT_BROADCAST_RANGE_M,
-                            &peer_positions,
-                            &msg,
-                        );
+                        let is_foliage = vhit.material == VoxelMaterialClass::Foliage;
+                        if is_foliage {
+                            foliage_passes += 1;
+                        } else {
+                            solid_substeps += 1;
+                        }
+                        if !is_foliage || foliage_passes <= 2 {
+                            let msg = ServerMessage::WeaponBulletImpact(WeaponBulletImpactMsg {
+                                pos: vhit.pos.to_array(),
+                                normal: vhit.normal.to_array(),
+                                material_class: vhit.material.wire_tag(),
+                                ammo_id: ammo.ammo_id,
+                                penetrated: true,
+                                exit_pos: Some(exit_pos.to_array()),
+                                break_block,
+                            });
+                            broadcast_within_range(
+                                &mut packets,
+                                vhit.pos,
+                                IMPACT_BROADCAST_RANGE_M,
+                                &peer_positions,
+                                &msg,
+                            );
+                        }
                         let exit_dir = exit_vel.normalize_or_zero();
                         bullet.last_penetrated_voxel = Some(vhit.voxel);
                         seg_start = exit_pos + exit_dir * 0.01;
@@ -5926,6 +6050,7 @@ pub(crate) fn step_small_arms_bullets(
                         seg_end = bullet.state.proj.pos;
                     }
                     MaterialImpactOutcome::Ricochet { new_vel, .. } => {
+                        solid_substeps += 1;
                         let msg = ServerMessage::WeaponBulletBounce(WeaponBulletBounceMsg {
                             pos: vhit.pos.to_array(),
                             normal: vhit.normal.to_array(),
@@ -6978,11 +7103,10 @@ mod tests {
         assert!(
             msgs_stopped.iter().any(|m| matches!(
                 m,
-                ServerMessage::WeaponBulletImpact(imp)
-                    if imp.material_class == VoxelMaterialClass::MetalArmor.wire_tag()
-                    && !imp.penetrated
+                ServerMessage::ArmorImpactEvent(imp)
+                    if Some(imp.outcome) == ArmorSurfaceResult::StoppedByArmor.wire_outcome()
             )),
-            "armor-stopped hit must broadcast MetalArmor impact"
+            "armor-stopped hit must broadcast ArmorImpactEvent (StoppedByArmor)"
         );
         assert!(
             !msgs_stopped.iter().any(|m| matches!(
@@ -6993,7 +7117,7 @@ mod tests {
             "armor-stopped hit must NEVER broadcast Flesh blood impact"
         );
 
-        // 3) High-pen 5.45 BS pierces front thorax plate on NPC with unarmored back -> entry MetalArmor + exit Flesh!
+        // 3) High-pen 5.45 BS pierces front thorax plate on NPC with unarmored back -> entry ArmorImpactEvent + exit Flesh!
         app.world_mut().spawn(ActiveSmallArmsBullet {
             shooter,
             shooter_session,
@@ -7012,8 +7136,8 @@ mod tests {
         let msgs_pen = decode_outbound_sector0(&mut app);
         assert!(msgs_pen.iter().any(|m| matches!(
             m,
-            ServerMessage::WeaponBulletImpact(imp)
-                if imp.material_class == VoxelMaterialClass::MetalArmor.wire_tag()
+            ServerMessage::ArmorImpactEvent(imp)
+                if Some(imp.outcome) == ArmorSurfaceResult::PenetratedArmor.wire_outcome()
         )));
         assert!(
             msgs_pen.iter().any(|m| matches!(

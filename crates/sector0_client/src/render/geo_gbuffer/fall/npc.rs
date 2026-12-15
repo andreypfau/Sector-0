@@ -5,8 +5,9 @@ use super::{
     PeerDraw, Pose, Sector0ClientWorldState, Skin, landing, sample_voxel_light, solver, terrain,
 };
 use crate::infantry::catalog::ClientWeaponCatalog;
+use crate::protocol_bridge::Sector0ServerEvent;
 use crate::render::vfx_pass::Sector0VfxPool;
-use bevy::prelude::{MessageWriter, Res, ResMut, Resource, Time};
+use bevy::prelude::{MessageReader, MessageWriter, Res, ResMut, Resource, Time};
 use glam::{DVec3, Vec3};
 use mcrs_minecraft_block::definition::Blocks;
 use mcrs_minecraft_client_world::column_store::ColumnStore;
@@ -39,6 +40,8 @@ struct Actor {
     feet: peer::Footwork,
     fall: Option<Fall>,
     generation: u32,
+    wounds: Vec<(sector0_protocol::messages::BodyZone, u8, u8, u8)>,
+    stained_skin: Option<Skin>,
 }
 
 struct Fall {
@@ -153,6 +156,8 @@ impl Actor {
             feet: Default::default(),
             fall: None,
             generation: 0,
+            wounds: Vec::new(),
+            stained_skin: None,
         }
     }
     fn update(&mut self, e: RagdollNpcEntry, dt: f32, visible: bool) {
@@ -359,7 +364,7 @@ impl Actors {
                 })),
                 flinch: None,
                 fallen: a.palette(),
-                skin: skin.clone(),
+                skin: a.stained_skin.as_ref().unwrap_or(skin).clone(),
                 pose: a.pose,
                 // The renderer masks ids to 24 bits. Keep ordinary NPC and
                 // player shadows distinct even if their server ids match.
@@ -405,6 +410,7 @@ impl Actors {
 pub(in crate::render::geo_gbuffer) fn step(
     time: Res<Time>,
     mut actors: ResMut<Actors>,
+    mut server_events: MessageReader<Sector0ServerEvent>,
     world: Res<Sector0ClientWorldState>,
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
@@ -419,6 +425,68 @@ pub(in crate::render::geo_gbuffer) fn step(
             cols.block(BlockPos::new(p.x, p.y, p.z)).is_ok()
         })
     });
+    // Record pixel blood/wound marks onto struck NPCs (living & dead ragdolls) on flesh impacts.
+    if let Some(base_skin) = actors.skin.clone() {
+        use sector0_protocol::messages::{BodyZone, ServerMessage};
+        for ev in server_events.read() {
+            let ServerMessage::WeaponBulletImpact(imp) = &ev.message else {
+                continue;
+            };
+            if imp.material_class != 8 || !imp.pos.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let hit = DVec3::from_array(imp.pos);
+            let best = actors
+                .live
+                .iter_mut()
+                .filter_map(|(_, a)| {
+                    let dx = hit.x - a.pos.x;
+                    let dz = hit.z - a.pos.z;
+                    let dy = hit.y - a.pos.y;
+                    let h2 = dx * dx + dz * dz;
+                    (h2 <= 0.85 * 0.85 && (-0.25..=2.05).contains(&dy)).then_some((a, h2, dy))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((actor, _, dy)) = best {
+                let local = glam::Quat::from_rotation_y(-actor.yaw)
+                    * (hit - actor.pos).as_vec3();
+                let zone = if dy >= 1.42 {
+                    BodyZone::Head
+                } else if dy >= 0.72 {
+                    if local.x > 0.22 {
+                        BodyZone::RightArm
+                    } else if local.x < -0.22 {
+                        BodyZone::LeftArm
+                    } else if dy >= 1.06 {
+                        BodyZone::Thorax
+                    } else {
+                        BodyZone::Stomach
+                    }
+                } else if local.x >= 0.0 {
+                    BodyZone::RightLeg
+                } else {
+                    BodyZone::LeftLeg
+                };
+                let side = if local.z.abs() >= local.x.abs() {
+                    u8::from(local.z > 0.0)
+                } else if local.x > 0.0 {
+                    2
+                } else {
+                    3
+                };
+                let hash = (imp.pos[0].to_bits() as u32) ^ (imp.pos[1].to_bits() as u32).rotate_left(5);
+                let u = 48u8.saturating_add((hash % 160) as u8);
+                let v = 40u8.saturating_add(((hash >> 8) % 168) as u8);
+                if actor.wounds.len() < 12 {
+                    actor.wounds.push((zone, side, u, v));
+                    let skin = actor.stained_skin.get_or_insert_with(|| base_skin.clone());
+                    super::paint_wound_mark(skin, zone, side, u, v);
+                }
+            }
+        }
+    } else {
+        for _ in server_events.read() {}
+    }
     let Some((cols, blocks)) = terrain else {
         return;
     };

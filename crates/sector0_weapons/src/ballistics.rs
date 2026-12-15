@@ -60,8 +60,8 @@ impl VoxelMaterialClass {
                 material: Self::Foliage,
                 max_ricochet_deg: 0.0,
                 ricochet_base_chance: 0.0,
-                pen_cost_per_m: 2.0,
-                vel_loss_per_m: 0.05,
+                pen_cost_per_m: 0.0,
+                vel_loss_per_m: 0.015,
                 breaks_on_hit: false,
             },
             Self::Wood => MaterialBallisticsDef {
@@ -266,6 +266,25 @@ pub fn resolve_voxel_impact(
     let n_len = normal.length();
     if !speed.is_finite() || speed <= 1e-3 || !n_len.is_finite() || n_len <= 1e-6 {
         return stop_bullet(bullet);
+    }
+
+    // Foliage is always freely shootable/penetrable, even after prior ricochets.
+    if material == VoxelMaterialClass::Foliage {
+        let d_hat = bullet.proj.vel / speed;
+        let vel_loss = f64::from((0.015 * chord_m).clamp(0.0, 0.08));
+        let exit_speed = (speed * (1.0 - vel_loss)).max(MIN_EXIT_SPEED_MPS);
+        let exit_dir = deflect_in_cone(d_hat, 0.15, rng_cone_xy);
+        let exit_vel = exit_dir * exit_speed;
+        if !exit_vel.is_finite() {
+            return stop_bullet(bullet);
+        }
+        bullet.proj.vel = exit_vel;
+        let (_cur_dmg, base_pen) = effective_terminal_stats(ammo, exit_speed as f32);
+        return MaterialImpactOutcome::Penetrated {
+            exit_vel,
+            remaining_pen: (base_pen * bullet.pen_mult.max(0.0)).max(0.1),
+            break_block: false,
+        };
     }
 
     // Hard cap: after 2 ricochets the deformed bullet always fragments on the next impact.

@@ -2,27 +2,34 @@ use bevy::ecs::system::SystemParam;
 use bevy::math::DVec3;
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
-use mcrs_minecraft_block::definition::{BlockStateFlags, Blocks};
+use mcrs_minecraft_block::block_keys::Block;
+use mcrs_minecraft_block::definition::{BlockDefinitions, BlockStateFlags, Blocks};
 use mcrs_minecraft_block::fluid_keys::Fluid;
+use mcrs_minecraft_client_world::attack_input::AttackInput;
 use mcrs_minecraft_client_world::block_prediction::BlockPredictions;
-use mcrs_minecraft_client_world::block_target::Target;
+use mcrs_minecraft_client_world::block_target::{EntityBox, Reach, Target, target as raycast_target};
 use mcrs_minecraft_client_world::column_store::ColumnStore;
-use mcrs_minecraft_client_world::frame_target::FrameTarget;
+use mcrs_minecraft_client_world::frame_target::{FrameTarget, Targets};
 use mcrs_minecraft_client_world::local_motion::{self, LocalMotion};
-use mcrs_minecraft_client_world::player::Player;
+use mcrs_minecraft_client_world::player::{Player, look_direction};
 use mcrs_minecraft_client_world::screen::Screen;
+use mcrs_minecraft_client_world::section::AIR;
 use mcrs_minecraft_engine_item::{Selected, Slots};
 use mcrs_minecraft_engine_world::entity::physics::Transform as PhysicsTransform;
+use mcrs_minecraft_entity::entity_type_keys::EntityType;
+use mcrs_minecraft_entity_visual::{HostEntity, dimensions};
 use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
 use mcrs_minecraft_gui_screen::ScreenStack;
 use mcrs_minecraft_item_component::CustomData;
 use mcrs_minecraft_network::client::ClientConnection;
 use mcrs_minecraft_protocol::{VarInt, WritePacket};
 use mcrs_minecraft_protocol_game::player::PlayerAction;
-use mcrs_minecraft_protocol_game::serverbound::{ServerboundPlayerAction, ServerboundUseItemOn};
+use mcrs_minecraft_protocol_game::serverbound::{
+    ServerboundAttack, ServerboundPlayerAction, ServerboundPunch, ServerboundUseItemOn,
+};
 use mcrs_minecraft_protocol_game::{Direction, Hand};
 use mcrs_minecraft_volume::BlockVolume;
-use mcrs_voxel::BlockPos;
+use mcrs_voxel::{BlockPos, BlockStateId};
 use sector0_protocol::messages::{
     ClientMessage, MOVEMENT_EVENT_MINE_BLOCK, MOVEMENT_EVENT_PUNCH_AIR, MOVEMENT_EVENT_PUNCH_HIT,
     PlayerMovementEventMsg,
@@ -49,6 +56,119 @@ pub(crate) struct WorldInteractState {
     pub(crate) dig_progress: f32,
     pub(crate) dig_cooldown_ticks: u8,
     pub(crate) dig_swing_ticks: u8,
+    pub(crate) latched_attack_presses: u32,
+    pub(crate) latched_attack_down: bool,
+    pub(crate) latched_screen_open: bool,
+}
+
+pub(crate) fn reach_for_mode(mode: GameMode) -> Reach {
+    match mode {
+        GameMode::Creative => Reach {
+            block: 5.0,
+            entity: 5.0,
+        },
+        _ => Reach {
+            block: 4.5,
+            entity: 3.0,
+        },
+    }
+}
+
+fn broken_state(blocks: &BlockDefinitions, old: BlockStateId) -> BlockStateId {
+    match blocks.state(old).fluid {
+        Some(fluid) if fluid.fluid == Fluid::Water.id() => {
+            blocks.default_state_of(Block::Water.id())
+        }
+        _ => AIR,
+    }
+}
+
+/// Raycasts blocks and non-host world entities, excluding `HostEntity` (notably `LocalPlayerBody`,
+/// whose bounding box encloses the local player's eye at `t = 0.0` in upstream `mcrs`).
+#[must_use]
+pub(crate) fn pick_non_host_target(
+    transform: &PhysicsTransform,
+    motion: Option<&LocalMotion>,
+    reach: Reach,
+    blocks: &BlockDefinitions,
+    store: &ColumnStore,
+    targets: &Query<Targets, (Without<Player>, Without<HostEntity>)>,
+) -> Option<Target> {
+    let eye = transform.translation + DVec3::Y * f64::from(local_motion::eye_height(motion));
+    let rotation = transform.rotation;
+    let direction = look_direction(rotation.yaw(), rotation.pitch())
+        .as_dvec3()
+        .normalize();
+    let boxes = targets.iter().filter_map(|(entity, client, m, data)| {
+        if matches!(client.kind, EntityType::Item | EntityType::ExperienceOrb) || data.is_dying() {
+            return None;
+        }
+        let size = dimensions(client, data)?;
+        let half_w = f64::from(size.width) * 0.5;
+        let p = m.current.position;
+        Some(EntityBox {
+            entity,
+            min: DVec3::new(p.x - half_w, p.y, p.z - half_w),
+            max: DVec3::new(p.x + half_w, p.y + f64::from(size.height), p.z + half_w),
+        })
+    });
+    raycast_target(
+        eye,
+        direction,
+        reach,
+        |pos| {
+            let state = store.block(pos).unwrap_or(AIR);
+            blocks.shape(blocks.state(state).selection_shape)
+        },
+        boxes,
+    )
+}
+
+/// Recomputes `Player`'s `FrameTarget` after `mcrs`'s `FrameTargetSystems`, excluding `HostEntity`
+/// so `LocalPlayerBody` never hijacks block breaking, block placement, door interaction, or punches.
+pub(crate) fn recompute_frame_target_without_hosts(
+    mut player_q: Query<
+        (
+            &PhysicsTransform,
+            Option<&LocalMotion>,
+            Option<&PlayerGameMode>,
+            &mut FrameTarget,
+        ),
+        With<Player>,
+    >,
+    blocks: Option<Res<Blocks>>,
+    store: Option<Res<ColumnStore>>,
+    targets: Query<Targets, (Without<Player>, Without<HostEntity>)>,
+) {
+    let Ok((transform, motion, mode, mut frame)) = player_q.single_mut() else {
+        return;
+    };
+    let next = match (blocks, store) {
+        (Some(blocks), Some(store)) => {
+            let reach = reach_for_mode(mode.map_or(GameMode::Survival, |m| m.0));
+            pick_non_host_target(transform, motion, reach, &blocks.0, &store, &targets)
+        }
+        _ => None,
+    };
+    frame.set_if_neq(FrameTarget(next));
+}
+
+/// Captures `mcrs` `AttackInput` into `WorldInteractState` and clears `AttackInput` before
+/// `mcrs_minecraft_client_world::block_breaking::attack` runs (whose missing `Without<HostEntity>`
+/// filter causes it to attack `LocalPlayerBody` at `i32::MIN` instead of breaking blocks).
+pub(crate) fn latch_and_clear_mcrs_attack_input(
+    mut state: ResMut<WorldInteractState>,
+    mut attack: Option<ResMut<AttackInput>>,
+) {
+    if let Some(a) = attack.as_mut() {
+        state.latched_attack_presses = state.latched_attack_presses.saturating_add(a.presses);
+        state.latched_attack_down = a.down;
+        state.latched_screen_open = a.screen_open;
+        a.presses = 0;
+        a.down = false;
+    } else {
+        state.latched_attack_down = false;
+    }
 }
 
 #[derive(SystemParam)]
@@ -95,6 +215,45 @@ impl InteractUiGuard<'_, '_> {
         let ent = slots.get(usize::from(sel.0))?;
         self.custom_data.get(ent).ok()?.0.get_string("sector0_item_id")
     }
+}
+
+/// Returns true for non-solid / shoot-through foliage blocks so client weapon obstruction and
+/// vehicle aim rays match server `McrsSmallArmsVoxelQuery` foliage exemptions.
+#[must_use]
+pub(crate) fn is_foliage_block_name(path: &str) -> bool {
+    path.ends_with("_leaves")
+        || path == "mangrove_roots"
+        || path.contains("vine")
+        || path.contains("grass")
+        || path.contains("fern")
+        || path.contains("bush")
+        || path.contains("flower")
+        || path.contains("sapling")
+        || path.contains("azalea")
+        || path == "moss_carpet"
+        || path == "lily_pad"
+        || path == "bamboo"
+        || path == "sugar_cane"
+        || path == "wheat"
+        || path == "carrots"
+        || path == "potatoes"
+        || path == "beetroots"
+        || path == "cobweb"
+}
+
+/// Interactive world blocks that toggle on `E` (even while holding a firearm) or single-click RMB.
+#[must_use]
+pub(crate) fn is_interactive_block_name(path: &str) -> bool {
+    (path.ends_with("_door") && path != "iron_door")
+        || (path.ends_with("_trapdoor") && path != "iron_trapdoor")
+        || path.ends_with("_fence_gate")
+        || path == "lever"
+        || path.ends_with("_button")
+        || path == "repeater"
+        || path == "comparator"
+        || path == "daylight_detector"
+        || path == "note_block"
+        || path.ends_with("copper_bulb")
 }
 
 /// Items whose RMB belongs to Sector-0 tactical/UAV/grenade/consumable handlers
@@ -185,7 +344,10 @@ pub(crate) fn punch_swing_offset(remaining_s: f32) -> glam::Vec3 {
 pub(crate) fn poll_world_block_interact(
     time: Res<Time>,
     buttons: Res<ButtonInput<MouseButton>>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
     guard: InteractUiGuard<'_, '_>,
+    blocks: Option<Res<Blocks>>,
+    columns: Option<Res<ColumnStore>>,
     world_state: Res<Sector0ClientWorldState>,
     mut inf: ResMut<InfantryControlState>,
     mut state: ResMut<WorldInteractState>,
@@ -203,6 +365,18 @@ pub(crate) fn poll_world_block_interact(
     let active_weapon = active_weapon_state(&world_state, &inf).is_some();
     let held_item_id = guard.held_sector0_item_id();
     let target = target_q.iter().next().and_then(|t| t.0);
+    let target_is_interactive = matches!(target, Some(Target::Block(hit)) if {
+        columns
+            .as_deref()
+            .zip(blocks.as_deref())
+            .and_then(|(cols, blks)| {
+                let st = cols.block(hit.pos).ok()?;
+                Some(is_interactive_block_name(
+                    blks.owner(st)?.identifier.path(),
+                ))
+            })
+            .unwrap_or(false)
+    });
 
     let holding_grenade = matches!(held_item_id, Some("m67_frag_grenade" | "f1_frag_grenade"));
 
@@ -232,10 +406,50 @@ pub(crate) fn poll_world_block_interact(
         }
     }
 
-    // 2. RMB block placement & interactive block use (doors, levers, buttons, blocks).
+    // 2a. `E` (Cyrillic `У`) interacts with targeted doors/trapdoors/gates/levers/buttons even
+    // while holding a firearm or Sector-0 gear, suppressing native inventory opening.
+    if target_is_interactive
+        && keys.just_pressed(KeyCode::KeyE)
+        && let Some(Target::Block(hit)) = target
+        && let Some(mut conn) = connections.iter_mut().next()
+    {
+        keys.clear_just_pressed(KeyCode::KeyE);
+        state.use_repeat_s = USE_REPEAT_INTERVAL_S;
+        let seq = predictions
+            .as_deref_mut()
+            .map_or(0, BlockPredictions::next_sequence);
+        let cursor = (hit.point
+            - DVec3::new(
+                f64::from(hit.pos.x),
+                f64::from(hit.pos.y),
+                f64::from(hit.pos.z),
+            ))
+        .clamp(DVec3::ZERO, DVec3::ONE);
+        let _ = conn.write_packet_fallible(&ServerboundUseItemOn {
+            hand: Hand::Main,
+            block_pos: hit.pos,
+            face: hit.face,
+            cursor_x: cursor.x as f32,
+            cursor_y: cursor.y as f32,
+            cursor_z: cursor.z as f32,
+            inside_block: false,
+            world_border_hit: false,
+            sequence: VarInt(seq),
+        });
+        if !active_weapon {
+            inf.punch_swing_s = PUNCH_SWING_DUR_S;
+        }
+        return;
+    }
+
+    // 2b. RMB block placement & single-click interactive block use (never auto-repeat toggles).
     if !sector0_owns_rmb(held_item_id, active_weapon) {
-        let want_use = buttons.just_pressed(MouseButton::Right)
-            || (buttons.pressed(MouseButton::Right) && state.use_repeat_s <= 0.0);
+        let want_use = if target_is_interactive {
+            buttons.just_pressed(MouseButton::Right)
+        } else {
+            buttons.just_pressed(MouseButton::Right)
+                || (buttons.pressed(MouseButton::Right) && state.use_repeat_s <= 0.0)
+        };
         if want_use
             && let Some(Target::Block(hit)) = target
             && let Some(mut conn) = connections.iter_mut().next()
@@ -277,38 +491,22 @@ pub(crate) fn poll_world_block_interact(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn tick_survival_block_breaking(
+pub(crate) fn tick_world_block_breaking(
     buttons: Res<ButtonInput<MouseButton>>,
     guard: InteractUiGuard<'_, '_>,
     world_state: Res<Sector0ClientWorldState>,
     mut inf: ResMut<InfantryControlState>,
     mut state: ResMut<WorldInteractState>,
     blocks: Option<Res<Blocks>>,
-    store: Option<Res<ColumnStore>>,
+    store: Option<ResMut<ColumnStore>>,
     mut predictions: Option<ResMut<BlockPredictions>>,
-    player_q: Query<
-        (
-            &PhysicsTransform,
-            Option<&LocalMotion>,
-            &PlayerGameMode,
-            &FrameTarget,
-        ),
-        With<Player>,
-    >,
+    player_q: Query<(&PhysicsTransform, Option<&LocalMotion>, &PlayerGameMode), With<Player>>,
+    targets: Query<Targets, (Without<Player>, Without<HostEntity>)>,
     mut connections: Query<&mut ClientConnection>,
 ) {
     state.dig_cooldown_ticks = state.dig_cooldown_ticks.saturating_sub(1);
-    let Ok((tf, motion, mode, target)) = player_q.single() else {
-        state.dig_active = None;
-        state.dig_progress = 0.0;
-        return;
-    };
-
-    let active_weapon = active_weapon_state(&world_state, &inf).is_some();
-    let can_dig = mode.0 == GameMode::Survival
-        && guard.cursor_ready(&inf)
-        && !active_weapon
-        && buttons.pressed(MouseButton::Left);
+    let presses = std::mem::take(&mut state.latched_attack_presses);
+    let lmb_down = state.latched_attack_down || buttons.pressed(MouseButton::Left);
 
     let abort_active = |state: &mut WorldInteractState,
                         connections: &mut Query<&mut ClientConnection>| {
@@ -326,12 +524,59 @@ pub(crate) fn tick_survival_block_breaking(
         }
     };
 
-    if !can_dig {
+    let Ok((tf, motion, mode)) = player_q.single() else {
+        state.dig_active = None;
+        state.dig_progress = 0.0;
+        return;
+    };
+
+    let active_weapon = active_weapon_state(&world_state, &inf).is_some();
+    let holding_grenade = matches!(
+        guard.held_sector0_item_id(),
+        Some("m67_frag_grenade" | "f1_frag_grenade" | "smoke_grenade_m18")
+    );
+    let can_interact = !state.latched_screen_open
+        && guard.cursor_ready(&inf)
+        && !active_weapon
+        && !holding_grenade
+        && mode.0 != GameMode::Spectator;
+
+    if !can_interact || (!lmb_down && presses == 0) {
         abort_active(&mut state, &mut connections);
         return;
     }
 
-    let (Some(Target::Block(hit)), Some(blocks), Some(store)) = (target.0, blocks, store) else {
+    let (Some(blocks), Some(mut store)) = (blocks, store) else {
+        abort_active(&mut state, &mut connections);
+        return;
+    };
+
+    let target = pick_non_host_target(
+        tf,
+        motion,
+        reach_for_mode(mode.0),
+        &blocks.0,
+        &store,
+        &targets,
+    );
+
+    // Real non-host entity melee attack on LMB click.
+    if presses > 0
+        && let Some(Target::Entity(hit)) = target
+    {
+        abort_active(&mut state, &mut connections);
+        if let Ok((_, client, _, _)) = targets.get(hit.entity)
+            && let Some(mut conn) = connections.iter_mut().next()
+        {
+            let _ = conn.write_packet_fallible(&ServerboundAttack {
+                entity_id: VarInt(client.network_id),
+            });
+            let _ = conn.write_packet_fallible(&ServerboundPunch);
+        }
+        return;
+    }
+
+    let Some(Target::Block(hit)) = target else {
         abort_active(&mut state, &mut connections);
         return;
     };
@@ -341,22 +586,28 @@ pub(crate) fn tick_survival_block_breaking(
         return;
     };
     let data = blocks.0.state(block_state);
-    if data.flags.contains(BlockStateFlags::IS_AIR) || data.hardness < 0.0 {
+    if data.flags.contains(BlockStateFlags::IS_AIR) {
         abort_active(&mut state, &mut connections);
         return;
     }
 
-    if state.dig_active.is_some_and(|(p, _)| p != hit.pos) {
+    // Creative mode: instant break on click OR held LMB (5-tick vanilla repeat cooldown),
+    // with immediate client prediction + BlockPredictions record + StartDestroyBlock.
+    if mode.0 == GameMode::Creative {
         abort_active(&mut state, &mut connections);
-    }
-
-    if state.dig_active.is_none() {
-        if state.dig_cooldown_ticks > 0 {
+        let fire_break = presses > 0 || (lmb_down && state.dig_cooldown_ticks == 0);
+        if !fire_break {
             return;
         }
         let seq = predictions
             .as_deref_mut()
             .map_or(0, BlockPredictions::next_sequence);
+        let replacement = broken_state(&blocks.0, block_state);
+        if let Some(replaced) = store.set_block(hit.pos, replacement)
+            && let Some(pred) = predictions.as_deref_mut()
+        {
+            pred.record(seq, hit.pos, replaced);
+        }
         if let Some(mut conn) = connections.iter_mut().next() {
             let _ = conn.write_packet_fallible(&ServerboundPlayerAction {
                 action: PlayerAction::StartDestroyBlock,
@@ -364,10 +615,29 @@ pub(crate) fn tick_survival_block_breaking(
                 direction: hit.face,
                 sequence: VarInt(seq),
             });
+            let _ = conn.write_packet_fallible(&ServerboundPunch);
+            let _ = send_sector0_client_message(
+                &mut conn,
+                &ClientMessage::PlayerMovementEvent(PlayerMovementEventMsg {
+                    movement_flags: 0,
+                    event_kind: MOVEMENT_EVENT_MINE_BLOCK,
+                    roll_dir_x_q: 0,
+                    roll_dir_z_q: 0,
+                }),
+            );
         }
-        state.dig_active = Some((hit.pos, hit.face));
-        state.dig_progress = 0.0;
-        state.dig_swing_ticks = 0;
+        inf.punch_swing_s = PUNCH_SWING_DUR_S;
+        state.dig_cooldown_ticks = DIG_BREAK_COOLDOWN_TICKS;
+        return;
+    }
+
+    if mode.0 != GameMode::Survival || data.hardness < 0.0 {
+        abort_active(&mut state, &mut connections);
+        return;
+    }
+
+    if state.dig_active.is_some_and(|(p, _)| p != hit.pos) {
+        abort_active(&mut state, &mut connections);
     }
 
     let eye = tf.translation + DVec3::Y * f64::from(local_motion::eye_height(motion));
@@ -383,11 +653,53 @@ pub(crate) fn tick_survival_block_breaking(
         .flags
         .contains(BlockStateFlags::REQUIRES_CORRECT_TOOL_FOR_DROPS);
     let rate = survival_dig_rate_per_tick(data.hardness, requires_tool, on_ground, eyes_in_water);
+
+    let started_this_tick = state.dig_active.is_none();
+    if started_this_tick {
+        if state.dig_cooldown_ticks > 0 && presses == 0 {
+            return;
+        }
+        let seq = predictions
+            .as_deref_mut()
+            .map_or(0, BlockPredictions::next_sequence);
+        if rate >= 1.0 {
+            // Instant-break survival block (grass, flowers, torches, etc.): predict immediately
+            // and send StartDestroyBlock only (matching vanilla server instant break).
+            let replacement = broken_state(&blocks.0, block_state);
+            if let Some(replaced) = store.set_block(hit.pos, replacement)
+                && let Some(pred) = predictions.as_deref_mut()
+            {
+                pred.record(seq, hit.pos, replaced);
+            }
+        }
+        if let Some(mut conn) = connections.iter_mut().next() {
+            let _ = conn.write_packet_fallible(&ServerboundPlayerAction {
+                action: PlayerAction::StartDestroyBlock,
+                pos: hit.pos,
+                direction: hit.face,
+                sequence: VarInt(seq),
+            });
+            let _ = conn.write_packet_fallible(&ServerboundPunch);
+        }
+        if rate >= 1.0 {
+            inf.punch_swing_s = PUNCH_SWING_DUR_S;
+            state.dig_active = None;
+            state.dig_progress = 0.0;
+            state.dig_swing_ticks = 0;
+            state.dig_cooldown_ticks = DIG_BREAK_COOLDOWN_TICKS;
+            return;
+        }
+        state.dig_active = Some((hit.pos, hit.face));
+        state.dig_progress = 0.0;
+        state.dig_swing_ticks = 0;
+    }
+
     state.dig_progress += rate;
 
     if state.dig_swing_ticks.is_multiple_of(5) {
         inf.punch_swing_s = PUNCH_SWING_DUR_S;
         if let Some(mut conn) = connections.iter_mut().next() {
+            let _ = conn.write_packet_fallible(&ServerboundPunch);
             let _ = send_sector0_client_message(
                 &mut conn,
                 &ClientMessage::PlayerMovementEvent(PlayerMovementEventMsg {
@@ -405,6 +717,12 @@ pub(crate) fn tick_survival_block_breaking(
         let seq = predictions
             .as_deref_mut()
             .map_or(0, BlockPredictions::next_sequence);
+        let replacement = broken_state(&blocks.0, block_state);
+        if let Some(replaced) = store.set_block(hit.pos, replacement)
+            && let Some(pred) = predictions.as_deref_mut()
+        {
+            pred.record(seq, hit.pos, replaced);
+        }
         if let Some(mut conn) = connections.iter_mut().next() {
             let _ = conn.write_packet_fallible(&ServerboundPlayerAction {
                 action: PlayerAction::StopDestroyBlock,

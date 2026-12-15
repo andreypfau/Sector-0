@@ -61,15 +61,16 @@ pub(super) fn advance_gait(s: &mut InfantryControlState, speed: f32, sprint: boo
 /// Vertical displacement (m), pitch and roll (degrees), sampled in the same
 /// phase as the feet. Two contacts and one weight transfer per stride.
 pub(super) fn step(s: &InfantryControlState) -> (f32, f32, f32) {
+    let ads_damp = 1.0 - s.ads_progress_01.clamp(0.0, 1.0) * 0.62;
     let strength = s.walk_bob_strength
-        * (1. - s.ads_progress_01).powi(2)
+        * ads_damp
         * (1. + 0.58 * s.smooth_eye_offset_m).clamp(0., 1.);
     let run = s.sprint_blend_01;
     let p = s.walk_bob_phase;
     (
-        -(2. * p).cos() * (0.009 + 0.011 * run) * strength,
-        (2. * p - 0.25).sin() * (0.09 + 0.16 * run) * strength,
-        p.sin() * (0.24 + 0.38 * run) * strength,
+        -(2. * p).cos() * (0.011 + 0.013 * run) * strength,
+        (2. * p - 0.25).sin() * (0.11 + 0.18 * run) * strength,
+        p.sin() * (0.30 + 0.44 * run) * strength,
     )
 }
 
@@ -220,7 +221,11 @@ mod tests {
         let b = step(&s);
         assert!((a.0 - b.0).abs() > 0.025 && b.2.abs() > 0.4);
         s.ads_progress_01 = 1.;
-        assert!(step(&s).0.abs() < 0.002);
+        let ads_step = step(&s);
+        assert!(
+            ads_step.0.abs() > 0.003 && ads_step.0.abs() < 0.012,
+            "ADS camera bob should stay subtle yet alive: {ads_step:?}"
+        );
         s.ads_progress_01 = 0.;
         let phase = s.walk_bob_phase;
         for _ in 0..60 {

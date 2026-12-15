@@ -389,13 +389,24 @@ impl Action {
                 "animation.charcoal_blister.swallow_hand",
                 (t - 0.55).min(1.2),
             ),
-            AdrenalineSyringe if t < 1. => ("animation.adrenaline_syringe.dial_dose", t),
-            AdrenalineSyringe => (
-                "animation.adrenaline_syringe.uncap_inject",
-                (t - 1.).min(1.9),
-            ),
-            MorphineSyringe if t < 1. => ("animation.morphine_syringe.dial_dose", t),
-            MorphineSyringe => ("animation.morphine_syringe.uncap_inject", (t - 1.).min(1.9)),
+            // Play full authored dial_dose (1.0s) + uncap_inject (1.9s) = 2.9s scaled smoothly
+            // onto the 20%-faster authoritative duration (2.30s = 46 ticks) without truncation.
+            AdrenalineSyringe => {
+                let st = self.motion.progress.clamp(0., 1.) * 2.9;
+                if st < 1. {
+                    ("animation.adrenaline_syringe.dial_dose", st)
+                } else {
+                    ("animation.adrenaline_syringe.uncap_inject", (st - 1.).min(1.9))
+                }
+            }
+            MorphineSyringe => {
+                let st = self.motion.progress.clamp(0., 1.) * 2.9;
+                if st < 1. {
+                    ("animation.morphine_syringe.dial_dose", st)
+                } else {
+                    ("animation.morphine_syringe.uncap_inject", (st - 1.).min(1.9))
+                }
+            }
         };
         WeaponAnimPlayback {
             clip: ActiveWeaponClip::Use(key),
@@ -434,15 +445,25 @@ impl Action {
         }
         let w = self.motion.sample(p.crouch, p.prone, false).blend;
         let sleeve = self.motion.sleeve_offset(p.prone, p.treatment_wall);
+        let old_pelvis_z = body[4].w_axis.z;
         for ring in &mut body[2..5] {
-            // Account for the rotated outer skin, not just its centre.
+            // Account for the rotated outer skin (plus vest bulk margin), not just its centre.
             // A corner of the chest can otherwise cross the bottom of the view.
             let clearance = if self.raised_wrap() || self.motion.item.is_blister() {
-                0.32 + sleeve.z + ring.x_axis.z.abs() * 0.266 + ring.z_axis.z.abs() * 0.141
+                0.35 + sleeve.z + ring.x_axis.z.abs() * 0.266 + ring.z_axis.z.abs() * 0.141
             } else {
                 0.174
             };
             ring.w_axis.z += (clearance - ring.w_axis.z).max(0.) * w;
+        }
+        // Keep hips & legs physically attached to the shifted pelvis during arm/blister
+        // close-ups so looking down never tears the torso apart from the legs!
+        // Leg treatments (`presents_leg`) deliberately leave the raised knee in front of the chest.
+        if self.raised_wrap() || self.motion.item.is_blister() {
+            let pelvis_dz = body[4].w_axis.z - old_pelvis_z;
+            for leg_joint in &mut body[11..17] {
+                leg_joint.w_axis.z += pelvis_dz;
+            }
         }
         for i in [5, 8] {
             let original = body[i].w_axis.truncate();
@@ -971,13 +992,20 @@ mod tests {
             for b in &body[2..5] {
                 assert!(b.w_axis.z >= 0.15);
             }
-            // In the eye pass sleeves rotate with the locally adjusted
-            // shoulders. Contact positions and the legs stay in world pose.
+            // Contact positions stay exact. Leg treatments leave the raised knee in
+            // front of the chest; arm treatments keep hips/legs attached to the pelvis.
             for i in [7, 10] {
                 assert_eq!(body[i].w_axis, joints[i].w_axis);
                 assert!((body[i].determinant() - 1.).abs() < 1e-4);
             }
-            assert_eq!(body[11..], joints[11..]);
+            if zone == BodyZone::RightLeg {
+                assert_eq!(body[11..], joints[11..]);
+            } else {
+                assert!(
+                    (body[11].w_axis.z - body[4].w_axis.z).abs() < 0.08,
+                    "arm treatment must not split hips from pelvis"
+                );
+            }
         }
     }
 
@@ -1271,7 +1299,7 @@ mod tests {
                                     weight: 1.,
                                     other: false,
                                 },
-                                duration: 2.9,
+                                duration: 2.3,
                                 steps: 1,
                             };
                             let pose = Pose::default();
@@ -1328,7 +1356,7 @@ mod tests {
                                     weight: 1.,
                                     other: false,
                                 },
-                                duration: if item == FieldPlaster { 1.2 } else { 2.9 },
+                                duration: if item == FieldPlaster { 1.2 } else { 2.3 },
                                 steps: 1,
                             };
                             let pose = Pose::default();
@@ -1490,8 +1518,8 @@ mod tests {
             (CmsKit, 41, 4),
             (AnalginBlister, 35, 1),
             (CharcoalBlister, 35, 1),
-            (AdrenalineSyringe, 58, 1),
-            (MorphineSyringe, 58, 1),
+            (AdrenalineSyringe, 46, 1),
+            (MorphineSyringe, 46, 1),
         ] {
             let (mesh, set) = material(item);
             assert!(!mesh.indices.is_empty());

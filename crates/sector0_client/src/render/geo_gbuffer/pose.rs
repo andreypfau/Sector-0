@@ -78,12 +78,18 @@ pub(super) fn carrying_device(
 ) -> (Palette, Mat4) {
     let mut body = body_pose(p);
     let eye = body[1].w_axis.truncate() + Vec3::Y * 0.19;
-    let (base, right, left) = p.operator.pose(device, eye, false, p.device_time, p.moving);
+    let motion = crate::tactical::presentation::HandMotion {
+        walk_phase: p.phase,
+        walk_strength: p.moving,
+        sprint: p.sprint,
+        ..Default::default()
+    };
+    let (base, right, left) = p.operator.pose(device, eye, false, p.device_time, motion);
     let pivot = body[2].w_axis.truncate();
     let q = Quat::from_mat4(&body[3]) * Quat::from_rotation_x(p.pitch.clamp(-0.5, 0.5) * 0.36);
     let tilt = Mat4::from_rotation_translation(q, pivot - q * pivot);
-    let two_handed = !device.is_one_handed()
-        || (device.is_grenade() && (p.operator.grenade_pin || p.operator.grenade_cook));
+    let two_handed =
+        !device.is_one_handed() || (device.is_grenade() && p.operator.show_grenade_left_hand());
     for (side, wrist, index) in [(1., right, 5), (-1., left, 8)] {
         if side < 0. && !two_handed && p.operator.worn <= 0. {
             continue;
@@ -113,8 +119,8 @@ pub(super) fn carrying_device(
     });
     let wall = fit_core(&mut body, base_motion(p, slim), p.roll.is_some());
     let hide_thrown = device.is_grenade()
-        && p.operator.grenade_throw > 0.15
-        && p.operator.grenade_throw < 0.88;
+        && p.operator.grenade_throw > 0.12
+        && p.operator.grenade_throw < 0.64;
     let prop_scale = if hide_thrown {
         0.0
     } else {
@@ -237,16 +243,26 @@ pub(super) fn solve(
         BODY_ACTION_RELOAD_DRY => ActiveWeaponClip::ReloadEmpty,
         BODY_ACTION_RELOAD_TAC => ActiveWeaponClip::ReloadTactical,
         BODY_ACTION_INSPECT => ActiveWeaponClip::Inspect,
+        _ if p.bolt_cycle_t > 0.001 && clips.clips.contains_key("bolt_cycle") => {
+            ActiveWeaponClip::BoltCycle
+        }
         _ => ActiveWeaponClip::Idle,
     };
     let inspect = clip == ActiveWeaponClip::Inspect;
+    let bolt_cycle = clip == ActiveWeaponClip::BoltCycle;
     let reload = matches!(
         clip,
         ActiveWeaponClip::ReloadEmpty | ActiveWeaponClip::ReloadTactical
     );
-    let t = if reload || inspect { p.progress } else { 0. };
+    let t = if bolt_cycle {
+        p.bolt_cycle_t
+    } else if reload || inspect {
+        p.progress
+    } else {
+        0.
+    };
     let authored_reload = reload && clips.drives_left_wrist(clip);
-    let cant = if inspect || authored_reload {
+    let cant = if inspect || authored_reload || bolt_cycle {
         0.
     } else {
         (t * std::f32::consts::PI).sin().max(0.)
@@ -262,7 +278,11 @@ pub(super) fn solve(
             clip,
             time_s,
             has_optic: optic,
-            bolt_kick_m: p.kick * 0.035,
+            bolt_kick_m: if bolt_cycle || clips.clips.contains_key("bolt_cycle") {
+                0.0
+            } else {
+                p.kick * 0.035
+            },
             ..Default::default()
         },
     )
@@ -294,7 +314,13 @@ pub(super) fn solve(
         "slot_mag",
     ]
     .map(bone);
-    let r = bone("hand_right_ik").map_or(Vec3::ZERO, |m| m.w_axis.truncate());
+    let mut r = bone("hand_right_ik").map_or(Vec3::ZERO, |m| m.w_axis.truncate());
+    if bolt_cycle && let Some(handle) = bone("charging_handle") {
+        let knob = handle.transform_point3(Vec3::new(2.12 / 32.0, -0.36 / 32.0, 0.0));
+        let reach = ease((t - 0.06) / 0.18) * ease((0.94 - t) / 0.18);
+        let clear_x = (1.0 - reach) * reach * 4.0 * 0.045;
+        r = r.lerp(knob + Vec3::new(0.014, -0.008, 0.010), reach) + Vec3::X * clear_x;
+    }
     let mut l = bone("hand_left_ik").map_or(r, |m| m.w_axis.truncate());
     if reload && !authored_reload {
         l = crate::infantry::anim::fallback_wrist(l, slots[4], bone("charging_handle"), clip, t);

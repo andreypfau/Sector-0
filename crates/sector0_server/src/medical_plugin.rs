@@ -1706,7 +1706,11 @@ fn process_medical_client_packets(
                 };
                 let result = begin().and_then(|(target, state, held, cab)| {
                     let tick = runtime.sync_tick;
-                    runtime.ledger.start_hold(
+                    let desired_dose = match req.pulse {
+                        25 | 50 | 75 | 100 => Some(req.pulse as u8),
+                        _ => None,
+                    };
+                    runtime.ledger.start_hold_with_dose(
                         sender_net_id,
                         &med.0,
                         target,
@@ -1715,6 +1719,7 @@ fn process_medical_client_packets(
                         held,
                         cab,
                         tick,
+                        desired_dose,
                     )
                 });
                 match result {

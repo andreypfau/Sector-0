@@ -13,6 +13,18 @@ impl LookLag {
         self.bank_deg
     }
 
+    /// Offsets the stored previous camera angles by camera recoil so recoil kicks never fool
+    /// `LookLag` into dragging the weapon in the opposite direction.
+    pub(super) fn compensate_recoil(&mut self, delta_deg: [f32; 2]) {
+        if let Some(prev) = self.previous.as_mut()
+            && delta_deg[0].is_finite()
+            && delta_deg[1].is_finite()
+        {
+            prev[0] = (prev[0] + delta_deg[0] + 180.).rem_euclid(360.) - 180.;
+            prev[1] = (prev[1] + delta_deg[1]).clamp(-89.9, 89.9);
+        }
+    }
+
     pub(super) fn update(&mut self, current: Option<[f32; 2]>, dt: f32) -> [f32; 2] {
         self.follow(current, dt, [5.85, 4.55])
     }

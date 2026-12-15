@@ -443,6 +443,11 @@ fn server_hold_ticks_follow_the_authored_medical_clips() {
                 0,
             )
             .unwrap();
-        assert_eq!(session.duration_ticks(), ticks, "{id}");
+        let expected_ticks = if matches!(id, "adrenaline_syringe" | "morphine_syringe") {
+            46
+        } else {
+            ticks
+        };
+        assert_eq!(session.duration_ticks(), expected_ticks, "{id}");
     }
 }

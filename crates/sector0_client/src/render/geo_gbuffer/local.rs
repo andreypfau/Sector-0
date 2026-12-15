@@ -36,6 +36,8 @@ pub(crate) struct Body {
     yaw_state: sector0_medical::body_pose::footwork::BodyYawState,
     vest: f32,
     pose: Pose,
+    local_steps: [Vec3; 2],
+    local_sprint: f32,
     feet: Footwork,
     stumble: super::fall::Stumble,
 }
@@ -53,6 +55,45 @@ impl Body {
     pub(crate) fn current_skin(&self) -> Option<(String, std::sync::Arc<[u8]>, bool)> {
         let (_, _, skin) = self.skin.as_ref()?;
         Some((skin.key.clone(), std::sync::Arc::clone(&skin.pixels), skin.slim))
+    }
+
+    pub(crate) fn is_treating(&self) -> bool {
+        self.active.is_some() && self.pose.treatment.is_some()
+    }
+
+    /// Computes live 1P torso shoulder sockets (`[right, left]`) projected into camera view space,
+    /// matching the exact rearward 1P body shift used by `local::extract` (zero 1-frame lag).
+    pub(crate) fn first_person_shoulders_cam(
+        &self,
+        eye_world: DVec3,
+        cam_rot: Quat,
+    ) -> Option<[Vec3; 2]> {
+        self.active?;
+        if self.pose.treatment.is_some() || self.pose.roll.is_some() || self.pose.ledge.is_some() {
+            return None;
+        }
+        let slim = self.skin.as_ref().is_some_and(|(_, _, s)| s.slim);
+        let mut p = self.pose;
+        p.operator = Default::default();
+        p.item = None;
+        p.free_hand = None;
+        // Strip server-clock unarmed arm-swing twist so firearm/prop shoulders stay smoothly
+        // locked to the local torso without opposing beat-frequency oscillation during sprint.
+        p.moving = 0.0;
+        p.steps = [Vec3::ZERO; 2];
+        p.sprint = self.local_sprint;
+        let rear = 0.39 + 0.14 * self.local_sprint + 0.36 * p.prone + 0.065 * self.vest;
+        let body_rot = Quat::from_rotation_y(self.yaw);
+        let body_world = self.pos + (body_rot * Vec3::Z * rear).as_dvec3();
+        let skeleton = super::pose::unarmed(p, slim);
+        let inv_cam = cam_rot.inverse();
+        let to_cam = |local_pt: Vec3| -> Vec3 {
+            let world_pt = body_world + (body_rot * local_pt).as_dvec3();
+            inv_cam * (world_pt - eye_world).as_vec3()
+        };
+        let r_cam = to_cam(skeleton[5].w_axis.truncate());
+        let l_cam = to_cam(skeleton[8].w_axis.truncate());
+        (r_cam.is_finite() && l_cam.is_finite()).then_some([r_cam, l_cam])
     }
 }
 
@@ -198,7 +239,7 @@ pub(super) fn animate(
     body.pose.head_yaw_rel = if first_person { 0.0 } else { head_yaw_rel };
     body.pose.airborne = inf.air_blend_01;
     body.pose.vy_mps = inf.vy_mps;
-    body.pose.landing_01 = inf.landing_pulse_01;
+    body.pose.landing_01 = inf.landing_body_comp_01.max(inf.landing_pulse_01);
     let has_vest = gear
         .as_deref()
         .and_then(|ui| active_local_gear(&world, ui, Some(id)))
@@ -242,13 +283,16 @@ pub(super) fn animate(
         inf.walk_bob_phase,
         inf.preview_speed(),
     );
+    body.local_steps = p.steps;
+    body.local_sprint = inf.sprint_blend_01;
     p.operator
         .advance(device, world.peer_uav_visuals.get(&id), dt);
     p.operator.grenade_pin = inf.grenade_pin_pulled;
     p.operator.grenade_cook = inf.grenade_cooking;
     p.operator.grenade_underhand = inf.grenade_underhand;
-    p.operator.grenade_throw = (inf.grenade_throw_anim_s / 0.34).clamp(0.0, 1.0);
+    p.operator.grenade_throw = (inf.grenade_throw_anim_s / 0.42).clamp(0.0, 1.0);
     p.operator.grenade_cook_t = inf.grenade_cook_elapsed_s;
+    p.operator.advance_grenade_blends(dt);
     if let Some((_, progress)) = uav.as_deref().and_then(|u| u.camera_press) {
         p.operator.press = progress;
     }
@@ -268,6 +312,14 @@ pub(super) fn animate(
     p.ads = vm.ads_t;
     p.lower = (1. - inf.draw_elapsed_s / 0.70).clamp(0., 1.).powi(3);
     p.kick = (vm.bolt_kick_m / 0.09).clamp(0., 1.);
+    p.bolt_cycle_t = if let Some(t) = inf.bolt_cycle_elapsed_s
+        && let Some(w) = held
+        && catalog.is_bolt_action(&w.weapon_id)
+    {
+        (t / catalog.bolt_cycle_duration(&w.weapon_id).max(0.1)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     p.ready = (-inf.fire_anim_s * 3.2).exp().min(1.);
     p.ledge = None;
     p.palm_side = None;
@@ -390,9 +442,12 @@ pub(super) fn extract(
         .map(gear_keys)
         .unwrap_or_default();
     let (block, sky) = super::sample_voxel_light(main.get_resource(), body.pos.to_array());
-    let flinch = main
-        .get_resource::<super::fall::Bodies>()
-        .and_then(|b| b.flinch(id));
+    let bodies = main.get_resource::<super::fall::Bodies>();
+    let flinch = bodies.and_then(|b| b.flinch(id));
+    let mut draw_skin = skin.clone();
+    if let Some(b) = bodies {
+        b.apply_wounds(id, world, &mut draw_skin);
+    }
     let mut draw = PeerDraw {
         local: Some(Box::new(Appearance {
             view: if first { View::Shadow } else { View::World },
@@ -400,7 +455,7 @@ pub(super) fn extract(
         })),
         flinch,
         fallen: None,
-        skin: skin.clone(),
+        skin: draw_skin,
         pose,
         entity: id,
         pos: body.pos.to_array(),
@@ -460,6 +515,7 @@ pub(super) fn extract(
             && let Some(input) = main.get_resource::<InfantryControlState>()
         {
             draw.pose.phase = input.walk_bob_phase;
+            draw.pose.steps = body.local_steps;
             draw.pose.moving = input.walk_bob_strength;
             draw.pose.sprint = input.sprint_blend_01;
         }
@@ -483,9 +539,9 @@ pub(super) fn extract(
             let swing = pose.moving * pose.phase.sin();
             let lift = pose.moving * (2. * pose.phase).cos();
             let rest = Vec3::new(
-                0.315 + 0.019 * swing,
-                -0.258 + 0.016 * lift + 0.011 * swing,
-                -0.388 - 0.021 * swing,
+                0.312 + 0.028 * swing,
+                -0.254 + 0.022 * lift + 0.014 * swing,
+                -0.388 - 0.030 * swing,
             );
             // The hand comes forward and inward on the leading step. Let
             // the elbow trail it, with a small lag in the vertical arc.
@@ -495,9 +551,14 @@ pub(super) fn extract(
                 .map_or((Vec3::ZERO, Vec3::ZERO), |inf| {
                     let p = crate::infantry::world_interact::punch_swing_offset(inf.punch_swing_s);
                     let fall_lift = ((-inf.vy_mps - 1.0) / 12.0).clamp(0.0, 1.0) * inf.air_blend_01;
+                    let sway_x = (-inf.sway_lag_yaw_deg * 0.0032).clamp(-0.04, 0.04);
+                    let sway_y = (inf.sway_lag_pitch_deg * 0.0028).clamp(-0.04, 0.04);
                     let a = Vec3::new(
-                        0.035 * fall_lift,
-                        inf.vertical_lag_m * 0.85 + inf.landing_dip_m * 0.55 + 0.085 * fall_lift,
+                        sway_x + 0.035 * fall_lift,
+                        sway_y
+                            + inf.vertical_lag_m * 0.90
+                            + inf.landing_dip_m * 0.78
+                            + 0.085 * fall_lift,
                         -0.04 * fall_lift,
                     );
                     (p, a)
@@ -505,9 +566,9 @@ pub(super) fn extract(
             #[allow(clippy::approx_constant)]
             let rest = rest.lerp(
                 Vec3::new(
-                    0.318 - 0.032 * swing,
-                    -0.214 + 0.041 * lead + 0.007 * lift,
-                    -0.518 - 0.040 * swing + 0.022 * body.vest,
+                    0.314 - 0.036 * swing,
+                    -0.210 + 0.048 * lead + 0.010 * lift,
+                    -0.506 - 0.040 * swing + 0.022 * body.vest,
                 ),
                 run,
             ) + punch + air_hand;

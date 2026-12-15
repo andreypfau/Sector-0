@@ -189,6 +189,7 @@ struct Hold {
     started_tick: u32,
     last_tick: u32,
     last_pulse: u16,
+    desired_dose: Option<u8>,
 }
 
 /// Active server-authoritative treatment session.
@@ -228,7 +229,8 @@ impl ActiveSession {
             }
             SessionMode::CmsSurgeryStapleOnly => 11 + 5 * n,
             SessionMode::BlisterOral => 11 + 24,
-            SessionMode::SyringeDose => 20 + 38,
+            // 20% faster than original 58 ticks (2.90 s -> 2.30 s) for crisp combat self-injection.
+            SessionMode::SyringeDose => 16 + 30,
         }
     }
 
@@ -646,6 +648,23 @@ impl TreatmentLedger {
         cab: CabContext,
         tick: u32,
     ) -> Result<ActiveSession, SessionRejectReason> {
+        self.start_hold_with_dose(medic_id, medic, target, state, preferred, item, cab, tick, None)
+    }
+
+    /// Pick one compatible wound with an optional player-dialed syringe dose (`25|50|75|100`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_hold_with_dose(
+        &mut self,
+        medic_id: u32,
+        medic: &PlayerMedicalState,
+        target: TargetRef,
+        state: &PlayerMedicalState,
+        preferred: Option<BodyZone>,
+        item: HeldMedicalItem,
+        cab: CabContext,
+        tick: u32,
+        desired_dose: Option<u8>,
+    ) -> Result<ActiveSession, SessionRejectReason> {
         use SessionRejectReason::*;
         if self.active_session_for_medic(medic_id).is_some() {
             return Err(TargetBusy);
@@ -761,11 +780,13 @@ impl TreatmentLedger {
             .get_mut(&s.session_id)
             .ok_or(InvalidItemOrTarget)?;
         active.required_steps = steps;
+        let sanitized_dose = desired_dose.filter(|d| matches!(d, 25 | 50 | 75 | 100));
         active.hold = Some(Hold {
             item,
             started_tick: tick,
             last_tick: tick,
             last_pulse: 0,
+            desired_dose: sanitized_dose,
         });
         Ok(*active)
     }
@@ -826,8 +847,11 @@ impl TreatmentLedger {
         let mut session = self.remove_session(sid).ok_or(InvalidItemOrTarget)?;
         let mut staged = state.clone();
         let mut cost = 0u16;
+        let desired_dose = session.hold.and_then(|h| h.desired_dose);
         let param = if item.kind.is_syringe() {
-            if item.charges >= 50 { 50 } else { 25 }
+            let requested = desired_dose.unwrap_or(50);
+            let max_step = ((item.charges / 25) * 25).min(100) as u8;
+            requested.min(max_step).max(25)
         } else {
             1
         };

@@ -19,6 +19,7 @@ use mcrs_minecraft_engine_world::tick::TickSet;
 use mcrs_minecraft_engine_world::world::dimension::InDimension;
 use mcrs_minecraft_engine_world::world::storage::view::{DimensionView, WorldView};
 use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
+use mcrs_minecraft_item_component::CustomData;
 use mcrs_minecraft_pose::Pose;
 use mcrs_minecraft_protocol_game::Hand;
 use mcrs_minecraft_simulation::BlockUpdateFlags;
@@ -391,6 +392,7 @@ fn handle_block_interactions(
     mut requests: ResMut<Messages<UseItemOnRequest>>,
     mut cursor: Local<MessageCursor<UseItemOnRequest>>,
     players: InteractPlayerQuery,
+    custom_data_q: Query<&CustomData>,
     world: WorldView,
     blocks: Option<Res<Blocks>>,
     mut sets: MessageWriter<BlockSetRequest>,
@@ -422,21 +424,32 @@ fn handle_block_interactions(
             continue;
         }
 
-        // Sneaking with an item in hand bypasses block activation so players can still place blocks on doors/levers.
+        // Sneaking with a vanilla placeable block bypasses block activation so players can place
+        // blocks on doors/levers, but Sector-0 firearms/gear still open doors while crouched.
         let crouching = matches!(pose, Some(Pose::Crouching));
-        let hand_has_item = slots.is_some_and(|s| {
+        let hand_has_vanilla_item = slots.is_some_and(|s| {
             let slot_idx = match req.hand {
                 Hand::Main => selected.map_or(0, |sel| usize::from(sel.0)),
                 Hand::Off => OFF_HAND_SLOT,
             };
-            s.get(slot_idx).is_some()
+            s.get(slot_idx).is_some_and(|item_ent| {
+                custom_data_q
+                    .get(item_ent)
+                    .ok()
+                    .and_then(|cd| cd.0.get_string("sector0_item_id"))
+                    .is_none()
+            })
         });
-        if crouching && hand_has_item {
+        if crouching && hand_has_vanilla_item {
             kept.push(req);
             continue;
         }
 
-        let eye_h = if crouching { 1.27 } else { 1.62 };
+        let eye_h = match pose {
+            Some(Pose::Swimming) => 0.42,
+            Some(Pose::Crouching) => 1.27,
+            _ => 1.62,
+        };
         let eye = bevy_math::DVec3::new(tf.translation.x, tf.translation.y + eye_h, tf.translation.z);
         if !in_reach(eye, req.block_pos, INTERACT_REACH_M) {
             kept.push(req);

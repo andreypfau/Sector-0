@@ -216,6 +216,27 @@ pub fn is_pos_chunk_loaded(view: &DimensionView<'_>, pos: glam::DVec3) -> bool {
         && is_block_chunk_loaded(view, bx, by.saturating_sub(1), bz)
 }
 
+pub fn is_foliage_block(blocks: &Blocks, state_id: BlockStateId) -> bool {
+    let Some(owner) = blocks.0.owner(state_id) else {
+        return false;
+    };
+    let name = owner.identifier.path();
+    name.contains("leaves")
+        || name.contains("tall_grass")
+        || name.contains("short_grass")
+        || name == "grass"
+        || name.contains("fern")
+        || name.contains("bush")
+        || name.contains("vine")
+        || name.contains("azalea")
+        || name.contains("sapling")
+        || name == "cobweb"
+        || name == "bamboo"
+        || name == "cactus"
+        || name == "lily_pad"
+        || name.contains("dripleaf")
+}
+
 pub fn is_block_solid(
     view: &DimensionView<'_>,
     blocks: &Blocks,
@@ -231,6 +252,27 @@ pub fn is_block_solid(
         return false;
     };
     if state_id == BlockStateId::AIR {
+        return false;
+    }
+    let state = blocks.0.state(state_id);
+    !blocks.0.shape(state.collision_shape).is_empty()
+}
+
+pub fn is_block_ballistic_solid(
+    view: &DimensionView<'_>,
+    blocks: &Blocks,
+    tick_broken: Option<&HashSet<[i32; 3]>>,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool {
+    if tick_broken.is_some_and(|set| !set.is_empty() && set.contains(&[x, y, z])) {
+        return false;
+    }
+    let Ok(state_id) = view.block(BlockPos::new(x, y, z)) else {
+        return false;
+    };
+    if state_id == BlockStateId::AIR || is_foliage_block(blocks, state_id) {
         return false;
     }
     let state = blocks.0.state(state_id);
@@ -254,6 +296,35 @@ pub fn raycast_voxels(
     dir: glam::DVec3,
     max_dist: f64,
 ) -> Option<VoxelRayHit> {
+    raycast_voxels_inner(view, blocks, tick_broken, origin, dir, max_dist, false)
+}
+
+/// Ballistic voxel DDA raycast that lets rounds/shrapnel shoot cleanly through tree leaves & foliage.
+pub fn raycast_voxels_ballistic(
+    view: &DimensionView<'_>,
+    blocks: &Blocks,
+    tick_broken: Option<&HashSet<[i32; 3]>>,
+    origin: glam::DVec3,
+    dir: glam::DVec3,
+    max_dist: f64,
+) -> Option<VoxelRayHit> {
+    raycast_voxels_inner(view, blocks, tick_broken, origin, dir, max_dist, true)
+}
+
+fn raycast_voxels_inner(
+    view: &DimensionView<'_>,
+    blocks: &Blocks,
+    tick_broken: Option<&HashSet<[i32; 3]>>,
+    origin: glam::DVec3,
+    dir: glam::DVec3,
+    max_dist: f64,
+    skip_foliage: bool,
+) -> Option<VoxelRayHit> {
+    let hit_fn = if skip_foliage {
+        is_block_ballistic_solid
+    } else {
+        is_block_solid
+    };
     if !origin.is_finite() || !dir.is_finite() || !max_dist.is_finite() || max_dist <= 0.0 {
         return None;
     }
@@ -267,7 +338,7 @@ pub fn raycast_voxels(
     let mut vy = origin.y.floor() as i32;
     let mut vz = origin.z.floor() as i32;
 
-    if is_block_solid(view, blocks, tick_broken, vx, vy, vz) {
+    if hit_fn(view, blocks, tick_broken, vx, vy, vz) {
         return Some(VoxelRayHit {
             dist: 0.0,
             pos: origin,
@@ -313,7 +384,7 @@ pub fn raycast_voxels(
         if t > max_dist {
             break;
         }
-        if is_block_solid(view, blocks, tick_broken, vx, vy, vz) {
+        if hit_fn(view, blocks, tick_broken, vx, vy, vz) {
             let hit_dist = t.max(0.0);
             return Some(VoxelRayHit {
                 dist: hit_dist,
@@ -555,7 +626,7 @@ pub(crate) fn count_occluding_voxels(
     let mut last_voxel: Option<[i32; 3]> = None;
 
     while remaining > 0.12 && count < max_count {
-        let Some(hit) = raycast_voxels(view, blocks, Some(tick_broken), cursor, dir, remaining)
+        let Some(hit) = raycast_voxels_ballistic(view, blocks, Some(tick_broken), cursor, dir, remaining)
         else {
             break;
         };
