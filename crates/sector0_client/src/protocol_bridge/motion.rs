@@ -50,7 +50,7 @@ impl Sector0ClientWorldState {
 pub(crate) struct Track {
     previous: Option<Motion>,
     current: Option<Motion>,
-    run: Option<Run>,
+    stride: Option<Stride>,
     received: i64,
 }
 
@@ -61,27 +61,25 @@ pub(crate) struct Sample {
     pub blend: f32,
 }
 
-// Only running needs a short history: several updates can arrive with
+// Use a short history for steady strides. Updates can arrive with
 // identical foot positions, followed by two steps in the same tick.
 #[derive(Clone, Copy, Debug)]
-struct Run {
+struct Stride {
     older: [Option<Motion>; 2],
     radians: f32,
     duration_ticks: f32,
 }
 
-impl Run {
+impl Stride {
     fn active(m: &Motion) -> bool {
-        m.action == wire::IDLE
-            && m.sprint > 0.88
-            && m.moving > 0.88
-            && m.prone < 0.01
-            && m.crouch < 0.01
+        m.action == wire::IDLE && m.moving > 0.88 && m.prone < 0.01 && m.crouch < 0.01
     }
 
     fn start(track: &Track, previous: Motion, packet: Motion, now: i64) -> Option<Self> {
-        use sector0_medical::body_pose::gait::RUN_PHASE;
-        if !Self::active(&previous) || !Self::active(&packet) {
+        use sector0_medical::body_pose::gait::{RUN_PHASE, WALK_PHASE};
+        // A firm sprint signal establishes a gait immediately. Otherwise
+        // start with the ordinary single pair before buffering a walk.
+        if !track.continuous(&previous, &packet) {
             return None;
         }
         let visible = track.at(now)?.packet;
@@ -89,13 +87,14 @@ impl Run {
         if !(0.0001..std::f32::consts::PI).contains(&radians) {
             return None;
         }
-        // Split the difference between the normal running cadence and
+        // Split the difference between the current walking or running cadence and
         // clearing the remaining arc in two ticks. A stationary update can
         // be omitted on the wire, so allow a full two ticks before settling.
         let dt = SERVER_TICK_NS as f32 * 1e-9;
-        let rate = 0.5 * (RUN_PHASE * dt + radians * 0.5);
+        let cadence = WALK_PHASE + (RUN_PHASE - WALK_PHASE) * packet.sprint;
+        let rate = 0.5 * (cadence * dt + radians * 0.5);
         Some(Self {
-            older: [track.previous, track.run.and_then(|r| r.older[0])],
+            older: [track.previous, track.stride.and_then(|r| r.older[0])],
             radians,
             duration_ticks: (radians / rate).clamp(2., 2.5),
         })
@@ -130,6 +129,9 @@ fn forward_phase(start: f32, end: f32) -> f32 {
 }
 
 impl Track {
+    fn continuous(&self, a: &Motion, b: &Motion) -> bool {
+        Stride::active(a) && Stride::active(b) && (self.previous.is_some() || a.sprint > 0.88)
+    }
     fn push(&mut self, packet: Motion, now: i64) {
         if let Some(old) = self.current {
             let stride = packet.tick.wrapping_sub(old.tick);
@@ -141,11 +143,11 @@ impl Track {
         let previous = self.current.filter(|a| {
             a.action != wire::STOP
                 && a.action == packet.action
-                // An unchanged tick isn't published between two running
+                // An unchanged tick isn't published between two walking or running
                 // poses. Keep the last real sample across that one gap.
                 && match packet.tick.wrapping_sub(a.tick) {
                     1 => true,
-                    2 => Run::active(a) && Run::active(&packet),
+                    2 => self.continuous(a,&packet),
                     _ => false,
                 }
                 && age <= SERVER_TICK_NS * 4
@@ -157,7 +159,7 @@ impl Track {
                     .sum::<f64>()
                     < 1.44
         });
-        self.run = previous.and_then(|a| Run::start(self, a, packet, now));
+        self.stride = previous.and_then(|a| Stride::start(self, a, packet, now));
         self.previous = previous;
         self.current = Some(packet);
         self.received = now;
@@ -176,9 +178,10 @@ impl Track {
             });
         };
         let ticks = age as f32 / SERVER_TICK_NS as f32;
-        let (a, mut b, blend) = self
-            .run
-            .map_or_else(|| (a, b, ticks.min(1.)), |run| run.interval(a, b, ticks));
+        let (a, mut b, blend) = self.stride.map_or_else(
+            || (a, b, ticks.min(1.)),
+            |stride| stride.interval(a, b, ticks),
+        );
         let mix = |a: f32, b: f32| a + (b - a) * blend;
         let turn = |a: f32, b: f32| a + (b - a).sin().atan2((b - a).cos()) * blend;
         b.phase = turn(a.phase, b.phase).rem_euclid(std::f32::consts::TAU);
@@ -227,15 +230,17 @@ mod tests {
     // over a four-tick window. Replay at three render rates, including
     // the 33/67 ms arrival intervals of a 30 Hz client.
     #[test]
-    fn continuous_sprint_crosses_batched_positions_without_a_stuck_arm() {
+    fn continuous_walk_and_sprint_cross_batched_positions_without_a_stuck_arm() {
         for hz in [30, 60, 144] {
             for omit_stationary in [false, true] {
-                check_run(hz, omit_stationary);
+                check_stride(hz, omit_stationary, false);
+                check_stride(hz, omit_stationary, true);
             }
         }
     }
 
-    fn check_run(hz: i32, omit_stationary: bool) {
+    fn check_stride(hz: i32, omit_stationary: bool, sprint: bool) {
+        let angle = if sprint { 0.52 } else { 0.43 };
         let mut t = Track::default();
         let mut frames = Vec::new();
         let mut previous_phase = None;
@@ -247,10 +252,10 @@ mod tests {
             let now = i64::from(frame) * 1_000_000_000 / i64::from(hz);
             while i64::from(next) * SERVER_TICK_NS <= now {
                 let travel: f32 = [1., 1., 0., 2.][next as usize % 4];
-                x += 0.28 * f64::from(travel);
-                phase = (phase + 0.52 * travel).rem_euclid(std::f32::consts::TAU);
+                x += (if sprint { 0.28 } else { 0.215 }) * f64::from(travel);
+                phase = (phase + angle * travel).rem_euclid(std::f32::consts::TAU);
                 let mut m = step(next, phase, x, wire::IDLE);
-                m.sprint = 1.;
+                m.sprint = f32::from(sprint);
                 m.steps[0][2] = 0.24 * phase.cos();
                 frames.push(m);
                 if !omit_stationary || travel > 0. {
@@ -278,7 +283,7 @@ mod tests {
         }
         let mean = speeds.iter().sum::<f32>() / speeds.len() as f32;
         let variance = speeds.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / speeds.len() as f32;
-        assert!((mean - 10.4).abs() < 0.15, "{hz} Hz, mean {mean}");
+        assert!((mean - 20. * angle).abs() < 0.15, "{hz} Hz, mean {mean}");
         let stalled = speeds.iter().filter(|v| **v < 0.1).count();
         assert_eq!(stalled, 0, "{hz} Hz, phase frozen");
         assert!(
@@ -301,6 +306,81 @@ mod tests {
             let s = t.at(2 * SERVER_TICK_NS).unwrap();
             assert_eq!(s.from, expected);
             assert_eq!(s.packet.tick, tick);
+        }
+    }
+
+    #[test]
+    fn subframes_keep_grounded_walk_and_free_arms_during_a_change_of_pace() {
+        use glam::{DVec3, Vec3};
+        use sector0_medical::body_pose::{BaseMotion, footwork::Footwork};
+        for hz in [30, 60, 144] {
+            let mut steps = Footwork::default();
+            let mut track = Track::default();
+            let mut pose = BaseMotion::default();
+            let mut tick = 0_u32;
+            let mut z = 0.;
+            let mut air = 0;
+            let mut samples = 0;
+            let mut previous: Option<[Vec3; 2]> = None;
+            for frame in 0..hz * 7 {
+                let now = i64::from(frame) * 1_000_000_000 / i64::from(hz);
+                while i64::from(tick) * SERVER_TICK_NS <= now {
+                    let sprint = (62..108).contains(&tick);
+                    let walking = (6..130).contains(&tick);
+                    let speed = if !walking {
+                        0.
+                    } else if sprint {
+                        5.61
+                    } else {
+                        4.3
+                    };
+                    let scale = [1., 1., 0., 2.][tick as usize % 4];
+                    let distance = f64::from(speed * scale) * 0.05;
+                    z -= distance;
+                    pose.sprint += (f32::from(sprint) - pose.sprint) * 0.45;
+                    pose.moving += (f32::from(walking) - pose.moving) * 0.50;
+                    steps.step(&mut pose, DVec3::Z * z, 0., speed * scale, 0.05, None);
+                    if distance > 0. || tick.is_multiple_of(4) || !walking {
+                        let mut m = step(tick, pose.phase, 0., wire::IDLE);
+                        m.feet[2] = z;
+                        m.steps = pose.steps.map(|v| v.to_array());
+                        m.sprint = pose.sprint;
+                        m.moving = pose.moving;
+                        track.push(m, now);
+                    }
+                    tick += 1;
+                }
+                let s = track.at(now).unwrap().packet;
+                let b = BaseMotion {
+                    steps: s.steps.map(Vec3::from_array),
+                    phase: s.phase,
+                    sprint: s.sprint,
+                    moving: s.moving,
+                    ..Default::default()
+                }
+                .solve(None);
+                let arm = [b[7].w_axis.truncate(), b[10].w_axis.truncate()];
+                if let Some(old) = previous {
+                    for i in [0, 1] {
+                        assert!(
+                            arm[i].distance(old[i]) < 0.24,
+                            "{hz} Hz, frame {frame}, {}",
+                            arm[i].distance(old[i])
+                        );
+                    }
+                }
+                previous = Some(arm);
+                if (20..60).contains(&tick) {
+                    let bottom = |i: usize| {
+                        b[i].w_axis.y - 0.125 * (b[i].z_axis.y.abs() + b[i].x_axis.y.abs())
+                    };
+                    let floor = bottom(13).min(bottom(16));
+                    assert!(floor >= -0.002);
+                    air += i32::from(floor > 0.020);
+                    samples += 1;
+                }
+            }
+            assert_eq!(air, 0, "{hz} Hz, {air} out of {samples} unsupported frames");
         }
     }
 

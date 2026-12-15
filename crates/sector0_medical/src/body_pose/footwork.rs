@@ -64,17 +64,35 @@ impl Footwork {
         p.phase = phase
             .unwrap_or(p.phase + flat.length() * radians_per_metre)
             .rem_euclid(TAU);
-        let reach = (0.28 + 0.065 * p.sprint - 0.09 * p.crouch) * p.moving;
+        // Keep a short, truly planted interval. Then transfer weight
+        // through a heel/toe roll before lifting the returning boot.
+        let running = p.sprint * (1. - p.crouch);
+        let reach = (0.22 + 0.025 * running - 0.060 * p.crouch) * p.moving;
         let limit = reach * radians_per_metre;
+        let extend = (0.045 + 0.047 * running) * p.moving;
+        let braking = 2. * extend * radians_per_metre;
         for (i, foot) in p.steps.iter_mut().enumerate() {
             let a = (p.phase + PI * (i as f32 + 1.)).rem_euclid(TAU) - PI;
             let side = if i == 0 { 1. } else { -1. };
             let hip = glam::Vec3::X * (0.13 * side);
-            let t = ((a.abs() - limit) / (PI - limit)).clamp(0., 1.);
-            let swing = (t * PI * 0.5).sin();
-            let extent = reach * (t * PI * 0.5).cos();
-            let travel = -a.signum() * extent * dir;
-            let mut target = travel.with_y(swing * swing * (0.105 + p.sprint * 0.10) * p.moving);
+            let elapsed = (a.abs() - limit).max(0.);
+            let extent = if elapsed < braking {
+                let t = elapsed / braking;
+                reach + extend * t * (2. - t)
+            } else {
+                let t = ((elapsed - braking) / (PI - limit - braking)).clamp(0., 1.);
+                (reach + extend) * (t * PI * 0.5).cos()
+            };
+            // Walking includes double support. Sprinting has a short
+            // flight, with the heel recovering just behind the knee.
+            let lift = 1.68 - 0.57 * running;
+            let t = ((a.abs() - lift) / (PI - lift)).clamp(0., 1.);
+            let recovery = (t * PI * 0.5).sin().powi(2);
+            let roll = (elapsed / 0.48).min(1.);
+            let toe = (0.014 + 0.004 * running) * roll * roll * (3. - 2. * roll);
+            let trailing = 0.094 * running * recovery * p.moving;
+            let travel = -(a.signum() * extent + trailing) * dir;
+            let mut target = travel.with_y((toe + recovery * (0.073 + 0.114 * running)) * p.moving);
             let Some(contact) = self.contact.get_mut(i) else {
                 continue;
             };
